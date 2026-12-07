@@ -4,11 +4,19 @@
 #include "common/log.h"
 #include "common/utf8.h"
 
+#include <setupapi.h>
 #include <algorithm>
+#include <sstream>
 
 namespace hoverdict {
 
 namespace {
+
+// Windows GUID_DEVCLASS_COMPUTEACCELERATOR {F01A9D53-3FF6-48D2-9F97-C8A7004BE10C}
+// Standard Windows 11 Device Manager class for Intel AI Boost, AMD Ryzen AI IPU, and Qualcomm Hexagon NPU.
+static const GUID kGuidComputeAccelerator = {
+    0xF01A9D53, 0x3FF6, 0x48D2, { 0x9F, 0x97, 0xC8, 0xA7, 0x00, 0x4B, 0xE1, 0x0C }
+};
 
 bool isLikelyVisionModel(const std::string& id) {
     std::string low = toLowerAscii(id);
@@ -27,10 +35,11 @@ bool isLikelyVisionModel(const std::string& id) {
 
 bool probeOpenAiModels(const std::string& baseUrl,
                        const std::string& runtimeName,
+                       const std::string& apiKey,
                        const std::atomic<bool>* cancelFlag,
                        DetectedLocalRuntime& out) {
     if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) return false;
-    HttpResponse r = httpGet(baseUrl + "/v1/models", "", 1200, cancelFlag);
+    HttpResponse r = httpGet(baseUrl + "/v1/models", apiKey, 1200, cancelFlag);
     if (!r.ok()) return false;
 
     JsonValue root;
@@ -70,26 +79,430 @@ std::string sanitizeAliasArg(const std::string& raw, const char* fallback) {
     return out.empty() ? std::string(fallback) : out;
 }
 
+std::string sanitizeDeviceArg(const std::string& raw) {
+    std::string out;
+    for (unsigned char c : raw) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '_' || c == ',' || c == ':' || c == '.') {
+            out.push_back(static_cast<char>(c));
+        }
+    }
+    return out;
+}
+
+std::string shortDeviceName(const std::string& desc) {
+    size_t paren = desc.find('(');
+    std::string s = (paren == std::string::npos) ? desc : desc.substr(0, paren);
+    return trimAscii(s);
+}
+
+bool captureProcessOutput(const std::wstring& exeW,
+                          const std::wstring& argsW,
+                          int timeoutMs,
+                          const std::atomic<bool>* cancelFlag,
+                          std::string& outText) {
+    outText.clear();
+    if (exeW.empty() || GetFileAttributesW(exeW.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
+
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+
+    HANDLE readPipe = nullptr;
+    HANDLE writePipe = nullptr;
+    if (!CreatePipe(&readPipe, &writePipe, &sa, 0)) return false;
+    SetHandleInformation(readPipe, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW | STARTF_USESTDHANDLES;
+    si.wShowWindow = SW_HIDE;
+    si.hStdOutput = writePipe;
+    si.hStdError = writePipe;
+    si.hStdInput = nullptr;
+
+    std::wstring cmd = L"\"" + exeW + L"\" " + argsW;
+    std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
+    cmdBuf.push_back(L'\0');
+
+    std::wstring workDir = exeW;
+    size_t slash = workDir.find_last_of(L"\\/");
+    if (slash != std::wstring::npos) workDir.resize(slash);
+
+    PROCESS_INFORMATION pi{};
+    BOOL ok = CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, TRUE,
+                             CREATE_NO_WINDOW,
+                             nullptr, workDir.empty() ? nullptr : workDir.c_str(), &si, &pi);
+    CloseHandle(writePipe);
+    if (!ok) {
+        CloseHandle(readPipe);
+        return false;
+    }
+
+    uint64_t deadline = GetTickCount64() + static_cast<uint64_t>(std::max(300, timeoutMs));
+    char buf[1024];
+    bool exited = false;
+
+    while (GetTickCount64() < deadline) {
+        if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) {
+            TerminateProcess(pi.hProcess, 0);
+            break;
+        }
+        DWORD avail = 0;
+        if (PeekNamedPipe(readPipe, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
+            DWORD rd = 0;
+            if (ReadFile(readPipe, buf, std::min<DWORD>(avail, sizeof(buf)), &rd, nullptr) && rd > 0) {
+                outText.append(buf, rd);
+                if (outText.size() > 32768) break;
+            }
+        } else {
+            DWORD waitRes = WaitForSingleObject(pi.hProcess, 25);
+            if (waitRes == WAIT_OBJECT_0) {
+                exited = true;
+                // Drain remaining bytes
+                while (PeekNamedPipe(readPipe, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
+                    DWORD rd = 0;
+                    if (!ReadFile(readPipe, buf, std::min<DWORD>(avail, sizeof(buf)), &rd, nullptr) || rd == 0) break;
+                    outText.append(buf, rd);
+                    if (outText.size() > 32768) break;
+                }
+                break;
+            }
+        }
+    }
+
+    if (!exited) {
+        TerminateProcess(pi.hProcess, 0);
+        WaitForSingleObject(pi.hProcess, 300);
+    }
+
+    CloseHandle(readPipe);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return !outText.empty();
+}
+
 } // namespace
+
+std::string HardwareAccelInventory::summaryLine() const {
+    if (!probed) return "Probing compute hardware...";
+    std::string gpuPart = hasRuntimeGpu()
+        ? ("GPU: " + shortDeviceName(primaryGpuDesc()) + " (" + primaryGpuId() + ")")
+        : "GPU: None";
+
+    std::string npuPart;
+    if (hasRuntimeNpu()) {
+        npuPart = "NPU: " + shortDeviceName(primaryNpuDesc()) + " (" + primaryNpuId() + ")";
+    } else if (hasSystemNpu()) {
+        npuPart = "NPU: " + systemNpuNames[0] + " (needs NPU runtime)";
+    } else {
+        npuPart = "NPU: Not detected";
+    }
+    return gpuPart + "  ·  " + npuPart;
+}
+
+std::vector<ComputeDeviceInfo> parseLlamaListDevicesOutput(const std::string& output) {
+    std::vector<ComputeDeviceInfo> devices;
+    std::istringstream iss(output);
+    std::string line;
+    bool sawHeader = false;
+    while (std::getline(iss, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        std::string trimmed = trimAscii(line);
+        if (trimmed.empty()) continue;
+
+        std::string low = toLowerAscii(trimmed);
+        if (low.find("available devices") != std::string::npos) {
+            sawHeader = true;
+            continue;
+        }
+        // Parse lines of form "Vulkan0: NVIDIA GeForce RTX 4090 (24138 MiB, 23370 MiB free)"
+        size_t colon = trimmed.find(':');
+        if (colon == std::string::npos || colon == 0) continue;
+
+        std::string id = trimAscii(trimmed.substr(0, colon));
+        std::string desc = trimAscii(trimmed.substr(colon + 1));
+        if (id.empty() || id.find(' ') != std::string::npos) continue;
+
+        // Ignore log lines if output had logging before "Available devices:"
+        std::string idLow = toLowerAscii(id);
+        std::string descLow = toLowerAscii(desc);
+        bool looksDeviceId = sawHeader ||
+            idLow.rfind("vulkan", 0) == 0 || idLow.rfind("cuda", 0) == 0 ||
+            idLow.rfind("rocm", 0) == 0 || idLow.rfind("hip", 0) == 0 ||
+            idLow.rfind("sycl", 0) == 0 || idLow.rfind("opencl", 0) == 0 ||
+            idLow.rfind("htp", 0) == 0 || idLow.rfind("npu", 0) == 0 ||
+            idLow.rfind("qnn", 0) == 0 || idLow.rfind("openvino", 0) == 0 ||
+            idLow.rfind("dml", 0) == 0 || idLow.rfind("kompute", 0) == 0 ||
+            idLow.rfind("metal", 0) == 0;
+        if (!looksDeviceId) continue;
+
+        ComputeDeviceInfo dev;
+        dev.id = id;
+        dev.description = desc;
+
+        std::string combined = idLow + " " + descLow;
+        if (combined.find("npu") != std::string::npos ||
+            combined.find("htp") != std::string::npos ||
+            combined.find("hexagon") != std::string::npos ||
+            combined.find("qnn") != std::string::npos ||
+            combined.find("neural") != std::string::npos ||
+            combined.find("ai boost") != std::string::npos ||
+            combined.find("ryzen ai") != std::string::npos ||
+            combined.find("ipu") != std::string::npos) {
+            dev.isNpu = true;
+        } else if (idLow != "cpu" &&
+                   (idLow.rfind("vulkan", 0) == 0 || idLow.rfind("cuda", 0) == 0 ||
+                    idLow.rfind("rocm", 0) == 0 || idLow.rfind("hip", 0) == 0 ||
+                    idLow.rfind("sycl", 0) == 0 || idLow.rfind("opencl", 0) == 0 ||
+                    idLow.rfind("dml", 0) == 0 || idLow.rfind("kompute", 0) == 0 ||
+                    idLow.rfind("metal", 0) == 0 ||
+                    combined.find("nvidia") != std::string::npos ||
+                    combined.find("geforce") != std::string::npos ||
+                    combined.find("radeon") != std::string::npos ||
+                    combined.find("intel") != std::string::npos ||
+                    combined.find("gpu") != std::string::npos)) {
+            dev.isGpu = true;
+        }
+
+        devices.push_back(std::move(dev));
+    }
+    return devices;
+}
+
+std::vector<std::string> detectSystemNpuDevices() {
+    std::vector<std::string> names;
+    HDEVINFO hDevInfo = SetupDiGetClassDevsW(&kGuidComputeAccelerator, nullptr, nullptr, DIGCF_PRESENT);
+    if (hDevInfo == INVALID_HANDLE_VALUE) return names;
+
+    SP_DEVINFO_DATA devData{};
+    devData.cbSize = sizeof(devData);
+    for (DWORD i = 0; SetupDiEnumDeviceInfo(hDevInfo, i, &devData); ++i) {
+        wchar_t buf[256]{};
+        DWORD regType = 0;
+        bool got = SetupDiGetDeviceRegistryPropertyW(
+            hDevInfo, &devData, SPDRP_FRIENDLYNAME, &regType,
+            reinterpret_cast<PBYTE>(buf), sizeof(buf), nullptr) != FALSE;
+        if (!got || !buf[0]) {
+            got = SetupDiGetDeviceRegistryPropertyW(
+                hDevInfo, &devData, SPDRP_DEVICEDESC, &regType,
+                reinterpret_cast<PBYTE>(buf), sizeof(buf), nullptr) != FALSE;
+        }
+        if (got && buf[0]) {
+            std::string utf8 = trimAscii(wideToUtf8(buf));
+            if (!utf8.empty()) names.push_back(std::move(utf8));
+        }
+    }
+    SetupDiDestroyDeviceInfoList(hDevInfo);
+    return names;
+}
+
+ResolvedAccelLaunch resolveAccelLaunch(const ManagedLlamaConfig& cfg,
+                                       bool isTranslateSlot,
+                                       const HardwareAccelInventory& inv) {
+    ResolvedAccelLaunch res;
+    std::string mode = toLowerAscii(trimAscii(cfg.accelMode));
+    if (mode != "gpu" && mode != "npu" && mode != "cpu") mode = "auto";
+
+    std::string overrideDev = sanitizeDeviceArg(cfg.accelDevice);
+    int rawLayers = isTranslateSlot ? cfg.translateGpuLayers : cfg.gpuLayers;
+    int offloadLayers = (rawLayers > 0) ? rawLayers : 99;
+
+    std::string faPref = toLowerAscii(trimAscii(cfg.flashAttn));
+    if (faPref != "on" && faPref != "off") faPref = "auto";
+
+    auto setCpu = [&](const std::string& label, const std::string& warn = "") {
+        res.effectiveBackend = label;
+        res.deviceArg = "none";
+        res.effectiveGpuLayers = 0;
+        res.disableMmprojOffload = true;
+        res.disableOpOffload = true;
+        res.flashAttnArg = (faPref == "on" || faPref == "off") ? faPref : "auto";
+        res.warning = warn;
+    };
+
+    if (mode == "cpu") {
+        setCpu("CPU");
+        return res;
+    }
+
+    if (mode == "npu") {
+        if (!overrideDev.empty()) {
+            res.effectiveBackend = "NPU";
+            res.deviceArg = overrideDev;
+            res.effectiveGpuLayers = offloadLayers;
+            res.flashAttnArg = faPref;
+            return res;
+        }
+        if (inv.hasRuntimeNpu()) {
+            res.effectiveBackend = "NPU";
+            res.deviceArg = inv.primaryNpuId();
+            res.effectiveGpuLayers = offloadLayers;
+            res.flashAttnArg = faPref;
+            return res;
+        }
+        setCpu("CPU (NPU fallback)",
+               "No NPU backend found in current llama-server build; running on CPU");
+        return res;
+    }
+
+    if (mode == "gpu") {
+        if (!overrideDev.empty()) {
+            res.effectiveBackend = "GPU";
+            res.deviceArg = overrideDev;
+            res.effectiveGpuLayers = offloadLayers;
+            res.flashAttnArg = (faPref == "off") ? "off" : "on";
+            return res;
+        }
+        if (inv.hasRuntimeGpu()) {
+            res.effectiveBackend = "GPU";
+            res.deviceArg = inv.primaryGpuId();
+            res.effectiveGpuLayers = offloadLayers;
+            res.flashAttnArg = (faPref == "off") ? "off" : "on";
+            return res;
+        }
+        if (inv.probed) {
+            setCpu("CPU (GPU fallback)",
+                   "No GPU compute device reported by llama-server; running on CPU");
+            return res;
+        }
+        res.effectiveBackend = "GPU";
+        res.deviceArg.clear();
+        res.effectiveGpuLayers = offloadLayers;
+        res.flashAttnArg = (faPref == "off") ? "off" : "on";
+        return res;
+    }
+
+    // mode == "auto"
+    if (!overrideDev.empty()) {
+        res.effectiveBackend = "Custom Device";
+        res.deviceArg = overrideDev;
+        res.effectiveGpuLayers = rawLayers;
+        res.flashAttnArg = faPref;
+        return res;
+    }
+    if (inv.hasRuntimeGpu()) {
+        res.effectiveBackend = "GPU";
+        res.deviceArg = inv.primaryGpuId();
+        res.effectiveGpuLayers = rawLayers;
+        res.flashAttnArg = (faPref == "off") ? "off" : "on";
+        return res;
+    }
+    if (inv.hasRuntimeNpu()) {
+        res.effectiveBackend = "NPU";
+        res.deviceArg = inv.primaryNpuId();
+        res.effectiveGpuLayers = rawLayers;
+        res.flashAttnArg = faPref;
+        return res;
+    }
+    if (inv.probed) {
+        setCpu("CPU");
+        return res;
+    }
+    res.effectiveBackend = "Auto";
+    res.deviceArg.clear();
+    res.effectiveGpuLayers = rawLayers;
+    res.flashAttnArg = (faPref == "off") ? "off" : "on";
+    return res;
+}
+
+std::string inferExternalServerLabel(const std::string& endpoint) {
+    std::string low = toLowerAscii(endpoint);
+    if (low.find(":11434") != std::string::npos || low.find("ollama") != std::string::npos) {
+        return "Ollama";
+    }
+    if (low.find(":1234") != std::string::npos || low.find("lmstudio") != std::string::npos) {
+        return "LM Studio";
+    }
+    return "External Local";
+}
 
 LocalRuntimeManager::~LocalRuntimeManager() {
     stopManagedLlama();
 }
 
-DetectedLocalRuntime LocalRuntimeManager::probeLocalServers(int managedPort,
-                                                            const std::atomic<bool>* cancelFlag) {
+DetectedLocalRuntime LocalRuntimeManager::probeExternalServers(const std::atomic<bool>* cancelFlag) {
     DetectedLocalRuntime res;
-    if (managedPort > 0 &&
-        probeOpenAiModels("http://127.0.0.1:" + std::to_string(managedPort), "llama-server", cancelFlag, res)) {
+    if (probeOpenAiModels("http://127.0.0.1:11434", "Ollama", "", cancelFlag, res)) {
         return res;
     }
-    if (probeOpenAiModels("http://127.0.0.1:11434", "Ollama", cancelFlag, res)) {
+    if (probeOpenAiModels("http://127.0.0.1:1234", "LM Studio", "", cancelFlag, res)) {
         return res;
     }
-    if (probeOpenAiModels("http://127.0.0.1:1234", "LM Studio", cancelFlag, res)) {
+    if (probeOpenAiModels("http://127.0.0.1:8080", "External llama-server", "", cancelFlag, res)) {
         return res;
     }
     return res;
+}
+
+DetectedLocalRuntime LocalRuntimeManager::probeLocalServers(int managedPort,
+                                                            const std::atomic<bool>* cancelFlag) {
+    DetectedLocalRuntime res;
+    if (probeOpenAiModels("http://127.0.0.1:11434", "Ollama", "", cancelFlag, res)) {
+        return res;
+    }
+    if (probeOpenAiModels("http://127.0.0.1:1234", "LM Studio", "", cancelFlag, res)) {
+        return res;
+    }
+    if (managedPort > 0 &&
+        probeOpenAiModels("http://127.0.0.1:" + std::to_string(managedPort), "llama-server", "", cancelFlag, res)) {
+        return res;
+    }
+    return res;
+}
+
+DetectedLocalRuntime LocalRuntimeManager::probeEndpointModels(const std::string& chatCompletionsEndpoint,
+                                                              const std::string& apiKey,
+                                                              const std::atomic<bool>* cancelFlag) {
+    DetectedLocalRuntime res;
+    std::string ep = trimAscii(chatCompletionsEndpoint);
+    if (ep.empty()) return res;
+
+    std::string base = ep;
+    size_t v1Pos = base.find("/v1/");
+    if (v1Pos != std::string::npos) {
+        base.resize(v1Pos);
+    } else {
+        while (!base.empty() && base.back() == '/') base.pop_back();
+    }
+    probeOpenAiModels(base, inferExternalServerLabel(ep), apiKey, cancelFlag, res);
+    return res;
+}
+
+HardwareAccelInventory LocalRuntimeManager::probeHardwareAccel(const std::string& serverExe,
+                                                               const std::atomic<bool>* cancelFlag) {
+    std::string exe = serverExe.empty() ? "runtime/llama-server.exe" : serverExe;
+    std::wstring exeW = resolvePathW(exe);
+
+    // Cache probed hardware inventory per resolved executable path to avoid repeated subprocess spawns
+    // on rapid Settings re-opens while still re-probing if the user picks a different llama-server.exe.
+    static std::mutex sCacheMu;
+    static std::wstring sCachedExeW;
+    static HardwareAccelInventory sCachedInv;
+    {
+        std::lock_guard<std::mutex> lock(sCacheMu);
+        if (sCachedInv.probed && sCachedExeW == exeW) {
+            return sCachedInv;
+        }
+    }
+
+    HardwareAccelInventory inv;
+    inv.systemNpuNames = detectSystemNpuDevices();
+
+    std::string out;
+    if (captureProcessOutput(exeW, L"--list-devices", 3500, cancelFlag, out)) {
+        inv.runtimeDevices = parseLlamaListDevicesOutput(out);
+    }
+    if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) {
+        return inv;
+    }
+    inv.probed = true;
+    {
+        std::lock_guard<std::mutex> lock(sCacheMu);
+        sCachedExeW = exeW;
+        sCachedInv = inv;
+    }
+    return inv;
 }
 
 bool LocalRuntimeManager::waitUntilHealthy(int port, int timeoutMs,
@@ -128,6 +541,7 @@ bool LocalRuntimeManager::isProcAliveLocked(HANDLE h) const {
 }
 
 bool LocalRuntimeManager::launchInstanceLocked(const InstanceSpec& spec,
+                                               const ResolvedAccelLaunch& accel,
                                                HANDLE& outProc,
                                                std::string& outStatus) {
     std::wstring exeW = resolvePathW(spec.serverExe);
@@ -139,10 +553,22 @@ bool LocalRuntimeManager::launchInstanceLocked(const InstanceSpec& spec,
         cmd += L" --mmproj \"" + resolvePathW(spec.mmprojPath) + L"\"";
     }
     cmd += L" --host 127.0.0.1 --port " + std::to_wstring(spec.port);
-    cmd += L" -ngl " + std::to_wstring(spec.gpuLayers);
+    if (!accel.deviceArg.empty()) {
+        cmd += L" --device " + utf8ToWide(accel.deviceArg);
+    }
+    cmd += L" -ngl " + std::to_wstring(accel.effectiveGpuLayers);
+    if (accel.disableMmprojOffload && !spec.mmprojPath.empty()) {
+        cmd += L" --no-mmproj-offload";
+    }
+    if (accel.disableOpOffload) {
+        cmd += L" --no-op-offload";
+    }
+    if (spec.cpuThreads > 0) {
+        cmd += L" -t " + std::to_wstring(spec.cpuThreads);
+    }
     cmd += L" -c " + std::to_wstring(spec.ctxSize > 0 ? spec.ctxSize : 4096);
     cmd += L" --alias " + utf8ToWide(alias);
-    cmd += L" --no-ui --parallel 1 --flash-attn on --reasoning off";
+    cmd += L" --no-ui --parallel 1 --flash-attn " + utf8ToWide(accel.flashAttnArg) + L" --reasoning off";
 
     ensureJobLocked();
 
@@ -174,7 +600,8 @@ bool LocalRuntimeManager::launchInstanceLocked(const InstanceSpec& spec,
     CloseHandle(pi.hThread);
     outProc = pi.hProcess;
 
-    outStatus = "Started local llama-server (" + alias + ") on port " + std::to_string(spec.port);
+    outStatus = "Started local llama-server (" + alias + ", " + accel.effectiveBackend +
+                ") on port " + std::to_string(spec.port);
     return true;
 }
 
@@ -214,6 +641,10 @@ void LocalRuntimeManager::startManagedLlamaAsync(const ManagedLlamaConfig& cfg, 
         wantPrimary.port = cfg.port > 0 ? cfg.port : 18080;
         wantPrimary.gpuLayers = cfg.gpuLayers;
         wantPrimary.ctxSize = cfg.ctxSize > 0 ? cfg.ctxSize : 4096;
+        wantPrimary.accelMode = cfg.accelMode;
+        wantPrimary.accelDevice = cfg.accelDevice;
+        wantPrimary.flashAttn = cfg.flashAttn;
+        wantPrimary.cpuThreads = cfg.cpuThreads;
     }
 
     InstanceSpec wantTranslate;
@@ -227,6 +658,10 @@ void LocalRuntimeManager::startManagedLlamaAsync(const ManagedLlamaConfig& cfg, 
         wantTranslate.port = tp;
         wantTranslate.gpuLayers = cfg.translateGpuLayers;
         wantTranslate.ctxSize = cfg.translateCtxSize > 0 ? cfg.translateCtxSize : 2048;
+        wantTranslate.accelMode = cfg.accelMode;
+        wantTranslate.accelDevice = cfg.accelDevice;
+        wantTranslate.flashAttn = cfg.flashAttn;
+        wantTranslate.cpuThreads = cfg.cpuThreads;
     }
 
     if (!wantPrimary.valid() && !wantTranslate.valid()) {
@@ -238,9 +673,25 @@ void LocalRuntimeManager::startManagedLlamaAsync(const ManagedLlamaConfig& cfg, 
         return;
     }
 
+    ManagedLlamaConfig cfgCopy = cfg;
     stopRequested_.store(false, std::memory_order_release);
-    startupThread_ = std::thread([this, wantPrimary, wantTranslate, onStatus = std::move(onStatus)]() {
-        auto ensureSlot = [&](bool isTranslate, const InstanceSpec& want, std::string& outErr) -> bool {
+    startupThread_ = std::thread([this, cfgCopy, wantPrimary, wantTranslate, onStatus = std::move(onStatus)]() {
+        // Probe available runtime compute devices once before launching
+        HardwareAccelInventory inv;
+        std::string probeExe = wantPrimary.valid() ? wantPrimary.serverExe : wantTranslate.serverExe;
+        if (toLowerAscii(cfgCopy.accelMode) != "cpu") {
+            inv = probeHardwareAccel(probeExe, &stopRequested_);
+        }
+        if (stopRequested_.load(std::memory_order_acquire)) return;
+
+        ResolvedAccelLaunch primaryAccel = resolveAccelLaunch(cfgCopy, false, inv);
+        ResolvedAccelLaunch transAccel = resolveAccelLaunch(cfgCopy, true, inv);
+        if (!primaryAccel.warning.empty()) {
+            logWarn(primaryAccel.warning);
+        }
+
+        auto ensureSlot = [&](bool isTranslate, const InstanceSpec& want, const ResolvedAccelLaunch& accel,
+                              std::string& outErr) -> bool {
             if (stopRequested_.load(std::memory_order_acquire)) return false;
 
             bool needLaunch = false;
@@ -279,7 +730,7 @@ void LocalRuntimeManager::startManagedLlamaAsync(const ManagedLlamaConfig& cfg, 
                 if (stopRequested_.load(std::memory_order_acquire)) return false;
                 HANDLE& hProc = isTranslate ? translateProc_ : primaryProc_;
                 InstanceSpec& curSpec = isTranslate ? runningTranslate_ : runningPrimary_;
-                launched = launchInstanceLocked(want, hProc, launchMsg);
+                launched = launchInstanceLocked(want, accel, hProc, launchMsg);
                 if (launched) curSpec = want;
             }
             if (!launched) {
@@ -295,7 +746,7 @@ void LocalRuntimeManager::startManagedLlamaAsync(const ManagedLlamaConfig& cfg, 
             }
             if (stopRequested_.load(std::memory_order_acquire)) return false;
 
-            // Warmup tiny 1-token request so GPU shaders/KV cache initialize before first user hover
+            // Warmup tiny 1-token request so GPU/NPU/CPU shaders & KV cache initialize before first user hover
             std::string chatUrl = "http://127.0.0.1:" + std::to_string(want.port) + "/v1/chat/completions";
             bool hasVision = !want.mmprojPath.empty();
             std::string body = hasVision
@@ -305,7 +756,8 @@ void LocalRuntimeManager::startManagedLlamaAsync(const ManagedLlamaConfig& cfg, 
                    R"(","max_tokens":1,"messages":[{"role":"user","content":"hi"}]})");
             httpPostJson(chatUrl, body, "", 30000, &stopRequested_);
             if (!stopRequested_.load(std::memory_order_acquire)) {
-                logInfo("Local llama-server (" + want.alias + ") warmup complete on port " + std::to_string(want.port));
+                logInfo("Local llama-server (" + want.alias + ", " + accel.effectiveBackend +
+                        ") warmup complete on port " + std::to_string(want.port));
             }
             return true;
         };
@@ -318,7 +770,7 @@ void LocalRuntimeManager::startManagedLlamaAsync(const ManagedLlamaConfig& cfg, 
         }
 
         std::string errPrimary;
-        bool okPrimary = ensureSlot(false, wantPrimary, errPrimary);
+        bool okPrimary = ensureSlot(false, wantPrimary, primaryAccel, errPrimary);
         if (stopRequested_.load(std::memory_order_acquire)) return;
 
         if (!okPrimary) {
@@ -326,21 +778,22 @@ void LocalRuntimeManager::startManagedLlamaAsync(const ManagedLlamaConfig& cfg, 
             return;
         }
 
+        const std::string accelTag = primaryAccel.effectiveBackend;
         if (wantTranslate.valid()) {
-            if (onStatus) onStatus(false, "Loading translator " + wantTranslate.alias + "...");
+            if (onStatus) onStatus(false, "Loading translator " + wantTranslate.alias + " (" + accelTag + ")...");
             std::string errTrans;
-            bool okTrans = ensureSlot(true, wantTranslate, errTrans);
+            bool okTrans = ensureSlot(true, wantTranslate, transAccel, errTrans);
             if (stopRequested_.load(std::memory_order_acquire)) return;
             if (!okTrans) {
                 if (onStatus) onStatus(false, "Translator Offline (" + (errTrans.empty() ? "Check VRAM" : errTrans) + ")");
                 return;
             }
             if (onStatus) {
-                onStatus(true, wantPrimary.alias + " + " + wantTranslate.alias + " (Local Ready)");
+                onStatus(true, wantPrimary.alias + " + " + wantTranslate.alias + " (Built-in · " + accelTag + ")");
             }
         } else {
             if (onStatus) {
-                onStatus(true, wantPrimary.alias + " (Local Ready)");
+                onStatus(true, wantPrimary.alias + " (Built-in · " + accelTag + ")");
             }
         }
     });

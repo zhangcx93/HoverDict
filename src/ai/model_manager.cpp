@@ -926,12 +926,12 @@ std::string ModelManager::matchActiveVisionId(const AppConfig& cfg,
 
 std::string ModelManager::matchActiveTranslateId(const AppConfig& cfg,
                                                  const std::vector<InstalledModel>& installed) const {
-    if (cfg.ai.mode != "local_split") return {};
     if (!cfg.ai.activeTranslateModelId.empty()) {
         for (const auto& m : installed) {
             if (m.id == cfg.ai.activeTranslateModelId) return m.id;
         }
     }
+    if (cfg.ai.mode != "local_split" && !cfg.ai.managedLlama.translateAutoStart) return {};
     std::string cfgPathNorm = normalizePathForCompare(cfg.ai.managedLlama.translateModelPath);
     std::string cfgFileNorm = toLowerAscii(extractFileName(cfg.ai.managedLlama.translateModelPath));
     std::string cfgAliasNorm = toLowerAscii(cfg.ai.translateModel);
@@ -950,6 +950,8 @@ std::string ModelManager::matchActiveTranslateId(const AppConfig& cfg,
 void ModelManager::applyLocalModelSelection(AppConfig& cfg,
                                             const InstalledModel* visionModel,
                                             const InstalledModel* translateModel) {
+    cfg.ai.enabled = true;
+    cfg.ai.provider = "builtin_local";
     if (cfg.ai.managedLlama.serverExe.empty()) {
         cfg.ai.managedLlama.serverExe = "runtime/llama-server.exe";
     }
@@ -967,6 +969,12 @@ void ModelManager::applyLocalModelSelection(AppConfig& cfg,
         cfg.ai.managedLlama.modelPath = visionModel->modelPath;
         cfg.ai.managedLlama.mmprojPath = visionModel->mmprojPath;
         cfg.ai.managedLlama.modelAlias = cfg.ai.model;
+    } else {
+        cfg.ai.activeVisionModelId.clear();
+        cfg.ai.managedLlama.autoStart = false;
+        cfg.ai.managedLlama.modelPath.clear();
+        cfg.ai.managedLlama.mmprojPath.clear();
+        cfg.ai.managedLlama.modelAlias.clear();
     }
 
     if (translateModel && (!visionModel || translateModel->id != visionModel->id)) {

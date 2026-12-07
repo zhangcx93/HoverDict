@@ -965,7 +965,8 @@ void MainWindow::renderToDC(HDC targetDc) {
                 rt_->FillRoundedRectangle(rr, brSurface.Get());
                 rt_->DrawRoundedRectangle(rr, brBorder.Get(), 1.0f);
                 drawText(L"AI Context & Translation", fmtSection_.Get(), D2D1::RectF(kPadX + 20.0f, cardTop + 16.0f, kPadX + 260.0f, cardTop + 36.0f), brAccentTxt.Get());
-                drawText(L"Analyzing with " + utf8ToWide(cfg_.ai.mode == "openai_api" ? cfg_.ai.cloudModel : cfg_.ai.model) + L"...",
+                std::string effModel = cfg_.ai.effectivePrimaryModel();
+                drawText(L"Analyzing with " + utf8ToWide(effModel.empty() ? "AI" : effModel) + L"...",
                          fmtBody_.Get(), D2D1::RectF(kPadX + 20.0f, cardTop + 40.0f, kPadX + contentW - 20.0f, cardTop + 64.0f), brMuted.Get());
                 y = cardTop + cardH + 16.0f;
             } else if (hasAi_ && ai_.ok) {

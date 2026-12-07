@@ -147,6 +147,19 @@ bool loadConfig(const std::wstring& path, AppConfig& cfg) {
         cfg.ai.translateModel = ai.get("translate_model").asStringOr(cfg.ai.translateModel);
         cfg.ai.translateApiKey = ai.get("translate_api_key").asStringOr(cfg.ai.translateApiKey);
 
+        bool hasExtFields = ai.has("external_endpoint") || ai.has("external_model");
+        cfg.ai.externalEndpoint = ai.get("external_endpoint").asStringOr(cfg.ai.externalEndpoint);
+        cfg.ai.externalModel = ai.get("external_model").asStringOr(cfg.ai.externalModel);
+        cfg.ai.externalApiKey = ai.get("external_api_key").asStringOr(cfg.ai.externalApiKey);
+        cfg.ai.externalTranslateEndpoint = ai.get("external_translate_endpoint").asStringOr(cfg.ai.externalTranslateEndpoint);
+        cfg.ai.externalTranslateModel = ai.get("external_translate_model").asStringOr(cfg.ai.externalTranslateModel);
+        cfg.ai.externalTranslateApiKey = ai.get("external_translate_api_key").asStringOr(cfg.ai.externalTranslateApiKey);
+        if (ai.has("external_vision_enabled")) {
+            cfg.ai.externalVisionEnabled = ai.get("external_vision_enabled").asBool(cfg.ai.externalVisionEnabled);
+        } else {
+            cfg.ai.externalVisionEnabled = cfg.ai.visionEnabled;
+        }
+
         cfg.ai.cloudEndpoint = ai.get("cloud_endpoint").asStringOr(cfg.ai.cloudEndpoint);
         cfg.ai.cloudModel = ai.get("cloud_model").asStringOr(cfg.ai.cloudModel);
         cfg.ai.cloudApiKey = ai.get("cloud_api_key").asStringOr(cfg.ai.cloudApiKey);
@@ -168,6 +181,23 @@ bool loadConfig(const std::wstring& path, AppConfig& cfg) {
             cfg.ai.managedLlama.gpuLayers = ml.get("gpu_layers").asInt(cfg.ai.managedLlama.gpuLayers);
             cfg.ai.managedLlama.ctxSize = ml.get("ctx_size").asInt(cfg.ai.managedLlama.ctxSize);
 
+            if (ml.has("accel_mode")) {
+                std::string am = toLowerAscii(trimAscii(ml.get("accel_mode").asString()));
+                if (am == "auto" || am == "gpu" || am == "npu" || am == "cpu") {
+                    cfg.ai.managedLlama.accelMode = am;
+                }
+            }
+            cfg.ai.managedLlama.accelDevice = trimAscii(ml.get("accel_device").asStringOr(cfg.ai.managedLlama.accelDevice));
+            if (ml.has("flash_attn")) {
+                std::string fa = toLowerAscii(trimAscii(ml.get("flash_attn").asString()));
+                if (fa == "auto" || fa == "on" || fa == "off") {
+                    cfg.ai.managedLlama.flashAttn = fa;
+                }
+            }
+            if (ml.has("cpu_threads")) {
+                cfg.ai.managedLlama.cpuThreads = std::max(0, std::min(256, ml.get("cpu_threads").asInt(0)));
+            }
+
             if (ml.has("translate_auto_start")) {
                 cfg.ai.managedLlama.translateAutoStart = ml.get("translate_auto_start").asBool(false);
             }
@@ -176,6 +206,36 @@ bool loadConfig(const std::wstring& path, AppConfig& cfg) {
             cfg.ai.managedLlama.translatePort = ml.get("translate_port").asInt(cfg.ai.managedLlama.translatePort);
             cfg.ai.managedLlama.translateGpuLayers = ml.get("translate_gpu_layers").asInt(cfg.ai.managedLlama.translateGpuLayers);
             cfg.ai.managedLlama.translateCtxSize = ml.get("translate_ctx_size").asInt(cfg.ai.managedLlama.translateCtxSize);
+        }
+
+        // Resolve explicit mutually-exclusive provider (with clean migration from legacy config.json)
+        if (ai.has("provider")) {
+            std::string p = toLowerAscii(trimAscii(ai.get("provider").asString()));
+            if (p == "builtin_local" || p == "external_local" || p == "cloud_api" || p == "off") {
+                cfg.ai.provider = p;
+            } else if (p == "openai_api") {
+                cfg.ai.provider = "cloud_api";
+            }
+        } else {
+            if (!cfg.ai.enabled || cfg.ai.mode == "off") {
+                cfg.ai.provider = "off";
+            } else if (cfg.ai.mode == "openai_api") {
+                cfg.ai.provider = "cloud_api";
+            } else if (!cfg.ai.managedLlama.autoStart) {
+                cfg.ai.provider = "external_local";
+                if (!hasExtFields) {
+                    if (!cfg.ai.endpoint.empty()) cfg.ai.externalEndpoint = cfg.ai.endpoint;
+                    if (!cfg.ai.model.empty()) cfg.ai.externalModel = cfg.ai.model;
+                    if (!cfg.ai.apiKey.empty()) cfg.ai.externalApiKey = cfg.ai.apiKey;
+                    if (cfg.ai.mode == "local_split") {
+                        cfg.ai.externalTranslateEndpoint = cfg.ai.translateEndpoint;
+                        cfg.ai.externalTranslateModel = cfg.ai.translateModel;
+                        cfg.ai.externalTranslateApiKey = cfg.ai.translateApiKey;
+                    }
+                }
+            } else {
+                cfg.ai.provider = "builtin_local";
+            }
         }
     }
 
@@ -210,6 +270,7 @@ bool saveConfig(const std::wstring& path, const AppConfig& cfg) {
 
     JsonValue ai = JsonValue::object();
     ai["enabled"] = cfg.ai.enabled;
+    ai["provider"] = aiProviderToString(cfg.ai.effectiveProvider());
     ai["mode"] = cfg.ai.mode;
     ai["vision_enabled"] = cfg.ai.visionEnabled;
     ai["active_vision_model_id"] = cfg.ai.activeVisionModelId;
@@ -221,6 +282,13 @@ bool saveConfig(const std::wstring& path, const AppConfig& cfg) {
     ai["translate_endpoint"] = cfg.ai.translateEndpoint;
     ai["translate_model"] = cfg.ai.translateModel;
     ai["translate_api_key"] = cfg.ai.translateApiKey;
+    ai["external_endpoint"] = cfg.ai.externalEndpoint;
+    ai["external_model"] = cfg.ai.externalModel;
+    ai["external_api_key"] = cfg.ai.externalApiKey;
+    ai["external_translate_endpoint"] = cfg.ai.externalTranslateEndpoint;
+    ai["external_translate_model"] = cfg.ai.externalTranslateModel;
+    ai["external_translate_api_key"] = cfg.ai.externalTranslateApiKey;
+    ai["external_vision_enabled"] = cfg.ai.externalVisionEnabled;
     ai["cloud_endpoint"] = cfg.ai.cloudEndpoint;
     ai["cloud_model"] = cfg.ai.cloudModel;
     ai["cloud_api_key"] = cfg.ai.cloudApiKey;
@@ -238,6 +306,10 @@ bool saveConfig(const std::wstring& path, const AppConfig& cfg) {
     ml["port"] = cfg.ai.managedLlama.port;
     ml["gpu_layers"] = cfg.ai.managedLlama.gpuLayers;
     ml["ctx_size"] = cfg.ai.managedLlama.ctxSize;
+    ml["accel_mode"] = cfg.ai.managedLlama.accelMode;
+    ml["accel_device"] = cfg.ai.managedLlama.accelDevice;
+    ml["flash_attn"] = cfg.ai.managedLlama.flashAttn;
+    ml["cpu_threads"] = cfg.ai.managedLlama.cpuThreads;
     ml["translate_auto_start"] = cfg.ai.managedLlama.translateAutoStart;
     ml["translate_model_path"] = cfg.ai.managedLlama.translateModelPath;
     ml["translate_model_alias"] = cfg.ai.managedLlama.translateModelAlias;

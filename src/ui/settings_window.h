@@ -1,13 +1,13 @@
 #pragma once
 
+#include "ai/local_runtime.h"
 #include "ai/model_manager.h"
 #include "common/types.h"
-#include "ui/design_system.h"
+#include "ui/d2d_widgets.h"
+#include "ui/settings/advanced_settings_dialog.h"
+#include "ui/settings/model_dialogs.h"
 
 #include <windows.h>
-#include <d2d1.h>
-#include <dwrite.h>
-#include <wrl/client.h>
 
 #include <atomic>
 #include <deque>
@@ -37,24 +37,19 @@ public:
     void close();
     bool isOpen() const { return hwnd_ != nullptr; }
     HWND hwnd() const { return hwnd_; }
+    HWND advancedDialogHwnd() const { return advDlg_ ? advDlg_->hwnd() : nullptr; }
 
     // For QA automation / navigation
     void selectTab(int tabIndex);
+    void selectProviderForQa(int providerIndex);
     void openAdvancedModalForQa(bool open);
 
 private:
     enum class Tab {
-        AiModels = 0,
+        AiSetup = 0,
         Library = 1,
         General = 2,
         Dictionaries = 3
-    };
-
-    enum class ModalKind {
-        None = 0,
-        Advanced = 1,
-        AddManual = 2,
-        ConfirmDelete = 3
     };
 
     enum class DropdownKind {
@@ -66,11 +61,11 @@ private:
     };
 
     struct ClickTarget {
-        int kind = 0;       // Action kind enum (in .cpp)
-        int index = -1;     // Card / list / quant index
-        std::string strArg; // Model ID or repo ID
-        RectF rect{};       // In scrolled body coords (or window coords when sticky=true)
-        bool sticky = false;// True for sidebar, header, footer, dropdown, modal rects
+        int kind = 0;
+        int index = -1;
+        std::string strArg;
+        RectF rect{};
+        bool sticky = false;
     };
 
     struct DropdownItem {
@@ -82,17 +77,20 @@ private:
 
     struct AsyncMsg {
         enum class Type {
-            AutoDetect,
+            AutoDetectExternal,
             TestConn,
+            HwProbe,
             MarketSearch,
             MarketInspect,
             DownloadUpdate
         } type = Type::TestConn;
 
         bool ok = false;
+        int connTarget = 0; // 0=builtin, 1=external, 2=cloud
         std::string text;
         std::string endpoint;
         std::string suggestedModel;
+        HardwareAccelInventory hwInv;
         std::vector<MarketSearchHit> searchHits;
         MarketRepoInspect inspect;
         DownloadStateSnapshot dlSnap;
@@ -105,51 +103,83 @@ private:
         std::deque<AsyncMsg> items;
     };
 
+    struct LayoutMetrics {
+        float contentX = 0.0f;
+        float cardLeft = 0.0f;
+        float cardW = 0.0f;
+        float ix = 0.0f;
+        float innerW = 0.0f;
+        float footerTop = 0.0f;
+    };
+
+    // Win32 window plumbing (settings_window.cpp)
     static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     static LRESULT CALLBACK editSubProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
                                         UINT_PTR uid, DWORD_PTR refData);
     LRESULT handleMessage(UINT msg, WPARAM wParam, LPARAM lParam);
-
-    bool initD2D();
-    bool ensureBackBuffer(int wPx, int hPx);
-    void releaseRenderTarget();
     void updateThemeVisuals();
-
     void createEditControls();
     void destroyEditControls();
-    void populateFromConfig(const AppConfig& cfg);
-    void refreshInstalledModels();
-    void syncCloudEditsFromConfig();
-    void saveCloudEditsToConfig();
-    void syncAdvancedEditsFromConfig();
-    void saveAdvancedEditsToConfig();
-    void applyInstalledSelectionToWorkingConfig();
-    AppConfig buildFinalConfig();
-
     void computeLayout();
     void positionNativeEdits();
     void renderToDC(HDC targetDc);
-
+    void renderSidebar(const ui::UiPainter& p) const;
+    void renderHeader(const ui::UiPainter& p, const LayoutMetrics& m) const;
+    void renderFooter(const ui::UiPainter& p, const LayoutMetrics& m) const;
+    void renderDropdown(const ui::UiPainter& p) const;
     void openDropdown(DropdownKind kind, const RectF& anchorDocRect);
     void closeDropdown();
-    void openModal(ModalKind kind);
-    void closeModal();
-
+    void openAdvancedDialog();
+    void openAddManualDialog();
+    void openConfirmDeleteDialog(const InstalledModel& model);
+    void closeAllChildDialogs();
     void handleClickTarget(const ClickTarget& ct);
     void handleDropdownPick(int idx);
+
+    // Target helpers shared across tab files
+    void addTarget(int kind, const RectF& r, bool sticky = false, int idx = -1, std::string arg = {});
+    bool isTargetHovered(int kind, int idx = -1, const std::string& arg = "") const;
+    std::vector<ui::SegmentItem> collectSegments(int actionKind, int count) const;
+
+    // Tab-specific layout / render / actions
+    // AI Setup tab (settings_tab_ai.cpp)
+    float layoutAiSetupTab(const LayoutMetrics& m, float y);
+    void renderAiSetupTab(const ui::UiPainter& p, const LayoutMetrics& m) const;
+    bool handleAiSetupAction(const ClickTarget& ct);
+
+    // Model Library tab (settings_tab_library.cpp)
+    float layoutLibraryTab(const LayoutMetrics& m, float y);
+    void renderLibraryTab(const ui::UiPainter& p, const LayoutMetrics& m) const;
+    bool handleLibraryAction(const ClickTarget& ct);
+
+    // General & Dictionaries tabs (settings_tab_general.cpp)
+    float layoutGeneralTab(const LayoutMetrics& m, float y);
+    void renderGeneralTab(const ui::UiPainter& p, const LayoutMetrics& m) const;
+    float layoutDictionariesTab(const LayoutMetrics& m, float y);
+    void renderDictionariesTab(const ui::UiPainter& p, const LayoutMetrics& m) const;
+    bool handleGeneralOrDictAction(const ClickTarget& ct);
+
+    // Config state & async operations (settings_config.cpp)
+    void populateFromConfig(const AppConfig& cfg);
+    void refreshInstalledModels();
+    void syncExternalEditsFromConfig();
+    void saveExternalEditsToConfig();
+    void syncCloudEditsFromConfig();
+    void saveCloudEditsToConfig();
+    void applyBuiltinSelectionToWorkingConfig();
+    AppConfig buildFinalConfig();
+    const InstalledModel* findInstalledById(const std::string& id) const;
+    std::string describePipelineUtf8(const AppConfig& cfg) const;
+    std::string currentSelectedPipelineUtf8() const;
+    bool hasPendingAiChanges() const;
+    void startHardwareProbe();
+    void triggerExternalAutoDetect();
+    void triggerProviderTestConnection();
     void startMarketLookup();
     void startMarketInspect(const std::string& repoId, const std::string& quantHint);
     void startOfficialDownload(const OfficialModelSpec& spec);
     void startMarketDownload();
-    void executeManualAdd();
-    void executeConfirmedDelete(bool deleteFilesOnDisk);
-    void triggerAutoDetect();
-    void triggerTestConnection();
     void drainAsyncMailbox();
-
-    // Helpers
-    const InstalledModel* findInstalledById(const std::string& id) const;
-    std::string activePipelineSummaryUtf8() const;
 
     HWND hwnd_ = nullptr;
     HINSTANCE hInst_ = nullptr;
@@ -163,141 +193,106 @@ private:
     std::unique_ptr<ModelManager> ownedModelMgr_;
     std::shared_ptr<AsyncMailbox> mailbox_;
 
+    std::unique_ptr<AdvancedSettingsDialog> advDlg_;
+    std::unique_ptr<AddManualModelDialog> manualDlg_;
+    std::unique_ptr<ConfirmDeleteDialog> deleteDlg_;
+
+    AppConfig savedCfg_;
     AppConfig workingCfg_;
     ApplyCallback onApply_;
     BeforeDeleteCallback onBeforeDelete_;
 
-    // Navigation & overlays
-    Tab activeTab_ = Tab::AiModels;
-    ModalKind activeModal_ = ModalKind::None;
+    Tab activeTab_ = Tab::AiSetup;
+    int librarySubTab_ = 0; // 0=Installed, 1=Official Catalog, 2=Hugging Face
     DropdownKind activeDropdown_ = DropdownKind::None;
     std::vector<DropdownItem> dropItems_;
-    RectF dropRect_{}; // Window coordinates
+    RectF dropRect_{};
     int dropHoverIdx_ = -1;
 
-    // Installed & catalog UI state
     std::vector<InstalledModel> installedModels_;
     uint64_t totalStorageBytes_ = 0;
-    int catalogFilter_ = 0; // 0=All, 1=VLM, 2=Translators
+    int catalogFilter_ = 0;
     DownloadStateSnapshot dlSnap_;
+    HardwareAccelInventory hwInv_;
 
-    // Selected local pipeline state
-    int topAiMode_ = 0; // 0=Local Models, 1=Cloud API, 2=Offline Only
+    AiProvider activeProvider_ = AiProvider::BuiltinLocal;
     std::string selectedVisionId_;
-    std::string selectedTranslateId_; // Empty = Same as Vision (All-in-One)
-    bool useExternalLocal_ = false;   // Toggled in Advanced Config modal
+    std::string selectedTranslateId_;
+    int accelIdx_ = 0;
 
-    // General & Dictionary state
+    std::wstring builtinStatusText_;
+    int builtinStatusKind_ = 0;
+    std::wstring externalStatusText_;
+    int externalStatusKind_ = 0;
+    std::wstring cloudStatusText_;
+    int cloudStatusKind_ = 0;
+
     int shortcutIdx_ = 0;
-    int themeIdx_ = 0;        // 0=Auto, 1=Dark, 2=Light
+    int themeIdx_ = 0;
     int targetLangIdx_ = 0;
-    int ttsAccentIdx_ = 0;    // 0=US, 1=UK
+    int ttsAccentIdx_ = 0;
     bool prefetchOn_ = true;
     bool autoRead_ = false;
     bool autoDismiss_ = true;
-    bool visionOn_ = true;
     std::vector<std::string> dictList_;
     int selectedDictIdx_ = -1;
 
-    // Market search / inspect state (Model Library tab)
     bool marketBusy_ = false;
     std::wstring marketStatus_;
-    int marketStatusKind_ = 0; // 0=muted, 1=info, 2=success, 3=error
+    int marketStatusKind_ = 0;
     std::vector<MarketSearchHit> marketSearchHits_;
     MarketRepoInspect marketInspect_;
     int selectedQuantIdx_ = 0;
     bool marketIncludeVision_ = true;
     bool marketDedicatedMt_ = false;
 
-    // Advanced modal status
-    std::wstring advStatusText_;
-    int advStatusKind_ = 0;
-    std::wstring cloudStatusText_;
-    int cloudStatusKind_ = 0;
-
-    // Manual add modal state
-    int manualRoleIdx_ = 0; // 0=VLM, 1=Translator
-    bool manualDedicatedMt_ = false;
-    std::wstring manualError_;
-
-    // Confirm delete modal state
-    InstalledModel pendingDeleteModel_;
-    std::wstring deleteError_;
-
-    // Toast / inline feedback banner
     std::wstring footerNotice_;
     int footerNoticeKind_ = 0;
 
-    // Layout & geometry (DIPs)
     bool dark_ = true;
     float dpiScale_ = 1.0f;
     float clientW_ = 940.0f;
-    float clientH_ = 670.0f;
+    float clientH_ = 672.0f;
     float sidebarW_ = 204.0f;
     float scrollY_ = 0.0f;
     float maxScrollY_ = 0.0f;
     float bodyContentH_ = 0.0f;
 
-    // Dynamic click targets rebuilt on computeLayout()
     std::vector<ClickTarget> targets_;
     int hoveredTargetIdx_ = -1;
 
-    // Modal frame rect (window DIPs)
-    RectF modalCardRect_{};
-
-    // Native borderless EDIT controls + their current target frames
     HWND edHoldMs_ = nullptr;
+    HWND edExtEndpoint_ = nullptr;
+    HWND edExtModel_ = nullptr;
+    HWND edExtTransEp_ = nullptr;
+    HWND edExtTransModel_ = nullptr;
+    HWND edExtApiKey_ = nullptr;
     HWND edCloudEndpoint_ = nullptr;
     HWND edCloudModel_ = nullptr;
     HWND edCloudApiKey_ = nullptr;
     HWND edMarketQuery_ = nullptr;
 
-    // Advanced Config modal EDIT controls
-    HWND edAdvEndpoint_ = nullptr;
-    HWND edAdvModel_ = nullptr;
-    HWND edAdvApiKey_ = nullptr;
-    HWND edAdvTransEp_ = nullptr;
-    HWND edAdvTransModel_ = nullptr;
-    HWND edAdvGpuLayers_ = nullptr;
-    HWND edAdvCtxSize_ = nullptr;
-    HWND edAdvPort_ = nullptr;
-    HWND edAdvTransPort_ = nullptr;
-    HWND edAdvHfMirror_ = nullptr;
-    HWND edAdvHfToken_ = nullptr;
-
-    // Manual Add modal EDIT controls
-    HWND edManualName_ = nullptr;
-    HWND edManualModelPath_ = nullptr;
-    HWND edManualMmprojPath_ = nullptr;
-
-    // Computed EDIT frame rects (body-doc coords for non-modal, window coords for modal)
     RectF rEdHoldMs_{};
+    RectF rEdExtEndpoint_{};
+    RectF rEdExtModel_{};
+    RectF rEdExtTransEp_{};
+    RectF rEdExtTransModel_{};
+    RectF rEdExtApiKey_{};
     RectF rEdCloudEndpoint_{};
     RectF rEdCloudModel_{};
     RectF rEdCloudApiKey_{};
     RectF rEdMarketQuery_{};
 
-    RectF rEdAdvEndpoint_{};
-    RectF rEdAdvModel_{};
-    RectF rEdAdvApiKey_{};
-    RectF rEdAdvTransEp_{};
-    RectF rEdAdvTransModel_{};
-    RectF rEdAdvGpuLayers_{};
-    RectF rEdAdvCtxSize_{};
-    RectF rEdAdvPort_{};
-    RectF rEdAdvTransPort_{};
-    RectF rEdAdvHfMirror_{};
-    RectF rEdAdvHfToken_{};
-
-    RectF rEdManualName_{};
-    RectF rEdManualModelPath_{};
-    RectF rEdManualMmprojPath_{};
-
-    // Computed layout geometry for rendering
-    RectF rPipelineCard_{};
+    RectF rEffectiveBanner_{};
+    RectF rProviderCard_{};
+    RectF rProviderTiles_[4]{};
+    RectF rConfigCard_{};
     RectF rVisionPicker_{};
     RectF rTranslatePicker_{};
+    RectF rAccelSection_{};
+
     RectF rStorageCard_{};
+    RectF rLibrarySubTabs_{};
     RectF rInstalledCard_{};
     RectF rMarketCard_{};
     RectF rGeneralCard1_{};
@@ -312,12 +307,11 @@ private:
         int catalogIdx = 0;
         RectF cardRect{};
         RectF actionBtnRect{};
-        RectF secondaryBtnRect{};
         RectF progressBarRect{};
         bool isInstalled = false;
         bool isDownloading = false;
-        bool isActiveVision = false;
-        bool isActiveTranslate = false;
+        bool isInUseVision = false;
+        bool isInUseTranslate = false;
         uint64_t installedBytes = 0;
     };
     std::vector<CatalogCardLayout> catalogCards_;
@@ -325,10 +319,9 @@ private:
     struct InstalledRowLayout {
         int installedIdx = 0;
         RectF rowRect{};
-        RectF useBtnRect{};
         RectF deleteBtnRect{};
-        bool isActiveVision = false;
-        bool isActiveTranslate = false;
+        bool isInUseVision = false;
+        bool isInUseTranslate = false;
     };
     std::vector<InstalledRowLayout> installedRows_;
 
@@ -343,27 +336,7 @@ private:
     RectF rMarketVisionToggle_{};
     RectF rMarketMtToggle_{};
 
-    // Direct2D / DirectWrite resources
-    Microsoft::WRL::ComPtr<ID2D1Factory> d2dFactory_;
-    Microsoft::WRL::ComPtr<ID2D1DCRenderTarget> rt_;
-    Microsoft::WRL::ComPtr<IDWriteFactory> dwrite_;
-    HDC backDc_ = nullptr;
-    HBITMAP backBmp_ = nullptr;
-    HGDIOBJ backOldBmp_ = nullptr;
-    int backW_ = 0;
-    int backH_ = 0;
-
-    Microsoft::WRL::ComPtr<IDWriteTextFormat> fmtTitle_;
-    Microsoft::WRL::ComPtr<IDWriteTextFormat> fmtSubtitle_;
-    Microsoft::WRL::ComPtr<IDWriteTextFormat> fmtSection_;
-    Microsoft::WRL::ComPtr<IDWriteTextFormat> fmtCardTitle_;
-    Microsoft::WRL::ComPtr<IDWriteTextFormat> fmtLabel_;
-    Microsoft::WRL::ComPtr<IDWriteTextFormat> fmtBody_;
-    Microsoft::WRL::ComPtr<IDWriteTextFormat> fmtBodyWrap_;
-    Microsoft::WRL::ComPtr<IDWriteTextFormat> fmtSmall_;
-    Microsoft::WRL::ComPtr<IDWriteTextFormat> fmtSmallNoWrap_;
-    Microsoft::WRL::ComPtr<IDWriteTextFormat> fmtBadge_;
-    Microsoft::WRL::ComPtr<IDWriteTextFormat> fmtBigMetric_;
+    ui::D2DSurface surface_;
 };
 
 } // namespace hoverdict

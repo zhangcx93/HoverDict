@@ -34,7 +34,7 @@ add_library(hoverdict_core STATIC
     src/ui/popup_layout.cpp
 )
 target_include_directories(hoverdict_core PUBLIC src)
-target_link_libraries(hoverdict_core PUBLIC miniz_core winhttp shlwapi user32)
+target_link_libraries(hoverdict_core PUBLIC miniz_core winhttp shlwapi user32 setupapi)
 target_compile_definitions(hoverdict_core PUBLIC UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
 
 # Main executable
@@ -44,10 +44,19 @@ add_executable(HoverDict WIN32
     src/ocr/winrt_ocr.cpp
     src/audio/tts_engine.cpp
     src/ui/design_system.cpp
+    src/ui/d2d_widgets.cpp
     src/ui/popup_window.cpp
     src/ui/main_window.cpp
     src/ui/tray_icon.cpp
-    src/ui/settings_window.cpp
+    src/ui/settings/native_modal_dialog.cpp
+    src/ui/settings/advanced_settings_dialog.cpp
+    src/ui/settings/model_dialogs.cpp
+    src/ui/settings/settings_window.cpp
+    src/ui/settings/settings_chrome.cpp
+    src/ui/settings/settings_config.cpp
+    src/ui/settings/settings_tab_ai.cpp
+    src/ui/settings/settings_tab_library.cpp
+    src/ui/settings/settings_tab_general.cpp
     resources/app.rc
 )
 

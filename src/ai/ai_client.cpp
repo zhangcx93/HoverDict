@@ -1,5 +1,6 @@
 #include "ai/ai_client.h"
 #include "ai/http_client.h"
+#include "ai/local_runtime.h"
 #include "ai/model_manager.h"
 #include "common/json_lite.h"
 #include "common/log.h"
@@ -644,21 +645,30 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
     auto t0 = std::chrono::steady_clock::now();
     AiExplainResult res;
 
-    if (!cfg.ai.enabled || cfg.ai.mode == "off") {
+    const AiProvider prov = cfg.ai.effectiveProvider();
+    if (prov == AiProvider::Off) {
         res.errorMessage = "AI disabled";
         return res;
     }
 
     const std::string targetLang = cfg.targetLanguage.empty() ? "Simplified Chinese" : cfg.targetLanguage;
 
-    // Resolve active mode endpoints
-    bool isCloud = (cfg.ai.mode == "openai_api");
-    bool isSplit = (cfg.ai.mode == "local_split");
+    // Resolve exclusively from the active provider
+    bool isCloud = (prov == AiProvider::CloudApi);
+    bool isExternal = (prov == AiProvider::ExternalLocal);
+    bool isSplit = cfg.ai.effectiveIsSplit();
 
-    std::string primaryEndpoint = isCloud ? cfg.ai.cloudEndpoint : cfg.ai.endpoint;
-    std::string primaryModel    = isCloud ? cfg.ai.cloudModel    : cfg.ai.model;
-    std::string primaryKey      = isCloud ? cfg.ai.cloudApiKey   : cfg.ai.apiKey;
-    bool useVision              = isCloud ? cfg.ai.cloudVisionEnabled : cfg.ai.visionEnabled;
+    std::string primaryEndpoint = cfg.ai.effectivePrimaryEndpoint();
+    std::string primaryModel    = cfg.ai.effectivePrimaryModel();
+    std::string primaryKey      = cfg.ai.effectivePrimaryApiKey();
+    bool useVision              = cfg.ai.effectiveVisionEnabled();
+
+    std::string transEndpoint   = cfg.ai.effectiveTranslateEndpoint();
+    std::string transModel      = cfg.ai.effectiveTranslateModel();
+    std::string transKey        = cfg.ai.effectiveTranslateApiKey();
+
+    std::string sourceTag = isCloud ? "API"
+                          : (isExternal ? inferExternalServerLabel(primaryEndpoint) : "Built-in");
 
     if (primaryEndpoint.empty() || primaryModel.empty()) {
         res.errorMessage = "AI endpoint/model not configured";
@@ -667,7 +677,7 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
 
     const std::vector<uint8_t>* imgPtr = (useVision && !markedRoiJpeg.empty()) ? &markedRoiJpeg : nullptr;
 
-    if (isSplit && !cfg.ai.translateEndpoint.empty() && !cfg.ai.translateModel.empty()) {
+    if (isSplit && !transEndpoint.empty() && !transModel.empty()) {
         // ---- TWO-STAGE LOCAL PIPELINE ----
         // Stage 1: Vision model inspects cursor-marked ROI image to extract exact word, complete sentence,
         // and concise contextual meaning grounded in the screenshot pixels.
@@ -714,10 +724,10 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
             return res;
         }
 
-        const bool useDedicatedMt = cfg.ai.translateIsDedicatedMt || isDedicatedMtModelName(cfg.ai.translateModel);
+        const bool useDedicatedMt = (!isExternal && cfg.ai.translateIsDedicatedMt) || isDedicatedMtModelName(transModel);
         const std::string srcSentence = refined.sentence.empty() ? refined.word : refined.sentence;
-        std::string splitLabel = "Split · " + cfg.ai.translateModel;
-        if (splitLabel.size() > 26) splitLabel = "Local VLM + MT";
+        std::string splitLabel = sourceTag + " Split · " + transModel;
+        if (splitLabel.size() > 28) splitLabel = sourceTag + " Split";
 
         if (useDedicatedMt) {
             // Stage 2A: Native delimiter-preserving prompt for dedicated MT models (e.g. Hy-MT3 1.8B / 7B / 30B-A3B)
@@ -730,7 +740,7 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
                 markedSrc;
 
             std::string tOut, tErr;
-            if (callChatCompletion(cfg.ai.translateEndpoint, cfg.ai.translateModel, cfg.ai.translateApiKey,
+            if (callChatCompletion(transEndpoint, transModel, transKey,
                                    "", mtUser, nullptr, 512,
                                    cfg.ai.timeoutMs, cancelFlag, tOut, tErr, false)) {
                 std::string cleanTrans = stripThinkBlocks(tOut);
@@ -786,7 +796,7 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
             std::string transUser = "Target word: " + refined.word + "\nSentence: " + srcSentence;
 
             std::string tOut, tErr;
-            if (callChatCompletion(cfg.ai.translateEndpoint, cfg.ai.translateModel, cfg.ai.translateApiKey,
+            if (callChatCompletion(transEndpoint, transModel, transKey,
                                    transSys, transUser, nullptr, 512,
                                    cfg.ai.timeoutMs, cancelFlag, tOut, tErr, true)) {
                 if (parseAiExplainJson(tOut, refined, res)) {
@@ -844,11 +854,9 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
                                sysPrompt, userPrompt, imgPtr, 512,
                                cfg.ai.timeoutMs, cancelFlag, llmText, err)) {
             if (parseAiExplainJson(llmText, ocrHit, res)) {
-                res.providerLabel = isCloud ? ("API · " + primaryModel)
-                                            : (imgPtr ? ("Local VLM · " + primaryModel)
-                                                      : ("Local · " + primaryModel));
-                if (res.providerLabel.size() > 26) {
-                    res.providerLabel = isCloud ? "OpenAI API" : (imgPtr ? "Local VLM" : "Local LLM");
+                res.providerLabel = sourceTag + " · " + primaryModel;
+                if (res.providerLabel.size() > 28) {
+                    res.providerLabel = isCloud ? "Cloud API" : (imgPtr ? (sourceTag + " VLM") : sourceTag);
                 }
             } else {
                 logWarn("Unparseable model output: " + llmText.substr(0, 240));
@@ -876,21 +884,29 @@ AiExplainResult AiClient::explainOrTranslateText(const AppConfig& cfg,
     std::string trimmed = trimAscii(inputText);
     if (trimmed.empty()) return res;
 
-    if (!cfg.ai.enabled || cfg.ai.mode == "off") {
+    const AiProvider prov = cfg.ai.effectiveProvider();
+    if (prov == AiProvider::Off) {
         res.errorMessage = "AI mode is turned off in Settings";
         return res;
     }
 
     const std::string targetLang = cfg.targetLanguage.empty() ? "Simplified Chinese" : cfg.targetLanguage;
-    bool isCloud = (cfg.ai.mode == "openai_api");
-    bool isSplit = (cfg.ai.mode == "local_split");
+    bool isCloud = (prov == AiProvider::CloudApi);
+    bool isExternal = (prov == AiProvider::ExternalLocal);
+    bool isSplit = cfg.ai.effectiveIsSplit();
 
-    std::string endpoint = isCloud ? cfg.ai.cloudEndpoint
-                         : (isSplit && !cfg.ai.translateEndpoint.empty() ? cfg.ai.translateEndpoint : cfg.ai.endpoint);
-    std::string model    = isCloud ? cfg.ai.cloudModel
-                         : (isSplit && !cfg.ai.translateModel.empty() ? cfg.ai.translateModel : cfg.ai.model);
-    std::string apiKey   = isCloud ? cfg.ai.cloudApiKey
-                         : (isSplit ? cfg.ai.translateApiKey : cfg.ai.apiKey);
+    std::string primaryEp = cfg.ai.effectivePrimaryEndpoint();
+    std::string primaryMd = cfg.ai.effectivePrimaryModel();
+    std::string primaryKey = cfg.ai.effectivePrimaryApiKey();
+    std::string transEp = cfg.ai.effectiveTranslateEndpoint();
+    std::string transMd = cfg.ai.effectiveTranslateModel();
+    std::string transKey = cfg.ai.effectiveTranslateApiKey();
+
+    std::string endpoint = (isSplit && !transEp.empty()) ? transEp : primaryEp;
+    std::string model    = (isSplit && !transMd.empty()) ? transMd : primaryMd;
+    std::string apiKey   = isSplit ? transKey : primaryKey;
+    std::string sourceTag = isCloud ? "API"
+                          : (isExternal ? inferExternalServerLabel(primaryEp) : "Built-in");
 
     if (endpoint.empty() || model.empty()) {
         res.errorMessage = "AI endpoint/model not configured";
@@ -899,13 +915,13 @@ AiExplainResult AiClient::explainOrTranslateText(const AppConfig& cfg,
 
     bool looksLikeSentence = (trimmed.find(' ') != std::string::npos) || containsCjkChars(trimmed);
     bool useDedicatedMt = (!isCloud && isSplit &&
-                           (cfg.ai.translateIsDedicatedMt || isDedicatedMtModelName(model)));
+                           ((!isExternal && cfg.ai.translateIsDedicatedMt) || isDedicatedMtModelName(model)));
 
     // For single-word dictionary examples, dedicated MT models aren't encyclopedias -> use primary VLM/LLM instead
-    if (!looksLikeSentence && useDedicatedMt && !cfg.ai.endpoint.empty() && !cfg.ai.model.empty()) {
-        endpoint = cfg.ai.endpoint;
-        model = cfg.ai.model;
-        apiKey = cfg.ai.apiKey;
+    if (!looksLikeSentence && useDedicatedMt && !primaryEp.empty() && !primaryMd.empty()) {
+        endpoint = primaryEp;
+        model = primaryMd;
+        apiKey = primaryKey;
         useDedicatedMt = false;
     }
 
@@ -921,8 +937,8 @@ AiExplainResult AiClient::explainOrTranslateText(const AppConfig& cfg,
             res.ok = true;
             res.sentence.text = trimmed;
             res.translation.text = stripThinkBlocks(llmText);
-            res.providerLabel = "Local MT · " + model;
-            if (res.providerLabel.size() > 26) res.providerLabel = "Local MT";
+            res.providerLabel = sourceTag + " MT · " + model;
+            if (res.providerLabel.size() > 28) res.providerLabel = sourceTag + " MT";
         } else {
             res.errorMessage = err;
         }
@@ -959,14 +975,14 @@ AiExplainResult AiClient::explainOrTranslateText(const AppConfig& cfg,
                     res.sentence.text = trimmed;
                     res.sentence.highlights.clear();
                 }
-                res.providerLabel = isCloud ? ("API · " + model) : ("Local · " + model);
-                if (res.providerLabel.size() > 26) res.providerLabel = isCloud ? "OpenAI API" : "Local AI";
+                res.providerLabel = sourceTag + " · " + model;
+                if (res.providerLabel.size() > 28) res.providerLabel = isCloud ? "Cloud API" : sourceTag;
             } else {
                 // Graceful raw text fallback if model didn't wrap in JSON
                 res.ok = true;
                 res.sentence.text = trimmed;
                 res.translation.text = stripThinkBlocks(llmText);
-                res.providerLabel = isCloud ? "OpenAI API" : "Local AI";
+                res.providerLabel = isCloud ? "Cloud API" : sourceTag;
             }
         } else {
             res.errorMessage = err;

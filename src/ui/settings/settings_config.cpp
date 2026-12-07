@@ -1,0 +1,572 @@
+#include "ui/settings_window.h"
+#include "ui/settings/settings_presets.h"
+#include "ai/ai_client.h"
+#include "common/utf8.h"
+
+#include <algorithm>
+#include <cstdlib>
+#include <thread>
+
+namespace hoverdict {
+
+using namespace settings_ui;
+
+void SettingsWindow::refreshInstalledModels() {
+    if (!modelMgr_) return;
+    installedModels_ = modelMgr_->scanInstalledModels();
+    totalStorageBytes_ = modelMgr_->totalManagedStorageBytes(installedModels_);
+
+    if (!selectedVisionId_.empty() && !findInstalledById(selectedVisionId_)) {
+        selectedVisionId_.clear();
+    }
+    if (!selectedTranslateId_.empty() && !findInstalledById(selectedTranslateId_)) {
+        selectedTranslateId_.clear();
+    }
+}
+
+const InstalledModel* SettingsWindow::findInstalledById(const std::string& id) const {
+    if (id.empty()) return nullptr;
+    for (const auto& m : installedModels_) {
+        if (m.id == id) return &m;
+    }
+    return nullptr;
+}
+
+void SettingsWindow::populateFromConfig(const AppConfig& cfg) {
+    refreshInstalledModels();
+
+    shortcutIdx_ = 0;
+    const auto& presets = shortcutPresets();
+    for (size_t i = 0; i < presets.size(); ++i) {
+        if (presets[i].vks == cfg.shortcutVks) { shortcutIdx_ = static_cast<int>(i); break; }
+    }
+    ui::setEditTextUtf8(edHoldMs_, std::to_string(cfg.holdMs));
+    prefetchOn_ = cfg.shouldPrefetchOnPress();
+    themeIdx_ = (cfg.theme == "dark") ? 1 : (cfg.theme == "light" ? 2 : 0);
+    autoRead_ = cfg.autoReadOnHover;
+    autoDismiss_ = cfg.autoDismissOnLeave;
+    ttsAccentIdx_ = (toLowerAscii(cfg.ttsAccent) == "uk") ? 1 : 0;
+
+    targetLangIdx_ = 0;
+    const auto& langs = targetLangPresets();
+    for (size_t i = 0; i < langs.size(); ++i) {
+        if (toLowerAscii(langs[i].value) == toLowerAscii(cfg.targetLanguage)) {
+            targetLangIdx_ = static_cast<int>(i);
+            break;
+        }
+    }
+
+    dictList_ = cfg.dictionaries;
+    selectedDictIdx_ = dictList_.empty() ? -1 : 0;
+
+    activeProvider_ = cfg.ai.effectiveProvider();
+    accelIdx_ = accelModeToIdx(cfg.ai.managedLlama.accelMode);
+
+    selectedVisionId_ = modelMgr_ ? modelMgr_->matchActiveVisionId(cfg, installedModels_) : cfg.ai.activeVisionModelId;
+    selectedTranslateId_ = modelMgr_ ? modelMgr_->matchActiveTranslateId(cfg, installedModels_) : cfg.ai.activeTranslateModelId;
+    if (selectedVisionId_.empty()) {
+        for (const auto& m : installedModels_) {
+            if (m.hasVision()) { selectedVisionId_ = m.id; break; }
+        }
+    }
+
+    syncExternalEditsFromConfig();
+    syncCloudEditsFromConfig();
+}
+
+void SettingsWindow::syncExternalEditsFromConfig() {
+    ui::setEditTextUtf8(edExtEndpoint_, workingCfg_.ai.externalEndpoint.empty()
+                                            ? "http://127.0.0.1:11434/v1/chat/completions"
+                                            : workingCfg_.ai.externalEndpoint);
+    ui::setEditTextUtf8(edExtModel_, workingCfg_.ai.externalModel);
+    ui::setEditTextUtf8(edExtTransEp_, workingCfg_.ai.externalTranslateEndpoint);
+    ui::setEditTextUtf8(edExtTransModel_, workingCfg_.ai.externalTranslateModel);
+    ui::setEditTextUtf8(edExtApiKey_, workingCfg_.ai.externalApiKey);
+}
+
+void SettingsWindow::saveExternalEditsToConfig() {
+    workingCfg_.ai.externalEndpoint = ui::getEditTextUtf8(edExtEndpoint_);
+    workingCfg_.ai.externalModel = ui::getEditTextUtf8(edExtModel_);
+    workingCfg_.ai.externalTranslateEndpoint = ui::getEditTextUtf8(edExtTransEp_);
+    workingCfg_.ai.externalTranslateModel = ui::getEditTextUtf8(edExtTransModel_);
+    workingCfg_.ai.externalApiKey = ui::getEditTextUtf8(edExtApiKey_);
+}
+
+void SettingsWindow::syncCloudEditsFromConfig() {
+    ui::setEditTextUtf8(edCloudEndpoint_, workingCfg_.ai.cloudEndpoint);
+    ui::setEditTextUtf8(edCloudModel_, workingCfg_.ai.cloudModel);
+    ui::setEditTextUtf8(edCloudApiKey_, workingCfg_.ai.cloudApiKey);
+}
+
+void SettingsWindow::saveCloudEditsToConfig() {
+    workingCfg_.ai.cloudEndpoint = ui::getEditTextUtf8(edCloudEndpoint_);
+    workingCfg_.ai.cloudModel = ui::getEditTextUtf8(edCloudModel_);
+    workingCfg_.ai.cloudApiKey = ui::getEditTextUtf8(edCloudApiKey_);
+}
+
+void SettingsWindow::applyBuiltinSelectionToWorkingConfig() {
+    const InstalledModel* vm = findInstalledById(selectedVisionId_);
+    const InstalledModel* tm = findInstalledById(selectedTranslateId_);
+    bool keepVisionPref = workingCfg_.ai.visionEnabled;
+    ModelManager::applyLocalModelSelection(workingCfg_, vm, tm);
+    if (!keepVisionPref) workingCfg_.ai.visionEnabled = false;
+    workingCfg_.ai.managedLlama.accelMode = accelIdxToMode(accelIdx_);
+}
+
+AppConfig SettingsWindow::buildFinalConfig() {
+    if (edExtEndpoint_) saveExternalEditsToConfig();
+    if (edCloudEndpoint_) saveCloudEditsToConfig();
+
+    AppConfig cfg = workingCfg_;
+    const auto& presets = shortcutPresets();
+    if (shortcutIdx_ >= 0 && shortcutIdx_ < static_cast<int>(presets.size())) {
+        cfg.shortcutVks = presets[shortcutIdx_].vks;
+    }
+
+    int hold = std::atoi(ui::getEditTextUtf8(edHoldMs_).c_str());
+    cfg.holdMs = std::max(50, std::min(2000, hold > 0 ? hold : 200));
+
+    bool autoDef = (cfg.shortcutVks.size() >= 2);
+    if (prefetchOn_ == autoDef) cfg.prefetchMode = "auto";
+    else cfg.prefetchMode = prefetchOn_ ? "on" : "off";
+
+    cfg.theme = (themeIdx_ == 1) ? "dark" : (themeIdx_ == 2 ? "light" : "auto");
+    const auto& langs = targetLangPresets();
+    if (targetLangIdx_ >= 0 && targetLangIdx_ < static_cast<int>(langs.size())) {
+        cfg.targetLanguage = langs[targetLangIdx_].value;
+    }
+    cfg.ttsAccent = (ttsAccentIdx_ == 1) ? "uk" : "us";
+    cfg.autoReadOnHover = autoRead_;
+    cfg.autoDismissOnLeave = autoDismiss_;
+    cfg.dictionaries = dictList_;
+
+    cfg.ai.managedLlama.accelMode = accelIdxToMode(accelIdx_);
+    cfg.ai.provider = aiProviderToString(activeProvider_);
+
+    if (activeProvider_ == AiProvider::Off) {
+        cfg.ai.enabled = false;
+        cfg.ai.mode = "off";
+        cfg.ai.managedLlama.autoStart = false;
+        cfg.ai.managedLlama.translateAutoStart = false;
+    } else if (activeProvider_ == AiProvider::CloudApi) {
+        cfg.ai.enabled = true;
+        cfg.ai.mode = "openai_api";
+        cfg.ai.managedLlama.autoStart = false;
+        cfg.ai.managedLlama.translateAutoStart = false;
+    } else if (activeProvider_ == AiProvider::ExternalLocal) {
+        cfg.ai.enabled = true;
+        cfg.ai.managedLlama.autoStart = false;
+        cfg.ai.managedLlama.translateAutoStart = false;
+        bool isSplit = !cfg.ai.externalTranslateModel.empty() &&
+                       cfg.ai.externalTranslateModel != cfg.ai.externalModel;
+        cfg.ai.mode = isSplit ? "local_split" : "local_vlm";
+        cfg.ai.endpoint = cfg.ai.externalEndpoint;
+        cfg.ai.model = cfg.ai.externalModel;
+        cfg.ai.apiKey = cfg.ai.externalApiKey;
+        cfg.ai.translateEndpoint = cfg.ai.externalTranslateEndpoint.empty()
+            ? cfg.ai.externalEndpoint : cfg.ai.externalTranslateEndpoint;
+        cfg.ai.translateModel = isSplit ? cfg.ai.externalTranslateModel : cfg.ai.externalModel;
+        cfg.ai.translateApiKey = cfg.ai.externalTranslateApiKey.empty()
+            ? cfg.ai.externalApiKey : cfg.ai.externalTranslateApiKey;
+    } else {
+        const InstalledModel* vm = findInstalledById(selectedVisionId_);
+        const InstalledModel* tm = findInstalledById(selectedTranslateId_);
+        bool keepVisionPref = cfg.ai.visionEnabled;
+        ModelManager::applyLocalModelSelection(cfg, vm, tm);
+        if (!keepVisionPref) cfg.ai.visionEnabled = false;
+        cfg.ai.managedLlama.accelMode = accelIdxToMode(accelIdx_);
+    }
+
+    return cfg;
+}
+
+std::string SettingsWindow::describePipelineUtf8(const AppConfig& cfg) const {
+    const AiProvider p = cfg.ai.effectiveProvider();
+    if (p == AiProvider::Off) {
+        return "Offline Only (0 VRAM / 0 network)";
+    }
+    if (p == AiProvider::CloudApi) {
+        std::string m = cfg.ai.cloudModel.empty() ? "Not configured" : cfg.ai.cloudModel;
+        return "Custom / Cloud API · " + m;
+    }
+    if (p == AiProvider::ExternalLocal) {
+        std::string srv = inferExternalServerLabel(cfg.ai.externalEndpoint);
+        std::string m = cfg.ai.externalModel.empty() ? "No model set" : cfg.ai.externalModel;
+        if (!cfg.ai.externalTranslateModel.empty() && cfg.ai.externalTranslateModel != cfg.ai.externalModel) {
+            return srv + " Split · " + m + " + " + cfg.ai.externalTranslateModel;
+        }
+        return srv + " · " + m;
+    }
+
+    std::string acc = accelDisplayTag(cfg.ai.managedLlama.accelMode);
+    std::string vmName;
+    std::string tmName;
+    if (modelMgr_) {
+        std::string vid = modelMgr_->matchActiveVisionId(cfg, installedModels_);
+        std::string tid = modelMgr_->matchActiveTranslateId(cfg, installedModels_);
+        if (const auto* vm = findInstalledById(vid)) vmName = vm->displayName;
+        if (const auto* tm = findInstalledById(tid)) tmName = tm->displayName;
+    }
+    if (vmName.empty()) vmName = cfg.ai.model;
+    if (vmName.empty()) return "Built-in llama.cpp · No model installed";
+    if (!tmName.empty() && tmName != vmName) {
+        return "Built-in llama.cpp · " + vmName + " + " + tmName + " (" + acc + ")";
+    }
+    return "Built-in llama.cpp · " + vmName + " (" + acc + ")";
+}
+
+std::string SettingsWindow::currentSelectedPipelineUtf8() const {
+    if (activeProvider_ == AiProvider::Off) {
+        return "Offline Only (0 VRAM / 0 network)";
+    }
+    if (activeProvider_ == AiProvider::CloudApi) {
+        std::string m = edCloudModel_ ? ui::getEditTextUtf8(edCloudModel_) : workingCfg_.ai.cloudModel;
+        return "Custom / Cloud API · " + (m.empty() ? "Not configured" : m);
+    }
+    if (activeProvider_ == AiProvider::ExternalLocal) {
+        std::string ep = edExtEndpoint_ ? ui::getEditTextUtf8(edExtEndpoint_) : workingCfg_.ai.externalEndpoint;
+        std::string m = edExtModel_ ? ui::getEditTextUtf8(edExtModel_) : workingCfg_.ai.externalModel;
+        std::string tm = edExtTransModel_ ? ui::getEditTextUtf8(edExtTransModel_) : workingCfg_.ai.externalTranslateModel;
+        std::string srv = inferExternalServerLabel(ep);
+        if (m.empty()) m = "No model set";
+        if (!tm.empty() && tm != m) return srv + " Split · " + m + " + " + tm;
+        return srv + " · " + m;
+    }
+    std::string acc = accelDisplayTag(accelIdxToMode(accelIdx_));
+    const InstalledModel* vm = findInstalledById(selectedVisionId_);
+    const InstalledModel* tm = findInstalledById(selectedTranslateId_);
+    if (!vm) return "Built-in llama.cpp · No Vision model installed";
+    if (tm && tm->id != vm->id) {
+        return "Built-in llama.cpp · " + vm->displayName + " + " + tm->displayName + " (" + acc + ")";
+    }
+    return "Built-in llama.cpp · " + vm->displayName + " (" + acc + ")";
+}
+
+bool SettingsWindow::hasPendingAiChanges() const {
+    if (activeProvider_ != savedCfg_.ai.effectiveProvider()) return true;
+    if (activeProvider_ == AiProvider::BuiltinLocal) {
+        std::string savedVid = modelMgr_ ? modelMgr_->matchActiveVisionId(savedCfg_, installedModels_) : savedCfg_.ai.activeVisionModelId;
+        std::string savedTid = modelMgr_ ? modelMgr_->matchActiveTranslateId(savedCfg_, installedModels_) : savedCfg_.ai.activeTranslateModelId;
+        if (selectedVisionId_ != savedVid || selectedTranslateId_ != savedTid) return true;
+        if (accelIdxToMode(accelIdx_) != savedCfg_.ai.managedLlama.accelMode) return true;
+        if (workingCfg_.ai.managedLlama.gpuLayers != savedCfg_.ai.managedLlama.gpuLayers ||
+            workingCfg_.ai.managedLlama.ctxSize != savedCfg_.ai.managedLlama.ctxSize ||
+            workingCfg_.ai.managedLlama.port != savedCfg_.ai.managedLlama.port ||
+            workingCfg_.ai.managedLlama.translatePort != savedCfg_.ai.managedLlama.translatePort ||
+            workingCfg_.ai.managedLlama.accelDevice != savedCfg_.ai.managedLlama.accelDevice ||
+            workingCfg_.ai.managedLlama.flashAttn != savedCfg_.ai.managedLlama.flashAttn ||
+            workingCfg_.ai.managedLlama.cpuThreads != savedCfg_.ai.managedLlama.cpuThreads ||
+            workingCfg_.ai.managedLlama.serverExe != savedCfg_.ai.managedLlama.serverExe ||
+            workingCfg_.ai.visionEnabled != savedCfg_.ai.visionEnabled) {
+            return true;
+        }
+    } else if (activeProvider_ == AiProvider::ExternalLocal) {
+        std::string ep = edExtEndpoint_ ? ui::getEditTextUtf8(edExtEndpoint_) : workingCfg_.ai.externalEndpoint;
+        std::string m = edExtModel_ ? ui::getEditTextUtf8(edExtModel_) : workingCfg_.ai.externalModel;
+        std::string tep = edExtTransEp_ ? ui::getEditTextUtf8(edExtTransEp_) : workingCfg_.ai.externalTranslateEndpoint;
+        std::string tm = edExtTransModel_ ? ui::getEditTextUtf8(edExtTransModel_) : workingCfg_.ai.externalTranslateModel;
+        std::string k = edExtApiKey_ ? ui::getEditTextUtf8(edExtApiKey_) : workingCfg_.ai.externalApiKey;
+        if (ep != savedCfg_.ai.externalEndpoint || m != savedCfg_.ai.externalModel ||
+            tep != savedCfg_.ai.externalTranslateEndpoint || tm != savedCfg_.ai.externalTranslateModel ||
+            k != savedCfg_.ai.externalApiKey ||
+            workingCfg_.ai.externalVisionEnabled != savedCfg_.ai.externalVisionEnabled) {
+            return true;
+        }
+    } else if (activeProvider_ == AiProvider::CloudApi) {
+        std::string ep = edCloudEndpoint_ ? ui::getEditTextUtf8(edCloudEndpoint_) : workingCfg_.ai.cloudEndpoint;
+        std::string m = edCloudModel_ ? ui::getEditTextUtf8(edCloudModel_) : workingCfg_.ai.cloudModel;
+        std::string k = edCloudApiKey_ ? ui::getEditTextUtf8(edCloudApiKey_) : workingCfg_.ai.cloudApiKey;
+        if (ep != savedCfg_.ai.cloudEndpoint || m != savedCfg_.ai.cloudModel ||
+            k != savedCfg_.ai.cloudApiKey ||
+            workingCfg_.ai.cloudVisionEnabled != savedCfg_.ai.cloudVisionEnabled) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void SettingsWindow::startHardwareProbe() {
+    std::string serverExe = workingCfg_.ai.managedLlama.serverExe.empty()
+        ? "runtime/llama-server.exe" : workingCfg_.ai.managedLlama.serverExe;
+    auto mb = mailbox_;
+    if (!mb) return;
+    std::thread([mb, serverExe]() {
+        HardwareAccelInventory inv = LocalRuntimeManager::probeHardwareAccel(serverExe, &mb->cancelled);
+        if (mb->cancelled.load(std::memory_order_acquire)) return;
+        AsyncMsg m;
+        m.type = AsyncMsg::Type::HwProbe;
+        m.ok = inv.probed;
+        m.hwInv = std::move(inv);
+        { std::lock_guard<std::mutex> lock(mb->mu); mb->items.push_back(std::move(m)); }
+        HWND h = mb->hwnd.load(std::memory_order_acquire);
+        if (h) PostMessageW(h, WM_APP_SETTINGS_ASYNC, 0, 0);
+    }).detach();
+}
+
+void SettingsWindow::triggerExternalAutoDetect() {
+    externalStatusText_ = L"Scanning Ollama (11434) & LM Studio (1234)...";
+    externalStatusKind_ = 1;
+    InvalidateRect(hwnd_, nullptr, FALSE);
+    auto mb = mailbox_;
+    if (!mb) return;
+    std::thread([mb]() {
+        auto det = LocalRuntimeManager::probeExternalServers(&mb->cancelled);
+        if (mb->cancelled.load(std::memory_order_acquire)) return;
+        AsyncMsg m;
+        m.type = AsyncMsg::Type::AutoDetectExternal;
+        m.ok = det.found;
+        m.text = det.found ? ("Detected " + det.runtimeName + (det.suggestedVlmModel.empty() ? "" : (" · " + det.suggestedVlmModel)))
+                           : "No running Ollama / LM Studio server found";
+        m.endpoint = std::move(det.endpoint);
+        m.suggestedModel = std::move(det.suggestedVlmModel);
+        { std::lock_guard<std::mutex> lock(mb->mu); mb->items.push_back(std::move(m)); }
+        HWND h = mb->hwnd.load(std::memory_order_acquire);
+        if (h) PostMessageW(h, WM_APP_SETTINGS_ASYNC, 0, 0);
+    }).detach();
+}
+
+void SettingsWindow::triggerProviderTestConnection() {
+    if (activeProvider_ == AiProvider::Off) return;
+    if (activeProvider_ == AiProvider::ExternalLocal) saveExternalEditsToConfig();
+    else if (activeProvider_ == AiProvider::CloudApi) saveCloudEditsToConfig();
+
+    AppConfig preview = buildFinalConfig();
+    int target = 0;
+    if (activeProvider_ == AiProvider::BuiltinLocal) {
+        target = 0;
+        builtinStatusText_ = L"Testing built-in llama-server...";
+        builtinStatusKind_ = 1;
+    } else if (activeProvider_ == AiProvider::ExternalLocal) {
+        target = 1;
+        externalStatusText_ = L"Testing external server...";
+        externalStatusKind_ = 1;
+    } else {
+        target = 2;
+        cloudStatusText_ = L"Testing API connection...";
+        cloudStatusKind_ = 1;
+    }
+    InvalidateRect(hwnd_, nullptr, FALSE);
+
+    std::string ep = preview.ai.effectivePrimaryEndpoint();
+    std::string md = preview.ai.effectivePrimaryModel();
+    std::string key = preview.ai.effectivePrimaryApiKey();
+    auto mb = mailbox_;
+    if (!mb) return;
+    std::thread([mb, target, ep, md, key]() {
+        std::string msgStr;
+        bool ok = AiClient::testConnection(ep, md, key, msgStr, &mb->cancelled);
+        if (mb->cancelled.load(std::memory_order_acquire)) return;
+        AsyncMsg m;
+        m.type = AsyncMsg::Type::TestConn;
+        m.connTarget = target;
+        m.ok = ok;
+        m.text = std::move(msgStr);
+        { std::lock_guard<std::mutex> lock(mb->mu); mb->items.push_back(std::move(m)); }
+        HWND h = mb->hwnd.load(std::memory_order_acquire);
+        if (h) PostMessageW(h, WM_APP_SETTINGS_ASYNC, 0, 0);
+    }).detach();
+}
+
+void SettingsWindow::startOfficialDownload(const OfficialModelSpec& spec) {
+    if (!modelMgr_ || modelMgr_->isDownloading()) return;
+    if (modelMgr_->startDownloadOfficial(spec, workingCfg_.ai.hfMirrorUrl, workingCfg_.ai.hfToken)) {
+        dlSnap_ = modelMgr_->downloadState();
+        footerNotice_ = L"Downloading " + utf8ToWide(spec.displayName) + L"...";
+        footerNoticeKind_ = 1;
+        computeLayout();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void SettingsWindow::startMarketLookup() {
+    if (marketBusy_) return;
+    std::string raw = ui::getEditTextUtf8(edMarketQuery_);
+    std::string repoOrQuery, quantHint;
+    parseMarketInput(raw, repoOrQuery, quantHint);
+    if (repoOrQuery.empty()) {
+        marketStatus_ = L"Enter a repo ID (e.g. unsloth/Qwen3.5-9B-GGUF) or search keyword";
+        marketStatusKind_ = 3;
+        computeLayout();
+        positionNativeEdits();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return;
+    }
+
+    if (repoOrQuery.find('/') != std::string::npos) {
+        startMarketInspect(repoOrQuery, quantHint);
+        return;
+    }
+
+    marketBusy_ = true;
+    marketSearchHits_.clear();
+    marketInspect_ = {};
+    marketStatus_ = L"Searching Hugging Face for GGUF models...";
+    marketStatusKind_ = 1;
+    computeLayout();
+    positionNativeEdits();
+    InvalidateRect(hwnd_, nullptr, FALSE);
+
+    std::string hfBase = workingCfg_.ai.hfMirrorUrl;
+    std::string hfTok = workingCfg_.ai.hfToken;
+    auto mb = mailbox_;
+    if (!mb) return;
+    std::thread([mb, repoOrQuery, hfBase, hfTok]() {
+        std::vector<MarketSearchHit> hits;
+        std::string err;
+        bool ok = ModelManager::searchMarketRepos(repoOrQuery, hfBase, hfTok, hits, err, &mb->cancelled);
+        if (mb->cancelled.load(std::memory_order_acquire)) return;
+        AsyncMsg m;
+        m.type = AsyncMsg::Type::MarketSearch;
+        m.ok = ok;
+        m.text = ok ? ("Found " + std::to_string(hits.size()) + " GGUF repositories — pick one to inspect") : err;
+        m.searchHits = std::move(hits);
+        { std::lock_guard<std::mutex> lock(mb->mu); mb->items.push_back(std::move(m)); }
+        HWND h = mb->hwnd.load(std::memory_order_acquire);
+        if (h) PostMessageW(h, WM_APP_SETTINGS_ASYNC, 0, 0);
+    }).detach();
+}
+
+void SettingsWindow::startMarketInspect(const std::string& repoId, const std::string& quantHint) {
+    if (marketBusy_) return;
+    marketBusy_ = true;
+    marketInspect_ = {};
+    marketStatus_ = L"Fetching GGUF files for " + utf8ToWide(repoId) + L"...";
+    marketStatusKind_ = 1;
+    computeLayout();
+    positionNativeEdits();
+    InvalidateRect(hwnd_, nullptr, FALSE);
+
+    std::string hfBase = workingCfg_.ai.hfMirrorUrl;
+    std::string hfTok = workingCfg_.ai.hfToken;
+    auto mb = mailbox_;
+    if (!mb) return;
+    std::thread([mb, repoId, quantHint, hfBase, hfTok]() {
+        MarketRepoInspect insp = ModelManager::inspectMarketRepo(repoId, quantHint, hfBase, hfTok, &mb->cancelled);
+        if (mb->cancelled.load(std::memory_order_acquire)) return;
+        AsyncMsg m;
+        m.type = AsyncMsg::Type::MarketInspect;
+        m.ok = insp.ok;
+        m.text = insp.ok ? ("Found " + std::to_string(insp.modelFiles.size()) + " GGUF quantization(s)") : insp.error;
+        m.inspect = std::move(insp);
+        { std::lock_guard<std::mutex> lock(mb->mu); mb->items.push_back(std::move(m)); }
+        HWND h = mb->hwnd.load(std::memory_order_acquire);
+        if (h) PostMessageW(h, WM_APP_SETTINGS_ASYNC, 0, 0);
+    }).detach();
+}
+
+void SettingsWindow::startMarketDownload() {
+    if (!modelMgr_ || modelMgr_->isDownloading() || !marketInspect_.ok || marketInspect_.modelFiles.empty()) return;
+    int qi = std::max(0, std::min<int>(selectedQuantIdx_, static_cast<int>(marketInspect_.modelFiles.size()) - 1));
+    const auto& mf = marketInspect_.modelFiles[qi];
+
+    std::string mmFile;
+    uint64_t total = mf.sizeBytes;
+    if (marketIncludeVision_ && !marketInspect_.mmprojFiles.empty()) {
+        int mi = std::max(0, std::min<int>(marketInspect_.defaultMmprojIdx, static_cast<int>(marketInspect_.mmprojFiles.size()) - 1));
+        mmFile = marketInspect_.mmprojFiles[mi].filename;
+        total += marketInspect_.mmprojFiles[mi].sizeBytes;
+    }
+
+    ModelRole role = mmFile.empty() ? ModelRole::TranslatorOnly : ModelRole::VisionAndTranslate;
+    if (modelMgr_->startDownloadCustom(marketInspect_.repoId, "", mf.filename, mmFile, total,
+                                       role, marketDedicatedMt_,
+                                       workingCfg_.ai.hfMirrorUrl, workingCfg_.ai.hfToken)) {
+        dlSnap_ = modelMgr_->downloadState();
+        footerNotice_ = L"Downloading " + utf8ToWide(dlSnap_.displayName) + L"...";
+        footerNoticeKind_ = 1;
+        computeLayout();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void SettingsWindow::drainAsyncMailbox() {
+    if (!mailbox_) return;
+    std::deque<AsyncMsg> batch;
+    {
+        std::lock_guard<std::mutex> lock(mailbox_->mu);
+        batch.swap(mailbox_->items);
+    }
+    bool needLayout = false;
+    for (auto& m : batch) {
+        switch (m.type) {
+            case AsyncMsg::Type::HwProbe:
+                hwInv_ = std::move(m.hwInv);
+                if (advDlg_ && advDlg_->isOpen()) {
+                    advDlg_->updateHardwareInventory(hwInv_);
+                }
+                break;
+
+            case AsyncMsg::Type::AutoDetectExternal:
+                if (m.ok) {
+                    ui::setEditTextUtf8(edExtEndpoint_, m.endpoint);
+                    if (!m.suggestedModel.empty()) ui::setEditTextUtf8(edExtModel_, m.suggestedModel);
+                    saveExternalEditsToConfig();
+                    needLayout = true;
+                }
+                externalStatusText_ = utf8ToWide(m.text);
+                externalStatusKind_ = m.ok ? 2 : 3;
+                break;
+
+            case AsyncMsg::Type::TestConn:
+                if (m.connTarget == 0) {
+                    builtinStatusText_ = utf8ToWide(m.text);
+                    builtinStatusKind_ = m.ok ? 2 : 3;
+                } else if (m.connTarget == 1) {
+                    externalStatusText_ = utf8ToWide(m.text);
+                    externalStatusKind_ = m.ok ? 2 : 3;
+                } else {
+                    cloudStatusText_ = utf8ToWide(m.text);
+                    cloudStatusKind_ = m.ok ? 2 : 3;
+                }
+                break;
+
+            case AsyncMsg::Type::MarketSearch:
+                marketBusy_ = false;
+                marketSearchHits_ = std::move(m.searchHits);
+                marketStatus_ = utf8ToWide(m.text);
+                marketStatusKind_ = m.ok ? 2 : 3;
+                needLayout = true;
+                break;
+
+            case AsyncMsg::Type::MarketInspect:
+                marketBusy_ = false;
+                marketInspect_ = std::move(m.inspect);
+                selectedQuantIdx_ = std::max(0, marketInspect_.defaultModelIdx);
+                marketIncludeVision_ = !marketInspect_.mmprojFiles.empty();
+                marketDedicatedMt_ = marketInspect_.suggestedDedicatedMt;
+                marketStatus_ = utf8ToWide(m.text);
+                marketStatusKind_ = m.ok ? 2 : 3;
+                needLayout = true;
+                break;
+
+            case AsyncMsg::Type::DownloadUpdate: {
+                bool wasActive = dlSnap_.active;
+                dlSnap_ = m.dlSnap;
+                if (wasActive && !dlSnap_.active && dlSnap_.finished) {
+                    refreshInstalledModels();
+                    if (dlSnap_.ok) {
+                        footerNotice_ = L"Downloaded " + utf8ToWide(dlSnap_.displayName) + L" — select it in AI Setup";
+                        footerNoticeKind_ = 2;
+                    } else if (dlSnap_.cancelled) {
+                        footerNotice_ = L"Download cancelled";
+                        footerNoticeKind_ = 0;
+                    } else {
+                        footerNotice_ = L"Download failed: " + utf8ToWide(dlSnap_.error);
+                        footerNoticeKind_ = 3;
+                    }
+                    needLayout = true;
+                }
+                break;
+            }
+        }
+    }
+    if (needLayout) {
+        computeLayout();
+        positionNativeEdits();
+    }
+    if (!batch.empty() && hwnd_) {
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+} // namespace hoverdict

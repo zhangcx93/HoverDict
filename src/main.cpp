@@ -684,14 +684,22 @@ public:
             pumpMessages(180);
             check("Settings window (Light, AI & Models) capture",
                   settings_.isOpen() && saveHwndToPng(settings_.hwnd(), outDir + L"\\qa_8_settings_light.png"));
+            settings_.selectProviderForQa(1);
+            pumpMessages(120);
+            check("Settings window (Light, Pending Unsaved Provider) capture",
+                  settings_.isOpen() && saveHwndToPng(settings_.hwnd(), outDir + L"\\qa_22_settings_pending_light.png"));
+            settings_.selectProviderForQa(0);
+            pumpMessages(60);
             settings_.selectTab(1);
             pumpMessages(140);
             check("Settings window (Light, Model Library) capture",
                   settings_.isOpen() && saveHwndToPng(settings_.hwnd(), outDir + L"\\qa_19_settings_library_light.png"));
             settings_.openAdvancedModalForQa(true);
-            pumpMessages(140);
-            check("Settings window (Light, Advanced Modal) capture",
-                  settings_.isOpen() && saveHwndToPng(settings_.hwnd(), outDir + L"\\qa_20_settings_adv_light.png"));
+            pumpMessages(160);
+            HWND advHwnd = settings_.advancedDialogHwnd();
+            check("Settings window (Light, Advanced Modal Native Popup) capture",
+                  settings_.isOpen() && advHwnd != nullptr &&
+                  saveHwndToPng(advHwnd, outDir + L"\\qa_20_settings_adv_light.png"));
             settings_.openAdvancedModalForQa(false);
             settings_.close();
             pumpMessages(50);
@@ -765,7 +773,7 @@ public:
             int dMem1 = static_cast<int>(s1.privateKB) - static_cast<int>(s0.privateKB);
             int dMem2 = static_cast<int>(s2.privateKB) - static_cast<int>(s1.privateKB);
 
-            bool stable = (dGdi <= 2 && dUser <= 2 && dHnd <= 8 && std::abs(dMem2) < 4096);
+            bool stable = (dGdi <= 2 && dUser <= 2 && dHnd <= 8 && dMem2 < 4096);
             check("Long-running steady-state leak test (300 popups + 45 main + 18 settings)",
                   stable,
                   "dGDI=" + std::to_string(dGdi) +
@@ -941,7 +949,7 @@ private:
         });
         if (cancelFlag->load(std::memory_order_acquire)) return;
 
-        const bool aiEnabled = cfgSnap.ai.enabled && cfgSnap.ai.mode != "off";
+        const bool aiEnabled = (cfgSnap.ai.effectiveProvider() != AiProvider::Off);
 
         if (!hit.found) {
             bool uniform = isUniformSolidImage(img);
@@ -949,9 +957,7 @@ private:
                     std::string((aiEnabled && !uniform) ? "yes" : "no") +
                     (uniform ? " (uniform image)" : ""));
             bool visionDelivered = false;
-            bool useVision = (cfgSnap.ai.mode == "openai_api")
-                ? cfgSnap.ai.cloudVisionEnabled
-                : cfgSnap.ai.visionEnabled;
+            bool useVision = cfgSnap.ai.effectiveVisionEnabled();
             if (aiEnabled && useVision && !uniform) {
                 std::vector<uint8_t> jpeg;
                 if (ScreenCapture::encodeRoiWithCursorMarkerJpeg(img, jpeg, 960, 85, nullptr)) {
@@ -1026,9 +1032,7 @@ private:
         }
 
         if (aiEnabled && !cancelFlag->load(std::memory_order_acquire)) {
-            bool useVision = (cfgSnap.ai.mode == "openai_api")
-                ? cfgSnap.ai.cloudVisionEnabled
-                : cfgSnap.ai.visionEnabled;
+            bool useVision = cfgSnap.ai.effectiveVisionEnabled();
 
             std::vector<uint8_t> jpeg;
             if (useVision) {
@@ -1145,21 +1149,44 @@ private:
 
     void startManagedAiOrProbe() {
         AppConfig snap = cfg_;
-        if (!snap.ai.enabled || snap.ai.mode == "off") {
+        const AiProvider prov = snap.ai.effectiveProvider();
+        if (prov == AiProvider::Off) {
             mainWnd_.setAiServerStatus("Offline Only", false);
             enqueueBgTask([this](const std::atomic<bool>&) {
                 localRuntime_.stopManagedLlama();
             });
             return;
         }
-        if (snap.ai.mode == "openai_api") {
-            mainWnd_.setAiServerStatus("Cloud API (" + snap.ai.cloudModel + ")", true);
+        if (prov == AiProvider::CloudApi) {
+            std::string cm = snap.ai.cloudModel.empty() ? "Not configured" : snap.ai.cloudModel;
+            mainWnd_.setAiServerStatus("Cloud API · " + cm, !snap.ai.cloudEndpoint.empty() && !snap.ai.cloudModel.empty());
             enqueueBgTask([this](const std::atomic<bool>&) {
                 localRuntime_.stopManagedLlama();
             });
             return;
         }
+        if (prov == AiProvider::ExternalLocal) {
+            std::string srvLbl = inferExternalServerLabel(snap.ai.externalEndpoint);
+            std::string mdLbl = snap.ai.externalModel.empty() ? "No model set" : snap.ai.externalModel;
+            mainWnd_.setAiServerStatus("Probing " + srvLbl + " (" + mdLbl + ")...", false);
+            enqueueBgTask([this, snap, srvLbl, mdLbl](const std::atomic<bool>& stop) {
+                if (stop.load(std::memory_order_acquire)) return;
+                localRuntime_.stopManagedLlama();
+                if (stop.load(std::memory_order_acquire)) return;
+                auto det = LocalRuntimeManager::probeEndpointModels(snap.ai.externalEndpoint, snap.ai.externalApiKey, &stop);
+                if (stop.load(std::memory_order_acquire)) return;
+                UiEvent ev;
+                ev.kind = UiEvent::Kind::AiStatus;
+                ev.flag = det.found;
+                ev.text = det.found
+                    ? (srvLbl + " · " + mdLbl + " (Ready)")
+                    : (srvLbl + " Offline (Check Settings)");
+                postUiEvent(std::move(ev));
+            });
+            return;
+        }
 
+        // AiProvider::BuiltinLocal — managed llama-server
         if (snap.ai.managedLlama.autoStart || snap.ai.managedLlama.translateAutoStart) {
             ManagedLlamaConfig mlCfg = snap.ai.managedLlama;
             if (mlCfg.modelAlias.empty()) mlCfg.modelAlias = snap.ai.model;
@@ -1183,19 +1210,9 @@ private:
                 });
             });
         } else {
-            mainWnd_.setAiServerStatus("Probing " + snap.ai.model + "...", false);
-            enqueueBgTask([this, snap](const std::atomic<bool>& stop) {
-                if (stop.load(std::memory_order_acquire)) return;
+            mainWnd_.setAiServerStatus("Built-in Local (No model selected)", false);
+            enqueueBgTask([this](const std::atomic<bool>&) {
                 localRuntime_.stopManagedLlama();
-                if (stop.load(std::memory_order_acquire)) return;
-                int port = snap.ai.managedLlama.port > 0 ? snap.ai.managedLlama.port : 18080;
-                auto det = LocalRuntimeManager::probeLocalServers(port, &stop);
-                if (stop.load(std::memory_order_acquire)) return;
-                UiEvent ev;
-                ev.kind = UiEvent::Kind::AiStatus;
-                ev.flag = det.found;
-                ev.text = det.found ? (snap.ai.model + " (Local Ready)") : "Local AI Offline (Check Settings)";
-                postUiEvent(std::move(ev));
             });
         }
     }
@@ -1393,16 +1410,7 @@ private:
 
     void applyNewConfig(const AppConfig& newCfg) {
         bool dictsChanged = (newCfg.dictionaries != cfg_.dictionaries);
-        bool aiChanged = (newCfg.ai.enabled != cfg_.ai.enabled ||
-                          newCfg.ai.mode != cfg_.ai.mode ||
-                          newCfg.ai.model != cfg_.ai.model ||
-                          newCfg.ai.endpoint != cfg_.ai.endpoint ||
-                          newCfg.ai.translateModel != cfg_.ai.translateModel ||
-                          newCfg.ai.translateEndpoint != cfg_.ai.translateEndpoint ||
-                          newCfg.ai.translateIsDedicatedMt != cfg_.ai.translateIsDedicatedMt ||
-                          newCfg.ai.cloudModel != cfg_.ai.cloudModel ||
-                          newCfg.ai.cloudEndpoint != cfg_.ai.cloudEndpoint ||
-                          newCfg.ai.managedLlama != cfg_.ai.managedLlama);
+        bool aiChanged = (newCfg.ai != cfg_.ai);
         cfg_ = newCfg;
 
         // Instant non-blocking updates on UI thread

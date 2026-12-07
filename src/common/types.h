@@ -125,6 +125,31 @@ struct AiExplainResult {
     double elapsedMs = 0.0;
 };
 
+enum class AiProvider {
+    BuiltinLocal = 0,   // "builtin_local"  — HoverDict managed llama-server (official GGUF models)
+    ExternalLocal = 1,  // "external_local" — External local server (Ollama, LM Studio, custom local URL)
+    CloudApi = 2,       // "cloud_api"      — Cloud or custom OpenAI-compatible API endpoint
+    Off = 3             // "off"            — Offline dictionaries only (AI disabled)
+};
+
+inline std::string aiProviderToString(AiProvider p) {
+    switch (p) {
+        case AiProvider::BuiltinLocal:  return "builtin_local";
+        case AiProvider::ExternalLocal: return "external_local";
+        case AiProvider::CloudApi:      return "cloud_api";
+        case AiProvider::Off:           return "off";
+    }
+    return "builtin_local";
+}
+
+inline AiProvider aiProviderFromString(const std::string& s) {
+    if (s == "builtin_local")  return AiProvider::BuiltinLocal;
+    if (s == "external_local") return AiProvider::ExternalLocal;
+    if (s == "cloud_api" || s == "openai_api") return AiProvider::CloudApi;
+    if (s == "off")            return AiProvider::Off;
+    return AiProvider::BuiltinLocal;
+}
+
 struct ManagedLlamaConfig {
     bool autoStart = false;
     std::string serverExe;            // Path to llama-server.exe
@@ -134,6 +159,16 @@ struct ManagedLlamaConfig {
     int port = 18080;
     int gpuLayers = 99;
     int ctxSize = 4096;
+
+    // Hardware acceleration control for built-in llama-server:
+    // "auto" = best available (GPU -> NPU -> CPU)
+    // "gpu"  = GPU offload (Vulkan / CUDA / ROCm / SYCL)
+    // "npu"  = NPU offload (OpenVINO / QNN / Hexagon / DirectML if runtime supports it, else safe CPU fallback)
+    // "cpu"  = Pure CPU (--device none -ngl 0 --no-mmproj-offload --no-op-offload)
+    std::string accelMode = "auto";
+    std::string accelDevice;          // Optional explicit --device override (e.g. "Vulkan0", "HTP0")
+    std::string flashAttn = "auto";   // "auto", "on", "off"
+    int cpuThreads = 0;               // 0 = auto
 
     // Optional managed second llama-server for split-mode dedicated translator
     bool translateAutoStart = false;
@@ -152,6 +187,10 @@ struct ManagedLlamaConfig {
                port == o.port &&
                gpuLayers == o.gpuLayers &&
                ctxSize == o.ctxSize &&
+               accelMode == o.accelMode &&
+               accelDevice == o.accelDevice &&
+               flashAttn == o.flashAttn &&
+               cpuThreads == o.cpuThreads &&
                translateAutoStart == o.translateAutoStart &&
                translateModelPath == o.translateModelPath &&
                translateModelAlias == o.translateModelAlias &&
@@ -164,29 +203,39 @@ struct ManagedLlamaConfig {
 
 struct AiConfig {
     bool enabled = true;
-    // "local_vlm"   : Single local VLM (Ollama / LM Studio / llama-server) for context + translation
-    // "local_split" : Local VLM for visual sentence extraction + separate local translator model
-    // "openai_api"  : Cloud OpenAI-compatible API (Gemini, OpenAI, DeepSeek, OpenRouter, etc.)
-    // "off"         : Offline dictionary only
+    // Exclusive active provider: "builtin_local", "external_local", "cloud_api", "off"
+    std::string provider = "builtin_local";
+    // Legacy/pipeline mode kept synchronized for backwards compatibility:
+    // "local_vlm", "local_split", "openai_api", "off"
     std::string mode = "local_vlm";
     bool visionEnabled = true;
 
-    // Selected local model IDs (empty translate ID = use vision model for both)
+    // Selected built-in local model IDs (empty translate ID = use vision model for both)
     std::string activeVisionModelId;
     std::string activeTranslateModelId;
     bool translateIsDedicatedMt = false;
 
-    // Primary / Vision endpoint (OpenAI-compatible /v1/chat/completions)
+    // Built-in / legacy primary endpoint (OpenAI-compatible /v1/chat/completions)
     std::string endpoint = "http://127.0.0.1:18080/v1/chat/completions";
     std::string model = "qwen3-vl-4b";
     std::string apiKey;
 
-    // Optional dedicated translation endpoint (used when mode == "local_split")
+    // Built-in / legacy optional dedicated translation endpoint (when mode == "local_split")
     std::string translateEndpoint = "http://127.0.0.1:18081/v1/chat/completions";
     std::string translateModel;
     std::string translateApiKey;
 
-    // Cloud OpenAI-compatible profile (used when mode == "openai_api")
+    // External local server profile (Ollama / LM Studio / custom local OpenAI-compatible server)
+    // Preserved independently so switching providers never overwrites user URLs/models!
+    std::string externalEndpoint = "http://127.0.0.1:11434/v1/chat/completions";
+    std::string externalModel;
+    std::string externalApiKey;
+    std::string externalTranslateEndpoint;
+    std::string externalTranslateModel;
+    std::string externalTranslateApiKey;
+    bool externalVisionEnabled = true;
+
+    // Cloud / Custom OpenAI-compatible API profile (used when provider == "cloud_api")
     std::string cloudEndpoint = "https://api.openai.com/v1/chat/completions";
     std::string cloudModel = "gpt-4o-mini";
     std::string cloudApiKey;
@@ -198,6 +247,125 @@ struct AiConfig {
 
     int timeoutMs = 20000;
     ManagedLlamaConfig managedLlama;
+
+    AiProvider effectiveProvider() const {
+        if (!enabled || provider == "off" || mode == "off") return AiProvider::Off;
+        if (provider == "cloud_api" || mode == "openai_api") return AiProvider::CloudApi;
+        if (provider == "external_local") return AiProvider::ExternalLocal;
+        if (provider == "builtin_local") return AiProvider::BuiltinLocal;
+        // Fallback for uninitialized legacy structs
+        return managedLlama.autoStart ? AiProvider::BuiltinLocal : AiProvider::ExternalLocal;
+    }
+
+    std::string effectivePrimaryEndpoint() const {
+        switch (effectiveProvider()) {
+            case AiProvider::CloudApi:      return cloudEndpoint;
+            case AiProvider::ExternalLocal: return externalEndpoint;
+            case AiProvider::BuiltinLocal:  return endpoint;
+            case AiProvider::Off:           return {};
+        }
+        return {};
+    }
+
+    std::string effectivePrimaryModel() const {
+        switch (effectiveProvider()) {
+            case AiProvider::CloudApi:      return cloudModel;
+            case AiProvider::ExternalLocal: return externalModel;
+            case AiProvider::BuiltinLocal:  return model;
+            case AiProvider::Off:           return {};
+        }
+        return {};
+    }
+
+    std::string effectivePrimaryApiKey() const {
+        switch (effectiveProvider()) {
+            case AiProvider::CloudApi:      return cloudApiKey;
+            case AiProvider::ExternalLocal: return externalApiKey;
+            case AiProvider::BuiltinLocal:  return apiKey;
+            case AiProvider::Off:           return {};
+        }
+        return {};
+    }
+
+    bool effectiveVisionEnabled() const {
+        switch (effectiveProvider()) {
+            case AiProvider::CloudApi:      return cloudVisionEnabled;
+            case AiProvider::ExternalLocal: return externalVisionEnabled;
+            case AiProvider::BuiltinLocal:  return visionEnabled;
+            case AiProvider::Off:           return false;
+        }
+        return false;
+    }
+
+    bool effectiveIsSplit() const {
+        AiProvider p = effectiveProvider();
+        if (p == AiProvider::BuiltinLocal) {
+            return mode == "local_split" && !translateEndpoint.empty() && !translateModel.empty();
+        }
+        if (p == AiProvider::ExternalLocal) {
+            return !externalTranslateModel.empty() && externalTranslateModel != externalModel;
+        }
+        return false;
+    }
+
+    std::string effectiveTranslateEndpoint() const {
+        AiProvider p = effectiveProvider();
+        if (p == AiProvider::ExternalLocal) {
+            return externalTranslateEndpoint.empty() ? externalEndpoint : externalTranslateEndpoint;
+        }
+        if (p == AiProvider::BuiltinLocal) {
+            return translateEndpoint;
+        }
+        return {};
+    }
+
+    std::string effectiveTranslateModel() const {
+        AiProvider p = effectiveProvider();
+        if (p == AiProvider::ExternalLocal) return externalTranslateModel;
+        if (p == AiProvider::BuiltinLocal)  return translateModel;
+        return {};
+    }
+
+    std::string effectiveTranslateApiKey() const {
+        AiProvider p = effectiveProvider();
+        if (p == AiProvider::ExternalLocal) {
+            return externalTranslateApiKey.empty() ? externalApiKey : externalTranslateApiKey;
+        }
+        if (p == AiProvider::BuiltinLocal) return translateApiKey;
+        return {};
+    }
+
+    bool operator==(const AiConfig& o) const {
+        return enabled == o.enabled &&
+               provider == o.provider &&
+               mode == o.mode &&
+               visionEnabled == o.visionEnabled &&
+               activeVisionModelId == o.activeVisionModelId &&
+               activeTranslateModelId == o.activeTranslateModelId &&
+               translateIsDedicatedMt == o.translateIsDedicatedMt &&
+               endpoint == o.endpoint &&
+               model == o.model &&
+               apiKey == o.apiKey &&
+               translateEndpoint == o.translateEndpoint &&
+               translateModel == o.translateModel &&
+               translateApiKey == o.translateApiKey &&
+               externalEndpoint == o.externalEndpoint &&
+               externalModel == o.externalModel &&
+               externalApiKey == o.externalApiKey &&
+               externalTranslateEndpoint == o.externalTranslateEndpoint &&
+               externalTranslateModel == o.externalTranslateModel &&
+               externalTranslateApiKey == o.externalTranslateApiKey &&
+               externalVisionEnabled == o.externalVisionEnabled &&
+               cloudEndpoint == o.cloudEndpoint &&
+               cloudModel == o.cloudModel &&
+               cloudApiKey == o.cloudApiKey &&
+               cloudVisionEnabled == o.cloudVisionEnabled &&
+               hfMirrorUrl == o.hfMirrorUrl &&
+               hfToken == o.hfToken &&
+               timeoutMs == o.timeoutMs &&
+               managedLlama == o.managedLlama;
+    }
+    bool operator!=(const AiConfig& o) const { return !(*this == o); }
 };
 
 struct AppConfig {

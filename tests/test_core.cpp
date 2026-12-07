@@ -4,6 +4,7 @@
 #include "common/utf8.h"
 #include "ai/ai_client.h"
 #include "ai/http_client.h"
+#include "ai/local_runtime.h"
 #include "ai/model_manager.h"
 #include "common/log.h"
 #include "dict/dict_manager.h"
@@ -1217,6 +1218,146 @@ static void testModelCatalogAndManager() {
     RemoveDirectoryW(testDir.c_str());
 }
 
+static void testExclusiveProvidersAndHardwareAccel() {
+    // 1) Parse llama-server --list-devices output (GPU + NPU classification)
+    const std::string mixedOut =
+        "Available devices:\n"
+        "  Vulkan0: NVIDIA GeForce RTX 4090 (24138 MiB, 23370 MiB free)\n"
+        "  HTP0: Qualcomm Hexagon NPU (8192 MiB, 7900 MiB free)\n"
+        "  OpenVINO_NPU: Intel(R) AI Boost NPU\n";
+    auto devs = parseLlamaListDevicesOutput(mixedOut);
+    EXPECT_EQ(devs.size(), static_cast<size_t>(3));
+    EXPECT_EQ(devs[0].id, std::string("Vulkan0"));
+    EXPECT_TRUE(devs[0].isGpu && !devs[0].isNpu);
+    EXPECT_EQ(devs[1].id, std::string("HTP0"));
+    EXPECT_TRUE(devs[1].isNpu && !devs[1].isGpu);
+    EXPECT_EQ(devs[2].id, std::string("OpenVINO_NPU"));
+    EXPECT_TRUE(devs[2].isNpu && !devs[2].isGpu);
+
+    HardwareAccelInventory invGpuOnly;
+    invGpuOnly.probed = true;
+    invGpuOnly.runtimeDevices = { devs[0] };
+
+    HardwareAccelInventory invBoth;
+    invBoth.probed = true;
+    invBoth.runtimeDevices = { devs[0], devs[1] };
+
+    HardwareAccelInventory invNone;
+    invNone.probed = true;
+
+    // 2) Acceleration launch resolution (Auto / GPU / NPU / CPU + safe fallbacks)
+    ManagedLlamaConfig ml;
+    ml.gpuLayers = 99;
+    ml.flashAttn = "auto";
+
+    // Auto with GPU+NPU picks GPU
+    ml.accelMode = "auto";
+    auto rAuto = resolveAccelLaunch(ml, false, invBoth);
+    EXPECT_EQ(rAuto.effectiveBackend, std::string("GPU"));
+    EXPECT_EQ(rAuto.deviceArg, std::string("Vulkan0"));
+    EXPECT_EQ(rAuto.effectiveGpuLayers, 99);
+    EXPECT_TRUE(!rAuto.disableMmprojOffload && !rAuto.disableOpOffload);
+
+    // Pure CPU forces --device none -ngl 0 --no-mmproj-offload --no-op-offload while preserving ml.gpuLayers=99
+    ml.accelMode = "cpu";
+    auto rCpu = resolveAccelLaunch(ml, false, invBoth);
+    EXPECT_EQ(rCpu.effectiveBackend, std::string("CPU"));
+    EXPECT_EQ(rCpu.deviceArg, std::string("none"));
+    EXPECT_EQ(rCpu.effectiveGpuLayers, 0);
+    EXPECT_TRUE(rCpu.disableMmprojOffload && rCpu.disableOpOffload);
+    EXPECT_EQ(ml.gpuLayers, 99);
+
+    // NPU with NPU backend present selects HTP0
+    ml.accelMode = "npu";
+    auto rNpuOk = resolveAccelLaunch(ml, false, invBoth);
+    EXPECT_EQ(rNpuOk.effectiveBackend, std::string("NPU"));
+    EXPECT_EQ(rNpuOk.deviceArg, std::string("HTP0"));
+    EXPECT_EQ(rNpuOk.effectiveGpuLayers, 99);
+    EXPECT_TRUE(rNpuOk.warning.empty());
+
+    // NPU on GPU-only Vulkan build safely degrades to CPU with warning (never crashes llama-server)
+    auto rNpuFallback = resolveAccelLaunch(ml, false, invGpuOnly);
+    EXPECT_EQ(rNpuFallback.deviceArg, std::string("none"));
+    EXPECT_EQ(rNpuFallback.effectiveGpuLayers, 0);
+    EXPECT_TRUE(rNpuFallback.disableMmprojOffload && rNpuFallback.disableOpOffload);
+    EXPECT_TRUE(!rNpuFallback.warning.empty());
+
+    // Explicit device override in NPU mode honors user override
+    ml.accelDevice = "OpenVINO_NPU";
+    auto rNpuOverride = resolveAccelLaunch(ml, false, invGpuOnly);
+    EXPECT_EQ(rNpuOverride.deviceArg, std::string("OpenVINO_NPU"));
+    EXPECT_EQ(rNpuOverride.effectiveGpuLayers, 99);
+    ml.accelDevice.clear();
+
+    // GPU mode when no GPU exists safely falls back to CPU
+    ml.accelMode = "gpu";
+    auto rGpuFallback = resolveAccelLaunch(ml, false, invNone);
+    EXPECT_EQ(rGpuFallback.deviceArg, std::string("none"));
+    EXPECT_EQ(rGpuFallback.effectiveGpuLayers, 0);
+    EXPECT_TRUE(!rGpuFallback.warning.empty());
+
+    // 3) External server label inference
+    EXPECT_EQ(inferExternalServerLabel("http://127.0.0.1:11434/v1/chat/completions"), std::string("Ollama"));
+    EXPECT_EQ(inferExternalServerLabel("http://127.0.0.1:1234/v1/chat/completions"), std::string("LM Studio"));
+    EXPECT_EQ(inferExternalServerLabel("http://192.168.1.50:8080/v1/chat/completions"), std::string("External Local"));
+
+    // 4) Strict provider exclusivity & config roundtrip + legacy migration
+    wchar_t tmpBuf[MAX_PATH]{};
+    GetTempPathW(MAX_PATH, tmpBuf);
+    std::wstring cfgPath = std::wstring(tmpBuf) + L"hoverdict_provider_test.json";
+
+    AppConfig cfg;
+    cfg.ai.provider = "external_local";
+    cfg.ai.mode = "local_split";
+    cfg.ai.externalEndpoint = "http://127.0.0.1:11434/v1/chat/completions";
+    cfg.ai.externalModel = "qwen2.5vl:3b";
+    cfg.ai.externalTranslateModel = "qwen2.5:7b";
+    cfg.ai.cloudEndpoint = "https://api.openai.com/v1/chat/completions";
+    cfg.ai.cloudModel = "gpt-4o-mini";
+    cfg.ai.cloudApiKey = "sk-test-123";
+    cfg.ai.managedLlama.accelMode = "cpu";
+    cfg.ai.managedLlama.accelDevice = "Vulkan0";
+    cfg.ai.managedLlama.flashAttn = "off";
+    cfg.ai.managedLlama.cpuThreads = 8;
+
+    EXPECT_TRUE(saveConfig(cfgPath, cfg));
+    AppConfig loaded;
+    EXPECT_TRUE(loadConfig(cfgPath, loaded));
+    EXPECT_TRUE(loaded.ai.effectiveProvider() == AiProvider::ExternalLocal);
+    EXPECT_EQ(loaded.ai.effectivePrimaryEndpoint(), std::string("http://127.0.0.1:11434/v1/chat/completions"));
+    EXPECT_EQ(loaded.ai.effectivePrimaryModel(), std::string("qwen2.5vl:3b"));
+    EXPECT_TRUE(loaded.ai.effectiveIsSplit());
+    EXPECT_EQ(loaded.ai.effectiveTranslateModel(), std::string("qwen2.5:7b"));
+    EXPECT_EQ(loaded.ai.effectiveTranslateEndpoint(), std::string("http://127.0.0.1:11434/v1/chat/completions"));
+    // Cloud profile preserved without leaking into active ExternalLocal
+    EXPECT_EQ(loaded.ai.cloudApiKey, std::string("sk-test-123"));
+    EXPECT_EQ(loaded.ai.managedLlama.accelMode, std::string("cpu"));
+    EXPECT_EQ(loaded.ai.managedLlama.accelDevice, std::string("Vulkan0"));
+    EXPECT_EQ(loaded.ai.managedLlama.flashAttn, std::string("off"));
+    EXPECT_EQ(loaded.ai.managedLlama.cpuThreads, 8);
+
+    // Switching exclusively to cloud_api changes effective endpoints cleanly
+    loaded.ai.provider = "cloud_api";
+    loaded.ai.mode = "openai_api";
+    EXPECT_TRUE(loaded.ai.effectiveProvider() == AiProvider::CloudApi);
+    EXPECT_EQ(loaded.ai.effectivePrimaryEndpoint(), std::string("https://api.openai.com/v1/chat/completions"));
+    EXPECT_EQ(loaded.ai.effectivePrimaryModel(), std::string("gpt-4o-mini"));
+    EXPECT_EQ(loaded.ai.effectivePrimaryApiKey(), std::string("sk-test-123"));
+
+    // Legacy config.json migration (no "provider" key + auto_start=false -> external_local)
+    {
+        std::ofstream lf(cfgPath, std::ios::binary | std::ios::trunc);
+        lf << R"({"ai":{"enabled":true,"mode":"local_vlm","endpoint":"http://127.0.0.1:11434/v1/chat/completions","model":"qwen2.5vl:3b","managed_llama":{"auto_start":false}}})";
+    }
+    AppConfig migrated;
+    EXPECT_TRUE(loadConfig(cfgPath, migrated));
+    EXPECT_TRUE(migrated.ai.effectiveProvider() == AiProvider::ExternalLocal);
+    EXPECT_EQ(migrated.ai.externalEndpoint, std::string("http://127.0.0.1:11434/v1/chat/completions"));
+    EXPECT_EQ(migrated.ai.externalModel, std::string("qwen2.5vl:3b"));
+
+    DeleteFileW(cfgPath.c_str());
+}
+
 int main() {
     testJson();
     testLemmatizer();
@@ -1229,6 +1370,7 @@ int main() {
     testSpeakerControllerBehavior();
     testAsyncHttpInstantCancel();
     testModelCatalogAndManager();
+    testExclusiveProvidersAndHardwareAccel();
 
     if (gFailures == 0) {
         std::cout << "ALL HOVERDICT CORE TESTS PASSED!\n";
