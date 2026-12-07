@@ -1,4 +1,5 @@
 #include "ui/settings/advanced_settings_dialog.h"
+#include "ui/settings/settings_presets.h"
 #include "ai/ai_client.h"
 #include "common/utf8.h"
 
@@ -38,9 +39,11 @@ bool AdvancedSettingsDialog::show(HINSTANCE hInst,
                                   const AdvancedSettingsDraft& initial,
                                   const HardwareAccelInventory& hwInv,
                                   AcceptCallback onAccept,
-                                  ClosedCallback onClosed) {
+                                  ClosedCallback onClosed,
+                                  UiLang uiLang) {
     draft_ = initial;
     hwInv_ = hwInv;
+    uiLang_ = uiLang;
     onAccept_ = std::move(onAccept);
     onClosed_ = std::move(onClosed);
     statusText_.clear();
@@ -60,10 +63,11 @@ bool AdvancedSettingsDialog::show(HINSTANCE hInst,
     visionOn_ = draft_.visionEnabled;
 
     mailbox_ = std::make_shared<Mailbox>();
+    std::wstring dlgTitle = trW(uiLang_, StrId::DlgAdvTitle);
     bool ok = createModalWindow(hInst, owner,
                                 L"HoverDict_AdvSettingsDlg",
-                                L"Advanced AI & Runtime Settings",
-                                604.0f, 558.0f, dark);
+                                dlgTitle.c_str(),
+                                648.0f, 678.0f, dark, uiLang_);
     if (ok && mailbox_) {
         mailbox_->hwnd.store(hwnd_, std::memory_order_release);
         if (!hwInv_.probed) {
@@ -79,16 +83,19 @@ void AdvancedSettingsDialog::updateHardwareInventory(const HardwareAccelInventor
 }
 
 void AdvancedSettingsDialog::onCreateControls() {
+    std::wstring cueDev = trW(uiLang_, StrId::CueAdvDevice);
+    std::wstring cueThr = trW(uiLang_, StrId::CueAdvCpuThreads);
+    std::wstring cueTok = trW(uiLang_, StrId::CueAdvHfToken);
     edGpuLayers_  = makeEdit(4401, ES_NUMBER,   L"99");
     edCtxSize_    = makeEdit(4402, ES_NUMBER,   L"4096");
     edPort_       = makeEdit(4403, ES_NUMBER,   L"18080");
     edTransPort_  = makeEdit(4404, ES_NUMBER,   L"18081");
-    edDevice_     = makeEdit(4405, 0,           L"Auto (e.g. Vulkan0, CUDA0, HTP0)");
-    edCpuThreads_ = makeEdit(4406, ES_NUMBER,   L"0 = Auto");
+    edDevice_     = makeEdit(4405, 0,           cueDev.c_str());
+    edCpuThreads_ = makeEdit(4406, ES_NUMBER,   cueThr.c_str());
     edServerExe_  = makeEdit(4407, 0,           L"runtime/llama-server.exe");
     edTimeoutMs_  = makeEdit(4408, ES_NUMBER,   L"20000");
     edHfMirror_   = makeEdit(4409, 0,           L"https://huggingface.co");
-    edHfToken_    = makeEdit(4410, ES_PASSWORD, L"Optional (for gated HF repos)");
+    edHfToken_    = makeEdit(4410, ES_PASSWORD, cueTok.c_str());
 
     ui::setEditTextUtf8(edGpuLayers_, std::to_string(draft_.gpuLayers));
     ui::setEditTextUtf8(edCtxSize_, std::to_string(draft_.ctxSize));
@@ -129,90 +136,90 @@ void AdvancedSettingsDialog::onComputeLayout() {
     targets_.clear();
     auto addT = [&](int k, const RectF& r, int idx = -1) { targets_.push_back({ k, idx, r }); };
 
-    const float padX = 18.0f;
+    const float padX = 22.0f;
     const float cardW = clientW_ - padX * 2.0f;
-    const float ix = padX + 16.0f;
-    const float iw = cardW - 32.0f;
-    const float gap = 10.0f;
-    float y = 14.0f;
+    const float ix = padX + 20.0f;
+    const float iw = cardW - 40.0f;
+    const float gap = 12.0f;
+    float y = 18.0f;
 
     // Card 1: Built-in llama.cpp Acceleration & Runtime
     {
         float cTop = y;
-        float cy = cTop + 34.0f;
-        float segH = 30.0f;
+        float cy = cTop + 40.0f;
+        float segH = 32.0f;
         float sw = (iw - 6.0f) / 4.0f;
         for (int i = 0; i < 4; ++i) {
             addT(ADV_ACCEL_SEG, { ix + 3.0f + i * sw, cy + 3.0f, ix + 3.0f + (i + 1) * sw, cy + segH - 3.0f }, i);
         }
-        cy += segH + 6.0f;
+        cy += segH + 10.0f;
 
-        rHwHint_ = { ix, cy, ix + iw, cy + 30.0f };
-        cy += 34.0f;
+        rHwHint_ = { ix, cy, ix + iw, cy + 38.0f };
+        cy += 44.0f;
 
-        cy += 16.0f;
+        cy += 22.0f;
         float qW = std::floor((iw - gap * 3.0f) / 4.0f);
-        rEdGpuLayers_ = { ix, cy, ix + qW, cy + 30.0f };
-        rEdCtxSize_   = { ix + (qW + gap), cy, ix + (qW + gap) + qW, cy + 30.0f };
-        rEdPort_      = { ix + (qW + gap) * 2.0f, cy, ix + (qW + gap) * 2.0f + qW, cy + 30.0f };
-        rEdTransPort_ = { ix + (qW + gap) * 3.0f, cy, ix + iw, cy + 30.0f };
-        cy += 30.0f + 12.0f;
+        rEdGpuLayers_ = { ix, cy, ix + qW, cy + 32.0f };
+        rEdCtxSize_   = { ix + (qW + gap), cy, ix + (qW + gap) + qW, cy + 32.0f };
+        rEdPort_      = { ix + (qW + gap) * 2.0f, cy, ix + (qW + gap) * 2.0f + qW, cy + 32.0f };
+        rEdTransPort_ = { ix + (qW + gap) * 3.0f, cy, ix + iw, cy + 32.0f };
+        cy += 32.0f + 16.0f;
 
-        cy += 16.0f;
+        cy += 22.0f;
         float devW = std::floor((iw - gap * 2.0f) * 0.44f);
         float faW = std::floor((iw - gap * 2.0f) * 0.34f);
-        rEdDevice_ = { ix, cy, ix + devW, cy + 30.0f };
+        rEdDevice_ = { ix, cy, ix + devW, cy + 32.0f };
         float faX = ix + devW + gap;
         float faEach = (faW - 6.0f) / 3.0f;
         for (int i = 0; i < 3; ++i) {
-            addT(ADV_FLASH_SEG, { faX + 3.0f + i * faEach, cy + 3.0f, faX + 3.0f + (i + 1) * faEach, cy + 27.0f }, i);
+            addT(ADV_FLASH_SEG, { faX + 3.0f + i * faEach, cy + 3.0f, faX + 3.0f + (i + 1) * faEach, cy + 29.0f }, i);
         }
-        rEdCpuThreads_ = { faX + faW + gap, cy, ix + iw, cy + 30.0f };
-        cy += 30.0f + 12.0f;
+        rEdCpuThreads_ = { faX + faW + gap, cy, ix + iw, cy + 32.0f };
+        cy += 32.0f + 16.0f;
 
-        cy += 16.0f;
-        float brW = 86.0f;
-        rEdServerExe_ = { ix, cy, ix + iw - brW - 8.0f, cy + 30.0f };
-        addT(ADV_BROWSE_EXE, { ix + iw - brW, cy, ix + iw, cy + 30.0f });
-        cy += 30.0f + 14.0f;
+        cy += 22.0f;
+        float brW = 90.0f;
+        rEdServerExe_ = { ix, cy, ix + iw - brW - 10.0f, cy + 32.0f };
+        addT(ADV_BROWSE_EXE, { ix + iw - brW, cy, ix + iw, cy + 32.0f });
+        cy += 32.0f + 18.0f;
 
         rCardRuntime_ = { padX, cTop, padX + cardW, cy };
-        y = rCardRuntime_.bottom + 12.0f;
+        y = rCardRuntime_.bottom + 16.0f;
     }
 
     // Card 2: Vision & Network
     {
         float cTop = y;
-        float cy = cTop + 32.0f;
-        float toW = 112.0f;
-        addT(ADV_TOGGLE_VISION, { ix, cy, ix + iw - toW - 16.0f, cy + 30.0f });
-        rEdTimeoutMs_ = { ix + iw - toW, cy, ix + iw, cy + 30.0f };
-        cy += 30.0f + 14.0f;
+        float cy = cTop + 46.0f;
+        float toW = 118.0f;
+        addT(ADV_TOGGLE_VISION, { ix, cy, ix + iw - toW - 18.0f, cy + 32.0f });
+        rEdTimeoutMs_ = { ix + iw - toW, cy, ix + iw, cy + 32.0f };
+        cy += 32.0f + 18.0f;
         rCardVision_ = { padX, cTop, padX + cardW, cy };
-        y = rCardVision_.bottom + 12.0f;
+        y = rCardVision_.bottom + 16.0f;
     }
 
     // Card 3: Hugging Face Model Downloads
     {
         float cTop = y;
-        float cy = cTop + 34.0f;
-        addT(ADV_MIRROR_PRESET, { ix + iw - 208.0f, cTop + 10.0f, ix + iw - 106.0f, cTop + 30.0f }, 0);
-        addT(ADV_MIRROR_PRESET, { ix + iw - 100.0f, cTop + 10.0f, ix + iw,          cTop + 30.0f }, 1);
+        float cy = cTop + 44.0f;
+        addT(ADV_MIRROR_PRESET, { ix + iw - 216.0f, cTop + 12.0f, ix + iw - 110.0f, cTop + 34.0f }, 0);
+        addT(ADV_MIRROR_PRESET, { ix + iw - 102.0f, cTop + 12.0f, ix + iw,          cTop + 34.0f }, 1);
 
-        cy += 16.0f;
+        cy += 22.0f;
         float mirW = std::floor((iw - gap) * 0.56f);
-        rEdHfMirror_ = { ix, cy, ix + mirW, cy + 30.0f };
-        rEdHfToken_  = { ix + mirW + gap, cy, ix + iw, cy + 30.0f };
-        cy += 30.0f + 14.0f;
+        rEdHfMirror_ = { ix, cy, ix + mirW, cy + 32.0f };
+        rEdHfToken_  = { ix + mirW + gap, cy, ix + iw, cy + 32.0f };
+        cy += 32.0f + 18.0f;
         rCardHf_ = { padX, cTop, padX + cardW, cy };
     }
 
     // Footer
     float footTop = clientH_ - kModalDlgFooterH;
-    float btnY = footTop + (kModalDlgFooterH - 32.0f) * 0.5f;
-    addT(ADV_TEST_CONN, { padX, btnY, padX + 144.0f, btnY + 32.0f });
-    addT(ADV_APPLY,     { clientW_ - padX - 96.0f, btnY, clientW_ - padX, btnY + 32.0f });
-    addT(ADV_CANCEL,    { clientW_ - padX - 96.0f - 10.0f - 82.0f, btnY, clientW_ - padX - 96.0f - 10.0f, btnY + 32.0f });
+    float btnY = footTop + (kModalDlgFooterH - 34.0f) * 0.5f;
+    addT(ADV_TEST_CONN, { padX, btnY, padX + 148.0f, btnY + 34.0f });
+    addT(ADV_APPLY,     { clientW_ - padX - 98.0f, btnY, clientW_ - padX, btnY + 34.0f });
+    addT(ADV_CANCEL,    { clientW_ - padX - 98.0f - 12.0f - 84.0f, btnY, clientW_ - padX - 98.0f - 12.0f, btnY + 34.0f });
 }
 
 void AdvancedSettingsDialog::onPositionEdits() {
@@ -231,85 +238,98 @@ void AdvancedSettingsDialog::onPositionEdits() {
 }
 
 void AdvancedSettingsDialog::onRender(const ui::UiPainter& p) {
-    const float ix = rCardRuntime_.left + 16.0f;
+    const float ix = rCardRuntime_.left + 20.0f;
     const bool cpuOnly = (accelIdx_ == 3);
 
     p.drawCard(rCardRuntime_, false, 12.0f);
-    p.drawText(L"BUILT-IN LLAMA.CPP ACCELERATION & RUNTIME", ui::text::section(),
-               D2D1::RectF(ix, rCardRuntime_.top + 12.0f, rCardRuntime_.right - 16.0f, rCardRuntime_.top + 28.0f), p.br.accentTxt.Get());
-    p.drawSegmented(collectSegments(ADV_ACCEL_SEG, 4), accelIdx_, { L"Auto", L"GPU", L"NPU", L"CPU Only" });
+    p.drawText(trW(uiLang_, StrId::DlgAdvSecRuntime), ui::text::section(),
+               D2D1::RectF(ix, rCardRuntime_.top + 14.0f, rCardRuntime_.right - 20.0f, rCardRuntime_.top + 31.0f), p.br.accentTxt.Get());
+    p.drawSegmented(collectSegments(ADV_ACCEL_SEG, 4), accelIdx_,
+                    { trW(uiLang_, StrId::Auto), L"GPU", L"NPU", trW(uiLang_, StrId::SetAccelCpuOnly) });
 
-    p.drawText(utf8ToWide(hwInv_.summaryLine()), ui::text::caption(),
-               D2D1::RectF(rHwHint_.left, rHwHint_.top, rHwHint_.right, rHwHint_.top + 15.0f), p.br.sec.Get());
+    p.drawText(settings_ui::formatHwSummaryLocalized(uiLang_, hwInv_), ui::text::caption(),
+               D2D1::RectF(rHwHint_.left, rHwHint_.top, rHwHint_.right, rHwHint_.top + 16.0f), p.br.sec.Get());
 
     std::wstring modeNote;
     ID2D1Brush* noteBr = p.br.muted.Get();
     if (accelIdx_ == 3) {
-        modeNote = L"Pure CPU mode: passes --device none -ngl 0 --no-mmproj-offload (0 VRAM used)";
+        modeNote = trW(uiLang_, StrId::SetHwModeCpuNote);
     } else if (accelIdx_ == 2) {
         if (hwInv_.probed && !hwInv_.hasRuntimeNpu()) {
-            modeNote = L"Current llama-server has no NPU backend; set an NPU runtime below or falls back to CPU";
+            modeNote = trW(uiLang_, StrId::SetHwModeNpuMissing);
             noteBr = p.br.warning.Get();
         } else {
-            modeNote = L"Offloads inference to detected NPU device (or custom Device Override below)";
+            modeNote = trW(uiLang_, StrId::SetHwModeNpuNote);
         }
     } else if (accelIdx_ == 1) {
         modeNote = hwInv_.hasRuntimeGpu()
-            ? L"Offloads model & vision projector to GPU for minimum hover latency"
-            : L"No GPU device detected by current runtime (falls back to CPU if unavailable)";
+            ? trW(uiLang_, StrId::SetHwModeGpuOk)
+            : trW(uiLang_, StrId::SetHwModeGpuMissing);
         if (hwInv_.probed && !hwInv_.hasRuntimeGpu()) noteBr = p.br.warning.Get();
     } else {
-        modeNote = L"Auto selects GPU if available, otherwise NPU, otherwise pure CPU";
+        modeNote = trW(uiLang_, StrId::SetHwModeAutoNote);
     }
     p.drawText(modeNote, ui::text::caption(),
-               D2D1::RectF(rHwHint_.left, rHwHint_.top + 15.0f, rHwHint_.right, rHwHint_.bottom), noteBr);
+               D2D1::RectF(rHwHint_.left, rHwHint_.top + 17.0f, rHwHint_.right, rHwHint_.bottom), noteBr);
 
-    p.drawInputFrame(rEdGpuLayers_, edGpuLayers_, L"GPU Layers (-ngl)", !cpuOnly);
-    p.drawInputFrame(rEdCtxSize_, edCtxSize_, L"Context Size (-c)");
-    p.drawInputFrame(rEdPort_, edPort_, L"Vision Port");
-    p.drawInputFrame(rEdTransPort_, edTransPort_, L"Translator Port");
+    std::wstring lGpu = trW(uiLang_, StrId::DlgAdvLblGpuLayers);
+    std::wstring lCtx = trW(uiLang_, StrId::DlgAdvLblCtxSize);
+    std::wstring lVp  = trW(uiLang_, StrId::DlgAdvLblVisionPort);
+    std::wstring lTp  = trW(uiLang_, StrId::DlgAdvLblTransPort);
+    std::wstring lDev = trW(uiLang_, StrId::DlgAdvLblDevice);
+    std::wstring lThr = trW(uiLang_, StrId::DlgAdvLblCpuThreads);
+    std::wstring lExe = trW(uiLang_, StrId::DlgAdvLblServerExe);
+    std::wstring lTo  = trW(uiLang_, StrId::DlgAdvLblTimeout);
+    std::wstring lMir = trW(uiLang_, StrId::DlgAdvLblHfMirror);
+    std::wstring lTok = trW(uiLang_, StrId::DlgAdvLblHfToken);
+    std::wstring lVis = trW(uiLang_, StrId::DlgAdvToggleVision);
 
-    p.drawInputFrame(rEdDevice_, edDevice_, L"Device Override (--device)", !cpuOnly);
-    p.drawText(L"Flash Attention", ui::text::fieldLabel(),
-               D2D1::RectF(rEdDevice_.right + 11.0f, rEdDevice_.top - 16.0f, rEdCpuThreads_.left - 8.0f, rEdDevice_.top - 1.0f),
+    p.drawInputFrame(rEdGpuLayers_, edGpuLayers_, lGpu.c_str(), !cpuOnly);
+    p.drawInputFrame(rEdCtxSize_, edCtxSize_, lCtx.c_str());
+    p.drawInputFrame(rEdPort_, edPort_, lVp.c_str());
+    p.drawInputFrame(rEdTransPort_, edTransPort_, lTp.c_str());
+
+    p.drawInputFrame(rEdDevice_, edDevice_, lDev.c_str(), !cpuOnly);
+    p.drawText(trW(uiLang_, StrId::DlgAdvLblFlashAttn), ui::text::fieldLabel(),
+               D2D1::RectF(rEdDevice_.right + 13.0f, rEdDevice_.top - 21.0f, rEdCpuThreads_.left - 8.0f, rEdDevice_.top - 4.0f),
                p.br.sec.Get());
-    p.drawSegmented(collectSegments(ADV_FLASH_SEG, 3), flashAttnIdx_, { L"Auto", L"On", L"Off" });
-    p.drawInputFrame(rEdCpuThreads_, edCpuThreads_, L"CPU Threads");
+    p.drawSegmented(collectSegments(ADV_FLASH_SEG, 3), flashAttnIdx_,
+                    { trW(uiLang_, StrId::Auto), trW(uiLang_, StrId::On), trW(uiLang_, StrId::Off) });
+    p.drawInputFrame(rEdCpuThreads_, edCpuThreads_, lThr.c_str());
 
-    p.drawInputFrame(rEdServerExe_, edServerExe_, L"Built-in Runtime Executable (llama-server.exe)");
+    p.drawInputFrame(rEdServerExe_, edServerExe_, lExe.c_str());
     for (const auto& t : targets_) {
-        if (t.kind == ADV_BROWSE_EXE) p.drawSecondaryBtn(t.rect, L"Browse...", isTargetHovered(ADV_BROWSE_EXE));
+        if (t.kind == ADV_BROWSE_EXE) p.drawSecondaryBtn(t.rect, trW(uiLang_, StrId::Browse), isTargetHovered(ADV_BROWSE_EXE));
     }
 
     p.drawCard(rCardVision_, false, 12.0f);
-    p.drawText(L"VISION & NETWORK", ui::text::section(),
-               D2D1::RectF(ix, rCardVision_.top + 11.0f, rCardVision_.right - 16.0f, rCardVision_.top + 27.0f), p.br.accentTxt.Get());
+    p.drawText(trW(uiLang_, StrId::DlgAdvSecVisionNet), ui::text::section(),
+               D2D1::RectF(ix, rCardVision_.top + 14.0f, rCardVision_.right - 20.0f, rCardVision_.top + 31.0f), p.br.accentTxt.Get());
     for (const auto& t : targets_) {
         if (t.kind == ADV_TOGGLE_VISION) {
-            p.drawToggle(t.rect, visionOn_, isTargetHovered(ADV_TOGGLE_VISION),
-                         L"Send ROI Vision screenshot to verify OCR & stylized text");
+            p.drawToggle(t.rect, visionOn_, isTargetHovered(ADV_TOGGLE_VISION), lVis.c_str());
         }
     }
-    p.drawInputFrame(rEdTimeoutMs_, edTimeoutMs_, L"Timeout", true, L"ms");
+    p.drawInputFrame(rEdTimeoutMs_, edTimeoutMs_, lTo.c_str(), true, L"ms");
 
     p.drawCard(rCardHf_, false, 12.0f);
-    p.drawText(L"HUGGING FACE MODEL DOWNLOADS", ui::text::section(),
-               D2D1::RectF(ix, rCardHf_.top + 12.0f, ix + 270.0f, rCardHf_.top + 28.0f), p.br.accentTxt.Get());
+    p.drawText(trW(uiLang_, StrId::DlgAdvSecHfDownloads), ui::text::section(),
+               D2D1::RectF(ix, rCardHf_.top + 15.0f, ix + 280.0f, rCardHf_.top + 32.0f), p.br.accentTxt.Get());
     for (const auto& t : targets_) {
         if (t.kind == ADV_MIRROR_PRESET) {
             p.drawSecondaryBtn(t.rect, t.index == 0 ? L"huggingface.co" : L"hf-mirror.com",
                                isTargetHovered(ADV_MIRROR_PRESET, t.index));
         }
     }
-    p.drawInputFrame(rEdHfMirror_, edHfMirror_, L"Download Mirror URL");
-    p.drawInputFrame(rEdHfToken_, edHfToken_, L"HF Access Token (Optional)");
+    p.drawInputFrame(rEdHfMirror_, edHfMirror_, lMir.c_str());
+    p.drawInputFrame(rEdHfToken_, edHfToken_, lTok.c_str());
 
     float footTop = clientH_ - kModalDlgFooterH;
     p.rt->DrawLine(D2D1::Point2F(0.0f, footTop), D2D1::Point2F(clientW_, footTop), p.br.div.Get(), 1.0f);
     for (const auto& t : targets_) {
         if (t.kind == ADV_TEST_CONN) {
             bool canTest = (draft_.activeProvider != AiProvider::Off);
-            p.drawSecondaryBtn(t.rect, L"Test Active Server", canTest && isTargetHovered(ADV_TEST_CONN), canTest);
+            p.drawSecondaryBtn(t.rect, trW(uiLang_, StrId::DlgAdvBtnTestActive), canTest && isTargetHovered(ADV_TEST_CONN), canTest);
             if (!statusText_.empty()) {
                 ID2D1Brush* sb = (statusKind_ == 2) ? p.br.success.Get()
                                : ((statusKind_ == 3) ? p.br.warning.Get() : p.br.accentTxt.Get());
@@ -317,9 +337,9 @@ void AdvancedSettingsDialog::onRender(const ui::UiPainter& p) {
                                 { t.rect.right + 10.0f, footTop, clientW_ - 210.0f, clientH_ }, sb);
             }
         } else if (t.kind == ADV_CANCEL) {
-            p.drawSecondaryBtn(t.rect, L"Cancel", isTargetHovered(ADV_CANCEL));
+            p.drawSecondaryBtn(t.rect, trW(uiLang_, StrId::Cancel), isTargetHovered(ADV_CANCEL));
         } else if (t.kind == ADV_APPLY) {
-            p.drawPrimaryBtn(t.rect, L"Apply", isTargetHovered(ADV_APPLY));
+            p.drawPrimaryBtn(t.rect, trW(uiLang_, StrId::Apply), isTargetHovered(ADV_APPLY));
         }
     }
 }
@@ -371,8 +391,9 @@ void AdvancedSettingsDialog::onClickTarget(const ClickTarget& ct) {
             }
             break;
         case ADV_BROWSE_EXE: {
+            std::wstring bt = trW(uiLang_, StrId::BrowseTitleLlamaExe);
             std::string p = ui::browseForFile(hwnd_, L"Executable (*.exe)\0*.exe\0All Files (*.*)\0*.*\0",
-                                              L"Select llama-server.exe");
+                                              bt.c_str());
             if (!p.empty()) {
                 ui::setEditTextUtf8(edServerExe_, p);
                 hwInv_ = {};
@@ -438,7 +459,7 @@ void AdvancedSettingsDialog::startHwProbe(const std::string& serverExe) {
 }
 
 void AdvancedSettingsDialog::startTestConnection() {
-    statusText_ = L"Testing " + utf8ToWide(draft_.activeProviderLabel) + L"...";
+    statusText_ = trFmtW(uiLang_, StrId::SetStatusTestingFmt, utf8ToWide(draft_.activeProviderLabel));
     statusKind_ = 1;
     InvalidateRect(hwnd_, nullptr, FALSE);
 

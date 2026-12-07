@@ -136,28 +136,42 @@ bool PopupWindow::initFactoriesAndFormats() {
     }
 
     if (!fmtHeadword_) {
-        std::wstring displayFont = ui::pickLatinFontFamily(dwrite_.Get(), true);
-        std::wstring latinFont = ui::pickLatinFontFamily(dwrite_.Get(), false);
-        std::wstring cjkFont = ui::pickCjkFontFamily(dwrite_.Get());
-
-        ui::createTextFormat(dwrite_.Get(), displayFont.c_str(), L"en-us", DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                             kFontHeadword, false, 0.0f, fmtHeadword_);
-        ui::createTextFormat(dwrite_.Get(), latinFont.c_str(), L"en-us", DWRITE_FONT_WEIGHT_NORMAL,
-                             kFontPhonetic, false, 0.0f, fmtPhonetic_);
-        ui::createTextFormat(dwrite_.Get(), latinFont.c_str(), L"en-us", DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                             kFontBadge, false, 0.0f, fmtBadge_);
-        ui::createTextFormat(dwrite_.Get(), latinFont.c_str(), L"en-us", DWRITE_FONT_WEIGHT_NORMAL,
-                             kFontMeta, false, 0.0f, fmtMeta_);
-        ui::createTextFormat(dwrite_.Get(), cjkFont.c_str(), L"zh-cn", DWRITE_FONT_WEIGHT_NORMAL,
-                             kFontDef, true, kLineDef, fmtDef_);
-        ui::createTextFormat(dwrite_.Get(), cjkFont.c_str(), L"zh-cn", DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                             kFontSection, false, 0.0f, fmtSectionLabel_);
-        ui::createTextFormat(dwrite_.Get(), latinFont.c_str(), L"en-us", DWRITE_FONT_WEIGHT_NORMAL,
-                             kFontSentEn, true, kLineSentEn, fmtSentenceEn_);
-        ui::createTextFormat(dwrite_.Get(), cjkFont.c_str(), L"zh-cn", DWRITE_FONT_WEIGHT_NORMAL,
-                             kFontSentZh, true, kLineSentZh, fmtSentenceZh_);
+        rebuildTextFormats(uiLang_);
     }
     return true;
+}
+
+void PopupWindow::rebuildTextFormats(UiLang uiLang) {
+    if (!dwrite_) return;
+    if (formatsBuilt_ && formatsUiLang_ == uiLang) return;
+
+    ui::ResolvedFontFamilies fam = ui::resolveFontFamilies(dwrite_.Get(), uiLang);
+    std::wstring latinFont = ui::pickLatinFontFamily(dwrite_.Get(), false);
+    const wchar_t* uiFam = fam.ui.c_str();
+    const wchar_t* dispFam = fam.display.c_str();
+    const wchar_t* cjkFam = fam.cjk.c_str();
+    const wchar_t* uiLoc = fam.uiLocale.c_str();
+    const wchar_t* cjkLoc = fam.cjkLocale.c_str();
+
+    ui::createTextFormat(dwrite_.Get(), dispFam, uiLoc, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                         kFontHeadword, false, 0.0f, fmtHeadword_);
+    ui::createTextFormat(dwrite_.Get(), latinFont.c_str(), L"en-us", DWRITE_FONT_WEIGHT_NORMAL,
+                         kFontPhonetic, false, 0.0f, fmtPhonetic_);
+    ui::createTextFormat(dwrite_.Get(), uiFam, uiLoc, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                         fam.isCjkPrimary ? 11.0f : kFontBadge, false, 0.0f, fmtBadge_);
+    ui::createTextFormat(dwrite_.Get(), uiFam, uiLoc, DWRITE_FONT_WEIGHT_NORMAL,
+                         fam.isCjkPrimary ? 11.5f : kFontMeta, false, 0.0f, fmtMeta_);
+    ui::createTextFormat(dwrite_.Get(), cjkFam, cjkLoc, DWRITE_FONT_WEIGHT_NORMAL,
+                         kFontDef, true, kLineDef, fmtDef_);
+    ui::createTextFormat(dwrite_.Get(), uiFam, uiLoc, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                         fam.isCjkPrimary ? 12.0f : kFontSection, false, 0.0f, fmtSectionLabel_);
+    ui::createTextFormat(dwrite_.Get(), fam.isCjkPrimary ? uiFam : latinFont.c_str(), uiLoc, DWRITE_FONT_WEIGHT_NORMAL,
+                         kFontSentEn, true, kLineSentEn, fmtSentenceEn_);
+    ui::createTextFormat(dwrite_.Get(), cjkFam, cjkLoc, DWRITE_FONT_WEIGHT_NORMAL,
+                         kFontSentZh, true, kLineSentZh, fmtSentenceZh_);
+
+    formatsUiLang_ = uiLang;
+    formatsBuilt_ = true;
 }
 
 bool PopupWindow::initDeviceResources() {
@@ -212,9 +226,16 @@ void PopupWindow::rebuildEmptyHintLayout() {
     layEmptyHint_.Reset();
     const float contentW = placement_.cardWidthDip - kPadX * 2.0f;
     // Leave 16 DIP on the left for the subtle status indicator dot
-    std::wstring msg = aiPending_
-        ? L"\x672C\x5730\x8BCD\x5178\x672A\x6536\x5F55\x8BE5\x8BCD\xFF0C\x6B63\x5728\x83B7\x53D6\x8BED\x5883\x91CA\x4E49\x2026"
-        : L"\x672C\x5730\x8BCD\x5178\x672A\x6536\x5F55\x8BE5\x8BCD";
+    std::wstring msg;
+    if (visionFallbackPending_) {
+        msg = aiPending_
+            ? trW(uiLang_, StrId::PopupFallbackLoading)
+            : trW(uiLang_, StrId::PopupFallbackFailed);
+    } else {
+        msg = aiPending_
+            ? trW(uiLang_, StrId::PopupNotFoundFetching)
+            : trW(uiLang_, StrId::PopupNotFound);
+    }
     dwrite_->CreateTextLayout(msg.c_str(), static_cast<UINT32>(msg.size()), fmtDef_.Get(),
                               std::max(120.0f, contentW - 18.0f), 80.0f, &layEmptyHint_);
     DWRITE_TEXT_METRICS em{};
@@ -230,10 +251,30 @@ void PopupWindow::buildOfflineLayouts() {
     layTags_.Reset();
     layEmptyHint_.Reset();
     lemmaChipRect_ = {};
+    wordSpeakerBtn_ = {};
     hasOfflineContent_ = false;
     posColW_ = 0.0f;
 
     const float contentW = placement_.cardWidthDip - kPadX * 2.0f;
+    if (visionFallbackPending_) {
+        std::wstring title = trW(uiLang_, StrId::PopupFallbackTitle);
+        dwrite_->CreateTextLayout(title.c_str(), static_cast<UINT32>(title.size()), fmtHeadword_.Get(),
+                                  contentW, 36.0f, &layHeadword_);
+        DWRITE_TEXT_METRICS hwM{};
+        if (layHeadword_) layHeadword_->GetMetrics(&hwM);
+        float y = kPadTop;
+        headwordRect_ = {};
+        headwordMidY_ = y + getOpticalMidOffset(layHeadword_.Get(), kFontHeadword, 0.34f);
+        phoneticY_ = kPadTop;
+        y += std::max(25.0f, hwM.height) + 8.0f;
+        emptyHintY_ = y;
+        rebuildEmptyHintLayout();
+        offlineContentH_ = emptyHintY_ + emptyHintH_ + kPadBottom;
+        onlineStartY_ = emptyHintY_ + 2.0f;
+        totalContentH_ = offlineContentH_;
+        return;
+    }
+
     std::wstring hw = utf8ToWide(dict_.headword.empty() ? dict_.queriedWord : dict_.headword);
     if (hw.empty()) hw = L"...";
 
@@ -276,7 +317,7 @@ void PopupWindow::buildOfflineLayouts() {
         if (viewingLemma_) {
             chipWord = preLemmaDict_.headword.empty() ? preLemmaDict_.queriedWord : preLemmaDict_.headword;
             chipPrefix = L"\x21A9 "; // "↩ "
-        } else if (!dict_.lemma.empty() && toLowerAscii(dict_.lemma) != toLowerAscii(dict_.headword)) {
+        } else if (!dict_.lemma.empty() && toLowerUtf8(dict_.lemma) != toLowerUtf8(dict_.headword)) {
             chipWord = dict_.lemma;
             chipPrefix = L"\x2190 "; // "← "
         }
@@ -370,16 +411,19 @@ void PopupWindow::buildOfflineLayouts() {
     // Gap between Lexical Header and Definitions body
     y += 10.0f;
 
-    if (!dict_.senses.empty()) {
+    const bool preferEnSenses = !isChineseTargetLanguage(targetLang_) && !dict_.enSenses.empty();
+    const auto& activeSenses = preferEnSenses ? dict_.enSenses : dict_.senses;
+
+    if (!activeSenses.empty()) {
         hasOfflineContent_ = true;
-        size_t maxSenses = std::min<size_t>(dict_.senses.size(), 8);
+        size_t maxSenses = std::min<size_t>(activeSenses.size(), 8);
 
         // Compute tight dynamic POS column width based on the widest POS badge in this entry
         float widestPos = 0.0f;
         std::vector<ComPtr<IDWriteTextLayout>> posLays(maxSenses);
         for (size_t i = 0; i < maxSenses; ++i) {
-            if (!dict_.senses[i].pos.empty()) {
-                std::wstring pw = utf8ToWide(dict_.senses[i].pos);
+            if (!activeSenses[i].pos.empty()) {
+                std::wstring pw = utf8ToWide(activeSenses[i].pos);
                 dwrite_->CreateTextLayout(pw.c_str(), static_cast<UINT32>(pw.size()), fmtBadge_.Get(),
                                           52.0f, 20.0f, &posLays[i]);
                 if (posLays[i]) {
@@ -393,7 +437,7 @@ void PopupWindow::buildOfflineLayouts() {
         const float defColW = (posColW_ > 0.0f) ? (contentW - posColW_ - kPosGap) : contentW;
 
         for (size_t i = 0; i < maxSenses; ++i) {
-            const auto& s = dict_.senses[i];
+            const auto& s = activeSenses[i];
             SenseLayout sl;
             sl.pos = s.pos;
             sl.y = y;
@@ -458,9 +502,9 @@ void PopupWindow::buildOnlineLayouts() {
 
     // Section title + right-aligned muted provider meta (sentence speaker lives inside the sentence box!)
     aiHeaderY_ = y;
-    std::wstring hdr = L"\x8BED\x5883\x4E0E\x6574\x53E5\x7FFB\x8BD1"; // "语境与整句翻译"
+    std::wstring hdr = trW(uiLang_, StrId::PopupAiHeader);
     dwrite_->CreateTextLayout(hdr.c_str(), static_cast<UINT32>(hdr.size()), fmtSectionLabel_.Get(),
-                              160.0f, 20.0f, &layAiHeader_);
+                              200.0f, 20.0f, &layAiHeader_);
     DWRITE_TEXT_METRICS hdrM{};
     if (layAiHeader_) layAiHeader_->GetMetrics(&hdrM);
     aiHeaderMidY_ = aiHeaderY_ + getOpticalMidOffset(layAiHeader_.Get(), kFontSection, 0.35f);
@@ -500,11 +544,13 @@ void PopupWindow::buildOnlineLayouts() {
         const float spkLeft = spkRight - 22.0f;
         const float enMaxW = std::max(120.0f, (spkLeft - 6.0f) - textX);
 
+        sentenceSrcIsCjk_ = isCjkDominantUtf8(ai_.sentence.text);
+        IDWriteTextFormat* srcFmt = sentenceSrcIsCjk_ ? fmtSentenceZh_.Get() : fmtSentenceEn_.Get();
         std::wstring enW = utf8ToWide(ai_.sentence.text);
-        dwrite_->CreateTextLayout(enW.c_str(), static_cast<UINT32>(enW.size()), fmtSentenceEn_.Get(),
+        dwrite_->CreateTextLayout(enW.c_str(), static_cast<UINT32>(enW.size()), srcFmt,
                                   enMaxW, 600.0f, &laySentenceEn_);
         enHighlights_ = ui::buildCleanHighlightRanges16(ai_.sentence.text, ai_.sentence.highlights);
-        float enH = kLineSentEn;
+        float enH = sentenceSrcIsCjk_ ? kLineSentZh : kLineSentEn;
         if (laySentenceEn_) {
             for (const auto& r : enHighlights_) {
                 laySentenceEn_->SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD, { r.start, r.length });
@@ -521,8 +567,10 @@ void PopupWindow::buildOnlineLayouts() {
 
     if (hasZh) {
         sentenceZhY_ = innerY;
+        sentenceTrIsCjk_ = isCjkDominantUtf8(ai_.translation.text);
+        IDWriteTextFormat* trFmt = sentenceTrIsCjk_ ? fmtSentenceZh_.Get() : fmtSentenceEn_.Get();
         std::wstring zhW = utf8ToWide(ai_.translation.text);
-        dwrite_->CreateTextLayout(zhW.c_str(), static_cast<UINT32>(zhW.size()), fmtSentenceZh_.Get(),
+        dwrite_->CreateTextLayout(zhW.c_str(), static_cast<UINT32>(zhW.size()), trFmt,
                                   innerW, 600.0f, &laySentenceZh_);
         zhHighlights_ = ui::buildCleanHighlightRanges16(ai_.translation.text, ai_.translation.highlights);
         if (laySentenceZh_) {
@@ -553,6 +601,9 @@ void PopupWindow::showOffline(uint64_t requestId,
     if (!hwnd_) return;
 
     activeRequestId_ = requestId;
+    uiLang_ = resolveUiLanguage(cfg.uiLanguage);
+    rebuildTextFormats(uiLang_);
+    targetLang_ = cfg.targetLanguage.empty() ? "Simplified Chinese" : cfg.targetLanguage;
     dict_ = entry;
     preLemmaDict_ = DictEntry{};
     viewingLemma_ = false;
@@ -560,6 +611,7 @@ void PopupWindow::showOffline(uint64_t requestId,
     ai_ = AiExplainResult{};
     hasAi_ = false;
     aiPending_ = aiPending;
+    visionFallbackPending_ = false;
     replacingEmptyHint_ = false;
     aiRevealProgress_ = 1.0f;
     speaker_.reset();
@@ -624,15 +676,94 @@ void PopupWindow::showOffline(uint64_t requestId,
     startAnimTimer();
 }
 
+void PopupWindow::showVisionFallbackPending(uint64_t requestId,
+                                            const CapturedImage& capInfo,
+                                            const AppConfig& cfg) {
+    if (!hwnd_) return;
+
+    activeRequestId_ = requestId;
+    uiLang_ = resolveUiLanguage(cfg.uiLanguage);
+    rebuildTextFormats(uiLang_);
+    targetLang_ = cfg.targetLanguage.empty() ? "Simplified Chinese" : cfg.targetLanguage;
+    dict_ = DictEntry{};
+    preLemmaDict_ = DictEntry{};
+    viewingLemma_ = false;
+    ocrHit_ = OcrHit{};
+    ai_ = AiExplainResult{};
+    hasAi_ = false;
+    aiPending_ = true;
+    visionFallbackPending_ = true;
+    replacingEmptyHint_ = false;
+    aiRevealProgress_ = 1.0f;
+    speaker_.reset();
+    dark_ = ui::resolveDarkTheme(cfg.theme);
+    wordRect_ = { capInfo.cursorX - 6, capInfo.cursorY - 10, capInfo.cursorX + 6, capInfo.cursorY + 10 };
+
+    minHeightDip_ = static_cast<float>(cfg.popupMinHeight);
+    placement_.cardWidthDip = static_cast<float>(cfg.popupWidth);
+    placement_.dpiScale = std::max(1.0f, static_cast<float>(capInfo.dpi) / 96.0f);
+    buildOfflineLayouts();
+
+    placement_ = computePopupPlacement(
+        wordRect_,
+        capInfo.monitorRect,
+        capInfo.workRect,
+        capInfo.isFullscreenApp,
+        capInfo.dpi,
+        static_cast<float>(cfg.popupWidth),
+        static_cast<float>(cfg.popupMinHeight),
+        static_cast<float>(cfg.popupMaxHeight),
+        offlineContentH_);
+
+    currentCardH_ = placement_.initialHeightDip;
+    animStartH_ = currentCardH_;
+    animTargetH_ = currentCardH_;
+    animatingHeight_ = false;
+    scrollY_ = 0.0f;
+    targetScrollY_ = 0.0f;
+    maxScrollY_ = 0.0f;
+    scrollCueAlpha_ = 0.0f;
+    fadeAlpha_ = 0.0f;
+    shimmerPhase_ = 0.0f;
+    hoverWordSpeaker_ = false;
+    hoverSentenceSpeaker_ = false;
+    hoverHeadword_ = false;
+    hoverLemma_ = false;
+    copiedToastActive_ = false;
+    showTime_ = std::chrono::steady_clock::now();
+    lastTick_ = showTime_;
+
+    if (!dcRT_) {
+        if (!initDeviceResources()) return;
+    }
+    if (!ensureRenderSurface(placement_.surfaceWidthPx, placement_.surfaceHeightPx)) {
+        return;
+    }
+
+    SetWindowPos(hwnd_, HWND_TOPMOST,
+                 placement_.surfaceLeftPx, placement_.surfaceTopPx,
+                 placement_.surfaceWidthPx, placement_.surfaceHeightPx,
+                 SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    visible_ = true;
+    notifyStateChanged(true);
+
+    renderFrame();
+    startAnimTimer();
+}
+
 void PopupWindow::applyAiResult(uint64_t requestId,
                                 const AiExplainResult& ai,
                                 const DictEntry* correctedDict) {
     if (!visible_ || requestId != activeRequestId_) return;
     const bool wasShowingEmptyHint = (!hasOfflineContent_ && layEmptyHint_ != nullptr);
+    const bool wasVisionFallback = visionFallbackPending_;
 
     ai_ = ai;
     hasAi_ = ai.ok;
     aiPending_ = false;
+    if (hasAi_) {
+        visionFallbackPending_ = false;
+    }
 
     if (!hasAi_) {
         if (!hasOfflineContent_) {
@@ -642,7 +773,7 @@ void PopupWindow::applyAiResult(uint64_t requestId,
         return;
     }
 
-    bool wordReplaced = false;
+    bool wordReplaced = wasVisionFallback;
     if (correctedDict != nullptr) {
         dict_ = *correctedDict;
         preLemmaDict_ = DictEntry{};
@@ -689,7 +820,7 @@ void PopupWindow::applyAiResult(uint64_t requestId,
     // offline entry and the corrected word has no offline entry, drop the hint immediately
     // so it never overlaps the AI section.
     if (!hasOfflineContent_) {
-        if (wasShowingEmptyHint) {
+        if (wasShowingEmptyHint && !wasVisionFallback) {
             replacingEmptyHint_ = true;
         } else {
             replacingEmptyHint_ = false;
@@ -772,8 +903,12 @@ void PopupWindow::toggleLemmaView() {
     renderFrame();
 }
 
-void PopupWindow::finishAiPending(uint64_t requestId) {
+void PopupWindow::finishAiPending(uint64_t requestId, bool hideIfBlank) {
     if (!visible_ || requestId != activeRequestId_) return;
+    if (visionFallbackPending_ && hideIfBlank && !hasAi_) {
+        hide();
+        return;
+    }
     aiPending_ = false;
     if (!hasOfflineContent_ && !hasAi_) {
         rebuildEmptyHintLayout();
@@ -814,6 +949,7 @@ void PopupWindow::hide() {
     if (!visible_) return;
     visible_ = false;
     aiPending_ = false;
+    visionFallbackPending_ = false;
     speaker_.reset();
     stopAnimTimer();
     if (hwnd_) ShowWindow(hwnd_, SW_HIDE);
@@ -1102,8 +1238,10 @@ void PopupWindow::renderFrame(bool isRetry) {
 
     // ---- 1) LEXICAL HEADER (100% invariant vertical anchor!) ----
     if (layHeadword_) {
-        rt->DrawTextLayout(D2D1::Point2F(kPadX, kPadTop), layHeadword_.Get(),
-                           hoverHeadword_ ? accentBr.Get() : textPrimaryBr.Get());
+        ID2D1SolidColorBrush* hwBrush = visionFallbackPending_
+            ? textSecBr.Get()
+            : (hoverHeadword_ ? accentBr.Get() : textPrimaryBr.Get());
+        rt->DrawTextLayout(D2D1::Point2F(kPadX, kPadTop), layHeadword_.Get(), hwBrush);
     }
 
     // Optional lemma chip (clickable: switches to lemma entry / returns to inflected word)
@@ -1130,7 +1268,7 @@ void PopupWindow::renderFrame(bool isRetry) {
 
     // Right-aligned tags micro-pill / "Copied" toast (optically centered with headword)
     if (copiedToastActive_) {
-        std::wstring cp = L"Copied";
+        std::wstring cp = trW(uiLang_, StrId::Copied);
         ComPtr<IDWriteTextLayout> cpLay;
         dwrite_->CreateTextLayout(cp.c_str(), static_cast<UINT32>(cp.size()), fmtBadge_.Get(), 80.0f, 20.0f, &cpLay);
         if (cpLay) {
@@ -1172,9 +1310,11 @@ void PopupWindow::renderFrame(bool isRetry) {
     if (layPhonetic_) {
         rt->DrawTextLayout(D2D1::Point2F(kPadX, phoneticY_), layPhonetic_.Get(), textMutedBr.Get());
     }
-    const bool wordPulsing = speaker_.isWordPulsing();
-    ui::drawSpeakerGlyph(d2dFactory_.Get(), rt, wordSpeakerBtn_, hoverWordSpeaker_,
-                         wordPulsing, speakPulse_, pal);
+    if (!visionFallbackPending_ && !wordSpeakerBtn_.empty()) {
+        const bool wordPulsing = speaker_.isWordPulsing();
+        ui::drawSpeakerGlyph(d2dFactory_.Get(), rt, wordSpeakerBtn_, hoverWordSpeaker_,
+                             wordPulsing, speakPulse_, pal);
+    }
 
     // ---- 2) OFFLINE DEFINITIONS OR NOT-FOUND STATUS HINT ----
     if (hasOfflineContent_) {
@@ -1274,10 +1414,10 @@ void PopupWindow::renderFrame(bool isRetry) {
 
                 const float textX = kPadX + 14.0f;
 
-                // Source English sentence with space-free editorial highlight + right-aligned speaker button
+                // Source sentence with space-free editorial highlight + right-aligned speaker button
                 if (laySentenceEn_) {
                     ui::drawEditorialHighlights(rt, laySentenceEn_.Get(), textX, sentenceEnY_,
-                                                enHighlights_, pal, kFontSentEn, false, aiAlpha);
+                                                enHighlights_, pal, kFontSentEn, sentenceSrcIsCjk_, aiAlpha);
                     for (const auto& r : enHighlights_) {
                         laySentenceEn_->SetDrawingEffect(hlTextBr.Get(), { r.start, r.length });
                     }
@@ -1296,10 +1436,10 @@ void PopupWindow::renderFrame(bool isRetry) {
                                          hoverSentenceSpeaker_, sentPulsing, speakPulse_, fadedPal);
                 }
 
-                // Translated Chinese sentence with matching editorial highlight
+                // Translated sentence with matching editorial highlight
                 if (laySentenceZh_) {
                     ui::drawEditorialHighlights(rt, laySentenceZh_.Get(), textX, sentenceZhY_,
-                                                zhHighlights_, pal, kFontSentZh, true, aiAlpha);
+                                                zhHighlights_, pal, kFontSentZh, sentenceTrIsCjk_, aiAlpha);
                     for (const auto& r : zhHighlights_) {
                         laySentenceZh_->SetDrawingEffect(hlTextBr.Get(), { r.start, r.length });
                     }

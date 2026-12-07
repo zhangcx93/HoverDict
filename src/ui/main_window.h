@@ -25,6 +25,7 @@ public:
         std::function<uint64_t(const std::string& text)> onSpeak;
         std::function<void()> onStopSpeak;
         std::function<void()> onOpenSettings;
+        std::function<void()> onOpenOnboarding;
         std::function<void()> onToggleHoverEnabled;
         std::function<void()> onPreviewPopup;
     };
@@ -73,6 +74,7 @@ private:
     LRESULT handleMessage(UINT msg, WPARAM wParam, LPARAM lParam);
 
     bool initD2D();
+    void rebuildTextFormats();
     bool ensureBackBuffer(int wPx, int hPx);
     void releaseBackBuffer();
     void releaseRenderTarget();
@@ -92,6 +94,9 @@ private:
     HWND tooltip_ = nullptr;
     HFONT editFont_ = nullptr;
     float editFontDpi_ = 0.0f;
+    UiLang editFontLang_ = UiLang::En;
+    UiLang formatsUiLang_ = UiLang::En;
+    bool formatsBuilt_ = false;
     int editHeightPx_ = 22;
     HBRUSH editBgBrush_ = nullptr;
     HINSTANCE hInst_ = nullptr;
@@ -135,6 +140,7 @@ private:
     RectF hoverPillRect_{};
     RectF settingsBtnRect_{};
     RectF previewBtnRect_{};
+    RectF setupGuideBtnRect_{};
     RectF lemmaChipRect_{};
     RectF wordSpeakerRect_{};
     RectF sentSpeakerRect_{};
@@ -142,7 +148,7 @@ private:
     std::vector<ChipBtn> sampleChips_;
     std::vector<ChipBtn> historyChips_;
 
-    int hoveredCtrl_ = 0; // 1=clear, 2=translate, 3=hoverPill, 4=settings, 5=preview, 6=wordSpk, 7=sentSpk, 8=copyAi, 9=lemmaChip
+    int hoveredCtrl_ = 0; // 1=clear, 2=translate, 3=hoverPill, 4=settings, 5=preview, 6=wordSpk, 7=sentSpk, 8=copyAi, 9=lemmaChip, 10=setupGuide
     int hoveredChipIdx_ = -1;
     bool hoveredChipIsHist_ = false;
 

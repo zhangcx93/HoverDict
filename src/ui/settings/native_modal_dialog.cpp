@@ -52,7 +52,8 @@ bool NativeModalDialogBase::createModalWindow(HINSTANCE hInst,
                                               const wchar_t* title,
                                               float widthDip,
                                               float heightDip,
-                                              bool dark) {
+                                              bool dark,
+                                              UiLang uiLang) {
     if (hwnd_) {
         SetForegroundWindow(hwnd_);
         return true;
@@ -60,9 +61,11 @@ bool NativeModalDialogBase::createModalWindow(HINSTANCE hInst,
     hInst_ = hInst;
     owner_ = owner;
     dark_ = dark;
+    dialogUiLang_ = uiLang;
     hoveredTargetIdx_ = -1;
 
-    if (!surface_.init()) return false;
+    if (!surface_.init(dialogUiLang_)) return false;
+    surface_.setUiLanguage(dialogUiLang_);
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -148,14 +151,16 @@ HWND NativeModalDialogBase::makeEdit(int id, DWORD extraStyle, const wchar_t* cu
 
 void NativeModalDialogBase::ensureEditFont() {
     if (!hwnd_) return;
-    if (!editFont_ || std::fabs(editFontDpi_ - dpiScale_) > 0.01f) {
+    if (!editFont_ || std::fabs(editFontDpi_ - dpiScale_) > 0.01f || editFontLang_ != dialogUiLang_) {
         int fontPx = -static_cast<int>(std::round(13.0f * dpiScale_));
         HFONT newFont = CreateFontW(fontPx, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                                    DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+                                    DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0,
+                                    ui::preferredEditFontForUiLang(dialogUiLang_));
         if (newFont) {
             if (editFont_) DeleteObject(editFont_);
             editFont_ = newFont;
             editFontDpi_ = dpiScale_;
+            editFontLang_ = dialogUiLang_;
             HDC dc = GetDC(hwnd_);
             HGDIOBJ old = SelectObject(dc, editFont_);
             TEXTMETRICW tm{};
@@ -303,13 +308,33 @@ LRESULT NativeModalDialogBase::handleMessage(UINT msg, WPARAM wParam, LPARAM lPa
             return reinterpret_cast<LRESULT>(br ? br : GetStockObject(BLACK_BRUSH));
         }
 
+        case WM_COMMAND:
+            if (HIWORD(wParam) == EN_CHANGE) {
+                onEditChanged(reinterpret_cast<HWND>(lParam));
+            }
+            return 0;
+
+        case WM_MOUSEWHEEL:
+            onMouseWheel(GET_WHEEL_DELTA_WPARAM(wParam));
+            return 0;
+
         case WM_KEYDOWN:
-            if (wParam == VK_ESCAPE) { close(); return 0; }
+            if (wParam == VK_ESCAPE) {
+                if (!onEscapeKey()) close();
+                return 0;
+            }
             break;
 
         case WM_MOUSEMOVE: {
             float x = static_cast<float>(GET_X_LPARAM(lParam)) / dpiScale_;
             float y = static_cast<float>(GET_Y_LPARAM(lParam)) / dpiScale_;
+            if (onOverlayMouseMove(x, y)) {
+                if (hoveredTargetIdx_ != -1) {
+                    hoveredTargetIdx_ = -1;
+                    InvalidateRect(hwnd_, nullptr, FALSE);
+                }
+                return 0;
+            }
             int next = -1;
             for (int i = static_cast<int>(targets_.size()) - 1; i >= 0; --i) {
                 if (targets_[i].rect.contains(x, y)) { next = i; break; }
@@ -331,6 +356,9 @@ LRESULT NativeModalDialogBase::handleMessage(UINT msg, WPARAM wParam, LPARAM lPa
         case WM_LBUTTONUP: {
             float x = static_cast<float>(GET_X_LPARAM(lParam)) / dpiScale_;
             float y = static_cast<float>(GET_Y_LPARAM(lParam)) / dpiScale_;
+            if (onOverlayClick(x, y)) {
+                return 0;
+            }
             for (int i = static_cast<int>(targets_.size()) - 1; i >= 0; --i) {
                 if (targets_[i].rect.contains(x, y)) {
                     ClickTarget copy = targets_[i];

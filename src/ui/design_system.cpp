@@ -229,11 +229,35 @@ std::wstring pickLatinFontFamily(IDWriteFactory* dwrite, bool display) {
     return L"Segoe UI";
 }
 
-std::wstring pickCjkFontFamily(IDWriteFactory* dwrite) {
-    if (hasFontFamily(dwrite, L"Microsoft YaHei UI")) {
+std::wstring pickCjkFontFamily(IDWriteFactory* dwrite, UiLang uiLang) {
+    ComPtr<IDWriteFontCollection> coll;
+    if (dwrite) dwrite->GetSystemFontCollection(&coll);
+    auto pickFirst = [&](std::initializer_list<const wchar_t*> names) -> std::wstring {
+        for (const wchar_t* n : names) {
+            if (hasFontFamily(coll.Get(), n)) return n;
+        }
         return L"Microsoft YaHei UI";
+    };
+    switch (uiLang) {
+        case UiLang::ZhHant:
+            return pickFirst({ L"Microsoft JhengHei UI", L"Microsoft JhengHei", L"Microsoft YaHei UI", L"Microsoft YaHei" });
+        case UiLang::Ja:
+            return pickFirst({ L"Yu Gothic UI", L"Meiryo UI", L"Yu Gothic", L"Microsoft YaHei UI" });
+        case UiLang::Ko:
+            return pickFirst({ L"Malgun Gothic", L"Microsoft YaHei UI" });
+        default:
+            return pickFirst({ L"Microsoft YaHei UI", L"Microsoft YaHei" });
     }
-    return L"Microsoft YaHei";
+}
+
+const wchar_t* preferredEditFontForUiLang(UiLang uiLang) {
+    switch (uiLang) {
+        case UiLang::ZhHans: return L"Microsoft YaHei UI";
+        case UiLang::ZhHant: return L"Microsoft JhengHei UI";
+        case UiLang::Ja:     return L"Yu Gothic UI";
+        case UiLang::Ko:     return L"Malgun Gothic";
+        default:             return L"Segoe UI";
+    }
 }
 
 const wchar_t* ResolvedFontFamilies::familyFor(FontSlot slot) const {
@@ -245,24 +269,39 @@ const wchar_t* ResolvedFontFamilies::familyFor(FontSlot slot) const {
     }
 }
 
-const wchar_t* ResolvedFontFamilies::localeFor(FontSlot slot) {
-    return (slot == FontSlot::Cjk) ? L"zh-cn" : L"en-us";
+const wchar_t* ResolvedFontFamilies::localeFor(FontSlot slot) const {
+    return (slot == FontSlot::Cjk) ? cjkLocale.c_str() : uiLocale.c_str();
 }
 
-ResolvedFontFamilies resolveFontFamilies(IDWriteFactory* dwrite) {
+ResolvedFontFamilies resolveFontFamilies(IDWriteFactory* dwrite, UiLang uiLang) {
     ResolvedFontFamilies f;
     ComPtr<IDWriteFontCollection> coll;
     if (dwrite) {
         dwrite->GetSystemFontCollection(&coll);
     }
-    const bool hasVarText = hasFontFamily(coll.Get(), L"Segoe UI Variable Text");
-    f.display = hasFontFamily(coll.Get(), L"Segoe UI Variable Display")
-        ? L"Segoe UI Variable Display"
-        : (hasVarText ? L"Segoe UI Variable Text" : L"Segoe UI");
-    f.ui = hasVarText ? L"Segoe UI Variable Text" : L"Segoe UI";
-    f.cjk = hasFontFamily(coll.Get(), L"Microsoft YaHei UI")
-        ? L"Microsoft YaHei UI"
-        : L"Microsoft YaHei";
+
+    const bool cjkPrimary = (uiLang == UiLang::ZhHans || uiLang == UiLang::ZhHant ||
+                             uiLang == UiLang::Ja || uiLang == UiLang::Ko);
+    f.isCjkPrimary = cjkPrimary;
+    f.uiLocale = preferredLocaleForUiLang(uiLang);
+    f.cjk = pickCjkFontFamily(dwrite, cjkPrimary ? uiLang : UiLang::ZhHans);
+    f.cjkLocale = cjkPrimary ? f.uiLocale : L"zh-cn";
+
+    if (cjkPrimary) {
+        // Use the native Windows CJK UI typeface (Microsoft YaHei UI / JhengHei UI / Yu Gothic UI / Malgun Gothic)
+        // with the exact CJK locale so DirectWrite never falls back Hanzi through en-US -> Japanese Yu Gothic!
+        f.display = f.cjk;
+        f.ui = f.cjk;
+    } else if (uiLang == UiLang::Ar) {
+        f.display = hasFontFamily(coll.Get(), L"Segoe UI") ? L"Segoe UI" : L"Segoe UI Variable Text";
+        f.ui = f.display;
+    } else {
+        const bool hasVarText = hasFontFamily(coll.Get(), L"Segoe UI Variable Text");
+        f.display = hasFontFamily(coll.Get(), L"Segoe UI Variable Display")
+            ? L"Segoe UI Variable Display"
+            : (hasVarText ? L"Segoe UI Variable Text" : L"Segoe UI");
+        f.ui = hasVarText ? L"Segoe UI Variable Text" : L"Segoe UI";
+    }
     return f;
 }
 
@@ -335,13 +374,30 @@ bool createTextFormatForRole(IDWriteFactory* dwrite,
                              const TextRoleSpec& spec,
                              TextWeight weight,
                              ComPtr<IDWriteTextFormat>& out) {
+    float fontSize = spec.sizeDip;
+    float lineSpacing = spec.lineSpacingDip;
+    if (families.isCjkPrimary) {
+        // Native CJK UI fonts (Microsoft YaHei UI / JhengHei UI) need at least 11.5-13px
+        // for crisp stroke hinting without crowding multi-stroke ideographs.
+        if (spec.role == TextRole::Section) {
+            fontSize = 11.5f;
+        } else if (spec.role == TextRole::Caption || spec.role == TextRole::CaptionWrap) {
+            fontSize = 12.0f;
+            if (lineSpacing > 0.0f) lineSpacing = 17.0f;
+        } else if (spec.role == TextRole::Subtitle) {
+            fontSize = 12.5f;
+        } else if (spec.role == TextRole::Body || spec.role == TextRole::BodyWrap) {
+            fontSize = 13.0f;
+            if (lineSpacing > 0.0f) lineSpacing = 18.5f;
+        }
+    }
     return createTextFormat(dwrite,
                             families.familyFor(spec.font),
-                            ResolvedFontFamilies::localeFor(spec.font),
+                            families.localeFor(spec.font),
                             toDWriteWeight(weight),
-                            spec.sizeDip,
+                            fontSize,
                             spec.wrap,
-                            spec.lineSpacingDip,
+                            lineSpacing,
                             out);
 }
 

@@ -16,6 +16,18 @@ void SettingsWindow::refreshInstalledModels() {
     installedModels_ = modelMgr_->scanInstalledModels();
     totalStorageBytes_ = modelMgr_->totalManagedStorageBytes(installedModels_);
 
+    freeDiskBytes_ = 0;
+    std::wstring dir = modelMgr_->modelsDir();
+    ULARGE_INTEGER avail{};
+    if (!dir.empty() && GetDiskFreeSpaceExW(dir.c_str(), &avail, nullptr, nullptr)) {
+        freeDiskBytes_ = avail.QuadPart;
+    } else {
+        std::wstring exeDir = utf8ToWide(getExeDirUtf8());
+        if (!exeDir.empty() && GetDiskFreeSpaceExW(exeDir.c_str(), &avail, nullptr, nullptr)) {
+            freeDiskBytes_ = avail.QuadPart;
+        }
+    }
+
     if (!selectedVisionId_.empty() && !findInstalledById(selectedVisionId_)) {
         selectedVisionId_.clear();
     }
@@ -45,7 +57,7 @@ void SettingsWindow::startAsyncModelDelete(const InstalledModel& model, bool del
     if (deleteThread_.joinable()) {
         deleteThread_.join();
     }
-    footerNotice_ = L"Removing " + utf8ToWide(model.displayName) + L"...";
+    footerNotice_ = trFmtW(uiLang_, StrId::SetFooterRemovingFmt, utf8ToWide(model.displayName));
     footerNoticeKind_ = 1;
     if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
 
@@ -99,6 +111,27 @@ void SettingsWindow::populateFromConfig(const AppConfig& cfg) {
             break;
         }
     }
+
+    uiLangIdx_ = 0;
+    const auto& uiLangs = uiLanguagePresets();
+    for (size_t i = 0; i < uiLangs.size(); ++i) {
+        if (toLowerAscii(uiLangs[i].code) == toLowerAscii(cfg.uiLanguage)) {
+            uiLangIdx_ = static_cast<int>(i);
+            break;
+        }
+    }
+    uiLang_ = resolveUiLanguage(cfg.uiLanguage);
+    surface_.setUiLanguage(uiLang_);
+    updateEditCueBanners();
+
+    sourceLanguages_.clear();
+    for (const auto& s : cfg.sourceLanguages) {
+        std::string norm = normalizeSourceLanguageCode(s);
+        if (!norm.empty() && std::find(sourceLanguages_.begin(), sourceLanguages_.end(), norm) == sourceLanguages_.end()) {
+            sourceLanguages_.push_back(norm);
+        }
+    }
+    if (sourceLanguages_.empty()) sourceLanguages_.push_back("en");
 
     dictList_ = cfg.dictionaries;
     refreshDictFileSizes();
@@ -176,6 +209,11 @@ AppConfig SettingsWindow::buildFinalConfig() {
     else cfg.prefetchMode = prefetchOn_ ? "on" : "off";
 
     cfg.theme = (themeIdx_ == 1) ? "dark" : (themeIdx_ == 2 ? "light" : "auto");
+    const auto& uiLangs = uiLanguagePresets();
+    if (uiLangIdx_ >= 0 && uiLangIdx_ < static_cast<int>(uiLangs.size())) {
+        cfg.uiLanguage = uiLangs[uiLangIdx_].code;
+    }
+    cfg.sourceLanguages = sourceLanguages_.empty() ? std::vector<std::string>{ "en" } : sourceLanguages_;
     const auto& langs = targetLangPresets();
     if (targetLangIdx_ >= 0 && targetLangIdx_ < static_cast<int>(langs.size())) {
         cfg.targetLanguage = langs[targetLangIdx_].value;
@@ -228,22 +266,22 @@ AppConfig SettingsWindow::buildFinalConfig() {
 std::string SettingsWindow::describePipelineUtf8(const AppConfig& cfg) const {
     const AiProvider p = cfg.ai.effectiveProvider();
     if (p == AiProvider::Off) {
-        return "Offline Only (0 VRAM / 0 network)";
+        return trUtf8(uiLang_, StrId::SetPipeOffline);
     }
     if (p == AiProvider::CloudApi) {
-        std::string m = cfg.ai.cloudModel.empty() ? "Not configured" : cfg.ai.cloudModel;
-        return "Custom / Cloud API · " + m;
+        std::string m = cfg.ai.cloudModel.empty() ? std::string(trUtf8(uiLang_, StrId::SetPipeNotConfigured)) : cfg.ai.cloudModel;
+        return std::string(trUtf8(uiLang_, StrId::SetProvCloudTitle)) + " \xC2\xB7 " + m;
     }
     if (p == AiProvider::ExternalLocal) {
         std::string srv = inferExternalServerLabel(cfg.ai.externalEndpoint);
-        std::string m = cfg.ai.externalModel.empty() ? "No model set" : cfg.ai.externalModel;
+        std::string m = cfg.ai.externalModel.empty() ? std::string(trUtf8(uiLang_, StrId::SetPipeNoModelSet)) : cfg.ai.externalModel;
         if (!cfg.ai.externalTranslateModel.empty() && cfg.ai.externalTranslateModel != cfg.ai.externalModel) {
-            return srv + " Split · " + m + " + " + cfg.ai.externalTranslateModel;
+            return srv + " " + std::string(trUtf8(uiLang_, StrId::SetPipeSplitTag)) + " \xC2\xB7 " + m + " + " + cfg.ai.externalTranslateModel;
         }
-        return srv + " · " + m;
+        return srv + " \xC2\xB7 " + m;
     }
 
-    std::string acc = accelDisplayTag(cfg.ai.managedLlama.accelMode);
+    std::string acc = wideToUtf8(accelDisplayTagLocalized(uiLang_, cfg.ai.managedLlama.accelMode));
     std::string vmName;
     std::string tmName;
     if (modelMgr_) {
@@ -253,38 +291,41 @@ std::string SettingsWindow::describePipelineUtf8(const AppConfig& cfg) const {
         if (const auto* tm = findInstalledById(tid)) tmName = tm->displayName;
     }
     if (vmName.empty()) vmName = cfg.ai.model;
-    if (vmName.empty()) return "Built-in llama.cpp · No model installed";
+    std::string bi = trUtf8(uiLang_, StrId::SetPipeBuiltinName);
+    if (vmName.empty()) return bi + " \xC2\xB7 " + std::string(trUtf8(uiLang_, StrId::SetPipeNoModelInstalled));
     if (!tmName.empty() && tmName != vmName) {
-        return "Built-in llama.cpp · " + vmName + " + " + tmName + " (" + acc + ")";
+        return bi + " \xC2\xB7 " + vmName + " + " + tmName + " (" + acc + ")";
     }
-    return "Built-in llama.cpp · " + vmName + " (" + acc + ")";
+    return bi + " \xC2\xB7 " + vmName + " (" + acc + ")";
 }
 
 std::string SettingsWindow::currentSelectedPipelineUtf8() const {
     if (activeProvider_ == AiProvider::Off) {
-        return "Offline Only (0 VRAM / 0 network)";
+        return trUtf8(uiLang_, StrId::SetPipeOffline);
     }
     if (activeProvider_ == AiProvider::CloudApi) {
         std::string m = edCloudModel_ ? ui::getEditTextUtf8(edCloudModel_) : workingCfg_.ai.cloudModel;
-        return "Custom / Cloud API · " + (m.empty() ? "Not configured" : m);
+        return std::string(trUtf8(uiLang_, StrId::SetProvCloudTitle)) + " \xC2\xB7 " +
+               (m.empty() ? std::string(trUtf8(uiLang_, StrId::SetPipeNotConfigured)) : m);
     }
     if (activeProvider_ == AiProvider::ExternalLocal) {
         std::string ep = edExtEndpoint_ ? ui::getEditTextUtf8(edExtEndpoint_) : workingCfg_.ai.externalEndpoint;
         std::string m = edExtModel_ ? ui::getEditTextUtf8(edExtModel_) : workingCfg_.ai.externalModel;
         std::string tm = edExtTransModel_ ? ui::getEditTextUtf8(edExtTransModel_) : workingCfg_.ai.externalTranslateModel;
         std::string srv = inferExternalServerLabel(ep);
-        if (m.empty()) m = "No model set";
-        if (!tm.empty() && tm != m) return srv + " Split · " + m + " + " + tm;
-        return srv + " · " + m;
+        if (m.empty()) m = trUtf8(uiLang_, StrId::SetPipeNoModelSet);
+        if (!tm.empty() && tm != m) return srv + " " + std::string(trUtf8(uiLang_, StrId::SetPipeSplitTag)) + " \xC2\xB7 " + m + " + " + tm;
+        return srv + " \xC2\xB7 " + m;
     }
-    std::string acc = accelDisplayTag(accelIdxToMode(accelIdx_));
+    std::string acc = wideToUtf8(accelDisplayTagLocalized(uiLang_, accelIdxToMode(accelIdx_)));
+    std::string bi = trUtf8(uiLang_, StrId::SetPipeBuiltinName);
     const InstalledModel* vm = findInstalledById(selectedVisionId_);
     const InstalledModel* tm = findInstalledById(selectedTranslateId_);
-    if (!vm) return "Built-in llama.cpp · No Vision model installed";
+    if (!vm) return bi + " \xC2\xB7 " + std::string(trUtf8(uiLang_, StrId::SetPipeNoVisionInstalled));
     if (tm && tm->id != vm->id) {
-        return "Built-in llama.cpp · " + vm->displayName + " + " + tm->displayName + " (" + acc + ")";
+        return bi + " \xC2\xB7 " + vm->displayName + " + " + tm->displayName + " (" + acc + ")";
     }
-    return "Built-in llama.cpp · " + vm->displayName + " (" + acc + ")";
+    return bi + " \xC2\xB7 " + vm->displayName + " (" + acc + ")";
 }
 
 bool SettingsWindow::hasPendingAiChanges() const {
@@ -356,19 +397,24 @@ void SettingsWindow::startHardwareProbe() {
 }
 
 void SettingsWindow::triggerExternalAutoDetect() {
-    externalStatusText_ = L"Scanning Ollama (11434) & LM Studio (1234)...";
+    externalStatusText_ = trW(uiLang_, StrId::SetStatusScanningExt);
     externalStatusKind_ = 1;
     InvalidateRect(hwnd_, nullptr, FALSE);
     auto mb = mailbox_;
     if (!mb) return;
-    std::thread([mb]() {
+    UiLang langSnap = uiLang_;
+    std::thread([mb, langSnap]() {
         auto det = LocalRuntimeManager::probeExternalServers(&mb->cancelled);
         if (mb->cancelled.load(std::memory_order_acquire)) return;
         AsyncMsg m;
         m.type = AsyncMsg::Type::AutoDetectExternal;
         m.ok = det.found;
-        m.text = det.found ? ("Detected " + det.runtimeName + (det.suggestedVlmModel.empty() ? "" : (" · " + det.suggestedVlmModel)))
-                           : "No running Ollama / LM Studio server found";
+        if (det.found) {
+            std::wstring detLbl = utf8ToWide(det.runtimeName + (det.suggestedVlmModel.empty() ? "" : (" \xC2\xB7 " + det.suggestedVlmModel)));
+            m.text = wideToUtf8(trFmtW(langSnap, StrId::SetStatusDetectedFmt, detLbl));
+        } else {
+            m.text = trUtf8(langSnap, StrId::SetStatusNoExtFound);
+        }
         m.endpoint = std::move(det.endpoint);
         m.suggestedModel = std::move(det.suggestedVlmModel);
         { std::lock_guard<std::mutex> lock(mb->mu); mb->items.push_back(std::move(m)); }
@@ -386,15 +432,15 @@ void SettingsWindow::triggerProviderTestConnection() {
     int target = 0;
     if (activeProvider_ == AiProvider::BuiltinLocal) {
         target = 0;
-        builtinStatusText_ = L"Testing built-in llama-server...";
+        builtinStatusText_ = trW(uiLang_, StrId::SetStatusTestingBuiltin);
         builtinStatusKind_ = 1;
     } else if (activeProvider_ == AiProvider::ExternalLocal) {
         target = 1;
-        externalStatusText_ = L"Testing external server...";
+        externalStatusText_ = trW(uiLang_, StrId::SetStatusTestingExt);
         externalStatusKind_ = 1;
     } else {
         target = 2;
-        cloudStatusText_ = L"Testing API connection...";
+        cloudStatusText_ = trW(uiLang_, StrId::SetStatusTestingCloud);
         cloudStatusKind_ = 1;
     }
     InvalidateRect(hwnd_, nullptr, FALSE);
@@ -423,7 +469,7 @@ void SettingsWindow::startOfficialDownload(const OfficialModelSpec& spec) {
     if (!modelMgr_ || modelMgr_->isDownloading()) return;
     if (modelMgr_->startDownloadOfficial(spec, workingCfg_.ai.hfMirrorUrl, workingCfg_.ai.hfToken)) {
         dlSnap_ = modelMgr_->downloadState();
-        footerNotice_ = L"Downloading " + utf8ToWide(spec.displayName) + L"...";
+        footerNotice_ = trFmtW(uiLang_, StrId::SetFooterDownloadingFmt, utf8ToWide(spec.displayName), L"0");
         footerNoticeKind_ = 1;
         computeLayout();
         InvalidateRect(hwnd_, nullptr, FALSE);
@@ -436,7 +482,7 @@ void SettingsWindow::startMarketLookup() {
     std::string repoOrQuery, quantHint;
     parseMarketInput(raw, repoOrQuery, quantHint);
     if (repoOrQuery.empty()) {
-        marketStatus_ = L"Enter a repo ID (e.g. unsloth/Qwen3.5-9B-GGUF) or search keyword";
+        marketStatus_ = trW(uiLang_, StrId::SetMarketEnterRepoHint);
         marketStatusKind_ = 3;
         computeLayout();
         positionNativeEdits();
@@ -452,7 +498,7 @@ void SettingsWindow::startMarketLookup() {
     marketBusy_ = true;
     marketSearchHits_.clear();
     marketInspect_ = {};
-    marketStatus_ = L"Searching Hugging Face for GGUF models...";
+    marketStatus_ = trW(uiLang_, StrId::SetMarketSearching);
     marketStatusKind_ = 1;
     computeLayout();
     positionNativeEdits();
@@ -462,7 +508,8 @@ void SettingsWindow::startMarketLookup() {
     std::string hfTok = workingCfg_.ai.hfToken;
     auto mb = mailbox_;
     if (!mb) return;
-    std::thread([mb, repoOrQuery, hfBase, hfTok]() {
+    UiLang langSnap = uiLang_;
+    std::thread([mb, repoOrQuery, hfBase, hfTok, langSnap]() {
         std::vector<MarketSearchHit> hits;
         std::string err;
         bool ok = ModelManager::searchMarketRepos(repoOrQuery, hfBase, hfTok, hits, err, &mb->cancelled);
@@ -470,7 +517,7 @@ void SettingsWindow::startMarketLookup() {
         AsyncMsg m;
         m.type = AsyncMsg::Type::MarketSearch;
         m.ok = ok;
-        m.text = ok ? ("Found " + std::to_string(hits.size()) + " GGUF repositories — pick one to inspect") : err;
+        m.text = ok ? wideToUtf8(trFmtW(langSnap, StrId::SetMarketFoundReposFmt, std::to_wstring(hits.size()))) : err;
         m.searchHits = std::move(hits);
         { std::lock_guard<std::mutex> lock(mb->mu); mb->items.push_back(std::move(m)); }
         HWND h = mb->hwnd.load(std::memory_order_acquire);
@@ -482,7 +529,7 @@ void SettingsWindow::startMarketInspect(const std::string& repoId, const std::st
     if (marketBusy_) return;
     marketBusy_ = true;
     marketInspect_ = {};
-    marketStatus_ = L"Fetching GGUF files for " + utf8ToWide(repoId) + L"...";
+    marketStatus_ = trFmtW(uiLang_, StrId::SetMarketFetchingFilesFmt, utf8ToWide(repoId));
     marketStatusKind_ = 1;
     computeLayout();
     positionNativeEdits();
@@ -492,13 +539,14 @@ void SettingsWindow::startMarketInspect(const std::string& repoId, const std::st
     std::string hfTok = workingCfg_.ai.hfToken;
     auto mb = mailbox_;
     if (!mb) return;
-    std::thread([mb, repoId, quantHint, hfBase, hfTok]() {
+    UiLang langSnap = uiLang_;
+    std::thread([mb, repoId, quantHint, hfBase, hfTok, langSnap]() {
         MarketRepoInspect insp = ModelManager::inspectMarketRepo(repoId, quantHint, hfBase, hfTok, &mb->cancelled);
         if (mb->cancelled.load(std::memory_order_acquire)) return;
         AsyncMsg m;
         m.type = AsyncMsg::Type::MarketInspect;
         m.ok = insp.ok;
-        m.text = insp.ok ? ("Found " + std::to_string(insp.modelFiles.size()) + " GGUF quantization(s)") : insp.error;
+        m.text = insp.ok ? wideToUtf8(trFmtW(langSnap, StrId::SetMarketFoundQuantsFmt, std::to_wstring(insp.modelFiles.size()))) : insp.error;
         m.inspect = std::move(insp);
         { std::lock_guard<std::mutex> lock(mb->mu); mb->items.push_back(std::move(m)); }
         HWND h = mb->hwnd.load(std::memory_order_acquire);
@@ -524,7 +572,7 @@ void SettingsWindow::startMarketDownload() {
                                        role, marketDedicatedMt_,
                                        workingCfg_.ai.hfMirrorUrl, workingCfg_.ai.hfToken)) {
         dlSnap_ = modelMgr_->downloadState();
-        footerNotice_ = L"Downloading " + utf8ToWide(dlSnap_.displayName) + L"...";
+        footerNotice_ = trFmtW(uiLang_, StrId::SetFooterDownloadingFmt, utf8ToWide(dlSnap_.displayName), L"0");
         footerNoticeKind_ = 1;
         computeLayout();
         InvalidateRect(hwnd_, nullptr, FALSE);
@@ -597,13 +645,45 @@ void SettingsWindow::drainAsyncMailbox() {
                 if (wasActive && !dlSnap_.active && dlSnap_.finished) {
                     refreshInstalledModels();
                     if (dlSnap_.ok) {
-                        footerNotice_ = L"Downloaded " + utf8ToWide(dlSnap_.displayName) + L" — select it in AI Setup";
+                        footerNotice_ = trFmtW(uiLang_, StrId::SetFooterDownloadedModelFmt, utf8ToWide(dlSnap_.displayName));
                         footerNoticeKind_ = 2;
                     } else if (dlSnap_.cancelled) {
-                        footerNotice_ = L"Download cancelled";
+                        footerNotice_ = trW(uiLang_, StrId::SetFooterDownloadCancelled);
                         footerNoticeKind_ = 0;
                     } else {
-                        footerNotice_ = L"Download failed: " + utf8ToWide(dlSnap_.error);
+                        footerNotice_ = trFmtW(uiLang_, StrId::SetFooterDownloadFailedFmt, utf8ToWide(dlSnap_.error));
+                        footerNoticeKind_ = 3;
+                    }
+                    needLayout = true;
+                }
+                break;
+            }
+
+            case AsyncMsg::Type::DictDownloadUpdate: {
+                bool wasActive = dictDlSnap_.active;
+                dictDlSnap_ = m.dictDlSnap;
+                if (wasActive && !dictDlSnap_.active && dictDlSnap_.finished) {
+                    if (dictDlSnap_.ok && !dictDlSnap_.installedPath.empty()) {
+                        std::string norm = dictDlSnap_.installedPath;
+                        std::replace(norm.begin(), norm.end(), '\\', '/');
+                        bool exists = false;
+                        for (const auto& d : dictList_) {
+                            std::string dn = d;
+                            std::replace(dn.begin(), dn.end(), '\\', '/');
+                            if (toLowerAscii(dn) == toLowerAscii(norm)) { exists = true; break; }
+                        }
+                        if (!exists) {
+                            dictList_.push_back(norm);
+                            refreshDictFileSizes();
+                            if (selectedDictIdx_ < 0) selectedDictIdx_ = 0;
+                        }
+                        footerNotice_ = L"\x2713 " + utf8ToWide(dictDlSnap_.displayName);
+                        footerNoticeKind_ = 2;
+                    } else if (dictDlSnap_.cancelled) {
+                        footerNotice_ = trW(uiLang_, StrId::Cancel);
+                        footerNoticeKind_ = 0;
+                    } else {
+                        footerNotice_ = utf8ToWide(dictDlSnap_.error);
                         footerNoticeKind_ = 3;
                     }
                     needLayout = true;
@@ -623,12 +703,13 @@ void SettingsWindow::drainAsyncMailbox() {
                     }
                     if (activeProvider_ == AiProvider::BuiltinLocal) applyBuiltinSelectionToWorkingConfig();
                     footerNotice_ = m.deletedFilesOnDisk
-                        ? (L"Deleted " + utf8ToWide(m.deletedDisplayName) + L" (freed " + utf8ToWide(formatBytesHuman(m.freedBytes)) + L")")
-                        : (L"Removed " + utf8ToWide(m.deletedDisplayName) + L" from library");
+                        ? trFmtW(uiLang_, StrId::SetFooterDeletedFreedFmt, utf8ToWide(m.deletedDisplayName), utf8ToWide(formatBytesHuman(m.freedBytes)))
+                        : trFmtW(uiLang_, StrId::SetFooterRemovedFromLibFmt, utf8ToWide(m.deletedDisplayName));
                     footerNoticeKind_ = 2;
                     needLayout = true;
                 } else {
-                    footerNotice_ = L"Delete failed: " + utf8ToWide(m.text.empty() ? "Could not remove model files" : m.text);
+                    footerNotice_ = trFmtW(uiLang_, StrId::SetFooterDeleteFailedFmt,
+                                           utf8ToWide(m.text.empty() ? "Could not remove model files" : m.text));
                     footerNoticeKind_ = 3;
                 }
                 break;

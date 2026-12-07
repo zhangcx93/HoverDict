@@ -9,7 +9,7 @@
 namespace hoverdict {
 
 constexpr UINT WM_APP_MODAL_DIALOG_ASYNC = WM_APP + 61;
-constexpr float kModalDlgFooterH = 54.0f;
+constexpr float kModalDlgFooterH = 58.0f;
 
 // Shared base for real native Win32 owned modal popup dialogs rendered cleanly with Direct2D.
 class NativeModalDialogBase {
@@ -33,7 +33,8 @@ protected:
                            const wchar_t* title,
                            float widthDip,
                            float heightDip,
-                           bool dark);
+                           bool dark,
+                           UiLang uiLang = UiLang::En);
 
     void updateThemeVisuals();
     HWND makeEdit(int id, DWORD extraStyle, const wchar_t* cue);
@@ -53,6 +54,11 @@ protected:
     virtual bool onClickEditFrame(float x, float y) { return false; }
     virtual void onAsyncWake() {}
     virtual void onEditEnter(HWND editHwnd) {}
+    virtual void onEditChanged(HWND editHwnd) {}
+    virtual void onMouseWheel(int delta) {}
+    virtual bool onOverlayMouseMove(float x, float y) { return false; }
+    virtual bool onOverlayClick(float x, float y) { return false; }
+    virtual bool onEscapeKey() { return false; }
     virtual void onDialogClosed() {}
 
     static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -65,6 +71,7 @@ protected:
     HWND owner_ = nullptr;
     HINSTANCE hInst_ = nullptr;
     bool dark_ = true;
+    UiLang dialogUiLang_ = UiLang::En;
     bool ownerDisabled_ = false;
     float dpiScale_ = 1.0f;
     float clientW_ = 520.0f;
@@ -72,6 +79,7 @@ protected:
 
     HFONT editFont_ = nullptr;
     float editFontDpi_ = 0.0f;
+    UiLang editFontLang_ = UiLang::En;
     int editHeightPx_ = 20;
     HBRUSH editBgBrush_ = nullptr;
     HBRUSH editDisabledBgBrush_ = nullptr;

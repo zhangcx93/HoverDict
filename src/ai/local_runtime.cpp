@@ -114,6 +114,23 @@ std::string shortDeviceName(const std::string& desc) {
     return trimAscii(s);
 }
 
+std::vector<wchar_t> buildCurrentManagedLlamaEnvBlock() {
+    std::vector<std::wstring> entries;
+    LPWCH raw = GetEnvironmentStringsW();
+    if (raw) {
+        const wchar_t* p = raw;
+        while (*p != L'\0') {
+            std::wstring item(p);
+            p += item.size() + 1;
+            if (!item.empty()) {
+                entries.push_back(std::move(item));
+            }
+        }
+        FreeEnvironmentStringsW(raw);
+    }
+    return buildManagedLlamaEnvBlock(entries);
+}
+
 bool captureProcessOutput(const std::wstring& exeW,
                           const std::wstring& argsW,
                           int timeoutMs,
@@ -147,10 +164,11 @@ bool captureProcessOutput(const std::wstring& exeW,
     size_t slash = workDir.find_last_of(L"\\/");
     if (slash != std::wstring::npos) workDir.resize(slash);
 
+    std::vector<wchar_t> envBlock = buildCurrentManagedLlamaEnvBlock();
     PROCESS_INFORMATION pi{};
     BOOL ok = CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, TRUE,
-                             CREATE_NO_WINDOW | LocalRuntimeManager::managedSubprocessPriorityClass(),
-                             nullptr, workDir.empty() ? nullptr : workDir.c_str(), &si, &pi);
+                             CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | LocalRuntimeManager::managedSubprocessPriorityClass(),
+                             envBlock.data(), workDir.empty() ? nullptr : workDir.c_str(), &si, &pi);
     CloseHandle(writePipe);
     if (!ok) {
         CloseHandle(readPipe);
@@ -630,23 +648,99 @@ HardwareAccelInventory LocalRuntimeManager::probeHardwareAccel(const std::string
     return inv;
 }
 
+std::vector<wchar_t> buildManagedLlamaEnvBlock(const std::vector<std::wstring>& baseEntries) {
+    constexpr wchar_t kDisableHostVidmemKey[] = L"GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM";
+    constexpr size_t kDisableHostVidmemKeyLen = 35;
+
+    std::vector<std::wstring> entries;
+    entries.reserve(baseEntries.size() + 1);
+    bool hasHostVidmemSetting = false;
+    for (const auto& item : baseEntries) {
+        if (item.empty()) continue;
+        if (item.size() > kDisableHostVidmemKeyLen &&
+            item[kDisableHostVidmemKeyLen] == L'=' &&
+            _wcsnicmp(item.c_str(), kDisableHostVidmemKey, kDisableHostVidmemKeyLen) == 0) {
+            hasHostVidmemSetting = true;
+        }
+        entries.push_back(item);
+    }
+    if (!hasHostVidmemSetting) {
+        entries.emplace_back(L"GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1");
+    }
+
+    auto envKey = [](const std::wstring& s) -> std::wstring {
+        // Drive-current-directory entries like "=C:=C:\..." have '=' at index 0.
+        size_t pos = s.find(L'=', s.size() > 1 && s[0] == L'=' ? 1 : 0);
+        return (pos == std::wstring::npos) ? s : s.substr(0, pos);
+    };
+    std::stable_sort(entries.begin(), entries.end(), [&](const std::wstring& a, const std::wstring& b) {
+        return _wcsicmp(envKey(a).c_str(), envKey(b).c_str()) < 0;
+    });
+
+    std::vector<wchar_t> block;
+    size_t totalChars = 1;
+    for (const auto& e : entries) totalChars += e.size() + 1;
+    block.reserve(std::max<size_t>(2, totalChars));
+    for (const auto& e : entries) {
+        block.insert(block.end(), e.begin(), e.end());
+        block.push_back(L'\0');
+    }
+    if (block.empty()) block.push_back(L'\0');
+    block.push_back(L'\0');
+    return block;
+}
+
+bool tryLowerProcessGpuPriority(HANDLE hProcess) {
+    if (!hProcess) return false;
+    using FnSetGpuPrio = LONG(WINAPI*)(HANDLE, int);
+    static FnSetGpuPrio fn = []() -> FnSetGpuPrio {
+        HMODULE gdi = GetModuleHandleW(L"gdi32.dll");
+        if (!gdi) gdi = LoadLibraryW(L"gdi32.dll");
+        return gdi ? reinterpret_cast<FnSetGpuPrio>(GetProcAddress(gdi, "D3DKMTSetProcessSchedulingPriorityClass"))
+                   : nullptr;
+    }();
+    if (!fn) return false;
+    // D3DKMT_SCHEDULINGPRIORITYCLASS_BELOW_NORMAL (1): strictly below DWM (REALTIME) and
+    // interactive UI (NORMAL) so GPU work never stalls desktop compositing, while preserving full throughput.
+    return fn(hProcess, 1) == 0;
+}
+
 bool LocalRuntimeManager::waitUntilHealthy(int port, int timeoutMs,
-                                           const std::atomic<bool>* cancelFlag) {
+                                           const std::atomic<bool>* cancelFlag,
+                                           HANDLE managedProcForGpuPrio) {
     uint64_t deadline = GetTickCount64() + static_cast<uint64_t>(std::max(100, timeoutMs));
     std::string url = "http://127.0.0.1:" + std::to_string(port) + "/health";
+    bool gpuPrioLowered = (managedProcForGpuPrio == nullptr);
+    int gpuPrioAttempts = 0;
+
+    auto maybeLowerGpuPrio = [&]() {
+        if (gpuPrioLowered || !managedProcForGpuPrio) return;
+        if (tryLowerProcessGpuPriority(managedProcForGpuPrio)) {
+            gpuPrioLowered = true;
+            logInfo("Lowered managed llama-server WDDM GPU scheduling priority to BELOW_NORMAL");
+        } else if (++gpuPrioAttempts >= 40) {
+            gpuPrioLowered = true; // Stop retrying if driver/OS does not expose DXG process priority
+        }
+    };
+
     while (GetTickCount64() < deadline) {
         if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) return false;
+        maybeLowerGpuPrio();
         if (!isLocalPortListening(port)) {
-            Sleep(40);
+            Sleep(gpuPrioLowered ? 40 : 15);
             continue;
         }
         HttpResponse r = httpGet(url, "", 800, cancelFlag);
-        if (r.statusCode == 200) return true;
+        if (r.statusCode == 200) {
+            maybeLowerGpuPrio();
+            return true;
+        }
         // Cooperative short sleep chunks so shutdown aborts in < 50ms
         for (int i = 0; i < 4; ++i) {
             if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) return false;
             if (GetTickCount64() >= deadline) return false;
-            Sleep(40);
+            maybeLowerGpuPrio();
+            Sleep(gpuPrioLowered ? 40 : 15);
         }
     }
     return false;
@@ -714,9 +808,10 @@ bool LocalRuntimeManager::launchInstanceLocked(const InstanceSpec& spec,
     size_t slash = workDir.find_last_of(L"\\/");
     if (slash != std::wstring::npos) workDir.resize(slash);
 
+    std::vector<wchar_t> envBlock = buildCurrentManagedLlamaEnvBlock();
     BOOL ok = CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, FALSE,
-                             CREATE_NO_WINDOW | CREATE_SUSPENDED | managedSubprocessPriorityClass(),
-                             nullptr, workDir.empty() ? nullptr : workDir.c_str(), &si, &pi);
+                             CREATE_NO_WINDOW | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | managedSubprocessPriorityClass(),
+                             envBlock.data(), workDir.empty() ? nullptr : workDir.c_str(), &si, &pi);
     if (!ok) {
         outStatus = "Failed to launch llama-server (" + std::to_string(GetLastError()) + ")";
         return false;
@@ -862,14 +957,25 @@ void LocalRuntimeManager::startManagedLlamaAsync(const ManagedLlamaConfig& cfg, 
 
             std::string launchMsg;
             bool launched = false;
+            HANDLE dupProcForGpuPrio = nullptr;
             {
                 std::lock_guard<std::mutex> lock(mu_);
                 if (stopRequested_.load(std::memory_order_acquire)) return false;
                 HANDLE& hProc = isTranslate ? translateProc_ : primaryProc_;
                 InstanceSpec& curSpec = isTranslate ? runningTranslate_ : runningPrimary_;
                 launched = launchInstanceLocked(want, accel, hProc, launchMsg);
-                if (launched) curSpec = want;
+                if (launched) {
+                    curSpec = want;
+                    DuplicateHandle(GetCurrentProcess(), hProc, GetCurrentProcess(), &dupProcForGpuPrio,
+                                    PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+                                    FALSE, 0);
+                }
             }
+            struct HandleCloser {
+                HANDLE h = nullptr;
+                ~HandleCloser() { if (h) CloseHandle(h); }
+            } dupGuard{ dupProcForGpuPrio };
+
             if (!launched) {
                 logWarn(launchMsg);
                 outErr = launchMsg;
@@ -877,7 +983,7 @@ void LocalRuntimeManager::startManagedLlamaAsync(const ManagedLlamaConfig& cfg, 
             }
             logInfo(launchMsg);
 
-            if (!waitUntilHealthy(want.port, 45000, &stopRequested_)) {
+            if (!waitUntilHealthy(want.port, 45000, &stopRequested_, dupProcForGpuPrio)) {
                 outErr = "Timed out waiting for " + want.alias;
                 return false;
             }

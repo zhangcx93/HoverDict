@@ -71,15 +71,33 @@ std::vector<DictSense> parseEcdictSenses(const std::string& zhBlock, const std::
         senses.push_back(std::move(s));
     }
 
-    // If Chinese definitions are empty (e.g. English-only entries), fall back to concise English defs
+    // If Chinese definitions are empty (e.g. English-only entries or enSenses), parse English WordNet lines
     if (senses.empty()) {
+        auto mapWordNetPos = [](const std::string& tok) -> std::string {
+            if (tok == "n") return "n.";
+            if (tok == "v") return "v.";
+            if (tok == "a" || tok == "s") return "adj.";
+            if (tok == "r") return "adv.";
+            return {};
+        };
         for (size_t i = 0; i < std::min<size_t>(enLines.size(), 4); ++i) {
             DictSense s;
             std::string line = enLines[i];
             size_t sp = line.find(' ');
-            if (sp != std::string::npos && sp <= 7 && isPosPrefix(line.substr(0, sp))) {
-                s.pos = line.substr(0, sp);
-                s.zh = trimAscii(line.substr(sp + 1));
+            if (sp != std::string::npos && sp <= 7) {
+                std::string first = line.substr(0, sp);
+                if (isPosPrefix(first)) {
+                    s.pos = first;
+                    s.zh = trimAscii(line.substr(sp + 1));
+                } else {
+                    std::string wn = mapWordNetPos(toLowerAscii(first));
+                    if (!wn.empty()) {
+                        s.pos = wn;
+                        s.zh = trimAscii(line.substr(sp + 1));
+                    } else {
+                        s.zh = line;
+                    }
+                }
             } else {
                 s.zh = line;
             }
@@ -268,6 +286,9 @@ bool HdictReader::lookupExact(const std::string& lowerKey, DictEntry& outEntry) 
     outEntry.lemma = std::move(lemma);
     outEntry.source = dictName_;
     outEntry.senses = parseEcdictSenses(zh, en);
+    if (!en.empty() && !zh.empty()) {
+        outEntry.enSenses = parseEcdictSenses("", en);
+    }
     if (outEntry.senses.empty() && !zh.empty()) {
         outEntry.rawFallback = zh;
     }

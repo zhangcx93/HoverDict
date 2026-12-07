@@ -9,8 +9,16 @@ namespace hoverdict {
 
 using WordExistsFn = std::function<bool(const std::string&)>;
 
+struct OcrPickupOptions {
+    // Prioritized reading/lookup languages (e.g. {"en"}, {"en", "zh", "tr"}).
+    // Used as a soft tip for fast OCR pickup; unselected scripts do not steal neighboring
+    // words and cleanly fall back to Vision LLM identification.
+    std::vector<std::string> sourceLanguages = { "en" };
+};
+
 // Returns true if a raw OCR token looks like garbled mojibake (e.g. en-US OCR misreading CJK
-// glyphs as mixed accented Latin, digits, and random symbols like "fN3AÅ-}äYyf+Z").
+// glyphs as mixed accented Latin, digits, and random symbols like "fN3AÅ-}äYyf+Z"),
+// while cleanly allowing valid Turkish/European words, math equations, and code identifiers.
 bool looksLikeMojibakeToken(const std::string& rawToken);
 
 // Returns true if an OCR text snippet / sentence shows mojibake or shattered single-letter noise.
@@ -19,27 +27,29 @@ bool looksLikeGarbledOcrText(const std::string& text);
 // Returns true if an OCR line looks garbled or shattered by a mismatched OCR language model.
 bool isGarbledOcrLine(const OcrLineBox& line);
 
-// Merges adjacent ASCII word fragments falsely split by a CJK OCR engine across tiny kerning gaps
+// Merges adjacent Latin/Turkish word fragments falsely split by a CJK OCR engine across tiny kerning gaps
 // (e.g. "G" + "PT" -> "GPT", "transl" + "ation" -> "translation").
 void mergeTightSplitAsciiWords(std::vector<OcrLineBox>& lines,
                                const WordExistsFn& isKnownWord = nullptr);
 
-// Chooses the better hit between primary English OCR and secondary CJK OCR passes.
+// Chooses the better hit between primary and secondary OCR language passes.
 OcrHit chooseBetterOcrHit(const OcrHit& primaryHit,
                           const OcrHit& secondaryHit,
                           const WordExistsFn& isKnownWord = nullptr);
 
-// Cleans surrounding punctuation from a raw OCR word token, returning the core lookup word.
+// Cleans surrounding punctuation from a raw OCR word token, returning the core lookup word
+// (supports English, Turkish/European accented Latin, CJK, Cyrillic, Arabic, Hangul, Kana).
 std::string cleanLookupToken(const std::string& rawToken);
 
 // Given OCR lines in physical screen coordinates and cursor location (cursorX, cursorY),
-// pinpoints the hovered word (including reassembling line-break hyphenated words like
-// "repre-\nsentations" -> "representations"), its exact bounding box, paragraph rect,
-// and the surrounding sentence.
+// pinpoints the hovered word (supporting prioritized multi-language scripts, CJK compound grouping,
+// code/math/mixed-language sub-token splitting, and line-break hyphenated word reassembly),
+// its exact bounding box, paragraph rect, and the surrounding sentence.
 OcrHit extractHoveredWordAndSentence(const std::vector<OcrLineBox>& lines,
                                      int cursorX,
                                      int cursorY,
                                      uint32_t dpi = 96,
-                                     const WordExistsFn& isKnownWord = nullptr);
+                                     const WordExistsFn& isKnownWord = nullptr,
+                                     const OcrPickupOptions& opts = {});
 
 } // namespace hoverdict

@@ -1,5 +1,6 @@
 #include "ui/tray_icon.h"
 #include "common/config.h"
+#include "common/i18n.h"
 #include "common/utf8.h"
 
 #include <cmath>
@@ -131,10 +132,10 @@ void TrayIcon::destroy() {
 
 void TrayIcon::updateTooltip(const AppConfig& cfg) {
     if (!added_) return;
-    std::string tip = "HoverDict (" + formatShortcut(cfg.shortcutVks) +
-                      " " + std::to_string(cfg.holdMs) + "ms)";
-    if (!cfg.enabled) tip += " [Paused]";
-    std::wstring wtip = utf8ToWide(tip);
+    UiLang lang = resolveUiLanguage(cfg.uiLanguage);
+    std::wstring wtip = L"HoverDict (" + utf8ToWide(formatShortcut(cfg.shortcutVks)) +
+                        L" " + std::to_wstring(cfg.holdMs) + L"ms)";
+    if (!cfg.enabled) wtip += L" " + trW(lang, StrId::TrayPausedTag);
 
     NOTIFYICONDATAW nid{};
     nid.cbSize = sizeof(nid);
@@ -149,23 +150,26 @@ void TrayIcon::showContextMenu(const AppConfig& cfg) {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
 
-    AppendMenuW(menu, MF_STRING, IDM_TRAY_OPEN_MAIN, L"Open HoverDict");
+    UiLang lang = resolveUiLanguage(cfg.uiLanguage);
+    AppendMenuW(menu, MF_STRING, IDM_TRAY_OPEN_MAIN, trW(lang, StrId::TrayOpenMain).c_str());
     SetMenuDefaultItem(menu, IDM_TRAY_OPEN_MAIN, FALSE);
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
-    std::wstring enLabel = L"Enabled (Hold " + utf8ToWide(formatShortcut(cfg.shortcutVks)) +
-                           L" " + std::to_wstring(cfg.holdMs) + L"ms)";
+    std::wstring enLabel = trFmtW(lang, StrId::TrayEnabledFmt,
+                                  utf8ToWide(formatShortcut(cfg.shortcutVks)),
+                                  std::to_wstring(cfg.holdMs));
     AppendMenuW(menu, MF_STRING | (cfg.enabled ? MF_CHECKED : MF_UNCHECKED),
                 IDM_TRAY_TOGGLE_ENABLED, enLabel.c_str());
     AppendMenuW(menu, MF_STRING | (cfg.autoReadOnHover ? MF_CHECKED : MF_UNCHECKED),
-                IDM_TRAY_TOGGLE_AUTOREAD, L"Auto-Read on Hover");
-    AppendMenuW(menu, MF_STRING, IDM_TRAY_TEST_POPUP, L"Preview Popup Card...");
+                IDM_TRAY_TOGGLE_AUTOREAD, trW(lang, StrId::TrayAutoRead).c_str());
+    AppendMenuW(menu, MF_STRING, IDM_TRAY_TEST_POPUP, trW(lang, StrId::TrayPreviewPopup).c_str());
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, IDM_TRAY_IMPORT_DICT, L"Import Dictionary (.hdict / .ifo / .mdx)...");
-    AppendMenuW(menu, MF_STRING, IDM_TRAY_SETTINGS, L"Settings...");
-    AppendMenuW(menu, MF_STRING, IDM_TRAY_OPEN_CONFIG, L"Open config.json");
+    AppendMenuW(menu, MF_STRING, IDM_TRAY_IMPORT_DICT, trW(lang, StrId::TrayImportDict).c_str());
+    AppendMenuW(menu, MF_STRING, IDM_TRAY_SETUP_GUIDE, trW(lang, StrId::TraySetupGuide).c_str());
+    AppendMenuW(menu, MF_STRING, IDM_TRAY_SETTINGS, trW(lang, StrId::TraySettings).c_str());
+    AppendMenuW(menu, MF_STRING, IDM_TRAY_OPEN_CONFIG, trW(lang, StrId::TrayOpenConfig).c_str());
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, IDM_TRAY_QUIT, L"Exit HoverDict");
+    AppendMenuW(menu, MF_STRING, IDM_TRAY_QUIT, trW(lang, StrId::TrayQuit).c_str());
 
     POINT pt{};
     GetCursorPos(&pt);

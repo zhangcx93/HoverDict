@@ -125,13 +125,41 @@ void TtsEngine::workerLoop() {
         return;
     }
 
-    auto selectVoice = [&](const std::string& accent, const std::string& hint) {
+    auto detectTtsLangPrefix = [](const std::string& text) -> std::wstring {
+        size_t pos = 0;
+        size_t cjk = 0, kana = 0, hangul = 0, arabic = 0, cyrillic = 0, greek = 0, latin = 0;
+        while (pos < text.size()) {
+            uint32_t cp = decodeUtf8Codepoint(text, pos);
+            if (isKanaCp(cp)) ++kana;
+            else if (isHangulCp(cp)) ++hangul;
+            else if (isCjkIdeographCp(cp)) ++cjk;
+            else if (isArabicCp(cp)) ++arabic;
+            else if (isCyrillicCp(cp)) ++cyrillic;
+            else if (isGreekCp(cp)) ++greek;
+            else if (isLatinLetterCp(cp)) ++latin;
+        }
+        if (kana > 0) return L"ja";
+        if (hangul > 0) return L"ko";
+        if (cjk > 0 && cjk * 2 >= latin) return L"zh";
+        if (arabic > 0 && arabic >= latin) return L"ar";
+        if (cyrillic > 0 && cyrillic >= latin) return L"ru";
+        if (greek > 0 && greek >= latin) return L"el";
+        if (hasTurkishSpecificChars(text)) return L"tr";
+        return L"en";
+    };
+
+    auto voices = SpeechSynthesizer::AllVoices();
+
+    auto selectVoice = [&](const std::string& accent, const std::string& hint, const std::wstring& langPrefix) {
         try {
-            auto voices = SpeechSynthesizer::AllVoices();
-            std::wstring targetLang = (toLowerAscii(accent) == "uk") ? L"en-GB" : L"en-US";
-            std::wstring hintW = utf8ToWide(toLowerAscii(hint));
+            const bool isEn = (langPrefix == L"en");
+            std::wstring targetLang = isEn
+                ? ((toLowerAscii(accent) == "uk") ? L"en-GB" : L"en-US")
+                : langPrefix;
+            std::wstring hintW = isEn ? utf8ToWide(toLowerAscii(hint)) : L"";
             VoiceInformation best{ nullptr };
-            VoiceInformation langMatch{ nullptr };
+            VoiceInformation exactMatch{ nullptr };
+            VoiceInformation prefixMatch{ nullptr };
             VoiceInformation anyEn{ nullptr };
 
             for (const auto& v : voices) {
@@ -145,23 +173,34 @@ void TtsEngine::workerLoop() {
                     }
                 }
                 if (_wcsicmp(lang.c_str(), targetLang.c_str()) == 0) {
-                    if (!langMatch || name.find(L"Aria") != std::wstring::npos ||
+                    if (!exactMatch || name.find(L"Aria") != std::wstring::npos ||
                         name.find(L"Jenny") != std::wstring::npos ||
-                        name.find(L"Zira") != std::wstring::npos) {
-                        langMatch = v;
+                        name.find(L"Zira") != std::wstring::npos ||
+                        name.find(L"Yaoyao") != std::wstring::npos ||
+                        name.find(L"Xiaoxiao") != std::wstring::npos) {
+                        exactMatch = v;
                     }
-                } else if (lang.size() >= 2 && _wcsnicmp(lang.c_str(), L"en", 2) == 0 && !anyEn) {
+                } else if (lang.size() >= langPrefix.size() &&
+                           _wcsnicmp(lang.c_str(), langPrefix.c_str(), langPrefix.size()) == 0) {
+                    if (!prefixMatch || name.find(L"Yaoyao") != std::wstring::npos ||
+                        name.find(L"Huihui") != std::wstring::npos) {
+                        prefixMatch = v;
+                    }
+                }
+                if (lang.size() >= 2 && _wcsnicmp(lang.c_str(), L"en", 2) == 0 && !anyEn) {
                     anyEn = v;
                 }
             }
             if (best) synth.Voice(best);
-            else if (langMatch) synth.Voice(langMatch);
+            else if (exactMatch) synth.Voice(exactMatch);
+            else if (prefixMatch) synth.Voice(prefixMatch);
             else if (anyEn) synth.Voice(anyEn);
         } catch (...) {}
     };
 
     uint64_t lastGen = 0;
     std::string lastAccent, lastHint;
+    std::wstring lastLangPrefix;
 
     while (true) {
         std::string text;
@@ -182,10 +221,12 @@ void TtsEngine::workerLoop() {
             continue;
         }
 
-        if (accent != lastAccent || hint != lastHint) {
-            selectVoice(accent, hint);
+        std::wstring langPrefix = detectTtsLangPrefix(text);
+        if (accent != lastAccent || hint != lastHint || langPrefix != lastLangPrefix) {
+            selectVoice(accent, hint, langPrefix);
             lastAccent = accent;
             lastHint = hint;
+            lastLangPrefix = langPrefix;
         }
 
         auto isSuperseded = [&]() {

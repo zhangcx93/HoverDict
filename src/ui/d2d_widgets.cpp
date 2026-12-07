@@ -105,11 +105,11 @@ bool rectsOverlap(const RectF& a, const RectF& b) {
 // UiTextFormats
 // =============================================================================
 
-bool UiTextFormats::init(IDWriteFactory* dwrite) {
+bool UiTextFormats::init(IDWriteFactory* dwrite, UiLang uiLang) {
     if (!dwrite) return false;
-    if (initialized_) return true;
+    if (initialized_ && uiLang_ == uiLang) return true;
 
-    ResolvedFontFamilies families = resolveFontFamilies(dwrite);
+    ResolvedFontFamilies families = resolveFontFamilies(dwrite, uiLang);
 
     for (size_t r = 0; r < kTextRoleCount; ++r) {
         const TextRoleSpec& spec = kTextRoleSpecs[r];
@@ -124,8 +124,15 @@ bool UiTextFormats::init(IDWriteFactory* dwrite) {
             }
         }
     }
+    uiLang_ = uiLang;
     initialized_ = true;
     return true;
+}
+
+bool UiTextFormats::setUiLanguage(IDWriteFactory* dwrite, UiLang uiLang) {
+    if (!dwrite) return false;
+    if (initialized_ && uiLang_ == uiLang) return true;
+    return init(dwrite, uiLang);
 }
 
 void UiTextFormats::reset() {
@@ -149,7 +156,7 @@ IDWriteTextFormat* UiTextFormats::get(TextRole role, TextWeight weight) const {
 // D2DSurface
 // =============================================================================
 
-bool D2DSurface::init() {
+bool D2DSurface::init(UiLang uiLang) {
     if (!d2dFactory_) {
         if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, d2dFactory_.GetAddressOf()))) return false;
     }
@@ -157,12 +164,17 @@ bool D2DSurface::init() {
         if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
                                        reinterpret_cast<IUnknown**>(dwrite_.GetAddressOf())))) return false;
     }
-    if (!formats_.init(dwrite_.Get())) return false;
+    if (!formats_.init(dwrite_.Get(), uiLang)) return false;
 
     if (!rt_) {
         if (!createUiDCRenderTarget(d2dFactory_.Get(), rt_)) return false;
     }
     return true;
+}
+
+bool D2DSurface::setUiLanguage(UiLang uiLang) {
+    if (!dwrite_) return init(uiLang);
+    return formats_.setUiLanguage(dwrite_.Get(), uiLang);
 }
 
 bool D2DSurface::ensureBackBuffer(int wPx, int hPx) {
@@ -390,7 +402,7 @@ void UiPainter::drawSecondaryBtn(const RectF& r, const std::wstring& text, bool 
 void UiPainter::drawInputFrame(const RectF& r, HWND editHwnd, const wchar_t* label,
                                bool enabled, const wchar_t* suffix) const {
     if (label && *label) {
-        drawText(label, text::fieldLabel(), D2D1::RectF(r.left + 1.0f, r.top - 16.0f, r.right, r.top - 1.0f),
+        drawText(label, text::fieldLabel(), D2D1::RectF(r.left + 1.0f, r.top - 21.0f, r.right, r.top - 4.0f),
                  enabled ? br.sec.Get() : br.disabled.Get());
     }
     bool focused = (enabled && editHwnd && GetFocus() == editHwnd);
@@ -410,8 +422,8 @@ void UiPainter::drawToggle(const RectF& rowR, bool on, bool hovered, const wchar
     float swY = rowR.top + (rowR.height() - swH) * 0.5f;
 
     if (sub && *sub) {
-        drawText(title, text::body(), D2D1::RectF(rowR.left, rowR.top, swX - 14.0f, rowR.top + 18.0f), br.primary.Get());
-        drawText(sub, text::caption(), D2D1::RectF(rowR.left, rowR.top + 18.0f, swX - 14.0f, rowR.bottom + 2.0f), br.muted.Get());
+        drawText(title, text::body(), D2D1::RectF(rowR.left, rowR.top, swX - 14.0f, rowR.top + 19.0f), br.primary.Get());
+        drawText(sub, text::caption(), D2D1::RectF(rowR.left, rowR.top + 20.0f, swX - 14.0f, rowR.bottom + 2.0f), br.muted.Get());
     } else {
         drawVCentered(title, text::body(), { rowR.left, rowR.top, swX - 14.0f, rowR.bottom }, br.primary.Get());
     }
@@ -436,17 +448,19 @@ void UiPainter::drawToggle(const RectF& rowR, bool on, bool hovered, const wchar
 void UiPainter::drawPickerBox(const RectF& r, const wchar_t* label, const std::wstring& value,
                               const std::wstring& sub, bool open, bool hovered) const {
     if (label && *label) {
-        drawText(label, text::fieldLabel(), D2D1::RectF(r.left + 1.0f, r.top - 17.0f, r.right, r.top - 2.0f), br.sec.Get());
+        drawText(label, text::fieldLabel(), D2D1::RectF(r.left + 1.0f, r.top - 21.0f, r.right, r.top - 4.0f), br.sec.Get());
     }
     D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(r.left, r.top, r.right, r.bottom), kRadiusControl, kRadiusControl);
     rt->FillRoundedRectangle(rr, (hovered && !open) ? br.ctrl.Get() : br.input.Get());
     rt->DrawRoundedRectangle(rr, open ? br.accent.Get() : br.inputBorder.Get(), open ? 1.5f : 1.0f);
 
     if (!sub.empty()) {
-        drawText(value, text::caption(true), D2D1::RectF(r.left + 11.0f, r.top + 4.0f, r.right - 28.0f, r.top + 20.0f), br.primary.Get());
-        drawText(sub, text::caption(), D2D1::RectF(r.left + 11.0f, r.top + 20.0f, r.right - 28.0f, r.bottom - 2.0f), br.muted.Get());
+        float t1 = (r.height() >= 42.0f) ? (r.top + 5.0f) : (r.top + 4.0f);
+        float t2 = (r.height() >= 42.0f) ? (r.top + 23.0f) : (r.top + 20.0f);
+        drawText(value, text::caption(true), D2D1::RectF(r.left + 12.0f, t1, r.right - 28.0f, t1 + 18.0f), br.primary.Get());
+        drawText(sub, text::caption(), D2D1::RectF(r.left + 12.0f, t2, r.right - 28.0f, r.bottom - 3.0f), br.muted.Get());
     } else {
-        drawVCentered(value, text::body(), { r.left + 11.0f, r.top, r.right - 28.0f, r.bottom }, br.primary.Get());
+        drawVCentered(value, text::body(), { r.left + 12.0f, r.top, r.right - 28.0f, r.bottom }, br.primary.Get());
     }
 
     float cx = r.right - 15.0f;

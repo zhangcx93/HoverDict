@@ -32,22 +32,28 @@ bool AddManualModelDialog::show(HINSTANCE hInst,
                                 HWND owner,
                                 bool dark,
                                 SubmitCallback onSubmit,
-                                ClosedCallback onClosed) {
+                                ClosedCallback onClosed,
+                                UiLang uiLang) {
     onSubmit_ = std::move(onSubmit);
     onClosed_ = std::move(onClosed);
+    uiLang_ = uiLang;
     roleIdx_ = 0;
     dedicatedMt_ = false;
     errorText_.clear();
+    std::wstring dlgTitle = trW(uiLang_, StrId::DlgManualTitle);
     return createModalWindow(hInst, owner,
                              L"HoverDict_AddManualDlg",
-                             L"Add Local GGUF Model",
-                             520.0f, 366.0f, dark);
+                             dlgTitle.c_str(),
+                             548.0f, 418.0f, dark, uiLang_);
 }
 
 void AddManualModelDialog::onCreateControls() {
-    edName_       = makeEdit(4501, 0, L"Display name (optional)");
-    edModelPath_  = makeEdit(4502, 0, L"Path to .gguf model file");
-    edMmprojPath_ = makeEdit(4503, 0, L"Optional path to mmproj .gguf for Vision");
+    std::wstring c1 = trW(uiLang_, StrId::CueManualName);
+    std::wstring c2 = trW(uiLang_, StrId::CueManualModelPath);
+    std::wstring c3 = trW(uiLang_, StrId::CueManualMmprojPath);
+    edName_       = makeEdit(4501, 0, c1.c_str());
+    edModelPath_  = makeEdit(4502, 0, c2.c_str());
+    edMmprojPath_ = makeEdit(4503, 0, c3.c_str());
 }
 
 void AddManualModelDialog::onDestroyControls() {
@@ -68,34 +74,34 @@ void AddManualModelDialog::onComputeLayout() {
     targets_.clear();
     auto addT = [&](int k, const RectF& r, int idx = -1) { targets_.push_back({ k, idx, r }); };
 
-    const float mx = 20.0f;
-    const float iw = clientW_ - 40.0f;
-    float y = 32.0f;
+    const float mx = 24.0f;
+    const float iw = clientW_ - 48.0f;
+    float y = 38.0f;
 
-    rEdName_ = { mx, y, mx + iw, y + 30.0f };
-    y += 30.0f + 26.0f;
+    rEdName_ = { mx, y, mx + iw, y + 32.0f };
+    y += 32.0f + 34.0f;
 
-    float brW = 86.0f;
-    rEdModelPath_ = { mx, y, mx + iw - brW - 8.0f, y + 30.0f };
-    addT(MAN_BROWSE_MODEL, { mx + iw - brW, y, mx + iw, y + 30.0f });
-    y += 30.0f + 26.0f;
+    float brW = 90.0f;
+    rEdModelPath_ = { mx, y, mx + iw - brW - 10.0f, y + 32.0f };
+    addT(MAN_BROWSE_MODEL, { mx + iw - brW, y, mx + iw, y + 32.0f });
+    y += 32.0f + 34.0f;
 
-    rEdMmprojPath_ = { mx, y, mx + iw - brW - 8.0f, y + 30.0f };
-    addT(MAN_BROWSE_MMPROJ, { mx + iw - brW, y, mx + iw, y + 30.0f });
-    y += 30.0f + 16.0f;
+    rEdMmprojPath_ = { mx, y, mx + iw - brW - 10.0f, y + 32.0f };
+    addT(MAN_BROWSE_MMPROJ, { mx + iw - brW, y, mx + iw, y + 32.0f });
+    y += 32.0f + 22.0f;
 
-    float segH = 30.0f;
+    float segH = 32.0f;
     float sw = (iw - 6.0f) * 0.5f;
     addT(MAN_ROLE_SEG, { mx + 3.0f, y + 3.0f, mx + 3.0f + sw, y + segH - 3.0f }, 0);
     addT(MAN_ROLE_SEG, { mx + 3.0f + sw, y + 3.0f, mx + iw - 3.0f, y + segH - 3.0f }, 1);
-    y += segH + 12.0f;
+    y += segH + 18.0f;
 
-    addT(MAN_TOGGLE_MT, { mx, y, mx + iw, y + 26.0f });
+    addT(MAN_TOGGLE_MT, { mx, y, mx + iw, y + 28.0f });
 
     float footTop = clientH_ - kModalDlgFooterH;
-    float btnY = footTop + (kModalDlgFooterH - 32.0f) * 0.5f;
-    addT(MAN_SUBMIT, { clientW_ - mx - 112.0f, btnY, clientW_ - mx, btnY + 32.0f });
-    addT(MAN_CANCEL, { clientW_ - mx - 112.0f - 10.0f - 82.0f, btnY, clientW_ - mx - 112.0f - 10.0f, btnY + 32.0f });
+    float btnY = footTop + (kModalDlgFooterH - 34.0f) * 0.5f;
+    addT(MAN_SUBMIT, { clientW_ - mx - 116.0f, btnY, clientW_ - mx, btnY + 34.0f });
+    addT(MAN_CANCEL, { clientW_ - mx - 116.0f - 12.0f - 84.0f, btnY, clientW_ - mx - 116.0f - 12.0f, btnY + 34.0f });
 }
 
 void AddManualModelDialog::onPositionEdits() {
@@ -106,18 +112,22 @@ void AddManualModelDialog::onPositionEdits() {
 }
 
 void AddManualModelDialog::onRender(const ui::UiPainter& p) {
-    p.drawInputFrame(rEdName_, edName_, L"Display Name (optional)");
-    p.drawInputFrame(rEdModelPath_, edModelPath_, L"Model GGUF File *");
-    p.drawInputFrame(rEdMmprojPath_, edMmprojPath_, L"Vision Projector (mmproj.gguf, optional for VLM)");
+    std::wstring l1 = trW(uiLang_, StrId::DlgManualLblName);
+    std::wstring l2 = trW(uiLang_, StrId::DlgManualLblModelFile);
+    std::wstring l3 = trW(uiLang_, StrId::DlgManualLblMmproj);
+    std::wstring lMt = trW(uiLang_, StrId::SetToggleDedicatedMt);
+    p.drawInputFrame(rEdName_, edName_, l1.c_str());
+    p.drawInputFrame(rEdModelPath_, edModelPath_, l2.c_str());
+    p.drawInputFrame(rEdMmprojPath_, edMmprojPath_, l3.c_str());
 
-    p.drawSegmented(collectSegments(MAN_ROLE_SEG, 2), roleIdx_, { L"Vision + Translate (VLM)", L"Translator Only" });
+    p.drawSegmented(collectSegments(MAN_ROLE_SEG, 2), roleIdx_,
+                    { trW(uiLang_, StrId::DlgManualRoleVlm), trW(uiLang_, StrId::DlgManualRoleTrans) });
 
     for (const auto& t : targets_) {
-        if (t.kind == MAN_BROWSE_MODEL) p.drawSecondaryBtn(t.rect, L"Browse...", isTargetHovered(MAN_BROWSE_MODEL));
-        else if (t.kind == MAN_BROWSE_MMPROJ) p.drawSecondaryBtn(t.rect, L"Browse...", isTargetHovered(MAN_BROWSE_MMPROJ));
+        if (t.kind == MAN_BROWSE_MODEL) p.drawSecondaryBtn(t.rect, trW(uiLang_, StrId::Browse), isTargetHovered(MAN_BROWSE_MODEL));
+        else if (t.kind == MAN_BROWSE_MMPROJ) p.drawSecondaryBtn(t.rect, trW(uiLang_, StrId::Browse), isTargetHovered(MAN_BROWSE_MMPROJ));
         else if (t.kind == MAN_TOGGLE_MT) {
-            p.drawToggle(t.rect, dedicatedMt_, isTargetHovered(MAN_TOGGLE_MT),
-                         L"Dedicated MT prompt mode (for Hy-MT / TranslateGemma)");
+            p.drawToggle(t.rect, dedicatedMt_, isTargetHovered(MAN_TOGGLE_MT), lMt.c_str());
         }
     }
 
@@ -129,8 +139,8 @@ void AddManualModelDialog::onRender(const ui::UiPainter& p) {
 
     p.rt->DrawLine(D2D1::Point2F(0.0f, footTop), D2D1::Point2F(clientW_, footTop), p.br.div.Get(), 1.0f);
     for (const auto& t : targets_) {
-        if (t.kind == MAN_CANCEL) p.drawSecondaryBtn(t.rect, L"Cancel", isTargetHovered(MAN_CANCEL));
-        else if (t.kind == MAN_SUBMIT) p.drawPrimaryBtn(t.rect, L"Add Model", isTargetHovered(MAN_SUBMIT));
+        if (t.kind == MAN_CANCEL) p.drawSecondaryBtn(t.rect, trW(uiLang_, StrId::Cancel), isTargetHovered(MAN_CANCEL));
+        else if (t.kind == MAN_SUBMIT) p.drawPrimaryBtn(t.rect, trW(uiLang_, StrId::DlgManualBtnAdd), isTargetHovered(MAN_SUBMIT));
     }
 }
 
@@ -152,8 +162,9 @@ void AddManualModelDialog::submit() {
 void AddManualModelDialog::onClickTarget(const ClickTarget& ct) {
     switch (ct.kind) {
         case MAN_BROWSE_MODEL: {
+            std::wstring bt = trW(uiLang_, StrId::BrowseTitleGguf);
             std::string p = ui::browseForFile(hwnd_, L"GGUF Models (*.gguf)\0*.gguf\0All Files (*.*)\0*.*\0",
-                                              L"Select Local GGUF Model");
+                                              bt.c_str());
             if (!p.empty()) {
                 ui::setEditTextUtf8(edModelPath_, p);
                 if (ui::getEditTextUtf8(edName_).empty()) {
@@ -172,8 +183,9 @@ void AddManualModelDialog::onClickTarget(const ClickTarget& ct) {
             break;
         }
         case MAN_BROWSE_MMPROJ: {
+            std::wstring bt = trW(uiLang_, StrId::BrowseTitleMmproj);
             std::string p = ui::browseForFile(hwnd_, L"Vision Projector GGUF (*.gguf)\0*.gguf\0All Files (*.*)\0*.*\0",
-                                              L"Select mmproj Vision File");
+                                              bt.c_str());
             if (!p.empty()) {
                 ui::setEditTextUtf8(edMmprojPath_, p);
                 roleIdx_ = 0;
@@ -223,15 +235,18 @@ bool ConfirmDeleteDialog::show(HINSTANCE hInst,
                                bool dark,
                                const InstalledModel& model,
                                ConfirmCallback onConfirm,
-                               ClosedCallback onClosed) {
+                               ClosedCallback onClosed,
+                               UiLang uiLang) {
     model_ = model;
     onConfirm_ = std::move(onConfirm);
     onClosed_ = std::move(onClosed);
+    uiLang_ = uiLang;
     errorText_.clear();
+    std::wstring dlgTitle = trW(uiLang_, StrId::DlgDelTitle);
     return createModalWindow(hInst, owner,
                              L"HoverDict_ConfirmDeleteDlg",
-                             L"Delete Model",
-                             460.0f, 204.0f, dark);
+                             dlgTitle.c_str(),
+                             480.0f, 216.0f, dark, uiLang_);
 }
 
 void ConfirmDeleteDialog::onCreateControls() {}
@@ -251,41 +266,41 @@ void ConfirmDeleteDialog::onComputeLayout() {
     targets_.clear();
     auto addT = [&](int k, const RectF& r) { targets_.push_back({ k, -1, r }); };
 
-    const float mx = 20.0f;
+    const float mx = 24.0f;
     float footTop = clientH_ - kModalDlgFooterH;
-    float btnY = footTop + (kModalDlgFooterH - 32.0f) * 0.5f;
+    float btnY = footTop + (kModalDlgFooterH - 34.0f) * 0.5f;
 
     if (model_.source == "manual") {
-        addT(DEL_DISK,   { clientW_ - mx - 124.0f, btnY, clientW_ - mx, btnY + 32.0f });
-        addT(DEL_UNLINK, { clientW_ - mx - 124.0f - 8.0f - 114.0f, btnY, clientW_ - mx - 124.0f - 8.0f, btnY + 32.0f });
-        addT(DEL_CANCEL, { mx, btnY, mx + 82.0f, btnY + 32.0f });
+        addT(DEL_DISK,   { clientW_ - mx - 126.0f, btnY, clientW_ - mx, btnY + 34.0f });
+        addT(DEL_UNLINK, { clientW_ - mx - 126.0f - 10.0f - 116.0f, btnY, clientW_ - mx - 126.0f - 10.0f, btnY + 34.0f });
+        addT(DEL_CANCEL, { mx, btnY, mx + 84.0f, btnY + 34.0f });
     } else {
-        addT(DEL_DISK,   { clientW_ - mx - 128.0f, btnY, clientW_ - mx, btnY + 32.0f });
-        addT(DEL_CANCEL, { clientW_ - mx - 128.0f - 10.0f - 82.0f, btnY, clientW_ - mx - 128.0f - 10.0f, btnY + 32.0f });
+        addT(DEL_DISK,   { clientW_ - mx - 130.0f, btnY, clientW_ - mx, btnY + 34.0f });
+        addT(DEL_CANCEL, { clientW_ - mx - 130.0f - 12.0f - 84.0f, btnY, clientW_ - mx - 130.0f - 12.0f, btnY + 34.0f });
     }
 }
 
 void ConfirmDeleteDialog::onRender(const ui::UiPainter& p) {
-    const float mx = 20.0f;
-    const float iw = clientW_ - 40.0f;
-    std::wstring msg = L"Remove \"" + utf8ToWide(model_.displayName) + L"\"? "
-                       L"Deleting its GGUF files from disk will free " +
-                       utf8ToWide(formatBytesHuman(model_.totalBytes)) + L".";
-    p.drawText(msg, ui::text::bodyWrap(), D2D1::RectF(mx, 20.0f, mx + iw, 82.0f), p.br.primary.Get());
+    const float mx = 24.0f;
+    const float iw = clientW_ - 48.0f;
+    std::wstring msg = trFmtW(uiLang_, StrId::DlgDelMsgFmt,
+                              utf8ToWide(model_.displayName),
+                              utf8ToWide(formatBytesHuman(model_.totalBytes)));
+    p.drawText(msg, ui::text::bodyWrap(), D2D1::RectF(mx, 22.0f, mx + iw, 84.0f), p.br.primary.Get());
     p.drawText(utf8ToWide(model_.modelPath), ui::text::caption(),
-               D2D1::RectF(mx, 88.0f, mx + iw, 108.0f), p.br.muted.Get());
+               D2D1::RectF(mx, 92.0f, mx + iw, 112.0f), p.br.muted.Get());
 
     if (!errorText_.empty()) {
         p.drawText(errorText_, ui::text::caption(),
-                   D2D1::RectF(mx, 114.0f, mx + iw, 136.0f), p.br.danger.Get());
+                   D2D1::RectF(mx, 120.0f, mx + iw, 142.0f), p.br.danger.Get());
     }
 
     float footTop = clientH_ - kModalDlgFooterH;
     p.rt->DrawLine(D2D1::Point2F(0.0f, footTop), D2D1::Point2F(clientW_, footTop), p.br.div.Get(), 1.0f);
     for (const auto& t : targets_) {
-        if (t.kind == DEL_DISK) p.drawSecondaryBtn(t.rect, L"Delete Files", isTargetHovered(DEL_DISK), true, true);
-        else if (t.kind == DEL_UNLINK) p.drawSecondaryBtn(t.rect, L"Unlink Only", isTargetHovered(DEL_UNLINK));
-        else if (t.kind == DEL_CANCEL) p.drawSecondaryBtn(t.rect, L"Cancel", isTargetHovered(DEL_CANCEL));
+        if (t.kind == DEL_DISK) p.drawSecondaryBtn(t.rect, trW(uiLang_, StrId::DlgDelBtnFiles), isTargetHovered(DEL_DISK), true, true);
+        else if (t.kind == DEL_UNLINK) p.drawSecondaryBtn(t.rect, trW(uiLang_, StrId::DlgDelBtnUnlink), isTargetHovered(DEL_UNLINK));
+        else if (t.kind == DEL_CANCEL) p.drawSecondaryBtn(t.rect, trW(uiLang_, StrId::Cancel), isTargetHovered(DEL_CANCEL));
     }
 }
 

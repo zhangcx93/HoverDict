@@ -80,6 +80,11 @@ ResolvedAccelLaunch resolveAccelLaunch(const ManagedLlamaConfig& cfg,
                                        bool isTranslateSlot,
                                        const HardwareAccelInventory& inv);
 std::string inferExternalServerLabel(const std::string& endpoint);
+// Builds a sorted Unicode environment block (CreateProcessW CREATE_UNICODE_ENVIRONMENT)
+// injecting GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1 unless explicitly configured by the user,
+// preventing Windows WDDM host-visible BAR aperture contention and DWM freezes during VRAM upload.
+std::vector<wchar_t> buildManagedLlamaEnvBlock(const std::vector<std::wstring>& baseEntries);
+bool tryLowerProcessGpuPriority(HANDLE hProcess);
 
 // Manages up to two optional local llama-server processes (Primary/Vision + Split Translator),
 // auto-killed on exit via a Windows Job Object, and auto-discovers running Ollama / LM Studio /
@@ -120,7 +125,8 @@ public:
     static bool isLocalPortListening(int port);
 
     static bool waitUntilHealthy(int port, int timeoutMs = 25000,
-                                 const std::atomic<bool>* cancelFlag = nullptr);
+                                 const std::atomic<bool>* cancelFlag = nullptr,
+                                 HANDLE managedProcForGpuPrio = nullptr);
 
     // Subprocess priority class for managed llama-server & probes (always below normal so UI/DWM/cursor never starve).
     static DWORD managedSubprocessPriorityClass() { return BELOW_NORMAL_PRIORITY_CLASS; }

@@ -39,11 +39,13 @@ void SettingsWindow::closeAllChildDialogs() {
     if (advDlg_) { advDlg_->close(); advDlg_.reset(); }
     if (manualDlg_) { manualDlg_->close(); manualDlg_.reset(); }
     if (deleteDlg_) { deleteDlg_->close(); deleteDlg_.reset(); }
+    if (dictDlg_) { dictDlg_->close(); dictDlg_.reset(); }
 }
 
 void SettingsWindow::close() {
     closeAllChildDialogs();
     if (modelMgr_) modelMgr_->setProgressObserver(nullptr);
+    if (dictDownloader_) dictDownloader_->setProgressObserver(nullptr);
     if (mailbox_) {
         mailbox_->cancelled.store(true, std::memory_order_release);
         mailbox_->hwnd.store(nullptr, std::memory_order_release);
@@ -83,9 +85,25 @@ void SettingsWindow::selectProviderForQa(int providerIndex) {
     handleClickTarget(ct);
 }
 
+void SettingsWindow::selectLibrarySubTabForQa(int subTab) {
+    if (subTab < 0 || subTab > 2) return;
+    librarySubTab_ = subTab;
+    scrollY_ = 0.0f;
+    if (hwnd_) {
+        computeLayout();
+        positionNativeEdits();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
 void SettingsWindow::openAdvancedModalForQa(bool open) {
     if (open) openAdvancedDialog();
     else if (advDlg_) { advDlg_->close(); advDlg_.reset(); }
+}
+
+void SettingsWindow::openDictCatalogModalForQa(bool open) {
+    if (open) openDictCatalogDialog();
+    else if (dictDlg_) { dictDlg_->close(); dictDlg_.reset(); }
 }
 
 void SettingsWindow::updateThemeVisuals() {
@@ -113,8 +131,11 @@ void SettingsWindow::show(HINSTANCE hInst,
                           const AppConfig& currentCfg,
                           ModelManager* modelMgr,
                           ApplyCallback onApply,
-                          BeforeDeleteCallback onBeforeDelete) {
+                          BeforeDeleteCallback onBeforeDelete,
+                          DictDownloader* dictDownloader,
+                          OpenOnboardingCallback onOpenOnboarding) {
     if (hwnd_) {
+        if (IsIconic(hwnd_)) ShowWindow(hwnd_, SW_RESTORE);
         SetForegroundWindow(hwnd_);
         return;
     }
@@ -122,8 +143,13 @@ void SettingsWindow::show(HINSTANCE hInst,
     hInst_ = hInst;
     savedCfg_ = currentCfg;
     workingCfg_ = currentCfg;
+    uiLang_ = resolveUiLanguage(currentCfg.uiLanguage);
     onApply_ = std::move(onApply);
     onBeforeDelete_ = std::move(onBeforeDelete);
+    dictDownloader_ = dictDownloader;
+    onOpenOnboarding_ = std::move(onOpenOnboarding);
+    if (dictDownloader_) dictDlSnap_ = dictDownloader_->downloadState();
+    else dictDlSnap_ = {};
     if (modelMgr) {
         modelMgr_ = modelMgr;
         ownedModelMgr_.reset();
@@ -152,7 +178,8 @@ void SettingsWindow::show(HINSTANCE hInst,
     hwInv_ = {};
     dlSnap_ = modelMgr_->downloadState();
 
-    if (!surface_.init()) return;
+    if (!surface_.init(uiLang_)) return;
+    surface_.setUiLanguage(uiLang_);
     if (!appIcon_) appIcon_ = createAppIcon();
 
     mailbox_ = std::make_shared<AsyncMailbox>();
@@ -175,6 +202,7 @@ void SettingsWindow::show(HINSTANCE hInst,
         HWND h = mb->hwnd.load(std::memory_order_acquire);
         if (h) PostMessageW(h, WM_APP_SETTINGS_ASYNC, 0, 0);
     });
+    rebindDictDownloaderObserver();
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -198,8 +226,8 @@ void SettingsWindow::show(HINSTANCE hInst,
     float scale = static_cast<float>(sysDpi) / 96.0f;
     int monW = mi.rcWork.right - mi.rcWork.left;
     int monH = mi.rcWork.bottom - mi.rcWork.top;
-    int clientW = std::min(static_cast<int>(std::round(940.0f * scale)), std::max(680, monW - 80));
-    int clientH = std::min(static_cast<int>(std::round(704.0f * scale)), std::max(540, monH - 72));
+    int clientW = std::min(static_cast<int>(std::round(980.0f * scale)), std::max(720, monW - 72));
+    int clientH = std::min(static_cast<int>(std::round(772.0f * scale)), std::max(580, monH - 64));
 
     DWORD style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
     SIZE outer = ui::CustomWindowChrome::outerSizeForClient(clientW, clientH, sysDpi);
@@ -208,9 +236,12 @@ void SettingsWindow::show(HINSTANCE hInst,
     int sx = mi.rcWork.left + std::max<int>(0, (monW - w) / 2);
     int sy = mi.rcWork.top + std::max<int>(0, (monH - h) / 2);
 
+    std::wstring wndTitle = trW(uiLang_, StrId::SetWindowTitle);
+    // Pass nullptr as hWndParent so Settings behaves as a normal independent top-level window
+    // (can freely move behind or in front of MainWindow and has its own taskbar presence).
     hwnd_ = CreateWindowExW(
-        0, kSettingsClass, L"HoverDict Settings", style,
-        sx, sy, w, h, owner, nullptr, hInst, this);
+        0, kSettingsClass, wndTitle.c_str(), style,
+        sx, sy, w, h, nullptr, nullptr, hInst, this);
 
     if (hwnd_) {
         if (mailbox_) mailbox_->hwnd.store(hwnd_, std::memory_order_release);
@@ -244,13 +275,24 @@ void SettingsWindow::createEditControls() {
     edHoldMs_        = makeEdit(IDE_HOLD_MS,         ES_NUMBER,   L"200");
     edExtEndpoint_   = makeEdit(IDE_EXT_ENDPOINT,    0,           L"http://127.0.0.1:11434/v1/chat/completions");
     edExtModel_      = makeEdit(IDE_EXT_MODEL,       0,           L"e.g. qwen2.5vl:3b");
-    edExtTransEp_    = makeEdit(IDE_EXT_TRANS_EP,    0,           L"Optional (leave blank to share primary URL)");
-    edExtTransModel_ = makeEdit(IDE_EXT_TRANS_MODEL, 0,           L"Optional split translator model");
-    edExtApiKey_     = makeEdit(IDE_EXT_KEY,         ES_PASSWORD, L"Optional");
+    edExtTransEp_    = makeEdit(IDE_EXT_TRANS_EP,    0,           L"");
+    edExtTransModel_ = makeEdit(IDE_EXT_TRANS_MODEL, 0,           L"");
+    edExtApiKey_     = makeEdit(IDE_EXT_KEY,         ES_PASSWORD, L"");
     edCloudEndpoint_ = makeEdit(IDE_CLOUD_ENDPOINT,  0,           L"https://api.openai.com/v1/chat/completions");
     edCloudModel_    = makeEdit(IDE_CLOUD_MODEL,     0,           L"gpt-4o-mini");
     edCloudApiKey_   = makeEdit(IDE_CLOUD_KEY,       ES_PASSWORD, L"sk-...");
-    edMarketQuery_   = makeEdit(IDE_MARKET_QUERY,    0,           L"e.g. tencent/Hy-MT3-7B-GGUF or unsloth/Qwen3.5-9B-GGUF");
+    edMarketQuery_   = makeEdit(IDE_MARKET_QUERY,    0,           L"");
+    updateEditCueBanners();
+}
+
+void SettingsWindow::updateEditCueBanners() {
+    auto setCue = [](HWND h, const std::wstring& s) {
+        if (h) SendMessageW(h, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(s.c_str()));
+    };
+    setCue(edExtTransEp_,    trW(uiLang_, StrId::CueExtTransEp));
+    setCue(edExtTransModel_, trW(uiLang_, StrId::CueExtTransModel));
+    setCue(edExtApiKey_,     trW(uiLang_, StrId::CueOptional));
+    setCue(edMarketQuery_,   trW(uiLang_, StrId::CueMarketQuery));
 }
 
 void SettingsWindow::destroyEditControls() {
@@ -326,7 +368,7 @@ void SettingsWindow::openAdvancedDialog() {
     draft.hfToken = workingCfg_.ai.hfToken;
 
     draft.activeProvider = activeProvider_;
-    draft.activeProviderLabel = wideToUtf8(providerDisplayNameW(activeProvider_));
+    draft.activeProviderLabel = wideToUtf8(providerDisplayNameLocalized(uiLang_, activeProvider_));
     draft.testEndpoint = preview.ai.effectivePrimaryEndpoint();
     draft.testModel = preview.ai.effectivePrimaryModel();
     draft.testApiKey = preview.ai.effectivePrimaryApiKey();
@@ -360,7 +402,8 @@ void SettingsWindow::openAdvancedDialog() {
             positionNativeEdits();
             if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
         },
-        [this]() { if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE); });
+        [this]() { if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE); },
+        uiLang_);
 }
 
 void SettingsWindow::openAddManualDialog() {
@@ -377,13 +420,15 @@ void SettingsWindow::openAddManualDialog() {
             std::string newId;
             if (!modelMgr_->addManualModel(name, mp, mm, role, isDedicatedMt, newId, outErr)) return false;
             refreshInstalledModels();
-            footerNotice_ = L"Added model to library — select it in AI Setup when ready";
+            footerNotice_ = trW(uiLang_, StrId::SetFooterAddedManual);
             footerNoticeKind_ = 2;
             computeLayout();
             positionNativeEdits();
             if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
             return true;
-        });
+        },
+        nullptr,
+        uiLang_);
 }
 
 void SettingsWindow::openConfirmDeleteDialog(const InstalledModel& model) {
@@ -399,6 +444,76 @@ void SettingsWindow::openConfirmDeleteDialog(const InstalledModel& model) {
             if (deleteBusy_) { outErr = "Another model deletion is already in progress"; return false; }
             startAsyncModelDelete(model, deleteFilesOnDisk);
             return true;
+        },
+        nullptr,
+        uiLang_);
+}
+
+void SettingsWindow::rebindDictDownloaderObserver() {
+    if (!dictDownloader_ || !mailbox_) return;
+    auto mb = mailbox_;
+    dictDownloader_->setProgressObserver([mb](const DictDownloadSnapshot& snap) {
+        if (!mb || mb->cancelled.load(std::memory_order_acquire)) return;
+        AsyncMsg m;
+        m.type = AsyncMsg::Type::DictDownloadUpdate;
+        m.ok = snap.ok;
+        m.dictDlSnap = snap;
+        {
+            std::lock_guard<std::mutex> lock(mb->mu);
+            if (!mb->items.empty() && mb->items.back().type == AsyncMsg::Type::DictDownloadUpdate &&
+                mb->items.back().dictDlSnap.active && snap.active) {
+                mb->items.back() = std::move(m);
+            } else {
+                mb->items.push_back(std::move(m));
+            }
+        }
+        HWND h = mb->hwnd.load(std::memory_order_acquire);
+        if (h) PostMessageW(h, WM_APP_SETTINGS_ASYNC, 0, 0);
+    });
+}
+
+void SettingsWindow::openDictCatalogDialog() {
+    closeDropdown();
+    if (!hwnd_ || !dictDownloader_) return;
+    if (dictDlg_ && dictDlg_->isOpen()) { SetForegroundWindow(dictDlg_->hwnd()); return; }
+
+    std::string initSrc = sourceLanguages_.empty() ? "en" : normalizeSourceLanguageCode(sourceLanguages_[0]);
+    std::string initTgt;
+    const auto& langs = targetLangPresets();
+    if (targetLangIdx_ >= 0 && targetLangIdx_ < static_cast<int>(langs.size())) {
+        initTgt = targetLanguageNameToShortCode(langs[targetLangIdx_].value);
+    }
+
+    dictDlg_ = std::make_unique<DictCatalogDialog>();
+    dictDlg_->show(
+        hInst_, hwnd_, dark_, uiLang_, dictDownloader_, dictList_, initSrc, initTgt,
+        [this](const std::string& storedPath) {
+            if (storedPath.empty()) return;
+            std::string norm = storedPath;
+            std::replace(norm.begin(), norm.end(), '\\', '/');
+            bool exists = false;
+            for (const auto& d : dictList_) {
+                std::string dn = d;
+                std::replace(dn.begin(), dn.end(), '\\', '/');
+                if (toLowerAscii(dn) == toLowerAscii(norm)) { exists = true; break; }
+            }
+            if (!exists) {
+                dictList_.push_back(norm);
+                refreshDictFileSizes();
+                if (selectedDictIdx_ < 0) selectedDictIdx_ = 0;
+            }
+            footerNotice_ = L"\x2713 " + utf8ToWide(norm);
+            footerNoticeKind_ = 2;
+            computeLayout();
+            positionNativeEdits();
+            if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+        },
+        [this]() {
+            rebindDictDownloaderObserver();
+            if (dictDownloader_) dictDlSnap_ = dictDownloader_->downloadState();
+            computeLayout();
+            positionNativeEdits();
+            if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
         });
 }
 
@@ -411,11 +526,17 @@ void SettingsWindow::handleClickTarget(const ClickTarget& ct) {
         case ACT_NAV_TAB:
             if (ct.index >= 0 && ct.index <= 3) selectTab(ct.index);
             return;
+        case ACT_SIDEBAR_STORAGE:
+            selectTab(1);
+            return;
         case ACT_OPEN_ADVANCED:
             openAdvancedDialog();
             return;
         case ACT_OPEN_ADD_MANUAL:
             openAddManualDialog();
+            return;
+        case ACT_OPEN_DICT_CATALOG:
+            openDictCatalogDialog();
             return;
         case ACT_OPEN_MODELS_FOLDER:
             if (modelMgr_) {
@@ -545,8 +666,14 @@ LRESULT SettingsWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         }
 
         case WM_MOUSEWHEEL: {
-            if (activeDropdown_ != DropdownKind::None) return 0;
             int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+            if (activeDropdown_ != DropdownKind::None) {
+                if (dropMaxScrollY_ > 0.5f) {
+                    dropScrollY_ = std::max(0.0f, std::min(dropMaxScrollY_, dropScrollY_ - delta * (36.0f / 120.0f)));
+                    InvalidateRect(hwnd_, nullptr, FALSE);
+                }
+                return 0;
+            }
             float next = std::max(0.0f, std::min(maxScrollY_, scrollY_ - delta * (48.0f / 120.0f)));
             if (std::fabs(next - scrollY_) > 0.25f) {
                 scrollY_ = next;
@@ -581,8 +708,8 @@ LRESULT SettingsWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             if (activeDropdown_ != DropdownKind::None) {
                 if (dropRect_.contains(x, y)) {
                     bool tallItem = (activeDropdown_ == DropdownKind::VisionModel || activeDropdown_ == DropdownKind::TranslateModel);
-                    float itemH = tallItem ? kDropItemH : 29.0f;
-                    int idx = static_cast<int>((y - (dropRect_.top + 5.0f)) / itemH);
+                    float itemH = tallItem ? kDropItemH : kDropItemCompactH;
+                    int idx = static_cast<int>((y + dropScrollY_ - (dropRect_.top + 5.0f)) / itemH);
                     if (idx >= 0 && idx < static_cast<int>(dropItems_.size())) nextDrop = idx;
                 }
             } else {
@@ -631,8 +758,8 @@ LRESULT SettingsWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             if (activeDropdown_ != DropdownKind::None) {
                 if (dropRect_.contains(x, y)) {
                     bool tallItem = (activeDropdown_ == DropdownKind::VisionModel || activeDropdown_ == DropdownKind::TranslateModel);
-                    float itemH = tallItem ? kDropItemH : 29.0f;
-                    handleDropdownPick(static_cast<int>((y - (dropRect_.top + 5.0f)) / itemH));
+                    float itemH = tallItem ? kDropItemH : kDropItemCompactH;
+                    handleDropdownPick(static_cast<int>((y + dropScrollY_ - (dropRect_.top + 5.0f)) / itemH));
                 } else {
                     closeDropdown();
                 }
@@ -682,6 +809,7 @@ LRESULT SettingsWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_DESTROY:
             closeAllChildDialogs();
             if (modelMgr_) modelMgr_->setProgressObserver(nullptr);
+            if (dictDownloader_) dictDownloader_->setProgressObserver(nullptr);
             if (mailbox_) {
                 mailbox_->cancelled.store(true, std::memory_order_release);
                 mailbox_->hwnd.store(nullptr, std::memory_order_release);

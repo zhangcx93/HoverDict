@@ -2,6 +2,7 @@
 #include "ai/http_client.h"
 #include "ai/local_runtime.h"
 #include "ai/model_manager.h"
+#include "common/i18n.h"
 #include "common/json_lite.h"
 #include "common/log.h"
 #include "common/utf8.h"
@@ -104,22 +105,116 @@ bool isLemmaOfToken(const std::string& candidateBase, const std::string& surface
     return false;
 }
 
-bool containsWholeWordAscii(const std::string& sentence, const std::string& word) {
-    if (sentence.empty() || word.empty()) return false;
-    std::string lowSent = toLowerAscii(sentence);
-    std::string lowWord = toLowerAscii(trimAscii(word));
-    if (lowWord.empty()) return false;
-    auto isWordCharAt = [&](size_t idx) -> bool {
-        return idx < lowSent.size() && isAsciiAlpha(lowSent[idx]);
-    };
+bool isNonCjkWordLetter(uint32_t cp) {
+    return isUnicodeLetterCp(cp) && !isCjkIdeographCp(cp) && !isKanaCp(cp) && !isHangulCp(cp);
+}
+
+bool isUnicodeWordCharBefore(const std::string& s, size_t bytePos) {
+    if (bytePos == 0 || bytePos > s.size()) return false;
+    size_t p = bytePos - 1;
+    while (p > 0 && (static_cast<unsigned char>(s[p]) & 0xC0) == 0x80) --p;
+    size_t tmp = p;
+    uint32_t cp = decodeUtf8Codepoint(s, tmp);
+    return isNonCjkWordLetter(cp);
+}
+
+bool isUnicodeWordCharAt(const std::string& s, size_t bytePos) {
+    if (bytePos >= s.size()) return false;
+    size_t tmp = bytePos;
+    uint32_t cp = decodeUtf8Codepoint(s, tmp);
+    return isNonCjkWordLetter(cp);
+}
+
+bool tokenHasCjkOrKana(const std::string& s) {
     size_t pos = 0;
-    while ((pos = lowSent.find(lowWord, pos)) != std::string::npos) {
-        bool leftOk = (pos == 0) || !isWordCharAt(pos - 1);
-        bool rightOk = (pos + lowWord.size() >= lowSent.size()) || !isWordCharAt(pos + lowWord.size());
-        if (leftOk && rightOk) return true;
-        pos += lowWord.size();
+    while (pos < s.size()) {
+        uint32_t cp = decodeUtf8Codepoint(s, pos);
+        if (isCjkIdeographCp(cp) || isKanaCp(cp)) return true;
     }
     return false;
+}
+
+size_t utf8CharCount(const std::string& s) {
+    size_t n = 0;
+    size_t pos = 0;
+    while (pos < s.size()) {
+        decodeUtf8Codepoint(s, pos);
+        ++n;
+    }
+    return n;
+}
+
+// Finds `needle` inside `haystack` using Unicode case-folding, returning the exact byte span in `haystack`.
+bool findWordSpanUnicode(const std::string& haystack,
+                         const std::string& needle,
+                         bool wholeWord,
+                         size_t& outStart,
+                         size_t& outLen) {
+    if (haystack.empty() || needle.empty()) return false;
+
+    const bool trMode = hasTurkishSpecificChars(haystack) || hasTurkishSpecificChars(needle);
+    std::string lowNeedle = toLowerUtf8(needle, trMode);
+    if (lowNeedle.empty()) return false;
+
+    // Build lowered haystack while mapping each lowered byte offset back to original haystack byte offset
+    std::string lowHay;
+    lowHay.reserve(haystack.size() + 8);
+    std::vector<size_t> origOffs;
+    origOffs.reserve(haystack.size() + 9);
+
+    size_t pos = 0;
+    while (pos < haystack.size()) {
+        size_t origStart = pos;
+        uint32_t cp = decodeUtf8Codepoint(haystack, pos);
+        if (cp == 'I' && pos + 1 < haystack.size() &&
+            static_cast<unsigned char>(haystack[pos]) == 0xCC &&
+            static_cast<unsigned char>(haystack[pos + 1]) == 0x87) {
+            pos += 2;
+            origOffs.push_back(origStart);
+            lowHay.push_back('i');
+            continue;
+        }
+        std::string enc;
+        encodeUtf8Codepoint(toLowerCodepoint(cp, trMode), enc);
+        for (size_t k = 0; k < enc.size(); ++k) {
+            origOffs.push_back(origStart);
+            lowHay.push_back(enc[k]);
+        }
+    }
+    origOffs.push_back(haystack.size());
+
+    const bool cjkSubstr = tokenHasCjkOrKana(lowNeedle);
+    size_t searchPos = 0;
+    while ((searchPos = lowHay.find(lowNeedle, searchPos)) != std::string::npos) {
+        size_t endPos = searchPos + lowNeedle.size();
+        size_t origS = origOffs[searchPos];
+        size_t origE = origOffs[endPos];
+        bool ok = true;
+        if (wholeWord && !cjkSubstr) {
+            bool leftOk = (origS == 0) || !isUnicodeWordCharBefore(haystack, origS);
+            bool rightOk = (origE >= haystack.size()) || !isUnicodeWordCharAt(haystack, origE);
+            ok = leftOk && rightOk;
+        }
+        if (ok && origE > origS) {
+            outStart = origS;
+            outLen = origE - origS;
+            return true;
+        }
+        searchPos += std::max<size_t>(1, lowNeedle.size());
+    }
+    return false;
+}
+
+bool containsWholeWordUnicode(const std::string& sentence, const std::string& word) {
+    size_t s = 0, l = 0;
+    return findWordSpanUnicode(sentence, word, true, s, l);
+}
+
+bool isSingleCjkChar(const std::string& s) {
+    size_t pos = 0;
+    if (s.empty()) return false;
+    uint32_t cp = decodeUtf8Codepoint(s, pos);
+    return pos == s.size() && isCjkIdeographCp(cp);
 }
 
 } // namespace
@@ -189,34 +284,27 @@ HighlightedText highlightWordInSentence(const std::string& sentence, const std::
     res.text = sentence;
     if (sentence.empty() || word.empty()) return res;
 
-    std::string lowSent = toLowerAscii(sentence);
-    std::string lowWord = toLowerAscii(trimAscii(word));
-    // Strip any stray outer punctuation/quotes so we only ever highlight the clean word itself
+    std::string cleanW = trimAscii(word);
     size_t ws = 0;
-    size_t we = lowWord.size();
-    trimHighlightSpanBounds(lowWord, ws, we);
-    lowWord = lowWord.substr(ws, we - ws);
-    if (lowWord.empty()) return res;
+    size_t we = cleanW.size();
+    trimHighlightSpanBounds(cleanW, ws, we);
+    cleanW = cleanW.substr(ws, we - ws);
+    if (cleanW.empty()) return res;
 
+    // Pass 1: Unicode-aware whole-word match (direct substring for CJK/Kana, whole-word for Latin/Turkish/Arabic/Cyrillic)
+    size_t matchS = 0, matchL = 0;
+    if (findWordSpanUnicode(sentence, cleanW, true, matchS, matchL)) {
+        res.highlights.push_back({ matchS, matchL });
+        return res;
+    }
+
+    // Pass 2: English inflection / lemma-aware whole-word match
+    std::string lowSent = toLowerAscii(sentence);
+    std::string lowWord = toLowerAscii(cleanW);
     auto isWordCharAt = [&](size_t idx) -> bool {
         return idx < lowSent.size() && isAsciiAlpha(lowSent[idx]);
     };
 
-    // First try exact whole-word match
-    size_t pos = 0;
-    while ((pos = lowSent.find(lowWord, pos)) != std::string::npos) {
-        bool leftOk = (pos == 0) || !isWordCharAt(pos - 1);
-        bool rightOk = (pos + lowWord.size() >= lowSent.size()) || !isWordCharAt(pos + lowWord.size());
-        if (leftOk && rightOk) {
-            res.highlights.push_back({ pos, lowWord.size() });
-            break;
-        }
-        pos += lowWord.size();
-    }
-
-    // Pass 2: inflection / lemma-aware whole-word match
-    // (e.g. "facilitate" matches "facilitating", "study" matches "studied", "go" matches "went",
-    //  "representation" matches "representations").
     if (res.highlights.empty()) {
         size_t i = 0;
         while (i < lowSent.size()) {
@@ -240,13 +328,21 @@ HighlightedText highlightWordInSentence(const std::string& sentence, const std::
         }
     }
 
-    // Pass 3: prefix fallback (e.g. stem "represent" in "representations" when model over-stemmed)
-    if (res.highlights.empty() && lowWord.size() >= 3) {
-        size_t p = lowSent.find(lowWord);
-        if (p != std::string::npos && (p == 0 || !isWordCharAt(p - 1))) {
-            size_t end = p + lowWord.size();
-            while (end < lowSent.size() && isWordCharAt(end)) ++end;
-            res.highlights.push_back({ p, end - p });
+    // Pass 3: Unicode prefix fallback (handles Turkish agglutinative suffixes like "güneş" in "güneşli"
+    // or English over-stemmed "represent" in "representations")
+    if (res.highlights.empty() && utf8CharCount(cleanW) >= 3) {
+        size_t pS = 0, pL = 0;
+        if (findWordSpanUnicode(sentence, cleanW, false, pS, pL) &&
+            (pS == 0 || !isUnicodeWordCharBefore(sentence, pS))) {
+            size_t end = pS + pL;
+            if (!tokenHasCjkOrKana(cleanW)) {
+                while (end < sentence.size() && isUnicodeWordCharAt(sentence, end)) {
+                    size_t tmp = end;
+                    decodeUtf8Codepoint(sentence, tmp);
+                    end = tmp;
+                }
+            }
+            res.highlights.push_back({ pS, end - pS });
         }
     }
     return res;
@@ -324,29 +420,29 @@ bool shouldReplaceOcrWordWithAiWord(const std::string& ocrWord,
     std::string cleanOcr = trimAscii(ocrWord);
     if (cleanOcr.empty()) return true;
 
-    std::string lowAi = toLowerAscii(cleanAi);
-    std::string lowOcr = toLowerAscii(cleanOcr);
+    // Provisional single CJK character -> always let VLM expand to the full Chinese compound word!
+    if (isSingleCjkChar(cleanOcr) && cleanAi != cleanOcr && cleanAi.find(cleanOcr) != std::string::npos) {
+        return true;
+    }
+
+    const bool trMode = hasTurkishSpecificChars(cleanAi) || hasTurkishSpecificChars(cleanOcr);
+    std::string lowAi = toLowerUtf8(cleanAi, trMode);
+    std::string lowOcr = toLowerUtf8(cleanOcr, trMode);
 
     if (lowAi == lowOcr) {
-        // Same word case-insensitively: update display casing when local dict didn't recognize OCR's form.
         return !initialDict.found && cleanAi != cleanOcr;
     }
 
     if (initialDict.found) {
-        // If OCR matched a valid inflected form (e.g. "running" -> lemma "run", "representations" ->
-        // "representation") and the model returned its base lemma, preserve the hovered inflected form.
-        if (!initialDict.lemma.empty() && toLowerAscii(initialDict.lemma) == lowAi) {
+        if (!initialDict.lemma.empty() && toLowerUtf8(initialDict.lemma, trMode) == lowAi) {
             return false;
         }
         if (isLemmaOfToken(lowAi, cleanOcr)) {
             return false;
         }
-        // If OCR already matched a real word that appears verbatim in the model's own extracted sentence,
-        // while the model's `word` does NOT appear as a whole word in that sentence (e.g. over-stemming
-        // "representations" -> "represent"), keep the verified OCR word.
         if (!aiSentence.empty() &&
-            containsWholeWordAscii(aiSentence, cleanOcr) &&
-            !containsWholeWordAscii(aiSentence, cleanAi)) {
+            containsWholeWordUnicode(aiSentence, cleanOcr) &&
+            !containsWholeWordUnicode(aiSentence, cleanAi)) {
             return false;
         }
     }
@@ -553,9 +649,8 @@ bool parseAiExplainJson(const std::string& rawLlm,
             // If the model highlighted the true word in `sentence` while echoing a wrong OCR hint in `word`,
             // recover the highlighted word when `out.word` doesn't even appear in `sentence`.
             if (out.sentence.highlights.size() == 1 && !out.word.empty()) {
-                std::string lowSent = toLowerAscii(out.sentence.text);
-                std::string lowW = toLowerAscii(out.word);
-                if (lowSent.find(lowW) == std::string::npos) {
+                size_t dummyS = 0, dummyL = 0;
+                if (!findWordSpanUnicode(out.sentence.text, out.word, false, dummyS, dummyL)) {
                     const auto& sp = out.sentence.highlights[0];
                     if (sp.start + sp.length <= out.sentence.text.size()) {
                         std::string hlWord = sanitizeAiWord(out.sentence.text.substr(sp.start, sp.length));
@@ -575,17 +670,17 @@ bool parseAiExplainJson(const std::string& rawLlm,
         // "representations") or over-stemmed ("represent" for "representations"), so downstream
         // dictionary lookup and lemmatization UI behave identically to direct OCR word picking.
         const bool isSyntheticMainWord = (!ocrHit.word.empty() && ocrHit.sentence == ocrHit.word &&
-                                          toLowerAscii(out.word) == toLowerAscii(ocrHit.word));
+                                          toLowerUtf8(out.word) == toLowerUtf8(ocrHit.word));
         if (!isSyntheticMainWord && !out.word.empty() && out.sentence.highlights.size() == 1 &&
-            !containsWholeWordAscii(out.sentence.text, out.word)) {
+            !containsWholeWordUnicode(out.sentence.text, out.word)) {
             const auto& sp = out.sentence.highlights[0];
             if (sp.start + sp.length <= out.sentence.text.size()) {
                 std::string hlWord = sanitizeAiWord(out.sentence.text.substr(sp.start, sp.length));
-                if (!hlWord.empty() && toLowerAscii(hlWord) != toLowerAscii(out.word)) {
-                    std::string lowW = toLowerAscii(out.word);
-                    std::string lowHl = toLowerAscii(hlWord);
+                if (!hlWord.empty() && toLowerUtf8(hlWord) != toLowerUtf8(out.word)) {
+                    std::string lowW = toLowerUtf8(out.word);
+                    std::string lowHl = toLowerUtf8(hlWord);
                     bool isInflection = isLemmaOfToken(lowW, hlWord);
-                    bool isOverStemmedPrefix = (lowW.size() >= 4 && lowHl.size() > lowW.size() &&
+                    bool isOverStemmedPrefix = (utf8CharCount(lowW) >= 4 && lowHl.size() > lowW.size() &&
                                                 lowHl.compare(0, lowW.size(), lowW) == 0);
                     if (isInflection || isOverStemmedPrefix) {
                         out.word = hlWord;
@@ -598,32 +693,35 @@ bool parseAiExplainJson(const std::string& rawLlm,
         out.translation = parseHighlightMarkers(trans);
         // Fallback 1: use dedicated `highlight_in_translation` field when model omits [[...]] inline markers
         if (out.translation.highlights.empty() && !hlTrans.empty()) {
-            // Strip accidental brackets/quotes/whitespace
             auto cleanHl = parseHighlightMarkers(hlTrans).text;
             size_t hs = 0, he = cleanHl.size();
             trimHighlightSpanBounds(cleanHl, hs, he);
             cleanHl = cleanHl.substr(hs, he - hs);
             if (!cleanHl.empty()) {
-                size_t p = out.translation.text.find(cleanHl);
-                if (p != std::string::npos) {
-                    out.translation.highlights.push_back({ p, cleanHl.size() });
+                size_t pS = 0, pL = 0;
+                if (findWordSpanUnicode(out.translation.text, cleanHl, false, pS, pL)) {
+                    out.translation.highlights.push_back({ pS, pL });
                 }
             }
         }
-        // Fallback 2: check if a core Chinese gloss phrase from context_meaning appears verbatim in translation
+        // Fallback 2: check if a core gloss phrase from context_meaning appears in translation (works for CJK & non-CJK!)
         if (out.translation.highlights.empty() && !ctx.empty()) {
             std::string cur;
-            auto tryToken = [&](const std::string& tok) {
-                if (!out.translation.highlights.empty() || tok.size() < 6) return; // >=2 CJK chars (6 UTF-8 bytes)
-                size_t p = out.translation.text.find(tok);
-                if (p != std::string::npos) {
-                    out.translation.highlights.push_back({ p, tok.size() });
+            auto tryToken = [&](const std::string& rawTok) {
+                if (!out.translation.highlights.empty()) return;
+                std::string tok = trimAscii(rawTok);
+                if (tok.empty()) return;
+                bool isCjk = tokenHasCjkOrKana(tok);
+                if (isCjk ? (tok.size() < 6) : (utf8CharCount(tok) < 3)) return;
+                size_t pS = 0, pL = 0;
+                if (findWordSpanUnicode(out.translation.text, tok, !isCjk, pS, pL)) {
+                    out.translation.highlights.push_back({ pS, pL });
                 }
             };
             for (size_t i = 0; i < ctx.size(); ++i) {
                 unsigned char c = static_cast<unsigned char>(ctx[i]);
-                if (c == ';' || c == ',' || c == '(' || c == ' ' ||
-                    (c == 0xEF && i + 2 < ctx.size())) { // Chinese punctuation (U+FF00..FFEF)
+                if (c == ';' || c == ',' || c == '(' || c == ')' ||
+                    (c == 0xEF && i + 2 < ctx.size())) {
                     tryToken(cur);
                     cur.clear();
                     if (c == 0xEF) i += 2;
@@ -639,6 +737,137 @@ bool parseAiExplainJson(const std::string& rawLlm,
     return true;
 }
 
+namespace {
+
+size_t countUtf8Codepoints(const std::string& s) {
+    size_t pos = 0, count = 0;
+    while (pos < s.size()) {
+        decodeUtf8Codepoint(s, pos);
+        ++count;
+    }
+    return count;
+}
+
+std::string buildPromptExampleJson(const std::string& targetLang) {
+    std::string low = toLowerAscii(targetLang);
+    if (low.find("traditional") != std::string::npos || low == "zh-hant" || low == "zh-tw") {
+        return "{\"word\":\"resilient\",\"sentence\":\"She remained resilient despite the setback.\","
+               "\"translation\":\"儘管遭遇挫折，她依然保持[[堅韌]]。\","
+               "\"highlight_in_translation\":\"堅韌\","
+               "\"context_meaning\":\"有韌性的；不屈不撓的（此處指面對挫折依然堅強）\"}";
+    }
+    if (low.find("chinese") != std::string::npos || low == "zh" || low == "zh-hans" || low == "zh-cn") {
+        return "{\"word\":\"resilient\",\"sentence\":\"She remained resilient despite the setback.\","
+               "\"translation\":\"尽管遭遇挫折，她依然保持[[坚韧]]。\","
+               "\"highlight_in_translation\":\"坚韧\","
+               "\"context_meaning\":\"有韧性的；不屈不挠的（此处指面对挫折依然坚强）\"}";
+    }
+    if (low.find("turkish") != std::string::npos || low == "tr") {
+        return "{\"word\":\"resilient\",\"sentence\":\"She remained resilient despite the setback.\","
+               "\"translation\":\"Aksiliğe rağmen [[dirençli]] kaldı.\","
+               "\"highlight_in_translation\":\"dirençli\","
+               "\"context_meaning\":\"dirençli; zorluklara karşı dayanıklı\"}";
+    }
+    if (low.find("english") != std::string::npos || low == "en") {
+        return "{\"word\":\"dayanıklı\",\"sentence\":\"Zorluklara rağmen oldukça dayanıklı kaldı.\","
+               "\"translation\":\"Despite the difficulties, she remained quite [[resilient]].\","
+               "\"highlight_in_translation\":\"resilient\","
+               "\"context_meaning\":\"resilient; able to withstand or recover quickly from difficulties\"}";
+    }
+    return "{\"word\":\"<exact source word>\",\"sentence\":\"<complete source sentence>\","
+           "\"translation\":\"<natural translation in " + targetLang + " with [[translated target phrase]]>\","
+           "\"highlight_in_translation\":\"<verbatim translated target phrase without brackets>\","
+           "\"context_meaning\":\"<concise 1-line contextual meaning in " + targetLang + ">\"}";
+}
+
+std::string buildSourceHintLine(const AppConfig& cfg) {
+    std::string preferred = formatSourceLanguagesForPrompt(cfg.sourceLanguages);
+    return "User commonly reads " + preferred +
+           " (soft hint only — the text at the red ring may be in ANY language such as English, Chinese, Turkish, Arabic, Japanese, etc., or mixed languages, or surrounded by code/math formulas).";
+}
+
+bool inputLooksLikeSentence(const std::string& trimmed) {
+    if (trimmed.empty()) return false;
+    for (unsigned char c : trimmed) {
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') return true;
+        if (c == '.' || c == '?' || c == '!' || c == ',' || c == ';' || c == ':') return true;
+    }
+    if (trimmed.find("\xE3\x80\x82") != std::string::npos || // 。
+        trimmed.find("\xEF\xBC\x8C") != std::string::npos || // ，
+        trimmed.find("\xEF\xBC\x9F") != std::string::npos || // ？
+        trimmed.find("\xEF\xBC\x81") != std::string::npos || // ！
+        trimmed.find("\xEF\xBC\x9B") != std::string::npos || // ；
+        trimmed.find("\xD8\x9F") != std::string::npos) {     // ؟
+        return true;
+    }
+    if (isCjkDominantUtf8(trimmed)) {
+        return countUtf8Codepoints(trimmed) > 4;
+    }
+    return false;
+}
+
+std::string pickAlternateTargetForSameLangInput(const AppConfig& cfg, const std::string& targetLang) {
+    std::string lowTarget = toLowerAscii(targetLang);
+    for (const auto& code : cfg.sourceLanguages) {
+        std::string name = sourceLanguageEnglishName(code);
+        std::string lowName = toLowerAscii(name);
+        if (lowTarget.find(lowName) == std::string::npos &&
+            !(lowName == "chinese" && isChineseTargetLanguage(targetLang))) {
+            return (lowName == "chinese") ? "Simplified Chinese" : name;
+        }
+    }
+    return (lowTarget.find("english") != std::string::npos) ? "Simplified Chinese" : "English";
+}
+
+bool inputProbablyMatchesTargetLang(const std::string& text, const std::string& targetLang) {
+    std::string low = toLowerAscii(targetLang);
+    if (isChineseTargetLanguage(targetLang)) {
+        return isCjkDominantUtf8(text);
+    }
+    if (low.find("turkish") != std::string::npos) {
+        return hasTurkishSpecificChars(text);
+    }
+    if (low.find("arabic") != std::string::npos) {
+        size_t pos = 0, ar = 0, total = 0;
+        while (pos < text.size()) {
+            uint32_t cp = decodeUtf8Codepoint(text, pos);
+            if (isUnicodeLetterCp(cp)) {
+                ++total;
+                if (isArabicCp(cp)) ++ar;
+            }
+        }
+        return total > 0 && ar * 2 >= total;
+    }
+    if (low.find("russian") != std::string::npos) {
+        size_t pos = 0, cyr = 0, total = 0;
+        while (pos < text.size()) {
+            uint32_t cp = decodeUtf8Codepoint(text, pos);
+            if (isUnicodeLetterCp(cp)) {
+                ++total;
+                if (isCyrillicCp(cp)) ++cyr;
+            }
+        }
+        return total > 0 && cyr * 2 >= total;
+    }
+    if (low.find("japanese") != std::string::npos) {
+        size_t pos = 0;
+        while (pos < text.size()) {
+            if (isKanaCp(decodeUtf8Codepoint(text, pos))) return true;
+        }
+        return false;
+    }
+    if (low.find("korean") != std::string::npos) {
+        size_t pos = 0;
+        while (pos < text.size()) {
+            if (isHangulCp(decodeUtf8Codepoint(text, pos))) return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+} // namespace
+
 AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
                                               const OcrHit& ocrHit,
                                               const std::vector<uint8_t>& markedRoiJpeg,
@@ -653,6 +882,8 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
     }
 
     const std::string targetLang = cfg.targetLanguage.empty() ? "Simplified Chinese" : cfg.targetLanguage;
+    const std::string exampleJson = buildPromptExampleJson(targetLang);
+    const std::string sourceHintLine = buildSourceHintLine(cfg);
 
     // Resolve exclusively from the active provider
     bool isCloud = (prov == AiProvider::CloudApi);
@@ -680,22 +911,24 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
 
     if (isSplit && !transEndpoint.empty() && !transModel.empty()) {
         // ---- TWO-STAGE LOCAL PIPELINE ----
-        // Stage 1: Vision model inspects cursor-marked ROI image to extract exact word, complete sentence,
-        // and concise contextual meaning grounded in the screenshot pixels.
+        // Stage 1: Vision model inspects cursor-marked ROI image to extract exact word/term in ANY language,
+        // its complete surrounding sentence/expression, and a concise contextual meaning grounded in pixels.
         OcrHit refined = ocrHit;
         std::string stage1ContextMeaning;
         if (imgPtr) {
             const std::string visionSys =
-                "You extract text from a cropped screenshot. A red hollow ring marks the exact mouse cursor position. "
-                "Identify the single English word under the red ring, the complete sentence it belongs to, and a concise 1-line contextual meaning of that word in " + targetLang + ". "
-                "If the word is split across a line break with a hyphen (e.g. 'repre-' + 'sentations'), join both halves into the complete word ('representations'). "
-                "Output the exact surface word as written in the sentence — never reduce a noun/adjective to a root verb (e.g. keep 'representations', not 'represent'). "
+                "You extract text from a cropped screenshot. A red hollow ring marks the exact mouse cursor position. " +
+                sourceHintLine + " "
+                "Identify the single word or compound term under the red ring in whatever language it is written (for Chinese/Japanese/Korean extract the natural 1-4 character word/term around the cursor; for Latin/Turkish/Arabic/Cyrillic extract the exact full surface word with all diacritics/accents; if surrounded by math equations or code, extract only the meaningful word/identifier under the cursor without operators/brackets), "
+                "the complete sentence or code/math line containing it, and a concise 1-line contextual meaning in " + targetLang + ". "
+                "If a word is split across a line break with a hyphen (e.g. 'repre-' + 'sentations'), join both halves into the complete word. "
+                "Always output the exact surface form as written — never strip diacritics or reduce a derived noun/adjective to a root verb. "
                 "Never mistake the red cursor ring itself for 'O' or '0'; if there is no readable word at the red ring, set \"word\" to \"\". "
                 "Output ONLY valid minified JSON: {\"word\":\"...\",\"sentence\":\"...\",\"context_meaning\":\"...\"}";
 
-            std::string visionUser = "Find the exact word inside/at the red cursor ring, the full sentence containing it, and a concise 1-line " + targetLang + " contextual meaning of the word.";
+            std::string visionUser = "Find the exact word/term at the red cursor ring (in any language), the full sentence containing it, and a concise 1-line " + targetLang + " contextual meaning.";
             if (!ocrHit.word.empty()) {
-                visionUser += "\nFast OCR hint (may be wrong — always trust the image pixels): word=\"" + ocrHit.word + "\"";
+                visionUser += "\nFast OCR hint (may be wrong, truncated, or missing diacritics — always trust the image pixels): word=\"" + ocrHit.word + "\"";
                 if (!ocrHit.sentence.empty() && !looksLikeGarbledOcrText(ocrHit.sentence)) {
                     visionUser += ", sentence=\"" + ocrHit.sentence + "\"";
                 }
@@ -703,7 +936,7 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
 
             std::string vOut, vErr;
             if (callChatCompletion(primaryEndpoint, primaryModel, primaryKey,
-                                   visionSys, visionUser, imgPtr, 260,
+                                   visionSys, visionUser, imgPtr, 280,
                                    cfg.ai.timeoutMs, cancelFlag, vOut, vErr)) {
                 std::string vj = extractJsonFromLlmOutput(vOut);
                 JsonValue vo;
@@ -737,8 +970,9 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
             std::string markedSrc = wrapWordWithBrackets(srcSentence, refined.word);
             std::string mtUser =
                 "Please accurately translate the following text into " + targetLang + ".\n"
+                "The text may be in any language, mixed languages, or contain inline math formulas or code identifiers (keep math symbols/code syntax intact while translating prose naturally). "
                 "You must retain the exact same [[...]] delimiters around the corresponding translated word or phrase in the translation. "
-                "Translate naturally and completely with zero untranslated common words (preserve only proper nouns or acronyms). "
+                "Translate naturally and completely with zero untranslated common words (preserve only proper nouns, code symbols, or acronyms). "
                 "Output ONLY the translated result without any additional explanation:\n\n" +
                 markedSrc;
 
@@ -747,7 +981,6 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
                                    "", mtUser, nullptr, 512,
                                    cfg.ai.timeoutMs, cancelFlag, tOut, tErr, false)) {
                 std::string cleanTrans = stripThinkBlocks(tOut);
-                // Strip accidental outer quotes if model wrapped output in quotes
                 if (cleanTrans.size() >= 2 && cleanTrans.front() == '"' && cleanTrans.back() == '"') {
                     cleanTrans = trimAscii(cleanTrans.substr(1, cleanTrans.size() - 2));
                 }
@@ -761,14 +994,25 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
                     // Fallback highlight matching if dedicated MT dropped [[...]] markers
                     if (res.translation.highlights.empty() && !stage1ContextMeaning.empty()) {
                         std::string cur;
-                        auto tryTok = [&](const std::string& tok) {
-                            if (!res.translation.highlights.empty() || tok.size() < 6) return;
-                            size_t p = res.translation.text.find(tok);
-                            if (p != std::string::npos) res.translation.highlights.push_back({ p, tok.size() });
+                        auto tryTok = [&](const std::string& rawTok) {
+                            if (!res.translation.highlights.empty()) return;
+                            std::string tok = trimAscii(rawTok);
+                            size_t cps = countUtf8Codepoints(tok);
+                            bool cjk = isCjkDominantUtf8(tok);
+                            if ((cjk && cps < 2) || (!cjk && cps < 3)) return;
+                            size_t sp = 0, sl = 0;
+                            if (cjk) {
+                                size_t p = res.translation.text.find(tok);
+                                if (p != std::string::npos) {
+                                    res.translation.highlights.push_back({ p, tok.size() });
+                                }
+                            } else if (findWordSpanUnicode(res.translation.text, tok, true, sp, sl)) {
+                                res.translation.highlights.push_back({ sp, sl });
+                            }
                         };
                         for (size_t i = 0; i < stage1ContextMeaning.size(); ++i) {
                             unsigned char c = static_cast<unsigned char>(stage1ContextMeaning[i]);
-                            if (c == ';' || c == ',' || c == '(' || c == ' ' ||
+                            if (c == ';' || c == ',' || c == '(' || c == '/' ||
                                 (c == 0xEF && i + 2 < stage1ContextMeaning.size())) {
                                 tryTok(cur);
                                 cur.clear();
@@ -789,11 +1033,12 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
         } else {
             // Stage 2B: Generalist LLM translator (e.g. Qwen3 14B, Qwen3.5 9B, Ollama)
             const std::string transSys =
-                "You are a concise, ultra-accurate bilingual dictionary & translator. "
-                "Translate the ENTIRE English sentence into natural, idiomatic " + targetLang + " with ZERO untranslated common words (preserve only proper nouns, names, or technical acronyms). "
+                "You are a concise, ultra-accurate multilingual dictionary & translator. "
+                "The source text may be in any language, mixed languages, or contain inline math equations or code identifiers. "
+                "Translate the ENTIRE sentence into natural, idiomatic " + targetLang + " with ZERO untranslated common words (preserve only proper nouns, math expressions, code identifiers, or technical acronyms; if the sentence is already in " + targetLang + ", keep or lightly clarify it in " + targetLang + "). "
                 "Inside `translation`, wrap the exact translated phrase for the target word in [[...]], AND also copy that exact translated substring into `highlight_in_translation`. "
-                "Also give a concise 1-line contextual meaning of the target word in this sentence. "
-                "Example output: {\"word\":\"resilient\",\"sentence\":\"She remained resilient despite the setback.\",\"translation\":\"尽管遭遇挫折，她依然保持[[坚韧]]。\",\"highlight_in_translation\":\"坚韧\",\"context_meaning\":\"有韧性的；能迅速恢复的（此处指面对挫折不屈不挠）\"}\n"
+                "Also give a concise 1-line contextual meaning of the target word in " + targetLang + " for this sentence.\n"
+                "Example output: " + exampleJson + "\n"
                 "Output ONLY valid minified JSON with keys: word, sentence, translation, highlight_in_translation, context_meaning.";
 
             std::string transUser = "Target word: " + refined.word + "\nSentence: " + srcSentence;
@@ -822,32 +1067,32 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
 
         if (imgPtr) {
             sysPrompt =
-                "You are a fast, precise visual hover dictionary. "
-                "A small red hollow ring with outer cross ticks on the screenshot marks the user's cursor. "
+                "You are a fast, precise multilingual visual hover dictionary. "
+                "A small red hollow ring with outer cross ticks on the screenshot marks the user's cursor. " +
+                sourceHintLine + "\n"
                 "Tasks:\n"
-                "1) Identify the exact English word at the red ring (verify against pixels; fix any OCR typo; if split across a line break with a hyphen like 'repre-' + 'sentations', join both halves into 'representations'; always output the exact surface word in the sentence and NEVER shorten a derived noun/adjective to a root verb such as 'represent' for 'representations'; never mistake the red ring itself for 'O' or '0'; if no readable word is at the red ring, set \"word\" to \"\").\n"
-                "2) Extract the COMPLETE sentence containing that word directly from the screenshot pixels.\n"
-                "3) Translate the ENTIRE sentence into natural, idiomatic " + targetLang + " with ZERO untranslated common words (preserve only proper nouns, names, or technical acronyms; if the sentence is already mixed with " + targetLang + ", keep the natural " + targetLang + " text intact), wrapping the exact translated phrase corresponding to the target word inside [[...]].\n"
+                "1) Identify the exact word or compound term at the red ring in whatever language it is written (verify against pixels; preserve all diacritics/accents such as Turkish ç/ğ/ı/İ/ö/ş/ü; for Chinese/Japanese/Korean extract the natural 1-4 character word/term around the cursor; if surrounded by math equations or code, extract only the meaningful word/identifier at the red ring without surrounding operators/brackets; if split across a line break with a hyphen, join both halves; keep the exact surface word without reducing derived forms; never mistake the red ring itself for 'O' or '0'; if no readable word is at the red ring, set \"word\" to \"\").\n"
+                "2) Extract the COMPLETE sentence (or math/code statement) containing that word directly from the screenshot pixels.\n"
+                "3) Translate the ENTIRE sentence into natural, idiomatic " + targetLang + " with ZERO untranslated common words (preserve only proper nouns, math formulas, code identifiers, or technical acronyms; handle mixed-language sentences seamlessly; if the sentence is already entirely in " + targetLang + ", keep or clarify it naturally in " + targetLang + "), wrapping the exact translated phrase corresponding to the target word inside [[...]].\n"
                 "4) Copy that exact translated phrase (verbatim substring from translation, without brackets) into `highlight_in_translation`.\n"
                 "5) Give a concise 1-line contextual explanation of the word in " + targetLang + " for this sentence.\n"
-                "Example output:\n"
-                "{\"word\":\"resilient\",\"sentence\":\"She remained resilient despite the setback.\",\"translation\":\"尽管遭遇挫折，她依然保持[[坚韧]]。\",\"highlight_in_translation\":\"坚韧\",\"context_meaning\":\"有韧性的；不屈不挠的（此处指面对挫折依然坚强）\"}\n"
+                "Example output:\n" + exampleJson + "\n"
                 "Output ONLY valid minified JSON with keys: word, sentence, translation, highlight_in_translation, context_meaning.";
 
-            userPrompt = "Look at the red ring in the screenshot. Extract the hovered word, its full sentence, contextual meaning, full natural " + targetLang + " sentence translation with [[...]] around the translated target word, and `highlight_in_translation`.";
+            userPrompt = "Look at the red ring in the screenshot. Identify the hovered word (in any language), extract its complete sentence, and provide the contextual meaning and full natural " + targetLang + " translation with [[...]] around the translated target word and `highlight_in_translation`.";
             if (!ocrHit.word.empty()) {
-                userPrompt += "\nFast OCR hint (may be wrong — always trust the image pixels at the red ring): word=\"" + ocrHit.word + "\"";
+                userPrompt += "\nFast OCR hint (may be wrong, truncated, or missing diacritics — always trust the image pixels at the red ring): word=\"" + ocrHit.word + "\"";
                 if (!ocrHit.sentence.empty() && !looksLikeGarbledOcrText(ocrHit.sentence)) {
                     userPrompt += ", draft_sentence=\"" + ocrHit.sentence + "\"";
                 }
             }
         } else {
             sysPrompt =
-                "You are a fast, precise bilingual hover dictionary. "
-                "Translate the ENTIRE English sentence into natural, idiomatic " + targetLang + " with ZERO untranslated common words (preserve only proper nouns, names, or technical acronyms), wrapping the exact translated phrase corresponding to the target word inside [[...]], AND copy that exact translated substring into `highlight_in_translation`. "
+                "You are a fast, precise multilingual hover dictionary. "
+                "The input may be in any language, mixed languages, or contain inline math formulas or code identifiers. "
+                "Translate the ENTIRE sentence into natural, idiomatic " + targetLang + " with ZERO untranslated common words (preserve only proper nouns, math formulas, code identifiers, or technical acronyms; if the sentence is already in " + targetLang + ", keep or lightly clarify it in " + targetLang + "), wrapping the exact translated phrase corresponding to the target word inside [[...]], AND copy that exact translated substring into `highlight_in_translation`. "
                 "Also give a concise 1-line contextual explanation of the target word in " + targetLang + " for this sentence.\n"
-                "Example output:\n"
-                "{\"word\":\"resilient\",\"sentence\":\"She remained resilient despite the setback.\",\"translation\":\"尽管遭遇挫折，她依然保持[[坚韧]]。\",\"highlight_in_translation\":\"坚韧\",\"context_meaning\":\"有韧性的；不屈不挠的（此处指面对挫折依然坚强）\"}\n"
+                "Example output:\n" + exampleJson + "\n"
                 "Output ONLY valid minified JSON with keys: word, sentence, translation, highlight_in_translation, context_meaning.";
 
             const bool safeSent = !ocrHit.sentence.empty() && !looksLikeGarbledOcrText(ocrHit.sentence);
@@ -897,6 +1142,10 @@ AiExplainResult AiClient::explainOrTranslateText(const AppConfig& cfg,
     }
 
     const std::string targetLang = cfg.targetLanguage.empty() ? "Simplified Chinese" : cfg.targetLanguage;
+    const std::string altLang = pickAlternateTargetForSameLangInput(cfg, targetLang);
+    const bool sameAsTarget = inputProbablyMatchesTargetLang(trimmed, targetLang);
+    const std::string effectiveDest = sameAsTarget ? altLang : targetLang;
+
     bool isCloud = (prov == AiProvider::CloudApi);
     bool isExternal = (prov == AiProvider::ExternalLocal);
     bool isSplit = cfg.ai.effectiveIsSplit();
@@ -919,7 +1168,7 @@ AiExplainResult AiClient::explainOrTranslateText(const AppConfig& cfg,
         return res;
     }
 
-    bool looksLikeSentence = (trimmed.find(' ') != std::string::npos) || containsCjkChars(trimmed);
+    bool looksLikeSentence = inputLooksLikeSentence(trimmed);
     bool useDedicatedMt = (!isCloud && isSplit &&
                            ((!isExternal && cfg.ai.translateIsDedicatedMt) || isDedicatedMtModelName(model)));
 
@@ -932,10 +1181,9 @@ AiExplainResult AiClient::explainOrTranslateText(const AppConfig& cfg,
     }
 
     if (looksLikeSentence && useDedicatedMt) {
-        std::string destLang = containsCjkChars(trimmed) ? "English" : targetLang;
         std::string mtPrompt =
-            "Translate the following text into " + destLang +
-            ". Note that you should ONLY output the translated result without any additional explanation:\n\n" +
+            "Translate the following text into " + effectiveDest +
+            ". Preserve inline math symbols or code identifiers naturally. Note that you should ONLY output the translated result without any additional explanation:\n\n" +
             trimmed;
         std::string llmText, err;
         if (callChatCompletion(endpoint, model, apiKey, "", mtPrompt,
@@ -953,19 +1201,21 @@ AiExplainResult AiClient::explainOrTranslateText(const AppConfig& cfg,
         std::string userPrompt;
         if (looksLikeSentence) {
             sysPrompt =
-                "You are a fast, high-accuracy bilingual translator. "
-                "If the input is English, translate it into natural, idiomatic " + targetLang + " with ZERO untranslated common words. "
-                "If the input is Chinese, translate it naturally into idiomatic English. "
-                "Also give a concise 1-line note explaining any key idiom or nuance (or empty string if straightforward). "
+                "You are a fast, high-accuracy multilingual translator. "
+                "If the input is already in " + targetLang + ", translate it naturally into idiomatic " + altLang + ". "
+                "Otherwise translate it into natural, idiomatic " + targetLang + " with ZERO untranslated common words (preserve proper nouns, math expressions, code identifiers, and technical acronyms). "
+                "Also give a concise 1-line note in " + targetLang + " explaining any key idiom or nuance (or empty string if straightforward). "
                 "Output ONLY valid minified JSON: {\"translation\":\"...\",\"context_meaning\":\"...\"}";
             userPrompt = "Text: " + trimmed;
         } else {
+            const std::string exampleJson = buildPromptExampleJson(effectiveDest);
             sysPrompt =
-                "You are a concise, high-accuracy bilingual dictionary. "
-                "Give a crisp contextual explanation in " + targetLang + " and ONE natural English example sentence using the word, "
-                "plus a FULL natural " + targetLang + " translation of that example sentence (translate ALL words into " + targetLang + ", never leave the target English word untranslated!). "
+                "You are a concise, high-accuracy multilingual dictionary. "
+                "The word may be in any language (English, Chinese, Turkish, Arabic, Japanese, etc.). "
+                "Give a crisp contextual explanation in " + effectiveDest + " and ONE natural example sentence in the SAME language as the input word using that word, "
+                "plus a FULL natural " + effectiveDest + " translation of that example sentence (translate ALL common words into " + effectiveDest + "). "
                 "Wrap the translated counterpart of the target word inside [[...]] and copy it to `highlight_in_translation`.\n"
-                "Example output: {\"word\":\"resilient\",\"sentence\":\"She remained resilient despite the setback.\",\"translation\":\"尽管遭遇挫折，她依然保持[[坚韧]]。\",\"highlight_in_translation\":\"坚韧\",\"context_meaning\":\"有韧性的；不屈不挠的\"}\n"
+                "Example output: " + exampleJson + "\n"
                 "Output ONLY valid minified JSON with keys: word, sentence, translation, highlight_in_translation, context_meaning.";
             userPrompt = "Word: " + trimmed;
         }
@@ -984,7 +1234,6 @@ AiExplainResult AiClient::explainOrTranslateText(const AppConfig& cfg,
                 res.providerLabel = sourceTag + " · " + model;
                 if (res.providerLabel.size() > 28) res.providerLabel = isCloud ? "Cloud API" : sourceTag;
             } else {
-                // Graceful raw text fallback if model didn't wrap in JSON
                 res.ok = true;
                 res.sentence.text = trimmed;
                 res.translation.text = stripThinkBlocks(llmText);

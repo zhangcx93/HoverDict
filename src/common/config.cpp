@@ -1,4 +1,5 @@
 #include "common/config.h"
+#include "common/i18n.h"
 #include "common/json_lite.h"
 #include "common/utf8.h"
 
@@ -119,14 +120,33 @@ bool loadConfig(const std::wstring& path, AppConfig& cfg) {
     cfg.ttsMode = root.get("tts_mode").asStringOr(cfg.ttsMode);
     cfg.ttsAccent = root.get("tts_accent").asStringOr(cfg.ttsAccent);
     cfg.ttsVoiceHint = root.get("tts_voice_hint").asStringOr(cfg.ttsVoiceHint);
+    cfg.uiLanguage = root.get("ui_language").asStringOr(cfg.uiLanguage);
     cfg.targetLanguage = root.get("target_language").asStringOr(cfg.targetLanguage);
+    if (root.has("onboarding_completed")) {
+        cfg.onboardingCompleted = root.get("onboarding_completed").asBool(true);
+    } else {
+        // Existing legacy config.json without onboarding_completed -> don't interrupt existing users
+        cfg.onboardingCompleted = true;
+    }
+
+    if (root.has("source_languages") && root.get("source_languages").isArray()) {
+        std::vector<std::string> srcs;
+        for (const auto& item : root.get("source_languages").asArray()) {
+            if (!item.isString()) continue;
+            std::string norm = normalizeSourceLanguageCode(item.asString());
+            if (!norm.empty() && std::find(srcs.begin(), srcs.end(), norm) == srcs.end()) {
+                srcs.push_back(std::move(norm));
+            }
+        }
+        if (!srcs.empty()) cfg.sourceLanguages = std::move(srcs);
+    }
 
     if (root.has("dictionaries") && root.get("dictionaries").isArray()) {
         std::vector<std::string> dicts;
         for (const auto& d : root.get("dictionaries").asArray()) {
             if (d.isString() && !d.asString().empty()) dicts.push_back(d.asString());
         }
-        if (!dicts.empty()) cfg.dictionaries = std::move(dicts);
+        cfg.dictionaries = std::move(dicts);
     }
 
     if (root.has("ai") && root.get("ai").isObject()) {
@@ -262,7 +282,15 @@ bool saveConfig(const std::wstring& path, const AppConfig& cfg) {
     root["tts_mode"] = cfg.ttsMode;
     root["tts_accent"] = cfg.ttsAccent;
     root["tts_voice_hint"] = cfg.ttsVoiceHint;
+    root["ui_language"] = cfg.uiLanguage;
     root["target_language"] = cfg.targetLanguage;
+    root["onboarding_completed"] = cfg.onboardingCompleted;
+
+    JsonValue srcLangs = JsonValue::array();
+    for (const auto& sl : cfg.sourceLanguages) {
+        if (!sl.empty()) srcLangs.push_back(sl);
+    }
+    root["source_languages"] = std::move(srcLangs);
 
     JsonValue dicts = JsonValue::array();
     for (const auto& d : cfg.dictionaries) dicts.push_back(d);

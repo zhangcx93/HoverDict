@@ -2,10 +2,13 @@
 
 #include "ai/local_runtime.h"
 #include "ai/model_manager.h"
+#include "common/i18n.h"
 #include "common/types.h"
+#include "dict/dict_downloader.h"
 #include "ui/d2d_widgets.h"
 #include "ui/window_chrome.h"
 #include "ui/settings/advanced_settings_dialog.h"
+#include "ui/settings/dict_catalog_dialog.h"
 #include "ui/settings/model_dialogs.h"
 
 #include <windows.h>
@@ -26,6 +29,7 @@ public:
     using ApplyCallback = std::function<void(const AppConfig& newCfg)>;
     // Called right before deleting a model's files so HoverDictApp can stop llama-server file locks
     using BeforeDeleteCallback = std::function<void(const InstalledModel& model)>;
+    using OpenOnboardingCallback = std::function<void()>;
 
     SettingsWindow() = default;
     ~SettingsWindow();
@@ -35,17 +39,22 @@ public:
               const AppConfig& currentCfg,
               ModelManager* modelMgr,
               ApplyCallback onApply,
-              BeforeDeleteCallback onBeforeDelete = nullptr);
+              BeforeDeleteCallback onBeforeDelete = nullptr,
+              DictDownloader* dictDownloader = nullptr,
+              OpenOnboardingCallback onOpenOnboarding = nullptr);
     void close();
     void waitForBackgroundTasks();
     bool isOpen() const { return hwnd_ != nullptr; }
     HWND hwnd() const { return hwnd_; }
     HWND advancedDialogHwnd() const { return advDlg_ ? advDlg_->hwnd() : nullptr; }
+    HWND dictCatalogDialogHwnd() const { return dictDlg_ ? dictDlg_->hwnd() : nullptr; }
 
     // For QA automation / navigation
     void selectTab(int tabIndex);
+    void selectLibrarySubTabForQa(int subTab);
     void selectProviderForQa(int providerIndex);
     void openAdvancedModalForQa(bool open);
+    void openDictCatalogModalForQa(bool open);
 
 private:
     enum class Tab {
@@ -60,7 +69,8 @@ private:
         VisionModel = 1,
         TranslateModel = 2,
         Shortcut = 3,
-        TargetLang = 4
+        TargetLang = 4,
+        UiLang = 5
     };
 
     struct ClickTarget {
@@ -86,6 +96,7 @@ private:
             MarketSearch,
             MarketInspect,
             DownloadUpdate,
+            DictDownloadUpdate,
             DeleteDone
         } type = Type::TestConn;
 
@@ -102,6 +113,7 @@ private:
         std::vector<MarketSearchHit> searchHits;
         MarketRepoInspect inspect;
         DownloadStateSnapshot dlSnap;
+        DictDownloadSnapshot dictDlSnap;
     };
 
     struct AsyncMailbox {
@@ -127,6 +139,7 @@ private:
     LRESULT handleMessage(UINT msg, WPARAM wParam, LPARAM lParam);
     void updateThemeVisuals();
     void createEditControls();
+    void updateEditCueBanners();
     void destroyEditControls();
     void computeLayout();
     void positionNativeEdits();
@@ -140,6 +153,8 @@ private:
     void openAdvancedDialog();
     void openAddManualDialog();
     void openConfirmDeleteDialog(const InstalledModel& model);
+    void openDictCatalogDialog();
+    void rebindDictDownloaderObserver();
     void closeAllChildDialogs();
     void handleClickTarget(const ClickTarget& ct);
     void handleDropdownPick(int idx);
@@ -196,23 +211,29 @@ private:
     HICON appIcon_ = nullptr;
     HFONT editFont_ = nullptr;
     float editFontDpi_ = 0.0f;
+    UiLang editFontLang_ = UiLang::En;
     int editHeightPx_ = 20;
     HBRUSH editBgBrush_ = nullptr;
-    ui::CustomWindowChrome chrome_{ 38.0f };
+    ui::CustomWindowChrome chrome_{ 40.0f };
     bool trackingMouseLeave_ = false;
 
     ModelManager* modelMgr_ = nullptr;
     std::unique_ptr<ModelManager> ownedModelMgr_;
+    DictDownloader* dictDownloader_ = nullptr;
+    DictDownloadSnapshot dictDlSnap_;
     std::shared_ptr<AsyncMailbox> mailbox_;
 
     std::unique_ptr<AdvancedSettingsDialog> advDlg_;
     std::unique_ptr<AddManualModelDialog> manualDlg_;
     std::unique_ptr<ConfirmDeleteDialog> deleteDlg_;
+    std::unique_ptr<DictCatalogDialog> dictDlg_;
 
     AppConfig savedCfg_;
     AppConfig workingCfg_;
+    UiLang uiLang_ = UiLang::En;
     ApplyCallback onApply_;
     BeforeDeleteCallback onBeforeDelete_;
+    OpenOnboardingCallback onOpenOnboarding_;
 
     Tab activeTab_ = Tab::AiSetup;
     int librarySubTab_ = 0; // 0=Installed, 1=Official Catalog, 2=Hugging Face
@@ -220,9 +241,12 @@ private:
     std::vector<DropdownItem> dropItems_;
     RectF dropRect_{};
     int dropHoverIdx_ = -1;
+    float dropScrollY_ = 0.0f;
+    float dropMaxScrollY_ = 0.0f;
 
     std::vector<InstalledModel> installedModels_;
     uint64_t totalStorageBytes_ = 0;
+    uint64_t freeDiskBytes_ = 0;
     int catalogFilter_ = 0;
     DownloadStateSnapshot dlSnap_;
     HardwareAccelInventory hwInv_;
@@ -241,6 +265,8 @@ private:
 
     int shortcutIdx_ = 0;
     int themeIdx_ = 0;
+    int uiLangIdx_ = 0;
+    std::vector<std::string> sourceLanguages_;
     int targetLangIdx_ = 0;
     int ttsAccentIdx_ = 0;
     bool prefetchOn_ = true;
@@ -314,9 +340,23 @@ private:
     RectF rGeneralCard2_{};
     RectF rGeneralCard3_{};
     RectF rShortcutBtn_{};
+    RectF rUiLangBtn_{};
+    RectF rSourceLangsBox_{};
     RectF rTargetLangBtn_{};
+    RectF rSetupGuideBtn_{};
     RectF rDictCard_{};
     RectF rDictBox_{};
+    RectF rDictDownloadCard_{};
+
+    struct DictCatalogRowLayout {
+        int catalogIdx = 0;
+        RectF rowRect{};
+        RectF btnRect{};
+        RectF barRect{};
+        bool isInstalled = false;
+        bool isDownloading = false;
+    };
+    std::vector<DictCatalogRowLayout> dictCatalogRows_;
 
     struct CatalogCardLayout {
         int catalogIdx = 0;

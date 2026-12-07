@@ -1,6 +1,7 @@
 #define PSAPI_VERSION 2
 
 #include "common/config.h"
+#include "common/i18n.h"
 #include "common/log.h"
 #include "common/types.h"
 #include "common/utf8.h"
@@ -10,10 +11,12 @@
 #include "ai/model_manager.h"
 #include "audio/tts_engine.h"
 #include "capture/screen_capture.h"
+#include "dict/dict_downloader.h"
 #include "dict/dict_manager.h"
 #include "input/hotkey_monitor.h"
 #include "ocr/winrt_ocr.h"
 #include "ui/main_window.h"
+#include "ui/onboarding_window.h"
 #include "ui/popup_window.h"
 #include "ui/settings_window.h"
 #include "ui/tray_icon.h"
@@ -34,6 +37,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <memory>
@@ -130,6 +134,7 @@ struct OfflinePayload {
     OcrHit ocrHit;
     CapturedImage capInfo;
     bool aiPending = false;
+    bool isVisionFallbackPending = false;
 };
 
 struct AiPayload {
@@ -139,14 +144,31 @@ struct AiPayload {
     DictEntry correctedDict;
 };
 
-bool isUniformSolidImage(const CapturedImage& img) {
+bool isUniformNearCursor(const CapturedImage& img) {
     if (!img.valid()) return true;
-    const uint8_t b0 = img.bgra[0];
-    const uint8_t g0 = img.bgra[1];
-    const uint8_t r0 = img.bgra[2];
-    for (size_t i = 4; i + 3 < img.bgra.size(); i += 4) {
-        if (img.bgra[i] != b0 || img.bgra[i + 1] != g0 || img.bgra[i + 2] != r0) {
-            return false;
+    const float sc = std::max(1.0f, static_cast<float>(img.dpi) / 96.0f);
+    const int cx = img.cursorX - img.screenX;
+    const int cy = img.cursorY - img.screenY;
+    const int halfW = static_cast<int>(std::round(48.0f * sc));
+    const int halfH = static_cast<int>(std::round(28.0f * sc));
+    const int x0 = std::max(0, cx - halfW);
+    const int y0 = std::max(0, cy - halfH);
+    const int x1 = std::min(img.width - 1, cx + halfW);
+    const int y1 = std::min(img.height - 1, cy + halfH);
+    if (x0 > x1 || y0 > y1) return true;
+
+    const size_t idx0 = (static_cast<size_t>(y0) * img.width + x0) * 4;
+    const int b0 = img.bgra[idx0];
+    const int g0 = img.bgra[idx0 + 1];
+    const int r0 = img.bgra[idx0 + 2];
+    for (int y = y0; y <= y1; y += 2) {
+        for (int x = x0; x <= x1; x += 2) {
+            const size_t idx = (static_cast<size_t>(y) * img.width + x) * 4;
+            if (std::abs(static_cast<int>(img.bgra[idx]) - b0) > 6 ||
+                std::abs(static_cast<int>(img.bgra[idx + 1]) - g0) > 6 ||
+                std::abs(static_cast<int>(img.bgra[idx + 2]) - r0) > 6) {
+                return false;
+            }
         }
     }
     return true;
@@ -195,7 +217,7 @@ ResourceSnapshot captureProcessResources() {
 
 class HoverDictApp {
 public:
-    bool init(HINSTANCE hInst, bool showMainOnLaunch) {
+    bool init(HINSTANCE hInst, bool showMainOnLaunch, bool forceOnboarding = false) {
         auto tInit0 = std::chrono::steady_clock::now();
         hInst_ = hInst;
         configPath_ = getDefaultConfigPath();
@@ -205,6 +227,17 @@ public:
         logInfo("HoverDict starting...");
 
         if (!loadConfig(configPath_, cfg_)) {
+            applyFreshInstallLanguageDefaults(cfg_);
+            // Remove default ecdict placeholder if not bundled yet so new-user onboarding sees clean state
+            std::error_code ec;
+            std::vector<std::string> existingDicts;
+            for (const auto& d : cfg_.dictionaries) {
+                std::wstring absD = resolvePathW(d);
+                if (std::filesystem::is_regular_file(absD, ec)) {
+                    existingDicts.push_back(d);
+                }
+            }
+            cfg_.dictionaries = std::move(existingDicts);
             saveConfig(configPath_, cfg_);
         }
 
@@ -245,6 +278,7 @@ public:
         mcbs.onSpeak = [this](const std::string& t) { return tts_.speakAsync(t); };
         mcbs.onStopSpeak = [this]() { tts_.cancelPlayback(); };
         mcbs.onOpenSettings = [this]() { openSettings(); };
+        mcbs.onOpenOnboarding = [this]() { openOnboarding(); };
         mcbs.onToggleHoverEnabled = [this]() {
             cfg_.enabled = !cfg_.enabled;
             applyNewConfig(cfg_);
@@ -283,10 +317,13 @@ public:
         enqueueBgDictLoad(cfg_.dictionaries);
 
         if (showMainOnLaunch) {
-            // Show MainWindow and enter the message loop BEFORE launching llama-server so the
-            // window paints cleanly and DWM settles before Vulkan allocates VRAM!
+            // Show Onboarding wizard on fresh install (or --onboarding), otherwise show MainWindow!
             updatePendingAiStatusLabel();
-            mainWnd_.showAndFocus();
+            if (!cfg_.onboardingCompleted || forceOnboarding) {
+                openOnboarding();
+            } else {
+                mainWnd_.showAndFocus();
+            }
             PostMessageW(ctrlHwnd_.load(std::memory_order_acquire), WM_APP_DEFERRED_BOOT, 0, 0);
         } else {
             startManagedAiOrProbe();
@@ -424,6 +461,7 @@ public:
         // initializing Vulkan & loading VRAM, proving zero UI-thread or DWM compositor freezes!
         {
             std::atomic<bool> watchStop{ false };
+            std::atomic<bool> uiWatchDone{ false };
             std::atomic<double> maxUiPingMs{ 0.0 };
             std::atomic<double> maxDwmFrameMs{ 0.0 };
             HWND watchHwnd = ctrlHwnd_.load(std::memory_order_acquire);
@@ -439,6 +477,7 @@ public:
                     while (dt > cur && !maxUiPingMs.compare_exchange_weak(cur, dt)) {}
                     Sleep(8);
                 }
+                uiWatchDone.store(true, std::memory_order_release);
             });
 
             std::thread dwmWatch([&]() {
@@ -497,6 +536,10 @@ public:
             recordPhase("hide");
 
             watchStop.store(true, std::memory_order_release);
+            // Keep pumping messages briefly so an in-flight SendMessageTimeoutW returns in <1ms
+            for (int i = 0; i < 40 && !uiWatchDone.load(std::memory_order_acquire); ++i) {
+                pumpMessages(5);
+            }
             uiWatch.join();
             dwmWatch.join();
 
@@ -805,6 +848,321 @@ public:
             pumpMessages(50);
         }
 
+        // 2b) Live Multilingual (EN/ZH/TR), Math, Code, Mixed-Language, & Unselected Arabic Vision Fallback + Loading Popup!
+        {
+            const wchar_t* mlCls = L"HoverDict_QaMultilingualWnd";
+            WNDCLASSEXW mwc{};
+            mwc.cbSize = sizeof(mwc);
+            mwc.lpfnWndProc = [](HWND h, UINT m, WPARAM w, LPARAM l) -> LRESULT {
+                if (m == WM_PAINT) {
+                    PAINTSTRUCT ps{};
+                    HDC dc = BeginPaint(h, &ps);
+                    RECT rc{};
+                    GetClientRect(h, &rc);
+                    HBRUSH bg = CreateSolidBrush(RGB(24, 28, 38));
+                    FillRect(dc, &rc, bg);
+                    DeleteObject(bg);
+                    SetBkMode(dc, TRANSPARENT);
+                    SetTextColor(dc, RGB(236, 240, 248));
+                    HFONT f = CreateFontW(-28, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                          DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+                    HGDIOBJ old = SelectObject(dc, f);
+                    RECT tr{ 40, 44, rc.right - 40, rc.bottom - 36 };
+                    const wchar_t* txt = reinterpret_cast<const wchar_t*>(GetWindowLongPtrW(h, GWLP_USERDATA));
+                    if (txt) DrawTextW(dc, txt, -1, &tr, DT_LEFT | DT_TOP | DT_WORDBREAK);
+                    SelectObject(dc, old);
+                    DeleteObject(f);
+                    EndPaint(h, &ps);
+                    return 0;
+                }
+                return DefWindowProcW(h, m, w, l);
+            };
+            mwc.hInstance = hInst_;
+            mwc.lpszClassName = mlCls;
+            RegisterClassExW(&mwc);
+
+            HWND mlWnd = CreateWindowExW(WS_EX_TOPMOST, mlCls, L"HoverDict ML QA",
+                                         WS_POPUP | WS_VISIBLE,
+                                         160, 140, 1020, 200, nullptr, nullptr, hInst_, nullptr);
+
+            auto measureOffsetX = [&](const std::wstring& prefix, const std::wstring& target) -> std::pair<int, int> {
+                HDC dc = GetDC(mlWnd);
+                HFONT f = CreateFontW(-28, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                      DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+                HGDIOBJ old = SelectObject(dc, f);
+                TEXTMETRICW tm{};
+                GetTextMetricsW(dc, &tm);
+                SIZE pSz{}, tSz{};
+                if (!prefix.empty()) GetTextExtentPoint32W(dc, prefix.c_str(), static_cast<int>(prefix.size()), &pSz);
+                if (!target.empty()) GetTextExtentPoint32W(dc, target.c_str(), static_cast<int>(target.size()), &tSz);
+                SelectObject(dc, old);
+                DeleteObject(f);
+                ReleaseDC(mlWnd, dc);
+                return { 160 + 40 + pSz.cx + tSz.cx / 2, 140 + 44 + tm.tmHeight / 2 };
+            };
+
+            auto runMlScene = [&](const std::wstring& fullLine,
+                                  const std::wstring& prefix,
+                                  const std::wstring& target,
+                                  const std::vector<std::string>& srcLangs,
+                                  const std::string& targetLang,
+                                  CapturedImage& outImg,
+                                  OcrHit& outOcr,
+                                  AiExplainResult& outAi) {
+                SetWindowLongPtrW(mlWnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(fullLine.c_str()));
+                InvalidateRect(mlWnd, nullptr, TRUE);
+                UpdateWindow(mlWnd);
+                pumpMessages(120);
+                auto [tx, ty] = measureOffsetX(prefix, target);
+                outImg = CapturedImage{};
+                outOcr = OcrHit{};
+                outAi = AiExplainResult{};
+                if (!capture_.captureAroundCursor(tx, ty, outImg)) return;
+                OcrPickupOptions opts;
+                opts.sourceLanguages = srcLangs;
+                outOcr = ocr_.recognizeAtCursor(outImg, [this](const std::string& w) {
+                    return dictMgr_.lookup(w).found;
+                }, opts);
+                if (healthy) {
+                    std::vector<uint8_t> jpg;
+                    if (ScreenCapture::encodeRoiWithCursorMarkerJpeg(
+                            outImg, jpg, 960, 85,
+                            outOcr.paragraphRect.empty() ? nullptr : &outOcr.paragraphRect)) {
+                        AppConfig c = cfg_;
+                        c.sourceLanguages = srcLangs;
+                        c.targetLanguage = targetLang;
+                        outAi = AiClient::explainAndTranslate(c, outOcr, jpg, nullptr);
+                    }
+                }
+            };
+
+            // (a) Chinese -> English live OCR + Vision
+            {
+                CapturedImage img; OcrHit hit; AiExplainResult ai;
+                std::wstring zhLine = L"\x6DF1\x5EA6\x5B66\x4E60\x4E2D\x7684\x795E\x7ECF\x7F51\x7EDC\x5EFA\x6A21\x5927\x5E45\x63D0\x5347\x4E86\x7FFB\x8BD1\x8D28\x91CF\x3002";
+                std::wstring zhPre  = L"\x6DF1\x5EA6\x5B66\x4E60\x4E2D\x7684";
+                std::wstring zhTok  = L"\x795E\x7ECF\x7F51\x7EDC"; // 神经网络
+                runMlScene(zhLine, zhPre, zhTok, { "zh", "en" }, "English", img, hit, ai);
+                bool ok = hit.found && (!healthy || (ai.ok && !ai.translation.text.empty()));
+                check("Live ZH->EN OCR + Vision", ok,
+                      "ocr='" + hit.word + "' aiWord='" + ai.word + "' tr='" + ai.translation.text + "'");
+                if (healthy && ai.ok) {
+                    AppConfig c = cfg_; c.uiLanguage = "en"; c.targetLanguage = "English"; c.theme = "dark";
+                    DictEntry de; de.headword = ai.word.empty() ? hit.word : ai.word; de.queriedWord = de.headword;
+                    popup_.showOffline(31, de, hit, img, c, true);
+                    popup_.applyAiResult(31, ai, &de);
+                    popup_.finishAnimationsNow();
+                    popup_.saveCardSnapshotPng(outDir + L"\\qa_23_ml_zh_to_en.png", 0x181C26);
+                    popup_.hide();
+                }
+            }
+
+            // (b) English -> Turkish live OCR + Vision
+            {
+                CapturedImage img; OcrHit hit; AiExplainResult ai;
+                std::wstring enLine = L"High-speed networks have become ubiquitous across major cities.";
+                runMlScene(enLine, L"High-speed networks have become ", L"ubiquitous", { "en", "tr" }, "Turkish", img, hit, ai);
+                bool ok = hit.found && toLowerAscii(hit.word) == "ubiquitous" && (!healthy || (ai.ok && !ai.translation.text.empty()));
+                check("Live EN->TR OCR + Vision", ok,
+                      "ocr='" + hit.word + "' tr='" + ai.translation.text + "'");
+                if (healthy && ai.ok) {
+                    AppConfig c = cfg_; c.uiLanguage = "tr"; c.targetLanguage = "Turkish"; c.theme = "dark";
+                    DictEntry de = dictMgr_.lookup("ubiquitous");
+                    popup_.showOffline(32, de, hit, img, c, true);
+                    popup_.applyAiResult(32, ai);
+                    popup_.finishAnimationsNow();
+                    popup_.saveCardSnapshotPng(outDir + L"\\qa_24_ml_en_to_tr.png", 0x181C26);
+                    popup_.hide();
+                }
+            }
+
+            // (c) Turkish -> English live OCR + Vision (even when Windows lacks tr-TR OCR pack!)
+            {
+                CapturedImage img; OcrHit hit; AiExplainResult ai;
+                std::wstring trLine = L"Modern yapay zeka algoritmalar\x0131 karma\x015F\x0131k metinleri h\x0131zla \x00E7\x00F6z\x00FCmleyebilir.";
+                runMlScene(trLine, L"Modern yapay zeka ", L"algoritmalar\x0131", { "tr", "en" }, "English", img, hit, ai);
+                bool ok = (!healthy && hit.found) || (healthy && ai.ok && !ai.word.empty() && !ai.translation.text.empty());
+                check("Live TR->EN OCR + Vision", ok,
+                      "ocr='" + hit.word + "' aiWord='" + ai.word + "' tr='" + ai.translation.text + "'");
+                if (healthy && ai.ok) {
+                    AppConfig c = cfg_; c.uiLanguage = "tr"; c.targetLanguage = "English"; c.theme = "light";
+                    DictEntry de; de.headword = ai.word; de.queriedWord = ai.word;
+                    popup_.showOffline(33, de, hit, img, c, true);
+                    popup_.applyAiResult(33, ai, &de);
+                    popup_.finishAnimationsNow();
+                    popup_.saveCardSnapshotPng(outDir + L"\\qa_25_ml_tr_to_en.png", 0xF1F3F7);
+                    popup_.hide();
+                }
+            }
+
+            // (d) Math equation + English word + Code snippet
+            {
+                CapturedImage img; OcrHit hit; AiExplainResult ai;
+                std::wstring mathLine = L"L(\x03B8) = \x2211_i \x03B1_i log p(y_i|x_i) defines the regularized objective.";
+                runMlScene(mathLine, L"L(\x03B8) = \x2211_i \x03B1_i log p(y_i|x_i) defines the ", L"regularized",
+                           { "en" }, "Simplified Chinese", img, hit, ai);
+                check("Live Math-surrounded word OCR + Vision",
+                      hit.found && toLowerAscii(hit.word) == "regularized" && (!healthy || ai.ok),
+                      "ocr='" + hit.word + "' tr='" + ai.translation.text + "'");
+
+                std::wstring codeLine = L"result = dictMgr_.compute_gradient(loss_tensor);";
+                runMlScene(codeLine, L"result = dictMgr_.compute_", L"gradient",
+                           { "en" }, "Simplified Chinese", img, hit, ai);
+                check("Live Code-surrounded word OCR + Vision",
+                      hit.found && toLowerAscii(hit.word) == "gradient" && (!healthy || ai.ok),
+                      "ocr='" + hit.word + "' tr='" + ai.translation.text + "'");
+            }
+
+            // (e) Unselected Language (Arabic) -> Immediate Vision Fallback Loading Popup -> Seamless Resolution!
+            {
+                CapturedImage img; OcrHit hit; AiExplainResult ai;
+                std::wstring arLine = L"\x0627\x0644\x0630\x0643\x0627\x0621 \x0627\x0644\x0627\x0635\x0637\x0646\x0627\x0639\x064A \x064A\x063A\x064A\x0631 \x0627\x0644\x0639\x0627\x0644\x0645.";
+                std::wstring arWord = L"\x0627\x0644\x0630\x0643\x0627\x0621";
+                SetWindowLongPtrW(mlWnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(arLine.c_str()));
+                InvalidateRect(mlWnd, nullptr, TRUE);
+                UpdateWindow(mlWnd);
+                pumpMessages(120);
+                // Arabic shapes right-to-left under GDI DrawTextW: word 1 ("الذكاء") sits at the right end of the line!
+                HDC dc = GetDC(mlWnd);
+                HFONT f = CreateFontW(-28, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                      DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+                HGDIOBJ old = SelectObject(dc, f);
+                TEXTMETRICW tm{};
+                GetTextMetricsW(dc, &tm);
+                SIZE fullSz{}, tokSz{};
+                GetTextExtentPoint32W(dc, arLine.c_str(), static_cast<int>(arLine.size()), &fullSz);
+                GetTextExtentPoint32W(dc, arWord.c_str(), static_cast<int>(arWord.size()), &tokSz);
+                SelectObject(dc, old);
+                DeleteObject(f);
+                ReleaseDC(mlWnd, dc);
+                int arX = 160 + 40 + std::max(tokSz.cx / 2, fullSz.cx - tokSz.cx / 2);
+                int arY = 140 + 44 + tm.tmHeight / 2;
+
+                if (capture_.captureAroundCursor(arX, arY, img)) {
+                    OcrPickupOptions opts;
+                    opts.sourceLanguages = { "en", "zh", "tr" }; // Arabic deliberately NOT selected
+                    hit = ocr_.recognizeAtCursor(img, [this](const std::string& w) {
+                        return dictMgr_.lookup(w).found;
+                    }, opts);
+                    if (healthy) {
+                        std::vector<uint8_t> jpg;
+                        if (ScreenCapture::encodeRoiWithCursorMarkerJpeg(img, jpg, 960, 85, nullptr)) {
+                            AppConfig c = cfg_;
+                            c.sourceLanguages = opts.sourceLanguages;
+                            c.targetLanguage = "English";
+                            ai = AiClient::explainAndTranslate(c, hit, jpg, nullptr);
+                        }
+                    }
+                }
+                bool ocrDeferred = !hit.found;
+                AppConfig fbCfg = cfg_;
+                fbCfg.uiLanguage = "en";
+                fbCfg.targetLanguage = "English";
+                fbCfg.theme = "dark";
+                popup_.showVisionFallbackPending(34, img, fbCfg);
+                popup_.finishAnimationsNow();
+                bool loadingShown = popup_.isVisible() && popup_.isVisionFallbackPending();
+                popup_.saveCardSnapshotPng(outDir + L"\\qa_26_fallback_loading.png", 0x181C26);
+                if (healthy && ai.ok && !ai.word.empty()) {
+                    DictEntry de; de.headword = ai.word; de.queriedWord = ai.word;
+                    popup_.applyAiResult(34, ai, &de);
+                    popup_.finishAnimationsNow();
+                    popup_.saveCardSnapshotPng(outDir + L"\\qa_27_fallback_arabic_resolved.png", 0x181C26);
+                }
+                bool resolvedOk = !healthy || (ai.ok && !ai.word.empty() && !popup_.isVisionFallbackPending() && popup_.displayedHeadword() == ai.word);
+                popup_.hide();
+                check("Unselected Arabic Vision Fallback + Loading Popup UX",
+                      ocrDeferred && loadingShown && resolvedOk,
+                      "ocrDeferred=" + std::to_string(ocrDeferred) +
+                      " ocrWord='" + hit.word + "'" +
+                      " loadingShown=" + std::to_string(loadingShown) +
+                      " aiWord='" + ai.word + "' tr='" + ai.translation.text + "'");
+            }
+
+            DestroyWindow(mlWnd);
+            pumpMessages(50);
+        }
+
+        // 2c) Onboarding Tutorial Wizard (Steps 1-4) & Localized Settings UI Captures (EN / ZH / TR)
+        {
+            AppConfig onbEn = cfg_; onbEn.uiLanguage = "en"; onbEn.theme = "dark";
+            onboarding_.show(hInst_, onbEn, &dictDownloader_, &modelMgr_, [](const AppConfig&, bool) {});
+            pumpMessages(140);
+            bool s1 = onboarding_.saveSnapshotPng(outDir + L"\\qa_28_onb_step1_en.png");
+            onboarding_.setStep(1); pumpMessages(100);
+            bool s2 = onboarding_.saveSnapshotPng(outDir + L"\\qa_29_onb_step2_dicts_en.png");
+            onboarding_.setStep(2); pumpMessages(100);
+            bool s3 = onboarding_.saveSnapshotPng(outDir + L"\\qa_30_onb_step3_ai_en.png");
+            onboarding_.setStep(3); pumpMessages(100);
+            bool s4 = onboarding_.saveSnapshotPng(outDir + L"\\qa_31_onb_step4_ready_en.png");
+            onboarding_.close();
+            pumpMessages(60);
+
+            AppConfig onbZh = cfg_; onbZh.uiLanguage = "zh-Hans"; onbZh.theme = "light";
+            onboarding_.show(hInst_, onbZh, &dictDownloader_, &modelMgr_, [](const AppConfig&, bool) {});
+            pumpMessages(140);
+            bool sZh = onboarding_.saveSnapshotPng(outDir + L"\\qa_32_onb_step1_zh.png");
+            onboarding_.close();
+            pumpMessages(60);
+
+            AppConfig onbTr = cfg_; onbTr.uiLanguage = "tr"; onbTr.theme = "dark";
+            onboarding_.show(hInst_, onbTr, &dictDownloader_, &modelMgr_, [](const AppConfig&, bool) {});
+            pumpMessages(140);
+            bool sTr = onboarding_.saveSnapshotPng(outDir + L"\\qa_33_onb_step1_tr.png");
+            onboarding_.close();
+            pumpMessages(60);
+
+            check("Onboarding Wizard captures (Steps 1-4 EN + ZH + TR)",
+                  s1 && s2 && s3 && s4 && sZh && sTr);
+
+            // Localized Settings General + Dictionaries tabs (TR + ZH)
+            AppConfig trSet = cfg_; trSet.uiLanguage = "tr"; trSet.theme = "dark";
+            settings_.show(hInst_, ctrlHwnd_, trSet, &modelMgr_, [](const AppConfig&) {}, nullptr, &dictDownloader_, []() {});
+            settings_.selectTab(2);
+            pumpMessages(160);
+            bool setGenTr = saveHwndToPng(settings_.hwnd(), outDir + L"\\qa_34_settings_gen_tr.png");
+            settings_.selectTab(3);
+            pumpMessages(160);
+            bool setDictTr = saveHwndToPng(settings_.hwnd(), outDir + L"\\qa_35_settings_dict_tr.png");
+            settings_.close();
+            pumpMessages(60);
+
+            AppConfig zhSet = cfg_; zhSet.uiLanguage = "zh-Hans"; zhSet.theme = "light";
+            settings_.show(hInst_, mainWnd_.hwnd(), zhSet, &modelMgr_, [](const AppConfig&) {}, nullptr, &dictDownloader_, []() {});
+            bool independentWindow = (settings_.hwnd() != nullptr && GetWindow(settings_.hwnd(), GW_OWNER) == nullptr);
+            settings_.selectTab(2);
+            pumpMessages(160);
+            bool setGenZh = saveHwndToPng(settings_.hwnd(), outDir + L"\\qa_36_settings_gen_zh.png");
+
+            settings_.selectTab(1);
+            settings_.selectLibrarySubTabForQa(1);
+            pumpMessages(160);
+            bool setLibZh = saveHwndToPng(settings_.hwnd(), outDir + L"\\qa_37_settings_lib_zh.png");
+
+            settings_.selectTab(0);
+            pumpMessages(100);
+            settings_.openAdvancedModalForQa(true);
+            pumpMessages(200);
+            bool setAdvZh = (settings_.advancedDialogHwnd() != nullptr &&
+                             saveHwndToPng(settings_.advancedDialogHwnd(), outDir + L"\\qa_38_settings_adv_zh.png"));
+            settings_.openAdvancedModalForQa(false);
+            pumpMessages(80);
+
+            settings_.selectTab(3);
+            pumpMessages(100);
+            settings_.openDictCatalogModalForQa(true);
+            pumpMessages(900); // Allow live FreeDict 320+ catalog fetch to complete for visual check
+            bool setDictDlgZh = (settings_.dictCatalogDialogHwnd() != nullptr &&
+                                 saveHwndToPng(settings_.dictCatalogDialogHwnd(), outDir + L"\\qa_39_dict_catalog_zh.png"));
+            settings_.openDictCatalogModalForQa(false);
+            settings_.close();
+            pumpMessages(60);
+
+            check("Settings independent top-level window (not pinned above MainWindow)", independentWindow);
+            check("Localized Settings General, Library, Advanced & Dict Catalog Popup captures (TR + ZH)",
+                  setGenTr && setDictTr && setGenZh && setLibZh && setAdvZh && setDictDlgZh);
+        }
+
         // 3) Settings window (Light & Dark + Library + Advanced modal captures)
         {
             AppConfig lightSetCfg = cfg_;
@@ -991,8 +1349,12 @@ private:
 
                 case UiEvent::Kind::AiDone:
                     if (ev.requestId == currentReqId_.load()) {
-                        if (uiArmed_) popup_.finishAiPending(ev.requestId);
-                        else bufferedAiDone_ = true;
+                        if (uiArmed_) {
+                            popup_.finishAiPending(ev.requestId, ev.flag);
+                        } else {
+                            bufferedAiDone_ = true;
+                            bufferedAiDoneHideIfBlank_ = ev.flag;
+                        }
                     }
                     break;
 
@@ -1083,59 +1445,80 @@ private:
         }
         if (cancelFlag->load(std::memory_order_acquire)) return;
 
+        OcrPickupOptions ocrOpts;
+        ocrOpts.sourceLanguages = cfgSnap.sourceLanguages;
         OcrHit hit = ocr_.recognizeAtCursor(img, [this](const std::string& w) {
             return dictMgr_.lookup(w).found;
-        });
+        }, ocrOpts);
         if (cancelFlag->load(std::memory_order_acquire)) return;
 
         const bool aiEnabled = (cfgSnap.ai.effectiveProvider() != AiProvider::Off);
 
         if (!hit.found) {
-            bool uniform = isUniformSolidImage(img);
-            logInfo("WinRT OCR found no word under cursor; trying Vision fallback=" +
-                    std::string((aiEnabled && !uniform) ? "yes" : "no") +
-                    (uniform ? " (uniform image)" : ""));
-            bool visionDelivered = false;
+            bool uniform = isUniformNearCursor(img);
             bool useVision = cfgSnap.ai.effectiveVisionEnabled();
+            logInfo("WinRT OCR found no word under cursor; trying Vision fallback=" +
+                    std::string((aiEnabled && useVision && !uniform) ? "yes" : "no") +
+                    (uniform ? " (uniform cursor patch)" : ""));
             if (aiEnabled && useVision && !uniform) {
-                std::vector<uint8_t> jpeg;
-                if (ScreenCapture::encodeRoiWithCursorMarkerJpeg(img, jpeg, 960, 85, nullptr)) {
-                    AiExplainResult aiRes = AiClient::explainAndTranslate(cfgSnap, hit, jpeg, cancelFlag.get());
-                    std::string cleanWord = sanitizeAiWord(aiRes.word);
-                    if (!cancelFlag->load(std::memory_order_acquire) && aiRes.ok && !cleanWord.empty()) {
-                        aiRes.word = cleanWord;
-                        hit.found = true;
-                        hit.word = cleanWord;
-                        hit.wordRect = { job.cursorX - 18, job.cursorY - 12, job.cursorX + 18, job.cursorY + 12 };
-                        DictEntry entry = dictMgr_.lookup(cleanWord);
-                        if (!entry.found) {
-                            entry.headword = cleanWord;
-                            entry.queriedWord = cleanWord;
-                        }
-                        auto off = std::make_unique<OfflinePayload>();
-                        off->requestId = reqId;
-                        off->entry = std::move(entry);
-                        off->ocrHit = hit;
-                        off->capInfo = img;
-                        off->capInfo.bgra.clear();
-                        off->aiPending = false;
-                        UiEvent evOff;
-                        evOff.kind = UiEvent::Kind::OfflineReady;
-                        evOff.offline = std::move(off);
-                        postUiEvent(std::move(evOff));
-
-                        auto aip = std::make_unique<AiPayload>();
-                        aip->requestId = reqId;
-                        aip->result = std::move(aiRes);
-                        UiEvent evAi;
-                        evAi.kind = UiEvent::Kind::AiResult;
-                        evAi.ai = std::move(aip);
-                        postUiEvent(std::move(evAi));
-                        visionDelivered = true;
-                    }
+                // Immediately present the exact same loading popup language (pulsing indicator + 2px bottom shimmer)
+                // so fallback identification delay feels identical to AI translation loading!
+                {
+                    auto off = std::make_unique<OfflinePayload>();
+                    off->requestId = reqId;
+                    off->capInfo = img;
+                    off->capInfo.bgra.clear();
+                    off->aiPending = true;
+                    off->isVisionFallbackPending = true;
+                    UiEvent evOff;
+                    evOff.kind = UiEvent::Kind::OfflineReady;
+                    evOff.offline = std::move(off);
+                    postUiEvent(std::move(evOff));
                 }
+
+                std::vector<uint8_t> jpeg;
+                bool encoded = ScreenCapture::encodeRoiWithCursorMarkerJpeg(img, jpeg, 960, 85, nullptr);
+                if (encoded && !cancelFlag->load(std::memory_order_acquire)) {
+                    AiExplainResult aiRes = AiClient::explainAndTranslate(cfgSnap, hit, jpeg, cancelFlag.get());
+                    if (!cancelFlag->load(std::memory_order_acquire)) {
+                        std::string cleanWord = sanitizeAiWord(aiRes.word);
+                        if (aiRes.ok && !cleanWord.empty()) {
+                            aiRes.word = cleanWord;
+                            DictEntry entry = dictMgr_.lookup(cleanWord);
+                            if (!entry.found) {
+                                entry.headword = cleanWord;
+                                entry.queriedWord = cleanWord;
+                            }
+                            auto aip = std::make_unique<AiPayload>();
+                            aip->requestId = reqId;
+                            aip->hasCorrectedDict = true;
+                            aip->correctedDict = std::move(entry);
+                            aip->result = std::move(aiRes);
+                            UiEvent evAi;
+                            evAi.kind = UiEvent::Kind::AiResult;
+                            evAi.ai = std::move(aip);
+                            postUiEvent(std::move(evAi));
+                        } else {
+                            // If Vision succeeded with empty word (blank area), hide loading card cleanly;
+                            // if Vision errored/timed out, show localized fallback failure hint.
+                            UiEvent evDone;
+                            evDone.kind = UiEvent::Kind::AiDone;
+                            evDone.requestId = reqId;
+                            evDone.flag = aiRes.ok; // hideIfBlank
+                            postUiEvent(std::move(evDone));
+                        }
+                    }
+                } else if (!cancelFlag->load(std::memory_order_acquire)) {
+                    UiEvent evDone;
+                    evDone.kind = UiEvent::Kind::AiDone;
+                    evDone.requestId = reqId;
+                    evDone.flag = false;
+                    postUiEvent(std::move(evDone));
+                }
+                return;
             }
-            if (!visionDelivered && !cancelFlag->load(std::memory_order_acquire)) {
+
+            if (!cancelFlag->load(std::memory_order_acquire)) {
                 UiEvent ev;
                 ev.kind = UiEvent::Kind::LookupMissed;
                 ev.requestId = reqId;
@@ -1198,7 +1581,7 @@ private:
                                     : " (no dict entry)"));
                         aip->hasCorrectedDict = true;
                         aip->correctedDict = std::move(correctedEntry);
-                    } else if (toLowerAscii(aiRes.word) != toLowerAscii(hit.word)) {
+                    } else if (toLowerUtf8(aiRes.word) != toLowerUtf8(hit.word)) {
                         aiRes.word = hit.word;
                         if (!aiRes.sentence.text.empty()) {
                             auto reHl = highlightWordInSentence(aiRes.sentence.text, hit.word);
@@ -1410,6 +1793,18 @@ private:
         return total;
     }
 
+    void openOnboarding() {
+        onboarding_.show(
+            hInst_, cfg_, &dictDownloader_, &modelMgr_,
+            [this](const AppConfig& updatedCfg, bool openSettingsAfter) {
+                applyNewConfig(updatedCfg);
+                mainWnd_.showAndFocus();
+                if (openSettingsAfter) {
+                    openSettings();
+                }
+            });
+    }
+
     void openSettings() {
         HWND owner = mainWnd_.isVisible() ? mainWnd_.hwnd() : ctrlHwnd_.load(std::memory_order_acquire);
         std::string curPrim = toLowerAscii(cfg_.ai.managedLlama.modelPath);
@@ -1427,7 +1822,9 @@ private:
                     m.id == curVisId || m.id == curTransId) {
                     localRuntime_.stopManagedLlama();
                 }
-            });
+            },
+            &dictDownloader_,
+            [this]() { openOnboarding(); });
     }
 
     void shutdown() {
@@ -1435,11 +1832,13 @@ private:
         shutdownDone_ = true;
 
         hotkeys_.stop();
+        dictDownloader_.cancelDownload();
         modelMgr_.cancelDownload();
         localRuntime_.requestStop();
         stopWorkers();
         localRuntime_.stopManagedLlama();
         tts_.stop();
+        onboarding_.close();
         settings_.close();
         settings_.waitForBackgroundTasks();
         mainWnd_.destroy();
@@ -1540,15 +1939,20 @@ private:
                     if (ai && ai->hasCorrectedDict) {
                         off->entry = ai->correctedDict;
                         if (!ai->result.word.empty()) off->ocrHit.word = ai->result.word;
+                        off->isVisionFallbackPending = false;
+                        off->aiPending = false;
                         ai->hasCorrectedDict = false;
                     }
-                    presentOfflinePayload(*off);
-                    if (ai) {
-                        applyAiPayload(*ai);
-                    } else if (bufferedAiDone_) {
-                        popup_.finishAiPending(reqId);
+                    if (!(off->isVisionFallbackPending && !ai && bufferedAiDone_ && bufferedAiDoneHideIfBlank_)) {
+                        presentOfflinePayload(*off);
+                        if (ai) {
+                            applyAiPayload(*ai);
+                        } else if (bufferedAiDone_) {
+                            popup_.finishAiPending(reqId, bufferedAiDoneHideIfBlank_);
+                        }
                     }
                     bufferedAiDone_ = false;
+                    bufferedAiDoneHideIfBlank_ = false;
                 } else if (!prefetchMissed_) {
                     logInfo("Hold threshold reached -> awaiting in-flight prefetch result");
                 }
@@ -1570,6 +1974,10 @@ private:
     }
 
     void presentOfflinePayload(const OfflinePayload& p) {
+        if (p.isVisionFallbackPending) {
+            popup_.showVisionFallbackPending(p.requestId, p.capInfo, cfg_);
+            return;
+        }
         popup_.showOffline(p.requestId, p.entry, p.ocrHit, p.capInfo, cfg_, p.aiPending);
         if (cfg_.autoReadOnHover) {
             popup_.speakWord();
@@ -1767,6 +2175,9 @@ private:
                         }
                         break;
                     }
+                    case IDM_TRAY_SETUP_GUIDE:
+                        openOnboarding();
+                        break;
                     case IDM_TRAY_SETTINGS:
                         openSettings();
                         break;
@@ -1809,8 +2220,10 @@ private:
     HotkeyMonitor hotkeys_;
     TrayIcon tray_;
     SettingsWindow settings_;
+    OnboardingWindow onboarding_;
     LocalRuntimeManager localRuntime_;
     ModelManager modelMgr_;
+    DictDownloader dictDownloader_;
 
     // Thread-safe RAII UI mailbox (zero raw `new` payload leaks!)
     std::mutex uiQueueMu_;
@@ -1853,6 +2266,7 @@ private:
     std::unique_ptr<OfflinePayload> bufferedOffline_;
     std::unique_ptr<AiPayload> bufferedAi_;
     bool bufferedAiDone_ = false;
+    bool bufferedAiDoneHideIfBlank_ = false;
 
     std::atomic<bool> ttsSawStart_{ false };
     std::atomic<bool> ttsSawEnd_{ false };
@@ -1870,6 +2284,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
 
     std::wstring cmdLine = lpCmdLine ? lpCmdLine : L"";
     bool isQaMode = (cmdLine.find(L"--qa-test") != std::wstring::npos);
+    bool forceOnboarding = (cmdLine.find(L"--onboarding") != std::wstring::npos);
     bool startMinimized = (cmdLine.find(L"--minimized") != std::wstring::npos ||
                            cmdLine.find(L"--tray") != std::wstring::npos);
 
@@ -1892,7 +2307,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
     int exitCode = 0;
     {
         hoverdict::HoverDictApp app;
-        if (app.init(hInst, !isQaMode && !startMinimized)) {
+        if (app.init(hInst, !isQaMode && !startMinimized, forceOnboarding)) {
             if (isQaMode) {
                 std::wstring outDir = hoverdict::utf8ToWide(hoverdict::getExeDirUtf8()) + L"\\qa_out";
                 size_t p = cmdLine.find(L"--qa-test");

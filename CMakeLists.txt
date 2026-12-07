@@ -20,11 +20,13 @@ target_compile_definitions(miniz_core PUBLIC
 # Core non-UI library (shared with unit tests)
 add_library(hoverdict_core STATIC
     src/common/config.cpp
+    src/common/i18n.cpp
     src/dict/lemmatizer.cpp
     src/dict/hdict_reader.cpp
     src/dict/stardict_reader.cpp
     src/dict/mdx_reader.cpp
     src/dict/dict_manager.cpp
+    src/dict/dict_downloader.cpp
     src/input/hotkey_monitor.cpp
     src/ocr/sentence_extractor.cpp
     src/ai/http_client.cpp
@@ -48,9 +50,11 @@ add_executable(HoverDict WIN32
     src/ui/window_chrome.cpp
     src/ui/popup_window.cpp
     src/ui/main_window.cpp
+    src/ui/onboarding_window.cpp
     src/ui/tray_icon.cpp
     src/ui/settings/native_modal_dialog.cpp
     src/ui/settings/advanced_settings_dialog.cpp
+    src/ui/settings/dict_catalog_dialog.cpp
     src/ui/settings/model_dialogs.cpp
     src/ui/settings/settings_window.cpp
     src/ui/settings/settings_chrome.cpp

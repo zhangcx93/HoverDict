@@ -1,5 +1,6 @@
 #pragma once
 
+#include "common/i18n.h"
 #include "common/types.h"
 #include "ui/design_system.h"
 #include "ui/popup_layout.h"
@@ -44,8 +45,15 @@ public:
                      const AppConfig& cfg,
                      bool aiPending);
 
+    // Shows popup immediately while Vision LLM fallback identifies an unselected-language or hard-to-OCR word.
+    // Handled with the exact same visual loading language (pulsing indicator + 2px bottom shimmer + smooth expansion)
+    // as normal AI translation loading!
+    void showVisionFallbackPending(uint64_t requestId,
+                                   const CapturedImage& capInfo,
+                                   const AppConfig& cfg);
+
     // Delivers asynchronous online/local-AI result for `requestId`.
-    // When `correctedDict` is non-null (the bigger model corrected a misread OCR word),
+    // When `correctedDict` is non-null (the bigger model corrected a misread OCR word or identified a fallback word),
     // replaces the displayed headword, phonetic, tags, and offline definitions before laying out AI content.
     // When offline lookup found senses, smoothly expands to reveal AI context below.
     // When offline lookup missed the word, smoothly crossfades & replaces the not-found hint!
@@ -54,7 +62,8 @@ public:
                        const DictEntry* correctedDict = nullptr);
 
     // Called if AI fails or returns empty so shimmer & pending hint settle cleanly.
-    void finishAiPending(uint64_t requestId);
+    // When `hideIfBlank` is true during a Vision fallback lookup, hides the popup cleanly.
+    void finishAiPending(uint64_t requestId, bool hideIfBlank = false);
 
     // Triggers subtle pulse animation on speaker icon while TTS plays for the matching utterance `gen`.
     void setSpeaking(uint64_t gen, bool speaking);
@@ -90,6 +99,7 @@ public:
     float sentenceBoxTopDip() const { return sentenceBoxY_; }
     float sentenceBoxBottomDip() const { return sentenceBoxY_ + sentenceBoxH_; }
     bool hasOfflineContent() const { return hasOfflineContent_; }
+    bool isVisionFallbackPending() const { return visionFallbackPending_; }
     bool isWordSpeaking() const { return speaker_.isWordPulsing(); }
     bool isSentenceSpeaking() const { return speaker_.isSentencePulsing(); }
     bool isSentenceSpeakActive() const { return speaker_.isSentenceActive(); }
@@ -108,6 +118,7 @@ private:
     LRESULT handleMessage(UINT msg, WPARAM wParam, LPARAM lParam);
 
     bool initFactoriesAndFormats();
+    void rebuildTextFormats(UiLang uiLang);
     bool initDeviceResources();
     bool ensureRenderSurface(int widthPx, int heightPx);
     void releaseRenderSurface();
@@ -127,6 +138,8 @@ private:
     HWND hwnd_ = nullptr;
     bool visible_ = false;
     bool dark_ = true;
+    UiLang uiLang_ = UiLang::En;
+    std::string targetLang_ = "Simplified Chinese";
     uint64_t activeRequestId_ = 0;
     SpeakCallback onSpeak_;
     StopSpeakCallback onStopSpeak_;
@@ -142,6 +155,9 @@ private:
     bool hasOfflineContent_ = false;
     bool hasAi_ = false;
     bool aiPending_ = false;
+    bool visionFallbackPending_ = false;
+    bool sentenceSrcIsCjk_ = false;
+    bool sentenceTrIsCjk_ = false;
     RectI wordRect_{};
     PopupPlacement placement_{};
 
@@ -213,6 +229,8 @@ private:
     HGDIOBJ oldBmp_ = nullptr;
 
     // Text formats
+    UiLang formatsUiLang_ = UiLang::En;
+    bool formatsBuilt_ = false;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fmtHeadword_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fmtPhonetic_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fmtBadge_;

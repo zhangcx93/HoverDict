@@ -1,6 +1,7 @@
 #include "ui/main_window.h"
 #include "ui/tray_icon.h"
 #include "common/config.h"
+#include "common/i18n.h"
 #include "common/log.h"
 #include "common/utf8.h"
 
@@ -86,35 +87,50 @@ bool MainWindow::initD2D() {
                                        reinterpret_cast<IUnknown**>(dwrite_.GetAddressOf())))) return false;
     }
 
-    std::wstring displayFont = ui::pickLatinFontFamily(dwrite_.Get(), true);
-    std::wstring latinFont = ui::pickLatinFontFamily(dwrite_.Get(), false);
-    std::wstring cjkFont = ui::pickCjkFontFamily(dwrite_.Get());
-
-    ui::createTextFormat(dwrite_.Get(), displayFont.c_str(), L"en-us", DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                         kFontTitle, false, 0.0f, fmtTitle_);
-    ui::createTextFormat(dwrite_.Get(), displayFont.c_str(), L"en-us", DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                         kFontHeadword, false, 0.0f, fmtHeadword_);
-    ui::createTextFormat(dwrite_.Get(), latinFont.c_str(), L"en-us", DWRITE_FONT_WEIGHT_NORMAL,
-                         kFontPhonetic, false, 0.0f, fmtPhonetic_);
-    ui::createTextFormat(dwrite_.Get(), latinFont.c_str(), L"en-us", DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                         kFontBadge, false, 0.0f, fmtBadge_);
-    ui::createTextFormat(dwrite_.Get(), latinFont.c_str(), L"en-us", DWRITE_FONT_WEIGHT_NORMAL,
-                         kFontMeta, false, 0.0f, fmtMeta_);
-    ui::createTextFormat(dwrite_.Get(), cjkFont.c_str(), L"zh-cn", DWRITE_FONT_WEIGHT_NORMAL,
-                         kFontDef, true, kLineDef, fmtDef_);
-    ui::createTextFormat(dwrite_.Get(), cjkFont.c_str(), L"zh-cn", DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                         kFontSection, false, 0.0f, fmtSection_);
-    ui::createTextFormat(dwrite_.Get(), latinFont.c_str(), L"en-us", DWRITE_FONT_WEIGHT_NORMAL,
-                         kFontSentEn, true, kLineSentEn, fmtSentEn_);
-    ui::createTextFormat(dwrite_.Get(), cjkFont.c_str(), L"zh-cn", DWRITE_FONT_WEIGHT_NORMAL,
-                         kFontBody, true, kLineBody, fmtBody_);
-    ui::createTextFormat(dwrite_.Get(), cjkFont.c_str(), L"zh-cn", DWRITE_FONT_WEIGHT_NORMAL,
-                         kFontSmall, true, 0.0f, fmtSmall_);
+    rebuildTextFormats();
 
     if (!rt_) {
         if (!ui::createUiDCRenderTarget(d2dFactory_.Get(), rt_)) return false;
     }
     return true;
+}
+
+void MainWindow::rebuildTextFormats() {
+    if (!dwrite_) return;
+    UiLang lang = resolveUiLanguage(cfg_.uiLanguage);
+    if (formatsBuilt_ && formatsUiLang_ == lang) return;
+
+    ui::ResolvedFontFamilies fam = ui::resolveFontFamilies(dwrite_.Get(), lang);
+    std::wstring latinFont = ui::pickLatinFontFamily(dwrite_.Get(), false);
+    const wchar_t* uiFam = fam.ui.c_str();
+    const wchar_t* dispFam = fam.display.c_str();
+    const wchar_t* cjkFam = fam.cjk.c_str();
+    const wchar_t* uiLoc = fam.uiLocale.c_str();
+    const wchar_t* cjkLoc = fam.cjkLocale.c_str();
+
+    ui::createTextFormat(dwrite_.Get(), dispFam, uiLoc, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                         kFontTitle, false, 0.0f, fmtTitle_);
+    ui::createTextFormat(dwrite_.Get(), dispFam, uiLoc, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                         kFontHeadword, false, 0.0f, fmtHeadword_);
+    ui::createTextFormat(dwrite_.Get(), latinFont.c_str(), L"en-us", DWRITE_FONT_WEIGHT_NORMAL,
+                         kFontPhonetic, false, 0.0f, fmtPhonetic_);
+    ui::createTextFormat(dwrite_.Get(), uiFam, uiLoc, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                         fam.isCjkPrimary ? 11.5f : kFontBadge, false, 0.0f, fmtBadge_);
+    ui::createTextFormat(dwrite_.Get(), uiFam, uiLoc, DWRITE_FONT_WEIGHT_NORMAL,
+                         fam.isCjkPrimary ? 12.0f : kFontMeta, false, 0.0f, fmtMeta_);
+    ui::createTextFormat(dwrite_.Get(), cjkFam, cjkLoc, DWRITE_FONT_WEIGHT_NORMAL,
+                         kFontDef, true, kLineDef, fmtDef_);
+    ui::createTextFormat(dwrite_.Get(), uiFam, uiLoc, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                         fam.isCjkPrimary ? 12.5f : kFontSection, false, 0.0f, fmtSection_);
+    ui::createTextFormat(dwrite_.Get(), fam.isCjkPrimary ? uiFam : latinFont.c_str(), uiLoc, DWRITE_FONT_WEIGHT_NORMAL,
+                         kFontSentEn, true, kLineSentEn, fmtSentEn_);
+    ui::createTextFormat(dwrite_.Get(), cjkFam, cjkLoc, DWRITE_FONT_WEIGHT_NORMAL,
+                         kFontBody, true, kLineBody, fmtBody_);
+    ui::createTextFormat(dwrite_.Get(), uiFam, uiLoc, DWRITE_FONT_WEIGHT_NORMAL,
+                         fam.isCjkPrimary ? 13.0f : kFontSmall, true, 0.0f, fmtSmall_);
+
+    formatsUiLang_ = lang;
+    formatsBuilt_ = true;
 }
 
 bool MainWindow::ensureBackBuffer(int wPx, int hPx) {
@@ -217,15 +233,18 @@ void MainWindow::updateTooltips() {
         }
     };
 
-    setToolRect(kTipIdSettings, settingsBtnRect_, L"Settings");
+    UiLang uiLang = resolveUiLanguage(cfg_.uiLanguage);
+    setToolRect(kTipIdSettings, settingsBtnRect_, trW(uiLang, StrId::Settings).c_str());
     setToolRect(kTipIdHoverPill, hoverPillRect_,
-                cfg_.enabled ? L"Hover lookup active (click to pause)" : L"Hover lookup paused (click to resume)");
+                trW(uiLang, cfg_.enabled ? StrId::MainTipHoverActive : StrId::MainTipHoverPaused).c_str());
 }
 
 std::wstring MainWindow::formatHoverPillText() const {
-    if (!cfg_.enabled) return L"Hover: Paused";
-    return L"Hover: " + utf8ToWide(formatShortcut(cfg_.shortcutVks)) +
-           L" \x00B7 " + std::to_wstring(cfg_.holdMs) + L"ms";
+    UiLang uiLang = resolveUiLanguage(cfg_.uiLanguage);
+    if (!cfg_.enabled) return trW(uiLang, StrId::MainHoverPaused);
+    return trFmtW(uiLang, StrId::MainHoverActiveFmt,
+                  utf8ToWide(formatShortcut(cfg_.shortcutVks)),
+                  std::to_wstring(cfg_.holdMs));
 }
 
 void MainWindow::updateSearchEditFontAndLayout() {
@@ -273,15 +292,18 @@ void MainWindow::updateSearchEditFontAndLayout() {
     updateTooltips();
 
     if (searchEdit_) {
-        if (!editFont_ || std::fabs(editFontDpi_ - dpiScale_) > 0.01f) {
+        UiLang uiLang = resolveUiLanguage(cfg_.uiLanguage);
+        if (!editFont_ || std::fabs(editFontDpi_ - dpiScale_) > 0.01f || editFontLang_ != uiLang) {
             int fontPx = -static_cast<int>(std::round(15.0f * dpiScale_));
             HFONT newFont = CreateFontW(fontPx, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                                        DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+                                        DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0,
+                                        ui::preferredEditFontForUiLang(uiLang));
             if (newFont) {
                 SendMessageW(searchEdit_, WM_SETFONT, reinterpret_cast<WPARAM>(newFont), FALSE);
                 if (editFont_) DeleteObject(editFont_);
                 editFont_ = newFont;
                 editFontDpi_ = dpiScale_;
+                editFontLang_ = uiLang;
 
                 HDC dc = GetDC(searchEdit_);
                 HGDIOBJ old = SelectObject(dc, editFont_);
@@ -409,6 +431,11 @@ void MainWindow::hide() {
 void MainWindow::updateConfig(const AppConfig& cfg, size_t totalDictEntries) {
     cfg_ = cfg;
     totalDictEntries_ = totalDictEntries;
+    rebuildTextFormats();
+    if (searchEdit_) {
+        std::wstring cue = trW(resolveUiLanguage(cfg_.uiLanguage), StrId::MainSearchCue);
+        SendMessageW(searchEdit_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(cue.c_str()));
+    }
     updateThemeAndTitlebar();
     updateSearchEditFontAndLayout();
     if (!currentQuery_.empty() && cbs_.onOfflineLookup && currentQuery_.find(' ') == std::string::npos) {
@@ -510,13 +537,15 @@ void MainWindow::rebuildContentLayouts() {
     if (!dwrite_) return;
 
     const float contentW = std::max(260.0f, clientW_ - kPadX * 2.0f);
-    if (dict_.found && !dict_.senses.empty()) {
-        size_t cnt = std::min<size_t>(dict_.senses.size(), 12);
+    const bool preferEn = !isChineseTargetLanguage(cfg_.targetLanguage) && !dict_.enSenses.empty();
+    const auto& activeSenses = preferEn ? dict_.enSenses : dict_.senses;
+    if (dict_.found && !activeSenses.empty()) {
+        size_t cnt = std::min<size_t>(activeSenses.size(), 12);
         float widest = 0.0f;
         std::vector<ComPtr<IDWriteTextLayout>> posLays(cnt);
         for (size_t i = 0; i < cnt; ++i) {
-            if (!dict_.senses[i].pos.empty()) {
-                std::wstring pw = utf8ToWide(dict_.senses[i].pos);
+            if (!activeSenses[i].pos.empty()) {
+                std::wstring pw = utf8ToWide(activeSenses[i].pos);
                 dwrite_->CreateTextLayout(pw.c_str(), static_cast<UINT32>(pw.size()), fmtBadge_.Get(),
                                           56.0f, 22.0f, &posLays[i]);
                 if (posLays[i]) {
@@ -530,9 +559,9 @@ void MainWindow::rebuildContentLayouts() {
         const float defW = posColW_ > 0.0f ? (contentW - 40.0f - posColW_ - kPosGap) : (contentW - 40.0f);
         for (size_t i = 0; i < cnt; ++i) {
             SenseRow r;
-            r.pos = dict_.senses[i].pos;
+            r.pos = activeSenses[i].pos;
             r.posLay = posLays[i];
-            std::wstring dw = utf8ToWide(dict_.senses[i].zh);
+            std::wstring dw = utf8ToWide(activeSenses[i].zh);
             dwrite_->CreateTextLayout(dw.c_str(), static_cast<UINT32>(dw.size()), fmtDef_.Get(),
                                       defW, 600.0f, &r.defLay);
             DWRITE_TEXT_METRICS m{};
@@ -558,6 +587,7 @@ void MainWindow::renderToDC(HDC targetDc) {
     rt_->SetDpi(96.0f * dpiScale_, 96.0f * dpiScale_);
 
     const auto pal = ui::getPalette(dark_);
+    const UiLang uiLang = resolveUiLanguage(cfg_.uiLanguage);
     const float W = clientW_;
     const float H = clientH_;
     const float contentW = std::max(260.0f, W - kPadX * 2.0f);
@@ -681,7 +711,9 @@ void MainWindow::renderToDC(HDC targetDc) {
             D2D1::RectF(translateBtnRect_.left, translateBtnRect_.top, translateBtnRect_.right, translateBtnRect_.bottom),
             ui::kRadiusInset, ui::kRadiusInset);
         rt_->FillRoundedRectangle(trr, hoveredCtrl_ == 2 ? brAccentHover.Get() : brAccent.Get());
-        std::wstring lbl = (currentQuery_.find(' ') != std::string::npos) ? L"Translate" : L"Lookup";
+        std::wstring lbl = (currentQuery_.find(' ') != std::string::npos)
+            ? trW(uiLang, StrId::Translate)
+            : trW(uiLang, StrId::Lookup);
         drawCenteredText(lbl, fmtSection_.Get(), translateBtnRect_, brOnAccent.Get());
     }
 
@@ -697,16 +729,17 @@ void MainWindow::renderToDC(HDC targetDc) {
     sentSpeakerRect_ = {};
     copyAiBtnRect_ = {};
     previewBtnRect_ = {};
+    setupGuideBtnRect_ = {};
     sampleChips_.clear();
     historyChips_.clear();
 
     float y = kHeaderH + 20.0f;
 
     // Reusable helper: render inset bilingual sentence card with unified editorial highlights
-    // and top-right English sentence speaker button aligned with line 0.
+    // and top-right sentence speaker button aligned with line 0.
     auto drawInsetSentenceBox = [&](float boxX, float boxY, float boxW,
-                                    IDWriteTextLayout* enLay, const std::vector<ui::HighlightRange16>& enHl, float enRelY,
-                                    IDWriteTextLayout* zhLay, const std::vector<ui::HighlightRange16>& zhHl, float zhRelY,
+                                    IDWriteTextLayout* enLay, const std::vector<ui::HighlightRange16>& enHl, float enRelY, bool srcCjk,
+                                    IDWriteTextLayout* zhLay, const std::vector<ui::HighlightRange16>& zhHl, float zhRelY, bool trCjk,
                                     float boxH) {
         D2D1_ROUNDED_RECT srr = D2D1::RoundedRect(
             D2D1::RectF(boxX, boxY, boxX + boxW, boxY + boxH), ui::kRadiusInset, ui::kRadiusInset);
@@ -715,7 +748,7 @@ void MainWindow::renderToDC(HDC targetDc) {
 
         const float tx = boxX + 14.0f;
         if (enLay) {
-            ui::drawEditorialHighlights(rt_.Get(), enLay, tx, boxY + enRelY, enHl, pal, kFontSentEn, false, 1.0f);
+            ui::drawEditorialHighlights(rt_.Get(), enLay, tx, boxY + enRelY, enHl, pal, kFontSentEn, srcCjk, 1.0f);
             for (const auto& r : enHl) enLay->SetDrawingEffect(brHlTxt.Get(), { r.start, r.length });
             rt_->DrawTextLayout(D2D1::Point2F(tx, boxY + enRelY), enLay, brSec.Get());
             if (!enHl.empty()) enLay->SetDrawingEffect(nullptr, { 0, 0xFFFFFFFFu });
@@ -727,7 +760,7 @@ void MainWindow::renderToDC(HDC targetDc) {
                                  hoveredCtrl_ == 7, speaker_.isSentencePulsing(), 0.0f, pal);
         }
         if (zhLay) {
-            ui::drawEditorialHighlights(rt_.Get(), zhLay, tx, boxY + zhRelY, zhHl, pal, kFontDef, true, 1.0f);
+            ui::drawEditorialHighlights(rt_.Get(), zhLay, tx, boxY + zhRelY, zhHl, pal, kFontDef, trCjk, 1.0f);
             for (const auto& r : zhHl) zhLay->SetDrawingEffect(brHlTxt.Get(), { r.start, r.length });
             rt_->DrawTextLayout(D2D1::Point2F(tx, boxY + zhRelY), zhLay, brPrimary.Get());
             if (!zhHl.empty()) zhLay->SetDrawingEffect(nullptr, { 0, 0xFFFFFFFFu });
@@ -736,11 +769,47 @@ void MainWindow::renderToDC(HDC targetDc) {
 
     if (currentQuery_.empty()) {
         // ---- WELCOME & LIVE HOVER SANDBOX ----
+        // Optional Setup Guide banner when no offline dictionary or local AI model is ready yet
+        bool needsSetupBanner = (totalDictEntries_ == 0) ||
+            (cfg_.ai.effectiveProvider() == AiProvider::BuiltinLocal && !aiReady_ &&
+             (aiStatusText_.find("No ") != std::string::npos || aiStatusText_.find("missing") != std::string::npos));
+        if (needsSetupBanner && cbs_.onOpenOnboarding) {
+            std::wstring bTitle = trW(uiLang, StrId::MainSetupBannerTitle);
+            std::wstring bBody = trW(uiLang, StrId::MainSetupBannerBody);
+            std::wstring bBtn = trW(uiLang, StrId::MainOpenSetupBtn);
+
+            float textAreaW = std::max(180.0f, contentW - 186.0f);
+            ComPtr<IDWriteTextLayout> bLay;
+            dwrite_->CreateTextLayout(bBody.c_str(), static_cast<UINT32>(bBody.size()),
+                                      fmtMeta_.Get(), textAreaW, 80.0f, &bLay);
+            DWRITE_TEXT_METRICS bm{};
+            if (bLay) bLay->GetMetrics(&bm);
+            float cardH = std::max(66.0f, 38.0f + bm.height + 14.0f);
+
+            D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(kPadX, y, kPadX + contentW, y + cardH), ui::kRadiusCard, ui::kRadiusCard);
+            rt_->FillRoundedRectangle(rr, brAccentSoft.Get());
+            rt_->DrawRoundedRectangle(rr, brAccentBorder.Get(), 1.0f);
+
+            drawText(bTitle, fmtSection_.Get(), D2D1::RectF(kPadX + 18.0f, y + 14.0f, kPadX + contentW - 166.0f, y + 34.0f), brAccentTxt.Get());
+            if (bLay) rt_->DrawTextLayout(D2D1::Point2F(kPadX + 18.0f, y + 38.0f), bLay.Get(), brSec.Get());
+
+            float btnTop = y + (cardH - 32.0f) * 0.5f;
+            setupGuideBtnRect_ = { kPadX + contentW - 156.0f, btnTop, kPadX + contentW - 16.0f, btnTop + 32.0f };
+            D2D1_ROUNDED_RECT brr = D2D1::RoundedRect(
+                D2D1::RectF(setupGuideBtnRect_.left, setupGuideBtnRect_.top, setupGuideBtnRect_.right, setupGuideBtnRect_.bottom),
+                ui::kRadiusControl, ui::kRadiusControl);
+            rt_->FillRoundedRectangle(brr, hoveredCtrl_ == 10 ? brAccentHover.Get() : brAccent.Get());
+            drawCenteredText(bBtn, fmtBadge_.Get(), setupGuideBtnRect_, brOnAccent.Get());
+            y += cardH + 14.0f;
+        }
+
         {
-            std::wstring line1 = L"Offline Dictionary: " + ui::formatNumberWithCommas(totalDictEntries_) +
-                                 L" entries   \x00B7   AI: " + utf8ToWide(aiStatusText_);
-            std::wstring line2 = L"Hold " + utf8ToWide(formatShortcut(cfg_.shortcutVks)) +
-                                 L" (" + std::to_wstring(cfg_.holdMs) + L" ms) over any word on screen, or type above to search.";
+            std::wstring line1 = trFmtW(uiLang, StrId::MainStatusDictFmt,
+                                        ui::formatNumberWithCommas(totalDictEntries_),
+                                        utf8ToWide(aiStatusText_));
+            std::wstring line2 = trFmtW(uiLang, StrId::MainStatusHoldFmt,
+                                        utf8ToWide(formatShortcut(cfg_.shortcutVks)),
+                                        std::to_wstring(cfg_.holdMs));
 
             float textAreaW = std::max(180.0f, contentW - 166.0f);
             ComPtr<IDWriteTextLayout> l2Lay;
@@ -770,18 +839,38 @@ void MainWindow::renderToDC(HDC targetDc) {
                 ui::kRadiusControl, ui::kRadiusControl);
             rt_->FillRoundedRectangle(prr, hoveredCtrl_ == 5 ? brCtrlHov.Get() : brAccentSoft.Get());
             rt_->DrawRoundedRectangle(prr, brAccentBorder.Get(), 0.75f);
-            drawCenteredText(L"Preview Popup", fmtBadge_.Get(), previewBtnRect_, brAccentTxt.Get());
+            drawCenteredText(trW(uiLang, StrId::MainPreviewPopup), fmtBadge_.Get(), previewBtnRect_, brAccentTxt.Get());
             y += cardH + 16.0f;
         }
 
-        // Interactive Hover Sandbox Card
+        // Interactive Hover Sandbox Card (adapts to user's selected reading languages!)
         {
-            std::wstring sampleText =
-                L"In modern cloud computing, high-speed fiber networks have become ubiquitous across major cities. "
-                L"Meanwhile, the ephemeral beauty of spring blossoms reminds engineers to build resilient, responsive software.";
+            auto hasSrc = [&](const char* code) {
+                for (const auto& s : cfg_.sourceLanguages) {
+                    if (normalizeSourceLanguageCode(s) == code) return true;
+                }
+                return false;
+            };
+            std::wstring sampleText;
+            if (hasSrc("en") || cfg_.sourceLanguages.empty()) {
+                sampleText += L"In modern cloud computing, high-speed fiber networks have become ubiquitous across major cities. "
+                              L"Meanwhile, the ephemeral beauty of spring blossoms reminds engineers to build resilient, responsive software.";
+            }
+            if (hasSrc("zh")) {
+                if (!sampleText.empty()) sampleText += L"\n";
+                sampleText += L"\x6DF1\x5EA6\x5B66\x4E60\x4E2D\x7684\x795E\x7ECF\x7F51\x7EDC\x5EFA\x6A21\x5927\x5E45\x63D0\x5347\x4E86\x8DE8\x8BED\x8A00\x7FFB\x8BD1\x4E0E\x7406\x89E3\x80FD\x529B\x3002";
+            }
+            if (hasSrc("tr")) {
+                if (!sampleText.empty()) sampleText += L"\n";
+                sampleText += L"Modern yapay zeka algoritmalar\x0131, karma\x015F\x0131k metinleri ve \x00E7\x00F6z\x00FCmlemeleri h\x0131zla anlayabilir.";
+            }
+            if (sampleText.empty()) {
+                sampleText = L"Hover over any word in any language, code snippet, or equation to see instant dictionary definitions and AI context.";
+            }
+
             ComPtr<IDWriteTextLayout> lay;
             dwrite_->CreateTextLayout(sampleText.c_str(), static_cast<UINT32>(sampleText.size()),
-                                      fmtSentEn_.Get(), contentW - 40.0f, 300.0f, &lay);
+                                      fmtBody_.Get(), contentW - 40.0f, 320.0f, &lay);
             DWRITE_TEXT_METRICS m{};
             if (lay) lay->GetMetrics(&m);
             float boxH = 44.0f + m.height + 18.0f;
@@ -790,8 +879,7 @@ void MainWindow::renderToDC(HDC targetDc) {
             rt_->FillRoundedRectangle(rr, brSurface.Get());
             rt_->DrawRoundedRectangle(rr, brBorder.Get(), 1.0f);
 
-            std::wstring hdr = L"TRY HOVER LOOKUP RIGHT HERE  \x00B7  HOLD " +
-                               utf8ToWide(formatShortcut(cfg_.shortcutVks));
+            std::wstring hdr = trFmtW(uiLang, StrId::MainSandboxHeaderFmt, utf8ToWide(formatShortcut(cfg_.shortcutVks)));
             drawText(hdr, fmtBadge_.Get(), D2D1::RectF(kPadX + 20.0f, y + 15.0f, kPadX + contentW - 20.0f, y + 34.0f), brAccentTxt.Get());
             if (lay) {
                 rt_->DrawTextLayout(D2D1::Point2F(kPadX + 20.0f, y + 40.0f), lay.Get(), brPrimary.Get());
@@ -799,14 +887,37 @@ void MainWindow::renderToDC(HDC targetDc) {
             y += boxH + 20.0f;
         }
 
-        // Quick-click example word chips
+        // Quick-click example word chips (multilingual based on user's source languages)
         {
-            drawText(L"QUICK LOOKUP EXAMPLES", fmtBadge_.Get(), D2D1::RectF(kPadX, y, kPadX + 260.0f, y + 20.0f), brMuted.Get());
+            drawText(trW(uiLang, StrId::MainQuickExamples), fmtBadge_.Get(), D2D1::RectF(kPadX, y, kPadX + 320.0f, y + 20.0f), brMuted.Get());
             y += 24.0f;
-            static const char* kSamples[] = { "ephemeral", "ubiquitous", "serendipity", "resilient", "pragmatic" };
+            std::vector<std::string> samples;
+            auto hasSrc = [&](const char* code) {
+                for (const auto& s : cfg_.sourceLanguages) {
+                    if (normalizeSourceLanguageCode(s) == code) return true;
+                }
+                return false;
+            };
+            if (hasSrc("en") || cfg_.sourceLanguages.empty()) {
+                samples.push_back("ephemeral");
+                samples.push_back("ubiquitous");
+                samples.push_back("resilient");
+            }
+            if (hasSrc("zh")) {
+                samples.push_back("\xE7\xA5\x9E\xE7\xBB\x8F\xE7\xBD\x91\xE7\xBB\x9C");
+                samples.push_back("\xE5\xBB\xBA\xE6\xA8\xA1");
+            }
+            if (hasSrc("tr")) {
+                samples.push_back("dayan\xC4\xB1kl\xC4\xB1");
+                samples.push_back("\xC3\xA7\xC3\xB6z\xC3\xBCmleme");
+            }
+            if (samples.size() < 4) {
+                samples.push_back("serendipity");
+                samples.push_back("pragmatic");
+            }
             float cx = kPadX;
-            for (int i = 0; i < static_cast<int>(std::size(kSamples)); ++i) {
-                std::string s = kSamples[i];
+            for (int i = 0; i < static_cast<int>(samples.size()); ++i) {
+                std::string s = samples[i];
                 std::wstring ws = utf8ToWide(s);
                 ComPtr<IDWriteTextLayout> tl;
                 dwrite_->CreateTextLayout(ws.c_str(), static_cast<UINT32>(ws.size()), fmtSmall_.Get(), 200.0f, 24.0f, &tl);
@@ -829,7 +940,7 @@ void MainWindow::renderToDC(HDC targetDc) {
 
         // Recent lookup history
         if (!history_.empty()) {
-            drawText(L"RECENT", fmtBadge_.Get(), D2D1::RectF(kPadX, y, kPadX + 200.0f, y + 20.0f), brMuted.Get());
+            drawText(trW(uiLang, StrId::MainRecent), fmtBadge_.Get(), D2D1::RectF(kPadX, y, kPadX + 200.0f, y + 20.0f), brMuted.Get());
             y += 24.0f;
             float cx = kPadX;
             for (int i = 0; i < static_cast<int>(history_.size()); ++i) {
@@ -893,7 +1004,7 @@ void MainWindow::renderToDC(HDC targetDc) {
 
             // Lemma badge optically centered on headword (clickable to jump to lemma entry)
             float afterHwX = kPadX + 20.0f + hwm.width + 10.0f;
-            if (dict_.found && !dict_.lemma.empty() && toLowerAscii(dict_.lemma) != toLowerAscii(dict_.headword)) {
+            if (dict_.found && !dict_.lemma.empty() && toLowerUtf8(dict_.lemma) != toLowerUtf8(dict_.headword)) {
                 std::wstring lw = L"\x2190 " + utf8ToWide(dict_.lemma);
                 ComPtr<IDWriteTextLayout> ll;
                 dwrite_->CreateTextLayout(lw.c_str(), static_cast<UINT32>(lw.size()), fmtBadge_.Get(), 220.0f, 22.0f, &ll);
@@ -942,7 +1053,7 @@ void MainWindow::renderToDC(HDC targetDc) {
                     rt_->DrawTextLayout(D2D1::Point2F(tx + 7.0f, ty), tl.Get(), brMuted.Get());
                 }
             } else if (wordMissingReplacedByAi) {
-                std::wstring tg = L"AI \x91CA\x4E49"; // "AI 释义"
+                std::wstring tg = trW(uiLang, StrId::MainWordAiBadge);
                 ComPtr<IDWriteTextLayout> tl;
                 dwrite_->CreateTextLayout(tg.c_str(), static_cast<UINT32>(tg.size()), fmtBadge_.Get(), 100.0f, 22.0f, &tl);
                 if (tl) {
@@ -999,9 +1110,7 @@ void MainWindow::renderToDC(HDC targetDc) {
                     dy += sr.h + kSenseRowGap;
                 }
             } else if (!wordMissingReplacedByAi) {
-                std::wstring hint = aiLoading_
-                    ? L"\x672C\x5730\x8BCD\x5178\x672A\x6536\x5F55\x8BE5\x8BCD\xFF0C\x6B63\x5728\x83B7\x53D6 AI \x8BED\x5883\x91CA\x4E49\x2026"
-                    : L"\x672C\x5730\x8BCD\x5178\x672A\x6536\x5F55\x8BE5\x8BCD \x2014 \x6309 Enter \x6216\x70B9\x51FB Lookup \x83B7\x53D6 AI \x8BED\x5883\x91CA\x4E49\x3002";
+                std::wstring hint = trW(uiLang, aiLoading_ ? StrId::MainWordMissingLoading : StrId::MainWordMissingHint);
                 ComPtr<IDWriteTextLayout> hl;
                 dwrite_->CreateTextLayout(hint.c_str(), static_cast<UINT32>(hint.size()), fmtBody_.Get(), contentW - 56.0f, 48.0f, &hl);
                 if (hl) {
@@ -1026,14 +1135,16 @@ void MainWindow::renderToDC(HDC targetDc) {
                 D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(kPadX, cardTop, kPadX + contentW, cardTop + cardH), ui::kRadiusCard, ui::kRadiusCard);
                 rt_->FillRoundedRectangle(rr, brSurface.Get());
                 rt_->DrawRoundedRectangle(rr, brBorder.Get(), 1.0f);
-                drawText(L"AI Context & Translation", fmtSection_.Get(), D2D1::RectF(kPadX + 20.0f, cardTop + 16.0f, kPadX + 260.0f, cardTop + 36.0f), brAccentTxt.Get());
+                drawText(trW(uiLang, StrId::MainAiCardLoadingTitle), fmtSection_.Get(), D2D1::RectF(kPadX + 20.0f, cardTop + 16.0f, kPadX + 300.0f, cardTop + 36.0f), brAccentTxt.Get());
                 std::string effModel = cfg_.ai.effectivePrimaryModel();
-                drawText(L"Analyzing with " + utf8ToWide(effModel.empty() ? "AI" : effModel) + L"...",
+                drawText(trFmtW(uiLang, StrId::MainAiAnalyzingFmt, utf8ToWide(effModel.empty() ? "AI" : effModel)),
                          fmtBody_.Get(), D2D1::RectF(kPadX + 20.0f, cardTop + 40.0f, kPadX + contentW - 20.0f, cardTop + 64.0f), brMuted.Get());
                 y = cardTop + cardH + 16.0f;
             } else if (hasAi_ && ai_.ok) {
                 ComPtr<IDWriteTextLayout> ctxLay, enLay, zhLay;
                 std::vector<ui::HighlightRange16> enHl, zhHl;
+                const bool srcIsCjk = isCjkDominantUtf8(ai_.sentence.text);
+                const bool trIsCjk = isCjkDominantUtf8(ai_.translation.text);
 
                 const float boxPadX = 14.0f;
                 const float boxPadY = 12.0f;
@@ -1042,7 +1153,7 @@ void MainWindow::renderToDC(HDC targetDc) {
                 if (!ai_.contextMeaning.empty()) {
                     std::wstring cw = isSingleWord
                         ? utf8ToWide(ai_.contextMeaning)
-                        : (L"\x6CE8 \x00B7 " + utf8ToWide(ai_.contextMeaning)); // "注 · ..."
+                        : (trW(uiLang, StrId::MainNotePrefix) + utf8ToWide(ai_.contextMeaning));
                     dwrite_->CreateTextLayout(cw.c_str(), static_cast<UINT32>(cw.size()), fmtBody_.Get(), innerW, 300.0f, &ctxLay);
                 }
 
@@ -1055,7 +1166,8 @@ void MainWindow::renderToDC(HDC targetDc) {
                 if (hasEn) {
                     std::wstring ew = utf8ToWide(ai_.sentence.text);
                     const float enMaxW = std::max(140.0f, boxInnerW - 28.0f);
-                    dwrite_->CreateTextLayout(ew.c_str(), static_cast<UINT32>(ew.size()), fmtSentEn_.Get(), enMaxW, 500.0f, &enLay);
+                    dwrite_->CreateTextLayout(ew.c_str(), static_cast<UINT32>(ew.size()),
+                                              srcIsCjk ? fmtDef_.Get() : fmtSentEn_.Get(), enMaxW, 500.0f, &enLay);
                     enHl = ui::buildCleanHighlightRanges16(ai_.sentence.text, ai_.sentence.highlights);
                     if (enLay) {
                         for (const auto& r : enHl) enLay->SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD, { r.start, r.length });
@@ -1068,7 +1180,8 @@ void MainWindow::renderToDC(HDC targetDc) {
                 }
                 if (hasZh) {
                     std::wstring zw = utf8ToWide(ai_.translation.text);
-                    dwrite_->CreateTextLayout(zw.c_str(), static_cast<UINT32>(zw.size()), fmtDef_.Get(), boxInnerW, 500.0f, &zhLay);
+                    dwrite_->CreateTextLayout(zw.c_str(), static_cast<UINT32>(zw.size()),
+                                              trIsCjk ? fmtDef_.Get() : fmtSentEn_.Get(), boxInnerW, 500.0f, &zhLay);
                     zhHl = ui::buildCleanHighlightRanges16(ai_.translation.text, ai_.translation.highlights);
                     if (zhLay) {
                         for (const auto& r : zhHl) zhLay->SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD, { r.start, r.length });
@@ -1080,9 +1193,6 @@ void MainWindow::renderToDC(HDC targetDc) {
                 }
                 float sentenceBoxH = (hasEn || hasZh) ? (boxInnerH + boxPadY) : 0.0f;
 
-                // Layout vertical order:
-                // - Single word: contextual meaning first -> inset bilingual example card
-                // - Full sentence: inset bilingual translation card first -> optional nuance note below
                 float cy = cardTop + 48.0f;
                 float ctxY = 0.0f;
                 float boxY = 0.0f;
@@ -1115,17 +1225,17 @@ void MainWindow::renderToDC(HDC targetDc) {
                 rt_->DrawRoundedRectangle(rr, brBorder.Get(), 1.0f);
 
                 // Card header row (optically aligned left title + right provider/speaker/Copy)
-                std::wstring title = isSingleWord ? L"\x8BED\x5883\x4E0E\x4F8B\x53E5\x7FFB\x8BD1" : L"\x6574\x53E5\x7FFB\x8BD1";
+                std::wstring title = trW(uiLang, isSingleWord ? StrId::MainAiWordHeader : StrId::MainAiSentenceHeader);
                 ComPtr<IDWriteTextLayout> titleLay;
-                dwrite_->CreateTextLayout(title.c_str(), static_cast<UINT32>(title.size()), fmtSection_.Get(), 220.0f, 22.0f, &titleLay);
+                dwrite_->CreateTextLayout(title.c_str(), static_cast<UINT32>(title.size()), fmtSection_.Get(), 260.0f, 22.0f, &titleLay);
                 float hdrTop = cardTop + 17.0f;
                 float hdrMidY = hdrTop + getOpticalMidOffset(titleLay.Get(), kFontSection, 0.35f);
                 if (titleLay) rt_->DrawTextLayout(D2D1::Point2F(kPadX + 20.0f, hdrTop), titleLay.Get(), brAccentTxt.Get());
 
-                copyAiBtnRect_ = { kPadX + contentW - 76.0f, hdrMidY - 12.0f, kPadX + contentW - 20.0f, hdrMidY + 12.0f };
+                copyAiBtnRect_ = { kPadX + contentW - 84.0f, hdrMidY - 12.0f, kPadX + contentW - 20.0f, hdrMidY + 12.0f };
                 rt_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(copyAiBtnRect_.left, copyAiBtnRect_.top, copyAiBtnRect_.right, copyAiBtnRect_.bottom), 6.0f, 6.0f),
                                           copiedToast_ ? brAccentSoft.Get() : (hoveredCtrl_ == 8 ? brCtrlHov.Get() : brCtrl.Get()));
-                drawCenteredText(copiedToast_ ? L"Copied" : L"Copy", fmtBadge_.Get(), copyAiBtnRect_,
+                drawCenteredText(trW(uiLang, copiedToast_ ? StrId::Copied : StrId::Copy), fmtBadge_.Get(), copyAiBtnRect_,
                                  copiedToast_ ? brAccentTxt.Get() : brSec.Get());
 
                 if (!ai_.providerLabel.empty()) {
@@ -1144,11 +1254,11 @@ void MainWindow::renderToDC(HDC targetDc) {
                 if (isSingleWord) {
                     if (ctxLay) rt_->DrawTextLayout(D2D1::Point2F(kPadX + 20.0f, ctxY), ctxLay.Get(), brPrimary.Get());
                     if (sentenceBoxH > 0.0f) {
-                        drawInsetSentenceBox(kPadX + 20.0f, boxY, innerW, enLay.Get(), enHl, enRelY, zhLay.Get(), zhHl, zhRelY, sentenceBoxH);
+                        drawInsetSentenceBox(kPadX + 20.0f, boxY, innerW, enLay.Get(), enHl, enRelY, srcIsCjk, zhLay.Get(), zhHl, zhRelY, trIsCjk, sentenceBoxH);
                     }
                 } else {
                     if (sentenceBoxH > 0.0f) {
-                        drawInsetSentenceBox(kPadX + 20.0f, boxY, innerW, enLay.Get(), enHl, enRelY, zhLay.Get(), zhHl, zhRelY, sentenceBoxH);
+                        drawInsetSentenceBox(kPadX + 20.0f, boxY, innerW, enLay.Get(), enHl, enRelY, srcIsCjk, zhLay.Get(), zhHl, zhRelY, trIsCjk, sentenceBoxH);
                     }
                     if (ctxLay) rt_->DrawTextLayout(D2D1::Point2F(kPadX + 20.0f, ctxY), ctxLay.Get(), brSec.Get());
                 }
@@ -1159,11 +1269,11 @@ void MainWindow::renderToDC(HDC targetDc) {
                 D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(kPadX, cardTop, kPadX + contentW, cardTop + cardH), ui::kRadiusCard, ui::kRadiusCard);
                 rt_->FillRoundedRectangle(rr, brSurface.Get());
                 rt_->DrawRoundedRectangle(rr, brBorder.Get(), 1.0f);
-                drawText(L"AI Translation Unavailable", fmtSection_.Get(), D2D1::RectF(kPadX + 20.0f, cardTop + 16.0f, kPadX + 260.0f, cardTop + 36.0f), brMuted.Get());
+                drawText(trW(uiLang, StrId::MainAiUnavailable), fmtSection_.Get(), D2D1::RectF(kPadX + 20.0f, cardTop + 16.0f, kPadX + 320.0f, cardTop + 36.0f), brMuted.Get());
                 drawText(utf8ToWide(ai_.errorMessage), fmtSmall_.Get(), D2D1::RectF(kPadX + 20.0f, cardTop + 40.0f, kPadX + contentW - 20.0f, cardTop + 60.0f), brMuted.Get());
                 y = cardTop + cardH + 16.0f;
             } else if (!isSingleWord) {
-                drawText(L"Press Enter or click Translate to translate this sentence.",
+                drawText(trW(uiLang, StrId::MainSentencePressEnter),
                          fmtBody_.Get(), D2D1::RectF(kPadX + 4.0f, cardTop + 6.0f, kPadX + contentW, cardTop + 32.0f), brMuted.Get());
                 y = cardTop + 40.0f;
             }
@@ -1259,8 +1369,9 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 hwnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_MAIN_SEARCH_EDIT)),
                 hInst_, nullptr);
             if (searchEdit_) {
+                std::wstring cue = trW(resolveUiLanguage(cfg_.uiLanguage), StrId::MainSearchCue);
                 SendMessageW(searchEdit_, EM_SETCUEBANNER, TRUE,
-                             reinterpret_cast<LPARAM>(L"Type a word or sentence to look up / translate..."));
+                             reinterpret_cast<LPARAM>(cue.c_str()));
                 SetWindowSubclass(searchEdit_, editSubProc, 1, reinterpret_cast<DWORD_PTR>(this));
             }
             tooltip_ = CreateWindowExW(
@@ -1348,6 +1459,7 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             else if (settingsBtnRect_.contains(x, y)) nextCtrl = 4;
             else if (y > kHeaderH) {
                 if (!previewBtnRect_.empty() && previewBtnRect_.contains(x, ys)) nextCtrl = 5;
+                else if (!setupGuideBtnRect_.empty() && setupGuideBtnRect_.contains(x, ys)) nextCtrl = 10;
                 else if (!wordSpeakerRect_.empty() && wordSpeakerRect_.contains(x, ys)) nextCtrl = 6;
                 else if (!sentSpeakerRect_.empty() && sentSpeakerRect_.contains(x, ys)) nextCtrl = 7;
                 else if (!copyAiBtnRect_.empty() && copyAiBtnRect_.contains(x, ys)) nextCtrl = 8;
@@ -1412,6 +1524,8 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             } else if (y > kHeaderH) {
                 if (!previewBtnRect_.empty() && previewBtnRect_.contains(x, ys)) {
                     if (cbs_.onPreviewPopup) cbs_.onPreviewPopup();
+                } else if (!setupGuideBtnRect_.empty() && setupGuideBtnRect_.contains(x, ys)) {
+                    if (cbs_.onOpenOnboarding) cbs_.onOpenOnboarding();
                 } else if (!wordSpeakerRect_.empty() && wordSpeakerRect_.contains(x, ys)) {
                     if (cbs_.onSpeak) {
                         std::string word = (dict_.found && !dict_.headword.empty()) ? dict_.headword : currentQuery_;

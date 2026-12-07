@@ -1,5 +1,6 @@
 #pragma once
 
+#include "common/i18n.h"
 #include "common/types.h"
 #include "ui/typography.h"
 
@@ -130,14 +131,18 @@ struct ResolvedFontFamilies {
     std::wstring display;
     std::wstring ui;
     std::wstring cjk;
+    std::wstring uiLocale = L"en-us";
+    std::wstring cjkLocale = L"zh-cn";
+    bool isCjkPrimary = false;
 
     const wchar_t* familyFor(FontSlot slot) const;
-    static const wchar_t* localeFor(FontSlot slot);
+    const wchar_t* localeFor(FontSlot slot) const;
 };
 
 std::wstring pickLatinFontFamily(IDWriteFactory* dwrite, bool display);
-std::wstring pickCjkFontFamily(IDWriteFactory* dwrite);
-ResolvedFontFamilies resolveFontFamilies(IDWriteFactory* dwrite);
+std::wstring pickCjkFontFamily(IDWriteFactory* dwrite, UiLang uiLang = UiLang::ZhHans);
+const wchar_t* preferredEditFontForUiLang(UiLang uiLang);
+ResolvedFontFamilies resolveFontFamilies(IDWriteFactory* dwrite, UiLang uiLang = UiLang::En);
 DWRITE_FONT_WEIGHT toDWriteWeight(TextWeight weight);
 
 bool createTextFormat(IDWriteFactory* dwrite,

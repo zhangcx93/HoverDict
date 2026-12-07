@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ai/local_runtime.h"
+#include "common/i18n.h"
 #include "common/types.h"
 #include "ui/settings/native_modal_dialog.h"
 
@@ -52,7 +53,8 @@ public:
               const AdvancedSettingsDraft& initial,
               const HardwareAccelInventory& hwInv,
               AcceptCallback onAccept,
-              ClosedCallback onClosed = nullptr);
+              ClosedCallback onClosed = nullptr,
+              UiLang uiLang = UiLang::En);
 
     void updateHardwareInventory(const HardwareAccelInventory& hwInv);
 
@@ -86,6 +88,7 @@ private:
 
     AdvancedSettingsDraft draft_;
     HardwareAccelInventory hwInv_;
+    UiLang uiLang_ = UiLang::En;
     AcceptCallback onAccept_;
     ClosedCallback onClosed_;
     std::shared_ptr<Mailbox> mailbox_;

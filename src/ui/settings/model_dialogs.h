@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ai/model_manager.h"
+#include "common/i18n.h"
 #include "ui/settings/native_modal_dialog.h"
 
 #include <functional>
@@ -23,7 +24,8 @@ public:
               HWND owner,
               bool dark,
               SubmitCallback onSubmit,
-              ClosedCallback onClosed = nullptr);
+              ClosedCallback onClosed = nullptr,
+              UiLang uiLang = UiLang::En);
 
 private:
     void onCreateControls() override;
@@ -40,6 +42,7 @@ private:
 
     SubmitCallback onSubmit_;
     ClosedCallback onClosed_;
+    UiLang uiLang_ = UiLang::En;
     int roleIdx_ = 0; // 0=VLM, 1=TranslatorOnly
     bool dedicatedMt_ = false;
     std::wstring errorText_;
@@ -64,7 +67,8 @@ public:
               bool dark,
               const InstalledModel& model,
               ConfirmCallback onConfirm,
-              ClosedCallback onClosed = nullptr);
+              ClosedCallback onClosed = nullptr,
+              UiLang uiLang = UiLang::En);
 
 private:
     void onCreateControls() override;
@@ -78,6 +82,7 @@ private:
     InstalledModel model_;
     ConfirmCallback onConfirm_;
     ClosedCallback onClosed_;
+    UiLang uiLang_ = UiLang::En;
     std::wstring errorText_;
 };
 

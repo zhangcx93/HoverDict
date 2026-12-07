@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ai/local_runtime.h"
+#include "common/i18n.h"
 #include "common/types.h"
 #include "common/utf8.h"
 
@@ -13,15 +15,16 @@ namespace settings_ui {
 
 constexpr UINT WM_APP_SETTINGS_ASYNC = WM_APP + 52;
 
-constexpr float kTitleBarH = 38.0f;
-constexpr float kHeaderH = 92.0f;
-constexpr float kFooterH = 56.0f;
-constexpr float kBodyPadX = 22.0f;
-constexpr float kCardPadX = 18.0f;
-constexpr float kCardPadY = 14.0f;
-constexpr float kCardGap = 14.0f;
-constexpr float kInputH = 32.0f;
-constexpr float kDropItemH = 38.0f;
+constexpr float kTitleBarH = 40.0f;
+constexpr float kHeaderH = 100.0f;
+constexpr float kFooterH = 62.0f;
+constexpr float kBodyPadX = 28.0f;
+constexpr float kCardPadX = 22.0f;
+constexpr float kCardPadY = 18.0f;
+constexpr float kCardGap = 18.0f;
+constexpr float kInputH = 34.0f;
+constexpr float kDropItemH = 44.0f;
+constexpr float kDropItemCompactH = 32.0f;
 
 enum EditId : int {
     IDE_HOLD_MS = 4201,
@@ -39,6 +42,7 @@ enum EditId : int {
 enum ActionKind : int {
     ACT_NONE = 0,
     ACT_NAV_TAB,
+    ACT_SIDEBAR_STORAGE,
     ACT_OPEN_ADVANCED,
     ACT_OPEN_ADD_MANUAL,
     ACT_OPEN_MODELS_FOLDER,
@@ -65,17 +69,23 @@ enum ActionKind : int {
     ACT_MARKET_TOGGLE_MT,
     ACT_MARKET_DOWNLOAD,
     ACT_SHORTCUT_DROP,
+    ACT_UI_LANG_DROP,
+    ACT_SOURCE_LANG_CHIP,
     ACT_TARGET_LANG_DROP,
     ACT_THEME_SEG,
     ACT_TTS_ACCENT_SEG,
     ACT_TOGGLE_PREFETCH,
     ACT_TOGGLE_AUTOREAD,
     ACT_TOGGLE_AUTODISMISS,
+    ACT_RUN_SETUP_GUIDE,
     ACT_DICT_SELECT,
     ACT_DICT_ADD,
     ACT_DICT_REMOVE,
     ACT_DICT_UP,
     ACT_DICT_DOWN,
+    ACT_DICT_DOWNLOAD,
+    ACT_DICT_CANCEL_DL,
+    ACT_OPEN_DICT_CATALOG,
     ACT_SAVE,
     ACT_CANCEL
 };
@@ -100,23 +110,8 @@ inline const std::vector<ShortcutPreset>& shortcutPresets() {
     return kPresets;
 }
 
-struct TargetLangPreset {
-    const char* value;
-    const wchar_t* label;
-};
-
-inline const std::vector<TargetLangPreset>& targetLangPresets() {
-    static const std::vector<TargetLangPreset> kLangs = {
-        { "Simplified Chinese",  L"Simplified Chinese (\x7B80\x4F53\x4E2D\x6587)" },
-        { "Traditional Chinese", L"Traditional Chinese (\x7E41\x9AD4\x4E2D\x6587)" },
-        { "Japanese",            L"Japanese (\x65E5\x672C\x8A9E)" },
-        { "Korean",              L"Korean (\xD55C\xAD6D\xC5B4)" },
-        { "English",             L"English" },
-        { "French",              L"French (Fran\x00E7" L"ais)" },
-        { "German",              L"German (Deutsch)" },
-        { "Spanish",             L"Spanish (Espa\x00F1ol)" }
-    };
-    return kLangs;
+inline const std::vector<hoverdict::TargetLangPreset>& targetLangPresets() {
+    return hoverdict::targetLanguagePresets();
 }
 
 struct EndpointPreset {
@@ -153,12 +148,56 @@ inline const wchar_t* providerDisplayNameW(AiProvider p) {
     return L"Built-in Local (llama.cpp)";
 }
 
+inline std::wstring providerDisplayNameLocalized(UiLang lang, AiProvider p) {
+    switch (p) {
+        case AiProvider::BuiltinLocal:  return trW(lang, StrId::SetProvBuiltinTitle);
+        case AiProvider::ExternalLocal: return trW(lang, StrId::SetProvExternalTitle);
+        case AiProvider::CloudApi:      return trW(lang, StrId::SetProvCloudTitle);
+        case AiProvider::Off:           return trW(lang, StrId::SetProvOffTitle);
+    }
+    return trW(lang, StrId::SetProvBuiltinTitle);
+}
+
 inline std::string accelDisplayTag(const std::string& mode) {
     std::string m = toLowerAscii(trimAscii(mode));
     if (m == "gpu") return "GPU";
     if (m == "npu") return "NPU";
     if (m == "cpu") return "CPU Only";
     return "Auto";
+}
+
+inline std::wstring accelDisplayTagLocalized(UiLang lang, const std::string& mode) {
+    std::string m = toLowerAscii(trimAscii(mode));
+    if (m == "gpu") return L"GPU";
+    if (m == "npu") return L"NPU";
+    if (m == "cpu") return trW(lang, StrId::SetAccelCpuOnly);
+    return trW(lang, StrId::Auto);
+}
+
+inline std::wstring formatHwSummaryLocalized(UiLang lang, const HardwareAccelInventory& inv) {
+    if (!inv.probed) return trW(lang, StrId::SetHwProbing);
+    std::wstring gpuPart = inv.hasRuntimeGpu()
+        ? (L"GPU: " + utf8ToWide(inv.primaryGpuDesc()) + L" (" + utf8ToWide(inv.primaryGpuId()) + L")")
+        : trW(lang, StrId::SetHwGpuNone);
+    if (gpuPart.size() > 54) {
+        std::string d = inv.primaryGpuDesc();
+        size_t lp = d.find('(');
+        if (lp != std::string::npos && lp > 4) d = trimAscii(d.substr(0, lp));
+        gpuPart = L"GPU: " + utf8ToWide(d) + L" (" + utf8ToWide(inv.primaryGpuId()) + L")";
+    }
+
+    std::wstring npuPart;
+    if (inv.hasRuntimeNpu()) {
+        std::string d = inv.primaryNpuDesc();
+        size_t lp = d.find('(');
+        if (lp != std::string::npos && lp > 4) d = trimAscii(d.substr(0, lp));
+        npuPart = L"NPU: " + utf8ToWide(d) + L" (" + utf8ToWide(inv.primaryNpuId()) + L")";
+    } else if (inv.hasSystemNpu()) {
+        npuPart = L"NPU: " + utf8ToWide(inv.systemNpuNames[0]) + L" (" + trW(lang, StrId::SetHwNeedsNpuRuntime) + L")";
+    } else {
+        npuPart = trW(lang, StrId::SetHwNpuNone);
+    }
+    return gpuPart + L"  \x00B7  " + npuPart;
 }
 
 inline int accelModeToIdx(const std::string& mode) {

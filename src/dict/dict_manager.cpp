@@ -141,6 +141,22 @@ DictEntry DictManager::lookup(const std::string& rawWord) const {
     result.queriedWord = rawWord;
 
     auto candidates = generateLemmaCandidates(rawWord);
+    // Also add proper UTF-8 lowercased & Turkish lowercased forms for non-ASCII words
+    // (e.g. "İstanbul" -> "istanbul", "Güneş" -> "güneş", "Işık" -> "ışık", Chinese words as-is).
+    auto appendUnique = [&](const std::string& cand) {
+        if (cand.empty()) return;
+        if (std::find(candidates.begin(), candidates.end(), cand) == candidates.end()) {
+            candidates.push_back(cand);
+        }
+    };
+    std::string trimmed = trimAscii(rawWord);
+    std::string lowUtf8 = toLowerUtf8(trimmed, false);
+    if (!lowUtf8.empty() && !candidates.empty() && candidates[0] != lowUtf8) {
+        // Prioritize true Unicode lowercase at front for exact non-ASCII lookups
+        candidates.insert(candidates.begin(), lowUtf8);
+    }
+    std::string lowTr = toLowerUtf8(trimmed, true);
+    appendUnique(lowTr);
     if (candidates.empty()) return result;
 
     const std::string& exactLower = candidates[0];
@@ -156,6 +172,7 @@ DictEntry DictManager::lookup(const std::string& rawWord) const {
         }
         if (isPureInflectionStub(hit) && !baseHit.senses.empty()) {
             hit.senses = baseHit.senses;
+            if (hit.enSenses.empty()) hit.enSenses = baseHit.enSenses;
             hit.lemma = baseHit.headword;
             if (hit.phonetic.empty()) hit.phonetic = baseHit.phonetic;
         }

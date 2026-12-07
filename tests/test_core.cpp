@@ -1,4 +1,5 @@
 #include "common/config.h"
+#include "common/i18n.h"
 #include "common/json_lite.h"
 #include "common/types.h"
 #include "common/utf8.h"
@@ -7,6 +8,7 @@
 #include "ai/local_runtime.h"
 #include "ai/model_manager.h"
 #include "common/log.h"
+#include "dict/dict_downloader.h"
 #include "dict/dict_manager.h"
 #include "dict/hdict_reader.h"
 #include "dict/lemmatizer.h"
@@ -1385,7 +1387,7 @@ static void testMixedCjkOcrAndHoverPrecision() {
     EXPECT_TRUE(!looksLikeMojibakeToken("AlphaFold3"));
     EXPECT_TRUE(!looksLikeMojibakeToken("Qwen3-VL-4B"));
     EXPECT_TRUE(!looksLikeMojibakeToken("Astra\xE5\xBB\xBA\xE6\xA8\xA1")); // Astra建模
-    EXPECT_EQ(cleanLookupToken("Poincar\xC3\xA9"), std::string("Poincar"));
+    EXPECT_EQ(cleanLookupToken("Poincar\xC3\xA9"), std::string("Poincar\xC3\xA9"));
     EXPECT_EQ(cleanLookupToken("Mercor\\"), std::string("Mercor"));
     EXPECT_EQ(cleanLookupToken("Surge*"), std::string("Surge"));
     EXPECT_EQ(cleanLookupToken("Windsurf%"), std::string("Windsurf"));
@@ -1737,6 +1739,42 @@ static void testNonBlockingRuntimeHelpers() {
     EXPECT_EQ(LocalRuntimeManager::managedSubprocessPriorityClass(),
               static_cast<DWORD>(BELOW_NORMAL_PRIORITY_CLASS));
 
+    // 2b) Managed llama-server environment block disables Vulkan host-visible BAR VRAM contention
+    // by default (preventing 110-360ms WDDM/DWM compositor stalls) while honoring explicit user overrides.
+    {
+        auto unpackEnv = [](const std::vector<wchar_t>& blk) {
+            std::vector<std::wstring> out;
+            size_t i = 0;
+            while (i < blk.size() && blk[i] != L'\0') {
+                std::wstring s(&blk[i]);
+                i += s.size() + 1;
+                out.push_back(std::move(s));
+            }
+            return out;
+        };
+
+        auto blkDefault = buildManagedLlamaEnvBlock({ L"Z_VAR=1", L"PATH=C:\\Windows", L"A_VAR=ok" });
+        EXPECT_TRUE(blkDefault.size() >= 2 && blkDefault[blkDefault.size() - 1] == L'\0' &&
+                    blkDefault[blkDefault.size() - 2] == L'\0');
+        auto itemsDefault = unpackEnv(blkDefault);
+        EXPECT_EQ(itemsDefault.size(), static_cast<size_t>(4));
+        EXPECT_TRUE(std::find(itemsDefault.begin(), itemsDefault.end(),
+                              L"GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1") != itemsDefault.end());
+        // Sorted case-insensitively as required by Win32 Unicode environment blocks
+        EXPECT_TRUE(itemsDefault[0] == L"A_VAR=ok");
+        EXPECT_TRUE(itemsDefault[1] == L"GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1");
+        EXPECT_TRUE(itemsDefault[2] == L"PATH=C:\\Windows");
+        EXPECT_TRUE(itemsDefault[3] == L"Z_VAR=1");
+
+        auto blkOverride = buildManagedLlamaEnvBlock({ L"PATH=C:\\Windows", L"ggml_vk_disable_host_visible_vidmem=0" });
+        auto itemsOverride = unpackEnv(blkOverride);
+        EXPECT_EQ(itemsOverride.size(), static_cast<size_t>(2));
+        EXPECT_TRUE(std::find(itemsOverride.begin(), itemsOverride.end(),
+                              L"GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1") == itemsOverride.end());
+        EXPECT_TRUE(std::find(itemsOverride.begin(), itemsOverride.end(),
+                              L"ggml_vk_disable_host_visible_vidmem=0") != itemsOverride.end());
+    }
+
     // 3) Unprobed Auto launch omits --device and uses flash-attn auto so boot needs no extra subprocess
     ml.accelMode = "auto";
     HardwareAccelInventory unprobed;
@@ -1810,6 +1848,492 @@ static void testNonBlockingRuntimeHelpers() {
     EXPECT_TRUE(stopMs < 50.0);
 }
 
+void testI18nAndDefaults() {
+    // 1) All 13 major UI languages have non-empty strings across core StrIds
+    const StrId keyIds[] = {
+        StrId::Ok, StrId::Cancel, StrId::SaveAndApply, StrId::Settings,
+        StrId::TraySetupGuide, StrId::PopupFallbackTitle, StrId::PopupFallbackLoading,
+        StrId::PopupFallbackFailed, StrId::PopupAiHeader, StrId::SetLblUiLanguage,
+        StrId::SetLblSourceLanguages, StrId::SetLblTargetLanguage, StrId::OnbWindowTitle,
+        StrId::OnbStep1Title, StrId::OnbStep2Title, StrId::OnbStep3Title, StrId::OnbStep4Title,
+        StrId::OnbBtnStart
+    };
+    for (size_t li = 0; li < kUiLangCount; ++li) {
+        UiLang lang = static_cast<UiLang>(li);
+        for (StrId id : keyIds) {
+            const char* s = trUtf8(lang, id);
+            EXPECT_TRUE(s != nullptr && s[0] != '\0');
+            std::wstring ws = trW(lang, id);
+            EXPECT_TRUE(!ws.empty());
+        }
+    }
+
+    // 2) BCP-47 UI language parsing & formatting
+    EXPECT_TRUE(parseUiLanguageCode("en-US") == UiLang::En);
+    EXPECT_TRUE(parseUiLanguageCode("zh-CN") == UiLang::ZhHans);
+    EXPECT_TRUE(parseUiLanguageCode("zh-Hans") == UiLang::ZhHans);
+    EXPECT_TRUE(parseUiLanguageCode("zh-TW") == UiLang::ZhHant);
+    EXPECT_TRUE(parseUiLanguageCode("tr-TR") == UiLang::Tr);
+    EXPECT_TRUE(parseUiLanguageCode("ar-SA") == UiLang::Ar);
+    EXPECT_TRUE(parseUiLanguageCode("ja-JP") == UiLang::Ja);
+    EXPECT_TRUE(parseUiLanguageCode("ko-KR") == UiLang::Ko);
+    EXPECT_TRUE(parseUiLanguageCode("de-DE") == UiLang::De);
+    EXPECT_TRUE(parseUiLanguageCode("fr-FR") == UiLang::Fr);
+    EXPECT_TRUE(parseUiLanguageCode("es-ES") == UiLang::Es);
+    EXPECT_TRUE(parseUiLanguageCode("ru-RU") == UiLang::Ru);
+    EXPECT_TRUE(parseUiLanguageCode("pt-BR") == UiLang::Pt);
+    EXPECT_TRUE(parseUiLanguageCode("it-IT") == UiLang::It);
+
+    EXPECT_EQ(trFmtW(UiLang::En, StrId::MainHoverActiveFmt, L"Ctrl + Alt", L"200"),
+              std::wstring(L"Hover: Ctrl + Alt \x00B7 200ms"));
+
+    // 3) Fresh-install language defaults keep uiLanguage = "auto" and onboardingCompleted = false
+    AppConfig fresh;
+    applyFreshInstallLanguageDefaults(fresh);
+    EXPECT_EQ(fresh.uiLanguage, std::string("auto"));
+    EXPECT_TRUE(!fresh.onboardingCompleted);
+    EXPECT_TRUE(!fresh.sourceLanguages.empty());
+    EXPECT_TRUE(!fresh.targetLanguage.empty());
+
+    // 4) Specific defaults for Chinese, Turkish, English system locales
+    EXPECT_EQ(defaultTargetLanguageForUiLang(UiLang::ZhHans), std::string("Simplified Chinese"));
+    EXPECT_EQ(defaultTargetLanguageForUiLang(UiLang::Tr), std::string("Turkish"));
+    EXPECT_EQ(defaultTargetLanguageForUiLang(UiLang::En), std::string("English"));
+    auto trSources = defaultSourceLanguagesForUiLang(UiLang::Tr);
+    EXPECT_TRUE(!trSources.empty() && trSources[0] == "en");
+}
+
+void testMultilingualConfigRoundTrip() {
+    wchar_t tmpDir[MAX_PATH]{};
+    GetTempPathW(MAX_PATH, tmpDir);
+    std::wstring cfgPath = std::wstring(tmpDir) + L"hoverdict_test_i18n_cfg.json";
+
+    AppConfig out;
+    out.uiLanguage = "tr";
+    out.sourceLanguages = { "en", "zh", "tr" };
+    out.targetLanguage = "Turkish";
+    out.onboardingCompleted = true;
+    out.dictionaries.clear();
+    EXPECT_TRUE(saveConfig(cfgPath, out));
+
+    AppConfig in;
+    EXPECT_TRUE(loadConfig(cfgPath, in));
+    EXPECT_EQ(in.uiLanguage, std::string("tr"));
+    EXPECT_EQ(in.sourceLanguages.size(), static_cast<size_t>(3));
+    EXPECT_EQ(in.sourceLanguages[0], std::string("en"));
+    EXPECT_EQ(in.sourceLanguages[1], std::string("zh"));
+    EXPECT_EQ(in.sourceLanguages[2], std::string("tr"));
+    EXPECT_EQ(in.targetLanguage, std::string("Turkish"));
+    EXPECT_TRUE(in.onboardingCompleted);
+    EXPECT_TRUE(in.dictionaries.empty());
+
+    // Legacy config without onboarding_completed must migrate to onboardingCompleted = true
+    std::wstring legacyPath = std::wstring(tmpDir) + L"hoverdict_test_legacy_cfg.json";
+    {
+        std::ofstream ofs(legacyPath, std::ios::binary);
+        ofs << R"({"enabled":true,"target_language":"Simplified Chinese","dictionaries":["dicts/ecdict.hdict"]})";
+    }
+    AppConfig legacy;
+    EXPECT_TRUE(loadConfig(legacyPath, legacy));
+    EXPECT_TRUE(legacy.onboardingCompleted);
+    EXPECT_EQ(legacy.uiLanguage, std::string("auto"));
+
+    DeleteFileW(cfgPath.c_str());
+    DeleteFileW(legacyPath.c_str());
+}
+
+void testDictDownloaderBuilders() {
+    // 1) Recommendations prioritize matching source/target pairs
+    auto recEnTr = recommendedDictIdsForConfig({ "en" }, "Turkish");
+    EXPECT_TRUE(!recEnTr.empty() && recEnTr[0] == "freedict-eng-tur");
+    auto recEnZh = recommendedDictIdsForConfig({ "en" }, "Simplified Chinese");
+    EXPECT_TRUE(!recEnZh.empty() && recEnZh[0] == "ecdict-compact");
+    auto recZhEn = recommendedDictIdsForConfig({ "zh" }, "English");
+    EXPECT_TRUE(!recZhEn.empty() && recZhEn[0] == "cc-cedict");
+    auto recTrEn = recommendedDictIdsForConfig({ "tr" }, "English");
+    EXPECT_TRUE(!recTrEn.empty() && recTrEn[0] == "freedict-tur-eng");
+
+    wchar_t tmpDir[MAX_PATH]{};
+    GetTempPathW(MAX_PATH, tmpDir);
+
+    // 2) Pure-C++ ECDICT CSV -> .hdict round-trip (verifies BOTH zh senses & enSenses!)
+    std::wstring csvPath = std::wstring(tmpDir) + L"hoverdict_test_ecdict.csv";
+    std::wstring ecHdict = std::wstring(tmpDir) + L"hoverdict_test_ecdict.hdict";
+    {
+        std::ofstream ofs(csvPath, std::ios::binary);
+        ofs << "word,phonetic,definition,translation,pos,collins,oxford,tag,bnc,frq,exchange,detail,audio\n";
+        ofs << "resilient,r\xC9\xAA'z\xC9\xAAlj\xC9\x99nt,\"a. recovering readily from adversity\",\"a. \xE6\x9C\x89\xE5\xBC\xB9\xE6\x80\xA7\xE7\x9A\x84\\na. \xE6\x9C\x89\xE9\x9F\xA7\xE6\x80\xA7\xE7\x9A\x84\",a:100,3,1,toefl gre,5000,4000,,,\n";
+    }
+    std::string err;
+    EXPECT_TRUE(buildHdictFromEcdictCsv(csvPath, ecHdict, true, nullptr, err));
+    {
+        HdictReader r;
+        EXPECT_TRUE(r.open(ecHdict));
+        DictEntry e;
+        EXPECT_TRUE(r.lookupExact("resilient", e));
+        EXPECT_TRUE(e.found);
+        EXPECT_EQ(e.headword, std::string("resilient"));
+        EXPECT_TRUE(!e.senses.empty());
+        EXPECT_TRUE(!e.enSenses.empty());
+        EXPECT_TRUE(e.enSenses[0].zh.find("recovering") != std::string::npos);
+        EXPECT_TRUE(e.tags.find("TOEFL") != std::string::npos);
+    }
+
+    // 3) Pure-C++ CC-CEDICT -> .hdict round-trip (Simplified + Traditional + Pinyin)
+    std::wstring ceHdict = std::wstring(tmpDir) + L"hoverdict_test_cedict.hdict";
+    std::string cedictSample =
+        "# CC-CEDICT sample\n"
+        "\xE7\xA5\x9E\xE7\xB6\x93\xE7\xB6\xB2\xE7\xB5\xA1 \xE7\xA5\x9E\xE7\xBB\x8F\xE7\xBD\x91\xE7\xBB\x9C [shen2 jing1 wang3 luo4] /neural network/\n"
+        "\xE5\xBB\xBA\xE6\xA8\xA1 \xE5\xBB\xBA\xE6\xA8\xA1 [jian4 mo2] /modeling/to build a model/\n";
+    EXPECT_TRUE(buildHdictFromCedictText(cedictSample, ceHdict, nullptr, err));
+    {
+        DictManager dm;
+        dm.loadFromPaths({ wideToUtf8(ceHdict) });
+        DictEntry simp = dm.lookup("\xE7\xA5\x9E\xE7\xBB\x8F\xE7\xBD\x91\xE7\xBB\x9C"); // 神经网络
+        EXPECT_TRUE(simp.found);
+        EXPECT_EQ(simp.phonetic, std::string("shen2 jing1 wang3 luo4"));
+        EXPECT_TRUE(!simp.senses.empty() && simp.senses[0].zh.find("neural network") != std::string::npos);
+
+        DictEntry trad = dm.lookup("\xE7\xA5\x9E\xE7\xB6\x93\xE7\xB6\xB2\xE7\xB5\xA1"); // 神經網絡
+        EXPECT_TRUE(trad.found);
+    }
+
+    // 4) Turkish UTF-8 case folding dictionary lookup (İstanbul / öğrenci / çözümleme)
+    std::wstring trHdict = std::wstring(tmpDir) + L"hoverdict_test_tr.hdict";
+    std::vector<HdictRawEntry> trEntries = {
+        { toLowerUtf8("\xC4\xB0stanbul", true), "\xC4\xB0stanbul", "", "", "", "Istanbul", "Istanbul" },
+        { toLowerUtf8("\xC3\xB6\xC4\x9Frenci", true), "\xC3\xB6\xC4\x9Frenci", "", "", "", "student", "student" },
+        { toLowerUtf8("\xC3\xA7\xC3\xB6z\xC3\xBCmleme", true), "\xC3\xA7\xC3\xB6z\xC3\xBCmleme", "", "", "", "analysis", "analysis" }
+    };
+    EXPECT_TRUE(writeHdictFile(trHdict, "TR-TEST", std::move(trEntries), err));
+    {
+        DictManager dm;
+        dm.loadFromPaths({ wideToUtf8(trHdict) });
+        EXPECT_TRUE(dm.lookup("\xC4\xB0STANBUL").found);
+        EXPECT_TRUE(dm.lookup("\xC3\x96\xC4\x9E" "RENC\xC4\xB0").found);
+        EXPECT_TRUE(dm.lookup("\xC3\x87\xC3\xB6z\xC3\xBCmleme").found);
+    }
+
+    DeleteFileW(csvPath.c_str());
+    DeleteFileW(ecHdict.c_str());
+    DeleteFileW(ceHdict.c_str());
+    DeleteFileW(trHdict.c_str());
+    // Verify expanded open-source catalog, FreeDict JSON parser, Source x Target filtering & localized catalog strings
+    {
+        const auto& cat = getOfficialDictCatalog();
+        EXPECT_TRUE(cat.size() >= 35);
+        EXPECT_EQ(iso639_3ToShortCode("eng"), std::string("en"));
+        EXPECT_EQ(iso639_3ToShortCode("zho"), std::string("zh"));
+        EXPECT_EQ(iso639_3ToShortCode("tur"), std::string("tr"));
+        EXPECT_EQ(iso639_3ToShortCode("deu"), std::string("de"));
+        EXPECT_EQ(targetLanguageNameToShortCode("Simplified Chinese"), std::string("zh"));
+        EXPECT_EQ(targetLanguageNameToShortCode("Turkish"), std::string("tr"));
+
+        // Source x Target filtering: EN -> TR finds eng-tur; EN -> EN matches ECDICT altTargetLang
+        auto enToTr = filterDictCatalog(cat, "en", "tr");
+        EXPECT_TRUE(!enToTr.empty());
+        EXPECT_EQ(enToTr[0].id, std::string("freedict-eng-tur"));
+
+        auto enToEn = filterDictCatalog(cat, "en", "en");
+        EXPECT_TRUE(enToEn.size() >= 2);
+        EXPECT_EQ(enToEn[0].id, std::string("ecdict-compact"));
+
+        auto srcLangs = collectDictCatalogLanguages(cat, true);
+        auto tgtLangs = collectDictCatalogLanguages(cat, false);
+        EXPECT_TRUE(srcLangs.size() >= 12);
+        EXPECT_TRUE(tgtLangs.size() >= 12);
+
+        // Parse live FreeDict JSON schema sample
+        const std::string sampleJson = R"([
+            {"name":"eng-tur","headwords":"36589","edition":"0.3","releases":[
+                {"platform":"src","size":"123","URL":"https://example/src.tar.xz"},
+                {"platform":"stardict","size":"2130360","URL":"https://download.freedict.org/dictionaries/eng-tur/0.3/freedict-eng-tur-0.3.stardict.tar.xz"}
+            ]},
+            {"name":"jpn-deu","headwords":"109546","edition":"0.2.0","releases":[
+                {"platform":"stardict","size":"4587148","URL":"https://download.freedict.org/dictionaries/jpn-deu/0.2.0/freedict-jpn-deu-0.2.0.stardict.tar.xz"}
+            ]}
+        ])";
+        std::vector<OfficialDictSpec> parsed;
+        EXPECT_TRUE(parseFreeDictDatabaseJson(sampleJson, parsed));
+        EXPECT_EQ(parsed.size(), static_cast<size_t>(2));
+        EXPECT_EQ(parsed[0].sourceLang, std::string("en"));
+        EXPECT_EQ(parsed[0].targetLang, std::string("tr"));
+        EXPECT_EQ(parsed[0].approxHeadwords, static_cast<uint32_t>(36589));
+        EXPECT_EQ(parsed[1].sourceLang, std::string("ja"));
+        EXPECT_EQ(parsed[1].targetLang, std::string("de"));
+
+        // Localized official model badges/descriptions & ALL 52 FreeDict ISO language codes
+        EXPECT_TRUE(localizedModelTierBadge(UiLang::ZhHans, "qwen3.5-9b-q4_k_m", "Recommended") != L"Recommended");
+        EXPECT_TRUE(localizedModelSummary(UiLang::ZhHans, "hy-mt3-7b-q4_k_m", "fallback") != L"fallback");
+        EXPECT_TRUE(localizedModelTierBadge(UiLang::Tr, "qwen3.5-9b-q4_k_m", "Recommended") != L"Recommended");
+        EXPECT_TRUE(localizedDictLanguageName(UiLang::ZhHans, "tr").find(L"\x571F\x8033\x5176") != std::wstring::npos);
+
+        const char* kAllFreeDictCodes[] = {
+            "afr", "ara", "ast", "bre", "bul", "cat", "ces", "ckb", "cym", "dan", "deu", "ell",
+            "eng", "epo", "est", "fin", "fra", "gla", "gle", "hin", "hrv", "hun", "ind", "isl",
+            "ita", "jpn", "kha", "kmr", "kur", "lat", "lit", "mkd", "mlg", "nld", "nno", "nob",
+            "nor", "oci", "pol", "por", "rom", "rus", "san", "slk", "slv", "spa", "srp", "swe",
+            "swh", "tur", "wol", "zho"
+        };
+        for (const char* c3 : kAllFreeDictCodes) {
+            std::string shortCode = iso639_3ToShortCode(c3);
+            std::wstring enName = localizedDictLanguageName(UiLang::En, shortCode);
+            std::wstring zhName = localizedDictLanguageName(UiLang::ZhHans, shortCode);
+            std::wstring trName = localizedDictLanguageName(UiLang::Tr, shortCode);
+            EXPECT_TRUE(enName.size() > 3);
+            EXPECT_TRUE(zhName.size() > 3);
+            EXPECT_TRUE(trName.size() > 3);
+        }
+    }
+}
+
+void testMultilingualCodeMathAndFallbackOcr() {
+    // 1) Turkish diacritics MUST NOT be rejected as mojibake and MUST keep accents intact
+    EXPECT_TRUE(!looksLikeMojibakeToken("d\xC3\xBC\xC5\x9F\xC3\xBCn\xC3\xBC\xC5\x9F")); // düşünüş
+    EXPECT_TRUE(!looksLikeMojibakeToken("g\xC3\xB6r\xC3\xBCnt\xC3\xBCleme"));         // görüntüleme
+    EXPECT_TRUE(!looksLikeMojibakeToken("\xC3\xA7\xC3\xB6z\xC3\xBCmleme"));           // çözümleme
+    EXPECT_TRUE(!looksLikeMojibakeToken("\xC4\xB0stanbul'da"));                        // İstanbul'da
+    EXPECT_TRUE(looksLikeMojibakeToken("eJ12Jl"));                                     // en-US OCR on Arabic
+    EXPECT_TRUE(looksLikeMojibakeToken("CIS-iJl"));                                    // en-US OCR on Arabic
+    EXPECT_TRUE(!looksLikeMojibakeToken("base64Encode"));                              // valid camelCase code
+    EXPECT_TRUE(!looksLikeMojibakeToken("utf8ToWide"));                                // valid camelCase code
+    EXPECT_TRUE(!looksLikeMojibakeToken("H2O"));                                       // valid chemical formula
+    EXPECT_EQ(cleanLookupToken("\xC3\xB6\xC4\x9Frenci,"), std::string("\xC3\xB6\xC4\x9Frenci")); // öğrenci
+    EXPECT_EQ(cleanLookupToken("\xC3\xA7\xC3\xB6z\xC3\xBCmleme."), std::string("\xC3\xA7\xC3\xB6z\xC3\xBCmleme"));
+
+    // Turkish sentence with vb. abbreviation
+    {
+        OcrLineBox trLine;
+        trLine.screenRect = { 20, 40, 620, 62 };
+        trLine.words = {
+            { "Algoritmalar,", { 20,  40, 140, 62 } },
+            { "metin,",        { 148, 40, 210, 62 } },
+            { "ses",           { 218, 40, 250, 62 } },
+            { "vb.",           { 258, 40, 286, 62 } },
+            { "verileri",      { 294, 40, 368, 62 } },
+            { "\xC3\xA7\xC3\xB6z\xC3\xBCmleyebilir.", { 376, 40, 520, 62 } } // çözümleyebilir.
+        };
+        OcrPickupOptions trOpts;
+        trOpts.sourceLanguages = { "tr", "en" };
+        OcrHit hit = extractHoveredWordAndSentence({ trLine }, 440, 51, 96, nullptr, trOpts);
+        EXPECT_TRUE(hit.found);
+        EXPECT_EQ(hit.word, std::string("\xC3\xA7\xC3\xB6z\xC3\xBCmleyebilir"));
+        EXPECT_TRUE(hit.sentence.find("Algoritmalar") != std::string::npos);
+        EXPECT_TRUE(hit.sentence.find("vb.") != std::string::npos);
+    }
+
+    // 2) Chinese compound grouping when "zh" is in sourceLanguages
+    {
+        OcrLineBox zhLine;
+        zhLine.screenRect = { 20, 40, 420, 64 };
+        zhLine.words = {
+            { "\xE6\x88\x91", { 20,  40, 44,  64 } }, // 我
+            { "\xE4\xBB\xAC", { 44,  40, 68,  64 } }, // 们
+            { "\xE5\x9C\xA8", { 68,  40, 92,  64 } }, // 在
+            { "PyTorch",      { 98,  40, 178, 64 } },
+            { "\xE4\xB8\xAD", { 184, 40, 208, 64 } }, // 中
+            { "\xE5\xAE\x9E", { 208, 40, 232, 64 } }, // 实
+            { "\xE7\x8E\xB0", { 232, 40, 256, 64 } }, // 现
+            { "\xE7\xA5\x9E", { 256, 40, 280, 64 } }, // 神
+            { "\xE7\xBB\x8F", { 280, 40, 304, 64 } }, // 经
+            { "\xE7\xBD\x91", { 304, 40, 328, 64 } }, // 网
+            { "\xE7\xBB\x9C", { 328, 40, 352, 64 } }, // 络
+            { "\xE3\x80\x82", { 352, 40, 370, 64 } }  // 。
+        };
+        OcrPickupOptions zhOpts;
+        zhOpts.sourceLanguages = { "zh", "en" };
+        auto knownFn = [](const std::string& w) {
+            return w == "\xE7\xA5\x9E\xE7\xBB\x8F\xE7\xBD\x91\xE7\xBB\x9C" || w == "PyTorch";
+        };
+        OcrHit zhCompound = extractHoveredWordAndSentence({ zhLine }, 290, 52, 96, knownFn, zhOpts);
+        EXPECT_TRUE(zhCompound.found);
+        EXPECT_EQ(zhCompound.word, std::string("\xE7\xA5\x9E\xE7\xBB\x8F\xE7\xBD\x91\xE7\xBB\x9C"));
+        EXPECT_TRUE(!zhCompound.isProvisionalCjkChar);
+
+        // Hovering English brand inside mixed Chinese+English sentence picks "PyTorch"
+        OcrHit mixedEn = extractHoveredWordAndSentence({ zhLine }, 135, 52, 96, knownFn, zhOpts);
+        EXPECT_TRUE(mixedEn.found);
+        EXPECT_EQ(mixedEn.word, std::string("PyTorch"));
+    }
+
+    // 3) Unselected language (Arabic) returns !found for Vision LLM fallback without stealing neighbor English word!
+    {
+        OcrLineBox arLine;
+        arLine.screenRect = { 20, 40, 300, 66 };
+        arLine.words = {
+            { "AI",                                   { 20,  40, 50,  66 } },
+            { "\xD8\xA7\xD9\x84\xD8\xB0\xD9\x83\xD8\xA7\xD8\xA1", { 64,  40, 148, 66 } }, // الذكاء
+            { "\xD8\xA7\xD9\x84\xD8\xA7\xD8\xB5\xD8\xB7\xD9\x86\xD8\xA7\xD8\xB9\xD9\x8A", { 156, 40, 270, 66 } } // الاصطناعي
+        };
+        OcrPickupOptions enZhTr;
+        enZhTr.sourceLanguages = { "en", "zh", "tr" };
+        OcrHit fallbackHit = extractHoveredWordAndSentence({ arLine }, 100, 52, 96, nullptr, enZhTr);
+        EXPECT_TRUE(!fallbackHit.found);
+
+        // Once Arabic IS selected, OCR picks it up directly!
+        OcrPickupOptions withAr;
+        withAr.sourceLanguages = { "ar", "en" };
+        OcrHit arHit = extractHoveredWordAndSentence({ arLine }, 100, 52, 96, nullptr, withAr);
+        EXPECT_TRUE(arHit.found);
+        EXPECT_EQ(arHit.word, std::string("\xD8\xA7\xD9\x84\xD8\xB0\xD9\x83\xD8\xA7\xD8\xA1"));
+
+        // en-US / zh-Hans OCR hallucinating "ISj" / "Jl" on Arabic pixels must defer (!found) to Vision fallback
+        OcrLineBox arHalluc;
+        arHalluc.screenRect = { 20, 40, 220, 66 };
+        arHalluc.words = {
+            { "ISj", { 20, 40, 72, 66 } },
+            { "Jl",  { 84, 40, 120, 66 } }
+        };
+        auto noDict = [](const std::string&) { return false; };
+        EXPECT_TRUE(!extractHoveredWordAndSentence({ arHalluc }, 45, 52, 96, noDict, enZhTr).found);
+        EXPECT_TRUE(!extractHoveredWordAndSentence({ arHalluc }, 100, 52, 96, noDict, enZhTr).found);
+    }
+
+    // 4) Words surrounded by complicated math equations
+    {
+        EXPECT_TRUE(!looksLikeGarbledOcrText("L(\xCE\xB8) = \xCE\xA3_i \xCE\xB1_i log p(y_i|x_i) defines the regularized objective."));
+        OcrLineBox mathLine;
+        mathLine.screenRect = { 20, 40, 720, 64 };
+        mathLine.words = {
+            { "L(\xCE\xB8)",         { 20,  40, 68,  64 } },
+            { "=",                   { 74,  40, 90,  64 } },
+            { "\xCE\xA3_i",          { 96,  40, 130, 64 } },
+            { "f(x)=convex(x)+g(y)", { 140, 40, 340, 64 } },
+            { "defines",             { 350, 40, 425, 64 } },
+            { "the",                 { 433, 40, 468, 64 } },
+            { "regularized",         { 476, 40, 586, 64 } },
+            { "objective.",          { 594, 40, 690, 64 } }
+        };
+        OcrHit hReg = extractHoveredWordAndSentence({ mathLine }, 530, 52, 96);
+        EXPECT_TRUE(hReg.found);
+        EXPECT_EQ(hReg.word, std::string("regularized"));
+        EXPECT_TRUE(hReg.sentence.find("objective") != std::string::npos);
+
+        // Glued math expression: hovering over "convex" inside "f(x)=convex(x)+g(y)" (chars 5..11 out of 19)
+        OcrHit hConv = extractHoveredWordAndSentence({ mathLine }, 220, 52, 96);
+        EXPECT_TRUE(hConv.found);
+        EXPECT_EQ(hConv.word, std::string("convex"));
+    }
+
+    // 5) Words surrounded by code (snake_case, member access, templates, camelCase vs PascalCase)
+    {
+        OcrLineBox codeLine;
+        codeLine.screenRect = { 20, 40, 760, 62 };
+        codeLine.words = {
+            { "dictMgr_.compute_gradient(loss_tensor);", { 20,  40, 420, 62 } },
+            { "std::unordered_map<std::string,int>",     { 436, 40, 756, 62 } }
+        };
+        // Hover over "gradient" inside "dictMgr_.compute_gradient(loss_tensor);" (bytes 17..25 out of 40 -> x ~ 225)
+        OcrHit hGrad = extractHoveredWordAndSentence({ codeLine }, 230, 51, 96);
+        EXPECT_TRUE(hGrad.found);
+        EXPECT_EQ(hGrad.word, std::string("gradient"));
+
+        // Hover over "tensor" (bytes 31..37 out of 40 -> x ~ 360)
+        OcrHit hTens = extractHoveredWordAndSentence({ codeLine }, 360, 51, 96);
+        EXPECT_TRUE(hTens.found);
+        EXPECT_EQ(hTens.word, std::string("tensor"));
+
+        // Hover over "unordered" inside "std::unordered_map<std::string,int>" (bytes 5..14 out of 35 -> x ~ 520)
+        OcrHit hUnord = extractHoveredWordAndSentence({ codeLine }, 520, 51, 96);
+        EXPECT_TRUE(hUnord.found);
+        EXPECT_EQ(hUnord.word, std::string("unordered"));
+
+        // Lowercase camelCase splits ("isResilientNode"), PascalCase brand stays intact ("PyTorch")
+        OcrLineBox camelLine;
+        camelLine.screenRect = { 20, 80, 320, 102 };
+        camelLine.words = {
+            { "isResilientNode", { 20,  80, 170, 102 } },
+            { "PyTorch",         { 190, 80, 260, 102 } }
+        };
+        OcrHit hCamel = extractHoveredWordAndSentence({ camelLine }, 80, 91, 96);
+        EXPECT_TRUE(hCamel.found);
+        EXPECT_EQ(hCamel.word, std::string("Resilient"));
+
+        OcrHit hBrand = extractHoveredWordAndSentence({ camelLine }, 225, 91, 96);
+        EXPECT_TRUE(hBrand.found);
+        EXPECT_EQ(hBrand.word, std::string("PyTorch"));
+    }
+
+    // 6) Unsupported-script OCR hallucinations ("CIS-WI", "ISj", "CIS-iJl", "eJ12Jl") defer cleanly,
+    //    while real acronyms/hyphenated terms ("HWND", "UTF-8", "co-op", "CI-CD" in prose) stay intact.
+    {
+        auto smallDict = [](const std::string& w) {
+            return w == "deploy" || w == "pipeline" || w == "using" || w == "text";
+        };
+        OcrLineBox arHalluc;
+        arHalluc.screenRect = { 20, 40, 260, 66 };
+        arHalluc.words = {
+            { "CIS-WI", { 20,  40, 110, 66 } },
+            { "ISj",    { 120, 40, 170, 66 } },
+            { "Jl",     { 180, 40, 220, 66 } }
+        };
+        EXPECT_TRUE(!extractHoveredWordAndSentence({ arHalluc }, 60, 52, 96, smallDict).found);
+        EXPECT_TRUE(!extractHoveredWordAndSentence({ arHalluc }, 145, 52, 96, smallDict).found);
+        EXPECT_TRUE(!extractHoveredWordAndSentence({ arHalluc }, 200, 52, 96, smallDict).found);
+
+        // Real acronyms & hyphenated prose stay intact
+        OcrLineBox realLine;
+        realLine.screenRect = { 20, 80, 620, 104 };
+        realLine.words = {
+            { "HWND",       { 20,  80, 80,  104 } },
+            { "UTF-8",      { 96,  80, 160, 104 } },
+            { "co-op",      { 176, 80, 240, 104 } },
+            { "NON-LINEAR", { 256, 80, 360, 104 } },
+            { "CI-CD",      { 376, 80, 440, 104 } },
+            { "pipeline",   { 456, 80, 550, 104 } }
+        };
+        EXPECT_EQ(extractHoveredWordAndSentence({ realLine }, 50, 92, 96, smallDict).word, std::string("HWND"));
+        EXPECT_EQ(extractHoveredWordAndSentence({ realLine }, 128, 92, 96, smallDict).word, std::string("UTF"));
+        EXPECT_EQ(extractHoveredWordAndSentence({ realLine }, 208, 92, 96, smallDict).word, std::string("co-op"));
+        EXPECT_EQ(extractHoveredWordAndSentence({ realLine }, 308, 92, 96, smallDict).word, std::string("NON-LINEAR"));
+        EXPECT_EQ(extractHoveredWordAndSentence({ realLine }, 408, 92, 96, smallDict).word, std::string("CI-CD"));
+    }
+}
+
+void testMultilingualAiParsingAndHighlighting() {
+    // 1) Turkish highlighting & case-folding (İ/i, I/ı, ç, ö, ü, ş)
+    auto trHl = highlightWordInSentence("Aksili\xC4\x9F" "e ra\xC4\x9Fmen diren\xC3\xA7li kald\xC4\xB1.", "D\xC4\xB0REN\xC3\x87L\xC4\xB0");
+    EXPECT_EQ(trHl.highlights.size(), static_cast<size_t>(1));
+    EXPECT_EQ(trHl.text.substr(trHl.highlights[0].start, trHl.highlights[0].length), std::string("diren\xC3\xA7li"));
+
+    // 2) Chinese highlighting inside sentence
+    auto zhHl = highlightWordInSentence("\xE6\x88\x91\xE4\xBB\xAC\xE5\x9C\xA8\xE7\xA5\x9E\xE7\xBB\x8F\xE7\xBD\x91\xE7\xBB\x9C\xE5\xBB\xBA\xE6\xA8\xA1\xE4\xB8\xAD\xE5\x8F\x96\xE5\xBE\x97\xE4\xBA\x86\xE7\xAA\x81\xE7\xA0\xB4\xE3\x80\x82",
+                                        "\xE7\xA5\x9E\xE7\xBB\x8F\xE7\xBD\x91\xE7\xBB\x9C");
+    EXPECT_EQ(zhHl.highlights.size(), static_cast<size_t>(1));
+    EXPECT_EQ(zhHl.text.substr(zhHl.highlights[0].start, zhHl.highlights[0].length),
+              std::string("\xE7\xA5\x9E\xE7\xBB\x8F\xE7\xBD\x91\xE7\xBB\x9C"));
+
+    // 3) Arabic highlighting inside sentence
+    auto arHl = highlightWordInSentence("\xD9\x8A\xD8\xB9\xD8\xAA\xD9\x85\xD8\xAF \xD8\xA7\xD9\x84\xD8\xB0\xD9\x83\xD8\xA7\xD8\xA1 \xD8\xA7\xD9\x84\xD8\xA7\xD8\xB5\xD8\xB7\xD9\x86\xD8\xA7\xD8\xB9\xD9\x8A.",
+                                        "\xD8\xA7\xD9\x84\xD8\xB0\xD9\x83\xD8\xA7\xD8\xA1");
+    EXPECT_EQ(arHl.highlights.size(), static_cast<size_t>(1));
+
+    // 4) Provisional single CJK character expands to full AI compound word
+    DictEntry missing;
+    EXPECT_TRUE(shouldReplaceOcrWordWithAiWord("\xE7\xA5\x9E", missing,
+                                               "\xE7\xA5\x9E\xE7\xBB\x8F\xE7\xBD\x91\xE7\xBB\x9C",
+                                               "\xE6\x88\x91\xE4\xBB\xAC\xE5\x9C\xA8\xE7\xA5\x9E\xE7\xBB\x8F\xE7\xBD\x91\xE7\xBB\x9C\xE5\xBB\xBA\xE6\xA8\xA1\xE4\xB8\xAD\xE3\x80\x82"));
+
+    // 5) Turkish OCR missing diacritic gets corrected to exact Turkish word
+    EXPECT_TRUE(shouldReplaceOcrWordWithAiWord("cozumleme", missing,
+                                               "\xC3\xA7\xC3\xB6z\xC3\xBCmleme",
+                                               "Bu algoritma \xC3\xA7\xC3\xB6z\xC3\xBCmleme yapar."));
+
+    // 6) Non-CJK target JSON parsing (English -> Turkish) with fallback highlight matching
+    OcrHit enHit;
+    enHit.found = true;
+    enHit.word = "resilient";
+    enHit.sentence = "She remained resilient despite the setback.";
+    AiExplainResult trRes;
+    EXPECT_TRUE(parseAiExplainJson(
+        R"({"word":"resilient","sentence":"She remained resilient despite the setback.","translation":"Aksiliğe rağmen dirençli kaldı.","highlight_in_translation":"","context_meaning":"dirençli; zorluklara karşı dayanıklı"})",
+        enHit, trRes));
+    EXPECT_TRUE(trRes.ok);
+    EXPECT_EQ(trRes.translation.highlights.size(), static_cast<size_t>(1));
+    EXPECT_EQ(trRes.translation.text.substr(trRes.translation.highlights[0].start, trRes.translation.highlights[0].length),
+              std::string("diren\xC3\xA7li"));
+}
+
 int main() {
     testJson();
     testLemmatizer();
@@ -1827,6 +2351,11 @@ int main() {
     testTypographyInvariants();
     testNonBlockingUiSourceInvariants();
     testNonBlockingRuntimeHelpers();
+    testI18nAndDefaults();
+    testMultilingualConfigRoundTrip();
+    testDictDownloaderBuilders();
+    testMultilingualCodeMathAndFallbackOcr();
+    testMultilingualAiParsingAndHighlighting();
 
     if (gFailures == 0) {
         std::cout << "ALL HOVERDICT CORE TESTS PASSED!\n";

@@ -12,7 +12,10 @@
   "tts_mode": "winrt",
   "tts_accent": "us",
   "tts_voice_hint": "",
+  "ui_language": "auto",
+  "source_languages": ["en", "zh", "tr"],
   "target_language": "Simplified Chinese",
+  "onboarding_completed": false,
   "dictionaries": [
     "dicts/ecdict.hdict"
   ],

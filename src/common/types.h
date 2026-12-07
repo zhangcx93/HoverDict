@@ -76,13 +76,14 @@ struct OcrLineBox {
 
 struct OcrHit {
     bool found = false;
-    std::string word;            // Cleaned English lookup token
+    std::string word;            // Cleaned lookup token (any prioritized script)
     std::string rawToken;        // Exact OCR token under cursor
     RectI wordRect;              // Screen rect of hovered word
     RectI paragraphRect;         // Screen rect of clustered paragraph containing hovered word
     std::string sentence;        // Extracted containing sentence
     size_t wordOffsetInSentence = std::string::npos;
     size_t wordLenInSentence = 0;
+    bool isProvisionalCjkChar = false; // Single CJK char awaiting VLM compound expansion
     double elapsedMs = 0.0;
 };
 
@@ -97,10 +98,11 @@ struct DictEntry {
     std::string headword;
     std::string queriedWord;
     std::string lemma;          // Non-empty if resolved via lemmatization
-    std::string phonetic;       // IPA (e.g. "ɪˈfem.ər.əl")
+    std::string phonetic;       // IPA or Pinyin (e.g. "ɪˈfem.ər.əl" / "shen2 jing1")
     std::string tags;           // e.g. "CET6 · GRE"
-    std::string source;         // Dictionary name (e.g. "ECDICT", "Oxford")
-    std::vector<DictSense> senses;
+    std::string source;         // Dictionary name (e.g. "ECDICT", "Oxford", "CC-CEDICT")
+    std::vector<DictSense> senses;   // Primary definitions (e.g. zh for ECDICT, native for others)
+    std::vector<DictSense> enSenses; // Optional English definitions (used when translate-to is non-Chinese)
     std::string rawFallback;    // Fallback raw text for unstructured StarDict/MDX
 };
 
@@ -405,8 +407,19 @@ struct AppConfig {
     // Local dictionaries (relative to exe dir or absolute path)
     std::vector<std::string> dictionaries = { "dicts/ecdict.hdict" };
 
-    // Target language for AI/translation
+    // UI display language: "auto" (follows Windows system UI language) or explicit BCP-47 code
+    // ("en", "zh-Hans", "zh-Hant", "tr", "ja", "ko", "es", "fr", "de", "ru", "ar", "pt", "it")
+    std::string uiLanguage = "auto";
+
+    // Prioritized reading / word-pickup languages (soft tip for fast OCR; any unselected language
+    // still works automatically via Vision LLM fallback)
+    std::vector<std::string> sourceLanguages = { "en" };
+
+    // Translate-to language for AI explanations & sentence translations
     std::string targetLanguage = "Simplified Chinese";
+
+    // Whether the first-run setup & download tutorial has been completed
+    bool onboardingCompleted = false;
 
     // AI / Context extraction & translation
     AiConfig ai;

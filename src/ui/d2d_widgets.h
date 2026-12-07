@@ -31,7 +31,8 @@ bool rectsOverlap(const RectF& a, const RectF& b);
 // guaranteeing identical family, size, wrapping, and line metrics across weights.
 class UiTextFormats {
 public:
-    bool init(IDWriteFactory* dwrite);
+    bool init(IDWriteFactory* dwrite, UiLang uiLang = UiLang::En);
+    bool setUiLanguage(IDWriteFactory* dwrite, UiLang uiLang);
     void reset();
 
     IDWriteTextFormat* get(TextStyle style) const { return get(style.role, style.weight); }
@@ -39,6 +40,7 @@ public:
 
 private:
     std::array<std::array<Microsoft::WRL::ComPtr<IDWriteTextFormat>, kTextWeightCount>, kTextRoleCount> formats_{};
+    UiLang uiLang_ = UiLang::En;
     bool initialized_ = false;
 };
 
@@ -47,7 +49,8 @@ class D2DSurface {
 public:
     ~D2DSurface() { release(); }
 
-    bool init();
+    bool init(UiLang uiLang = UiLang::En);
+    bool setUiLanguage(UiLang uiLang);
     bool ensureBackBuffer(int wPx, int hPx);
     bool beginDraw(int wPx, int hPx, float dpiScale);
     // Returns false if D2DERR_RECREATE_TARGET triggered a reset
