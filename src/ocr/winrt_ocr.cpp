@@ -27,28 +27,80 @@ namespace hoverdict {
 
 struct WinrtOcrEngine::Impl {
     std::mutex mu;
-    OcrEngine engine{ nullptr };
+    OcrEngine enEngine{ nullptr };
+    OcrEngine cjkEngine{ nullptr };
+    bool primaryIsCjk = false;
+    std::string primaryTag;
+    std::string secondaryTag;
     bool initTried = false;
 
+    static int cjkPriority(const std::string& lowerTag) {
+        if (lowerTag.rfind("zh-hans", 0) == 0 || lowerTag == "zh-cn" || lowerTag == "zh-sg") return 1;
+        if (lowerTag.rfind("zh", 0) == 0) return 2;
+        if (lowerTag.rfind("ja", 0) == 0) return 3;
+        if (lowerTag.rfind("ko", 0) == 0) return 4;
+        return 0;
+    }
+
     bool ensureEngine() {
-        if (engine) return true;
+        if (enEngine) return true;
         if (initTried) return false;
         initTried = true;
         try {
             Language en(L"en-US");
             if (OcrEngine::IsLanguageSupported(en)) {
-                engine = OcrEngine::TryCreateFromLanguage(en);
+                enEngine = OcrEngine::TryCreateFromLanguage(en);
             }
-            if (!engine) {
-                engine = OcrEngine::TryCreateFromUserProfileLanguages();
+            auto avail = OcrEngine::AvailableRecognizerLanguages();
+            if (!enEngine) {
+                for (const auto& lang : avail) {
+                    std::string tag = toLowerAscii(wideToUtf8(std::wstring(lang.LanguageTag().c_str())));
+                    if (tag.rfind("en", 0) == 0) {
+                        enEngine = OcrEngine::TryCreateFromLanguage(lang);
+                        if (enEngine) break;
+                    }
+                }
             }
-            if (!engine) {
+            if (!enEngine) {
+                enEngine = OcrEngine::TryCreateFromUserProfileLanguages();
+            }
+            if (!enEngine) {
                 logErr("WinRT OcrEngine creation failed: no supported language installed");
+                return false;
             }
+
+            primaryTag = wideToUtf8(std::wstring(enEngine.RecognizerLanguage().LanguageTag().c_str()));
+            std::string primLow = toLowerAscii(primaryTag);
+            primaryIsCjk = (cjkPriority(primLow) > 0);
+
+            // Lazily initialize a secondary CJK recognizer (e.g. zh-Hans-CN) when installed so
+            // mixed Chinese+English text (like "6.3 Astra建模...") is recognized accurately without
+            // adding any overhead to clean English-only lookups.
+            if (!primaryIsCjk) {
+                int bestPrio = 999;
+                Language bestLang{ nullptr };
+                for (const auto& lang : avail) {
+                    std::string tag = wideToUtf8(std::wstring(lang.LanguageTag().c_str()));
+                    std::string low = toLowerAscii(tag);
+                    int prio = cjkPriority(low);
+                    if (prio > 0 && prio < bestPrio && low != primLow) {
+                        bestPrio = prio;
+                        bestLang = lang;
+                        secondaryTag = tag;
+                    }
+                }
+                if (bestLang) {
+                    cjkEngine = OcrEngine::TryCreateFromLanguage(bestLang);
+                    if (!cjkEngine) secondaryTag.clear();
+                }
+            }
+
+            logInfo("WinRT OCR ready: primary=" + primaryTag +
+                    (cjkEngine ? (", secondary=" + secondaryTag) : " (no CJK pack installed)"));
         } catch (const hresult_error& e) {
             logErr("WinRT OcrEngine init exception: " + wideToUtf8(std::wstring(e.message().c_str())));
         }
-        return static_cast<bool>(engine);
+        return static_cast<bool>(enEngine);
     }
 
     template <typename T>
@@ -146,57 +198,151 @@ struct WinrtOcrEngine::Impl {
         return bmp;
     }
 
+    static std::vector<OcrLineBox> extractLines(OcrResult const& res,
+                                                const CapturedImage& img,
+                                                int scaleFactor) {
+        std::vector<OcrLineBox> lines;
+        auto winLines = res.Lines();
+        lines.reserve(winLines.Size());
+
+        const double invScale = 1.0 / static_cast<double>(scaleFactor);
+
+        for (const auto& wl : winLines) {
+            OcrLineBox lb;
+            lb.text = wideToUtf8(std::wstring(wl.Text().c_str()));
+            bool firstWord = true;
+
+            for (const auto& ww : wl.Words()) {
+                Rect br = ww.BoundingRect();
+                OcrWordBox wb;
+                wb.text = wideToUtf8(std::wstring(ww.Text().c_str()));
+                wb.screenRect.left   = img.screenX + static_cast<int>(std::floor(br.X * invScale));
+                wb.screenRect.top    = img.screenY + static_cast<int>(std::floor(br.Y * invScale));
+                wb.screenRect.right  = img.screenX + static_cast<int>(std::ceil((br.X + br.Width) * invScale));
+                wb.screenRect.bottom = img.screenY + static_cast<int>(std::ceil((br.Y + br.Height) * invScale));
+
+                if (firstWord) {
+                    lb.screenRect = wb.screenRect;
+                    firstWord = false;
+                } else {
+                    lb.screenRect.left   = std::min(lb.screenRect.left,   wb.screenRect.left);
+                    lb.screenRect.top    = std::min(lb.screenRect.top,    wb.screenRect.top);
+                    lb.screenRect.right  = std::max(lb.screenRect.right,  wb.screenRect.right);
+                    lb.screenRect.bottom = std::max(lb.screenRect.bottom, wb.screenRect.bottom);
+                }
+                lb.words.push_back(std::move(wb));
+            }
+            if (!lb.words.empty()) {
+                lines.push_back(std::move(lb));
+            }
+        }
+        return lines;
+    }
+
+    static bool hasGarbledLineNearCursor(const std::vector<OcrLineBox>& lines,
+                                         int cursorX,
+                                         int cursorY,
+                                         uint32_t dpi) {
+        const float scale = static_cast<float>(dpi) / 96.0f;
+        const int radiusY = static_cast<int>(std::round(140.0f * scale));
+        const int radiusX = static_cast<int>(std::round(360.0f * scale));
+        for (const auto& line : lines) {
+            if (line.screenRect.bottom < cursorY - radiusY ||
+                line.screenRect.top > cursorY + radiusY) {
+                continue;
+            }
+            if (line.screenRect.right < cursorX - radiusX ||
+                line.screenRect.left > cursorX + radiusX) {
+                continue;
+            }
+            if (isGarbledOcrLine(line)) return true;
+        }
+        return false;
+    }
+
+    OcrHit runEngineOnBitmap(OcrEngine& eng,
+                             bool isCjk,
+                             SoftwareBitmap const& bmp,
+                             const CapturedImage& img,
+                             int scaleFactor,
+                             const WordExistsFn& isKnownWord,
+                             std::vector<OcrLineBox>* outLines = nullptr) {
+        OcrHit hit;
+        try {
+            OcrResult res = eng.RecognizeAsync(bmp).get();
+            std::vector<OcrLineBox> lines = extractLines(res, img, scaleFactor);
+            if (isCjk) {
+                mergeTightSplitAsciiWords(lines, isKnownWord);
+            }
+            hit = extractHoveredWordAndSentence(lines, img.cursorX, img.cursorY, img.dpi, isKnownWord);
+            if (outLines) *outLines = std::move(lines);
+        } catch (const hresult_error& e) {
+            logWarn("WinRT OCR pass exception: " + wideToUtf8(std::wstring(e.message().c_str())));
+        }
+        return hit;
+    }
+
     OcrHit runPass(const CapturedImage& img, int scaleFactor, bool invertContrast,
                    const WordExistsFn& isKnownWord) {
         OcrHit hit;
         try {
             SoftwareBitmap bmp = buildSoftwareBitmap(img, scaleFactor, invertContrast);
             ScopeClose<SoftwareBitmap> bmpGuard{ bmp };
-            OcrResult res = engine.RecognizeAsync(bmp).get();
-            bmpGuard.active = false;
-            bmp.Close();
 
-            std::vector<OcrLineBox> lines;
-            auto winLines = res.Lines();
-            lines.reserve(winLines.Size());
+            std::vector<OcrLineBox> primaryLines;
+            hit = runEngineOnBitmap(enEngine, primaryIsCjk, bmp, img, scaleFactor, isKnownWord, &primaryLines);
 
-            const double invScale = 1.0 / static_cast<double>(scaleFactor);
-
-            for (const auto& wl : winLines) {
-                OcrLineBox lb;
-                lb.text = wideToUtf8(std::wstring(wl.Text().c_str()));
-                bool firstWord = true;
-
-                for (const auto& ww : wl.Words()) {
-                    Rect br = ww.BoundingRect();
-                    OcrWordBox wb;
-                    wb.text = wideToUtf8(std::wstring(ww.Text().c_str()));
-                    wb.screenRect.left   = img.screenX + static_cast<int>(std::floor(br.X * invScale));
-                    wb.screenRect.top    = img.screenY + static_cast<int>(std::floor(br.Y * invScale));
-                    wb.screenRect.right  = img.screenX + static_cast<int>(std::ceil((br.X + br.Width) * invScale));
-                    wb.screenRect.bottom = img.screenY + static_cast<int>(std::ceil((br.Y + br.Height) * invScale));
-
-                    if (firstWord) {
-                        lb.screenRect = wb.screenRect;
-                        firstWord = false;
-                    } else {
-                        lb.screenRect.left   = std::min(lb.screenRect.left,   wb.screenRect.left);
-                        lb.screenRect.top    = std::min(lb.screenRect.top,    wb.screenRect.top);
-                        lb.screenRect.right  = std::max(lb.screenRect.right,  wb.screenRect.right);
-                        lb.screenRect.bottom = std::max(lb.screenRect.bottom, wb.screenRect.bottom);
+            if (cjkEngine) {
+                bool needSecondary = !hit.found;
+                if (!needSecondary) {
+                    if (looksLikeGarbledOcrText(hit.sentence)) {
+                        needSecondary = true;
+                    } else if (isKnownWord && !isKnownWord(hit.word)) {
+                        if (hit.word.size() <= 2 ||
+                            hasGarbledLineNearCursor(primaryLines, img.cursorX, img.cursorY, img.dpi)) {
+                            needSecondary = true;
+                        }
                     }
-                    lb.words.push_back(std::move(wb));
                 }
-                if (!lb.words.empty()) {
-                    lines.push_back(std::move(lb));
+                if (needSecondary) {
+                    OcrHit cjkHit = runEngineOnBitmap(cjkEngine, true, bmp, img, scaleFactor, isKnownWord);
+                    hit = chooseBetterOcrHit(hit, cjkHit, isKnownWord);
                 }
             }
 
-            hit = extractHoveredWordAndSentence(lines, img.cursorX, img.cursorY, img.dpi, isKnownWord);
+            bmpGuard.active = false;
+            bmp.Close();
         } catch (const hresult_error& e) {
             logWarn("WinRT OCR pass exception: " + wideToUtf8(std::wstring(e.message().c_str())));
         }
         return hit;
+    }
+    static double estimateCursorLocalLuminance(const CapturedImage& img) {
+        if (!img.valid()) return 255.0;
+        const int cx = img.cursorX - img.screenX;
+        const int cy = img.cursorY - img.screenY;
+        const int halfW = 90;
+        const int halfH = 45;
+        const int x0 = std::max(0, cx - halfW);
+        const int y0 = std::max(0, cy - halfH);
+        const int x1 = std::min(img.width, cx + halfW);
+        const int y1 = std::min(img.height, cy + halfH);
+        if (x1 <= x0 || y1 <= y0) return 255.0;
+
+        uint64_t sum = 0;
+        uint64_t count = 0;
+        for (int y = y0; y < y1; y += 2) {
+            const uint8_t* row = img.bgra.data() + static_cast<size_t>(y) * img.width * 4;
+            for (int x = x0; x < x1; x += 2) {
+                const uint8_t* p = row + x * 4;
+                // Fast Rec.601 integer luma approximation (BGRA)
+                sum += (static_cast<uint64_t>(p[2]) * 77 +
+                        static_cast<uint64_t>(p[1]) * 150 +
+                        static_cast<uint64_t>(p[0]) * 29) >> 8;
+                ++count;
+            }
+        }
+        return count > 0 ? static_cast<double>(sum) / static_cast<double>(count) : 255.0;
     }
 };
 
@@ -216,9 +362,10 @@ OcrHit WinrtOcrEngine::recognizeAtCursor(const CapturedImage& img, const WordExi
     const int scale = (img.dpi <= 120 && img.width <= 1920 && img.height <= 900) ? 2 : 1;
     hit = impl_->runPass(img, scale, false, isKnownWord);
 
-    // If pass 1 missed the hovered word (e.g. bright stylized text on dark game HUD),
+    // If pass 1 missed the hovered word on a DARK surface (e.g. bright stylized text on dark game HUD),
     // automatically retry once with inverted + contrast-stretched preprocessing!
-    if (!hit.found) {
+    // Skip inversion on bright light-mode backgrounds where it degrades dark-on-light text/icons.
+    if (!hit.found && Impl::estimateCursorLocalLuminance(img) < 145.0) {
         OcrHit retry = impl_->runPass(img, scale, true, isKnownWord);
         if (retry.found) {
             hit = std::move(retry);

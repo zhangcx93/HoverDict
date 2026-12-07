@@ -32,6 +32,50 @@ const InstalledModel* SettingsWindow::findInstalledById(const std::string& id) c
     return nullptr;
 }
 
+void SettingsWindow::refreshDictFileSizes() {
+    dictFileSizes_.resize(dictList_.size(), 0);
+    for (size_t i = 0; i < dictList_.size(); ++i) {
+        dictFileSizes_[i] = ui::getFileSize64Utf8(dictList_[i]);
+    }
+}
+
+void SettingsWindow::startAsyncModelDelete(const InstalledModel& model, bool deleteFilesOnDisk) {
+    if (!modelMgr_) return;
+    if (deleteBusy_.exchange(true, std::memory_order_acq_rel)) return;
+    if (deleteThread_.joinable()) {
+        deleteThread_.join();
+    }
+    footerNotice_ = L"Removing " + utf8ToWide(model.displayName) + L"...";
+    footerNoticeKind_ = 1;
+    if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+
+    auto mb = mailbox_;
+    ModelManager* mgr = modelMgr_;
+    auto beforeDel = onBeforeDelete_;
+    deleteThread_ = std::thread([this, mb, mgr, beforeDel, model, deleteFilesOnDisk]() {
+        if (beforeDel) beforeDel(model);
+        uint64_t freed = 0;
+        std::string err;
+        bool ok = mgr->deleteModel(model.id, deleteFilesOnDisk, &freed, err);
+        deleteBusy_.store(false, std::memory_order_release);
+        if (!mb || mb->cancelled.load(std::memory_order_acquire)) return;
+        AsyncMsg m;
+        m.type = AsyncMsg::Type::DeleteDone;
+        m.ok = ok;
+        m.text = err;
+        m.deletedModelId = model.id;
+        m.deletedDisplayName = model.displayName;
+        m.freedBytes = freed;
+        m.deletedFilesOnDisk = deleteFilesOnDisk;
+        {
+            std::lock_guard<std::mutex> lock(mb->mu);
+            mb->items.push_back(std::move(m));
+        }
+        HWND h = mb->hwnd.load(std::memory_order_acquire);
+        if (h) PostMessageW(h, WM_APP_SETTINGS_ASYNC, 0, 0);
+    });
+}
+
 void SettingsWindow::populateFromConfig(const AppConfig& cfg) {
     refreshInstalledModels();
 
@@ -57,6 +101,7 @@ void SettingsWindow::populateFromConfig(const AppConfig& cfg) {
     }
 
     dictList_ = cfg.dictionaries;
+    refreshDictFileSizes();
     selectedDictIdx_ = dictList_.empty() ? -1 : 0;
 
     activeProvider_ = cfg.ai.effectiveProvider();
@@ -288,6 +333,13 @@ bool SettingsWindow::hasPendingAiChanges() const {
 void SettingsWindow::startHardwareProbe() {
     std::string serverExe = workingCfg_.ai.managedLlama.serverExe.empty()
         ? "runtime/llama-server.exe" : workingCfg_.ai.managedLlama.serverExe;
+    if (LocalRuntimeManager::tryGetCachedHardwareAccel(serverExe, hwInv_)) {
+        if (advDlg_ && advDlg_->isOpen()) {
+            advDlg_->updateHardwareInventory(hwInv_);
+        }
+        if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+        return;
+    }
     auto mb = mailbox_;
     if (!mb) return;
     std::thread([mb, serverExe]() {
@@ -555,6 +607,29 @@ void SettingsWindow::drainAsyncMailbox() {
                         footerNoticeKind_ = 3;
                     }
                     needLayout = true;
+                }
+                break;
+            }
+
+            case AsyncMsg::Type::DeleteDone: {
+                if (m.ok) {
+                    if (selectedVisionId_ == m.deletedModelId) selectedVisionId_.clear();
+                    if (selectedTranslateId_ == m.deletedModelId) selectedTranslateId_.clear();
+                    refreshInstalledModels();
+                    if (selectedVisionId_.empty()) {
+                        for (const auto& inst : installedModels_) {
+                            if (inst.hasVision()) { selectedVisionId_ = inst.id; break; }
+                        }
+                    }
+                    if (activeProvider_ == AiProvider::BuiltinLocal) applyBuiltinSelectionToWorkingConfig();
+                    footerNotice_ = m.deletedFilesOnDisk
+                        ? (L"Deleted " + utf8ToWide(m.deletedDisplayName) + L" (freed " + utf8ToWide(formatBytesHuman(m.freedBytes)) + L")")
+                        : (L"Removed " + utf8ToWide(m.deletedDisplayName) + L" from library");
+                    footerNoticeKind_ = 2;
+                    needLayout = true;
+                } else {
+                    footerNotice_ = L"Delete failed: " + utf8ToWide(m.text.empty() ? "Could not remove model files" : m.text);
+                    footerNoticeKind_ = 3;
                 }
                 break;
             }

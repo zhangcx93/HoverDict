@@ -16,6 +16,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace hoverdict {
@@ -36,6 +37,7 @@ public:
               ApplyCallback onApply,
               BeforeDeleteCallback onBeforeDelete = nullptr);
     void close();
+    void waitForBackgroundTasks();
     bool isOpen() const { return hwnd_ != nullptr; }
     HWND hwnd() const { return hwnd_; }
     HWND advancedDialogHwnd() const { return advDlg_ ? advDlg_->hwnd() : nullptr; }
@@ -83,7 +85,8 @@ private:
             HwProbe,
             MarketSearch,
             MarketInspect,
-            DownloadUpdate
+            DownloadUpdate,
+            DeleteDone
         } type = Type::TestConn;
 
         bool ok = false;
@@ -91,6 +94,10 @@ private:
         std::string text;
         std::string endpoint;
         std::string suggestedModel;
+        std::string deletedModelId;
+        std::string deletedDisplayName;
+        uint64_t freedBytes = 0;
+        bool deletedFilesOnDisk = false;
         HardwareAccelInventory hwInv;
         std::vector<MarketSearchHit> searchHits;
         MarketRepoInspect inspect;
@@ -163,6 +170,8 @@ private:
     // Config state & async operations (settings_config.cpp)
     void populateFromConfig(const AppConfig& cfg);
     void refreshInstalledModels();
+    void refreshDictFileSizes();
+    void startAsyncModelDelete(const InstalledModel& model, bool deleteFilesOnDisk);
     void syncExternalEditsFromConfig();
     void saveExternalEditsToConfig();
     void syncCloudEditsFromConfig();
@@ -238,7 +247,10 @@ private:
     bool autoRead_ = false;
     bool autoDismiss_ = true;
     std::vector<std::string> dictList_;
+    std::vector<uint64_t> dictFileSizes_;
     int selectedDictIdx_ = -1;
+    std::atomic<bool> deleteBusy_{ false };
+    std::thread deleteThread_;
 
     bool marketBusy_ = false;
     std::wstring marketStatus_;

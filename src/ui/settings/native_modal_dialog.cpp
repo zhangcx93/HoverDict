@@ -111,7 +111,7 @@ bool NativeModalDialogBase::createModalWindow(HINSTANCE hInst,
         ownerDisabled_ = true;
     }
 
-    hwnd_ = CreateWindowExW(exStyle, className, title, style | WS_VISIBLE,
+    hwnd_ = CreateWindowExW(exStyle, className, title, style,
                             x, y, winW, winH,
                             owner, nullptr, hInst_, this);
     if (!hwnd_) {
@@ -125,6 +125,7 @@ bool NativeModalDialogBase::createModalWindow(HINSTANCE hInst,
     updateThemeVisuals();
     onComputeLayout();
     onPositionEdits();
+    ShowWindow(hwnd_, SW_SHOW);
     InvalidateRect(hwnd_, nullptr, FALSE);
     SetForegroundWindow(hwnd_);
     return true;

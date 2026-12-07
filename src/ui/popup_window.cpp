@@ -116,9 +116,7 @@ void PopupWindow::notifyStateChanged(bool isNewShow) {
 
 bool PopupWindow::initFactoriesAndFormats() {
     if (!d2dFactory_) {
-        D2D1_FACTORY_OPTIONS opts{};
-        if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory1),
-                                     &opts, &d2dFactory_))) {
+        if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, d2dFactory_.GetAddressOf()))) {
             return false;
         }
     }
@@ -164,49 +162,11 @@ bool PopupWindow::initFactoriesAndFormats() {
 
 bool PopupWindow::initDeviceResources() {
     clipLayer_.Reset();
-    d2dCtx_.Reset();
-    d2dDevice_.Reset();
-    d3dDevice_.Reset();
     dcRT_.Reset();
-
-    // Create D3D11 + Direct2D 1.1 GPU device for hardware-accelerated layered rendering
-    D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1 };
-    D3D_FEATURE_LEVEL created{};
-    HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
-                                   D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                                   levels, static_cast<UINT>(std::size(levels)), D3D11_SDK_VERSION,
-                                   &d3dDevice_, &created, nullptr);
-    if (SUCCEEDED(hr)) {
-        ComPtr<IDXGIDevice> dxgiDev;
-        if (SUCCEEDED(d3dDevice_.As(&dxgiDev)) &&
-            SUCCEEDED(d2dFactory_->CreateDevice(dxgiDev.Get(), &d2dDevice_)) &&
-            SUCCEEDED(d2dDevice_->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &d2dCtx_))) {
-            useDCRenderFallback_ = false;
-        } else {
-            useDCRenderFallback_ = true;
-        }
-    } else {
-        useDCRenderFallback_ = true;
-    }
-
-    if (useDCRenderFallback_) {
-        D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
-            D2D1_RENDER_TARGET_TYPE_DEFAULT,
-            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
-            96.0f, 96.0f);
-        if (FAILED(d2dFactory_->CreateDCRenderTarget(&props, &dcRT_))) {
-            return false;
-        }
-    }
-    return true;
+    return ui::createUiDCRenderTarget(d2dFactory_.Get(), dcRT_);
 }
 
 void PopupWindow::releaseRenderSurface() {
-    if (d2dCtx_) d2dCtx_->SetTarget(nullptr);
-    d2dTargetBmp_.Reset();
-    dxgiSurface_.Reset();
-    surfaceTex_.Reset();
-
     if (memDC_) {
         if (oldBmp_) { SelectObject(memDC_, oldBmp_); oldBmp_ = nullptr; }
         if (dibBmp_) { DeleteObject(dibBmp_); dibBmp_ = nullptr; }
@@ -219,46 +179,10 @@ void PopupWindow::releaseRenderSurface() {
 
 bool PopupWindow::ensureRenderSurface(int widthPx, int heightPx) {
     if (widthPx <= 0 || heightPx <= 0) return false;
-    if (surfW_ == widthPx && surfH_ == heightPx &&
-        ((!useDCRenderFallback_ && d2dTargetBmp_) || (useDCRenderFallback_ && memDC_))) {
+    if (surfW_ == widthPx && surfH_ == heightPx && memDC_) {
         return true;
     }
     releaseRenderSurface();
-
-    if (!useDCRenderFallback_) {
-        D3D11_TEXTURE2D_DESC td{};
-        td.Width = static_cast<UINT>(widthPx);
-        td.Height = static_cast<UINT>(heightPx);
-        td.MipLevels = 1;
-        td.ArraySize = 1;
-        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-        td.SampleDesc.Count = 1;
-        td.Usage = D3D11_USAGE_DEFAULT;
-        td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-        td.MiscFlags = D3D11_RESOURCE_MISC_GDI_COMPATIBLE;
-
-        if (SUCCEEDED(d3dDevice_->CreateTexture2D(&td, nullptr, &surfaceTex_)) &&
-            SUCCEEDED(surfaceTex_.As(&dxgiSurface_))) {
-            D2D1_BITMAP_PROPERTIES1 bp = D2D1::BitmapProperties1(
-                D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW | D2D1_BITMAP_OPTIONS_GDI_COMPATIBLE,
-                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
-                96.0f * placement_.dpiScale,
-                96.0f * placement_.dpiScale);
-            if (SUCCEEDED(d2dCtx_->CreateBitmapFromDxgiSurface(dxgiSurface_.Get(), &bp, &d2dTargetBmp_))) {
-                surfW_ = widthPx;
-                surfH_ = heightPx;
-                return true;
-            }
-        }
-        useDCRenderFallback_ = true;
-        if (!dcRT_) {
-            D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
-                D2D1_RENDER_TARGET_TYPE_DEFAULT,
-                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
-                96.0f, 96.0f);
-            if (FAILED(d2dFactory_->CreateDCRenderTarget(&props, &dcRT_))) return false;
-        }
-    }
 
     HDC screenDc = GetDC(nullptr);
     memDC_ = CreateCompatibleDC(screenDc);
@@ -681,8 +605,8 @@ void PopupWindow::showOffline(uint64_t requestId,
     showTime_ = std::chrono::steady_clock::now();
     lastTick_ = showTime_;
 
-    // 3) Lazily recreate GPU device if invalidated on WM_DISPLAYCHANGE, then allocate fixed surface
-    if ((!useDCRenderFallback_ && !d2dCtx_) || (useDCRenderFallback_ && !dcRT_)) {
+    // 3) Lazily create software DCRenderTarget if invalidated on WM_DISPLAYCHANGE, then allocate fixed surface
+    if (!dcRT_) {
         if (!initDeviceResources()) return;
     }
     if (!ensureRenderSurface(placement_.surfaceWidthPx, placement_.surfaceHeightPx)) {
@@ -899,16 +823,8 @@ void PopupWindow::hide() {
 void PopupWindow::handleDisplayOrDpiChange() {
     hide();
     releaseRenderSurface();
-    // Defer GPU device recreation lazily until next showOffline() so WM_DISPLAYCHANGE never stalls UI!
+    // Defer render target recreation lazily until next showOffline() so WM_DISPLAYCHANGE never stalls UI!
     clipLayer_.Reset();
-    d2dCtx_.Reset();
-    d2dDevice_.Reset();
-    if (d3dDevice_) {
-        ComPtr<ID3D11DeviceContext> ctx;
-        d3dDevice_->GetImmediateContext(&ctx);
-        if (ctx) { ctx->ClearState(); ctx->Flush(); }
-    }
-    d3dDevice_.Reset();
     dcRT_.Reset();
 }
 
@@ -972,28 +888,7 @@ bool PopupWindow::saveCardSnapshotPng(const std::wstring& path, uint32_t backdro
 
     std::vector<uint8_t> bgra(static_cast<size_t>(surfW_) * cropH * 4, 0);
 
-    if (!useDCRenderFallback_ && d3dDevice_ && surfaceTex_) {
-        ComPtr<ID3D11DeviceContext> ctx;
-        d3dDevice_->GetImmediateContext(&ctx);
-        D3D11_TEXTURE2D_DESC td{};
-        surfaceTex_->GetDesc(&td);
-        td.Usage = D3D11_USAGE_STAGING;
-        td.BindFlags = 0;
-        td.MiscFlags = 0;
-        td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        ComPtr<ID3D11Texture2D> staging;
-        if (FAILED(d3dDevice_->CreateTexture2D(&td, nullptr, &staging))) return false;
-        ctx->CopyResource(staging.Get(), surfaceTex_.Get());
-        D3D11_MAPPED_SUBRESOURCE map{};
-        if (FAILED(ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &map))) return false;
-        const auto* src = static_cast<const uint8_t*>(map.pData);
-        for (int y = 0; y < cropH; ++y) {
-            std::memcpy(bgra.data() + static_cast<size_t>(y) * surfW_ * 4,
-                        src + static_cast<size_t>(cropTop + y) * map.RowPitch,
-                        static_cast<size_t>(surfW_) * 4);
-        }
-        ctx->Unmap(staging.Get(), 0);
-    } else if (memDC_ && dibBmp_) {
+    if (memDC_ && dibBmp_) {
         DIBSECTION ds{};
         if (GetObjectW(dibBmp_, sizeof(ds), &ds) && ds.dsBm.bmBits) {
             const auto* src = static_cast<const uint8_t*>(ds.dsBm.bmBits);
@@ -1135,27 +1030,17 @@ void PopupWindow::tickAnimation() {
 void PopupWindow::renderFrame(bool isRetry) {
     if (!hwnd_ || !visible_) return;
 
-    if ((!useDCRenderFallback_ && (!d2dCtx_ || !d2dTargetBmp_)) ||
-        (useDCRenderFallback_ && (!dcRT_ || !memDC_))) {
-        if ((!useDCRenderFallback_ && !d2dCtx_) || (useDCRenderFallback_ && !dcRT_)) {
-            if (!initDeviceResources()) return;
-        }
+    if (!dcRT_ || !memDC_) {
+        if (!dcRT_ && !initDeviceResources()) return;
         if (!ensureRenderSurface(placement_.surfaceWidthPx, placement_.surfaceHeightPx)) {
             return;
         }
     }
 
-    ID2D1RenderTarget* rt = nullptr;
-    if (!useDCRenderFallback_) {
-        d2dCtx_->SetTarget(d2dTargetBmp_.Get());
-        d2dCtx_->SetDpi(96.0f * placement_.dpiScale, 96.0f * placement_.dpiScale);
-        rt = d2dCtx_.Get();
-    } else {
-        RECT bindRc{ 0, 0, surfW_, surfH_ };
-        dcRT_->BindDC(memDC_, &bindRc);
-        dcRT_->SetDpi(96.0f * placement_.dpiScale, 96.0f * placement_.dpiScale);
-        rt = dcRT_.Get();
-    }
+    RECT bindRc{ 0, 0, surfW_, surfH_ };
+    dcRT_->BindDC(memDC_, &bindRc);
+    dcRT_->SetDpi(96.0f * placement_.dpiScale, 96.0f * placement_.dpiScale);
+    ID2D1RenderTarget* rt = dcRT_.Get();
 
     const ui::UiPalette pal = ui::getPalette(dark_);
     const float pad = placement_.shadowPadDip;
@@ -1538,20 +1423,7 @@ void PopupWindow::renderFrame(bool isRetry) {
     bf.SourceConstantAlpha = static_cast<BYTE>(std::round(255.0f * std::max(0.05f, fadeAlpha_)));
     bf.AlphaFormat = AC_SRC_ALPHA;
 
-    if (!useDCRenderFallback_ && dxgiSurface_) {
-        HDC surfaceDc = nullptr;
-        if (SUCCEEDED(dxgiSurface_->GetDC(FALSE, &surfaceDc))) {
-            UpdateLayeredWindow(hwnd_, nullptr, &ptDst, &szWnd, surfaceDc, &ptSrc, 0, &bf, ULW_ALPHA);
-            dxgiSurface_->ReleaseDC(nullptr);
-        } else if (!isRetry) {
-            logWarn("PopupWindow: IDXGISurface1::GetDC failed — recreating GPU device and surface");
-            releaseRenderSurface();
-            if (initDeviceResources() &&
-                ensureRenderSurface(placement_.surfaceWidthPx, placement_.surfaceHeightPx)) {
-                renderFrame(true);
-            }
-        }
-    } else if (memDC_) {
+    if (memDC_) {
         UpdateLayeredWindow(hwnd_, nullptr, &ptDst, &szWnd, memDC_, &ptSrc, 0, &bf, ULW_ALPHA);
     }
 }

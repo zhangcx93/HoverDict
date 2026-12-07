@@ -25,7 +25,14 @@ constexpr wchar_t kSettingsClass[] = L"HoverDict_SettingsWndV4";
 
 SettingsWindow::~SettingsWindow() {
     close();
+    waitForBackgroundTasks();
     if (appIcon_) { DestroyIcon(appIcon_); appIcon_ = nullptr; }
+}
+
+void SettingsWindow::waitForBackgroundTasks() {
+    if (deleteThread_.joinable()) {
+        deleteThread_.join();
+    }
 }
 
 void SettingsWindow::closeAllChildDialogs() {
@@ -46,7 +53,7 @@ void SettingsWindow::close() {
         DestroyWindow(hwnd_);
         hwnd_ = nullptr;
     }
-    surface_.releaseTargetOnly();
+    surface_.releaseBackBuffer();
     if (editFont_) { DeleteObject(editFont_); editFont_ = nullptr; editFontDpi_ = 0.0f; }
     if (editBgBrush_) { DeleteObject(editBgBrush_); editBgBrush_ = nullptr; }
 }
@@ -202,7 +209,7 @@ void SettingsWindow::show(HINSTANCE hInst,
     int sy = mi.rcWork.top + std::max<int>(0, (monH - h) / 2);
 
     hwnd_ = CreateWindowExW(
-        0, kSettingsClass, L"HoverDict Settings", style | WS_VISIBLE,
+        0, kSettingsClass, L"HoverDict Settings", style,
         sx, sy, w, h, owner, nullptr, hInst, this);
 
     if (hwnd_) {
@@ -215,6 +222,7 @@ void SettingsWindow::show(HINSTANCE hInst,
         updateThemeVisuals();
         computeLayout();
         positionNativeEdits();
+        ShowWindow(hwnd_, SW_SHOW);
         InvalidateRect(hwnd_, nullptr, FALSE);
         SetForegroundWindow(hwnd_);
         startHardwareProbe();
@@ -388,26 +396,8 @@ void SettingsWindow::openConfirmDeleteDialog(const InstalledModel& model) {
         hInst_, hwnd_, dark_, model,
         [this, model](bool deleteFilesOnDisk, std::string& outErr) -> bool {
             if (!modelMgr_) { outErr = "Model manager unavailable"; return false; }
-            if (onBeforeDelete_) onBeforeDelete_(model);
-            uint64_t freed = 0;
-            if (!modelMgr_->deleteModel(model.id, deleteFilesOnDisk, &freed, outErr)) return false;
-            if (selectedVisionId_ == model.id) selectedVisionId_.clear();
-            if (selectedTranslateId_ == model.id) selectedTranslateId_.clear();
-
-            refreshInstalledModels();
-            if (selectedVisionId_.empty()) {
-                for (const auto& m : installedModels_) {
-                    if (m.hasVision()) { selectedVisionId_ = m.id; break; }
-                }
-            }
-            if (activeProvider_ == AiProvider::BuiltinLocal) applyBuiltinSelectionToWorkingConfig();
-            footerNotice_ = deleteFilesOnDisk
-                ? (L"Deleted " + utf8ToWide(model.displayName) + L" (freed " + utf8ToWide(formatBytesHuman(freed)) + L")")
-                : (L"Removed " + utf8ToWide(model.displayName) + L" from library");
-            footerNoticeKind_ = 2;
-            computeLayout();
-            positionNativeEdits();
-            if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+            if (deleteBusy_) { outErr = "Another model deletion is already in progress"; return false; }
+            startAsyncModelDelete(model, deleteFilesOnDisk);
             return true;
         });
 }
@@ -508,9 +498,6 @@ LRESULT SettingsWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_CREATE:
             createEditControls();
             populateFromConfig(workingCfg_);
-            updateThemeVisuals();
-            computeLayout();
-            positionNativeEdits();
             return 0;
 
         case WM_COMMAND:
@@ -702,7 +689,7 @@ LRESULT SettingsWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             destroyEditControls();
             hwnd_ = nullptr;
-            surface_.releaseTargetOnly();
+            surface_.releaseBackBuffer();
             if (editFont_) { DeleteObject(editFont_); editFont_ = nullptr; editFontDpi_ = 0.0f; }
             if (editBgBrush_) { DeleteObject(editBgBrush_); editBgBrush_ = nullptr; }
             return 0;

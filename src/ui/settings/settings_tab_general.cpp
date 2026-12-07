@@ -79,7 +79,7 @@ float SettingsWindow::layoutGeneralTab(const LayoutMetrics& m, float y) {
 
 void SettingsWindow::renderGeneralTab(const ui::UiPainter& p, const LayoutMetrics& m) const {
     p.drawCard(rGeneralCard1_);
-    p.drawText(L"HOVER TRIGGER", p.fmt.section.Get(),
+    p.drawText(L"HOVER TRIGGER", ui::text::section(),
                D2D1::RectF(m.ix, rGeneralCard1_.top + kCardPadY, m.ix + 240.0f, rGeneralCard1_.top + kCardPadY + 16.0f),
                p.br.accentTxt.Get());
     const auto& presets = shortcutPresets();
@@ -97,15 +97,15 @@ void SettingsWindow::renderGeneralTab(const ui::UiPainter& p, const LayoutMetric
     }
 
     p.drawCard(rGeneralCard2_);
-    p.drawText(L"APPEARANCE & LANGUAGE", p.fmt.section.Get(),
+    p.drawText(L"APPEARANCE & LANGUAGE", ui::text::section(),
                D2D1::RectF(m.ix, rGeneralCard2_.top + kCardPadY, m.ix + 240.0f, rGeneralCard2_.top + kCardPadY + 16.0f),
                p.br.accentTxt.Get());
 
     float row1Y = rGeneralCard2_.top + kCardPadY + 26.0f;
-    p.drawVCentered(L"Appearance Theme", p.fmt.body.Get(), { m.ix, row1Y, m.ix + m.innerW - 244.0f, row1Y + 29.0f }, p.br.primary.Get());
+    p.drawVCentered(L"Appearance Theme", ui::text::body(), { m.ix, row1Y, m.ix + m.innerW - 244.0f, row1Y + 29.0f }, p.br.primary.Get());
     p.drawSegmented(collectSegments(ACT_THEME_SEG, 3), themeIdx_, { L"Auto", L"Dark", L"Light" });
 
-    p.drawVCentered(L"Target Translation Language", p.fmt.body.Get(),
+    p.drawVCentered(L"Target Translation Language", ui::text::body(),
                     { m.ix, rTargetLangBtn_.top, rTargetLangBtn_.left - 12.0f, rTargetLangBtn_.bottom }, p.br.primary.Get());
     const auto& langs = targetLangPresets();
     std::wstring curLang = (targetLangIdx_ >= 0 && targetLangIdx_ < static_cast<int>(langs.size()))
@@ -121,7 +121,7 @@ void SettingsWindow::renderGeneralTab(const ui::UiPainter& p, const LayoutMetric
     }
 
     p.drawCard(rGeneralCard3_);
-    p.drawText(L"PRONUNCIATION (TTS)", p.fmt.section.Get(),
+    p.drawText(L"PRONUNCIATION (TTS)", ui::text::section(),
                D2D1::RectF(m.ix, rGeneralCard3_.top + kCardPadY, m.ix + 240.0f, rGeneralCard3_.top + kCardPadY + 16.0f),
                p.br.accentTxt.Get());
     for (const auto& t : targets_) {
@@ -131,7 +131,7 @@ void SettingsWindow::renderGeneralTab(const ui::UiPainter& p, const LayoutMetric
         }
     }
     float ttsRowY = rGeneralCard3_.top + kCardPadY + 60.0f;
-    p.drawVCentered(L"Voice Accent", p.fmt.body.Get(), { m.ix, ttsRowY, m.ix + m.innerW - 210.0f, ttsRowY + 29.0f }, p.br.primary.Get());
+    p.drawVCentered(L"Voice Accent", ui::text::body(), { m.ix, ttsRowY, m.ix + m.innerW - 210.0f, ttsRowY + 29.0f }, p.br.primary.Get());
     p.drawSegmented(collectSegments(ACT_TTS_ACCENT_SEG, 2), ttsAccentIdx_, { L"US English", L"UK English" });
 }
 
@@ -159,7 +159,7 @@ float SettingsWindow::layoutDictionariesTab(const LayoutMetrics& m, float y) {
 
 void SettingsWindow::renderDictionariesTab(const ui::UiPainter& p, const LayoutMetrics& m) const {
     p.drawCard(rDictCard_);
-    p.drawText(L"PRIORITY ORDER (TOP TO BOTTOM)", p.fmt.section.Get(),
+    p.drawText(L"PRIORITY ORDER (TOP TO BOTTOM)", ui::text::section(),
                D2D1::RectF(m.ix, rDictCard_.top + kCardPadY, m.ix + m.innerW, rDictCard_.top + kCardPadY + 16.0f),
                p.br.accentTxt.Get());
 
@@ -169,7 +169,7 @@ void SettingsWindow::renderDictionariesTab(const ui::UiPainter& p, const LayoutM
     p.rt->DrawRoundedRectangle(listRR, p.br.insetBorder.Get(), 1.0f);
 
     if (dictList_.empty()) {
-        p.drawCentered(L"No dictionaries configured", p.fmt.smallWrap.Get(), rDictBox_, p.br.muted.Get());
+        p.drawCentered(L"No dictionaries configured", ui::text::captionWrap(), rDictBox_, p.br.muted.Get());
     } else {
         for (const auto& t : targets_) {
             if (t.kind != ACT_DICT_SELECT || t.index < 0 || t.index >= static_cast<int>(dictList_.size())) continue;
@@ -183,12 +183,12 @@ void SettingsWindow::renderDictionariesTab(const ui::UiPainter& p, const LayoutM
             float midY = (t.rect.top + t.rect.bottom) * 0.5f;
             p.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(t.rect.left + 12.0f, midY), 3.0f, 3.0f),
                               sel ? p.br.accent.Get() : p.br.muted.Get());
-            p.drawVCentered(utf8ToWide(dictList_[t.index]), p.fmt.body.Get(),
+            p.drawVCentered(utf8ToWide(dictList_[t.index]), ui::text::kListItem(sel),
                             { t.rect.left + 24.0f, t.rect.top, t.rect.right - 78.0f, t.rect.bottom },
                             sel ? p.br.accentTxt.Get() : p.br.primary.Get());
-            uint64_t dsz = ui::getFileSize64Utf8(dictList_[t.index]);
+            uint64_t dsz = (static_cast<size_t>(t.index) < dictFileSizes_.size()) ? dictFileSizes_[t.index] : 0;
             if (dsz > 0) {
-                p.drawVCentered(utf8ToWide(formatBytesHuman(dsz)), p.fmt.smallNoWrap.Get(),
+                p.drawVCentered(utf8ToWide(formatBytesHuman(dsz)), ui::text::caption(),
                                 { t.rect.right - 76.0f, t.rect.top, t.rect.right - 10.0f, t.rect.bottom },
                                 p.br.muted.Get(), DWRITE_TEXT_ALIGNMENT_TRAILING);
             }
@@ -240,7 +240,9 @@ bool SettingsWindow::handleGeneralOrDictAction(const ClickTarget& ct) {
                 L"Dictionaries (*.hdict;*.ifo;*.mdx)\0*.hdict;*.ifo;*.mdx\0All Files (*.*)\0*.*\0",
                 L"Add Offline Dictionary");
             if (!p.empty()) {
+                uint64_t sz = ui::getFileSize64Utf8(p);
                 dictList_.push_back(std::move(p));
+                dictFileSizes_.push_back(sz);
                 selectedDictIdx_ = static_cast<int>(dictList_.size()) - 1;
                 computeLayout();
                 InvalidateRect(hwnd_, nullptr, FALSE);
@@ -250,6 +252,9 @@ bool SettingsWindow::handleGeneralOrDictAction(const ClickTarget& ct) {
         case ACT_DICT_REMOVE:
             if (selectedDictIdx_ >= 0 && selectedDictIdx_ < static_cast<int>(dictList_.size())) {
                 dictList_.erase(dictList_.begin() + selectedDictIdx_);
+                if (selectedDictIdx_ < static_cast<int>(dictFileSizes_.size())) {
+                    dictFileSizes_.erase(dictFileSizes_.begin() + selectedDictIdx_);
+                }
                 if (selectedDictIdx_ >= static_cast<int>(dictList_.size())) {
                     selectedDictIdx_ = static_cast<int>(dictList_.size()) - 1;
                 }
@@ -260,6 +265,9 @@ bool SettingsWindow::handleGeneralOrDictAction(const ClickTarget& ct) {
         case ACT_DICT_UP:
             if (selectedDictIdx_ > 0 && selectedDictIdx_ < static_cast<int>(dictList_.size())) {
                 std::swap(dictList_[selectedDictIdx_], dictList_[selectedDictIdx_ - 1]);
+                if (selectedDictIdx_ < static_cast<int>(dictFileSizes_.size())) {
+                    std::swap(dictFileSizes_[selectedDictIdx_], dictFileSizes_[selectedDictIdx_ - 1]);
+                }
                 --selectedDictIdx_;
                 InvalidateRect(hwnd_, nullptr, FALSE);
             }
@@ -267,6 +275,9 @@ bool SettingsWindow::handleGeneralOrDictAction(const ClickTarget& ct) {
         case ACT_DICT_DOWN:
             if (selectedDictIdx_ >= 0 && selectedDictIdx_ + 1 < static_cast<int>(dictList_.size())) {
                 std::swap(dictList_[selectedDictIdx_], dictList_[selectedDictIdx_ + 1]);
+                if (selectedDictIdx_ + 1 < static_cast<int>(dictFileSizes_.size())) {
+                    std::swap(dictFileSizes_[selectedDictIdx_], dictFileSizes_[selectedDictIdx_ + 1]);
+                }
                 ++selectedDictIdx_;
                 InvalidateRect(hwnd_, nullptr, FALSE);
             }

@@ -34,7 +34,7 @@ add_library(hoverdict_core STATIC
     src/ui/popup_layout.cpp
 )
 target_include_directories(hoverdict_core PUBLIC src)
-target_link_libraries(hoverdict_core PUBLIC miniz_core winhttp shlwapi user32 setupapi)
+target_link_libraries(hoverdict_core PUBLIC miniz_core winhttp shlwapi user32 setupapi iphlpapi)
 target_compile_definitions(hoverdict_core PUBLIC UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
 
 # Main executable
@@ -121,6 +121,7 @@ add_executable(hoverdict_tests
     tests/test_core.cpp
 )
 target_link_libraries(hoverdict_tests PRIVATE hoverdict_core)
+target_compile_definitions(hoverdict_tests PRIVATE HOVERDICT_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 if(MSVC)
     target_compile_options(hoverdict_tests PRIVATE /W3 /EHsc /utf-8 /permissive-)
 endif()

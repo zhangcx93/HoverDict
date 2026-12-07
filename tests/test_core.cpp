@@ -16,6 +16,7 @@
 #include "ocr/sentence_extractor.h"
 #include "ui/popup_layout.h"
 #include "ui/speaker_controller.h"
+#include "ui/typography.h"
 
 #include <miniz.h>
 #include <atomic>
@@ -1358,10 +1359,462 @@ static void testExclusiveProvidersAndHardwareAccel() {
     DeleteFileW(cfgPath.c_str());
 }
 
+static void testMixedCjkOcrAndHoverPrecision() {
+    // 1) Mojibake & garbled OCR token rejection (from real en-US OCR failures on Chinese+English text)
+    EXPECT_TRUE(looksLikeMojibakeToken("fN3A\xC3\x85-}\xC3\xA4Yyf+Z"));   // fN3AÅ-}äYyf+Z
+    EXPECT_TRUE(looksLikeMojibakeToken("GPT\xC3\xA4" "5\xC3\xA4\xC3\xA6,G/z\xC3\x84\xC3\xA4LF70")); // GPTä5äæ,G/zÄäLF70
+    EXPECT_TRUE(looksLikeMojibakeToken("bE9LlCu"));
+    EXPECT_TRUE(looksLikeMojibakeToken("rsor*QWi"));
+    EXPECT_TRUE(looksLikeMojibakeToken("rf%\xC3\x9F\xC3\xBC\xC3\x9FMCPihik0")); // rf%ßüßMCPihik0
+
+    EXPECT_EQ(cleanLookupToken("fN3A\xC3\x85-}\xC3\xA4Yyf+Z"), std::string(""));
+    EXPECT_EQ(cleanLookupToken("GPT\xC3\xA4" "5\xC3\xA4\xC3\xA6,G/z\xC3\x84\xC3\xA4LF70"), std::string(""));
+    EXPECT_EQ(cleanLookupToken("E7,"), std::string(""));
+    EXPECT_EQ(cleanLookupToken("3D"), std::string(""));
+    EXPECT_EQ(cleanLookupToken("bE9LlCu"), std::string(""));
+    EXPECT_EQ(cleanLookupToken("rsor*QWi"), std::string(""));
+
+    // Legitimate English, technical, and accented European words MUST remain clean!
+    EXPECT_TRUE(!looksLikeMojibakeToken("Poincar\xC3\xA9"));     // Poincaré
+    EXPECT_TRUE(!looksLikeMojibakeToken("Schr\xC3\xB6" "dinger")); // Schrödinger
+    EXPECT_TRUE(!looksLikeMojibakeToken("r\xC3\xA9sum\xC3\xA9")); // résumé
+    EXPECT_TRUE(!looksLikeMojibakeToken("na\xC3\xAFve"));        // naïve
+    EXPECT_TRUE(!looksLikeMojibakeToken("Mercor\\"));
+    EXPECT_TRUE(!looksLikeMojibakeToken("Surge*"));
+    EXPECT_TRUE(!looksLikeMojibakeToken("Windsurf%"));
+    EXPECT_TRUE(!looksLikeMojibakeToken("AlphaFold3"));
+    EXPECT_TRUE(!looksLikeMojibakeToken("Qwen3-VL-4B"));
+    EXPECT_TRUE(!looksLikeMojibakeToken("Astra\xE5\xBB\xBA\xE6\xA8\xA1")); // Astra建模
+    EXPECT_EQ(cleanLookupToken("Poincar\xC3\xA9"), std::string("Poincar"));
+    EXPECT_EQ(cleanLookupToken("Mercor\\"), std::string("Mercor"));
+    EXPECT_EQ(cleanLookupToken("Surge*"), std::string("Surge"));
+    EXPECT_EQ(cleanLookupToken("Windsurf%"), std::string("Windsurf"));
+    EXPECT_EQ(cleanLookupToken("Astra\xE5\xBB\xBA\xE6\xA8\xA1"), std::string("Astra"));
+    EXPECT_EQ(cleanLookupToken("status:active"), std::string("status"));
+    EXPECT_EQ(cleanLookupToken("a"), std::string("a"));
+    EXPECT_EQ(cleanLookupToken("I"), std::string("I"));
+
+    // Sentence-level garbled text detection (protects VLM prompts from poisoned hints!)
+    EXPECT_TRUE(looksLikeGarbledOcrText("Show translation E7, 6.3 fN3A\xC3\x85-}\xC3\xA4Yyf+Z"));
+    EXPECT_TRUE(looksLikeGarbledOcrText("r a n e r L L R e a son i"));
+    EXPECT_TRUE(!looksLikeGarbledOcrText("Dr. Smith noted that the ephemeral glow fades fast."));
+    EXPECT_TRUE(!looksLikeGarbledOcrText("\xE7\xA0\xB4\xE6\xA1\x88\xE4\xBA\x86\xEF\xBC\x8C" "6.3 Astra\xE5\xBB\xBA\xE6\xA8\xA1"));
+
+    // 2) Exact regression for the user's screenshot:
+    //    "Show translation" at y=[85, 100] above "破案了，6.3 Astra建模..." at y=[116, 140].
+    //    When en-US OCR misses "Astra" (only emitting "E 7 , 6.3" on line 2), hovering on "Astra"
+    //    at (195, 128) MUST NOT steal "translation" from the line above!
+    {
+        std::vector<OcrLineBox> enLines;
+        OcrLineBox showLine;
+        showLine.screenRect = { 52, 85, 203, 100 };
+        showLine.words = {
+            { "Show",        { 52,  85, 102, 100 } },
+            { "translation", { 107, 85, 203, 100 } },
+        };
+        OcrLineBox garbledLine;
+        garbledLine.screenRect = { 20, 116, 158, 141 };
+        garbledLine.words = {
+            { "E",   { 20,  116,  70, 140 } },
+            { "7",   { 73,  118,  93, 140 } },
+            { ",",   { 99,  132, 105, 141 } },
+            { "6.3", { 123, 120, 158, 138 } },
+        };
+        enLines = { showLine, garbledLine };
+
+        // Hovering anywhere over "Astra" [165, 120 -> 226, 138] at 144 DPI must return no hit
+        // so CJK OCR / Vision fallback immediately takes over!
+        OcrHit astraMiss1 = extractHoveredWordAndSentence(enLines, 185, 122, 144);
+        OcrHit astraMiss2 = extractHoveredWordAndSentence(enLines, 195, 129, 144);
+        EXPECT_TRUE(!astraMiss1.found);
+        EXPECT_TRUE(!astraMiss2.found);
+
+        // Hovering directly on "translation" MUST still hit "translation", AND must NOT absorb
+        // the garbled line below into its sentence!
+        OcrHit transHit = extractHoveredWordAndSentence(enLines, 150, 92, 144);
+        EXPECT_TRUE(transHit.found);
+        EXPECT_EQ(transHit.word, std::string("translation"));
+        EXPECT_EQ(transHit.sentence, std::string("Show translation"));
+    }
+
+    // 3) Shattered en-US line ("r a n e r L L R e a son i") MUST NOT falsely hit "son"!
+    {
+        OcrLineBox shat;
+        shat.screenRect = { 82, 135, 409, 152 };
+        shat.words = {
+            { "r",   { 82,  141,  88, 152 } },
+            { "a",   { 90,  141,  99, 152 } },
+            { "n",   { 104, 141, 114, 152 } },
+            { "e",   { 175, 141, 185, 152 } },
+            { "r",   { 188, 141, 194, 152 } },
+            { "L",   { 264, 136, 273, 152 } },
+            { "L",   { 275, 136, 284, 152 } },
+            { "R",   { 330, 136, 342, 152 } },
+            { "e",   { 344, 141, 354, 152 } },
+            { "a",   { 357, 141, 366, 152 } },
+            { "son", { 370, 141, 404, 152 } },
+            { "i",   { 406, 135, 409, 152 } },
+        };
+        OcrHit shatHit = extractHoveredWordAndSentence({ shat }, 385, 146, 96);
+        EXPECT_TRUE(!shatHit.found);
+    }
+
+    // 4) Mixed CJK+English OCR output ("zh-Hans-CN"):
+    //    - Tight-gap split ASCII words ("G"+"PT" -> "GPT", "transl"+"ation" -> "translation") merge cleanly
+    //    - Hovering on "Astra" hits "Astra" with clean Chinese+English sentence & normalized "6.3"
+    //    - Hovering on adjacent Chinese char "建" (2px right of "Astra") MUST NOT steal "Astra"!
+    {
+        auto fakeDict = [](const std::string& w) -> bool {
+            std::string l = toLowerAscii(w);
+            return l == "show" || l == "translation" || l == "handshake" || l == "ai" ||
+                   l == "g" || l == "pt";
+        };
+
+        OcrLineBox showCjk;
+        showCjk.screenRect = { 44, 36, 183, 50 };
+        showCjk.words = {
+            { "Show",   { 44, 36,  89, 50 } },
+            { "transl", { 94, 36, 139, 50 } },
+            { "ation",  { 142, 36, 183, 50 } },
+        };
+        OcrLineBox astraCjk;
+        astraCjk.screenRect = { 20, 116, 301, 141 };
+        astraCjk.words = {
+            { "\xE7\xA0\xB4", { 20,  116,  44, 140 } }, // 破
+            { "\xE6\xA1\x88", { 46,  116,  70, 140 } }, // 案
+            { "\xE4\xBA\x86", { 73,  118,  93, 140 } }, // 了
+            { "\xEF\xBC\x8C", { 99,  132, 105, 141 } }, // ，
+            { "6",            { 123, 120, 136, 138 } },
+            { "\xEF\xBC\x8E", { 138, 134, 142, 138 } }, // ．
+            { "3",            { 145, 120, 158, 138 } },
+            { "Astra",        { 165, 120, 226, 138 } },
+            { "\xE5\xBB\xBA", { 228, 116, 251, 140 } }, // 建
+            { "\xE6\xA8\xA1", { 254, 116, 277, 140 } }, // 模
+            { "\xE3\x80\x82", { 279, 132, 286, 140 } }, // 。
+        };
+        OcrLineBox gptCjk;
+        gptCjk.screenRect = { 25, 152, 160, 176 };
+        gptCjk.words = {
+            { "G",            { 25,  156,  40, 173 } },
+            { "PT",           { 43,  156,  68, 173 } },
+            { "\xE7\x9A\x84", { 70,  152,  91, 176 } }, // 的
+            { "\xE5\xAE\xA1", { 93,  152, 114, 176 } }, // 审
+            { "\xE7\xBE\x8E", { 116, 152, 138, 176 } }, // 美
+            { "\xE3\x80\x82", { 140, 168, 147, 176 } }, // 。
+        };
+
+        std::vector<OcrLineBox> cjkLines = { showCjk, astraCjk, gptCjk };
+        mergeTightSplitAsciiWords(cjkLines, fakeDict);
+
+        // "Show" + "transl" + "ation" -> "Show", "translation"
+        EXPECT_EQ(cjkLines[0].words.size(), static_cast<size_t>(2));
+        EXPECT_EQ(cjkLines[0].words[1].text, std::string("translation"));
+        // "G" + "PT" -> "GPT"
+        EXPECT_EQ(cjkLines[2].words[0].text, std::string("GPT"));
+
+        // Hover on "Astra" -> exact match + clean mixed sentence stopping at 。
+        OcrHit astraHit = extractHoveredWordAndSentence(cjkLines, 195, 129, 144, fakeDict);
+        EXPECT_TRUE(astraHit.found);
+        EXPECT_EQ(astraHit.word, std::string("Astra"));
+        EXPECT_EQ(astraHit.sentence,
+                  std::string("\xE7\xA0\xB4\xE6\xA1\x88\xE4\xBA\x86\xEF\xBC\x8C" "6.3 Astra\xE5\xBB\xBA\xE6\xA8\xA1\xE3\x80\x82"));
+
+        // Hover on "GPT" -> exact match + clean second sentence starting after 。
+        OcrHit gptHit = extractHoveredWordAndSentence(cjkLines, 50, 164, 144, fakeDict);
+        EXPECT_TRUE(gptHit.found);
+        EXPECT_EQ(gptHit.word, std::string("GPT"));
+        EXPECT_EQ(gptHit.sentence,
+                  std::string("GPT\xE7\x9A\x84\xE5\xAE\xA1\xE7\xBE\x8E\xE3\x80\x82"));
+
+        // Hover strictly inside Chinese char "建" (2px right of "Astra") MUST NOT steal "Astra"!
+        OcrHit cjkCharHit = extractHoveredWordAndSentence(cjkLines, 231, 128, 144, fakeDict);
+        EXPECT_TRUE(!cjkCharHit.found);
+    }
+
+    // 5) Primary vs secondary OCR hit arbitration
+    {
+        auto fakeDict = [](const std::string& w) -> bool {
+            std::string l = toLowerAscii(w);
+            return l == "handshake" || l == "reasoning";
+        };
+        OcrHit enMiss;
+        OcrHit cjkAstra;
+        cjkAstra.found = true;
+        cjkAstra.word = "Astra";
+        cjkAstra.sentence = "\xE7\xA0\xB4\xE6\xA1\x88\xE4\xBA\x86\xEF\xBC\x8C" "6.3 Astra\xE5\xBB\xBA\xE6\xA8\xA1";
+        EXPECT_EQ(chooseBetterOcrHit(enMiss, cjkAstra, fakeDict).word, std::string("Astra"));
+
+        OcrHit enGarbled;
+        enGarbled.found = true;
+        enGarbled.word = "Handshake";
+        enGarbled.sentence = "Handshake E7, 6.3 fN3A\xC3\x85-}\xC3\xA4Yyf+Z";
+        OcrHit cjkClean;
+        cjkClean.found = true;
+        cjkClean.word = "Handshake";
+        cjkClean.sentence = "Mercor\xE3\x80\x81Surge\xE3\x80\x81Handshake AI";
+        OcrHit chosen = chooseBetterOcrHit(enGarbled, cjkClean, fakeDict);
+        EXPECT_EQ(chosen.sentence, cjkClean.sentence);
+    }
+}
+
+static void testTypographyInvariants() {
+    using namespace ui;
+
+    // 1) Every TextRole spec entry matches its enum index and preserves identical metrics across weights
+    for (size_t i = 0; i < kTextRoleCount; ++i) {
+        TextRole role = static_cast<TextRole>(i);
+        const TextRoleSpec& spec = textRoleSpec(role);
+        EXPECT_TRUE(spec.role == role);
+        EXPECT_TRUE(spec.sizeDip > 0.0f);
+
+        TextStyle reg{ role, TextWeight::Regular };
+        TextStyle semi{ role, TextWeight::Semibold };
+        EXPECT_TRUE(sameMetrics(reg, semi));
+        EXPECT_TRUE(reg.emphasized(true) == semi);
+        EXPECT_TRUE(semi.emphasized(false) == reg);
+        EXPECT_TRUE(reg.emphasized(true).role == role);
+    }
+
+    // 2) Regression guard: sidebar nav selection must never change font size or font family
+    const TextStyle navRest = text::kNavItem(false);
+    const TextStyle navSel  = text::kNavItem(true);
+    EXPECT_TRUE(navRest.role == TextRole::Body);
+    EXPECT_TRUE(navSel.role == TextRole::Body);
+    EXPECT_TRUE(navRest.weight == TextWeight::Regular);
+    EXPECT_TRUE(navSel.weight == TextWeight::Semibold);
+    EXPECT_TRUE(sameMetrics(navRest, navSel));
+    EXPECT_TRUE(textRoleSpec(navRest.role).font == FontSlot::Ui);
+    EXPECT_EQ(textRoleSpec(navRest.role).sizeDip, textRoleSpec(navSel.role).sizeDip);
+
+    // 3) All stateful interactive tokens must lock metrics across rest/active transitions
+    const StatefulText statefulTokens[] = {
+        text::kNavItem,
+        text::kListItem,
+        text::kDropdownItem,
+        text::kSegmentItem,
+        text::kTileTitle,
+    };
+    for (const auto& tok : statefulTokens) {
+        EXPECT_TRUE(tok(false).role == tok(true).role);
+        EXPECT_TRUE(sameMetrics(tok(false), tok(true)));
+        EXPECT_TRUE(textRoleSpec(tok.role).font == FontSlot::Ui);
+    }
+
+    // 4) Distinct scales must not accidentally report identical metrics
+    EXPECT_TRUE(!sameMetrics(text::body(), text::badge()));
+}
+
+static std::string stripCppComments(const std::string& src) {
+    std::string out;
+    out.reserve(src.size());
+    bool inLine = false, inBlock = false, inStr = false, inChar = false;
+    for (size_t i = 0; i < src.size(); ++i) {
+        char c = src[i];
+        char n = (i + 1 < src.size()) ? src[i + 1] : '\0';
+        if (inLine) {
+            if (c == '\n') { inLine = false; out.push_back(c); }
+            continue;
+        }
+        if (inBlock) {
+            if (c == '*' && n == '/') { inBlock = false; ++i; }
+            else if (c == '\n') out.push_back('\n');
+            continue;
+        }
+        if (inStr) {
+            out.push_back(c);
+            if (c == '\\' && n != '\0') { out.push_back(n); ++i; }
+            else if (c == '"') inStr = false;
+            continue;
+        }
+        if (inChar) {
+            out.push_back(c);
+            if (c == '\\' && n != '\0') { out.push_back(n); ++i; }
+            else if (c == '\'') inChar = false;
+            continue;
+        }
+        if (c == '/' && n == '/') { inLine = true; ++i; continue; }
+        if (c == '/' && n == '*') { inBlock = true; ++i; continue; }
+        if (c == '"') inStr = true;
+        else if (c == '\'') inChar = true;
+        out.push_back(c);
+    }
+    return out;
+}
+
+static void collectSourceFilesRecursive(const std::wstring& dir, std::vector<std::wstring>& out) {
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+        std::wstring full = dir + L"\\" + fd.cFileName;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            collectSourceFilesRecursive(full, out);
+        } else {
+            size_t len = wcslen(fd.cFileName);
+            bool isCpp = (len > 4 && _wcsicmp(fd.cFileName + len - 4, L".cpp") == 0);
+            bool isH   = (len > 2 && _wcsicmp(fd.cFileName + len - 2, L".h") == 0);
+            if (isCpp || isH) out.push_back(std::move(full));
+        }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+}
+
+static void testNonBlockingUiSourceInvariants() {
+    // Self-check comment stripper so comments explaining rules never false-positive while live code always triggers
+    EXPECT_TRUE(stripCppComments("// D3D11CreateDevice\nint x = 1;").find("D3D11CreateDevice") == std::string::npos);
+    EXPECT_TRUE(stripCppComments("/* Sleep(100); */\nint x = 1;").find("Sleep(") == std::string::npos);
+    EXPECT_TRUE(stripCppComments("D3D11CreateDevice(nullptr);").find("D3D11CreateDevice") != std::string::npos);
+
+#ifdef HOVERDICT_SOURCE_DIR
+    std::wstring uiDir = utf8ToWide(std::string(HOVERDICT_SOURCE_DIR) + "/src/ui");
+#else
+    std::wstring uiDir = L"src\\ui";
+#endif
+    std::vector<std::wstring> files;
+    collectSourceFilesRecursive(uiDir, files);
+    EXPECT_TRUE(files.size() >= 15); // Guard against accidentally scanning an empty path
+
+    struct Rule {
+        const char* token;
+        const char* allowedFile; // nullptr = forbidden everywhere in src/ui/
+        const char* reason;
+    };
+    const Rule rules[] = {
+        { "D2D1_RENDER_TARGET_TYPE_DEFAULT",  nullptr,            "GDI-backed UI render targets must use SOFTWARE via ui::createUiDCRenderTarget" },
+        { "D2D1_RENDER_TARGET_TYPE_HARDWARE", nullptr,            "UI DC render targets must never create hardware D3D/DXGI devices on UI thread" },
+        { "D3D11CreateDevice",                nullptr,            "D3D11 device creation is forbidden in src/ui/ (stalls UI/DWM during Vulkan load)" },
+        { "CreateDCRenderTarget(",            "design_system.cpp","Route all UI DCRenderTarget creation through ui::createUiDCRenderTarget" },
+        { "WaitForSingleObject(",             nullptr,            "Synchronous WaitForSingleObject is forbidden in src/ui/" },
+        { "Sleep(",                           nullptr,            "Synchronous Sleep is forbidden in src/ui/" },
+        { "stopManagedLlama(",                nullptr,            "Managed llama-server shutdown must run off the UI thread" },
+    };
+
+    for (const auto& path : files) {
+        std::ifstream f(path, std::ios::binary);
+        EXPECT_TRUE(f.good());
+        std::string raw((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        std::string code = stripCppComments(raw);
+
+        std::string pathUtf8 = wideToUtf8(path);
+        std::string baseName = pathUtf8;
+        size_t sl = baseName.find_last_of("\\/");
+        if (sl != std::string::npos) baseName = baseName.substr(sl + 1);
+
+        for (const auto& r : rules) {
+            if (r.allowedFile && _stricmp(baseName.c_str(), r.allowedFile) == 0) continue;
+            if (code.find(r.token) != std::string::npos) {
+                std::cerr << "[FAIL] UI non-blocking invariant violated in " << baseName
+                          << ": forbidden token '" << r.token << "' (" << r.reason << ")\n";
+                ++gFailures;
+            }
+        }
+    }
+}
+
+static void testNonBlockingRuntimeHelpers() {
+    // 1) Pre-launch hardware probe policy: Auto/GPU/CPU never spawn an extra boot subprocess;
+    //    only uncached NPU without explicit device override probes before launch.
+    ManagedLlamaConfig ml;
+    ml.flashAttn = "auto";
+    ml.gpuLayers = 99;
+
+    ml.accelMode = "auto";
+    EXPECT_TRUE(!shouldProbeHardwareBeforeLaunch(ml, false));
+    EXPECT_TRUE(!shouldProbeHardwareBeforeLaunch(ml, true));
+    ml.accelMode = "gpu";
+    EXPECT_TRUE(!shouldProbeHardwareBeforeLaunch(ml, false));
+    ml.accelMode = "cpu";
+    EXPECT_TRUE(!shouldProbeHardwareBeforeLaunch(ml, false));
+    ml.accelMode = "npu";
+    EXPECT_TRUE(shouldProbeHardwareBeforeLaunch(ml, false));
+    EXPECT_TRUE(!shouldProbeHardwareBeforeLaunch(ml, true));
+    ml.accelDevice = "HTP0";
+    EXPECT_TRUE(!shouldProbeHardwareBeforeLaunch(ml, false));
+    ml.accelDevice.clear();
+
+    // 2) Subprocess priority class must remain below normal so UI, DWM, and cursor hooks never starve
+    EXPECT_EQ(LocalRuntimeManager::managedSubprocessPriorityClass(),
+              static_cast<DWORD>(BELOW_NORMAL_PRIORITY_CLASS));
+
+    // 3) Unprobed Auto launch omits --device and uses flash-attn auto so boot needs no extra subprocess
+    ml.accelMode = "auto";
+    HardwareAccelInventory unprobed;
+    auto rAuto = resolveAccelLaunch(ml, false, unprobed);
+    EXPECT_EQ(rAuto.effectiveBackend, std::string("Auto"));
+    EXPECT_EQ(rAuto.deviceArg, std::string(""));
+    EXPECT_EQ(rAuto.effectiveGpuLayers, 99);
+    EXPECT_EQ(rAuto.flashAttnArg, std::string("auto"));
+
+    // 4) Uncached hardware probe lookup is O(1) non-blocking and never spawns a subprocess
+    auto t0 = std::chrono::steady_clock::now();
+    HardwareAccelInventory cachedOut;
+    bool hit = LocalRuntimeManager::tryGetCachedHardwareAccel("nonexistent/path/llama-server.exe", cachedOut);
+    double cacheMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    EXPECT_TRUE(!hit);
+    EXPECT_TRUE(cacheMs < 50.0);
+
+    // 5) Fast loopback listener check returns immediately on an unbound port (no 350ms HTTP connect wait!)
+    auto t1 = std::chrono::steady_clock::now();
+    bool listening = LocalRuntimeManager::isLocalPortListening(59127);
+    double tcpMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
+    EXPECT_TRUE(!listening);
+    EXPECT_TRUE(tcpMs < 50.0);
+
+    // 6) waitUntilHealthy aborts cooperatively when cancelFlag flips (never stalls shutdown or config reload)
+    {
+        std::atomic<bool> cancelWait{ false };
+        std::thread canceler([&]() {
+            Sleep(35);
+            cancelWait.store(true, std::memory_order_release);
+        });
+        auto tw0 = std::chrono::steady_clock::now();
+        bool ok = LocalRuntimeManager::waitUntilHealthy(59127, 10000, &cancelWait);
+        double waitMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw0).count();
+        canceler.join();
+        EXPECT_TRUE(!ok);
+        EXPECT_TRUE(waitMs < 250.0);
+    }
+
+    // 7) probeHardwareAccel honors pre-cancelled flag & concurrent callers cleanly without hanging
+    {
+        std::atomic<bool> preCancel{ true };
+        auto tp0 = std::chrono::steady_clock::now();
+        auto p1 = LocalRuntimeManager::probeHardwareAccel("nonexistent/cancel_test/llama-server.exe", &preCancel);
+        double pMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
+        EXPECT_TRUE(!p1.probed);
+        EXPECT_TRUE(pMs < 50.0);
+
+        std::atomic<bool> noCancel{ false };
+        HardwareAccelInventory r1, r2;
+        std::thread th1([&]() { r1 = LocalRuntimeManager::probeHardwareAccel("nonexistent/dedup_test/llama-server.exe", &noCancel); });
+        std::thread th2([&]() { r2 = LocalRuntimeManager::probeHardwareAccel("nonexistent/dedup_test/llama-server.exe", &noCancel); });
+        th1.join();
+        th2.join();
+        EXPECT_TRUE(r1.probed && r2.probed);
+    }
+
+    // 8) probeExternalServers fast-fails unbound loopback ports well under 1500ms
+    std::atomic<bool> cancel{ false };
+    auto t2 = std::chrono::steady_clock::now();
+    (void)LocalRuntimeManager::probeExternalServers(&cancel);
+    double extMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t2).count();
+    EXPECT_TRUE(extMs < 1500.0);
+
+    // 9) requestStop() + stopManagedLlama() is instant on idle manager
+    LocalRuntimeManager mgr;
+    auto t3 = std::chrono::steady_clock::now();
+    mgr.requestStop();
+    mgr.stopManagedLlama();
+    double stopMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t3).count();
+    EXPECT_TRUE(stopMs < 50.0);
+}
+
 int main() {
     testJson();
     testLemmatizer();
     testSentenceExtraction();
+    testMixedCjkOcrAndHoverPrecision();
     testHighlightAndLlmParsing();
     testPopupDynamicExpansionAndPrefetchDefaults();
     testStarDictAndMdxRoundTrip();
@@ -1371,6 +1824,9 @@ int main() {
     testAsyncHttpInstantCancel();
     testModelCatalogAndManager();
     testExclusiveProvidersAndHardwareAccel();
+    testTypographyInvariants();
+    testNonBlockingUiSourceInvariants();
+    testNonBlockingRuntimeHelpers();
 
     if (gFailures == 0) {
         std::cout << "ALL HOVERDICT CORE TESTS PASSED!\n";

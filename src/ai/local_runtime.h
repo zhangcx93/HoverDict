@@ -75,6 +75,7 @@ struct ResolvedAccelLaunch {
 // Pure helpers exposed for unit testing
 std::vector<ComputeDeviceInfo> parseLlamaListDevicesOutput(const std::string& output);
 std::vector<std::string> detectSystemNpuDevices();
+bool shouldProbeHardwareBeforeLaunch(const ManagedLlamaConfig& cfg, bool hasCachedInventory);
 ResolvedAccelLaunch resolveAccelLaunch(const ManagedLlamaConfig& cfg,
                                        bool isTranslateSlot,
                                        const HardwareAccelInventory& inv);
@@ -107,18 +108,32 @@ public:
                                                     const std::atomic<bool>* cancelFlag = nullptr);
 
     // Probes runtime compute devices (`llama-server --list-devices`) + Windows ComputeAccelerator NPUs.
+    // Deduplicates concurrent in-flight probes for the same executable and caches results.
     static HardwareAccelInventory probeHardwareAccel(const std::string& serverExe = "runtime/llama-server.exe",
                                                      const std::atomic<bool>* cancelFlag = nullptr);
 
+    // Non-blocking O(1) lookup of a previously cached hardware probe (never spawns a subprocess).
+    static bool tryGetCachedHardwareAccel(const std::string& serverExe,
+                                          HardwareAccelInventory& out);
+
+    // Fast (<0.1ms) check whether any IPv4 TCP socket is listening on loopback/wildcard `port`.
+    static bool isLocalPortListening(int port);
+
     static bool waitUntilHealthy(int port, int timeoutMs = 25000,
                                  const std::atomic<bool>* cancelFlag = nullptr);
+
+    // Subprocess priority class for managed llama-server & probes (always below normal so UI/DWM/cursor never starve).
+    static DWORD managedSubprocessPriorityClass() { return BELOW_NORMAL_PRIORITY_CLASS; }
 
     // Non-blocking launch + health wait + warmup on managed background thread.
     // Launches primary llama-server when cfg.autoStart is true, and optional second translator
     // llama-server when cfg.translateAutoStart is true and cfg.translateModelPath is set.
     void startManagedLlamaAsync(const ManagedLlamaConfig& cfg, StatusCallback onStatus = nullptr);
+    // Signals any in-flight startup/probe/warmup to abort cooperatively without blocking the caller.
+    void requestStop();
     void stopManagedLlama();
     bool isManagedRunning() const;
+    DWORD primaryProcessId() const;
 
 private:
     struct InstanceSpec {
@@ -160,6 +175,7 @@ private:
     void terminateAllLocked();
 
     mutable std::mutex mu_;
+    std::mutex lifecycleMu_;
     HANDLE jobHandle_ = nullptr;
     HANDLE primaryProc_ = nullptr;
     HANDLE translateProc_ = nullptr;

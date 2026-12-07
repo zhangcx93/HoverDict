@@ -123,7 +123,7 @@ void AddManualModelDialog::onRender(const ui::UiPainter& p) {
 
     float footTop = clientH_ - kModalDlgFooterH;
     if (!errorText_.empty()) {
-        p.drawText(errorText_, p.fmt.smallNoWrap.Get(),
+        p.drawText(errorText_, ui::text::caption(),
                    D2D1::RectF(20.0f, footTop - 24.0f, clientW_ - 20.0f, footTop - 4.0f), p.br.danger.Get());
     }
 
@@ -271,12 +271,12 @@ void ConfirmDeleteDialog::onRender(const ui::UiPainter& p) {
     std::wstring msg = L"Remove \"" + utf8ToWide(model_.displayName) + L"\"? "
                        L"Deleting its GGUF files from disk will free " +
                        utf8ToWide(formatBytesHuman(model_.totalBytes)) + L".";
-    p.drawText(msg, p.fmt.bodyWrap.Get(), D2D1::RectF(mx, 20.0f, mx + iw, 82.0f), p.br.primary.Get());
-    p.drawText(utf8ToWide(model_.modelPath), p.fmt.smallNoWrap.Get(),
+    p.drawText(msg, ui::text::bodyWrap(), D2D1::RectF(mx, 20.0f, mx + iw, 82.0f), p.br.primary.Get());
+    p.drawText(utf8ToWide(model_.modelPath), ui::text::caption(),
                D2D1::RectF(mx, 88.0f, mx + iw, 108.0f), p.br.muted.Get());
 
     if (!errorText_.empty()) {
-        p.drawText(errorText_, p.fmt.smallNoWrap.Get(),
+        p.drawText(errorText_, ui::text::caption(),
                    D2D1::RectF(mx, 114.0f, mx + iw, 136.0f), p.br.danger.Get());
     }
 

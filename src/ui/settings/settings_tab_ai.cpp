@@ -149,13 +149,13 @@ void SettingsWindow::renderAiSetupTab(const ui::UiPainter& p, const LayoutMetric
         float bx = rEffectiveBanner_.left + 14.0f;
         float by = rEffectiveBanner_.top + 9.0f;
         float pw = p.drawPill(bx, by, L"IN EFFECT", p.br.success.Get(), nullptr, p.br.onAccent.Get());
-        p.drawVCentered(utf8ToWide(describePipelineUtf8(savedCfg_)), p.fmt.badge.Get(),
+        p.drawVCentered(utf8ToWide(describePipelineUtf8(savedCfg_)), ui::text::caption(true),
                         { bx + pw + 10.0f, by, rEffectiveBanner_.right - 14.0f, by + 20.0f }, p.br.primary.Get());
     }
 
     // Card 1: Mutually exclusive 4-provider radio grid
     p.drawCard(rProviderCard_);
-    p.drawText(L"AI PROVIDER (EXCLUSIVELY ONE ACTIVE AT A TIME)", p.fmt.section.Get(),
+    p.drawText(L"AI PROVIDER (EXCLUSIVELY ONE ACTIVE AT A TIME)", ui::text::section(),
                D2D1::RectF(m.ix, rProviderCard_.top + kCardPadY, m.ix + m.innerW, rProviderCard_.top + kCardPadY + 16.0f),
                p.br.accentTxt.Get());
 
@@ -190,10 +190,10 @@ void SettingsWindow::renderAiSetupTab(const ui::UiPainter& p, const LayoutMetric
         }
 
         float pillReserve = isSavedActive ? 68.0f : 10.0f;
-        p.drawText(kProviders[i].title, p.fmt.badge.Get(),
+        p.drawText(kProviders[i].title, ui::text::kTileTitle(sel),
                    D2D1::RectF(tr.left + 34.0f, tr.top + 10.0f, tr.right - pillReserve, tr.top + 28.0f),
                    sel ? p.br.primary.Get() : p.br.sec.Get());
-        p.drawText(kProviders[i].sub, p.fmt.smallNoWrap.Get(),
+        p.drawText(kProviders[i].sub, ui::text::caption(),
                    D2D1::RectF(tr.left + 34.0f, tr.top + 30.0f, tr.right - 10.0f, tr.bottom - 8.0f),
                    p.br.muted.Get());
 
@@ -208,7 +208,7 @@ void SettingsWindow::renderAiSetupTab(const ui::UiPainter& p, const LayoutMetric
     p.drawCard(rConfigCard_, true);
 
     if (activeProvider_ == AiProvider::BuiltinLocal) {
-        p.drawText(L"BUILT-IN LOCAL (LLAMA.CPP) CONFIGURATION", p.fmt.section.Get(),
+        p.drawText(L"BUILT-IN LOCAL (LLAMA.CPP) CONFIGURATION", ui::text::section(),
                    D2D1::RectF(m.ix, rConfigCard_.top + kCardPadY, m.ix + m.innerW, rConfigCard_.top + kCardPadY + 16.0f),
                    p.br.accentTxt.Get());
 
@@ -228,7 +228,7 @@ void SettingsWindow::renderAiSetupTab(const ui::UiPainter& p, const LayoutMetric
         p.drawPickerBox(rTranslatePicker_, L"Translation Model", tTitle, tSub,
                         activeDropdown_ == DropdownKind::TranslateModel, isTargetHovered(ACT_OPEN_TRANS_DROP));
 
-        p.drawText(L"Hardware Acceleration", p.fmt.label.Get(),
+        p.drawText(L"Hardware Acceleration", ui::text::fieldLabel(),
                    D2D1::RectF(rAccelSection_.left + 1.0f, rAccelSection_.top, rAccelSection_.right, rAccelSection_.top + 16.0f),
                    p.br.sec.Get());
         p.drawSegmented(collectSegments(ACT_ACCEL_SEG, 4), accelIdx_, { L"Auto", L"GPU", L"NPU", L"CPU Only" });
@@ -246,7 +246,7 @@ void SettingsWindow::renderAiSetupTab(const ui::UiPainter& p, const LayoutMetric
             hwLine = L"No GPU device reported by current llama-server (safe CPU fallback)";
             hwBr = p.br.warning.Get();
         }
-        p.drawText(hwLine, p.fmt.smallNoWrap.Get(),
+        p.drawText(hwLine, ui::text::caption(),
                    D2D1::RectF(rAccelSection_.left, hwY, rAccelSection_.right, hwY + 20.0f), hwBr);
 
         for (const auto& t : targets_) {
@@ -255,7 +255,7 @@ void SettingsWindow::renderAiSetupTab(const ui::UiPainter& p, const LayoutMetric
                 if (!builtinStatusText_.empty()) {
                     ID2D1Brush* sb = (builtinStatusKind_ == 2) ? p.br.success.Get()
                                    : ((builtinStatusKind_ == 3) ? p.br.warning.Get() : p.br.accentTxt.Get());
-                    p.drawVCentered(builtinStatusText_, p.fmt.smallNoWrap.Get(),
+                    p.drawVCentered(builtinStatusText_, ui::text::caption(),
                                     { t.rect.right + 12.0f, t.rect.top, m.ix + m.innerW - 196.0f, t.rect.bottom }, sb);
                 }
             } else if (t.kind == ACT_GOTO_LIBRARY_CATALOG) {
@@ -263,7 +263,7 @@ void SettingsWindow::renderAiSetupTab(const ui::UiPainter& p, const LayoutMetric
             }
         }
     } else if (activeProvider_ == AiProvider::ExternalLocal) {
-        p.drawText(L"EXTERNAL LOCAL SERVER (OLLAMA / LM STUDIO / CUSTOM LOCAL)", p.fmt.section.Get(),
+        p.drawText(L"EXTERNAL LOCAL SERVER (OLLAMA / LM STUDIO / CUSTOM LOCAL)", ui::text::section(),
                    D2D1::RectF(m.ix, rConfigCard_.top + kCardPadY, m.ix + m.innerW, rConfigCard_.top + kCardPadY + 16.0f),
                    p.br.accentTxt.Get());
 
@@ -288,17 +288,17 @@ void SettingsWindow::renderAiSetupTab(const ui::UiPainter& p, const LayoutMetric
                 if (!externalStatusText_.empty()) {
                     ID2D1Brush* sb = (externalStatusKind_ == 2) ? p.br.success.Get()
                                    : ((externalStatusKind_ == 3) ? p.br.warning.Get() : p.br.accentTxt.Get());
-                    p.drawVCentered(externalStatusText_, p.fmt.smallNoWrap.Get(),
+                    p.drawVCentered(externalStatusText_, ui::text::caption(),
                                     { t.rect.right + 12.0f, t.rect.top, m.ix + m.innerW, t.rect.bottom }, sb);
                 } else {
                     p.drawVCentered(L"Built-in llama-server stops automatically when External Local is active",
-                                    p.fmt.smallNoWrap.Get(),
+                                    ui::text::caption(),
                                     { t.rect.right + 12.0f, t.rect.top, m.ix + m.innerW, t.rect.bottom }, p.br.muted.Get());
                 }
             }
         }
     } else if (activeProvider_ == AiProvider::CloudApi) {
-        p.drawText(L"CUSTOM / CLOUD API CONFIGURATION (OPENAI-COMPATIBLE)", p.fmt.section.Get(),
+        p.drawText(L"CUSTOM / CLOUD API CONFIGURATION (OPENAI-COMPATIBLE)", ui::text::section(),
                    D2D1::RectF(m.ix, rConfigCard_.top + kCardPadY, m.ix + m.innerW, rConfigCard_.top + kCardPadY + 16.0f),
                    p.br.accentTxt.Get());
 
@@ -318,21 +318,21 @@ void SettingsWindow::renderAiSetupTab(const ui::UiPainter& p, const LayoutMetric
                 if (!cloudStatusText_.empty()) {
                     ID2D1Brush* sb = (cloudStatusKind_ == 2) ? p.br.success.Get()
                                    : ((cloudStatusKind_ == 3) ? p.br.warning.Get() : p.br.accentTxt.Get());
-                    p.drawVCentered(cloudStatusText_, p.fmt.smallNoWrap.Get(),
+                    p.drawVCentered(cloudStatusText_, ui::text::caption(),
                                     { t.rect.right + 12.0f, t.rect.top, m.ix + m.innerW, t.rect.bottom }, sb);
                 } else {
                     p.drawVCentered(L"Built-in llama-server stops automatically when Custom / Cloud API is active",
-                                    p.fmt.smallNoWrap.Get(),
+                                    ui::text::caption(),
                                     { t.rect.right + 12.0f, t.rect.top, m.ix + m.innerW, t.rect.bottom }, p.br.muted.Get());
                 }
             }
         }
     } else {
-        p.drawText(L"OFFLINE DICTIONARY MODE", p.fmt.section.Get(),
+        p.drawText(L"OFFLINE DICTIONARY MODE", ui::text::section(),
                    D2D1::RectF(m.ix, rConfigCard_.top + kCardPadY, m.ix + m.innerW, rConfigCard_.top + kCardPadY + 16.0f),
                    p.br.accentTxt.Get());
         p.drawText(L"AI context extraction and sentence translation are disabled. HoverDict uses your offline dictionaries only with zero GPU, NPU, or network usage.",
-                   p.fmt.smallWrap.Get(),
+                   ui::text::captionWrap(),
                    D2D1::RectF(m.ix, rConfigCard_.top + kCardPadY + 24.0f, m.ix + m.innerW, rConfigCard_.bottom - 10.0f),
                    p.br.muted.Get());
     }

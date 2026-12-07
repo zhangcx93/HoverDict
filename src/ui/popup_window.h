@@ -6,8 +6,7 @@
 #include "ui/speaker_controller.h"
 
 #include <windows.h>
-#include <d2d1_1.h>
-#include <d3d11.h>
+#include <d2d1.h>
 #include <dwrite.h>
 #include <wrl/client.h>
 
@@ -199,24 +198,15 @@ private:
     float onlineStartY_ = 0.0f;
     float totalContentH_ = 0.0f;
 
-    // Direct2D / DirectWrite / D3D11 GDI-interop resources
-    Microsoft::WRL::ComPtr<ID2D1Factory1> d2dFactory_;
+    // Direct2D / DirectWrite resources (software GDI-backed DCRenderTarget for zero GPU/DWM contention)
+    Microsoft::WRL::ComPtr<ID2D1Factory> d2dFactory_;
     Microsoft::WRL::ComPtr<IDWriteFactory> dwrite_;
     Microsoft::WRL::ComPtr<IDWriteRenderingParams> textRenderParams_;
-    Microsoft::WRL::ComPtr<ID3D11Device> d3dDevice_;
-    Microsoft::WRL::ComPtr<ID2D1Device> d2dDevice_;
-    Microsoft::WRL::ComPtr<ID2D1DeviceContext> d2dCtx_;
     Microsoft::WRL::ComPtr<ID2D1Layer> clipLayer_;
 
     // Surface backing for zero-flicker atomic UpdateLayeredWindow
     int surfW_ = 0;
     int surfH_ = 0;
-    Microsoft::WRL::ComPtr<ID3D11Texture2D> surfaceTex_;
-    Microsoft::WRL::ComPtr<IDXGISurface1> dxgiSurface_;
-    Microsoft::WRL::ComPtr<ID2D1Bitmap1> d2dTargetBmp_;
-
-    // Fallback DIB/DCRenderTarget if D3D11 GDI interop isn't available
-    bool useDCRenderFallback_ = false;
     Microsoft::WRL::ComPtr<ID2D1DCRenderTarget> dcRT_;
     HDC memDC_ = nullptr;
     HBITMAP dibBmp_ = nullptr;

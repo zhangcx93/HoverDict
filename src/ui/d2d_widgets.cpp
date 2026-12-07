@@ -107,45 +107,42 @@ bool rectsOverlap(const RectF& a, const RectF& b) {
 
 bool UiTextFormats::init(IDWriteFactory* dwrite) {
     if (!dwrite) return false;
-    if (title) return true;
+    if (initialized_) return true;
 
-    std::wstring displayFont = pickLatinFontFamily(dwrite, true);
-    std::wstring latinFont = pickLatinFontFamily(dwrite, false);
-    std::wstring cjkFont = pickCjkFontFamily(dwrite);
+    ResolvedFontFamilies families = resolveFontFamilies(dwrite);
 
-    createTextFormat(dwrite, displayFont.c_str(), L"en-us", DWRITE_FONT_WEIGHT_SEMI_BOLD, 17.0f, false, 0.0f, title);
-    createTextFormat(dwrite, latinFont.c_str(),   L"en-us", DWRITE_FONT_WEIGHT_NORMAL,    12.0f, false, 0.0f, subtitle);
-    createTextFormat(dwrite, latinFont.c_str(),   L"en-us", DWRITE_FONT_WEIGHT_SEMI_BOLD, 10.5f, false, 0.0f, section);
-    createTextFormat(dwrite, displayFont.c_str(), L"en-us", DWRITE_FONT_WEIGHT_SEMI_BOLD, 14.0f, false, 0.0f, cardTitle);
-    createTextFormat(dwrite, latinFont.c_str(),   L"en-us", DWRITE_FONT_WEIGHT_SEMI_BOLD, 11.5f, false, 0.0f, label);
-    createTextFormat(dwrite, cjkFont.c_str(),     L"zh-cn", DWRITE_FONT_WEIGHT_NORMAL,    12.5f, false, 0.0f, body);
-    createTextFormat(dwrite, cjkFont.c_str(),     L"zh-cn", DWRITE_FONT_WEIGHT_NORMAL,    12.5f, true,  17.5f, bodyWrap);
-    createTextFormat(dwrite, latinFont.c_str(),   L"en-us", DWRITE_FONT_WEIGHT_NORMAL,    11.5f, true,  16.0f, smallWrap);
-    createTextFormat(dwrite, latinFont.c_str(),   L"en-us", DWRITE_FONT_WEIGHT_NORMAL,    11.5f, false, 0.0f, smallNoWrap);
-    createTextFormat(dwrite, latinFont.c_str(),   L"en-us", DWRITE_FONT_WEIGHT_SEMI_BOLD, 11.5f, false, 0.0f, badge);
-    createTextFormat(dwrite, displayFont.c_str(), L"en-us", DWRITE_FONT_WEIGHT_SEMI_BOLD, 22.0f, false, 0.0f, bigMetric);
-
-    applyEllipsisTrimming(dwrite, title.Get());
-    applyEllipsisTrimming(dwrite, subtitle.Get());
-    applyEllipsisTrimming(dwrite, cardTitle.Get());
-    applyEllipsisTrimming(dwrite, body.Get());
-    applyEllipsisTrimming(dwrite, smallNoWrap.Get());
-    applyEllipsisTrimming(dwrite, badge.Get());
-    return title != nullptr;
+    for (size_t r = 0; r < kTextRoleCount; ++r) {
+        const TextRoleSpec& spec = kTextRoleSpecs[r];
+        for (size_t w = 0; w < kTextWeightCount; ++w) {
+            TextWeight weight = static_cast<TextWeight>(w);
+            if (!createTextFormatForRole(dwrite, families, spec, weight, formats_[r][w])) {
+                reset();
+                return false;
+            }
+            if (spec.ellipsis) {
+                applyEllipsisTrimming(dwrite, formats_[r][w].Get());
+            }
+        }
+    }
+    initialized_ = true;
+    return true;
 }
 
 void UiTextFormats::reset() {
-    title.Reset();
-    subtitle.Reset();
-    section.Reset();
-    cardTitle.Reset();
-    label.Reset();
-    body.Reset();
-    bodyWrap.Reset();
-    smallWrap.Reset();
-    smallNoWrap.Reset();
-    badge.Reset();
-    bigMetric.Reset();
+    for (auto& roleRow : formats_) {
+        for (auto& slot : roleRow) {
+            slot.Reset();
+        }
+    }
+    initialized_ = false;
+}
+
+IDWriteTextFormat* UiTextFormats::get(TextRole role, TextWeight weight) const {
+    size_t rIdx = static_cast<size_t>(role);
+    size_t wIdx = static_cast<size_t>(weight);
+    if (rIdx >= kTextRoleCount) rIdx = static_cast<size_t>(TextRole::Body);
+    if (wIdx >= kTextWeightCount) wIdx = static_cast<size_t>(TextWeight::Regular);
+    return formats_[rIdx][wIdx].Get();
 }
 
 // =============================================================================
@@ -163,11 +160,7 @@ bool D2DSurface::init() {
     if (!formats_.init(dwrite_.Get())) return false;
 
     if (!rt_) {
-        D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
-            D2D1_RENDER_TARGET_TYPE_DEFAULT,
-            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
-            96.0f, 96.0f);
-        if (FAILED(d2dFactory_->CreateDCRenderTarget(&props, &rt_))) return false;
+        if (!createUiDCRenderTarget(d2dFactory_.Get(), rt_)) return false;
     }
     return true;
 }
@@ -236,8 +229,7 @@ bool D2DSurface::endDrawAndBlit(HDC targetDc, int wPx, int hPx) {
     return SUCCEEDED(hr);
 }
 
-void D2DSurface::releaseTargetOnly() {
-    rt_.Reset();
+void D2DSurface::releaseBackBuffer() {
     if (backDc_) {
         if (backOldBmp_) { SelectObject(backDc_, backOldBmp_); backOldBmp_ = nullptr; }
         if (backBmp_) { DeleteObject(backBmp_); backBmp_ = nullptr; }
@@ -246,6 +238,11 @@ void D2DSurface::releaseTargetOnly() {
     }
     backW_ = 0;
     backH_ = 0;
+}
+
+void D2DSurface::releaseTargetOnly() {
+    rt_.Reset();
+    releaseBackBuffer();
 }
 
 void D2DSurface::release() {
@@ -299,7 +296,8 @@ void UiBrushes::init(ID2D1RenderTarget* rt, const UiPalette& pal, bool dark) {
 // UiPainter
 // =============================================================================
 
-float UiPainter::measureTextW(const std::wstring& text, IDWriteTextFormat* tf, float maxW) const {
+float UiPainter::measureTextW(const std::wstring& text, TextStyle style, float maxW) const {
+    IDWriteTextFormat* tf = fmt.get(style);
     if (!dwrite || !tf || text.empty()) return 0.0f;
     ComPtr<IDWriteTextLayout> tl;
     if (SUCCEEDED(dwrite->CreateTextLayout(text.c_str(), static_cast<UINT32>(text.size()), tf, maxW, 24.0f, &tl)) && tl) {
@@ -311,16 +309,18 @@ float UiPainter::measureTextW(const std::wstring& text, IDWriteTextFormat* tf, f
 }
 
 float UiPainter::measureBadgeW(const std::wstring& text) const {
-    float w = measureTextW(text, fmt.badge.Get(), 240.0f);
+    float w = measureTextW(text, text::badge(), 240.0f);
     return (w > 0.0f) ? (w + 14.0f) : 52.0f;
 }
 
-void UiPainter::drawText(const std::wstring& s, IDWriteTextFormat* tf, const D2D1_RECT_F& r, ID2D1Brush* b) const {
+void UiPainter::drawText(const std::wstring& s, TextStyle style, const D2D1_RECT_F& r, ID2D1Brush* b) const {
+    IDWriteTextFormat* tf = fmt.get(style);
     if (!rt || !tf || s.empty()) return;
     rt->DrawTextW(s.c_str(), static_cast<UINT32>(s.size()), tf, r, b);
 }
 
-void UiPainter::drawCentered(const std::wstring& s, IDWriteTextFormat* tf, const RectF& r, ID2D1Brush* b) const {
+void UiPainter::drawCentered(const std::wstring& s, TextStyle style, const RectF& r, ID2D1Brush* b) const {
+    IDWriteTextFormat* tf = fmt.get(style);
     if (!rt || !tf || s.empty()) return;
     tf->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
     tf->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -329,8 +329,9 @@ void UiPainter::drawCentered(const std::wstring& s, IDWriteTextFormat* tf, const
     tf->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
 }
 
-void UiPainter::drawVCentered(const std::wstring& s, IDWriteTextFormat* tf, const RectF& r, ID2D1Brush* b,
+void UiPainter::drawVCentered(const std::wstring& s, TextStyle style, const RectF& r, ID2D1Brush* b,
                               DWRITE_TEXT_ALIGNMENT align) const {
+    IDWriteTextFormat* tf = fmt.get(style);
     if (!rt || !tf || s.empty()) return;
     tf->SetTextAlignment(align);
     tf->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -351,14 +352,14 @@ float UiPainter::drawPill(float x, float y, const std::wstring& text, ID2D1Brush
     D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(pr.left, pr.top, pr.right, pr.bottom), 5.0f, 5.0f);
     rt->FillRoundedRectangle(rr, bg);
     if (bd) rt->DrawRoundedRectangle(rr, bd, 0.75f);
-    drawCentered(text, fmt.badge.Get(), pr, fg);
+    drawCentered(text, text::badge(), pr, fg);
     return w;
 }
 
 void UiPainter::drawPrimaryBtn(const RectF& r, const std::wstring& text, bool hovered, bool enabled) const {
     D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(r.left, r.top, r.right, r.bottom), kRadiusControl, kRadiusControl);
     rt->FillRoundedRectangle(rr, !enabled ? br.ctrl.Get() : (hovered ? br.accentHover.Get() : br.accent.Get()));
-    drawCentered(text, fmt.badge.Get(), r, enabled ? br.onAccent.Get() : br.disabled.Get());
+    drawCentered(text, text::controlLabel(), r, enabled ? br.onAccent.Get() : br.disabled.Get());
 }
 
 void UiPainter::drawSecondaryBtn(const RectF& r, const std::wstring& text, bool hovered, bool enabled,
@@ -383,13 +384,13 @@ void UiPainter::drawSecondaryBtn(const RectF& r, const std::wstring& text, bool 
     }
     rt->FillRoundedRectangle(rr, bg);
     rt->DrawRoundedRectangle(rr, bd, 1.0f);
-    drawCentered(text, fmt.badge.Get(), r, fg);
+    drawCentered(text, text::controlLabel(), r, fg);
 }
 
 void UiPainter::drawInputFrame(const RectF& r, HWND editHwnd, const wchar_t* label,
                                bool enabled, const wchar_t* suffix) const {
     if (label && *label) {
-        drawText(label, fmt.label.Get(), D2D1::RectF(r.left + 1.0f, r.top - 16.0f, r.right, r.top - 1.0f),
+        drawText(label, text::fieldLabel(), D2D1::RectF(r.left + 1.0f, r.top - 16.0f, r.right, r.top - 1.0f),
                  enabled ? br.sec.Get() : br.disabled.Get());
     }
     bool focused = (enabled && editHwnd && GetFocus() == editHwnd);
@@ -398,7 +399,7 @@ void UiPainter::drawInputFrame(const RectF& r, HWND editHwnd, const wchar_t* lab
     rt->DrawRoundedRectangle(rr, focused ? br.accent.Get() : (enabled ? br.inputBorder.Get() : br.div.Get()),
                              focused ? 1.5f : 1.0f);
     if (suffix && *suffix) {
-        drawVCentered(suffix, fmt.smallNoWrap.Get(), { r.right - 34.0f, r.top, r.right - 10.0f, r.bottom },
+        drawVCentered(suffix, text::caption(), { r.right - 34.0f, r.top, r.right - 10.0f, r.bottom },
                       br.muted.Get(), DWRITE_TEXT_ALIGNMENT_TRAILING);
     }
 }
@@ -409,10 +410,10 @@ void UiPainter::drawToggle(const RectF& rowR, bool on, bool hovered, const wchar
     float swY = rowR.top + (rowR.height() - swH) * 0.5f;
 
     if (sub && *sub) {
-        drawText(title, fmt.body.Get(), D2D1::RectF(rowR.left, rowR.top, swX - 14.0f, rowR.top + 18.0f), br.primary.Get());
-        drawText(sub, fmt.smallNoWrap.Get(), D2D1::RectF(rowR.left, rowR.top + 18.0f, swX - 14.0f, rowR.bottom + 2.0f), br.muted.Get());
+        drawText(title, text::body(), D2D1::RectF(rowR.left, rowR.top, swX - 14.0f, rowR.top + 18.0f), br.primary.Get());
+        drawText(sub, text::caption(), D2D1::RectF(rowR.left, rowR.top + 18.0f, swX - 14.0f, rowR.bottom + 2.0f), br.muted.Get());
     } else {
-        drawVCentered(title, fmt.body.Get(), { rowR.left, rowR.top, swX - 14.0f, rowR.bottom }, br.primary.Get());
+        drawVCentered(title, text::body(), { rowR.left, rowR.top, swX - 14.0f, rowR.bottom }, br.primary.Get());
     }
 
     D2D1_ROUNDED_RECT track = D2D1::RoundedRect(D2D1::RectF(swX, swY, swX + swW, swY + swH), swH * 0.5f, swH * 0.5f);
@@ -435,17 +436,17 @@ void UiPainter::drawToggle(const RectF& rowR, bool on, bool hovered, const wchar
 void UiPainter::drawPickerBox(const RectF& r, const wchar_t* label, const std::wstring& value,
                               const std::wstring& sub, bool open, bool hovered) const {
     if (label && *label) {
-        drawText(label, fmt.label.Get(), D2D1::RectF(r.left + 1.0f, r.top - 17.0f, r.right, r.top - 2.0f), br.sec.Get());
+        drawText(label, text::fieldLabel(), D2D1::RectF(r.left + 1.0f, r.top - 17.0f, r.right, r.top - 2.0f), br.sec.Get());
     }
     D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(r.left, r.top, r.right, r.bottom), kRadiusControl, kRadiusControl);
     rt->FillRoundedRectangle(rr, (hovered && !open) ? br.ctrl.Get() : br.input.Get());
     rt->DrawRoundedRectangle(rr, open ? br.accent.Get() : br.inputBorder.Get(), open ? 1.5f : 1.0f);
 
     if (!sub.empty()) {
-        drawText(value, fmt.badge.Get(), D2D1::RectF(r.left + 11.0f, r.top + 4.0f, r.right - 28.0f, r.top + 20.0f), br.primary.Get());
-        drawText(sub, fmt.smallNoWrap.Get(), D2D1::RectF(r.left + 11.0f, r.top + 20.0f, r.right - 28.0f, r.bottom - 2.0f), br.muted.Get());
+        drawText(value, text::caption(true), D2D1::RectF(r.left + 11.0f, r.top + 4.0f, r.right - 28.0f, r.top + 20.0f), br.primary.Get());
+        drawText(sub, text::caption(), D2D1::RectF(r.left + 11.0f, r.top + 20.0f, r.right - 28.0f, r.bottom - 2.0f), br.muted.Get());
     } else {
-        drawVCentered(value, fmt.body.Get(), { r.left + 11.0f, r.top, r.right - 28.0f, r.bottom }, br.primary.Get());
+        drawVCentered(value, text::body(), { r.left + 11.0f, r.top, r.right - 28.0f, r.bottom }, br.primary.Get());
     }
 
     float cx = r.right - 15.0f;
@@ -477,7 +478,7 @@ void UiPainter::drawSegmented(const std::vector<SegmentItem>& items, int activeI
         } else if (items[i].hovered) {
             rt->FillRoundedRectangle(sr, br.ctrl.Get());
         }
-        drawCentered(labels[i], fmt.badge.Get(), items[i].rect, sel ? br.primary.Get() : br.muted.Get());
+        drawCentered(labels[i], text::kSegmentItem(sel), items[i].rect, sel ? br.primary.Get() : br.muted.Get());
     }
 }
 

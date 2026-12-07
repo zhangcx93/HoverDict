@@ -364,16 +364,16 @@ void SettingsWindow::renderSidebar(const ui::UiPainter& p) const {
         p.rt->CreateSolidColorBrush(winActive ? p.pal.accent : ui::withAlpha(p.pal.accent, 0.58f), &brBadgeBg);
         p.rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(badgeR.left, badgeR.top, badgeR.right, badgeR.bottom), 5.5f, 5.5f),
                                    brBadgeBg.Get());
-        p.drawCentered(L"H", p.fmt.badge.Get(), badgeR, p.br.onAccent.Get());
+        p.drawCentered(L"H", ui::text::badge(), badgeR, p.br.onAccent.Get());
 
-        float titleW = p.measureTextW(L"HoverDict", p.fmt.cardTitle.Get(), 110.0f);
+        float titleW = p.measureTextW(L"HoverDict", ui::text::cardTitle(), 110.0f);
         float tx = 42.0f;
-        p.drawVCentered(L"HoverDict", p.fmt.cardTitle.Get(),
+        p.drawVCentered(L"HoverDict", ui::text::cardTitle(),
                         { tx, 0.0f, std::min(sidebarW_ - 10.0f, tx + titleW + 2.0f), kTitleBarH },
                         winActive ? p.br.primary.Get() : p.br.muted.Get());
         float subX = tx + titleW + 6.0f;
         if (subX + 28.0f < sidebarW_ - 8.0f) {
-            p.drawVCentered(L"Settings", p.fmt.subtitle.Get(),
+            p.drawVCentered(L"Settings", ui::text::subtitle(),
                             { subX, 1.0f, sidebarW_ - 10.0f, kTitleBarH + 1.0f },
                             p.br.muted.Get());
         }
@@ -398,7 +398,7 @@ void SettingsWindow::renderSidebar(const ui::UiPainter& p) const {
 
         ID2D1Brush* fg = sel ? p.br.accentTxt.Get() : p.br.sec.Get();
         drawSidebarIcon(p.rt, i, nr.left + 18.0f, (nr.top + nr.bottom) * 0.5f, fg);
-        p.drawVCentered(kNavLabels[i], sel ? p.fmt.badge.Get() : p.fmt.body.Get(),
+        p.drawVCentered(kNavLabels[i], ui::text::kNavItem(sel),
                         { nr.left + 36.0f, nr.top, nr.right - 8.0f, nr.bottom },
                         sel ? p.br.primary.Get() : p.br.sec.Get());
     }
@@ -407,12 +407,12 @@ void SettingsWindow::renderSidebar(const ui::UiPainter& p) const {
     D2D1_ROUNDED_RECT scRR = D2D1::RoundedRect(D2D1::RectF(stCard.left, stCard.top, stCard.right, stCard.bottom), 9.0f, 9.0f);
     p.rt->FillRoundedRectangle(scRR, p.br.surface.Get());
     p.rt->DrawRoundedRectangle(scRR, p.br.border.Get(), 1.0f);
-    p.drawText(L"LOCAL STORAGE", p.fmt.section.Get(),
+    p.drawText(L"LOCAL STORAGE", ui::text::section(),
                D2D1::RectF(stCard.left + 11.0f, stCard.top + 8.0f, stCard.right - 10.0f, stCard.top + 22.0f), p.br.muted.Get());
     std::wstring countLbl = utf8ToWide(formatBytesHuman(totalStorageBytes_)) + L"  \x00B7  " +
                             std::to_wstring(installedModels_.size()) +
                             (installedModels_.size() == 1 ? L" model" : L" models");
-    p.drawText(countLbl, p.fmt.badge.Get(),
+    p.drawText(countLbl, ui::text::caption(true),
                D2D1::RectF(stCard.left + 11.0f, stCard.top + 25.0f, stCard.right - 10.0f, stCard.bottom - 6.0f), p.br.primary.Get());
 }
 
@@ -433,8 +433,8 @@ void SettingsWindow::renderHeader(const ui::UiPainter& p, const LayoutMetrics& m
     float rightReserve = (activeTab_ == Tab::Library) ? 238.0f
                        : (activeTab_ == Tab::General ? 0.0f : 158.0f);
     float rightLimit = clientW_ - kBodyPadX - rightReserve;
-    p.drawText(tabTitle, p.fmt.title.Get(), D2D1::RectF(m.cardLeft, kTitleBarH + 2.0f, rightLimit, kTitleBarH + 25.0f), p.br.primary.Get());
-    p.drawText(tabSub, p.fmt.subtitle.Get(), D2D1::RectF(m.cardLeft, kTitleBarH + 25.0f, rightLimit, kTitleBarH + 44.0f), p.br.muted.Get());
+    p.drawText(tabTitle, ui::text::title(), D2D1::RectF(m.cardLeft, kTitleBarH + 2.0f, rightLimit, kTitleBarH + 25.0f), p.br.primary.Get());
+    p.drawText(tabSub, ui::text::subtitle(), D2D1::RectF(m.cardLeft, kTitleBarH + 25.0f, rightLimit, kTitleBarH + 44.0f), p.br.muted.Get());
 
     for (const auto& t : targets_) {
         if (!t.sticky || t.rect.top < kTitleBarH || t.rect.top >= kHeaderH) continue;
@@ -463,26 +463,26 @@ void SettingsWindow::renderFooter(const ui::UiPainter& p, const LayoutMetrics& m
                            std::to_wstring(static_cast<int>(std::round(pct * 100.0f))) + L"%";
         std::wstring spd = ui::formatSpeed(dlSnap_.bytesPerSec);
         if (!spd.empty()) txt += L" \x00B7 " + spd;
-        p.drawText(txt, p.fmt.smallNoWrap.Get(), D2D1::RectF(m.cardLeft, m.footerTop + 10.0f, textRight, m.footerTop + 26.0f),
+        p.drawText(txt, ui::text::caption(), D2D1::RectF(m.cardLeft, m.footerTop + 10.0f, textRight, m.footerTop + 26.0f),
                    p.br.accentTxt.Get());
         p.drawProgressBar({ m.cardLeft, m.footerTop + 32.0f, std::min(textRight, m.cardLeft + 260.0f), m.footerTop + 39.0f }, pct);
     } else if (hasPendingAiChanges()) {
         std::wstring pendTxt = L"Pending: " + utf8ToWide(currentSelectedPipelineUtf8());
         float pillW = p.measureBadgeW(L"UNSAVED");
         float maxAvail = std::max(40.0f, textRight - m.cardLeft);
-        float txtW = p.measureTextW(pendTxt, p.fmt.smallNoWrap.Get(), std::max(40.0f, maxAvail - pillW - 8.0f));
+        float txtW = p.measureTextW(pendTxt, ui::text::caption(), std::max(40.0f, maxAvail - pillW - 8.0f));
         float totalW = std::min(maxAvail, pillW + 8.0f + txtW);
         float startX = std::max(m.cardLeft, textRight - totalW);
         float pillY = m.footerTop + (kFooterH - 20.0f) * 0.5f;
         p.drawPill(startX, pillY, L"UNSAVED", p.br.warningSoft.Get(), p.br.warning.Get(), p.br.warning.Get());
-        p.drawVCentered(pendTxt, p.fmt.smallNoWrap.Get(),
+        p.drawVCentered(pendTxt, ui::text::caption(),
                         { startX + pillW + 8.0f, m.footerTop, textRight, clientH_ }, p.br.warning.Get());
     } else if (!footerNotice_.empty()) {
         ID2D1Brush* nb = (footerNoticeKind_ == 2) ? p.br.success.Get()
                        : ((footerNoticeKind_ == 3) ? p.br.warning.Get() : p.br.accentTxt.Get());
-        p.drawVCentered(footerNotice_, p.fmt.smallNoWrap.Get(), { m.cardLeft, m.footerTop, textRight, clientH_ }, nb);
+        p.drawVCentered(footerNotice_, ui::text::caption(), { m.cardLeft, m.footerTop, textRight, clientH_ }, nb);
     } else if (activeTab_ != Tab::AiSetup) {
-        p.drawVCentered(utf8ToWide(describePipelineUtf8(savedCfg_)), p.fmt.smallNoWrap.Get(),
+        p.drawVCentered(utf8ToWide(describePipelineUtf8(savedCfg_)), ui::text::caption(),
                         { m.cardLeft, m.footerTop, textRight, clientH_ }, p.br.muted.Get());
     }
 
@@ -522,12 +522,12 @@ void SettingsWindow::renderDropdown(const ui::UiPainter& p) const {
                                        it.selected ? p.br.accentSoft.Get() : p.br.ctrlHover.Get());
         }
         if (tallItem && !it.subtitle.empty()) {
-            p.drawText(it.title, p.fmt.badge.Get(), D2D1::RectF(ir.left + 10.0f, ir.top + 4.0f, ir.right - 26.0f, ir.top + 20.0f),
+            p.drawText(it.title, ui::text::caption(true), D2D1::RectF(ir.left + 10.0f, ir.top + 4.0f, ir.right - 26.0f, ir.top + 20.0f),
                        it.selected ? p.br.accentTxt.Get() : p.br.primary.Get());
-            p.drawText(it.subtitle, p.fmt.smallNoWrap.Get(), D2D1::RectF(ir.left + 10.0f, ir.top + 20.0f, ir.right - 26.0f, ir.bottom - 2.0f),
+            p.drawText(it.subtitle, ui::text::caption(), D2D1::RectF(ir.left + 10.0f, ir.top + 20.0f, ir.right - 26.0f, ir.bottom - 2.0f),
                        p.br.muted.Get());
         } else {
-            p.drawVCentered(it.title, p.fmt.body.Get(), { ir.left + 10.0f, ir.top, ir.right - 26.0f, ir.bottom },
+            p.drawVCentered(it.title, ui::text::kDropdownItem(it.selected), { ir.left + 10.0f, ir.top, ir.right - 26.0f, ir.bottom },
                             it.selected ? p.br.accentTxt.Get() : p.br.primary.Get());
         }
         if (it.selected) {

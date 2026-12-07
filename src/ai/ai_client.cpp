@@ -6,6 +6,7 @@
 #include "common/log.h"
 #include "common/utf8.h"
 #include "dict/lemmatizer.h"
+#include "ocr/sentence_extractor.h"
 
 #include <chrono>
 
@@ -695,7 +696,9 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
             std::string visionUser = "Find the exact word inside/at the red cursor ring, the full sentence containing it, and a concise 1-line " + targetLang + " contextual meaning of the word.";
             if (!ocrHit.word.empty()) {
                 visionUser += "\nFast OCR hint (may be wrong — always trust the image pixels): word=\"" + ocrHit.word + "\"";
-                if (!ocrHit.sentence.empty()) visionUser += ", sentence=\"" + ocrHit.sentence + "\"";
+                if (!ocrHit.sentence.empty() && !looksLikeGarbledOcrText(ocrHit.sentence)) {
+                    visionUser += ", sentence=\"" + ocrHit.sentence + "\"";
+                }
             }
 
             std::string vOut, vErr;
@@ -823,8 +826,8 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
                 "A small red hollow ring with outer cross ticks on the screenshot marks the user's cursor. "
                 "Tasks:\n"
                 "1) Identify the exact English word at the red ring (verify against pixels; fix any OCR typo; if split across a line break with a hyphen like 'repre-' + 'sentations', join both halves into 'representations'; always output the exact surface word in the sentence and NEVER shorten a derived noun/adjective to a root verb such as 'represent' for 'representations'; never mistake the red ring itself for 'O' or '0'; if no readable word is at the red ring, set \"word\" to \"\").\n"
-                "2) Extract the COMPLETE sentence containing that word.\n"
-                "3) Translate the ENTIRE sentence into natural, idiomatic " + targetLang + " with ZERO untranslated common words (preserve only proper nouns, names, or technical acronyms), wrapping the exact translated phrase corresponding to the target word inside [[...]].\n"
+                "2) Extract the COMPLETE sentence containing that word directly from the screenshot pixels.\n"
+                "3) Translate the ENTIRE sentence into natural, idiomatic " + targetLang + " with ZERO untranslated common words (preserve only proper nouns, names, or technical acronyms; if the sentence is already mixed with " + targetLang + ", keep the natural " + targetLang + " text intact), wrapping the exact translated phrase corresponding to the target word inside [[...]].\n"
                 "4) Copy that exact translated phrase (verbatim substring from translation, without brackets) into `highlight_in_translation`.\n"
                 "5) Give a concise 1-line contextual explanation of the word in " + targetLang + " for this sentence.\n"
                 "Example output:\n"
@@ -834,7 +837,9 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
             userPrompt = "Look at the red ring in the screenshot. Extract the hovered word, its full sentence, contextual meaning, full natural " + targetLang + " sentence translation with [[...]] around the translated target word, and `highlight_in_translation`.";
             if (!ocrHit.word.empty()) {
                 userPrompt += "\nFast OCR hint (may be wrong — always trust the image pixels at the red ring): word=\"" + ocrHit.word + "\"";
-                if (!ocrHit.sentence.empty()) userPrompt += ", draft_sentence=\"" + ocrHit.sentence + "\"";
+                if (!ocrHit.sentence.empty() && !looksLikeGarbledOcrText(ocrHit.sentence)) {
+                    userPrompt += ", draft_sentence=\"" + ocrHit.sentence + "\"";
+                }
             }
         } else {
             sysPrompt =
@@ -845,8 +850,9 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
                 "{\"word\":\"resilient\",\"sentence\":\"She remained resilient despite the setback.\",\"translation\":\"尽管遭遇挫折，她依然保持[[坚韧]]。\",\"highlight_in_translation\":\"坚韧\",\"context_meaning\":\"有韧性的；不屈不挠的（此处指面对挫折依然坚强）\"}\n"
                 "Output ONLY valid minified JSON with keys: word, sentence, translation, highlight_in_translation, context_meaning.";
 
+            const bool safeSent = !ocrHit.sentence.empty() && !looksLikeGarbledOcrText(ocrHit.sentence);
             userPrompt = "Target word: " + ocrHit.word + "\nSentence: " +
-                         (ocrHit.sentence.empty() ? ocrHit.word : ocrHit.sentence);
+                         (safeSent ? ocrHit.sentence : ocrHit.word);
         }
 
         std::string llmText, err;

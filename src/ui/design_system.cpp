@@ -17,13 +17,18 @@ constexpr DWORD kDwmwaUseImmersiveDarkMode = 20;
 constexpr DWORD kDwmwaBorderColor = 34;
 constexpr DWORD kDwmwaCaptionColor = 35;
 
+bool hasFontFamily(IDWriteFontCollection* coll, const wchar_t* name) {
+    if (!coll || !name) return false;
+    UINT32 idx = 0;
+    BOOL exists = FALSE;
+    return SUCCEEDED(coll->FindFamilyName(name, &idx, &exists)) && exists != FALSE;
+}
+
 bool hasFontFamily(IDWriteFactory* dwrite, const wchar_t* name) {
     if (!dwrite || !name) return false;
     ComPtr<IDWriteFontCollection> coll;
     if (FAILED(dwrite->GetSystemFontCollection(&coll)) || !coll) return false;
-    UINT32 idx = 0;
-    BOOL exists = FALSE;
-    return SUCCEEDED(coll->FindFamilyName(name, &idx, &exists)) && exists != FALSE;
+    return hasFontFamily(coll.Get(), name);
 }
 
 } // namespace
@@ -190,6 +195,17 @@ PosStyle getPosStyle(const std::string& pos, bool dark) {
         : PosStyle{ rgba(100, 116, 139, 0.09f), rgba(100, 116, 139, 0.20f), rgba(71, 85, 105) };
 }
 
+bool createUiDCRenderTarget(ID2D1Factory* factory,
+                            ComPtr<ID2D1DCRenderTarget>& out) {
+    out.Reset();
+    if (!factory) return false;
+    D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
+        D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+        96.0f, 96.0f);
+    return SUCCEEDED(factory->CreateDCRenderTarget(&props, &out)) && out != nullptr;
+}
+
 void applyWindowTheme(HWND hwnd, bool dark) {
     if (!hwnd) return;
     BOOL useDark = dark ? TRUE : FALSE;
@@ -218,6 +234,40 @@ std::wstring pickCjkFontFamily(IDWriteFactory* dwrite) {
         return L"Microsoft YaHei UI";
     }
     return L"Microsoft YaHei";
+}
+
+const wchar_t* ResolvedFontFamilies::familyFor(FontSlot slot) const {
+    switch (slot) {
+        case FontSlot::Display: return display.c_str();
+        case FontSlot::Cjk:     return cjk.c_str();
+        case FontSlot::Ui:
+        default:                return ui.c_str();
+    }
+}
+
+const wchar_t* ResolvedFontFamilies::localeFor(FontSlot slot) {
+    return (slot == FontSlot::Cjk) ? L"zh-cn" : L"en-us";
+}
+
+ResolvedFontFamilies resolveFontFamilies(IDWriteFactory* dwrite) {
+    ResolvedFontFamilies f;
+    ComPtr<IDWriteFontCollection> coll;
+    if (dwrite) {
+        dwrite->GetSystemFontCollection(&coll);
+    }
+    const bool hasVarText = hasFontFamily(coll.Get(), L"Segoe UI Variable Text");
+    f.display = hasFontFamily(coll.Get(), L"Segoe UI Variable Display")
+        ? L"Segoe UI Variable Display"
+        : (hasVarText ? L"Segoe UI Variable Text" : L"Segoe UI");
+    f.ui = hasVarText ? L"Segoe UI Variable Text" : L"Segoe UI";
+    f.cjk = hasFontFamily(coll.Get(), L"Microsoft YaHei UI")
+        ? L"Microsoft YaHei UI"
+        : L"Microsoft YaHei";
+    return f;
+}
+
+DWRITE_FONT_WEIGHT toDWriteWeight(TextWeight weight) {
+    return (weight == TextWeight::Semibold) ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL;
 }
 
 float computeCenteredBaseline(IDWriteFactory* dwrite,
@@ -278,6 +328,21 @@ bool createTextFormat(IDWriteFactory* dwrite,
         out->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, lineSpacingDip, baseline);
     }
     return true;
+}
+
+bool createTextFormatForRole(IDWriteFactory* dwrite,
+                             const ResolvedFontFamilies& families,
+                             const TextRoleSpec& spec,
+                             TextWeight weight,
+                             ComPtr<IDWriteTextFormat>& out) {
+    return createTextFormat(dwrite,
+                            families.familyFor(spec.font),
+                            ResolvedFontFamilies::localeFor(spec.font),
+                            toDWriteWeight(weight),
+                            spec.sizeDip,
+                            spec.wrap,
+                            spec.lineSpacingDip,
+                            out);
 }
 
 std::vector<HighlightRange16> buildCleanHighlightRanges16(const std::string& utf8Text,

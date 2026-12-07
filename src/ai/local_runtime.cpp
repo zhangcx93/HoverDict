@@ -4,8 +4,11 @@
 #include "common/log.h"
 #include "common/utf8.h"
 
+#include <iphlpapi.h>
 #include <setupapi.h>
 #include <algorithm>
+#include <chrono>
+#include <condition_variable>
 #include <sstream>
 
 namespace hoverdict {
@@ -39,6 +42,21 @@ bool probeOpenAiModels(const std::string& baseUrl,
                        const std::atomic<bool>* cancelFlag,
                        DetectedLocalRuntime& out) {
     if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) return false;
+
+    // Fast-fail loopback ports that have no TCP listener (~0.05ms vs 1200ms connect timeout)
+    const std::string prefix = "http://127.0.0.1:";
+    if (baseUrl.rfind(prefix, 0) == 0) {
+        size_t pos = prefix.size();
+        int port = 0;
+        while (pos < baseUrl.size() && baseUrl[pos] >= '0' && baseUrl[pos] <= '9') {
+            port = port * 10 + (baseUrl[pos] - '0');
+            ++pos;
+        }
+        if (port > 0 && port <= 65535 && !LocalRuntimeManager::isLocalPortListening(port)) {
+            return false;
+        }
+    }
+
     HttpResponse r = httpGet(baseUrl + "/v1/models", apiKey, 1200, cancelFlag);
     if (!r.ok()) return false;
 
@@ -131,7 +149,7 @@ bool captureProcessOutput(const std::wstring& exeW,
 
     PROCESS_INFORMATION pi{};
     BOOL ok = CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, TRUE,
-                             CREATE_NO_WINDOW,
+                             CREATE_NO_WINDOW | LocalRuntimeManager::managedSubprocessPriorityClass(),
                              nullptr, workDir.empty() ? nullptr : workDir.c_str(), &si, &pi);
     CloseHandle(writePipe);
     if (!ok) {
@@ -297,6 +315,13 @@ std::vector<std::string> detectSystemNpuDevices() {
     return names;
 }
 
+bool shouldProbeHardwareBeforeLaunch(const ManagedLlamaConfig& cfg, bool hasCachedInventory) {
+    if (hasCachedInventory) return false;
+    std::string modeLow = toLowerAscii(trimAscii(cfg.accelMode));
+    if (modeLow != "npu") return false;
+    return sanitizeDeviceArg(cfg.accelDevice).empty();
+}
+
 ResolvedAccelLaunch resolveAccelLaunch(const ManagedLlamaConfig& cfg,
                                        bool isTranslateSlot,
                                        const HardwareAccelInventory& inv) {
@@ -402,7 +427,7 @@ ResolvedAccelLaunch resolveAccelLaunch(const ManagedLlamaConfig& cfg,
     res.effectiveBackend = "Auto";
     res.deviceArg.clear();
     res.effectiveGpuLayers = rawLayers;
-    res.flashAttnArg = (faPref == "off") ? "off" : "on";
+    res.flashAttnArg = faPref;
     return res;
 }
 
@@ -469,20 +494,114 @@ DetectedLocalRuntime LocalRuntimeManager::probeEndpointModels(const std::string&
     return res;
 }
 
+namespace {
+
+struct HwProbeCacheState {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool probing = false;
+    int activeModelLoads = 0;
+    std::wstring probingExeW;
+    std::wstring cachedExeW;
+    HardwareAccelInventory cachedInv;
+};
+
+HwProbeCacheState& hwProbeCache() {
+    static HwProbeCacheState s;
+    return s;
+}
+
+struct ScopedModelLoadGuard {
+    ScopedModelLoadGuard() {
+        auto& c = hwProbeCache();
+        std::lock_guard<std::mutex> lock(c.mu);
+        ++c.activeModelLoads;
+    }
+    ~ScopedModelLoadGuard() {
+        auto& c = hwProbeCache();
+        {
+            std::lock_guard<std::mutex> lock(c.mu);
+            if (c.activeModelLoads > 0) --c.activeModelLoads;
+        }
+        c.cv.notify_all();
+    }
+};
+
+} // namespace
+
+bool LocalRuntimeManager::tryGetCachedHardwareAccel(const std::string& serverExe,
+                                                    HardwareAccelInventory& out) {
+    std::string exe = serverExe.empty() ? "runtime/llama-server.exe" : serverExe;
+    std::wstring exeW = resolvePathW(exe);
+    auto& cache = hwProbeCache();
+    std::lock_guard<std::mutex> lock(cache.mu);
+    if (cache.cachedInv.probed && cache.cachedExeW == exeW) {
+        out = cache.cachedInv;
+        return true;
+    }
+    return false;
+}
+
+bool LocalRuntimeManager::isLocalPortListening(int port) {
+    if (port <= 0 || port > 65535) return false;
+
+    DWORD size = 0;
+    DWORD rc = GetTcpTable(nullptr, &size, FALSE);
+    if (rc != ERROR_INSUFFICIENT_BUFFER && rc != NO_ERROR) {
+        return true; // Conservative fallback: let HTTP probe decide
+    }
+    if (size < sizeof(MIB_TCPTABLE)) return false;
+
+    std::vector<uint8_t> buf(size + 4096);
+    auto* table = reinterpret_cast<PMIB_TCPTABLE>(buf.data());
+    DWORD bufSize = static_cast<DWORD>(buf.size());
+    rc = GetTcpTable(table, &bufSize, FALSE);
+    if (rc == ERROR_INSUFFICIENT_BUFFER && bufSize > buf.size()) {
+        buf.resize(bufSize + 4096);
+        table = reinterpret_cast<PMIB_TCPTABLE>(buf.data());
+        bufSize = static_cast<DWORD>(buf.size());
+        rc = GetTcpTable(table, &bufSize, FALSE);
+    }
+    if (rc != NO_ERROR) {
+        return true; // Conservative fallback
+    }
+
+    constexpr DWORD kLoopbackAddr = 0x0100007Fu; // 127.0.0.1 in network byte order (little-endian host)
+    for (DWORD i = 0; i < table->dwNumEntries; ++i) {
+        const MIB_TCPROW& row = table->table[i];
+        if (row.dwState != MIB_TCP_STATE_LISTEN) continue;
+        if (row.dwLocalAddr != 0 && row.dwLocalAddr != kLoopbackAddr) continue;
+        int rowPort = static_cast<int>(((row.dwLocalPort & 0xFFu) << 8) | ((row.dwLocalPort >> 8) & 0xFFu));
+        if (rowPort == port) return true;
+    }
+    return false;
+}
+
 HardwareAccelInventory LocalRuntimeManager::probeHardwareAccel(const std::string& serverExe,
                                                                const std::atomic<bool>* cancelFlag) {
     std::string exe = serverExe.empty() ? "runtime/llama-server.exe" : serverExe;
     std::wstring exeW = resolvePathW(exe);
 
-    // Cache probed hardware inventory per resolved executable path to avoid repeated subprocess spawns
-    // on rapid Settings re-opens while still re-probing if the user picks a different llama-server.exe.
-    static std::mutex sCacheMu;
-    static std::wstring sCachedExeW;
-    static HardwareAccelInventory sCachedInv;
+    auto& cache = hwProbeCache();
     {
-        std::lock_guard<std::mutex> lock(sCacheMu);
-        if (sCachedInv.probed && sCachedExeW == exeW) {
-            return sCachedInv;
+        uint64_t waitDeadline = GetTickCount64() + 10000ULL;
+        std::unique_lock<std::mutex> lock(cache.mu);
+        while (true) {
+            if (cache.cachedInv.probed && cache.cachedExeW == exeW) {
+                return cache.cachedInv;
+            }
+            if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) {
+                return HardwareAccelInventory{};
+            }
+            // Do not spawn a second Vulkan-initializing `llama-server --list-devices` process
+            // while managed llama-server is actively uploading VRAM / compiling shaders (causes DWM spikes).
+            const bool modelLoading = (cache.activeModelLoads > 0 && GetTickCount64() < waitDeadline);
+            if (!cache.probing && !modelLoading) {
+                cache.probing = true;
+                cache.probingExeW = exeW;
+                break;
+            }
+            cache.cv.wait_for(lock, std::chrono::milliseconds(30));
         }
     }
 
@@ -493,15 +612,21 @@ HardwareAccelInventory LocalRuntimeManager::probeHardwareAccel(const std::string
     if (captureProcessOutput(exeW, L"--list-devices", 3500, cancelFlag, out)) {
         inv.runtimeDevices = parseLlamaListDevicesOutput(out);
     }
-    if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) {
-        return inv;
+    const bool cancelled = (cancelFlag && cancelFlag->load(std::memory_order_acquire));
+    if (!cancelled) {
+        inv.probed = true;
     }
-    inv.probed = true;
+
     {
-        std::lock_guard<std::mutex> lock(sCacheMu);
-        sCachedExeW = exeW;
-        sCachedInv = inv;
+        std::lock_guard<std::mutex> lock(cache.mu);
+        if (!cancelled) {
+            cache.cachedExeW = exeW;
+            cache.cachedInv = inv;
+        }
+        cache.probing = false;
+        cache.probingExeW.clear();
     }
+    cache.cv.notify_all();
     return inv;
 }
 
@@ -511,13 +636,17 @@ bool LocalRuntimeManager::waitUntilHealthy(int port, int timeoutMs,
     std::string url = "http://127.0.0.1:" + std::to_string(port) + "/health";
     while (GetTickCount64() < deadline) {
         if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) return false;
+        if (!isLocalPortListening(port)) {
+            Sleep(40);
+            continue;
+        }
         HttpResponse r = httpGet(url, "", 800, cancelFlag);
         if (r.statusCode == 200) return true;
         // Cooperative short sleep chunks so shutdown aborts in < 50ms
-        for (int i = 0; i < 5; ++i) {
+        for (int i = 0; i < 4; ++i) {
             if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) return false;
             if (GetTickCount64() >= deadline) return false;
-            Sleep(50);
+            Sleep(40);
         }
     }
     return false;
@@ -586,7 +715,7 @@ bool LocalRuntimeManager::launchInstanceLocked(const InstanceSpec& spec,
     if (slash != std::wstring::npos) workDir.resize(slash);
 
     BOOL ok = CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, FALSE,
-                             CREATE_NO_WINDOW | CREATE_SUSPENDED,
+                             CREATE_NO_WINDOW | CREATE_SUSPENDED | managedSubprocessPriorityClass(),
                              nullptr, workDir.empty() ? nullptr : workDir.c_str(), &si, &pi);
     if (!ok) {
         outStatus = "Failed to launch llama-server (" + std::to_string(GetLastError()) + ")";
@@ -626,8 +755,9 @@ void LocalRuntimeManager::terminateAllLocked() {
 }
 
 void LocalRuntimeManager::startManagedLlamaAsync(const ManagedLlamaConfig& cfg, StatusCallback onStatus) {
-    // Cancel any in-flight startup thread first
+    // Cancel any in-flight startup thread first (serialized by lifecycleMu_ for thread safety)
     stopRequested_.store(true, std::memory_order_release);
+    std::lock_guard<std::mutex> lcLock(lifecycleMu_);
     if (startupThread_.joinable()) {
         startupThread_.join();
     }
@@ -676,10 +806,13 @@ void LocalRuntimeManager::startManagedLlamaAsync(const ManagedLlamaConfig& cfg, 
     ManagedLlamaConfig cfgCopy = cfg;
     stopRequested_.store(false, std::memory_order_release);
     startupThread_ = std::thread([this, cfgCopy, wantPrimary, wantTranslate, onStatus = std::move(onStatus)]() {
-        // Probe available runtime compute devices once before launching
+        // Avoid spawning an extra Vulkan-initializing `llama-server --list-devices` subprocess on boot
+        // when Auto/GPU mode is active (llama-server natively picks the primary GPU!). Reuse cached
+        // inventory if already probed, and only probe pre-launch when policy requires it (NPU auto-discovery).
         HardwareAccelInventory inv;
         std::string probeExe = wantPrimary.valid() ? wantPrimary.serverExe : wantTranslate.serverExe;
-        if (toLowerAscii(cfgCopy.accelMode) != "cpu") {
+        bool hasCached = tryGetCachedHardwareAccel(probeExe, inv);
+        if (shouldProbeHardwareBeforeLaunch(cfgCopy, hasCached)) {
             inv = probeHardwareAccel(probeExe, &stopRequested_);
         }
         if (stopRequested_.load(std::memory_order_acquire)) return;
@@ -715,13 +848,17 @@ void LocalRuntimeManager::startManagedLlamaAsync(const ManagedLlamaConfig& cfg, 
 
             if (!needLaunch || !want.valid()) return true;
 
-            // Check if an external server is already serving on this port (only if we didn't just kill ours)
-            std::string healthUrl = "http://127.0.0.1:" + std::to_string(want.port) + "/health";
-            if (httpGet(healthUrl, "", 350, &stopRequested_).statusCode == 200) {
-                logInfo("Reusing healthy server already listening on port " + std::to_string(want.port));
-                return true;
+            // Check if an external server is already serving on this port (fast-skip closed ports in <0.1ms!)
+            if (isLocalPortListening(want.port)) {
+                std::string healthUrl = "http://127.0.0.1:" + std::to_string(want.port) + "/health";
+                if (httpGet(healthUrl, "", 350, &stopRequested_).statusCode == 200) {
+                    logInfo("Reusing healthy server already listening on port " + std::to_string(want.port));
+                    return true;
+                }
             }
             if (stopRequested_.load(std::memory_order_acquire)) return false;
+
+            ScopedModelLoadGuard loadGuard;
 
             std::string launchMsg;
             bool launched = false;
@@ -799,8 +936,13 @@ void LocalRuntimeManager::startManagedLlamaAsync(const ManagedLlamaConfig& cfg, 
     });
 }
 
+void LocalRuntimeManager::requestStop() {
+    stopRequested_.store(true, std::memory_order_release);
+}
+
 void LocalRuntimeManager::stopManagedLlama() {
     stopRequested_.store(true, std::memory_order_release);
+    std::lock_guard<std::mutex> lcLock(lifecycleMu_);
     if (startupThread_.joinable()) {
         startupThread_.join();
     }
@@ -811,6 +953,11 @@ void LocalRuntimeManager::stopManagedLlama() {
 bool LocalRuntimeManager::isManagedRunning() const {
     std::lock_guard<std::mutex> lock(mu_);
     return isProcAliveLocked(primaryProc_) || isProcAliveLocked(translateProc_);
+}
+
+DWORD LocalRuntimeManager::primaryProcessId() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return isProcAliveLocked(primaryProc_) ? GetProcessId(primaryProc_) : 0;
 }
 
 } // namespace hoverdict

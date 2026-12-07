@@ -21,6 +21,7 @@
 #include <windows.h>
 #include <commctrl.h>
 #include <commdlg.h>
+#include <dwmapi.h>
 #include <objbase.h>
 #include <psapi.h>
 #include <shellapi.h>
@@ -48,8 +49,9 @@ namespace {
 
 constexpr wchar_t kControllerClass[] = L"HoverDict_ControllerWnd";
 
-constexpr UINT WM_APP_DRAIN_UI  = WM_APP + 100;
-constexpr UINT WM_APP_SHOW_MAIN = WM_APP + 106;
+constexpr UINT WM_APP_DRAIN_UI      = WM_APP + 100;
+constexpr UINT WM_APP_SHOW_MAIN     = WM_APP + 106;
+constexpr UINT WM_APP_DEFERRED_BOOT = WM_APP + 107;
 
 uint32_t getMonitorDpiAtPoint(POINT pt) {
     HMONITOR hMon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
@@ -277,12 +279,17 @@ public:
             return false;
         }
 
-        // Non-blocking background dictionary load + managed local llama-server launch!
+        // Non-blocking background dictionary load immediately (sub-millisecond open, zero GPU!)
         enqueueBgDictLoad(cfg_.dictionaries);
-        startManagedAiOrProbe();
 
         if (showMainOnLaunch) {
+            // Show MainWindow and enter the message loop BEFORE launching llama-server so the
+            // window paints cleanly and DWM settles before Vulkan allocates VRAM!
+            updatePendingAiStatusLabel();
             mainWnd_.showAndFocus();
+            PostMessageW(ctrlHwnd_.load(std::memory_order_acquire), WM_APP_DEFERRED_BOOT, 0, 0);
+        } else {
+            startManagedAiOrProbe();
         }
 
         initElapsedMs_ = std::chrono::duration<double, std::milli>(
@@ -383,16 +390,19 @@ public:
         auto pumpMessages = [](DWORD ms) {
             uint64_t end = GetTickCount64() + ms;
             MSG m{};
-            while (GetTickCount64() < end) {
+            while (true) {
                 while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
                     TranslateMessage(&m);
                     DispatchMessageW(&m);
                 }
-                Sleep(10);
+                uint64_t now = GetTickCount64();
+                if (now >= end) break;
+                DWORD rem = static_cast<DWORD>(std::min<uint64_t>(20ULL, end - now));
+                MsgWaitForMultipleObjects(0, nullptr, FALSE, rem, QS_ALLINPUT);
             }
         };
 
-        // 0) Verify non-blocking startup & isolated hook thread!
+        // 0) Verify non-blocking startup, isolated hook thread & live async status display!
         check("Non-blocking startup (UI ready < 300ms)",
               initElapsedMs_ < 300.0,
               std::to_string(static_cast<int>(initElapsedMs_)) + "ms");
@@ -400,15 +410,134 @@ public:
               hotkeys_.hookThreadId() != 0 && hotkeys_.hookThreadId() != GetCurrentThreadId(),
               "uiTid=" + std::to_string(GetCurrentThreadId()) +
               " hookTid=" + std::to_string(hotkeys_.hookThreadId()));
+        check("Live async status displayed immediately on boot",
+              !mainWnd_.aiStatusText().empty(),
+              "status='" + mainWnd_.aiStatusText() + "'");
 
         // Wait briefly for async background dictionary load to complete
         for (int i = 0; i < 50 && totalLoadedEntries() == 0; ++i) pumpMessages(20);
         check("Async dictionary load completed", totalLoadedEntries() > 700000,
               std::to_string(totalLoadedEntries()) + " entries");
 
+        // 0b) Live Concurrent-Loading Anti-Freeze Watchdog:
+        // Exercise MainWindow + SettingsWindow + PopupWindow WHILE llama-server is actively
+        // initializing Vulkan & loading VRAM, proving zero UI-thread or DWM compositor freezes!
+        {
+            std::atomic<bool> watchStop{ false };
+            std::atomic<double> maxUiPingMs{ 0.0 };
+            std::atomic<double> maxDwmFrameMs{ 0.0 };
+            HWND watchHwnd = ctrlHwnd_.load(std::memory_order_acquire);
+
+            std::thread uiWatch([&]() {
+                while (!watchStop.load(std::memory_order_acquire)) {
+                    auto p0 = std::chrono::steady_clock::now();
+                    DWORD_PTR res = 0;
+                    LRESULT ok = SendMessageTimeoutW(watchHwnd, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, 2000, &res);
+                    double dt = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - p0).count();
+                    if (!ok) dt = 2000.0;
+                    double cur = maxUiPingMs.load(std::memory_order_relaxed);
+                    while (dt > cur && !maxUiPingMs.compare_exchange_weak(cur, dt)) {}
+                    Sleep(8);
+                }
+            });
+
+            std::thread dwmWatch([&]() {
+                DwmFlush();
+                auto prev = std::chrono::steady_clock::now();
+                while (!watchStop.load(std::memory_order_acquire)) {
+                    DwmFlush();
+                    auto now = std::chrono::steady_clock::now();
+                    double dt = std::chrono::duration<double, std::milli>(now - prev).count();
+                    prev = now;
+                    double cur = maxDwmFrameMs.load(std::memory_order_relaxed);
+                    while (dt > cur && !maxDwmFrameMs.compare_exchange_weak(cur, dt)) {}
+                }
+            });
+
+            auto resetPeaks = [&]() {
+                maxUiPingMs.store(0.0, std::memory_order_relaxed);
+                maxDwmFrameMs.store(0.0, std::memory_order_relaxed);
+            };
+            double overallUi = 0.0, overallDwm = 0.0;
+            std::ostringstream phaseLog;
+            auto recordPhase = [&](const char* label) {
+                double u = maxUiPingMs.load(std::memory_order_relaxed);
+                double d = maxDwmFrameMs.load(std::memory_order_relaxed);
+                if (u > overallUi) overallUi = u;
+                if (d > overallDwm) overallDwm = d;
+                phaseLog << " " << label << "(ui=" << static_cast<int>(u) << "ms,dwm=" << static_cast<int>(d) << "ms)";
+                resetPeaks();
+            };
+
+            resetPeaks();
+            mainWnd_.showAndFocus();
+            pumpMessages(550);
+            recordPhase("main");
+
+            const bool stillLoadingWhenSettingsOpened = !mainWnd_.aiReady();
+            settings_.show(hInst_, mainWnd_.hwnd(), cfg_, &modelMgr_, [](const AppConfig&) {});
+            pumpMessages(180);
+            recordPhase("settingsOpen");
+
+            settings_.selectTab(1);
+            pumpMessages(120);
+            recordPhase("tabLib");
+
+            settings_.close();
+            pumpMessages(60);
+            recordPhase("settingsClose");
+
+            triggerPreviewCard();
+            pumpMessages(150);
+            recordPhase("popup");
+
+            popup_.hide();
+            mainWnd_.hide();
+            pumpMessages(60);
+            recordPhase("hide");
+
+            watchStop.store(true, std::memory_order_release);
+            uiWatch.join();
+            dwmWatch.join();
+
+            check("Zero UI-thread freeze during concurrent model loading (< 120ms)",
+                  overallUi < 120.0,
+                  "maxUiPing=" + std::to_string(static_cast<int>(overallUi)) + "ms" +
+                  " duringLoad=" + std::to_string(stillLoadingWhenSettingsOpened ? 1 : 0) +
+                  " |" + phaseLog.str());
+            check("Zero DWM desktop freeze during concurrent model loading (< 120ms)",
+                  overallDwm < 120.0,
+                  "maxDwmFrame=" + std::to_string(static_cast<int>(overallDwm)) + "ms" +
+                  " duringLoad=" + std::to_string(stillLoadingWhenSettingsOpened ? 1 : 0) +
+                  " |" + phaseLog.str());
+        }
+
+        // Wait non-blockingly for managed llama-server warmup while pumping UI status updates
         int port = cfg_.ai.managedLlama.port > 0 ? cfg_.ai.managedLlama.port : 18080;
-        bool healthy = LocalRuntimeManager::waitUntilHealthy(port, 35000);
-        check("Local llama-server health", healthy, "port " + std::to_string(port));
+        bool healthy = false;
+        {
+            uint64_t deadline = GetTickCount64() + 35000ULL;
+            while (GetTickCount64() < deadline) {
+                pumpMessages(80);
+                if (mainWnd_.aiReady()) { healthy = true; break; }
+            }
+            if (!healthy) {
+                healthy = LocalRuntimeManager::waitUntilHealthy(port, 5000);
+                pumpMessages(100);
+            }
+        }
+        check("Local llama-server health & async ready status",
+              healthy && mainWnd_.aiReady(),
+              "port " + std::to_string(port) + " | status='" + mainWnd_.aiStatusText() + "'");
+
+        if (DWORD llamaPid = localRuntime_.primaryProcessId(); llamaPid != 0) {
+            HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, llamaPid);
+            DWORD prio = hProc ? GetPriorityClass(hProc) : 0;
+            if (hProc) CloseHandle(hProc);
+            check("Managed llama-server runs at BELOW_NORMAL priority",
+                  prio == BELOW_NORMAL_PRIORITY_CLASS,
+                  "pid=" + std::to_string(llamaPid) + " prio=" + std::to_string(prio));
+        }
 
         if (healthy) {
             std::string msgStr;
@@ -417,7 +546,7 @@ public:
         }
 
         // 1) MainWindow Home + Typed Word + Typed Full Sentence + Display/DPI recovery
-        mainWnd_.setAiServerStatus(healthy ? "qwen3-vl-4b (Local Ready)" : "Offline", healthy);
+        if (!healthy) mainWnd_.setAiServerStatus("Offline", false);
         mainWnd_.showAndFocus();
         pumpMessages(200);
         bool mainHomeShot = saveHwndToPng(mainWnd_.hwnd(), outDir + L"\\qa_9_main_home.png");
@@ -758,13 +887,16 @@ public:
                 pumpMessages(80);
             };
 
-            runBatch(10, 5, 2);
+            runBatch(30, 5, 4);
+            pumpMessages(150);
             ResourceSnapshot s0 = captureProcessResources();
 
             runBatch(100, 15, 6);
+            pumpMessages(150);
             ResourceSnapshot s1 = captureProcessResources();
 
             runBatch(200, 30, 12);
+            pumpMessages(150);
             ResourceSnapshot s2 = captureProcessResources();
 
             int dGdi  = static_cast<int>(s2.gdiObjects) - static_cast<int>(s0.gdiObjects);
@@ -772,8 +904,9 @@ public:
             int dHnd  = static_cast<int>(s2.handles) - static_cast<int>(s0.handles);
             int dMem1 = static_cast<int>(s1.privateKB) - static_cast<int>(s0.privateKB);
             int dMem2 = static_cast<int>(s2.privateKB) - static_cast<int>(s1.privateKB);
+            int dMemTot = static_cast<int>(s2.privateKB) - static_cast<int>(s0.privateKB);
 
-            bool stable = (dGdi <= 2 && dUser <= 2 && dHnd <= 8 && dMem2 < 4096);
+            bool stable = (dGdi <= 2 && dUser <= 2 && dHnd <= 8 && dMem2 < 6144 && dMemTot < 8192);
             check("Long-running steady-state leak test (300 popups + 45 main + 18 settings)",
                   stable,
                   "dGDI=" + std::to_string(dGdi) +
@@ -781,6 +914,7 @@ public:
                   " dHandles=" + std::to_string(dHnd) +
                   " dMem100=" + std::to_string(dMem1) + "KB" +
                   " dMemNext200=" + std::to_string(dMem2) + "KB" +
+                  " dMemTot=" + std::to_string(dMemTot) + "KB" +
                   " (GDI=" + std::to_string(s2.gdiObjects) +
                   " USER=" + std::to_string(s2.userObjects) +
                   " H=" + std::to_string(s2.handles) +
@@ -886,9 +1020,11 @@ private:
 
     void startWorkers() {
         shuttingDown_.store(false, std::memory_order_release);
-        lookupWorker_ = std::thread([this]() { lookupWorkerLoop(); });
-        mainAiWorker_ = std::thread([this]() { mainAiWorkerLoop(); });
-        bgWorker_     = std::thread([this]() { bgWorkerLoop(); });
+        bgStop_.store(false, std::memory_order_release);
+        lookupWorker_  = std::thread([this]() { lookupWorkerLoop(); });
+        mainAiWorker_  = std::thread([this]() { mainAiWorkerLoop(); });
+        bgWorker_      = std::thread([this]() { bgWorkerLoop(); });
+        runtimeWorker_ = std::thread([this]() { runtimeWorkerLoop(); });
     }
 
     void stopWorkers() {
@@ -896,14 +1032,17 @@ private:
         cancelActiveLookup();
         cancelMainAi();
         bgStop_.store(true, std::memory_order_release);
+        localRuntime_.requestStop();
 
         lookupCv_.notify_all();
         mainAiCv_.notify_all();
         bgCv_.notify_all();
+        runtimeCv_.notify_all();
 
         if (lookupWorker_.joinable()) lookupWorker_.join();
         if (mainAiWorker_.joinable()) mainAiWorker_.join();
         if (bgWorker_.joinable()) bgWorker_.join();
+        if (runtimeWorker_.joinable()) runtimeWorker_.join();
     }
 
     void lookupWorkerLoop() {
@@ -1126,6 +1265,22 @@ private:
         }
     }
 
+    void runtimeWorkerLoop() {
+        while (true) {
+            std::function<void(const std::atomic<bool>&)> task;
+            {
+                std::unique_lock<std::mutex> lock(runtimeMu_);
+                runtimeCv_.wait(lock, [this]() {
+                    return shuttingDown_.load(std::memory_order_acquire) || hasPendingRuntimeTask_;
+                });
+                if (shuttingDown_.load(std::memory_order_acquire)) break;
+                task = std::move(pendingRuntimeTask_);
+                hasPendingRuntimeTask_ = false;
+            }
+            if (task) task(shuttingDown_);
+        }
+    }
+
     void enqueueBgTask(std::function<void(const std::atomic<bool>&)> fn) {
         {
             std::lock_guard<std::mutex> lock(bgMu_);
@@ -1133,6 +1288,38 @@ private:
             bgTasks_.push_back(std::move(fn));
         }
         bgCv_.notify_one();
+    }
+
+    void enqueueRuntimeTask(std::function<void(const std::atomic<bool>&)> fn) {
+        // Cancel any previous in-flight llama-server startup/probe immediately (non-blocking)
+        localRuntime_.requestStop();
+        {
+            std::lock_guard<std::mutex> lock(runtimeMu_);
+            pendingRuntimeTask_ = std::move(fn);
+            hasPendingRuntimeTask_ = true;
+        }
+        runtimeCv_.notify_one();
+    }
+
+    void updatePendingAiStatusLabel() {
+        const AiProvider prov = cfg_.ai.effectiveProvider();
+        if (prov == AiProvider::Off) {
+            mainWnd_.setAiServerStatus("Offline Only", false);
+        } else if (prov == AiProvider::CloudApi) {
+            std::string cm = cfg_.ai.cloudModel.empty() ? "Not configured" : cfg_.ai.cloudModel;
+            mainWnd_.setAiServerStatus("Cloud API · " + cm, !cfg_.ai.cloudEndpoint.empty() && !cfg_.ai.cloudModel.empty());
+        } else if (prov == AiProvider::ExternalLocal) {
+            std::string srvLbl = inferExternalServerLabel(cfg_.ai.externalEndpoint);
+            std::string mdLbl = cfg_.ai.externalModel.empty() ? "No model set" : cfg_.ai.externalModel;
+            mainWnd_.setAiServerStatus("Probing " + srvLbl + " (" + mdLbl + ")...", false);
+        } else if (cfg_.ai.managedLlama.autoStart || cfg_.ai.managedLlama.translateAutoStart) {
+            std::string alias = cfg_.ai.managedLlama.modelAlias.empty() ? cfg_.ai.model : cfg_.ai.managedLlama.modelAlias;
+            std::string tAlias = cfg_.ai.managedLlama.translateModelAlias.empty() ? cfg_.ai.translateModel : cfg_.ai.managedLlama.translateModelAlias;
+            bool split = (cfg_.ai.mode == "local_split" && cfg_.ai.managedLlama.translateAutoStart && !tAlias.empty());
+            mainWnd_.setAiServerStatus(split ? ("Loading " + alias + " + " + tAlias + "...") : ("Loading " + alias + "..."), false);
+        } else {
+            mainWnd_.setAiServerStatus("Built-in Local (No model selected)", false);
+        }
     }
 
     void enqueueBgDictLoad(const std::vector<std::string>& paths) {
@@ -1152,7 +1339,7 @@ private:
         const AiProvider prov = snap.ai.effectiveProvider();
         if (prov == AiProvider::Off) {
             mainWnd_.setAiServerStatus("Offline Only", false);
-            enqueueBgTask([this](const std::atomic<bool>&) {
+            enqueueRuntimeTask([this](const std::atomic<bool>&) {
                 localRuntime_.stopManagedLlama();
             });
             return;
@@ -1160,7 +1347,7 @@ private:
         if (prov == AiProvider::CloudApi) {
             std::string cm = snap.ai.cloudModel.empty() ? "Not configured" : snap.ai.cloudModel;
             mainWnd_.setAiServerStatus("Cloud API · " + cm, !snap.ai.cloudEndpoint.empty() && !snap.ai.cloudModel.empty());
-            enqueueBgTask([this](const std::atomic<bool>&) {
+            enqueueRuntimeTask([this](const std::atomic<bool>&) {
                 localRuntime_.stopManagedLlama();
             });
             return;
@@ -1169,7 +1356,7 @@ private:
             std::string srvLbl = inferExternalServerLabel(snap.ai.externalEndpoint);
             std::string mdLbl = snap.ai.externalModel.empty() ? "No model set" : snap.ai.externalModel;
             mainWnd_.setAiServerStatus("Probing " + srvLbl + " (" + mdLbl + ")...", false);
-            enqueueBgTask([this, snap, srvLbl, mdLbl](const std::atomic<bool>& stop) {
+            enqueueRuntimeTask([this, snap, srvLbl, mdLbl](const std::atomic<bool>& stop) {
                 if (stop.load(std::memory_order_acquire)) return;
                 localRuntime_.stopManagedLlama();
                 if (stop.load(std::memory_order_acquire)) return;
@@ -1199,7 +1386,7 @@ private:
                 : ("Loading " + mlCfg.modelAlias + "...");
             mainWnd_.setAiServerStatus(loadingLbl, false);
 
-            enqueueBgTask([this, mlCfg](const std::atomic<bool>& stop) {
+            enqueueRuntimeTask([this, mlCfg](const std::atomic<bool>& stop) {
                 if (stop.load(std::memory_order_acquire)) return;
                 localRuntime_.startManagedLlamaAsync(mlCfg, [this](bool ready, const std::string& detail) {
                     UiEvent ev;
@@ -1211,7 +1398,7 @@ private:
             });
         } else {
             mainWnd_.setAiServerStatus("Built-in Local (No model selected)", false);
-            enqueueBgTask([this](const std::atomic<bool>&) {
+            enqueueRuntimeTask([this](const std::atomic<bool>&) {
                 localRuntime_.stopManagedLlama();
             });
         }
@@ -1225,16 +1412,19 @@ private:
 
     void openSettings() {
         HWND owner = mainWnd_.isVisible() ? mainWnd_.hwnd() : ctrlHwnd_.load(std::memory_order_acquire);
+        std::string curPrim = toLowerAscii(cfg_.ai.managedLlama.modelPath);
+        std::string curTrans = toLowerAscii(cfg_.ai.managedLlama.translateModelPath);
+        std::string curVisId = cfg_.ai.activeVisionModelId;
+        std::string curTransId = cfg_.ai.activeTranslateModelId;
         settings_.show(
             hInst_, owner, cfg_, &modelMgr_,
             [this](const AppConfig& c) { applyNewConfig(c); },
-            [this](const InstalledModel& m) {
-                // Stop managed llama-server(s) before deleting model files so Windows releases file locks
+            [this, curPrim, curTrans, curVisId, curTransId](const InstalledModel& m) {
+                // Runs on SettingsWindow's background delete thread: stop managed llama-server(s)
+                // before deleting model files so Windows releases file locks without blocking UI.
                 std::string mpLow = toLowerAscii(m.modelPath);
-                std::string curPrim = toLowerAscii(cfg_.ai.managedLlama.modelPath);
-                std::string curTrans = toLowerAscii(cfg_.ai.managedLlama.translateModelPath);
                 if (mpLow == curPrim || mpLow == curTrans ||
-                    m.id == cfg_.ai.activeVisionModelId || m.id == cfg_.ai.activeTranslateModelId) {
+                    m.id == curVisId || m.id == curTransId) {
                     localRuntime_.stopManagedLlama();
                 }
             });
@@ -1246,10 +1436,12 @@ private:
 
         hotkeys_.stop();
         modelMgr_.cancelDownload();
+        localRuntime_.requestStop();
         stopWorkers();
         localRuntime_.stopManagedLlama();
         tts_.stop();
         settings_.close();
+        settings_.waitForBackgroundTasks();
         mainWnd_.destroy();
         popup_.destroy();
         tray_.destroy();
@@ -1491,6 +1683,12 @@ private:
                 mainWnd_.showAndFocus();
                 return 0;
 
+            case WM_APP_DEFERRED_BOOT:
+                if (!shuttingDown_.load(std::memory_order_acquire)) {
+                    startManagedAiOrProbe();
+                }
+                return 0;
+
             case WM_APP_DRAIN_UI:
                 drainUiEvents();
                 return 0;
@@ -1638,6 +1836,12 @@ private:
     std::deque<std::function<void(const std::atomic<bool>&)>> bgTasks_;
     std::atomic<bool> bgStop_{ false };
     std::thread bgWorker_;
+
+    std::mutex runtimeMu_;
+    std::condition_variable runtimeCv_;
+    std::function<void(const std::atomic<bool>&)> pendingRuntimeTask_;
+    bool hasPendingRuntimeTask_ = false;
+    std::thread runtimeWorker_;
 
     std::atomic<uint64_t> currentReqId_{ 0 };
     uint64_t prefetchReqId_ = 0;

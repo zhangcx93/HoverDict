@@ -42,6 +42,8 @@ public:
 
     void updateConfig(const AppConfig& cfg, size_t totalDictEntries);
     void setAiServerStatus(const std::string& statusText, bool ready);
+    const std::string& aiStatusText() const { return aiStatusText_; }
+    bool aiReady() const { return aiReady_; }
     void applyAiResult(uint64_t reqId, const AiExplainResult& ai);
     void setSpeaking(uint64_t gen, bool speaking);
 

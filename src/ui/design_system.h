@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common/types.h"
+#include "ui/typography.h"
 
 #include <windows.h>
 #include <d2d1.h>
@@ -112,6 +113,12 @@ struct HighlightRange16 {
     uint32_t length = 0;
 };
 
+// Single sanctioned factory for GDI-backed Direct2D UI render targets.
+// Always uses D2D1_RENDER_TARGET_TYPE_SOFTWARE so UI windows never spin up a hardware
+// D3D/DXGI device on the UI thread (avoiding 200-650ms UI/DWM freezes during Vulkan load).
+bool createUiDCRenderTarget(ID2D1Factory* factory,
+                            Microsoft::WRL::ComPtr<ID2D1DCRenderTarget>& out);
+
 // Theme resolution & seamless Win10/11 titlebar styling
 bool resolveDarkTheme(const std::string& themePref);
 UiPalette getPalette(bool dark);
@@ -119,8 +126,19 @@ PosStyle getPosStyle(const std::string& pos, bool dark);
 void applyWindowTheme(HWND hwnd, bool dark);
 
 // Typography helpers: resolve best installed Windows 11/10 font family & apply optically centered uniform line spacing
+struct ResolvedFontFamilies {
+    std::wstring display;
+    std::wstring ui;
+    std::wstring cjk;
+
+    const wchar_t* familyFor(FontSlot slot) const;
+    static const wchar_t* localeFor(FontSlot slot);
+};
+
 std::wstring pickLatinFontFamily(IDWriteFactory* dwrite, bool display);
 std::wstring pickCjkFontFamily(IDWriteFactory* dwrite);
+ResolvedFontFamilies resolveFontFamilies(IDWriteFactory* dwrite);
+DWRITE_FONT_WEIGHT toDWriteWeight(TextWeight weight);
 
 bool createTextFormat(IDWriteFactory* dwrite,
                       const wchar_t* family,
@@ -130,6 +148,12 @@ bool createTextFormat(IDWriteFactory* dwrite,
                       bool wrap,
                       float lineSpacingDip,
                       Microsoft::WRL::ComPtr<IDWriteTextFormat>& out);
+
+bool createTextFormatForRole(IDWriteFactory* dwrite,
+                             const ResolvedFontFamilies& families,
+                             const TextRoleSpec& spec,
+                             TextWeight weight,
+                             Microsoft::WRL::ComPtr<IDWriteTextFormat>& out);
 
 // Returns exact optically centered uniform baseline for (family, weight, fontSize, lineSpacingDip)
 float computeCenteredBaseline(IDWriteFactory* dwrite,

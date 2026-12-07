@@ -8,6 +8,7 @@
 #include <dwrite.h>
 #include <wrl/client.h>
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -25,22 +26,20 @@ std::wstring formatSpeed(double bps);
 std::wstring formatDownloadsCompact(uint64_t dl);
 bool rectsOverlap(const RectF& a, const RectF& b);
 
-// Shared DirectWrite typography bundle with character-ellipsis trimming where appropriate
-struct UiTextFormats {
-    Microsoft::WRL::ComPtr<IDWriteTextFormat> title;
-    Microsoft::WRL::ComPtr<IDWriteTextFormat> subtitle;
-    Microsoft::WRL::ComPtr<IDWriteTextFormat> section;
-    Microsoft::WRL::ComPtr<IDWriteTextFormat> cardTitle;
-    Microsoft::WRL::ComPtr<IDWriteTextFormat> label;
-    Microsoft::WRL::ComPtr<IDWriteTextFormat> body;
-    Microsoft::WRL::ComPtr<IDWriteTextFormat> bodyWrap;
-    Microsoft::WRL::ComPtr<IDWriteTextFormat> smallWrap;
-    Microsoft::WRL::ComPtr<IDWriteTextFormat> smallNoWrap;
-    Microsoft::WRL::ComPtr<IDWriteTextFormat> badge;
-    Microsoft::WRL::ComPtr<IDWriteTextFormat> bigMetric;
-
+// Shared DirectWrite typography cache indexed by (TextRole, TextWeight).
+// Every role builds both Regular and Semibold variants from the same TextRoleSpec,
+// guaranteeing identical family, size, wrapping, and line metrics across weights.
+class UiTextFormats {
+public:
     bool init(IDWriteFactory* dwrite);
     void reset();
+
+    IDWriteTextFormat* get(TextStyle style) const { return get(style.role, style.weight); }
+    IDWriteTextFormat* get(TextRole role, TextWeight weight) const;
+
+private:
+    std::array<std::array<Microsoft::WRL::ComPtr<IDWriteTextFormat>, kTextWeightCount>, kTextRoleCount> formats_{};
+    bool initialized_ = false;
 };
 
 // Reusable Direct2D + GDI double-buffered DIB render target surface
@@ -53,6 +52,7 @@ public:
     bool beginDraw(int wPx, int hPx, float dpiScale);
     // Returns false if D2DERR_RECREATE_TARGET triggered a reset
     bool endDrawAndBlit(HDC targetDc, int wPx, int hPx);
+    void releaseBackBuffer();
     void releaseTargetOnly();
     void release();
 
@@ -102,12 +102,12 @@ struct UiPainter {
     const UiBrushes& br;
     bool dark = true;
 
-    float measureTextW(const std::wstring& text, IDWriteTextFormat* tf, float maxW = 400.0f) const;
+    float measureTextW(const std::wstring& text, TextStyle style, float maxW = 400.0f) const;
     float measureBadgeW(const std::wstring& text) const;
 
-    void drawText(const std::wstring& s, IDWriteTextFormat* tf, const D2D1_RECT_F& r, ID2D1Brush* b) const;
-    void drawCentered(const std::wstring& s, IDWriteTextFormat* tf, const RectF& r, ID2D1Brush* b) const;
-    void drawVCentered(const std::wstring& s, IDWriteTextFormat* tf, const RectF& r, ID2D1Brush* b,
+    void drawText(const std::wstring& s, TextStyle style, const D2D1_RECT_F& r, ID2D1Brush* b) const;
+    void drawCentered(const std::wstring& s, TextStyle style, const RectF& r, ID2D1Brush* b) const;
+    void drawVCentered(const std::wstring& s, TextStyle style, const RectF& r, ID2D1Brush* b,
                        DWRITE_TEXT_ALIGNMENT align = DWRITE_TEXT_ALIGNMENT_LEADING) const;
 
     void drawCard(const RectF& r, bool accentHighlight = false, float radius = kRadiusCard) const;

@@ -235,11 +235,11 @@ void AdvancedSettingsDialog::onRender(const ui::UiPainter& p) {
     const bool cpuOnly = (accelIdx_ == 3);
 
     p.drawCard(rCardRuntime_, false, 12.0f);
-    p.drawText(L"BUILT-IN LLAMA.CPP ACCELERATION & RUNTIME", p.fmt.section.Get(),
+    p.drawText(L"BUILT-IN LLAMA.CPP ACCELERATION & RUNTIME", ui::text::section(),
                D2D1::RectF(ix, rCardRuntime_.top + 12.0f, rCardRuntime_.right - 16.0f, rCardRuntime_.top + 28.0f), p.br.accentTxt.Get());
     p.drawSegmented(collectSegments(ADV_ACCEL_SEG, 4), accelIdx_, { L"Auto", L"GPU", L"NPU", L"CPU Only" });
 
-    p.drawText(utf8ToWide(hwInv_.summaryLine()), p.fmt.smallNoWrap.Get(),
+    p.drawText(utf8ToWide(hwInv_.summaryLine()), ui::text::caption(),
                D2D1::RectF(rHwHint_.left, rHwHint_.top, rHwHint_.right, rHwHint_.top + 15.0f), p.br.sec.Get());
 
     std::wstring modeNote;
@@ -261,7 +261,7 @@ void AdvancedSettingsDialog::onRender(const ui::UiPainter& p) {
     } else {
         modeNote = L"Auto selects GPU if available, otherwise NPU, otherwise pure CPU";
     }
-    p.drawText(modeNote, p.fmt.smallNoWrap.Get(),
+    p.drawText(modeNote, ui::text::caption(),
                D2D1::RectF(rHwHint_.left, rHwHint_.top + 15.0f, rHwHint_.right, rHwHint_.bottom), noteBr);
 
     p.drawInputFrame(rEdGpuLayers_, edGpuLayers_, L"GPU Layers (-ngl)", !cpuOnly);
@@ -270,7 +270,7 @@ void AdvancedSettingsDialog::onRender(const ui::UiPainter& p) {
     p.drawInputFrame(rEdTransPort_, edTransPort_, L"Translator Port");
 
     p.drawInputFrame(rEdDevice_, edDevice_, L"Device Override (--device)", !cpuOnly);
-    p.drawText(L"Flash Attention", p.fmt.label.Get(),
+    p.drawText(L"Flash Attention", ui::text::fieldLabel(),
                D2D1::RectF(rEdDevice_.right + 11.0f, rEdDevice_.top - 16.0f, rEdCpuThreads_.left - 8.0f, rEdDevice_.top - 1.0f),
                p.br.sec.Get());
     p.drawSegmented(collectSegments(ADV_FLASH_SEG, 3), flashAttnIdx_, { L"Auto", L"On", L"Off" });
@@ -282,7 +282,7 @@ void AdvancedSettingsDialog::onRender(const ui::UiPainter& p) {
     }
 
     p.drawCard(rCardVision_, false, 12.0f);
-    p.drawText(L"VISION & NETWORK", p.fmt.section.Get(),
+    p.drawText(L"VISION & NETWORK", ui::text::section(),
                D2D1::RectF(ix, rCardVision_.top + 11.0f, rCardVision_.right - 16.0f, rCardVision_.top + 27.0f), p.br.accentTxt.Get());
     for (const auto& t : targets_) {
         if (t.kind == ADV_TOGGLE_VISION) {
@@ -293,7 +293,7 @@ void AdvancedSettingsDialog::onRender(const ui::UiPainter& p) {
     p.drawInputFrame(rEdTimeoutMs_, edTimeoutMs_, L"Timeout", true, L"ms");
 
     p.drawCard(rCardHf_, false, 12.0f);
-    p.drawText(L"HUGGING FACE MODEL DOWNLOADS", p.fmt.section.Get(),
+    p.drawText(L"HUGGING FACE MODEL DOWNLOADS", ui::text::section(),
                D2D1::RectF(ix, rCardHf_.top + 12.0f, ix + 270.0f, rCardHf_.top + 28.0f), p.br.accentTxt.Get());
     for (const auto& t : targets_) {
         if (t.kind == ADV_MIRROR_PRESET) {
@@ -313,7 +313,7 @@ void AdvancedSettingsDialog::onRender(const ui::UiPainter& p) {
             if (!statusText_.empty()) {
                 ID2D1Brush* sb = (statusKind_ == 2) ? p.br.success.Get()
                                : ((statusKind_ == 3) ? p.br.warning.Get() : p.br.accentTxt.Get());
-                p.drawVCentered(statusText_, p.fmt.smallNoWrap.Get(),
+                p.drawVCentered(statusText_, ui::text::caption(),
                                 { t.rect.right + 10.0f, footTop, clientW_ - 210.0f, clientH_ }, sb);
             }
         } else if (t.kind == ADV_CANCEL) {
