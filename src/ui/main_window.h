@@ -3,6 +3,7 @@
 #include "common/types.h"
 #include "ui/design_system.h"
 #include "ui/speaker_controller.h"
+#include "ui/tray_icon.h"
 #include "ui/window_chrome.h"
 
 #include <windows.h>
@@ -161,7 +162,7 @@ private:
     HGDIOBJ backOldBmp_ = nullptr;
     int backW_ = 0;
     int backH_ = 0;
-    HICON appIcon_ = nullptr;
+    AppIconHandles appIcons_;
 
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fmtTitle_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fmtHeadword_;

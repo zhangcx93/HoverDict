@@ -6,6 +6,7 @@
 #include "dict/dict_downloader.h"
 #include "ui/d2d_widgets.h"
 #include "ui/settings/dict_catalog_dialog.h"
+#include "ui/tray_icon.h"
 #include "ui/window_chrome.h"
 
 #include <windows.h>
@@ -87,12 +88,13 @@ private:
 
     HINSTANCE hInst_ = nullptr;
     HWND hwnd_ = nullptr;
+    AppIconHandles appIcons_;
     float dpiScale_ = 1.0f;
     float clientW_ = 700.0f;
     float clientH_ = 580.0f;
 
     ui::D2DSurface surf_;
-    ui::CustomWindowChrome chrome_{ 42.0f };
+    ui::CustomWindowChrome chrome_{ ui::kTitleBarH };
 
     AppConfig workingCfg_;
     UiLang uiLang_ = UiLang::En;

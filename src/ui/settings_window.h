@@ -6,6 +6,7 @@
 #include "common/types.h"
 #include "dict/dict_downloader.h"
 #include "ui/d2d_widgets.h"
+#include "ui/tray_icon.h"
 #include "ui/window_chrome.h"
 #include "ui/settings/advanced_settings_dialog.h"
 #include "ui/settings/dict_catalog_dialog.h"
@@ -162,11 +163,14 @@ private:
     void handleClickTarget(const ClickTarget& ct);
     void handleDropdownPick(int idx);
 
-    // Target helpers shared across tab files
+    // Target & measurement helpers shared across tab files
     void addTarget(int kind, const RectF& r, bool sticky = false, int idx = -1, std::string arg = {});
     bool isTargetEnabled(const ClickTarget& ct) const;
     bool isTargetHovered(int kind, int idx = -1, const std::string& arg = "") const;
     std::vector<ui::SegmentItem> collectSegments(int actionKind, int count) const;
+    float measureTextW(const std::wstring& s, ui::TextStyle style, float maxW = 420.0f) const;
+    float measureBtnW(const std::wstring& s, float minW = 80.0f, float padX = 16.0f) const;
+    float measureBtnW(StrId sid, float minW = 80.0f, float padX = 16.0f) const;
 
     // Tab-specific layout / render / actions
     // AI Setup tab (settings_tab_ai.cpp)
@@ -212,7 +216,7 @@ private:
 
     HWND hwnd_ = nullptr;
     HINSTANCE hInst_ = nullptr;
-    HICON appIcon_ = nullptr;
+    AppIconHandles appIcons_;
     HFONT editFont_ = nullptr;
     float editFontDpi_ = 0.0f;
     UiLang editFontLang_ = UiLang::En;
@@ -330,29 +334,75 @@ private:
     RectF rEdCloudApiKey_{};
     RectF rEdMarketQuery_{};
 
+    // Single-source-of-truth layout geometry populated by layout*() and consumed by render*()
+    RectF rSidebarStorage_{};
+    RectF rHeaderTitleArea_{};
+    RectF rFooterTextArea_{};
+
     RectF rEffectiveBanner_{};
     RectF rProviderCard_{};
+    RectF rProvSecHdr_{};
     RectF rProviderTiles_[4]{};
     RectF rConfigCard_{};
+    RectF rCfgSecHdr_{};
+    ui::LabeledField fVisionPicker_{};
+    ui::LabeledField fTranslatePicker_{};
+    ui::LabeledField fAccelSeg_{};
+    RectF rAccelHwLine_{};
+    RectF rOfflineDesc_{};
+    ui::LabeledField fExtEndpoint_{};
+    ui::LabeledField fExtModel_{};
+    ui::LabeledField fExtTransEp_{};
+    ui::LabeledField fExtTransModel_{};
+    ui::LabeledField fExtApiKey_{};
+    ui::LabeledField fCloudEndpoint_{};
+    ui::LabeledField fCloudModel_{};
+    ui::LabeledField fCloudApiKey_{};
     RectF rVisionPicker_{};
     RectF rTranslatePicker_{};
-    RectF rAccelSection_{};
 
     RectF rStorageCard_{};
+    RectF rStorageSec_{};
+    RectF rStorageMetricRow_{};
     RectF rLibrarySubTabs_{};
     RectF rInstalledCard_{};
+    RectF rInstalledSecRow_{};
+    RectF rInstalledNote_{};
+    RectF rInstalledEmpty_{};
+    RectF rCatalogHdrRow_{};
     RectF rMarketCard_{};
+    RectF rMarketSec_{};
+    RectF rMarketSub_{};
+    RectF rMarketStatus_{};
+    RectF rMarketInspectHdr_{};
+
     RectF rGeneralCard1_{};
+    RectF rGenSec1_{};
+    ui::LabeledField fShortcut_{};
+    ui::LabeledField fHoldMs_{};
     RectF rGeneralCard2_{};
+    RectF rGenSec2_{};
+    RectF rThemeRow_{};
+    RectF rUiLangRow_{};
+    RectF rTargetLangRow_{};
+    RectF rSourceLangsHdr_{};
+    RectF rSourceLangsHint_{};
     RectF rGeneralCard3_{};
+    RectF rGenSec3_{};
+    RectF rTtsAccentRow_{};
     RectF rShortcutBtn_{};
     RectF rUiLangBtn_{};
     RectF rSourceLangsBox_{};
     RectF rTargetLangBtn_{};
     RectF rSetupGuideBtn_{};
+
     RectF rDictCard_{};
+    RectF rDictSec1_{};
     RectF rDictBox_{};
     RectF rDictDownloadCard_{};
+    RectF rDictSec2_{};
+    RectF rDictDesc2_{};
+    RectF rDictDlArea_{};
 
     struct DictCatalogRowLayout {
         int catalogIdx = 0;

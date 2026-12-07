@@ -1,94 +1,96 @@
 #include "ui/tray_icon.h"
+#include "ui/resource_ids.h"
 #include "common/config.h"
 #include "common/i18n.h"
 #include "common/utf8.h"
 
-#include <cmath>
-#include <cstring>
-#include <vector>
+#include <commctrl.h>
 
 namespace hoverdict {
 
-HICON createAppIcon() {
-    return TrayIcon::createProgrammaticIcon();
+bool isSystemTaskbarLight() {
+    DWORD val = 0;
+    DWORD sz = sizeof(val);
+    if (RegGetValueW(HKEY_CURRENT_USER,
+                     L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                     L"SystemUsesLightTheme", RRF_RT_REG_DWORD, nullptr, &val, &sz) == ERROR_SUCCESS) {
+        return val != 0;
+    }
+    if (RegGetValueW(HKEY_CURRENT_USER,
+                     L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                     L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &val, &sz) == ERROR_SUCCESS) {
+        return val != 0;
+    }
+    return false;
+}
+
+HICON loadAppIconMetric(HINSTANCE hInst, bool large) {
+    if (!hInst) hInst = GetModuleHandleW(nullptr);
+    HICON hIcon = nullptr;
+    if (SUCCEEDED(LoadIconMetric(hInst, MAKEINTRESOURCEW(IDI_APP_ICON),
+                                 large ? LIM_LARGE : LIM_SMALL, &hIcon)) && hIcon) {
+        return hIcon;
+    }
+    int cx = GetSystemMetrics(large ? SM_CXICON : SM_CXSMICON);
+    int cy = GetSystemMetrics(large ? SM_CYICON : SM_CYSMICON);
+    hIcon = static_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(IDI_APP_ICON),
+                                          IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR));
+    return hIcon ? hIcon : CopyIcon(LoadIconW(nullptr, IDI_APPLICATION));
+}
+
+HICON loadTrayIconForTheme(HINSTANCE hInst, bool lightTaskbar) {
+    if (!hInst) hInst = GetModuleHandleW(nullptr);
+    const WORD resId = lightTaskbar ? IDI_TRAY_LIGHT : IDI_TRAY_DARK;
+    HICON hIcon = nullptr;
+    if (SUCCEEDED(LoadIconMetric(hInst, MAKEINTRESOURCEW(resId), LIM_SMALL, &hIcon)) && hIcon) {
+        return hIcon;
+    }
+    int cx = GetSystemMetrics(SM_CXSMICON);
+    int cy = GetSystemMetrics(SM_CYSMICON);
+    hIcon = static_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(resId),
+                                          IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR));
+    if (hIcon) return hIcon;
+    return loadAppIconMetric(hInst, false);
+}
+
+void applyAppIconToWndClass(WNDCLASSEXW& wc, HINSTANCE hInst) {
+    if (!hInst) hInst = GetModuleHandleW(nullptr);
+    int bigW = GetSystemMetrics(SM_CXICON);
+    int bigH = GetSystemMetrics(SM_CYICON);
+    int smW  = GetSystemMetrics(SM_CXSMICON);
+    int smH  = GetSystemMetrics(SM_CYSMICON);
+    wc.hIcon = static_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(IDI_APP_ICON),
+                                             IMAGE_ICON, bigW, bigH, LR_DEFAULTCOLOR | LR_SHARED));
+    wc.hIconSm = static_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(IDI_APP_ICON),
+                                               IMAGE_ICON, smW, smH, LR_DEFAULTCOLOR | LR_SHARED));
+}
+
+void AppIconHandles::load(HINSTANCE hInst) {
+    reset();
+    bigIcon = loadAppIconMetric(hInst, true);
+    smallIcon = loadAppIconMetric(hInst, false);
+}
+
+void AppIconHandles::applyTo(HWND hwnd) const {
+    if (!hwnd) return;
+    if (bigIcon)   SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(bigIcon));
+    if (smallIcon) SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(smallIcon));
+}
+
+void AppIconHandles::reset() {
+    if (bigIcon)   { DestroyIcon(bigIcon);   bigIcon = nullptr; }
+    if (smallIcon) { DestroyIcon(smallIcon); smallIcon = nullptr; }
 }
 
 TrayIcon::~TrayIcon() {
     destroy();
 }
 
-HICON TrayIcon::createProgrammaticIcon() {
-    constexpr int W = 32, H = 32;
-    BITMAPV5HEADER bi{};
-    bi.bV5Size = sizeof(BITMAPV5HEADER);
-    bi.bV5Width = W;
-    bi.bV5Height = -H;
-    bi.bV5Planes = 1;
-    bi.bV5BitCount = 32;
-    bi.bV5Compression = BI_BITFIELDS;
-    bi.bV5RedMask   = 0x00FF0000;
-    bi.bV5GreenMask = 0x0000FF00;
-    bi.bV5BlueMask  = 0x000000FF;
-    bi.bV5AlphaMask = 0xFF000000;
-
-    void* bits = nullptr;
-    HDC dc = GetDC(nullptr);
-    HBITMAP colorBmp = CreateDIBSection(dc, reinterpret_cast<BITMAPINFO*>(&bi),
-                                        DIB_RGB_COLORS, &bits, nullptr, 0);
-    HBITMAP maskBmp = CreateBitmap(W, H, 1, 1, nullptr);
-    ReleaseDC(nullptr, dc);
-    if (!colorBmp || !bits) {
-        if (colorBmp) DeleteObject(colorBmp);
-        if (maskBmp) DeleteObject(maskBmp);
-        return LoadIconW(nullptr, IDI_APPLICATION);
-    }
-
-    auto* px = static_cast<uint32_t*>(bits);
-    std::memset(px, 0, W * H * 4);
-
-    // Draw modern rounded indigo-violet gradient badge with crisp white "H"
-    for (int y = 0; y < H; ++y) {
-        for (int x = 0; x < W; ++x) {
-            // Rounded square SDF (margin 2px, radius 7px)
-            float cx = std::fabs((x + 0.5f) - 16.0f) - 7.0f;
-            float cy = std::fabs((y + 0.5f) - 16.0f) - 7.0f;
-            float dist = std::sqrt(std::max(cx, 0.0f) * std::max(cx, 0.0f) +
-                                   std::max(cy, 0.0f) * std::max(cy, 0.0f)) +
-                         std::min(std::max(cx, cy), 0.0f) - 7.0f;
-            float alpha = std::max(0.0f, std::min(1.0f, 0.5f - dist));
-            if (alpha <= 0.0f) continue;
-
-            float t = (x + y) / 64.0f;
-            uint8_t r = static_cast<uint8_t>(79 + t * 48);
-            uint8_t g = static_cast<uint8_t>(70 + t * 32);
-            uint8_t b = static_cast<uint8_t>(229 + t * 18);
-
-            // Crisp bold "H" letter centered inside
-            bool inH = ((x >= 9 && x <= 12) || (x >= 19 && x <= 22)) && (y >= 8 && y <= 23);
-            if (x >= 12 && x <= 19 && y >= 14 && y <= 17) inH = true;
-            if (inH) { r = 255; g = 255; b = 255; }
-
-            uint8_t a = static_cast<uint8_t>(alpha * 255.0f);
-            px[y * W + x] = (static_cast<uint32_t>(a) << 24) |
-                            (static_cast<uint32_t>(r) << 16) |
-                            (static_cast<uint32_t>(g) << 8)  |
-                            static_cast<uint32_t>(b);
-        }
-    }
-
-    ICONINFO ii{};
-    ii.fIcon = TRUE;
-    ii.hbmMask = maskBmp;
-    ii.hbmColor = colorBmp;
-    HICON hIcon = CreateIconIndirect(&ii);
-    DeleteObject(colorBmp);
-    DeleteObject(maskBmp);
-    return hIcon ? hIcon : LoadIconW(nullptr, IDI_APPLICATION);
-}
-
 bool TrayIcon::create(HWND ownerHwnd) {
     owner_ = ownerHwnd;
-    icon_ = createProgrammaticIcon();
+    lightTaskbar_ = isSystemTaskbarLight();
+    if (icon_) { DestroyIcon(icon_); icon_ = nullptr; }
+    icon_ = loadTrayIconForTheme(GetModuleHandleW(nullptr), lightTaskbar_);
 
     NOTIFYICONDATAW nid{};
     nid.cbSize = sizeof(nid);
@@ -103,7 +105,14 @@ bool TrayIcon::create(HWND ownerHwnd) {
 }
 
 void TrayIcon::readdAfterExplorerRestart() {
-    if (!owner_ || !icon_) return;
+    if (!owner_) return;
+    lightTaskbar_ = isSystemTaskbarLight();
+    HICON next = loadTrayIconForTheme(GetModuleHandleW(nullptr), lightTaskbar_);
+    if (next) {
+        if (icon_) DestroyIcon(icon_);
+        icon_ = next;
+    }
+    if (!icon_) return;
     NOTIFYICONDATAW nid{};
     nid.cbSize = sizeof(nid);
     nid.hWnd = owner_;
@@ -113,6 +122,28 @@ void TrayIcon::readdAfterExplorerRestart() {
     nid.hIcon = icon_;
     wcscpy_s(nid.szTip, L"HoverDict");
     added_ = Shell_NotifyIconW(NIM_ADD, &nid) != FALSE;
+}
+
+void TrayIcon::updateThemeIcon() {
+    if (!added_ || !owner_) return;
+    bool nowLight = isSystemTaskbarLight();
+    if (nowLight == lightTaskbar_ && icon_) return;
+    HICON next = loadTrayIconForTheme(GetModuleHandleW(nullptr), nowLight);
+    if (!next) return;
+
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = owner_;
+    nid.uID = 1;
+    nid.uFlags = NIF_ICON;
+    nid.hIcon = next;
+    if (Shell_NotifyIconW(NIM_MODIFY, &nid)) {
+        if (icon_) DestroyIcon(icon_);
+        icon_ = next;
+        lightTaskbar_ = nowLight;
+    } else {
+        DestroyIcon(next);
+    }
 }
 
 void TrayIcon::destroy() {

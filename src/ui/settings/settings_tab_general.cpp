@@ -11,122 +11,131 @@ namespace hoverdict {
 using namespace settings_ui;
 
 float SettingsWindow::layoutGeneralTab(const LayoutMetrics& m, float y) {
+    ui::VStack page(m.cardLeft, y, m.cardW, kCardGap);
+
     // Card 1: Hover Trigger
     {
-        float cTop = y;
-        float cy = cTop + kCardPadY + 30.0f + 22.0f;
-        float gap = 16.0f;
-        float delayW = 148.0f;
-        float shortW = m.innerW - delayW - gap;
-        rShortcutBtn_ = { m.ix, cy, m.ix + shortW, cy + kInputH };
-        rEdHoldMs_    = { m.ix + shortW + gap, cy, m.ix + m.innerW, cy + kInputH };
+        ui::CardBuilder card(page, kCardPadX, kCardPadY, ui::kSpaceLG);
+        rGenSec1_ = card.addSectionHeader();
+
+        RectF row1 = card.body().take(ui::labeledFieldHeight(kInputH));
+        ui::HStack row1Split(row1, ui::kSpaceLG);
+        RectF delaySlot = row1Split.takeRight(148.0f);
+        RectF shortSlot = row1Split.takeRemaining();
+        fShortcut_ = ui::makeLabeledField(shortSlot, kInputH);
+        fHoldMs_   = ui::makeLabeledField(delaySlot, kInputH);
+        rShortcutBtn_ = fShortcut_.control;
+        rEdHoldMs_    = fHoldMs_.control;
         addTarget(ACT_SHORTCUT_DROP, rShortcutBtn_, false);
-        cy += kInputH + 20.0f;
 
-        addTarget(ACT_TOGGLE_PREFETCH, { m.ix, cy, m.ix + m.innerW, cy + 40.0f }, false);
-        cy += 42.0f;
-
-        rGeneralCard1_ = { m.cardLeft, cTop, m.cardLeft + m.cardW, cy + kCardPadY };
-        y = rGeneralCard1_.bottom + kCardGap;
+        addTarget(ACT_TOGGLE_PREFETCH, card.body().take(40.0f), false);
+        rGeneralCard1_ = card.finish();
     }
 
-    // Card 2: Appearance & Language (Theme, UI Language, Prioritized Lookup Languages, Translate To, Auto-hide)
+    // Card 2: Appearance & Languages
     {
-        float cTop = y;
-        float cy = cTop + kCardPadY + 32.0f;
+        ui::CardBuilder card(page, kCardPadX, kCardPadY, ui::kSpaceLG);
+        rGenSec2_ = card.addSectionHeader();
+        auto& body = card.body();
 
-        // Row 1: Appearance Theme
-        float segW = 246.0f;
-        float segX = m.ix + m.innerW - segW;
-        float segH = 32.0f;
-        float eachW = (segW - 6.0f) / 3.0f;
-        for (int i = 0; i < 3; ++i) {
-            addTarget(ACT_THEME_SEG, { segX + 3.0f + i * eachW, cy + 3.0f, segX + 3.0f + (i + 1) * eachW, cy + segH - 3.0f }, false, i);
+        const float ctrlW = std::min(280.0f, body.width() * 0.54f);
+
+        // Row 1: Theme segmented control
+        {
+            RectF row = body.take(ui::kButtonLgH);
+            ui::HStack h(row, ui::kSpaceMD);
+            RectF segR = h.takeRight(ctrlW, ui::kButtonLgH, ui::VAlign::Center);
+            rThemeRow_ = h.takeRemaining();
+            auto seg = ui::layoutSegmented(segR, 3);
+            for (int i = 0; i < 3; ++i) addTarget(ACT_THEME_SEG, seg.items[i], false, i);
         }
-        cy += segH + 16.0f;
 
-        // Row 2: Interface (UI) Language (configured in Settings, NOT onboarding!)
-        float langW = std::min(280.0f, m.innerW * 0.56f);
-        rUiLangBtn_ = { m.ix + m.innerW - langW, cy, m.ix + m.innerW, cy + kInputH };
-        addTarget(ACT_UI_LANG_DROP, rUiLangBtn_, false);
-        cy += kInputH + 16.0f;
-
-        // Row 3: Target Translation Language
-        rTargetLangBtn_ = { m.ix + m.innerW - langW, cy, m.ix + m.innerW, cy + kInputH };
-        addTarget(ACT_TARGET_LANG_DROP, rTargetLangBtn_, false);
-        cy += kInputH + 22.0f;
-
-        // Row 4: Prioritized Source / Lookup Languages (multi-select chips)
-        const auto& sources = sourceLanguagePresets();
-        const int cols = (m.innerW >= 480.0f) ? 4 : 3;
-        const float chipGapX = 10.0f;
-        const float chipGapY = 10.0f;
-        const float chipW = std::floor((m.innerW - chipGapX * (cols - 1)) / cols);
-        const float chipH = 32.0f;
-        const int rows = static_cast<int>((sources.size() + cols - 1) / cols);
-        float chipsTop = cy + 46.0f;
-        for (int i = 0; i < static_cast<int>(sources.size()); ++i) {
-            int r = i / cols;
-            int c = i % cols;
-            RectF cr{ m.ix + c * (chipW + chipGapX), chipsTop + r * (chipH + chipGapY),
-                      m.ix + c * (chipW + chipGapX) + chipW, chipsTop + r * (chipH + chipGapY) + chipH };
-            addTarget(ACT_SOURCE_LANG_CHIP, cr, false, i, sources[i].code);
+        // Row 2: Interface Language
+        {
+            RectF row = body.take(kInputH);
+            ui::HStack h(row, ui::kSpaceMD);
+            rUiLangBtn_ = h.takeRight(ctrlW, kInputH, ui::VAlign::Center);
+            rUiLangRow_ = h.takeRemaining();
+            addTarget(ACT_UI_LANG_DROP, rUiLangBtn_, false);
         }
-        float chipsBottom = chipsTop + rows * chipH + (rows - 1) * chipGapY;
-        rSourceLangsBox_ = { m.ix, cy, m.ix + m.innerW, chipsBottom };
-        cy = chipsBottom + 20.0f;
+
+        // Row 3: Translate To Language
+        {
+            RectF row = body.take(kInputH);
+            ui::HStack h(row, ui::kSpaceMD);
+            rTargetLangBtn_ = h.takeRight(ctrlW, kInputH, ui::VAlign::Center);
+            rTargetLangRow_ = h.takeRemaining();
+            addTarget(ACT_TARGET_LANG_DROP, rTargetLangBtn_, false);
+        }
+
+        // Row 4: Prioritized Source Languages multi-select grid (exact right edge alignment!)
+        {
+            rSourceLangsHdr_ = body.take(18.0f, ui::kSpaceXL);
+            rSourceLangsHint_ = body.take(16.0f, 3.0f);
+
+            const auto& sources = sourceLanguagePresets();
+            const int cols = (body.width() >= 480.0f) ? 4 : 3;
+            const float chipGap = 10.0f;
+            const float chipH = ui::kControlH;
+            float gridH = ui::Grid(body.x(), body.nextY(10.0f), body.width(), cols, chipH, chipGap, chipGap)
+                .totalHeight(static_cast<int>(sources.size()));
+            rSourceLangsBox_ = body.take(gridH, 10.0f);
+            ui::Grid grid(rSourceLangsBox_.left, rSourceLangsBox_.top, rSourceLangsBox_.width(),
+                          cols, chipH, chipGap, chipGap);
+            for (int i = 0; i < static_cast<int>(sources.size()); ++i) {
+                addTarget(ACT_SOURCE_LANG_CHIP, grid.cell(i), false, i, sources[i].code);
+            }
+        }
 
         // Row 5: Auto-hide toggle
-        addTarget(ACT_TOGGLE_AUTODISMISS, { m.ix, cy, m.ix + m.innerW, cy + 28.0f }, false);
-        cy += 30.0f;
-
-        rGeneralCard2_ = { m.cardLeft, cTop, m.cardLeft + m.cardW, cy + kCardPadY };
-        y = rGeneralCard2_.bottom + kCardGap;
+        addTarget(ACT_TOGGLE_AUTODISMISS, body.take(28.0f, ui::kSpaceLG), false);
+        rGeneralCard2_ = card.finish();
     }
 
-    // Card 3: Pronunciation / TTS + Setup Guide button
+    // Card 3: Pronunciation / TTS + Setup Guide
     {
-        float cTop = y;
-        float cy = cTop + kCardPadY + 32.0f;
-        addTarget(ACT_TOGGLE_AUTOREAD, { m.ix, cy, m.ix + m.innerW, cy + 28.0f }, false);
-        cy += 42.0f;
+        ui::CardBuilder card(page, kCardPadX, kCardPadY, ui::kSpaceLG);
+        rGenSec3_ = card.addSectionHeader();
+        auto& body = card.body();
 
-        float segW = 212.0f;
-        float segX = m.ix + m.innerW - segW;
-        float segH = 32.0f;
-        float eachW = (segW - 6.0f) / 2.0f;
-        for (int i = 0; i < 2; ++i) {
-            addTarget(ACT_TTS_ACCENT_SEG, { segX + 3.0f + i * eachW, cy + 3.0f, segX + 3.0f + (i + 1) * eachW, cy + segH - 3.0f }, false, i);
+        addTarget(ACT_TOGGLE_AUTOREAD, body.take(28.0f), false);
+
+        {
+            RectF row = body.take(ui::kButtonLgH);
+            ui::HStack h(row, ui::kSpaceMD);
+            RectF segR = h.takeRight(216.0f, ui::kButtonLgH, ui::VAlign::Center);
+            rTtsAccentRow_ = h.takeRemaining();
+            auto seg = ui::layoutSegmented(segR, 2);
+            for (int i = 0; i < 2; ++i) addTarget(ACT_TTS_ACCENT_SEG, seg.items[i], false, i);
         }
-        cy += segH + 18.0f;
 
         rSetupGuideBtn_ = {};
         if (onOpenOnboarding_) {
-            rSetupGuideBtn_ = { m.ix, cy, m.ix + 196.0f, cy + 32.0f };
+            RectF row = body.take(ui::kControlH);
+            float btnW = measureBtnW(StrId::SetBtnRunSetupGuide, 168.0f, 16.0f);
+            rSetupGuideBtn_ = { row.left, row.top, std::min(row.right, row.left + btnW), row.bottom };
             addTarget(ACT_RUN_SETUP_GUIDE, rSetupGuideBtn_, false);
-            cy += 36.0f;
         }
 
-        rGeneralCard3_ = { m.cardLeft, cTop, m.cardLeft + m.cardW, cy + kCardPadY };
-        y = rGeneralCard3_.bottom + 24.0f;
+        rGeneralCard3_ = card.finish();
     }
-    return y;
+
+    return page.bottom() + ui::kSpace2XL;
 }
 
-void SettingsWindow::renderGeneralTab(const ui::UiPainter& p, const LayoutMetrics& m) const {
+void SettingsWindow::renderGeneralTab(const ui::UiPainter& p, const LayoutMetrics&) const {
     // Card 1: Hover Trigger
     p.drawCard(rGeneralCard1_);
-    p.drawText(trW(uiLang_, StrId::SetSecHoverTrigger), ui::text::section(),
-               D2D1::RectF(m.ix, rGeneralCard1_.top + kCardPadY, m.ix + 300.0f, rGeneralCard1_.top + kCardPadY + 16.0f),
-               p.br.accentTxt.Get());
+    p.drawSectionLabel(rGenSec1_, trW(uiLang_, StrId::SetSecHoverTrigger));
+
     const auto& presets = shortcutPresets();
     std::wstring curShort = (shortcutIdx_ >= 0 && shortcutIdx_ < static_cast<int>(presets.size()))
         ? presets[shortcutIdx_].label : L"Ctrl + Shift + Alt";
     std::wstring lblShort = trW(uiLang_, StrId::SetLblHoldShortcut);
     std::wstring lblDelay = trW(uiLang_, StrId::SetLblHoldDelay);
-    p.drawPickerBox(rShortcutBtn_, lblShort.c_str(), curShort, L"",
-                    activeDropdown_ == DropdownKind::Shortcut, isTargetHovered(ACT_SHORTCUT_DROP));
-    p.drawInputFrame(rEdHoldMs_, edHoldMs_, lblDelay.c_str(), true, L"ms");
+    p.drawLabeledPicker(fShortcut_, lblShort.c_str(), curShort, L"",
+                        activeDropdown_ == DropdownKind::Shortcut, isTargetHovered(ACT_SHORTCUT_DROP));
+    p.drawLabeledInput(fHoldMs_, edHoldMs_, lblDelay.c_str(), true, L"ms");
     for (const auto& t : targets_) {
         if (t.kind == ACT_TOGGLE_PREFETCH) {
             std::wstring pt = trW(uiLang_, StrId::SetTogglePrefetchTitle);
@@ -135,21 +144,15 @@ void SettingsWindow::renderGeneralTab(const ui::UiPainter& p, const LayoutMetric
         }
     }
 
-    // Card 2: Appearance & Language
+    // Card 2: Appearance & Languages (every rect directly from layoutGeneralTab — zero drift!)
     p.drawCard(rGeneralCard2_);
-    p.drawText(trW(uiLang_, StrId::SetSecAppearanceLang), ui::text::section(),
-               D2D1::RectF(m.ix, rGeneralCard2_.top + kCardPadY, m.ix + 320.0f, rGeneralCard2_.top + kCardPadY + 16.0f),
-               p.br.accentTxt.Get());
+    p.drawSectionLabel(rGenSec2_, trW(uiLang_, StrId::SetSecAppearanceLang));
 
-    float row1Y = rGeneralCard2_.top + kCardPadY + 32.0f;
-    p.drawVCentered(trW(uiLang_, StrId::SetLblTheme), ui::text::body(),
-                    { m.ix, row1Y, m.ix + m.innerW - 256.0f, row1Y + 32.0f }, p.br.primary.Get());
+    p.drawVCentered(trW(uiLang_, StrId::SetLblTheme), ui::text::body(), rThemeRow_, p.br.primary.Get());
     p.drawSegmented(collectSegments(ACT_THEME_SEG, 3), themeIdx_,
                     { trW(uiLang_, StrId::Auto), trW(uiLang_, StrId::Dark), trW(uiLang_, StrId::Light) });
 
-    // UI Language picker
-    p.drawVCentered(trW(uiLang_, StrId::SetLblUiLanguage), ui::text::body(),
-                    { m.ix, rUiLangBtn_.top, rUiLangBtn_.left - 12.0f, rUiLangBtn_.bottom }, p.br.primary.Get());
+    p.drawVCentered(trW(uiLang_, StrId::SetLblUiLanguage), ui::text::body(), rUiLangRow_, p.br.primary.Get());
     const auto& uiLangs = uiLanguagePresets();
     std::wstring curUiLang = localizedUiLangAutoLabel(uiLang_);
     if (uiLangIdx_ >= 0 && uiLangIdx_ < static_cast<int>(uiLangs.size())) {
@@ -160,31 +163,25 @@ void SettingsWindow::renderGeneralTab(const ui::UiPainter& p, const LayoutMetric
     p.drawPickerBox(rUiLangBtn_, nullptr, curUiLang, L"",
                     activeDropdown_ == DropdownKind::UiLang, isTargetHovered(ACT_UI_LANG_DROP));
 
-    // Target Translation Language picker
-    p.drawVCentered(trW(uiLang_, StrId::SetLblTargetLanguage), ui::text::body(),
-                    { m.ix, rTargetLangBtn_.top, rTargetLangBtn_.left - 12.0f, rTargetLangBtn_.bottom }, p.br.primary.Get());
+    p.drawVCentered(trW(uiLang_, StrId::SetLblTargetLanguage), ui::text::body(), rTargetLangRow_, p.br.primary.Get());
     const auto& langs = targetLangPresets();
     std::wstring curLang = (targetLangIdx_ >= 0 && targetLangIdx_ < static_cast<int>(langs.size()))
         ? langs[targetLangIdx_].label : L"Simplified Chinese";
     p.drawPickerBox(rTargetLangBtn_, nullptr, curLang, L"",
                     activeDropdown_ == DropdownKind::TargetLang, isTargetHovered(ACT_TARGET_LANG_DROP));
 
-    // Prioritized Source / Lookup Languages chip grid
-    p.drawText(trW(uiLang_, StrId::SetLblSourceLanguages), ui::text::body(true),
-               D2D1::RectF(rSourceLangsBox_.left, rSourceLangsBox_.top, rSourceLangsBox_.right, rSourceLangsBox_.top + 20.0f),
-               p.br.primary.Get());
-    p.drawText(trW(uiLang_, StrId::SetSourceLangHint), ui::text::caption(),
-               D2D1::RectF(rSourceLangsBox_.left, rSourceLangsBox_.top + 22.0f, rSourceLangsBox_.right, rSourceLangsBox_.top + 40.0f),
-               p.br.muted.Get());
+    p.drawVCentered(trW(uiLang_, StrId::SetLblSourceLanguages), ui::text::body(true), rSourceLangsHdr_, p.br.primary.Get());
+    p.drawVCentered(trW(uiLang_, StrId::SetSourceLangHint), ui::text::caption(), rSourceLangsHint_, p.br.muted.Get());
 
     const auto& sources = sourceLanguagePresets();
     for (const auto& t : targets_) {
         if (t.kind != ACT_SOURCE_LANG_CHIP || t.index < 0 || t.index >= static_cast<int>(sources.size())) continue;
         bool sel = std::find(sourceLanguages_.begin(), sourceLanguages_.end(), sources[t.index].code) != sourceLanguages_.end();
         bool hov = isTargetHovered(ACT_SOURCE_LANG_CHIP, t.index, sources[t.index].code);
-        D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(t.rect.left, t.rect.top, t.rect.right, t.rect.bottom), 7.0f, 7.0f);
+        D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(
+            D2D1::RectF(t.rect.left, t.rect.top, t.rect.right, t.rect.bottom), ui::kRadiusControl, ui::kRadiusControl);
         p.rt->FillRoundedRectangle(rr, sel ? p.br.accentSoft.Get() : (hov ? p.br.ctrlHover.Get() : p.br.ctrl.Get()));
-        p.rt->DrawRoundedRectangle(rr, sel ? p.br.accentBd.Get() : p.br.border.Get(), sel ? 1.1f : 0.9f);
+        p.rt->DrawRoundedRectangle(rr, sel ? p.br.accentBd.Get() : p.br.border.Get(), sel ? 1.15f : 0.9f);
         std::wstring lbl = sel ? (std::wstring(L"\x2713 ") + sources[t.index].nativeLabel) : sources[t.index].nativeLabel;
         p.drawCentered(lbl, ui::text::caption(sel), t.rect, sel ? p.br.accentTxt.Get() : p.br.primary.Get());
     }
@@ -198,18 +195,14 @@ void SettingsWindow::renderGeneralTab(const ui::UiPainter& p, const LayoutMetric
 
     // Card 3: Pronunciation / TTS
     p.drawCard(rGeneralCard3_);
-    p.drawText(trW(uiLang_, StrId::SetSecPronunciation), ui::text::section(),
-               D2D1::RectF(m.ix, rGeneralCard3_.top + kCardPadY, m.ix + 300.0f, rGeneralCard3_.top + kCardPadY + 16.0f),
-               p.br.accentTxt.Get());
+    p.drawSectionLabel(rGenSec3_, trW(uiLang_, StrId::SetSecPronunciation));
     for (const auto& t : targets_) {
         if (t.kind == ACT_TOGGLE_AUTOREAD) {
             std::wstring ar = trW(uiLang_, StrId::SetToggleAutoRead);
             p.drawToggle(t.rect, autoRead_, isTargetHovered(ACT_TOGGLE_AUTOREAD), ar.c_str());
         }
     }
-    float ttsRowY = rGeneralCard3_.top + kCardPadY + 74.0f;
-    p.drawVCentered(trW(uiLang_, StrId::SetLblVoiceAccent), ui::text::body(),
-                    { m.ix, ttsRowY, m.ix + m.innerW - 222.0f, ttsRowY + 32.0f }, p.br.primary.Get());
+    p.drawVCentered(trW(uiLang_, StrId::SetLblVoiceAccent), ui::text::body(), rTtsAccentRow_, p.br.primary.Get());
     p.drawSegmented(collectSegments(ACT_TTS_ACCENT_SEG, 2), ttsAccentIdx_,
                     { trW(uiLang_, StrId::SetAccentUs), trW(uiLang_, StrId::SetAccentUk) });
 
@@ -220,55 +213,67 @@ void SettingsWindow::renderGeneralTab(const ui::UiPainter& p, const LayoutMetric
 }
 
 float SettingsWindow::layoutDictionariesTab(const LayoutMetrics& m, float y) {
+    ui::VStack page(m.cardLeft, y, m.cardW, kCardGap);
+
     // Card 1: Priority Order List
     {
-        float cTop = y;
-        float cy = cTop + kCardPadY + 34.0f;
-        float btnW = 108.0f;
-        float listW = m.innerW - btnW - 16.0f;
-        float listH = std::max(160.0f, static_cast<float>(dictList_.size()) * 40.0f + 16.0f);
-        rDictBox_ = { m.ix, cy, m.ix + listW, cy + listH };
+        ui::CardBuilder card(page, kCardPadX, kCardPadY, ui::kSpaceMD);
+        rDictSec1_ = card.addSectionHeader();
 
+        float btnW = std::max({
+            measureBtnW(StrId::SetBtnMoveUp, 100.0f, 14.0f),
+            measureBtnW(StrId::SetBtnMoveDown, 100.0f, 14.0f),
+            measureBtnW(StrId::Remove, 100.0f, 14.0f)
+        });
+        float listH = std::max(156.0f, static_cast<float>(dictList_.size()) * 40.0f + 16.0f);
+        RectF splitRow = card.body().take(listH);
+
+        ui::HStack split(splitRow, ui::kSpaceLG);
+        RectF btnCol = split.takeRight(btnW, listH, ui::VAlign::Top);
+        rDictBox_ = split.takeRemaining(listH, ui::VAlign::Top);
+
+        ui::VStack listItems(ui::insetRect(rDictBox_, 8.0f, 8.0f), 6.0f);
         for (int i = 0; i < static_cast<int>(dictList_.size()); ++i) {
-            RectF rr{ rDictBox_.left + 8.0f, rDictBox_.top + 8.0f + i * 40.0f, rDictBox_.right - 8.0f, rDictBox_.top + 42.0f + i * 40.0f };
-            addTarget(ACT_DICT_SELECT, rr, false, i);
+            addTarget(ACT_DICT_SELECT, listItems.take(34.0f), false, i);
         }
 
-        float bx = m.ix + listW + 16.0f;
-        addTarget(ACT_DICT_UP,     { bx, cy,          bx + btnW, cy + 32.0f }, false);
-        addTarget(ACT_DICT_DOWN,   { bx, cy + 42.0f,  bx + btnW, cy + 74.0f }, false);
-        addTarget(ACT_DICT_REMOVE, { bx, cy + 84.0f,  bx + btnW, cy + 116.0f }, false);
+        ui::VStack btnStack(btnCol, 10.0f);
+        addTarget(ACT_DICT_UP,     btnStack.take(ui::kControlH), false);
+        addTarget(ACT_DICT_DOWN,   btnStack.take(ui::kControlH), false);
+        addTarget(ACT_DICT_REMOVE, btnStack.take(ui::kControlH), false);
 
-        rDictCard_ = { m.cardLeft, cTop, m.cardLeft + m.cardW, cy + listH + kCardPadY };
-        y = rDictCard_.bottom + kCardGap;
+        rDictCard_ = card.finish();
     }
 
-    // Card 2: Online Dictionary Catalog Launcher (opens Source -> Target modal selector popup)
+    // Card 2: Online Dictionary Catalog Launcher
     dictCatalogRows_.clear();
     if (dictDownloader_) {
-        float cTop = y;
-        float cy = cTop + kCardPadY + 54.0f;
+        ui::CardBuilder card(page, kCardPadX, kCardPadY, ui::kSpaceMD);
+        rDictSec2_ = card.addSectionHeader();
+        rDictDesc2_ = card.body().take(20.0f, 6.0f);
+
         if (dictDlSnap_.active) {
-            addTarget(ACT_DICT_CANCEL_DL, { m.ix + m.innerW - 90.0f, cy, m.ix + m.innerW, cy + 32.0f }, false);
-            cy += 42.0f;
+            RectF dlRow = card.body().take(34.0f, ui::kSpaceMD);
+            ui::HStack h(dlRow, 12.0f);
+            addTarget(ACT_DICT_CANCEL_DL, h.takeRight(measureBtnW(StrId::Cancel, 84.0f, 14.0f), ui::kControlH, ui::VAlign::Center), false);
+            rDictDlArea_ = h.takeRemaining();
         } else {
-            addTarget(ACT_OPEN_DICT_CATALOG, { m.ix, cy, m.ix + 236.0f, cy + 34.0f }, false, 1);
-            cy += 36.0f;
+            RectF btnRow = card.body().take(ui::kButtonLgH, ui::kSpaceMD);
+            float bw = measureBtnW(StrId::SetBtnBrowseDicts, 176.0f, 18.0f);
+            addTarget(ACT_OPEN_DICT_CATALOG, { btnRow.left, btnRow.top, std::min(btnRow.right, btnRow.left + bw), btnRow.bottom }, false, 1);
+            rDictDlArea_ = {};
         }
-        rDictDownloadCard_ = { m.cardLeft, cTop, m.cardLeft + m.cardW, cy + kCardPadY };
-        y = rDictDownloadCard_.bottom + 24.0f;
+        rDictDownloadCard_ = card.finish();
     } else {
         rDictDownloadCard_ = {};
-        y += 6.0f;
     }
-    return y;
+
+    return page.bottom() + ui::kSpace2XL;
 }
 
-void SettingsWindow::renderDictionariesTab(const ui::UiPainter& p, const LayoutMetrics& m) const {
+void SettingsWindow::renderDictionariesTab(const ui::UiPainter& p, const LayoutMetrics&) const {
     p.drawCard(rDictCard_);
-    p.drawText(trW(uiLang_, StrId::SetSecDictPriority), ui::text::section(),
-               D2D1::RectF(m.ix, rDictCard_.top + kCardPadY, m.ix + m.innerW, rDictCard_.top + kCardPadY + 16.0f),
-               p.br.accentTxt.Get());
+    p.drawSectionLabel(rDictSec1_, trW(uiLang_, StrId::SetSecDictPriority));
 
     D2D1_ROUNDED_RECT listRR = D2D1::RoundedRect(
         D2D1::RectF(rDictBox_.left, rDictBox_.top, rDictBox_.right, rDictBox_.bottom), ui::kRadiusInset, ui::kRadiusInset);
@@ -283,9 +288,11 @@ void SettingsWindow::renderDictionariesTab(const ui::UiPainter& p, const LayoutM
             bool sel = (t.index == selectedDictIdx_);
             bool hov = isTargetHovered(ACT_DICT_SELECT, t.index);
             if (sel || hov) {
-                D2D1_ROUNDED_RECT rrr = D2D1::RoundedRect(D2D1::RectF(t.rect.left, t.rect.top, t.rect.right, t.rect.bottom), 6.0f, 6.0f);
-                p.rt->FillRoundedRectangle(rrr, sel ? p.br.accentSoft.Get() : p.br.ctrl.Get());
-                if (sel) p.rt->DrawRoundedRectangle(rrr, p.br.accentBd.Get(), 0.75f);
+                D2D1_ROUNDED_RECT rrr = D2D1::RoundedRect(
+                    D2D1::RectF(t.rect.left, t.rect.top, t.rect.right, t.rect.bottom),
+                    ui::kRadiusControl, ui::kRadiusControl);
+                p.rt->FillRoundedRectangle(rrr, sel ? p.br.accentSoft.Get() : p.br.ctrlHover.Get());
+                if (sel) p.rt->DrawRoundedRectangle(rrr, p.br.accentBd.Get(), 0.85f);
             }
             float midY = (t.rect.top + t.rect.bottom) * 0.5f;
             p.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(t.rect.left + 12.0f, midY), 3.0f, 3.0f),
@@ -310,25 +317,20 @@ void SettingsWindow::renderDictionariesTab(const ui::UiPainter& p, const LayoutM
         else if (t.kind == ACT_DICT_REMOVE) p.drawSecondaryBtn(t.rect, trW(uiLang_, StrId::Remove), isTargetHovered(ACT_DICT_REMOVE), hasSel, true);
     }
 
-    // Card 2: Download Offline Dictionaries (opens Source -> Target selector popup)
     if (!rDictDownloadCard_.empty() && dictDownloader_) {
         p.drawCard(rDictDownloadCard_);
-        p.drawText(trW(uiLang_, StrId::SetSecDictDownload), ui::text::section(),
-                   D2D1::RectF(m.ix, rDictDownloadCard_.top + kCardPadY, m.ix + m.innerW, rDictDownloadCard_.top + kCardPadY + 16.0f),
-                   p.br.accentTxt.Get());
-        p.drawText(trW(uiLang_, StrId::SetDictBrowseCardSub), ui::text::captionWrap(),
-                   D2D1::RectF(m.ix, rDictDownloadCard_.top + kCardPadY + 22.0f, m.ix + m.innerW, rDictDownloadCard_.top + kCardPadY + 48.0f),
-                   p.br.muted.Get());
+        p.drawSectionLabel(rDictSec2_, trW(uiLang_, StrId::SetSecDictDownload));
+        p.drawVCentered(trW(uiLang_, StrId::SetDictBrowseCardSub), ui::text::caption(), rDictDesc2_, p.br.muted.Get());
 
         if (dictDlSnap_.active) {
-            float cy = rDictDownloadCard_.top + kCardPadY + 54.0f;
             float pct = (dictDlSnap_.totalBytes > 0)
                 ? static_cast<float>(static_cast<double>(dictDlSnap_.downloadedBytes) / static_cast<double>(dictDlSnap_.totalBytes))
                 : 0.1f;
             std::wstring st = utf8ToWide(dictDlSnap_.displayName) + L" \x00B7 " +
                               std::to_wstring(static_cast<int>(std::round(pct * 100.0f))) + L"%";
-            p.drawText(st, ui::text::caption(), D2D1::RectF(m.ix, cy, m.ix + m.innerW - 100.0f, cy + 16.0f), p.br.accentTxt.Get());
-            p.drawProgressBar({ m.ix, cy + 20.0f, m.ix + m.innerW - 100.0f, cy + 28.0f }, pct);
+            ui::TwoLineSlot dlLines = ui::layoutTwoLines(rDictDlArea_, 16.0f, 7.0f, 5.0f);
+            p.drawVCentered(st, ui::text::caption(), dlLines.line1, p.br.accentTxt.Get());
+            p.drawProgressBar(dlLines.line2, pct);
             for (const auto& t : targets_) {
                 if (t.kind == ACT_DICT_CANCEL_DL) {
                     p.drawSecondaryBtn(t.rect, trW(uiLang_, StrId::Cancel), isTargetHovered(ACT_DICT_CANCEL_DL), true, true);

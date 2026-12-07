@@ -29,6 +29,7 @@ void NativeModalDialogBase::close() {
         ownerDisabled_ = false;
     }
     surface_.releaseTargetOnly();
+    appIcons_.reset();
     if (editFont_) { DeleteObject(editFont_); editFont_ = nullptr; editFontDpi_ = 0.0f; }
     if (editBgBrush_) { DeleteObject(editBgBrush_); editBgBrush_ = nullptr; }
     if (editDisabledBgBrush_) { DeleteObject(editDisabledBgBrush_); editDisabledBgBrush_ = nullptr; }
@@ -74,6 +75,7 @@ bool NativeModalDialogBase::createModalWindow(HINSTANCE hInst,
     wc.hInstance = hInst_;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.lpszClassName = className;
+    applyAppIconToWndClass(wc, hInst_);
     RegisterClassExW(&wc);
 
     UINT dpi = (owner && IsWindow(owner)) ? GetDpiForWindow(owner) : GetDpiForSystem();
@@ -125,6 +127,8 @@ bool NativeModalDialogBase::createModalWindow(HINSTANCE hInst,
         return false;
     }
 
+    appIcons_.load(hInst_);
+    appIcons_.applyTo(hwnd_);
     updateThemeVisuals();
     onComputeLayout();
     onPositionEdits();
@@ -215,6 +219,24 @@ std::vector<ui::SegmentItem> NativeModalDialogBase::collectSegments(int actionKi
     return items;
 }
 
+float NativeModalDialogBase::measureTextW(const std::wstring& s, ui::TextStyle style, float maxW) const {
+    IDWriteFactory* dw = surface_.dwrite();
+    IDWriteTextFormat* tf = surface_.formats().get(style);
+    if (!dw || !tf || s.empty()) return 0.0f;
+    Microsoft::WRL::ComPtr<IDWriteTextLayout> tl;
+    if (SUCCEEDED(dw->CreateTextLayout(s.c_str(), static_cast<UINT32>(s.size()), tf,
+                                       std::max(1.0f, maxW), 40.0f, &tl)) && tl) {
+        DWRITE_TEXT_METRICS tm{};
+        tl->GetMetrics(&tm);
+        return std::ceil(tm.width);
+    }
+    return 0.0f;
+}
+
+float NativeModalDialogBase::measureBtnW(const std::wstring& s, float minW, float padX) const {
+    return std::max(minW, std::ceil(measureTextW(s, ui::text::controlLabel(), 360.0f) + padX * 2.0f));
+}
+
 void NativeModalDialogBase::paintToDC(HDC dc) {
     if (!hwnd_ || !dc) return;
     RECT rc{};
@@ -271,7 +293,9 @@ LRESULT NativeModalDialogBase::handleMessage(UINT msg, WPARAM wParam, LPARAM lPa
     switch (msg) {
         case WM_CREATE:
             onCreateControls();
-            updateThemeVisuals();
+            appIcons_.load(hInst_);
+    appIcons_.applyTo(hwnd_);
+    updateThemeVisuals();
             onComputeLayout();
             onPositionEdits();
             return 0;
@@ -401,6 +425,7 @@ LRESULT NativeModalDialogBase::handleMessage(UINT msg, WPARAM wParam, LPARAM lPa
             onDestroyControls();
             hwnd_ = nullptr;
             surface_.releaseTargetOnly();
+            appIcons_.reset();
             if (editFont_) { DeleteObject(editFont_); editFont_ = nullptr; editFontDpi_ = 0.0f; }
             if (editBgBrush_) { DeleteObject(editBgBrush_); editBgBrush_ = nullptr; }
             if (editDisabledBgBrush_) { DeleteObject(editDisabledBgBrush_); editDisabledBgBrush_ = nullptr; }

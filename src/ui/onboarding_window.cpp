@@ -23,10 +23,10 @@ constexpr wchar_t kOnbClassName[] = L"HoverDict_OnboardingWnd";
 constexpr UINT WM_APP_ONB_DICT_PROGRESS = WM_APP + 141;
 constexpr UINT WM_APP_ONB_MODEL_PROGRESS = WM_APP + 142;
 
-constexpr float kTitleBarH = 42.0f;
-constexpr float kStepperH = 54.0f;
-constexpr float kFooterH = 62.0f;
-constexpr float kPadX = 28.0f;
+constexpr float kTitleBarH = ui::kTitleBarH;
+constexpr float kStepperH = 52.0f;
+constexpr float kFooterH = ui::kFooterH;
+constexpr float kPadX = ui::kSpace3XL;
 
 std::string toStoredDictPath(const std::string& absPathUtf8) {
     std::error_code ec;
@@ -101,6 +101,7 @@ bool OnboardingWindow::show(HINSTANCE hInst,
     wc.hInstance = hInst_;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.lpszClassName = kOnbClassName;
+    applyAppIconToWndClass(wc, hInst_);
     RegisterClassExW(&wc);
 
     POINT pt{};
@@ -136,6 +137,10 @@ bool OnboardingWindow::show(HINSTANCE hInst,
 
     if (!hwnd_) return false;
 
+    appIcons_.load(hInst_);
+    appIcons_.applyTo(hwnd_);
+    ui::applyWindowTheme(hwnd_, dark_);
+
     rebindDictDownloaderObserver();
     if (modelManager_) {
         HWND target = hwnd_;
@@ -158,6 +163,7 @@ void OnboardingWindow::close() {
         DestroyWindow(hwnd_);
     }
     hwnd_ = nullptr;
+    appIcons_.reset();
     surf_.release();
 }
 
@@ -387,51 +393,48 @@ void OnboardingWindow::render(HDC targetDc) {
 
     // ---- 1) CUSTOM TITLE BAR ----
     {
-        float brandX = 18.0f;
-        float brandY = kTitleBarH * 0.5f;
-        rt->FillRoundedRectangle(
-            D2D1::RoundedRect(D2D1::RectF(brandX, brandY - 9.0f, brandX + 18.0f, brandY + 9.0f), 5.0f, 5.0f),
-            br.accent.Get());
-        p.drawCentered(L"H", ui::text::badge(), { brandX, brandY - 9.0f, brandX + 18.0f, brandY + 9.0f }, br.onAccent.Get());
-        p.drawVCentered(trW(uiLang_, StrId::OnbWelcomeTitle), ui::text::cardTitle(),
-                        { brandX + 26.0f, 0.0f, clientW_ - chrome_.captionButtonsTotalWidth() - 12.0f, kTitleBarH },
-                        br.primary.Get());
+        RectF brandBar{ 0.0f, 0.0f, clientW_ - chrome_.captionButtonsTotalWidth() - 10.0f, kTitleBarH };
+        p.drawHeaderBrand(brandBar, trW(uiLang_, StrId::OnbWelcomeTitle), L"",
+                          dpiScale_, chrome_.isActive(), kPadX);
         chrome_.renderCaptionButtons(hwnd_, rt, pal, dark_, dpiScale_);
         rt->DrawLine(D2D1::Point2F(0.0f, kTitleBarH), D2D1::Point2F(clientW_, kTitleBarH), br.div.Get(), 1.0f);
     }
 
-    // ---- 2) STEPPER BAR (4 STEPS) ----
+    // ---- 2) STEPPER BAR (4 EQUAL SYMMETRIC STEPS) ----
     const float stepperTop = kTitleBarH;
     {
         rt->FillRectangle(D2D1::RectF(0.0f, stepperTop, clientW_, stepperTop + kStepperH), br.sidebar.Get());
         const StrId stepNames[4] = {
             StrId::OnbStep1Name, StrId::OnbStep2Name, StrId::OnbStep3Name, StrId::OnbStep4Name
         };
-        const float usableW = clientW_ - kPadX * 2.0f;
-        const float colW = usableW / 4.0f;
+        RectF stepStrip{ kPadX, stepperTop + 8.0f, clientW_ - kPadX, stepperTop + kStepperH - 8.0f };
+        auto cells = ui::splitColumns(stepStrip, 4, 8.0f);
         for (int i = 0; i < 4; ++i) {
-            RectF cell{ kPadX + colW * i, stepperTop + 9.0f, kPadX + colW * (i + 1) - 8.0f, stepperTop + kStepperH - 9.0f };
+            const RectF& cell = cells[static_cast<size_t>(i)];
             bool active = (i == step_);
             bool done = (i < step_);
             bool hov = isHov(HitKind::StepPill, i);
             hits_.push_back({ cell, HitKind::StepPill, i, "", true });
 
             if (active || hov) {
-                rt->FillRoundedRectangle(
-                    D2D1::RoundedRect(D2D1::RectF(cell.left, cell.top, cell.right, cell.bottom), 8.0f, 8.0f),
-                    active ? br.accentSoft.Get() : br.ctrlHover.Get());
+                D2D1_ROUNDED_RECT crr = D2D1::RoundedRect(
+                    D2D1::RectF(cell.left, cell.top, cell.right, cell.bottom),
+                    ui::kRadiusControl, ui::kRadiusControl);
+                rt->FillRoundedRectangle(crr, active ? br.accentSoft.Get() : br.ctrlHover.Get());
                 if (active) {
-                    rt->DrawRoundedRectangle(
-                        D2D1::RoundedRect(D2D1::RectF(cell.left, cell.top, cell.right, cell.bottom), 8.0f, 8.0f),
-                        br.accentBd.Get(), 1.0f);
+                    rt->DrawRoundedRectangle(crr, br.accentBd.Get(), 1.0f);
                 }
             }
 
             float cy = (cell.top + cell.bottom) * 0.5f;
             float cx = cell.left + 16.0f;
-            ID2D1Brush* dotBg = active ? br.accent.Get() : (done ? br.success.Get() : br.ctrl.Get());
+            ID2D1Brush* dotBg = active ? br.accent.Get() : (done ? br.success.Get() : br.surface.Get());
             ID2D1Brush* dotFg = (active || done) ? br.onAccent.Get() : br.muted.Get();
-            rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 9.5f, 9.5f), dotBg);
+            D2D1_ELLIPSE dotEll = D2D1::Ellipse(D2D1::Point2F(cx, cy), 9.5f, 9.5f);
+            rt->FillEllipse(dotEll, dotBg);
+            if (!active && !done) {
+                rt->DrawEllipse(dotEll, br.border.Get(), 1.0f);
+            }
             std::wstring numStr = done ? L"\x2713" : std::to_wstring(i + 1);
             p.drawCentered(numStr, ui::text::badge(), { cx - 9.5f, cy - 9.5f, cx + 9.5f, cy + 9.5f }, dotFg);
 
@@ -442,7 +445,7 @@ void OnboardingWindow::render(HDC targetDc) {
             }
             p.drawVCentered(stepLbl,
                             ui::text::kNavItem(active),
-                            { cx + 15.0f, cell.top, cell.right - 6.0f, cell.bottom },
+                            { cx + 15.0f, cell.top, cell.right - 8.0f, cell.bottom },
                             active ? br.accentTxt.Get() : (done ? br.primary.Get() : br.muted.Get()));
         }
         rt->DrawLine(D2D1::Point2F(0.0f, stepperTop + kStepperH), D2D1::Point2F(clientW_, stepperTop + kStepperH), br.div.Get(), 1.0f);
@@ -456,146 +459,141 @@ void OnboardingWindow::render(HDC targetDc) {
     rt->PushAxisAlignedClip(D2D1::RectF(0.0f, bodyTop, clientW_, bodyBottom), D2D1_ANTIALIAS_MODE_ALIASED);
     rt->SetTransform(D2D1::Matrix3x2F::Translation(0.0f, bodyTop - scrollY_));
 
-    float y = 20.0f;
+    ui::VStack page(kPadX, 18.0f, contentW, 12.0f);
+
     if (step_ == 0) {
-        // ---- STEP 1: LANGUAGES (NO UI LANGUAGE PICKER HERE!) ----
-        p.drawText(trW(uiLang_, StrId::OnbStep1Title), ui::text::title(),
-                   D2D1::RectF(kPadX, y, kPadX + contentW, y + 32.0f), br.primary.Get());
-        y += 28.0f;
-        p.drawText(trW(uiLang_, StrId::OnbStep1Sub), ui::text::captionWrap(),
-                   D2D1::RectF(kPadX, y, kPadX + contentW, y + 38.0f), br.sec.Get());
-        y += 40.0f;
+        // ---- STEP 1: LANGUAGES (fits comfortably with ZERO scrollbar!) ----
+        p.drawVCentered(trW(uiLang_, StrId::OnbStep1Title), ui::text::title(), page.take(22.0f), br.primary.Get());
+        std::wstring sub1 = trW(uiLang_, StrId::OnbStep1Sub);
+        float sub1H = std::max(18.0f, p.measureTextH(sub1, ui::text::captionWrap(), contentW));
+        p.drawText(sub1, ui::text::captionWrap(), page.take(sub1H, 4.0f), br.sec.Get());
 
-        // Card 1: Source languages multi-select chips
-        const auto& sources = sourceLanguagePresets();
-        const int cols = 4;
-        const float chipGapX = 10.0f;
-        const float chipGapY = 10.0f;
-        const float innerPad = 16.0f;
-        const float chipW = (contentW - innerPad * 2.0f - chipGapX * (cols - 1)) / cols;
-        const float chipH = 34.0f;
-        const int rows = static_cast<int>((sources.size() + cols - 1) / cols);
-        const float card1H = 44.0f + rows * chipH + (rows - 1) * chipGapY + 46.0f;
+        // Card 1: Source languages multi-select grid
+        {
+            ui::CardBuilder card(page, 18.0f, 14.0f, 10.0f, 14.0f);
+            auto& body = card.body();
+            RectF hdrR = body.take(18.0f);
 
-        RectF card1{ kPadX, y, kPadX + contentW, y + card1H };
-        p.drawCard(card1);
-        p.drawText(trW(uiLang_, StrId::OnbStep1SourceLbl), ui::text::body(true),
-                   D2D1::RectF(card1.left + innerPad, card1.top + 14.0f, card1.right - innerPad, card1.top + 36.0f),
-                   br.primary.Get());
+            const auto& sources = sourceLanguagePresets();
+            const int cols = 4;
+            const float chipGap = 8.0f;
+            const float chipH = 32.0f;
+            float gridH = ui::Grid(body.x(), body.nextY(10.0f), body.width(), cols, chipH, chipGap, chipGap)
+                .totalHeight(static_cast<int>(sources.size()));
+            RectF gridR = body.take(gridH, 10.0f);
 
-        float cy = card1.top + 42.0f;
-        for (int i = 0; i < static_cast<int>(sources.size()); ++i) {
-            int r = i / cols;
-            int c = i % cols;
-            float cx = card1.left + innerPad + c * (chipW + chipGapX);
-            float ry = cy + r * (chipH + chipGapY);
-            RectF cr{ cx, ry, cx + chipW, ry + chipH };
-            bool sel = isSourceLangSelected(sources[i].code);
-            bool hov = isHov(HitKind::SourceLangChip, i, sources[i].code);
-            hits_.push_back({ cr, HitKind::SourceLangChip, i, sources[i].code, false });
+            std::wstring hint = trW(uiLang_, StrId::OnbStep1SourceHint);
+            float hintH = std::max(16.0f, p.measureTextH(hint, ui::text::captionWrap(), body.width()));
+            RectF hintR = body.take(hintH, 10.0f);
 
-            D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(cr.left, cr.top, cr.right, cr.bottom), 8.0f, 8.0f);
-            rt->FillRoundedRectangle(rr, sel ? br.accentSoft.Get() : (hov ? br.ctrlHover.Get() : br.ctrl.Get()));
-            rt->DrawRoundedRectangle(rr, sel ? br.accentBd.Get() : br.border.Get(), sel ? 1.2f : 1.0f);
+            RectF cardR = card.finish();
+            p.drawCard(cardR);
+            p.drawVCentered(trW(uiLang_, StrId::OnbStep1SourceLbl), ui::text::body(true), hdrR, br.primary.Get());
 
-            std::wstring lbl = sel ? (std::wstring(L"\x2713 ") + sources[i].nativeLabel) : sources[i].nativeLabel;
-            p.drawCentered(lbl, ui::text::kListItem(sel), cr,
-                           sel ? br.accentTxt.Get() : br.primary.Get());
+            ui::Grid grid(gridR.left, gridR.top, gridR.width(), cols, chipH, chipGap, chipGap);
+            for (int i = 0; i < static_cast<int>(sources.size()); ++i) {
+                RectF cr = grid.cell(i);
+                bool sel = isSourceLangSelected(sources[i].code);
+                bool hov = isHov(HitKind::SourceLangChip, i, sources[i].code);
+                hits_.push_back({ cr, HitKind::SourceLangChip, i, sources[i].code, false });
+
+                D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(
+                    D2D1::RectF(cr.left, cr.top, cr.right, cr.bottom), ui::kRadiusControl, ui::kRadiusControl);
+                rt->FillRoundedRectangle(rr, sel ? br.accentSoft.Get() : (hov ? br.ctrlHover.Get() : br.ctrl.Get()));
+                rt->DrawRoundedRectangle(rr, sel ? br.accentBd.Get() : br.border.Get(), sel ? 1.15f : 0.9f);
+
+                std::wstring lbl = sel ? (std::wstring(L"\x2713 ") + sources[i].nativeLabel) : sources[i].nativeLabel;
+                p.drawCentered(lbl, ui::text::caption(sel), cr, sel ? br.accentTxt.Get() : br.primary.Get());
+            }
+            p.drawText(hint, ui::text::captionWrap(), hintR, br.muted.Get());
         }
-
-        float hintY = cy + rows * chipH + (rows - 1) * chipGapY + 10.0f;
-        p.drawText(trW(uiLang_, StrId::OnbStep1SourceHint), ui::text::captionWrap(),
-                   D2D1::RectF(card1.left + innerPad, hintY, card1.right - innerPad, card1.bottom - 6.0f),
-                   br.muted.Get());
-        y += card1H + 14.0f;
 
         // Card 2: Translate To single-select picker
-        RectF card2{ kPadX, y, kPadX + contentW, y + 106.0f };
-        p.drawCard(card2);
-        std::wstring curTargetLabel = utf8ToWide(workingCfg_.targetLanguage);
-        for (const auto& tp : targetLanguagePresets()) {
-            if (toLowerAscii(tp.value) == toLowerAscii(workingCfg_.targetLanguage)) {
-                curTargetLabel = tp.label;
-                break;
+        {
+            ui::CardBuilder card(page, 18.0f, 14.0f, 8.0f, 12.0f);
+            auto& body = card.body();
+            ui::LabeledField fTarget = ui::makeLabeledField(body.take(ui::labeledFieldHeight(ui::kInputH)), ui::kInputH);
+            RectF hintR = body.take(16.0f, 8.0f);
+            RectF cardR = card.finish();
+
+            p.drawCard(cardR);
+            std::wstring curTargetLabel = utf8ToWide(workingCfg_.targetLanguage);
+            for (const auto& tp : targetLanguagePresets()) {
+                if (toLowerAscii(tp.value) == toLowerAscii(workingCfg_.targetLanguage)) {
+                    curTargetLabel = tp.label;
+                    break;
+                }
             }
-        }
-        RectF pickerR{ card2.left + innerPad, card2.top + 34.0f, card2.right - innerPad, card2.top + 72.0f };
-        std::wstring targetLbl = trW(uiLang_, StrId::OnbStep1TargetLbl);
-        p.drawPickerBox(pickerR, targetLbl.c_str(), curTargetLabel, L"", targetDropOpen_,
-                        isHov(HitKind::TargetLangPicker));
-        hits_.push_back({ pickerR, HitKind::TargetLangPicker, -1, "", false });
+            std::wstring targetLbl = trW(uiLang_, StrId::OnbStep1TargetLbl);
+            p.drawLabeledPicker(fTarget, targetLbl.c_str(), curTargetLabel, L"", targetDropOpen_,
+                                isHov(HitKind::TargetLangPicker));
+            hits_.push_back({ fTarget.control, HitKind::TargetLangPicker, -1, "", false });
 
-        // Compute dropdown anchor in viewport coordinates
-        float dropW = pickerR.width();
-        float dropH = 220.0f;
-        float anchorBotWin = bodyTop + pickerR.bottom - scrollY_;
-        float anchorTopWin = bodyTop + pickerR.top - scrollY_;
-        float dropTop = anchorBotWin + 4.0f;
-        if (dropTop + dropH > bodyBottom - 4.0f && anchorTopWin - 4.0f - dropH > bodyTop) {
-            dropTop = anchorTopWin - 4.0f - dropH;
+            float dropW = fTarget.control.width();
+            float dropH = 220.0f;
+            float anchorBotWin = bodyTop + fTarget.control.bottom - scrollY_;
+            float anchorTopWin = bodyTop + fTarget.control.top - scrollY_;
+            float dropTop = anchorBotWin + 4.0f;
+            if (dropTop + dropH > bodyBottom - 4.0f && anchorTopWin - 4.0f - dropH > bodyTop) {
+                dropTop = anchorTopWin - 4.0f - dropH;
+            }
+            targetDropRect_ = { fTarget.control.left, dropTop, fTarget.control.left + dropW, dropTop + dropH };
+            p.drawVCentered(trW(uiLang_, StrId::OnbStep1TargetHint), ui::text::caption(), hintR, br.muted.Get());
         }
-        targetDropRect_ = { pickerR.left, dropTop, pickerR.left + dropW, dropTop + dropH };
-
-        p.drawText(trW(uiLang_, StrId::OnbStep1TargetHint), ui::text::caption(),
-                   D2D1::RectF(card2.left + innerPad, card2.top + 80.0f, card2.right - innerPad, card2.bottom - 8.0f),
-                   br.muted.Get());
-        y += 120.0f;
 
     } else if (step_ == 1) {
         // ---- STEP 2: OFFLINE DICTIONARY ----
-        p.drawText(trW(uiLang_, StrId::OnbStep2Title), ui::text::title(),
-                   D2D1::RectF(kPadX, y, kPadX + contentW, y + 32.0f), br.primary.Get());
-        y += 28.0f;
-        p.drawText(trW(uiLang_, StrId::OnbStep2Sub), ui::text::captionWrap(),
-                   D2D1::RectF(kPadX, y, kPadX + contentW, y + 38.0f), br.sec.Get());
-        y += 42.0f;
+        p.drawVCentered(trW(uiLang_, StrId::OnbStep2Title), ui::text::title(), page.take(22.0f), br.primary.Get());
+        std::wstring sub2 = trW(uiLang_, StrId::OnbStep2Sub);
+        float sub2H = std::max(18.0f, p.measureTextH(sub2, ui::text::captionWrap(), contentW));
+        p.drawText(sub2, ui::text::captionWrap(), page.take(sub2H, 4.0f), br.sec.Get());
 
-        // Active download progress banner (if downloading)
+        // Active download progress banner
         if (dictDlSnap_.active || (!dictDlSnap_.stageText.empty() && dictDlSnap_.finished)) {
-            RectF banner{ kPadX, y, kPadX + contentW, y + (dictDlSnap_.active ? 68.0f : 42.0f) };
+            RectF banner = page.take(dictDlSnap_.active ? 64.0f : 42.0f, 14.0f);
             p.drawCard(banner, dictDlSnap_.active);
+            RectF inner = ui::insetRect(banner, 14.0f, 10.0f);
             std::wstring st = utf8ToWide(dictDlSnap_.stageText);
             if (dictDlSnap_.active && dictDlSnap_.totalBytes > 0) {
                 int pct = static_cast<int>(std::min<uint64_t>(100, (dictDlSnap_.downloadedBytes * 100ULL) / dictDlSnap_.totalBytes));
-                st += L"  " + std::to_wstring(pct) + L"%  (" + ui::formatSpeed(dictDlSnap_.bytesPerSec) + L")";
+                st += L" " + std::to_wstring(pct) + L"% (" + ui::formatSpeed(dictDlSnap_.bytesPerSec) + L")";
             }
-            p.drawVCentered(st, ui::text::body(true),
-                            { banner.left + 14.0f, banner.top + 8.0f, banner.right - 96.0f, banner.top + 32.0f },
-                            dictDlSnap_.ok ? br.success.Get() : (dictDlSnap_.active ? br.accentTxt.Get() : br.danger.Get()));
+            ID2D1Brush* stBr = dictDlSnap_.ok ? br.success.Get() : (dictDlSnap_.active ? br.accentTxt.Get() : br.danger.Get());
             if (dictDlSnap_.active) {
+                ui::HStack topRow({ inner.left, inner.top, inner.right, inner.top + 26.0f }, 12.0f);
+                RectF cancelR = topRow.takeRight(p.measureButtonW(trW(uiLang_, StrId::Cancel), 74.0f, 12.0f), 26.0f);
+                p.drawVCentered(st, ui::text::body(true), topRow.takeRemaining(), stBr);
+                p.drawSecondaryBtn(cancelR, trW(uiLang_, StrId::Cancel), isHov(HitKind::DictCancelBtn), true, true);
+                hits_.push_back({ cancelR, HitKind::DictCancelBtn, -1, "", false });
                 float frac = (dictDlSnap_.totalBytes > 0)
                     ? static_cast<float>(dictDlSnap_.downloadedBytes) / static_cast<float>(dictDlSnap_.totalBytes)
                     : 0.15f;
-                p.drawProgressBar({ banner.left + 14.0f, banner.top + 42.0f, banner.right - 14.0f, banner.top + 52.0f }, frac);
-                RectF cancelR{ banner.right - 84.0f, banner.top + 10.0f, banner.right - 14.0f, banner.top + 34.0f };
-                p.drawSecondaryBtn(cancelR, trW(uiLang_, StrId::Cancel), isHov(HitKind::DictCancelBtn), true, true);
-                hits_.push_back({ cancelR, HitKind::DictCancelBtn, -1, "", false });
+                p.drawProgressBar({ inner.left, inner.bottom - 8.0f, inner.right, inner.bottom }, frac);
+            } else {
+                p.drawVCentered(st, ui::text::body(true), inner, stBr);
             }
-            y += banner.height() + 12.0f;
         }
 
-        // Primary action row: Browse All Dictionaries (Source -> Target popup) + Import Local
+        // Action row: content-measured primary + secondary button cleanly side by side
         {
-            float browseW = 290.0f;
-            float importW = 174.0f;
-            RectF browseR{ kPadX, y, kPadX + browseW, y + 32.0f };
-            RectF importR{ kPadX + contentW - importW, y, kPadX + contentW, y + 32.0f };
-            p.drawPrimaryBtn(browseR, trW(uiLang_, StrId::OnbStep2BrowseAllBtn), isHov(HitKind::DictBrowseAllBtn), dictDownloader_ != nullptr);
-            if (dictDownloader_) {
-                hits_.push_back({ browseR, HitKind::DictBrowseAllBtn, -1, "", false });
-            }
-            p.drawSecondaryBtn(importR, trW(uiLang_, StrId::OnbStep2ImportBtn), isHov(HitKind::DictImportBtn), true, false, false);
+            RectF actRowR = page.take(ui::kControlH, 14.0f);
+            ui::HStack actRow(actRowR, 10.0f);
+            std::wstring browseLbl = trW(uiLang_, StrId::OnbStep2BrowseAllBtn);
+            std::wstring importLbl = trW(uiLang_, StrId::OnbStep2ImportBtn);
+            RectF browseR = actRow.takeLeft(p.measureButtonW(browseLbl, 180.0f, 18.0f), ui::kControlH);
+            RectF importR = actRow.takeLeft(p.measureButtonW(importLbl, 140.0f, 16.0f), ui::kControlH);
+            p.drawPrimaryBtn(browseR, browseLbl, isHov(HitKind::DictBrowseAllBtn), dictDownloader_ != nullptr);
+            if (dictDownloader_) hits_.push_back({ browseR, HitKind::DictBrowseAllBtn, -1, "", false });
+            p.drawSecondaryBtn(importR, importLbl, isHov(HitKind::DictImportBtn));
             hits_.push_back({ importR, HitKind::DictImportBtn, -1, "", false });
-            y += 44.0f;
         }
 
-        // Top 3 quick recommended picks for the user's Step 1 language selection
-        p.drawVCentered(trW(uiLang_, StrId::OnbStep2RecommendedTitle), ui::text::section(),
-                        { kPadX, y, kPadX + contentW, y + 22.0f }, br.sec.Get());
-        y += 28.0f;
+        p.drawSectionLabel(page.take(ui::kSectionH, 16.0f), trW(uiLang_, StrId::OnbStep2RecommendedTitle));
 
         auto recIds = recommendedDictIdsForConfig(workingCfg_.sourceLanguages, workingCfg_.targetLanguage);
         size_t maxQuick = std::min<size_t>(3, recIds.size());
+        float dlBtnW = std::max(p.measureButtonW(trW(uiLang_, StrId::Download), 98.0f, 16.0f),
+                                p.measureButtonW(trW(uiLang_, StrId::Downloading), 98.0f, 16.0f));
         for (size_t i = 0; i < maxQuick; ++i) {
             const OfficialDictSpec* spec = findOfficialDictById(recIds[i]);
             if (!spec) continue;
@@ -603,110 +601,111 @@ void OnboardingWindow::render(HDC targetDc) {
             bool busy = dictDlSnap_.active;
             bool thisBusy = busy && dictDlSnap_.dictId == spec->id;
 
-            RectF card{ kPadX, y, kPadX + contentW, y + 74.0f };
-            p.drawCard(card, i == 0 && !installed);
+            RectF card = page.take(72.0f, i == 0 ? 8.0f : 10.0f);
+            p.drawCard(card, false);
 
-            float lx = card.left + 16.0f;
+            RectF inner = ui::insetRect(card, 16.0f, 10.0f);
+            ui::HStack row(inner, 14.0f);
+            RectF rightSlot = row.takeRight(dlBtnW, 30.0f, ui::VAlign::Center);
+            RectF leftArea = row.takeRemaining();
+
+            ui::TwoLineSlot lines = ui::layoutTwoLines(leftArea, 20.0f, 18.0f, 5.0f);
+            float line1Mid = (lines.line1.top + lines.line1.bottom) * 0.5f;
+            float rowMid = (card.top + card.bottom) * 0.5f;
+
             std::wstring nameW = utf8ToWide(spec->displayName);
-            p.drawText(nameW, ui::text::body(true),
-                       D2D1::RectF(lx, card.top + 12.0f, card.right - 132.0f, card.top + 32.0f), br.primary.Get());
-
-            float badgeX = lx + p.measureTextW(nameW, ui::text::body(true), 340.0f) + 10.0f;
             std::wstring meta = localizedDictWordsLabel(uiLang_, spec->approxHeadwords, spec->approxEntriesLabel) +
                                 L" \x00B7 " + utf8ToWide(formatBytesHuman(spec->approxDownloadBytes));
-            if (badgeX + 120.0f < card.right - 120.0f) {
-                p.drawPill(badgeX, card.top + 11.0f, meta, br.ctrl.Get(), br.border.Get(), br.muted.Get());
+            float metaW = p.measureBadgeW(meta);
+            float maxNameW = std::max(80.0f, lines.line1.width() - metaW - 10.0f);
+            float nameWpx = std::min(maxNameW, p.measureTextW(nameW, ui::text::body(true), maxNameW));
+            p.drawVCentered(nameW, ui::text::body(true),
+                            { lines.line1.left, lines.line1.top, lines.line1.left + nameWpx + 2.0f, lines.line1.bottom }, br.primary.Get());
+            if (lines.line1.left + nameWpx + 8.0f + metaW <= lines.line1.right) {
+                p.drawPillCenteredY(lines.line1.left + nameWpx + 8.0f, line1Mid, meta,
+                                    br.ctrl.Get(), br.border.Get(), br.muted.Get());
             }
+            p.drawVCentered(localizedDictSummary(uiLang_, spec->id, spec->approxHeadwords, spec->summary),
+                            ui::text::caption(), lines.line2, br.muted.Get());
 
-            p.drawText(localizedDictSummary(uiLang_, spec->id, spec->approxHeadwords, spec->summary), ui::text::captionWrap(),
-                       D2D1::RectF(lx, card.top + 35.0f, card.right - 132.0f, card.bottom - 6.0f), br.muted.Get());
-
-            RectF btnR{ card.right - 116.0f, card.top + 22.0f, card.right - 14.0f, card.top + 52.0f };
             if (installed) {
-                p.drawPill(btnR.left + 12.0f, card.top + 26.0f,
-                           std::wstring(L"\x2713 ") + trW(uiLang_, StrId::Installed),
-                           br.successSoft.Get(), br.success.Get(), br.success.Get());
+                std::wstring badge = std::wstring(L"\x2713 ") + trW(uiLang_, StrId::Installed);
+                float bw = p.measureBadgeW(badge);
+                p.drawPillCenteredY(rightSlot.right - bw, rowMid, badge,
+                                    br.successSoft.Get(), br.successBd.Get(), br.success.Get());
             } else {
                 std::wstring btnTxt = thisBusy ? trW(uiLang_, StrId::Downloading) : trW(uiLang_, StrId::Download);
                 bool hov = isHov(HitKind::DictDownloadBtn, static_cast<int>(i), spec->id);
-                if (i == 0) {
-                    p.drawPrimaryBtn(btnR, btnTxt, hov, !busy);
-                } else {
-                    p.drawSecondaryBtn(btnR, btnTxt, hov, !busy, false, true);
-                }
-                if (!busy) {
-                    hits_.push_back({ btnR, HitKind::DictDownloadBtn, static_cast<int>(i), spec->id, false });
-                }
+                if (i == 0) p.drawPrimaryBtn(rightSlot, btnTxt, hov, !busy);
+                else p.drawSecondaryBtn(rightSlot, btnTxt, hov, !busy, false, true);
+                if (!busy) hits_.push_back({ rightSlot, HitKind::DictDownloadBtn, static_cast<int>(i), spec->id, false });
             }
-            y += 84.0f;
         }
 
         if (workingCfg_.dictionaries.empty()) {
-            p.drawText(trW(uiLang_, StrId::OnbStep2NoDictTip), ui::text::captionWrap(),
-                       D2D1::RectF(kPadX, y + 4.0f, kPadX + contentW, y + 40.0f), br.muted.Get());
-            y += 42.0f;
+            std::wstring tip = trW(uiLang_, StrId::OnbStep2NoDictTip);
+            float tipH = std::max(18.0f, p.measureTextH(tip, ui::text::captionWrap(), contentW));
+            p.drawText(tip, ui::text::captionWrap(), page.take(tipH, 10.0f), br.muted.Get());
         }
 
     } else if (step_ == 2) {
         // ---- STEP 3: AI MODEL ----
-        p.drawText(trW(uiLang_, StrId::OnbStep3Title), ui::text::title(),
-                   D2D1::RectF(kPadX, y, kPadX + contentW, y + 32.0f), br.primary.Get());
-        y += 28.0f;
-        p.drawText(trW(uiLang_, StrId::OnbStep3Sub), ui::text::captionWrap(),
-                   D2D1::RectF(kPadX, y, kPadX + contentW, y + 40.0f), br.sec.Get());
-        y += 44.0f;
+        p.drawVCentered(trW(uiLang_, StrId::OnbStep3Title), ui::text::title(), page.take(22.0f), br.primary.Get());
+        std::wstring sub3 = trW(uiLang_, StrId::OnbStep3Sub);
+        float sub3H = std::max(18.0f, p.measureTextH(sub3, ui::text::captionWrap(), contentW));
+        p.drawText(sub3, ui::text::captionWrap(), page.take(sub3H, 4.0f), br.sec.Get());
 
-        // Active model download banner
         if (modelDlSnap_.active || (!modelDlSnap_.stageText.empty() && modelDlSnap_.finished)) {
-            RectF banner{ kPadX, y, kPadX + contentW, y + (modelDlSnap_.active ? 68.0f : 42.0f) };
+            RectF banner = page.take(modelDlSnap_.active ? 64.0f : 42.0f, 14.0f);
             p.drawCard(banner, modelDlSnap_.active);
+            RectF inner = ui::insetRect(banner, 14.0f, 10.0f);
             std::wstring st = utf8ToWide(modelDlSnap_.stageText);
             if (modelDlSnap_.active && modelDlSnap_.totalBytes > 0) {
                 int pct = static_cast<int>(std::min<uint64_t>(100, (modelDlSnap_.downloadedBytes * 100ULL) / modelDlSnap_.totalBytes));
-                st += L"  " + std::to_wstring(pct) + L"%  (" + ui::formatSpeed(modelDlSnap_.bytesPerSec) + L")";
+                st += L" " + std::to_wstring(pct) + L"% (" + ui::formatSpeed(modelDlSnap_.bytesPerSec) + L")";
             }
-            p.drawVCentered(st, ui::text::body(true),
-                            { banner.left + 14.0f, banner.top + 8.0f, banner.right - 96.0f, banner.top + 32.0f },
-                            modelDlSnap_.ok ? br.success.Get() : (modelDlSnap_.active ? br.accentTxt.Get() : br.danger.Get()));
+            ID2D1Brush* stBr = modelDlSnap_.ok ? br.success.Get() : (modelDlSnap_.active ? br.accentTxt.Get() : br.danger.Get());
             if (modelDlSnap_.active) {
+                ui::HStack topRow({ inner.left, inner.top, inner.right, inner.top + 26.0f }, 12.0f);
+                RectF cancelR = topRow.takeRight(p.measureButtonW(trW(uiLang_, StrId::Cancel), 74.0f, 12.0f), 26.0f);
+                p.drawVCentered(st, ui::text::body(true), topRow.takeRemaining(), stBr);
+                p.drawSecondaryBtn(cancelR, trW(uiLang_, StrId::Cancel), isHov(HitKind::ModelCancelBtn), true, true);
+                hits_.push_back({ cancelR, HitKind::ModelCancelBtn, -1, "", false });
                 float frac = (modelDlSnap_.totalBytes > 0)
                     ? static_cast<float>(modelDlSnap_.downloadedBytes) / static_cast<float>(modelDlSnap_.totalBytes)
                     : 0.08f;
-                p.drawProgressBar({ banner.left + 14.0f, banner.top + 42.0f, banner.right - 14.0f, banner.top + 52.0f }, frac);
-                RectF cancelR{ banner.right - 84.0f, banner.top + 10.0f, banner.right - 14.0f, banner.top + 34.0f };
-                p.drawSecondaryBtn(cancelR, trW(uiLang_, StrId::Cancel), isHov(HitKind::ModelCancelBtn), true, true);
-                hits_.push_back({ cancelR, HitKind::ModelCancelBtn, -1, "", false });
+                p.drawProgressBar({ inner.left, inner.bottom - 8.0f, inner.right, inner.bottom }, frac);
+            } else {
+                p.drawVCentered(st, ui::text::body(true), inner, stBr);
             }
-            y += banner.height() + 12.0f;
         }
 
-        // Show already-installed local VLM models if any
         if (!installedModels_.empty()) {
-            p.drawText(trW(uiLang_, StrId::OnbStep3InstalledTitle), ui::text::section(),
-                       D2D1::RectF(kPadX, y, kPadX + contentW, y + 22.0f), br.success.Get());
-            y += 24.0f;
+            p.drawSectionLabel(page.take(ui::kSectionH, 14.0f), trW(uiLang_, StrId::OnbStep3InstalledTitle));
+            bool firstInst = true;
             for (const auto& m : installedModels_) {
                 if (!m.hasVision()) continue;
-                RectF card{ kPadX, y, kPadX + contentW, y + 48.0f };
-                p.drawCard(card, true);
-                p.drawVCentered(utf8ToWide(m.displayName + "  (" + formatBytesHuman(m.totalBytes) + ")"),
+                RectF card = page.take(46.0f, firstInst ? 8.0f : 8.0f);
+                firstInst = false;
+                p.drawCard(card, false);
+                RectF inner = ui::insetRect(card, 16.0f, 0.0f);
+                std::wstring badge = std::wstring(L"\x2713 ") + trW(uiLang_, StrId::Installed);
+                float bw = p.measureBadgeW(badge);
+                float midY = (card.top + card.bottom) * 0.5f;
+                p.drawVCentered(utf8ToWide(m.displayName + " (" + formatBytesHuman(m.totalBytes) + ")"),
                                 ui::text::body(true),
-                                { card.left + 16.0f, card.top, card.right - 120.0f, card.bottom }, br.primary.Get());
-                p.drawPill(card.right - 106.0f, card.top + 14.0f,
-                           std::wstring(L"\x2713 ") + trW(uiLang_, StrId::Installed),
-                           br.successSoft.Get(), br.success.Get(), br.success.Get());
-                y += 56.0f;
+                                { inner.left, inner.top, inner.right - bw - 10.0f, inner.bottom }, br.primary.Get());
+                p.drawPillCenteredY(inner.right - bw, midY, badge,
+                                    br.successSoft.Get(), br.successBd.Get(), br.success.Get());
             }
-            y += 4.0f;
         }
 
-        // Recommended built-in Vision LLMs
-        p.drawText(trW(uiLang_, StrId::OnbStep3RecommendedTitle), ui::text::section(),
-                   D2D1::RectF(kPadX, y, kPadX + contentW, y + 22.0f), br.sec.Get());
-        y += 26.0f;
+        p.drawSectionLabel(page.take(ui::kSectionH, 14.0f), trW(uiLang_, StrId::OnbStep3RecommendedTitle));
 
         int shown = 0;
         const auto& catalog = getOfficialModelCatalog();
+        float dlBtnW = std::max(p.measureButtonW(trW(uiLang_, StrId::Download), 98.0f, 16.0f),
+                                p.measureButtonW(trW(uiLang_, StrId::Downloading), 98.0f, 16.0f));
         for (size_t i = 0; i < catalog.size() && shown < 3; ++i) {
             const auto& spec = catalog[i];
             if (spec.role != ModelRole::VisionAndTranslate) continue;
@@ -714,69 +713,62 @@ void OnboardingWindow::render(HDC targetDc) {
             bool busy = modelDlSnap_.active;
             bool thisBusy = busy && modelDlSnap_.modelId == spec.id;
 
-            RectF card{ kPadX, y, kPadX + contentW, y + 78.0f };
-            p.drawCard(card, shown == 0 && !installed);
+            RectF card = page.take(74.0f, shown == 0 ? 8.0f : 10.0f);
+            p.drawCard(card, false);
 
-            float lx = card.left + 16.0f;
+            RectF inner = ui::insetRect(card, 16.0f, 10.0f);
+            ui::HStack row(inner, 14.0f);
+            RectF rightSlot = row.takeRight(dlBtnW, 30.0f, ui::VAlign::Center);
+            RectF leftArea = row.takeRemaining();
+
+            ui::TwoLineSlot lines = ui::layoutTwoLines(leftArea, 20.0f, 18.0f, 5.0f);
+            float line1Mid = (lines.line1.top + lines.line1.bottom) * 0.5f;
+            float rowMid = (card.top + card.bottom) * 0.5f;
+
             std::wstring nameW = utf8ToWide(spec.displayName);
-            p.drawText(nameW, ui::text::body(true),
-                       D2D1::RectF(lx, card.top + 12.0f, card.right - 132.0f, card.top + 32.0f), br.primary.Get());
-
-            float bx = lx + p.measureTextW(nameW, ui::text::body(true), 280.0f) + 10.0f;
-            std::wstring meta = utf8ToWide(formatBytesHuman(spec.approxStorageBytes) + " · " + spec.hardwareHint);
-            if (bx + 120.0f < card.right - 124.0f) {
-                p.drawPill(bx, card.top + 11.0f, meta, br.ctrl.Get(), br.border.Get(), br.muted.Get());
+            std::wstring meta = utf8ToWide(formatBytesHuman(spec.approxStorageBytes) + " \xC2\xB7 " + spec.hardwareHint);
+            float metaW = p.measureBadgeW(meta);
+            float maxNameW = std::max(80.0f, lines.line1.width() - metaW - 10.0f);
+            float nameWpx = std::min(maxNameW, p.measureTextW(nameW, ui::text::body(true), maxNameW));
+            p.drawVCentered(nameW, ui::text::body(true),
+                            { lines.line1.left, lines.line1.top, lines.line1.left + nameWpx + 2.0f, lines.line1.bottom }, br.primary.Get());
+            if (lines.line1.left + nameWpx + 8.0f + metaW <= lines.line1.right) {
+                p.drawPillCenteredY(lines.line1.left + nameWpx + 8.0f, line1Mid, meta,
+                                    br.ctrl.Get(), br.border.Get(), br.muted.Get());
             }
+            p.drawVCentered(localizedModelSummary(uiLang_, spec.id, spec.summary),
+                            ui::text::caption(), lines.line2, br.muted.Get());
 
-            p.drawText(localizedModelSummary(uiLang_, spec.id, spec.summary), ui::text::captionWrap(),
-                       D2D1::RectF(lx, card.top + 35.0f, card.right - 132.0f, card.bottom - 6.0f), br.muted.Get());
-
-            RectF btnR{ card.right - 116.0f, card.top + 23.0f, card.right - 14.0f, card.top + 53.0f };
             if (installed) {
-                p.drawPill(btnR.left + 12.0f, card.top + 28.0f,
-                           std::wstring(L"\x2713 ") + trW(uiLang_, StrId::Installed),
-                           br.successSoft.Get(), br.success.Get(), br.success.Get());
+                std::wstring badge = std::wstring(L"\x2713 ") + trW(uiLang_, StrId::Installed);
+                float bw = p.measureBadgeW(badge);
+                p.drawPillCenteredY(rightSlot.right - bw, rowMid, badge,
+                                    br.successSoft.Get(), br.successBd.Get(), br.success.Get());
             } else {
                 std::wstring btnTxt = thisBusy ? trW(uiLang_, StrId::Downloading) : trW(uiLang_, StrId::Download);
                 bool hov = isHov(HitKind::ModelDownloadBtn, static_cast<int>(i), spec.id);
-                if (shown == 0) {
-                    p.drawPrimaryBtn(btnR, btnTxt, hov, !busy);
-                } else {
-                    p.drawSecondaryBtn(btnR, btnTxt, hov, !busy, false, true);
-                }
-                if (!busy) {
-                    hits_.push_back({ btnR, HitKind::ModelDownloadBtn, static_cast<int>(i), spec.id, false });
-                }
+                if (shown == 0) p.drawPrimaryBtn(rightSlot, btnTxt, hov, !busy);
+                else p.drawSecondaryBtn(rightSlot, btnTxt, hov, !busy, false, true);
+                if (!busy) hits_.push_back({ rightSlot, HitKind::ModelDownloadBtn, static_cast<int>(i), spec.id, false });
             }
-            y += 88.0f;
             ++shown;
         }
 
-        // Alternative AI setup options (Cloud API / Ollama or Offline Only)
-        y += 4.0f;
-        p.drawText(trW(uiLang_, StrId::OnbStep3AltTitle), ui::text::caption(),
-                   D2D1::RectF(kPadX, y, kPadX + contentW, y + 20.0f), br.muted.Get());
-        y += 22.0f;
-        float altW = (contentW - 12.0f) * 0.5f;
-        RectF altCloud{ kPadX, y, kPadX + altW, y + 34.0f };
-        RectF altOffline{ kPadX + altW + 12.0f, y, kPadX + contentW, y + 34.0f };
-        p.drawSecondaryBtn(altCloud, trW(uiLang_, StrId::OnbStep3UseCloudOrOllama),
+        // Alternative AI setup options
+        p.drawVCentered(trW(uiLang_, StrId::OnbStep3AltTitle), ui::text::caption(), page.take(18.0f, 14.0f), br.muted.Get());
+        auto altCols = ui::splitColumns(page.take(ui::kButtonLgH, 6.0f), 2, 12.0f);
+        p.drawSecondaryBtn(altCols[0], trW(uiLang_, StrId::OnbStep3UseCloudOrOllama),
                            isHov(HitKind::ModelAltCloudBtn), true, false, openSettingsAfter_);
-        p.drawSecondaryBtn(altOffline, trW(uiLang_, StrId::OnbStep3UseOfflineOnly),
+        p.drawSecondaryBtn(altCols[1], trW(uiLang_, StrId::OnbStep3UseOfflineOnly),
                            isHov(HitKind::ModelAltOfflineBtn), true, false,
                            workingCfg_.ai.effectiveProvider() == AiProvider::Off);
-        hits_.push_back({ altCloud, HitKind::ModelAltCloudBtn, -1, "", false });
-        hits_.push_back({ altOffline, HitKind::ModelAltOfflineBtn, -1, "", false });
-        y += 48.0f;
+        hits_.push_back({ altCols[0], HitKind::ModelAltCloudBtn, -1, "", false });
+        hits_.push_back({ altCols[1], HitKind::ModelAltOfflineBtn, -1, "", false });
 
     } else {
         // ---- STEP 4: QUICK TUTORIAL & READY ----
-        p.drawText(trW(uiLang_, StrId::OnbStep4Title), ui::text::title(),
-                   D2D1::RectF(kPadX, y, kPadX + contentW, y + 32.0f), br.primary.Get());
-        y += 28.0f;
-        p.drawText(trW(uiLang_, StrId::OnbStep4Sub), ui::text::subtitle(),
-                   D2D1::RectF(kPadX, y, kPadX + contentW, y + 28.0f), br.sec.Get());
-        y += 36.0f;
+        p.drawVCentered(trW(uiLang_, StrId::OnbStep4Title), ui::text::title(), page.take(22.0f), br.primary.Get());
+        p.drawVCentered(trW(uiLang_, StrId::OnbStep4Sub), ui::text::subtitle(), page.take(18.0f, 4.0f), br.sec.Get());
 
         struct TipCard { std::wstring title; std::wstring body; };
         std::vector<TipCard> tips = {
@@ -797,55 +789,44 @@ void OnboardingWindow::render(HDC targetDc) {
         };
 
         for (size_t i = 0; i < tips.size(); ++i) {
-            RectF card{ kPadX, y, kPadX + contentW, y + 76.0f };
-            p.drawCard(card, i == 0);
-            float cx = card.left + 26.0f;
-            float cy = (card.top + card.bottom) * 0.5f;
+            RectF card = page.take(70.0f, i == 0 ? 14.0f : 10.0f);
+            p.drawCard(card, false);
+
+            RectF inner = ui::insetRect(card, 16.0f, 10.0f);
+            ui::HStack row(inner, 14.0f);
+            RectF badgeSlot = row.takeLeft(26.0f);
+            float cx = (badgeSlot.left + badgeSlot.right) * 0.5f;
+            float cy = (badgeSlot.top + badgeSlot.bottom) * 0.5f;
             rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 13.0f, 13.0f), br.accentSoft.Get());
             rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 13.0f, 13.0f), br.accentBd.Get(), 1.0f);
             p.drawCentered(std::to_wstring(i + 1), ui::text::body(true),
                            { cx - 13.0f, cy - 13.0f, cx + 13.0f, cy + 13.0f }, br.accentTxt.Get());
 
-            p.drawText(tips[i].title, ui::text::body(true),
-                       D2D1::RectF(card.left + 52.0f, card.top + 12.0f, card.right - 16.0f, card.top + 32.0f),
-                       br.primary.Get());
-            p.drawText(tips[i].body, ui::text::captionWrap(),
-                       D2D1::RectF(card.left + 52.0f, card.top + 34.0f, card.right - 16.0f, card.bottom - 6.0f),
-                       br.sec.Get());
-            y += 86.0f;
+            RectF txtCol = row.takeRemaining();
+            ui::TwoLineSlot lines = ui::layoutTwoLines(txtCol, 19.0f, 18.0f, 4.0f);
+            p.drawVCentered(tips[i].title, ui::text::body(true), lines.line1, br.primary.Get());
+            p.drawVCentered(tips[i].body, ui::text::caption(), lines.line2, br.sec.Get());
         }
 
         // Compact configuration summary strip
-        RectF sumCard{ kPadX, y + 4.0f, kPadX + contentW, y + 54.0f };
+        RectF sumCard = page.take(46.0f, 12.0f);
         p.drawCard(sumCard);
         std::wstring summary =
             formatSourceLanguagesSummary(workingCfg_.sourceLanguages) + L"  \x2192  " +
-            utf8ToWide(workingCfg_.targetLanguage) + L"   \x00B7   " +
+            utf8ToWide(workingCfg_.targetLanguage) + L"  \x00B7  " +
             std::to_wstring(workingCfg_.dictionaries.size()) + L" " + trW(uiLang_, StrId::SetTabDictionaries) +
-            L"   \x00B7   " + std::to_wstring(installedModels_.size()) + L" " + trW(uiLang_, StrId::SetModelPlural);
-        p.drawVCentered(summary, ui::text::caption(),
-                        { sumCard.left + 16.0f, sumCard.top, sumCard.right - 16.0f, sumCard.bottom },
-                        br.muted.Get());
-        y += 66.0f;
+            L"  \x00B7  " + std::to_wstring(installedModels_.size()) + L" " +
+            trW(uiLang_, installedModels_.size() == 1 ? StrId::SetModelSingular : StrId::SetModelPlural);
+        p.drawVCentered(summary, ui::text::caption(), ui::insetRect(sumCard, 16.0f, 0.0f), br.muted.Get());
     }
 
-    docHeight_ = y + 12.0f;
+    docHeight_ = page.bottom() + 18.0f;
     updateScrollBounds();
 
     rt->SetTransform(D2D1::Matrix3x2F::Identity());
     rt->PopAxisAlignedClip();
 
-    if (maxScrollY_ > 1.0f) {
-        float viewH = std::max(1.0f, bodyBottom - bodyTop);
-        float trackTop = bodyTop + 8.0f;
-        float trackH = std::max(24.0f, viewH - 16.0f);
-        float thumbH = std::max(28.0f, trackH * (viewH / std::max(viewH, docHeight_)));
-        float thumbY = trackTop + (scrollY_ / maxScrollY_) * (trackH - thumbH);
-        ComPtr<ID2D1SolidColorBrush> sbBr;
-        rt->CreateSolidColorBrush(pal.scrollThumb, &sbBr);
-        rt->FillRoundedRectangle(D2D1::RoundedRect(
-            D2D1::RectF(clientW_ - 8.0f, thumbY, clientW_ - 4.0f, thumbY + thumbH), 2.0f, 2.0f), sbBr.Get());
-    }
+    p.drawScrollbar({ 0.0f, bodyTop, clientW_, bodyBottom }, scrollY_, maxScrollY_, docHeight_);
 
     // ---- 4) FOOTER BAR ----
     {
@@ -853,29 +834,30 @@ void OnboardingWindow::render(HDC targetDc) {
         rt->FillRectangle(D2D1::RectF(0.0f, fy, clientW_, clientH_), br.sidebar.Get());
         rt->DrawLine(D2D1::Point2F(0.0f, fy), D2D1::Point2F(clientW_, fy), br.div.Get(), 1.0f);
 
+        ui::HStack foot({ kPadX, fy, clientW_ - kPadX, clientH_ }, 10.0f);
         if (step_ > 0) {
-            RectF backR{ kPadX, fy + 14.0f, kPadX + 94.0f, fy + 48.0f };
-            p.drawSecondaryBtn(backR, trW(uiLang_, StrId::Back), isHov(HitKind::BackBtn));
+            std::wstring backLbl = trW(uiLang_, StrId::Back);
+            RectF backR = foot.takeLeft(p.measureButtonW(backLbl, 86.0f, 16.0f), ui::kButtonLgH, ui::VAlign::Center);
+            p.drawSecondaryBtn(backR, backLbl, isHov(HitKind::BackBtn));
             hits_.push_back({ backR, HitKind::BackBtn, -1, "", true });
         }
 
-        if (!statusNotice_.empty()) {
-            float sx = (step_ > 0) ? (kPadX + 108.0f) : kPadX;
-            p.drawVCentered(statusNotice_, ui::text::caption(),
-                            { sx, fy, clientW_ - 260.0f, clientH_ }, br.accentTxt.Get());
-        }
+        std::wstring nextTxt = (step_ == 3) ? trW(uiLang_, StrId::OnbBtnStart) : trW(uiLang_, StrId::Next);
+        RectF nextR = foot.takeRight(p.measureButtonW(nextTxt, step_ == 3 ? 168.0f : 108.0f, 20.0f),
+                                     ui::kButtonLgH, ui::VAlign::Center);
+        p.drawPrimaryBtn(nextR, nextTxt, isHov(HitKind::NextOrFinishBtn));
+        hits_.push_back({ nextR, HitKind::NextOrFinishBtn, -1, "", true });
 
         if (step_ == 1 || step_ == 2) {
-            RectF skipR{ clientW_ - kPadX - 246.0f, fy + 14.0f, clientW_ - kPadX - 134.0f, fy + 48.0f };
-            p.drawSecondaryBtn(skipR, trW(uiLang_, StrId::SkipForNow), isHov(HitKind::SkipBtn));
+            std::wstring skipLbl = trW(uiLang_, StrId::SkipForNow);
+            RectF skipR = foot.takeRight(p.measureButtonW(skipLbl, 102.0f, 16.0f), ui::kButtonLgH, ui::VAlign::Center);
+            p.drawSecondaryBtn(skipR, skipLbl, isHov(HitKind::SkipBtn));
             hits_.push_back({ skipR, HitKind::SkipBtn, -1, "", true });
         }
 
-        float primaryW = (step_ == 3) ? 186.0f : 122.0f;
-        RectF nextR{ clientW_ - kPadX - primaryW, fy + 14.0f, clientW_ - kPadX, fy + 48.0f };
-        std::wstring nextTxt = (step_ == 3) ? trW(uiLang_, StrId::OnbBtnStart) : trW(uiLang_, StrId::Next);
-        p.drawPrimaryBtn(nextR, nextTxt, isHov(HitKind::NextOrFinishBtn));
-        hits_.push_back({ nextR, HitKind::NextOrFinishBtn, -1, "", true });
+        if (!statusNotice_.empty()) {
+            p.drawVCentered(statusNotice_, ui::text::caption(), foot.takeRemaining(), br.accentTxt.Get());
+        }
     }
 
     // ---- 5) DROPDOWN OVERLAY FOR STEP 1 "TRANSLATE TO" ----
@@ -894,9 +876,9 @@ void OnboardingWindow::render(HDC targetDc) {
 
         D2D1_ROUNDED_RECT drr = D2D1::RoundedRect(
             D2D1::RectF(targetDropRect_.left, targetDropRect_.top, targetDropRect_.right, targetDropRect_.bottom),
-            8.0f, 8.0f);
+            ui::kRadiusInset, ui::kRadiusInset);
         rt->FillRoundedRectangle(drr, br.surface.Get());
-        rt->DrawRoundedRectangle(drr, br.accentBd.Get(), 1.1f);
+        rt->DrawRoundedRectangle(drr, br.border.Get(), 1.0f);
 
         for (int i = 0; i < static_cast<int>(targets.size()); ++i) {
             int r = i / cols;
@@ -910,8 +892,10 @@ void OnboardingWindow::render(HDC targetDc) {
             bool sel = (toLowerAscii(targets[i].value) == toLowerAscii(workingCfg_.targetLanguage));
             bool hov = (i == targetDropHover_);
             if (sel || hov) {
-                rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(ir.left, ir.top + 1.0f, ir.right, ir.bottom - 1.0f), 5.0f, 5.0f),
-                                         sel ? br.accentSoft.Get() : br.ctrlHover.Get());
+                rt->FillRoundedRectangle(
+                    D2D1::RoundedRect(D2D1::RectF(ir.left, ir.top + 1.0f, ir.right, ir.bottom - 1.0f),
+                                      ui::kRadiusControl, ui::kRadiusControl),
+                    sel ? br.accentSoft.Get() : br.ctrlHover.Get());
             }
             p.drawVCentered(targets[i].label, ui::text::kDropdownItem(sel),
                             { ir.left + 8.0f, ir.top, ir.right - 6.0f, ir.bottom },

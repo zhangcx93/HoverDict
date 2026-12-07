@@ -2,6 +2,7 @@
 
 #include "common/i18n.h"
 #include "common/types.h"
+#include "ui/layout.h"
 #include "ui/typography.h"
 
 #include <windows.h>
@@ -16,13 +17,6 @@
 namespace hoverdict {
 
 namespace ui {
-
-// Unified 4px-grid design tokens shared across PopupWindow, MainWindow, and SettingsWindow
-constexpr float kRadiusCard = 14.0f;
-constexpr float kRadiusInset = 10.0f;
-constexpr float kRadiusControl = 8.0f;
-constexpr float kRadiusPill = 5.0f;
-constexpr float kRadiusHighlight = 3.5f;
 
 inline D2D1_COLOR_F rgba(uint8_t r, uint8_t g, uint8_t b, float a = 1.0f) {
     return D2D1::ColorF(r / 255.0f, g / 255.0f, b / 255.0f, a);
@@ -39,17 +33,19 @@ struct PosStyle {
 };
 
 struct UiPalette {
-    // Canvases & surfaces
-    D2D1_COLOR_F canvasBg;       // Main/Settings window background
+    // Canvases & architectural surfaces (derived directly from HoverDict icon)
+    D2D1_COLOR_F canvasBg;       // Main/Settings window canvas (#F8FAFD / #111926)
     COLORREF canvasBgRef;
-    D2D1_COLOR_F surface;        // Elevated cards (Main/Settings)
-    D2D1_COLOR_F popupBg;        // Layered floating card background
-    D2D1_COLOR_F surfaceBorder;
-    D2D1_COLOR_F popupBorder;
-    D2D1_COLOR_F topSpecular;
-    D2D1_COLOR_F divider;
+    COLORREF windowBorderRef;    // DWM border color matching hairline border
+    D2D1_COLOR_F sidebarBg;      // Navigation rail surface (#F1F6FC / #0D141F)
+    D2D1_COLOR_F surface;        // Elevated cards (#FFFFFF / #182232)
+    D2D1_COLOR_F popupBg;        // Layered floating card surface
+    D2D1_COLOR_F surfaceBorder;  // Hairline card border (#DCE7F5 / #263549)
+    D2D1_COLOR_F popupBorder;    // Crisp floating card edge
+    D2D1_COLOR_F topSpecular;    // Subtle top specular highlight
+    D2D1_COLOR_F divider;        // Subtle 1px structural separator
 
-    // Inset / recessed containers (sentence card, dictionary list)
+    // Inset / recessed containers (sentence card, dictionary list) (#EEF5FC / #1E2B3E)
     D2D1_COLOR_F insetBg;
     D2D1_COLOR_F insetBorder;
 
@@ -64,38 +60,47 @@ struct UiPalette {
     D2D1_COLOR_F controlBg;
     D2D1_COLOR_F controlHover;
     D2D1_COLOR_F controlPressed;
+    D2D1_COLOR_F toggleOffBg;
+    D2D1_COLOR_F toggleOffHoverBg;
+    D2D1_COLOR_F captionHoverBg;
+    D2D1_COLOR_F captionPressBg;
     D2D1_COLOR_F segTrackBg;
     D2D1_COLOR_F segActiveBg;
     D2D1_COLOR_F segActiveBorder;
 
-    // Typography
+    // Typography (#13263E / #F1F5FA anchored)
     D2D1_COLOR_F textPrimary;
     D2D1_COLOR_F textSecondary;
     D2D1_COLOR_F textMuted;
     D2D1_COLOR_F textDisabled;
 
-    // Brand accent (indigo)
+    // Brand accent (Icon Fluent Cobalt #1A5FE2 / #338FFF + Cyan glow #47E6FF)
     D2D1_COLOR_F accent;
     D2D1_COLOR_F accentHover;
+    D2D1_COLOR_F accentPressed;
     D2D1_COLOR_F accentSoft;
     D2D1_COLOR_F accentBorder;
     D2D1_COLOR_F accentText;
+    D2D1_COLOR_F accentGlow;
     D2D1_COLOR_F onAccent;
 
-    // Semantic status
+    // Restrained semantic status
     D2D1_COLOR_F success;
     D2D1_COLOR_F successSoft;
+    D2D1_COLOR_F successBorder;
     D2D1_COLOR_F warning;
     D2D1_COLOR_F warningSoft;
+    D2D1_COLOR_F warningBorder;
     D2D1_COLOR_F danger;
     D2D1_COLOR_F dangerSoft;
+    D2D1_COLOR_F dangerBorder;
 
-    // Editorial highlight (warm amber)
+    // Icon-derived word highlight (#CEEBFB + #0F3A68 light; rgba(71,230,255,0.16) + #47E6FF dark)
     D2D1_COLOR_F hlBg;
     D2D1_COLOR_F hlUnderline;
     D2D1_COLOR_F hlText;
 
-    // Lemma chip (sky)
+    // Lemma chip (harmonized cobalt-sky tint)
     D2D1_COLOR_F lemmaBg;
     D2D1_COLOR_F lemmaBorder;
     D2D1_COLOR_F lemmaText;
@@ -104,7 +109,7 @@ struct UiPalette {
     D2D1_COLOR_F tagBg;
     D2D1_COLOR_F tagBorder;
 
-    // Scrollbar & shadow
+    // Scrollbar & ambient navy-tinted shadow
     D2D1_COLOR_F scrollThumb;
     D2D1_COLOR_F shadowColor;
 };
@@ -112,6 +117,19 @@ struct UiPalette {
 struct HighlightRange16 {
     uint32_t start = 0;
     uint32_t length = 0;
+};
+
+// Cached physical font metrics (DIP) for exact cap-height optical centering and baseline alignment.
+struct FontMetricsDip {
+    float fontSize = 12.5f;
+    float ascent = 10.5f;
+    float descent = 2.8f;
+    float capHeight = 8.8f;
+    float xHeight = 6.4f;
+    float lineHeight = 16.0f;
+    float baseline = 11.5f;
+    // Distance from layout top to the visual vertical center of uppercase / CJK glyphs.
+    float opticalMidOffset = 7.1f;
 };
 
 // Single sanctioned factory for GDI-backed Direct2D UI render targets.
@@ -126,7 +144,15 @@ UiPalette getPalette(bool dark);
 PosStyle getPosStyle(const std::string& pos, bool dark);
 void applyWindowTheme(HWND hwnd, bool dark);
 
-// Typography helpers: resolve best installed Windows 11/10 font family & apply optically centered uniform line spacing
+// Draws the multi-resolution embedded HoverDict icon (IDI_APP_ICON) into `destRect`
+// using the exact optical-size PNG frame for `dpiScale` (smooth <=40px, pixel-crisp >=48px),
+// with zero GDI/USER handle allocation on paint.
+void drawAppIcon(ID2D1RenderTarget* rt,
+                 const RectF& destRect,
+                 float dpiScale,
+                 float opacity = 1.0f);
+
+// Typography helpers: resolve best installed Windows 11/10 font family & query exact metrics
 struct ResolvedFontFamilies {
     std::wstring display;
     std::wstring ui;
@@ -145,6 +171,12 @@ const wchar_t* preferredEditFontForUiLang(UiLang uiLang);
 ResolvedFontFamilies resolveFontFamilies(IDWriteFactory* dwrite, UiLang uiLang = UiLang::En);
 DWRITE_FONT_WEIGHT toDWriteWeight(TextWeight weight);
 
+FontMetricsDip queryFontMetricsDip(IDWriteFactory* dwrite,
+                                   const wchar_t* family,
+                                   DWRITE_FONT_WEIGHT weight,
+                                   float fontSize,
+                                   float lineSpacingDip = 0.0f);
+
 bool createTextFormat(IDWriteFactory* dwrite,
                       const wchar_t* family,
                       const wchar_t* locale,
@@ -158,7 +190,8 @@ bool createTextFormatForRole(IDWriteFactory* dwrite,
                              const ResolvedFontFamilies& families,
                              const TextRoleSpec& spec,
                              TextWeight weight,
-                             Microsoft::WRL::ComPtr<IDWriteTextFormat>& out);
+                             Microsoft::WRL::ComPtr<IDWriteTextFormat>& out,
+                             FontMetricsDip* outMetrics = nullptr);
 
 // Returns exact optically centered uniform baseline for (family, weight, fontSize, lineSpacingDip)
 float computeCenteredBaseline(IDWriteFactory* dwrite,
@@ -185,7 +218,7 @@ void drawAlignedPosBadge(ID2D1RenderTarget* rt,
                          bool dark,
                          float alpha = 1.0f);
 
-// Draws designer-grade editorial highlights (tight glyph bounds, zero space bleed, subtle luminous fill + bottom accent bar)
+// Draws designer-grade editorial highlights (tight glyph bounds, zero space bleed, icon-matched sky/cyan fill + bottom accent bar)
 void drawEditorialHighlights(ID2D1RenderTarget* rt,
                              IDWriteTextLayout* layout,
                              float originX,
@@ -204,6 +237,21 @@ void drawSpeakerGlyph(ID2D1Factory* factory,
                       bool pulsing,
                       float pulsePhase,
                       const UiPalette& pal);
+
+// Measures and renders a clickable lemma/return pill ("[← word]" or "[↩ word]") using a crisp
+// Direct2D vector arrow and physical font-metric optical alignment (zero font-glyph misalignment).
+float measureLemmaChipWidth(IDWriteTextLayout* wordLayout);
+void drawLemmaChip(ID2D1Factory* factory,
+                   ID2D1RenderTarget* rt,
+                   IDWriteFactory* dwrite,
+                   const RectF& chipRect,
+                   IDWriteTextLayout* wordLayout,
+                   const std::wstring& wordText,
+                   bool isReturnArrow,
+                   bool hovered,
+                   const UiPalette& pal,
+                   bool dark,
+                   float alpha = 1.0f);
 
 // Formats integers cleanly with comma separators (e.g., 770611 -> "770,611")
 std::wstring formatNumberWithCommas(size_t value);

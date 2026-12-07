@@ -194,6 +194,7 @@ private:
     // Interactive hit boxes (in card-local DIP coordinates, accounting for scroll)
     RectF headwordRect_{};
     RectF lemmaChipRect_{};
+    std::wstring lemmaChipWord_;
     RectF wordSpeakerBtn_{};
     RectF sentenceSpeakerBtn_{};
     bool hoverWordSpeaker_ = false;

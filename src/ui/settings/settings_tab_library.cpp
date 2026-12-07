@@ -12,26 +12,25 @@ namespace hoverdict {
 using namespace settings_ui;
 
 float SettingsWindow::layoutLibraryTab(const LayoutMetrics& m, float y) {
-    // Card 1: Compact Storage Overview (no meaningless 100% bar)
+    ui::VStack page(m.cardLeft, y, m.cardW, kCardGap);
+
+    // Card 1: Compact Storage Overview (exact symmetric padding + baseline-aligned metric row)
     {
-        float cTop = y;
-        float cy = cTop + kCardPadY + 50.0f;
-        rStorageCard_ = { m.cardLeft, cTop, m.cardLeft + m.cardW, cy + kCardPadY };
-        y = rStorageCard_.bottom + kCardGap;
+        ui::CardBuilder card(page, kCardPadX, kCardPadY, ui::kSpaceSM);
+        rStorageSec_ = card.addSectionHeader();
+        rStorageMetricRow_ = card.body().take(30.0f);
+        rStorageCard_ = card.finish();
     }
 
     // Sub-tab segmented bar: Installed (N) | Official Catalog | Hugging Face
     {
-        float segH = 34.0f;
-        rLibrarySubTabs_ = { m.cardLeft, y, m.cardLeft + m.cardW, y + segH };
-        float sw = (m.cardW - 6.0f) / 3.0f;
+        rLibrarySubTabs_ = page.take(ui::kButtonLgH);
+        auto seg = ui::layoutSegmented(rLibrarySubTabs_, 3);
         for (int i = 0; i < 3; ++i) {
-            addTarget(ACT_LIB_SUBTAB, { m.cardLeft + 3.0f + i * sw, y + 3.0f, m.cardLeft + 3.0f + (i + 1) * sw, y + segH - 3.0f }, false, i);
+            addTarget(ACT_LIB_SUBTAB, seg.items[i], false, i);
         }
-        y += segH + 20.0f;
     }
 
-    // In Use status reflects the SAVED/EFFECTIVE config, not uncommitted selections
     const bool savedBuiltinActive = (savedCfg_.ai.effectiveProvider() == AiProvider::BuiltinLocal);
     const std::string savedVid = modelMgr_ ? modelMgr_->matchActiveVisionId(savedCfg_, installedModels_)
                                            : savedCfg_.ai.activeVisionModelId;
@@ -39,48 +38,51 @@ float SettingsWindow::layoutLibraryTab(const LayoutMetrics& m, float y) {
                                            : savedCfg_.ai.activeTranslateModelId;
 
     if (librarySubTab_ == 0) {
-        // Installed Models (storage & deletion only — no redundant activation buttons)
-        float cTop = y;
-        float cy = cTop + kCardPadY + 32.0f;
+        ui::CardBuilder card(page, kCardPadX, kCardPadY, ui::kSpaceMD);
+        rInstalledSecRow_ = card.addSectionHeader(18.0f);
+        rInstalledNote_ = {};
+        rInstalledEmpty_ = {};
+
         if (!savedBuiltinActive) {
-            cy += 26.0f;
+            rInstalledNote_ = card.body().take(18.0f, ui::kSpaceSM);
         }
         if (installedModels_.empty()) {
-            cy += 64.0f;
+            rInstalledEmpty_ = card.body().take(64.0f);
         } else {
+            float delW = measureBtnW(StrId::Delete, 68.0f, 14.0f);
             for (int i = 0; i < static_cast<int>(installedModels_.size()); ++i) {
                 const auto& inst = installedModels_[i];
-                float rowH = 68.0f;
+                RectF rowR = card.body().take(66.0f, i == 0 ? ui::kSpaceMD : 10.0f);
                 InstalledRowLayout rl;
                 rl.installedIdx = i;
-                rl.rowRect = { m.ix, cy, m.ix + m.innerW, cy + rowH };
+                rl.rowRect = rowR;
                 rl.isInUseVision = (savedBuiltinActive && savedVid == inst.id);
                 rl.isInUseTranslate = (savedBuiltinActive && !savedTid.empty() && savedTid == inst.id);
 
-                float btnY = cy + (rowH - 30.0f) * 0.5f;
-                rl.deleteBtnRect = { m.ix + m.innerW - 78.0f, btnY, m.ix + m.innerW - 10.0f, btnY + 30.0f };
+                RectF inner = ui::insetRect(rowR, 14.0f, 0.0f);
+                ui::HStack rowH(inner, 12.0f);
+                rl.deleteBtnRect = rowH.takeRight(delW, 30.0f, ui::VAlign::Center);
                 addTarget(ACT_INSTALLED_DELETE, rl.deleteBtnRect, false, i, inst.id);
-
                 installedRows_.push_back(rl);
-                cy += rowH + 12.0f;
             }
-            cy -= 6.0f;
         }
-        rInstalledCard_ = { m.cardLeft, cTop, m.cardLeft + m.cardW, cy + kCardPadY };
-        y = rInstalledCard_.bottom + 24.0f;
+        rInstalledCard_ = card.finish();
     } else if (librarySubTab_ == 1) {
-        // Official Recommended Pareto Catalog (downloads only — read-only Installed / In Use pills)
-        float filterW = 304.0f;
-        float fx = m.cardLeft + m.cardW - filterW;
-        if (fx < m.cardLeft + 210.0f) {
-            y += 34.0f;
-            fx = m.cardLeft;
+        // Official Recommended Pareto Catalog
+        RectF hdrSlot = page.take(36.0f, ui::kSpaceLG);
+        float filterW = 300.0f;
+        if (hdrSlot.width() >= 530.0f) {
+            ui::HStack hdr(hdrSlot, ui::kSpaceMD);
+            RectF segR = hdr.takeRight(filterW, ui::kControlH, ui::VAlign::Center);
+            rCatalogHdrRow_ = hdr.takeRemaining();
+            auto seg = ui::layoutSegmented(segR, 3);
+            for (int i = 0; i < 3; ++i) addTarget(ACT_CATALOG_FILTER, seg.items[i], false, i);
+        } else {
+            rCatalogHdrRow_ = hdrSlot;
+            RectF segR = page.take(ui::kControlH, ui::kSpaceSM);
+            auto seg = ui::layoutSegmented({ segR.left, segR.top, segR.left + std::min(filterW, segR.width()), segR.bottom }, 3);
+            for (int i = 0; i < 3; ++i) addTarget(ACT_CATALOG_FILTER, seg.items[i], false, i);
         }
-        float fEach = (filterW - 6.0f) / 3.0f;
-        for (int i = 0; i < 3; ++i) {
-            addTarget(ACT_CATALOG_FILTER, { fx + 3.0f + i * fEach, y + 3.0f, fx + 3.0f + (i + 1) * fEach, y + 29.0f }, false, i);
-        }
-        y += 48.0f;
 
         const auto& catalog = getOfficialModelCatalog();
         std::vector<int> visibleIdx;
@@ -91,22 +93,21 @@ float SettingsWindow::layoutLibraryTab(const LayoutMetrics& m, float y) {
         }
 
         bool twoCols = (m.cardW >= 576.0f);
-        float gridGap = 16.0f;
-        float colW = twoCols ? std::floor((m.cardW - gridGap) * 0.5f) : m.cardW;
-        float cardH = 166.0f;
+        int cols = twoCols ? 2 : 1;
+        const float gridGap = ui::kSpaceLG;
+        const float cardH = 166.0f;
+        float gridH = ui::Grid(page.x(), page.nextY(), page.width(), cols, cardH, gridGap, gridGap)
+            .totalHeight(static_cast<int>(visibleIdx.size()));
+        RectF gridBounds = page.take(gridH);
+        ui::Grid grid(gridBounds.left, gridBounds.top, gridBounds.width(), cols, cardH, gridGap, gridGap);
 
         for (size_t k = 0; k < visibleIdx.size(); ++k) {
             int cIdx = visibleIdx[k];
             const auto& spec = catalog[cIdx];
-            int col = twoCols ? static_cast<int>(k % 2) : 0;
-            int row = twoCols ? static_cast<int>(k / 2) : static_cast<int>(k);
-
-            float cx = m.cardLeft + col * (colW + gridGap);
-            float cy0 = y + row * (cardH + gridGap);
 
             CatalogCardLayout cl;
             cl.catalogIdx = cIdx;
-            cl.cardRect = { cx, cy0, cx + colW, cy0 + cardH };
+            cl.cardRect = grid.cell(static_cast<int>(k));
 
             const InstalledModel* inst = findInstalledById(spec.id);
             cl.isInstalled = (inst != nullptr);
@@ -115,137 +116,147 @@ float SettingsWindow::layoutLibraryTab(const LayoutMetrics& m, float y) {
             cl.isInUseVision = (savedBuiltinActive && savedVid == spec.id);
             cl.isInUseTranslate = (savedBuiltinActive && !savedTid.empty() && savedTid == spec.id);
 
-            float footY = cl.cardRect.bottom - 44.0f;
+            RectF footRow{ cl.cardRect.left + 18.0f, cl.cardRect.bottom - 16.0f - 30.0f,
+                           cl.cardRect.right - 18.0f, cl.cardRect.bottom - 16.0f };
+            ui::HStack foot(footRow, 12.0f);
             if (cl.isDownloading) {
-                cl.actionBtnRect = { cl.cardRect.right - 18.0f - 74.0f, footY, cl.cardRect.right - 18.0f, footY + 30.0f };
-                cl.progressBarRect = { cl.cardRect.left + 18.0f, footY + 15.0f, cl.actionBtnRect.left - 12.0f, footY + 23.0f };
+                cl.actionBtnRect = foot.takeRight(measureBtnW(StrId::Cancel, 72.0f, 12.0f), 30.0f);
+                RectF barArea = foot.takeRemaining();
+                cl.progressBarRect = { barArea.left, barArea.bottom - 8.0f, barArea.right, barArea.bottom - 1.0f };
                 addTarget(ACT_CATALOG_CANCEL_DL, cl.actionBtnRect, false, cIdx, spec.id);
             } else if (!cl.isInstalled) {
-                float bw = 136.0f;
-                cl.actionBtnRect = { cl.cardRect.right - 18.0f - bw, footY, cl.cardRect.right - 18.0f, footY + 30.0f };
+                std::wstring dlBtn = dlSnap_.active
+                    ? trW(uiLang_, StrId::Busy)
+                    : (trW(uiLang_, StrId::Download) + L" \x00B7 " + utf8ToWide(formatBytesHuman(spec.approxStorageBytes)));
+                cl.actionBtnRect = foot.takeRight(measureBtnW(dlBtn, 126.0f, 14.0f), 30.0f);
                 addTarget(ACT_CATALOG_DOWNLOAD, cl.actionBtnRect, false, cIdx, spec.id);
             }
 
             catalogCards_.push_back(cl);
         }
-
-        int totalRows = twoCols ? static_cast<int>((visibleIdx.size() + 1) / 2) : static_cast<int>(visibleIdx.size());
-        if (totalRows > 0) {
-            y += totalRows * cardH + (totalRows - 1) * gridGap + 24.0f;
-        }
     } else {
         // Hugging Face Market Download
-        float cTop = y;
-        float cy = cTop + kCardPadY + 46.0f;
+        ui::CardBuilder card(page, kCardPadX, kCardPadY, ui::kSpaceMD);
+        rMarketSec_ = card.addSectionHeader();
+        rMarketSub_ = card.body().take(18.0f, 4.0f);
 
-        float btnW = 118.0f;
-        rEdMarketQuery_ = { m.ix, cy, m.ix + m.innerW - btnW - 12.0f, cy + kInputH };
-        addTarget(ACT_MARKET_LOOKUP, { m.ix + m.innerW - btnW, cy, m.ix + m.innerW, cy + kInputH }, false);
-        cy += kInputH + 14.0f;
+        RectF searchRowR = card.body().take(kInputH, ui::kSpaceMD);
+        ui::HStack searchRow(searchRowR, 10.0f);
+        float lookupW = measureBtnW(marketBusy_ ? StrId::SetBtnLookingUp : StrId::SetBtnLookup, 104.0f, 16.0f);
+        addTarget(ACT_MARKET_LOOKUP, searchRow.takeRight(lookupW, kInputH), false);
+        rEdMarketQuery_ = searchRow.takeRemaining(kInputH);
 
-        if (!marketStatus_.empty()) cy += 24.0f;
+        rMarketStatus_ = {};
+        if (!marketStatus_.empty()) {
+            rMarketStatus_ = card.body().take(18.0f, ui::kSpaceSM);
+        }
 
+        rMarketInspectHdr_ = {};
         if (marketInspect_.ok && !marketInspect_.modelFiles.empty()) {
-            cy += 28.0f;
+            rMarketInspectHdr_ = card.body().take(20.0f, ui::kSpaceMD);
             if (!marketInspect_.mmprojFiles.empty()) {
-                rMarketVisionToggle_ = { m.ix, cy, m.ix + m.innerW, cy + 28.0f };
+                rMarketVisionToggle_ = card.body().take(28.0f, ui::kSpaceSM);
                 addTarget(ACT_MARKET_TOGGLE_VISION, rMarketVisionToggle_, false);
-                cy += 34.0f;
             }
-            rMarketMtToggle_ = { m.ix, cy, m.ix + m.innerW, cy + 28.0f };
+            rMarketMtToggle_ = card.body().take(28.0f, ui::kSpaceSM);
             addTarget(ACT_MARKET_TOGGLE_MT, rMarketMtToggle_, false);
-            cy += 36.0f;
 
             int showN = std::min<int>(static_cast<int>(marketInspect_.modelFiles.size()), 8);
             for (int i = 0; i < showN; ++i) {
-                RectF rr{ m.ix, cy, m.ix + m.innerW, cy + 36.0f };
+                RectF rr = card.body().take(36.0f, i == 0 ? ui::kSpaceMD : 6.0f);
                 marketQuantRows_.push_back({ i, rr, rr });
                 addTarget(ACT_MARKET_SELECT_QUANT, rr, false, i);
-                cy += 42.0f;
             }
-            cy += 8.0f;
 
-            rMarketDownloadBtn_ = { m.ix, cy, m.ix + 224.0f, cy + 34.0f };
+            RectF actRowR = card.body().take(ui::kButtonLgH, ui::kSpaceLG);
+            ui::HStack actRow(actRowR, 12.0f);
             if (dlSnap_.active) {
-                addTarget(ACT_CATALOG_CANCEL_DL, { m.ix + m.innerW - 88.0f, cy, m.ix + m.innerW, cy + 34.0f }, false);
+                addTarget(ACT_CATALOG_CANCEL_DL, actRow.takeRight(measureBtnW(StrId::Cancel, 84.0f, 14.0f), ui::kButtonLgH), false);
+                rMarketDownloadBtn_ = actRow.takeRemaining(ui::kButtonLgH);
             } else {
+                rMarketDownloadBtn_ = actRow.takeLeft(228.0f, ui::kButtonLgH);
                 addTarget(ACT_MARKET_DOWNLOAD, rMarketDownloadBtn_, false);
             }
-            cy += 36.0f;
         } else if (!marketSearchHits_.empty()) {
             int showN = std::min<int>(static_cast<int>(marketSearchHits_.size()), 8);
+            float selW = measureBtnW(StrId::Select, 76.0f, 14.0f);
             for (int i = 0; i < showN; ++i) {
-                RectF rr{ m.ix, cy, m.ix + m.innerW, cy + 40.0f };
-                RectF br{ m.ix + m.innerW - 88.0f, cy + 5.0f, m.ix + m.innerW - 6.0f, cy + 35.0f };
+                RectF rr = card.body().take(42.0f, i == 0 ? ui::kSpaceMD : 6.0f);
+                RectF inner = ui::insetRect(rr, 12.0f, 0.0f);
+                ui::HStack hr(inner, 10.0f);
+                RectF br = hr.takeRight(selW, 28.0f, ui::VAlign::Center);
                 marketHitRows_.push_back({ i, rr, br });
                 addTarget(ACT_MARKET_INSPECT_HIT, rr, false, i, marketSearchHits_[i].repoId);
-                cy += 46.0f;
             }
         }
 
-        rMarketCard_ = { m.cardLeft, cTop, m.cardLeft + m.cardW, cy + kCardPadY };
-        y = rMarketCard_.bottom + 24.0f;
+        rMarketCard_ = card.finish();
     }
 
-    return y;
+    return page.bottom() + ui::kSpace2XL;
 }
 
 void SettingsWindow::renderLibraryTab(const ui::UiPainter& p, const LayoutMetrics& m) const {
-    // Card 1: Compact Storage Overview (used storage + real disk free space)
+    // 1) Compact Storage Overview — TRUE baseline alignment between BigMetric & metadata!
     p.drawCard(rStorageCard_);
-    p.drawText(trW(uiLang_, StrId::SetSecLocalModelStorage), ui::text::section(),
-               D2D1::RectF(m.ix, rStorageCard_.top + kCardPadY, m.ix + 280.0f, rStorageCard_.top + kCardPadY + 16.0f),
-               p.br.accentTxt.Get());
+    p.drawSectionLabel(rStorageSec_, trW(uiLang_, StrId::SetSecLocalModelStorage));
 
-    float sy = rStorageCard_.top + kCardPadY + 18.0f;
-    std::wstring usedLbl = utf8ToWide(formatBytesHuman(totalStorageBytes_));
-    p.drawText(usedLbl, ui::text::bigMetric(),
-               D2D1::RectF(m.ix, sy, m.ix + 160.0f, sy + 28.0f), p.br.primary.Get());
-    float usedW = p.measureTextW(usedLbl, ui::text::bigMetric(), 160.0f);
+    {
+        const float midY = (rStorageMetricRow_.top + rStorageMetricRow_.bottom) * 0.5f;
+        const auto& bigM = p.fmt.metrics(ui::text::bigMetric());
+        const float sharedBaselineY = midY + bigM.capHeight * 0.5f;
 
-    float metaRight = m.ix + m.innerW;
-    if (freeDiskBytes_ > 0) {
-        std::wstring freePill = trFmtW(uiLang_, StrId::SetLibFreeDiskFmt, utf8ToWide(formatBytesHuman(freeDiskBytes_)));
-        float pw = p.measureBadgeW(freePill);
-        p.drawPill(m.ix + m.innerW - pw, sy + 5.0f, freePill, p.br.ctrl.Get(), p.br.border.Get(), p.br.sec.Get());
-        metaRight = m.ix + m.innerW - pw - 10.0f;
+        std::wstring usedLbl = utf8ToWide(formatBytesHuman(totalStorageBytes_));
+        float usedW = p.measureTextW(usedLbl, ui::text::bigMetric(), 180.0f);
+        p.drawAtBaseline(usedLbl, ui::text::bigMetric(), rStorageMetricRow_.left, sharedBaselineY,
+                         180.0f, p.br.primary.Get());
+
+        float metaRight = rStorageMetricRow_.right;
+        if (freeDiskBytes_ > 0) {
+            std::wstring freePill = trFmtW(uiLang_, StrId::SetLibFreeDiskFmt, utf8ToWide(formatBytesHuman(freeDiskBytes_)));
+            float pw = p.measureBadgeW(freePill);
+            p.drawPillCenteredY(rStorageMetricRow_.right - pw, midY, freePill,
+                                p.br.ctrl.Get(), p.br.border.Get(), p.br.sec.Get());
+            metaRight = rStorageMetricRow_.right - pw - 12.0f;
+        }
+
+        std::wstring stMeta = trFmtW(uiLang_, StrId::SetLibAcrossModelsFmt, std::to_wstring(installedModels_.size())) +
+                              L"  \x00B7  " + utf8ToWide(modelMgr_ ? modelMgr_->modelsDirUtf8() : "models");
+        float metaX = rStorageMetricRow_.left + usedW + 14.0f;
+        if (metaX + 20.0f < metaRight) {
+            p.drawAtBaseline(stMeta, ui::text::caption(), metaX, sharedBaselineY,
+                             metaRight - metaX, p.br.muted.Get());
+        }
     }
 
-    std::wstring stMeta = trFmtW(uiLang_, StrId::SetLibAcrossModelsFmt, std::to_wstring(installedModels_.size())) +
-                          L"  \x00B7  " + utf8ToWide(modelMgr_ ? modelMgr_->modelsDirUtf8() : "models");
-    p.drawVCentered(stMeta, ui::text::caption(),
-                    { m.ix + std::max(88.0f, usedW + 14.0f), sy + 4.0f, metaRight, sy + 26.0f }, p.br.muted.Get());
-
-    // Sub-tab segmented bar
+    // 2) Sub-tab segmented bar
     std::wstring instTabLbl = trFmtW(uiLang_, StrId::SetSubTabInstalledFmt, std::to_wstring(installedModels_.size()));
     p.drawSegmented(collectSegments(ACT_LIB_SUBTAB, 3), librarySubTab_,
                     { instTabLbl, trW(uiLang_, StrId::SetSubTabOfficial), trW(uiLang_, StrId::SetSubTabHuggingFace) });
 
     if (librarySubTab_ == 0) {
-        // Installed Models
         p.drawCard(rInstalledCard_);
-        p.drawText(trW(uiLang_, StrId::SetSecInstalledModels), ui::text::section(),
-                   D2D1::RectF(m.ix, rInstalledCard_.top + kCardPadY, m.ix + 260.0f, rInstalledCard_.top + kCardPadY + 16.0f),
-                   p.br.accentTxt.Get());
-        p.drawVCentered(trW(uiLang_, StrId::SetSelectActiveHint), ui::text::caption(),
-                        { m.ix + 200.0f, rInstalledCard_.top + kCardPadY - 1.0f, m.ix + m.innerW, rInstalledCard_.top + kCardPadY + 16.0f },
-                        p.br.muted.Get(), DWRITE_TEXT_ALIGNMENT_TRAILING);
+        {
+            ui::HStack hdr(rInstalledSecRow_, 12.0f);
+            std::wstring hint = trW(uiLang_, StrId::SetSelectActiveHint);
+            float hintW = std::min(260.0f, p.measureTextW(hint, ui::text::caption(), 260.0f) + 2.0f);
+            RectF hintR = hdr.takeRight(hintW);
+            p.drawSectionLabel(hdr.takeRemaining(), trW(uiLang_, StrId::SetSecInstalledModels));
+            p.drawVCentered(hint, ui::text::caption(), hintR, p.br.muted.Get(), DWRITE_TEXT_ALIGNMENT_TRAILING);
+        }
 
         const AiProvider savedProvLib = savedCfg_.ai.effectiveProvider();
         const std::string savedTidLib = modelMgr_ ? modelMgr_->matchActiveTranslateId(savedCfg_, installedModels_)
                                                   : savedCfg_.ai.activeTranslateModelId;
-        if (savedProvLib != AiProvider::BuiltinLocal) {
+        if (!rInstalledNote_.empty() && savedProvLib != AiProvider::BuiltinLocal) {
             std::wstring note = trW(uiLang_, StrId::SetProvBuiltinTitle) + L" (" +
                                 providerDisplayNameLocalized(uiLang_, savedProvLib) + L")";
-            p.drawText(note, ui::text::caption(),
-                       D2D1::RectF(m.ix, rInstalledCard_.top + kCardPadY + 20.0f, m.ix + m.innerW, rInstalledCard_.top + kCardPadY + 38.0f),
-                       p.br.warning.Get());
+            p.drawVCentered(note, ui::text::caption(), rInstalledNote_, p.br.warning.Get());
         }
 
         if (installedModels_.empty()) {
-            p.drawCentered(trW(uiLang_, StrId::SetNoModelsInstalled),
-                           ui::text::captionWrap(),
-                           { m.ix, rInstalledCard_.top + 40.0f, m.ix + m.innerW, rInstalledCard_.bottom - 10.0f }, p.br.muted.Get());
+            p.drawCentered(trW(uiLang_, StrId::SetNoModelsInstalled), ui::text::captionWrap(),
+                           rInstalledEmpty_, p.br.muted.Get());
         } else {
             for (const auto& rl : installedRows_) {
                 const auto& inst = installedModels_[rl.installedIdx];
@@ -256,56 +267,66 @@ void SettingsWindow::renderLibraryTab(const ui::UiPainter& p, const LayoutMetric
                 p.rt->FillRoundedRectangle(rr, inUse ? p.br.accentSoft.Get() : p.br.inset.Get());
                 p.rt->DrawRoundedRectangle(rr, inUse ? p.br.accentBd.Get() : p.br.insetBorder.Get(), 1.0f);
 
-                float lx = rl.rowRect.left + 14.0f;
-                float ly = rl.rowRect.top + 11.0f;
-                float textRight = rl.deleteBtnRect.left - 86.0f;
+                RectF inner = ui::insetRect(rl.rowRect, 14.0f, 10.0f);
+                ui::HStack row(inner, 12.0f);
+                row.takeRight(rl.deleteBtnRect.width()); // matches rl.deleteBtnRect
+                std::wstring szStr = utf8ToWide(formatBytesHuman(inst.totalBytes));
+                RectF szR = row.takeRight(std::max(56.0f, p.measureTextW(szStr, ui::text::caption(true), 90.0f) + 4.0f));
+                RectF leftCol = row.takeRemaining();
+
+                ui::TwoLineSlot lines = ui::layoutTwoLines(leftCol, 20.0f, 16.0f, 5.0f);
+                float line1Mid = (lines.line1.top + lines.line1.bottom) * 0.5f;
 
                 std::wstring nm = utf8ToWide(inst.displayName);
-                p.drawText(nm, ui::text::cardTitle(),
-                           D2D1::RectF(lx, ly, std::max(lx + 110.0f, textRight - 140.0f), ly + 21.0f), p.br.primary.Get());
+                float titleW = std::min(220.0f, p.measureTextW(nm, ui::text::cardTitle(), 240.0f));
+                p.drawVCentered(nm, ui::text::cardTitle(),
+                                { lines.line1.left, lines.line1.top, std::min(lines.line1.right, lines.line1.left + titleW + 4.0f), lines.line1.bottom },
+                                p.br.primary.Get());
 
-                float titleW = p.measureTextW(nm, ui::text::cardTitle(), 260.0f);
-                float bx = (titleW > 0.0f) ? (lx + std::min(220.0f, titleW) + 10.0f) : lx;
-                if (bx + 54.0f < textRight) {
-                    bx += p.drawPill(bx, ly + 1.0f, trW(uiLang_, inst.hasVision() ? StrId::SetLibRoleVlm : StrId::SetLibRoleTranslator),
-                                     inst.hasVision() ? p.br.ctrl.Get() : p.br.lemmaBg.Get(),
-                                     inst.hasVision() ? p.br.border.Get() : p.br.lemmaBd.Get(),
-                                     inst.hasVision() ? p.br.sec.Get() : p.br.lemmaTxt.Get()) + 6.0f;
+                float bx = lines.line1.left + titleW + 10.0f;
+                std::wstring roleTxt = trW(uiLang_, inst.hasVision() ? StrId::SetLibRoleVlm : StrId::SetLibRoleTranslator);
+                float roleW = p.measureBadgeW(roleTxt);
+                if (bx + roleW <= lines.line1.right) {
+                    bx += p.drawPillCenteredY(bx, line1Mid, roleTxt,
+                                              inst.hasVision() ? p.br.ctrl.Get() : p.br.lemmaBg.Get(),
+                                              inst.hasVision() ? p.br.border.Get() : p.br.lemmaBd.Get(),
+                                              inst.hasVision() ? p.br.sec.Get() : p.br.lemmaTxt.Get()) + 6.0f;
                 }
-                if (rl.isInUseVision && bx + 92.0f < textRight) {
+                if (rl.isInUseVision) {
                     std::wstring uLbl = trW(uiLang_, savedTidLib.empty() ? StrId::SetLibInUseActive : StrId::SetLibInUseVision);
-                    bx += p.drawPill(bx, ly + 1.0f, uLbl, p.br.successSoft.Get(), p.br.success.Get(), p.br.success.Get()) + 6.0f;
+                    float uw = p.measureBadgeW(uLbl);
+                    if (bx + uw <= lines.line1.right) {
+                        bx += p.drawPillCenteredY(bx, line1Mid, uLbl,
+                                                  p.br.successSoft.Get(), p.br.successBd.Get(), p.br.success.Get()) + 6.0f;
+                    }
                 }
-                if (rl.isInUseTranslate && bx + 104.0f < textRight) {
-                    bx += p.drawPill(bx, ly + 1.0f, trW(uiLang_, StrId::SetLibInUseTranslator), p.br.successSoft.Get(), p.br.success.Get(), p.br.success.Get()) + 6.0f;
+                if (rl.isInUseTranslate) {
+                    std::wstring uLbl = trW(uiLang_, StrId::SetLibInUseTranslator);
+                    float uw = p.measureBadgeW(uLbl);
+                    if (bx + uw <= lines.line1.right) {
+                        p.drawPillCenteredY(bx, line1Mid, uLbl,
+                                            p.br.successSoft.Get(), p.br.successBd.Get(), p.br.success.Get());
+                    }
                 }
 
                 std::wstring detail = utf8ToWide(inst.modelPath);
                 if (!inst.mmprojPath.empty()) {
                     size_t sl = inst.mmprojPath.find_last_of("\\/");
                     std::string mmName = (sl == std::string::npos) ? inst.mmprojPath : inst.mmprojPath.substr(sl + 1);
-                    detail += L"  +  " + utf8ToWide(mmName) + L" (" +
+                    detail += L" + " + utf8ToWide(mmName) + L" (" +
                               utf8ToWide(formatBytesHuman(inst.mmprojBytes)) + L" " + trW(uiLang_, StrId::SetLibVisionTag) + L")";
                 }
-                p.drawText(detail, ui::text::caption(),
-                           D2D1::RectF(lx, ly + 29.0f, textRight, rl.rowRect.bottom - 8.0f), p.br.muted.Get());
+                p.drawVCentered(detail, ui::text::caption(), lines.line2, p.br.muted.Get());
 
-                p.drawVCentered(utf8ToWide(formatBytesHuman(inst.totalBytes)), ui::text::caption(true),
-                                { textRight + 4.0f, rl.rowRect.top, rl.deleteBtnRect.left - 12.0f, rl.rowRect.bottom },
-                                p.br.primary.Get(), DWRITE_TEXT_ALIGNMENT_TRAILING);
-
+                p.drawVCentered(szStr, ui::text::caption(true), szR, p.br.primary.Get(), DWRITE_TEXT_ALIGNMENT_TRAILING);
                 p.drawSecondaryBtn(rl.deleteBtnRect, trW(uiLang_, StrId::Delete),
                                    isTargetHovered(ACT_INSTALLED_DELETE, rl.installedIdx, inst.id), true, true, false);
             }
         }
     } else if (librarySubTab_ == 1) {
-        // Official Recommended Pareto Catalog
-        float secY = rLibrarySubTabs_.bottom + 20.0f;
-        p.drawText(trW(uiLang_, StrId::SetSecOfficialCatalog), ui::text::section(),
-                   D2D1::RectF(m.cardLeft + 2.0f, secY, m.cardLeft + 280.0f, secY + 17.0f), p.br.accentTxt.Get());
-        p.drawText(trW(uiLang_, StrId::SetOfficialCatalogSub),
-                   ui::text::caption(),
-                   D2D1::RectF(m.cardLeft + 2.0f, secY + 19.0f, m.cardLeft + m.cardW - 314.0f, secY + 37.0f), p.br.muted.Get());
+        ui::TwoLineSlot catHdr = ui::layoutTwoLines(rCatalogHdrRow_, 16.0f, 16.0f, 2.0f);
+        p.drawSectionLabel(catHdr.line1, trW(uiLang_, StrId::SetSecOfficialCatalog));
+        p.drawVCentered(trW(uiLang_, StrId::SetOfficialCatalogSub), ui::text::caption(), catHdr.line2, p.br.muted.Get());
 
         p.drawSegmented(collectSegments(ACT_CATALOG_FILTER, 3), catalogFilter_,
                         { trW(uiLang_, StrId::SetFilterAll), trW(uiLang_, StrId::SetFilterVision), trW(uiLang_, StrId::SetFilterTranslators) });
@@ -316,83 +337,91 @@ void SettingsWindow::renderLibraryTab(const ui::UiPainter& p, const LayoutMetric
         for (const auto& cl : catalogCards_) {
             const auto& spec = catalog[cl.catalogIdx];
             bool inUse = cl.isInUseVision || cl.isInUseTranslate;
-            p.drawCard(cl.cardRect, inUse || spec.isFeatured);
+            p.drawCard(cl.cardRect, inUse);
 
-            float x = cl.cardRect.left + 18.0f;
-            float rEdge = cl.cardRect.right - 18.0f;
-            float y0 = cl.cardRect.top + 16.0f;
+            RectF inner = ui::insetRect(cl.cardRect, 18.0f, 16.0f);
+            ui::VStack cs(inner, 8.0f);
 
-            p.drawText(utf8ToWide(spec.displayName), ui::text::cardTitle(),
-                       D2D1::RectF(x, y0, rEdge - 148.0f, y0 + 22.0f), p.br.primary.Get());
-
-            float px = rEdge;
+            // Row 1: Title + Role/Tier pills optically centered on shared row
+            RectF rTitle = cs.take(22.0f);
+            float titleMid = (rTitle.top + rTitle.bottom) * 0.5f;
+            float px = rTitle.right;
             std::wstring roleLbl = trW(uiLang_, (spec.role == ModelRole::TranslatorOnly) ? StrId::SetLibRoleTranslator : StrId::SetLibRoleVlm);
             float roleW = p.measureBadgeW(roleLbl);
             px -= roleW;
-            p.drawPill(px, y0 + 1.0f, roleLbl,
-                       spec.role == ModelRole::TranslatorOnly ? p.br.lemmaBg.Get() : p.br.ctrl.Get(),
-                       spec.role == ModelRole::TranslatorOnly ? p.br.lemmaBd.Get() : p.br.border.Get(),
-                       spec.role == ModelRole::TranslatorOnly ? p.br.lemmaTxt.Get() : p.br.sec.Get());
+            p.drawPillCenteredY(px, titleMid, roleLbl,
+                                spec.role == ModelRole::TranslatorOnly ? p.br.lemmaBg.Get() : p.br.ctrl.Get(),
+                                spec.role == ModelRole::TranslatorOnly ? p.br.lemmaBd.Get() : p.br.border.Get(),
+                                spec.role == ModelRole::TranslatorOnly ? p.br.lemmaTxt.Get() : p.br.sec.Get());
 
             if (!spec.tierBadge.empty()) {
                 std::wstring tb = localizedModelTierBadge(uiLang_, spec.id, spec.tierBadge);
                 float bw = p.measureBadgeW(tb);
                 px -= (bw + 6.0f);
                 bool greenBadge = (spec.role == ModelRole::TranslatorOnly && spec.isFeatured);
-                p.drawPill(px, y0 + 1.0f, tb,
-                           greenBadge ? p.br.successSoft.Get() : (spec.isFeatured ? p.br.accentSoft.Get() : p.br.inset.Get()),
-                           greenBadge ? p.br.success.Get() : (spec.isFeatured ? p.br.accentBd.Get() : p.br.div.Get()),
-                           greenBadge ? p.br.success.Get() : (spec.isFeatured ? p.br.accentTxt.Get() : p.br.muted.Get()));
+                p.drawPillCenteredY(px, titleMid, tb,
+                                    greenBadge ? p.br.successSoft.Get() : (spec.isFeatured ? p.br.accentSoft.Get() : p.br.inset.Get()),
+                                    greenBadge ? p.br.successBd.Get() : (spec.isFeatured ? p.br.accentBd.Get() : p.br.div.Get()),
+                                    greenBadge ? p.br.success.Get() : (spec.isFeatured ? p.br.accentTxt.Get() : p.br.muted.Get()));
             }
+            p.drawVCentered(utf8ToWide(spec.displayName), ui::text::cardTitle(),
+                            { rTitle.left, rTitle.top, std::max(rTitle.left + 60.0f, px - 8.0f), rTitle.bottom },
+                            p.br.primary.Get());
 
-            float y1 = y0 + 30.0f;
+            // Row 2: Specs + Quality/Speed dots
+            RectF rSpecs = cs.take(18.0f, 6.0f);
+            float specsMid = (rSpecs.top + rSpecs.bottom) * 0.5f;
             std::wstring specsLine = utf8ToWide(formatBytesHuman(spec.approxStorageBytes)) + L" " +
                                      trW(uiLang_, StrId::SetLibDiskUnit) + L" \x00B7 " +
                                      ui::formatVramEst(spec.estVramGb);
-            p.drawText(specsLine, ui::text::caption(), D2D1::RectF(x, y1, rEdge - 134.0f, y1 + 17.0f), p.br.sec.Get());
+            p.drawVCentered(specsLine, ui::text::caption(),
+                            { rSpecs.left, rSpecs.top, rSpecs.right - 134.0f, rSpecs.bottom }, p.br.sec.Get());
+            float qx = rSpecs.right - 132.0f;
+            p.drawVCentered(trW(uiLang_, StrId::SetLibQualShort), ui::text::caption(),
+                            { qx, rSpecs.top, qx + 28.0f, rSpecs.bottom }, p.br.muted.Get());
+            p.drawMeterDots(qx + 29.0f, specsMid - 2.5f, spec.qualityStars, 5, p.br.accent.Get());
+            p.drawVCentered(trW(uiLang_, StrId::SetLibSpdShort), ui::text::caption(),
+                            { qx + 68.0f, rSpecs.top, qx + 96.0f, rSpecs.bottom }, p.br.muted.Get());
+            p.drawMeterDots(qx + 97.0f, specsMid - 2.5f, spec.speedStars, 5, p.br.success.Get());
 
-            float qx = rEdge - 132.0f;
-            p.drawText(trW(uiLang_, StrId::SetLibQualShort), ui::text::caption(), D2D1::RectF(qx, y1, qx + 28.0f, y1 + 17.0f), p.br.muted.Get());
-            p.drawMeterDots(qx + 29.0f, y1 + 6.0f, spec.qualityStars, 5, p.br.accent.Get());
-            p.drawText(trW(uiLang_, StrId::SetLibSpdShort), ui::text::caption(), D2D1::RectF(qx + 68.0f, y1, qx + 96.0f, y1 + 17.0f), p.br.muted.Get());
-            p.drawMeterDots(qx + 97.0f, y1 + 6.0f, spec.speedStars, 5, p.br.success.Get());
+            // Row 3: Wrapped description
+            RectF rDesc{ inner.left, cs.nextY(8.0f), inner.right, inner.bottom - 36.0f };
+            p.drawText(localizedModelSummary(uiLang_, spec.id, spec.summary), ui::text::captionWrap(), rDesc, p.br.muted.Get());
 
-            float y2 = y1 + 25.0f;
-            p.drawText(localizedModelSummary(uiLang_, spec.id, spec.summary), ui::text::captionWrap(),
-                       D2D1::RectF(x, y2, rEdge, cl.cardRect.bottom - 50.0f), p.br.muted.Get());
-
-            float fy = cl.cardRect.bottom - 44.0f;
+            // Row 4: Footer action / status
+            RectF footRow{ inner.left, inner.bottom - 30.0f, inner.right, inner.bottom };
+            float footMid = (footRow.top + footRow.bottom) * 0.5f;
             if (cl.isDownloading) {
                 float pct = (dlSnap_.totalBytes > 0)
                     ? static_cast<float>(static_cast<double>(dlSnap_.downloadedBytes) / static_cast<double>(dlSnap_.totalBytes))
                     : 0.0f;
                 int pctInt = static_cast<int>(std::round(pct * 100.0f));
-                std::wstring dlInfo = std::to_wstring(pctInt) + L"%  \x00B7  " +
+                std::wstring dlInfo = std::to_wstring(pctInt) + L"% \x00B7 " +
                                       utf8ToWide(formatBytesHuman(dlSnap_.downloadedBytes));
                 std::wstring spd = ui::formatSpeed(dlSnap_.bytesPerSec);
-                if (!spd.empty()) dlInfo += L"  \x00B7  " + spd;
-                p.drawText(dlInfo, ui::text::caption(),
-                           D2D1::RectF(x, fy - 2.0f, cl.actionBtnRect.left - 10.0f, fy + 14.0f), p.br.accentTxt.Get());
+                if (!spd.empty()) dlInfo += L" \x00B7 " + spd;
+                p.drawVCentered(dlInfo, ui::text::caption(),
+                                { footRow.left, footRow.top, cl.actionBtnRect.left - 12.0f, footRow.top + 16.0f },
+                                p.br.accentTxt.Get());
                 p.drawProgressBar(cl.progressBarRect, pct);
                 p.drawSecondaryBtn(cl.actionBtnRect, trW(uiLang_, StrId::Cancel),
                                    isTargetHovered(ACT_CATALOG_CANCEL_DL, cl.catalogIdx, spec.id), true, true);
             } else if (cl.isInstalled) {
-                p.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x + 4.5f, fy + 14.0f), 3.5f, 3.5f), p.br.success.Get());
-                std::wstring instLbl = trFmtW(uiLang_, StrId::SetLibOnDiskFmt, utf8ToWide(formatBytesHuman(cl.installedBytes)));
-                p.drawVCentered(instLbl, ui::text::caption(),
-                                { x + 13.0f, fy, rEdge - 118.0f, fy + 28.0f }, p.br.muted.Get());
-
+                p.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(footRow.left + 4.0f, footMid), 3.5f, 3.5f), p.br.success.Get());
                 std::wstring statusBadge = cl.isInUseVision
                     ? trW(uiLang_, savedTidCat.empty() ? StrId::SetLibInUseActive : StrId::SetLibInUseVision)
                     : trW(uiLang_, cl.isInUseTranslate ? StrId::SetLibInUseMt : StrId::SetDictInstalledBadge);
                 float bw = p.measureBadgeW(statusBadge);
-                p.drawPill(rEdge - bw, fy + 4.0f, statusBadge,
-                           inUse ? p.br.successSoft.Get() : p.br.inset.Get(),
-                           inUse ? p.br.success.Get() : p.br.insetBorder.Get(),
-                           inUse ? p.br.success.Get() : p.br.sec.Get());
+                std::wstring instLbl = trFmtW(uiLang_, StrId::SetLibOnDiskFmt, utf8ToWide(formatBytesHuman(cl.installedBytes)));
+                p.drawVCentered(instLbl, ui::text::caption(),
+                                { footRow.left + 13.0f, footRow.top, footRow.right - bw - 10.0f, footRow.bottom }, p.br.muted.Get());
+                p.drawPillCenteredY(footRow.right - bw, footMid, statusBadge,
+                                    inUse ? p.br.successSoft.Get() : p.br.inset.Get(),
+                                    inUse ? p.br.successBd.Get() : p.br.insetBorder.Get(),
+                                    inUse ? p.br.success.Get() : p.br.sec.Get());
             } else {
                 p.drawVCentered(utf8ToWide(spec.hardwareHint), ui::text::caption(),
-                                { x, fy, cl.actionBtnRect.left - 8.0f, fy + 28.0f }, p.br.muted.Get());
+                                { footRow.left, footRow.top, cl.actionBtnRect.left - 10.0f, footRow.bottom }, p.br.muted.Get());
                 bool busy = dlSnap_.active;
                 bool hov = !busy && isTargetHovered(ACT_CATALOG_DOWNLOAD, cl.catalogIdx, spec.id);
                 std::wstring dlBtn = busy
@@ -404,13 +433,8 @@ void SettingsWindow::renderLibraryTab(const ui::UiPainter& p, const LayoutMetric
     } else {
         // Hugging Face Market Download
         p.drawCard(rMarketCard_);
-        p.drawText(trW(uiLang_, StrId::SetSecHfMarket), ui::text::section(),
-                   D2D1::RectF(m.ix, rMarketCard_.top + kCardPadY, m.ix + 340.0f, rMarketCard_.top + kCardPadY + 16.0f),
-                   p.br.accentTxt.Get());
-        p.drawText(trW(uiLang_, StrId::SetHfMarketSub),
-                   ui::text::caption(),
-                   D2D1::RectF(m.ix, rMarketCard_.top + kCardPadY + 16.0f, m.ix + m.innerW, rMarketCard_.top + kCardPadY + 34.0f),
-                   p.br.muted.Get());
+        p.drawSectionLabel(rMarketSec_, trW(uiLang_, StrId::SetSecHfMarket));
+        p.drawVCentered(trW(uiLang_, StrId::SetHfMarketSub), ui::text::caption(), rMarketSub_, p.br.muted.Get());
 
         p.drawInputFrame(rEdMarketQuery_, edMarketQuery_, nullptr);
         for (const auto& t : targets_) {
@@ -420,18 +444,16 @@ void SettingsWindow::renderLibraryTab(const ui::UiPainter& p, const LayoutMetric
             }
         }
 
-        if (!marketStatus_.empty()) {
+        if (!marketStatus_.empty() && !rMarketStatus_.empty()) {
             ID2D1Brush* sb = (marketStatusKind_ == 2) ? p.br.success.Get()
                            : ((marketStatusKind_ == 3) ? p.br.warning.Get() : p.br.accentTxt.Get());
-            p.drawText(marketStatus_, ui::text::caption(),
-                       D2D1::RectF(m.ix, rEdMarketQuery_.bottom + 8.0f, m.ix + m.innerW, rEdMarketQuery_.bottom + 26.0f), sb);
+            p.drawVCentered(marketStatus_, ui::text::caption(), rMarketStatus_, sb);
         }
 
         if (marketInspect_.ok && !marketInspect_.modelFiles.empty()) {
-            float ry = rEdMarketQuery_.bottom + (marketStatus_.empty() ? 10.0f : 32.0f);
-            std::wstring rHead = utf8ToWide(marketInspect_.repoId) + L"  \x00B7  " +
+            std::wstring rHead = utf8ToWide(marketInspect_.repoId) + L" \x00B7 " +
                                  ui::formatDownloadsCompact(marketInspect_.downloads);
-            p.drawText(rHead, ui::text::caption(true), D2D1::RectF(m.ix, ry, m.ix + m.innerW, ry + 20.0f), p.br.primary.Get());
+            p.drawVCentered(rHead, ui::text::caption(true), rMarketInspectHdr_, p.br.primary.Get());
 
             if (!rMarketVisionToggle_.empty()) {
                 const auto& mm = marketInspect_.mmprojFiles[std::max(0, marketInspect_.defaultMmprojIdx)];
@@ -441,8 +463,7 @@ void SettingsWindow::renderLibraryTab(const ui::UiPainter& p, const LayoutMetric
             }
             if (!rMarketMtToggle_.empty()) {
                 std::wstring mtLbl = trW(uiLang_, StrId::SetToggleDedicatedMt);
-                p.drawToggle(rMarketMtToggle_, marketDedicatedMt_, isTargetHovered(ACT_MARKET_TOGGLE_MT),
-                             mtLbl.c_str());
+                p.drawToggle(rMarketMtToggle_, marketDedicatedMt_, isTargetHovered(ACT_MARKET_TOGGLE_MT), mtLbl.c_str());
             }
 
             for (const auto& qr : marketQuantRows_) {
@@ -450,18 +471,19 @@ void SettingsWindow::renderLibraryTab(const ui::UiPainter& p, const LayoutMetric
                 bool sel = (qr.index == selectedQuantIdx_);
                 bool hov = isTargetHovered(ACT_MARKET_SELECT_QUANT, qr.index);
                 D2D1_ROUNDED_RECT qrr = D2D1::RoundedRect(
-                    D2D1::RectF(qr.rowRect.left, qr.rowRect.top, qr.rowRect.right, qr.rowRect.bottom), 7.0f, 7.0f);
-                p.rt->FillRoundedRectangle(qrr, sel ? p.br.accentSoft.Get() : (hov ? p.br.ctrl.Get() : p.br.inset.Get()));
+                    D2D1::RectF(qr.rowRect.left, qr.rowRect.top, qr.rowRect.right, qr.rowRect.bottom),
+                    ui::kRadiusControl, ui::kRadiusControl);
+                p.rt->FillRoundedRectangle(qrr, sel ? p.br.accentSoft.Get() : (hov ? p.br.ctrlHover.Get() : p.br.inset.Get()));
                 p.rt->DrawRoundedRectangle(qrr, sel ? p.br.accentBd.Get() : p.br.insetBorder.Get(), 1.0f);
 
-                p.drawVCentered(utf8ToWide(opt.quantLabel), ui::text::caption(true),
-                                { qr.rowRect.left + 12.0f, qr.rowRect.top, qr.rowRect.left + 130.0f, qr.rowRect.bottom },
+                ui::HStack qRow(ui::insetRect(qr.rowRect, 12.0f, 0.0f), 10.0f);
+                RectF qLblR = qRow.takeLeft(116.0f);
+                RectF qSzR = qRow.takeRight(76.0f);
+                RectF qFileR = qRow.takeRemaining();
+                p.drawVCentered(utf8ToWide(opt.quantLabel), ui::text::caption(true), qLblR,
                                 sel ? p.br.accentTxt.Get() : p.br.primary.Get());
-                p.drawVCentered(utf8ToWide(opt.filename), ui::text::caption(),
-                                { qr.rowRect.left + 132.0f, qr.rowRect.top, qr.rowRect.right - 92.0f, qr.rowRect.bottom },
-                                p.br.muted.Get());
-                p.drawVCentered(utf8ToWide(formatBytesHuman(opt.sizeBytes)), ui::text::caption(true),
-                                { qr.rowRect.right - 90.0f, qr.rowRect.top, qr.rowRect.right - 12.0f, qr.rowRect.bottom },
+                p.drawVCentered(utf8ToWide(opt.filename), ui::text::caption(), qFileR, p.br.muted.Get());
+                p.drawVCentered(utf8ToWide(formatBytesHuman(opt.sizeBytes)), ui::text::caption(true), qSzR,
                                 p.br.sec.Get(), DWRITE_TEXT_ALIGNMENT_TRAILING);
             }
 
@@ -470,12 +492,14 @@ void SettingsWindow::renderLibraryTab(const ui::UiPainter& p, const LayoutMetric
                     ? static_cast<float>(static_cast<double>(dlSnap_.downloadedBytes) / static_cast<double>(dlSnap_.totalBytes))
                     : 0.0f;
                 std::wstring dlTxt = utf8ToWide(dlSnap_.stageText) + L" (" + std::to_wstring(static_cast<int>(std::round(pct * 100.0f))) + L"%)";
-                p.drawText(dlTxt, ui::text::caption(),
-                           D2D1::RectF(m.ix, rMarketDownloadBtn_.top, m.ix + m.innerW - 96.0f, rMarketDownloadBtn_.top + 16.0f),
-                           p.br.accentTxt.Get());
-                p.drawProgressBar({ m.ix, rMarketDownloadBtn_.top + 20.0f, m.ix + m.innerW - 96.0f, rMarketDownloadBtn_.top + 28.0f }, pct);
-                p.drawSecondaryBtn({ m.ix + m.innerW - 84.0f, rMarketDownloadBtn_.top, m.ix + m.innerW, rMarketDownloadBtn_.bottom },
-                                   trW(uiLang_, StrId::Cancel), isTargetHovered(ACT_CATALOG_CANCEL_DL), true, true);
+                ui::TwoLineSlot dlLines = ui::layoutTwoLines(rMarketDownloadBtn_, 16.0f, 7.0f, 5.0f);
+                p.drawVCentered(dlTxt, ui::text::caption(), dlLines.line1, p.br.accentTxt.Get());
+                p.drawProgressBar(dlLines.line2, pct);
+                for (const auto& t : targets_) {
+                    if (t.kind == ACT_CATALOG_CANCEL_DL) {
+                        p.drawSecondaryBtn(t.rect, trW(uiLang_, StrId::Cancel), isTargetHovered(ACT_CATALOG_CANCEL_DL), true, true);
+                    }
+                }
             } else if (!rMarketDownloadBtn_.empty()) {
                 int qi = std::max(0, std::min<int>(selectedQuantIdx_, static_cast<int>(marketInspect_.modelFiles.size()) - 1));
                 uint64_t tot = marketInspect_.modelFiles[qi].sizeBytes;
@@ -490,8 +514,9 @@ void SettingsWindow::renderLibraryTab(const ui::UiPainter& p, const LayoutMetric
                 const auto& h = marketSearchHits_[hr.index];
                 bool hov = isTargetHovered(ACT_MARKET_INSPECT_HIT, hr.index, h.repoId);
                 D2D1_ROUNDED_RECT hrr = D2D1::RoundedRect(
-                    D2D1::RectF(hr.rowRect.left, hr.rowRect.top, hr.rowRect.right, hr.rowRect.bottom), 7.0f, 7.0f);
-                p.rt->FillRoundedRectangle(hrr, hov ? p.br.ctrl.Get() : p.br.inset.Get());
+                    D2D1::RectF(hr.rowRect.left, hr.rowRect.top, hr.rowRect.right, hr.rowRect.bottom),
+                    ui::kRadiusControl, ui::kRadiusControl);
+                p.rt->FillRoundedRectangle(hrr, hov ? p.br.ctrlHover.Get() : p.br.inset.Get());
                 p.rt->DrawRoundedRectangle(hrr, p.br.insetBorder.Get(), 1.0f);
 
                 p.drawVCentered(utf8ToWide(h.repoId), ui::text::body(),

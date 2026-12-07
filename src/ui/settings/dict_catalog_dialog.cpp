@@ -213,49 +213,53 @@ void DictCatalogDialog::onComputeLayout() {
     auto addT = [&](int k, const RectF& r, int idx = -1) { targets_.push_back({ k, idx, r }); };
 
     const float padX = 22.0f;
-    const float iw = clientW_ - padX * 2.0f;
-    float y = 16.0f;
+    ui::VStack page(padX, 14.0f, clientW_ - padX * 2.0f, 14.0f);
 
-    // Subtitle line + live catalog count badge at top
-    y += 28.0f;
+    // Header subtitle + catalog count badge row
+    rHeaderRow_ = page.take(24.0f);
 
     // Filter Card (Source picker <-> Target picker + Search input)
     {
-        float cTop = y;
-        float ix = padX + 18.0f;
-        float innerW = iw - 36.0f;
-        float py = cTop + 36.0f;
+        ui::CardBuilder card(page, 18.0f, 16.0f, 12.0f);
+        auto& body = card.body();
 
-        float swapW = 38.0f;
-        float gap = 12.0f;
-        float pickW = std::floor((innerW - swapW - gap * 2.0f) * 0.5f);
-        rSourcePicker_ = { ix, py, ix + pickW, py + 34.0f };
-        rSwapBtn_      = { rSourcePicker_.right + gap, py, rSourcePicker_.right + gap + swapW, py + 34.0f };
-        rTargetPicker_ = { rSwapBtn_.right + gap, py, ix + innerW, py + 34.0f };
+        float pickFieldH = ui::labeledFieldHeight(ui::kInputH);
+        RectF row1 = body.take(pickFieldH);
+        const float swapW = 36.0f;
+        const float gap = 12.0f;
+        float pickW = std::floor((row1.width() - swapW - gap * 2.0f) * 0.5f);
+        RectF srcSlot{ row1.left, row1.top, row1.left + pickW, row1.bottom };
+        RectF tgtSlot{ row1.left + pickW + gap + swapW + gap, row1.top, row1.right, row1.bottom };
+        fSourcePicker_ = ui::makeLabeledField(srcSlot, ui::kInputH);
+        fTargetPicker_ = ui::makeLabeledField(tgtSlot, ui::kInputH);
+        rSourcePicker_ = fSourcePicker_.control;
+        rTargetPicker_ = fTargetPicker_.control;
+        rSwapBtn_ = { rSourcePicker_.right + gap, rSourcePicker_.top,
+                      rSourcePicker_.right + gap + swapW, rSourcePicker_.bottom };
         addT(DACT_SOURCE_DROP, rSourcePicker_);
         addT(DACT_SWAP_LANGS,  rSwapBtn_);
         addT(DACT_TARGET_DROP, rTargetPicker_);
 
-        float sy = py + 34.0f + 14.0f;
-        float showAllW = 96.0f;
-        rEdSearch_ = { ix, sy, ix + innerW - showAllW - 10.0f, sy + 32.0f };
-        rShowAllBtn_ = { ix + innerW - showAllW, sy, ix + innerW, sy + 32.0f };
+        RectF row2 = body.take(ui::kControlH);
+        ui::HStack sRow(row2, 10.0f);
+        float showAllW = measureBtnW(trW(uiLang_, StrId::DlgDictShowAllBtn), 92.0f, 14.0f);
+        rShowAllBtn_ = sRow.takeRight(showAllW, ui::kControlH);
+        rEdSearch_ = sRow.takeRemaining(ui::kControlH);
         addT(DACT_SHOW_ALL, rShowAllBtn_);
 
-        rFilterCard_ = { padX, cTop, padX + iw, sy + 32.0f + 16.0f };
-        y = rFilterCard_.bottom + 16.0f;
+        rFilterCard_ = card.finish();
     }
 
     // Scrollable dictionary list viewport
     float footTop = clientH_ - kModalDlgFooterH;
-    rListView_ = { padX, y, padX + iw, footTop - 12.0f };
+    rListView_ = { padX, page.bottom() + 14.0f, clientW_ - padX, footTop - 12.0f };
 
     float viewH = std::max(60.0f, rListView_.height());
     if (filtered_.empty()) {
         listContentH_ = viewH;
         maxScrollY_ = 0.0f;
         scrollY_ = 0.0f;
-        float bw = 128.0f;
+        float bw = measureBtnW(trW(uiLang_, StrId::DlgDictShowAllBtn), 118.0f, 16.0f);
         float cx = (rListView_.left + rListView_.right) * 0.5f;
         float by = rListView_.top + viewH * 0.5f + 26.0f;
         addT(DACT_SHOW_ALL, { cx - bw * 0.5f, by, cx + bw * 0.5f, by + 30.0f });
@@ -266,6 +270,10 @@ void DictCatalogDialog::onComputeLayout() {
         scrollY_ = std::max(0.0f, std::min(maxScrollY_, scrollY_));
 
         float sbReserve = (maxScrollY_ > 1.0f) ? 10.0f : 0.0f;
+        float actionBtnW = std::max({
+            measureBtnW(trW(uiLang_, StrId::Download), 98.0f, 14.0f),
+            measureBtnW(trW(uiLang_, StrId::Cancel), 84.0f, 14.0f)
+        });
         float ry = rListView_.top + 2.0f - scrollY_;
         for (int i = 0; i < static_cast<int>(filtered_.size()); ++i) {
             const auto& spec = filtered_[i];
@@ -276,23 +284,20 @@ void DictCatalogDialog::onComputeLayout() {
             rl.isDownloading = (dlSnap_.active && dlSnap_.dictId == spec.id);
             rl.isInstalled = isSpecInstalled(spec);
 
-            float btnY = rr.top + (kRowH - 28.0f) * 0.5f;
-            rl.btnRect = { rr.right - 114.0f, btnY, rr.right - 10.0f, btnY + 28.0f };
+            RectF inner = ui::insetRect(rr, 14.0f, 0.0f);
+            ui::HStack rh(inner, 14.0f);
+            rl.btnRect = rh.takeRight(actionBtnW, 30.0f, ui::VAlign::Center);
             if (rl.isDownloading) {
-                rl.barRect = { rr.left + 12.0f, rr.bottom - 14.0f, rl.btnRect.left - 14.0f, rr.bottom - 7.0f };
+                rl.barRect = { inner.left, rr.bottom - 14.0f, rl.btnRect.left - 14.0f, rr.bottom - 7.0f };
             }
 
-            // Only register clickable hit targets for visible rows inside viewport
             if (rr.bottom > rListView_.top && rr.top < rListView_.bottom) {
                 RectF clippedBtn = rl.btnRect;
                 clippedBtn.top = std::max(clippedBtn.top, rListView_.top);
                 clippedBtn.bottom = std::min(clippedBtn.bottom, rListView_.bottom);
                 if (clippedBtn.bottom > clippedBtn.top) {
-                    if (rl.isDownloading) {
-                        addT(DACT_CANCEL_ROW, clippedBtn, i);
-                    } else if (!rl.isInstalled) {
-                        addT(DACT_DOWNLOAD_ROW, clippedBtn, i);
-                    }
+                    if (rl.isDownloading) addT(DACT_CANCEL_ROW, clippedBtn, i);
+                    else if (!rl.isInstalled) addT(DACT_DOWNLOAD_ROW, clippedBtn, i);
                 }
             }
 
@@ -301,10 +306,13 @@ void DictCatalogDialog::onComputeLayout() {
         }
     }
 
-    // Footer buttons
-    float btnY = footTop + (kModalDlgFooterH - 32.0f) * 0.5f;
-    addT(DACT_IMPORT_LOCAL, { padX, btnY, padX + 158.0f, btnY + 32.0f });
-    addT(DACT_DONE,         { clientW_ - padX - 96.0f, btnY, clientW_ - padX, btnY + 32.0f });
+    // Footer buttons via HStack
+    ui::HStack foot({ padX, footTop, clientW_ - padX, clientH_ }, 12.0f);
+    float importW = measureBtnW(trW(uiLang_, StrId::DlgDictImportLocalBtn), 136.0f, 16.0f);
+    float doneW = measureBtnW(trW(uiLang_, StrId::Done), 92.0f, 18.0f);
+    addT(DACT_IMPORT_LOCAL, foot.takeLeft(importW, ui::kButtonLgH, ui::VAlign::Center));
+    addT(DACT_DONE,         foot.takeRight(doneW, ui::kButtonLgH, ui::VAlign::Center));
+    rFooterNotice_ = foot.takeRemaining();
 }
 
 void DictCatalogDialog::onPositionEdits() {
@@ -314,31 +322,33 @@ void DictCatalogDialog::onPositionEdits() {
 }
 
 void DictCatalogDialog::onRender(const ui::UiPainter& p) {
-    const float padX = 22.0f;
-
-    // Header subtitle + catalog count badge
-    std::wstring badgeTxt = catalogLoading_
-        ? trW(uiLang_, StrId::DlgDictLoadingMore)
-        : trFmtW(uiLang_, StrId::DlgDictCatalogCountFmt, std::to_wstring(fullCatalog_.size()));
-    float badgeW = p.measureBadgeW(badgeTxt);
-    p.drawVCentered(trW(uiLang_, StrId::DlgDictSub), ui::text::caption(),
-                    { padX, 12.0f, clientW_ - padX - badgeW - 14.0f, 38.0f }, p.br.sec.Get());
-    p.drawPill(clientW_ - padX - badgeW, 14.0f, badgeTxt,
-               liveCatalogLoaded_ ? p.br.accentSoft.Get() : p.br.ctrl.Get(),
-               liveCatalogLoaded_ ? p.br.accentBd.Get() : p.br.border.Get(),
-               liveCatalogLoaded_ ? p.br.accentTxt.Get() : p.br.muted.Get());
+    // Header subtitle + catalog count badge optically centered on shared row
+    {
+        std::wstring badgeTxt = catalogLoading_
+            ? trW(uiLang_, StrId::DlgDictLoadingMore)
+            : trFmtW(uiLang_, StrId::DlgDictCatalogCountFmt, std::to_wstring(fullCatalog_.size()));
+        float badgeW = p.measureBadgeW(badgeTxt);
+        float hdrMid = (rHeaderRow_.top + rHeaderRow_.bottom) * 0.5f;
+        p.drawVCentered(trW(uiLang_, StrId::DlgDictSub), ui::text::caption(),
+                        { rHeaderRow_.left, rHeaderRow_.top, rHeaderRow_.right - badgeW - 12.0f, rHeaderRow_.bottom },
+                        p.br.sec.Get());
+        p.drawPillCenteredY(rHeaderRow_.right - badgeW, hdrMid, badgeTxt,
+                            liveCatalogLoaded_ ? p.br.accentSoft.Get() : p.br.ctrl.Get(),
+                            liveCatalogLoaded_ ? p.br.accentBd.Get() : p.br.border.Get(),
+                            liveCatalogLoaded_ ? p.br.accentTxt.Get() : p.br.muted.Get());
+    }
 
     // Filter card
-    p.drawCard(rFilterCard_, false, 12.0f);
+    p.drawCard(rFilterCard_);
     std::wstring srcLbl = trW(uiLang_, StrId::DlgDictSourceLang);
     std::wstring tgtLbl = trW(uiLang_, StrId::DlgDictTargetLang);
-    p.drawPickerBox(rSourcePicker_, srcLbl.c_str(),
-                    localizedDictLanguageName(uiLang_, sourceFilter_), L"",
-                    activeDrop_ == DropKind::Source, isTargetHovered(DACT_SOURCE_DROP));
+    p.drawLabeledPicker(fSourcePicker_, srcLbl.c_str(),
+                        localizedDictLanguageName(uiLang_, sourceFilter_), L"",
+                        activeDrop_ == DropKind::Source, isTargetHovered(DACT_SOURCE_DROP));
     p.drawSecondaryBtn(rSwapBtn_, L"\x21C4", isTargetHovered(DACT_SWAP_LANGS));
-    p.drawPickerBox(rTargetPicker_, tgtLbl.c_str(),
-                    localizedDictLanguageName(uiLang_, targetFilter_), L"",
-                    activeDrop_ == DropKind::Target, isTargetHovered(DACT_TARGET_DROP));
+    p.drawLabeledPicker(fTargetPicker_, tgtLbl.c_str(),
+                        localizedDictLanguageName(uiLang_, targetFilter_), L"",
+                        activeDrop_ == DropKind::Target, isTargetHovered(DACT_TARGET_DROP));
 
     p.drawInputFrame(rEdSearch_, edSearch_, nullptr);
     bool anyFilter = (!sourceFilter_.empty() || !targetFilter_.empty() || !searchQuery_.empty());
@@ -374,50 +384,56 @@ void DictCatalogDialog::onRender(const ui::UiPainter& p) {
             p.rt->FillRoundedRectangle(rrr, rl.isDownloading ? p.br.accentSoft.Get() : p.br.surface.Get());
             p.rt->DrawRoundedRectangle(rrr, rl.isDownloading ? p.br.accentBd.Get() : p.br.border.Get(), 1.0f);
 
-            float lx = rl.rowRect.left + 16.0f;
-            float ly = rl.rowRect.top + 11.0f;
+            RectF inner = ui::insetRect(rl.rowRect, 14.0f, 10.0f);
             float textRight = rl.btnRect.left - 14.0f;
+            RectF leftArea{ inner.left, inner.top, textRight, inner.bottom };
+            ui::TwoLineSlot lines = ui::layoutTwoLines(leftArea, 20.0f, 16.0f, 5.0f);
+            float line1Mid = (lines.line1.top + lines.line1.bottom) * 0.5f;
+            float rowMid = (rl.rowRect.top + rl.rowRect.bottom) * 0.5f;
 
-            // Source -> Target badge
+            // Line 1: [EN -> ZH/EN] badge + Name + [meta pill], all optically aligned on line1Mid!
             std::wstring pairBadge = upperCodeW(spec.sourceLang) + L" \x2192 " + upperCodeW(spec.targetLang);
             if (!spec.altTargetLang.empty()) pairBadge += L"/" + upperCodeW(spec.altTargetLang);
-            float pairW = p.drawPill(lx, ly + 1.0f, pairBadge, p.br.lemmaBg.Get(), p.br.lemmaBd.Get(), p.br.lemmaTxt.Get());
+            float pairW = p.drawPillCenteredY(lines.line1.left, line1Mid, pairBadge,
+                                              p.br.lemmaBg.Get(), p.br.lemmaBd.Get(), p.br.lemmaTxt.Get());
 
-            float nameX = lx + pairW + 8.0f;
+            float nameX = lines.line1.left + pairW + 8.0f;
             std::wstring nameW = utf8ToWide(spec.displayName);
-            float nameWpx = p.measureTextW(nameW, ui::text::body(true), std::max(80.0f, textRight - nameX - 110.0f));
-            p.drawText(nameW, ui::text::body(true), D2D1::RectF(nameX, ly, textRight - 104.0f, ly + 20.0f), p.br.primary.Get());
-
-            float pillX = nameX + std::min(220.0f, nameWpx) + 8.0f;
             std::wstring meta = localizedDictWordsLabel(uiLang_, spec.approxHeadwords, spec.approxEntriesLabel) +
                                 L" \x00B7 " + utf8ToWide(formatBytesHuman(spec.approxDownloadBytes));
             float metaW = p.measureBadgeW(meta);
-            if (pillX + metaW < textRight) {
-                p.drawPill(pillX, ly + 1.0f, meta, p.br.ctrl.Get(), p.br.border.Get(), p.br.muted.Get());
+            float maxNameW = std::max(80.0f, lines.line1.right - nameX - metaW - 10.0f);
+            float nameWpx = std::min(maxNameW, p.measureTextW(nameW, ui::text::body(true), maxNameW));
+            p.drawVCentered(nameW, ui::text::body(true),
+                            { nameX, lines.line1.top, nameX + nameWpx + 2.0f, lines.line1.bottom }, p.br.primary.Get());
+
+            float pillX = nameX + nameWpx + 8.0f;
+            if (pillX + metaW <= lines.line1.right) {
+                p.drawPillCenteredY(pillX, line1Mid, meta, p.br.ctrl.Get(), p.br.border.Get(), p.br.muted.Get());
             }
 
             if (rl.isDownloading) {
                 float pct = (dlSnap_.totalBytes > 0)
                     ? static_cast<float>(static_cast<double>(dlSnap_.downloadedBytes) / static_cast<double>(dlSnap_.totalBytes))
                     : 0.1f;
-                std::wstring st = localizeStageText(uiLang_, dlSnap_.stageText) + L"  " +
+                std::wstring st = localizeStageText(uiLang_, dlSnap_.stageText) + L" " +
                                   std::to_wstring(static_cast<int>(std::round(pct * 100.0f))) + L"%";
                 std::wstring spd = ui::formatSpeed(dlSnap_.bytesPerSec);
                 if (!spd.empty()) st += L" \x00B7 " + spd;
-                p.drawText(st, ui::text::caption(), D2D1::RectF(lx, ly + 23.0f, textRight, ly + 39.0f), p.br.accentTxt.Get());
+                p.drawVCentered(st, ui::text::caption(), lines.line2, p.br.accentTxt.Get());
                 p.drawProgressBar(rl.barRect, pct);
                 p.drawSecondaryBtn(rl.btnRect, trW(uiLang_, StrId::Cancel),
                                    isTargetHovered(DACT_CANCEL_ROW, rl.filteredIdx), true, true);
             } else if (rl.isInstalled) {
-                p.drawText(localizedDictSummary(uiLang_, spec.id, spec.approxHeadwords, spec.summary), ui::text::caption(),
-                           D2D1::RectF(lx, ly + 26.0f, textRight, rl.rowRect.bottom - 6.0f), p.br.muted.Get());
+                p.drawVCentered(localizedDictSummary(uiLang_, spec.id, spec.approxHeadwords, spec.summary),
+                                ui::text::caption(), lines.line2, p.br.muted.Get());
                 std::wstring badge = trW(uiLang_, StrId::SetDictInstalledBadge);
                 float bw = p.measureBadgeW(badge);
-                p.drawPill(rl.btnRect.right - bw, rl.btnRect.top + 4.0f, badge,
-                           p.br.successSoft.Get(), p.br.success.Get(), p.br.success.Get());
+                p.drawPillCenteredY(rl.btnRect.right - bw, rowMid, badge,
+                                    p.br.successSoft.Get(), p.br.successBd.Get(), p.br.success.Get());
             } else {
-                p.drawText(localizedDictSummary(uiLang_, spec.id, spec.approxHeadwords, spec.summary), ui::text::caption(),
-                           D2D1::RectF(lx, ly + 26.0f, textRight, rl.rowRect.bottom - 6.0f), p.br.muted.Get());
+                p.drawVCentered(localizedDictSummary(uiLang_, spec.id, spec.approxHeadwords, spec.summary),
+                                ui::text::caption(), lines.line2, p.br.muted.Get());
                 bool busy = dlSnap_.active;
                 bool hov = !busy && isTargetHovered(DACT_DOWNLOAD_ROW, rl.filteredIdx);
                 p.drawPrimaryBtn(rl.btnRect, busy ? trW(uiLang_, StrId::Busy) : trW(uiLang_, StrId::Download), hov, !busy);
@@ -426,18 +442,7 @@ void DictCatalogDialog::onRender(const ui::UiPainter& p) {
     }
     p.rt->PopAxisAlignedClip();
 
-    // Scrollbar thumb
-    if (maxScrollY_ > 1.0f) {
-        float viewH = std::max(1.0f, rListView_.height());
-        float trackTop = rListView_.top + 4.0f;
-        float trackH = std::max(24.0f, viewH - 8.0f);
-        float thumbH = std::max(28.0f, trackH * (viewH / listContentH_));
-        float thumbY = trackTop + (scrollY_ / maxScrollY_) * (trackH - thumbH);
-        ComPtr<ID2D1SolidColorBrush> sbBr;
-        p.rt->CreateSolidColorBrush(p.pal.scrollThumb, &sbBr);
-        p.rt->FillRoundedRectangle(D2D1::RoundedRect(
-            D2D1::RectF(rListView_.right - 6.0f, thumbY, rListView_.right - 2.0f, thumbY + thumbH), 2.0f, 2.0f), sbBr.Get());
-    }
+    p.drawScrollbar(rListView_, scrollY_, maxScrollY_, listContentH_);
 
     // Footer
     float footTop = clientH_ - kModalDlgFooterH;
@@ -448,8 +453,7 @@ void DictCatalogDialog::onRender(const ui::UiPainter& p) {
             if (!noticeText_.empty()) {
                 ID2D1Brush* nb = (noticeKind_ == 2) ? p.br.success.Get()
                                : ((noticeKind_ == 3) ? p.br.warning.Get() : p.br.accentTxt.Get());
-                p.drawVCentered(noticeText_, ui::text::caption(),
-                                { t.rect.right + 12.0f, footTop, clientW_ - 124.0f, clientH_ }, nb);
+                p.drawVCentered(noticeText_, ui::text::caption(), rFooterNotice_, nb);
             }
         } else if (t.kind == DACT_DONE) {
             p.drawPrimaryBtn(t.rect, trW(uiLang_, StrId::Done), isTargetHovered(DACT_DONE));
@@ -520,7 +524,7 @@ void DictCatalogDialog::renderDropOverlay(const ui::UiPainter& p) const {
     D2D1_ROUNDED_RECT drr = D2D1::RoundedRect(
         D2D1::RectF(dropRect_.left, dropRect_.top, dropRect_.right, dropRect_.bottom), ui::kRadiusInset, ui::kRadiusInset);
     p.rt->FillRoundedRectangle(drr, p.br.surface.Get());
-    p.rt->DrawRoundedRectangle(drr, p.br.accentBd.Get(), 1.0f);
+    p.rt->DrawRoundedRectangle(drr, p.br.border.Get(), 1.0f);
 
     p.rt->PushAxisAlignedClip(
         D2D1::RectF(dropRect_.left + 2.0f, dropRect_.top + 3.0f, dropRect_.right - 2.0f, dropRect_.bottom - 3.0f),

@@ -112,9 +112,29 @@ private:
     HWND edHfToken_ = nullptr;
 
     RectF rCardRuntime_{};
+    RectF rSecRuntime_{};
+    RectF rHwHint1_{};
+    RectF rHwHint2_{};
+
     RectF rCardVision_{};
+    RectF rSecVision_{};
+    RectF rTimeoutRowLbl_{};
+
     RectF rCardHf_{};
-    RectF rHwHint_{};
+    RectF rSecHf_{};
+
+    RectF rFooterStatus_{};
+
+    ui::LabeledField fGpuLayers_{};
+    ui::LabeledField fCtxSize_{};
+    ui::LabeledField fPort_{};
+    ui::LabeledField fTransPort_{};
+    ui::LabeledField fDevice_{};
+    ui::LabeledField fFlashAttn_{};
+    ui::LabeledField fCpuThreads_{};
+    ui::LabeledField fServerExe_{};
+    ui::LabeledField fHfMirror_{};
+    ui::LabeledField fHfToken_{};
 
     RectF rEdGpuLayers_{};
     RectF rEdCtxSize_{};

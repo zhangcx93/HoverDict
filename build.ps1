@@ -52,7 +52,23 @@ if (Test-Path $exe) {
     $relDir = Join-Path $Root "release"
     if (Test-Path $relDir) {
         Stop-RunningHoverDict
-        Copy-Item $exe (Join-Path $relDir "HoverDict.exe") -Force
+        $relExePath = Join-Path $relDir "HoverDict.exe"
+        Copy-Item $exe $relExePath -Force
+        # Notify Windows Shell / Task Manager to refresh any cached icon for release\HoverDict.exe
+        try {
+            Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class ShellIconNotify {
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    public static extern void SHChangeNotify(int wEventId, uint uFlags, string dwItem1, IntPtr dwItem2);
+    [DllImport("shell32.dll")]
+    public static extern void SHChangeNotify(int wEventId, uint uFlags, IntPtr dwItem1, IntPtr dwItem2);
+}
+"@ -ErrorAction SilentlyContinue
+            [ShellIconNotify]::SHChangeNotify(0x00002000, 0x0005, $relExePath, [IntPtr]::Zero) # SHCNE_UPDATEITEM | SHCNF_PATHW
+            [ShellIconNotify]::SHChangeNotify(0x08000000, 0x0000, [IntPtr]::Zero, [IntPtr]::Zero) # SHCNE_ASSOCCHANGED | SHCNF_IDLIST
+        } catch {}
     }
     $sizeKB = [math]::Round((Get-Item $exe).Length / 1024, 1)
     Write-Host "`nBuilt $exe ($sizeKB KB)" -ForegroundColor Green

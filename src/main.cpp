@@ -246,6 +246,7 @@ public:
         wc.lpfnWndProc = wndProc;
         wc.hInstance = hInst_;
         wc.lpszClassName = kControllerClass;
+        applyAppIconToWndClass(wc, hInst_);
         RegisterClassExW(&wc);
 
         // Top-level invisible controller window (receives WM_DISPLAYCHANGE, WM_SETTINGCHANGE,
@@ -253,6 +254,8 @@ public:
         ctrlHwnd_ = CreateWindowExW(WS_EX_TOOLWINDOW, kControllerClass, L"HoverDictCtrl", WS_POPUP,
                                     0, 0, 0, 0, nullptr, nullptr, hInst_, this);
         if (!ctrlHwnd_) return false;
+        if (wc.hIcon)   SendMessageW(ctrlHwnd_, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(wc.hIcon));
+        if (wc.hIconSm) SendMessageW(ctrlHwnd_, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(wc.hIconSm));
         WTSRegisterSessionNotification(ctrlHwnd_, NOTIFY_FOR_THIS_SESSION);
 
         if (!popup_.create(hInst_)) {
@@ -2121,6 +2124,7 @@ private:
                 return 0;
 
             case WM_SETTINGCHANGE:
+                tray_.updateThemeIcon();
                 mainWnd_.handleDisplayOrThemeChange();
                 return 0;
 

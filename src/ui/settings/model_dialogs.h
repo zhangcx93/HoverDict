@@ -51,6 +51,9 @@ private:
     HWND edModelPath_ = nullptr;
     HWND edMmprojPath_ = nullptr;
 
+    ui::LabeledField fName_{};
+    ui::LabeledField fModelPath_{};
+    ui::LabeledField fMmprojPath_{};
     RectF rEdName_{};
     RectF rEdModelPath_{};
     RectF rEdMmprojPath_{};

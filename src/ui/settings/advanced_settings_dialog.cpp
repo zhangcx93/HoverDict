@@ -67,7 +67,7 @@ bool AdvancedSettingsDialog::show(HINSTANCE hInst,
     bool ok = createModalWindow(hInst, owner,
                                 L"HoverDict_AdvSettingsDlg",
                                 dlgTitle.c_str(),
-                                648.0f, 678.0f, dark, uiLang_);
+                                660.0f, 704.0f, dark, uiLang_);
     if (ok && mailbox_) {
         mailbox_->hwnd.store(hwnd_, std::memory_order_release);
         if (!hwInv_.probed) {
@@ -137,89 +137,99 @@ void AdvancedSettingsDialog::onComputeLayout() {
     auto addT = [&](int k, const RectF& r, int idx = -1) { targets_.push_back({ k, idx, r }); };
 
     const float padX = 22.0f;
-    const float cardW = clientW_ - padX * 2.0f;
-    const float ix = padX + 20.0f;
-    const float iw = cardW - 40.0f;
-    const float gap = 12.0f;
-    float y = 18.0f;
+    const float gap = ui::kSpaceMD;
+    ui::VStack page(padX, 18.0f, clientW_ - padX * 2.0f, 14.0f);
 
     // Card 1: Built-in llama.cpp Acceleration & Runtime
     {
-        float cTop = y;
-        float cy = cTop + 40.0f;
-        float segH = 32.0f;
-        float sw = (iw - 6.0f) / 4.0f;
-        for (int i = 0; i < 4; ++i) {
-            addT(ADV_ACCEL_SEG, { ix + 3.0f + i * sw, cy + 3.0f, ix + 3.0f + (i + 1) * sw, cy + segH - 3.0f }, i);
-        }
-        cy += segH + 10.0f;
+        ui::CardBuilder card(page, 20.0f, 16.0f, 14.0f);
+        rSecRuntime_ = card.addSectionHeader();
+        auto& body = card.body();
 
-        rHwHint_ = { ix, cy, ix + iw, cy + 38.0f };
-        cy += 44.0f;
+        RectF segR = body.take(ui::kButtonLgH, 10.0f);
+        auto seg = ui::layoutSegmented(segR, 4);
+        for (int i = 0; i < 4; ++i) addT(ADV_ACCEL_SEG, seg.items[i], i);
 
-        cy += 22.0f;
-        float qW = std::floor((iw - gap * 3.0f) / 4.0f);
-        rEdGpuLayers_ = { ix, cy, ix + qW, cy + 32.0f };
-        rEdCtxSize_   = { ix + (qW + gap), cy, ix + (qW + gap) + qW, cy + 32.0f };
-        rEdPort_      = { ix + (qW + gap) * 2.0f, cy, ix + (qW + gap) * 2.0f + qW, cy + 32.0f };
-        rEdTransPort_ = { ix + (qW + gap) * 3.0f, cy, ix + iw, cy + 32.0f };
-        cy += 32.0f + 16.0f;
+        rHwHint1_ = body.take(16.0f, 8.0f);
+        rHwHint2_ = body.take(16.0f, 2.0f);
 
-        cy += 22.0f;
-        float devW = std::floor((iw - gap * 2.0f) * 0.44f);
-        float faW = std::floor((iw - gap * 2.0f) * 0.34f);
-        rEdDevice_ = { ix, cy, ix + devW, cy + 32.0f };
-        float faX = ix + devW + gap;
-        float faEach = (faW - 6.0f) / 3.0f;
-        for (int i = 0; i < 3; ++i) {
-            addT(ADV_FLASH_SEG, { faX + 3.0f + i * faEach, cy + 3.0f, faX + 3.0f + (i + 1) * faEach, cy + 29.0f }, i);
-        }
-        rEdCpuThreads_ = { faX + faW + gap, cy, ix + iw, cy + 32.0f };
-        cy += 32.0f + 16.0f;
+        float fieldH = ui::labeledFieldHeight(ui::kControlH);
+        auto row1 = ui::splitColumns(body.take(fieldH, 14.0f), 4, gap);
+        fGpuLayers_ = ui::makeLabeledField(row1[0], ui::kControlH);
+        fCtxSize_   = ui::makeLabeledField(row1[1], ui::kControlH);
+        fPort_      = ui::makeLabeledField(row1[2], ui::kControlH);
+        fTransPort_ = ui::makeLabeledField(row1[3], ui::kControlH);
+        rEdGpuLayers_ = fGpuLayers_.control;
+        rEdCtxSize_   = fCtxSize_.control;
+        rEdPort_      = fPort_.control;
+        rEdTransPort_ = fTransPort_.control;
 
-        cy += 22.0f;
-        float brW = 90.0f;
-        rEdServerExe_ = { ix, cy, ix + iw - brW - 10.0f, cy + 32.0f };
-        addT(ADV_BROWSE_EXE, { ix + iw - brW, cy, ix + iw, cy + 32.0f });
-        cy += 32.0f + 18.0f;
+        auto row2 = ui::splitWeighted(body.take(fieldH), { 0.44f, 0.34f, 0.22f }, gap);
+        fDevice_     = ui::makeLabeledField(row2[0], ui::kControlH);
+        fFlashAttn_  = ui::makeLabeledField(row2[1], ui::kControlH);
+        fCpuThreads_ = ui::makeLabeledField(row2[2], ui::kControlH);
+        rEdDevice_     = fDevice_.control;
+        rEdCpuThreads_ = fCpuThreads_.control;
+        auto faSeg = ui::layoutSegmented(fFlashAttn_.control, 3);
+        for (int i = 0; i < 3; ++i) addT(ADV_FLASH_SEG, faSeg.items[i], i);
 
-        rCardRuntime_ = { padX, cTop, padX + cardW, cy };
-        y = rCardRuntime_.bottom + 16.0f;
+        fServerExe_ = ui::makeLabeledField(body.take(fieldH), ui::kControlH);
+        ui::HStack exeRow(fServerExe_.control, 10.0f);
+        float brW = measureBtnW(trW(uiLang_, StrId::Browse), 88.0f, 16.0f);
+        addT(ADV_BROWSE_EXE, exeRow.takeRight(brW, ui::kControlH));
+        fServerExe_.control = exeRow.takeRemaining(ui::kControlH);
+        rEdServerExe_ = fServerExe_.control;
+
+        rCardRuntime_ = card.finish();
     }
 
-    // Card 2: Vision & Network
+    // Card 2: Vision & Network (two clean rows — zero truncation, zero floating label!)
     {
-        float cTop = y;
-        float cy = cTop + 46.0f;
-        float toW = 118.0f;
-        addT(ADV_TOGGLE_VISION, { ix, cy, ix + iw - toW - 18.0f, cy + 32.0f });
-        rEdTimeoutMs_ = { ix + iw - toW, cy, ix + iw, cy + 32.0f };
-        cy += 32.0f + 18.0f;
-        rCardVision_ = { padX, cTop, padX + cardW, cy };
-        y = rCardVision_.bottom + 16.0f;
+        ui::CardBuilder card(page, 20.0f, 16.0f, 12.0f);
+        rSecVision_ = card.addSectionHeader();
+        auto& body = card.body();
+
+        addT(ADV_TOGGLE_VISION, body.take(28.0f, 10.0f));
+
+        RectF toRow = body.take(ui::kControlH);
+        ui::HStack toH(toRow, 12.0f);
+        rEdTimeoutMs_ = toH.takeRight(124.0f, ui::kControlH);
+        rTimeoutRowLbl_ = toH.takeRemaining();
+
+        rCardVision_ = card.finish();
     }
 
     // Card 3: Hugging Face Model Downloads
     {
-        float cTop = y;
-        float cy = cTop + 44.0f;
-        addT(ADV_MIRROR_PRESET, { ix + iw - 216.0f, cTop + 12.0f, ix + iw - 110.0f, cTop + 34.0f }, 0);
-        addT(ADV_MIRROR_PRESET, { ix + iw - 102.0f, cTop + 12.0f, ix + iw,          cTop + 34.0f }, 1);
+        ui::CardBuilder card(page, 20.0f, 16.0f, 12.0f);
+        RectF hdrRow = card.body().take(24.0f);
+        ui::HStack hdrH(hdrRow, 8.0f);
+        float p1W = measureBtnW(L"hf-mirror.com", 98.0f, 12.0f);
+        float p0W = measureBtnW(L"huggingface.co", 104.0f, 12.0f);
+        addT(ADV_MIRROR_PRESET, hdrH.takeRight(p1W, 24.0f, ui::VAlign::Center), 1);
+        addT(ADV_MIRROR_PRESET, hdrH.takeRight(p0W, 24.0f, ui::VAlign::Center), 0);
+        rSecHf_ = hdrH.takeRemaining();
 
-        cy += 22.0f;
-        float mirW = std::floor((iw - gap) * 0.56f);
-        rEdHfMirror_ = { ix, cy, ix + mirW, cy + 32.0f };
-        rEdHfToken_  = { ix + mirW + gap, cy, ix + iw, cy + 32.0f };
-        cy += 32.0f + 18.0f;
-        rCardHf_ = { padX, cTop, padX + cardW, cy };
+        float fieldH = ui::labeledFieldHeight(ui::kControlH);
+        auto hfCols = ui::splitWeighted(card.body().take(fieldH), { 0.56f, 0.44f }, gap);
+        fHfMirror_ = ui::makeLabeledField(hfCols[0], ui::kControlH);
+        fHfToken_  = ui::makeLabeledField(hfCols[1], ui::kControlH);
+        rEdHfMirror_ = fHfMirror_.control;
+        rEdHfToken_  = fHfToken_.control;
+
+        rCardHf_ = card.finish();
     }
 
     // Footer
     float footTop = clientH_ - kModalDlgFooterH;
-    float btnY = footTop + (kModalDlgFooterH - 34.0f) * 0.5f;
-    addT(ADV_TEST_CONN, { padX, btnY, padX + 148.0f, btnY + 34.0f });
-    addT(ADV_APPLY,     { clientW_ - padX - 98.0f, btnY, clientW_ - padX, btnY + 34.0f });
-    addT(ADV_CANCEL,    { clientW_ - padX - 98.0f - 12.0f - 84.0f, btnY, clientW_ - padX - 98.0f - 12.0f, btnY + 34.0f });
+    ui::HStack foot({ padX, footTop, clientW_ - padX, clientH_ }, 10.0f);
+    float testW = measureBtnW(trW(uiLang_, StrId::DlgAdvBtnTestActive), 132.0f, 16.0f);
+    float applyW = measureBtnW(trW(uiLang_, StrId::Apply), 92.0f, 18.0f);
+    float cancelW = measureBtnW(trW(uiLang_, StrId::Cancel), 82.0f, 16.0f);
+    addT(ADV_TEST_CONN, foot.takeLeft(testW, ui::kButtonLgH, ui::VAlign::Center));
+    addT(ADV_APPLY,     foot.takeRight(applyW, ui::kButtonLgH, ui::VAlign::Center));
+    addT(ADV_CANCEL,    foot.takeRight(cancelW, ui::kButtonLgH, ui::VAlign::Center));
+    rFooterStatus_ = foot.takeRemaining();
 }
 
 void AdvancedSettingsDialog::onPositionEdits() {
@@ -238,17 +248,15 @@ void AdvancedSettingsDialog::onPositionEdits() {
 }
 
 void AdvancedSettingsDialog::onRender(const ui::UiPainter& p) {
-    const float ix = rCardRuntime_.left + 20.0f;
     const bool cpuOnly = (accelIdx_ == 3);
 
-    p.drawCard(rCardRuntime_, false, 12.0f);
-    p.drawText(trW(uiLang_, StrId::DlgAdvSecRuntime), ui::text::section(),
-               D2D1::RectF(ix, rCardRuntime_.top + 14.0f, rCardRuntime_.right - 20.0f, rCardRuntime_.top + 31.0f), p.br.accentTxt.Get());
+    p.drawCard(rCardRuntime_);
+    p.drawSectionLabel(rSecRuntime_, trW(uiLang_, StrId::DlgAdvSecRuntime));
     p.drawSegmented(collectSegments(ADV_ACCEL_SEG, 4), accelIdx_,
                     { trW(uiLang_, StrId::Auto), L"GPU", L"NPU", trW(uiLang_, StrId::SetAccelCpuOnly) });
 
-    p.drawText(settings_ui::formatHwSummaryLocalized(uiLang_, hwInv_), ui::text::caption(),
-               D2D1::RectF(rHwHint_.left, rHwHint_.top, rHwHint_.right, rHwHint_.top + 16.0f), p.br.sec.Get());
+    p.drawVCentered(settings_ui::formatHwSummaryLocalized(uiLang_, hwInv_), ui::text::caption(),
+                    rHwHint1_, p.br.sec.Get());
 
     std::wstring modeNote;
     ID2D1Brush* noteBr = p.br.muted.Get();
@@ -269,8 +277,7 @@ void AdvancedSettingsDialog::onRender(const ui::UiPainter& p) {
     } else {
         modeNote = trW(uiLang_, StrId::SetHwModeAutoNote);
     }
-    p.drawText(modeNote, ui::text::caption(),
-               D2D1::RectF(rHwHint_.left, rHwHint_.top + 17.0f, rHwHint_.right, rHwHint_.bottom), noteBr);
+    p.drawVCentered(modeNote, ui::text::caption(), rHwHint2_, noteBr);
 
     std::wstring lGpu = trW(uiLang_, StrId::DlgAdvLblGpuLayers);
     std::wstring lCtx = trW(uiLang_, StrId::DlgAdvLblCtxSize);
@@ -284,45 +291,42 @@ void AdvancedSettingsDialog::onRender(const ui::UiPainter& p) {
     std::wstring lTok = trW(uiLang_, StrId::DlgAdvLblHfToken);
     std::wstring lVis = trW(uiLang_, StrId::DlgAdvToggleVision);
 
-    p.drawInputFrame(rEdGpuLayers_, edGpuLayers_, lGpu.c_str(), !cpuOnly);
-    p.drawInputFrame(rEdCtxSize_, edCtxSize_, lCtx.c_str());
-    p.drawInputFrame(rEdPort_, edPort_, lVp.c_str());
-    p.drawInputFrame(rEdTransPort_, edTransPort_, lTp.c_str());
+    p.drawLabeledInput(fGpuLayers_, edGpuLayers_, lGpu.c_str(), !cpuOnly);
+    p.drawLabeledInput(fCtxSize_, edCtxSize_, lCtx.c_str());
+    p.drawLabeledInput(fPort_, edPort_, lVp.c_str());
+    p.drawLabeledInput(fTransPort_, edTransPort_, lTp.c_str());
 
-    p.drawInputFrame(rEdDevice_, edDevice_, lDev.c_str(), !cpuOnly);
-    p.drawText(trW(uiLang_, StrId::DlgAdvLblFlashAttn), ui::text::fieldLabel(),
-               D2D1::RectF(rEdDevice_.right + 13.0f, rEdDevice_.top - 21.0f, rEdCpuThreads_.left - 8.0f, rEdDevice_.top - 4.0f),
-               p.br.sec.Get());
+    p.drawLabeledInput(fDevice_, edDevice_, lDev.c_str(), !cpuOnly);
+    p.drawVCentered(trW(uiLang_, StrId::DlgAdvLblFlashAttn), ui::text::fieldLabel(), fFlashAttn_.label, p.br.sec.Get());
     p.drawSegmented(collectSegments(ADV_FLASH_SEG, 3), flashAttnIdx_,
                     { trW(uiLang_, StrId::Auto), trW(uiLang_, StrId::On), trW(uiLang_, StrId::Off) });
-    p.drawInputFrame(rEdCpuThreads_, edCpuThreads_, lThr.c_str());
+    p.drawLabeledInput(fCpuThreads_, edCpuThreads_, lThr.c_str());
 
-    p.drawInputFrame(rEdServerExe_, edServerExe_, lExe.c_str());
+    p.drawLabeledInput(fServerExe_, edServerExe_, lExe.c_str());
     for (const auto& t : targets_) {
         if (t.kind == ADV_BROWSE_EXE) p.drawSecondaryBtn(t.rect, trW(uiLang_, StrId::Browse), isTargetHovered(ADV_BROWSE_EXE));
     }
 
-    p.drawCard(rCardVision_, false, 12.0f);
-    p.drawText(trW(uiLang_, StrId::DlgAdvSecVisionNet), ui::text::section(),
-               D2D1::RectF(ix, rCardVision_.top + 14.0f, rCardVision_.right - 20.0f, rCardVision_.top + 31.0f), p.br.accentTxt.Get());
+    p.drawCard(rCardVision_);
+    p.drawSectionLabel(rSecVision_, trW(uiLang_, StrId::DlgAdvSecVisionNet));
     for (const auto& t : targets_) {
         if (t.kind == ADV_TOGGLE_VISION) {
             p.drawToggle(t.rect, visionOn_, isTargetHovered(ADV_TOGGLE_VISION), lVis.c_str());
         }
     }
-    p.drawInputFrame(rEdTimeoutMs_, edTimeoutMs_, lTo.c_str(), true, L"ms");
+    p.drawVCentered(lTo, ui::text::body(), rTimeoutRowLbl_, p.br.primary.Get());
+    p.drawInputFrame(rEdTimeoutMs_, edTimeoutMs_, nullptr, true, L"ms");
 
-    p.drawCard(rCardHf_, false, 12.0f);
-    p.drawText(trW(uiLang_, StrId::DlgAdvSecHfDownloads), ui::text::section(),
-               D2D1::RectF(ix, rCardHf_.top + 15.0f, ix + 280.0f, rCardHf_.top + 32.0f), p.br.accentTxt.Get());
+    p.drawCard(rCardHf_);
+    p.drawSectionLabel(rSecHf_, trW(uiLang_, StrId::DlgAdvSecHfDownloads));
     for (const auto& t : targets_) {
         if (t.kind == ADV_MIRROR_PRESET) {
             p.drawSecondaryBtn(t.rect, t.index == 0 ? L"huggingface.co" : L"hf-mirror.com",
                                isTargetHovered(ADV_MIRROR_PRESET, t.index));
         }
     }
-    p.drawInputFrame(rEdHfMirror_, edHfMirror_, lMir.c_str());
-    p.drawInputFrame(rEdHfToken_, edHfToken_, lTok.c_str());
+    p.drawLabeledInput(fHfMirror_, edHfMirror_, lMir.c_str());
+    p.drawLabeledInput(fHfToken_, edHfToken_, lTok.c_str());
 
     float footTop = clientH_ - kModalDlgFooterH;
     p.rt->DrawLine(D2D1::Point2F(0.0f, footTop), D2D1::Point2F(clientW_, footTop), p.br.div.Get(), 1.0f);
@@ -333,8 +337,7 @@ void AdvancedSettingsDialog::onRender(const ui::UiPainter& p) {
             if (!statusText_.empty()) {
                 ID2D1Brush* sb = (statusKind_ == 2) ? p.br.success.Get()
                                : ((statusKind_ == 3) ? p.br.warning.Get() : p.br.accentTxt.Get());
-                p.drawVCentered(statusText_, ui::text::caption(),
-                                { t.rect.right + 10.0f, footTop, clientW_ - 210.0f, clientH_ }, sb);
+                p.drawVCentered(statusText_, ui::text::caption(), rFooterStatus_, sb);
             }
         } else if (t.kind == ADV_CANCEL) {
             p.drawSecondaryBtn(t.rect, trW(uiLang_, StrId::Cancel), isTargetHovered(ADV_CANCEL));

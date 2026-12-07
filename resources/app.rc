@@ -1,6 +1,11 @@
 #include <windows.h>
+#include "../src/ui/resource_ids.h"
 
 1 RT_MANIFEST "app.manifest"
+
+IDI_APP_ICON        ICON    "app.ico"
+IDI_TRAY_LIGHT      ICON    "tray-light.ico"
+IDI_TRAY_DARK       ICON    "tray-dark.ico"
 
 VS_VERSION_INFO VERSIONINFO
 FILEVERSION     1,0,0,0

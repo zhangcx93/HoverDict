@@ -10,154 +10,150 @@ namespace hoverdict {
 using namespace settings_ui;
 
 float SettingsWindow::layoutAiSetupTab(const LayoutMetrics& m, float y) {
-    // Fixed-height IN EFFECT banner (updates only after Save & Apply — zero layout jump!)
-    rEffectiveBanner_ = { m.cardLeft, y, m.cardLeft + m.cardW, y + 42.0f };
-    y = rEffectiveBanner_.bottom + kCardGap;
+    ui::VStack page(m.cardLeft, y, m.cardW, kCardGap);
 
-    // Card 1: Mutually exclusive 4-provider radio grid
+    // 1) Fixed-height calm Active Pipeline strip (updates only after Save & Apply — zero jump!)
+    rEffectiveBanner_ = page.take(42.0f);
+
+    // 2) Card 1: Mutually exclusive 4-provider radio grid
     {
-        float cTop = y;
-        float cy = cTop + kCardPadY + 28.0f;
-        bool twoCol = (m.innerW >= 460.0f);
-        float tileGap = 12.0f;
-        float tileW = twoCol ? std::floor((m.innerW - tileGap) * 0.5f) : m.innerW;
-        float tileH = 64.0f;
+        ui::CardBuilder card(page, kCardPadX, kCardPadY, ui::kSpaceMD);
+        rProvSecHdr_ = card.addSectionHeader();
 
+        bool twoCol = (card.body().width() >= 460.0f);
+        int cols = twoCol ? 2 : 1;
+        const float tileGap = ui::kSpaceMD;
+        const float tileH = 64.0f;
+
+        RectF gridSlot = card.body().take(
+            ui::Grid(card.body().x(), card.body().nextY(), card.body().width(), cols, tileH, tileGap, tileGap).totalHeight(4));
+        ui::Grid grid(gridSlot.left, gridSlot.top, gridSlot.width(), cols, tileH, tileGap, tileGap);
         for (int i = 0; i < 4; ++i) {
-            int col = twoCol ? (i % 2) : 0;
-            int row = twoCol ? (i / 2) : i;
-            float tx = m.ix + col * (tileW + tileGap);
-            float ty = cy + row * (tileH + tileGap);
-            rProviderTiles_[i] = { tx, ty, tx + tileW, ty + tileH };
+            rProviderTiles_[i] = grid.cell(i);
             addTarget(ACT_SELECT_PROVIDER, rProviderTiles_[i], false, i);
         }
-        int rows = twoCol ? 2 : 4;
-        cy += rows * tileH + (rows - 1) * tileGap;
-        rProviderCard_ = { m.cardLeft, cTop, m.cardLeft + m.cardW, cy + kCardPadY };
-        y = rProviderCard_.bottom + kCardGap;
+
+        rProviderCard_ = card.finish();
     }
 
-    // Card 2: Exclusive configuration for the selected provider
+    // 3) Card 2: Exclusive configuration for the selected provider
     {
-        float cTop = y;
-        float cy = cTop + kCardPadY + 30.0f;
+        ui::CardBuilder card(page, kCardPadX, kCardPadY, ui::kSpaceLG);
+        rCfgSecHdr_ = card.addSectionHeader();
+        auto& body = card.body();
 
         if (activeProvider_ == AiProvider::BuiltinLocal) {
-            bool twoCol = (m.innerW >= 470.0f);
-            float colGap = 16.0f;
-            float colW = twoCol ? std::floor((m.innerW - colGap) * 0.5f) : m.innerW;
-
-            cy += 22.0f;
-            rVisionPicker_ = { m.ix, cy, m.ix + colW, cy + 44.0f };
-            addTarget(ACT_OPEN_VISION_DROP, rVisionPicker_, false);
-
+            bool twoCol = (body.width() >= 470.0f);
+            float pickerFieldH = ui::labeledFieldHeight(ui::kPickerTallH);
             if (twoCol) {
-                rTranslatePicker_ = { m.ix + colW + colGap, cy, m.ix + m.innerW, cy + 44.0f };
-                cy += 44.0f + 22.0f;
+                RectF row = body.take(pickerFieldH);
+                auto cols = ui::splitColumns(row, 2, ui::kSpaceLG);
+                fVisionPicker_    = ui::makeLabeledField(cols[0], ui::kPickerTallH);
+                fTranslatePicker_ = ui::makeLabeledField(cols[1], ui::kPickerTallH);
             } else {
-                cy += 44.0f + 14.0f + 22.0f;
-                rTranslatePicker_ = { m.ix, cy, m.ix + m.innerW, cy + 44.0f };
-                cy += 44.0f + 22.0f;
+                fVisionPicker_    = ui::makeLabeledField(body.take(pickerFieldH), ui::kPickerTallH);
+                fTranslatePicker_ = ui::makeLabeledField(body.take(pickerFieldH), ui::kPickerTallH);
             }
+            rVisionPicker_ = fVisionPicker_.control;
+            rTranslatePicker_ = fTranslatePicker_.control;
+            addTarget(ACT_OPEN_VISION_DROP, rVisionPicker_, false);
             addTarget(ACT_OPEN_TRANS_DROP, rTranslatePicker_, false);
 
-            rAccelSection_ = { m.ix, cy, m.ix + m.innerW, cy + 88.0f };
-            float segY = cy + 23.0f;
-            float segH = 32.0f;
-            float sw = (m.innerW - 6.0f) / 4.0f;
+            // Hardware Acceleration segmented bar (uses exact same LabeledField rhythm!)
+            fAccelSeg_ = ui::makeLabeledField(body.take(ui::labeledFieldHeight(ui::kButtonLgH)), ui::kButtonLgH);
+            auto seg = ui::layoutSegmented(fAccelSeg_.control, 4);
             for (int i = 0; i < 4; ++i) {
-                addTarget(ACT_ACCEL_SEG, { m.ix + 3.0f + i * sw, segY + 3.0f, m.ix + 3.0f + (i + 1) * sw, segY + segH - 3.0f }, false, i);
+                addTarget(ACT_ACCEL_SEG, seg.items[i], false, i);
             }
-            cy += 94.0f;
+            rAccelHwLine_ = body.take(18.0f, ui::kSpaceSM);
 
-            addTarget(ACT_BUILTIN_TEST, { m.ix, cy, m.ix + 136.0f, cy + 32.0f }, false);
-            addTarget(ACT_GOTO_LIBRARY_CATALOG, { m.ix + m.innerW - 192.0f, cy, m.ix + m.innerW, cy + 32.0f }, false);
-            cy += 34.0f;
+            // Action row: balanced content-measured buttons on left & right
+            RectF actRowR = body.take(ui::kControlH, ui::kSpaceLG);
+            ui::HStack actRow(actRowR, ui::kSpaceMD);
+            float testW = measureBtnW(StrId::SetBtnTestConn, 118.0f, 16.0f);
+            float dlW = measureBtnW(StrId::SetBtnDownloadModels, 148.0f, 16.0f);
+            addTarget(ACT_BUILTIN_TEST, actRow.takeLeft(testW, ui::kControlH), false);
+            addTarget(ACT_GOTO_LIBRARY_CATALOG, actRow.takeRight(dlW, ui::kControlH), false);
         } else if (activeProvider_ == AiProvider::ExternalLocal) {
+            RectF presetRowR = body.take(30.0f);
+            ui::HStack presetRow(presetRowR, ui::kSpaceSM);
             const auto& ep = externalPresets();
-            float px = m.ix;
             for (int i = 0; i < static_cast<int>(ep.size()); ++i) {
-                float pw = 126.0f;
-                addTarget(ACT_EXT_PRESET, { px, cy, px + pw, cy + 30.0f }, false, i);
-                px += pw + 10.0f;
+                float pw = measureBtnW(ep[i].label, 110.0f, 14.0f);
+                addTarget(ACT_EXT_PRESET, presetRow.takeLeft(pw, 30.0f), false, i);
             }
-            addTarget(ACT_EXT_AUTO_DETECT, { m.ix + m.innerW - 158.0f, cy, m.ix + m.innerW, cy + 30.0f }, false);
-            cy += 30.0f + 16.0f;
+            float detW = measureBtnW(StrId::SetBtnAutoDetect, 134.0f, 14.0f);
+            addTarget(ACT_EXT_AUTO_DETECT, presetRow.takeRight(detW, 30.0f), false);
 
-            float gap = 14.0f;
-            float epW = std::floor((m.innerW - gap) * 0.62f);
+            float fieldH = ui::labeledFieldHeight(kInputH);
+            auto r1 = ui::splitWeighted(body.take(fieldH), { 0.62f, 0.38f }, 14.0f);
+            fExtEndpoint_ = ui::makeLabeledField(r1[0], kInputH);
+            fExtModel_    = ui::makeLabeledField(r1[1], kInputH);
+            rEdExtEndpoint_ = fExtEndpoint_.control;
+            rEdExtModel_    = fExtModel_.control;
 
-            cy += 22.0f;
-            rEdExtEndpoint_ = { m.ix, cy, m.ix + epW, cy + kInputH };
-            rEdExtModel_    = { m.ix + epW + gap, cy, m.ix + m.innerW, cy + kInputH };
-            cy += kInputH + 14.0f;
+            auto r2 = ui::splitWeighted(body.take(fieldH), { 0.62f, 0.38f }, 14.0f);
+            fExtTransEp_    = ui::makeLabeledField(r2[0], kInputH);
+            fExtTransModel_ = ui::makeLabeledField(r2[1], kInputH);
+            rEdExtTransEp_    = fExtTransEp_.control;
+            rEdExtTransModel_ = fExtTransModel_.control;
 
-            cy += 22.0f;
-            rEdExtTransEp_    = { m.ix, cy, m.ix + epW, cy + kInputH };
-            rEdExtTransModel_ = { m.ix + epW + gap, cy, m.ix + m.innerW, cy + kInputH };
-            cy += kInputH + 14.0f;
+            fExtApiKey_ = ui::makeLabeledField(body.take(fieldH), kInputH);
+            rEdExtApiKey_ = fExtApiKey_.control;
 
-            cy += 22.0f;
-            rEdExtApiKey_ = { m.ix, cy, m.ix + m.innerW, cy + kInputH };
-            cy += kInputH + 16.0f;
-
-            addTarget(ACT_EXT_TEST, { m.ix, cy, m.ix + 136.0f, cy + 32.0f }, false);
-            cy += 32.0f;
+            RectF actRowR = body.take(ui::kControlH);
+            ui::HStack actRow(actRowR, ui::kSpaceMD);
+            addTarget(ACT_EXT_TEST, actRow.takeLeft(measureBtnW(StrId::SetBtnTestConn, 118.0f, 16.0f), ui::kControlH), false);
         } else if (activeProvider_ == AiProvider::CloudApi) {
+            RectF presetRowR = body.take(30.0f);
+            ui::HStack presetRow(presetRowR, ui::kSpaceSM);
             const auto& cp = cloudPresets();
-            float px = m.ix;
             for (int i = 0; i < static_cast<int>(cp.size()); ++i) {
-                float pw = 92.0f;
-                addTarget(ACT_CLOUD_PRESET, { px, cy, px + pw, cy + 30.0f }, false, i);
-                px += pw + 10.0f;
+                float pw = measureBtnW(cp[i].label, 84.0f, 14.0f);
+                addTarget(ACT_CLOUD_PRESET, presetRow.takeLeft(pw, 30.0f), false, i);
             }
-            cy += 30.0f + 18.0f;
 
-            cy += 22.0f;
-            rEdCloudEndpoint_ = { m.ix, cy, m.ix + m.innerW, cy + kInputH };
-            cy += kInputH + 16.0f;
+            float fieldH = ui::labeledFieldHeight(kInputH);
+            fCloudEndpoint_ = ui::makeLabeledField(body.take(fieldH), kInputH);
+            rEdCloudEndpoint_ = fCloudEndpoint_.control;
 
-            cy += 22.0f;
-            float gap = 14.0f;
-            float mw = std::floor((m.innerW - gap) * 0.48f);
-            rEdCloudModel_  = { m.ix, cy, m.ix + mw, cy + kInputH };
-            rEdCloudApiKey_ = { m.ix + mw + gap, cy, m.ix + m.innerW, cy + kInputH };
-            cy += kInputH + 18.0f;
+            auto r2 = ui::splitWeighted(body.take(fieldH), { 0.48f, 0.52f }, 14.0f);
+            fCloudModel_  = ui::makeLabeledField(r2[0], kInputH);
+            fCloudApiKey_ = ui::makeLabeledField(r2[1], kInputH);
+            rEdCloudModel_  = fCloudModel_.control;
+            rEdCloudApiKey_ = fCloudApiKey_.control;
 
-            addTarget(ACT_CLOUD_TEST, { m.ix, cy, m.ix + 136.0f, cy + 32.0f }, false);
-            cy += 34.0f;
+            RectF actRowR = body.take(ui::kControlH);
+            ui::HStack actRow(actRowR, ui::kSpaceMD);
+            addTarget(ACT_CLOUD_TEST, actRow.takeLeft(measureBtnW(StrId::SetBtnTestConn, 118.0f, 16.0f), ui::kControlH), false);
         } else {
-            cy += 48.0f;
+            rOfflineDesc_ = body.take(40.0f);
         }
 
-        rConfigCard_ = { m.cardLeft, cTop, m.cardLeft + m.cardW, cy + kCardPadY };
-        y = rConfigCard_.bottom + 24.0f;
+        rConfigCard_ = card.finish();
     }
 
-    return y;
+    return page.bottom() + ui::kSpace2XL;
 }
 
 void SettingsWindow::renderAiSetupTab(const ui::UiPainter& p, const LayoutMetrics& m) const {
-    // Fixed IN EFFECT banner (updates exclusively on Save & Apply)
+    // 1) Calm, designer-grade Active Pipeline strip (refined neutral surface + emerald dot + soft status pill)
     {
-        D2D1_ROUNDED_RECT brr = D2D1::RoundedRect(
-            D2D1::RectF(rEffectiveBanner_.left, rEffectiveBanner_.top, rEffectiveBanner_.right, rEffectiveBanner_.bottom),
-            10.0f, 10.0f);
-        p.rt->FillRoundedRectangle(brr, p.br.successSoft.Get());
-        p.rt->DrawRoundedRectangle(brr, p.br.success.Get(), 0.9f);
+        p.drawCard(rEffectiveBanner_, false, ui::kRadiusInset);
+        RectF inner = ui::insetRect(rEffectiveBanner_, 16.0f, 0.0f);
+        const float midY = (inner.top + inner.bottom) * 0.5f;
 
-        float bx = rEffectiveBanner_.left + 16.0f;
-        float by = rEffectiveBanner_.top + 11.0f;
-        float pw = p.drawPill(bx, by, trW(uiLang_, StrId::InEffect), p.br.success.Get(), nullptr, p.br.onAccent.Get());
+        p.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(inner.left + 4.0f, midY), 3.75f, 3.75f), p.br.success.Get());
+        float px = inner.left + 15.0f;
+        float pw = p.drawPillCenteredY(px, midY, trW(uiLang_, StrId::InEffect),
+                                       p.br.successSoft.Get(), p.br.successBd.Get(), p.br.success.Get());
         p.drawVCentered(utf8ToWide(describePipelineUtf8(savedCfg_)), ui::text::caption(true),
-                        { bx + pw + 12.0f, by, rEffectiveBanner_.right - 16.0f, by + 20.0f }, p.br.primary.Get());
+                        { px + pw + 10.0f, inner.top, inner.right, inner.bottom }, p.br.primary.Get());
     }
 
-    // Card 1: Mutually exclusive 4-provider radio grid
+    // 2) Card 1: Mutually exclusive 4-provider radio grid
     p.drawCard(rProviderCard_);
-    p.drawText(trW(uiLang_, StrId::SetSecAiProvider), ui::text::section(),
-               D2D1::RectF(m.ix, rProviderCard_.top + kCardPadY, m.ix + m.innerW, rProviderCard_.top + kCardPadY + 16.0f),
-               p.br.accentTxt.Get());
+    p.drawSectionLabel(rProvSecHdr_, trW(uiLang_, StrId::SetSecAiProvider));
 
     struct ProvMeta {
         AiProvider prov;
@@ -178,40 +174,43 @@ void SettingsWindow::renderAiSetupTab(const ui::UiPainter& p, const LayoutMetric
         bool sel = (activeProvider_ == kProviders[i].prov);
         bool isSavedActive = (savedProvider == kProviders[i].prov);
         bool hov = isTargetHovered(ACT_SELECT_PROVIDER, i);
-        D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(tr.left, tr.top, tr.right, tr.bottom), 10.0f, 10.0f);
-        p.rt->FillRoundedRectangle(rr, sel ? p.br.accentSoft.Get() : (hov ? p.br.ctrl.Get() : p.br.inset.Get()));
-        p.rt->DrawRoundedRectangle(rr, sel ? p.br.accent.Get() : p.br.insetBorder.Get(), sel ? 1.5f : 1.0f);
+        D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(
+            D2D1::RectF(tr.left, tr.top, tr.right, tr.bottom), ui::kRadiusInset, ui::kRadiusInset);
+        p.rt->FillRoundedRectangle(rr, sel ? p.br.accentSoft.Get() : (hov ? p.br.ctrlHover.Get() : p.br.inset.Get()));
+        p.rt->DrawRoundedRectangle(rr, sel ? p.br.accent.Get() : p.br.insetBorder.Get(), sel ? 1.35f : 1.0f);
 
-        float rCx = tr.left + 18.0f;
-        float rCy = (tr.top + tr.bottom) * 0.5f;
-        p.rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(rCx, rCy), 7.5f, 7.5f),
-                          sel ? p.br.accent.Get() : p.br.muted.Get(), 1.6f);
+        RectF content = ui::insetRect(tr, 14.0f, 10.0f);
+        ui::HStack tileRow(content, 12.0f);
+        RectF radioBox = tileRow.takeLeft(16.0f);
+        float rCx = (radioBox.left + radioBox.right) * 0.5f;
+        float rCy = (radioBox.top + radioBox.bottom) * 0.5f;
+        p.rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(rCx, rCy), 7.25f, 7.25f),
+                          sel ? p.br.accent.Get() : p.br.muted.Get(), 1.5f);
         if (sel) {
-            p.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(rCx, rCy), 4.0f, 4.0f), p.br.accent.Get());
+            p.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(rCx, rCy), 3.75f, 3.75f), p.br.accent.Get());
         }
 
-        float pillReserve = isSavedActive ? 74.0f : 12.0f;
-        p.drawText(trW(uiLang_, kProviders[i].titleId), ui::text::kTileTitle(sel),
-                   D2D1::RectF(tr.left + 36.0f, tr.top + 12.0f, tr.right - pillReserve, tr.top + 31.0f),
-                   sel ? p.br.primary.Get() : p.br.sec.Get());
-        p.drawText(trW(uiLang_, kProviders[i].subId), ui::text::caption(),
-                   D2D1::RectF(tr.left + 36.0f, tr.top + 34.0f, tr.right - 12.0f, tr.bottom - 10.0f),
-                   p.br.muted.Get());
-
+        RectF txtCol = tileRow.takeRemaining();
+        ui::TwoLineSlot lines = ui::layoutTwoLines(txtCol, 20.0f, 16.0f, 3.0f);
+        RectF titleR = lines.line1;
         if (isSavedActive) {
             float bw = p.measureBadgeW(activeBadge);
-            p.drawPill(tr.right - 12.0f - bw, tr.top + 11.0f, activeBadge,
-                       p.br.successSoft.Get(), p.br.success.Get(), p.br.success.Get());
+            float line1Mid = (lines.line1.top + lines.line1.bottom) * 0.5f;
+            p.drawPillCenteredY(lines.line1.right - bw, line1Mid, activeBadge,
+                                p.br.successSoft.Get(), p.br.successBd.Get(), p.br.success.Get());
+            titleR.right = std::max(titleR.left, lines.line1.right - bw - 8.0f);
         }
+        p.drawVCentered(trW(uiLang_, kProviders[i].titleId), ui::text::kTileTitle(sel),
+                        titleR, sel ? p.br.primary.Get() : p.br.sec.Get());
+        p.drawVCentered(trW(uiLang_, kProviders[i].subId), ui::text::caption(),
+                        lines.line2, p.br.muted.Get());
     }
 
-    // Card 2: Exclusive configuration for the selected provider
-    p.drawCard(rConfigCard_, true);
+    // 3) Card 2: Exclusive configuration for the selected provider (clean neutral card border)
+    p.drawCard(rConfigCard_, false);
 
     if (activeProvider_ == AiProvider::BuiltinLocal) {
-        p.drawText(trW(uiLang_, StrId::SetSecBuiltinCfg), ui::text::section(),
-                   D2D1::RectF(m.ix, rConfigCard_.top + kCardPadY, m.ix + m.innerW, rConfigCard_.top + kCardPadY + 16.0f),
-                   p.br.accentTxt.Get());
+        p.drawSectionLabel(rCfgSecHdr_, trW(uiLang_, StrId::SetSecBuiltinCfg));
 
         const InstalledModel* vm = findInstalledById(selectedVisionId_);
         const InstalledModel* tm = findInstalledById(selectedTranslateId_);
@@ -227,50 +226,50 @@ void SettingsWindow::renderAiSetupTab(const ui::UiPainter& p, const LayoutMetric
 
         std::wstring vLbl = trW(uiLang_, StrId::SetLblVisionModel);
         std::wstring tLbl = trW(uiLang_, StrId::SetLblTranslateModel);
-        p.drawPickerBox(rVisionPicker_, vLbl.c_str(), vTitle, vSub,
-                        activeDropdown_ == DropdownKind::VisionModel, isTargetHovered(ACT_OPEN_VISION_DROP));
-        p.drawPickerBox(rTranslatePicker_, tLbl.c_str(), tTitle, tSub,
-                        activeDropdown_ == DropdownKind::TranslateModel, isTargetHovered(ACT_OPEN_TRANS_DROP));
+        p.drawLabeledPicker(fVisionPicker_, vLbl.c_str(), vTitle, vSub,
+                            activeDropdown_ == DropdownKind::VisionModel, isTargetHovered(ACT_OPEN_VISION_DROP));
+        p.drawLabeledPicker(fTranslatePicker_, tLbl.c_str(), tTitle, tSub,
+                            activeDropdown_ == DropdownKind::TranslateModel, isTargetHovered(ACT_OPEN_TRANS_DROP));
 
-        p.drawText(trW(uiLang_, StrId::SetLblHwAccel), ui::text::fieldLabel(),
-                   D2D1::RectF(rAccelSection_.left + 1.0f, rAccelSection_.top, rAccelSection_.right, rAccelSection_.top + 16.0f),
-                   p.br.sec.Get());
+        p.drawVCentered(trW(uiLang_, StrId::SetLblHwAccel), ui::text::fieldLabel(), fAccelSeg_.label, p.br.sec.Get());
         p.drawSegmented(collectSegments(ACT_ACCEL_SEG, 4), accelIdx_,
                         { trW(uiLang_, StrId::Auto), L"GPU", L"NPU", trW(uiLang_, StrId::SetAccelCpuOnly) });
 
-        float hwY = rAccelSection_.top + 64.0f;
         std::wstring hwLine = formatHwSummaryLocalized(uiLang_, hwInv_);
         ID2D1Brush* hwBr = p.br.muted.Get();
         if (accelIdx_ == 3) {
             hwLine = trW(uiLang_, StrId::SetHwModeCpuNote);
             hwBr = p.br.sec.Get();
         } else if (accelIdx_ == 2 && hwInv_.probed && !hwInv_.hasRuntimeNpu()) {
-            hwLine = formatHwSummaryLocalized(uiLang_, hwInv_) + L"  \x00B7  " + trW(uiLang_, StrId::SetHwModeNpuMissing);
+            hwLine = formatHwSummaryLocalized(uiLang_, hwInv_) + L" \x00B7 " + trW(uiLang_, StrId::SetHwModeNpuMissing);
             hwBr = p.br.warning.Get();
         } else if (accelIdx_ == 1 && hwInv_.probed && !hwInv_.hasRuntimeGpu()) {
             hwLine = trW(uiLang_, StrId::SetHwModeGpuMissing);
             hwBr = p.br.warning.Get();
         }
-        p.drawText(hwLine, ui::text::caption(),
-                   D2D1::RectF(rAccelSection_.left, hwY, rAccelSection_.right, hwY + 20.0f), hwBr);
+        p.drawVCentered(hwLine, ui::text::caption(), rAccelHwLine_, hwBr);
 
+        RectF testR{}, dlR{};
         for (const auto& t : targets_) {
-            if (t.kind == ACT_BUILTIN_TEST) {
-                p.drawSecondaryBtn(t.rect, trW(uiLang_, StrId::SetBtnTestConn), isTargetHovered(ACT_BUILTIN_TEST));
-                if (!builtinStatusText_.empty()) {
-                    ID2D1Brush* sb = (builtinStatusKind_ == 2) ? p.br.success.Get()
-                                   : ((builtinStatusKind_ == 3) ? p.br.warning.Get() : p.br.accentTxt.Get());
-                    p.drawVCentered(builtinStatusText_, ui::text::caption(),
-                                    { t.rect.right + 12.0f, t.rect.top, m.ix + m.innerW - 196.0f, t.rect.bottom }, sb);
-                }
-            } else if (t.kind == ACT_GOTO_LIBRARY_CATALOG) {
-                p.drawSecondaryBtn(t.rect, trW(uiLang_, StrId::SetBtnDownloadModels), isTargetHovered(ACT_GOTO_LIBRARY_CATALOG), true, false, true);
+            if (t.kind == ACT_BUILTIN_TEST) testR = t.rect;
+            else if (t.kind == ACT_GOTO_LIBRARY_CATALOG) dlR = t.rect;
+        }
+        if (!testR.empty()) {
+            p.drawSecondaryBtn(testR, trW(uiLang_, StrId::SetBtnTestConn), isTargetHovered(ACT_BUILTIN_TEST));
+            if (!builtinStatusText_.empty()) {
+                ID2D1Brush* sb = (builtinStatusKind_ == 2) ? p.br.success.Get()
+                               : ((builtinStatusKind_ == 3) ? p.br.warning.Get() : p.br.accentTxt.Get());
+                float rightLim = dlR.empty() ? (m.ix + m.innerW) : (dlR.left - 12.0f);
+                p.drawVCentered(builtinStatusText_, ui::text::caption(),
+                                { testR.right + 12.0f, testR.top, rightLim, testR.bottom }, sb);
             }
         }
+        if (!dlR.empty()) {
+            p.drawSecondaryBtn(dlR, trW(uiLang_, StrId::SetBtnDownloadModels),
+                               isTargetHovered(ACT_GOTO_LIBRARY_CATALOG), true, false, true);
+        }
     } else if (activeProvider_ == AiProvider::ExternalLocal) {
-        p.drawText(trW(uiLang_, StrId::SetSecExternalCfg), ui::text::section(),
-                   D2D1::RectF(m.ix, rConfigCard_.top + kCardPadY, m.ix + m.innerW, rConfigCard_.top + kCardPadY + 16.0f),
-                   p.br.accentTxt.Get());
+        p.drawSectionLabel(rCfgSecHdr_, trW(uiLang_, StrId::SetSecExternalCfg));
 
         const auto& ep = externalPresets();
         for (const auto& t : targets_) {
@@ -286,11 +285,11 @@ void SettingsWindow::renderAiSetupTab(const ui::UiPainter& p, const LayoutMetric
         std::wstring l3 = trW(uiLang_, StrId::SetLblSplitTransEp);
         std::wstring l4 = trW(uiLang_, StrId::SetLblSplitTransModel);
         std::wstring l5 = trW(uiLang_, StrId::SetLblLocalApiKey);
-        p.drawInputFrame(rEdExtEndpoint_, edExtEndpoint_, l1.c_str());
-        p.drawInputFrame(rEdExtModel_, edExtModel_, l2.c_str());
-        p.drawInputFrame(rEdExtTransEp_, edExtTransEp_, l3.c_str());
-        p.drawInputFrame(rEdExtTransModel_, edExtTransModel_, l4.c_str());
-        p.drawInputFrame(rEdExtApiKey_, edExtApiKey_, l5.c_str());
+        p.drawLabeledInput(fExtEndpoint_, edExtEndpoint_, l1.c_str());
+        p.drawLabeledInput(fExtModel_, edExtModel_, l2.c_str());
+        p.drawLabeledInput(fExtTransEp_, edExtTransEp_, l3.c_str());
+        p.drawLabeledInput(fExtTransModel_, edExtTransModel_, l4.c_str());
+        p.drawLabeledInput(fExtApiKey_, edExtApiKey_, l5.c_str());
 
         for (const auto& t : targets_) {
             if (t.kind == ACT_EXT_TEST) {
@@ -301,16 +300,13 @@ void SettingsWindow::renderAiSetupTab(const ui::UiPainter& p, const LayoutMetric
                     p.drawVCentered(externalStatusText_, ui::text::caption(),
                                     { t.rect.right + 12.0f, t.rect.top, m.ix + m.innerW, t.rect.bottom }, sb);
                 } else {
-                    p.drawVCentered(trW(uiLang_, StrId::SetExtStopNote),
-                                    ui::text::caption(),
+                    p.drawVCentered(trW(uiLang_, StrId::SetExtStopNote), ui::text::caption(),
                                     { t.rect.right + 12.0f, t.rect.top, m.ix + m.innerW, t.rect.bottom }, p.br.muted.Get());
                 }
             }
         }
     } else if (activeProvider_ == AiProvider::CloudApi) {
-        p.drawText(trW(uiLang_, StrId::SetSecCloudCfg), ui::text::section(),
-                   D2D1::RectF(m.ix, rConfigCard_.top + kCardPadY, m.ix + m.innerW, rConfigCard_.top + kCardPadY + 16.0f),
-                   p.br.accentTxt.Get());
+        p.drawSectionLabel(rCfgSecHdr_, trW(uiLang_, StrId::SetSecCloudCfg));
 
         const auto& cp = cloudPresets();
         for (const auto& t : targets_) {
@@ -321,9 +317,9 @@ void SettingsWindow::renderAiSetupTab(const ui::UiPainter& p, const LayoutMetric
         std::wstring c1 = trW(uiLang_, StrId::SetLblCloudEp);
         std::wstring c2 = trW(uiLang_, StrId::SetLblModelName);
         std::wstring c3 = trW(uiLang_, StrId::SetLblApiKey);
-        p.drawInputFrame(rEdCloudEndpoint_, edCloudEndpoint_, c1.c_str());
-        p.drawInputFrame(rEdCloudModel_, edCloudModel_, c2.c_str());
-        p.drawInputFrame(rEdCloudApiKey_, edCloudApiKey_, c3.c_str());
+        p.drawLabeledInput(fCloudEndpoint_, edCloudEndpoint_, c1.c_str());
+        p.drawLabeledInput(fCloudModel_, edCloudModel_, c2.c_str());
+        p.drawLabeledInput(fCloudApiKey_, edCloudApiKey_, c3.c_str());
 
         for (const auto& t : targets_) {
             if (t.kind == ACT_CLOUD_TEST) {
@@ -334,20 +330,14 @@ void SettingsWindow::renderAiSetupTab(const ui::UiPainter& p, const LayoutMetric
                     p.drawVCentered(cloudStatusText_, ui::text::caption(),
                                     { t.rect.right + 12.0f, t.rect.top, m.ix + m.innerW, t.rect.bottom }, sb);
                 } else {
-                    p.drawVCentered(trW(uiLang_, StrId::SetCloudStopNote),
-                                    ui::text::caption(),
+                    p.drawVCentered(trW(uiLang_, StrId::SetCloudStopNote), ui::text::caption(),
                                     { t.rect.right + 12.0f, t.rect.top, m.ix + m.innerW, t.rect.bottom }, p.br.muted.Get());
                 }
             }
         }
     } else {
-        p.drawText(trW(uiLang_, StrId::SetSecOfflineMode), ui::text::section(),
-                   D2D1::RectF(m.ix, rConfigCard_.top + kCardPadY, m.ix + m.innerW, rConfigCard_.top + kCardPadY + 16.0f),
-                   p.br.accentTxt.Get());
-        p.drawText(trW(uiLang_, StrId::SetOfflineModeDesc),
-                   ui::text::captionWrap(),
-                   D2D1::RectF(m.ix, rConfigCard_.top + kCardPadY + 24.0f, m.ix + m.innerW, rConfigCard_.bottom - 10.0f),
-                   p.br.muted.Get());
+        p.drawSectionLabel(rCfgSecHdr_, trW(uiLang_, StrId::SetSecOfflineMode));
+        p.drawText(trW(uiLang_, StrId::SetOfflineModeDesc), ui::text::captionWrap(), rOfflineDesc_, p.br.muted.Get());
     }
 }
 

@@ -75,33 +75,40 @@ void AddManualModelDialog::onComputeLayout() {
     auto addT = [&](int k, const RectF& r, int idx = -1) { targets_.push_back({ k, idx, r }); };
 
     const float mx = 24.0f;
-    const float iw = clientW_ - 48.0f;
-    float y = 38.0f;
+    ui::VStack page(mx, 20.0f, clientW_ - mx * 2.0f, 14.0f);
+    float fieldH = ui::labeledFieldHeight(ui::kControlH);
+    float brW = measureBtnW(trW(uiLang_, StrId::Browse), 88.0f, 16.0f);
 
-    rEdName_ = { mx, y, mx + iw, y + 32.0f };
-    y += 32.0f + 34.0f;
+    fName_ = ui::makeLabeledField(page.take(fieldH), ui::kControlH);
+    rEdName_ = fName_.control;
 
-    float brW = 90.0f;
-    rEdModelPath_ = { mx, y, mx + iw - brW - 10.0f, y + 32.0f };
-    addT(MAN_BROWSE_MODEL, { mx + iw - brW, y, mx + iw, y + 32.0f });
-    y += 32.0f + 34.0f;
+    fModelPath_ = ui::makeLabeledField(page.take(fieldH), ui::kControlH);
+    {
+        ui::HStack row(fModelPath_.control, 10.0f);
+        addT(MAN_BROWSE_MODEL, row.takeRight(brW, ui::kControlH));
+        fModelPath_.control = row.takeRemaining(ui::kControlH);
+        rEdModelPath_ = fModelPath_.control;
+    }
 
-    rEdMmprojPath_ = { mx, y, mx + iw - brW - 10.0f, y + 32.0f };
-    addT(MAN_BROWSE_MMPROJ, { mx + iw - brW, y, mx + iw, y + 32.0f });
-    y += 32.0f + 22.0f;
+    fMmprojPath_ = ui::makeLabeledField(page.take(fieldH), ui::kControlH);
+    {
+        ui::HStack row(fMmprojPath_.control, 10.0f);
+        addT(MAN_BROWSE_MMPROJ, row.takeRight(brW, ui::kControlH));
+        fMmprojPath_.control = row.takeRemaining(ui::kControlH);
+        rEdMmprojPath_ = fMmprojPath_.control;
+    }
 
-    float segH = 32.0f;
-    float sw = (iw - 6.0f) * 0.5f;
-    addT(MAN_ROLE_SEG, { mx + 3.0f, y + 3.0f, mx + 3.0f + sw, y + segH - 3.0f }, 0);
-    addT(MAN_ROLE_SEG, { mx + 3.0f + sw, y + 3.0f, mx + iw - 3.0f, y + segH - 3.0f }, 1);
-    y += segH + 18.0f;
+    RectF segR = page.take(ui::kButtonLgH, 16.0f);
+    auto seg = ui::layoutSegmented(segR, 2);
+    addT(MAN_ROLE_SEG, seg.items[0], 0);
+    addT(MAN_ROLE_SEG, seg.items[1], 1);
 
-    addT(MAN_TOGGLE_MT, { mx, y, mx + iw, y + 28.0f });
+    addT(MAN_TOGGLE_MT, page.take(28.0f, 14.0f));
 
     float footTop = clientH_ - kModalDlgFooterH;
-    float btnY = footTop + (kModalDlgFooterH - 34.0f) * 0.5f;
-    addT(MAN_SUBMIT, { clientW_ - mx - 116.0f, btnY, clientW_ - mx, btnY + 34.0f });
-    addT(MAN_CANCEL, { clientW_ - mx - 116.0f - 12.0f - 84.0f, btnY, clientW_ - mx - 116.0f - 12.0f, btnY + 34.0f });
+    ui::HStack foot({ mx, footTop, clientW_ - mx, clientH_ }, 10.0f);
+    addT(MAN_SUBMIT, foot.takeRight(measureBtnW(trW(uiLang_, StrId::DlgManualBtnAdd), 108.0f, 16.0f), ui::kButtonLgH, ui::VAlign::Center));
+    addT(MAN_CANCEL, foot.takeRight(measureBtnW(trW(uiLang_, StrId::Cancel), 82.0f, 16.0f), ui::kButtonLgH, ui::VAlign::Center));
 }
 
 void AddManualModelDialog::onPositionEdits() {
@@ -116,9 +123,9 @@ void AddManualModelDialog::onRender(const ui::UiPainter& p) {
     std::wstring l2 = trW(uiLang_, StrId::DlgManualLblModelFile);
     std::wstring l3 = trW(uiLang_, StrId::DlgManualLblMmproj);
     std::wstring lMt = trW(uiLang_, StrId::SetToggleDedicatedMt);
-    p.drawInputFrame(rEdName_, edName_, l1.c_str());
-    p.drawInputFrame(rEdModelPath_, edModelPath_, l2.c_str());
-    p.drawInputFrame(rEdMmprojPath_, edMmprojPath_, l3.c_str());
+    p.drawLabeledInput(fName_, edName_, l1.c_str());
+    p.drawLabeledInput(fModelPath_, edModelPath_, l2.c_str());
+    p.drawLabeledInput(fMmprojPath_, edMmprojPath_, l3.c_str());
 
     p.drawSegmented(collectSegments(MAN_ROLE_SEG, 2), roleIdx_,
                     { trW(uiLang_, StrId::DlgManualRoleVlm), trW(uiLang_, StrId::DlgManualRoleTrans) });
@@ -268,15 +275,18 @@ void ConfirmDeleteDialog::onComputeLayout() {
 
     const float mx = 24.0f;
     float footTop = clientH_ - kModalDlgFooterH;
-    float btnY = footTop + (kModalDlgFooterH - 34.0f) * 0.5f;
+    ui::HStack foot({ mx, footTop, clientW_ - mx, clientH_ }, 10.0f);
+    float diskW = measureBtnW(trW(uiLang_, StrId::DlgDelBtnFiles), 116.0f, 14.0f);
+    float cancelW = measureBtnW(trW(uiLang_, StrId::Cancel), 82.0f, 16.0f);
 
     if (model_.source == "manual") {
-        addT(DEL_DISK,   { clientW_ - mx - 126.0f, btnY, clientW_ - mx, btnY + 34.0f });
-        addT(DEL_UNLINK, { clientW_ - mx - 126.0f - 10.0f - 116.0f, btnY, clientW_ - mx - 126.0f - 10.0f, btnY + 34.0f });
-        addT(DEL_CANCEL, { mx, btnY, mx + 84.0f, btnY + 34.0f });
+        float unlinkW = measureBtnW(trW(uiLang_, StrId::DlgDelBtnUnlink), 108.0f, 14.0f);
+        addT(DEL_DISK,   foot.takeRight(diskW, ui::kButtonLgH, ui::VAlign::Center));
+        addT(DEL_UNLINK, foot.takeRight(unlinkW, ui::kButtonLgH, ui::VAlign::Center));
+        addT(DEL_CANCEL, foot.takeLeft(cancelW, ui::kButtonLgH, ui::VAlign::Center));
     } else {
-        addT(DEL_DISK,   { clientW_ - mx - 130.0f, btnY, clientW_ - mx, btnY + 34.0f });
-        addT(DEL_CANCEL, { clientW_ - mx - 130.0f - 12.0f - 84.0f, btnY, clientW_ - mx - 130.0f - 12.0f, btnY + 34.0f });
+        addT(DEL_DISK,   foot.takeRight(diskW, ui::kButtonLgH, ui::VAlign::Center));
+        addT(DEL_CANCEL, foot.takeRight(cancelW, ui::kButtonLgH, ui::VAlign::Center));
     }
 }
 

@@ -20,8 +20,34 @@ enum TrayCmd : UINT {
     IDM_TRAY_QUIT
 };
 
-// Creates the crisp programmatic indigo "H" icon shared by tray, taskbar, and windows.
-HICON createAppIcon();
+// Queries Windows taskbar light/dark preference (SystemUsesLightTheme).
+bool isSystemTaskbarLight();
+
+// Loads the multi-resolution application icon at the exact OS metric size
+// (LIM_SMALL picks the smooth <=40px optical frame; LIM_LARGE picks the crisp >=48px frame).
+HICON loadAppIconMetric(HINSTANCE hInst, bool large);
+
+// Loads the monochrome system tray icon matched to Light or Dark Windows taskbar.
+HICON loadTrayIconForTheme(HINSTANCE hInst, bool lightTaskbar);
+
+// Populates WNDCLASSEXW::hIcon and hIconSm with LR_SHARED app icon handles (zero USER handle leaks),
+// ensuring Task Manager, Alt-Tab, and Explorer always resolve a non-null class icon.
+void applyAppIconToWndClass(WNDCLASSEXW& wc, HINSTANCE hInst = nullptr);
+
+// RAII owner for a window's ICON_BIG + ICON_SMALL handles (zero USER handle leaks).
+struct AppIconHandles {
+    HICON bigIcon = nullptr;
+    HICON smallIcon = nullptr;
+
+    AppIconHandles() = default;
+    ~AppIconHandles() { reset(); }
+    AppIconHandles(const AppIconHandles&) = delete;
+    AppIconHandles& operator=(const AppIconHandles&) = delete;
+
+    void load(HINSTANCE hInst = nullptr);
+    void applyTo(HWND hwnd) const;
+    void reset();
+};
 
 class TrayIcon {
 public:
@@ -30,15 +56,16 @@ public:
 
     bool create(HWND ownerHwnd);
     void readdAfterExplorerRestart();
+    void updateThemeIcon();
     void destroy();
     void updateTooltip(const AppConfig& cfg);
     void showContextMenu(const AppConfig& cfg);
-    static HICON createProgrammaticIcon();
 
 private:
     HWND owner_ = nullptr;
     HICON icon_ = nullptr;
     bool added_ = false;
+    bool lightTaskbar_ = false;
 };
 
 } // namespace hoverdict

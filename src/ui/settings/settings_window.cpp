@@ -26,7 +26,7 @@ constexpr wchar_t kSettingsClass[] = L"HoverDict_SettingsWndV4";
 SettingsWindow::~SettingsWindow() {
     close();
     waitForBackgroundTasks();
-    if (appIcon_) { DestroyIcon(appIcon_); appIcon_ = nullptr; }
+    appIcons_.reset();
 }
 
 void SettingsWindow::waitForBackgroundTasks() {
@@ -196,7 +196,7 @@ void SettingsWindow::show(HINSTANCE hInst,
 
     if (!surface_.init(uiLang_)) return;
     surface_.setUiLanguage(uiLang_);
-    if (!appIcon_) appIcon_ = createAppIcon();
+    if (!appIcons_.bigIcon && !appIcons_.smallIcon) appIcons_.load(hInst_);
 
     mailbox_ = std::make_shared<AsyncMailbox>();
     auto mb = mailbox_;
@@ -227,6 +227,7 @@ void SettingsWindow::show(HINSTANCE hInst,
     wc.hInstance = hInst;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.lpszClassName = kSettingsClass;
+    applyAppIconToWndClass(wc, hInst);
     RegisterClassExW(&wc);
 
     POINT pt{};
@@ -261,10 +262,7 @@ void SettingsWindow::show(HINSTANCE hInst,
 
     if (hwnd_) {
         if (mailbox_) mailbox_->hwnd.store(hwnd_, std::memory_order_release);
-        if (appIcon_) {
-            SendMessageW(hwnd_, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(appIcon_));
-            SendMessageW(hwnd_, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(appIcon_));
-        }
+        appIcons_.applyTo(hwnd_);
         chrome_.attach(hwnd_);
         updateThemeVisuals();
         computeLayout();
@@ -354,6 +352,29 @@ std::vector<ui::SegmentItem> SettingsWindow::collectSegments(int actionKind, int
         }
     }
     return items;
+}
+
+float SettingsWindow::measureTextW(const std::wstring& s, ui::TextStyle style, float maxW) const {
+    IDWriteFactory* dw = surface_.dwrite();
+    IDWriteTextFormat* tf = surface_.formats().get(style);
+    if (!dw || !tf || s.empty()) return 0.0f;
+    Microsoft::WRL::ComPtr<IDWriteTextLayout> tl;
+    if (SUCCEEDED(dw->CreateTextLayout(s.c_str(), static_cast<UINT32>(s.size()), tf,
+                                       std::max(1.0f, maxW), 40.0f, &tl)) && tl) {
+        DWRITE_TEXT_METRICS tm{};
+        tl->GetMetrics(&tm);
+        return std::ceil(tm.width);
+    }
+    return 0.0f;
+}
+
+float SettingsWindow::measureBtnW(const std::wstring& s, float minW, float padX) const {
+    float w = measureTextW(s, ui::text::controlLabel(), 360.0f);
+    return std::max(minW, std::ceil(w + padX * 2.0f));
+}
+
+float SettingsWindow::measureBtnW(StrId sid, float minW, float padX) const {
+    return measureBtnW(trW(uiLang_, sid), minW, padX);
 }
 
 // =============================================================================

@@ -1,4 +1,5 @@
 #include "ui/popup_window.h"
+#include "ui/tray_icon.h"
 #include "common/log.h"
 #include "common/utf8.h"
 
@@ -86,6 +87,7 @@ bool PopupWindow::create(HINSTANCE hInst) {
     wc.hInstance = hInst;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.lpszClassName = kPopupClassName;
+    applyAppIconToWndClass(wc, hInst);
     RegisterClassExW(&wc);
 
     hwnd_ = CreateWindowExW(
@@ -306,29 +308,26 @@ void PopupWindow::buildOfflineLayouts() {
     headwordMidY_ = y + getOpticalMidOffset(layHeadword_.Get(), kFontHeadword, 0.34f);
 
     // Optional lemma chip ("← representation") or return chip ("↩ representations" when viewing lemma).
+    // Rendered with a crisp vector arrow + true font-metric optical alignment.
     // If it fits on Row 1 beside the headword without colliding with tags, place it inline;
     // otherwise wrap it cleanly onto Row 2 beside phonetic/speaker so it is NEVER silently dropped!
-    constexpr float kLemmaPillH = 18.5f;
+    constexpr float kLemmaPillH = ui::kBadgeH;
     float lemmaPillW = 0.0f;
     bool lemmaPlacedInline = false;
+    lemmaChipWord_.clear();
     {
         std::string chipWord;
-        std::wstring chipPrefix;
         if (viewingLemma_) {
             chipWord = preLemmaDict_.headword.empty() ? preLemmaDict_.queriedWord : preLemmaDict_.headword;
-            chipPrefix = L"\x21A9 "; // "↩ "
         } else if (!dict_.lemma.empty() && toLowerUtf8(dict_.lemma) != toLowerUtf8(dict_.headword)) {
             chipWord = dict_.lemma;
-            chipPrefix = L"\x2190 "; // "← "
         }
         if (!chipWord.empty()) {
-            std::wstring lem = chipPrefix + utf8ToWide(chipWord);
-            dwrite_->CreateTextLayout(lem.c_str(), static_cast<UINT32>(lem.size()), fmtBadge_.Get(),
-                                      std::max(140.0f, contentW - 24.0f), 20.0f, &layLemma_);
+            lemmaChipWord_ = utf8ToWide(chipWord);
+            dwrite_->CreateTextLayout(lemmaChipWord_.c_str(), static_cast<UINT32>(lemmaChipWord_.size()), fmtBadge_.Get(),
+                                      std::max(120.0f, contentW - 44.0f), 20.0f, &layLemma_);
             if (layLemma_) {
-                DWRITE_TEXT_METRICS lm{};
-                layLemma_->GetMetrics(&lm);
-                lemmaPillW = lm.width + 11.0f;
+                lemmaPillW = ui::measureLemmaChipWidth(layLemma_.Get());
             }
         }
     }
@@ -1246,24 +1245,9 @@ void PopupWindow::renderFrame(bool isRetry) {
 
     // Optional lemma chip (clickable: switches to lemma entry / returns to inflected word)
     if (layLemma_ && !lemmaChipRect_.empty()) {
-        ComPtr<ID2D1SolidColorBrush> lbg, lbd, lfg;
-        D2D1_COLOR_F bgCol = hoverLemma_
-            ? ui::withAlpha(pal.lemmaText, dark_ ? 0.22f : 0.16f)
-            : pal.lemmaBg;
-        D2D1_COLOR_F bdCol = hoverLemma_
-            ? ui::withAlpha(pal.lemmaText, dark_ ? 0.55f : 0.45f)
-            : pal.lemmaBorder;
-        rt->CreateSolidColorBrush(bgCol, &lbg);
-        rt->CreateSolidColorBrush(bdCol, &lbd);
-        rt->CreateSolidColorBrush(pal.lemmaText, &lfg);
-        D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(
-            D2D1::RectF(lemmaChipRect_.left, lemmaChipRect_.top, lemmaChipRect_.right, lemmaChipRect_.bottom),
-            ui::kRadiusPill, ui::kRadiusPill);
-        rt->FillRoundedRectangle(rr, lbg.Get());
-        rt->DrawRoundedRectangle(rr, lbd.Get(), 0.75f);
-        float midY = (lemmaChipRect_.top + lemmaChipRect_.bottom) * 0.5f;
-        float ty = midY - getOpticalMidOffset(layLemma_.Get(), kFontBadge, 0.33f);
-        rt->DrawTextLayout(D2D1::Point2F(lemmaChipRect_.left + 5.5f, ty), layLemma_.Get(), lfg.Get());
+        ui::drawLemmaChip(d2dFactory_.Get(), rt, dwrite_.Get(), lemmaChipRect_,
+                          layLemma_.Get(), lemmaChipWord_, viewingLemma_,
+                          hoverLemma_, pal, dark_, 1.0f);
     }
 
     // Right-aligned tags micro-pill / "Copied" toast (optically centered with headword)
@@ -1514,11 +1498,11 @@ void PopupWindow::renderFrame(bool isRetry) {
 
     // Whisper-thin 2px bottom shimmer while AI/online result is loading (0px layout impact!)
     if (aiPending_) {
-        float barW = cardW * 0.34f;
+        float barW = cardW * 0.36f;
         float x0 = -barW + shimmerPhase_ * (cardW + barW);
         D2D1_GRADIENT_STOP stops[3] = {
             { 0.0f, D2D1::ColorF(pal.accent.r, pal.accent.g, pal.accent.b, 0.0f) },
-            { 0.5f, D2D1::ColorF(pal.accent.r, pal.accent.g, pal.accent.b, 0.85f) },
+            { 0.5f, D2D1::ColorF(pal.accentGlow.r, pal.accentGlow.g, pal.accentGlow.b, 0.90f) },
             { 1.0f, D2D1::ColorF(pal.accent.r, pal.accent.g, pal.accent.b, 0.0f) }
         };
         ComPtr<ID2D1GradientStopCollection> gsc;

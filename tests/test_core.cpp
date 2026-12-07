@@ -16,6 +16,7 @@
 #include "dict/stardict_reader.h"
 #include "input/hotkey_monitor.h"
 #include "ocr/sentence_extractor.h"
+#include "ui/layout.h"
 #include "ui/popup_layout.h"
 #include "ui/speaker_controller.h"
 #include "ui/typography.h"
@@ -2334,6 +2335,68 @@ void testMultilingualAiParsingAndHighlighting() {
               std::string("diren\xC3\xA7li"));
 }
 
+static void testLayoutEngineInvariants() {
+    auto nearEq = [](float a, float b) { return std::fabs(a - b) < 0.01f; };
+
+    // 1) VStack: zero leading gap, exact inter-item gap, zero trailing gap
+    ui::VStack vs(20.0f, 100.0f, 400.0f, 12.0f);
+    RectF r1 = vs.take(30.0f);
+    RectF r2 = vs.take(40.0f);
+    RectF r3 = vs.take(20.0f, 16.0f);
+    EXPECT_TRUE(nearEq(r1.top, 100.0f) && nearEq(r1.bottom, 130.0f));
+    EXPECT_TRUE(nearEq(r2.top, 142.0f) && nearEq(r2.bottom, 182.0f));
+    EXPECT_TRUE(nearEq(r3.top, 198.0f) && nearEq(r3.bottom, 218.0f));
+    EXPECT_TRUE(nearEq(vs.bottom(), 218.0f));
+
+    // 2) HStack: left + right + exact remaining middle
+    ui::HStack hs({ 10.0f, 50.0f, 510.0f, 90.0f }, 10.0f);
+    RectF left = hs.takeLeft(100.0f, 30.0f, ui::VAlign::Center);
+    RectF right = hs.takeRight(80.0f, 30.0f, ui::VAlign::Center);
+    RectF mid = hs.takeRemaining();
+    EXPECT_TRUE(nearEq(left.left, 10.0f) && nearEq(left.right, 110.0f) && nearEq(left.top, 55.0f));
+    EXPECT_TRUE(nearEq(right.left, 430.0f) && nearEq(right.right, 510.0f) && nearEq(right.top, 55.0f));
+    EXPECT_TRUE(nearEq(mid.left, 120.0f) && nearEq(mid.right, 420.0f));
+
+    // 3) splitColumns & Grid: exact outer edge lock even for prime widths (517px / 4 cols)
+    RectF row{ 24.0f, 0.0f, 541.0f, 32.0f };
+    auto cols = ui::splitColumns(row, 4, 10.0f);
+    EXPECT_EQ(cols.size(), static_cast<size_t>(4));
+    EXPECT_TRUE(nearEq(cols.front().left, row.left));
+    EXPECT_TRUE(nearEq(cols.back().right, row.right));
+    for (size_t i = 1; i < cols.size(); ++i) {
+        EXPECT_TRUE(nearEq(cols[i].left - cols[i - 1].right, 10.0f));
+    }
+
+    ui::Grid grid(24.0f, 10.0f, 517.0f, 4, 32.0f, 8.0f, 8.0f);
+    EXPECT_TRUE(nearEq(grid.cell(0).left, 24.0f));
+    EXPECT_TRUE(nearEq(grid.cell(3).right, 24.0f + 517.0f));
+    EXPECT_TRUE(nearEq(grid.totalHeight(12), 3.0f * 32.0f + 2.0f * 8.0f));
+
+    // 4) CardBuilder: guaranteed symmetric padding on all 4 sides
+    ui::VStack page(28.0f, 120.0f, 600.0f, 16.0f);
+    ui::CardBuilder card(page, 20.0f, 18.0f, 12.0f);
+    RectF hdr = card.addSectionHeader(16.0f);
+    RectF bodyRow = card.body().take(48.0f);
+    RectF cardR = card.finish();
+    EXPECT_TRUE(nearEq(hdr.top - cardR.top, 18.0f));
+    EXPECT_TRUE(nearEq(cardR.bottom - bodyRow.bottom, 18.0f));
+    EXPECT_TRUE(nearEq(bodyRow.left - cardR.left, 20.0f));
+    EXPECT_TRUE(nearEq(cardR.right - bodyRow.right, 20.0f));
+
+    // 5) TwoLineSlot & SegmentedLayout: exact optical vertical & concentric symmetry
+    RectF box{ 0.0f, 10.0f, 300.0f, 74.0f };
+    ui::TwoLineSlot tl = ui::layoutTwoLines(box, 20.0f, 16.0f, 4.0f);
+    EXPECT_TRUE(nearEq(tl.line1.top - box.top, box.bottom - tl.line2.bottom));
+
+    RectF segTrack{ 40.0f, 100.0f, 340.0f, 134.0f };
+    ui::SegmentedLayout seg = ui::layoutSegmented(segTrack, 3, 3.0f, 2.0f);
+    EXPECT_EQ(seg.items.size(), static_cast<size_t>(3));
+    EXPECT_TRUE(nearEq(seg.items.front().left - segTrack.left, 3.0f));
+    EXPECT_TRUE(nearEq(segTrack.right - seg.items.back().right, 3.0f));
+    EXPECT_TRUE(nearEq(seg.items.front().top - segTrack.top, 3.0f));
+    EXPECT_TRUE(nearEq(segTrack.bottom - seg.items.front().bottom, 3.0f));
+}
+
 int main() {
     testJson();
     testLemmatizer();
@@ -2349,6 +2412,7 @@ int main() {
     testModelCatalogAndManager();
     testExclusiveProvidersAndHardwareAccel();
     testTypographyInvariants();
+    testLayoutEngineInvariants();
     testNonBlockingUiSourceInvariants();
     testNonBlockingRuntimeHelpers();
     testI18nAndDefaults();

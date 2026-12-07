@@ -272,8 +272,8 @@ void CustomWindowChrome::renderCaptionButtons(HWND hwnd,
     const D2D1_COLOR_F glyphCol = withAlpha(pal.textPrimary, glyphAlpha);
     const D2D1_COLOR_F closeHoverBg = rgba(196, 43, 28);   // Windows 11 Fluent Close hover red
     const D2D1_COLOR_F closePressBg = rgba(178, 36, 22);
-    const D2D1_COLOR_F btnHoverBg = dark ? rgba(255, 255, 255, 0.075f) : rgba(15, 23, 42, 0.06f);
-    const D2D1_COLOR_F btnPressBg = dark ? rgba(255, 255, 255, 0.12f)  : rgba(15, 23, 42, 0.105f);
+    const D2D1_COLOR_F btnHoverBg = pal.captionHoverBg;
+    const D2D1_COLOR_F btnPressBg = pal.captionPressBg;
 
     ComPtr<ID2D1SolidColorBrush> brBg, brFg;
     auto drawBg = [&](const RectF& r, int hitId, bool isClose) {

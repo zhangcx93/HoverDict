@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ui/d2d_widgets.h"
+#include "ui/tray_icon.h"
 
 #include <windows.h>
 #include <string>
@@ -9,7 +10,7 @@
 namespace hoverdict {
 
 constexpr UINT WM_APP_MODAL_DIALOG_ASYNC = WM_APP + 61;
-constexpr float kModalDlgFooterH = 58.0f;
+constexpr float kModalDlgFooterH = ui::kFooterH;
 
 // Shared base for real native Win32 owned modal popup dialogs rendered cleanly with Direct2D.
 class NativeModalDialogBase {
@@ -44,6 +45,8 @@ protected:
 
     bool isTargetHovered(int kind, int idx = -1) const;
     std::vector<ui::SegmentItem> collectSegments(int actionKind, int count) const;
+    float measureTextW(const std::wstring& s, ui::TextStyle style, float maxW = 360.0f) const;
+    float measureBtnW(const std::wstring& s, float minW = 78.0f, float padX = 16.0f) const;
 
     virtual void onCreateControls() = 0;
     virtual void onDestroyControls() = 0;
@@ -70,6 +73,7 @@ protected:
     HWND hwnd_ = nullptr;
     HWND owner_ = nullptr;
     HINSTANCE hInst_ = nullptr;
+    AppIconHandles appIcons_;
     bool dark_ = true;
     UiLang dialogUiLang_ = UiLang::En;
     bool ownerDisabled_ = false;

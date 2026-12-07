@@ -22,9 +22,9 @@ constexpr wchar_t kMainWndClass[] = L"HoverDict_MainWindow";
 constexpr int IDC_MAIN_SEARCH_EDIT = 5001;
 constexpr UINT_PTR kTipIdSettings = 1;
 constexpr UINT_PTR kTipIdHoverPill = 2;
-constexpr float kTitleBarH = 40.0f;
-constexpr float kHeaderH = 102.0f;
-constexpr float kPadX = 24.0f;
+constexpr float kTitleBarH = ui::kTitleBarH;
+constexpr float kHeaderH = 96.0f;
+constexpr float kPadX = ui::kSpace2XL;
 
 constexpr float kFontTitle = 14.0f;
 constexpr float kFontHeadword = 26.0f;
@@ -282,12 +282,30 @@ void MainWindow::updateSearchEditFontAndLayout() {
     const float pillTop = (kTitleBarH - pillH) * 0.5f;
     hoverPillRect_ = { settingsBtnRect_.left - 8.0f - hoverPillW, pillTop, settingsBtnRect_.left - 8.0f, pillTop + pillH };
 
-    // Search row directly below title bar (y = 46..88)
-    const float searchY = kTitleBarH + 6.0f;
-    const float searchH = 42.0f;
-    translateBtnRect_ = { clientW_ - kPadX - 102.0f, searchY, clientW_ - kPadX, searchY + searchH };
-    searchBoxRect_ = { kPadX, searchY, translateBtnRect_.left - 10.0f, searchY + searchH };
-    clearBtnRect_ = { searchBoxRect_.right - 34.0f, searchY + 9.0f, searchBoxRect_.right - 10.0f, searchY + 33.0f };
+    // Search row directly below title bar: balanced 38px height, crisp 8px inset radius.
+    // Size the action button to the wider of Lookup / Translate so typing a space never shifts the input width.
+    const float searchH = 38.0f;
+    const float searchY = kTitleBarH + (kHeaderH - kTitleBarH - searchH) * 0.5f;
+    const UiLang uiLang = resolveUiLanguage(cfg_.uiLanguage);
+    float submitW = 96.0f;
+    if (dwrite_ && fmtSection_) {
+        auto measBtn = [&](StrId sid) {
+            std::wstring s = trW(uiLang, sid);
+            ComPtr<IDWriteTextLayout> sl;
+            if (SUCCEEDED(dwrite_->CreateTextLayout(s.c_str(), static_cast<UINT32>(s.size()),
+                                                    fmtSection_.Get(), 220.0f, 24.0f, &sl)) && sl) {
+                DWRITE_TEXT_METRICS sm{};
+                sl->GetMetrics(&sm);
+                submitW = std::max(submitW, std::ceil(sm.width) + 34.0f);
+            }
+        };
+        measBtn(StrId::Lookup);
+        measBtn(StrId::Translate);
+    }
+    ui::HStack searchRow({ kPadX, searchY, clientW_ - kPadX, searchY + searchH }, 10.0f);
+    translateBtnRect_ = searchRow.takeRight(submitW, searchH);
+    searchBoxRect_ = searchRow.takeRemaining(searchH);
+    clearBtnRect_ = ui::alignV({ searchBoxRect_.right - 32.0f, searchBoxRect_.top, searchBoxRect_.right - 8.0f, searchBoxRect_.bottom }, 24.0f);
 
     updateTooltips();
 
@@ -334,7 +352,7 @@ bool MainWindow::create(HINSTANCE hInst, const AppConfig& cfg, size_t totalDictE
 
     if (!initD2D()) return false;
 
-    appIcon_ = createAppIcon();
+    appIcons_.load(hInst_);
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -343,6 +361,7 @@ bool MainWindow::create(HINSTANCE hInst, const AppConfig& cfg, size_t totalDictE
     wc.hInstance = hInst_;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.lpszClassName = kMainWndClass;
+    applyAppIconToWndClass(wc, hInst_);
     RegisterClassExW(&wc);
 
     POINT pt{};
@@ -375,10 +394,7 @@ bool MainWindow::create(HINSTANCE hInst, const AppConfig& cfg, size_t totalDictE
 
     if (!hwnd_) return false;
 
-    if (appIcon_) {
-        SendMessageW(hwnd_, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(appIcon_));
-        SendMessageW(hwnd_, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(appIcon_));
-    }
+    appIcons_.applyTo(hwnd_);
     chrome_.attach(hwnd_);
     updateThemeAndTitlebar();
     updateSearchEditFontAndLayout();
@@ -393,7 +409,7 @@ void MainWindow::destroy() {
     }
     if (editFont_) { DeleteObject(editFont_); editFont_ = nullptr; editFontDpi_ = 0.0f; }
     if (editBgBrush_) { DeleteObject(editBgBrush_); editBgBrush_ = nullptr; }
-    if (appIcon_) { DestroyIcon(appIcon_); appIcon_ = nullptr; }
+    appIcons_.reset();
 }
 
 void MainWindow::showAndFocus() {
@@ -629,29 +645,31 @@ void MainWindow::renderToDC(HDC targetDc) {
         rt_->DrawTextW(s.c_str(), static_cast<UINT32>(s.size()), fmt, r, br);
     };
 
-    auto drawCenteredText = [&](const std::wstring& s, IDWriteTextFormat* fmt, const RectF& r, ID2D1Brush* br) {
-        if (!fmt) return;
-        fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-        fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        rt_->DrawTextW(s.c_str(), static_cast<UINT32>(s.size()), fmt,
-                       D2D1::RectF(r.left, r.top, r.right, r.bottom), br);
-        fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-        fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+    auto drawCenteredText = [&](const std::wstring& s, IDWriteTextFormat* fmt, float fontSize, const RectF& r, ID2D1Brush* br,
+                                DWRITE_TEXT_ALIGNMENT hAlign = DWRITE_TEXT_ALIGNMENT_CENTER) {
+        if (!fmt || !dwrite_ || s.empty() || r.width() <= 0.5f) return;
+        ComPtr<IDWriteTextLayout> tl;
+        if (FAILED(dwrite_->CreateTextLayout(s.c_str(), static_cast<UINT32>(s.size()), fmt,
+                                             std::max(1.0f, r.width()), std::max(fontSize + 8.0f, r.height()), &tl)) || !tl) {
+            return;
+        }
+        tl->SetTextAlignment(hAlign);
+        float midY = (r.top + r.bottom) * 0.5f;
+        float optMid = getOpticalMidOffset(tl.Get(), fontSize, 0.35f);
+        rt_->DrawTextLayout(D2D1::Point2F(r.left, midY - optMid), tl.Get(), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
     };
 
     // ---- INTEGRATED CUSTOM TITLE BAR (y = 0..40) ----
     {
         const bool winActive = chrome_.isActive();
-        RectF badgeR{ kPadX, 10.0f, kPadX + 20.0f, 30.0f };
-        ComPtr<ID2D1SolidColorBrush> brBadgeBg;
-        rt_->CreateSolidColorBrush(winActive ? pal.accent : ui::withAlpha(pal.accent, 0.58f), &brBadgeBg);
-        rt_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(badgeR.left, badgeR.top, badgeR.right, badgeR.bottom), 5.5f, 5.5f), brBadgeBg.Get());
-        drawCenteredText(L"H", fmtBadge_.Get(), badgeR, brOnAccent.Get());
+        constexpr float kIconSz = 20.0f;
+        float midY = kTitleBarH * 0.5f;
+        RectF iconR{ kPadX, midY - kIconSz * 0.5f, kPadX + kIconSz, midY + kIconSz * 0.5f };
+        ui::drawAppIcon(rt_.Get(), iconR, dpiScale_, winActive ? 1.0f : 0.62f);
 
-        fmtTitle_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        drawText(L"HoverDict", fmtTitle_.Get(), D2D1::RectF(kPadX + 28.0f, 0.0f, kPadX + 190.0f, kTitleBarH),
-                 winActive ? brPrimary.Get() : brMuted.Get());
-        fmtTitle_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+        drawCenteredText(L"HoverDict", fmtTitle_.Get(), kFontTitle,
+                         { iconR.right + 9.0f, 0.0f, hoverPillRect_.left - 12.0f, kTitleBarH },
+                         winActive ? brPrimary.Get() : brMuted.Get(), DWRITE_TEXT_ALIGNMENT_LEADING);
     }
 
     // Dynamic-width hover status pill button (in title bar)
@@ -668,11 +686,9 @@ void MainWindow::renderToDC(HDC targetDc) {
         rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(hoverPillRect_.left + 12.0f, midY), 3.5f, 3.5f), dotBr.Get());
 
         std::wstring lbl = formatHoverPillText();
-        fmtBadge_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        drawText(lbl, fmtBadge_.Get(),
-                 D2D1::RectF(hoverPillRect_.left + 21.0f, hoverPillRect_.top, hoverPillRect_.right - 9.0f, hoverPillRect_.bottom),
-                 chrome_.isActive() ? brSec.Get() : brMuted.Get());
-        fmtBadge_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+        drawCenteredText(lbl, fmtBadge_.Get(), kFontBadge,
+                         { hoverPillRect_.left + 21.0f, hoverPillRect_.top, hoverPillRect_.right - 9.0f, hoverPillRect_.bottom },
+                         chrome_.isActive() ? brSec.Get() : brMuted.Get(), DWRITE_TEXT_ALIGNMENT_LEADING);
     }
 
     // Settings gear icon button directly beside Minimize / Maximize / Close
@@ -699,9 +715,15 @@ void MainWindow::renderToDC(HDC targetDc) {
 
         if (!currentQuery_.empty()) {
             D2D1_ROUNDED_RECT crr = D2D1::RoundedRect(
-                D2D1::RectF(clearBtnRect_.left, clearBtnRect_.top, clearBtnRect_.right, clearBtnRect_.bottom), 6.0f, 6.0f);
+                D2D1::RectF(clearBtnRect_.left, clearBtnRect_.top, clearBtnRect_.right, clearBtnRect_.bottom),
+                ui::kRadiusControl, ui::kRadiusControl);
             if (hoveredCtrl_ == 1) rt_->FillRoundedRectangle(crr, brCtrlHov.Get());
-            drawCenteredText(L"\x00D7", fmtTitle_.Get(), clearBtnRect_, brMuted.Get());
+            float cx = (clearBtnRect_.left + clearBtnRect_.right) * 0.5f;
+            float cy = (clearBtnRect_.top + clearBtnRect_.bottom) * 0.5f;
+            float d = 4.0f;
+            ID2D1Brush* xBr = (hoveredCtrl_ == 1) ? brPrimary.Get() : brMuted.Get();
+            rt_->DrawLine(D2D1::Point2F(cx - d, cy - d), D2D1::Point2F(cx + d, cy + d), xBr, 1.3f);
+            rt_->DrawLine(D2D1::Point2F(cx + d, cy - d), D2D1::Point2F(cx - d, cy + d), xBr, 1.3f);
         }
     }
 
@@ -714,7 +736,7 @@ void MainWindow::renderToDC(HDC targetDc) {
         std::wstring lbl = (currentQuery_.find(' ') != std::string::npos)
             ? trW(uiLang, StrId::Translate)
             : trW(uiLang, StrId::Lookup);
-        drawCenteredText(lbl, fmtSection_.Get(), translateBtnRect_, brOnAccent.Get());
+        drawCenteredText(lbl, fmtSection_.Get(), kFontSection, translateBtnRect_, brOnAccent.Get());
     }
 
     // Header bottom divider
@@ -767,8 +789,21 @@ void MainWindow::renderToDC(HDC targetDc) {
         }
     };
 
+    auto measureLayoutW = [&](const std::wstring& s, IDWriteTextFormat* fmt, float maxW = 360.0f) -> float {
+        if (!dwrite_ || !fmt || s.empty()) return 0.0f;
+        ComPtr<IDWriteTextLayout> tl;
+        if (SUCCEEDED(dwrite_->CreateTextLayout(s.c_str(), static_cast<UINT32>(s.size()), fmt, maxW, 32.0f, &tl)) && tl) {
+            DWRITE_TEXT_METRICS tm{};
+            tl->GetMetrics(&tm);
+            return std::ceil(tm.width);
+        }
+        return 0.0f;
+    };
+
     if (currentQuery_.empty()) {
         // ---- WELCOME & LIVE HOVER SANDBOX ----
+        ui::VStack page(kPadX, y, contentW, ui::kSpaceLG);
+
         // Optional Setup Guide banner when no offline dictionary or local AI model is ready yet
         bool needsSetupBanner = (totalDictEntries_ == 0) ||
             (cfg_.ai.effectiveProvider() == AiProvider::BuiltinLocal && !aiReady_ &&
@@ -777,32 +812,39 @@ void MainWindow::renderToDC(HDC targetDc) {
             std::wstring bTitle = trW(uiLang, StrId::MainSetupBannerTitle);
             std::wstring bBody = trW(uiLang, StrId::MainSetupBannerBody);
             std::wstring bBtn = trW(uiLang, StrId::MainOpenSetupBtn);
+            float btnW = std::max(128.0f, measureLayoutW(bBtn, fmtBadge_.Get(), 220.0f) + 28.0f);
 
-            float textAreaW = std::max(180.0f, contentW - 186.0f);
+            ui::CardBuilder card(page, ui::kSpaceXL, ui::kSpaceLG, ui::kSpaceSM);
+            float textAreaW = std::max(160.0f, card.body().width() - btnW - ui::kSpaceLG);
             ComPtr<IDWriteTextLayout> bLay;
             dwrite_->CreateTextLayout(bBody.c_str(), static_cast<UINT32>(bBody.size()),
                                       fmtMeta_.Get(), textAreaW, 80.0f, &bLay);
             DWRITE_TEXT_METRICS bm{};
             if (bLay) bLay->GetMetrics(&bm);
-            float cardH = std::max(66.0f, 38.0f + bm.height + 14.0f);
+            float rowH = std::max(38.0f, 18.0f + 4.0f + std::ceil(bm.height));
+            RectF rowR = card.body().take(rowH);
+            RectF cardR = card.finish();
 
-            D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(kPadX, y, kPadX + contentW, y + cardH), ui::kRadiusCard, ui::kRadiusCard);
+            ui::HStack row(rowR, ui::kSpaceLG);
+            setupGuideBtnRect_ = row.takeRight(btnW, ui::kControlH, ui::VAlign::Center);
+            RectF txtR = row.takeRemaining();
+            ui::TwoLineSlot lines = ui::layoutTwoLines(txtR, 18.0f, std::max(16.0f, std::ceil(bm.height)), 4.0f);
+
+            D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(cardR.left, cardR.top, cardR.right, cardR.bottom), ui::kRadiusCard, ui::kRadiusCard);
             rt_->FillRoundedRectangle(rr, brAccentSoft.Get());
             rt_->DrawRoundedRectangle(rr, brAccentBorder.Get(), 1.0f);
 
-            drawText(bTitle, fmtSection_.Get(), D2D1::RectF(kPadX + 18.0f, y + 14.0f, kPadX + contentW - 166.0f, y + 34.0f), brAccentTxt.Get());
-            if (bLay) rt_->DrawTextLayout(D2D1::Point2F(kPadX + 18.0f, y + 38.0f), bLay.Get(), brSec.Get());
+            drawCenteredText(bTitle, fmtSection_.Get(), kFontSection, lines.line1, brAccentTxt.Get(), DWRITE_TEXT_ALIGNMENT_LEADING);
+            if (bLay) rt_->DrawTextLayout(D2D1::Point2F(lines.line2.left, lines.line2.top), bLay.Get(), brSec.Get());
 
-            float btnTop = y + (cardH - 32.0f) * 0.5f;
-            setupGuideBtnRect_ = { kPadX + contentW - 156.0f, btnTop, kPadX + contentW - 16.0f, btnTop + 32.0f };
             D2D1_ROUNDED_RECT brr = D2D1::RoundedRect(
                 D2D1::RectF(setupGuideBtnRect_.left, setupGuideBtnRect_.top, setupGuideBtnRect_.right, setupGuideBtnRect_.bottom),
                 ui::kRadiusControl, ui::kRadiusControl);
             rt_->FillRoundedRectangle(brr, hoveredCtrl_ == 10 ? brAccentHover.Get() : brAccent.Get());
-            drawCenteredText(bBtn, fmtBadge_.Get(), setupGuideBtnRect_, brOnAccent.Get());
-            y += cardH + 14.0f;
+            drawCenteredText(bBtn, fmtBadge_.Get(), kFontBadge, setupGuideBtnRect_, brOnAccent.Get());
         }
 
+        // System Status & Preview Card
         {
             std::wstring line1 = trFmtW(uiLang, StrId::MainStatusDictFmt,
                                         ui::formatNumberWithCommas(totalDictEntries_),
@@ -810,40 +852,51 @@ void MainWindow::renderToDC(HDC targetDc) {
             std::wstring line2 = trFmtW(uiLang, StrId::MainStatusHoldFmt,
                                         utf8ToWide(formatShortcut(cfg_.shortcutVks)),
                                         std::to_wstring(cfg_.holdMs));
+            std::wstring prevLbl = trW(uiLang, StrId::MainPreviewPopup);
+            float btnW = std::max(114.0f, measureLayoutW(prevLbl, fmtBadge_.Get(), 200.0f) + 28.0f);
 
-            float textAreaW = std::max(180.0f, contentW - 166.0f);
+            ui::CardBuilder card(page, ui::kSpaceXL, ui::kSpaceLG, ui::kSpaceSM);
+            float textAreaW = std::max(160.0f, card.body().width() - btnW - ui::kSpaceLG);
             ComPtr<IDWriteTextLayout> l2Lay;
             dwrite_->CreateTextLayout(line2.c_str(), static_cast<UINT32>(line2.size()),
                                       fmtMeta_.Get(), textAreaW, 80.0f, &l2Lay);
             DWRITE_TEXT_METRICS l2m{};
             if (l2Lay) l2Lay->GetMetrics(&l2m);
-            float cardH = std::max(66.0f, 38.0f + l2m.height + 14.0f);
+            float l2H = std::max(16.0f, std::ceil(l2m.height));
+            RectF rowR = card.body().take(std::max(38.0f, 18.0f + 5.0f + l2H));
+            RectF cardR = card.finish();
 
-            D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(kPadX, y, kPadX + contentW, y + cardH), ui::kRadiusCard, ui::kRadiusCard);
+            ui::HStack row(rowR, ui::kSpaceLG);
+            previewBtnRect_ = row.takeRight(btnW, ui::kControlH, ui::VAlign::Center);
+            RectF txtR = row.takeRemaining();
+            ui::TwoLineSlot lines = ui::layoutTwoLines(txtR, 18.0f, l2H, 5.0f);
+
+            D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(cardR.left, cardR.top, cardR.right, cardR.bottom), ui::kRadiusCard, ui::kRadiusCard);
             rt_->FillRoundedRectangle(rr, brSurface.Get());
             rt_->DrawRoundedRectangle(rr, brBorder.Get(), 1.0f);
 
             ComPtr<ID2D1SolidColorBrush> dotBr;
             rt_->CreateSolidColorBrush(aiReady_ ? pal.success : pal.warning, &dotBr);
-            rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(kPadX + 21.0f, y + 21.5f), 4.0f, 4.0f), dotBr.Get());
+            float dotMidY = (lines.line1.top + lines.line1.bottom) * 0.5f;
+            rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(lines.line1.left + 4.0f, dotMidY), 3.75f, 3.75f), dotBr.Get());
 
-            drawText(line1, fmtSection_.Get(), D2D1::RectF(kPadX + 32.0f, y + 14.0f, kPadX + contentW - 146.0f, y + 34.0f), brPrimary.Get());
+            drawCenteredText(line1, fmtSection_.Get(), kFontSection,
+                             { lines.line1.left + 15.0f, lines.line1.top, lines.line1.right, lines.line1.bottom },
+                             brPrimary.Get(), DWRITE_TEXT_ALIGNMENT_LEADING);
             if (l2Lay) {
-                rt_->DrawTextLayout(D2D1::Point2F(kPadX + 18.0f, y + 38.0f), l2Lay.Get(), brMuted.Get());
+                rt_->DrawTextLayout(D2D1::Point2F(lines.line2.left, lines.line2.top), l2Lay.Get(), brMuted.Get());
             }
 
-            float btnTop = y + (cardH - 30.0f) * 0.5f;
-            previewBtnRect_ = { kPadX + contentW - 134.0f, btnTop, kPadX + contentW - 16.0f, btnTop + 30.0f };
             D2D1_ROUNDED_RECT prr = D2D1::RoundedRect(
                 D2D1::RectF(previewBtnRect_.left, previewBtnRect_.top, previewBtnRect_.right, previewBtnRect_.bottom),
                 ui::kRadiusControl, ui::kRadiusControl);
-            rt_->FillRoundedRectangle(prr, hoveredCtrl_ == 5 ? brCtrlHov.Get() : brAccentSoft.Get());
-            rt_->DrawRoundedRectangle(prr, brAccentBorder.Get(), 0.75f);
-            drawCenteredText(trW(uiLang, StrId::MainPreviewPopup), fmtBadge_.Get(), previewBtnRect_, brAccentTxt.Get());
-            y += cardH + 16.0f;
+            rt_->FillRoundedRectangle(prr, hoveredCtrl_ == 5 ? brCtrlHov.Get() : brCtrl.Get());
+            rt_->DrawRoundedRectangle(prr, hoveredCtrl_ == 5 ? brAccentBorder.Get() : brBorder.Get(), 1.0f);
+            drawCenteredText(prevLbl, fmtBadge_.Get(), kFontBadge, previewBtnRect_,
+                             hoveredCtrl_ == 5 ? brAccentTxt.Get() : brPrimary.Get());
         }
 
-        // Interactive Hover Sandbox Card (adapts to user's selected reading languages!)
+        // Interactive Hover Sandbox Card (separate spaced paragraphs per language!)
         {
             auto hasSrc = [&](const char* code) {
                 for (const auto& s : cfg_.sourceLanguages) {
@@ -851,46 +904,63 @@ void MainWindow::renderToDC(HDC targetDc) {
                 }
                 return false;
             };
-            std::wstring sampleText;
+            std::vector<std::wstring> paragraphs;
             if (hasSrc("en") || cfg_.sourceLanguages.empty()) {
-                sampleText += L"In modern cloud computing, high-speed fiber networks have become ubiquitous across major cities. "
-                              L"Meanwhile, the ephemeral beauty of spring blossoms reminds engineers to build resilient, responsive software.";
+                paragraphs.push_back(
+                    L"In modern cloud computing, high-speed fiber networks have become ubiquitous across major cities. "
+                    L"Meanwhile, the ephemeral beauty of spring blossoms reminds engineers to build resilient, responsive software.");
             }
             if (hasSrc("zh")) {
-                if (!sampleText.empty()) sampleText += L"\n";
-                sampleText += L"\x6DF1\x5EA6\x5B66\x4E60\x4E2D\x7684\x795E\x7ECF\x7F51\x7EDC\x5EFA\x6A21\x5927\x5E45\x63D0\x5347\x4E86\x8DE8\x8BED\x8A00\x7FFB\x8BD1\x4E0E\x7406\x89E3\x80FD\x529B\x3002";
+                paragraphs.push_back(
+                    L"\x6DF1\x5EA6\x5B66\x4E60\x4E2D\x7684\x795E\x7ECF\x7F51\x7EDC\x5EFA\x6A21\x5927\x5E45\x63D0\x5347\x4E86\x8DE8\x8BED\x8A00\x7FFB\x8BD1\x4E0E\x7406\x89E3\x80FD\x529B\x3002");
             }
             if (hasSrc("tr")) {
-                if (!sampleText.empty()) sampleText += L"\n";
-                sampleText += L"Modern yapay zeka algoritmalar\x0131, karma\x015F\x0131k metinleri ve \x00E7\x00F6z\x00FCmlemeleri h\x0131zla anlayabilir.";
+                paragraphs.push_back(
+                    L"Modern yapay zeka algoritmalar\x0131, karma\x015F\x0131k metinleri ve \x00E7\x00F6z\x00FCmlemeleri h\x0131zla anlayabilir.");
             }
-            if (sampleText.empty()) {
-                sampleText = L"Hover over any word in any language, code snippet, or equation to see instant dictionary definitions and AI context.";
+            if (paragraphs.empty()) {
+                paragraphs.push_back(
+                    L"Hover over any word in any language, code snippet, or equation to see instant dictionary definitions and AI context.");
             }
 
-            ComPtr<IDWriteTextLayout> lay;
-            dwrite_->CreateTextLayout(sampleText.c_str(), static_cast<UINT32>(sampleText.size()),
-                                      fmtBody_.Get(), contentW - 40.0f, 320.0f, &lay);
-            DWRITE_TEXT_METRICS m{};
-            if (lay) lay->GetMetrics(&m);
-            float boxH = 44.0f + m.height + 18.0f;
+            ui::CardBuilder card(page, ui::kSpaceXL, ui::kSpaceLG, ui::kSpaceMD);
+            RectF hdrR = card.addSectionHeader(ui::kSectionH);
 
-            D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(kPadX, y, kPadX + contentW, y + boxH), ui::kRadiusCard, ui::kRadiusCard);
+            struct ParaItem {
+                ComPtr<IDWriteTextLayout> lay;
+                RectF rect;
+            };
+            std::vector<ParaItem> paraItems;
+            paraItems.reserve(paragraphs.size());
+            for (size_t i = 0; i < paragraphs.size(); ++i) {
+                ComPtr<IDWriteTextLayout> lay;
+                dwrite_->CreateTextLayout(paragraphs[i].c_str(), static_cast<UINT32>(paragraphs[i].size()),
+                                          fmtBody_.Get(), card.body().width(), 320.0f, &lay);
+                DWRITE_TEXT_METRICS pm{};
+                if (lay) lay->GetMetrics(&pm);
+                float gapBefore = (i == 0) ? ui::kSpaceMD : 10.0f;
+                RectF pr = card.body().take(std::max(kLineBody, std::ceil(pm.height)), gapBefore);
+                paraItems.push_back({ lay, pr });
+            }
+            RectF cardR = card.finish();
+
+            D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(cardR.left, cardR.top, cardR.right, cardR.bottom), ui::kRadiusCard, ui::kRadiusCard);
             rt_->FillRoundedRectangle(rr, brSurface.Get());
             rt_->DrawRoundedRectangle(rr, brBorder.Get(), 1.0f);
 
             std::wstring hdr = trFmtW(uiLang, StrId::MainSandboxHeaderFmt, utf8ToWide(formatShortcut(cfg_.shortcutVks)));
-            drawText(hdr, fmtBadge_.Get(), D2D1::RectF(kPadX + 20.0f, y + 15.0f, kPadX + contentW - 20.0f, y + 34.0f), brAccentTxt.Get());
-            if (lay) {
-                rt_->DrawTextLayout(D2D1::Point2F(kPadX + 20.0f, y + 40.0f), lay.Get(), brPrimary.Get());
+            drawCenteredText(hdr, fmtBadge_.Get(), kFontBadge, hdrR, brMuted.Get(), DWRITE_TEXT_ALIGNMENT_LEADING);
+            for (const auto& pi : paraItems) {
+                if (pi.lay) rt_->DrawTextLayout(D2D1::Point2F(pi.rect.left, pi.rect.top), pi.lay.Get(), brPrimary.Get());
             }
-            y += boxH + 20.0f;
         }
 
-        // Quick-click example word chips (multilingual based on user's source languages)
+        // Quick-click example word chips (crisp 6px Fluent tactile chips)
         {
-            drawText(trW(uiLang, StrId::MainQuickExamples), fmtBadge_.Get(), D2D1::RectF(kPadX, y, kPadX + 320.0f, y + 20.0f), brMuted.Get());
-            y += 24.0f;
+            RectF secR = page.take(ui::kSectionH, ui::kSpaceXL);
+            drawCenteredText(trW(uiLang, StrId::MainQuickExamples), fmtBadge_.Get(), kFontBadge,
+                             secR, brMuted.Get(), DWRITE_TEXT_ALIGNMENT_LEADING);
+
             std::vector<std::string> samples;
             auto hasSrc = [&](const char* code) {
                 for (const auto& s : cfg_.sourceLanguages) {
@@ -915,52 +985,53 @@ void MainWindow::renderToDC(HDC targetDc) {
                 samples.push_back("serendipity");
                 samples.push_back("pragmatic");
             }
+
+            float chipY = page.nextY(ui::kSpaceSM);
             float cx = kPadX;
+            const float chipH = 30.0f;
             for (int i = 0; i < static_cast<int>(samples.size()); ++i) {
                 std::string s = samples[i];
                 std::wstring ws = utf8ToWide(s);
-                ComPtr<IDWriteTextLayout> tl;
-                dwrite_->CreateTextLayout(ws.c_str(), static_cast<UINT32>(ws.size()), fmtSmall_.Get(), 200.0f, 24.0f, &tl);
-                DWRITE_TEXT_METRICS tm{};
-                if (tl) tl->GetMetrics(&tm);
-                float cw = std::ceil(tm.width) + 26.0f;
-                if (cx + cw > kPadX + contentW) { cx = kPadX; y += 36.0f; }
-                RectF r{ cx, y, cx + cw, y + 30.0f };
+                float cw = measureLayoutW(ws, fmtSmall_.Get(), 220.0f) + 24.0f;
+                if (cx > kPadX && cx + cw > kPadX + contentW) { cx = kPadX; chipY += chipH + ui::kSpaceSM; }
+                RectF r{ cx, chipY, cx + cw, chipY + chipH };
                 bool hov = (!hoveredChipIsHist_ && hoveredChipIdx_ == i);
-                rt_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left, r.top, r.right, r.bottom), 15.0f, 15.0f),
-                                          hov ? brCtrlHov.Get() : brSurface.Get());
-                rt_->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left, r.top, r.right, r.bottom), 15.0f, 15.0f),
-                                          hov ? brAccentBorder.Get() : brBorder.Get(), 1.0f);
-                drawCenteredText(ws, fmtSmall_.Get(), r, brPrimary.Get());
+                D2D1_ROUNDED_RECT crr = D2D1::RoundedRect(D2D1::RectF(r.left, r.top, r.right, r.bottom), ui::kRadiusControl, ui::kRadiusControl);
+                rt_->FillRoundedRectangle(crr, hov ? brAccentSoft.Get() : brSurface.Get());
+                rt_->DrawRoundedRectangle(crr, hov ? brAccentBorder.Get() : brBorder.Get(), 1.0f);
+                drawCenteredText(ws, fmtSmall_.Get(), kFontSmall, r, hov ? brAccentTxt.Get() : brPrimary.Get());
                 sampleChips_.push_back({ s, r });
-                cx += cw + 8.0f;
+                cx += cw + ui::kSpaceSM;
             }
-            y += 46.0f;
+            page.take((chipY + chipH) - page.nextY(ui::kSpaceSM), ui::kSpaceSM);
         }
 
         // Recent lookup history
         if (!history_.empty()) {
-            drawText(trW(uiLang, StrId::MainRecent), fmtBadge_.Get(), D2D1::RectF(kPadX, y, kPadX + 200.0f, y + 20.0f), brMuted.Get());
-            y += 24.0f;
+            RectF secR = page.take(ui::kSectionH, ui::kSpaceXL);
+            drawCenteredText(trW(uiLang, StrId::MainRecent), fmtBadge_.Get(), kFontBadge,
+                             secR, brMuted.Get(), DWRITE_TEXT_ALIGNMENT_LEADING);
+
+            float chipY = page.nextY(ui::kSpaceSM);
             float cx = kPadX;
+            const float chipH = 28.0f;
             for (int i = 0; i < static_cast<int>(history_.size()); ++i) {
                 std::wstring ws = utf8ToWide(history_[i]);
-                ComPtr<IDWriteTextLayout> tl;
-                dwrite_->CreateTextLayout(ws.c_str(), static_cast<UINT32>(ws.size()), fmtSmall_.Get(), 200.0f, 24.0f, &tl);
-                DWRITE_TEXT_METRICS tm{};
-                if (tl) tl->GetMetrics(&tm);
-                float cw = std::ceil(tm.width) + 24.0f;
-                if (cx + cw > kPadX + contentW) { cx = kPadX; y += 36.0f; }
-                RectF r{ cx, y, cx + cw, y + 28.0f };
+                float cw = measureLayoutW(ws, fmtSmall_.Get(), 220.0f) + 22.0f;
+                if (cx > kPadX && cx + cw > kPadX + contentW) { cx = kPadX; chipY += chipH + ui::kSpaceSM; }
+                RectF r{ cx, chipY, cx + cw, chipY + chipH };
                 bool hov = (hoveredChipIsHist_ && hoveredChipIdx_ == i);
-                rt_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left, r.top, r.right, r.bottom), 14.0f, 14.0f),
-                                          hov ? brCtrlHov.Get() : brCtrl.Get());
-                drawCenteredText(ws, fmtSmall_.Get(), r, brSec.Get());
+                D2D1_ROUNDED_RECT crr = D2D1::RoundedRect(D2D1::RectF(r.left, r.top, r.right, r.bottom), ui::kRadiusControl, ui::kRadiusControl);
+                rt_->FillRoundedRectangle(crr, hov ? brCtrlHov.Get() : brCtrl.Get());
+                rt_->DrawRoundedRectangle(crr, hov ? brAccentBorder.Get() : brBorder.Get(), 0.75f);
+                drawCenteredText(ws, fmtSmall_.Get(), kFontSmall, r, hov ? brPrimary.Get() : brSec.Get());
                 historyChips_.push_back({ history_[i], r });
-                cx += cw + 8.0f;
+                cx += cw + ui::kSpaceSM;
             }
-            y += 42.0f;
+            page.take((chipY + chipH) - page.nextY(ui::kSpaceSM), ui::kSpaceSM);
         }
+
+        y = page.bottom() + ui::kSpaceMD;
     } else {
         // ---- LOOKUP / TRANSLATION RESULT CARDS ----
         bool isSingleWord = (currentQuery_.find(' ') == std::string::npos);
@@ -1005,29 +1076,17 @@ void MainWindow::renderToDC(HDC targetDc) {
             // Lemma badge optically centered on headword (clickable to jump to lemma entry)
             float afterHwX = kPadX + 20.0f + hwm.width + 10.0f;
             if (dict_.found && !dict_.lemma.empty() && toLowerUtf8(dict_.lemma) != toLowerUtf8(dict_.headword)) {
-                std::wstring lw = L"\x2190 " + utf8ToWide(dict_.lemma);
+                std::wstring lw = utf8ToWide(dict_.lemma);
                 ComPtr<IDWriteTextLayout> ll;
                 dwrite_->CreateTextLayout(lw.c_str(), static_cast<UINT32>(lw.size()), fmtBadge_.Get(), 220.0f, 22.0f, &ll);
                 if (ll) {
-                    DWRITE_TEXT_METRICS lm{};
-                    ll->GetMetrics(&lm);
-                    float pillH = 20.0f;
+                    float pillH = ui::kBadgeH;
+                    float pillW = ui::measureLemmaChipWidth(ll.Get());
                     float pillTop = hwMidY - pillH * 0.5f;
-                    lemmaChipRect_ = { afterHwX, pillTop, afterHwX + lm.width + 12.0f, pillTop + pillH };
-                    ComPtr<ID2D1SolidColorBrush> lbg, lbd, lfg;
-                    rt_->CreateSolidColorBrush(
-                        hoveredCtrl_ == 9 ? ui::withAlpha(pal.lemmaText, dark_ ? 0.22f : 0.16f) : pal.lemmaBg, &lbg);
-                    rt_->CreateSolidColorBrush(
-                        hoveredCtrl_ == 9 ? ui::withAlpha(pal.lemmaText, dark_ ? 0.55f : 0.45f) : pal.lemmaBorder, &lbd);
-                    rt_->CreateSolidColorBrush(pal.lemmaText, &lfg);
-                    D2D1_ROUNDED_RECT lrr = D2D1::RoundedRect(
-                        D2D1::RectF(lemmaChipRect_.left, lemmaChipRect_.top, lemmaChipRect_.right, lemmaChipRect_.bottom),
-                        ui::kRadiusPill, ui::kRadiusPill);
-                    rt_->FillRoundedRectangle(lrr, lbg.Get());
-                    rt_->DrawRoundedRectangle(lrr, lbd.Get(), 0.75f);
-                    float ly = hwMidY - getOpticalMidOffset(ll.Get(), kFontBadge, 0.33f);
-                    rt_->DrawTextLayout(D2D1::Point2F(afterHwX + 6.0f, ly), ll.Get(), lfg.Get());
-                    afterHwX += lm.width + 20.0f;
+                    lemmaChipRect_ = { afterHwX, pillTop, afterHwX + pillW, pillTop + pillH };
+                    ui::drawLemmaChip(d2dFactory_.Get(), rt_.Get(), dwrite_.Get(), lemmaChipRect_,
+                                      ll.Get(), lw, false, hoveredCtrl_ == 9, pal, dark_, 1.0f);
+                    afterHwX += pillW + 8.0f;
                 }
             }
 
@@ -1224,32 +1283,31 @@ void MainWindow::renderToDC(HDC targetDc) {
                 rt_->FillRoundedRectangle(rr, brSurface.Get());
                 rt_->DrawRoundedRectangle(rr, brBorder.Get(), 1.0f);
 
-                // Card header row (optically aligned left title + right provider/speaker/Copy)
-                std::wstring title = trW(uiLang, isSingleWord ? StrId::MainAiWordHeader : StrId::MainAiSentenceHeader);
-                ComPtr<IDWriteTextLayout> titleLay;
-                dwrite_->CreateTextLayout(title.c_str(), static_cast<UINT32>(title.size()), fmtSection_.Get(), 260.0f, 22.0f, &titleLay);
-                float hdrTop = cardTop + 17.0f;
-                float hdrMidY = hdrTop + getOpticalMidOffset(titleLay.Get(), kFontSection, 0.35f);
-                if (titleLay) rt_->DrawTextLayout(D2D1::Point2F(kPadX + 20.0f, hdrTop), titleLay.Get(), brAccentTxt.Get());
+                // Card header row (HStack: optically aligned left title + right provider + Copy button)
+                RectF hdrRowR{ kPadX + 20.0f, cardTop + 14.0f, kPadX + contentW - 20.0f, cardTop + 40.0f };
+                ui::HStack hdrRow(hdrRowR, 10.0f);
+                std::wstring copyLbl = trW(uiLang, copiedToast_ ? StrId::Copied : StrId::Copy);
+                float copyW = std::max(58.0f, measureLayoutW(copyLbl, fmtBadge_.Get(), 120.0f) + 24.0f);
+                copyAiBtnRect_ = hdrRow.takeRight(copyW, 24.0f, ui::VAlign::Center);
 
-                copyAiBtnRect_ = { kPadX + contentW - 84.0f, hdrMidY - 12.0f, kPadX + contentW - 20.0f, hdrMidY + 12.0f };
-                rt_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(copyAiBtnRect_.left, copyAiBtnRect_.top, copyAiBtnRect_.right, copyAiBtnRect_.bottom), 6.0f, 6.0f),
-                                          copiedToast_ ? brAccentSoft.Get() : (hoveredCtrl_ == 8 ? brCtrlHov.Get() : brCtrl.Get()));
-                drawCenteredText(trW(uiLang, copiedToast_ ? StrId::Copied : StrId::Copy), fmtBadge_.Get(), copyAiBtnRect_,
+                D2D1_ROUNDED_RECT cbrr = D2D1::RoundedRect(
+                    D2D1::RectF(copyAiBtnRect_.left, copyAiBtnRect_.top, copyAiBtnRect_.right, copyAiBtnRect_.bottom),
+                    ui::kRadiusControl, ui::kRadiusControl);
+                rt_->FillRoundedRectangle(cbrr, copiedToast_ ? brAccentSoft.Get() : (hoveredCtrl_ == 8 ? brCtrlHov.Get() : brCtrl.Get()));
+                rt_->DrawRoundedRectangle(cbrr, copiedToast_ ? brAccentBorder.Get() : brBorder.Get(), 0.85f);
+                drawCenteredText(copyLbl, fmtBadge_.Get(), kFontBadge, copyAiBtnRect_,
                                  copiedToast_ ? brAccentTxt.Get() : brSec.Get());
 
                 if (!ai_.providerLabel.empty()) {
                     std::wstring pl = utf8ToWide(ai_.providerLabel) + L" \x00B7 " + std::to_wstring(static_cast<int>(ai_.elapsedMs)) + L"ms";
-                    ComPtr<IDWriteTextLayout> layP;
-                    dwrite_->CreateTextLayout(pl.c_str(), static_cast<UINT32>(pl.size()), fmtMeta_.Get(), 260.0f, 20.0f, &layP);
-                    if (layP) {
-                        DWRITE_TEXT_METRICS pm{};
-                        layP->GetMetrics(&pm);
-                        float anchor = copyAiBtnRect_.left - 10.0f;
-                        float py = hdrMidY - getOpticalMidOffset(layP.Get(), kFontMeta, 0.35f);
-                        rt_->DrawTextLayout(D2D1::Point2F(anchor - pm.width, py), layP.Get(), brMuted.Get());
-                    }
+                    float pw = std::min(260.0f, measureLayoutW(pl, fmtMeta_.Get(), 260.0f) + 2.0f);
+                    RectF provR = hdrRow.takeRight(pw, 24.0f, ui::VAlign::Center);
+                    drawCenteredText(pl, fmtMeta_.Get(), kFontMeta, provR, brMuted.Get(), DWRITE_TEXT_ALIGNMENT_TRAILING);
                 }
+
+                std::wstring title = trW(uiLang, isSingleWord ? StrId::MainAiWordHeader : StrId::MainAiSentenceHeader);
+                RectF titleR = hdrRow.takeRemaining(24.0f, ui::VAlign::Center);
+                drawCenteredText(title, fmtSection_.Get(), kFontSection, titleR, brAccentTxt.Get(), DWRITE_TEXT_ALIGNMENT_LEADING);
 
                 if (isSingleWord) {
                     if (ctxLay) rt_->DrawTextLayout(D2D1::Point2F(kPadX + 20.0f, ctxY), ctxLay.Get(), brPrimary.Get());

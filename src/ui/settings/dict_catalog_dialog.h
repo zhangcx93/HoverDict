@@ -109,13 +109,17 @@ private:
     int noticeKind_ = 0; // 0=neutral, 1=accent, 2=success, 3=warn
 
     HWND edSearch_ = nullptr;
+    RectF rHeaderRow_{};
     RectF rFilterCard_{};
+    ui::LabeledField fSourcePicker_{};
+    ui::LabeledField fTargetPicker_{};
     RectF rSourcePicker_{};
     RectF rSwapBtn_{};
     RectF rTargetPicker_{};
     RectF rEdSearch_{};
     RectF rShowAllBtn_{};
     RectF rListView_{};
+    RectF rFooterNotice_{};
     std::vector<RowLayout> rows_;
     float scrollY_ = 0.0f;
     float maxScrollY_ = 0.0f;

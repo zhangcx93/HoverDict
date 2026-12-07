@@ -265,7 +265,7 @@ LangTable buildEn() {
     setStr(t, StrId::OnbTip2Title, "Smart Multi-Language + Automatic Fallback");
     setStr(t, StrId::OnbTip2Body, "Your prioritized languages pick up instantly; any other script automatically falls back to AI Vision.");
     setStr(t, StrId::OnbTip3Title, "Customize Anytime");
-    setStr(t, StrId::OnbTip3Body, "Click the H tray icon anytime to search, manage dictionaries/models, or change UI language in Settings.");
+    setStr(t, StrId::OnbTip3Body, "Click the HoverDict tray icon anytime to search, manage dictionaries/models, or change UI language in Settings.");
     setStr(t, StrId::OnbBtnStart, "Start Using HoverDict");
     setStr(t, StrId::OnbStep2BrowseAllBtn, "Browse All Dictionaries (Source \xE2\x86\x92 Target)...");
 
@@ -638,7 +638,7 @@ LangTable buildZhHans() {
     setStr(t, StrId::OnbTip2Title, "多语种优先 + 全语种 AI 回退");
     setStr(t, StrId::OnbTip2Body, "已选语言极速取词；遇到未选语种、公式或复杂排版时自动调用 AI 视觉识别并平滑加载。");
     setStr(t, StrId::OnbTip3Title, "随时在托盘与设置中调整");
-    setStr(t, StrId::OnbTip3Body, "点击系统托盘的 H 图标即可打开主窗口查词、管理词典/模型，或在设置中切换界面语言。");
+    setStr(t, StrId::OnbTip3Body, "点击系统托盘的 HoverDict 图标即可打开主窗口查词、管理词典/模型，或在设置中切换界面语言。");
     setStr(t, StrId::OnbBtnStart, "开始使用 HoverDict");
     setStr(t, StrId::OnbStep2BrowseAllBtn, "按源语言 / 目标语言浏览全部词典...");
 
@@ -1051,7 +1051,7 @@ LangTable buildTr() {
     setStr(t, StrId::OnbTip2Title, "Akıllı Çoklu Dil + Otomatik Yedekleme");
     setStr(t, StrId::OnbTip2Body, "Öncelikli diller anında yakalanır; diğer alfabeler otomatik olarak AI Vision ile tanınır.");
     setStr(t, StrId::OnbTip3Title, "İstediğiniz Zaman Özelleştirin");
-    setStr(t, StrId::OnbTip3Body, "Sistem tepsisindeki H simgesine tıklayarak arama yapabilir, sözlük/model yönetebilir veya arayüz dilini değiştirebilirsiniz.");
+    setStr(t, StrId::OnbTip3Body, "Sistem tepsisindeki HoverDict simgesine tıklayarak arama yapabilir, sözlük/model yönetebilir veya arayüz dilini değiştirebilirsiniz.");
     setStr(t, StrId::OnbBtnStart, "HoverDict'i Kullanmaya Başla");
     setStr(t, StrId::OnbStep2BrowseAllBtn, "Tüm Sözlüklere Göz At (Kaynak \xE2\x86\x92 Hedef)...");
 

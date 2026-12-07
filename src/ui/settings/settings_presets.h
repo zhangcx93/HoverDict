@@ -16,14 +16,14 @@ namespace settings_ui {
 constexpr UINT WM_APP_SETTINGS_ASYNC = WM_APP + 52;
 
 constexpr float kTitleBarH = 40.0f;
-constexpr float kHeaderH = 100.0f;
-constexpr float kFooterH = 62.0f;
+constexpr float kHeaderH = 104.0f;
+constexpr float kFooterH = 60.0f;
 constexpr float kBodyPadX = 28.0f;
-constexpr float kCardPadX = 22.0f;
+constexpr float kCardPadX = 20.0f;
 constexpr float kCardPadY = 18.0f;
-constexpr float kCardGap = 18.0f;
+constexpr float kCardGap = 16.0f;
 constexpr float kInputH = 34.0f;
-constexpr float kDropItemH = 44.0f;
+constexpr float kDropItemH = 46.0f;
 constexpr float kDropItemCompactH = 32.0f;
 
 enum EditId : int {
