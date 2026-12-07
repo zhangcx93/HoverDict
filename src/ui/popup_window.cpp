@@ -499,11 +499,15 @@ void PopupWindow::buildOnlineLayouts() {
     const float contentW = placement_.cardWidthDip - kPadX * 2.0f;
     float y = onlineStartY_ + 12.0f; // Symmetrical 12px breathing room below hairline divider
 
+    const bool hasEn = !ai_.sentence.text.empty();
+    const bool hasZh = !ai_.translation.text.empty();
+    const bool hasSentenceBlock = hasEn || hasZh;
+
     // Section title + right-aligned muted provider meta (sentence speaker lives inside the sentence box!)
     aiHeaderY_ = y;
-    std::wstring hdr = trW(uiLang_, StrId::PopupAiHeader);
+    std::wstring hdr = trW(uiLang_, hasSentenceBlock ? StrId::PopupAiHeader : StrId::PopupAiContextHeader);
     dwrite_->CreateTextLayout(hdr.c_str(), static_cast<UINT32>(hdr.size()), fmtSectionLabel_.Get(),
-                              200.0f, 20.0f, &layAiHeader_);
+                              210.0f, 20.0f, &layAiHeader_);
     DWRITE_TEXT_METRICS hdrM{};
     if (layAiHeader_) layAiHeader_->GetMetrics(&hdrM);
     aiHeaderMidY_ = aiHeaderY_ + getOpticalMidOffset(layAiHeader_.Get(), kFontSection, 0.35f);
@@ -517,6 +521,7 @@ void PopupWindow::buildOnlineLayouts() {
     y += std::max(18.0f, hdrM.height) + 8.0f;
 
     // Contextual meaning gloss
+    float ctxBottomY = y;
     if (!ai_.contextMeaning.empty()) {
         contextMeaningY_ = y;
         std::wstring cm = utf8ToWide(ai_.contextMeaning);
@@ -524,18 +529,25 @@ void PopupWindow::buildOnlineLayouts() {
                                   contentW, 240.0f, &layContextMeaning_);
         DWRITE_TEXT_METRICS m{};
         if (layContextMeaning_) layContextMeaning_->GetMetrics(&m);
-        y += m.height + 12.0f;
+        float cmH = std::max(kLineDef, m.height);
+        ctxBottomY = y + cmH;
+        y = ctxBottomY + (hasSentenceBlock ? 12.0f : 0.0f);
     }
 
-    // Inset bilingual sentence card (with English sentence speaker button anchored top-right beside line 0!)
+    if (!hasSentenceBlock) {
+        sentenceBoxY_ = 0.0f;
+        sentenceBoxH_ = 0.0f;
+        totalContentH_ = ctxBottomY + kPadBottom;
+        return;
+    }
+
+    // Inset bilingual sentence card (with source sentence speaker button anchored top-right beside line 0!)
     const float boxPadX = 14.0f;
     const float boxPadY = 12.0f;
     const float innerW = contentW - boxPadX * 2.0f;
     const float textX = kPadX + boxPadX;
     sentenceBoxY_ = y;
     float innerY = y + boxPadY;
-    bool hasEn = !ai_.sentence.text.empty();
-    bool hasZh = !ai_.translation.text.empty();
 
     if (hasEn) {
         sentenceEnY_ = innerY;
@@ -582,13 +594,8 @@ void PopupWindow::buildOnlineLayouts() {
         }
     }
 
-    if (hasEn || hasZh) {
-        sentenceBoxH_ = (innerY - sentenceBoxY_) + boxPadY;
-        totalContentH_ = sentenceBoxY_ + sentenceBoxH_ + kPadBottom;
-    } else {
-        sentenceBoxH_ = 0.0f;
-        totalContentH_ = y + kPadBottom - 4.0f;
-    }
+    sentenceBoxH_ = (innerY - sentenceBoxY_) + boxPadY;
+    totalContentH_ = sentenceBoxY_ + sentenceBoxH_ + kPadBottom;
 }
 
 void PopupWindow::showOffline(uint64_t requestId,
@@ -836,7 +843,7 @@ void PopupWindow::applyAiResult(uint64_t requestId,
     buildOnlineLayouts();
 
     auto decision = decideOnlineTransition(placement_, currentCardH_, totalContentH_);
-    if (wordReplaced && !decision.shouldAnimateExpand) {
+    if ((wordReplaced || replacingEmptyHint_) && !decision.shouldAnimateExpand) {
         float desiredH = std::min(placement_.maxExpandHeightDip, std::max(minHeightDip_, totalContentH_));
         if (std::fabs(desiredH - currentCardH_) > 0.5f) {
             decision.shouldAnimateExpand = true;
@@ -932,7 +939,7 @@ void PopupWindow::speakWord() {
 }
 
 void PopupWindow::toggleSentenceSpeak() {
-    if (!visible_) return;
+    if (!visible_ || ai_.sentence.text.empty()) return;
     speaker_.clickSentence(
         ai_.sentence.text,
         [this](const std::string& text) -> uint64_t {

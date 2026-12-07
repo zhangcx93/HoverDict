@@ -123,6 +123,7 @@ enum class StrId : uint16_t {
     PopupNotFoundFetching, // "Not in offline dictionary, fetching AI context…"
     PopupNotFound,         // "Not found in offline dictionary"
     PopupAiHeader,         // "Context & Translation"
+    PopupAiContextHeader,  // "In Context" (when word is not inside a sentence)
     PopupFallbackLoading,  // "Identifying word with AI…"
     PopupFallbackFailed,   // "Could not identify word at cursor"
     PopupFallbackTitle,    // "Recognizing…"

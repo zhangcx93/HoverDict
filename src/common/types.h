@@ -40,6 +40,17 @@ struct PointI {
     int y = 0;
 };
 
+struct ScreenContext {
+    std::string surfaceKind;     // "window", "fullscreen", "desktop", "taskbar"
+    std::string windowTitle;     // Top-level window title under cursor (e.g. "Spotify", "Elden Ring")
+    std::string processName;     // Executable basename (e.g. "Spotify.exe", "chrome.exe", "explorer.exe")
+    RectI targetWindowRect;      // Physical screen rect of target top-level window (empty for desktop/taskbar)
+
+    bool empty() const {
+        return surfaceKind.empty() && windowTitle.empty() && processName.empty();
+    }
+};
+
 struct CapturedImage {
     int width = 0;
     int height = 0;
@@ -55,6 +66,7 @@ struct CapturedImage {
     RectI monitorRect;
     RectI workRect;
     bool isFullscreenApp = false;
+    ScreenContext context;
     // BGRA8 top-down tightly packed (stride = width * 4)
     std::vector<uint8_t> bgra;
 
@@ -80,10 +92,12 @@ struct OcrHit {
     std::string rawToken;        // Exact OCR token under cursor
     RectI wordRect;              // Screen rect of hovered word
     RectI paragraphRect;         // Screen rect of clustered paragraph containing hovered word
-    std::string sentence;        // Extracted containing sentence
+    std::string sentence;        // Extracted containing sentence (or local line text when not in a sentence)
     size_t wordOffsetInSentence = std::string::npos;
     size_t wordLenInSentence = 0;
     bool isProvisionalCjkChar = false; // Single CJK char awaiting VLM compound expansion
+    bool hasSentenceContext = false;   // True when hovered word sits inside a real sentence/clause/statement
+    std::vector<std::string> nearbyUiTexts; // Concise nearby OCR labels outside hovered paragraph
     double elapsedMs = 0.0;
 };
 
@@ -119,12 +133,16 @@ struct HighlightedText {
 struct AiExplainResult {
     bool ok = false;
     std::string word;                   // Confirmed / VLM-corrected word
-    HighlightedText sentence;           // Source sentence with hovered word highlighted
-    HighlightedText translation;        // Translated sentence with corresponding word highlighted
-    std::string contextMeaning;         // Concise contextual explanation of word in this sentence
+    HighlightedText sentence;           // Source sentence with hovered word highlighted (empty if not in a sentence)
+    HighlightedText translation;        // Translated sentence with corresponding word highlighted (empty if not in a sentence)
+    std::string contextMeaning;         // Concise contextual explanation grounded in full visual/app/text context
     std::string providerLabel;          // e.g. "Local VLM" or "OpenAI API"
     std::string errorMessage;
     double elapsedMs = 0.0;
+
+    bool hasSentence() const {
+        return !sentence.text.empty() || !translation.text.empty();
+    }
 };
 
 enum class AiProvider {

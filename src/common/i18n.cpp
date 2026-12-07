@@ -71,6 +71,7 @@ LangTable buildEn() {
     setStr(t, StrId::PopupNotFoundFetching, "Not in offline dictionary, fetching AI context...");
     setStr(t, StrId::PopupNotFound, "Not found in offline dictionary");
     setStr(t, StrId::PopupAiHeader, "Context & Translation");
+    setStr(t, StrId::PopupAiContextHeader, "In Context");
     setStr(t, StrId::PopupFallbackLoading, "Identifying word & context with AI...");
     setStr(t, StrId::PopupFallbackFailed, "Could not identify word (AI unavailable)");
     setStr(t, StrId::PopupFallbackTitle, "Recognizing...");
@@ -449,6 +450,7 @@ LangTable buildZhHans() {
     setStr(t, StrId::PopupNotFoundFetching, "本地词典未收录该词，正在获取 AI 语境释义…");
     setStr(t, StrId::PopupNotFound, "本地词典未收录该词");
     setStr(t, StrId::PopupAiHeader, "语境与整句翻译");
+    setStr(t, StrId::PopupAiContextHeader, "语境释义");
     setStr(t, StrId::PopupFallbackLoading, "正在使用 AI 视觉识别词汇与语境…");
     setStr(t, StrId::PopupFallbackFailed, "无法识别光标处词汇（AI 不可用）");
     setStr(t, StrId::PopupFallbackTitle, "正在识别…");
@@ -813,6 +815,7 @@ LangTable buildZhHant() {
     setStr(t, StrId::PopupNotFoundFetching, "本機詞典未收錄此詞，正在取得 AI 語境釋義…");
     setStr(t, StrId::PopupNotFound, "本機詞典未收錄此詞");
     setStr(t, StrId::PopupAiHeader, "語境與整句翻譯");
+    setStr(t, StrId::PopupAiContextHeader, "語境釋義");
     setStr(t, StrId::PopupFallbackLoading, "正在使用 AI 視覺辨識詞彙與語境…");
     setStr(t, StrId::PopupFallbackFailed, "無法辨識游標處詞彙（AI 不可用）");
     setStr(t, StrId::PopupFallbackTitle, "辨識中…");
@@ -927,6 +930,7 @@ LangTable buildTr() {
     setStr(t, StrId::PopupNotFoundFetching, "Çevrimdışı sözlükte bulunamadı, yapay zeka bağlamı alınıyor...");
     setStr(t, StrId::PopupNotFound, "Çevrimdışı sözlükte bulunamadı");
     setStr(t, StrId::PopupAiHeader, "Bağlam ve Cümle Çevirisi");
+    setStr(t, StrId::PopupAiContextHeader, "Bağlam Anlamı");
     setStr(t, StrId::PopupFallbackLoading, "Yapay zeka ile kelime ve bağlam tanınıyor...");
     setStr(t, StrId::PopupFallbackFailed, "İmleçteki kelime tanınamadı (AI kullanılamıyor)");
     setStr(t, StrId::PopupFallbackTitle, "Tanınıyor...");
@@ -1245,6 +1249,7 @@ LangTable buildJa() {
     setStr(t, StrId::PopupNotFoundFetching, "オフライン辞書に見つかりません。AI文脈を取得中…");
     setStr(t, StrId::PopupNotFound, "オフライン辞書に見つかりません");
     setStr(t, StrId::PopupAiHeader, "文脈と文翻訳");
+    setStr(t, StrId::PopupAiContextHeader, "文脈での意味");
     setStr(t, StrId::PopupFallbackLoading, "AIで単語と文脈を認識中…");
     setStr(t, StrId::PopupFallbackFailed, "単語を認識できませんでした（AI利用不可）");
     setStr(t, StrId::PopupFallbackTitle, "認識中…");
@@ -1331,6 +1336,7 @@ LangTable buildKo() {
     setStr(t, StrId::PopupNotFoundFetching, "오프라인 사전에 없음, AI 문맥 분석 중…");
     setStr(t, StrId::PopupNotFound, "오프라인 사전에 없음");
     setStr(t, StrId::PopupAiHeader, "문맥 및 문장 번역");
+    setStr(t, StrId::PopupAiContextHeader, "문맥 의미");
     setStr(t, StrId::PopupFallbackLoading, "AI로 단어와 문맥 인식 중…");
     setStr(t, StrId::PopupFallbackFailed, "단어를 인식할 수 없습니다 (AI 사용 불가)");
     setStr(t, StrId::PopupFallbackTitle, "인식 중…");
@@ -1408,6 +1414,7 @@ LangTable buildEs() {
     setStr(t, StrId::PopupNotFoundFetching, "No está en el diccionario local, consultando IA...");
     setStr(t, StrId::PopupNotFound, "No encontrado en el diccionario local");
     setStr(t, StrId::PopupAiHeader, "Contexto y traducción");
+    setStr(t, StrId::PopupAiContextHeader, "En contexto");
     setStr(t, StrId::PopupFallbackLoading, "Identificando palabra y contexto con IA...");
     setStr(t, StrId::PopupFallbackFailed, "No se pudo identificar la palabra (IA no disponible)");
     setStr(t, StrId::PopupFallbackTitle, "Reconociendo...");
@@ -1475,6 +1482,7 @@ LangTable buildFr() {
     setStr(t, StrId::PopupNotFoundFetching, "Absent du dictionnaire local, analyse IA en cours...");
     setStr(t, StrId::PopupNotFound, "Introuvable dans le dictionnaire local");
     setStr(t, StrId::PopupAiHeader, "Contexte et traduction");
+    setStr(t, StrId::PopupAiContextHeader, "En contexte");
     setStr(t, StrId::PopupFallbackLoading, "Identification du mot par IA...");
     setStr(t, StrId::PopupFallbackFailed, "Impossible d'identifier le mot (IA indisponible)");
     setStr(t, StrId::PopupFallbackTitle, "Reconnaissance...");
@@ -1539,6 +1547,7 @@ LangTable buildDe() {
     setStr(t, StrId::PopupNotFoundFetching, "Nicht im Offline-Wörterbuch, KI-Kontext wird geladen...");
     setStr(t, StrId::PopupNotFound, "Nicht im Offline-Wörterbuch gefunden");
     setStr(t, StrId::PopupAiHeader, "Kontext & Übersetzung");
+    setStr(t, StrId::PopupAiContextHeader, "Im Kontext");
     setStr(t, StrId::PopupFallbackLoading, "Wort wird mit KI erkannt...");
     setStr(t, StrId::PopupFallbackFailed, "Wort konnte nicht erkannt werden (KI nicht verfügbar)");
     setStr(t, StrId::PopupFallbackTitle, "Erkennung...");
@@ -1604,6 +1613,7 @@ LangTable buildRu() {
     setStr(t, StrId::PopupNotFoundFetching, "Нет в офлайн-словаре, запрос к ИИ...");
     setStr(t, StrId::PopupNotFound, "Не найдено в офлайн-словаре");
     setStr(t, StrId::PopupAiHeader, "Контекст и перевод");
+    setStr(t, StrId::PopupAiContextHeader, "В контексте");
     setStr(t, StrId::PopupFallbackLoading, "Распознавание слова с помощью ИИ...");
     setStr(t, StrId::PopupFallbackFailed, "Не удалось распознать слово (ИИ недоступен)");
     setStr(t, StrId::PopupFallbackTitle, "Распознавание...");
@@ -1668,6 +1678,7 @@ LangTable buildAr() {
     setStr(t, StrId::PopupNotFoundFetching, "غير موجود في القاموس المحلي، جارٍ الجلب عبر الذكاء الاصطناعي...");
     setStr(t, StrId::PopupNotFound, "غير موجود في القاموس المحلي");
     setStr(t, StrId::PopupAiHeader, "السياق والترجمة");
+    setStr(t, StrId::PopupAiContextHeader, "في السياق");
     setStr(t, StrId::PopupFallbackLoading, "جارٍ التعرّف على الكلمة بالذكاء الاصطناعي...");
     setStr(t, StrId::PopupFallbackFailed, "تعذّر التعرّف على الكلمة");
     setStr(t, StrId::PopupFallbackTitle, "جارٍ التعرّف...");
@@ -1730,6 +1741,7 @@ LangTable buildPt() {
     setStr(t, StrId::PopupNotFoundFetching, "Fora do dicionário local, consultando IA...");
     setStr(t, StrId::PopupNotFound, "Não encontrado no dicionário local");
     setStr(t, StrId::PopupAiHeader, "Contexto e tradução");
+    setStr(t, StrId::PopupAiContextHeader, "No contexto");
     setStr(t, StrId::PopupFallbackLoading, "Identificando palavra com IA...");
     setStr(t, StrId::PopupFallbackTitle, "Reconhecendo...");
     setStr(t, StrId::SetWindowTitle, "Configurações do HoverDict");
@@ -1784,6 +1796,7 @@ LangTable buildIt() {
     setStr(t, StrId::PopupNotFoundFetching, "Non nel dizionario offline, analisi IA in corso...");
     setStr(t, StrId::PopupNotFound, "Non trovato nel dizionario offline");
     setStr(t, StrId::PopupAiHeader, "Contesto e traduzione");
+    setStr(t, StrId::PopupAiContextHeader, "Nel contesto");
     setStr(t, StrId::PopupFallbackLoading, "Riconoscimento parola con IA...");
     setStr(t, StrId::PopupFallbackTitle, "Riconoscimento...");
     setStr(t, StrId::SetWindowTitle, "Impostazioni HoverDict");

@@ -2,6 +2,7 @@
 #include "common/log.h"
 #include "common/utf8.h"
 
+#include <dwmapi.h>
 #include <wincodec.h>
 #include <shellscalingapi.h>
 #include <algorithm>
@@ -89,6 +90,162 @@ bool isAllBlackBgra(const std::vector<uint8_t>& bgra) {
         if ((bgra[i] | bgra[i + 1] | bgra[i + 2]) != 0) return false;
     }
     return true;
+}
+
+bool isHoverDictInternalClass(const wchar_t* cls) {
+    return wcscmp(cls, L"HoverDict_PopupCardWnd") == 0 ||
+           wcscmp(cls, L"HoverDict_ControllerWnd") == 0;
+}
+
+bool isWindowCloaked(HWND hwnd) {
+    DWORD cloaked = 0;
+    return SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0;
+}
+
+std::string queryProcessBasenameUtf8(HWND hwnd) {
+    if (!hwnd) return {};
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == 0) return {};
+    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!hProc) return {};
+    wchar_t pathBuf[MAX_PATH * 2]{};
+    DWORD len = static_cast<DWORD>(std::size(pathBuf));
+    std::string out;
+    if (QueryFullProcessImageNameW(hProc, 0, pathBuf, &len) && len > 0) {
+        std::wstring full(pathBuf, len);
+        size_t slash = full.find_last_of(L"\\/");
+        std::wstring base = (slash != std::wstring::npos) ? full.substr(slash + 1) : full;
+        out = wideToUtf8(base);
+    }
+    CloseHandle(hProc);
+    return out;
+}
+
+std::string sanitizeContextTitleUtf8(std::string s, size_t maxBytes = 120) {
+    for (char& c : s) {
+        if (c == '\r' || c == '\n' || c == '\t') c = ' ';
+    }
+    s = trimAscii(s);
+    if (s.size() > maxBytes) {
+        size_t cut = maxBytes;
+        while (cut > 0 && (static_cast<unsigned char>(s[cut]) & 0xC0) == 0x80) --cut;
+        s.resize(cut);
+        s = trimAscii(s);
+    }
+    return s;
+}
+
+RectI queryWindowScreenRect(HWND hwnd, const RectI& monitorRect) {
+    RECT wr{};
+    if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &wr, sizeof(wr)))) {
+        if (!GetWindowRect(hwnd, &wr)) return {};
+    }
+    RectI r{
+        std::max(monitorRect.left, static_cast<int>(wr.left)),
+        std::max(monitorRect.top, static_cast<int>(wr.top)),
+        std::min(monitorRect.right, static_cast<int>(wr.right)),
+        std::min(monitorRect.bottom, static_cast<int>(wr.bottom))
+    };
+    return r.empty() ? RectI{} : r;
+}
+
+void captureScreenContextAtCursor(int cursorX,
+                                  int cursorY,
+                                  const RectI& monitorRect,
+                                  bool isFullscreenApp,
+                                  ScreenContext& outCtx) {
+    outCtx = ScreenContext{};
+    POINT pt{ cursorX, cursorY };
+    HWND hHit = WindowFromPoint(pt);
+    HWND hRoot = hHit ? GetAncestor(hHit, GA_ROOT) : nullptr;
+    if (!hRoot) hRoot = hHit;
+
+    auto readClass = [](HWND h) -> std::wstring {
+        wchar_t cls[96]{};
+        if (h) GetClassNameW(h, cls, static_cast<int>(std::size(cls)));
+        return cls;
+    };
+
+    std::wstring rootCls = readClass(hRoot);
+    if (hRoot && isHoverDictInternalClass(rootCls.c_str())) {
+        // Skip HoverDict's own popup/controller if cursor happened to overlap it during re-trigger
+        HWND walk = GetWindow(hRoot, GW_HWNDNEXT);
+        HWND found = nullptr;
+        while (walk) {
+            if (IsWindowVisible(walk) && !isWindowCloaked(walk)) {
+                std::wstring wc = readClass(walk);
+                if (!isHoverDictInternalClass(wc.c_str())) {
+                    RECT wr{};
+                    if (GetWindowRect(walk, &wr) && PtInRect(&wr, pt)) {
+                        found = walk;
+                        break;
+                    }
+                }
+            }
+            walk = GetWindow(walk, GW_HWNDNEXT);
+        }
+        hRoot = found;
+        hHit = found;
+        rootCls = readClass(hRoot);
+    }
+
+    if (!hRoot) {
+        outCtx.surfaceKind = isFullscreenApp ? "fullscreen" : "desktop";
+        return;
+    }
+
+    std::wstring hitCls = readClass(hHit);
+    const bool isDesktop =
+        rootCls == L"Progman" || rootCls == L"WorkerW" ||
+        hitCls == L"SHELLDLL_DefView" ||
+        (hitCls == L"SysListView32" && (rootCls == L"Progman" || rootCls == L"WorkerW"));
+    if (isDesktop) {
+        outCtx.surfaceKind = "desktop";
+        outCtx.windowTitle = "Windows Desktop";
+        outCtx.processName = "explorer.exe";
+        return;
+    }
+
+    const bool isTaskbar =
+        rootCls == L"Shell_TrayWnd" || rootCls == L"Shell_SecondaryTrayWnd" ||
+        rootCls == L"NotifyIconOverflowWindow" ||
+        rootCls == L"TopLevelWindowForOverflowXamlIsland";
+    if (isTaskbar) {
+        outCtx.surfaceKind = "taskbar";
+        outCtx.windowTitle = "Windows Taskbar";
+        outCtx.processName = "explorer.exe";
+        return;
+    }
+
+    outCtx.surfaceKind = isFullscreenApp ? "fullscreen" : "window";
+
+    wchar_t titleBuf[256]{};
+    int tlen = GetWindowTextW(hRoot, titleBuf, static_cast<int>(std::size(titleBuf)));
+    if (tlen > 0) {
+        outCtx.windowTitle = sanitizeContextTitleUtf8(wideToUtf8(std::wstring(titleBuf, tlen)));
+    }
+
+    outCtx.processName = queryProcessBasenameUtf8(hRoot);
+    // For UWP apps hosted inside ApplicationFrameHost.exe, probe the hovered child or CoreWindow for the real app binary
+    if (toLowerAscii(outCtx.processName) == "applicationframehost.exe") {
+        std::string childProc = (hHit && hHit != hRoot) ? queryProcessBasenameUtf8(hHit) : "";
+        if (!childProc.empty() && toLowerAscii(childProc) != "applicationframehost.exe") {
+            outCtx.processName = std::move(childProc);
+        } else {
+            HWND core = FindWindowExW(hRoot, nullptr, L"Windows.UI.Core.CoreWindow", nullptr);
+            if (core) {
+                std::string coreProc = queryProcessBasenameUtf8(core);
+                if (!coreProc.empty() && toLowerAscii(coreProc) != "applicationframehost.exe") {
+                    outCtx.processName = std::move(coreProc);
+                }
+            }
+        }
+    }
+
+    if (!isFullscreenApp) {
+        outCtx.targetWindowRect = queryWindowScreenRect(hRoot, monitorRect);
+    }
 }
 
 } // namespace
@@ -594,12 +751,14 @@ bool ScreenCapture::captureAroundCursor(int cursorX, int cursorY, CapturedImage&
     outImg.monitorRect = { mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right, mi.rcMonitor.bottom };
     outImg.workRect = { mi.rcWork.left, mi.rcWork.top, mi.rcWork.right, mi.rcWork.bottom };
     outImg.isFullscreenApp = detectFullscreenOnMonitor(hMon, mi.rcMonitor);
+    captureScreenContextAtCursor(cursorX, cursorY, outImg.monitorRect, outImg.isFullscreenApp, outImg.context);
 
-    // Generous horizontal ROI (~1680 x 480 DIPs centered on cursor) so even words at the far
-    // left/right margin of a wide PDF/article column include the entire wrapped sentence &
-    // hyphenated line-break continuations on adjacent lines.
+    // Generous visual-context ROI (~1680 x 960 DIPs centered on cursor) so both:
+    //  1) WinRT OCR can slice a fast 1680 x 480 DIP strip around the cursor with zero latency cost, AND
+    //  2) Vision LLMs can see rich surrounding UI/game/desktop/web visuals (menus, icons, artwork, player bars)
+    //     captured atomically from the exact same frame before HoverDict's popup appears!
     int halfW = static_cast<int>(840.0f * dpiScale);
-    int halfH = static_cast<int>(240.0f * dpiScale);
+    int halfH = static_cast<int>(480.0f * dpiScale);
 
     RectI roi;
     roi.left   = std::max(outImg.monitorRect.left,   cursorX - halfW);
@@ -660,24 +819,28 @@ bool ScreenCapture::encodeRoiWithCursorMarkerJpeg(const CapturedImage& img,
                                                   std::vector<uint8_t>& outJpeg,
                                                   int maxWidth,
                                                   int jpegQuality,
-                                                  const RectI* focusScreenRect) {
+                                                  const RectI* focusScreenRect,
+                                                  VlmCropMode cropMode,
+                                                  int maxHeight) {
     if (!img.valid()) return false;
 
     const float dpiScale = std::max(1.0f, static_cast<float>(img.dpi) / 96.0f);
     const int cursorImgX = img.cursorX - img.screenX;
     const int cursorImgY = img.cursorY - img.screenY;
 
-    // Smart-crop to the detected paragraph bounds (plus comfortable padding & cursor safety box)
-    // so wide captures stay crystal sharp for the VLM without wasting resolution on empty margins.
     int cropL = 0;
     int cropT = 0;
     int cropR = img.width;
     int cropB = img.height;
-    if (focusScreenRect && !focusScreenRect->empty()) {
-        const int padX = static_cast<int>(std::round(48.0f * dpiScale));
-        const int padY = static_cast<int>(std::round(56.0f * dpiScale));
-        const int minCurX = static_cast<int>(std::round(220.0f * dpiScale));
-        const int minCurY = static_cast<int>(std::round(120.0f * dpiScale));
+
+    if (cropMode == VlmCropMode::ProseParagraph && focusScreenRect && !focusScreenRect->empty()) {
+        // Prose/sentence mode: keep the full paragraph razor-sharp while preserving generous
+        // surrounding visual margins (>= 720 x 400 DIPs around cursor) so the VLM also sees
+        // scene cues (game subtitle box, browser dialog, IDE editor, PDF figure, etc.).
+        const int padX = static_cast<int>(std::round(64.0f * dpiScale));
+        const int padY = static_cast<int>(std::round(72.0f * dpiScale));
+        const int minCurX = static_cast<int>(std::round(360.0f * dpiScale));
+        const int minCurY = static_cast<int>(std::round(200.0f * dpiScale));
 
         int fL = std::min(focusScreenRect->left - img.screenX - padX, cursorImgX - minCurX);
         int fT = std::min(focusScreenRect->top - img.screenY - padY, cursorImgY - minCurY);
@@ -689,38 +852,65 @@ bool ScreenCapture::encodeRoiWithCursorMarkerJpeg(const CapturedImage& img,
         cropR = std::max(cropL + 1, std::min(img.width, fR));
         cropB = std::max(cropT + 1, std::min(img.height, fB));
     } else {
-        // Vision-only fallback (OCR found nothing): crop to a crisp 960 x 440 DIP box around cursor
-        const int halfW = static_cast<int>(std::round(480.0f * dpiScale));
-        const int halfH = static_cast<int>(std::round(220.0f * dpiScale));
-        cropL = std::max(0, std::min(img.width - 1, cursorImgX - halfW));
-        cropT = std::max(0, std::min(img.height - 1, cursorImgY - halfH));
-        cropR = std::max(cropL + 1, std::min(img.width, cursorImgX + halfW));
-        cropB = std::max(cropT + 1, std::min(img.height, cursorImgY + halfH));
-        // Rebalance near edges so we keep full window width/height when possible
-        int wantW = std::min(halfW * 2, img.width);
-        int wantH = std::min(halfH * 2, img.height);
+        // VisualScene mode (UI button, game menu/HUD, music player, desktop icon, web UI, or Vision fallback):
+        // Preserve a broad 1280 x 720 DIP visual context around the cursor, preferentially framed inside
+        // the target app window so unrelated background windows don't dilute the scene.
+        int boundL = 0;
+        int boundT = 0;
+        int boundR = img.width;
+        int boundB = img.height;
+
+        if (img.context.surfaceKind == "window" && !img.context.targetWindowRect.empty()) {
+            int wL = std::max(0, img.context.targetWindowRect.left - img.screenX);
+            int wT = std::max(0, img.context.targetWindowRect.top - img.screenY);
+            int wR = std::min(img.width, img.context.targetWindowRect.right - img.screenX);
+            int wB = std::min(img.height, img.context.targetWindowRect.bottom - img.screenY);
+            const int minAppW = static_cast<int>(std::round(420.0f * dpiScale));
+            const int minAppH = static_cast<int>(std::round(260.0f * dpiScale));
+            if (cursorImgX >= wL && cursorImgX <= wR && cursorImgY >= wT && cursorImgY <= wB &&
+                (wR - wL) >= minAppW && (wB - wT) >= minAppH) {
+                boundL = wL;
+                boundT = wT;
+                boundR = wR;
+                boundB = wB;
+            }
+        }
+
+        const int halfW = static_cast<int>(std::round(640.0f * dpiScale));
+        const int halfH = static_cast<int>(std::round(360.0f * dpiScale));
+        cropL = std::max(boundL, std::min(boundR - 1, cursorImgX - halfW));
+        cropT = std::max(boundT, std::min(boundB - 1, cursorImgY - halfH));
+        cropR = std::max(cropL + 1, std::min(boundR, cursorImgX + halfW));
+        cropB = std::max(cropT + 1, std::min(boundB, cursorImgY + halfH));
+
+        // Rebalance near window/monitor edges to keep maximum visual scene coverage
+        const int wantW = std::min(halfW * 2, boundR - boundL);
+        const int wantH = std::min(halfH * 2, boundB - boundT);
         if (cropR - cropL < wantW) {
-            if (cropL == 0) cropR = std::min(img.width, wantW);
-            else cropL = std::max(0, cropR - wantW);
+            if (cropL == boundL) cropR = std::min(boundR, boundL + wantW);
+            else cropL = std::max(boundL, cropR - wantW);
         }
         if (cropB - cropT < wantH) {
-            if (cropT == 0) cropB = std::min(img.height, wantH);
-            else cropT = std::max(0, cropB - wantH);
+            if (cropT == boundT) cropB = std::min(boundB, boundT + wantH);
+            else cropT = std::max(boundT, cropB - wantH);
         }
     }
 
     const int cropW = cropR - cropL;
     const int cropH = cropB - cropT;
 
-    // Optionally downscale for compact/fast VLM upload while preserving readability
-    int dstW = cropW;
-    int dstH = cropH;
+    // Optionally downscale for compact/fast VLM upload while preserving crisp text readability
     double scale = 1.0;
-    if (maxWidth > 0 && dstW > maxWidth) {
-        scale = static_cast<double>(maxWidth) / static_cast<double>(dstW);
-        dstW = maxWidth;
-        dstH = std::max(1, static_cast<int>(std::round(dstH * scale)));
+    if (maxWidth > 0 && cropW > maxWidth) {
+        scale = std::min(scale, static_cast<double>(maxWidth) / static_cast<double>(cropW));
     }
+    if (maxHeight > 0 && cropH > maxHeight) {
+        scale = std::min(scale, static_cast<double>(maxHeight) / static_cast<double>(cropH));
+    }
+    const int dstW = std::max(1, static_cast<int>(std::round(cropW * scale)));
+    const int dstH = std::max(1, static_cast<int>(std::round(cropH * scale)));
+    const double scaleX = static_cast<double>(dstW) / static_cast<double>(cropW);
+    const double scaleY = static_cast<double>(dstH) / static_cast<double>(cropH);
 
     std::vector<uint8_t> buf(static_cast<size_t>(dstW) * dstH * 4);
     if (dstW == cropW && dstH == cropH) {
@@ -733,12 +923,12 @@ bool ScreenCapture::encodeRoiWithCursorMarkerJpeg(const CapturedImage& img,
     } else {
         // Fast bilinear downscale over cropped sub-rect
         for (int y = 0; y < dstH; ++y) {
-            double sy = static_cast<double>(cropT) + (y + 0.5) / scale - 0.5;
+            double sy = static_cast<double>(cropT) + (y + 0.5) / scaleY - 0.5;
             int y0 = std::max(cropT, std::min(cropB - 1, static_cast<int>(std::floor(sy))));
             int y1 = std::min(cropB - 1, y0 + 1);
             double fy = std::max(0.0, std::min(1.0, sy - y0));
             for (int x = 0; x < dstW; ++x) {
-                double sx = static_cast<double>(cropL) + (x + 0.5) / scale - 0.5;
+                double sx = static_cast<double>(cropL) + (x + 0.5) / scaleX - 0.5;
                 int x0 = std::max(cropL, std::min(cropR - 1, static_cast<int>(std::floor(sx))));
                 int x1 = std::min(cropR - 1, x0 + 1);
                 double fx = std::max(0.0, std::min(1.0, sx - x0));
@@ -760,8 +950,8 @@ bool ScreenCapture::encodeRoiWithCursorMarkerJpeg(const CapturedImage& img,
 
     // Draw a crisp hollow crimson ring + small outer cross ticks at the exact cursor coordinate.
     // The hollow center keeps every letter under the cursor 100% legible to the Vision LLM!
-    int cx = static_cast<int>(std::round((cursorImgX - cropL) * scale));
-    int cy = static_cast<int>(std::round((cursorImgY - cropT) * scale));
+    int cx = static_cast<int>(std::round((cursorImgX - cropL) * scaleX));
+    int cy = static_cast<int>(std::round((cursorImgY - cropT) * scaleY));
 
     auto blendPixel = [&](int x, int y, uint8_t r, uint8_t g, uint8_t b, float a) {
         if (x < 0 || y < 0 || x >= dstW || y >= dstH) return;

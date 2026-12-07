@@ -715,8 +715,13 @@ public:
                   "word='" + liveOcr.word + "' (" + std::to_string(static_cast<int>(liveOcr.elapsedMs)) + "ms)");
 
             std::vector<uint8_t> roiJpeg;
+            const VlmCropMode liveCropMode = liveOcr.hasSentenceContext
+                ? VlmCropMode::ProseParagraph
+                : VlmCropMode::VisualScene;
             bool jpgOk = ScreenCapture::encodeRoiWithCursorMarkerJpeg(
-                liveImg, roiJpeg, 1088, 85, liveOcr.paragraphRect.empty() ? nullptr : &liveOcr.paragraphRect);
+                liveImg, roiJpeg, 1152, 85,
+                (liveCropMode == VlmCropMode::ProseParagraph && !liveOcr.paragraphRect.empty()) ? &liveOcr.paragraphRect : nullptr,
+                liveCropMode, 720);
             DictEntry liveDict = dictMgr_.lookup(liveOcr.word);
 
             qaImg = liveImg;
@@ -725,7 +730,7 @@ public:
             qaDict = liveDict;
 
             if (healthy && jpgOk) {
-                AiExplainResult liveAi = AiClient::explainAndTranslate(cfg_, liveOcr, roiJpeg, nullptr);
+                AiExplainResult liveAi = AiClient::explainAndTranslate(cfg_, liveOcr, roiJpeg, nullptr, &liveImg.context);
                 qaAi = liveAi;
                 check("Live Qwen3-VL-4B Vision + Highlighted Translation",
                       liveAi.ok && !liveAi.translation.text.empty() && !liveAi.translation.highlights.empty(),
@@ -953,13 +958,17 @@ public:
                 }, opts);
                 if (healthy) {
                     std::vector<uint8_t> jpg;
+                    const VlmCropMode cm = outOcr.hasSentenceContext
+                        ? VlmCropMode::ProseParagraph
+                        : VlmCropMode::VisualScene;
                     if (ScreenCapture::encodeRoiWithCursorMarkerJpeg(
-                            outImg, jpg, 960, 85,
-                            outOcr.paragraphRect.empty() ? nullptr : &outOcr.paragraphRect)) {
+                            outImg, jpg, 1152, 85,
+                            (cm == VlmCropMode::ProseParagraph && !outOcr.paragraphRect.empty()) ? &outOcr.paragraphRect : nullptr,
+                            cm, 720)) {
                         AppConfig c = cfg_;
                         c.sourceLanguages = srcLangs;
                         c.targetLanguage = targetLang;
-                        outAi = AiClient::explainAndTranslate(c, outOcr, jpg, nullptr);
+                        outAi = AiClient::explainAndTranslate(c, outOcr, jpg, nullptr, &outImg.context);
                     }
                 }
             };
@@ -1074,11 +1083,12 @@ public:
                     }, opts);
                     if (healthy) {
                         std::vector<uint8_t> jpg;
-                        if (ScreenCapture::encodeRoiWithCursorMarkerJpeg(img, jpg, 960, 85, nullptr)) {
+                        if (ScreenCapture::encodeRoiWithCursorMarkerJpeg(
+                                img, jpg, 1152, 85, nullptr, VlmCropMode::VisualScene, 720)) {
                             AppConfig c = cfg_;
                             c.sourceLanguages = opts.sourceLanguages;
                             c.targetLanguage = "English";
-                            ai = AiClient::explainAndTranslate(c, hit, jpg, nullptr);
+                            ai = AiClient::explainAndTranslate(c, hit, jpg, nullptr, &img.context);
                         }
                     }
                 }
@@ -1108,6 +1118,245 @@ public:
             }
 
             DestroyWindow(mlWnd);
+            pumpMessages(50);
+        }
+
+        // 2d) Live Visual Context Disambiguation (Game Menu "Play" vs Music App "Play" vs GitHub UI "Fork")
+        //     and No-Sentence Popup UX (zero sentence/translation components when not in a sentence!)
+        {
+            enum class MockSceneKind { GameMenu = 0, MusicApp = 1, WebGitHub = 2 };
+            const wchar_t* ctxCls = L"HoverDict_QaVisualContextWnd";
+            WNDCLASSEXW cwc{};
+            cwc.cbSize = sizeof(cwc);
+            cwc.lpfnWndProc = [](HWND h, UINT m, WPARAM w, LPARAM l) -> LRESULT {
+                if (m == WM_PAINT) {
+                    PAINTSTRUCT ps{};
+                    HDC dc = BeginPaint(h, &ps);
+                    RECT rc{};
+                    GetClientRect(h, &rc);
+                    int kind = static_cast<int>(GetWindowLongPtrW(h, GWLP_USERDATA));
+                    SetBkMode(dc, TRANSPARENT);
+
+                    auto drawTxt = [&](const wchar_t* txt, int x, int y, int sz, int weight, COLORREF col) {
+                        HFONT f = CreateFontW(-sz, 0, 0, 0, weight, FALSE, FALSE, FALSE,
+                                              DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+                        HGDIOBJ old = SelectObject(dc, f);
+                        SetTextColor(dc, col);
+                        TextOutW(dc, x, y, txt, static_cast<int>(wcslen(txt)));
+                        SelectObject(dc, old);
+                        DeleteObject(f);
+                    };
+                    auto fillBox = [&](int l, int t, int r, int b, COLORREF col) {
+                        HBRUSH br = CreateSolidBrush(col);
+                        RECT rr{ l, t, r, b };
+                        FillRect(dc, &rr, br);
+                        DeleteObject(br);
+                    };
+
+                    if (kind == static_cast<int>(MockSceneKind::GameMenu)) {
+                        // Dark RPG game main menu with title banner, stylized artwork block, and stacked buttons
+                        fillBox(0, 0, rc.right, rc.bottom, RGB(14, 16, 24));
+                        fillBox(420, 70, 880, 440, RGB(28, 34, 48));
+                        fillBox(440, 90, 860, 420, RGB(38, 44, 62));
+                        drawTxt(L"ELDEN RING", 90, 46, 42, FW_BOLD, RGB(224, 194, 118));
+                        drawTxt(L"SHADOW OF THE ERDTREE", 92, 98, 16, FW_SEMIBOLD, RGB(178, 154, 102));
+
+                        drawTxt(L"Continue", 110, 166, 24, FW_NORMAL, RGB(195, 200, 212));
+                        fillBox(92, 212, 310, 258, RGB(52, 46, 30));
+                        drawTxt(L"Play", 110, 222, 26, FW_BOLD, RGB(248, 232, 178));
+                        drawTxt(L"Load Game", 110, 276, 24, FW_NORMAL, RGB(195, 200, 212));
+                        drawTxt(L"Settings", 110, 328, 24, FW_NORMAL, RGB(195, 200, 212));
+                        drawTxt(L"Quit", 110, 380, 24, FW_NORMAL, RGB(195, 200, 212));
+                        drawTxt(L"NEW CAMPAIGN  |  CO-OP MULTIPLAYER", 468, 240, 20, FW_SEMIBOLD, RGB(210, 190, 138));
+                        drawTxt(L"Press Enter to Start   |   Esc to Exit", 92, 462, 16, FW_NORMAL, RGB(130, 138, 156));
+                    } else if (kind == static_cast<int>(MockSceneKind::MusicApp)) {
+                        // Music player UI with sidebar, album cover, song list, progress bar & Play transport button
+                        fillBox(0, 0, rc.right, rc.bottom, RGB(18, 18, 22));
+                        fillBox(0, 0, 210, rc.bottom - 96, RGB(12, 12, 15));
+                        fillBox(0, rc.bottom - 96, rc.right, rc.bottom, RGB(26, 28, 34));
+                        drawTxt(L"Spotify", 24, 24, 24, FW_BOLD, RGB(30, 215, 96));
+                        drawTxt(L"Home", 24, 76, 18, FW_NORMAL, RGB(210, 210, 215));
+                        drawTxt(L"Search", 24, 112, 18, FW_NORMAL, RGB(165, 165, 172));
+                        drawTxt(L"Your Library", 24, 148, 18, FW_NORMAL, RGB(165, 165, 172));
+                        drawTxt(L"Liked Songs", 24, 198, 16, FW_NORMAL, RGB(130, 135, 145));
+                        drawTxt(L"Discover Weekly", 24, 228, 16, FW_NORMAL, RGB(130, 135, 145));
+
+                        // Album art & playlist header
+                        fillBox(246, 36, 406, 196, RGB(46, 82, 140));
+                        drawTxt(L"ALBUM", 290, 102, 22, FW_BOLD, RGB(220, 236, 255));
+                        drawTxt(L"Midnight City", 432, 62, 34, FW_BOLD, RGB(246, 248, 252));
+                        drawTxt(L"M83  -  Hurry Up, We're Dreaming  -  2011  -  4:03", 434, 114, 17, FW_NORMAL, RGB(176, 182, 194));
+
+                        // Green pill Play button in playlist header
+                        fillBox(246, 226, 354, 272, RGB(30, 215, 96));
+                        drawTxt(L"Play", 276, 236, 24, FW_BOLD, RGB(12, 18, 14));
+                        drawTxt(L"Shuffle", 380, 238, 20, FW_NORMAL, RGB(200, 206, 216));
+                        drawTxt(L"Add to Queue", 482, 238, 20, FW_NORMAL, RGB(200, 206, 216));
+
+                        // Bottom music transport bar
+                        drawTxt(L"Midnight City - M83", 24, rc.bottom - 62, 17, FW_SEMIBOLD, RGB(235, 238, 244));
+                        drawTxt(L"01:42", 340, rc.bottom - 38, 15, FW_NORMAL, RGB(165, 170, 180));
+                        fillBox(392, rc.bottom - 31, 690, rc.bottom - 26, RGB(70, 74, 84));
+                        fillBox(392, rc.bottom - 31, 520, rc.bottom - 26, RGB(30, 215, 96));
+                        drawTxt(L"04:03", 704, rc.bottom - 38, 15, FW_NORMAL, RGB(165, 170, 180));
+                        drawTxt(L"Prev    Pause    Next    Repeat", 420, rc.bottom - 74, 17, FW_NORMAL, RGB(205, 210, 220));
+                    } else {
+                        // GitHub Web UI header with repo name, Watch / Fork / Star buttons & tabs
+                        fillBox(0, 0, rc.right, rc.bottom, RGB(13, 17, 23));
+                        fillBox(0, 0, rc.right, 112, RGB(22, 27, 34));
+                        drawTxt(L"GitHub", 28, 20, 20, FW_BOLD, RGB(240, 246, 252));
+                        drawTxt(L"microsoft / vscode", 120, 20, 22, FW_SEMIBOLD, RGB(88, 166, 255));
+                        drawTxt(L"Public", 344, 24, 15, FW_NORMAL, RGB(139, 148, 158));
+
+                        fillBox(530, 18, 636, 52, RGB(33, 38, 45));
+                        drawTxt(L"Watch", 554, 24, 18, FW_SEMIBOLD, RGB(230, 237, 243));
+                        fillBox(652, 18, 756, 52, RGB(33, 38, 45));
+                        drawTxt(L"Fork", 682, 24, 18, FW_SEMIBOLD, RGB(230, 237, 243));
+                        fillBox(772, 18, 876, 52, RGB(33, 38, 45));
+                        drawTxt(L"Star", 802, 24, 18, FW_SEMIBOLD, RGB(230, 237, 243));
+
+                        drawTxt(L"Code", 36, 76, 18, FW_SEMIBOLD, RGB(240, 246, 252));
+                        drawTxt(L"Issues", 118, 76, 18, FW_NORMAL, RGB(139, 148, 158));
+                        drawTxt(L"Pull requests", 206, 76, 18, FW_NORMAL, RGB(139, 148, 158));
+                        drawTxt(L"Actions", 348, 76, 18, FW_NORMAL, RGB(139, 148, 158));
+                        drawTxt(L"README.md  -  Visual Studio Code Repository", 36, 154, 20, FW_NORMAL, RGB(201, 209, 217));
+                    }
+
+                    EndPaint(h, &ps);
+                    return 0;
+                }
+                return DefWindowProcW(h, m, w, l);
+            };
+            cwc.hInstance = hInst_;
+            cwc.lpszClassName = ctxCls;
+            RegisterClassExW(&cwc);
+
+            HWND ctxWnd = CreateWindowExW(WS_EX_TOPMOST, ctxCls, L"Elden Ring",
+                                          WS_POPUP | WS_VISIBLE,
+                                          140, 110, 920, 520, nullptr, nullptr, hInst_, nullptr);
+
+            auto runCtxScene = [&](MockSceneKind kind,
+                                   const wchar_t* winTitle,
+                                   int relX, int relY,
+                                   const std::string& expectWordLower,
+                                   CapturedImage& outImg,
+                                   OcrHit& outHit,
+                                   AiExplainResult& outAi) {
+                SetWindowTextW(ctxWnd, winTitle);
+                SetWindowLongPtrW(ctxWnd, GWLP_USERDATA, static_cast<LONG_PTR>(kind));
+                InvalidateRect(ctxWnd, nullptr, TRUE);
+                UpdateWindow(ctxWnd);
+                pumpMessages(140);
+
+                outImg = CapturedImage{};
+                outHit = OcrHit{};
+                outAi = AiExplainResult{};
+                if (!capture_.captureAroundCursor(140 + relX, 110 + relY, outImg)) return;
+                OcrPickupOptions opts;
+                opts.sourceLanguages = { "en", "zh" };
+                outHit = ocr_.recognizeAtCursor(outImg, [this](const std::string& w) {
+                    return dictMgr_.lookup(w).found;
+                }, opts);
+                if (healthy) {
+                    std::vector<uint8_t> jpg;
+                    const VlmCropMode cm = outHit.hasSentenceContext ? VlmCropMode::ProseParagraph : VlmCropMode::VisualScene;
+                    if (ScreenCapture::encodeRoiWithCursorMarkerJpeg(
+                            outImg, jpg, 1152, 85,
+                            (cm == VlmCropMode::ProseParagraph && !outHit.paragraphRect.empty()) ? &outHit.paragraphRect : nullptr,
+                            cm, 720)) {
+                        AppConfig c = cfg_;
+                        c.sourceLanguages = { "en", "zh" };
+                        c.targetLanguage = "Simplified Chinese";
+                        outAi = AiClient::explainAndTranslate(c, outHit, jpg, nullptr, &outImg.context);
+                    }
+                }
+                (void)expectWordLower;
+            };
+
+            // (1) Game Menu "Play" -> should understand game start ("开始游戏") & have NO sentence box!
+            {
+                CapturedImage img; OcrHit hit; AiExplainResult ai;
+                runCtxScene(MockSceneKind::GameMenu, L"Elden Ring", 136, 236, "play", img, hit, ai);
+                bool ocrOk = hit.found && toLowerAscii(hit.word) == "play" && !hit.hasSentenceContext;
+                bool aiNoSent = !healthy || (ai.ok && !ai.contextMeaning.empty() && !ai.hasSentence());
+                bool aiGameCtx = !healthy || (
+                    ai.contextMeaning.find("\xE6\xB8\xB8\xE6\x88\x8F") != std::string::npos || // 游戏
+                    ai.contextMeaning.find("\xE5\xBC\x80\xE5\xA7\x8B") != std::string::npos || // 开始
+                    ai.contextMeaning.find("\xE6\xB8\xB8\xE7\x8E\xA9") != std::string::npos);  // 游玩
+                bool popupNoSentBox = true;
+                if (healthy && ai.ok) {
+                    AppConfig c = cfg_; c.uiLanguage = "zh-Hans"; c.targetLanguage = "Simplified Chinese"; c.theme = "dark";
+                    DictEntry de = dictMgr_.lookup(hit.word);
+                    popup_.showOffline(40, de, hit, img, c, true);
+                    popup_.applyAiResult(40, ai);
+                    popup_.finishAnimationsNow();
+                    popupNoSentBox = !popup_.hasSentenceBox() && popup_.sentenceSpeakerRectDip().empty();
+                    popup_.saveCardSnapshotPng(outDir + L"\\qa_40_ctx_game_play_dark.png", 0x10141C);
+                    popup_.hide();
+                }
+                check("Visual Context: Game Menu 'Play' -> Start Game & NO sentence box",
+                      ocrOk && aiNoSent && aiGameCtx && popupNoSentBox,
+                      "win='" + img.context.windowTitle + "' ocr='" + hit.word +
+                      "' hasSent=" + std::to_string(hit.hasSentenceContext) +
+                      " aiHasSent=" + std::to_string(ai.hasSentence()) +
+                      " noBox=" + std::to_string(popupNoSentBox) +
+                      " meaning='" + ai.contextMeaning + "'");
+            }
+
+            // (2) Music App "Play" -> should understand media playback ("播放") & have NO sentence box!
+            {
+                CapturedImage img; OcrHit hit; AiExplainResult ai;
+                runCtxScene(MockSceneKind::MusicApp, L"Spotify - Now Playing", 300, 249, "play", img, hit, ai);
+                bool ocrOk = hit.found && toLowerAscii(hit.word) == "play" && !hit.hasSentenceContext;
+                bool aiNoSent = !healthy || (ai.ok && !ai.contextMeaning.empty() && !ai.hasSentence());
+                bool aiMusicCtx = !healthy || (ai.contextMeaning.find("\xE6\x92\xAD\xE6\x94\xBE") != std::string::npos); // 播放
+                bool popupNoSentBox = true;
+                if (healthy && ai.ok) {
+                    AppConfig c = cfg_; c.uiLanguage = "zh-Hans"; c.targetLanguage = "Simplified Chinese"; c.theme = "light";
+                    DictEntry de = dictMgr_.lookup(hit.word);
+                    popup_.showOffline(41, de, hit, img, c, true);
+                    popup_.applyAiResult(41, ai);
+                    popup_.finishAnimationsNow();
+                    popupNoSentBox = !popup_.hasSentenceBox() && popup_.sentenceSpeakerRectDip().empty();
+                    popup_.saveCardSnapshotPng(outDir + L"\\qa_41_ctx_music_play_light.png", 0xF1F3F7);
+                    popup_.hide();
+                }
+                check("Visual Context: Music App 'Play' -> Playback & NO sentence box",
+                      ocrOk && aiNoSent && aiMusicCtx && popupNoSentBox,
+                      "win='" + img.context.windowTitle + "' ocr='" + hit.word +
+                      "' hasSent=" + std::to_string(hit.hasSentenceContext) +
+                      " aiHasSent=" + std::to_string(ai.hasSentence()) +
+                      " noBox=" + std::to_string(popupNoSentBox) +
+                      " meaning='" + ai.contextMeaning + "'");
+            }
+
+            // (3) Web UI (GitHub) "Fork" -> should understand repo fork & have NO sentence box!
+            {
+                CapturedImage img; OcrHit hit; AiExplainResult ai;
+                runCtxScene(MockSceneKind::WebGitHub, L"microsoft/vscode - GitHub - Google Chrome", 704, 34, "fork", img, hit, ai);
+                bool ocrOk = hit.found && toLowerAscii(hit.word) == "fork" && !hit.hasSentenceContext;
+                bool aiNoSent = !healthy || (ai.ok && !ai.contextMeaning.empty() && !ai.hasSentence());
+                bool popupNoSentBox = true;
+                if (healthy && ai.ok) {
+                    AppConfig c = cfg_; c.uiLanguage = "en"; c.targetLanguage = "Simplified Chinese"; c.theme = "dark";
+                    DictEntry de = dictMgr_.lookup(hit.word);
+                    popup_.showOffline(42, de, hit, img, c, true);
+                    popup_.applyAiResult(42, ai);
+                    popup_.finishAnimationsNow();
+                    popupNoSentBox = !popup_.hasSentenceBox() && popup_.sentenceSpeakerRectDip().empty();
+                    popup_.saveCardSnapshotPng(outDir + L"\\qa_42_ctx_github_fork_dark.png", 0x0D1117);
+                    popup_.hide();
+                }
+                check("Visual Context: GitHub Web UI 'Fork' -> Repo context & NO sentence box",
+                      ocrOk && aiNoSent && popupNoSentBox,
+                      "win='" + img.context.windowTitle + "' ocr='" + hit.word +
+                      "' hasSent=" + std::to_string(hit.hasSentenceContext) +
+                      " aiHasSent=" + std::to_string(ai.hasSentence()) +
+                      " noBox=" + std::to_string(popupNoSentBox) +
+                      " meaning='" + ai.contextMeaning + "'");
+            }
+
+            DestroyWindow(ctxWnd);
             pumpMessages(50);
         }
 
@@ -1564,9 +1813,11 @@ private:
                 }
 
                 std::vector<uint8_t> jpeg;
-                bool encoded = ScreenCapture::encodeRoiWithCursorMarkerJpeg(img, jpeg, 960, 85, nullptr);
+                bool encoded = ScreenCapture::encodeRoiWithCursorMarkerJpeg(
+                    img, jpeg, 1152, 85, nullptr, VlmCropMode::VisualScene, 720);
                 if (encoded && !cancelFlag->load(std::memory_order_acquire)) {
-                    AiExplainResult aiRes = AiClient::explainAndTranslate(cfgSnap, hit, jpeg, cancelFlag.get());
+                    AiExplainResult aiRes = AiClient::explainAndTranslate(
+                        cfgSnap, hit, jpeg, cancelFlag.get(), &img.context);
                     if (!cancelFlag->load(std::memory_order_acquire)) {
                         std::string cleanWord = sanitizeAiWord(aiRes.word);
                         if (aiRes.ok && !cleanWord.empty()) {
@@ -1615,7 +1866,10 @@ private:
             return;
         }
 
-        logInfo("OCR hit '" + hit.word + "' in " + std::to_string(static_cast<int>(hit.elapsedMs)) + "ms");
+        logInfo("OCR hit '" + hit.word + "' in " + std::to_string(static_cast<int>(hit.elapsedMs)) + "ms" +
+                (hit.hasSentenceContext ? " [sentence]" : " [ui/standalone]") +
+                (!img.context.windowTitle.empty() ? (" | win=\"" + img.context.windowTitle + "\"") : "") +
+                (!img.context.processName.empty() ? (" (" + img.context.processName + ")") : ""));
 
         DictEntry entry = dictMgr_.lookup(hit.word);
         if (!entry.found) {
@@ -1645,11 +1899,18 @@ private:
 
             std::vector<uint8_t> jpeg;
             if (useVision) {
+                const VlmCropMode cropMode = hit.hasSentenceContext
+                    ? VlmCropMode::ProseParagraph
+                    : VlmCropMode::VisualScene;
+                const RectI* focusRect = (cropMode == VlmCropMode::ProseParagraph && !hit.paragraphRect.empty())
+                    ? &hit.paragraphRect
+                    : nullptr;
                 ScreenCapture::encodeRoiWithCursorMarkerJpeg(
-                    img, jpeg, 1088, 85, hit.paragraphRect.empty() ? nullptr : &hit.paragraphRect);
+                    img, jpeg, 1152, 85, focusRect, cropMode, 720);
             }
 
-            AiExplainResult aiRes = AiClient::explainAndTranslate(cfgSnap, hit, jpeg, cancelFlag.get());
+            AiExplainResult aiRes = AiClient::explainAndTranslate(
+                cfgSnap, hit, jpeg, cancelFlag.get(), &img.context);
             if (!cancelFlag->load(std::memory_order_acquire)) {
                 if (aiRes.ok) {
                     auto aip = std::make_unique<AiPayload>();

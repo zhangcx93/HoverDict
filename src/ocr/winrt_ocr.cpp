@@ -190,9 +190,40 @@ struct WinrtOcrEngine::Impl {
         }
     };
 
-    static SoftwareBitmap buildSoftwareBitmap(const CapturedImage& img, int scaleFactor, bool invertContrast) {
-        const int srcW = img.width;
-        const int srcH = img.height;
+    static RectI computeOcrSubRect(const CapturedImage& img) {
+        const float dpiScale = std::max(1.0f, static_cast<float>(img.dpi) / 96.0f);
+        const int halfW = static_cast<int>(std::round(840.0f * dpiScale));
+        const int halfH = static_cast<int>(std::round(240.0f * dpiScale));
+        const int curX = img.cursorX - img.screenX;
+        const int curY = img.cursorY - img.screenY;
+
+        int l = std::max(0, std::min(img.width - 1, curX - halfW));
+        int t = std::max(0, std::min(img.height - 1, curY - halfH));
+        int r = std::max(l + 1, std::min(img.width, curX + halfW));
+        int b = std::max(t + 1, std::min(img.height, curY + halfH));
+
+        const int wantW = std::min(halfW * 2, img.width);
+        const int wantH = std::min(halfH * 2, img.height);
+        if (r - l < wantW) {
+            if (l == 0) r = std::min(img.width, wantW);
+            else l = std::max(0, r - wantW);
+        }
+        if (b - t < wantH) {
+            if (t == 0) b = std::min(img.height, wantH);
+            else t = std::max(0, b - wantH);
+        }
+        return { l, t, r, b };
+    }
+
+    static SoftwareBitmap buildSoftwareBitmap(const CapturedImage& img,
+                                              const RectI& subRect,
+                                              int scaleFactor,
+                                              bool invertContrast) {
+        const int fullW = img.width;
+        const int subX = subRect.left;
+        const int subY = subRect.top;
+        const int srcW = subRect.width();
+        const int srcH = subRect.height();
         const int dstW = srcW * scaleFactor;
         const int dstH = srcH * scaleFactor;
 
@@ -222,7 +253,7 @@ struct WinrtOcrEngine::Impl {
 
         if (scaleFactor == 1) {
             for (int y = 0; y < srcH; ++y) {
-                const uint8_t* sRow = src + static_cast<size_t>(y) * srcW * 4;
+                const uint8_t* sRow = src + (static_cast<size_t>(subY + y) * fullW + subX) * 4;
                 uint8_t* dRow = dstBase + static_cast<size_t>(y) * dstStride;
                 if (!invertContrast) {
                     std::memcpy(dRow, sRow, static_cast<size_t>(srcW) * 4);
@@ -239,8 +270,8 @@ struct WinrtOcrEngine::Impl {
             for (int y = 0; y < dstH; ++y) {
                 int sy0 = y >> 1;
                 int sy1 = (y & 1) ? std::min(srcH - 1, sy0 + 1) : sy0;
-                const uint8_t* r0 = src + static_cast<size_t>(sy0) * srcW * 4;
-                const uint8_t* r1 = src + static_cast<size_t>(sy1) * srcW * 4;
+                const uint8_t* r0 = src + (static_cast<size_t>(subY + sy0) * fullW + subX) * 4;
+                const uint8_t* r1 = src + (static_cast<size_t>(subY + sy1) * fullW + subX) * 4;
                 uint8_t* dRow = dstBase + static_cast<size_t>(y) * dstStride;
 
                 for (int x = 0; x < dstW; ++x) {
@@ -272,7 +303,8 @@ struct WinrtOcrEngine::Impl {
     }
 
     static std::vector<OcrLineBox> extractLines(OcrResult const& res,
-                                                const CapturedImage& img,
+                                                int originScreenX,
+                                                int originScreenY,
                                                 int scaleFactor) {
         std::vector<OcrLineBox> lines;
         auto winLines = res.Lines();
@@ -289,10 +321,10 @@ struct WinrtOcrEngine::Impl {
                 Rect br = ww.BoundingRect();
                 OcrWordBox wb;
                 wb.text = wideToUtf8(std::wstring(ww.Text().c_str()));
-                wb.screenRect.left   = img.screenX + static_cast<int>(std::floor(br.X * invScale));
-                wb.screenRect.top    = img.screenY + static_cast<int>(std::floor(br.Y * invScale));
-                wb.screenRect.right  = img.screenX + static_cast<int>(std::ceil((br.X + br.Width) * invScale));
-                wb.screenRect.bottom = img.screenY + static_cast<int>(std::ceil((br.Y + br.Height) * invScale));
+                wb.screenRect.left   = originScreenX + static_cast<int>(std::floor(br.X * invScale));
+                wb.screenRect.top    = originScreenY + static_cast<int>(std::floor(br.Y * invScale));
+                wb.screenRect.right  = originScreenX + static_cast<int>(std::ceil((br.X + br.Width) * invScale));
+                wb.screenRect.bottom = originScreenY + static_cast<int>(std::ceil((br.Y + br.Height) * invScale));
 
                 if (firstWord) {
                     lb.screenRect = wb.screenRect;
@@ -336,6 +368,7 @@ struct WinrtOcrEngine::Impl {
     OcrHit runEngineOnBitmap(CachedEngine& ce,
                              SoftwareBitmap const& bmp,
                              const CapturedImage& img,
+                             const RectI& subRect,
                              int scaleFactor,
                              const WordExistsFn& isKnownWord,
                              const OcrPickupOptions& opts,
@@ -343,7 +376,8 @@ struct WinrtOcrEngine::Impl {
         OcrHit hit;
         try {
             OcrResult res = ce.engine.RecognizeAsync(bmp).get();
-            std::vector<OcrLineBox> lines = extractLines(res, img, scaleFactor);
+            std::vector<OcrLineBox> lines = extractLines(
+                res, img.screenX + subRect.left, img.screenY + subRect.top, scaleFactor);
             if (ce.isCjk) {
                 mergeTightSplitAsciiWords(lines, isKnownWord);
             }
@@ -395,6 +429,7 @@ struct WinrtOcrEngine::Impl {
     }
 
     OcrHit runPass(const CapturedImage& img,
+                   const RectI& subRect,
                    int scaleFactor,
                    bool invertContrast,
                    const WordExistsFn& isKnownWord,
@@ -408,11 +443,11 @@ struct WinrtOcrEngine::Impl {
             return hit;
         }
         try {
-            SoftwareBitmap bmp = buildSoftwareBitmap(img, scaleFactor, invertContrast);
+            SoftwareBitmap bmp = buildSoftwareBitmap(img, subRect, scaleFactor, invertContrast);
             ScopeClose<SoftwareBitmap> bmpGuard{ bmp };
 
             std::vector<OcrLineBox> primaryLines;
-            hit = runEngineOnBitmap(engines[order[0]], bmp, img, scaleFactor, isKnownWord, opts, &primaryLines);
+            hit = runEngineOnBitmap(engines[order[0]], bmp, img, subRect, scaleFactor, isKnownWord, opts, &primaryLines);
             const bool primarySawGarbled = hasGarbledLineNearCursor(primaryLines, img.cursorX, img.cursorY, img.dpi);
             if (primarySawGarbled) diag.sawGarbledNearCursor = true;
             if (hasWordBoxAtCursor(primaryLines, img.cursorX, img.cursorY, img.dpi)) diag.sawBoxAtCursor = true;
@@ -431,7 +466,7 @@ struct WinrtOcrEngine::Impl {
                 if (!needNext) break;
 
                 std::vector<OcrLineBox> nextLines;
-                OcrHit nextHit = runEngineOnBitmap(engines[order[k]], bmp, img, scaleFactor, isKnownWord, opts, &nextLines);
+                OcrHit nextHit = runEngineOnBitmap(engines[order[k]], bmp, img, subRect, scaleFactor, isKnownWord, opts, &nextLines);
                 if (hasGarbledLineNearCursor(nextLines, img.cursorX, img.cursorY, img.dpi)) diag.sawGarbledNearCursor = true;
                 if (hasWordBoxAtCursor(nextLines, img.cursorX, img.cursorY, img.dpi)) diag.sawBoxAtCursor = true;
 
@@ -521,9 +556,10 @@ OcrHit WinrtOcrEngine::recognizeAtCursor(const CapturedImage& img,
     }
 
     std::vector<size_t> order = impl_->selectEngineOrder(opts);
-    const int scale = (img.dpi <= 120 && img.width <= 1920 && img.height <= 900) ? 2 : 1;
+    const RectI subRect = Impl::computeOcrSubRect(img);
+    const int scale = (img.dpi <= 120 && subRect.width() <= 1920 && subRect.height() <= 900) ? 2 : 1;
     Impl::PassDiagnostics pass1Diag;
-    hit = impl_->runPass(img, scale, false, isKnownWord, opts, order, &pass1Diag);
+    hit = impl_->runPass(img, subRect, scale, false, isKnownWord, opts, order, &pass1Diag);
 
     if (!hit.found) {
         const Impl::CursorLocalStats localStats = Impl::estimateCursorLocalStats(img);
@@ -533,7 +569,7 @@ OcrHit WinrtOcrEngine::recognizeAtCursor(const CapturedImage& img,
         const bool rejectedHighContrastScript =
             (pass1Diag.sawBoxAtCursor || pass1Diag.sawGarbledNearCursor) && localStats.contrast >= 110;
         if (localStats.avgLum < 145.0 && !rejectedHighContrastScript) {
-            OcrHit retry = impl_->runPass(img, scale, true, isKnownWord, opts, order);
+            OcrHit retry = impl_->runPass(img, subRect, scale, true, isKnownWord, opts, order);
             if (retry.found) {
                 hit = std::move(retry);
             }

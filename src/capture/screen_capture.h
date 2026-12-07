@@ -12,13 +12,18 @@
 
 namespace hoverdict {
 
+enum class VlmCropMode {
+    ProseParagraph = 0, // Word sits in a sentence/paragraph: keep full paragraph crisp + generous visual margins
+    VisualScene = 1     // UI button/menu/icon/game HUD/desktop/fallback: preserve broad visual scene around cursor
+};
+
 class ScreenCapture {
 public:
     ScreenCapture();
     ~ScreenCapture();
 
-    // Captures a generous ROI around physical screen point (cursorX, cursorY)
-    // without freezing or interrupting the desktop or fullscreen game.
+    // Captures a generous visual-context ROI around physical screen point (cursorX, cursorY)
+    // along with target window/desktop/app metadata without freezing or interrupting the desktop or fullscreen game.
     bool captureAroundCursor(int cursorX, int cursorY, CapturedImage& outImg);
 
     // Must be called on WM_DISPLAYCHANGE / HDR / resolution / DPI topology changes
@@ -27,13 +32,15 @@ public:
 
     // Encodes `img` to JPEG in memory with a crisp hollow cursor indicator ring
     // drawn at the cursor position so a Vision LLM knows the exact hovered word.
-    // When `focusScreenRect` (e.g. OCR paragraph bounds) is provided, crops tightly around
-    // that paragraph + cursor so full wide lines stay sharp without wasting resolution on margins.
+    // In ProseParagraph mode with `focusScreenRect`, keeps the full paragraph crisp with generous context margins.
+    // In VisualScene mode (non-sentence UI/game/desktop/fallback), preserves a wide window-aware visual scene.
     static bool encodeRoiWithCursorMarkerJpeg(const CapturedImage& img,
                                               std::vector<uint8_t>& outJpeg,
-                                              int maxWidth = 1088,
+                                              int maxWidth = 1152,
                                               int jpegQuality = 85,
-                                              const RectI* focusScreenRect = nullptr);
+                                              const RectI* focusScreenRect = nullptr,
+                                              VlmCropMode cropMode = VlmCropMode::ProseParagraph,
+                                              int maxHeight = 720);
 
 private:
     bool ensureDuplicatorForMonitor(HMONITOR hMon, const std::wstring& deviceName);

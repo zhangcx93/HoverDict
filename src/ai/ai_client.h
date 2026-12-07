@@ -27,6 +27,10 @@ bool shouldReplaceOcrWordWithAiWord(const std::string& ocrWord,
                                     const std::string& aiWord,
                                     const std::string& aiSentence = "");
 
+// Formats OS window/app/desktop context and nearby OCR UI labels into concise prompt metadata.
+std::string formatScreenContextForPrompt(const ScreenContext* screenCtx,
+                                         const std::vector<std::string>& nearbyUiTexts);
+
 // Parses structured JSON output from an AI model into AiExplainResult.
 bool parseAiExplainJson(const std::string& rawLlm,
                         const OcrHit& ocrHit,
@@ -34,12 +38,13 @@ bool parseAiExplainJson(const std::string& rawLlm,
 
 class AiClient {
 public:
-    // Executes contextual word explanation + full-sentence extraction & highlighted translation
+    // Executes contextual word explanation + optional full-sentence extraction & highlighted translation
     // according to `cfg.ai.mode` ("local_vlm", "local_split", "openai_api").
     static AiExplainResult explainAndTranslate(const AppConfig& cfg,
                                                const OcrHit& ocrHit,
                                                const std::vector<uint8_t>& markedRoiJpeg,
-                                               const std::atomic<bool>* cancelFlag = nullptr);
+                                               const std::atomic<bool>* cancelFlag = nullptr,
+                                               const ScreenContext* screenCtx = nullptr);
 
     // Translates or explains free-form typed text (single word or full sentence) from the Main UI.
     static AiExplainResult explainOrTranslateText(const AppConfig& cfg,

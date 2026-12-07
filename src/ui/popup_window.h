@@ -98,6 +98,8 @@ public:
     RectF sentenceSpeakerRectDip() const { return sentenceSpeakerBtn_; }
     float sentenceBoxTopDip() const { return sentenceBoxY_; }
     float sentenceBoxBottomDip() const { return sentenceBoxY_ + sentenceBoxH_; }
+    bool hasSentenceBox() const { return sentenceBoxH_ > 4.0f; }
+    std::string displayedContextMeaning() const { return ai_.contextMeaning; }
     bool hasOfflineContent() const { return hasOfflineContent_; }
     bool isVisionFallbackPending() const { return visionFallbackPending_; }
     bool isWordSpeaking() const { return speaker_.isWordPulsing(); }

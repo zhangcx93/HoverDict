@@ -41,6 +41,11 @@ OcrHit chooseBetterOcrHit(const OcrHit& primaryHit,
 // (supports English, Turkish/European accented Latin, CJK, Cyrillic, Arabic, Hangul, Kana).
 std::string cleanLookupToken(const std::string& rawToken);
 
+// Returns true when `sentence` represents a genuine sentence, clause, or code/math statement
+// containing `word` — and false for isolated words, short UI buttons/labels, icon names,
+// or concatenated menu/toolbar items (e.g. "Play", "Load Game", "Adobe Acrobat", "File Edit View").
+bool textLooksLikeSentenceContext(const std::string& sentence, const std::string& word);
+
 // Given OCR lines in physical screen coordinates and cursor location (cursorX, cursorY),
 // pinpoints the hovered word (supporting prioritized multi-language scripts, CJK compound grouping,
 // code/math/mixed-language sub-token splitting, and line-break hyphenated word reassembly),

@@ -1855,7 +1855,7 @@ void testI18nAndDefaults() {
     const StrId keyIds[] = {
         StrId::Ok, StrId::Cancel, StrId::Close, StrId::SaveAndApply, StrId::SetFooterSaved, StrId::Settings,
         StrId::TraySetupGuide, StrId::PopupFallbackTitle, StrId::PopupFallbackLoading,
-        StrId::PopupFallbackFailed, StrId::PopupAiHeader, StrId::SetLblUiLanguage,
+        StrId::PopupFallbackFailed, StrId::PopupAiHeader, StrId::PopupAiContextHeader, StrId::SetLblUiLanguage,
         StrId::SetLblSourceLanguages, StrId::SetLblTargetLanguage, StrId::SetSecStartup,
         StrId::SetToggleLaunchStartupTitle, StrId::SetToggleLaunchStartupSub,
         StrId::SetToggleStartMinimizedTitle, StrId::SetToggleStartMinimizedSub,
@@ -2443,6 +2443,145 @@ void testMultilingualAiParsingAndHighlighting() {
               std::string("diren\xC3\xA7li"));
 }
 
+static void testContextualUiAndNonSentenceHandling() {
+    // 1) Sentence vs standalone UI / button / menu-bar detection
+    EXPECT_TRUE(!textLooksLikeSentenceContext("Play", "Play"));
+    EXPECT_TRUE(!textLooksLikeSentenceContext("Play.", "Play"));
+    EXPECT_TRUE(!textLooksLikeSentenceContext("New Game", "Game"));
+    EXPECT_TRUE(!textLooksLikeSentenceContext("Load Game", "Load"));
+    EXPECT_TRUE(!textLooksLikeSentenceContext("Adobe Acrobat", "Acrobat"));
+    EXPECT_TRUE(!textLooksLikeSentenceContext("Pull requests", "Pull"));
+    EXPECT_TRUE(!textLooksLikeSentenceContext("Add to Queue", "Queue"));
+    EXPECT_TRUE(!textLooksLikeSentenceContext("File Edit View Selection Go Run Terminal Help", "Run"));
+    EXPECT_TRUE(!textLooksLikeSentenceContext("Continue Play Load Game Settings Quit", "Play"));
+    EXPECT_TRUE(!textLooksLikeSentenceContext("\xE5\xBC\x80\xE5\xA7\x8B\xE6\xB8\xB8\xE6\x88\x8F", "\xE5\xBC\x80\xE5\xA7\x8B")); // 开始游戏
+
+    EXPECT_TRUE(textLooksLikeSentenceContext("The ephemeral beauty fades.", "ephemeral"));
+    EXPECT_TRUE(textLooksLikeSentenceContext("Press F to interact with the merchant.", "interact"));
+    EXPECT_TRUE(textLooksLikeSentenceContext("Save changes?", "Save"));
+    EXPECT_TRUE(textLooksLikeSentenceContext("that representations work.", "representations"));
+    EXPECT_TRUE(textLooksLikeSentenceContext("\xE6\xBA\x90\xE7\x9A\x84Protenix\xE4\xB9\x8B\xE4\xB8\x8A\xE3\x80\x82", "Protenix")); // 源的Protenix之上。
+    EXPECT_TRUE(textLooksLikeSentenceContext("result = dictMgr_.compute_gradient(loss_tensor);", "gradient"));
+    EXPECT_TRUE(textLooksLikeSentenceContext("L(\xCE\xB8) = \xCE\xA3_i \xCE\xB1_i log p(y_i|x_i) defines the regularized objective.", "regularized"));
+    EXPECT_TRUE(textLooksLikeSentenceContext("\xD8\xA7\xD9\x84\xD8\xB0\xD9\x83\xD8\xA7\xD8\xA1 \xD8\xA7\xD9\x84\xD8\xA7\xD8\xB5\xD8\xB7\xD9\x86\xD8\xA7\xD8\xB9\xD9\x8A \xD9\x8A\xD8\xBA\xD9\x8A\xD8\xB1 \xD8\xA7\xD9\x84\xD8\xB9\xD8\xA7\xD9\x84\xD9\x85.", "\xD8\xA7\xD9\x84\xD8\xB0\xD9\x83\xD8\xA7\xD8\xA1"));
+    EXPECT_TRUE(textLooksLikeSentenceContext("PRESS F TO INTERACT", "INTERACT"));
+
+    // 2) Vertically stacked game menu buttons must NOT be glued into a fake sentence,
+    //    and sibling buttons must populate `nearbyUiTexts` as rich context clues!
+    {
+        std::vector<OcrLineBox> menuLines;
+        menuLines.push_back({ "ELDEN RING", { { "ELDEN", { 120, 80, 220, 120 } }, { "RING", { 232, 80, 310, 120 } } }, { 120, 80, 310, 120 } });
+        menuLines.push_back({ "Continue",   { { "Continue", { 140, 180, 230, 204 } } }, { 140, 180, 230, 204 } });
+        menuLines.push_back({ "Play",       { { "Play", { 140, 224, 195, 248 } } }, { 140, 224, 195, 248 } });
+        menuLines.push_back({ "Load Game",  { { "Load", { 140, 268, 192, 292 } }, { "Game", { 200, 268, 258, 292 } } }, { 140, 268, 258, 292 } });
+        menuLines.push_back({ "Settings",   { { "Settings", { 140, 312, 224, 336 } } }, { 140, 312, 224, 336 } });
+        menuLines.push_back({ "Quit",       { { "Quit", { 140, 356, 188, 380 } } }, { 140, 356, 188, 380 } });
+
+        OcrHit menuHit = extractHoveredWordAndSentence(menuLines, 165, 236, 96);
+        EXPECT_TRUE(menuHit.found);
+        EXPECT_EQ(menuHit.word, std::string("Play"));
+        EXPECT_TRUE(!menuHit.hasSentenceContext);
+        EXPECT_EQ(menuHit.sentence, std::string("Play"));
+        EXPECT_TRUE(menuHit.nearbyUiTexts.size() >= 3);
+        bool sawContinue = false, sawSettings = false;
+        for (const auto& s : menuHit.nearbyUiTexts) {
+            if (s.find("Continue") != std::string::npos) sawContinue = true;
+            if (s.find("Settings") != std::string::npos) sawSettings = true;
+        }
+        EXPECT_TRUE(sawContinue && sawSettings);
+    }
+
+    // 3) Screen context formatting for Desktop, Fullscreen Game, and Music App
+    {
+        ScreenContext desk;
+        desk.surfaceKind = "desktop";
+        desk.windowTitle = "Windows Desktop";
+        desk.processName = "explorer.exe";
+        std::string df = formatScreenContextForPrompt(&desk, { "Adobe Acrobat", "Recycle Bin" });
+        EXPECT_TRUE(df.find("Windows Desktop") != std::string::npos);
+        EXPECT_TRUE(df.find("Adobe Acrobat") != std::string::npos);
+
+        ScreenContext game;
+        game.surfaceKind = "fullscreen";
+        game.windowTitle = "Elden Ring";
+        game.processName = "eldenring.exe";
+        std::string gf = formatScreenContextForPrompt(&game, { "Continue", "Load Game", "Settings" });
+        EXPECT_TRUE(gf.find("Fullscreen app") != std::string::npos);
+        EXPECT_TRUE(gf.find("Elden Ring") != std::string::npos);
+        EXPECT_TRUE(gf.find("eldenring.exe") != std::string::npos);
+        EXPECT_TRUE(gf.find("Load Game") != std::string::npos);
+    }
+
+    // 4) parseAiExplainJson cleanly omits sentence & translation components when not in a sentence
+    {
+        OcrHit uiHit;
+        uiHit.found = true;
+        uiHit.word = "Play";
+        uiHit.sentence = "Play";
+        uiHit.hasSentenceContext = false;
+
+        // (a) Explicit in_sentence=false (game menu)
+        AiExplainResult gameRes;
+        EXPECT_TRUE(parseAiExplainJson(
+            R"({"word":"Play","in_sentence":false,"sentence":"","translation":"","highlight_in_translation":"","context_meaning":"开始游戏（游戏主菜单中的启动按钮）"})",
+            uiHit, gameRes));
+        EXPECT_TRUE(gameRes.ok);
+        EXPECT_EQ(gameRes.word, std::string("Play"));
+        EXPECT_TRUE(!gameRes.hasSentence());
+        EXPECT_TRUE(gameRes.sentence.text.empty());
+        EXPECT_TRUE(gameRes.translation.text.empty());
+        EXPECT_TRUE(gameRes.contextMeaning.find("\xE5\xBC\x80\xE5\xA7\x8B\xE6\xB8\xB8\xE6\x88\x8F") != std::string::npos);
+
+        // (b) Explicit in_sentence=false even if model leaked text into sentence/translation
+        AiExplainResult leakRes;
+        EXPECT_TRUE(parseAiExplainJson(
+            R"({"word":"Play","in_sentence":false,"sentence":"Play","translation":"[[播放]]","context_meaning":"播放（音乐播放器中的播放控制按钮）"})",
+            uiHit, leakRes));
+        EXPECT_TRUE(leakRes.ok && !leakRes.hasSentence());
+        EXPECT_TRUE(leakRes.contextMeaning.find("\xE6\x92\xAD\xE6\x94\xBE") != std::string::npos);
+
+        // (c) Safety promotion: in_sentence=false with empty context_meaning promotes translation to contextMeaning
+        AiExplainResult promoRes;
+        EXPECT_TRUE(parseAiExplainJson(
+            R"({"word":"Play","in_sentence":false,"sentence":"","translation":"[[播放]]","context_meaning":""})",
+            uiHit, promoRes));
+        EXPECT_TRUE(promoRes.ok && !promoRes.hasSentence());
+        EXPECT_EQ(promoRes.contextMeaning, std::string("\xE6\x92\xAD\xE6\x94\xBE"));
+
+        // (d) Guardrail when model forgot in_sentence=false and echoed a single word or 2-word button as "sentence"
+        AiExplainResult echoRes;
+        EXPECT_TRUE(parseAiExplainJson(
+            R"({"word":"Play","in_sentence":true,"sentence":"Play","translation":"[[开始游戏]]","context_meaning":"开始游戏（游戏主菜单按钮）"})",
+            uiHit, echoRes));
+        EXPECT_TRUE(echoRes.ok && !echoRes.hasSentence());
+
+        OcrHit loadHit;
+        loadHit.found = true;
+        loadHit.word = "Load";
+        loadHit.sentence = "Load Game";
+        loadHit.hasSentenceContext = false;
+        AiExplainResult btnRes;
+        EXPECT_TRUE(parseAiExplainJson(
+            R"({"word":"Load","in_sentence":true,"sentence":"Load Game","translation":"[[加载]]游戏","context_meaning":"加载游戏存档"})",
+            loadHit, btnRes));
+        EXPECT_TRUE(btnRes.ok && !btnRes.hasSentence());
+
+        // (e) Real sentence with in_sentence=true preserves full sentence & highlighted translation
+        OcrHit proseHit;
+        proseHit.found = true;
+        proseHit.word = "Play";
+        proseHit.sentence = "Press Play to start a new campaign.";
+        proseHit.hasSentenceContext = true;
+        AiExplainResult sentRes;
+        EXPECT_TRUE(parseAiExplainJson(
+            R"({"word":"Play","in_sentence":true,"sentence":"Press Play to start a new campaign.","translation":"按下[[开始游戏]]以开启新战役。","highlight_in_translation":"开始游戏","context_meaning":"开始游戏（此处指启动新战役的按钮）"})",
+            proseHit, sentRes));
+        EXPECT_TRUE(sentRes.ok && sentRes.hasSentence());
+        EXPECT_EQ(sentRes.sentence.text, std::string("Press Play to start a new campaign."));
+        EXPECT_EQ(sentRes.translation.highlights.size(), static_cast<size_t>(1));
+    }
+}
+
 static void testLayoutEngineInvariants() {
     auto nearEq = [](float a, float b) { return std::fabs(a - b) < 0.01f; };
 
@@ -2529,6 +2668,7 @@ int main() {
     testDictDownloaderBuilders();
     testMultilingualCodeMathAndFallbackOcr();
     testMultilingualAiParsingAndHighlighting();
+    testContextualUiAndNonSentenceHandling();
 
     if (gFailures == 0) {
         std::cout << "ALL HOVERDICT CORE TESTS PASSED!\n";

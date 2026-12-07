@@ -1167,6 +1167,162 @@ std::string cleanLookupToken(const std::string& rawToken) {
     return {};
 }
 
+bool textLooksLikeSentenceContext(const std::string& sentence, const std::string& word) {
+    std::string trimmed = trimAscii(sentence);
+    if (trimmed.empty()) return false;
+    if (looksLikeGarbledOcrText(trimmed)) return false;
+
+    auto stripOuterForCompare = [](const std::string& s) -> std::string {
+        std::vector<std::pair<size_t, size_t>> spans;
+        std::vector<uint32_t> cps;
+        size_t pos = 0;
+        while (pos < s.size()) {
+            size_t b0 = pos;
+            uint32_t cp = decodeUtf8Codepoint(s, pos);
+            spans.push_back({ b0, pos });
+            cps.push_back(cp);
+        }
+        size_t l = 0, r = cps.size();
+        while (l < r && isOuterWrapperCodepoint(cps[l])) ++l;
+        while (r > l && isOuterWrapperCodepoint(cps[r - 1])) --r;
+        if (l >= r) return {};
+        return s.substr(spans[l].first, spans[r - 1].second - spans[l].first);
+    };
+
+    std::string cleanSent = stripOuterForCompare(trimmed);
+    std::string cleanWord = stripOuterForCompare(trimAscii(word));
+    if (cleanSent.empty()) return false;
+    if (!cleanWord.empty()) {
+        const bool trMode = hasTurkishSpecificChars(cleanSent) || hasTurkishSpecificChars(cleanWord);
+        if (toLowerUtf8(cleanSent, trMode) == toLowerUtf8(cleanWord, trMode)) {
+            return false;
+        }
+    }
+
+    // Check for code / math statements (e.g. "result = foo(x);", "L(θ) = ∑_i α_i ...")
+    bool hasCodeMathOp = false;
+    bool hasParenPair = (trimmed.find('(') != std::string::npos && trimmed.find(')') != std::string::npos);
+    {
+        size_t pos = 0;
+        while (pos < trimmed.size()) {
+            uint32_t cp = decodeUtf8Codepoint(trimmed, pos);
+            if (cp == '=' || cp == ';' || isMathOperatorOrNotationCp(cp)) {
+                hasCodeMathOp = true;
+                break;
+            }
+        }
+    }
+    if (hasCodeMathOp && (trimmed.size() >= 8 || hasParenPair)) {
+        return true;
+    }
+
+    // CJK / Kana / Hangul dominant text
+    if (isCjkDominantUtf8(cleanSent)) {
+        size_t nonWsCps = 0;
+        bool hasCjkPunct = false;
+        size_t pos = 0;
+        while (pos < trimmed.size()) {
+            uint32_t cp = decodeUtf8Codepoint(trimmed, pos);
+            if (cp > 0x20 && cp != 0x3000) ++nonWsCps;
+            if (cp == 0x3002 || cp == 0xFF01 || cp == 0xFF1F || cp == 0xFF0C || cp == 0xFF1B ||
+                cp == '.' || cp == '!' || cp == '?' || cp == ',') {
+                hasCjkPunct = true;
+            }
+        }
+        if (hasCjkPunct && nonWsCps >= 5) return true;
+        return nonWsCps >= 9;
+    }
+
+    // Space-delimited scripts (English, European, Turkish, Cyrillic, Arabic, etc.)
+    std::vector<std::string> toks;
+    {
+        size_t i = 0;
+        while (i < trimmed.size()) {
+            while (i < trimmed.size() && static_cast<unsigned char>(trimmed[i]) <= 0x20) ++i;
+            if (i >= trimmed.size()) break;
+            size_t s = i;
+            while (i < trimmed.size() && static_cast<unsigned char>(trimmed[i]) > 0x20) ++i;
+            toks.push_back(trimmed.substr(s, i - s));
+        }
+    }
+    if (toks.size() <= 1) return false;
+
+    // Detect genuine terminal punctuation (excluding ellipsis "..." and abbreviations like "Dr.")
+    bool hasEndPunct = false;
+    {
+        size_t endIdx = trimmed.size();
+        while (endIdx > 0 && (trimmed[endIdx - 1] == '"' || trimmed[endIdx - 1] == '\'' ||
+                              trimmed[endIdx - 1] == ')' || trimmed[endIdx - 1] == ']')) {
+            --endIdx;
+        }
+        if (endIdx > 0) {
+            if (endIdx >= 2 &&
+                static_cast<unsigned char>(trimmed[endIdx - 2]) == 0xD8 &&
+                static_cast<unsigned char>(trimmed[endIdx - 1]) == 0x9F) {
+                hasEndPunct = true; // Arabic ؟
+            } else {
+                char lastC = trimmed[endIdx - 1];
+                if (lastC == '!' || lastC == '?') {
+                    hasEndPunct = true;
+                } else if (lastC == '.') {
+                    bool isEllipsis = (endIdx >= 2 && trimmed[endIdx - 2] == '.');
+                    if (!isEllipsis && !isAbbreviationEndingAt(trimmed, endIdx - 1)) {
+                        hasEndPunct = true;
+                    }
+                }
+            }
+        }
+    }
+
+    bool hasClausePunct = false;
+    for (size_t i = 0; i < trimmed.size(); ++i) {
+        char c = trimmed[i];
+        if (c == ',' || c == ';' || (c == ':' && i + 1 < trimmed.size() && trimmed[i + 1] == ' ')) {
+            hasClausePunct = true;
+            break;
+        }
+    }
+
+    if (toks.size() == 2) {
+        return hasEndPunct;
+    }
+    if (toks.size() == 3) {
+        return hasEndPunct || hasClausePunct;
+    }
+
+    // 4+ words: guard against concatenated Title-Case / ALL-CAPS toolbar or menu bars
+    // like "File Edit View Selection Go Run Terminal Help" or "Continue Play Load Game Settings Quit".
+    if (!hasEndPunct && !hasClausePunct) {
+        int casedAlphaWords = 0;
+        int upperStartWords = 0;
+        bool hasProseGrammarWord = false;
+        static const std::set<std::string> kProseGrammarWords = {
+            "the", "is", "are", "was", "were", "have", "has", "had", "will", "would", "can", "could",
+            "should", "must", "not", "don't", "doesn't", "didn't", "cannot", "you", "your", "we",
+            "they", "their", "he", "she", "it", "this", "that", "these", "those", "with", "from",
+            "into", "over", "under", "through", "between", "because", "when", "where", "while",
+            "to", "of", "for", "by", "on", "in", "at"
+        };
+        for (const auto& t : toks) {
+            std::string cl = stripOuterForCompare(t);
+            if (cl.empty()) continue;
+            uint32_t fcp = firstCodepoint(cl);
+            if (isLatinLetterCp(fcp) || isCyrillicCp(fcp) || isGreekCp(fcp)) {
+                ++casedAlphaWords;
+                if (isUnicodeUpperCp(fcp)) ++upperStartWords;
+            }
+            if (kProseGrammarWords.count(toLowerAscii(cl)) > 0) {
+                hasProseGrammarWord = true;
+            }
+        }
+        if (casedAlphaWords >= 4 && upperStartWords == casedAlphaWords && !hasProseGrammarWord) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
 OcrHit extractHoveredWordAndSentence(const std::vector<OcrLineBox>& lines,
                                      int cursorX,
                                      int cursorY,
@@ -1486,6 +1642,36 @@ OcrHit extractHoveredWordAndSentence(const std::vector<OcrLineBox>& lines,
     };
     const bool baseIsMath = lineHasMathGlyphs(lines[bestLine]);
 
+    auto lineLooksLikeShortUiMenuItem = [](const OcrLineBox& lb) -> bool {
+        if (lb.words.empty() || lb.words.size() > 3) return false;
+        std::string joined;
+        for (size_t wi = 0; wi < lb.words.size(); ++wi) {
+            if (wi > 0) joined.push_back(' ');
+            joined += lb.words[wi].text;
+        }
+        if (joined.empty()) return false;
+        if (isCjkDominantUtf8(joined)) {
+            if (countUtf8Codepoints(joined) > 5) return false;
+            for (size_t k = 0; k < joined.size(); ++k) {
+                if (sentenceTerminatorLen(joined, k) > 0) return false;
+            }
+            return true;
+        }
+        if (joined.size() > 28) return false;
+        if (trailingLineBreakHyphenLen(lb.words.back().text) > 0) return false;
+        char lastCh = joined.back();
+        if (lastCh == ',' || lastCh == ';' || lastCh == '.' || lastCh == '!' || lastCh == '?') return false;
+        if (!isUnicodeUpperCp(firstCodepoint(lb.words.front().text))) return false;
+        std::string lastLow = toLowerAscii(cleanLookupToken(lb.words.back().text));
+        static const std::set<std::string> kProseTrail = {
+            "the", "a", "an", "of", "to", "in", "on", "at", "by", "for", "with", "from",
+            "and", "or", "but", "that", "which", "who", "as", "is", "are", "was", "were", "be"
+        };
+        return kProseTrail.count(lastLow) == 0;
+    };
+
+    const bool baseIsShortMenu = lineLooksLikeShortUiMenuItem(lines[bestLine]);
+
     for (int i = bestPos - 1; i >= 0; --i) {
         int idx = order[i];
         const RectI& r = lines[idx].screenRect;
@@ -1501,6 +1687,10 @@ OcrHit extractHoveredWordAndSentence(const std::vector<OcrLineBox>& lines,
         if (vgap < -static_cast<int>(baseH * 0.6)) continue;
         if (!linesHorizontallyCompatible(paraBounds, r, baseH)) continue;
         if (isGarbledOcrLine(lines[idx])) break;
+        // Never glue vertically stacked short UI menu buttons ("Continue" / "Play" / "Settings") into a fake paragraph!
+        if (baseIsShortMenu && vgap >= static_cast<int>(baseH * 0.35) && lineLooksLikeShortUiMenuItem(lines[idx])) {
+            break;
+        }
 
         cluster.insert(cluster.begin(), idx);
         paraBounds.left = std::min(paraBounds.left, r.left);
@@ -1526,6 +1716,9 @@ OcrHit extractHoveredWordAndSentence(const std::vector<OcrLineBox>& lines,
         if (vgap < -static_cast<int>(baseH * 0.6)) continue;
         if (!linesHorizontallyCompatible(paraBounds, r, baseH)) continue;
         if (isGarbledOcrLine(lines[idx])) break;
+        if (baseIsShortMenu && vgap >= static_cast<int>(baseH * 0.35) && lineLooksLikeShortUiMenuItem(lines[idx])) {
+            break;
+        }
 
         cluster.push_back(idx);
         paraBounds.left = std::min(paraBounds.left, r.left);
@@ -1771,6 +1964,74 @@ OcrHit extractHoveredWordAndSentence(const std::vector<OcrLineBox>& lines,
     hit.sentence = paragraph.substr(sentStart, sentEnd - sentStart);
     hit.wordOffsetInSentence = targetStart - sentStart;
     hit.wordLenInSentence = targetLen;
+    hit.hasSentenceContext = textLooksLikeSentenceContext(hit.sentence, hit.word);
+
+    // Collect concise nearby UI/scene text clues outside the clustered paragraph (e.g. sibling menu
+    // buttons like "Continue", "Load Game", "Settings", "Quit", or media player controls / headings)
+    // so both Vision and Text-only LLMs understand the full surrounding UI context!
+    {
+        std::set<int> clusterSet(cluster.begin(), cluster.end());
+        std::set<std::string> seenLow;
+        seenLow.insert(toLowerUtf8(trimAscii(hit.word)));
+
+        auto formatLineText = [](const OcrLineBox& lb) -> std::string {
+            std::string s;
+            const int lh = std::max(8, lb.screenRect.height());
+            for (size_t wi = 0; wi < lb.words.size(); ++wi) {
+                if (wi > 0 && shouldInsertSpaceBetween(lb.words[wi - 1].text, lb.words[wi].text, true,
+                                                       &lb.words[wi - 1].screenRect, &lb.words[wi].screenRect, lh)) {
+                    s.push_back(' ');
+                }
+                s += lb.words[wi].text;
+            }
+            s = trimAscii(s);
+            if (s.size() > 64) {
+                size_t cut = 64;
+                while (cut > 0 && (static_cast<unsigned char>(s[cut]) & 0xC0) == 0x80) --cut;
+                s.resize(cut);
+                s = trimAscii(s);
+            }
+            return s;
+        };
+
+        size_t totalBytes = 0;
+        auto pushSnippet = [&](const std::string& raw) {
+            if (hit.nearbyUiTexts.size() >= 10 || totalBytes >= 260) return;
+            std::string s = trimAscii(raw);
+            if (s.empty() || looksLikeGarbledOcrText(s)) return;
+            std::string low = toLowerUtf8(s);
+            if (seenLow.count(low) > 0) return;
+            seenLow.insert(low);
+            totalBytes += s.size();
+            hit.nearbyUiTexts.push_back(std::move(s));
+        };
+
+        // If the hovered label itself wasn't a full sentence (e.g. "Adobe Acrobat" or "Load Game"
+        // or "File Edit View"), include the full hovered label as the very first UI clue!
+        if (!hit.hasSentenceContext && !hit.sentence.empty()) {
+            pushSnippet(hit.sentence);
+        }
+
+        struct CandLine {
+            int idx = -1;
+            double distSq = 0.0;
+        };
+        std::vector<CandLine> cands;
+        for (int li = 0; li < static_cast<int>(lines.size()); ++li) {
+            if (clusterSet.count(li) > 0) continue;
+            if (lines[li].words.empty() || isGarbledOcrLine(lines[li])) continue;
+            double dSq = pointToRectDistSq(cursorX, cursorY, lines[li].screenRect);
+            cands.push_back({ li, dSq });
+        }
+        std::sort(cands.begin(), cands.end(), [](const CandLine& a, const CandLine& b) {
+            return a.distSq < b.distSq;
+        });
+        for (const auto& c : cands) {
+            pushSnippet(formatLineText(lines[c.idx]));
+            if (hit.nearbyUiTexts.size() >= 10 || totalBytes >= 260) break;
+        }
+    }
+
     return hit;
 }
 
