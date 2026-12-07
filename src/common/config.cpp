@@ -115,6 +115,9 @@ bool loadConfig(const std::wstring& path, AppConfig& cfg) {
     if (root.has("auto_dismiss_on_leave")) {
         cfg.autoDismissOnLeave = root.get("auto_dismiss_on_leave").asBool(cfg.autoDismissOnLeave);
     }
+    if (root.has("highlight_picked_word")) {
+        cfg.highlightPickedWord = root.get("highlight_picked_word").asBool(cfg.highlightPickedWord);
+    }
 
     if (root.has("auto_read_on_hover")) cfg.autoReadOnHover = root.get("auto_read_on_hover").asBool(cfg.autoReadOnHover);
     cfg.ttsMode = root.get("tts_mode").asStringOr(cfg.ttsMode);
@@ -283,6 +286,7 @@ bool saveConfig(const std::wstring& path, const AppConfig& cfg) {
     root["popup_min_height"] = cfg.popupMinHeight;
     root["popup_max_height"] = cfg.popupMaxHeight;
     root["auto_dismiss_on_leave"] = cfg.autoDismissOnLeave;
+    root["highlight_picked_word"] = cfg.highlightPickedWord;
 
     root["auto_read_on_hover"] = cfg.autoReadOnHover;
     root["tts_mode"] = cfg.ttsMode;

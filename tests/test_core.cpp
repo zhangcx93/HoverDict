@@ -21,6 +21,7 @@
 #include "ui/popup_layout.h"
 #include "ui/speaker_controller.h"
 #include "ui/typography.h"
+#include "ui/word_highlight_core.h"
 
 #include <miniz.h>
 #include <atomic>
@@ -2793,6 +2794,214 @@ static void testLayoutEngineInvariants() {
     EXPECT_TRUE(nearEq(segTrack.bottom - seg.items.front().bottom, 3.0f));
 }
 
+static void testWordHighlightCoreAndContentLoss() {
+    // 1) Fade-in pacing within user's holdMs (both prefetch hold-wait & non-prefetch modes)
+    {
+        // Default 200ms hold, OCR completes at 45ms -> fades smoothly over remaining 155ms!
+        float d1 = computeHighlightFadeInMs(200, 45.0f, true);
+        EXPECT_TRUE(std::fabs(d1 - 155.0f) < 0.5f);
+
+        // User-configured 500ms hold, OCR completes at 55ms -> fades smoothly over remaining 445ms!
+        float d2 = computeHighlightFadeInMs(500, 55.0f, true);
+        EXPECT_TRUE(std::fabs(d2 - 445.0f) < 0.5f);
+
+        // Late OCR arrival near/after holdMs -> smooth floor (never snaps to 0ms!)
+        float d3 = computeHighlightFadeInMs(200, 215.0f, true);
+        EXPECT_TRUE(d3 >= 90.0f && d3 <= 100.0f);
+
+        // Very short holdMs = 70ms -> clamped cleanly to holdMs
+        float d4 = computeHighlightFadeInMs(70, 50.0f, true);
+        EXPECT_TRUE(d4 >= 65.0f && d4 <= 75.0f);
+
+        // Non-prefetch trigger -> crisp smooth fade synced to holdMs within [110..260]
+        EXPECT_TRUE(std::fabs(computeHighlightFadeInMs(200, 0.0f, false) - 200.0f) < 0.5f);
+        EXPECT_TRUE(std::fabs(computeHighlightFadeInMs(80,  0.0f, false) - 110.0f) < 0.5f);
+        EXPECT_TRUE(std::fabs(computeHighlightFadeInMs(600, 0.0f, false) - 260.0f) < 0.5f);
+    }
+
+    // 2) Natural stroke geometry: determinism, proportions, high-DPI, monitor edge clamping
+    {
+        RectI mon{ 0, 0, 2560, 1440 };
+        RectI word{ 420, 310, 530, 334 };
+        NaturalStrokeSpec s1 = buildNaturalStrokeSpec(word, mon, 96);
+        NaturalStrokeSpec s2 = buildNaturalStrokeSpec(word, mon, 96);
+        EXPECT_TRUE(s1.valid && s2.valid);
+        EXPECT_EQ(s1.surfaceWidthPx, s2.surfaceWidthPx);
+        EXPECT_EQ(s1.surfaceHeightPx, s2.surfaceHeightPx);
+        EXPECT_TRUE(std::fabs(s1.topCtrl1.y - s2.topCtrl1.y) < 1e-5f);
+        // Surface generously wraps word without clipping the natural stroke or underline
+        EXPECT_TRUE(s1.surfaceLeftPx < word.left);
+        EXPECT_TRUE(s1.surfaceTopPx < word.top);
+        EXPECT_TRUE(s1.surfaceLeftPx + s1.surfaceWidthPx > word.right);
+        EXPECT_TRUE(s1.surfaceTopPx + s1.surfaceHeightPx > word.bottom);
+        // Chisel slant: top edge shifted right relative to bottom edge
+        EXPECT_TRUE(s1.topStart.x > s1.botStart.x);
+        EXPECT_TRUE(s1.topEnd.x > s1.botEnd.x);
+        EXPECT_TRUE(s1.inkRightDip > s1.inkLeftDip);
+
+        // High DPI (150%): pixel surface scales properly while staying valid
+        NaturalStrokeSpec hi = buildNaturalStrokeSpec({ 600, 400, 765, 436 }, mon, 144);
+        EXPECT_TRUE(hi.valid);
+        EXPECT_TRUE(std::fabs(hi.dpiScale - 1.5f) < 0.01f);
+        EXPECT_TRUE(hi.surfaceWidthPx > hi.wordLocalDip.width());
+
+        // Word touching top-left corner of monitor -> clamps safely inside monitor bounds
+        NaturalStrokeSpec edge = buildNaturalStrokeSpec({ 0, 0, 60, 20 }, mon, 96);
+        EXPECT_TRUE(edge.valid);
+        EXPECT_EQ(edge.surfaceLeftPx, 0);
+        EXPECT_EQ(edge.surfaceTopPx, 0);
+    }
+
+    // Helper to synthesize realistic BGRA test images with crisp bitmap text-like glyph bars
+    auto makeSyntheticWordImg = [](int w, int h,
+                                   uint8_t bgR, uint8_t bgG, uint8_t bgB,
+                                   uint8_t fgR, uint8_t fgG, uint8_t fgB,
+                                   const std::vector<RectI>& strokes,
+                                   int bgGradientDelta = 0) -> CapturedImage {
+        CapturedImage img;
+        img.width = w;
+        img.height = h;
+        img.screenX = 100;
+        img.screenY = 100;
+        img.dpi = 96;
+        img.bgra.resize(static_cast<size_t>(w) * h * 4);
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                int delta = (bgGradientDelta * x) / std::max(1, w);
+                auto clampU8 = [](int v) -> uint8_t { return static_cast<uint8_t>(std::max(0, std::min(255, v))); };
+                size_t idx = (static_cast<size_t>(y) * w + x) * 4;
+                img.bgra[idx + 0] = clampU8(bgB + delta);
+                img.bgra[idx + 1] = clampU8(bgG + delta);
+                img.bgra[idx + 2] = clampU8(bgR + delta);
+                img.bgra[idx + 3] = 255;
+            }
+        }
+        for (const auto& s : strokes) {
+            for (int y = std::max(0, s.top); y < std::min(h, s.bottom); ++y) {
+                for (int x = std::max(0, s.left); x < std::min(w, s.right); ++x) {
+                    size_t idx = (static_cast<size_t>(y) * w + x) * 4;
+                    img.bgra[idx + 0] = fgB;
+                    img.bgra[idx + 1] = fgG;
+                    img.bgra[idx + 2] = fgR;
+                    img.bgra[idx + 3] = 255;
+                }
+            }
+        }
+        return img;
+    };
+
+    // Word A glyph pattern inside image coords [20..120, 20..44] (screen coords [120..220, 120..144])
+    const RectI wordScreen{ 120, 120, 220, 144 };
+    const std::vector<RectI> wordAStrokes = {
+        { 24, 24, 28, 40 }, { 28, 36, 36, 40 }, { 36, 24, 40, 40 }, // U
+        { 46, 22, 50, 40 }, { 50, 28, 58, 32 }, { 50, 36, 58, 40 }, { 58, 28, 62, 40 }, // b
+        { 68, 22, 72, 25 }, { 68, 28, 72, 40 }, // i
+        { 78, 28, 82, 40 }, { 82, 28, 92, 31 }, { 92, 28, 96, 43 }, // q
+        { 102, 24, 106, 40 }, { 106, 36, 114, 40 }, { 114, 24, 118, 40 } // u
+    };
+
+    // Word B: completely different glyph layout at the EXACT same bounding box
+    const std::vector<RectI> wordBStrokes = {
+        { 22, 26, 38, 29 }, { 22, 32, 34, 35 }, { 22, 38, 38, 41 }, // E
+        { 44, 26, 48, 41 }, { 48, 26, 60, 29 }, { 56, 29, 60, 41 }, // n
+        { 66, 24, 82, 27 }, { 72, 27, 76, 41 },                     // T
+        { 88, 26, 102, 29 }, { 95, 29, 99, 41 }, { 88, 38, 102, 41 }, // Z-like
+        { 108, 22, 112, 41 }
+    };
+
+    // 3) Backdrop luminance & blue-surface hue adaptation
+    {
+        CapturedImage lightPaper = makeSyntheticWordImg(160, 70, 248, 250, 253, 18, 24, 36, wordAStrokes);
+        WordBackdropStyle stL = analyzeWordBackdrop(lightPaper, wordScreen);
+        EXPECT_TRUE(!stL.isDarkBackdrop);
+        EXPECT_TRUE(!stL.isBlueTintedBackdrop);
+        EXPECT_TRUE(stL.luminance > 0.90f);
+
+        CapturedImage darkGame = makeSyntheticWordImg(160, 70, 18, 22, 30, 240, 244, 250, wordAStrokes);
+        WordBackdropStyle stD = analyzeWordBackdrop(darkGame, wordScreen);
+        EXPECT_TRUE(stD.isDarkBackdrop);
+        EXPECT_TRUE(!stD.isBlueTintedBackdrop);
+        EXPECT_TRUE(stD.luminance < 0.20f);
+
+        CapturedImage blueBtn = makeSyntheticWordImg(160, 70, 26, 95, 226, 255, 255, 255, wordAStrokes);
+        WordBackdropStyle stB = analyzeWordBackdrop(blueBtn, wordScreen);
+        EXPECT_TRUE(stB.isBlueTintedBackdrop);
+    }
+
+    // 4) General & smart content-loss verification across all real-world scenarios!
+    {
+        CapturedImage refImg = makeSyntheticWordImg(160, 70, 20, 24, 34, 242, 245, 252, wordAStrokes);
+        WordContentSignature refSig = extractWordContentSignature(refImg, wordScreen);
+        EXPECT_TRUE(refSig.valid);
+        EXPECT_TRUE(refSig.stdLum > 25.0f);
+        EXPECT_TRUE(refSig.inkPolarity > 0.5f);
+
+        // (a) Identical content -> Intact
+        WordContentMatchResult mSame = evaluateWordContentMatch(refSig, extractWordContentSignature(refImg, wordScreen));
+        EXPECT_EQ(mSame.verdict, ContentMatchVerdict::Intact);
+        EXPECT_TRUE(mSame.zncc > 0.99f);
+
+        // (b) Subtle window focus dimming / brightness shift (same word) -> Intact
+        CapturedImage dimImg = makeSyntheticWordImg(160, 70, 38, 42, 52, 205, 208, 214, wordAStrokes);
+        WordContentMatchResult mDim = evaluateWordContentMatch(refSig, extractWordContentSignature(dimImg, wordScreen));
+        EXPECT_EQ(mDim.verdict, ContentMatchVerdict::Intact);
+        EXPECT_TRUE(mDim.zncc > 0.95f);
+
+        // (c) Moving / brightening 3D game background behind static white subtitle -> Intact!
+        CapturedImage movingBgImg = makeSyntheticWordImg(160, 70, 50, 78, 92, 245, 248, 252, wordAStrokes, 45);
+        WordContentMatchResult mGameBg = evaluateWordContentMatch(refSig, extractWordContentSignature(movingBgImg, wordScreen));
+        EXPECT_EQ(mGameBg.verdict, ContentMatchVerdict::Intact);
+
+        // (d) Scrolled vertically by 7px (half-line scroll) -> Lost!
+        std::vector<RectI> scrolled7 = wordAStrokes;
+        for (auto& s : scrolled7) { s.top -= 7; s.bottom -= 7; }
+        CapturedImage scroll7Img = makeSyntheticWordImg(160, 70, 20, 24, 34, 242, 245, 252, scrolled7);
+        WordContentMatchResult mScroll7 = evaluateWordContentMatch(refSig, extractWordContentSignature(scroll7Img, wordScreen));
+        EXPECT_TRUE(mScroll7.verdict != ContentMatchVerdict::Intact);
+
+        // (e) Scrolled vertically by 22px (word moved out of box) -> Lost immediately!
+        std::vector<RectI> scrolled22 = wordAStrokes;
+        for (auto& s : scrolled22) { s.top -= 22; s.bottom -= 22; }
+        CapturedImage scroll22Img = makeSyntheticWordImg(160, 70, 20, 24, 34, 242, 245, 252, scrolled22);
+        WordContentMatchResult mScroll22 = evaluateWordContentMatch(refSig, extractWordContentSignature(scroll22Img, wordScreen));
+        EXPECT_EQ(mScroll22.verdict, ContentMatchVerdict::Lost);
+
+        // (f) Word replaced by a different word at exact same position & font -> Lost!
+        CapturedImage replacedImg = makeSyntheticWordImg(160, 70, 20, 24, 34, 242, 245, 252, wordBStrokes);
+        WordContentMatchResult mReplaced = evaluateWordContentMatch(refSig, extractWordContentSignature(replacedImg, wordScreen));
+        EXPECT_TRUE(mReplaced.verdict != ContentMatchVerdict::Intact);
+
+        // (g) Game subtitle vanished completely into dark scene -> Lost immediately!
+        CapturedImage vanishedImg = makeSyntheticWordImg(160, 70, 22, 26, 36, 22, 26, 36, {});
+        WordContentMatchResult mVanished = evaluateWordContentMatch(refSig, extractWordContentSignature(vanishedImg, wordScreen));
+        EXPECT_EQ(mVanished.verdict, ContentMatchVerdict::Lost);
+    }
+
+    // 5) Config serialization round-trip for highlight_picked_word (defaults to true for legacy files)
+    {
+        wchar_t tmpDir[MAX_PATH]{};
+        GetTempPathW(MAX_PATH, tmpDir);
+        std::wstring cfgPath = std::wstring(tmpDir) + L"hoverdict_hl_cfg_test.json";
+
+        AppConfig defCfg;
+        EXPECT_TRUE(defCfg.highlightPickedWord);
+
+        defCfg.highlightPickedWord = false;
+        EXPECT_TRUE(saveConfig(cfgPath, defCfg));
+        AppConfig loadedFalse;
+        EXPECT_TRUE(loadConfig(cfgPath, loadedFalse));
+        EXPECT_TRUE(!loadedFalse.highlightPickedWord);
+
+        defCfg.highlightPickedWord = true;
+        EXPECT_TRUE(saveConfig(cfgPath, defCfg));
+        AppConfig loadedTrue;
+        EXPECT_TRUE(loadConfig(cfgPath, loadedTrue));
+        EXPECT_TRUE(loadedTrue.highlightPickedWord);
+
+        DeleteFileW(cfgPath.c_str());
+    }
+}
+
 void testScientificIdentifiersAndSentencePreservation() {
     // 1) Biomedical / scientific / mixed-case identifiers must NEVER trigger mojibake rejection
     EXPECT_TRUE(!looksLikeMojibakeToken("iGluSnFR3"));
@@ -3005,6 +3214,7 @@ int main() {
     testMultilingualAiParsingAndHighlighting();
     testContextualUiAndNonSentenceHandling();
     testHighlightReconciliationGeneralFix();
+    testWordHighlightCoreAndContentLoss();
     testScientificIdentifiersAndSentencePreservation();
 
     if (gFailures == 0) {

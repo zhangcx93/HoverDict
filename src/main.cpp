@@ -19,6 +19,7 @@
 #include "ui/main_window.h"
 #include "ui/onboarding_window.h"
 #include "ui/popup_window.h"
+#include "ui/word_highlight_overlay.h"
 #include "ui/settings_window.h"
 #include "ui/tray_icon.h"
 
@@ -134,6 +135,9 @@ struct OfflinePayload {
     DictEntry entry;
     OcrHit ocrHit;
     CapturedImage capInfo;
+    WordBackdropStyle wordBackdrop;
+    WordContentSignature wordSignature;
+    WordHighlightAnchor wordAnchor;
     bool aiPending = false;
     bool isVisionFallbackPending = false;
 };
@@ -270,6 +274,9 @@ public:
         if (!popup_.create(hInst_)) {
             logErr("Failed to create PopupWindow");
             return false;
+        }
+        if (!wordHighlight_.create(hInst_, &capture_)) {
+            logWarn("Failed to create WordHighlightOverlay; continuing without word highlight");
         }
         popup_.setSpeakCallback([this](const std::string& text) {
             return tts_.speakAsync(text);
@@ -414,6 +421,17 @@ public:
         bufferedOffline_.reset();
         bufferedAi_.reset();
         bufferedAiDone_ = false;
+        if (cfg_.highlightPickedWord) {
+            WordBackdropStyle previewBg;
+            previewBg.isDarkBackdrop = ui::resolveDarkTheme(cfg_.theme);
+            previewBg.luminance = previewBg.isDarkBackdrop ? 0.14f : 0.94f;
+            WordHighlightAnchor previewAnchor;
+            previewAnchor.enableContentWatch = false;
+            wordHighlight_.showWord(
+                reqId, hit.wordRect, cap.dpi, cap.monitorRect,
+                previewBg, WordContentSignature{}, previewAnchor,
+                computeHighlightFadeInMs(cfg_.holdMs, 0.0f, false), true);
+        }
         popup_.showOffline(reqId, entry, hit, cap, cfg_, true);
         if (cfg_.autoReadOnHover) popup_.speakWord();
 
@@ -559,6 +577,7 @@ public:
             recordPhase("popup");
 
             popup_.hide();
+            wordHighlight_.hideImmediate();
             mainWnd_.hide();
             pumpMessages(60);
             recordPhase("hide");
@@ -635,6 +654,7 @@ public:
 
         capture_.invalidate();
         popup_.handleDisplayOrDpiChange();
+        wordHighlight_.handleDisplayOrDpiChange();
         mainWnd_.handleDisplayOrThemeChange();
         pumpMessages(120);
         check("Display/HDR/DPI change recovery", mainWnd_.isVisible());
@@ -842,21 +862,91 @@ public:
                       " spkInBox=" + std::to_string(spkInsideBox));
             }
 
-            // Verify speculative background prefetch + instant cancellation
-            beginPrefetchAt(targetX, targetY);
-            pumpMessages(180);
-            bool hiddenDuringPrefetch = !popup_.isVisible();
-            auto tPop0 = std::chrono::steady_clock::now();
-            onHoldTriggeredAt(targetX, targetY);
-            double popMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tPop0).count();
-            check("Speculative background prefetch (hidden before 200ms, instant at 200ms)",
-                  hiddenDuringPrefetch && popup_.isVisible() && popMs < 35.0,
-                  "popupShow=" + std::to_string(static_cast<int>(popMs)) + "ms");
-            cancelActiveLookup();
-            popup_.hide();
-
-            // Verify ScreenCapture never serves a stale cached frame when desktop content changes
+            // Verify speculative background prefetch + highlight fade-in during hold wait + early cancel + instant popup at holdMs
             {
+                // (a) Early cancel during 200ms hold wait: highlight fades in before 200ms, then vanishes on cancel without popup!
+                beginPrefetchAt(targetX, targetY);
+                pumpMessages(135);
+                bool popupHiddenOnCancelPath = !popup_.isVisible();
+                bool hlActiveDuringWait = wordHighlight_.isVisible() && !wordHighlight_.isArmed() && wordHighlight_.currentAlpha() > 0.05f;
+                cancelPrefetch();
+                pumpMessages(180);
+                bool hlClearedAfterCancel = !wordHighlight_.isVisible();
+
+                // (b) Full 200ms hold wait -> highlight seamlessly promotes to armed & popup appears in <35ms!
+                beginPrefetchAt(targetX, targetY);
+                pumpMessages(180);
+                bool hiddenDuringPrefetch = !popup_.isVisible();
+                bool hlFadingInBeforeHold = wordHighlight_.isVisible() && !wordHighlight_.isArmed();
+                auto tPop0 = std::chrono::steady_clock::now();
+                onHoldTriggeredAt(targetX, targetY);
+                double popMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tPop0).count();
+                bool hlPromotedOnHold = wordHighlight_.isVisible() && wordHighlight_.isArmed();
+
+                check("Speculative background prefetch (hidden before 200ms, instant at 200ms)",
+                      hiddenDuringPrefetch && popup_.isVisible() && popMs < 35.0,
+                      "popupShow=" + std::to_string(static_cast<int>(popMs)) + "ms");
+                check("Word highlight fades in during hold wait, cancels cleanly, and promotes seamlessly",
+                      popupHiddenOnCancelPath && hlActiveDuringWait && hlClearedAfterCancel &&
+                      hlFadingInBeforeHold && hlPromotedOnHold,
+                      "waitVis=" + std::to_string(hlActiveDuringWait) +
+                      " cancelClr=" + std::to_string(hlClearedAfterCancel) +
+                      " preHold=" + std::to_string(hlFadingInBeforeHold) +
+                      " promoted=" + std::to_string(hlPromotedOnHold));
+
+                cancelActiveLookup();
+                popup_.hide();
+                wordHighlight_.hideImmediate();
+            }
+
+            // Verify natural highlight visual snapshots (dark, light, blue-button adaptation) +
+            // live WDA_EXCLUDEFROMCAPTURE + automatic content-loss removal (text change, window move, occlusion)!
+            {
+                // Visual snapshots for human inspection
+                WordBackdropStyle darkBg = analyzeWordBackdrop(liveImg, liveOcr.wordRect);
+                WordBackdropStyle lightBg;
+                lightBg.luminance = 0.96f; lightBg.bgR = 248; lightBg.bgG = 250; lightBg.bgB = 253;
+                lightBg.isDarkBackdrop = false; lightBg.isBlueTintedBackdrop = false;
+                WordBackdropStyle blueBg;
+                blueBg.luminance = 0.36f; blueBg.bgR = 26; blueBg.bgG = 95; blueBg.bgB = 226;
+                blueBg.isDarkBackdrop = true; blueBg.isBlueTintedBackdrop = true;
+
+                WordHighlightAnchor snapAnchor;
+                snapAnchor.enableContentWatch = false;
+                wordHighlight_.showWord(901, liveOcr.wordRect, liveImg.dpi, liveImg.monitorRect,
+                                        darkBg, WordContentSignature{}, snapAnchor, 150.0f, true);
+                wordHighlight_.finishAnimationsNow();
+                bool snapDarkOk = wordHighlight_.saveSnapshotPng(outDir + L"\\qa_43_word_highlight_dark.png", 0x181C26);
+                bool snapTextOk = wordHighlight_.saveCompositeOnImagePng(outDir + L"\\qa_43b_word_highlight_on_text.png", liveImg);
+
+                wordHighlight_.showWord(902, liveOcr.wordRect, liveImg.dpi, liveImg.monitorRect,
+                                        lightBg, WordContentSignature{}, snapAnchor, 150.0f, true);
+                wordHighlight_.finishAnimationsNow();
+                bool snapLightOk = wordHighlight_.saveSnapshotPng(outDir + L"\\qa_44_word_highlight_light.png", 0xF8FAFD);
+
+                wordHighlight_.showWord(903, liveOcr.wordRect, liveImg.dpi, liveImg.monitorRect,
+                                        blueBg, WordContentSignature{}, snapAnchor, 150.0f, true);
+                wordHighlight_.finishAnimationsNow();
+                bool snapBlueOk = wordHighlight_.saveSnapshotPng(outDir + L"\\qa_45_word_highlight_blue.png", 0x1A5FE2);
+                wordHighlight_.hideImmediate();
+
+                // Live watch test (1): highlight stays intact over static word AND does NOT contaminate ScreenCapture/OCR!
+                WordContentSignature liveSig = extractWordContentSignature(liveImg, liveOcr.wordRect);
+                WordHighlightAnchor liveAnchor = captureWordHighlightAnchor(liveImg, liveOcr.wordRect);
+                wordHighlight_.showWord(910, liveOcr.wordRect, liveImg.dpi, liveImg.monitorRect,
+                                        darkBg, liveSig, liveAnchor, 120.0f, true);
+                wordHighlight_.finishAnimationsNow();
+                pumpMessages(240);
+                bool intactWhileStatic = wordHighlight_.isVisible() && !wordHighlight_.wasContentLost();
+
+                CapturedImage throughHlImg;
+                bool capThroughHlOk = capture_.captureAroundCursor(targetX, targetY, throughHlImg);
+                OcrHit throughHlOcr = capThroughHlOk
+                    ? ocr_.recognizeAtCursor(throughHlImg, [this](const std::string& w) { return dictMgr_.lookup(w).found; })
+                    : OcrHit{};
+                bool ocrCleanThroughHl = capThroughHlOk && throughHlOcr.found && toLowerAscii(throughHlOcr.word) == "ubiquitous";
+
+                // Live watch test (2): underlying text changes ("ubiquitous" -> "resilient") -> highlight auto-removes!
                 const wchar_t* updatedSample =
                     L"In modern cloud computing, high-speed fiber networks have become\r\n"
                     L"resilient across major cities. Engineers rely on low-latency\r\n"
@@ -864,17 +954,77 @@ public:
                 SetWindowLongPtrW(sampleWnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(updatedSample));
                 InvalidateRect(sampleWnd, nullptr, TRUE);
                 UpdateWindow(sampleWnd);
-                pumpMessages(120);
+                for (int i = 0; i < 30 && wordHighlight_.isVisible(); ++i) pumpMessages(25);
+                bool removedOnTextChange = wordHighlight_.wasContentLost() && !wordHighlight_.isVisible();
+                const bool textChgLostFlag = wordHighlight_.wasContentLost();
+                const bool textChgStillVis = wordHighlight_.isVisible();
 
                 CapturedImage freshImg;
                 bool freshCapOk = capture_.captureAroundCursor(targetX, targetY, freshImg);
+                WordContentMatchResult diagMatch{};
+                if (freshCapOk) {
+                    WordContentSignature freshAtOldBox = extractWordContentSignature(freshImg, liveOcr.wordRect);
+                    diagMatch = evaluateWordContentMatch(liveSig, freshAtOldBox);
+                }
                 OcrHit freshOcr = freshCapOk
                     ? ocr_.recognizeAtCursor(freshImg, [this](const std::string& w) { return dictMgr_.lookup(w).found; })
                     : OcrHit{};
                 check("Live ScreenCapture freshness (no stale cached frame after redraw)",
                       freshCapOk && freshOcr.found && toLowerAscii(freshOcr.word) == "resilient",
                       "word='" + freshOcr.word + "'");
+
+                // Live watch test (3): target window moves (movable content) -> Tier-1 auto-removes highlight!
+                bool removedOnMove = false;
+                if (freshCapOk && freshOcr.found) {
+                    WordContentSignature mvSig = extractWordContentSignature(freshImg, freshOcr.wordRect);
+                    WordHighlightAnchor mvAnchor = captureWordHighlightAnchor(freshImg, freshOcr.wordRect);
+                    wordHighlight_.showWord(911, freshOcr.wordRect, freshImg.dpi, freshImg.monitorRect,
+                                            darkBg, mvSig, mvAnchor, 90.0f, true);
+                    wordHighlight_.finishAnimationsNow();
+                    SetWindowPos(sampleWnd, nullptr, 240, 140, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                    for (int i = 0; i < 20 && wordHighlight_.isVisible(); ++i) pumpMessages(25);
+                    removedOnMove = wordHighlight_.wasContentLost() && !wordHighlight_.isVisible();
+                    SetWindowPos(sampleWnd, nullptr, 180, 140, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                    pumpMessages(60);
+                }
+
+                // Live watch test (4): opaque window occludes word -> Tier-1 auto-removes highlight!
+                bool removedOnOcclusion = false;
+                if (freshCapOk && freshOcr.found) {
+                    WordContentSignature occSig = extractWordContentSignature(freshImg, freshOcr.wordRect);
+                    WordHighlightAnchor occAnchor = captureWordHighlightAnchor(freshImg, freshOcr.wordRect);
+                    wordHighlight_.showWord(912, freshOcr.wordRect, freshImg.dpi, freshImg.monitorRect,
+                                            darkBg, occSig, occAnchor, 90.0f, true);
+                    wordHighlight_.finishAnimationsNow();
+                    HWND coverWnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, testCls, L"Cover",
+                                                    WS_POPUP | WS_VISIBLE,
+                                                    freshOcr.wordRect.left - 40, freshOcr.wordRect.top - 40,
+                                                    260, 120, nullptr, nullptr, hInst_, nullptr);
+                    for (int i = 0; i < 20 && wordHighlight_.isVisible(); ++i) pumpMessages(25);
+                    removedOnOcclusion = wordHighlight_.wasContentLost() && !wordHighlight_.isVisible();
+                    if (coverWnd) DestroyWindow(coverWnd);
+                    pumpMessages(40);
+                }
+
+                wordHighlight_.hideImmediate();
                 SetWindowLongPtrW(sampleWnd, GWLP_USERDATA, 0);
+
+                check("Word highlight visual snapshots & capture-exclusion (WDA_EXCLUDEFROMCAPTURE)",
+                      snapDarkOk && snapTextOk && snapLightOk && snapBlueOk && intactWhileStatic && ocrCleanThroughHl,
+                      "excl=" + std::to_string(wordHighlight_.isExcludedFromCapture()) +
+                      " staticOk=" + std::to_string(intactWhileStatic) +
+                      " ocrClean=" + std::to_string(ocrCleanThroughHl));
+                check("Word highlight auto-removes when content is lost (text change, window move, occlusion)",
+                      removedOnTextChange && removedOnMove && removedOnOcclusion,
+                      "textChg=" + std::to_string(removedOnTextChange) +
+                      "(lost=" + std::to_string(textChgLostFlag) +
+                      ",vis=" + std::to_string(textChgStillVis) +
+                      ",zncc=" + std::to_string(static_cast<int>(diagMatch.zncc * 100)) +
+                      ",inkF1=" + std::to_string(static_cast<int>(diagMatch.inkF1 * 100)) +
+                      ",v=" + std::to_string(static_cast<int>(diagMatch.verdict)) +
+                      ",hwnd=" + std::to_string(liveAnchor.targetRootHwnd != nullptr ? 1 : 0) + ")" +
+                      " move=" + std::to_string(removedOnMove) +
+                      " occlude=" + std::to_string(removedOnOcclusion));
             }
 
             DestroyWindow(sampleWnd);
@@ -1809,12 +1959,20 @@ public:
 
             // Warmup all windows & caches before taking steady-state baseline
             auto runBatch = [&](int popupN, int mainN, int setN) {
+                WordHighlightAnchor leakHlAnchor;
+                leakHlAnchor.enableContentWatch = false;
+                WordBackdropStyle leakHlBg;
                 for (int i = 0; i < popupN; ++i) {
                     const AppConfig& c = (i % 2 == 0) ? darkCfg : lightCfg;
+                    leakHlBg.isDarkBackdrop = (i % 2 == 0);
+                    wordHighlight_.showWord(200 + i, qaOcr.wordRect, qaImg.dpi, qaImg.monitorRect,
+                                            leakHlBg, WordContentSignature{}, leakHlAnchor, 120.0f, true);
+                    wordHighlight_.finishAnimationsNow();
                     popup_.showOffline(200 + i, qaDict, qaOcr, qaImg, c, true);
                     popup_.applyAiResult(200 + i, qaAi);
                     popup_.finishAnimationsNow();
                     popup_.hide();
+                    wordHighlight_.hideImmediate();
                 }
                 mainWnd_.showAndFocus();
                 const char* words[] = { "ephemeral", "ubiquitous", "render", "resilient", "HWND" };
@@ -1912,6 +2070,23 @@ private:
                         if (uiArmed_) {
                             presentOfflinePayload(*ev.offline);
                         } else {
+                            if (cfg_.highlightPickedWord &&
+                                !ev.offline->isVisionFallbackPending &&
+                                !ev.offline->ocrHit.wordRect.empty()) {
+                                float elapsedMs = std::chrono::duration<float, std::milli>(
+                                    std::chrono::steady_clock::now() - prefetchStartTime_).count();
+                                float fadeInMs = computeHighlightFadeInMs(cfg_.holdMs, elapsedMs, true);
+                                wordHighlight_.showWord(
+                                    ev.offline->requestId,
+                                    ev.offline->ocrHit.wordRect,
+                                    ev.offline->capInfo.dpi,
+                                    ev.offline->capInfo.monitorRect,
+                                    ev.offline->wordBackdrop,
+                                    ev.offline->wordSignature,
+                                    ev.offline->wordAnchor,
+                                    fadeInMs,
+                                    false);
+                            }
                             bufferedOffline_ = std::move(ev.offline);
                         }
                     }
@@ -2136,6 +2311,11 @@ private:
             off->requestId = reqId;
             off->entry = std::move(entry);
             off->ocrHit = hit;
+            if (!hit.wordRect.empty()) {
+                off->wordBackdrop = analyzeWordBackdrop(img, hit.wordRect);
+                off->wordSignature = extractWordContentSignature(img, hit.wordRect);
+                off->wordAnchor = captureWordHighlightAnchor(img, hit.wordRect);
+            }
             off->capInfo = img;
             off->capInfo.bgra.clear();
             off->aiPending = aiEnabled;
@@ -2460,6 +2640,7 @@ private:
         settings_.close();
         settings_.waitForBackgroundTasks();
         mainWnd_.destroy();
+        wordHighlight_.destroy();
         popup_.destroy();
         tray_.destroy();
 
@@ -2503,6 +2684,7 @@ private:
     void beginPrefetchAt(int cursorX, int cursorY) {
         logInfo("Background prefetch started on key press at (" + std::to_string(cursorX) + ", " + std::to_string(cursorY) + ")");
         uiArmed_ = false;
+        prefetchStartTime_ = std::chrono::steady_clock::now();
         prefetchCursorX_ = cursorX;
         prefetchCursorY_ = cursorY;
         prefetchMissed_ = false;
@@ -2516,8 +2698,10 @@ private:
     void cancelPrefetch() {
         if (prefetchReqId_ == 0 && uiArmed_) return;
         logInfo("Prefetch cancelled before hold threshold");
+        uint64_t cancelledReq = prefetchReqId_;
         ++currentReqId_;
         cancelActiveLookup();
+        wordHighlight_.cancelUnarmed(cancelledReq);
         prefetchReqId_ = 0;
         prefetchMissed_ = false;
         prefetchCaptureFailed_ = false;
@@ -2581,6 +2765,7 @@ private:
         }
 
         logInfo("Hover trigger at (" + std::to_string(cursorX) + ", " + std::to_string(cursorY) + ")");
+        wordHighlight_.cancelUnarmed(0);
         prefetchReqId_ = 0;
         prefetchMissed_ = false;
         prefetchCaptureFailed_ = false;
@@ -2593,8 +2778,26 @@ private:
 
     void presentOfflinePayload(const OfflinePayload& p) {
         if (p.isVisionFallbackPending) {
+            wordHighlight_.hideImmediate();
             popup_.showVisionFallbackPending(p.requestId, p.capInfo, cfg_);
             return;
+        }
+        if (cfg_.highlightPickedWord && !p.ocrHit.wordRect.empty()) {
+            if (!wordHighlight_.promoteOrAcknowledgeArmed(p.requestId)) {
+                float fadeInMs = computeHighlightFadeInMs(cfg_.holdMs, 0.0f, false);
+                wordHighlight_.showWord(
+                    p.requestId,
+                    p.ocrHit.wordRect,
+                    p.capInfo.dpi,
+                    p.capInfo.monitorRect,
+                    p.wordBackdrop,
+                    p.wordSignature,
+                    p.wordAnchor,
+                    fadeInMs,
+                    true);
+            }
+        } else if (!cfg_.highlightPickedWord) {
+            wordHighlight_.hideImmediate();
         }
         popup_.showOffline(p.requestId, p.entry, p.ocrHit, p.capInfo, cfg_, p.aiPending);
         if (cfg_.autoReadOnHover) {
@@ -2634,6 +2837,9 @@ private:
 
         // Instant non-blocking updates on UI thread
         hotkeys_.updateConfig(cfg_);
+        if (!cfg_.highlightPickedWord) {
+            wordHighlight_.hideImmediate();
+        }
         tts_.updateConfig(cfg_.ttsAccent, cfg_.ttsVoiceHint);
         tray_.updateTooltip(cfg_);
         mainWnd_.updateConfig(cfg_, totalLoadedEntries());
@@ -2684,6 +2890,7 @@ private:
                 logInfo("Display change detected (resolution/HDR/monitor); resetting capture & surfaces");
                 capture_.invalidate();
                 popup_.handleDisplayOrDpiChange();
+                wordHighlight_.handleDisplayOrDpiChange();
                 mainWnd_.handleDisplayOrThemeChange();
                 return 0;
 
@@ -2697,6 +2904,7 @@ private:
                     logInfo("System resume detected; resetting DXGI capture, popup, and hooks");
                     capture_.invalidate();
                     popup_.handleDisplayOrDpiChange();
+                    wordHighlight_.handleDisplayOrDpiChange();
                     hotkeys_.resetAndReinstall();
                 }
                 return TRUE;
@@ -2706,10 +2914,12 @@ private:
                     logInfo("Session unlock/connect detected; resetting DXGI capture, popup, and hooks");
                     capture_.invalidate();
                     popup_.handleDisplayOrDpiChange();
+                    wordHighlight_.handleDisplayOrDpiChange();
                     hotkeys_.resetAndReinstall();
                 } else if (wParam == WTS_SESSION_LOCK) {
                     cancelActiveLookup();
                     popup_.hide();
+                    wordHighlight_.hideImmediate();
                     hotkeys_.resetKeyState();
                 }
                 return 0;
@@ -2743,8 +2953,10 @@ private:
                                   static_cast<int>(static_cast<intptr_t>(lParam)));
                 return 0;
 
-            case WM_APP_HOOK_DISMISS:
+            case WM_APP_HOOK_DISMISS: {
+                const auto reason = static_cast<DismissReason>(wParam);
                 popup_.hide();
+                wordHighlight_.onPopupDismissed(reason == DismissReason::Escape);
                 // Only cancel an active lookup if it belongs to the dismissed/armed popup;
                 // never kill a brand-new un-armed prefetch that just started elsewhere!
                 if (uiArmed_ || prefetchReqId_ == 0) {
@@ -2757,6 +2969,7 @@ private:
                     bufferedAiDone_ = false;
                 }
                 return 0;
+            }
 
             case WM_APP_HOOK_WHEEL:
                 popup_.handleWheelDelta(static_cast<int>(static_cast<intptr_t>(wParam)));
@@ -2844,6 +3057,7 @@ private:
     DictManager dictMgr_;
     TtsEngine tts_;
     PopupWindow popup_;
+    WordHighlightOverlay wordHighlight_;
     MainWindow mainWnd_;
     HotkeyMonitor hotkeys_;
     TrayIcon tray_;
@@ -2886,6 +3100,7 @@ private:
 
     std::atomic<uint64_t> currentReqId_{ 0 };
     uint64_t prefetchReqId_ = 0;
+    std::chrono::steady_clock::time_point prefetchStartTime_{};
     int prefetchCursorX_ = 0;
     int prefetchCursorY_ = 0;
     bool prefetchMissed_ = false;

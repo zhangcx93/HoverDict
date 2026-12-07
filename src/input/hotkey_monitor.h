@@ -13,8 +13,14 @@ namespace hoverdict {
 constexpr UINT WM_APP_HOOK_PREFETCH        = WM_APP + 120; // wParam = (intptr_t)x, lParam = (intptr_t)y
 constexpr UINT WM_APP_HOOK_CANCEL_PREFETCH = WM_APP + 121;
 constexpr UINT WM_APP_HOOK_TRIGGER         = WM_APP + 122; // wParam = (intptr_t)x, lParam = (intptr_t)y
-constexpr UINT WM_APP_HOOK_DISMISS         = WM_APP + 123;
+constexpr UINT WM_APP_HOOK_DISMISS         = WM_APP + 123; // wParam = DismissReason
 constexpr UINT WM_APP_HOOK_WHEEL           = WM_APP + 124; // wParam = (intptr_t)wheelDelta
+
+enum class DismissReason : WPARAM {
+    AutoLeave = 0,
+    Escape = 1,
+    ClickOutside = 2
+};
 
 // Global low-level keyboard & mouse hook monitor running on a DEDICATED THREAD_PRIORITY_HIGHEST
 // message-pump thread so UI rendering, startup, disk I/O, dialogs, or model loading NEVER jam

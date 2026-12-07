@@ -8,6 +8,7 @@
   "popup_min_height": 96,
   "popup_max_height": 440,
   "auto_dismiss_on_leave": true,
+  "highlight_picked_word": true,
   "auto_read_on_hover": false,
   "tts_mode": "winrt",
   "tts_accent": "us",

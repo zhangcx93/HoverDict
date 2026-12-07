@@ -94,6 +94,7 @@ bool isAllBlackBgra(const std::vector<uint8_t>& bgra) {
 
 bool isHoverDictInternalClass(const wchar_t* cls) {
     return wcscmp(cls, L"HoverDict_PopupCardWnd") == 0 ||
+           wcscmp(cls, L"HoverDict_WordHighlightWnd") == 0 ||
            wcscmp(cls, L"HoverDict_ControllerWnd") == 0;
 }
 
@@ -154,8 +155,10 @@ void captureScreenContextAtCursor(int cursorX,
                                   int cursorY,
                                   const RectI& monitorRect,
                                   bool isFullscreenApp,
-                                  ScreenContext& outCtx) {
+                                  ScreenContext& outCtx,
+                                  uintptr_t* outRootHwnd = nullptr) {
     outCtx = ScreenContext{};
+    if (outRootHwnd) *outRootHwnd = 0;
     POINT pt{ cursorX, cursorY };
     HWND hHit = WindowFromPoint(pt);
     HWND hRoot = hHit ? GetAncestor(hHit, GA_ROOT) : nullptr;
@@ -219,6 +222,7 @@ void captureScreenContextAtCursor(int cursorX,
     }
 
     outCtx.surfaceKind = isFullscreenApp ? "fullscreen" : "window";
+    if (outRootHwnd) *outRootHwnd = reinterpret_cast<uintptr_t>(hRoot);
 
     wchar_t titleBuf[256]{};
     int tlen = GetWindowTextW(hRoot, titleBuf, static_cast<int>(std::size(titleBuf)));
@@ -751,7 +755,9 @@ bool ScreenCapture::captureAroundCursor(int cursorX, int cursorY, CapturedImage&
     outImg.monitorRect = { mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right, mi.rcMonitor.bottom };
     outImg.workRect = { mi.rcWork.left, mi.rcWork.top, mi.rcWork.right, mi.rcWork.bottom };
     outImg.isFullscreenApp = detectFullscreenOnMonitor(hMon, mi.rcMonitor);
-    captureScreenContextAtCursor(cursorX, cursorY, outImg.monitorRect, outImg.isFullscreenApp, outImg.context);
+    outImg.foregroundHwnd = reinterpret_cast<uintptr_t>(GetForegroundWindow());
+    captureScreenContextAtCursor(cursorX, cursorY, outImg.monitorRect, outImg.isFullscreenApp,
+                                 outImg.context, &outImg.targetRootHwnd);
 
     // Generous visual-context ROI (~1680 x 960 DIPs centered on cursor) so both:
     //  1) WinRT OCR can slice a fast 1680 x 480 DIP strip around the cursor with zero latency cost, AND
@@ -782,11 +788,15 @@ bool ScreenCapture::captureAroundCursor(int cursorX, int cursorY, CapturedImage&
     std::wstring devName(mi.szDevice);
     if (ensureDuplicatorForMonitor(hMon, devName)) {
         if (tryCaptureDxgi(roi, outImg)) {
+            outImg.capturedViaDxgi = true;
+            outImg.capturedHdr = (cachedFormat_ == DXGI_FORMAT_R16G16B16A16_FLOAT);
             return true;
         }
         // Retry once if access was lost due to a fullscreen resolution switch
         if (!duplication_ && ensureDuplicatorForMonitor(hMon, devName)) {
             if (tryCaptureDxgi(roi, outImg)) {
+                outImg.capturedViaDxgi = true;
+                outImg.capturedHdr = (cachedFormat_ == DXGI_FORMAT_R16G16B16A16_FLOAT);
                 return true;
             }
         }
@@ -800,6 +810,8 @@ bool ScreenCapture::captureAroundCursor(int cursorX, int cursorY, CapturedImage&
             cachedImg.width = 0;
             cachedImg.height = 0;
             if (tryCopyRecentCachedFullscreenFrame(roi, cachedImg)) {
+                cachedImg.capturedViaDxgi = true;
+                cachedImg.capturedHdr = (cachedFormat_ == DXGI_FORMAT_R16G16B16A16_FLOAT);
                 outImg = std::move(cachedImg);
             }
         }
@@ -808,11 +820,95 @@ bool ScreenCapture::captureAroundCursor(int cursorX, int cursorY, CapturedImage&
 
     // Fallback 2: recent cached DXGI frame ONLY for fullscreen exclusive apps when BitBlt fails
     if (tryCopyRecentCachedFullscreenFrame(roi, outImg)) {
+        outImg.capturedViaDxgi = true;
+        outImg.capturedHdr = (cachedFormat_ == DXGI_FORMAT_R16G16B16A16_FLOAT);
         return true;
     }
 
     // Fallback 3: direct PrintWindow capture of the window under cursor
     return captureWindowFallback(cursorX, cursorY, roi, outImg);
+}
+
+bool ScreenCapture::tryCaptureFreshPatchDxgi(const RectI& patchRect, CapturedImage& outPatch, bool& outUnchanged) {
+    outUnchanged = false;
+    if (patchRect.empty()) return false;
+
+    std::unique_lock<std::mutex> lock(mu_, std::try_to_lock);
+    if (!lock.owns_lock()) return false;
+
+    uint64_t g = invalidGen_.load(std::memory_order_acquire);
+    if (g != appliedGen_) return false;
+    if (!duplication_ || !device_ || !context_) return false;
+
+    if (patchRect.right <= outputDesktopRect_.left || patchRect.left >= outputDesktopRect_.right ||
+        patchRect.bottom <= outputDesktopRect_.top || patchRect.top >= outputDesktopRect_.bottom) {
+        return false;
+    }
+
+    ComPtr<ID3D11Texture2D> srcTex;
+    bool acquired = false;
+    bool gotFreshImage = false;
+
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        DXGI_OUTDUPL_FRAME_INFO frameInfo{};
+        ComPtr<IDXGIResource> desktopRes;
+        HRESULT hr = duplication_->AcquireNextFrame(0, &frameInfo, &desktopRes);
+        if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
+            outUnchanged = true;
+            return true;
+        }
+        if (FAILED(hr)) {
+            bool devLost = (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET);
+            releaseDuplicator(devLost);
+            return false;
+        }
+        if (frameInfo.LastPresentTime.QuadPart == 0) {
+            desktopRes.Reset();
+            duplication_->ReleaseFrame();
+            continue;
+        }
+        acquired = true;
+        if (SUCCEEDED(desktopRes.As(&srcTex))) {
+            gotFreshImage = true;
+        }
+        break;
+    }
+
+    if (!gotFreshImage || !srcTex) {
+        if (acquired) {
+            srcTex.Reset();
+            duplication_->ReleaseFrame();
+        }
+        outUnchanged = true;
+        return true;
+    }
+
+    outPatch = CapturedImage{};
+    bool ok = copyTextureRoiToImage(srcTex.Get(), patchRect, outPatch);
+    if (ok) {
+        if (isAllBlackBgra(outPatch.bgra)) {
+            outPatch.bgra.clear();
+            outPatch.width = 0;
+            outPatch.height = 0;
+            ok = false;
+        } else if (cachedFrame_) {
+            D3D11_TEXTURE2D_DESC srcDesc{};
+            srcTex->GetDesc(&srcDesc);
+            if (static_cast<int>(srcDesc.Width) == outputWidth_ &&
+                static_cast<int>(srcDesc.Height) == outputHeight_ &&
+                cachedFormat_ == srcDesc.Format) {
+                context_->CopyResource(cachedFrame_.Get(), srcTex.Get());
+                hasCachedFrame_ = true;
+                cachedFrameTick_ = GetTickCount64();
+            }
+        }
+    }
+
+    if (acquired) {
+        srcTex.Reset();
+        duplication_->ReleaseFrame();
+    }
+    return ok;
 }
 
 bool ScreenCapture::encodeRoiWithCursorMarkerJpeg(const CapturedImage& img,

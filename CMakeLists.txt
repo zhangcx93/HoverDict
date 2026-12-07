@@ -35,6 +35,7 @@ add_library(hoverdict_core STATIC
     src/ai/local_runtime.cpp
     src/ai/model_manager.cpp
     src/ui/popup_layout.cpp
+    src/ui/word_highlight_core.cpp
 )
 target_include_directories(hoverdict_core PUBLIC src)
 target_link_libraries(hoverdict_core PUBLIC miniz_core advapi32 winhttp shlwapi user32 setupapi iphlpapi)
@@ -50,6 +51,7 @@ add_executable(HoverDict WIN32
     src/ui/d2d_widgets.cpp
     src/ui/window_chrome.cpp
     src/ui/popup_window.cpp
+    src/ui/word_highlight_overlay.cpp
     src/ui/main_window.cpp
     src/ui/onboarding_window.cpp
     src/ui/tray_icon.cpp

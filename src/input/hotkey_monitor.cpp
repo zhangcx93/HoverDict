@@ -635,7 +635,7 @@ LRESULT HotkeyMonitor::handleKey(WPARAM wParam, const KBDLLHOOKSTRUCT* kb) {
             PopupSnapshot snap;
             if (readPopupSnapshotLockFree(snap) && snap.visible && snap.showGeneration != lastDismissedGen_) {
                 lastDismissedGen_ = snap.showGeneration;
-                postEvent(WM_APP_HOOK_DISMISS, 0, 0);
+                postEvent(WM_APP_HOOK_DISMISS, static_cast<WPARAM>(DismissReason::Escape), 0);
             }
         }
 
@@ -748,7 +748,7 @@ LRESULT HotkeyMonitor::handleMouse(WPARAM wParam, const MSLLHOOKSTRUCT* ms) {
                 };
                 if (!corridor.contains(ms->pt.x, ms->pt.y)) {
                     lastDismissedGen_ = snap.showGeneration;
-                    postEvent(WM_APP_HOOK_DISMISS, 0, 0);
+                    postEvent(WM_APP_HOOK_DISMISS, static_cast<WPARAM>(DismissReason::AutoLeave), 0);
                 }
             }
         }
@@ -804,7 +804,7 @@ LRESULT HotkeyMonitor::handleMouse(WPARAM wParam, const MSLLHOOKSTRUCT* ms) {
         if (readPopupSnapshotLockFree(snap) && snap.visible && snap.showGeneration != lastDismissedGen_) {
             if (!snap.cardRect.contains(ms->pt.x, ms->pt.y, 2, 2)) {
                 lastDismissedGen_ = snap.showGeneration;
-                postEvent(WM_APP_HOOK_DISMISS, 0, 0);
+                postEvent(WM_APP_HOOK_DISMISS, static_cast<WPARAM>(DismissReason::ClickOutside), 0);
             }
         }
     } else if (wParam == WM_MOUSEWHEEL) {

@@ -31,6 +31,14 @@ public:
     // to cleanly tear down stale DXGI duplication and D3D11 device state.
     void invalidate();
 
+    // Non-blocking DXGI Desktop Duplication check for a tiny screen patch (used by
+    // WordHighlightOverlay content-loss watch on HDR monitors & fullscreen exclusive games).
+    // Uses try_to_lock so it NEVER blocks a new captureAroundCursor() lookup.
+    // Returns true if the check completed:
+    //   - outUnchanged == true  -> no new desktop frame was presented (zero-copy proof of intact content)
+    //   - outUnchanged == false -> fresh frame arrived and `outPatch` holds the cropped BGRA patch
+    bool tryCaptureFreshPatchDxgi(const RectI& patchRect, CapturedImage& outPatch, bool& outUnchanged);
+
     // Encodes `img` to JPEG in memory with a crisp hollow cursor indicator ring
     // drawn at the cursor position so a Vision LLM knows the exact hovered word.
     // In ProseParagraph mode with `focusScreenRect`, keeps the full paragraph crisp with generous context margins.

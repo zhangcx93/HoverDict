@@ -67,6 +67,11 @@ struct CapturedImage {
     RectI workRect;
     bool isFullscreenApp = false;
     ScreenContext context;
+    // Anchor & capture-backend metadata for smart word-highlight content-loss monitoring
+    uintptr_t targetRootHwnd = 0;
+    uintptr_t foregroundHwnd = 0;
+    bool capturedViaDxgi = false;
+    bool capturedHdr = false;
     // BGRA8 top-down tightly packed (stride = width * 4)
     std::vector<uint8_t> bgra;
 
@@ -413,6 +418,7 @@ struct AppConfig {
     int popupMinHeight = 96;
     int popupMaxHeight = 440;
     bool autoDismissOnLeave = true;
+    bool highlightPickedWord = true;
 
     // Audio / TTS
     bool autoReadOnHover = false;
