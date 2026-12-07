@@ -149,10 +149,9 @@ float SettingsWindow::layoutDictionariesTab(const LayoutMetrics& m, float y) {
     }
 
     float bx = m.ix + listW + 14.0f;
-    addTarget(ACT_DICT_ADD,    { bx, cy,          bx + btnW, cy + 30.0f }, false, 1);
-    addTarget(ACT_DICT_REMOVE, { bx, cy + 38.0f,  bx + btnW, cy + 68.0f }, false);
-    addTarget(ACT_DICT_UP,     { bx, cy + 76.0f,  bx + btnW, cy + 106.0f }, false);
-    addTarget(ACT_DICT_DOWN,   { bx, cy + 114.0f, bx + btnW, cy + 144.0f }, false);
+    addTarget(ACT_DICT_UP,     { bx, cy,          bx + btnW, cy + 30.0f }, false);
+    addTarget(ACT_DICT_DOWN,   { bx, cy + 38.0f,  bx + btnW, cy + 68.0f }, false);
+    addTarget(ACT_DICT_REMOVE, { bx, cy + 76.0f,  bx + btnW, cy + 106.0f }, false);
 
     rDictCard_ = { m.cardLeft, cTop, m.cardLeft + m.cardW, cy + listH + kCardPadY };
     return rDictCard_.bottom + 18.0f;
@@ -199,10 +198,9 @@ void SettingsWindow::renderDictionariesTab(const ui::UiPainter& p, const LayoutM
     bool hasSel = (selectedDictIdx_ >= 0 && selectedDictIdx_ < static_cast<int>(dictList_.size()));
     for (const auto& t : targets_) {
         if (t.sticky) continue;
-        if (t.kind == ACT_DICT_ADD) p.drawSecondaryBtn(t.rect, L"Add...", isTargetHovered(ACT_DICT_ADD, 1));
-        else if (t.kind == ACT_DICT_REMOVE) p.drawSecondaryBtn(t.rect, L"Remove", isTargetHovered(ACT_DICT_REMOVE), hasSel, true);
-        else if (t.kind == ACT_DICT_UP) p.drawSecondaryBtn(t.rect, L"Move Up", isTargetHovered(ACT_DICT_UP), hasSel && selectedDictIdx_ > 0);
+        if (t.kind == ACT_DICT_UP) p.drawSecondaryBtn(t.rect, L"Move Up", isTargetHovered(ACT_DICT_UP), hasSel && selectedDictIdx_ > 0);
         else if (t.kind == ACT_DICT_DOWN) p.drawSecondaryBtn(t.rect, L"Move Down", isTargetHovered(ACT_DICT_DOWN), hasSel && selectedDictIdx_ + 1 < static_cast<int>(dictList_.size()));
+        else if (t.kind == ACT_DICT_REMOVE) p.drawSecondaryBtn(t.rect, L"Remove", isTargetHovered(ACT_DICT_REMOVE), hasSel, true);
     }
 }
 

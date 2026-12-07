@@ -5,6 +5,7 @@
 #include "common/utf8.h"
 
 #include <commctrl.h>
+#include <uxtheme.h>
 #include <windowsx.h>
 #include <algorithm>
 #include <cmath>
@@ -18,10 +19,13 @@ namespace {
 
 constexpr wchar_t kMainWndClass[] = L"HoverDict_MainWindow";
 constexpr int IDC_MAIN_SEARCH_EDIT = 5001;
-constexpr float kHeaderH = 108.0f;
+constexpr UINT_PTR kTipIdSettings = 1;
+constexpr UINT_PTR kTipIdHoverPill = 2;
+constexpr float kTitleBarH = 40.0f;
+constexpr float kHeaderH = 102.0f;
 constexpr float kPadX = 24.0f;
 
-constexpr float kFontTitle = 16.0f;
+constexpr float kFontTitle = 14.0f;
 constexpr float kFontHeadword = 26.0f;
 constexpr float kFontPhonetic = 13.5f;
 constexpr float kFontBadge = 11.0f;
@@ -180,9 +184,46 @@ void MainWindow::updateThemeAndTitlebar() {
 
     if (hwnd_) {
         ui::applyWindowTheme(hwnd_, dark_);
+        if (tooltip_) {
+            SetWindowTheme(tooltip_, dark_ ? L"DarkMode_Explorer" : L"Explorer", nullptr);
+        }
         if (searchEdit_) InvalidateRect(searchEdit_, nullptr, TRUE);
         InvalidateRect(hwnd_, nullptr, FALSE);
     }
+}
+
+void MainWindow::updateTooltips() {
+    if (!hwnd_ || !tooltip_) return;
+
+    auto setToolRect = [&](UINT_PTR id, const RectF& rDip, const wchar_t* text) {
+        TOOLINFOW probe{};
+        probe.cbSize = sizeof(probe);
+        probe.hwnd = hwnd_;
+        probe.uId = id;
+        probe.lpszText = nullptr;
+        BOOL exists = static_cast<BOOL>(SendMessageW(tooltip_, TTM_GETTOOLINFOW, 0, reinterpret_cast<LPARAM>(&probe)));
+
+        TOOLINFOW ti{};
+        ti.cbSize = sizeof(ti);
+        ti.hwnd = hwnd_;
+        ti.uId = id;
+        ti.uFlags = TTF_SUBCLASS;
+        ti.rect.left   = static_cast<LONG>(std::round(rDip.left * dpiScale_));
+        ti.rect.top    = static_cast<LONG>(std::round(rDip.top * dpiScale_));
+        ti.rect.right  = static_cast<LONG>(std::round(rDip.right * dpiScale_));
+        ti.rect.bottom = static_cast<LONG>(std::round(rDip.bottom * dpiScale_));
+        ti.lpszText = const_cast<wchar_t*>(text);
+        if (!exists) {
+            SendMessageW(tooltip_, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
+        } else {
+            SendMessageW(tooltip_, TTM_NEWTOOLRECTW, 0, reinterpret_cast<LPARAM>(&ti));
+            SendMessageW(tooltip_, TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&ti));
+        }
+    };
+
+    setToolRect(kTipIdSettings, settingsBtnRect_, L"Settings");
+    setToolRect(kTipIdHoverPill, hoverPillRect_,
+                cfg_.enabled ? L"Hover lookup active (click to pause)" : L"Hover lookup paused (click to resume)");
 }
 
 std::wstring MainWindow::formatHoverPillText() const {
@@ -201,12 +242,17 @@ void MainWindow::updateSearchEditFontAndLayout() {
     clientW_ = static_cast<float>(rc.right - rc.left) / dpiScale_;
     clientH_ = static_cast<float>(rc.bottom - rc.top) / dpiScale_;
 
-    // Header row 1 (y = 14..42): brand title + dynamic-width hover status pill + settings pill
-    const float topY = 14.0f;
-    const float pillH = 28.0f;
-    settingsBtnRect_ = { clientW_ - kPadX - 86.0f, topY, clientW_ - kPadX, topY + pillH };
+    chrome_.updateLayout(clientW_);
 
-    float hoverPillW = 190.0f;
+    // Integrated custom title bar (y = 0..40): brand on left, hover status + Settings icon + caption buttons on right
+    const float capLeft = clientW_ - chrome_.captionButtonsTotalWidth();
+    const float sepX = capLeft - 5.0f;
+    const float gearW = 32.0f;
+    const float gearH = 28.0f;
+    const float gearTop = (kTitleBarH - gearH) * 0.5f;
+    settingsBtnRect_ = { sepX - 6.0f - gearW, gearTop, sepX - 6.0f, gearTop + gearH };
+
+    float hoverPillW = 186.0f;
     if (dwrite_ && fmtBadge_) {
         std::wstring lbl = formatHoverPillText();
         ComPtr<IDWriteTextLayout> hl;
@@ -214,17 +260,21 @@ void MainWindow::updateSearchEditFontAndLayout() {
         if (hl) {
             DWRITE_TEXT_METRICS hm{};
             hl->GetMetrics(&hm);
-            hoverPillW = std::ceil(hm.width) + 34.0f; // 12px left pad + 8px dot + 6px gap + 12px right pad
+            hoverPillW = std::ceil(hm.width) + 32.0f; // 11px left pad + 7px dot + 6px gap + 10px right pad
         }
     }
-    hoverPillRect_ = { settingsBtnRect_.left - hoverPillW - 10.0f, topY, settingsBtnRect_.left - 10.0f, topY + pillH };
+    const float pillH = 26.0f;
+    const float pillTop = (kTitleBarH - pillH) * 0.5f;
+    hoverPillRect_ = { settingsBtnRect_.left - 8.0f - hoverPillW, pillTop, settingsBtnRect_.left - 8.0f, pillTop + pillH };
 
-    // Header row 2 (y = 52..94): rounded search bar + Translate/Lookup button
-    const float searchY = 52.0f;
+    // Search row directly below title bar (y = 46..88)
+    const float searchY = kTitleBarH + 6.0f;
     const float searchH = 42.0f;
     translateBtnRect_ = { clientW_ - kPadX - 102.0f, searchY, clientW_ - kPadX, searchY + searchH };
     searchBoxRect_ = { kPadX, searchY, translateBtnRect_.left - 10.0f, searchY + searchH };
     clearBtnRect_ = { searchBoxRect_.right - 34.0f, searchY + 9.0f, searchBoxRect_.right - 10.0f, searchY + 33.0f };
+
+    updateTooltips();
 
     if (searchEdit_) {
         if (!editFont_ || std::fabs(editFontDpi_ - dpiScale_) > 0.01f) {
@@ -285,9 +335,13 @@ bool MainWindow::create(HINSTANCE hInst, const AppConfig& cfg, size_t totalDictE
     GetMonitorInfoW(hMon, &mi);
 
     UINT sysDpi = GetDpiForSystem();
-    float sc = std::max(1.0f, static_cast<float>(sysDpi ? sysDpi : 96) / 96.0f);
-    int w = static_cast<int>(std::round(768 * sc));
-    int h = static_cast<int>(std::round(568 * sc));
+    if (sysDpi < 96) sysDpi = 96;
+    float sc = static_cast<float>(sysDpi) / 96.0f;
+    int desiredClientW = static_cast<int>(std::round(760 * sc));
+    int desiredClientH = static_cast<int>(std::round(544 * sc));
+    SIZE outer = ui::CustomWindowChrome::outerSizeForClient(desiredClientW, desiredClientH, sysDpi);
+    int w = outer.cx;
+    int h = outer.cy;
     int monW = mi.rcWork.right - mi.rcWork.left;
     int monH = mi.rcWork.bottom - mi.rcWork.top;
     int x = mi.rcWork.left + std::max(0, (monW - w) / 2);
@@ -307,6 +361,7 @@ bool MainWindow::create(HINSTANCE hInst, const AppConfig& cfg, size_t totalDictE
         SendMessageW(hwnd_, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(appIcon_));
         SendMessageW(hwnd_, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(appIcon_));
     }
+    chrome_.attach(hwnd_);
     updateThemeAndTitlebar();
     updateSearchEditFontAndLayout();
     return true;
@@ -325,17 +380,19 @@ void MainWindow::destroy() {
 
 void MainWindow::showAndFocus() {
     if (!hwnd_) return;
-    RECT wr{};
-    GetWindowRect(hwnd_, &wr);
-    HMONITOR hMon = MonitorFromRect(&wr, MONITOR_DEFAULTTONEAREST);
-    MONITORINFO mi{};
-    mi.cbSize = sizeof(mi);
-    if (GetMonitorInfoW(hMon, &mi)) {
-        int w = std::min<int>(wr.right - wr.left, mi.rcWork.right - mi.rcWork.left - 24);
-        int h = std::min<int>(wr.bottom - wr.top, mi.rcWork.bottom - mi.rcWork.top - 24);
-        int x = std::max<int>(mi.rcWork.left + 12, std::min<int>(mi.rcWork.right - w - 12, wr.left));
-        int y = std::max<int>(mi.rcWork.top + 12, std::min<int>(mi.rcWork.bottom - h - 12, wr.top));
-        SetWindowPos(hwnd_, nullptr, x, y, w, h, SWP_NOZORDER);
+    if (!IsZoomed(hwnd_)) {
+        RECT wr{};
+        GetWindowRect(hwnd_, &wr);
+        HMONITOR hMon = MonitorFromRect(&wr, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (GetMonitorInfoW(hMon, &mi)) {
+            int w = std::min<int>(wr.right - wr.left, mi.rcWork.right - mi.rcWork.left - 24);
+            int h = std::min<int>(wr.bottom - wr.top, mi.rcWork.bottom - mi.rcWork.top - 24);
+            int x = std::max<int>(mi.rcWork.left + 12, std::min<int>(mi.rcWork.right - w - 12, wr.left));
+            int y = std::max<int>(mi.rcWork.top + 12, std::min<int>(mi.rcWork.bottom - h - 12, wr.top));
+            SetWindowPos(hwnd_, nullptr, x, y, w, h, SWP_NOZORDER);
+        }
     }
 
     if (IsIconic(hwnd_)) ShowWindow(hwnd_, SW_RESTORE);
@@ -556,45 +613,54 @@ void MainWindow::renderToDC(HDC targetDc) {
         fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
     };
 
-    // ---- TOP HEADER BAR ----
+    // ---- INTEGRATED CUSTOM TITLE BAR (y = 0..40) ----
     {
-        RectF badgeR{ kPadX, 16.0f, kPadX + 24.0f, 40.0f };
-        rt_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(badgeR.left, badgeR.top, badgeR.right, badgeR.bottom), 6.0f, 6.0f), brAccent.Get());
+        const bool winActive = chrome_.isActive();
+        RectF badgeR{ kPadX, 10.0f, kPadX + 20.0f, 30.0f };
+        ComPtr<ID2D1SolidColorBrush> brBadgeBg;
+        rt_->CreateSolidColorBrush(winActive ? pal.accent : ui::withAlpha(pal.accent, 0.58f), &brBadgeBg);
+        rt_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(badgeR.left, badgeR.top, badgeR.right, badgeR.bottom), 5.5f, 5.5f), brBadgeBg.Get());
         drawCenteredText(L"H", fmtBadge_.Get(), badgeR, brOnAccent.Get());
 
         fmtTitle_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        drawText(L"HoverDict", fmtTitle_.Get(), D2D1::RectF(kPadX + 34.0f, 14.0f, kPadX + 200.0f, 42.0f), brPrimary.Get());
+        drawText(L"HoverDict", fmtTitle_.Get(), D2D1::RectF(kPadX + 28.0f, 0.0f, kPadX + 190.0f, kTitleBarH),
+                 winActive ? brPrimary.Get() : brMuted.Get());
         fmtTitle_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
     }
 
-    // Dynamic-width hover status pill button
+    // Dynamic-width hover status pill button (in title bar)
     {
+        float rad = hoverPillRect_.height() * 0.5f;
         D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(
-            D2D1::RectF(hoverPillRect_.left, hoverPillRect_.top, hoverPillRect_.right, hoverPillRect_.bottom), 14.0f, 14.0f);
+            D2D1::RectF(hoverPillRect_.left, hoverPillRect_.top, hoverPillRect_.right, hoverPillRect_.bottom), rad, rad);
         rt_->FillRoundedRectangle(rr, hoveredCtrl_ == 3 ? brCtrlHov.Get() : brCtrl.Get());
         rt_->DrawRoundedRectangle(rr, brBorder.Get(), 1.0f);
 
         ComPtr<ID2D1SolidColorBrush> dotBr;
         rt_->CreateSolidColorBrush(cfg_.enabled ? pal.success : pal.warning, &dotBr);
         float midY = (hoverPillRect_.top + hoverPillRect_.bottom) * 0.5f;
-        rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(hoverPillRect_.left + 13.0f, midY), 3.8f, 3.8f), dotBr.Get());
+        rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(hoverPillRect_.left + 12.0f, midY), 3.5f, 3.5f), dotBr.Get());
 
         std::wstring lbl = formatHoverPillText();
         fmtBadge_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         drawText(lbl, fmtBadge_.Get(),
-                 D2D1::RectF(hoverPillRect_.left + 23.0f, hoverPillRect_.top, hoverPillRect_.right - 10.0f, hoverPillRect_.bottom),
-                 brSec.Get());
+                 D2D1::RectF(hoverPillRect_.left + 21.0f, hoverPillRect_.top, hoverPillRect_.right - 9.0f, hoverPillRect_.bottom),
+                 chrome_.isActive() ? brSec.Get() : brMuted.Get());
         fmtBadge_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
     }
 
-    // Settings pill button
+    // Settings gear icon button directly beside Minimize / Maximize / Close
+    ui::drawGearGlyph(d2dFactory_.Get(), rt_.Get(), settingsBtnRect_,
+                      hoveredCtrl_ == 4, chrome_.isActive(), pal);
+
+    // Subtle vertical divider separating app actions from standard window caption controls
     {
-        D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(
-            D2D1::RectF(settingsBtnRect_.left, settingsBtnRect_.top, settingsBtnRect_.right, settingsBtnRect_.bottom), 14.0f, 14.0f);
-        rt_->FillRoundedRectangle(rr, hoveredCtrl_ == 4 ? brCtrlHov.Get() : brCtrl.Get());
-        rt_->DrawRoundedRectangle(rr, brBorder.Get(), 1.0f);
-        drawCenteredText(L"Settings", fmtBadge_.Get(), settingsBtnRect_, brPrimary.Get());
+        float sepX = clientW_ - chrome_.captionButtonsTotalWidth() - 5.0f;
+        rt_->DrawLine(D2D1::Point2F(sepX, 12.0f), D2D1::Point2F(sepX, kTitleBarH - 12.0f), brDiv.Get(), 1.0f);
     }
+
+    // Standard Windows 11 Minimize / Maximize-or-Restore / Close caption buttons
+    chrome_.renderCaptionButtons(hwnd_, rt_.Get(), pal, dark_, dpiScale_);
 
     // Rounded Search Bar Container
     {
@@ -1173,6 +1239,21 @@ LRESULT CALLBACK MainWindow::wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 }
 
 LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
+    {
+        LRESULT chromeRes = 0;
+        if (msg == WM_NCMOUSEMOVE && (hoveredCtrl_ != 0 || hoveredChipIdx_ >= 0)) {
+            hoveredCtrl_ = 0;
+            hoveredChipIdx_ = -1;
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+        auto isTitleInteractive = [this](float xDip, float yDip) -> bool {
+            return hoverPillRect_.contains(xDip, yDip) || settingsBtnRect_.contains(xDip, yDip);
+        };
+        if (chrome_.handleMessage(hwnd_, msg, wParam, lParam, dpiScale_, isTitleInteractive, chromeRes)) {
+            return chromeRes;
+        }
+    }
+
     switch (msg) {
         case WM_CREATE:
             searchEdit_ = CreateWindowExW(
@@ -1185,6 +1266,14 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 SendMessageW(searchEdit_, EM_SETCUEBANNER, TRUE,
                              reinterpret_cast<LPARAM>(L"Type a word or sentence to look up / translate..."));
                 SetWindowSubclass(searchEdit_, editSubProc, 1, reinterpret_cast<DWORD_PTR>(this));
+            }
+            tooltip_ = CreateWindowExW(
+                WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
+                WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
+                CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
+                hwnd_, nullptr, hInst_, nullptr);
+            if (tooltip_) {
+                SendMessageW(tooltip_, TTM_SETDELAYTIME, TTDT_INITIAL, 350);
             }
             return 0;
 
@@ -1241,6 +1330,14 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         }
 
         case WM_MOUSEMOVE: {
+            bool chromeDirty = chrome_.clearCaptionHover(false);
+            if (!trackingMouseLeave_) {
+                TRACKMOUSEEVENT tme{};
+                tme.cbSize = sizeof(tme);
+                tme.dwFlags = TME_LEAVE;
+                tme.hwndTrack = hwnd_;
+                if (TrackMouseEvent(&tme)) trackingMouseLeave_ = true;
+            }
             float x = static_cast<float>(GET_X_LPARAM(lParam)) / dpiScale_;
             float y = static_cast<float>(GET_Y_LPARAM(lParam)) / dpiScale_;
             float ys = y + scrollY_;
@@ -1271,7 +1368,7 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 }
             }
 
-            if (nextCtrl != hoveredCtrl_ || nextChip != hoveredChipIdx_ || nextHist != hoveredChipIsHist_) {
+            if (chromeDirty || nextCtrl != hoveredCtrl_ || nextChip != hoveredChipIdx_ || nextHist != hoveredChipIsHist_) {
                 hoveredCtrl_ = nextCtrl;
                 hoveredChipIdx_ = nextChip;
                 hoveredChipIsHist_ = nextHist;
@@ -1279,6 +1376,15 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             return 0;
         }
+
+        case WM_MOUSELEAVE:
+            trackingMouseLeave_ = false;
+            if (hoveredCtrl_ != 0 || hoveredChipIdx_ >= 0) {
+                hoveredCtrl_ = 0;
+                hoveredChipIdx_ = -1;
+                InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+            return 0;
 
         case WM_SETCURSOR:
             if (LOWORD(lParam) == HTCLIENT) {
@@ -1289,6 +1395,9 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             break;
 
         case WM_LBUTTONUP: {
+            if (chrome_.clearCaptionHover(true)) {
+                InvalidateRect(hwnd_, nullptr, FALSE);
+            }
             float x = static_cast<float>(GET_X_LPARAM(lParam)) / dpiScale_;
             float y = static_cast<float>(GET_Y_LPARAM(lParam)) / dpiScale_;
             float ys = y + scrollY_;
@@ -1370,6 +1479,7 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 RemoveWindowSubclass(searchEdit_, editSubProc, 1);
                 searchEdit_ = nullptr;
             }
+            tooltip_ = nullptr;
             return 0;
 
         default:

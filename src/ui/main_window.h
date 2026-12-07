@@ -3,6 +3,7 @@
 #include "common/types.h"
 #include "ui/design_system.h"
 #include "ui/speaker_controller.h"
+#include "ui/window_chrome.h"
 
 #include <windows.h>
 #include <d2d1.h>
@@ -75,6 +76,7 @@ private:
     void releaseRenderTarget();
     void updateThemeAndTitlebar();
     void updateSearchEditFontAndLayout();
+    void updateTooltips();
     std::wstring formatHoverPillText() const;
 
     void onSearchTextChanged();
@@ -85,11 +87,14 @@ private:
 
     HWND hwnd_ = nullptr;
     HWND searchEdit_ = nullptr;
+    HWND tooltip_ = nullptr;
     HFONT editFont_ = nullptr;
     float editFontDpi_ = 0.0f;
     int editHeightPx_ = 22;
     HBRUSH editBgBrush_ = nullptr;
     HINSTANCE hInst_ = nullptr;
+    ui::CustomWindowChrome chrome_{ 40.0f };
+    bool trackingMouseLeave_ = false;
 
     AppConfig cfg_;
     size_t totalDictEntries_ = 0;

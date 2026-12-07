@@ -383,9 +383,9 @@ void SettingsWindow::renderLibraryTab(const ui::UiPainter& p, const LayoutMetric
                                    isTargetHovered(ACT_CATALOG_CANCEL_DL, cl.catalogIdx, spec.id), true, true);
             } else if (cl.isInstalled) {
                 p.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x + 4.5f, fy + 14.0f), 3.5f, 3.5f), p.br.success.Get());
-                std::wstring instLbl = L"Installed (" + utf8ToWide(formatBytesHuman(cl.installedBytes)) + L")";
+                std::wstring instLbl = L"On disk \x00B7 " + utf8ToWide(formatBytesHuman(cl.installedBytes));
                 p.drawVCentered(instLbl, p.fmt.smallNoWrap.Get(),
-                                { x + 13.0f, fy, rEdge - 100.0f, fy + 28.0f }, p.br.success.Get());
+                                { x + 13.0f, fy, rEdge - 104.0f, fy + 28.0f }, p.br.muted.Get());
 
                 std::wstring statusBadge = cl.isInUseVision
                     ? (savedTidCat.empty() ? L"In Use (Active)" : L"In Use (Vision)")

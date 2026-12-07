@@ -4,6 +4,7 @@
 #include "ai/model_manager.h"
 #include "common/types.h"
 #include "ui/d2d_widgets.h"
+#include "ui/window_chrome.h"
 #include "ui/settings/advanced_settings_dialog.h"
 #include "ui/settings/model_dialogs.h"
 
@@ -188,6 +189,8 @@ private:
     float editFontDpi_ = 0.0f;
     int editHeightPx_ = 20;
     HBRUSH editBgBrush_ = nullptr;
+    ui::CustomWindowChrome chrome_{ 38.0f };
+    bool trackingMouseLeave_ = false;
 
     ModelManager* modelMgr_ = nullptr;
     std::unique_ptr<ModelManager> ownedModelMgr_;

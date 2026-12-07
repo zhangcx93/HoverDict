@@ -132,6 +132,8 @@ void SettingsWindow::show(HINSTANCE hInst,
     scrollY_ = 0.0f;
     hoveredTargetIdx_ = -1;
     dropHoverIdx_ = -1;
+    trackingMouseLeave_ = false;
+    chrome_.clearCaptionHover(true);
     builtinStatusText_.clear();  builtinStatusKind_ = 0;
     externalStatusText_.clear(); externalStatusKind_ = 0;
     cloudStatusText_.clear();    cloudStatusKind_ = 0;
@@ -185,17 +187,17 @@ void SettingsWindow::show(HINSTANCE hInst,
     GetMonitorInfoW(hMon, &mi);
 
     UINT sysDpi = GetDpiForSystem();
-    float scale = std::max(1.0f, static_cast<float>(sysDpi ? sysDpi : 96) / 96.0f);
+    if (sysDpi < 96) sysDpi = 96;
+    float scale = static_cast<float>(sysDpi) / 96.0f;
     int monW = mi.rcWork.right - mi.rcWork.left;
     int monH = mi.rcWork.bottom - mi.rcWork.top;
     int clientW = std::min(static_cast<int>(std::round(940.0f * scale)), std::max(680, monW - 80));
-    int clientH = std::min(static_cast<int>(std::round(672.0f * scale)), std::max(520, monH - 72));
+    int clientH = std::min(static_cast<int>(std::round(704.0f * scale)), std::max(540, monH - 72));
 
     DWORD style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
-    RECT wr{ 0, 0, clientW, clientH };
-    AdjustWindowRectExForDpi(&wr, style, FALSE, 0, sysDpi ? sysDpi : 96);
-    int w = wr.right - wr.left;
-    int h = wr.bottom - wr.top;
+    SIZE outer = ui::CustomWindowChrome::outerSizeForClient(clientW, clientH, sysDpi);
+    int w = outer.cx;
+    int h = outer.cy;
     int sx = mi.rcWork.left + std::max<int>(0, (monW - w) / 2);
     int sy = mi.rcWork.top + std::max<int>(0, (monH - h) / 2);
 
@@ -209,6 +211,7 @@ void SettingsWindow::show(HINSTANCE hInst,
             SendMessageW(hwnd_, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(appIcon_));
             SendMessageW(hwnd_, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(appIcon_));
         }
+        chrome_.attach(hwnd_);
         updateThemeVisuals();
         computeLayout();
         positionNativeEdits();
@@ -486,6 +489,21 @@ LRESULT CALLBACK SettingsWindow::wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
 }
 
 LRESULT SettingsWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
+    {
+        LRESULT chromeRes = 0;
+        if (msg == WM_NCMOUSEMOVE && (hoveredTargetIdx_ >= 0 || dropHoverIdx_ >= 0)) {
+            hoveredTargetIdx_ = -1;
+            dropHoverIdx_ = -1;
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+        auto isTitleInteractive = [this](float xDip, float yDip) -> bool {
+            return activeDropdown_ != DropdownKind::None && dropRect_.contains(xDip, yDip);
+        };
+        if (chrome_.handleMessage(hwnd_, msg, wParam, lParam, dpiScale_, isTitleInteractive, chromeRes)) {
+            return chromeRes;
+        }
+    }
+
     switch (msg) {
         case WM_CREATE:
             createEditControls();
@@ -506,7 +524,7 @@ LRESULT SettingsWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             if (mmi) {
                 float sc = std::max(1.0f, dpiScale_);
                 mmi->ptMinTrackSize.x = static_cast<LONG>(std::round(680.0f * sc));
-                mmi->ptMinTrackSize.y = static_cast<LONG>(std::round(520.0f * sc));
+                mmi->ptMinTrackSize.y = static_cast<LONG>(std::round(540.0f * sc));
             }
             return 0;
         }
@@ -560,6 +578,14 @@ LRESULT SettingsWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             break;
 
         case WM_MOUSEMOVE: {
+            bool chromeDirty = chrome_.clearCaptionHover(false);
+            if (!trackingMouseLeave_) {
+                TRACKMOUSEEVENT tme{};
+                tme.cbSize = sizeof(tme);
+                tme.dwFlags = TME_LEAVE;
+                tme.hwndTrack = hwnd_;
+                if (TrackMouseEvent(&tme)) trackingMouseLeave_ = true;
+            }
             float x = static_cast<float>(GET_X_LPARAM(lParam)) / dpiScale_;
             float y = static_cast<float>(GET_Y_LPARAM(lParam)) / dpiScale_;
             float ys = y + scrollY_;
@@ -583,13 +609,22 @@ LRESULT SettingsWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 }
             }
 
-            if (nextTarget != hoveredTargetIdx_ || nextDrop != dropHoverIdx_) {
+            if (chromeDirty || nextTarget != hoveredTargetIdx_ || nextDrop != dropHoverIdx_) {
                 hoveredTargetIdx_ = nextTarget;
                 dropHoverIdx_ = nextDrop;
                 InvalidateRect(hwnd_, nullptr, FALSE);
             }
             return 0;
         }
+
+        case WM_MOUSELEAVE:
+            trackingMouseLeave_ = false;
+            if (hoveredTargetIdx_ >= 0 || dropHoverIdx_ >= 0) {
+                hoveredTargetIdx_ = -1;
+                dropHoverIdx_ = -1;
+                InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+            return 0;
 
         case WM_SETCURSOR:
             if (LOWORD(lParam) == HTCLIENT) {
@@ -599,6 +634,9 @@ LRESULT SettingsWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             break;
 
         case WM_LBUTTONUP: {
+            if (chrome_.clearCaptionHover(true)) {
+                InvalidateRect(hwnd_, nullptr, FALSE);
+            }
             float x = static_cast<float>(GET_X_LPARAM(lParam)) / dpiScale_;
             float y = static_cast<float>(GET_Y_LPARAM(lParam)) / dpiScale_;
             float ys = y + scrollY_;

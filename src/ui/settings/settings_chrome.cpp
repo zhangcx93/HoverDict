@@ -154,6 +154,7 @@ void SettingsWindow::computeLayout() {
     clientW_ = static_cast<float>(rc.right - rc.left) / dpiScale_;
     clientH_ = static_cast<float>(rc.bottom - rc.top) / dpiScale_;
     sidebarW_ = (clientW_ >= 820.0f) ? 204.0f : 172.0f;
+    chrome_.updateLayout(clientW_);
 
     LayoutMetrics m;
     m.contentX = sidebarW_;
@@ -176,17 +177,17 @@ void SettingsWindow::computeLayout() {
     for (int i = 0; i < 4; ++i) rProviderTiles_[i] = {};
     rMarketDownloadBtn_ = rMarketVisionToggle_ = rMarketMtToggle_ = {};
 
-    // 1) Sidebar nav targets (sticky)
-    float ny = 76.0f;
+    // 1) Sidebar nav targets (sticky, cleanly below integrated title bar brand)
+    float ny = kTitleBarH + 14.0f;
     for (int i = 0; i < 4; ++i) {
         addTarget(ACT_NAV_TAB, { 12.0f, ny, sidebarW_ - 12.0f, ny + 38.0f }, true, i);
         ny += 42.0f;
     }
     addTarget(ACT_NAV_TAB, { 12.0f, clientH_ - 66.0f, sidebarW_ - 12.0f, clientH_ - 14.0f }, true, 1);
 
-    // 2) Header contextual buttons (sticky)
+    // 2) Header contextual buttons (sticky, positioned cleanly below caption buttons)
     {
-        float btnY = 14.0f, btnH = 31.0f, rightEdge = clientW_ - kBodyPadX;
+        float btnY = kTitleBarH + 10.0f, btnH = 31.0f, rightEdge = clientW_ - kBodyPadX;
         if (activeTab_ == Tab::AiSetup) {
             addTarget(ACT_OPEN_ADVANCED, { rightEdge - 146.0f, btnY, rightEdge, btnY + btnH }, true, 1);
         } else if (activeTab_ == Tab::Library) {
@@ -318,6 +319,7 @@ void SettingsWindow::renderToDC(HDC targetDc) {
 
     renderSidebar(p);
     renderHeader(p, m);
+    chrome_.renderCaptionButtons(hwnd_, surface_.rt(), pal, dark_, dpiScale_);
 
     p.rt->PushAxisAlignedClip(D2D1::RectF(m.contentX + 1.0f, kHeaderH + 1.0f, clientW_, m.footerTop),
                               D2D1_ANTIALIAS_MODE_ALIASED);
@@ -354,17 +356,33 @@ void SettingsWindow::renderSidebar(const ui::UiPainter& p) const {
     p.rt->FillRectangle(D2D1::RectF(0, 0, sidebarW_, H), p.br.sidebar.Get());
     p.rt->DrawLine(D2D1::Point2F(sidebarW_, 0), D2D1::Point2F(sidebarW_, H), p.br.div.Get(), 1.0f);
 
-    RectF badgeR{ 16.0f, 16.0f, 44.0f, 44.0f };
-    p.rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(badgeR.left, badgeR.top, badgeR.right, badgeR.bottom), 8.0f, 8.0f),
-                               p.br.accent.Get());
-    p.drawCentered(L"H", p.fmt.cardTitle.Get(), badgeR, p.br.onAccent.Get());
+    // Single integrated title-bar brand in top of sidebar (replaces redundant OS title bar)
+    {
+        const bool winActive = chrome_.isActive();
+        RectF badgeR{ 14.0f, (kTitleBarH - 20.0f) * 0.5f, 34.0f, (kTitleBarH + 20.0f) * 0.5f };
+        ComPtr<ID2D1SolidColorBrush> brBadgeBg;
+        p.rt->CreateSolidColorBrush(winActive ? p.pal.accent : ui::withAlpha(p.pal.accent, 0.58f), &brBadgeBg);
+        p.rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(badgeR.left, badgeR.top, badgeR.right, badgeR.bottom), 5.5f, 5.5f),
+                                   brBadgeBg.Get());
+        p.drawCentered(L"H", p.fmt.badge.Get(), badgeR, p.br.onAccent.Get());
 
-    p.drawText(L"HoverDict", p.fmt.cardTitle.Get(), D2D1::RectF(54.0f, 14.0f, sidebarW_ - 10.0f, 34.0f), p.br.primary.Get());
-    p.drawText(L"Settings", p.fmt.smallNoWrap.Get(), D2D1::RectF(54.0f, 32.0f, sidebarW_ - 10.0f, 48.0f), p.br.muted.Get());
+        float titleW = p.measureTextW(L"HoverDict", p.fmt.cardTitle.Get(), 110.0f);
+        float tx = 42.0f;
+        p.drawVCentered(L"HoverDict", p.fmt.cardTitle.Get(),
+                        { tx, 0.0f, std::min(sidebarW_ - 10.0f, tx + titleW + 2.0f), kTitleBarH },
+                        winActive ? p.br.primary.Get() : p.br.muted.Get());
+        float subX = tx + titleW + 6.0f;
+        if (subX + 28.0f < sidebarW_ - 8.0f) {
+            p.drawVCentered(L"Settings", p.fmt.subtitle.Get(),
+                            { subX, 1.0f, sidebarW_ - 10.0f, kTitleBarH + 1.0f },
+                            p.br.muted.Get());
+        }
+    }
 
     static const wchar_t* kNavLabels[4] = { L"AI Setup", L"Model Library", L"General", L"Dictionaries" };
+    const float navStartY = kTitleBarH + 14.0f;
     for (int i = 0; i < 4; ++i) {
-        RectF nr{ 12.0f, 76.0f + i * 42.0f, sidebarW_ - 12.0f, 76.0f + i * 42.0f + 38.0f };
+        RectF nr{ 12.0f, navStartY + i * 42.0f, sidebarW_ - 12.0f, navStartY + i * 42.0f + 38.0f };
         bool sel = (static_cast<int>(activeTab_) == i);
         bool hov = isTargetHovered(ACT_NAV_TAB, i);
 
@@ -381,14 +399,8 @@ void SettingsWindow::renderSidebar(const ui::UiPainter& p) const {
         ID2D1Brush* fg = sel ? p.br.accentTxt.Get() : p.br.sec.Get();
         drawSidebarIcon(p.rt, i, nr.left + 18.0f, (nr.top + nr.bottom) * 0.5f, fg);
         p.drawVCentered(kNavLabels[i], sel ? p.fmt.badge.Get() : p.fmt.body.Get(),
-                        { nr.left + 36.0f, nr.top, nr.right - (i == 1 ? 52.0f : 8.0f), nr.bottom },
+                        { nr.left + 36.0f, nr.top, nr.right - 8.0f, nr.bottom },
                         sel ? p.br.primary.Get() : p.br.sec.Get());
-
-        if (i == 1 && totalStorageBytes_ > 0) {
-            p.drawVCentered(utf8ToWide(formatBytesHuman(totalStorageBytes_)), p.fmt.smallNoWrap.Get(),
-                            { nr.right - 56.0f, nr.top, nr.right - 8.0f, nr.bottom },
-                            p.br.muted.Get(), DWRITE_TEXT_ALIGNMENT_TRAILING);
-        }
     }
 
     RectF stCard{ 12.0f, H - 66.0f, sidebarW_ - 12.0f, H - 14.0f };
@@ -418,12 +430,14 @@ void SettingsWindow::renderHeader(const ui::UiPainter& p, const LayoutMetrics& m
         tabSub = L"Instant <1ms local lookup (.hdict, StarDict .ifo, MDict .mdx)";
     }
 
-    float rightLimit = clientW_ - kBodyPadX - (activeTab_ == Tab::Library ? 238.0f : 158.0f);
-    p.drawText(tabTitle, p.fmt.title.Get(), D2D1::RectF(m.cardLeft, 10.0f, rightLimit, 33.0f), p.br.primary.Get());
-    p.drawText(tabSub, p.fmt.subtitle.Get(), D2D1::RectF(m.cardLeft, 33.0f, rightLimit, 52.0f), p.br.muted.Get());
+    float rightReserve = (activeTab_ == Tab::Library) ? 238.0f
+                       : (activeTab_ == Tab::General ? 0.0f : 158.0f);
+    float rightLimit = clientW_ - kBodyPadX - rightReserve;
+    p.drawText(tabTitle, p.fmt.title.Get(), D2D1::RectF(m.cardLeft, kTitleBarH + 2.0f, rightLimit, kTitleBarH + 25.0f), p.br.primary.Get());
+    p.drawText(tabSub, p.fmt.subtitle.Get(), D2D1::RectF(m.cardLeft, kTitleBarH + 25.0f, rightLimit, kTitleBarH + 44.0f), p.br.muted.Get());
 
     for (const auto& t : targets_) {
-        if (!t.sticky || t.rect.top >= kHeaderH) continue;
+        if (!t.sticky || t.rect.top < kTitleBarH || t.rect.top >= kHeaderH) continue;
         bool hov = isTargetHovered(t.kind, t.index);
         if (t.kind == ACT_OPEN_ADVANCED && t.rect.left > sidebarW_) p.drawSecondaryBtn(t.rect, L"Advanced Settings...", hov);
         else if (t.kind == ACT_OPEN_ADD_MANUAL) p.drawPrimaryBtn(t.rect, L"+ Add Local...", hov);

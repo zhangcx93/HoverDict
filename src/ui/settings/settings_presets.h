@@ -13,7 +13,8 @@ namespace settings_ui {
 
 constexpr UINT WM_APP_SETTINGS_ASYNC = WM_APP + 52;
 
-constexpr float kHeaderH = 60.0f;
+constexpr float kTitleBarH = 38.0f;
+constexpr float kHeaderH = 92.0f;
 constexpr float kFooterH = 56.0f;
 constexpr float kBodyPadX = 22.0f;
 constexpr float kCardPadX = 18.0f;

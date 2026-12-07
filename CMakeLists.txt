@@ -45,6 +45,7 @@ add_executable(HoverDict WIN32
     src/audio/tts_engine.cpp
     src/ui/design_system.cpp
     src/ui/d2d_widgets.cpp
+    src/ui/window_chrome.cpp
     src/ui/popup_window.cpp
     src/ui/main_window.cpp
     src/ui/tray_icon.cpp
