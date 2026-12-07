@@ -128,6 +128,12 @@ bool loadConfig(const std::wstring& path, AppConfig& cfg) {
         // Existing legacy config.json without onboarding_completed -> don't interrupt existing users
         cfg.onboardingCompleted = true;
     }
+    if (root.has("launch_at_startup")) {
+        cfg.launchAtStartup = root.get("launch_at_startup").asBool(cfg.launchAtStartup);
+    }
+    if (root.has("start_minimized")) {
+        cfg.startMinimized = root.get("start_minimized").asBool(cfg.startMinimized);
+    }
 
     if (root.has("source_languages") && root.get("source_languages").isArray()) {
         std::vector<std::string> srcs;
@@ -285,6 +291,8 @@ bool saveConfig(const std::wstring& path, const AppConfig& cfg) {
     root["ui_language"] = cfg.uiLanguage;
     root["target_language"] = cfg.targetLanguage;
     root["onboarding_completed"] = cfg.onboardingCompleted;
+    root["launch_at_startup"] = cfg.launchAtStartup;
+    root["start_minimized"] = cfg.startMinimized;
 
     JsonValue srcLangs = JsonValue::array();
     for (const auto& sl : cfg.sourceLanguages) {

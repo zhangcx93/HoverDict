@@ -16,6 +16,8 @@
   "source_languages": ["en", "zh", "tr"],
   "target_language": "Simplified Chinese",
   "onboarding_completed": false,
+  "launch_at_startup": false,
+  "start_minimized": false,
   "dictionaries": [
     "dicts/ecdict.hdict"
   ],

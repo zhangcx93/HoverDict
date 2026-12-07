@@ -21,6 +21,7 @@ target_compile_definitions(miniz_core PUBLIC
 add_library(hoverdict_core STATIC
     src/common/config.cpp
     src/common/i18n.cpp
+    src/common/startup.cpp
     src/dict/lemmatizer.cpp
     src/dict/hdict_reader.cpp
     src/dict/stardict_reader.cpp
@@ -36,7 +37,7 @@ add_library(hoverdict_core STATIC
     src/ui/popup_layout.cpp
 )
 target_include_directories(hoverdict_core PUBLIC src)
-target_link_libraries(hoverdict_core PUBLIC miniz_core winhttp shlwapi user32 setupapi iphlpapi)
+target_link_libraries(hoverdict_core PUBLIC miniz_core advapi32 winhttp shlwapi user32 setupapi iphlpapi)
 target_compile_definitions(hoverdict_core PUBLIC UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
 
 # Main executable

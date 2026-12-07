@@ -125,6 +125,8 @@ void SettingsWindow::populateFromConfig(const AppConfig& cfg) {
     }
     ui::setEditTextUtf8(edHoldMs_, std::to_string(cfg.holdMs));
     prefetchOn_ = cfg.shouldPrefetchOnPress();
+    launchAtStartup_ = cfg.launchAtStartup;
+    startMinimized_ = cfg.startMinimized;
     themeIdx_ = (cfg.theme == "dark") ? 1 : (cfg.theme == "light" ? 2 : 0);
     autoRead_ = cfg.autoReadOnHover;
     autoDismiss_ = cfg.autoDismissOnLeave;
@@ -253,6 +255,8 @@ AppConfig SettingsWindow::buildFinalConfig() {
         cfg.targetLanguage = langs[targetLangIdx_].value;
     }
     cfg.ttsAccent = (ttsAccentIdx_ == 1) ? "uk" : "us";
+    cfg.launchAtStartup = launchAtStartup_;
+    cfg.startMinimized = startMinimized_;
     cfg.autoReadOnHover = autoRead_;
     cfg.autoDismissOnLeave = autoDismiss_;
     cfg.dictionaries = dictList_;
@@ -475,6 +479,8 @@ bool SettingsWindow::hasPendingChanges() const {
     if (curHold != savedHold) return true;
 
     if (prefetchOn_ != savedCfg_.shouldPrefetchOnPress()) return true;
+    if (launchAtStartup_ != savedCfg_.launchAtStartup) return true;
+    if (startMinimized_ != savedCfg_.startMinimized) return true;
 
     int savedThemeIdx = (savedCfg_.theme == "dark") ? 1 : (savedCfg_.theme == "light" ? 2 : 0);
     if (themeIdx_ != savedThemeIdx) return true;

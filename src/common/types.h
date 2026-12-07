@@ -421,6 +421,10 @@ struct AppConfig {
     // Whether the first-run setup & download tutorial has been completed
     bool onboardingCompleted = false;
 
+    // Startup behavior
+    bool launchAtStartup = false;
+    bool startMinimized = false;
+
     // AI / Context extraction & translation
     AiConfig ai;
 };

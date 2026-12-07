@@ -120,6 +120,18 @@ void SettingsWindow::toggleAutoReadForQa() {
     handleClickTarget(ct);
 }
 
+void SettingsWindow::toggleLaunchAtStartupForQa() {
+    ClickTarget ct;
+    ct.kind = ACT_TOGGLE_LAUNCH_STARTUP;
+    handleClickTarget(ct);
+}
+
+void SettingsWindow::toggleStartMinimizedForQa() {
+    ClickTarget ct;
+    ct.kind = ACT_TOGGLE_START_MINIMIZED;
+    handleClickTarget(ct);
+}
+
 void SettingsWindow::updateThemeVisuals() {
     std::string pref = (themeIdx_ == 1) ? "dark" : (themeIdx_ == 2 ? "light" : "auto");
     dark_ = ui::resolveDarkTheme(pref);

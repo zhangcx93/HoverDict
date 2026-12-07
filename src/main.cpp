@@ -3,6 +3,7 @@
 #include "common/config.h"
 #include "common/i18n.h"
 #include "common/log.h"
+#include "common/startup.h"
 #include "common/types.h"
 #include "common/utf8.h"
 
@@ -215,11 +216,19 @@ ResourceSnapshot captureProcessResources() {
     return s;
 }
 
+struct LaunchOptions {
+    bool isQaMode = false;
+    bool forceOnboarding = false;
+    bool cliMinimized = false;
+    bool cliShow = false;
+};
+
 class HoverDictApp {
 public:
-    bool init(HINSTANCE hInst, bool showMainOnLaunch, bool forceOnboarding = false) {
+    bool init(HINSTANCE hInst, const LaunchOptions& opts) {
         auto tInit0 = std::chrono::steady_clock::now();
         hInst_ = hInst;
+        isQaMode_ = opts.isQaMode;
         configPath_ = getDefaultConfigPath();
         wmTaskbarCreated_ = RegisterWindowMessageW(L"TaskbarCreated");
 
@@ -319,10 +328,25 @@ public:
         // Non-blocking background dictionary load immediately (sub-millisecond open, zero GPU!)
         enqueueBgDictLoad(cfg_.dictionaries);
 
+        // Sync Windows Run startup registration with config.json off the UI thread (skipped in QA mode)
+        if (!isQaMode_) {
+            bool launchAtStartup = cfg_.launchAtStartup;
+            enqueueBgTask([launchAtStartup](const std::atomic<bool>&) {
+                std::string err;
+                if (!syncStartupRegistration(launchAtStartup, false, &err)) {
+                    logWarn("Failed to sync Windows startup registration: " + err);
+                }
+            });
+        }
+
+        const bool startMinimized = resolveStartMinimized(
+            cfg_.startMinimized, opts.cliMinimized, opts.cliShow, opts.forceOnboarding);
+        const bool showMainOnLaunch = !isQaMode_ && !startMinimized;
+
+        updatePendingAiStatusLabel();
         if (showMainOnLaunch) {
             // Show Onboarding wizard on fresh install (or --onboarding), otherwise show MainWindow!
-            updatePendingAiStatusLabel();
-            if (!cfg_.onboardingCompleted || forceOnboarding) {
+            if (!cfg_.onboardingCompleted || opts.forceOnboarding) {
                 openOnboarding();
             } else {
                 mainWnd_.showAndFocus();
@@ -335,7 +359,8 @@ public:
         initElapsedMs_ = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - tInit0).count();
         logInfo("HoverDict ready in " + std::to_string(static_cast<int>(initElapsedMs_)) +
-                "ms. Hold " + formatShortcut(cfg_.shortcutVks) +
+                "ms" + ((!isQaMode_ && startMinimized) ? " (minimized to tray)" : "") +
+                ". Hold " + formatShortcut(cfg_.shortcutVks) +
                 " for " + std::to_string(cfg_.holdMs) + "ms over any word.");
         return true;
     }
@@ -1219,9 +1244,26 @@ public:
             bool savedGen = settings_.clickSaveForQa() && applyCount == 2 &&
                             lastAppliedCfg.autoReadOnHover == !origAutoRead &&
                             settings_.isOpen() && !settings_.hasPendingChanges();
+
+            // Startup & Boot-to-Minimize toggles -> dirty gating + Save & Apply persistence
+            bool origLaunch = lastAppliedCfg.launchAtStartup;
+            bool origMin = lastAppliedCfg.startMinimized;
+            settings_.selectTab(2);
+            settings_.toggleLaunchAtStartupForQa();
+            settings_.toggleStartMinimizedForQa();
+            pumpMessages(80);
+            bool dirtyAfterStartup = settings_.hasPendingChanges();
+            bool savedStartup = settings_.clickSaveForQa() && applyCount == 3 &&
+                                lastAppliedCfg.launchAtStartup == !origLaunch &&
+                                lastAppliedCfg.startMinimized == !origMin &&
+                                settings_.isOpen() && !settings_.hasPendingChanges();
+            pumpMessages(80);
+            saveHwndToPng(settings_.hwnd(), outDir + L"\\qa_36b_settings_gen_en_light.png");
+
             check("Save & Apply keeps Settings open and disables when unchanged",
                   cleanInitially && noOpSave && dirtyAfterProv && cleanAfterRevert &&
-                  savedProv && secondSaveNoOp && dirtyAfterGen && savedGen,
+                  savedProv && secondSaveNoOp && dirtyAfterGen && savedGen &&
+                  dirtyAfterStartup && savedStartup,
                   "clean0=" + std::to_string(cleanInitially) +
                   " noOp=" + std::to_string(noOpSave) +
                   " dirtyP=" + std::to_string(dirtyAfterProv) +
@@ -1229,7 +1271,9 @@ public:
                   " saveP=" + std::to_string(savedProv) +
                   " noOp2=" + std::to_string(secondSaveNoOp) +
                   " dirtyG=" + std::to_string(dirtyAfterGen) +
-                  " saveG=" + std::to_string(savedGen));
+                  " saveG=" + std::to_string(savedGen) +
+                  " dirtyS=" + std::to_string(dirtyAfterStartup) +
+                  " saveS=" + std::to_string(savedStartup));
 
             settings_.close();
             pumpMessages(50);
@@ -2073,6 +2117,7 @@ private:
     void applyNewConfig(const AppConfig& newCfg) {
         bool dictsChanged = (newCfg.dictionaries != cfg_.dictionaries);
         bool aiChanged = (newCfg.ai != cfg_.ai);
+        bool startupChanged = (newCfg.launchAtStartup != cfg_.launchAtStartup);
         cfg_ = newCfg;
 
         // Instant non-blocking updates on UI thread
@@ -2081,11 +2126,18 @@ private:
         tray_.updateTooltip(cfg_);
         mainWnd_.updateConfig(cfg_, totalLoadedEntries());
 
-        // Offload config JSON disk save & optional dictionary reload to background worker!
+        // Offload config JSON disk save, startup registry sync & optional dictionary reload to background worker!
         AppConfig cfgToSave = cfg_;
         std::wstring cfgPath = configPath_;
-        enqueueBgTask([cfgPath, cfgToSave](const std::atomic<bool>&) {
+        bool shouldSyncStartup = startupChanged && !isQaMode_;
+        enqueueBgTask([cfgPath, cfgToSave, shouldSyncStartup](const std::atomic<bool>&) {
             saveConfig(cfgPath, cfgToSave);
+            if (shouldSyncStartup) {
+                std::string err;
+                if (!syncStartupRegistration(cfgToSave.launchAtStartup, true, &err)) {
+                    logWarn("Failed to update Windows startup registration: " + err);
+                }
+            }
         });
         if (dictsChanged) {
             enqueueBgDictLoad(cfg_.dictionaries);
@@ -2272,6 +2324,7 @@ private:
     std::wstring configPath_;
     AppConfig cfg_;
     double initElapsedMs_ = 0.0;
+    bool isQaMode_ = false;
     bool shutdownDone_ = false;
 
     ScreenCapture capture_;
@@ -2346,17 +2399,21 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
     std::wstring cmdLine = lpCmdLine ? lpCmdLine : L"";
-    bool isQaMode = (cmdLine.find(L"--qa-test") != std::wstring::npos);
-    bool forceOnboarding = (cmdLine.find(L"--onboarding") != std::wstring::npos);
-    bool startMinimized = (cmdLine.find(L"--minimized") != std::wstring::npos ||
-                           cmdLine.find(L"--tray") != std::wstring::npos);
+    hoverdict::LaunchOptions launchOpts;
+    launchOpts.isQaMode = (cmdLine.find(L"--qa-test") != std::wstring::npos);
+    launchOpts.forceOnboarding = (cmdLine.find(L"--onboarding") != std::wstring::npos);
+    launchOpts.cliMinimized = (cmdLine.find(L"--minimized") != std::wstring::npos ||
+                               cmdLine.find(L"--tray") != std::wstring::npos);
+    launchOpts.cliShow = (cmdLine.find(L"--show") != std::wstring::npos);
 
     HANDLE mutex = nullptr;
-    if (!isQaMode) {
+    if (!launchOpts.isQaMode) {
         mutex = CreateMutexW(nullptr, TRUE, L"Local\\HoverDict_SingleInstance_v1");
         if (mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
-            if (HWND existing = FindWindowW(hoverdict::kControllerClass, nullptr)) {
-                PostMessageW(existing, hoverdict::WM_APP_SHOW_MAIN, 0, 0);
+            if (!launchOpts.cliMinimized) {
+                if (HWND existing = FindWindowW(hoverdict::kControllerClass, nullptr)) {
+                    PostMessageW(existing, hoverdict::WM_APP_SHOW_MAIN, 0, 0);
+                }
             }
             CloseHandle(mutex);
             return 0;
@@ -2370,8 +2427,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
     int exitCode = 0;
     {
         hoverdict::HoverDictApp app;
-        if (app.init(hInst, !isQaMode && !startMinimized, forceOnboarding)) {
-            if (isQaMode) {
+        if (app.init(hInst, launchOpts)) {
+            if (launchOpts.isQaMode) {
                 std::wstring outDir = hoverdict::utf8ToWide(hoverdict::getExeDirUtf8()) + L"\\qa_out";
                 size_t p = cmdLine.find(L"--qa-test");
                 std::wstring rest = cmdLine.substr(p + 9);

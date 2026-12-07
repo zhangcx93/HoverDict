@@ -1,6 +1,7 @@
 #include "common/config.h"
 #include "common/i18n.h"
 #include "common/json_lite.h"
+#include "common/startup.h"
 #include "common/types.h"
 #include "common/utf8.h"
 #include "ai/ai_client.h"
@@ -1855,7 +1856,10 @@ void testI18nAndDefaults() {
         StrId::Ok, StrId::Cancel, StrId::Close, StrId::SaveAndApply, StrId::SetFooterSaved, StrId::Settings,
         StrId::TraySetupGuide, StrId::PopupFallbackTitle, StrId::PopupFallbackLoading,
         StrId::PopupFallbackFailed, StrId::PopupAiHeader, StrId::SetLblUiLanguage,
-        StrId::SetLblSourceLanguages, StrId::SetLblTargetLanguage, StrId::OnbWindowTitle,
+        StrId::SetLblSourceLanguages, StrId::SetLblTargetLanguage, StrId::SetSecStartup,
+        StrId::SetToggleLaunchStartupTitle, StrId::SetToggleLaunchStartupSub,
+        StrId::SetToggleStartMinimizedTitle, StrId::SetToggleStartMinimizedSub,
+        StrId::OnbWindowTitle,
         StrId::OnbStep1Title, StrId::OnbStep2Title, StrId::OnbStep3Title, StrId::OnbStep4Title,
         StrId::OnbBtnStart
     };
@@ -1941,6 +1945,110 @@ void testMultilingualConfigRoundTrip() {
 
     DeleteFileW(cfgPath.c_str());
     DeleteFileW(legacyPath.c_str());
+}
+
+void testStartupConfigAndRegistry() {
+    // 1) Defaults & config.json round-trip
+    AppConfig defCfg;
+    EXPECT_TRUE(!defCfg.launchAtStartup);
+    EXPECT_TRUE(!defCfg.startMinimized);
+
+    wchar_t tmpDir[MAX_PATH]{};
+    GetTempPathW(MAX_PATH, tmpDir);
+    std::wstring cfgPath = std::wstring(tmpDir) + L"hoverdict_test_startup_cfg.json";
+
+    AppConfig out;
+    out.launchAtStartup = true;
+    out.startMinimized = true;
+    EXPECT_TRUE(saveConfig(cfgPath, out));
+
+    AppConfig in;
+    EXPECT_TRUE(loadConfig(cfgPath, in));
+    EXPECT_TRUE(in.launchAtStartup);
+    EXPECT_TRUE(in.startMinimized);
+
+    out.launchAtStartup = false;
+    out.startMinimized = false;
+    EXPECT_TRUE(saveConfig(cfgPath, out));
+    EXPECT_TRUE(loadConfig(cfgPath, in));
+    EXPECT_TRUE(!in.launchAtStartup);
+    EXPECT_TRUE(!in.startMinimized);
+
+    // Legacy config without startup keys defaults both to false
+    {
+        std::ofstream ofs(cfgPath, std::ios::binary | std::ios::trunc);
+        ofs << R"({"enabled":true,"hold_ms":200})";
+    }
+    AppConfig legacy;
+    legacy.launchAtStartup = false;
+    legacy.startMinimized = false;
+    EXPECT_TRUE(loadConfig(cfgPath, legacy));
+    EXPECT_TRUE(!legacy.launchAtStartup);
+    EXPECT_TRUE(!legacy.startMinimized);
+    DeleteFileW(cfgPath.c_str());
+
+    // 2) Startup command quoting & minimized-boot precedence
+    EXPECT_EQ(buildStartupCommand(L"C:\\Program Files\\HoverDict\\HoverDict.exe"),
+              std::wstring(L"\"C:\\Program Files\\HoverDict\\HoverDict.exe\""));
+    EXPECT_EQ(buildStartupCommand(L"  \"C:\\Tools\\HoverDict.exe\"  "),
+              std::wstring(L"\"C:\\Tools\\HoverDict.exe\""));
+    EXPECT_EQ(buildStartupCommand(L"   "), std::wstring(L""));
+    EXPECT_TRUE(!getCurrentExePathW().empty());
+
+    EXPECT_TRUE(!resolveStartMinimized(false, false, false, false));
+    EXPECT_TRUE(resolveStartMinimized(true, false, false, false));
+    EXPECT_TRUE(resolveStartMinimized(false, true, false, false));
+    EXPECT_TRUE(!resolveStartMinimized(true, false, true, false));
+    EXPECT_TRUE(!resolveStartMinimized(true, false, false, true));
+    EXPECT_TRUE(!resolveStartMinimized(false, true, false, true));
+
+    // 3) Isolated HKCU registry sync round-trip (never touches real Windows Run key!)
+    const wchar_t* testRunKey = L"Software\\HoverDict_UnitTest_Startup\\Run";
+    const wchar_t* testAppKey = L"Software\\HoverDict_UnitTest_Startup\\Approved";
+    const wchar_t* testVal = L"HoverDictTest";
+    RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\HoverDict_UnitTest_Startup");
+
+    std::string err;
+    std::wstring readCmd;
+    EXPECT_TRUE(!readStartupCommandFromReg(testRunKey, testVal, readCmd));
+    EXPECT_TRUE(syncStartupRegistrationInReg(testRunKey, testAppKey, testVal, L"", false, false, &err));
+
+    EXPECT_TRUE(syncStartupRegistrationInReg(
+        testRunKey, testAppKey, testVal, L"C:\\Dir One\\HoverDict.exe", true, false, &err));
+    EXPECT_TRUE(readStartupCommandFromReg(testRunKey, testVal, readCmd));
+    EXPECT_EQ(readCmd, std::wstring(L"\"C:\\Dir One\\HoverDict.exe\""));
+
+    // Updating path (e.g. portable folder moved) overwrites old command cleanly
+    EXPECT_TRUE(syncStartupRegistrationInReg(
+        testRunKey, testAppKey, testVal, L"D:\\Moved\\HoverDict.exe", true, false, &err));
+    EXPECT_TRUE(readStartupCommandFromReg(testRunKey, testVal, readCmd));
+    EXPECT_EQ(readCmd, std::wstring(L"\"D:\\Moved\\HoverDict.exe\""));
+
+    // Simulated Task Manager disabled StartupApproved entry: preserved on passive boot sync, cleared on explicit enable
+    {
+        HKEY hApp = nullptr;
+        EXPECT_EQ(RegCreateKeyExW(HKEY_CURRENT_USER, testAppKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &hApp, nullptr),
+                  static_cast<LONG>(ERROR_SUCCESS));
+        const BYTE disabledBlob[12] = { 0x03, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+        EXPECT_EQ(RegSetValueExW(hApp, testVal, 0, REG_BINARY, disabledBlob, sizeof(disabledBlob)),
+                  static_cast<LONG>(ERROR_SUCCESS));
+        RegCloseKey(hApp);
+    }
+    EXPECT_TRUE(syncStartupRegistrationInReg(
+        testRunKey, testAppKey, testVal, L"D:\\Moved\\HoverDict.exe", true, false, &err));
+    EXPECT_EQ(RegGetValueW(HKEY_CURRENT_USER, testAppKey, testVal, RRF_RT_ANY, nullptr, nullptr, nullptr),
+              static_cast<LONG>(ERROR_SUCCESS));
+
+    EXPECT_TRUE(syncStartupRegistrationInReg(
+        testRunKey, testAppKey, testVal, L"D:\\Moved\\HoverDict.exe", true, true, &err));
+    EXPECT_EQ(RegGetValueW(HKEY_CURRENT_USER, testAppKey, testVal, RRF_RT_ANY, nullptr, nullptr, nullptr),
+              static_cast<LONG>(ERROR_FILE_NOT_FOUND));
+
+    // Disabling deletes Run entry cleanly
+    EXPECT_TRUE(syncStartupRegistrationInReg(testRunKey, testAppKey, testVal, L"", false, true, &err));
+    EXPECT_TRUE(!readStartupCommandFromReg(testRunKey, testVal, readCmd));
+
+    RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\HoverDict_UnitTest_Startup");
 }
 
 void testDictDownloaderBuilders() {
@@ -2417,6 +2525,7 @@ int main() {
     testNonBlockingRuntimeHelpers();
     testI18nAndDefaults();
     testMultilingualConfigRoundTrip();
+    testStartupConfigAndRegistry();
     testDictDownloaderBuilders();
     testMultilingualCodeMathAndFallbackOcr();
     testMultilingualAiParsingAndHighlighting();

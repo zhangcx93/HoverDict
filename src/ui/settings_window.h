@@ -59,6 +59,8 @@ public:
     bool hasPendingChanges() const;
     bool clickSaveForQa();
     void toggleAutoReadForQa();
+    void toggleLaunchAtStartupForQa();
+    void toggleStartMinimizedForQa();
 
 private:
     enum class Tab {
@@ -278,6 +280,8 @@ private:
     int targetLangIdx_ = 0;
     int ttsAccentIdx_ = 0;
     bool prefetchOn_ = true;
+    bool launchAtStartup_ = false;
+    bool startMinimized_ = false;
     bool autoRead_ = false;
     bool autoDismiss_ = true;
     std::vector<std::string> dictList_;
@@ -380,6 +384,8 @@ private:
     RectF rGenSec1_{};
     ui::LabeledField fShortcut_{};
     ui::LabeledField fHoldMs_{};
+    RectF rGeneralCardStartup_{};
+    RectF rGenSecStartup_{};
     RectF rGeneralCard2_{};
     RectF rGenSec2_{};
     RectF rThemeRow_{};

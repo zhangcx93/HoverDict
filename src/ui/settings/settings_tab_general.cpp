@@ -32,7 +32,16 @@ float SettingsWindow::layoutGeneralTab(const LayoutMetrics& m, float y) {
         rGeneralCard1_ = card.finish();
     }
 
-    // Card 2: Appearance & Languages
+    // Card 2: Startup
+    {
+        ui::CardBuilder card(page, kCardPadX, kCardPadY, ui::kSpaceLG);
+        rGenSecStartup_ = card.addSectionHeader();
+        addTarget(ACT_TOGGLE_LAUNCH_STARTUP, card.body().take(40.0f), false);
+        addTarget(ACT_TOGGLE_START_MINIMIZED, card.body().take(40.0f), false);
+        rGeneralCardStartup_ = card.finish();
+    }
+
+    // Card 3: Appearance & Languages
     {
         ui::CardBuilder card(page, kCardPadX, kCardPadY, ui::kSpaceLG);
         rGenSec2_ = card.addSectionHeader();
@@ -144,7 +153,22 @@ void SettingsWindow::renderGeneralTab(const ui::UiPainter& p, const LayoutMetric
         }
     }
 
-    // Card 2: Appearance & Languages (every rect directly from layoutGeneralTab — zero drift!)
+    // Card 2: Startup
+    p.drawCard(rGeneralCardStartup_);
+    p.drawSectionLabel(rGenSecStartup_, trW(uiLang_, StrId::SetSecStartup));
+    for (const auto& t : targets_) {
+        if (t.kind == ACT_TOGGLE_LAUNCH_STARTUP) {
+            std::wstring lt = trW(uiLang_, StrId::SetToggleLaunchStartupTitle);
+            std::wstring ls = trW(uiLang_, StrId::SetToggleLaunchStartupSub);
+            p.drawToggle(t.rect, launchAtStartup_, isTargetHovered(ACT_TOGGLE_LAUNCH_STARTUP), lt.c_str(), ls.c_str());
+        } else if (t.kind == ACT_TOGGLE_START_MINIMIZED) {
+            std::wstring mt = trW(uiLang_, StrId::SetToggleStartMinimizedTitle);
+            std::wstring ms = trW(uiLang_, StrId::SetToggleStartMinimizedSub);
+            p.drawToggle(t.rect, startMinimized_, isTargetHovered(ACT_TOGGLE_START_MINIMIZED), mt.c_str(), ms.c_str());
+        }
+    }
+
+    // Card 3: Appearance & Languages (every rect directly from layoutGeneralTab — zero drift!)
     p.drawCard(rGeneralCard2_);
     p.drawSectionLabel(rGenSec2_, trW(uiLang_, StrId::SetSecAppearanceLang));
 
@@ -390,6 +414,16 @@ bool SettingsWindow::handleGeneralOrDictAction(const ClickTarget& ct) {
             return true;
         case ACT_TOGGLE_PREFETCH:
             prefetchOn_ = !prefetchOn_;
+            footerNotice_.clear();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return true;
+        case ACT_TOGGLE_LAUNCH_STARTUP:
+            launchAtStartup_ = !launchAtStartup_;
+            footerNotice_.clear();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return true;
+        case ACT_TOGGLE_START_MINIMIZED:
+            startMinimized_ = !startMinimized_;
             footerNotice_.clear();
             InvalidateRect(hwnd_, nullptr, FALSE);
             return true;
