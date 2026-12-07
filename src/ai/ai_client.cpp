@@ -144,17 +144,16 @@ size_t utf8CharCount(const std::string& s) {
     return n;
 }
 
-// Finds `needle` inside `haystack` using Unicode case-folding, returning the exact byte span in `haystack`.
-bool findWordSpanUnicode(const std::string& haystack,
-                         const std::string& needle,
-                         bool wholeWord,
-                         size_t& outStart,
-                         size_t& outLen) {
-    if (haystack.empty() || needle.empty()) return false;
+// Finds all occurrences of `needle` inside `haystack` using Unicode case-folding.
+std::vector<TextSpan> findAllWordSpansUnicode(const std::string& haystack,
+                                              const std::string& needle,
+                                              bool wholeWord) {
+    std::vector<TextSpan> spans;
+    if (haystack.empty() || needle.empty()) return spans;
 
     const bool trMode = hasTurkishSpecificChars(haystack) || hasTurkishSpecificChars(needle);
     std::string lowNeedle = toLowerUtf8(needle, trMode);
-    if (lowNeedle.empty()) return false;
+    if (lowNeedle.empty()) return spans;
 
     // Build lowered haystack while mapping each lowered byte offset back to original haystack byte offset
     std::string lowHay;
@@ -196,13 +195,46 @@ bool findWordSpanUnicode(const std::string& haystack,
             ok = leftOk && rightOk;
         }
         if (ok && origE > origS) {
-            outStart = origS;
-            outLen = origE - origS;
-            return true;
+            spans.push_back({ origS, origE - origS });
         }
         searchPos += std::max<size_t>(1, lowNeedle.size());
     }
-    return false;
+    return spans;
+}
+
+TextSpan pickBestSpanByRelPos(const std::vector<TextSpan>& spans,
+                              size_t textSize,
+                              double preferredRelPos) {
+    if (spans.size() == 1 || preferredRelPos < 0.0 || textSize == 0) {
+        return spans.front();
+    }
+    double bestDist = 1e9;
+    size_t bestIdx = 0;
+    for (size_t i = 0; i < spans.size(); ++i) {
+        double mid = (static_cast<double>(spans[i].start) + spans[i].length * 0.5) /
+                     static_cast<double>(textSize);
+        double d = std::fabs(mid - preferredRelPos);
+        if (d < bestDist) {
+            bestDist = d;
+            bestIdx = i;
+        }
+    }
+    return spans[bestIdx];
+}
+
+// Finds `needle` inside `haystack` using Unicode case-folding, returning the exact byte span in `haystack`.
+bool findWordSpanUnicode(const std::string& haystack,
+                         const std::string& needle,
+                         bool wholeWord,
+                         size_t& outStart,
+                         size_t& outLen,
+                         double preferredRelPos = -1.0) {
+    auto spans = findAllWordSpansUnicode(haystack, needle, wholeWord);
+    if (spans.empty()) return false;
+    TextSpan best = pickBestSpanByRelPos(spans, haystack.size(), preferredRelPos);
+    outStart = best.start;
+    outLen = best.length;
+    return true;
 }
 
 bool containsWholeWordUnicode(const std::string& sentence, const std::string& word) {
@@ -215,6 +247,498 @@ bool isSingleCjkChar(const std::string& s) {
     if (s.empty()) return false;
     uint32_t cp = decodeUtf8Codepoint(s, pos);
     return pos == s.size() && isCjkIdeographCp(cp);
+}
+
+bool isFlexibleSeparatorCp(uint32_t cp) {
+    return cp <= 0x20 || cp == 0x00A0 || cp == 0x3000 ||
+           cp == '-' || cp == 0x2010 || cp == 0x2011 || cp == 0x2012 ||
+           cp == 0x2013 || cp == 0x2014 || cp == 0x00B7 || cp == 0x30FB;
+}
+
+// Strips trailing CJK adjective/adverb modifier particle (的/地/得) when >= 3 CJK chars
+// so dictionary glosses like "转瞬即逝的" / "选择性的" align naturally with "转瞬即逝" / "选择性".
+std::string stripTrailingCjkModifier(const std::string& s) {
+    if (s.size() < 9) return s; // Need at least 3 UTF-8 CJK chars (9 bytes)
+    static const char* kSuffixes[] = { "\xE7\x9A\x84", "\xE5\x9C\xB0", "\xE5\xBE\x97" }; // 的 地 得
+    for (const char* suf : kSuffixes) {
+        if (s.compare(s.size() - 3, 3, suf) == 0) {
+            std::string stem = s.substr(0, s.size() - 3);
+            // Count CJK/word chars in stem
+            size_t pos = 0, cjk = 0;
+            while (pos < stem.size()) {
+                uint32_t cp = decodeUtf8Codepoint(stem, pos);
+                if (isCjkIdeographCp(cp) || isKanaCp(cp) || isUnicodeLetterCp(cp)) ++cjk;
+            }
+            if (cjk >= 2) return stem;
+        }
+    }
+    return s;
+}
+
+std::string buildCompactNormalizedKey(const std::string& s, bool stripCjkMod = true) {
+    std::string trimmed = trimAscii(s);
+    if (trimmed.empty()) return {};
+    size_t hs = 0, he = trimmed.size();
+    trimHighlightSpanBounds(trimmed, hs, he);
+    trimmed = trimmed.substr(hs, he - hs);
+    if (trimmed.empty()) return {};
+
+    const bool trMode = hasTurkishSpecificChars(trimmed);
+    const bool isCjk = tokenHasCjkOrKana(trimmed);
+    std::string out;
+    out.reserve(trimmed.size());
+    size_t pos = 0;
+    while (pos < trimmed.size()) {
+        uint32_t cp = decodeUtf8Codepoint(trimmed, pos);
+        if (isFlexibleSeparatorCp(cp)) {
+            if (!isCjk && !out.empty() && out.back() != ' ') out.push_back(' ');
+            continue;
+        }
+        encodeUtf8Codepoint(toLowerCodepoint(cp, trMode), out);
+    }
+    while (!out.empty() && out.back() == ' ') out.pop_back();
+    if (stripCjkMod && isCjk) {
+        out = stripTrailingCjkModifier(out);
+    }
+    return out;
+}
+
+// Finds `needle` in `haystack`, tolerating spacing/hyphen variations like "任务结果" <-> "任务 - 结果"
+// and "task-outcome" <-> "task outcome", returning exact original byte span in `haystack`.
+bool findFlexibleSpanInText(const std::string& haystack,
+                            const std::string& needle,
+                            double preferredRelPos,
+                            TextSpan& outSpan) {
+    if (haystack.empty() || needle.empty()) return false;
+    const bool isCjk = tokenHasCjkOrKana(needle);
+
+    // 1) Exact Unicode match first
+    size_t s = 0, l = 0;
+    if (findWordSpanUnicode(haystack, needle, !isCjk, s, l, preferredRelPos)) {
+        outSpan = { s, l };
+        return true;
+    }
+
+    // 2) Flexible whitespace/hyphen-normalized match
+    const bool trMode = hasTurkishSpecificChars(haystack) || hasTurkishSpecificChars(needle);
+    std::string normNeedle;
+    normNeedle.reserve(needle.size());
+    {
+        size_t p = 0;
+        while (p < needle.size()) {
+            uint32_t cp = decodeUtf8Codepoint(needle, p);
+            if (isFlexibleSeparatorCp(cp)) {
+                if (!isCjk && !normNeedle.empty() && normNeedle.back() != ' ') normNeedle.push_back(' ');
+                continue;
+            }
+            encodeUtf8Codepoint(toLowerCodepoint(cp, trMode), normNeedle);
+        }
+        while (!normNeedle.empty() && normNeedle.back() == ' ') normNeedle.pop_back();
+    }
+    if (normNeedle.empty()) return false;
+
+    std::string normHay;
+    normHay.reserve(haystack.size() + 8);
+    std::vector<size_t> origStarts;
+    std::vector<size_t> origEnds;
+    origStarts.reserve(haystack.size() + 8);
+    origEnds.reserve(haystack.size() + 8);
+
+    size_t pos = 0;
+    while (pos < haystack.size()) {
+        size_t b0 = pos;
+        uint32_t cp = decodeUtf8Codepoint(haystack, pos);
+        size_t b1 = pos;
+        if (isFlexibleSeparatorCp(cp)) {
+            if (!isCjk && !normHay.empty() && normHay.back() != ' ') {
+                normHay.push_back(' ');
+                origStarts.push_back(b0);
+                origEnds.push_back(b1);
+            }
+            continue;
+        }
+        std::string enc;
+        encodeUtf8Codepoint(toLowerCodepoint(cp, trMode), enc);
+        for (char c : enc) {
+            normHay.push_back(c);
+            origStarts.push_back(b0);
+            origEnds.push_back(b1);
+        }
+    }
+
+    std::vector<TextSpan> matches;
+    size_t searchPos = 0;
+    while ((searchPos = normHay.find(normNeedle, searchPos)) != std::string::npos) {
+        size_t endIdx = searchPos + normNeedle.size() - 1;
+        size_t origS = origStarts[searchPos];
+        size_t origE = origEnds[endIdx];
+        bool ok = true;
+        if (!isCjk) {
+            bool leftOk = (origS == 0) || !isUnicodeWordCharBefore(haystack, origS);
+            bool rightOk = (origE >= haystack.size()) || !isUnicodeWordCharAt(haystack, origE);
+            ok = leftOk && rightOk;
+        }
+        if (ok && origE > origS) {
+            matches.push_back({ origS, origE - origS });
+        }
+        searchPos += std::max<size_t>(1, normNeedle.size());
+    }
+    if (!matches.empty()) {
+        outSpan = pickBestSpanByRelPos(matches, haystack.size(), preferredRelPos);
+        return true;
+    }
+
+    // 3) For non-CJK single-word inflections (e.g. "facilitate" <-> "facilitating")
+    if (!isCjk && needle.find(' ') == std::string::npos) {
+        HighlightedText hl = highlightWordInSentence(haystack, needle, preferredRelPos);
+        if (!hl.highlights.empty()) {
+            outSpan = hl.highlights[0];
+            return true;
+        }
+    }
+    return false;
+}
+
+struct PrimaryGloss {
+    std::string text;
+    bool isStem = false;
+};
+
+size_t countWordTokens(const std::string& s) {
+    size_t n = 0, i = 0;
+    while (i < s.size()) {
+        while (i < s.size() && static_cast<unsigned char>(s[i]) <= 0x20) ++i;
+        if (i >= s.size()) break;
+        ++n;
+        while (i < s.size() && static_cast<unsigned char>(s[i]) > 0x20) ++i;
+    }
+    return n;
+}
+
+size_t countMeaningfulCps(const std::string& s) {
+    size_t n = 0, pos = 0;
+    while (pos < s.size()) {
+        uint32_t cp = decodeUtf8Codepoint(s, pos);
+        if (!isFlexibleSeparatorCp(cp)) ++n;
+    }
+    return n;
+}
+
+// Extracts concise lexical glosses from the head of `context_meaning` (before parenthetical notes).
+// Example: "任务 - 结果（此处指与特定任务执行相关的神经活动结果）" -> ["任务 - 结果"]
+// Example: "有韧性的；不屈不挠的（此处指面对挫折依然坚强）" -> ["有韧性的", "不屈不挠的", "有韧性", "不屈不挠"]
+std::vector<PrimaryGloss> extractPrimaryGlosses(const std::string& contextMeaning) {
+    std::vector<PrimaryGloss> exacts;
+    std::vector<PrimaryGloss> stems;
+    if (contextMeaning.empty()) return exacts;
+
+    // Truncate before explanatory parenthetical notes '(' / '（' / '—'
+    size_t headEnd = contextMeaning.size();
+    for (size_t i = 0; i < contextMeaning.size(); ++i) {
+        unsigned char c = static_cast<unsigned char>(contextMeaning[i]);
+        if (c == '(') { headEnd = i; break; }
+        if (c == 0xEF && i + 2 < contextMeaning.size() &&
+            static_cast<unsigned char>(contextMeaning[i + 1]) == 0xBC &&
+            static_cast<unsigned char>(contextMeaning[i + 2]) == 0x88) { // （
+            headEnd = i;
+            break;
+        }
+        if (c == 0xE2 && i + 2 < contextMeaning.size() &&
+            static_cast<unsigned char>(contextMeaning[i + 1]) == 0x80 &&
+            static_cast<unsigned char>(contextMeaning[i + 2]) == 0x94) { // —
+            headEnd = i;
+            break;
+        }
+    }
+    std::string head = trimAscii(contextMeaning.substr(0, headEnd));
+    if (head.empty()) return exacts;
+
+    auto stripPosPrefix = [](std::string s) -> std::string {
+        s = trimAscii(s);
+        static const char* kPos[] = {
+            "n.", "v.", "vt.", "vi.", "adj.", "adv.", "prep.", "conj.", "pron.", "a.", "num.", "int."
+        };
+        std::string low = toLowerAscii(s);
+        for (const char* p : kPos) {
+            size_t plen = std::strlen(p);
+            if (low.size() > plen && low.compare(0, plen, p) == 0 &&
+                (s[plen] == ' ' || static_cast<unsigned char>(s[plen]) >= 0x80)) {
+                return trimAscii(s.substr(plen));
+            }
+        }
+        return s;
+    };
+
+    auto isCommonStopWord = [](const std::string& low) -> bool {
+        static const char* kStop[] = {
+            "the", "and", "for", "with", "from", "that", "this", "are", "was", "were",
+            "has", "have", "had", "not", "into", "onto", "over", "under", "can", "will"
+        };
+        for (const char* sw : kStop) {
+            if (low == sw) return true;
+        }
+        return false;
+    };
+
+    std::vector<std::string> seenKeys;
+    auto addGloss = [&](std::string tok, bool isStem) {
+        tok = stripPosPrefix(tok);
+        if (tok.empty()) return;
+        size_t hs = 0, he = tok.size();
+        trimHighlightSpanBounds(tok, hs, he);
+        tok = tok.substr(hs, he - hs);
+        if (tok.empty()) return;
+
+        const bool isCjk = tokenHasCjkOrKana(tok);
+        if (isCjk) {
+            size_t cps = countMeaningfulCps(tok);
+            if (cps < 2 || cps > 12) return;
+        } else {
+            size_t wcnt = countWordTokens(tok);
+            if (wcnt == 0 || wcnt > 4) return;
+            size_t letters = 0, p = 0;
+            while (p < tok.size()) {
+                if (isUnicodeLetterCp(decodeUtf8Codepoint(tok, p))) ++letters;
+            }
+            if (letters < 3) return;
+            if (wcnt == 1 && isCommonStopWord(toLowerAscii(tok))) return;
+        }
+
+        std::string key = buildCompactNormalizedKey(tok, false);
+        if (key.empty()) return;
+        for (const auto& k : seenKeys) {
+            if (k == key) return;
+        }
+        seenKeys.push_back(std::move(key));
+        if (isStem) stems.push_back({ std::move(tok), true });
+        else exacts.push_back({ std::move(tok), false });
+    };
+
+    // Split head by gloss separators: ';', '；', ',', '，', '/', '、', '|'
+    std::string cur;
+    auto flushCur = [&]() {
+        if (cur.empty()) return;
+        std::string piece = trimAscii(cur);
+        cur.clear();
+        if (piece.empty()) return;
+        addGloss(piece, false);
+        if (tokenHasCjkOrKana(piece)) {
+            std::string stripped = stripTrailingCjkModifier(stripPosPrefix(piece));
+            if (stripped != stripPosPrefix(piece)) {
+                addGloss(stripped, true);
+            }
+        }
+    };
+
+    for (size_t i = 0; i < head.size(); ) {
+        unsigned char c = static_cast<unsigned char>(head[i]);
+        if (c == ';' || c == ',' || c == '/' || c == '|') {
+            flushCur();
+            ++i;
+        } else if (c == 0xEF && i + 2 < head.size() &&
+                   static_cast<unsigned char>(head[i + 1]) == 0xBC &&
+                   (static_cast<unsigned char>(head[i + 2]) == 0x9B || // ；
+                    static_cast<unsigned char>(head[i + 2]) == 0x8C)) { // ，
+            flushCur();
+            i += 3;
+        } else if (c == 0xE3 && i + 2 < head.size() &&
+                   static_cast<unsigned char>(head[i + 1]) == 0x80 &&
+                   static_cast<unsigned char>(head[i + 2]) == 0x81) { // 、
+            flushCur();
+            i += 3;
+        } else {
+            cur.push_back(head[i]);
+            ++i;
+        }
+    }
+    flushCur();
+
+    exacts.insert(exacts.end(), stems.begin(), stems.end());
+    return exacts;
+}
+
+bool isHighlightSupportedByGlosses(const std::string& hlText,
+                                   const std::vector<PrimaryGloss>& primaryGlosses,
+                                   const std::string& sourceWord) {
+    std::string hlKey = buildCompactNormalizedKey(hlText, true);
+    if (hlKey.empty()) return false;
+
+    if (!sourceWord.empty()) {
+        std::string swKey = buildCompactNormalizedKey(sourceWord, true);
+        if (!swKey.empty() && (hlKey == swKey || isLemmaOfToken(swKey, hlKey) || isLemmaOfToken(hlKey, swKey))) {
+            return true;
+        }
+    }
+
+    const bool hlIsCjk = tokenHasCjkOrKana(hlKey);
+    const size_t hlCps = countMeaningfulCps(hlKey);
+
+    for (const auto& g : primaryGlosses) {
+        std::string gKey = buildCompactNormalizedKey(g.text, true);
+        if (gKey.empty()) continue;
+        if (hlKey == gKey) return true;
+
+        if (hlIsCjk && tokenHasCjkOrKana(gKey)) {
+            if (hlCps >= 2 && (gKey.find(hlKey) != std::string::npos || hlKey.find(gKey) != std::string::npos)) {
+                return true;
+            }
+            // Count distinct shared CJK ideographs
+            std::vector<uint32_t> hlChars;
+            size_t p = 0;
+            while (p < hlKey.size()) {
+                uint32_t cp = decodeUtf8Codepoint(hlKey, p);
+                if (isCjkIdeographCp(cp)) hlChars.push_back(cp);
+            }
+            size_t shared = 0;
+            std::vector<uint32_t> counted;
+            p = 0;
+            while (p < gKey.size()) {
+                uint32_t cp = decodeUtf8Codepoint(gKey, p);
+                if (!isCjkIdeographCp(cp)) continue;
+                bool inHl = false;
+                for (uint32_t hc : hlChars) if (hc == cp) { inHl = true; break; }
+                bool already = false;
+                for (uint32_t cc : counted) if (cc == cp) { already = true; break; }
+                if (inHl && !already) {
+                    counted.push_back(cp);
+                    ++shared;
+                }
+            }
+            if (shared >= 2) return true;
+        } else if (!hlIsCjk && !tokenHasCjkOrKana(gKey)) {
+            if (hlCps >= 3 && (gKey.find(hlKey) != std::string::npos || hlKey.find(gKey) != std::string::npos)) {
+                return true;
+            }
+            if (isLemmaOfToken(gKey, hlKey) || isLemmaOfToken(hlKey, gKey)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Cross-validates & repairs translated-sentence highlight spans against `highlight_in_translation`,
+// `context_meaning` primary glosses, and `sourceWord` so word-order inversion mistakes (e.g. highlighting
+// adjacent "选择性" instead of "任务 - 结果") and bloated multi-word spans are corrected automatically
+// while preserving valid contextual synonyms (e.g. "遍布" for "ubiquitous").
+void reconcileTranslationHighlight(HighlightedText& trans,
+                                   const std::string& hlField,
+                                   const std::string& contextMeaning,
+                                   const std::string& sourceWord,
+                                   double srcRelPos) {
+    if (trans.text.empty()) return;
+
+    auto primaryGlosses = extractPrimaryGlosses(contextMeaning);
+
+    bool hasGlossSpan = false;
+    TextSpan glossSpan{};
+    for (const auto& g : primaryGlosses) {
+        TextSpan sp{};
+        if (findFlexibleSpanInText(trans.text, g.text, srcRelPos, sp)) {
+            glossSpan = sp;
+            hasGlossSpan = true;
+            break;
+        }
+    }
+
+    bool hasHlFieldSpan = false;
+    TextSpan hlFieldSpan{};
+    std::string cleanHlField;
+    if (!hlField.empty()) {
+        cleanHlField = parseHighlightMarkers(hlField).text;
+        size_t hs = 0, he = cleanHlField.size();
+        trimHighlightSpanBounds(cleanHlField, hs, he);
+        cleanHlField = cleanHlField.substr(hs, he - hs);
+        if (!cleanHlField.empty()) {
+            hasHlFieldSpan = findFlexibleSpanInText(trans.text, cleanHlField, srcRelPos, hlFieldSpan);
+        }
+    }
+
+    bool hasSrcWordSpan = false;
+    TextSpan srcWordSpan{};
+    if (!sourceWord.empty()) {
+        bool srcEligible = tokenHasCjkOrKana(sourceWord)
+            ? (countMeaningfulCps(sourceWord) >= 2)
+            : (countMeaningfulCps(sourceWord) >= 3);
+        if (srcEligible) {
+            hasSrcWordSpan = findFlexibleSpanInText(trans.text, sourceWord, srcRelPos, srcWordSpan);
+        }
+    }
+
+    auto spanText = [&](const TextSpan& sp) -> std::string {
+        if (sp.start >= trans.text.size()) return {};
+        return trans.text.substr(sp.start, std::min(sp.length, trans.text.size() - sp.start));
+    };
+
+    auto isBloatedWrapper = [&](const TextSpan& outer, const TextSpan& inner) -> bool {
+        if (inner.start < outer.start || inner.start + inner.length > outer.start + outer.length) return false;
+        if (inner.start == outer.start && inner.length == outer.length) return false;
+        std::string oTxt = spanText(outer);
+        std::string iTxt = spanText(inner);
+        if (tokenHasCjkOrKana(oTxt)) {
+            return countMeaningfulCps(oTxt) >= countMeaningfulCps(iTxt) + 2;
+        }
+        return countWordTokens(oTxt) >= countWordTokens(iTxt) + 2;
+    };
+
+    // Case 0: Model produced multiple [[...]] spans (e.g. split "[[任务]] - [[结果]]" or accidental neighbor)
+    if (trans.highlights.size() > 1) {
+        if (hasGlossSpan) {
+            trans.highlights = { glossSpan };
+            return;
+        }
+        std::vector<TextSpan> supported;
+        for (const auto& sp : trans.highlights) {
+            if (isHighlightSupportedByGlosses(spanText(sp), primaryGlosses, sourceWord)) {
+                supported.push_back(sp);
+            }
+        }
+        if (!supported.empty()) {
+            trans.highlights = std::move(supported);
+        }
+        return;
+    }
+
+    // Case 1: Model produced a single inline [[...]] span — validate & repair if misaligned or bloated
+    if (trans.highlights.size() == 1) {
+        const TextSpan inlineSpan = trans.highlights[0];
+        const std::string inlineTxt = spanText(inlineSpan);
+        const bool inlineSup = isHighlightSupportedByGlosses(inlineTxt, primaryGlosses, sourceWord);
+        const bool hlFieldSup = hasHlFieldSpan &&
+            isHighlightSupportedByGlosses(spanText(hlFieldSpan), primaryGlosses, sourceWord);
+
+        if (!inlineSup) {
+            if (hlFieldSup) {
+                trans.highlights = { hlFieldSpan };
+            } else if (hasGlossSpan) {
+                trans.highlights = { glossSpan };
+            } else if (hasSrcWordSpan) {
+                trans.highlights = { srcWordSpan };
+            }
+            return;
+        }
+
+        // Tighten bloated span (e.g. "[[具有任务 - 结果的选择性]]" -> "[[任务 - 结果]]")
+        if (hasGlossSpan && isBloatedWrapper(inlineSpan, glossSpan)) {
+            trans.highlights = { glossSpan };
+        } else if (hlFieldSup && isBloatedWrapper(inlineSpan, hlFieldSpan)) {
+            trans.highlights = { hlFieldSpan };
+        }
+        return;
+    }
+
+    // Case 2: Model omitted [[...]] markers altogether
+    if (hasHlFieldSpan) {
+        if (isHighlightSupportedByGlosses(spanText(hlFieldSpan), primaryGlosses, sourceWord) || !hasGlossSpan) {
+            trans.highlights = { hlFieldSpan };
+        } else {
+            trans.highlights = { glossSpan };
+        }
+    } else if (hasGlossSpan) {
+        trans.highlights = { glossSpan };
+    } else if (hasSrcWordSpan) {
+        trans.highlights = { srcWordSpan };
+    }
 }
 
 } // namespace
@@ -279,7 +803,9 @@ HighlightedText parseHighlightMarkers(const std::string& markedText) {
     return res;
 }
 
-HighlightedText highlightWordInSentence(const std::string& sentence, const std::string& word) {
+HighlightedText highlightWordInSentence(const std::string& sentence,
+                                        const std::string& word,
+                                        double preferredRelPos) {
     HighlightedText res;
     res.text = sentence;
     if (sentence.empty() || word.empty()) return res;
@@ -291,9 +817,9 @@ HighlightedText highlightWordInSentence(const std::string& sentence, const std::
     cleanW = cleanW.substr(ws, we - ws);
     if (cleanW.empty()) return res;
 
-    // Pass 1: Unicode-aware whole-word match (direct substring for CJK/Kana, whole-word for Latin/Turkish/Arabic/Cyrillic)
+    // Pass 1: Unicode-aware whole-word match (selecting occurrence closest to preferredRelPos if repeated)
     size_t matchS = 0, matchL = 0;
-    if (findWordSpanUnicode(sentence, cleanW, true, matchS, matchL)) {
+    if (findWordSpanUnicode(sentence, cleanW, true, matchS, matchL, preferredRelPos)) {
         res.highlights.push_back({ matchS, matchL });
         return res;
     }
@@ -301,11 +827,8 @@ HighlightedText highlightWordInSentence(const std::string& sentence, const std::
     // Pass 2: English inflection / lemma-aware whole-word match
     std::string lowSent = toLowerAscii(sentence);
     std::string lowWord = toLowerAscii(cleanW);
-    auto isWordCharAt = [&](size_t idx) -> bool {
-        return idx < lowSent.size() && isAsciiAlpha(lowSent[idx]);
-    };
-
     if (res.highlights.empty()) {
+        std::vector<TextSpan> lemmaMatches;
         size_t i = 0;
         while (i < lowSent.size()) {
             if (!isAsciiAlpha(lowSent[i])) {
@@ -321,10 +844,12 @@ HighlightedText highlightWordInSentence(const std::string& sentence, const std::
             if (end > start) {
                 std::string tok = lowSent.substr(start, end - start);
                 if (isLemmaOfToken(lowWord, tok)) {
-                    res.highlights.push_back({ start, end - start });
-                    break;
+                    lemmaMatches.push_back({ start, end - start });
                 }
             }
+        }
+        if (!lemmaMatches.empty()) {
+            res.highlights.push_back(pickBestSpanByRelPos(lemmaMatches, sentence.size(), preferredRelPos));
         }
     }
 
@@ -332,7 +857,7 @@ HighlightedText highlightWordInSentence(const std::string& sentence, const std::
     // or English over-stemmed "represent" in "representations")
     if (res.highlights.empty() && utf8CharCount(cleanW) >= 3) {
         size_t pS = 0, pL = 0;
-        if (findWordSpanUnicode(sentence, cleanW, false, pS, pL) &&
+        if (findWordSpanUnicode(sentence, cleanW, false, pS, pL, preferredRelPos) &&
             (pS == 0 || !isUnicodeWordCharBefore(sentence, pS))) {
             size_t end = pS + pL;
             if (!tokenHasCjkOrKana(cleanW)) {
@@ -595,8 +1120,10 @@ std::string stripThinkBlocks(std::string s) {
     return trimAscii(s);
 }
 
-std::string wrapWordWithBrackets(const std::string& sentence, const std::string& word) {
-    HighlightedText hl = highlightWordInSentence(sentence, word);
+std::string wrapWordWithBrackets(const std::string& sentence,
+                                 const std::string& word,
+                                 double preferredRelPos = -1.0) {
+    HighlightedText hl = highlightWordInSentence(sentence, word, preferredRelPos);
     if (hl.highlights.empty()) return sentence;
     const auto& sp = hl.highlights[0];
     if (sp.start + sp.length > hl.text.size()) return sentence;
@@ -700,7 +1227,7 @@ bool parseAiExplainJson(const std::string& rawLlm,
         suppressSentence = true;
     } else if (!out.word.empty()) {
         std::string plainSent = trimAscii(parseHighlightMarkers(sent).text);
-        if (!textLooksLikeSentenceContext(plainSent, out.word)) {
+        if (!textLooksLikeSentenceContext(plainSent, out.word, false)) {
             suppressSentence = true;
         }
     }
@@ -721,6 +1248,14 @@ bool parseAiExplainJson(const std::string& rawLlm,
     out.sentence = HighlightedText{};
     out.translation = HighlightedText{};
 
+    double ocrRelPos = -1.0;
+    if (!ocrHit.sentence.empty() &&
+        ocrHit.wordOffsetInSentence != std::string::npos &&
+        ocrHit.wordOffsetInSentence < ocrHit.sentence.size()) {
+        ocrRelPos = (static_cast<double>(ocrHit.wordOffsetInSentence) + ocrHit.wordLenInSentence * 0.5) /
+                    static_cast<double>(ocrHit.sentence.size());
+    }
+
     if (!sent.empty()) {
         if (sent.find("[[") != std::string::npos) {
             out.sentence = parseHighlightMarkers(sent);
@@ -736,11 +1271,30 @@ bool parseAiExplainJson(const std::string& rawLlm,
                     }
                 }
             }
+            // Validate that inline [[...]] in `sentence` actually matches `out.word` (or its inflection/prefix);
+            // if the model accidentally bracketed a different word while `out.word` is present, repair it cleanly.
+            if (!out.word.empty() && !out.sentence.highlights.empty()) {
+                const auto& sp = out.sentence.highlights[0];
+                std::string hlTok = (sp.start + sp.length <= out.sentence.text.size())
+                    ? out.sentence.text.substr(sp.start, sp.length)
+                    : "";
+                std::string kHl = buildCompactNormalizedKey(hlTok, false);
+                std::string kW = buildCompactNormalizedKey(out.word, false);
+                bool matchesWord = (!kHl.empty() && !kW.empty()) &&
+                    (kHl == kW || isLemmaOfToken(kW, kHl) || isLemmaOfToken(kHl, kW) ||
+                     (utf8CharCount(kW) >= 3 && kHl.size() > kW.size() && kHl.compare(0, kW.size(), kW) == 0));
+                if (!matchesWord || out.sentence.highlights.size() > 1) {
+                    auto reHl = highlightWordInSentence(out.sentence.text, out.word, ocrRelPos);
+                    if (!reHl.highlights.empty()) {
+                        out.sentence = std::move(reHl);
+                    }
+                }
+            }
             if (out.sentence.highlights.empty() && !out.word.empty()) {
-                out.sentence = highlightWordInSentence(out.sentence.text, out.word);
+                out.sentence = highlightWordInSentence(out.sentence.text, out.word, ocrRelPos);
             }
         } else {
-            out.sentence = highlightWordInSentence(sent, out.word);
+            out.sentence = highlightWordInSentence(sent, out.word, ocrRelPos);
         }
 
         // Reconcile `out.word` with the exact surface token highlighted in `out.sentence` when
@@ -769,46 +1323,13 @@ bool parseAiExplainJson(const std::string& rawLlm,
     }
     if (!trans.empty()) {
         out.translation = parseHighlightMarkers(trans);
-        // Fallback 1: use dedicated `highlight_in_translation` field when model omits [[...]] inline markers
-        if (out.translation.highlights.empty() && !hlTrans.empty()) {
-            auto cleanHl = parseHighlightMarkers(hlTrans).text;
-            size_t hs = 0, he = cleanHl.size();
-            trimHighlightSpanBounds(cleanHl, hs, he);
-            cleanHl = cleanHl.substr(hs, he - hs);
-            if (!cleanHl.empty()) {
-                size_t pS = 0, pL = 0;
-                if (findWordSpanUnicode(out.translation.text, cleanHl, false, pS, pL)) {
-                    out.translation.highlights.push_back({ pS, pL });
-                }
-            }
+        double srcRelPos = ocrRelPos;
+        if (!out.sentence.text.empty() && !out.sentence.highlights.empty()) {
+            const auto& sp = out.sentence.highlights[0];
+            srcRelPos = (static_cast<double>(sp.start) + sp.length * 0.5) /
+                        static_cast<double>(out.sentence.text.size());
         }
-        // Fallback 2: check if a core gloss phrase from context_meaning appears in translation (works for CJK & non-CJK!)
-        if (out.translation.highlights.empty() && !ctx.empty()) {
-            std::string cur;
-            auto tryToken = [&](const std::string& rawTok) {
-                if (!out.translation.highlights.empty()) return;
-                std::string tok = trimAscii(rawTok);
-                if (tok.empty()) return;
-                bool isCjk = tokenHasCjkOrKana(tok);
-                if (isCjk ? (tok.size() < 6) : (utf8CharCount(tok) < 3)) return;
-                size_t pS = 0, pL = 0;
-                if (findWordSpanUnicode(out.translation.text, tok, !isCjk, pS, pL)) {
-                    out.translation.highlights.push_back({ pS, pL });
-                }
-            };
-            for (size_t i = 0; i < ctx.size(); ++i) {
-                unsigned char c = static_cast<unsigned char>(ctx[i]);
-                if (c == ';' || c == ',' || c == '(' || c == ')' ||
-                    (c == 0xEF && i + 2 < ctx.size())) {
-                    tryToken(cur);
-                    cur.clear();
-                    if (c == 0xEF) i += 2;
-                } else {
-                    cur.push_back(ctx[i]);
-                }
-            }
-            tryToken(cur);
-        }
+        reconcileTranslationHighlight(out.translation, hlTrans, ctx, out.word, srcRelPos);
     }
     out.contextMeaning = ctx;
     out.ok = true;
@@ -829,97 +1350,95 @@ size_t countUtf8Codepoints(const std::string& s) {
 std::string buildPromptExamplesForHover(const std::string& targetLang) {
     std::string low = toLowerAscii(targetLang);
     if (low.find("traditional") != std::string::npos || low == "zh-hant" || low == "zh-tw") {
-        return "Example 1 (word inside a sentence):\n"
-               "{\"word\":\"resilient\",\"in_sentence\":true,\"sentence\":\"She remained resilient despite the setback.\","
+        return "Example 1 (word inside a sentence — note [[...]] highlights ONLY the target word's translation, even when word order reverses):\n"
+               "{\"word\":\"resilient\",\"context_meaning\":\"有韌性的；堅韌的（此處指面對挫折依然堅強）\",\"in_sentence\":true,"
+               "\"sentence\":\"She remained [[resilient]] despite the setback.\","
                "\"translation\":\"儘管遭遇挫折，她依然保持[[堅韌]]。\","
-               "\"highlight_in_translation\":\"堅韌\","
-               "\"context_meaning\":\"有韌性的；不屈不撓的（此處指面對挫折依然堅強）\"}\n"
+               "\"highlight_in_translation\":\"堅韌\"}\n"
                "Example 2 (game main menu button — NOT in a sentence):\n"
-               "{\"word\":\"Play\",\"in_sentence\":false,\"sentence\":\"\",\"translation\":\"\",\"highlight_in_translation\":\"\","
-               "\"context_meaning\":\"開始遊戲（遊戲主選單中用於啟動遊戲的按鈕）\"}\n"
+               "{\"word\":\"Play\",\"context_meaning\":\"開始遊戲（遊戲主選單中用於啟動遊戲的按鈕）\",\"in_sentence\":false,"
+               "\"sentence\":\"\",\"translation\":\"\",\"highlight_in_translation\":\"\"}\n"
                "Example 3 (music/media app button — NOT in a sentence):\n"
-               "{\"word\":\"Play\",\"in_sentence\":false,\"sentence\":\"\",\"translation\":\"\",\"highlight_in_translation\":\"\","
-               "\"context_meaning\":\"播放（音樂播放器中的播放控制按鈕）\"}";
+               "{\"word\":\"Play\",\"context_meaning\":\"播放（音樂播放器中的播放控制按鈕）\",\"in_sentence\":false,"
+               "\"sentence\":\"\",\"translation\":\"\",\"highlight_in_translation\":\"\"}";
     }
     if (low.find("chinese") != std::string::npos || low == "zh" || low == "zh-hans" || low == "zh-cn") {
-        return "Example 1 (word inside a sentence):\n"
-               "{\"word\":\"resilient\",\"in_sentence\":true,\"sentence\":\"She remained resilient despite the setback.\","
+        return "Example 1 (word inside a sentence — note [[...]] highlights ONLY the target word's translation, even when word order reverses):\n"
+               "{\"word\":\"resilient\",\"context_meaning\":\"有韧性的；坚韧的（此处指面对挫折依然坚强）\",\"in_sentence\":true,"
+               "\"sentence\":\"She remained [[resilient]] despite the setback.\","
                "\"translation\":\"尽管遭遇挫折，她依然保持[[坚韧]]。\","
-               "\"highlight_in_translation\":\"坚韧\","
-               "\"context_meaning\":\"有韧性的；不屈不挠的（此处指面对挫折依然坚强）\"}\n"
+               "\"highlight_in_translation\":\"坚韧\"}\n"
                "Example 2 (game main menu button — NOT in a sentence):\n"
-               "{\"word\":\"Play\",\"in_sentence\":false,\"sentence\":\"\",\"translation\":\"\",\"highlight_in_translation\":\"\","
-               "\"context_meaning\":\"开始游戏（游戏主菜单中用于启动游戏的按钮）\"}\n"
+               "{\"word\":\"Play\",\"context_meaning\":\"开始游戏（游戏主菜单中用于启动游戏的按钮）\",\"in_sentence\":false,"
+               "\"sentence\":\"\",\"translation\":\"\",\"highlight_in_translation\":\"\"}\n"
                "Example 3 (music/media app button — NOT in a sentence):\n"
-               "{\"word\":\"Play\",\"in_sentence\":false,\"sentence\":\"\",\"translation\":\"\",\"highlight_in_translation\":\"\","
-               "\"context_meaning\":\"播放（音乐播放器中的播放控制按钮）\"}";
+               "{\"word\":\"Play\",\"context_meaning\":\"播放（音乐播放器中的播放控制按钮）\",\"in_sentence\":false,"
+               "\"sentence\":\"\",\"translation\":\"\",\"highlight_in_translation\":\"\"}";
     }
     if (low.find("turkish") != std::string::npos || low == "tr") {
-        return "Example 1 (word inside a sentence):\n"
-               "{\"word\":\"resilient\",\"in_sentence\":true,\"sentence\":\"She remained resilient despite the setback.\","
+        return "Example 1 (word inside a sentence — note [[...]] highlights ONLY the target word's translation, even when word order changes):\n"
+               "{\"word\":\"resilient\",\"context_meaning\":\"dirençli; zorluklara karşı dayanıklı\",\"in_sentence\":true,"
+               "\"sentence\":\"She remained [[resilient]] despite the setback.\","
                "\"translation\":\"Aksiliğe rağmen [[dirençli]] kaldı.\","
-               "\"highlight_in_translation\":\"dirençli\","
-               "\"context_meaning\":\"dirençli; zorluklara karşı dayanıklı\"}\n"
+               "\"highlight_in_translation\":\"dirençli\"}\n"
                "Example 2 (game main menu button — NOT in a sentence):\n"
-               "{\"word\":\"Play\",\"in_sentence\":false,\"sentence\":\"\",\"translation\":\"\",\"highlight_in_translation\":\"\","
-               "\"context_meaning\":\"Oyunu Başlat (oyun ana menüsündeki başlatma düğmesi)\"}\n"
+               "{\"word\":\"Play\",\"context_meaning\":\"Oyunu Başlat (oyun ana menüsündeki başlatma düğmesi)\",\"in_sentence\":false,"
+               "\"sentence\":\"\",\"translation\":\"\",\"highlight_in_translation\":\"\"}\n"
                "Example 3 (music/media app button — NOT in a sentence):\n"
-               "{\"word\":\"Play\",\"in_sentence\":false,\"sentence\":\"\",\"translation\":\"\",\"highlight_in_translation\":\"\","
-               "\"context_meaning\":\"Oynat (müzik çalardaki oynatma düğmesi)\"}";
+               "{\"word\":\"Play\",\"context_meaning\":\"Oynat (müzik çalardaki oynatma düğmesi)\",\"in_sentence\":false,"
+               "\"sentence\":\"\",\"translation\":\"\",\"highlight_in_translation\":\"\"}";
     }
     if (low.find("english") != std::string::npos || low == "en") {
-        return "Example 1 (word inside a sentence):\n"
-               "{\"word\":\"dayanıklı\",\"in_sentence\":true,\"sentence\":\"Zorluklara rağmen oldukça dayanıklı kaldı.\","
+        return "Example 1 (word inside a sentence — note [[...]] highlights ONLY the target word's translation, even when word order changes):\n"
+               "{\"word\":\"dayanıklı\",\"context_meaning\":\"resilient; able to withstand or recover quickly from difficulties\",\"in_sentence\":true,"
+               "\"sentence\":\"Zorluklara rağmen oldukça [[dayanıklı]] kaldı.\","
                "\"translation\":\"Despite the difficulties, she remained quite [[resilient]].\","
-               "\"highlight_in_translation\":\"resilient\","
-               "\"context_meaning\":\"resilient; able to withstand or recover quickly from difficulties\"}\n"
+               "\"highlight_in_translation\":\"resilient\"}\n"
                "Example 2 (game main menu button — NOT in a sentence):\n"
-               "{\"word\":\"Oyna\",\"in_sentence\":false,\"sentence\":\"\",\"translation\":\"\",\"highlight_in_translation\":\"\","
-               "\"context_meaning\":\"Start Game (main menu button to launch the game)\"}\n"
+               "{\"word\":\"Oyna\",\"context_meaning\":\"Start Game (main menu button to launch the game)\",\"in_sentence\":false,"
+               "\"sentence\":\"\",\"translation\":\"\",\"highlight_in_translation\":\"\"}\n"
                "Example 3 (music/media app button — NOT in a sentence):\n"
-               "{\"word\":\"Oynat\",\"in_sentence\":false,\"sentence\":\"\",\"translation\":\"\",\"highlight_in_translation\":\"\","
-               "\"context_meaning\":\"Play (playback control button in a music/media player)\"}";
+               "{\"word\":\"Oynat\",\"context_meaning\":\"Play (playback control button in a music/media player)\",\"in_sentence\":false,"
+               "\"sentence\":\"\",\"translation\":\"\",\"highlight_in_translation\":\"\"}";
     }
     return "Example 1 (word inside a sentence):\n"
-           "{\"word\":\"<exact source word>\",\"in_sentence\":true,\"sentence\":\"<complete source sentence>\","
-           "\"translation\":\"<natural translation in " + targetLang + " with [[translated target phrase]]>\","
-           "\"highlight_in_translation\":\"<verbatim translated target phrase without brackets>\","
-           "\"context_meaning\":\"<concise 1-line contextual meaning in " + targetLang + ">\"}\n"
+           "{\"word\":\"<exact source word>\",\"context_meaning\":\"<concise 1-line contextual meaning in " + targetLang + ">\",\"in_sentence\":true,"
+           "\"sentence\":\"<complete source sentence with [[exact hovered word]]>\",\"translation\":\"<natural translation in " + targetLang + " with [[translated target phrase ONLY]]>\","
+           "\"highlight_in_translation\":\"<verbatim translated target phrase without brackets>\"}\n"
            "Example 2 (standalone UI/game/desktop label — NOT in a sentence):\n"
-           "{\"word\":\"<exact source word>\",\"in_sentence\":false,\"sentence\":\"\",\"translation\":\"\",\"highlight_in_translation\":\"\","
-           "\"context_meaning\":\"<domain-specific meaning in " + targetLang + " based on the visual scene and app UI>\"}";
+           "{\"word\":\"<exact source word>\",\"context_meaning\":\"<domain-specific meaning in " + targetLang + " based on the visual scene and app UI>\",\"in_sentence\":false,"
+           "\"sentence\":\"\",\"translation\":\"\",\"highlight_in_translation\":\"\"}";
 }
 
 std::string buildPromptExampleJson(const std::string& targetLang) {
     std::string low = toLowerAscii(targetLang);
     if (low.find("traditional") != std::string::npos || low == "zh-hant" || low == "zh-tw") {
-        return "{\"word\":\"resilient\",\"sentence\":\"She remained resilient despite the setback.\","
+        return "{\"word\":\"resilient\",\"context_meaning\":\"有韌性的；堅韌的（此處指面對挫折依然堅強）\","
+               "\"sentence\":\"She remained [[resilient]] despite the setback.\","
                "\"translation\":\"儘管遭遇挫折，她依然保持[[堅韌]]。\","
-               "\"highlight_in_translation\":\"堅韌\","
-               "\"context_meaning\":\"有韌性的；不屈不撓的（此處指面對挫折依然堅強）\"}";
+               "\"highlight_in_translation\":\"堅韌\"}";
     }
     if (low.find("chinese") != std::string::npos || low == "zh" || low == "zh-hans" || low == "zh-cn") {
-        return "{\"word\":\"resilient\",\"sentence\":\"She remained resilient despite the setback.\","
+        return "{\"word\":\"resilient\",\"context_meaning\":\"有韧性的；坚韧的（此处指面对挫折依然坚强）\","
+               "\"sentence\":\"She remained [[resilient]] despite the setback.\","
                "\"translation\":\"尽管遭遇挫折，她依然保持[[坚韧]]。\","
-               "\"highlight_in_translation\":\"坚韧\","
-               "\"context_meaning\":\"有韧性的；不屈不挠的（此处指面对挫折依然坚强）\"}";
+               "\"highlight_in_translation\":\"坚韧\"}";
     }
     if (low.find("turkish") != std::string::npos || low == "tr") {
-        return "{\"word\":\"resilient\",\"sentence\":\"She remained resilient despite the setback.\","
+        return "{\"word\":\"resilient\",\"context_meaning\":\"dirençli; zorluklara karşı dayanıklı\","
+               "\"sentence\":\"She remained [[resilient]] despite the setback.\","
                "\"translation\":\"Aksiliğe rağmen [[dirençli]] kaldı.\","
-               "\"highlight_in_translation\":\"dirençli\","
-               "\"context_meaning\":\"dirençli; zorluklara karşı dayanıklı\"}";
+               "\"highlight_in_translation\":\"dirençli\"}";
     }
     if (low.find("english") != std::string::npos || low == "en") {
-        return "{\"word\":\"dayanıklı\",\"sentence\":\"Zorluklara rağmen oldukça dayanıklı kaldı.\","
+        return "{\"word\":\"dayanıklı\",\"context_meaning\":\"resilient; able to withstand or recover quickly from difficulties\","
+               "\"sentence\":\"Zorluklara rağmen oldukça [[dayanıklı]] kaldı.\","
                "\"translation\":\"Despite the difficulties, she remained quite [[resilient]].\","
-               "\"highlight_in_translation\":\"resilient\","
-               "\"context_meaning\":\"resilient; able to withstand or recover quickly from difficulties\"}";
+               "\"highlight_in_translation\":\"resilient\"}";
     }
-    return "{\"word\":\"<exact source word>\",\"sentence\":\"<complete source sentence>\","
-           "\"translation\":\"<natural translation in " + targetLang + " with [[translated target phrase]]>\","
-           "\"highlight_in_translation\":\"<verbatim translated target phrase without brackets>\","
-           "\"context_meaning\":\"<concise 1-line contextual meaning in " + targetLang + ">\"}";
+    return "{\"word\":\"<exact source word>\",\"context_meaning\":\"<concise 1-line contextual meaning in " + targetLang + ">\","
+           "\"sentence\":\"<complete source sentence with [[exact target word]]>\",\"translation\":\"<natural translation in " + targetLang + " with [[translated target phrase ONLY]]>\","
+           "\"highlight_in_translation\":\"<verbatim translated target phrase without brackets>\"}";
 }
 
 std::string buildSourceHintLine(const AppConfig& cfg) {
@@ -1076,9 +1595,9 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
                 "Tasks: "
                 "(1) Identify the exact word or compound term under the red ring in whatever language it is written (for CJK extract the natural 1-4 character word/term; for Latin/Turkish/Arabic/Cyrillic keep all diacritics/accents and exact surface form without reducing derived forms; in code/math extract only the meaningful identifier/word without operators/brackets; rejoin hyphenated line breaks; never mistake the red ring for 'O' or '0'; set \"word\" to \"\" if no readable word is at the red ring). "
                 "(2) Write a concise 1-line `context_meaning` in " + targetLang + " giving the exact domain-specific meaning right here (e.g., differentiate a game menu button vs music player button vs desktop app icon vs web action vs prose usage). "
-                "(3) Set `in_sentence` to true ONLY if the hovered word is genuinely part of a complete prose sentence, dialogue line, tooltip sentence, or code/math statement, and extract that complete sentence into `sentence`. "
+                "(3) Set `in_sentence` to true ONLY if the hovered word is genuinely part of a complete prose sentence, dialogue line, tooltip sentence, or code/math statement (note: technical terms, acronyms, and gene/protein/vector codes inside a prose sentence STILL have `in_sentence`: true), and extract that complete sentence into `sentence` (wrapping the hovered occurrence in [[...]]). "
                 "If the word is an isolated UI label, button, menu item, tab, desktop icon, app/game title, or HUD tag (NOT in a sentence), you MUST set `\"in_sentence\":false` and `\"sentence\":\"\"` — never echo the single word or glue adjacent menu buttons into a fake sentence. "
-                "Output ONLY valid minified JSON: {\"word\":\"...\",\"in_sentence\":true/false,\"sentence\":\"...\",\"context_meaning\":\"...\"}";
+                "Output ONLY valid minified JSON with keys in this exact order: {\"word\":\"...\",\"context_meaning\":\"...\",\"in_sentence\":true/false,\"sentence\":\"...\"}";
 
             std::string visionUser = "Inspect the red ring AND the full visible UI/game/desktop scene. Return the exact hovered word, a scene-accurate " + targetLang + " contextual meaning, and (only if inside a real sentence) the complete sentence.";
             if (!screenContextBlock.empty()) {
@@ -1108,8 +1627,9 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
                     else if (hasW && trimAscii(rawW).empty() && ocrHit.word.empty()) refined.word.clear();
 
                     bool hasInSent = vo.has("in_sentence") && vo.get("in_sentence").isBool();
-                    bool modelInSent = hasInSent ? vo.get("in_sentence").asBool(true) : !s.empty();
-                    if (!modelInSent || s.empty() || !textLooksLikeSentenceContext(s, refined.word)) {
+                    std::string plainS = trimAscii(parseHighlightMarkers(s).text);
+                    bool modelInSent = hasInSent ? vo.get("in_sentence").asBool(true) : !plainS.empty();
+                    if (!modelInSent || plainS.empty() || !textLooksLikeSentenceContext(plainS, refined.word, false)) {
                         stage1InSentence = false;
                         refined.sentence.clear();
                     } else {
@@ -1130,8 +1650,9 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
         // Fast-path for non-sentence UI/game/desktop words: Stage 1 already understood the full visual scene
         // and produced `context_meaning` — skip Stage 2 completely so we neither force a fake sentence translation
         // nor waste a second LLM call!
-        const bool hasRealSentence = stage1InSentence && !refined.sentence.empty() &&
-                                     textLooksLikeSentenceContext(refined.sentence, refined.word);
+        const std::string plainRefinedSentence = trimAscii(parseHighlightMarkers(refined.sentence).text);
+        const bool hasRealSentence = stage1InSentence && !plainRefinedSentence.empty() &&
+                                     textLooksLikeSentenceContext(plainRefinedSentence, refined.word, false);
         if (!hasRealSentence && stage1Succeeded && !stage1ContextMeaning.empty()) {
             res.ok = true;
             res.word = refined.word;
@@ -1163,7 +1684,7 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
                 "Use the Screen context (window title, app process, desktop/fullscreen state) and Nearby visible UI/screen text to infer the exact domain-specific meaning of the hovered word right here in " + targetLang + ". "
                 "Do NOT invent or force a sentence or sentence translation: keep `in_sentence` false and `sentence`/`translation` empty.\n" +
                 hoverExamples + "\n"
-                "Output ONLY valid minified JSON with keys: word, in_sentence, sentence, translation, highlight_in_translation, context_meaning.";
+                "Output ONLY valid minified JSON with keys in this exact order: word, context_meaning, in_sentence, sentence, translation, highlight_in_translation.";
 
             std::string ctxOnlyUser = "Target word: " + refined.word + "\nContext type: Standalone UI label / menu / icon (not in a sentence).";
             if (!screenContextBlock.empty()) {
@@ -1184,19 +1705,28 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
             }
         } else if (useDedicatedMt) {
             // Stage 2A: Native delimiter-preserving prompt for dedicated MT models (e.g. Hy-MT3 1.8B / 7B / 30B-A3B)
-            const std::string& srcSentence = refined.sentence;
-            std::string markedSrc = wrapWordWithBrackets(srcSentence, refined.word);
+            double ocrRelPos = -1.0;
+            if (!ocrHit.sentence.empty() &&
+                ocrHit.wordOffsetInSentence != std::string::npos &&
+                ocrHit.wordOffsetInSentence < ocrHit.sentence.size()) {
+                ocrRelPos = (static_cast<double>(ocrHit.wordOffsetInSentence) + ocrHit.wordLenInSentence * 0.5) /
+                            static_cast<double>(ocrHit.sentence.size());
+            }
+            const std::string& srcSentence = plainRefinedSentence;
+            std::string markedSrc = (refined.sentence.find("[[") != std::string::npos)
+                ? refined.sentence
+                : wrapWordWithBrackets(srcSentence, refined.word, ocrRelPos);
             std::string mtUser =
                 "Please accurately translate the following text into " + targetLang + ".\n"
                 "The text may be in any language, mixed languages, or contain inline math formulas or code identifiers (keep math symbols/code syntax intact while translating prose naturally). "
-                "You must retain the exact same [[...]] delimiters around the corresponding translated word or phrase in the translation. "
+                "You must retain the exact same [[...]] delimiters around ONLY the exact translated word or phrase corresponding to the [[...]] target word in the source (never shift [[...]] onto an adjacent word even when word order changes). "
                 "Translate naturally and completely with zero untranslated common words (preserve only proper nouns, code symbols, or acronyms). "
                 "Output ONLY the translated result without any additional explanation:\n\n" +
                 markedSrc;
 
             std::string tOut, tErr;
             if (callChatCompletion(transEndpoint, transModel, transKey,
-                                   "", mtUser, nullptr, 512,
+                                   "", mtUser, nullptr, 640,
                                    cfg.ai.timeoutMs, cancelFlag, tOut, tErr, false)) {
                 std::string cleanTrans = stripThinkBlocks(tOut);
                 if (cleanTrans.size() >= 2 && cleanTrans.front() == '"' && cleanTrans.back() == '"') {
@@ -1205,42 +1735,22 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
                 if (!cleanTrans.empty()) {
                     res.ok = true;
                     res.word = refined.word;
-                    res.sentence = highlightWordInSentence(srcSentence, refined.word);
+                    res.sentence = (refined.sentence.find("[[") != std::string::npos)
+                        ? parseHighlightMarkers(refined.sentence)
+                        : highlightWordInSentence(srcSentence, refined.word, ocrRelPos);
+                    if (res.sentence.highlights.empty()) {
+                        res.sentence = highlightWordInSentence(srcSentence, refined.word, ocrRelPos);
+                    }
                     res.translation = parseHighlightMarkers(cleanTrans);
                     res.contextMeaning = stage1ContextMeaning;
 
-                    // Fallback highlight matching if dedicated MT dropped [[...]] markers
-                    if (res.translation.highlights.empty() && !stage1ContextMeaning.empty()) {
-                        std::string cur;
-                        auto tryTok = [&](const std::string& rawTok) {
-                            if (!res.translation.highlights.empty()) return;
-                            std::string tok = trimAscii(rawTok);
-                            size_t cps = countUtf8Codepoints(tok);
-                            bool cjk = isCjkDominantUtf8(tok);
-                            if ((cjk && cps < 2) || (!cjk && cps < 3)) return;
-                            size_t sp = 0, sl = 0;
-                            if (cjk) {
-                                size_t p = res.translation.text.find(tok);
-                                if (p != std::string::npos) {
-                                    res.translation.highlights.push_back({ p, tok.size() });
-                                }
-                            } else if (findWordSpanUnicode(res.translation.text, tok, true, sp, sl)) {
-                                res.translation.highlights.push_back({ sp, sl });
-                            }
-                        };
-                        for (size_t i = 0; i < stage1ContextMeaning.size(); ++i) {
-                            unsigned char c = static_cast<unsigned char>(stage1ContextMeaning[i]);
-                            if (c == ';' || c == ',' || c == '(' || c == '/' ||
-                                (c == 0xEF && i + 2 < stage1ContextMeaning.size())) {
-                                tryTok(cur);
-                                cur.clear();
-                                if (c == 0xEF) i += 2;
-                            } else {
-                                cur.push_back(stage1ContextMeaning[i]);
-                            }
-                        }
-                        tryTok(cur);
+                    double srcRelPos = ocrRelPos;
+                    if (!res.sentence.text.empty() && !res.sentence.highlights.empty()) {
+                        const auto& sp = res.sentence.highlights[0];
+                        srcRelPos = (static_cast<double>(sp.start) + sp.length * 0.5) /
+                                    static_cast<double>(res.sentence.text.size());
                     }
+                    reconcileTranslationHighlight(res.translation, "", stage1ContextMeaning, refined.word, srcRelPos);
                     res.providerLabel = splitLabel;
                 } else {
                     res.errorMessage = "Empty translation from dedicated MT model";
@@ -1250,25 +1760,36 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
             }
         } else {
             // Stage 2B: Generalist LLM translator (e.g. Qwen3 14B, Qwen3.5 9B, Ollama)
-            const std::string& srcSentence = refined.sentence;
+            double ocrRelPos = -1.0;
+            if (!ocrHit.sentence.empty() &&
+                ocrHit.wordOffsetInSentence != std::string::npos &&
+                ocrHit.wordOffsetInSentence < ocrHit.sentence.size()) {
+                ocrRelPos = (static_cast<double>(ocrHit.wordOffsetInSentence) + ocrHit.wordLenInSentence * 0.5) /
+                            static_cast<double>(ocrHit.sentence.size());
+            }
+            const std::string markedSrc = (refined.sentence.find("[[") != std::string::npos)
+                ? refined.sentence
+                : wrapWordWithBrackets(plainRefinedSentence, refined.word, ocrRelPos);
             const std::string transSys =
                 "You are a concise, ultra-accurate multilingual dictionary & translator. "
                 "The source text may be in any language, mixed languages, or contain inline math equations or code identifiers. "
-                "Translate the ENTIRE sentence into natural, idiomatic " + targetLang + " with ZERO untranslated common words (preserve only proper nouns, math expressions, code identifiers, or technical acronyms; if the sentence is already in " + targetLang + ", keep or lightly clarify it in " + targetLang + "). "
-                "Inside `translation`, wrap the exact translated phrase for the target word in [[...]], AND also copy that exact translated substring into `highlight_in_translation`. "
-                "Also give a concise 1-line contextual meaning of the target word in " + targetLang + " considering both the sentence and any Screen/App context.\n"
+                "First give a concise 1-line `context_meaning` of the [[target word]] in " + targetLang + " considering both the sentence and any Screen/App context. "
+                "Then translate the ENTIRE sentence into natural, idiomatic " + targetLang + " with ZERO untranslated common words (preserve only proper nouns, math expressions, code identifiers, or technical acronyms; if the sentence is already in " + targetLang + ", keep or lightly clarify it in " + targetLang + "). "
+                "Inside `translation`, wrap ONLY the exact translated phrase for the [[target word]] (matching your `context_meaning`) in [[...]] — NEVER highlight a neighboring modifier, verb, or noun even when word order reverses between languages. "
+                "Copy that exact translated substring (without brackets) into `highlight_in_translation`.\n"
                 "Example output: " + exampleJson + "\n"
-                "Output ONLY valid minified JSON with keys: word, sentence, translation, highlight_in_translation, context_meaning.";
+                "Output ONLY valid minified JSON with keys in this exact order: word, context_meaning, sentence, translation, highlight_in_translation.";
 
-            std::string transUser = "Target word: " + refined.word + "\nSentence: " + srcSentence;
+            std::string transUser = "Target word: " + refined.word + "\nSentence: " + markedSrc;
             if (!screenContextBlock.empty()) {
                 transUser += "\n" + screenContextBlock;
             }
 
             std::string tOut, tErr;
             if (callChatCompletion(transEndpoint, transModel, transKey,
-                                   transSys, transUser, nullptr, 512,
+                                   transSys, transUser, nullptr, 640,
                                    cfg.ai.timeoutMs, cancelFlag, tOut, tErr, true)) {
+                refined.sentence = plainRefinedSentence;
                 if (parseAiExplainJson(tOut, refined, res)) {
                     if (res.contextMeaning.empty() && !stage1ContextMeaning.empty()) {
                         res.contextMeaning = stage1ContextMeaning;
@@ -1297,11 +1818,11 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
                 "Tasks:\n"
                 "1) Identify the exact word or compound term at the red ring in whatever language it is written (verify against pixels; preserve all diacritics/accents such as Turkish ç/ğ/ı/İ/ö/ş/ü; for Chinese/Japanese/Korean extract the natural 1-4 character word/term around the cursor; if surrounded by math equations or code, extract only the meaningful word/identifier at the red ring without surrounding operators/brackets; if split across a line break with a hyphen, join both halves; keep the exact surface word without reducing derived forms; never mistake the red ring itself for 'O' or '0'; if no readable word is at the red ring, set \"word\" to \"\").\n"
                 "2) Give a concise 1-line `context_meaning` in " + targetLang + " grounded in EVERYTHING you can understand from the visual scene, icons, layout, surrounding controls, and Screen/App metadata — put the exact domain-specific equivalent for THIS scene first (never give generic dictionary lists when the game/app/web/desktop context clearly determines the exact meaning).\n"
-                "3) Decide whether the hovered word is genuinely inside a complete prose sentence, dialogue line, tooltip sentence, or code/math statement (`in_sentence`: true), OR is an isolated UI element — such as a button, menu item, tab, navigation label, desktop icon, app/game title, HUD stat label, or standalone heading (`in_sentence`: false).\n"
-                "4) ONLY when `in_sentence` is true: extract the COMPLETE source sentence into `sentence`, translate the ENTIRE sentence naturally into " + targetLang + " with ZERO untranslated common words (preserve proper nouns, math formulas, code identifiers, or technical acronyms; if already in " + targetLang + ", keep or clarify naturally), wrapping the translated phrase for the target word inside [[...]], and copy that exact translated substring (without brackets) into `highlight_in_translation`.\n"
+                "3) Decide whether the hovered word is genuinely inside a complete prose sentence, dialogue line, tooltip sentence, or code/math statement (`in_sentence`: true — note: technical terms, acronyms, and gene/protein/vector/code identifiers appearing inside a prose sentence STILL have `in_sentence`: true), OR is an isolated UI element — such as a button, menu item, tab, navigation label, desktop icon, app/game title, HUD stat label, or standalone heading (`in_sentence`: false).\n"
+                "4) ONLY when `in_sentence` is true: extract the COMPLETE source sentence into `sentence` wrapping the exact hovered word occurrence in [[...]], then translate the ENTIRE sentence naturally into " + targetLang + " with ZERO untranslated common words (preserve proper nouns, math formulas, code identifiers, or technical acronyms; if already in " + targetLang + ", keep or clarify naturally). Inside `translation`, wrap ONLY the exact translated phrase corresponding to [[word]] (consistent with your `context_meaning`) inside [[...]] — NEVER highlight an adjacent modifier, verb, or noun even when word order reverses between languages — and copy that exact translated substring (without brackets) into `highlight_in_translation`.\n"
                 "5) When `in_sentence` is false (word is NOT inside a sentence): you MUST set `\"in_sentence\":false`, `\"sentence\":\"\"`, `\"translation\":\"\"`, `\"highlight_in_translation\":\"\"`. NEVER force a single word, short button label, or adjacent menu items into a fake sentence, and NEVER invent an example sentence that is not on screen.\n" +
                 hoverExamples + "\n"
-                "Output ONLY valid minified JSON with keys: word, in_sentence, sentence, translation, highlight_in_translation, context_meaning.";
+                "Output ONLY valid minified JSON with keys in this exact order: word, context_meaning, in_sentence, sentence, translation, highlight_in_translation.";
 
             userPrompt = "Look at the red ring AND the entire visible scene (game/app/web/desktop UI, icons, surrounding labels, and screen context). Identify the hovered word, explain its exact meaning right here in " + targetLang + ", and ONLY extract/translate a sentence if the word is genuinely inside a sentence (otherwise set in_sentence=false and leave sentence/translation empty).";
             if (!screenContextBlock.empty()) {
@@ -1318,14 +1839,21 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
                 "You are a fast, precise multilingual hover dictionary that understands app, game, desktop, web UI, and prose context. "
                 "The input may be in any language, mixed languages, or contain inline math formulas or code identifiers. "
                 "Use the Screen context (window title, process, desktop/fullscreen state), Nearby visible UI/screen text, and any containing sentence to give a concise 1-line `context_meaning` in " + targetLang + " with the exact domain-specific meaning for THIS context first. "
-                "If a real containing sentence is provided (`in_sentence`: true), translate the ENTIRE sentence into natural, idiomatic " + targetLang + " with ZERO untranslated common words (preserve proper nouns, math formulas, code identifiers, or technical acronyms), wrapping the translated target phrase in [[...]], and copy it into `highlight_in_translation`. "
+                "If a real containing sentence is provided (`in_sentence`: true), keep the exact hovered word wrapped in [[...]] inside `sentence`, translate the ENTIRE sentence into natural, idiomatic " + targetLang + " with ZERO untranslated common words (preserve proper nouns, math formulas, code identifiers, or technical acronyms), wrap ONLY the exact translated phrase for [[word]] (consistent with your `context_meaning`) in [[...]] inside `translation` (never highlight a neighboring word even when word order reverses), and copy it into `highlight_in_translation`. "
                 "If the word is NOT inside a sentence (standalone UI button, menu item, icon, tab, or heading), set `\"in_sentence\":false`, `\"sentence\":\"\"`, `\"translation\":\"\"`, `\"highlight_in_translation\":\"\"` — NEVER force or invent a sentence.\n" +
                 hoverExamples + "\n"
-                "Output ONLY valid minified JSON with keys: word, in_sentence, sentence, translation, highlight_in_translation, context_meaning.";
+                "Output ONLY valid minified JSON with keys in this exact order: word, context_meaning, in_sentence, sentence, translation, highlight_in_translation.";
 
+            double ocrRelPos = -1.0;
+            if (!ocrHit.sentence.empty() &&
+                ocrHit.wordOffsetInSentence != std::string::npos &&
+                ocrHit.wordOffsetInSentence < ocrHit.sentence.size()) {
+                ocrRelPos = (static_cast<double>(ocrHit.wordOffsetInSentence) + ocrHit.wordLenInSentence * 0.5) /
+                            static_cast<double>(ocrHit.sentence.size());
+            }
             userPrompt = "Target word: " + ocrHit.word;
             if (ocrHasSafeSentence) {
-                userPrompt += "\nSentence: " + ocrHit.sentence;
+                userPrompt += "\nSentence: " + wrapWordWithBrackets(ocrHit.sentence, ocrHit.word, ocrRelPos);
             } else {
                 userPrompt += "\nContext type: Standalone UI label / menu / icon / heading (not in a sentence — set in_sentence=false and leave sentence/translation empty).";
             }
@@ -1336,7 +1864,7 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
 
         std::string llmText, err;
         if (callChatCompletion(primaryEndpoint, primaryModel, primaryKey,
-                               sysPrompt, userPrompt, imgPtr, 512,
+                               sysPrompt, userPrompt, imgPtr, 640,
                                cfg.ai.timeoutMs, cancelFlag, llmText, err)) {
             if (parseAiExplainJson(llmText, ocrHit, res)) {
                 res.providerLabel = sourceTag + " · " + primaryModel;
@@ -1421,7 +1949,7 @@ AiExplainResult AiClient::explainOrTranslateText(const AppConfig& cfg,
             trimmed;
         std::string llmText, err;
         if (callChatCompletion(endpoint, model, apiKey, "", mtPrompt,
-                               nullptr, 512, cfg.ai.timeoutMs, cancelFlag, llmText, err, false)) {
+                               nullptr, 640, cfg.ai.timeoutMs, cancelFlag, llmText, err, false)) {
             res.ok = true;
             res.sentence.text = trimmed;
             res.translation.text = stripThinkBlocks(llmText);
@@ -1446,17 +1974,17 @@ AiExplainResult AiClient::explainOrTranslateText(const AppConfig& cfg,
             sysPrompt =
                 "You are a concise, high-accuracy multilingual dictionary. "
                 "The word may be in any language (English, Chinese, Turkish, Arabic, Japanese, etc.). "
-                "Give a crisp contextual explanation in " + effectiveDest + " and ONE natural example sentence in the SAME language as the input word using that word, "
+                "Give a crisp contextual explanation in " + effectiveDest + " first, then ONE natural example sentence in the SAME language as the input word (wrapping the target word in [[...]]), "
                 "plus a FULL natural " + effectiveDest + " translation of that example sentence (translate ALL common words into " + effectiveDest + "). "
-                "Wrap the translated counterpart of the target word inside [[...]] and copy it to `highlight_in_translation`.\n"
+                "Wrap ONLY the translated counterpart of the target word (matching your explanation) inside [[...]] and copy it to `highlight_in_translation`.\n"
                 "Example output: " + exampleJson + "\n"
-                "Output ONLY valid minified JSON with keys: word, sentence, translation, highlight_in_translation, context_meaning.";
+                "Output ONLY valid minified JSON with keys in this exact order: word, context_meaning, sentence, translation, highlight_in_translation.";
             userPrompt = "Word: " + trimmed;
         }
 
         std::string llmText, err;
         if (callChatCompletion(endpoint, model, apiKey, sysPrompt, userPrompt,
-                               nullptr, 512, cfg.ai.timeoutMs, cancelFlag, llmText, err, true)) {
+                               nullptr, 640, cfg.ai.timeoutMs, cancelFlag, llmText, err, true)) {
             OcrHit synthetic;
             synthetic.word = looksLikeSentence ? "" : trimmed;
             synthetic.sentence = trimmed;

@@ -2370,15 +2370,17 @@ void testMultilingualCodeMathAndFallbackOcr() {
             return w == "deploy" || w == "pipeline" || w == "using" || w == "text";
         };
         OcrLineBox arHalluc;
-        arHalluc.screenRect = { 20, 40, 260, 66 };
+        arHalluc.screenRect = { 20, 40, 360, 66 };
         arHalluc.words = {
             { "CIS-WI", { 20,  40, 110, 66 } },
             { "ISj",    { 120, 40, 170, 66 } },
-            { "Jl",     { 180, 40, 220, 66 } }
+            { "Jl",     { 180, 40, 220, 66 } },
+            { "cISjJl", { 230, 40, 340, 66 } }
         };
         EXPECT_TRUE(!extractHoveredWordAndSentence({ arHalluc }, 60, 52, 96, smallDict).found);
         EXPECT_TRUE(!extractHoveredWordAndSentence({ arHalluc }, 145, 52, 96, smallDict).found);
         EXPECT_TRUE(!extractHoveredWordAndSentence({ arHalluc }, 200, 52, 96, smallDict).found);
+        EXPECT_TRUE(!extractHoveredWordAndSentence({ arHalluc }, 285, 52, 96, smallDict).found);
 
         // Real acronyms & hyphenated prose stay intact
         OcrLineBox realLine;
@@ -2582,6 +2584,153 @@ static void testContextualUiAndNonSentenceHandling() {
     }
 }
 
+static void testHighlightReconciliationGeneralFix() {
+    auto extractHl = [](const HighlightedText& ht) -> std::string {
+        if (ht.highlights.empty()) return {};
+        const auto& sp = ht.highlights[0];
+        return ht.text.substr(sp.start, sp.length);
+    };
+
+    // 1) Exact regression from real-world bug report: cross-lingual word-order inversion caused LLM
+    //    to highlight adjacent "选择性" ("selective") instead of "任务 - 结果" ("task-outcome")!
+    {
+        OcrHit hit;
+        hit.found = true;
+        hit.word = "task-outcome";
+        hit.sentence = "Surprisingly, among synapses with the poorest population coupling, a second population of coactive synapses was discovered that was also associated with tuft spikes and functionally selective for task-outcome.";
+        hit.hasSentenceContext = true;
+
+        AiExplainResult res;
+        EXPECT_TRUE(parseAiExplainJson(
+            R"({"word":"task-outcome","sentence":"Surprisingly, among synapses with the poorest population coupling, a second population of coactive synapses was discovered that was also associated with tuft spikes and functionally selective for task-outcome.","translation":"令人惊讶的是，在具有最差群体耦合度的突触中，发现了一个第二组协同突触，该突触也与树突棘相关，并且在功能上具有任务 - 结果的[[选择性]]。","highlight_in_translation":"选择性","context_meaning":"任务 - 结果（此处指与特定任务执行相关的神经活动结果）"})",
+            hit, res));
+        EXPECT_TRUE(res.ok && res.hasSentence());
+        EXPECT_EQ(extractHl(res.sentence), std::string("task-outcome"));
+        EXPECT_EQ(res.translation.highlights.size(), static_cast<size_t>(1));
+        EXPECT_EQ(extractHl(res.translation), std::string("\xE4\xBB\xBB\xE5\x8A\xA1 - \xE7\xBB\x93\xE6\x9E\x9C")); // 任务 - 结果
+    }
+
+    // 2) Flexible spacing/hyphen matching: context_meaning says "任务结果" (no hyphen/spaces) while
+    //    translation writes "任务 - 结果" and wrongly highlights "[[选择性]]" -> still repairs to "任务 - 结果"!
+    {
+        OcrHit hit;
+        hit.found = true;
+        hit.word = "task-outcome";
+        hit.sentence = "Synapses were functionally selective for task-outcome.";
+        hit.hasSentenceContext = true;
+
+        AiExplainResult res;
+        EXPECT_TRUE(parseAiExplainJson(
+            R"({"word":"task-outcome","context_meaning":"任务结果（与任务执行相关的结果）","in_sentence":true,"sentence":"Synapses were functionally selective for [[task-outcome]].","translation":"突触在功能上具有任务 - 结果的[[选择性]]。","highlight_in_translation":"选择性"})",
+            hit, res));
+        EXPECT_EQ(extractHl(res.translation), std::string("\xE4\xBB\xBB\xE5\x8A\xA1 - \xE7\xBB\x93\xE6\x9E\x9C"));
+    }
+
+    // 3) CJK modifier stem repair: context_meaning says "转瞬即逝的" while translation writes "转瞬即逝" (no 的)
+    //    and wrongly highlights neighboring "[[消逝]]" -> repairs cleanly to "转瞬即逝"!
+    {
+        OcrHit hit;
+        hit.found = true;
+        hit.word = "ephemeral";
+        hit.sentence = "The ephemeral beauty fades within days.";
+        hit.hasSentenceContext = true;
+
+        AiExplainResult res;
+        EXPECT_TRUE(parseAiExplainJson(
+            R"({"word":"ephemeral","context_meaning":"转瞬即逝的（形容极其短暂）","in_sentence":true,"sentence":"The [[ephemeral]] beauty fades within days.","translation":"这份美转瞬即逝，在几天内便会[[消逝]]。","highlight_in_translation":"消逝"})",
+            hit, res));
+        EXPECT_EQ(extractHl(res.translation), std::string("\xE8\xBD\xAC\xE7\x9E\xAC\xE5\x8D\xB3\xE9\x80\x9D")); // 转瞬即逝
+
+        AiExplainResult resWithDe;
+        EXPECT_TRUE(parseAiExplainJson(
+            R"({"word":"ephemeral","context_meaning":"转瞬即逝的（形容极其短暂）","in_sentence":true,"sentence":"The [[ephemeral]] beauty fades within days.","translation":"转瞬即逝的美在几天内便会[[消逝]]。","highlight_in_translation":"消逝"})",
+            hit, resWithDe));
+        EXPECT_EQ(extractHl(resWithDe.translation), std::string("\xE8\xBD\xAC\xE7\x9E\xAC\xE5\x8D\xB3\xE9\x80\x9D\xE7\x9A\x84")); // 转瞬即逝的
+    }
+
+    // 4) Bloated over-highlight tightening: "[[具有任务 - 结果的选择性]]" -> tightens to "任务 - 结果"
+    {
+        OcrHit hit;
+        hit.found = true;
+        hit.word = "task-outcome";
+        hit.sentence = "Synapses were functionally selective for task-outcome.";
+        hit.hasSentenceContext = true;
+
+        AiExplainResult res;
+        EXPECT_TRUE(parseAiExplainJson(
+            R"({"word":"task-outcome","context_meaning":"任务 - 结果（此处指神经活动结果）","in_sentence":true,"sentence":"Synapses were functionally selective for [[task-outcome]].","translation":"突触在功能上[[具有任务 - 结果的选择性]]。","highlight_in_translation":"具有任务 - 结果的选择性"})",
+            hit, res));
+        EXPECT_EQ(extractHl(res.translation), std::string("\xE4\xBB\xBB\xE5\x8A\xA1 - \xE7\xBB\x93\xE6\x9E\x9C"));
+    }
+
+    // 5) Split multi-marker repair: "[[任务]] - [[结果]]" -> consolidated cleanly into "任务 - 结果"
+    {
+        OcrHit hit;
+        hit.found = true;
+        hit.word = "task-outcome";
+        hit.sentence = "Synapses were functionally selective for task-outcome.";
+        hit.hasSentenceContext = true;
+
+        AiExplainResult res;
+        EXPECT_TRUE(parseAiExplainJson(
+            R"({"word":"task-outcome","context_meaning":"任务结果","in_sentence":true,"sentence":"Synapses were functionally selective for [[task-outcome]].","translation":"突触在功能上具有[[任务]] - [[结果]]的选择性。","highlight_in_translation":"任务 - 结果"})",
+            hit, res));
+        EXPECT_EQ(res.translation.highlights.size(), static_cast<size_t>(1));
+        EXPECT_EQ(extractHl(res.translation), std::string("\xE4\xBB\xBB\xE5\x8A\xA1 - \xE7\xBB\x93\xE6\x9E\x9C"));
+    }
+
+    // 6) Zero false positives on valid contextual synonyms not verbatim in context_meaning (e.g. "遍布" for "ubiquitous")
+    {
+        OcrHit hit;
+        hit.found = true;
+        hit.word = "ubiquitous";
+        hit.sentence = "High-speed fiber networks have become ubiquitous across major cities.";
+        hit.hasSentenceContext = true;
+
+        AiExplainResult res;
+        EXPECT_TRUE(parseAiExplainJson(
+            R"({"word":"ubiquitous","context_meaning":"无所不在的；普遍存在的（此处指高速光纤网络已广泛覆盖各大城市）","in_sentence":true,"sentence":"High-speed fiber networks have become [[ubiquitous]] across major cities.","translation":"高速光纤网络已[[遍布]]各大城市。","highlight_in_translation":"遍布"})",
+            hit, res));
+        EXPECT_EQ(extractHl(res.translation), std::string("\xE9\x81\x8D\xE5\xB8\x83")); // 遍布
+    }
+
+    // 7) Disagreement between inline [[...]] and highlight_in_translation: prefers the one matching context_meaning
+    {
+        OcrHit hit;
+        hit.found = true;
+        hit.word = "resilient";
+        hit.sentence = "She remained resilient despite the setback.";
+        hit.hasSentenceContext = true;
+
+        AiExplainResult res;
+        EXPECT_TRUE(parseAiExplainJson(
+            R"({"word":"resilient","context_meaning":"dirençli; zorluklara karşı dayanıklı","in_sentence":true,"sentence":"She remained [[resilient]] despite the setback.","translation":"Aksiliğe rağmen dirençli [[kaldı]].","highlight_in_translation":"dirençli"})",
+            hit, res));
+        EXPECT_EQ(extractHl(res.translation), std::string("diren\xC3\xA7li"));
+    }
+
+    // 8) Misaligned inline [[...]] in source sentence itself is repaired to match `word`,
+    //    AND repeated words honor cursor relative position (2nd occurrence of "population")!
+    {
+        std::string s = "Among synapses with the poorest population coupling, a second population was discovered.";
+        size_t secondPos = s.rfind("population");
+        OcrHit hit;
+        hit.found = true;
+        hit.word = "population";
+        hit.sentence = s;
+        hit.wordOffsetInSentence = secondPos;
+        hit.wordLenInSentence = 10;
+        hit.hasSentenceContext = true;
+
+        AiExplainResult res;
+        EXPECT_TRUE(parseAiExplainJson(
+            R"({"word":"population","context_meaning":"群体；种群","in_sentence":true,"sentence":"Among synapses with the poorest population coupling, a second population was discovered.","translation":"在群体耦合度最差的突触中，发现了第二组[[群体]]。","highlight_in_translation":"群体"})",
+            hit, res));
+        EXPECT_EQ(res.sentence.highlights.size(), static_cast<size_t>(1));
+        EXPECT_EQ(res.sentence.highlights[0].start, secondPos);
+    }
+}
+
 static void testLayoutEngineInvariants() {
     auto nearEq = [](float a, float b) { return std::fabs(a - b) < 0.01f; };
 
@@ -2644,6 +2793,192 @@ static void testLayoutEngineInvariants() {
     EXPECT_TRUE(nearEq(segTrack.bottom - seg.items.front().bottom, 3.0f));
 }
 
+void testScientificIdentifiersAndSentencePreservation() {
+    // 1) Biomedical / scientific / mixed-case identifiers must NEVER trigger mojibake rejection
+    EXPECT_TRUE(!looksLikeMojibakeToken("iGluSnFR3"));
+    EXPECT_TRUE(!looksLikeMojibakeToken("iGluSnR3"));
+    EXPECT_TRUE(!looksLikeMojibakeToken("(pAAV9-hSyn-FLEX-"));
+    EXPECT_TRUE(!looksLikeMojibakeToken("iGluSnFR3-v857-SGZ"));
+    EXPECT_TRUE(!looksLikeMojibakeToken("pAAV1-Syn-Flex-NES-jRGECO1a-WPRE-SV40"));
+    EXPECT_TRUE(!looksLikeMojibakeToken("jRGECO1a"));
+    EXPECT_TRUE(!looksLikeMojibakeToken("GCaMP6s"));
+    EXPECT_TRUE(!looksLikeMojibakeToken("jGCaMP8m"));
+    EXPECT_TRUE(!looksLikeMojibakeToken("mCherry"));
+    EXPECT_TRUE(!looksLikeMojibakeToken("eGFP"));
+    EXPECT_TRUE(!looksLikeMojibakeToken("mRNA"));
+    EXPECT_TRUE(!looksLikeMojibakeToken("cDNA"));
+    EXPECT_TRUE(!looksLikeMojibakeToken("dCas9"));
+    EXPECT_TRUE(!looksLikeMojibakeToken("iPhone16"));
+
+    // True cross-script OCR hallucinations must STILL be rejected
+    EXPECT_TRUE(looksLikeMojibakeToken("fN3A\xC3\x85-}\xC3\xA4Yyf+Z"));
+    EXPECT_TRUE(looksLikeMojibakeToken("bE9LlCu"));
+    EXPECT_TRUE(looksLikeMojibakeToken("eJ12Jl"));
+    EXPECT_TRUE(looksLikeMojibakeToken("CIS-iJl"));
+    EXPECT_TRUE(looksLikeMojibakeToken("rsor*QWi"));
+
+    // 2) Full prose sentences containing scientific identifiers (or even one exotic ASCII code) stay non-garbled
+    const std::string sent1 =
+        "Cre-dependent adeno-associated viral vectors (pAAV9-hSyn-FLEX-iGluSnFR3-v857-SGZ 175182, "
+        "pAAV1-Syn-Flex-NES-jRGECO1a-WPRE-SV40 100853; Addgene) were injected into ALM.";
+    const std::string sent2 =
+        "Two mice (n = 12 sessions) were only injected with iGluSnFR3 and were included in some analyses.";
+    EXPECT_TRUE(!looksLikeGarbledOcrText(sent1));
+    EXPECT_TRUE(!looksLikeGarbledOcrText(sent2));
+    EXPECT_TRUE(!looksLikeGarbledOcrText(
+        "Two mice (n = 12 sessions) were only injected with bE9LlCu and were included in some analyses."));
+    EXPECT_TRUE(looksLikeGarbledOcrText("eJ12Jl Jl CIS-iJl"));
+
+    // 3) Sub-token preservation for scientific identifiers with single-letter prefixes and version/isoform suffixes
+    EXPECT_EQ(cleanLookupToken("iGluSnFR3"), std::string("iGluSnFR3"));
+    EXPECT_EQ(cleanLookupToken("jRGECO1a"), std::string("jRGECO1a"));
+    EXPECT_EQ(cleanLookupToken("GCaMP6s"), std::string("GCaMP6s"));
+    EXPECT_EQ(cleanLookupToken("pAAV9"), std::string("pAAV9"));
+    EXPECT_EQ(cleanLookupToken("mCherry"), std::string("mCherry"));
+    EXPECT_EQ(cleanLookupToken("eGFP"), std::string("eGFP"));
+    EXPECT_EQ(cleanLookupToken("mRNA"), std::string("mRNA"));
+    EXPECT_EQ(cleanLookupToken("AlphaFold3"), std::string("AlphaFold3"));
+    EXPECT_EQ(cleanLookupToken("analyses2"), std::string("analyses"));
+    EXPECT_EQ(cleanLookupToken("UTF-8"), std::string("UTF"));
+
+    // 4) Hover pickup on the exact neuroscience paper paragraph (including line-break hyphenated vector names)
+    {
+        auto smallDict = [](const std::string& w) {
+            std::string lo = toLowerAscii(w);
+            return lo == "viral" || lo == "vectors" || lo == "were" || lo == "injected" ||
+                   lo == "into" || lo == "two" || lo == "mice" || lo == "sessions" ||
+                   lo == "only" || lo == "with" || lo == "and" || lo == "included" ||
+                   lo == "some" || lo == "analyses";
+        };
+        OcrLineBox l1;
+        l1.screenRect = { 20, 20, 620, 44 };
+        l1.words = {
+            { "Cre-dependent",    { 20,  20, 145, 44 } },
+            { "adeno-associated", { 155, 20, 300, 44 } },
+            { "viral",            { 310, 20, 355, 44 } },
+            { "vectors",          { 365, 20, 430, 44 } },
+            { "(pAAV9-hSyn-FLEX-",{ 440, 20, 620, 44 } }
+        };
+        OcrLineBox l2;
+        l2.screenRect = { 20, 50, 620, 74 };
+        l2.words = {
+            { "iGluSnFR3-v857-SGZ",          { 20,  50, 210, 74 } },
+            { "175182,",                     { 220, 50, 290, 74 } },
+            { "pAAV1-Syn-Flex-NES-jRGECO1a-",{ 300, 50, 620, 74 } }
+        };
+        OcrLineBox l3;
+        l3.screenRect = { 20, 80, 620, 104 };
+        l3.words = {
+            { "WPRE-SV40", { 20,  80, 130, 104 } },
+            { "100853;",   { 140, 80, 210, 104 } },
+            { "Addgene)",  { 220, 80, 305, 104 } },
+            { "were",      { 315, 80, 360, 104 } },
+            { "injected",  { 370, 80, 440, 104 } },
+            { "into",      { 450, 80, 488, 104 } },
+            { "ALM.",      { 498, 80, 545, 104 } },
+            { "Two",       { 555, 80, 595, 104 } },
+            { "mice",      { 600, 80, 645, 104 } }
+        };
+        OcrLineBox l4;
+        l4.screenRect = { 20, 110, 645, 134 };
+        l4.words = {
+            { "(n",        { 20,  110, 42,  134 } },
+            { "=",         { 48,  110, 62,  134 } },
+            { "12",        { 68,  110, 92,  134 } },
+            { "sessions)", { 98,  110, 185, 134 } },
+            { "were",      { 195, 110, 240, 134 } },
+            { "only",      { 250, 110, 290, 134 } },
+            { "injected",  { 300, 110, 370, 134 } },
+            { "with",      { 380, 110, 420, 134 } },
+            { "iGluSnFR3", { 430, 110, 520, 134 } },
+            { "and",       { 530, 110, 565, 134 } },
+            { "were",      { 575, 110, 615, 134 } },
+            { "included",  { 620, 110, 695, 134 } }
+        };
+        OcrLineBox l5;
+        l5.screenRect = { 20, 140, 200, 164 };
+        l5.words = {
+            { "in",        { 20,  140, 40,  164 } },
+            { "some",      { 48,  140, 96,  164 } },
+            { "analyses.", { 104, 140, 195, 164 } }
+        };
+        std::vector<OcrLineBox> para = { l1, l2, l3, l4, l5 };
+
+        // Hovering "iGluSnFR3" on line 4 picks intact "iGluSnFR3" with full sentence context!
+        OcrHit hGlu = extractHoveredWordAndSentence(para, 475, 122, 96, smallDict);
+        EXPECT_TRUE(hGlu.found);
+        EXPECT_EQ(hGlu.word, std::string("iGluSnFR3"));
+        EXPECT_TRUE(hGlu.hasSentenceContext);
+        EXPECT_EQ(hGlu.sentence, sent2);
+
+        // Hovering "included" on line 4 keeps full sentence context!
+        OcrHit hInc = extractHoveredWordAndSentence(para, 655, 122, 96, smallDict);
+        EXPECT_TRUE(hInc.found);
+        EXPECT_EQ(hInc.word, std::string("included"));
+        EXPECT_TRUE(hInc.hasSentenceContext);
+        EXPECT_EQ(hInc.sentence, sent2);
+
+        // Hovering "iGluSnFR3" inside line-break hyphenated "(pAAV9-hSyn-FLEX-" + "iGluSnFR3-v857-SGZ"
+        // preserves "iGluSnFR3" (does NOT steal to "pAAV9") and retains the hyphen in sentence text!
+        OcrHit hVec = extractHoveredWordAndSentence(para, 65, 62, 96, smallDict);
+        EXPECT_TRUE(hVec.found);
+        EXPECT_EQ(hVec.word, std::string("iGluSnFR3"));
+        EXPECT_TRUE(hVec.hasSentenceContext);
+        EXPECT_TRUE(hVec.sentence.find("pAAV9-hSyn-FLEX-iGluSnFR3-v857-SGZ") != std::string::npos);
+
+        // Hovering "jRGECO1a" inside multi-part hyphenated "pAAV1-Syn-Flex-NES-jRGECO1a-" picks "jRGECO1a"
+        OcrHit hRgeco = extractHoveredWordAndSentence(para, 575, 62, 96, smallDict);
+        EXPECT_TRUE(hRgeco.found);
+        EXPECT_EQ(hRgeco.word, std::string("jRGECO1a"));
+
+        // Standalone biomedical acronyms like "mRNA" / "eGFP" are not rejected as Arabic OCR hallucinations
+        OcrLineBox bioHdr;
+        bioHdr.screenRect = { 20, 20, 200, 44 };
+        bioHdr.words = { { "mRNA", { 20, 20, 90, 44 } }, { "eGFP", { 110, 20, 180, 44 } } };
+        EXPECT_EQ(extractHoveredWordAndSentence({ bioHdr }, 55, 32, 96, smallDict).word, std::string("mRNA"));
+        EXPECT_EQ(extractHoveredWordAndSentence({ bioHdr }, 145, 32, 96, smallDict).word, std::string("eGFP"));
+    }
+
+    // 5) parseAiExplainJson must NEVER drop a valid LLM sentence & translation containing technical identifiers
+    {
+        OcrHit hint;
+        hint.word = "iGluSnFR3";
+        hint.sentence = sent2;
+        hint.hasSentenceContext = true;
+        std::string raw =
+            R"({"word":"iGluSnFR3","context_meaning":"第三代谷氨酸荧光指示剂（一种基因编码的神经递质传感器）","in_sentence":true,)"
+            R"("sentence":"Two mice (n = 12 sessions) were only injected with [[iGluSnFR3]] and were included in some analyses.",)"
+            R"("translation":"有两只小鼠（n = 12次实验）仅注射了[[iGluSnFR3]]，并被纳入了部分分析中。",)"
+            R"("highlight_in_translation":"iGluSnFR3"})";
+        AiExplainResult res;
+        EXPECT_TRUE(parseAiExplainJson(raw, hint, res));
+        EXPECT_TRUE(res.ok);
+        EXPECT_TRUE(res.hasSentence());
+        EXPECT_EQ(res.word, std::string("iGluSnFR3"));
+        EXPECT_EQ(res.sentence.text, sent2);
+        EXPECT_TRUE(!res.translation.text.empty());
+        EXPECT_EQ(res.translation.highlights.size(), static_cast<size_t>(1));
+        EXPECT_EQ(res.translation.text.substr(res.translation.highlights[0].start, res.translation.highlights[0].length),
+                  std::string("iGluSnFR3"));
+    }
+
+    // Even if the LLM outputs an exotic ASCII code in a valid sentence, checkOcrGarbled=false preserves it
+    {
+        OcrHit hint;
+        hint.word = "bE9LlCu";
+        std::string raw =
+            R"({"word":"bE9LlCu","context_meaning":"实验样本编码","in_sentence":true,)"
+            R"("sentence":"Sample [[bE9LlCu]] passed validation.",)"
+            R"("translation":"样本[[bE9LlCu]]通过了验证。",)"
+            R"("highlight_in_translation":"bE9LlCu"})";
+        AiExplainResult res;
+        EXPECT_TRUE(parseAiExplainJson(raw, hint, res));
+        EXPECT_TRUE(res.hasSentence());
+        EXPECT_EQ(res.sentence.text, std::string("Sample bE9LlCu passed validation."));
+        EXPECT_TRUE(!res.translation.text.empty());
+    }
+}
+
 int main() {
     testJson();
     testLemmatizer();
@@ -2669,6 +3004,8 @@ int main() {
     testMultilingualCodeMathAndFallbackOcr();
     testMultilingualAiParsingAndHighlighting();
     testContextualUiAndNonSentenceHandling();
+    testHighlightReconciliationGeneralFix();
+    testScientificIdentifiersAndSentencePreservation();
 
     if (gFailures == 0) {
         std::cout << "ALL HOVERDICT CORE TESTS PASSED!\n";

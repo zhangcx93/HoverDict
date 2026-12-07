@@ -852,9 +852,11 @@ bool ScreenCapture::encodeRoiWithCursorMarkerJpeg(const CapturedImage& img,
         cropR = std::max(cropL + 1, std::min(img.width, fR));
         cropB = std::max(cropT + 1, std::min(img.height, fB));
     } else {
-        // VisualScene mode (UI button, game menu/HUD, music player, desktop icon, web UI, or Vision fallback):
-        // Preserve a broad 1280 x 720 DIP visual context around the cursor, preferentially framed inside
-        // the target app window so unrelated background windows don't dilute the scene.
+        // VisualScene mode (confirmed non-sentence UI button, game menu/HUD, music player, desktop icon, web UI):
+        // preserve a broad 1280 x 720 DIP visual context around the cursor.
+        // VisionFallback mode (WinRT OCR missed — e.g. tiny dense serif PDF, unselected Arabic/CJK/Kana, or stylized UI):
+        // use a balanced 960 x 520 DIP crop so small glyphs keep ~33% more pixel detail on HiDPI screens while still
+        // showing the full surrounding paragraph or UI controls.
         int boundL = 0;
         int boundT = 0;
         int boundR = img.width;
@@ -876,8 +878,10 @@ bool ScreenCapture::encodeRoiWithCursorMarkerJpeg(const CapturedImage& img,
             }
         }
 
-        const int halfW = static_cast<int>(std::round(640.0f * dpiScale));
-        const int halfH = static_cast<int>(std::round(360.0f * dpiScale));
+        const float halfWDips = (cropMode == VlmCropMode::VisionFallback) ? 480.0f : 640.0f;
+        const float halfHDips = (cropMode == VlmCropMode::VisionFallback) ? 260.0f : 360.0f;
+        const int halfW = static_cast<int>(std::round(halfWDips * dpiScale));
+        const int halfH = static_cast<int>(std::round(halfHDips * dpiScale));
         cropL = std::max(boundL, std::min(boundR - 1, cursorImgX - halfW));
         cropT = std::max(boundT, std::min(boundB - 1, cursorImgY - halfH));
         cropR = std::max(cropL + 1, std::min(boundR, cursorImgX + halfW));

@@ -44,7 +44,11 @@ std::string cleanLookupToken(const std::string& rawToken);
 // Returns true when `sentence` represents a genuine sentence, clause, or code/math statement
 // containing `word` — and false for isolated words, short UI buttons/labels, icon names,
 // or concatenated menu/toolbar items (e.g. "Play", "Load Game", "Adobe Acrobat", "File Edit View").
-bool textLooksLikeSentenceContext(const std::string& sentence, const std::string& word);
+// Set `checkOcrGarbled = false` when validating an LLM-generated sentence so exotic technical
+// identifiers never trigger OCR-garble false positives.
+bool textLooksLikeSentenceContext(const std::string& sentence,
+                                  const std::string& word,
+                                  bool checkOcrGarbled = true);
 
 // Given OCR lines in physical screen coordinates and cursor location (cursorX, cursorY),
 // pinpoints the hovered word (supporting prioritized multi-language scripts, CJK compound grouping,

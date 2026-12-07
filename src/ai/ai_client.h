@@ -12,7 +12,10 @@ namespace hoverdict {
 HighlightedText parseHighlightMarkers(const std::string& markedText);
 
 // Highlights occurrences of `word` inside plain sentence text (case-insensitive whole-word match).
-HighlightedText highlightWordInSentence(const std::string& sentence, const std::string& word);
+// When `preferredRelPos` is in [0, 1] and `word` appears multiple times, picks the occurrence closest to that position.
+HighlightedText highlightWordInSentence(const std::string& sentence,
+                                        const std::string& word,
+                                        double preferredRelPos = -1.0);
 
 // Strips <think>...</think> and ```json ... ``` fences and extracts the outermost JSON object string.
 std::string extractJsonFromLlmOutput(const std::string& llmText);

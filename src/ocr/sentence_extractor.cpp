@@ -579,17 +579,65 @@ std::vector<SubTokenSpan> splitBoxSubTokens(const std::string& rawText,
             if (!isStandaloneArticle) return;
         }
 
+        // Split multi-segment hyphenated scientific/code chains (3+ segments containing uppercase letters,
+        // e.g. "Syn-Flex-NES-jRGECO1a") into individual hoverable sub-tokens while keeping normal 2-part
+        // compounds ("well-known", "task-outcome", "Cre-dependent", "CI-CD", "NON-LINEAR") and lowercase
+        // prose chains ("state-of-the-art") intact!
+        int hyphenCount = 0;
+        bool runHasUpper = false;
+        for (size_t k = sIdx; k < eIdx; ++k) {
+            if (cps[k].cp == '-') ++hyphenCount;
+            else if (cps[k].cp < 0x80 && isAsciiUpper(static_cast<char>(cps[k].cp))) runHasUpper = true;
+        }
+        if (hyphenCount >= 2 && runHasUpper && (!isKnownWord || !isKnownWord(seg))) {
+            size_t partStart = sIdx;
+            for (size_t k = sIdx; k <= eIdx; ++k) {
+                if (k == eIdx || cps[k].cp == '-') {
+                    if (k > partStart) {
+                        size_t pS = partStart;
+                        size_t pE = k;
+                        while (pS < pE && cps[pS].cp == '\'') ++pS;
+                        while (pE > pS && cps[pE - 1].cp == '\'') --pE;
+                        if (pE - pS >= 2) {
+                            std::string part = norm.substr(cps[pS].byteStart,
+                                                           cps[pE - 1].byteEnd - cps[pS].byteStart);
+                            SubTokenSpan st;
+                            st.text = std::move(part);
+                            st.byteStart = cps[pS].byteStart;
+                            st.byteEnd = cps[pE - 1].byteEnd;
+                            st.weightStart = cps[pS].wStart;
+                            st.weightEnd = cps[pE - 1].wEnd;
+                            st.script = TokenScript::Latin;
+                            st.estRect = makeRect(st.weightStart, st.weightEnd);
+                            result.push_back(std::move(st));
+                        }
+                    }
+                    partStart = k + 1;
+                }
+            }
+            return;
+        }
+
         // Split lowercase-starting camelCase identifiers (e.g. "computeGradient", "isResilientNode")
         // when the full identifier is not in the dictionary, while keeping PascalCase brands ("PyTorch",
-        // "AlphaFold", "DeepSeek", "ChatGPT") intact!
+        // "AlphaFold", "DeepSeek", "ChatGPT") and single-letter scientific/product prefixes ("iGluSnFR3",
+        // "mCherry", "eGFP", "pAAV9", "hSyn", "jRGECO1a", "mRNA", "iPhone") intact!
         bool startsLower = (cps[sIdx].cp < 0x80 && isAsciiLower(static_cast<char>(cps[sIdx].cp)));
         bool hasCamelSplit = false;
         if (startsLower && (eIdx - sIdx) >= 5 && (!isKnownWord || !isKnownWord(seg))) {
-            for (size_t k = sIdx + 1; k < eIdx; ++k) {
-                if (cps[k].cp < 0x80 && isAsciiUpper(static_cast<char>(cps[k].cp)) &&
-                    cps[k - 1].cp < 0x80 && isAsciiLower(static_cast<char>(cps[k - 1].cp))) {
-                    hasCamelSplit = true;
-                    break;
+            size_t firstLowerLen = 0;
+            while (sIdx + firstLowerLen < eIdx &&
+                   cps[sIdx + firstLowerLen].cp < 0x80 &&
+                   isAsciiLower(static_cast<char>(cps[sIdx + firstLowerLen].cp))) {
+                ++firstLowerLen;
+            }
+            if (firstLowerLen >= 2) {
+                for (size_t k = sIdx + firstLowerLen; k < eIdx; ++k) {
+                    if (cps[k].cp < 0x80 && isAsciiUpper(static_cast<char>(cps[k].cp)) &&
+                        cps[k - 1].cp < 0x80 && isAsciiLower(static_cast<char>(cps[k - 1].cp))) {
+                        hasCamelSplit = true;
+                        break;
+                    }
                 }
             }
         }
@@ -650,13 +698,59 @@ std::vector<SubTokenSpan> splitBoxSubTokens(const std::string& rawText,
                     break;
                 }
             }
-            // If immediately followed by digits inside an identifier (e.g. "AlphaFold3", "Qwen3"),
-            // keep the Latin prefix when length >= 3; if a short 1-2 char stub like "v2" or "x1", skip it.
+            // If immediately followed by digits inside an identifier (e.g. "iGluSnFR3", "jRGECO1a",
+            // "GCaMP6s", "pAAV9", "AlphaFold3"), handle attached version/isoform suffixes vs short stubs:
             if (i < cps.size() && cps[i].cp < 0x80 && isAsciiDigit(static_cast<char>(cps[i].cp))) {
                 size_t letterLen = i - start;
                 if (letterLen < 3) {
                     while (i < cps.size() && cps[i].cp < 0x80 && isAsciiDigit(static_cast<char>(cps[i].cp))) ++i;
                     continue;
+                }
+                // Preserve attached short alphanumeric version/isoform suffix (1-2 digits + optional 1-2 lowercase
+                // variant letters, e.g. "iGluSnFR3", "jRGECO1a", "GCaMP6s", "pAAV9", "AlphaFold3") on mixed-case
+                // or uppercase scientific/technical identifiers, while keeping hyphen-separated ("UTF-8" -> "UTF")
+                // and ordinary dictionary words with footnote superscripts ("analyses2", "Mice1") clean.
+                bool endsWithSep = (cps[i - 1].cp == '-' || cps[i - 1].cp == '\'');
+                int upperCount = 0;
+                bool hasNonInitialUpper = false;
+                for (size_t k = start; k < i; ++k) {
+                    if (cps[k].cp < 0x80 && isAsciiUpper(static_cast<char>(cps[k].cp))) {
+                        ++upperCount;
+                        if (k > start) hasNonInitialUpper = true;
+                    }
+                }
+                bool keepVersionSuffix = false;
+                if (!endsWithSep && upperCount >= 1) {
+                    if (upperCount >= 2 || hasNonInitialUpper) {
+                        keepVersionSuffix = true;
+                    } else {
+                        std::string baseRun = norm.substr(cps[start].byteStart,
+                                                          cps[i - 1].byteEnd - cps[start].byteStart);
+                        if (!isKnownWord || !isKnownWord(baseRun)) {
+                            keepVersionSuffix = true;
+                        }
+                    }
+                }
+                if (keepVersionSuffix) {
+                    size_t dStart = i;
+                    size_t dEnd = dStart;
+                    while (dEnd < cps.size() && cps[dEnd].cp < 0x80 && isAsciiDigit(static_cast<char>(cps[dEnd].cp))) {
+                        ++dEnd;
+                    }
+                    size_t digitCount = dEnd - dStart;
+                    if (digitCount >= 1 && digitCount <= 2) {
+                        size_t vEnd = dEnd;
+                        while (vEnd < cps.size() && cps[vEnd].cp < 0x80 && isAsciiLower(static_cast<char>(cps[vEnd].cp))) {
+                            ++vEnd;
+                        }
+                        size_t variantLowerCount = vEnd - dEnd;
+                        bool endsCleanly = (vEnd == cps.size()) ||
+                            (!isLatinLetterCp(cps[vEnd].cp) &&
+                             !(cps[vEnd].cp < 0x80 && isAsciiDigit(static_cast<char>(cps[vEnd].cp))));
+                        if (variantLowerCount <= 2 && endsCleanly) {
+                            i = vEnd;
+                        }
+                    }
                 }
             }
             emitLatinRun(start, i);
@@ -793,6 +887,7 @@ bool looksLikeMojibakeToken(const std::string& rawToken) {
     bool inUpperRun = false;
     int digits = 0;
     bool hasInteriorDigit = false;
+    bool hasUpperAfterInteriorDigit = false;
     bool hasHyphenOrUnderscore = false;
     bool startsLower = false;
     int lettersAfterLastDigit = 0;
@@ -830,6 +925,7 @@ bool looksLikeMojibakeToken(const std::string& rawToken) {
             bool isUp = isAsciiUpper(static_cast<char>(cp));
             if (isUp) {
                 ++asciiUpperCount;
+                if (hasInteriorDigit) hasUpperAfterInteriorDigit = true;
                 if (!inUpperRun) { ++upperRuns; inUpperRun = true; }
                 if (prevWasLower) ++lowerToUpper;
                 prevWasLower = false;
@@ -905,16 +1001,21 @@ bool looksLikeMojibakeToken(const std::string& rawToken) {
     if (weirdInternalSymbols >= 1 && upperRunToLowerAfterWeird >= 1) {
         return true;
     }
-    // 6) Chaotic mixed-case + embedded digits (e.g. "bE9LlCu", "eJ12Jl" from en-US OCR on Arabic/CJK),
-    //    while preserving brands ("AlphaFold3", "Qwen3-VL-4B"), acronyms ("H2O"), and camelCase ("base64Encode", "utf8ToWide").
-    if (digits >= 1 && asciiLetters >= 3 && lowerToUpper >= 2) {
+    // 6) Chaotic mixed-case + embedded digits (e.g. "bE9LlCu", "eJ12Jl" from en-US OCR on Arabic/CJK,
+    //    which place uppercase letters after an interior digit), while preserving scientific/biomedical
+    //    identifiers ("iGluSnFR3", "jRGECO1a", "GCaMP6s", "pAAV9-hSyn-FLEX-"), brands ("AlphaFold3",
+    //    "Qwen3-VL-4B"), acronyms ("H2O"), and camelCase ("base64Encode", "utf8ToWide").
+    if (hasInteriorDigit && !hasHyphenOrUnderscore && hasUpperAfterInteriorDigit &&
+        asciiLetters >= 3 && lowerToUpper >= 2) {
         return true;
     }
-    if (hasInteriorDigit && !hasHyphenOrUnderscore && asciiLowerCount >= 1 && asciiUpperCount >= 2 &&
+    if (hasInteriorDigit && !hasHyphenOrUnderscore && hasUpperAfterInteriorDigit &&
+        asciiLowerCount >= 1 && asciiUpperCount >= 2 &&
         upperRuns >= 2 && lettersAfterLastDigit >= 1 && lettersAfterLastDigit <= 3) {
         return true;
     }
-    if (hasInteriorDigit && !hasHyphenOrUnderscore && startsLower && asciiUpperCount >= 1 &&
+    if (hasInteriorDigit && !hasHyphenOrUnderscore && hasUpperAfterInteriorDigit &&
+        startsLower && asciiUpperCount >= 1 &&
         lettersAfterLastDigit >= 1 && lettersAfterLastDigit <= 2) {
         return true;
     }
@@ -923,19 +1024,34 @@ bool looksLikeMojibakeToken(const std::string& rawToken) {
         return true;
     }
     // 8) Hyphenated erratic mixed-case fragments hallucinated by en-US OCR on Arabic/RTL/CJK
-    //    (e.g. "CIS-iJl", where a hyphen is followed by a short 2-4 char lower->UPPER segment)
+    //    (e.g. "CIS-iJl", where a hyphen is followed by a short 2-4 char lower->UPPER->lower
+    //     vowelless consonant-soup tail), while sparing scientific labels like "-hSyn", "-mRNA", "-eGFP", "-dCas".
     if (hasHyphenOrUnderscore && lowerToUpper >= 1) {
         for (size_t i = l; i < r; ++i) {
             if (cps[i] == '-' && i + 2 < r &&
                 isAsciiLetterCp(cps[i + 1]) && isAsciiLower(static_cast<char>(cps[i + 1]))) {
                 size_t segEnd = i + 1;
-                bool segHasUpper = false;
+                size_t firstUpperPos = r;
+                bool segHasLowerAfterUpper = false;
+                bool tailHasVowel = false;
                 while (segEnd < r && isAsciiLetterCp(cps[segEnd])) {
-                    if (isAsciiUpper(static_cast<char>(cps[segEnd]))) segHasUpper = true;
+                    char ch = static_cast<char>(cps[segEnd]);
+                    if (isAsciiUpper(ch)) {
+                        if (firstUpperPos == r) firstUpperPos = segEnd;
+                    } else if (firstUpperPos != r) {
+                        segHasLowerAfterUpper = true;
+                    }
+                    if (firstUpperPos != r) {
+                        char lc = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                        if (lc == 'a' || lc == 'e' || lc == 'i' || lc == 'o' || lc == 'u' || lc == 'y') {
+                            tailHasVowel = true;
+                        }
+                    }
                     ++segEnd;
                 }
                 size_t segLen = segEnd - (i + 1);
-                if (segHasUpper && segLen >= 2 && segLen <= 4) {
+                if (firstUpperPos != r && segHasLowerAfterUpper && !tailHasVowel &&
+                    segLen >= 2 && segLen <= 4) {
                     return true;
                 }
             }
@@ -1006,6 +1122,24 @@ bool looksLikeGarbledOcrText(const std::string& text) {
     int singleAsciiLetterCount = 0;
     int nonWordSingleAsciiLetter = 0;
     int mathOpCount = 0;
+    int severeMojibakeCount = 0;
+    int asciiMojibakeCount = 0;
+    int cleanLongWordCount = 0;
+
+    auto tokenHasSevereMojibakeChars = [](const std::string& tok) -> bool {
+        size_t pos = 0;
+        while (pos < tok.size()) {
+            size_t b0 = pos;
+            uint32_t cp = decodeUtf8Codepoint(tok, pos);
+            if (isLatinExtendedLetterCp(cp) || isNonAsciiMiscSymbol(cp)) {
+                return true;
+            }
+            if (b0 > 0 && pos < tok.size() && isWeirdAsciiSymbol(cp)) {
+                return true;
+            }
+        }
+        return false;
+    };
 
     size_t i = 0;
     while (i < text.size()) {
@@ -1019,13 +1153,33 @@ bool looksLikeGarbledOcrText(const std::string& text) {
             ++mathOpCount;
             continue;
         }
-        if (looksLikeMojibakeToken(tok)) return true;
+        if (looksLikeMojibakeToken(tok)) {
+            if (tokenHasSevereMojibakeChars(tok)) {
+                ++severeMojibakeCount;
+            } else {
+                ++asciiMojibakeCount;
+            }
+        } else if (isPureLatinWordToken(tok) && countUtf8Codepoints(tok) >= 4) {
+            ++cleanLongWordCount;
+        }
         if (tok.size() == 1 && isAsciiLetter(tok[0])) {
             ++singleAsciiLetterCount;
             if (tok[0] != 'a' && tok[0] != 'A' && tok[0] != 'I') {
                 ++nonWordSingleAsciiLetter;
             }
         }
+    }
+
+    // Any cross-script accented/symbol mojibake token (e.g. "fN3AÅ-}äYyf+Z") condemns the OCR snippet.
+    if (severeMojibakeCount > 0) {
+        return true;
+    }
+    // Pure-ASCII odd alphanumeric token(s): reject garbled/short snippets, but do NOT condemn an entire
+    // long clean prose sentence just because one exotic scientific/code identifier tripped an ASCII heuristic!
+    if (asciiMojibakeCount > 0) {
+        if (cleanLongWordCount < 4) return true;
+        if (asciiMojibakeCount >= 2) return true;
+        if (asciiMojibakeCount * 100 >= totalToks * 20) return true;
     }
 
     if (totalToks >= 4 && mathOpCount == 0 &&
@@ -1167,10 +1321,12 @@ std::string cleanLookupToken(const std::string& rawToken) {
     return {};
 }
 
-bool textLooksLikeSentenceContext(const std::string& sentence, const std::string& word) {
+bool textLooksLikeSentenceContext(const std::string& sentence,
+                                  const std::string& word,
+                                  bool checkOcrGarbled) {
     std::string trimmed = trimAscii(sentence);
     if (trimmed.empty()) return false;
-    if (looksLikeGarbledOcrText(trimmed)) return false;
+    if (checkOcrGarbled && looksLikeGarbledOcrText(trimmed)) return false;
 
     auto stripOuterForCompare = [](const std::string& s) -> std::string {
         std::vector<std::pair<size_t, size_t>> spans;
@@ -1466,7 +1622,8 @@ OcrHit extractHoveredWordAndSentence(const std::vector<OcrLineBox>& lines,
                 if (lc == 'a' || lc == 'e' || lc == 'i' || lc == 'o' || lc == 'u' || lc == 'y') hasVowel = true;
             }
             bool endsHz = (w.size() >= 3 && w[w.size() - 2] == 'H' && w[w.size() - 1] == 'z');
-            bool erraticUpperTail = allAsciiAlpha && maxUpRun >= 2 && loCnt >= 1 && loCnt <= 2 && w.back() != 's' && !endsHz;
+            bool erraticUpperTail = allAsciiAlpha && isAsciiUpper(w[0]) && isAsciiLower(w.back()) &&
+                                    maxUpRun >= 2 && loCnt >= 1 && loCnt <= 2 && w.back() != 's' && !endsHz;
             bool vowellessMixed = allAsciiAlpha && w.size() <= 3 && upCnt >= 1 && loCnt >= 1 && !hasVowel;
             suspectHallucination = (erraticUpperTail || vowellessMixed);
         } else if (w.find('-') != std::string::npos) {
@@ -1496,6 +1653,25 @@ OcrHit extractHoveredWordAndSentence(const std::vector<OcrLineBox>& lines,
                 }
             }
             if (onlyAlphaAndHyphen && segCount >= 2 && allSegsShort && anyUpperSeg) {
+                suspectHallucination = true;
+            }
+        } else {
+            // Erratic alternating-case Arabic/RTL OCR hallucination without hyphens (e.g. "cISjJl", "eJlJl"):
+            // unknown pure-ASCII alpha token with >=2 lower->UPPER transitions ending lowercase on a line
+            // containing zero clean 4+ letter known words.
+            bool allAsciiAlpha = true;
+            int lowerToUpper = 0;
+            bool prevLower = false;
+            for (char c : w) {
+                if (!isAsciiLetter(c)) { allAsciiAlpha = false; break; }
+                if (isAsciiUpper(c)) {
+                    if (prevLower) ++lowerToUpper;
+                    prevLower = false;
+                } else {
+                    prevLower = true;
+                }
+            }
+            if (allAsciiAlpha && lowerToUpper >= 2 && isAsciiLower(w.back())) {
                 suspectHallucination = true;
             }
         }
@@ -1734,6 +1910,7 @@ OcrHit extractHoveredWordAndSentence(const std::vector<OcrLineBox>& lines,
     struct LineJoin {
         bool active = false;
         bool keepHyphen = false;
+        bool isMultiPartCompound = false;
         int prevWordIdx = -1;
         int standaloneHyphenIdx = -1;
         std::string prevStem;
@@ -1768,8 +1945,17 @@ OcrHit extractHoveredWordAndSentence(const std::vector<OcrLineBox>& lines,
         std::string rightClean = cleanLookupToken(nextFirst);
         if (leftClean.empty() || rightClean.empty()) continue;
 
-        bool keepHyphen = false;
-        if (isKnownWord) {
+        // Multi-part hyphenated technical/scientific identifiers broken at a real hyphen
+        // (e.g. "(pAAV9-hSyn-FLEX-" + "iGluSnFR3-v857-SGZ", "pAAV1-...-jRGECO1a-" + "WPRE-SV40"):
+        // keep the hyphen in sentence text and preserve the cursor's exact sub-token instead of collapsing!
+        const bool prevHasInternalHyphen = (j.prevStem.find('-') != std::string::npos);
+        const bool nextHasInternalHyphen = (nextFirst.find('-') != std::string::npos);
+        const char lastStemCh = j.prevStem.empty() ? '\0' : j.prevStem.back();
+        const bool stemEndsUpperOrDigit = isAsciiUpper(lastStemCh) || isAsciiDigit(lastStemCh);
+        const bool isMultiPartCompound = prevHasInternalHyphen || nextHasInternalHyphen || stemEndsUpperOrDigit;
+
+        bool keepHyphen = isMultiPartCompound;
+        if (!keepHyphen && isKnownWord) {
             std::string merged = leftClean + rightClean;
             std::string hyphened = leftClean + "-" + rightClean;
             if (isKnownWord(merged)) {
@@ -1783,6 +1969,7 @@ OcrHit extractHoveredWordAndSentence(const std::vector<OcrLineBox>& lines,
         }
         j.active = true;
         j.keepHyphen = keepHyphen;
+        j.isMultiPartCompound = isMultiPartCompound;
         joins[ci] = std::move(j);
     }
 
@@ -1823,10 +2010,9 @@ OcrHit extractHoveredWordAndSentence(const std::vector<OcrLineBox>& lines,
                 }
                 if (joinedContainsTarget && joinedTokStart != std::string::npos) {
                     std::string combinedRaw = paragraph.substr(joinedTokStart);
-                    std::string combinedClean = cleanLookupToken(combinedRaw);
-                    if (!combinedClean.empty()) {
-                        hit.rawToken = combinedRaw;
-                        hit.word = combinedClean;
+                    if (joins[ci].isMultiPartCompound && !hit.word.empty()) {
+                        // Preserve the exact hovered sub-token inside a multi-part technical compound
+                        // (e.g. hovering "iGluSnFR3" in "(pAAV9-hSyn-FLEX-iGluSnFR3-v857-SGZ").
                         size_t sub = combinedRaw.find(hit.word);
                         if (sub != std::string::npos) {
                             targetStart = joinedTokStart + sub;
@@ -1834,6 +2020,20 @@ OcrHit extractHoveredWordAndSentence(const std::vector<OcrLineBox>& lines,
                         } else {
                             targetStart = joinedTokStart;
                             targetLen = combinedRaw.size();
+                        }
+                    } else {
+                        std::string combinedClean = cleanLookupToken(combinedRaw);
+                        if (!combinedClean.empty()) {
+                            hit.rawToken = combinedRaw;
+                            hit.word = combinedClean;
+                            size_t sub = combinedRaw.find(hit.word);
+                            if (sub != std::string::npos) {
+                                targetStart = joinedTokStart + sub;
+                                targetLen = hit.word.size();
+                            } else {
+                                targetStart = joinedTokStart;
+                                targetLen = combinedRaw.size();
+                            }
                         }
                     }
                     joinedContainsTarget = false;

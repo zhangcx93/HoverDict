@@ -1084,7 +1084,7 @@ public:
                     if (healthy) {
                         std::vector<uint8_t> jpg;
                         if (ScreenCapture::encodeRoiWithCursorMarkerJpeg(
-                                img, jpg, 1152, 85, nullptr, VlmCropMode::VisualScene, 720)) {
+                                img, jpg, 1152, 85, nullptr, VlmCropMode::VisionFallback, 720)) {
                             AppConfig c = cfg_;
                             c.sourceLanguages = opts.sourceLanguages;
                             c.targetLanguage = "English";
@@ -1354,6 +1354,257 @@ public:
                       " aiHasSent=" + std::to_string(ai.hasSentence()) +
                       " noBox=" + std::to_string(popupNoSentBox) +
                       " meaning='" + ai.contextMeaning + "'");
+            }
+
+            // (4) Real-world cross-lingual word-order inversion highlight alignment regression:
+            //     "...functionally selective for task-outcome." -> highlight MUST cover 任务/结果, NEVER 选择性!
+            if (healthy) {
+                const wchar_t* paperCls = L"HoverDict_QaPaperHighlightWnd";
+                WNDCLASSEXW pwc{};
+                pwc.cbSize = sizeof(pwc);
+                pwc.lpfnWndProc = [](HWND h, UINT m, WPARAM w, LPARAM l) -> LRESULT {
+                    if (m == WM_PAINT) {
+                        PAINTSTRUCT ps{};
+                        HDC dc = BeginPaint(h, &ps);
+                        RECT rc{};
+                        GetClientRect(h, &rc);
+                        HBRUSH bg = CreateSolidBrush(RGB(252, 252, 252));
+                        FillRect(dc, &rc, bg);
+                        DeleteObject(bg);
+                        SetBkMode(dc, TRANSPARENT);
+                        SetTextColor(dc, RGB(18, 22, 28));
+                        HFONT f = CreateFontW(-24, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                              DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Georgia");
+                        HGDIOBJ old = SelectObject(dc, f);
+                        RECT tr{ 36, 36, rc.right - 36, rc.bottom - 36 };
+                        const wchar_t* txt =
+                            L"Surprisingly, among synapses with the poorest population coupling, a second\r\n"
+                            L"population of coactive synapses was discovered that was also associated with\r\n"
+                            L"tuft spikes and functionally selective for task-outcome.";
+                        DrawTextW(dc, txt, -1, &tr, DT_LEFT | DT_TOP | DT_WORDBREAK);
+                        SelectObject(dc, old);
+                        DeleteObject(f);
+                        EndPaint(h, &ps);
+                        return 0;
+                    }
+                    return DefWindowProcW(h, m, w, l);
+                };
+                pwc.hInstance = hInst_;
+                pwc.lpszClassName = paperCls;
+                RegisterClassExW(&pwc);
+
+                HWND paperWnd = CreateWindowExW(WS_EX_TOPMOST, paperCls, L"Neuroscience Paper - PDF",
+                                                WS_POPUP | WS_VISIBLE,
+                                                160, 140, 920, 210, nullptr, nullptr, hInst_, nullptr);
+                UpdateWindow(paperWnd);
+                pumpMessages(140);
+
+                HDC dc = GetDC(paperWnd);
+                HFONT f = CreateFontW(-24, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                      DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Georgia");
+                HGDIOBJ old = SelectObject(dc, f);
+                TEXTMETRICW tm{};
+                GetTextMetricsW(dc, &tm);
+                SIZE preSz{}, tokSz{};
+                const wchar_t* line3Pre = L"tuft spikes and functionally selective for ";
+                const wchar_t* line3Tok = L"task-outcome";
+                GetTextExtentPoint32W(dc, line3Pre, static_cast<int>(wcslen(line3Pre)), &preSz);
+                GetTextExtentPoint32W(dc, line3Tok, static_cast<int>(wcslen(line3Tok)), &tokSz);
+                SelectObject(dc, old);
+                DeleteObject(f);
+                ReleaseDC(paperWnd, dc);
+
+                int tx = 160 + 36 + preSz.cx + tokSz.cx / 2;
+                int ty = 140 + 36 + tm.tmHeight * 2 + tm.tmHeight / 2;
+
+                CapturedImage pImg;
+                OcrHit pHit;
+                AiExplainResult pAi;
+                if (capture_.captureAroundCursor(tx, ty, pImg)) {
+                    OcrPickupOptions opts;
+                    opts.sourceLanguages = { "en", "zh" };
+                    pHit = ocr_.recognizeAtCursor(pImg, [this](const std::string& w) {
+                        return dictMgr_.lookup(w).found;
+                    }, opts);
+                    std::vector<uint8_t> jpg;
+                    const VlmCropMode cm = pHit.hasSentenceContext ? VlmCropMode::ProseParagraph : VlmCropMode::VisualScene;
+                    if (ScreenCapture::encodeRoiWithCursorMarkerJpeg(
+                            pImg, jpg, 1152, 85,
+                            (cm == VlmCropMode::ProseParagraph && !pHit.paragraphRect.empty()) ? &pHit.paragraphRect : nullptr,
+                            cm, 720)) {
+                        AppConfig c = cfg_;
+                        c.sourceLanguages = { "en", "zh" };
+                        c.targetLanguage = "Simplified Chinese";
+                        pAi = AiClient::explainAndTranslate(c, pHit, jpg, nullptr, &pImg.context);
+                    }
+                }
+
+                std::string hlStr;
+                if (!pAi.translation.highlights.empty()) {
+                    const auto& sp = pAi.translation.highlights[0];
+                    if (sp.start + sp.length <= pAi.translation.text.size()) {
+                        hlStr = pAi.translation.text.substr(sp.start, sp.length);
+                    }
+                }
+                bool ocrTaskOk = pHit.found && toLowerAscii(pHit.word) == "task-outcome" && pHit.hasSentenceContext;
+                bool notWrongNeighbor = !hlStr.empty() &&
+                    hlStr.find("\xE9\x80\x89\xE6\x8B\xA9") == std::string::npos; // Must NOT highlight 选择 / 选择性!
+                bool matchesTaskOutcome =
+                    hlStr.find("\xE4\xBB\xBB\xE5\x8A\xA1") != std::string::npos || // 任务
+                    hlStr.find("\xE7\xBB\x93\xE6\x9E\x9C") != std::string::npos || // 结果
+                    toLowerAscii(hlStr).find("task") != std::string::npos;
+
+                if (pAi.ok) {
+                    AppConfig c = cfg_; c.uiLanguage = "zh-Hans"; c.targetLanguage = "Simplified Chinese"; c.theme = "light";
+                    DictEntry de = dictMgr_.lookup(pHit.word);
+                    if (!de.found) { de.headword = pHit.word; de.queriedWord = pHit.word; }
+                    popup_.showOffline(43, de, pHit, pImg, c, true);
+                    popup_.applyAiResult(43, pAi);
+                    popup_.finishAnimationsNow();
+                    popup_.saveCardSnapshotPng(outDir + L"\\qa_43_highlight_task_outcome_light.png", 0xF1F3F7);
+                    popup_.hide();
+                }
+
+                check("Highlight alignment on word-order inversion ('selective for task-outcome')",
+                      ocrTaskOk && pAi.ok && notWrongNeighbor && matchesTaskOutcome,
+                      "ocr='" + pHit.word + "' hl='" + hlStr + "' tr='" + pAi.translation.text +
+                      "' meaning='" + pAi.contextMeaning + "'");
+
+                DestroyWindow(paperWnd);
+                pumpMessages(50);
+            }
+
+            // (5) Real-world scientific/biomedical identifier pickup & full sentence translation regression:
+            //     Hovering "iGluSnFR3" and "included" inside dense neuroscience PDF prose MUST succeed via fast
+            //     WinRT OCR with hasSentenceContext=true AND render the full sentence + translation box!
+            {
+                const wchar_t* sciCls = L"HoverDict_QaSciPaperWnd";
+                WNDCLASSEXW swc{};
+                swc.cbSize = sizeof(swc);
+                swc.lpfnWndProc = [](HWND h, UINT m, WPARAM w, LPARAM l) -> LRESULT {
+                    if (m == WM_PAINT) {
+                        PAINTSTRUCT ps{};
+                        HDC dc = BeginPaint(h, &ps);
+                        RECT rc{};
+                        GetClientRect(h, &rc);
+                        HBRUSH bg = CreateSolidBrush(RGB(252, 252, 252));
+                        FillRect(dc, &rc, bg);
+                        DeleteObject(bg);
+                        SetBkMode(dc, TRANSPARENT);
+                        SetTextColor(dc, RGB(18, 22, 28));
+                        HFONT f = CreateFontW(-22, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                              DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Georgia");
+                        HGDIOBJ old = SelectObject(dc, f);
+                        RECT tr{ 36, 32, rc.right - 36, rc.bottom - 32 };
+                        const wchar_t* txt =
+                            L"Cre-dependent adeno-associated viral vectors (pAAV9-hSyn-FLEX-\r\n"
+                            L"iGluSnFR3-v857-SGZ 175182, pAAV1-Syn-Flex-NES-jRGECO1a-\r\n"
+                            L"WPRE-SV40 100853; Addgene) were injected into ALM. Two mice\r\n"
+                            L"(n = 12 sessions) were only injected with iGluSnFR3 and were included\r\n"
+                            L"in some analyses. Three 100 nl injections were delivered in a pattern.";
+                        DrawTextW(dc, txt, -1, &tr, DT_LEFT | DT_TOP | DT_WORDBREAK);
+                        SelectObject(dc, old);
+                        DeleteObject(f);
+                        EndPaint(h, &ps);
+                        return 0;
+                    }
+                    return DefWindowProcW(h, m, w, l);
+                };
+                swc.hInstance = hInst_;
+                swc.lpszClassName = sciCls;
+                RegisterClassExW(&swc);
+
+                HWND sciWnd = CreateWindowExW(WS_EX_TOPMOST, sciCls, L"Zotero - Neuroscience Paper.pdf",
+                                              WS_POPUP | WS_VISIBLE,
+                                              150, 140, 880, 230, nullptr, nullptr, hInst_, nullptr);
+                UpdateWindow(sciWnd);
+                pumpMessages(140);
+
+                HDC dc = GetDC(sciWnd);
+                HFONT f = CreateFontW(-22, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                      DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Georgia");
+                HGDIOBJ old = SelectObject(dc, f);
+                TEXTMETRICW tm{};
+                GetTextMetricsW(dc, &tm);
+                SIZE preGlu{}, tokGlu{}, preInc{}, tokInc{};
+                const wchar_t* l4PreGlu = L"(n = 12 sessions) were only injected with ";
+                const wchar_t* l4TokGlu = L"iGluSnFR3";
+                const wchar_t* l4PreInc = L"(n = 12 sessions) were only injected with iGluSnFR3 and were ";
+                const wchar_t* l4TokInc = L"included";
+                GetTextExtentPoint32W(dc, l4PreGlu, static_cast<int>(wcslen(l4PreGlu)), &preGlu);
+                GetTextExtentPoint32W(dc, l4TokGlu, static_cast<int>(wcslen(l4TokGlu)), &tokGlu);
+                GetTextExtentPoint32W(dc, l4PreInc, static_cast<int>(wcslen(l4PreInc)), &preInc);
+                GetTextExtentPoint32W(dc, l4TokInc, static_cast<int>(wcslen(l4TokInc)), &tokInc);
+                SelectObject(dc, old);
+                DeleteObject(f);
+                ReleaseDC(sciWnd, dc);
+
+                int gx = 150 + 36 + preGlu.cx + tokGlu.cx / 2;
+                int gy = 140 + 32 + tm.tmHeight * 3 + tm.tmHeight / 2;
+                int ix = 150 + 36 + preInc.cx + tokInc.cx / 2;
+                int iy = gy;
+
+                CapturedImage sImg, incImg;
+                OcrHit sHit, incHit;
+                AiExplainResult sAi;
+                OcrPickupOptions opts;
+                opts.sourceLanguages = { "en", "zh" };
+                if (capture_.captureAroundCursor(gx, gy, sImg)) {
+                    sHit = ocr_.recognizeAtCursor(sImg, [this](const std::string& w) {
+                        return dictMgr_.lookup(w).found;
+                    }, opts);
+                    if (healthy) {
+                        std::vector<uint8_t> jpg;
+                        const VlmCropMode cm = sHit.found
+                            ? (sHit.hasSentenceContext ? VlmCropMode::ProseParagraph : VlmCropMode::VisualScene)
+                            : VlmCropMode::VisionFallback;
+                        if (ScreenCapture::encodeRoiWithCursorMarkerJpeg(
+                                sImg, jpg, 1152, 85,
+                                (cm == VlmCropMode::ProseParagraph && !sHit.paragraphRect.empty()) ? &sHit.paragraphRect : nullptr,
+                                cm, 720)) {
+                            AppConfig c = cfg_;
+                            c.sourceLanguages = { "en", "zh" };
+                            c.targetLanguage = "Simplified Chinese";
+                            sAi = AiClient::explainAndTranslate(c, sHit, jpg, nullptr, &sImg.context);
+                        }
+                    }
+                }
+                if (capture_.captureAroundCursor(ix, iy, incImg)) {
+                    incHit = ocr_.recognizeAtCursor(incImg, [this](const std::string& w) {
+                        return dictMgr_.lookup(w).found;
+                    }, opts);
+                }
+
+                bool ocrGluOk = sHit.found && sHit.word == "iGluSnFR3" && sHit.hasSentenceContext &&
+                                sHit.sentence.find("Two mice") != std::string::npos &&
+                                sHit.sentence.find("analyses") != std::string::npos;
+                bool ocrIncOk = incHit.found && toLowerAscii(incHit.word) == "included" && incHit.hasSentenceContext &&
+                                incHit.sentence.find("iGluSnFR3") != std::string::npos;
+                bool aiFullSentOk = !healthy || (sAi.ok && sAi.hasSentence() &&
+                                                 !sAi.sentence.text.empty() && !sAi.translation.text.empty());
+                bool popupHasBox = true;
+                if (healthy && sAi.ok) {
+                    AppConfig c = cfg_; c.uiLanguage = "zh-Hans"; c.targetLanguage = "Simplified Chinese"; c.theme = "light";
+                    DictEntry de = dictMgr_.lookup(sHit.word);
+                    if (!de.found) { de.headword = sHit.word; de.queriedWord = sHit.word; }
+                    popup_.showOffline(44, de, sHit, sImg, c, true);
+                    popup_.applyAiResult(44, sAi);
+                    popup_.finishAnimationsNow();
+                    popupHasBox = popup_.hasSentenceBox();
+                    popup_.saveCardSnapshotPng(outDir + L"\\qa_44_scientific_iglusnfr3_light.png", 0xF1F3F7);
+                    popup_.hide();
+                }
+
+                check("Scientific identifier OCR + full sentence translation ('iGluSnFR3' & 'included')",
+                      ocrGluOk && ocrIncOk && aiFullSentOk && popupHasBox,
+                      "ocrGlu='" + sHit.word + "' sentCtx=" + std::to_string(sHit.hasSentenceContext) +
+                      " ocrInc='" + incHit.word + "' incSentCtx=" + std::to_string(incHit.hasSentenceContext) +
+                      " aiWord='" + sAi.word + "' hasSent=" + std::to_string(sAi.hasSentence()) +
+                      " box=" + std::to_string(popupHasBox) +
+                      " tr='" + sAi.translation.text + "'");
+
+                DestroyWindow(sciWnd);
+                pumpMessages(50);
             }
 
             DestroyWindow(ctxWnd);
@@ -1814,7 +2065,7 @@ private:
 
                 std::vector<uint8_t> jpeg;
                 bool encoded = ScreenCapture::encodeRoiWithCursorMarkerJpeg(
-                    img, jpeg, 1152, 85, nullptr, VlmCropMode::VisualScene, 720);
+                    img, jpeg, 1152, 85, nullptr, VlmCropMode::VisionFallback, 720);
                 if (encoded && !cancelFlag->load(std::memory_order_acquire)) {
                     AiExplainResult aiRes = AiClient::explainAndTranslate(
                         cfgSnap, hit, jpeg, cancelFlag.get(), &img.context);

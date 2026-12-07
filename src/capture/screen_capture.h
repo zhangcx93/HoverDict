@@ -14,7 +14,8 @@ namespace hoverdict {
 
 enum class VlmCropMode {
     ProseParagraph = 0, // Word sits in a sentence/paragraph: keep full paragraph crisp + generous visual margins
-    VisualScene = 1     // UI button/menu/icon/game HUD/desktop/fallback: preserve broad visual scene around cursor
+    VisualScene = 1,    // Confirmed UI button/menu/icon/game HUD/desktop: preserve broad visual scene around cursor
+    VisionFallback = 2  // WinRT OCR missed (tiny PDF/unselected script/stylized text): balanced sharper 960x520 DIP crop
 };
 
 class ScreenCapture {
