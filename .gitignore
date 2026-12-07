@@ -1,0 +1,57 @@
+# Build outputs
+build/
+out/
+cmake-build-*/
+x64/
+Win32/
+
+# Compiled binaries & intermediate artifacts
+*.obj
+*.o
+*.pch
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.dll
+*.exe
+*.exe.manifest
+*.res
+*.idb
+*.tlog
+*.lastbuildstate
+*.bin
+
+# Portable release & large runtime assets
+release/
+dicts/
+models/
+runtime/
+*.gguf
+*.hdict
+*.mdx
+*.mdd
+*.dict
+*.dict.dz
+*.idx
+*.idx.gz
+*.ifo
+
+# Local runtime configuration & logs (keep config.example.json tracked)
+config.json
+*.log
+
+# Python tooling
+__pycache__/
+*.py[cod]
+.venv/
+
+# IDE & OS
+.vs/
+.vscode/
+*.user
+*.suo
+CMakeUserPresets.json
+Thumbs.db
+desktop.ini
+.DS_Store

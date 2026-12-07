@@ -1,0 +1,57 @@
+#pragma once
+
+#include "common/types.h"
+#include <atomic>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace hoverdict {
+
+// Parses `[[highlighted]]` markers (and `**highlighted**` fallback) into clean UTF-8 text + byte spans.
+HighlightedText parseHighlightMarkers(const std::string& markedText);
+
+// Highlights occurrences of `word` inside plain sentence text (case-insensitive whole-word match).
+HighlightedText highlightWordInSentence(const std::string& sentence, const std::string& word);
+
+// Strips <think>...</think> and ```json ... ``` fences and extracts the outermost JSON object string.
+std::string extractJsonFromLlmOutput(const std::string& llmText);
+
+// Sanitizes a model-returned target word (strips stray [[...]] markers, outer quotes/punctuation,
+// and rejects multiline or full-sentence hallucinations). Returns empty string if invalid.
+std::string sanitizeAiWord(const std::string& rawWord);
+
+// Decides whether the bigger model's `aiWord` should replace the initial fast-OCR word & dictionary entry.
+bool shouldReplaceOcrWordWithAiWord(const std::string& ocrWord,
+                                    const DictEntry& initialDict,
+                                    const std::string& aiWord,
+                                    const std::string& aiSentence = "");
+
+// Parses structured JSON output from an AI model into AiExplainResult.
+bool parseAiExplainJson(const std::string& rawLlm,
+                        const OcrHit& ocrHit,
+                        AiExplainResult& out);
+
+class AiClient {
+public:
+    // Executes contextual word explanation + full-sentence extraction & highlighted translation
+    // according to `cfg.ai.mode` ("local_vlm", "local_split", "openai_api").
+    static AiExplainResult explainAndTranslate(const AppConfig& cfg,
+                                               const OcrHit& ocrHit,
+                                               const std::vector<uint8_t>& markedRoiJpeg,
+                                               const std::atomic<bool>* cancelFlag = nullptr);
+
+    // Translates or explains free-form typed text (single word or full sentence) from the Main UI.
+    static AiExplainResult explainOrTranslateText(const AppConfig& cfg,
+                                                  const std::string& inputText,
+                                                  const std::atomic<bool>* cancelFlag = nullptr);
+
+    // Quick connection test for Settings dialog (cooperatively cancellable).
+    static bool testConnection(const std::string& endpoint,
+                               const std::string& model,
+                               const std::string& apiKey,
+                               std::string& outMessage,
+                               const std::atomic<bool>* cancelFlag = nullptr);
+};
+
+} // namespace hoverdict

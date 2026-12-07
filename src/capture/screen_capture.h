@@ -1,0 +1,64 @@
+#pragma once
+
+#include "common/types.h"
+
+#include <d3d11.h>
+#include <dxgi1_5.h>
+#include <wrl/client.h>
+#include <atomic>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace hoverdict {
+
+class ScreenCapture {
+public:
+    ScreenCapture();
+    ~ScreenCapture();
+
+    // Captures a generous ROI around physical screen point (cursorX, cursorY)
+    // without freezing or interrupting the desktop or fullscreen game.
+    bool captureAroundCursor(int cursorX, int cursorY, CapturedImage& outImg);
+
+    // Must be called on WM_DISPLAYCHANGE / HDR / resolution / DPI topology changes
+    // to cleanly tear down stale DXGI duplication and D3D11 device state.
+    void invalidate();
+
+    // Encodes `img` to JPEG in memory with a crisp hollow cursor indicator ring
+    // drawn at the cursor position so a Vision LLM knows the exact hovered word.
+    // When `focusScreenRect` (e.g. OCR paragraph bounds) is provided, crops tightly around
+    // that paragraph + cursor so full wide lines stay sharp without wasting resolution on margins.
+    static bool encodeRoiWithCursorMarkerJpeg(const CapturedImage& img,
+                                              std::vector<uint8_t>& outJpeg,
+                                              int maxWidth = 1088,
+                                              int jpegQuality = 85,
+                                              const RectI* focusScreenRect = nullptr);
+
+private:
+    bool ensureDuplicatorForMonitor(HMONITOR hMon, const std::wstring& deviceName);
+    void releaseDuplicator(bool resetDevice = false);
+    bool copyTextureRoiToImage(ID3D11Texture2D* srcTex, const RectI& roi, CapturedImage& outImg);
+    bool tryCaptureDxgi(const RectI& roi, CapturedImage& outImg);
+    bool tryCopyRecentCachedFullscreenFrame(const RectI& roi, CapturedImage& outImg);
+    bool captureBitBlt(const RectI& roi, CapturedImage& outImg);
+    bool captureWindowFallback(int cursorX, int cursorY, const RectI& roi, CapturedImage& outImg);
+
+    std::mutex mu_;
+    std::atomic<uint64_t> invalidGen_{ 0 };
+    uint64_t appliedGen_ = 0;
+    Microsoft::WRL::ComPtr<ID3D11Device> device_;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
+    Microsoft::WRL::ComPtr<IDXGIOutputDuplication> duplication_;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> cachedFrame_;
+    DXGI_FORMAT cachedFormat_ = DXGI_FORMAT_UNKNOWN;
+    std::wstring activeDeviceName_;
+    RectI outputDesktopRect_{};
+    int outputWidth_ = 0;
+    int outputHeight_ = 0;
+    bool hasCachedFrame_ = false;
+    uint64_t cachedFrameTick_ = 0;
+    HWND cachedFullscreenHwnd_ = nullptr;
+};
+
+} // namespace hoverdict

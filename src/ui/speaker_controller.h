@@ -1,0 +1,80 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+
+namespace hoverdict {
+
+enum class SpeakTarget {
+    None,
+    Word,
+    Sentence
+};
+
+// Shared speaker playback state machine for PopupWindow and MainWindow.
+// - Word speaker: clicking always speaks / re-speaks the word.
+// - Sentence speaker: clicking while sentence playback/synthesis is active stops speaking;
+//   otherwise starts speaking the contextual sentence.
+// - Monotonic TTS generation IDs ensure stale async end/start notifications from interrupted
+//   or other-window utterances never corrupt the active target or trigger the wrong speaker icon.
+struct SpeakerController {
+    uint64_t activeGen = 0;
+    SpeakTarget target = SpeakTarget::None;
+    bool speaking = false;
+
+    bool isWordPulsing() const {
+        return speaking && target == SpeakTarget::Word;
+    }
+
+    bool isSentencePulsing() const {
+        return speaking && target == SpeakTarget::Sentence;
+    }
+
+    bool isSentenceActive() const {
+        return activeGen != 0 && target == SpeakTarget::Sentence;
+    }
+
+    template <typename SpeakFn>
+    bool clickWord(const std::string& word, SpeakFn&& speakFn) {
+        if (word.empty()) return false;
+        const uint64_t gen = speakFn(word);
+        activeGen = gen;
+        target = (gen != 0) ? SpeakTarget::Word : SpeakTarget::None;
+        speaking = false;
+        return gen != 0;
+    }
+
+    template <typename SpeakFn, typename StopFn>
+    bool clickSentence(const std::string& sentence, SpeakFn&& speakFn, StopFn&& stopFn) {
+        if (isSentenceActive()) {
+            reset();
+            stopFn();
+            return false;
+        }
+        if (sentence.empty()) return false;
+        const uint64_t gen = speakFn(sentence);
+        activeGen = gen;
+        target = (gen != 0) ? SpeakTarget::Sentence : SpeakTarget::None;
+        speaking = false;
+        return gen != 0;
+    }
+
+    bool onTtsState(uint64_t gen, bool isSpeaking) {
+        if (gen == 0 || gen != activeGen) return false;
+        if (isSpeaking) {
+            if (speaking) return false;
+            speaking = true;
+            return true;
+        }
+        reset();
+        return true;
+    }
+
+    void reset() {
+        activeGen = 0;
+        target = SpeakTarget::None;
+        speaking = false;
+    }
+};
+
+} // namespace hoverdict
