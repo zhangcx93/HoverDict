@@ -357,32 +357,48 @@ bool SettingsWindow::handleGeneralOrDictAction(const ClickTarget& ct) {
             return true;
         case ACT_SOURCE_LANG_CHIP: {
             if (!ct.strArg.empty()) {
+                bool changed = false;
                 auto it = std::find(sourceLanguages_.begin(), sourceLanguages_.end(), ct.strArg);
                 if (it != sourceLanguages_.end()) {
-                    if (sourceLanguages_.size() > 1) sourceLanguages_.erase(it);
+                    if (sourceLanguages_.size() > 1) { sourceLanguages_.erase(it); changed = true; }
                 } else {
                     sourceLanguages_.push_back(ct.strArg);
+                    changed = true;
                 }
-                InvalidateRect(hwnd_, nullptr, FALSE);
+                if (changed) {
+                    footerNotice_.clear();
+                    InvalidateRect(hwnd_, nullptr, FALSE);
+                }
             }
             return true;
         }
         case ACT_THEME_SEG:
-            if (ct.index >= 0 && ct.index <= 2) { themeIdx_ = ct.index; updateThemeVisuals(); }
+            if (ct.index >= 0 && ct.index <= 2 && ct.index != themeIdx_) {
+                themeIdx_ = ct.index;
+                footerNotice_.clear();
+                updateThemeVisuals();
+            }
             return true;
         case ACT_TTS_ACCENT_SEG:
-            if (ct.index == 0 || ct.index == 1) { ttsAccentIdx_ = ct.index; InvalidateRect(hwnd_, nullptr, FALSE); }
+            if ((ct.index == 0 || ct.index == 1) && ct.index != ttsAccentIdx_) {
+                ttsAccentIdx_ = ct.index;
+                footerNotice_.clear();
+                InvalidateRect(hwnd_, nullptr, FALSE);
+            }
             return true;
         case ACT_TOGGLE_PREFETCH:
             prefetchOn_ = !prefetchOn_;
+            footerNotice_.clear();
             InvalidateRect(hwnd_, nullptr, FALSE);
             return true;
         case ACT_TOGGLE_AUTOREAD:
             autoRead_ = !autoRead_;
+            footerNotice_.clear();
             InvalidateRect(hwnd_, nullptr, FALSE);
             return true;
         case ACT_TOGGLE_AUTODISMISS:
             autoDismiss_ = !autoDismiss_;
+            footerNotice_.clear();
             InvalidateRect(hwnd_, nullptr, FALSE);
             return true;
         case ACT_RUN_SETUP_GUIDE: {
@@ -407,6 +423,7 @@ bool SettingsWindow::handleGeneralOrDictAction(const ClickTarget& ct) {
                 dictList_.push_back(std::move(p));
                 dictFileSizes_.push_back(sz);
                 selectedDictIdx_ = static_cast<int>(dictList_.size()) - 1;
+                footerNotice_.clear();
                 computeLayout();
                 InvalidateRect(hwnd_, nullptr, FALSE);
             }
@@ -421,6 +438,7 @@ bool SettingsWindow::handleGeneralOrDictAction(const ClickTarget& ct) {
                 if (selectedDictIdx_ >= static_cast<int>(dictList_.size())) {
                     selectedDictIdx_ = static_cast<int>(dictList_.size()) - 1;
                 }
+                footerNotice_.clear();
                 computeLayout();
                 InvalidateRect(hwnd_, nullptr, FALSE);
             }
@@ -432,6 +450,7 @@ bool SettingsWindow::handleGeneralOrDictAction(const ClickTarget& ct) {
                     std::swap(dictFileSizes_[selectedDictIdx_], dictFileSizes_[selectedDictIdx_ - 1]);
                 }
                 --selectedDictIdx_;
+                footerNotice_.clear();
                 InvalidateRect(hwnd_, nullptr, FALSE);
             }
             return true;
@@ -442,6 +461,7 @@ bool SettingsWindow::handleGeneralOrDictAction(const ClickTarget& ct) {
                     std::swap(dictFileSizes_[selectedDictIdx_], dictFileSizes_[selectedDictIdx_ + 1]);
                 }
                 ++selectedDictIdx_;
+                footerNotice_.clear();
                 InvalidateRect(hwnd_, nullptr, FALSE);
             }
             return true;

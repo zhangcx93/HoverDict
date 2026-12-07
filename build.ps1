@@ -9,6 +9,17 @@ $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $BuildDir = Join-Path $Root "build"
 
+function Stop-RunningHoverDict {
+    $procs = Get-Process -Name "HoverDict" -ErrorAction SilentlyContinue
+    if ($procs) {
+        Write-Host "Stopping running HoverDict instance(s)..." -ForegroundColor Yellow
+        $procs | Stop-Process -Force -ErrorAction SilentlyContinue
+        $procs | Wait-Process -Timeout 5 -ErrorAction SilentlyContinue
+    }
+}
+
+Stop-RunningHoverDict
+
 # Guard against CMake/NMake keeping a stale .obj after a failed compile removes its .obj.d,
 # which otherwise silently breaks header dependency tracking and causes ODR layout mismatches.
 $cmakeFilesDir = Join-Path $BuildDir "CMakeFiles"
@@ -40,6 +51,7 @@ $exe = Join-Path $BuildDir "HoverDict.exe"
 if (Test-Path $exe) {
     $relDir = Join-Path $Root "release"
     if (Test-Path $relDir) {
+        Stop-RunningHoverDict
         Copy-Item $exe (Join-Path $relDir "HoverDict.exe") -Force
     }
     $sizeKB = [math]::Round((Get-Item $exe).Length / 1024, 1)

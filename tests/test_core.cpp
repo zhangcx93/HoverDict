@@ -1851,7 +1851,7 @@ static void testNonBlockingRuntimeHelpers() {
 void testI18nAndDefaults() {
     // 1) All 13 major UI languages have non-empty strings across core StrIds
     const StrId keyIds[] = {
-        StrId::Ok, StrId::Cancel, StrId::SaveAndApply, StrId::Settings,
+        StrId::Ok, StrId::Cancel, StrId::Close, StrId::SaveAndApply, StrId::SetFooterSaved, StrId::Settings,
         StrId::TraySetupGuide, StrId::PopupFallbackTitle, StrId::PopupFallbackLoading,
         StrId::PopupFallbackFailed, StrId::PopupAiHeader, StrId::SetLblUiLanguage,
         StrId::SetLblSourceLanguages, StrId::SetLblTargetLanguage, StrId::OnbWindowTitle,

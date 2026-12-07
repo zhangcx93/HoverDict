@@ -55,6 +55,9 @@ public:
     void selectProviderForQa(int providerIndex);
     void openAdvancedModalForQa(bool open);
     void openDictCatalogModalForQa(bool open);
+    bool hasPendingChanges() const;
+    bool clickSaveForQa();
+    void toggleAutoReadForQa();
 
 private:
     enum class Tab {
@@ -161,6 +164,7 @@ private:
 
     // Target helpers shared across tab files
     void addTarget(int kind, const RectF& r, bool sticky = false, int idx = -1, std::string arg = {});
+    bool isTargetEnabled(const ClickTarget& ct) const;
     bool isTargetHovered(int kind, int idx = -1, const std::string& arg = "") const;
     std::vector<ui::SegmentItem> collectSegments(int actionKind, int count) const;
 
@@ -289,6 +293,8 @@ private:
 
     std::wstring footerNotice_;
     int footerNoticeKind_ = 0;
+    bool suppressEditChange_ = false;
+    bool deletedActiveModel_ = false;
 
     bool dark_ = true;
     float dpiScale_ = 1.0f;

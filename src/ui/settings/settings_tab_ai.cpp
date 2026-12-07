@@ -413,6 +413,7 @@ bool SettingsWindow::handleAiSetupAction(const ClickTarget& ct) {
                 ui::setEditTextUtf8(edExtEndpoint_, ep[ct.index].endpoint);
                 if (ep[ct.index].model[0] != '\0') ui::setEditTextUtf8(edExtModel_, ep[ct.index].model);
                 saveExternalEditsToConfig();
+                footerNotice_.clear();
                 InvalidateRect(hwnd_, nullptr, FALSE);
             }
             return true;
@@ -428,6 +429,7 @@ bool SettingsWindow::handleAiSetupAction(const ClickTarget& ct) {
                 ui::setEditTextUtf8(edCloudEndpoint_, cp[ct.index].endpoint);
                 ui::setEditTextUtf8(edCloudModel_, cp[ct.index].model);
                 saveCloudEditsToConfig();
+                footerNotice_.clear();
                 InvalidateRect(hwnd_, nullptr, FALSE);
             }
             return true;

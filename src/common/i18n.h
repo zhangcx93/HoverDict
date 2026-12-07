@@ -331,6 +331,7 @@ enum class StrId : uint16_t {
 
     // Footer, Pipeline, Dropdowns & Statuses
     SetFooterDefaultTip,
+    SetFooterSaved,
     SetFooterDownloadingFmt,     // "Downloading {0}  {1}%"
     SetFooterRemovingFmt,        // "Removing {0}..."
     SetFooterDownloadedModelFmt, // "Downloaded {0} — select it in AI Setup"

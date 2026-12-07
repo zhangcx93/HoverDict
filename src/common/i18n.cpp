@@ -270,6 +270,7 @@ LangTable buildEn() {
     setStr(t, StrId::OnbStep2BrowseAllBtn, "Browse All Dictionaries (Source \xE2\x86\x92 Target)...");
 
     setStr(t, StrId::SetFooterDefaultTip, "Changes apply after clicking Save & Apply");
+    setStr(t, StrId::SetFooterSaved, "Settings saved and applied");
     setStr(t, StrId::SetFooterDownloadingFmt, "Downloading {0}  {1}%");
     setStr(t, StrId::SetFooterRemovingFmt, "Removing {0}...");
     setStr(t, StrId::SetFooterDownloadedModelFmt, "Downloaded {0} — select it in AI Setup");
@@ -642,6 +643,7 @@ LangTable buildZhHans() {
     setStr(t, StrId::OnbStep2BrowseAllBtn, "按源语言 / 目标语言浏览全部词典...");
 
     setStr(t, StrId::SetFooterDefaultTip, "修改将在点击“保存并应用”后生效");
+    setStr(t, StrId::SetFooterSaved, "设置已保存并应用");
     setStr(t, StrId::SetFooterDownloadingFmt, "正在下载 {0}  {1}%");
     setStr(t, StrId::SetFooterRemovingFmt, "正在移除 {0}...");
     setStr(t, StrId::SetFooterDownloadedModelFmt, "已下载 {0} — 请在“AI 配置”中选用");
@@ -841,6 +843,7 @@ LangTable buildZhHant() {
     setStr(t, StrId::OnbBtnStart, "開始使用 HoverDict");
     setStr(t, StrId::OnbStep2BrowseAllBtn, "按來源語言 / 目標語言瀏覽全部詞典...");
     setStr(t, StrId::SetFooterDefaultTip, "變更將在點擊「儲存並套用」後生效");
+    setStr(t, StrId::SetFooterSaved, "設定已儲存並套用");
     setStr(t, StrId::DlgDictTitle, "下載離線詞典");
     setStr(t, StrId::DlgDictSub, "選擇來源語言與目標語言，瀏覽並一鍵下載開源離線詞典。");
     setStr(t, StrId::DlgDictSourceLang, "來源語言（查詢詞）");
@@ -1053,6 +1056,7 @@ LangTable buildTr() {
     setStr(t, StrId::OnbStep2BrowseAllBtn, "Tüm Sözlüklere Göz At (Kaynak \xE2\x86\x92 Hedef)...");
 
     setStr(t, StrId::SetFooterDefaultTip, "Değişiklikler Kaydet ve Uygula'ya tıklayınca geçerli olur");
+    setStr(t, StrId::SetFooterSaved, "Ayarlar kaydedildi ve uygulandı");
     setStr(t, StrId::SetFooterDownloadingFmt, "İndiriliyor: {0}  %{1}");
     setStr(t, StrId::SetFooterRemovingFmt, "Kaldırılıyor: {0}...");
     setStr(t, StrId::SetFooterDownloadedModelFmt, "{0} indirildi — AI Kurulumu'ndan seçebilirsiniz");
@@ -1244,6 +1248,7 @@ LangTable buildJa() {
     setStr(t, StrId::SetLblSourceLanguages, "優先読取言語（複数選択）");
     setStr(t, StrId::SetLblTargetLanguage, "翻訳先言語");
     setStr(t, StrId::SetBtnRunSetupGuide, "セットアップガイドを開く...");
+    setStr(t, StrId::SetFooterSaved, "設定を保存して適用しました");
     setStr(t, StrId::OnbWindowTitle, "HoverDict 初期セットアップ");
     setStr(t, StrId::OnbWelcomeTitle, "HoverDict へようこそ");
     setStr(t, StrId::OnbStep1Name, "1. 言語");
@@ -1319,6 +1324,7 @@ LangTable buildKo() {
     setStr(t, StrId::SetLblUiLanguage, "인터페이스 언어");
     setStr(t, StrId::SetLblSourceLanguages, "우선 인식 언어");
     setStr(t, StrId::SetLblTargetLanguage, "번역 언어");
+    setStr(t, StrId::SetFooterSaved, "설정이 저장되고 적용되었습니다");
     setStr(t, StrId::OnbWindowTitle, "HoverDict 빠른 설정");
     setStr(t, StrId::OnbWelcomeTitle, "HoverDict에 오신 것을 환영합니다");
     setStr(t, StrId::OnbStep1Name, "1. 언어");
@@ -1386,6 +1392,7 @@ LangTable buildEs() {
     setStr(t, StrId::SetLblUiLanguage, "Idioma de interfaz");
     setStr(t, StrId::SetLblSourceLanguages, "Idiomas de lectura prioritarios");
     setStr(t, StrId::SetLblTargetLanguage, "Traducir a");
+    setStr(t, StrId::SetFooterSaved, "Configuración guardada y aplicada");
     setStr(t, StrId::OnbWindowTitle, "Configuración inicial de HoverDict");
     setStr(t, StrId::OnbWelcomeTitle, "Bienvenido a HoverDict");
     setStr(t, StrId::OnbStep1Name, "1. Idiomas");
@@ -1445,6 +1452,7 @@ LangTable buildFr() {
     setStr(t, StrId::SetLblUiLanguage, "Langue de l'interface");
     setStr(t, StrId::SetLblSourceLanguages, "Langues de lecture prioritaires");
     setStr(t, StrId::SetLblTargetLanguage, "Traduire vers");
+    setStr(t, StrId::SetFooterSaved, "Paramètres enregistrés et appliqués");
     setStr(t, StrId::OnbWindowTitle, "Configuration HoverDict");
     setStr(t, StrId::OnbWelcomeTitle, "Bienvenue dans HoverDict");
     setStr(t, StrId::OnbStep1Name, "1. Langues");
@@ -1503,6 +1511,7 @@ LangTable buildDe() {
     setStr(t, StrId::SetLblUiLanguage, "Oberflächensprache");
     setStr(t, StrId::SetLblSourceLanguages, "Bevorzugte Lesesprachen");
     setStr(t, StrId::SetLblTargetLanguage, "Übersetzen nach");
+    setStr(t, StrId::SetFooterSaved, "Einstellungen gespeichert und angewendet");
     setStr(t, StrId::OnbWindowTitle, "HoverDict Einrichtung");
     setStr(t, StrId::OnbWelcomeTitle, "Willkommen bei HoverDict");
     setStr(t, StrId::OnbStep1Name, "1. Sprachen");
@@ -1562,6 +1571,7 @@ LangTable buildRu() {
     setStr(t, StrId::SetLblUiLanguage, "Язык интерфейса");
     setStr(t, StrId::SetLblSourceLanguages, "Приоритетные языки чтения");
     setStr(t, StrId::SetLblTargetLanguage, "Переводить на");
+    setStr(t, StrId::SetFooterSaved, "Настройки сохранены и применены");
     setStr(t, StrId::OnbWindowTitle, "Настройка HoverDict");
     setStr(t, StrId::OnbWelcomeTitle, "Добро пожаловать в HoverDict");
     setStr(t, StrId::OnbStep1Name, "1. Языки");
@@ -1620,6 +1630,7 @@ LangTable buildAr() {
     setStr(t, StrId::SetLblUiLanguage, "لغة الواجهة");
     setStr(t, StrId::SetLblSourceLanguages, "لغات القراءة ذات الأولوية");
     setStr(t, StrId::SetLblTargetLanguage, "الترجمة إلى");
+    setStr(t, StrId::SetFooterSaved, "تم حفظ الإعدادات وتطبيقها");
     setStr(t, StrId::OnbWindowTitle, "إعداد HoverDict السريع");
     setStr(t, StrId::OnbWelcomeTitle, "مرحبًا بك في HoverDict");
     setStr(t, StrId::OnbStep1Name, "1. اللغات");
@@ -1674,6 +1685,7 @@ LangTable buildPt() {
     setStr(t, StrId::SetLblUiLanguage, "Idioma da interface");
     setStr(t, StrId::SetLblSourceLanguages, "Idiomas de leitura prioritários");
     setStr(t, StrId::SetLblTargetLanguage, "Traduzir para");
+    setStr(t, StrId::SetFooterSaved, "Configurações salvas e aplicadas");
     setStr(t, StrId::OnbWindowTitle, "Configuração do HoverDict");
     setStr(t, StrId::OnbWelcomeTitle, "Bem-vindo ao HoverDict");
     setStr(t, StrId::OnbStep1Name, "1. Idiomas");
@@ -1722,6 +1734,7 @@ LangTable buildIt() {
     setStr(t, StrId::SetLblUiLanguage, "Lingua interfaccia");
     setStr(t, StrId::SetLblSourceLanguages, "Lingue di lettura prioritarie");
     setStr(t, StrId::SetLblTargetLanguage, "Traduci in");
+    setStr(t, StrId::SetFooterSaved, "Impostazioni salvate e applicate");
     setStr(t, StrId::OnbWindowTitle, "Configurazione HoverDict");
     setStr(t, StrId::OnbWelcomeTitle, "Benvenuto in HoverDict");
     setStr(t, StrId::OnbStep1Name, "1. Lingue");

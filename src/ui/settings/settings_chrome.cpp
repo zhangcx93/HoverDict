@@ -146,10 +146,14 @@ void SettingsWindow::handleDropdownPick(int idx) {
         if (sIdx >= 0 && sIdx < static_cast<int>(presets.size())) {
             shortcutIdx_ = sIdx;
             prefetchOn_ = (presets[sIdx].vks.size() >= 2);
+            footerNotice_.clear();
         }
     } else if (activeDropdown_ == DropdownKind::TargetLang) {
         int lIdx = std::atoi(it.id.c_str());
-        if (lIdx >= 0 && lIdx < static_cast<int>(targetLangPresets().size())) targetLangIdx_ = lIdx;
+        if (lIdx >= 0 && lIdx < static_cast<int>(targetLangPresets().size())) {
+            targetLangIdx_ = lIdx;
+            footerNotice_.clear();
+        }
     } else if (activeDropdown_ == DropdownKind::UiLang) {
         int uIdx = std::atoi(it.id.c_str());
         const auto& uiLangs = uiLanguagePresets();
@@ -160,6 +164,7 @@ void SettingsWindow::handleDropdownPick(int idx) {
             surface_.setUiLanguage(uiLang_);
             updateEditCueBanners();
             if (hwnd_) SetWindowTextW(hwnd_, trW(uiLang_, StrId::SetWindowTitle).c_str());
+            footerNotice_.clear();
         }
     }
     closeDropdown();
@@ -498,6 +503,7 @@ void SettingsWindow::renderFooter(const ui::UiPainter& p, const LayoutMetrics& m
     p.rt->FillRectangle(D2D1::RectF(m.contentX + 1.0f, m.footerTop, clientW_, clientH_), footBg.Get());
     p.rt->DrawLine(D2D1::Point2F(m.contentX, m.footerTop), D2D1::Point2F(clientW_, m.footerTop), p.br.div.Get(), 1.0f);
 
+    const bool canSave = hasPendingChanges();
     float textRight = clientW_ - kBodyPadX - 230.0f;
     if (dlSnap_.active) {
         float pct = (dlSnap_.totalBytes > 0)
@@ -527,6 +533,18 @@ void SettingsWindow::renderFooter(const ui::UiPainter& p, const LayoutMetrics& m
         ID2D1Brush* nb = (footerNoticeKind_ == 2) ? p.br.success.Get()
                        : ((footerNoticeKind_ == 3) ? p.br.warning.Get() : p.br.accentTxt.Get());
         p.drawVCentered(footerNotice_, ui::text::caption(), { m.cardLeft, m.footerTop, textRight, clientH_ }, nb);
+    } else if (canSave) {
+        std::wstring pendTxt = trW(uiLang_, StrId::SetFooterDefaultTip);
+        std::wstring unsavedLbl = trW(uiLang_, StrId::Unsaved);
+        float pillW = p.measureBadgeW(unsavedLbl);
+        float maxAvail = std::max(40.0f, textRight - m.cardLeft);
+        float txtW = p.measureTextW(pendTxt, ui::text::caption(), std::max(40.0f, maxAvail - pillW - 8.0f));
+        float totalW = std::min(maxAvail, pillW + 8.0f + txtW);
+        float startX = std::max(m.cardLeft, textRight - totalW);
+        float pillY = m.footerTop + (kFooterH - 20.0f) * 0.5f;
+        p.drawPill(startX, pillY, unsavedLbl, p.br.warningSoft.Get(), p.br.warning.Get(), p.br.warning.Get());
+        p.drawVCentered(pendTxt, ui::text::caption(),
+                        { startX + pillW + 8.0f, m.footerTop, textRight, clientH_ }, p.br.warning.Get());
     } else if (activeTab_ != Tab::AiSetup) {
         p.drawVCentered(utf8ToWide(describePipelineUtf8(savedCfg_)), ui::text::caption(),
                         { m.cardLeft, m.footerTop, textRight, clientH_ }, p.br.muted.Get());
@@ -537,8 +555,11 @@ void SettingsWindow::renderFooter(const ui::UiPainter& p, const LayoutMetrics& m
 
     for (const auto& t : targets_) {
         if (!t.sticky || t.rect.top < m.footerTop) continue;
-        if (t.kind == ACT_CANCEL) p.drawSecondaryBtn(t.rect, trW(uiLang_, StrId::Cancel), isTargetHovered(ACT_CANCEL));
-        else if (t.kind == ACT_SAVE) p.drawPrimaryBtn(t.rect, trW(uiLang_, StrId::SaveAndApply), isTargetHovered(ACT_SAVE));
+        if (t.kind == ACT_CANCEL) {
+            p.drawSecondaryBtn(t.rect, trW(uiLang_, canSave ? StrId::Cancel : StrId::Close), isTargetHovered(ACT_CANCEL));
+        } else if (t.kind == ACT_SAVE) {
+            p.drawPrimaryBtn(t.rect, trW(uiLang_, StrId::SaveAndApply), canSave && isTargetHovered(ACT_SAVE), canSave);
+        }
     }
 }
 

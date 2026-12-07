@@ -1163,20 +1163,29 @@ public:
                   setGenTr && setDictTr && setGenZh && setLibZh && setAdvZh && setDictDlgZh);
         }
 
-        // 3) Settings window (Light & Dark + Library + Advanced modal captures)
+        // 3) Settings window (Light & Dark + Library + Advanced modal captures + Save & Apply stay-open/dirty-gating)
         {
             AppConfig lightSetCfg = cfg_;
             lightSetCfg.theme = "light";
-            settings_.show(hInst_, ctrlHwnd_, lightSetCfg, &modelMgr_, [](const AppConfig&) {});
+            int applyCount = 0;
+            AppConfig lastAppliedCfg;
+            settings_.show(hInst_, ctrlHwnd_, lightSetCfg, &modelMgr_, [&](const AppConfig& c) {
+                ++applyCount;
+                lastAppliedCfg = c;
+            });
             pumpMessages(180);
+            bool cleanInitially = !settings_.hasPendingChanges();
+            bool noOpSave = !settings_.clickSaveForQa() && applyCount == 0 && settings_.isOpen();
             check("Settings window (Light, AI & Models) capture",
                   settings_.isOpen() && saveHwndToPng(settings_.hwnd(), outDir + L"\\qa_8_settings_light.png"));
             settings_.selectProviderForQa(1);
             pumpMessages(120);
+            bool dirtyAfterProv = settings_.hasPendingChanges();
             check("Settings window (Light, Pending Unsaved Provider) capture",
                   settings_.isOpen() && saveHwndToPng(settings_.hwnd(), outDir + L"\\qa_22_settings_pending_light.png"));
             settings_.selectProviderForQa(0);
             pumpMessages(60);
+            bool cleanAfterRevert = !settings_.hasPendingChanges();
             settings_.selectTab(1);
             pumpMessages(140);
             check("Settings window (Light, Model Library) capture",
@@ -1188,6 +1197,37 @@ public:
                   settings_.isOpen() && advHwnd != nullptr &&
                   saveHwndToPng(advHwnd, outDir + L"\\qa_20_settings_adv_light.png"));
             settings_.openAdvancedModalForQa(false);
+
+            // Change provider and Save & Apply: must apply, keep window open, and disable Save & Apply again
+            settings_.selectTab(0);
+            settings_.selectProviderForQa(3); // Off
+            pumpMessages(60);
+            bool savedProv = settings_.clickSaveForQa() && applyCount == 1 &&
+                             lastAppliedCfg.ai.effectiveProvider() == AiProvider::Off &&
+                             settings_.isOpen() && !settings_.hasPendingChanges();
+            bool secondSaveNoOp = !settings_.clickSaveForQa() && applyCount == 1 && settings_.isOpen();
+            pumpMessages(80);
+            saveHwndToPng(settings_.hwnd(), outDir + L"\\qa_22b_settings_saved_light.png");
+
+            // General setting change -> Save & Apply stays open and disables again
+            bool origAutoRead = lightSetCfg.autoReadOnHover;
+            settings_.toggleAutoReadForQa();
+            bool dirtyAfterGen = settings_.hasPendingChanges();
+            bool savedGen = settings_.clickSaveForQa() && applyCount == 2 &&
+                            lastAppliedCfg.autoReadOnHover == !origAutoRead &&
+                            settings_.isOpen() && !settings_.hasPendingChanges();
+            check("Save & Apply keeps Settings open and disables when unchanged",
+                  cleanInitially && noOpSave && dirtyAfterProv && cleanAfterRevert &&
+                  savedProv && secondSaveNoOp && dirtyAfterGen && savedGen,
+                  "clean0=" + std::to_string(cleanInitially) +
+                  " noOp=" + std::to_string(noOpSave) +
+                  " dirtyP=" + std::to_string(dirtyAfterProv) +
+                  " rev=" + std::to_string(cleanAfterRevert) +
+                  " saveP=" + std::to_string(savedProv) +
+                  " noOp2=" + std::to_string(secondSaveNoOp) +
+                  " dirtyG=" + std::to_string(dirtyAfterGen) +
+                  " saveG=" + std::to_string(savedGen));
+
             settings_.close();
             pumpMessages(50);
 
@@ -1807,19 +1847,38 @@ private:
 
     void openSettings() {
         HWND owner = mainWnd_.isVisible() ? mainWnd_.hwnd() : ctrlHwnd_.load(std::memory_order_acquire);
-        std::string curPrim = toLowerAscii(cfg_.ai.managedLlama.modelPath);
-        std::string curTrans = toLowerAscii(cfg_.ai.managedLlama.translateModelPath);
-        std::string curVisId = cfg_.ai.activeVisionModelId;
-        std::string curTransId = cfg_.ai.activeTranslateModelId;
+        struct ActiveModelsState {
+            std::mutex mu;
+            std::string primPath;
+            std::string transPath;
+            std::string visId;
+            std::string transId;
+            void update(const AppConfig& c) {
+                std::lock_guard<std::mutex> lock(mu);
+                primPath = toLowerAscii(c.ai.managedLlama.modelPath);
+                transPath = toLowerAscii(c.ai.managedLlama.translateModelPath);
+                visId = c.ai.activeVisionModelId;
+                transId = c.ai.activeTranslateModelId;
+            }
+            bool matches(const InstalledModel& m) {
+                std::lock_guard<std::mutex> lock(mu);
+                std::string mpLow = toLowerAscii(m.modelPath);
+                return mpLow == primPath || mpLow == transPath ||
+                       m.id == visId || m.id == transId;
+            }
+        };
+        auto activeModels = std::make_shared<ActiveModelsState>();
+        activeModels->update(cfg_);
         settings_.show(
             hInst_, owner, cfg_, &modelMgr_,
-            [this](const AppConfig& c) { applyNewConfig(c); },
-            [this, curPrim, curTrans, curVisId, curTransId](const InstalledModel& m) {
+            [this, activeModels](const AppConfig& c) {
+                applyNewConfig(c);
+                activeModels->update(c);
+            },
+            [this, activeModels](const InstalledModel& m) {
                 // Runs on SettingsWindow's background delete thread: stop managed llama-server(s)
                 // before deleting model files so Windows releases file locks without blocking UI.
-                std::string mpLow = toLowerAscii(m.modelPath);
-                if (mpLow == curPrim || mpLow == curTrans ||
-                    m.id == curVisId || m.id == curTransId) {
+                if (activeModels->matches(m)) {
                     localRuntime_.stopManagedLlama();
                 }
             },

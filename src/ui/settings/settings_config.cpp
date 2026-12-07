@@ -11,6 +11,30 @@ namespace hoverdict {
 
 using namespace settings_ui;
 
+namespace {
+
+std::string normServerExe(const std::string& s) {
+    std::string t = trimAscii(s);
+    return t.empty() ? std::string("runtime/llama-server.exe") : t;
+}
+
+std::string normExtEndpoint(const std::string& s) {
+    std::string t = trimAscii(s);
+    return t.empty() ? std::string("http://127.0.0.1:11434/v1/chat/completions") : t;
+}
+
+std::string normHfMirror(const std::string& s) {
+    std::string t = trimAscii(s);
+    return t.empty() ? std::string("https://huggingface.co") : t;
+}
+
+std::string normFlashAttn(const std::string& s) {
+    std::string f = toLowerAscii(trimAscii(s));
+    return (f == "on" || f == "off") ? f : std::string("auto");
+}
+
+} // namespace
+
 void SettingsWindow::refreshInstalledModels() {
     if (!modelMgr_) return;
     installedModels_ = modelMgr_->scanInstalledModels();
@@ -89,6 +113,9 @@ void SettingsWindow::startAsyncModelDelete(const InstalledModel& model, bool del
 }
 
 void SettingsWindow::populateFromConfig(const AppConfig& cfg) {
+    bool prevSuppress = suppressEditChange_;
+    suppressEditChange_ = true;
+
     refreshInstalledModels();
 
     shortcutIdx_ = 0;
@@ -150,9 +177,12 @@ void SettingsWindow::populateFromConfig(const AppConfig& cfg) {
 
     syncExternalEditsFromConfig();
     syncCloudEditsFromConfig();
+    suppressEditChange_ = prevSuppress;
 }
 
 void SettingsWindow::syncExternalEditsFromConfig() {
+    bool prevSuppress = suppressEditChange_;
+    suppressEditChange_ = true;
     ui::setEditTextUtf8(edExtEndpoint_, workingCfg_.ai.externalEndpoint.empty()
                                             ? "http://127.0.0.1:11434/v1/chat/completions"
                                             : workingCfg_.ai.externalEndpoint);
@@ -160,6 +190,7 @@ void SettingsWindow::syncExternalEditsFromConfig() {
     ui::setEditTextUtf8(edExtTransEp_, workingCfg_.ai.externalTranslateEndpoint);
     ui::setEditTextUtf8(edExtTransModel_, workingCfg_.ai.externalTranslateModel);
     ui::setEditTextUtf8(edExtApiKey_, workingCfg_.ai.externalApiKey);
+    suppressEditChange_ = prevSuppress;
 }
 
 void SettingsWindow::saveExternalEditsToConfig() {
@@ -171,9 +202,12 @@ void SettingsWindow::saveExternalEditsToConfig() {
 }
 
 void SettingsWindow::syncCloudEditsFromConfig() {
+    bool prevSuppress = suppressEditChange_;
+    suppressEditChange_ = true;
     ui::setEditTextUtf8(edCloudEndpoint_, workingCfg_.ai.cloudEndpoint);
     ui::setEditTextUtf8(edCloudModel_, workingCfg_.ai.cloudModel);
     ui::setEditTextUtf8(edCloudApiKey_, workingCfg_.ai.cloudApiKey);
+    suppressEditChange_ = prevSuppress;
 }
 
 void SettingsWindow::saveCloudEditsToConfig() {
@@ -331,43 +365,160 @@ std::string SettingsWindow::currentSelectedPipelineUtf8() const {
 bool SettingsWindow::hasPendingAiChanges() const {
     if (activeProvider_ != savedCfg_.ai.effectiveProvider()) return true;
     if (activeProvider_ == AiProvider::BuiltinLocal) {
+        if (deletedActiveModel_) return true;
         std::string savedVid = modelMgr_ ? modelMgr_->matchActiveVisionId(savedCfg_, installedModels_) : savedCfg_.ai.activeVisionModelId;
         std::string savedTid = modelMgr_ ? modelMgr_->matchActiveTranslateId(savedCfg_, installedModels_) : savedCfg_.ai.activeTranslateModelId;
         if (selectedVisionId_ != savedVid || selectedTranslateId_ != savedTid) return true;
-        if (accelIdxToMode(accelIdx_) != savedCfg_.ai.managedLlama.accelMode) return true;
+        if (accelIdxToMode(accelIdx_) != accelIdxToMode(accelModeToIdx(savedCfg_.ai.managedLlama.accelMode))) return true;
         if (workingCfg_.ai.managedLlama.gpuLayers != savedCfg_.ai.managedLlama.gpuLayers ||
             workingCfg_.ai.managedLlama.ctxSize != savedCfg_.ai.managedLlama.ctxSize ||
             workingCfg_.ai.managedLlama.port != savedCfg_.ai.managedLlama.port ||
             workingCfg_.ai.managedLlama.translatePort != savedCfg_.ai.managedLlama.translatePort ||
-            workingCfg_.ai.managedLlama.accelDevice != savedCfg_.ai.managedLlama.accelDevice ||
-            workingCfg_.ai.managedLlama.flashAttn != savedCfg_.ai.managedLlama.flashAttn ||
+            trimAscii(workingCfg_.ai.managedLlama.accelDevice) != trimAscii(savedCfg_.ai.managedLlama.accelDevice) ||
+            normFlashAttn(workingCfg_.ai.managedLlama.flashAttn) != normFlashAttn(savedCfg_.ai.managedLlama.flashAttn) ||
             workingCfg_.ai.managedLlama.cpuThreads != savedCfg_.ai.managedLlama.cpuThreads ||
-            workingCfg_.ai.managedLlama.serverExe != savedCfg_.ai.managedLlama.serverExe ||
+            normServerExe(workingCfg_.ai.managedLlama.serverExe) != normServerExe(savedCfg_.ai.managedLlama.serverExe) ||
             workingCfg_.ai.visionEnabled != savedCfg_.ai.visionEnabled) {
             return true;
         }
     } else if (activeProvider_ == AiProvider::ExternalLocal) {
-        std::string ep = edExtEndpoint_ ? ui::getEditTextUtf8(edExtEndpoint_) : workingCfg_.ai.externalEndpoint;
-        std::string m = edExtModel_ ? ui::getEditTextUtf8(edExtModel_) : workingCfg_.ai.externalModel;
-        std::string tep = edExtTransEp_ ? ui::getEditTextUtf8(edExtTransEp_) : workingCfg_.ai.externalTranslateEndpoint;
-        std::string tm = edExtTransModel_ ? ui::getEditTextUtf8(edExtTransModel_) : workingCfg_.ai.externalTranslateModel;
-        std::string k = edExtApiKey_ ? ui::getEditTextUtf8(edExtApiKey_) : workingCfg_.ai.externalApiKey;
-        if (ep != savedCfg_.ai.externalEndpoint || m != savedCfg_.ai.externalModel ||
-            tep != savedCfg_.ai.externalTranslateEndpoint || tm != savedCfg_.ai.externalTranslateModel ||
-            k != savedCfg_.ai.externalApiKey ||
+        std::string ep = edExtEndpoint_ ? ui::getEditTextUtf8(edExtEndpoint_) : trimAscii(workingCfg_.ai.externalEndpoint);
+        std::string m = edExtModel_ ? ui::getEditTextUtf8(edExtModel_) : trimAscii(workingCfg_.ai.externalModel);
+        std::string tep = edExtTransEp_ ? ui::getEditTextUtf8(edExtTransEp_) : trimAscii(workingCfg_.ai.externalTranslateEndpoint);
+        std::string tm = edExtTransModel_ ? ui::getEditTextUtf8(edExtTransModel_) : trimAscii(workingCfg_.ai.externalTranslateModel);
+        std::string k = edExtApiKey_ ? ui::getEditTextUtf8(edExtApiKey_) : trimAscii(workingCfg_.ai.externalApiKey);
+        if (normExtEndpoint(ep) != normExtEndpoint(savedCfg_.ai.externalEndpoint) ||
+            m != trimAscii(savedCfg_.ai.externalModel) ||
+            tep != trimAscii(savedCfg_.ai.externalTranslateEndpoint) ||
+            tm != trimAscii(savedCfg_.ai.externalTranslateModel) ||
+            k != trimAscii(savedCfg_.ai.externalApiKey) ||
             workingCfg_.ai.externalVisionEnabled != savedCfg_.ai.externalVisionEnabled) {
             return true;
         }
     } else if (activeProvider_ == AiProvider::CloudApi) {
-        std::string ep = edCloudEndpoint_ ? ui::getEditTextUtf8(edCloudEndpoint_) : workingCfg_.ai.cloudEndpoint;
-        std::string m = edCloudModel_ ? ui::getEditTextUtf8(edCloudModel_) : workingCfg_.ai.cloudModel;
-        std::string k = edCloudApiKey_ ? ui::getEditTextUtf8(edCloudApiKey_) : workingCfg_.ai.cloudApiKey;
-        if (ep != savedCfg_.ai.cloudEndpoint || m != savedCfg_.ai.cloudModel ||
-            k != savedCfg_.ai.cloudApiKey ||
+        std::string ep = edCloudEndpoint_ ? ui::getEditTextUtf8(edCloudEndpoint_) : trimAscii(workingCfg_.ai.cloudEndpoint);
+        std::string m = edCloudModel_ ? ui::getEditTextUtf8(edCloudModel_) : trimAscii(workingCfg_.ai.cloudModel);
+        std::string k = edCloudApiKey_ ? ui::getEditTextUtf8(edCloudApiKey_) : trimAscii(workingCfg_.ai.cloudApiKey);
+        if (ep != trimAscii(savedCfg_.ai.cloudEndpoint) ||
+            m != trimAscii(savedCfg_.ai.cloudModel) ||
+            k != trimAscii(savedCfg_.ai.cloudApiKey) ||
             workingCfg_.ai.cloudVisionEnabled != savedCfg_.ai.cloudVisionEnabled) {
             return true;
         }
     }
+    return false;
+}
+
+bool SettingsWindow::hasPendingChanges() const {
+    if (hasPendingAiChanges()) return true;
+
+    // Advanced & shared AI settings
+    if (workingCfg_.ai.timeoutMs != savedCfg_.ai.timeoutMs ||
+        normHfMirror(workingCfg_.ai.hfMirrorUrl) != normHfMirror(savedCfg_.ai.hfMirrorUrl) ||
+        trimAscii(workingCfg_.ai.hfToken) != trimAscii(savedCfg_.ai.hfToken)) {
+        return true;
+    }
+
+    // Managed llama advanced fields (editable via Advanced Settings regardless of active provider)
+    if (accelIdxToMode(accelIdx_) != accelIdxToMode(accelModeToIdx(savedCfg_.ai.managedLlama.accelMode)) ||
+        workingCfg_.ai.managedLlama.gpuLayers != savedCfg_.ai.managedLlama.gpuLayers ||
+        workingCfg_.ai.managedLlama.ctxSize != savedCfg_.ai.managedLlama.ctxSize ||
+        workingCfg_.ai.managedLlama.port != savedCfg_.ai.managedLlama.port ||
+        workingCfg_.ai.managedLlama.translatePort != savedCfg_.ai.managedLlama.translatePort ||
+        trimAscii(workingCfg_.ai.managedLlama.accelDevice) != trimAscii(savedCfg_.ai.managedLlama.accelDevice) ||
+        normFlashAttn(workingCfg_.ai.managedLlama.flashAttn) != normFlashAttn(savedCfg_.ai.managedLlama.flashAttn) ||
+        workingCfg_.ai.managedLlama.cpuThreads != savedCfg_.ai.managedLlama.cpuThreads ||
+        normServerExe(workingCfg_.ai.managedLlama.serverExe) != normServerExe(savedCfg_.ai.managedLlama.serverExe)) {
+        return true;
+    }
+
+    // Preserved External / Cloud profile edits (persisted by buildFinalConfig even if another provider is selected)
+    {
+        std::string extEp  = edExtEndpoint_   ? ui::getEditTextUtf8(edExtEndpoint_)   : trimAscii(workingCfg_.ai.externalEndpoint);
+        std::string extMd  = edExtModel_      ? ui::getEditTextUtf8(edExtModel_)      : trimAscii(workingCfg_.ai.externalModel);
+        std::string extTep = edExtTransEp_    ? ui::getEditTextUtf8(edExtTransEp_)    : trimAscii(workingCfg_.ai.externalTranslateEndpoint);
+        std::string extTm  = edExtTransModel_ ? ui::getEditTextUtf8(edExtTransModel_) : trimAscii(workingCfg_.ai.externalTranslateModel);
+        std::string extKey = edExtApiKey_     ? ui::getEditTextUtf8(edExtApiKey_)     : trimAscii(workingCfg_.ai.externalApiKey);
+        if (normExtEndpoint(extEp) != normExtEndpoint(savedCfg_.ai.externalEndpoint) ||
+            extMd != trimAscii(savedCfg_.ai.externalModel) ||
+            extTep != trimAscii(savedCfg_.ai.externalTranslateEndpoint) ||
+            extTm != trimAscii(savedCfg_.ai.externalTranslateModel) ||
+            extKey != trimAscii(savedCfg_.ai.externalApiKey)) {
+            return true;
+        }
+        std::string cldEp  = edCloudEndpoint_ ? ui::getEditTextUtf8(edCloudEndpoint_) : trimAscii(workingCfg_.ai.cloudEndpoint);
+        std::string cldMd  = edCloudModel_    ? ui::getEditTextUtf8(edCloudModel_)    : trimAscii(workingCfg_.ai.cloudModel);
+        std::string cldKey = edCloudApiKey_   ? ui::getEditTextUtf8(edCloudApiKey_)   : trimAscii(workingCfg_.ai.cloudApiKey);
+        if (cldEp != trimAscii(savedCfg_.ai.cloudEndpoint) ||
+            cldMd != trimAscii(savedCfg_.ai.cloudModel) ||
+            cldKey != trimAscii(savedCfg_.ai.cloudApiKey)) {
+            return true;
+        }
+        if (workingCfg_.ai.visionEnabled != savedCfg_.ai.visionEnabled ||
+            workingCfg_.ai.externalVisionEnabled != savedCfg_.ai.externalVisionEnabled ||
+            workingCfg_.ai.cloudVisionEnabled != savedCfg_.ai.cloudVisionEnabled) {
+            return true;
+        }
+    }
+
+    // General tab settings
+    const auto& presets = shortcutPresets();
+    int savedShortcutIdx = 0;
+    for (size_t i = 0; i < presets.size(); ++i) {
+        if (presets[i].vks == savedCfg_.shortcutVks) { savedShortcutIdx = static_cast<int>(i); break; }
+    }
+    if (shortcutIdx_ != savedShortcutIdx) return true;
+
+    int rawHold = edHoldMs_ ? std::atoi(ui::getEditTextUtf8(edHoldMs_).c_str()) : savedCfg_.holdMs;
+    int curHold = std::max(50, std::min(2000, rawHold > 0 ? rawHold : 200));
+    int savedHold = std::max(50, std::min(2000, savedCfg_.holdMs > 0 ? savedCfg_.holdMs : 200));
+    if (curHold != savedHold) return true;
+
+    if (prefetchOn_ != savedCfg_.shouldPrefetchOnPress()) return true;
+
+    int savedThemeIdx = (savedCfg_.theme == "dark") ? 1 : (savedCfg_.theme == "light" ? 2 : 0);
+    if (themeIdx_ != savedThemeIdx) return true;
+
+    const auto& uiLangs = uiLanguagePresets();
+    int savedUiLangIdx = 0;
+    for (size_t i = 0; i < uiLangs.size(); ++i) {
+        if (toLowerAscii(uiLangs[i].code) == toLowerAscii(savedCfg_.uiLanguage)) {
+            savedUiLangIdx = static_cast<int>(i);
+            break;
+        }
+    }
+    if (uiLangIdx_ != savedUiLangIdx) return true;
+
+    const auto& targetLangs = targetLangPresets();
+    int savedTargetIdx = 0;
+    for (size_t i = 0; i < targetLangs.size(); ++i) {
+        if (toLowerAscii(targetLangs[i].value) == toLowerAscii(savedCfg_.targetLanguage)) {
+            savedTargetIdx = static_cast<int>(i);
+            break;
+        }
+    }
+    if (targetLangIdx_ != savedTargetIdx) return true;
+
+    std::vector<std::string> savedSrcs;
+    for (const auto& s : savedCfg_.sourceLanguages) {
+        std::string norm = normalizeSourceLanguageCode(s);
+        if (!norm.empty() && std::find(savedSrcs.begin(), savedSrcs.end(), norm) == savedSrcs.end()) {
+            savedSrcs.push_back(norm);
+        }
+    }
+    if (savedSrcs.empty()) savedSrcs.push_back("en");
+    std::vector<std::string> curSrcs = sourceLanguages_.empty() ? std::vector<std::string>{ "en" } : sourceLanguages_;
+    if (curSrcs != savedSrcs) return true;
+
+    int savedAccentIdx = (toLowerAscii(savedCfg_.ttsAccent) == "uk") ? 1 : 0;
+    if (ttsAccentIdx_ != savedAccentIdx) return true;
+
+    if (autoRead_ != savedCfg_.autoReadOnHover) return true;
+    if (autoDismiss_ != savedCfg_.autoDismissOnLeave) return true;
+
+    // Dictionaries tab settings
+    if (dictList_ != savedCfg_.dictionaries) return true;
+
     return false;
 }
 
@@ -693,6 +844,12 @@ void SettingsWindow::drainAsyncMailbox() {
 
             case AsyncMsg::Type::DeleteDone: {
                 if (m.ok) {
+                    std::string prevSavedVid = modelMgr_ ? modelMgr_->matchActiveVisionId(savedCfg_, installedModels_) : savedCfg_.ai.activeVisionModelId;
+                    std::string prevSavedTid = modelMgr_ ? modelMgr_->matchActiveTranslateId(savedCfg_, installedModels_) : savedCfg_.ai.activeTranslateModelId;
+                    if (m.deletedModelId == prevSavedVid || m.deletedModelId == prevSavedTid ||
+                        m.deletedModelId == savedCfg_.ai.activeVisionModelId || m.deletedModelId == savedCfg_.ai.activeTranslateModelId) {
+                        deletedActiveModel_ = true;
+                    }
                     if (selectedVisionId_ == m.deletedModelId) selectedVisionId_.clear();
                     if (selectedTranslateId_ == m.deletedModelId) selectedTranslateId_.clear();
                     refreshInstalledModels();

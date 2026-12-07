@@ -106,6 +106,20 @@ void SettingsWindow::openDictCatalogModalForQa(bool open) {
     else if (dictDlg_) { dictDlg_->close(); dictDlg_.reset(); }
 }
 
+bool SettingsWindow::clickSaveForQa() {
+    if (!hasPendingChanges()) return false;
+    ClickTarget ct;
+    ct.kind = ACT_SAVE;
+    handleClickTarget(ct);
+    return true;
+}
+
+void SettingsWindow::toggleAutoReadForQa() {
+    ClickTarget ct;
+    ct.kind = ACT_TOGGLE_AUTOREAD;
+    handleClickTarget(ct);
+}
+
 void SettingsWindow::updateThemeVisuals() {
     std::string pref = (themeIdx_ == 1) ? "dark" : (themeIdx_ == 2 ? "light" : "auto");
     dark_ = ui::resolveDarkTheme(pref);
@@ -175,6 +189,8 @@ void SettingsWindow::show(HINSTANCE hInst,
     marketSearchHits_.clear();
     marketInspect_ = {};
     footerNotice_.clear();       footerNoticeKind_ = 0;
+    suppressEditChange_ = false;
+    deletedActiveModel_ = false;
     hwInv_ = {};
     dlSnap_ = modelMgr_->downloadState();
 
@@ -315,6 +331,11 @@ void SettingsWindow::addTarget(int kind, const RectF& r, bool sticky, int idx, s
     targets_.push_back({ kind, idx, std::move(arg), r, sticky });
 }
 
+bool SettingsWindow::isTargetEnabled(const ClickTarget& ct) const {
+    if (ct.kind == ACT_SAVE) return hasPendingChanges();
+    return true;
+}
+
 bool SettingsWindow::isTargetHovered(int kind, int idx, const std::string& arg) const {
     if (hoveredTargetIdx_ < 0 || hoveredTargetIdx_ >= static_cast<int>(targets_.size())) return false;
     const auto& t = targets_[hoveredTargetIdx_];
@@ -373,11 +394,16 @@ void SettingsWindow::openAdvancedDialog() {
     draft.testModel = preview.ai.effectivePrimaryModel();
     draft.testApiKey = preview.ai.effectivePrimaryApiKey();
 
+    const bool initialVision = draft.visionEnabled;
     advDlg_ = std::make_unique<AdvancedSettingsDialog>();
     advDlg_->show(
         hInst_, hwnd_, dark_, draft, hwInv_,
-        [this](const AdvancedSettingsDraft& res) {
-            bool exeChanged = (res.serverExe != workingCfg_.ai.managedLlama.serverExe);
+        [this, initialVision](const AdvancedSettingsDraft& res) {
+            std::string curExe = workingCfg_.ai.managedLlama.serverExe.empty()
+                ? "runtime/llama-server.exe" : workingCfg_.ai.managedLlama.serverExe;
+            std::string newExe = res.serverExe.empty()
+                ? "runtime/llama-server.exe" : res.serverExe;
+            bool exeChanged = (newExe != curExe);
             workingCfg_.ai.managedLlama.accelMode = res.accelMode;
             workingCfg_.ai.managedLlama.accelDevice = res.accelDevice;
             workingCfg_.ai.managedLlama.flashAttn = res.flashAttn;
@@ -387,9 +413,11 @@ void SettingsWindow::openAdvancedDialog() {
             workingCfg_.ai.managedLlama.translatePort = res.translatePort;
             workingCfg_.ai.managedLlama.cpuThreads = res.cpuThreads;
             workingCfg_.ai.managedLlama.serverExe = res.serverExe;
-            workingCfg_.ai.visionEnabled = res.visionEnabled;
-            workingCfg_.ai.externalVisionEnabled = res.visionEnabled;
-            workingCfg_.ai.cloudVisionEnabled = res.visionEnabled;
+            if (res.visionEnabled != initialVision) {
+                workingCfg_.ai.visionEnabled = res.visionEnabled;
+                workingCfg_.ai.externalVisionEnabled = res.visionEnabled;
+                workingCfg_.ai.cloudVisionEnabled = res.visionEnabled;
+            }
             workingCfg_.ai.timeoutMs = res.timeoutMs;
             workingCfg_.ai.hfMirrorUrl = res.hfMirrorUrl;
             workingCfg_.ai.hfToken = res.hfToken;
@@ -546,10 +574,31 @@ void SettingsWindow::handleClickTarget(const ClickTarget& ct) {
             }
             return;
         case ACT_SAVE: {
+            if (!hasPendingChanges()) return;
+            closeDropdown();
             AppConfig updated = buildFinalConfig();
-            closeAllChildDialogs();
+            savedCfg_ = updated;
+            workingCfg_ = updated;
+            deletedActiveModel_ = false;
+            if (edHoldMs_) {
+                std::string holdStr = std::to_string(updated.holdMs);
+                if (ui::getEditTextUtf8(edHoldMs_) != holdStr) {
+                    bool prevSuppress = suppressEditChange_;
+                    suppressEditChange_ = true;
+                    ui::setEditTextUtf8(edHoldMs_, holdStr);
+                    suppressEditChange_ = prevSuppress;
+                }
+            }
             if (onApply_) onApply_(updated);
-            DestroyWindow(hwnd_);
+            footerNotice_ = L"\x2713 " + trW(uiLang_, StrId::SetFooterSaved);
+            footerNoticeKind_ = 2;
+            hoveredTargetIdx_ = -1;
+            computeLayout();
+            positionNativeEdits();
+            if (hwnd_) {
+                SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+                InvalidateRect(hwnd_, nullptr, FALSE);
+            }
             return;
         }
         case ACT_CANCEL:
@@ -622,8 +671,11 @@ LRESULT SettingsWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
 
         case WM_COMMAND:
-            if (HIWORD(wParam) == EN_CHANGE && activeTab_ == Tab::AiSetup) {
-                InvalidateRect(hwnd_, nullptr, FALSE);
+            if (HIWORD(wParam) == EN_CHANGE && LOWORD(wParam) != IDE_MARKET_QUERY) {
+                if (activeTab_ == Tab::AiSetup || activeTab_ == Tab::General) {
+                    if (!suppressEditChange_) footerNotice_.clear();
+                    InvalidateRect(hwnd_, nullptr, FALSE);
+                }
             }
             return 0;
 
@@ -716,9 +768,15 @@ LRESULT SettingsWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 for (int i = static_cast<int>(targets_.size()) - 1; i >= 0; --i) {
                     const auto& t = targets_[i];
                     if (t.sticky) {
-                        if (t.rect.contains(x, y)) { nextTarget = i; break; }
+                        if (t.rect.contains(x, y)) {
+                            if (isTargetEnabled(t)) nextTarget = i;
+                            break;
+                        }
                     } else if (x >= sidebarW_ && y > kHeaderH && y < clientH_ - kFooterH) {
-                        if (t.rect.contains(x, ys)) { nextTarget = i; break; }
+                        if (t.rect.contains(x, ys)) {
+                            if (isTargetEnabled(t)) nextTarget = i;
+                            break;
+                        }
                     }
                 }
             }
@@ -742,7 +800,11 @@ LRESULT SettingsWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_SETCURSOR:
             if (LOWORD(lParam) == HTCLIENT) {
-                SetCursor(LoadCursorW(nullptr, (hoveredTargetIdx_ >= 0 || dropHoverIdx_ >= 0) ? IDC_HAND : IDC_ARROW));
+                bool hand = (dropHoverIdx_ >= 0) ||
+                            (hoveredTargetIdx_ >= 0 &&
+                             hoveredTargetIdx_ < static_cast<int>(targets_.size()) &&
+                             isTargetEnabled(targets_[hoveredTargetIdx_]));
+                SetCursor(LoadCursorW(nullptr, hand ? IDC_HAND : IDC_ARROW));
                 return TRUE;
             }
             break;
@@ -769,9 +831,15 @@ LRESULT SettingsWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             for (int i = static_cast<int>(targets_.size()) - 1; i >= 0; --i) {
                 const auto& t = targets_[i];
                 if (t.sticky) {
-                    if (t.rect.contains(x, y)) { ClickTarget copy = t; handleClickTarget(copy); return 0; }
+                    if (t.rect.contains(x, y)) {
+                        if (isTargetEnabled(t)) { ClickTarget copy = t; handleClickTarget(copy); }
+                        return 0;
+                    }
                 } else if (x >= sidebarW_ && y > kHeaderH && y < clientH_ - kFooterH) {
-                    if (t.rect.contains(x, ys)) { ClickTarget copy = t; handleClickTarget(copy); return 0; }
+                    if (t.rect.contains(x, ys)) {
+                        if (isTargetEnabled(t)) { ClickTarget copy = t; handleClickTarget(copy); }
+                        return 0;
+                    }
                 }
             }
 
