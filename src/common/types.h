@@ -268,11 +268,13 @@ struct AiConfig {
     ManagedLlamaConfig managedLlama;
 
     AiProvider effectiveProvider() const {
-        if (!enabled || provider == "off" || mode == "off") return AiProvider::Off;
-        if (provider == "cloud_api" || mode == "openai_api") return AiProvider::CloudApi;
+        if (!enabled || provider == "off") return AiProvider::Off;
+        if (provider == "cloud_api") return AiProvider::CloudApi;
         if (provider == "external_local") return AiProvider::ExternalLocal;
         if (provider == "builtin_local") return AiProvider::BuiltinLocal;
-        // Fallback for uninitialized legacy structs
+        // Fallback for uninitialized legacy structs where `provider` is empty/unrecognized
+        if (mode == "off") return AiProvider::Off;
+        if (mode == "openai_api") return AiProvider::CloudApi;
         return managedLlama.autoStart ? AiProvider::BuiltinLocal : AiProvider::ExternalLocal;
     }
 
@@ -319,7 +321,11 @@ struct AiConfig {
     bool effectiveIsSplit() const {
         AiProvider p = effectiveProvider();
         if (p == AiProvider::BuiltinLocal)  return mode == "local_split" && !translateEndpoint.empty() && !translateModel.empty();
-        if (p == AiProvider::ExternalLocal) return !externalTranslateModel.empty() && externalTranslateModel != externalModel;
+        if (p == AiProvider::ExternalLocal) {
+            return !externalTranslateModel.empty() &&
+                   (externalTranslateModel != externalModel ||
+                    (!externalTranslateEndpoint.empty() && externalTranslateEndpoint != externalEndpoint));
+        }
         return false;
     }
 

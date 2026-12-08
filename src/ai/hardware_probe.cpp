@@ -1,7 +1,10 @@
 #include "ai/runtime_internal.h"
+#include "ai/ai_internal.h"
 #include "ai/http_client.h"
 #include "common/json_lite.h"
 
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <iphlpapi.h>
 #include <setupapi.h>
 #include <algorithm>
@@ -42,40 +45,185 @@ bool hasAnySubstr(const std::string& s, std::initializer_list<const char*> subs)
     return false;
 }
 
+std::string normalizeServerBaseUrl(const std::string& rawUrl) {
+    std::string s = trimAscii(rawUrl);
+    if (s.empty()) return {};
+    if (s.find("://") == std::string::npos) s = "http://" + s;
+
+    // Strip query string / fragment
+    size_t qPos = s.find_first_of("?#");
+    if (qPos != std::string::npos) s.resize(qPos);
+
+    // Replace 0.0.0.0 host with 127.0.0.1 (Windows sockets cannot connect to 0.0.0.0)
+    size_t schemePos = s.find("://");
+    if (schemePos != std::string::npos) {
+        size_t hostStart = schemePos + 3;
+        if (s.compare(hostStart, 7, "0.0.0.0") == 0 &&
+            (hostStart + 7 == s.size() || s[hostStart + 7] == ':' || s[hostStart + 7] == '/')) {
+            s.replace(hostStart, 7, "127.0.0.1");
+        }
+    }
+
+    while (!s.empty() && s.back() == '/') s.pop_back();
+
+    // Strip well-known OpenAI / Ollama endpoint suffixes (case-insensitive)
+    static constexpr const char* kSuffixes[] = {
+        "/v1/chat/completions", "/v1/completions", "/v1/models", "/v1",
+        "/api/chat", "/api/generate", "/api/tags", "/api/show", "/api"
+    };
+    std::string low = toLowerAscii(s);
+    for (const char* suf : kSuffixes) {
+        size_t len = std::char_traits<char>::length(suf);
+        if (low.size() >= len && low.compare(low.size() - len, len, suf) == 0) {
+            s.resize(s.size() - len);
+            break;
+        }
+    }
+    while (!s.empty() && s.back() == '/') s.pop_back();
+    return s;
+}
+
+bool tryExtractLoopbackPort(const std::string& baseUrl, int& outPort) {
+    outPort = 0;
+    std::string low = toLowerAscii(baseUrl);
+    size_t schemePos = low.find("://");
+    if (schemePos == std::string::npos) return false;
+    size_t hostStart = schemePos + 3;
+    size_t pathPos = low.find('/', hostStart);
+    std::string auth = (pathPos == std::string::npos) ? low.substr(hostStart) : low.substr(hostStart, pathPos - hostStart);
+    std::string host;
+    std::string portStr;
+    if (!auth.empty() && auth.front() == '[') {
+        size_t rb = auth.find(']');
+        if (rb == std::string::npos) return false;
+        host = auth.substr(0, rb + 1);
+        if (rb + 1 < auth.size() && auth[rb + 1] == ':') portStr = auth.substr(rb + 2);
+    } else {
+        size_t colon = auth.find(':');
+        host = (colon == std::string::npos) ? auth : auth.substr(0, colon);
+        if (colon != std::string::npos) portStr = auth.substr(colon + 1);
+    }
+    if (host != "127.0.0.1" && host != "localhost" && host != "[::1]") return false;
+    if (portStr.empty()) {
+        outPort = (low.rfind("https://", 0) == 0) ? 443 : 80;
+        return true;
+    }
+    int port = 0;
+    for (char c : portStr) {
+        if (c < '0' || c > '9') return false;
+        port = port * 10 + (c - '0');
+        if (port > 65535) return false;
+    }
+    if (port <= 0) return false;
+    outPort = port;
+    return true;
+}
+
+bool ollamaShowModelHasVision(const std::string& baseUrl, const std::string& model,
+                              const std::string& apiKey, const std::atomic<bool>* cancelFlag) {
+    if (model.empty() || (cancelFlag && cancelFlag->load(std::memory_order_relaxed))) return false;
+    JsonValue body = JsonValue::object();
+    body["model"] = model;
+    HttpResponse r = httpPostJson(baseUrl + "/api/show", body.dump(), apiKey, 800, cancelFlag);
+    JsonValue root;
+    if (!r.ok() || !JsonValue::parse(r.body, root) || !root.isObject()) return false;
+    if (root.has("capabilities") && root.get("capabilities").isArray()) {
+        for (const auto& c : root.get("capabilities").asArray()) {
+            if (toLowerAscii(c.asString()) == "vision") return true;
+        }
+        return false;
+    }
+    return root.has("projector_info") && root.get("projector_info").isObject();
+}
+
+std::string pickBestSuggestedModel(const std::vector<std::string>& models,
+                                   bool isOllama,
+                                   const std::string& baseUrl,
+                                   const std::string& apiKey,
+                                   const std::atomic<bool>* cancelFlag) {
+    std::string firstChat;
+    std::vector<std::string> chatCandidates;
+    for (const auto& id : models) {
+        if (id.empty() || isLikelyEmbeddingModelName(id)) continue;
+        if (isLikelyVisionModelName(id)) return id;
+        if (firstChat.empty()) firstChat = id;
+        chatCandidates.push_back(id);
+    }
+    if (isOllama && !chatCandidates.empty()) {
+        const size_t limit = std::min<size_t>(chatCandidates.size(), 6);
+        for (size_t i = 0; i < limit; ++i) {
+            if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) break;
+            if (ollamaShowModelHasVision(baseUrl, chatCandidates[i], apiKey, cancelFlag)) {
+                return chatCandidates[i];
+            }
+        }
+    }
+    return firstChat;
+}
+
+bool probeOllamaTags(const std::string& baseUrl, const std::string& apiKey,
+                     const std::atomic<bool>* cancelFlag, DetectedLocalRuntime& out) {
+    if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) return false;
+
+    int localPort = 0;
+    if (tryExtractLoopbackPort(baseUrl, localPort) && !LocalRuntimeManager::isLocalPortListening(localPort)) {
+        return false;
+    }
+
+    HttpResponse r = httpGet(baseUrl + "/api/tags", apiKey, 1800, cancelFlag);
+    JsonValue root;
+    if (!r.ok() || !JsonValue::parse(r.body, root) || !root.isObject()) return false;
+    if (!root.has("models") || (!root.get("models").isArray() && !root.get("models").isNull())) return false;
+
+    out.found = true;
+    out.isOllama = true;
+    out.runtimeName = "Ollama";
+    out.endpoint = baseUrl + "/v1/chat/completions";
+    ai_detail::registerConfirmedOllamaEndpoint(baseUrl);
+    out.models.clear();
+    out.suggestedVlmModel.clear();
+    if (root.get("models").isArray()) {
+        for (const auto& item : root.get("models").asArray()) {
+            if (!item.isObject()) continue;
+            std::string id = trimAscii(item.get("name").asString());
+            if (id.empty()) id = trimAscii(item.get("model").asString());
+            if (!id.empty()) out.models.push_back(std::move(id));
+        }
+    }
+    out.suggestedVlmModel = pickBestSuggestedModel(out.models, true, baseUrl, apiKey, cancelFlag);
+    return true;
+}
+
 bool probeOpenAiModels(const std::string& baseUrl, const std::string& runtimeName,
                        const std::string& apiKey, const std::atomic<bool>* cancelFlag,
                        DetectedLocalRuntime& out) {
     if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) return false;
 
-    const std::string prefix = "http://127.0.0.1:";
-    if (baseUrl.rfind(prefix, 0) == 0) {
-        size_t pos = prefix.size();
-        int port = 0;
-        while (pos < baseUrl.size() && baseUrl[pos] >= '0' && baseUrl[pos] <= '9') {
-            port = port * 10 + (baseUrl[pos++] - '0');
-        }
-        if (port > 0 && port <= 65535 && !LocalRuntimeManager::isLocalPortListening(port)) return false;
-    }
-
-    HttpResponse r = httpGet(baseUrl + "/v1/models", apiKey, 1200, cancelFlag);
-    JsonValue root;
-    if (!r.ok() || !JsonValue::parse(r.body, root) || !root.isObject() || !root.get("data").isArray()) {
+    int localPort = 0;
+    if (tryExtractLoopbackPort(baseUrl, localPort) && !LocalRuntimeManager::isLocalPortListening(localPort)) {
         return false;
     }
 
+    HttpResponse r = httpGet(baseUrl + "/v1/models", apiKey, 1800, cancelFlag);
+    JsonValue root;
+    if (!r.ok() || !JsonValue::parse(r.body, root) || !root.isObject()) return false;
+    const bool validDataArr = root.get("data").isArray();
+    const bool validNullList = (root.get("data").isNull() && root.get("object").asString() == "list");
+    if (!validDataArr && !validNullList) return false;
+
     out.found = true;
+    out.isOllama = (runtimeName == "Ollama");
     out.runtimeName = runtimeName;
     out.endpoint = baseUrl + "/v1/chat/completions";
     out.models.clear();
     out.suggestedVlmModel.clear();
-    for (const auto& item : root.get("data").asArray()) {
-        std::string id = item.get("id").asString();
-        if (!id.empty()) {
-            out.models.push_back(id);
-            if (out.suggestedVlmModel.empty() && isLikelyVisionModelName(id)) out.suggestedVlmModel = id;
+    if (validDataArr) {
+        for (const auto& item : root.get("data").asArray()) {
+            std::string id = trimAscii(item.get("id").asString());
+            if (!id.empty()) out.models.push_back(std::move(id));
         }
     }
-    if (out.suggestedVlmModel.empty() && !out.models.empty()) out.suggestedVlmModel = out.models[0];
+    out.suggestedVlmModel = pickBestSuggestedModel(out.models, out.isOllama, baseUrl, apiKey, cancelFlag);
     return true;
 }
 
@@ -259,20 +407,47 @@ ResolvedAccelLaunch resolveAccelLaunch(const ManagedLlamaConfig& cfg, bool isTra
 
 std::string inferExternalServerLabel(const std::string& endpoint) {
     std::string low = toLowerAscii(endpoint);
-    if (low.find(":11434") != std::string::npos || low.find("ollama") != std::string::npos) return "Ollama";
+    if (low.find(":11434") != std::string::npos || low.find("ollama") != std::string::npos ||
+        low.find("/api/chat") != std::string::npos || low.find("/api/generate") != std::string::npos) {
+        return "Ollama";
+    }
     if (low.find(":1234") != std::string::npos || low.find("lmstudio") != std::string::npos) return "LM Studio";
     return "External Local";
 }
 
+bool ollamaModelNameMatches(const std::string& installedName, const std::string& configuredName) {
+    auto norm = [](const std::string& raw) {
+        std::string s = toLowerAscii(trimAscii(raw));
+        if (s.rfind("library/", 0) == 0) s = s.substr(8);
+        if (!s.empty() && s.find(':') == std::string::npos) s += ":latest";
+        return s;
+    };
+    std::string a = norm(installedName);
+    std::string b = norm(configuredName);
+    return !a.empty() && a == b;
+}
+
 DetectedLocalRuntime LocalRuntimeManager::probeExternalServers(const std::atomic<bool>* cancelFlag) {
-    static constexpr std::pair<const char*, const char*> kPorts[] = {
-        { "http://127.0.0.1:11434", "Ollama" },
-        { "http://127.0.0.1:1234",  "LM Studio" },
-        { "http://127.0.0.1:8080",  "External llama-server" }
+    struct PortSpec { int port; const char* name; bool preferOllama; };
+    static constexpr PortSpec kPorts[] = {
+        { 11434, "Ollama", true },
+        { 1234,  "LM Studio", false },
+        { 8080,  "External llama-server", false }
     };
     DetectedLocalRuntime res;
-    for (const auto& [url, name] : kPorts) {
-        if (probeOpenAiModels(url, name, "", cancelFlag, res)) return res;
+    for (const auto& spec : kPorts) {
+        if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) break;
+        const bool v4 = isLocalPortListeningV4(spec.port);
+        const bool v6 = isLocalPortListeningV6(spec.port);
+        if (!v4 && !v6) continue;
+        std::string base = (v4 ? "http://127.0.0.1:" : "http://[::1]:") + std::to_string(spec.port);
+        if (spec.preferOllama) {
+            if (probeOllamaTags(base, "", cancelFlag, res)) return res;
+            if (probeOpenAiModels(base, spec.name, "", cancelFlag, res)) return res;
+        } else {
+            if (probeOpenAiModels(base, spec.name, "", cancelFlag, res)) return res;
+            if (probeOllamaTags(base, "", cancelFlag, res)) return res;
+        }
     }
     return res;
 }
@@ -281,13 +456,20 @@ DetectedLocalRuntime LocalRuntimeManager::probeEndpointModels(const std::string&
                                                               const std::string& apiKey,
                                                               const std::atomic<bool>* cancelFlag) {
     DetectedLocalRuntime res;
-    std::string ep = trimAscii(chatCompletionsEndpoint);
-    if (ep.empty()) return res;
-    std::string base = ep;
-    size_t v1Pos = base.find("/v1/");
-    if (v1Pos != std::string::npos) base.resize(v1Pos);
-    else while (!base.empty() && base.back() == '/') base.pop_back();
-    probeOpenAiModels(base, inferExternalServerLabel(ep), apiKey, cancelFlag, res);
+    std::string base = normalizeServerBaseUrl(chatCompletionsEndpoint);
+    if (base.empty()) return res;
+    std::string label = inferExternalServerLabel(chatCompletionsEndpoint);
+    if (label == "Ollama") {
+        if (probeOllamaTags(base, apiKey, cancelFlag, res)) return res;
+        probeOpenAiModels(base, label, apiKey, cancelFlag, res);
+    } else if (label == "LM Studio") {
+        if (probeOpenAiModels(base, label, apiKey, cancelFlag, res)) return res;
+        probeOllamaTags(base, apiKey, cancelFlag, res);
+    } else {
+        // Custom port (e.g. OLLAMA_HOST=127.0.0.1:11435): check /api/tags first so native Ollama is detected.
+        if (probeOllamaTags(base, apiKey, cancelFlag, res)) return res;
+        probeOpenAiModels(base, label, apiKey, cancelFlag, res);
+    }
     return res;
 }
 
@@ -299,7 +481,7 @@ bool LocalRuntimeManager::tryGetCachedHardwareAccel(const std::string& serverExe
     return false;
 }
 
-bool LocalRuntimeManager::isLocalPortListening(int port) {
+bool LocalRuntimeManager::isLocalPortListeningV4(int port) {
     if (port <= 0 || port > 65535) return false;
     DWORD size = 0;
     DWORD rc = GetTcpTable(nullptr, &size, FALSE);
@@ -327,6 +509,53 @@ bool LocalRuntimeManager::isLocalPortListening(int port) {
         if (rowPort == port) return true;
     }
     return false;
+}
+
+bool LocalRuntimeManager::isLocalPortListeningV6(int port) {
+    if (port <= 0 || port > 65535) return false;
+    DWORD size = 0;
+    DWORD rc = GetTcp6Table(nullptr, &size, FALSE);
+    if (rc != ERROR_INSUFFICIENT_BUFFER && rc != NO_ERROR) return false;
+    if (size < sizeof(MIB_TCP6TABLE)) return false;
+
+    std::vector<uint8_t> buf(size + 4096);
+    auto* table = reinterpret_cast<PMIB_TCP6TABLE>(buf.data());
+    DWORD bufSize = static_cast<DWORD>(buf.size());
+    rc = GetTcp6Table(table, &bufSize, FALSE);
+    if (rc == ERROR_INSUFFICIENT_BUFFER && bufSize > buf.size()) {
+        buf.resize(bufSize + 4096);
+        table = reinterpret_cast<PMIB_TCP6TABLE>(buf.data());
+        bufSize = static_cast<DWORD>(buf.size());
+        rc = GetTcp6Table(table, &bufSize, FALSE);
+    }
+    if (rc != NO_ERROR) return false;
+
+    auto isLoopbackOrAny6 = [](const IN6_ADDR& addr) {
+        const unsigned char* b = addr.u.Byte;
+        bool allZero15 = true;
+        for (int i = 0; i < 15; ++i) {
+            if (b[i] != 0) { allZero15 = false; break; }
+        }
+        if (allZero15 && (b[15] == 0 || b[15] == 1)) return true; // :: or ::1
+        // IPv4-mapped loopback ::ffff:127.0.0.1
+        bool mapped = true;
+        for (int i = 0; i < 10; ++i) if (b[i] != 0) { mapped = false; break; }
+        return mapped && b[10] == 0xFF && b[11] == 0xFF &&
+               b[12] == 127 && b[13] == 0 && b[14] == 0 && b[15] == 1;
+    };
+
+    for (DWORD i = 0; i < table->dwNumEntries; ++i) {
+        const MIB_TCP6ROW& row = table->table[i];
+        if (row.State != MIB_TCP_STATE_LISTEN) continue;
+        if (!isLoopbackOrAny6(row.LocalAddr)) continue;
+        int rowPort = static_cast<int>(((row.dwLocalPort & 0xFFu) << 8) | ((row.dwLocalPort >> 8) & 0xFFu));
+        if (rowPort == port) return true;
+    }
+    return false;
+}
+
+bool LocalRuntimeManager::isLocalPortListening(int port) {
+    return isLocalPortListeningV4(port) || isLocalPortListeningV6(port);
 }
 
 HardwareAccelInventory LocalRuntimeManager::probeHardwareAccel(const std::string& serverExe,

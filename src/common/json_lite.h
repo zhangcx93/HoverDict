@@ -82,6 +82,12 @@ public:
 
     static bool parse(const std::string& input, JsonValue& out, std::string* err = nullptr) {
         Parser p(input);
+        if (input.size() >= 3 &&
+            static_cast<unsigned char>(input[0]) == 0xEF &&
+            static_cast<unsigned char>(input[1]) == 0xBB &&
+            static_cast<unsigned char>(input[2]) == 0xBF) {
+            p.pos = 3;
+        }
         p.skipWs();
         if (!p.parseValue(out)) {
             if (err) *err = p.error;

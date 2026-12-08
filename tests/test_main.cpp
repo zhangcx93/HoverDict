@@ -24,6 +24,7 @@ int main() {
     testNonBlockingUiSourceInvariants();
     testNonBlockingRuntimeHelpers();
     testCloudApiOptimizations();
+    testOllamaLocalEndToEnd();
     testI18nAndDefaults();
     testMultilingualConfigRoundTrip();
     testStartupConfigAndRegistry();

@@ -55,6 +55,7 @@ void testModelCatalogAndManager();
 void testExclusiveProvidersAndHardwareAccel();
 void testNonBlockingRuntimeHelpers();
 void testCloudApiOptimizations();
+void testOllamaLocalEndToEnd();
 
 // Input, Audio & UI Core (test_input_audio.cpp, test_ui_core.cpp)
 void testHotkeyMonitorReliability();

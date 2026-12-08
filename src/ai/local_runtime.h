@@ -13,6 +13,7 @@ namespace hoverdict {
 
 struct DetectedLocalRuntime {
     bool found = false;
+    bool isOllama = false;
     std::string runtimeName; // "Ollama", "LM Studio", "llama-server"
     std::string endpoint;    // OpenAI-compatible /v1/chat/completions URL
     std::string suggestedVlmModel;
@@ -80,6 +81,7 @@ ResolvedAccelLaunch resolveAccelLaunch(const ManagedLlamaConfig& cfg,
                                        bool isTranslateSlot,
                                        const HardwareAccelInventory& inv);
 std::string inferExternalServerLabel(const std::string& endpoint);
+bool ollamaModelNameMatches(const std::string& installedName, const std::string& configuredName);
 // Builds a sorted Unicode environment block (CreateProcessW CREATE_UNICODE_ENVIRONMENT)
 // injecting GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1 unless explicitly configured by the user,
 // preventing Windows WDDM host-visible BAR aperture contention and DWM freezes during VRAM upload.
@@ -117,8 +119,10 @@ public:
     static bool tryGetCachedHardwareAccel(const std::string& serverExe,
                                           HardwareAccelInventory& out);
 
-    // Fast (<0.1ms) check whether any IPv4 TCP socket is listening on loopback/wildcard `port`.
+    // Fast (<0.1ms) check whether any IPv4 or IPv6 TCP socket is listening on loopback/wildcard `port`.
     static bool isLocalPortListening(int port);
+    static bool isLocalPortListeningV4(int port);
+    static bool isLocalPortListeningV6(int port);
 
     static bool waitUntilHealthy(int port, int timeoutMs = 25000,
                                  const std::atomic<bool>* cancelFlag = nullptr,

@@ -218,6 +218,7 @@ bool loadConfig(const std::wstring& path, AppConfig& cfg) {
         if (ai.has("provider")) {
             std::string p = toLowerAscii(trimAscii(ai.get("provider").asString()));
             if (p == "openai_api") p = "cloud_api";
+            else if (p == "ollama" || p == "lmstudio" || p == "lm_studio") p = "external_local";
             if (p == "builtin_local" || p == "external_local" || p == "cloud_api" || p == "off") {
                 dst.provider = std::move(p);
             }

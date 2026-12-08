@@ -43,7 +43,7 @@ ResolvedAiEndpoints resolveAiEndpoints(const AppConfig& cfg) {
     r.transEp = cfg.ai.effectiveTranslateEndpoint();
     r.transModel = cfg.ai.effectiveTranslateModel();
     r.transKey = cfg.ai.effectiveTranslateApiKey();
-    r.useVision = cfg.ai.effectiveVisionEnabled() && (!r.isCloud || endpointSupportsVision(r.primaryEp));
+    r.useVision = cfg.ai.effectiveVisionEnabled() && endpointModelSupportsVision(r.primaryEp, r.primaryModel);
     r.sourceTag = r.isCloud
         ? std::string(cloudConnectorDisplayTag(detectCloudConnector(r.primaryEp)))
         : (r.isExternal ? inferExternalServerLabel(r.primaryEp) : "Built-in");
@@ -101,7 +101,12 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
     const bool ocrHasSafeSentence =
         ocrHit.hasSentenceContext && !ocrHit.sentence.empty() && !looksLikeGarbledOcrText(ocrHit.sentence);
     const double ocrRelPos = computeOcrWordRelPos(ocrHit);
-    const std::vector<uint8_t>* imgPtr = (ep.useVision && !markedRoiJpeg.empty()) ? &markedRoiJpeg : nullptr;
+    bool effectiveUseVision = ep.useVision;
+    if (effectiveUseVision && ep.isExternal && !markedRoiJpeg.empty()) {
+        probeOllamaModelCapabilities(ep.primaryEp, ep.primaryModel, ep.primaryKey, cancelFlag);
+        effectiveUseVision = endpointModelSupportsVision(ep.primaryEp, ep.primaryModel);
+    }
+    const std::vector<uint8_t>* imgPtr = (effectiveUseVision && !markedRoiJpeg.empty()) ? &markedRoiJpeg : nullptr;
 
     if (ep.isSplit && !ep.transEp.empty() && !ep.transModel.empty()) {
         // ---- TWO-STAGE LOCAL PIPELINE ----
@@ -111,6 +116,7 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
         std::string stage1Phonetic;
         std::string stage1Lemma;
         std::string stage1DictDef;
+        std::string stage1Err;
         bool stage1InSentence = ocrHasSafeSentence;
         bool stage1Succeeded = false;
 
@@ -136,10 +142,11 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
             visionUser += "\n" + dictGapHint;
 
             std::string vOut, vErr;
+            bool stage1VisRej = false;
             if (callChatCompletion(ep.primaryEp, ep.primaryModel, ep.primaryKey,
                                    visionSys, visionUser, imgPtr, 360,
                                    cfg.ai.timeoutMs, cancelFlag, vOut, vErr,
-                                   true, nullptr, AiJsonSchemaKind::VisionStage1)) {
+                                   true, nullptr, AiJsonSchemaKind::VisionStage1, nullptr, &stage1VisRej)) {
                 std::string vj = extractJsonFromLlmOutput(vOut);
                 JsonValue vo;
                 if (!vj.empty() && JsonValue::parse(vj, vo) && vo.isObject()) {
@@ -177,12 +184,16 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
                         refined.sentence = s;
                     }
                 }
+            } else {
+                stage1Err = std::move(vErr);
+                if (stage1VisRej) logInfo("Split stage-1 model rejected vision input; continuing with OCR text");
             }
         }
         if (cancelFlag && cancelFlag->load()) return res;
 
         if (refined.word.empty() && refined.sentence.empty() && stage1ContextMeaning.empty()) {
-            res.errorMessage = "No readable word at cursor";
+            res.errorMessage = !stage1Err.empty() ? stage1Err : "No readable word at cursor";
+            res.elapsedMs = elapsedMsSince(t0);
             return res;
         }
 
@@ -322,76 +333,90 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
         }
     } else {
         // ---- UNIFIED SINGLE-PASS MODE ----
-        std::string sysPrompt, userPrompt;
-        if (imgPtr) {
-            sysPrompt =
-                "You are a fast, precise multilingual visual hover dictionary that understands the FULL screen context — "
-                "not just the hovered word, but everything visible on screen (game menus/HUDs/artwork, music/video players, "
-                "desktop icons/taskbar, web UI/buttons/tabs, IDEs/code, documents, and app window metadata).\n"
-                "A small red hollow ring with outer cross ticks on the screenshot marks the user's cursor. " +
-                sourceHintLine + "\n"
-                "Tasks:\n"
-                "1) Identify the exact word or compound term at the red ring in whatever language it is written (verify against pixels; preserve all diacritics/accents such as Turkish ç/ğ/ı/İ/ö/ş/ü; for Chinese/Japanese/Korean extract the natural 1-4 character word/term around the cursor; if surrounded by math equations or code, extract only the meaningful word/identifier at the red ring without surrounding operators/brackets; if split across a line break with a hyphen, join both halves; keep the exact surface word without reducing derived forms; never mistake the red ring itself for 'O' or '0'; if no readable word is at the red ring, set \"word\" to \"\").\n"
-                "2) " + dictGapRule + "\n"
-                "3) Give a concise 1-line `context_meaning` in " + targetLang + " grounded in EVERYTHING you can understand from the visual scene, icons, layout, surrounding controls, and Screen/App metadata — put the exact domain-specific equivalent for THIS scene first (never give generic dictionary lists when the game/app/web/desktop context clearly determines the exact meaning).\n"
-                "4) Decide whether the hovered word is genuinely inside a complete prose sentence, dialogue line, tooltip sentence, or code/math statement (`in_sentence`: true — note: technical terms, acronyms, and gene/protein/vector/code identifiers appearing inside a prose sentence STILL have `in_sentence`: true), OR is an isolated UI element — such as a button, menu item, tab, navigation label, desktop icon, app/game title, HUD stat label, or standalone heading (`in_sentence`: false).\n"
-                "5) ONLY when `in_sentence` is true: extract the COMPLETE source sentence into `sentence` wrapping the exact hovered word occurrence in [[...]], then translate the ENTIRE sentence naturally into " + targetLang + " with ZERO untranslated common words (preserve proper nouns, math formulas, code identifiers, or technical acronyms; if already in " + targetLang + ", keep or clarify naturally). Inside `translation`, wrap ONLY the exact translated phrase corresponding to [[word]] (consistent with your `context_meaning`) inside [[...]] — NEVER highlight an adjacent modifier, verb, or noun even when word order reverses between languages — and copy that exact translated substring (without brackets) into `highlight_in_translation`.\n"
-                "6) When `in_sentence` is false (word is NOT inside a sentence): you MUST set `\"in_sentence\":false`, `\"sentence\":\"\"`, `\"translation\":\"\"`, `\"highlight_in_translation\":\"\"`. NEVER force a single word, short button label, or adjacent menu items into a fake sentence, and NEVER invent an example sentence that is not on screen.\n" +
-                hoverExamples + "\n"
-                "Output ONLY valid minified JSON with keys in this exact order: word, phonetic, lemma, dict_def, context_meaning, in_sentence, sentence, translation, highlight_in_translation.";
+        std::string usageSummary;
+        const std::vector<uint8_t>* activeImg = imgPtr;
+        auto runSinglePass = [&](const std::vector<uint8_t>* useImg, bool& outVisRejected) -> bool {
+            outVisRejected = false;
+            std::string sysPrompt, userPrompt;
+            if (useImg) {
+                sysPrompt =
+                    "You are a fast, precise multilingual visual hover dictionary that understands the FULL screen context — "
+                    "not just the hovered word, but everything visible on screen (game menus/HUDs/artwork, music/video players, "
+                    "desktop icons/taskbar, web UI/buttons/tabs, IDEs/code, documents, and app window metadata).\n"
+                    "A small red hollow ring with outer cross ticks on the screenshot marks the user's cursor. " +
+                    sourceHintLine + "\n"
+                    "Tasks:\n"
+                    "1) Identify the exact word or compound term at the red ring in whatever language it is written (verify against pixels; preserve all diacritics/accents such as Turkish ç/ğ/ı/İ/ö/ş/ü; for Chinese/Japanese/Korean extract the natural 1-4 character word/term around the cursor; if surrounded by math equations or code, extract only the meaningful word/identifier at the red ring without surrounding operators/brackets; if split across a line break with a hyphen, join both halves; keep the exact surface word without reducing derived forms; never mistake the red ring itself for 'O' or '0'; if no readable word is at the red ring, set \"word\" to \"\").\n"
+                    "2) " + dictGapRule + "\n"
+                    "3) Give a concise 1-line `context_meaning` in " + targetLang + " grounded in EVERYTHING you can understand from the visual scene, icons, layout, surrounding controls, and Screen/App metadata — put the exact domain-specific equivalent for THIS scene first (never give generic dictionary lists when the game/app/web/desktop context clearly determines the exact meaning).\n"
+                    "4) Decide whether the hovered word is genuinely inside a complete prose sentence, dialogue line, tooltip sentence, or code/math statement (`in_sentence`: true — note: technical terms, acronyms, and gene/protein/vector/code identifiers appearing inside a prose sentence STILL have `in_sentence`: true), OR is an isolated UI element — such as a button, menu item, tab, navigation label, desktop icon, app/game title, HUD stat label, or standalone heading (`in_sentence`: false).\n"
+                    "5) ONLY when `in_sentence` is true: extract the COMPLETE source sentence into `sentence` wrapping the exact hovered word occurrence in [[...]], then translate the ENTIRE sentence naturally into " + targetLang + " with ZERO untranslated common words (preserve proper nouns, math formulas, code identifiers, or technical acronyms; if already in " + targetLang + ", keep or clarify naturally). Inside `translation`, wrap ONLY the exact translated phrase corresponding to [[word]] (consistent with your `context_meaning`) inside [[...]] — NEVER highlight an adjacent modifier, verb, or noun even when word order reverses between languages — and copy that exact translated substring (without brackets) into `highlight_in_translation`.\n"
+                    "6) When `in_sentence` is false (word is NOT inside a sentence): you MUST set `\"in_sentence\":false`, `\"sentence\":\"\"`, `\"translation\":\"\"`, `\"highlight_in_translation\":\"\"`. NEVER force a single word, short button label, or adjacent menu items into a fake sentence, and NEVER invent an example sentence that is not on screen.\n" +
+                    hoverExamples + "\n"
+                    "Output ONLY valid minified JSON with keys in this exact order: word, phonetic, lemma, dict_def, context_meaning, in_sentence, sentence, translation, highlight_in_translation.";
 
-            userPrompt = "Look at the red ring AND the entire visible scene (game/app/web/desktop UI, icons, surrounding labels, and screen context). Identify the hovered word, fill its pronunciation & any missing dictionary fields, explain its exact meaning right here in " + targetLang + ", and ONLY extract/translate a sentence if the word is genuinely inside a sentence (otherwise set in_sentence=false and leave sentence/translation empty).";
-            if (!screenContextBlock.empty()) userPrompt += "\n" + screenContextBlock;
-            if (!ocrHit.word.empty()) {
-                userPrompt += "\nFast OCR hint (may be wrong, truncated, or missing diacritics — always trust the image pixels at the red ring): word=\"" + ocrHit.word + "\"";
-                if (ocrHasSafeSentence) userPrompt += ", draft_sentence=\"" + ocrHit.sentence + "\"";
-            }
-            userPrompt += "\n" + dictGapHint;
-        } else {
-            sysPrompt =
-                "You are a fast, precise multilingual hover dictionary that understands app, game, desktop, web UI, and prose context. "
-                "The input may be in any language, mixed languages, or contain inline math formulas or code identifiers. " +
-                dictGapRule + " "
-                "Use the Screen context (window title, process, desktop/fullscreen state), Nearby visible UI/screen text, and any containing sentence to give a concise 1-line `context_meaning` in " + targetLang + " with the exact domain-specific meaning for THIS context first. "
-                "If a real containing sentence is provided (`in_sentence`: true), keep the exact hovered word wrapped in [[...]] inside `sentence`, translate the ENTIRE sentence into natural, idiomatic " + targetLang + " with ZERO untranslated common words (preserve proper nouns, math formulas, code identifiers, or technical acronyms), wrap ONLY the exact translated phrase for [[word]] (consistent with your `context_meaning`) in [[...]] inside `translation` (never highlight a neighboring word even when word order reverses), and copy it into `highlight_in_translation`. "
-                "If the word is NOT inside a sentence (standalone UI button, menu item, icon, tab, or heading), set `\"in_sentence\":false`, `\"sentence\":\"\"`, `\"translation\":\"\"`, `\"highlight_in_translation\":\"\"` — NEVER force or invent a sentence.\n" +
-                hoverExamples + "\n"
-                "Output ONLY valid minified JSON with keys in this exact order: word, phonetic, lemma, dict_def, context_meaning, in_sentence, sentence, translation, highlight_in_translation.";
-
-            userPrompt = "Target word: " + ocrHit.word;
-            if (ocrHasSafeSentence) userPrompt += "\nSentence: " + wrapWordWithBrackets(ocrHit.sentence, ocrHit.word, ocrRelPos);
-            else userPrompt += "\nContext type: Standalone UI label / menu / icon / heading (not in a sentence — set in_sentence=false and leave sentence/translation empty).";
-            userPrompt += "\n" + dictGapHint;
-            if (!screenContextBlock.empty()) userPrompt += "\n" + screenContextBlock;
-        }
-
-        std::string llmText, err, usageSummary;
-        // For Cloud API vision calls: when OCR already cleanly read the hovered word (e.g. a standalone
-        // UI/game label where we only need surrounding visual context), "low" detail/MEDIA_RESOLUTION_LOW
-        // is much faster & cheaper; when OCR missed or looks garbled, use medium/default resolution.
-        const char* imgDetail = (ep.isCloud && imgPtr && !ocrHit.word.empty() &&
-                                 !ocrHit.isProvisionalCjkChar && !looksLikeMojibakeToken(ocrHit.word))
-            ? "low" : nullptr;
-        const int maxOutToks = ep.isCloud ? 600 : 680;
-        if (callChatCompletion(ep.primaryEp, ep.primaryModel, ep.primaryKey,
-                               sysPrompt, userPrompt, imgPtr, maxOutToks, cfg.ai.timeoutMs,
-                               cancelFlag, llmText, err, true, imgDetail,
-                               AiJsonSchemaKind::HoverExplain, &usageSummary)) {
-            if (parseAiExplainJson(llmText, ocrHit, res)) {
-                res.providerLabel = formatProviderLabel(
-                    ep.sourceTag + " · " + ep.primaryModel,
-                    ep.isCloud ? ep.sourceTag : (imgPtr ? (ep.sourceTag + " VLM") : ep.sourceTag));
+                userPrompt = "Look at the red ring AND the entire visible scene (game/app/web/desktop UI, icons, surrounding labels, and screen context). Identify the hovered word, fill its pronunciation & any missing dictionary fields, explain its exact meaning right here in " + targetLang + ", and ONLY extract/translate a sentence if the word is genuinely inside a sentence (otherwise set in_sentence=false and leave sentence/translation empty).";
+                if (!screenContextBlock.empty()) userPrompt += "\n" + screenContextBlock;
+                if (!ocrHit.word.empty()) {
+                    userPrompt += "\nFast OCR hint (may be wrong, truncated, or missing diacritics — always trust the image pixels at the red ring): word=\"" + ocrHit.word + "\"";
+                    if (ocrHasSafeSentence) userPrompt += ", draft_sentence=\"" + ocrHit.sentence + "\"";
+                }
+                userPrompt += "\n" + dictGapHint;
             } else {
+                sysPrompt =
+                    "You are a fast, precise multilingual hover dictionary that understands app, game, desktop, web UI, and prose context. "
+                    "The input may be in any language, mixed languages, or contain inline math formulas or code identifiers. " +
+                    dictGapRule + " "
+                    "Use the Screen context (window title, process, desktop/fullscreen state), Nearby visible UI/screen text, and any containing sentence to give a concise 1-line `context_meaning` in " + targetLang + " with the exact domain-specific meaning for THIS context first. "
+                    "If a real containing sentence is provided (`in_sentence`: true), keep the exact hovered word wrapped in [[...]] inside `sentence`, translate the ENTIRE sentence into natural, idiomatic " + targetLang + " with ZERO untranslated common words (preserve proper nouns, math formulas, code identifiers, or technical acronyms), wrap ONLY the exact translated phrase for [[word]] (consistent with your `context_meaning`) in [[...]] inside `translation` (never highlight a neighboring word even when word order reverses), and copy it into `highlight_in_translation`. "
+                    "If the word is NOT inside a sentence (standalone UI button, menu item, icon, tab, or heading), set `\"in_sentence\":false`, `\"sentence\":\"\"`, `\"translation\":\"\"`, `\"highlight_in_translation\":\"\"` — NEVER force or invent a sentence.\n" +
+                    hoverExamples + "\n"
+                    "Output ONLY valid minified JSON with keys in this exact order: word, phonetic, lemma, dict_def, context_meaning, in_sentence, sentence, translation, highlight_in_translation.";
+
+                userPrompt = "Target word: " + ocrHit.word;
+                if (ocrHasSafeSentence) userPrompt += "\nSentence: " + wrapWordWithBrackets(ocrHit.sentence, ocrHit.word, ocrRelPos);
+                else userPrompt += "\nContext type: Standalone UI label / menu / icon / heading (not in a sentence — set in_sentence=false and leave sentence/translation empty).";
+                userPrompt += "\n" + dictGapHint;
+                if (!screenContextBlock.empty()) userPrompt += "\n" + screenContextBlock;
+            }
+
+            std::string llmText, err;
+            usageSummary.clear();
+            const char* imgDetail = (ep.isCloud && useImg && !ocrHit.word.empty() &&
+                                     !ocrHit.isProvisionalCjkChar && !looksLikeMojibakeToken(ocrHit.word))
+                ? "low" : nullptr;
+            const int maxOutToks = ep.isCloud ? 600 : 680;
+            if (callChatCompletion(ep.primaryEp, ep.primaryModel, ep.primaryKey,
+                                   sysPrompt, userPrompt, useImg, maxOutToks, cfg.ai.timeoutMs,
+                                   cancelFlag, llmText, err, true, imgDetail,
+                                   AiJsonSchemaKind::HoverExplain, &usageSummary, &outVisRejected)) {
+                if (parseAiExplainJson(llmText, ocrHit, res)) {
+                    res.providerLabel = formatProviderLabel(
+                        ep.sourceTag + " · " + ep.primaryModel,
+                        ep.isCloud ? ep.sourceTag : (useImg ? (ep.sourceTag + " VLM") : ep.sourceTag));
+                    return true;
+                }
                 logWarn("Unparseable model output: " + llmText.substr(0, 240));
                 res.errorMessage = "Could not parse model JSON output";
+                return false;
             }
-        } else {
             res.errorMessage = err;
+            return false;
+        };
+
+        bool visRejected = false;
+        if (!runSinglePass(activeImg, visRejected) && visRejected && activeImg != nullptr && !ocrHit.word.empty() &&
+            !(cancelFlag && cancelFlag->load())) {
+            logInfo("AI model rejected vision input; retrying cleanly as text-only");
+            activeImg = nullptr;
+            res = AiExplainResult{};
+            bool dummyRej = false;
+            runSinglePass(nullptr, dummyRej);
         }
         res.elapsedMs = elapsedMsSince(t0);
         if (res.ok) {
             logInfo("AI explain OK in " + std::to_string(static_cast<int>(res.elapsedMs)) + "ms (" +
-                    res.providerLabel + (imgPtr ? ", vision" : ", text") +
+                    res.providerLabel + (activeImg ? ", vision" : ", text") +
                     (usageSummary.empty() ? "" : (", " + usageSummary)) + ")");
         } else if (res.errorMessage != "Cancelled") {
             logWarn("AI explain failed in " + std::to_string(static_cast<int>(res.elapsedMs)) + "ms (" +
@@ -522,12 +547,32 @@ bool AiClient::testConnection(const std::string& endpoint,
                               const std::string& model,
                               const std::string& apiKey,
                               std::string& outMessage,
-                              const std::atomic<bool>* cancelFlag) {
+                              const std::atomic<bool>* cancelFlag,
+                              int timeoutMs) {
+    std::string cleanEp = trimAscii(endpoint);
+    std::string cleanMd = trimAscii(model);
+    if (cleanEp.empty()) {
+        outMessage = "Failed: Endpoint URL is empty";
+        return false;
+    }
+    if (cleanMd.empty()) {
+        outMessage = "Failed: Please enter a model name";
+        return false;
+    }
+    std::string lowEp = toLowerAscii(cleanEp);
+    const bool looksLocal = lowEp.find("127.0.0.1") != std::string::npos ||
+                            lowEp.find("localhost") != std::string::npos ||
+                            lowEp.find("[::1]") != std::string::npos ||
+                            lowEp.find("0.0.0.0") != std::string::npos ||
+                            lowEp.find(":11434") != std::string::npos ||
+                            lowEp.find(":1234") != std::string::npos;
+    const int effTimeout = (timeoutMs > 0) ? timeoutMs : (looksLocal ? 30000 : 15000);
+
     auto t0 = std::chrono::steady_clock::now();
     std::string out, err;
-    bool ok = callChatCompletion(endpoint, model, apiKey,
+    bool ok = callChatCompletion(cleanEp, cleanMd, apiKey,
                                  "Reply with JSON {\"ok\":true}.", "ping",
-                                 nullptr, 128, 12000, cancelFlag, out, err, true,
+                                 nullptr, 128, effTimeout, cancelFlag, out, err, true,
                                  nullptr, AiJsonSchemaKind::Ping);
     int ms = static_cast<int>(elapsedMsSince(t0));
     outMessage = ok ? ("Connected (" + std::to_string(ms) + " ms)") : ("Failed: " + err);
@@ -565,14 +610,19 @@ AiClient::ParagraphTranslateResult AiClient::translateParagraphStream(
     const std::string altLang = pickAlternateTargetForSameLangInput(cfg, targetLang);
     const std::string trimmedOcr = trimAscii(ocrTextFallback);
     const bool hasCleanOcr = !trimmedOcr.empty() && !looksLikeGarbledOcrText(trimmedOcr);
-    const bool canUseVision = ep.useVision && !regionJpeg.empty();
+    bool effectiveUseVision = ep.useVision;
+    if (effectiveUseVision && ep.isExternal && !regionJpeg.empty()) {
+        probeOllamaModelCapabilities(ep.primaryEp, ep.primaryModel, ep.primaryKey, cancelFlag);
+        effectiveUseVision = endpointModelSupportsVision(ep.primaryEp, ep.primaryModel);
+    }
+    const bool canUseVision = effectiveUseVision && !regionJpeg.empty();
 
     // Choose route:
     // 1) Split mode with dedicated translator + clean OCR -> stream directly through fast translator model.
     // 2) Vision-capable provider + cropped region JPEG -> stream directly from VLM (handles any script/font/game/PDF!).
     // 3) Text-only fallback -> stream from primary LLM using OCR text.
     const bool useSplitTextRoute = (ep.isSplit && !ep.transEp.empty() && !ep.transModel.empty() && hasCleanOcr);
-    const bool useVisionRoute = (!useSplitTextRoute && canUseVision);
+    bool useVisionRoute = (!useSplitTextRoute && canUseVision);
 
     const std::string& endpoint = useSplitTextRoute ? ep.transEp    : ep.primaryEp;
     const std::string& model    = useSplitTextRoute ? ep.transModel : ep.primaryModel;
@@ -584,66 +634,84 @@ AiClient::ParagraphTranslateResult AiClient::translateParagraphStream(
 
     res.providerLabel = describeParagraphProvider(cfg, useSplitTextRoute);
 
-    ChatCallRequest req;
-    req.endpoint = endpoint;
-    req.model = model;
-    req.apiKey = apiKey;
-    req.maxTokens = 1400;
-    req.timeoutMs = std::max(cfg.ai.timeoutMs, 25000);
-    req.cancelFlag = cancelFlag;
-    req.schema = AiJsonSchemaKind::None;
-
     const std::string ctxMeta = formatScreenContextForPrompt(screenCtx, {});
 
-    if (useVisionRoute) {
-        req.jpegImage = &regionJpeg;
-        req.imageDetail = highDetailImage ? "high" : nullptr;
-        req.systemPrompt =
-            "You are a fast, high-accuracy visual paragraph translator. " +
-            buildSourceHintLine(cfg) + " "
-            "Read all readable text inside the cropped screenshot region in natural reading order "
-            "(rejoin wrapped lines and hyphenated line breaks, preserve paragraph breaks if multiple paragraphs exist, "
-            "and preserve inline code identifiers, math formulas, and proper nouns). "
-            "Translate the entire paragraph naturally and completely into idiomatic " + targetLang +
-            " with ZERO untranslated common words. "
-            "If the text inside the box is already in " + targetLang + ", translate it naturally into idiomatic " + altLang + ". "
-            "Output ONLY the translated paragraph text — NEVER echo or repeat the original source text, "
-            "and NEVER add headings, prefixes, labels, quotes, notes, or markdown code fences. "
-            "If there is no readable text inside the image, output an empty response.";
-        if (!ctxMeta.empty()) {
-            req.systemPrompt += "\nDomain hint (for accurate terminology only, do not translate this line): " + ctxMeta;
-        }
-        req.userText = "Translate all text in this selected box into " + targetLang + ". Output ONLY the translation.";
-    } else {
-        if (trimmedOcr.empty()) {
-            res.ok = true;
-            res.elapsedMs = elapsedMsSince(t0);
-            return res;
-        }
-        const std::string effectiveDest = inputProbablyMatchesTargetLang(trimmedOcr, targetLang) ? altLang : targetLang;
-        const bool useDedicatedMt = (!ep.isCloud && useSplitTextRoute &&
-            ((!ep.isExternal && cfg.ai.translateIsDedicatedMt) || isDedicatedMtModelName(model)));
-        if (useDedicatedMt) {
-            req.userText =
-                "Translate the following text into " + effectiveDest +
-                ". Preserve paragraph breaks, inline math symbols, and code identifiers naturally. "
-                "Output ONLY the translated result without the original text or any additional explanation:\n\n" +
-                trimmedOcr;
-        } else {
+    auto buildParagraphReq = [&](bool asVision) -> ChatCallRequest {
+        ChatCallRequest req;
+        req.endpoint = endpoint;
+        req.model = model;
+        req.apiKey = apiKey;
+        req.maxTokens = 1400;
+        req.timeoutMs = std::max(cfg.ai.timeoutMs, 25000);
+        req.cancelFlag = cancelFlag;
+        req.schema = AiJsonSchemaKind::None;
+        if (asVision) {
+            req.jpegImage = &regionJpeg;
+            req.imageDetail = highDetailImage ? "high" : nullptr;
             req.systemPrompt =
-                "You are a fast, high-accuracy multilingual paragraph translator. "
-                "Translate the user's text completely and naturally into idiomatic " + effectiveDest +
-                " with ZERO untranslated common words (preserve paragraph breaks, proper nouns, math expressions, and code identifiers). "
-                "Output ONLY the translated paragraph text — NEVER repeat the original source text, "
-                "and NEVER add headings, labels, notes, quotes, or markdown fences.";
+                "You are a fast, high-accuracy visual paragraph translator. " +
+                buildSourceHintLine(cfg) + " "
+                "Read all readable text inside the cropped screenshot region in natural reading order "
+                "(rejoin wrapped lines and hyphenated line breaks, preserve paragraph breaks if multiple paragraphs exist, "
+                "and preserve inline code identifiers, math formulas, and proper nouns). "
+                "Translate the entire paragraph naturally and completely into idiomatic " + targetLang +
+                " with ZERO untranslated common words. "
+                "If the text inside the box is already in " + targetLang + ", translate it naturally into idiomatic " + altLang + ". "
+                "Output ONLY the translated paragraph text — NEVER echo or repeat the original source text, "
+                "and NEVER add headings, prefixes, labels, quotes, notes, or markdown code fences. "
+                "If there is no readable text inside the image, output an empty response.";
             if (!ctxMeta.empty()) {
                 req.systemPrompt += "\nDomain hint (for accurate terminology only, do not translate this line): " + ctxMeta;
             }
-            req.userText = trimmedOcr;
+            req.userText = "Translate all text in this selected box into " + targetLang + ". Output ONLY the translation.";
+        } else {
+            const std::string effectiveDest = inputProbablyMatchesTargetLang(trimmedOcr, targetLang) ? altLang : targetLang;
+            const bool useDedicatedMt = (!ep.isCloud && useSplitTextRoute &&
+                ((!ep.isExternal && cfg.ai.translateIsDedicatedMt) || isDedicatedMtModelName(model)));
+            if (useDedicatedMt) {
+                req.userText =
+                    "Translate the following text into " + effectiveDest +
+                    ". Preserve paragraph breaks, inline math symbols, and code identifiers naturally. "
+                    "Output ONLY the translated result without the original text or any additional explanation:\n\n" +
+                    trimmedOcr;
+            } else {
+                req.systemPrompt =
+                    "You are a fast, high-accuracy multilingual paragraph translator. "
+                    "Translate the user's text completely and naturally into idiomatic " + effectiveDest +
+                    " with ZERO untranslated common words (preserve paragraph breaks, proper nouns, math expressions, and code identifiers). "
+                    "Output ONLY the translated paragraph text — NEVER repeat the original source text, "
+                    "and NEVER add headings, labels, notes, quotes, or markdown fences.";
+                if (!ctxMeta.empty()) {
+                    req.systemPrompt += "\nDomain hint (for accurate terminology only, do not translate this line): " + ctxMeta;
+                }
+                req.userText = trimmedOcr;
+            }
+        }
+        return req;
+    };
+
+    if (!useVisionRoute && trimmedOcr.empty()) {
+        res.ok = true;
+        res.elapsedMs = elapsedMsSince(t0);
+        return res;
+    }
+
+    ChatCallRequest req = buildParagraphReq(useVisionRoute);
+    ChatCallResponse streamRes = executeChatCompletionStream(req, onDelta);
+
+    // If a local/Ollama model rejected the vision image before emitting any text, automatically retry
+    // as a text-only stream whenever OCR fallback text is available (or flag visionRejected for caller).
+    if (!streamRes.ok && streamRes.visionRejected && useVisionRoute) {
+        if (!trimmedOcr.empty() && !(cancelFlag && cancelFlag->load())) {
+            logInfo("Paragraph stream model rejected vision input; retrying cleanly with OCR text");
+            useVisionRoute = false;
+            ChatCallRequest textReq = buildParagraphReq(false);
+            streamRes = executeChatCompletionStream(textReq, onDelta);
+        } else {
+            res.visionRejected = true;
         }
     }
 
-    ChatCallResponse streamRes = executeChatCompletionStream(req, onDelta);
     res.elapsedMs = elapsedMsSince(t0);
     if (!streamRes.ok) {
         res.translation = trimAscii(streamRes.assistantText);

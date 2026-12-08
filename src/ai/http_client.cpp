@@ -1,4 +1,5 @@
 #include "ai/http_client.h"
+#include "ai/local_runtime.h"
 #include "common/fs_utils.h"
 #include "common/utf8.h"
 
@@ -37,6 +38,16 @@ ParsedUrl crackUrl(const std::string& urlUtf8) {
     p.https = (uc.nScheme == INTERNET_SCHEME_HTTPS);
     p.host.assign(uc.lpszHostName, uc.dwHostNameLength);
     p.port = uc.nPort;
+    if (p.host == L"0.0.0.0") {
+        p.host = L"127.0.0.1";
+    } else if (_wcsicmp(p.host.c_str(), L"localhost") == 0 && p.port > 0) {
+        // On Windows, `localhost` resolves IPv6 ::1 before 127.0.0.1, causing a 1-2s connect stall
+        // against IPv4-only local servers like default Ollama. Bypass IPv6 when only IPv4 is listening.
+        if (LocalRuntimeManager::isLocalPortListeningV4(p.port) &&
+            !LocalRuntimeManager::isLocalPortListeningV6(p.port)) {
+            p.host = L"127.0.0.1";
+        }
+    }
     p.pathAndQuery.assign(uc.lpszUrlPath, uc.dwUrlPathLength);
     if (uc.dwExtraInfoLength > 0) p.pathAndQuery.append(uc.lpszExtraInfo, uc.dwExtraInfoLength);
     if (p.pathAndQuery.empty()) p.pathAndQuery = L"/";
@@ -44,7 +55,8 @@ ParsedUrl crackUrl(const std::string& urlUtf8) {
 }
 
 bool isLoopbackHost(const std::wstring& host) {
-    return host == L"127.0.0.1" || host == L"localhost" || host == L"::1";
+    if (host == L"127.0.0.1" || host == L"::1" || host == L"[::1]") return true;
+    return _wcsicmp(host.c_str(), L"localhost") == 0;
 }
 
 struct ProxySpec {
@@ -642,7 +654,13 @@ HttpResponse httpPostJsonStream(const std::string& url, const std::string& jsonB
             break;
         }
         if (streamToCaller) {
-            if (!onChunk(chunk.data(), read)) break;
+            if (!onChunk(chunk.data(), read)) {
+                if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
+                    resp.error = "Cancelled";
+                    resp.statusCode = 0;
+                }
+                break;
+            }
         } else {
             resp.body.append(chunk.data(), read);
             if (resp.body.size() > 1024 * 1024) break;

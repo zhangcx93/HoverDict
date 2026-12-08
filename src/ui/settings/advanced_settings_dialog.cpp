@@ -377,9 +377,10 @@ void AdvancedSettingsDialog::startTestConnection() {
     auto mb = mailbox_;
     if (!mb) return;
     std::string md = draft_.testModel, key = draft_.testApiKey;
-    std::thread([mb, ep, md, key]() {
+    int testTimeoutMs = std::max(draft_.timeoutMs, draft_.activeProvider == AiProvider::CloudApi ? 15000 : 30000);
+    std::thread([mb, ep, md, key, testTimeoutMs]() {
         std::string msgStr;
-        bool ok = AiClient::testConnection(ep, md, key, msgStr, mb->cancelFlag());
+        bool ok = AiClient::testConnection(ep, md, key, msgStr, mb->cancelFlag(), testTimeoutMs);
         if (mb->isCancelled()) return;
         mb->post({ AsyncMsg::Type::TestConn, ok, std::move(msgStr), {} });
     }).detach();

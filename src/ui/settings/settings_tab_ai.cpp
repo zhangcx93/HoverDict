@@ -30,7 +30,9 @@ float SettingsWindow::layoutAiSetupTab(const LayoutMetrics& m, float y) {
 
     // Card 2: Exclusive configuration for the selected provider
     {
-        ui::CardBuilder card(page, kCardPadX, kCardPadY, ui::kSpaceLG);
+        const bool compactExt = (activeProvider_ == AiProvider::ExternalLocal);
+        ui::CardBuilder card(page, kCardPadX, compactExt ? 14.0f : kCardPadY,
+                             compactExt ? 10.0f : ui::kSpaceLG);
         aiLay_.cfgSecHdr = card.addSectionHeader();
         auto& body = card.body();
         float fieldH = ui::labeledFieldHeight(kInputH);
@@ -57,23 +59,25 @@ float SettingsWindow::layoutAiSetupTab(const LayoutMetrics& m, float y) {
             addTarget(ACT_BUILTIN_TEST, actRow.takeLeft(measureBtnW(StrId::SetBtnTestConn, 118.0f, 16.0f), ui::kControlH), false);
             addTarget(ACT_GOTO_LIBRARY_CATALOG, actRow.takeRight(measureBtnW(StrId::SetBtnDownloadModels, 148.0f, 16.0f), ui::kControlH), false);
         } else if (activeProvider_ == AiProvider::ExternalLocal) {
-            ui::HStack presetRow(body.take(30.0f), ui::kSpaceSM);
+            const float extInH = ui::kControlH;
+            const float extFieldH = ui::labeledFieldHeight(extInH);
+            ui::HStack presetRow(body.take(28.0f), ui::kSpaceSM);
             const auto& ep = externalPresets();
             for (int i = 0; i < static_cast<int>(ep.size()); ++i) {
-                addTarget(ACT_EXT_PRESET, presetRow.takeLeft(measureBtnW(ep[i].label, 110.0f, 14.0f), 30.0f), false, i);
+                addTarget(ACT_EXT_PRESET, presetRow.takeLeft(measureBtnW(ep[i].label, 110.0f, 14.0f), 28.0f), false, i);
             }
-            addTarget(ACT_EXT_AUTO_DETECT, presetRow.takeRight(measureBtnW(StrId::SetBtnAutoDetect, 134.0f, 14.0f), 30.0f), false);
+            addTarget(ACT_EXT_AUTO_DETECT, presetRow.takeRight(measureBtnW(StrId::SetBtnAutoDetect, 134.0f, 14.0f), 28.0f), false);
 
-            auto r1 = ui::splitWeighted(body.take(fieldH), { 0.62f, 0.38f }, 14.0f);
-            aiLay_.fExtEndpoint = ui::makeLabeledField(r1[0], kInputH);
-            aiLay_.fExtModel    = ui::makeLabeledField(r1[1], kInputH);
+            auto r1 = ui::splitWeighted(body.take(extFieldH), { 0.62f, 0.38f }, 14.0f);
+            aiLay_.fExtEndpoint = ui::makeLabeledField(r1[0], extInH);
+            aiLay_.fExtModel    = ui::makeLabeledField(r1[1], extInH);
 
-            auto r2 = ui::splitWeighted(body.take(fieldH), { 0.62f, 0.38f }, 14.0f);
-            aiLay_.fExtTransEp    = ui::makeLabeledField(r2[0], kInputH);
-            aiLay_.fExtTransModel = ui::makeLabeledField(r2[1], kInputH);
+            auto r2 = ui::splitWeighted(body.take(extFieldH), { 0.62f, 0.38f }, 14.0f);
+            aiLay_.fExtTransEp    = ui::makeLabeledField(r2[0], extInH);
+            aiLay_.fExtTransModel = ui::makeLabeledField(r2[1], extInH);
 
-            aiLay_.fExtApiKey = ui::makeLabeledField(body.take(fieldH), kInputH);
-            ui::HStack actRow(body.take(ui::kControlH), ui::kSpaceMD);
+            aiLay_.fExtApiKey = ui::makeLabeledField(body.take(extFieldH), extInH);
+            ui::HStack actRow(body.take(ui::kControlH, 12.0f), ui::kSpaceMD);
             addTarget(ACT_EXT_TEST, actRow.takeLeft(measureBtnW(StrId::SetBtnTestConn, 118.0f, 16.0f), ui::kControlH), false);
         } else if (activeProvider_ == AiProvider::CloudApi) {
             ui::HStack presetRow(body.take(30.0f), ui::kSpaceSM);
@@ -303,9 +307,14 @@ bool SettingsWindow::handleAiSetupAction(const ClickTarget& ct) {
         case ACT_EXT_PRESET: {
             const auto& ep = externalPresets();
             if (ct.index >= 0 && ct.index < static_cast<int>(ep.size())) {
+                bool prev = suppressEditChange_;
+                suppressEditChange_ = true;
                 ui::setEditTextUtf8(edExtEndpoint_, ep[ct.index].endpoint);
                 if (ep[ct.index].model[0] != '\0') ui::setEditTextUtf8(edExtModel_, ep[ct.index].model);
+                suppressEditChange_ = prev;
                 saveExternalEditsToConfig();
+                externalStatusText_.clear();
+                externalStatusKind_ = 0;
                 footerNotice_.clear();
                 InvalidateRect(hwnd_, nullptr, FALSE);
             }
@@ -317,9 +326,14 @@ bool SettingsWindow::handleAiSetupAction(const ClickTarget& ct) {
         case ACT_CLOUD_PRESET: {
             const auto& cp = cloudPresets();
             if (ct.index >= 0 && ct.index < static_cast<int>(cp.size())) {
+                bool prev = suppressEditChange_;
+                suppressEditChange_ = true;
                 ui::setEditTextUtf8(edCloudEndpoint_, cp[ct.index].endpoint);
                 ui::setEditTextUtf8(edCloudModel_, cp[ct.index].model);
+                suppressEditChange_ = prev;
                 saveCloudEditsToConfig();
+                cloudStatusText_.clear();
+                cloudStatusKind_ = 0;
                 footerNotice_.clear();
                 InvalidateRect(hwnd_, nullptr, FALSE);
             }

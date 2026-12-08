@@ -19,6 +19,11 @@ struct EndpointCapFlags {
     bool omitJsonSchema = false;
     bool omitResponseFormat = false;
     bool omitMediaResolution = false;
+    bool omitVision = false;
+    bool fallbackToOpenAi = false;
+    bool ollamaShowProbed = false;
+    bool ollamaSupportsThinking = false;
+    bool ollamaSupportsVision = true;
 };
 
 class EndpointCapCache {
@@ -58,9 +63,53 @@ public:
         map_[key].omitMediaResolution = true;
     }
 
+    void markOmitVision(const std::string& key) {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (map_.size() >= 64) map_.clear();
+        auto& f = map_[key];
+        f.omitVision = true;
+        f.ollamaSupportsVision = false;
+    }
+
+    void markFallbackToOpenAi(const std::string& key) {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (map_.size() >= 64) map_.clear();
+        map_[key].fallbackToOpenAi = true;
+    }
+
+    void setOllamaCapabilities(const std::string& key, bool hasVisionKnown, bool supportsVision, bool supportsThinking) {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (map_.size() >= 64) map_.clear();
+        auto& f = map_[key];
+        f.ollamaShowProbed = true;
+        f.ollamaSupportsThinking = supportsThinking;
+        if (hasVisionKnown) {
+            f.ollamaSupportsVision = supportsVision;
+            if (!supportsVision) f.omitVision = true;
+        }
+    }
+
+    void markConfirmedOllama(const std::string& base) {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (confirmedOllamaBases_.size() >= 32) confirmedOllamaBases_.clear();
+        confirmedOllamaBases_[base] = true;
+    }
+
+    bool isConfirmedOllama(const std::string& base) {
+        std::lock_guard<std::mutex> lock(mu_);
+        return confirmedOllamaBases_.find(base) != confirmedOllamaBases_.end();
+    }
+
+    void clear() {
+        std::lock_guard<std::mutex> lock(mu_);
+        map_.clear();
+        confirmedOllamaBases_.clear();
+    }
+
 private:
     std::mutex mu_;
     std::unordered_map<std::string, EndpointCapFlags> map_;
+    std::unordered_map<std::string, bool> confirmedOllamaBases_;
 };
 
 std::string extractUrlHostLower(const std::string& endpoint) {
@@ -79,6 +128,42 @@ std::string extractUrlHostLower(const std::string& endpoint) {
     return (colon != std::string::npos) ? auth.substr(0, colon) : auth;
 }
 
+int extractUrlPort(const std::string& endpoint) {
+    std::string s = toLowerAscii(trimAscii(endpoint));
+    size_t schemePos = s.find("://");
+    size_t hostStart = (schemePos == std::string::npos) ? 0 : (schemePos + 3);
+    size_t pathPos = s.find('/', hostStart);
+    std::string auth = (pathPos == std::string::npos) ? s.substr(hostStart) : s.substr(hostStart, pathPos - hostStart);
+    size_t atPos = auth.rfind('@');
+    if (atPos != std::string::npos) auth = auth.substr(atPos + 1);
+    std::string portStr;
+    if (!auth.empty() && auth.front() == '[') {
+        size_t rb = auth.find(']');
+        if (rb != std::string::npos && rb + 1 < auth.size() && auth[rb + 1] == ':') portStr = auth.substr(rb + 2);
+    } else {
+        size_t colon = auth.find(':');
+        if (colon != std::string::npos) portStr = auth.substr(colon + 1);
+    }
+    if (portStr.empty()) return 0;
+    int port = 0;
+    for (char c : portStr) {
+        if (c < '0' || c > '9') return 0;
+        port = port * 10 + (c - '0');
+        if (port > 65535) return 0;
+    }
+    return port;
+}
+
+std::string extractUrlPathLower(const std::string& endpoint) {
+    std::string s = toLowerAscii(trimAscii(endpoint));
+    size_t schemePos = s.find("://");
+    size_t hostStart = (schemePos == std::string::npos) ? 0 : (schemePos + 3);
+    size_t pathPos = s.find('/', hostStart);
+    if (pathPos == std::string::npos) return {};
+    size_t qPos = s.find_first_of("?#", pathPos);
+    return (qPos == std::string::npos) ? s.substr(pathPos) : s.substr(pathPos, qPos - pathPos);
+}
+
 std::string extractUrlOrigin(const std::string& endpoint) {
     std::string s = trimAscii(endpoint);
     size_t schemePos = s.find("://");
@@ -87,9 +172,87 @@ std::string extractUrlOrigin(const std::string& endpoint) {
     return (pathPos == std::string::npos) ? s : s.substr(0, pathPos);
 }
 
+std::string extractEndpointBaseForApi(const std::string& endpoint) {
+    std::string s = ai_detail::normalizeEndpointUrl(endpoint);
+    if (s.empty()) return {};
+    size_t qPos = s.find_first_of("?#");
+    if (qPos != std::string::npos) s.resize(qPos);
+    while (!s.empty() && s.back() == '/') s.pop_back();
+
+    static constexpr const char* kSuffixes[] = {
+        "/v1/chat/completions", "/v1/completions", "/v1/models", "/v1",
+        "/api/chat", "/api/generate", "/api/tags", "/api/show", "/api"
+    };
+    std::string low = toLowerAscii(s);
+    for (const char* suf : kSuffixes) {
+        size_t len = std::char_traits<char>::length(suf);
+        if (low.size() >= len && low.compare(low.size() - len, len, suf) == 0) {
+            s.resize(s.size() - len);
+            break;
+        }
+    }
+    while (!s.empty() && s.back() == '/') s.pop_back();
+    return s;
+}
+
 bool isLocalEndpointUrl(const std::string& endpoint) {
     std::string host = extractUrlHostLower(endpoint);
-    return host == "127.0.0.1" || host == "localhost" || host == "[::1]";
+    return host == "127.0.0.1" || host == "localhost" || host == "[::1]" || host == "::1" || host == "0.0.0.0";
+}
+
+bool isLikelyThinkingModelName(const std::string& model) {
+    std::string low = toLowerAscii(trimAscii(model));
+    if (low.empty()) return false;
+    static constexpr const char* kKeys[] = {
+        "qwen3", "deepseek-r1", "qwq", "gemma4", "gemma-4",
+        "gpt-oss", "thinking", "reasoner", "magistral", "cogito", "phi4-reasoning"
+    };
+    for (const char* k : kKeys) {
+        if (low.find(k) != std::string::npos) return true;
+    }
+    return false;
+}
+
+bool isOllamaMandatoryLowThinkModel(const std::string& model) {
+    std::string low = toLowerAscii(trimAscii(model));
+    return low.find("gpt-oss") != std::string::npos;
+}
+
+bool isVisionRejectionError(int statusCode, const std::string& responseBody) {
+    if (statusCode != 400 && statusCode != 422 && statusCode != 500) return false;
+    std::string low = toLowerAscii(responseBody);
+    if (low.empty()) return false;
+    if (low.find("missing data required for image") != std::string::npos ||
+        low.find("does not support image") != std::string::npos ||
+        low.find("does not support vision") != std::string::npos ||
+        low.find("not a vision") != std::string::npos ||
+        low.find("not multimodal") != std::string::npos ||
+        low.find("vision is not") != std::string::npos ||
+        low.find("image input") != std::string::npos ||
+        low.find("cannot unmarshal array") != std::string::npos ||
+        low.find("no mmproj") != std::string::npos ||
+        low.find("mmproj") != std::string::npos) {
+        return true;
+    }
+    if ((low.find("image_url") != std::string::npos || low.find("image") != std::string::npos ||
+         low.find("vision") != std::string::npos || low.find("multimodal") != std::string::npos) &&
+        (low.find("unsupported") != std::string::npos || low.find("not support") != std::string::npos ||
+         low.find("invalid") != std::string::npos || low.find("cannot") != std::string::npos ||
+         low.find("failed") != std::string::npos)) {
+        return true;
+    }
+    return false;
+}
+
+std::string makeCapKey(const std::string& endpoint, const std::string& model) {
+    std::string norm = ai_detail::normalizeEndpointUrl(endpoint);
+    std::string epKey = (ai_detail::detectCloudConnector(norm) == ai_detail::CloudConnectorKind::OllamaNative)
+        ? extractEndpointBaseForApi(norm) : norm;
+    return epKey + "|" + trimAscii(model);
+}
+
+bool isLocalConnectionReset(bool isLocal, const HttpResponse& resp) {
+    return isLocal && resp.statusCode == 0 && resp.error.find("connection reset") != std::string::npos;
 }
 
 bool isOpenAiReasoningModel(const std::string& lowMd) {
@@ -238,7 +401,7 @@ JsonValue buildGeminiResponseSchema(ai_detail::AiJsonSchemaKind kind) {
     return schema;
 }
 
-JsonValue buildOpenAiJsonSchemaResponseFormat(ai_detail::AiJsonSchemaKind kind) {
+JsonValue buildOllamaJsonSchema(ai_detail::AiJsonSchemaKind kind) {
     const SchemaSpec* spec = getSchemaSpec(kind);
     if (!spec) return JsonValue();
 
@@ -255,7 +418,14 @@ JsonValue buildOpenAiJsonSchemaResponseFormat(ai_detail::AiJsonSchemaKind kind) 
     }
     schema["properties"] = std::move(props);
     schema["required"] = std::move(req);
+    return schema;
+}
 
+JsonValue buildOpenAiJsonSchemaResponseFormat(ai_detail::AiJsonSchemaKind kind) {
+    const SchemaSpec* spec = getSchemaSpec(kind);
+    if (!spec) return JsonValue();
+
+    JsonValue schema = buildOllamaJsonSchema(kind);
     JsonValue js = JsonValue::object();
     js["name"] = spec->name;
     js["strict"] = true;
@@ -280,13 +450,147 @@ bool endpointSupportsVision(const std::string& endpoint) {
     return ai_detail::detectCloudConnector(endpoint) != ai_detail::CloudConnectorKind::DeepSeek;
 }
 
+bool endpointModelSupportsVision(const std::string& endpoint, const std::string& model) {
+    if (!endpointSupportsVision(endpoint)) return false;
+    if (model.empty()) return true;
+    EndpointCapFlags caps = EndpointCapCache::instance().get(makeCapKey(endpoint, model));
+    return !caps.omitVision && caps.ollamaSupportsVision;
+}
+
+void probeOllamaModelCapabilities(const std::string& endpoint,
+                                  const std::string& model,
+                                  const std::string& apiKey,
+                                  const std::atomic<bool>* cancelFlag) {
+    std::string normEp = ai_detail::normalizeEndpointUrl(endpoint);
+    std::string cleanModel = trimAscii(model);
+    if (normEp.empty() || cleanModel.empty()) return;
+    if (ai_detail::detectCloudConnector(normEp) != ai_detail::CloudConnectorKind::OllamaNative) return;
+    if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) return;
+
+    const std::string capKey = makeCapKey(normEp, cleanModel);
+    EndpointCapFlags existing = EndpointCapCache::instance().get(capKey);
+    if (existing.ollamaShowProbed || existing.fallbackToOpenAi) return;
+
+    const std::string showUrl = ai_detail::buildOllamaApiUrl(normEp, "/api/show");
+    if (showUrl.empty()) return;
+
+    JsonValue reqBody = JsonValue::object();
+    reqBody["model"] = cleanModel;
+    HttpResponse resp = httpPostJson(showUrl, reqBody.dump(), apiKey, 1500, cancelFlag);
+    if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) return;
+
+    if (resp.ok()) {
+        JsonValue root;
+        if (JsonValue::parse(resp.body, root) && root.isObject()) {
+            if (root.has("capabilities") && root.get("capabilities").isArray()) {
+                bool hasVision = false;
+                bool hasThinking = false;
+                for (const auto& c : root.get("capabilities").asArray()) {
+                    std::string cap = toLowerAscii(trimAscii(c.asString()));
+                    if (cap == "vision") hasVision = true;
+                    else if (cap == "thinking") hasThinking = true;
+                }
+                EndpointCapCache::instance().setOllamaCapabilities(capKey, true, hasVision, hasThinking);
+            } else {
+                // Older Ollama builds without the `capabilities` array: preserve vision unless rejected,
+                // and infer thinking from model family name.
+                bool hasProj = root.has("projector_info") && root.get("projector_info").isObject();
+                EndpointCapCache::instance().setOllamaCapabilities(
+                    capKey, hasProj, true, isLikelyThinkingModelName(cleanModel));
+            }
+        }
+        return;
+    }
+
+    // If /api/show returns 404/405 without mentioning a missing model, this server is an OpenAI-only
+    // proxy running on port 11434 (not native Ollama) — fall back to /v1/chat/completions cleanly.
+    if (resp.statusCode == 404 || resp.statusCode == 405) {
+        std::string lowBody = toLowerAscii(resp.body);
+        std::string lowPath = extractUrlPathLower(normEp);
+        bool explicitNative = (lowPath.find("/api/chat") != std::string::npos ||
+                               lowPath.find("/api/generate") != std::string::npos);
+        if (!explicitNative && lowBody.find("model") == std::string::npos) {
+            EndpointCapCache::instance().markFallbackToOpenAi(capKey);
+        }
+    }
+}
+
 namespace ai_detail {
 
+void registerConfirmedOllamaEndpoint(const std::string& endpoint) {
+    std::string base = extractEndpointBaseForApi(endpoint);
+    if (!base.empty()) EndpointCapCache::instance().markConfirmedOllama(base);
+}
+
+void resetEndpointCapCacheForTests() {
+    EndpointCapCache::instance().clear();
+}
+
+std::string normalizeEndpointUrl(const std::string& endpoint) {
+    std::string s = trimAscii(endpoint);
+    if (s.empty()) return {};
+    if (s.find("://") == std::string::npos) s = "http://" + s;
+    size_t schemePos = s.find("://");
+    if (schemePos != std::string::npos) {
+        size_t hostStart = schemePos + 3;
+        if (s.compare(hostStart, 7, "0.0.0.0") == 0 &&
+            (hostStart + 7 == s.size() || s[hostStart + 7] == ':' || s[hostStart + 7] == '/')) {
+            s.replace(hostStart, 7, "127.0.0.1");
+        }
+    }
+    while (s.size() > 1 && s.back() == '/') s.pop_back();
+    return s;
+}
+
+std::string normalizeOpenAiChatUrl(const std::string& endpoint) {
+    std::string ep = normalizeEndpointUrl(endpoint);
+    if (ep.empty()) return {};
+    size_t schemePos = ep.find("://");
+    if (schemePos == std::string::npos) return ep;
+    size_t pathPos = ep.find('/', schemePos + 3);
+    if (pathPos == std::string::npos) return ep + "/v1/chat/completions";
+    std::string path = ep.substr(pathPos);
+    std::string lowPath = toLowerAscii(path);
+    if (lowPath == "/" || lowPath.empty()) return ep.substr(0, pathPos) + "/v1/chat/completions";
+    if (lowPath.size() >= 3 && lowPath.compare(lowPath.size() - 3, 3, "/v1") == 0) {
+        return ep + "/chat/completions";
+    }
+    if (lowPath.size() >= 9 && lowPath.compare(lowPath.size() - 9, 9, "/api/chat") == 0) {
+        return ep.substr(0, ep.size() - 9) + "/v1/chat/completions";
+    }
+    if (lowPath.size() >= 13 && lowPath.compare(lowPath.size() - 13, 13, "/api/generate") == 0) {
+        return ep.substr(0, ep.size() - 13) + "/v1/chat/completions";
+    }
+    return ep;
+}
+
+std::string buildOllamaApiUrl(const std::string& endpoint, const char* apiPath) {
+    std::string base = extractEndpointBaseForApi(endpoint);
+    if (base.empty() || !apiPath) return {};
+    return base + apiPath;
+}
+
+std::string buildOllamaNativeUrl(const std::string& endpoint) {
+    return buildOllamaApiUrl(endpoint, "/api/chat");
+}
+
 CloudConnectorKind detectCloudConnector(const std::string& endpoint) {
-    const std::string host = extractUrlHostLower(endpoint);
+    const std::string norm = normalizeEndpointUrl(endpoint);
+    const std::string host = extractUrlHostLower(norm);
     if (host == "generativelanguage.googleapis.com") return CloudConnectorKind::GeminiNative;
     if (host == "api.openai.com") return CloudConnectorKind::OpenAiNative;
     if (host == "api.deepseek.com") return CloudConnectorKind::DeepSeek;
+    const int port = extractUrlPort(norm);
+    const std::string lowPath = extractUrlPathLower(norm);
+    if (port == 11434 || host.find("ollama") != std::string::npos ||
+        lowPath.find("/api/chat") != std::string::npos ||
+        lowPath.find("/api/generate") != std::string::npos) {
+        return CloudConnectorKind::OllamaNative;
+    }
+    std::string base = extractEndpointBaseForApi(norm);
+    if (!base.empty() && EndpointCapCache::instance().isConfirmedOllama(base)) {
+        return CloudConnectorKind::OllamaNative;
+    }
     return CloudConnectorKind::GenericOpenAi;
 }
 
@@ -295,6 +599,7 @@ const char* cloudConnectorDisplayTag(CloudConnectorKind kind) {
         case CloudConnectorKind::GeminiNative: return "Gemini";
         case CloudConnectorKind::OpenAiNative: return "OpenAI";
         case CloudConnectorKind::DeepSeek:     return "DeepSeek";
+        case CloudConnectorKind::OllamaNative: return "Ollama";
         case CloudConnectorKind::GenericOpenAi: return "API";
     }
     return "API";
@@ -476,27 +781,32 @@ JsonValue buildOpenAiCompatiblePayload(const ChatCallRequest& req,
                                        CloudConnectorKind kind,
                                        bool omitReasoning,
                                        bool omitJsonSchema,
-                                       bool omitResponseFormat) {
+                                       bool omitResponseFormat,
+                                       const char* forceReasoningEffort,
+                                       int minMaxTokens) {
     const std::string lowMd = toLowerAscii(trimAscii(req.model));
     const bool isDeepSeek = (kind == CloudConnectorKind::DeepSeek);
     const bool isDeepSeekReasoner = isDeepSeek && (lowMd.find("reasoner") != std::string::npos || lowMd.find("r1") != std::string::npos);
     const bool isOaiReasoning = (kind == CloudConnectorKind::OpenAiNative) && isOpenAiReasoningModel(lowMd);
+    const int effMaxTok = std::max(req.maxTokens, minMaxTokens);
 
     JsonValue payload = JsonValue::object();
     payload["model"] = req.model;
 
     if (isOaiReasoning) {
         // OpenAI GPT-5 / o-series expect max_completion_tokens and default temperature.
-        payload["max_completion_tokens"] = req.maxTokens;
+        payload["max_completion_tokens"] = effMaxTok;
     } else if (isDeepSeekReasoner) {
-        payload["max_tokens"] = std::max(req.maxTokens, 1024);
+        payload["max_tokens"] = std::max(effMaxTok, 1024);
     } else {
         payload["temperature"] = (req.schema == AiJsonSchemaKind::None) ? 0.3 : 0.1;
-        payload["max_tokens"] = req.maxTokens;
+        payload["max_tokens"] = effMaxTok;
     }
 
     if (!omitReasoning) {
-        std::string effort = chooseDefaultReasoningEffort(req.endpoint, req.model);
+        std::string effort = (forceReasoningEffort && forceReasoningEffort[0] != '\0')
+            ? std::string(forceReasoningEffort)
+            : chooseDefaultReasoningEffort(req.endpoint, req.model);
         if (!effort.empty()) payload["reasoning_effort"] = effort;
     }
 
@@ -539,6 +849,51 @@ JsonValue buildOpenAiCompatiblePayload(const ChatCallRequest& req,
     } else {
         messages.push_back(makeChatMessage("user", JsonValue(req.userText)));
     }
+    payload["messages"] = std::move(messages);
+    return payload;
+}
+
+JsonValue buildOllamaNativePayload(const ChatCallRequest& req,
+                                   bool stream,
+                                   bool includeThink,
+                                   const char* thinkLevel,
+                                   bool omitJsonSchema,
+                                   bool omitResponseFormat,
+                                   int minNumPredict) {
+    JsonValue payload = JsonValue::object();
+    payload["model"] = req.model;
+    payload["stream"] = stream;
+
+    if (includeThink) {
+        if (thinkLevel && thinkLevel[0] != '\0') payload["think"] = thinkLevel;
+        else payload["think"] = false;
+    }
+
+    if (!stream && req.schema != AiJsonSchemaKind::None && !omitResponseFormat) {
+        if (!omitJsonSchema && req.schema != AiJsonSchemaKind::GenericJson) {
+            JsonValue schemaObj = buildOllamaJsonSchema(req.schema);
+            if (schemaObj.isObject()) payload["format"] = std::move(schemaObj);
+        } else {
+            payload["format"] = "json";
+        }
+    }
+
+    JsonValue opts = JsonValue::object();
+    opts["temperature"] = (req.schema == AiJsonSchemaKind::None) ? 0.3 : 0.1;
+    opts["num_predict"] = std::max(req.maxTokens, minNumPredict);
+    payload["options"] = std::move(opts);
+
+    JsonValue messages = JsonValue::array();
+    if (!req.systemPrompt.empty()) {
+        messages.push_back(makeChatMessage("system", JsonValue(req.systemPrompt)));
+    }
+    JsonValue userMsg = makeChatMessage("user", JsonValue(req.userText));
+    if (req.jpegImage && !req.jpegImage->empty()) {
+        JsonValue imgs = JsonValue::array();
+        imgs.push_back(base64Encode(req.jpegImage->data(), req.jpegImage->size()));
+        userMsg["images"] = std::move(imgs);
+    }
+    messages.push_back(std::move(userMsg));
     payload["messages"] = std::move(messages);
     return payload;
 }
@@ -606,9 +961,11 @@ bool parseGeminiNativeResponse(const std::string& body,
 bool parseOpenAiChatResponse(const std::string& body,
                              std::string& outText,
                              std::string& outUsage,
-                             std::string& outErr) {
+                             std::string& outErr,
+                             bool* outThinkingConsumed) {
     outText.clear();
     outUsage.clear();
+    if (outThinkingConsumed) *outThinkingConsumed = false;
     JsonValue root;
     if (!JsonValue::parse(body, root) || !root.isObject()) {
         outErr = "Invalid JSON response from model endpoint";
@@ -634,9 +991,58 @@ bool parseOpenAiChatResponse(const std::string& body,
         outErr = "Model response missing choices";
         return false;
     }
-    outText = choices.asArray()[0].get("message").get("content").asString();
+    const auto& msg = choices.asArray()[0].get("message");
+    outText = msg.get("content").asString();
     if (outText.empty()) {
-        outErr = "Empty content from model";
+        const bool hasReasoning = !msg.get("reasoning").asString().empty() ||
+                                  !msg.get("reasoning_content").asString().empty();
+        if (hasReasoning) {
+            if (outThinkingConsumed) *outThinkingConsumed = true;
+            outErr = "Model spent token budget on reasoning before answering";
+        } else {
+            outErr = "Empty content from model";
+        }
+        return false;
+    }
+    return true;
+}
+
+bool parseOllamaNativeResponse(const std::string& body,
+                               std::string& outText,
+                               std::string& outUsage,
+                               std::string& outErr,
+                               bool* outThinkingConsumed) {
+    outText.clear();
+    outUsage.clear();
+    if (outThinkingConsumed) *outThinkingConsumed = false;
+    JsonValue root;
+    if (!JsonValue::parse(body, root) || !root.isObject()) {
+        outErr = "Invalid JSON response from Ollama";
+        return false;
+    }
+    if (root.has("error") && root.get("error").isString() && !root.get("error").asString().empty()) {
+        outErr = sanitizeErrorSnippet(root.get("error").asString());
+        return false;
+    }
+    int inTok = root.get("prompt_eval_count").asInt(0);
+    int outTok = root.get("eval_count").asInt(0);
+    if (inTok > 0 || outTok > 0) {
+        outUsage = "in=" + std::to_string(inTok) + " out=" + std::to_string(outTok);
+    }
+    if (!root.has("message") || !root.get("message").isObject()) {
+        outErr = "Ollama response missing message";
+        return false;
+    }
+    const auto& msg = root.get("message");
+    outText = msg.get("content").asString();
+    if (outText.empty()) {
+        const bool hasThinking = !msg.get("thinking").asString().empty();
+        if (hasThinking) {
+            if (outThinkingConsumed) *outThinkingConsumed = true;
+            outErr = "Model spent token budget on thinking before answering";
+        } else {
+            outErr = "Empty content from Ollama";
+        }
         return false;
     }
     return true;
@@ -644,23 +1050,64 @@ bool parseOpenAiChatResponse(const std::string& body,
 
 ChatCallResponse executeChatCompletion(const ChatCallRequest& req) {
     ChatCallResponse out;
-    const CloudConnectorKind kind = detectCloudConnector(req.endpoint);
-    const bool isLocal = isLocalEndpointUrl(req.endpoint);
-    const std::string capKey = req.endpoint + "|" + req.model;
+    const std::string normEp = normalizeEndpointUrl(req.endpoint);
+    if (normEp.empty()) {
+        out.error = "Endpoint URL is empty";
+        return out;
+    }
+
+    CloudConnectorKind kind = detectCloudConnector(normEp);
+    const bool isLocal = isLocalEndpointUrl(normEp);
+    const std::string capKey = makeCapKey(normEp, req.model);
     EndpointCapFlags caps = EndpointCapCache::instance().get(capKey);
 
-    const std::string targetUrl = (kind == CloudConnectorKind::GeminiNative)
-        ? buildGeminiNativeUrl(req.endpoint, req.model)
-        : req.endpoint;
+    if (kind == CloudConnectorKind::OllamaNative && !caps.fallbackToOpenAi && !caps.ollamaShowProbed) {
+        probeOllamaModelCapabilities(normEp, req.model, req.apiKey, req.cancelFlag);
+        caps = EndpointCapCache::instance().get(capKey);
+    }
+    if (kind == CloudConnectorKind::OllamaNative && caps.fallbackToOpenAi) {
+        kind = CloudConnectorKind::GenericOpenAi;
+    }
+
+    const std::string lowOrigPath = extractUrlPathLower(normEp);
+    const bool explicitOllamaNativeUrl = (lowOrigPath.find("/api/chat") != std::string::npos ||
+                                          lowOrigPath.find("/api/generate") != std::string::npos);
+    const bool hasImg = (req.jpegImage && !req.jpegImage->empty());
+
+    auto computeTargetUrl = [&]() -> std::string {
+        if (kind == CloudConnectorKind::GeminiNative) return buildGeminiNativeUrl(normEp, req.model);
+        if (kind == CloudConnectorKind::OllamaNative) return buildOllamaNativeUrl(normEp);
+        return normalizeOpenAiChatUrl(normEp);
+    };
+    std::string targetUrl = computeTargetUrl();
     const std::string bearerTok = (kind == CloudConnectorKind::GeminiNative) ? std::string{} : req.apiKey;
     const std::string extraHdrs = (kind == CloudConnectorKind::GeminiNative && !req.apiKey.empty())
         ? ("x-goog-api-key: " + req.apiKey + "\r\n") : std::string{};
+
+    bool forceOllamaThinkOff = false;
+    const char* forceOaiReasoning = nullptr;
+    int minOutputTokens = (kind == CloudConnectorKind::OllamaNative && isOllamaMandatoryLowThinkModel(req.model))
+        ? std::max(req.maxTokens, 1536) : 0;
+
+    auto shouldSendOllamaThink = [&]() -> bool {
+        if (caps.omitReasoningEffort) return false;
+        if (forceOllamaThinkOff) return true;
+        if (caps.ollamaShowProbed) return caps.ollamaSupportsThinking;
+        return isLikelyThinkingModelName(req.model);
+    };
 
     auto buildBody = [&]() -> std::string {
         if (kind == CloudConnectorKind::GeminiNative) {
             return buildGeminiNativePayload(req, caps.omitReasoningEffort, caps.omitMediaResolution, caps.omitJsonSchema).dump();
         }
-        return buildOpenAiCompatiblePayload(req, kind, caps.omitReasoningEffort, caps.omitJsonSchema, caps.omitResponseFormat).dump();
+        if (kind == CloudConnectorKind::OllamaNative) {
+            const bool sendThink = shouldSendOllamaThink();
+            const char* thinkLvl = (sendThink && isOllamaMandatoryLowThinkModel(req.model)) ? "low" : nullptr;
+            return buildOllamaNativePayload(req, false, sendThink, thinkLvl,
+                                            caps.omitJsonSchema, caps.omitResponseFormat, minOutputTokens).dump();
+        }
+        return buildOpenAiCompatiblePayload(req, kind, caps.omitReasoningEffort, caps.omitJsonSchema,
+                                            caps.omitResponseFormat, forceOaiReasoning, minOutputTokens).dump();
     };
 
     const int totalBudgetMs = std::max(1000, req.timeoutMs);
@@ -669,6 +1116,8 @@ ChatCallResponse executeChatCompletion(const ChatCallRequest& req) {
 
     std::string bodyStr = buildBody();
     HttpResponse resp;
+    bool retriedLocalReset = false;
+    bool retriedThinkingBudget = false;
 
     for (int attempt = 0; attempt < maxAttempts; ++attempt) {
         uint64_t now = GetTickCount64();
@@ -680,9 +1129,49 @@ ChatCallResponse executeChatCompletion(const ChatCallRequest& req) {
 
         resp = httpPostJson(targetUrl, bodyStr, bearerTok, attemptTimeoutMs, req.cancelFlag, extraHdrs);
 
+        // Retry once immediately when a pooled loopback keep-alive socket was closed by Ollama/local server.
+        if (!retriedLocalReset && isLocalConnectionReset(isLocal, resp) &&
+            !(req.cancelFlag && req.cancelFlag->load(std::memory_order_relaxed))) {
+            uint64_t nowR = GetTickCount64();
+            if (nowR + 800 < overallDeadline) {
+                retriedLocalReset = true;
+                resp = httpPostJson(targetUrl, bodyStr, bearerTok, static_cast<int>(overallDeadline - nowR), req.cancelFlag, extraHdrs);
+            }
+        }
+
+        // If a non-Ollama OpenAI-only proxy runs on port 11434 and returns 404/405 for /api/chat,
+        // fall back cleanly to /v1/chat/completions and cache per endpoint|model.
+        if (kind == CloudConnectorKind::OllamaNative && !explicitOllamaNativeUrl &&
+            (resp.statusCode == 404 || resp.statusCode == 405) &&
+            toLowerAscii(resp.body).find("model") == std::string::npos) {
+            uint64_t nowFb = GetTickCount64();
+            if (nowFb + 500 < overallDeadline) {
+                caps.fallbackToOpenAi = true;
+                EndpointCapCache::instance().markFallbackToOpenAi(capKey);
+                kind = CloudConnectorKind::GenericOpenAi;
+                targetUrl = computeTargetUrl();
+                bodyStr = buildBody();
+                resp = httpPostJson(targetUrl, bodyStr, bearerTok, static_cast<int>(overallDeadline - nowFb), req.cancelFlag, extraHdrs);
+            }
+        }
+
+        // Detect image rejection by text-only models (400/422/500) so caller can retry with a text-only prompt.
+        if (hasImg && isVisionRejectionError(resp.statusCode, resp.body)) {
+            EndpointCapCache::instance().markOmitVision(capKey);
+            out.visionRejected = true;
+            out.error = extractApiErrorMessage(resp.statusCode, resp.body);
+            return out;
+        }
+
         // Automatic 400/422 capability downgrade (surgical first, then stepwise), cached per (endpoint|model).
         for (int dg = 0; dg < 3 && (resp.statusCode == 400 || resp.statusCode == 422); ++dg) {
             std::string lowBody = toLowerAscii(resp.body);
+            if (hasImg && isVisionRejectionError(resp.statusCode, resp.body)) {
+                EndpointCapCache::instance().markOmitVision(capKey);
+                out.visionRejected = true;
+                out.error = extractApiErrorMessage(resp.statusCode, resp.body);
+                return out;
+            }
             bool modified = false;
             if (kind == CloudConnectorKind::GeminiNative) {
                 if (!caps.omitReasoningEffort && lowBody.find("thinking") != std::string::npos) {
@@ -703,7 +1192,7 @@ ChatCallResponse executeChatCompletion(const ChatCallRequest& req) {
                     caps.omitReasoningEffort = true;
                     EndpointCapCache::instance().markOmitReasoning(capKey);
                     modified = true;
-                } else if (!caps.omitMediaResolution && req.jpegImage && !req.jpegImage->empty()) {
+                } else if (!caps.omitMediaResolution && hasImg) {
                     caps.omitMediaResolution = true;
                     EndpointCapCache::instance().markOmitMediaResolution(capKey);
                     modified = true;
@@ -712,9 +1201,31 @@ ChatCallResponse executeChatCompletion(const ChatCallRequest& req) {
                     EndpointCapCache::instance().markOmitJsonSchema(capKey);
                     modified = true;
                 }
-            } else {
-                if (!caps.omitReasoningEffort && !chooseDefaultReasoningEffort(req.endpoint, req.model).empty()) {
+            } else if (kind == CloudConnectorKind::OllamaNative) {
+                if (shouldSendOllamaThink() && lowBody.find("think") != std::string::npos) {
                     caps.omitReasoningEffort = true;
+                    EndpointCapCache::instance().markOmitReasoning(capKey);
+                    modified = true;
+                } else if (!caps.omitJsonSchema && req.schema != AiJsonSchemaKind::None &&
+                           req.schema != AiJsonSchemaKind::GenericJson) {
+                    caps.omitJsonSchema = true;
+                    EndpointCapCache::instance().markOmitJsonSchema(capKey);
+                    modified = true;
+                } else if (!caps.omitResponseFormat && req.schema != AiJsonSchemaKind::None) {
+                    caps.omitResponseFormat = true;
+                    EndpointCapCache::instance().markOmitResponseFormat(capKey);
+                    modified = true;
+                } else if (shouldSendOllamaThink()) {
+                    caps.omitReasoningEffort = true;
+                    EndpointCapCache::instance().markOmitReasoning(capKey);
+                    modified = true;
+                }
+            } else {
+                const bool sentReasoning = !caps.omitReasoningEffort &&
+                    ((forceOaiReasoning && forceOaiReasoning[0] != '\0') || !chooseDefaultReasoningEffort(normEp, req.model).empty());
+                if (sentReasoning) {
+                    caps.omitReasoningEffort = true;
+                    forceOaiReasoning = nullptr;
                     EndpointCapCache::instance().markOmitReasoning(capKey);
                     modified = true;
                 } else if (kind == CloudConnectorKind::OpenAiNative && !caps.omitJsonSchema &&
@@ -735,7 +1246,45 @@ ChatCallResponse executeChatCompletion(const ChatCallRequest& req) {
             resp = httpPostJson(targetUrl, bodyStr, bearerTok, static_cast<int>(overallDeadline - nowDg), req.cancelFlag, extraHdrs);
         }
 
-        if (resp.ok()) break;
+        if (resp.ok()) {
+            bool thinkingConsumed = false;
+            bool parsed = false;
+            if (kind == CloudConnectorKind::GeminiNative) {
+                parsed = parseGeminiNativeResponse(resp.body, out.assistantText, out.usageSummary, out.error);
+            } else if (kind == CloudConnectorKind::OllamaNative) {
+                parsed = parseOllamaNativeResponse(resp.body, out.assistantText, out.usageSummary, out.error, &thinkingConsumed);
+            } else {
+                parsed = parseOpenAiChatResponse(resp.body, out.assistantText, out.usageSummary, out.error, &thinkingConsumed);
+            }
+            // If a thinking model exhausted max_tokens/num_predict on hidden reasoning and returned empty content,
+            // retry once with thinking disabled (or larger output budget if thinking cannot be turned off).
+            if (!parsed && thinkingConsumed && !retriedThinkingBudget &&
+                !(req.cancelFlag && req.cancelFlag->load(std::memory_order_relaxed))) {
+                uint64_t nowTk = GetTickCount64();
+                if (nowTk + 1500 < overallDeadline) {
+                    retriedThinkingBudget = true;
+                    if (kind == CloudConnectorKind::OllamaNative) {
+                        if (!shouldSendOllamaThink() && !caps.omitReasoningEffort) {
+                            forceOllamaThinkOff = true;
+                        } else {
+                            minOutputTokens = std::max(req.maxTokens * 3, 2048);
+                        }
+                    } else {
+                        if (!caps.omitReasoningEffort && (!forceOaiReasoning || forceOaiReasoning[0] == '\0')) {
+                            forceOaiReasoning = "none";
+                        } else {
+                            minOutputTokens = std::max(req.maxTokens * 3, 2048);
+                        }
+                    }
+                    bodyStr = buildBody();
+                    --attempt; // Re-run attempt with updated thinking settings
+                    continue;
+                }
+            }
+            out.ok = parsed;
+            return out;
+        }
+
         if (attempt + 1 < maxAttempts && isTransientFailure(resp, req.cancelFlag)) {
             uint64_t nowAfter = GetTickCount64();
             if (nowAfter + 2500 < overallDeadline) {
@@ -754,14 +1303,14 @@ ChatCallResponse executeChatCompletion(const ChatCallRequest& req) {
     }
 
     if (!resp.ok()) {
+        if (hasImg && isVisionRejectionError(resp.statusCode, resp.body)) {
+            EndpointCapCache::instance().markOmitVision(capKey);
+            out.visionRejected = true;
+        }
         out.error = !resp.error.empty() ? resp.error : extractApiErrorMessage(resp.statusCode, resp.body);
         return out;
     }
 
-    bool parsed = (kind == CloudConnectorKind::GeminiNative)
-        ? parseGeminiNativeResponse(resp.body, out.assistantText, out.usageSummary, out.error)
-        : parseOpenAiChatResponse(resp.body, out.assistantText, out.usageSummary, out.error);
-    out.ok = parsed;
     return out;
 }
 
@@ -856,6 +1405,33 @@ void SseDeltaExtractor::processLine(const std::string& rawLine,
     std::string line = rawLine;
     if (!line.empty() && line.back() == '\r') line.pop_back();
     if (line.empty() || line[0] == ':') return;
+
+    // Native Ollama /api/chat streams NDJSON (one JSON object per line, no "data:" prefix).
+    if (kind_ == CloudConnectorKind::OllamaNative && line.rfind("data:", 0) != 0) {
+        std::string trimmed = trimAscii(line);
+        if (trimmed.empty() || trimmed.front() != '{') return;
+        JsonValue chunk;
+        if (!JsonValue::parse(trimmed, chunk) || !chunk.isObject()) return;
+        sawSseData_ = true;
+        rawFallback_.clear();
+        if (chunk.has("error") && chunk.get("error").isString() && !chunk.get("error").asString().empty()) {
+            streamError_ = sanitizeErrorSnippet(chunk.get("error").asString());
+            done_ = true;
+            return;
+        }
+        int inTok = chunk.get("prompt_eval_count").asInt(0);
+        int outTok = chunk.get("eval_count").asInt(0);
+        if (inTok > 0 || outTok > 0) {
+            usageSummary_ = "in=" + std::to_string(inTok) + " out=" + std::to_string(outTok);
+        }
+        if (chunk.has("message") && chunk.get("message").isObject()) {
+            const std::string& delta = chunk.get("message").get("content").asString();
+            if (!delta.empty()) thinkFilter_.feed(delta, onText);
+        }
+        if (chunk.get("done").asBool(false)) done_ = true;
+        return;
+    }
+
     if (line.rfind("data:", 0) != 0) return;
 
     sawSseData_ = true;
@@ -939,9 +1515,14 @@ void SseDeltaExtractor::finish(const std::function<void(const std::string&)>& on
     }
     if (!sawSseData_ && !rawFallback_.empty()) {
         std::string fullText, usage, err;
-        bool ok = (kind_ == CloudConnectorKind::GeminiNative)
-            ? parseGeminiNativeResponse(rawFallback_, fullText, usage, err)
-            : parseOpenAiChatResponse(rawFallback_, fullText, usage, err);
+        bool ok = false;
+        if (kind_ == CloudConnectorKind::GeminiNative) {
+            ok = parseGeminiNativeResponse(rawFallback_, fullText, usage, err);
+        } else if (kind_ == CloudConnectorKind::OllamaNative) {
+            ok = parseOllamaNativeResponse(rawFallback_, fullText, usage, err);
+        } else {
+            ok = parseOpenAiChatResponse(rawFallback_, fullText, usage, err);
+        }
         if (ok) {
             if (!usage.empty()) usageSummary_ = usage;
             thinkFilter_.feed(fullText, onText);
@@ -953,20 +1534,55 @@ void SseDeltaExtractor::finish(const std::function<void(const std::string&)>& on
 ChatCallResponse executeChatCompletionStream(const ChatCallRequest& req,
                                              const std::function<void(const std::string&)>& onDelta) {
     ChatCallResponse out;
-    const CloudConnectorKind kind = detectCloudConnector(req.endpoint);
-    const std::string capKey = req.endpoint + "|" + req.model;
+    const std::string normEp = normalizeEndpointUrl(req.endpoint);
+    if (normEp.empty()) {
+        out.error = "Endpoint URL is empty";
+        return out;
+    }
+
+    CloudConnectorKind kind = detectCloudConnector(normEp);
+    const bool isLocal = isLocalEndpointUrl(normEp);
+    const std::string capKey = makeCapKey(normEp, req.model);
     EndpointCapFlags caps = EndpointCapCache::instance().get(capKey);
 
-    const std::string targetUrl = (kind == CloudConnectorKind::GeminiNative)
-        ? buildGeminiNativeStreamUrl(req.endpoint, req.model)
-        : req.endpoint;
+    if (kind == CloudConnectorKind::OllamaNative && !caps.fallbackToOpenAi && !caps.ollamaShowProbed) {
+        probeOllamaModelCapabilities(normEp, req.model, req.apiKey, req.cancelFlag);
+        caps = EndpointCapCache::instance().get(capKey);
+    }
+    if (kind == CloudConnectorKind::OllamaNative && caps.fallbackToOpenAi) {
+        kind = CloudConnectorKind::GenericOpenAi;
+    }
+
+    const std::string lowOrigPath = extractUrlPathLower(normEp);
+    const bool explicitOllamaNativeUrl = (lowOrigPath.find("/api/chat") != std::string::npos ||
+                                          lowOrigPath.find("/api/generate") != std::string::npos);
+    const bool hasImg = (req.jpegImage && !req.jpegImage->empty());
+
+    auto computeTargetUrl = [&]() -> std::string {
+        if (kind == CloudConnectorKind::GeminiNative) return buildGeminiNativeStreamUrl(normEp, req.model);
+        if (kind == CloudConnectorKind::OllamaNative) return buildOllamaNativeUrl(normEp);
+        return normalizeOpenAiChatUrl(normEp);
+    };
+    std::string targetUrl = computeTargetUrl();
     const std::string bearerTok = (kind == CloudConnectorKind::GeminiNative) ? std::string{} : req.apiKey;
     const std::string extraHdrs = (kind == CloudConnectorKind::GeminiNative && !req.apiKey.empty())
         ? ("x-goog-api-key: " + req.apiKey + "\r\n") : std::string{};
 
+    auto shouldSendOllamaThink = [&]() -> bool {
+        if (caps.omitReasoningEffort) return false;
+        if (caps.ollamaShowProbed) return caps.ollamaSupportsThinking;
+        return isLikelyThinkingModelName(req.model);
+    };
+
     auto buildBody = [&]() -> std::string {
         if (kind == CloudConnectorKind::GeminiNative) {
             return buildGeminiNativePayload(req, caps.omitReasoningEffort, caps.omitMediaResolution, true).dump();
+        }
+        if (kind == CloudConnectorKind::OllamaNative) {
+            const bool sendThink = shouldSendOllamaThink();
+            const char* thinkLvl = (sendThink && isOllamaMandatoryLowThinkModel(req.model)) ? "low" : nullptr;
+            const int minTok = (sendThink && thinkLvl) ? std::max(req.maxTokens, 2048) : 0;
+            return buildOllamaNativePayload(req, true, sendThink, thinkLvl, true, true, minTok).dump();
         }
         JsonValue payload = buildOpenAiCompatiblePayload(req, kind, caps.omitReasoningEffort, true, true);
         payload["stream"] = true;
@@ -978,10 +1594,12 @@ ChatCallResponse executeChatCompletionStream(const ChatCallRequest& req,
     bool emittedAny = false;
     std::string accumulated;
     std::string usageSummary;
+    std::string streamErr;
     HttpResponse resp;
 
     auto runOnce = [&]() {
         accumulated.clear();
+        streamErr.clear();
         emittedAny = false;
         SseDeltaExtractor extractor(kind);
         auto emitChunk = [&](const std::string& delta) {
@@ -1000,14 +1618,49 @@ ChatCallResponse executeChatCompletionStream(const ChatCallRequest& req,
         if (resp.ok()) {
             extractor.finish(emitChunk);
             usageSummary = extractor.usageSummary();
+            streamErr = extractor.streamError();
         }
     };
 
     runOnce();
 
+    // Retry once immediately on stale local keep-alive socket reset before any chunks emitted.
+    if (!emittedAny && isLocalConnectionReset(isLocal, resp) &&
+        !(req.cancelFlag && req.cancelFlag->load(std::memory_order_relaxed))) {
+        runOnce();
+    }
+
+    // Non-Ollama OpenAI-only proxy on port 11434 -> fall back cleanly to /v1/chat/completions.
+    if (!emittedAny && kind == CloudConnectorKind::OllamaNative && !explicitOllamaNativeUrl &&
+        (resp.statusCode == 404 || resp.statusCode == 405) &&
+        toLowerAscii(resp.body).find("model") == std::string::npos) {
+        caps.fallbackToOpenAi = true;
+        EndpointCapCache::instance().markFallbackToOpenAi(capKey);
+        kind = CloudConnectorKind::GenericOpenAi;
+        targetUrl = computeTargetUrl();
+        bodyStr = buildBody();
+        runOnce();
+    }
+
+    // Detect image rejection by text-only models (400/422/500 or mid-stream Ollama NDJSON error).
+    if (!emittedAny && hasImg &&
+        (isVisionRejectionError(resp.statusCode, resp.body) ||
+         (!streamErr.empty() && isVisionRejectionError(500, streamErr)))) {
+        EndpointCapCache::instance().markOmitVision(capKey);
+        out.visionRejected = true;
+        out.error = !streamErr.empty() ? streamErr : extractApiErrorMessage(resp.statusCode, resp.body);
+        return out;
+    }
+
     // Automatic 400/422 capability downgrade before any streamed bytes have been emitted
     for (int dg = 0; dg < 3 && !emittedAny && (resp.statusCode == 400 || resp.statusCode == 422); ++dg) {
         std::string lowBody = toLowerAscii(resp.body);
+        if (hasImg && isVisionRejectionError(resp.statusCode, resp.body)) {
+            EndpointCapCache::instance().markOmitVision(capKey);
+            out.visionRejected = true;
+            out.error = extractApiErrorMessage(resp.statusCode, resp.body);
+            return out;
+        }
         bool modified = false;
         if (kind == CloudConnectorKind::GeminiNative) {
             if (!caps.omitReasoningEffort && lowBody.find("thinking") != std::string::npos) {
@@ -1023,13 +1676,19 @@ ChatCallResponse executeChatCompletionStream(const ChatCallRequest& req,
                 caps.omitReasoningEffort = true;
                 EndpointCapCache::instance().markOmitReasoning(capKey);
                 modified = true;
-            } else if (!caps.omitMediaResolution && req.jpegImage && !req.jpegImage->empty()) {
+            } else if (!caps.omitMediaResolution && hasImg) {
                 caps.omitMediaResolution = true;
                 EndpointCapCache::instance().markOmitMediaResolution(capKey);
                 modified = true;
             }
+        } else if (kind == CloudConnectorKind::OllamaNative) {
+            if (shouldSendOllamaThink()) {
+                caps.omitReasoningEffort = true;
+                EndpointCapCache::instance().markOmitReasoning(capKey);
+                modified = true;
+            }
         } else {
-            if (!caps.omitReasoningEffort && !chooseDefaultReasoningEffort(req.endpoint, req.model).empty()) {
+            if (!caps.omitReasoningEffort && !chooseDefaultReasoningEffort(normEp, req.model).empty()) {
                 caps.omitReasoningEffort = true;
                 EndpointCapCache::instance().markOmitReasoning(capKey);
                 modified = true;
@@ -1056,8 +1715,17 @@ ChatCallResponse executeChatCompletionStream(const ChatCallRequest& req,
             out.usageSummary = std::move(usageSummary);
             return out;
         }
+        if (!emittedAny && hasImg && isVisionRejectionError(resp.statusCode, resp.body)) {
+            EndpointCapCache::instance().markOmitVision(capKey);
+            out.visionRejected = true;
+        }
         out.assistantText = std::move(accumulated);
         out.error = !resp.error.empty() ? resp.error : extractApiErrorMessage(resp.statusCode, resp.body);
+        return out;
+    }
+
+    if (!streamErr.empty() && !emittedAny) {
+        out.error = std::move(streamErr);
         return out;
     }
 
@@ -1081,7 +1749,9 @@ bool callChatCompletion(const std::string& endpoint,
                         bool requireJson,
                         const char* imageDetail,
                         AiJsonSchemaKind schema,
-                        std::string* outUsageSummary) {
+                        std::string* outUsageSummary,
+                        bool* outVisionRejected) {
+    if (outVisionRejected) *outVisionRejected = false;
     ChatCallRequest req;
     req.endpoint = endpoint;
     req.model = model;
@@ -1097,6 +1767,7 @@ bool callChatCompletion(const std::string& endpoint,
 
     ChatCallResponse res = executeChatCompletion(req);
     if (outUsageSummary) *outUsageSummary = std::move(res.usageSummary);
+    if (outVisionRejected) *outVisionRejected = res.visionRejected;
     if (!res.ok) {
         outError = std::move(res.error);
         return false;

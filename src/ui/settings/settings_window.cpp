@@ -327,9 +327,9 @@ void SettingsWindow::openAdvancedDialog() {
             bool exeChanged = (normExe(res.llama.serverExe) != normExe(workingCfg_.ai.managedLlama.serverExe));
             workingCfg_.ai.managedLlama = res.llama;
             if (res.visionEnabled != initialVision) {
-                workingCfg_.ai.visionEnabled = res.visionEnabled;
-                workingCfg_.ai.externalVisionEnabled = res.visionEnabled;
-                workingCfg_.ai.cloudVisionEnabled = res.visionEnabled;
+                if (activeProvider_ == AiProvider::CloudApi) workingCfg_.ai.cloudVisionEnabled = res.visionEnabled;
+                else if (activeProvider_ == AiProvider::ExternalLocal) workingCfg_.ai.externalVisionEnabled = res.visionEnabled;
+                else workingCfg_.ai.visionEnabled = res.visionEnabled;
             }
             workingCfg_.ai.timeoutMs = res.timeoutMs;
             workingCfg_.ai.hfMirrorUrl = res.hfMirrorUrl;
@@ -501,7 +501,17 @@ LRESULT SettingsWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_COMMAND:
             if (HIWORD(wParam) == EN_CHANGE && LOWORD(wParam) != IDE_MARKET_QUERY &&
                 (activeTab_ == Tab::AiSetup || activeTab_ == Tab::General)) {
-                if (!suppressEditChange_) footerNotice_.clear();
+                if (!suppressEditChange_) {
+                    footerNotice_.clear();
+                    int id = LOWORD(wParam);
+                    if (id >= IDE_EXT_ENDPOINT && id <= IDE_EXT_KEY) {
+                        externalStatusText_.clear();
+                        externalStatusKind_ = 0;
+                    } else if (id >= IDE_CLOUD_ENDPOINT && id <= IDE_CLOUD_KEY) {
+                        cloudStatusText_.clear();
+                        cloudStatusKind_ = 0;
+                    }
+                }
                 InvalidateRect(hwnd_, nullptr, FALSE);
             }
             return 0;

@@ -76,21 +76,42 @@ void SettingsWindow::startHardwareProbe() {
 }
 
 void SettingsWindow::triggerExternalAutoDetect() {
+    saveExternalEditsToConfig();
+    std::string curEp = trimAscii(workingCfg_.ai.externalEndpoint);
+    std::string curKey = workingCfg_.ai.externalApiKey;
     externalStatusText_ = trW(uiLang_, StrId::SetStatusScanningExt);
     externalStatusKind_ = 1;
     InvalidateRect(hwnd_, nullptr, FALSE);
     auto mb = mailbox_;
     if (!mb) return;
     UiLang langSnap = uiLang_;
-    std::thread([mb, langSnap]() {
-        auto det = LocalRuntimeManager::probeExternalServers(mb->cancelFlag());
+    std::thread([mb, langSnap, curEp, curKey]() {
+        DetectedLocalRuntime det;
+        std::string lowCur = toLowerAscii(curEp);
+        bool isDefaultLoopback = lowCur.empty() ||
+            lowCur.find("127.0.0.1:11434") != std::string::npos ||
+            lowCur.find("127.0.0.1:1234") != std::string::npos ||
+            lowCur.find("127.0.0.1:8080") != std::string::npos;
+        if (!isDefaultLoopback) {
+            det = LocalRuntimeManager::probeEndpointModels(curEp, curKey, mb->cancelFlag());
+        }
+        if (!det.found && !mb->isCancelled()) {
+            det = LocalRuntimeManager::probeExternalServers(mb->cancelFlag());
+        }
         if (mb->isCancelled()) return;
         AsyncMsg m;
         m.type = AsyncMsg::Type::AutoDetectExternal;
         m.ok = det.found;
+        m.connTarget = (!det.found || det.suggestedVlmModel.empty()) ? 3 : 2;
         if (det.found) {
-            std::wstring detLbl = utf8ToWide(det.runtimeName + (det.suggestedVlmModel.empty() ? "" : (" \xC2\xB7 " + det.suggestedVlmModel)));
-            m.text = wideToUtf8(trFmtW(langSnap, StrId::SetStatusDetectedFmt, detLbl));
+            if (det.suggestedVlmModel.empty()) {
+                m.text = det.runtimeName + " online — no chat models found (run 'ollama pull ...')";
+            } else {
+                std::string suffix = (det.models.size() > 1)
+                    ? (" (" + std::to_string(det.models.size()) + " models)") : "";
+                std::wstring detLbl = utf8ToWide(det.runtimeName + " \xC2\xB7 " + det.suggestedVlmModel + suffix);
+                m.text = wideToUtf8(trFmtW(langSnap, StrId::SetStatusDetectedFmt, detLbl));
+            }
         } else {
             m.text = trUtf8(langSnap, StrId::SetStatusNoExtFound);
         }
@@ -126,9 +147,24 @@ void SettingsWindow::triggerProviderTestConnection() {
     std::string ep = preview.ai.effectivePrimaryEndpoint();
     std::string md = preview.ai.effectivePrimaryModel();
     std::string key = preview.ai.effectivePrimaryApiKey();
-    std::thread([mb, target, ep, md, key]() {
+    bool testSplit = (target == 1 && preview.ai.effectiveIsSplit());
+    std::string trEp = testSplit ? preview.ai.effectiveTranslateEndpoint() : std::string{};
+    std::string trMd = testSplit ? preview.ai.effectiveTranslateModel() : std::string{};
+    std::string trKey = testSplit ? preview.ai.effectiveTranslateApiKey() : std::string{};
+    int testTimeoutMs = std::max(preview.ai.timeoutMs, target == 2 ? 15000 : 30000);
+    std::thread([mb, target, ep, md, key, testSplit, trEp, trMd, trKey, testTimeoutMs]() {
         std::string msgStr;
-        bool ok = AiClient::testConnection(ep, md, key, msgStr, mb->cancelFlag());
+        bool ok = AiClient::testConnection(ep, md, key, msgStr, mb->cancelFlag(), testTimeoutMs);
+        if (ok && testSplit && !mb->isCancelled()) {
+            std::string trMsg;
+            bool trOk = AiClient::testConnection(trEp, trMd, trKey, trMsg, mb->cancelFlag(), testTimeoutMs);
+            if (!trOk) {
+                ok = false;
+                msgStr = "Primary OK, split translator " + trMsg;
+            } else {
+                msgStr += " (split OK)";
+            }
+        }
         if (mb->isCancelled()) return;
         AsyncMsg m;
         m.type = AsyncMsg::Type::TestConn;
@@ -252,13 +288,16 @@ void SettingsWindow::drainAsyncMailbox() {
 
             case AsyncMsg::Type::AutoDetectExternal:
                 if (m.ok) {
+                    bool prev = suppressEditChange_;
+                    suppressEditChange_ = true;
                     ui::setEditTextUtf8(edExtEndpoint_, m.endpoint);
                     if (!m.suggestedModel.empty()) ui::setEditTextUtf8(edExtModel_, m.suggestedModel);
+                    suppressEditChange_ = prev;
                     saveExternalEditsToConfig();
                     needLayout = true;
                 }
                 externalStatusText_ = utf8ToWide(m.text);
-                externalStatusKind_ = m.ok ? 2 : 3;
+                externalStatusKind_ = (m.connTarget > 0) ? m.connTarget : (m.ok ? 2 : 3);
                 break;
 
             case AsyncMsg::Type::TestConn: {

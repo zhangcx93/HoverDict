@@ -35,6 +35,17 @@ bool shouldReplaceOcrWordWithAiWord(const std::string& ocrWord,
 // are skipped cleanly instead of triggering HTTP 400 image rejections.
 bool endpointSupportsVision(const std::string& endpoint);
 
+// Returns false when the endpoint/model pair is known to be text-only (either a text-only endpoint
+// or a local/Ollama model whose capabilities or prior rejection confirmed no vision support).
+bool endpointModelSupportsVision(const std::string& endpoint, const std::string& model);
+
+// Queries Ollama /api/show once (cached per endpoint|model) to populate vision & thinking capabilities.
+// Safe no-op for non-Ollama endpoints.
+void probeOllamaModelCapabilities(const std::string& endpoint,
+                                  const std::string& model,
+                                  const std::string& apiKey = "",
+                                  const std::atomic<bool>* cancelFlag = nullptr);
+
 // Decides whether a Cloud API hover lookup needs a screenshot attached.
 // Returns false (fast text-only path) only when OCR confidently recognized a dictionary word
 // inside a clean prose sentence in a normal app window; returns true for UI labels, games,
@@ -75,10 +86,12 @@ public:
                                const std::string& model,
                                const std::string& apiKey,
                                std::string& outMessage,
-                               const std::atomic<bool>* cancelFlag = nullptr);
+                               const std::atomic<bool>* cancelFlag = nullptr,
+                               int timeoutMs = 0);
 
     struct ParagraphTranslateResult {
         bool ok = false;
+        bool visionRejected = false;
         std::string translation;
         std::string providerLabel;
         std::string errorMessage;

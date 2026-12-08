@@ -1,0 +1,810 @@
+#include "test_harness.h"
+
+#include "ai/ai_client.h"
+#include "ai/ai_internal.h"
+#include "ai/http_client.h"
+#include "ai/local_runtime.h"
+#include "common/config.h"
+#include "common/json_lite.h"
+#include "common/utf8.h"
+
+#include <winsock2.h>
+#include <ws2tcpip.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstring>
+#include <fstream>
+#include <functional>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+using namespace hoverdict;
+using namespace hoverdict::ai_detail;
+
+namespace {
+
+struct MockHttpRequest {
+    std::string method;
+    std::string path;
+    std::string body;
+};
+
+struct MockHttpResponse {
+    int status = 200;
+    std::string contentType = "application/json";
+    std::string body;
+    std::vector<std::string> streamChunks; // If non-empty, sent chunk-by-chunk with tiny delay
+    bool resetConnection = false;          // Abruptly close socket without response (simulates stale keep-alive reset)
+};
+
+// Lightweight loopback HTTP/1.1 test server (supports IPv4 127.0.0.1 or IPv6 [::1]).
+class LoopbackMockServer {
+public:
+    using Handler = std::function<MockHttpResponse(const MockHttpRequest&)>;
+
+    explicit LoopbackMockServer(bool ipv6 = false) : ipv6_(ipv6) {}
+    ~LoopbackMockServer() { stop(); }
+
+    bool start(Handler h) {
+        static std::once_flag wsaOnce;
+        std::call_once(wsaOnce, []() {
+            WSADATA wsa{};
+            WSAStartup(MAKEWORD(2, 2), &wsa);
+        });
+
+        handler_ = std::move(h);
+        listenSock_ = socket(ipv6_ ? AF_INET6 : AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (listenSock_ == INVALID_SOCKET) return false;
+
+        if (ipv6_) {
+            int v6only = 1;
+            setsockopt(listenSock_, IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<const char*>(&v6only), sizeof(v6only));
+            sockaddr_in6 addr{};
+            addr.sin6_family = AF_INET6;
+            addr.sin6_addr = in6addr_loopback;
+            addr.sin6_port = 0;
+            if (bind(listenSock_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+                closesocket(listenSock_); listenSock_ = INVALID_SOCKET; return false;
+            }
+            int len = sizeof(addr);
+            getsockname(listenSock_, reinterpret_cast<sockaddr*>(&addr), &len);
+            port_ = ntohs(addr.sin6_port);
+        } else {
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            addr.sin_port = 0;
+            if (bind(listenSock_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+                closesocket(listenSock_); listenSock_ = INVALID_SOCKET; return false;
+            }
+            int len = sizeof(addr);
+            getsockname(listenSock_, reinterpret_cast<sockaddr*>(&addr), &len);
+            port_ = ntohs(addr.sin_port);
+        }
+
+        if (listen(listenSock_, 16) != 0) {
+            closesocket(listenSock_); listenSock_ = INVALID_SOCKET; return false;
+        }
+
+        running_.store(true, std::memory_order_release);
+        thread_ = std::thread([this]() { serveLoop(); });
+        return true;
+    }
+
+    void stop() {
+        running_.store(false, std::memory_order_release);
+        if (listenSock_ != INVALID_SOCKET) {
+            closesocket(listenSock_);
+            listenSock_ = INVALID_SOCKET;
+        }
+        if (thread_.joinable()) thread_.join();
+    }
+
+    int port() const { return port_; }
+    std::string baseUrl() const {
+        return (ipv6_ ? "http://[::1]:" : "http://127.0.0.1:") + std::to_string(port_);
+    }
+
+private:
+    static bool sendAll(SOCKET s, const char* data, size_t len) {
+        size_t sent = 0;
+        while (sent < len) {
+            int n = send(s, data + sent, static_cast<int>(len - sent), 0);
+            if (n <= 0) return false;
+            sent += static_cast<size_t>(n);
+        }
+        return true;
+    }
+
+    static bool readHttpRequest(SOCKET s, MockHttpRequest& out) {
+        std::string buf;
+        char tmp[4096];
+        size_t headerEnd = std::string::npos;
+        while (headerEnd == std::string::npos) {
+            int n = recv(s, tmp, sizeof(tmp), 0);
+            if (n <= 0) return false;
+            buf.append(tmp, static_cast<size_t>(n));
+            headerEnd = buf.find("\r\n\r\n");
+            if (buf.size() > 2 * 1024 * 1024) return false;
+        }
+        std::string hdrs = buf.substr(0, headerEnd);
+        size_t firstLineEnd = hdrs.find("\r\n");
+        std::string reqLine = (firstLineEnd == std::string::npos) ? hdrs : hdrs.substr(0, firstLineEnd);
+        size_t sp1 = reqLine.find(' ');
+        size_t sp2 = (sp1 != std::string::npos) ? reqLine.find(' ', sp1 + 1) : std::string::npos;
+        if (sp1 == std::string::npos || sp2 == std::string::npos) return false;
+        out.method = reqLine.substr(0, sp1);
+        out.path = reqLine.substr(sp1 + 1, sp2 - sp1 - 1);
+
+        size_t contentLen = 0;
+        std::string lowHdrs = toLowerAscii(hdrs);
+        size_t clPos = lowHdrs.find("content-length:");
+        if (clPos != std::string::npos) {
+            size_t vStart = clPos + 15;
+            while (vStart < lowHdrs.size() && (lowHdrs[vStart] == ' ' || lowHdrs[vStart] == '\t')) ++vStart;
+            contentLen = static_cast<size_t>(std::strtoull(lowHdrs.c_str() + vStart, nullptr, 10));
+        }
+
+        out.body = buf.substr(headerEnd + 4);
+        while (out.body.size() < contentLen) {
+            int n = recv(s, tmp, sizeof(tmp), 0);
+            if (n <= 0) break;
+            out.body.append(tmp, static_cast<size_t>(n));
+        }
+        if (out.body.size() > contentLen) out.body.resize(contentLen);
+        return true;
+    }
+
+    void handleClient(SOCKET cli) {
+        DWORD tv = 1500;
+        setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
+        while (running_.load(std::memory_order_acquire)) {
+            MockHttpRequest req;
+            if (!readHttpRequest(cli, req)) break;
+            MockHttpResponse resp = handler_ ? handler_(req) : MockHttpResponse{ 404, "text/plain", "not found" };
+            if (resp.resetConnection) {
+                linger lg{ 1, 0 }; // Send TCP RST immediately
+                setsockopt(cli, SOL_SOCKET, SO_LINGER, reinterpret_cast<const char*>(&lg), sizeof(lg));
+                break;
+            }
+            const char* reason = (resp.status == 200) ? "OK" : (resp.status == 400 ? "Bad Request"
+                                : (resp.status == 404 ? "Not Found" : (resp.status == 405 ? "Method Not Allowed" : "Error")));
+            if (!resp.streamChunks.empty()) {
+                std::ostringstream oss;
+                oss << "HTTP/1.1 " << resp.status << " " << reason << "\r\n"
+                    << "Content-Type: " << resp.contentType << "\r\n"
+                    << "Transfer-Encoding: chunked\r\n"
+                    << "Connection: close\r\n\r\n";
+                std::string head = oss.str();
+                if (!sendAll(cli, head.data(), head.size())) break;
+                for (const auto& ch : resp.streamChunks) {
+                    char hexBuf[32];
+                    snprintf(hexBuf, sizeof(hexBuf), "%zx\r\n", ch.size());
+                    std::string frame = std::string(hexBuf) + ch + "\r\n";
+                    if (!sendAll(cli, frame.data(), frame.size())) break;
+                    Sleep(5);
+                }
+                sendAll(cli, "0\r\n\r\n", 5);
+                break;
+            } else {
+                std::ostringstream oss;
+                oss << "HTTP/1.1 " << resp.status << " " << reason << "\r\n"
+                    << "Content-Type: " << resp.contentType << "\r\n"
+                    << "Content-Length: " << resp.body.size() << "\r\n"
+                    << "Connection: keep-alive\r\n\r\n"
+                    << resp.body;
+                std::string raw = oss.str();
+                if (!sendAll(cli, raw.data(), raw.size())) break;
+            }
+        }
+        closesocket(cli);
+    }
+
+    void serveLoop() {
+        while (running_.load(std::memory_order_acquire)) {
+            fd_set rfds;
+            FD_ZERO(&rfds);
+            FD_SET(listenSock_, &rfds);
+            timeval tv{ 0, 50000 }; // 50ms poll
+            int r = select(0, &rfds, nullptr, nullptr, &tv);
+            if (r <= 0) continue;
+            SOCKET cli = accept(listenSock_, nullptr, nullptr);
+            if (cli == INVALID_SOCKET) break;
+            handleClient(cli);
+        }
+    }
+
+    bool ipv6_ = false;
+    SOCKET listenSock_ = INVALID_SOCKET;
+    int port_ = 0;
+    std::atomic<bool> running_{ false };
+    Handler handler_;
+    std::thread thread_;
+};
+
+} // namespace
+
+void testOllamaLocalEndToEnd() {
+    resetEndpointCapCacheForTests();
+    httpResetConnectionPool();
+
+    // =========================================================================
+    // 1. Pure unit tests: URL normalization, connector detection, model matching, BOM & provider precedence
+    // =========================================================================
+    {
+        EXPECT_EQ(normalizeEndpointUrl("127.0.0.1:11434"), std::string("http://127.0.0.1:11434"));
+        EXPECT_EQ(normalizeEndpointUrl("http://0.0.0.0:11434/"), std::string("http://127.0.0.1:11434"));
+        EXPECT_EQ(normalizeEndpointUrl("http://localhost:11434/v1/"), std::string("http://localhost:11434/v1"));
+
+        EXPECT_EQ(buildOllamaNativeUrl("http://127.0.0.1:11434"), std::string("http://127.0.0.1:11434/api/chat"));
+        EXPECT_EQ(buildOllamaNativeUrl("http://127.0.0.1:11434/v1"), std::string("http://127.0.0.1:11434/api/chat"));
+        EXPECT_EQ(buildOllamaNativeUrl("http://127.0.0.1:11434/v1/chat/completions"), std::string("http://127.0.0.1:11434/api/chat"));
+        EXPECT_EQ(buildOllamaNativeUrl("http://127.0.0.1:11434/api/generate"), std::string("http://127.0.0.1:11434/api/chat"));
+        EXPECT_EQ(buildOllamaNativeUrl("http://0.0.0.0:11434/v1/"), std::string("http://127.0.0.1:11434/api/chat"));
+        EXPECT_EQ(buildOllamaNativeUrl("http://[::1]:11434/v1/chat/completions"), std::string("http://[::1]:11434/api/chat"));
+        EXPECT_EQ(buildOllamaNativeUrl("http://192.168.1.50:11434"), std::string("http://192.168.1.50:11434/api/chat"));
+
+        EXPECT_EQ(normalizeOpenAiChatUrl("http://127.0.0.1:1234"), std::string("http://127.0.0.1:1234/v1/chat/completions"));
+        EXPECT_EQ(normalizeOpenAiChatUrl("http://127.0.0.1:1234/v1"), std::string("http://127.0.0.1:1234/v1/chat/completions"));
+        EXPECT_EQ(normalizeOpenAiChatUrl("http://127.0.0.1:1234/v1/"), std::string("http://127.0.0.1:1234/v1/chat/completions"));
+        EXPECT_EQ(normalizeOpenAiChatUrl("http://127.0.0.1:1234/v1/chat/completions"), std::string("http://127.0.0.1:1234/v1/chat/completions"));
+
+        EXPECT_TRUE(detectCloudConnector("http://127.0.0.1:11434/v1/chat/completions") == CloudConnectorKind::OllamaNative);
+        EXPECT_TRUE(detectCloudConnector("http://127.0.0.1:11434") == CloudConnectorKind::OllamaNative);
+        EXPECT_TRUE(detectCloudConnector("http://localhost:11434/v1") == CloudConnectorKind::OllamaNative);
+        EXPECT_TRUE(detectCloudConnector("http://127.0.0.1:11435/api/chat") == CloudConnectorKind::OllamaNative);
+        EXPECT_TRUE(detectCloudConnector("http://192.168.1.50:11434/v1/chat/completions") == CloudConnectorKind::OllamaNative);
+        EXPECT_TRUE(detectCloudConnector("http://127.0.0.1:1234/v1/chat/completions") == CloudConnectorKind::GenericOpenAi);
+        EXPECT_EQ(inferExternalServerLabel("http://127.0.0.1:11435/api/chat"), std::string("Ollama"));
+
+        EXPECT_TRUE(ollamaModelNameMatches("qwen3:latest", "qwen3"));
+        EXPECT_TRUE(ollamaModelNameMatches("qwen3", "qwen3:latest"));
+        EXPECT_TRUE(ollamaModelNameMatches("library/qwen2.5vl:3b", "Qwen2.5VL:3b"));
+        EXPECT_TRUE(!ollamaModelNameMatches("qwen3:8b", "qwen3:4b"));
+        EXPECT_TRUE(!ollamaModelNameMatches("qwen3:8b", "qwen3"));
+
+        // UTF-8 BOM JSON parsing + explicit provider precedence over stale legacy mode + "ollama" alias
+        std::wstring bomCfgPath = tempTestDirW() + L"hoverdict_ollama_bom_cfg.json";
+        {
+            std::ofstream f(bomCfgPath, std::ios::binary | std::ios::trunc);
+            f << "\xEF\xBB\xBF"
+              << R"({"ai":{"enabled":true,"provider":"ollama","mode":"openai_api","external_endpoint":"http://127.0.0.1:11434/v1/chat/completions","external_model":"qwen3.5:4b","external_translate_endpoint":"http://127.0.0.1:11435/v1/chat/completions","external_translate_model":"qwen3.5:4b"}})";
+        }
+        AppConfig bomCfg;
+        EXPECT_TRUE(loadConfig(bomCfgPath, bomCfg));
+        EXPECT_TRUE(bomCfg.ai.effectiveProvider() == AiProvider::ExternalLocal);
+        EXPECT_TRUE(bomCfg.ai.effectiveIsSplit());
+        EXPECT_EQ(bomCfg.ai.effectivePrimaryModel(), std::string("qwen3.5:4b"));
+        bomCfg.ai.mode = "off"; // Stale legacy mode must NOT override explicit provider="external_local"
+        EXPECT_TRUE(bomCfg.ai.effectiveProvider() == AiProvider::ExternalLocal);
+        DeleteFileW(bomCfgPath.c_str());
+
+        // Native Ollama NDJSON streaming unit test (mid-line split, thinking ignored, inline <think> stripped, usage, error)
+        {
+            SseDeltaExtractor nd(CloudConnectorKind::OllamaNative);
+            std::string out;
+            auto onTxt = [&](const std::string& d) { out += d; };
+            std::string c1 =
+                "{\"model\":\"qwen3.5:4b\",\"message\":{\"role\":\"assistant\",\"content\":\"\",\"thinking\":\"secret\"},\"done\":false}\n"
+                "{\"model\":\"qwen3.5:4b\",\"message\":{\"role\":\"assistant\",\"content\":\"<think>hid\"},\"done\":false}\n"
+                "{\"model\":\"qwen3.5:4b\",\"message\":{\"role\":\"assistant\",\"content\":\"den</think> \xE4\xBD\xA0";
+            std::string c2 =
+                "\xE5\xA5\xBD\"},\"done\":false}\n"
+                "{\"model\":\"qwen3.5:4b\",\"message\":{\"role\":\"assistant\",\"content\":\"\xE4\xB8\x96\xE7\x95\x8C\"},\"done\":true,\"prompt_eval_count\":91,\"eval_count\":12}\n";
+            nd.feed(c1.data(), c1.size(), onTxt);
+            nd.feed(c2.data(), c2.size(), onTxt);
+            nd.finish(onTxt);
+            EXPECT_EQ(out, std::string("\xE4\xBD\xA0\xE5\xA5\xBD\xE4\xB8\x96\xE7\x95\x8C"));
+            EXPECT_EQ(nd.usageSummary(), std::string("in=91 out=12"));
+            EXPECT_TRUE(nd.streamError().empty());
+        }
+        {
+            SseDeltaExtractor ndErr(CloudConnectorKind::OllamaNative);
+            std::string out;
+            std::string errLine = "{\"error\":\"model runner crashed\"}\n";
+            ndErr.feed(errLine.data(), errLine.size(), [&](const std::string& d) { out += d; });
+            ndErr.finish([&](const std::string& d) { out += d; });
+            EXPECT_TRUE(out.empty());
+            EXPECT_EQ(ndErr.streamError(), std::string("model runner crashed"));
+        }
+    }
+
+    // =========================================================================
+    // 2. Live Mock Ollama Server (IPv4): Probe, Thinking+Vision, Non-Thinking VLM,
+    //    Text-Only Auto-Detect, Split Mode, NDJSON Streaming, Test Connection, Reset Retry
+    // =========================================================================
+    std::mutex stateMu;
+    bool emptyTagsMode = false;
+    bool legacyNoCapsMode = false;
+    bool rejectObjFormat = false;
+    bool forceThinkingBudgetExhaust = false;
+    bool streamMidError = false;
+    bool dropNextConnectionOnce = false;
+    int chatCallCount = 0;
+    int lastShowCalls = 0;
+    bool sawNativeApiChat = false;
+    bool sawThinkFalse = false;
+    bool sawSchemaFormat = false;
+    bool sawRawBase64Image = false;
+    std::vector<std::string> lastRequestedModels;
+
+    LoopbackMockServer ollamaSrv(false);
+    bool ollamaStarted = ollamaSrv.start([&](const MockHttpRequest& req) -> MockHttpResponse {
+        std::lock_guard<std::mutex> lk(stateMu);
+        if (dropNextConnectionOnce) {
+            dropNextConnectionOnce = false;
+            MockHttpResponse r;
+            r.resetConnection = true;
+            return r;
+        }
+        if (req.method == "GET" && req.path == "/api/tags") {
+            if (emptyTagsMode) return { 200, "application/json", R"({"models":[]})" };
+            return { 200, "application/json", R"({"models":[{"name":"nomic-embed-text:latest"},{"name":"qwen3:8b"},{"name":"qwen2.5vl:3b"},{"name":"qwen3.5:4b"}]})" };
+        }
+        if (req.method == "GET" && req.path == "/v1/models") {
+            if (emptyTagsMode) return { 200, "application/json", R"({"object":"list","data":null})" };
+            return { 200, "application/json", R"({"object":"list","data":[{"id":"nomic-embed-text:latest"},{"id":"qwen3:8b"},{"id":"qwen2.5vl:3b"}]})" };
+        }
+        if (req.method == "POST" && req.path == "/api/show") {
+            ++lastShowCalls;
+            JsonValue body;
+            JsonValue::parse(req.body, body);
+            std::string md = body.get("model").asString();
+            if (md == "missing:1b") {
+                return { 404, "application/json", R"({"error":"model 'missing:1b' not found"})" };
+            }
+            if (legacyNoCapsMode) {
+                return { 200, "application/json", R"({"modelfile":"FROM llama","details":{"family":"qwen"}})" };
+            }
+            if (md == "qwen3.5:4b" || md == "gpt-oss:20b") {
+                return { 200, "application/json", R"({"capabilities":["completion","vision","thinking"]})" };
+            }
+            if (md == "qwen2.5vl:3b") {
+                return { 200, "application/json", R"({"capabilities":["completion","vision"]})" };
+            }
+            if (md == "qwen3:8b" || md == "qwen2.5:7b") {
+                return { 200, "application/json", R"({"capabilities":["completion","thinking"]})" };
+            }
+            return { 200, "application/json", R"({"capabilities":["completion"]})" };
+        }
+        if (req.method == "POST" && req.path == "/api/chat") {
+            ++chatCallCount;
+            sawNativeApiChat = true;
+            JsonValue body;
+            if (!JsonValue::parse(req.body, body) || !body.isObject()) {
+                return { 400, "application/json", R"({"error":"invalid json"})" };
+            }
+            std::string md = body.get("model").asString();
+            lastRequestedModels.push_back(md);
+            if (md == "missing:1b") {
+                return { 404, "application/json", R"({"error":"model 'missing:1b' not found"})" };
+            }
+
+            // Simulate Ollama gpt-oss rejecting boolean think:false (requires "low"/"medium"/"high")
+            if (md == "gpt-oss:20b") {
+                if (!body.has("think") || !body.get("think").isString() || body.get("think").asString() != "low") {
+                    return { 400, "application/json", R"({"error":"invalid think value for gpt-oss"})" };
+                }
+            }
+            // Simulate Ollama rejecting "think" on non-thinking model qwen2.5vl:3b
+            if (md == "qwen2.5vl:3b" && body.has("think")) {
+                return { 400, "application/json", R"({"error":"\"qwen2.5vl:3b\" does not support thinking"})" };
+            }
+            // Simulate older Ollama rejecting structured schema object in "format"
+            if (rejectObjFormat && body.has("format") && body.get("format").isObject()) {
+                return { 400, "application/json", R"({"error":"invalid format parameter"})" };
+            }
+
+            bool hasImages = false;
+            if (body.has("messages") && body.get("messages").isArray()) {
+                for (const auto& m : body.get("messages").asArray()) {
+                    if (m.has("images") && m.get("images").isArray() && !m.get("images").asArray().empty()) {
+                        hasImages = true;
+                        std::string img0 = m.get("images").asArray()[0].asString();
+                        if (!img0.empty() && img0.rfind("data:", 0) != 0) sawRawBase64Image = true;
+                    }
+                }
+            }
+
+            // Text-only models reject image input (just like real Ollama returns HTTP 500 or 400!)
+            if (hasImages && (md == "qwen3:8b" || md == "legacy-text:7b" || md == "qwen2.5:7b")) {
+                return { 500, "application/json", R"({"error":"failed to process inputs: this model is missing data required for image input"})" };
+            }
+
+            if (body.has("think") && body.get("think").isBool() && !body.get("think").asBool(true)) {
+                sawThinkFalse = true;
+            }
+            if (body.has("format") && body.get("format").isObject() &&
+                body.get("format").get("properties").has("word")) {
+                sawSchemaFormat = true;
+            }
+
+            bool isStream = body.get("stream").asBool(true);
+            if (isStream) {
+                MockHttpResponse sr;
+                sr.status = 200;
+                sr.contentType = "application/x-ndjson";
+                if (streamMidError) {
+                    sr.streamChunks = { R"({"error":"runner process has terminated"})" "\n" };
+                } else {
+                    sr.streamChunks = {
+                        R"({"model":"qwen3.5:4b","message":{"role":"assistant","content":"","thinking":"hmm"},"done":false})" "\n",
+                        R"({"model":"qwen3.5:4b","message":{"role":"assistant","content":"\u8fd9\u662f"},"done":false})" "\n",
+                        R"({"model":"qwen3.5:4b","message":{"role":"assistant","content":"\u6d4b\u8bd5\u7ffb\u8bd1\u3002"},"done":true,"prompt_eval_count":42,"eval_count":9})" "\n"
+                    };
+                }
+                return sr;
+            }
+
+            // Simulate thinking model burning num_predict when thinking is NOT disabled
+            int numPredict = body.get("options").get("num_predict").asInt(128);
+            if (forceThinkingBudgetExhaust && numPredict < 1500 && !body.has("think")) {
+                return { 200, "application/json",
+                         R"({"model":"deepseek-r1:8b","message":{"role":"assistant","content":"","thinking":"still reasoning..."},"done":true,"done_reason":"length","prompt_eval_count":50,"eval_count":128})" };
+            }
+            if (md == "qwen3.5:4b" && !body.has("think")) {
+                // Real Ollama behavior on thinking model if client forgot think:false!
+                return { 200, "application/json",
+                         R"({"model":"qwen3.5:4b","message":{"role":"assistant","content":"","thinking":"thinking forever"},"done":true,"done_reason":"length"})" };
+            }
+
+            // Dedicated MT plain-text reply (no format schema)
+            if (md == "hy-mt3:7b" && !body.has("format")) {
+                return { 200, "application/json",
+                         R"({"model":"hy-mt3:7b","message":{"role":"assistant","content":"\u8fd9\u662f\u4e13\u7528\u7ffb\u8bd1\u6a21\u578b\u8f93\u51fa\u3002"},"done":true,"prompt_eval_count":20,"eval_count":10})" };
+            }
+            // SentenceTranslate schema (has translation + context_meaning, no word)
+            if (body.has("format") && body.get("format").isObject() &&
+                body.get("format").get("properties").has("translation") &&
+                !body.get("format").get("properties").has("word")) {
+                return { 200, "application/json",
+                         R"({"model":"qwen3.5:4b","message":{"role":"assistant","content":"{\"translation\":\"\u6574\u53e5\u7ffb\u8bd1\u6210\u529f\u3002\",\"context_meaning\":\"\u8bed\u5883\u8bf4\u660e\"}"},"done":true,"prompt_eval_count":35,"eval_count":15})" };
+            }
+            // Check if this is Ping schema
+            if (body.has("format") && body.get("format").isObject() && body.get("format").get("properties").has("ok")) {
+                return { 200, "application/json",
+                         R"({"model":"qwen3.5:4b","message":{"role":"assistant","content":"{\"ok\":true}"},"done":true,"prompt_eval_count":12,"eval_count":4})" };
+            }
+            // Check if this is VisionStage1 schema
+            if (body.has("format") && body.get("format").isObject() &&
+                body.get("format").get("properties").has("sentence") &&
+                !body.get("format").get("properties").has("translation")) {
+                return { 200, "application/json",
+                         R"({"model":"qwen2.5vl:3b","message":{"role":"assistant","content":"{\"word\":\"resilient\",\"phonetic\":\"r\u026a\u02c8z\u026ali\u0259nt\",\"lemma\":\"\",\"dict_def\":\"\",\"context_meaning\":\"\u6709\u97e7\u6027\u7684\",\"in_sentence\":true,\"sentence\":\"She remained [[resilient]] despite the setback.\"}"},"done":true,"prompt_eval_count":100,"eval_count":30})" };
+            }
+            // Standard HoverExplain / WordExplain reply
+            return { 200, "application/json",
+                     R"({"model":"qwen3.5:4b","message":{"role":"assistant","content":"{\"word\":\"resilient\",\"phonetic\":\"r\u026a\u02c8z\u026ali\u0259nt\",\"lemma\":\"\",\"dict_def\":\"\",\"context_meaning\":\"\u6709\u97e7\u6027\u7684\",\"in_sentence\":true,\"sentence\":\"She remained [[resilient]] despite the setback.\",\"translation\":\"\u5c3d\u7ba1\u906d\u9047\u632b\u6298\uff0c\u5979\u4f9d\u7136\u4fdd\u6301[[\u575a\u97e7]]\u3002\",\"highlight_in_translation\":\"\u575a\u97e7\"}"},"done":true,"prompt_eval_count":210,"eval_count":65})" };
+        }
+        return { 404, "text/plain", "404 page not found" };
+    });
+    EXPECT_TRUE(ollamaStarted);
+
+    const std::string base = ollamaSrv.baseUrl();
+    const std::vector<uint8_t> dummyJpeg{ 0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0xFF, 0xD9 };
+    OcrHit sampleHit;
+    sampleHit.found = true;
+    sampleHit.word = "resilient";
+    sampleHit.rawToken = "resilient";
+    sampleHit.hasSentenceContext = true;
+    sampleHit.sentence = "She remained resilient despite the setback.";
+
+    // 2a. Probe with empty Ollama (0 models pulled) -> found=true, isOllama=true, suggestedVlmModel=""
+    {
+        emptyTagsMode = true;
+        auto det = LocalRuntimeManager::probeEndpointModels(base + "/v1");
+        EXPECT_TRUE(det.found && det.isOllama && det.models.empty() && det.suggestedVlmModel.empty());
+        emptyTagsMode = false;
+    }
+
+    // 2b. Probe skips embedding model and picks VLM, works with bare host, /v1, /api/chat, localhost (fast!), 0.0.0.0
+    {
+        auto det1 = LocalRuntimeManager::probeEndpointModels(base);
+        EXPECT_TRUE(det1.found && det1.isOllama && det1.models.size() == 4);
+        EXPECT_EQ(det1.suggestedVlmModel, std::string("qwen2.5vl:3b"));
+
+        auto t0 = std::chrono::steady_clock::now();
+        auto detLocal = LocalRuntimeManager::probeEndpointModels("http://localhost:" + std::to_string(ollamaSrv.port()) + "/v1");
+        double localMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        EXPECT_TRUE(detLocal.found && detLocal.isOllama && localMs < 800.0);
+
+        auto detZero = LocalRuntimeManager::probeEndpointModels("http://0.0.0.0:" + std::to_string(ollamaSrv.port()) + "/api/chat");
+        EXPECT_TRUE(detZero.found && detZero.isOllama);
+    }
+
+    // 2c. Thinking + Vision Ollama model (qwen3.5:4b) configured with /v1/chat/completions URL ->
+    //     routes to native /api/chat with think:false, JSON schema format, raw base64 image!
+    {
+        AppConfig cfg;
+        cfg.ai.provider = "external_local";
+        cfg.ai.externalEndpoint = base + "/v1/chat/completions";
+        cfg.ai.externalModel = "qwen3.5:4b";
+        cfg.ai.externalVisionEnabled = true;
+
+        AiExplainResult r = AiClient::explainAndTranslate(cfg, sampleHit, dummyJpeg);
+        EXPECT_TRUE(r.ok);
+        EXPECT_TRUE(sawNativeApiChat && sawThinkFalse && sawSchemaFormat && sawRawBase64Image);
+        EXPECT_EQ(r.word, std::string("resilient"));
+        EXPECT_TRUE(!r.translation.text.empty() && !r.translation.highlights.empty());
+
+        std::string testMsg;
+        EXPECT_TRUE(AiClient::testConnection(cfg.ai.externalEndpoint, "qwen3.5:4b", "", testMsg));
+        EXPECT_TRUE(testMsg.find("Connected") != std::string::npos);
+    }
+
+    // 2d. Non-thinking VLM (qwen2.5vl:3b) -> /api/show says no "thinking" -> omits "think", succeeds on 1st try!
+    {
+        AppConfig cfg;
+        cfg.ai.provider = "external_local";
+        cfg.ai.externalEndpoint = base + "/api/chat";
+        cfg.ai.externalModel = "qwen2.5vl:3b";
+        cfg.ai.externalVisionEnabled = true;
+
+        int beforeCalls = chatCallCount;
+        AiExplainResult r = AiClient::explainAndTranslate(cfg, sampleHit, dummyJpeg);
+        EXPECT_TRUE(r.ok);
+        EXPECT_EQ(chatCallCount - beforeCalls, 1);
+    }
+
+    // 2e. Text-only thinking model (qwen3:8b) with externalVisionEnabled=true ->
+    //     /api/show reports no vision -> sends text-only prompt + think:false -> succeeds on 1st try!
+    {
+        AppConfig cfg;
+        cfg.ai.provider = "external_local";
+        cfg.ai.externalEndpoint = base + "/v1/chat/completions";
+        cfg.ai.externalModel = "qwen3:8b";
+        cfg.ai.externalVisionEnabled = true;
+
+        int beforeCalls = chatCallCount;
+        AiExplainResult r = AiClient::explainAndTranslate(cfg, sampleHit, dummyJpeg);
+        EXPECT_TRUE(r.ok);
+        EXPECT_EQ(chatCallCount - beforeCalls, 1);
+        EXPECT_TRUE(!endpointModelSupportsVision(cfg.ai.externalEndpoint, "qwen3:8b"));
+    }
+
+    // 2f. Legacy Ollama WITHOUT /api/show capabilities + HTTP 500 image rejection ->
+    //     auto-detects vision rejection, caches omitVision, retries text-only immediately & succeeds!
+    {
+        legacyNoCapsMode = true;
+        AppConfig cfg;
+        cfg.ai.provider = "external_local";
+        cfg.ai.externalEndpoint = base + "/api/chat";
+        cfg.ai.externalModel = "legacy-text:7b";
+        cfg.ai.externalVisionEnabled = true;
+
+        AiExplainResult r1 = AiClient::explainAndTranslate(cfg, sampleHit, dummyJpeg);
+        EXPECT_TRUE(r1.ok);
+        EXPECT_TRUE(!endpointModelSupportsVision(cfg.ai.externalEndpoint, "legacy-text:7b"));
+
+        // Second call must skip vision immediately (1 call, no 500 error)
+        int before2 = chatCallCount;
+        AiExplainResult r2 = AiClient::explainAndTranslate(cfg, sampleHit, dummyJpeg);
+        EXPECT_TRUE(r2.ok);
+        EXPECT_EQ(chatCallCount - before2, 1);
+        legacyNoCapsMode = false;
+    }
+
+    // 2g. Legacy Ollama rejecting structured schema object in `format` -> auto-downgrades to "json" & succeeds!
+    {
+        rejectObjFormat = true;
+        AppConfig cfg;
+        cfg.ai.provider = "external_local";
+        cfg.ai.externalEndpoint = base + "/api/chat";
+        cfg.ai.externalModel = "old-ollama:3b";
+        cfg.ai.externalVisionEnabled = false;
+
+        AiExplainResult r = AiClient::explainAndTranslate(cfg, sampleHit, {});
+        EXPECT_TRUE(r.ok);
+        rejectObjFormat = false;
+    }
+
+    // 2h. Mandatory thinking model exhausting num_predict -> auto-retries with larger budget & succeeds!
+    {
+        legacyNoCapsMode = true;
+        forceThinkingBudgetExhaust = true;
+        AppConfig cfg;
+        cfg.ai.provider = "external_local";
+        cfg.ai.externalEndpoint = base + "/api/chat";
+        cfg.ai.externalModel = "custom-reasoner-nohint:8b";
+        cfg.ai.externalVisionEnabled = false;
+
+        AiExplainResult r = AiClient::explainAndTranslate(cfg, sampleHit, {});
+        EXPECT_TRUE(r.ok);
+        forceThinkingBudgetExhaust = false;
+        legacyNoCapsMode = false;
+    }
+
+    // 2i. NDJSON streaming paragraph translation + mid-stream error + vision-rejected stream fallback
+    {
+        AppConfig cfg;
+        cfg.ai.provider = "external_local";
+        cfg.ai.externalEndpoint = base + "/v1/chat/completions";
+        cfg.ai.externalModel = "qwen3.5:4b";
+        cfg.ai.externalVisionEnabled = true;
+
+        std::string streamed;
+        auto pr = AiClient::translateParagraphStream(cfg, dummyJpeg, "", nullptr, [&](const std::string& d) {
+            streamed += d;
+        });
+        EXPECT_TRUE(pr.ok);
+        EXPECT_EQ(streamed, std::string("\xE8\xBF\x99\xE6\x98\xAF\xE6\xB5\x8B\xE8\xAF\x95\xE7\xBF\xBB\xE8\xAF\x91\xE3\x80\x82"));
+        EXPECT_EQ(pr.translation, streamed);
+
+        streamMidError = true;
+        std::string errStreamed;
+        auto prErr = AiClient::translateParagraphStream(cfg, dummyJpeg, "", nullptr, [&](const std::string& d) {
+            errStreamed += d;
+        });
+        EXPECT_TRUE(!prErr.ok && prErr.errorMessage.find("runner") != std::string::npos);
+        streamMidError = false;
+
+        // Vision-rejected paragraph stream: with OCR text -> auto-retries text-only stream & succeeds!
+        legacyNoCapsMode = true;
+        cfg.ai.externalModel = "qwen2.5:7b"; // Rejects images with HTTP 500
+        resetEndpointCapCacheForTests();
+        registerConfirmedOllamaEndpoint(base);
+        std::string fbStreamed;
+        auto prFb = AiClient::translateParagraphStream(cfg, dummyJpeg, "Fallback paragraph OCR text.", nullptr,
+                                                       [&](const std::string& d) { fbStreamed += d; });
+        EXPECT_TRUE(prFb.ok && !fbStreamed.empty());
+        EXPECT_TRUE(!endpointModelSupportsVision(cfg.ai.externalEndpoint, "qwen2.5:7b"));
+
+        // Vision-rejected paragraph stream WITHOUT OCR text -> flags visionRejected=true for orchestrator OCR fallback!
+        resetEndpointCapCacheForTests();
+        registerConfirmedOllamaEndpoint(base);
+        auto prNoOcr = AiClient::translateParagraphStream(cfg, dummyJpeg, "", nullptr, [](const std::string&) {});
+        EXPECT_TRUE(!prNoOcr.ok && prNoOcr.visionRejected);
+        legacyNoCapsMode = false;
+
+        // MainWindow typed word + sentence + dedicated MT + gpt-oss mandatory "think": "low"
+        cfg.ai.externalModel = "qwen3.5:4b";
+        AiExplainResult mainWord = AiClient::explainOrTranslateText(cfg, "resilient");
+        EXPECT_TRUE(mainWord.ok && mainWord.word == "resilient");
+        AiExplainResult mainSent = AiClient::explainOrTranslateText(cfg, "This is a full sentence to translate.");
+        EXPECT_TRUE(mainSent.ok && mainSent.translation.text == "\xE6\x95\xB4\xE5\x8F\xA5\xE7\xBF\xBB\xE8\xAF\x91\xE6\x88\x90\xE5\x8A\x9F\xE3\x80\x82");
+
+        AppConfig mtCfg = cfg;
+        mtCfg.ai.externalTranslateModel = "hy-mt3:7b";
+        AiExplainResult mainMt = AiClient::explainOrTranslateText(mtCfg, "Translate this sentence via dedicated MT.");
+        EXPECT_TRUE(mainMt.ok && mainMt.translation.text == "\xE8\xBF\x99\xE6\x98\xAF\xE4\xB8\x93\xE7\x94\xA8\xE7\xBF\xBB\xE8\xAF\x91\xE6\xA8\xA1\xE5\x9E\x8B\xE8\xBE\x93\xE5\x87\xBA\xE3\x80\x82");
+
+        std::string gptOssMsg;
+        EXPECT_TRUE(AiClient::testConnection(base + "/v1/chat/completions", "gpt-oss:20b", "", gptOssMsg));
+    }
+
+    // 2j. Split Mode on Ollama (qwen2.5vl:3b + qwen2.5:7b) + Stage-1 error surfaced on OCR miss
+    {
+        lastRequestedModels.clear();
+        AppConfig cfg;
+        cfg.ai.provider = "external_local";
+        cfg.ai.externalEndpoint = base + "/v1/chat/completions";
+        cfg.ai.externalModel = "qwen2.5vl:3b";
+        cfg.ai.externalTranslateModel = "qwen2.5:7b";
+        cfg.ai.externalVisionEnabled = true;
+
+        AiExplainResult r = AiClient::explainAndTranslate(cfg, sampleHit, dummyJpeg);
+        EXPECT_TRUE(r.ok);
+        EXPECT_TRUE(lastRequestedModels.size() == 2 &&
+                    lastRequestedModels[0] == "qwen2.5vl:3b" &&
+                    lastRequestedModels[1] == "qwen2.5:7b");
+
+        // When OCR missed and Stage 1 returns HTTP 404, must report actual HTTP 404 (not "No readable word at cursor")
+        cfg.ai.externalModel = "missing:1b";
+        OcrHit missHit;
+        missHit.found = false;
+        AiExplainResult rMiss = AiClient::explainAndTranslate(cfg, missHit, dummyJpeg);
+        EXPECT_TRUE(!rMiss.ok && rMiss.errorMessage.find("404") != std::string::npos);
+    }
+
+    // 2k. Stale loopback keep-alive socket reset -> automatic immediate retry succeeds!
+    {
+        AppConfig cfg;
+        cfg.ai.provider = "external_local";
+        cfg.ai.externalEndpoint = base + "/api/chat";
+        cfg.ai.externalModel = "qwen3.5:4b";
+        cfg.ai.externalVisionEnabled = false;
+
+        dropNextConnectionOnce = true;
+        AiExplainResult r = AiClient::explainAndTranslate(cfg, sampleHit, {});
+        EXPECT_TRUE(r.ok);
+    }
+
+    // 2l. testConnection validation & clear 404 error reporting
+    {
+        std::string msg;
+        EXPECT_TRUE(!AiClient::testConnection("", "qwen3.5:4b", "", msg) && msg.find("empty") != std::string::npos);
+        EXPECT_TRUE(!AiClient::testConnection(base, "", "", msg) && msg.find("model") != std::string::npos);
+        EXPECT_TRUE(!AiClient::testConnection(base, "missing:1b", "", msg) && msg.find("404") != std::string::npos);
+    }
+
+    ollamaSrv.stop();
+
+    // =========================================================================
+    // 3. OpenAI-Only Proxy Server (no /api/show, no /api/chat) -> clean /v1/chat/completions fallback
+    // =========================================================================
+    {
+        resetEndpointCapCacheForTests();
+        httpResetConnectionPool();
+        bool sawOpenAiChat = false;
+        LoopbackMockServer oaiProxy(false);
+        bool proxyStarted = oaiProxy.start([&](const MockHttpRequest& req) -> MockHttpResponse {
+            if (req.method == "GET" && req.path == "/v1/models") {
+                return { 200, "application/json", R"({"object":"list","data":[{"id":"proxy-vlm"}]})" };
+            }
+            if (req.method == "POST" && req.path == "/v1/chat/completions") {
+                sawOpenAiChat = true;
+                JsonValue body;
+                JsonValue::parse(req.body, body);
+                if (body.get("stream").asBool(false)) {
+                    MockHttpResponse sr;
+                    sr.status = 200;
+                    sr.contentType = "text/event-stream";
+                    sr.streamChunks = {
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"Proxy stream OK\"}}]}\n\n",
+                        "data: [DONE]\n\n"
+                    };
+                    return sr;
+                }
+                return { 200, "application/json",
+                         R"({"choices":[{"message":{"content":"{\"ok\":true}"}}]})" };
+            }
+            return { 404, "text/plain", "404 page not found" };
+        });
+        EXPECT_TRUE(proxyStarted);
+
+        // Even if previously marked Ollama-like, 404 without "model" falls back to /v1/chat/completions!
+        registerConfirmedOllamaEndpoint(oaiProxy.baseUrl());
+        std::string msg;
+        EXPECT_TRUE(AiClient::testConnection(oaiProxy.baseUrl() + "/v1", "proxy-vlm", "", msg));
+        EXPECT_TRUE(sawOpenAiChat);
+
+        AppConfig cfg;
+        cfg.ai.provider = "external_local";
+        cfg.ai.externalEndpoint = oaiProxy.baseUrl();
+        cfg.ai.externalModel = "proxy-vlm";
+        cfg.ai.externalVisionEnabled = false;
+        std::string streamed;
+        auto sr = AiClient::translateParagraphStream(cfg, {}, "Hello world.", nullptr, [&](const std::string& d) {
+            streamed += d;
+        });
+        EXPECT_TRUE(sr.ok && streamed == "Proxy stream OK");
+        oaiProxy.stop();
+    }
+
+    // =========================================================================
+    // 4. IPv6-only loopback Ollama server ([::1]) -> port detection + probe + chat all work!
+    // =========================================================================
+    {
+        resetEndpointCapCacheForTests();
+        httpResetConnectionPool();
+        LoopbackMockServer ipv6Srv(true);
+        if (ipv6Srv.start([](const MockHttpRequest& req) -> MockHttpResponse {
+            if (req.method == "GET" && req.path == "/api/tags") {
+                return { 200, "application/json", R"({"models":[{"name":"qwen2.5vl:3b"}]})" };
+            }
+            if (req.method == "POST" && req.path == "/api/show") {
+                return { 200, "application/json", R"({"capabilities":["completion","vision"]})" };
+            }
+            if (req.method == "POST" && req.path == "/api/chat") {
+                return { 200, "application/json",
+                         R"({"model":"qwen2.5vl:3b","message":{"role":"assistant","content":"{\"ok\":true}"},"done":true})" };
+            }
+            return { 404, "text/plain", "not found" };
+        })) {
+            EXPECT_TRUE(LocalRuntimeManager::isLocalPortListeningV6(ipv6Srv.port()));
+            EXPECT_TRUE(LocalRuntimeManager::isLocalPortListening(ipv6Srv.port()));
+            auto det = LocalRuntimeManager::probeEndpointModels(ipv6Srv.baseUrl());
+            EXPECT_TRUE(det.found && det.isOllama && det.suggestedVlmModel == "qwen2.5vl:3b");
+            std::string msg;
+            EXPECT_TRUE(AiClient::testConnection(ipv6Srv.baseUrl() + "/v1/chat/completions", "qwen2.5vl:3b", "", msg));
+            ipv6Srv.stop();
+        }
+    }
+
+    resetEndpointCapCacheForTests();
+    httpResetConnectionPool();
+}

@@ -10,11 +10,27 @@
 
 namespace hoverdict::ai_detail {
 
+inline bool isLikelyEmbeddingModelName(const std::string& id) {
+    std::string low = toLowerAscii(id);
+    static constexpr const char* kEmbKeys[] = {
+        "embed", "rerank", "bge-", "minilm", "e5-", "gte-", "nomic-embed", "mxbai-embed", "snowflake-arctic-embed"
+    };
+    for (const char* k : kEmbKeys) if (low.find(k) != std::string::npos) return true;
+    return false;
+}
+
 inline bool isLikelyVisionModelName(const std::string& id) {
     std::string low = toLowerAscii(id);
+    if (isLikelyEmbeddingModelName(low)) return false;
+    // Gemma 3 1B is text-only while 4B/12B/27B are multimodal
+    if ((low.find("gemma3") != std::string::npos || low.find("gemma-3") != std::string::npos) &&
+        (low.find(":1b") != std::string::npos || low.find("-1b") != std::string::npos)) {
+        return false;
+    }
     static constexpr const char* kKeys[] = {
         "vl", "vision", "qwen3.5", "qwen3.8", "minicpm-v",
-        "llava", "gemma3", "gemma-3", "gemma4", "gemma-4", "pixtral"
+        "llava", "bakllava", "moondream", "gemma3", "gemma-3",
+        "gemma4", "gemma-4", "pixtral", "internvl", "glm-4v", "glm4v", "llama4"
     };
     for (const char* k : kKeys) if (low.find(k) != std::string::npos) return true;
     return false;

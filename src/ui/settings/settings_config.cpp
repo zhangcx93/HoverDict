@@ -303,14 +303,10 @@ AppConfig SettingsWindow::buildDraftConfig() const {
     } else if (activeProvider_ == AiProvider::ExternalLocal) {
         cfg.ai.enabled = true;
         cfg.ai.managedLlama.autoStart = cfg.ai.managedLlama.translateAutoStart = false;
-        bool isSplit = !cfg.ai.externalTranslateModel.empty() && cfg.ai.externalTranslateModel != cfg.ai.externalModel;
+        bool isSplit = !cfg.ai.externalTranslateModel.empty() &&
+                       (cfg.ai.externalTranslateModel != cfg.ai.externalModel ||
+                        (!cfg.ai.externalTranslateEndpoint.empty() && cfg.ai.externalTranslateEndpoint != cfg.ai.externalEndpoint));
         cfg.ai.mode = isSplit ? "local_split" : "local_vlm";
-        cfg.ai.endpoint = cfg.ai.externalEndpoint;
-        cfg.ai.model = cfg.ai.externalModel;
-        cfg.ai.apiKey = cfg.ai.externalApiKey;
-        cfg.ai.translateEndpoint = cfg.ai.externalTranslateEndpoint.empty() ? cfg.ai.externalEndpoint : cfg.ai.externalTranslateEndpoint;
-        cfg.ai.translateModel = isSplit ? cfg.ai.externalTranslateModel : cfg.ai.externalModel;
-        cfg.ai.translateApiKey = cfg.ai.externalTranslateApiKey.empty() ? cfg.ai.externalApiKey : cfg.ai.externalTranslateApiKey;
     } else {
         bool keepVisionPref = cfg.ai.visionEnabled;
         ModelManager::applyLocalModelSelection(cfg, findInstalledById(selectedVisionId_),
@@ -337,7 +333,7 @@ std::string SettingsWindow::describePipelineUtf8(const AppConfig& cfg, bool isDr
     if (p == AiProvider::ExternalLocal) {
         std::string srv = inferExternalServerLabel(cfg.ai.externalEndpoint);
         std::string m = cfg.ai.externalModel.empty() ? std::string(trUtf8(uiLang_, StrId::SetPipeNoModelSet)) : cfg.ai.externalModel;
-        if (!cfg.ai.externalTranslateModel.empty() && cfg.ai.externalTranslateModel != cfg.ai.externalModel) {
+        if (cfg.ai.effectiveIsSplit()) {
             return srv + " " + std::string(trUtf8(uiLang_, StrId::SetPipeSplitTag)) + " \xC2\xB7 " + m + " + " + cfg.ai.externalTranslateModel;
         }
         return srv + " \xC2\xB7 " + m;

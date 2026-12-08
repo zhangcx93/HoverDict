@@ -303,7 +303,7 @@ private:
         }
         if (prov == AiProvider::ExternalLocal) {
             std::string srvLbl = inferExternalServerLabel(snap.ai.externalEndpoint);
-            std::string mdLbl = snap.ai.externalModel.empty() ? "No model set" : snap.ai.externalModel;
+            std::string mdLbl = trimAscii(snap.ai.externalModel);
             enqueueRuntimeTask([this, snap, srvLbl, mdLbl](const std::atomic<bool>& stop) {
                 if (stop.load(std::memory_order_acquire)) return;
                 localRuntime_.stopManagedLlama();
@@ -312,8 +312,37 @@ private:
                 if (stop.load(std::memory_order_acquire)) return;
                 UiEvent ev;
                 ev.kind = UiEvent::Kind::AiStatus;
-                ev.flag = det.found;
-                ev.text = det.found ? (srvLbl + " \xC2\xB7 " + mdLbl + " (Ready)") : (srvLbl + " Offline (Check Settings)");
+                if (!det.found) {
+                    ev.flag = false;
+                    ev.text = srvLbl + " Offline (Check Settings)";
+                } else if (mdLbl.empty()) {
+                    ev.flag = false;
+                    ev.text = srvLbl + " Online (No model set)";
+                } else if (det.models.empty() && det.isOllama) {
+                    ev.flag = false;
+                    ev.text = srvLbl + " Online (No models pulled)";
+                } else {
+                    bool modelPresent = det.models.empty();
+                    for (const auto& m : det.models) {
+                        if (ollamaModelNameMatches(m, mdLbl)) { modelPresent = true; break; }
+                    }
+                    if (!modelPresent) {
+                        ev.flag = false;
+                        ev.text = srvLbl + " \xC2\xB7 Model '" + mdLbl + "' not found";
+                    } else {
+                        if (det.isOllama) {
+                            probeOllamaModelCapabilities(snap.ai.externalEndpoint, mdLbl, snap.ai.externalApiKey, &stop);
+                            if (snap.ai.effectiveIsSplit() && !stop.load(std::memory_order_acquire)) {
+                                probeOllamaModelCapabilities(snap.ai.effectiveTranslateEndpoint(),
+                                                             snap.ai.effectiveTranslateModel(),
+                                                             snap.ai.effectiveTranslateApiKey(), &stop);
+                            }
+                        }
+                        if (stop.load(std::memory_order_acquire)) return;
+                        ev.flag = true;
+                        ev.text = srvLbl + " \xC2\xB7 " + mdLbl + " (Ready)";
+                    }
+                }
                 postUiEvent(std::move(ev));
             });
             return;

@@ -43,12 +43,13 @@ void reconcileTranslationHighlight(HighlightedText& trans,
                                    const std::string& sourceWord,
                                    double srcRelPos);
 
-// Cloud connector protocol & schema selection (ai_connectors.cpp)
+// Cloud & local connector protocol & schema selection (ai_connectors.cpp)
 enum class CloudConnectorKind {
     GenericOpenAi = 0,
     GeminiNative  = 1,
     OpenAiNative  = 2,
-    DeepSeek      = 3
+    DeepSeek      = 3,
+    OllamaNative  = 4
 };
 
 enum class AiJsonSchemaKind {
@@ -77,10 +78,18 @@ struct ChatCallRequest {
 
 struct ChatCallResponse {
     bool ok = false;
+    bool visionRejected = false;
     std::string assistantText;
     std::string error;
     std::string usageSummary;
 };
+
+std::string normalizeEndpointUrl(const std::string& endpoint);
+std::string normalizeOpenAiChatUrl(const std::string& endpoint);
+std::string buildOllamaNativeUrl(const std::string& endpoint);
+std::string buildOllamaApiUrl(const std::string& endpoint, const char* apiPath);
+void registerConfirmedOllamaEndpoint(const std::string& endpoint);
+void resetEndpointCapCacheForTests();
 
 CloudConnectorKind detectCloudConnector(const std::string& endpoint);
 const char* cloudConnectorDisplayTag(CloudConnectorKind kind);
@@ -96,7 +105,16 @@ JsonValue buildOpenAiCompatiblePayload(const ChatCallRequest& req,
                                        CloudConnectorKind kind,
                                        bool omitReasoning = false,
                                        bool omitJsonSchema = false,
-                                       bool omitResponseFormat = false);
+                                       bool omitResponseFormat = false,
+                                       const char* forceReasoningEffort = nullptr,
+                                       int minMaxTokens = 0);
+JsonValue buildOllamaNativePayload(const ChatCallRequest& req,
+                                   bool stream,
+                                   bool includeThink = false,
+                                   const char* thinkLevel = nullptr,
+                                   bool omitJsonSchema = false,
+                                   bool omitResponseFormat = false,
+                                   int minNumPredict = 0);
 bool parseGeminiNativeResponse(const std::string& body,
                                std::string& outText,
                                std::string& outUsage,
@@ -104,7 +122,13 @@ bool parseGeminiNativeResponse(const std::string& body,
 bool parseOpenAiChatResponse(const std::string& body,
                              std::string& outText,
                              std::string& outUsage,
-                             std::string& outErr);
+                             std::string& outErr,
+                             bool* outThinkingConsumed = nullptr);
+bool parseOllamaNativeResponse(const std::string& body,
+                               std::string& outText,
+                               std::string& outUsage,
+                               std::string& outErr,
+                               bool* outThinkingConsumed = nullptr);
 ChatCallResponse executeChatCompletion(const ChatCallRequest& req);
 
 // Stateful <think>...</think> stripper safe across arbitrary streaming chunk boundaries.
@@ -119,7 +143,7 @@ private:
     std::string pending_;
 };
 
-// Incremental Server-Sent Events (SSE) text-delta extractor for OpenAI-compatible & Gemini Native streams.
+// Incremental SSE / NDJSON text-delta extractor for OpenAI-compatible, Gemini Native & Ollama Native streams.
 class SseDeltaExtractor {
 public:
     explicit SseDeltaExtractor(CloudConnectorKind kind);
@@ -127,6 +151,7 @@ public:
     void finish(const std::function<void(const std::string&)>& onText);
     bool sawAnySseLine() const { return sawSseData_; }
     const std::string& usageSummary() const { return usageSummary_; }
+    const std::string& streamError() const { return streamError_; }
 
 private:
     void processLine(const std::string& line, const std::function<void(const std::string&)>& onText);
@@ -137,6 +162,7 @@ private:
     bool sawSseData_ = false;
     bool done_ = false;
     std::string usageSummary_;
+    std::string streamError_;
     ThinkTagStreamFilter thinkFilter_;
 };
 
@@ -160,7 +186,8 @@ bool callChatCompletion(const std::string& endpoint,
                         bool requireJson = true,
                         const char* imageDetail = nullptr,
                         AiJsonSchemaKind schema = AiJsonSchemaKind::GenericJson,
-                        std::string* outUsageSummary = nullptr);
+                        std::string* outUsageSummary = nullptr,
+                        bool* outVisionRejected = nullptr);
 std::string buildPromptExamplesForHover(const std::string& targetLang);
 std::string buildPromptExampleJson(const std::string& targetLang);
 std::string buildDictGapPromptRule(const std::string& targetLang);

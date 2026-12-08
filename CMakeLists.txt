@@ -166,10 +166,11 @@ add_executable(hoverdict_tests
     tests/test_ocr_multilingual.cpp
     tests/test_ai_highlight.cpp
     tests/test_ai_runtime.cpp
+    tests/test_ollama.cpp
     tests/test_input_audio.cpp
     tests/test_ui_core.cpp
 )
-target_link_libraries(hoverdict_tests PRIVATE hoverdict_core)
+target_link_libraries(hoverdict_tests PRIVATE hoverdict_core ws2_32)
 target_compile_definitions(hoverdict_tests PRIVATE HOVERDICT_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 if(MSVC)
     target_compile_options(hoverdict_tests PRIVATE /W3 /EHsc /utf-8 /permissive-)

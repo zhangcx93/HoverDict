@@ -158,11 +158,13 @@ void runOnboardingAndSettingsQa(QaAppContext& ctx, qa::Reporter& rep, const std:
         bool noOpSave = !ctx.settings.clickSaveForQa() && applyCount == 0 && ctx.settings.isOpen();
         rep.check("Settings window (Light, AI & Models) capture",
                   ctx.settings.isOpen() && qa::saveHwndToPng(ctx.settings.hwnd(), outDir + L"\\qa_8_settings_light.png"));
-        ctx.settings.selectProviderForQa(1); qa::pumpMessages(120);
+        const int origProv = static_cast<int>(lightSetCfg.ai.effectiveProvider());
+        const int altProv = (origProv == 1) ? 0 : 1;
+        ctx.settings.selectProviderForQa(altProv); qa::pumpMessages(120);
         bool dirtyAfterProv = ctx.settings.hasPendingChanges();
         rep.check("Settings window (Light, Pending Unsaved Provider) capture",
                   ctx.settings.isOpen() && qa::saveHwndToPng(ctx.settings.hwnd(), outDir + L"\\qa_22_settings_pending_light.png"));
-        ctx.settings.selectProviderForQa(0); qa::pumpMessages(60);
+        ctx.settings.selectProviderForQa(origProv); qa::pumpMessages(60);
         bool cleanAfterRevert = !ctx.settings.hasPendingChanges();
         ctx.settings.selectTab(1); qa::pumpMessages(140);
         rep.check("Settings window (Light, Model Library) capture",
@@ -331,7 +333,9 @@ int runQaSuite(QaAppContext& ctx, const std::wstring& outDir) {
     }
     if (healthy) {
         std::string msgStr;
-        bool connOk = AiClient::testConnection(ctx.cfg.ai.endpoint, ctx.cfg.ai.model, ctx.cfg.ai.apiKey, msgStr);
+        bool connOk = AiClient::testConnection(ctx.cfg.ai.effectivePrimaryEndpoint(),
+                                               ctx.cfg.ai.effectivePrimaryModel(),
+                                               ctx.cfg.ai.effectivePrimaryApiKey(), msgStr);
         rep.check("Local VLM warmup ping", connOk, msgStr);
     }
 

@@ -20,8 +20,11 @@ param(
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 if (-not $ConfigPath) {
+    $relCfg = Join-Path $Root "release\config.json"
     $buildCfg = Join-Path $Root "build\config.json"
-    $ConfigPath = if (Test-Path (Join-Path $Root "build")) { $buildCfg } else { Join-Path $Root "config.json" }
+    if (Test-Path (Join-Path $Root "release")) { $ConfigPath = $relCfg }
+    elseif (Test-Path (Join-Path $Root "build")) { $ConfigPath = $buildCfg }
+    else { $ConfigPath = Join-Path $Root "config.json" }
 }
 
 Write-Host "=== HoverDict Local AI Model Helper ===" -ForegroundColor Cyan
@@ -90,17 +93,26 @@ $cfg = if (Test-Path $ConfigPath) {
 }
 
 $cfg.ai.enabled = $true
-$cfg.ai.endpoint = "http://127.0.0.1:11434/v1/chat/completions"
-$cfg.ai.model = "qwen2.5vl:3b"
-$cfg.ai.vision_enabled = $true
+$cfg.ai.provider = "external_local"
+$cfg.ai.external_endpoint = "http://127.0.0.1:11434/v1/chat/completions"
+$cfg.ai.external_model = "qwen2.5vl:3b"
+$cfg.ai.external_vision_enabled = $true
+if ($cfg.ai.managed_llama) {
+    $cfg.ai.managed_llama.auto_start = $false
+    $cfg.ai.managed_llama.translate_auto_start = $false
+}
 
 if ($Mode -eq "ollama_split") {
     $cfg.ai.mode = "local_split"
-    $cfg.ai.translate_endpoint = "http://127.0.0.1:11434/v1/chat/completions"
-    $cfg.ai.translate_model = "qwen2.5:7b"
+    $cfg.ai.external_translate_endpoint = "http://127.0.0.1:11434/v1/chat/completions"
+    $cfg.ai.external_translate_model = "qwen2.5:7b"
 } else {
     $cfg.ai.mode = "local_vlm"
+    $cfg.ai.external_translate_endpoint = ""
+    $cfg.ai.external_translate_model = ""
 }
 
-$cfg | ConvertTo-Json -Depth 8 | Set-Content -Path $ConfigPath -Encoding UTF8
-Write-Host "`nConfigured $ConfigPath for mode '$($cfg.ai.mode)' successfully!" -ForegroundColor Green
+$jsonText = ($cfg | ConvertTo-Json -Depth 8) + "`n"
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+[System.IO.File]::WriteAllText($ConfigPath, $jsonText, $utf8NoBom)
+Write-Host "`nConfigured $ConfigPath for provider '$($cfg.ai.provider)' mode '$($cfg.ai.mode)' successfully!" -ForegroundColor Green

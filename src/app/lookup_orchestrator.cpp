@@ -340,10 +340,18 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
     }, ocrOpts);
     if (cancelFlag->load(std::memory_order_acquire)) return;
 
-    const bool aiEnabled = (cfgSnap.ai.effectiveProvider() != AiProvider::Off);
-    const bool isCloudProvider = (cfgSnap.ai.effectiveProvider() == AiProvider::CloudApi);
+    const AiProvider prov = cfgSnap.ai.effectiveProvider();
+    const bool aiEnabled = (prov != AiProvider::Off);
+    const bool isCloudProvider = (prov == AiProvider::CloudApi);
+    if (prov == AiProvider::ExternalLocal && cfgSnap.ai.effectiveVisionEnabled()) {
+        probeOllamaModelCapabilities(cfgSnap.ai.effectivePrimaryEndpoint(),
+                                     cfgSnap.ai.effectivePrimaryModel(),
+                                     cfgSnap.ai.effectivePrimaryApiKey(),
+                                     cancelFlag.get());
+        if (cancelFlag->load(std::memory_order_acquire)) return;
+    }
     const bool visionCapable = cfgSnap.ai.effectiveVisionEnabled() &&
-        (!isCloudProvider || endpointSupportsVision(cfgSnap.ai.effectivePrimaryEndpoint()));
+        endpointModelSupportsVision(cfgSnap.ai.effectivePrimaryEndpoint(), cfgSnap.ai.effectivePrimaryModel());
 
     if (!hit.found) {
         bool uniform = isUniformNearCursor(img);
@@ -539,8 +547,15 @@ void LookupOrchestrator::executeParagraphJob(const LookupJob& job) {
     const AiProvider prov = cfgSnap.ai.effectiveProvider();
     const bool isCloud = (prov == AiProvider::CloudApi);
     const bool isSplit = cfgSnap.ai.effectiveIsSplit();
+    if (prov == AiProvider::ExternalLocal && cfgSnap.ai.effectiveVisionEnabled()) {
+        probeOllamaModelCapabilities(cfgSnap.ai.effectivePrimaryEndpoint(),
+                                     cfgSnap.ai.effectivePrimaryModel(),
+                                     cfgSnap.ai.effectivePrimaryApiKey(),
+                                     cancelFlag.get());
+        if (cancelFlag->load(std::memory_order_acquire)) return;
+    }
     const bool visionCapable = cfgSnap.ai.effectiveVisionEnabled() &&
-        (!isCloud || endpointSupportsVision(cfgSnap.ai.effectivePrimaryEndpoint()));
+        endpointModelSupportsVision(cfgSnap.ai.effectivePrimaryEndpoint(), cfgSnap.ai.effectivePrimaryModel());
 
     // Pop up the side-by-side translation card immediately after capturing the clean region!
     {
@@ -591,17 +606,30 @@ void LookupOrchestrator::executeParagraphJob(const LookupJob& job) {
     const float hDip = static_cast<float>(job.regionRect.height()) / dpiScale;
     const bool highDetail = (wDip > 480.0f || hDip > 220.0f);
 
+    auto deltaCb = [this, reqId, cancelFlag](const std::string& delta) {
+        if (delta.empty() || cancelFlag->load(std::memory_order_acquire)) return;
+        UiEvent ev;
+        ev.kind = UiEvent::Kind::ParagraphChunk;
+        ev.requestId = reqId;
+        ev.text = delta;
+        deps_.postUiEvent(std::move(ev));
+    };
+
     auto res = AiClient::translateParagraphStream(
-        cfgSnap, jpeg, ocrText, &img.context,
-        [this, reqId, cancelFlag](const std::string& delta) {
-            if (delta.empty() || cancelFlag->load(std::memory_order_acquire)) return;
-            UiEvent ev;
-            ev.kind = UiEvent::Kind::ParagraphChunk;
-            ev.requestId = reqId;
-            ev.text = delta;
-            deps_.postUiEvent(std::move(ev));
-        },
-        cancelFlag.get(), highDetail);
+        cfgSnap, jpeg, ocrText, &img.context, deltaCb, cancelFlag.get(), highDetail);
+
+    // If a local/Ollama model rejected the vision image and we hadn't run WinRT OCR yet,
+    // immediately run WinRT OCR and stream the text-only translation instead of failing.
+    if (!res.ok && res.visionRejected && ocrText.empty() && !cancelFlag->load(std::memory_order_acquire)) {
+        OcrPickupOptions ocrOpts;
+        ocrOpts.sourceLanguages = cfgSnap.sourceLanguages;
+        ocrText = deps_.ocr->recognizeRegionText(img, ocrOpts);
+        if (!cancelFlag->load(std::memory_order_acquire) && !ocrText.empty()) {
+            logInfo("Paragraph vision rejected by text-only model; retrying with WinRT OCR text");
+            res = AiClient::translateParagraphStream(
+                cfgSnap, {}, ocrText, &img.context, deltaCb, cancelFlag.get(), false);
+        }
+    }
 
     if (cancelFlag->load(std::memory_order_acquire)) return;
     postDone(res.ok, res.providerLabel, res.ok ? "" : res.errorMessage);
