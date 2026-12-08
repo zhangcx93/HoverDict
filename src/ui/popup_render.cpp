@@ -244,6 +244,169 @@ void PopupWindow::buildAiErrorLayout() {
     totalContentH_ = aiErrorY_ + std::max(16.0f, m.height) + kPadBottom;
 }
 
+void PopupWindow::buildParagraphLayouts() {
+    layParaTitle_.Reset();
+    layParaProvider_.Reset();
+    layParaCopy_.Reset();
+    layParaBody_.Reset();
+    layParaStatus_.Reset();
+    paraCopyBtn_ = {};
+
+    IDWriteFactory* dw = surf_.dwrite();
+    if (!dw) return;
+    const float cardW = placement_.cardWidthDip;
+    const float contentW = std::max(160.0f, cardW - kPadX * 2.0f);
+    float y = kPadTop - 2.0f;
+
+    // Header: Title on left, optional Copy pill + Provider label on right
+    std::wstring title = trW(uiLang_, StrId::PopupParagraphTitle);
+    dw->CreateTextLayout(title.c_str(), static_cast<UINT32>(title.size()), dictFmt_.section.Get(), 170.0f, 20.0f, &layParaTitle_);
+    DWRITE_TEXT_METRICS tm{};
+    if (layParaTitle_) layParaTitle_->GetMetrics(&tm);
+    paraHeaderMidY_ = y + ui::getOpticalMidOffset(layParaTitle_.Get(), kFontSection, 0.35f);
+
+    float rightEdge = cardW - kPadX;
+    if (!paraReceivedUtf8_.empty()) {
+        std::wstring cpLbl = trW(uiLang_, copiedToastActive_ ? StrId::Copied : StrId::Copy);
+        dw->CreateTextLayout(cpLbl.c_str(), static_cast<UINT32>(cpLbl.size()), dictFmt_.badge.Get(), 80.0f, 18.0f, &layParaCopy_);
+        if (layParaCopy_) {
+            DWRITE_TEXT_METRICS cm{};
+            layParaCopy_->GetMetrics(&cm);
+            float pillW = std::ceil(cm.width) + 12.0f;
+            constexpr float kCopyH = 19.0f;
+            paraCopyBtn_ = { rightEdge - pillW, paraHeaderMidY_ - kCopyH * 0.5f, rightEdge, paraHeaderMidY_ + kCopyH * 0.5f };
+            rightEdge = paraCopyBtn_.left - 8.0f;
+        }
+    }
+
+    if (!paraProviderLabel_.empty()) {
+        float availProvW = std::max(40.0f, rightEdge - (kPadX + tm.width + 10.0f));
+        if (availProvW >= 54.0f) {
+            std::wstring prov = utf8ToWide(paraProviderLabel_);
+            dw->CreateTextLayout(prov.c_str(), static_cast<UINT32>(prov.size()), dictFmt_.meta.Get(), availProvW, 18.0f, &layParaProvider_);
+        }
+    }
+
+    y += std::max(20.0f, tm.height) + 10.0f;
+    paraBoxTopY_ = y;
+
+    constexpr float kBoxPadX = 14.0f, kBoxPadY = 12.0f;
+    const float innerW = std::max(120.0f, contentW - kBoxPadX * 2.0f);
+    float innerY = kBoxPadY;
+
+    if (!paraDisplayedUtf8_.empty()) {
+        paraBodyY_ = paraBoxTopY_ + innerY;
+        paraBodyIsCjk_ = isCjkDominantUtf8(paraDisplayedUtf8_);
+        std::wstring bodyW = utf8ToWide(paraDisplayedUtf8_);
+        dw->CreateTextLayout(bodyW.c_str(), static_cast<UINT32>(bodyW.size()),
+                             paraBodyIsCjk_ ? dictFmt_.sentZh.Get() : dictFmt_.sentEn.Get(),
+                             innerW, 4000.0f, &layParaBody_);
+        DWRITE_TEXT_METRICS bm{};
+        if (layParaBody_) layParaBody_->GetMetrics(&bm);
+        innerY += std::max(paraBodyIsCjk_ ? kLineSentZh : kLineSentEn, bm.height);
+    }
+
+    // Loading / empty / error status line inside box
+    std::wstring statusW;
+    if (paraDisplayedUtf8_.empty() && aiPending_) {
+        statusW = trW(uiLang_, StrId::PopupParagraphLoading);
+    } else if (!paraStatusText_.empty()) {
+        statusW = paraError_
+            ? trFmtW(uiLang_, StrId::PopupAiErrorFmt, utf8ToWide(paraStatusText_))
+            : utf8ToWide(paraStatusText_);
+    }
+
+    if (!statusW.empty()) {
+        if (!paraDisplayedUtf8_.empty()) innerY += 10.0f;
+        paraStatusY_ = paraBoxTopY_ + innerY;
+        dw->CreateTextLayout(statusW.c_str(), static_cast<UINT32>(statusW.size()),
+                             paraDisplayedUtf8_.empty() ? dictFmt_.def.Get() : dictFmt_.meta.Get(),
+                             std::max(100.0f, innerW - 16.0f), 120.0f, &layParaStatus_);
+        DWRITE_TEXT_METRICS sm{};
+        if (layParaStatus_) layParaStatus_->GetMetrics(&sm);
+        innerY += std::max(paraDisplayedUtf8_.empty() ? kLineDef : 16.0f, sm.height);
+    }
+
+    paraBoxH_ = innerY + kBoxPadY;
+    offlineContentH_ = totalContentH_ = paraBoxTopY_ + paraBoxH_ + kPadBottom;
+}
+
+void PopupWindow::renderParagraphContent(ID2D1RenderTarget* rt, IDWriteFactory* dw, const ui::UiPalette& pal,
+                                         float cardW, ID2D1Brush* textPrimaryBr, ID2D1Brush* textMutedBr,
+                                         ID2D1Brush* accentTextBr) {
+    // 1) Compact header
+    if (layParaTitle_) {
+        rt->DrawTextLayout(D2D1::Point2F(kPadX, kPadTop - 2.0f), layParaTitle_.Get(), accentTextBr);
+    }
+    if (!paraCopyBtn_.empty()) {
+        if (copiedToastActive_) {
+            std::wstring cp = trW(uiLang_, StrId::Copied);
+            ComPtr<IDWriteTextLayout> cpLay;
+            dw->CreateTextLayout(cp.c_str(), static_cast<UINT32>(cp.size()), dictFmt_.badge.Get(), 80.0f, 18.0f, &cpLay);
+            ui::drawRightAlignedPill(rt, cpLay.Get(), kFontBadge, cardW - kPadX, paraHeaderMidY_, 19.0f, 6.0f,
+                                     pal.accentSoft, pal.accentBorder, accentTextBr);
+        } else if (layParaCopy_) {
+            ui::drawRightAlignedPill(rt, layParaCopy_.Get(), kFontBadge, cardW - kPadX, paraHeaderMidY_, 19.0f, 6.0f,
+                                     hoverParaCopy_ ? pal.accentSoft : pal.tagBg,
+                                     hoverParaCopy_ ? pal.accentBorder : pal.tagBorder,
+                                     hoverParaCopy_ ? accentTextBr : textMutedBr);
+        }
+    }
+    if (layParaProvider_) {
+        DWRITE_TEXT_METRICS pm{};
+        layParaProvider_->GetMetrics(&pm);
+        float provRight = !paraCopyBtn_.empty() ? (paraCopyBtn_.left - 8.0f) : (cardW - kPadX);
+        rt->DrawTextLayout(D2D1::Point2F(provRight - pm.width,
+                                         paraHeaderMidY_ - ui::getOpticalMidOffset(layParaProvider_.Get(), kFontMeta, 0.35f)),
+                           layParaProvider_.Get(), textMutedBr);
+    }
+
+    // 2) Typical rounded inset translation box (translated paragraph only, no original text)
+    const float boxW = cardW - kPadX * 2.0f;
+    ComPtr<ID2D1SolidColorBrush> ibg, ibd;
+    rt->CreateSolidColorBrush(pal.insetBg, &ibg);
+    rt->CreateSolidColorBrush(pal.insetBorder, &ibd);
+    D2D1_ROUNDED_RECT brr = D2D1::RoundedRect(
+        D2D1::RectF(kPadX, paraBoxTopY_, kPadX + boxW, paraBoxTopY_ + paraBoxH_),
+        ui::kRadiusInset, ui::kRadiusInset);
+    rt->FillRoundedRectangle(brr, ibg.Get());
+    rt->DrawRoundedRectangle(brr, ibd.Get(), 1.0f);
+
+    const float tx = kPadX + 14.0f;
+    if (layParaBody_) {
+        rt->DrawTextLayout(D2D1::Point2F(tx, paraBodyY_), layParaBody_.Get(), textPrimaryBr);
+
+        // Live pulsing streaming caret at end of streamed text while model is generating
+        if (isStreamingParagraph()) {
+            std::wstring wideBody = utf8ToWide(paraDisplayedUtf8_);
+            if (!wideBody.empty()) {
+                UINT32 lastIdx = static_cast<UINT32>(wideBody.size() - 1);
+                FLOAT hx = 0.0f, hy = 0.0f;
+                DWRITE_HIT_TEST_METRICS hm{};
+                if (SUCCEEDED(layParaBody_->HitTestTextPosition(lastIdx, TRUE, &hx, &hy, &hm))) {
+                    float caretAlpha = 0.45f + 0.55f * (0.5f + 0.5f * std::sin(shimmerPhase_ * 6.28318f * 1.4f));
+                    ComPtr<ID2D1SolidColorBrush> caretBr;
+                    rt->CreateSolidColorBrush(ui::withAlpha(pal.accent, caretAlpha), &caretBr);
+                    float cx = tx + hx + 2.0f;
+                    float cyTop = paraBodyY_ + hy + std::max(1.0f, (hm.height - 14.5f) * 0.5f);
+                    rt->FillRoundedRectangle(
+                        D2D1::RoundedRect(D2D1::RectF(cx, cyTop, cx + 2.2f, cyTop + 14.5f), 1.1f, 1.1f),
+                        caretBr.Get());
+                }
+            }
+        }
+    }
+
+    if (layParaStatus_) {
+        float dotPulse = aiPending_ ? (0.45f + 0.55f * (0.5f + 0.5f * std::sin(shimmerPhase_ * 6.28318f))) : 0.88f;
+        D2D1_COLOR_F dotCol = aiPending_
+            ? ui::withAlpha(pal.accent, dotPulse)
+            : (paraError_ ? ui::withAlpha(pal.warning, 0.90f) : ui::withAlpha(pal.textMuted, 0.72f));
+        float fontSz = paraDisplayedUtf8_.empty() ? kFontDef : kFontMeta;
+        ui::drawStatusDotHint(rt, tx, paraStatusY_, layParaStatus_.Get(), fontSz, 3.5f, 13.0f, dotCol, textMutedBr);
+    }
+}
+
 void PopupWindow::renderFrame(bool isRetry) {
     if (!hwnd_ || !visible_) return;
     if (!surf_.beginDraw(placement_.surfaceWidthPx, placement_.surfaceHeightPx,
@@ -293,6 +456,9 @@ void PopupWindow::renderFrame(bool isRetry) {
     rt->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), clipGeo.Get()), clipLayer_.Get());
     rt->SetTransform(D2D1::Matrix3x2F::Translation(pad, cardTop - scrollY_));
 
+    if (paragraphMode_) {
+        renderParagraphContent(rt, dw, pal, cardW, textPrimaryBr.Get(), textMutedBr.Get(), accentTextBr.Get());
+    } else {
     // ---- 1) LEXICAL HEADER ----
     if (layHeadword_) {
         rt->DrawTextLayout(D2D1::Point2F(kPadX, kPadTop), layHeadword_.Get(),
@@ -372,6 +538,7 @@ void PopupWindow::renderFrame(bool isRetry) {
         ui::drawStatusDotHint(rt, kPadX, aiErrorY_, layAiError_.Get(), kFontMeta, 3.5f, 12.0f,
                               ui::withAlpha(pal.warning, 0.88f), textMutedBr.Get());
     }
+    } // !paragraphMode_
 
     // ---- 4) SCROLL FADE CUES, SCROLLBAR & SHIMMER OVERLAY ----
     rt->SetTransform(D2D1::Matrix3x2F::Translation(pad, cardTop));

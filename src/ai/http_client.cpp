@@ -578,6 +578,79 @@ HttpResponse httpPostJson(const std::string& url, const std::string& jsonBody,
     return performRequest(L"POST", url, &jsonBody, bearerToken, timeoutMs, cancelFlag, extraHeadersUtf8);
 }
 
+HttpResponse httpPostJsonStream(const std::string& url, const std::string& jsonBody,
+                                const std::string& bearerToken, int timeoutMs,
+                                HttpStreamChunkFn onChunk,
+                                const std::atomic<bool>* cancelFlag,
+                                const std::string& extraHeadersUtf8) {
+    HttpResponse resp;
+    if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) { resp.error = "Cancelled"; return resp; }
+    ParsedUrl u = crackUrl(url);
+    if (!u.valid) { resp.error = "Invalid URL: " + url; return resp; }
+
+    std::wstring headers = L"Accept: text/event-stream, application/json\r\n"
+                           L"Content-Type: application/json; charset=utf-8\r\n";
+    if (!bearerToken.empty()) headers += L"Authorization: Bearer " + utf8ToWide(bearerToken) + L"\r\n";
+    if (!extraHeadersUtf8.empty()) {
+        std::wstring ex = utf8ToWide(extraHeadersUtf8);
+        headers += ex;
+        if (ex.size() < 2 || ex.substr(ex.size() - 2) != L"\r\n") headers += L"\r\n";
+    }
+
+    const bool isLocal = isLoopbackHost(u.host);
+    const int effTimeout = std::max(1000, timeoutMs);
+    const int sendBudgetMs = std::min(effTimeout, std::max(6000, effTimeout / 2));
+    const int idleChunkBudgetMs = std::max(effTimeout, 15000);
+    const uint64_t maxTotalStreamMs = static_cast<uint64_t>(std::max(effTimeout * 4, 90000));
+
+    std::vector<char> chunk(4096); // Declared BEFORE req so it outlives HANDLE_CLOSING
+    AsyncWinHttpRequest req;
+    if (!req.openPooled(u, L"POST", std::min(effTimeout, 4000), std::min(effTimeout, 5000),
+                        sendBudgetMs, idleChunkBudgetMs, resp.error)) {
+        return resp;
+    }
+
+    const uint64_t now0 = GetTickCount64();
+    const uint64_t sendDeadline = now0 + static_cast<uint64_t>(sendBudgetMs);
+    const uint64_t hdrDeadline = now0 + static_cast<uint64_t>(effTimeout);
+    const uint64_t hardDeadline = now0 + maxTotalStreamMs;
+    bool cancelled = false;
+    if (!req.sendAndReceive(headers, &jsonBody, sendDeadline, hdrDeadline, 15, cancelFlag, cancelled, resp.error)) {
+        if (!cancelled) WinHttpPool::instance().invalidate(isLocal, u.host, u.port);
+        return resp;
+    }
+    resp.statusCode = static_cast<int>(req.queryStatusCode());
+    const bool streamToCaller = resp.ok() && static_cast<bool>(onChunk);
+
+    while (true) {
+        uint64_t now = GetTickCount64();
+        uint64_t stepDeadline = streamToCaller
+            ? std::min(hardDeadline, now + static_cast<uint64_t>(idleChunkBudgetMs))
+            : hdrDeadline;
+        DWORD read = 0;
+        std::string chunkErr;
+        int rc = req.readChunk(chunk, static_cast<DWORD>(chunk.size()), stepDeadline, 15,
+                               cancelFlag, read, cancelled, chunkErr);
+        if (rc == 0) break;
+        if (rc < 0) {
+            if (cancelled || chunkErr.find("timed out") != std::string::npos ||
+                chunkErr.find("failed") != std::string::npos || chunkErr.find("unexpected") != std::string::npos) {
+                resp.error = chunkErr;
+                resp.statusCode = 0;
+                if (!cancelled) WinHttpPool::instance().invalidate(isLocal, u.host, u.port);
+            }
+            break;
+        }
+        if (streamToCaller) {
+            if (!onChunk(chunk.data(), read)) break;
+        } else {
+            resp.body.append(chunk.data(), read);
+            if (resp.body.size() > 1024 * 1024) break;
+        }
+    }
+    return resp;
+}
+
 HttpResponse httpGet(const std::string& url, const std::string& bearerToken,
                      int timeoutMs, const std::atomic<bool>* cancelFlag) {
     return performRequest(L"GET", url, nullptr, bearerToken, timeoutMs, cancelFlag);

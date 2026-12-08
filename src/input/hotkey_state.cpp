@@ -1,6 +1,7 @@
 #include "input/hotkey_state.h"
 
 #include <algorithm>
+#include <cmath>
 
 namespace hoverdict {
 
@@ -47,9 +48,27 @@ bool isIgnorableAuxVk(int vk) {
     }
 }
 
+bool isSupportedDragMouseVk(int vk) {
+    return vk == VK_XBUTTON2 || vk == VK_XBUTTON1 || vk == VK_MBUTTON || vk == VK_RBUTTON;
+}
+
 uint64_t safeNow(const HotkeyOps& ops) {
     uint64_t t = ops.nowTickMs ? ops.nowTickMs(ops.ctx) : GetTickCount64();
     return t == 0 ? 1ULL : t;
+}
+
+uint32_t safeDpi(const HotkeyOps& ops, POINT pt) {
+    uint32_t d = ops.getDpiAtPoint ? ops.getDpiAtPoint(ops.ctx, pt) : 96u;
+    return d >= 72u ? d : 96u;
+}
+
+RectI normalizePointsToRect(POINT a, POINT b) {
+    return {
+        std::min(a.x, b.x),
+        std::min(a.y, b.y),
+        std::max(a.x, b.x),
+        std::max(a.y, b.y)
+    };
 }
 
 } // namespace
@@ -91,7 +110,57 @@ HookConfig HotkeyStateMachine::buildHookConfig(const AppConfig& cfg) {
         hc.targetVks[0] = VK_CONTROL; hc.targetVks[1] = VK_SHIFT; hc.targetVks[2] = VK_MENU;
         hc.targetCount = 3;
     }
+
+    hc.paragraphEnabled = cfg.paragraphTranslateEnabled;
+    for (int vk : cfg.paragraphDragVks) {
+        int c = canonicalVk(vk);
+        if (c <= 0 || c >= 256) continue;
+        if (isSupportedDragMouseVk(c)) {
+            if (hc.paraDragBtnVk == 0) hc.paraDragBtnVk = static_cast<uint8_t>(c);
+        } else if (modifierGroupIndex(c) >= 0) {
+            bool dup = false;
+            for (uint8_t i = 0; i < hc.paraDragModCount; ++i) {
+                if (hc.paraDragModVks[i] == static_cast<uint8_t>(c)) { dup = true; break; }
+            }
+            if (!dup && hc.paraDragModCount < 4) hc.paraDragModVks[hc.paraDragModCount++] = static_cast<uint8_t>(c);
+        }
+    }
+    for (int vk : cfg.paragraphShortcutVks) {
+        int c = canonicalVk(vk);
+        if (c <= 0 || c >= 256) continue;
+        bool dup = false;
+        for (uint8_t i = 0; i < hc.paraShortcutCount; ++i) {
+            if (hc.paraShortcutVks[i] == static_cast<uint8_t>(c)) { dup = true; break; }
+        }
+        if (!dup && hc.paraShortcutCount < 8) hc.paraShortcutVks[hc.paraShortcutCount++] = static_cast<uint8_t>(c);
+    }
     return hc;
+}
+
+bool HotkeyStateMachine::isIntentionalCropBox(const RectI& rect, uint32_t dpi, uint64_t durationMs) {
+    if (rect.empty()) return false;
+    const float scale = std::max(1.0f, static_cast<float>(dpi) / 96.0f);
+    const float wDip = static_cast<float>(rect.width()) / scale;
+    const float hDip = static_cast<float>(rect.height()) / scale;
+    const float areaDip = wDip * hDip;
+
+    // Must form a real 2D rectangle (rejects stationary clicks, hand jitter, and 1D horizontal/vertical swipes).
+    if (wDip < 36.0f || hDip < 18.0f) return false;
+    if (areaDip < 1200.0f) return false;
+
+    // Ultra-short (<75ms) small diagonal drift while clicking Forward during mouse motion -> still a click,
+    // unless the user intentionally whipped across a large paragraph area (>=3600 DIP^2).
+    if (durationMs > 0 && durationMs < 75ULL && areaDip < 3600.0f) return false;
+
+    return true;
+}
+
+bool HotkeyStateMachine::shouldShowRegionPreview(const RectI& rect, uint32_t dpi) {
+    if (rect.empty()) return false;
+    const float scale = std::max(1.0f, static_cast<float>(dpi) / 96.0f);
+    const float wDip = static_cast<float>(rect.width()) / scale;
+    const float hDip = static_cast<float>(rect.height()) / scale;
+    return (wDip >= 16.0f && hDip >= 10.0f);
 }
 
 void HotkeyStateMachine::reset(const HookConfig& cfg, bool resetDismissGen) {
@@ -100,6 +169,13 @@ void HotkeyStateMachine::reset(const HookConfig& cfg, bool resetDismissGen) {
     holdPending_ = false;
     prefetchActive_ = false;
     holdStartCursor_ = {};
+    regionDragActive_ = false;
+    regionDragOverlayShown_ = false;
+    regionDragCancelled_ = false;
+    regionDragBtnVk_ = 0;
+    regionDragMaxDiagSq_ = 0;
+    paraShortcutFired_ = false;
+    swallowedParaKeyVk_ = 0;
     if (resetDismissGen) lastDismissedGen_ = 0;
 }
 
@@ -109,6 +185,21 @@ void HotkeyStateMachine::resetKeys() {
     pressedCount_ = 0;
     firedThisHold_ = false;
     contaminated_ = false;
+    paraShortcutFired_ = false;
+    swallowedParaKeyVk_ = 0;
+}
+
+void HotkeyStateMachine::cancelActiveRegionDrag(const HotkeyOps& ops) {
+    if (!regionDragActive_) return;
+    const bool hadOverlay = regionDragOverlayShown_;
+    regionDragActive_ = false;
+    regionDragOverlayShown_ = false;
+    regionDragCancelled_ = false;
+    regionDragBtnVk_ = 0;
+    regionDragMaxDiagSq_ = 0;
+    if (hadOverlay && ops.postEvent) {
+        ops.postEvent(ops.ctx, WM_APP_HOOK_REGION_CANCEL, 0, 0);
+    }
 }
 
 bool HotkeyStateMachine::isTargetVk(int vk) const {
@@ -123,6 +214,33 @@ bool HotkeyStateMachine::matchesTargetExact() const {
     if (pressedCount_ != static_cast<int>(activeCfg_.targetCount)) return false;
     for (uint8_t i = 0; i < activeCfg_.targetCount; ++i) {
         if (pressedDownAt_[activeCfg_.targetVks[i]] == 0) return false;
+    }
+    return true;
+}
+
+bool HotkeyStateMachine::isParaShortcutVk(int vk) const {
+    if (vk <= 0 || vk >= 256) return false;
+    for (uint8_t i = 0; i < activeCfg_.paraShortcutCount; ++i) {
+        if (activeCfg_.paraShortcutVks[i] == static_cast<uint8_t>(vk)) return true;
+    }
+    return false;
+}
+
+bool HotkeyStateMachine::matchesParaShortcutExact() const {
+    if (!activeCfg_.enabled || !activeCfg_.paragraphEnabled || activeCfg_.paraShortcutCount == 0) return false;
+    if (pressedCount_ != static_cast<int>(activeCfg_.paraShortcutCount)) return false;
+    for (uint8_t i = 0; i < activeCfg_.paraShortcutCount; ++i) {
+        if (pressedDownAt_[activeCfg_.paraShortcutVks[i]] == 0) return false;
+    }
+    return true;
+}
+
+bool HotkeyStateMachine::paraDragModifiersDown(const HotkeyOps& ops) const {
+    for (uint8_t i = 0; i < activeCfg_.paraDragModCount; ++i) {
+        int modVk = activeCfg_.paraDragModVks[i];
+        bool down = (pressedDownAt_[modVk] != 0) ||
+                    (ops.isVkPhysicallyDown && ops.isVkPhysicallyDown(ops.ctx, modVk));
+        if (!down) return false;
     }
     return true;
 }
@@ -235,6 +353,13 @@ void HotkeyStateMachine::onHoldTimer(const HotkeyOps& ops) {
     if (pressedCount_ <= 0) { pressedCount_ = 0; firedThisHold_ = false; contaminated_ = false; }
     if (!exactMatch) { cancelPrefetch(ops); return; }
 
+    // If hover shortcut shares the same mouse button as paragraph drag (e.g. both Mouse5)
+    // and the user held still for holdMs without dragging a box, word lookup wins and suppresses
+    // any replay/crop when the mouse button is later released.
+    if (regionDragActive_ && !regionDragOverlayShown_) {
+        regionDragCancelled_ = true;
+    }
+
     prefetchActive_ = false;
     POINT cur = ops.getCursorPos(ops.ctx);
     firedThisHold_ = true;
@@ -246,12 +371,22 @@ void HotkeyStateMachine::onHoldTimer(const HotkeyOps& ops) {
 LRESULT HotkeyStateMachine::handleKey(WPARAM wParam, DWORD vkCode, const HotkeyOps& ops) {
     const int rawVk = static_cast<int>(vkCode);
     const int vk = canonicalVk(rawVk);
-    if (vk <= 0 || vk >= 256 || (!isTargetVk(vk) && isIgnorableAuxVk(vk))) return 0;
+    if (vk <= 0 || vk >= 256 || (!isTargetVk(vk) && !isParaShortcutVk(vk) && isIgnorableAuxVk(vk))) return 0;
 
     const bool isDown = (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN);
     const bool isUp   = (wParam == WM_KEYUP   || wParam == WM_SYSKEYUP);
     if (isDown) {
-        if (vk == VK_ESCAPE) tryDismissPopup(DismissReason::Escape, ops);
+        if (vk == VK_ESCAPE) {
+            if (regionDragActive_) {
+                regionDragCancelled_ = true;
+                if (regionDragOverlayShown_) {
+                    regionDragOverlayShown_ = false;
+                    ops.postEvent(ops.ctx, WM_APP_HOOK_REGION_CANCEL, 0, 0);
+                }
+                return 1;
+            }
+            tryDismissPopup(DismissReason::Escape, ops);
+        }
         const uint64_t now = safeNow(ops);
         pruneStaleKeys(now, 0, ops);
 
@@ -270,6 +405,20 @@ LRESULT HotkeyStateMachine::handleKey(WPARAM wParam, DWORD vkCode, const HotkeyO
         if (grp >= 0) modSideMask_[grp] |= sideBit;
         if (pressedDownAt_[vk] == 0) ++pressedCount_;
         pressedDownAt_[vk] = now;
+
+        // Instant keyboard snip shortcut (0ms delay, independent of holdMs)
+        if (matchesParaShortcutExact()) {
+            const bool swallowKey = (modifierGroupIndex(vk) < 0);
+            if (!paraShortcutFired_) {
+                paraShortcutFired_ = true;
+                contaminated_ = true;
+                cancelPendingHold(ops);
+                if (swallowKey) swallowedParaKeyVk_ = vk;
+                ops.postEvent(ops.ctx, WM_APP_HOOK_SNIP_START, 0, 0);
+            }
+            return swallowKey ? 1 : 0;
+        }
+
         evaluateHoldState(vk, ops);
     } else if (isUp) {
         bool stillDownOtherSide = false;
@@ -287,9 +436,18 @@ LRESULT HotkeyStateMachine::handleKey(WPARAM wParam, DWORD vkCode, const HotkeyO
             pressedDownAt_[vk] = 0;
             pressedCount_ = std::max(0, pressedCount_ - 1);
         }
-        if (pressedCount_ == 0) { firedThisHold_ = false; contaminated_ = false; }
+        bool swallowUp = false;
+        if (!stillDownOtherSide && isParaShortcutVk(vk)) {
+            paraShortcutFired_ = false;
+            if (swallowedParaKeyVk_ == vk) {
+                swallowedParaKeyVk_ = 0;
+                swallowUp = true;
+            }
+        }
+        if (pressedCount_ == 0) { firedThisHold_ = false; contaminated_ = false; paraShortcutFired_ = false; }
         else if (!stillDownOtherSide && isTargetVk(vk)) firedThisHold_ = false;
         evaluateHoldState(0, ops);
+        if (swallowUp) return 1;
     }
     return 0;
 }
@@ -318,8 +476,104 @@ void HotkeyStateMachine::handleMouseBtn(int vk, bool down, const HotkeyOps& ops)
     }
 }
 
+LRESULT HotkeyStateMachine::handleRegionDragBtn(int vk, bool down, POINT pt, const HotkeyOps& ops) {
+    const uint64_t now = safeNow(ops);
+    if (down) {
+        if (!activeCfg_.enabled || !activeCfg_.paragraphEnabled ||
+            activeCfg_.paraDragBtnVk != static_cast<uint8_t>(vk)) {
+            return 0;
+        }
+        pruneStaleKeys(now, 0, ops);
+        if (!paraDragModifiersDown(ops)) return 0;
+
+        regionDragActive_ = true;
+        regionDragOverlayShown_ = false;
+        regionDragCancelled_ = false;
+        regionDragBtnVk_ = vk;
+        regionDragStart_ = pt;
+        regionDragCur_ = pt;
+        regionDragStartTick_ = now;
+        regionDragDpi_ = safeDpi(ops, pt);
+        regionDragMaxDiagSq_ = 0;
+
+        // If hover word shortcut also happens to be this exact button, allow hold-still lookup to race cleanly.
+        if (isTargetVk(vk)) {
+            handleMouseBtn(vk, true, ops);
+        } else {
+            cancelPendingHold(ops);
+        }
+        return 1; // Swallow button-down until mouse-up decides box-crop vs. replay original click
+    }
+
+    // Button-up
+    if (!regionDragActive_ || regionDragBtnVk_ != vk) return 0;
+
+    const bool wasCancelled = regionDragCancelled_;
+    const bool hadOverlay = regionDragOverlayShown_;
+    const RectI box = normalizePointsToRect(regionDragStart_, pt);
+    const uint64_t durMs = (now >= regionDragStartTick_) ? (now - regionDragStartTick_) : 0;
+    const uint32_t dpi = regionDragDpi_;
+    const float scale = std::max(1.0f, static_cast<float>(dpi) / 96.0f);
+    const float maxDiagDip = std::sqrt(static_cast<float>(regionDragMaxDiagSq_)) / scale;
+
+    regionDragActive_ = false;
+    regionDragOverlayShown_ = false;
+    regionDragCancelled_ = false;
+    regionDragBtnVk_ = 0;
+    regionDragMaxDiagSq_ = 0;
+
+    if (isTargetVk(vk)) {
+        handleMouseBtn(vk, false, ops);
+    }
+
+    if (wasCancelled) {
+        if (hadOverlay) ops.postEvent(ops.ctx, WM_APP_HOOK_REGION_CANCEL, 0, 0);
+        return 1;
+    }
+
+    if (isIntentionalCropBox(box, dpi, durMs)) {
+        // Real paragraph crop box -> stop original Forward/Back event and commit immediately (0ms delay)!
+        ops.postEvent(ops.ctx, WM_APP_HOOK_REGION_COMMIT, packRectLeftTop(box), packRectRightBottom(box));
+        return 1;
+    }
+
+    // Does NOT look like a box -> hide any preview overlay and restore the original click behavior.
+    if (hadOverlay) {
+        ops.postEvent(ops.ctx, WM_APP_HOOK_REGION_CANCEL, 0, 0);
+    }
+    // If the user dragged far across the screen for >450ms and then pulled all the way back to a tiny point,
+    // treat it as an intentional drag abort rather than unexpectedly navigating Forward.
+    const bool looksLikeAbortedBigDrag = (durMs > 450ULL && maxDiagDip > 120.0f);
+    if (!looksLikeAbortedBigDrag && ops.replayMouseClick) {
+        ops.replayMouseClick(ops.ctx, vk);
+    }
+    return 1;
+}
+
 LRESULT HotkeyStateMachine::handleMouse(WPARAM wParam, POINT pt, DWORD mouseData, const HotkeyOps& ops) {
     if (wParam == WM_MOUSEMOVE) {
+        if (regionDragActive_) {
+            regionDragCur_ = pt;
+            if (!regionDragCancelled_) {
+                const int64_t dx = static_cast<int64_t>(pt.x) - regionDragStart_.x;
+                const int64_t dy = static_cast<int64_t>(pt.y) - regionDragStart_.y;
+                const int64_t d2 = dx * dx + dy * dy;
+                if (d2 > regionDragMaxDiagSq_) regionDragMaxDiagSq_ = d2;
+
+                const RectI box = normalizePointsToRect(regionDragStart_, pt);
+                if (regionDragOverlayShown_ || shouldShowRegionPreview(box, regionDragDpi_)) {
+                    if (!regionDragOverlayShown_) {
+                        regionDragOverlayShown_ = true;
+                        cancelPendingHold(ops);
+                        if (isTargetVk(regionDragBtnVk_)) firedThisHold_ = true;
+                    }
+                    ops.postEvent(ops.ctx, WM_APP_HOOK_REGION_UPDATE,
+                                  packRectLeftTop(box), packRectRightBottom(box));
+                }
+            }
+            return 0;
+        }
+
         if (holdPending_) {
             int dx = pt.x - holdStartCursor_.x, dy = pt.y - holdStartCursor_.y;
             if (dx * dx + dy * dy > 64 * 64) {
@@ -333,10 +587,38 @@ LRESULT HotkeyStateMachine::handleMouse(WPARAM wParam, POINT pt, DWORD mouseData
     }
 
     if (wParam == WM_XBUTTONDOWN || wParam == WM_XBUTTONUP) {
-        handleMouseBtn((HIWORD(mouseData) == XBUTTON1) ? VK_XBUTTON1 : VK_XBUTTON2, wParam == WM_XBUTTONDOWN, ops);
+        const int vk = (HIWORD(mouseData) == XBUTTON1) ? VK_XBUTTON1 : VK_XBUTTON2;
+        const bool down = (wParam == WM_XBUTTONDOWN);
+        if (LRESULT r = handleRegionDragBtn(vk, down, pt, ops)) return r;
+        handleMouseBtn(vk, down, ops);
     } else if (wParam == WM_MBUTTONDOWN || wParam == WM_MBUTTONUP) {
-        handleMouseBtn(VK_MBUTTON, wParam == WM_MBUTTONDOWN, ops);
-    } else if (wParam == WM_LBUTTONDOWN || wParam == WM_RBUTTONDOWN) {
+        const bool down = (wParam == WM_MBUTTONDOWN);
+        if (LRESULT r = handleRegionDragBtn(VK_MBUTTON, down, pt, ops)) return r;
+        handleMouseBtn(VK_MBUTTON, down, ops);
+    } else if (wParam == WM_RBUTTONDOWN || wParam == WM_RBUTTONUP) {
+        const bool down = (wParam == WM_RBUTTONDOWN);
+        if (regionDragActive_ && regionDragBtnVk_ != VK_RBUTTON && down) {
+            regionDragCancelled_ = true;
+            if (regionDragOverlayShown_) {
+                regionDragOverlayShown_ = false;
+                ops.postEvent(ops.ctx, WM_APP_HOOK_REGION_CANCEL, 0, 0);
+            }
+            return 1;
+        }
+        if (LRESULT r = handleRegionDragBtn(VK_RBUTTON, down, pt, ops)) return r;
+        if (down) {
+            cancelPendingHold(ops);
+            tryDismissPopup(DismissReason::ClickOutside, ops, &pt, false);
+        }
+    } else if (wParam == WM_LBUTTONDOWN) {
+        if (regionDragActive_) {
+            regionDragCancelled_ = true;
+            if (regionDragOverlayShown_) {
+                regionDragOverlayShown_ = false;
+                ops.postEvent(ops.ctx, WM_APP_HOOK_REGION_CANCEL, 0, 0);
+            }
+            return 1;
+        }
         cancelPendingHold(ops);
         tryDismissPopup(DismissReason::ClickOutside, ops, &pt, false);
     } else if (wParam == WM_MOUSEWHEEL) {

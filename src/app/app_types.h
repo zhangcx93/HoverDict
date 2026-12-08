@@ -38,12 +38,22 @@ struct AiPayload {
     DictEntry correctedDict;
 };
 
+struct ParagraphStartPayload {
+    uint64_t requestId = 0;
+    RectI regionRect{};
+    CapturedImage capInfo;
+    std::string providerLabel;
+};
+
 struct UiEvent {
     enum class Kind {
         OfflineReady,
         LookupMissed,
         AiResult,
         AiDone,
+        ParagraphStarted,
+        ParagraphChunk,
+        ParagraphDone,
         MainAiResult,
         AiStatus,
         DictsLoaded,
@@ -54,8 +64,10 @@ struct UiEvent {
     bool flag = false;
     size_t count = 0;
     std::string text;
+    std::string extraText;
     std::unique_ptr<OfflinePayload> offline;
     std::unique_ptr<AiPayload> ai;
+    std::unique_ptr<ParagraphStartPayload> paragraph;
 };
 
 struct AiStatusLabel {

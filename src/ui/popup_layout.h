@@ -45,6 +45,19 @@ PopupPlacement computePopupPlacement(const RectI& wordRect,
                                      float maxHeightDip,
                                      float offlineContentHeightDip);
 
+// Computes side-by-side popup placement beside a drawn paragraph box (`regionRect`):
+// prefers RIGHT of the box (aligned to its top), then LEFT if right is cramped, and falls back
+// to below/above (`computePopupPlacement`) only when the box spans almost the entire screen width.
+PopupPlacement computeSidePopupPlacement(const RectI& regionRect,
+                                         const RectI& monitorRect,
+                                         const RectI& workRect,
+                                         bool isFullscreenApp,
+                                         uint32_t dpi,
+                                         float cardWidthDip,
+                                         float minHeightDip,
+                                         float maxHeightDip,
+                                         float initialContentHeightDip);
+
 // Directly expands the card smoothly up to the position-computed reasonable maxExpandHeightDip
 // so model output is best readable, and enables smooth scrolling for any content beyond that.
 OnlineTransitionDecision decideOnlineTransition(const PopupPlacement& placement,

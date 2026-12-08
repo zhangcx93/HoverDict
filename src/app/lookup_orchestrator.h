@@ -39,12 +39,16 @@ public:
     void beginPrefetchAt(int cursorX, int cursorY);
     void cancelPrefetch();
     void onHoldTriggeredAt(int cursorX, int cursorY);
+    void startParagraphTranslate(const RectI& regionRect);
     void onPopupDismissed(bool isEscape);
 
     void handleOfflineReady(std::unique_ptr<OfflinePayload> off);
     void handleLookupMissed(uint64_t reqId, bool captureFailed);
     void handleAiResult(std::unique_ptr<AiPayload> ai);
     void handleAiDone(uint64_t reqId, bool hideIfBlank, const std::string& errorMessage = "");
+    void handleParagraphStarted(std::unique_ptr<ParagraphStartPayload> payload);
+    void handleParagraphChunk(uint64_t reqId, const std::string& deltaUtf8);
+    void handleParagraphDone(uint64_t reqId, bool ok, const std::string& providerLabel, const std::string& errorMessage);
 
     void triggerPreviewCard(std::function<void(BoundedTaskWorker::Task)> enqueueBg);
 
@@ -80,8 +84,10 @@ private:
 
     struct LookupJob {
         uint64_t reqId = 0;
+        bool isParagraphRegion = false;
         int cursorX = 0;
         int cursorY = 0;
+        RectI regionRect{};
         AppConfig cfgSnap;
         std::shared_ptr<std::atomic<bool>> cancelFlag;
         std::shared_ptr<AiGate> aiGate; // Non-null for CloudApi prefetch: waits for hold confirm before calling API
@@ -91,6 +97,7 @@ private:
     void releaseActiveAiGate();
     uint64_t startLookupAt(int cursorX, int cursorY, bool deferCloudAi);
     void executeLookupJob(const LookupJob& job);
+    void executeParagraphJob(const LookupJob& job);
     void presentOfflinePayload(const OfflinePayload& p);
     void applyAiPayload(const AiPayload& p);
 

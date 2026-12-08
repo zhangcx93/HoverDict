@@ -158,6 +158,10 @@ void TrayIcon::showContextMenu(const AppConfig& cfg) {
                                   std::to_wstring(cfg.holdMs));
     AppendMenuW(menu, MF_STRING | (cfg.enabled ? MF_CHECKED : MF_UNCHECKED), IDM_TRAY_TOGGLE_ENABLED, enLabel.c_str());
     AppendMenuW(menu, MF_STRING | (cfg.autoReadOnHover ? MF_CHECKED : MF_UNCHECKED), IDM_TRAY_TOGGLE_AUTOREAD, trW(lang, StrId::TrayAutoRead).c_str());
+    std::wstring regionLabel = cfg.paragraphShortcutVks.empty()
+        ? trW(lang, StrId::TrayTranslateRegion)
+        : trFmtW(lang, StrId::TrayTranslateRegionFmt, utf8ToWide(formatShortcut(cfg.paragraphShortcutVks)));
+    AppendMenuW(menu, MF_STRING, IDM_TRAY_TRANSLATE_REGION, regionLabel.c_str());
     AppendMenuW(menu, MF_STRING, IDM_TRAY_TEST_POPUP, trW(lang, StrId::TrayPreviewPopup).c_str());
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, IDM_TRAY_IMPORT_DICT, trW(lang, StrId::TrayImportDict).c_str());

@@ -26,7 +26,24 @@ float SettingsWindow::layoutGeneralTab(const LayoutMetrics& m, float y) {
         genLay_.card1 = card.finish();
     }
 
-    // Card 2: Startup
+    // Card 2: Paragraph Translation (Region Box)
+    {
+        ui::CardBuilder card(page, kCardPadX, kCardPadY, ui::kSpaceLG);
+        genLay_.secPara = card.addSectionHeader();
+        addTarget(ACT_TOGGLE_PARA_ENABLED, card.body().take(40.0f), false);
+
+        auto cols = ui::splitColumns(card.body().take(ui::labeledFieldHeight(kInputH)), 2, ui::kSpaceLG);
+        genLay_.fParaDrag     = ui::makeLabeledField(cols[0], kInputH);
+        genLay_.fParaShortcut = ui::makeLabeledField(cols[1], kInputH);
+        addTarget(ACT_PARA_DRAG_DROP,     genLay_.fParaDrag.control, false);
+        addTarget(ACT_PARA_SHORTCUT_DROP, genLay_.fParaShortcut.control, false);
+
+        float noteH = (card.body().width() >= 560.0f) ? 20.0f : 36.0f;
+        genLay_.paraNote = card.body().take(noteH, 4.0f);
+        genLay_.cardPara = card.finish();
+    }
+
+    // Card 3: Startup
     {
         ui::CardBuilder card(page, kCardPadX, kCardPadY, ui::kSpaceLG);
         genLay_.secStartup = card.addSectionHeader();
@@ -121,7 +138,30 @@ void SettingsWindow::renderGeneralTab(const ui::UiPainter& p, const LayoutMetric
                         isDropdownOpen(DropdownKind::Shortcut), isTargetHovered(ACT_SHORTCUT_DROP));
     p.drawLabeledInput(genLay_.fHoldMs, edHoldMs_, trW(uiLang_, StrId::SetLblHoldDelay), true, L"ms");
 
-    // Card 2: Startup
+    // Card 2: Paragraph Translation (Region Box)
+    p.drawCard(genLay_.cardPara);
+    p.drawSectionLabel(genLay_.secPara, trW(uiLang_, StrId::SetSecParagraphTranslate));
+    {
+        const auto& dragPresets = paraDragPresets();
+        std::wstring curDrag = (paraDragIdx_ >= 0 && paraDragIdx_ < static_cast<int>(dragPresets.size()))
+            ? trW(uiLang_, dragPresets[paraDragIdx_].titleId) : trW(uiLang_, StrId::SetParaDragMouse5);
+        p.drawLabeledPicker(genLay_.fParaDrag, trW(uiLang_, StrId::SetLblParaDragTrigger), curDrag, L"",
+                            isDropdownOpen(DropdownKind::ParaDrag), isTargetHovered(ACT_PARA_DRAG_DROP));
+
+        const auto& shortPresets = paraShortcutPresets();
+        std::wstring curParaShort = trW(uiLang_, StrId::SetParaTriggerOff);
+        if (paraShortcutIdx_ >= 0 && paraShortcutIdx_ < static_cast<int>(shortPresets.size()) &&
+            shortPresets[paraShortcutIdx_].label) {
+            curParaShort = shortPresets[paraShortcutIdx_].label;
+        }
+        p.drawLabeledPicker(genLay_.fParaShortcut, trW(uiLang_, StrId::SetLblParaShortcut), curParaShort, L"",
+                            isDropdownOpen(DropdownKind::ParaShortcut), isTargetHovered(ACT_PARA_SHORTCUT_DROP));
+
+        p.drawText(trW(uiLang_, StrId::SetParaTriggerNote), ui::text::captionWrap(),
+                   genLay_.paraNote, p.br.muted.Get());
+    }
+
+    // Card 3: Startup
     p.drawCard(genLay_.cardStartup);
     p.drawSectionLabel(genLay_.secStartup, trW(uiLang_, StrId::SetSecStartup));
 
@@ -171,6 +211,9 @@ void SettingsWindow::renderGeneralTab(const ui::UiPainter& p, const LayoutMetric
         if (t.kind == ACT_TOGGLE_PREFETCH) {
             p.drawToggle(t.rect, prefetchOn_, isTargetHovered(ACT_TOGGLE_PREFETCH),
                          trW(uiLang_, StrId::SetTogglePrefetchTitle), trW(uiLang_, StrId::SetTogglePrefetchSub));
+        } else if (t.kind == ACT_TOGGLE_PARA_ENABLED) {
+            p.drawToggle(t.rect, paraEnabled_, isTargetHovered(ACT_TOGGLE_PARA_ENABLED),
+                         trW(uiLang_, StrId::SetToggleParaEnabledTitle), trW(uiLang_, StrId::SetToggleParaEnabledSub));
         } else if (t.kind == ACT_TOGGLE_LAUNCH_STARTUP) {
             p.drawToggle(t.rect, launchAtStartup_, isTargetHovered(ACT_TOGGLE_LAUNCH_STARTUP),
                          trW(uiLang_, StrId::SetToggleLaunchStartupTitle), trW(uiLang_, StrId::SetToggleLaunchStartupSub));
@@ -311,8 +354,10 @@ bool SettingsWindow::handleGeneralOrDictAction(const ClickTarget& ct) {
     };
 
     switch (ct.kind) {
-        case ACT_SHORTCUT_DROP:    openDropdown(DropdownKind::Shortcut, genLay_.fShortcut.control); return true;
-        case ACT_UI_LANG_DROP:     openDropdown(DropdownKind::UiLang, genLay_.uiLangBtn); return true;
+        case ACT_SHORTCUT_DROP:      openDropdown(DropdownKind::Shortcut, genLay_.fShortcut.control); return true;
+        case ACT_PARA_DRAG_DROP:     openDropdown(DropdownKind::ParaDrag, genLay_.fParaDrag.control); return true;
+        case ACT_PARA_SHORTCUT_DROP: openDropdown(DropdownKind::ParaShortcut, genLay_.fParaShortcut.control); return true;
+        case ACT_UI_LANG_DROP:       openDropdown(DropdownKind::UiLang, genLay_.uiLangBtn); return true;
         case ACT_TARGET_LANG_DROP: openDropdown(DropdownKind::TargetLang, genLay_.targetLangBtn); return true;
         case ACT_SOURCE_LANG_CHIP:
             if (!ct.strArg.empty()) {
@@ -342,6 +387,7 @@ bool SettingsWindow::handleGeneralOrDictAction(const ClickTarget& ct) {
             }
             return true;
         case ACT_TOGGLE_PREFETCH:        return flipBool(prefetchOn_);
+        case ACT_TOGGLE_PARA_ENABLED:    return flipBool(paraEnabled_);
         case ACT_TOGGLE_LAUNCH_STARTUP:  return flipBool(launchAtStartup_);
         case ACT_TOGGLE_START_MINIMIZED: return flipBool(startMinimized_);
         case ACT_TOGGLE_AUTOREAD:        return flipBool(autoRead_);

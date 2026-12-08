@@ -56,7 +56,8 @@ DictEntry lookupOrPlaceholder(DictManager& mgr, const std::string& word) {
 void LookupOrchestrator::start() {
     worker_.start([this](LookupJob& job, const std::atomic<bool>&) {
         if (job.cancelFlag && job.cancelFlag->load(std::memory_order_acquire)) return;
-        executeLookupJob(job);
+        if (job.isParagraphRegion) executeParagraphJob(job);
+        else executeLookupJob(job);
     }, /*comMta=*/true);
 }
 
@@ -104,8 +105,29 @@ uint64_t LookupOrchestrator::startLookupAt(int cursorX, int cursorY, bool deferC
         activeCancel_ = cancelFlag;
         activeAiGate_ = aiGate;
     }
-    worker_.submit(LookupJob{ reqId, cursorX, cursorY, *deps_.cfg, std::move(cancelFlag), std::move(aiGate) });
+    worker_.submit(LookupJob{ reqId, false, cursorX, cursorY, RectI{}, *deps_.cfg, std::move(cancelFlag), std::move(aiGate) });
     return reqId;
+}
+
+void LookupOrchestrator::startParagraphTranslate(const RectI& regionRect) {
+    if (regionRect.empty()) return;
+    logInfo("Paragraph region translate triggered: (" + std::to_string(regionRect.left) + "," +
+            std::to_string(regionRect.top) + ")-(" + std::to_string(regionRect.right) + "," +
+            std::to_string(regionRect.bottom) + ")");
+    deps_.wordHighlight->hideImmediate();
+    deps_.popup->hide();
+    resetPrefetchState(true);
+
+    uint64_t reqId = ++currentReqId_;
+    auto cancelFlag = std::make_shared<std::atomic<bool>>(false);
+    {
+        std::lock_guard<std::mutex> lock(cancelMu_);
+        if (activeCancel_) activeCancel_->store(true, std::memory_order_release);
+        if (activeAiGate_) activeAiGate_->cancel();
+        activeCancel_ = cancelFlag;
+        activeAiGate_.reset();
+    }
+    worker_.submit(LookupJob{ reqId, true, 0, 0, regionRect, *deps_.cfg, std::move(cancelFlag), nullptr });
 }
 
 void LookupOrchestrator::beginPrefetchAt(int cursorX, int cursorY) {
@@ -231,6 +253,25 @@ void LookupOrchestrator::handleAiDone(uint64_t reqId, bool hideIfBlank, const st
         bufferedAiDoneHideIfBlank_ = hideIfBlank;
         bufferedAiDoneError_ = errorMessage;
     }
+}
+
+void LookupOrchestrator::handleParagraphStarted(std::unique_ptr<ParagraphStartPayload> payload) {
+    if (!payload || payload->requestId != currentReqId_.load()) return;
+    deps_.wordHighlight->hideImmediate();
+    deps_.popup->showParagraphPending(payload->requestId, payload->regionRect, payload->capInfo,
+                                      *deps_.cfg, payload->providerLabel);
+}
+
+void LookupOrchestrator::handleParagraphChunk(uint64_t reqId, const std::string& deltaUtf8) {
+    if (reqId != currentReqId_.load() || deltaUtf8.empty()) return;
+    deps_.popup->appendParagraphStreamChunk(reqId, deltaUtf8);
+}
+
+void LookupOrchestrator::handleParagraphDone(uint64_t reqId, bool ok,
+                                             const std::string& providerLabel,
+                                             const std::string& errorMessage) {
+    if (reqId != currentReqId_.load()) return;
+    deps_.popup->finishParagraphStream(reqId, ok, providerLabel, errorMessage);
 }
 
 void LookupOrchestrator::presentOfflinePayload(const OfflinePayload& p) {
@@ -469,6 +510,101 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
     ev.kind = UiEvent::Kind::AiResult;
     ev.ai = std::move(aip);
     deps_.postUiEvent(std::move(ev));
+}
+
+void LookupOrchestrator::executeParagraphJob(const LookupJob& job) {
+    const auto& cancelFlag = job.cancelFlag;
+    const auto& cfgSnap = job.cfgSnap;
+    const uint64_t reqId = job.reqId;
+
+    auto postDone = [&](bool ok, const std::string& providerLabel, const std::string& errMsg = "") {
+        if (!cancelFlag->load(std::memory_order_acquire)) {
+            UiEvent ev;
+            ev.kind = UiEvent::Kind::ParagraphDone;
+            ev.requestId = reqId;
+            ev.flag = ok;
+            ev.text = errMsg;
+            ev.extraText = providerLabel;
+            deps_.postUiEvent(std::move(ev));
+        }
+    };
+
+    CapturedImage img;
+    if (!deps_.capture->captureRegion(job.regionRect, img)) {
+        logWarn("ScreenCapture::captureRegion failed");
+        return;
+    }
+    if (cancelFlag->load(std::memory_order_acquire)) return;
+
+    const AiProvider prov = cfgSnap.ai.effectiveProvider();
+    const bool isCloud = (prov == AiProvider::CloudApi);
+    const bool isSplit = cfgSnap.ai.effectiveIsSplit();
+    const bool visionCapable = cfgSnap.ai.effectiveVisionEnabled() &&
+        (!isCloud || endpointSupportsVision(cfgSnap.ai.effectivePrimaryEndpoint()));
+
+    // Pop up the side-by-side translation card immediately after capturing the clean region!
+    {
+        auto startPayload = std::make_unique<ParagraphStartPayload>();
+        startPayload->requestId = reqId;
+        startPayload->regionRect = job.regionRect;
+        startPayload->capInfo = img;
+        startPayload->capInfo.bgra.clear();
+        startPayload->providerLabel = AiClient::describeParagraphProvider(cfgSnap, isSplit);
+        UiEvent ev;
+        ev.kind = UiEvent::Kind::ParagraphStarted;
+        ev.requestId = reqId;
+        ev.paragraph = std::move(startPayload);
+        deps_.postUiEvent(std::move(ev));
+    }
+
+    if (prov == AiProvider::Off) {
+        postDone(false, "", trUtf8(resolveUiLanguage(cfgSnap.uiLanguage), StrId::PopupParagraphNeedAi));
+        return;
+    }
+
+    // Run fast local WinRT OCR only when Vision is unavailable or Split Mode can route to a fast text/MT model.
+    std::string ocrText;
+    if (!visionCapable || isSplit) {
+        OcrPickupOptions ocrOpts;
+        ocrOpts.sourceLanguages = cfgSnap.sourceLanguages;
+        ocrText = deps_.ocr->recognizeRegionText(img, ocrOpts);
+        if (cancelFlag->load(std::memory_order_acquire)) return;
+    }
+
+    // Encode clean box crop JPEG (no cursor ring!) when using direct Vision or when Split OCR missed/garbled.
+    std::vector<uint8_t> jpeg;
+    const bool needJpeg = visionCapable && (!isSplit || ocrText.empty() || looksLikeGarbledOcrText(ocrText));
+    if (needJpeg) {
+        const int maxDim = isCloud ? 1280 : 1400;
+        const int jpegQ  = isCloud ? 84 : 88;
+        if (!ScreenCapture::encodeRegionJpeg(img, jpeg, maxDim, maxDim, jpegQ)) {
+            if (ocrText.empty()) {
+                postDone(false, "", "Failed to encode selected region");
+                return;
+            }
+        }
+    }
+    if (cancelFlag->load(std::memory_order_acquire)) return;
+
+    const float dpiScale = std::max(1.0f, static_cast<float>(img.dpi) / 96.0f);
+    const float wDip = static_cast<float>(job.regionRect.width()) / dpiScale;
+    const float hDip = static_cast<float>(job.regionRect.height()) / dpiScale;
+    const bool highDetail = (wDip > 480.0f || hDip > 220.0f);
+
+    auto res = AiClient::translateParagraphStream(
+        cfgSnap, jpeg, ocrText, &img.context,
+        [this, reqId, cancelFlag](const std::string& delta) {
+            if (delta.empty() || cancelFlag->load(std::memory_order_acquire)) return;
+            UiEvent ev;
+            ev.kind = UiEvent::Kind::ParagraphChunk;
+            ev.requestId = reqId;
+            ev.text = delta;
+            deps_.postUiEvent(std::move(ev));
+        },
+        cancelFlag.get(), highDetail);
+
+    if (cancelFlag->load(std::memory_order_acquire)) return;
+    postDone(res.ok, res.providerLabel, res.ok ? "" : res.errorMessage);
 }
 
 void LookupOrchestrator::triggerPreviewCard(std::function<void(BoundedTaskWorker::Task)> enqueueBg) {

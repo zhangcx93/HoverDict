@@ -27,6 +27,10 @@ public:
     // along with target window/desktop/app metadata without freezing or interrupting the desktop or fullscreen game.
     bool captureAroundCursor(int cursorX, int cursorY, CapturedImage& outImg);
 
+    // Captures an explicit physical screen rectangle (e.g., user-drawn paragraph box) with minimal
+    // edge padding so descenders/antialiased borders stay intact without pulling unrelated paragraphs.
+    bool captureRegion(const RectI& regionRect, CapturedImage& outImg);
+
     // Must be called on WM_DISPLAYCHANGE / HDR / resolution / DPI topology changes
     // to cleanly tear down stale DXGI duplication and D3D11 device state.
     void invalidate();
@@ -50,6 +54,14 @@ public:
                                               const RectI* focusScreenRect = nullptr,
                                               VlmCropMode cropMode = VlmCropMode::ProseParagraph,
                                               int maxHeight = 720);
+
+    // Encodes an explicit captured region image cleanly to JPEG (NO cursor ring marker)
+    // for full-paragraph VLM reading and translation.
+    static bool encodeRegionJpeg(const CapturedImage& img,
+                                 std::vector<uint8_t>& outJpeg,
+                                 int maxWidth = 1400,
+                                 int maxHeight = 1400,
+                                 int jpegQuality = 86);
 
 private:
     bool ensureDuplicatorForMonitor(HMONITOR hMon, const std::wstring& deviceName);

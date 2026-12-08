@@ -76,6 +76,18 @@ void SettingsWindow::openDropdown(DropdownKind kind, const RectF& anchorDocRect)
         for (int i = 0; i < static_cast<int>(presets.size()); ++i) {
             items.push_back({ std::to_string(i), presets[i].label, L"", i == shortcutIdx_ });
         }
+    } else if (kind == DropdownKind::ParaDrag) {
+        const auto& presets = paraDragPresets();
+        for (int i = 0; i < static_cast<int>(presets.size()); ++i) {
+            items.push_back({ std::to_string(i), trW(uiLang_, presets[i].titleId),
+                              trW(uiLang_, presets[i].subId), i == paraDragIdx_ });
+        }
+    } else if (kind == DropdownKind::ParaShortcut) {
+        const auto& presets = paraShortcutPresets();
+        for (int i = 0; i < static_cast<int>(presets.size()); ++i) {
+            std::wstring lbl = presets[i].label ? std::wstring(presets[i].label) : trW(uiLang_, StrId::SetParaTriggerOff);
+            items.push_back({ std::to_string(i), lbl, L"", i == paraShortcutIdx_ });
+        }
     } else if (kind == DropdownKind::TargetLang) {
         const auto& langs = targetLangPresets();
         for (int i = 0; i < static_cast<int>(langs.size()); ++i) {
@@ -90,7 +102,8 @@ void SettingsWindow::openDropdown(DropdownKind kind, const RectF& anchorDocRect)
         }
     }
 
-    bool tall = (kind == DropdownKind::VisionModel || kind == DropdownKind::TranslateModel);
+    bool tall = (kind == DropdownKind::VisionModel || kind == DropdownKind::TranslateModel ||
+                 kind == DropdownKind::ParaDrag);
     RectF anchorWin{ anchorDocRect.left, anchorDocRect.top - scrollY_, anchorDocRect.right, anchorDocRect.bottom - scrollY_ };
     dropdown_.open(tag, std::move(items), anchorWin,
                    sidebarW_ + 10.0f, clientW_ - 14.0f, kHeaderH, clientH_ - kFooterH - 6.0f,
@@ -128,6 +141,18 @@ void SettingsWindow::handleDropdownPick(int idx) {
         if (sIdx >= 0 && sIdx < static_cast<int>(presets.size())) {
             shortcutIdx_ = sIdx;
             prefetchOn_ = (presets[sIdx].vks.size() >= 2);
+            footerNotice_.clear();
+        }
+    } else if (kind == DropdownKind::ParaDrag) {
+        int pIdx = std::atoi(it.id.c_str());
+        if (pIdx >= 0 && pIdx < static_cast<int>(paraDragPresets().size())) {
+            paraDragIdx_ = pIdx;
+            footerNotice_.clear();
+        }
+    } else if (kind == DropdownKind::ParaShortcut) {
+        int pIdx = std::atoi(it.id.c_str());
+        if (pIdx >= 0 && pIdx < static_cast<int>(paraShortcutPresets().size())) {
+            paraShortcutIdx_ = pIdx;
             footerNotice_.clear();
         }
     } else if (kind == DropdownKind::TargetLang) {

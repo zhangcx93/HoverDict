@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -84,6 +85,7 @@ struct ChatCallResponse {
 CloudConnectorKind detectCloudConnector(const std::string& endpoint);
 const char* cloudConnectorDisplayTag(CloudConnectorKind kind);
 std::string buildGeminiNativeUrl(const std::string& endpoint, const std::string& model);
+std::string buildGeminiNativeStreamUrl(const std::string& endpoint, const std::string& model);
 std::string chooseDefaultReasoningEffort(const std::string& endpoint, const std::string& model);
 std::string extractApiErrorMessage(int statusCode, const std::string& responseBody);
 JsonValue buildGeminiNativePayload(const ChatCallRequest& req,
@@ -104,6 +106,42 @@ bool parseOpenAiChatResponse(const std::string& body,
                              std::string& outUsage,
                              std::string& outErr);
 ChatCallResponse executeChatCompletion(const ChatCallRequest& req);
+
+// Stateful <think>...</think> stripper safe across arbitrary streaming chunk boundaries.
+class ThinkTagStreamFilter {
+public:
+    void feed(const std::string& in, const std::function<void(const std::string&)>& emit);
+    void flush(const std::function<void(const std::string&)>& emit);
+
+private:
+    bool inThink_ = false;
+    bool skipLeadingWs_ = true;
+    std::string pending_;
+};
+
+// Incremental Server-Sent Events (SSE) text-delta extractor for OpenAI-compatible & Gemini Native streams.
+class SseDeltaExtractor {
+public:
+    explicit SseDeltaExtractor(CloudConnectorKind kind);
+    void feed(const char* data, size_t len, const std::function<void(const std::string&)>& onText);
+    void finish(const std::function<void(const std::string&)>& onText);
+    bool sawAnySseLine() const { return sawSseData_; }
+    const std::string& usageSummary() const { return usageSummary_; }
+
+private:
+    void processLine(const std::string& line, const std::function<void(const std::string&)>& onText);
+
+    CloudConnectorKind kind_ = CloudConnectorKind::GenericOpenAi;
+    std::string lineBuf_;
+    std::string rawFallback_;
+    bool sawSseData_ = false;
+    bool done_ = false;
+    std::string usageSummary_;
+    ThinkTagStreamFilter thinkFilter_;
+};
+
+ChatCallResponse executeChatCompletionStream(const ChatCallRequest& req,
+                                             const std::function<void(const std::string&)>& onDelta);
 
 // LLM protocol & prompt helpers (ai_protocol.cpp / ai_connectors.cpp)
 std::string stripThinkBlocks(std::string s);

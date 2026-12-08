@@ -69,6 +69,9 @@ enum ActionKind : int {
     ACT_MARKET_TOGGLE_MT,
     ACT_MARKET_DOWNLOAD,
     ACT_SHORTCUT_DROP,
+    ACT_TOGGLE_PARA_ENABLED,
+    ACT_PARA_DRAG_DROP,
+    ACT_PARA_SHORTCUT_DROP,
     ACT_UI_LANG_DROP,
     ACT_SOURCE_LANG_CHIP,
     ACT_TARGET_LANG_DROP,
@@ -107,6 +110,39 @@ inline const std::vector<ShortcutPreset>& shortcutPresets() {
         { L"Shift",              { VK_SHIFT } },
         { L"Mouse4 (XButton1)",  { VK_XBUTTON1 } },
         { L"Mouse5 (XButton2)",  { VK_XBUTTON2 } }
+    };
+    return kPresets;
+}
+
+struct ParaDragPreset {
+    StrId titleId;
+    StrId subId;
+    std::vector<int> vks;
+};
+
+inline const std::vector<ParaDragPreset>& paraDragPresets() {
+    static const std::vector<ParaDragPreset> kPresets = {
+        { StrId::SetParaDragMouse5,   StrId::SetParaDragMouse5Sub,   { VK_XBUTTON2 } },
+        { StrId::SetParaDragMouse4,   StrId::SetParaDragMouse4Sub,   { VK_XBUTTON1 } },
+        { StrId::SetParaDragMiddle,   StrId::SetParaDragMiddleSub,   { VK_MBUTTON } },
+        { StrId::SetParaDragAltRight, StrId::SetParaDragAltRightSub, { VK_MENU, VK_RBUTTON } },
+        { StrId::SetParaTriggerOff,   StrId::SetParaTriggerOffSub,   {} }
+    };
+    return kPresets;
+}
+
+inline const std::vector<ShortcutPreset>& paraShortcutPresets() {
+    static const std::vector<ShortcutPreset> kPresets = {
+        { L"Ctrl + Shift + Q", { VK_CONTROL, VK_SHIFT, 'Q' } },
+        { L"Ctrl + Shift + X", { VK_CONTROL, VK_SHIFT, 'X' } },
+        { L"Ctrl + Alt + T",   { VK_CONTROL, VK_MENU, 'T' } },
+        { L"Alt + Shift + T",  { VK_MENU, VK_SHIFT, 'T' } },
+        { L"Alt + Shift + S",  { VK_MENU, VK_SHIFT, 'S' } },
+        { L"Alt + Q",          { VK_MENU, 'Q' } },
+        { L"Alt + S",          { VK_MENU, 'S' } },
+        { L"F8",               { VK_F8 } },
+        { L"F9",               { VK_F9 } },
+        { nullptr,             {} }
     };
     return kPresets;
 }

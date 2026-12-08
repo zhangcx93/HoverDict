@@ -102,6 +102,65 @@ void testPopupDynamicExpansionAndPrefetchDefaults() {
     EXPECT_EQ(dAbove.maxScrollDip, 0.0f);
 }
 
+void testParagraphSidePlacementAndConfig() {
+    RectI mon{ 0, 0, 1920, 1080 }, work{ 0, 0, 1920, 1040 };
+
+    // 1) Paragraph in left/middle of screen -> popup placed cleanly to the RIGHT without overlap
+    RectI boxLeft{ 200, 220, 760, 460 };
+    auto pr = computeSidePopupPlacement(boxLeft, mon, work, false, 96, 396.0f, 96.0f, 440.0f, 120.0f);
+    EXPECT_TRUE(pr.cardLeftPx >= boxLeft.right + 10);
+    EXPECT_EQ(pr.cardTopPx, boxLeft.top);
+    EXPECT_TRUE(pr.placedBelow && pr.maxExpandHeightDip >= 500.0f);
+
+    // 2) Paragraph near right edge -> popup flips to the LEFT without covering the box
+    RectI boxRight{ 1260, 200, 1860, 420 };
+    auto pl = computeSidePopupPlacement(boxRight, mon, work, false, 96, 396.0f, 96.0f, 440.0f, 120.0f);
+    EXPECT_TRUE(pl.cardLeftPx + static_cast<int>(pl.cardWidthDip) <= boxRight.left - 10);
+    EXPECT_EQ(pl.cardTopPx, boxRight.top);
+
+    // 3) Paragraph near bottom-left -> placed to the RIGHT, anchored at bottom to expand upward cleanly
+    RectI boxBot{ 180, 820, 720, 1000 };
+    auto pb = computeSidePopupPlacement(boxBot, mon, work, false, 96, 396.0f, 96.0f, 440.0f, 120.0f);
+    EXPECT_TRUE(pb.cardLeftPx >= boxBot.right + 10);
+    EXPECT_TRUE(!pb.placedBelow && pb.anchorBottomPx == boxBot.bottom && pb.maxExpandHeightDip >= 500.0f);
+
+    // 4) Super-wide box spanning nearly full width -> falls back below/above so box stays uncovered
+    RectI boxWide{ 80, 180, 1840, 360 };
+    auto pw = computeSidePopupPlacement(boxWide, mon, work, false, 96, 396.0f, 96.0f, 440.0f, 120.0f);
+    EXPECT_TRUE(pw.placedBelow && pw.cardTopPx >= boxWide.bottom);
+
+    // 5) Config round-trip for paragraph translation settings (defaults + custom + explicitly disabled empty arrays)
+    std::wstring cfgPath = tempTestDirW() + L"hoverdict_para_cfg_test.json";
+    AppConfig c1;
+    EXPECT_TRUE(c1.paragraphTranslateEnabled);
+    EXPECT_EQ(c1.paragraphDragVks.size(), static_cast<size_t>(1));
+    EXPECT_EQ(c1.paragraphDragVks[0], VK_XBUTTON2);
+    EXPECT_EQ(formatShortcut(c1.paragraphShortcutVks), std::string("Ctrl+Shift+Q"));
+
+    c1.paragraphDragVks = { VK_MENU, VK_RBUTTON };
+    c1.paragraphShortcutVks = { VK_F8 };
+    EXPECT_TRUE(saveConfig(cfgPath, c1));
+    AppConfig c2;
+    EXPECT_TRUE(loadConfig(cfgPath, c2));
+    EXPECT_TRUE(c2.paragraphTranslateEnabled);
+    EXPECT_EQ(c2.paragraphDragVks.size(), static_cast<size_t>(2));
+    EXPECT_EQ(c2.paragraphDragVks[0], VK_MENU);
+    EXPECT_EQ(c2.paragraphDragVks[1], VK_RBUTTON);
+    EXPECT_EQ(c2.paragraphShortcutVks.size(), static_cast<size_t>(1));
+    EXPECT_EQ(c2.paragraphShortcutVks[0], VK_F8);
+
+    c2.paragraphTranslateEnabled = false;
+    c2.paragraphDragVks.clear();
+    c2.paragraphShortcutVks.clear();
+    EXPECT_TRUE(saveConfig(cfgPath, c2));
+    AppConfig c3;
+    EXPECT_TRUE(loadConfig(cfgPath, c3));
+    EXPECT_TRUE(!c3.paragraphTranslateEnabled);
+    EXPECT_TRUE(c3.paragraphDragVks.empty());
+    EXPECT_TRUE(c3.paragraphShortcutVks.empty());
+    DeleteFileW(cfgPath.c_str());
+}
+
 void testTypographyInvariants() {
     using namespace ui;
     for (size_t i = 0; i < kTextRoleCount; ++i) {

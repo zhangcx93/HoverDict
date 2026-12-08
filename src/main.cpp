@@ -23,6 +23,7 @@
 #include "ui/main_window.h"
 #include "ui/onboarding_window.h"
 #include "ui/popup_window.h"
+#include "ui/region_selection_overlay.h"
 #include "ui/settings_window.h"
 #include "ui/tray_icon.h"
 #include "ui/word_highlight_overlay.h"
@@ -90,6 +91,10 @@ public:
         if (!wordHighlight_.create(hInst_, &capture_)) {
             logWarn("Failed to create WordHighlightOverlay; continuing without word highlight");
         }
+        if (!regionOverlay_.create(hInst_)) {
+            logWarn("Failed to create RegionSelectionOverlay; continuing without region overlay");
+        }
+        regionOverlay_.setSnipCommitCallback([this](const RectI& r) { triggerParagraphRegion(r); });
         popup_.setSpeakCallback([this](const std::string& t) { return tts_.speakAsync(t); });
         popup_.setStopSpeakCallback([this]() { tts_.cancelPlayback(); });
         popup_.setLookupCallback([this](const std::string& w) { return dictMgr_.lookup(w); });
@@ -215,6 +220,9 @@ private:
                 case UiEvent::Kind::LookupMissed: lookup_.handleLookupMissed(ev.requestId, ev.flag); break;
                 case UiEvent::Kind::AiResult:     lookup_.handleAiResult(std::move(ev.ai)); break;
                 case UiEvent::Kind::AiDone:       lookup_.handleAiDone(ev.requestId, ev.flag, ev.text); break;
+                case UiEvent::Kind::ParagraphStarted: lookup_.handleParagraphStarted(std::move(ev.paragraph)); break;
+                case UiEvent::Kind::ParagraphChunk:   lookup_.handleParagraphChunk(ev.requestId, ev.text); break;
+                case UiEvent::Kind::ParagraphDone:    lookup_.handleParagraphDone(ev.requestId, ev.flag, ev.extraText, ev.text); break;
                 case UiEvent::Kind::MainAiResult:
                     if (ev.ai) mainWnd_.applyAiResult(ev.ai->requestId, ev.ai->result);
                     break;
@@ -391,6 +399,7 @@ private:
         settings_.close();
         settings_.waitForBackgroundTasks();
         mainWnd_.destroy();
+        regionOverlay_.destroy();
         wordHighlight_.destroy();
         popup_.destroy();
         tray_.destroy();
@@ -454,7 +463,20 @@ private:
         capture_.invalidate();
         popup_.handleDisplayOrDpiChange();
         wordHighlight_.handleDisplayOrDpiChange();
+        regionOverlay_.handleDisplayOrDpiChange();
         hotkeys_.resetAndReinstall();
+    }
+
+    void triggerParagraphRegion(const RectI& regionRect) {
+        regionOverlay_.hideImmediate();
+        lookup_.startParagraphTranslate(regionRect);
+    }
+
+    void startRegionSnipMode() {
+        lookup_.cancelActive();
+        popup_.hide();
+        wordHighlight_.hideImmediate();
+        regionOverlay_.startSnipMode(resolveUiLanguage(cfg_.uiLanguage), ui::resolveDarkTheme(cfg_.theme));
     }
 
     static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -482,6 +504,7 @@ private:
                 capture_.invalidate();
                 popup_.handleDisplayOrDpiChange();
                 wordHighlight_.handleDisplayOrDpiChange();
+                regionOverlay_.handleDisplayOrDpiChange();
                 mainWnd_.handleDisplayOrThemeChange();
                 return 0;
 
@@ -503,6 +526,7 @@ private:
                     lookup_.cancelActive();
                     popup_.hide();
                     wordHighlight_.hideImmediate();
+                    regionOverlay_.hideImmediate();
                     hotkeys_.resetKeyState();
                 }
                 return 0;
@@ -526,6 +550,20 @@ private:
             case WM_APP_HOOK_WHEEL:
                 popup_.handleWheelDelta(static_cast<int>(static_cast<intptr_t>(wParam)));
                 return 0;
+            case WM_APP_HOOK_REGION_UPDATE: {
+                if (regionOverlay_.isSnipActive()) regionOverlay_.hideImmediate();
+                regionOverlay_.updateDragRect(unpackHookRect(wParam, lParam), ui::resolveDarkTheme(cfg_.theme));
+                return 0;
+            }
+            case WM_APP_HOOK_REGION_CANCEL:
+                regionOverlay_.hideImmediate();
+                return 0;
+            case WM_APP_HOOK_REGION_COMMIT:
+                triggerParagraphRegion(unpackHookRect(wParam, lParam));
+                return 0;
+            case WM_APP_HOOK_SNIP_START:
+                startRegionSnipMode();
+                return 0;
 
             case WM_APP_TRAY:
                 if (lParam == WM_RBUTTONUP || lParam == WM_CONTEXTMENU) tray_.showContextMenu(cfg_);
@@ -537,6 +575,7 @@ private:
                     case IDM_TRAY_OPEN_MAIN:       mainWnd_.showAndFocus(); break;
                     case IDM_TRAY_TOGGLE_ENABLED:  cfg_.enabled = !cfg_.enabled; applyNewConfig(cfg_); break;
                     case IDM_TRAY_TOGGLE_AUTOREAD: cfg_.autoReadOnHover = !cfg_.autoReadOnHover; applyNewConfig(cfg_); break;
+                    case IDM_TRAY_TRANSLATE_REGION: startRegionSnipMode(); break;
                     case IDM_TRAY_TEST_POPUP:      triggerPreviewCard(); break;
                     case IDM_TRAY_IMPORT_DICT: {
                         HWND owner = mainWnd_.isVisible() ? mainWnd_.hwnd() : ctrlHwnd_.load(std::memory_order_acquire);
@@ -579,6 +618,7 @@ private:
     TtsEngine tts_;
     PopupWindow popup_;
     WordHighlightOverlay wordHighlight_;
+    RegionSelectionOverlay regionOverlay_;
     MainWindow mainWnd_;
     HotkeyMonitor hotkeys_;
     TrayIcon tray_;

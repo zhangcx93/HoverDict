@@ -3,6 +3,7 @@
 #include "common/types.h"
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -75,6 +76,28 @@ public:
                                const std::string& apiKey,
                                std::string& outMessage,
                                const std::atomic<bool>* cancelFlag = nullptr);
+
+    struct ParagraphTranslateResult {
+        bool ok = false;
+        std::string translation;
+        std::string providerLabel;
+        std::string errorMessage;
+        double elapsedMs = 0.0;
+    };
+    using TextStreamCallback = std::function<void(const std::string& deltaUtf8)>;
+
+    // Computes a concise provider label for paragraph translation UI before streaming begins.
+    static std::string describeParagraphProvider(const AppConfig& cfg, bool useSplitTranslator);
+
+    // Streams full-paragraph translation directly from a cropped screenshot region (VLM) or
+    // OCR text fallback (text-only / split MT), outputting ONLY the translation without original text.
+    static ParagraphTranslateResult translateParagraphStream(const AppConfig& cfg,
+                                                             const std::vector<uint8_t>& regionJpeg,
+                                                             const std::string& ocrTextFallback,
+                                                             const ScreenContext* screenCtx,
+                                                             TextStreamCallback onDelta,
+                                                             const std::atomic<bool>* cancelFlag = nullptr,
+                                                             bool highDetailImage = false);
 };
 
 } // namespace hoverdict

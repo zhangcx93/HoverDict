@@ -43,6 +43,14 @@ public:
     void applyAiResult(uint64_t requestId, const AiExplainResult& ai, const DictEntry* correctedDict = nullptr);
     void finishAiPending(uint64_t requestId, bool hideIfBlank = false, const std::string& errorMessage = "");
 
+    // Side-by-side streaming whole-paragraph translation mode (no original text echoed).
+    void showParagraphPending(uint64_t requestId, const RectI& regionRect, const CapturedImage& capInfo,
+                              const AppConfig& cfg, const std::string& providerLabel);
+    void appendParagraphStreamChunk(uint64_t requestId, const std::string& deltaUtf8);
+    void finishParagraphStream(uint64_t requestId, bool ok,
+                               const std::string& finalProviderLabel = "",
+                               const std::string& errorMessage = "");
+
     void setSpeaking(uint64_t gen, bool speaking);
     void speakWord();
     void toggleSentenceSpeak();
@@ -77,6 +85,10 @@ public:
     bool isWordSpeaking() const { return speaker_.isWordPulsing(); }
     bool isSentenceSpeaking() const { return speaker_.isSentencePulsing(); }
     bool isSentenceSpeakActive() const { return speaker_.isSentenceActive(); }
+    bool isParagraphMode() const { return paragraphMode_; }
+    bool isStreamingParagraph() const { return paragraphMode_ && (aiPending_ || paraDisplayedUtf8_.size() < paraReceivedUtf8_.size()); }
+    const std::string& displayedParagraphText() const { return paraDisplayedUtf8_; }
+    const std::string& receivedParagraphText() const { return paraReceivedUtf8_; }
     bool saveCardSnapshotPng(const std::wstring& path, uint32_t backdropRgb = 0x262B36) const;
 
 private:
@@ -100,7 +112,13 @@ private:
     void rebuildEmptyHintLayout();
     void buildOnlineLayouts();
     void buildAiErrorLayout();
+    void buildParagraphLayouts();
+    void renderParagraphContent(ID2D1RenderTarget* rt, IDWriteFactory* dw, const ui::UiPalette& pal,
+                                float cardW, ID2D1Brush* textPrimaryBr, ID2D1Brush* textMutedBr,
+                                ID2D1Brush* accentTextBr);
     void renderFrame(bool isRetry = false);
+    bool advanceParagraphReveal(float dt);
+    void updateParagraphHeightTarget();
 
     HWND hwnd_ = nullptr;
     bool visible_ = false;
@@ -171,6 +189,22 @@ private:
     ui::BilingualSentenceBlock sentenceBlock_;
     std::string aiErrorText_;
     float aiHeaderY_ = 0.0f, aiHeaderMidY_ = 0.0f, contextMeaningY_ = 0.0f, sentenceBoxY_ = 0.0f, aiErrorY_ = 0.0f;
+
+    // Paragraph streaming mode state
+    bool paragraphMode_ = false;
+    bool paraStreamDone_ = false;
+    bool paraError_ = false;
+    bool streamingHeightLerp_ = false;
+    bool hoverParaCopy_ = false;
+    bool paraBodyIsCjk_ = false;
+    std::string paraReceivedUtf8_;
+    std::string paraDisplayedUtf8_;
+    std::string paraProviderLabel_;
+    std::string paraStatusText_;
+    double paraRevealBudget_ = 0.0;
+    RectF paraCopyBtn_{};
+    float paraHeaderMidY_ = 0.0f, paraBoxTopY_ = 0.0f, paraBoxH_ = 0.0f, paraBodyY_ = 0.0f, paraStatusY_ = 0.0f;
+    Microsoft::WRL::ComPtr<IDWriteTextLayout> layParaTitle_, layParaProvider_, layParaCopy_, layParaBody_, layParaStatus_;
 };
 
 } // namespace hoverdict

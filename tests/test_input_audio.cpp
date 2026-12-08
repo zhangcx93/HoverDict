@@ -196,6 +196,182 @@ void testHotkeyMonitorReliability() {
     }
 }
 
+void testParagraphDragAndSnipHotkeys() {
+    struct MockEnv {
+        uint64_t nowMs = 1000;
+        uint32_t dpi = 96;
+        std::array<bool, 256> physDown{};
+        POINT cursor{ 300, 300 };
+        bool timerActive = false;
+        struct Ev { UINT msg; WPARAM wp; LPARAM lp; };
+        std::vector<Ev> events;
+        std::vector<int> replayedButtons;
+
+        int countMsg(UINT msg) const {
+            int n = 0;
+            for (const auto& e : events) if (e.msg == msg) ++n;
+            return n;
+        }
+        void clear() { events.clear(); replayedButtons.clear(); }
+    };
+
+    auto makeHooks = [](MockEnv& env) {
+        HotkeyMonitor::TestHooks h{};
+        h.ctx = &env;
+        h.nowTickMs = [](void* c) -> uint64_t { return static_cast<MockEnv*>(c)->nowMs; };
+        h.isVkPhysicallyDown = [](void* c, int vk) -> bool {
+            return (vk >= 0 && vk < 256) ? static_cast<MockEnv*>(c)->physDown[vk] : false;
+        };
+        h.getCursorPos = [](void* c) -> POINT { return static_cast<MockEnv*>(c)->cursor; };
+        h.postEvent = [](void* c, UINT msg, WPARAM wp, LPARAM lp) {
+            static_cast<MockEnv*>(c)->events.push_back({ msg, wp, lp });
+        };
+        h.setHoldTimer = [](void* c, UINT) { static_cast<MockEnv*>(c)->timerActive = true; };
+        h.killHoldTimer = [](void* c) { static_cast<MockEnv*>(c)->timerActive = false; };
+        h.getDpiAtPoint = [](void* c, POINT) -> uint32_t { return static_cast<MockEnv*>(c)->dpi; };
+        h.replayMouseClick = [](void* c, int vk) { static_cast<MockEnv*>(c)->replayedButtons.push_back(vk); };
+        return h;
+    };
+
+    // 1) Box intention heuristic unit checks (96 DPI and 144 DPI)
+    EXPECT_TRUE(!HotkeyStateMachine::isIntentionalCropBox({ 100, 100, 100, 100 }, 96, 60));
+    EXPECT_TRUE(!HotkeyStateMachine::isIntentionalCropBox({ 100, 100, 114, 108 }, 96, 80));  // shaky click
+    EXPECT_TRUE(!HotkeyStateMachine::isIntentionalCropBox({ 100, 100, 260, 112 }, 96, 150)); // 1D horizontal swipe
+    EXPECT_TRUE(!HotkeyStateMachine::isIntentionalCropBox({ 100, 100, 114, 240 }, 96, 150)); // 1D vertical sliver
+    EXPECT_TRUE(!HotkeyStateMachine::isIntentionalCropBox({ 100, 100, 150, 125 }, 96, 55));  // ultra-fast tiny drift
+    EXPECT_TRUE(HotkeyStateMachine::isIntentionalCropBox({ 100, 100, 240, 124 }, 96, 200));  // single-line box
+    EXPECT_TRUE(HotkeyStateMachine::isIntentionalCropBox({ 100, 100, 520, 280 }, 96, 350));  // full paragraph box
+    EXPECT_TRUE(HotkeyStateMachine::isIntentionalCropBox({ 100, 100, 420, 210 }, 96, 55));   // fast huge box
+    // At 150% DPI (144), 45x24 physical px is only 30x16 DIP -> not a box; 120x36 px = 80x24 DIP -> valid box
+    EXPECT_TRUE(!HotkeyStateMachine::isIntentionalCropBox({ 0, 0, 45, 24 }, 144, 200));
+    EXPECT_TRUE(HotkeyStateMachine::isIntentionalCropBox({ 0, 0, 120, 36 }, 144, 200));
+
+    // 2) Short Mouse5 click (no box) -> swallows raw hook events, does NOT show popup, REPLAYS Forward (VK_XBUTTON2)
+    {
+        MockEnv env; auto hooks = makeHooks(env); AppConfig cfg; HotkeyMonitor hm;
+        hm.attachTestHooks(&hooks, cfg);
+
+        LRESULT rDown = hm.feedMouseForTest(WM_XBUTTONDOWN, { 400, 300 }, MAKEWPARAM(0, XBUTTON2));
+        EXPECT_EQ(rDown, static_cast<LRESULT>(1));
+        env.nowMs += 30;
+        hm.feedMouseForTest(WM_MOUSEMOVE, { 407, 303 }); // 7x3 tiny hand tremor
+        env.nowMs += 30;
+        LRESULT rUp = hm.feedMouseForTest(WM_XBUTTONUP, { 407, 303 }, MAKEWPARAM(0, XBUTTON2));
+        EXPECT_EQ(rUp, static_cast<LRESULT>(1));
+
+        EXPECT_EQ(env.countMsg(WM_APP_HOOK_REGION_UPDATE), 0);
+        EXPECT_EQ(env.countMsg(WM_APP_HOOK_REGION_COMMIT), 0);
+        EXPECT_EQ(env.replayedButtons.size(), static_cast<size_t>(1));
+        EXPECT_EQ(env.replayedButtons[0], VK_XBUTTON2);
+        EXPECT_TRUE(!env.timerActive);
+    }
+
+    // 3) Horizontal mouse swipe during Mouse5 click -> still NOT a box -> REPLAYS Forward!
+    {
+        MockEnv env; auto hooks = makeHooks(env); AppConfig cfg; HotkeyMonitor hm;
+        hm.attachTestHooks(&hooks, cfg);
+        hm.feedMouseForTest(WM_XBUTTONDOWN, { 400, 300 }, MAKEWPARAM(0, XBUTTON2));
+        env.nowMs += 40;
+        hm.feedMouseForTest(WM_MOUSEMOVE, { 540, 306 });
+        env.nowMs += 40;
+        hm.feedMouseForTest(WM_XBUTTONUP, { 540, 306 }, MAKEWPARAM(0, XBUTTON2));
+
+        EXPECT_EQ(env.countMsg(WM_APP_HOOK_REGION_COMMIT), 0);
+        EXPECT_EQ(env.replayedButtons.size(), static_cast<size_t>(1));
+        EXPECT_EQ(env.replayedButtons[0], VK_XBUTTON2);
+    }
+
+    // 4) Intentional Mouse5 box drag (even quick 90ms < 200ms holdMs!) -> commits IMMEDIATELY with 0ms delay, NO Forward replay!
+    {
+        MockEnv env; auto hooks = makeHooks(env); AppConfig cfg; cfg.holdMs = 500; HotkeyMonitor hm;
+        hm.attachTestHooks(&hooks, cfg);
+
+        // Include negative multi-monitor coordinates to verify lossless rect packing!
+        LRESULT rDown = hm.feedMouseForTest(WM_XBUTTONDOWN, { -800, 200 }, MAKEWPARAM(0, XBUTTON2));
+        EXPECT_EQ(rDown, static_cast<LRESULT>(1));
+        env.nowMs += 45;
+        hm.feedMouseForTest(WM_MOUSEMOVE, { -420, 360 });
+        EXPECT_EQ(env.countMsg(WM_APP_HOOK_REGION_UPDATE), 1);
+        env.nowMs += 45;
+        LRESULT rUp = hm.feedMouseForTest(WM_XBUTTONUP, { -420, 360 }, MAKEWPARAM(0, XBUTTON2));
+        EXPECT_EQ(rUp, static_cast<LRESULT>(1));
+
+        EXPECT_TRUE(!env.timerActive); // Completely unaffected by holdMs!
+        EXPECT_EQ(env.replayedButtons.size(), static_cast<size_t>(0)); // Original Forward stopped!
+        EXPECT_EQ(env.countMsg(WM_APP_HOOK_REGION_COMMIT), 1);
+        RectI committed = unpackHookRect(env.events.back().wp, env.events.back().lp);
+        EXPECT_EQ(committed.left, -800);
+        EXPECT_EQ(committed.top, 200);
+        EXPECT_EQ(committed.right, -420);
+        EXPECT_EQ(committed.bottom, 360);
+    }
+
+    // 5) Escape while dragging Mouse5 cancels cleanly (no commit, no Forward replay)
+    {
+        MockEnv env; auto hooks = makeHooks(env); AppConfig cfg; HotkeyMonitor hm;
+        hm.attachTestHooks(&hooks, cfg);
+        hm.feedMouseForTest(WM_XBUTTONDOWN, { 100, 100 }, MAKEWPARAM(0, XBUTTON2));
+        env.nowMs += 50;
+        hm.feedMouseForTest(WM_MOUSEMOVE, { 400, 260 });
+        LRESULT rEsc = hm.feedKeyForTest(WM_KEYDOWN, VK_ESCAPE);
+        EXPECT_EQ(rEsc, static_cast<LRESULT>(1));
+        EXPECT_EQ(env.countMsg(WM_APP_HOOK_REGION_CANCEL), 1);
+        hm.feedMouseForTest(WM_XBUTTONUP, { 400, 260 }, MAKEWPARAM(0, XBUTTON2));
+        EXPECT_EQ(env.countMsg(WM_APP_HOOK_REGION_COMMIT), 0);
+        EXPECT_EQ(env.replayedButtons.size(), static_cast<size_t>(0));
+    }
+
+    // 6) Alt + Right-Click Drag preset: normal right-click passes through untouched; Alt+Right-Drag commits box
+    {
+        MockEnv env; auto hooks = makeHooks(env); AppConfig cfg;
+        cfg.paragraphDragVks = { VK_MENU, VK_RBUTTON };
+        HotkeyMonitor hm;
+        hm.attachTestHooks(&hooks, cfg);
+
+        // Plain right-click without Alt must pass straight through (return 0)
+        EXPECT_EQ(hm.feedMouseForTest(WM_RBUTTONDOWN, { 200, 200 }), static_cast<LRESULT>(0));
+        EXPECT_EQ(hm.feedMouseForTest(WM_RBUTTONUP,   { 200, 200 }), static_cast<LRESULT>(0));
+
+        // Hold Alt + Right-Drag box -> commits cleanly
+        env.physDown[VK_MENU] = true; hm.feedKeyForTest(WM_SYSKEYDOWN, VK_LMENU);
+        EXPECT_EQ(hm.feedMouseForTest(WM_RBUTTONDOWN, { 200, 200 }), static_cast<LRESULT>(1));
+        env.nowMs += 80;
+        hm.feedMouseForTest(WM_MOUSEMOVE, { 520, 340 });
+        env.nowMs += 80;
+        EXPECT_EQ(hm.feedMouseForTest(WM_RBUTTONUP, { 520, 340 }), static_cast<LRESULT>(1));
+        EXPECT_EQ(env.countMsg(WM_APP_HOOK_REGION_COMMIT), 1);
+        EXPECT_EQ(env.replayedButtons.size(), static_cast<size_t>(0));
+    }
+
+    // 7) Keyboard snip shortcut (Ctrl+Shift+Q) fires immediately (0ms delay), swallows 'Q', ignores auto-repeat
+    {
+        MockEnv env; auto hooks = makeHooks(env); AppConfig cfg;
+        cfg.shortcutVks = { VK_CONTROL, VK_SHIFT }; // Even when Ctrl+Shift is hover shortcut!
+        cfg.paragraphShortcutVks = { VK_CONTROL, VK_SHIFT, 'Q' };
+        HotkeyMonitor hm;
+        hm.attachTestHooks(&hooks, cfg);
+
+        env.physDown[VK_CONTROL] = true; hm.feedKeyForTest(WM_KEYDOWN, VK_LCONTROL); env.nowMs += 15;
+        env.physDown[VK_SHIFT] = true;   hm.feedKeyForTest(WM_KEYDOWN, VK_LSHIFT);   env.nowMs += 15;
+        EXPECT_TRUE(env.timerActive); // Hover hold timer started for Ctrl+Shift
+
+        env.physDown['Q'] = true;
+        LRESULT rQDown = hm.feedKeyForTest(WM_KEYDOWN, 'Q');
+        EXPECT_EQ(rQDown, static_cast<LRESULT>(1));       // Swallowed so app doesn't type 'Q'
+        EXPECT_TRUE(!env.timerActive);                    // Hover hold timer cancelled immediately!
+        EXPECT_EQ(env.countMsg(WM_APP_HOOK_SNIP_START), 1);
+
+        // Auto-repeat 'Q' must not re-fire
+        env.nowMs += 30;
+        EXPECT_EQ(hm.feedKeyForTest(WM_KEYDOWN, 'Q'), static_cast<LRESULT>(1));
+        EXPECT_EQ(env.countMsg(WM_APP_HOOK_SNIP_START), 1);
+
+        // Matching 'Q' keyup swallowed cleanly
+        env.physDown['Q'] = false;
+        EXPECT_EQ(hm.feedKeyForTest(WM_KEYUP, 'Q'), static_cast<LRESULT>(1));
+    }
+}
+
 void testSpeakerControllerBehavior() {
     uint64_t nextGen = 0;
     std::vector<std::string> spoken;

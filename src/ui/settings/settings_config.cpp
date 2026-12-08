@@ -33,6 +33,22 @@ int findShortcutIdx(const std::vector<int>& vks) {
     return 0;
 }
 
+int findParaDragIdx(const std::vector<int>& vks) {
+    const auto& presets = paraDragPresets();
+    for (size_t i = 0; i < presets.size(); ++i) {
+        if (presets[i].vks == vks) return static_cast<int>(i);
+    }
+    return vks.empty() ? static_cast<int>(presets.size()) - 1 : 0;
+}
+
+int findParaShortcutIdx(const std::vector<int>& vks) {
+    const auto& presets = paraShortcutPresets();
+    for (size_t i = 0; i < presets.size(); ++i) {
+        if (presets[i].vks == vks) return static_cast<int>(i);
+    }
+    return vks.empty() ? static_cast<int>(presets.size()) - 1 : 0;
+}
+
 int findUiLangIdx(const std::string& code) {
     const auto& uiLangs = uiLanguagePresets();
     std::string low = toLowerAscii(code);
@@ -146,6 +162,9 @@ void SettingsWindow::populateFromConfig(const AppConfig& cfg) {
     refreshInstalledModels();
 
     shortcutIdx_ = findShortcutIdx(cfg.shortcutVks);
+    paraEnabled_ = cfg.paragraphTranslateEnabled;
+    paraDragIdx_ = findParaDragIdx(cfg.paragraphDragVks);
+    paraShortcutIdx_ = findParaShortcutIdx(cfg.paragraphShortcutVks);
     ui::setEditTextUtf8(edHoldMs_, std::to_string(cfg.holdMs));
     prefetchOn_ = cfg.shouldPrefetchOnPress();
     launchAtStartup_ = cfg.launchAtStartup;
@@ -238,6 +257,16 @@ AppConfig SettingsWindow::buildDraftConfig() const {
 
     const auto& presets = shortcutPresets();
     if (shortcutIdx_ >= 0 && shortcutIdx_ < static_cast<int>(presets.size())) cfg.shortcutVks = presets[shortcutIdx_].vks;
+
+    cfg.paragraphTranslateEnabled = paraEnabled_;
+    const auto& dragPresets = paraDragPresets();
+    if (paraDragIdx_ >= 0 && paraDragIdx_ < static_cast<int>(dragPresets.size())) {
+        cfg.paragraphDragVks = dragPresets[paraDragIdx_].vks;
+    }
+    const auto& paraShortPresets = paraShortcutPresets();
+    if (paraShortcutIdx_ >= 0 && paraShortcutIdx_ < static_cast<int>(paraShortPresets.size())) {
+        cfg.paragraphShortcutVks = paraShortPresets[paraShortcutIdx_].vks;
+    }
 
     int rawHold = edHoldMs_ ? std::atoi(ui::getEditTextUtf8(edHoldMs_).c_str()) : savedCfg_.holdMs;
     cfg.holdMs = clampHoldMs(rawHold);
@@ -378,6 +407,9 @@ bool SettingsWindow::hasPendingChanges() const {
     int savedThemeIdx = (savedCfg_.theme == "dark") ? 1 : (savedCfg_.theme == "light" ? 2 : 0);
     int savedAccentIdx = (toLowerAscii(savedCfg_.ttsAccent) == "uk") ? 1 : 0;
     return shortcutIdx_ != findShortcutIdx(savedCfg_.shortcutVks) ||
+           paraEnabled_ != savedCfg_.paragraphTranslateEnabled ||
+           paraDragIdx_ != findParaDragIdx(savedCfg_.paragraphDragVks) ||
+           paraShortcutIdx_ != findParaShortcutIdx(savedCfg_.paragraphShortcutVks) ||
            d.holdMs != clampHoldMs(savedCfg_.holdMs) ||
            prefetchOn_ != savedCfg_.shouldPrefetchOnPress() ||
            launchAtStartup_ != savedCfg_.launchAtStartup ||

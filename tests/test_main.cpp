@@ -12,7 +12,10 @@ int main() {
     testStarDictAndMdxRoundTrip();
     testRealHdictIfPresent();
     testHotkeyMonitorReliability();
+    testParagraphDragAndSnipHotkeys();
     testSpeakerControllerBehavior();
+    testParagraphSidePlacementAndConfig();
+    testStreamingSseAndThinkFilter();
     testAsyncHttpInstantCancel();
     testModelCatalogAndManager();
     testExclusiveProvidersAndHardwareAccel();

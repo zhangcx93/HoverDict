@@ -34,6 +34,8 @@ public:
         void (*postEvent)(void* ctx, UINT msg, WPARAM wParam, LPARAM lParam) = nullptr;
         void (*setHoldTimer)(void* ctx, UINT delayMs) = nullptr;
         void (*killHoldTimer)(void* ctx) = nullptr;
+        uint32_t (*getDpiAtPoint)(void* ctx, POINT pt) = nullptr;
+        void (*replayMouseClick)(void* ctx, int mouseVk) = nullptr;
         void* ctx = nullptr;
     };
 
@@ -49,6 +51,7 @@ private:
     static constexpr UINT WM_HOOK_SHUTDOWN            = WM_APP + 2;
     static constexpr UINT WM_HOOK_RESET_KEYS          = WM_APP + 3;
     static constexpr UINT WM_HOOK_RESET_AND_REINSTALL = WM_APP + 4;
+    static constexpr UINT WM_HOOK_REPLAY_MOUSE        = WM_APP + 5;
 
     static LRESULT CALLBACK hookWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     static LRESULT CALLBACK kbProc(int code, WPARAM wParam, LPARAM lParam);

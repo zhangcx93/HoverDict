@@ -21,6 +21,31 @@ constexpr ui::DictFontSizes kPopupFontSizes{
     13.5f, 20.5f, 13.5f, 21.5f
 };
 
+size_t countUtf8CodepointsRange(const std::string& s, size_t start) {
+    size_t n = 0;
+    for (size_t i = start; i < s.size(); ++i) {
+        if ((static_cast<unsigned char>(s[i]) & 0xC0u) != 0x80u) ++n;
+    }
+    return n;
+}
+
+size_t advanceUtf8ByCodepoints(const std::string& s, size_t start, size_t maxCps) {
+    size_t i = start;
+    size_t cps = 0;
+    while (i < s.size() && cps < maxCps) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        size_t len = 1;
+        if ((c & 0x80u) == 0x00u) len = 1;
+        else if ((c & 0xE0u) == 0xC0u) len = 2;
+        else if ((c & 0xF0u) == 0xE0u) len = 3;
+        else if ((c & 0xF8u) == 0xF0u) len = 4;
+        if (i + len > s.size()) { i = s.size(); break; }
+        i += len;
+        ++cps;
+    }
+    return i;
+}
+
 } // namespace
 
 PopupWindow::PopupWindow() = default;
@@ -79,6 +104,19 @@ void PopupWindow::presentPopup(uint64_t requestId, const DictEntry& entry, const
     if (!hwnd_) return;
 
     activeRequestId_ = requestId;
+    paragraphMode_ = false;
+    paraStreamDone_ = false;
+    paraError_ = false;
+    streamingHeightLerp_ = false;
+    hoverParaCopy_ = false;
+    paraReceivedUtf8_.clear();
+    paraDisplayedUtf8_.clear();
+    paraProviderLabel_.clear();
+    paraStatusText_.clear();
+    paraRevealBudget_ = 0.0;
+    paraCopyBtn_ = {};
+    layParaTitle_.Reset(); layParaProvider_.Reset(); layParaCopy_.Reset(); layParaBody_.Reset(); layParaStatus_.Reset();
+
     uiLang_ = resolveUiLanguage(cfg.uiLanguage);
     rebuildTextFormats(uiLang_);
     targetLang_ = cfg.targetLanguage.empty() ? "Simplified Chinese" : cfg.targetLanguage;
@@ -146,6 +184,164 @@ void PopupWindow::showOffline(uint64_t requestId, const DictEntry& entry, const 
 
 void PopupWindow::showVisionFallbackPending(uint64_t requestId, const CapturedImage& capInfo, const AppConfig& cfg) {
     presentPopup(requestId, DictEntry{}, OcrHit{}, capInfo, cfg, true, true);
+}
+
+void PopupWindow::showParagraphPending(uint64_t requestId, const RectI& regionRect, const CapturedImage& capInfo,
+                                       const AppConfig& cfg, const std::string& providerLabel) {
+    if (!hwnd_) return;
+
+    activeRequestId_ = requestId;
+    paragraphMode_ = true;
+    paraStreamDone_ = false;
+    paraError_ = false;
+    streamingHeightLerp_ = false;
+    hoverParaCopy_ = false;
+    paraReceivedUtf8_.clear();
+    paraDisplayedUtf8_.clear();
+    paraProviderLabel_ = providerLabel;
+    paraStatusText_.clear();
+    paraRevealBudget_ = 0.0;
+    paraCopyBtn_ = {};
+
+    uiLang_ = resolveUiLanguage(cfg.uiLanguage);
+    rebuildTextFormats(uiLang_);
+    targetLang_ = cfg.targetLanguage.empty() ? "Simplified Chinese" : cfg.targetLanguage;
+    dict_ = DictEntry{};
+    preLemmaDict_ = DictEntry{};
+    viewingLemma_ = false;
+    ocrHit_ = OcrHit{};
+    ai_ = AiExplainResult{};
+    aiErrorText_.clear();
+    layAiError_.Reset();
+    hasOfflineContent_ = false;
+    hasAi_ = false;
+    aiPending_ = true;
+    visionFallbackPending_ = false;
+    replacingEmptyHint_ = false;
+    aiRevealProgress_ = 1.0f;
+    speaker_.reset();
+    dark_ = ui::resolveDarkTheme(cfg.theme);
+
+    wordRect_ = regionRect.empty()
+        ? RectI{ capInfo.cursorX - 6, capInfo.cursorY - 10, capInfo.cursorX + 6, capInfo.cursorY + 10 }
+        : regionRect;
+
+    minHeightDip_ = static_cast<float>(cfg.popupMinHeight);
+    placement_.cardWidthDip = static_cast<float>(cfg.popupWidth);
+    placement_.dpiScale = std::max(1.0f, static_cast<float>(capInfo.dpi) / 96.0f);
+    buildParagraphLayouts();
+
+    placement_ = computeSidePopupPlacement(
+        wordRect_, capInfo.monitorRect, capInfo.workRect, capInfo.isFullscreenApp, capInfo.dpi,
+        static_cast<float>(cfg.popupWidth), static_cast<float>(cfg.popupMinHeight),
+        static_cast<float>(cfg.popupMaxHeight), totalContentH_);
+    if (std::fabs(placement_.cardWidthDip - static_cast<float>(cfg.popupWidth)) > 1.0f) {
+        buildParagraphLayouts();
+        placement_ = computeSidePopupPlacement(
+            wordRect_, capInfo.monitorRect, capInfo.workRect, capInfo.isFullscreenApp, capInfo.dpi,
+            placement_.cardWidthDip, static_cast<float>(cfg.popupMinHeight),
+            static_cast<float>(cfg.popupMaxHeight), totalContentH_);
+    }
+
+    currentCardH_ = animStartH_ = animTargetH_ = placement_.initialHeightDip;
+    animatingHeight_ = false;
+    scrollY_ = targetScrollY_ = 0.0f;
+    maxScrollY_ = std::max(0.0f, totalContentH_ - currentCardH_);
+    scrollCueAlpha_ = (maxScrollY_ > 1.0f) ? 1.0f : 0.0f;
+    fadeAlpha_ = shimmerPhase_ = 0.0f;
+    hoverWordSpeaker_ = hoverSentenceSpeaker_ = hoverHeadword_ = hoverLemma_ = copiedToastActive_ = false;
+    showTime_ = lastTick_ = std::chrono::steady_clock::now();
+
+    if (!surf_.ensureRenderTarget() || !surf_.ensureBackBuffer(placement_.surfaceWidthPx, placement_.surfaceHeightPx)) {
+        return;
+    }
+
+    SetWindowPos(hwnd_, HWND_TOPMOST,
+                 placement_.surfaceLeftPx, placement_.surfaceTopPx,
+                 placement_.surfaceWidthPx, placement_.surfaceHeightPx,
+                 SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    visible_ = true;
+    notifyStateChanged(true);
+    renderFrame();
+    startAnimTimer();
+}
+
+void PopupWindow::updateParagraphHeightTarget() {
+    float desiredH = std::min(placement_.maxExpandHeightDip, std::max(minHeightDip_, totalContentH_));
+    animTargetH_ = desiredH;
+    maxScrollY_ = std::max(0.0f, totalContentH_ - desiredH);
+    scrollY_ = std::min(scrollY_, maxScrollY_);
+    targetScrollY_ = std::min(targetScrollY_, maxScrollY_);
+    if (std::fabs(animTargetH_ - currentCardH_) > 0.35f) {
+        streamingHeightLerp_ = true;
+    }
+}
+
+bool PopupWindow::advanceParagraphReveal(float dt) {
+    if (!paragraphMode_ || paraDisplayedUtf8_.size() >= paraReceivedUtf8_.size()) return false;
+    const size_t remCps = countUtf8CodepointsRange(paraReceivedUtf8_, paraDisplayedUtf8_.size());
+    if (remCps == 0) {
+        paraDisplayedUtf8_ = paraReceivedUtf8_;
+        buildParagraphLayouts();
+        updateParagraphHeightTarget();
+        return true;
+    }
+
+    const double cpsPerSec = paraStreamDone_
+        ? std::max(220.0, static_cast<double>(remCps) * 16.0)
+        : std::max(95.0, static_cast<double>(remCps) * 10.5);
+    paraRevealBudget_ += cpsPerSec * static_cast<double>(dt);
+    size_t stepCps = static_cast<size_t>(std::floor(paraRevealBudget_));
+    if (stepCps == 0) return false;
+    paraRevealBudget_ -= static_cast<double>(stepCps);
+    stepCps = std::min(stepCps, remCps);
+
+    size_t nextEnd = advanceUtf8ByCodepoints(paraReceivedUtf8_, paraDisplayedUtf8_.size(), stepCps);
+    if (nextEnd > paraDisplayedUtf8_.size()) {
+        paraDisplayedUtf8_.assign(paraReceivedUtf8_, 0, nextEnd);
+        buildParagraphLayouts();
+        updateParagraphHeightTarget();
+        return true;
+    }
+    return false;
+}
+
+void PopupWindow::appendParagraphStreamChunk(uint64_t requestId, const std::string& deltaUtf8) {
+    if (!visible_ || !paragraphMode_ || requestId != activeRequestId_ || deltaUtf8.empty()) return;
+    const bool wasEmpty = paraDisplayedUtf8_.empty();
+    paraReceivedUtf8_ += deltaUtf8;
+    if (wasEmpty) {
+        // Reveal initial token immediately for zero perceived TTFT while smoothing large bursts.
+        size_t firstEnd = advanceUtf8ByCodepoints(paraReceivedUtf8_, 0, 3);
+        paraDisplayedUtf8_.assign(paraReceivedUtf8_, 0, firstEnd);
+        paraRevealBudget_ = 0.0;
+        buildParagraphLayouts();
+        updateParagraphHeightTarget();
+        renderFrame();
+    }
+    startAnimTimer();
+}
+
+void PopupWindow::finishParagraphStream(uint64_t requestId, bool ok,
+                                        const std::string& finalProviderLabel,
+                                        const std::string& errorMessage) {
+    if (!visible_ || !paragraphMode_ || requestId != activeRequestId_) return;
+    aiPending_ = false;
+    paraStreamDone_ = true;
+    if (!finalProviderLabel.empty()) paraProviderLabel_ = finalProviderLabel;
+
+    if (!ok && !errorMessage.empty() && errorMessage != "Cancelled") {
+        paraError_ = true;
+        paraStatusText_ = errorMessage;
+    } else if (ok && trimAscii(paraReceivedUtf8_).empty()) {
+        paraError_ = false;
+        paraStatusText_ = trUtf8(uiLang_, StrId::PopupParagraphEmpty);
+    }
+
+    buildParagraphLayouts();
+    updateParagraphHeightTarget();
+    startAnimTimer();
+    renderFrame();
 }
 
 void PopupWindow::applyAiResult(uint64_t requestId, const AiExplainResult& ai, const DictEntry* correctedDict) {
@@ -330,6 +526,8 @@ void PopupWindow::hide() {
     visible_ = false;
     aiPending_ = false;
     visionFallbackPending_ = false;
+    paragraphMode_ = false;
+    streamingHeightLerp_ = false;
     speaker_.reset();
     stopAnimTimer();
     if (hwnd_) ShowWindow(hwnd_, SW_HIDE);
@@ -368,9 +566,15 @@ std::string PopupWindow::displayedPhonetic() const {
 
 void PopupWindow::finishAnimationsNow() {
     fadeAlpha_ = 1.0f;
-    if (animatingHeight_) {
+    if (paragraphMode_ && paraDisplayedUtf8_.size() < paraReceivedUtf8_.size()) {
+        paraDisplayedUtf8_ = paraReceivedUtf8_;
+        buildParagraphLayouts();
+        updateParagraphHeightTarget();
+    }
+    if (animatingHeight_ || streamingHeightLerp_) {
         currentCardH_ = animTargetH_;
         animatingHeight_ = false;
+        streamingHeightLerp_ = false;
         notifyStateChanged();
     }
     aiRevealProgress_ = 1.0f;
@@ -418,7 +622,20 @@ void PopupWindow::tickAnimation() {
         fadeAlpha_ = std::min(1.0f, easeOutCubic(std::chrono::duration<float, std::milli>(now - showTime_).count() / 95.0f));
         if (fadeAlpha_ < 1.0f) keepRunning = true;
     }
-    if (animatingHeight_) {
+    if (paragraphMode_ && paraDisplayedUtf8_.size() < paraReceivedUtf8_.size()) {
+        advanceParagraphReveal(dt);
+        if (paraDisplayedUtf8_.size() < paraReceivedUtf8_.size()) keepRunning = true;
+    }
+    if (streamingHeightLerp_) {
+        if (std::fabs(animTargetH_ - currentCardH_) > 0.35f) {
+            currentCardH_ += (animTargetH_ - currentCardH_) * (1.0f - std::exp(-16.0f * dt));
+            keepRunning = true;
+        } else {
+            currentCardH_ = animTargetH_;
+            streamingHeightLerp_ = false;
+        }
+        notifyStateChanged();
+    } else if (animatingHeight_) {
         float t = std::min(1.0f, std::chrono::duration<float, std::milli>(now - heightAnimStart_).count() / kExpandDurationMs);
         currentCardH_ = (t >= 1.0f) ? animTargetH_ : (animStartH_ + (animTargetH_ - animStartH_) * easeOutCubic(t));
         if (t >= 1.0f) animatingHeight_ = false;
@@ -467,7 +684,7 @@ LRESULT PopupWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_SETCURSOR:
             if (LOWORD(lParam) == HTCLIENT) {
                 SetCursor(LoadCursorW(nullptr,
-                    (hoverHeadword_ || hoverLemma_ || hoverWordSpeaker_ || hoverSentenceSpeaker_) ? IDC_HAND : IDC_ARROW));
+                    (hoverHeadword_ || hoverLemma_ || hoverWordSpeaker_ || hoverSentenceSpeaker_ || hoverParaCopy_) ? IDC_HAND : IDC_ARROW));
                 return TRUE;
             }
             break;
@@ -476,6 +693,15 @@ LRESULT PopupWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             float vy = static_cast<float>(GET_Y_LPARAM(lParam)) / placement_.dpiScale - cardTopLocalDip();
             bool inCard = (lx >= 0.0f && lx <= placement_.cardWidthDip && vy >= 0.0f && vy <= currentCardH_);
             float ly = vy + scrollY_;
+            if (paragraphMode_) {
+                bool pc = inCard && !paraCopyBtn_.empty() && paraCopyBtn_.contains(lx, ly);
+                if (pc != hoverParaCopy_) {
+                    hoverParaCopy_ = pc;
+                    SetCursor(LoadCursorW(nullptr, pc ? IDC_HAND : IDC_ARROW));
+                    renderFrame();
+                }
+                return 0;
+            }
             bool hw = inCard && headwordRect_.contains(lx, ly);
             bool lm = inCard && !lemmaChipRect_.empty() && lemmaChipRect_.contains(lx, ly) && lemmaChipClickable_;
             bool ws = inCard && wordSpeakerBtn_.contains(lx, ly);
@@ -492,6 +718,16 @@ LRESULT PopupWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             float vy = static_cast<float>(GET_Y_LPARAM(lParam)) / placement_.dpiScale - cardTopLocalDip();
             if (lx < 0.0f || lx > placement_.cardWidthDip || vy < 0.0f || vy > currentCardH_) return 0;
             float ly = vy + scrollY_;
+            if (paragraphMode_) {
+                if (!paraCopyBtn_.empty() && paraCopyBtn_.contains(lx, ly) && !paraReceivedUtf8_.empty()) {
+                    ui::copyUtf8ToClipboard(hwnd_, trimAscii(paraReceivedUtf8_));
+                    copiedToastActive_ = true;
+                    copiedToastStart_ = std::chrono::steady_clock::now();
+                    startAnimTimer();
+                    renderFrame();
+                }
+                return 0;
+            }
             if (wordSpeakerBtn_.contains(lx, ly) && onSpeak_) speakWord();
             else if (!sentenceSpeakerBtn_.empty() && sentenceSpeakerBtn_.contains(lx, ly) && (onSpeak_ || onStopSpeak_)) toggleSentenceSpeak();
             else if (!lemmaChipRect_.empty() && lemmaChipRect_.contains(lx, ly) && lemmaChipClickable_) toggleLemmaView();

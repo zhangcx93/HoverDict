@@ -95,6 +95,90 @@ PopupPlacement computePopupPlacement(const RectI& wordRect,
     return p;
 }
 
+PopupPlacement computeSidePopupPlacement(const RectI& regionRect,
+                                         const RectI& monitorRect,
+                                         const RectI& workRect,
+                                         bool isFullscreenApp,
+                                         uint32_t dpi,
+                                         float cardWidthDip,
+                                         float minHeightDip,
+                                         float maxHeightDip,
+                                         float initialContentHeightDip) {
+    const float scale = std::max(1.0f, static_cast<float>(dpi) / 96.0f);
+    const RectI& bounds = isFullscreenApp ? monitorRect : workRect;
+    const int marginPx = static_cast<int>(std::round(14.0f * scale));
+    const int sideGapPx = static_cast<int>(std::round(12.0f * scale));
+    const int minSideWidthPx = static_cast<int>(std::round(300.0f * scale));
+    const int desiredCardWidthPx = static_cast<int>(std::round(cardWidthDip * scale));
+
+    const int spaceRightPx = (bounds.right - marginPx) - (regionRect.right + sideGapPx);
+    const int spaceLeftPx  = (regionRect.left - sideGapPx) - (bounds.left + marginPx);
+
+    const bool canPlaceRight = spaceRightPx >= minSideWidthPx;
+    const bool canPlaceLeft  = spaceLeftPx  >= minSideWidthPx;
+    if (!canPlaceRight && !canPlaceLeft) {
+        return computePopupPlacement(regionRect, monitorRect, workRect, isFullscreenApp, dpi,
+                                     cardWidthDip, minHeightDip, maxHeightDip, initialContentHeightDip);
+    }
+
+    const bool chooseRight = (spaceRightPx >= desiredCardWidthPx) ||
+                             (canPlaceRight && (!canPlaceLeft || spaceRightPx >= spaceLeftPx));
+    const int availSidePx = chooseRight ? spaceRightPx : spaceLeftPx;
+    const int actualWidthPx = std::min(desiredCardWidthPx, availSidePx);
+    const float actualWidthDip = static_cast<float>(actualWidthPx) / scale;
+
+    PopupPlacement p;
+    p.dpiScale = scale;
+    p.cardWidthDip = actualWidthDip;
+    p.shadowPadDip = 20.0f;
+
+    float availMonHDip = std::max(minHeightDip, static_cast<float>(bounds.height() - marginPx * 2) / scale);
+    // Paragraph translations benefit from generous vertical reading height alongside the original block.
+    float dynamicExpandCapDip = std::min(availMonHDip, std::max(maxHeightDip, std::min(800.0f, availMonHDip * 0.78f)));
+    float initialCapDip = std::min(dynamicExpandCapDip, availMonHDip);
+    p.initialHeightDip = std::max(minHeightDip, std::min(initialCapDip, initialContentHeightDip));
+
+    p.cardLeftPx = chooseRight
+        ? (regionRect.right + sideGapPx)
+        : (regionRect.left - sideGapPx - actualWidthPx);
+    p.cardLeftPx = std::clamp(p.cardLeftPx, bounds.left + marginPx,
+                              std::max(bounds.left + marginPx, bounds.right - marginPx - actualWidthPx));
+
+    const int initHPx = static_cast<int>(std::round(p.initialHeightDip * scale));
+    const int alignedTop = std::clamp(regionRect.top, bounds.top + marginPx,
+                                      std::max(bounds.top + marginPx, bounds.bottom - marginPx - initHPx));
+    const float roomDownDip = static_cast<float>((bounds.bottom - marginPx) - alignedTop) / scale;
+
+    const int alignedBot = std::clamp(regionRect.bottom, bounds.top + marginPx + initHPx, bounds.bottom - marginPx);
+    const float roomUpDip = static_cast<float>(alignedBot - (bounds.top + marginPx)) / scale;
+
+    const int padPx = static_cast<int>(std::ceil(p.shadowPadDip * scale));
+    const float minComfortableDownDip = std::max(p.initialHeightDip, std::min(320.0f, availMonHDip * 0.42f));
+
+    if (roomDownDip >= minComfortableDownDip || roomDownDip >= roomUpDip) {
+        p.placedBelow = true;
+        p.cardTopPx = alignedTop;
+        p.anchorBottomPx = p.cardTopPx + initHPx;
+        p.maxExpandHeightDip = std::max(p.initialHeightDip, std::min(dynamicExpandCapDip, roomDownDip));
+        p.surfaceLeftPx = p.cardLeftPx - padPx;
+        p.surfaceTopPx = p.cardTopPx - padPx;
+        p.surfaceWidthPx = actualWidthPx + padPx * 2;
+        p.surfaceHeightPx = static_cast<int>(std::ceil(p.maxExpandHeightDip * scale)) + padPx * 2;
+    } else {
+        p.placedBelow = false;
+        p.anchorBottomPx = alignedBot;
+        p.cardTopPx = p.anchorBottomPx - initHPx;
+        p.maxExpandHeightDip = std::max(p.initialHeightDip, std::min(dynamicExpandCapDip, roomUpDip));
+        const int maxExpPx = static_cast<int>(std::ceil(p.maxExpandHeightDip * scale));
+        p.surfaceLeftPx = p.cardLeftPx - padPx;
+        p.surfaceTopPx = p.anchorBottomPx - maxExpPx - padPx;
+        p.surfaceWidthPx = actualWidthPx + padPx * 2;
+        p.surfaceHeightPx = maxExpPx + padPx * 2;
+    }
+
+    return p;
+}
+
 OnlineTransitionDecision decideOnlineTransition(const PopupPlacement& placement,
                                                 float currentCardHeightDip,
                                                 float totalContentHeightDip) {

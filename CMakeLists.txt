@@ -81,6 +81,7 @@ add_executable(HoverDict WIN32
     src/ui/word_highlight_watcher.cpp
     src/ui/word_highlight_renderer.cpp
     src/ui/word_highlight_overlay.cpp
+    src/ui/region_selection_overlay.cpp
     src/ui/main_window.cpp
     src/ui/main_window_render.cpp
     src/ui/onboarding_window.cpp

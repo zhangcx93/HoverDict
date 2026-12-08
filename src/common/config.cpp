@@ -27,6 +27,7 @@ constexpr KeyNameRow kSpecialKeys[] = {
     { VK_XBUTTON1, "XButton1", "xbutton1", "mouse4"  },
     { VK_XBUTTON2, "XButton2", "xbutton2", "mouse5"  },
     { VK_MBUTTON,  "MButton",  "mbutton",  "mouse3"  },
+    { VK_RBUTTON,  "RButton",  "rbutton",  "mouseright" },
     { VK_CAPITAL,  "CapsLock", "capslock", "caps"    },
     { VK_TAB,      "Tab",      "tab",      nullptr   },
     { VK_SPACE,    "Space",    "space",    nullptr   },
@@ -105,6 +106,20 @@ bool loadConfig(const std::wstring& path, AppConfig& cfg) {
         }
         if (!vks.empty()) cfg.shortcutVks = std::move(vks);
     }
+
+    cfg.paragraphTranslateEnabled = root.get("paragraph_translate_enabled").asBool(cfg.paragraphTranslateEnabled);
+    auto readOptionalVkArray = [&](const char* key, std::vector<int>& dst) {
+        if (!root.has(key) || !root.get(key).isArray()) return;
+        std::vector<int> vks;
+        for (const auto& item : root.get(key).asArray()) {
+            int vk = item.isString() ? keyNameToVk(item.asString())
+                   : (item.isNumber() ? item.asInt() : 0);
+            if (vk > 0 && vk < 256) vks.push_back(vk);
+        }
+        dst = std::move(vks); // Empty array is valid and explicitly disables this trigger
+    };
+    readOptionalVkArray("paragraph_drag_trigger", cfg.paragraphDragVks);
+    readOptionalVkArray("paragraph_shortcut", cfg.paragraphShortcutVks);
 
     cfg.theme = root.get("theme").asStringOr(cfg.theme);
     cfg.popupWidth = std::clamp(root.get("popup_width").asInt(cfg.popupWidth), 300, 600);
@@ -239,6 +254,14 @@ bool saveConfig(const std::wstring& path, const AppConfig& cfg) {
     root["shortcut"] = std::move(shortcut);
     root["hold_ms"] = cfg.holdMs;
     root["prefetch_mode"] = cfg.prefetchMode;
+
+    root["paragraph_translate_enabled"] = cfg.paragraphTranslateEnabled;
+    JsonValue paraDrag = JsonValue::array();
+    for (int vk : cfg.paragraphDragVks) paraDrag.push_back(vkToKeyName(vk));
+    root["paragraph_drag_trigger"] = std::move(paraDrag);
+    JsonValue paraShortcut = JsonValue::array();
+    for (int vk : cfg.paragraphShortcutVks) paraShortcut.push_back(vkToKeyName(vk));
+    root["paragraph_shortcut"] = std::move(paraShortcut);
 
     root["theme"] = cfg.theme;
     root["popup_width"] = cfg.popupWidth;

@@ -65,7 +65,10 @@ public:
 
 private:
     enum class Tab { AiSetup = 0, Library = 1, General = 2, Dictionaries = 3 };
-    enum class DropdownKind { None = 0, VisionModel = 1, TranslateModel = 2, Shortcut = 3, TargetLang = 4, UiLang = 5 };
+    enum class DropdownKind {
+        None = 0, VisionModel = 1, TranslateModel = 2, Shortcut = 3,
+        TargetLang = 4, UiLang = 5, ParaDrag = 6, ParaShortcut = 7
+    };
 
     struct ClickTarget {
         int kind = 0;
@@ -144,11 +147,11 @@ private:
     };
 
     struct GeneralLayout {
-        RectF card1{}, sec1{}, cardStartup{}, secStartup{}, card2{}, sec2{};
+        RectF card1{}, sec1{}, cardPara{}, secPara{}, paraNote{}, cardStartup{}, secStartup{}, card2{}, sec2{};
         RectF themeRow{}, uiLangRow{}, targetLangRow{}, sourceLangsHdr{}, sourceLangsHint{};
         RectF uiLangBtn{}, targetLangBtn{}, sourceLangsBox{};
         RectF card3{}, sec3{}, ttsAccentRow{}, setupGuideBtn{};
-        ui::LabeledField fShortcut{}, fHoldMs{};
+        ui::LabeledField fShortcut{}, fHoldMs{}, fParaDrag{}, fParaShortcut{};
     };
 
     struct DictLayout {
@@ -282,9 +285,10 @@ private:
     std::wstring builtinStatusText_, externalStatusText_, cloudStatusText_;
     int builtinStatusKind_ = 0, externalStatusKind_ = 0, cloudStatusKind_ = 0;
 
-    int shortcutIdx_ = 0, themeIdx_ = 0, uiLangIdx_ = 0, targetLangIdx_ = 0, ttsAccentIdx_ = 0;
+    int shortcutIdx_ = 0, paraDragIdx_ = 0, paraShortcutIdx_ = 0;
+    int themeIdx_ = 0, uiLangIdx_ = 0, targetLangIdx_ = 0, ttsAccentIdx_ = 0;
     std::vector<std::string> sourceLanguages_;
-    bool prefetchOn_ = true, launchAtStartup_ = false, startMinimized_ = false;
+    bool prefetchOn_ = true, paraEnabled_ = true, launchAtStartup_ = false, startMinimized_ = false;
     bool autoRead_ = false, autoDismiss_ = true;
     std::vector<DictItem> dicts_;
     int selectedDictIdx_ = -1;

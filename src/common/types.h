@@ -375,6 +375,15 @@ struct AppConfig {
         return shortcutVks.size() >= 2;
     }
 
+    // Whole-paragraph region translation (hold mouse button & drag box, or tap snip shortcut)
+    bool paragraphTranslateEnabled = true;
+    // Mouse button drag trigger (default: Mouse5 / VK_XBUTTON2 = 0x06). Short clicks replay original action.
+    // Empty = disabled (keyboard snip shortcut only).
+    std::vector<int> paragraphDragVks = { 0x06 }; // VK_XBUTTON2 (Mouse5 / Forward)
+    // Keyboard snip shortcut (tap immediately with 0ms hold delay to enter crosshair box-select mode).
+    // Default: Ctrl + Shift + Q. Empty = disabled.
+    std::vector<int> paragraphShortcutVks = { 0x11, 0x10, 'Q' };
+
     // Theme: "auto", "dark", "light"
     std::string theme = "auto";
 

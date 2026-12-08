@@ -468,6 +468,70 @@ bool ScreenCapture::captureAroundCursor(int cursorX, int cursorY, CapturedImage&
     return captureWindowFallback(cursorX, cursorY, roi, outImg);
 }
 
+bool ScreenCapture::captureRegion(const RectI& regionRect, CapturedImage& outImg) {
+    if (regionRect.empty()) return false;
+    std::lock_guard<std::mutex> lock(mu_);
+    uint64_t g = invalidGen_.load(std::memory_order_acquire);
+    if (g != appliedGen_) { releaseDuplicator(true); appliedGen_ = g; }
+
+    RECT winRect{ regionRect.left, regionRect.top, regionRect.right, regionRect.bottom };
+    HMONITOR hMon = MonitorFromRect(&winRect, MONITOR_DEFAULTTONEAREST);
+    MONITORINFOEXW mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(hMon, &mi)) return false;
+
+    const int cx = (regionRect.left + regionRect.right) / 2;
+    const int cy = (regionRect.top + regionRect.bottom) / 2;
+    const uint32_t dpi = queryMonitorDpi(hMon);
+    const float dpiScale = std::max(1.0f, static_cast<float>(dpi) / 96.0f);
+    const int padPx = static_cast<int>(std::round(4.0f * dpiScale));
+
+    outImg = CapturedImage{};
+    outImg.cursorX = cx;
+    outImg.cursorY = cy;
+    outImg.dpi = dpi;
+    outImg.monitorRect = { mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right, mi.rcMonitor.bottom };
+    outImg.workRect = { mi.rcWork.left, mi.rcWork.top, mi.rcWork.right, mi.rcWork.bottom };
+    outImg.isFullscreenApp = detectFullscreenOnMonitor(hMon, mi.rcMonitor);
+    outImg.foregroundHwnd = reinterpret_cast<uintptr_t>(GetForegroundWindow());
+    captureScreenContextAtCursor(cx, cy, outImg.monitorRect, outImg.isFullscreenApp,
+                                 outImg.context, &outImg.targetRootHwnd);
+
+    RectI roi{
+        std::max(outImg.monitorRect.left,   regionRect.left - padPx),
+        std::max(outImg.monitorRect.top,    regionRect.top - padPx),
+        std::min(outImg.monitorRect.right,  regionRect.right + padPx),
+        std::min(outImg.monitorRect.bottom, regionRect.bottom + padPx)
+    };
+    if (roi.empty()) return false;
+
+    auto markDxgi = [&](CapturedImage& img) {
+        img.capturedViaDxgi = true;
+        img.capturedHdr = (cachedFormat_ == DXGI_FORMAT_R16G16B16A16_FLOAT);
+    };
+    std::wstring devName(mi.szDevice);
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (!ensureDuplicatorForMonitor(hMon, devName)) break;
+        if (tryCaptureDxgi(roi, outImg)) { markDxgi(outImg); return true; }
+        if (duplication_) break;
+    }
+
+    if (captureBitBlt(roi, outImg)) {
+        if (outImg.isFullscreenApp && isAllBlackBgra(outImg.bgra)) {
+            CapturedImage cachedImg = outImg;
+            cachedImg.bgra.clear(); cachedImg.width = 0; cachedImg.height = 0;
+            if (tryCopyRecentCachedFullscreenFrame(roi, cachedImg)) {
+                markDxgi(cachedImg);
+                outImg = std::move(cachedImg);
+            }
+        }
+        return true;
+    }
+
+    if (tryCopyRecentCachedFullscreenFrame(roi, outImg)) { markDxgi(outImg); return true; }
+    return captureWindowFallback(cx, cy, roi, outImg);
+}
+
 bool ScreenCapture::tryCaptureFreshPatchDxgi(const RectI& patchRect, CapturedImage& outPatch, bool& outUnchanged) {
     outUnchanged = false;
     if (patchRect.empty()) return false;

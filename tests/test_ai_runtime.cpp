@@ -564,3 +564,72 @@ void testCloudApiOptimizations() {
     httpResetConnectionPool();
     httpResetConnectionPool();
 }
+
+void testStreamingSseAndThinkFilter() {
+    using namespace ai_detail;
+
+    // 1) ThinkTagStreamFilter split across awkward chunk boundaries + math '<' preserved
+    {
+        ThinkTagStreamFilter f;
+        std::string out;
+        auto emit = [&](const std::string& s) { out += s; };
+        f.feed("<th", emit);
+        f.feed("ink>internal reasoning\nmore</th", emit);
+        f.feed("ink>\n\n  Hello ", emit);
+        f.feed("x < y ", emit);
+        f.feed("and <t", emit);
+        f.feed("est>", emit);
+        f.flush(emit);
+        EXPECT_EQ(out, std::string("Hello x < y and <test>"));
+    }
+
+    // 2) OpenAI-compatible SSE stream split mid-line and mid-JSON + reasoning_content ignored + [DONE]
+    {
+        SseDeltaExtractor sse(CloudConnectorKind::GenericOpenAi);
+        std::string out;
+        auto onTxt = [&](const std::string& d) { out += d; };
+        const std::string s1 =
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"secret\"}}]}\n\n"
+            "data: {\"choices\":[{\"delta\":{\"content\":\"<thi\"}}]}\n"
+            "data: {\"choices\":[{\"delta\":{\"content\":\"nk>hmm</think>\\n\\n\"}}]}\n"
+            "data: {\"choices\":[{\"delta\":{\"content\":\"\xE4\xBD\xA0\xE5\xA5\xBD";
+        const std::string s2 =
+            "\"}}]}\n"
+            "data: {\"choices\":[{\"delta\":{\"content\":\"\xEF\xBC\x8C\xE4\xB8\x96\xE7\x95\x8C\xE3\x80\x82\"}}]}\n"
+            "data: [DONE]\n\n";
+        sse.feed(s1.data(), s1.size(), onTxt);
+        sse.feed(s2.data(), s2.size(), onTxt);
+        sse.finish(onTxt);
+        EXPECT_TRUE(sse.sawAnySseLine());
+        EXPECT_EQ(out, std::string("\xE4\xBD\xA0\xE5\xA5\xBD\xEF\xBC\x8C\xE4\xB8\x96\xE7\x95\x8C\xE3\x80\x82"));
+    }
+
+    // 3) Gemini Native SSE stream + thought part skipped + URL builder
+    {
+        EXPECT_EQ(buildGeminiNativeStreamUrl("https://generativelanguage.googleapis.com/v1beta", "gemini-3.5-flash-lite"),
+                  std::string("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:streamGenerateContent?alt=sse"));
+
+        SseDeltaExtractor sse(CloudConnectorKind::GeminiNative);
+        std::string out;
+        auto onTxt = [&](const std::string& d) { out += d; };
+        const std::string chunk =
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"thinking...\",\"thought\":true},{\"text\":\"First \"}]}}]}\r\n\r\n"
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"paragraph.\"}]}}],\"usageMetadata\":{\"promptTokenCount\":120,\"candidatesTokenCount\":18}}\r\n\r\n";
+        sse.feed(chunk.data(), chunk.size(), onTxt);
+        sse.finish(onTxt);
+        EXPECT_EQ(out, std::string("First paragraph."));
+        EXPECT_TRUE(sse.usageSummary().find("in=120") != std::string::npos);
+    }
+
+    // 4) Non-SSE plain JSON fallback (server ignoring stream=true)
+    {
+        SseDeltaExtractor sse(CloudConnectorKind::GenericOpenAi);
+        std::string out;
+        auto onTxt = [&](const std::string& d) { out += d; };
+        const std::string plain = R"({"choices":[{"message":{"content":"Fallback full translation."}}]})";
+        sse.feed(plain.data(), plain.size(), onTxt);
+        sse.finish(onTxt);
+        EXPECT_TRUE(!sse.sawAnySseLine());
+        EXPECT_EQ(out, std::string("Fallback full translation."));
+    }
+}

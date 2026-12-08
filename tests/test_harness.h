@@ -58,9 +58,12 @@ void testCloudApiOptimizations();
 
 // Input, Audio & UI Core (test_input_audio.cpp, test_ui_core.cpp)
 void testHotkeyMonitorReliability();
+void testParagraphDragAndSnipHotkeys();
 void testSpeakerControllerBehavior();
 void testPopupDynamicExpansionAndPrefetchDefaults();
+void testParagraphSidePlacementAndConfig();
 void testTypographyInvariants();
 void testLayoutEngineInvariants();
 void testNonBlockingUiSourceInvariants();
 void testWordHighlightCoreAndContentLoss();
+void testStreamingSseAndThinkFilter();

@@ -361,6 +361,41 @@ int runQaSuite(QaAppContext& ctx, const std::wstring& outDir) {
     // 2c, 3) Onboarding & Settings UI checks
     runOnboardingAndSettingsQa(ctx, rep, outDir);
 
+    // 3b) Streaming Side-by-Side Paragraph Translation Popup (Dark streaming + Light completed)
+    {
+        CapturedImage cap = samples.img;
+        if (cap.monitorRect.empty()) {
+            cap.dpi = 96;
+            cap.monitorRect = { 0, 0, 1920, 1080 };
+            cap.workRect = { 0, 0, 1920, 1040 };
+        }
+        RectI box{ cap.workRect.left + 120, cap.workRect.top + 160,
+                   cap.workRect.left + 620, cap.workRect.top + 380 };
+
+        AppConfig darkPara = ctx.cfg; darkPara.theme = "dark"; darkPara.uiLanguage = "zh-Hans";
+        ctx.popup.showParagraphPending(9001, box, cap, darkPara, "Built-in \xC2\xB7 qwen3-vl-4b");
+        ctx.popup.appendParagraphStreamChunk(9001, "\xE8\xBF\x99\xE6\x98\xAF\xE4\xB8\x80\xE6\xAE\xB5\xE5\xAE\x9E\xE6\x97\xB6\xE6\xB5\x81\xE5\xBC\x8F\xE8\xBE\x93\xE5\x87\xBA\xE7\x9A\x84\xE6\x95\xB4\xE6\xAE\xB5\xE7\xBF\xBB\xE8\xAF\x91\xE3\x80\x82");
+        ctx.popup.appendParagraphStreamChunk(9001, "\xE6\x8C\x89\xE4\xBD\x8F\xE9\xBC\xA0\xE6\xA0\x87\xE4\xBE\xA7\xE9\x94\xAE 5 \xE6\xA1\x86\xE9\x80\x89\xE5\x90\x8E\xE7\xAB\x8B\xE5\x8D\xB3\xE5\x9C\xA8\xE6\x97\x81\xE5\xBC\xB9\xE5\x87\xBA\xEF\xBC\x8C\xE4\xB8\x8D\xE6\x98\xBE\xE7\xA4\xBA\xE5\x8E\x9F\xE6\x96\x87\xEF\xBC\x8C\xE4\xB8\x94\xE4\xB8\x8D\xE5\x8F\x97 200ms \xE5\xBB\xB6\xE8\xBF\x9F\xE5\xBD\xB1\xE5\x93\x8D\xE3\x80\x82");
+        qa::pumpMessages(240);
+        bool placedSide = ctx.popup.visibleCardScreenRect().left >= box.right;
+        bool midSnap = ctx.popup.saveCardSnapshotPng(outDir + L"\\qa_40_para_stream_dark.png");
+        ctx.popup.finishParagraphStream(9001, true, "Built-in \xC2\xB7 qwen3-vl-4b");
+        ctx.popup.finishAnimationsNow();
+        bool doneDark = !ctx.popup.isStreamingParagraph() && !ctx.popup.displayedParagraphText().empty();
+        ctx.popup.hide();
+
+        AppConfig lightPara = ctx.cfg; lightPara.theme = "light"; lightPara.uiLanguage = "en";
+        ctx.popup.showParagraphPending(9002, box, cap, lightPara, "Gemini \xC2\xB7 gemini-3.5-flash-lite");
+        ctx.popup.appendParagraphStreamChunk(9002, "This side-by-side popup streams the translated paragraph directly beside your selected box without repeating the original text, expanding smoothly as lines arrive.");
+        ctx.popup.finishParagraphStream(9002, true, "Gemini \xC2\xB7 gemini-3.5-flash-lite");
+        ctx.popup.finishAnimationsNow();
+        bool doneLightSnap = ctx.popup.saveCardSnapshotPng(outDir + L"\\qa_41_para_done_light.png", 0xECEFF4);
+        ctx.popup.hide();
+
+        rep.check("Side-by-side streaming paragraph popup (dark stream + light final)",
+                  placedSide && midSnap && doneDark && doneLightSnap);
+    }
+
     // 4) Steady-state leak stress test
     runLeakStressQa(ctx, rep, samples);
 

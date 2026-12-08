@@ -534,4 +534,133 @@ bool AiClient::testConnection(const std::string& endpoint,
     return ok;
 }
 
+std::string AiClient::describeParagraphProvider(const AppConfig& cfg, bool useSplitTranslator) {
+    const auto ep = resolveAiEndpoints(cfg);
+    if (ep.provider == AiProvider::Off) return "Offline";
+    if (useSplitTranslator && ep.isSplit && !ep.transModel.empty()) {
+        return formatProviderLabel(ep.sourceTag + " \xC2\xB7 " + ep.transModel, ep.sourceTag + " Split");
+    }
+    if (ep.primaryModel.empty()) return ep.sourceTag;
+    return formatProviderLabel(ep.sourceTag + " \xC2\xB7 " + ep.primaryModel, ep.sourceTag);
+}
+
+AiClient::ParagraphTranslateResult AiClient::translateParagraphStream(
+    const AppConfig& cfg,
+    const std::vector<uint8_t>& regionJpeg,
+    const std::string& ocrTextFallback,
+    const ScreenContext* screenCtx,
+    TextStreamCallback onDelta,
+    const std::atomic<bool>* cancelFlag,
+    bool highDetailImage) {
+    auto t0 = std::chrono::steady_clock::now();
+    ParagraphTranslateResult res;
+
+    const auto ep = resolveAiEndpoints(cfg);
+    if (ep.provider == AiProvider::Off) {
+        res.errorMessage = "AI mode is turned off in Settings";
+        return res;
+    }
+
+    const std::string targetLang = cfg.targetLanguage.empty() ? "Simplified Chinese" : cfg.targetLanguage;
+    const std::string altLang = pickAlternateTargetForSameLangInput(cfg, targetLang);
+    const std::string trimmedOcr = trimAscii(ocrTextFallback);
+    const bool hasCleanOcr = !trimmedOcr.empty() && !looksLikeGarbledOcrText(trimmedOcr);
+    const bool canUseVision = ep.useVision && !regionJpeg.empty();
+
+    // Choose route:
+    // 1) Split mode with dedicated translator + clean OCR -> stream directly through fast translator model.
+    // 2) Vision-capable provider + cropped region JPEG -> stream directly from VLM (handles any script/font/game/PDF!).
+    // 3) Text-only fallback -> stream from primary LLM using OCR text.
+    const bool useSplitTextRoute = (ep.isSplit && !ep.transEp.empty() && !ep.transModel.empty() && hasCleanOcr);
+    const bool useVisionRoute = (!useSplitTextRoute && canUseVision);
+
+    const std::string& endpoint = useSplitTextRoute ? ep.transEp    : ep.primaryEp;
+    const std::string& model    = useSplitTextRoute ? ep.transModel : ep.primaryModel;
+    const std::string& apiKey   = useSplitTextRoute ? ep.transKey   : ep.primaryKey;
+    if (endpoint.empty() || model.empty()) {
+        res.errorMessage = "AI endpoint/model not configured";
+        return res;
+    }
+
+    res.providerLabel = describeParagraphProvider(cfg, useSplitTextRoute);
+
+    ChatCallRequest req;
+    req.endpoint = endpoint;
+    req.model = model;
+    req.apiKey = apiKey;
+    req.maxTokens = 1400;
+    req.timeoutMs = std::max(cfg.ai.timeoutMs, 25000);
+    req.cancelFlag = cancelFlag;
+    req.schema = AiJsonSchemaKind::None;
+
+    const std::string ctxMeta = formatScreenContextForPrompt(screenCtx, {});
+
+    if (useVisionRoute) {
+        req.jpegImage = &regionJpeg;
+        req.imageDetail = highDetailImage ? "high" : nullptr;
+        req.systemPrompt =
+            "You are a fast, high-accuracy visual paragraph translator. " +
+            buildSourceHintLine(cfg) + " "
+            "Read all readable text inside the cropped screenshot region in natural reading order "
+            "(rejoin wrapped lines and hyphenated line breaks, preserve paragraph breaks if multiple paragraphs exist, "
+            "and preserve inline code identifiers, math formulas, and proper nouns). "
+            "Translate the entire paragraph naturally and completely into idiomatic " + targetLang +
+            " with ZERO untranslated common words. "
+            "If the text inside the box is already in " + targetLang + ", translate it naturally into idiomatic " + altLang + ". "
+            "Output ONLY the translated paragraph text — NEVER echo or repeat the original source text, "
+            "and NEVER add headings, prefixes, labels, quotes, notes, or markdown code fences. "
+            "If there is no readable text inside the image, output an empty response.";
+        if (!ctxMeta.empty()) {
+            req.systemPrompt += "\nDomain hint (for accurate terminology only, do not translate this line): " + ctxMeta;
+        }
+        req.userText = "Translate all text in this selected box into " + targetLang + ". Output ONLY the translation.";
+    } else {
+        if (trimmedOcr.empty()) {
+            res.ok = true;
+            res.elapsedMs = elapsedMsSince(t0);
+            return res;
+        }
+        const std::string effectiveDest = inputProbablyMatchesTargetLang(trimmedOcr, targetLang) ? altLang : targetLang;
+        const bool useDedicatedMt = (!ep.isCloud && useSplitTextRoute &&
+            ((!ep.isExternal && cfg.ai.translateIsDedicatedMt) || isDedicatedMtModelName(model)));
+        if (useDedicatedMt) {
+            req.userText =
+                "Translate the following text into " + effectiveDest +
+                ". Preserve paragraph breaks, inline math symbols, and code identifiers naturally. "
+                "Output ONLY the translated result without the original text or any additional explanation:\n\n" +
+                trimmedOcr;
+        } else {
+            req.systemPrompt =
+                "You are a fast, high-accuracy multilingual paragraph translator. "
+                "Translate the user's text completely and naturally into idiomatic " + effectiveDest +
+                " with ZERO untranslated common words (preserve paragraph breaks, proper nouns, math expressions, and code identifiers). "
+                "Output ONLY the translated paragraph text — NEVER repeat the original source text, "
+                "and NEVER add headings, labels, notes, quotes, or markdown fences.";
+            if (!ctxMeta.empty()) {
+                req.systemPrompt += "\nDomain hint (for accurate terminology only, do not translate this line): " + ctxMeta;
+            }
+            req.userText = trimmedOcr;
+        }
+    }
+
+    ChatCallResponse streamRes = executeChatCompletionStream(req, onDelta);
+    res.elapsedMs = elapsedMsSince(t0);
+    if (!streamRes.ok) {
+        res.translation = trimAscii(streamRes.assistantText);
+        res.errorMessage = std::move(streamRes.error);
+        if (res.errorMessage != "Cancelled") {
+            logWarn("AI paragraph stream failed in " + std::to_string(static_cast<int>(res.elapsedMs)) +
+                    "ms (" + res.errorMessage + ")");
+        }
+        return res;
+    }
+
+    res.ok = true;
+    res.translation = trimAscii(streamRes.assistantText);
+    logInfo("AI paragraph stream OK in " + std::to_string(static_cast<int>(res.elapsedMs)) + "ms (" +
+            res.providerLabel + (useVisionRoute ? ", vision" : ", text") +
+            (streamRes.usageSummary.empty() ? "" : (", " + streamRes.usageSummary)) + ")");
+    return res;
+}
+
 } // namespace hoverdict

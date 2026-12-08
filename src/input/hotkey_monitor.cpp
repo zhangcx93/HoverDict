@@ -7,6 +7,48 @@ std::atomic<HotkeyMonitor*> HotkeyMonitor::sInstance_{ nullptr };
 
 namespace {
 constexpr wchar_t kHookMsgClass[] = L"HoverDict_HookMsgOnlyWnd";
+
+uint32_t queryDpiAtPointFast(POINT pt) {
+    HMONITOR hMon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    if (!hMon) return 96;
+    using GetDpiForMonitorFn = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
+    static GetDpiForMonitorFn sGetDpiForMonitor = []() -> GetDpiForMonitorFn {
+        if (HMODULE hMod = LoadLibraryW(L"shcore.dll")) {
+            return reinterpret_cast<GetDpiForMonitorFn>(GetProcAddress(hMod, "GetDpiForMonitor"));
+        }
+        return nullptr;
+    }();
+    UINT dx = 96, dy = 96;
+    if (sGetDpiForMonitor && SUCCEEDED(sGetDpiForMonitor(hMon, 0 /*MDT_EFFECTIVE_DPI*/, &dx, &dy)) && dx >= 72) {
+        return dx;
+    }
+    return 96;
+}
+
+void replayMouseClickWin32(int mouseVk) {
+    INPUT inputs[2]{};
+    inputs[0].type = INPUT_MOUSE;
+    inputs[1].type = INPUT_MOUSE;
+    inputs[0].mi.dwExtraInfo = kReplayMouseExtraInfo;
+    inputs[1].mi.dwExtraInfo = kReplayMouseExtraInfo;
+    if (mouseVk == VK_XBUTTON2) {
+        inputs[0].mi.dwFlags = MOUSEEVENTF_XDOWN; inputs[0].mi.mouseData = XBUTTON2;
+        inputs[1].mi.dwFlags = MOUSEEVENTF_XUP;   inputs[1].mi.mouseData = XBUTTON2;
+    } else if (mouseVk == VK_XBUTTON1) {
+        inputs[0].mi.dwFlags = MOUSEEVENTF_XDOWN; inputs[0].mi.mouseData = XBUTTON1;
+        inputs[1].mi.dwFlags = MOUSEEVENTF_XUP;   inputs[1].mi.mouseData = XBUTTON1;
+    } else if (mouseVk == VK_MBUTTON) {
+        inputs[0].mi.dwFlags = MOUSEEVENTF_MIDDLEDOWN;
+        inputs[1].mi.dwFlags = MOUSEEVENTF_MIDDLEUP;
+    } else if (mouseVk == VK_RBUTTON) {
+        inputs[0].mi.dwFlags = MOUSEEVENTF_RIGHTDOWN;
+        inputs[1].mi.dwFlags = MOUSEEVENTF_RIGHTUP;
+    } else {
+        return;
+    }
+    SendInput(2, inputs, sizeof(INPUT));
+}
+
 } // namespace
 
 HotkeyMonitor::~HotkeyMonitor() { stop(); }
@@ -85,6 +127,7 @@ LRESULT HotkeyMonitor::feedMouseForTest(WPARAM wParam, POINT pt, DWORD mouseData
 void HotkeyMonitor::fireHoldTimerForTest() { state_.onHoldTimer(makeOps()); }
 
 void HotkeyMonitor::resetKeyStateForTest() {
+    state_.cancelActiveRegionDrag(makeOps());
     state_.cancelPendingHold(makeOps());
     state_.resetKeys();
 }
@@ -135,6 +178,21 @@ HotkeyOps HotkeyMonitor::makeOps() {
         },
         [](void* ctx, PopupSnapshot& out) -> bool {
             return static_cast<HotkeyMonitor*>(ctx)->readPopupSnapshotLockFree(out);
+        },
+        [](void* ctx, POINT pt) -> uint32_t {
+            auto* s = static_cast<HotkeyMonitor*>(ctx);
+            if (s->testHooks_ && s->testHooks_->getDpiAtPoint) return s->testHooks_->getDpiAtPoint(s->testHooks_->ctx, pt);
+            return queryDpiAtPointFast(pt);
+        },
+        [](void* ctx, int mouseVk) {
+            auto* s = static_cast<HotkeyMonitor*>(ctx);
+            if (s->testHooks_ && s->testHooks_->replayMouseClick) {
+                s->testHooks_->replayMouseClick(s->testHooks_->ctx, mouseVk);
+                return;
+            }
+            if (HWND hw = s->hookHwnd_.load(std::memory_order_relaxed)) {
+                PostMessageW(hw, WM_HOOK_REPLAY_MOUSE, static_cast<WPARAM>(mouseVk), 0);
+            }
         },
         this
     };
@@ -192,6 +250,7 @@ void HotkeyMonitor::hookThreadMain(HookConfig initialCfg, HANDLE readyEvent, boo
         DispatchMessageW(&msg);
     }
 
+    state_.cancelActiveRegionDrag(makeOps());
     state_.cancelPendingHold(makeOps());
     uninstallHooks();
     HotkeyMonitor* expected = this;
@@ -213,19 +272,26 @@ LRESULT CALLBACK HotkeyMonitor::hookWndProc(HWND hwnd, UINT msg, WPARAM wParam, 
         if (msg == WM_HOOK_APPLY_CONFIG) {
             HookConfig next{};
             { std::lock_guard<std::mutex> lock(self->cfgMu_); next = self->pendingCfg_; }
+            self->state_.cancelActiveRegionDrag(self->makeOps());
             self->state_.cancelPendingHold(self->makeOps());
             self->state_.reset(next, false);
             return 0;
         }
         if (msg == WM_HOOK_RESET_KEYS) {
+            self->state_.cancelActiveRegionDrag(self->makeOps());
             self->state_.cancelPendingHold(self->makeOps());
             self->state_.resetKeys();
             return 0;
         }
         if (msg == WM_HOOK_RESET_AND_REINSTALL) {
+            self->state_.cancelActiveRegionDrag(self->makeOps());
             self->state_.cancelPendingHold(self->makeOps());
             self->state_.resetKeys();
             if (!self->installHooks()) logWarn("Hook reinstall partially failed after resume/unlock");
+            return 0;
+        }
+        if (msg == WM_HOOK_REPLAY_MOUSE) {
+            replayMouseClickWin32(static_cast<int>(wParam));
             return 0;
         }
         if (msg == WM_HOOK_SHUTDOWN) { PostQuitMessage(0); return 0; }
@@ -246,8 +312,12 @@ LRESULT CALLBACK HotkeyMonitor::kbProc(int code, WPARAM wParam, LPARAM lParam) {
 
 LRESULT CALLBACK HotkeyMonitor::mouseProc(int code, WPARAM wParam, LPARAM lParam) {
     if (code == HC_ACTION) {
-        if (HotkeyMonitor* self = sInstance_.load(std::memory_order_relaxed)) {
-            if (auto* ms = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam)) {
+        if (auto* ms = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam)) {
+            // Never re-intercept synthetic mouse clicks replayed by HoverDict itself.
+            if (ms->dwExtraInfo == kReplayMouseExtraInfo) {
+                return CallNextHookEx(nullptr, code, wParam, lParam);
+            }
+            if (HotkeyMonitor* self = sInstance_.load(std::memory_order_relaxed)) {
                 if (LRESULT res = self->state_.handleMouse(wParam, ms->pt, ms->mouseData, self->makeOps())) return res;
             }
         }

@@ -527,4 +527,97 @@ OcrHit WinrtOcrEngine::recognizeAtCursor(const CapturedImage& img,
     return hit;
 }
 
+std::string WinrtOcrEngine::recognizeRegionText(const CapturedImage& img,
+                                                const OcrPickupOptions& opts) {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    if (!img.valid() || !impl_->ensureEngines()) return {};
+
+    std::vector<size_t> order = impl_->selectEngineOrder(opts);
+    if (order.empty()) return {};
+
+    const RectI fullRect{ 0, 0, img.width, img.height };
+    const int scale = (img.dpi <= 120 && img.width <= 1600 && img.height <= 1200) ? 2 : 1;
+
+    auto joinLinesToParagraphs = [](std::vector<OcrLineBox> lines) -> std::string {
+        if (lines.empty()) return {};
+        std::sort(lines.begin(), lines.end(), [](const OcrLineBox& a, const OcrLineBox& b) {
+            int dy = std::abs(a.screenRect.top - b.screenRect.top);
+            int minH = std::max(8, std::min(a.screenRect.height(), b.screenRect.height()));
+            if (dy < minH / 2) return a.screenRect.left < b.screenRect.left;
+            return a.screenRect.top < b.screenRect.top;
+        });
+
+        // Median line height to distinguish wrapped lines vs. paragraph breaks
+        std::vector<int> heights;
+        heights.reserve(lines.size());
+        for (const auto& l : lines) heights.push_back(std::max(8, l.screenRect.height()));
+        std::nth_element(heights.begin(), heights.begin() + heights.size() / 2, heights.end());
+        const int medH = std::max(10, heights[heights.size() / 2]);
+
+        std::string out;
+        int prevBottom = lines[0].screenRect.bottom;
+        for (size_t i = 0; i < lines.size(); ++i) {
+            std::string lt = trimAscii(lines[i].text);
+            if (lt.empty()) continue;
+            if (!out.empty()) {
+                int gap = lines[i].screenRect.top - prevBottom;
+                if (gap > static_cast<int>(medH * 0.85f)) {
+                    out += "\n\n";
+                } else if (!out.empty() && out.back() == '-' && lt.size() > 1 &&
+                           static_cast<unsigned char>(lt[0]) >= 'a' && static_cast<unsigned char>(lt[0]) <= 'z') {
+                    out.pop_back(); // Rejoin hyphenated line break
+                } else {
+                    const bool cjkJoin = isCjkDominantUtf8(lt) && isCjkDominantUtf8(out);
+                    if (!cjkJoin) out.push_back(' ');
+                }
+            }
+            out += lt;
+            prevBottom = std::max(prevBottom, lines[i].screenRect.bottom);
+        }
+        return trimAscii(out);
+    };
+
+    auto runRegionPass = [&](bool invertContrast) -> std::string {
+        std::string best;
+        try {
+            SoftwareBitmap bmp = Impl::buildSoftwareBitmap(img, fullRect, scale, invertContrast);
+            Impl::ScopeClose<SoftwareBitmap> bmpGuard{ bmp };
+            for (size_t idx : order) {
+                OcrResult res = impl_->engines[idx].engine.RecognizeAsync(bmp).get();
+                auto lines = Impl::extractLines(res, img.screenX, img.screenY, scale);
+                std::string text = joinLinesToParagraphs(std::move(lines));
+                if (text.empty()) continue;
+                if (best.empty() || (!looksLikeGarbledOcrText(text) && looksLikeGarbledOcrText(best)) ||
+                    (looksLikeGarbledOcrText(best) == looksLikeGarbledOcrText(text) && text.size() > best.size() + 8)) {
+                    best = std::move(text);
+                }
+                if (!looksLikeGarbledOcrText(best)) break;
+            }
+        } catch (const hresult_error& e) {
+            logWarn("WinRT region OCR exception: " + wideToUtf8(std::wstring(e.message().c_str())));
+        }
+        return best;
+    };
+
+    std::string text = runRegionPass(false);
+    if (text.empty()) {
+        // Compute average luminance across region for dark-UI contrast-inversion retry
+        uint64_t sum = 0, cnt = 0;
+        const int stepX = std::max(1, img.width / 48);
+        const int stepY = std::max(1, img.height / 48);
+        for (int y = 0; y < img.height; y += stepY) {
+            const uint8_t* row = img.bgra.data() + static_cast<size_t>(y) * img.width * 4;
+            for (int x = 0; x < img.width; x += stepX) {
+                const uint8_t* p = row + x * 4;
+                sum += (static_cast<uint64_t>(p[2]) * 77 + static_cast<uint64_t>(p[1]) * 150 + static_cast<uint64_t>(p[0]) * 29) >> 8;
+                ++cnt;
+            }
+        }
+        if (cnt > 0 && (static_cast<double>(sum) / static_cast<double>(cnt)) < 145.0) {
+            text = runRegionPass(true);
+        }
+    }
+    return text;
+}
+
 } // namespace hoverdict

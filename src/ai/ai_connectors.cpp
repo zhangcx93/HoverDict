@@ -313,6 +313,18 @@ std::string buildGeminiNativeUrl(const std::string& endpoint, const std::string&
     return origin + "/v1beta/models/" + cleanModel + ":generateContent";
 }
 
+std::string buildGeminiNativeStreamUrl(const std::string& endpoint, const std::string& model) {
+    std::string base = buildGeminiNativeUrl(endpoint, model);
+    size_t pos = base.find(":generateContent");
+    if (pos != std::string::npos) {
+        base.replace(pos, 16, ":streamGenerateContent");
+    }
+    if (base.find("alt=sse") == std::string::npos) {
+        base += (base.find('?') == std::string::npos) ? "?alt=sse" : "&alt=sse";
+    }
+    return base;
+}
+
 std::string chooseDefaultReasoningEffort(const std::string& endpoint, const std::string& model) {
     if (isLocalEndpointUrl(endpoint)) return {};
     if (detectCloudConnector(endpoint) == CloudConnectorKind::DeepSeek) return {};
@@ -450,8 +462,10 @@ JsonValue buildGeminiNativePayload(const ChatCallRequest& req,
     }
 
     if (!omitMediaRes && hasImg) {
-        const bool isLow = (req.imageDetail && std::strcmp(req.imageDetail, "low") == 0);
-        genCfg["mediaResolution"] = isLow ? "MEDIA_RESOLUTION_LOW" : "MEDIA_RESOLUTION_MEDIUM";
+        const bool isLow  = (req.imageDetail && std::strcmp(req.imageDetail, "low") == 0);
+        const bool isHigh = (req.imageDetail && std::strcmp(req.imageDetail, "high") == 0);
+        genCfg["mediaResolution"] = isLow ? "MEDIA_RESOLUTION_LOW"
+                                          : (isHigh ? "MEDIA_RESOLUTION_HIGH" : "MEDIA_RESOLUTION_MEDIUM");
     }
 
     payload["generationConfig"] = std::move(genCfg);
@@ -748,6 +762,308 @@ ChatCallResponse executeChatCompletion(const ChatCallRequest& req) {
         ? parseGeminiNativeResponse(resp.body, out.assistantText, out.usageSummary, out.error)
         : parseOpenAiChatResponse(resp.body, out.assistantText, out.usageSummary, out.error);
     out.ok = parsed;
+    return out;
+}
+
+void ThinkTagStreamFilter::feed(const std::string& in, const std::function<void(const std::string&)>& emit) {
+    if (in.empty()) return;
+    static constexpr const char kOpenTag[] = "<think>";
+    static constexpr size_t kOpenLen = 7;
+    static constexpr const char kCloseTag[] = "</think>";
+    static constexpr size_t kCloseLen = 8;
+
+    std::string buf = pending_ + in;
+    pending_.clear();
+
+    std::string out;
+    out.reserve(buf.size());
+    size_t i = 0;
+    while (i < buf.size()) {
+        if (inThink_) {
+            size_t closePos = buf.find(kCloseTag, i);
+            if (closePos != std::string::npos) {
+                i = closePos + kCloseLen;
+                inThink_ = false;
+                skipLeadingWs_ = true;
+                continue;
+            }
+            // Keep at most the longest suffix matching a prefix of "</think>"
+            const size_t maxKeep = std::min(kCloseLen - 1, buf.size() - i);
+            for (size_t k = maxKeep; k > 0; --k) {
+                if (std::memcmp(buf.data() + buf.size() - k, kCloseTag, k) == 0) {
+                    pending_.assign(buf.data() + buf.size() - k, k);
+                    break;
+                }
+            }
+            break;
+        }
+
+        size_t ltPos = buf.find('<', i);
+        if (ltPos == std::string::npos) {
+            out.append(buf, i, buf.size() - i);
+            break;
+        }
+        if (ltPos > i) out.append(buf, i, ltPos - i);
+        const size_t rem = buf.size() - ltPos;
+        if (rem >= kOpenLen) {
+            if (std::memcmp(buf.data() + ltPos, kOpenTag, kOpenLen) == 0) {
+                inThink_ = true;
+                i = ltPos + kOpenLen;
+            } else {
+                out.push_back('<');
+                i = ltPos + 1;
+            }
+        } else {
+            if (std::memcmp(buf.data() + ltPos, kOpenTag, rem) == 0) {
+                pending_.assign(buf.data() + ltPos, rem);
+                break;
+            }
+            out.push_back('<');
+            i = ltPos + 1;
+        }
+    }
+
+    if (skipLeadingWs_ && !out.empty()) {
+        size_t firstNonWs = 0;
+        while (firstNonWs < out.size() &&
+               (out[firstNonWs] == ' ' || out[firstNonWs] == '\t' ||
+                out[firstNonWs] == '\r' || out[firstNonWs] == '\n')) {
+            ++firstNonWs;
+        }
+        if (firstNonWs > 0) out.erase(0, firstNonWs);
+        if (!out.empty()) skipLeadingWs_ = false;
+    }
+
+    if (!out.empty() && emit) emit(out);
+}
+
+void ThinkTagStreamFilter::flush(const std::function<void(const std::string&)>& emit) {
+    if (!inThink_ && !pending_.empty()) {
+        skipLeadingWs_ = false;
+        std::string tail = std::move(pending_);
+        pending_.clear();
+        if (emit) emit(tail);
+    } else {
+        pending_.clear();
+    }
+}
+
+SseDeltaExtractor::SseDeltaExtractor(CloudConnectorKind kind) : kind_(kind) {}
+
+void SseDeltaExtractor::processLine(const std::string& rawLine,
+                                    const std::function<void(const std::string&)>& onText) {
+    if (done_) return;
+    std::string line = rawLine;
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line.empty() || line[0] == ':') return;
+    if (line.rfind("data:", 0) != 0) return;
+
+    sawSseData_ = true;
+    rawFallback_.clear();
+    size_t pos = 5;
+    while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) ++pos;
+    std::string payload = line.substr(pos);
+    if (payload.empty()) return;
+    if (payload == "[DONE]") { done_ = true; return; }
+
+    JsonValue chunk;
+    if (!JsonValue::parse(payload, chunk) || !chunk.isObject()) return;
+
+    if (kind_ == CloudConnectorKind::GeminiNative) {
+        if (chunk.has("usageMetadata") && chunk.get("usageMetadata").isObject()) {
+            const auto& um = chunk.get("usageMetadata");
+            int inTok = um.get("promptTokenCount").asInt(0);
+            int outTok = um.get("candidatesTokenCount").asInt(0);
+            if (inTok > 0 || outTok > 0) {
+                usageSummary_ = "in=" + std::to_string(inTok) + " out=" + std::to_string(outTok);
+            }
+        }
+        const auto& cands = chunk.get("candidates");
+        if (cands.isArray() && !cands.asArray().empty()) {
+            const auto& parts = cands.asArray()[0].get("content").get("parts");
+            if (parts.isArray()) {
+                std::string delta;
+                for (const auto& p : parts.asArray()) {
+                    if (!p.isObject() || p.get("thought").asBool(false)) continue;
+                    const std::string& t = p.get("text").asString();
+                    if (!t.empty()) delta += t;
+                }
+                if (!delta.empty()) thinkFilter_.feed(delta, onText);
+            }
+        }
+        return;
+    }
+
+    if (chunk.has("usage") && chunk.get("usage").isObject()) {
+        const auto& u = chunk.get("usage");
+        int inTok = u.get("prompt_tokens").asInt(0);
+        int outTok = u.get("completion_tokens").asInt(0);
+        if (inTok > 0 || outTok > 0) {
+            usageSummary_ = "in=" + std::to_string(inTok) + " out=" + std::to_string(outTok);
+        }
+    }
+    const auto& choices = chunk.get("choices");
+    if (!choices.isArray() || choices.asArray().empty()) return;
+    const auto& ch0 = choices.asArray()[0];
+    std::string delta;
+    if (ch0.has("delta") && ch0.get("delta").isObject()) {
+        delta = ch0.get("delta").get("content").asString();
+    } else if (ch0.has("message") && ch0.get("message").isObject()) {
+        delta = ch0.get("message").get("content").asString();
+    }
+    if (!delta.empty()) thinkFilter_.feed(delta, onText);
+}
+
+void SseDeltaExtractor::feed(const char* data, size_t len,
+                             const std::function<void(const std::string&)>& onText) {
+    if (!data || len == 0 || done_) return;
+    if (!sawSseData_ && rawFallback_.size() < 262144) {
+        rawFallback_.append(data, std::min<size_t>(len, 262144 - rawFallback_.size()));
+    }
+    lineBuf_.append(data, len);
+    size_t start = 0;
+    while (true) {
+        size_t nl = lineBuf_.find('\n', start);
+        if (nl == std::string::npos) break;
+        processLine(lineBuf_.substr(start, nl - start), onText);
+        start = nl + 1;
+        if (done_) break;
+    }
+    if (start > 0) lineBuf_.erase(0, start);
+}
+
+void SseDeltaExtractor::finish(const std::function<void(const std::string&)>& onText) {
+    if (!lineBuf_.empty() && !done_) {
+        processLine(lineBuf_, onText);
+        lineBuf_.clear();
+    }
+    if (!sawSseData_ && !rawFallback_.empty()) {
+        std::string fullText, usage, err;
+        bool ok = (kind_ == CloudConnectorKind::GeminiNative)
+            ? parseGeminiNativeResponse(rawFallback_, fullText, usage, err)
+            : parseOpenAiChatResponse(rawFallback_, fullText, usage, err);
+        if (ok) {
+            if (!usage.empty()) usageSummary_ = usage;
+            thinkFilter_.feed(fullText, onText);
+        }
+    }
+    thinkFilter_.flush(onText);
+}
+
+ChatCallResponse executeChatCompletionStream(const ChatCallRequest& req,
+                                             const std::function<void(const std::string&)>& onDelta) {
+    ChatCallResponse out;
+    const CloudConnectorKind kind = detectCloudConnector(req.endpoint);
+    const std::string capKey = req.endpoint + "|" + req.model;
+    EndpointCapFlags caps = EndpointCapCache::instance().get(capKey);
+
+    const std::string targetUrl = (kind == CloudConnectorKind::GeminiNative)
+        ? buildGeminiNativeStreamUrl(req.endpoint, req.model)
+        : req.endpoint;
+    const std::string bearerTok = (kind == CloudConnectorKind::GeminiNative) ? std::string{} : req.apiKey;
+    const std::string extraHdrs = (kind == CloudConnectorKind::GeminiNative && !req.apiKey.empty())
+        ? ("x-goog-api-key: " + req.apiKey + "\r\n") : std::string{};
+
+    auto buildBody = [&]() -> std::string {
+        if (kind == CloudConnectorKind::GeminiNative) {
+            return buildGeminiNativePayload(req, caps.omitReasoningEffort, caps.omitMediaResolution, true).dump();
+        }
+        JsonValue payload = buildOpenAiCompatiblePayload(req, kind, caps.omitReasoningEffort, true, true);
+        payload["stream"] = true;
+        return payload.dump();
+    };
+
+    const int budgetMs = std::max(2000, req.timeoutMs);
+    std::string bodyStr = buildBody();
+    bool emittedAny = false;
+    std::string accumulated;
+    std::string usageSummary;
+    HttpResponse resp;
+
+    auto runOnce = [&]() {
+        accumulated.clear();
+        emittedAny = false;
+        SseDeltaExtractor extractor(kind);
+        auto emitChunk = [&](const std::string& delta) {
+            if (delta.empty()) return;
+            emittedAny = true;
+            accumulated += delta;
+            if (onDelta) onDelta(delta);
+        };
+        resp = httpPostJsonStream(targetUrl, bodyStr, bearerTok, budgetMs,
+                                  [&](const char* data, size_t len) -> bool {
+                                      if (req.cancelFlag && req.cancelFlag->load(std::memory_order_relaxed)) return false;
+                                      extractor.feed(data, len, emitChunk);
+                                      return true;
+                                  },
+                                  req.cancelFlag, extraHdrs);
+        if (resp.ok()) {
+            extractor.finish(emitChunk);
+            usageSummary = extractor.usageSummary();
+        }
+    };
+
+    runOnce();
+
+    // Automatic 400/422 capability downgrade before any streamed bytes have been emitted
+    for (int dg = 0; dg < 3 && !emittedAny && (resp.statusCode == 400 || resp.statusCode == 422); ++dg) {
+        std::string lowBody = toLowerAscii(resp.body);
+        bool modified = false;
+        if (kind == CloudConnectorKind::GeminiNative) {
+            if (!caps.omitReasoningEffort && lowBody.find("thinking") != std::string::npos) {
+                caps.omitReasoningEffort = true;
+                EndpointCapCache::instance().markOmitReasoning(capKey);
+                modified = true;
+            } else if (!caps.omitMediaResolution &&
+                       (lowBody.find("mediaresolution") != std::string::npos || lowBody.find("media_resolution") != std::string::npos)) {
+                caps.omitMediaResolution = true;
+                EndpointCapCache::instance().markOmitMediaResolution(capKey);
+                modified = true;
+            } else if (!caps.omitReasoningEffort) {
+                caps.omitReasoningEffort = true;
+                EndpointCapCache::instance().markOmitReasoning(capKey);
+                modified = true;
+            } else if (!caps.omitMediaResolution && req.jpegImage && !req.jpegImage->empty()) {
+                caps.omitMediaResolution = true;
+                EndpointCapCache::instance().markOmitMediaResolution(capKey);
+                modified = true;
+            }
+        } else {
+            if (!caps.omitReasoningEffort && !chooseDefaultReasoningEffort(req.endpoint, req.model).empty()) {
+                caps.omitReasoningEffort = true;
+                EndpointCapCache::instance().markOmitReasoning(capKey);
+                modified = true;
+            } else if (lowBody.find("stream") != std::string::npos) {
+                // Server explicitly rejected streaming -> fall back cleanly to non-streaming call
+                ChatCallResponse fb = executeChatCompletion(req);
+                if (fb.ok) {
+                    std::string clean = stripThinkBlocks(fb.assistantText);
+                    if (!clean.empty() && onDelta) onDelta(clean);
+                    fb.assistantText = std::move(clean);
+                }
+                return fb;
+            }
+        }
+        if (!modified) break;
+        bodyStr = buildBody();
+        runOnce();
+    }
+
+    if (!resp.ok()) {
+        if (emittedAny && resp.error.empty()) {
+            out.ok = true;
+            out.assistantText = std::move(accumulated);
+            out.usageSummary = std::move(usageSummary);
+            return out;
+        }
+        out.assistantText = std::move(accumulated);
+        out.error = !resp.error.empty() ? resp.error : extractApiErrorMessage(resp.statusCode, resp.body);
+        return out;
+    }
+
+    out.ok = true;
+    out.assistantText = std::move(accumulated);
+    out.usageSummary = std::move(usageSummary);
     return out;
 }
 

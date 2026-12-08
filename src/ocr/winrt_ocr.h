@@ -20,6 +20,11 @@ public:
                              const WordExistsFn& isKnownWord = nullptr,
                              const OcrPickupOptions& opts = {});
 
+    // Extracts full paragraph text in reading order across the entire captured region
+    // (used when Vision is disabled / text-only cloud endpoints / split MT translators).
+    std::string recognizeRegionText(const CapturedImage& img,
+                                    const OcrPickupOptions& opts = {});
+
 private:
     struct Impl;
     Impl* impl_ = nullptr;
