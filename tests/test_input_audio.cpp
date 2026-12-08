@@ -454,4 +454,20 @@ void testSpeakerControllerBehavior() {
         EXPECT_TRUE(!popupSc.isSentencePulsing() && !popupSc.isSentenceActive());
         EXPECT_TRUE(!popupSc.onTtsState(gm, true) && mainSc.onTtsState(gm, true) && mainSc.isWordPulsing() && !popupSc.isWordPulsing());
     }
+
+    // 5) Inline sentence word click overrides active sentence speaker cleanly and tracks InlineWord state
+    {
+        SpeakerController sc;
+        EXPECT_TRUE(sc.clickSentence(kSentence, mockSpeak, mockStop));
+        const uint64_t gs = sc.activeGen;
+        EXPECT_TRUE(sc.onTtsState(gs, true) && sc.isSentencePulsing());
+
+        EXPECT_TRUE(sc.clickInlineWord("cherry blossoms", mockSpeak));
+        const uint64_t gi = sc.activeGen;
+        EXPECT_TRUE(gi > gs && spoken.back() == "cherry blossoms");
+        EXPECT_TRUE(!sc.isSentenceActive() && !sc.isSentencePulsing() && !sc.isWordPulsing());
+        EXPECT_TRUE(!sc.onTtsState(gs, false));
+        EXPECT_TRUE(sc.onTtsState(gi, true) && sc.isInlineWordPulsing() && !sc.isWordPulsing() && !sc.isSentencePulsing());
+        EXPECT_TRUE(sc.onTtsState(gi, false) && !sc.isInlineWordPulsing());
+    }
 }

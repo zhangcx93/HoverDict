@@ -33,6 +33,7 @@ int main() {
     testMultilingualAiParsingAndHighlighting();
     testContextualUiAndNonSentenceHandling();
     testHighlightReconciliationGeneralFix();
+    testBidirectionalWordAlignments();
     testWordHighlightCoreAndContentLoss();
     testScientificIdentifiersAndSentencePreservation();
 

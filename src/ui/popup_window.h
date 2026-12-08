@@ -79,6 +79,10 @@ public:
     float sentenceBoxTopDip() const { return sentenceBoxY_; }
     float sentenceBoxBottomDip() const { return sentenceBoxY_ + sentenceBlock_.boxH; }
     bool hasSentenceBox() const { return sentenceBlock_.boxH > 4.0f; }
+    size_t sentenceAlignmentCount() const { return sentenceBlock_.alignRanges.size(); }
+    bool setSentenceHoverAlignmentForQa(size_t alignIdx, ui::SentenceSide side);
+    void clearSentenceHoverForQa();
+    std::string clickSentenceWordForQa(size_t alignIdx, ui::SentenceSide side);
     std::string displayedContextMeaning() const { return ai_.contextMeaning; }
     bool hasOfflineContent() const { return hasOfflineContent_; }
     bool isVisionFallbackPending() const { return visionFallbackPending_; }
@@ -169,6 +173,8 @@ private:
     bool lemmaChipClickable_ = false;
     bool hoverWordSpeaker_ = false, hoverSentenceSpeaker_ = false;
     bool hoverHeadword_ = false, hoverLemma_ = false;
+    bool trackingMouseLeave_ = false;
+    ui::SentenceWordHover sentenceHover_{};
 
     bool animTimerRunning_ = false;
     std::chrono::steady_clock::time_point lastTick_;

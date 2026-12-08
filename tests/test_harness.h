@@ -50,6 +50,7 @@ void testHighlightAndLlmParsing();
 void testMultilingualAiParsingAndHighlighting();
 void testContextualUiAndNonSentenceHandling();
 void testHighlightReconciliationGeneralFix();
+void testBidirectionalWordAlignments();
 void testAsyncHttpInstantCancel();
 void testModelCatalogAndManager();
 void testExclusiveProvidersAndHardwareAccel();

@@ -111,6 +111,9 @@ UiPalette getPalette(bool dark) {
         p.hlBg              = rgba(71, 230, 255, 0.16f);
         p.hlUnderline       = rgba(71, 230, 255, 0.78f);
         p.hlText            = rgba(71, 230, 255);
+        p.hlHoverBg         = rgba(251, 191, 36, 0.20f);
+        p.hlHoverUnderline  = rgba(251, 191, 36, 0.88f);
+        p.hlHoverText       = rgba(253, 224, 116);
         p.lemmaBg           = rgba(51, 143, 255, 0.12f);
         p.lemmaBorder       = rgba(51, 143, 255, 0.28f);
         p.lemmaText         = rgba(122, 192, 255);
@@ -172,6 +175,9 @@ UiPalette getPalette(bool dark) {
     p.hlBg              = rgba(206, 235, 251);
     p.hlUnderline       = rgba(34, 146, 228, 0.85f);
     p.hlText            = rgba(15, 58, 104);
+    p.hlHoverBg         = rgba(254, 232, 174);
+    p.hlHoverUnderline  = rgba(217, 119, 6, 0.85f);
+    p.hlHoverText       = rgba(124, 58, 4);
     p.lemmaBg           = rgba(234, 244, 253);
     p.lemmaBorder       = rgba(189, 217, 244);
     p.lemmaText         = rgba(21, 82, 199);

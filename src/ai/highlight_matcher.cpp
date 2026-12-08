@@ -292,6 +292,68 @@ bool findFlexibleSpanInText(const std::string& haystack,
     return false;
 }
 
+std::vector<TextSpan> findAllFlexibleSpans(const std::string& haystack,
+                                           const std::string& needle) {
+    std::vector<TextSpan> spans;
+    if (haystack.empty() || needle.empty()) return spans;
+
+    const bool isCjk = tokenHasCjkOrKana(needle);
+
+    // Pass 1: Exact Unicode match (whole-word for non-CJK, substring for CJK/Kana)
+    spans = findMappedSpans(haystack, needle, !isCjk, false);
+    if (!spans.empty()) return spans;
+
+    // Pass 2: Flexible separator match (hyphens / spaces / middle dots)
+    spans = findMappedSpans(haystack, needle, !isCjk, true);
+    if (!spans.empty()) return spans;
+
+    // Pass 3: Tokens containing symbols/code/math (e.g. "C++", "L(θ)", "dictMgr_")
+    if (!isCjk) {
+        bool hasNonLetterEdge = false;
+        size_t p = 0;
+        uint32_t firstCp = decodeUtf8Codepoint(needle, p);
+        uint32_t lastCp = firstCp;
+        while (p < needle.size()) lastCp = decodeUtf8Codepoint(needle, p);
+        if (!isNonCjkWordLetter(firstCp) || !isNonCjkWordLetter(lastCp)) hasNonLetterEdge = true;
+        if (hasNonLetterEdge) {
+            spans = findMappedSpans(haystack, needle, false, false);
+            if (!spans.empty()) return spans;
+        }
+    }
+
+    // Pass 4: Single-word English inflection / lemma-aware match
+    if (!isCjk && needle.find(' ') == std::string::npos) {
+        std::string lowSent = toLowerAscii(haystack);
+        std::string lowWord = toLowerAscii(needle);
+        for (size_t i = 0; i < lowSent.size(); ) {
+            if (!isAsciiAlpha(lowSent[i])) { ++i; continue; }
+            size_t start = i;
+            while (i < lowSent.size() && (isAsciiAlpha(lowSent[i]) || lowSent[i] == '\'' || lowSent[i] == '-')) ++i;
+            size_t end = i;
+            while (end > start && !isAsciiAlpha(lowSent[end - 1])) --end;
+            if (end > start && isLemmaOfToken(lowWord, lowSent.substr(start, end - start))) {
+                spans.push_back({ start, end - start });
+            }
+        }
+        if (!spans.empty()) return spans;
+
+        // Pass 5: Unicode prefix fallback (Turkish agglutination / English over-stemming)
+        if (countUtf8Codepoints(needle) >= 3) {
+            auto pref = findMappedSpans(haystack, needle, false, false);
+            for (const auto& sp : pref) {
+                if (sp.start == 0 || !isUnicodeWordCharBefore(haystack, sp.start)) {
+                    size_t end = sp.start + sp.length;
+                    while (end < haystack.size() && isUnicodeWordCharAt(haystack, end)) {
+                        decodeUtf8Codepoint(haystack, end);
+                    }
+                    spans.push_back({ sp.start, end - sp.start });
+                }
+            }
+        }
+    }
+    return spans;
+}
+
 std::string wrapWordWithBrackets(const std::string& sentence,
                                  const std::string& word,
                                  double preferredRelPos) {

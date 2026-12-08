@@ -400,6 +400,68 @@ int runQaSuite(QaAppContext& ctx, const std::wstring& outDir) {
                   placedSide && midSnap && doneDark && doneLightSnap);
     }
 
+    // 3c) Interactive Bilingual Word-Alignment Hover Highlighting & Click-to-Speak TTS (Dark + Light)
+    {
+        CapturedImage cap = samples.img;
+        if (cap.monitorRect.empty()) {
+            cap.dpi = 96;
+            cap.monitorRect = { 0, 0, 1920, 1080 };
+            cap.workRect = { 0, 0, 1920, 1040 };
+        }
+        OcrHit hit;
+        hit.found = true;
+        hit.word = hit.rawToken = "ephemeral";
+        hit.wordRect = { cap.workRect.left + 260, cap.workRect.top + 180,
+                         cap.workRect.left + 350, cap.workRect.top + 204 };
+        hit.sentence = "The ephemeral beauty of the cherry blossoms fades within days.";
+        DictEntry de = ctx.dictMgr.lookup("ephemeral");
+        if (!de.found) { de.found = true; de.headword = "ephemeral"; de.phonetic = "\xC9\xAA\xCB\x88""fem\xC9\x99r\xC9\x99l"; }
+
+        AiExplainResult alignAi;
+        alignAi.ok = true;
+        alignAi.word = "ephemeral";
+        alignAi.providerLabel = "Built-in \xC2\xB7 qwen3-vl-4b";
+        alignAi.contextMeaning = "\xE8\xBD\xAC\xE7\x9E\xAC\xE5\x8D\xB3\xE9\x80\x9D\xE7\x9A\x84\xEF\xBC\x88\xE5\xBD\xA2\xE5\xAE\xB9\xE6\xA8\xB1\xE8\x8A\xB1\xE8\x8A\xB1\xE6\x9C\x9F\xE6\x9E\x81\xE7\x9F\xAD\xEF\xBC\x89";
+        alignAi.sentence = highlightWordInSentence(hit.sentence, "ephemeral");
+        alignAi.translation = parseHighlightMarkers("\xE6\xA8\xB1\xE8\x8A\xB1[[\xE8\xBD\xAC\xE7\x9E\xAC\xE5\x8D\xB3\xE9\x80\x9D]]\xE7\x9A\x84\xE7\xBE\x8E\xE5\x9C\xA8\xE5\x87\xA0\xE5\xA4\xA9\xE5\x86\x85\xE4\xBE\xBF\xE4\xBC\x9A\xE6\xB6\x88\xE9\x80\x9D\xE3\x80\x82");
+        alignAi.alignments = resolveWordAlignments(alignAi.sentence, alignAi.translation, {
+            { "ephemeral", "\xE8\xBD\xAC\xE7\x9E\xAC\xE5\x8D\xB3\xE9\x80\x9D" },
+            { "beauty", "\xE7\xBE\x8E" },
+            { "cherry blossoms", "\xE6\xA8\xB1\xE8\x8A\xB1" },
+            { "fades", "\xE6\xB6\x88\xE9\x80\x9D" },
+            { "within days", "\xE5\x9C\xA8\xE5\x87\xA0\xE5\xA4\xA9\xE5\x86\x85" }
+        });
+
+        AppConfig darkAlignCfg = ctx.cfg; darkAlignCfg.theme = "dark"; darkAlignCfg.uiLanguage = "zh-Hans";
+        ctx.popup.showOffline(9011, de, hit, cap, darkAlignCfg, true);
+        ctx.popup.applyAiResult(9011, alignAi);
+        ctx.popup.finishAnimationsNow();
+        bool hasAllPairs = (ctx.popup.sentenceAlignmentCount() == 5);
+        // Hover "cherry blossoms" (index 2) on Source side -> highlights both "cherry blossoms" & "樱花" in amber while "ephemeral" & "转瞬即逝" stay cyan
+        bool hoverSrcOk = ctx.popup.setSentenceHoverAlignmentForQa(2, ui::SentenceSide::Source);
+        bool snapHoverDark = ctx.popup.saveCardSnapshotPng(outDir + L"\\qa_42_align_hover_dark.png", 0x181C26);
+        std::string clickedSrc = ctx.popup.clickSentenceWordForQa(2, ui::SentenceSide::Source);
+        ctx.popup.clearSentenceHoverForQa();
+        ctx.popup.hide();
+
+        AppConfig lightAlignCfg = ctx.cfg; lightAlignCfg.theme = "light"; lightAlignCfg.uiLanguage = "en";
+        ctx.popup.showOffline(9012, de, hit, cap, lightAlignCfg, true);
+        ctx.popup.applyAiResult(9012, alignAi);
+        ctx.popup.finishAnimationsNow();
+        // Hover "消逝" (index 3) on Translation side -> highlights both "消逝" & "fades" in amber while "ephemeral" & "转瞬即逝" stay blue
+        bool hoverTrOk = ctx.popup.setSentenceHoverAlignmentForQa(3, ui::SentenceSide::Translation);
+        bool snapHoverLight = ctx.popup.saveCardSnapshotPng(outDir + L"\\qa_42b_align_hover_light.png", 0xECEFF4);
+        std::string clickedTr = ctx.popup.clickSentenceWordForQa(3, ui::SentenceSide::Translation);
+        ctx.popup.clearSentenceHoverForQa();
+        ctx.popup.hide();
+
+        rep.check("Interactive bilingual hover word-alignment map & click-to-speak TTS (dark + light)",
+                  hasAllPairs && hoverSrcOk && snapHoverDark && clickedSrc == "cherry blossoms" &&
+                  hoverTrOk && snapHoverLight && clickedTr == "\xE6\xB6\x88\xE9\x80\x9D",
+                  "pairs=" + std::to_string(ctx.popup.sentenceAlignmentCount()) +
+                  " srcClick='" + clickedSrc + "' trClick='" + clickedTr + "'");
+    }
+
     // 4) Steady-state leak stress test
     runLeakStressQa(ctx, rep, samples);
 

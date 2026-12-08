@@ -420,3 +420,128 @@ void testHighlightReconciliationGeneralFix() {
         EXPECT_EQ(res.sentence.highlights[0].start, secondPos);
     }
 }
+
+void testBidirectionalWordAlignments() {
+    auto sliceSpans = [](const std::string& text, const std::vector<TextSpan>& spans) {
+        std::string out;
+        for (const auto& sp : spans) {
+            if (!out.empty()) out += "|";
+            out += text.substr(sp.start, sp.length);
+        }
+        return out;
+    };
+
+    // 1) Standard EN -> ZH sentence with reversed word order & full 1-to-1 alignment map
+    {
+        OcrHit hit; hit.found = true; hit.word = "resilient"; hit.hasSentenceContext = true;
+        hit.sentence = "She remained resilient despite the setback.";
+        AiExplainResult res;
+        EXPECT_TRUE(parseAiExplainJson(
+            R"({"word":"resilient","phonetic":"rɪˈzɪliənt","lemma":"","dict_def":"","context_meaning":"坚韧的","in_sentence":true,"sentence":"She remained [[resilient]] despite the setback.","translation":"尽管遭遇挫折，她依然保持[[坚韧]]。","highlight_in_translation":"坚韧","alignments":[{"s":"She","t":"她"},{"s":"remained","t":"依然保持"},{"s":"resilient","t":"坚韧"},{"s":"despite","t":"尽管遭遇"},{"s":"the setback","t":"挫折"}]})",
+            hit, res));
+        EXPECT_TRUE(res.ok && res.hasSentence());
+        EXPECT_EQ(res.alignments.size(), static_cast<size_t>(5));
+        EXPECT_EQ(sliceSpans(res.sentence.text, res.alignments[0].sourceSpans), std::string("She"));
+        EXPECT_EQ(sliceSpans(res.translation.text, res.alignments[0].translationSpans), std::string("\xE5\xA5\xB9"));
+        EXPECT_EQ(sliceSpans(res.sentence.text, res.alignments[1].sourceSpans), std::string("remained"));
+        EXPECT_EQ(sliceSpans(res.translation.text, res.alignments[1].translationSpans), std::string("\xE4\xBE\x9D\xE7\x84\xB6\xE4\xBF\x9D\xE6\x8C\x81"));
+        EXPECT_EQ(sliceSpans(res.sentence.text, res.alignments[2].sourceSpans), std::string("resilient"));
+        EXPECT_EQ(sliceSpans(res.translation.text, res.alignments[2].translationSpans), std::string("\xE5\x9D\x9A\xE9\x9F\xA7"));
+        EXPECT_EQ(sliceSpans(res.sentence.text, res.alignments[3].sourceSpans), std::string("despite"));
+        EXPECT_EQ(sliceSpans(res.translation.text, res.alignments[3].translationSpans), std::string("\xE5\xB0\xBD\xE7\xAE\xA1\xE9\x81\xAD\xE9\x81\x87"));
+        EXPECT_EQ(sliceSpans(res.sentence.text, res.alignments[4].sourceSpans), std::string("the setback"));
+        EXPECT_EQ(sliceSpans(res.translation.text, res.alignments[4].translationSpans), std::string("\xE6\x8C\xAB\xE6\x8A\x98"));
+    }
+
+    // 2) Repeated words with local reordering ("near the dog" -> "狗旁边", "saw the dog" -> "看到了狗")
+    {
+        HighlightedText src{ "The cat near the dog saw the dog.", {} };
+        HighlightedText tr{ "\xE7\x8B\x97\xE6\x97\x81\xE8\xBE\xB9\xE7\x9A\x84\xE7\x8C\xAB\xE7\x9C\x8B\xE5\x88\xB0\xE4\xBA\x86\xE7\x8B\x97\xE3\x80\x82", {} };
+        auto aligns = resolveWordAlignments(src, tr, {
+            { "cat", "\xE7\x8C\xAB" },
+            { "near", "\xE6\x97\x81\xE8\xBE\xB9" },
+            { "dog", "\xE7\x8B\x97" },
+            { "saw", "\xE7\x9C\x8B\xE5\x88\xB0\xE4\xBA\x86" },
+            { "dog", "\xE7\x8B\x97" }
+        });
+        EXPECT_EQ(aligns.size(), static_cast<size_t>(5));
+        // First "dog" (index 2 in source order) must map to the FIRST "狗" (byte 0),
+        // and second "dog" (index 4) must map to the SECOND "狗" (near the end)!
+        EXPECT_EQ(sliceSpans(src.text, aligns[2].sourceSpans), std::string("dog"));
+        EXPECT_EQ(aligns[2].translationSpans[0].start, static_cast<size_t>(0));
+        EXPECT_EQ(sliceSpans(src.text, aligns[4].sourceSpans), std::string("dog"));
+        EXPECT_TRUE(aligns[4].translationSpans[0].start > aligns[3].translationSpans[0].start);
+    }
+
+    // 3) Many-to-one merging & coalescing + alternative JSON key names + stray markers/punctuation + bloated pair rejection
+    {
+        OcrHit hit; hit.found = true; hit.word = "resilient"; hit.hasSentenceContext = true;
+        hit.sentence = "She remained resilient despite the setback.";
+        AiExplainResult res;
+        EXPECT_TRUE(parseAiExplainJson(
+            R"({"word":"resilient","context_meaning":"dirençli","in_sentence":true,"sentence":"She remained [[resilient]] despite the setback.","translation":"Aksiliğe rağmen [[dirençli]] kaldı.","highlight_in_translation":"dirençli","alignments":[{"src":"She remained resilient despite the setback.","tgt":"Aksiliğe rağmen dirençli kaldı."},{"src":"She","tgt":"kaldı."},{"source":"remained","target":"kaldı"},{"s":"[[resilient]]","t":"[[dirençli]]"},["the setback","Aksiliğe"]]})",
+            hit, res));
+        EXPECT_EQ(res.alignments.size(), static_cast<size_t>(3));
+        // "She" + "remained" both mapping to "kaldı" coalesce cleanly into "She remained" <-> "kaldı"
+        EXPECT_EQ(sliceSpans(res.sentence.text, res.alignments[0].sourceSpans), std::string("She remained"));
+        EXPECT_EQ(sliceSpans(res.translation.text, res.alignments[0].translationSpans), std::string("kald\xC4\xB1"));
+        EXPECT_EQ(sliceSpans(res.sentence.text, res.alignments[1].sourceSpans), std::string("resilient"));
+        EXPECT_EQ(sliceSpans(res.translation.text, res.alignments[1].translationSpans), std::string("diren\xC3\xA7li"));
+        EXPECT_EQ(sliceSpans(res.sentence.text, res.alignments[2].sourceSpans), std::string("the setback"));
+        EXPECT_EQ(sliceSpans(res.translation.text, res.alignments[2].translationSpans), std::string("Aksili\xC4\x9F" "e"));
+    }
+
+    // 4) Legacy JSON without `alignments` field still synthesizes 1-pair fallback for selected word
+    {
+        OcrHit hit; hit.found = true; hit.word = "ephemeral"; hit.hasSentenceContext = true;
+        hit.sentence = "The ephemeral beauty fades.";
+        AiExplainResult res;
+        EXPECT_TRUE(parseAiExplainJson(
+            R"({"word":"ephemeral","context_meaning":"短暂的","in_sentence":true,"sentence":"The [[ephemeral]] beauty fades.","translation":"[[短暂]]的美会消逝。","highlight_in_translation":"短暂"})",
+            hit, res));
+        EXPECT_EQ(res.alignments.size(), static_cast<size_t>(1));
+        EXPECT_EQ(sliceSpans(res.sentence.text, res.alignments[0].sourceSpans), std::string("ephemeral"));
+        EXPECT_EQ(sliceSpans(res.translation.text, res.alignments[0].translationSpans), std::string("\xE7\x9F\xAD\xE6\x9A\x82"));
+    }
+
+    // 5) Selected-word alignment reconciles cleanly when LLM misplaced translation highlight, and in_sentence=false clears alignments
+    {
+        OcrHit hit; hit.found = true; hit.word = "task-outcome"; hit.hasSentenceContext = true;
+        hit.sentence = "Synapses were selective for task-outcome.";
+        AiExplainResult res;
+        EXPECT_TRUE(parseAiExplainJson(
+            R"({"word":"task-outcome","context_meaning":"任务结果","in_sentence":true,"sentence":"Synapses were selective for [[task-outcome]].","translation":"突触具有任务 - 结果的[[选择性]]。","highlight_in_translation":"选择性","alignments":[{"s":"Synapses","t":"突触"},{"s":"selective","t":"选择性"},{"s":"task-outcome","t":"选择性"}]})",
+            hit, res));
+        EXPECT_EQ(extractFirstHl(res.translation), std::string("\xE4\xBB\xBB\xE5\x8A\xA1 - \xE7\xBB\x93\xE6\x9E\x9C"));
+        bool foundTaskOutcome = false;
+        for (const auto& a : res.alignments) {
+            if (sliceSpans(res.sentence.text, a.sourceSpans) == "task-outcome") {
+                foundTaskOutcome = true;
+                EXPECT_EQ(sliceSpans(res.translation.text, a.translationSpans), std::string("\xE4\xBB\xBB\xE5\x8A\xA1 - \xE7\xBB\x93\xE6\x9E\x9C"));
+            }
+        }
+        EXPECT_TRUE(foundTaskOutcome);
+
+        OcrHit btnHit; btnHit.found = true; btnHit.word = "Play"; btnHit.sentence = "Play";
+        AiExplainResult btnRes;
+        EXPECT_TRUE(parseAiExplainJson(
+            R"({"word":"Play","context_meaning":"播放","in_sentence":false,"sentence":"","translation":"","highlight_in_translation":"","alignments":[{"s":"Play","t":"播放"}]})",
+            btnHit, btnRes));
+        EXPECT_TRUE(btnRes.alignments.empty());
+    }
+
+    // 6) Full-sentence translation mode (no single target word) still resolves all alignments with empty default highlights
+    {
+        OcrHit sentHit;
+        sentHit.word = "";
+        sentHit.sentence = "Cherry blossoms fade quickly.";
+        AiExplainResult res;
+        EXPECT_TRUE(parseAiExplainJson(
+            R"({"translation":"樱花凋谢得很快。","context_meaning":"","alignments":[{"s":"Cherry blossoms","t":"樱花"},{"s":"fade","t":"凋谢"},{"s":"quickly","t":"很快"}]})",
+            sentHit, res));
+        EXPECT_TRUE(res.ok && res.sentence.highlights.empty() && res.translation.highlights.empty());
+        EXPECT_EQ(res.alignments.size(), static_cast<size_t>(3));
+        EXPECT_EQ(sliceSpans(res.sentence.text, res.alignments[0].sourceSpans), std::string("Cherry blossoms"));
+        EXPECT_EQ(sliceSpans(res.translation.text, res.alignments[0].translationSpans), std::string("\xE6\xA8\xB1\xE8\x8A\xB1"));
+    }
+}

@@ -145,6 +145,11 @@ struct HighlightedText {
     std::vector<TextSpan> highlights; // Byte spans in `text`
 };
 
+struct WordAlignment {
+    std::vector<TextSpan> sourceSpans;      // Byte spans in sentence.text
+    std::vector<TextSpan> translationSpans; // Byte spans in translation.text
+};
+
 struct AiExplainResult {
     bool ok = false;
     std::string word;                   // Confirmed / VLM-corrected word
@@ -153,6 +158,7 @@ struct AiExplainResult {
     std::string dictDef;                // LLM-filled concise POS + lexical definitions when offline dict missed
     HighlightedText sentence;           // Source sentence with hovered word highlighted (empty if not in a sentence)
     HighlightedText translation;        // Translated sentence with corresponding word highlighted (empty if not in a sentence)
+    std::vector<WordAlignment> alignments; // Bidirectional word/phrase alignment map between `sentence` and `translation`
     std::string contextMeaning;         // Concise contextual explanation grounded in full visual/app/text context
     std::string providerLabel;          // e.g. "Local VLM" or "OpenAI API"
     std::string errorMessage;

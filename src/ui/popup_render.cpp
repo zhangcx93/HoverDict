@@ -218,7 +218,7 @@ void PopupWindow::buildOnlineLayouts() {
 
     sentenceBoxY_ = y;
     sentenceBlock_.build(dw, ai_.sentence, ai_.translation, dictFmt_.sentEn.Get(), dictFmt_.sentZh.Get(),
-                         kFontSentEn, kLineSentEn, kLineSentZh, contentW, 22.0f, 9.0f, 6.0f);
+                         kFontSentEn, kLineSentEn, kLineSentZh, contentW, 22.0f, 9.0f, 6.0f, ai_.alignments);
     if (!sentenceBlock_.speakerRelRect.empty()) {
         const auto& r = sentenceBlock_.speakerRelRect;
         sentenceSpeakerBtn_ = { kPadX + r.left, sentenceBoxY_ + r.top, kPadX + r.right, sentenceBoxY_ + r.bottom };
@@ -528,7 +528,8 @@ void PopupWindow::renderFrame(bool isRetry) {
             if (sentenceBlock_.boxH > 4.0f) {
                 sentenceBlock_.draw(surf_.factory(), rt, kPadX, sentenceBoxY_, cardW - kPadX * 2.0f,
                                     kFontSentEn, kFontSentZh, pal, aiAlpha,
-                                    hoverSentenceSpeaker_, speaker_.isSentencePulsing(), speakPulse_);
+                                    hoverSentenceSpeaker_, speaker_.isSentencePulsing(), speakPulse_,
+                                    nullptr, &sentenceHover_);
             }
         }
     } else if (hasOfflineContent_ && !aiPending_ && layAiError_) {

@@ -344,12 +344,20 @@ void MainWindow::onSubmitQuery() {
 
 void MainWindow::rebuildContentLayouts() {
     senseBlock_.clear();
+    sentenceBlock_.clear();
+    sentenceHover_ = {};
     if (!surf_.dwrite()) return;
-    if (!dict_.found && dict_.senses.empty() && dict_.enSenses.empty() && dict_.rawFallback.empty()) return;
     const float contentW = std::max(260.0f, clientW_ - kPadX * 2.0f);
-    senseBlock_.build(surf_.dwrite(), dict_, cfg_.targetLanguage,
-                      dictFmt_.badge.Get(), dictFmt_.def.Get(),
-                      contentW - 40.0f, 10.0f, 6.0f, 22.0f, 26.0f, 48.0f, 12.0f, 12, false);
+    if (dict_.found || !dict_.senses.empty() || !dict_.enSenses.empty() || !dict_.rawFallback.empty()) {
+        senseBlock_.build(surf_.dwrite(), dict_, cfg_.targetLanguage,
+                          dictFmt_.badge.Get(), dictFmt_.def.Get(),
+                          contentW - 40.0f, 10.0f, 6.0f, 22.0f, 26.0f, 48.0f, 12.0f, 12, false);
+    }
+    if (hasAi_ && ai_.ok && ai_.hasSentence()) {
+        sentenceBlock_.build(surf_.dwrite(), ai_.sentence, ai_.translation,
+                             dictFmt_.sentEn.Get(), dictFmt_.def.Get(),
+                             14.0f, 21.5f, 22.0f, contentW - 40.0f, 24.0f, 10.0f, 4.0f, ai_.alignments);
+    }
 }
 
 void MainWindow::hitTest(float x, float y, int& outCtrl, int& outChip, bool& outHist) const {
@@ -393,8 +401,8 @@ LRESULT CALLBACK MainWindow::editSubProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
 LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
     {
         LRESULT chromeRes = 0;
-        if (msg == WM_NCMOUSEMOVE && (hoveredCtrl_ != 0 || hoveredChipIdx_ >= 0)) {
-            hoveredCtrl_ = 0; hoveredChipIdx_ = -1;
+        if (msg == WM_NCMOUSEMOVE && (hoveredCtrl_ != 0 || hoveredChipIdx_ >= 0 || sentenceHover_.active())) {
+            hoveredCtrl_ = 0; hoveredChipIdx_ = -1; sentenceHover_ = {};
             InvalidateRect(hwnd_, nullptr, FALSE);
         }
         if (chrome_.handleMessage(hwnd_, msg, wParam, lParam, dpiScale_,
@@ -462,6 +470,7 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             break;
 
         case WM_MOUSEWHEEL:
+            if (maxScrollY_ > 0.5f) sentenceHover_ = {};
             scrollY_ = std::max(0.0f, std::min(maxScrollY_, scrollY_ - GET_WHEEL_DELTA_WPARAM(wParam) * (48.0f / 120.0f)));
             InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
@@ -472,28 +481,36 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, hwnd_, 0 };
                 if (TrackMouseEvent(&tme)) trackingMouseLeave_ = true;
             }
+            float mx = static_cast<float>(GET_X_LPARAM(lParam)) / dpiScale_;
+            float my = static_cast<float>(GET_Y_LPARAM(lParam)) / dpiScale_;
             int nextCtrl = 0, nextChip = -1;
             bool nextHist = false;
-            hitTest(static_cast<float>(GET_X_LPARAM(lParam)) / dpiScale_,
-                    static_cast<float>(GET_Y_LPARAM(lParam)) / dpiScale_,
-                    nextCtrl, nextChip, nextHist);
-            if (chromeDirty || nextCtrl != hoveredCtrl_ || nextChip != hoveredChipIdx_ || nextHist != hoveredChipIsHist_) {
+            hitTest(mx, my, nextCtrl, nextChip, nextHist);
+            ui::SentenceWordHover nextSentHover{};
+            if (nextCtrl == 0 && nextChip < 0 && hasAi_ && ai_.ok &&
+                sentenceBlock_.boxH > 4.0f && my > kHeaderH) {
+                nextSentHover = sentenceBlock_.hitTest(mx - sentenceBoxX_, (my + scrollY_) - sentenceBoxY_);
+            }
+            if (chromeDirty || nextCtrl != hoveredCtrl_ || nextChip != hoveredChipIdx_ ||
+                nextHist != hoveredChipIsHist_ || nextSentHover != sentenceHover_) {
                 hoveredCtrl_ = nextCtrl; hoveredChipIdx_ = nextChip; hoveredChipIsHist_ = nextHist;
+                sentenceHover_ = std::move(nextSentHover);
                 InvalidateRect(hwnd_, nullptr, FALSE);
             }
             return 0;
         }
         case WM_MOUSELEAVE:
             trackingMouseLeave_ = false;
-            if (hoveredCtrl_ != 0 || hoveredChipIdx_ >= 0) {
-                hoveredCtrl_ = 0; hoveredChipIdx_ = -1;
+            if (hoveredCtrl_ != 0 || hoveredChipIdx_ >= 0 || sentenceHover_.active()) {
+                hoveredCtrl_ = 0; hoveredChipIdx_ = -1; sentenceHover_ = {};
                 InvalidateRect(hwnd_, nullptr, FALSE);
             }
             return 0;
 
         case WM_SETCURSOR:
             if (LOWORD(lParam) == HTCLIENT) {
-                SetCursor(LoadCursorW(nullptr, (hoveredCtrl_ != 0 || hoveredChipIdx_ >= 0) ? IDC_HAND : IDC_ARROW));
+                SetCursor(LoadCursorW(nullptr,
+                    (hoveredCtrl_ != 0 || hoveredChipIdx_ >= 0 || sentenceHover_.active()) ? IDC_HAND : IDC_ARROW));
                 return TRUE;
             }
             break;
@@ -531,6 +548,12 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             } else if (chip >= 0) {
                 const auto& vec = isHist ? historyChips_ : sampleChips_;
                 if (chip < static_cast<int>(vec.size())) setQueryAndTrigger(vec[chip].label, true);
+            } else if (hasAi_ && ai_.ok && sentenceBlock_.boxH > 4.0f && y > kHeaderH && cbs_.onSpeak) {
+                auto hit = sentenceBlock_.hitTest(x - sentenceBoxX_, (y + scrollY_) - sentenceBoxY_);
+                if (hit.hasSpeakText()) {
+                    speaker_.clickInlineWord(hit.speakText, cbs_.onSpeak);
+                    InvalidateRect(hwnd_, nullptr, FALSE);
+                }
             } else if (searchBoxRect_.contains(x, y) && searchEdit_) {
                 SetFocus(searchEdit_);
             }

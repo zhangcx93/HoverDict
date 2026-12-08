@@ -8,13 +8,15 @@ namespace hoverdict {
 enum class SpeakTarget {
     None,
     Word,
-    Sentence
+    Sentence,
+    InlineWord
 };
 
 // Shared speaker playback state machine for PopupWindow and MainWindow.
 // - Word speaker: clicking always speaks / re-speaks the word.
 // - Sentence speaker: clicking while sentence playback/synthesis is active stops speaking;
 //   otherwise starts speaking the contextual sentence.
+// - Inline word click: clicking any hovered word/phrase inside the bilingual sentence box speaks it.
 // - Monotonic TTS generation IDs ensure stale async end/start notifications from interrupted
 //   or other-window utterances never corrupt the active target or trigger the wrong speaker icon.
 struct SpeakerController {
@@ -30,6 +32,10 @@ struct SpeakerController {
         return speaking && target == SpeakTarget::Sentence;
     }
 
+    bool isInlineWordPulsing() const {
+        return speaking && target == SpeakTarget::InlineWord;
+    }
+
     bool isSentenceActive() const {
         return activeGen != 0 && target == SpeakTarget::Sentence;
     }
@@ -40,6 +46,16 @@ struct SpeakerController {
         const uint64_t gen = speakFn(word);
         activeGen = gen;
         target = (gen != 0) ? SpeakTarget::Word : SpeakTarget::None;
+        speaking = false;
+        return gen != 0;
+    }
+
+    template <typename SpeakFn>
+    bool clickInlineWord(const std::string& text, SpeakFn&& speakFn) {
+        if (text.empty()) return false;
+        const uint64_t gen = speakFn(text);
+        activeGen = gen;
+        target = (gen != 0) ? SpeakTarget::InlineWord : SpeakTarget::None;
         speaking = false;
         return gen != 0;
     }

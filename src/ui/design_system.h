@@ -85,10 +85,15 @@ struct UiPalette {
     D2D1_COLOR_F dangerSoft;
     D2D1_COLOR_F dangerBorder;
 
-    // Editorial word highlight
+    // Editorial word highlight (default selected word)
     D2D1_COLOR_F hlBg;
     D2D1_COLOR_F hlUnderline;
     D2D1_COLOR_F hlText;
+
+    // Interactive hover word-pair highlight (warm amber/gold, distinct from primary highlight)
+    D2D1_COLOR_F hlHoverBg;
+    D2D1_COLOR_F hlHoverUnderline;
+    D2D1_COLOR_F hlHoverText;
 
     // Lemma chip & tag pill
     D2D1_COLOR_F lemmaBg;

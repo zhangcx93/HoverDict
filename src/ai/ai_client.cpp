@@ -225,9 +225,9 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
                 "The user hovered over a standalone UI label, button, menu item, icon, or heading (NOT inside a sentence). "
                 "Use the Screen context (window title, app process, desktop/fullscreen state) and Nearby visible UI/screen text to infer the exact domain-specific meaning of the hovered word right here in " + targetLang + ". " +
                 dictGapRule + " "
-                "Do NOT invent or force a sentence or sentence translation: keep `in_sentence` false and `sentence`/`translation` empty.\n" +
+                "Do NOT invent or force a sentence or sentence translation: keep `in_sentence` false, `sentence`/`translation`/`highlight_in_translation` empty, and `alignments` as [].\n" +
                 hoverExamples + "\n"
-                "Output ONLY valid minified JSON with keys in this exact order: word, phonetic, lemma, dict_def, context_meaning, in_sentence, sentence, translation, highlight_in_translation.";
+                "Output ONLY valid minified JSON with keys in this exact order: word, phonetic, lemma, dict_def, context_meaning, in_sentence, sentence, translation, highlight_in_translation, alignments.";
 
             std::string ctxOnlyUser = "Target word: " + refined.word + "\nContext type: Standalone UI label / menu / icon (not in a sentence).\n" + dictGapHint;
             if (!screenContextBlock.empty()) ctxOnlyUser += "\n" + screenContextBlock;
@@ -286,6 +286,7 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
                                     static_cast<double>(res.sentence.text.size());
                     }
                     reconcileTranslationHighlight(res.translation, "", stage1ContextMeaning, refined.word, srcRelPos);
+                    res.alignments = resolveWordAlignments(res.sentence, res.translation, {});
                     res.providerLabel = splitLabel;
                 } else {
                     res.errorMessage = "Empty translation from dedicated MT model";
@@ -303,16 +304,17 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
                 "Give a concise 1-line `context_meaning` of the [[target word]] in " + targetLang + " considering both the sentence and any Screen/App context. "
                 "Then translate the ENTIRE sentence into natural, idiomatic " + targetLang + " with ZERO untranslated common words (preserve only proper nouns, math expressions, code identifiers, or technical acronyms; if the sentence is already in " + targetLang + ", keep or lightly clarify it in " + targetLang + "). "
                 "Inside `translation`, wrap ONLY the exact translated phrase for the [[target word]] (matching your `context_meaning`) in [[...]] — NEVER highlight a neighboring modifier, verb, or noun even when word order reverses between languages. "
-                "Copy that exact translated substring (without brackets) into `highlight_in_translation`.\n"
+                "Copy that exact translated substring (without brackets) into `highlight_in_translation`. " +
+                buildAlignmentPromptRule(false) + "\n"
                 "Example output: " + exampleJson + "\n"
-                "Output ONLY valid minified JSON with keys in this exact order: word, phonetic, lemma, dict_def, context_meaning, sentence, translation, highlight_in_translation.";
+                "Output ONLY valid minified JSON with keys in this exact order: word, phonetic, lemma, dict_def, context_meaning, sentence, translation, highlight_in_translation, alignments.";
 
             std::string transUser = "Target word: " + refined.word + "\nSentence: " + markedSrc + "\n" + dictGapHint;
             if (!screenContextBlock.empty()) transUser += "\n" + screenContextBlock;
 
             std::string tOut, tErr;
             if (callChatCompletion(ep.transEp, ep.transModel, ep.transKey,
-                                   transSys, transUser, nullptr, 640, cfg.ai.timeoutMs, cancelFlag, tOut, tErr, true,
+                                   transSys, transUser, nullptr, 1100, cfg.ai.timeoutMs, cancelFlag, tOut, tErr, true,
                                    nullptr, AiJsonSchemaKind::WordExplain)) {
                 refined.sentence = plainRefinedSentence;
                 if (parseAiExplainJson(tOut, refined, res)) {
@@ -350,10 +352,10 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
                     "2) " + dictGapRule + "\n"
                     "3) Give a concise 1-line `context_meaning` in " + targetLang + " grounded in EVERYTHING you can understand from the visual scene, icons, layout, surrounding controls, and Screen/App metadata — put the exact domain-specific equivalent for THIS scene first (never give generic dictionary lists when the game/app/web/desktop context clearly determines the exact meaning).\n"
                     "4) Decide whether the hovered word is genuinely inside a complete prose sentence, dialogue line, tooltip sentence, or code/math statement (`in_sentence`: true — note: technical terms, acronyms, and gene/protein/vector/code identifiers appearing inside a prose sentence STILL have `in_sentence`: true), OR is an isolated UI element — such as a button, menu item, tab, navigation label, desktop icon, app/game title, HUD stat label, or standalone heading (`in_sentence`: false).\n"
-                    "5) ONLY when `in_sentence` is true: extract the COMPLETE source sentence into `sentence` wrapping the exact hovered word occurrence in [[...]], then translate the ENTIRE sentence naturally into " + targetLang + " with ZERO untranslated common words (preserve proper nouns, math formulas, code identifiers, or technical acronyms; if already in " + targetLang + ", keep or clarify naturally). Inside `translation`, wrap ONLY the exact translated phrase corresponding to [[word]] (consistent with your `context_meaning`) inside [[...]] — NEVER highlight an adjacent modifier, verb, or noun even when word order reverses between languages — and copy that exact translated substring (without brackets) into `highlight_in_translation`.\n"
-                    "6) When `in_sentence` is false (word is NOT inside a sentence): you MUST set `\"in_sentence\":false`, `\"sentence\":\"\"`, `\"translation\":\"\"`, `\"highlight_in_translation\":\"\"`. NEVER force a single word, short button label, or adjacent menu items into a fake sentence, and NEVER invent an example sentence that is not on screen.\n" +
+                    "5) ONLY when `in_sentence` is true: extract the COMPLETE source sentence into `sentence` wrapping the exact hovered word occurrence in [[...]], then translate the ENTIRE sentence naturally into " + targetLang + " with ZERO untranslated common words (preserve proper nouns, math formulas, code identifiers, or technical acronyms; if already in " + targetLang + ", keep or clarify naturally). Inside `translation`, wrap ONLY the exact translated phrase corresponding to [[word]] (consistent with your `context_meaning`) inside [[...]] — NEVER highlight an adjacent modifier, verb, or noun even when word order reverses between languages — and copy that exact translated substring (without brackets) into `highlight_in_translation`. " + buildAlignmentPromptRule(true) + "\n"
+                    "6) When `in_sentence` is false (word is NOT inside a sentence): you MUST set `\"in_sentence\":false`, `\"sentence\":\"\"`, `\"translation\":\"\"`, `\"highlight_in_translation\":\"\"`, `\"alignments\":[]`. NEVER force a single word, short button label, or adjacent menu items into a fake sentence, and NEVER invent an example sentence that is not on screen.\n" +
                     hoverExamples + "\n"
-                    "Output ONLY valid minified JSON with keys in this exact order: word, phonetic, lemma, dict_def, context_meaning, in_sentence, sentence, translation, highlight_in_translation.";
+                    "Output ONLY valid minified JSON with keys in this exact order: word, phonetic, lemma, dict_def, context_meaning, in_sentence, sentence, translation, highlight_in_translation, alignments.";
 
                 userPrompt = "Look at the red ring AND the entire visible scene (game/app/web/desktop UI, icons, surrounding labels, and screen context). Identify the hovered word, fill its pronunciation & any missing dictionary fields, explain its exact meaning right here in " + targetLang + ", and ONLY extract/translate a sentence if the word is genuinely inside a sentence (otherwise set in_sentence=false and leave sentence/translation empty).";
                 if (!screenContextBlock.empty()) userPrompt += "\n" + screenContextBlock;
@@ -368,10 +370,10 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
                     "The input may be in any language, mixed languages, or contain inline math formulas or code identifiers. " +
                     dictGapRule + " "
                     "Use the Screen context (window title, process, desktop/fullscreen state), Nearby visible UI/screen text, and any containing sentence to give a concise 1-line `context_meaning` in " + targetLang + " with the exact domain-specific meaning for THIS context first. "
-                    "If a real containing sentence is provided (`in_sentence`: true), keep the exact hovered word wrapped in [[...]] inside `sentence`, translate the ENTIRE sentence into natural, idiomatic " + targetLang + " with ZERO untranslated common words (preserve proper nouns, math formulas, code identifiers, or technical acronyms), wrap ONLY the exact translated phrase for [[word]] (consistent with your `context_meaning`) in [[...]] inside `translation` (never highlight a neighboring word even when word order reverses), and copy it into `highlight_in_translation`. "
-                    "If the word is NOT inside a sentence (standalone UI button, menu item, icon, tab, or heading), set `\"in_sentence\":false`, `\"sentence\":\"\"`, `\"translation\":\"\"`, `\"highlight_in_translation\":\"\"` — NEVER force or invent a sentence.\n" +
+                    "If a real containing sentence is provided (`in_sentence`: true), keep the exact hovered word wrapped in [[...]] inside `sentence`, translate the ENTIRE sentence into natural, idiomatic " + targetLang + " with ZERO untranslated common words (preserve proper nouns, math formulas, code identifiers, or technical acronyms), wrap ONLY the exact translated phrase for [[word]] (consistent with your `context_meaning`) in [[...]] inside `translation` (never highlight a neighboring word even when word order reverses), and copy it into `highlight_in_translation`. " + buildAlignmentPromptRule(true) + " "
+                    "If the word is NOT inside a sentence (standalone UI button, menu item, icon, tab, or heading), set `\"in_sentence\":false`, `\"sentence\":\"\"`, `\"translation\":\"\"`, `\"highlight_in_translation\":\"\"`, `\"alignments\":[]` — NEVER force or invent a sentence.\n" +
                     hoverExamples + "\n"
-                    "Output ONLY valid minified JSON with keys in this exact order: word, phonetic, lemma, dict_def, context_meaning, in_sentence, sentence, translation, highlight_in_translation.";
+                    "Output ONLY valid minified JSON with keys in this exact order: word, phonetic, lemma, dict_def, context_meaning, in_sentence, sentence, translation, highlight_in_translation, alignments.";
 
                 userPrompt = "Target word: " + ocrHit.word;
                 if (ocrHasSafeSentence) userPrompt += "\nSentence: " + wrapWordWithBrackets(ocrHit.sentence, ocrHit.word, ocrRelPos);
@@ -385,7 +387,7 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
             const char* imgDetail = (ep.isCloud && useImg && !ocrHit.word.empty() &&
                                      !ocrHit.isProvisionalCjkChar && !looksLikeMojibakeToken(ocrHit.word))
                 ? "low" : nullptr;
-            const int maxOutToks = ep.isCloud ? 600 : 680;
+            const int maxOutToks = ep.isCloud ? 1100 : 1200;
             if (callChatCompletion(ep.primaryEp, ep.primaryModel, ep.primaryKey,
                                    sysPrompt, userPrompt, useImg, maxOutToks, cfg.ai.timeoutMs,
                                    cancelFlag, llmText, err, true, imgDetail,
@@ -497,7 +499,9 @@ AiExplainResult AiClient::explainOrTranslateText(const AppConfig& cfg,
                 "If the input is already in " + targetLang + ", translate it naturally into idiomatic " + altLang + ". "
                 "Otherwise translate it into natural, idiomatic " + targetLang + " with ZERO untranslated common words (preserve proper nouns, math expressions, code identifiers, and technical acronyms). "
                 "Also give a concise 1-line note in " + targetLang + " explaining any key idiom or nuance (or empty string if straightforward). "
-                "Output ONLY valid minified JSON: {\"translation\":\"...\",\"context_meaning\":\"...\"}";
+                "Also populate `alignments`: an array of {\"s\":\"<exact verbatim word/phrase from source text>\",\"t\":\"<exact verbatim translation counterpart>\"} pairs in source order for an interactive word-by-word hover map covering ALL content words. "
+                "Strongly prefer SINGLE-WORD pairs (split adjectives, nouns, and verbs separately when each maps cleanly); ONLY group 2 words for indivisible compounds/idioms/phrasal verbs. Never bundle 3+ words or clauses; exclude punctuation; copy exact verbatim substrings. "
+                "Output ONLY valid minified JSON: {\"translation\":\"...\",\"context_meaning\":\"...\",\"alignments\":[{\"s\":\"...\",\"t\":\"...\"}]}";
             userPrompt = "Text: " + trimmed;
         } else {
             sysPrompt =
@@ -506,9 +510,10 @@ AiExplainResult AiClient::explainOrTranslateText(const AppConfig& cfg,
                 buildDictGapPromptRule(effectiveDest) + " "
                 "Give a crisp contextual explanation in " + effectiveDest + ", then ONE natural example sentence in the SAME language as the input word (wrapping the target word in [[...]]), "
                 "plus a FULL natural " + effectiveDest + " translation of that example sentence (translate ALL common words into " + effectiveDest + "). "
-                "Wrap ONLY the translated counterpart of the target word (matching your explanation) inside [[...]] and copy it to `highlight_in_translation`.\n"
+                "Wrap ONLY the translated counterpart of the target word (matching your explanation) inside [[...]] and copy it to `highlight_in_translation`. " +
+                buildAlignmentPromptRule(false) + "\n"
                 "Example output: " + buildPromptExampleJson(effectiveDest) + "\n"
-                "Output ONLY valid minified JSON with keys in this exact order: word, phonetic, lemma, dict_def, context_meaning, sentence, translation, highlight_in_translation.";
+                "Output ONLY valid minified JSON with keys in this exact order: word, phonetic, lemma, dict_def, context_meaning, sentence, translation, highlight_in_translation, alignments.";
             userPrompt = "Word: " + trimmed + "\n" + formatDictGapHintForPrompt(initialDict, trimmed);
         }
 
@@ -516,7 +521,7 @@ AiExplainResult AiClient::explainOrTranslateText(const AppConfig& cfg,
         const AiJsonSchemaKind textSchema = looksLikeSentence
             ? AiJsonSchemaKind::SentenceTranslate : AiJsonSchemaKind::WordExplain;
         if (callChatCompletion(endpoint, model, apiKey, sysPrompt, userPrompt,
-                               nullptr, 640, cfg.ai.timeoutMs, cancelFlag, llmText, err, true,
+                               nullptr, 1150, cfg.ai.timeoutMs, cancelFlag, llmText, err, true,
                                nullptr, textSchema, &usageSummary)) {
             OcrHit synthetic;
             synthetic.word = looksLikeSentence ? "" : trimmed;
@@ -526,6 +531,7 @@ AiExplainResult AiClient::explainOrTranslateText(const AppConfig& cfg,
                 if (looksLikeSentence) {
                     res.sentence.text = trimmed;
                     res.sentence.highlights.clear();
+                    res.translation.highlights.clear();
                 }
                 res.providerLabel = formatProviderLabel(ep.sourceTag + " · " + model, fallbackTag);
             } else {

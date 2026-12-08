@@ -19,6 +19,7 @@ struct PromptExampleRow {
     const char* ex1Sent;
     const char* ex1Trans;
     const char* ex1Hl;
+    const char* ex1Align;
     const char* ex2Word;
     const char* ex2Phonetic;
     const char* ex2Meaning;
@@ -31,24 +32,28 @@ const PromptExampleRow* matchPromptExampleRow(const std::string& targetLang) {
     static constexpr PromptExampleRow kZhHant{
         "reverses", "resilient", "rɪˈzɪliənt", "", "", "有韌性的；堅韌的（此處指面對挫折依然堅強）",
         "She remained [[resilient]] despite the setback.", "儘管遭遇挫折，她依然保持[[堅韌]]。", "堅韌",
+        "[{\"s\":\"She\",\"t\":\"她\"},{\"s\":\"remained\",\"t\":\"依然保持\"},{\"s\":\"resilient\",\"t\":\"堅韌\"},{\"s\":\"despite\",\"t\":\"儘管遭遇\"},{\"s\":\"setback\",\"t\":\"挫折\"}]",
         "Play", "pleɪ", "開始遊戲（遊戲主選單中用於啟動遊戲的按鈕）",
         "Play", "pleɪ", "播放（音樂播放器中的播放控制按鈕）"
     };
     static constexpr PromptExampleRow kZhHans{
         "reverses", "resilient", "rɪˈzɪliənt", "", "", "有韧性的；坚韧的（此处指面对挫折依然坚强）",
         "She remained [[resilient]] despite the setback.", "尽管遭遇挫折，她依然保持[[坚韧]]。", "坚韧",
+        "[{\"s\":\"She\",\"t\":\"她\"},{\"s\":\"remained\",\"t\":\"依然保持\"},{\"s\":\"resilient\",\"t\":\"坚韧\"},{\"s\":\"despite\",\"t\":\"尽管遭遇\"},{\"s\":\"setback\",\"t\":\"挫折\"}]",
         "Play", "pleɪ", "开始游戏（游戏主菜单中用于启动游戏的按钮）",
         "Play", "pleɪ", "播放（音乐播放器中的播放控制按钮）"
     };
     static constexpr PromptExampleRow kTr{
         "changes", "resilient", "rɪˈzɪliənt", "", "", "dirençli; zorluklara karşı dayanıklı",
         "She remained [[resilient]] despite the setback.", "Aksiliğe rağmen [[dirençli]] kaldı.", "dirençli",
+        "[{\"s\":\"She remained\",\"t\":\"kaldı\"},{\"s\":\"resilient\",\"t\":\"dirençli\"},{\"s\":\"despite\",\"t\":\"rağmen\"},{\"s\":\"setback\",\"t\":\"Aksiliğe\"}]",
         "Play", "pleɪ", "Oyunu Başlat (oyun ana menüsündeki başlatma düğmesi)",
         "Play", "pleɪ", "Oynat (müzik çalardaki oynatma düğmesi)"
     };
     static constexpr PromptExampleRow kEn{
         "changes", "dayanıklı", "dajanɯkˈɫɯ", "", "adj. durable; resilient; sturdy", "resilient; able to withstand or recover quickly from difficulties",
         "Zorluklara rağmen oldukça [[dayanıklı]] kaldı.", "Despite the difficulties, she remained quite [[resilient]].", "resilient",
+        "[{\"s\":\"Zorluklara\",\"t\":\"difficulties\"},{\"s\":\"rağmen\",\"t\":\"Despite\"},{\"s\":\"oldukça\",\"t\":\"quite\"},{\"s\":\"dayanıklı\",\"t\":\"resilient\"},{\"s\":\"kaldı\",\"t\":\"remained\"}]",
         "Oyna", "ojˈna", "Start Game (main menu button to launch the game)",
         "Oynat", "ojˈnat", "Play (playback control button in a music/media player)"
     };
@@ -69,7 +74,8 @@ std::string formatExample1Json(const PromptExampleRow& r, bool withInSentence) {
            "\",\"context_meaning\":\"" + r.ex1Meaning +
            (withInSentence ? "\",\"in_sentence\":true,\"sentence\":\"" : "\",\"sentence\":\"") +
            r.ex1Sent + "\",\"translation\":\"" + r.ex1Trans +
-           "\",\"highlight_in_translation\":\"" + r.ex1Hl + "\"}";
+           "\",\"highlight_in_translation\":\"" + r.ex1Hl +
+           "\",\"alignments\":" + r.ex1Align + "}";
 }
 
 } // namespace
@@ -99,30 +105,43 @@ double computeOcrWordRelPos(const OcrHit& hit) {
 std::string buildPromptExamplesForHover(const std::string& targetLang) {
     if (const auto* r = matchPromptExampleRow(targetLang)) {
         return std::string("Example 1 (word inside a sentence — note [[...]] highlights ONLY the target word's translation, even when word order ") +
-               r->orderVerb + "):\n" + formatExample1Json(*r, true) + "\n"
+               r->orderVerb + ", and `alignments` maps every meaningful word/minimal phrase 1-to-1):\n" + formatExample1Json(*r, true) + "\n"
                "Example 2 (game main menu button — NOT in a sentence):\n"
                "{\"word\":\"" + r->ex2Word + "\",\"phonetic\":\"" + r->ex2Phonetic +
                "\",\"lemma\":\"\",\"dict_def\":\"\",\"context_meaning\":\"" + r->ex2Meaning +
-               "\",\"in_sentence\":false,\"sentence\":\"\",\"translation\":\"\",\"highlight_in_translation\":\"\"}\n"
+               "\",\"in_sentence\":false,\"sentence\":\"\",\"translation\":\"\",\"highlight_in_translation\":\"\",\"alignments\":[]}\n"
                "Example 3 (music/media app button — NOT in a sentence):\n"
                "{\"word\":\"" + r->ex3Word + "\",\"phonetic\":\"" + r->ex3Phonetic +
                "\",\"lemma\":\"\",\"dict_def\":\"\",\"context_meaning\":\"" + r->ex3Meaning +
-               "\",\"in_sentence\":false,\"sentence\":\"\",\"translation\":\"\",\"highlight_in_translation\":\"\"}";
+               "\",\"in_sentence\":false,\"sentence\":\"\",\"translation\":\"\",\"highlight_in_translation\":\"\",\"alignments\":[]}";
     }
     return "Example 1 (word inside a sentence):\n"
            "{\"word\":\"<exact source word>\",\"phonetic\":\"<tone-marked Pinyin / Kana+IPA / standard IPA>\",\"lemma\":\"<base form if inflected, else empty>\",\"dict_def\":\"<concise POS+def in " + targetLang + " only if offline dict missing, else empty>\",\"context_meaning\":\"<concise 1-line contextual meaning in " + targetLang + ">\",\"in_sentence\":true,"
            "\"sentence\":\"<complete source sentence with [[exact hovered word]]>\",\"translation\":\"<natural translation in " + targetLang + " with [[translated target phrase ONLY]]>\","
-           "\"highlight_in_translation\":\"<verbatim translated target phrase without brackets>\"}\n"
+           "\"highlight_in_translation\":\"<verbatim translated target phrase without brackets>\","
+           "\"alignments\":[{\"s\":\"<verbatim source word/minimal phrase>\",\"t\":\"<verbatim translated word/minimal phrase>\"}]}\n"
            "Example 2 (standalone UI/game/desktop label — NOT in a sentence):\n"
            "{\"word\":\"<exact source word>\",\"phonetic\":\"<pronunciation>\",\"lemma\":\"\",\"dict_def\":\"\",\"context_meaning\":\"<domain-specific meaning in " + targetLang + " based on the visual scene and app UI>\",\"in_sentence\":false,"
-           "\"sentence\":\"\",\"translation\":\"\",\"highlight_in_translation\":\"\"}";
+           "\"sentence\":\"\",\"translation\":\"\",\"highlight_in_translation\":\"\",\"alignments\":[]}";
 }
 
 std::string buildPromptExampleJson(const std::string& targetLang) {
     if (const auto* r = matchPromptExampleRow(targetLang)) return formatExample1Json(*r, false);
     return "{\"word\":\"<exact source word>\",\"phonetic\":\"<tone-marked Pinyin / Kana+IPA / standard IPA>\",\"lemma\":\"<base form if inflected, else empty>\",\"dict_def\":\"<concise POS+def in " + targetLang + " only if offline dict missing, else empty>\",\"context_meaning\":\"<concise 1-line contextual meaning in " + targetLang + ">\","
            "\"sentence\":\"<complete source sentence with [[exact target word]]>\",\"translation\":\"<natural translation in " + targetLang + " with [[translated target phrase ONLY]]>\","
-           "\"highlight_in_translation\":\"<verbatim translated target phrase without brackets>\"}";
+           "\"highlight_in_translation\":\"<verbatim translated target phrase without brackets>\","
+           "\"alignments\":[{\"s\":\"<verbatim source word/minimal phrase>\",\"t\":\"<verbatim translated word/minimal phrase>\"}]}";
+}
+
+std::string buildAlignmentPromptRule(bool withInSentence) {
+    std::string rule =
+        "Also populate `alignments`: an array of {\"s\":\"<exact verbatim word/phrase from sentence>\",\"t\":\"<exact verbatim translation counterpart>\"} pairs in source-sentence order for an interactive word-by-word hover map covering ALL content words in the sentence (including the target word). "
+        "Strongly prefer SINGLE-WORD pairs (always split modifiers, adjectives, nouns, and verbs separately when each maps cleanly, e.g. {\"s\":\"modern\",\"t\":\"现代\"}, {\"s\":\"high-speed\",\"t\":\"高速\"}, {\"s\":\"fiber\",\"t\":\"光纤\"}, {\"s\":\"networks\",\"t\":\"网络\"}); "
+        "ONLY group 2 words when they form an indivisible idiom, phrasal verb, or compound with no word-by-word split. "
+        "NEVER bundle 3+ words or clauses; exclude punctuation; copy exact verbatim substrings without [[...]] brackets";
+    if (withInSentence) rule += "; return [] when `in_sentence` is false";
+    rule += ").";
+    return rule;
 }
 
 std::string buildDictGapPromptRule(const std::string& targetLang) {
@@ -332,7 +351,32 @@ bool parseAiExplainJson(const std::string& rawLlm,
 
     out.sentence = HighlightedText{};
     out.translation = HighlightedText{};
+    out.alignments.clear();
     const double ocrRelPos = ai_detail::computeOcrWordRelPos(ocrHit);
+
+    std::vector<std::pair<std::string, std::string>> rawAlignPairs;
+    if (!suppressSentence && obj.has("alignments") && obj.get("alignments").isArray()) {
+        const auto& arr = obj.get("alignments").asArray();
+        rawAlignPairs.reserve(arr.size());
+        for (const auto& item : arr) {
+            std::string sVal, tVal;
+            if (item.isObject()) {
+                if (item.get("s").isString()) sVal = item.get("s").asString();
+                else if (item.get("src").isString()) sVal = item.get("src").asString();
+                else if (item.get("source").isString()) sVal = item.get("source").asString();
+                if (item.get("t").isString()) tVal = item.get("t").asString();
+                else if (item.get("tgt").isString()) tVal = item.get("tgt").asString();
+                else if (item.get("target").isString()) tVal = item.get("target").asString();
+            } else if (item.isArray() && item.asArray().size() >= 2 &&
+                       item.asArray()[0].isString() && item.asArray()[1].isString()) {
+                sVal = item.asArray()[0].asString();
+                tVal = item.asArray()[1].asString();
+            }
+            if (!sVal.empty() && !tVal.empty()) {
+                rawAlignPairs.emplace_back(std::move(sVal), std::move(tVal));
+            }
+        }
+    }
 
     if (!sent.empty()) {
         if (sent.find("[[") != std::string::npos) {
@@ -394,7 +438,13 @@ bool parseAiExplainJson(const std::string& rawLlm,
             srcRelPos = (static_cast<double>(sp.start) + sp.length * 0.5) /
                         static_cast<double>(out.sentence.text.size());
         }
+        if (hlTrans.empty() && !rawAlignPairs.empty() && !out.word.empty()) {
+            hlTrans = ai_detail::findAlignedTargetHintForWord(out.sentence, out.word, rawAlignPairs);
+        }
         ai_detail::reconcileTranslationHighlight(out.translation, hlTrans, ctx, out.word, srcRelPos);
+    }
+    if (!out.sentence.text.empty() && !out.translation.text.empty()) {
+        out.alignments = resolveWordAlignments(out.sentence, out.translation, rawAlignPairs);
     }
     out.phonetic = normalizePhoneticForWord(out.word, rawPhonetic);
     out.lemma = sanitizeAiWord(rawLemma);

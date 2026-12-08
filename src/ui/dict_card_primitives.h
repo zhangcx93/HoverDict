@@ -46,6 +46,17 @@ void drawEditorialHighlights(ID2D1RenderTarget* rt,
                              bool isCjk,
                              float alpha = 1.0f);
 
+void drawEditorialHighlightsStyled(ID2D1RenderTarget* rt,
+                                   IDWriteTextLayout* layout,
+                                   float originX,
+                                   float originY,
+                                   const std::vector<HighlightRange16>& ranges,
+                                   const D2D1_COLOR_F& bgCol,
+                                   const D2D1_COLOR_F& ulCol,
+                                   float fontSize,
+                                   bool isCjk,
+                                   float alpha = 1.0f);
+
 void drawSpeakerGlyph(ID2D1Factory* factory,
                       ID2D1RenderTarget* rt,
                       const RectF& btnRect,
@@ -149,12 +160,46 @@ struct DictSenseBlock {
               ID2D1Brush* defBr) const;
 };
 
-// Shared inset bilingual sentence card with editorial highlights + top-right speaker glyph.
+enum class SentenceSide {
+    None = 0,
+    Source = 1,
+    Translation = 2
+};
+
+struct AlignmentRange16 {
+    std::vector<HighlightRange16> srcRanges;
+    std::vector<HighlightRange16> trRanges;
+    std::string srcSpeakText;
+    std::string trSpeakText;
+};
+
+struct SentenceWordHover {
+    int alignIdx = -1;                // >= 0 when hovering a mapped bidirectional alignment pair
+    SentenceSide side = SentenceSide::None;
+    HighlightRange16 fallbackRange{}; // Non-empty when hovering an unaligned clickable word token
+    std::string speakText;            // Clean UTF-8 text to speak on click
+
+    bool active() const { return alignIdx >= 0 || fallbackRange.length > 0; }
+    bool isAligned() const { return alignIdx >= 0; }
+    bool hasSpeakText() const { return !speakText.empty(); }
+
+    bool operator==(const SentenceWordHover& o) const {
+        return alignIdx == o.alignIdx && side == o.side &&
+               fallbackRange.start == o.fallbackRange.start &&
+               fallbackRange.length == o.fallbackRange.length;
+    }
+    bool operator!=(const SentenceWordHover& o) const { return !(*this == o); }
+};
+
+// Shared inset bilingual sentence card with editorial highlights, interactive hover word-pair mapping & top-right speaker glyph.
 struct BilingualSentenceBlock {
     Microsoft::WRL::ComPtr<IDWriteTextLayout> enLay;
     Microsoft::WRL::ComPtr<IDWriteTextLayout> zhLay;
+    std::wstring enWide;
+    std::wstring zhWide;
     std::vector<HighlightRange16> enHl;
     std::vector<HighlightRange16> zhHl;
+    std::vector<AlignmentRange16> alignRanges;
     bool srcIsCjk = false;
     bool trIsCjk = false;
     float enRelY = 0.0f;
@@ -175,7 +220,14 @@ struct BilingualSentenceBlock {
                float boxW,
                float spkSize,
                float spkRightInset,
-               float spkGap);
+               float spkGap,
+               const std::vector<WordAlignment>& alignments = {});
+
+    // Hit-tests a box-local DIP point (relX = x - boxX, relY = y - boxY) against aligned pairs or clickable words.
+    SentenceWordHover hitTest(float relX, float relY) const;
+
+    // Returns the box-local DIP visual center of an alignment's first range on `side` (for QA / testing).
+    bool getAlignmentCenterRel(size_t alignIdx, SentenceSide side, float& outRelX, float& outRelY) const;
 
     void draw(ID2D1Factory* factory,
               ID2D1RenderTarget* rt,
@@ -189,7 +241,8 @@ struct BilingualSentenceBlock {
               bool hoveredSpeaker,
               bool pulsingSpeaker,
               float pulsePhase,
-              RectF* outSpeakerRect = nullptr) const;
+              RectF* outSpeakerRect = nullptr,
+              const SentenceWordHover* hover = nullptr) const;
 };
 
 } // namespace ui

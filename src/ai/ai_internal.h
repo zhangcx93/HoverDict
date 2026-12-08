@@ -31,6 +31,8 @@ bool findFlexibleSpanInText(const std::string& haystack,
                             const std::string& needle,
                             double preferredRelPos,
                             TextSpan& outSpan);
+std::vector<TextSpan> findAllFlexibleSpans(const std::string& haystack,
+                                           const std::string& needle);
 std::string wrapWordWithBrackets(const std::string& sentence,
                                  const std::string& word,
                                  double preferredRelPos = -1.0);
@@ -42,6 +44,10 @@ void reconcileTranslationHighlight(HighlightedText& trans,
                                    const std::string& contextMeaning,
                                    const std::string& sourceWord,
                                    double srcRelPos);
+std::string findAlignedTargetHintForWord(
+    const HighlightedText& sentence,
+    const std::string& targetWord,
+    const std::vector<std::pair<std::string, std::string>>& rawPairs);
 
 // Cloud & local connector protocol & schema selection (ai_connectors.cpp)
 enum class CloudConnectorKind {
@@ -190,6 +196,7 @@ bool callChatCompletion(const std::string& endpoint,
                         bool* outVisionRejected = nullptr);
 std::string buildPromptExamplesForHover(const std::string& targetLang);
 std::string buildPromptExampleJson(const std::string& targetLang);
+std::string buildAlignmentPromptRule(bool withInSentence);
 std::string buildDictGapPromptRule(const std::string& targetLang);
 std::string formatDictGapHintForPrompt(const DictEntry* initialDict, const std::string& word);
 std::string sanitizeAiDictDef(const std::string& rawDef);

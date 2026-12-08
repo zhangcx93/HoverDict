@@ -161,6 +161,7 @@ void PopupWindow::presentPopup(uint64_t requestId, const DictEntry& entry, const
     scrollCueAlpha_ = (maxScrollY_ > 1.0f) ? 1.0f : 0.0f;
     fadeAlpha_ = shimmerPhase_ = 0.0f;
     hoverWordSpeaker_ = hoverSentenceSpeaker_ = hoverHeadword_ = hoverLemma_ = copiedToastActive_ = false;
+    sentenceHover_ = {};
     showTime_ = lastTick_ = std::chrono::steady_clock::now();
 
     if (!surf_.ensureRenderTarget() || !surf_.ensureBackBuffer(placement_.surfaceWidthPx, placement_.surfaceHeightPx)) {
@@ -250,6 +251,7 @@ void PopupWindow::showParagraphPending(uint64_t requestId, const RectI& regionRe
     scrollCueAlpha_ = (maxScrollY_ > 1.0f) ? 1.0f : 0.0f;
     fadeAlpha_ = shimmerPhase_ = 0.0f;
     hoverWordSpeaker_ = hoverSentenceSpeaker_ = hoverHeadword_ = hoverLemma_ = copiedToastActive_ = false;
+    sentenceHover_ = {};
     showTime_ = lastTick_ = std::chrono::steady_clock::now();
 
     if (!surf_.ensureRenderTarget() || !surf_.ensureBackBuffer(placement_.surfaceWidthPx, placement_.surfaceHeightPx)) {
@@ -369,6 +371,7 @@ void PopupWindow::applyAiResult(uint64_t requestId, const AiExplainResult& ai, c
         buildOfflineLayouts();
         wordReplaced = true;
         hoverHeadword_ = hoverLemma_ = hoverWordSpeaker_ = copiedToastActive_ = false;
+    sentenceHover_ = {};
     };
 
     if (correctedDict != nullptr) {
@@ -407,6 +410,7 @@ void PopupWindow::applyAiResult(uint64_t requestId, const AiExplainResult& ai, c
 
     aiRevealProgress_ = 0.0f;
     aiRevealStart_ = std::chrono::steady_clock::now();
+    sentenceHover_ = {};
     buildOnlineLayouts();
 
     auto decision = decideOnlineTransition(placement_, currentCardH_, totalContentH_);
@@ -447,6 +451,7 @@ void PopupWindow::toggleLemmaView() {
         viewingLemma_ = true;
     }
     hoverHeadword_ = hoverLemma_ = hoverWordSpeaker_ = copiedToastActive_ = false;
+    sentenceHover_ = {};
 
     buildOfflineLayouts();
     if (hasAi_ && ai_.ok) {
@@ -528,6 +533,8 @@ void PopupWindow::hide() {
     visionFallbackPending_ = false;
     paragraphMode_ = false;
     streamingHeightLerp_ = false;
+    trackingMouseLeave_ = false;
+    sentenceHover_ = {};
     speaker_.reset();
     stopAnimTimer();
     if (hwnd_) ShowWindow(hwnd_, SW_HIDE);
@@ -556,6 +563,7 @@ float PopupWindow::cardTopLocalDip() const {
 
 void PopupWindow::handleWheelDelta(int wheelDelta) {
     if (!visible_ || maxScrollY_ <= 0.5f) return;
+    sentenceHover_ = {};
     targetScrollY_ = std::max(0.0f, std::min(maxScrollY_, targetScrollY_ - static_cast<float>(wheelDelta) * (46.0f / 120.0f)));
     startAnimTimer();
 }
@@ -595,6 +603,35 @@ bool PopupWindow::saveCardSnapshotPng(const std::wstring& path, uint32_t backdro
     int cropTop = std::max(0, static_cast<int>(std::floor((cardTopLocalDip() - placement_.shadowPadDip) * placement_.dpiScale)));
     int cropH = static_cast<int>(std::ceil((currentCardH_ + placement_.shadowPadDip * 2.0f) * placement_.dpiScale));
     return ui::savePremulDibSnapshotPng(surf_.backBuffer(), path, backdropRgb, 1.0f, cropTop, cropH);
+}
+
+bool PopupWindow::setSentenceHoverAlignmentForQa(size_t alignIdx, ui::SentenceSide side) {
+    if (!visible_ || !hasAi_ || !ai_.ok || sentenceBlock_.boxH <= 4.0f) return false;
+    float rx = 0.0f, ry = 0.0f;
+    if (!sentenceBlock_.getAlignmentCenterRel(alignIdx, side, rx, ry)) return false;
+    auto hit = sentenceBlock_.hitTest(rx, ry);
+    if (!hit.active() || hit.alignIdx != static_cast<int>(alignIdx)) return false;
+    sentenceHover_ = hit;
+    renderFrame();
+    return true;
+}
+
+void PopupWindow::clearSentenceHoverForQa() {
+    if (!sentenceHover_.active()) return;
+    sentenceHover_ = {};
+    if (visible_) renderFrame();
+}
+
+std::string PopupWindow::clickSentenceWordForQa(size_t alignIdx, ui::SentenceSide side) {
+    if (!visible_ || !hasAi_ || !ai_.ok || sentenceBlock_.boxH <= 4.0f) return {};
+    float rx = 0.0f, ry = 0.0f;
+    if (!sentenceBlock_.getAlignmentCenterRel(alignIdx, side, rx, ry)) return {};
+    auto hit = sentenceBlock_.hitTest(rx, ry);
+    if (!hit.hasSpeakText()) return {};
+    sentenceHover_ = hit;
+    if (onSpeak_) speaker_.clickInlineWord(hit.speakText, onSpeak_);
+    renderFrame();
+    return hit.speakText;
 }
 
 void PopupWindow::startAnimTimer() {
@@ -684,11 +721,16 @@ LRESULT PopupWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_SETCURSOR:
             if (LOWORD(lParam) == HTCLIENT) {
                 SetCursor(LoadCursorW(nullptr,
-                    (hoverHeadword_ || hoverLemma_ || hoverWordSpeaker_ || hoverSentenceSpeaker_ || hoverParaCopy_) ? IDC_HAND : IDC_ARROW));
+                    (hoverHeadword_ || hoverLemma_ || hoverWordSpeaker_ || hoverSentenceSpeaker_ ||
+                     hoverParaCopy_ || sentenceHover_.active()) ? IDC_HAND : IDC_ARROW));
                 return TRUE;
             }
             break;
         case WM_MOUSEMOVE: {
+            if (!trackingMouseLeave_) {
+                TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, hwnd_, 0 };
+                if (TrackMouseEvent(&tme)) trackingMouseLeave_ = true;
+            }
             float lx = static_cast<float>(GET_X_LPARAM(lParam)) / placement_.dpiScale - placement_.shadowPadDip;
             float vy = static_cast<float>(GET_Y_LPARAM(lParam)) / placement_.dpiScale - cardTopLocalDip();
             bool inCard = (lx >= 0.0f && lx <= placement_.cardWidthDip && vy >= 0.0f && vy <= currentCardH_);
@@ -706,13 +748,28 @@ LRESULT PopupWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             bool lm = inCard && !lemmaChipRect_.empty() && lemmaChipRect_.contains(lx, ly) && lemmaChipClickable_;
             bool ws = inCard && wordSpeakerBtn_.contains(lx, ly);
             bool ss = inCard && !sentenceSpeakerBtn_.empty() && sentenceSpeakerBtn_.contains(lx, ly);
-            if (hw != hoverHeadword_ || lm != hoverLemma_ || ws != hoverWordSpeaker_ || ss != hoverSentenceSpeaker_) {
+            ui::SentenceWordHover nextSentHover{};
+            if (inCard && !hw && !lm && !ws && !ss && hasAi_ && ai_.ok && sentenceBlock_.boxH > 4.0f) {
+                nextSentHover = sentenceBlock_.hitTest(lx - 18.0f, ly - sentenceBoxY_);
+            }
+            if (hw != hoverHeadword_ || lm != hoverLemma_ || ws != hoverWordSpeaker_ ||
+                ss != hoverSentenceSpeaker_ || nextSentHover != sentenceHover_) {
                 hoverHeadword_ = hw; hoverLemma_ = lm; hoverWordSpeaker_ = ws; hoverSentenceSpeaker_ = ss;
-                SetCursor(LoadCursorW(nullptr, (hw || lm || ws || ss) ? IDC_HAND : IDC_ARROW));
+                sentenceHover_ = std::move(nextSentHover);
+                SetCursor(LoadCursorW(nullptr, (hw || lm || ws || ss || sentenceHover_.active()) ? IDC_HAND : IDC_ARROW));
                 renderFrame();
             }
             return 0;
         }
+        case WM_MOUSELEAVE:
+            trackingMouseLeave_ = false;
+            if (hoverHeadword_ || hoverLemma_ || hoverWordSpeaker_ || hoverSentenceSpeaker_ ||
+                hoverParaCopy_ || sentenceHover_.active()) {
+                hoverHeadword_ = hoverLemma_ = hoverWordSpeaker_ = hoverSentenceSpeaker_ = hoverParaCopy_ = false;
+                sentenceHover_ = {};
+                renderFrame();
+            }
+            return 0;
         case WM_LBUTTONUP: {
             float lx = static_cast<float>(GET_X_LPARAM(lParam)) / placement_.dpiScale - placement_.shadowPadDip;
             float vy = static_cast<float>(GET_Y_LPARAM(lParam)) / placement_.dpiScale - cardTopLocalDip();
@@ -737,6 +794,12 @@ LRESULT PopupWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 copiedToastStart_ = std::chrono::steady_clock::now();
                 startAnimTimer();
                 renderFrame();
+            } else if (hasAi_ && ai_.ok && sentenceBlock_.boxH > 4.0f && onSpeak_) {
+                auto hit = sentenceBlock_.hitTest(lx - 18.0f, ly - sentenceBoxY_);
+                if (hit.hasSpeakText()) {
+                    speaker_.clickInlineWord(hit.speakText, onSpeak_);
+                    renderFrame();
+                }
             }
             return 0;
         }

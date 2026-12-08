@@ -314,9 +314,15 @@ std::string sanitizeErrorSnippet(std::string s) {
     return out;
 }
 
+enum class SchemaFieldType {
+    String = 0,
+    Boolean = 1,
+    AlignmentArray = 2 // array of { "s": string, "t": string }
+};
+
 struct SchemaFieldSpec {
     const char* name;
-    bool isBool; // false = string, true = boolean
+    SchemaFieldType type;
 };
 
 struct SchemaSpec {
@@ -327,41 +333,44 @@ struct SchemaSpec {
 
 const SchemaSpec* getSchemaSpec(ai_detail::AiJsonSchemaKind kind) {
     static constexpr SchemaFieldSpec kHoverFields[] = {
-        { "word", false },
-        { "phonetic", false },
-        { "lemma", false },
-        { "dict_def", false },
-        { "context_meaning", false },
-        { "in_sentence", true },
-        { "sentence", false },
-        { "translation", false },
-        { "highlight_in_translation", false }
+        { "word", SchemaFieldType::String },
+        { "phonetic", SchemaFieldType::String },
+        { "lemma", SchemaFieldType::String },
+        { "dict_def", SchemaFieldType::String },
+        { "context_meaning", SchemaFieldType::String },
+        { "in_sentence", SchemaFieldType::Boolean },
+        { "sentence", SchemaFieldType::String },
+        { "translation", SchemaFieldType::String },
+        { "highlight_in_translation", SchemaFieldType::String },
+        { "alignments", SchemaFieldType::AlignmentArray }
     };
     static constexpr SchemaFieldSpec kStage1Fields[] = {
-        { "word", false },
-        { "phonetic", false },
-        { "lemma", false },
-        { "dict_def", false },
-        { "context_meaning", false },
-        { "in_sentence", true },
-        { "sentence", false }
+        { "word", SchemaFieldType::String },
+        { "phonetic", SchemaFieldType::String },
+        { "lemma", SchemaFieldType::String },
+        { "dict_def", SchemaFieldType::String },
+        { "context_meaning", SchemaFieldType::String },
+        { "in_sentence", SchemaFieldType::Boolean },
+        { "sentence", SchemaFieldType::String }
     };
     static constexpr SchemaFieldSpec kWordFields[] = {
-        { "word", false },
-        { "phonetic", false },
-        { "lemma", false },
-        { "dict_def", false },
-        { "context_meaning", false },
-        { "sentence", false },
-        { "translation", false },
-        { "highlight_in_translation", false }
+        { "word", SchemaFieldType::String },
+        { "phonetic", SchemaFieldType::String },
+        { "lemma", SchemaFieldType::String },
+        { "dict_def", SchemaFieldType::String },
+        { "context_meaning", SchemaFieldType::String },
+        { "sentence", SchemaFieldType::String },
+        { "translation", SchemaFieldType::String },
+        { "highlight_in_translation", SchemaFieldType::String },
+        { "alignments", SchemaFieldType::AlignmentArray }
     };
     static constexpr SchemaFieldSpec kSentFields[] = {
-        { "translation", false },
-        { "context_meaning", false }
+        { "translation", SchemaFieldType::String },
+        { "context_meaning", SchemaFieldType::String },
+        { "alignments", SchemaFieldType::AlignmentArray }
     };
     static constexpr SchemaFieldSpec kPingFields[] = {
-        { "ok", true }
+        { "ok", SchemaFieldType::Boolean }
     };
     static constexpr SchemaSpec kHover{ "hover_explain", kHoverFields, std::size(kHoverFields) };
     static constexpr SchemaSpec kStage1{ "vision_stage1", kStage1Fields, std::size(kStage1Fields) };
@@ -390,7 +399,30 @@ JsonValue buildGeminiResponseSchema(ai_detail::AiJsonSchemaKind kind) {
     JsonValue order = JsonValue::array();
     for (size_t i = 0; i < spec->count; ++i) {
         JsonValue f = JsonValue::object();
-        f["type"] = spec->fields[i].isBool ? "BOOLEAN" : "STRING";
+        if (spec->fields[i].type == SchemaFieldType::Boolean) {
+            f["type"] = "BOOLEAN";
+        } else if (spec->fields[i].type == SchemaFieldType::AlignmentArray) {
+            JsonValue itemProps = JsonValue::object();
+            JsonValue sProp = JsonValue::object(); sProp["type"] = "STRING";
+            JsonValue tProp = JsonValue::object(); tProp["type"] = "STRING";
+            itemProps["s"] = std::move(sProp);
+            itemProps["t"] = std::move(tProp);
+            JsonValue itemReq = JsonValue::array();
+            itemReq.push_back("s");
+            itemReq.push_back("t");
+            JsonValue itemOrder = JsonValue::array();
+            itemOrder.push_back("s");
+            itemOrder.push_back("t");
+            JsonValue itemSchema = JsonValue::object();
+            itemSchema["type"] = "OBJECT";
+            itemSchema["properties"] = std::move(itemProps);
+            itemSchema["required"] = std::move(itemReq);
+            itemSchema["propertyOrdering"] = std::move(itemOrder);
+            f["type"] = "ARRAY";
+            f["items"] = std::move(itemSchema);
+        } else {
+            f["type"] = "STRING";
+        }
         props[spec->fields[i].name] = std::move(f);
         req.push_back(spec->fields[i].name);
         order.push_back(spec->fields[i].name);
@@ -412,7 +444,27 @@ JsonValue buildOllamaJsonSchema(ai_detail::AiJsonSchemaKind kind) {
     JsonValue req = JsonValue::array();
     for (size_t i = 0; i < spec->count; ++i) {
         JsonValue f = JsonValue::object();
-        f["type"] = spec->fields[i].isBool ? "boolean" : "string";
+        if (spec->fields[i].type == SchemaFieldType::Boolean) {
+            f["type"] = "boolean";
+        } else if (spec->fields[i].type == SchemaFieldType::AlignmentArray) {
+            JsonValue itemProps = JsonValue::object();
+            JsonValue sProp = JsonValue::object(); sProp["type"] = "string";
+            JsonValue tProp = JsonValue::object(); tProp["type"] = "string";
+            itemProps["s"] = std::move(sProp);
+            itemProps["t"] = std::move(tProp);
+            JsonValue itemReq = JsonValue::array();
+            itemReq.push_back("s");
+            itemReq.push_back("t");
+            JsonValue itemSchema = JsonValue::object();
+            itemSchema["type"] = "object";
+            itemSchema["additionalProperties"] = false;
+            itemSchema["properties"] = std::move(itemProps);
+            itemSchema["required"] = std::move(itemReq);
+            f["type"] = "array";
+            f["items"] = std::move(itemSchema);
+        } else {
+            f["type"] = "string";
+        }
         props[spec->fields[i].name] = std::move(f);
         req.push_back(spec->fields[i].name);
     }

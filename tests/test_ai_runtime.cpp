@@ -455,10 +455,16 @@ void testCloudApiOptimizations() {
         const auto& gc = pText.get("generationConfig");
         EXPECT_EQ(gc.get("responseMimeType").asString(), std::string("application/json"));
         EXPECT_EQ(gc.get("responseSchema").get("type").asString(), std::string("OBJECT"));
-        EXPECT_EQ(gc.get("responseSchema").get("propertyOrdering").asArray().size(), static_cast<size_t>(9));
+        EXPECT_EQ(gc.get("responseSchema").get("propertyOrdering").asArray().size(), static_cast<size_t>(10));
         EXPECT_TRUE(gc.get("responseSchema").get("properties").has("phonetic") &&
                     gc.get("responseSchema").get("properties").has("lemma") &&
-                    gc.get("responseSchema").get("properties").has("dict_def"));
+                    gc.get("responseSchema").get("properties").has("dict_def") &&
+                    gc.get("responseSchema").get("properties").has("alignments"));
+        const auto& gemAlign = gc.get("responseSchema").get("properties").get("alignments");
+        EXPECT_EQ(gemAlign.get("type").asString(), std::string("ARRAY"));
+        EXPECT_EQ(gemAlign.get("items").get("type").asString(), std::string("OBJECT"));
+        EXPECT_TRUE(gemAlign.get("items").get("properties").has("s") &&
+                    gemAlign.get("items").get("properties").has("t"));
         EXPECT_EQ(gc.get("thinkingConfig").get("thinkingLevel").asString(), std::string("MINIMAL"));
         EXPECT_TRUE(!gc.has("mediaResolution"));
 
@@ -522,6 +528,12 @@ void testCloudApiOptimizations() {
         EXPECT_EQ(p4o.get("response_format").get("type").asString(), std::string("json_schema"));
         EXPECT_TRUE(p4o.get("response_format").get("json_schema").get("strict").asBool());
         EXPECT_TRUE(!p4o.get("response_format").get("json_schema").get("schema").get("additionalProperties").asBool(true));
+        const auto& oaiAlign = p4o.get("response_format").get("json_schema").get("schema").get("properties").get("alignments");
+        EXPECT_EQ(oaiAlign.get("type").asString(), std::string("array"));
+        EXPECT_EQ(oaiAlign.get("items").get("type").asString(), std::string("object"));
+        EXPECT_TRUE(!oaiAlign.get("items").get("additionalProperties").asBool(true));
+        EXPECT_TRUE(oaiAlign.get("items").get("properties").has("s") &&
+                    oaiAlign.get("items").get("properties").has("t"));
         EXPECT_EQ(p4o.get("messages").asArray()[1].get("content").asArray()[1].get("image_url").get("detail").asString(),
                   std::string("low"));
 

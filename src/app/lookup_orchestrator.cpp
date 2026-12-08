@@ -698,6 +698,16 @@ void LookupOrchestrator::triggerPreviewCard(std::function<void(BoundedTaskWorker
             "The ephemeral beauty of the cherry blossoms fades within days.", "ephemeral");
         payload->result.translation = parseHighlightMarkers(
             "\xE6\xA8\xB1\xE8\x8A\xB1[[\xE8\xBD\xAC\xE7\x9E\xAC\xE5\x8D\xB3\xE9\x80\x9D]]\xE7\x9A\x84\xE7\xBE\x8E\xE5\x9C\xA8\xE5\x87\xA0\xE5\xA4\xA9\xE5\x86\x85\xE4\xBE\xBF\xE4\xBC\x9A\xE6\xB6\x88\xE9\x80\x9D\xE3\x80\x82");
+        payload->result.alignments = resolveWordAlignments(
+            payload->result.sentence,
+            payload->result.translation,
+            {
+                { "ephemeral", "\xE8\xBD\xAC\xE7\x9E\xAC\xE5\x8D\xB3\xE9\x80\x9D" },
+                { "beauty", "\xE7\xBE\x8E" },
+                { "cherry blossoms", "\xE6\xA8\xB1\xE8\x8A\xB1" },
+                { "fades", "\xE6\xB6\x88\xE9\x80\x9D" },
+                { "within days", "\xE5\x9C\xA8\xE5\x87\xA0\xE5\xA4\xA9\xE5\x86\x85" }
+            });
         UiEvent ev;
         ev.kind = UiEvent::Kind::AiResult;
         ev.ai = std::move(payload);

@@ -439,10 +439,20 @@ LiveSamples runOcrAndVisionQa(QaAppContext& ctx, Reporter& rep, const std::wstri
         if (healthy && jpgOk) {
             AiExplainResult liveAi = AiClient::explainAndTranslate(ctx.cfg, liveOcr, roiJpeg, nullptr, &liveImg.context);
             samples.ai = liveAi;
+            std::string alignPreview;
+            for (size_t aiIdx = 0; aiIdx < liveAi.alignments.size(); ++aiIdx) {
+                const auto& a = liveAi.alignments[aiIdx];
+                if (a.sourceSpans.empty() || a.translationSpans.empty()) continue;
+                if (!alignPreview.empty()) alignPreview += ", ";
+                alignPreview += liveAi.sentence.text.substr(a.sourceSpans[0].start, a.sourceSpans[0].length) +
+                                "->" + liveAi.translation.text.substr(a.translationSpans[0].start, a.translationSpans[0].length);
+            }
             rep.check("Live Qwen3-VL-4B Vision + Highlighted Translation",
-                      liveAi.ok && !liveAi.translation.text.empty() && !liveAi.translation.highlights.empty(),
+                      liveAi.ok && !liveAi.translation.text.empty() && !liveAi.translation.highlights.empty() &&
+                      liveAi.alignments.size() >= 5,
                       std::to_string(static_cast<int>(liveAi.elapsedMs)) + "ms | hl=" +
-                      std::to_string(liveAi.translation.highlights.size()) + " | " + liveAi.translation.text);
+                      std::to_string(liveAi.translation.highlights.size()) + " | align=" +
+                      std::to_string(liveAi.alignments.size()) + " [" + alignPreview + "] | " + liveAi.translation.text);
             AppConfig darkCfg = ctx.cfg; darkCfg.theme = "dark";
             ctx.popup.showOffline(10, liveDict, liveOcr, liveImg, darkCfg, false);
             ctx.popup.applyAiResult(10, liveAi);

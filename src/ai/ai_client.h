@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace hoverdict {
@@ -17,6 +18,12 @@ HighlightedText parseHighlightMarkers(const std::string& markedText);
 HighlightedText highlightWordInSentence(const std::string& sentence,
                                         const std::string& word,
                                         double preferredRelPos = -1.0);
+
+// Resolves raw (source substring, translation substring) pairs into validated bidirectional UTF-8 byte-span alignments.
+std::vector<WordAlignment> resolveWordAlignments(
+    const HighlightedText& sentence,
+    const HighlightedText& translation,
+    const std::vector<std::pair<std::string, std::string>>& rawPairs);
 
 // Strips <think>...</think> and ```json ... ``` fences and extracts the outermost JSON object string.
 std::string extractJsonFromLlmOutput(const std::string& llmText);

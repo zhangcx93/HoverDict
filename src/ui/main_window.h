@@ -131,6 +131,9 @@ private:
     int hoveredCtrl_ = 0; // 1=clear,2=translate,3=hoverPill,4=settings,5=preview,6=wordSpk,7=sentSpk,8=copyAi,9=lemmaChip,10=setupGuide
     int hoveredChipIdx_ = -1;
     bool hoveredChipIsHist_ = false;
+    float sentenceBoxX_ = 0.0f;
+    float sentenceBoxY_ = 0.0f;
+    ui::SentenceWordHover sentenceHover_{};
 
     ui::D2DSurface surf_;
     AppIconHandles appIcons_;
@@ -138,6 +141,7 @@ private:
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fmtTitle_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fmtSmall_;
     ui::DictSenseBlock senseBlock_;
+    ui::BilingualSentenceBlock sentenceBlock_;
 };
 
 } // namespace hoverdict

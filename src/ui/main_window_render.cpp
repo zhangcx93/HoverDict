@@ -126,6 +126,7 @@ void MainWindow::renderToDC(HDC targetDc) {
     rt->SetTransform(D2D1::Matrix3x2F::Translation(0.0f, -scrollY_));
 
     lemmaChipRect_ = wordSpeakerRect_ = sentSpeakerRect_ = copyAiBtnRect_ = previewBtnRect_ = setupGuideBtnRect_ = {};
+    sentenceBoxX_ = sentenceBoxY_ = 0.0f;
     sampleChips_.clear();
     historyChips_.clear();
 
@@ -413,18 +414,14 @@ float MainWindow::drawResultView(ID2D1RenderTarget* rt, const ui::UiPalette& pal
                                            : (trW(uiLang, StrId::MainNotePrefix) + utf8ToWide(ai_.contextMeaning));
             dw->CreateTextLayout(cw.c_str(), static_cast<UINT32>(cw.size()), dictFmt_.sentZh.Get(), innerW, 300.0f, &ctxLay);
         }
-        ui::BilingualSentenceBlock sentBlock;
-        sentBlock.build(dw, ai_.sentence, ai_.translation, dictFmt_.sentEn.Get(), dictFmt_.def.Get(),
-                        kFontSentEn, kLineSentEn, kLineBody, innerW, 24.0f, 10.0f, 4.0f);
-
         DWRITE_TEXT_METRICS ctxM{};
         if (ctxLay) ctxLay->GetMetrics(&ctxM);
         float cy = cardTop + 48.0f, ctxY = 0.0f, boxY = 0.0f;
         if (isSingleWord) {
-            if (ctxLay) { ctxY = cy; cy += ctxM.height + (sentBlock.boxH > 0.0f ? 12.0f : 0.0f); }
-            if (sentBlock.boxH > 0.0f) { boxY = cy; cy += sentBlock.boxH; }
+            if (ctxLay) { ctxY = cy; cy += ctxM.height + (sentenceBlock_.boxH > 0.0f ? 12.0f : 0.0f); }
+            if (sentenceBlock_.boxH > 0.0f) { boxY = cy; cy += sentenceBlock_.boxH; }
         } else {
-            if (sentBlock.boxH > 0.0f) { boxY = cy; cy += sentBlock.boxH + (ctxLay ? 12.0f : 0.0f); }
+            if (sentenceBlock_.boxH > 0.0f) { boxY = cy; cy += sentenceBlock_.boxH + (ctxLay ? 12.0f : 0.0f); }
             if (ctxLay) { ctxY = cy; cy += ctxM.height; }
         }
         float cardH = (cy - cardTop) + 18.0f;
@@ -449,9 +446,12 @@ float MainWindow::drawResultView(ID2D1RenderTarget* rt, const ui::UiPalette& pal
                          br.accentTxt.Get(), DWRITE_TEXT_ALIGNMENT_LEADING);
 
         if (ctxLay) rt->DrawTextLayout(D2D1::Point2F(kPadX + 20.0f, ctxY), ctxLay.Get(), isSingleWord ? br.primary.Get() : br.sec.Get());
-        if (sentBlock.boxH > 0.0f) {
-            sentBlock.draw(surf_.factory(), rt, kPadX + 20.0f, boxY, innerW, kFontSentEn, kFontDef,
-                           pal, 1.0f, hoveredCtrl_ == 7, speaker_.isSentencePulsing(), 0.0f, &sentSpeakerRect_);
+        if (sentenceBlock_.boxH > 0.0f) {
+            sentenceBoxX_ = kPadX + 20.0f;
+            sentenceBoxY_ = boxY;
+            sentenceBlock_.draw(surf_.factory(), rt, sentenceBoxX_, sentenceBoxY_, innerW, kFontSentEn, kFontDef,
+                                pal, 1.0f, hoveredCtrl_ == 7, speaker_.isSentencePulsing(), 0.0f, &sentSpeakerRect_,
+                                &sentenceHover_);
         }
         return cardTop + cardH + 16.0f;
     }
