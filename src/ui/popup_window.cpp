@@ -2,6 +2,7 @@
 #include "ui/tray_icon.h"
 #include "common/log.h"
 #include "common/utf8.h"
+#include "dict/phonetic_utils.h"
 
 #include <algorithm>
 #include <cmath>
@@ -164,6 +165,7 @@ void PopupWindow::applyAiResult(uint64_t requestId, const AiExplainResult& ai, c
         return;
     }
 
+    const std::string prevHw = displayedHeadword();
     bool wordReplaced = wasVisionFallback;
     auto resetHoverForWordReplace = [&]() {
         preLemmaDict_ = DictEntry{};
@@ -175,20 +177,31 @@ void PopupWindow::applyAiResult(uint64_t requestId, const AiExplainResult& ai, c
 
     if (correctedDict != nullptr) {
         dict_ = *correctedDict;
-        if (!ai.word.empty()) ocrHit_.word = ai.word;
+        applyAiDictionaryGaps(dict_, ai, targetLang_, onLookup_);
+        const bool hwChanged = !prevHw.empty() && toLowerUtf8(displayedHeadword()) != toLowerUtf8(prevHw);
+        if (!ai.word.empty() && (hwChanged || wasVisionFallback)) ocrHit_.word = ai.word;
         resetHoverForWordReplace();
-        scrollY_ = targetScrollY_ = 0.0f;
-    } else if (!ai.word.empty() && !hasOfflineContent_) {
-        std::string curHw = dict_.headword.empty() ? dict_.queriedWord : dict_.headword;
-        if (curHw != ai.word) {
-            if (onLookup_) {
-                DictEntry resolved = onLookup_(ai.word);
-                if (!resolved.found) { resolved.headword = resolved.queriedWord = ai.word; }
-                dict_ = std::move(resolved);
-            } else {
-                dict_.headword = dict_.queriedWord = ai.word;
+        if (hwChanged || wasVisionFallback) scrollY_ = targetScrollY_ = 0.0f;
+    } else {
+        bool dictChanged = false;
+        if (!ai.word.empty() && !hasOfflineContent_) {
+            std::string curHw = displayedHeadword();
+            if (curHw != ai.word) {
+                if (onLookup_) {
+                    DictEntry resolved = onLookup_(ai.word);
+                    if (!resolved.found) { resolved.headword = resolved.queriedWord = ai.word; }
+                    dict_ = std::move(resolved);
+                } else {
+                    dict_.headword = dict_.queriedWord = ai.word;
+                }
+                ocrHit_.word = ai.word;
+                dictChanged = true;
             }
-            ocrHit_.word = ai.word;
+        }
+        if (applyAiDictionaryGaps(dict_, ai, targetLang_, onLookup_)) {
+            dictChanged = true;
+        }
+        if (dictChanged) {
             resetHoverForWordReplace();
         }
     }
@@ -349,6 +362,10 @@ void PopupWindow::handleWheelDelta(int wheelDelta) {
     startAnimTimer();
 }
 
+std::string PopupWindow::displayedPhonetic() const {
+    return formatPhoneticForDisplay(displayedHeadword(), dict_.phonetic);
+}
+
 void PopupWindow::finishAnimationsNow() {
     fadeAlpha_ = 1.0f;
     if (animatingHeight_) {
@@ -460,7 +477,7 @@ LRESULT PopupWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             bool inCard = (lx >= 0.0f && lx <= placement_.cardWidthDip && vy >= 0.0f && vy <= currentCardH_);
             float ly = vy + scrollY_;
             bool hw = inCard && headwordRect_.contains(lx, ly);
-            bool lm = inCard && !lemmaChipRect_.empty() && lemmaChipRect_.contains(lx, ly) && (viewingLemma_ || onLookup_ != nullptr);
+            bool lm = inCard && !lemmaChipRect_.empty() && lemmaChipRect_.contains(lx, ly) && lemmaChipClickable_;
             bool ws = inCard && wordSpeakerBtn_.contains(lx, ly);
             bool ss = inCard && !sentenceSpeakerBtn_.empty() && sentenceSpeakerBtn_.contains(lx, ly);
             if (hw != hoverHeadword_ || lm != hoverLemma_ || ws != hoverWordSpeaker_ || ss != hoverSentenceSpeaker_) {
@@ -477,7 +494,7 @@ LRESULT PopupWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             float ly = vy + scrollY_;
             if (wordSpeakerBtn_.contains(lx, ly) && onSpeak_) speakWord();
             else if (!sentenceSpeakerBtn_.empty() && sentenceSpeakerBtn_.contains(lx, ly) && (onSpeak_ || onStopSpeak_)) toggleSentenceSpeak();
-            else if (!lemmaChipRect_.empty() && lemmaChipRect_.contains(lx, ly) && (viewingLemma_ || onLookup_ != nullptr)) toggleLemmaView();
+            else if (!lemmaChipRect_.empty() && lemmaChipRect_.contains(lx, ly) && lemmaChipClickable_) toggleLemmaView();
             else if (headwordRect_.contains(lx, ly)) {
                 ui::copyUtf8ToClipboard(hwnd_, displayedHeadword());
                 copiedToastActive_ = true;

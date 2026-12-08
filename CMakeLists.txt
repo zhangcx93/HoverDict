@@ -27,6 +27,7 @@ add_library(hoverdict_core STATIC
     src/common/i18n_catalog.cpp
     src/common/startup.cpp
     src/dict/lemmatizer.cpp
+    src/dict/phonetic_utils.cpp
     src/dict/hdict_reader.cpp
     src/dict/stardict_reader.cpp
     src/dict/mdx_reader.cpp

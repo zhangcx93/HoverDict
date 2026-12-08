@@ -55,16 +55,19 @@ class AiClient {
 public:
     // Executes contextual word explanation + optional full-sentence extraction & highlighted translation
     // according to `cfg.ai.mode` ("local_vlm", "local_split", "openai_api").
+    // When `initialDict` is supplied, prompts the model to fill only missing dictionary fields (phonetic/lemma/dict_def).
     static AiExplainResult explainAndTranslate(const AppConfig& cfg,
                                                const OcrHit& ocrHit,
                                                const std::vector<uint8_t>& markedRoiJpeg,
                                                const std::atomic<bool>* cancelFlag = nullptr,
-                                               const ScreenContext* screenCtx = nullptr);
+                                               const ScreenContext* screenCtx = nullptr,
+                                               const DictEntry* initialDict = nullptr);
 
     // Translates or explains free-form typed text (single word or full sentence) from the Main UI.
     static AiExplainResult explainOrTranslateText(const AppConfig& cfg,
                                                   const std::string& inputText,
-                                                  const std::atomic<bool>* cancelFlag = nullptr);
+                                                  const std::atomic<bool>* cancelFlag = nullptr,
+                                                  const DictEntry* initialDict = nullptr);
 
     // Quick connection test for Settings dialog (cooperatively cancellable).
     static bool testConnection(const std::string& endpoint,

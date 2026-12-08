@@ -5,6 +5,7 @@
 #include "common/json_lite.h"
 #include "common/log.h"
 #include "common/utf8.h"
+#include "dict/phonetic_utils.h"
 #include "ocr/sentence_extractor.h"
 
 #include <chrono>
@@ -78,7 +79,8 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
                                               const OcrHit& ocrHit,
                                               const std::vector<uint8_t>& markedRoiJpeg,
                                               const std::atomic<bool>* cancelFlag,
-                                              const ScreenContext* screenCtx) {
+                                              const ScreenContext* screenCtx,
+                                              const DictEntry* initialDict) {
     auto t0 = std::chrono::steady_clock::now();
     AiExplainResult res;
 
@@ -92,6 +94,8 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
     const std::string targetLang = cfg.targetLanguage.empty() ? "Simplified Chinese" : cfg.targetLanguage;
     const std::string hoverExamples = buildPromptExamplesForHover(targetLang);
     const std::string exampleJson = buildPromptExampleJson(targetLang);
+    const std::string dictGapRule = buildDictGapPromptRule(targetLang);
+    const std::string dictGapHint = formatDictGapHintForPrompt(initialDict, ocrHit.word);
     const std::string sourceHintLine = buildSourceHintLine(cfg);
     const std::string screenContextBlock = formatScreenContextForPrompt(screenCtx, ocrHit.nearbyUiTexts);
     const bool ocrHasSafeSentence =
@@ -104,6 +108,9 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
         OcrHit refined = ocrHit;
         if (!ocrHasSafeSentence) refined.sentence.clear();
         std::string stage1ContextMeaning;
+        std::string stage1Phonetic;
+        std::string stage1Lemma;
+        std::string stage1DictDef;
         bool stage1InSentence = ocrHasSafeSentence;
         bool stage1Succeeded = false;
 
@@ -114,21 +121,23 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
                 "Use EVERYTHING visible in the screenshot and screen metadata — game visuals/menus/HUDs, music/video players, desktop icons/taskbar, web UI/buttons/tabs, IDE/code, surrounding labels, and window title/process — not just the isolated word. "
                 "Tasks: "
                 "(1) Identify the exact word or compound term under the red ring in whatever language it is written (for CJK extract the natural 1-4 character word/term; for Latin/Turkish/Arabic/Cyrillic keep all diacritics/accents and exact surface form without reducing derived forms; in code/math extract only the meaningful identifier/word without operators/brackets; rejoin hyphenated line breaks; never mistake the red ring for 'O' or '0'; set \"word\" to \"\" if no readable word is at the red ring). "
-                "(2) Write a concise 1-line `context_meaning` in " + targetLang + " giving the exact domain-specific meaning right here (e.g., differentiate a game menu button vs music player button vs desktop app icon vs web action vs prose usage). "
-                "(3) Set `in_sentence` to true ONLY if the hovered word is genuinely part of a complete prose sentence, dialogue line, tooltip sentence, or code/math statement (note: technical terms, acronyms, and gene/protein/vector codes inside a prose sentence STILL have `in_sentence`: true), and extract that complete sentence into `sentence` (wrapping the hovered occurrence in [[...]]). "
+                "(2) " + dictGapRule + " "
+                "(3) Write a concise 1-line `context_meaning` in " + targetLang + " giving the exact domain-specific meaning right here (e.g., differentiate a game menu button vs music player button vs desktop app icon vs web action vs prose usage). "
+                "(4) Set `in_sentence` to true ONLY if the hovered word is genuinely part of a complete prose sentence, dialogue line, tooltip sentence, or code/math statement (note: technical terms, acronyms, and gene/protein/vector codes inside a prose sentence STILL have `in_sentence`: true), and extract that complete sentence into `sentence` (wrapping the hovered occurrence in [[...]]). "
                 "If the word is an isolated UI label, button, menu item, tab, desktop icon, app/game title, or HUD tag (NOT in a sentence), you MUST set `\"in_sentence\":false` and `\"sentence\":\"\"` — never echo the single word or glue adjacent menu buttons into a fake sentence. "
-                "Output ONLY valid minified JSON with keys in this exact order: {\"word\":\"...\",\"context_meaning\":\"...\",\"in_sentence\":true/false,\"sentence\":\"...\"}";
+                "Output ONLY valid minified JSON with keys in this exact order: {\"word\":\"...\",\"phonetic\":\"...\",\"lemma\":\"...\",\"dict_def\":\"...\",\"context_meaning\":\"...\",\"in_sentence\":true/false,\"sentence\":\"...\"}";
 
-            std::string visionUser = "Inspect the red ring AND the full visible UI/game/desktop scene. Return the exact hovered word, a scene-accurate " + targetLang + " contextual meaning, and (only if inside a real sentence) the complete sentence.";
+            std::string visionUser = "Inspect the red ring AND the full visible UI/game/desktop scene. Return the exact hovered word, its pronunciation & any missing dictionary fields, a scene-accurate " + targetLang + " contextual meaning, and (only if inside a real sentence) the complete sentence.";
             if (!screenContextBlock.empty()) visionUser += "\n" + screenContextBlock;
             if (!ocrHit.word.empty()) {
                 visionUser += "\nFast OCR hint (may be wrong, truncated, or missing diacritics — always trust the image pixels): word=\"" + ocrHit.word + "\"";
                 if (ocrHasSafeSentence) visionUser += ", draft_sentence=\"" + ocrHit.sentence + "\"";
             }
+            visionUser += "\n" + dictGapHint;
 
             std::string vOut, vErr;
             if (callChatCompletion(ep.primaryEp, ep.primaryModel, ep.primaryKey,
-                                   visionSys, visionUser, imgPtr, 280,
+                                   visionSys, visionUser, imgPtr, 360,
                                    cfg.ai.timeoutMs, cancelFlag, vOut, vErr,
                                    true, nullptr, AiJsonSchemaKind::VisionStage1)) {
                 std::string vj = extractJsonFromLlmOutput(vOut);
@@ -142,6 +151,20 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
                     stage1ContextMeaning = trimAscii(vo.get("context_meaning").asString());
                     if (!w.empty()) refined.word = w;
                     else if (hasW && trimAscii(rawW).empty() && ocrHit.word.empty()) refined.word.clear();
+
+                    if (vo.get("phonetic").isString()) {
+                        stage1Phonetic = normalizePhoneticForWord(refined.word, vo.get("phonetic").asString());
+                    }
+                    if (vo.get("lemma").isString()) {
+                        stage1Lemma = sanitizeAiWord(vo.get("lemma").asString());
+                        if (!stage1Lemma.empty() && !refined.word.empty()) {
+                            const bool trMode = hasTurkishSpecificChars(refined.word) || hasTurkishSpecificChars(stage1Lemma);
+                            if (toLowerUtf8(stage1Lemma, trMode) == toLowerUtf8(refined.word, trMode)) stage1Lemma.clear();
+                        }
+                    }
+                    if (vo.get("dict_def").isString()) {
+                        stage1DictDef = sanitizeAiDictDef(vo.get("dict_def").asString());
+                    }
 
                     bool hasInSent = vo.has("in_sentence") && vo.get("in_sentence").isBool();
                     std::string plainS = trimAscii(parseHighlightMarkers(s).text);
@@ -169,6 +192,9 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
         if (!hasRealSentence && stage1Succeeded && !stage1ContextMeaning.empty()) {
             res.ok = true;
             res.word = refined.word;
+            res.phonetic = stage1Phonetic;
+            res.lemma = stage1Lemma;
+            res.dictDef = stage1DictDef;
             res.contextMeaning = stage1ContextMeaning;
             res.providerLabel = formatProviderLabel(ep.sourceTag + " · " + ep.primaryModel,
                                                     imgPtr ? (ep.sourceTag + " VLM") : ep.sourceTag);
@@ -186,19 +212,23 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
             const std::string ctxOnlySys =
                 "You are a concise, ultra-accurate multilingual contextual dictionary. "
                 "The user hovered over a standalone UI label, button, menu item, icon, or heading (NOT inside a sentence). "
-                "Use the Screen context (window title, app process, desktop/fullscreen state) and Nearby visible UI/screen text to infer the exact domain-specific meaning of the hovered word right here in " + targetLang + ". "
+                "Use the Screen context (window title, app process, desktop/fullscreen state) and Nearby visible UI/screen text to infer the exact domain-specific meaning of the hovered word right here in " + targetLang + ". " +
+                dictGapRule + " "
                 "Do NOT invent or force a sentence or sentence translation: keep `in_sentence` false and `sentence`/`translation` empty.\n" +
                 hoverExamples + "\n"
-                "Output ONLY valid minified JSON with keys in this exact order: word, context_meaning, in_sentence, sentence, translation, highlight_in_translation.";
+                "Output ONLY valid minified JSON with keys in this exact order: word, phonetic, lemma, dict_def, context_meaning, in_sentence, sentence, translation, highlight_in_translation.";
 
-            std::string ctxOnlyUser = "Target word: " + refined.word + "\nContext type: Standalone UI label / menu / icon (not in a sentence).";
+            std::string ctxOnlyUser = "Target word: " + refined.word + "\nContext type: Standalone UI label / menu / icon (not in a sentence).\n" + dictGapHint;
             if (!screenContextBlock.empty()) ctxOnlyUser += "\n" + screenContextBlock;
 
             std::string tOut, tErr;
-            if (callChatCompletion(callEp, callMd, callKey, ctxOnlySys, ctxOnlyUser, nullptr, 240,
+            if (callChatCompletion(callEp, callMd, callKey, ctxOnlySys, ctxOnlyUser, nullptr, 320,
                                    cfg.ai.timeoutMs, cancelFlag, tOut, tErr, true,
                                    nullptr, AiJsonSchemaKind::HoverExplain)) {
                 if (parseAiExplainJson(tOut, refined, res)) {
+                    if (res.phonetic.empty() && !stage1Phonetic.empty()) res.phonetic = stage1Phonetic;
+                    if (res.lemma.empty() && !stage1Lemma.empty()) res.lemma = stage1Lemma;
+                    if (res.dictDef.empty() && !stage1DictDef.empty()) res.dictDef = stage1DictDef;
                     res.providerLabel = useDedicatedMt
                         ? formatProviderLabel(ep.sourceTag + " · " + callMd, ep.sourceTag) : splitLabel;
                 } else {
@@ -227,6 +257,9 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
                 if (!cleanTrans.empty()) {
                     res.ok = true;
                     res.word = refined.word;
+                    res.phonetic = stage1Phonetic;
+                    res.lemma = stage1Lemma;
+                    res.dictDef = stage1DictDef;
                     res.sentence = (refined.sentence.find("[[") != std::string::npos)
                         ? parseHighlightMarkers(refined.sentence)
                         : highlightWordInSentence(plainRefinedSentence, refined.word, ocrRelPos);
@@ -254,15 +287,16 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
                 ? refined.sentence : wrapWordWithBrackets(plainRefinedSentence, refined.word, ocrRelPos);
             const std::string transSys =
                 "You are a concise, ultra-accurate multilingual dictionary & translator. "
-                "The source text may be in any language, mixed languages, or contain inline math equations or code identifiers. "
-                "First give a concise 1-line `context_meaning` of the [[target word]] in " + targetLang + " considering both the sentence and any Screen/App context. "
+                "The source text may be in any language, mixed languages, or contain inline math equations or code identifiers. " +
+                dictGapRule + " "
+                "Give a concise 1-line `context_meaning` of the [[target word]] in " + targetLang + " considering both the sentence and any Screen/App context. "
                 "Then translate the ENTIRE sentence into natural, idiomatic " + targetLang + " with ZERO untranslated common words (preserve only proper nouns, math expressions, code identifiers, or technical acronyms; if the sentence is already in " + targetLang + ", keep or lightly clarify it in " + targetLang + "). "
                 "Inside `translation`, wrap ONLY the exact translated phrase for the [[target word]] (matching your `context_meaning`) in [[...]] — NEVER highlight a neighboring modifier, verb, or noun even when word order reverses between languages. "
                 "Copy that exact translated substring (without brackets) into `highlight_in_translation`.\n"
                 "Example output: " + exampleJson + "\n"
-                "Output ONLY valid minified JSON with keys in this exact order: word, context_meaning, sentence, translation, highlight_in_translation.";
+                "Output ONLY valid minified JSON with keys in this exact order: word, phonetic, lemma, dict_def, context_meaning, sentence, translation, highlight_in_translation.";
 
-            std::string transUser = "Target word: " + refined.word + "\nSentence: " + markedSrc;
+            std::string transUser = "Target word: " + refined.word + "\nSentence: " + markedSrc + "\n" + dictGapHint;
             if (!screenContextBlock.empty()) transUser += "\n" + screenContextBlock;
 
             std::string tOut, tErr;
@@ -274,6 +308,9 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
                     if (res.contextMeaning.empty() && !stage1ContextMeaning.empty()) {
                         res.contextMeaning = stage1ContextMeaning;
                     }
+                    if (res.phonetic.empty() && !stage1Phonetic.empty()) res.phonetic = stage1Phonetic;
+                    if (res.lemma.empty() && !stage1Lemma.empty()) res.lemma = stage1Lemma;
+                    if (res.dictDef.empty() && !stage1DictDef.empty()) res.dictDef = stage1DictDef;
                     res.providerLabel = splitLabel;
                 } else {
                     logWarn("Unparseable translator output: " + tOut.substr(0, 240));
@@ -295,32 +332,36 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
                 sourceHintLine + "\n"
                 "Tasks:\n"
                 "1) Identify the exact word or compound term at the red ring in whatever language it is written (verify against pixels; preserve all diacritics/accents such as Turkish ç/ğ/ı/İ/ö/ş/ü; for Chinese/Japanese/Korean extract the natural 1-4 character word/term around the cursor; if surrounded by math equations or code, extract only the meaningful word/identifier at the red ring without surrounding operators/brackets; if split across a line break with a hyphen, join both halves; keep the exact surface word without reducing derived forms; never mistake the red ring itself for 'O' or '0'; if no readable word is at the red ring, set \"word\" to \"\").\n"
-                "2) Give a concise 1-line `context_meaning` in " + targetLang + " grounded in EVERYTHING you can understand from the visual scene, icons, layout, surrounding controls, and Screen/App metadata — put the exact domain-specific equivalent for THIS scene first (never give generic dictionary lists when the game/app/web/desktop context clearly determines the exact meaning).\n"
-                "3) Decide whether the hovered word is genuinely inside a complete prose sentence, dialogue line, tooltip sentence, or code/math statement (`in_sentence`: true — note: technical terms, acronyms, and gene/protein/vector/code identifiers appearing inside a prose sentence STILL have `in_sentence`: true), OR is an isolated UI element — such as a button, menu item, tab, navigation label, desktop icon, app/game title, HUD stat label, or standalone heading (`in_sentence`: false).\n"
-                "4) ONLY when `in_sentence` is true: extract the COMPLETE source sentence into `sentence` wrapping the exact hovered word occurrence in [[...]], then translate the ENTIRE sentence naturally into " + targetLang + " with ZERO untranslated common words (preserve proper nouns, math formulas, code identifiers, or technical acronyms; if already in " + targetLang + ", keep or clarify naturally). Inside `translation`, wrap ONLY the exact translated phrase corresponding to [[word]] (consistent with your `context_meaning`) inside [[...]] — NEVER highlight an adjacent modifier, verb, or noun even when word order reverses between languages — and copy that exact translated substring (without brackets) into `highlight_in_translation`.\n"
-                "5) When `in_sentence` is false (word is NOT inside a sentence): you MUST set `\"in_sentence\":false`, `\"sentence\":\"\"`, `\"translation\":\"\"`, `\"highlight_in_translation\":\"\"`. NEVER force a single word, short button label, or adjacent menu items into a fake sentence, and NEVER invent an example sentence that is not on screen.\n" +
+                "2) " + dictGapRule + "\n"
+                "3) Give a concise 1-line `context_meaning` in " + targetLang + " grounded in EVERYTHING you can understand from the visual scene, icons, layout, surrounding controls, and Screen/App metadata — put the exact domain-specific equivalent for THIS scene first (never give generic dictionary lists when the game/app/web/desktop context clearly determines the exact meaning).\n"
+                "4) Decide whether the hovered word is genuinely inside a complete prose sentence, dialogue line, tooltip sentence, or code/math statement (`in_sentence`: true — note: technical terms, acronyms, and gene/protein/vector/code identifiers appearing inside a prose sentence STILL have `in_sentence`: true), OR is an isolated UI element — such as a button, menu item, tab, navigation label, desktop icon, app/game title, HUD stat label, or standalone heading (`in_sentence`: false).\n"
+                "5) ONLY when `in_sentence` is true: extract the COMPLETE source sentence into `sentence` wrapping the exact hovered word occurrence in [[...]], then translate the ENTIRE sentence naturally into " + targetLang + " with ZERO untranslated common words (preserve proper nouns, math formulas, code identifiers, or technical acronyms; if already in " + targetLang + ", keep or clarify naturally). Inside `translation`, wrap ONLY the exact translated phrase corresponding to [[word]] (consistent with your `context_meaning`) inside [[...]] — NEVER highlight an adjacent modifier, verb, or noun even when word order reverses between languages — and copy that exact translated substring (without brackets) into `highlight_in_translation`.\n"
+                "6) When `in_sentence` is false (word is NOT inside a sentence): you MUST set `\"in_sentence\":false`, `\"sentence\":\"\"`, `\"translation\":\"\"`, `\"highlight_in_translation\":\"\"`. NEVER force a single word, short button label, or adjacent menu items into a fake sentence, and NEVER invent an example sentence that is not on screen.\n" +
                 hoverExamples + "\n"
-                "Output ONLY valid minified JSON with keys in this exact order: word, context_meaning, in_sentence, sentence, translation, highlight_in_translation.";
+                "Output ONLY valid minified JSON with keys in this exact order: word, phonetic, lemma, dict_def, context_meaning, in_sentence, sentence, translation, highlight_in_translation.";
 
-            userPrompt = "Look at the red ring AND the entire visible scene (game/app/web/desktop UI, icons, surrounding labels, and screen context). Identify the hovered word, explain its exact meaning right here in " + targetLang + ", and ONLY extract/translate a sentence if the word is genuinely inside a sentence (otherwise set in_sentence=false and leave sentence/translation empty).";
+            userPrompt = "Look at the red ring AND the entire visible scene (game/app/web/desktop UI, icons, surrounding labels, and screen context). Identify the hovered word, fill its pronunciation & any missing dictionary fields, explain its exact meaning right here in " + targetLang + ", and ONLY extract/translate a sentence if the word is genuinely inside a sentence (otherwise set in_sentence=false and leave sentence/translation empty).";
             if (!screenContextBlock.empty()) userPrompt += "\n" + screenContextBlock;
             if (!ocrHit.word.empty()) {
                 userPrompt += "\nFast OCR hint (may be wrong, truncated, or missing diacritics — always trust the image pixels at the red ring): word=\"" + ocrHit.word + "\"";
                 if (ocrHasSafeSentence) userPrompt += ", draft_sentence=\"" + ocrHit.sentence + "\"";
             }
+            userPrompt += "\n" + dictGapHint;
         } else {
             sysPrompt =
                 "You are a fast, precise multilingual hover dictionary that understands app, game, desktop, web UI, and prose context. "
-                "The input may be in any language, mixed languages, or contain inline math formulas or code identifiers. "
+                "The input may be in any language, mixed languages, or contain inline math formulas or code identifiers. " +
+                dictGapRule + " "
                 "Use the Screen context (window title, process, desktop/fullscreen state), Nearby visible UI/screen text, and any containing sentence to give a concise 1-line `context_meaning` in " + targetLang + " with the exact domain-specific meaning for THIS context first. "
                 "If a real containing sentence is provided (`in_sentence`: true), keep the exact hovered word wrapped in [[...]] inside `sentence`, translate the ENTIRE sentence into natural, idiomatic " + targetLang + " with ZERO untranslated common words (preserve proper nouns, math formulas, code identifiers, or technical acronyms), wrap ONLY the exact translated phrase for [[word]] (consistent with your `context_meaning`) in [[...]] inside `translation` (never highlight a neighboring word even when word order reverses), and copy it into `highlight_in_translation`. "
                 "If the word is NOT inside a sentence (standalone UI button, menu item, icon, tab, or heading), set `\"in_sentence\":false`, `\"sentence\":\"\"`, `\"translation\":\"\"`, `\"highlight_in_translation\":\"\"` — NEVER force or invent a sentence.\n" +
                 hoverExamples + "\n"
-                "Output ONLY valid minified JSON with keys in this exact order: word, context_meaning, in_sentence, sentence, translation, highlight_in_translation.";
+                "Output ONLY valid minified JSON with keys in this exact order: word, phonetic, lemma, dict_def, context_meaning, in_sentence, sentence, translation, highlight_in_translation.";
 
             userPrompt = "Target word: " + ocrHit.word;
             if (ocrHasSafeSentence) userPrompt += "\nSentence: " + wrapWordWithBrackets(ocrHit.sentence, ocrHit.word, ocrRelPos);
             else userPrompt += "\nContext type: Standalone UI label / menu / icon / heading (not in a sentence — set in_sentence=false and leave sentence/translation empty).";
+            userPrompt += "\n" + dictGapHint;
             if (!screenContextBlock.empty()) userPrompt += "\n" + screenContextBlock;
         }
 
@@ -331,7 +372,7 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
         const char* imgDetail = (ep.isCloud && imgPtr && !ocrHit.word.empty() &&
                                  !ocrHit.isProvisionalCjkChar && !looksLikeMojibakeToken(ocrHit.word))
             ? "low" : nullptr;
-        const int maxOutToks = ep.isCloud ? 512 : 640;
+        const int maxOutToks = ep.isCloud ? 600 : 680;
         if (callChatCompletion(ep.primaryEp, ep.primaryModel, ep.primaryKey,
                                sysPrompt, userPrompt, imgPtr, maxOutToks, cfg.ai.timeoutMs,
                                cancelFlag, llmText, err, true, imgDetail,
@@ -372,7 +413,8 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
 
 AiExplainResult AiClient::explainOrTranslateText(const AppConfig& cfg,
                                                  const std::string& inputText,
-                                                 const std::atomic<bool>* cancelFlag) {
+                                                 const std::atomic<bool>* cancelFlag,
+                                                 const DictEntry* initialDict) {
     auto t0 = std::chrono::steady_clock::now();
     AiExplainResult res;
 
@@ -435,13 +477,14 @@ AiExplainResult AiClient::explainOrTranslateText(const AppConfig& cfg,
         } else {
             sysPrompt =
                 "You are a concise, high-accuracy multilingual dictionary. "
-                "The word may be in any language (English, Chinese, Turkish, Arabic, Japanese, etc.). "
-                "Give a crisp contextual explanation in " + effectiveDest + " first, then ONE natural example sentence in the SAME language as the input word (wrapping the target word in [[...]]), "
+                "The word may be in any language (English, Chinese, Turkish, Arabic, Japanese, Korean, French, German, etc.). " +
+                buildDictGapPromptRule(effectiveDest) + " "
+                "Give a crisp contextual explanation in " + effectiveDest + ", then ONE natural example sentence in the SAME language as the input word (wrapping the target word in [[...]]), "
                 "plus a FULL natural " + effectiveDest + " translation of that example sentence (translate ALL common words into " + effectiveDest + "). "
                 "Wrap ONLY the translated counterpart of the target word (matching your explanation) inside [[...]] and copy it to `highlight_in_translation`.\n"
                 "Example output: " + buildPromptExampleJson(effectiveDest) + "\n"
-                "Output ONLY valid minified JSON with keys in this exact order: word, context_meaning, sentence, translation, highlight_in_translation.";
-            userPrompt = "Word: " + trimmed;
+                "Output ONLY valid minified JSON with keys in this exact order: word, phonetic, lemma, dict_def, context_meaning, sentence, translation, highlight_in_translation.";
+            userPrompt = "Word: " + trimmed + "\n" + formatDictGapHintForPrompt(initialDict, trimmed);
         }
 
         std::string llmText, err, usageSummary;

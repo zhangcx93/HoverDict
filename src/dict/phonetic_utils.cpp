@@ -1,0 +1,717 @@
+#include "dict/phonetic_utils.h"
+
+#include "ai/ai_client.h"
+#include "common/utf8.h"
+#include "dict/hdict_reader.h"
+
+#include <algorithm>
+#include <cstring>
+#include <vector>
+
+namespace hoverdict {
+
+namespace {
+
+bool isChineseWord(const std::string& word) {
+    if (word.empty()) return false;
+    ScriptCounts sc = countScriptsUtf8(word);
+    return sc.cjk > 0 && sc.kana == 0 && sc.hangul == 0;
+}
+
+bool hasKanaOrHangul(const std::string& s) {
+    size_t pos = 0;
+    while (pos < s.size()) {
+        uint32_t cp = decodeUtf8Codepoint(s, pos);
+        if (isKanaCp(cp) || isHangulCp(cp) || (cp >= 0x3100 && cp <= 0x312F)) return true; // Incl. Bopomofo/Zhuyin
+    }
+    return false;
+}
+
+bool hasIpaSpecificChars(const std::string& s) {
+    size_t pos = 0;
+    while (pos < s.size()) {
+        uint32_t cp = decodeUtf8Codepoint(s, pos);
+        if ((cp >= 0x0250 && cp <= 0x02AF) || // IPA Extensions (ə, ɪ, ʃ, ʒ, ɾ, ɯ, ʁ, ɕ, ...)
+            cp == 0x02C8 || cp == 0x02CC ||   // ˈ ˌ primary/secondary stress
+            cp == 0x02D0 || cp == 0x02D1 ||   // ː ˑ length marks
+            cp == 0x00E6 || cp == 0x00F0 ||   // æ ð
+            cp == 0x014B || cp == 0x03B8 ||   // ŋ θ
+            cp == 0x0294 || cp == 0x0295 ||   // ʔ ʕ
+            cp == 0x0127 || cp == 0x02B2 ||   // ħ ʲ
+            cp == 0x04D9) {                   // ECDICT Cyrillic schwa ә
+            return true;
+        }
+    }
+    return false;
+}
+
+bool hasPinyinUniqueToneMark(const std::string& s) {
+    size_t pos = 0;
+    while (pos < s.size()) {
+        uint32_t cp = decodeUtf8Codepoint(s, pos);
+        // Macrons (ā ē ī ō ū ǖ), carons (ǎ ě ǐ ǒ ǔ ǚ), and toned ü (ǘ ǜ)
+        if (cp == 0x0100 || cp == 0x0101 || cp == 0x01CD || cp == 0x01CE ||
+            cp == 0x0112 || cp == 0x0113 || cp == 0x011A || cp == 0x011B ||
+            cp == 0x012A || cp == 0x012B || cp == 0x01CF || cp == 0x01D0 ||
+            cp == 0x014C || cp == 0x014D || cp == 0x01D1 || cp == 0x01D2 ||
+            cp == 0x016A || cp == 0x016B || cp == 0x01D3 || cp == 0x01D4 ||
+            (cp >= 0x01D5 && cp <= 0x01DC)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool isPinyinVowelCp(uint32_t cp) {
+    return cp == 'a' || cp == 'A' || cp == 'e' || cp == 'E' ||
+           cp == 'i' || cp == 'I' || cp == 'o' || cp == 'O' ||
+           cp == 'u' || cp == 'U' || cp == 0x00FC || cp == 0x00DC; // ü Ü
+}
+
+void appendToneMarkedCp(uint32_t cp, int tone, std::string& out) {
+    if (tone < 1 || tone > 4) {
+        encodeUtf8Codepoint(cp, out);
+        return;
+    }
+    const int idx = tone - 1;
+    static constexpr uint32_t kLowerA[4] = { 0x0101, 0x00E1, 0x01CE, 0x00E0 }; // ā á ǎ à
+    static constexpr uint32_t kUpperA[4] = { 0x0100, 0x00C1, 0x01CD, 0x00C0 }; // Ā Á Ǎ À
+    static constexpr uint32_t kLowerE[4] = { 0x0113, 0x00E9, 0x011B, 0x00E8 }; // ē é ě è
+    static constexpr uint32_t kUpperE[4] = { 0x0112, 0x00C9, 0x011A, 0x00C8 }; // Ē É Ě È
+    static constexpr uint32_t kLowerI[4] = { 0x012B, 0x00ED, 0x01D0, 0x00EC }; // ī í ǐ ì
+    static constexpr uint32_t kUpperI[4] = { 0x012A, 0x00CD, 0x01CF, 0x00CC }; // Ī Í Ǐ Ì
+    static constexpr uint32_t kLowerO[4] = { 0x014D, 0x00F3, 0x01D2, 0x00F2 }; // ō ó ǒ ò
+    static constexpr uint32_t kUpperO[4] = { 0x014C, 0x00D3, 0x01D1, 0x00D2 }; // Ō Ó Ǒ Ò
+    static constexpr uint32_t kLowerU[4] = { 0x016B, 0x00FA, 0x01D4, 0x00F9 }; // ū ú ǔ ù
+    static constexpr uint32_t kUpperU[4] = { 0x016A, 0x00DA, 0x01D3, 0x00D9 }; // Ū Ú Ǔ Ù
+    static constexpr uint32_t kLowerV[4] = { 0x01D6, 0x01D8, 0x01DA, 0x01DC }; // ǖ ǘ ǚ ǜ
+    static constexpr uint32_t kUpperV[4] = { 0x01D5, 0x01D7, 0x01D9, 0x01DB }; // Ǖ Ǘ Ǚ Ǜ
+
+    switch (cp) {
+        case 'a':    encodeUtf8Codepoint(kLowerA[idx], out); return;
+        case 'A':    encodeUtf8Codepoint(kUpperA[idx], out); return;
+        case 'e':    encodeUtf8Codepoint(kLowerE[idx], out); return;
+        case 'E':    encodeUtf8Codepoint(kUpperE[idx], out); return;
+        case 'i':    encodeUtf8Codepoint(kLowerI[idx], out); return;
+        case 'I':    encodeUtf8Codepoint(kUpperI[idx], out); return;
+        case 'o':    encodeUtf8Codepoint(kLowerO[idx], out); return;
+        case 'O':    encodeUtf8Codepoint(kUpperO[idx], out); return;
+        case 'u':    encodeUtf8Codepoint(kLowerU[idx], out); return;
+        case 'U':    encodeUtf8Codepoint(kUpperU[idx], out); return;
+        case 0x00FC: encodeUtf8Codepoint(kLowerV[idx], out); return;
+        case 0x00DC: encodeUtf8Codepoint(kUpperV[idx], out); return;
+        case 'm':
+            if (tone == 2) { encodeUtf8Codepoint(0x1E3F, out); return; } // ḿ
+            out.push_back('m');
+            encodeUtf8Codepoint(tone == 1 ? 0x0304u : (tone == 3 ? 0x030Cu : 0x0300u), out);
+            return;
+        case 'M':
+            if (tone == 2) { encodeUtf8Codepoint(0x1E3E, out); return; } // Ḿ
+            out.push_back('M');
+            encodeUtf8Codepoint(tone == 1 ? 0x0304u : (tone == 3 ? 0x030Cu : 0x0300u), out);
+            return;
+        case 'n':
+            if (tone == 2) { encodeUtf8Codepoint(0x0144, out); return; } // ń
+            if (tone == 3) { encodeUtf8Codepoint(0x0148, out); return; } // ň
+            if (tone == 4) { encodeUtf8Codepoint(0x01F9, out); return; } // ǹ
+            out.push_back('n');
+            encodeUtf8Codepoint(0x0304u, out);
+            return;
+        case 'N':
+            if (tone == 2) { encodeUtf8Codepoint(0x0143, out); return; } // Ń
+            if (tone == 3) { encodeUtf8Codepoint(0x0147, out); return; } // Ň
+            if (tone == 4) { encodeUtf8Codepoint(0x01F8, out); return; } // Ǹ
+            out.push_back('N');
+            encodeUtf8Codepoint(0x0304u, out);
+            return;
+        default:
+            encodeUtf8Codepoint(cp, out);
+            return;
+    }
+}
+
+// Validates whether a lowercased UTF-8 syllable base (with u:/v already normalized to ü)
+// is a valid Hanyu Pinyin syllable (including CC-CEDICT's 417 syllable bases + rare nasals).
+bool isValidPinyinSyllableBase(const std::string& lowBase) {
+    if (lowBase.empty() || lowBase.size() > 8) return false;
+    if (lowBase == "r" || lowBase == "m" || lowBase == "n" || lowBase == "ng" ||
+        lowBase == "hm" || lowBase == "hng" || lowBase == "xx") {
+        return true;
+    }
+
+    std::string init;
+    std::string fin = lowBase;
+    if (lowBase.size() >= 2 &&
+        ((lowBase[0] == 'z' || lowBase[0] == 'c' || lowBase[0] == 's') && lowBase[1] == 'h')) {
+        init = lowBase.substr(0, 2);
+        fin = lowBase.substr(2);
+    } else {
+        static constexpr const char* kSingleInits = "bpmfdtnlgkhjqxrzcsyw";
+        if (std::strchr(kSingleInits, lowBase[0]) != nullptr) {
+            init = lowBase.substr(0, 1);
+            fin = lowBase.substr(1);
+        }
+    }
+
+    if (fin.empty()) return false;
+
+    // Reject impossible 'o' combos like "co" (protects "CO2")
+    if (fin == "o") {
+        return init.empty() || init == "b" || init == "p" || init == "m" || init == "f" ||
+               init == "l" || init == "y" || init == "w";
+    }
+    // 'ue' without umlaut only occurs after j/q/x/y (jue, que, xue, yue)
+    if (fin == "ue") {
+        return init == "j" || init == "q" || init == "x" || init == "y";
+    }
+
+    static constexpr const char* kFinals[] = {
+        "a", "e", "i", "u", "\xC3\xBC",
+        "ai", "ei", "ao", "ou", "an", "en", "ang", "eng", "ong", "er",
+        "ia", "ie", "iao", "iu", "iou", "ian", "in", "iang", "ing", "iong",
+        "ua", "uo", "uai", "ui", "uei", "uan", "un", "uen", "uang", "ueng",
+        "\xC3\xBC""e", "\xC3\xBC""an", "\xC3\xBC""n"
+    };
+    for (const char* f : kFinals) {
+        if (fin == f) return true;
+    }
+    return false;
+}
+
+bool isAllUnknownXx5(const std::string& s) {
+    bool sawXx = false;
+    size_t i = 0;
+    while (i < s.size()) {
+        while (i < s.size() && (static_cast<unsigned char>(s[i]) <= 0x20 || s[i] == ',' || s[i] == ';')) ++i;
+        if (i >= s.size()) break;
+        size_t st = i;
+        while (i < s.size() && static_cast<unsigned char>(s[i]) > 0x20 && s[i] != ',' && s[i] != ';') ++i;
+        std::string tok = toLowerAscii(s.substr(st, i - st));
+        if (tok == "xx5" || tok == "xx") {
+            sawXx = true;
+        } else {
+            return false;
+        }
+    }
+    return sawXx;
+}
+
+bool convertSingleSyllable(const std::string& rawBase, int tone, bool allowStandaloneV,
+                           std::string& outMarked, bool& outIsErhua) {
+    outMarked.clear();
+    outIsErhua = false;
+    if (rawBase.empty() || tone < 1 || tone > 5) return false;
+
+    // Decode rawBase into codepoints, replacing u:/U: (and v/V for ü) -> ü/Ü
+    std::vector<uint32_t> cps;
+    cps.reserve(rawBase.size());
+    size_t p = 0;
+    while (p < rawBase.size()) {
+        uint32_t cp = decodeUtf8Codepoint(rawBase, p);
+        if ((cp == 'u' || cp == 'U') && p < rawBase.size() && rawBase[p] == ':') {
+            ++p;
+            cps.push_back(cp == 'u' ? 0x00FCu : 0x00DCu);
+        } else if (cp == 'v' || cp == 'V') {
+            if (!allowStandaloneV && cps.empty()) return false;
+            // After j/q/x/y, standard Pinyin omits umlaut dots (u instead of ü)
+            bool prevJqxy = false;
+            if (cps.size() == 1) {
+                uint32_t lc = toLowerCodepoint(cps[0]);
+                prevJqxy = (lc == 'j' || lc == 'q' || lc == 'x' || lc == 'y');
+            }
+            if (prevJqxy) cps.push_back(cp == 'v' ? 'u' : 'U');
+            else cps.push_back(cp == 'v' ? 0x00FCu : 0x00DCu);
+        } else {
+            cps.push_back(cp);
+        }
+    }
+    if (cps.empty() || cps.size() > 7) return false;
+
+    std::string lowBase;
+    lowBase.reserve(cps.size() + 2);
+    for (uint32_t cp : cps) encodeUtf8Codepoint(toLowerCodepoint(cp), lowBase);
+
+    if (!isValidPinyinSyllableBase(lowBase)) return false;
+
+    if (lowBase == "r" && tone == 5) {
+        outIsErhua = true;
+        outMarked = (cps[0] == 'R') ? "R" : "r";
+        return true;
+    }
+
+    if (tone == 5) {
+        for (uint32_t cp : cps) encodeUtf8Codepoint(cp, outMarked);
+        return true;
+    }
+
+    // Standard Hanyu Pinyin tone placement:
+    // 1) 'a' or 'e' always takes the tone mark
+    // 2) 'ou' places the tone mark on 'o'
+    // 3) Otherwise the LAST vowel takes the tone mark
+    // 4) Special syllabic nasals (m, n, ng, hm, hng): mark 'm' or 'n'
+    size_t targetIdx = std::string::npos;
+    for (size_t i = 0; i < cps.size(); ++i) {
+        if (cps[i] == 'a' || cps[i] == 'A' || cps[i] == 'e' || cps[i] == 'E') {
+            targetIdx = i;
+            break;
+        }
+    }
+    if (targetIdx == std::string::npos) {
+        for (size_t i = 0; i + 1 < cps.size(); ++i) {
+            if ((cps[i] == 'o' || cps[i] == 'O') && (cps[i + 1] == 'u' || cps[i + 1] == 'U')) {
+                targetIdx = i;
+                break;
+            }
+        }
+    }
+    if (targetIdx == std::string::npos) {
+        for (size_t i = cps.size(); i > 0; --i) {
+            if (isPinyinVowelCp(cps[i - 1])) {
+                targetIdx = i - 1;
+                break;
+            }
+        }
+    }
+    if (targetIdx == std::string::npos) {
+        for (size_t i = 0; i < cps.size(); ++i) {
+            if (cps[i] == 'm' || cps[i] == 'M' || cps[i] == 'n' || cps[i] == 'N') {
+                targetIdx = i;
+                break;
+            }
+        }
+    }
+
+    for (size_t i = 0; i < cps.size(); ++i) {
+        if (i == targetIdx) appendToneMarkedCp(cps[i], tone, outMarked);
+        else encodeUtf8Codepoint(cps[i], outMarked);
+    }
+    return true;
+}
+
+bool isPinyinBaseCharAt(const std::string& s, size_t pos, size_t& outLen) {
+    unsigned char c = static_cast<unsigned char>(s[pos]);
+    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) {
+        outLen = 1;
+        return true;
+    }
+    if (c == ':' && pos > 0 && (s[pos - 1] == 'u' || s[pos - 1] == 'U')) {
+        outLen = 1;
+        return true;
+    }
+    // UTF-8 ü (C3 BC) or Ü (C3 9C)
+    if (c == 0xC3 && pos + 1 < s.size() &&
+        (static_cast<unsigned char>(s[pos + 1]) == 0xBC || static_cast<unsigned char>(s[pos + 1]) == 0x9C)) {
+        outLen = 2;
+        return true;
+    }
+    return false;
+}
+
+std::string normalizeIpaQuirks(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    size_t pos = 0;
+    uint32_t prevCp = 0;
+    while (pos < s.size()) {
+        uint32_t cp = decodeUtf8Codepoint(s, pos);
+        if (cp == 0x04D9) {
+            // ECDICT uses Cyrillic small schwa 'ә' -> IPA schwa 'ə'
+            encodeUtf8Codepoint(0x0259, out);
+            prevCp = 0x0259;
+            continue;
+        }
+        if (cp == '\'' && pos < s.size()) {
+            size_t peek = pos;
+            uint32_t nextCp = decodeUtf8Codepoint(s, peek);
+            bool nextIsPhonetic = isAsciiLetterCp(nextCp) || nextCp >= 0x00C0;
+            if (nextIsPhonetic) {
+                encodeUtf8Codepoint(0x02C8, out); // ˈ primary stress
+                prevCp = 0x02C8;
+                continue;
+            }
+        }
+        if (cp == ':') {
+            bool prevIsLowerOrIpa = (prevCp >= 'a' && prevCp <= 'z') || prevCp >= 0x00C0;
+            if (prevIsLowerOrIpa) {
+                encodeUtf8Codepoint(0x02D0, out); // ː IPA length mark
+                prevCp = 0x02D0;
+                continue;
+            }
+        }
+        encodeUtf8Codepoint(cp, out);
+        prevCp = cp;
+    }
+    return out;
+}
+
+bool isPureInflectionStubEntry(const DictEntry& entry) {
+    if (entry.senses.empty()) return true;
+    if (entry.senses.size() != 1 || !entry.senses[0].pos.empty()) return false;
+    const std::string& zh = entry.senses[0].zh;
+    if (zh.empty() || zh.size() > 72) return false;
+    static constexpr const char* kStubMarkers[] = {
+        "\xE7\x9A\x84\xE8\xBF\x87\xE5\x8E\xBB\xE5\xBC\x8F",         // 的过去式
+        "\xE7\x9A\x84\xE8\xBF\x87\xE5\x8E\xBB\xE5\x88\x86\xE8\xAF\x8D", // 的过去分词
+        "\xE7\x9A\x84\xE7\x8E\xB0\xE5\x9C\xA8\xE5\x88\x86\xE8\xAF\x8D", // 的现在分词
+        "\xE7\x9A\x84\xE5\xA4\x8D\xE6\x95\xB0",                     // 的复数
+        "\xE7\x9A\x84\xE7\xAC\xAC\xE4\xB8\x89\xE4\xBA\xBA\xE7\xA7\xB0", // 的第三人称
+        "\xE7\x9A\x84\xE6\xAF\x94\xE8\xBE\x83\xE7\xBA\xA7",         // 的比较级
+        "\xE7\x9A\x84\xE6\x9C\x80\xE9\xAB\x98\xE7\xBA\xA7"          // 的最高级
+    };
+    for (const char* m : kStubMarkers) {
+        if (zh.find(m) != std::string::npos) return true;
+    }
+    return false;
+}
+
+std::string stripForDedupCompare(const std::string& s) {
+    // Take part before parenthetical explanation '(' or '（'
+    size_t cut = s.size();
+    for (size_t i = 0; i < s.size(); ++i) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c == '(' || (c == 0xEF && i + 2 < s.size() &&
+                         static_cast<unsigned char>(s[i + 1]) == 0xBC &&
+                         static_cast<unsigned char>(s[i + 2]) == 0x88)) {
+            cut = i;
+            break;
+        }
+    }
+    std::string low = toLowerUtf8(trimAscii(s.substr(0, cut)));
+    std::string out;
+    out.reserve(low.size());
+    for (unsigned char c : low) {
+        if (c <= 0x20 || c == '.' || c == ',' || c == ';' || c == ':' || c == '!' || c == '?') continue;
+        out.push_back(static_cast<char>(c));
+    }
+    return out;
+}
+
+bool isAlphanumericCodeWord(const std::string& word) {
+    if (word.empty()) return false;
+    ScriptCounts sc = countScriptsUtf8(word);
+    if (sc.cjkAll() > 0) return false; // Allow CJK+ASCII terms like "C盘" or "T恤"
+    bool hasAlpha = false, hasDigit = false, hasInternalUpper = false;
+    bool prevWasLower = false;
+    for (unsigned char c : word) {
+        if (c >= '0' && c <= '9') {
+            hasDigit = true;
+            prevWasLower = false;
+        } else if (c >= 'A' && c <= 'Z') {
+            hasAlpha = true;
+            if (prevWasLower) hasInternalUpper = true;
+            prevWasLower = false;
+        } else if (c >= 'a' && c <= 'z') {
+            hasAlpha = true;
+            prevWasLower = true;
+        } else {
+            prevWasLower = false;
+        }
+    }
+    return hasAlpha && hasDigit && (hasInternalUpper || word.size() >= 4);
+}
+
+} // namespace
+
+std::string convertNumberedPinyinToToneMarks(const std::string& input, bool chineseContext) {
+    std::string s = trimAscii(input);
+    if (s.empty()) return {};
+    if (isAllUnknownXx5(s)) return {};
+
+    // Quick exit: if there are no digits 1..5 and no u:/U:, nothing to convert
+    bool hasToneDigitOrUColon = false;
+    for (size_t i = 0; i < s.size(); ++i) {
+        char c = s[i];
+        if (c >= '1' && c <= '5') { hasToneDigitOrUColon = true; break; }
+        if (c == ':' && i > 0 && (s[i - 1] == 'u' || s[i - 1] == 'U')) { hasToneDigitOrUColon = true; break; }
+    }
+    if (!hasToneDigitOrUColon) return s;
+
+    // Never touch IPA strings
+    if (!chineseContext && hasIpaSpecificChars(s)) return s;
+
+    std::string out;
+    out.reserve(s.size() + 16);
+    bool prevWasConvertedPinyin = false;
+    int convertedCount = 0;
+
+    size_t i = 0;
+    while (i < s.size()) {
+        size_t chLen = 0;
+        if (isPinyinBaseCharAt(s, i, chLen)) {
+            size_t start = i;
+            size_t cur = i;
+            while (cur < s.size()) {
+                size_t step = 0;
+                if (!isPinyinBaseCharAt(s, cur, step)) break;
+                cur += step;
+            }
+            if (cur < s.size() && s[cur] >= '1' && s[cur] <= '5') {
+                // Ensure the tone digit is NOT part of a multi-digit number (e.g. "B12")
+                bool followedByDigit = (cur + 1 < s.size() && s[cur + 1] >= '0' && s[cur + 1] <= '9');
+                if (!followedByDigit) {
+                    int tone = s[cur] - '0';
+                    std::string rawBase = s.substr(start, cur - start);
+                    std::string marked;
+                    bool isErhua = false;
+                    // For single-letter uppercase + digit like "A4", require chineseContext or prior pinyin
+                    bool singleUpper = (rawBase.size() == 1 && rawBase[0] >= 'A' && rawBase[0] <= 'Z');
+                    if ((!singleUpper || chineseContext || convertedCount > 0) &&
+                        convertSingleSyllable(rawBase, tone, chineseContext, marked, isErhua)) {
+                        if (isErhua && prevWasConvertedPinyin && !out.empty() && out.back() == ' ') {
+                            out.pop_back();
+                        }
+                        out += marked;
+                        prevWasConvertedPinyin = true;
+                        ++convertedCount;
+                        i = cur + 1;
+                        continue;
+                    }
+                }
+            }
+            // Copy non-matching letter run untouched (and handle bare u:/U: in chineseContext)
+            if (chineseContext) {
+                for (size_t k = start; k < cur; ++k) {
+                    if ((s[k] == 'u' || s[k] == 'U') && k + 1 < cur && s[k + 1] == ':') {
+                        encodeUtf8Codepoint(s[k] == 'u' ? 0x00FCu : 0x00DCu, out);
+                        ++k;
+                    } else {
+                        out.push_back(s[k]);
+                    }
+                }
+            } else {
+                out.append(s, start, cur - start);
+            }
+            prevWasConvertedPinyin = false;
+            i = cur;
+            continue;
+        }
+
+        // Collapse CC-CEDICT's " , " -> ", " once we've converted pinyin
+        if (s[i] == ',' && convertedCount > 0 && !out.empty() && out.back() == ' ') {
+            out.pop_back();
+            out.push_back(',');
+            prevWasConvertedPinyin = false;
+            ++i;
+            continue;
+        }
+
+        if (s[i] == ' ') {
+            if (!out.empty() && out.back() != ' ') out.push_back(' ');
+            // Keep prevWasConvertedPinyin across a single space so "xia4 r5" -> "xiàr"
+            ++i;
+            continue;
+        }
+
+        prevWasConvertedPinyin = false;
+        out.push_back(s[i++]);
+    }
+
+    return (convertedCount > 0 || chineseContext) ? trimAscii(out) : s;
+}
+
+std::string convertInlineBracketedPinyin(const std::string& text) {
+    if (text.find('[') == std::string::npos) return text;
+
+    std::string out;
+    out.reserve(text.size() + 16);
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t lb = text.find('[', pos);
+        if (lb == std::string::npos) {
+            out.append(text, pos, text.size() - pos);
+            break;
+        }
+        out.append(text, pos, lb - pos);
+        size_t rb = text.find(']', lb + 1);
+        if (rb == std::string::npos) {
+            out.append(text, lb, text.size() - lb);
+            break;
+        }
+        std::string inner = text.substr(lb + 1, rb - lb - 1);
+        bool looksCandidate = !inner.empty() && inner.size() <= 96;
+        bool hasDigit15 = false;
+        if (looksCandidate) {
+            for (unsigned char c : inner) {
+                if (c >= '1' && c <= '5') hasDigit15 = true;
+                else if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                           c == ' ' || c == ':' || c == ',' || c == '\'' || c == '-' || c == 0xC3 || c == 0xBC || c == 0x9C)) {
+                    looksCandidate = false;
+                    break;
+                }
+            }
+        }
+        out.push_back('[');
+        if (looksCandidate && hasDigit15) {
+            std::string conv = convertNumberedPinyinToToneMarks(inner, true);
+            out += conv.empty() ? inner : conv;
+        } else {
+            out += inner;
+        }
+        out.push_back(']');
+        pos = rb + 1;
+    }
+    return out;
+}
+
+bool isMissingOrStubPhonetic(const std::string& phonetic, const std::string& headword) {
+    std::string s = trimAscii(phonetic);
+    if (s.empty()) return true;
+    if (isAllUnknownXx5(s)) return true;
+
+    std::string low = toLowerAscii(s);
+    if (low == "n/a" || low == "none" || low == "null" || low == "-" || low == "--" ||
+        low == "unknown" || low == "//" || low == "[]") {
+        return true;
+    }
+
+    // Strip outer slashes/brackets for stub inspection
+    if (s.size() >= 2 && ((s.front() == '/' && s.back() == '/') || (s.front() == '[' && s.back() == ']'))) {
+        s = trimAscii(s.substr(1, s.size() - 2));
+        if (s.empty()) return true;
+    }
+
+    // ECDICT has truncated suffix-only phonetics like "-tiv" for full words like "coactive"
+    std::string hw = trimAscii(headword);
+    if (s.front() == '-' && (hw.empty() || hw.front() != '-')) {
+        return true;
+    }
+    return false;
+}
+
+std::string normalizePhoneticForWord(const std::string& word, const std::string& rawPhonetic) {
+    std::string s = trimAscii(rawPhonetic);
+    if (s.empty() || s.size() > 120) return {};
+    for (unsigned char c : s) {
+        if (c == '\r' || c == '\n' || c == '\t') return {};
+    }
+    if (isMissingOrStubPhonetic(s, word)) return {};
+
+    // Strip redundant outer /.../ or [...] (only when they wrap the ENTIRE string,
+    // NOT mixed strings like "にほんご /ɲihoŋɡo/" where '/' starts mid-string)
+    while (s.size() >= 2) {
+        bool wrappedSlash = (s.front() == '/' && s.back() == '/' && s.find('/', 1) == s.size() - 1);
+        bool wrappedBrack = (s.front() == '[' && s.back() == ']' && s.find(']', 1) == s.size() - 1);
+        if (wrappedSlash || wrappedBrack) {
+            s = trimAscii(s.substr(1, s.size() - 2));
+        } else {
+            break;
+        }
+    }
+    if (isMissingOrStubPhonetic(s, word)) return {};
+
+    const bool zhWord = isChineseWord(word);
+    if (zhWord || (!hasIpaSpecificChars(s) && !hasKanaOrHangul(s))) {
+        std::string conv = convertNumberedPinyinToToneMarks(s, zhWord);
+        if (conv.empty()) return {};
+        s = std::move(conv);
+    }
+
+    if (isMissingOrStubPhonetic(s, word)) return {};
+
+    // Normalize ECDICT IPA quirks only for non-Chinese phonetic transcriptions
+    if (!zhWord) {
+        s = normalizeIpaQuirks(s);
+    }
+    return s;
+}
+
+std::string formatPhoneticForDisplay(const std::string& word, const std::string& phonetic) {
+    std::string norm = normalizePhoneticForWord(word, phonetic);
+    if (norm.empty()) return {};
+
+    // 1) Chinese headword (without IPA symbols) -> bare tone-marked Pinyin, NO IPA slashes
+    if (isChineseWord(word) && !hasIpaSpecificChars(norm)) {
+        return norm;
+    }
+    // 2) Non-word / numeric headword (e.g. CEDICT "110" -> "yāo yāo líng") with Pinyin-unique tone marks
+    if (hasPinyinUniqueToneMark(norm) && !hasIpaSpecificChars(norm) && !hasKanaOrHangul(norm)) {
+        return norm;
+    }
+    // 3) Kana / Hangul / Zhuyin readings or mixed readings like "にほんご /ɲihoŋɡo/" -> display cleanly as-is
+    if (hasKanaOrHangul(norm) || norm.find('/') != std::string::npos) {
+        return norm;
+    }
+    // 4) Standard IPA (English, Turkish, French, German, Spanish, Russian, Arabic, Korean IPA, etc.) -> /.../
+    return "/" + norm + "/";
+}
+
+bool applyAiDictionaryGaps(DictEntry& dict,
+                           const AiExplainResult& ai,
+                           const std::string& targetLang,
+                           const std::function<DictEntry(const std::string&)>& dictLookup) {
+    if (!ai.ok) return false;
+    bool changed = false;
+
+    const std::string headword = !dict.headword.empty() ? dict.headword
+                               : (!dict.queriedWord.empty() ? dict.queriedWord : ai.word);
+    if (dict.headword.empty() && !headword.empty()) {
+        dict.headword = headword;
+        if (dict.queriedWord.empty()) dict.queriedWord = headword;
+    }
+
+    const bool trMode = hasTurkishSpecificChars(headword) || hasTurkishSpecificChars(ai.lemma);
+    std::string cleanLemma = sanitizeAiWord(ai.lemma);
+    if (!cleanLemma.empty() && toLowerUtf8(cleanLemma, trMode) == toLowerUtf8(headword, trMode)) {
+        cleanLemma.clear();
+    }
+
+    // 1) If offline dictionary lacked real senses and AI identified a base lemma, try looking up
+    //    that lemma in local offline dictionaries first (e.g. Turkish/German/French inflections in FreeDict!).
+    const bool needsSensesInitially =
+        (dict.senses.empty() && dict.rawFallback.empty()) || isPureInflectionStubEntry(dict);
+    if (needsSensesInitially && !cleanLemma.empty() && dictLookup) {
+        DictEntry base = dictLookup(cleanLemma);
+        if (base.found && (!base.senses.empty() || !base.rawFallback.empty())) {
+            dict.found = true;
+            dict.senses = std::move(base.senses);
+            dict.enSenses = std::move(base.enSenses);
+            dict.rawFallback = std::move(base.rawFallback);
+            if (dict.tags.empty() && !base.tags.empty()) dict.tags = std::move(base.tags);
+            if (dict.source.empty() && !base.source.empty()) dict.source = std::move(base.source);
+            dict.lemma = base.headword.empty() ? cleanLemma : base.headword;
+            dict.aiFilledSenses = false;
+            changed = true;
+        }
+    }
+
+    // 2) Fill missing/stub phonetic from LLM (Pinyin for Chinese, Kana+IPA for Japanese, IPA for others)
+    if (isMissingOrStubPhonetic(dict.phonetic, headword) && !ai.phonetic.empty() && !isAlphanumericCodeWord(headword)) {
+        std::string normPh = normalizePhoneticForWord(headword, ai.phonetic);
+        if (!normPh.empty()) {
+            dict.phonetic = std::move(normPh);
+            dict.aiFilledPhonetic = true;
+            changed = true;
+        }
+    }
+
+    // 3) Fill missing lemma from LLM when inflected
+    if (dict.lemma.empty() && !cleanLemma.empty()) {
+        dict.lemma = cleanLemma;
+        changed = true;
+    }
+
+    // 4) Fill missing lexical senses from LLM when offline dictionary still has no definitions
+    if (dict.senses.empty() && dict.rawFallback.empty() && !ai.dictDef.empty()) {
+        auto parsed = parseEcdictSenses(ai.dictDef, "");
+        if (parsed.size() > 4) parsed.resize(4);
+
+        bool redundant = false;
+        if (parsed.size() == 1 && parsed[0].pos.empty() && !ai.contextMeaning.empty()) {
+            std::string kDef = stripForDedupCompare(parsed[0].zh);
+            std::string kCtx = stripForDedupCompare(ai.contextMeaning);
+            if (!kDef.empty() && kDef == kCtx) redundant = true;
+        }
+
+        if (!parsed.empty() && !redundant) {
+            dict.senses = std::move(parsed);
+            dict.enSenses.clear(); // Ensure DictSenseBlock displays targetLang AI senses directly
+            dict.aiFilledSenses = true;
+            changed = true;
+        }
+    }
+
+    (void)targetLang;
+    return changed;
+}
+
+} // namespace hoverdict

@@ -233,7 +233,13 @@ private:
         lookup_.start();
         mainAiWorker_.start([this](MainAiJob& job, const std::atomic<bool>& stop) {
             if (job.cancelFlag && job.cancelFlag->load(std::memory_order_acquire)) return;
-            AiExplainResult res = AiClient::explainOrTranslateText(job.cfgSnap, job.query, job.cancelFlag.get());
+            DictEntry initDict;
+            const DictEntry* initDictPtr = nullptr;
+            if (job.query.find(' ') == std::string::npos) {
+                initDict = dictMgr_.lookup(job.query);
+                initDictPtr = &initDict;
+            }
+            AiExplainResult res = AiClient::explainOrTranslateText(job.cfgSnap, job.query, job.cancelFlag.get(), initDictPtr);
             if ((!job.cancelFlag || !job.cancelFlag->load(std::memory_order_acquire)) && !stop.load(std::memory_order_acquire)) {
                 auto payload = std::make_unique<AiPayload>();
                 payload->requestId = job.reqId;

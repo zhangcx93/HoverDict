@@ -2,6 +2,7 @@
 #include "dict/hdict_reader.h"
 #include "dict/lemmatizer.h"
 #include "dict/mdx_reader.h"
+#include "dict/phonetic_utils.h"
 #include "dict/stardict_reader.h"
 #include "common/log.h"
 #include "common/utf8.h"
@@ -90,8 +91,22 @@ std::shared_ptr<const DictManager::SlotList> DictManager::snapshotSlots() const 
 }
 
 bool DictManager::lookupExactAcrossDicts(const SlotList& slots, const std::string& lowerKey, DictEntry& out) const {
-    for (const auto& slot : slots) {
-        if (slot.reader && slot.reader->lookupExact(lowerKey, out)) return true;
+    for (size_t i = 0; i < slots.size(); ++i) {
+        if (!slots[i].reader || !slots[i].reader->lookupExact(lowerKey, out)) continue;
+        // If a higher-priority dictionary (e.g. FreeDict StarDict) has definitions but no phonetic,
+        // borrow the phonetic from a lower-priority dictionary (e.g. ECDICT) for the same exact key.
+        if (isMissingOrStubPhonetic(out.phonetic, out.headword)) {
+            for (size_t j = i + 1; j < slots.size(); ++j) {
+                if (!slots[j].reader) continue;
+                DictEntry aux;
+                if (slots[j].reader->lookupExact(lowerKey, aux) &&
+                    !isMissingOrStubPhonetic(aux.phonetic, out.headword)) {
+                    out.phonetic = std::move(aux.phonetic);
+                    break;
+                }
+            }
+        }
+        return true;
     }
     return slots.empty() && lookupBuiltinFallback(lowerKey, out);
 }

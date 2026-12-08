@@ -3,6 +3,7 @@
 #include "capture/screen_context.h"
 #include "common/log.h"
 #include "common/utf8.h"
+#include "dict/phonetic_utils.h"
 #include "ui/design_system.h"
 
 #include <algorithm>
@@ -255,7 +256,7 @@ void LookupOrchestrator::presentOfflinePayload(const OfflinePayload& p) {
 
 void LookupOrchestrator::applyAiPayload(const AiPayload& p) {
     deps_.popup->applyAiResult(p.requestId, p.result, p.hasCorrectedDict ? &p.correctedDict : nullptr);
-    if (p.hasCorrectedDict && deps_.cfg->autoReadOnHover) deps_.popup->speakWord();
+    if (p.headwordReplaced && deps_.cfg->autoReadOnHover) deps_.popup->speakWord();
 }
 
 void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
@@ -344,7 +345,7 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
             return;
         }
 
-        AiExplainResult aiRes = AiClient::explainAndTranslate(cfgSnap, hit, jpeg, cancelFlag.get(), &img.context);
+        AiExplainResult aiRes = AiClient::explainAndTranslate(cfgSnap, hit, jpeg, cancelFlag.get(), &img.context, nullptr);
         if (cancelFlag->load(std::memory_order_acquire)) return;
 
         std::string cleanWord = sanitizeAiWord(aiRes.word);
@@ -353,7 +354,10 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
             auto aip = std::make_unique<AiPayload>();
             aip->requestId = reqId;
             aip->hasCorrectedDict = true;
+            aip->headwordReplaced = true;
             aip->correctedDict = lookupOrPlaceholder(*deps_.dictMgr, cleanWord);
+            applyAiDictionaryGaps(aip->correctedDict, aiRes, cfgSnap.targetLanguage,
+                                  [this](const std::string& w) { return deps_.dictMgr->lookup(w); });
             aip->result = std::move(aiRes);
             UiEvent ev;
             ev.kind = UiEvent::Kind::AiResult;
@@ -371,9 +375,7 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
             (!img.context.processName.empty() ? (" (" + img.context.processName + ")") : ""));
 
     DictEntry entry = lookupOrPlaceholder(*deps_.dictMgr, hit.word);
-    DictEntry initialDictMeta;
-    initialDictMeta.found = entry.found;
-    initialDictMeta.lemma = entry.lemma;
+    DictEntry initialDict = entry;
 
     {
         auto off = std::make_unique<OfflinePayload>();
@@ -402,7 +404,7 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
 
     const bool isCloud = isCloudProvider;
     const bool attachVision = visionCapable &&
-        (!isCloud || shouldAttachVisionForCloudLookup(hit, initialDictMeta.found, img.context));
+        (!isCloud || shouldAttachVisionForCloudLookup(hit, initialDict.found, img.context));
 
     std::vector<uint8_t> jpeg;
     if (attachVision) {
@@ -415,7 +417,7 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
         ScreenCapture::encodeRoiWithCursorMarkerJpeg(img, jpeg, cropMaxW, cropJpegQ, focusRect, cropMode, cropMaxH);
     }
 
-    AiExplainResult aiRes = AiClient::explainAndTranslate(cfgSnap, hit, jpeg, cancelFlag.get(), &img.context);
+    AiExplainResult aiRes = AiClient::explainAndTranslate(cfgSnap, hit, jpeg, cancelFlag.get(), &img.context, &initialDict);
     if (cancelFlag->load(std::memory_order_acquire)) return;
 
     if (!aiRes.ok) {
@@ -423,23 +425,43 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
         return;
     }
 
+    auto dictLookupFn = [this](const std::string& w) { return deps_.dictMgr->lookup(w); };
     auto aip = std::make_unique<AiPayload>();
     aip->requestId = reqId;
-    if (shouldReplaceOcrWordWithAiWord(hit.word, initialDictMeta, aiRes.word, aiRes.sentence.text)) {
+    if (shouldReplaceOcrWordWithAiWord(hit.word, initialDict, aiRes.word, aiRes.sentence.text)) {
         std::string corrected = sanitizeAiWord(aiRes.word);
         aiRes.word = corrected;
         DictEntry correctedEntry = lookupOrPlaceholder(*deps_.dictMgr, corrected);
+        bool gapsFilled = applyAiDictionaryGaps(correctedEntry, aiRes, cfgSnap.targetLanguage, dictLookupFn);
         logInfo("AI corrected word '" + hit.word + "' -> '" + corrected + "'" +
                 (correctedEntry.found ? " (dict hit" +
                     (!correctedEntry.lemma.empty() ? (", lemma=" + correctedEntry.lemma) : "") + ")"
-                    : " (no dict entry)"));
+                    : " (no dict entry)") +
+                (gapsFilled ? " + filled dict gaps" : ""));
         aip->hasCorrectedDict = true;
+        aip->headwordReplaced = true;
         aip->correctedDict = std::move(correctedEntry);
-    } else if (toLowerUtf8(aiRes.word) != toLowerUtf8(hit.word)) {
-        aiRes.word = hit.word;
-        if (!aiRes.sentence.text.empty()) {
-            auto reHl = highlightWordInSentence(aiRes.sentence.text, hit.word);
-            if (!reHl.highlights.empty()) aiRes.sentence = std::move(reHl);
+    } else {
+        const bool trMode = hasTurkishSpecificChars(hit.word) || hasTurkishSpecificChars(aiRes.word);
+        const bool aiWordMatchesHit = aiRes.word.empty() ||
+            (toLowerUtf8(aiRes.word, trMode) == toLowerUtf8(hit.word, trMode));
+        if (!aiWordMatchesHit) {
+            // AI returned a different word (e.g. a lemma) that we intentionally rejected; keep OCR headword
+            // and do not apply the rejected word's phonetic/dict_def onto the kept surface word.
+            aiRes.word = hit.word;
+            aiRes.phonetic.clear();
+            aiRes.dictDef.clear();
+            if (!aiRes.sentence.text.empty()) {
+                auto reHl = highlightWordInSentence(aiRes.sentence.text, hit.word);
+                if (!reHl.highlights.empty()) aiRes.sentence = std::move(reHl);
+            }
+        } else if (applyAiDictionaryGaps(initialDict, aiRes, cfgSnap.targetLanguage, dictLookupFn)) {
+            logInfo("AI filled dictionary gap(s) for '" + hit.word + "'" +
+                    (initialDict.aiFilledPhonetic ? (" phonetic='" + initialDict.phonetic + "'") : "") +
+                    (initialDict.aiFilledSenses ? " +senses" : ""));
+            aip->hasCorrectedDict = true;
+            aip->headwordReplaced = false;
+            aip->correctedDict = std::move(initialDict);
         }
     }
     aip->result = std::move(aiRes);

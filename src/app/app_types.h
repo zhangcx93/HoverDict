@@ -34,6 +34,7 @@ struct AiPayload {
     uint64_t requestId = 0;
     AiExplainResult result;
     bool hasCorrectedDict = false;
+    bool headwordReplaced = false; // True only when the headword itself changed (controls TTS re-read)
     DictEntry correctedDict;
 };
 

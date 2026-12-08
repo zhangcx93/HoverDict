@@ -218,7 +218,9 @@ void runCaptureOcrAi(QaAppContext& ctx,
         AppConfig c = ctx.cfg;
         c.sourceLanguages = srcLangs;
         c.targetLanguage = targetLang;
-        outAi = AiClient::explainAndTranslate(c, outHit, jpg, nullptr, &outImg.context);
+        DictEntry initDict = outHit.found ? ctx.dictMgr.lookup(outHit.word) : DictEntry{};
+        outAi = AiClient::explainAndTranslate(c, outHit, jpg, nullptr, &outImg.context,
+                                              outHit.found ? &initDict : nullptr);
     }
 }
 

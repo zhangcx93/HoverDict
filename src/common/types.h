@@ -122,10 +122,12 @@ struct DictSense {
 
 struct DictEntry {
     bool found = false;
+    bool aiFilledPhonetic = false; // True when phonetic was filled by LLM
+    bool aiFilledSenses = false;   // True when lexical senses were filled by LLM
     std::string headword;
     std::string queriedWord;
     std::string lemma;          // Non-empty if resolved via lemmatization
-    std::string phonetic;       // IPA or Pinyin (e.g. "ɪˈfem.ər.əl" / "shen2 jing1")
+    std::string phonetic;       // IPA, tone-marked Pinyin, or reading (e.g. "ɪˈfemərəl" / "shén jīng")
     std::string tags;           // e.g. "CET6 · GRE"
     std::string source;         // Dictionary name (e.g. "ECDICT", "Oxford", "CC-CEDICT")
     std::vector<DictSense> senses;   // Primary definitions (e.g. zh for ECDICT, native for others)
@@ -146,6 +148,9 @@ struct HighlightedText {
 struct AiExplainResult {
     bool ok = false;
     std::string word;                   // Confirmed / VLM-corrected word
+    std::string phonetic;               // LLM-filled pronunciation (tone-marked Pinyin / IPA / Kana+IPA)
+    std::string lemma;                  // LLM-filled base/dictionary form when `word` is inflected
+    std::string dictDef;                // LLM-filled concise POS + lexical definitions when offline dict missed
     HighlightedText sentence;           // Source sentence with hovered word highlighted (empty if not in a sentence)
     HighlightedText translation;        // Translated sentence with corresponding word highlighted (empty if not in a sentence)
     std::string contextMeaning;         // Concise contextual explanation grounded in full visual/app/text context

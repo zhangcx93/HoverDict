@@ -165,6 +165,9 @@ struct SchemaSpec {
 const SchemaSpec* getSchemaSpec(ai_detail::AiJsonSchemaKind kind) {
     static constexpr SchemaFieldSpec kHoverFields[] = {
         { "word", false },
+        { "phonetic", false },
+        { "lemma", false },
+        { "dict_def", false },
         { "context_meaning", false },
         { "in_sentence", true },
         { "sentence", false },
@@ -173,12 +176,18 @@ const SchemaSpec* getSchemaSpec(ai_detail::AiJsonSchemaKind kind) {
     };
     static constexpr SchemaFieldSpec kStage1Fields[] = {
         { "word", false },
+        { "phonetic", false },
+        { "lemma", false },
+        { "dict_def", false },
         { "context_meaning", false },
         { "in_sentence", true },
         { "sentence", false }
     };
     static constexpr SchemaFieldSpec kWordFields[] = {
         { "word", false },
+        { "phonetic", false },
+        { "lemma", false },
+        { "dict_def", false },
         { "context_meaning", false },
         { "sentence", false },
         { "translation", false },

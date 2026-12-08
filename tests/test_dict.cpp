@@ -7,6 +7,7 @@
 #include "dict/hdict_reader.h"
 #include "dict/lemmatizer.h"
 #include "dict/mdx_reader.h"
+#include "dict/phonetic_utils.h"
 #include "dict/stardict_reader.h"
 
 #include <miniz.h>
@@ -276,16 +277,115 @@ void testDictDownloaderBuilders() {
     std::string cedictSample =
         "# CC-CEDICT sample\n"
         "\xE7\xA5\x9E\xE7\xB6\x93\xE7\xB6\xB2\xE7\xB5\xA1 \xE7\xA5\x9E\xE7\xBB\x8F\xE7\xBD\x91\xE7\xBB\x9C [shen2 jing1 wang3 luo4] /neural network/\n"
-        "\xE5\xBB\xBA\xE6\xA8\xA1 \xE5\xBB\xBA\xE6\xA8\xA1 [jian4 mo2] /modeling/to build a model/\n";
+        "\xE5\xBB\xBA\xE6\xA8\xA1 \xE5\xBB\xBA\xE6\xA8\xA1 [jian4 mo2] /modeling/to build a model/\n"
+        "\xE6\x97\x85\xE8\xA1\x8C \xE6\x97\x85\xE8\xA1\x8C [lu:3 xing2] /to travel/CL:\xE8\xB6\x9F[tang4],\xE6\xAC\xA1[ci4]/\n";
     EXPECT_TRUE(buildHdictFromCedictText(cedictSample, ceHdict, nullptr, err));
     {
         DictManager dm;
         dm.loadFromPaths({ wideToUtf8(ceHdict) });
         DictEntry simp = dm.lookup("\xE7\xA5\x9E\xE7\xBB\x8F\xE7\xBD\x91\xE7\xBB\x9C");
         EXPECT_TRUE(simp.found);
-        EXPECT_EQ(simp.phonetic, std::string("shen2 jing1 wang3 luo4"));
+        EXPECT_EQ(simp.phonetic, std::string("sh\xC3\xA9n j\xC4\xABng w\xC7\x8Eng lu\xC3\xB2"));
         EXPECT_TRUE(!simp.senses.empty() && simp.senses[0].zh.find("neural network") != std::string::npos);
         EXPECT_TRUE(dm.lookup("\xE7\xA5\x9E\xE7\xB6\x93\xE7\xB6\xB2\xE7\xB5\xA1").found);
+
+        DictEntry travel = dm.lookup("\xE6\x97\x85\xE8\xA1\x8C");
+        EXPECT_TRUE(travel.found);
+        EXPECT_EQ(travel.phonetic, std::string("l\xC7\x9A x\xC3\xADng"));
+        EXPECT_TRUE(travel.senses.size() >= 2 && travel.senses[1].zh.find("[t\xC3\xA0ng]") != std::string::npos);
+    }
+
+    // Legacy on-disk CC-CEDICT .hdict read-time conversion + multi-dict phonetic borrowing
+    std::wstring legacyCeHdict = tmpDir + L"hoverdict_test_legacy_ce.hdict";
+    std::wstring noPhonDict = tmpDir + L"hoverdict_test_nophon.hdict";
+    {
+        std::vector<HdictRawEntry> legacyEntries = {
+            { toLowerUtf8("\xE4\xB8\x80\xE4\xB8\x8B\xE5\x84\xBF"), "\xE4\xB8\x80\xE4\xB8\x8B\xE5\x84\xBF",
+              "yi1 xia4 r5", "", "", "erhua form of \xE4\xB8\x80\xE4\xB8\x8B[yi1 xia4]", "" },
+            { toLowerUtf8("\xE3\x80\x85"), "\xE3\x80\x85", "xx5", "", "", "iteration mark", "" }
+        };
+        EXPECT_TRUE(writeHdictFile(legacyCeHdict, "CC-CEDICT", std::move(legacyEntries), err));
+        DictManager dmLegacy;
+        dmLegacy.loadFromPaths({ wideToUtf8(legacyCeHdict) });
+        DictEntry erhua = dmLegacy.lookup("\xE4\xB8\x80\xE4\xB8\x8B\xE5\x84\xBF");
+        EXPECT_TRUE(erhua.found);
+        EXPECT_EQ(erhua.phonetic, std::string("y\xC4\xAB xi\xC3\xA0r"));
+        EXPECT_TRUE(!erhua.senses.empty() && erhua.senses[0].zh.find("[y\xC4\xAB xi\xC3\xA0]") != std::string::npos);
+        DictEntry unk = dmLegacy.lookup("\xE3\x80\x85");
+        EXPECT_TRUE(unk.found && unk.phonetic.empty());
+
+        // Higher-priority dict lacks phonetic -> borrows from second dict
+        std::vector<HdictRawEntry> noPhEntries = {
+            { "resilient", "resilient", "", "", "", "direncli", "" }
+        };
+        EXPECT_TRUE(writeHdictFile(noPhonDict, "Custom-NoPhon", std::move(noPhEntries), err));
+        DictManager dmMulti;
+        dmMulti.loadFromPaths({ wideToUtf8(noPhonDict), wideToUtf8(ecHdict) });
+        DictEntry borrowed = dmMulti.lookup("resilient");
+        EXPECT_TRUE(borrowed.found);
+        EXPECT_EQ(borrowed.source, std::string("Custom-NoPhon"));
+        EXPECT_TRUE(!borrowed.phonetic.empty());
+    }
+    DeleteFileW(legacyCeHdict.c_str());
+    DeleteFileW(noPhonDict.c_str());
+
+    // Comprehensive Pinyin tone-mark conversion & multilingual phonetic display tests
+    {
+        EXPECT_EQ(convertNumberedPinyinToToneMarks("shen2 jing1 wang3 luo4", true), std::string("sh\xC3\xA9n j\xC4\xABng w\xC7\x8Eng lu\xC3\xB2"));
+        EXPECT_EQ(convertNumberedPinyinToToneMarks("Zhong1 guo2", true), std::string("Zh\xC5\x8Dng gu\xC3\xB3"));
+        EXPECT_EQ(convertNumberedPinyinToToneMarks("Ai4 yin1 si1 tan3", true), std::string("\xC3\x80i y\xC4\xABn s\xC4\xAB t\xC7\x8En"));
+        EXPECT_EQ(convertNumberedPinyinToToneMarks("nu:3", true), std::string("n\xC7\x9A"));
+        EXPECT_EQ(convertNumberedPinyinToToneMarks("lu:4", true), std::string("l\xC7\x9C"));
+        EXPECT_EQ(convertNumberedPinyinToToneMarks("lu:e4", true), std::string("l\xC3\xBC\xC3\xA8"));
+        EXPECT_EQ(convertNumberedPinyinToToneMarks("lv3", true), std::string("l\xC7\x9A"));
+        EXPECT_EQ(convertNumberedPinyinToToneMarks("xue2 jue2 yue4", true), std::string("xu\xC3\xA9 ju\xC3\xA9 yu\xC3\xA8"));
+        EXPECT_EQ(convertNumberedPinyinToToneMarks("liu2 shui3 dou1 qiong2", true), std::string("li\xC3\xBA shu\xC7\x90 d\xC5\x8Du qi\xC3\xB3ng"));
+        EXPECT_EQ(convertNumberedPinyinToToneMarks("yi1 xia4 r5", true), std::string("y\xC4\xAB xi\xC3\xA0r"));
+        EXPECT_EQ(convertNumberedPinyinToToneMarks("ba3 ba5", true), std::string("b\xC7\x8E ba"));
+        EXPECT_EQ(convertNumberedPinyinToToneMarks("C pan2", true), std::string("C p\xC3\xA1n"));
+        EXPECT_EQ(convertNumberedPinyinToToneMarks("yi1 bu4 zuo4 , er4 bu4 xiu1", true),
+                  std::string("y\xC4\xAB b\xC3\xB9 zu\xC3\xB2, \xC3\xA8r b\xC3\xB9 xi\xC5\xAB"));
+        EXPECT_EQ(convertNumberedPinyinToToneMarks("zhong1guo2", true), std::string("zh\xC5\x8Dnggu\xC3\xB3"));
+        EXPECT_EQ(convertNumberedPinyinToToneMarks("Xi1'an1", true), std::string("X\xC4\xAB'\xC4\x81n"));
+        EXPECT_EQ(convertNumberedPinyinToToneMarks("m2 n3 ng2 hm5", true), std::string("\xE1\xB8\xBF \xC5\x88 \xC5\x84g hm"));
+        EXPECT_EQ(convertNumberedPinyinToToneMarks("xx5 xx5", true), std::string(""));
+
+        // Non-Pinyin safety
+        EXPECT_EQ(convertNumberedPinyinToToneMarks("CO2", false), std::string("CO2"));
+        EXPECT_EQ(convertNumberedPinyinToToneMarks("H2O", false), std::string("H2O"));
+        EXPECT_EQ(convertNumberedPinyinToToneMarks("MP3", false), std::string("MP3"));
+        EXPECT_EQ(convertNumberedPinyinToToneMarks("B12", false), std::string("B12"));
+        EXPECT_EQ(convertNumberedPinyinToToneMarks("iGluSnFR3", false), std::string("iGluSnFR3"));
+        EXPECT_EQ(convertInlineBracketedPinyin("[\xE8\xAE\xA1] CL:\xE8\xB6\x9F[tang4],\xE6\xAC\xA1[ci4]"),
+                  std::string("[\xE8\xAE\xA1] CL:\xE8\xB6\x9F[t\xC3\xA0ng],\xE6\xAC\xA1[c\xC3\xAC]"));
+
+        // Stub detection & display formatting across languages
+        EXPECT_TRUE(isMissingOrStubPhonetic("", "coactive"));
+        EXPECT_TRUE(isMissingOrStubPhonetic("-tiv", "coactive"));
+        EXPECT_TRUE(!isMissingOrStubPhonetic("\xC9\x99""bl", "-able"));
+        EXPECT_TRUE(isMissingOrStubPhonetic("xx5", "\xE3\x80\x85"));
+        EXPECT_TRUE(isMissingOrStubPhonetic("N/A", "foo"));
+
+        // Pinyin renders bare with tone marks (NO IPA slashes!)
+        EXPECT_EQ(formatPhoneticForDisplay("\xE7\xA5\x9E\xE7\xBB\x8F\xE7\xBD\x91\xE7\xBB\x9C", "shen2 jing1 wang3 luo4"),
+                  std::string("sh\xC3\xA9n j\xC4\xABng w\xC7\x8Eng lu\xC3\xB2"));
+        EXPECT_EQ(formatPhoneticForDisplay("\xE7\xA5\x9E\xE7\xBB\x8F", "/sh\xC3\xA9n j\xC4\xABng/"),
+                  std::string("sh\xC3\xA9n j\xC4\xABng"));
+        EXPECT_EQ(formatPhoneticForDisplay("\xE5\x90\x97", "ma5"), std::string("ma"));
+
+        // English & other languages render in single IPA slashes (normalizing ECDICT quirks)
+        EXPECT_EQ(formatPhoneticForDisplay("ephemeral", "i'fem\xD3\x99r\xD3\x99l"),
+                  std::string("/i\xCB\x88""fem\xC9\x99r\xC9\x99l/"));
+        EXPECT_EQ(formatPhoneticForDisplay("ubiquitous", "/ju:'bikwit\xC9\x99s/"),
+                  std::string("/ju\xCB\x90\xCB\x88""bikwit\xC9\x99s/"));
+        EXPECT_EQ(formatPhoneticForDisplay("algoritmalar\xC4\xB1", "al\xC9\xA1o\xC9\xBEitma\xCB\x88la\xC9\xBE\xC9\xAF"),
+                  std::string("/al\xC9\xA1o\xC9\xBEitma\xCB\x88la\xC9\xBE\xC9\xAF/"));
+
+        // Japanese Kana+IPA & bare Kana do NOT get double-wrapped in slashes
+        EXPECT_EQ(formatPhoneticForDisplay("\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E", "\xE3\x81\xAB\xE3\x81\xBB\xE3\x82\x93\xE3\x81\x94 /\xC9\xB2iho\xC5\x8B\xC9\xA1o/"),
+                  std::string("\xE3\x81\xAB\xE3\x81\xBB\xE3\x82\x93\xE3\x81\x94 /\xC9\xB2iho\xC5\x8B\xC9\xA1o/"));
+        EXPECT_EQ(formatPhoneticForDisplay("\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E", "\xE3\x81\xAB\xE3\x81\xBB\xE3\x82\x93\xE3\x81\x94"),
+                  std::string("\xE3\x81\xAB\xE3\x81\xBB\xE3\x82\x93\xE3\x81\x94"));
     }
 
     std::wstring trHdict = tmpDir + L"hoverdict_test_tr.hdict";

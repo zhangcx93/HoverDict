@@ -1,4 +1,5 @@
 #include "dict/hdict_reader.h"
+#include "dict/phonetic_utils.h"
 #include "common/log.h"
 #include "common/utf8.h"
 
@@ -249,7 +250,14 @@ bool HdictReader::lookupExact(const std::string& lowerKey, DictEntry& outEntry) 
     outEntry = DictEntry{};
     outEntry.found = true;
     outEntry.headword = headword.empty() ? lowerKey : headword;
-    outEntry.phonetic = std::move(phonetic);
+    const bool isCedict = (dictName_ == "CC-CEDICT");
+    if (isCedict) {
+        outEntry.phonetic = convertNumberedPinyinToToneMarks(phonetic, true);
+        if (zh.find('[') != std::string::npos) zh = convertInlineBracketedPinyin(zh);
+        if (en.find('[') != std::string::npos) en = convertInlineBracketedPinyin(en);
+    } else {
+        outEntry.phonetic = normalizePhoneticForWord(outEntry.headword, phonetic);
+    }
     outEntry.tags = std::move(tags);
     outEntry.lemma = std::move(lemma);
     outEntry.source = dictName_;

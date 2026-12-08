@@ -119,8 +119,19 @@ void runMultilingualChecks(QaAppContext& ctx, Reporter& rep, const std::wstring&
                   "ocr='" + hit.word + "' aiWord='" + ai.word + "' tr='" + ai.translation.text + "'");
         if (healthy && ai.ok) {
             AppConfig c = ctx.cfg; c.uiLanguage = "en"; c.targetLanguage = "English"; c.theme = "dark";
-            DictEntry de; de.headword = de.queriedWord = ai.word.empty() ? hit.word : ai.word;
-            snapshotPopup(ctx, 31, de, hit, img, ai, c, outDir + L"\\qa_23_ml_zh_to_en.png", 0x181C26, &de);
+            DictEntry de = ctx.dictMgr.lookup(ai.word.empty() ? hit.word : ai.word);
+            if (!de.found) de.headword = de.queriedWord = ai.word.empty() ? hit.word : ai.word;
+            ctx.popup.showOffline(31, de, hit, img, c, true);
+            ctx.popup.applyAiResult(31, ai, &de);
+            ctx.popup.finishAnimationsNow();
+            std::string dispPh = ctx.popup.displayedPhonetic();
+            bool hasNoToneDigits = dispPh.find_first_of("12345") == std::string::npos;
+            bool hasNoSlashes = dispPh.find('/') == std::string::npos;
+            ctx.popup.saveCardSnapshotPng(outDir + L"\\qa_23_ml_zh_to_en.png", 0x181C26);
+            ctx.popup.hide();
+            rep.check("Chinese Pinyin gap-fill & proper tone-mark notation (no digits/slashes)",
+                      !dispPh.empty() && hasNoToneDigits && hasNoSlashes,
+                      "word='" + (ai.word.empty() ? hit.word : ai.word) + "' pinyin='" + dispPh + "'");
         }
     }
     // (b) English -> Turkish
@@ -147,7 +158,15 @@ void runMultilingualChecks(QaAppContext& ctx, Reporter& rep, const std::wstring&
         if (healthy && ai.ok) {
             AppConfig c = ctx.cfg; c.uiLanguage = "tr"; c.targetLanguage = "English"; c.theme = "light";
             DictEntry de; de.headword = de.queriedWord = ai.word;
-            snapshotPopup(ctx, 33, de, hit, img, ai, c, outDir + L"\\qa_25_ml_tr_to_en.png", 0xF1F3F7, &de);
+            ctx.popup.showOffline(33, de, hit, img, c, true);
+            ctx.popup.applyAiResult(33, ai, &de);
+            ctx.popup.finishAnimationsNow();
+            std::string trPh = ctx.popup.displayedPhonetic();
+            ctx.popup.saveCardSnapshotPng(outDir + L"\\qa_25_ml_tr_to_en.png", 0xF1F3F7);
+            ctx.popup.hide();
+            rep.check("Non-English (Turkish) LLM phonetic IPA gap-fill",
+                      !trPh.empty() && trPh.front() == '/' && trPh.back() == '/',
+                      "word='" + ai.word + "' phonetic='" + trPh + "' lemma='" + ai.lemma + "'");
         }
     }
     // (d) Math & Code
@@ -191,6 +210,43 @@ void runMultilingualChecks(QaAppContext& ctx, Reporter& rep, const std::wstring&
         rep.check("Unselected Arabic Vision Fallback + Loading Popup UX", !hit.found && loadingShown && resolvedOk,
                   "ocrDeferred=" + std::to_string(!hit.found) + " ocrWord='" + hit.word + "'" +
                   " loadingShown=" + std::to_string(loadingShown) + " aiWord='" + ai.word + "' tr='" + ai.translation.text + "'");
+    }
+    // (f) Offline dict missing-phonetic gap-fill ('neuroplasticity' in ECDICT has no phonetic -> LLM fills IPA)
+    //     + Chinese term missing from CC-CEDICT ('大模型' -> LLM fills tone-marked Pinyin & definition)
+    if (healthy) {
+        CapturedImage img; OcrHit hit; AiExplainResult ai;
+        runLine(L"Adult brains retain remarkable neuroplasticity throughout life.",
+                L"Adult brains retain remarkable ", L"neuroplasticity", { "en" }, "Simplified Chinese", img, hit, ai);
+        DictEntry npDict = ctx.dictMgr.lookup("neuroplasticity");
+        bool offlineMissingPh = npDict.found && npDict.phonetic.empty();
+        AppConfig c = ctx.cfg; c.uiLanguage = "zh-Hans"; c.targetLanguage = "Simplified Chinese"; c.theme = "dark";
+        ctx.popup.showOffline(35, npDict, hit, img, c, true);
+        std::string beforePh = ctx.popup.displayedPhonetic();
+        ctx.popup.applyAiResult(35, ai);
+        ctx.popup.finishAnimationsNow();
+        std::string afterPh = ctx.popup.displayedPhonetic();
+        ctx.popup.saveCardSnapshotPng(outDir + L"\\qa_45_gapfill_phonetic_dark.png", 0x181C26);
+        ctx.popup.hide();
+        rep.check("Offline ECDICT missing-phonetic gap-fill ('neuroplasticity')",
+                  ai.ok && (!offlineMissingPh || (beforePh.empty() && !afterPh.empty() && afterPh.front() == '/')),
+                  "before='" + beforePh + "' after='" + afterPh + "'");
+
+        CapturedImage zhImg; OcrHit zhHit; AiExplainResult zhAi;
+        runLine(L"\x8FD9\x4E2A\x5927\x6A21\x578B\x5728\x591A\x8BED\x8A00\x7406\x89E3\x4E0A\x8868\x73B0\x51FA\x8272\x3002",
+                L"\x8FD9\x4E2A", L"\x5927\x6A21\x578B", { "zh", "en" }, "English", zhImg, zhHit, zhAi);
+        DictEntry llmDict = ctx.dictMgr.lookup("\xE5\xA4\xA7\xE6\xA8\xA1\xE5\x9E\x8B");
+        if (!llmDict.found) llmDict.headword = llmDict.queriedWord = zhAi.word.empty() ? "\xE5\xA4\xA7\xE6\xA8\xA1\xE5\x9E\x8B" : zhAi.word;
+        AppConfig cZh = ctx.cfg; cZh.uiLanguage = "en"; cZh.targetLanguage = "English"; cZh.theme = "light";
+        ctx.popup.showOffline(36, llmDict, zhHit, zhImg, cZh, true);
+        ctx.popup.applyAiResult(36, zhAi, &llmDict);
+        ctx.popup.finishAnimationsNow();
+        std::string zhFillPh = ctx.popup.displayedPhonetic();
+        ctx.popup.saveCardSnapshotPng(outDir + L"\\qa_46_gapfill_pinyin_light.png", 0xF1F3F7);
+        ctx.popup.hide();
+        rep.check("Missing-from-CEDICT Chinese word LLM Pinyin gap-fill ('\xE5\xA4\xA7\xE6\xA8\xA1\xE5\x9E\x8B')",
+                  zhAi.ok && !zhFillPh.empty() && zhFillPh.find_first_of("12345") == std::string::npos &&
+                  zhFillPh.find('/') == std::string::npos,
+                  "word='" + zhAi.word + "' pinyin='" + zhFillPh + "'");
     }
 }
 

@@ -3,6 +3,7 @@
 #include "ai/ai_client.h"
 #include "common/json_lite.h"
 #include "common/types.h"
+#include "dict/phonetic_utils.h"
 #include "ocr/sentence_extractor.h"
 
 #include <string>
@@ -147,6 +148,99 @@ void testMultilingualAiParsingAndHighlighting() {
         enHit, trRes));
     EXPECT_TRUE(trRes.ok);
     EXPECT_EQ(extractFirstHl(trRes.translation), std::string("diren\xC3\xA7li"));
+
+    // LLM dictionary gap-filling: parsing phonetic/lemma/dict_def + merging without overwriting offline data
+    {
+        // 1) Chinese numbered pinyin slipped from LLM is auto-converted to proper tone marks
+        OcrHit zhHit; zhHit.found = true; zhHit.word = "\xE5\xA4\xA7\xE6\xA8\xA1\xE5\x9E\x8B";
+        AiExplainResult zhAi;
+        EXPECT_TRUE(parseAiExplainJson(
+            R"({"word":"大模型","phonetic":"da4 mo2 xing2","lemma":"","dict_def":"n. large model; large language model","context_meaning":"large language model","in_sentence":false,"sentence":"","translation":"","highlight_in_translation":""})",
+            zhHit, zhAi));
+        EXPECT_EQ(zhAi.phonetic, std::string("d\xC3\xA0 m\xC3\xB3 x\xC3\xADng"));
+        EXPECT_EQ(formatPhoneticForDisplay(zhAi.word, zhAi.phonetic), std::string("d\xC3\xA0 m\xC3\xB3 x\xC3\xADng"));
+
+        DictEntry missingZh;
+        missingZh.headword = missingZh.queriedWord = zhAi.word;
+        EXPECT_TRUE(applyAiDictionaryGaps(missingZh, zhAi, "English"));
+        EXPECT_TRUE(!missingZh.found && missingZh.aiFilledPhonetic && missingZh.aiFilledSenses);
+        EXPECT_EQ(missingZh.phonetic, std::string("d\xC3\xA0 m\xC3\xB3 x\xC3\xADng"));
+        EXPECT_TRUE(!missingZh.senses.empty() && missingZh.senses[0].pos == "n.");
+
+        // 2) Existing offline dict entry missing phonetic (e.g. ECDICT neuroplasticity or FreeDict)
+        DictEntry noPhDict;
+        noPhDict.found = true;
+        noPhDict.headword = "neuroplasticity";
+        noPhDict.source = "ECDICT";
+        noPhDict.senses.push_back({ "n.", "\xE7\xA5\x9E\xE7\xBB\x8F\xE5\x8F\xAF\xE5\xA1\x91\xE6\x80\xA7", "" });
+
+        AiExplainResult npAi;
+        npAi.ok = true;
+        npAi.word = "neuroplasticity";
+        npAi.phonetic = "/\xCB\x8Cnj\xCA\x8A\xC9\x99r\xC9\x99\xCA\x8Apl\xC3\xA6\xCB\x88st\xC9\xAAs\xC9\x99ti/";
+        npAi.dictDef = "n. should not overwrite offline senses";
+        EXPECT_TRUE(applyAiDictionaryGaps(noPhDict, npAi, "Simplified Chinese"));
+        EXPECT_TRUE(noPhDict.found && noPhDict.aiFilledPhonetic && !noPhDict.aiFilledSenses);
+        EXPECT_EQ(formatPhoneticForDisplay(noPhDict.headword, noPhDict.phonetic),
+                  std::string("/\xCB\x8Cnj\xCA\x8A\xC9\x99r\xC9\x99\xCA\x8Apl\xC3\xA6\xCB\x88st\xC9\xAAs\xC9\x99ti/"));
+        EXPECT_EQ(noPhDict.senses.size(), static_cast<size_t>(1));
+        EXPECT_EQ(noPhDict.senses[0].zh, std::string("\xE7\xA5\x9E\xE7\xBB\x8F\xE5\x8F\xAF\xE5\xA1\x91\xE6\x80\xA7"));
+
+        // 3) Existing offline dict entry with complete phonetic & senses is NOT overwritten
+        DictEntry completeDict = noPhDict;
+        completeDict.aiFilledPhonetic = false;
+        AiExplainResult otherAi = npAi;
+        otherAi.phonetic = "fake";
+        EXPECT_TRUE(!applyAiDictionaryGaps(completeDict, otherAi, "Simplified Chinese"));
+        EXPECT_TRUE(!completeDict.aiFilledPhonetic);
+
+        // 4) Inflected foreign word (Turkish) missing offline -> LLM lemma resolves base in local dict + keeps surface IPA
+        DictEntry trMissing;
+        trMissing.headword = trMissing.queriedWord = "algoritmalar\xC4\xB1";
+        AiExplainResult trAi;
+        trAi.ok = true;
+        trAi.word = "algoritmalar\xC4\xB1";
+        trAi.phonetic = "al\xC9\xA1o\xC9\xBEitma\xCB\x88la\xC9\xBE\xC9\xAF";
+        trAi.lemma = "algoritma";
+        trAi.dictDef = "n. algorithms";
+        auto mockLookup = [](const std::string& w) -> DictEntry {
+            DictEntry d;
+            if (w == "algoritma") {
+                d.found = true;
+                d.headword = "algoritma";
+                d.source = "FreeDict TR-EN";
+                d.senses.push_back({ "n.", "algorithm", "" });
+            }
+            return d;
+        };
+        EXPECT_TRUE(applyAiDictionaryGaps(trMissing, trAi, "English", mockLookup));
+        EXPECT_TRUE(trMissing.found && !trMissing.aiFilledSenses && trMissing.aiFilledPhonetic);
+        EXPECT_EQ(trMissing.lemma, std::string("algoritma"));
+        EXPECT_EQ(trMissing.senses[0].zh, std::string("algorithm"));
+        EXPECT_EQ(formatPhoneticForDisplay(trMissing.headword, trMissing.phonetic),
+                  std::string("/al\xC9\xA1o\xC9\xBEitma\xCB\x88la\xC9\xBE\xC9\xAF/"));
+
+        // 5) Deduplicate redundant POS-less dict_def identical to context_meaning
+        DictEntry dedupEntry;
+        dedupEntry.headword = "Protenix";
+        AiExplainResult dedupAi;
+        dedupAi.ok = true;
+        dedupAi.word = "Protenix";
+        dedupAi.dictDef = "protein structure prediction model";
+        dedupAi.contextMeaning = "protein structure prediction model (open-source framework)";
+        EXPECT_TRUE(!applyAiDictionaryGaps(dedupEntry, dedupAi, "English"));
+        EXPECT_TRUE(dedupEntry.senses.empty());
+
+        // 6) Alphanumeric scientific identifiers (e.g. iGluSnFR3) ignore spurious spelled-out phonetic
+        DictEntry codeEntry;
+        codeEntry.headword = "iGluSnFR3";
+        AiExplainResult codeAi;
+        codeAi.ok = true;
+        codeAi.word = "iGluSnFR3";
+        codeAi.phonetic = "a\xC9\xAA glu\xCB\x90 \xC9\x9Bs \xC9\x9Bn \xC9\x9B""f \xCB\x88ri\xCB\x90";
+        EXPECT_TRUE(!applyAiDictionaryGaps(codeEntry, codeAi, "Simplified Chinese"));
+        EXPECT_TRUE(codeEntry.phonetic.empty());
+    }
 }
 
 void testContextualUiAndNonSentenceHandling() {

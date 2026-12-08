@@ -1,6 +1,7 @@
 #include "ui/popup_window.h"
 #include "common/log.h"
 #include "common/utf8.h"
+#include "dict/phonetic_utils.h"
 
 #include <algorithm>
 #include <cmath>
@@ -89,11 +90,13 @@ void PopupWindow::buildOfflineLayouts() {
     float lemmaPillW = 0.0f;
     bool lemmaPlacedInline = false;
     lemmaChipWord_.clear();
+    lemmaChipClickable_ = false;
     std::string chipWord = viewingLemma_
         ? (preLemmaDict_.headword.empty() ? preLemmaDict_.queriedWord : preLemmaDict_.headword)
         : ((!dict_.lemma.empty() && toLowerUtf8(dict_.lemma) != toLowerUtf8(dict_.headword)) ? dict_.lemma : "");
     if (!chipWord.empty()) {
         lemmaChipWord_ = utf8ToWide(chipWord);
+        lemmaChipClickable_ = viewingLemma_ || (onLookup_ != nullptr && onLookup_(chipWord).found);
         dw->CreateTextLayout(lemmaChipWord_.c_str(), static_cast<UINT32>(lemmaChipWord_.size()),
                              dictFmt_.badge.Get(), std::max(120.0f, contentW - 44.0f), 20.0f, &layLemma_);
         if (layLemma_) lemmaPillW = ui::measureLemmaChipWidth(layLemma_.Get());
@@ -119,15 +122,25 @@ void PopupWindow::buildOfflineLayouts() {
         }
     };
 
-    if (!dict_.phonetic.empty()) {
+    std::string dispPh = formatPhoneticForDisplay(displayedHeadword(), dict_.phonetic);
+    if (!dispPh.empty()) {
         y += 3.0f;
         phoneticY_ = y;
-        std::wstring ph = L"/" + utf8ToWide(dict_.phonetic) + L"/";
-        dw->CreateTextLayout(ph.c_str(), static_cast<UINT32>(ph.size()), dictFmt_.phonetic.Get(), contentW - 34.0f, 22.0f, &layPhonetic_);
+        std::wstring ph = utf8ToWide(dispPh);
+        const float maxPhW = std::max(80.0f, contentW - 34.0f);
+        dw->CreateTextLayout(ph.c_str(), static_cast<UINT32>(ph.size()), dictFmt_.phonetic.Get(), maxPhW, 22.0f, &layPhonetic_);
         DWRITE_TEXT_METRICS pm{};
-        if (layPhonetic_) layPhonetic_->GetMetrics(&pm);
+        if (layPhonetic_) {
+            ComPtr<IDWriteInlineObject> ellipsis;
+            if (SUCCEEDED(dw->CreateEllipsisTrimmingSign(dictFmt_.phonetic.Get(), &ellipsis)) && ellipsis) {
+                DWRITE_TRIMMING trim{ DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 };
+                layPhonetic_->SetTrimming(&trim, ellipsis.Get());
+            }
+            layPhonetic_->GetMetrics(&pm);
+        }
         float phMidY = phoneticY_ + ui::getOpticalMidOffset(layPhonetic_.Get(), kFontPhonetic, 0.34f);
-        wordSpeakerBtn_ = { kPadX + pm.width + 7.0f, phMidY - 11.0f, kPadX + pm.width + 29.0f, phMidY + 11.0f };
+        float spkLeft = std::min(kPadX + pm.width + 7.0f, placement_.cardWidthDip - kPadX - 22.0f);
+        wordSpeakerBtn_ = { spkLeft, phMidY - 11.0f, spkLeft + 22.0f, phMidY + 11.0f };
         y += std::max(20.0f, pm.height);
         placeOverflowLemma(wordSpeakerBtn_.right, phMidY);
     } else {

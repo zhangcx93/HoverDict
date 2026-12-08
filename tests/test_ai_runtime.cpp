@@ -455,7 +455,10 @@ void testCloudApiOptimizations() {
         const auto& gc = pText.get("generationConfig");
         EXPECT_EQ(gc.get("responseMimeType").asString(), std::string("application/json"));
         EXPECT_EQ(gc.get("responseSchema").get("type").asString(), std::string("OBJECT"));
-        EXPECT_EQ(gc.get("responseSchema").get("propertyOrdering").asArray().size(), static_cast<size_t>(6));
+        EXPECT_EQ(gc.get("responseSchema").get("propertyOrdering").asArray().size(), static_cast<size_t>(9));
+        EXPECT_TRUE(gc.get("responseSchema").get("properties").has("phonetic") &&
+                    gc.get("responseSchema").get("properties").has("lemma") &&
+                    gc.get("responseSchema").get("properties").has("dict_def"));
         EXPECT_EQ(gc.get("thinkingConfig").get("thinkingLevel").asString(), std::string("MINIMAL"));
         EXPECT_TRUE(!gc.has("mediaResolution"));
 

@@ -2,6 +2,7 @@
 #include "common/config.h"
 #include "common/i18n.h"
 #include "common/utf8.h"
+#include "dict/phonetic_utils.h"
 
 #include <algorithm>
 #include <cmath>
@@ -302,30 +303,32 @@ float MainWindow::drawResultView(ID2D1RenderTarget* rt, const ui::UiPalette& pal
                                  UiLang uiLang, float y, float contentW) {
     IDWriteFactory* dw = surf_.dwrite();
     const bool isSingleWord = (currentQuery_.find(' ') == std::string::npos);
-    const bool wordMissingReplacedByAi = isSingleWord && !dict_.found && hasAi_ && ai_.ok;
+    const bool hasSenses = !senseBlock_.rows.empty();
+    const bool wordMissingReplacedByAi = isSingleWord && !dict_.found && !hasSenses && hasAi_ && ai_.ok;
 
-    // 1) Offline Dictionary Card
+    // 1) Offline Dictionary Card (with LLM gap-filled phonetic / lemma / senses when missing)
     if (isSingleWord) {
         float cardTop = y, innerY = cardTop + 18.0f;
-        std::wstring hw = utf8ToWide(dict_.found && !dict_.headword.empty() ? dict_.headword : currentQuery_);
+        std::string hwUtf8 = !dict_.headword.empty() ? dict_.headword : currentQuery_;
+        std::wstring hw = utf8ToWide(hwUtf8);
         ComPtr<IDWriteTextLayout> hwLay;
         dw->CreateTextLayout(hw.c_str(), static_cast<UINT32>(hw.size()), dictFmt_.headword.Get(), contentW - 160.0f, 44.0f, &hwLay);
         DWRITE_TEXT_METRICS hwm{};
         if (hwLay) hwLay->GetMetrics(&hwm);
         float hwMidY = innerY + ui::getOpticalMidOffset(hwLay.Get(), kFontHeadword, 0.34f);
 
-        bool hasPhonetic = dict_.found && !dict_.phonetic.empty();
+        std::string dispPh = formatPhoneticForDisplay(hwUtf8, dict_.phonetic);
+        bool hasPhonetic = !dispPh.empty();
         float phRowY = innerY + std::max(30.0f, hwm.height) + 4.0f;
         float defStartY = hasPhonetic ? (phRowY + 28.0f) : (innerY + std::max(30.0f, hwm.height) + 12.0f);
-        float defsH = (dict_.found && !senseBlock_.rows.empty()) ? senseBlock_.totalH
-                                                                 : (wordMissingReplacedByAi ? 0.0f : kLineBody);
+        float defsH = hasSenses ? senseBlock_.totalH : (wordMissingReplacedByAi ? 0.0f : kLineBody);
         float cardH = wordMissingReplacedByAi ? (defStartY - cardTop + 4.0f) : ((defStartY - cardTop) + defsH + 18.0f);
 
         drawRoundedBox(rt, { kPadX, cardTop, kPadX + contentW, cardTop + cardH }, ui::kRadiusCard, br.surface.Get(), br.border.Get());
         if (hwLay) rt->DrawTextLayout(D2D1::Point2F(kPadX + 20.0f, innerY), hwLay.Get(), br.primary.Get());
 
         float afterHwX = kPadX + 20.0f + hwm.width + 10.0f;
-        if (dict_.found && !dict_.lemma.empty() && toLowerUtf8(dict_.lemma) != toLowerUtf8(dict_.headword)) {
+        if (!dict_.lemma.empty() && toLowerUtf8(dict_.lemma) != toLowerUtf8(hwUtf8)) {
             std::wstring lw = utf8ToWide(dict_.lemma);
             ComPtr<IDWriteTextLayout> ll;
             dw->CreateTextLayout(lw.c_str(), static_cast<UINT32>(lw.size()), dictFmt_.badge.Get(), 220.0f, 22.0f, &ll);
@@ -337,13 +340,14 @@ float MainWindow::drawResultView(ID2D1RenderTarget* rt, const ui::UiPalette& pal
             }
         }
 
-        if (dict_.found && (!dict_.tags.empty() || !dict_.source.empty())) {
+        const bool showOfflineMeta = dict_.found && (!dict_.tags.empty() || !dict_.source.empty());
+        if (showOfflineMeta) {
             std::wstring tg = utf8ToWide(!dict_.tags.empty() ? dict_.tags : dict_.source);
             ComPtr<IDWriteTextLayout> tl;
             dw->CreateTextLayout(tg.c_str(), static_cast<UINT32>(tg.size()), dictFmt_.badge.Get(), 220.0f, 22.0f, &tl);
             ui::drawRightAlignedPill(rt, tl.Get(), kFontBadge, kPadX + contentW - 20.0f, hwMidY, 20.0f, 7.0f,
                                      pal.tagBg, pal.tagBorder, br.muted.Get());
-        } else if (wordMissingReplacedByAi) {
+        } else if (hasAi_ && ai_.ok) {
             std::wstring tg = trW(uiLang, StrId::MainWordAiBadge);
             ComPtr<IDWriteTextLayout> tl;
             dw->CreateTextLayout(tg.c_str(), static_cast<UINT32>(tg.size()), dictFmt_.badge.Get(), 100.0f, 22.0f, &tl);
@@ -352,16 +356,22 @@ float MainWindow::drawResultView(ID2D1RenderTarget* rt, const ui::UiPalette& pal
         }
 
         if (hasPhonetic) {
-            std::wstring ph = L"/" + utf8ToWide(dict_.phonetic) + L"/";
+            std::wstring ph = utf8ToWide(dispPh);
+            const float maxPhW = std::max(120.0f, contentW - 80.0f);
             ComPtr<IDWriteTextLayout> pl;
-            dw->CreateTextLayout(ph.c_str(), static_cast<UINT32>(ph.size()), dictFmt_.phonetic.Get(), contentW - 80.0f, 24.0f, &pl);
+            dw->CreateTextLayout(ph.c_str(), static_cast<UINT32>(ph.size()), dictFmt_.phonetic.Get(), maxPhW, 24.0f, &pl);
             float spkX = kPadX + 20.0f, phMidY = phRowY + 10.0f;
             if (pl) {
+                ComPtr<IDWriteInlineObject> ellipsis;
+                if (SUCCEEDED(dw->CreateEllipsisTrimmingSign(dictFmt_.phonetic.Get(), &ellipsis)) && ellipsis) {
+                    DWRITE_TRIMMING trim{ DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 };
+                    pl->SetTrimming(&trim, ellipsis.Get());
+                }
                 DWRITE_TEXT_METRICS pm{};
                 pl->GetMetrics(&pm);
                 phMidY = phRowY + ui::getOpticalMidOffset(pl.Get(), kFontPhonetic, 0.34f);
                 rt->DrawTextLayout(D2D1::Point2F(spkX, phRowY), pl.Get(), br.muted.Get());
-                spkX += pm.width + 8.0f;
+                spkX = std::min(spkX + pm.width + 8.0f, kPadX + contentW - 44.0f);
             }
             wordSpeakerRect_ = { spkX, phMidY - 12.0f, spkX + 24.0f, phMidY + 12.0f };
         } else {
@@ -369,7 +379,7 @@ float MainWindow::drawResultView(ID2D1RenderTarget* rt, const ui::UiPalette& pal
         }
         ui::drawSpeakerGlyph(surf_.factory(), rt, wordSpeakerRect_, hoveredCtrl_ == 6, speaker_.isWordPulsing(), 0.0f, pal);
 
-        if (dict_.found && !senseBlock_.rows.empty()) {
+        if (hasSenses) {
             senseBlock_.draw(rt, kPadX + 20.0f, defStartY, 10.0f, kFontBadge, kFontDef, kPosPillH, 26.0f, 12.0f, dark_, br.primary.Get());
         } else if (!wordMissingReplacedByAi) {
             std::wstring hint = trW(uiLang, aiLoading_ ? StrId::MainWordMissingLoading : StrId::MainWordMissingHint);

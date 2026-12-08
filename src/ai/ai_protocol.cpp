@@ -2,6 +2,7 @@
 #include "common/i18n.h"
 #include "common/json_lite.h"
 #include "common/utf8.h"
+#include "dict/phonetic_utils.h"
 #include "ocr/sentence_extractor.h"
 
 namespace hoverdict {
@@ -11,40 +12,45 @@ namespace {
 struct PromptExampleRow {
     const char* orderVerb;
     const char* ex1Word;
+    const char* ex1Phonetic;
+    const char* ex1Lemma;
+    const char* ex1DictDef;
     const char* ex1Meaning;
     const char* ex1Sent;
     const char* ex1Trans;
     const char* ex1Hl;
     const char* ex2Word;
+    const char* ex2Phonetic;
     const char* ex2Meaning;
     const char* ex3Word;
+    const char* ex3Phonetic;
     const char* ex3Meaning;
 };
 
 const PromptExampleRow* matchPromptExampleRow(const std::string& targetLang) {
     static constexpr PromptExampleRow kZhHant{
-        "reverses", "resilient", "有韌性的；堅韌的（此處指面對挫折依然堅強）",
+        "reverses", "resilient", "rɪˈzɪliənt", "", "", "有韌性的；堅韌的（此處指面對挫折依然堅強）",
         "She remained [[resilient]] despite the setback.", "儘管遭遇挫折，她依然保持[[堅韌]]。", "堅韌",
-        "Play", "開始遊戲（遊戲主選單中用於啟動遊戲的按鈕）",
-        "Play", "播放（音樂播放器中的播放控制按鈕）"
+        "Play", "pleɪ", "開始遊戲（遊戲主選單中用於啟動遊戲的按鈕）",
+        "Play", "pleɪ", "播放（音樂播放器中的播放控制按鈕）"
     };
     static constexpr PromptExampleRow kZhHans{
-        "reverses", "resilient", "有韧性的；坚韧的（此处指面对挫折依然坚强）",
+        "reverses", "resilient", "rɪˈzɪliənt", "", "", "有韧性的；坚韧的（此处指面对挫折依然坚强）",
         "She remained [[resilient]] despite the setback.", "尽管遭遇挫折，她依然保持[[坚韧]]。", "坚韧",
-        "Play", "开始游戏（游戏主菜单中用于启动游戏的按钮）",
-        "Play", "播放（音乐播放器中的播放控制按钮）"
+        "Play", "pleɪ", "开始游戏（游戏主菜单中用于启动游戏的按钮）",
+        "Play", "pleɪ", "播放（音乐播放器中的播放控制按钮）"
     };
     static constexpr PromptExampleRow kTr{
-        "changes", "resilient", "dirençli; zorluklara karşı dayanıklı",
+        "changes", "resilient", "rɪˈzɪliənt", "", "", "dirençli; zorluklara karşı dayanıklı",
         "She remained [[resilient]] despite the setback.", "Aksiliğe rağmen [[dirençli]] kaldı.", "dirençli",
-        "Play", "Oyunu Başlat (oyun ana menüsündeki başlatma düğmesi)",
-        "Play", "Oynat (müzik çalardaki oynatma düğmesi)"
+        "Play", "pleɪ", "Oyunu Başlat (oyun ana menüsündeki başlatma düğmesi)",
+        "Play", "pleɪ", "Oynat (müzik çalardaki oynatma düğmesi)"
     };
     static constexpr PromptExampleRow kEn{
-        "changes", "dayanıklı", "resilient; able to withstand or recover quickly from difficulties",
+        "changes", "dayanıklı", "dajanɯkˈɫɯ", "", "adj. durable; resilient; sturdy", "resilient; able to withstand or recover quickly from difficulties",
         "Zorluklara rağmen oldukça [[dayanıklı]] kaldı.", "Despite the difficulties, she remained quite [[resilient]].", "resilient",
-        "Oyna", "Start Game (main menu button to launch the game)",
-        "Oynat", "Play (playback control button in a music/media player)"
+        "Oyna", "ojˈna", "Start Game (main menu button to launch the game)",
+        "Oynat", "ojˈnat", "Play (playback control button in a music/media player)"
     };
 
     std::string low = toLowerAscii(targetLang);
@@ -57,6 +63,9 @@ const PromptExampleRow* matchPromptExampleRow(const std::string& targetLang) {
 
 std::string formatExample1Json(const PromptExampleRow& r, bool withInSentence) {
     return std::string("{\"word\":\"") + r.ex1Word +
+           "\",\"phonetic\":\"" + r.ex1Phonetic +
+           "\",\"lemma\":\"" + r.ex1Lemma +
+           "\",\"dict_def\":\"" + r.ex1DictDef +
            "\",\"context_meaning\":\"" + r.ex1Meaning +
            (withInSentence ? "\",\"in_sentence\":true,\"sentence\":\"" : "\",\"sentence\":\"") +
            r.ex1Sent + "\",\"translation\":\"" + r.ex1Trans +
@@ -92,26 +101,90 @@ std::string buildPromptExamplesForHover(const std::string& targetLang) {
         return std::string("Example 1 (word inside a sentence — note [[...]] highlights ONLY the target word's translation, even when word order ") +
                r->orderVerb + "):\n" + formatExample1Json(*r, true) + "\n"
                "Example 2 (game main menu button — NOT in a sentence):\n"
-               "{\"word\":\"" + r->ex2Word + "\",\"context_meaning\":\"" + r->ex2Meaning +
+               "{\"word\":\"" + r->ex2Word + "\",\"phonetic\":\"" + r->ex2Phonetic +
+               "\",\"lemma\":\"\",\"dict_def\":\"\",\"context_meaning\":\"" + r->ex2Meaning +
                "\",\"in_sentence\":false,\"sentence\":\"\",\"translation\":\"\",\"highlight_in_translation\":\"\"}\n"
                "Example 3 (music/media app button — NOT in a sentence):\n"
-               "{\"word\":\"" + r->ex3Word + "\",\"context_meaning\":\"" + r->ex3Meaning +
+               "{\"word\":\"" + r->ex3Word + "\",\"phonetic\":\"" + r->ex3Phonetic +
+               "\",\"lemma\":\"\",\"dict_def\":\"\",\"context_meaning\":\"" + r->ex3Meaning +
                "\",\"in_sentence\":false,\"sentence\":\"\",\"translation\":\"\",\"highlight_in_translation\":\"\"}";
     }
     return "Example 1 (word inside a sentence):\n"
-           "{\"word\":\"<exact source word>\",\"context_meaning\":\"<concise 1-line contextual meaning in " + targetLang + ">\",\"in_sentence\":true,"
+           "{\"word\":\"<exact source word>\",\"phonetic\":\"<tone-marked Pinyin / Kana+IPA / standard IPA>\",\"lemma\":\"<base form if inflected, else empty>\",\"dict_def\":\"<concise POS+def in " + targetLang + " only if offline dict missing, else empty>\",\"context_meaning\":\"<concise 1-line contextual meaning in " + targetLang + ">\",\"in_sentence\":true,"
            "\"sentence\":\"<complete source sentence with [[exact hovered word]]>\",\"translation\":\"<natural translation in " + targetLang + " with [[translated target phrase ONLY]]>\","
            "\"highlight_in_translation\":\"<verbatim translated target phrase without brackets>\"}\n"
            "Example 2 (standalone UI/game/desktop label — NOT in a sentence):\n"
-           "{\"word\":\"<exact source word>\",\"context_meaning\":\"<domain-specific meaning in " + targetLang + " based on the visual scene and app UI>\",\"in_sentence\":false,"
+           "{\"word\":\"<exact source word>\",\"phonetic\":\"<pronunciation>\",\"lemma\":\"\",\"dict_def\":\"\",\"context_meaning\":\"<domain-specific meaning in " + targetLang + " based on the visual scene and app UI>\",\"in_sentence\":false,"
            "\"sentence\":\"\",\"translation\":\"\",\"highlight_in_translation\":\"\"}";
 }
 
 std::string buildPromptExampleJson(const std::string& targetLang) {
     if (const auto* r = matchPromptExampleRow(targetLang)) return formatExample1Json(*r, false);
-    return "{\"word\":\"<exact source word>\",\"context_meaning\":\"<concise 1-line contextual meaning in " + targetLang + ">\","
+    return "{\"word\":\"<exact source word>\",\"phonetic\":\"<tone-marked Pinyin / Kana+IPA / standard IPA>\",\"lemma\":\"<base form if inflected, else empty>\",\"dict_def\":\"<concise POS+def in " + targetLang + " only if offline dict missing, else empty>\",\"context_meaning\":\"<concise 1-line contextual meaning in " + targetLang + ">\","
            "\"sentence\":\"<complete source sentence with [[exact target word]]>\",\"translation\":\"<natural translation in " + targetLang + " with [[translated target phrase ONLY]]>\","
            "\"highlight_in_translation\":\"<verbatim translated target phrase without brackets>\"}";
+}
+
+std::string buildDictGapPromptRule(const std::string& targetLang) {
+    return "Dictionary gap-fill fields: "
+           "`phonetic`: exact pronunciation of `word` — for Chinese ALWAYS use Hanyu Pinyin with Unicode tone marks (e.g. \"shén jīng wǎng luò\", \"lǚ xíng\", NEVER tone numbers like shen2); "
+           "for Japanese use Hiragana reading + IPA when kanji is present (e.g. \"にほんご /ɲihoŋɡo/\") or IPA for pure kana; "
+           "for English and all other languages (Turkish, French, German, Spanish, Russian, Arabic, Korean, etc.) use standard IPA without outer slashes (e.g. \"rɪˈzɪliənt\", \"alɡoɾitmaˈlaɾɯ\", \"ʁe.zi.ljɑ̃\"); "
+           "set \"\" ONLY for unpronounceable alphanumeric codes/IDs/symbols (e.g. \"iGluSnFR3\", \"pAAV9\", \"0xFF\"). "
+           "`lemma`: base/dictionary form ONLY if `word` is an inflected or conjugated form (e.g. \"algoritmaları\"->\"algoritma\", \"running\"->\"run\", \"食べました\"->\"食べる\"), else \"\". "
+           "`dict_def`: ONLY when the offline dictionary is missing definitions for `word` (or you corrected `word` to a different term), give 1-2 ultra-concise lexical definition lines in " + targetLang +
+           " with standard POS prefix(es) separated by \\n (e.g. \"n. 神经网络；人工神经网络\" or \"adj. durable; resilient\"); otherwise set \"\" (also set \"\" for codes/proper nouns already fully explained by `context_meaning`).";
+}
+
+std::string formatDictGapHintForPrompt(const DictEntry* initialDict, const std::string& word) {
+    if (!initialDict || !initialDict->found || (initialDict->senses.empty() && initialDict->rawFallback.empty())) {
+        return "Offline dictionary status: missing entry — fill phonetic, lemma (if inflected), and concise dict_def.";
+    }
+    const std::string hw = !word.empty() ? word : initialDict->headword;
+    if (isMissingOrStubPhonetic(initialDict->phonetic, hw)) {
+        return "Offline dictionary status: has definitions for \"" + hw +
+               "\" but missing phonetic — fill phonetic (and lemma if inflected; leave dict_def=\"\" unless you correct \"word\" to a different term).";
+    }
+    return "Offline dictionary status: already has definitions & phonetic for \"" + hw +
+           "\" (leave dict_def=\"\" unless you correct \"word\" to a different term).";
+}
+
+std::string sanitizeAiDictDef(const std::string& rawDef) {
+    if (rawDef.empty()) return {};
+    std::string s;
+    s.reserve(rawDef.size());
+    for (size_t i = 0; i < rawDef.size(); ++i) {
+        if (rawDef[i] == '\\' && i + 1 < rawDef.size() && rawDef[i + 1] == 'n') {
+            s.push_back('\n');
+            ++i;
+        } else if (rawDef[i] == '\r') {
+            if (i + 1 < rawDef.size() && rawDef[i + 1] == '\n') ++i;
+            s.push_back('\n');
+        } else {
+            s.push_back(rawDef[i]);
+        }
+    }
+    s = trimAscii(s);
+    std::string low = toLowerAscii(s);
+    if (s.empty() || low == "n/a" || low == "none" || low == "null" || low == "-") return {};
+
+    // Keep at most 3 concise non-empty lines and cap total length to keep card clean
+    std::string out;
+    int lines = 0;
+    size_t start = 0;
+    while (start < s.size() && lines < 3) {
+        size_t nl = s.find('\n', start);
+        if (nl == std::string::npos) nl = s.size();
+        std::string line = trimAscii(s.substr(start, nl - start));
+        start = nl + 1;
+        if (line.empty()) continue;
+        line = convertInlineBracketedPinyin(line);
+        if (line.size() > 140) line = truncateUtf8Bytes(line, 140);
+        if (!out.empty()) out.push_back('\n');
+        out += line;
+        ++lines;
+    }
+    return out;
 }
 
 std::string buildSourceHintLine(const AppConfig& cfg) {
@@ -228,6 +301,9 @@ bool parseAiExplainJson(const std::string& rawLlm,
     bool hasWordField = obj.has("word") && obj.get("word").isString();
     std::string rawWord = hasWordField ? obj.get("word").asString() : ocrHit.word;
     std::string word = sanitizeAiWord(rawWord);
+    std::string rawPhonetic = obj.get("phonetic").isString() ? trimAscii(obj.get("phonetic").asString()) : "";
+    std::string rawLemma = obj.get("lemma").isString() ? trimAscii(obj.get("lemma").asString()) : "";
+    std::string rawDictDef = obj.get("dict_def").isString() ? obj.get("dict_def").asString() : "";
 
     bool hasInSentenceField = obj.has("in_sentence") && obj.get("in_sentence").isBool();
     bool inSentence = hasInSentenceField ? obj.get("in_sentence").asBool(true) : true;
@@ -242,6 +318,8 @@ bool parseAiExplainJson(const std::string& rawLlm,
     else if (hasWordField && trimAscii(rawWord).empty() && ocrHit.word.empty()) out.word.clear();
     else out.word = ocrHit.word;
 
+    std::string cleanDictDef = ai_detail::sanitizeAiDictDef(rawDictDef);
+
     bool suppressSentence = (hasInSentenceField && !inSentence) || sent.empty() ||
         (!out.word.empty() && !textLooksLikeSentenceContext(trimAscii(parseHighlightMarkers(sent).text), out.word, false));
     if (suppressSentence) {
@@ -250,7 +328,7 @@ bool parseAiExplainJson(const std::string& rawLlm,
         trans.clear();
         hlTrans.clear();
     }
-    if (sent.empty() && trans.empty() && ctx.empty()) return false;
+    if (sent.empty() && trans.empty() && ctx.empty() && cleanDictDef.empty() && rawPhonetic.empty()) return false;
 
     out.sentence = HighlightedText{};
     out.translation = HighlightedText{};
@@ -318,6 +396,13 @@ bool parseAiExplainJson(const std::string& rawLlm,
         }
         ai_detail::reconcileTranslationHighlight(out.translation, hlTrans, ctx, out.word, srcRelPos);
     }
+    out.phonetic = normalizePhoneticForWord(out.word, rawPhonetic);
+    out.lemma = sanitizeAiWord(rawLemma);
+    if (!out.lemma.empty() && !out.word.empty()) {
+        const bool trMode = hasTurkishSpecificChars(out.word) || hasTurkishSpecificChars(out.lemma);
+        if (toLowerUtf8(out.lemma, trMode) == toLowerUtf8(out.word, trMode)) out.lemma.clear();
+    }
+    out.dictDef = std::move(cleanDictDef);
     out.contextMeaning = ctx;
     out.ok = true;
     return true;

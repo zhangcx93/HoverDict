@@ -1,6 +1,7 @@
 #include "dict/dict_downloader.h"
 #include "dict/dict_codec.h"
 #include "dict/hdict_reader.h"
+#include "dict/phonetic_utils.h"
 #include "common/utf8.h"
 
 #include <windows.h>
@@ -321,7 +322,7 @@ bool buildHdictFromCedictText(const std::string& utf8Text, const std::wstring& o
 
         std::string trad = line.substr(0, sp1);
         std::string simp = line.substr(sp1 + 1, sp2 - sp1 - 1);
-        std::string pinyin = trimAscii(line.substr(lb + 1, rb - lb - 1));
+        std::string pinyin = convertNumberedPinyinToToneMarks(trimAscii(line.substr(lb + 1, rb - lb - 1)), true);
 
         std::string defs;
         size_t dpos = sl + 1;
@@ -331,6 +332,7 @@ bool buildHdictFromCedictText(const std::string& utf8Text, const std::wstring& o
             std::string seg = trimAscii(line.substr(dpos, nextSl - dpos));
             dpos = nextSl + 1;
             if (seg.empty()) continue;
+            seg = convertInlineBracketedPinyin(seg);
             if (!defs.empty()) defs += "\n";
             defs += seg;
             ++defCount;

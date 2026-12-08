@@ -125,6 +125,9 @@ bool callChatCompletion(const std::string& endpoint,
                         std::string* outUsageSummary = nullptr);
 std::string buildPromptExamplesForHover(const std::string& targetLang);
 std::string buildPromptExampleJson(const std::string& targetLang);
+std::string buildDictGapPromptRule(const std::string& targetLang);
+std::string formatDictGapHintForPrompt(const DictEntry* initialDict, const std::string& word);
+std::string sanitizeAiDictDef(const std::string& rawDef);
 std::string buildSourceHintLine(const AppConfig& cfg);
 bool inputLooksLikeSentence(const std::string& trimmed);
 std::string pickAlternateTargetForSameLangInput(const AppConfig& cfg, const std::string& targetLang);

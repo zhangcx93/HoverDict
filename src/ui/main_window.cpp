@@ -2,6 +2,7 @@
 #include "common/config.h"
 #include "common/i18n.h"
 #include "common/utf8.h"
+#include "dict/phonetic_utils.h"
 
 #include <commctrl.h>
 #include <uxtheme.h>
@@ -269,6 +270,10 @@ void MainWindow::applyAiResult(uint64_t reqId, const AiExplainResult& ai) {
     aiLoading_ = false;
     ai_ = ai;
     hasAi_ = true;
+    if (ai_.ok && !currentQuery_.empty() && currentQuery_.find(' ') == std::string::npos) {
+        if (dict_.headword.empty()) dict_.headword = dict_.queriedWord = currentQuery_;
+        applyAiDictionaryGaps(dict_, ai_, cfg_.targetLanguage, cbs_.onOfflineLookup);
+    }
     rebuildContentLayouts();
     if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
 }
@@ -339,7 +344,8 @@ void MainWindow::onSubmitQuery() {
 
 void MainWindow::rebuildContentLayouts() {
     senseBlock_.clear();
-    if (!surf_.dwrite() || !dict_.found) return;
+    if (!surf_.dwrite()) return;
+    if (!dict_.found && dict_.senses.empty() && dict_.enSenses.empty() && dict_.rawFallback.empty()) return;
     const float contentW = std::max(260.0f, clientW_ - kPadX * 2.0f);
     senseBlock_.build(surf_.dwrite(), dict_, cfg_.targetLanguage,
                       dictFmt_.badge.Get(), dictFmt_.def.Get(),
@@ -520,7 +526,8 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 copiedToastEndTick_ = GetTickCount64() + 1000ULL;
                 InvalidateRect(hwnd_, nullptr, FALSE);
             } else if (ctrl == 9 && !dict_.lemma.empty()) {
-                setQueryAndTrigger(dict_.lemma, false);
+                bool runAi = !cbs_.onOfflineLookup || !cbs_.onOfflineLookup(dict_.lemma).found;
+                setQueryAndTrigger(dict_.lemma, runAi);
             } else if (chip >= 0) {
                 const auto& vec = isHist ? historyChips_ : sampleChips_;
                 if (chip < static_cast<int>(vec.size())) setQueryAndTrigger(vec[chip].label, true);

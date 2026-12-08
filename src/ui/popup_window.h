@@ -64,6 +64,7 @@ public:
     float offlineHeightDip() const { return offlineContentH_; }
     float totalHeightDip() const { return totalContentH_; }
     std::string displayedHeadword() const { return dict_.headword.empty() ? dict_.queriedWord : dict_.headword; }
+    std::string displayedPhonetic() const;
     std::string displayedLemma() const { return dict_.lemma; }
     bool hasVisibleLemmaChip() const { return layLemma_ != nullptr && !lemmaChipRect_.empty(); }
     RectF sentenceSpeakerRectDip() const { return sentenceSpeakerBtn_; }
@@ -147,6 +148,7 @@ private:
 
     RectF headwordRect_{}, lemmaChipRect_{}, wordSpeakerBtn_{}, sentenceSpeakerBtn_{};
     std::wstring lemmaChipWord_;
+    bool lemmaChipClickable_ = false;
     bool hoverWordSpeaker_ = false, hoverSentenceSpeaker_ = false;
     bool hoverHeadword_ = false, hoverLemma_ = false;
 
