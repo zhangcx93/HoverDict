@@ -5,6 +5,9 @@
 #include <windows.h>
 #include <winhttp.h>
 #include <algorithm>
+#include <memory>
+#include <mutex>
+#include <string>
 #include <vector>
 
 namespace hoverdict {
@@ -40,6 +43,214 @@ ParsedUrl crackUrl(const std::string& urlUtf8) {
     return p;
 }
 
+bool isLoopbackHost(const std::wstring& host) {
+    return host == L"127.0.0.1" || host == L"localhost" || host == L"::1";
+}
+
+struct ProxySpec {
+    DWORD accessType = WINHTTP_ACCESS_TYPE_NO_PROXY;
+    std::wstring proxy;
+    std::wstring bypass;
+    std::wstring signature;
+};
+
+ProxySpec resolveRemoteProxySpec() {
+    ProxySpec spec;
+    WINHTTP_CURRENT_USER_IE_PROXY_CONFIG ie{};
+    if (WinHttpGetIEProxyConfigForCurrentUser(&ie)) {
+        std::wstring proxy = ie.lpszProxy ? ie.lpszProxy : L"";
+        std::wstring bypass = ie.lpszProxyBypass ? ie.lpszProxyBypass : L"";
+        std::wstring pac = ie.lpszAutoConfigUrl ? ie.lpszAutoConfigUrl : L"";
+        if (ie.lpszProxy) GlobalFree(ie.lpszProxy);
+        if (ie.lpszProxyBypass) GlobalFree(ie.lpszProxyBypass);
+        if (ie.lpszAutoConfigUrl) GlobalFree(ie.lpszAutoConfigUrl);
+
+        if (!proxy.empty()) {
+            spec.accessType = WINHTTP_ACCESS_TYPE_NAMED_PROXY;
+            spec.proxy = std::move(proxy);
+            spec.bypass = std::move(bypass);
+            spec.signature = L"NAMED|" + spec.proxy + L"|" + spec.bypass;
+            return spec;
+        }
+        if (!pac.empty()) {
+            spec.accessType = WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY;
+            spec.signature = L"PAC|" + pac;
+            return spec;
+        }
+    }
+
+    // Fall back to machine-level WinHTTP static proxy if configured (never triggers WPAD stalls).
+    WINHTTP_PROXY_INFO defInfo{};
+    if (WinHttpGetDefaultProxyConfiguration(&defInfo)) {
+        std::wstring proxy = defInfo.lpszProxy ? defInfo.lpszProxy : L"";
+        std::wstring bypass = defInfo.lpszProxyBypass ? defInfo.lpszProxyBypass : L"";
+        if (defInfo.lpszProxy) GlobalFree(defInfo.lpszProxy);
+        if (defInfo.lpszProxyBypass) GlobalFree(defInfo.lpszProxyBypass);
+        if (defInfo.dwAccessType == WINHTTP_ACCESS_TYPE_NAMED_PROXY && !proxy.empty()) {
+            spec.accessType = WINHTTP_ACCESS_TYPE_NAMED_PROXY;
+            spec.proxy = std::move(proxy);
+            spec.bypass = std::move(bypass);
+            spec.signature = L"DEF|" + spec.proxy + L"|" + spec.bypass;
+            return spec;
+        }
+    }
+
+    spec.accessType = WINHTTP_ACCESS_TYPE_NO_PROXY;
+    spec.signature = L"DIRECT";
+    return spec;
+}
+
+HINTERNET openWinHttpSession(bool isLocal, const ProxySpec& remoteProxy,
+                             bool enableHttp2, bool enableDecomp) {
+    DWORD accessType = isLocal ? WINHTTP_ACCESS_TYPE_NO_PROXY : remoteProxy.accessType;
+    LPCWSTR proxyName = (!isLocal && accessType == WINHTTP_ACCESS_TYPE_NAMED_PROXY && !remoteProxy.proxy.empty())
+        ? remoteProxy.proxy.c_str() : WINHTTP_NO_PROXY_NAME;
+    LPCWSTR proxyBypass = (!isLocal && accessType == WINHTTP_ACCESS_TYPE_NAMED_PROXY && !remoteProxy.bypass.empty())
+        ? remoteProxy.bypass.c_str() : WINHTTP_NO_PROXY_BYPASS;
+
+    HINTERNET hSession = WinHttpOpen(L"HoverDict/1.0", accessType, proxyName, proxyBypass, WINHTTP_FLAG_ASYNC);
+    if (!hSession) return nullptr;
+
+#ifdef WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL
+    if (enableHttp2) {
+        DWORD proto = WINHTTP_PROTOCOL_FLAG_HTTP2;
+        WinHttpSetOption(hSession, WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, &proto, sizeof(proto));
+    }
+#else
+    (void)enableHttp2;
+#endif
+#ifdef WINHTTP_OPTION_DECOMPRESSION
+    if (enableDecomp) {
+        DWORD decomp = WINHTTP_DECOMPRESSION_FLAG_ALL;
+        WinHttpSetOption(hSession, WINHTTP_OPTION_DECOMPRESSION, &decomp, sizeof(decomp));
+    }
+#else
+    (void)enableDecomp;
+#endif
+    return hSession;
+}
+
+struct PooledSession {
+    HINTERNET hSession = nullptr;
+    explicit PooledSession(HINTERNET h) : hSession(h) {}
+    ~PooledSession() {
+        if (hSession) WinHttpCloseHandle(hSession);
+    }
+};
+
+struct PooledConnect {
+    std::shared_ptr<PooledSession> session;
+    HINTERNET hConnect = nullptr;
+    std::wstring host;
+    INTERNET_PORT port = 0;
+    bool isLocal = false;
+
+    PooledConnect(std::shared_ptr<PooledSession> s, HINTERNET c,
+                  std::wstring h, INTERNET_PORT p, bool loc)
+        : session(std::move(s)), hConnect(c), host(std::move(h)), port(p), isLocal(loc) {}
+    ~PooledConnect() {
+        if (hConnect) {
+            WinHttpCloseHandle(hConnect);
+            hConnect = nullptr;
+        }
+        session.reset();
+    }
+};
+
+class WinHttpPool {
+public:
+    static WinHttpPool& instance() {
+        // Intentionally leaked singleton: avoids calling WinHttpCloseHandle under CRT atexit/loader lock.
+        // Call httpResetConnectionPool() explicitly during orderly app shutdown.
+        static WinHttpPool* s = new WinHttpPool();
+        return *s;
+    }
+
+    std::shared_ptr<PooledConnect> acquire(bool isLocal, const std::wstring& host,
+                                           INTERNET_PORT port, std::string& outErr) {
+        ProxySpec remoteProxy;
+        if (!isLocal) remoteProxy = resolveRemoteProxySpec();
+
+        std::lock_guard<std::mutex> lock(mu_);
+        std::shared_ptr<PooledSession> sess;
+        if (isLocal) {
+            if (!localSession_) {
+                HINTERNET h = openWinHttpSession(true, remoteProxy, false, true);
+                if (!h) { outErr = "WinHttpOpen failed"; return nullptr; }
+                localSession_ = std::make_shared<PooledSession>(h);
+            }
+            sess = localSession_;
+        } else {
+            if (!remoteSession_ || remoteProxySig_ != remoteProxy.signature) {
+                remoteConns_.clear();
+                remoteSession_.reset();
+                HINTERNET h = openWinHttpSession(false, remoteProxy, true, true);
+                if (!h) { outErr = "WinHttpOpen failed"; return nullptr; }
+                remoteSession_ = std::make_shared<PooledSession>(h);
+                remoteProxySig_ = remoteProxy.signature;
+            }
+            sess = remoteSession_;
+        }
+
+        auto& cache = isLocal ? localConns_ : remoteConns_;
+        for (size_t i = 0; i < cache.size(); ++i) {
+            if (cache[i]->port == port && cache[i]->host == host) {
+                auto found = cache[i];
+                if (i + 1 < cache.size()) {
+                    cache.erase(cache.begin() + static_cast<ptrdiff_t>(i));
+                    cache.push_back(found);
+                }
+                return found;
+            }
+        }
+
+        HINTERNET hConn = WinHttpConnect(sess->hSession, host.c_str(), port, 0);
+        if (!hConn) { outErr = "WinHttpConnect failed"; return nullptr; }
+        auto entry = std::make_shared<PooledConnect>(sess, hConn, host, port, isLocal);
+        if (cache.size() >= kMaxCachedConnects) cache.erase(cache.begin());
+        cache.push_back(entry);
+        return entry;
+    }
+
+    void invalidate(bool isLocal, const std::wstring& host, INTERNET_PORT port) {
+        std::lock_guard<std::mutex> lock(mu_);
+        auto& cache = isLocal ? localConns_ : remoteConns_;
+        cache.erase(std::remove_if(cache.begin(), cache.end(), [&](const std::shared_ptr<PooledConnect>& c) {
+            return c->port == port && c->host == host;
+        }), cache.end());
+    }
+
+    void reset() {
+        std::lock_guard<std::mutex> lock(mu_);
+        localConns_.clear();
+        remoteConns_.clear();
+        localSession_.reset();
+        remoteSession_.reset();
+        remoteProxySig_.clear();
+    }
+
+private:
+    static constexpr size_t kMaxCachedConnects = 8;
+    std::mutex mu_;
+    std::shared_ptr<PooledSession> localSession_;
+    std::shared_ptr<PooledSession> remoteSession_;
+    std::wstring remoteProxySig_;
+    std::vector<std::shared_ptr<PooledConnect>> localConns_;
+    std::vector<std::shared_ptr<PooledConnect>> remoteConns_;
+};
+
+std::string describeWinHttpError(DWORD err) {
+    switch (err) {
+        case ERROR_WINHTTP_TIMEOUT:           return "timed out";
+        case ERROR_WINHTTP_NAME_NOT_RESOLVED: return "DNS lookup failed";
+        case ERROR_WINHTTP_CANNOT_CONNECT:    return "cannot connect";
+        case ERROR_WINHTTP_CONNECTION_ERROR:  return "connection reset";
+        case ERROR_WINHTTP_SECURE_FAILURE:    return "TLS/SSL error";
+        case ERROR_WINHTTP_OPERATION_CANCELLED: return "Cancelled";
+        default: return "error " + std::to_string(err);
+    }
+}
+
 struct AsyncHttpState {
     HANDLE stepEvent = nullptr;
     HANDLE closedEvent = nullptr;
@@ -70,9 +281,10 @@ void CALLBACK winHttpStatusCallback(HINTERNET, DWORD_PTR dwContext, DWORD dwStat
             st->lastStatus.store(dwStatus, std::memory_order_release);
             if (st->stepEvent) SetEvent(st->stepEvent);
             break;
-        case WINHTTP_CALLBACK_STATUS_DATA_AVAILABLE: {
-            DWORD avail = (lpvInfo && dwInfoLen >= sizeof(DWORD)) ? *reinterpret_cast<const DWORD*>(lpvInfo) : 0;
-            st->bytesResult.store(avail, std::memory_order_release);
+        case WINHTTP_CALLBACK_STATUS_DATA_AVAILABLE:
+        case WINHTTP_CALLBACK_STATUS_WRITE_COMPLETE: {
+            DWORD val = (lpvInfo && dwInfoLen >= sizeof(DWORD)) ? *reinterpret_cast<const DWORD*>(lpvInfo) : 0;
+            st->bytesResult.store(val, std::memory_order_release);
             st->lastStatus.store(dwStatus, std::memory_order_release);
             if (st->stepEvent) SetEvent(st->stepEvent);
             break;
@@ -100,28 +312,26 @@ class AsyncWinHttpRequest {
 public:
     ~AsyncWinHttpRequest() { close(); }
 
-    bool open(const ParsedUrl& u, const wchar_t* verb, int resolveMs, int connectMs, int sendMs, int recvMs,
-              std::string& outErr) {
+    bool openPooled(const ParsedUrl& u, const wchar_t* verb, int resolveMs, int connectMs,
+                    int sendMs, int recvMs, std::string& outErr) {
         if (!state_.stepEvent || !state_.closedEvent) { outErr = "Event creation failed"; return false; }
-        bool isLocal = (u.host == L"127.0.0.1" || u.host == L"localhost" || u.host == L"::1");
-        DWORD accessType = isLocal ? WINHTTP_ACCESS_TYPE_NO_PROXY : WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY;
-        hSession_ = WinHttpOpen(L"HoverDict/1.0", accessType, WINHTTP_NO_PROXY_NAME,
-                                WINHTTP_NO_PROXY_BYPASS, WINHTTP_FLAG_ASYNC);
-        if (!hSession_) { outErr = "WinHttpOpen failed"; return false; }
-        WinHttpSetTimeouts(hSession_, resolveMs, connectMs, sendMs, recvMs);
-        hConnect_ = WinHttpConnect(hSession_, u.host.c_str(), u.port, 0);
-        if (!hConnect_) { outErr = "WinHttpConnect failed"; close(); return false; }
-        hRequest_ = WinHttpOpenRequest(hConnect_, verb, u.pathAndQuery.c_str(), nullptr,
-                                       WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
-                                       u.https ? WINHTTP_FLAG_SECURE : 0);
-        if (!hRequest_) { outErr = "WinHttpOpenRequest failed"; close(); return false; }
-        DWORD_PTR ctxVal = reinterpret_cast<DWORD_PTR>(&state_);
-        WinHttpSetOption(hRequest_, WINHTTP_OPTION_CONTEXT_VALUE, &ctxVal, sizeof(ctxVal));
-        callbackInstalled_ = (WinHttpSetStatusCallback(
-            hRequest_, winHttpStatusCallback,
-            WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS | WINHTTP_CALLBACK_FLAG_HANDLES, 0) != WINHTTP_INVALID_STATUS_CALLBACK);
-        if (!callbackInstalled_) { outErr = "WinHttpSetStatusCallback failed"; close(); return false; }
-        return true;
+        conn_ = WinHttpPool::instance().acquire(isLoopbackHost(u.host), u.host, u.port, outErr);
+        if (!conn_) return false;
+        return openRequestOnConnect(conn_->hConnect, u, verb, resolveMs, connectMs, sendMs, recvMs, outErr);
+    }
+
+    bool openIsolated(const ParsedUrl& u, const wchar_t* verb, int resolveMs, int connectMs,
+                      int sendMs, int recvMs, std::string& outErr) {
+        if (!state_.stepEvent || !state_.closedEvent) { outErr = "Event creation failed"; return false; }
+        bool isLocal = isLoopbackHost(u.host);
+        ProxySpec remoteProxy = isLocal ? ProxySpec{} : resolveRemoteProxySpec();
+        HINTERNET hSess = openWinHttpSession(isLocal, remoteProxy, true, false);
+        if (!hSess) { outErr = "WinHttpOpen failed"; return false; }
+        auto sess = std::make_shared<PooledSession>(hSess);
+        HINTERNET hConn = WinHttpConnect(hSess, u.host.c_str(), u.port, 0);
+        if (!hConn) { outErr = "WinHttpConnect failed"; return false; }
+        conn_ = std::make_shared<PooledConnect>(std::move(sess), hConn, u.host, u.port, isLocal);
+        return openRequestOnConnect(conn_->hConnect, u, verb, resolveMs, connectMs, sendMs, recvMs, outErr);
     }
 
     bool waitForStep(DWORD expected, const char* stepName, uint64_t deadline, DWORD pollSliceMs,
@@ -138,8 +348,13 @@ public:
             if (WaitForSingleObject(state_.stepEvent, slice) == WAIT_OBJECT_0) {
                 DWORD st = state_.lastStatus.load(std::memory_order_acquire);
                 if (st == WINHTTP_CALLBACK_STATUS_REQUEST_ERROR) {
-                    outErr = std::string(stepName) + " failed (" +
-                             std::to_string(state_.asyncError.load(std::memory_order_acquire)) + ")";
+                    DWORD err = state_.asyncError.load(std::memory_order_acquire);
+                    if (err == ERROR_WINHTTP_OPERATION_CANCELLED && cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
+                        outCancelled = true;
+                        outErr = "Cancelled";
+                    } else {
+                        outErr = std::string(stepName) + " failed (" + describeWinHttpError(err) + ")";
+                    }
                     return false;
                 }
                 if (st == expected) return true;
@@ -153,21 +368,48 @@ public:
                         uint64_t sendDeadline, uint64_t recvDeadline, DWORD pollSliceMs,
                         const std::atomic<bool>* cancelFlag, bool& outCancelled, std::string& outErr) {
         headers_ = headers;
+        const DWORD totalBytes = (body && !body->empty()) ? static_cast<DWORD>(body->size()) : 0;
+        // Microsoft async WinHTTP guidance: only pass small bodies via lpOptional; stream larger
+        // request bodies (e.g. vision JPEG payloads) chunk-by-chunk with WinHttpWriteData.
+        const bool streamBody = (totalBytes > 8192);
+        const LPVOID optPtr = (!streamBody && totalBytes > 0)
+            ? const_cast<char*>(body->data()) : WINHTTP_NO_REQUEST_DATA;
+        const DWORD optLen = (!streamBody && totalBytes > 0) ? totalBytes : 0;
+
         resetStep();
         DWORD_PTR ctxVal = reinterpret_cast<DWORD_PTR>(&state_);
         if (!WinHttpSendRequest(hRequest_, headers_.c_str(), static_cast<DWORD>(headers_.size()),
-                                body ? const_cast<char*>(body->data()) : WINHTTP_NO_REQUEST_DATA,
-                                body ? static_cast<DWORD>(body->size()) : 0,
-                                body ? static_cast<DWORD>(body->size()) : 0, ctxVal)) {
-            outErr = "Send failed (" + std::to_string(GetLastError()) + ")";
+                                optPtr, optLen, totalBytes, ctxVal)) {
+            outErr = "Send failed (" + describeWinHttpError(GetLastError()) + ")";
             return false;
         }
         if (!waitForStep(WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE, "Send", sendDeadline,
                          pollSliceMs, cancelFlag, outCancelled, outErr)) return false;
 
+        if (streamBody) {
+            constexpr size_t kWriteChunk = 32768;
+            size_t offset = 0;
+            while (offset < body->size()) {
+                DWORD chunkLen = static_cast<DWORD>(std::min(kWriteChunk, body->size() - offset));
+                resetStep();
+                if (!WinHttpWriteData(hRequest_, body->data() + offset, chunkLen, nullptr)) {
+                    outErr = "Write failed (" + describeWinHttpError(GetLastError()) + ")";
+                    return false;
+                }
+                if (!waitForStep(WINHTTP_CALLBACK_STATUS_WRITE_COMPLETE, "Write", sendDeadline,
+                                 pollSliceMs, cancelFlag, outCancelled, outErr)) return false;
+                DWORD written = state_.bytesResult.load(std::memory_order_acquire);
+                if (written == 0) {
+                    outErr = "Write stalled (0 bytes written)";
+                    return false;
+                }
+                offset += written;
+            }
+        }
+
         resetStep();
         if (!WinHttpReceiveResponse(hRequest_, nullptr)) {
-            outErr = "Receive failed (" + std::to_string(GetLastError()) + ")";
+            outErr = "Receive failed (" + describeWinHttpError(GetLastError()) + ")";
             return false;
         }
         return waitForStep(WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE, "Receive", recvDeadline,
@@ -230,11 +472,26 @@ public:
             if (callbackInstalled_) WaitForSingleObject(state_.closedEvent, 5000);
             callbackInstalled_ = false;
         }
-        if (hConnect_) { WinHttpCloseHandle(hConnect_); hConnect_ = nullptr; }
-        if (hSession_) { WinHttpCloseHandle(hSession_); hSession_ = nullptr; }
+        conn_.reset();
     }
 
 private:
+    bool openRequestOnConnect(HINTERNET hConn, const ParsedUrl& u, const wchar_t* verb,
+                              int resolveMs, int connectMs, int sendMs, int recvMs, std::string& outErr) {
+        hRequest_ = WinHttpOpenRequest(hConn, verb, u.pathAndQuery.c_str(), nullptr,
+                                       WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                       u.https ? WINHTTP_FLAG_SECURE : 0);
+        if (!hRequest_) { outErr = "WinHttpOpenRequest failed"; close(); return false; }
+        WinHttpSetTimeouts(hRequest_, resolveMs, connectMs, sendMs, recvMs);
+        DWORD_PTR ctxVal = reinterpret_cast<DWORD_PTR>(&state_);
+        WinHttpSetOption(hRequest_, WINHTTP_OPTION_CONTEXT_VALUE, &ctxVal, sizeof(ctxVal));
+        callbackInstalled_ = (WinHttpSetStatusCallback(
+            hRequest_, winHttpStatusCallback,
+            WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS | WINHTTP_CALLBACK_FLAG_HANDLES, 0) != WINHTTP_INVALID_STATUS_CALLBACK);
+        if (!callbackInstalled_) { outErr = "WinHttpSetStatusCallback failed"; close(); return false; }
+        return true;
+    }
+
     void resetStep() {
         ResetEvent(state_.stepEvent);
         state_.lastStatus.store(0, std::memory_order_release);
@@ -244,15 +501,15 @@ private:
 
     std::wstring headers_; // Outlives HANDLE_CLOSING
     AsyncHttpState state_;
-    HINTERNET hSession_ = nullptr;
-    HINTERNET hConnect_ = nullptr;
+    std::shared_ptr<PooledConnect> conn_;
     HINTERNET hRequest_ = nullptr;
     bool callbackInstalled_ = false;
 };
 
 HttpResponse performRequest(const wchar_t* verb, const std::string& url, const std::string* body,
                             const std::string& bearerToken, int timeoutMs,
-                            const std::atomic<bool>* cancelFlag) {
+                            const std::atomic<bool>* cancelFlag,
+                            const std::string& extraHeadersUtf8 = "") {
     HttpResponse resp;
     if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) { resp.error = "Cancelled"; return resp; }
     ParsedUrl u = crackUrl(url);
@@ -261,16 +518,31 @@ HttpResponse performRequest(const wchar_t* verb, const std::string& url, const s
     std::wstring headers = L"Accept: application/json\r\n";
     if (body) headers += L"Content-Type: application/json; charset=utf-8\r\n";
     if (!bearerToken.empty()) headers += L"Authorization: Bearer " + utf8ToWide(bearerToken) + L"\r\n";
+    if (!extraHeadersUtf8.empty()) {
+        std::wstring ex = utf8ToWide(extraHeadersUtf8);
+        headers += ex;
+        if (ex.size() < 2 || ex.substr(ex.size() - 2) != L"\r\n") headers += L"\r\n";
+    }
+
+    const bool isLocal = isLoopbackHost(u.host);
+    const int effTimeout = std::max(300, timeoutMs);
+    const int sendBudgetMs = std::min(effTimeout, std::max(6000, effTimeout / 2));
 
     std::vector<char> chunk(8192); // Declared BEFORE req so it outlives HANDLE_CLOSING
     AsyncWinHttpRequest req;
-    const int effTimeout = std::max(300, timeoutMs);
-    if (!req.open(u, verb, std::min(effTimeout, 4000), std::min(effTimeout, 5000),
-                  effTimeout, effTimeout, resp.error)) return resp;
+    if (!req.openPooled(u, verb, std::min(effTimeout, 4000), std::min(effTimeout, 5000),
+                        sendBudgetMs, effTimeout, resp.error)) {
+        return resp;
+    }
 
-    const uint64_t deadline = GetTickCount64() + static_cast<uint64_t>(effTimeout);
+    const uint64_t now0 = GetTickCount64();
+    const uint64_t sendDeadline = now0 + static_cast<uint64_t>(sendBudgetMs);
+    const uint64_t deadline = now0 + static_cast<uint64_t>(effTimeout);
     bool cancelled = false;
-    if (!req.sendAndReceive(headers, body, deadline, deadline, 15, cancelFlag, cancelled, resp.error)) return resp;
+    if (!req.sendAndReceive(headers, body, sendDeadline, deadline, 15, cancelFlag, cancelled, resp.error)) {
+        if (!cancelled) WinHttpPool::instance().invalidate(isLocal, u.host, u.port);
+        return resp;
+    }
     resp.statusCode = static_cast<int>(req.queryStatusCode());
 
     while (true) {
@@ -283,6 +555,7 @@ HttpResponse performRequest(const wchar_t* verb, const std::string& url, const s
                 chunkErr.find("failed") != std::string::npos || chunkErr.find("unexpected") != std::string::npos) {
                 resp.error = chunkErr;
                 resp.statusCode = 0;
+                if (!cancelled) WinHttpPool::instance().invalidate(isLocal, u.host, u.port);
             }
             break;
         }
@@ -294,10 +567,15 @@ HttpResponse performRequest(const wchar_t* verb, const std::string& url, const s
 
 } // namespace
 
+void httpResetConnectionPool() {
+    WinHttpPool::instance().reset();
+}
+
 HttpResponse httpPostJson(const std::string& url, const std::string& jsonBody,
                           const std::string& bearerToken, int timeoutMs,
-                          const std::atomic<bool>* cancelFlag) {
-    return performRequest(L"POST", url, &jsonBody, bearerToken, timeoutMs, cancelFlag);
+                          const std::atomic<bool>* cancelFlag,
+                          const std::string& extraHeadersUtf8) {
+    return performRequest(L"POST", url, &jsonBody, bearerToken, timeoutMs, cancelFlag, extraHeadersUtf8);
 }
 
 HttpResponse httpGet(const std::string& url, const std::string& bearerToken,
@@ -328,7 +606,7 @@ HttpDownloadResult httpDownloadFile(const std::string& url, const std::wstring& 
     std::vector<char> chunk(65536);
     {
         AsyncWinHttpRequest req;
-        if (!req.open(u, L"GET", 10000, 15000, 30000, 60000, res.error)) return res;
+        if (!req.openIsolated(u, L"GET", 10000, 15000, 30000, 60000, res.error)) return res;
 
         uint64_t now0 = GetTickCount64();
         if (!req.sendAndReceive(headers, nullptr, now0 + 30000, now0 + 45000, 20,

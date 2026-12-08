@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ai/ai_client.h"
+#include "common/json_lite.h"
 #include "common/types.h"
 
 #include <atomic>
@@ -41,7 +42,70 @@ void reconcileTranslationHighlight(HighlightedText& trans,
                                    const std::string& sourceWord,
                                    double srcRelPos);
 
-// LLM protocol & prompt helpers (ai_protocol.cpp)
+// Cloud connector protocol & schema selection (ai_connectors.cpp)
+enum class CloudConnectorKind {
+    GenericOpenAi = 0,
+    GeminiNative  = 1,
+    OpenAiNative  = 2,
+    DeepSeek      = 3
+};
+
+enum class AiJsonSchemaKind {
+    None = 0,
+    GenericJson,
+    HoverExplain,
+    VisionStage1,
+    WordExplain,
+    SentenceTranslate,
+    Ping
+};
+
+struct ChatCallRequest {
+    std::string endpoint;
+    std::string model;
+    std::string apiKey;
+    std::string systemPrompt;
+    std::string userText;
+    const std::vector<uint8_t>* jpegImage = nullptr;
+    int maxTokens = 512;
+    int timeoutMs = 20000;
+    const std::atomic<bool>* cancelFlag = nullptr;
+    AiJsonSchemaKind schema = AiJsonSchemaKind::HoverExplain;
+    const char* imageDetail = nullptr;
+};
+
+struct ChatCallResponse {
+    bool ok = false;
+    std::string assistantText;
+    std::string error;
+    std::string usageSummary;
+};
+
+CloudConnectorKind detectCloudConnector(const std::string& endpoint);
+const char* cloudConnectorDisplayTag(CloudConnectorKind kind);
+std::string buildGeminiNativeUrl(const std::string& endpoint, const std::string& model);
+std::string chooseDefaultReasoningEffort(const std::string& endpoint, const std::string& model);
+std::string extractApiErrorMessage(int statusCode, const std::string& responseBody);
+JsonValue buildGeminiNativePayload(const ChatCallRequest& req,
+                                   bool omitThinking = false,
+                                   bool omitMediaRes = false,
+                                   bool omitSchema = false);
+JsonValue buildOpenAiCompatiblePayload(const ChatCallRequest& req,
+                                       CloudConnectorKind kind,
+                                       bool omitReasoning = false,
+                                       bool omitJsonSchema = false,
+                                       bool omitResponseFormat = false);
+bool parseGeminiNativeResponse(const std::string& body,
+                               std::string& outText,
+                               std::string& outUsage,
+                               std::string& outErr);
+bool parseOpenAiChatResponse(const std::string& body,
+                             std::string& outText,
+                             std::string& outUsage,
+                             std::string& outErr);
+ChatCallResponse executeChatCompletion(const ChatCallRequest& req);
+
+// LLM protocol & prompt helpers (ai_protocol.cpp / ai_connectors.cpp)
 std::string stripThinkBlocks(std::string s);
 double computeOcrWordRelPos(const OcrHit& hit);
 bool callChatCompletion(const std::string& endpoint,
@@ -55,7 +119,10 @@ bool callChatCompletion(const std::string& endpoint,
                         const std::atomic<bool>* cancelFlag,
                         std::string& outAssistantText,
                         std::string& outError,
-                        bool requireJson = true);
+                        bool requireJson = true,
+                        const char* imageDetail = nullptr,
+                        AiJsonSchemaKind schema = AiJsonSchemaKind::GenericJson,
+                        std::string* outUsageSummary = nullptr);
 std::string buildPromptExamplesForHover(const std::string& targetLang);
 std::string buildPromptExampleJson(const std::string& targetLang);
 std::string buildSourceHintLine(const AppConfig& cfg);

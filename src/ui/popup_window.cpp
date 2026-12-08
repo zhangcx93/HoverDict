@@ -86,6 +86,8 @@ void PopupWindow::presentPopup(uint64_t requestId, const DictEntry& entry, const
     viewingLemma_ = false;
     ocrHit_ = ocrHit;
     ai_ = AiExplainResult{};
+    aiErrorText_.clear();
+    layAiError_.Reset();
     hasAi_ = false;
     aiPending_ = aiPending;
     visionFallbackPending_ = visionFallback;
@@ -151,6 +153,8 @@ void PopupWindow::applyAiResult(uint64_t requestId, const AiExplainResult& ai, c
     const bool wasVisionFallback = visionFallbackPending_;
 
     ai_ = ai;
+    aiErrorText_.clear();
+    layAiError_.Reset();
     hasAi_ = ai.ok;
     aiPending_ = false;
     if (hasAi_) visionFallbackPending_ = false;
@@ -239,6 +243,8 @@ void PopupWindow::toggleLemmaView() {
     if (hasAi_ && ai_.ok) {
         if (!hasOfflineContent_) layEmptyHint_.Reset();
         buildOnlineLayouts();
+    } else if (hasOfflineContent_ && !aiPending_ && !aiErrorText_.empty()) {
+        buildAiErrorLayout();
     }
 
     float desiredH = std::min(placement_.maxExpandHeightDip, std::max(minHeightDip_, totalContentH_));
@@ -255,11 +261,32 @@ void PopupWindow::toggleLemmaView() {
     renderFrame();
 }
 
-void PopupWindow::finishAiPending(uint64_t requestId, bool hideIfBlank) {
+void PopupWindow::finishAiPending(uint64_t requestId, bool hideIfBlank, const std::string& errorMessage) {
     if (!visible_ || requestId != activeRequestId_) return;
     if (visionFallbackPending_ && hideIfBlank && !hasAi_) { hide(); return; }
     aiPending_ = false;
-    if (!hasOfflineContent_ && !hasAi_) rebuildEmptyHintLayout();
+    aiErrorText_ = (!hasAi_ && !errorMessage.empty() && errorMessage != "Cancelled") ? errorMessage : "";
+    layAiError_.Reset();
+
+    if (!hasOfflineContent_ && !hasAi_) {
+        rebuildEmptyHintLayout();
+    } else if (hasOfflineContent_ && !hasAi_ && !aiErrorText_.empty()) {
+        buildAiErrorLayout();
+    }
+
+    if (!hasAi_ && !aiErrorText_.empty()) {
+        auto decision = decideOnlineTransition(placement_, currentCardH_, totalContentH_);
+        maxScrollY_ = decision.maxScrollDip;
+        scrollY_ = std::min(scrollY_, maxScrollY_);
+        targetScrollY_ = std::min(targetScrollY_, maxScrollY_);
+        if (decision.shouldAnimateExpand) {
+            animatingHeight_ = true;
+            animStartH_ = currentCardH_;
+            animTargetH_ = decision.targetHeightDip;
+            heightAnimStart_ = std::chrono::steady_clock::now();
+            startAnimTimer();
+        }
+    }
     renderFrame();
 }
 

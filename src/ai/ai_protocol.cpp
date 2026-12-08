@@ -1,5 +1,4 @@
 #include "ai/ai_internal.h"
-#include "ai/http_client.h"
 #include "common/i18n.h"
 #include "common/json_lite.h"
 #include "common/utf8.h"
@@ -64,13 +63,6 @@ std::string formatExample1Json(const PromptExampleRow& r, bool withInSentence) {
            "\",\"highlight_in_translation\":\"" + r.ex1Hl + "\"}";
 }
 
-JsonValue makeChatMessage(const char* role, JsonValue content) {
-    JsonValue msg = JsonValue::object();
-    msg["role"] = role;
-    msg["content"] = std::move(content);
-    return msg;
-}
-
 } // namespace
 
 namespace ai_detail {
@@ -93,78 +85,6 @@ double computeOcrWordRelPos(const OcrHit& hit) {
     }
     return (static_cast<double>(hit.wordOffsetInSentence) + hit.wordLenInSentence * 0.5) /
            static_cast<double>(hit.sentence.size());
-}
-
-bool callChatCompletion(const std::string& endpoint,
-                        const std::string& model,
-                        const std::string& apiKey,
-                        const std::string& systemPrompt,
-                        const std::string& userText,
-                        const std::vector<uint8_t>* jpegImage,
-                        int maxTokens,
-                        int timeoutMs,
-                        const std::atomic<bool>* cancelFlag,
-                        std::string& outAssistantText,
-                        std::string& outError,
-                        bool requireJson) {
-    JsonValue payload = JsonValue::object();
-    payload["model"] = model;
-    payload["temperature"] = requireJson ? 0.1 : 0.3;
-    payload["max_tokens"] = maxTokens;
-    if (requireJson) {
-        JsonValue respFmt = JsonValue::object();
-        respFmt["type"] = "json_object";
-        payload["response_format"] = std::move(respFmt);
-    }
-
-    JsonValue messages = JsonValue::array();
-    if (!systemPrompt.empty()) messages.push_back(makeChatMessage("system", JsonValue(systemPrompt)));
-
-    if (jpegImage && !jpegImage->empty()) {
-        JsonValue parts = JsonValue::array();
-        JsonValue textPart = JsonValue::object();
-        textPart["type"] = "text";
-        textPart["text"] = userText;
-        parts.push_back(std::move(textPart));
-
-        JsonValue imgPart = JsonValue::object();
-        imgPart["type"] = "image_url";
-        JsonValue imgUrl = JsonValue::object();
-        imgUrl["url"] = "data:image/jpeg;base64," + base64Encode(jpegImage->data(), jpegImage->size());
-        imgPart["image_url"] = std::move(imgUrl);
-        parts.push_back(std::move(imgPart));
-        messages.push_back(makeChatMessage("user", std::move(parts)));
-    } else {
-        messages.push_back(makeChatMessage("user", JsonValue(userText)));
-    }
-    payload["messages"] = std::move(messages);
-
-    HttpResponse resp = httpPostJson(endpoint, payload.dump(), apiKey, timeoutMs, cancelFlag);
-    if (requireJson && (resp.statusCode == 400 || resp.statusCode == 422)) {
-        payload.asObjectMut().erase("response_format");
-        resp = httpPostJson(endpoint, payload.dump(), apiKey, timeoutMs, cancelFlag);
-    }
-    if (!resp.ok()) {
-        outError = resp.error.empty() ? ("HTTP " + std::to_string(resp.statusCode)) : resp.error;
-        return false;
-    }
-
-    JsonValue root;
-    if (!JsonValue::parse(resp.body, root) || !root.isObject()) {
-        outError = "Invalid JSON response from model endpoint";
-        return false;
-    }
-    const auto& choices = root.get("choices");
-    if (!choices.isArray() || choices.asArray().empty()) {
-        outError = "Model response missing choices";
-        return false;
-    }
-    outAssistantText = choices.asArray()[0].get("message").get("content").asString();
-    if (outAssistantText.empty()) {
-        outError = "Empty content from model";
-        return false;
-    }
-    return true;
 }
 
 std::string buildPromptExamplesForHover(const std::string& targetLang) {

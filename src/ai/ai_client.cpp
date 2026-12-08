@@ -36,14 +36,16 @@ ResolvedAiEndpoints resolveAiEndpoints(const AppConfig& cfg) {
     r.isCloud = (r.provider == AiProvider::CloudApi);
     r.isExternal = (r.provider == AiProvider::ExternalLocal);
     r.isSplit = cfg.ai.effectiveIsSplit();
-    r.useVision = cfg.ai.effectiveVisionEnabled();
     r.primaryEp = cfg.ai.effectivePrimaryEndpoint();
     r.primaryModel = cfg.ai.effectivePrimaryModel();
     r.primaryKey = cfg.ai.effectivePrimaryApiKey();
     r.transEp = cfg.ai.effectiveTranslateEndpoint();
     r.transModel = cfg.ai.effectiveTranslateModel();
     r.transKey = cfg.ai.effectiveTranslateApiKey();
-    r.sourceTag = r.isCloud ? "API" : (r.isExternal ? inferExternalServerLabel(r.primaryEp) : "Built-in");
+    r.useVision = cfg.ai.effectiveVisionEnabled() && (!r.isCloud || endpointSupportsVision(r.primaryEp));
+    r.sourceTag = r.isCloud
+        ? std::string(cloudConnectorDisplayTag(detectCloudConnector(r.primaryEp)))
+        : (r.isExternal ? inferExternalServerLabel(r.primaryEp) : "Built-in");
     return r;
 }
 
@@ -56,6 +58,21 @@ double elapsedMsSince(std::chrono::steady_clock::time_point t0) {
 }
 
 } // namespace
+
+bool shouldAttachVisionForCloudLookup(const OcrHit& hit,
+                                      bool offlineDictFound,
+                                      const ScreenContext& ctx) {
+    if (!hit.found || hit.word.empty()) return true;
+    if (hit.isProvisionalCjkChar) return true;
+    if (!offlineDictFound) return true;
+    if (!hit.hasSentenceContext || hit.sentence.empty()) return true;
+    if (looksLikeMojibakeToken(hit.word) || looksLikeMojibakeToken(hit.rawToken)) return true;
+    if (looksLikeGarbledOcrText(hit.sentence)) return true;
+    if (ctx.surfaceKind == "fullscreen" || ctx.surfaceKind == "desktop" || ctx.surfaceKind == "taskbar") {
+        return true;
+    }
+    return false;
+}
 
 AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
                                               const OcrHit& ocrHit,
@@ -112,7 +129,8 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
             std::string vOut, vErr;
             if (callChatCompletion(ep.primaryEp, ep.primaryModel, ep.primaryKey,
                                    visionSys, visionUser, imgPtr, 280,
-                                   cfg.ai.timeoutMs, cancelFlag, vOut, vErr)) {
+                                   cfg.ai.timeoutMs, cancelFlag, vOut, vErr,
+                                   true, nullptr, AiJsonSchemaKind::VisionStage1)) {
                 std::string vj = extractJsonFromLlmOutput(vOut);
                 JsonValue vo;
                 if (!vj.empty() && JsonValue::parse(vj, vo) && vo.isObject()) {
@@ -178,7 +196,8 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
 
             std::string tOut, tErr;
             if (callChatCompletion(callEp, callMd, callKey, ctxOnlySys, ctxOnlyUser, nullptr, 240,
-                                   cfg.ai.timeoutMs, cancelFlag, tOut, tErr, true)) {
+                                   cfg.ai.timeoutMs, cancelFlag, tOut, tErr, true,
+                                   nullptr, AiJsonSchemaKind::HoverExplain)) {
                 if (parseAiExplainJson(tOut, refined, res)) {
                     res.providerLabel = useDedicatedMt
                         ? formatProviderLabel(ep.sourceTag + " · " + callMd, ep.sourceTag) : splitLabel;
@@ -248,7 +267,8 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
 
             std::string tOut, tErr;
             if (callChatCompletion(ep.transEp, ep.transModel, ep.transKey,
-                                   transSys, transUser, nullptr, 640, cfg.ai.timeoutMs, cancelFlag, tOut, tErr, true)) {
+                                   transSys, transUser, nullptr, 640, cfg.ai.timeoutMs, cancelFlag, tOut, tErr, true,
+                                   nullptr, AiJsonSchemaKind::WordExplain)) {
                 refined.sentence = plainRefinedSentence;
                 if (parseAiExplainJson(tOut, refined, res)) {
                     if (res.contextMeaning.empty() && !stage1ContextMeaning.empty()) {
@@ -304,13 +324,22 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
             if (!screenContextBlock.empty()) userPrompt += "\n" + screenContextBlock;
         }
 
-        std::string llmText, err;
+        std::string llmText, err, usageSummary;
+        // For Cloud API vision calls: when OCR already cleanly read the hovered word (e.g. a standalone
+        // UI/game label where we only need surrounding visual context), "low" detail/MEDIA_RESOLUTION_LOW
+        // is much faster & cheaper; when OCR missed or looks garbled, use medium/default resolution.
+        const char* imgDetail = (ep.isCloud && imgPtr && !ocrHit.word.empty() &&
+                                 !ocrHit.isProvisionalCjkChar && !looksLikeMojibakeToken(ocrHit.word))
+            ? "low" : nullptr;
+        const int maxOutToks = ep.isCloud ? 512 : 640;
         if (callChatCompletion(ep.primaryEp, ep.primaryModel, ep.primaryKey,
-                               sysPrompt, userPrompt, imgPtr, 640, cfg.ai.timeoutMs, cancelFlag, llmText, err)) {
+                               sysPrompt, userPrompt, imgPtr, maxOutToks, cfg.ai.timeoutMs,
+                               cancelFlag, llmText, err, true, imgDetail,
+                               AiJsonSchemaKind::HoverExplain, &usageSummary)) {
             if (parseAiExplainJson(llmText, ocrHit, res)) {
                 res.providerLabel = formatProviderLabel(
                     ep.sourceTag + " · " + ep.primaryModel,
-                    ep.isCloud ? "Cloud API" : (imgPtr ? (ep.sourceTag + " VLM") : ep.sourceTag));
+                    ep.isCloud ? ep.sourceTag : (imgPtr ? (ep.sourceTag + " VLM") : ep.sourceTag));
             } else {
                 logWarn("Unparseable model output: " + llmText.substr(0, 240));
                 res.errorMessage = "Could not parse model JSON output";
@@ -318,10 +347,26 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
         } else {
             res.errorMessage = err;
         }
+        res.elapsedMs = elapsedMsSince(t0);
+        if (res.ok) {
+            logInfo("AI explain OK in " + std::to_string(static_cast<int>(res.elapsedMs)) + "ms (" +
+                    res.providerLabel + (imgPtr ? ", vision" : ", text") +
+                    (usageSummary.empty() ? "" : (", " + usageSummary)) + ")");
+        } else if (res.errorMessage != "Cancelled") {
+            logWarn("AI explain failed in " + std::to_string(static_cast<int>(res.elapsedMs)) + "ms (" +
+                    res.errorMessage + ")");
+        }
+        return res;
     }
 
     res.elapsedMs = elapsedMsSince(t0);
-    if (!res.ok) logWarn("AI explain failed (" + res.errorMessage + ")");
+    if (res.ok) {
+        logInfo("AI explain OK in " + std::to_string(static_cast<int>(res.elapsedMs)) + "ms (" +
+                res.providerLabel + (imgPtr ? ", vision" : ", text") + ")");
+    } else if (res.errorMessage != "Cancelled") {
+        logWarn("AI explain failed in " + std::to_string(static_cast<int>(res.elapsedMs)) + "ms (" +
+                res.errorMessage + ")");
+    }
     return res;
 }
 
@@ -399,13 +444,16 @@ AiExplainResult AiClient::explainOrTranslateText(const AppConfig& cfg,
             userPrompt = "Word: " + trimmed;
         }
 
-        std::string llmText, err;
+        std::string llmText, err, usageSummary;
+        const AiJsonSchemaKind textSchema = looksLikeSentence
+            ? AiJsonSchemaKind::SentenceTranslate : AiJsonSchemaKind::WordExplain;
         if (callChatCompletion(endpoint, model, apiKey, sysPrompt, userPrompt,
-                               nullptr, 640, cfg.ai.timeoutMs, cancelFlag, llmText, err, true)) {
+                               nullptr, 640, cfg.ai.timeoutMs, cancelFlag, llmText, err, true,
+                               nullptr, textSchema, &usageSummary)) {
             OcrHit synthetic;
             synthetic.word = looksLikeSentence ? "" : trimmed;
             synthetic.sentence = trimmed;
-            const std::string fallbackTag = ep.isCloud ? "Cloud API" : ep.sourceTag;
+            const std::string fallbackTag = ep.sourceTag;
             if (parseAiExplainJson(llmText, synthetic, res)) {
                 if (looksLikeSentence) {
                     res.sentence.text = trimmed;
@@ -436,7 +484,8 @@ bool AiClient::testConnection(const std::string& endpoint,
     std::string out, err;
     bool ok = callChatCompletion(endpoint, model, apiKey,
                                  "Reply with JSON {\"ok\":true}.", "ping",
-                                 nullptr, 32, 8000, cancelFlag, out, err);
+                                 nullptr, 128, 12000, cancelFlag, out, err, true,
+                                 nullptr, AiJsonSchemaKind::Ping);
     int ms = static_cast<int>(elapsedMsSince(t0));
     outMessage = ok ? ("Connected (" + std::to_string(ms) + " ms)") : ("Failed: " + err);
     return ok;

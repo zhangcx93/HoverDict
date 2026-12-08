@@ -1,5 +1,7 @@
 #include "test_harness.h"
 
+#include "ai/ai_client.h"
+#include "ai/ai_internal.h"
 #include "ai/http_client.h"
 #include "ai/local_runtime.h"
 #include "ai/model_manager.h"
@@ -354,4 +356,208 @@ void testNonBlockingRuntimeHelpers() {
     mgr.requestStop();
     mgr.stopManagedLlama();
     EXPECT_TRUE(elapsedMs(t3) < 50.0);
+}
+
+void testCloudApiOptimizations() {
+    using namespace hoverdict::ai_detail;
+
+    // 1. Default reasoning_effort selection per provider/model
+    const std::string gemEp = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions";
+    EXPECT_EQ(chooseDefaultReasoningEffort(gemEp, "gemini-3.5-flash-lite"), std::string("minimal"));
+    EXPECT_EQ(chooseDefaultReasoningEffort(gemEp, "gemini-3.6-flash"), std::string("minimal"));
+    EXPECT_EQ(chooseDefaultReasoningEffort(gemEp, "gemini-2.5-flash"), std::string("none"));
+    EXPECT_EQ(chooseDefaultReasoningEffort(gemEp, "gemini-2.5-pro"), std::string("low"));
+    EXPECT_EQ(chooseDefaultReasoningEffort("https://openrouter.ai/api/v1/chat/completions", "google/gemini-3.5-flash-lite"),
+              std::string("minimal"));
+    EXPECT_EQ(chooseDefaultReasoningEffort("https://api.openai.com/v1/chat/completions", "gpt-5-mini"), std::string("minimal"));
+    EXPECT_EQ(chooseDefaultReasoningEffort("https://api.openai.com/v1/chat/completions", "o3-mini"), std::string("low"));
+    EXPECT_EQ(chooseDefaultReasoningEffort("https://api.openai.com/v1/chat/completions", "gpt-4o-mini"), std::string(""));
+    EXPECT_EQ(chooseDefaultReasoningEffort("https://api.deepseek.com/v1/chat/completions", "deepseek-chat"), std::string(""));
+    EXPECT_EQ(chooseDefaultReasoningEffort("http://127.0.0.1:18080/v1/chat/completions", "gemini-3.5-flash-lite"), std::string(""));
+
+    // 2. API error message extraction (Gemini array wrapper + OpenAI object + empty fallbacks)
+    const std::string gem402 = R"([{"error":{"code":402,"message":"Your prepayment credits are depleted. Please go to AI Studio at https://ai.studio/projects to manage your project and billing.","status":"FAILED_PRECONDITION"}}])";
+    std::string parsed402 = extractApiErrorMessage(402, gem402);
+    EXPECT_EQ(parsed402, std::string("HTTP 402: Your prepayment credits are depleted."));
+
+    const std::string oai401 = R"({"error":{"message":"Incorrect API key provided."}})";
+    EXPECT_EQ(extractApiErrorMessage(401, oai401), std::string("HTTP 401: Incorrect API key provided."));
+    EXPECT_TRUE(extractApiErrorMessage(503, "").find("503") != std::string::npos);
+    EXPECT_TRUE(extractApiErrorMessage(429, "").find("429") != std::string::npos);
+
+    // 3. Smart Cloud Vision gating heuristic
+    ScreenContext ideCtx{ "window", "HoverDict - CMakeLists.txt", "Antigravity IDE.exe", {} };
+    OcrHit cleanProse;
+    cleanProse.found = true;
+    cleanProse.word = "prompt";
+    cleanProse.rawToken = "prompt";
+    cleanProse.hasSentenceContext = true;
+    cleanProse.sentence = "Check what happens when I hover over the word prompt in this sentence.";
+    EXPECT_TRUE(!shouldAttachVisionForCloudLookup(cleanProse, /*offlineDictFound=*/true, ideCtx));
+
+    // Must attach vision when dict misses (e.g. OCR typo "optimizations-will" or rare/foreign term)
+    EXPECT_TRUE(shouldAttachVisionForCloudLookup(cleanProse, /*offlineDictFound=*/false, ideCtx));
+
+    // Must attach vision for standalone UI button / menu item (no sentence context)
+    OcrHit uiBtn = cleanProse;
+    uiBtn.hasSentenceContext = false;
+    uiBtn.sentence = "Play";
+    uiBtn.word = "Play";
+    EXPECT_TRUE(shouldAttachVisionForCloudLookup(uiBtn, true, ideCtx));
+
+    // Must attach vision for provisional CJK char, OCR miss, fullscreen game, desktop, taskbar
+    OcrHit cjkChar = cleanProse;
+    cjkChar.isProvisionalCjkChar = true;
+    EXPECT_TRUE(shouldAttachVisionForCloudLookup(cjkChar, true, ideCtx));
+
+    OcrHit miss;
+    miss.found = false;
+    EXPECT_TRUE(shouldAttachVisionForCloudLookup(miss, false, ideCtx));
+
+    ScreenContext gameCtx{ "fullscreen", "Elden Ring", "eldenring.exe", {} };
+    ScreenContext deskCtx{ "desktop", "Windows Desktop", "explorer.exe", {} };
+    EXPECT_TRUE(shouldAttachVisionForCloudLookup(cleanProse, true, gameCtx));
+    EXPECT_TRUE(shouldAttachVisionForCloudLookup(cleanProse, true, deskCtx));
+
+    // 4. Specialized connector detection, URL resolution, payloads, and parsers
+    EXPECT_TRUE(detectCloudConnector("https://generativelanguage.googleapis.com/v1beta") == CloudConnectorKind::GeminiNative);
+    EXPECT_TRUE(detectCloudConnector("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions") == CloudConnectorKind::GeminiNative);
+    EXPECT_TRUE(detectCloudConnector("https://api.openai.com/v1/chat/completions") == CloudConnectorKind::OpenAiNative);
+    EXPECT_TRUE(detectCloudConnector("https://api.deepseek.com/v1/chat/completions") == CloudConnectorKind::DeepSeek);
+    EXPECT_TRUE(detectCloudConnector("https://openrouter.ai/api/v1/chat/completions") == CloudConnectorKind::GenericOpenAi);
+    EXPECT_TRUE(detectCloudConnector("http://127.0.0.1:18080/v1/chat/completions") == CloudConnectorKind::GenericOpenAi);
+
+    EXPECT_TRUE(endpointSupportsVision("https://generativelanguage.googleapis.com/v1beta"));
+    EXPECT_TRUE(endpointSupportsVision("https://api.openai.com/v1/chat/completions"));
+    EXPECT_TRUE(!endpointSupportsVision("https://api.deepseek.com/v1/chat/completions"));
+    EXPECT_TRUE(endpointSupportsVision("https://openrouter.ai/api/v1/chat/completions"));
+
+    EXPECT_EQ(buildGeminiNativeUrl("https://generativelanguage.googleapis.com/v1beta", "gemini-3.5-flash-lite"),
+              std::string("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent"));
+    EXPECT_EQ(buildGeminiNativeUrl("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", "models/gemini-3.6-flash"),
+              std::string("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.6-flash:generateContent"));
+    EXPECT_EQ(buildGeminiNativeUrl("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent", "gemini-3.5-flash-lite"),
+              std::string("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent"));
+
+    // 4a. Gemini Native payload (text + vision LOW/MEDIUM + 2.5 thinkingBudget)
+    std::vector<uint8_t> dummyJpeg{ 0xFF, 0xD8, 0xFF, 0xD9 };
+    {
+        ChatCallRequest req;
+        req.endpoint = "https://generativelanguage.googleapis.com/v1beta";
+        req.model = "gemini-3.5-flash-lite";
+        req.systemPrompt = "sys";
+        req.userText = "usr";
+        req.schema = AiJsonSchemaKind::HoverExplain;
+        req.maxTokens = 512;
+
+        JsonValue pText = buildGeminiNativePayload(req);
+        EXPECT_TRUE(pText.has("systemInstruction") && pText.has("contents") && pText.has("generationConfig"));
+        const auto& gc = pText.get("generationConfig");
+        EXPECT_EQ(gc.get("responseMimeType").asString(), std::string("application/json"));
+        EXPECT_EQ(gc.get("responseSchema").get("type").asString(), std::string("OBJECT"));
+        EXPECT_EQ(gc.get("responseSchema").get("propertyOrdering").asArray().size(), static_cast<size_t>(6));
+        EXPECT_EQ(gc.get("thinkingConfig").get("thinkingLevel").asString(), std::string("MINIMAL"));
+        EXPECT_TRUE(!gc.has("mediaResolution"));
+
+        req.jpegImage = &dummyJpeg;
+        req.imageDetail = "low";
+        JsonValue pVisLow = buildGeminiNativePayload(req);
+        EXPECT_EQ(pVisLow.get("generationConfig").get("mediaResolution").asString(), std::string("MEDIA_RESOLUTION_LOW"));
+        const auto& parts = pVisLow.get("contents").asArray()[0].get("parts").asArray();
+        EXPECT_EQ(parts.size(), static_cast<size_t>(2));
+        EXPECT_EQ(parts[1].get("inlineData").get("mimeType").asString(), std::string("image/jpeg"));
+
+        req.imageDetail = nullptr;
+        JsonValue pVisMed = buildGeminiNativePayload(req);
+        EXPECT_EQ(pVisMed.get("generationConfig").get("mediaResolution").asString(), std::string("MEDIA_RESOLUTION_MEDIUM"));
+
+        req.model = "gemini-2.5-flash";
+        JsonValue p25 = buildGeminiNativePayload(req);
+        EXPECT_EQ(p25.get("generationConfig").get("thinkingConfig").get("thinkingBudget").asInt(-1), 0);
+
+        req.model = "gemini-2.5-pro";
+        JsonValue p25Pro = buildGeminiNativePayload(req);
+        EXPECT_EQ(p25Pro.get("generationConfig").get("thinkingConfig").get("thinkingBudget").asInt(-1), 128);
+    }
+
+    // 4b. Gemini Native response parser (skips thought parts + parses usageMetadata)
+    {
+        const std::string gemResp = R"({
+            "candidates":[{"content":{"parts":[
+                {"thought":true,"text":"internal reasoning"},
+                {"text":"{\"word\":\"prompt\",\"context_meaning\":\"提示\",\"in_sentence\":false,\"sentence\":\"\",\"translation\":\"\",\"highlight_in_translation\":\"\"}"}
+            ]},"finishReason":"STOP"}],
+            "usageMetadata":{"promptTokenCount":302,"candidatesTokenCount":61,"cachedContentTokenCount":120,
+                "promptTokensDetails":[{"modality":"TEXT","tokenCount":29},{"modality":"IMAGE","tokenCount":273}]}
+        })";
+        std::string txt, usage, err;
+        EXPECT_TRUE(parseGeminiNativeResponse(gemResp, txt, usage, err));
+        EXPECT_TRUE(txt.find("internal reasoning") == std::string::npos);
+        EXPECT_TRUE(txt.find("\"word\":\"prompt\"") != std::string::npos);
+        EXPECT_EQ(usage, std::string("in=302(img=273) out=61 cached=120"));
+
+        const std::string gemBlocked = R"({"promptFeedback":{"blockReason":"SAFETY"}})";
+        EXPECT_TRUE(!parseGeminiNativeResponse(gemBlocked, txt, usage, err));
+        EXPECT_TRUE(err.find("SAFETY") != std::string::npos);
+    }
+
+    // 4c. OpenAI Native payload (Structured Outputs strict json_schema + GPT-5 reasoning rules)
+    {
+        ChatCallRequest req;
+        req.endpoint = "https://api.openai.com/v1/chat/completions";
+        req.model = "gpt-4o-mini";
+        req.systemPrompt = "sys";
+        req.userText = "usr";
+        req.jpegImage = &dummyJpeg;
+        req.imageDetail = "low";
+        req.schema = AiJsonSchemaKind::HoverExplain;
+        req.maxTokens = 512;
+
+        JsonValue p4o = buildOpenAiCompatiblePayload(req, CloudConnectorKind::OpenAiNative);
+        EXPECT_EQ(p4o.get("max_tokens").asInt(), 512);
+        EXPECT_TRUE(!p4o.has("max_completion_tokens") && !p4o.has("reasoning_effort"));
+        EXPECT_EQ(p4o.get("response_format").get("type").asString(), std::string("json_schema"));
+        EXPECT_TRUE(p4o.get("response_format").get("json_schema").get("strict").asBool());
+        EXPECT_TRUE(!p4o.get("response_format").get("json_schema").get("schema").get("additionalProperties").asBool(true));
+        EXPECT_EQ(p4o.get("messages").asArray()[1].get("content").asArray()[1].get("image_url").get("detail").asString(),
+                  std::string("low"));
+
+        req.model = "gpt-5-mini";
+        JsonValue p5 = buildOpenAiCompatiblePayload(req, CloudConnectorKind::OpenAiNative);
+        EXPECT_EQ(p5.get("max_completion_tokens").asInt(), 512);
+        EXPECT_TRUE(!p5.has("max_tokens") && !p5.has("temperature"));
+        EXPECT_EQ(p5.get("reasoning_effort").asString(), std::string("minimal"));
+        EXPECT_EQ(p5.get("response_format").get("type").asString(), std::string("json_schema"));
+    }
+
+    // 4d. DeepSeek Specialized payload (text-only strips images + reasoner handling + cache usage)
+    {
+        ChatCallRequest req;
+        req.endpoint = "https://api.deepseek.com/v1/chat/completions";
+        req.model = "deepseek-chat";
+        req.systemPrompt = "sys";
+        req.userText = "usr";
+        req.jpegImage = &dummyJpeg; // Must be stripped!
+        req.schema = AiJsonSchemaKind::HoverExplain;
+        req.maxTokens = 512;
+
+        JsonValue pDs = buildOpenAiCompatiblePayload(req, CloudConnectorKind::DeepSeek);
+        EXPECT_TRUE(pDs.get("messages").asArray()[1].get("content").isString());
+        EXPECT_EQ(pDs.get("response_format").get("type").asString(), std::string("json_object"));
+        EXPECT_TRUE(!pDs.has("reasoning_effort"));
+
+        req.model = "deepseek-reasoner";
+        JsonValue pDsR = buildOpenAiCompatiblePayload(req, CloudConnectorKind::DeepSeek);
+        EXPECT_TRUE(pDsR.get("max_tokens").asInt() >= 1024);
+        EXPECT_TRUE(!pDsR.has("temperature") && !pDsR.has("response_format"));
+
+        const std::string dsResp = R"({"choices":[{"message":{"content":"{\"ok\":true}"}}],"usage":{"prompt_tokens":100,"completion_tokens":20,"prompt_cache_hit_tokens":80}})";
+        std::string txt, usage, err;
+        EXPECT_TRUE(parseOpenAiChatResponse(dsResp, txt, usage, err));
+        EXPECT_EQ(usage, std::string("in=100 out=20 cached=80"));
+    }
+
+    // 5. Pool reset is safe even when called multiple times
+    httpResetConnectionPool();
+    httpResetConnectionPool();
 }

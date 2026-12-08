@@ -10,9 +10,11 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <string>
 
 namespace hoverdict {
 
@@ -42,21 +44,52 @@ public:
     void handleOfflineReady(std::unique_ptr<OfflinePayload> off);
     void handleLookupMissed(uint64_t reqId, bool captureFailed);
     void handleAiResult(std::unique_ptr<AiPayload> ai);
-    void handleAiDone(uint64_t reqId, bool hideIfBlank);
+    void handleAiDone(uint64_t reqId, bool hideIfBlank, const std::string& errorMessage = "");
 
     void triggerPreviewCard(std::function<void(BoundedTaskWorker::Task)> enqueueBg);
 
 private:
+    struct AiGate {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool released = false;
+        bool cancelled = false;
+
+        void release() {
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                released = true;
+            }
+            cv.notify_all();
+        }
+        void cancel() {
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                cancelled = true;
+            }
+            cv.notify_all();
+        }
+        bool waitUntilReleasedOrCancelled(const std::atomic<bool>& cancelFlag) {
+            std::unique_lock<std::mutex> lock(mu);
+            cv.wait(lock, [&]() {
+                return released || cancelled || cancelFlag.load(std::memory_order_acquire);
+            });
+            return released && !cancelled && !cancelFlag.load(std::memory_order_acquire);
+        }
+    };
+
     struct LookupJob {
         uint64_t reqId = 0;
         int cursorX = 0;
         int cursorY = 0;
         AppConfig cfgSnap;
         std::shared_ptr<std::atomic<bool>> cancelFlag;
+        std::shared_ptr<AiGate> aiGate; // Non-null for CloudApi prefetch: waits for hold confirm before calling API
     };
 
     void resetPrefetchState(bool armed);
-    uint64_t startLookupAt(int cursorX, int cursorY);
+    void releaseActiveAiGate();
+    uint64_t startLookupAt(int cursorX, int cursorY, bool deferCloudAi);
     void executeLookupJob(const LookupJob& job);
     void presentOfflinePayload(const OfflinePayload& p);
     void applyAiPayload(const AiPayload& p);
@@ -67,6 +100,7 @@ private:
     std::atomic<uint64_t> currentReqId_{ 0 };
     std::mutex cancelMu_;
     std::shared_ptr<std::atomic<bool>> activeCancel_;
+    std::shared_ptr<AiGate> activeAiGate_;
 
     uint64_t prefetchReqId_ = 0;
     std::chrono::steady_clock::time_point prefetchStartTime_{};
@@ -79,6 +113,7 @@ private:
     std::unique_ptr<AiPayload> bufferedAi_;
     bool bufferedAiDone_ = false;
     bool bufferedAiDoneHideIfBlank_ = false;
+    std::string bufferedAiDoneError_;
 };
 
 } // namespace hoverdict

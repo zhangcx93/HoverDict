@@ -30,6 +30,18 @@ bool shouldReplaceOcrWordWithAiWord(const std::string& ocrWord,
                                     const std::string& aiWord,
                                     const std::string& aiSentence = "");
 
+// Returns false for known text-only cloud endpoints (such as api.deepseek.com) so vision crops
+// are skipped cleanly instead of triggering HTTP 400 image rejections.
+bool endpointSupportsVision(const std::string& endpoint);
+
+// Decides whether a Cloud API hover lookup needs a screenshot attached.
+// Returns false (fast text-only path) only when OCR confidently recognized a dictionary word
+// inside a clean prose sentence in a normal app window; returns true for UI labels, games,
+// desktop/taskbar, OCR misses, unknown/garbled words, or provisional CJK single characters.
+bool shouldAttachVisionForCloudLookup(const OcrHit& hit,
+                                      bool offlineDictFound,
+                                      const ScreenContext& ctx);
+
 // Formats OS window/app/desktop context and nearby OCR UI labels into concise prompt metadata.
 std::string formatScreenContextForPrompt(const ScreenContext* screenCtx,
                                          const std::vector<std::string>& nearbyUiTexts);

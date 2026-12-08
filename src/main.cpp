@@ -1,4 +1,5 @@
 #include "ai/ai_client.h"
+#include "ai/http_client.h"
 #include "ai/local_runtime.h"
 #include "ai/model_manager.h"
 #include "app/app_types.h"
@@ -213,7 +214,7 @@ private:
                 case UiEvent::Kind::OfflineReady: lookup_.handleOfflineReady(std::move(ev.offline)); break;
                 case UiEvent::Kind::LookupMissed: lookup_.handleLookupMissed(ev.requestId, ev.flag); break;
                 case UiEvent::Kind::AiResult:     lookup_.handleAiResult(std::move(ev.ai)); break;
-                case UiEvent::Kind::AiDone:       lookup_.handleAiDone(ev.requestId, ev.flag); break;
+                case UiEvent::Kind::AiDone:       lookup_.handleAiDone(ev.requestId, ev.flag, ev.text); break;
                 case UiEvent::Kind::MainAiResult:
                     if (ev.ai) mainWnd_.applyAiResult(ev.ai->requestId, ev.ai->result);
                     break;
@@ -378,6 +379,7 @@ private:
         localRuntime_.requestStop();
         stopWorkers();
         localRuntime_.stopManagedLlama();
+        httpResetConnectionPool();
         tts_.stop();
         onboarding_.close();
         settings_.close();

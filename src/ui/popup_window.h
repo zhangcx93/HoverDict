@@ -41,7 +41,7 @@ public:
     void showVisionFallbackPending(uint64_t requestId, const CapturedImage& capInfo, const AppConfig& cfg);
 
     void applyAiResult(uint64_t requestId, const AiExplainResult& ai, const DictEntry* correctedDict = nullptr);
-    void finishAiPending(uint64_t requestId, bool hideIfBlank = false);
+    void finishAiPending(uint64_t requestId, bool hideIfBlank = false, const std::string& errorMessage = "");
 
     void setSpeaking(uint64_t gen, bool speaking);
     void speakWord();
@@ -98,6 +98,7 @@ private:
     void buildOfflineLayouts();
     void rebuildEmptyHintLayout();
     void buildOnlineLayouts();
+    void buildAiErrorLayout();
     void renderFrame(bool isRetry = false);
 
     HWND hwnd_ = nullptr;
@@ -164,9 +165,10 @@ private:
     Microsoft::WRL::ComPtr<IDWriteTextLayout> layHeadword_, layLemma_, layPhonetic_, layTags_, layEmptyHint_;
     ui::DictSenseBlock senseBlock_;
 
-    Microsoft::WRL::ComPtr<IDWriteTextLayout> layAiHeader_, layAiProvider_, layContextMeaning_;
+    Microsoft::WRL::ComPtr<IDWriteTextLayout> layAiHeader_, layAiProvider_, layContextMeaning_, layAiError_;
     ui::BilingualSentenceBlock sentenceBlock_;
-    float aiHeaderY_ = 0.0f, aiHeaderMidY_ = 0.0f, contextMeaningY_ = 0.0f, sentenceBoxY_ = 0.0f;
+    std::string aiErrorText_;
+    float aiHeaderY_ = 0.0f, aiHeaderMidY_ = 0.0f, contextMeaningY_ = 0.0f, sentenceBoxY_ = 0.0f, aiErrorY_ = 0.0f;
 };
 
 } // namespace hoverdict

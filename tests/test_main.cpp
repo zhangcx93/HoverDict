@@ -20,6 +20,7 @@ int main() {
     testLayoutEngineInvariants();
     testNonBlockingUiSourceInvariants();
     testNonBlockingRuntimeHelpers();
+    testCloudApiOptimizations();
     testI18nAndDefaults();
     testMultilingualConfigRoundTrip();
     testStartupConfigAndRegistry();

@@ -23,15 +23,23 @@ constexpr float kPosPillH = 18.0f, kPosGap = 10.0f, kSenseRowGap = 5.0f;
 void PopupWindow::rebuildEmptyHintLayout() {
     layEmptyHint_.Reset();
     const float contentW = placement_.cardWidthDip - kPadX * 2.0f;
-    StrId sid = visionFallbackPending_
-        ? (aiPending_ ? StrId::PopupFallbackLoading : StrId::PopupFallbackFailed)
-        : (aiPending_ ? StrId::PopupNotFoundFetching : StrId::PopupNotFound);
-    std::wstring msg = trW(uiLang_, sid);
+    std::wstring msg;
+    if (!aiPending_ && !aiErrorText_.empty()) {
+        msg = trFmtW(uiLang_, StrId::PopupAiErrorFmt, utf8ToWide(aiErrorText_));
+    } else {
+        StrId sid = visionFallbackPending_
+            ? (aiPending_ ? StrId::PopupFallbackLoading : StrId::PopupFallbackFailed)
+            : (aiPending_ ? StrId::PopupNotFoundFetching : StrId::PopupNotFound);
+        msg = trW(uiLang_, sid);
+    }
     surf_.dwrite()->CreateTextLayout(msg.c_str(), static_cast<UINT32>(msg.size()), dictFmt_.def.Get(),
                                      std::max(120.0f, contentW - 18.0f), 80.0f, &layEmptyHint_);
     DWRITE_TEXT_METRICS em{};
     if (layEmptyHint_) layEmptyHint_->GetMetrics(&em);
     emptyHintH_ = std::max(kLineDef, em.height);
+    if (!hasOfflineContent_ && !hasAi_) {
+        offlineContentH_ = totalContentH_ = emptyHintY_ + emptyHintH_ + kPadBottom;
+    }
 }
 
 void PopupWindow::buildOfflineLayouts() {
@@ -205,6 +213,24 @@ void PopupWindow::buildOnlineLayouts() {
     totalContentH_ = sentenceBoxY_ + sentenceBlock_.boxH + kPadBottom;
 }
 
+void PopupWindow::buildAiErrorLayout() {
+    layAiError_.Reset();
+    aiErrorY_ = 0.0f;
+    if (!hasOfflineContent_ || hasAi_ || aiPending_ || aiErrorText_.empty()) {
+        totalContentH_ = offlineContentH_;
+        return;
+    }
+    IDWriteFactory* dw = surf_.dwrite();
+    const float contentW = placement_.cardWidthDip - kPadX * 2.0f;
+    aiErrorY_ = onlineStartY_ + 10.0f;
+    std::wstring msg = trFmtW(uiLang_, StrId::PopupAiErrorFmt, utf8ToWide(aiErrorText_));
+    dw->CreateTextLayout(msg.c_str(), static_cast<UINT32>(msg.size()), dictFmt_.meta.Get(),
+                         std::max(120.0f, contentW - 16.0f), 64.0f, &layAiError_);
+    DWRITE_TEXT_METRICS m{};
+    if (layAiError_) layAiError_->GetMetrics(&m);
+    totalContentH_ = aiErrorY_ + std::max(16.0f, m.height) + kPadBottom;
+}
+
 void PopupWindow::renderFrame(bool isRetry) {
     if (!hwnd_ || !visible_) return;
     if (!surf_.beginDraw(placement_.surfaceWidthPx, placement_.surfaceHeightPx,
@@ -290,7 +316,8 @@ void PopupWindow::renderFrame(bool isRetry) {
             rt->CreateSolidColorBrush(ui::withAlpha(pal.textMuted, hintAlpha), &hintBr);
             ui::drawStatusDotHint(rt, kPadX, emptyHintY_ + hintSlideY, layEmptyHint_.Get(), kFontDef, 4.0f, 14.0f,
                                   aiPending_ ? ui::withAlpha(pal.accent, hintAlpha * dotPulse)
-                                             : ui::withAlpha(pal.textMuted, hintAlpha * 0.65f),
+                                             : (!aiErrorText_.empty() ? ui::withAlpha(pal.warning, hintAlpha * 0.90f)
+                                                                      : ui::withAlpha(pal.textMuted, hintAlpha * 0.65f)),
                                   hintBr.Get());
         }
     }
@@ -325,6 +352,12 @@ void PopupWindow::renderFrame(bool isRetry) {
                                     hoverSentenceSpeaker_, speaker_.isSentencePulsing(), speakPulse_);
             }
         }
+    } else if (hasOfflineContent_ && !aiPending_ && layAiError_) {
+        ComPtr<ID2D1SolidColorBrush> divBr;
+        rt->CreateSolidColorBrush(pal.divider, &divBr);
+        rt->DrawLine(D2D1::Point2F(kPadX, onlineStartY_), D2D1::Point2F(cardW - kPadX, onlineStartY_), divBr.Get(), 1.0f);
+        ui::drawStatusDotHint(rt, kPadX, aiErrorY_, layAiError_.Get(), kFontMeta, 3.5f, 12.0f,
+                              ui::withAlpha(pal.warning, 0.88f), textMutedBr.Get());
     }
 
     // ---- 4) SCROLL FADE CUES, SCROLLBAR & SHIMMER OVERLAY ----

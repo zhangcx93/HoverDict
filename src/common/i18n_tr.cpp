@@ -50,6 +50,7 @@ static constexpr StrOverride kTrTable[] = {
     { StrId::PopupFallbackLoading, "Yapay zeka ile kelime ve bağlam tanınıyor..." },
     { StrId::PopupFallbackFailed, "İmleçteki kelime tanınamadı (AI kullanılamıyor)" },
     { StrId::PopupFallbackTitle, "Tanınıyor..." },
+    { StrId::PopupAiErrorFmt, "AI kullanılamıyor · {0}" },
     { StrId::MainSearchCue, "Aramak veya çevirmek için kelime ya da cümle yazın..." },
     { StrId::MainHoverPaused, "Üzerine Gelme: Duraklatıldı" },
     { StrId::MainHoverActiveFmt, "Etkin: {0} · {1}ms" },

@@ -67,6 +67,16 @@ void LookupOrchestrator::stop() {
 void LookupOrchestrator::cancelActive() {
     std::lock_guard<std::mutex> lock(cancelMu_);
     if (activeCancel_) activeCancel_->store(true, std::memory_order_release);
+    if (activeAiGate_) activeAiGate_->cancel();
+}
+
+void LookupOrchestrator::releaseActiveAiGate() {
+    std::shared_ptr<AiGate> gate;
+    {
+        std::lock_guard<std::mutex> lock(cancelMu_);
+        gate = activeAiGate_;
+    }
+    if (gate) gate->release();
 }
 
 void LookupOrchestrator::resetPrefetchState(bool armed) {
@@ -78,17 +88,22 @@ void LookupOrchestrator::resetPrefetchState(bool armed) {
     bufferedAi_.reset();
     bufferedAiDone_ = false;
     bufferedAiDoneHideIfBlank_ = false;
+    bufferedAiDoneError_.clear();
 }
 
-uint64_t LookupOrchestrator::startLookupAt(int cursorX, int cursorY) {
+uint64_t LookupOrchestrator::startLookupAt(int cursorX, int cursorY, bool deferCloudAi) {
     uint64_t reqId = ++currentReqId_;
     auto cancelFlag = std::make_shared<std::atomic<bool>>(false);
+    const bool useCloudGate = deferCloudAi && (deps_.cfg->ai.effectiveProvider() == AiProvider::CloudApi);
+    auto aiGate = useCloudGate ? std::make_shared<AiGate>() : nullptr;
     {
         std::lock_guard<std::mutex> lock(cancelMu_);
         if (activeCancel_) activeCancel_->store(true, std::memory_order_release);
+        if (activeAiGate_) activeAiGate_->cancel();
         activeCancel_ = cancelFlag;
+        activeAiGate_ = aiGate;
     }
-    worker_.submit(LookupJob{ reqId, cursorX, cursorY, *deps_.cfg, std::move(cancelFlag) });
+    worker_.submit(LookupJob{ reqId, cursorX, cursorY, *deps_.cfg, std::move(cancelFlag), std::move(aiGate) });
     return reqId;
 }
 
@@ -98,7 +113,7 @@ void LookupOrchestrator::beginPrefetchAt(int cursorX, int cursorY) {
     prefetchStartTime_ = std::chrono::steady_clock::now();
     prefetchCursorX_ = cursorX;
     prefetchCursorY_ = cursorY;
-    prefetchReqId_ = startLookupAt(cursorX, cursorY);
+    prefetchReqId_ = startLookupAt(cursorX, cursorY, /*deferCloudAi=*/true);
 }
 
 void LookupOrchestrator::cancelPrefetch() {
@@ -131,6 +146,8 @@ void LookupOrchestrator::onHoldTriggeredAt(int cursorX, int cursorY) {
             uint64_t reqId = prefetchReqId_;
             prefetchReqId_ = 0;
             uiArmed_ = true;
+            // Release hold-gated Cloud API call now that user confirmed the lookup hold.
+            releaseActiveAiGate();
             if (bufferedOffline_) {
                 logInfo("Hold threshold reached -> instant popup from prefetched result (0ms UI delay)");
                 auto off = std::move(bufferedOffline_);
@@ -145,10 +162,11 @@ void LookupOrchestrator::onHoldTriggeredAt(int cursorX, int cursorY) {
                 if (!(off->isVisionFallbackPending && !ai && bufferedAiDone_ && bufferedAiDoneHideIfBlank_)) {
                     presentOfflinePayload(*off);
                     if (ai) applyAiPayload(*ai);
-                    else if (bufferedAiDone_) deps_.popup->finishAiPending(reqId, bufferedAiDoneHideIfBlank_);
+                    else if (bufferedAiDone_) deps_.popup->finishAiPending(reqId, bufferedAiDoneHideIfBlank_, bufferedAiDoneError_);
                 }
                 bufferedAiDone_ = false;
                 bufferedAiDoneHideIfBlank_ = false;
+                bufferedAiDoneError_.clear();
             } else if (!prefetchMissed_) {
                 logInfo("Hold threshold reached -> awaiting in-flight prefetch result");
             }
@@ -161,7 +179,7 @@ void LookupOrchestrator::onHoldTriggeredAt(int cursorX, int cursorY) {
     logInfo("Hover trigger at (" + std::to_string(cursorX) + ", " + std::to_string(cursorY) + ")");
     deps_.wordHighlight->cancelUnarmed(0);
     resetPrefetchState(true);
-    startLookupAt(cursorX, cursorY);
+    startLookupAt(cursorX, cursorY, /*deferCloudAi=*/false);
 }
 
 void LookupOrchestrator::onPopupDismissed(bool isEscape) {
@@ -203,13 +221,14 @@ void LookupOrchestrator::handleAiResult(std::unique_ptr<AiPayload> ai) {
     else bufferedAi_ = std::move(ai);
 }
 
-void LookupOrchestrator::handleAiDone(uint64_t reqId, bool hideIfBlank) {
+void LookupOrchestrator::handleAiDone(uint64_t reqId, bool hideIfBlank, const std::string& errorMessage) {
     if (reqId != currentReqId_.load()) return;
     if (uiArmed_) {
-        deps_.popup->finishAiPending(reqId, hideIfBlank);
+        deps_.popup->finishAiPending(reqId, hideIfBlank, errorMessage);
     } else {
         bufferedAiDone_ = true;
         bufferedAiDoneHideIfBlank_ = hideIfBlank;
+        bufferedAiDoneError_ = errorMessage;
     }
 }
 
@@ -253,12 +272,13 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
             deps_.postUiEvent(std::move(ev));
         }
     };
-    auto postAiDone = [&](bool hideIfBlank) {
+    auto postAiDone = [&](bool hideIfBlank, const std::string& errorMessage = "") {
         if (!cancelFlag->load(std::memory_order_acquire)) {
             UiEvent ev;
             ev.kind = UiEvent::Kind::AiDone;
             ev.requestId = reqId;
             ev.flag = hideIfBlank;
+            ev.text = errorMessage;
             deps_.postUiEvent(std::move(ev));
         }
     };
@@ -279,10 +299,13 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
     if (cancelFlag->load(std::memory_order_acquire)) return;
 
     const bool aiEnabled = (cfgSnap.ai.effectiveProvider() != AiProvider::Off);
+    const bool isCloudProvider = (cfgSnap.ai.effectiveProvider() == AiProvider::CloudApi);
+    const bool visionCapable = cfgSnap.ai.effectiveVisionEnabled() &&
+        (!isCloudProvider || endpointSupportsVision(cfgSnap.ai.effectivePrimaryEndpoint()));
 
     if (!hit.found) {
         bool uniform = isUniformNearCursor(img);
-        bool useVision = cfgSnap.ai.effectiveVisionEnabled();
+        bool useVision = visionCapable;
         logInfo("WinRT OCR found no word under cursor; trying Vision fallback=" +
                 std::string((aiEnabled && useVision && !uniform) ? "yes" : "no") +
                 (uniform ? " (uniform cursor patch)" : ""));
@@ -304,9 +327,18 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
             deps_.postUiEvent(std::move(ev));
         }
 
+        if (job.aiGate && !job.aiGate->waitUntilReleasedOrCancelled(*cancelFlag)) {
+            return;
+        }
+
+        const bool isCloud = (cfgSnap.ai.effectiveProvider() == AiProvider::CloudApi);
+        const int cropMaxW = isCloud ? 768 : 1152;
+        const int cropMaxH = isCloud ? 480 : 720;
+        const int cropJpegQ = isCloud ? 75 : 85;
+
         std::vector<uint8_t> jpeg;
         bool encoded = ScreenCapture::encodeRoiWithCursorMarkerJpeg(
-            img, jpeg, 1152, 85, nullptr, VlmCropMode::VisionFallback, 720);
+            img, jpeg, cropMaxW, cropJpegQ, nullptr, VlmCropMode::VisionFallback, cropMaxH);
         if (!encoded || cancelFlag->load(std::memory_order_acquire)) {
             postAiDone(false);
             return;
@@ -328,7 +360,7 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
             ev.ai = std::move(aip);
             deps_.postUiEvent(std::move(ev));
         } else {
-            postAiDone(aiRes.ok);
+            postAiDone(aiRes.ok, aiRes.ok ? "" : aiRes.errorMessage);
         }
         return;
     }
@@ -364,19 +396,30 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
 
     if (!aiEnabled || cancelFlag->load(std::memory_order_acquire)) return;
 
+    if (job.aiGate && !job.aiGate->waitUntilReleasedOrCancelled(*cancelFlag)) {
+        return;
+    }
+
+    const bool isCloud = isCloudProvider;
+    const bool attachVision = visionCapable &&
+        (!isCloud || shouldAttachVisionForCloudLookup(hit, initialDictMeta.found, img.context));
+
     std::vector<uint8_t> jpeg;
-    if (cfgSnap.ai.effectiveVisionEnabled()) {
+    if (attachVision) {
         const VlmCropMode cropMode = hit.hasSentenceContext ? VlmCropMode::ProseParagraph : VlmCropMode::VisualScene;
         const RectI* focusRect = (cropMode == VlmCropMode::ProseParagraph && !hit.paragraphRect.empty())
             ? &hit.paragraphRect : nullptr;
-        ScreenCapture::encodeRoiWithCursorMarkerJpeg(img, jpeg, 1152, 85, focusRect, cropMode, 720);
+        const int cropMaxW = isCloud ? 768 : 1152;
+        const int cropMaxH = isCloud ? 480 : 720;
+        const int cropJpegQ = isCloud ? 75 : 85;
+        ScreenCapture::encodeRoiWithCursorMarkerJpeg(img, jpeg, cropMaxW, cropJpegQ, focusRect, cropMode, cropMaxH);
     }
 
     AiExplainResult aiRes = AiClient::explainAndTranslate(cfgSnap, hit, jpeg, cancelFlag.get(), &img.context);
     if (cancelFlag->load(std::memory_order_acquire)) return;
 
     if (!aiRes.ok) {
-        postAiDone(false);
+        postAiDone(false, aiRes.errorMessage);
         return;
     }
 

@@ -131,10 +131,10 @@ inline const std::vector<EndpointPreset>& externalPresets() {
 
 inline const std::vector<EndpointPreset>& cloudPresets() {
     static const std::vector<EndpointPreset> kPresets = {
-        { L"OpenAI",     "https://api.openai.com/v1/chat/completions",                                 "gpt-4o-mini" },
-        { L"Gemini",     "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",   "gemini-2.5-flash" },
-        { L"DeepSeek",   "https://api.deepseek.com/v1/chat/completions",                               "deepseek-chat" },
-        { L"OpenRouter", "https://openrouter.ai/api/v1/chat/completions",                              "google/gemini-2.5-flash" }
+        { L"OpenAI",     "https://api.openai.com/v1/chat/completions",             "gpt-4o-mini" },
+        { L"Gemini",     "https://generativelanguage.googleapis.com/v1beta",       "gemini-3.5-flash-lite" },
+        { L"DeepSeek",   "https://api.deepseek.com/v1/chat/completions",           "deepseek-chat" },
+        { L"OpenRouter", "https://openrouter.ai/api/v1/chat/completions",          "google/gemini-3.5-flash-lite" }
     };
     return kPresets;
 }

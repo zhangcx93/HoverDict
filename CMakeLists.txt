@@ -44,6 +44,7 @@ add_library(hoverdict_core STATIC
     src/ai/highlight_matcher.cpp
     src/ai/highlight_reconcile.cpp
     src/ai/ai_protocol.cpp
+    src/ai/ai_connectors.cpp
     src/ai/ai_client.cpp
     src/ai/hardware_probe.cpp
     src/ai/local_runtime.cpp

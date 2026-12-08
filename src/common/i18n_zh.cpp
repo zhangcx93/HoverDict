@@ -50,6 +50,7 @@ static constexpr ZhOverride kZhTable[] = {
     { StrId::PopupFallbackLoading, "正在使用 AI 视觉识别词汇与语境…", "正在使用 AI 視覺辨識詞彙與語境…" },
     { StrId::PopupFallbackFailed, "无法识别光标处词汇（AI 不可用）", "無法辨識游標處詞彙（AI 不可用）" },
     { StrId::PopupFallbackTitle, "正在识别…", "辨識中…" },
+    { StrId::PopupAiErrorFmt, "AI 暂不可用 · {0}", "AI 暫不可用 · {0}" },
     { StrId::MainSearchCue, "输入单词或句子进行查词 / 翻译...", "輸入單字或句子以查詢 / 翻譯..." },
     { StrId::MainHoverPaused, "取词：已暂停", "取詞：已暫停" },
     { StrId::MainHoverActiveFmt, "取词：{0} · {1}ms", "取詞：{0} · {1}ms" },

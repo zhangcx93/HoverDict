@@ -54,6 +54,7 @@ void testAsyncHttpInstantCancel();
 void testModelCatalogAndManager();
 void testExclusiveProvidersAndHardwareAccel();
 void testNonBlockingRuntimeHelpers();
+void testCloudApiOptimizations();
 
 // Input, Audio & UI Core (test_input_audio.cpp, test_ui_core.cpp)
 void testHotkeyMonitorReliability();
