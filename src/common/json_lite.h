@@ -32,7 +32,6 @@ public:
     static JsonValue object() { return JsonValue(Object{}); }
     static JsonValue array()  { return JsonValue(Array{}); }
 
-    Type type() const { return type_; }
     bool isNull() const   { return type_ == Type::Null; }
     bool isBool() const   { return type_ == Type::Bool; }
     bool isNumber() const { return type_ == Type::Number; }
@@ -55,10 +54,6 @@ public:
     Array& asArrayMut() {
         if (!isArray()) { type_ = Type::Array; arrVal_.clear(); }
         return arrVal_;
-    }
-    const Object& asObject() const {
-        static const Object kEmpty;
-        return isObject() ? objVal_ : kEmpty;
     }
     Object& asObjectMut() {
         if (!isObject()) { type_ = Type::Object; objVal_.clear(); }

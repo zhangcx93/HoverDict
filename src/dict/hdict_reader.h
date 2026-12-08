@@ -1,12 +1,10 @@
 #pragma once
 
 #include "common/types.h"
+#include "dict/dict_codec.h"
 #include <windows.h>
 #include <cstdint>
-#include <list>
-#include <mutex>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 namespace hoverdict {
@@ -39,10 +37,10 @@ struct HdictBlockMeta {
 #pragma pack(pop)
 
 // Memory-mapped, block-compressed binary dictionary reader (<0.05ms lookup).
-class HdictReader {
+class HdictReader : public IDictReader {
 public:
     HdictReader() = default;
-    ~HdictReader();
+    ~HdictReader() override;
 
     HdictReader(const HdictReader&) = delete;
     HdictReader& operator=(const HdictReader&) = delete;
@@ -50,11 +48,11 @@ public:
     bool open(const std::wstring& path);
     void close();
     bool isOpen() const { return view_ != nullptr; }
-    const std::string& name() const { return dictName_; }
-    uint32_t entryCount() const { return header_.numEntries; }
+    const std::string& name() const override { return dictName_; }
+    size_t entryCount() const override { return header_.numEntries; }
 
     // Exact lowercase key lookup (thread-safe).
-    bool lookupExact(const std::string& lowerKey, DictEntry& outEntry) const;
+    bool lookupExact(const std::string& lowerKey, DictEntry& outEntry) const override;
 
 private:
     bool readBlock(uint32_t blockIdx, std::vector<uint8_t>& outBlock) const;
@@ -70,10 +68,8 @@ private:
     const HdictBlockMeta* blocks_ = nullptr;
     std::string dictName_ = "ECDICT";
 
-    // Tiny 16-block LRU cache for decompressed 8KB blocks
-    mutable std::mutex cacheMu_;
-    mutable std::list<uint32_t> lruOrder_;
-    mutable std::unordered_map<uint32_t, std::pair<std::vector<uint8_t>, std::list<uint32_t>::iterator>> cache_;
+    // 24-block LRU cache for decompressed 8KB blocks
+    BlockLruCache<uint32_t, 24> cache_;
 };
 
 // Helper used by DictManager and HdictReader to parse ECDICT newline-separated translation text

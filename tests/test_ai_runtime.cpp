@@ -1,0 +1,357 @@
+#include "test_harness.h"
+
+#include "ai/http_client.h"
+#include "ai/local_runtime.h"
+#include "ai/model_manager.h"
+#include "common/config.h"
+#include "common/utf8.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <fstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+using namespace hoverdict;
+
+void testAsyncHttpInstantCancel() {
+    std::atomic<bool> cancel{ false };
+    std::thread canceller([&cancel]() {
+        Sleep(40);
+        cancel.store(true, std::memory_order_release);
+    });
+    auto t0 = std::chrono::steady_clock::now();
+    HttpResponse r = httpGet("http://127.0.0.1:59997/health", "", 5000, &cancel);
+    double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    canceller.join();
+    EXPECT_TRUE(!r.ok());
+    EXPECT_TRUE(ms < 450.0);
+    std::cout << "Async HTTP cancel latency: " << ms << " ms (" << r.error << ")\n";
+}
+
+void testModelCatalogAndManager() {
+    const auto& cat = getOfficialModelCatalog();
+    EXPECT_TRUE(cat.size() >= 8);
+    int vlmCount = 0, mtCount = 0;
+    for (const auto& s : cat) {
+        EXPECT_TRUE(!s.id.empty() && !s.displayName.empty() && s.hfRepo.find('/') != std::string::npos);
+        EXPECT_TRUE(!s.ggufFile.empty() && s.approxStorageBytes > 500ULL * 1024ULL * 1024ULL && s.estVramGb > 0.5f);
+        if (s.role == ModelRole::VisionAndTranslate) { EXPECT_TRUE(!s.mmprojFile.empty()); ++vlmCount; }
+        else ++mtCount;
+    }
+    EXPECT_TRUE(vlmCount >= 4 && mtCount >= 3);
+    EXPECT_TRUE(findOfficialModelById("qwen3.5-9b-q4_k_m") != nullptr);
+    EXPECT_TRUE(findOfficialModelById("hy-mt3-7b-q4_k_m") != nullptr);
+    EXPECT_TRUE(isDedicatedMtModelName("Hy-MT3-7B-Q4_K_M"));
+    EXPECT_TRUE(!isDedicatedMtModelName("Qwen3.5-9B-Q4_K_M"));
+
+    std::string repo, qh;
+    parseMarketInput("https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/tree/main", repo, qh);
+    EXPECT_EQ(repo, std::string("unsloth/Qwen3.5-9B-GGUF"));
+    EXPECT_EQ(qh, std::string(""));
+
+    parseMarketInput("https://hf-mirror.com/tencent/Hy-MT3-7B-GGUF:Q8_0", repo, qh);
+    EXPECT_EQ(repo, std::string("tencent/Hy-MT3-7B-GGUF"));
+    EXPECT_EQ(qh, std::string("Q8_0"));
+
+    parseMarketInput("Hy-MT3", repo, qh);
+    EXPECT_EQ(repo, std::string("Hy-MT3"));
+    EXPECT_EQ(qh, std::string(""));
+
+    const std::string fakeTree = R"([
+        {"type":"file","path":"README.md","size":1024},
+        {"type":"file","path":"Qwen3.5-9B-Q8_0.gguf","size":9500000000},
+        {"type":"file","path":"Qwen3.5-9B-Q4_K_M.gguf","size":5680000000},
+        {"type":"file","path":"Qwen3.5-9B-Q6_K.gguf","size":7450000000},
+        {"type":"file","path":"Qwen3.5-9B-BF16-00001-of-00002.gguf","size":9000000000},
+        {"type":"file","path":"mtp-Qwen3.5-Q8_0.gguf","size":1000000000},
+        {"type":"file","path":"mmproj-F16.gguf","size":918000000},
+        {"type":"file","path":"mmproj-F32.gguf","size":1820000000}
+    ])";
+    MarketRepoInspect insp, inspHint;
+    EXPECT_TRUE(parseHfRepoTreeJson(fakeTree, "unsloth/Qwen3.5-9B-GGUF", "", insp));
+    EXPECT_EQ(insp.modelFiles.size(), static_cast<size_t>(3));
+    EXPECT_EQ(insp.mmprojFiles.size(), static_cast<size_t>(2));
+    EXPECT_EQ(insp.modelFiles[0].quantLabel, std::string("Q4_K_M"));
+    EXPECT_EQ(insp.mmprojFiles[0].filename, std::string("mmproj-F16.gguf"));
+
+    EXPECT_TRUE(parseHfRepoTreeJson(fakeTree, "unsloth/Qwen3.5-9B-GGUF", "Q6_K", inspHint));
+    EXPECT_EQ(inspHint.modelFiles[0].quantLabel, std::string("Q6_K"));
+
+    std::wstring tmpDir = tempTestDirW();
+    std::wstring testDir = tmpDir + L"hoverdict_modelmgr_test";
+    CreateDirectoryW(testDir.c_str(), nullptr);
+
+    auto writeDummy = [](const std::wstring& p, size_t nBytes) {
+        std::ofstream f(p, std::ios::binary | std::ios::trunc);
+        std::string payload(nBytes, 'X');
+        f.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+    };
+
+    writeDummy(testDir + L"\\Qwen3-VL-4B-Instruct-Q4_K_M.gguf", 4096);
+    writeDummy(testDir + L"\\mmproj-F16.gguf", 1024);
+
+    std::wstring mtDir = testDir + L"\\hy-mt3-7b-q4_k_m";
+    CreateDirectoryW(mtDir.c_str(), nullptr);
+    writeDummy(mtDir + L"\\Hy-MT3-7B-Q4_K_M.gguf", 8192);
+    {
+        std::ofstream mf(mtDir + L"\\model.json", std::ios::binary | std::ios::trunc);
+        mf << R"({"id":"hy-mt3-7b-q4_k_m","display_name":"Hy-MT3 7B","alias":"hy-mt3-7b","role":"translator","is_dedicated_mt":true,"source":"official","model_file":"Hy-MT3-7B-Q4_K_M.gguf","mmproj_file":""})";
+    }
+
+    std::wstring extFile = tmpDir + L"hoverdict_ext_custom.gguf";
+    writeDummy(extFile, 2048);
+
+    ModelManager mgr(testDir);
+    auto list = mgr.scanInstalledModels();
+    EXPECT_EQ(list.size(), static_cast<size_t>(2));
+    EXPECT_EQ(mgr.totalManagedStorageBytes(list), static_cast<uint64_t>(4096 + 1024 + 8192));
+
+    std::string manId, err;
+    EXPECT_TRUE(mgr.addManualModel("My Custom MT", wideToUtf8(extFile), "", ModelRole::TranslatorOnly, true, manId, err));
+    list = mgr.scanInstalledModels();
+    EXPECT_EQ(list.size(), static_cast<size_t>(3));
+
+    const InstalledModel *vm = nullptr, *tm = nullptr;
+    for (const auto& m : list) {
+        if (m.id == "qwen3-vl-4b") vm = &m;
+        if (m.id == "hy-mt3-7b-q4_k_m") tm = &m;
+    }
+    EXPECT_TRUE(vm != nullptr && vm->hasVision() && tm != nullptr && tm->isDedicatedMt);
+
+    AppConfig cfg;
+    ModelManager::applyLocalModelSelection(cfg, vm, tm);
+    EXPECT_EQ(cfg.ai.mode, std::string("local_split"));
+    EXPECT_TRUE(cfg.ai.managedLlama.autoStart && cfg.ai.managedLlama.translateAutoStart && cfg.ai.translateIsDedicatedMt);
+    EXPECT_EQ(cfg.ai.managedLlama.port, 18080);
+    EXPECT_EQ(cfg.ai.managedLlama.translatePort, 18081);
+
+    std::wstring cfgPath = testDir + L"\\test_cfg.json";
+    EXPECT_TRUE(saveConfig(cfgPath, cfg));
+    AppConfig loaded;
+    EXPECT_TRUE(loadConfig(cfgPath, loaded));
+    EXPECT_EQ(loaded.ai.mode, std::string("local_split"));
+    EXPECT_EQ(loaded.ai.activeVisionModelId, std::string("qwen3-vl-4b"));
+    EXPECT_EQ(loaded.ai.activeTranslateModelId, std::string("hy-mt3-7b-q4_k_m"));
+    EXPECT_TRUE(loaded.ai.translateIsDedicatedMt && loaded.ai.managedLlama == cfg.ai.managedLlama);
+    DeleteFileW(cfgPath.c_str());
+
+    uint64_t freed = 0;
+    EXPECT_TRUE(mgr.deleteModel("hy-mt3-7b-q4_k_m", true, &freed, err));
+    EXPECT_EQ(freed, static_cast<uint64_t>(8192));
+    EXPECT_TRUE(mgr.deleteModel(manId, false, &freed, err));
+    EXPECT_TRUE(GetFileAttributesW(extFile.c_str()) != INVALID_FILE_ATTRIBUTES);
+    EXPECT_TRUE(mgr.deleteModel("qwen3-vl-4b", true, &freed, err));
+    EXPECT_EQ(freed, static_cast<uint64_t>(4096 + 1024));
+    EXPECT_EQ(mgr.scanInstalledModels().size(), static_cast<size_t>(0));
+
+    DeleteFileW(extFile.c_str());
+    DeleteFileW((testDir + L"\\manual_models.json").c_str());
+    RemoveDirectoryW(testDir.c_str());
+}
+
+void testExclusiveProvidersAndHardwareAccel() {
+    const std::string mixedOut =
+        "Available devices:\n"
+        "  Vulkan0: NVIDIA GeForce RTX 4090 (24138 MiB, 23370 MiB free)\n"
+        "  HTP0: Qualcomm Hexagon NPU (8192 MiB, 7900 MiB free)\n"
+        "  OpenVINO_NPU: Intel(R) AI Boost NPU\n";
+    auto devs = parseLlamaListDevicesOutput(mixedOut);
+    EXPECT_EQ(devs.size(), static_cast<size_t>(3));
+    EXPECT_EQ(devs[0].id, std::string("Vulkan0"));
+    EXPECT_TRUE(devs[0].isGpu && !devs[0].isNpu);
+    EXPECT_EQ(devs[1].id, std::string("HTP0"));
+    EXPECT_TRUE(devs[1].isNpu && !devs[1].isGpu);
+    EXPECT_EQ(devs[2].id, std::string("OpenVINO_NPU"));
+    EXPECT_TRUE(devs[2].isNpu && !devs[2].isGpu);
+
+    HardwareAccelInventory invGpuOnly{ true, { devs[0] }, {} };
+    HardwareAccelInventory invBoth{ true, { devs[0], devs[1] }, {} };
+    HardwareAccelInventory invNone{ true, {}, {} };
+
+    ManagedLlamaConfig ml;
+    ml.gpuLayers = 99;
+    ml.flashAttn = "auto";
+
+    ml.accelMode = "auto";
+    auto rAuto = resolveAccelLaunch(ml, false, invBoth);
+    EXPECT_EQ(rAuto.effectiveBackend, std::string("GPU"));
+    EXPECT_EQ(rAuto.deviceArg, std::string("Vulkan0"));
+    EXPECT_EQ(rAuto.effectiveGpuLayers, 99);
+    EXPECT_TRUE(!rAuto.disableMmprojOffload && !rAuto.disableOpOffload);
+
+    ml.accelMode = "cpu";
+    auto rCpu = resolveAccelLaunch(ml, false, invBoth);
+    EXPECT_EQ(rCpu.effectiveBackend, std::string("CPU"));
+    EXPECT_EQ(rCpu.deviceArg, std::string("none"));
+    EXPECT_EQ(rCpu.effectiveGpuLayers, 0);
+    EXPECT_TRUE(rCpu.disableMmprojOffload && rCpu.disableOpOffload && ml.gpuLayers == 99);
+
+    ml.accelMode = "npu";
+    auto rNpuOk = resolveAccelLaunch(ml, false, invBoth);
+    EXPECT_EQ(rNpuOk.effectiveBackend, std::string("NPU"));
+    EXPECT_EQ(rNpuOk.deviceArg, std::string("HTP0"));
+    EXPECT_EQ(rNpuOk.effectiveGpuLayers, 99);
+    EXPECT_TRUE(rNpuOk.warning.empty());
+
+    auto rNpuFallback = resolveAccelLaunch(ml, false, invGpuOnly);
+    EXPECT_EQ(rNpuFallback.deviceArg, std::string("none"));
+    EXPECT_EQ(rNpuFallback.effectiveGpuLayers, 0);
+    EXPECT_TRUE(rNpuFallback.disableMmprojOffload && rNpuFallback.disableOpOffload && !rNpuFallback.warning.empty());
+
+    ml.accelDevice = "OpenVINO_NPU";
+    auto rNpuOverride = resolveAccelLaunch(ml, false, invGpuOnly);
+    EXPECT_EQ(rNpuOverride.deviceArg, std::string("OpenVINO_NPU"));
+    EXPECT_EQ(rNpuOverride.effectiveGpuLayers, 99);
+    ml.accelDevice.clear();
+
+    ml.accelMode = "gpu";
+    auto rGpuFallback = resolveAccelLaunch(ml, false, invNone);
+    EXPECT_EQ(rGpuFallback.deviceArg, std::string("none"));
+    EXPECT_EQ(rGpuFallback.effectiveGpuLayers, 0);
+    EXPECT_TRUE(!rGpuFallback.warning.empty());
+
+    EXPECT_EQ(inferExternalServerLabel("http://127.0.0.1:11434/v1/chat/completions"), std::string("Ollama"));
+    EXPECT_EQ(inferExternalServerLabel("http://127.0.0.1:1234/v1/chat/completions"), std::string("LM Studio"));
+    EXPECT_EQ(inferExternalServerLabel("http://192.168.1.50:8080/v1/chat/completions"), std::string("External Local"));
+
+    std::wstring cfgPath = tempTestDirW() + L"hoverdict_provider_test.json";
+    AppConfig cfg;
+    cfg.ai.provider = "external_local";
+    cfg.ai.mode = "local_split";
+    cfg.ai.externalEndpoint = "http://127.0.0.1:11434/v1/chat/completions";
+    cfg.ai.externalModel = "qwen2.5vl:3b";
+    cfg.ai.externalTranslateModel = "qwen2.5:7b";
+    cfg.ai.cloudEndpoint = "https://api.openai.com/v1/chat/completions";
+    cfg.ai.cloudModel = "gpt-4o-mini";
+    cfg.ai.cloudApiKey = "sk-test-123";
+    cfg.ai.managedLlama.accelMode = "cpu";
+    cfg.ai.managedLlama.accelDevice = "Vulkan0";
+    cfg.ai.managedLlama.flashAttn = "off";
+    cfg.ai.managedLlama.cpuThreads = 8;
+
+    EXPECT_TRUE(saveConfig(cfgPath, cfg));
+    AppConfig loaded;
+    EXPECT_TRUE(loadConfig(cfgPath, loaded));
+    EXPECT_TRUE(loaded.ai.effectiveProvider() == AiProvider::ExternalLocal && loaded.ai.effectiveIsSplit());
+    EXPECT_EQ(loaded.ai.effectivePrimaryEndpoint(), std::string("http://127.0.0.1:11434/v1/chat/completions"));
+    EXPECT_EQ(loaded.ai.effectivePrimaryModel(), std::string("qwen2.5vl:3b"));
+    EXPECT_EQ(loaded.ai.effectiveTranslateModel(), std::string("qwen2.5:7b"));
+    EXPECT_EQ(loaded.ai.effectiveTranslateEndpoint(), std::string("http://127.0.0.1:11434/v1/chat/completions"));
+    EXPECT_EQ(loaded.ai.cloudApiKey, std::string("sk-test-123"));
+    EXPECT_EQ(loaded.ai.managedLlama.accelMode, std::string("cpu"));
+    EXPECT_EQ(loaded.ai.managedLlama.accelDevice, std::string("Vulkan0"));
+    EXPECT_EQ(loaded.ai.managedLlama.flashAttn, std::string("off"));
+    EXPECT_EQ(loaded.ai.managedLlama.cpuThreads, 8);
+
+    loaded.ai.provider = "cloud_api";
+    loaded.ai.mode = "openai_api";
+    EXPECT_TRUE(loaded.ai.effectiveProvider() == AiProvider::CloudApi);
+    EXPECT_EQ(loaded.ai.effectivePrimaryEndpoint(), std::string("https://api.openai.com/v1/chat/completions"));
+    EXPECT_EQ(loaded.ai.effectivePrimaryModel(), std::string("gpt-4o-mini"));
+    EXPECT_EQ(loaded.ai.effectivePrimaryApiKey(), std::string("sk-test-123"));
+
+    {
+        std::ofstream lf(cfgPath, std::ios::binary | std::ios::trunc);
+        lf << R"({"ai":{"enabled":true,"mode":"local_vlm","endpoint":"http://127.0.0.1:11434/v1/chat/completions","model":"qwen2.5vl:3b","managed_llama":{"auto_start":false}}})";
+    }
+    AppConfig migrated;
+    EXPECT_TRUE(loadConfig(cfgPath, migrated));
+    EXPECT_TRUE(migrated.ai.effectiveProvider() == AiProvider::ExternalLocal);
+    EXPECT_EQ(migrated.ai.externalEndpoint, std::string("http://127.0.0.1:11434/v1/chat/completions"));
+    EXPECT_EQ(migrated.ai.externalModel, std::string("qwen2.5vl:3b"));
+    DeleteFileW(cfgPath.c_str());
+}
+
+void testNonBlockingRuntimeHelpers() {
+    ManagedLlamaConfig ml; ml.flashAttn = "auto"; ml.gpuLayers = 99;
+    ml.accelMode = "auto"; EXPECT_TRUE(!shouldProbeHardwareBeforeLaunch(ml, false) && !shouldProbeHardwareBeforeLaunch(ml, true));
+    ml.accelMode = "gpu";  EXPECT_TRUE(!shouldProbeHardwareBeforeLaunch(ml, false));
+    ml.accelMode = "cpu";  EXPECT_TRUE(!shouldProbeHardwareBeforeLaunch(ml, false));
+    ml.accelMode = "npu";  EXPECT_TRUE(shouldProbeHardwareBeforeLaunch(ml, false) && !shouldProbeHardwareBeforeLaunch(ml, true));
+    ml.accelDevice = "HTP0"; EXPECT_TRUE(!shouldProbeHardwareBeforeLaunch(ml, false));
+    ml.accelDevice.clear();
+
+    EXPECT_EQ(LocalRuntimeManager::managedSubprocessPriorityClass(), static_cast<DWORD>(BELOW_NORMAL_PRIORITY_CLASS));
+
+    {
+        auto unpackEnv = [](const std::vector<wchar_t>& blk) {
+            std::vector<std::wstring> out;
+            for (size_t i = 0; i < blk.size() && blk[i] != L'\0'; ) {
+                std::wstring s(&blk[i]);
+                i += s.size() + 1;
+                out.push_back(std::move(s));
+            }
+            return out;
+        };
+        auto blkDef = buildManagedLlamaEnvBlock({ L"Z_VAR=1", L"PATH=C:\\Windows", L"A_VAR=ok" });
+        EXPECT_TRUE(blkDef.size() >= 2 && blkDef[blkDef.size() - 1] == L'\0' && blkDef[blkDef.size() - 2] == L'\0');
+        auto itemsDef = unpackEnv(blkDef);
+        EXPECT_EQ(itemsDef.size(), static_cast<size_t>(4));
+        EXPECT_TRUE(itemsDef[0] == L"A_VAR=ok" && itemsDef[1] == L"GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1" &&
+                    itemsDef[2] == L"PATH=C:\\Windows" && itemsDef[3] == L"Z_VAR=1");
+
+        auto itemsOvr = unpackEnv(buildManagedLlamaEnvBlock({ L"PATH=C:\\Windows", L"ggml_vk_disable_host_visible_vidmem=0" }));
+        EXPECT_EQ(itemsOvr.size(), static_cast<size_t>(2));
+        EXPECT_TRUE(std::find(itemsOvr.begin(), itemsOvr.end(), L"GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1") == itemsOvr.end());
+        EXPECT_TRUE(std::find(itemsOvr.begin(), itemsOvr.end(), L"ggml_vk_disable_host_visible_vidmem=0") != itemsOvr.end());
+    }
+
+    ml.accelMode = "auto";
+    HardwareAccelInventory unprobed;
+    auto rAuto = resolveAccelLaunch(ml, false, unprobed);
+    EXPECT_EQ(rAuto.effectiveBackend, std::string("Auto"));
+    EXPECT_EQ(rAuto.deviceArg, std::string(""));
+    EXPECT_EQ(rAuto.effectiveGpuLayers, 99);
+    EXPECT_EQ(rAuto.flashAttnArg, std::string("auto"));
+
+    auto elapsedMs = [](std::chrono::steady_clock::time_point start) {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    };
+
+    auto t0 = std::chrono::steady_clock::now();
+    HardwareAccelInventory cachedOut;
+    EXPECT_TRUE(!LocalRuntimeManager::tryGetCachedHardwareAccel("nonexistent/path/llama-server.exe", cachedOut));
+    EXPECT_TRUE(elapsedMs(t0) < 50.0);
+
+    auto t1 = std::chrono::steady_clock::now();
+    EXPECT_TRUE(!LocalRuntimeManager::isLocalPortListening(59127));
+    EXPECT_TRUE(elapsedMs(t1) < 50.0);
+
+    {
+        std::atomic<bool> cancelWait{ false };
+        std::thread canceler([&]() { Sleep(35); cancelWait.store(true, std::memory_order_release); });
+        auto tw0 = std::chrono::steady_clock::now();
+        bool ok = LocalRuntimeManager::waitUntilHealthy(59127, 10000, &cancelWait);
+        double waitMs = elapsedMs(tw0);
+        canceler.join();
+        EXPECT_TRUE(!ok && waitMs < 250.0);
+    }
+
+    {
+        std::atomic<bool> preCancel{ true };
+        auto tp0 = std::chrono::steady_clock::now();
+        auto p1 = LocalRuntimeManager::probeHardwareAccel("nonexistent/cancel_test/llama-server.exe", &preCancel);
+        EXPECT_TRUE(!p1.probed && elapsedMs(tp0) < 50.0);
+
+        std::atomic<bool> noCancel{ false };
+        HardwareAccelInventory r1, r2;
+        std::thread th1([&]() { r1 = LocalRuntimeManager::probeHardwareAccel("nonexistent/dedup_test/llama-server.exe", &noCancel); });
+        std::thread th2([&]() { r2 = LocalRuntimeManager::probeHardwareAccel("nonexistent/dedup_test/llama-server.exe", &noCancel); });
+        th1.join(); th2.join();
+        EXPECT_TRUE(r1.probed && r2.probed);
+    }
+
+    std::atomic<bool> cancel{ false };
+    auto t2 = std::chrono::steady_clock::now();
+    (void)LocalRuntimeManager::probeExternalServers(&cancel);
+    EXPECT_TRUE(elapsedMs(t2) < 1500.0);
+
+    LocalRuntimeManager mgr;
+    auto t3 = std::chrono::steady_clock::now();
+    mgr.requestStop();
+    mgr.stopManagedLlama();
+    EXPECT_TRUE(elapsedMs(t3) < 50.0);
+}

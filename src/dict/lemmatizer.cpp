@@ -112,17 +112,19 @@ std::vector<std::string> generateLemmaCandidates(const std::string& rawWord) {
         return n > sl && w.compare(n - sl, sl, suf) == 0;
     };
 
-    // -ies -> -y (studies -> study)
-    if (endsWith("ies") && n > 4) {
-        add(w.substr(0, n - 3) + "y");
+    auto addStemVariants = [&](const std::string& stem) {
+        add(stem);
+        add(stem + "e");
+        if (stem.size() >= 3 && stem[stem.size() - 1] == stem[stem.size() - 2] && !isVowel(stem.back())) {
+            add(stem.substr(0, stem.size() - 1));
+        }
+    };
+
+    // -ies / -ied / -ier / -iest -> -y
+    for (const char* suf : { "ies", "ied", "ier", "iest" }) {
+        size_t sl = std::strlen(suf);
+        if (endsWith(suf) && n > sl + 1) add(w.substr(0, n - sl) + "y");
     }
-    // -ied -> -y (carried -> carry)
-    if (endsWith("ied") && n > 4) {
-        add(w.substr(0, n - 3) + "y");
-    }
-    // -ier / -iest -> -y (happier -> happy)
-    if (endsWith("ier") && n > 4) add(w.substr(0, n - 3) + "y");
-    if (endsWith("iest") && n > 5) add(w.substr(0, n - 4) + "y");
 
     // -ves -> -f / -fe
     if (endsWith("ves") && n > 4) {
@@ -130,66 +132,23 @@ std::vector<std::string> generateLemmaCandidates(const std::string& rawWord) {
         add(w.substr(0, n - 3) + "fe");
     }
 
-    // -ing (running -> run, making -> make, playing -> play, dying -> die)
+    // -ing (running -> run, making -> make, dying -> die)
     if (endsWith("ing") && n > 4) {
         std::string stem = w.substr(0, n - 3);
-        if (stem.size() >= 2 && stem.back() == 'y') {
-            add(stem.substr(0, stem.size() - 1) + "ie");
-        }
-        add(stem);
-        add(stem + "e");
-        if (stem.size() >= 3 && stem[stem.size() - 1] == stem[stem.size() - 2] &&
-            !isVowel(stem.back())) {
-            add(stem.substr(0, stem.size() - 1));
-        }
+        if (stem.size() >= 2 && stem.back() == 'y') add(stem.substr(0, stem.size() - 1) + "ie");
+        addStemVariants(stem);
     }
 
-    // -ed (stopped -> stop, loved -> love, walked -> walk)
-    if (endsWith("ed") && n > 3) {
-        std::string stem = w.substr(0, n - 2);
-        add(stem);
-        add(stem + "e");
-        if (stem.size() >= 3 && stem[stem.size() - 1] == stem[stem.size() - 2] &&
-            !isVowel(stem.back())) {
-            add(stem.substr(0, stem.size() - 1));
-        }
-    }
-
-    // -es (boxes -> box, watches -> watch, goes -> go)
-    if (endsWith("es") && n > 3) {
-        add(w.substr(0, n - 2));
-        add(w.substr(0, n - 1));
-    }
-
-    // -s (cats -> cat)
-    if (endsWith("s") && n > 2 && w[n - 2] != 's' && w[n - 2] != 'u') {
-        add(w.substr(0, n - 1));
-    }
-
-    // -er / -est (bigger -> big, faster -> fast, nicer -> nice)
-    if (endsWith("er") && n > 4) {
-        std::string stem = w.substr(0, n - 2);
-        add(stem);
-        add(stem + "e");
-        if (stem.size() >= 3 && stem[stem.size() - 1] == stem[stem.size() - 2] && !isVowel(stem.back())) {
-            add(stem.substr(0, stem.size() - 1));
-        }
-    }
-    if (endsWith("est") && n > 5) {
-        std::string stem = w.substr(0, n - 3);
-        add(stem);
-        add(stem + "e");
-        if (stem.size() >= 3 && stem[stem.size() - 1] == stem[stem.size() - 2] && !isVowel(stem.back())) {
-            add(stem.substr(0, stem.size() - 1));
-        }
-    }
+    // -ed, -er, -est
+    if (endsWith("ed") && n > 3)  addStemVariants(w.substr(0, n - 2));
+    if (endsWith("es") && n > 3) { add(w.substr(0, n - 2)); add(w.substr(0, n - 1)); }
+    if (endsWith("s") && n > 2 && w[n - 2] != 's' && w[n - 2] != 'u') add(w.substr(0, n - 1));
+    if (endsWith("er") && n > 4)  addStemVariants(w.substr(0, n - 2));
+    if (endsWith("est") && n > 5) addStemVariants(w.substr(0, n - 3));
 
     // -ly (quickly -> quick, happily -> happy)
-    if (endsWith("ily") && n > 5) {
-        add(w.substr(0, n - 3) + "y");
-    } else if (endsWith("ly") && n > 4) {
-        add(w.substr(0, n - 2));
-    }
+    if (endsWith("ily") && n > 5) add(w.substr(0, n - 3) + "y");
+    else if (endsWith("ly") && n > 4) add(w.substr(0, n - 2));
 
     return out;
 }

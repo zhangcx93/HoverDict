@@ -119,8 +119,6 @@ void HdictReader::close() {
     keyPool_ = nullptr;
     blocks_ = nullptr;
     fileSize_ = 0;
-    std::lock_guard<std::mutex> lock(cacheMu_);
-    lruOrder_.clear();
     cache_.clear();
 }
 
@@ -183,49 +181,19 @@ bool HdictReader::open(const std::wstring& path) {
 
 bool HdictReader::readBlock(uint32_t blockIdx, std::vector<uint8_t>& outBlock) const {
     if (blockIdx >= header_.numBlocks) return false;
-
-    {
-        std::lock_guard<std::mutex> lock(cacheMu_);
-        auto it = cache_.find(blockIdx);
-        if (it != cache_.end()) {
-            lruOrder_.erase(it->second.second);
-            lruOrder_.push_front(blockIdx);
-            it->second.second = lruOrder_.begin();
-            outBlock = it->second.first;
-            return true;
-        }
-    }
+    if (cache_.get(blockIdx, outBlock)) return true;
 
     const HdictBlockMeta& meta = blocks_[blockIdx];
     if (meta.fileOffset + meta.compressedSize > fileSize_) return false;
 
     std::vector<uint8_t> raw(meta.uncompressedSize);
     mz_ulong dstLen = meta.uncompressedSize;
-    int status = mz_uncompress(raw.data(), &dstLen,
-                               view_ + meta.fileOffset, meta.compressedSize);
-    if (status != MZ_OK || dstLen != meta.uncompressedSize) {
+    if (mz_uncompress(raw.data(), &dstLen, view_ + meta.fileOffset, meta.compressedSize) != MZ_OK ||
+        dstLen != meta.uncompressedSize) {
         return false;
     }
 
-    {
-        std::lock_guard<std::mutex> lock(cacheMu_);
-        auto existing = cache_.find(blockIdx);
-        if (existing != cache_.end()) {
-            // Another thread populated this block concurrently; bump LRU without creating duplicates!
-            lruOrder_.erase(existing->second.second);
-            lruOrder_.push_front(blockIdx);
-            existing->second.second = lruOrder_.begin();
-        } else {
-            if (cache_.size() >= 24 && !lruOrder_.empty()) {
-                uint32_t evict = lruOrder_.back();
-                lruOrder_.pop_back();
-                cache_.erase(evict);
-            }
-            lruOrder_.push_front(blockIdx);
-            cache_[blockIdx] = { raw, lruOrder_.begin() };
-        }
-    }
-
+    cache_.put(blockIdx, raw);
     outBlock = std::move(raw);
     return true;
 }

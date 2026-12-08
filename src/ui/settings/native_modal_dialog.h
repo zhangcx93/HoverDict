@@ -1,9 +1,11 @@
 #pragma once
 
 #include "ui/d2d_widgets.h"
+#include "ui/settings/settings_widgets.h"
 #include "ui/tray_icon.h"
 
 #include <windows.h>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -15,6 +17,8 @@ constexpr float kModalDlgFooterH = ui::kFooterH;
 // Shared base for real native Win32 owned modal popup dialogs rendered cleanly with Direct2D.
 class NativeModalDialogBase {
 public:
+    using ClosedCallback = std::function<void()>;
+
     virtual ~NativeModalDialogBase();
 
     bool isOpen() const { return hwnd_ != nullptr; }
@@ -35,23 +39,32 @@ protected:
                            float widthDip,
                            float heightDip,
                            bool dark,
-                           UiLang uiLang = UiLang::En);
+                           UiLang uiLang = UiLang::En,
+                           ClosedCallback onClosed = nullptr);
 
     void updateThemeVisuals();
-    HWND makeEdit(int id, DWORD extraStyle, const wchar_t* cue);
-    void ensureEditFont();
-    void placeEdit(HWND h, const RectF& frame, bool visible, bool enabled = true, float rightReserve = 10.0f);
-    void cleanupEditSubclasses(const std::vector<HWND>& edits);
+    bool beginLayout();
+    void addTarget(int kind, const RectF& r, int idx = -1) { targets_.push_back({ kind, idx, r }); }
+    void relayoutAndRepaint();
+
+    HWND makeEdit(int id, DWORD extraStyle, const wchar_t* cue = nullptr) {
+        return editHost_.createEdit(id, extraStyle, cue);
+    }
+    void ensureEditFont() { editHost_.ensureFont(dpiScale_, uiLang_); }
+    void placeEdit(HWND h, const RectF& frame, bool visible, bool enabled = true, float rightReserve = 10.0f) {
+        editHost_.place(h, frame, dpiScale_, visible, enabled, rightReserve);
+    }
 
     bool isTargetHovered(int kind, int idx = -1) const;
     std::vector<ui::SegmentItem> collectSegments(int actionKind, int count) const;
-    float measureTextW(const std::wstring& s, ui::TextStyle style, float maxW = 360.0f) const;
-    float measureBtnW(const std::wstring& s, float minW = 78.0f, float padX = 16.0f) const;
+    float measureBtnW(const std::wstring& s, float minW = 78.0f, float padX = 16.0f) const {
+        return surface_.measureButtonW(s, minW, padX);
+    }
 
-    virtual void onCreateControls() = 0;
-    virtual void onDestroyControls() = 0;
+    virtual void onCreateControls() {}
+    virtual void onDestroyControls() {}
     virtual void onComputeLayout() = 0;
-    virtual void onPositionEdits() = 0;
+    virtual void onPositionEdits() {}
     virtual void onRender(const ui::UiPainter& p) = 0;
     virtual void onClickTarget(const ClickTarget& ct) = 0;
     virtual bool onClickEditFrame(float x, float y) { return false; }
@@ -62,11 +75,8 @@ protected:
     virtual bool onOverlayMouseMove(float x, float y) { return false; }
     virtual bool onOverlayClick(float x, float y) { return false; }
     virtual bool onEscapeKey() { return false; }
-    virtual void onDialogClosed() {}
+    virtual void onDialogClosed();
 
-    static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
-    static LRESULT CALLBACK editSubProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
-                                        UINT_PTR uid, DWORD_PTR refData);
     LRESULT handleMessage(UINT msg, WPARAM wParam, LPARAM lParam);
     void paintToDC(HDC dc);
 
@@ -75,19 +85,14 @@ protected:
     HINSTANCE hInst_ = nullptr;
     AppIconHandles appIcons_;
     bool dark_ = true;
-    UiLang dialogUiLang_ = UiLang::En;
+    UiLang uiLang_ = UiLang::En;
+    ClosedCallback onClosed_;
     bool ownerDisabled_ = false;
     float dpiScale_ = 1.0f;
     float clientW_ = 520.0f;
     float clientH_ = 400.0f;
 
-    HFONT editFont_ = nullptr;
-    float editFontDpi_ = 0.0f;
-    UiLang editFontLang_ = UiLang::En;
-    int editHeightPx_ = 20;
-    HBRUSH editBgBrush_ = nullptr;
-    HBRUSH editDisabledBgBrush_ = nullptr;
-
+    settings_ui::NativeEditHost editHost_;
     std::vector<ClickTarget> targets_;
     int hoveredTargetIdx_ = -1;
     ui::D2DSurface surface_;

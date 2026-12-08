@@ -126,26 +126,14 @@ void TtsEngine::workerLoop() {
     }
 
     auto detectTtsLangPrefix = [](const std::string& text) -> std::wstring {
-        size_t pos = 0;
-        size_t cjk = 0, kana = 0, hangul = 0, arabic = 0, cyrillic = 0, greek = 0, latin = 0;
-        while (pos < text.size()) {
-            uint32_t cp = decodeUtf8Codepoint(text, pos);
-            if (isKanaCp(cp)) ++kana;
-            else if (isHangulCp(cp)) ++hangul;
-            else if (isCjkIdeographCp(cp)) ++cjk;
-            else if (isArabicCp(cp)) ++arabic;
-            else if (isCyrillicCp(cp)) ++cyrillic;
-            else if (isGreekCp(cp)) ++greek;
-            else if (isLatinLetterCp(cp)) ++latin;
-        }
-        if (kana > 0) return L"ja";
-        if (hangul > 0) return L"ko";
-        if (cjk > 0 && cjk * 2 >= latin) return L"zh";
-        if (arabic > 0 && arabic >= latin) return L"ar";
-        if (cyrillic > 0 && cyrillic >= latin) return L"ru";
-        if (greek > 0 && greek >= latin) return L"el";
-        if (hasTurkishSpecificChars(text)) return L"tr";
-        return L"en";
+        const ScriptCounts sc = countScriptsUtf8(text);
+        if (sc.kana > 0) return L"ja";
+        if (sc.hangul > 0) return L"ko";
+        if (sc.cjk > 0 && sc.cjk * 2 >= sc.latin) return L"zh";
+        if (sc.arabic > 0 && sc.arabic >= sc.latin) return L"ar";
+        if (sc.cyrillic > 0 && sc.cyrillic >= sc.latin) return L"ru";
+        if (sc.greek > 0 && sc.greek >= sc.latin) return L"el";
+        return hasTurkishSpecificChars(text) ? L"tr" : L"en";
     };
 
     auto voices = SpeechSynthesizer::AllVoices();
@@ -172,20 +160,17 @@ void TtsEngine::workerLoop() {
                         break;
                     }
                 }
+                auto hasAny = [&](std::initializer_list<const wchar_t*> names) {
+                    for (const wchar_t* n : names) if (name.find(n) != std::wstring::npos) return true;
+                    return false;
+                };
                 if (_wcsicmp(lang.c_str(), targetLang.c_str()) == 0) {
-                    if (!exactMatch || name.find(L"Aria") != std::wstring::npos ||
-                        name.find(L"Jenny") != std::wstring::npos ||
-                        name.find(L"Zira") != std::wstring::npos ||
-                        name.find(L"Yaoyao") != std::wstring::npos ||
-                        name.find(L"Xiaoxiao") != std::wstring::npos) {
+                    if (!exactMatch || hasAny({ L"Aria", L"Jenny", L"Zira", L"Yaoyao", L"Xiaoxiao" })) {
                         exactMatch = v;
                     }
                 } else if (lang.size() >= langPrefix.size() &&
                            _wcsnicmp(lang.c_str(), langPrefix.c_str(), langPrefix.size()) == 0) {
-                    if (!prefixMatch || name.find(L"Yaoyao") != std::wstring::npos ||
-                        name.find(L"Huihui") != std::wstring::npos) {
-                        prefixMatch = v;
-                    }
+                    if (!prefixMatch || hasAny({ L"Yaoyao", L"Huihui" })) prefixMatch = v;
                 }
                 if (lang.size() >= 2 && _wcsnicmp(lang.c_str(), L"en", 2) == 0 && !anyEn) {
                     anyEn = v;

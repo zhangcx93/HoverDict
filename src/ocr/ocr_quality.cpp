@@ -1,0 +1,308 @@
+#include "ocr/ocr_internal.h"
+
+#include <cctype>
+
+namespace hoverdict {
+
+namespace {
+
+using namespace ocr_detail;
+
+bool isRareMojibakeDiacritic(uint32_t cp) {
+    switch (cp) {
+        case 0x00C5: case 0x00E5: case 0x00C6: case 0x00E6:
+        case 0x00D8: case 0x00F8: case 0x00DF:
+        case 0x00D0: case 0x00F0: case 0x00DE: case 0x00FE:
+            return true;
+        default: return false;
+    }
+}
+
+bool tokenHasSevereMojibakeChars(const std::string& tok) {
+    size_t pos = 0;
+    while (pos < tok.size()) {
+        size_t b0 = pos;
+        uint32_t cp = decodeUtf8Codepoint(tok, pos);
+        if (isLatinExtendedLetterCp(cp) || isNonAsciiMiscSymbol(cp)) return true;
+        if (b0 > 0 && pos < tok.size() && isWeirdAsciiSymbol(cp)) return true;
+    }
+    return false;
+}
+
+struct OcrGarbleStats {
+    int totalToks = 0;
+    int substantive = 0;
+    int mathOps = 0;
+    int mojibake = 0;
+    int severeMojibake = 0;
+    int asciiMojibake = 0;
+    int cleanLongWords = 0;
+    int singleAscii = 0;
+    int nonWordSingleAscii = 0;
+
+    void feed(const std::string& tok) {
+        ++totalToks;
+        if (isMathOperatorToken(tok)) { ++mathOps; return; }
+        if (isSubstantiveNonLookupToken(tok)) ++substantive;
+        if (looksLikeMojibakeToken(tok)) {
+            ++mojibake;
+            if (tokenHasSevereMojibakeChars(tok)) ++severeMojibake;
+            else ++asciiMojibake;
+        } else if (isPureLatinWordToken(tok) && countUtf8Codepoints(tok) >= 4) {
+            ++cleanLongWords;
+        }
+        if (tok.size() == 1 && isAsciiAlpha(tok[0])) {
+            ++singleAscii;
+            if (tok[0] != 'a' && tok[0] != 'A' && tok[0] != 'I') ++nonWordSingleAscii;
+        }
+    }
+
+    bool isShatteredSingleLetters() const {
+        return totalToks >= 4 && mathOps == 0 &&
+               singleAscii * 100 >= totalToks * 60 && nonWordSingleAscii >= 3;
+    }
+};
+
+} // namespace
+
+bool looksLikeMojibakeToken(const std::string& rawToken) {
+    if (rawToken.empty()) return false;
+    std::vector<uint32_t> cps;
+    cps.reserve(rawToken.size());
+    for (size_t pos = 0; pos < rawToken.size(); ) cps.push_back(decodeUtf8Codepoint(rawToken, pos));
+
+    size_t l = 0, r = cps.size();
+    while (l < r && isOuterWrapperCodepoint(cps[l])) ++l;
+    while (r > l && isOuterWrapperCodepoint(cps[r - 1])) --r;
+    if (r - l >= 2 && cps[l] == '{' && cps[r - 1] == '}') { ++l; --r; }
+    if (l >= r) return false;
+
+    if (cps[l] == '\\' && r - l >= 2) {
+        bool allAscii = true;
+        for (size_t i = l + 1; i < r; ++i) {
+            if (!isAsciiLetterCp(cps[i]) && cps[i] != '{' && cps[i] != '}' &&
+                cps[i] != '\\' && cps[i] != '_' && cps[i] != '^') { allAscii = false; break; }
+        }
+        if (allAscii) return false;
+    }
+
+    int asciiLetters = 0, asciiUpperCount = 0, asciiLowerCount = 0, upperRuns = 0;
+    int digits = 0, lettersAfterLastDigit = 0, latinAccented = 0, rareAccented = 0;
+    int nonAsciiMiscSymbols = 0, weirdInternalSymbols = 0, internalPunct = 0;
+    int lowerToUpper = 0, upperRunToLowerAfterWeird = 0, consecutiveUpperAfterWeird = 0;
+    bool inUpperRun = false, prevWasLower = false, sawWeirdSym = false;
+    bool hasInteriorDigit = false, hasUpperAfterInteriorDigit = false;
+    bool hasHyphenOrUnderscore = false, hasCodeBracket = false;
+    const bool startsLower = (isAsciiLetterCp(cps[l]) && isAsciiLower(static_cast<char>(cps[l])));
+
+    for (size_t i = l; i < r; ++i) {
+        uint32_t cp = cps[i];
+        if (cp == '(' || cp == ')' || cp == '<' || cp == '>' || cp == '[' || cp == ']' || cp == '{' || cp == '}')
+            hasCodeBracket = true;
+        if (cp == '-' || cp == '_') hasHyphenOrUnderscore = true;
+    }
+
+    for (size_t i = l; i < r; ++i) {
+        uint32_t cp = cps[i];
+        bool isInterior = (i > l && i + 1 < r);
+        if (isAsciiLetterCp(cp)) {
+            ++asciiLetters;
+            if (digits > 0) ++lettersAfterLastDigit;
+            if (isAsciiUpper(static_cast<char>(cp))) {
+                ++asciiUpperCount;
+                if (hasInteriorDigit) hasUpperAfterInteriorDigit = true;
+                if (!inUpperRun) { ++upperRuns; inUpperRun = true; }
+                if (prevWasLower) ++lowerToUpper;
+                prevWasLower = false;
+                if (sawWeirdSym) ++consecutiveUpperAfterWeird;
+            } else {
+                ++asciiLowerCount;
+                inUpperRun = false;
+                if (sawWeirdSym && consecutiveUpperAfterWeird >= 2) ++upperRunToLowerAfterWeird;
+                consecutiveUpperAfterWeird = 0;
+                prevWasLower = true;
+            }
+        } else if (isLatinExtendedLetterCp(cp)) {
+            ++latinAccented;
+            if (digits > 0) ++lettersAfterLastDigit;
+            if (isRareMojibakeDiacritic(cp)) ++rareAccented;
+            if (isUnicodeUpperCp(cp)) {
+                if (!inUpperRun) { ++upperRuns; inUpperRun = true; }
+                if (prevWasLower) ++lowerToUpper;
+                prevWasLower = false;
+            } else {
+                inUpperRun = false;
+                prevWasLower = true;
+            }
+            consecutiveUpperAfterWeird = 0;
+        } else {
+            inUpperRun = false; prevWasLower = false; consecutiveUpperAfterWeird = 0;
+            if (cp < 0x80 && isAsciiDigit(static_cast<char>(cp))) {
+                ++digits;
+                lettersAfterLastDigit = 0;
+                if (isInterior && asciiLetters > 0) hasInteriorDigit = true;
+            } else if (isNonAsciiMiscSymbol(cp)) {
+                ++nonAsciiMiscSymbols;
+            } else if (isWeirdAsciiSymbol(cp)) {
+                if (isInterior) { ++weirdInternalSymbols; sawWeirdSym = true; }
+            } else if (isInterior && (cp == ',' || cp == ';' || cp == '?' || cp == '!')) {
+                bool betweenDigits = (cp == ',' && cps[i - 1] < 0x80 && isAsciiDigit(static_cast<char>(cps[i - 1])) &&
+                                      cps[i + 1] < 0x80 && isAsciiDigit(static_cast<char>(cps[i + 1])));
+                if (!betweenDigits && !(cp == ',' && hasCodeBracket)) ++internalPunct;
+            }
+        }
+    }
+
+    if (rareAccented >= 2 && latinAccented >= 3) return true;
+    if (latinAccented >= 1 && (digits >= 1 || weirdInternalSymbols >= 1 || nonAsciiMiscSymbols >= 1 || internalPunct >= 1)) return true;
+    if (latinAccented >= 1 && lowerToUpper >= 1) return true;
+    if (nonAsciiMiscSymbols >= 2 && (asciiLetters >= 1 || digits >= 1)) return true;
+    if (weirdInternalSymbols >= 1 && upperRunToLowerAfterWeird >= 1) return true;
+    if (hasInteriorDigit && !hasHyphenOrUnderscore && hasUpperAfterInteriorDigit) {
+        if (asciiLetters >= 3 && lowerToUpper >= 2) return true;
+        if (asciiLowerCount >= 1 && asciiUpperCount >= 2 && upperRuns >= 2 &&
+            lettersAfterLastDigit >= 1 && lettersAfterLastDigit <= 3) return true;
+        if (startsLower && asciiUpperCount >= 1 &&
+            lettersAfterLastDigit >= 1 && lettersAfterLastDigit <= 2) return true;
+    }
+    if (asciiLetters >= 1 && internalPunct >= 1 && (digits >= 1 || lowerToUpper >= 1)) return true;
+
+    if (hasHyphenOrUnderscore && lowerToUpper >= 1) {
+        for (size_t i = l; i < r; ++i) {
+            if (cps[i] == '-' && i + 2 < r && isAsciiLetterCp(cps[i + 1]) && isAsciiLower(static_cast<char>(cps[i + 1]))) {
+                size_t segEnd = i + 1, firstUpperPos = r;
+                bool segHasLowerAfterUpper = false, tailHasVowel = false;
+                while (segEnd < r && isAsciiLetterCp(cps[segEnd])) {
+                    char ch = static_cast<char>(cps[segEnd]);
+                    if (isAsciiUpper(ch)) { if (firstUpperPos == r) firstUpperPos = segEnd; }
+                    else if (firstUpperPos != r) segHasLowerAfterUpper = true;
+                    if (firstUpperPos != r) {
+                        char lc = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                        if (lc == 'a' || lc == 'e' || lc == 'i' || lc == 'o' || lc == 'u' || lc == 'y') tailHasVowel = true;
+                    }
+                    ++segEnd;
+                }
+                size_t segLen = segEnd - (i + 1);
+                if (firstUpperPos != r && segHasLowerAfterUpper && !tailHasVowel && segLen >= 2 && segLen <= 4) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+bool isGarbledOcrLine(const OcrLineBox& line) {
+    if (line.words.empty()) return false;
+    OcrGarbleStats st;
+    for (const auto& w : line.words) st.feed(w.text);
+    if (st.mojibake > 0) {
+        if (st.substantive <= 2 || (st.mathOps == 0 && st.cleanLongWords == 0)) return true;
+        if (st.mojibake >= 2 && st.mojibake * 100 >= st.substantive * 35) return true;
+    }
+    return st.isShatteredSingleLetters();
+}
+
+bool looksLikeGarbledOcrText(const std::string& text) {
+    if (text.empty()) return false;
+    OcrGarbleStats st;
+    for (size_t i = 0; i < text.size(); ) {
+        while (i < text.size() && static_cast<unsigned char>(text[i]) <= 0x20) ++i;
+        if (i >= text.size()) break;
+        size_t start = i;
+        while (i < text.size() && static_cast<unsigned char>(text[i]) > 0x20) ++i;
+        st.feed(text.substr(start, i - start));
+    }
+    if (st.severeMojibake > 0) return true;
+    if (st.asciiMojibake > 0) {
+        if (st.cleanLongWords < 4 || st.asciiMojibake >= 2 || st.asciiMojibake * 100 >= st.totalToks * 20) return true;
+    }
+    return st.isShatteredSingleLetters();
+}
+
+namespace ocr_detail {
+
+bool isSuspectLatinHallucination(const std::string& w, const OcrLineBox& line,
+                                 const WordExistsFn& isKnownWord) {
+    if (w.size() < 2 || w.size() > 9 || (isKnownWord && isKnownWord(w))) return false;
+
+    bool suspect = false;
+    if (w.size() <= 4) {
+        bool allAsciiAlpha = true, hasVowel = false;
+        int upCnt = 0, loCnt = 0, maxUpRun = 0, curUpRun = 0;
+        for (char c : w) {
+            if (!isAsciiAlpha(c)) { allAsciiAlpha = false; break; }
+            if (isAsciiUpper(c)) { ++upCnt; maxUpRun = std::max(maxUpRun, ++curUpRun); }
+            else { ++loCnt; curUpRun = 0; }
+            char lc = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (lc == 'a' || lc == 'e' || lc == 'i' || lc == 'o' || lc == 'u' || lc == 'y') hasVowel = true;
+        }
+        bool endsHz = (w.size() >= 3 && w[w.size() - 2] == 'H' && w[w.size() - 1] == 'z');
+        bool erraticUpperTail = allAsciiAlpha && isAsciiUpper(w[0]) && isAsciiLower(w.back()) &&
+                                maxUpRun >= 2 && loCnt >= 1 && loCnt <= 2 && w.back() != 's' && !endsHz;
+        bool vowellessMixed = allAsciiAlpha && w.size() <= 3 && upCnt >= 1 && loCnt >= 1 && !hasVowel;
+        suspect = (erraticUpperTail || vowellessMixed);
+    } else if (w.find('-') != std::string::npos) {
+        bool onlyAlphaAndHyphen = true, curSegHasUpper = false, anyUpperSeg = false, allSegsShort = true;
+        int segCount = 0, curSegLen = 0;
+        for (size_t i = 0; i <= w.size(); ++i) {
+            if (i == w.size() || w[i] == '-') {
+                if (curSegLen == 0) { onlyAlphaAndHyphen = false; break; }
+                ++segCount;
+                if (curSegLen > 3) allSegsShort = false;
+                if (curSegHasUpper) anyUpperSeg = true;
+                curSegLen = 0; curSegHasUpper = false;
+            } else if (isAsciiAlpha(w[i])) {
+                ++curSegLen;
+                if (isAsciiUpper(w[i])) curSegHasUpper = true;
+            } else { onlyAlphaAndHyphen = false; break; }
+        }
+        suspect = (onlyAlphaAndHyphen && segCount >= 2 && allSegsShort && anyUpperSeg);
+    } else {
+        bool allAsciiAlpha = true, prevLower = false;
+        int lowerToUpper = 0;
+        for (char c : w) {
+            if (!isAsciiAlpha(c)) { allAsciiAlpha = false; break; }
+            if (isAsciiUpper(c)) { if (prevLower) ++lowerToUpper; prevLower = false; }
+            else prevLower = true;
+        }
+        suspect = (allAsciiAlpha && lowerToUpper >= 2 && isAsciiLower(w.back()));
+    }
+    if (!suspect) return false;
+
+    for (const auto& lw : line.words) {
+        std::string cl = cleanLookupToken(lw.text);
+        if (cl.size() >= 4 && isPureLatinWordToken(cl) && (!isKnownWord || isKnownWord(cl))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace ocr_detail
+
+OcrHit chooseBetterOcrHit(const OcrHit& primaryHit, const OcrHit& secondaryHit,
+                          const WordExistsFn& isKnownWord) {
+    if (!primaryHit.found) return secondaryHit;
+    if (!secondaryHit.found) return primaryHit;
+
+    const bool pGarbSent = looksLikeGarbledOcrText(primaryHit.sentence);
+    const bool sGarbSent = looksLikeGarbledOcrText(secondaryHit.sentence);
+    const bool pKnown = isKnownWord ? isKnownWord(primaryHit.word) : false;
+    const bool sKnown = isKnownWord ? isKnownWord(secondaryHit.word) : false;
+
+    if (toLowerUtf8(primaryHit.word) == toLowerUtf8(secondaryHit.word)) {
+        if (pGarbSent && !sGarbSent) return secondaryHit;
+        if (!sGarbSent && secondaryHit.sentence.size() > primaryHit.sentence.size() + 6) return secondaryHit;
+        return primaryHit;
+    }
+    if (!pKnown && sKnown && !sGarbSent) return secondaryHit;
+    if (!pKnown && !sKnown) {
+        if (pGarbSent && !sGarbSent) return secondaryHit;
+        if (countUtf8Codepoints(primaryHit.word) <= 2 &&
+            countUtf8Codepoints(secondaryHit.word) >= 3 && !sGarbSent) return secondaryHit;
+    }
+    return primaryHit;
+}
+
+} // namespace hoverdict

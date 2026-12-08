@@ -1,0 +1,209 @@
+#pragma once
+
+#include "common/types.h"
+#include "common/utf8.h"
+
+#include <miniz.h>
+#include <algorithm>
+#include <cstdint>
+#include <fstream>
+#include <list>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace hoverdict {
+
+class IDictReader {
+public:
+    virtual ~IDictReader() = default;
+    virtual const std::string& name() const = 0;
+    virtual size_t entryCount() const = 0;
+    virtual bool lookupExact(const std::string& lowerKey, DictEntry& outEntry) const = 0;
+};
+
+inline uint16_t readBE16(const uint8_t* p) {
+    return static_cast<uint16_t>((p[0] << 8) | p[1]);
+}
+inline uint32_t readBE32(const uint8_t* p) {
+    return (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) |
+           (static_cast<uint32_t>(p[2]) << 8)  | static_cast<uint32_t>(p[3]);
+}
+inline uint64_t readBE64(const uint8_t* p) {
+    return (static_cast<uint64_t>(readBE32(p)) << 32) | readBE32(p + 4);
+}
+inline uint16_t readLE16(const uint8_t* p) {
+    return static_cast<uint16_t>(p[0] | (p[1] << 8));
+}
+inline uint32_t readLE32(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+}
+
+inline bool readFileBytesW(const std::wstring& path, std::vector<uint8_t>& out) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f.is_open()) return false;
+    std::streamsize sz = f.tellg();
+    if (sz < 0) return false;
+    out.resize(static_cast<size_t>(sz));
+    f.seekg(0, std::ios::beg);
+    return sz == 0 || f.read(reinterpret_cast<char*>(out.data()), sz).good();
+}
+
+inline bool inflateGzipRaw(const uint8_t* data, size_t len, std::vector<uint8_t>& out,
+                           std::string* outErr = nullptr) {
+    out.clear();
+    if (len < 18 || data[0] != 0x1F || data[1] != 0x8B || data[2] != 8) {
+        if (outErr) *outErr = "Not a valid gzip archive";
+        return false;
+    }
+    const uint8_t flg = data[3];
+    size_t pos = 10;
+    if (flg & 0x04) {
+        if (pos + 2 > len) { if (outErr) *outErr = "Truncated gzip FEXTRA"; return false; }
+        pos += 2 + readLE16(data + pos);
+    }
+    if (flg & 0x08) { while (pos < len && data[pos] != 0) ++pos; ++pos; }
+    if (flg & 0x10) { while (pos < len && data[pos] != 0) ++pos; ++pos; }
+    if (flg & 0x02) pos += 2;
+    if (pos + 8 > len) {
+        if (outErr) *outErr = "Truncated gzip stream";
+        return false;
+    }
+
+    mz_stream strm{};
+    if (mz_inflateInit2(&strm, -MZ_DEFAULT_WINDOW_BITS) != MZ_OK) {
+        if (outErr) *outErr = "Gzip inflate init failed";
+        return false;
+    }
+    strm.next_in = data + pos;
+    strm.avail_in = static_cast<unsigned int>(len - pos);
+
+    uint8_t chunk[16384];
+    int ret = MZ_OK;
+    while (ret == MZ_OK) {
+        strm.next_out = chunk;
+        strm.avail_out = sizeof(chunk);
+        ret = mz_inflate(&strm, MZ_NO_FLUSH);
+        size_t have = sizeof(chunk) - strm.avail_out;
+        if (have > 0) out.insert(out.end(), chunk, chunk + have);
+    }
+    mz_inflateEnd(&strm);
+    if (ret != MZ_STREAM_END) {
+        if (outErr) *outErr = "Gzip inflate failed";
+        return false;
+    }
+    return true;
+}
+
+inline std::string stripDictHtml(const std::string& html, bool collapseBlankLines = false) {
+    std::string out;
+    out.reserve(std::min<size_t>(html.size(), 4096));
+    bool inTag = false, skipBlock = false;
+    std::string tagBuf;
+    for (size_t i = 0; i < html.size(); ++i) {
+        char c = html[i];
+        if (c == '<') { inTag = true; tagBuf.clear(); continue; }
+        if (inTag) {
+            if (c == '>') {
+                inTag = false;
+                std::string low = toLowerAscii(trimAscii(tagBuf));
+                size_t sp = low.find_first_of(" \t\r\n/");
+                std::string name = (sp == std::string::npos) ? low : low.substr(0, sp);
+                if (!low.empty() && low[0] == '/') {
+                    std::string cn = low.substr(1);
+                    if (cn == "style" || cn == "script") skipBlock = false;
+                    if (cn == "div" || cn == "p" || cn == "li" || cn == "tr" ||
+                        cn == "h1" || cn == "h2" || cn == "h3") {
+                        if (!out.empty() && out.back() != '\n') out.push_back('\n');
+                    }
+                } else if (name == "style" || name == "script") {
+                    skipBlock = true;
+                } else if (name == "br" || name == "hr" || name == "tr") {
+                    if (!out.empty() && out.back() != '\n') out.push_back('\n');
+                }
+            } else if (tagBuf.size() < 24) {
+                tagBuf.push_back(c);
+            }
+            continue;
+        }
+        if (skipBlock) continue;
+        if (c == '&') {
+            static constexpr struct { const char* ent; size_t len; char ch; } kEnts[] = {
+                { "&lt;", 4, '<' }, { "&gt;", 4, '>' }, { "&amp;", 5, '&' },
+                { "&quot;", 6, '"' }, { "&nbsp;", 6, ' ' }, { "&#39;", 5, '\'' }
+            };
+            bool matched = false;
+            for (const auto& e : kEnts) {
+                if (html.compare(i, e.len, e.ent) == 0) {
+                    out.push_back(e.ch);
+                    i += e.len - 1;
+                    matched = true;
+                    break;
+                }
+            }
+            if (matched) continue;
+        }
+        if (collapseBlankLines && c == '\r') continue;
+        out.push_back(c);
+    }
+    if (!collapseBlankLines) return trimAscii(out);
+    std::string clean;
+    clean.reserve(out.size());
+    int nlRun = 0;
+    for (char c : out) {
+        if (c == '\n') {
+            if (++nlRun <= 1 && !clean.empty()) clean.push_back('\n');
+        } else {
+            nlRun = 0;
+            clean.push_back(c);
+        }
+    }
+    return trimAscii(clean);
+}
+
+template <typename Key, size_t Capacity>
+class BlockLruCache {
+public:
+    void clear() {
+        std::lock_guard<std::mutex> lk(mu_);
+        order_.clear();
+        map_.clear();
+    }
+
+    bool get(const Key& k, std::vector<uint8_t>& out) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = map_.find(k);
+        if (it == map_.end()) return false;
+        order_.erase(it->second.second);
+        order_.push_front(k);
+        it->second.second = order_.begin();
+        out = it->second.first;
+        return true;
+    }
+
+    void put(const Key& k, const std::vector<uint8_t>& data) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = map_.find(k);
+        if (it != map_.end()) {
+            order_.erase(it->second.second);
+            order_.push_front(k);
+            it->second.second = order_.begin();
+            return;
+        }
+        if (map_.size() >= Capacity && !order_.empty()) {
+            map_.erase(order_.back());
+            order_.pop_back();
+        }
+        order_.push_front(k);
+        map_[k] = { data, order_.begin() };
+    }
+
+private:
+    mutable std::mutex mu_;
+    mutable std::list<Key> order_;
+    mutable std::unordered_map<Key, std::pair<std::vector<uint8_t>, typename std::list<Key>::iterator>> map_;
+};
+
+} // namespace hoverdict

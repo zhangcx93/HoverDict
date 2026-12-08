@@ -103,10 +103,6 @@ public:
     // Deliberately avoids HoverDict's own managed llama-server port so Auto-Detect never latches onto itself!
     static DetectedLocalRuntime probeExternalServers(const std::atomic<bool>* cancelFlag = nullptr);
 
-    // Probes all local servers including optional managedPort (legacy helper).
-    static DetectedLocalRuntime probeLocalServers(int managedPort = 18080,
-                                                  const std::atomic<bool>* cancelFlag = nullptr);
-
     // Probes a specific OpenAI-compatible endpoint (derives /v1/models from /v1/chat/completions).
     static DetectedLocalRuntime probeEndpointModels(const std::string& chatCompletionsEndpoint,
                                                     const std::string& apiKey = "",
@@ -138,7 +134,6 @@ public:
     // Signals any in-flight startup/probe/warmup to abort cooperatively without blocking the caller.
     void requestStop();
     void stopManagedLlama();
-    bool isManagedRunning() const;
     DWORD primaryProcessId() const;
 
 private:

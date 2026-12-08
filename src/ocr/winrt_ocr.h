@@ -20,9 +20,6 @@ public:
                              const WordExistsFn& isKnownWord = nullptr,
                              const OcrPickupOptions& opts = {});
 
-    // Returns BCP-47 tags of all installed Windows WinRT OCR recognizer languages.
-    std::vector<std::string> availableLanguageTags();
-
 private:
     struct Impl;
     Impl* impl_ = nullptr;

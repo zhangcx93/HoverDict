@@ -1,0 +1,328 @@
+#include "test_harness.h"
+
+#include "ai/ai_client.h"
+#include "common/json_lite.h"
+#include "common/types.h"
+#include "ocr/sentence_extractor.h"
+
+#include <string>
+#include <vector>
+
+using namespace hoverdict;
+
+namespace {
+
+std::string extractFirstHl(const HighlightedText& ht) {
+    if (ht.highlights.empty()) return {};
+    const auto& sp = ht.highlights[0];
+    return ht.text.substr(sp.start, sp.length);
+}
+
+} // namespace
+
+void testHighlightAndLlmParsing() {
+    auto hl = parseHighlightMarkers("\xE6\xA8\xB1\xE8\x8A\xB1[[\xE8\xBD\xAC\xE7\x9E\xAC\xE5\x8D\xB3\xE9\x80\x9D]]\xE7\x9A\x84\xE7\xBE\x8E\xE5\x9C\xA8\xE5\x87\xA0\xE5\xA4\xA9\xE5\x86\x85\xE4\xBE\xBF\xE4\xBC\x9A\xE6\xB6\x88\xE9\x80\x9D\xE3\x80\x82");
+    EXPECT_EQ(hl.text, std::string("\xE6\xA8\xB1\xE8\x8A\xB1\xE8\xBD\xAC\xE7\x9E\xAC\xE5\x8D\xB3\xE9\x80\x9D\xE7\x9A\x84\xE7\xBE\x8E\xE5\x9C\xA8\xE5\x87\xA0\xE5\xA4\xA9\xE5\x86\x85\xE4\xBE\xBF\xE4\xBC\x9A\xE6\xB6\x88\xE9\x80\x9D\xE3\x80\x82"));
+    EXPECT_EQ(hl.highlights.size(), static_cast<size_t>(1));
+    EXPECT_EQ(extractFirstHl(hl), std::string("\xE8\xBD\xAC\xE7\x9E\xAC\xE5\x8D\xB3\xE9\x80\x9D"));
+
+    auto enHl = highlightWordInSentence("The ephemeral beauty fades.", "ephemeral");
+    EXPECT_EQ(enHl.highlights.size(), static_cast<size_t>(1));
+    EXPECT_EQ(extractFirstHl(enHl), std::string("ephemeral"));
+
+    auto spacedEn = parseHighlightMarkers("The [[ ephemeral ]] beauty fades.");
+    EXPECT_EQ(spacedEn.text, std::string("The ephemeral beauty fades."));
+    EXPECT_EQ(extractFirstHl(spacedEn), std::string("ephemeral"));
+
+    auto quotedEn = parseHighlightMarkers("Their [[\"analytical,\"]] approach worked.");
+    EXPECT_EQ(extractFirstHl(quotedEn), std::string("analytical"));
+
+    auto spacedZh = parseHighlightMarkers("\xE9\xAB\x98\xE9\x80\x9F\xE5\x85\x89\xE7\xBA\xA4\xE7\xBD\x91\xE7\xBB\x9C\xE5\xB7\xB2[[ \xE9\x81\x8D\xE5\xB8\x83 ]]\xE5\x90\x84\xE5\xA4\xA7\xE5\x9F\x8E\xE5\xB8\x82\xE3\x80\x82");
+    EXPECT_EQ(extractFirstHl(spacedZh), std::string("\xE9\x81\x8D\xE5\xB8\x83"));
+
+    auto hyphenEn = highlightWordInSentence("This is a \"non-interactive\" overlay.", " non-interactive ");
+    EXPECT_EQ(extractFirstHl(hyphenEn), std::string("non-interactive"));
+
+    std::string rawLlm = "<think>reasoning here</think>\n```json\n{\"word\":\"ephemeral\",\"translation\":\"[[短暂]]\"}\n```";
+    JsonValue obj;
+    EXPECT_TRUE(JsonValue::parse(extractJsonFromLlmOutput(rawLlm), obj));
+    EXPECT_EQ(obj.get("word").asString(), std::string("ephemeral"));
+
+    EXPECT_EQ(sanitizeAiWord("  \"[[Protenix]].\" "), std::string("Protenix"));
+    EXPECT_EQ(sanitizeAiWord("C++"), std::string("C++"));
+    EXPECT_EQ(sanitizeAiWord("non-interactive"), std::string("non-interactive"));
+    EXPECT_EQ(sanitizeAiWord("machine learning"), std::string("machine learning"));
+    EXPECT_EQ(sanitizeAiWord("This is a full sentence hallucination."), std::string(""));
+    EXPECT_EQ(sanitizeAiWord("foo\nbar"), std::string(""));
+    EXPECT_EQ(sanitizeAiWord("..."), std::string(""));
+
+    DictEntry missingDict;
+    DictEntry foundSimple; foundSimple.found = true; foundSimple.headword = "reader";
+    DictEntry foundInflected; foundInflected.found = true; foundInflected.headword = "running"; foundInflected.lemma = "run";
+
+    EXPECT_TRUE(shouldReplaceOcrWordWithAiWord("ififiPr", missingDict, "Protenix"));
+    EXPECT_TRUE(shouldReplaceOcrWordWithAiWord("facil", missingDict, "facilitate"));
+    EXPECT_TRUE(shouldReplaceOcrWordWithAiWord("reader", foundSimple, "render"));
+    EXPECT_TRUE(shouldReplaceOcrWordWithAiWord("protein", foundSimple, "Protenix"));
+    EXPECT_TRUE(shouldReplaceOcrWordWithAiWord("protenIx", missingDict, "Protenix"));
+    EXPECT_TRUE(!shouldReplaceOcrWordWithAiWord("running", foundInflected, "run"));
+    EXPECT_TRUE(!shouldReplaceOcrWordWithAiWord("Reader", foundSimple, "reader"));
+    EXPECT_TRUE(!shouldReplaceOcrWordWithAiWord("reader", foundSimple, "The reader finished the book."));
+
+    OcrHit badOcr; badOcr.found = true; badOcr.word = "ififiPr"; badOcr.sentence = "ififiPr";
+    AiExplainResult protRes;
+    EXPECT_TRUE(parseAiExplainJson(
+        R"({"word":"Protenix","sentence":"源的Protenix之上。","translation":"源的[[Protenix]]之上。","highlight_in_translation":"Protenix","context_meaning":"科研模型平台"})",
+        badOcr, protRes));
+    EXPECT_EQ(protRes.word, std::string("Protenix"));
+    EXPECT_EQ(extractFirstHl(protRes.sentence), std::string("Protenix"));
+
+    AiExplainResult recoveredRes;
+    EXPECT_TRUE(parseAiExplainJson(
+        R"({"word":"ififiPr","sentence":"源的[[Protenix]]之上。","translation":"源的[[Protenix]]之上。","context_meaning":"科研模型平台"})",
+        badOcr, recoveredRes));
+    EXPECT_EQ(recoveredRes.word, std::string("Protenix"));
+
+    OcrHit emptyOcr;
+    AiExplainResult blankRes, blankNoteRes;
+    EXPECT_TRUE(!parseAiExplainJson(R"({"word":"","sentence":"","translation":"","context_meaning":""})", emptyOcr, blankRes));
+    EXPECT_TRUE(parseAiExplainJson(R"({"word":"","sentence":"","translation":"","context_meaning":"无可读单词"})", emptyOcr, blankNoteRes));
+    EXPECT_EQ(blankNoteRes.word, std::string(""));
+
+    EXPECT_EQ(extractFirstHl(highlightWordInSentence("Tools facilitating rapid learning are helpful.", "facilitate")), std::string("facilitating"));
+    EXPECT_EQ(extractFirstHl(highlightWordInSentence("She went home early.", "go")), std::string("went"));
+
+    OcrHit facilOcr; facilOcr.found = true; facilOcr.word = "facil"; facilOcr.sentence = "Tools facil rapid learning.";
+    AiExplainResult facilRes;
+    EXPECT_TRUE(parseAiExplainJson(
+        R"({"word":"facilitate","sentence":"Tools facilitating rapid learning are helpful.","translation":"[[促进]]快速学习的工具很有用。","highlight_in_translation":"促进","context_meaning":"促进；使便利"})",
+        facilOcr, facilRes));
+    EXPECT_EQ(facilRes.word, std::string("facilitating"));
+
+    OcrHit repreOcr; repreOcr.found = true; repreOcr.word = "repre"; repreOcr.sentence = "suggesting that repre change.";
+    AiExplainResult reprLemRes, reprStemRes;
+    EXPECT_TRUE(parseAiExplainJson(
+        R"({"word":"representation","sentence":"suggesting that representations within L5 neurons could change.","translation":"表明 L5 神经元内部的[[表征]]可能发生变化。","highlight_in_translation":"表征","context_meaning":"神经表征"})",
+        repreOcr, reprLemRes));
+    EXPECT_EQ(reprLemRes.word, std::string("representations"));
+
+    EXPECT_TRUE(parseAiExplainJson(
+        R"({"word":"represent","sentence":"suggesting that representations within L5 neurons could change.","translation":"表明 L5 神经元内部的[[表征]]可能发生变化。","highlight_in_translation":"表征","context_meaning":"神经表征"})",
+        repreOcr, reprStemRes));
+    EXPECT_EQ(reprStemRes.word, std::string("representations"));
+
+    DictEntry foundRepr; foundRepr.found = true; foundRepr.headword = "representations"; foundRepr.lemma = "representation";
+    EXPECT_TRUE(!shouldReplaceOcrWordWithAiWord("representations", foundRepr, "represent",
+        "suggesting that representations within L5 neurons could change."));
+    EXPECT_TRUE(!shouldReplaceOcrWordWithAiWord("representations", foundRepr, "representation",
+        "suggesting that representations within L5 neurons could change."));
+    EXPECT_TRUE(shouldReplaceOcrWordWithAiWord("reader", foundSimple, "render",
+        "The GPU can render frames smoothly."));
+}
+
+void testMultilingualAiParsingAndHighlighting() {
+    auto trHl = highlightWordInSentence("Aksili\xC4\x9F" "e ra\xC4\x9Fmen diren\xC3\xA7li kald\xC4\xB1.", "D\xC4\xB0REN\xC3\x87L\xC4\xB0");
+    EXPECT_EQ(extractFirstHl(trHl), std::string("diren\xC3\xA7li"));
+
+    auto zhHl = highlightWordInSentence("\xE6\x88\x91\xE4\xBB\xAC\xE5\x9C\xA8\xE7\xA5\x9E\xE7\xBB\x8F\xE7\xBD\x91\xE7\xBB\x9C\xE5\xBB\xBA\xE6\xA8\xA1\xE4\xB8\xAD\xE5\x8F\x96\xE5\xBE\x97\xE4\xBA\x86\xE7\xAA\x81\xE7\xA0\xB4\xE3\x80\x82",
+                                        "\xE7\xA5\x9E\xE7\xBB\x8F\xE7\xBD\x91\xE7\xBB\x9C");
+    EXPECT_EQ(extractFirstHl(zhHl), std::string("\xE7\xA5\x9E\xE7\xBB\x8F\xE7\xBD\x91\xE7\xBB\x9C"));
+
+    auto arHl = highlightWordInSentence("\xD9\x8A\xD8\xB9\xD8\xAA\xD9\x85\xD8\xAF \xD8\xA7\xD9\x84\xD8\xB0\xD9\x83\xD8\xA7\xD8\xA1 \xD8\xA7\xD9\x84\xD8\xA7\xD8\xB5\xD8\xB7\xD9\x86\xD8\xA7\xD8\xB9\xD9\x8A.",
+                                        "\xD8\xA7\xD9\x84\xD8\xB0\xD9\x83\xD8\xA7\xD8\xA1");
+    EXPECT_EQ(arHl.highlights.size(), static_cast<size_t>(1));
+
+    DictEntry missing;
+    EXPECT_TRUE(shouldReplaceOcrWordWithAiWord("\xE7\xA5\x9E", missing,
+                                               "\xE7\xA5\x9E\xE7\xBB\x8F\xE7\xBD\x91\xE7\xBB\x9C",
+                                               "\xE6\x88\x91\xE4\xBB\xAC\xE5\x9C\xA8\xE7\xA5\x9E\xE7\xBB\x8F\xE7\xBD\x91\xE7\xBB\x9C\xE5\xBB\xBA\xE6\xA8\xA1\xE4\xB8\xAD\xE3\x80\x82"));
+    EXPECT_TRUE(shouldReplaceOcrWordWithAiWord("cozumleme", missing,
+                                               "\xC3\xA7\xC3\xB6z\xC3\xBCmleme",
+                                               "Bu algoritma \xC3\xA7\xC3\xB6z\xC3\xBCmleme yapar."));
+
+    OcrHit enHit; enHit.found = true; enHit.word = "resilient"; enHit.sentence = "She remained resilient despite the setback.";
+    AiExplainResult trRes;
+    EXPECT_TRUE(parseAiExplainJson(
+        R"({"word":"resilient","sentence":"She remained resilient despite the setback.","translation":"Aksiliğe rağmen dirençli kaldı.","highlight_in_translation":"","context_meaning":"dirençli; zorluklara karşı dayanıklı"})",
+        enHit, trRes));
+    EXPECT_TRUE(trRes.ok);
+    EXPECT_EQ(extractFirstHl(trRes.translation), std::string("diren\xC3\xA7li"));
+}
+
+void testContextualUiAndNonSentenceHandling() {
+    EXPECT_TRUE(!textLooksLikeSentenceContext("Play", "Play"));
+    EXPECT_TRUE(!textLooksLikeSentenceContext("Play.", "Play"));
+    EXPECT_TRUE(!textLooksLikeSentenceContext("New Game", "Game"));
+    EXPECT_TRUE(!textLooksLikeSentenceContext("Load Game", "Load"));
+    EXPECT_TRUE(!textLooksLikeSentenceContext("Adobe Acrobat", "Acrobat"));
+    EXPECT_TRUE(!textLooksLikeSentenceContext("Pull requests", "Pull"));
+    EXPECT_TRUE(!textLooksLikeSentenceContext("Add to Queue", "Queue"));
+    EXPECT_TRUE(!textLooksLikeSentenceContext("File Edit View Selection Go Run Terminal Help", "Run"));
+    EXPECT_TRUE(!textLooksLikeSentenceContext("Continue Play Load Game Settings Quit", "Play"));
+    EXPECT_TRUE(!textLooksLikeSentenceContext("\xE5\xBC\x80\xE5\xA7\x8B\xE6\xB8\xB8\xE6\x88\x8F", "\xE5\xBC\x80\xE5\xA7\x8B"));
+
+    EXPECT_TRUE(textLooksLikeSentenceContext("The ephemeral beauty fades.", "ephemeral"));
+    EXPECT_TRUE(textLooksLikeSentenceContext("Press F to interact with the merchant.", "interact"));
+    EXPECT_TRUE(textLooksLikeSentenceContext("Save changes?", "Save"));
+    EXPECT_TRUE(textLooksLikeSentenceContext("that representations work.", "representations"));
+    EXPECT_TRUE(textLooksLikeSentenceContext("\xE6\xBA\x90\xE7\x9A\x84Protenix\xE4\xB9\x8B\xE4\xB8\x8A\xE3\x80\x82", "Protenix"));
+    EXPECT_TRUE(textLooksLikeSentenceContext("result = dictMgr_.compute_gradient(loss_tensor);", "gradient"));
+    EXPECT_TRUE(textLooksLikeSentenceContext("L(\xCE\xB8) = \xCE\xA3_i \xCE\xB1_i log p(y_i|x_i) defines the regularized objective.", "regularized"));
+    EXPECT_TRUE(textLooksLikeSentenceContext("\xD8\xA7\xD9\x84\xD8\xB0\xD9\x83\xD8\xA7\xD8\xA1 \xD8\xA7\xD9\x84\xD8\xA7\xD8\xB5\xD8\xB7\xD9\x86\xD8\xA7\xD8\xB9\xD9\x8A \xD9\x8A\xD8\xBA\xD9\x8A\xD8\xB1 \xD8\xA7\xD9\x84\xD8\xB9\xD8\xA7\xD9\x84\xD9\x85.", "\xD8\xA7\xD9\x84\xD8\xB0\xD9\x83\xD8\xA7\xD8\xA1"));
+    EXPECT_TRUE(textLooksLikeSentenceContext("PRESS F TO INTERACT", "INTERACT"));
+
+    {
+        std::vector<OcrLineBox> menuLines = {
+            { "ELDEN RING", { { "ELDEN", { 120, 80, 220, 120 } }, { "RING", { 232, 80, 310, 120 } } }, { 120, 80, 310, 120 } },
+            { "Continue",   { { "Continue", { 140, 180, 230, 204 } } }, { 140, 180, 230, 204 } },
+            { "Play",       { { "Play", { 140, 224, 195, 248 } } }, { 140, 224, 195, 248 } },
+            { "Load Game",  { { "Load", { 140, 268, 192, 292 } }, { "Game", { 200, 268, 258, 292 } } }, { 140, 268, 258, 292 } },
+            { "Settings",   { { "Settings", { 140, 312, 224, 336 } } }, { 140, 312, 224, 336 } },
+            { "Quit",       { { "Quit", { 140, 356, 188, 380 } } }, { 140, 356, 188, 380 } }
+        };
+        OcrHit menuHit = extractHoveredWordAndSentence(menuLines, 165, 236, 96);
+        EXPECT_TRUE(menuHit.found && !menuHit.hasSentenceContext);
+        EXPECT_EQ(menuHit.word, std::string("Play"));
+        EXPECT_EQ(menuHit.sentence, std::string("Play"));
+        EXPECT_TRUE(menuHit.nearbyUiTexts.size() >= 3);
+        bool sawContinue = false, sawSettings = false;
+        for (const auto& s : menuHit.nearbyUiTexts) {
+            if (s.find("Continue") != std::string::npos) sawContinue = true;
+            if (s.find("Settings") != std::string::npos) sawSettings = true;
+        }
+        EXPECT_TRUE(sawContinue && sawSettings);
+    }
+
+    {
+        ScreenContext desk;
+        desk.surfaceKind = "desktop";
+        desk.windowTitle = "Windows Desktop";
+        desk.processName = "explorer.exe";
+        std::string df = formatScreenContextForPrompt(&desk, { "Adobe Acrobat", "Recycle Bin" });
+        EXPECT_TRUE(df.find("Windows Desktop") != std::string::npos && df.find("Adobe Acrobat") != std::string::npos);
+
+        ScreenContext game;
+        game.surfaceKind = "fullscreen";
+        game.windowTitle = "Elden Ring";
+        game.processName = "eldenring.exe";
+        std::string gf = formatScreenContextForPrompt(&game, { "Continue", "Load Game", "Settings" });
+        EXPECT_TRUE(gf.find("Fullscreen app") != std::string::npos && gf.find("Elden Ring") != std::string::npos &&
+                    gf.find("eldenring.exe") != std::string::npos && gf.find("Load Game") != std::string::npos);
+    }
+
+    {
+        OcrHit uiHit; uiHit.found = true; uiHit.word = "Play"; uiHit.sentence = "Play"; uiHit.hasSentenceContext = false;
+        AiExplainResult gameRes, leakRes, promoRes, echoRes;
+
+        EXPECT_TRUE(parseAiExplainJson(
+            R"({"word":"Play","in_sentence":false,"sentence":"","translation":"","highlight_in_translation":"","context_meaning":"开始游戏（游戏主菜单中的启动按钮）"})",
+            uiHit, gameRes));
+        EXPECT_TRUE(gameRes.ok && !gameRes.hasSentence() && gameRes.sentence.text.empty() && gameRes.translation.text.empty());
+        EXPECT_EQ(gameRes.word, std::string("Play"));
+        EXPECT_TRUE(gameRes.contextMeaning.find("\xE5\xBC\x80\xE5\xA7\x8B\xE6\xB8\xB8\xE6\x88\x8F") != std::string::npos);
+
+        EXPECT_TRUE(parseAiExplainJson(
+            R"({"word":"Play","in_sentence":false,"sentence":"Play","translation":"[[播放]]","context_meaning":"播放（音乐播放器中的播放控制按钮）"})",
+            uiHit, leakRes));
+        EXPECT_TRUE(leakRes.ok && !leakRes.hasSentence() && leakRes.contextMeaning.find("\xE6\x92\xAD\xE6\x94\xBE") != std::string::npos);
+
+        EXPECT_TRUE(parseAiExplainJson(
+            R"({"word":"Play","in_sentence":false,"sentence":"","translation":"[[播放]]","context_meaning":""})",
+            uiHit, promoRes));
+        EXPECT_TRUE(promoRes.ok && !promoRes.hasSentence());
+        EXPECT_EQ(promoRes.contextMeaning, std::string("\xE6\x92\xAD\xE6\x94\xBE"));
+
+        EXPECT_TRUE(parseAiExplainJson(
+            R"({"word":"Play","in_sentence":true,"sentence":"Play","translation":"[[开始游戏]]","context_meaning":"开始游戏（游戏主菜单按钮）"})",
+            uiHit, echoRes));
+        EXPECT_TRUE(echoRes.ok && !echoRes.hasSentence());
+
+        OcrHit loadHit; loadHit.found = true; loadHit.word = "Load"; loadHit.sentence = "Load Game"; loadHit.hasSentenceContext = false;
+        AiExplainResult btnRes;
+        EXPECT_TRUE(parseAiExplainJson(
+            R"({"word":"Load","in_sentence":true,"sentence":"Load Game","translation":"[[加载]]游戏","context_meaning":"加载游戏存档"})",
+            loadHit, btnRes));
+        EXPECT_TRUE(btnRes.ok && !btnRes.hasSentence());
+
+        OcrHit proseHit; proseHit.found = true; proseHit.word = "Play"; proseHit.sentence = "Press Play to start a new campaign."; proseHit.hasSentenceContext = true;
+        AiExplainResult sentRes;
+        EXPECT_TRUE(parseAiExplainJson(
+            R"({"word":"Play","in_sentence":true,"sentence":"Press Play to start a new campaign.","translation":"按下[[开始游戏]]以开启新战役。","highlight_in_translation":"开始游戏","context_meaning":"开始游戏（此处指启动新战役的按钮）"})",
+            proseHit, sentRes));
+        EXPECT_TRUE(sentRes.ok && sentRes.hasSentence());
+        EXPECT_EQ(sentRes.sentence.text, std::string("Press Play to start a new campaign."));
+        EXPECT_EQ(sentRes.translation.highlights.size(), static_cast<size_t>(1));
+    }
+}
+
+void testHighlightReconciliationGeneralFix() {
+    auto parseCase = [](const std::string& word, const std::string& sent, const std::string& json) {
+        OcrHit hit; hit.found = true; hit.word = word; hit.sentence = sent; hit.hasSentenceContext = true;
+        AiExplainResult res;
+        EXPECT_TRUE(parseAiExplainJson(json, hit, res));
+        return res;
+    };
+
+    {
+        auto res = parseCase("task-outcome",
+            "Surprisingly, among synapses with the poorest population coupling, a second population of coactive synapses was discovered that was also associated with tuft spikes and functionally selective for task-outcome.",
+            R"({"word":"task-outcome","sentence":"Surprisingly, among synapses with the poorest population coupling, a second population of coactive synapses was discovered that was also associated with tuft spikes and functionally selective for task-outcome.","translation":"令人惊讶的是，在具有最差群体耦合度的突触中，发现了一个第二组协同突触，该突触也与树突棘相关，并且在功能上具有任务 - 结果的[[选择性]]。","highlight_in_translation":"选择性","context_meaning":"任务 - 结果（此处指与特定任务执行相关的神经活动结果）"})");
+        EXPECT_TRUE(res.ok && res.hasSentence());
+        EXPECT_EQ(extractFirstHl(res.sentence), std::string("task-outcome"));
+        EXPECT_EQ(extractFirstHl(res.translation), std::string("\xE4\xBB\xBB\xE5\x8A\xA1 - \xE7\xBB\x93\xE6\x9E\x9C"));
+    }
+
+    {
+        auto res = parseCase("task-outcome", "Synapses were functionally selective for task-outcome.",
+            R"({"word":"task-outcome","context_meaning":"任务结果（与任务执行相关的结果）","in_sentence":true,"sentence":"Synapses were functionally selective for [[task-outcome]].","translation":"突触在功能上具有任务 - 结果的[[选择性]]。","highlight_in_translation":"选择性"})");
+        EXPECT_EQ(extractFirstHl(res.translation), std::string("\xE4\xBB\xBB\xE5\x8A\xA1 - \xE7\xBB\x93\xE6\x9E\x9C"));
+    }
+
+    {
+        auto res1 = parseCase("ephemeral", "The ephemeral beauty fades within days.",
+            R"({"word":"ephemeral","context_meaning":"转瞬即逝的（形容极其短暂）","in_sentence":true,"sentence":"The [[ephemeral]] beauty fades within days.","translation":"这份美转瞬即逝，在几天内便会[[消逝]]。","highlight_in_translation":"消逝"})");
+        EXPECT_EQ(extractFirstHl(res1.translation), std::string("\xE8\xBD\xAC\xE7\x9E\xAC\xE5\x8D\xB3\xE9\x80\x9D"));
+
+        auto res2 = parseCase("ephemeral", "The ephemeral beauty fades within days.",
+            R"({"word":"ephemeral","context_meaning":"转瞬即逝的（形容极其短暂）","in_sentence":true,"sentence":"The [[ephemeral]] beauty fades within days.","translation":"转瞬即逝的美在几天内便会[[消逝]]。","highlight_in_translation":"消逝"})");
+        EXPECT_EQ(extractFirstHl(res2.translation), std::string("\xE8\xBD\xAC\xE7\x9E\xAC\xE5\x8D\xB3\xE9\x80\x9D\xE7\x9A\x84"));
+    }
+
+    {
+        auto res = parseCase("task-outcome", "Synapses were functionally selective for task-outcome.",
+            R"({"word":"task-outcome","context_meaning":"任务 - 结果（此处指神经活动结果）","in_sentence":true,"sentence":"Synapses were functionally selective for [[task-outcome]].","translation":"突触在功能上[[具有任务 - 结果的选择性]]。","highlight_in_translation":"具有任务 - 结果的选择性"})");
+        EXPECT_EQ(extractFirstHl(res.translation), std::string("\xE4\xBB\xBB\xE5\x8A\xA1 - \xE7\xBB\x93\xE6\x9E\x9C"));
+    }
+
+    {
+        auto res = parseCase("task-outcome", "Synapses were functionally selective for task-outcome.",
+            R"({"word":"task-outcome","context_meaning":"任务结果","in_sentence":true,"sentence":"Synapses were functionally selective for [[task-outcome]].","translation":"突触在功能上具有[[任务]] - [[结果]]的选择性。","highlight_in_translation":"任务 - 结果"})");
+        EXPECT_EQ(res.translation.highlights.size(), static_cast<size_t>(1));
+        EXPECT_EQ(extractFirstHl(res.translation), std::string("\xE4\xBB\xBB\xE5\x8A\xA1 - \xE7\xBB\x93\xE6\x9E\x9C"));
+    }
+
+    {
+        auto res = parseCase("ubiquitous", "High-speed fiber networks have become ubiquitous across major cities.",
+            R"({"word":"ubiquitous","context_meaning":"无所不在的；普遍存在的（此处指高速光纤网络已广泛覆盖各大城市）","in_sentence":true,"sentence":"High-speed fiber networks have become [[ubiquitous]] across major cities.","translation":"高速光纤网络已[[遍布]]各大城市。","highlight_in_translation":"遍布"})");
+        EXPECT_EQ(extractFirstHl(res.translation), std::string("\xE9\x81\x8D\xE5\xB8\x83"));
+    }
+
+    {
+        auto res = parseCase("resilient", "She remained resilient despite the setback.",
+            R"({"word":"resilient","context_meaning":"dirençli; zorluklara karşı dayanıklı","in_sentence":true,"sentence":"She remained [[resilient]] despite the setback.","translation":"Aksiliğe rağmen dirençli [[kaldı]].","highlight_in_translation":"dirençli"})");
+        EXPECT_EQ(extractFirstHl(res.translation), std::string("diren\xC3\xA7li"));
+    }
+
+    {
+        std::string s = "Among synapses with the poorest population coupling, a second population was discovered.";
+        size_t secondPos = s.rfind("population");
+        OcrHit hit; hit.found = true; hit.word = "population"; hit.sentence = s;
+        hit.wordOffsetInSentence = secondPos; hit.wordLenInSentence = 10; hit.hasSentenceContext = true;
+        AiExplainResult res;
+        EXPECT_TRUE(parseAiExplainJson(
+            R"({"word":"population","context_meaning":"群体；种群","in_sentence":true,"sentence":"Among synapses with the poorest population coupling, a second population was discovered.","translation":"在群体耦合度最差的突触中，发现了第二组[[群体]]。","highlight_in_translation":"群体"})",
+            hit, res));
+        EXPECT_EQ(res.sentence.highlights.size(), static_cast<size_t>(1));
+        EXPECT_EQ(res.sentence.highlights[0].start, secondPos);
+    }
+}

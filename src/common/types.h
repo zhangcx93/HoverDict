@@ -1,7 +1,9 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace hoverdict {
@@ -35,10 +37,16 @@ struct RectF {
     }
 };
 
-struct PointI {
-    int x = 0;
-    int y = 0;
-};
+inline RectI clampAndRebalanceRect(int cx, int cy, int halfW, int halfH, const RectI& bounds) {
+    int l = cx - halfW, r = cx + halfW;
+    int t = cy - halfH, b = cy + halfH;
+    if (l < bounds.left)   { r += (bounds.left - l); l = bounds.left; }
+    if (r > bounds.right)  { l -= (r - bounds.right); r = bounds.right; }
+    if (t < bounds.top)    { b += (bounds.top - t); t = bounds.top; }
+    if (b > bounds.bottom) { t -= (b - bounds.bottom); b = bounds.bottom; }
+    return { std::max(bounds.left, l), std::max(bounds.top, t),
+             std::min(bounds.right, r), std::min(bounds.bottom, b) };
+}
 
 struct ScreenContext {
     std::string surfaceKind;     // "window", "fullscreen", "desktop", "taskbar"
@@ -167,14 +175,6 @@ inline std::string aiProviderToString(AiProvider p) {
     return "builtin_local";
 }
 
-inline AiProvider aiProviderFromString(const std::string& s) {
-    if (s == "builtin_local")  return AiProvider::BuiltinLocal;
-    if (s == "external_local") return AiProvider::ExternalLocal;
-    if (s == "cloud_api" || s == "openai_api") return AiProvider::CloudApi;
-    if (s == "off")            return AiProvider::Off;
-    return AiProvider::BuiltinLocal;
-}
-
 struct ManagedLlamaConfig {
     bool autoStart = false;
     std::string serverExe;            // Path to llama-server.exe
@@ -204,24 +204,13 @@ struct ManagedLlamaConfig {
     int translateCtxSize = 2048;
 
     bool operator==(const ManagedLlamaConfig& o) const {
-        return autoStart == o.autoStart &&
-               serverExe == o.serverExe &&
-               modelPath == o.modelPath &&
-               mmprojPath == o.mmprojPath &&
-               modelAlias == o.modelAlias &&
-               port == o.port &&
-               gpuLayers == o.gpuLayers &&
-               ctxSize == o.ctxSize &&
-               accelMode == o.accelMode &&
-               accelDevice == o.accelDevice &&
-               flashAttn == o.flashAttn &&
-               cpuThreads == o.cpuThreads &&
-               translateAutoStart == o.translateAutoStart &&
-               translateModelPath == o.translateModelPath &&
-               translateModelAlias == o.translateModelAlias &&
-               translatePort == o.translatePort &&
-               translateGpuLayers == o.translateGpuLayers &&
-               translateCtxSize == o.translateCtxSize;
+        auto tie = [](const ManagedLlamaConfig& c) {
+            return std::tie(c.autoStart, c.serverExe, c.modelPath, c.mmprojPath, c.modelAlias,
+                            c.port, c.gpuLayers, c.ctxSize, c.accelMode, c.accelDevice,
+                            c.flashAttn, c.cpuThreads, c.translateAutoStart, c.translateModelPath,
+                            c.translateModelAlias, c.translatePort, c.translateGpuLayers, c.translateCtxSize);
+        };
+        return tie(*this) == tie(o);
     }
     bool operator!=(const ManagedLlamaConfig& o) const { return !(*this == o); }
 };
@@ -324,71 +313,42 @@ struct AiConfig {
 
     bool effectiveIsSplit() const {
         AiProvider p = effectiveProvider();
-        if (p == AiProvider::BuiltinLocal) {
-            return mode == "local_split" && !translateEndpoint.empty() && !translateModel.empty();
-        }
-        if (p == AiProvider::ExternalLocal) {
-            return !externalTranslateModel.empty() && externalTranslateModel != externalModel;
-        }
+        if (p == AiProvider::BuiltinLocal)  return mode == "local_split" && !translateEndpoint.empty() && !translateModel.empty();
+        if (p == AiProvider::ExternalLocal) return !externalTranslateModel.empty() && externalTranslateModel != externalModel;
         return false;
     }
 
     std::string effectiveTranslateEndpoint() const {
         AiProvider p = effectiveProvider();
-        if (p == AiProvider::ExternalLocal) {
-            return externalTranslateEndpoint.empty() ? externalEndpoint : externalTranslateEndpoint;
-        }
-        if (p == AiProvider::BuiltinLocal) {
-            return translateEndpoint;
-        }
-        return {};
+        if (p == AiProvider::ExternalLocal) return externalTranslateEndpoint.empty() ? externalEndpoint : externalTranslateEndpoint;
+        return (p == AiProvider::BuiltinLocal) ? translateEndpoint : std::string{};
     }
 
     std::string effectiveTranslateModel() const {
         AiProvider p = effectiveProvider();
         if (p == AiProvider::ExternalLocal) return externalTranslateModel;
-        if (p == AiProvider::BuiltinLocal)  return translateModel;
-        return {};
+        return (p == AiProvider::BuiltinLocal) ? translateModel : std::string{};
     }
 
     std::string effectiveTranslateApiKey() const {
         AiProvider p = effectiveProvider();
-        if (p == AiProvider::ExternalLocal) {
-            return externalTranslateApiKey.empty() ? externalApiKey : externalTranslateApiKey;
-        }
-        if (p == AiProvider::BuiltinLocal) return translateApiKey;
-        return {};
+        if (p == AiProvider::ExternalLocal) return externalTranslateApiKey.empty() ? externalApiKey : externalTranslateApiKey;
+        return (p == AiProvider::BuiltinLocal) ? translateApiKey : std::string{};
     }
 
     bool operator==(const AiConfig& o) const {
-        return enabled == o.enabled &&
-               provider == o.provider &&
-               mode == o.mode &&
-               visionEnabled == o.visionEnabled &&
-               activeVisionModelId == o.activeVisionModelId &&
-               activeTranslateModelId == o.activeTranslateModelId &&
-               translateIsDedicatedMt == o.translateIsDedicatedMt &&
-               endpoint == o.endpoint &&
-               model == o.model &&
-               apiKey == o.apiKey &&
-               translateEndpoint == o.translateEndpoint &&
-               translateModel == o.translateModel &&
-               translateApiKey == o.translateApiKey &&
-               externalEndpoint == o.externalEndpoint &&
-               externalModel == o.externalModel &&
-               externalApiKey == o.externalApiKey &&
-               externalTranslateEndpoint == o.externalTranslateEndpoint &&
-               externalTranslateModel == o.externalTranslateModel &&
-               externalTranslateApiKey == o.externalTranslateApiKey &&
-               externalVisionEnabled == o.externalVisionEnabled &&
-               cloudEndpoint == o.cloudEndpoint &&
-               cloudModel == o.cloudModel &&
-               cloudApiKey == o.cloudApiKey &&
-               cloudVisionEnabled == o.cloudVisionEnabled &&
-               hfMirrorUrl == o.hfMirrorUrl &&
-               hfToken == o.hfToken &&
-               timeoutMs == o.timeoutMs &&
-               managedLlama == o.managedLlama;
+        auto tie = [](const AiConfig& c) {
+            return std::tie(c.enabled, c.provider, c.mode, c.visionEnabled,
+                            c.activeVisionModelId, c.activeTranslateModelId, c.translateIsDedicatedMt,
+                            c.endpoint, c.model, c.apiKey,
+                            c.translateEndpoint, c.translateModel, c.translateApiKey,
+                            c.externalEndpoint, c.externalModel, c.externalApiKey,
+                            c.externalTranslateEndpoint, c.externalTranslateModel, c.externalTranslateApiKey,
+                            c.externalVisionEnabled,
+                            c.cloudEndpoint, c.cloudModel, c.cloudApiKey, c.cloudVisionEnabled,
+                            c.hfMirrorUrl, c.hfToken, c.timeoutMs, c.managedLlama);
+        };
+        return tie(*this) == tie(o);
     }
     bool operator!=(const AiConfig& o) const { return !(*this == o); }
 };
@@ -422,8 +382,6 @@ struct AppConfig {
 
     // Audio / TTS
     bool autoReadOnHover = false;
-    // "winrt" or "online_with_fallback"
-    std::string ttsMode = "winrt";
     // "us" or "uk"
     std::string ttsAccent = "us";
     std::string ttsVoiceHint;

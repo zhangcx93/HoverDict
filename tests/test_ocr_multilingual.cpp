@@ -1,0 +1,255 @@
+#include "test_harness.h"
+
+#include "ai/ai_client.h"
+#include "common/utf8.h"
+#include "ocr/sentence_extractor.h"
+
+#include <string>
+#include <vector>
+
+using namespace hoverdict;
+
+void testMultilingualCodeMathAndFallbackOcr() {
+    EXPECT_TRUE(!looksLikeMojibakeToken("d\xC3\xBC\xC5\x9F\xC3\xBCn\xC3\xBC\xC5\x9F"));
+    EXPECT_TRUE(!looksLikeMojibakeToken("g\xC3\xB6r\xC3\xBCnt\xC3\xBCleme"));
+    EXPECT_TRUE(!looksLikeMojibakeToken("\xC3\xA7\xC3\xB6z\xC3\xBCmleme"));
+    EXPECT_TRUE(!looksLikeMojibakeToken("\xC4\xB0stanbul'da"));
+    EXPECT_TRUE(looksLikeMojibakeToken("eJ12Jl"));
+    EXPECT_TRUE(looksLikeMojibakeToken("CIS-iJl"));
+    EXPECT_TRUE(!looksLikeMojibakeToken("base64Encode"));
+    EXPECT_TRUE(!looksLikeMojibakeToken("utf8ToWide"));
+    EXPECT_TRUE(!looksLikeMojibakeToken("H2O"));
+    EXPECT_EQ(cleanLookupToken("\xC3\xB6\xC4\x9Frenci,"), std::string("\xC3\xB6\xC4\x9Frenci"));
+    EXPECT_EQ(cleanLookupToken("\xC3\xA7\xC3\xB6z\xC3\xBCmleme."), std::string("\xC3\xA7\xC3\xB6z\xC3\xBCmleme"));
+
+    {
+        OcrLineBox trLine{ "", {
+            { "Algoritmalar,", { 20, 40, 140, 62 } }, { "metin,", { 148, 40, 210, 62 } },
+            { "ses", { 218, 40, 250, 62 } }, { "vb.", { 258, 40, 286, 62 } },
+            { "verileri", { 294, 40, 368, 62 } }, { "\xC3\xA7\xC3\xB6z\xC3\xBCmleyebilir.", { 376, 40, 520, 62 } }
+        }, { 20, 40, 620, 62 } };
+        OcrPickupOptions trOpts{ { "tr", "en" } };
+        OcrHit hit = extractHoveredWordAndSentence({ trLine }, 440, 51, 96, nullptr, trOpts);
+        EXPECT_TRUE(hit.found);
+        EXPECT_EQ(hit.word, std::string("\xC3\xA7\xC3\xB6z\xC3\xBCmleyebilir"));
+        EXPECT_TRUE(hit.sentence.find("Algoritmalar") != std::string::npos);
+        EXPECT_TRUE(hit.sentence.find("vb.") != std::string::npos);
+    }
+
+    {
+        OcrLineBox zhLine{ "", {
+            { "\xE6\x88\x91", { 20, 40, 44, 64 } }, { "\xE4\xBB\xAC", { 44, 40, 68, 64 } },
+            { "\xE5\x9C\xA8", { 68, 40, 92, 64 } }, { "PyTorch", { 98, 40, 178, 64 } },
+            { "\xE4\xB8\xAD", { 184, 40, 208, 64 } }, { "\xE5\xAE\x9E", { 208, 40, 232, 64 } },
+            { "\xE7\x8E\xB0", { 232, 40, 256, 64 } }, { "\xE7\xA5\x9E", { 256, 40, 280, 64 } },
+            { "\xE7\xBB\x8F", { 280, 40, 304, 64 } }, { "\xE7\xBD\x91", { 304, 40, 328, 64 } },
+            { "\xE7\xBB\x9C", { 328, 40, 352, 64 } }, { "\xE3\x80\x82", { 352, 40, 370, 64 } }
+        }, { 20, 40, 420, 64 } };
+        OcrPickupOptions zhOpts{ { "zh", "en" } };
+        auto knownFn = [](const std::string& w) {
+            return w == "\xE7\xA5\x9E\xE7\xBB\x8F\xE7\xBD\x91\xE7\xBB\x9C" || w == "PyTorch";
+        };
+        OcrHit zhCompound = extractHoveredWordAndSentence({ zhLine }, 290, 52, 96, knownFn, zhOpts);
+        EXPECT_TRUE(zhCompound.found && !zhCompound.isProvisionalCjkChar);
+        EXPECT_EQ(zhCompound.word, std::string("\xE7\xA5\x9E\xE7\xBB\x8F\xE7\xBD\x91\xE7\xBB\x9C"));
+
+        OcrHit mixedEn = extractHoveredWordAndSentence({ zhLine }, 135, 52, 96, knownFn, zhOpts);
+        EXPECT_TRUE(mixedEn.found);
+        EXPECT_EQ(mixedEn.word, std::string("PyTorch"));
+    }
+
+    {
+        OcrLineBox arLine{ "", {
+            { "AI", { 20, 40, 50, 66 } },
+            { "\xD8\xA7\xD9\x84\xD8\xB0\xD9\x83\xD8\xA7\xD8\xA1", { 64, 40, 148, 66 } },
+            { "\xD8\xA7\xD9\x84\xD8\xA7\xD8\xB5\xD8\xB7\xD9\x86\xD8\xA7\xD8\xB9\xD9\x8A", { 156, 40, 270, 66 } }
+        }, { 20, 40, 300, 66 } };
+        OcrPickupOptions enZhTr{ { "en", "zh", "tr" } };
+        EXPECT_TRUE(!extractHoveredWordAndSentence({ arLine }, 100, 52, 96, nullptr, enZhTr).found);
+
+        OcrPickupOptions withAr{ { "ar", "en" } };
+        OcrHit arHit = extractHoveredWordAndSentence({ arLine }, 100, 52, 96, nullptr, withAr);
+        EXPECT_TRUE(arHit.found);
+        EXPECT_EQ(arHit.word, std::string("\xD8\xA7\xD9\x84\xD8\xB0\xD9\x83\xD8\xA7\xD8\xA1"));
+
+        OcrLineBox arHalluc{ "", { { "ISj", { 20, 40, 72, 66 } }, { "Jl", { 84, 40, 120, 66 } } }, { 20, 40, 220, 66 } };
+        auto noDict = [](const std::string&) { return false; };
+        EXPECT_TRUE(!extractHoveredWordAndSentence({ arHalluc }, 45, 52, 96, noDict, enZhTr).found);
+        EXPECT_TRUE(!extractHoveredWordAndSentence({ arHalluc }, 100, 52, 96, noDict, enZhTr).found);
+    }
+
+    {
+        EXPECT_TRUE(!looksLikeGarbledOcrText("L(\xCE\xB8) = \xCE\xA3_i \xCE\xB1_i log p(y_i|x_i) defines the regularized objective."));
+        OcrLineBox mathLine{ "", {
+            { "L(\xCE\xB8)", { 20, 40, 68, 64 } }, { "=", { 74, 40, 90, 64 } },
+            { "\xCE\xA3_i", { 96, 40, 130, 64 } }, { "f(x)=convex(x)+g(y)", { 140, 40, 340, 64 } },
+            { "defines", { 350, 40, 425, 64 } }, { "the", { 433, 40, 468, 64 } },
+            { "regularized", { 476, 40, 586, 64 } }, { "objective.", { 594, 40, 690, 64 } }
+        }, { 20, 40, 720, 64 } };
+        OcrHit hReg = extractHoveredWordAndSentence({ mathLine }, 530, 52, 96);
+        EXPECT_TRUE(hReg.found);
+        EXPECT_EQ(hReg.word, std::string("regularized"));
+        EXPECT_TRUE(hReg.sentence.find("objective") != std::string::npos);
+
+        OcrHit hConv = extractHoveredWordAndSentence({ mathLine }, 220, 52, 96);
+        EXPECT_TRUE(hConv.found);
+        EXPECT_EQ(hConv.word, std::string("convex"));
+    }
+
+    {
+        OcrLineBox codeLine{ "", {
+            { "dictMgr_.compute_gradient(loss_tensor);", { 20, 40, 420, 62 } },
+            { "std::unordered_map<std::string,int>", { 436, 40, 756, 62 } }
+        }, { 20, 40, 760, 62 } };
+        EXPECT_EQ(extractHoveredWordAndSentence({ codeLine }, 230, 51, 96).word, std::string("gradient"));
+        EXPECT_EQ(extractHoveredWordAndSentence({ codeLine }, 360, 51, 96).word, std::string("tensor"));
+        EXPECT_EQ(extractHoveredWordAndSentence({ codeLine }, 520, 51, 96).word, std::string("unordered"));
+
+        OcrLineBox camelLine{ "", { { "isResilientNode", { 20, 80, 170, 102 } }, { "PyTorch", { 190, 80, 260, 102 } } }, { 20, 80, 320, 102 } };
+        EXPECT_EQ(extractHoveredWordAndSentence({ camelLine }, 80, 91, 96).word, std::string("Resilient"));
+        EXPECT_EQ(extractHoveredWordAndSentence({ camelLine }, 225, 91, 96).word, std::string("PyTorch"));
+    }
+
+    {
+        auto smallDict = [](const std::string& w) {
+            return w == "deploy" || w == "pipeline" || w == "using" || w == "text";
+        };
+        OcrLineBox arHalluc{ "", {
+            { "CIS-WI", { 20, 40, 110, 66 } }, { "ISj", { 120, 40, 170, 66 } },
+            { "Jl", { 180, 40, 220, 66 } }, { "cISjJl", { 230, 40, 340, 66 } }
+        }, { 20, 40, 360, 66 } };
+        EXPECT_TRUE(!extractHoveredWordAndSentence({ arHalluc }, 60, 52, 96, smallDict).found);
+        EXPECT_TRUE(!extractHoveredWordAndSentence({ arHalluc }, 145, 52, 96, smallDict).found);
+        EXPECT_TRUE(!extractHoveredWordAndSentence({ arHalluc }, 200, 52, 96, smallDict).found);
+        EXPECT_TRUE(!extractHoveredWordAndSentence({ arHalluc }, 285, 52, 96, smallDict).found);
+
+        OcrLineBox realLine{ "", {
+            { "HWND", { 20, 80, 80, 104 } }, { "UTF-8", { 96, 80, 160, 104 } },
+            { "co-op", { 176, 80, 240, 104 } }, { "NON-LINEAR", { 256, 80, 360, 104 } },
+            { "CI-CD", { 376, 80, 440, 104 } }, { "pipeline", { 456, 80, 550, 104 } }
+        }, { 20, 80, 620, 104 } };
+        EXPECT_EQ(extractHoveredWordAndSentence({ realLine }, 50, 92, 96, smallDict).word, std::string("HWND"));
+        EXPECT_EQ(extractHoveredWordAndSentence({ realLine }, 128, 92, 96, smallDict).word, std::string("UTF"));
+        EXPECT_EQ(extractHoveredWordAndSentence({ realLine }, 208, 92, 96, smallDict).word, std::string("co-op"));
+        EXPECT_EQ(extractHoveredWordAndSentence({ realLine }, 308, 92, 96, smallDict).word, std::string("NON-LINEAR"));
+        EXPECT_EQ(extractHoveredWordAndSentence({ realLine }, 408, 92, 96, smallDict).word, std::string("CI-CD"));
+    }
+}
+
+void testScientificIdentifiersAndSentencePreservation() {
+    const char* validIds[] = {
+        "iGluSnFR3", "iGluSnR3", "(pAAV9-hSyn-FLEX-", "iGluSnFR3-v857-SGZ",
+        "pAAV1-Syn-Flex-NES-jRGECO1a-WPRE-SV40", "jRGECO1a", "GCaMP6s",
+        "jGCaMP8m", "mCherry", "eGFP", "mRNA", "cDNA", "dCas9", "iPhone16"
+    };
+    for (const char* s : validIds) EXPECT_TRUE(!looksLikeMojibakeToken(s));
+
+    const char* badIds[] = { "fN3A\xC3\x85-}\xC3\xA4Yyf+Z", "bE9LlCu", "eJ12Jl", "CIS-iJl", "rsor*QWi" };
+    for (const char* s : badIds) EXPECT_TRUE(looksLikeMojibakeToken(s));
+
+    const std::string sent1 =
+        "Cre-dependent adeno-associated viral vectors (pAAV9-hSyn-FLEX-iGluSnFR3-v857-SGZ 175182, "
+        "pAAV1-Syn-Flex-NES-jRGECO1a-WPRE-SV40 100853; Addgene) were injected into ALM.";
+    const std::string sent2 =
+        "Two mice (n = 12 sessions) were only injected with iGluSnFR3 and were included in some analyses.";
+    EXPECT_TRUE(!looksLikeGarbledOcrText(sent1));
+    EXPECT_TRUE(!looksLikeGarbledOcrText(sent2));
+    EXPECT_TRUE(!looksLikeGarbledOcrText(
+        "Two mice (n = 12 sessions) were only injected with bE9LlCu and were included in some analyses."));
+    EXPECT_TRUE(looksLikeGarbledOcrText("eJ12Jl Jl CIS-iJl"));
+
+    EXPECT_EQ(cleanLookupToken("iGluSnFR3"), std::string("iGluSnFR3"));
+    EXPECT_EQ(cleanLookupToken("jRGECO1a"), std::string("jRGECO1a"));
+    EXPECT_EQ(cleanLookupToken("GCaMP6s"), std::string("GCaMP6s"));
+    EXPECT_EQ(cleanLookupToken("pAAV9"), std::string("pAAV9"));
+    EXPECT_EQ(cleanLookupToken("mCherry"), std::string("mCherry"));
+    EXPECT_EQ(cleanLookupToken("eGFP"), std::string("eGFP"));
+    EXPECT_EQ(cleanLookupToken("mRNA"), std::string("mRNA"));
+    EXPECT_EQ(cleanLookupToken("AlphaFold3"), std::string("AlphaFold3"));
+    EXPECT_EQ(cleanLookupToken("analyses2"), std::string("analyses"));
+    EXPECT_EQ(cleanLookupToken("UTF-8"), std::string("UTF"));
+
+    {
+        auto smallDict = [](const std::string& w) {
+            std::string lo = toLowerAscii(w);
+            return lo == "viral" || lo == "vectors" || lo == "were" || lo == "injected" ||
+                   lo == "into" || lo == "two" || lo == "mice" || lo == "sessions" ||
+                   lo == "only" || lo == "with" || lo == "and" || lo == "included" ||
+                   lo == "some" || lo == "analyses";
+        };
+        OcrLineBox l1{ "", { { "Cre-dependent", { 20, 20, 145, 44 } }, { "adeno-associated", { 155, 20, 300, 44 } },
+                             { "viral", { 310, 20, 355, 44 } }, { "vectors", { 365, 20, 430, 44 } },
+                             { "(pAAV9-hSyn-FLEX-", { 440, 20, 620, 44 } } }, { 20, 20, 620, 44 } };
+        OcrLineBox l2{ "", { { "iGluSnFR3-v857-SGZ", { 20, 50, 210, 74 } }, { "175182,", { 220, 50, 290, 74 } },
+                             { "pAAV1-Syn-Flex-NES-jRGECO1a-", { 300, 50, 620, 74 } } }, { 20, 50, 620, 74 } };
+        OcrLineBox l3{ "", { { "WPRE-SV40", { 20, 80, 130, 104 } }, { "100853;", { 140, 80, 210, 104 } },
+                             { "Addgene)", { 220, 80, 305, 104 } }, { "were", { 315, 80, 360, 104 } },
+                             { "injected", { 370, 80, 440, 104 } }, { "into", { 450, 80, 488, 104 } },
+                             { "ALM.", { 498, 80, 545, 104 } }, { "Two", { 555, 80, 595, 104 } },
+                             { "mice", { 600, 80, 645, 104 } } }, { 20, 80, 620, 104 } };
+        OcrLineBox l4{ "", { { "(n", { 20, 110, 42, 134 } }, { "=", { 48, 110, 62, 134 } },
+                             { "12", { 68, 110, 92, 134 } }, { "sessions)", { 98, 110, 185, 134 } },
+                             { "were", { 195, 110, 240, 134 } }, { "only", { 250, 110, 290, 134 } },
+                             { "injected", { 300, 110, 370, 134 } }, { "with", { 380, 110, 420, 134 } },
+                             { "iGluSnFR3", { 430, 110, 520, 134 } }, { "and", { 530, 110, 565, 134 } },
+                             { "were", { 575, 110, 615, 134 } }, { "included", { 620, 110, 695, 134 } } }, { 20, 110, 645, 134 } };
+        OcrLineBox l5{ "", { { "in", { 20, 140, 40, 164 } }, { "some", { 48, 140, 96, 164 } },
+                             { "analyses.", { 104, 140, 195, 164 } } }, { 20, 140, 200, 164 } };
+        std::vector<OcrLineBox> para = { l1, l2, l3, l4, l5 };
+
+        OcrHit hGlu = extractHoveredWordAndSentence(para, 475, 122, 96, smallDict);
+        EXPECT_TRUE(hGlu.found && hGlu.hasSentenceContext);
+        EXPECT_EQ(hGlu.word, std::string("iGluSnFR3"));
+        EXPECT_EQ(hGlu.sentence, sent2);
+
+        OcrHit hInc = extractHoveredWordAndSentence(para, 655, 122, 96, smallDict);
+        EXPECT_TRUE(hInc.found && hInc.hasSentenceContext);
+        EXPECT_EQ(hInc.word, std::string("included"));
+        EXPECT_EQ(hInc.sentence, sent2);
+
+        OcrHit hVec = extractHoveredWordAndSentence(para, 65, 62, 96, smallDict);
+        EXPECT_TRUE(hVec.found && hVec.hasSentenceContext);
+        EXPECT_EQ(hVec.word, std::string("iGluSnFR3"));
+        EXPECT_TRUE(hVec.sentence.find("pAAV9-hSyn-FLEX-iGluSnFR3-v857-SGZ") != std::string::npos);
+
+        OcrHit hRgeco = extractHoveredWordAndSentence(para, 575, 62, 96, smallDict);
+        EXPECT_TRUE(hRgeco.found);
+        EXPECT_EQ(hRgeco.word, std::string("jRGECO1a"));
+
+        OcrLineBox bioHdr{ "", { { "mRNA", { 20, 20, 90, 44 } }, { "eGFP", { 110, 20, 180, 44 } } }, { 20, 20, 200, 44 } };
+        EXPECT_EQ(extractHoveredWordAndSentence({ bioHdr }, 55, 32, 96, smallDict).word, std::string("mRNA"));
+        EXPECT_EQ(extractHoveredWordAndSentence({ bioHdr }, 145, 32, 96, smallDict).word, std::string("eGFP"));
+    }
+
+    {
+        OcrHit hint; hint.word = "iGluSnFR3"; hint.sentence = sent2; hint.hasSentenceContext = true;
+        std::string raw =
+            R"({"word":"iGluSnFR3","context_meaning":"第三代谷氨酸荧光指示剂（一种基因编码的神经递质传感器）","in_sentence":true,)"
+            R"("sentence":"Two mice (n = 12 sessions) were only injected with [[iGluSnFR3]] and were included in some analyses.",)"
+            R"("translation":"有两只小鼠（n = 12次实验）仅注射了[[iGluSnFR3]]，并被纳入了部分分析中。",)"
+            R"("highlight_in_translation":"iGluSnFR3"})";
+        AiExplainResult res;
+        EXPECT_TRUE(parseAiExplainJson(raw, hint, res));
+        EXPECT_TRUE(res.ok && res.hasSentence());
+        EXPECT_EQ(res.word, std::string("iGluSnFR3"));
+        EXPECT_EQ(res.sentence.text, sent2);
+        EXPECT_TRUE(!res.translation.text.empty());
+        EXPECT_EQ(res.translation.highlights.size(), static_cast<size_t>(1));
+        EXPECT_EQ(res.translation.text.substr(res.translation.highlights[0].start, res.translation.highlights[0].length),
+                  std::string("iGluSnFR3"));
+    }
+
+    {
+        OcrHit hint; hint.word = "bE9LlCu";
+        std::string raw =
+            R"({"word":"bE9LlCu","context_meaning":"实验样本编码","in_sentence":true,)"
+            R"("sentence":"Sample [[bE9LlCu]] passed validation.",)"
+            R"("translation":"样本[[bE9LlCu]]通过了验证。",)"
+            R"("highlight_in_translation":"bE9LlCu"})";
+        AiExplainResult res;
+        EXPECT_TRUE(parseAiExplainJson(raw, hint, res));
+        EXPECT_TRUE(res.hasSentence());
+        EXPECT_EQ(res.sentence.text, std::string("Sample bE9LlCu passed validation."));
+        EXPECT_TRUE(!res.translation.text.empty());
+    }
+}

@@ -1,6 +1,5 @@
 #include "ui/settings/native_modal_dialog.h"
 
-#include <commctrl.h>
 #include <windowsx.h>
 #include <algorithm>
 #include <cmath>
@@ -21,30 +20,40 @@ void NativeModalDialogBase::close() {
         HWND h = hwnd_;
         hwnd_ = nullptr;
         DestroyWindow(h);
-        if (owner && IsWindow(owner)) {
-            SetForegroundWindow(owner);
-        }
+        if (owner && IsWindow(owner)) SetForegroundWindow(owner);
     } else if (ownerDisabled_ && owner_ && IsWindow(owner_)) {
         EnableWindow(owner_, TRUE);
         ownerDisabled_ = false;
     }
     surface_.releaseTargetOnly();
     appIcons_.reset();
-    if (editFont_) { DeleteObject(editFont_); editFont_ = nullptr; editFontDpi_ = 0.0f; }
-    if (editBgBrush_) { DeleteObject(editBgBrush_); editBgBrush_ = nullptr; }
-    if (editDisabledBgBrush_) { DeleteObject(editDisabledBgBrush_); editDisabledBgBrush_ = nullptr; }
+    editHost_.resetResources();
 }
 
 void NativeModalDialogBase::updateThemeVisuals() {
-    const auto pal = ui::getPalette(dark_);
-    if (editBgBrush_) { DeleteObject(editBgBrush_); editBgBrush_ = nullptr; }
-    if (editDisabledBgBrush_) { DeleteObject(editDisabledBgBrush_); editDisabledBgBrush_ = nullptr; }
-    editBgBrush_ = CreateSolidBrush(pal.inputBgRef);
-    editDisabledBgBrush_ = CreateSolidBrush(pal.inputBgDisabledRef);
+    editHost_.updateTheme(dark_);
     if (hwnd_) {
         ui::applyWindowTheme(hwnd_, dark_);
         InvalidateRect(hwnd_, nullptr, FALSE);
     }
+}
+
+bool NativeModalDialogBase::beginLayout() {
+    if (!hwnd_) return false;
+    UINT dpi = GetDpiForWindow(hwnd_);
+    dpiScale_ = std::max(1.0f, static_cast<float>(dpi ? dpi : 96) / 96.0f);
+    RECT rc{};
+    GetClientRect(hwnd_, &rc);
+    clientW_ = static_cast<float>(rc.right - rc.left) / dpiScale_;
+    clientH_ = static_cast<float>(rc.bottom - rc.top) / dpiScale_;
+    targets_.clear();
+    return true;
+}
+
+void NativeModalDialogBase::relayoutAndRepaint() {
+    onComputeLayout();
+    onPositionEdits();
+    if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
 bool NativeModalDialogBase::createModalWindow(HINSTANCE hInst,
@@ -54,7 +63,8 @@ bool NativeModalDialogBase::createModalWindow(HINSTANCE hInst,
                                               float widthDip,
                                               float heightDip,
                                               bool dark,
-                                              UiLang uiLang) {
+                                              UiLang uiLang,
+                                              ClosedCallback onClosed) {
     if (hwnd_) {
         SetForegroundWindow(hwnd_);
         return true;
@@ -62,16 +72,18 @@ bool NativeModalDialogBase::createModalWindow(HINSTANCE hInst,
     hInst_ = hInst;
     owner_ = owner;
     dark_ = dark;
-    dialogUiLang_ = uiLang;
+    uiLang_ = uiLang;
+    onClosed_ = std::move(onClosed);
     hoveredTargetIdx_ = -1;
 
-    if (!surface_.init(dialogUiLang_)) return false;
-    surface_.setUiLanguage(dialogUiLang_);
+    if (!surface_.init(uiLang_)) return false;
+    surface_.setUiLanguage(uiLang_);
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
     wc.style = CS_HREDRAW | CS_VREDRAW;
-    wc.lpfnWndProc = wndProc;
+    wc.lpfnWndProc = ui::windowThunk<NativeModalDialogBase, &NativeModalDialogBase::hwnd_,
+                                     &NativeModalDialogBase::handleMessage>;
     wc.hInstance = hInst_;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.lpszClassName = className;
@@ -82,12 +94,10 @@ bool NativeModalDialogBase::createModalWindow(HINSTANCE hInst,
     if (dpi < 96) dpi = 96;
     dpiScale_ = static_cast<float>(dpi) / 96.0f;
 
-    int clientWPx = static_cast<int>(std::round(widthDip * dpiScale_));
-    int clientHPx = static_cast<int>(std::round(heightDip * dpiScale_));
-
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
     DWORD exStyle = WS_EX_DLGMODALFRAME;
-    RECT wr{ 0, 0, clientWPx, clientHPx };
+    RECT wr{ 0, 0, static_cast<LONG>(std::round(widthDip * dpiScale_)),
+             static_cast<LONG>(std::round(heightDip * dpiScale_)) };
     AdjustWindowRectExForDpi(&wr, style, FALSE, exStyle, dpi);
     int winW = wr.right - wr.left;
     int winH = wr.bottom - wr.top;
@@ -101,12 +111,10 @@ bool NativeModalDialogBase::createModalWindow(HINSTANCE hInst,
 
     int x = mi.rcWork.left + (mi.rcWork.right - mi.rcWork.left - winW) / 2;
     int y = mi.rcWork.top + (mi.rcWork.bottom - mi.rcWork.top - winH) / 2;
-    if (owner && IsWindow(owner)) {
-        RECT orc{};
-        if (GetWindowRect(owner, &orc)) {
-            x = orc.left + ((orc.right - orc.left) - winW) / 2;
-            y = orc.top + ((orc.bottom - orc.top) - winH) / 2;
-        }
+    RECT orc{};
+    if (owner && IsWindow(owner) && GetWindowRect(owner, &orc)) {
+        x = orc.left + ((orc.right - orc.left) - winW) / 2;
+        y = orc.top + ((orc.bottom - orc.top) - winH) / 2;
     }
     x = std::max<int>(mi.rcWork.left + 12, std::min<int>(mi.rcWork.right - winW - 12, x));
     y = std::max<int>(mi.rcWork.top + 12, std::min<int>(mi.rcWork.bottom - winH - 12, y));
@@ -116,9 +124,7 @@ bool NativeModalDialogBase::createModalWindow(HINSTANCE hInst,
         ownerDisabled_ = true;
     }
 
-    hwnd_ = CreateWindowExW(exStyle, className, title, style,
-                            x, y, winW, winH,
-                            owner, nullptr, hInst_, this);
+    hwnd_ = CreateWindowExW(exStyle, className, title, style, x, y, winW, winH, owner, nullptr, hInst_, this);
     if (!hwnd_) {
         if (ownerDisabled_ && owner && IsWindow(owner)) {
             EnableWindow(owner, TRUE);
@@ -130,83 +136,16 @@ bool NativeModalDialogBase::createModalWindow(HINSTANCE hInst,
     appIcons_.load(hInst_);
     appIcons_.applyTo(hwnd_);
     updateThemeVisuals();
-    onComputeLayout();
-    onPositionEdits();
+    relayoutAndRepaint();
     ShowWindow(hwnd_, SW_SHOW);
-    InvalidateRect(hwnd_, nullptr, FALSE);
     SetForegroundWindow(hwnd_);
     return true;
-}
-
-HWND NativeModalDialogBase::makeEdit(int id, DWORD extraStyle, const wchar_t* cue) {
-    HWND h = CreateWindowExW(
-        0, L"EDIT", L"",
-        WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL | extraStyle,
-        0, 0, 100, 22,
-        hwnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), hInst_, nullptr);
-    if (h) {
-        if (cue && *cue) {
-            SendMessageW(h, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(cue));
-        }
-        SetWindowSubclass(h, editSubProc, 1, reinterpret_cast<DWORD_PTR>(this));
-    }
-    return h;
-}
-
-void NativeModalDialogBase::ensureEditFont() {
-    if (!hwnd_) return;
-    if (!editFont_ || std::fabs(editFontDpi_ - dpiScale_) > 0.01f || editFontLang_ != dialogUiLang_) {
-        int fontPx = -static_cast<int>(std::round(13.0f * dpiScale_));
-        HFONT newFont = CreateFontW(fontPx, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                                    DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0,
-                                    ui::preferredEditFontForUiLang(dialogUiLang_));
-        if (newFont) {
-            if (editFont_) DeleteObject(editFont_);
-            editFont_ = newFont;
-            editFontDpi_ = dpiScale_;
-            editFontLang_ = dialogUiLang_;
-            HDC dc = GetDC(hwnd_);
-            HGDIOBJ old = SelectObject(dc, editFont_);
-            TEXTMETRICW tm{};
-            GetTextMetricsW(dc, &tm);
-            SelectObject(dc, old);
-            ReleaseDC(hwnd_, dc);
-            editHeightPx_ = std::max(16, static_cast<int>(tm.tmHeight + 2));
-        }
-    }
-}
-
-void NativeModalDialogBase::placeEdit(HWND h, const RectF& frame, bool visible, bool enabled, float rightReserve) {
-    if (!h) return;
-    if (editFont_) {
-        SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(editFont_), FALSE);
-    }
-    EnableWindow(h, enabled ? TRUE : FALSE);
-    if (!visible || frame.empty()) {
-        ShowWindow(h, SW_HIDE);
-        return;
-    }
-    int topPx = static_cast<int>(std::round(frame.top * dpiScale_));
-    int hPx = static_cast<int>(std::round(frame.height() * dpiScale_));
-    int ey = topPx + (hPx - editHeightPx_) / 2;
-    int ex = static_cast<int>(std::round((frame.left + 10.0f) * dpiScale_));
-    int ew = static_cast<int>(std::round((frame.width() - 10.0f - rightReserve) * dpiScale_));
-    MoveWindow(h, ex, ey, std::max(24, ew), editHeightPx_, TRUE);
-    ShowWindow(h, SW_SHOW);
-}
-
-void NativeModalDialogBase::cleanupEditSubclasses(const std::vector<HWND>& edits) {
-    for (HWND e : edits) {
-        if (e) RemoveWindowSubclass(e, editSubProc, 1);
-    }
 }
 
 bool NativeModalDialogBase::isTargetHovered(int kind, int idx) const {
     if (hoveredTargetIdx_ < 0 || hoveredTargetIdx_ >= static_cast<int>(targets_.size())) return false;
     const auto& t = targets_[hoveredTargetIdx_];
-    if (t.kind != kind) return false;
-    if (idx >= 0 && t.index != idx) return false;
-    return true;
+    return t.kind == kind && (idx < 0 || t.index == idx);
 }
 
 std::vector<ui::SegmentItem> NativeModalDialogBase::collectSegments(int actionKind, int count) const {
@@ -219,22 +158,11 @@ std::vector<ui::SegmentItem> NativeModalDialogBase::collectSegments(int actionKi
     return items;
 }
 
-float NativeModalDialogBase::measureTextW(const std::wstring& s, ui::TextStyle style, float maxW) const {
-    IDWriteFactory* dw = surface_.dwrite();
-    IDWriteTextFormat* tf = surface_.formats().get(style);
-    if (!dw || !tf || s.empty()) return 0.0f;
-    Microsoft::WRL::ComPtr<IDWriteTextLayout> tl;
-    if (SUCCEEDED(dw->CreateTextLayout(s.c_str(), static_cast<UINT32>(s.size()), tf,
-                                       std::max(1.0f, maxW), 40.0f, &tl)) && tl) {
-        DWRITE_TEXT_METRICS tm{};
-        tl->GetMetrics(&tm);
-        return std::ceil(tm.width);
+void NativeModalDialogBase::onDialogClosed() {
+    if (onClosed_) {
+        auto cb = std::move(onClosed_);
+        cb();
     }
-    return 0.0f;
-}
-
-float NativeModalDialogBase::measureBtnW(const std::wstring& s, float minW, float padX) const {
-    return std::max(minW, std::ceil(measureTextW(s, ui::text::controlLabel(), 360.0f) + padX * 2.0f));
 }
 
 void NativeModalDialogBase::paintToDC(HDC dc) {
@@ -247,95 +175,47 @@ void NativeModalDialogBase::paintToDC(HDC dc) {
 
     const auto pal = ui::getPalette(dark_);
     surface_.rt()->Clear(pal.canvasBg);
-
     ui::UiBrushes br;
-    br.init(surface_.rt(), pal, dark_);
+    br.init(surface_.rt(), pal);
     ui::UiPainter painter{ surface_.rt(), surface_.dwrite(), pal, surface_.formats(), br, dark_ };
     onRender(painter);
     surface_.endDrawAndBlit(dc, wPx, hPx);
 }
 
-LRESULT CALLBACK NativeModalDialogBase::editSubProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
-                                                    UINT_PTR, DWORD_PTR refData) {
-    auto* self = reinterpret_cast<NativeModalDialogBase*>(refData);
-    if (msg == WM_KEYDOWN && wParam == 'A' && (GetKeyState(VK_CONTROL) & 0x8000)) {
-        SendMessageW(hwnd, EM_SETSEL, 0, -1);
-        return 0;
-    }
-    if (msg == WM_KEYDOWN && wParam == VK_ESCAPE && self) {
-        self->close();
-        return 0;
-    }
-    if (msg == WM_KEYDOWN && wParam == VK_RETURN && self) {
-        self->onEditEnter(hwnd);
-        return 0;
-    }
-    if (msg == WM_SETFOCUS || msg == WM_KILLFOCUS) {
-        if (self && self->hwnd_) InvalidateRect(self->hwnd_, nullptr, FALSE);
-    }
-    return DefSubclassProc(hwnd, msg, wParam, lParam);
-}
-
-LRESULT CALLBACK NativeModalDialogBase::wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    NativeModalDialogBase* self = nullptr;
-    if (msg == WM_NCCREATE) {
-        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
-        self = static_cast<NativeModalDialogBase*>(cs->lpCreateParams);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
-        self->hwnd_ = hwnd;
-    } else {
-        self = reinterpret_cast<NativeModalDialogBase*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-    }
-    return self ? self->handleMessage(msg, wParam, lParam) : DefWindowProcW(hwnd, msg, wParam, lParam);
-}
-
 LRESULT NativeModalDialogBase::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
         case WM_CREATE:
+            editHost_.attach(hwnd_, hInst_, {
+                [this](HWND e) { onEditEnter(e); },
+                [this]() { if (!onEscapeKey()) close(); },
+                [this]() { if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE); }
+            });
             onCreateControls();
             appIcons_.load(hInst_);
-    appIcons_.applyTo(hwnd_);
-    updateThemeVisuals();
+            appIcons_.applyTo(hwnd_);
+            updateThemeVisuals();
             onComputeLayout();
             onPositionEdits();
             return 0;
 
         case WM_SIZE:
-            onComputeLayout();
-            onPositionEdits();
-            InvalidateRect(hwnd_, nullptr, FALSE);
+            relayoutAndRepaint();
             return 0;
 
-        case WM_DPICHANGED: {
-            const auto* suggested = reinterpret_cast<const RECT*>(lParam);
-            if (suggested) {
-                SetWindowPos(hwnd_, nullptr,
-                             suggested->left, suggested->top,
-                             suggested->right - suggested->left, suggested->bottom - suggested->top,
+        case WM_DPICHANGED:
+            if (const auto* s = reinterpret_cast<const RECT*>(lParam)) {
+                SetWindowPos(hwnd_, nullptr, s->left, s->top, s->right - s->left, s->bottom - s->top,
                              SWP_NOZORDER | SWP_NOACTIVATE);
             }
-            onComputeLayout();
-            onPositionEdits();
-            InvalidateRect(hwnd_, nullptr, FALSE);
+            relayoutAndRepaint();
             return 0;
-        }
 
         case WM_CTLCOLOREDIT:
-        case WM_CTLCOLORSTATIC: {
-            HDC hdc = reinterpret_cast<HDC>(wParam);
-            HWND ctrl = reinterpret_cast<HWND>(lParam);
-            const auto pal = ui::getPalette(dark_);
-            bool en = (!ctrl || IsWindowEnabled(ctrl));
-            SetTextColor(hdc, en ? pal.inputFgRef : pal.inputFgDisabledRef);
-            SetBkColor(hdc, en ? pal.inputBgRef : pal.inputBgDisabledRef);
-            HBRUSH br = en ? editBgBrush_ : editDisabledBgBrush_;
-            return reinterpret_cast<LRESULT>(br ? br : GetStockObject(BLACK_BRUSH));
-        }
+        case WM_CTLCOLORSTATIC:
+            return editHost_.handleCtlColor(reinterpret_cast<HDC>(wParam), reinterpret_cast<HWND>(lParam), dark_);
 
         case WM_COMMAND:
-            if (HIWORD(wParam) == EN_CHANGE) {
-                onEditChanged(reinterpret_cast<HWND>(lParam));
-            }
+            if (HIWORD(wParam) == EN_CHANGE) onEditChanged(reinterpret_cast<HWND>(lParam));
             return 0;
 
         case WM_MOUSEWHEEL:
@@ -380,9 +260,7 @@ LRESULT NativeModalDialogBase::handleMessage(UINT msg, WPARAM wParam, LPARAM lPa
         case WM_LBUTTONUP: {
             float x = static_cast<float>(GET_X_LPARAM(lParam)) / dpiScale_;
             float y = static_cast<float>(GET_Y_LPARAM(lParam)) / dpiScale_;
-            if (onOverlayClick(x, y)) {
-                return 0;
-            }
+            if (onOverlayClick(x, y)) return 0;
             for (int i = static_cast<int>(targets_.size()) - 1; i >= 0; --i) {
                 if (targets_[i].rect.contains(x, y)) {
                     ClickTarget copy = targets_[i];
@@ -417,21 +295,19 @@ LRESULT NativeModalDialogBase::handleMessage(UINT msg, WPARAM wParam, LPARAM lPa
             close();
             return 0;
 
-        case WM_DESTROY: {
+        case WM_DESTROY:
             if (ownerDisabled_ && owner_ && IsWindow(owner_)) {
                 EnableWindow(owner_, TRUE);
                 ownerDisabled_ = false;
             }
             onDestroyControls();
+            editHost_.destroyEdits();
             hwnd_ = nullptr;
             surface_.releaseTargetOnly();
             appIcons_.reset();
-            if (editFont_) { DeleteObject(editFont_); editFont_ = nullptr; editFontDpi_ = 0.0f; }
-            if (editBgBrush_) { DeleteObject(editBgBrush_); editBgBrush_ = nullptr; }
-            if (editDisabledBgBrush_) { DeleteObject(editDisabledBgBrush_); editDisabledBgBrush_ = nullptr; }
+            editHost_.resetResources();
             onDialogClosed();
             return 0;
-        }
 
         default:
             break;

@@ -1,0 +1,374 @@
+#include "qa/qa_helpers.h"
+#include "ai/ai_client.h"
+
+#include <dwmapi.h>
+#include <atomic>
+#include <chrono>
+#include <fstream>
+#include <sstream>
+#include <thread>
+
+namespace hoverdict {
+
+namespace {
+
+void runAntiFreezeWatchdogQa(QaAppContext& ctx, qa::Reporter& rep) {
+    std::atomic<bool> watchStop{ false }, uiWatchDone{ false };
+    std::atomic<double> maxUiPingMs{ 0.0 }, maxDwmFrameMs{ 0.0 };
+    HWND watchHwnd = ctx.ctrlHwnd;
+
+    auto updateMax = [](std::atomic<double>& dst, double v) {
+        double cur = dst.load(std::memory_order_relaxed);
+        while (v > cur && !dst.compare_exchange_weak(cur, v)) {}
+    };
+
+    std::thread uiWatch([&]() {
+        while (!watchStop.load(std::memory_order_acquire)) {
+            auto p0 = std::chrono::steady_clock::now();
+            DWORD_PTR res = 0;
+            LRESULT ok = SendMessageTimeoutW(watchHwnd, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, 2000, &res);
+            double dt = ok ? std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - p0).count() : 2000.0;
+            updateMax(maxUiPingMs, dt);
+            Sleep(8);
+        }
+        uiWatchDone.store(true, std::memory_order_release);
+    });
+
+    std::thread dwmWatch([&]() {
+        DwmFlush();
+        auto prev = std::chrono::steady_clock::now();
+        while (!watchStop.load(std::memory_order_acquire)) {
+            DwmFlush();
+            auto now = std::chrono::steady_clock::now();
+            updateMax(maxDwmFrameMs, std::chrono::duration<double, std::milli>(now - prev).count());
+            prev = now;
+        }
+    });
+
+    double overallUi = 0.0, overallDwm = 0.0;
+    std::ostringstream phaseLog;
+    auto recordPhase = [&](const char* label) {
+        double u = maxUiPingMs.exchange(0.0, std::memory_order_relaxed);
+        double d = maxDwmFrameMs.exchange(0.0, std::memory_order_relaxed);
+        if (u > overallUi) overallUi = u;
+        if (d > overallDwm) overallDwm = d;
+        phaseLog << " " << label << "(ui=" << static_cast<int>(u) << "ms,dwm=" << static_cast<int>(d) << "ms)";
+    };
+
+    maxUiPingMs.store(0.0, std::memory_order_relaxed);
+    maxDwmFrameMs.store(0.0, std::memory_order_relaxed);
+    ctx.mainWnd.showAndFocus();             qa::pumpMessages(550); recordPhase("main");
+
+    const bool stillLoading = !ctx.mainWnd.aiReady();
+    ctx.settings.show(ctx.hInst, ctx.mainWnd.hwnd(), ctx.cfg, &ctx.modelMgr, [](const AppConfig&) {});
+    qa::pumpMessages(180);                  recordPhase("settingsOpen");
+    ctx.settings.selectTab(1);              qa::pumpMessages(120); recordPhase("tabLib");
+    ctx.settings.close();                   qa::pumpMessages(60);  recordPhase("settingsClose");
+    ctx.triggerPreviewCard();               qa::pumpMessages(150); recordPhase("popup");
+    ctx.popup.hide();
+    ctx.wordHighlight.hideImmediate();
+    ctx.mainWnd.hide();                     qa::pumpMessages(60);  recordPhase("hide");
+
+    watchStop.store(true, std::memory_order_release);
+    for (int i = 0; i < 40 && !uiWatchDone.load(std::memory_order_acquire); ++i) qa::pumpMessages(5);
+    uiWatch.join();
+    dwmWatch.join();
+
+    rep.check("Zero UI-thread freeze during concurrent model loading (< 120ms)", overallUi < 120.0,
+              "maxUiPing=" + std::to_string(static_cast<int>(overallUi)) + "ms duringLoad=" +
+              std::to_string(stillLoading ? 1 : 0) + " |" + phaseLog.str());
+    rep.check("Zero DWM desktop freeze during concurrent model loading (< 120ms)", overallDwm < 120.0,
+              "maxDwmFrame=" + std::to_string(static_cast<int>(overallDwm)) + "ms duringLoad=" +
+              std::to_string(stillLoading ? 1 : 0) + " |" + phaseLog.str());
+}
+
+void runOnboardingAndSettingsQa(QaAppContext& ctx, qa::Reporter& rep, const std::wstring& outDir) {
+    // 2c) Onboarding Wizard (Steps 1-4 EN + ZH + TR)
+    {
+        AppConfig onbEn = ctx.cfg; onbEn.uiLanguage = "en"; onbEn.theme = "dark";
+        ctx.onboarding.show(ctx.hInst, onbEn, &ctx.dictDownloader, &ctx.modelMgr, [](const AppConfig&, bool) {});
+        qa::pumpMessages(140);
+        bool s1 = ctx.onboarding.saveSnapshotPng(outDir + L"\\qa_28_onb_step1_en.png");
+        ctx.onboarding.setStep(1); qa::pumpMessages(100);
+        bool s2 = ctx.onboarding.saveSnapshotPng(outDir + L"\\qa_29_onb_step2_dicts_en.png");
+        ctx.onboarding.setStep(2); qa::pumpMessages(100);
+        bool s3 = ctx.onboarding.saveSnapshotPng(outDir + L"\\qa_30_onb_step3_ai_en.png");
+        ctx.onboarding.setStep(3); qa::pumpMessages(100);
+        bool s4 = ctx.onboarding.saveSnapshotPng(outDir + L"\\qa_31_onb_step4_ready_en.png");
+        ctx.onboarding.close(); qa::pumpMessages(60);
+
+        auto capStep1 = [&](const char* lang, const char* theme, const wchar_t* file) {
+            AppConfig c = ctx.cfg; c.uiLanguage = lang; c.theme = theme;
+            ctx.onboarding.show(ctx.hInst, c, &ctx.dictDownloader, &ctx.modelMgr, [](const AppConfig&, bool) {});
+            qa::pumpMessages(140);
+            bool ok = ctx.onboarding.saveSnapshotPng(outDir + file);
+            ctx.onboarding.close(); qa::pumpMessages(60);
+            return ok;
+        };
+        bool sZh = capStep1("zh-Hans", "light", L"\\qa_32_onb_step1_zh.png");
+        bool sTr = capStep1("tr", "dark", L"\\qa_33_onb_step1_tr.png");
+        rep.check("Onboarding Wizard captures (Steps 1-4 EN + ZH + TR)", s1 && s2 && s3 && s4 && sZh && sTr);
+
+        // Localized Settings TR + ZH
+        AppConfig trSet = ctx.cfg; trSet.uiLanguage = "tr"; trSet.theme = "dark";
+        ctx.settings.show(ctx.hInst, ctx.ctrlHwnd, trSet, &ctx.modelMgr, [](const AppConfig&) {}, nullptr, &ctx.dictDownloader, []() {});
+        ctx.settings.selectTab(2); qa::pumpMessages(160);
+        bool setGenTr = qa::saveHwndToPng(ctx.settings.hwnd(), outDir + L"\\qa_34_settings_gen_tr.png");
+        ctx.settings.selectTab(3); qa::pumpMessages(160);
+        bool setDictTr = qa::saveHwndToPng(ctx.settings.hwnd(), outDir + L"\\qa_35_settings_dict_tr.png");
+        ctx.settings.close(); qa::pumpMessages(60);
+
+        AppConfig zhSet = ctx.cfg; zhSet.uiLanguage = "zh-Hans"; zhSet.theme = "light";
+        ctx.settings.show(ctx.hInst, ctx.mainWnd.hwnd(), zhSet, &ctx.modelMgr, [](const AppConfig&) {}, nullptr, &ctx.dictDownloader, []() {});
+        bool independentWindow = (ctx.settings.hwnd() != nullptr && GetWindow(ctx.settings.hwnd(), GW_OWNER) == nullptr);
+        ctx.settings.selectTab(2); qa::pumpMessages(160);
+        bool setGenZh = qa::saveHwndToPng(ctx.settings.hwnd(), outDir + L"\\qa_36_settings_gen_zh.png");
+        ctx.settings.selectTab(1); ctx.settings.selectLibrarySubTabForQa(1); qa::pumpMessages(160);
+        bool setLibZh = qa::saveHwndToPng(ctx.settings.hwnd(), outDir + L"\\qa_37_settings_lib_zh.png");
+
+        ctx.settings.selectTab(0); qa::pumpMessages(100);
+        ctx.settings.openAdvancedModalForQa(true); qa::pumpMessages(200);
+        bool setAdvZh = (ctx.settings.advancedDialogHwnd() != nullptr &&
+                         qa::saveHwndToPng(ctx.settings.advancedDialogHwnd(), outDir + L"\\qa_38_settings_adv_zh.png"));
+        ctx.settings.openAdvancedModalForQa(false); qa::pumpMessages(80);
+
+        ctx.settings.selectTab(3); qa::pumpMessages(100);
+        ctx.settings.openDictCatalogModalForQa(true); qa::pumpMessages(900);
+        bool setDictDlgZh = (ctx.settings.dictCatalogDialogHwnd() != nullptr &&
+                             qa::saveHwndToPng(ctx.settings.dictCatalogDialogHwnd(), outDir + L"\\qa_39_dict_catalog_zh.png"));
+        ctx.settings.openDictCatalogModalForQa(false);
+        ctx.settings.close(); qa::pumpMessages(60);
+
+        rep.check("Settings independent top-level window (not pinned above MainWindow)", independentWindow);
+        rep.check("Localized Settings General, Library, Advanced & Dict Catalog Popup captures (TR + ZH)",
+                  setGenTr && setDictTr && setGenZh && setLibZh && setAdvZh && setDictDlgZh);
+    }
+
+    // 3) Settings Light & Dark + Save & Apply dirty-gating
+    {
+        AppConfig lightSetCfg = ctx.cfg; lightSetCfg.theme = "light";
+        int applyCount = 0;
+        AppConfig lastAppliedCfg;
+        ctx.settings.show(ctx.hInst, ctx.ctrlHwnd, lightSetCfg, &ctx.modelMgr, [&](const AppConfig& c) {
+            ++applyCount;
+            lastAppliedCfg = c;
+        });
+        qa::pumpMessages(180);
+        bool cleanInitially = !ctx.settings.hasPendingChanges();
+        bool noOpSave = !ctx.settings.clickSaveForQa() && applyCount == 0 && ctx.settings.isOpen();
+        rep.check("Settings window (Light, AI & Models) capture",
+                  ctx.settings.isOpen() && qa::saveHwndToPng(ctx.settings.hwnd(), outDir + L"\\qa_8_settings_light.png"));
+        ctx.settings.selectProviderForQa(1); qa::pumpMessages(120);
+        bool dirtyAfterProv = ctx.settings.hasPendingChanges();
+        rep.check("Settings window (Light, Pending Unsaved Provider) capture",
+                  ctx.settings.isOpen() && qa::saveHwndToPng(ctx.settings.hwnd(), outDir + L"\\qa_22_settings_pending_light.png"));
+        ctx.settings.selectProviderForQa(0); qa::pumpMessages(60);
+        bool cleanAfterRevert = !ctx.settings.hasPendingChanges();
+        ctx.settings.selectTab(1); qa::pumpMessages(140);
+        rep.check("Settings window (Light, Model Library) capture",
+                  ctx.settings.isOpen() && qa::saveHwndToPng(ctx.settings.hwnd(), outDir + L"\\qa_19_settings_library_light.png"));
+        ctx.settings.openAdvancedModalForQa(true); qa::pumpMessages(160);
+        HWND advHwnd = ctx.settings.advancedDialogHwnd();
+        rep.check("Settings window (Light, Advanced Modal Native Popup) capture",
+                  ctx.settings.isOpen() && advHwnd != nullptr && qa::saveHwndToPng(advHwnd, outDir + L"\\qa_20_settings_adv_light.png"));
+        ctx.settings.openAdvancedModalForQa(false);
+
+        ctx.settings.selectTab(0);
+        ctx.settings.selectProviderForQa(3); qa::pumpMessages(60);
+        bool savedProv = ctx.settings.clickSaveForQa() && applyCount == 1 &&
+                         lastAppliedCfg.ai.effectiveProvider() == AiProvider::Off &&
+                         ctx.settings.isOpen() && !ctx.settings.hasPendingChanges();
+        bool secondSaveNoOp = !ctx.settings.clickSaveForQa() && applyCount == 1 && ctx.settings.isOpen();
+        qa::pumpMessages(80);
+        qa::saveHwndToPng(ctx.settings.hwnd(), outDir + L"\\qa_22b_settings_saved_light.png");
+
+        bool origAutoRead = lightSetCfg.autoReadOnHover;
+        ctx.settings.toggleAutoReadForQa();
+        bool dirtyAfterGen = ctx.settings.hasPendingChanges();
+        bool savedGen = ctx.settings.clickSaveForQa() && applyCount == 2 &&
+                        lastAppliedCfg.autoReadOnHover == !origAutoRead &&
+                        ctx.settings.isOpen() && !ctx.settings.hasPendingChanges();
+
+        bool origLaunch = lastAppliedCfg.launchAtStartup, origMin = lastAppliedCfg.startMinimized;
+        ctx.settings.selectTab(2);
+        ctx.settings.toggleLaunchAtStartupForQa();
+        ctx.settings.toggleStartMinimizedForQa();
+        qa::pumpMessages(80);
+        bool dirtyAfterStartup = ctx.settings.hasPendingChanges();
+        bool savedStartup = ctx.settings.clickSaveForQa() && applyCount == 3 &&
+                            lastAppliedCfg.launchAtStartup == !origLaunch &&
+                            lastAppliedCfg.startMinimized == !origMin &&
+                            ctx.settings.isOpen() && !ctx.settings.hasPendingChanges();
+        qa::pumpMessages(80);
+        qa::saveHwndToPng(ctx.settings.hwnd(), outDir + L"\\qa_36b_settings_gen_en_light.png");
+
+        rep.check("Save & Apply keeps Settings open and disables when unchanged",
+                  cleanInitially && noOpSave && dirtyAfterProv && cleanAfterRevert &&
+                  savedProv && secondSaveNoOp && dirtyAfterGen && savedGen && dirtyAfterStartup && savedStartup,
+                  "clean0=" + std::to_string(cleanInitially) + " noOp=" + std::to_string(noOpSave) +
+                  " dirtyP=" + std::to_string(dirtyAfterProv) + " rev=" + std::to_string(cleanAfterRevert) +
+                  " saveP=" + std::to_string(savedProv) + " noOp2=" + std::to_string(secondSaveNoOp) +
+                  " dirtyG=" + std::to_string(dirtyAfterGen) + " saveG=" + std::to_string(savedGen) +
+                  " dirtyS=" + std::to_string(dirtyAfterStartup) + " saveS=" + std::to_string(savedStartup));
+
+        ctx.settings.close(); qa::pumpMessages(50);
+
+        AppConfig darkSetCfg = ctx.cfg; darkSetCfg.theme = "dark";
+        ctx.settings.show(ctx.hInst, ctx.ctrlHwnd, darkSetCfg, &ctx.modelMgr, [](const AppConfig&) {});
+        qa::pumpMessages(180);
+        rep.check("Settings window (Dark, AI & Models) capture",
+                  ctx.settings.isOpen() && qa::saveHwndToPng(ctx.settings.hwnd(), outDir + L"\\qa_16_settings_dark.png"));
+        ctx.settings.selectTab(1); qa::pumpMessages(140);
+        rep.check("Settings window (Dark, Model Library) capture",
+                  ctx.settings.isOpen() && qa::saveHwndToPng(ctx.settings.hwnd(), outDir + L"\\qa_21_settings_library_dark.png"));
+        ctx.settings.close(); qa::pumpMessages(50);
+    }
+}
+
+void runLeakStressQa(QaAppContext& ctx, qa::Reporter& rep, qa::LiveSamples& samples) {
+    AppConfig darkCfg = ctx.cfg; darkCfg.theme = "dark";
+    AppConfig lightCfg = ctx.cfg; lightCfg.theme = "light";
+    if (!samples.ai.ok) {
+        samples.ai.ok = true;
+        samples.ai.word = "ubiquitous";
+        samples.ai.providerLabel = "Local VLM";
+        samples.ai.contextMeaning = "\xE6\x97\xA0\xE5\xA4\x84\xE4\xB8\x8D\xE5\x9C\xA8\xE7\x9A\x84";
+        samples.ai.sentence = highlightWordInSentence("Networks have become ubiquitous across cities.", "ubiquitous");
+        samples.ai.translation = parseHighlightMarkers("\xE7\xBD\x91\xE7\xBB\x9C\xE5\x9C\xA8\xE5\x9F\x8E\xE5\xB8\x82\xE4\xB8\xAD\xE5\xB7\xB2[[\xE6\x97\xA0\xE5\xA4\x84\xE4\xB8\x8D\xE5\x9C\xA8]]\xE3\x80\x82");
+    }
+
+    auto runBatch = [&](int popupN, int mainN, int setN) {
+        WordHighlightAnchor anc; anc.enableContentWatch = false;
+        WordBackdropStyle bg;
+        for (int i = 0; i < popupN; ++i) {
+            bg.isDarkBackdrop = (i % 2 == 0);
+            ctx.wordHighlight.showWord(200 + i, samples.ocr.wordRect, samples.img.dpi, samples.img.monitorRect, bg, {}, anc, 120.0f, true);
+            ctx.wordHighlight.finishAnimationsNow();
+            ctx.popup.showOffline(200 + i, samples.dict, samples.ocr, samples.img, (i % 2 == 0) ? darkCfg : lightCfg, true);
+            ctx.popup.applyAiResult(200 + i, samples.ai);
+            ctx.popup.finishAnimationsNow();
+            ctx.popup.hide();
+            ctx.wordHighlight.hideImmediate();
+        }
+        ctx.mainWnd.showAndFocus();
+        static const char* kWords[] = { "ephemeral", "ubiquitous", "render", "resilient", "HWND" };
+        for (int i = 0; i < mainN; ++i) {
+            ctx.mainWnd.setQueryAndTrigger(kWords[i % 5], false);
+            qa::pumpMessages(10);
+        }
+        ctx.mainWnd.setQueryAndTrigger("", false);
+        ctx.mainWnd.hide();
+        for (int i = 0; i < setN; ++i) {
+            ctx.settings.show(ctx.hInst, ctx.ctrlHwnd, (i % 2) ? darkCfg : lightCfg, &ctx.modelMgr, [](const AppConfig&) {});
+            qa::pumpMessages(20);
+            ctx.settings.close();
+        }
+        qa::pumpMessages(80);
+    };
+
+    runBatch(30, 5, 4);   qa::pumpMessages(150); qa::ResourceSnapshot s0 = qa::captureProcessResources();
+    runBatch(100, 15, 6); qa::pumpMessages(150); qa::ResourceSnapshot s1 = qa::captureProcessResources();
+    runBatch(200, 30, 12); qa::pumpMessages(150); qa::ResourceSnapshot s2 = qa::captureProcessResources();
+
+    int dGdi = static_cast<int>(s2.gdiObjects) - static_cast<int>(s0.gdiObjects);
+    int dUser = static_cast<int>(s2.userObjects) - static_cast<int>(s0.userObjects);
+    int dHnd = static_cast<int>(s2.handles) - static_cast<int>(s0.handles);
+    int dMem1 = static_cast<int>(s1.privateKB) - static_cast<int>(s0.privateKB);
+    int dMem2 = static_cast<int>(s2.privateKB) - static_cast<int>(s1.privateKB);
+    int dMemTot = static_cast<int>(s2.privateKB) - static_cast<int>(s0.privateKB);
+
+    bool stable = (dGdi <= 2 && dUser <= 2 && dHnd <= 8 && dMem2 < 6144 && dMemTot < 8192);
+    rep.check("Long-running steady-state leak test (300 popups + 45 main + 18 settings)", stable,
+              "dGDI=" + std::to_string(dGdi) + " dUSER=" + std::to_string(dUser) + " dHandles=" + std::to_string(dHnd) +
+              " dMem100=" + std::to_string(dMem1) + "KB dMemNext200=" + std::to_string(dMem2) + "KB dMemTot=" + std::to_string(dMemTot) + "KB" +
+              " (GDI=" + std::to_string(s2.gdiObjects) + " USER=" + std::to_string(s2.userObjects) +
+              " H=" + std::to_string(s2.handles) + " MemMB=" + std::to_string(s2.privateKB / 1024) + ")");
+}
+
+} // namespace
+
+int runQaSuite(QaAppContext& ctx, const std::wstring& outDir) {
+    CreateDirectoryW(outDir.c_str(), nullptr);
+    qa::Reporter rep;
+
+    // 0) Startup, hook thread & async dictionary load
+    rep.check("Non-blocking startup (UI ready < 300ms)", ctx.initElapsedMs < 300.0,
+              std::to_string(static_cast<int>(ctx.initElapsedMs)) + "ms");
+    rep.check("Dedicated isolated hook thread (zero cursor jam)",
+              ctx.hotkeys.hookThreadId() != 0 && ctx.hotkeys.hookThreadId() != GetCurrentThreadId(),
+              "uiTid=" + std::to_string(GetCurrentThreadId()) + " hookTid=" + std::to_string(ctx.hotkeys.hookThreadId()));
+    rep.check("Live async status displayed immediately on boot",
+              !ctx.mainWnd.aiStatusText().empty(), "status='" + ctx.mainWnd.aiStatusText() + "'");
+
+    for (int i = 0; i < 50 && ctx.totalLoadedEntries() == 0; ++i) qa::pumpMessages(20);
+    rep.check("Async dictionary load completed", ctx.totalLoadedEntries() > 700000,
+              std::to_string(ctx.totalLoadedEntries()) + " entries");
+
+    // 0b) Live Concurrent-Loading Anti-Freeze Watchdog
+    runAntiFreezeWatchdogQa(ctx, rep);
+
+    // Wait non-blockingly for managed llama-server warmup
+    int port = ctx.cfg.ai.managedLlama.port > 0 ? ctx.cfg.ai.managedLlama.port : 18080;
+    bool healthy = false;
+    uint64_t deadline = GetTickCount64() + 35000ULL;
+    while (GetTickCount64() < deadline) {
+        qa::pumpMessages(80);
+        if (ctx.mainWnd.aiReady()) { healthy = true; break; }
+    }
+    if (!healthy) {
+        healthy = LocalRuntimeManager::waitUntilHealthy(port, 5000);
+        qa::pumpMessages(100);
+    }
+    rep.check("Local llama-server health & async ready status", healthy && ctx.mainWnd.aiReady(),
+              "port " + std::to_string(port) + " | status='" + ctx.mainWnd.aiStatusText() + "'");
+
+    if (DWORD llamaPid = ctx.localRuntime.primaryProcessId(); llamaPid != 0) {
+        HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, llamaPid);
+        DWORD prio = hProc ? GetPriorityClass(hProc) : 0;
+        if (hProc) CloseHandle(hProc);
+        rep.check("Managed llama-server runs at BELOW_NORMAL priority", prio == BELOW_NORMAL_PRIORITY_CLASS,
+                  "pid=" + std::to_string(llamaPid) + " prio=" + std::to_string(prio));
+    }
+    if (healthy) {
+        std::string msgStr;
+        bool connOk = AiClient::testConnection(ctx.cfg.ai.endpoint, ctx.cfg.ai.model, ctx.cfg.ai.apiKey, msgStr);
+        rep.check("Local VLM warmup ping", connOk, msgStr);
+    }
+
+    // 1) MainWindow Home + Typed Word + Typed Full Sentence + Display/DPI recovery
+    if (!healthy) ctx.mainWnd.setAiServerStatus("Offline", false);
+    ctx.mainWnd.showAndFocus(); qa::pumpMessages(200);
+    rep.check("MainWindow Home UI capture", qa::saveHwndToPng(ctx.mainWnd.hwnd(), outDir + L"\\qa_9_main_home.png"));
+
+    ctx.mainWnd.setQueryAndTrigger("ephemeral", healthy); qa::pumpMessages(healthy ? 2500 : 200);
+    rep.check("MainWindow word lookup + AI capture", qa::saveHwndToPng(ctx.mainWnd.hwnd(), outDir + L"\\qa_10_main_word.png"));
+
+    ctx.mainWnd.setQueryAndTrigger("The ephemeral beauty of spring blossoms fades within days.", healthy);
+    qa::pumpMessages(healthy ? 2500 : 200);
+    rep.check("MainWindow sentence translation capture", qa::saveHwndToPng(ctx.mainWnd.hwnd(), outDir + L"\\qa_11_main_sentence.png"));
+
+    ctx.capture.invalidate();
+    ctx.popup.handleDisplayOrDpiChange();
+    ctx.wordHighlight.handleDisplayOrDpiChange();
+    ctx.mainWnd.handleDisplayOrThemeChange();
+    qa::pumpMessages(120);
+    rep.check("Display/HDR/DPI change recovery", ctx.mainWnd.isVisible());
+    ctx.mainWnd.hide();
+
+    // 2, 2b, 2d) OCR, VLM, Multilingual, Highlight & Visual Context checks
+    qa::LiveSamples samples = qa::runOcrAndVisionQa(ctx, rep, outDir, healthy);
+
+    // 2c, 3) Onboarding & Settings UI checks
+    runOnboardingAndSettingsQa(ctx, rep, outDir);
+
+    // 4) Steady-state leak stress test
+    runLeakStressQa(ctx, rep, samples);
+
+    std::ofstream rf(outDir + L"\\qa_report.txt", std::ios::binary);
+    rf << rep.str();
+    rf.close();
+    ctx.shutdown();
+    return rep.allPass() ? 0 : 2;
+}
+
+} // namespace hoverdict

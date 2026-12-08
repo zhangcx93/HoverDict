@@ -1,28 +1,27 @@
 #pragma once
 
 #include "common/types.h"
+#include "dict/dict_codec.h"
 #include <cstdint>
-#include <list>
 #include <mutex>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 namespace hoverdict {
 
 // Native MDict (.mdx v1.2 / v2.0) reader with RIPEMD-128 keyblock decryption,
 // zlib record decompression, @@@LINK redirect resolution, and HTML text extraction.
-class MdxReader {
+class MdxReader : public IDictReader {
 public:
     MdxReader() = default;
-    ~MdxReader() = default;
+    ~MdxReader() override = default;
 
     bool open(const std::wstring& mdxPath);
     bool isOpen() const { return loaded_; }
-    const std::string& name() const { return title_; }
-    size_t entryCount() const { return entries_.size(); }
+    const std::string& name() const override { return title_; }
+    size_t entryCount() const override { return entries_.size(); }
 
-    bool lookupExact(const std::string& lowerKey, DictEntry& outEntry) const;
+    bool lookupExact(const std::string& lowerKey, DictEntry& outEntry) const override;
 
 private:
     struct KeyEntry {
@@ -54,8 +53,7 @@ private:
     std::vector<RecordBlockInfo> recordBlocks_;
 
     mutable std::mutex ioMu_;
-    mutable std::list<size_t> lru_;
-    mutable std::unordered_map<size_t, std::pair<std::vector<uint8_t>, std::list<size_t>::iterator>> cache_;
+    BlockLruCache<size_t, 8> cache_;
 };
 
 } // namespace hoverdict

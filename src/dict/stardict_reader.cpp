@@ -1,5 +1,7 @@
 #include "dict/stardict_reader.h"
+#include "dict/dict_codec.h"
 #include "dict/hdict_reader.h"
+#include "common/fs_utils.h"
 #include "common/log.h"
 #include "common/utf8.h"
 
@@ -7,118 +9,8 @@
 #include <algorithm>
 #include <cstring>
 #include <fstream>
-#include <sstream>
 
 namespace hoverdict {
-
-namespace {
-
-uint32_t readBE32(const uint8_t* p) {
-    return (static_cast<uint32_t>(p[0]) << 24) |
-           (static_cast<uint32_t>(p[1]) << 16) |
-           (static_cast<uint32_t>(p[2]) << 8)  |
-           static_cast<uint32_t>(p[3]);
-}
-
-uint64_t readBE64(const uint8_t* p) {
-    return (static_cast<uint64_t>(readBE32(p)) << 32) | readBE32(p + 4);
-}
-
-uint16_t readLE16(const uint8_t* p) {
-    return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
-}
-
-bool readFileAll(const std::wstring& path, std::vector<uint8_t>& out) {
-    std::ifstream f(path, std::ios::binary | std::ios::ate);
-    if (!f.is_open()) return false;
-    std::streamsize sz = f.tellg();
-    if (sz < 0) return false;
-    out.resize(static_cast<size_t>(sz));
-    f.seekg(0, std::ios::beg);
-    return sz == 0 || f.read(reinterpret_cast<char*>(out.data()), sz).good();
-}
-
-bool inflateGzipBuffer(const uint8_t* data, size_t len, std::vector<uint8_t>& out) {
-    if (len < 18 || data[0] != 0x1F || data[1] != 0x8B || data[2] != 8) return false;
-    uint8_t flg = data[3];
-    size_t pos = 10;
-    if (flg & 0x04) { // FEXTRA
-        if (pos + 2 > len) return false;
-        uint16_t xlen = readLE16(data + pos);
-        pos += 2 + xlen;
-    }
-    if (flg & 0x08) { // FNAME
-        while (pos < len && data[pos] != 0) ++pos;
-        ++pos;
-    }
-    if (flg & 0x10) { // FCOMMENT
-        while (pos < len && data[pos] != 0) ++pos;
-        ++pos;
-    }
-    if (flg & 0x02) pos += 2; // FHCRC
-    if (pos >= len) return false;
-
-    mz_stream strm{};
-    if (mz_inflateInit2(&strm, -MZ_DEFAULT_WINDOW_BITS) != MZ_OK) return false;
-    strm.next_in = data + pos;
-    strm.avail_in = static_cast<unsigned int>(len - pos);
-
-    out.clear();
-    uint8_t chunk[16384];
-    int ret = MZ_OK;
-    while (ret == MZ_OK) {
-        strm.next_out = chunk;
-        strm.avail_out = sizeof(chunk);
-        ret = mz_inflate(&strm, MZ_NO_FLUSH);
-        size_t have = sizeof(chunk) - strm.avail_out;
-        if (have > 0) out.insert(out.end(), chunk, chunk + have);
-    }
-    mz_inflateEnd(&strm);
-    return ret == MZ_STREAM_END;
-}
-
-std::string stripBasicHtml(const std::string& html) {
-    std::string out;
-    out.reserve(html.size());
-    bool inTag = false;
-    std::string tagName;
-    for (size_t i = 0; i < html.size(); ++i) {
-        char c = html[i];
-        if (c == '<') {
-            inTag = true;
-            tagName.clear();
-            continue;
-        }
-        if (inTag) {
-            if (c == '>') {
-                inTag = false;
-                std::string low = toLowerAscii(tagName);
-                if (low == "br" || low == "br/" || low == "/p" || low == "/div" || low == "/li" || low == "tr") {
-                    if (!out.empty() && out.back() != '\n') out.push_back('\n');
-                }
-            } else if (tagName.size() < 12 && c != ' ') {
-                tagName.push_back(c);
-            }
-            continue;
-        }
-        if (c == '&') {
-            if (html.compare(i, 4, "&lt;") == 0) { out.push_back('<'); i += 3; continue; }
-            if (html.compare(i, 4, "&gt;") == 0) { out.push_back('>'); i += 3; continue; }
-            if (html.compare(i, 5, "&amp;") == 0) { out.push_back('&'); i += 4; continue; }
-            if (html.compare(i, 6, "&quot;") == 0) { out.push_back('"'); i += 5; continue; }
-            if (html.compare(i, 6, "&nbsp;") == 0) { out.push_back(' '); i += 5; continue; }
-        }
-        out.push_back(c);
-    }
-    return trimAscii(out);
-}
-
-bool fileExistsW(const std::wstring& p) {
-    DWORD a = GetFileAttributesW(p.c_str());
-    return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
-}
-
-} // namespace
 
 bool StarDictReader::open(const std::wstring& ifoPath) {
     loaded_ = false;
@@ -187,10 +79,10 @@ bool StarDictReader::open(const std::wstring& ifoPath) {
 
 bool StarDictReader::loadIdx(const std::wstring& idxPath, bool isGzip, int offsetBits) {
     std::vector<uint8_t> raw;
-    if (!readFileAll(idxPath, raw)) return false;
+    if (!readFileBytesW(idxPath, raw)) return false;
     std::vector<uint8_t> idx;
     if (isGzip) {
-        if (!inflateGzipBuffer(raw.data(), raw.size(), idx)) return false;
+        if (!inflateGzipRaw(raw.data(), raw.size(), idx)) return false;
     } else {
         idx = std::move(raw);
     }
@@ -280,8 +172,8 @@ bool StarDictReader::initDictZip(const std::wstring& dzPath) {
 
     // Fallback: plain gzip without RA random-access table
     std::vector<uint8_t> raw;
-    if (!readFileAll(dzPath, raw)) return false;
-    return inflateGzipBuffer(raw.data(), raw.size(), plainFallbackBuf_);
+    if (!readFileBytesW(dzPath, raw)) return false;
+    return inflateGzipRaw(raw.data(), raw.size(), plainFallbackBuf_);
 }
 
 bool StarDictReader::readRawRecord(uint64_t offset, uint32_t size, std::string& outData) const {
@@ -372,11 +264,11 @@ bool StarDictReader::lookupExact(const std::string& lowerKey, DictEntry& outEntr
                 text += field;
             } else if (t == 'g' || t == 'h' || t == 'x') {
                 if (!text.empty()) text += "\n";
-                text += stripBasicHtml(field);
+                text += stripDictHtml(field, false);
             }
         }
     } else {
-        text = stripBasicHtml(raw);
+        text = stripDictHtml(raw, false);
     }
 
     outEntry = DictEntry{};

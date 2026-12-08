@@ -55,6 +55,9 @@ private:
     bool ensureDuplicatorForMonitor(HMONITOR hMon, const std::wstring& deviceName);
     void releaseDuplicator(bool resetDevice = false);
     bool copyTextureRoiToImage(ID3D11Texture2D* srcTex, const RectI& roi, CapturedImage& outImg);
+    bool acquireFreshDxgiFrame(int maxAttempts, uint64_t maxBudgetMs, UINT firstTimeoutMs,
+                               Microsoft::WRL::ComPtr<ID3D11Texture2D>& outTex, bool& outTimedOut);
+    void updateCachedFrame(ID3D11Texture2D* srcTex, bool allowCreate, bool isFullscreen);
     bool tryCaptureDxgi(const RectI& roi, CapturedImage& outImg);
     bool tryCopyRecentCachedFullscreenFrame(const RectI& roi, CapturedImage& outImg);
     bool captureBitBlt(const RectI& roi, CapturedImage& outImg);

@@ -1,0 +1,479 @@
+#include "app/lookup_orchestrator.h"
+#include "ai/ai_client.h"
+#include "capture/screen_context.h"
+#include "common/log.h"
+#include "common/utf8.h"
+#include "ui/design_system.h"
+
+#include <algorithm>
+#include <cmath>
+#include <vector>
+
+namespace hoverdict {
+
+namespace {
+
+bool isUniformNearCursor(const CapturedImage& img) {
+    if (!img.valid()) return true;
+    const float sc = std::max(1.0f, static_cast<float>(img.dpi) / 96.0f);
+    const int cx = img.cursorX - img.screenX;
+    const int cy = img.cursorY - img.screenY;
+    const int halfW = static_cast<int>(std::round(48.0f * sc));
+    const int halfH = static_cast<int>(std::round(28.0f * sc));
+    const int x0 = std::max(0, cx - halfW);
+    const int y0 = std::max(0, cy - halfH);
+    const int x1 = std::min(img.width - 1, cx + halfW);
+    const int y1 = std::min(img.height - 1, cy + halfH);
+    if (x0 > x1 || y0 > y1) return true;
+
+    const size_t idx0 = (static_cast<size_t>(y0) * img.width + x0) * 4;
+    const int b0 = img.bgra[idx0], g0 = img.bgra[idx0 + 1], r0 = img.bgra[idx0 + 2];
+    for (int y = y0; y <= y1; y += 2) {
+        for (int x = x0; x <= x1; x += 2) {
+            const size_t idx = (static_cast<size_t>(y) * img.width + x) * 4;
+            if (std::abs(static_cast<int>(img.bgra[idx]) - b0) > 6 ||
+                std::abs(static_cast<int>(img.bgra[idx + 1]) - g0) > 6 ||
+                std::abs(static_cast<int>(img.bgra[idx + 2]) - r0) > 6) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+DictEntry lookupOrPlaceholder(DictManager& mgr, const std::string& word) {
+    DictEntry e = mgr.lookup(word);
+    if (!e.found) {
+        e.headword = word;
+        e.queriedWord = word;
+    }
+    return e;
+}
+
+} // namespace
+
+void LookupOrchestrator::start() {
+    worker_.start([this](LookupJob& job, const std::atomic<bool>&) {
+        if (job.cancelFlag && job.cancelFlag->load(std::memory_order_acquire)) return;
+        executeLookupJob(job);
+    }, /*comMta=*/true);
+}
+
+void LookupOrchestrator::stop() {
+    cancelActive();
+    worker_.stop();
+}
+
+void LookupOrchestrator::cancelActive() {
+    std::lock_guard<std::mutex> lock(cancelMu_);
+    if (activeCancel_) activeCancel_->store(true, std::memory_order_release);
+}
+
+void LookupOrchestrator::resetPrefetchState(bool armed) {
+    prefetchReqId_ = 0;
+    prefetchMissed_ = false;
+    prefetchCaptureFailed_ = false;
+    uiArmed_ = armed;
+    bufferedOffline_.reset();
+    bufferedAi_.reset();
+    bufferedAiDone_ = false;
+    bufferedAiDoneHideIfBlank_ = false;
+}
+
+uint64_t LookupOrchestrator::startLookupAt(int cursorX, int cursorY) {
+    uint64_t reqId = ++currentReqId_;
+    auto cancelFlag = std::make_shared<std::atomic<bool>>(false);
+    {
+        std::lock_guard<std::mutex> lock(cancelMu_);
+        if (activeCancel_) activeCancel_->store(true, std::memory_order_release);
+        activeCancel_ = cancelFlag;
+    }
+    worker_.submit(LookupJob{ reqId, cursorX, cursorY, *deps_.cfg, std::move(cancelFlag) });
+    return reqId;
+}
+
+void LookupOrchestrator::beginPrefetchAt(int cursorX, int cursorY) {
+    logInfo("Background prefetch started on key press at (" + std::to_string(cursorX) + ", " + std::to_string(cursorY) + ")");
+    resetPrefetchState(false);
+    prefetchStartTime_ = std::chrono::steady_clock::now();
+    prefetchCursorX_ = cursorX;
+    prefetchCursorY_ = cursorY;
+    prefetchReqId_ = startLookupAt(cursorX, cursorY);
+}
+
+void LookupOrchestrator::cancelPrefetch() {
+    if (prefetchReqId_ == 0 && uiArmed_) return;
+    logInfo("Prefetch cancelled before hold threshold");
+    uint64_t cancelledReq = prefetchReqId_;
+    ++currentReqId_;
+    cancelActive();
+    deps_.wordHighlight->cancelUnarmed(cancelledReq);
+    resetPrefetchState(false);
+}
+
+void LookupOrchestrator::onHoldTriggeredAt(int cursorX, int cursorY) {
+    if (prefetchReqId_ != 0 && prefetchReqId_ == currentReqId_.load()) {
+        const int dx = cursorX - prefetchCursorX_;
+        const int dy = cursorY - prefetchCursorY_;
+        const int distSq = dx * dx + dy * dy;
+
+        bool valid = !prefetchCaptureFailed_;
+        if (valid && prefetchMissed_ && distSq >= 9) valid = false;
+        else if (valid && bufferedOffline_) {
+            if (distSq > 16 * 16 && !bufferedOffline_->ocrHit.wordRect.contains(cursorX, cursorY, 10, 10)) {
+                valid = false;
+            }
+        } else if (valid && !prefetchMissed_ && distSq > 16 * 16) {
+            valid = false;
+        }
+
+        if (valid) {
+            uint64_t reqId = prefetchReqId_;
+            prefetchReqId_ = 0;
+            uiArmed_ = true;
+            if (bufferedOffline_) {
+                logInfo("Hold threshold reached -> instant popup from prefetched result (0ms UI delay)");
+                auto off = std::move(bufferedOffline_);
+                auto ai = (bufferedAi_ && bufferedAi_->requestId == reqId) ? std::move(bufferedAi_) : nullptr;
+                if (ai && ai->hasCorrectedDict) {
+                    off->entry = ai->correctedDict;
+                    if (!ai->result.word.empty()) off->ocrHit.word = ai->result.word;
+                    off->isVisionFallbackPending = false;
+                    off->aiPending = false;
+                    ai->hasCorrectedDict = false;
+                }
+                if (!(off->isVisionFallbackPending && !ai && bufferedAiDone_ && bufferedAiDoneHideIfBlank_)) {
+                    presentOfflinePayload(*off);
+                    if (ai) applyAiPayload(*ai);
+                    else if (bufferedAiDone_) deps_.popup->finishAiPending(reqId, bufferedAiDoneHideIfBlank_);
+                }
+                bufferedAiDone_ = false;
+                bufferedAiDoneHideIfBlank_ = false;
+            } else if (!prefetchMissed_) {
+                logInfo("Hold threshold reached -> awaiting in-flight prefetch result");
+            }
+            return;
+        }
+        logInfo("Hold threshold reached -> prefetch stale/missed after cursor move; restarting lookup at (" +
+                std::to_string(cursorX) + ", " + std::to_string(cursorY) + ")");
+    }
+
+    logInfo("Hover trigger at (" + std::to_string(cursorX) + ", " + std::to_string(cursorY) + ")");
+    deps_.wordHighlight->cancelUnarmed(0);
+    resetPrefetchState(true);
+    startLookupAt(cursorX, cursorY);
+}
+
+void LookupOrchestrator::onPopupDismissed(bool isEscape) {
+    deps_.popup->hide();
+    deps_.wordHighlight->onPopupDismissed(isEscape);
+    if (uiArmed_ || prefetchReqId_ == 0) {
+        cancelActive();
+        resetPrefetchState(uiArmed_);
+    }
+}
+
+void LookupOrchestrator::handleOfflineReady(std::unique_ptr<OfflinePayload> off) {
+    if (!off || off->requestId != currentReqId_.load()) return;
+    if (uiArmed_) {
+        presentOfflinePayload(*off);
+        return;
+    }
+    if (deps_.cfg->highlightPickedWord && !off->isVisionFallbackPending && !off->ocrHit.wordRect.empty()) {
+        float elapsedMs = std::chrono::duration<float, std::milli>(
+            std::chrono::steady_clock::now() - prefetchStartTime_).count();
+        deps_.wordHighlight->showWord(
+            off->requestId, off->ocrHit.wordRect, off->capInfo.dpi, off->capInfo.monitorRect,
+            off->wordBackdrop, off->wordSignature, off->wordAnchor,
+            computeHighlightFadeInMs(deps_.cfg->holdMs, elapsedMs, true), false);
+    }
+    bufferedOffline_ = std::move(off);
+}
+
+void LookupOrchestrator::handleLookupMissed(uint64_t reqId, bool captureFailed) {
+    if (reqId == currentReqId_.load() && !uiArmed_) {
+        prefetchMissed_ = true;
+        prefetchCaptureFailed_ = captureFailed;
+    }
+}
+
+void LookupOrchestrator::handleAiResult(std::unique_ptr<AiPayload> ai) {
+    if (!ai || ai->requestId != currentReqId_.load()) return;
+    if (uiArmed_) applyAiPayload(*ai);
+    else bufferedAi_ = std::move(ai);
+}
+
+void LookupOrchestrator::handleAiDone(uint64_t reqId, bool hideIfBlank) {
+    if (reqId != currentReqId_.load()) return;
+    if (uiArmed_) {
+        deps_.popup->finishAiPending(reqId, hideIfBlank);
+    } else {
+        bufferedAiDone_ = true;
+        bufferedAiDoneHideIfBlank_ = hideIfBlank;
+    }
+}
+
+void LookupOrchestrator::presentOfflinePayload(const OfflinePayload& p) {
+    const AppConfig& cfg = *deps_.cfg;
+    if (p.isVisionFallbackPending) {
+        deps_.wordHighlight->hideImmediate();
+        deps_.popup->showVisionFallbackPending(p.requestId, p.capInfo, cfg);
+        return;
+    }
+    if (cfg.highlightPickedWord && !p.ocrHit.wordRect.empty()) {
+        if (!deps_.wordHighlight->promoteOrAcknowledgeArmed(p.requestId)) {
+            deps_.wordHighlight->showWord(
+                p.requestId, p.ocrHit.wordRect, p.capInfo.dpi, p.capInfo.monitorRect,
+                p.wordBackdrop, p.wordSignature, p.wordAnchor,
+                computeHighlightFadeInMs(cfg.holdMs, 0.0f, false), true);
+        }
+    } else if (!cfg.highlightPickedWord) {
+        deps_.wordHighlight->hideImmediate();
+    }
+    deps_.popup->showOffline(p.requestId, p.entry, p.ocrHit, p.capInfo, cfg, p.aiPending);
+    if (cfg.autoReadOnHover) deps_.popup->speakWord();
+}
+
+void LookupOrchestrator::applyAiPayload(const AiPayload& p) {
+    deps_.popup->applyAiResult(p.requestId, p.result, p.hasCorrectedDict ? &p.correctedDict : nullptr);
+    if (p.hasCorrectedDict && deps_.cfg->autoReadOnHover) deps_.popup->speakWord();
+}
+
+void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
+    const auto& cancelFlag = job.cancelFlag;
+    const auto& cfgSnap = job.cfgSnap;
+    const uint64_t reqId = job.reqId;
+
+    auto postMissed = [&](bool capFailed) {
+        if (!cancelFlag->load(std::memory_order_acquire)) {
+            UiEvent ev;
+            ev.kind = UiEvent::Kind::LookupMissed;
+            ev.requestId = reqId;
+            ev.flag = capFailed;
+            deps_.postUiEvent(std::move(ev));
+        }
+    };
+    auto postAiDone = [&](bool hideIfBlank) {
+        if (!cancelFlag->load(std::memory_order_acquire)) {
+            UiEvent ev;
+            ev.kind = UiEvent::Kind::AiDone;
+            ev.requestId = reqId;
+            ev.flag = hideIfBlank;
+            deps_.postUiEvent(std::move(ev));
+        }
+    };
+
+    CapturedImage img;
+    if (!deps_.capture->captureAroundCursor(job.cursorX, job.cursorY, img)) {
+        logWarn("ScreenCapture failed at (" + std::to_string(job.cursorX) + ", " + std::to_string(job.cursorY) + ")");
+        postMissed(true);
+        return;
+    }
+    if (cancelFlag->load(std::memory_order_acquire)) return;
+
+    OcrPickupOptions ocrOpts;
+    ocrOpts.sourceLanguages = cfgSnap.sourceLanguages;
+    OcrHit hit = deps_.ocr->recognizeAtCursor(img, [this](const std::string& w) {
+        return deps_.dictMgr->lookup(w).found;
+    }, ocrOpts);
+    if (cancelFlag->load(std::memory_order_acquire)) return;
+
+    const bool aiEnabled = (cfgSnap.ai.effectiveProvider() != AiProvider::Off);
+
+    if (!hit.found) {
+        bool uniform = isUniformNearCursor(img);
+        bool useVision = cfgSnap.ai.effectiveVisionEnabled();
+        logInfo("WinRT OCR found no word under cursor; trying Vision fallback=" +
+                std::string((aiEnabled && useVision && !uniform) ? "yes" : "no") +
+                (uniform ? " (uniform cursor patch)" : ""));
+        if (!aiEnabled || !useVision || uniform) {
+            postMissed(false);
+            return;
+        }
+
+        {
+            auto off = std::make_unique<OfflinePayload>();
+            off->requestId = reqId;
+            off->capInfo = img;
+            off->capInfo.bgra.clear();
+            off->aiPending = true;
+            off->isVisionFallbackPending = true;
+            UiEvent ev;
+            ev.kind = UiEvent::Kind::OfflineReady;
+            ev.offline = std::move(off);
+            deps_.postUiEvent(std::move(ev));
+        }
+
+        std::vector<uint8_t> jpeg;
+        bool encoded = ScreenCapture::encodeRoiWithCursorMarkerJpeg(
+            img, jpeg, 1152, 85, nullptr, VlmCropMode::VisionFallback, 720);
+        if (!encoded || cancelFlag->load(std::memory_order_acquire)) {
+            postAiDone(false);
+            return;
+        }
+
+        AiExplainResult aiRes = AiClient::explainAndTranslate(cfgSnap, hit, jpeg, cancelFlag.get(), &img.context);
+        if (cancelFlag->load(std::memory_order_acquire)) return;
+
+        std::string cleanWord = sanitizeAiWord(aiRes.word);
+        if (aiRes.ok && !cleanWord.empty()) {
+            aiRes.word = cleanWord;
+            auto aip = std::make_unique<AiPayload>();
+            aip->requestId = reqId;
+            aip->hasCorrectedDict = true;
+            aip->correctedDict = lookupOrPlaceholder(*deps_.dictMgr, cleanWord);
+            aip->result = std::move(aiRes);
+            UiEvent ev;
+            ev.kind = UiEvent::Kind::AiResult;
+            ev.ai = std::move(aip);
+            deps_.postUiEvent(std::move(ev));
+        } else {
+            postAiDone(aiRes.ok);
+        }
+        return;
+    }
+
+    logInfo("OCR hit '" + hit.word + "' in " + std::to_string(static_cast<int>(hit.elapsedMs)) + "ms" +
+            (hit.hasSentenceContext ? " [sentence]" : " [ui/standalone]") +
+            (!img.context.windowTitle.empty() ? (" | win=\"" + img.context.windowTitle + "\"") : "") +
+            (!img.context.processName.empty() ? (" (" + img.context.processName + ")") : ""));
+
+    DictEntry entry = lookupOrPlaceholder(*deps_.dictMgr, hit.word);
+    DictEntry initialDictMeta;
+    initialDictMeta.found = entry.found;
+    initialDictMeta.lemma = entry.lemma;
+
+    {
+        auto off = std::make_unique<OfflinePayload>();
+        off->requestId = reqId;
+        off->entry = std::move(entry);
+        off->ocrHit = hit;
+        if (!hit.wordRect.empty()) {
+            off->wordBackdrop = analyzeWordBackdrop(img, hit.wordRect);
+            off->wordSignature = extractWordContentSignature(img, hit.wordRect);
+            off->wordAnchor = captureWordHighlightAnchor(img, hit.wordRect);
+        }
+        off->capInfo = img;
+        off->capInfo.bgra.clear();
+        off->aiPending = aiEnabled;
+        UiEvent ev;
+        ev.kind = UiEvent::Kind::OfflineReady;
+        ev.offline = std::move(off);
+        deps_.postUiEvent(std::move(ev));
+    }
+
+    if (!aiEnabled || cancelFlag->load(std::memory_order_acquire)) return;
+
+    std::vector<uint8_t> jpeg;
+    if (cfgSnap.ai.effectiveVisionEnabled()) {
+        const VlmCropMode cropMode = hit.hasSentenceContext ? VlmCropMode::ProseParagraph : VlmCropMode::VisualScene;
+        const RectI* focusRect = (cropMode == VlmCropMode::ProseParagraph && !hit.paragraphRect.empty())
+            ? &hit.paragraphRect : nullptr;
+        ScreenCapture::encodeRoiWithCursorMarkerJpeg(img, jpeg, 1152, 85, focusRect, cropMode, 720);
+    }
+
+    AiExplainResult aiRes = AiClient::explainAndTranslate(cfgSnap, hit, jpeg, cancelFlag.get(), &img.context);
+    if (cancelFlag->load(std::memory_order_acquire)) return;
+
+    if (!aiRes.ok) {
+        postAiDone(false);
+        return;
+    }
+
+    auto aip = std::make_unique<AiPayload>();
+    aip->requestId = reqId;
+    if (shouldReplaceOcrWordWithAiWord(hit.word, initialDictMeta, aiRes.word, aiRes.sentence.text)) {
+        std::string corrected = sanitizeAiWord(aiRes.word);
+        aiRes.word = corrected;
+        DictEntry correctedEntry = lookupOrPlaceholder(*deps_.dictMgr, corrected);
+        logInfo("AI corrected word '" + hit.word + "' -> '" + corrected + "'" +
+                (correctedEntry.found ? " (dict hit" +
+                    (!correctedEntry.lemma.empty() ? (", lemma=" + correctedEntry.lemma) : "") + ")"
+                    : " (no dict entry)"));
+        aip->hasCorrectedDict = true;
+        aip->correctedDict = std::move(correctedEntry);
+    } else if (toLowerUtf8(aiRes.word) != toLowerUtf8(hit.word)) {
+        aiRes.word = hit.word;
+        if (!aiRes.sentence.text.empty()) {
+            auto reHl = highlightWordInSentence(aiRes.sentence.text, hit.word);
+            if (!reHl.highlights.empty()) aiRes.sentence = std::move(reHl);
+        }
+    }
+    aip->result = std::move(aiRes);
+    UiEvent ev;
+    ev.kind = UiEvent::Kind::AiResult;
+    ev.ai = std::move(aip);
+    deps_.postUiEvent(std::move(ev));
+}
+
+void LookupOrchestrator::triggerPreviewCard(std::function<void(BoundedTaskWorker::Task)> enqueueBg) {
+    const AppConfig& cfg = *deps_.cfg;
+    POINT pt{};
+    GetCursorPos(&pt);
+    HMONITOR hMon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{ sizeof(mi) };
+    GetMonitorInfoW(hMon, &mi);
+
+    CapturedImage cap;
+    cap.cursorX = pt.x;
+    cap.cursorY = pt.y;
+    cap.dpi = queryMonitorDpiAtPoint(pt.x, pt.y);
+    cap.monitorRect = { mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right, mi.rcMonitor.bottom };
+    cap.workRect = { mi.rcWork.left, mi.rcWork.top, mi.rcWork.right, mi.rcWork.bottom };
+
+    OcrHit hit;
+    hit.found = true;
+    hit.word = hit.rawToken = "ephemeral";
+    hit.wordRect = { pt.x - 40, pt.y - 12, pt.x + 40, pt.y + 12 };
+    hit.sentence = "The ephemeral beauty of the cherry blossoms fades within days.";
+
+    DictEntry entry = deps_.dictMgr->lookup("ephemeral");
+    if (!entry.found) {
+        entry.found = true;
+        entry.headword = "ephemeral";
+        entry.phonetic = "\xC9\xAA\xCB\x88""fem\xC9\x99r\xC9\x99l";
+        entry.tags = "GRE \xC2\xB7 TOEFL";
+        entry.source = "ECDICT";
+        entry.senses.push_back({ "adj.", "\xE7\x9F\xAD\xE6\x9A\x82\xE7\x9A\x84\xEF\xBC\x9B\xE8\xBD\xAC\xE7\x9E\xAC\xE5\x8D\xB3\xE9\x80\x9D\xE7\x9A\x84\xEF\xBC\x9B\xE6\x9C\x9D\xE7\x94\x9F\xE6\x9A\xAE\xE6\xAD\xBB\xE7\x9A\x84", "" });
+    }
+
+    uint64_t reqId = ++currentReqId_;
+    cancelActive();
+    resetPrefetchState(true);
+    if (cfg.highlightPickedWord) {
+        WordBackdropStyle previewBg;
+        previewBg.isDarkBackdrop = ui::resolveDarkTheme(cfg.theme);
+        previewBg.luminance = previewBg.isDarkBackdrop ? 0.14f : 0.94f;
+        WordHighlightAnchor previewAnchor;
+        previewAnchor.enableContentWatch = false;
+        deps_.wordHighlight->showWord(reqId, hit.wordRect, cap.dpi, cap.monitorRect,
+                                      previewBg, WordContentSignature{}, previewAnchor,
+                                      computeHighlightFadeInMs(cfg.holdMs, 0.0f, false), true);
+    }
+    deps_.popup->showOffline(reqId, entry, hit, cap, cfg, true);
+    if (cfg.autoReadOnHover) deps_.popup->speakWord();
+
+    enqueueBg([this, reqId](const std::atomic<bool>& stop) {
+        for (int i = 0; i < 9; ++i) {
+            if (stop.load(std::memory_order_acquire) || currentReqId_.load() != reqId) return;
+            Sleep(50);
+        }
+        if (stop.load(std::memory_order_acquire) || currentReqId_.load() != reqId) return;
+        auto payload = std::make_unique<AiPayload>();
+        payload->requestId = reqId;
+        payload->result.ok = true;
+        payload->result.word = "ephemeral";
+        payload->result.providerLabel = "Local VLM \xC2\xB7 Qwen3-VL";
+        payload->result.contextMeaning = "\xE8\xBD\xAC\xE7\x9E\xAC\xE5\x8D\xB3\xE9\x80\x9D\xE7\x9A\x84\xEF\xBC\x88\xE6\xAD\xA4\xE5\xA4\x84\xE5\xBD\xA2\xE5\xAE\xB9\xE6\xA8\xB1\xE8\x8A\xB1\xE8\x8A\xB1\xE6\x9C\x9F\xE6\x9E\x81\xE7\x9F\xAD\xE3\x80\x81\xE7\xA8\x8D\xE7\xBA\xB5\xE5\x8D\xB3\xE9\x80\x9D\xEF\xBC\x89";
+        payload->result.sentence = highlightWordInSentence(
+            "The ephemeral beauty of the cherry blossoms fades within days.", "ephemeral");
+        payload->result.translation = parseHighlightMarkers(
+            "\xE6\xA8\xB1\xE8\x8A\xB1[[\xE8\xBD\xAC\xE7\x9E\xAC\xE5\x8D\xB3\xE9\x80\x9D]]\xE7\x9A\x84\xE7\xBE\x8E\xE5\x9C\xA8\xE5\x87\xA0\xE5\xA4\xA9\xE5\x86\x85\xE4\xBE\xBF\xE4\xBC\x9A\xE6\xB6\x88\xE9\x80\x9D\xE3\x80\x82");
+        UiEvent ev;
+        ev.kind = UiEvent::Kind::AiResult;
+        ev.ai = std::move(payload);
+        deps_.postUiEvent(std::move(ev));
+    });
+}
+
+} // namespace hoverdict

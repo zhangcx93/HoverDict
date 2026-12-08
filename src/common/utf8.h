@@ -45,10 +45,6 @@ inline bool isAsciiAlpha(char c) {
     return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
 }
 
-inline bool isWordChar(char c) {
-    return isAsciiAlpha(c) || c == '\'' || c == '-';
-}
-
 inline uint32_t decodeUtf8Codepoint(const std::string& s, size_t& pos) {
     if (pos >= s.size()) return 0;
     unsigned char b0 = static_cast<unsigned char>(s[pos]);
@@ -122,16 +118,6 @@ inline bool isTurkishSpecialCp(uint32_t cp) {
     return cp == 0x011E || cp == 0x011F || // Ğ ğ
            cp == 0x0130 || cp == 0x0131 || // İ ı
            cp == 0x015E || cp == 0x015F;   // Ş ş
-}
-
-inline bool isTurkishLetterCp(uint32_t cp) {
-    return isAsciiLetterCp(cp) || isTurkishSpecialCp(cp) ||
-           cp == 0x00C7 || cp == 0x00E7 || // Ç ç
-           cp == 0x00D6 || cp == 0x00F6 || // Ö ö
-           cp == 0x00DC || cp == 0x00FC || // Ü ü
-           cp == 0x00C2 || cp == 0x00E2 || // Â â
-           cp == 0x00CE || cp == 0x00EE || // Î î
-           cp == 0x00DB || cp == 0x00FB;   // Û û
 }
 
 inline bool isCjkIdeographCp(uint32_t cp) {
@@ -227,16 +213,83 @@ inline std::string toLowerUtf8(const std::string& s, bool turkishMode = false) {
     return out;
 }
 
-inline bool isCjkDominantUtf8(const std::string& s) {
+struct ScriptCounts {
+    int latin = 0;
     int cjk = 0;
-    int other = 0;
+    int kana = 0;
+    int hangul = 0;
+    int cyrillic = 0;
+    int arabic = 0;
+    int greek = 0;
+    int cjkAll() const { return cjk + kana + hangul; }
+    int nonCjk() const { return latin + cyrillic + arabic + greek; }
+};
+
+inline ScriptCounts countScriptsUtf8(const std::string& s) {
+    ScriptCounts sc;
     size_t pos = 0;
     while (pos < s.size()) {
         uint32_t cp = decodeUtf8Codepoint(s, pos);
-        if (isCjkIdeographCp(cp) || isKanaCp(cp) || isHangulCp(cp)) ++cjk;
-        else if (isLatinLetterCp(cp) || isCyrillicCp(cp) || isArabicCp(cp)) ++other;
+        if (isCjkIdeographCp(cp)) ++sc.cjk;
+        else if (isKanaCp(cp)) ++sc.kana;
+        else if (isHangulCp(cp)) ++sc.hangul;
+        else if (isLatinLetterCp(cp)) ++sc.latin;
+        else if (isCyrillicCp(cp)) ++sc.cyrillic;
+        else if (isArabicCp(cp)) ++sc.arabic;
+        else if (isGreekCp(cp)) ++sc.greek;
     }
+    return sc;
+}
+
+inline bool isCjkDominantUtf8(const std::string& s) {
+    ScriptCounts sc = countScriptsUtf8(s);
+    int cjk = sc.cjkAll();
+    int other = sc.latin + sc.cyrillic + sc.arabic;
     return cjk > 0 && cjk * 2 >= other;
+}
+
+inline size_t countUtf8Codepoints(const std::string& s) {
+    size_t n = 0, pos = 0;
+    while (pos < s.size()) { decodeUtf8Codepoint(s, pos); ++n; }
+    return n;
+}
+
+inline std::string truncateUtf8Bytes(const std::string& s, size_t maxBytes) {
+    if (s.size() <= maxBytes) return s;
+    size_t n = maxBytes;
+    while (n > 0 && (static_cast<unsigned char>(s[n]) & 0xC0) == 0x80) --n;
+    return s.substr(0, n);
+}
+
+inline std::string normalizeQuotesAndHyphens(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    size_t pos = 0;
+    while (pos < s.size()) {
+        uint32_t cp = decodeUtf8Codepoint(s, pos);
+        if (cp == 0x00AD) {
+            continue; // Strip soft hyphen
+        } else if (cp == 0x2018 || cp == 0x2019 || cp == 0x02BC) {
+            out.push_back('\'');
+        } else if (cp == 0x2010 || cp == 0x2011 || cp == 0x2012 ||
+                   cp == 0x2013 || cp == 0x2014 || cp == 0x2212) {
+            out.push_back('-');
+        } else {
+            encodeUtf8Codepoint(cp, out);
+        }
+    }
+    return out;
+}
+
+inline bool isLatinLanguageCode(const std::string& low) {
+    return low.rfind("en", 0) == 0 || low.rfind("tr", 0) == 0 || low.rfind("de", 0) == 0 ||
+           low.rfind("fr", 0) == 0 || low.rfind("es", 0) == 0 || low.rfind("pt", 0) == 0 ||
+           low.rfind("it", 0) == 0 || low.rfind("nl", 0) == 0 || low.rfind("pl", 0) == 0 ||
+           low.rfind("sv", 0) == 0 || low.rfind("vi", 0) == 0 || low.rfind("id", 0) == 0;
+}
+
+inline bool isCjkLanguageCode(const std::string& low) {
+    return low.rfind("zh", 0) == 0 || low.rfind("ja", 0) == 0 || low.rfind("ko", 0) == 0;
 }
 
 inline bool hasTurkishSpecificChars(const std::string& s) {
@@ -248,25 +301,33 @@ inline bool hasTurkishSpecificChars(const std::string& s) {
     return false;
 }
 
+inline std::wstring getExeDirW() {
+    std::wstring buf(MAX_PATH, L'\0');
+    for (;;) {
+        DWORD n = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+        if (n == 0) return L".";
+        if (n < buf.size() - 1 || buf.size() >= 32768) {
+            buf.resize(n);
+            break;
+        }
+        buf.resize(buf.size() * 2);
+    }
+    size_t pos = buf.find_last_of(L"\\/");
+    if (pos != std::wstring::npos) buf.resize(pos);
+    return buf;
+}
+
 inline std::string getExeDirUtf8() {
-    wchar_t buf[MAX_PATH * 4]{};
-    DWORD n = GetModuleFileNameW(nullptr, buf, static_cast<DWORD>(std::size(buf)));
-    if (n == 0) return ".";
-    std::wstring path(buf, n);
-    size_t pos = path.find_last_of(L"\\/");
-    if (pos != std::wstring::npos) path.resize(pos);
-    return wideToUtf8(path);
+    return wideToUtf8(getExeDirW());
 }
 
 inline std::wstring resolvePathW(const std::string& pathUtf8) {
     if (pathUtf8.empty()) return {};
     std::wstring w = utf8ToWide(pathUtf8);
-    // Check if absolute (drive letter or UNC)
     if ((w.size() >= 2 && w[1] == L':') || (w.size() >= 2 && w[0] == L'\\' && w[1] == L'\\')) {
         return w;
     }
-    std::wstring base = utf8ToWide(getExeDirUtf8());
-    return base + L"\\" + w;
+    return getExeDirW() + L"\\" + w;
 }
 
 // Convert UTF-8 byte offset/length to UTF-16 code unit offset/length (for DirectWrite)

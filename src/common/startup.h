@@ -37,8 +37,7 @@ bool syncStartupRegistrationInReg(const wchar_t* runSubkey,
                                   bool clearDisabledApproval,
                                   std::string* outErr = nullptr);
 
-// Production helpers operating on HKCU\Software\Microsoft\Windows\CurrentVersion\Run\HoverDict.
-bool isStartupRegistered(std::wstring* outCommand = nullptr);
+// Production helper operating on HKCU\Software\Microsoft\Windows\CurrentVersion\Run\HoverDict.
 bool syncStartupRegistration(bool enable,
                              bool clearDisabledApproval = false,
                              std::string* outErr = nullptr);

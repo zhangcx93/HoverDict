@@ -1,0 +1,213 @@
+#include "test_harness.h"
+
+#include "common/config.h"
+#include "common/i18n.h"
+#include "common/json_lite.h"
+#include "common/startup.h"
+#include "common/types.h"
+#include "common/utf8.h"
+
+#include <fstream>
+#include <string>
+
+using namespace hoverdict;
+
+void testJson() {
+    std::string raw = R"({"word":"ephemeral","zh":"\u8f6c\u77ac\u5373\u901d","arr":[1,true,null,-3.5]})";
+    JsonValue v;
+    EXPECT_TRUE(JsonValue::parse(raw, v));
+    EXPECT_TRUE(v.isObject());
+    EXPECT_EQ(v.get("word").asString(), std::string("ephemeral"));
+    EXPECT_EQ(v.get("zh").asString(), std::string("\xE8\xBD\xAC\xE7\x9E\xAC\xE5\x8D\xB3\xE9\x80\x9D"));
+    EXPECT_EQ(v.get("arr").asArray().size(), static_cast<size_t>(4));
+    EXPECT_EQ(v.get("arr").asArray()[0].asInt(), 1);
+    EXPECT_TRUE(v.get("arr").asArray()[1].asBool());
+    EXPECT_TRUE(v.get("arr").asArray()[2].isNull());
+
+    JsonValue roundtrip;
+    EXPECT_TRUE(JsonValue::parse(v.dump(2), roundtrip));
+    EXPECT_EQ(roundtrip.get("zh").asString(), v.get("zh").asString());
+}
+
+void testI18nAndDefaults() {
+    const StrId keyIds[] = {
+        StrId::Ok, StrId::Cancel, StrId::Close, StrId::SaveAndApply, StrId::SetFooterSaved, StrId::Settings,
+        StrId::TraySetupGuide, StrId::PopupFallbackTitle, StrId::PopupFallbackLoading,
+        StrId::PopupFallbackFailed, StrId::PopupAiHeader, StrId::PopupAiContextHeader, StrId::SetLblUiLanguage,
+        StrId::SetLblSourceLanguages, StrId::SetLblTargetLanguage, StrId::SetSecStartup,
+        StrId::SetToggleLaunchStartupTitle, StrId::SetToggleLaunchStartupSub,
+        StrId::SetToggleStartMinimizedTitle, StrId::SetToggleStartMinimizedSub,
+        StrId::OnbWindowTitle, StrId::OnbStep1Title, StrId::OnbStep2Title, StrId::OnbStep3Title,
+        StrId::OnbStep4Title, StrId::OnbBtnStart
+    };
+    for (size_t li = 0; li < kUiLangCount; ++li) {
+        UiLang lang = static_cast<UiLang>(li);
+        for (StrId id : keyIds) {
+            const char* s = trUtf8(lang, id);
+            EXPECT_TRUE(s != nullptr && s[0] != '\0');
+            EXPECT_TRUE(!trW(lang, id).empty());
+        }
+    }
+
+    EXPECT_TRUE(parseUiLanguageCode("en-US") == UiLang::En);
+    EXPECT_TRUE(parseUiLanguageCode("zh-CN") == UiLang::ZhHans);
+    EXPECT_TRUE(parseUiLanguageCode("zh-Hans") == UiLang::ZhHans);
+    EXPECT_TRUE(parseUiLanguageCode("zh-TW") == UiLang::ZhHant);
+    EXPECT_TRUE(parseUiLanguageCode("tr-TR") == UiLang::Tr);
+    EXPECT_TRUE(parseUiLanguageCode("ar-SA") == UiLang::Ar);
+    EXPECT_TRUE(parseUiLanguageCode("ja-JP") == UiLang::Ja);
+    EXPECT_TRUE(parseUiLanguageCode("ko-KR") == UiLang::Ko);
+    EXPECT_TRUE(parseUiLanguageCode("de-DE") == UiLang::De);
+    EXPECT_TRUE(parseUiLanguageCode("fr-FR") == UiLang::Fr);
+    EXPECT_TRUE(parseUiLanguageCode("es-ES") == UiLang::Es);
+    EXPECT_TRUE(parseUiLanguageCode("ru-RU") == UiLang::Ru);
+    EXPECT_TRUE(parseUiLanguageCode("pt-BR") == UiLang::Pt);
+    EXPECT_TRUE(parseUiLanguageCode("it-IT") == UiLang::It);
+
+    EXPECT_EQ(trFmtW(UiLang::En, StrId::MainHoverActiveFmt, L"Ctrl + Alt", L"200"),
+              std::wstring(L"Hover: Ctrl + Alt \x00B7 200ms"));
+
+    AppConfig fresh;
+    applyFreshInstallLanguageDefaults(fresh);
+    EXPECT_EQ(fresh.uiLanguage, std::string("auto"));
+    EXPECT_TRUE(!fresh.onboardingCompleted);
+    EXPECT_TRUE(!fresh.sourceLanguages.empty());
+    EXPECT_TRUE(!fresh.targetLanguage.empty());
+
+    EXPECT_EQ(defaultTargetLanguageForUiLang(UiLang::ZhHans), std::string("Simplified Chinese"));
+    EXPECT_EQ(defaultTargetLanguageForUiLang(UiLang::Tr), std::string("Turkish"));
+    EXPECT_EQ(defaultTargetLanguageForUiLang(UiLang::En), std::string("English"));
+    auto trSources = defaultSourceLanguagesForUiLang(UiLang::Tr);
+    EXPECT_TRUE(!trSources.empty() && trSources[0] == "en");
+}
+
+void testMultilingualConfigRoundTrip() {
+    std::wstring tmpDir = tempTestDirW();
+    std::wstring cfgPath = tmpDir + L"hoverdict_test_i18n_cfg.json";
+
+    AppConfig out;
+    out.uiLanguage = "tr";
+    out.sourceLanguages = { "en", "zh", "tr" };
+    out.targetLanguage = "Turkish";
+    out.onboardingCompleted = true;
+    out.dictionaries.clear();
+    EXPECT_TRUE(saveConfig(cfgPath, out));
+
+    AppConfig in;
+    EXPECT_TRUE(loadConfig(cfgPath, in));
+    EXPECT_EQ(in.uiLanguage, std::string("tr"));
+    EXPECT_EQ(in.sourceLanguages.size(), static_cast<size_t>(3));
+    EXPECT_EQ(in.sourceLanguages[0], std::string("en"));
+    EXPECT_EQ(in.sourceLanguages[1], std::string("zh"));
+    EXPECT_EQ(in.sourceLanguages[2], std::string("tr"));
+    EXPECT_EQ(in.targetLanguage, std::string("Turkish"));
+    EXPECT_TRUE(in.onboardingCompleted);
+    EXPECT_TRUE(in.dictionaries.empty());
+
+    std::wstring legacyPath = tmpDir + L"hoverdict_test_legacy_cfg.json";
+    {
+        std::ofstream ofs(legacyPath, std::ios::binary);
+        ofs << R"({"enabled":true,"target_language":"Simplified Chinese","dictionaries":["dicts/ecdict.hdict"]})";
+    }
+    AppConfig legacy;
+    EXPECT_TRUE(loadConfig(legacyPath, legacy));
+    EXPECT_TRUE(legacy.onboardingCompleted);
+    EXPECT_EQ(legacy.uiLanguage, std::string("auto"));
+
+    DeleteFileW(cfgPath.c_str());
+    DeleteFileW(legacyPath.c_str());
+}
+
+void testStartupConfigAndRegistry() {
+    AppConfig defCfg;
+    EXPECT_TRUE(!defCfg.launchAtStartup);
+    EXPECT_TRUE(!defCfg.startMinimized);
+
+    std::wstring cfgPath = tempTestDirW() + L"hoverdict_test_startup_cfg.json";
+    AppConfig out;
+    out.launchAtStartup = true;
+    out.startMinimized = true;
+    EXPECT_TRUE(saveConfig(cfgPath, out));
+
+    AppConfig in;
+    EXPECT_TRUE(loadConfig(cfgPath, in));
+    EXPECT_TRUE(in.launchAtStartup);
+    EXPECT_TRUE(in.startMinimized);
+
+    out.launchAtStartup = false;
+    out.startMinimized = false;
+    EXPECT_TRUE(saveConfig(cfgPath, out));
+    EXPECT_TRUE(loadConfig(cfgPath, in));
+    EXPECT_TRUE(!in.launchAtStartup);
+    EXPECT_TRUE(!in.startMinimized);
+
+    {
+        std::ofstream ofs(cfgPath, std::ios::binary | std::ios::trunc);
+        ofs << R"({"enabled":true,"hold_ms":200})";
+    }
+    AppConfig legacy;
+    legacy.launchAtStartup = false;
+    legacy.startMinimized = false;
+    EXPECT_TRUE(loadConfig(cfgPath, legacy));
+    EXPECT_TRUE(!legacy.launchAtStartup);
+    EXPECT_TRUE(!legacy.startMinimized);
+    DeleteFileW(cfgPath.c_str());
+
+    EXPECT_EQ(buildStartupCommand(L"C:\\Program Files\\HoverDict\\HoverDict.exe"),
+              std::wstring(L"\"C:\\Program Files\\HoverDict\\HoverDict.exe\""));
+    EXPECT_EQ(buildStartupCommand(L"  \"C:\\Tools\\HoverDict.exe\"  "),
+              std::wstring(L"\"C:\\Tools\\HoverDict.exe\""));
+    EXPECT_EQ(buildStartupCommand(L"   "), std::wstring(L""));
+    EXPECT_TRUE(!getCurrentExePathW().empty());
+
+    EXPECT_TRUE(!resolveStartMinimized(false, false, false, false));
+    EXPECT_TRUE(resolveStartMinimized(true, false, false, false));
+    EXPECT_TRUE(resolveStartMinimized(false, true, false, false));
+    EXPECT_TRUE(!resolveStartMinimized(true, false, true, false));
+    EXPECT_TRUE(!resolveStartMinimized(true, false, false, true));
+    EXPECT_TRUE(!resolveStartMinimized(false, true, false, true));
+
+    const wchar_t* testRunKey = L"Software\\HoverDict_UnitTest_Startup\\Run";
+    const wchar_t* testAppKey = L"Software\\HoverDict_UnitTest_Startup\\Approved";
+    const wchar_t* testVal = L"HoverDictTest";
+    RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\HoverDict_UnitTest_Startup");
+
+    std::string err;
+    std::wstring readCmd;
+    EXPECT_TRUE(!readStartupCommandFromReg(testRunKey, testVal, readCmd));
+    EXPECT_TRUE(syncStartupRegistrationInReg(testRunKey, testAppKey, testVal, L"", false, false, &err));
+
+    EXPECT_TRUE(syncStartupRegistrationInReg(
+        testRunKey, testAppKey, testVal, L"C:\\Dir One\\HoverDict.exe", true, false, &err));
+    EXPECT_TRUE(readStartupCommandFromReg(testRunKey, testVal, readCmd));
+    EXPECT_EQ(readCmd, std::wstring(L"\"C:\\Dir One\\HoverDict.exe\""));
+
+    EXPECT_TRUE(syncStartupRegistrationInReg(
+        testRunKey, testAppKey, testVal, L"D:\\Moved\\HoverDict.exe", true, false, &err));
+    EXPECT_TRUE(readStartupCommandFromReg(testRunKey, testVal, readCmd));
+    EXPECT_EQ(readCmd, std::wstring(L"\"D:\\Moved\\HoverDict.exe\""));
+
+    {
+        HKEY hApp = nullptr;
+        EXPECT_EQ(RegCreateKeyExW(HKEY_CURRENT_USER, testAppKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &hApp, nullptr),
+                  static_cast<LONG>(ERROR_SUCCESS));
+        const BYTE disabledBlob[12] = { 0x03, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+        EXPECT_EQ(RegSetValueExW(hApp, testVal, 0, REG_BINARY, disabledBlob, sizeof(disabledBlob)),
+                  static_cast<LONG>(ERROR_SUCCESS));
+        RegCloseKey(hApp);
+    }
+    EXPECT_TRUE(syncStartupRegistrationInReg(
+        testRunKey, testAppKey, testVal, L"D:\\Moved\\HoverDict.exe", true, false, &err));
+    EXPECT_EQ(RegGetValueW(HKEY_CURRENT_USER, testAppKey, testVal, RRF_RT_ANY, nullptr, nullptr, nullptr),
+              static_cast<LONG>(ERROR_SUCCESS));
+
+    EXPECT_TRUE(syncStartupRegistrationInReg(
+        testRunKey, testAppKey, testVal, L"D:\\Moved\\HoverDict.exe", true, true, &err));
+    EXPECT_EQ(RegGetValueW(HKEY_CURRENT_USER, testAppKey, testVal, RRF_RT_ANY, nullptr, nullptr, nullptr),
+              static_cast<LONG>(ERROR_FILE_NOT_FOUND));
+
+    EXPECT_TRUE(syncStartupRegistrationInReg(testRunKey, testAppKey, testVal, L"", false, true, &err));
+    EXPECT_TRUE(!readStartupCommandFromReg(testRunKey, testVal, readCmd));
+
+    RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\HoverDict_UnitTest_Startup");
+}

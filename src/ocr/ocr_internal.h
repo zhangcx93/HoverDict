@@ -1,0 +1,181 @@
+#pragma once
+
+#include "ocr/sentence_extractor.h"
+#include "common/utf8.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace hoverdict::ocr_detail {
+
+inline bool isAsciiUpper(char c) { return c >= 'A' && c <= 'Z'; }
+inline bool isAsciiLower(char c) { return c >= 'a' && c <= 'z'; }
+inline bool isAsciiDigit(char c) { return c >= '0' && c <= '9'; }
+
+inline uint32_t firstCodepoint(const std::string& s) {
+    size_t pos = 0;
+    return decodeUtf8Codepoint(s, pos);
+}
+
+inline uint32_t lastCodepoint(const std::string& s) {
+    if (s.empty()) return 0;
+    size_t pos = s.size() - 1;
+    while (pos > 0 && (static_cast<unsigned char>(s[pos]) & 0xC0) == 0x80) --pos;
+    return decodeUtf8Codepoint(s, pos);
+}
+
+inline bool isCjkOrFullwidthPunct(uint32_t cp) {
+    return (cp >= 0x3000 && cp <= 0x303F) || (cp >= 0xFF00 && cp <= 0xFFEF);
+}
+
+inline bool isMathOperatorOrNotationCp(uint32_t cp) {
+    return (cp >= 0x2190 && cp <= 0x22FF) || (cp >= 0x2100 && cp <= 0x214F) ||
+           (cp >= 0x2070 && cp <= 0x209F) || (cp >= 0x27C0 && cp <= 0x27EF) ||
+           (cp >= 0x2980 && cp <= 0x2AFF) ||
+           cp == 0x00B1 || cp == 0x00B2 || cp == 0x00B3 || cp == 0x00B9 ||
+           cp == 0x00D7 || cp == 0x00F7 || cp == 0x00AC || cp == 0x00B7;
+}
+
+inline bool isNonAsciiMiscSymbol(uint32_t cp) {
+    return !isMathOperatorOrNotationCp(cp) &&
+           ((cp >= 0x00A1 && cp <= 0x00BF) || (cp >= 0x2300 && cp <= 0x27BF));
+}
+
+inline bool isOuterWrapperCodepoint(uint32_t cp) {
+    if (cp <= 0x20) return true;
+    switch (cp) {
+        case '.': case ',': case ';': case ':': case '!': case '?':
+        case '"': case '\'': case '(': case ')': case '[': case ']':
+        case '-': case 0x00AD:
+        case 0x2010: case 0x2011: case 0x2012: case 0x2013: case 0x2014:
+        case 0x2018: case 0x2019: case 0x201C: case 0x201D:
+        case 0x00AB: case 0x00BB:
+            return true;
+        default: return isCjkOrFullwidthPunct(cp);
+    }
+}
+
+inline bool isWeirdAsciiSymbol(uint32_t cp) {
+    switch (cp) {
+        case '+': case '=': case '{': case '}': case '|': case '\\':
+        case '~': case '^': case '*': case '%': case '$': case '#':
+        case '<': case '>': return true;
+        default: return false;
+    }
+}
+
+inline bool isMathOperatorToken(const std::string& tok) {
+    if (tok.empty()) return false;
+    if (tok.size() == 1) {
+        char c = tok[0];
+        return c == '+' || c == '-' || c == '=' || c == '*' || c == '/' ||
+               c == '<' || c == '>' || c == '|' || c == '^' || c == '~';
+    }
+    if (tok == "<=" || tok == ">=" || tok == "==" || tok == "!=" || tok == "->" || tok == "::") return true;
+    size_t pos = 0;
+    uint32_t cp = decodeUtf8Codepoint(tok, pos);
+    return pos == tok.size() && (isMathOperatorOrNotationCp(cp) || isGreekCp(cp));
+}
+
+enum class TokenScript : uint8_t {
+    None = 0, Latin, Cjk, Kana, Hangul, Cyrillic, Arabic, Greek
+};
+
+inline TokenScript scriptOfCodepoint(uint32_t cp) {
+    if (isLatinLetterCp(cp)) return TokenScript::Latin;
+    if (isCjkIdeographCp(cp)) return TokenScript::Cjk;
+    if (isKanaCp(cp)) return TokenScript::Kana;
+    if (isHangulCp(cp)) return TokenScript::Hangul;
+    if (isCyrillicCp(cp)) return TokenScript::Cyrillic;
+    if (isArabicCp(cp)) return TokenScript::Arabic;
+    if (isGreekCp(cp)) return TokenScript::Greek;
+    return TokenScript::None;
+}
+
+struct ScriptPrefs {
+    bool any = false, latin = false, cjk = false, kana = false, hangul = false, cyrillic = false, arabic = false;
+    static ScriptPrefs fromOptions(const OcrPickupOptions& opts);
+    bool accepts(TokenScript sc) const;
+};
+
+inline bool isSubstantiveNonLookupToken(const std::string& rawToken) {
+    size_t pos = 0;
+    while (pos < rawToken.size()) {
+        uint32_t cp = decodeUtf8Codepoint(rawToken, pos);
+        if (isUnicodeLetterCp(cp) || isNonAsciiMiscSymbol(cp) || isMathOperatorOrNotationCp(cp) ||
+            (cp < 0x80 && isAsciiDigit(static_cast<char>(cp)))) return true;
+    }
+    return false;
+}
+
+inline bool isPureLatinWordToken(const std::string& tok) {
+    bool hasLetter = false;
+    size_t pos = 0;
+    while (pos < tok.size()) {
+        uint32_t cp = decodeUtf8Codepoint(tok, pos);
+        if (isLatinLetterCp(cp)) hasLetter = true;
+        else if (cp != '\'' && cp != '-') return false;
+    }
+    return hasLetter;
+}
+
+inline bool isPureCjkToken(const std::string& tok) {
+    bool hasCjk = false;
+    size_t pos = 0;
+    while (pos < tok.size()) {
+        if (isCjkIdeographCp(decodeUtf8Codepoint(tok, pos))) hasCjk = true;
+        else return false;
+    }
+    return hasCjk;
+}
+
+inline size_t trailingLineBreakHyphenLen(const std::string& s) {
+    if (s.empty()) return 0;
+    if (s.back() == '-') return 1;
+    if (s.size() >= 2 && static_cast<unsigned char>(s[s.size() - 2]) == 0xC2 &&
+        static_cast<unsigned char>(s[s.size() - 1]) == 0xAD) return 2;
+    if (s.size() >= 3 && static_cast<unsigned char>(s[s.size() - 3]) == 0xE2 &&
+        static_cast<unsigned char>(s[s.size() - 2]) == 0x80) {
+        unsigned char b2 = static_cast<unsigned char>(s[s.size() - 1]);
+        if (b2 == 0x90 || b2 == 0x91 || b2 == 0x93) return 3;
+    }
+    return 0;
+}
+
+inline double pointToRectDistSq(int px, int py, const RectI& r) {
+    int dx = (px < r.left) ? (r.left - px) : (px > r.right ? (px - r.right) : 0);
+    int dy = (py < r.top) ? (r.top - py) : (py > r.bottom ? (py - r.bottom) : 0);
+    return static_cast<double>(dx) * dx + static_cast<double>(dy) * dy;
+}
+
+struct SubTokenSpan {
+    std::string text;
+    size_t byteStart = 0, byteEnd = 0;
+    double weightStart = 0.0, weightEnd = 0.0;
+    TokenScript script = TokenScript::None;
+    RectI estRect{};
+};
+
+struct BoxPickResult {
+    bool found = false;
+    bool substantiveNonPrioritized = false;
+    std::string word;
+    RectI wordRect{};
+    TokenScript script = TokenScript::None;
+};
+
+std::vector<SubTokenSpan> splitBoxSubTokens(const std::string& rawText,
+                                            const RectI& boxRect,
+                                            const WordExistsFn& isKnownWord);
+BoxPickResult pickTokenInWordBox(const OcrWordBox& w, int cursorX,
+                                 const ScriptPrefs& prefs, const WordExistsFn& isKnownWord);
+bool isSuspectLatinHallucination(const std::string& word, const OcrLineBox& line,
+                                 const WordExistsFn& isKnownWord);
+void extractParagraphAndSentence(const std::vector<OcrLineBox>& lines,
+                                 int bestLine, int bestWord, int cjkSpanStart, int cjkSpanEnd,
+                                 bool groupedCjk, int cursorX, int cursorY,
+                                 const WordExistsFn& isKnownWord, OcrHit& hit);
+
+} // namespace hoverdict::ocr_detail

@@ -39,18 +39,6 @@ struct WinrtOcrEngine::Impl {
     std::vector<CachedEngine> engines;
     bool initTried = false;
 
-    static bool tagIsCjk(const std::string& low) {
-        return low.rfind("zh", 0) == 0 || low.rfind("ja", 0) == 0 || low.rfind("ko", 0) == 0;
-    }
-
-    static bool tagIsLatin(const std::string& low) {
-        return low.rfind("en", 0) == 0 || low.rfind("tr", 0) == 0 ||
-               low.rfind("es", 0) == 0 || low.rfind("fr", 0) == 0 ||
-               low.rfind("de", 0) == 0 || low.rfind("pt", 0) == 0 ||
-               low.rfind("it", 0) == 0 || low.rfind("nl", 0) == 0 ||
-               low.rfind("pl", 0) == 0 || low.rfind("sv", 0) == 0;
-    }
-
     static int tagScoreForSourceCode(const std::string& lowTag, const std::string& srcCode) {
         if (srcCode == "en") {
             if (lowTag == "en-us") return 100;
@@ -82,7 +70,7 @@ struct WinrtOcrEngine::Impl {
                 if (eng) {
                     if (!logList.empty()) logList += ", ";
                     logList += tag;
-                    engines.push_back({ tag, low, tagIsCjk(low), tagIsLatin(low), std::move(eng) });
+                    engines.push_back({ tag, low, isCjkLanguageCode(low), isLatinLanguageCode(low), std::move(eng) });
                 }
             }
             if (engines.empty()) {
@@ -91,7 +79,7 @@ struct WinrtOcrEngine::Impl {
                     std::string tag = wideToUtf8(std::wstring(fb.RecognizerLanguage().LanguageTag().c_str()));
                     std::string low = toLowerAscii(tag);
                     logList = tag;
-                    engines.push_back({ tag, low, tagIsCjk(low), tagIsLatin(low), std::move(fb) });
+                    engines.push_back({ tag, low, isCjkLanguageCode(low), isLatinLanguageCode(low), std::move(fb) });
                 }
             }
             if (engines.empty()) {
@@ -133,13 +121,8 @@ struct WinrtOcrEngine::Impl {
         for (const auto& raw : opts.sourceLanguages) {
             std::string code = normalizeSourceLanguageCode(raw);
             if (code.empty()) continue;
-            if (code == "en" || code == "tr" || code == "es" || code == "fr" ||
-                code == "de" || code == "pt" || code == "it") {
-                wantsLatin = true;
-            }
-            if (code == "zh" || code == "ja" || code == "ko") {
-                wantsCjk = true;
-            }
+            if (isLatinLanguageCode(code)) wantsLatin = true;
+            if (isCjkLanguageCode(code)) wantsCjk = true;
             int idx = findBestForCode(code);
             if (idx >= 0) {
                 addIdx(static_cast<size_t>(idx));
@@ -182,37 +165,15 @@ struct WinrtOcrEngine::Impl {
     template <typename T>
     struct ScopeClose {
         T& obj;
-        bool active = true;
-        ~ScopeClose() {
-            if (active && obj) {
-                try { obj.Close(); } catch (...) {}
-            }
-        }
+        ~ScopeClose() { if (obj) { try { obj.Close(); } catch (...) {} } }
     };
 
     static RectI computeOcrSubRect(const CapturedImage& img) {
         const float dpiScale = std::max(1.0f, static_cast<float>(img.dpi) / 96.0f);
         const int halfW = static_cast<int>(std::round(840.0f * dpiScale));
         const int halfH = static_cast<int>(std::round(240.0f * dpiScale));
-        const int curX = img.cursorX - img.screenX;
-        const int curY = img.cursorY - img.screenY;
-
-        int l = std::max(0, std::min(img.width - 1, curX - halfW));
-        int t = std::max(0, std::min(img.height - 1, curY - halfH));
-        int r = std::max(l + 1, std::min(img.width, curX + halfW));
-        int b = std::max(t + 1, std::min(img.height, curY + halfH));
-
-        const int wantW = std::min(halfW * 2, img.width);
-        const int wantH = std::min(halfH * 2, img.height);
-        if (r - l < wantW) {
-            if (l == 0) r = std::min(img.width, wantW);
-            else l = std::max(0, r - wantW);
-        }
-        if (b - t < wantH) {
-            if (t == 0) b = std::min(img.height, wantH);
-            else t = std::max(0, b - wantH);
-        }
-        return { l, t, r, b };
+        return clampAndRebalanceRect(img.cursorX - img.screenX, img.cursorY - img.screenY,
+                                     halfW, halfH, { 0, 0, img.width, img.height });
     }
 
     static SoftwareBitmap buildSoftwareBitmap(const CapturedImage& img,
@@ -295,10 +256,6 @@ struct WinrtOcrEngine::Impl {
             }
         }
 
-        refGuard.active = false;
-        lockGuard.active = false;
-        ref.Close();
-        lock.Close();
         return bmp;
     }
 
@@ -481,9 +438,6 @@ struct WinrtOcrEngine::Impl {
 
                 hit = chooseBetterOcrHit(hit, nextHit, isKnownWord);
             }
-
-            bmpGuard.active = false;
-            bmp.Close();
         } catch (const hresult_error& e) {
             logWarn("WinRT OCR pass exception: " + wideToUtf8(std::wstring(e.message().c_str())));
         }
@@ -536,14 +490,6 @@ struct WinrtOcrEngine::Impl {
 
 WinrtOcrEngine::WinrtOcrEngine() : impl_(new Impl()) {}
 WinrtOcrEngine::~WinrtOcrEngine() { delete impl_; }
-
-std::vector<std::string> WinrtOcrEngine::availableLanguageTags() {
-    std::lock_guard<std::mutex> lock(impl_->mu);
-    std::vector<std::string> out;
-    if (!impl_->ensureEngines()) return out;
-    for (const auto& e : impl_->engines) out.push_back(e.tag);
-    return out;
-}
 
 OcrHit WinrtOcrEngine::recognizeAtCursor(const CapturedImage& img,
                                          const WordExistsFn& isKnownWord,

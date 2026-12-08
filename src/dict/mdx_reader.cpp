@@ -1,4 +1,5 @@
 #include "dict/mdx_reader.h"
+#include "dict/dict_codec.h"
 #include "dict/hdict_reader.h"
 #include "common/log.h"
 #include "common/utf8.h"
@@ -11,25 +12,6 @@
 namespace hoverdict {
 
 namespace {
-
-uint16_t be16(const uint8_t* p) {
-    return static_cast<uint16_t>((p[0] << 8) | p[1]);
-}
-uint32_t be32(const uint8_t* p) {
-    return (static_cast<uint32_t>(p[0]) << 24) |
-           (static_cast<uint32_t>(p[1]) << 16) |
-           (static_cast<uint32_t>(p[2]) << 8)  |
-           static_cast<uint32_t>(p[3]);
-}
-uint64_t be64(const uint8_t* p) {
-    return (static_cast<uint64_t>(be32(p)) << 32) | be32(p + 4);
-}
-uint32_t le32(const uint8_t* p) {
-    return static_cast<uint32_t>(p[0]) |
-           (static_cast<uint32_t>(p[1]) << 8) |
-           (static_cast<uint32_t>(p[2]) << 16) |
-           (static_cast<uint32_t>(p[3]) << 24);
-}
 
 // Minimal self-contained RIPEMD-128 for MDict v2.0 Encrypted="2" key-block index decryption
 inline uint32_t rol32(uint32_t x, int n) { return (x << n) | (x >> (32 - n)); }
@@ -70,7 +52,7 @@ void ripemd128(const uint8_t* msg, size_t len, uint8_t out[16]) {
 
     for (size_t off = 0; off < buf.size(); off += 64) {
         uint32_t x[16];
-        for (int i = 0; i < 16; ++i) x[i] = le32(buf.data() + off + i * 4);
+        for (int i = 0; i < 16; ++i) x[i] = readLE32(buf.data() + off + i * 4);
 
         uint32_t al = h0, bl = h1, cl = h2, dl = h3;
         uint32_t ar = h0, br = h1, cr = h2, dr = h3;
@@ -127,7 +109,7 @@ void fastDecrypt(uint8_t* data, size_t len, const uint8_t key[16]) {
 bool decompressMdxBlock(const uint8_t* data, size_t compSize, size_t expectedDecompSize,
                         std::vector<uint8_t>& out) {
     if (compSize < 8) return false;
-    uint32_t compType = be32(data);
+    uint32_t compType = readBE32(data);
     // Bytes 4..8 are Adler32 checksum
     const uint8_t* payload = data + 8;
     size_t payloadLen = compSize - 8;
@@ -155,75 +137,7 @@ std::string parseXmlAttr(const std::string& xml, const std::string& attrName) {
     if (p == std::string::npos) return {};
     p += needle.size();
     size_t e = xml.find('"', p);
-    if (e == std::string::npos) return {};
-    return xml.substr(p, e - p);
-}
-
-std::string stripMdxHtml(const std::string& html) {
-    std::string out;
-    out.reserve(std::min<size_t>(html.size(), 4096));
-    bool inTag = false;
-    bool skipBlock = false;
-    std::string tagBuf;
-
-    for (size_t i = 0; i < html.size(); ++i) {
-        char c = html[i];
-        if (c == '<') {
-            inTag = true;
-            tagBuf.clear();
-            continue;
-        }
-        if (inTag) {
-            if (c == '>') {
-                inTag = false;
-                std::string low = toLowerAscii(trimAscii(tagBuf));
-                size_t sp = low.find_first_of(" \t\r\n/");
-                std::string name = (sp == std::string::npos) ? low : low.substr(0, sp);
-                if (!low.empty() && low[0] == '/') {
-                    std::string closeName = low.substr(1);
-                    if (closeName == "style" || closeName == "script") skipBlock = false;
-                    if (closeName == "div" || closeName == "p" || closeName == "li" ||
-                        closeName == "tr" || closeName == "h1" || closeName == "h2" || closeName == "h3") {
-                        if (!out.empty() && out.back() != '\n') out.push_back('\n');
-                    }
-                } else {
-                    if (name == "style" || name == "script") skipBlock = true;
-                    else if (name == "br" || name == "hr") {
-                        if (!out.empty() && out.back() != '\n') out.push_back('\n');
-                    }
-                }
-            } else if (tagBuf.size() < 24) {
-                tagBuf.push_back(c);
-            }
-            continue;
-        }
-        if (skipBlock) continue;
-
-        if (c == '&') {
-            if (html.compare(i, 4, "&lt;") == 0) { out.push_back('<'); i += 3; continue; }
-            if (html.compare(i, 4, "&gt;") == 0) { out.push_back('>'); i += 3; continue; }
-            if (html.compare(i, 5, "&amp;") == 0) { out.push_back('&'); i += 4; continue; }
-            if (html.compare(i, 6, "&quot;") == 0) { out.push_back('"'); i += 5; continue; }
-            if (html.compare(i, 6, "&nbsp;") == 0) { out.push_back(' '); i += 5; continue; }
-            if (html.compare(i, 5, "&#39;") == 0) { out.push_back('\''); i += 4; continue; }
-        }
-        if (c == '\r') continue;
-        out.push_back(c);
-    }
-
-    // Collapse excessive blank lines and trim
-    std::string clean;
-    clean.reserve(out.size());
-    int nlRun = 0;
-    for (char c : out) {
-        if (c == '\n') {
-            if (++nlRun <= 1 && !clean.empty()) clean.push_back('\n');
-        } else {
-            nlRun = 0;
-            clean.push_back(c);
-        }
-    }
-    return trimAscii(clean);
+    return (e == std::string::npos) ? std::string{} : xml.substr(p, e - p);
 }
 
 } // namespace
@@ -233,7 +147,6 @@ bool MdxReader::open(const std::wstring& mdxPath) {
     entries_.clear();
     recordBlocks_.clear();
     cache_.clear();
-    lru_.clear();
     path_ = mdxPath;
 
     std::ifstream f(mdxPath, std::ios::binary);
@@ -241,7 +154,7 @@ bool MdxReader::open(const std::wstring& mdxPath) {
 
     uint8_t hdrLenBuf[4]{};
     if (!f.read(reinterpret_cast<char*>(hdrLenBuf), 4)) return false;
-    uint32_t hdrLen = be32(hdrLenBuf);
+    uint32_t hdrLen = readBE32(hdrLenBuf);
     if (hdrLen == 0 || hdrLen > 1024 * 1024) return false;
 
     std::vector<uint8_t> hdrRaw(hdrLen);
@@ -255,9 +168,7 @@ bool MdxReader::open(const std::wstring& mdxPath) {
     std::string xml = wideToUtf8(hdrW);
 
     std::string verStr = parseXmlAttr(xml, "GeneratedByEngineVersion");
-    double ver = verStr.empty() ? 2.0 : std::atof(verStr.c_str());
-    isV2_ = (ver >= 2.0);
-
+    isV2_ = ((verStr.empty() ? 2.0 : std::atof(verStr.c_str())) >= 2.0);
     std::string encStr = toLowerAscii(parseXmlAttr(xml, "Encoding"));
     isUtf16_ = (encStr.find("utf-16") != std::string::npos || encStr.find("utf16") != std::string::npos);
 
@@ -269,31 +180,29 @@ bool MdxReader::open(const std::wstring& mdxPath) {
     std::string t = parseXmlAttr(xml, "Title");
     if (!t.empty()) title_ = t;
 
+    const size_t numW = isV2_ ? 8 : 4;
+    auto readNumAt = [&](const uint8_t* p) -> uint64_t {
+        return isV2_ ? readBE64(p) : static_cast<uint64_t>(readBE32(p));
+    };
+
     // Keyword section header
     uint64_t numKeyBlocks = 0, numEntries = 0, keyInfoDecompSize = 0, keyInfoCompSize = 0, keyBlocksTotalSize = 0;
+    uint8_t kh[40]{};
+    const size_t khBytes = isV2_ ? 40 : 16;
+    if (!f.read(reinterpret_cast<char*>(kh), static_cast<std::streamsize>(khBytes))) return false;
+    numKeyBlocks = readNumAt(kh + 0);
+    numEntries   = readNumAt(kh + numW);
     if (isV2_) {
-        uint8_t kh[40]{};
-        if (!f.read(reinterpret_cast<char*>(kh), 40)) return false;
-        numKeyBlocks       = be64(kh + 0);
-        numEntries         = be64(kh + 8);
-        keyInfoDecompSize  = be64(kh + 16);
-        keyInfoCompSize    = be64(kh + 24);
-        keyBlocksTotalSize = be64(kh + 32);
-        f.seekg(4, std::ios::cur); // Adler32 checksum
+        keyInfoDecompSize  = readBE64(kh + 16);
+        keyInfoCompSize    = readBE64(kh + 24);
+        keyBlocksTotalSize = readBE64(kh + 32);
+        f.seekg(4, std::ios::cur);
     } else {
-        uint8_t kh[16]{};
-        if (!f.read(reinterpret_cast<char*>(kh), 16)) return false;
-        numKeyBlocks       = be32(kh + 0);
-        numEntries         = be32(kh + 4);
-        keyInfoCompSize    = be32(kh + 8);
-        keyBlocksTotalSize = be32(kh + 12);
+        keyInfoCompSize    = readBE32(kh + 8);
+        keyBlocksTotalSize = readBE32(kh + 12);
     }
+    if (numKeyBlocks == 0 || numEntries == 0 || keyInfoCompSize > 64 * 1024 * 1024) return false;
 
-    if (numKeyBlocks == 0 || numEntries == 0 || keyInfoCompSize > 64 * 1024 * 1024) {
-        return false;
-    }
-
-    // Read & decode Key Block Info
     std::vector<uint8_t> keyInfoRaw(static_cast<size_t>(keyInfoCompSize));
     if (!f.read(reinterpret_cast<char*>(keyInfoRaw.data()), static_cast<std::streamsize>(keyInfoCompSize))) {
         return false;
@@ -318,49 +227,28 @@ bool MdxReader::open(const std::wstring& mdxPath) {
         keyInfo = std::move(keyInfoRaw);
     }
 
-    struct KeyBlockMeta {
-        uint64_t compSize = 0;
-        uint64_t decompSize = 0;
-    };
+    struct KeyBlockMeta { uint64_t compSize = 0; uint64_t decompSize = 0; };
     std::vector<KeyBlockMeta> kbMetas;
     kbMetas.reserve(static_cast<size_t>(numKeyBlocks));
 
     const size_t charWidth = isUtf16_ ? 2 : 1;
     const size_t nullTermBytes = isV2_ ? charWidth : 0;
+    const size_t lenW = isV2_ ? 2 : 1;
     size_t pos = 0;
     for (uint64_t bi = 0; bi < numKeyBlocks; ++bi) {
-        if (isV2_) {
-            if (pos + 8 > keyInfo.size()) return false;
-            pos += 8; // numEntriesInBlock
-            if (pos + 2 > keyInfo.size()) return false;
-            uint16_t firstLen = be16(keyInfo.data() + pos); pos += 2;
-            pos += static_cast<size_t>(firstLen) * charWidth + nullTermBytes;
-            if (pos + 2 > keyInfo.size()) return false;
-            uint16_t lastLen = be16(keyInfo.data() + pos); pos += 2;
-            pos += static_cast<size_t>(lastLen) * charWidth + nullTermBytes;
-            if (pos + 16 > keyInfo.size()) return false;
-            KeyBlockMeta m;
-            m.compSize = be64(keyInfo.data() + pos); pos += 8;
-            m.decompSize = be64(keyInfo.data() + pos); pos += 8;
-            kbMetas.push_back(m);
-        } else {
-            if (pos + 4 > keyInfo.size()) return false;
-            pos += 4;
-            if (pos + 1 > keyInfo.size()) return false;
-            uint8_t firstLen = keyInfo[pos++];
-            pos += static_cast<size_t>(firstLen) * charWidth;
-            if (pos + 1 > keyInfo.size()) return false;
-            uint8_t lastLen = keyInfo[pos++];
-            pos += static_cast<size_t>(lastLen) * charWidth;
-            if (pos + 8 > keyInfo.size()) return false;
-            KeyBlockMeta m;
-            m.compSize = be32(keyInfo.data() + pos); pos += 4;
-            m.decompSize = be32(keyInfo.data() + pos); pos += 4;
-            kbMetas.push_back(m);
+        if (pos + numW > keyInfo.size()) return false;
+        pos += numW; // numEntriesInBlock
+        for (int s = 0; s < 2; ++s) { // firstWord, lastWord
+            if (pos + lenW > keyInfo.size()) return false;
+            size_t slen = isV2_ ? readBE16(keyInfo.data() + pos) : keyInfo[pos];
+            pos += lenW + slen * charWidth + nullTermBytes;
         }
+        if (pos + numW * 2 > keyInfo.size()) return false;
+        KeyBlockMeta m{ readNumAt(keyInfo.data() + pos), readNumAt(keyInfo.data() + pos + numW) };
+        pos += numW * 2;
+        kbMetas.push_back(m);
     }
 
-    // Read all key blocks and populate keyword -> recordOffset table
     std::vector<uint8_t> allKeyBlocks(static_cast<size_t>(keyBlocksTotalSize));
     if (!f.read(reinterpret_cast<char*>(allKeyBlocks.data()), static_cast<std::streamsize>(keyBlocksTotalSize))) {
         return false;
@@ -368,7 +256,6 @@ bool MdxReader::open(const std::wstring& mdxPath) {
 
     entries_.reserve(static_cast<size_t>(numEntries));
     size_t kbOff = 0;
-    const size_t idBytes = isV2_ ? 8 : 4;
     for (const auto& m : kbMetas) {
         if (kbOff + m.compSize > allKeyBlocks.size()) return false;
         std::vector<uint8_t> decomp;
@@ -379,10 +266,9 @@ bool MdxReader::open(const std::wstring& mdxPath) {
         kbOff += static_cast<size_t>(m.compSize);
 
         size_t p = 0;
-        while (p + idBytes < decomp.size()) {
-            uint64_t recOff = isV2_ ? be64(decomp.data() + p) : be32(decomp.data() + p);
-            p += idBytes;
-
+        while (p + numW < decomp.size()) {
+            uint64_t recOff = readNumAt(decomp.data() + p);
+            p += numW;
             std::string word;
             if (isUtf16_) {
                 size_t start = p;
@@ -397,33 +283,15 @@ bool MdxReader::open(const std::wstring& mdxPath) {
                 word.assign(reinterpret_cast<const char*>(decomp.data() + start), p - start);
                 ++p;
             }
-
-            KeyEntry ke;
-            ke.headword = std::move(word);
-            ke.keyLower = toLowerAscii(ke.headword);
-            ke.recordOffset = recOff;
-            entries_.push_back(std::move(ke));
+            entries_.push_back({ toLowerAscii(word), std::move(word), recOff, 0 });
         }
     }
 
-    // Read Record Block Section header
-    uint64_t numRecBlocks = 0, recEntries = 0, recInfoSize = 0, recTotalSize = 0;
-    if (isV2_) {
-        uint8_t rh[32]{};
-        if (!f.read(reinterpret_cast<char*>(rh), 32)) return false;
-        numRecBlocks = be64(rh + 0);
-        recEntries   = be64(rh + 8);
-        recInfoSize  = be64(rh + 16);
-        recTotalSize = be64(rh + 24);
-    } else {
-        uint8_t rh[16]{};
-        if (!f.read(reinterpret_cast<char*>(rh), 16)) return false;
-        numRecBlocks = be32(rh + 0);
-        recEntries   = be32(rh + 4);
-        recInfoSize  = be32(rh + 8);
-        recTotalSize = be32(rh + 12);
-    }
-    (void)recEntries; (void)recTotalSize;
+    // Record Block Section header
+    uint8_t rh[32]{};
+    if (!f.read(reinterpret_cast<char*>(rh), static_cast<std::streamsize>(numW * 4))) return false;
+    uint64_t numRecBlocks = readNumAt(rh + 0);
+    uint64_t recInfoSize  = readNumAt(rh + numW * 2);
 
     std::vector<uint8_t> recInfoRaw(static_cast<size_t>(recInfoSize));
     if (!f.read(reinterpret_cast<char*>(recInfoRaw.data()), static_cast<std::streamsize>(recInfoSize))) {
@@ -435,16 +303,11 @@ bool MdxReader::open(const std::wstring& mdxPath) {
     recordBlocks_.reserve(static_cast<size_t>(numRecBlocks));
     size_t rp = 0;
     for (uint64_t i = 0; i < numRecBlocks; ++i) {
+        if (rp + numW * 2 > recInfoRaw.size()) return false;
         RecordBlockInfo rbi;
-        if (isV2_) {
-            if (rp + 16 > recInfoRaw.size()) return false;
-            rbi.compSize = be64(recInfoRaw.data() + rp); rp += 8;
-            rbi.decompSize = be64(recInfoRaw.data() + rp); rp += 8;
-        } else {
-            if (rp + 8 > recInfoRaw.size()) return false;
-            rbi.compSize = be32(recInfoRaw.data() + rp); rp += 4;
-            rbi.decompSize = be32(recInfoRaw.data() + rp); rp += 4;
-        }
+        rbi.compSize = readNumAt(recInfoRaw.data() + rp);
+        rbi.decompSize = readNumAt(recInfoRaw.data() + rp + numW);
+        rp += numW * 2;
         rbi.compOffset = compCursor;
         rbi.decompOffset = decompCursor;
         compCursor += rbi.compSize;
@@ -452,7 +315,6 @@ bool MdxReader::open(const std::wstring& mdxPath) {
         recordBlocks_.push_back(rbi);
     }
 
-    // Compute exact record lengths from adjacent offsets before sorting alphabetically
     for (size_t i = 0; i < entries_.size(); ++i) {
         uint64_t nextOff = (i + 1 < entries_.size()) ? entries_[i + 1].recordOffset : decompCursor;
         if (nextOff >= entries_[i].recordOffset) {
@@ -472,38 +334,26 @@ bool MdxReader::open(const std::wstring& mdxPath) {
 
 bool MdxReader::readRecordBlock(size_t blockIdx, std::vector<uint8_t>& outBlock) const {
     if (blockIdx >= recordBlocks_.size()) return false;
-    std::lock_guard<std::mutex> lock(ioMu_);
+    if (cache_.get(blockIdx, outBlock)) return true;
 
-    auto it = cache_.find(blockIdx);
-    if (it != cache_.end()) {
-        lru_.erase(it->second.second);
-        lru_.push_front(blockIdx);
-        it->second.second = lru_.begin();
-        outBlock = it->second.first;
-        return true;
-    }
-
-    const auto& rbi = recordBlocks_[blockIdx];
-    std::ifstream f(path_, std::ios::binary);
-    if (!f.is_open()) return false;
-    f.seekg(static_cast<std::streamoff>(rbi.compOffset), std::ios::beg);
-    std::vector<uint8_t> comp(static_cast<size_t>(rbi.compSize));
-    if (!f.read(reinterpret_cast<char*>(comp.data()), static_cast<std::streamsize>(comp.size()))) {
-        return false;
+    std::vector<uint8_t> comp;
+    {
+        std::lock_guard<std::mutex> lock(ioMu_);
+        const auto& rbi = recordBlocks_[blockIdx];
+        std::ifstream f(path_, std::ios::binary);
+        if (!f.is_open()) return false;
+        f.seekg(static_cast<std::streamoff>(rbi.compOffset), std::ios::beg);
+        comp.resize(static_cast<size_t>(rbi.compSize));
+        if (!f.read(reinterpret_cast<char*>(comp.data()), static_cast<std::streamsize>(comp.size()))) {
+            return false;
+        }
     }
 
     std::vector<uint8_t> decomp;
-    if (!decompressMdxBlock(comp.data(), comp.size(), static_cast<size_t>(rbi.decompSize), decomp)) {
+    if (!decompressMdxBlock(comp.data(), comp.size(), static_cast<size_t>(recordBlocks_[blockIdx].decompSize), decomp)) {
         return false;
     }
-
-    if (cache_.size() >= 8 && !lru_.empty()) {
-        size_t evict = lru_.back();
-        lru_.pop_back();
-        cache_.erase(evict);
-    }
-    lru_.push_front(blockIdx);
-    cache_[blockIdx] = { decomp, lru_.begin() };
+    cache_.put(blockIdx, decomp);
     outBlock = std::move(decomp);
     return true;
 }
@@ -550,7 +400,7 @@ bool MdxReader::lookupInternal(const std::string& lowerKey, DictEntry& outEntry,
         }
     }
 
-    std::string plain = stripMdxHtml(raw);
+    std::string plain = stripDictHtml(raw, true);
     if (plain.empty()) return false;
 
     // Keep popup concise even for huge encyclopedic MDX HTML entries

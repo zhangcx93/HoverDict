@@ -85,7 +85,6 @@ enum ActionKind : int {
     ACT_DICT_REMOVE,
     ACT_DICT_UP,
     ACT_DICT_DOWN,
-    ACT_DICT_DOWNLOAD,
     ACT_DICT_CANCEL_DL,
     ACT_OPEN_DICT_CATALOG,
     ACT_SAVE,
@@ -140,16 +139,6 @@ inline const std::vector<EndpointPreset>& cloudPresets() {
     return kPresets;
 }
 
-inline const wchar_t* providerDisplayNameW(AiProvider p) {
-    switch (p) {
-        case AiProvider::BuiltinLocal:  return L"Built-in Local (llama.cpp)";
-        case AiProvider::ExternalLocal: return L"External Local (Ollama / LM Studio)";
-        case AiProvider::CloudApi:      return L"Custom / Cloud API";
-        case AiProvider::Off:           return L"Offline Only";
-    }
-    return L"Built-in Local (llama.cpp)";
-}
-
 inline std::wstring providerDisplayNameLocalized(UiLang lang, AiProvider p) {
     switch (p) {
         case AiProvider::BuiltinLocal:  return trW(lang, StrId::SetProvBuiltinTitle);
@@ -158,14 +147,6 @@ inline std::wstring providerDisplayNameLocalized(UiLang lang, AiProvider p) {
         case AiProvider::Off:           return trW(lang, StrId::SetProvOffTitle);
     }
     return trW(lang, StrId::SetProvBuiltinTitle);
-}
-
-inline std::string accelDisplayTag(const std::string& mode) {
-    std::string m = toLowerAscii(trimAscii(mode));
-    if (m == "gpu") return "GPU";
-    if (m == "npu") return "NPU";
-    if (m == "cpu") return "CPU Only";
-    return "Auto";
 }
 
 inline std::wstring accelDisplayTagLocalized(UiLang lang, const std::string& mode) {
@@ -178,22 +159,21 @@ inline std::wstring accelDisplayTagLocalized(UiLang lang, const std::string& mod
 
 inline std::wstring formatHwSummaryLocalized(UiLang lang, const HardwareAccelInventory& inv) {
     if (!inv.probed) return trW(lang, StrId::SetHwProbing);
+    auto stripParen = [](std::string d) {
+        size_t lp = d.find('(');
+        return (lp != std::string::npos && lp > 4) ? trimAscii(d.substr(0, lp)) : d;
+    };
+
     std::wstring gpuPart = inv.hasRuntimeGpu()
         ? (L"GPU: " + utf8ToWide(inv.primaryGpuDesc()) + L" (" + utf8ToWide(inv.primaryGpuId()) + L")")
         : trW(lang, StrId::SetHwGpuNone);
     if (gpuPart.size() > 54) {
-        std::string d = inv.primaryGpuDesc();
-        size_t lp = d.find('(');
-        if (lp != std::string::npos && lp > 4) d = trimAscii(d.substr(0, lp));
-        gpuPart = L"GPU: " + utf8ToWide(d) + L" (" + utf8ToWide(inv.primaryGpuId()) + L")";
+        gpuPart = L"GPU: " + utf8ToWide(stripParen(inv.primaryGpuDesc())) + L" (" + utf8ToWide(inv.primaryGpuId()) + L")";
     }
 
     std::wstring npuPart;
     if (inv.hasRuntimeNpu()) {
-        std::string d = inv.primaryNpuDesc();
-        size_t lp = d.find('(');
-        if (lp != std::string::npos && lp > 4) d = trimAscii(d.substr(0, lp));
-        npuPart = L"NPU: " + utf8ToWide(d) + L" (" + utf8ToWide(inv.primaryNpuId()) + L")";
+        npuPart = L"NPU: " + utf8ToWide(stripParen(inv.primaryNpuDesc())) + L" (" + utf8ToWide(inv.primaryNpuId()) + L")";
     } else if (inv.hasSystemNpu()) {
         npuPart = L"NPU: " + utf8ToWide(inv.systemNpuNames[0]) + L" (" + trW(lang, StrId::SetHwNeedsNpuRuntime) + L")";
     } else {

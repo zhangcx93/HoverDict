@@ -20,8 +20,6 @@ namespace hoverdict {
 
 class OnboardingWindow {
 public:
-    // Invoked when the user finishes or closes the onboarding tutorial.
-    // `openSettingsAfter` is true if the user chose to configure Cloud API / Ollama in Settings immediately.
     using CompleteCallback = std::function<void(const AppConfig& updatedCfg, bool openSettingsAfter)>;
 
     OnboardingWindow();
@@ -37,29 +35,16 @@ public:
     bool isOpen() const { return hwnd_ != nullptr && IsWindowVisible(hwnd_); }
     HWND hwnd() const { return hwnd_; }
 
-    // QA / screenshot helpers
     void setStep(int step);
     int currentStep() const { return step_; }
     bool saveSnapshotPng(const std::wstring& path);
 
 private:
     enum class HitKind {
-        None = 0,
-        StepPill,
-        SourceLangChip,
-        TargetLangPicker,
-        TargetLangItem,
-        DictDownloadBtn,
-        DictCancelBtn,
-        DictImportBtn,
-        DictBrowseAllBtn,
-        ModelDownloadBtn,
-        ModelCancelBtn,
-        ModelAltCloudBtn,
-        ModelAltOfflineBtn,
-        BackBtn,
-        SkipBtn,
-        NextOrFinishBtn
+        None = 0, StepPill, SourceLangChip, TargetLangPicker, TargetLangItem,
+        DictDownloadBtn, DictCancelBtn, DictImportBtn, DictBrowseAllBtn,
+        ModelDownloadBtn, ModelCancelBtn, ModelAltCloudBtn, ModelAltOfflineBtn,
+        BackBtn, SkipBtn, NextOrFinishBtn
     };
 
     struct HitRegion {
@@ -67,13 +52,13 @@ private:
         HitKind kind = HitKind::None;
         int index = -1;
         std::string id;
-        bool inViewport = false; // true = fixed header/footer/dropdown coords; false = scrollable doc coords
+        bool inViewport = false;
     };
 
-    static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     LRESULT handleMessage(UINT msg, WPARAM wParam, LPARAM lParam);
+    const HitRegion* findHit(float x, float y, bool forClick) const;
+    bool isHov(HitKind k, int idx = -1, const std::string& id = "") const;
 
-    void render(HDC targetDc = nullptr);
     void updateScrollBounds();
     void toggleSourceLang(const std::string& code);
     bool isSourceLangSelected(const std::string& code) const;
@@ -85,6 +70,23 @@ private:
     void openDictCatalogDialog();
     void rebindDictDownloaderObserver();
     void finishWizard(bool openSettingsAfter);
+
+    // Implemented in onboarding_steps.cpp
+    void render(HDC targetDc = nullptr);
+    void drawDownloadBanner(ui::VStack& page, const ui::UiPainter& p,
+                            bool active, bool finished, bool ok,
+                            const std::string& stageText, uint64_t downloaded, uint64_t total,
+                            double bps, float fallbackFrac, HitKind cancelHit);
+    void drawCatalogActionCard(ui::VStack& page, const ui::UiPainter& p,
+                               float cardH, float gapBefore, float dlBtnW,
+                               const std::wstring& nameW, const std::wstring& meta,
+                               const std::wstring& summary, bool installed,
+                               bool busy, bool thisBusy, bool primaryBtn,
+                               HitKind dlKind, int hitIdx, const std::string& itemId);
+    void renderStepLanguages(ui::VStack& page, const ui::UiPainter& p, float contentW, float bodyTop, float bodyBottom);
+    void renderStepDicts(ui::VStack& page, const ui::UiPainter& p, float contentW);
+    void renderStepModels(ui::VStack& page, const ui::UiPainter& p, float contentW);
+    void renderStepReady(ui::VStack& page, const ui::UiPainter& p);
 
     HINSTANCE hInst_ = nullptr;
     HWND hwnd_ = nullptr;
@@ -99,7 +101,7 @@ private:
     AppConfig workingCfg_;
     UiLang uiLang_ = UiLang::En;
     bool dark_ = true;
-    int step_ = 0; // 0..3
+    int step_ = 0;
 
     DictDownloader* dictDownloader_ = nullptr;
     ModelManager* modelManager_ = nullptr;
@@ -112,15 +114,11 @@ private:
     DictDownloadSnapshot dictDlSnap_;
     DownloadStateSnapshot modelDlSnap_;
 
-    // Dropdown overlay for Step 1 "Translate To"
     bool targetDropOpen_ = false;
     RectF targetDropRect_{};
     int targetDropHover_ = -1;
 
-    // Scroll & hover state
-    float scrollY_ = 0.0f;
-    float maxScrollY_ = 0.0f;
-    float docHeight_ = 0.0f;
+    float scrollY_ = 0.0f, maxScrollY_ = 0.0f, docHeight_ = 0.0f;
     std::vector<HitRegion> hits_;
     HitKind hoverKind_ = HitKind::None;
     int hoverIndex_ = -1;

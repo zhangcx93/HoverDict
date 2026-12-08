@@ -1,0 +1,281 @@
+#include "test_harness.h"
+
+#include "common/types.h"
+#include "input/hotkey_monitor.h"
+#include "ui/speaker_controller.h"
+
+#include <array>
+#include <string>
+#include <vector>
+
+using namespace hoverdict;
+
+void testHotkeyMonitorReliability() {
+    struct MockEnv {
+        uint64_t nowMs = 1000;
+        std::array<bool, 256> physDown{};
+        POINT cursor{ 500, 400 };
+        bool timerActive = false;
+        int timerSetCount = 0;
+        struct Ev { UINT msg; int x; int y; };
+        std::vector<Ev> events;
+
+        int countMsg(UINT msg) const {
+            int n = 0;
+            for (const auto& e : events) if (e.msg == msg) ++n;
+            return n;
+        }
+        void clearEvents() { events.clear(); }
+    };
+
+    auto makeHooks = [](MockEnv& env) {
+        HotkeyMonitor::TestHooks h{};
+        h.ctx = &env;
+        h.nowTickMs = [](void* c) -> uint64_t { return static_cast<MockEnv*>(c)->nowMs; };
+        h.isVkPhysicallyDown = [](void* c, int vk) -> bool {
+            return (vk >= 0 && vk < 256) ? static_cast<MockEnv*>(c)->physDown[vk] : false;
+        };
+        h.getCursorPos = [](void* c) -> POINT { return static_cast<MockEnv*>(c)->cursor; };
+        h.postEvent = [](void* c, UINT msg, WPARAM wp, LPARAM lp) {
+            static_cast<MockEnv*>(c)->events.push_back({
+                msg, static_cast<int>(static_cast<intptr_t>(wp)), static_cast<int>(static_cast<intptr_t>(lp))
+            });
+        };
+        h.setHoldTimer = [](void* c, UINT) { auto* e = static_cast<MockEnv*>(c); e->timerActive = true; ++e->timerSetCount; };
+        h.killHoldTimer = [](void* c) { static_cast<MockEnv*>(c)->timerActive = false; };
+        return h;
+    };
+
+    auto pressChord = [](HotkeyMonitor& hm, MockEnv& env) {
+        hm.feedKeyForTest(WM_KEYDOWN, VK_LCONTROL); env.physDown[VK_CONTROL] = true; env.nowMs += 10;
+        hm.feedKeyForTest(WM_KEYDOWN, VK_LSHIFT);   env.physDown[VK_SHIFT] = true;   env.nowMs += 10;
+        hm.feedKeyForTest(WM_SYSKEYDOWN, VK_LMENU); env.physDown[VK_MENU] = true;
+    };
+    auto releaseChord = [](HotkeyMonitor& hm, MockEnv& env) {
+        env.physDown[VK_MENU] = false;    hm.feedKeyForTest(WM_SYSKEYUP, VK_LMENU); env.nowMs += 10;
+        env.physDown[VK_SHIFT] = false;   hm.feedKeyForTest(WM_KEYUP, VK_LSHIFT);   env.nowMs += 10;
+        env.physDown[VK_CONTROL] = false; hm.feedKeyForTest(WM_KEYUP, VK_LCONTROL);
+    };
+
+    // 1) Idle middle-click & mouse Back/Forward buttons must not poison contaminated_
+    {
+        MockEnv env; auto hooks = makeHooks(env); AppConfig cfg; HotkeyMonitor hm;
+        hm.attachTestHooks(&hooks, cfg);
+        hm.feedMouseForTest(WM_MBUTTONDOWN, env.cursor); env.nowMs += 40;
+        hm.feedMouseForTest(WM_MBUTTONUP, env.cursor);   env.nowMs += 500;
+        hm.feedMouseForTest(WM_XBUTTONDOWN, env.cursor, MAKEWPARAM(0, XBUTTON1)); env.nowMs += 40;
+        hm.feedMouseForTest(WM_XBUTTONUP, env.cursor, MAKEWPARAM(0, XBUTTON1));   env.nowMs += 10000;
+
+        pressChord(hm, env);
+        EXPECT_TRUE(env.timerActive);
+        EXPECT_EQ(env.countMsg(WM_APP_HOOK_PREFETCH), 1);
+        env.nowMs += 200; hm.fireHoldTimerForTest();
+        EXPECT_EQ(env.countMsg(WM_APP_HOOK_TRIGGER), 1);
+        releaseChord(hm, env);
+    }
+
+    // 2) Missed KEYUP of non-target key (Win+L) must not block next combo
+    {
+        MockEnv env; auto hooks = makeHooks(env); AppConfig cfg; HotkeyMonitor hm;
+        hm.attachTestHooks(&hooks, cfg);
+        hm.feedKeyForTest(WM_KEYDOWN, VK_LWIN); env.physDown[VK_LWIN] = true; env.nowMs += 15;
+        hm.feedKeyForTest(WM_KEYDOWN, 'L');     env.physDown['L'] = true;
+        env.physDown[VK_LWIN] = false; env.physDown['L'] = false; env.nowMs += 60000;
+
+        pressChord(hm, env);
+        EXPECT_TRUE(env.timerActive);
+        EXPECT_EQ(env.countMsg(WM_APP_HOOK_PREFETCH), 1);
+        env.nowMs += 200; hm.fireHoldTimerForTest();
+        EXPECT_EQ(env.countMsg(WM_APP_HOOK_TRIGGER), 1);
+        releaseChord(hm, env);
+    }
+
+    // 3) Missed KEYUP of target key itself recovers on next press
+    {
+        MockEnv env; auto hooks = makeHooks(env); AppConfig cfg; HotkeyMonitor hm;
+        hm.attachTestHooks(&hooks, cfg);
+        pressChord(hm, env); env.nowMs += 200; hm.fireHoldTimerForTest();
+        EXPECT_EQ(env.countMsg(WM_APP_HOOK_TRIGGER), 1);
+
+        env.physDown[VK_MENU] = false;  hm.feedKeyForTest(WM_SYSKEYUP, VK_LMENU);
+        env.physDown[VK_SHIFT] = false; hm.feedKeyForTest(WM_KEYUP, VK_LSHIFT);
+        env.physDown[VK_CONTROL] = false;
+        env.nowMs += 5000; env.clearEvents();
+
+        env.physDown[VK_CONTROL] = true; hm.feedKeyForTest(WM_KEYDOWN, VK_LCONTROL); env.nowMs += 10;
+        env.physDown[VK_SHIFT] = true;   hm.feedKeyForTest(WM_KEYDOWN, VK_LSHIFT);   env.nowMs += 10;
+        env.physDown[VK_MENU] = true;    hm.feedKeyForTest(WM_SYSKEYDOWN, VK_LMENU);
+        EXPECT_TRUE(env.timerActive);
+        EXPECT_EQ(env.countMsg(WM_APP_HOOK_PREFETCH), 1);
+        env.nowMs += 200; hm.fireHoldTimerForTest();
+        EXPECT_EQ(env.countMsg(WM_APP_HOOK_TRIGGER), 1);
+        releaseChord(hm, env);
+    }
+
+    // 4) Genuine Ctrl+C and Ctrl+MiddleClick must not misfire while Ctrl stays held
+    {
+        MockEnv env; auto hooks = makeHooks(env); AppConfig cfg; cfg.shortcutVks = { VK_CONTROL }; HotkeyMonitor hm;
+        hm.attachTestHooks(&hooks, cfg);
+        hm.feedKeyForTest(WM_KEYDOWN, VK_LCONTROL); env.physDown[VK_CONTROL] = true; env.nowMs += 40;
+        hm.feedKeyForTest(WM_KEYDOWN, 'C');         env.physDown['C'] = true;        env.nowMs += 40;
+        env.physDown['C'] = false; hm.feedKeyForTest(WM_KEYUP, 'C');
+        EXPECT_TRUE(!env.timerActive);
+        env.nowMs += 300; hm.feedKeyForTest(WM_KEYDOWN, VK_LCONTROL);
+        EXPECT_TRUE(!env.timerActive);
+
+        env.physDown[VK_CONTROL] = false; hm.feedKeyForTest(WM_KEYUP, VK_LCONTROL); env.nowMs += 100;
+        hm.feedKeyForTest(WM_KEYDOWN, VK_LCONTROL); env.physDown[VK_CONTROL] = true;
+        EXPECT_TRUE(env.timerActive);
+        hm.feedMouseForTest(WM_MBUTTONDOWN, env.cursor);
+        EXPECT_TRUE(!env.timerActive);
+        env.physDown[VK_CONTROL] = false; hm.feedKeyForTest(WM_KEYUP, VK_LCONTROL);
+
+        env.nowMs += 50;
+        hm.feedKeyForTest(WM_KEYDOWN, VK_LCONTROL); env.physDown[VK_CONTROL] = true;
+        EXPECT_TRUE(env.timerActive);
+        env.nowMs += 200; hm.fireHoldTimerForTest();
+        EXPECT_EQ(env.countMsg(WM_APP_HOOK_TRIGGER), 1);
+    }
+
+    // 5) Auxiliary/IME/vendor keys must never poison combo state
+    {
+        MockEnv env; auto hooks = makeHooks(env); AppConfig cfg; HotkeyMonitor hm;
+        hm.attachTestHooks(&hooks, cfg);
+        hm.feedKeyForTest(WM_KEYDOWN, 0xFF);
+        hm.feedKeyForTest(WM_KEYDOWN, VK_PACKET);
+        hm.feedKeyForTest(WM_KEYDOWN, VK_PROCESSKEY);
+        env.nowMs += 50;
+        pressChord(hm, env);
+        EXPECT_TRUE(env.timerActive);
+        env.nowMs += 200; hm.fireHoldTimerForTest();
+        EXPECT_EQ(env.countMsg(WM_APP_HOOK_TRIGGER), 1);
+        releaseChord(hm, env);
+    }
+
+    // 6) Cursor glides >64px while starting chord, then settles -> restarts hold & triggers
+    {
+        MockEnv env; auto hooks = makeHooks(env); AppConfig cfg; HotkeyMonitor hm;
+        hm.attachTestHooks(&hooks, cfg);
+        env.cursor = { 400, 400 };
+        pressChord(hm, env);
+        EXPECT_EQ(env.countMsg(WM_APP_HOOK_PREFETCH), 1);
+        int setsBeforeMove = env.timerSetCount;
+
+        env.nowMs += 40; env.cursor = { 500, 400 };
+        hm.feedMouseForTest(WM_MOUSEMOVE, env.cursor);
+        EXPECT_EQ(env.countMsg(WM_APP_HOOK_CANCEL_PREFETCH), 1);
+        EXPECT_TRUE(env.timerActive && env.timerSetCount > setsBeforeMove);
+
+        env.nowMs += 200; hm.fireHoldTimerForTest();
+        EXPECT_EQ(env.countMsg(WM_APP_HOOK_TRIGGER), 1);
+        EXPECT_EQ(env.events.back().x, 500);
+        EXPECT_EQ(env.events.back().y, 400);
+        releaseChord(hm, env);
+    }
+
+    // 7) Paired L/R modifier + replacement popup generation bump
+    {
+        MockEnv env; auto hooks = makeHooks(env); AppConfig cfg; HotkeyMonitor hm;
+        hm.attachTestHooks(&hooks, cfg);
+        hm.feedKeyForTest(WM_KEYDOWN, VK_LCONTROL); env.physDown[VK_CONTROL] = true;
+        hm.feedKeyForTest(WM_KEYDOWN, VK_LSHIFT);   env.physDown[VK_SHIFT] = true;
+        hm.feedKeyForTest(WM_KEYDOWN, VK_RSHIFT);
+        hm.feedKeyForTest(WM_KEYUP, VK_RSHIFT);
+        hm.feedKeyForTest(WM_SYSKEYDOWN, VK_LMENU); env.physDown[VK_MENU] = true;
+        EXPECT_TRUE(env.timerActive);
+        env.nowMs += 200; hm.fireHoldTimerForTest();
+        EXPECT_EQ(env.countMsg(WM_APP_HOOK_TRIGGER), 1);
+        releaseChord(hm, env);
+
+        hm.updatePopupState(true, { 100, 100, 300, 250 }, { 120, 80, 180, 100 }, true);
+        hm.feedMouseForTest(WM_MOUSEMOVE, { 800, 800 });
+        EXPECT_EQ(env.countMsg(WM_APP_HOOK_DISMISS), 1);
+        hm.updatePopupState(true, { 400, 400, 600, 550 }, { 420, 380, 480, 400 }, true);
+        hm.feedMouseForTest(WM_MOUSEMOVE, { 10, 10 });
+        EXPECT_EQ(env.countMsg(WM_APP_HOOK_DISMISS), 2);
+    }
+}
+
+void testSpeakerControllerBehavior() {
+    uint64_t nextGen = 0;
+    std::vector<std::string> spoken;
+    int stopCount = 0;
+    auto mockSpeak = [&](const std::string& text) -> uint64_t { spoken.push_back(text); return ++nextGen; };
+    auto mockStop = [&]() { ++stopCount; };
+    const std::string kWord = "ephemeral", kSentence = "The ephemeral beauty fades within days.";
+
+    // 1) Clicking sentence speaker while speaking stops cleanly
+    {
+        SpeakerController sc;
+        EXPECT_TRUE(sc.clickSentence(kSentence, mockSpeak, mockStop));
+        const uint64_t g1 = sc.activeGen;
+        EXPECT_EQ(g1, static_cast<uint64_t>(1));
+        EXPECT_EQ(spoken.size(), static_cast<size_t>(1));
+        EXPECT_EQ(spoken.back(), kSentence);
+        EXPECT_TRUE(sc.isSentenceActive() && !sc.isSentencePulsing());
+
+        EXPECT_TRUE(sc.onTtsState(g1, true) && sc.isSentencePulsing() && !sc.isWordPulsing());
+        EXPECT_TRUE(!sc.clickSentence(kSentence, mockSpeak, mockStop));
+        EXPECT_EQ(stopCount, 1);
+        EXPECT_EQ(spoken.size(), static_cast<size_t>(1));
+        EXPECT_TRUE(!sc.isSentenceActive() && !sc.isSentencePulsing() && !sc.isWordPulsing());
+        EXPECT_TRUE(!sc.onTtsState(g1, false));
+
+        EXPECT_TRUE(sc.clickSentence(kSentence, mockSpeak, mockStop));
+        const uint64_t g2 = sc.activeGen;
+        EXPECT_TRUE(g2 > g1 && spoken.size() == 2 && spoken.back() == kSentence);
+        EXPECT_TRUE(!sc.onTtsState(g1, false) && sc.onTtsState(g2, true) && sc.isSentencePulsing() && !sc.isWordPulsing());
+        EXPECT_TRUE(sc.onTtsState(g2, false) && !sc.isSentenceActive() && !sc.isSentencePulsing());
+    }
+
+    // 2) Clicking sentence speaker again during synthesis stops cleanly
+    {
+        SpeakerController sc;
+        const size_t prevSpoken = spoken.size();
+        const int prevStops = stopCount;
+        EXPECT_TRUE(sc.clickSentence(kSentence, mockSpeak, mockStop));
+        const uint64_t gSynth = sc.activeGen;
+        EXPECT_TRUE(sc.isSentenceActive() && !sc.isSentencePulsing());
+        EXPECT_TRUE(!sc.clickSentence(kSentence, mockSpeak, mockStop));
+        EXPECT_EQ(stopCount, prevStops + 1);
+        EXPECT_EQ(spoken.size(), prevSpoken + 1);
+        EXPECT_TRUE(!sc.isSentenceActive() && !sc.onTtsState(gSynth, false));
+    }
+
+    // 3) Word speaker re-speaks on second click; switching word <-> sentence ignores stale ends
+    {
+        SpeakerController sc;
+        const int prevStops = stopCount;
+        EXPECT_TRUE(sc.clickWord(kWord, mockSpeak));
+        const uint64_t gw1 = sc.activeGen;
+        EXPECT_TRUE(sc.onTtsState(gw1, true) && sc.isWordPulsing());
+
+        EXPECT_TRUE(sc.clickWord(kWord, mockSpeak));
+        const uint64_t gw2 = sc.activeGen;
+        EXPECT_TRUE(gw2 > gw1 && stopCount == prevStops && spoken.back() == kWord);
+        EXPECT_TRUE(!sc.onTtsState(gw1, false) && sc.onTtsState(gw2, true) && sc.isWordPulsing() && !sc.isSentencePulsing());
+
+        EXPECT_TRUE(sc.clickSentence(kSentence, mockSpeak, mockStop));
+        const uint64_t gs = sc.activeGen;
+        EXPECT_TRUE(!sc.onTtsState(gw2, false) && sc.onTtsState(gs, true) && sc.isSentencePulsing() && !sc.isWordPulsing());
+
+        EXPECT_TRUE(sc.clickWord(kWord, mockSpeak));
+        const uint64_t gw3 = sc.activeGen;
+        EXPECT_TRUE(!sc.onTtsState(gs, false) && sc.onTtsState(gw3, true) && sc.isWordPulsing() && !sc.isSentencePulsing());
+    }
+
+    // 4) Cross-window isolation
+    {
+        SpeakerController popupSc, mainSc;
+        EXPECT_TRUE(popupSc.clickSentence(kSentence, mockSpeak, mockStop));
+        const uint64_t gp = popupSc.activeGen;
+        EXPECT_TRUE(popupSc.onTtsState(gp, true) && !mainSc.onTtsState(gp, true));
+        EXPECT_TRUE(popupSc.isSentencePulsing() && !mainSc.isWordPulsing() && !mainSc.isSentencePulsing());
+
+        EXPECT_TRUE(mainSc.clickWord(kWord, mockSpeak));
+        const uint64_t gm = mainSc.activeGen;
+        EXPECT_TRUE(popupSc.onTtsState(gp, false) && !mainSc.onTtsState(gp, false));
+        EXPECT_TRUE(!popupSc.isSentencePulsing() && !popupSc.isSentenceActive());
+        EXPECT_TRUE(!popupSc.onTtsState(gm, true) && mainSc.onTtsState(gm, true) && mainSc.isWordPulsing() && !popupSc.isWordPulsing());
+    }
+}

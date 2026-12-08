@@ -1,0 +1,65 @@
+#pragma once
+
+#include <windows.h>
+#include <iostream>
+#include <string>
+
+extern int gFailures;
+
+#define EXPECT_TRUE(cond) do { \
+    if (!(cond)) { \
+        std::cerr << "[FAIL] " << __FILE__ << ":" << __LINE__ << " expected true: " << #cond << "\n"; \
+        ++gFailures; \
+    } \
+} while (0)
+
+#define EXPECT_EQ(a, b) do { \
+    auto _va = (a); auto _vb = (b); \
+    if (!(_va == _vb)) { \
+        std::cerr << "[FAIL] " << __FILE__ << ":" << __LINE__ << " expected equal: " << #a << " vs " << #b << "\n"; \
+        ++gFailures; \
+    } \
+} while (0)
+
+inline std::wstring tempTestDirW() {
+    wchar_t buf[MAX_PATH]{};
+    GetTempPathW(MAX_PATH, buf);
+    return std::wstring(buf);
+}
+
+// Common (test_common.cpp)
+void testJson();
+void testI18nAndDefaults();
+void testMultilingualConfigRoundTrip();
+void testStartupConfigAndRegistry();
+
+// Dict (test_dict.cpp)
+void testLemmatizer();
+void testStarDictAndMdxRoundTrip();
+void testRealHdictIfPresent();
+void testDictDownloaderBuilders();
+
+// OCR (test_ocr.cpp, test_ocr_multilingual.cpp)
+void testSentenceExtraction();
+void testMixedCjkOcrAndHoverPrecision();
+void testMultilingualCodeMathAndFallbackOcr();
+void testScientificIdentifiersAndSentencePreservation();
+
+// AI & Runtime (test_ai_highlight.cpp, test_ai_runtime.cpp)
+void testHighlightAndLlmParsing();
+void testMultilingualAiParsingAndHighlighting();
+void testContextualUiAndNonSentenceHandling();
+void testHighlightReconciliationGeneralFix();
+void testAsyncHttpInstantCancel();
+void testModelCatalogAndManager();
+void testExclusiveProvidersAndHardwareAccel();
+void testNonBlockingRuntimeHelpers();
+
+// Input, Audio & UI Core (test_input_audio.cpp, test_ui_core.cpp)
+void testHotkeyMonitorReliability();
+void testSpeakerControllerBehavior();
+void testPopupDynamicExpansionAndPrefetchDefaults();
+void testTypographyInvariants();
+void testLayoutEngineInvariants();
+void testNonBlockingUiSourceInvariants();
+void testWordHighlightCoreAndContentLoss();

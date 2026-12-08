@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common/types.h"
+#include "dict/dict_codec.h"
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -9,17 +10,17 @@
 namespace hoverdict {
 
 // Native StarDict (.ifo + .idx/.idx.gz + .dict/.dict.dz) reader with random-access dictzip support.
-class StarDictReader {
+class StarDictReader : public IDictReader {
 public:
     StarDictReader() = default;
-    ~StarDictReader() = default;
+    ~StarDictReader() override = default;
 
     bool open(const std::wstring& ifoPath);
     bool isOpen() const { return loaded_; }
-    const std::string& name() const { return bookName_; }
-    size_t entryCount() const { return entries_.size(); }
+    const std::string& name() const override { return bookName_; }
+    size_t entryCount() const override { return entries_.size(); }
 
-    bool lookupExact(const std::string& lowerKey, DictEntry& outEntry) const;
+    bool lookupExact(const std::string& lowerKey, DictEntry& outEntry) const override;
 
 private:
     struct EntryRef {

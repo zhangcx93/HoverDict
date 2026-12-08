@@ -18,7 +18,6 @@ public:
                                               ModelRole role,
                                               bool isDedicatedMt,
                                               std::string& outError)>;
-    using ClosedCallback = std::function<void()>;
 
     bool show(HINSTANCE hInst,
               HWND owner,
@@ -36,34 +35,22 @@ private:
     void onClickTarget(const ClickTarget& ct) override;
     bool onClickEditFrame(float x, float y) override;
     void onEditEnter(HWND editHwnd) override;
-    void onDialogClosed() override;
 
     void submit();
 
     SubmitCallback onSubmit_;
-    ClosedCallback onClosed_;
-    UiLang uiLang_ = UiLang::En;
     int roleIdx_ = 0; // 0=VLM, 1=TranslatorOnly
     bool dedicatedMt_ = false;
     std::wstring errorText_;
 
-    HWND edName_ = nullptr;
-    HWND edModelPath_ = nullptr;
-    HWND edMmprojPath_ = nullptr;
-
-    ui::LabeledField fName_{};
-    ui::LabeledField fModelPath_{};
-    ui::LabeledField fMmprojPath_{};
-    RectF rEdName_{};
-    RectF rEdModelPath_{};
-    RectF rEdMmprojPath_{};
+    HWND edName_ = nullptr, edModelPath_ = nullptr, edMmprojPath_ = nullptr;
+    ui::LabeledField fName_{}, fModelPath_{}, fMmprojPath_{};
 };
 
 // Real native Win32 modal popup for Confirming Model Deletion
 class ConfirmDeleteDialog : public NativeModalDialogBase {
 public:
     using ConfirmCallback = std::function<bool(bool deleteFilesOnDisk, std::string& outError)>;
-    using ClosedCallback = std::function<void()>;
 
     bool show(HINSTANCE hInst,
               HWND owner,
@@ -74,18 +61,12 @@ public:
               UiLang uiLang = UiLang::En);
 
 private:
-    void onCreateControls() override;
-    void onDestroyControls() override;
     void onComputeLayout() override;
-    void onPositionEdits() override;
     void onRender(const ui::UiPainter& p) override;
     void onClickTarget(const ClickTarget& ct) override;
-    void onDialogClosed() override;
 
     InstalledModel model_;
     ConfirmCallback onConfirm_;
-    ClosedCallback onClosed_;
-    UiLang uiLang_ = UiLang::En;
     std::wstring errorText_;
 };
 

@@ -1,13 +1,12 @@
 #pragma once
 
+#include "common/async_download.h"
 #include "common/types.h"
 
 #include <atomic>
 #include <cstdint>
 #include <functional>
-#include <mutex>
 #include <string>
-#include <thread>
 #include <vector>
 
 namespace hoverdict {
@@ -126,16 +125,8 @@ public:
     bool isDownloading() const;
 
 private:
-    void notifyObserver(const DictDownloadSnapshot& snap);
-    std::string toStoredPathUtf8(const std::wstring& absPath) const;
-
     std::wstring dictsDirOverride_;
-
-    mutable std::mutex dlMu_;
-    DictDownloadSnapshot dlState_;
-    ProgressObserver observer_;
-    std::atomic<bool> dlCancel_{ false };
-    std::thread dlThread_;
+    AsyncDownloadSlot<DictDownloadSnapshot> slot_;
 };
 
 } // namespace hoverdict

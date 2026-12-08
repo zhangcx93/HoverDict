@@ -1,0 +1,40 @@
+#include "test_harness.h"
+
+int gFailures = 0;
+
+int main() {
+    testJson();
+    testLemmatizer();
+    testSentenceExtraction();
+    testMixedCjkOcrAndHoverPrecision();
+    testHighlightAndLlmParsing();
+    testPopupDynamicExpansionAndPrefetchDefaults();
+    testStarDictAndMdxRoundTrip();
+    testRealHdictIfPresent();
+    testHotkeyMonitorReliability();
+    testSpeakerControllerBehavior();
+    testAsyncHttpInstantCancel();
+    testModelCatalogAndManager();
+    testExclusiveProvidersAndHardwareAccel();
+    testTypographyInvariants();
+    testLayoutEngineInvariants();
+    testNonBlockingUiSourceInvariants();
+    testNonBlockingRuntimeHelpers();
+    testI18nAndDefaults();
+    testMultilingualConfigRoundTrip();
+    testStartupConfigAndRegistry();
+    testDictDownloaderBuilders();
+    testMultilingualCodeMathAndFallbackOcr();
+    testMultilingualAiParsingAndHighlighting();
+    testContextualUiAndNonSentenceHandling();
+    testHighlightReconciliationGeneralFix();
+    testWordHighlightCoreAndContentLoss();
+    testScientificIdentifiersAndSentencePreservation();
+
+    if (gFailures == 0) {
+        std::cout << "ALL HOVERDICT CORE TESTS PASSED!\n";
+        return 0;
+    }
+    std::cerr << gFailures << " test(s) FAILED.\n";
+    return 1;
+}

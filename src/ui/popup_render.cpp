@@ -1,0 +1,393 @@
+#include "ui/popup_window.h"
+#include "common/log.h"
+#include "common/utf8.h"
+
+#include <algorithm>
+#include <cmath>
+
+using Microsoft::WRL::ComPtr;
+
+namespace hoverdict {
+
+namespace {
+
+constexpr float kPadX = 18.0f, kPadTop = 16.0f, kPadBottom = 16.0f;
+constexpr float kFontHeadword = 21.0f, kFontPhonetic = 12.5f, kFontBadge = 10.5f;
+constexpr float kFontMeta = 11.0f, kFontDef = 13.5f, kFontSection = 11.5f;
+constexpr float kFontSentEn = 13.5f, kFontSentZh = 13.5f;
+constexpr float kLineDef = 21.0f, kLineSentEn = 20.5f, kLineSentZh = 21.5f;
+constexpr float kPosPillH = 18.0f, kPosGap = 10.0f, kSenseRowGap = 5.0f;
+
+} // namespace
+
+void PopupWindow::rebuildEmptyHintLayout() {
+    layEmptyHint_.Reset();
+    const float contentW = placement_.cardWidthDip - kPadX * 2.0f;
+    StrId sid = visionFallbackPending_
+        ? (aiPending_ ? StrId::PopupFallbackLoading : StrId::PopupFallbackFailed)
+        : (aiPending_ ? StrId::PopupNotFoundFetching : StrId::PopupNotFound);
+    std::wstring msg = trW(uiLang_, sid);
+    surf_.dwrite()->CreateTextLayout(msg.c_str(), static_cast<UINT32>(msg.size()), dictFmt_.def.Get(),
+                                     std::max(120.0f, contentW - 18.0f), 80.0f, &layEmptyHint_);
+    DWRITE_TEXT_METRICS em{};
+    if (layEmptyHint_) layEmptyHint_->GetMetrics(&em);
+    emptyHintH_ = std::max(kLineDef, em.height);
+}
+
+void PopupWindow::buildOfflineLayouts() {
+    senseBlock_.clear();
+    layHeadword_.Reset(); layLemma_.Reset(); layPhonetic_.Reset(); layTags_.Reset(); layEmptyHint_.Reset();
+    lemmaChipRect_ = wordSpeakerBtn_ = {};
+    hasOfflineContent_ = false;
+
+    IDWriteFactory* dw = surf_.dwrite();
+    const float contentW = placement_.cardWidthDip - kPadX * 2.0f;
+    if (visionFallbackPending_) {
+        std::wstring title = trW(uiLang_, StrId::PopupFallbackTitle);
+        dw->CreateTextLayout(title.c_str(), static_cast<UINT32>(title.size()), dictFmt_.headword.Get(), contentW, 36.0f, &layHeadword_);
+        DWRITE_TEXT_METRICS hwM{};
+        if (layHeadword_) layHeadword_->GetMetrics(&hwM);
+        headwordRect_ = {};
+        headwordMidY_ = kPadTop + ui::getOpticalMidOffset(layHeadword_.Get(), kFontHeadword, 0.34f);
+        phoneticY_ = kPadTop;
+        emptyHintY_ = kPadTop + std::max(25.0f, hwM.height) + 8.0f;
+        rebuildEmptyHintLayout();
+        offlineContentH_ = totalContentH_ = emptyHintY_ + emptyHintH_ + kPadBottom;
+        onlineStartY_ = emptyHintY_ + 2.0f;
+        return;
+    }
+
+    std::wstring hw = utf8ToWide(displayedHeadword());
+    if (hw.empty()) hw = L"...";
+
+    float rightTagsW = 0.0f;
+    std::string metaStr = !dict_.tags.empty() ? dict_.tags : (dict_.found ? dict_.source : "");
+    if (!metaStr.empty()) {
+        std::wstring tw = utf8ToWide(metaStr);
+        dw->CreateTextLayout(tw.c_str(), static_cast<UINT32>(tw.size()), dictFmt_.badge.Get(), 136.0f, 20.0f, &layTags_);
+        if (layTags_) { DWRITE_TEXT_METRICS tm{}; layTags_->GetMetrics(&tm); rightTagsW = tm.width + 18.0f; }
+    }
+
+    float maxHwW = std::max(140.0f, contentW - std::max(36.0f, rightTagsW + 12.0f));
+    dw->CreateTextLayout(hw.c_str(), static_cast<UINT32>(hw.size()), dictFmt_.headword.Get(), maxHwW, 36.0f, &layHeadword_);
+    DWRITE_TEXT_METRICS hwM{};
+    if (layHeadword_) layHeadword_->GetMetrics(&hwM);
+
+    float y = kPadTop;
+    headwordRect_ = { kPadX, y, kPadX + hwM.width, y + hwM.height };
+    headwordMidY_ = y + ui::getOpticalMidOffset(layHeadword_.Get(), kFontHeadword, 0.34f);
+
+    constexpr float kLemmaPillH = ui::kBadgeH;
+    float lemmaPillW = 0.0f;
+    bool lemmaPlacedInline = false;
+    lemmaChipWord_.clear();
+    std::string chipWord = viewingLemma_
+        ? (preLemmaDict_.headword.empty() ? preLemmaDict_.queriedWord : preLemmaDict_.headword)
+        : ((!dict_.lemma.empty() && toLowerUtf8(dict_.lemma) != toLowerUtf8(dict_.headword)) ? dict_.lemma : "");
+    if (!chipWord.empty()) {
+        lemmaChipWord_ = utf8ToWide(chipWord);
+        dw->CreateTextLayout(lemmaChipWord_.c_str(), static_cast<UINT32>(lemmaChipWord_.size()),
+                             dictFmt_.badge.Get(), std::max(120.0f, contentW - 44.0f), 20.0f, &layLemma_);
+        if (layLemma_) lemmaPillW = ui::measureLemmaChipWidth(layLemma_.Get());
+    }
+
+    float afterHwX = headwordRect_.right + 8.0f;
+    if (layLemma_ && afterHwX + lemmaPillW <= placement_.cardWidthDip - kPadX - rightTagsW - 6.0f) {
+        lemmaChipRect_ = { afterHwX, headwordMidY_ - kLemmaPillH * 0.5f, afterHwX + lemmaPillW, headwordMidY_ + kLemmaPillH * 0.5f };
+        lemmaPlacedInline = true;
+        afterHwX = lemmaChipRect_.right + 8.0f;
+    }
+    y += std::max(25.0f, hwM.height);
+
+    auto placeOverflowLemma = [&](float rowRightX, float rowMidY) {
+        if (!layLemma_ || lemmaPlacedInline) return;
+        float lx = rowRightX + 8.0f;
+        if (lx + lemmaPillW <= placement_.cardWidthDip - kPadX) {
+            lemmaChipRect_ = { lx, rowMidY - kLemmaPillH * 0.5f, lx + lemmaPillW, rowMidY + kLemmaPillH * 0.5f };
+        } else {
+            y += 4.0f;
+            lemmaChipRect_ = { kPadX, y, kPadX + lemmaPillW, y + kLemmaPillH };
+            y += kLemmaPillH;
+        }
+    };
+
+    if (!dict_.phonetic.empty()) {
+        y += 3.0f;
+        phoneticY_ = y;
+        std::wstring ph = L"/" + utf8ToWide(dict_.phonetic) + L"/";
+        dw->CreateTextLayout(ph.c_str(), static_cast<UINT32>(ph.size()), dictFmt_.phonetic.Get(), contentW - 34.0f, 22.0f, &layPhonetic_);
+        DWRITE_TEXT_METRICS pm{};
+        if (layPhonetic_) layPhonetic_->GetMetrics(&pm);
+        float phMidY = phoneticY_ + ui::getOpticalMidOffset(layPhonetic_.Get(), kFontPhonetic, 0.34f);
+        wordSpeakerBtn_ = { kPadX + pm.width + 7.0f, phMidY - 11.0f, kPadX + pm.width + 29.0f, phMidY + 11.0f };
+        y += std::max(20.0f, pm.height);
+        placeOverflowLemma(wordSpeakerBtn_.right, phMidY);
+    } else {
+        phoneticY_ = kPadTop;
+        if (afterHwX <= placement_.cardWidthDip - kPadX - rightTagsW - 26.0f) {
+            wordSpeakerBtn_ = { afterHwX, headwordMidY_ - 11.0f, afterHwX + 22.0f, headwordMidY_ + 11.0f };
+            if (layLemma_ && !lemmaPlacedInline) {
+                y += 4.0f;
+                lemmaChipRect_ = { kPadX, y, kPadX + lemmaPillW, y + kLemmaPillH };
+                y += kLemmaPillH;
+            }
+        } else {
+            y += 4.0f;
+            wordSpeakerBtn_ = { kPadX, y, kPadX + 22.0f, y + 22.0f };
+            float rowMidY = y + 11.0f;
+            y += 22.0f;
+            placeOverflowLemma(wordSpeakerBtn_.right, rowMidY);
+        }
+    }
+
+    y += 10.0f;
+    if (senseBlock_.build(dw, dict_, targetLang_, dictFmt_.badge.Get(), dictFmt_.def.Get(),
+                          contentW, kPosGap, kSenseRowGap, kLineDef, 24.0f, 46.0f, 11.0f, 8, true)) {
+        hasOfflineContent_ = true;
+        for (auto& r : senseBlock_.rows) r.relY += y; // Store card-local Y directly
+        float endY = y + senseBlock_.totalH;
+        offlineContentH_ = endY + kPadBottom;
+        onlineStartY_ = endY + 12.0f;
+    } else {
+        hasOfflineContent_ = false;
+        emptyHintY_ = y;
+        rebuildEmptyHintLayout();
+        offlineContentH_ = emptyHintY_ + emptyHintH_ + kPadBottom;
+        onlineStartY_ = emptyHintY_ + 2.0f;
+    }
+    totalContentH_ = offlineContentH_;
+}
+
+void PopupWindow::buildOnlineLayouts() {
+    layAiHeader_.Reset(); layAiProvider_.Reset(); layContextMeaning_.Reset();
+    sentenceBlock_.clear();
+    sentenceSpeakerBtn_ = {};
+    sentenceBoxY_ = 0.0f;
+    if (!hasAi_ || !ai_.ok) { totalContentH_ = offlineContentH_; return; }
+
+    IDWriteFactory* dw = surf_.dwrite();
+    const float contentW = placement_.cardWidthDip - kPadX * 2.0f;
+    float y = onlineStartY_ + 12.0f;
+    const bool hasSentenceBlock = !ai_.sentence.text.empty() || !ai_.translation.text.empty();
+
+    aiHeaderY_ = y;
+    std::wstring hdr = trW(uiLang_, hasSentenceBlock ? StrId::PopupAiHeader : StrId::PopupAiContextHeader);
+    dw->CreateTextLayout(hdr.c_str(), static_cast<UINT32>(hdr.size()), dictFmt_.section.Get(), 210.0f, 20.0f, &layAiHeader_);
+    DWRITE_TEXT_METRICS hdrM{};
+    if (layAiHeader_) layAiHeader_->GetMetrics(&hdrM);
+    aiHeaderMidY_ = aiHeaderY_ + ui::getOpticalMidOffset(layAiHeader_.Get(), kFontSection, 0.35f);
+
+    if (!ai_.providerLabel.empty()) {
+        std::wstring prov = utf8ToWide(ai_.providerLabel);
+        dw->CreateTextLayout(prov.c_str(), static_cast<UINT32>(prov.size()), dictFmt_.meta.Get(), 180.0f, 20.0f, &layAiProvider_);
+    }
+    y += std::max(18.0f, hdrM.height) + 8.0f;
+
+    float ctxBottomY = y;
+    if (!ai_.contextMeaning.empty()) {
+        contextMeaningY_ = y;
+        std::wstring cm = utf8ToWide(ai_.contextMeaning);
+        dw->CreateTextLayout(cm.c_str(), static_cast<UINT32>(cm.size()), dictFmt_.def.Get(), contentW, 240.0f, &layContextMeaning_);
+        DWRITE_TEXT_METRICS m{};
+        if (layContextMeaning_) layContextMeaning_->GetMetrics(&m);
+        ctxBottomY = y + std::max(kLineDef, m.height);
+        y = ctxBottomY + (hasSentenceBlock ? 12.0f : 0.0f);
+    }
+    if (!hasSentenceBlock) { totalContentH_ = ctxBottomY + kPadBottom; return; }
+
+    sentenceBoxY_ = y;
+    sentenceBlock_.build(dw, ai_.sentence, ai_.translation, dictFmt_.sentEn.Get(), dictFmt_.sentZh.Get(),
+                         kFontSentEn, kLineSentEn, kLineSentZh, contentW, 22.0f, 9.0f, 6.0f);
+    if (!sentenceBlock_.speakerRelRect.empty()) {
+        const auto& r = sentenceBlock_.speakerRelRect;
+        sentenceSpeakerBtn_ = { kPadX + r.left, sentenceBoxY_ + r.top, kPadX + r.right, sentenceBoxY_ + r.bottom };
+    }
+    totalContentH_ = sentenceBoxY_ + sentenceBlock_.boxH + kPadBottom;
+}
+
+void PopupWindow::renderFrame(bool isRetry) {
+    if (!hwnd_ || !visible_) return;
+    if (!surf_.beginDraw(placement_.surfaceWidthPx, placement_.surfaceHeightPx,
+                         placement_.dpiScale, true, textRenderParams_.Get())) {
+        return;
+    }
+
+    ID2D1RenderTarget* rt = surf_.rt();
+    IDWriteFactory* dw = surf_.dwrite();
+    const ui::UiPalette pal = ui::getPalette(dark_);
+    const float pad = placement_.shadowPadDip, cardTop = cardTopLocalDip();
+    const float cardW = placement_.cardWidthDip, cardH = currentCardH_;
+
+    rt->Clear(D2D1::ColorF(0, 0, 0, 0));
+
+    // Soft layered ambient drop shadow
+    {
+        ComPtr<ID2D1SolidColorBrush> shBr;
+        static constexpr float kLayers[4][3] = {
+            { 9.0f, 5.0f, 0.15f }, { 5.5f, 3.0f, 0.23f }, { 2.5f, 1.5f, 0.34f }, { 1.0f, 0.5f, 0.44f }
+        };
+        for (const auto& l : kLayers) {
+            rt->CreateSolidColorBrush(ui::withAlpha(pal.shadowColor, l[2]), &shBr);
+            rt->FillRoundedRectangle(D2D1::RoundedRect(
+                D2D1::RectF(pad - l[0], cardTop - l[0] * 0.45f + l[1],
+                            pad + cardW + l[0], cardTop + cardH + l[0] + l[1]),
+                ui::kRadiusCard + l[0] * 0.55f, ui::kRadiusCard + l[0] * 0.55f), shBr.Get());
+        }
+    }
+
+    D2D1_ROUNDED_RECT cardRR = D2D1::RoundedRect(
+        D2D1::RectF(pad, cardTop, pad + cardW, cardTop + cardH), ui::kRadiusCard, ui::kRadiusCard);
+
+    ComPtr<ID2D1SolidColorBrush> bgBr, borderBr, textPrimaryBr, textSecBr, textMutedBr, accentBr, accentTextBr;
+    rt->CreateSolidColorBrush(pal.popupBg, &bgBr);
+    rt->CreateSolidColorBrush(pal.popupBorder, &borderBr);
+    rt->CreateSolidColorBrush(pal.textPrimary, &textPrimaryBr);
+    rt->CreateSolidColorBrush(pal.textSecondary, &textSecBr);
+    rt->CreateSolidColorBrush(pal.textMuted, &textMutedBr);
+    rt->CreateSolidColorBrush(pal.accent, &accentBr);
+    rt->CreateSolidColorBrush(pal.accentText, &accentTextBr);
+    rt->FillRoundedRectangle(cardRR, bgBr.Get());
+
+    ComPtr<ID2D1RoundedRectangleGeometry> clipGeo;
+    surf_.factory()->CreateRoundedRectangleGeometry(cardRR, &clipGeo);
+    if (!clipLayer_) rt->CreateLayer(&clipLayer_);
+    rt->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), clipGeo.Get()), clipLayer_.Get());
+    rt->SetTransform(D2D1::Matrix3x2F::Translation(pad, cardTop - scrollY_));
+
+    // ---- 1) LEXICAL HEADER ----
+    if (layHeadword_) {
+        rt->DrawTextLayout(D2D1::Point2F(kPadX, kPadTop), layHeadword_.Get(),
+                           visionFallbackPending_ ? textSecBr.Get() : (hoverHeadword_ ? accentBr.Get() : textPrimaryBr.Get()));
+    }
+    if (layLemma_ && !lemmaChipRect_.empty()) {
+        ui::drawLemmaChip(surf_.factory(), rt, dw, lemmaChipRect_, layLemma_.Get(),
+                          lemmaChipWord_, viewingLemma_, hoverLemma_, pal, dark_);
+    }
+    if (copiedToastActive_) {
+        std::wstring cp = trW(uiLang_, StrId::Copied);
+        ComPtr<IDWriteTextLayout> cpLay;
+        dw->CreateTextLayout(cp.c_str(), static_cast<UINT32>(cp.size()), dictFmt_.badge.Get(), 80.0f, 20.0f, &cpLay);
+        ui::drawRightAlignedPill(rt, cpLay.Get(), kFontBadge, cardW - kPadX, headwordMidY_, 19.0f, 6.0f,
+                                 pal.accentSoft, pal.accentBorder, accentTextBr.Get());
+    } else if (layTags_) {
+        ui::drawRightAlignedPill(rt, layTags_.Get(), kFontBadge, cardW - kPadX, headwordMidY_, 19.0f, 6.0f,
+                                 pal.tagBg, pal.tagBorder, textMutedBr.Get());
+    }
+    if (layPhonetic_) rt->DrawTextLayout(D2D1::Point2F(kPadX, phoneticY_), layPhonetic_.Get(), textMutedBr.Get());
+    if (!visionFallbackPending_ && !wordSpeakerBtn_.empty()) {
+        ui::drawSpeakerGlyph(surf_.factory(), rt, wordSpeakerBtn_, hoverWordSpeaker_, speaker_.isWordPulsing(), speakPulse_, pal);
+    }
+
+    // ---- 2) OFFLINE DEFINITIONS OR NOT-FOUND STATUS HINT ----
+    if (hasOfflineContent_) {
+        senseBlock_.draw(rt, kPadX, 0.0f, kPosGap, kFontBadge, kFontDef, kPosPillH, 24.0f, 11.0f, dark_, textPrimaryBr.Get());
+    } else if (layEmptyHint_ && (!hasAi_ || !ai_.ok || replacingEmptyHint_)) {
+        float hintAlpha = (hasAi_ && ai_.ok && replacingEmptyHint_) ? std::max(0.0f, 1.0f - aiRevealProgress_ * 2.4f) : 1.0f;
+        float hintSlideY = (hasAi_ && ai_.ok && replacingEmptyHint_) ? (-4.0f * std::min(1.0f, aiRevealProgress_ * 2.0f)) : 0.0f;
+        if (hintAlpha > 0.01f) {
+            float dotPulse = aiPending_ ? (0.45f + 0.55f * (0.5f + 0.5f * std::sin(shimmerPhase_ * 6.28318f))) : 0.7f;
+            ComPtr<ID2D1SolidColorBrush> hintBr;
+            rt->CreateSolidColorBrush(ui::withAlpha(pal.textMuted, hintAlpha), &hintBr);
+            ui::drawStatusDotHint(rt, kPadX, emptyHintY_ + hintSlideY, layEmptyHint_.Get(), kFontDef, 4.0f, 14.0f,
+                                  aiPending_ ? ui::withAlpha(pal.accent, hintAlpha * dotPulse)
+                                             : ui::withAlpha(pal.textMuted, hintAlpha * 0.65f),
+                                  hintBr.Get());
+        }
+    }
+
+    // ---- 3) AI CONTEXTUAL EXPLANATION & HIGHLIGHTED SENTENCE ----
+    if (hasAi_ && ai_.ok) {
+        float eased = easeOutCubic(aiRevealProgress_);
+        float aiAlpha = replacingEmptyHint_
+            ? easeOutCubic(std::max(0.0f, std::min(1.0f, (aiRevealProgress_ - 0.14f) / 0.86f))) : eased;
+        float aiSlideY = (replacingEmptyHint_ ? 6.0f : 3.0f) * (1.0f - eased);
+        if (aiAlpha > 0.01f) {
+            rt->SetTransform(D2D1::Matrix3x2F::Translation(pad, cardTop - scrollY_ + aiSlideY));
+            ComPtr<ID2D1SolidColorBrush> divBr, aiPrimaryBr, aiMutedBr, aiAccentTxtBr;
+            rt->CreateSolidColorBrush(ui::withAlpha(pal.divider, aiAlpha), &divBr);
+            rt->CreateSolidColorBrush(ui::withAlpha(pal.textPrimary, aiAlpha), &aiPrimaryBr);
+            rt->CreateSolidColorBrush(ui::withAlpha(pal.textMuted, aiAlpha), &aiMutedBr);
+            rt->CreateSolidColorBrush(ui::withAlpha(pal.accentText, aiAlpha), &aiAccentTxtBr);
+
+            rt->DrawLine(D2D1::Point2F(kPadX, onlineStartY_), D2D1::Point2F(cardW - kPadX, onlineStartY_), divBr.Get(), 1.0f);
+            if (layAiHeader_) rt->DrawTextLayout(D2D1::Point2F(kPadX, aiHeaderY_), layAiHeader_.Get(), aiAccentTxtBr.Get());
+            if (layAiProvider_) {
+                DWRITE_TEXT_METRICS pm{};
+                layAiProvider_->GetMetrics(&pm);
+                rt->DrawTextLayout(D2D1::Point2F(cardW - kPadX - pm.width,
+                                                 aiHeaderMidY_ - ui::getOpticalMidOffset(layAiProvider_.Get(), kFontMeta, 0.35f)),
+                                   layAiProvider_.Get(), aiMutedBr.Get());
+            }
+            if (layContextMeaning_) rt->DrawTextLayout(D2D1::Point2F(kPadX, contextMeaningY_), layContextMeaning_.Get(), aiPrimaryBr.Get());
+            if (sentenceBlock_.boxH > 4.0f) {
+                sentenceBlock_.draw(surf_.factory(), rt, kPadX, sentenceBoxY_, cardW - kPadX * 2.0f,
+                                    kFontSentEn, kFontSentZh, pal, aiAlpha,
+                                    hoverSentenceSpeaker_, speaker_.isSentencePulsing(), speakPulse_);
+            }
+        }
+    }
+
+    // ---- 4) SCROLL FADE CUES, SCROLLBAR & SHIMMER OVERLAY ----
+    rt->SetTransform(D2D1::Matrix3x2F::Translation(pad, cardTop));
+    if (scrollY_ > 2.0f) {
+        D2D1_GRADIENT_STOP stops[2] = {
+            { 0.0f, D2D1::ColorF(pal.popupBg.r, pal.popupBg.g, pal.popupBg.b, 0.94f * std::min(1.0f, scrollY_ / 18.0f)) },
+            { 1.0f, D2D1::ColorF(pal.popupBg.r, pal.popupBg.g, pal.popupBg.b, 0.0f) }
+        };
+        if (auto grad = ui::makeLinearGradientBrush(rt, D2D1::Point2F(0, 0), D2D1::Point2F(0, 18.0f), stops, 2)) {
+            rt->FillRectangle(D2D1::RectF(0, 0, cardW, 18.0f), grad.Get());
+        }
+    }
+    if (scrollCueAlpha_ > 0.01f && maxScrollY_ > 1.0f) {
+        D2D1_GRADIENT_STOP stops[2] = {
+            { 0.0f, D2D1::ColorF(pal.popupBg.r, pal.popupBg.g, pal.popupBg.b, 0.0f) },
+            { 1.0f, D2D1::ColorF(pal.popupBg.r, pal.popupBg.g, pal.popupBg.b, 0.92f * scrollCueAlpha_) }
+        };
+        if (auto grad = ui::makeLinearGradientBrush(rt, D2D1::Point2F(0, cardH - 26.0f), D2D1::Point2F(0, cardH), stops, 2)) {
+            rt->FillRectangle(D2D1::RectF(0, cardH - 26.0f, cardW, cardH), grad.Get());
+        }
+        ComPtr<ID2D1SolidColorBrush> chevBr;
+        rt->CreateSolidColorBrush(ui::withAlpha(pal.textMuted, 0.7f * scrollCueAlpha_), &chevBr);
+        float cx = cardW * 0.5f, cy = cardH - 7.5f;
+        rt->DrawLine(D2D1::Point2F(cx - 4.5f, cy - 2.0f), D2D1::Point2F(cx, cy + 2.0f), chevBr.Get(), 1.4f);
+        rt->DrawLine(D2D1::Point2F(cx, cy + 2.0f), D2D1::Point2F(cx + 4.5f, cy - 2.0f), chevBr.Get(), 1.4f);
+    }
+    if (maxScrollY_ > 1.0f && totalContentH_ > cardH) {
+        const float trackH = std::max(24.0f, cardH - 20.0f);
+        float thumbH = std::max(24.0f, trackH * (cardH / totalContentH_));
+        float thumbY = 10.0f + (scrollY_ / maxScrollY_) * (trackH - thumbH);
+        ComPtr<ID2D1SolidColorBrush> sbBr;
+        rt->CreateSolidColorBrush(pal.scrollThumb, &sbBr);
+        rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cardW - 6.5f, thumbY, cardW - 3.0f, thumbY + thumbH), 1.8f, 1.8f), sbBr.Get());
+    }
+    if (aiPending_) {
+        float barW = cardW * 0.36f, x0 = -barW + shimmerPhase_ * (cardW + barW);
+        D2D1_GRADIENT_STOP stops[3] = {
+            { 0.0f, D2D1::ColorF(pal.accent.r, pal.accent.g, pal.accent.b, 0.0f) },
+            { 0.5f, D2D1::ColorF(pal.accentGlow.r, pal.accentGlow.g, pal.accentGlow.b, 0.90f) },
+            { 1.0f, D2D1::ColorF(pal.accent.r, pal.accent.g, pal.accent.b, 0.0f) }
+        };
+        if (auto grad = ui::makeLinearGradientBrush(rt, D2D1::Point2F(x0, 0), D2D1::Point2F(x0 + barW, 0), stops, 3)) {
+            rt->FillRectangle(D2D1::RectF(x0, cardH - 2.2f, x0 + barW, cardH), grad.Get());
+        }
+    }
+
+    rt->PopLayer();
+    rt->SetTransform(D2D1::Matrix3x2F::Identity());
+    rt->DrawRoundedRectangle(cardRR, borderBr.Get(), 1.0f);
+    ComPtr<ID2D1SolidColorBrush> topBr;
+    rt->CreateSolidColorBrush(pal.topSpecular, &topBr);
+    rt->DrawLine(D2D1::Point2F(pad + ui::kRadiusCard, cardTop + 0.5f),
+                 D2D1::Point2F(pad + cardW - ui::kRadiusCard, cardTop + 0.5f), topBr.Get(), 0.8f);
+
+    BYTE alphaByte = static_cast<BYTE>(std::round(255.0f * std::max(0.05f, fadeAlpha_)));
+    if (!surf_.endDrawToLayeredWindow(hwnd_, { placement_.surfaceLeftPx, placement_.surfaceTopPx }, alphaByte)) {
+        clipLayer_.Reset();
+        if (!isRetry) {
+            logWarn("PopupWindow: D2DERR_RECREATE_TARGET — recreating surface");
+            renderFrame(true);
+        }
+    }
+}
+
+} // namespace hoverdict
