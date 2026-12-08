@@ -99,14 +99,17 @@ void HotkeyMonitor::resetAndReinstall() {
     if (HWND hw = hookHwnd_.load(std::memory_order_acquire)) PostMessageW(hw, WM_HOOK_RESET_AND_REINSTALL, 0, 0);
 }
 
-void HotkeyMonitor::updatePopupState(bool visible, const RectI& cardRect, const RectI& anchorWordRect, bool isNewShow) {
+void HotkeyMonitor::updatePopupState(bool visible, const RectI& cardRect, const RectI& anchorWordRect,
+                                     bool isNewShow, bool pinned, bool requireEnterBeforeAutoLeave) {
     uint64_t nextGen = popupGenCounter_;
     if (visible && (!popupSnap_.visible || isNewShow)) nextGen = ++popupGenCounter_;
 
     uint32_t seq = popupSeq_.load(std::memory_order_relaxed);
     popupSeq_.store(seq + 1, std::memory_order_release);
     std::atomic_thread_fence(std::memory_order_release);
-    popupSnap_ = { visible, nextGen, cardRect, anchorWordRect };
+    popupSnap_ = { visible, nextGen, cardRect, anchorWordRect,
+                   visible && pinned,
+                   visible && requireEnterBeforeAutoLeave };
     std::atomic_thread_fence(std::memory_order_release);
     popupSeq_.store(seq + 2, std::memory_order_release);
 }

@@ -370,6 +370,108 @@ void testParagraphDragAndSnipHotkeys() {
         env.physDown['Q'] = false;
         EXPECT_EQ(hm.feedKeyForTest(WM_KEYUP, 'Q'), static_cast<LRESULT>(1));
     }
+
+    // 8) Box-drag popup must NOT auto-hide on mouse move until cursor enters popup first
+    {
+        MockEnv env; auto hooks = makeHooks(env); AppConfig cfg; HotkeyMonitor hm;
+        hm.attachTestHooks(&hooks, cfg);
+
+        const RectI draggedBox{ 200, 200, 700, 440 };
+        RectI cardRect{ 712, 200, 1108, 320 };
+        hm.updatePopupState(true, cardRect, draggedBox, /*isNewShow=*/true,
+                            /*pinned=*/false, /*requireEnterBeforeAutoLeave=*/true);
+
+        // Cursor starts at bottom-right of dragged box and moves far away -> MUST NOT dismiss!
+        hm.feedMouseForTest(WM_MOUSEMOVE, { 700, 440 });
+        hm.feedMouseForTest(WM_MOUSEMOVE, { 400, 600 });
+        hm.feedMouseForTest(WM_MOUSEMOVE, { 50, 900 });
+        hm.feedMouseForTest(WM_MOUSEMOVE, { 1600, 50 });
+        EXPECT_EQ(env.countMsg(WM_APP_HOOK_DISMISS), 0);
+
+        // Popup grows smoothly while streaming (same generation) -> still must NOT dismiss outside!
+        cardRect.bottom = 460;
+        hm.updatePopupState(true, cardRect, draggedBox, /*isNewShow=*/false,
+                            /*pinned=*/false, /*requireEnterBeforeAutoLeave=*/true);
+        hm.feedMouseForTest(WM_MOUSEMOVE, { 100, 100 });
+        EXPECT_EQ(env.countMsg(WM_APP_HOOK_DISMISS), 0);
+
+        // Cursor enters popup card -> arms auto-leave, stays open inside card and within 44px grace
+        hm.feedMouseForTest(WM_MOUSEMOVE, { 850, 280 });
+        hm.feedMouseForTest(WM_MOUSEMOVE, { 1140, 280 }); // 32px past right edge (< 44px grace)
+        EXPECT_EQ(env.countMsg(WM_APP_HOOK_DISMISS), 0);
+
+        // Cursor leaves popup card beyond 44px grace -> now auto-hides cleanly
+        hm.feedMouseForTest(WM_MOUSEMOVE, { 500, 280 });
+        EXPECT_EQ(env.countMsg(WM_APP_HOOK_DISMISS), 1);
+        EXPECT_EQ(env.events.back().wp, static_cast<WPARAM>(DismissReason::AutoLeave));
+
+        // Second box-drag popup (new generation) resets entry requirement; clicking outside or Escape still dismisses unpinned
+        hm.updatePopupState(true, cardRect, draggedBox, /*isNewShow=*/true,
+                            /*pinned=*/false, /*requireEnterBeforeAutoLeave=*/true);
+        hm.feedMouseForTest(WM_MOUSEMOVE, { 50, 50 });
+        EXPECT_EQ(env.countMsg(WM_APP_HOOK_DISMISS), 1);
+        hm.feedMouseForTest(WM_LBUTTONDOWN, { 50, 50 });
+        EXPECT_EQ(env.countMsg(WM_APP_HOOK_DISMISS), 2);
+        EXPECT_EQ(env.events.back().wp, static_cast<WPARAM>(DismissReason::ClickOutside));
+
+        hm.updatePopupState(true, cardRect, draggedBox, /*isNewShow=*/true,
+                            /*pinned=*/false, /*requireEnterBeforeAutoLeave=*/true);
+        hm.feedKeyForTest(WM_KEYDOWN, VK_ESCAPE);
+        EXPECT_EQ(env.countMsg(WM_APP_HOOK_DISMISS), 3);
+        EXPECT_EQ(env.events.back().wp, static_cast<WPARAM>(DismissReason::Escape));
+    }
+
+    // 9) Pinned popup never dismisses on mouse leave, click outside, or Escape until unpinned
+    {
+        MockEnv env; auto hooks = makeHooks(env); AppConfig cfg; HotkeyMonitor hm;
+        hm.attachTestHooks(&hooks, cfg);
+
+        const RectI cardRect{ 400, 200, 796, 460 };
+        const RectI wordRect{ 420, 170, 500, 192 };
+        hm.updatePopupState(true, cardRect, wordRect, /*isNewShow=*/true,
+                            /*pinned=*/false, /*requireEnterBeforeAutoLeave=*/false);
+
+        // Pin the popup (same generation)
+        hm.updatePopupState(true, cardRect, wordRect, /*isNewShow=*/false,
+                            /*pinned=*/true, /*requireEnterBeforeAutoLeave=*/false);
+
+        hm.feedMouseForTest(WM_MOUSEMOVE, { 50, 50 });
+        hm.feedMouseForTest(WM_LBUTTONDOWN, { 50, 50 });
+        hm.feedMouseForTest(WM_RBUTTONDOWN, { 50, 50 });
+        hm.feedKeyForTest(WM_KEYDOWN, VK_ESCAPE);
+        EXPECT_EQ(env.countMsg(WM_APP_HOOK_DISMISS), 0);
+
+        // Wheel inside pinned popup still scrolls popup; wheel outside passes through
+        EXPECT_EQ(hm.feedMouseForTest(WM_MOUSEWHEEL, { 500, 300 }, MAKEWPARAM(0, -120)), static_cast<LRESULT>(1));
+        EXPECT_EQ(env.countMsg(WM_APP_HOOK_WHEEL), 1);
+        EXPECT_EQ(hm.feedMouseForTest(WM_MOUSEWHEEL, { 50, 50 }, MAKEWPARAM(0, -120)), static_cast<LRESULT>(0));
+        EXPECT_EQ(env.countMsg(WM_APP_HOOK_DISMISS), 0);
+
+        // Unpin -> moving away now dismisses cleanly
+        hm.updatePopupState(true, cardRect, wordRect, /*isNewShow=*/false,
+                            /*pinned=*/false, /*requireEnterBeforeAutoLeave=*/false);
+        hm.feedMouseForTest(WM_MOUSEMOVE, { 50, 50 });
+        EXPECT_EQ(env.countMsg(WM_APP_HOOK_DISMISS), 1);
+
+        // Box-drag popup pinned after entering -> stays open until unpinned, then auto-hides on leave
+        const RectI draggedBox{ 100, 200, 380, 420 };
+        hm.updatePopupState(true, cardRect, draggedBox, /*isNewShow=*/true,
+                            /*pinned=*/false, /*requireEnterBeforeAutoLeave=*/true);
+        hm.feedMouseForTest(WM_MOUSEMOVE, { 770, 220 }); // Enter popup to click Pin
+        hm.feedMouseForTest(WM_LBUTTONDOWN, { 770, 220 });
+        hm.updatePopupState(true, cardRect, draggedBox, /*isNewShow=*/false,
+                            /*pinned=*/true, /*requireEnterBeforeAutoLeave=*/true);
+        hm.feedMouseForTest(WM_MOUSEMOVE, { 20, 20 });
+        hm.feedMouseForTest(WM_LBUTTONDOWN, { 20, 20 });
+        hm.feedKeyForTest(WM_KEYDOWN, VK_ESCAPE);
+        EXPECT_EQ(env.countMsg(WM_APP_HOOK_DISMISS), 1);
+
+        // Unpin -> moving outside now dismisses cleanly
+        hm.updatePopupState(true, cardRect, draggedBox, /*isNewShow=*/false,
+                            /*pinned=*/false, /*requireEnterBeforeAutoLeave=*/true);
+        hm.feedMouseForTest(WM_MOUSEMOVE, { 20, 20 });
+        EXPECT_EQ(env.countMsg(WM_APP_HOOK_DISMISS), 2);
+    }
 }
 
 void testSpeakerControllerBehavior() {

@@ -65,6 +65,13 @@ void drawSpeakerGlyph(ID2D1Factory* factory,
                       float pulsePhase,
                       const UiPalette& pal);
 
+void drawPinGlyph(ID2D1Factory* factory,
+                  ID2D1RenderTarget* rt,
+                  const RectF& btnRect,
+                  bool pinned,
+                  bool hovered,
+                  const UiPalette& pal);
+
 float measureLemmaChipWidth(IDWriteTextLayout* wordLayout);
 
 void drawLemmaChip(ID2D1Factory* factory,

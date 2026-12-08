@@ -98,8 +98,9 @@ public:
         popup_.setSpeakCallback([this](const std::string& t) { return tts_.speakAsync(t); });
         popup_.setStopSpeakCallback([this]() { tts_.cancelPlayback(); });
         popup_.setLookupCallback([this](const std::string& w) { return dictMgr_.lookup(w); });
-        popup_.setStateCallback([this](bool vis, const RectI& card, const RectI& word, bool isNewShow) {
-            hotkeys_.updatePopupState(vis, card, word, isNewShow);
+        popup_.setStateCallback([this](bool vis, const RectI& card, const RectI& word,
+                                       bool isNewShow, bool pinned, bool requireEnterBeforeAutoLeave) {
+            hotkeys_.updatePopupState(vis, card, word, isNewShow, pinned, requireEnterBeforeAutoLeave);
         });
 
         MainWindow::Callbacks mcbs;

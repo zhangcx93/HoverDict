@@ -18,6 +18,7 @@ constexpr float kFontMeta = 11.0f, kFontDef = 13.5f, kFontSection = 11.5f;
 constexpr float kFontSentEn = 13.5f, kFontSentZh = 13.5f;
 constexpr float kLineDef = 21.0f, kLineSentEn = 20.5f, kLineSentZh = 21.5f;
 constexpr float kPosPillH = 18.0f, kPosGap = 10.0f, kSenseRowGap = 5.0f;
+constexpr float kPinBtnSize = 22.0f, kPinGap = 6.0f;
 
 } // namespace
 
@@ -46,18 +47,23 @@ void PopupWindow::rebuildEmptyHintLayout() {
 void PopupWindow::buildOfflineLayouts() {
     senseBlock_.clear();
     layHeadword_.Reset(); layLemma_.Reset(); layPhonetic_.Reset(); layTags_.Reset(); layEmptyHint_.Reset();
-    lemmaChipRect_ = wordSpeakerBtn_ = {};
+    lemmaChipRect_ = wordSpeakerBtn_ = pinBtn_ = {};
     hasOfflineContent_ = false;
 
     IDWriteFactory* dw = surf_.dwrite();
     const float contentW = placement_.cardWidthDip - kPadX * 2.0f;
+    const float pinRight = placement_.cardWidthDip - kPadX;
+    const float rightPinW = kPinBtnSize + kPinGap;
     if (visionFallbackPending_) {
         std::wstring title = trW(uiLang_, StrId::PopupFallbackTitle);
-        dw->CreateTextLayout(title.c_str(), static_cast<UINT32>(title.size()), dictFmt_.headword.Get(), contentW, 36.0f, &layHeadword_);
+        dw->CreateTextLayout(title.c_str(), static_cast<UINT32>(title.size()), dictFmt_.headword.Get(),
+                             std::max(120.0f, contentW - rightPinW), 36.0f, &layHeadword_);
         DWRITE_TEXT_METRICS hwM{};
         if (layHeadword_) layHeadword_->GetMetrics(&hwM);
         headwordRect_ = {};
         headwordMidY_ = kPadTop + ui::getOpticalMidOffset(layHeadword_.Get(), kFontHeadword, 0.34f);
+        pinBtn_ = { pinRight - kPinBtnSize, headwordMidY_ - kPinBtnSize * 0.5f,
+                    pinRight, headwordMidY_ + kPinBtnSize * 0.5f };
         phoneticY_ = kPadTop;
         emptyHintY_ = kPadTop + std::max(25.0f, hwM.height) + 8.0f;
         rebuildEmptyHintLayout();
@@ -77,7 +83,8 @@ void PopupWindow::buildOfflineLayouts() {
         if (layTags_) { DWRITE_TEXT_METRICS tm{}; layTags_->GetMetrics(&tm); rightTagsW = tm.width + 18.0f; }
     }
 
-    float maxHwW = std::max(140.0f, contentW - std::max(36.0f, rightTagsW + 12.0f));
+    const float rightReserveW = rightPinW + rightTagsW;
+    float maxHwW = std::max(120.0f, contentW - std::max(36.0f, rightReserveW + 10.0f));
     dw->CreateTextLayout(hw.c_str(), static_cast<UINT32>(hw.size()), dictFmt_.headword.Get(), maxHwW, 36.0f, &layHeadword_);
     DWRITE_TEXT_METRICS hwM{};
     if (layHeadword_) layHeadword_->GetMetrics(&hwM);
@@ -85,6 +92,8 @@ void PopupWindow::buildOfflineLayouts() {
     float y = kPadTop;
     headwordRect_ = { kPadX, y, kPadX + hwM.width, y + hwM.height };
     headwordMidY_ = y + ui::getOpticalMidOffset(layHeadword_.Get(), kFontHeadword, 0.34f);
+    pinBtn_ = { pinRight - kPinBtnSize, headwordMidY_ - kPinBtnSize * 0.5f,
+                pinRight, headwordMidY_ + kPinBtnSize * 0.5f };
 
     constexpr float kLemmaPillH = ui::kBadgeH;
     float lemmaPillW = 0.0f;
@@ -103,7 +112,7 @@ void PopupWindow::buildOfflineLayouts() {
     }
 
     float afterHwX = headwordRect_.right + 8.0f;
-    if (layLemma_ && afterHwX + lemmaPillW <= placement_.cardWidthDip - kPadX - rightTagsW - 6.0f) {
+    if (layLemma_ && afterHwX + lemmaPillW <= placement_.cardWidthDip - kPadX - rightReserveW - 6.0f) {
         lemmaChipRect_ = { afterHwX, headwordMidY_ - kLemmaPillH * 0.5f, afterHwX + lemmaPillW, headwordMidY_ + kLemmaPillH * 0.5f };
         lemmaPlacedInline = true;
         afterHwX = lemmaChipRect_.right + 8.0f;
@@ -145,7 +154,7 @@ void PopupWindow::buildOfflineLayouts() {
         placeOverflowLemma(wordSpeakerBtn_.right, phMidY);
     } else {
         phoneticY_ = kPadTop;
-        if (afterHwX <= placement_.cardWidthDip - kPadX - rightTagsW - 26.0f) {
+        if (afterHwX <= placement_.cardWidthDip - kPadX - rightReserveW - 26.0f) {
             wordSpeakerBtn_ = { afterHwX, headwordMidY_ - 11.0f, afterHwX + 22.0f, headwordMidY_ + 11.0f };
             if (layLemma_ && !lemmaPlacedInline) {
                 y += 4.0f;
@@ -251,6 +260,7 @@ void PopupWindow::buildParagraphLayouts() {
     layParaBody_.Reset();
     layParaStatus_.Reset();
     paraCopyBtn_ = {};
+    pinBtn_ = {};
 
     IDWriteFactory* dw = surf_.dwrite();
     if (!dw) return;
@@ -258,7 +268,7 @@ void PopupWindow::buildParagraphLayouts() {
     const float contentW = std::max(160.0f, cardW - kPadX * 2.0f);
     float y = kPadTop - 2.0f;
 
-    // Header: Title on left, optional Copy pill + Provider label on right
+    // Header: Title on left, optional Provider label + optional Copy pill + Pin button on right
     std::wstring title = trW(uiLang_, StrId::PopupParagraphTitle);
     dw->CreateTextLayout(title.c_str(), static_cast<UINT32>(title.size()), dictFmt_.section.Get(), 170.0f, 20.0f, &layParaTitle_);
     DWRITE_TEXT_METRICS tm{};
@@ -266,6 +276,10 @@ void PopupWindow::buildParagraphLayouts() {
     paraHeaderMidY_ = y + ui::getOpticalMidOffset(layParaTitle_.Get(), kFontSection, 0.35f);
 
     float rightEdge = cardW - kPadX;
+    pinBtn_ = { rightEdge - kPinBtnSize, paraHeaderMidY_ - kPinBtnSize * 0.5f,
+                rightEdge, paraHeaderMidY_ + kPinBtnSize * 0.5f };
+    rightEdge = pinBtn_.left - kPinGap;
+
     if (!paraReceivedUtf8_.empty()) {
         std::wstring cpLbl = trW(uiLang_, copiedToastActive_ ? StrId::Copied : StrId::Copy);
         dw->CreateTextLayout(cpLbl.c_str(), static_cast<UINT32>(cpLbl.size()), dictFmt_.badge.Get(), 80.0f, 18.0f, &layParaCopy_);
@@ -280,10 +294,17 @@ void PopupWindow::buildParagraphLayouts() {
     }
 
     if (!paraProviderLabel_.empty()) {
-        float availProvW = std::max(40.0f, rightEdge - (kPadX + tm.width + 10.0f));
+        float availProvW = rightEdge - (kPadX + tm.width + 10.0f);
         if (availProvW >= 54.0f) {
             std::wstring prov = utf8ToWide(paraProviderLabel_);
             dw->CreateTextLayout(prov.c_str(), static_cast<UINT32>(prov.size()), dictFmt_.meta.Get(), availProvW, 18.0f, &layParaProvider_);
+            if (layParaProvider_) {
+                ComPtr<IDWriteInlineObject> ellipsis;
+                if (SUCCEEDED(dw->CreateEllipsisTrimmingSign(dictFmt_.meta.Get(), &ellipsis)) && ellipsis) {
+                    DWRITE_TRIMMING trim{ DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 };
+                    layParaProvider_->SetTrimming(&trim, ellipsis.Get());
+                }
+            }
         }
     }
 
@@ -338,15 +359,19 @@ void PopupWindow::renderParagraphContent(ID2D1RenderTarget* rt, IDWriteFactory* 
     if (layParaTitle_) {
         rt->DrawTextLayout(D2D1::Point2F(kPadX, kPadTop - 2.0f), layParaTitle_.Get(), accentTextBr);
     }
+    if (!pinBtn_.empty()) {
+        ui::drawPinGlyph(surf_.factory(), rt, pinBtn_, pinned_, hoverPin_, pal);
+    }
+    const float copyRightEdge = !pinBtn_.empty() ? (pinBtn_.left - kPinGap) : (cardW - kPadX);
     if (!paraCopyBtn_.empty()) {
         if (copiedToastActive_) {
             std::wstring cp = trW(uiLang_, StrId::Copied);
             ComPtr<IDWriteTextLayout> cpLay;
             dw->CreateTextLayout(cp.c_str(), static_cast<UINT32>(cp.size()), dictFmt_.badge.Get(), 80.0f, 18.0f, &cpLay);
-            ui::drawRightAlignedPill(rt, cpLay.Get(), kFontBadge, cardW - kPadX, paraHeaderMidY_, 19.0f, 6.0f,
+            ui::drawRightAlignedPill(rt, cpLay.Get(), kFontBadge, copyRightEdge, paraHeaderMidY_, 19.0f, 6.0f,
                                      pal.accentSoft, pal.accentBorder, accentTextBr);
         } else if (layParaCopy_) {
-            ui::drawRightAlignedPill(rt, layParaCopy_.Get(), kFontBadge, cardW - kPadX, paraHeaderMidY_, 19.0f, 6.0f,
+            ui::drawRightAlignedPill(rt, layParaCopy_.Get(), kFontBadge, copyRightEdge, paraHeaderMidY_, 19.0f, 6.0f,
                                      hoverParaCopy_ ? pal.accentSoft : pal.tagBg,
                                      hoverParaCopy_ ? pal.accentBorder : pal.tagBorder,
                                      hoverParaCopy_ ? accentTextBr : textMutedBr);
@@ -355,7 +380,7 @@ void PopupWindow::renderParagraphContent(ID2D1RenderTarget* rt, IDWriteFactory* 
     if (layParaProvider_) {
         DWRITE_TEXT_METRICS pm{};
         layParaProvider_->GetMetrics(&pm);
-        float provRight = !paraCopyBtn_.empty() ? (paraCopyBtn_.left - 8.0f) : (cardW - kPadX);
+        float provRight = !paraCopyBtn_.empty() ? (paraCopyBtn_.left - 8.0f) : copyRightEdge;
         rt->DrawTextLayout(D2D1::Point2F(provRight - pm.width,
                                          paraHeaderMidY_ - ui::getOpticalMidOffset(layParaProvider_.Get(), kFontMeta, 0.35f)),
                            layParaProvider_.Get(), textMutedBr);
@@ -468,15 +493,19 @@ void PopupWindow::renderFrame(bool isRetry) {
         ui::drawLemmaChip(surf_.factory(), rt, dw, lemmaChipRect_, layLemma_.Get(),
                           lemmaChipWord_, viewingLemma_, hoverLemma_, pal, dark_);
     }
+    const float tagRightX = !pinBtn_.empty() ? (pinBtn_.left - kPinGap) : (cardW - kPadX);
     if (copiedToastActive_) {
         std::wstring cp = trW(uiLang_, StrId::Copied);
         ComPtr<IDWriteTextLayout> cpLay;
         dw->CreateTextLayout(cp.c_str(), static_cast<UINT32>(cp.size()), dictFmt_.badge.Get(), 80.0f, 20.0f, &cpLay);
-        ui::drawRightAlignedPill(rt, cpLay.Get(), kFontBadge, cardW - kPadX, headwordMidY_, 19.0f, 6.0f,
+        ui::drawRightAlignedPill(rt, cpLay.Get(), kFontBadge, tagRightX, headwordMidY_, 19.0f, 6.0f,
                                  pal.accentSoft, pal.accentBorder, accentTextBr.Get());
     } else if (layTags_) {
-        ui::drawRightAlignedPill(rt, layTags_.Get(), kFontBadge, cardW - kPadX, headwordMidY_, 19.0f, 6.0f,
+        ui::drawRightAlignedPill(rt, layTags_.Get(), kFontBadge, tagRightX, headwordMidY_, 19.0f, 6.0f,
                                  pal.tagBg, pal.tagBorder, textMutedBr.Get());
+    }
+    if (!pinBtn_.empty()) {
+        ui::drawPinGlyph(surf_.factory(), rt, pinBtn_, pinned_, hoverPin_, pal);
     }
     if (layPhonetic_) rt->DrawTextLayout(D2D1::Point2F(kPadX, phoneticY_), layPhonetic_.Get(), textMutedBr.Get());
     if (!visionFallbackPending_ && !wordSpeakerBtn_.empty()) {
@@ -589,10 +618,15 @@ void PopupWindow::renderFrame(bool isRetry) {
     rt->PopLayer();
     rt->SetTransform(D2D1::Matrix3x2F::Identity());
     rt->DrawRoundedRectangle(cardRR, borderBr.Get(), 1.0f);
+    if (pinned_) {
+        ComPtr<ID2D1SolidColorBrush> pinBdBr;
+        rt->CreateSolidColorBrush(pal.accentBorder, &pinBdBr);
+        rt->DrawRoundedRectangle(cardRR, pinBdBr.Get(), 1.0f);
+    }
     ComPtr<ID2D1SolidColorBrush> topBr;
-    rt->CreateSolidColorBrush(pal.topSpecular, &topBr);
+    rt->CreateSolidColorBrush(pinned_ ? ui::withAlpha(pal.accent, dark_ ? 0.55f : 0.42f) : pal.topSpecular, &topBr);
     rt->DrawLine(D2D1::Point2F(pad + ui::kRadiusCard, cardTop + 0.5f),
-                 D2D1::Point2F(pad + cardW - ui::kRadiusCard, cardTop + 0.5f), topBr.Get(), 0.8f);
+                 D2D1::Point2F(pad + cardW - ui::kRadiusCard, cardTop + 0.5f), topBr.Get(), pinned_ ? 1.1f : 0.8f);
 
     BYTE alphaByte = static_cast<BYTE>(std::round(255.0f * std::max(0.05f, fadeAlpha_)));
     if (!surf_.endDrawToLayeredWindow(hwnd_, { placement_.surfaceLeftPx, placement_.surfaceTopPx }, alphaByte)) {

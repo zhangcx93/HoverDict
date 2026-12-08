@@ -79,7 +79,12 @@ void PopupWindow::destroy() {
 
 void PopupWindow::notifyStateChanged(bool isNewShow) {
     if (onStateChanged_) {
-        onStateChanged_(visible_, visible_ ? visibleCardScreenRect() : RectI{}, wordRect_, isNewShow);
+        onStateChanged_(visible_,
+                        visible_ ? visibleCardScreenRect() : RectI{},
+                        wordRect_,
+                        isNewShow,
+                        visible_ && pinned_,
+                        visible_ && paragraphMode_);
     }
 }
 
@@ -104,6 +109,9 @@ void PopupWindow::presentPopup(uint64_t requestId, const DictEntry& entry, const
     if (!hwnd_) return;
 
     activeRequestId_ = requestId;
+    pinned_ = false;
+    hoverPin_ = false;
+    pinBtn_ = {};
     paragraphMode_ = false;
     paraStreamDone_ = false;
     paraError_ = false;
@@ -192,6 +200,9 @@ void PopupWindow::showParagraphPending(uint64_t requestId, const RectI& regionRe
     if (!hwnd_) return;
 
     activeRequestId_ = requestId;
+    pinned_ = false;
+    hoverPin_ = false;
+    pinBtn_ = {};
     paragraphMode_ = true;
     paraStreamDone_ = false;
     paraError_ = false;
@@ -477,7 +488,7 @@ void PopupWindow::toggleLemmaView() {
 
 void PopupWindow::finishAiPending(uint64_t requestId, bool hideIfBlank, const std::string& errorMessage) {
     if (!visible_ || requestId != activeRequestId_) return;
-    if (visionFallbackPending_ && hideIfBlank && !hasAi_) { hide(); return; }
+    if (visionFallbackPending_ && hideIfBlank && !hasAi_ && !pinned_) { hide(); return; }
     aiPending_ = false;
     aiErrorText_ = (!hasAi_ && !errorMessage.empty() && errorMessage != "Cancelled") ? errorMessage : "";
     layAiError_.Reset();
@@ -529,6 +540,8 @@ void PopupWindow::toggleSentenceSpeak() {
 void PopupWindow::hide() {
     if (!visible_) return;
     visible_ = false;
+    pinned_ = false;
+    hoverPin_ = false;
     aiPending_ = false;
     visionFallbackPending_ = false;
     paragraphMode_ = false;
@@ -539,6 +552,17 @@ void PopupWindow::hide() {
     stopAnimTimer();
     if (hwnd_) ShowWindow(hwnd_, SW_HIDE);
     notifyStateChanged();
+}
+
+void PopupWindow::setPinned(bool pinned) {
+    if (!visible_ || pinned_ == pinned) return;
+    pinned_ = pinned;
+    notifyStateChanged(false);
+    renderFrame();
+}
+
+void PopupWindow::togglePin() {
+    setPinned(!pinned_);
 }
 
 void PopupWindow::handleDisplayOrDpiChange() {
@@ -722,7 +746,7 @@ LRESULT PopupWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             if (LOWORD(lParam) == HTCLIENT) {
                 SetCursor(LoadCursorW(nullptr,
                     (hoverHeadword_ || hoverLemma_ || hoverWordSpeaker_ || hoverSentenceSpeaker_ ||
-                     hoverParaCopy_ || sentenceHover_.active()) ? IDC_HAND : IDC_ARROW));
+                     hoverParaCopy_ || hoverPin_ || sentenceHover_.active()) ? IDC_HAND : IDC_ARROW));
                 return TRUE;
             }
             break;
@@ -735,28 +759,30 @@ LRESULT PopupWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             float vy = static_cast<float>(GET_Y_LPARAM(lParam)) / placement_.dpiScale - cardTopLocalDip();
             bool inCard = (lx >= 0.0f && lx <= placement_.cardWidthDip && vy >= 0.0f && vy <= currentCardH_);
             float ly = vy + scrollY_;
+            bool pn = inCard && !pinBtn_.empty() && pinBtn_.contains(lx, ly);
             if (paragraphMode_) {
-                bool pc = inCard && !paraCopyBtn_.empty() && paraCopyBtn_.contains(lx, ly);
-                if (pc != hoverParaCopy_) {
+                bool pc = inCard && !pn && !paraCopyBtn_.empty() && paraCopyBtn_.contains(lx, ly);
+                if (pc != hoverParaCopy_ || pn != hoverPin_) {
                     hoverParaCopy_ = pc;
-                    SetCursor(LoadCursorW(nullptr, pc ? IDC_HAND : IDC_ARROW));
+                    hoverPin_ = pn;
+                    SetCursor(LoadCursorW(nullptr, (pc || pn) ? IDC_HAND : IDC_ARROW));
                     renderFrame();
                 }
                 return 0;
             }
-            bool hw = inCard && headwordRect_.contains(lx, ly);
-            bool lm = inCard && !lemmaChipRect_.empty() && lemmaChipRect_.contains(lx, ly) && lemmaChipClickable_;
-            bool ws = inCard && wordSpeakerBtn_.contains(lx, ly);
-            bool ss = inCard && !sentenceSpeakerBtn_.empty() && sentenceSpeakerBtn_.contains(lx, ly);
+            bool hw = inCard && !pn && headwordRect_.contains(lx, ly);
+            bool lm = inCard && !pn && !lemmaChipRect_.empty() && lemmaChipRect_.contains(lx, ly) && lemmaChipClickable_;
+            bool ws = inCard && !pn && wordSpeakerBtn_.contains(lx, ly);
+            bool ss = inCard && !pn && !sentenceSpeakerBtn_.empty() && sentenceSpeakerBtn_.contains(lx, ly);
             ui::SentenceWordHover nextSentHover{};
-            if (inCard && !hw && !lm && !ws && !ss && hasAi_ && ai_.ok && sentenceBlock_.boxH > 4.0f) {
+            if (inCard && !pn && !hw && !lm && !ws && !ss && hasAi_ && ai_.ok && sentenceBlock_.boxH > 4.0f) {
                 nextSentHover = sentenceBlock_.hitTest(lx - 18.0f, ly - sentenceBoxY_);
             }
-            if (hw != hoverHeadword_ || lm != hoverLemma_ || ws != hoverWordSpeaker_ ||
+            if (pn != hoverPin_ || hw != hoverHeadword_ || lm != hoverLemma_ || ws != hoverWordSpeaker_ ||
                 ss != hoverSentenceSpeaker_ || nextSentHover != sentenceHover_) {
-                hoverHeadword_ = hw; hoverLemma_ = lm; hoverWordSpeaker_ = ws; hoverSentenceSpeaker_ = ss;
+                hoverPin_ = pn; hoverHeadword_ = hw; hoverLemma_ = lm; hoverWordSpeaker_ = ws; hoverSentenceSpeaker_ = ss;
                 sentenceHover_ = std::move(nextSentHover);
-                SetCursor(LoadCursorW(nullptr, (hw || lm || ws || ss || sentenceHover_.active()) ? IDC_HAND : IDC_ARROW));
+                SetCursor(LoadCursorW(nullptr, (pn || hw || lm || ws || ss || sentenceHover_.active()) ? IDC_HAND : IDC_ARROW));
                 renderFrame();
             }
             return 0;
@@ -764,8 +790,8 @@ LRESULT PopupWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_MOUSELEAVE:
             trackingMouseLeave_ = false;
             if (hoverHeadword_ || hoverLemma_ || hoverWordSpeaker_ || hoverSentenceSpeaker_ ||
-                hoverParaCopy_ || sentenceHover_.active()) {
-                hoverHeadword_ = hoverLemma_ = hoverWordSpeaker_ = hoverSentenceSpeaker_ = hoverParaCopy_ = false;
+                hoverParaCopy_ || hoverPin_ || sentenceHover_.active()) {
+                hoverHeadword_ = hoverLemma_ = hoverWordSpeaker_ = hoverSentenceSpeaker_ = hoverParaCopy_ = hoverPin_ = false;
                 sentenceHover_ = {};
                 renderFrame();
             }
@@ -775,6 +801,10 @@ LRESULT PopupWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             float vy = static_cast<float>(GET_Y_LPARAM(lParam)) / placement_.dpiScale - cardTopLocalDip();
             if (lx < 0.0f || lx > placement_.cardWidthDip || vy < 0.0f || vy > currentCardH_) return 0;
             float ly = vy + scrollY_;
+            if (!pinBtn_.empty() && pinBtn_.contains(lx, ly)) {
+                togglePin();
+                return 0;
+            }
             if (paragraphMode_) {
                 if (!paraCopyBtn_.empty() && paraCopyBtn_.contains(lx, ly) && !paraReceivedUtf8_.empty()) {
                     ui::copyUtf8ToClipboard(hwnd_, trimAscii(paraReceivedUtf8_));

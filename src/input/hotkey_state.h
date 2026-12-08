@@ -73,6 +73,8 @@ struct PopupSnapshot {
     uint64_t showGeneration = 0;
     RectI cardRect{};
     RectI anchorWordRect{};
+    bool pinned = false;
+    bool requireEnterBeforeAutoLeave = false;
 };
 
 struct HotkeyOps {
@@ -135,6 +137,7 @@ private:
     bool contaminated_ = false;
     POINT holdStartCursor_{};
     uint64_t lastDismissedGen_ = 0;
+    uint64_t enteredPopupGen_ = 0;
 
     // Region drag state (Mouse5 / Mouse4 / Middle / Alt+RightDrag)
     bool regionDragActive_ = false;

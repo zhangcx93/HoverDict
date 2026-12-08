@@ -206,6 +206,7 @@ void LookupOrchestrator::onHoldTriggeredAt(int cursorX, int cursorY) {
 }
 
 void LookupOrchestrator::onPopupDismissed(bool isEscape) {
+    if (deps_.popup->isPinned()) return;
     deps_.popup->hide();
     deps_.wordHighlight->onPopupDismissed(isEscape);
     if (uiArmed_ || prefetchReqId_ == 0) {

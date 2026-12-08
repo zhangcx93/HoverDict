@@ -209,6 +209,71 @@ void drawSpeakerGlyph(ID2D1Factory* factory, ID2D1RenderTarget* rt, const RectF&
     drawArc(5.8f, pulsing ? (0.45f + 0.55f * std::sin((pulsePhase - 0.25f) * 6.28318f)) : 0.55f);
 }
 
+void drawPinGlyph(ID2D1Factory* factory, ID2D1RenderTarget* rt, const RectF& btnRect,
+                  bool pinned, bool hovered, const UiPalette& pal) {
+    if (!factory || !rt || btnRect.empty()) return;
+
+    const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(
+        D2D1::RectF(btnRect.left, btnRect.top, btnRect.right, btnRect.bottom),
+        kRadiusControl, kRadiusControl);
+    if (pinned) {
+        ComPtr<ID2D1SolidColorBrush> bgBr, bdBr;
+        rt->CreateSolidColorBrush(hovered ? withAlpha(pal.accent, 0.22f) : pal.accentSoft, &bgBr);
+        rt->CreateSolidColorBrush(pal.accentBorder, &bdBr);
+        rt->FillRoundedRectangle(rr, bgBr.Get());
+        rt->DrawRoundedRectangle(rr, bdBr.Get(), 0.85f);
+    } else if (hovered) {
+        ComPtr<ID2D1SolidColorBrush> bgBr;
+        rt->CreateSolidColorBrush(pal.controlHover, &bgBr);
+        rt->FillRoundedRectangle(rr, bgBr.Get());
+    }
+
+    ComPtr<ID2D1SolidColorBrush> fgBr;
+    rt->CreateSolidColorBrush((pinned || hovered) ? pal.accentText : pal.textMuted, &fgBr);
+
+    ComPtr<ID2D1StrokeStyle> roundStroke;
+    factory->CreateStrokeStyle(
+        D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
+                                    D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND),
+        nullptr, 0, &roundStroke);
+
+    const float cx = (btnRect.left + btnRect.right) * 0.5f;
+    const float cy = (btnRect.top + btnRect.bottom) * 0.5f;
+
+    D2D1_MATRIX_3X2_F prevTx{};
+    rt->GetTransform(&prevTx);
+    rt->SetTransform(D2D1::Matrix3x2F::Rotation(pinned ? 0.0f : 38.0f, D2D1::Point2F(cx, cy)) * prevTx);
+
+    ComPtr<ID2D1PathGeometry> body;
+    ComPtr<ID2D1GeometrySink> sink;
+    if (SUCCEEDED(factory->CreatePathGeometry(&body)) && SUCCEEDED(body->Open(&sink))) {
+        sink->BeginFigure(D2D1::Point2F(cx - 1.9f, cy - 4.4f),
+                          pinned ? D2D1_FIGURE_BEGIN_FILLED : D2D1_FIGURE_BEGIN_HOLLOW);
+        sink->AddLine(D2D1::Point2F(cx + 1.9f, cy - 4.4f));
+        sink->AddLine(D2D1::Point2F(cx + 2.1f, cy - 0.5f));
+        sink->AddLine(D2D1::Point2F(cx + 4.0f, cy + 1.1f));
+        sink->AddLine(D2D1::Point2F(cx - 4.0f, cy + 1.1f));
+        sink->AddLine(D2D1::Point2F(cx - 2.1f, cy - 0.5f));
+        sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+        sink->Close();
+
+        if (pinned) {
+            rt->FillGeometry(body.Get(), fgBr.Get());
+            rt->DrawGeometry(body.Get(), fgBr.Get(), 0.75f, roundStroke.Get());
+        } else {
+            rt->DrawGeometry(body.Get(), fgBr.Get(), 1.2f, roundStroke.Get());
+        }
+    }
+
+    // Flat cap bar at top of pushpin + needle pointing down
+    rt->DrawLine(D2D1::Point2F(cx - 2.9f, cy - 4.4f), D2D1::Point2F(cx + 2.9f, cy - 4.4f),
+                 fgBr.Get(), pinned ? 1.55f : 1.3f, roundStroke.Get());
+    rt->DrawLine(D2D1::Point2F(cx, cy + 1.1f), D2D1::Point2F(cx, cy + 5.1f),
+                 fgBr.Get(), pinned ? 1.45f : 1.25f, roundStroke.Get());
+
+    rt->SetTransform(prevTx);
+}
+
 float measureLemmaChipWidth(IDWriteTextLayout* wordLayout) {
     if (!wordLayout) return 0.0f;
     DWRITE_TEXT_METRICS tm{};

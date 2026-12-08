@@ -22,7 +22,9 @@ public:
     void updateConfig(const AppConfig& cfg);
     void resetKeyState();
     void resetAndReinstall();
-    void updatePopupState(bool visible, const RectI& cardRect, const RectI& anchorWordRect, bool isNewShow = false);
+    void updatePopupState(bool visible, const RectI& cardRect, const RectI& anchorWordRect,
+                          bool isNewShow = false, bool pinned = false,
+                          bool requireEnterBeforeAutoLeave = false);
 
     DWORD hookThreadId() const { return hookThreadId_.load(std::memory_order_acquire); }
 

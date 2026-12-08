@@ -382,10 +382,19 @@ int runQaSuite(QaAppContext& ctx, const std::wstring& outDir) {
         ctx.popup.appendParagraphStreamChunk(9001, "\xE6\x8C\x89\xE4\xBD\x8F\xE9\xBC\xA0\xE6\xA0\x87\xE4\xBE\xA7\xE9\x94\xAE 5 \xE6\xA1\x86\xE9\x80\x89\xE5\x90\x8E\xE7\xAB\x8B\xE5\x8D\xB3\xE5\x9C\xA8\xE6\x97\x81\xE5\xBC\xB9\xE5\x87\xBA\xEF\xBC\x8C\xE4\xB8\x8D\xE6\x98\xBE\xE7\xA4\xBA\xE5\x8E\x9F\xE6\x96\x87\xEF\xBC\x8C\xE4\xB8\x94\xE4\xB8\x8D\xE5\x8F\x97 200ms \xE5\xBB\xB6\xE8\xBF\x9F\xE5\xBD\xB1\xE5\x93\x8D\xE3\x80\x82");
         qa::pumpMessages(240);
         bool placedSide = ctx.popup.visibleCardScreenRect().left >= box.right;
+        bool paraPinBtnValid = !ctx.popup.pinButtonRectDip().empty() && !ctx.popup.isPinned();
         bool midSnap = ctx.popup.saveCardSnapshotPng(outDir + L"\\qa_40_para_stream_dark.png");
         ctx.popup.finishParagraphStream(9001, true, "Built-in \xC2\xB7 qwen3-vl-4b");
         ctx.popup.finishAnimationsNow();
         bool doneDark = !ctx.popup.isStreamingParagraph() && !ctx.popup.displayedParagraphText().empty();
+        ctx.popup.setPinned(true);
+        ctx.lookup.onPopupDismissed(true);
+        bool paraPinnedStayedOpen = ctx.popup.isVisible() && ctx.popup.isPinned();
+        bool paraPinnedSnap = ctx.popup.saveCardSnapshotPng(outDir + L"\\qa_41b_para_pinned_dark.png");
+        ctx.popup.togglePin();
+        bool paraUnpinned = !ctx.popup.isPinned();
+        ctx.lookup.onPopupDismissed(false);
+        bool paraDismissedAfterUnpin = !ctx.popup.isVisible();
         ctx.popup.hide();
 
         AppConfig lightPara = ctx.cfg; lightPara.theme = "light"; lightPara.uiLanguage = "en";
@@ -398,6 +407,8 @@ int runQaSuite(QaAppContext& ctx, const std::wstring& outDir) {
 
         rep.check("Side-by-side streaming paragraph popup (dark stream + light final)",
                   placedSide && midSnap && doneDark && doneLightSnap);
+        rep.check("Paragraph popup pin button & dismiss lock",
+                  paraPinBtnValid && paraPinnedStayedOpen && paraPinnedSnap && paraUnpinned && paraDismissedAfterUnpin);
     }
 
     // 3c) Interactive Bilingual Word-Alignment Hover Highlighting & Click-to-Speak TTS (Dark + Light)
@@ -453,6 +464,14 @@ int runQaSuite(QaAppContext& ctx, const std::wstring& outDir) {
         bool snapHoverLight = ctx.popup.saveCardSnapshotPng(outDir + L"\\qa_42b_align_hover_light.png", 0xECEFF4);
         std::string clickedTr = ctx.popup.clickSentenceWordForQa(3, ui::SentenceSide::Translation);
         ctx.popup.clearSentenceHoverForQa();
+        bool wordPinBtnValid = !ctx.popup.pinButtonRectDip().empty() && !ctx.popup.isPinned();
+        ctx.popup.setPinned(true);
+        ctx.lookup.onPopupDismissed(false);
+        bool wordPinnedStayedOpen = ctx.popup.isVisible() && ctx.popup.isPinned();
+        bool wordPinnedSnap = ctx.popup.saveCardSnapshotPng(outDir + L"\\qa_41c_word_pinned_light.png", 0xECEFF4);
+        ctx.popup.togglePin();
+        ctx.lookup.onPopupDismissed(false);
+        bool wordDismissedAfterUnpin = !ctx.popup.isVisible();
         ctx.popup.hide();
 
         rep.check("Interactive bilingual hover word-alignment map & click-to-speak TTS (dark + light)",
@@ -460,6 +479,8 @@ int runQaSuite(QaAppContext& ctx, const std::wstring& outDir) {
                   hoverTrOk && snapHoverLight && clickedTr == "\xE6\xB6\x88\xE9\x80\x9D",
                   "pairs=" + std::to_string(ctx.popup.sentenceAlignmentCount()) +
                   " srcClick='" + clickedSrc + "' trClick='" + clickedTr + "'");
+        rep.check("Word popup pin button & dismiss lock",
+                  wordPinBtnValid && wordPinnedStayedOpen && wordPinnedSnap && wordDismissedAfterUnpin);
     }
 
     // 4) Steady-state leak stress test

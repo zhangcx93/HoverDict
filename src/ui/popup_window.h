@@ -23,7 +23,8 @@ public:
     using SpeakCallback = std::function<uint64_t(const std::string& text)>;
     using StopSpeakCallback = std::function<void()>;
     using LookupCallback = std::function<DictEntry(const std::string& word)>;
-    using StateCallback = std::function<void(bool visible, const RectI& cardRect, const RectI& wordRect, bool isNewShow)>;
+    using StateCallback = std::function<void(bool visible, const RectI& cardRect, const RectI& wordRect,
+                                             bool isNewShow, bool pinned, bool requireEnterBeforeAutoLeave)>;
 
     PopupWindow();
     ~PopupWindow();
@@ -56,6 +57,9 @@ public:
     void toggleSentenceSpeak();
 
     void hide();
+    void setPinned(bool pinned);
+    void togglePin();
+    bool isPinned() const { return pinned_; }
     void handleDisplayOrDpiChange();
     bool isVisible() const { return visible_; }
     HWND hwnd() const { return hwnd_; }
@@ -76,6 +80,7 @@ public:
     std::string displayedLemma() const { return dict_.lemma; }
     bool hasVisibleLemmaChip() const { return layLemma_ != nullptr && !lemmaChipRect_.empty(); }
     RectF sentenceSpeakerRectDip() const { return sentenceSpeakerBtn_; }
+    RectF pinButtonRectDip() const { return pinBtn_; }
     float sentenceBoxTopDip() const { return sentenceBoxY_; }
     float sentenceBoxBottomDip() const { return sentenceBoxY_ + sentenceBlock_.boxH; }
     bool hasSentenceBox() const { return sentenceBlock_.boxH > 4.0f; }
@@ -126,6 +131,7 @@ private:
 
     HWND hwnd_ = nullptr;
     bool visible_ = false;
+    bool pinned_ = false;
     bool dark_ = true;
     UiLang uiLang_ = UiLang::En;
     std::string targetLang_ = "Simplified Chinese";
@@ -168,11 +174,11 @@ private:
     bool copiedToastActive_ = false;
     std::chrono::steady_clock::time_point copiedToastStart_;
 
-    RectF headwordRect_{}, lemmaChipRect_{}, wordSpeakerBtn_{}, sentenceSpeakerBtn_{};
+    RectF headwordRect_{}, lemmaChipRect_{}, wordSpeakerBtn_{}, sentenceSpeakerBtn_{}, pinBtn_{};
     std::wstring lemmaChipWord_;
     bool lemmaChipClickable_ = false;
     bool hoverWordSpeaker_ = false, hoverSentenceSpeaker_ = false;
-    bool hoverHeadword_ = false, hoverLemma_ = false;
+    bool hoverHeadword_ = false, hoverLemma_ = false, hoverPin_ = false;
     bool trackingMouseLeave_ = false;
     ui::SentenceWordHover sentenceHover_{};
 

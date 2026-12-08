@@ -176,7 +176,10 @@ void HotkeyStateMachine::reset(const HookConfig& cfg, bool resetDismissGen) {
     regionDragMaxDiagSq_ = 0;
     paraShortcutFired_ = false;
     swallowedParaKeyVk_ = 0;
-    if (resetDismissGen) lastDismissedGen_ = 0;
+    if (resetDismissGen) {
+        lastDismissedGen_ = 0;
+        enteredPopupGen_ = 0;
+    }
 }
 
 void HotkeyStateMachine::resetKeys() {
@@ -280,16 +283,27 @@ void HotkeyStateMachine::tryDismissPopup(DismissReason reason, const HotkeyOps& 
     if (!ops.readPopupSnapshot(ops.ctx, snap) || !snap.visible || snap.showGeneration == lastDismissedGen_) {
         return;
     }
+    if (pt && !snap.cardRect.empty() && snap.cardRect.contains(pt->x, pt->y)) {
+        enteredPopupGen_ = snap.showGeneration;
+    }
+    if (snap.pinned) {
+        return;
+    }
     if (autoLeave) {
         if (snap.cardRect.empty()) return;
         constexpr int kGrace = 44;
-        RectI corridor{
-            std::min(snap.cardRect.left, snap.anchorWordRect.left) - kGrace,
-            std::min(snap.cardRect.top, snap.anchorWordRect.top) - kGrace,
-            std::max(snap.cardRect.right, snap.anchorWordRect.right) + kGrace,
-            std::max(snap.cardRect.bottom, snap.anchorWordRect.bottom) + kGrace
-        };
-        if (pt && corridor.contains(pt->x, pt->y)) return;
+        if (snap.requireEnterBeforeAutoLeave) {
+            if (enteredPopupGen_ != snap.showGeneration) return;
+            if (pt && snap.cardRect.contains(pt->x, pt->y, kGrace, kGrace)) return;
+        } else {
+            RectI corridor{
+                std::min(snap.cardRect.left, snap.anchorWordRect.left) - kGrace,
+                std::min(snap.cardRect.top, snap.anchorWordRect.top) - kGrace,
+                std::max(snap.cardRect.right, snap.anchorWordRect.right) + kGrace,
+                std::max(snap.cardRect.bottom, snap.anchorWordRect.bottom) + kGrace
+            };
+            if (pt && corridor.contains(pt->x, pt->y)) return;
+        }
     } else if (pt && snap.cardRect.contains(pt->x, pt->y, 2, 2)) {
         return;
     }
@@ -624,6 +638,7 @@ LRESULT HotkeyStateMachine::handleMouse(WPARAM wParam, POINT pt, DWORD mouseData
     } else if (wParam == WM_MOUSEWHEEL) {
         PopupSnapshot snap;
         if (ops.readPopupSnapshot(ops.ctx, snap) && snap.visible && snap.cardRect.contains(pt.x, pt.y, 0, 0)) {
+            enteredPopupGen_ = snap.showGeneration;
             int delta = GET_WHEEL_DELTA_WPARAM(mouseData);
             ops.postEvent(ops.ctx, WM_APP_HOOK_WHEEL, static_cast<WPARAM>(static_cast<intptr_t>(delta)), 0);
             return 1;
