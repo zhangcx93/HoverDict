@@ -135,7 +135,7 @@ std::string buildPromptExampleJson(const std::string& targetLang) {
 
 std::string buildAlignmentPromptRule(bool withInSentence) {
     std::string rule =
-        "Also populate `alignments`: an array of {\"s\":\"<exact verbatim word/phrase from sentence>\",\"t\":\"<exact verbatim translation counterpart>\"} pairs in source-sentence order for an interactive word-by-word hover map covering ALL content words in the sentence (including the target word). "
+        "Also populate `alignments`: an array of {\"s\":\"<exact verbatim word/phrase from sentence>\",\"t\":\"<exact verbatim translation counterpart>\"} pairs in source-sentence order for an interactive word-by-word hover map covering ALL content words in the sentence (including the target word; at most 40 key pairs on very long sentences). "
         "Strongly prefer SINGLE-WORD pairs (always split modifiers, adjectives, nouns, and verbs separately when each maps cleanly, e.g. {\"s\":\"modern\",\"t\":\"现代\"}, {\"s\":\"high-speed\",\"t\":\"高速\"}, {\"s\":\"fiber\",\"t\":\"光纤\"}, {\"s\":\"networks\",\"t\":\"网络\"}); "
         "ONLY group 2 words when they form an indivisible idiom, phrasal verb, or compound with no word-by-word split. "
         "NEVER bundle 3+ words or clauses; exclude punctuation; copy exact verbatim substrings without [[...]] brackets";
@@ -257,13 +257,76 @@ bool inputProbablyMatchesTargetLang(const std::string& text, const std::string& 
     return false;
 }
 
-} // namespace ai_detail
+bool isHexChar(char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
 
-std::string extractJsonFromLlmOutput(const std::string& llmText) {
-    std::string s = ai_detail::stripThinkBlocks(llmText);
-    size_t start = s.find('{');
-    if (start == std::string::npos) return {};
+bool isJsonWs(char c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
 
+bool isJsonDelim(char c) {
+    return isJsonWs(c) || c == ',' || c == '}' || c == ']';
+}
+
+// Repairs common non-schema LLM JSON glitches without altering valid JSON:
+// 1) Escapes invalid backslash sequences inside strings (e.g. Windows paths "src\ocr\foo.cpp", "C:\users", LaTeX "\alpha")
+// 2) Strips trailing commas before '}' or ']' outside strings.
+std::string repairLlmJsonSyntax(const std::string& input) {
+    std::string out;
+    out.reserve(input.size() + 16);
+    bool inStr = false;
+    for (size_t i = 0; i < input.size(); ++i) {
+        char c = input[i];
+        if (inStr) {
+            if (c == '\\') {
+                if (i + 1 >= input.size()) {
+                    out += "\\\\";
+                } else {
+                    char e = input[i + 1];
+                    if (e == '"' || e == '\\' || e == '/' || e == 'b' ||
+                        e == 'f' || e == 'n' || e == 'r' || e == 't') {
+                        out.push_back('\\');
+                        out.push_back(e);
+                        ++i;
+                    } else if (e == 'u' && i + 5 < input.size() &&
+                               isHexChar(input[i + 2]) && isHexChar(input[i + 3]) &&
+                               isHexChar(input[i + 4]) && isHexChar(input[i + 5])) {
+                        out.append(input, i, 6);
+                        i += 5;
+                    } else {
+                        out += "\\\\";
+                        out.push_back(e);
+                        ++i;
+                    }
+                }
+            } else if (c == '"') {
+                inStr = false;
+                out.push_back(c);
+            } else {
+                out.push_back(c);
+            }
+        } else {
+            if (c == '"') {
+                inStr = true;
+                out.push_back(c);
+            } else if (c == ',') {
+                size_t j = i + 1;
+                while (j < input.size() && isJsonWs(input[j])) ++j;
+                if (j < input.size() && (input[j] == '}' || input[j] == ']')) {
+                    continue; // Drop trailing comma
+                }
+                out.push_back(c);
+            } else {
+                out.push_back(c);
+            }
+        }
+    }
+    return out;
+}
+
+size_t findBalancedJsonObjectEnd(const std::string& s, size_t start) {
+    if (start >= s.size() || s[start] != '{') return std::string::npos;
     int depth = 0;
     bool inStr = false, esc = false;
     for (size_t i = start; i < s.size(); ++i) {
@@ -277,10 +340,259 @@ std::string extractJsonFromLlmOutput(const std::string& llmText) {
         } else if (c == '{') {
             ++depth;
         } else if (c == '}' && --depth == 0) {
-            return s.substr(start, i - start + 1);
+            return i + 1;
         }
     }
-    return {};
+    return std::string::npos;
+}
+
+void skipJsonWs(const std::string& s, size_t& pos) {
+    while (pos < s.size() && isJsonWs(s[pos])) ++pos;
+}
+
+// Scans one complete JSON value starting at `pos` and returns its exclusive end offset, or npos if truncated/invalid.
+size_t findEndOfJsonValue(const std::string& s, size_t pos) {
+    if (pos >= s.size()) return std::string::npos;
+    char c = s[pos];
+    if (c == '"') {
+        bool esc = false;
+        for (size_t i = pos + 1; i < s.size(); ++i) {
+            char ch = s[i];
+            if (esc) esc = false;
+            else if (ch == '\\') esc = true;
+            else if (ch == '"') return i + 1;
+        }
+        return std::string::npos;
+    }
+    if (c == '{' || c == '[') {
+        const char openCh = c;
+        const char closeCh = (c == '{') ? '}' : ']';
+        int depth = 0;
+        bool inStr = false, esc = false;
+        for (size_t i = pos; i < s.size(); ++i) {
+            char ch = s[i];
+            if (inStr) {
+                if (esc) esc = false;
+                else if (ch == '\\') esc = true;
+                else if (ch == '"') inStr = false;
+            } else if (ch == '"') {
+                inStr = true;
+            } else if (ch == openCh) {
+                ++depth;
+            } else if (ch == closeCh && --depth == 0) {
+                return i + 1;
+            }
+        }
+        return std::string::npos;
+    }
+    if (c == 't' && s.compare(pos, 4, "true") == 0) {
+        size_t end = pos + 4;
+        return (end == s.size() || isJsonDelim(s[end])) ? end : std::string::npos;
+    }
+    if (c == 'f' && s.compare(pos, 5, "false") == 0) {
+        size_t end = pos + 5;
+        return (end == s.size() || isJsonDelim(s[end])) ? end : std::string::npos;
+    }
+    if (c == 'n' && s.compare(pos, 4, "null") == 0) {
+        size_t end = pos + 4;
+        return (end == s.size() || isJsonDelim(s[end])) ? end : std::string::npos;
+    }
+    if (c == '-' || (c >= '0' && c <= '9')) {
+        size_t i = pos;
+        if (s[i] == '-') ++i;
+        if (i >= s.size() || s[i] < '0' || s[i] > '9') return std::string::npos;
+        while (i < s.size() && s[i] >= '0' && s[i] <= '9') ++i;
+        if (i < s.size() && s[i] == '.') {
+            ++i;
+            if (i >= s.size() || s[i] < '0' || s[i] > '9') return std::string::npos;
+            while (i < s.size() && s[i] >= '0' && s[i] <= '9') ++i;
+        }
+        if (i < s.size() && (s[i] == 'e' || s[i] == 'E')) {
+            ++i;
+            if (i < s.size() && (s[i] == '+' || s[i] == '-')) ++i;
+            if (i >= s.size() || s[i] < '0' || s[i] > '9') return std::string::npos;
+            while (i < s.size() && s[i] >= '0' && s[i] <= '9') ++i;
+        }
+        // Require a delimiter after a number in truncated input so half-written digits at EOF aren't accepted.
+        return (i < s.size() && isJsonDelim(s[i])) ? i : std::string::npos;
+    }
+    return std::string::npos;
+}
+
+// Salvages all completed top-level `"key": value` pairs (plus completed elements of a truncated
+// trailing array such as `"alignments": [...]`) from a truncated or tail-corrupted JSON object.
+bool trySalvagePartialJsonObject(const std::string& rawFromBrace, JsonValue& outObj) {
+    if (rawFromBrace.empty() || rawFromBrace[0] != '{') return false;
+    std::string s = repairLlmJsonSyntax(rawFromBrace);
+    size_t pos = 1;
+    JsonValue::Object obj;
+
+    while (pos < s.size()) {
+        skipJsonWs(s, pos);
+        if (pos >= s.size() || s[pos] == '}') break;
+        if (s[pos] != '"') break;
+
+        size_t keyEnd = findEndOfJsonValue(s, pos);
+        if (keyEnd == std::string::npos) break;
+        JsonValue keyVal;
+        if (!JsonValue::parse(s.substr(pos, keyEnd - pos), keyVal) || !keyVal.isString()) break;
+        std::string key = keyVal.asString();
+        pos = keyEnd;
+
+        skipJsonWs(s, pos);
+        if (pos >= s.size() || s[pos] != ':') break;
+        ++pos;
+        skipJsonWs(s, pos);
+        if (pos >= s.size()) break;
+
+        size_t valEnd = findEndOfJsonValue(s, pos);
+        if (valEnd == std::string::npos) {
+            // If truncated inside a trailing array (e.g. "alignments": [{"s":...}, {"s":...),
+            // recover every already-completed element and drop only the incomplete trailing item.
+            if (s[pos] == '[') {
+                ++pos;
+                JsonValue arr = JsonValue::array();
+                while (pos < s.size()) {
+                    skipJsonWs(s, pos);
+                    if (pos >= s.size() || s[pos] == ']') break;
+                    size_t elemEnd = findEndOfJsonValue(s, pos);
+                    if (elemEnd == std::string::npos) break;
+                    JsonValue elem;
+                    if (!JsonValue::parse(s.substr(pos, elemEnd - pos), elem)) break;
+                    arr.push_back(std::move(elem));
+                    pos = elemEnd;
+                    skipJsonWs(s, pos);
+                    if (pos < s.size() && s[pos] == ',') { ++pos; continue; }
+                    break;
+                }
+                obj[std::move(key)] = std::move(arr);
+            }
+            break;
+        }
+
+        JsonValue val;
+        if (!JsonValue::parse(s.substr(pos, valEnd - pos), val)) break;
+        obj[std::move(key)] = std::move(val);
+        pos = valEnd;
+
+        skipJsonWs(s, pos);
+        if (pos < s.size() && s[pos] == ',') { ++pos; continue; }
+        break;
+    }
+
+    if (obj.empty()) return false;
+    outObj = JsonValue(std::move(obj));
+    return true;
+}
+
+bool tryParseObjectStrictOrRepaired(const std::string& candidate, JsonValue& outObj, std::string& lastErr) {
+    std::string err;
+    if (JsonValue::parse(candidate, outObj, &err) && outObj.isObject()) return true;
+    lastErr = err;
+    std::string repaired = repairLlmJsonSyntax(candidate);
+    if (repaired != candidate && JsonValue::parse(repaired, outObj, &err) && outObj.isObject()) return true;
+    if (!err.empty()) lastErr = err;
+    return false;
+}
+
+bool parseLlmJsonObject(const std::string& rawLlm,
+                        JsonValue& outObj,
+                        std::string* outDiagError,
+                        bool* outSalvaged) {
+    if (outSalvaged) *outSalvaged = false;
+    if (outDiagError) outDiagError->clear();
+
+    std::string s = stripThinkBlocks(rawLlm);
+    if (s.empty()) {
+        if (outDiagError) *outDiagError = "Empty output after stripping think blocks";
+        return false;
+    }
+
+    // Collect candidate '{' offsets: prefer objects inside ```json / ``` fences first, then top-level '{' in order.
+    std::vector<size_t> starts;
+    auto pushUnique = [&](size_t idx) {
+        if (idx == std::string::npos || idx >= s.size() || s[idx] != '{') return;
+        for (size_t existing : starts) if (existing == idx) return;
+        if (starts.size() < 24) starts.push_back(idx);
+    };
+
+    size_t fencePos = 0;
+    while ((fencePos = s.find("```", fencePos)) != std::string::npos) {
+        size_t nl = s.find('\n', fencePos + 3);
+        if (nl == std::string::npos) break;
+        size_t closeFence = s.find("```", nl + 1);
+        size_t brace = s.find('{', nl + 1);
+        if (brace != std::string::npos && (closeFence == std::string::npos || brace < closeFence)) {
+            pushUnique(brace);
+        }
+        fencePos = (closeFence == std::string::npos) ? s.size() : (closeFence + 3);
+    }
+
+    for (size_t i = 0; i < s.size() && starts.size() < 24; ++i) {
+        if (s[i] == '{') {
+            pushUnique(i);
+            size_t end = findBalancedJsonObjectEnd(s, i);
+            if (end != std::string::npos && end > i) i = end - 1;
+        }
+    }
+
+    if (starts.empty()) {
+        if (outDiagError) *outDiagError = "No '{' found in model output";
+        return false;
+    }
+
+    std::string lastErr = "Unclosed JSON object (truncated)";
+    std::vector<size_t> failedBalancedStarts;
+    for (size_t st : starts) {
+        size_t end = findBalancedJsonObjectEnd(s, st);
+        if (end != std::string::npos) {
+            if (tryParseObjectStrictOrRepaired(s.substr(st, end - st), outObj, lastErr)) {
+                return true;
+            }
+            failedBalancedStarts.push_back(st);
+            continue;
+        }
+        // Unclosed '{' at `st`: attempt partial salvage BEFORE scanning any nested '{...}' inside it
+        // (e.g. an inner {"s":"...","t":"..."} alignment element inside a truncated outer HoverExplain object).
+        if (trySalvagePartialJsonObject(s.substr(st), outObj)) {
+            if (outSalvaged) *outSalvaged = true;
+            if (outDiagError) *outDiagError = "Truncated JSON salvaged";
+            return true;
+        }
+    }
+
+    // Last resort: salvage completed leading members from a balanced-but-tail-corrupted object.
+    for (size_t st : failedBalancedStarts) {
+        if (trySalvagePartialJsonObject(s.substr(st), outObj)) {
+            if (outSalvaged) *outSalvaged = true;
+            if (outDiagError) *outDiagError = lastErr;
+            return true;
+        }
+    }
+
+    if (outDiagError) *outDiagError = lastErr;
+    return false;
+}
+
+} // namespace ai_detail
+
+std::string extractJsonFromLlmOutput(const std::string& llmText) {
+    std::string s = ai_detail::stripThinkBlocks(llmText);
+    std::string firstBalanced;
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] != '{') continue;
+        size_t end = ai_detail::findBalancedJsonObjectEnd(s, i);
+        if (end == std::string::npos) continue;
+        std::string cand = s.substr(i, end - i);
+        if (firstBalanced.empty()) firstBalanced = cand;
+        JsonValue probe;
+        std::string err;
+        if (ai_detail::tryParseObjectStrictOrRepaired(cand, probe, err)) {
+            return cand;
+        }
+        i = end - 1;
+    }
+    return firstBalanced;
 }
 
 std::string formatScreenContextForPrompt(const ScreenContext* screenCtx,
@@ -313,14 +625,19 @@ std::string formatScreenContextForPrompt(const ScreenContext* screenCtx,
     return out;
 }
 
-bool parseAiExplainJson(const std::string& rawLlm,
-                        const OcrHit& ocrHit,
-                        AiExplainResult& out) {
-    std::string jsonText = extractJsonFromLlmOutput(rawLlm);
-    if (jsonText.empty()) return false;
+namespace ai_detail {
 
+LlmJsonParseStatus parseAiExplainJsonDetailed(const std::string& rawLlm,
+                                              const OcrHit& ocrHit,
+                                              AiExplainResult& out,
+                                              std::string* outDiagError) {
     JsonValue obj;
-    if (!JsonValue::parse(jsonText, obj) || !obj.isObject()) return false;
+    bool wasSalvaged = false;
+    std::string diag;
+    if (!parseLlmJsonObject(rawLlm, obj, &diag, &wasSalvaged) || !obj.isObject()) {
+        if (outDiagError) *outDiagError = diag.empty() ? "Invalid JSON object" : diag;
+        return LlmJsonParseStatus::InvalidJson;
+    }
 
     bool hasWordField = obj.has("word") && obj.get("word").isString();
     std::string rawWord = hasWordField ? obj.get("word").asString() : ocrHit.word;
@@ -338,11 +655,27 @@ bool parseAiExplainJson(const std::string& rawLlm,
     std::string hlTrans = trimAscii(obj.get("highlight_in_translation").asString());
     std::string ctx = trimAscii(obj.get("context_meaning").asString());
 
+    std::string cleanDictDef = sanitizeAiDictDef(rawDictDef);
+
+    // Completeness guard for salvaged (truncated / tail-corrupted) JSON:
+    // accept lossless recovery (e.g. cut off inside `alignments` or `highlight_in_translation`),
+    // but reject if core fields (`sentence` / `translation` or `context_meaning`) were cut off mid-generation.
+    if (wasSalvaged) {
+        const bool expectedSentence = (hasInSentenceField && inSentence) ||
+                                      (!hasInSentenceField && !sent.empty());
+        if (expectedSentence && (trans.empty() || (hasInSentenceField && !obj.has("sentence")))) {
+            if (outDiagError) *outDiagError = "Truncated before sentence/translation completed";
+            return LlmJsonParseStatus::InvalidJson;
+        }
+        if (!expectedSentence && ctx.empty() && cleanDictDef.empty() && trans.empty()) {
+            if (outDiagError) *outDiagError = "Truncated before context_meaning completed";
+            return LlmJsonParseStatus::InvalidJson;
+        }
+    }
+
     if (!word.empty()) out.word = word;
     else if (hasWordField && trimAscii(rawWord).empty() && ocrHit.word.empty()) out.word.clear();
     else out.word = ocrHit.word;
-
-    std::string cleanDictDef = ai_detail::sanitizeAiDictDef(rawDictDef);
 
     bool suppressSentence = (hasInSentenceField && !inSentence) || sent.empty() ||
         (!out.word.empty() && !textLooksLikeSentenceContext(trimAscii(parseHighlightMarkers(sent).text), out.word, false));
@@ -352,12 +685,15 @@ bool parseAiExplainJson(const std::string& rawLlm,
         trans.clear();
         hlTrans.clear();
     }
-    if (sent.empty() && trans.empty() && ctx.empty() && cleanDictDef.empty() && rawPhonetic.empty()) return false;
+    if (sent.empty() && trans.empty() && ctx.empty() && cleanDictDef.empty() && rawPhonetic.empty()) {
+        if (outDiagError) *outDiagError = "Valid JSON with empty fields (no readable word)";
+        return LlmJsonParseStatus::EmptyResponse;
+    }
 
     out.sentence = HighlightedText{};
     out.translation = HighlightedText{};
     out.alignments.clear();
-    const double ocrRelPos = ai_detail::computeOcrWordRelPos(ocrHit);
+    const double ocrRelPos = computeOcrWordRelPos(ocrHit);
 
     std::vector<std::pair<std::string, std::string>> rawAlignPairs;
     if (!suppressSentence && obj.has("alignments") && obj.get("alignments").isArray()) {
@@ -388,7 +724,7 @@ bool parseAiExplainJson(const std::string& rawLlm,
             out.sentence = parseHighlightMarkers(sent);
             if (out.sentence.highlights.size() == 1 && !out.word.empty()) {
                 size_t dummyS = 0, dummyL = 0;
-                if (!ai_detail::findWordSpanUnicode(out.sentence.text, out.word, false, dummyS, dummyL)) {
+                if (!findWordSpanUnicode(out.sentence.text, out.word, false, dummyS, dummyL)) {
                     const auto& sp = out.sentence.highlights[0];
                     if (sp.start + sp.length <= out.sentence.text.size()) {
                         std::string hlWord = sanitizeAiWord(out.sentence.text.substr(sp.start, sp.length));
@@ -400,10 +736,10 @@ bool parseAiExplainJson(const std::string& rawLlm,
                 const auto& sp = out.sentence.highlights[0];
                 std::string hlTok = (sp.start + sp.length <= out.sentence.text.size())
                     ? out.sentence.text.substr(sp.start, sp.length) : "";
-                std::string kHl = ai_detail::buildCompactNormalizedKey(hlTok, false);
-                std::string kW = ai_detail::buildCompactNormalizedKey(out.word, false);
+                std::string kHl = buildCompactNormalizedKey(hlTok, false);
+                std::string kW = buildCompactNormalizedKey(out.word, false);
                 bool matchesWord = (!kHl.empty() && !kW.empty()) &&
-                    (kHl == kW || ai_detail::isLemmaOfToken(kW, kHl) || ai_detail::isLemmaOfToken(kHl, kW) ||
+                    (kHl == kW || isLemmaOfToken(kW, kHl) || isLemmaOfToken(kHl, kW) ||
                      (countUtf8Codepoints(kW) >= 3 && kHl.size() > kW.size() && kHl.compare(0, kW.size(), kW) == 0));
                 if (!matchesWord || out.sentence.highlights.size() > 1) {
                     auto reHl = highlightWordInSentence(out.sentence.text, out.word, ocrRelPos);
@@ -420,13 +756,13 @@ bool parseAiExplainJson(const std::string& rawLlm,
         const bool isSyntheticMainWord = (!ocrHit.word.empty() && ocrHit.sentence == ocrHit.word &&
                                           toLowerUtf8(out.word) == toLowerUtf8(ocrHit.word));
         if (!isSyntheticMainWord && !out.word.empty() && out.sentence.highlights.size() == 1 &&
-            !ai_detail::containsWholeWordUnicode(out.sentence.text, out.word)) {
+            !containsWholeWordUnicode(out.sentence.text, out.word)) {
             const auto& sp = out.sentence.highlights[0];
             if (sp.start + sp.length <= out.sentence.text.size()) {
                 std::string hlWord = sanitizeAiWord(out.sentence.text.substr(sp.start, sp.length));
                 if (!hlWord.empty() && toLowerUtf8(hlWord) != toLowerUtf8(out.word)) {
                     std::string lowW = toLowerUtf8(out.word), lowHl = toLowerUtf8(hlWord);
-                    bool isInflection = ai_detail::isLemmaOfToken(lowW, hlWord);
+                    bool isInflection = isLemmaOfToken(lowW, hlWord);
                     bool isOverStemmed = (countUtf8Codepoints(lowW) >= 4 && lowHl.size() > lowW.size() &&
                                           lowHl.compare(0, lowW.size(), lowW) == 0);
                     if (isInflection || isOverStemmed) out.word = hlWord;
@@ -444,9 +780,9 @@ bool parseAiExplainJson(const std::string& rawLlm,
                         static_cast<double>(out.sentence.text.size());
         }
         if (hlTrans.empty() && !rawAlignPairs.empty() && !out.word.empty()) {
-            hlTrans = ai_detail::findAlignedTargetHintForWord(out.sentence, out.word, rawAlignPairs);
+            hlTrans = findAlignedTargetHintForWord(out.sentence, out.word, rawAlignPairs);
         }
-        ai_detail::reconcileTranslationHighlight(out.translation, hlTrans, ctx, out.word, srcRelPos);
+        reconcileTranslationHighlight(out.translation, hlTrans, ctx, out.word, srcRelPos);
     }
     if (!out.sentence.text.empty() && !out.translation.text.empty()) {
         out.alignments = resolveWordAlignments(out.sentence, out.translation, rawAlignPairs);
@@ -460,7 +796,17 @@ bool parseAiExplainJson(const std::string& rawLlm,
     out.dictDef = std::move(cleanDictDef);
     out.contextMeaning = ctx;
     out.ok = true;
-    return true;
+    return wasSalvaged ? LlmJsonParseStatus::OkSalvaged : LlmJsonParseStatus::Ok;
+}
+
+} // namespace ai_detail
+
+bool parseAiExplainJson(const std::string& rawLlm,
+                        const OcrHit& ocrHit,
+                        AiExplainResult& out) {
+    auto st = ai_detail::parseAiExplainJsonDetailed(rawLlm, ocrHit, out);
+    return st == ai_detail::LlmJsonParseStatus::Ok ||
+           st == ai_detail::LlmJsonParseStatus::OkSalvaged;
 }
 
 } // namespace hoverdict

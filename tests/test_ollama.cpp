@@ -442,7 +442,7 @@ void testOllamaLocalEndToEnd() {
 
             // Simulate thinking model burning num_predict when thinking is NOT disabled
             int numPredict = body.get("options").get("num_predict").asInt(128);
-            if (forceThinkingBudgetExhaust && numPredict < 1500 && !body.has("think")) {
+            if (forceThinkingBudgetExhaust && numPredict < 2500 && !body.has("think")) {
                 return { 200, "application/json",
                          R"({"model":"deepseek-r1:8b","message":{"role":"assistant","content":"","thinking":"still reasoning..."},"done":true,"done_reason":"length","prompt_eval_count":50,"eval_count":128})" };
             }
@@ -773,6 +773,72 @@ void testOllamaLocalEndToEnd() {
         });
         EXPECT_TRUE(sr.ok && streamed == "Proxy stream OK");
         oaiProxy.stop();
+    }
+
+    // =========================================================================
+    // 3b. Local OpenAI server: json_schema 400 downgrade + truncated JSON retry + empty Vision dismissal
+    // =========================================================================
+    {
+        resetEndpointCapCacheForTests();
+        httpResetConnectionPool();
+        int chatCalls = 0;
+        bool rejectSchema = true;
+        bool truncFirst = true;
+        bool returnEmptyVision = false;
+        int lastMaxTokens = 0;
+        LoopbackMockServer resSrv(false);
+        bool startedRes = resSrv.start([&](const MockHttpRequest& req) -> MockHttpResponse {
+            if (req.method == "POST" && req.path == "/v1/chat/completions") {
+                ++chatCalls;
+                JsonValue body;
+                JsonValue::parse(req.body, body);
+                lastMaxTokens = body.get("max_tokens").asInt(0);
+                if (rejectSchema && body.get("response_format").get("type").asString() == "json_schema") {
+                    return { 400, "application/json", R"({"error":{"message":"json_schema unsupported"}})" };
+                }
+                if (returnEmptyVision) {
+                    return { 200, "application/json",
+                             R"({"choices":[{"message":{"content":"{\"word\":\"\",\"phonetic\":\"\",\"lemma\":\"\",\"dict_def\":\"\",\"context_meaning\":\"\",\"in_sentence\":false,\"sentence\":\"\",\"translation\":\"\",\"highlight_in_translation\":\"\",\"alignments\":[]}"},"finish_reason":"stop"}]})" };
+                }
+                if (truncFirst && lastMaxTokens <= 2048) {
+                    return { 200, "application/json",
+                             R"({"choices":[{"message":{"content":"{\"word\":\"glyph\",\"context_meaning\":\"\u5b57\u5f62\",\"in_sentence\":true,\"sentence\":\"Add [[glyph]]"},"finish_reason":"length"}]})" };
+                }
+                return { 200, "application/json",
+                         R"({"choices":[{"message":{"content":"{\"word\":\"glyph\",\"phonetic\":\"\u0261l\u026af\",\"lemma\":\"\",\"dict_def\":\"\",\"context_meaning\":\"\u5b57\u5f62\",\"in_sentence\":true,\"sentence\":\"Add [[glyph]] matcher.\",\"translation\":\"\u6dfb\u52a0[[\u5b57\u5f62]]\u5339\u914d\u5668\u3002\",\"highlight_in_translation\":\"\u5b57\u5f62\",\"alignments\":[{\"s\":\"glyph\",\"t\":\"\u5b57\u5f62\"}]}"},"finish_reason":"stop"}]})" };
+            }
+            return { 404, "text/plain", "not found" };
+        });
+        EXPECT_TRUE(startedRes);
+
+        AppConfig cfg;
+        cfg.ai.provider = "external_local";
+        cfg.ai.externalEndpoint = resSrv.baseUrl() + "/v1/chat/completions";
+        cfg.ai.externalModel = "mock-llama";
+        cfg.ai.externalVisionEnabled = false;
+
+        OcrHit hit;
+        hit.found = true;
+        hit.word = "glyph";
+        hit.sentence = "Add glyph matcher.";
+        hit.hasSentenceContext = true;
+
+        // First call downgrades json_schema -> json_object (400), gets finish_reason=length mid-sentence,
+        // automatically retries once with boosted max_tokens (>2048), and succeeds!
+        AiExplainResult r = AiClient::explainAndTranslate(cfg, hit, {});
+        EXPECT_TRUE(r.ok);
+        EXPECT_EQ(r.word, std::string("glyph"));
+        EXPECT_TRUE(lastMaxTokens >= 3072);
+        EXPECT_TRUE(chatCalls == 3); // 1: json_schema 400 -> 2: json_object truncated -> 3: boosted retry OK
+
+        // Empty Vision JSON when ocrHit.word is empty -> ok=true, word="" (cleanly hides blank Vision popup)
+        returnEmptyVision = true;
+        truncFirst = false;
+        OcrHit emptyHit;
+        AiExplainResult rEmpty = AiClient::explainAndTranslate(cfg, emptyHit, {});
+        EXPECT_TRUE(rEmpty.ok && rEmpty.word.empty() && rEmpty.errorMessage.empty());
+
+        resSrv.stop();
     }
 
     // =========================================================================

@@ -61,6 +61,25 @@ double elapsedMsSince(std::chrono::steady_clock::time_point t0) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
+std::string formatUnparseableDiag(const std::string& raw,
+                                  const std::string& parseErr,
+                                  const std::string& usage,
+                                  const std::string& finishReason,
+                                  bool truncated) {
+    std::string meta = "len=" + std::to_string(raw.size());
+    if (!finishReason.empty()) meta += ", finish=" + finishReason;
+    else if (truncated) meta += ", truncated=true";
+    if (!usage.empty()) meta += ", " + usage;
+    if (!parseErr.empty()) meta += ", err=" + parseErr;
+    if (raw.size() <= 420) {
+        return "[" + meta + "] " + raw;
+    }
+    std::string head = truncateUtf8Bytes(raw, 200);
+    size_t tailStart = (raw.size() > 200) ? (raw.size() - 200) : 0;
+    while (tailStart < raw.size() && (static_cast<unsigned char>(raw[tailStart]) & 0xC0) == 0x80) ++tailStart;
+    return "[" + meta + "] head=" + head + " ... tail=" + raw.substr(tailStart);
+}
+
 } // namespace
 
 bool shouldAttachVisionForCloudLookup(const OcrHit& hit,
@@ -313,15 +332,17 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
             }
             visionUser += "\n" + dictGapHint;
 
-            std::string vOut, vErr;
-            bool stage1VisRej = false;
+            std::string vOut, vErr, vUsage, vFinish;
+            bool stage1VisRej = false, vTrunc = false;
+            const int stage1MaxTok = ep.isCloud ? 2048 : 1024;
             if (callChatCompletion(ep.primaryEp, ep.primaryModel, ep.primaryKey,
-                                   visionSys, visionUser, imgPtr, 360,
+                                   visionSys, visionUser, imgPtr, stage1MaxTok,
                                    cfg.ai.timeoutMs, cancelFlag, vOut, vErr,
-                                   true, nullptr, AiJsonSchemaKind::VisionStage1, nullptr, &stage1VisRej)) {
-                std::string vj = extractJsonFromLlmOutput(vOut);
+                                   true, nullptr, AiJsonSchemaKind::VisionStage1,
+                                   &vUsage, &stage1VisRej, &vTrunc, &vFinish)) {
                 JsonValue vo;
-                if (!vj.empty() && JsonValue::parse(vj, vo) && vo.isObject()) {
+                std::string vParseErr;
+                if (parseLlmJsonObject(vOut, vo, &vParseErr) && vo.isObject()) {
                     stage1Succeeded = true;
                     bool hasW = vo.has("word") && vo.get("word").isString();
                     std::string rawW = hasW ? vo.get("word").asString() : "";
@@ -355,6 +376,9 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
                         stage1InSentence = true;
                         refined.sentence = s;
                     }
+                } else {
+                    logWarn("Unparseable stage-1 vision output: " +
+                            formatUnparseableDiag(vOut, vParseErr, vUsage, vFinish, vTrunc));
                 }
             } else {
                 stage1Err = std::move(vErr);
@@ -404,18 +428,26 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
             std::string ctxOnlyUser = "Target word: " + refined.word + "\nContext type: Standalone UI label / menu / icon (not in a sentence).\n" + dictGapHint;
             if (!screenContextBlock.empty()) ctxOnlyUser += "\n" + screenContextBlock;
 
-            std::string tOut, tErr;
-            if (callChatCompletion(callEp, callMd, callKey, ctxOnlySys, ctxOnlyUser, nullptr, 320,
+            std::string tOut, tErr, tUsage, tFinish;
+            bool tTrunc = false;
+            if (callChatCompletion(callEp, callMd, callKey, ctxOnlySys, ctxOnlyUser, nullptr, 1024,
                                    cfg.ai.timeoutMs, cancelFlag, tOut, tErr, true,
-                                   nullptr, AiJsonSchemaKind::HoverExplain)) {
-                if (parseAiExplainJson(tOut, refined, res)) {
+                                   nullptr, AiJsonSchemaKind::HoverExplain, &tUsage, nullptr, &tTrunc, &tFinish)) {
+                std::string parseErr;
+                auto st = parseAiExplainJsonDetailed(tOut, refined, res, &parseErr);
+                if (st == LlmJsonParseStatus::Ok || st == LlmJsonParseStatus::OkSalvaged) {
                     if (res.phonetic.empty() && !stage1Phonetic.empty()) res.phonetic = stage1Phonetic;
                     if (res.lemma.empty() && !stage1Lemma.empty()) res.lemma = stage1Lemma;
                     if (res.dictDef.empty() && !stage1DictDef.empty()) res.dictDef = stage1DictDef;
                     res.providerLabel = useDedicatedMt
                         ? formatProviderLabel(ep.sourceTag + " · " + callMd, ep.sourceTag) : splitLabel;
+                } else if (st == LlmJsonParseStatus::EmptyResponse) {
+                    res.errorMessage = "No readable word at cursor";
                 } else {
-                    res.errorMessage = "Could not parse context JSON";
+                    logWarn("Unparseable context output: " +
+                            formatUnparseableDiag(tOut, parseErr, tUsage, tFinish, tTrunc));
+                    res.errorMessage = tTrunc ? "Model response truncated before JSON completed"
+                                              : "Could not parse context JSON";
                 }
             } else {
                 res.errorMessage = tErr;
@@ -432,7 +464,7 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
 
             std::string tOut, tErr;
             if (callChatCompletion(ep.transEp, ep.transModel, ep.transKey,
-                                   "", mtUser, nullptr, 640, cfg.ai.timeoutMs, cancelFlag, tOut, tErr, false)) {
+                                   "", mtUser, nullptr, 1536, cfg.ai.timeoutMs, cancelFlag, tOut, tErr, false)) {
                 std::string cleanTrans = stripThinkBlocks(tOut);
                 if (cleanTrans.size() >= 2 && cleanTrans.front() == '"' && cleanTrans.back() == '"') {
                     cleanTrans = trimAscii(cleanTrans.substr(1, cleanTrans.size() - 2));
@@ -484,12 +516,27 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
             std::string transUser = "Target word: " + refined.word + "\nSentence: " + markedSrc + "\n" + dictGapHint;
             if (!screenContextBlock.empty()) transUser += "\n" + screenContextBlock;
 
-            std::string tOut, tErr;
-            if (callChatCompletion(ep.transEp, ep.transModel, ep.transKey,
-                                   transSys, transUser, nullptr, 1100, cfg.ai.timeoutMs, cancelFlag, tOut, tErr, true,
-                                   nullptr, AiJsonSchemaKind::WordExplain)) {
+            std::string tOut, tErr, tUsage, tFinish;
+            bool tTrunc = false;
+            int transMaxTok = ep.isCloud ? 4096 : 2048;
+            for (int tryIdx = 0; tryIdx < 2; ++tryIdx) {
+                tOut.clear(); tErr.clear(); tUsage.clear(); tFinish.clear(); tTrunc = false;
+                if (!callChatCompletion(ep.transEp, ep.transModel, ep.transKey,
+                                        transSys, transUser, nullptr, transMaxTok, cfg.ai.timeoutMs, cancelFlag,
+                                        tOut, tErr, true, nullptr, AiJsonSchemaKind::WordExplain,
+                                        &tUsage, nullptr, &tTrunc, &tFinish)) {
+                    res.errorMessage = tErr;
+                    break;
+                }
                 refined.sentence = plainRefinedSentence;
-                if (parseAiExplainJson(tOut, refined, res)) {
+                std::string parseErr;
+                auto st = parseAiExplainJsonDetailed(tOut, refined, res, &parseErr);
+                if (st == LlmJsonParseStatus::Ok || st == LlmJsonParseStatus::OkSalvaged) {
+                    if (st == LlmJsonParseStatus::OkSalvaged) {
+                        logInfo("Recovered truncated/partial translator JSON (" +
+                                (tFinish.empty() ? "partial" : ("finish=" + tFinish)) +
+                                (tUsage.empty() ? "" : (", " + tUsage)) + ")");
+                    }
                     if (res.contextMeaning.empty() && !stage1ContextMeaning.empty()) {
                         res.contextMeaning = stage1ContextMeaning;
                     }
@@ -497,12 +544,20 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
                     if (res.lemma.empty() && !stage1Lemma.empty()) res.lemma = stage1Lemma;
                     if (res.dictDef.empty() && !stage1DictDef.empty()) res.dictDef = stage1DictDef;
                     res.providerLabel = splitLabel;
-                } else {
-                    logWarn("Unparseable translator output: " + tOut.substr(0, 240));
-                    res.errorMessage = "Could not parse translation JSON";
+                    break;
                 }
-            } else {
-                res.errorMessage = tErr;
+                if (st == LlmJsonParseStatus::InvalidJson && tTrunc && tryIdx == 0 &&
+                    !(cancelFlag && cancelFlag->load()) && elapsedMsSince(t0) + 2500.0 < cfg.ai.timeoutMs) {
+                    logInfo("Translator JSON truncated (" + tFinish + "); retrying once with larger token limit");
+                    transMaxTok = ep.isCloud ? 8192 : 3072;
+                    res = AiExplainResult{};
+                    continue;
+                }
+                logWarn("Unparseable translator output: " +
+                        formatUnparseableDiag(tOut, parseErr, tUsage, tFinish, tTrunc));
+                res.errorMessage = tTrunc ? "Model response truncated before JSON completed"
+                                          : "Could not parse translation JSON";
+                break;
             }
         }
     } else {
@@ -560,28 +615,65 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
                 if (!screenContextBlock.empty()) userPrompt += "\n" + screenContextBlock;
             }
 
-            std::string llmText, err;
-            usageSummary.clear();
             const bool smallGlyphBox = !ocrHit.wordRect.empty() && ocrHit.wordRect.height() <= 24;
             const bool needMediumDetail = ocrHit.word.empty() || ocrLowConfidence || smallGlyphBox ||
                                           !ocrHit.visualGlyphHint.empty();
             const char* imgDetail = (ep.isCloud && useImg && !needMediumDetail) ? "low" : nullptr;
-            const int maxOutToks = ep.isCloud ? 1100 : 1200;
-            if (callChatCompletion(ep.primaryEp, ep.primaryModel, ep.primaryKey,
-                                   sysPrompt, userPrompt, useImg, maxOutToks, cfg.ai.timeoutMs,
-                                   cancelFlag, llmText, err, true, imgDetail,
-                                   AiJsonSchemaKind::HoverExplain, &usageSummary, &outVisRejected)) {
-                if (parseAiExplainJson(llmText, ocrHit, res)) {
+            int maxOutToks = ep.isCloud ? 4096 : 2048;
+            for (int tryIdx = 0; tryIdx < 2; ++tryIdx) {
+                std::string llmText, err, finishReason;
+                bool truncated = false;
+                usageSummary.clear();
+                if (!callChatCompletion(ep.primaryEp, ep.primaryModel, ep.primaryKey,
+                                        sysPrompt, userPrompt, useImg, maxOutToks, cfg.ai.timeoutMs,
+                                        cancelFlag, llmText, err, true, imgDetail,
+                                        AiJsonSchemaKind::HoverExplain, &usageSummary, &outVisRejected,
+                                        &truncated, &finishReason)) {
+                    res.errorMessage = err;
+                    return false;
+                }
+                std::string parseErr;
+                auto st = parseAiExplainJsonDetailed(llmText, ocrHit, res, &parseErr);
+                if (st == LlmJsonParseStatus::Ok || st == LlmJsonParseStatus::OkSalvaged) {
+                    if (st == LlmJsonParseStatus::OkSalvaged) {
+                        logInfo("Recovered truncated/partial model JSON (" +
+                                (finishReason.empty() ? "partial" : ("finish=" + finishReason)) +
+                                (usageSummary.empty() ? "" : (", " + usageSummary)) + ")");
+                    }
                     res.providerLabel = formatProviderLabel(
                         ep.sourceTag + " · " + ep.primaryModel,
                         ep.isCloud ? ep.sourceTag : (useImg ? (ep.sourceTag + " VLM") : ep.sourceTag));
                     return true;
                 }
-                logWarn("Unparseable model output: " + llmText.substr(0, 240));
-                res.errorMessage = "Could not parse model JSON output";
+                if (st == LlmJsonParseStatus::EmptyResponse) {
+                    if (ocrHit.word.empty()) {
+                        logInfo("AI vision reported no readable word at cursor");
+                        res.ok = true;
+                        res.word.clear();
+                        res.providerLabel = formatProviderLabel(
+                            ep.sourceTag + " · " + ep.primaryModel,
+                            ep.isCloud ? ep.sourceTag : (useImg ? (ep.sourceTag + " VLM") : ep.sourceTag));
+                        return true;
+                    }
+                    res.errorMessage = "No readable word at cursor";
+                    return false;
+                }
+                if (truncated && tryIdx == 0 && !(cancelFlag && cancelFlag->load()) &&
+                    elapsedMsSince(t0) + 2500.0 < cfg.ai.timeoutMs) {
+                    logInfo("AI JSON truncated (" +
+                            (finishReason.empty() ? "length" : finishReason) +
+                            (usageSummary.empty() ? "" : (", " + usageSummary)) +
+                            "); retrying once with larger token limit");
+                    maxOutToks = ep.isCloud ? 8192 : 3072;
+                    res = AiExplainResult{};
+                    continue;
+                }
+                logWarn("Unparseable model output: " +
+                        formatUnparseableDiag(llmText, parseErr, usageSummary, finishReason, truncated));
+                res.errorMessage = truncated ? "Model response truncated before JSON completed"
+                                             : "Could not parse model JSON output";
                 return false;
             }
-            res.errorMessage = err;
             return false;
         };
 
@@ -662,7 +754,7 @@ AiExplainResult AiClient::explainOrTranslateText(const AppConfig& cfg,
             trimmed;
         std::string llmText, err;
         if (callChatCompletion(endpoint, model, apiKey, "", mtPrompt,
-                               nullptr, 640, cfg.ai.timeoutMs, cancelFlag, llmText, err, false)) {
+                               nullptr, 1536, cfg.ai.timeoutMs, cancelFlag, llmText, err, false)) {
             res.ok = true;
             res.sentence.text = trimmed;
             res.translation.text = stripThinkBlocks(llmText);
@@ -699,8 +791,9 @@ AiExplainResult AiClient::explainOrTranslateText(const AppConfig& cfg,
         std::string llmText, err, usageSummary;
         const AiJsonSchemaKind textSchema = looksLikeSentence
             ? AiJsonSchemaKind::SentenceTranslate : AiJsonSchemaKind::WordExplain;
+        const int textMaxTok = ep.isCloud ? 4096 : 2048;
         if (callChatCompletion(endpoint, model, apiKey, sysPrompt, userPrompt,
-                               nullptr, 1150, cfg.ai.timeoutMs, cancelFlag, llmText, err, true,
+                               nullptr, textMaxTok, cfg.ai.timeoutMs, cancelFlag, llmText, err, true,
                                nullptr, textSchema, &usageSummary)) {
             OcrHit synthetic;
             synthetic.word = looksLikeSentence ? "" : trimmed;
@@ -826,7 +919,7 @@ AiClient::ParagraphTranslateResult AiClient::translateParagraphStream(
         req.endpoint = endpoint;
         req.model = model;
         req.apiKey = apiKey;
-        req.maxTokens = 1400;
+        req.maxTokens = ep.isCloud ? 4096 : 2048;
         req.timeoutMs = std::max(cfg.ai.timeoutMs, 25000);
         req.cancelFlag = cancelFlag;
         req.schema = AiJsonSchemaKind::None;

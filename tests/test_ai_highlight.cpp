@@ -1,6 +1,7 @@
 #include "test_harness.h"
 
 #include "ai/ai_client.h"
+#include "ai/ai_internal.h"
 #include "common/json_lite.h"
 #include "common/types.h"
 #include "dict/phonetic_utils.h"
@@ -565,5 +566,92 @@ void testBidirectionalWordAlignments() {
         EXPECT_EQ(res.alignments.size(), static_cast<size_t>(3));
         EXPECT_EQ(sliceSpans(res.sentence.text, res.alignments[0].sourceSpans), std::string("Cherry blossoms"));
         EXPECT_EQ(sliceSpans(res.translation.text, res.alignments[0].translationSpans), std::string("\xE6\xA8\xB1\xE8\x8A\xB1"));
+    }
+
+    // 7) Resilient LLM JSON decoding: truncated alignments, tail garbage, bad escapes, trailing commas, empty Vision
+    {
+        using namespace hoverdict::ai_detail;
+        OcrHit glyphHit;
+        glyphHit.found = true;
+        glyphHit.word = "glyph";
+        glyphHit.sentence = "Add local CJK pixel-stroke glyph matcher.";
+        glyphHit.hasSentenceContext = true;
+
+        // 7a. Truncated mid-alignments (MAX_TOKENS): lossless recovery of all core fields + completed alignments
+        const std::string truncAlign =
+            "{\n"
+            "  \"word\": \"glyph\",\n"
+            "  \"phonetic\": \"\xC9\xA1l\xC9\xAA" "f\",\n"
+            "  \"lemma\": \"\",\n"
+            "  \"dict_def\": \"\",\n"
+            "  \"context_meaning\": \"\xE5\xAD\x97\xE5\xBD\xA2\",\n"
+            "  \"in_sentence\": true,\n"
+            "  \"sentence\": \"Add local CJK pixel-stroke [[glyph]] matcher.\",\n"
+            "  \"translation\": \"\xE6\xB7\xBB\xE5\x8A\xA0\xE6\x9C\xAC\xE5\x9C\xB0 CJK \xE5\x83\x8F\xE7\xB4\xA0\xE7\xAC\x94\xE7\x94\xBB[[\xE5\xAD\x97\xE5\xBD\xA2]]\xE5\x8C\xB9\xE9\x85\x8D\xE5\x99\xA8\xE3\x80\x82\",\n"
+            "  \"highlight_in_translation\": \"\xE5\xAD\x97\xE5\xBD\xA2\",\n"
+            "  \"alignments\": [\n"
+            "    {\"s\": \"Add\", \"t\": \"\xE6\xB7\xBB\xE5\x8A\xA0\"},\n"
+            "    {\"s\": \"glyph\", \"t\": \"\xE5\xAD\x97\xE5\xBD\xA2\"},\n"
+            "    {\"s\": \"matcher\", \"t\": \"\xE5\x8C\xB9";
+        AiExplainResult resAlign;
+        std::string diag;
+        EXPECT_TRUE(parseAiExplainJsonDetailed(truncAlign, glyphHit, resAlign, &diag) == LlmJsonParseStatus::OkSalvaged);
+        EXPECT_TRUE(resAlign.ok);
+        EXPECT_EQ(resAlign.word, std::string("glyph"));
+        EXPECT_EQ(extractFirstHl(resAlign.translation), std::string("\xE5\xAD\x97\xE5\xBD\xA2"));
+        EXPECT_TRUE(resAlign.alignments.size() >= 2);
+
+        // 7b. Truncated inside highlight_in_translation after translation finished -> salvaged cleanly
+        const std::string truncHl =
+            R"({"word":"glyph","context_meaning":"字形","in_sentence":true,"sentence":"Add [[glyph]] matcher.","translation":"添加[[字形]]匹配器。","highlight_in_translation":"字)";
+        AiExplainResult resHl;
+        EXPECT_TRUE(parseAiExplainJsonDetailed(truncHl, glyphHit, resHl) == LlmJsonParseStatus::OkSalvaged);
+        EXPECT_EQ(extractFirstHl(resHl.translation), std::string("\xE5\xAD\x97\xE5\xBD\xA2"));
+
+        // 7c. Truncated BEFORE translation finishes (mid-sentence or mid-translation) -> MUST reject so caller retries!
+        const std::string truncBeforeTrans =
+            "{\n"
+            "  \"word\": \"glyph\",\n"
+            "  \"phonetic\": \"\xC9\xA1l\xC9\xAA" "f\",\n"
+            "  \"context_meaning\": \"\xE5\xAD\x97\xE5\xBD\xA2\",\n"
+            "  \"in_sentence\": true,\n"
+            "  \"sentence\": \"Add local CJK pixel-stroke glyph m";
+        AiExplainResult resEarlyCut;
+        EXPECT_TRUE(parseAiExplainJsonDetailed(truncBeforeTrans, glyphHit, resEarlyCut, &diag) == LlmJsonParseStatus::InvalidJson);
+
+        const std::string truncMidTrans =
+            R"({"word":"glyph","context_meaning":"字形","in_sentence":true,"sentence":"Add [[glyph]] matcher.","translation":"添加字)";
+        AiExplainResult resMidTrans;
+        EXPECT_TRUE(parseAiExplainJsonDetailed(truncMidTrans, glyphHit, resMidTrans) == LlmJsonParseStatus::InvalidJson);
+
+        // 7d. Local 4B tail garbage after completed translation -> salvaged cleanly
+        const std::string tailGarbage =
+            R"({"word":"ubiquitous","sentence":"Networks are ubiquitous across cities.","translation":"网络已[[遍布]]各大城市。", "Why is this )";
+        OcrHit ubiHit; ubiHit.found = true; ubiHit.word = "ubiquitous"; ubiHit.sentence = "Networks are ubiquitous across cities.";
+        AiExplainResult resTail;
+        EXPECT_TRUE(parseAiExplainJsonDetailed(tailGarbage, ubiHit, resTail) == LlmJsonParseStatus::OkSalvaged);
+        EXPECT_EQ(resTail.word, std::string("ubiquitous"));
+        EXPECT_EQ(extractFirstHl(resTail.translation), std::string("\xE9\x81\x8D\xE5\xB8\x83"));
+
+        // 7e. Invalid escape sequences (Windows paths C:\users & src\ocr) + trailing commas + preamble {note}
+        const std::string messyNonSchema =
+            "Note {format}: \n```json\n"
+            "{\"word\":\"glyph\",\"context_meaning\":\"字形\",\"in_sentence\":true,"
+            "\"sentence\":\"Check C:\\users\\dev\\src\\ocr\\[[glyph]].cpp with \\alpha.\","
+            "\"translation\":\"检查 C:\\users\\dev\\src\\ocr\\[[\xE5\xAD\x97\xE5\xBD\xA2]].cpp 中的 \\alpha。\","
+            "\"highlight_in_translation\":\"\xE5\xAD\x97\xE5\xBD\xA2\","
+            "\"alignments\":[{\"s\":\"glyph\",\"t\":\"\xE5\xAD\x97\xE5\xBD\xA2\",},],}\n```";
+        AiExplainResult resMessy;
+        EXPECT_TRUE(parseAiExplainJsonDetailed(messyNonSchema, glyphHit, resMessy) == LlmJsonParseStatus::Ok);
+        EXPECT_TRUE(resMessy.sentence.text.find("C:\\users\\dev\\src\\ocr\\glyph.cpp") != std::string::npos);
+        EXPECT_TRUE(resMessy.sentence.text.find("\\alpha") != std::string::npos);
+        EXPECT_EQ(extractFirstHl(resMessy.translation), std::string("\xE5\xAD\x97\xE5\xBD\xA2"));
+
+        // 7f. Valid all-empty Vision JSON reports EmptyResponse (distinct from InvalidJson), while bool wrapper stays false
+        OcrHit blankHit;
+        AiExplainResult resEmpty;
+        const std::string emptyVision = R"({"word":"","sentence":"","translation":"","highlight_in_translation":"","context_meaning":""})";
+        EXPECT_TRUE(parseAiExplainJsonDetailed(emptyVision, blankHit, resEmpty) == LlmJsonParseStatus::EmptyResponse);
+        EXPECT_TRUE(!parseAiExplainJson(emptyVision, blankHit, resEmpty));
     }
 }

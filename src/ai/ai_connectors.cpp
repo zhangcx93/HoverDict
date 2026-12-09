@@ -419,6 +419,7 @@ JsonValue buildGeminiResponseSchema(ai_detail::AiJsonSchemaKind kind) {
             itemSchema["required"] = std::move(itemReq);
             itemSchema["propertyOrdering"] = std::move(itemOrder);
             f["type"] = "ARRAY";
+            f["maxItems"] = 48;
             f["items"] = std::move(itemSchema);
         } else {
             f["type"] = "STRING";
@@ -750,7 +751,8 @@ std::string extractApiErrorMessage(int statusCode, const std::string& responseBo
 JsonValue buildGeminiNativePayload(const ChatCallRequest& req,
                                    bool omitThinking,
                                    bool omitMediaRes,
-                                   bool omitSchema) {
+                                   bool omitSchema,
+                                   int minMaxTokens) {
     JsonValue payload = JsonValue::object();
 
     if (!req.systemPrompt.empty()) {
@@ -787,7 +789,7 @@ JsonValue buildGeminiNativePayload(const ChatCallRequest& req,
 
     JsonValue genCfg = JsonValue::object();
     genCfg["temperature"] = (req.schema == AiJsonSchemaKind::None) ? 0.3 : 0.1;
-    genCfg["maxOutputTokens"] = req.maxTokens;
+    genCfg["maxOutputTokens"] = std::max(req.maxTokens, minMaxTokens);
 
     if (req.schema != AiJsonSchemaKind::None) {
         genCfg["responseMimeType"] = "application/json";
@@ -863,7 +865,10 @@ JsonValue buildOpenAiCompatiblePayload(const ChatCallRequest& req,
     }
 
     if (req.schema != AiJsonSchemaKind::None && !omitResponseFormat) {
-        if (kind == CloudConnectorKind::OpenAiNative && !omitJsonSchema &&
+        const bool supportsStrictJsonSchema =
+            (kind == CloudConnectorKind::OpenAiNative) ||
+            (kind == CloudConnectorKind::GenericOpenAi && isLocalEndpointUrl(req.endpoint));
+        if (supportsStrictJsonSchema && !omitJsonSchema &&
             req.schema != AiJsonSchemaKind::GenericJson) {
             JsonValue fmt = buildOpenAiJsonSchemaResponseFormat(req.schema);
             if (fmt.isObject()) payload["response_format"] = std::move(fmt);
@@ -953,20 +958,28 @@ JsonValue buildOllamaNativePayload(const ChatCallRequest& req,
 bool parseGeminiNativeResponse(const std::string& body,
                                std::string& outText,
                                std::string& outUsage,
-                               std::string& outErr) {
+                               std::string& outErr,
+                               bool* outThinkingConsumed,
+                               bool* outTruncated,
+                               std::string* outFinishReason) {
     outText.clear();
     outUsage.clear();
+    if (outThinkingConsumed) *outThinkingConsumed = false;
+    if (outTruncated) *outTruncated = false;
+    if (outFinishReason) outFinishReason->clear();
     JsonValue root;
     if (!JsonValue::parse(body, root) || !root.isObject()) {
         outErr = "Invalid JSON response from Gemini API";
         return false;
     }
 
+    int thoughtTok = 0;
     if (root.has("usageMetadata") && root.get("usageMetadata").isObject()) {
         const auto& um = root.get("usageMetadata");
         int inTok = um.get("promptTokenCount").asInt(0);
         int outTok = um.get("candidatesTokenCount").asInt(0);
         int cachedTok = um.get("cachedContentTokenCount").asInt(0);
+        thoughtTok = um.get("thoughtsTokenCount").asInt(0);
         int imgTok = 0;
         if (um.has("promptTokensDetails") && um.get("promptTokensDetails").isArray()) {
             for (const auto& d : um.get("promptTokensDetails").asArray()) {
@@ -975,10 +988,11 @@ bool parseGeminiNativeResponse(const std::string& body,
                 }
             }
         }
-        if (inTok > 0 || outTok > 0) {
+        if (inTok > 0 || outTok > 0 || thoughtTok > 0) {
             outUsage = "in=" + std::to_string(inTok);
             if (imgTok > 0) outUsage += "(img=" + std::to_string(imgTok) + ")";
             outUsage += " out=" + std::to_string(outTok);
+            if (thoughtTok > 0) outUsage += " think=" + std::to_string(thoughtTok);
             if (cachedTok > 0) outUsage += " cached=" + std::to_string(cachedTok);
         }
     }
@@ -993,17 +1007,28 @@ bool parseGeminiNativeResponse(const std::string& body,
         return false;
     }
 
-    const auto& parts = cands.asArray()[0].get("content").get("parts");
+    const auto& cand0 = cands.asArray()[0];
+    std::string finish = cand0.get("finishReason").asString();
+    if (outFinishReason) *outFinishReason = finish;
+    if (outTruncated) *outTruncated = (finish == "MAX_TOKENS");
+
+    bool sawThoughtPart = false;
+    const auto& parts = cand0.get("content").get("parts");
     if (parts.isArray()) {
         for (const auto& p : parts.asArray()) {
             if (!p.isObject()) continue;
-            if (p.get("thought").asBool(false)) continue; // Skip internal thinking traces if emitted
+            if (p.get("thought").asBool(false)) {
+                sawThoughtPart = true;
+                continue; // Skip internal thinking traces if emitted
+            }
             const std::string& t = p.get("text").asString();
             if (!t.empty()) outText += t;
         }
     }
     if (outText.empty()) {
-        std::string finish = cands.asArray()[0].get("finishReason").asString();
+        if ((sawThoughtPart || thoughtTok > 0 || finish == "MAX_TOKENS") && outThinkingConsumed) {
+            *outThinkingConsumed = true;
+        }
         outErr = finish.empty() ? "Empty content from Gemini" : ("Empty content from Gemini (" + finish + ")");
         return false;
     }
@@ -1014,10 +1039,14 @@ bool parseOpenAiChatResponse(const std::string& body,
                              std::string& outText,
                              std::string& outUsage,
                              std::string& outErr,
-                             bool* outThinkingConsumed) {
+                             bool* outThinkingConsumed,
+                             bool* outTruncated,
+                             std::string* outFinishReason) {
     outText.clear();
     outUsage.clear();
     if (outThinkingConsumed) *outThinkingConsumed = false;
+    if (outTruncated) *outTruncated = false;
+    if (outFinishReason) outFinishReason->clear();
     JsonValue root;
     if (!JsonValue::parse(body, root) || !root.isObject()) {
         outErr = "Invalid JSON response from model endpoint";
@@ -1043,7 +1072,12 @@ bool parseOpenAiChatResponse(const std::string& body,
         outErr = "Model response missing choices";
         return false;
     }
-    const auto& msg = choices.asArray()[0].get("message");
+    const auto& ch0 = choices.asArray()[0];
+    std::string finish = ch0.get("finish_reason").asString();
+    if (outFinishReason) *outFinishReason = finish;
+    if (outTruncated) *outTruncated = (finish == "length");
+
+    const auto& msg = ch0.get("message");
     outText = msg.get("content").asString();
     if (outText.empty()) {
         const bool hasReasoning = !msg.get("reasoning").asString().empty() ||
@@ -1063,10 +1097,14 @@ bool parseOllamaNativeResponse(const std::string& body,
                                std::string& outText,
                                std::string& outUsage,
                                std::string& outErr,
-                               bool* outThinkingConsumed) {
+                               bool* outThinkingConsumed,
+                               bool* outTruncated,
+                               std::string* outFinishReason) {
     outText.clear();
     outUsage.clear();
     if (outThinkingConsumed) *outThinkingConsumed = false;
+    if (outTruncated) *outTruncated = false;
+    if (outFinishReason) outFinishReason->clear();
     JsonValue root;
     if (!JsonValue::parse(body, root) || !root.isObject()) {
         outErr = "Invalid JSON response from Ollama";
@@ -1081,6 +1119,10 @@ bool parseOllamaNativeResponse(const std::string& body,
     if (inTok > 0 || outTok > 0) {
         outUsage = "in=" + std::to_string(inTok) + " out=" + std::to_string(outTok);
     }
+    std::string doneReason = root.get("done_reason").asString();
+    if (outFinishReason) *outFinishReason = doneReason;
+    if (outTruncated) *outTruncated = (doneReason == "length");
+
     if (!root.has("message") || !root.get("message").isObject()) {
         outErr = "Ollama response missing message";
         return false;
@@ -1150,7 +1192,8 @@ ChatCallResponse executeChatCompletion(const ChatCallRequest& req) {
 
     auto buildBody = [&]() -> std::string {
         if (kind == CloudConnectorKind::GeminiNative) {
-            return buildGeminiNativePayload(req, caps.omitReasoningEffort, caps.omitMediaResolution, caps.omitJsonSchema).dump();
+            return buildGeminiNativePayload(req, caps.omitReasoningEffort, caps.omitMediaResolution,
+                                            caps.omitJsonSchema, minOutputTokens).dump();
         }
         if (kind == CloudConnectorKind::OllamaNative) {
             const bool sendThink = shouldSendOllamaThink();
@@ -1280,7 +1323,9 @@ ChatCallResponse executeChatCompletion(const ChatCallRequest& req) {
                     forceOaiReasoning = nullptr;
                     EndpointCapCache::instance().markOmitReasoning(capKey);
                     modified = true;
-                } else if (kind == CloudConnectorKind::OpenAiNative && !caps.omitJsonSchema &&
+                } else if ((kind == CloudConnectorKind::OpenAiNative ||
+                            (kind == CloudConnectorKind::GenericOpenAi && isLocal)) &&
+                           !caps.omitJsonSchema &&
                            req.schema != AiJsonSchemaKind::None && req.schema != AiJsonSchemaKind::GenericJson) {
                     caps.omitJsonSchema = true;
                     EndpointCapCache::instance().markOmitJsonSchema(capKey);
@@ -1300,13 +1345,18 @@ ChatCallResponse executeChatCompletion(const ChatCallRequest& req) {
 
         if (resp.ok()) {
             bool thinkingConsumed = false;
+            bool truncated = false;
+            std::string finishReason;
             bool parsed = false;
             if (kind == CloudConnectorKind::GeminiNative) {
-                parsed = parseGeminiNativeResponse(resp.body, out.assistantText, out.usageSummary, out.error);
+                parsed = parseGeminiNativeResponse(resp.body, out.assistantText, out.usageSummary, out.error,
+                                                   &thinkingConsumed, &truncated, &finishReason);
             } else if (kind == CloudConnectorKind::OllamaNative) {
-                parsed = parseOllamaNativeResponse(resp.body, out.assistantText, out.usageSummary, out.error, &thinkingConsumed);
+                parsed = parseOllamaNativeResponse(resp.body, out.assistantText, out.usageSummary, out.error,
+                                                   &thinkingConsumed, &truncated, &finishReason);
             } else {
-                parsed = parseOpenAiChatResponse(resp.body, out.assistantText, out.usageSummary, out.error, &thinkingConsumed);
+                parsed = parseOpenAiChatResponse(resp.body, out.assistantText, out.usageSummary, out.error,
+                                                 &thinkingConsumed, &truncated, &finishReason);
             }
             // If a thinking model exhausted max_tokens/num_predict on hidden reasoning and returned empty content,
             // retry once with thinking disabled (or larger output budget if thinking cannot be turned off).
@@ -1315,17 +1365,19 @@ ChatCallResponse executeChatCompletion(const ChatCallRequest& req) {
                 uint64_t nowTk = GetTickCount64();
                 if (nowTk + 1500 < overallDeadline) {
                     retriedThinkingBudget = true;
-                    if (kind == CloudConnectorKind::OllamaNative) {
+                    if (kind == CloudConnectorKind::GeminiNative) {
+                        minOutputTokens = std::max(req.maxTokens * 2, 4096);
+                    } else if (kind == CloudConnectorKind::OllamaNative) {
                         if (!shouldSendOllamaThink() && !caps.omitReasoningEffort) {
                             forceOllamaThinkOff = true;
                         } else {
-                            minOutputTokens = std::max(req.maxTokens * 3, 2048);
+                            minOutputTokens = std::max(req.maxTokens * 2, 3072);
                         }
                     } else {
                         if (!caps.omitReasoningEffort && (!forceOaiReasoning || forceOaiReasoning[0] == '\0')) {
                             forceOaiReasoning = "none";
                         } else {
-                            minOutputTokens = std::max(req.maxTokens * 3, 2048);
+                            minOutputTokens = std::max(req.maxTokens * 2, 4096);
                         }
                     }
                     bodyStr = buildBody();
@@ -1334,6 +1386,8 @@ ChatCallResponse executeChatCompletion(const ChatCallRequest& req) {
                 }
             }
             out.ok = parsed;
+            out.truncated = truncated;
+            out.finishReason = std::move(finishReason);
             return out;
         }
 
@@ -1802,8 +1856,12 @@ bool callChatCompletion(const std::string& endpoint,
                         const char* imageDetail,
                         AiJsonSchemaKind schema,
                         std::string* outUsageSummary,
-                        bool* outVisionRejected) {
+                        bool* outVisionRejected,
+                        bool* outTruncated,
+                        std::string* outFinishReason) {
     if (outVisionRejected) *outVisionRejected = false;
+    if (outTruncated) *outTruncated = false;
+    if (outFinishReason) outFinishReason->clear();
     ChatCallRequest req;
     req.endpoint = endpoint;
     req.model = model;
@@ -1820,6 +1878,8 @@ bool callChatCompletion(const std::string& endpoint,
     ChatCallResponse res = executeChatCompletion(req);
     if (outUsageSummary) *outUsageSummary = std::move(res.usageSummary);
     if (outVisionRejected) *outVisionRejected = res.visionRejected;
+    if (outTruncated) *outTruncated = res.truncated;
+    if (outFinishReason) *outFinishReason = std::move(res.finishReason);
     if (!res.ok) {
         outError = std::move(res.error);
         return false;

@@ -462,6 +462,7 @@ void testCloudApiOptimizations() {
                     gc.get("responseSchema").get("properties").has("alignments"));
         const auto& gemAlign = gc.get("responseSchema").get("properties").get("alignments");
         EXPECT_EQ(gemAlign.get("type").asString(), std::string("ARRAY"));
+        EXPECT_EQ(gemAlign.get("maxItems").asInt(0), 48);
         EXPECT_EQ(gemAlign.get("items").get("type").asString(), std::string("OBJECT"));
         EXPECT_TRUE(gemAlign.get("items").get("properties").has("s") &&
                     gemAlign.get("items").get("properties").has("t"));
@@ -508,6 +509,26 @@ void testCloudApiOptimizations() {
         const std::string gemBlocked = R"({"promptFeedback":{"blockReason":"SAFETY"}})";
         EXPECT_TRUE(!parseGeminiNativeResponse(gemBlocked, txt, usage, err));
         EXPECT_TRUE(err.find("SAFETY") != std::string::npos);
+
+        // Gemini MAX_TOKENS truncation + thoughtsTokenCount reporting
+        const std::string gemTrunc = R"({
+            "candidates":[{"content":{"parts":[{"text":"{\"word\":\"glyph\""}]},"finishReason":"MAX_TOKENS"}],
+            "usageMetadata":{"promptTokenCount":500,"candidatesTokenCount":100,"thoughtsTokenCount":900}
+        })";
+        bool thinkUsed = false, truncated = false;
+        std::string finishReason;
+        EXPECT_TRUE(parseGeminiNativeResponse(gemTrunc, txt, usage, err, &thinkUsed, &truncated, &finishReason));
+        EXPECT_TRUE(truncated && !thinkUsed);
+        EXPECT_EQ(finishReason, std::string("MAX_TOKENS"));
+        EXPECT_TRUE(usage.find("think=900") != std::string::npos);
+
+        // Gemini empty text with thoughtsTokenCount sets thinkingConsumed=true for retry
+        const std::string gemEmptyThink = R"({
+            "candidates":[{"content":{"parts":[{"thought":true,"text":"reasoning..."}]},"finishReason":"MAX_TOKENS"}],
+            "usageMetadata":{"promptTokenCount":500,"candidatesTokenCount":0,"thoughtsTokenCount":1100}
+        })";
+        EXPECT_TRUE(!parseGeminiNativeResponse(gemEmptyThink, txt, usage, err, &thinkUsed, &truncated, &finishReason));
+        EXPECT_TRUE(thinkUsed && truncated);
     }
 
     // 4c. OpenAI Native payload (Structured Outputs strict json_schema + GPT-5 reasoning rules)
@@ -530,6 +551,7 @@ void testCloudApiOptimizations() {
         EXPECT_TRUE(!p4o.get("response_format").get("json_schema").get("schema").get("additionalProperties").asBool(true));
         const auto& oaiAlign = p4o.get("response_format").get("json_schema").get("schema").get("properties").get("alignments");
         EXPECT_EQ(oaiAlign.get("type").asString(), std::string("array"));
+        EXPECT_TRUE(!oaiAlign.has("maxItems")); // OpenAI strict json_schema rejects maxItems
         EXPECT_EQ(oaiAlign.get("items").get("type").asString(), std::string("object"));
         EXPECT_TRUE(!oaiAlign.get("items").get("additionalProperties").asBool(true));
         EXPECT_TRUE(oaiAlign.get("items").get("properties").has("s") &&
@@ -568,8 +590,28 @@ void testCloudApiOptimizations() {
 
         const std::string dsResp = R"({"choices":[{"message":{"content":"{\"ok\":true}"}}],"usage":{"prompt_tokens":100,"completion_tokens":20,"prompt_cache_hit_tokens":80}})";
         std::string txt, usage, err;
-        EXPECT_TRUE(parseOpenAiChatResponse(dsResp, txt, usage, err));
+        bool trunc = false;
+        std::string fin;
+        EXPECT_TRUE(parseOpenAiChatResponse(dsResp, txt, usage, err, nullptr, &trunc, &fin));
+        EXPECT_TRUE(!trunc);
         EXPECT_EQ(usage, std::string("in=100 out=20 cached=80"));
+
+        const std::string oaiTruncResp = R"({"choices":[{"message":{"content":"{\"word\":\"x\""},"finish_reason":"length"}]})";
+        EXPECT_TRUE(parseOpenAiChatResponse(oaiTruncResp, txt, usage, err, nullptr, &trunc, &fin));
+        EXPECT_TRUE(trunc && fin == "length");
+
+        // Local llama-server OpenAI endpoint gets json_schema grammar enforcement; generic cloud proxy uses json_object
+        ChatCallRequest localReq;
+        localReq.endpoint = "http://127.0.0.1:18080/v1/chat/completions";
+        localReq.model = "qwen3.5-4b";
+        localReq.userText = "usr";
+        localReq.schema = AiJsonSchemaKind::HoverExplain;
+        JsonValue pLoc = buildOpenAiCompatiblePayload(localReq, CloudConnectorKind::GenericOpenAi);
+        EXPECT_EQ(pLoc.get("response_format").get("type").asString(), std::string("json_schema"));
+
+        localReq.endpoint = "https://openrouter.ai/api/v1/chat/completions";
+        JsonValue pOr = buildOpenAiCompatiblePayload(localReq, CloudConnectorKind::GenericOpenAi);
+        EXPECT_EQ(pOr.get("response_format").get("type").asString(), std::string("json_object"));
     }
 
     // 5. Pool reset is safe even when called multiple times

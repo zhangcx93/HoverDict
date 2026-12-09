@@ -85,6 +85,8 @@ struct ChatCallRequest {
 struct ChatCallResponse {
     bool ok = false;
     bool visionRejected = false;
+    bool truncated = false;
+    std::string finishReason;
     std::string assistantText;
     std::string error;
     std::string usageSummary;
@@ -106,7 +108,8 @@ std::string extractApiErrorMessage(int statusCode, const std::string& responseBo
 JsonValue buildGeminiNativePayload(const ChatCallRequest& req,
                                    bool omitThinking = false,
                                    bool omitMediaRes = false,
-                                   bool omitSchema = false);
+                                   bool omitSchema = false,
+                                   int minMaxTokens = 0);
 JsonValue buildOpenAiCompatiblePayload(const ChatCallRequest& req,
                                        CloudConnectorKind kind,
                                        bool omitReasoning = false,
@@ -124,17 +127,24 @@ JsonValue buildOllamaNativePayload(const ChatCallRequest& req,
 bool parseGeminiNativeResponse(const std::string& body,
                                std::string& outText,
                                std::string& outUsage,
-                               std::string& outErr);
+                               std::string& outErr,
+                               bool* outThinkingConsumed = nullptr,
+                               bool* outTruncated = nullptr,
+                               std::string* outFinishReason = nullptr);
 bool parseOpenAiChatResponse(const std::string& body,
                              std::string& outText,
                              std::string& outUsage,
                              std::string& outErr,
-                             bool* outThinkingConsumed = nullptr);
+                             bool* outThinkingConsumed = nullptr,
+                             bool* outTruncated = nullptr,
+                             std::string* outFinishReason = nullptr);
 bool parseOllamaNativeResponse(const std::string& body,
                                std::string& outText,
                                std::string& outUsage,
                                std::string& outErr,
-                               bool* outThinkingConsumed = nullptr);
+                               bool* outThinkingConsumed = nullptr,
+                               bool* outTruncated = nullptr,
+                               std::string* outFinishReason = nullptr);
 ChatCallResponse executeChatCompletion(const ChatCallRequest& req);
 
 // Stateful <think>...</think> stripper safe across arbitrary streaming chunk boundaries.
@@ -178,6 +188,23 @@ ChatCallResponse executeChatCompletionStream(const ChatCallRequest& req,
 // LLM protocol & prompt helpers (ai_protocol.cpp / ai_connectors.cpp)
 std::string stripThinkBlocks(std::string s);
 double computeOcrWordRelPos(const OcrHit& hit);
+
+enum class LlmJsonParseStatus {
+    Ok = 0,
+    OkSalvaged,     // Recovered valid core fields from a truncated / tail-corrupted JSON object
+    EmptyResponse,  // Valid JSON object where the model intentionally reported no word/content
+    InvalidJson     // Could not extract/parse usable JSON
+};
+
+bool parseLlmJsonObject(const std::string& rawLlm,
+                        JsonValue& outObj,
+                        std::string* outDiagError = nullptr,
+                        bool* outSalvaged = nullptr);
+LlmJsonParseStatus parseAiExplainJsonDetailed(const std::string& rawLlm,
+                                              const OcrHit& ocrHit,
+                                              AiExplainResult& out,
+                                              std::string* outDiagError = nullptr);
+
 bool callChatCompletion(const std::string& endpoint,
                         const std::string& model,
                         const std::string& apiKey,
@@ -193,7 +220,9 @@ bool callChatCompletion(const std::string& endpoint,
                         const char* imageDetail = nullptr,
                         AiJsonSchemaKind schema = AiJsonSchemaKind::GenericJson,
                         std::string* outUsageSummary = nullptr,
-                        bool* outVisionRejected = nullptr);
+                        bool* outVisionRejected = nullptr,
+                        bool* outTruncated = nullptr,
+                        std::string* outFinishReason = nullptr);
 std::string buildPromptExamplesForHover(const std::string& targetLang);
 std::string buildPromptExampleJson(const std::string& targetLang);
 std::string buildAlignmentPromptRule(bool withInSentence);
