@@ -42,6 +42,7 @@ void testDictDownloaderBuilders();
 // OCR (test_ocr.cpp, test_ocr_multilingual.cpp)
 void testSentenceExtraction();
 void testMixedCjkOcrAndHoverPrecision();
+void testCjkGlyphMatcherAndLookAlikes();
 void testMultilingualCodeMathAndFallbackOcr();
 void testScientificIdentifiersAndSentencePreservation();
 

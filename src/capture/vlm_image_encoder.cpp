@@ -11,15 +11,16 @@ namespace hoverdict {
 
 namespace {
 
-void resampleCropBgra(const CapturedImage& img, const RectI& crop,
-                      int dstW, int dstH, std::vector<uint8_t>& buf) {
+void resampleCropBgraInto(const CapturedImage& img, const RectI& crop,
+                          std::vector<uint8_t>& buf, int canvasW,
+                          int dstX, int dstY, int dstW, int dstH) {
     const int cropW = crop.width(), cropH = crop.height();
-    buf.resize(static_cast<size_t>(dstW) * dstH * 4);
     if (dstW == cropW && dstH == cropH) {
         const size_t rowBytes = static_cast<size_t>(cropW) * 4;
         for (int y = 0; y < cropH; ++y) {
             const uint8_t* sRow = img.bgra.data() + (static_cast<size_t>(crop.top + y) * img.width + crop.left) * 4;
-            std::memcpy(buf.data() + static_cast<size_t>(y) * rowBytes, sRow, rowBytes);
+            uint8_t* dRow = buf.data() + (static_cast<size_t>(dstY + y) * canvasW + dstX) * 4;
+            std::memcpy(dRow, sRow, rowBytes);
         }
         return;
     }
@@ -36,17 +37,204 @@ void resampleCropBgra(const CapturedImage& img, const RectI& crop,
             int x0 = std::clamp(static_cast<int>(std::floor(sx)), crop.left, crop.right - 1);
             int x1 = std::min(crop.right - 1, x0 + 1);
             double fx = std::clamp(sx - x0, 0.0, 1.0);
-            const uint8_t* p00 = &img.bgra[(y0 * img.width + x0) * 4];
-            const uint8_t* p10 = &img.bgra[(y0 * img.width + x1) * 4];
-            const uint8_t* p01 = &img.bgra[(y1 * img.width + x0) * 4];
-            const uint8_t* p11 = &img.bgra[(y1 * img.width + x1) * 4];
-            uint8_t* dst = &buf[(y * dstW + x) * 4];
+            const uint8_t* p00 = &img.bgra[(static_cast<size_t>(y0) * img.width + x0) * 4];
+            const uint8_t* p10 = &img.bgra[(static_cast<size_t>(y0) * img.width + x1) * 4];
+            const uint8_t* p01 = &img.bgra[(static_cast<size_t>(y1) * img.width + x0) * 4];
+            const uint8_t* p11 = &img.bgra[(static_cast<size_t>(y1) * img.width + x1) * 4];
+            uint8_t* dst = &buf[(static_cast<size_t>(dstY + y) * canvasW + (dstX + x)) * 4];
             for (int c = 0; c < 3; ++c) {
                 double v = (1 - fx) * (1 - fy) * p00[c] + fx * (1 - fy) * p10[c] +
                            (1 - fx) * fy * p01[c] + fx * fy * p11[c];
                 dst[c] = static_cast<uint8_t>(std::clamp(v, 0.0, 255.0));
             }
             dst[3] = 255;
+        }
+    }
+}
+
+void resampleCropBgra(const CapturedImage& img, const RectI& crop,
+                      int dstW, int dstH, std::vector<uint8_t>& buf) {
+    buf.resize(static_cast<size_t>(dstW) * dstH * 4);
+    resampleCropBgraInto(img, crop, buf, dstW, 0, 0, dstW, dstH);
+}
+
+inline double catmullRomWeight(double t) {
+    t = std::abs(t);
+    if (t < 1.0) return (1.5 * t - 2.5) * t * t + 1.0;
+    if (t < 2.0) return ((-0.5 * t + 2.5) * t - 4.0) * t + 2.0;
+    return 0.0;
+}
+
+// Separable Catmull-Rom bicubic upscale for crisp magnified glyph strokes.
+void resampleCropCatmullRomInto(const CapturedImage& img, const RectI& crop,
+                                std::vector<uint8_t>& buf, int canvasW,
+                                int dstX, int dstY, int dstW, int dstH) {
+    const int cropW = crop.width(), cropH = crop.height();
+    if (cropW <= 0 || cropH <= 0 || dstW <= 0 || dstH <= 0) return;
+
+    const double scaleX = static_cast<double>(dstW) / cropW;
+    const double scaleY = static_cast<double>(dstH) / cropH;
+
+    std::vector<float> tmp(static_cast<size_t>(dstW) * cropH * 3);
+    for (int x = 0; x < dstW; ++x) {
+        const double sx = (x + 0.5) / scaleX - 0.5;
+        const int ix0 = static_cast<int>(std::floor(sx)) - 1;
+        double ws[4];
+        double wsum = 0.0;
+        for (int k = 0; k < 4; ++k) {
+            ws[k] = catmullRomWeight(sx - (ix0 + k));
+            wsum += ws[k];
+        }
+        const double invW = (wsum > 1e-9) ? (1.0 / wsum) : 1.0;
+        int cxs[4];
+        for (int k = 0; k < 4; ++k) {
+            cxs[k] = std::clamp(crop.left + std::clamp(ix0 + k, 0, cropW - 1), 0, img.width - 1);
+            ws[k] *= invW;
+        }
+        for (int y = 0; y < cropH; ++y) {
+            const int sy = std::clamp(crop.top + y, 0, img.height - 1);
+            const uint8_t* row = img.bgra.data() + static_cast<size_t>(sy) * img.width * 4;
+            double c0 = 0.0, c1 = 0.0, c2 = 0.0;
+            for (int k = 0; k < 4; ++k) {
+                const uint8_t* p = row + static_cast<size_t>(cxs[k]) * 4;
+                c0 += p[0] * ws[k];
+                c1 += p[1] * ws[k];
+                c2 += p[2] * ws[k];
+            }
+            float* tp = &tmp[(static_cast<size_t>(y) * dstW + x) * 3];
+            tp[0] = static_cast<float>(c0);
+            tp[1] = static_cast<float>(c1);
+            tp[2] = static_cast<float>(c2);
+        }
+    }
+
+    for (int y = 0; y < dstH; ++y) {
+        const double sy = (y + 0.5) / scaleY - 0.5;
+        const int iy0 = static_cast<int>(std::floor(sy)) - 1;
+        double ws[4];
+        double wsum = 0.0;
+        for (int k = 0; k < 4; ++k) {
+            ws[k] = catmullRomWeight(sy - (iy0 + k));
+            wsum += ws[k];
+        }
+        const double invW = (wsum > 1e-9) ? (1.0 / wsum) : 1.0;
+        int cys[4];
+        for (int k = 0; k < 4; ++k) {
+            cys[k] = std::clamp(iy0 + k, 0, cropH - 1);
+            ws[k] *= invW;
+        }
+        uint8_t* dRow = buf.data() + (static_cast<size_t>(dstY + y) * canvasW + dstX) * 4;
+        for (int x = 0; x < dstW; ++x) {
+            double c0 = 0.0, c1 = 0.0, c2 = 0.0;
+            for (int k = 0; k < 4; ++k) {
+                const float* tp = &tmp[(static_cast<size_t>(cys[k]) * dstW + x) * 3];
+                c0 += tp[0] * ws[k];
+                c1 += tp[1] * ws[k];
+                c2 += tp[2] * ws[k];
+            }
+            dRow[x * 4 + 0] = static_cast<uint8_t>(std::clamp(std::round(c0), 0.0, 255.0));
+            dRow[x * 4 + 1] = static_cast<uint8_t>(std::clamp(std::round(c1), 0.0, 255.0));
+            dRow[x * 4 + 2] = static_cast<uint8_t>(std::clamp(std::round(c2), 0.0, 255.0));
+            dRow[x * 4 + 3] = 255;
+        }
+    }
+}
+
+void drawHollowRingMarker(std::vector<uint8_t>& buf, int canvasW,
+                          int clipTop, int clipBottom,
+                          int cx, int cy,
+                          float innerR, float outerR, float haloR,
+                          int tickStart, int tickEnd, float ringAlpha) {
+    auto blendPixel = [&](int x, int y, uint8_t r, uint8_t g, uint8_t b, float a) {
+        if (x < 0 || x >= canvasW || y < clipTop || y >= clipBottom) return;
+        uint8_t* p = &buf[(static_cast<size_t>(y) * canvasW + x) * 4];
+        p[0] = static_cast<uint8_t>(p[0] * (1.0f - a) + b * a);
+        p[1] = static_cast<uint8_t>(p[1] * (1.0f - a) + g * a);
+        p[2] = static_cast<uint8_t>(p[2] * (1.0f - a) + r * a);
+        p[3] = 255;
+    };
+
+    // Completely hollow ring (NO center dot!) so interior strokes of small CJK/Latin glyphs stay untouched.
+    const int rad = static_cast<int>(std::ceil(haloR)) + 1;
+    for (int dy = -rad; dy <= rad; ++dy) {
+        for (int dx = -rad; dx <= rad; ++dx) {
+            float d = std::sqrt(static_cast<float>(dx * dx + dy * dy));
+            if (d >= innerR && d <= outerR) {
+                blendPixel(cx + dx, cy + dy, 255, 45, 85, ringAlpha);
+            } else if (d > outerR && d <= haloR) {
+                blendPixel(cx + dx, cy + dy, 255, 255, 255, 0.65f);
+            }
+        }
+    }
+    // Vertical ticks ONLY (above & below the ring) so horizontal neighbors on the same text line are never struck through.
+    for (int k = tickStart; k <= tickEnd; ++k) {
+        blendPixel(cx, cy - k, 255, 45, 85, 0.90f);
+        blendPixel(cx, cy + k, 255, 45, 85, 0.90f);
+    }
+}
+
+void drawBorderPointerTriangles(std::vector<uint8_t>& buf, int canvasW,
+                                int clipLeft, int clipRight,
+                                int clipTop, int clipBottom,
+                                int zCx) {
+    auto putPixel = [&](int x, int y, uint8_t r, uint8_t g, uint8_t b, float a) {
+        if (x < clipLeft || x >= clipRight || y < clipTop || y >= clipBottom) return;
+        uint8_t* p = &buf[(static_cast<size_t>(y) * canvasW + x) * 4];
+        p[0] = static_cast<uint8_t>(p[0] * (1.0f - a) + b * a);
+        p[1] = static_cast<uint8_t>(p[1] * (1.0f - a) + g * a);
+        p[2] = static_cast<uint8_t>(p[2] * (1.0f - a) + r * a);
+        p[3] = 255;
+    };
+
+    // Crisp crimson downward triangle on top border & upward triangle on bottom border (with 1px white outline).
+    constexpr int kTriH = 9;
+    for (int dy = 0; dy <= kTriH; ++dy) {
+        const int halfW = kTriH - dy;
+        const int topY = clipTop + 1 + dy;
+        const int botY = clipBottom - 2 - dy;
+        for (int dx = -halfW - 1; dx <= halfW + 1; ++dx) {
+            const bool border = (std::abs(dx) == halfW + 1 || dy == 0);
+            if (border) {
+                putPixel(zCx + dx, topY, 255, 255, 255, 0.92f);
+                putPixel(zCx + dx, botY, 255, 255, 255, 0.92f);
+            } else {
+                putPixel(zCx + dx, topY, 255, 45, 85, 0.96f);
+                putPixel(zCx + dx, botY, 255, 45, 85, 0.96f);
+            }
+        }
+    }
+}
+
+void drawFocusBoxFrame(std::vector<uint8_t>& buf, int canvasW,
+                       int boxL, int boxT, int boxW, int boxH,
+                       int fCx, int fCy) {
+    auto setPx = [&](int x, int y, uint8_t r, uint8_t g, uint8_t b) {
+        if (x < boxL || x >= boxL + boxW || y < boxT || y >= boxT + boxH) return;
+        uint8_t* p = &buf[(static_cast<size_t>(y) * canvasW + x) * 4];
+        p[0] = b; p[1] = g; p[2] = r; p[3] = 255;
+    };
+
+    // Crisp 3px crimson border around the outer perimeter of the focus box (never touches interior glyph pixels).
+    for (int t = 0; t < 3; ++t) {
+        for (int x = boxL; x < boxL + boxW; ++x) {
+            setPx(x, boxT + t, 255, 45, 85);
+            setPx(x, boxT + boxH - 1 - t, 255, 45, 85);
+        }
+        for (int y = boxT; y < boxT + boxH; ++y) {
+            setPx(boxL + t, y, 255, 45, 85);
+            setPx(boxL + boxW - 1 - t, y, 255, 45, 85);
+        }
+    }
+
+    // Short 6px inward border ticks aligned with the exact cursor coordinate (still well outside glyph center).
+    const int cx = std::clamp(fCx, boxL + 8, boxL + boxW - 9);
+    const int cy = std::clamp(fCy, boxT + 8, boxT + boxH - 9);
+    for (int k = 3; k < 9; ++k) {
+        for (int o = -1; o <= 1; ++o) {
+            setPx(cx + o, boxT + k, 255, 45, 85);
+            setPx(cx + o, boxT + boxH - 1 - k, 255, 45, 85);
+            setPx(boxL + k, cy + o, 255, 45, 85);
+            setPx(boxL + boxW - 1 - k, cy + o, 255, 45, 85);
         }
     }
 }
@@ -113,7 +301,8 @@ bool ScreenCapture::encodeRoiWithCursorMarkerJpeg(const CapturedImage& img,
                                                   int jpegQuality,
                                                   const RectI* focusScreenRect,
                                                   VlmCropMode cropMode,
-                                                  int maxHeight) {
+                                                  int maxHeight,
+                                                  int cursorWordHeightPx) {
     if (!img.valid()) return false;
 
     const float dpiScale = std::max(1.0f, static_cast<float>(img.dpi) / 96.0f);
@@ -157,45 +346,111 @@ bool ScreenCapture::encodeRoiWithCursorMarkerJpeg(const CapturedImage& img,
                                      bounds);
     }
 
+    const bool allowZoomStrip = (maxWidth <= 0 || maxWidth >= 240) &&
+                                (maxHeight <= 0 || maxHeight >= 260) &&
+                                img.width >= 64 && img.height >= 48;
+    const int sepH = allowZoomStrip ? 4 : 0;
+    const int stripH = allowZoomStrip
+        ? std::clamp(maxHeight > 0 ? (maxHeight * 27 / 100) : 148, 124, 168)
+        : 0;
+    const int mainMaxH = (maxHeight > 0 && allowZoomStrip)
+        ? std::max(120, maxHeight - stripH - sepH) : maxHeight;
+
     const int cropW = crop.width(), cropH = crop.height();
     double scale = 1.0;
     if (maxWidth > 0 && cropW > maxWidth) scale = std::min(scale, static_cast<double>(maxWidth) / cropW);
-    if (maxHeight > 0 && cropH > maxHeight) scale = std::min(scale, static_cast<double>(maxHeight) / cropH);
-    const int dstW = std::max(1, static_cast<int>(std::round(cropW * scale)));
-    const int dstH = std::max(1, static_cast<int>(std::round(cropH * scale)));
-    const double scaleX = static_cast<double>(dstW) / cropW;
-    const double scaleY = static_cast<double>(dstH) / cropH;
+    if (mainMaxH > 0 && cropH > mainMaxH) scale = std::min(scale, static_cast<double>(mainMaxH) / cropH);
+    const int mainW = std::max(1, static_cast<int>(std::round(cropW * scale)));
+    const int mainH = std::max(1, static_cast<int>(std::round(cropH * scale)));
+    const double scaleX = static_cast<double>(mainW) / cropW;
+    const double scaleY = static_cast<double>(mainH) / cropH;
 
-    std::vector<uint8_t> buf;
-    resampleCropBgra(img, crop, dstW, dstH, buf);
+    const bool useZoomStrip = allowZoomStrip && mainW >= 200;
+    const int totalH = mainH + (useZoomStrip ? (sepH + stripH) : 0);
 
-    // Hollow crimson ring + outer cross ticks around exact cursor coordinate
-    int cx = static_cast<int>(std::round((cursorImgX - crop.left) * scaleX));
-    int cy = static_cast<int>(std::round((cursorImgY - crop.top) * scaleY));
-    auto blendPixel = [&](int x, int y, uint8_t r, uint8_t g, uint8_t b, float a) {
-        if (x < 0 || y < 0 || x >= dstW || y >= dstH) return;
-        uint8_t* p = &buf[(y * dstW + x) * 4];
-        p[0] = static_cast<uint8_t>(p[0] * (1.0f - a) + b * a);
-        p[1] = static_cast<uint8_t>(p[1] * (1.0f - a) + g * a);
-        p[2] = static_cast<uint8_t>(p[2] * (1.0f - a) + r * a);
-        p[3] = 255;
-    };
-    for (int dy = -16; dy <= 16; ++dy) {
-        for (int dx = -16; dx <= 16; ++dx) {
-            float d = std::sqrt(static_cast<float>(dx * dx + dy * dy));
-            if (d >= 11.5f && d <= 14.0f) blendPixel(cx + dx, cy + dy, 255, 45, 85, 0.92f);
-            else if (d > 14.0f && d <= 15.4f) blendPixel(cx + dx, cy + dy, 255, 255, 255, 0.65f);
+    std::vector<uint8_t> buf(static_cast<size_t>(mainW) * totalH * 4, 255);
+    resampleCropBgraInto(img, crop, buf, mainW, 0, 0, mainW, mainH);
+
+    // Top panel marker: hollow crimson ring + vertical ticks (no center dot, no horizontal strike-through).
+    const int mainCx = static_cast<int>(std::round((cursorImgX - crop.left + 0.5) * scaleX - 0.5));
+    const int mainCy = static_cast<int>(std::round((cursorImgY - crop.top + 0.5) * scaleY - 0.5));
+    drawHollowRingMarker(buf, mainW, 0, mainH, mainCx, mainCy, 11.5f, 13.8f, 15.2f, 16, 22, 0.90f);
+
+    if (useZoomStrip) {
+        // Crisp dark separator bar with crimson border lines between full scene and bottom close-up panels.
+        for (int y = mainH; y < mainH + sepH; ++y) {
+            uint8_t* row = buf.data() + static_cast<size_t>(y) * mainW * 4;
+            const bool edge = (y == mainH || y == mainH + sepH - 1);
+            const uint8_t b = edge ? 88 : 50;
+            const uint8_t g = edge ? 50 : 40;
+            const uint8_t r = edge ? 215 : 36;
+            for (int x = 0; x < mainW; ++x) {
+                row[x * 4 + 0] = b; row[x * 4 + 1] = g; row[x * 4 + 2] = r; row[x * 4 + 3] = 255;
+            }
+        }
+
+        const int stripTopY = mainH + sepH;
+        const bool useFocusBox = (mainW >= stripH + sepH + 200);
+        const int focusW = useFocusBox ? stripH : 0;
+        const int lineW = useFocusBox ? (mainW - focusW - sepH) : mainW;
+
+        // Bottom-left panel: UNOCCLUDED magnified close-up strip of the cursor line.
+        // Marked strictly by top/bottom border arrows (no ring painted over glyph strokes!).
+        const double zoomLine = std::clamp(2.3 / static_cast<double>(dpiScale), 1.45, 2.6);
+        const int srcStripW = std::clamp(static_cast<int>(std::round(static_cast<double>(lineW) / zoomLine)), 32, img.width);
+        const int srcStripH = std::clamp(static_cast<int>(std::round(static_cast<double>(stripH) / zoomLine)), 16, img.height);
+        const int sL = std::clamp(cursorImgX - srcStripW / 2, 0, std::max(0, img.width - srcStripW));
+        const int sT = std::clamp(cursorImgY - srcStripH / 2, 0, std::max(0, img.height - srcStripH));
+        const RectI stripSrc{ sL, sT, sL + srcStripW, sT + srcStripH };
+
+        resampleCropCatmullRomInto(img, stripSrc, buf, mainW, 0, stripTopY, lineW, stripH);
+
+        const double zScaleX = static_cast<double>(lineW) / srcStripW;
+        const int zCx = static_cast<int>(std::round((cursorImgX - sL + 0.5) * zScaleX - 0.5));
+        drawBorderPointerTriangles(buf, mainW, 0, lineW, stripTopY, totalH, zCx);
+
+        if (useFocusBox) {
+            // Vertical dark separator between line strip and red-framed target focus box.
+            for (int y = stripTopY; y < totalH; ++y) {
+                uint8_t* row = buf.data() + static_cast<size_t>(y) * mainW * 4;
+                for (int x = lineW; x < lineW + sepH; ++x) {
+                    row[x * 4 + 0] = 50; row[x * 4 + 1] = 40; row[x * 4 + 2] = 36; row[x * 4 + 3] = 255;
+                }
+            }
+
+            // Bottom-right panel: UNOCCLUDED square close-up centered directly on the hovered character/word,
+            // adaptively sized so both small 12-16px UI text and large 50-75px stylized video glyphs render cleanly.
+            int desiredSrcBox = static_cast<int>(std::round(58.0f * dpiScale));
+            if (cursorWordHeightPx > 0) {
+                const int smallCutoff = static_cast<int>(std::round(24.0f * dpiScale));
+                if (cursorWordHeightPx <= smallCutoff) {
+                    desiredSrcBox = std::clamp(static_cast<int>(std::round(cursorWordHeightPx * 3.4)),
+                                               static_cast<int>(std::round(40.0f * dpiScale)),
+                                               static_cast<int>(std::round(68.0f * dpiScale)));
+                } else {
+                    desiredSrcBox = std::clamp(static_cast<int>(std::round(cursorWordHeightPx * 1.75)),
+                                               static_cast<int>(std::round(58.0f * dpiScale)),
+                                               static_cast<int>(std::round(132.0f * dpiScale)));
+                }
+            }
+            const int maxSquare = std::max(24, std::min(img.width, img.height));
+            const int srcBox = std::clamp(desiredSrcBox, 24, maxSquare);
+            const int fL = std::clamp(cursorImgX - srcBox / 2, 0, std::max(0, img.width - srcBox));
+            const int fT = std::clamp(cursorImgY - srcBox / 2, 0, std::max(0, img.height - srcBox));
+            const RectI focusSrc{ fL, fT, fL + srcBox, fT + srcBox };
+
+            const int focusX = lineW + sepH;
+            resampleCropCatmullRomInto(img, focusSrc, buf, mainW, focusX, stripTopY, focusW, stripH);
+
+            const double fScaleX = static_cast<double>(focusW) / srcBox;
+            const double fScaleY = static_cast<double>(stripH) / srcBox;
+            const int fCx = focusX + static_cast<int>(std::round((cursorImgX - fL + 0.5) * fScaleX - 0.5));
+            const int fCy = stripTopY + static_cast<int>(std::round((cursorImgY - fT + 0.5) * fScaleY - 0.5));
+            drawFocusBoxFrame(buf, mainW, focusX, stripTopY, focusW, stripH, fCx, fCy);
         }
     }
-    for (int dy = -1; dy <= 1; ++dy)
-        for (int dx = -1; dx <= 1; ++dx)
-            blendPixel(cx + dx, cy + dy, 255, 45, 85, 0.75f);
-    for (int k = 16; k <= 22; ++k) {
-        blendPixel(cx + k, cy, 255, 45, 85, 0.9f); blendPixel(cx - k, cy, 255, 45, 85, 0.9f);
-        blendPixel(cx, cy + k, 255, 45, 85, 0.9f); blendPixel(cx, cy - k, 255, 45, 85, 0.9f);
-    }
 
-    return encodeBgraBufferToJpeg(buf, dstW, dstH, jpegQuality, outJpeg);
+    return encodeBgraBufferToJpeg(buf, mainW, totalH, jpegQuality, outJpeg);
 }
 
 bool ScreenCapture::encodeRegionJpeg(const CapturedImage& img,

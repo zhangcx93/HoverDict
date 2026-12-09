@@ -254,6 +254,28 @@ void testContextualUiAndNonSentenceHandling() {
     EXPECT_TRUE(!textLooksLikeSentenceContext("File Edit View Selection Go Run Terminal Help", "Run"));
     EXPECT_TRUE(!textLooksLikeSentenceContext("Continue Play Load Game Settings Quit", "Play"));
     EXPECT_TRUE(!textLooksLikeSentenceContext("\xE5\xBC\x80\xE5\xA7\x8B\xE6\xB8\xB8\xE6\x88\x8F", "\xE5\xBC\x80\xE5\xA7\x8B"));
+    EXPECT_TRUE(!textLooksLikeSentenceContext("\xE4\xBF\x9D\xE5\xAD\x98\xE5\x88\xB0\xE6\xA1\x8C\xE9\x9D\xA2", "\xE6\xA1\x8C\xE9\x9D\xA2"));
+    EXPECT_TRUE(!textLooksLikeSentenceContext("\xE7\xA5\x9E\xE7\xBB\x8F\xE7\xBD\x91\xE7\xBB\x9C\xE5\xBB\xBA\xE6\xA8\xA1", "\xE7\xA5\x9E\xE7\xBB\x8F\xE7\xBD\x91\xE7\xBB\x9C"));
+    EXPECT_TRUE(textLooksLikeSentenceContext("\xE4\xB8\x8D\xE6\x83\xB3\xE9\x97\xBB\xE6\xB1\xBD\xE8\xBD\xA6\xE8\x87\xAD\xE5\x91\xB3", "\xE9\x97\xBB"));
+
+    // Misread single CJK look-alike (闫 -> 闻) in a short unpunctuated Chinese chat sentence must replace headword & keep sentence
+    {
+        DictEntry yanDict;
+        yanDict.found = true;
+        yanDict.headword = "\xE9\x97\xAB";
+        OcrHit misHit;
+        misHit.found = true;
+        misHit.word = "\xE9\x97\xAB";
+        misHit.isProvisionalCjkChar = true;
+        misHit.sentence = "\xE4\xB8\x8D\xE6\x83\xB3\xE9\x97\xAB\xE6\xB1\xBD\xE8\xBD\xA6\xE5\x91\xB3";
+        AiExplainResult fixedRes;
+        EXPECT_TRUE(parseAiExplainJson(
+            R"({"word":"闻","phonetic":"wén","lemma":"","dict_def":"","context_meaning":"嗅；用鼻子感受气味","in_sentence":true,"sentence":"不想[[闻]]汽车臭味","translation":"不想[[嗅到]]汽车里的臭味","highlight_in_translation":"嗅到"})",
+            misHit, fixedRes));
+        EXPECT_EQ(fixedRes.word, std::string("\xE9\x97\xBB"));
+        EXPECT_TRUE(fixedRes.hasSentence());
+        EXPECT_TRUE(shouldReplaceOcrWordWithAiWord(misHit.word, yanDict, fixedRes.word, fixedRes.sentence.text));
+    }
 
     EXPECT_TRUE(textLooksLikeSentenceContext("The ephemeral beauty fades.", "ephemeral"));
     EXPECT_TRUE(textLooksLikeSentenceContext("Press F to interact with the merchant.", "interact"));

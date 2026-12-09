@@ -17,6 +17,7 @@
 #include "dict/dict_downloader.h"
 #include "dict/dict_manager.h"
 #include "input/hotkey_monitor.h"
+#include "ocr/cjk_glyph_matcher.h"
 #include "ocr/winrt_ocr.h"
 #include "qa/qa_runner.h"
 #include "ui/d2d_widgets.h"
@@ -115,7 +116,7 @@ public:
         if (!mainWnd_.create(hInst_, cfg_, 0, std::move(mcbs))) { logErr("Failed to create MainWindow"); return false; }
 
         lookup_.attach({
-            &capture_, &ocr_, &dictMgr_, &popup_, &wordHighlight_, &cfg_,
+            &capture_, &ocr_, &cjkGlyphMatcher_, &dictMgr_, &popup_, &wordHighlight_, &cfg_,
             [this](UiEvent ev) { postUiEvent(std::move(ev)); }
         });
         startWorkers();
@@ -183,7 +184,7 @@ public:
     int runQa(const std::wstring& outDir) {
         QaAppContext ctx{
             hInst_, ctrlHwnd_.load(std::memory_order_acquire), cfg_, initElapsedMs_,
-            capture_, ocr_, dictMgr_, popup_, wordHighlight_, mainWnd_, hotkeys_,
+            capture_, ocr_, cjkGlyphMatcher_, dictMgr_, popup_, wordHighlight_, mainWnd_, hotkeys_,
             settings_, onboarding_, localRuntime_, modelMgr_, dictDownloader_, lookup_,
             [this]() { return totalLoadedEntries(); },
             [this]() { triggerPreviewCard(); },
@@ -269,6 +270,7 @@ private:
         shuttingDown_.store(true, std::memory_order_release);
         cancelMainAi();
         localRuntime_.requestStop();
+        cjkGlyphMatcher_.stop();
         lookup_.stop();
         mainAiWorker_.stop();
         bgWorker_.stop();
@@ -289,6 +291,14 @@ private:
             ev.kind = UiEvent::Kind::DictsLoaded;
             ev.count = totalLoadedEntries();
             postUiEvent(std::move(ev));
+
+            // Warm up local CJK pixel-stroke glyph index asynchronously (disk-cached, non-blocking).
+            auto cps = CjkGlyphMatcher::collectCodepoints([this](const std::string& w) {
+                return dictMgr_.lookup(w).found;
+            });
+            if (!stop.load(std::memory_order_acquire)) {
+                cjkGlyphMatcher_.warmupAsync(std::move(cps), CjkGlyphMatcher::defaultCachePath());
+            }
         });
     }
 
@@ -644,6 +654,7 @@ private:
 
     ScreenCapture capture_;
     WinrtOcrEngine ocr_;
+    CjkGlyphMatcher cjkGlyphMatcher_;
     DictManager dictMgr_;
     TtsEngine tts_;
     PopupWindow popup_;

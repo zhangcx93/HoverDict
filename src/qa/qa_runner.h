@@ -8,6 +8,7 @@
 #include "dict/dict_downloader.h"
 #include "dict/dict_manager.h"
 #include "input/hotkey_monitor.h"
+#include "ocr/cjk_glyph_matcher.h"
 #include "ocr/winrt_ocr.h"
 #include "ui/main_window.h"
 #include "ui/onboarding_window.h"
@@ -29,6 +30,7 @@ struct QaAppContext {
 
     ScreenCapture& capture;
     WinrtOcrEngine& ocr;
+    CjkGlyphMatcher& cjkGlyphMatcher;
     DictManager& dictMgr;
     PopupWindow& popup;
     WordHighlightOverlay& wordHighlight;

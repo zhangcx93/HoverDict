@@ -2,13 +2,16 @@
 #include "ai/ai_internal.h"
 #include "ai/local_runtime.h"
 #include "ai/model_manager.h"
+#include "common/i18n.h"
 #include "common/json_lite.h"
 #include "common/log.h"
 #include "common/utf8.h"
 #include "dict/phonetic_utils.h"
 #include "ocr/sentence_extractor.h"
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 
 namespace hoverdict {
 
@@ -75,6 +78,153 @@ bool shouldAttachVisionForCloudLookup(const OcrHit& hit,
     return false;
 }
 
+namespace {
+
+bool configInvolvesCjk(const AppConfig& cfg) {
+    if (isChineseTargetLanguage(cfg.targetLanguage)) return true;
+    for (const auto& raw : cfg.sourceLanguages) {
+        const std::string code = normalizeSourceLanguageCode(raw);
+        if (code == "zh" || code == "ja") return true;
+    }
+    return false;
+}
+
+bool isSingleCjkIdeographUtf8(const std::string& s) {
+    if (s.empty()) return false;
+    size_t pos = 0;
+    const uint32_t cp = decodeUtf8Codepoint(s, pos);
+    return pos == s.size() && isCjkIdeographCp(cp);
+}
+
+} // namespace
+
+void attachCjkPixelGlyphHint(const CjkGlyphMatcher* matcher,
+                             const std::function<DictEntry(const std::string&)>& dictLookup,
+                             const AppConfig& cfg,
+                             const CapturedImage& img,
+                             OcrHit& hit,
+                             CjkGlyphMatch& outMatch) {
+    outMatch = CjkGlyphMatch{};
+    if (!matcher || !matcher->isReady() || !configInvolvesCjk(cfg)) return;
+
+    const bool checkFallback = !hit.found;
+    const bool checkProvisionalCjk = hit.found && (hit.isProvisionalCjkChar || isSingleCjkIdeographUtf8(hit.word));
+    if (!checkFallback && !checkProvisionalCjk) return;
+
+    const RectI* knownBox = (checkProvisionalCjk && !hit.wordRect.empty()) ? &hit.wordRect : nullptr;
+    outMatch = matcher->matchAtCursor(img, knownBox);
+    if (!outMatch.valid || !outMatch.isStrong) return;
+
+    DictEntry matchDict = dictLookup ? dictLookup(outMatch.topCharUtf8) : DictEntry{};
+    hit.visualGlyphHint = CjkGlyphMatcher::formatVisualHint(outMatch, matchDict.found ? &matchDict : nullptr);
+
+    if (checkProvisionalCjk && !hit.word.empty() && outMatch.topCharUtf8 != hit.word) {
+        const float ocrScore = matcher->scoreCandidate(outMatch, hit.word);
+        if (ocrScore < 0.0f || (outMatch.topScore - ocrScore) >= 0.045f) {
+            hit.ocrContradictedByGlyphMatch = true;
+            logInfo("CJK pixel-stroke matcher contradicts OCR '" + hit.word + "' -> '" + outMatch.topCharUtf8 +
+                    "' (match=" + std::to_string(static_cast<int>(std::lround(outMatch.topScore * 100.0f))) +
+                    "%, margin=+" + std::to_string(static_cast<int>(std::lround(outMatch.margin * 100.0f))) + "%)");
+        }
+    } else {
+        logInfo("CJK pixel-stroke match '" + outMatch.topCharUtf8 + "' (score=" +
+                std::to_string(static_cast<int>(std::lround(outMatch.topScore * 100.0f))) +
+                "%, margin=+" + std::to_string(static_cast<int>(std::lround(outMatch.margin * 100.0f))) + "%)");
+    }
+}
+
+void refineVlmLookAlikeWithGlyphMatcher(const CjkGlyphMatcher* matcher,
+                                        const std::function<DictEntry(const std::string&)>& dictLookup,
+                                        const AppConfig& cfg,
+                                        const CapturedImage& img,
+                                        const OcrHit& baseHit,
+                                        const CjkGlyphMatch& cjkMatch,
+                                        const std::atomic<bool>* cancelFlag,
+                                        AiExplainResult& aiRes) {
+    if (!matcher || !dictLookup || !aiRes.ok || !cjkMatch.valid || !cjkMatch.isStrong) return;
+    if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) return;
+    if (cjkMatch.topScore < 0.80f || cjkMatch.margin < 0.055f) return;
+
+    const std::string cleanAiWord = sanitizeAiWord(aiRes.word);
+    if (cleanAiWord.empty() || cleanAiWord.find(cjkMatch.topCharUtf8) != std::string::npos) return;
+
+    // Check single-char CJK output OR 2-4 char CJK compound containing a look-alike of `topCharUtf8`
+    const size_t cpCount = countUtf8Codepoints(cleanAiWord);
+    if (cpCount == 0 || cpCount > 4) return;
+
+    std::string suspectedChar;
+    float worstMatchLookAlikeScore = -1.0f;
+    for (size_t pos = 0; pos < cleanAiWord.size(); ) {
+        const size_t b0 = pos;
+        const uint32_t cp = decodeUtf8Codepoint(cleanAiWord, pos);
+        if (!isCjkIdeographCp(cp)) {
+            if (cpCount == 1) return;
+            continue;
+        }
+        std::string ch = cleanAiWord.substr(b0, pos - b0);
+        const float sc = matcher->scoreCandidate(cjkMatch, ch);
+        if (sc >= 0.56f && (cjkMatch.topScore - sc) >= 0.055f && sc > worstMatchLookAlikeScore) {
+            worstMatchLookAlikeScore = sc;
+            suspectedChar = std::move(ch);
+        }
+    }
+    if (suspectedChar.empty()) return;
+
+    DictEntry matchDict = dictLookup(cjkMatch.topCharUtf8);
+    if (!matchDict.found) return;
+
+    const int topPct = std::clamp(static_cast<int>(std::lround(cjkMatch.topScore * 100.0f)), 1, 99);
+    const int vlmPct = std::clamp(static_cast<int>(std::lround(worstMatchLookAlikeScore * 100.0f)), 1, 99);
+    logInfo("CJK pixel-stroke verifier caught VLM look-alike '" + suspectedChar + "' in '" + cleanAiWord + "' (" +
+            std::to_string(vlmPct) + "%) vs '" + cjkMatch.topCharUtf8 + "' (" +
+            std::to_string(topPct) + "%); confirming exact character");
+
+    auto replaceSubstrAll = [](std::string text, const std::string& from, const std::string& to) {
+        if (from.empty() || from == to) return text;
+        size_t p = 0;
+        while ((p = text.find(from, p)) != std::string::npos) {
+            text.replace(p, from.size(), to);
+            p += to.size();
+        }
+        return text;
+    };
+
+    const std::string correctedWord = (cpCount == 1)
+        ? cjkMatch.topCharUtf8
+        : replaceSubstrAll(cleanAiWord, suspectedChar, cjkMatch.topCharUtf8);
+    DictEntry targetDict = dictLookup(correctedWord);
+    if (!targetDict.found) targetDict = matchDict;
+
+    OcrHit lockedHit;
+    lockedHit.found = true;
+    lockedHit.word = correctedWord;
+    lockedHit.rawToken = correctedWord;
+    lockedHit.isProvisionalCjkChar = false;
+    lockedHit.ocrContradictedByGlyphMatch = false;
+    lockedHit.nearbyUiTexts = baseHit.nearbyUiTexts;
+
+    if (!aiRes.sentence.text.empty()) {
+        std::string fixedSent = replaceSubstrAll(aiRes.sentence.text, suspectedChar, cjkMatch.topCharUtf8);
+        if (textLooksLikeSentenceContext(fixedSent, lockedHit.word, false)) {
+            lockedHit.sentence = std::move(fixedSent);
+            lockedHit.hasSentenceContext = true;
+        }
+    }
+
+    // Run a fast TEXT-ONLY confirmation pass (empty JPEG!) so the VLM's vision-encoder look-alike
+    // frequency bias (e.g. embedding rare '苶' as common '茶') cannot override the pixel-verified character.
+    const std::vector<uint8_t> noImage;
+    AiExplainResult refined = AiClient::explainAndTranslate(
+        cfg, lockedHit, noImage, cancelFlag, &img.context, targetDict.found ? &targetDict : nullptr);
+    if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) return;
+    if (refined.ok) {
+        if (refined.word.empty() || refined.word.find(cjkMatch.topCharUtf8) == std::string::npos) {
+            refined.word = correctedWord;
+        }
+        aiRes = std::move(refined);
+    }
+}
+
 AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
                                               const OcrHit& ocrHit,
                                               const std::vector<uint8_t>& markedRoiJpeg,
@@ -95,9 +245,27 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
     const std::string hoverExamples = buildPromptExamplesForHover(targetLang);
     const std::string exampleJson = buildPromptExampleJson(targetLang);
     const std::string dictGapRule = buildDictGapPromptRule(targetLang);
-    const std::string dictGapHint = formatDictGapHintForPrompt(initialDict, ocrHit.word);
+    const bool ocrLowConfidence = ocrHit.isProvisionalCjkChar ||
+                                  ocrHit.ocrContradictedByGlyphMatch ||
+                                  (initialDict && !initialDict->found) ||
+                                  looksLikeMojibakeToken(ocrHit.word);
+    const DictEntry* promptDict = ocrHit.ocrContradictedByGlyphMatch ? nullptr : initialDict;
+    const std::string promptDictWord = ocrHit.ocrContradictedByGlyphMatch ? std::string{} : ocrHit.word;
+    const std::string dictGapHint = formatDictGapHintForPrompt(promptDict, promptDictWord, ocrLowConfidence);
     const std::string sourceHintLine = buildSourceHintLine(cfg);
     const std::string screenContextBlock = formatScreenContextForPrompt(screenCtx, ocrHit.nearbyUiTexts);
+    // For Vision prompts, avoid echoing the unverified cursor line as ground-truth "Nearby visible UI/screen text"
+    // so misread OCR tokens on the hovered line (e.g. "不想闫汽车味") never anchor the VLM against the actual pixels.
+    std::vector<std::string> visionNearbyTexts;
+    if (!ocrHit.nearbyUiTexts.empty()) {
+        const std::string cursorLineLow = toLowerUtf8(trimAscii(ocrHit.sentence));
+        visionNearbyTexts.reserve(ocrHit.nearbyUiTexts.size());
+        for (const auto& s : ocrHit.nearbyUiTexts) {
+            if (!cursorLineLow.empty() && toLowerUtf8(trimAscii(s)) == cursorLineLow) continue;
+            visionNearbyTexts.push_back(s);
+        }
+    }
+    const std::string visionScreenContextBlock = formatScreenContextForPrompt(screenCtx, visionNearbyTexts);
     const bool ocrHasSafeSentence =
         ocrHit.hasSentenceContext && !ocrHit.sentence.empty() && !looksLikeGarbledOcrText(ocrHit.sentence);
     const double ocrRelPos = computeOcrWordRelPos(ocrHit);
@@ -122,21 +290,25 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
 
         if (imgPtr) {
             const std::string visionSys =
-                "You analyze a screenshot for a visual hover dictionary. A red hollow ring marks the exact mouse cursor position. " +
+                "You analyze a screenshot for a visual hover dictionary. The image has 3 panels: (1) the top panel shows surrounding screen/UI context with a hollow red ring at the cursor, (2) the bottom-left panel is an unoccluded magnified close-up strip of the cursor line with top/bottom red arrows pointing to cursor X, and (3) the bottom-right red-framed square is a clean unoccluded close-up centered directly on the exact hovered character/word (with tiny border ticks pointing to the cursor). " +
                 sourceHintLine + " "
                 "Use EVERYTHING visible in the screenshot and screen metadata — game visuals/menus/HUDs, music/video players, desktop icons/taskbar, web UI/buttons/tabs, IDE/code, surrounding labels, and window title/process — not just the isolated word. "
                 "Tasks: "
-                "(1) Identify the exact word or compound term under the red ring in whatever language it is written (for CJK extract the natural 1-4 character word/term; for Latin/Turkish/Arabic/Cyrillic keep all diacritics/accents and exact surface form without reducing derived forms; in code/math extract only the meaningful identifier/word without operators/brackets; rejoin hyphenated line breaks; never mistake the red ring for 'O' or '0'; set \"word\" to \"\" if no readable word is at the red ring). "
+                "(1) ALWAYS read the exact characters directly from the bottom-right red-framed close-up and bottom-left magnified line strip FIRST before looking at any Fast OCR hint. Fast OCR frequently misreads visually similar characters (especially CJK look-alikes like 闻/闫, 臭/皇, 己/已, or rare/classical/dialect characters) — trust the unoccluded magnified pixels and contextual sense over any Fast OCR hint. When a Local pixel-stroke glyph match is provided, it comes from a font-independent stroke-geometry matcher on the exact cursor glyph (zero frequency bias): if its strokes match the red-framed close-up AND its meaning fits the scene, ALWAYS use that exact character (or the natural compound containing it) — NEVER replace a rare/classical/dialect character with a more common look-alike. Identify the exact word or compound term at the cursor in whatever language it is written (for CJK extract the natural 1-4 character word/term; for Latin/Turkish/Arabic/Cyrillic keep all diacritics/accents and exact surface form without reducing derived forms; in code/math extract only the meaningful identifier/word without operators/brackets; rejoin hyphenated line breaks; never mistake the red ring for 'O' or '0'; set \"word\" to \"\" if no readable word is at the cursor). "
                 "(2) " + dictGapRule + " "
                 "(3) Write a concise 1-line `context_meaning` in " + targetLang + " giving the exact domain-specific meaning right here (e.g., differentiate a game menu button vs music player button vs desktop app icon vs web action vs prose usage). "
-                "(4) Set `in_sentence` to true ONLY if the hovered word is genuinely part of a complete prose sentence, dialogue line, tooltip sentence, or code/math statement (note: technical terms, acronyms, and gene/protein/vector codes inside a prose sentence STILL have `in_sentence`: true), and extract that complete sentence into `sentence` (wrapping the hovered occurrence in [[...]]). "
+                "(4) Set `in_sentence` to true ONLY if the hovered word is genuinely part of a complete prose sentence, dialogue/chat line, tooltip sentence, or code/math statement (note: technical terms, acronyms, and gene/protein/vector codes inside a prose sentence STILL have `in_sentence`: true), and extract that complete sentence into `sentence` (wrapping the hovered occurrence in [[...]]). "
                 "If the word is an isolated UI label, button, menu item, tab, desktop icon, app/game title, or HUD tag (NOT in a sentence), you MUST set `\"in_sentence\":false` and `\"sentence\":\"\"` — never echo the single word or glue adjacent menu buttons into a fake sentence. "
                 "Output ONLY valid minified JSON with keys in this exact order: {\"word\":\"...\",\"phonetic\":\"...\",\"lemma\":\"...\",\"dict_def\":\"...\",\"context_meaning\":\"...\",\"in_sentence\":true/false,\"sentence\":\"...\"}";
 
-            std::string visionUser = "Inspect the red ring AND the full visible UI/game/desktop scene. Return the exact hovered word, its pronunciation & any missing dictionary fields, a scene-accurate " + targetLang + " contextual meaning, and (only if inside a real sentence) the complete sentence.";
-            if (!screenContextBlock.empty()) visionUser += "\n" + screenContextBlock;
-            if (!ocrHit.word.empty()) {
-                visionUser += "\nFast OCR hint (may be wrong, truncated, or missing diacritics — always trust the image pixels): word=\"" + ocrHit.word + "\"";
+            std::string visionUser = "Inspect the bottom-right red-framed close-up and bottom-left magnified strip FIRST for exact characters, AND use the top panel for full UI/game/chat/video/document context. Return the exact hovered word, its pronunciation & any missing dictionary fields, a scene-accurate " + targetLang + " contextual meaning, and (only if inside a real sentence) the complete sentence.";
+            if (!visionScreenContextBlock.empty()) visionUser += "\n" + visionScreenContextBlock;
+            if (!ocrHit.visualGlyphHint.empty()) visionUser += "\n" + ocrHit.visualGlyphHint;
+            if (!ocrHit.word.empty() && !ocrHit.ocrContradictedByGlyphMatch) {
+                visionUser += ocrHit.isProvisionalCjkChar
+                    ? "\nFast OCR hint (LOW CONFIDENCE single-char CJK guess — may be a visually similar misread or incomplete compound; verify independently from the red-framed close-up pixels): word=\""
+                    : "\nFast OCR hint (may be wrong, truncated, or missing diacritics — always trust the magnified close-up pixels): word=\"";
+                visionUser += ocrHit.word + "\"";
                 if (ocrHasSafeSentence) visionUser += ", draft_sentence=\"" + ocrHit.sentence + "\"";
             }
             visionUser += "\n" + dictGapHint;
@@ -343,24 +515,30 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
             if (useImg) {
                 sysPrompt =
                     "You are a fast, precise multilingual visual hover dictionary that understands the FULL screen context — "
-                    "not just the hovered word, but everything visible on screen (game menus/HUDs/artwork, music/video players, "
+                    "not just the hovered word, but everything visible on screen (game menus/HUDs/artwork, chat apps, music/video players, "
                     "desktop icons/taskbar, web UI/buttons/tabs, IDEs/code, documents, and app window metadata).\n"
-                    "A small red hollow ring with outer cross ticks on the screenshot marks the user's cursor. " +
+                    "The screenshot has 3 panels: (1) the top panel shows the surrounding screen/UI scene with a hollow red ring + vertical ticks at the cursor, "
+                    "(2) the bottom-left panel is an unoccluded magnified close-up strip of the cursor line with top/bottom red arrows pointing to cursor X, and "
+                    "(3) the bottom-right red-framed square is a clean unoccluded close-up centered directly on the exact hovered character/word (with tiny border ticks pointing to the cursor). " +
                     sourceHintLine + "\n"
                     "Tasks:\n"
-                    "1) Identify the exact word or compound term at the red ring in whatever language it is written (verify against pixels; preserve all diacritics/accents such as Turkish ç/ğ/ı/İ/ö/ş/ü; for Chinese/Japanese/Korean extract the natural 1-4 character word/term around the cursor; if surrounded by math equations or code, extract only the meaningful word/identifier at the red ring without surrounding operators/brackets; if split across a line break with a hyphen, join both halves; keep the exact surface word without reducing derived forms; never mistake the red ring itself for 'O' or '0'; if no readable word is at the red ring, set \"word\" to \"\").\n"
+                    "1) ALWAYS read the exact characters directly from the bottom-right red-framed close-up and bottom-left magnified strip FIRST before consulting any Fast OCR hint. Fast OCR frequently misreads visually similar characters (especially CJK look-alikes such as 闻/闫, 臭/皇, 己/已, rare/classical/dialect characters, or clipped Latin letters/diacritics) — trust the unoccluded magnified pixels and contextual sense over any Fast OCR hint, and correct \"word\" whenever the pixels differ. When a Local pixel-stroke glyph match is provided, it comes from a font-independent pixel-stroke geometry matcher on the exact hovered glyph (zero character-frequency bias): if its strokes match the red-framed close-up AND its meaning/context fits the scene, ALWAYS use that exact character (or the natural multi-character term containing it) — NEVER replace a rare/classical/dialect character with a more common look-alike. Identify the exact word or compound term at the cursor in whatever language it is written (preserve all diacritics/accents such as Turkish ç/ğ/ı/İ/ö/ş/ü; for Chinese/Japanese/Korean extract the natural 1-4 character word/term around the cursor; if surrounded by math equations or code, extract only the meaningful word/identifier at the cursor without surrounding operators/brackets; if split across a line break with a hyphen, join both halves; keep the exact surface word without reducing derived forms; never mistake the red ring itself for 'O' or '0'; if no readable word is at the cursor, set \"word\" to \"\").\n"
                     "2) " + dictGapRule + "\n"
                     "3) Give a concise 1-line `context_meaning` in " + targetLang + " grounded in EVERYTHING you can understand from the visual scene, icons, layout, surrounding controls, and Screen/App metadata — put the exact domain-specific equivalent for THIS scene first (never give generic dictionary lists when the game/app/web/desktop context clearly determines the exact meaning).\n"
-                    "4) Decide whether the hovered word is genuinely inside a complete prose sentence, dialogue line, tooltip sentence, or code/math statement (`in_sentence`: true — note: technical terms, acronyms, and gene/protein/vector/code identifiers appearing inside a prose sentence STILL have `in_sentence`: true), OR is an isolated UI element — such as a button, menu item, tab, navigation label, desktop icon, app/game title, HUD stat label, or standalone heading (`in_sentence`: false).\n"
+                    "4) Decide whether the hovered word is genuinely inside a complete prose sentence, dialogue/chat line, tooltip sentence, or code/math statement (`in_sentence`: true — note: technical terms, acronyms, and gene/protein/vector/code identifiers appearing inside a prose sentence STILL have `in_sentence`: true), OR is an isolated UI element — such as a button, menu item, tab, navigation label, desktop icon, app/game title, HUD stat label, or standalone heading (`in_sentence`: false).\n"
                     "5) ONLY when `in_sentence` is true: extract the COMPLETE source sentence into `sentence` wrapping the exact hovered word occurrence in [[...]], then translate the ENTIRE sentence naturally into " + targetLang + " with ZERO untranslated common words (preserve proper nouns, math formulas, code identifiers, or technical acronyms; if already in " + targetLang + ", keep or clarify naturally). Inside `translation`, wrap ONLY the exact translated phrase corresponding to [[word]] (consistent with your `context_meaning`) inside [[...]] — NEVER highlight an adjacent modifier, verb, or noun even when word order reverses between languages — and copy that exact translated substring (without brackets) into `highlight_in_translation`. " + buildAlignmentPromptRule(true) + "\n"
                     "6) When `in_sentence` is false (word is NOT inside a sentence): you MUST set `\"in_sentence\":false`, `\"sentence\":\"\"`, `\"translation\":\"\"`, `\"highlight_in_translation\":\"\"`, `\"alignments\":[]`. NEVER force a single word, short button label, or adjacent menu items into a fake sentence, and NEVER invent an example sentence that is not on screen.\n" +
                     hoverExamples + "\n"
                     "Output ONLY valid minified JSON with keys in this exact order: word, phonetic, lemma, dict_def, context_meaning, in_sentence, sentence, translation, highlight_in_translation, alignments.";
 
-                userPrompt = "Look at the red ring AND the entire visible scene (game/app/web/desktop UI, icons, surrounding labels, and screen context). Identify the hovered word, fill its pronunciation & any missing dictionary fields, explain its exact meaning right here in " + targetLang + ", and ONLY extract/translate a sentence if the word is genuinely inside a sentence (otherwise set in_sentence=false and leave sentence/translation empty).";
-                if (!screenContextBlock.empty()) userPrompt += "\n" + screenContextBlock;
-                if (!ocrHit.word.empty()) {
-                    userPrompt += "\nFast OCR hint (may be wrong, truncated, or missing diacritics — always trust the image pixels at the red ring): word=\"" + ocrHit.word + "\"";
+                userPrompt = "Inspect the bottom-right red-framed close-up and bottom-left magnified strip FIRST to read the exact characters at the cursor, AND use the top panel for full scene context (game/app/chat/video/web/desktop UI, icons, surrounding labels, and screen context). Identify the hovered word, fill its pronunciation & any missing dictionary fields, explain its exact meaning right here in " + targetLang + ", and ONLY extract/translate a sentence if the word is genuinely inside a sentence (otherwise set in_sentence=false and leave sentence/translation empty).";
+                if (!visionScreenContextBlock.empty()) userPrompt += "\n" + visionScreenContextBlock;
+                if (!ocrHit.visualGlyphHint.empty()) userPrompt += "\n" + ocrHit.visualGlyphHint;
+                if (!ocrHit.word.empty() && !ocrHit.ocrContradictedByGlyphMatch) {
+                    userPrompt += ocrHit.isProvisionalCjkChar
+                        ? "\nFast OCR hint (LOW CONFIDENCE single-char CJK guess — may be a visually similar misread or incomplete compound; verify independently from the red-framed close-up pixels): word=\""
+                        : "\nFast OCR hint (may be wrong, truncated, or missing diacritics — always trust the magnified close-up pixels): word=\"";
+                    userPrompt += ocrHit.word + "\"";
                     if (ocrHasSafeSentence) userPrompt += ", draft_sentence=\"" + ocrHit.sentence + "\"";
                 }
                 userPrompt += "\n" + dictGapHint;
@@ -384,9 +562,10 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
 
             std::string llmText, err;
             usageSummary.clear();
-            const char* imgDetail = (ep.isCloud && useImg && !ocrHit.word.empty() &&
-                                     !ocrHit.isProvisionalCjkChar && !looksLikeMojibakeToken(ocrHit.word))
-                ? "low" : nullptr;
+            const bool smallGlyphBox = !ocrHit.wordRect.empty() && ocrHit.wordRect.height() <= 24;
+            const bool needMediumDetail = ocrHit.word.empty() || ocrLowConfidence || smallGlyphBox ||
+                                          !ocrHit.visualGlyphHint.empty();
+            const char* imgDetail = (ep.isCloud && useImg && !needMediumDetail) ? "low" : nullptr;
             const int maxOutToks = ep.isCloud ? 1100 : 1200;
             if (callChatCompletion(ep.primaryEp, ep.primaryModel, ep.primaryKey,
                                    sysPrompt, userPrompt, useImg, maxOutToks, cfg.ai.timeoutMs,

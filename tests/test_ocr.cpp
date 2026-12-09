@@ -1,8 +1,10 @@
 #include "test_harness.h"
 
 #include "common/utf8.h"
+#include "ocr/cjk_glyph_matcher.h"
 #include "ocr/sentence_extractor.h"
 
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -198,5 +200,224 @@ void testMixedCjkOcrAndHoverPrecision() {
         cjkClean.word = "Handshake";
         cjkClean.sentence = "Mercor\xE3\x80\x81Surge\xE3\x80\x81Handshake AI";
         EXPECT_EQ(chooseBetterOcrHit(enGarbled, cjkClean, fakeDict).sentence, cjkClean.sentence);
+    }
+}
+
+namespace {
+
+CapturedImage renderTestTextBitmap(int w, int h, COLORREF bg, COLORREF fg,
+                                   const wchar_t* fontName, int fontPx, int weight,
+                                   const std::wstring& text, bool darkOutline,
+                                   uint32_t dpi = 96) {
+    CapturedImage img;
+    img.width = w;
+    img.height = h;
+    img.dpi = dpi;
+    img.bgra.resize(static_cast<size_t>(w) * h * 4, 255);
+
+    HDC hdc = CreateCompatibleDC(nullptr);
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = w;
+    bmi.bmiHeader.biHeight = -h;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP hbmp = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    HGDIOBJ oldBmp = SelectObject(hdc, hbmp);
+
+    HBRUSH br = CreateSolidBrush(bg);
+    RECT rc{ 0, 0, w, h };
+    FillRect(hdc, &rc, br);
+    DeleteObject(br);
+
+    HFONT hf = CreateFontW(-fontPx, 0, 0, 0, weight, FALSE, FALSE, FALSE,
+                           DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, fontName);
+    HGDIOBJ oldFont = SelectObject(hdc, hf);
+    SetBkMode(hdc, TRANSPARENT);
+
+    SIZE sz{};
+    GetTextExtentPoint32W(hdc, text.c_str(), static_cast<int>(text.size()), &sz);
+    const int x0 = (w - sz.cx) / 2;
+    const int y0 = (h - sz.cy) / 2;
+
+    if (darkOutline) {
+        SetTextColor(hdc, RGB(12, 12, 12));
+        for (int dy = -3; dy <= 3; ++dy) {
+            for (int dx = -3; dx <= 3; ++dx) {
+                if (dx * dx + dy * dy > 10) continue;
+                TextOutW(hdc, x0 + dx, y0 + dy, text.c_str(), static_cast<int>(text.size()));
+            }
+        }
+    }
+    SetTextColor(hdc, fg);
+    TextOutW(hdc, x0, y0, text.c_str(), static_cast<int>(text.size()));
+
+    std::memcpy(img.bgra.data(), bits, img.bgra.size());
+    for (size_t i = 3; i < img.bgra.size(); i += 4) img.bgra[i] = 255;
+
+    SelectObject(hdc, oldFont);
+    DeleteObject(hf);
+    SelectObject(hdc, oldBmp);
+    DeleteObject(hbmp);
+    DeleteDC(hdc);
+    return img;
+}
+
+} // namespace
+
+void testCjkGlyphMatcherAndLookAlikes() {
+    // Build a fast representative CJK subset (1,100+ chars including all tricky rare/look-alike pairs)
+    // and test both cold build and binary disk cache reload!
+    static constexpr uint32_t kSpecialCps[] = {
+        0x71A5, // 熥
+        0x826E, // 艮
+        0x8585, // 薅
+        0x76B4, // 皴
+        0x82F6, // 苶
+        0x8336, // 茶
+        0x837C, // 荼
+        0x95FB, // 闻
+        0x95AB, // 闫
+        0x81ED, // 臭
+        0x7687, // 皇
+        0x672A, // 未
+        0x672B, // 末
+        0x5DF1, // 己
+        0x5DF2, // 已
+        0x5DF3, // 巳
+        0x620A, // 戊
+        0x620C, // 戌
+        0x620D, // 戍
+        0x8FA8, // 辨
+        0x8FA9, // 辩
+        0x74E3, // 瓣
+        0x7136, // 然
+        0x75B2, // 疲
+        0x5F79, // 役
+        0x4E0D, // 不
+        0x6C7D  // 汽
+    };
+    auto inTestPool = [](const std::string& u8) -> bool {
+        size_t pos = 0;
+        uint32_t cp = decodeUtf8Codepoint(u8, pos);
+        if (pos != u8.size()) return false;
+        if (cp >= 0x4E00 && cp < 0x5280) return true; // 1,152 common BMP CJK chars
+        for (uint32_t sp : kSpecialCps) if (cp == sp) return true;
+        return false;
+    };
+
+    const std::wstring cacheFile = tempTestDirW() + L"hoverdict_test_cjk_def_v1.bin";
+    DeleteFileW(cacheFile.c_str());
+
+    CjkGlyphMatcher matcher;
+    matcher.buildSync(inTestPool, cacheFile);
+    EXPECT_TRUE(matcher.isReady());
+    EXPECT_TRUE(matcher.indexedCharCount() >= 1150);
+
+    // Reload from disk cache to verify binary persistence
+    CjkGlyphMatcher cachedMatcher;
+    cachedMatcher.buildSync(inTestPool, cacheFile);
+    EXPECT_TRUE(cachedMatcher.isReady());
+    EXPECT_EQ(cachedMatcher.indexedCharCount(), matcher.indexedCharCount());
+    DeleteFileW(cacheFile.c_str());
+
+    // 1. Stylized outlined video characters on beige backdrop (苶 vs 茶/荼, 熥, 艮, 薅, 皴)
+    {
+        struct OutlinedCase { const wchar_t* wch; const char* utf8; COLORREF fill; };
+        const OutlinedCase cases[] = {
+            { L"\x82F6", "\xE8\x8B\xB6", RGB(236, 86, 86)  }, // Red outlined 苶
+            { L"\x71A5", "\xE7\x86\xA5", RGB(252, 244, 130) }, // Yellow outlined 熥
+            { L"\x826E", "\xE8\x89\xAE", RGB(252, 244, 130) }, // Yellow outlined 艮
+            { L"\x8585", "\xE8\x96\x85", RGB(252, 244, 130) }, // Yellow outlined 薅
+            { L"\x76B4", "\xE7\x9A\xB4", RGB(252, 244, 130) }  // Yellow outlined 皴
+        };
+        for (const auto& c : cases) {
+            CapturedImage img = renderTestTextBitmap(
+                180, 140, RGB(206, 194, 175), c.fill, L"Microsoft YaHei", 48, FW_BOLD, c.wch, true, 144);
+            img.cursorX = 90;
+            img.cursorY = 70;
+            CjkGlyphMatch m = cachedMatcher.matchAtCursor(img);
+            EXPECT_TRUE(m.valid);
+            EXPECT_TRUE(m.outlinedText);
+            EXPECT_EQ(m.topCharUtf8, std::string(c.utf8));
+            EXPECT_TRUE(m.isStrong);
+        }
+
+        // Verify 苶 decisively beats visual look-alikes 茶 and 荼 on exact stroke pixels!
+        CapturedImage nieImg = renderTestTextBitmap(
+            180, 140, RGB(206, 194, 175), RGB(236, 86, 86), L"Microsoft YaHei", 48, FW_BOLD, L"\x82F6", true, 144);
+        nieImg.cursorX = 90;
+        nieImg.cursorY = 70;
+        CjkGlyphMatch nieM = cachedMatcher.matchAtCursor(nieImg);
+        const float chaSc = cachedMatcher.scoreCandidate(nieM, "\xE8\x8C\xB6"); // 茶
+        const float tuSc  = cachedMatcher.scoreCandidate(nieM, "\xE8\x8D\xBC"); // 荼
+        EXPECT_TRUE(nieM.topScore > chaSc + 0.05f);
+        EXPECT_TRUE(nieM.topScore > tuSc + 0.08f);
+
+        DictEntry nieDict;
+        nieDict.found = true;
+        nieDict.headword = "\xE8\x8B\xB6";
+        nieDict.phonetic = "ni\xC3\xA9";
+        nieDict.senses.push_back({ "", "\xE7\x96\xB2\xE6\x83\xAB", "tired; exhausted" });
+        std::string hint = CjkGlyphMatcher::formatVisualHint(nieM, &nieDict);
+        EXPECT_TRUE(hint.find("\xE8\x8B\xB6") != std::string::npos);
+        EXPECT_TRUE(hint.find("ni\xC3\xA9") != std::string::npos);
+        EXPECT_TRUE(hint.find("\xE8\x8C\xB6") == std::string::npos); // Never names losing look-alike 茶!
+    }
+
+    // 2. Small 14px chat look-alike ('闻' vs '闫') with OCR wordRect
+    {
+        CapturedImage img = renderTestTextBitmap(
+            140, 80, RGB(243, 243, 243), RGB(25, 25, 25), L"Microsoft YaHei UI", 14, FW_NORMAL,
+            L"\x4E0D\x95FB\x6C7D", false, 96);
+        img.cursorX = 70;
+        img.cursorY = 40;
+        RectI knownBox{ 63, 33, 77, 47 };
+        CjkGlyphMatch m = cachedMatcher.matchAtCursor(img, &knownBox);
+        EXPECT_TRUE(m.valid);
+        const float wenSc = cachedMatcher.scoreCandidate(m, "\xE9\x97\xBB"); // 闻
+        const float yanSc = cachedMatcher.scoreCandidate(m, "\xE9\x97\xAB"); // 闫
+        EXPECT_TRUE(wenSc > yanSc + 0.05f);
+    }
+
+    // 3. SimSun serif look-alike pairs (未/末, 苶/茶/荼, 戊/戌/戍) flanked by neighbors
+    {
+        struct SerifPair { const wchar_t* text; const char* expectUtf8; };
+        const SerifPair pairs[] = {
+            { L"\x4E0D\x672A\x6C7D", "\xE6\x9C\xAA" }, // 未
+            { L"\x4E0D\x672B\x6C7D", "\xE6\x9C\xAB" }, // 末
+            { L"\x4E0D\x82F6\x6C7D", "\xE8\x8B\xB6" }, // 苶
+            { L"\x4E0D\x8336\x6C7D", "\xE8\x8C\xB6" }, // 茶
+            { L"\x4E0D\x837C\x6C7D", "\xE8\x8D\xBC" }, // 荼
+            { L"\x4E0D\x620A\x6C7D", "\xE6\x88\x8A" }, // 戊
+            { L"\x4E0D\x620C\x6C7D", "\xE6\x88\x8C" }, // 戌
+            { L"\x4E0D\x620D\x6C7D", "\xE6\x88\x8D" }  // 戍
+        };
+        for (const auto& p : pairs) {
+            CapturedImage img = renderTestTextBitmap(
+                140, 80, RGB(250, 250, 250), RGB(20, 20, 20), L"SimSun", 22, FW_NORMAL, p.text, false, 96);
+            img.cursorX = 70;
+            img.cursorY = 40;
+            CjkGlyphMatch m = cachedMatcher.matchAtCursor(img);
+            EXPECT_TRUE(m.valid);
+            EXPECT_EQ(m.topCharUtf8, std::string(p.expectUtf8));
+        }
+    }
+
+    // 4. Negative tests: solid blank patch & English word 'ubiquitous' must NOT produce false strong CJK match
+    {
+        CapturedImage blank;
+        blank.width = 120; blank.height = 100; blank.dpi = 96;
+        blank.cursorX = 60; blank.cursorY = 50;
+        blank.bgra.assign(static_cast<size_t>(120) * 100 * 4, 240);
+        EXPECT_TRUE(!cachedMatcher.matchAtCursor(blank).valid);
+
+        CapturedImage eng = renderTestTextBitmap(
+            240, 80, RGB(255, 255, 255), RGB(20, 20, 20), L"Segoe UI", 22, FW_NORMAL, L"ubiquitous", false, 96);
+        eng.cursorX = 120; eng.cursorY = 40;
+        CjkGlyphMatch engM = cachedMatcher.matchAtCursor(eng);
+        EXPECT_TRUE(!engM.isStrong);
     }
 }

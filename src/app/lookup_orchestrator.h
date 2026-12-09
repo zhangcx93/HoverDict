@@ -4,6 +4,7 @@
 #include "capture/screen_capture.h"
 #include "common/latest_worker.h"
 #include "dict/dict_manager.h"
+#include "ocr/cjk_glyph_matcher.h"
 #include "ocr/winrt_ocr.h"
 #include "ui/popup_window.h"
 #include "ui/word_highlight_overlay.h"
@@ -24,6 +25,7 @@ public:
     struct Deps {
         ScreenCapture* capture = nullptr;
         WinrtOcrEngine* ocr = nullptr;
+        CjkGlyphMatcher* cjkGlyphMatcher = nullptr;
         DictManager* dictMgr = nullptr;
         PopupWindow* popup = nullptr;
         WordHighlightOverlay* wordHighlight = nullptr;

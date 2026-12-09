@@ -155,11 +155,16 @@ std::string buildDictGapPromptRule(const std::string& targetLang) {
            " with standard POS prefix(es) separated by \\n (e.g. \"n. 神经网络；人工神经网络\" or \"adj. durable; resilient\"); otherwise set \"\" (also set \"\" for codes/proper nouns already fully explained by `context_meaning`).";
 }
 
-std::string formatDictGapHintForPrompt(const DictEntry* initialDict, const std::string& word) {
+std::string formatDictGapHintForPrompt(const DictEntry* initialDict, const std::string& word,
+                                       bool ocrLowConfidence) {
     if (!initialDict || !initialDict->found || (initialDict->senses.empty() && initialDict->rawFallback.empty())) {
         return "Offline dictionary status: missing entry — fill phonetic, lemma (if inflected), and concise dict_def.";
     }
     const std::string hw = !word.empty() ? word : initialDict->headword;
+    if (ocrLowConfidence) {
+        return "Offline dictionary status: has entry for OCR guess \"" + hw +
+               "\" ONLY — if the image shows a different word or compound, set \"word\" to the true term and fill its phonetic and concise dict_def.";
+    }
     if (isMissingOrStubPhonetic(initialDict->phonetic, hw)) {
         return "Offline dictionary status: has definitions for \"" + hw +
                "\" but missing phonetic — fill phonetic (and lemma if inflected; leave dict_def=\"\" unless you correct \"word\" to a different term).";

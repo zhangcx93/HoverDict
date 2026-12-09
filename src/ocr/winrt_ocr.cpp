@@ -228,25 +228,27 @@ struct WinrtOcrEngine::Impl {
                 }
             }
         } else {
+            // Symmetric centered 2x bilinear (9:3:3:1 weights, zero subpixel phase shift).
+            // Avoids alternating nearest/blend striping that collapses thin inner strokes on small CJK glyphs (e.g. 闻->闫).
             for (int y = 0; y < dstH; ++y) {
-                int sy0 = y >> 1;
-                int sy1 = (y & 1) ? std::min(srcH - 1, sy0 + 1) : sy0;
-                const uint8_t* r0 = src + (static_cast<size_t>(subY + sy0) * fullW + subX) * 4;
-                const uint8_t* r1 = src + (static_cast<size_t>(subY + sy1) * fullW + subX) * 4;
+                int yc = y >> 1;
+                int yn = (y & 1) ? std::min(srcH - 1, yc + 1) : std::max(0, yc - 1);
+                const uint8_t* rc = src + (static_cast<size_t>(subY + yc) * fullW + subX) * 4;
+                const uint8_t* rn = src + (static_cast<size_t>(subY + yn) * fullW + subX) * 4;
                 uint8_t* dRow = dstBase + static_cast<size_t>(y) * dstStride;
 
                 for (int x = 0; x < dstW; ++x) {
-                    int sx0 = x >> 1;
-                    int sx1 = (x & 1) ? std::min(srcW - 1, sx0 + 1) : sx0;
+                    int xc = x >> 1;
+                    int xn = (x & 1) ? std::min(srcW - 1, xc + 1) : std::max(0, xc - 1);
 
-                    const uint8_t* p00 = r0 + sx0 * 4;
-                    const uint8_t* p10 = r0 + sx1 * 4;
-                    const uint8_t* p01 = r1 + sx0 * 4;
-                    const uint8_t* p11 = r1 + sx1 * 4;
+                    const uint8_t* pcc = rc + xc * 4;
+                    const uint8_t* pcn = rc + xn * 4;
+                    const uint8_t* pnc = rn + xc * 4;
+                    const uint8_t* pnn = rn + xn * 4;
 
-                    int b = (p00[0] + p10[0] + p01[0] + p11[0] + 2) >> 2;
-                    int g = (p00[1] + p10[1] + p01[1] + p11[1] + 2) >> 2;
-                    int r = (p00[2] + p10[2] + p01[2] + p11[2] + 2) >> 2;
+                    int b = (9 * pcc[0] + 3 * pcn[0] + 3 * pnc[0] + pnn[0] + 8) >> 4;
+                    int g = (9 * pcc[1] + 3 * pcn[1] + 3 * pnc[1] + pnn[1] + 8) >> 4;
+                    int r = (9 * pcc[2] + 3 * pcn[2] + 3 * pnc[2] + pnn[2] + 8) >> 4;
 
                     dRow[x * 4 + 0] = mapChannel(b);
                     dRow[x * 4 + 1] = mapChannel(g);
@@ -506,6 +508,36 @@ OcrHit WinrtOcrEngine::recognizeAtCursor(const CapturedImage& img,
     const int scale = (img.dpi <= 120 && subRect.width() <= 1920 && subRect.height() <= 900) ? 2 : 1;
     Impl::PassDiagnostics pass1Diag;
     hit = impl_->runPass(img, subRect, scale, false, isKnownWord, opts, order, &pass1Diag);
+
+    // On HiDPI screens (scale == 1), small fonts (<=18 DIPs) can suffer interior-stroke collapse
+    // on CJK glyphs (e.g. 闻->闫) or miss entirely at 1x. Retry on a tight cursor strip at 2x.
+    if (scale == 1) {
+        const float dpiScale = std::max(1.0f, static_cast<float>(img.dpi) / 96.0f);
+        const int smallGlyphMaxPx = std::max(20, static_cast<int>(std::round(18.0f * dpiScale)));
+        const bool needSmallGlyph2x =
+            hit.found && !hit.wordRect.empty() && hit.wordRect.height() <= smallGlyphMaxPx &&
+            (hit.isProvisionalCjkChar || (isKnownWord && !isKnownWord(hit.word)));
+        const bool needMiss2x = !hit.found && !pass1Diag.sawBoxAtCursor && !pass1Diag.sawGarbledNearCursor;
+        if (needSmallGlyph2x || needMiss2x) {
+            const RectI focusRect = clampAndRebalanceRect(
+                img.cursorX - img.screenX, img.cursorY - img.screenY,
+                static_cast<int>(std::round(480.0f * dpiScale)),
+                static_cast<int>(std::round(96.0f * dpiScale)),
+                { 0, 0, img.width, img.height });
+            if (focusRect.width() <= 1920 && focusRect.height() <= 600) {
+                OcrHit hiHit = impl_->runPass(img, focusRect, 2, false, isKnownWord, opts, order);
+                if (hiHit.found) {
+                    if (!hit.found) {
+                        hit = std::move(hiHit);
+                    } else if (hit.isProvisionalCjkChar && !looksLikeGarbledOcrText(hiHit.sentence)) {
+                        hit = std::move(hiHit);
+                    } else {
+                        hit = chooseBetterOcrHit(hit, hiHit, isKnownWord);
+                    }
+                }
+            }
+        }
+    }
 
     if (!hit.found) {
         const Impl::CursorLocalStats localStats = Impl::estimateCursorLocalStats(img);

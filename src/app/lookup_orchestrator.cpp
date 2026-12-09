@@ -1,6 +1,7 @@
 #include "app/lookup_orchestrator.h"
 #include "ai/ai_client.h"
 #include "capture/screen_context.h"
+#include "common/i18n.h"
 #include "common/log.h"
 #include "common/utf8.h"
 #include "dict/phonetic_utils.h"
@@ -383,19 +384,27 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
         }
 
         const bool isCloud = (cfgSnap.ai.effectiveProvider() == AiProvider::CloudApi);
-        const int cropMaxW = isCloud ? 768 : 1152;
-        const int cropMaxH = isCloud ? 480 : 720;
-        const int cropJpegQ = isCloud ? 75 : 85;
+        const int cropMaxW = isCloud ? 800 : 1152;
+        const int cropMaxH = isCloud ? 560 : 760;
+        const int cropJpegQ = 85;
+
+        auto dictLookupFn = [this](const std::string& w) { return deps_.dictMgr->lookup(w); };
+        CjkGlyphMatch cjkMatch;
+        attachCjkPixelGlyphHint(deps_.cjkGlyphMatcher, dictLookupFn, cfgSnap, img, hit, cjkMatch);
 
         std::vector<uint8_t> jpeg;
+        const int glyphH = cjkMatch.valid ? cjkMatch.glyphScreenRect.height() : 0;
         bool encoded = ScreenCapture::encodeRoiWithCursorMarkerJpeg(
-            img, jpeg, cropMaxW, cropJpegQ, nullptr, VlmCropMode::VisionFallback, cropMaxH);
+            img, jpeg, cropMaxW, cropJpegQ, nullptr, VlmCropMode::VisionFallback, cropMaxH, glyphH);
         if (!encoded || cancelFlag->load(std::memory_order_acquire)) {
             postAiDone(false);
             return;
         }
 
         AiExplainResult aiRes = AiClient::explainAndTranslate(cfgSnap, hit, jpeg, cancelFlag.get(), &img.context, nullptr);
+        if (cancelFlag->load(std::memory_order_acquire)) return;
+        refineVlmLookAlikeWithGlyphMatcher(deps_.cjkGlyphMatcher, dictLookupFn, cfgSnap, img, hit, cjkMatch,
+                                           cancelFlag.get(), aiRes);
         if (cancelFlag->load(std::memory_order_acquire)) return;
 
         std::string cleanWord = sanitizeAiWord(aiRes.word);
@@ -456,26 +465,35 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
     const bool attachVision = visionCapable &&
         (!isCloud || shouldAttachVisionForCloudLookup(hit, initialDict.found, img.context));
 
+    auto dictLookupFn = [this](const std::string& w) { return deps_.dictMgr->lookup(w); };
     std::vector<uint8_t> jpeg;
+    CjkGlyphMatch cjkMatch;
     if (attachVision) {
+        attachCjkPixelGlyphHint(deps_.cjkGlyphMatcher, dictLookupFn, cfgSnap, img, hit, cjkMatch);
         const VlmCropMode cropMode = hit.hasSentenceContext ? VlmCropMode::ProseParagraph : VlmCropMode::VisualScene;
         const RectI* focusRect = (cropMode == VlmCropMode::ProseParagraph && !hit.paragraphRect.empty())
             ? &hit.paragraphRect : nullptr;
-        const int cropMaxW = isCloud ? 768 : 1152;
-        const int cropMaxH = isCloud ? 480 : 720;
-        const int cropJpegQ = isCloud ? 75 : 85;
-        ScreenCapture::encodeRoiWithCursorMarkerJpeg(img, jpeg, cropMaxW, cropJpegQ, focusRect, cropMode, cropMaxH);
+        const int cropMaxW = isCloud ? 800 : 1152;
+        const int cropMaxH = isCloud ? 560 : 760;
+        const int cropJpegQ = 85;
+        const int glyphH = !hit.wordRect.empty() ? hit.wordRect.height()
+                                                 : (cjkMatch.valid ? cjkMatch.glyphScreenRect.height() : 0);
+        ScreenCapture::encodeRoiWithCursorMarkerJpeg(img, jpeg, cropMaxW, cropJpegQ, focusRect, cropMode, cropMaxH, glyphH);
     }
 
     AiExplainResult aiRes = AiClient::explainAndTranslate(cfgSnap, hit, jpeg, cancelFlag.get(), &img.context, &initialDict);
     if (cancelFlag->load(std::memory_order_acquire)) return;
+    if (attachVision) {
+        refineVlmLookAlikeWithGlyphMatcher(deps_.cjkGlyphMatcher, dictLookupFn, cfgSnap, img, hit, cjkMatch,
+                                           cancelFlag.get(), aiRes);
+        if (cancelFlag->load(std::memory_order_acquire)) return;
+    }
 
     if (!aiRes.ok) {
         postAiDone(false, aiRes.errorMessage);
         return;
     }
 
-    auto dictLookupFn = [this](const std::string& w) { return deps_.dictMgr->lookup(w); };
     auto aip = std::make_unique<AiPayload>();
     aip->requestId = reqId;
     if (shouldReplaceOcrWordWithAiWord(hit.word, initialDict, aiRes.word, aiRes.sentence.text)) {

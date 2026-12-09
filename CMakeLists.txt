@@ -41,6 +41,7 @@ add_library(hoverdict_core STATIC
     src/ocr/ocr_quality.cpp
     src/ocr/ocr_paragraph.cpp
     src/ocr/sentence_extractor.cpp
+    src/ocr/cjk_glyph_matcher.cpp
     src/ai/http_client.cpp
     src/ai/highlight_matcher.cpp
     src/ai/highlight_reconcile.cpp
@@ -56,7 +57,7 @@ add_library(hoverdict_core STATIC
     src/ui/word_highlight_core.cpp
 )
 target_include_directories(hoverdict_core PUBLIC src)
-target_link_libraries(hoverdict_core PUBLIC miniz_core advapi32 winhttp shlwapi user32 setupapi iphlpapi)
+target_link_libraries(hoverdict_core PUBLIC miniz_core advapi32 gdi32 shell32 winhttp shlwapi user32 setupapi iphlpapi)
 target_compile_definitions(hoverdict_core PUBLIC UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
 
 # Main executable

@@ -7,6 +7,7 @@ int main() {
     testLemmatizer();
     testSentenceExtraction();
     testMixedCjkOcrAndHoverPrecision();
+    testCjkGlyphMatcherAndLookAlikes();
     testHighlightAndLlmParsing();
     testPopupDynamicExpansionAndPrefetchDefaults();
     testStarDictAndMdxRoundTrip();

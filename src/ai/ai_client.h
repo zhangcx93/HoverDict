@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common/types.h"
+#include "ocr/cjk_glyph_matcher.h"
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -69,6 +70,28 @@ std::string formatScreenContextForPrompt(const ScreenContext* screenCtx,
 bool parseAiExplainJson(const std::string& rawLlm,
                         const OcrHit& ocrHit,
                         AiExplainResult& out);
+
+// Runs the local CJK pixel-stroke DEF/HOG matcher when appropriate (VisionFallback or provisional CJK char)
+// and populates `hit.visualGlyphHint` / `hit.ocrContradictedByGlyphMatch` only on high-precision strong matches.
+void attachCjkPixelGlyphHint(const CjkGlyphMatcher* matcher,
+                             const std::function<DictEntry(const std::string&)>& dictLookup,
+                             const AppConfig& cfg,
+                             const CapturedImage& img,
+                             OcrHit& hit,
+                             CjkGlyphMatch& outMatch);
+
+// Post-VLM look-alike guard: when the local pixel-stroke matcher found an overwhelming CJK winner
+// (score >= 0.80, margin >= 0.055) that exists in the offline dictionary, and the VLM slipped into a
+// visually similar look-alike (single char or compound containing a look-alike char lagging by >= 0.055),
+// runs one fast confirmation pass locked to the pixel-verified character so headword & explanation align.
+void refineVlmLookAlikeWithGlyphMatcher(const CjkGlyphMatcher* matcher,
+                                        const std::function<DictEntry(const std::string&)>& dictLookup,
+                                        const AppConfig& cfg,
+                                        const CapturedImage& img,
+                                        const OcrHit& baseHit,
+                                        const CjkGlyphMatch& cjkMatch,
+                                        const std::atomic<bool>* cancelFlag,
+                                        AiExplainResult& aiRes);
 
 class AiClient {
 public:

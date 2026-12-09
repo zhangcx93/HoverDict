@@ -2,6 +2,7 @@
 
 #include "qa/qa_helpers.h"
 #include "ai/ai_client.h"
+#include "common/utf8.h"
 #include "ui/d2d_surface.h"
 
 #include <psapi.h>
@@ -207,6 +208,15 @@ void runCaptureOcrAi(QaAppContext& ctx,
     }, opts);
 
     if (!runAi) return;
+
+    AppConfig c = ctx.cfg;
+    c.sourceLanguages = srcLangs;
+    c.targetLanguage = targetLang;
+    auto dictLookupFn = [&ctx](const std::string& w) { return ctx.dictMgr.lookup(w); };
+
+    CjkGlyphMatch cjkMatch;
+    attachCjkPixelGlyphHint(&ctx.cjkGlyphMatcher, dictLookupFn, c, outImg, outHit, cjkMatch);
+
     std::vector<uint8_t> jpg;
     VlmCropMode cm = forceFallbackCrop
         ? VlmCropMode::VisionFallback
@@ -214,13 +224,14 @@ void runCaptureOcrAi(QaAppContext& ctx,
                         : VlmCropMode::VisionFallback);
     const RectI* focus = (cm == VlmCropMode::ProseParagraph && !outHit.paragraphRect.empty())
         ? &outHit.paragraphRect : nullptr;
-    if (ScreenCapture::encodeRoiWithCursorMarkerJpeg(outImg, jpg, 1152, 85, focus, cm, 720)) {
-        AppConfig c = ctx.cfg;
-        c.sourceLanguages = srcLangs;
-        c.targetLanguage = targetLang;
+    const int glyphH = !outHit.wordRect.empty() ? outHit.wordRect.height()
+                                                : (cjkMatch.valid ? cjkMatch.glyphScreenRect.height() : 0);
+    if (ScreenCapture::encodeRoiWithCursorMarkerJpeg(outImg, jpg, 1152, 85, focus, cm, 720, glyphH)) {
         DictEntry initDict = outHit.found ? ctx.dictMgr.lookup(outHit.word) : DictEntry{};
         outAi = AiClient::explainAndTranslate(c, outHit, jpg, nullptr, &outImg.context,
                                               outHit.found ? &initDict : nullptr);
+        refineVlmLookAlikeWithGlyphMatcher(&ctx.cjkGlyphMatcher, dictLookupFn, c, outImg, outHit, cjkMatch,
+                                           nullptr, outAi);
     }
 }
 

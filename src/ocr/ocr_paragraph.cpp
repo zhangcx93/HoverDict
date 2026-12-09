@@ -179,7 +179,10 @@ bool textLooksLikeSentenceContext(const std::string& sentence, const std::string
             if (cp == 0x3002 || cp == 0xFF01 || cp == 0xFF1F || cp == 0xFF0C || cp == 0xFF1B ||
                 cp == '.' || cp == '!' || cp == '?' || cp == ',') hasCjkPunct = true;
         }
-        return (hasCjkPunct && nonWsCps >= 5) || nonWsCps >= 9;
+        if (hasCjkPunct && nonWsCps >= 5) return true;
+        const size_t sentCps = countUtf8Codepoints(cleanSent);
+        const size_t wordCps = countUtf8Codepoints(cleanWord);
+        return nonWsCps >= 6 && sentCps >= wordCps + 3;
     }
 
     std::vector<std::string> toks;

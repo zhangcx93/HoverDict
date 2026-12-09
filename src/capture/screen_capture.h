@@ -53,7 +53,8 @@ public:
                                               int jpegQuality = 85,
                                               const RectI* focusScreenRect = nullptr,
                                               VlmCropMode cropMode = VlmCropMode::ProseParagraph,
-                                              int maxHeight = 720);
+                                              int maxHeight = 720,
+                                              int cursorWordHeightPx = 0);
 
     // Encodes an explicit captured region image cleanly to JPEG (NO cursor ring marker)
     // for full-paragraph VLM reading and translation.

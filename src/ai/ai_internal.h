@@ -198,7 +198,8 @@ std::string buildPromptExamplesForHover(const std::string& targetLang);
 std::string buildPromptExampleJson(const std::string& targetLang);
 std::string buildAlignmentPromptRule(bool withInSentence);
 std::string buildDictGapPromptRule(const std::string& targetLang);
-std::string formatDictGapHintForPrompt(const DictEntry* initialDict, const std::string& word);
+std::string formatDictGapHintForPrompt(const DictEntry* initialDict, const std::string& word,
+                                       bool ocrLowConfidence = false);
 std::string sanitizeAiDictDef(const std::string& rawDef);
 std::string buildSourceHintLine(const AppConfig& cfg);
 bool inputLooksLikeSentence(const std::string& trimmed);

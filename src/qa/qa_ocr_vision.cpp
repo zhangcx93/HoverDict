@@ -10,7 +10,7 @@ namespace qa {
 
 namespace {
 
-enum class MockSceneKind { GameMenu = 0, MusicApp = 1, WebGitHub = 2 };
+enum class MockSceneKind { GameMenu = 0, MusicApp = 1, WebGitHub = 2, OutlinedCjkVideo = 3 };
 
 LRESULT CALLBACK visualContextWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m != WM_PAINT) return DefWindowProcW(h, m, w, l);
@@ -75,6 +75,32 @@ LRESULT CALLBACK visualContextWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         fillBox(392, rc.bottom - 31, 520, rc.bottom - 26, RGB(30, 215, 96));
         drawTxt(L"04:03", 704, rc.bottom - 38, 15, FW_NORMAL, RGB(165, 170, 180));
         drawTxt(L"Prev    Pause    Next    Repeat", 420, rc.bottom - 74, 17, FW_NORMAL, RGB(205, 210, 220));
+    } else if (kind == static_cast<int>(MockSceneKind::OutlinedCjkVideo)) {
+        fillBox(0, 0, rc.right, rc.bottom, RGB(206, 194, 175));
+        auto drawOutlined = [&](const wchar_t* txt, int x, int y, int sz, COLORREF fillCol) {
+            HFONT f = CreateFontW(-sz, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+                                  DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Microsoft YaHei");
+            HGDIOBJ old = SelectObject(dc, f);
+            SetTextColor(dc, RGB(12, 12, 12));
+            for (int dy = -3; dy <= 3; ++dy) {
+                for (int dx = -3; dx <= 3; ++dx) {
+                    if (dx * dx + dy * dy > 10) continue;
+                    TextOutW(dc, x + dx, y + dy, txt, static_cast<int>(wcslen(txt)));
+                }
+            }
+            SetTextColor(dc, fillCol);
+            TextOutW(dc, x, y, txt, static_cast<int>(wcslen(txt)));
+            SelectObject(dc, old);
+            DeleteObject(f);
+        };
+        drawOutlined(L"\x71A5", 90,  86, 52, RGB(252, 244, 130));  // 熥
+        drawOutlined(L"\x826E", 162, 86, 52, RGB(252, 244, 130));  // 艮
+        drawOutlined(L"\x8585", 234, 86, 52, RGB(252, 244, 130));  // 薅
+        drawOutlined(L"\x76B4", 306, 86, 52, RGB(252, 244, 130));  // 皴
+        drawOutlined(L"\x82F6", 378, 86, 52, RGB(236, 86, 86));    // 苶
+        drawOutlined(L"\x300A\x5E84\x5B50\x00B7\x9F50\x7269\x8BBA\x300B", 90, 210, 44, RGB(120, 235, 210));
+        drawOutlined(L"\x82F6", 140, 290, 52, RGB(236, 86, 86));   // 苶
+        drawOutlined(L"\x7136\x75B2\x5F79", 196, 290, 52, RGB(120, 235, 210)); // 然疲役
     } else {
         fillBox(0, 0, rc.right, rc.bottom, RGB(13, 17, 23));
         fillBox(0, 0, rc.right, 112, RGB(22, 27, 34));
@@ -392,6 +418,95 @@ void runVisualContextAndPaperChecks(QaAppContext& ctx, Reporter& rep, const std:
                   " ocrInc='" + incHit.word + "' incSentCtx=" + std::to_string(incHit.hasSentenceContext) +
                   " aiWord='" + sAi.word + "' hasSent=" + std::to_string(sAi.hasSentence()) +
                   " box=" + std::to_string(popupHasBox) + " tr='" + sAi.translation.text + "'");
+    }
+
+    // (6) Small 14px CJK chat bubble OCR + Vision look-alike recovery ('闻' vs '闫' in '不想闻汽车臭味')
+    {
+        TextWindow chatWnd;
+        TextWindowSpec cs{ 180, 160, 760, 220, 40, 44, 40, 36, RGB(243, 243, 243), RGB(25, 25, 25), 14, L"Microsoft YaHei UI", L"\x5FAE\x4FE1" };
+        chatWnd.create(ctx.hInst, cs,
+            L"\x4E0D\x60F3\x95FB\x6C7D\x8F66\x81ED\x5473\r\n"
+            L"\x5730\x94C1\x4E0A\x4E86");
+        auto [wx, wy] = chatWnd.measureWordCenter(0, L"\x4E0D\x60F3", L"\x95FB");
+
+        CapturedImage cImg; OcrHit cHit; AiExplainResult cAi;
+        runCaptureOcrAi(ctx, wx, wy, { "en", "ja", "zh" }, "Simplified Chinese", false, cImg, cHit, cAi);
+        const bool ocrWenOk = cHit.found && cHit.word.find("\xE9\x97\xBB") != std::string::npos &&
+                              cHit.word.find("\xE9\x97\xAB") == std::string::npos && cHit.hasSentenceContext;
+
+        // Also verify live Vision overcomes a deliberately poisoned look-alike OCR hint ('闫' -> '闻')
+        // even under VisualScene downscaling, using the magnified close-up strip!
+        bool visionRecoveredOk = !healthy;
+        std::string poisonedAiWord, poisonedMeaning;
+        if (healthy && cImg.valid()) {
+            OcrHit poisoned = cHit;
+            poisoned.found = true;
+            poisoned.word = "\xE9\x97\xAB"; // '闫'
+            poisoned.rawToken = "\xE9\x97\xAB";
+            poisoned.isProvisionalCjkChar = true;
+            poisoned.hasSentenceContext = false;
+            poisoned.sentence = "\xE4\xB8\x8D\xE6\x83\xB3\xE9\x97\xAB\xE6\xB1\xBD\xE8\xBD\xA6\xE5\x91\xB3";
+            poisoned.nearbyUiTexts = { poisoned.sentence, "\xE5\x9C\xB0\xE9\x93\x81\xE4\xB8\x8A\xE4\xBA\x86" };
+
+            std::vector<uint8_t> jpg;
+            bool encOk = ScreenCapture::encodeRoiWithCursorMarkerJpeg(
+                cImg, jpg, 800, 85, nullptr, VlmCropMode::VisualScene, 560);
+            if (encOk) {
+                AppConfig c = ctx.cfg;
+                c.sourceLanguages = { "en", "ja", "zh" };
+                c.targetLanguage = "Simplified Chinese";
+                DictEntry yanDict = ctx.dictMgr.lookup("\xE9\x97\xAB");
+                AiExplainResult fixAi = AiClient::explainAndTranslate(c, poisoned, jpg, nullptr, &cImg.context, &yanDict);
+                poisonedAiWord = fixAi.word;
+                poisonedMeaning = fixAi.contextMeaning;
+                visionRecoveredOk = fixAi.ok &&
+                    fixAi.word.find("\xE9\x97\xBB") != std::string::npos &&
+                    fixAi.word.find("\xE9\x97\xAB") == std::string::npos;
+            }
+        }
+        rep.check("Small 14px CJK chat OCR ('\xE9\x97\xBB') & Vision look-alike recovery ('\xE9\x97\xAB' -> '\xE9\x97\xBB')",
+                  ocrWenOk && visionRecoveredOk,
+                  "ocr='" + cHit.word + "' sentCtx=" + std::to_string(cHit.hasSentenceContext) +
+                  " poisonedAiWord='" + poisonedAiWord + "' meaning='" + poisonedMeaning + "'");
+    }
+
+    // (7) Stylized outlined rare CJK video subtitles ('熥 艮 薅 皴 苶' / '《庄子·齐物论》 苶然疲役')
+    //     Verifies local pixel-stroke DEF/HOG matcher + 3-zone unoccluded VLM recovers '苶' (NOT '茶'/'荼') & '薅'!
+    {
+        for (int wait = 0; wait < 80 && !ctx.cjkGlyphMatcher.isReady(); ++wait) pumpMessages(100);
+        SetWindowTextW(ctxWnd, L"\x201C\x4E1C\x5317\x5492\x8BED\x201D\x5230\x5E95\x662F\x5565\xFF1F_bilibili - Google Chrome");
+        SetWindowLongPtrW(ctxWnd, GWLP_USERDATA, static_cast<LONG_PTR>(MockSceneKind::OutlinedCjkVideo));
+        InvalidateRect(ctxWnd, nullptr, TRUE);
+        UpdateWindow(ctxWnd);
+        pumpMessages(140);
+
+        CapturedImage nieImg, haoImg;
+        OcrHit nieHit, haoHit;
+        AiExplainResult nieAi, haoAi;
+        runCaptureOcrAi(ctx, 140 + 404, 110 + 114, { "en", "ja", "zh" }, "Simplified Chinese", healthy, nieImg, nieHit, nieAi, true);
+        runCaptureOcrAi(ctx, 140 + 260, 110 + 114, { "en", "ja", "zh" }, "Simplified Chinese", false, haoImg, haoHit, haoAi, true);
+
+        CjkGlyphMatch nieMatch = ctx.cjkGlyphMatcher.matchAtCursor(nieImg);
+        CjkGlyphMatch haoMatch = ctx.cjkGlyphMatcher.matchAtCursor(haoImg);
+        const bool matcherOk = ctx.cjkGlyphMatcher.isReady() &&
+                               nieMatch.valid && nieMatch.isStrong && nieMatch.topCharUtf8 == "\xE8\x8B\xB6" &&
+                               haoMatch.valid && haoMatch.isStrong && haoMatch.topCharUtf8 == "\xE8\x96\x85";
+        const bool visionNieOk = !healthy || (nieAi.ok &&
+                                              nieAi.word.find("\xE8\x8B\xB6") != std::string::npos &&
+                                              nieAi.word.find("\xE8\x8C\xB6") == std::string::npos &&
+                                              nieAi.word.find("\xE8\x8D\xBC") == std::string::npos);
+        if (healthy && nieAi.ok) {
+            AppConfig c = ctx.cfg; c.uiLanguage = "zh-Hans"; c.targetLanguage = "Simplified Chinese"; c.theme = "light";
+            DictEntry de = ctx.dictMgr.lookup(nieAi.word);
+            if (!de.found) de.headword = de.queriedWord = nieAi.word;
+            snapshotPopup(ctx, 47, de, nieHit, nieImg, nieAi, c, outDir + L"\\qa_47_outlined_rare_cjk_nie_light.png", 0xCEC2AF);
+        }
+        rep.check("Stylized outlined rare CJK video subtitles ('\xE8\x8B\xB6' vs '\xE8\x8C\xB6'/'\xE8\x8D\xBC' & '\xE8\x96\x85')",
+                  matcherOk && visionNieOk,
+                  "ready=" + std::to_string(ctx.cjkGlyphMatcher.isReady()) +
+                  " nieMatch='" + nieMatch.topCharUtf8 + "'(" + std::to_string(static_cast<int>(nieMatch.topScore * 100)) + "%)" +
+                  " haoMatch='" + haoMatch.topCharUtf8 + "'(" + std::to_string(static_cast<int>(haoMatch.topScore * 100)) + "%)" +
+                  " aiWord='" + nieAi.word + "' meaning='" + nieAi.contextMeaning + "'");
     }
 
     DestroyWindow(ctxWnd);
