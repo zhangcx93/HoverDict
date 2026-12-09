@@ -419,7 +419,7 @@ JsonValue buildGeminiResponseSchema(ai_detail::AiJsonSchemaKind kind) {
             itemSchema["required"] = std::move(itemReq);
             itemSchema["propertyOrdering"] = std::move(itemOrder);
             f["type"] = "ARRAY";
-            f["maxItems"] = 48;
+            f["maxItems"] = 64;
             f["items"] = std::move(itemSchema);
         } else {
             f["type"] = "STRING";

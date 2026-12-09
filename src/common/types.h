@@ -106,6 +106,7 @@ struct OcrHit {
     RectI wordRect;              // Screen rect of hovered word
     RectI paragraphRect;         // Screen rect of clustered paragraph containing hovered word
     std::string sentence;        // Extracted containing sentence (or local line text when not in a sentence)
+    std::string sentenceLines;   // Optional \n-separated line-preserving draft when sentence spans >= 2 OCR lines
     size_t wordOffsetInSentence = std::string::npos;
     size_t wordLenInSentence = 0;
     bool isProvisionalCjkChar = false; // Single CJK char awaiting VLM compound expansion

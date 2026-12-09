@@ -53,7 +53,7 @@ const PromptExampleRow* matchPromptExampleRow(const std::string& targetLang) {
     static constexpr PromptExampleRow kEn{
         "changes", "dayanıklı", "dajanɯkˈɫɯ", "", "adj. durable; resilient; sturdy", "resilient; able to withstand or recover quickly from difficulties",
         "Zorluklara rağmen oldukça [[dayanıklı]] kaldı.", "Despite the difficulties, she remained quite [[resilient]].", "resilient",
-        "[{\"s\":\"Zorluklara\",\"t\":\"difficulties\"},{\"s\":\"rağmen\",\"t\":\"Despite\"},{\"s\":\"oldukça\",\"t\":\"quite\"},{\"s\":\"dayanıklı\",\"t\":\"resilient\"},{\"s\":\"kaldı\",\"t\":\"remained\"}]",
+        "[{\"s\":\"Zorluklara\",\"t\":\"difficulties\"},{\"s\":\"rağmen\",\"t\":\"Despite\"},{\"s\":\"oldukça\",\"t\":\"quite\"},{\"s\":\"dayanıklı\",\"t\":\"resilient\"},{\"s\":\"kaldı\",\"t\":\"she remained\"}]",
         "Oyna", "ojˈna", "Start Game (main menu button to launch the game)",
         "Oynat", "ojˈnat", "Play (playback control button in a music/media player)"
     };
@@ -133,14 +133,28 @@ std::string buildPromptExampleJson(const std::string& targetLang) {
            "\"alignments\":[{\"s\":\"<verbatim source word/minimal phrase>\",\"t\":\"<verbatim translated word/minimal phrase>\"}]}";
 }
 
+std::string buildSentenceCleanupPromptRule(bool hasImage) {
+    if (hasImage) {
+        return "Sentence boundary cleanup: any OCR draft excerpt is a rough automated capture and often attaches extra leading/trailing text from adjacent headings/titles, author names, @handles, timestamps, engagement counts, UI buttons/links/badges (e.g. \"Show more\", \"Translate post\"), bullet prefixes, or neighboring unrelated lines/paragraphs. "
+               "Use BOTH the screenshot's visual layout (spacing, font size/weight, cards, borders) AND linguistic sense to isolate ONLY the single true complete sentence (or self-contained clause/message) containing [[word]] into `sentence` — join wrapped prose lines into one clean line, keep the exact wording of the real sentence without inventing text, and discard ALL attached UI chrome, metadata, headings, or unrelated adjacent lines/sentences.";
+    }
+    return "Sentence boundary cleanup: the OCR excerpt is a rough automated capture and frequently attaches extra leading/trailing text from adjacent headings/titles, author names, @handles, timestamps, engagement counts, UI buttons/links/badges (e.g. \"Show more\", \"Translate post\"), breadcrumbs, bullet markers, or neighboring unrelated lines/paragraphs/sentences. "
+           "FIRST determine whether `word` genuinely sits inside a real sentence/clause/statement (`in_sentence`: true) or only inside a standalone UI label, heading, tag, or metadata (`in_sentence`: false). "
+           "When `in_sentence` is true, trim/isolate ONLY the single true complete sentence (or self-contained clause/message) containing [[word]] into `sentence` — join wrapped prose lines cleanly with spaces, preserve the real sentence's exact wording without inventing text, and discard ALL attached non-sentence noise, headings, metadata, UI chrome, or unrelated adjacent lines/sentences. "
+           "Translate ONLY that cleaned `sentence` into `translation`.";
+}
+
 std::string buildAlignmentPromptRule(bool withInSentence) {
     std::string rule =
-        "Also populate `alignments`: an array of {\"s\":\"<exact verbatim word/phrase from sentence>\",\"t\":\"<exact verbatim translation counterpart>\"} pairs in source-sentence order for an interactive word-by-word hover map covering ALL content words in the sentence (including the target word; at most 40 key pairs on very long sentences). "
-        "Strongly prefer SINGLE-WORD pairs (always split modifiers, adjectives, nouns, and verbs separately when each maps cleanly, e.g. {\"s\":\"modern\",\"t\":\"现代\"}, {\"s\":\"high-speed\",\"t\":\"高速\"}, {\"s\":\"fiber\",\"t\":\"光纤\"}, {\"s\":\"networks\",\"t\":\"网络\"}); "
-        "ONLY group 2 words when they form an indivisible idiom, phrasal verb, or compound with no word-by-word split. "
-        "NEVER bundle 3+ words or clauses; exclude punctuation; copy exact verbatim substrings without [[...]] brackets";
+        "Also populate `alignments`: an array of {\"s\":\"<exact verbatim word/phrase from sentence>\",\"t\":\"<exact verbatim translation counterpart>\"} pairs in left-to-right source-sentence order for an interactive bidirectional word-by-word hover map covering EVERY word/unit in `sentence` that has an identifiable counterpart in `translation` (including the target word, nouns, verbs, adjectives, adverbs, pronouns, prepositions, conjunctions, modals, negation, quantifiers, numbers, proper nouns, and preserved acronyms/identifiers; up to 60 pairs). "
+        "Skip ONLY pure grammatical glue with no counterpart in the other language (e.g. an omitted English article a/the or an absorbed structural particle). "
+        "If the same word appears multiple times in `sentence`, emit a separate pair for EACH occurrence in left-to-right order. "
+        "Check BOTH directions so no meaningful word/segment in `translation` with a clear source counterpart is left unmapped. "
+        "Strongly prefer SINGLE-WORD pairs (always split modifiers, adjectives, nouns, prepositions, and verbs separately when each maps cleanly, e.g. {\"s\":\"modern\",\"t\":\"现代\"}, {\"s\":\"high-speed\",\"t\":\"高速\"}, {\"s\":\"fiber\",\"t\":\"光纤\"}, {\"s\":\"networks\",\"t\":\"网络\"}); "
+        "ONLY group 2 words for an indivisible idiom, phrasal verb, or compound with no word-by-word split. "
+        "NEVER bundle 3+ words or clauses; exclude punctuation; copy exact verbatim substrings from `sentence` and `translation` without [[...]] brackets or `...` ellipses (if one word maps to two separated pieces like Chinese `在...中`, emit two pairs sharing the same `s`: {\"s\":\"in\",\"t\":\"在\"}, {\"s\":\"in\",\"t\":\"中\"})";
     if (withInSentence) rule += "; return [] when `in_sentence` is false";
-    rule += ").";
+    rule += ".";
     return rule;
 }
 
@@ -627,10 +641,68 @@ std::string formatScreenContextForPrompt(const ScreenContext* screenCtx,
 
 namespace ai_detail {
 
+namespace {
+
+std::string collapseSentenceLineBreaks(const std::string& raw) {
+    if (raw.find('\n') == std::string::npos && raw.find('\r') == std::string::npos) return raw;
+    std::string out;
+    out.reserve(raw.size());
+    size_t i = 0;
+    while (i < raw.size()) {
+        if (raw[i] == '\r' || raw[i] == '\n') {
+            while (i < raw.size() && (raw[i] == '\r' || raw[i] == '\n' || raw[i] == ' ' || raw[i] == '\t')) ++i;
+            if (!out.empty() && i < raw.size() && out.back() != ' ') {
+                // Only insert a space across line breaks when not joining two CJK ideographs/kana directly.
+                size_t pPrev = out.size() - 1;
+                while (pPrev > 0 && (static_cast<unsigned char>(out[pPrev]) & 0xC0) == 0x80) --pPrev;
+                size_t tmpPrev = pPrev;
+                uint32_t prevCp = decodeUtf8Codepoint(out, tmpPrev);
+                size_t tmpNext = i;
+                uint32_t nextCp = decodeUtf8Codepoint(raw, tmpNext);
+                bool prevCjk = isCjkIdeographCp(prevCp) || isKanaCp(prevCp);
+                bool nextCjk = isCjkIdeographCp(nextCp) || isKanaCp(nextCp);
+                if (!(prevCjk && nextCjk)) out.push_back(' ');
+            }
+        } else {
+            out.push_back(raw[i++]);
+        }
+    }
+    return trimAscii(out);
+}
+
+double rebaseRelPosForCleanedSentence(const OcrHit& ocrHit, const std::string& cleanPlainSent) {
+    const double baseRel = computeOcrWordRelPos(ocrHit);
+    if (cleanPlainSent.empty() || ocrHit.sentence.empty() ||
+        ocrHit.wordOffsetInSentence == std::string::npos ||
+        ocrHit.wordOffsetInSentence >= ocrHit.sentence.size()) {
+        return baseRel;
+    }
+    if (cleanPlainSent.size() >= ocrHit.sentence.size()) return baseRel;
+    size_t subOff = ocrHit.sentence.find(cleanPlainSent);
+    if (subOff == std::string::npos) {
+        std::string lowFull = toLowerUtf8(ocrHit.sentence);
+        std::string lowSub = toLowerUtf8(cleanPlainSent);
+        if (lowFull.size() == ocrHit.sentence.size() && lowSub.size() == cleanPlainSent.size()) {
+            subOff = lowFull.find(lowSub);
+        }
+    }
+    if (subOff != std::string::npos &&
+        ocrHit.wordOffsetInSentence >= subOff &&
+        ocrHit.wordOffsetInSentence < subOff + cleanPlainSent.size()) {
+        double relOffset = static_cast<double>(ocrHit.wordOffsetInSentence - subOff) + ocrHit.wordLenInSentence * 0.5;
+        return std::clamp(relOffset / static_cast<double>(cleanPlainSent.size()), 0.0, 1.0);
+    }
+    return baseRel;
+}
+
+} // namespace
+
 LlmJsonParseStatus parseAiExplainJsonDetailed(const std::string& rawLlm,
                                               const OcrHit& ocrHit,
                                               AiExplainResult& out,
-                                              std::string* outDiagError) {
+                                              std::string* outDiagError,
+                                              size_t* outRawAlignCount) {
+    if (outRawAlignCount) *outRawAlignCount = 0;
     JsonValue obj;
     bool wasSalvaged = false;
     std::string diag;
@@ -649,9 +721,9 @@ LlmJsonParseStatus parseAiExplainJsonDetailed(const std::string& rawLlm,
     bool hasInSentenceField = obj.has("in_sentence") && obj.get("in_sentence").isBool();
     bool inSentence = hasInSentenceField ? obj.get("in_sentence").asBool(true) : true;
     std::string sent = obj.has("sentence")
-        ? (obj.get("sentence").isString() ? trimAscii(obj.get("sentence").asString()) : "")
-        : trimAscii(ocrHit.sentence);
-    std::string trans = trimAscii(obj.get("translation").asString());
+        ? (obj.get("sentence").isString() ? collapseSentenceLineBreaks(trimAscii(obj.get("sentence").asString())) : "")
+        : collapseSentenceLineBreaks(trimAscii(ocrHit.sentence));
+    std::string trans = collapseSentenceLineBreaks(trimAscii(obj.get("translation").asString()));
     std::string hlTrans = trimAscii(obj.get("highlight_in_translation").asString());
     std::string ctx = trimAscii(obj.get("context_meaning").asString());
 
@@ -693,7 +765,8 @@ LlmJsonParseStatus parseAiExplainJsonDetailed(const std::string& rawLlm,
     out.sentence = HighlightedText{};
     out.translation = HighlightedText{};
     out.alignments.clear();
-    const double ocrRelPos = computeOcrWordRelPos(ocrHit);
+    const std::string plainSentForRebase = trimAscii(parseHighlightMarkers(sent).text);
+    const double ocrRelPos = rebaseRelPosForCleanedSentence(ocrHit, plainSentForRebase);
 
     std::vector<std::pair<std::string, std::string>> rawAlignPairs;
     if (!suppressSentence && obj.has("alignments") && obj.get("alignments").isArray()) {
@@ -718,6 +791,7 @@ LlmJsonParseStatus parseAiExplainJsonDetailed(const std::string& rawLlm,
             }
         }
     }
+    if (outRawAlignCount) *outRawAlignCount = rawAlignPairs.size();
 
     if (!sent.empty()) {
         if (sent.find("[[") != std::string::npos) {

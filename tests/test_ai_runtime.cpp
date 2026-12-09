@@ -462,7 +462,7 @@ void testCloudApiOptimizations() {
                     gc.get("responseSchema").get("properties").has("alignments"));
         const auto& gemAlign = gc.get("responseSchema").get("properties").get("alignments");
         EXPECT_EQ(gemAlign.get("type").asString(), std::string("ARRAY"));
-        EXPECT_EQ(gemAlign.get("maxItems").asInt(0), 48);
+        EXPECT_EQ(gemAlign.get("maxItems").asInt(0), 64);
         EXPECT_EQ(gemAlign.get("items").get("type").asString(), std::string("OBJECT"));
         EXPECT_TRUE(gemAlign.get("items").get("properties").has("s") &&
                     gemAlign.get("items").get("properties").has("t"));

@@ -654,4 +654,117 @@ void testBidirectionalWordAlignments() {
         EXPECT_TRUE(parseAiExplainJsonDetailed(emptyVision, blankHit, resEmpty) == LlmJsonParseStatus::EmptyResponse);
         EXPECT_TRUE(!parseAiExplainJson(emptyVision, blankHit, resEmpty));
     }
+
+    // 8) Alignment completeness & robustness: curly apostrophes, discontinuous ellipses, overlapping CJK spans,
+    //    CJK particle fallback, bidirectional lemmatization, verbatim token recovery, and trimmed-sentence relPos rebase
+    {
+        auto findAlignTgt = [&](const std::vector<WordAlignment>& aligns,
+                                const std::string& srcText,
+                                const std::string& trText,
+                                const std::string& wantSrc) -> std::string {
+            for (const auto& a : aligns) {
+                if (sliceSpans(srcText, a.sourceSpans) == wantSrc) {
+                    return sliceSpans(trText, a.translationSpans);
+                }
+            }
+            return {};
+        };
+
+        // 8a. Curly apostrophes + discontinuous ellipsis ("在...中") + overlapping CJK spans + verbatim token recovery ("19th", "12")
+        HighlightedText src1{
+            "In Japan\xE2\x80\x99s 19th-century reforms, Confucianism deeply influenced 12 academies.",
+            {}
+        };
+        HighlightedText tr1{
+            "\xE5\x9C\xA8\xE6\x97\xA5\xE6\x9C\xAC\xE7\x9A\x84" "19\xE4\xB8\x96\xE7\xBA\xAA\xE6\x94\xB9\xE9\x9D\xA9\xE4\xB8\xAD\xEF\xBC\x8C\xE5\x84\x92\xE5\xAE\xB6\xE6\x80\x9D\xE6\x83\xB3\xE5\xAF\xB9" "12\xE6\x89\x80\xE4\xB9\xA6\xE9\x99\xA2\xE4\xBA\xA7\xE7\x94\x9F\xE4\xBA\x86\xE6\xB7\xB1\xE8\xBF\x9C\xE5\xBD\xB1\xE5\x93\x8D\xE3\x80\x82",
+            {}
+        };
+        auto al1 = resolveWordAlignments(src1, tr1, {
+            { "In", "\xE5\x9C\xA8...\xE4\xB8\xAD" },                         // Discontinuous circumposition
+            { "Japan's", "\xE6\x97\xA5\xE6\x9C\xAC\xE7\x9A\x84" },            // ASCII apostrophe vs curly U+2019 in sentence
+            { "reforms", "\xE6\x94\xB9\xE9\x9D\xA9" },
+            { "Confucianism", "\xE5\x84\x92\xE5\xAE\xB6\xE6\x80\x9D\xE6\x83\xB3" },
+            { "deeply", "\xE6\xB7\xB1\xE8\xBF\x9C" },                         // Tight inner span inside "产生了深远影响"
+            { "influenced", "\xE4\xBA\xA7\xE7\x94\x9F\xE4\xBA\x86\xE6\xB7\xB1\xE8\xBF\x9C\xE5\xBD\xB1\xE5\x93\x8D" }, // Overlapping outer span -> must trim around "深远" instead of dropping!
+            { "academies", "\xE4\xB9\xA6\xE9\x99\xA2\xE4\xBB\xAC" }           // Trailing CJK particle fallback ("书院们" -> "书院")
+            // Note: "12" intentionally omitted by LLM -> deterministic verbatim recovery must align "12" <-> "12"!
+        });
+        EXPECT_EQ(findAlignTgt(al1, src1.text, tr1.text, "In"), std::string("\xE5\x9C\xA8|\xE4\xB8\xAD"));
+        EXPECT_EQ(findAlignTgt(al1, src1.text, tr1.text, "Japan\xE2\x80\x99s"), std::string("\xE6\x97\xA5\xE6\x9C\xAC\xE7\x9A\x84"));
+        EXPECT_EQ(findAlignTgt(al1, src1.text, tr1.text, "deeply"), std::string("\xE6\xB7\xB1\xE8\xBF\x9C"));
+        EXPECT_EQ(findAlignTgt(al1, src1.text, tr1.text, "influenced"), std::string("\xE4\xBA\xA7\xE7\x94\x9F\xE4\xBA\x86|\xE5\xBD\xB1\xE5\x93\x8D"));
+        EXPECT_EQ(findAlignTgt(al1, src1.text, tr1.text, "academies"), std::string("\xE4\xB9\xA6\xE9\x99\xA2"));
+        EXPECT_EQ(findAlignTgt(al1, src1.text, tr1.text, "12"), std::string("12"));
+
+        // 8b. Overlapping auxiliary + main verb ("have"->"已经", "become"->"已经变得") + bidirectional lemma + leading "to " strip
+        HighlightedText src2{ "New rules shape how teams have become faster.", {} };
+        HighlightedText tr2{ "\xE6\x96\xB0\xE8\xA7\x84\xE5\x88\x99\xE5\xA1\x91\xE9\x80\xA0\xE4\xBA\x86\xE5\x9B\xA2\xE9\x98\x9F\xE5\xB7\xB2\xE7\xBB\x8F\xE5\x8F\x98\xE5\xBE\x97\xE6\x9B\xB4\xE5\xBF\xAB\xE7\x9A\x84\xE6\x96\xB9\xE5\xBC\x8F\xE3\x80\x82", {} };
+        auto al2 = resolveWordAlignments(src2, tr2, {
+            { "New", "\xE6\x96\xB0\xE7\x9A\x84" },             // 2-char CJK particle fallback ("新的" -> "新")
+            { "rules", "\xE8\xA7\x84\xE5\x88\x99" },
+            { "to shaped", "\xE5\xA1\x91\xE9\x80\xA0\xE4\xBA\x86" }, // Leading "to " + reverse inflection ("shaped" -> "shape")
+            { "have", "\xE5\xB7\xB2\xE7\xBB\x8F" },
+            { "become", "\xE5\xB7\xB2\xE7\xBB\x8F\xE5\x8F\x98\xE5\xBE\x97" }, // Trims "已经" -> "变得"
+            { "faster", "\xE6\x9B\xB4\xE5\xBF\xAB" }
+        });
+        EXPECT_EQ(findAlignTgt(al2, src2.text, tr2.text, "New"), std::string("\xE6\x96\xB0"));
+        EXPECT_EQ(findAlignTgt(al2, src2.text, tr2.text, "shape"), std::string("\xE5\xA1\x91\xE9\x80\xA0\xE4\xBA\x86"));
+        EXPECT_EQ(findAlignTgt(al2, src2.text, tr2.text, "have"), std::string("\xE5\xB7\xB2\xE7\xBB\x8F"));
+        EXPECT_EQ(findAlignTgt(al2, src2.text, tr2.text, "become"), std::string("\xE5\x8F\x98\xE5\xBE\x97"));
+
+        // 8b2. Traditional/Simplified CJK variant alignment fallback ("江戶時代" matched by "江户" / "时代")
+        HighlightedText srcTrad{ "during the Edo period.", {} };
+        HighlightedText trTrad{ "\xE5\x9C\xA8\xE6\xB1\x9F\xE6\x88\xB6\xE6\x99\x82\xE4\xBB\xA3\xE3\x80\x82", {} }; // 在江戶時代。
+        auto alTrad = resolveWordAlignments(srcTrad, trTrad, {
+            { "during", "\xE5\x9C\xA8" },
+            { "Edo", "\xE6\xB1\x9F\xE6\x88\xB7" },     // Simplified 江户 vs Traditional 江戶
+            { "period", "\xE6\x97\xB6\xE4\xBB\xA3" }   // Simplified 时代 vs Traditional 時代
+        });
+        EXPECT_EQ(findAlignTgt(alTrad, srcTrad.text, trTrad.text, "Edo"), std::string("\xE6\xB1\x9F\xE6\x88\xB6"));
+        EXPECT_EQ(findAlignTgt(alTrad, srcTrad.text, trTrad.text, "period"), std::string("\xE6\x99\x82\xE4\xBB\xA3"));
+
+        // 8b3. Discontinuous split-phrase recovery (without explicit "..." in LLM output!):
+        //      "已经变得" in "已经在各大城市变得", "产生影响" in "产生了深远影响", "was discovered" in "was also discovered"
+        {
+            HighlightedText srcSplit{ "Networks have become ubiquitous across major cities.", {} };
+            HighlightedText trSplit{ "\xE7\xBD\x91\xE7\xBB\x9C\xE5\xB7\xB2\xE7\xBB\x8F\xE5\x9C\xA8\xE5\x90\x84\xE5\xA4\xA7\xE5\x9F\x8E\xE5\xB8\x82\xE5\x8F\x98\xE5\xBE\x97\xE6\x97\xA0\xE5\xA4\x84\xE4\xB8\x8D\xE5\x9C\xA8\xE3\x80\x82", {} };
+            auto alSplit = resolveWordAlignments(srcSplit, trSplit, {
+                { "Networks", "\xE7\xBD\x91\xE7\xBB\x9C" },
+                { "have become", "\xE5\xB7\xB2\xE7\xBB\x8F\xE5\x8F\x98\xE5\xBE\x97" }, // Separated by "在各大城市" in trSplit!
+                { "ubiquitous", "\xE6\x97\xA0\xE5\xA4\x84\xE4\xB8\x8D\xE5\x9C\xA8" },
+                { "across", "\xE5\x9C\xA8" },
+                { "major", "\xE5\x90\x84\xE5\xA4\xA7" },
+                { "cities", "\xE5\x9F\x8E\xE5\xB8\x82" }
+            });
+            EXPECT_EQ(findAlignTgt(alSplit, srcSplit.text, trSplit.text, "have become"), std::string("\xE5\xB7\xB2\xE7\xBB\x8F|\xE5\x8F\x98\xE5\xBE\x97"));
+
+            HighlightedText srcEnSplit{ "A new synapse was also discovered.", {} };
+            HighlightedText trEnSplit{ "\xE4\xB8\x80\xE4\xB8\xAA\xE6\x96\xB0\xE7\xAA\x81\xE8\xA7\xA6\xE4\xB9\x9F\xE8\xA2\xAB\xE5\x8F\x91\xE7\x8E\xB0\xE4\xBA\x86\xE3\x80\x82", {} };
+            auto alEnSplit = resolveWordAlignments(srcEnSplit, trEnSplit, {
+                { "was discovered", "\xE8\xA2\xAB\xE5\x8F\x91\xE7\x8E\xB0\xE4\xBA\x86" }, // Separated by "also" in srcEnSplit!
+                { "also", "\xE4\xB9\x9F" }
+            });
+            EXPECT_EQ(findAlignTgt(alEnSplit, srcEnSplit.text, trEnSplit.text, "was|discovered"), std::string("\xE8\xA2\xAB\xE5\x8F\x91\xE7\x8E\xB0\xE4\xBA\x86"));
+        }
+
+        // 8c. Trimmed noisy OCR excerpt rebases ocrRelPos accurately onto the cleaned sentence (2nd occurrence of "dog")
+        //     and collapses stray newlines cleanly.
+        const std::string noisyOcr = "Alice @alice · 3h The dog chased the dog. 12 45 890";
+        OcrHit trimHit;
+        trimHit.found = true;
+        trimHit.word = "dog";
+        trimHit.sentence = noisyOcr;
+        trimHit.wordOffsetInSentence = noisyOcr.rfind("dog");
+        trimHit.wordLenInSentence = 3;
+        trimHit.hasSentenceContext = true;
+
+        AiExplainResult trimRes;
+        EXPECT_TRUE(parseAiExplainJson(
+            R"({"word":"dog","context_meaning":"狗","in_sentence":true,"sentence":"The dog chased\nthe dog.","translation":"这只狗追着那只[[狗]]。","highlight_in_translation":"狗","alignments":[{"s":"dog","t":"狗"},{"s":"chased","t":"追着"},{"s":"dog","t":"狗"}]})",
+            trimHit, trimRes));
+        EXPECT_EQ(trimRes.sentence.text, std::string("The dog chased the dog."));
+        EXPECT_EQ(trimRes.sentence.highlights.size(), static_cast<size_t>(1));
+        EXPECT_EQ(trimRes.sentence.highlights[0].start, trimRes.sentence.text.rfind("dog"));
+        EXPECT_EQ(trimRes.alignments.size(), static_cast<size_t>(3));
+    }
 }

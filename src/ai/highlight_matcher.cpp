@@ -45,6 +45,14 @@ bool isSingleCjkChar(const std::string& s) {
     return pos == s.size() && isCjkIdeographCp(cp);
 }
 
+bool isAsciiDigitBefore(const std::string& s, size_t bytePos) {
+    return bytePos > 0 && bytePos <= s.size() && s[bytePos - 1] >= '0' && s[bytePos - 1] <= '9';
+}
+
+bool isAsciiDigitAt(const std::string& s, size_t bytePos) {
+    return bytePos < s.size() && s[bytePos] >= '0' && s[bytePos] <= '9';
+}
+
 // Lowers UTF-8 text while mapping each folded byte back to its original [start, end) byte range.
 void foldUtf8WithMap(const std::string& src,
                      bool trMode,
@@ -79,6 +87,14 @@ void foldUtf8WithMap(const std::string& src,
             continue;
         }
         size_t b1 = pos;
+        // Normalize curly apostrophes/quotes, soft hyphens, and fullwidth ASCII alphanumerics
+        // so LLM ASCII outputs match smart-quoted/fullwidth screen text cleanly.
+        if (cp == 0x00AD) continue;
+        if (cp == 0x2018 || cp == 0x2019 || cp == 0x02BC || cp == 0x2032) cp = '\'';
+        else if (cp == 0x201C || cp == 0x201D) cp = '"';
+        else if ((cp >= 0xFF10 && cp <= 0xFF19) || (cp >= 0xFF21 && cp <= 0xFF3A) || (cp >= 0xFF41 && cp <= 0xFF5A)) {
+            cp -= 0xFEE0;
+        }
         if (collapseSep && ai_detail::isFlexibleSeparatorCp(cp)) {
             if (!isCjk && !outFolded.empty() && outFolded.back() != ' ') {
                 char sp = ' ';
@@ -118,13 +134,17 @@ std::vector<TextSpan> findMappedSpans(const std::string& haystack,
     foldUtf8WithMap(haystack, trMode, collapseSep, isCjk, foldedHay, &origStarts, &origEnds);
 
     const bool checkBounds = wholeWord && !isCjk;
+    const bool startDigit = (foldedNeedle.front() >= '0' && foldedNeedle.front() <= '9');
+    const bool endDigit = (foldedNeedle.back() >= '0' && foldedNeedle.back() <= '9');
     size_t searchPos = 0;
     while ((searchPos = foldedHay.find(foldedNeedle, searchPos)) != std::string::npos) {
         size_t origS = origStarts[searchPos];
         size_t origE = origEnds[searchPos + foldedNeedle.size() - 1];
         bool ok = !checkBounds ||
-                  ((origS == 0 || !isUnicodeWordCharBefore(haystack, origS)) &&
-                   (origE >= haystack.size() || !isUnicodeWordCharAt(haystack, origE)));
+                  ((origS == 0 || (!isUnicodeWordCharBefore(haystack, origS) &&
+                                   !(startDigit && isAsciiDigitBefore(haystack, origS)))) &&
+                   (origE >= haystack.size() || (!isUnicodeWordCharAt(haystack, origE) &&
+                                                 !(endDigit && isAsciiDigitAt(haystack, origE)))));
         if (ok && origE > origS) spans.push_back({ origS, origE - origS });
         searchPos += std::max<size_t>(1, foldedNeedle.size());
     }
@@ -321,25 +341,47 @@ std::vector<TextSpan> findAllFlexibleSpans(const std::string& haystack,
         }
     }
 
-    // Pass 4: Single-word English inflection / lemma-aware match
+    // Pass 4: Single-word English inflection / bidirectional lemma / possessive fallback
     if (!isCjk && needle.find(' ') == std::string::npos) {
+        std::string normNeedle = normalizeQuotesAndHyphens(needle);
+        if (normNeedle.size() >= 4 &&
+            normNeedle.compare(normNeedle.size() - 2, 2, "'s") == 0) {
+            spans = findMappedSpans(haystack, normNeedle.substr(0, normNeedle.size() - 2), true, false);
+            if (!spans.empty()) return spans;
+        }
+
         std::string lowSent = toLowerAscii(haystack);
-        std::string lowWord = toLowerAscii(needle);
+        std::string lowWord = toLowerAscii(normNeedle);
+        const auto needleLemmas = generateLemmaCandidates(lowWord);
+        auto sharesEnglishLemma = [&](const std::string& tok) -> bool {
+            if (isLemmaOfToken(lowWord, tok) || isLemmaOfToken(tok, lowWord)) return true;
+            if (needleLemmas.size() <= 1) return false;
+            auto tokLemmas = generateLemmaCandidates(tok);
+            for (const auto& nl : needleLemmas) {
+                if (nl.size() < 3) continue;
+                for (const auto& tl : tokLemmas) {
+                    if (nl == tl) return true;
+                }
+            }
+            return false;
+        };
+
         for (size_t i = 0; i < lowSent.size(); ) {
             if (!isAsciiAlpha(lowSent[i])) { ++i; continue; }
             size_t start = i;
             while (i < lowSent.size() && (isAsciiAlpha(lowSent[i]) || lowSent[i] == '\'' || lowSent[i] == '-')) ++i;
             size_t end = i;
             while (end > start && !isAsciiAlpha(lowSent[end - 1])) --end;
-            if (end > start && isLemmaOfToken(lowWord, lowSent.substr(start, end - start))) {
+            if (end > start && sharesEnglishLemma(lowSent.substr(start, end - start))) {
                 spans.push_back({ start, end - start });
             }
         }
         if (!spans.empty()) return spans;
 
-        // Pass 5: Unicode prefix fallback (Turkish agglutination / English over-stemming)
-        if (countUtf8Codepoints(needle) >= 3) {
-            auto pref = findMappedSpans(haystack, needle, false, false);
+        // Pass 5: Unicode prefix fallback (Turkish agglutination / English over-stemming / reverse prefix)
+        const size_t needleCps = countUtf8Codepoints(normNeedle);
+        if (needleCps >= 3) {
+            auto pref = findMappedSpans(haystack, normNeedle, false, false);
             for (const auto& sp : pref) {
                 if (sp.start == 0 || !isUnicodeWordCharBefore(haystack, sp.start)) {
                     size_t end = sp.start + sp.length;
@@ -348,6 +390,50 @@ std::vector<TextSpan> findAllFlexibleSpans(const std::string& haystack,
                     }
                     spans.push_back({ sp.start, end - sp.start });
                 }
+            }
+            if (!spans.empty()) return spans;
+
+            // Reverse prefix fallback: needle is a slightly inflected/longer form of a word in haystack
+            // (e.g. needle="algoritmaları" vs haystack="algoritma").
+            if (needleCps >= 5) {
+                const bool trMode = hasTurkishSpecificChars(haystack) || hasTurkishSpecificChars(normNeedle);
+                std::string lowNorm = toLowerUtf8(normNeedle, trMode);
+                for (size_t pos = 0; pos < haystack.size(); ) {
+                    size_t tokS = pos;
+                    uint32_t cp = decodeUtf8Codepoint(haystack, pos);
+                    if (!isNonCjkWordLetter(cp)) continue;
+                    while (pos < haystack.size()) {
+                        size_t next = pos;
+                        uint32_t ncp = decodeUtf8Codepoint(haystack, next);
+                        if (!isNonCjkWordLetter(ncp)) break;
+                        pos = next;
+                    }
+                    size_t tokE = pos;
+                    std::string tok = haystack.substr(tokS, tokE - tokS);
+                    const size_t tokCps = countUtf8Codepoints(tok);
+                    if (tokCps >= 4 && tokCps < needleCps && tokCps * 100 >= needleCps * 65) {
+                        std::string lowTok = toLowerUtf8(tok, trMode);
+                        if (lowNorm.size() > lowTok.size() && lowNorm.compare(0, lowTok.size(), lowTok) == 0) {
+                            spans.push_back({ tokS, tokE - tokS });
+                        }
+                    }
+                }
+            }
+        }
+    } else if (!isCjk) {
+        // Multi-word fallback: strip an extraneous leading English article/infinitive marker
+        // (e.g. LLM wrote "to shape" or "the Edo period" when text has "shaped" or "Edo period").
+        std::string lowN = toLowerAscii(needle);
+        static constexpr const char* kLeadMarkers[] = { "the ", "to ", "a ", "an " };
+        for (const char* pref : kLeadMarkers) {
+            size_t plen = std::strlen(pref);
+            if (lowN.size() > plen + 2 && lowN.compare(0, plen, pref) == 0) {
+                std::string rest = trimAscii(needle.substr(plen));
+                if (!rest.empty()) {
+                    spans = findAllFlexibleSpans(haystack, rest);
+                    if (!spans.empty()) return spans;
+                }
+                break;
             }
         }
     }

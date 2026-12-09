@@ -77,6 +77,88 @@ void testSentenceExtraction() {
     EXPECT_TRUE(hSplitHit.found);
     EXPECT_EQ(hSplitHit.word, std::string("representations"));
     EXPECT_EQ(hSplitHit.sentence, std::string("that representations work."));
+
+    // Social/web feed post: author/@handle header, UI action ("Translate post"), and metric bar ("12 45 890 15K")
+    // must NOT be glued into the hovered sentence, while multi-line prose preserves `sentenceLines` for LLM cleanup.
+    {
+        std::vector<OcrLineBox> feedLines = {
+            { "History Insights @HistInsights · 3h", {
+                { "History", { 100, 100, 165, 120 } }, { "Insights", { 172, 100, 240, 120 } },
+                { "@HistInsights", { 248, 100, 360, 120 } }, { "\xC2\xB7", { 366, 100, 374, 120 } },
+                { "3h", { 380, 100, 405, 120 } }
+            }, { 100, 100, 405, 120 } },
+            { "Confucianism shaped Japanese governance", {
+                { "Confucianism", { 100, 128, 220, 148 } }, { "shaped", { 228, 128, 290, 148 } },
+                { "Japanese", { 298, 128, 375, 148 } }, { "governance", { 382, 128, 480, 148 } }
+            }, { 100, 128, 480, 148 } },
+            { "during the Edo period.", {
+                { "during", { 100, 154, 158, 174 } }, { "the", { 166, 154, 195, 174 } },
+                { "Edo", { 202, 154, 236, 174 } }, { "period.", { 244, 154, 304, 174 } }
+            }, { 100, 154, 304, 174 } },
+            { "Translate post", {
+                { "Translate", { 100, 182, 175, 202 } }, { "post", { 182, 182, 220, 202 } }
+            }, { 100, 182, 220, 202 } },
+            { "12 45 890 15K", {
+                { "12", { 100, 210, 125, 230 } }, { "45", { 160, 210, 185, 230 } },
+                { "890", { 220, 210, 255, 230 } }, { "15K", { 290, 210, 325, 230 } }
+            }, { 100, 210, 325, 230 } }
+        };
+        OcrHit fHit = extractHoveredWordAndSentence(feedLines, 150, 138, 96);
+        EXPECT_TRUE(fHit.found && fHit.hasSentenceContext);
+        EXPECT_EQ(fHit.word, std::string("Confucianism"));
+        EXPECT_EQ(fHit.sentence, std::string("Confucianism shaped Japanese governance during the Edo period."));
+        EXPECT_EQ(fHit.sentenceLines, std::string("Confucianism shaped Japanese governance\nduring the Edo period."));
+    }
+
+    // Paragraph gap jump + large heading + bullet list isolation (unpunctuated lines must not bleed across boundaries)
+    {
+        std::vector<OcrLineBox> paraBreak = {
+            { "East Asian Thought", {
+                { "East", { 100, 50, 165, 84 } }, { "Asian", { 175, 50, 255, 84 } }, { "Thought", { 265, 50, 380, 84 } }
+            }, { 100, 50, 380, 84 } },
+            { "First paragraph without ending period", {
+                { "First", { 100, 96, 145, 116 } }, { "paragraph", { 152, 96, 240, 116 } },
+                { "without", { 248, 96, 315, 116 } }, { "ending", { 322, 96, 380, 116 } },
+                { "period", { 388, 96, 445, 116 } }
+            }, { 100, 96, 445, 116 } },
+            { "Confucianism influenced Japanese schools", {
+                { "Confucianism", { 100, 136, 220, 156 } }, { "influenced", { 228, 136, 320, 156 } },
+                { "Japanese", { 328, 136, 408, 156 } }, { "schools", { 416, 136, 480, 156 } }
+            }, { 100, 136, 480, 156 } },
+            { "across multiple centuries.", {
+                { "across", { 100, 162, 155, 182 } }, { "multiple", { 162, 162, 232, 182 } },
+                { "centuries.", { 240, 162, 325, 182 } }
+            }, { 100, 162, 325, 182 } }
+        };
+        OcrHit pHit = extractHoveredWordAndSentence(paraBreak, 155, 146, 96);
+        EXPECT_TRUE(pHit.found && pHit.hasSentenceContext);
+        EXPECT_EQ(pHit.sentence, std::string("Confucianism influenced Japanese schools across multiple centuries."));
+    }
+
+    {
+        std::vector<OcrLineBox> bullets = {
+            { "- First bullet without period", {
+                { "-", { 100, 100, 108, 120 } }, { "First", { 116, 100, 158, 120 } },
+                { "bullet", { 166, 100, 215, 120 } }, { "without", { 222, 100, 288, 120 } },
+                { "period", { 295, 100, 350, 120 } }
+            }, { 100, 100, 350, 120 } },
+            { "- Confucianism shaped civic duty", {
+                { "-", { 100, 126, 108, 146 } }, { "Confucianism", { 116, 126, 236, 146 } },
+                { "shaped", { 244, 126, 306, 146 } }, { "civic", { 314, 126, 356, 146 } },
+                { "duty", { 364, 126, 405, 146 } }
+            }, { 100, 126, 405, 146 } },
+            { "- Third bullet item", {
+                { "-", { 100, 152, 108, 172 } }, { "Third", { 116, 152, 164, 172 } },
+                { "bullet", { 172, 152, 220, 172 } }, { "item", { 228, 152, 270, 172 } }
+            }, { 100, 152, 270, 172 } }
+        };
+        OcrHit bHit = extractHoveredWordAndSentence(bullets, 170, 136, 96);
+        EXPECT_TRUE(bHit.found);
+        EXPECT_EQ(bHit.word, std::string("Confucianism"));
+        EXPECT_TRUE(bHit.sentence.find("First") == std::string::npos);
+        EXPECT_TRUE(bHit.sentence.find("Third") == std::string::npos);
+        EXPECT_TRUE(bHit.sentence.find("Confucianism shaped civic duty") != std::string::npos);
+    }
 }
 
 void testMixedCjkOcrAndHoverPrecision() {

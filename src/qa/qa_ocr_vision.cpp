@@ -509,6 +509,70 @@ void runVisualContextAndPaperChecks(QaAppContext& ctx, Reporter& rep, const std:
                   " aiWord='" + nieAi.word + "' meaning='" + nieAi.contextMeaning + "'");
     }
 
+    // (8) Text-only noisy OCR sentence boundary cleanup + complete per-word correspondence (e.g. X/Twitter post)
+    if (healthy) {
+        OcrHit noisyHit;
+        noisyHit.found = true;
+        noisyHit.word = "Confucianism";
+        noisyHit.rawToken = "Confucianism";
+        noisyHit.hasSentenceContext = true;
+        noisyHit.sentence =
+            "History Insights @HistInsights \xC2\xB7 3h East Asian Thought "
+            "Confucianism deeply shaped Japanese political institutions across major cities during the Edo period. "
+            "Translate post 14 52 890 15K";
+        noisyHit.sentenceLines =
+            "History Insights @HistInsights \xC2\xB7 3h\n"
+            "East Asian Thought\n"
+            "Confucianism deeply shaped Japanese political\n"
+            "institutions across major cities during the Edo period.\n"
+            "Translate post\n"
+            "14 52 890 15K";
+        noisyHit.wordOffsetInSentence = noisyHit.sentence.find("Confucianism");
+        noisyHit.wordLenInSentence = std::string("Confucianism").size();
+
+        ScreenContext xCtx;
+        xCtx.surfaceKind = "window";
+        xCtx.windowTitle = "Home / X - Google Chrome";
+        xCtx.processName = "chrome.exe";
+
+        AppConfig c = ctx.cfg;
+        c.sourceLanguages = { "en", "ja", "zh" };
+        c.targetLanguage = "Simplified Chinese";
+        DictEntry confDict = ctx.dictMgr.lookup("Confucianism");
+
+        const std::vector<uint8_t> noImg;
+        AiExplainResult cleanAi = AiClient::explainAndTranslate(c, noisyHit, noImg, nullptr, &xCtx, &confDict);
+        const std::string& cs = cleanAi.sentence.text;
+        const bool trimmedNoise =
+            cs.find("History Insights") == std::string::npos &&
+            cs.find("@HistInsights") == std::string::npos &&
+            cs.find("East Asian Thought") == std::string::npos &&
+            cs.find("Translate post") == std::string::npos &&
+            cs.find("890") == std::string::npos &&
+            cs.find("Confucianism") != std::string::npos &&
+            cs.find("Edo period") != std::string::npos;
+
+        std::string alignPreview;
+        bool hasPrep = false;
+        for (const auto& a : cleanAi.alignments) {
+            if (a.sourceSpans.empty() || a.translationSpans.empty()) continue;
+            std::string sTok = cs.substr(a.sourceSpans[0].start, a.sourceSpans[0].length);
+            std::string tTok = cleanAi.translation.text.substr(a.translationSpans[0].start, a.translationSpans[0].length);
+            for (size_t k = 1; k < a.translationSpans.size(); ++k) {
+                tTok += "+" + cleanAi.translation.text.substr(a.translationSpans[k].start, a.translationSpans[k].length);
+            }
+            std::string loS = toLowerAscii(sTok);
+            if (loS.find("across") != std::string::npos || loS.find("during") != std::string::npos) hasPrep = true;
+            if (!alignPreview.empty()) alignPreview += ", ";
+            alignPreview += sTok + "->" + tTok;
+        }
+
+        rep.check("Noisy OCR sentence cleanup + complete word alignments (text-only X post)",
+                  cleanAi.ok && trimmedNoise && cleanAi.alignments.size() >= 10 && hasPrep,
+                  "sent='" + cs + "' | align=" + std::to_string(cleanAi.alignments.size()) +
+                  " [" + alignPreview + "] | tr='" + cleanAi.translation.text + "'");
+    }
+
     DestroyWindow(ctxWnd);
     pumpMessages(50);
 }

@@ -203,7 +203,8 @@ bool parseLlmJsonObject(const std::string& rawLlm,
 LlmJsonParseStatus parseAiExplainJsonDetailed(const std::string& rawLlm,
                                               const OcrHit& ocrHit,
                                               AiExplainResult& out,
-                                              std::string* outDiagError = nullptr);
+                                              std::string* outDiagError = nullptr,
+                                              size_t* outRawAlignCount = nullptr);
 
 bool callChatCompletion(const std::string& endpoint,
                         const std::string& model,
@@ -225,6 +226,7 @@ bool callChatCompletion(const std::string& endpoint,
                         std::string* outFinishReason = nullptr);
 std::string buildPromptExamplesForHover(const std::string& targetLang);
 std::string buildPromptExampleJson(const std::string& targetLang);
+std::string buildSentenceCleanupPromptRule(bool hasImage);
 std::string buildAlignmentPromptRule(bool withInSentence);
 std::string buildDictGapPromptRule(const std::string& targetLang);
 std::string formatDictGapHintForPrompt(const DictEntry* initialDict, const std::string& word,

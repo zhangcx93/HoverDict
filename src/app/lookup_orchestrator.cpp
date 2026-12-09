@@ -428,10 +428,18 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
         return;
     }
 
-    logInfo("OCR hit '" + hit.word + "' in " + std::to_string(static_cast<int>(hit.elapsedMs)) + "ms" +
-            (hit.hasSentenceContext ? " [sentence]" : " [ui/standalone]") +
-            (!img.context.windowTitle.empty() ? (" | win=\"" + img.context.windowTitle + "\"") : "") +
-            (!img.context.processName.empty() ? (" (" + img.context.processName + ")") : ""));
+    {
+        std::string ocrSentSnippet;
+        if (hit.hasSentenceContext && !hit.sentence.empty()) {
+            ocrSentSnippet = truncateUtf8Bytes(hit.sentence, 160);
+            for (char& ch : ocrSentSnippet) if (ch == '\r' || ch == '\n') ch = ' ';
+        }
+        logInfo("OCR hit '" + hit.word + "' in " + std::to_string(static_cast<int>(hit.elapsedMs)) + "ms" +
+                (hit.hasSentenceContext ? " [sentence]" : " [ui/standalone]") +
+                (!img.context.windowTitle.empty() ? (" | win=\"" + img.context.windowTitle + "\"") : "") +
+                (!img.context.processName.empty() ? (" (" + img.context.processName + ")") : "") +
+                (!ocrSentSnippet.empty() ? (" | sent=\"" + ocrSentSnippet + "\"") : ""));
+    }
 
     DictEntry entry = lookupOrPlaceholder(*deps_.dictMgr, hit.word);
     DictEntry initialDict = entry;
