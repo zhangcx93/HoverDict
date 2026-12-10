@@ -232,16 +232,13 @@ void OnboardingWindow::updateScrollBounds() {
 
 bool OnboardingWindow::saveSnapshotPng(const std::wstring& path) {
     if (!hwnd_ || !IsWindow(hwnd_)) return false;
-    render();
     RECT rc{};
     GetClientRect(hwnd_, &rc);
     int w = rc.right - rc.left, h = rc.bottom - rc.top;
     ui::DibBuffer dib;
     if (!dib.ensure(w, h)) return false;
 
-    HDC wndDc = GetDC(hwnd_);
-    BitBlt(dib.dc(), 0, 0, w, h, wndDc, 0, 0, SRCCOPY);
-    ReleaseDC(hwnd_, wndDc);
+    render(dib.dc());
 
     std::vector<uint8_t> bgra(static_cast<size_t>(w) * h * 4);
     std::memcpy(bgra.data(), dib.bits(), bgra.size());
@@ -368,6 +365,16 @@ LRESULT OnboardingWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) 
             EndPaint(hwnd_, &ps);
             return 0;
         }
+        case WM_PRINTCLIENT:
+            render(reinterpret_cast<HDC>(wParam));
+            return 0;
+        case WM_DPICHANGED:
+            if (const auto* s = reinterpret_cast<const RECT*>(lParam)) {
+                SetWindowPos(hwnd_, nullptr, s->left, s->top, s->right - s->left, s->bottom - s->top,
+                             SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return 0;
         case WM_SIZE: InvalidateRect(hwnd_, nullptr, FALSE); return 0;
         case WM_MOUSEWHEEL:
             if (maxScrollY_ > 0.5f) {

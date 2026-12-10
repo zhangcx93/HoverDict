@@ -13,9 +13,13 @@ namespace {
 enum class MockSceneKind { GameMenu = 0, MusicApp = 1, WebGitHub = 2, OutlinedCjkVideo = 3 };
 
 LRESULT CALLBACK visualContextWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
-    if (m != WM_PAINT) return DefWindowProcW(h, m, w, l);
+    if (m != WM_PAINT && m != WM_PRINTCLIENT) return DefWindowProcW(h, m, w, l);
     PAINTSTRUCT ps{};
-    HDC dc = BeginPaint(h, &ps);
+    HDC dc = (m == WM_PAINT) ? BeginPaint(h, &ps) : reinterpret_cast<HDC>(w);
+    if (!dc) {
+        if (m == WM_PAINT) EndPaint(h, &ps);
+        return 0;
+    }
     RECT rc{};
     GetClientRect(h, &rc);
     int kind = static_cast<int>(GetWindowLongPtrW(h, GWLP_USERDATA));
@@ -119,7 +123,7 @@ LRESULT CALLBACK visualContextWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         drawTxt(L"Actions", 348, 76, 18, FW_NORMAL, RGB(139, 148, 158));
         drawTxt(L"README.md  -  Visual Studio Code Repository", 36, 154, 20, FW_NORMAL, RGB(201, 209, 217));
     }
-    EndPaint(h, &ps);
+    if (m == WM_PAINT) EndPaint(h, &ps);
     return 0;
 }
 

@@ -1,5 +1,6 @@
 #include "ui/win/settings_window.h"
 #include "ui/settings_presets.h"
+#include "common/fs_utils.h"
 #include "common/utf8.h"
 
 #include <algorithm>
@@ -454,10 +455,11 @@ bool SettingsWindow::handleGeneralLangOrDictAction(const ClickTarget& ct) {
             std::string p = ui::browseForFile(hwnd_,
                 L"Dictionaries (*.hdict;*.ifo;*.mdx)\0*.hdict;*.ifo;*.mdx\0All Files (*.*)\0*.*\0", bt.c_str());
             if (!p.empty()) {
-                uint64_t sz = ui::getFileSize64Utf8(p);
-                dicts_.push_back({ std::move(p), sz });
-                selectedDictIdx_ = static_cast<int>(dicts_.size()) - 1;
+                if (addDictionaryPath(toStoredPathUtf8(utf8ToWide(p)))) {
+                    selectedDictIdx_ = static_cast<int>(dicts_.size()) - 1;
+                }
                 footerNotice_.clear();
+                hoveredTargetIdx_ = -1;
                 computeLayout();
                 InvalidateRect(hwnd_, nullptr, FALSE);
             }
@@ -468,6 +470,7 @@ bool SettingsWindow::handleGeneralLangOrDictAction(const ClickTarget& ct) {
                 dicts_.erase(dicts_.begin() + selectedDictIdx_);
                 if (selectedDictIdx_ >= static_cast<int>(dicts_.size())) selectedDictIdx_ = static_cast<int>(dicts_.size()) - 1;
                 footerNotice_.clear();
+                hoveredTargetIdx_ = -1;
                 computeLayout();
                 InvalidateRect(hwnd_, nullptr, FALSE);
             }
@@ -492,6 +495,7 @@ bool SettingsWindow::handleGeneralLangOrDictAction(const ClickTarget& ct) {
             if (dictDownloader_) {
                 dictDownloader_->cancelDownload();
                 dictDlSnap_ = dictDownloader_->downloadState();
+                hoveredTargetIdx_ = -1;
                 computeLayout();
                 InvalidateRect(hwnd_, nullptr, FALSE);
             }

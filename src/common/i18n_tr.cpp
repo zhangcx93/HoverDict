@@ -416,6 +416,7 @@ static constexpr StrOverride kTrTable[] = {
     { StrId::SetAutoRuntimeDefault, "Donanım hızlandırma ve çalışma zamanı otomatik optimize edilir" },
     { StrId::SetLibDownloadSource, "İndirme Kaynağı" },
     { StrId::SetLibSourceMirror, "Yansı (hf-mirror.com)" },
+    { StrId::SetLibInactiveProviderNoteFmt, "Etkin değil · şu an {0} kullanılıyor" },
 };
 
 const StrOverride* trTableData() { return kTrTable; }

@@ -145,20 +145,32 @@ bool captureWindowPatchPrintWindow(HWND targetRootHwnd, const RectI& sampleRect,
 
     ui::DibBuffer dib;
     if (!dib.ensure(ww, wh)) return false;
-    BOOL prOk = PrintWindow(targetRootHwnd, dib.dc(), PW_RENDERFULLCONTENT);
-    if (!prOk) prOk = PrintWindow(targetRootHwnd, dib.dc(), 0);
-    if (!prOk) return false;
 
     int cw = cr - cl, ch = cb - ct, ox = cl - wr.left, oy = ct - wr.top;
-    outPatch.width = cw; outPatch.height = ch; outPatch.screenX = cl; outPatch.screenY = ct;
-    outPatch.bgra.resize(static_cast<size_t>(cw) * ch * 4);
-    const auto* src = static_cast<const uint8_t*>(dib.bits());
-    for (int y = 0; y < ch; ++y) {
-        const uint8_t* sRow = src + (static_cast<size_t>(oy + y) * ww + ox) * 4;
-        uint8_t* dRow = outPatch.bgra.data() + static_cast<size_t>(y) * cw * 4;
-        std::memcpy(dRow, sRow, static_cast<size_t>(cw) * 4);
-        for (int x = 0; x < cw; ++x) dRow[x * 4 + 3] = 255;
-    }
+    auto extractPatch = [&]() -> bool {
+        outPatch.width = cw; outPatch.height = ch; outPatch.screenX = cl; outPatch.screenY = ct;
+        outPatch.bgra.resize(static_cast<size_t>(cw) * ch * 4);
+        const auto* src = static_cast<const uint8_t*>(dib.bits());
+        bool allBlack = true;
+        for (int y = 0; y < ch; ++y) {
+            const uint8_t* sRow = src + (static_cast<size_t>(oy + y) * ww + ox) * 4;
+            uint8_t* dRow = outPatch.bgra.data() + static_cast<size_t>(y) * cw * 4;
+            std::memcpy(dRow, sRow, static_cast<size_t>(cw) * 4);
+            for (int x = 0; x < cw; ++x) {
+                if ((dRow[x * 4 + 0] | dRow[x * 4 + 1] | dRow[x * 4 + 2]) != 0) allBlack = false;
+                dRow[x * 4 + 3] = 255;
+            }
+        }
+        return !allBlack;
+    };
+
+    BOOL prOk = PrintWindow(targetRootHwnd, dib.dc(), PW_RENDERFULLCONTENT);
+    if (prOk && extractPatch()) return true;
+
+    std::memset(dib.bits(), 0, static_cast<size_t>(ww) * wh * 4);
+    prOk = PrintWindow(targetRootHwnd, dib.dc(), 0);
+    if (!prOk) return false;
+    extractPatch();
     return true;
 }
 
@@ -242,7 +254,7 @@ void WordContentWatcher::workerLoop() {
             if (capturePatchGdi(scratch, job.refSig.sampleRect, allBlack)) {
                 if (job.isFullscreenApp && allBlack && capture_) {
                     useDxgi = true;
-                } else {
+                } else if (!allBlack || !job.targetRootHwnd) {
                     curSig = extractWordContentSignature(static_cast<const uint8_t*>(scratch.bits()),
                                                          scratch.width(), scratch.height(),
                                                          job.refSig.sampleRect.left, job.refSig.sampleRect.top,

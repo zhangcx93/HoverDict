@@ -322,7 +322,7 @@ MarketRepoInspect ModelManager::inspectMarketRepo(const std::string& repoId,
 
     parseHfRepoTreeJson(treeResp.body, res.repoId, quantHint, res);
     if (res.gated && hfToken.empty() && !res.ok) {
-        res.error = "Repository is gated (set HF Token in Advanced Config)";
+        res.error = "Repository is gated (set hf_token in config.json)";
     }
     return res;
 }

@@ -438,7 +438,21 @@ void MainWindow::handleDisplayOrThemeChange() {
     surf_.releaseTargetOnly();
     updateThemeAndTitlebar();
     updateSearchEditFontAndLayout();
-    if (hwnd_ && IsWindowVisible(hwnd_)) showAndFocus();
+    if (hwnd_ && IsWindowVisible(hwnd_)) {
+        if (!IsZoomed(hwnd_)) {
+            RECT wr{};
+            GetWindowRect(hwnd_, &wr);
+            MONITORINFO mi{ sizeof(mi) };
+            if (GetMonitorInfoW(MonitorFromRect(&wr, MONITOR_DEFAULTTONEAREST), &mi)) {
+                int w = std::min<int>(wr.right - wr.left, mi.rcWork.right - mi.rcWork.left - 24);
+                int h = std::min<int>(wr.bottom - wr.top, mi.rcWork.bottom - mi.rcWork.top - 24);
+                int x = std::max<int>(mi.rcWork.left + 12, std::min<int>(mi.rcWork.right - w - 12, wr.left));
+                int y = std::max<int>(mi.rcWork.top + 12, std::min<int>(mi.rcWork.bottom - h - 12, wr.top));
+                SetWindowPos(hwnd_, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+        }
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
 }
 
 void MainWindow::setQueryAndTrigger(const std::string& query, bool runAi) {

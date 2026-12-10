@@ -715,7 +715,7 @@ HttpDownloadResult httpDownloadFile(const std::string& url, const std::wstring& 
         }
         if (status != 200 && status != 206) {
             if (status == 401 || status == 403)
-                res.error = "HTTP " + std::to_string(status) + " (gated/auth required — set HF token in Advanced Config)";
+                res.error = "HTTP " + std::to_string(status) + " (gated/auth required — set hf_token in config.json)";
             else if (status == 404) res.error = "File not found on server (HTTP 404)";
             else res.error = "HTTP " + std::to_string(status);
             return res;

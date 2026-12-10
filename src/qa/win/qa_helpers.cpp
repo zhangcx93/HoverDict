@@ -42,7 +42,25 @@ bool saveHwndToPng(HWND hwnd, const std::wstring& path) {
 
     ui::DibBuffer dib;
     if (!dib.ensure(w, h)) return false;
-    PrintWindow(hwnd, dib.dc(), PW_RENDERFULLCONTENT);
+
+    auto hasNonBlackPixels = [&]() -> bool {
+        const auto* px = static_cast<const uint8_t*>(dib.bits());
+        const size_t total = static_cast<size_t>(w) * h * 4;
+        for (size_t i = 0; i + 3 < total; i += 4) {
+            if ((px[i] | px[i + 1] | px[i + 2]) != 0) return true;
+        }
+        return false;
+    };
+
+    BOOL ok = PrintWindow(hwnd, dib.dc(), PW_RENDERFULLCONTENT);
+    if (!ok || !hasNonBlackPixels()) {
+        std::memset(dib.bits(), 0, static_cast<size_t>(w) * h * 4);
+        ok = PrintWindow(hwnd, dib.dc(), 0);
+        if (!ok || !hasNonBlackPixels()) {
+            SendMessageW(hwnd, WM_PRINT, reinterpret_cast<WPARAM>(dib.dc()),
+                         PRF_CLIENT | PRF_NONCLIENT | PRF_CHILDREN | PRF_ERASEBKGND);
+        }
+    }
 
     std::vector<uint8_t> bgra(static_cast<size_t>(w) * h * 4);
     std::memcpy(bgra.data(), dib.bits(), bgra.size());
@@ -127,6 +145,10 @@ LRESULT CALLBACK TextWindow::wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         HDC dc = BeginPaint(h, &ps);
         self->paint(dc);
         EndPaint(h, &ps);
+        return 0;
+    }
+    if (m == WM_PRINTCLIENT && self) {
+        self->paint(reinterpret_cast<HDC>(w));
         return 0;
     }
     return DefWindowProcW(h, m, w, l);

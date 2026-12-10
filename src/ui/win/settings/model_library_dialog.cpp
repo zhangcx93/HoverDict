@@ -59,7 +59,8 @@ bool ModelLibraryDialog::show(HINSTANCE hInst,
                               ModelsChangedCallback onModelsChanged,
                               MirrorChangedCallback onMirrorChanged,
                               BeforeDeleteCallback onBeforeDelete,
-                              ClosedCallback onClosed) {
+                              ClosedCallback onClosed,
+                              ModelsChangedCallback onBackgroundDeleteDone) {
     modelMgr_ = modelMgr;
     savedCfg_ = savedCfg;
     hfMirrorUrl_ = hfMirrorUrl.empty() ? "https://huggingface.co" : hfMirrorUrl;
@@ -69,6 +70,7 @@ bool ModelLibraryDialog::show(HINSTANCE hInst,
     onModelsChanged_ = std::move(onModelsChanged);
     onMirrorChanged_ = std::move(onMirrorChanged);
     onBeforeDelete_ = std::move(onBeforeDelete);
+    onBackgroundDeleteDone_ = std::move(onBackgroundDeleteDone);
 
     subTab_ = 0;
     catalogFilter_ = 0;
@@ -182,10 +184,10 @@ void ModelLibraryDialog::onComputeLayout() {
     // Row 2: Sub-tabs (Installed / Official / Hugging Face) + Download Source toggle
     {
         ui::HStack nav(top.take(ui::kButtonLgH), 12.0f);
-        float mirrorSegW = std::max(216.0f,
-            measureBtnW(L"Hugging Face", 96.0f, 12.0f) +
-            measureBtnW(trW(uiLang_, StrId::SetLibSourceMirror), 116.0f, 12.0f));
-        mirrorSegW = std::min(mirrorSegW, clientW_ * 0.36f);
+        float halfMirrorW = std::max(
+            measureBtnW(L"Hugging Face", 96.0f, 12.0f),
+            measureBtnW(trW(uiLang_, StrId::SetLibSourceMirror), 120.0f, 12.0f));
+        float mirrorSegW = std::min(halfMirrorW * 2.0f + 10.0f, clientW_ * 0.48f);
         rMirrorSeg_ = nav.takeRight(mirrorSegW, ui::kControlH, ui::VAlign::Center);
         auto mSeg = ui::layoutSegmented(rMirrorSeg_, 2);
         addTarget(MLACT_MIRROR_SEG, mSeg.items[0], 0);
@@ -423,8 +425,8 @@ void ModelLibraryDialog::onRender(const ui::UiPainter& p) {
         }
         const AiProvider savedProv = savedCfg_.ai.effectiveProvider();
         if (!rInstalledNote_.empty() && savedProv != AiProvider::BuiltinLocal) {
-            std::wstring note = trW(uiLang_, StrId::SetProvBuiltinTitle) + L" (" +
-                                settings_ui::providerDisplayNameLocalized(uiLang_, savedProv) + L")";
+            std::wstring note = trFmtW(uiLang_, StrId::SetLibInactiveProviderNoteFmt,
+                                       settings_ui::providerDisplayNameLocalized(uiLang_, savedProv));
             p.drawVCentered(note, ui::text::caption(), rInstalledNote_, p.br.warning.Get());
         }
         if (installedModels_.empty()) {
@@ -713,13 +715,17 @@ void ModelLibraryDialog::startAsyncModelDelete(const InstalledModel& model, bool
     auto mb = mailbox_;
     ModelManager* mgr = modelMgr_;
     auto beforeDel = onBeforeDelete_;
-    deleteThread_ = std::thread([this, mb, mgr, beforeDel, model, deleteFilesOnDisk]() {
+    auto bgDelDone = onBackgroundDeleteDone_;
+    deleteThread_ = std::thread([this, mb, mgr, beforeDel, bgDelDone, model, deleteFilesOnDisk]() {
         if (beforeDel) beforeDel(model);
         uint64_t freed = 0;
         std::string err;
         bool ok = mgr->deleteModel(model.id, deleteFilesOnDisk, &freed, err);
         deleteBusy_.store(false, std::memory_order_release);
-        if (!mb || mb->isCancelled()) return;
+        if (!mb || mb->isCancelled()) {
+            if (ok && bgDelDone) bgDelDone(model.id);
+            return;
+        }
         AsyncMsg m;
         m.type = AsyncMsg::Type::DeleteDone;
         m.ok = ok;
@@ -984,6 +990,7 @@ void ModelLibraryDialog::onAsyncWake() {
         }
     }
     if (needLayout) {
+        hoveredTargetIdx_ = -1;
         onComputeLayout();
         onPositionEdits();
     }

@@ -31,8 +31,10 @@ float SettingsWindow::layoutAiSetupTab(const LayoutMetrics& m, float y) {
     // Card 2: Exclusive configuration for the selected provider
     {
         const bool compactExt = (activeProvider_ == AiProvider::ExternalLocal);
-        ui::CardBuilder card(page, kCardPadX, compactExt ? 14.0f : kCardPadY,
-                             compactExt ? 10.0f : ui::kSpaceLG);
+        const bool compactCloud = (activeProvider_ == AiProvider::CloudApi);
+        const float cardPadY = (compactExt || compactCloud) ? 14.0f : kCardPadY;
+        const float cardGapY = compactExt ? 10.0f : (compactCloud ? 11.0f : ui::kSpaceLG);
+        ui::CardBuilder card(page, kCardPadX, cardPadY, cardGapY);
         aiLay_.cfgSecHdr = card.addSectionHeader();
         auto& body = card.body();
         float fieldH = ui::labeledFieldHeight(kInputH);

@@ -126,7 +126,8 @@ private:
     void buildAiErrorLayout();
     void buildParagraphLayouts();
     void renderParagraphContent(ID2D1RenderTarget* rt, IDWriteFactory* dw, const ui::UiPalette& pal,
-                                float cardW, ID2D1Brush* textPrimaryBr, ID2D1Brush* textMutedBr,
+                                float pad, float cardTop, float cardW, float cardH,
+                                ID2D1Brush* textPrimaryBr, ID2D1Brush* textMutedBr,
                                 ID2D1Brush* accentTextBr);
     void renderFrame(bool isRetry = false);
     bool advanceParagraphReveal(float dt);

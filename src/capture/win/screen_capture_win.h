@@ -3,9 +3,10 @@
 #include "capture/screen_capture.h"
 
 #include <d3d11.h>
-#include <dxgi1_5.h>
+#include <dxgi1_6.h>
 #include <wrl/client.h>
 #include <atomic>
+#include <map>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -27,6 +28,7 @@ public:
     bool tryCaptureFreshPatchDxgi(const RectI& patchRect, CapturedImage& outPatch, bool& outUnchanged);
 
 private:
+    bool isMonitorHdr(const std::wstring& deviceName);
     bool ensureDuplicatorForMonitor(HMONITOR hMon, const std::wstring& deviceName);
     void releaseDuplicator(bool resetDevice = false);
     bool copyTextureRoiToImage(ID3D11Texture2D* srcTex, const RectI& roi, CapturedImage& outImg);
@@ -41,6 +43,7 @@ private:
     std::mutex mu_;
     std::atomic<uint64_t> invalidGen_{ 0 };
     uint64_t appliedGen_ = 0;
+    std::map<std::wstring, bool> monitorHdrCache_;
     Microsoft::WRL::ComPtr<ID3D11Device> device_;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
     Microsoft::WRL::ComPtr<IDXGIOutputDuplication> duplication_;

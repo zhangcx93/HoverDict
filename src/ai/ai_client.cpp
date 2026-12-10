@@ -145,17 +145,25 @@ void attachCjkPixelGlyphHint(const CjkGlyphMatcher* matcher,
 
     const bool checkFallback = !hit.found;
     const bool checkProvisionalCjk = hit.found && (hit.isProvisionalCjkChar || isSingleCjkIdeographUtf8(hit.word));
-    if (!checkFallback && !checkProvisionalCjk) return;
+    const bool checkVisualToken = hit.found && !hit.hasSentenceContext &&
+        (isCjkDominantUtf8(hit.word) || (dictLookup && !dictLookup(hit.word).found && hit.word.size() <= 6));
+    if (!checkFallback && !checkProvisionalCjk && !checkVisualToken) return;
 
     const RectI* knownBox = (checkProvisionalCjk && !hit.wordRect.empty()) ? &hit.wordRect : nullptr;
     outMatch = matcher->matchAtCursor(img, knownBox);
+    if (knownBox && (!outMatch.valid || !outMatch.isStrong)) {
+        CjkGlyphMatch cursorMatch = matcher->matchAtCursor(img, nullptr);
+        if (cursorMatch.valid && cursorMatch.isStrong) {
+            outMatch = std::move(cursorMatch);
+        }
+    }
     if (!outMatch.valid || !outMatch.isStrong) return;
 
     DictEntry matchDict = dictLookup ? dictLookup(outMatch.topCharUtf8) : DictEntry{};
     hit.visualGlyphHint = CjkGlyphMatcher::formatVisualHint(outMatch, matchDict.found ? &matchDict : nullptr);
 
-    if (checkProvisionalCjk && !hit.word.empty() && outMatch.topCharUtf8 != hit.word) {
-        const float ocrScore = matcher->scoreCandidate(outMatch, hit.word);
+    if (!checkFallback && !hit.word.empty() && outMatch.topCharUtf8 != hit.word) {
+        const float ocrScore = isSingleCjkIdeographUtf8(hit.word) ? matcher->scoreCandidate(outMatch, hit.word) : -1.0f;
         if (ocrScore < 0.0f || (outMatch.topScore - ocrScore) >= 0.045f) {
             hit.ocrContradictedByGlyphMatch = true;
             logInfo("CJK pixel-stroke matcher contradicts OCR '" + hit.word + "' -> '" + outMatch.topCharUtf8 +

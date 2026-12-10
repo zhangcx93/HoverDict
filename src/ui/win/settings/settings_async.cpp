@@ -198,6 +198,12 @@ void SettingsWindow::drainAsyncMailbox() {
                 if (wasActive && !dlSnap_.active && dlSnap_.finished) {
                     refreshInstalledModels();
                     if (dlSnap_.ok) {
+                        if (selectedVisionId_.empty()) {
+                            for (const auto& inst : installedModels_) {
+                                if (inst.hasVision()) { selectedVisionId_ = inst.id; break; }
+                            }
+                            if (activeProvider_ == AiProvider::BuiltinLocal) applyBuiltinSelectionToWorkingConfig();
+                        }
                         footerNotice_ = trFmtW(uiLang_, StrId::SetFooterDownloadedModelFmt, utf8ToWide(dlSnap_.displayName));
                         footerNoticeKind_ = 2;
                     } else if (dlSnap_.cancelled) {
@@ -231,9 +237,14 @@ void SettingsWindow::drainAsyncMailbox() {
                 }
                 break;
             }
+
+            case AsyncMsg::Type::ModelDeleted:
+                onModelsChangedFromLibrary(m.text);
+                break;
         }
     }
     if (needLayout) {
+        hoveredTargetIdx_ = -1;
         computeLayout();
         positionNativeEdits();
     }

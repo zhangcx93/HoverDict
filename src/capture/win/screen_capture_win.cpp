@@ -46,6 +46,30 @@ bool isAllBlackBgra(const std::vector<uint8_t>& bgra) {
     return true;
 }
 
+bool isHoverDictOverlayClass(HWND hwnd) {
+    if (!hwnd) return false;
+    wchar_t cls[96]{};
+    if (GetClassNameW(hwnd, cls, static_cast<int>(std::size(cls))) <= 0) return false;
+    return wcscmp(cls, L"HoverDict_PopupCardWnd") == 0 ||
+           wcscmp(cls, L"HoverDict_WordHighlightWnd") == 0 ||
+           wcscmp(cls, L"HoverDict_ControllerWnd") == 0;
+}
+
+HWND findCapturableRootWindowAtPoint(POINT pt) {
+    HWND target = WindowFromPoint(pt);
+    if (HWND root = target ? GetAncestor(target, GA_ROOT) : nullptr) target = root;
+    if (target && isHoverDictOverlayClass(target)) {
+        HWND found = nullptr;
+        for (HWND walk = GetWindow(target, GW_HWNDNEXT); walk; walk = GetWindow(walk, GW_HWNDNEXT)) {
+            if (!IsWindowVisible(walk) || IsIconic(walk) || isHoverDictOverlayClass(walk)) continue;
+            RECT wr{};
+            if (GetWindowRect(walk, &wr) && PtInRect(&wr, pt)) { found = walk; break; }
+        }
+        target = found;
+    }
+    return target;
+}
+
 struct GdiDibCapture {
     HDC screenDc = nullptr;
     HDC memDc = nullptr;
@@ -104,10 +128,42 @@ void ScreenCapture::releaseDuplicator(bool resetDevice) {
     outputWidth_ = 0;
     outputHeight_ = 0;
     if (resetDevice) {
+        monitorHdrCache_.clear();
         if (context_) { context_->ClearState(); context_->Flush(); }
         context_.Reset();
         device_.Reset();
     }
+}
+
+bool ScreenCapture::isMonitorHdr(const std::wstring& deviceName) {
+    if (auto it = monitorHdrCache_.find(deviceName); it != monitorHdrCache_.end()) {
+        return it->second;
+    }
+    bool hdr = false;
+    ComPtr<IDXGIFactory1> factory;
+    if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) && factory) {
+        for (UINT ai = 0; ; ++ai) {
+            ComPtr<IDXGIAdapter1> ad;
+            if (factory->EnumAdapters1(ai, &ad) == DXGI_ERROR_NOT_FOUND) break;
+            for (UINT oi = 0; ; ++oi) {
+                ComPtr<IDXGIOutput> output;
+                if (ad->EnumOutputs(oi, &output) == DXGI_ERROR_NOT_FOUND) break;
+                DXGI_OUTPUT_DESC desc{};
+                if (FAILED(output->GetDesc(&desc)) || !desc.AttachedToDesktop || deviceName != desc.DeviceName) continue;
+                ComPtr<IDXGIOutput6> output6;
+                if (SUCCEEDED(output.As(&output6)) && output6) {
+                    DXGI_OUTPUT_DESC1 desc1{};
+                    if (SUCCEEDED(output6->GetDesc1(&desc1))) {
+                        hdr = (desc1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+                    }
+                }
+                monitorHdrCache_[deviceName] = hdr;
+                return hdr;
+            }
+        }
+    }
+    monitorHdrCache_[deviceName] = hdr;
+    return hdr;
 }
 
 bool ScreenCapture::ensureDuplicatorForMonitor(HMONITOR /*hMon*/, const std::wstring& deviceName) {
@@ -382,33 +438,43 @@ bool ScreenCapture::captureBitBlt(const RectI& roi, CapturedImage& outImg) {
 }
 
 bool ScreenCapture::captureWindowFallback(int cursorX, int cursorY, const RectI& roi, CapturedImage& outImg) {
-    HWND target = WindowFromPoint(POINT{ cursorX, cursorY });
+    HWND target = findCapturableRootWindowAtPoint(POINT{ cursorX, cursorY });
     if (!target) return false;
-    if (HWND root = GetAncestor(target, GA_ROOT)) target = root;
     RECT wr{};
     if (!GetWindowRect(target, &wr)) return false;
     int ww = wr.right - wr.left, wh = wr.bottom - wr.top;
     if (ww <= 0 || wh <= 0 || ww > 8192 || wh > 8192) return false;
 
-    GdiDibCapture dib;
-    if (!dib.init(ww, wh)) return false;
-    BOOL prOk = PrintWindow(target, dib.memDc, PW_RENDERFULLCONTENT);
-    if (!prOk) prOk = PrintWindow(target, dib.memDc, 0);
-    if (!prOk) return false;
-
     int cl = std::max<int>(wr.left, roi.left), ct = std::max<int>(wr.top, roi.top);
     int cr = std::min<int>(wr.right, roi.right), cb = std::min<int>(wr.bottom, roi.bottom);
     if (cr <= cl || cb <= ct) return false;
     int cw = cr - cl, ch = cb - ct, ox = cl - wr.left, oy = ct - wr.top;
-    outImg.width = cw; outImg.height = ch; outImg.screenX = cl; outImg.screenY = ct;
-    outImg.bgra.resize(static_cast<size_t>(cw) * ch * 4);
-    const auto* src = static_cast<const uint8_t*>(dib.bits);
-    for (int y = 0; y < ch; ++y) {
-        const uint8_t* sRow = src + (static_cast<size_t>(oy + y) * ww + ox) * 4;
-        uint8_t* dRow = outImg.bgra.data() + static_cast<size_t>(y) * cw * 4;
-        std::memcpy(dRow, sRow, static_cast<size_t>(cw) * 4);
-        for (int x = 0; x < cw; ++x) dRow[x * 4 + 3] = 255;
+
+    GdiDibCapture dib;
+    if (!dib.init(ww, wh)) return false;
+
+    auto extractCrop = [&]() {
+        outImg.width = cw; outImg.height = ch; outImg.screenX = cl; outImg.screenY = ct;
+        outImg.bgra.resize(static_cast<size_t>(cw) * ch * 4);
+        const auto* src = static_cast<const uint8_t*>(dib.bits);
+        for (int y = 0; y < ch; ++y) {
+            const uint8_t* sRow = src + (static_cast<size_t>(oy + y) * ww + ox) * 4;
+            uint8_t* dRow = outImg.bgra.data() + static_cast<size_t>(y) * cw * 4;
+            std::memcpy(dRow, sRow, static_cast<size_t>(cw) * 4);
+            for (int x = 0; x < cw; ++x) dRow[x * 4 + 3] = 255;
+        }
+    };
+
+    BOOL prOk = PrintWindow(target, dib.memDc, PW_RENDERFULLCONTENT);
+    if (prOk) {
+        extractCrop();
+        if (!isAllBlackBgra(outImg.bgra)) return true;
     }
+
+    std::memset(dib.bits, 0, static_cast<size_t>(ww) * wh * 4);
+    prOk = PrintWindow(target, dib.memDc, 0);
+    if (!prOk) return false;
+    extractCrop();
     return true;
 }
 
@@ -446,24 +512,42 @@ bool ScreenCapture::captureAroundCursor(int cursorX, int cursorY, CapturedImage&
         img.capturedHdr = (cachedFormat_ == DXGI_FORMAT_R16G16B16A16_FLOAT);
     };
     std::wstring devName(mi.szDevice);
-    for (int attempt = 0; attempt < 2; ++attempt) {
-        if (!ensureDuplicatorForMonitor(hMon, devName)) break;
-        if (tryCaptureDxgi(roi, outImg)) { markDxgi(outImg); return true; }
-        if (duplication_) break; // Still valid — just no fresh frame presented
-    }
+    const bool preferDxgi = outImg.isFullscreenApp || isMonitorHdr(devName);
+
+    auto tryDxgiCapture = [&]() -> bool {
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            if (!ensureDuplicatorForMonitor(hMon, devName)) break;
+            if (tryCaptureDxgi(roi, outImg)) { markDxgi(outImg); return true; }
+            if (duplication_) break; // Still valid — just no fresh frame presented
+        }
+        return false;
+    };
+
+    if (preferDxgi && tryDxgiCapture()) return true;
 
     if (captureBitBlt(roi, outImg)) {
-        if (outImg.isFullscreenApp && isAllBlackBgra(outImg.bgra)) {
+        if (!isAllBlackBgra(outImg.bgra)) return true;
+        if (outImg.isFullscreenApp) {
             CapturedImage cachedImg = outImg;
             cachedImg.bgra.clear(); cachedImg.width = 0; cachedImg.height = 0;
             if (tryCopyRecentCachedFullscreenFrame(roi, cachedImg)) {
                 markDxgi(cachedImg);
                 outImg = std::move(cachedImg);
+                return true;
+            }
+        } else {
+            CapturedImage fbImg = outImg;
+            fbImg.bgra.clear(); fbImg.width = 0; fbImg.height = 0;
+            if (!preferDxgi && tryDxgiCapture()) return true;
+            if (captureWindowFallback(cursorX, cursorY, roi, fbImg) && !isAllBlackBgra(fbImg.bgra)) {
+                outImg = std::move(fbImg);
+                return true;
             }
         }
         return true;
     }
 
+    if (!preferDxgi && tryDxgiCapture()) return true;
     if (tryCopyRecentCachedFullscreenFrame(roi, outImg)) { markDxgi(outImg); return true; }
     return captureWindowFallback(cursorX, cursorY, roi, outImg);
 }
@@ -510,24 +594,42 @@ bool ScreenCapture::captureRegion(const RectI& regionRect, CapturedImage& outImg
         img.capturedHdr = (cachedFormat_ == DXGI_FORMAT_R16G16B16A16_FLOAT);
     };
     std::wstring devName(mi.szDevice);
-    for (int attempt = 0; attempt < 2; ++attempt) {
-        if (!ensureDuplicatorForMonitor(hMon, devName)) break;
-        if (tryCaptureDxgi(roi, outImg)) { markDxgi(outImg); return true; }
-        if (duplication_) break;
-    }
+    const bool preferDxgi = outImg.isFullscreenApp || isMonitorHdr(devName);
+
+    auto tryDxgiCapture = [&]() -> bool {
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            if (!ensureDuplicatorForMonitor(hMon, devName)) break;
+            if (tryCaptureDxgi(roi, outImg)) { markDxgi(outImg); return true; }
+            if (duplication_) break;
+        }
+        return false;
+    };
+
+    if (preferDxgi && tryDxgiCapture()) return true;
 
     if (captureBitBlt(roi, outImg)) {
-        if (outImg.isFullscreenApp && isAllBlackBgra(outImg.bgra)) {
+        if (!isAllBlackBgra(outImg.bgra)) return true;
+        if (outImg.isFullscreenApp) {
             CapturedImage cachedImg = outImg;
             cachedImg.bgra.clear(); cachedImg.width = 0; cachedImg.height = 0;
             if (tryCopyRecentCachedFullscreenFrame(roi, cachedImg)) {
                 markDxgi(cachedImg);
                 outImg = std::move(cachedImg);
+                return true;
+            }
+        } else {
+            CapturedImage fbImg = outImg;
+            fbImg.bgra.clear(); fbImg.width = 0; fbImg.height = 0;
+            if (!preferDxgi && tryDxgiCapture()) return true;
+            if (captureWindowFallback(cx, cy, roi, fbImg) && !isAllBlackBgra(fbImg.bgra)) {
+                outImg = std::move(fbImg);
+                return true;
             }
         }
         return true;
     }
 
+    if (!preferDxgi && tryDxgiCapture()) return true;
     if (tryCopyRecentCachedFullscreenFrame(roi, outImg)) { markDxgi(outImg); return true; }
     return captureWindowFallback(cx, cy, roi, outImg);
 }

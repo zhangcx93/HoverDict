@@ -51,6 +51,7 @@ bool NativeModalDialogBase::beginLayout() {
 }
 
 void NativeModalDialogBase::relayoutAndRepaint() {
+    hoveredTargetIdx_ = -1;
     onComputeLayout();
     onPositionEdits();
     if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);

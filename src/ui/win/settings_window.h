@@ -87,7 +87,7 @@ private:
     struct AsyncMsg {
         enum class Type {
             AutoDetectExternal, TestConn, HwProbe,
-            DownloadUpdate, DictDownloadUpdate
+            DownloadUpdate, DictDownloadUpdate, ModelDeleted
         } type = Type::TestConn;
 
         bool ok = false;
@@ -138,6 +138,7 @@ private:
     void destroyEditControls();
     void relayoutAndRepaint();
     void openModelLibraryDialog();
+    void onModelsChangedFromLibrary(const std::string& deletedModelId);
     void openDictCatalogDialog();
     void closeAllChildDialogs();
     void handleClickTarget(const ClickTarget& ct);

@@ -474,6 +474,7 @@ static constexpr ZhOverride kZhTable[] = {
     { StrId::SetAutoRuntimeDefault, "硬件加速与运行参数已自动优化", "硬體加速與執行參數已自動最佳化" },
     { StrId::SetLibDownloadSource, "下载源", "下載來源" },
     { StrId::SetLibSourceMirror, "国内镜像 (hf-mirror.com)", "鏡像站 (hf-mirror.com)" },
+    { StrId::SetLibInactiveProviderNoteFmt, "当前未启用 · 正在使用 {0}", "目前未啟用 · 正在使用 {0}" },
 };
 
 const ZhOverride* zhTableData() { return kZhTable; }

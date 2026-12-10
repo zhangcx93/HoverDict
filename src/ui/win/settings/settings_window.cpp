@@ -272,35 +272,40 @@ std::vector<ui::SegmentItem> SettingsWindow::collectSegments(int actionKind, int
 // Native child modal dialogs
 // =============================================================================
 
+void SettingsWindow::onModelsChangedFromLibrary(const std::string& deletedModelId) {
+    if (!deletedModelId.empty()) {
+        std::string prevVid = modelMgr_ ? modelMgr_->matchActiveVisionId(savedCfg_, installedModels_) : savedCfg_.ai.activeVisionModelId;
+        std::string prevTid = modelMgr_ ? modelMgr_->matchActiveTranslateId(savedCfg_, installedModels_) : savedCfg_.ai.activeTranslateModelId;
+        if (deletedModelId == prevVid || deletedModelId == prevTid ||
+            deletedModelId == savedCfg_.ai.activeVisionModelId ||
+            deletedModelId == savedCfg_.ai.activeTranslateModelId) {
+            deletedActiveModel_ = true;
+        }
+        if (selectedVisionId_ == deletedModelId) selectedVisionId_.clear();
+        if (selectedTranslateId_ == deletedModelId) selectedTranslateId_.clear();
+    }
+    refreshInstalledModels();
+    if (selectedVisionId_.empty()) {
+        for (const auto& inst : installedModels_) {
+            if (inst.hasVision()) { selectedVisionId_ = inst.id; break; }
+        }
+    }
+    if (activeProvider_ == AiProvider::BuiltinLocal) applyBuiltinSelectionToWorkingConfig();
+    relayoutAndRepaint();
+}
+
 void SettingsWindow::openModelLibraryDialog() {
     closeDropdown();
     if (!hwnd_ || !modelMgr_) return;
     if (modelLibDlg_ && modelLibDlg_->isOpen()) { SetForegroundWindow(modelLibDlg_->hwnd()); return; }
 
+    auto settingsMb = mailbox_;
     modelLibDlg_ = std::make_unique<ModelLibraryDialog>();
     modelLibDlg_->show(
         hInst_, hwnd_, dark_, uiLang_, modelMgr_, savedCfg_,
         workingCfg_.ai.hfMirrorUrl, workingCfg_.ai.hfToken,
         [this](const std::string& deletedModelId) {
-            if (!deletedModelId.empty()) {
-                std::string prevVid = modelMgr_ ? modelMgr_->matchActiveVisionId(savedCfg_, installedModels_) : savedCfg_.ai.activeVisionModelId;
-                std::string prevTid = modelMgr_ ? modelMgr_->matchActiveTranslateId(savedCfg_, installedModels_) : savedCfg_.ai.activeTranslateModelId;
-                if (deletedModelId == prevVid || deletedModelId == prevTid ||
-                    deletedModelId == savedCfg_.ai.activeVisionModelId ||
-                    deletedModelId == savedCfg_.ai.activeTranslateModelId) {
-                    deletedActiveModel_ = true;
-                }
-                if (selectedVisionId_ == deletedModelId) selectedVisionId_.clear();
-                if (selectedTranslateId_ == deletedModelId) selectedTranslateId_.clear();
-            }
-            refreshInstalledModels();
-            if (selectedVisionId_.empty()) {
-                for (const auto& inst : installedModels_) {
-                    if (inst.hasVision()) { selectedVisionId_ = inst.id; break; }
-                }
-            }
-            if (activeProvider_ == AiProvider::BuiltinLocal) applyBuiltinSelectionToWorkingConfig();
-            relayoutAndRepaint();
+            onModelsChangedFromLibrary(deletedModelId);
         },
         [this](const std::string& mirrorUrl) {
             workingCfg_.ai.hfMirrorUrl = mirrorUrl;
@@ -313,6 +318,14 @@ void SettingsWindow::openModelLibraryDialog() {
             if (modelMgr_) dlSnap_ = modelMgr_->downloadState();
             refreshInstalledModels();
             relayoutAndRepaint();
+        },
+        [settingsMb](const std::string& deletedModelId) {
+            if (!settingsMb || settingsMb->isCancelled()) return;
+            AsyncMsg m;
+            m.type = AsyncMsg::Type::ModelDeleted;
+            m.ok = true;
+            m.text = deletedModelId;
+            settingsMb->post(std::move(m));
         });
 }
 

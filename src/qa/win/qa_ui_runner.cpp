@@ -35,10 +35,10 @@ void runAntiFreezeWatchdogQa(QaAppContext& ctx, qa::Reporter& rep) {
     });
 
     std::thread dwmWatch([&]() {
-        DwmFlush();
+        if (FAILED(DwmFlush())) Sleep(16);
         auto prev = std::chrono::steady_clock::now();
         while (!watchStop.load(std::memory_order_acquire)) {
-            DwmFlush();
+            if (FAILED(DwmFlush())) Sleep(16);
             auto now = std::chrono::steady_clock::now();
             updateMax(maxDwmFrameMs, std::chrono::duration<double, std::milli>(now - prev).count());
             prev = now;
@@ -161,6 +161,8 @@ void runOnboardingAndSettingsQa(QaAppContext& ctx, qa::Reporter& rep, const std:
         rep.check("Settings window (Light, AI Setup) capture",
                   ctx.settings.isOpen() && qa::saveHwndToPng(ctx.settings.hwnd(), outDir + L"\\qa_8_settings_light.png"));
         const int origProv = static_cast<int>(lightSetCfg.ai.effectiveProvider());
+        ctx.settings.selectProviderForQa(0); qa::pumpMessages(120);
+        qa::saveHwndToPng(ctx.settings.hwnd(), outDir + L"\\qa_8b_settings_builtin_light.png");
         const int altProv = (origProv == 1) ? 0 : 1;
         ctx.settings.selectProviderForQa(altProv); qa::pumpMessages(120);
         bool dirtyAfterProv = ctx.settings.hasPendingChanges();

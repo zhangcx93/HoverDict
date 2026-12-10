@@ -66,6 +66,7 @@ void PopupWindow::buildOfflineLayouts() {
                     pinRight, headwordMidY_ + kPinBtnSize * 0.5f };
         phoneticY_ = kPadTop;
         emptyHintY_ = kPadTop + std::max(25.0f, hwM.height) + 8.0f;
+        stickyHeaderH_ = emptyHintY_ - 2.0f;
         rebuildEmptyHintLayout();
         offlineContentH_ = totalContentH_ = emptyHintY_ + emptyHintH_ + kPadBottom;
         onlineStartY_ = emptyHintY_ + 2.0f;
@@ -362,40 +363,14 @@ void PopupWindow::buildParagraphLayouts() {
 }
 
 void PopupWindow::renderParagraphContent(ID2D1RenderTarget* rt, IDWriteFactory* dw, const ui::UiPalette& pal,
-                                         float cardW, ID2D1Brush* textPrimaryBr, ID2D1Brush* textMutedBr,
+                                         float pad, float cardTop, float cardW, float cardH,
+                                         ID2D1Brush* textPrimaryBr, ID2D1Brush* textMutedBr,
                                          ID2D1Brush* accentTextBr) {
-    // 1) Compact header
-    if (layParaTitle_) {
-        rt->DrawTextLayout(D2D1::Point2F(kPadX, kPadTop - 2.0f), layParaTitle_.Get(), accentTextBr);
-    }
-    if (!pinBtn_.empty()) {
-        ui::drawPinGlyph(surf_.factory(), rt, pinBtn_, pinned_, hoverPin_, pal);
-    }
-    const float copyRightEdge = !pinBtn_.empty() ? (pinBtn_.left - kPinGap) : (cardW - kPadX);
-    if (!paraCopyBtn_.empty()) {
-        if (copiedToastActive_) {
-            std::wstring cp = trW(uiLang_, StrId::Copied);
-            ComPtr<IDWriteTextLayout> cpLay;
-            dw->CreateTextLayout(cp.c_str(), static_cast<UINT32>(cp.size()), dictFmt_.badge.Get(), 80.0f, 18.0f, &cpLay);
-            ui::drawRightAlignedPill(rt, cpLay.Get(), kFontBadge, copyRightEdge, paraHeaderMidY_, 19.0f, 6.0f,
-                                     pal.accentSoft, pal.accentBorder, accentTextBr);
-        } else if (layParaCopy_) {
-            ui::drawRightAlignedPill(rt, layParaCopy_.Get(), kFontBadge, copyRightEdge, paraHeaderMidY_, 19.0f, 6.0f,
-                                     hoverParaCopy_ ? pal.accentSoft : pal.tagBg,
-                                     hoverParaCopy_ ? pal.accentBorder : pal.tagBorder,
-                                     hoverParaCopy_ ? accentTextBr : textMutedBr);
-        }
-    }
-    if (layParaProvider_) {
-        DWRITE_TEXT_METRICS pm{};
-        layParaProvider_->GetMetrics(&pm);
-        float provRight = !paraCopyBtn_.empty() ? (paraCopyBtn_.left - 8.0f) : copyRightEdge;
-        rt->DrawTextLayout(D2D1::Point2F(provRight - pm.width,
-                                         paraHeaderMidY_ - ui::getOpticalMidOffset(layParaProvider_.Get(), kFontMeta, 0.35f)),
-                           layParaProvider_.Get(), textMutedBr);
-    }
+    // 1) Scrollable translated paragraph body (clipped strictly below the sticky top header)
+    rt->SetTransform(D2D1::Matrix3x2F::Translation(pad, cardTop));
+    rt->PushAxisAlignedClip(D2D1::RectF(0.0f, stickyHeaderH_, cardW, cardH), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    rt->SetTransform(D2D1::Matrix3x2F::Translation(pad, cardTop - scrollY_));
 
-    // 2) Typical rounded inset translation box (translated paragraph only, no original text)
     const float boxW = cardW - kPadX * 2.0f;
     ComPtr<ID2D1SolidColorBrush> ibg, ibd;
     rt->CreateSolidColorBrush(pal.insetBg, &ibg);
@@ -438,6 +413,45 @@ void PopupWindow::renderParagraphContent(ID2D1RenderTarget* rt, IDWriteFactory* 
             : (paraError_ ? ui::withAlpha(pal.warning, 0.90f) : ui::withAlpha(pal.textMuted, 0.72f));
         float fontSz = paraDisplayedUtf8_.empty() ? kFontDef : kFontMeta;
         ui::drawStatusDotHint(rt, tx, paraStatusY_, layParaStatus_.Get(), fontSz, 3.5f, 13.0f, dotCol, textMutedBr);
+    }
+    rt->PopAxisAlignedClip();
+
+    // 2) Sticky compact header (always pinned at top, matching hit-test coordinates)
+    rt->SetTransform(D2D1::Matrix3x2F::Translation(pad, cardTop));
+    if (layParaTitle_) {
+        rt->DrawTextLayout(D2D1::Point2F(kPadX, kPadTop - 2.0f), layParaTitle_.Get(), accentTextBr);
+    }
+    if (!pinBtn_.empty()) {
+        ui::drawPinGlyph(surf_.factory(), rt, pinBtn_, pinned_, hoverPin_, pal);
+    }
+    const float copyRightEdge = !pinBtn_.empty() ? (pinBtn_.left - kPinGap) : (cardW - kPadX);
+    if (!paraCopyBtn_.empty()) {
+        if (copiedToastActive_) {
+            std::wstring cp = trW(uiLang_, StrId::Copied);
+            ComPtr<IDWriteTextLayout> cpLay;
+            dw->CreateTextLayout(cp.c_str(), static_cast<UINT32>(cp.size()), dictFmt_.badge.Get(), 80.0f, 18.0f, &cpLay);
+            ui::drawRightAlignedPill(rt, cpLay.Get(), kFontBadge, copyRightEdge, paraHeaderMidY_, 19.0f, 6.0f,
+                                     pal.accentSoft, pal.accentBorder, accentTextBr);
+        } else if (layParaCopy_) {
+            ui::drawRightAlignedPill(rt, layParaCopy_.Get(), kFontBadge, copyRightEdge, paraHeaderMidY_, 19.0f, 6.0f,
+                                     hoverParaCopy_ ? pal.accentSoft : pal.tagBg,
+                                     hoverParaCopy_ ? pal.accentBorder : pal.tagBorder,
+                                     hoverParaCopy_ ? accentTextBr : textMutedBr);
+        }
+    }
+    if (layParaProvider_) {
+        DWRITE_TEXT_METRICS pm{};
+        layParaProvider_->GetMetrics(&pm);
+        float provRight = !paraCopyBtn_.empty() ? (paraCopyBtn_.left - 8.0f) : copyRightEdge;
+        rt->DrawTextLayout(D2D1::Point2F(provRight - pm.width,
+                                         paraHeaderMidY_ - ui::getOpticalMidOffset(layParaProvider_.Get(), kFontMeta, 0.35f)),
+                           layParaProvider_.Get(), textMutedBr);
+    }
+    if (scrollY_ > 1.5f) {
+        ComPtr<ID2D1SolidColorBrush> hdrSepBr;
+        float a = std::min(1.0f, (scrollY_ - 1.5f) / 14.0f);
+        rt->CreateSolidColorBrush(ui::withAlpha(pal.divider, a * 0.75f), &hdrSepBr);
+        rt->DrawLine(D2D1::Point2F(kPadX, stickyHeaderH_ - 0.5f), D2D1::Point2F(cardW - kPadX, stickyHeaderH_ - 0.5f), hdrSepBr.Get(), 0.75f);
     }
 }
 
@@ -491,7 +505,8 @@ void PopupWindow::renderFrame(bool isRetry) {
     rt->SetTransform(D2D1::Matrix3x2F::Translation(pad, cardTop - scrollY_));
 
     if (paragraphMode_) {
-        renderParagraphContent(rt, dw, pal, cardW, textPrimaryBr.Get(), textMutedBr.Get(), accentTextBr.Get());
+        renderParagraphContent(rt, dw, pal, pad, cardTop, cardW, cardH,
+                               textPrimaryBr.Get(), textMutedBr.Get(), accentTextBr.Get());
     } else {
     // ---- 1) SCROLLABLE BODY (clipped strictly below the sticky top header) ----
     rt->SetTransform(D2D1::Matrix3x2F::Translation(pad, cardTop));
@@ -595,13 +610,14 @@ void PopupWindow::renderFrame(bool isRetry) {
 
     // ---- 4) SCROLL FADE CUES, SCROLLBAR & SHIMMER OVERLAY ----
     rt->SetTransform(D2D1::Matrix3x2F::Translation(pad, cardTop));
+    const float bodyTopY = std::max(0.0f, std::min(cardH - 20.0f, stickyHeaderH_));
     if (scrollY_ > 2.0f) {
         D2D1_GRADIENT_STOP stops[2] = {
             { 0.0f, D2D1::ColorF(pal.popupBg.r, pal.popupBg.g, pal.popupBg.b, 0.94f * std::min(1.0f, scrollY_ / 18.0f)) },
             { 1.0f, D2D1::ColorF(pal.popupBg.r, pal.popupBg.g, pal.popupBg.b, 0.0f) }
         };
-        if (auto grad = ui::makeLinearGradientBrush(rt, D2D1::Point2F(0, 0), D2D1::Point2F(0, 18.0f), stops, 2)) {
-            rt->FillRectangle(D2D1::RectF(0, 0, cardW, 18.0f), grad.Get());
+        if (auto grad = ui::makeLinearGradientBrush(rt, D2D1::Point2F(0, bodyTopY), D2D1::Point2F(0, bodyTopY + 18.0f), stops, 2)) {
+            rt->FillRectangle(D2D1::RectF(0, bodyTopY, cardW, bodyTopY + 18.0f), grad.Get());
         }
     }
     if (scrollCueAlpha_ > 0.01f && maxScrollY_ > 1.0f) {
@@ -619,9 +635,12 @@ void PopupWindow::renderFrame(bool isRetry) {
         rt->DrawLine(D2D1::Point2F(cx, cy + 2.0f), D2D1::Point2F(cx + 4.5f, cy - 2.0f), chevBr.Get(), 1.4f);
     }
     if (maxScrollY_ > 1.0f && totalContentH_ > cardH) {
-        const float trackH = std::max(24.0f, cardH - 20.0f);
-        float thumbH = std::max(24.0f, trackH * (cardH / totalContentH_));
-        float thumbY = 10.0f + (scrollY_ / maxScrollY_) * (trackH - thumbH);
+        const float trackTop = bodyTopY + 6.0f;
+        const float trackH = std::max(24.0f, cardH - trackTop - 8.0f);
+        const float bodyViewH = std::max(1.0f, cardH - bodyTopY);
+        const float bodyContentH = std::max(bodyViewH, totalContentH_ - bodyTopY);
+        float thumbH = std::min(trackH, std::max(24.0f, trackH * (bodyViewH / bodyContentH)));
+        float thumbY = trackTop + (scrollY_ / maxScrollY_) * (trackH - thumbH);
         ComPtr<ID2D1SolidColorBrush> sbBr;
         rt->CreateSolidColorBrush(pal.scrollThumb, &sbBr);
         rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cardW - 6.5f, thumbY, cardW - 3.0f, thumbY + thumbH), 1.8f, 1.8f), sbBr.Get());

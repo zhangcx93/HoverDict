@@ -385,12 +385,12 @@ void PopupWindow::applyAiResult(uint64_t requestId, const AiExplainResult& ai, c
     auto resetHoverForWordReplace = [&]() {
         preLemmaDict_ = DictEntry{};
         viewingLemma_ = false;
+        expandedBlocks_.clear();
         buildOfflineLayouts();
         wordReplaced = true;
         hoverHeadword_ = hoverLemma_ = hoverWordSpeaker_ = copiedToastActive_ = false;
-    hoveredToggleBlock_ = -1;
-    expandedBlocks_.clear();
-    sentenceHover_ = {};
+        hoveredToggleBlock_ = -1;
+        sentenceHover_ = {};
     };
 
     if (correctedDict != nullptr) {
@@ -541,19 +541,19 @@ void PopupWindow::finishAiPending(uint64_t requestId, bool hideIfBlank, const st
 
     if (!hasOfflineContent_ && !hasAi_) {
         rebuildEmptyHintLayout();
-    } else if (hasOfflineContent_ && !hasAi_ && !aiErrorText_.empty()) {
+    } else if (hasOfflineContent_ && !hasAi_) {
         buildAiErrorLayout();
     }
 
-    if (!hasAi_ && !aiErrorText_.empty()) {
-        auto decision = decideOnlineTransition(placement_, currentCardH_, totalContentH_);
-        maxScrollY_ = decision.maxScrollDip;
+    if (!hasAi_) {
+        float desiredH = std::min(placement_.maxExpandHeightDip, std::max(minHeightDip_, totalContentH_));
+        maxScrollY_ = std::max(0.0f, totalContentH_ - desiredH);
         scrollY_ = std::min(scrollY_, maxScrollY_);
         targetScrollY_ = std::min(targetScrollY_, maxScrollY_);
-        if (decision.shouldAnimateExpand) {
+        if (std::fabs(desiredH - currentCardH_) > 0.5f) {
             animatingHeight_ = true;
             animStartH_ = currentCardH_;
-            animTargetH_ = decision.targetHeightDip;
+            animTargetH_ = desiredH;
             heightAnimStart_ = std::chrono::steady_clock::now();
             startAnimTimer();
         }

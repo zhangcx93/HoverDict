@@ -36,7 +36,8 @@ public:
               ModelsChangedCallback onModelsChanged,
               MirrorChangedCallback onMirrorChanged,
               BeforeDeleteCallback onBeforeDelete,
-              ClosedCallback onClosed);
+              ClosedCallback onClosed,
+              ModelsChangedCallback onBackgroundDeleteDone = {});
 
     void waitForBackgroundTasks();
     void selectSubTabForQa(int subTab);
@@ -107,6 +108,7 @@ private:
     ModelsChangedCallback onModelsChanged_;
     MirrorChangedCallback onMirrorChanged_;
     BeforeDeleteCallback onBeforeDelete_;
+    ModelsChangedCallback onBackgroundDeleteDone_;
 
     std::shared_ptr<settings_ui::AsyncMailbox<AsyncMsg>> mailbox_;
     std::unique_ptr<AddManualModelDialog> manualDlg_;

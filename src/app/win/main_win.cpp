@@ -27,6 +27,7 @@
 #include <shellapi.h>
 #include <wtsapi32.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <deque>
@@ -603,8 +604,18 @@ private:
                             owner, L"Dictionaries (*.hdict;*.ifo;*.mdx)\0*.hdict;*.ifo;*.mdx\0All Files (*.*)\0*.*\0",
                             trW(resolveUiLanguage(cfg_.uiLanguage), StrId::BrowseTitleDict).c_str());
                         if (!p.empty()) {
+                            std::string stored = toStoredPathUtf8(utf8ToWide(p));
+                            std::replace(stored.begin(), stored.end(), '\\', '/');
+                            std::string low = toLowerAscii(stored);
                             AppConfig next = cfg_;
-                            next.dictionaries.insert(next.dictionaries.begin(), std::move(p));
+                            next.dictionaries.erase(
+                                std::remove_if(next.dictionaries.begin(), next.dictionaries.end(), [&](const std::string& d) {
+                                    std::string dn = toLowerAscii(d);
+                                    std::replace(dn.begin(), dn.end(), '\\', '/');
+                                    return dn == low;
+                                }),
+                                next.dictionaries.end());
+                            next.dictionaries.insert(next.dictionaries.begin(), std::move(stored));
                             applyNewConfig(next);
                         }
                         break;
@@ -655,12 +666,55 @@ private:
 
 } // namespace hoverdict
 
+namespace {
+
+bool runQaOnHiddenDesktop(const std::wstring& origCmdLine, int& outExitCode) {
+    wchar_t exePath[MAX_PATH * 2]{};
+    DWORD n = GetModuleFileNameW(nullptr, exePath, static_cast<DWORD>(std::size(exePath)));
+    if (n == 0 || n >= std::size(exePath)) return false;
+
+    std::wstring deskName = L"HoverDict_QA_" + std::to_wstring(GetCurrentProcessId());
+    HDESK hDesk = CreateDesktopW(deskName.c_str(), nullptr, nullptr, 0, GENERIC_ALL, nullptr);
+    if (!hDesk) return false;
+
+    std::wstring fullDesk = L"winsta0\\" + deskName;
+    std::wstring childCmd = L"\"" + std::wstring(exePath) + L"\" --qa-desktop-child " + origCmdLine;
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.lpDesktop = fullDesk.data();
+    PROCESS_INFORMATION pi{};
+    BOOL ok = CreateProcessW(exePath, childCmd.data(), nullptr, nullptr, FALSE,
+                             0, nullptr, nullptr, &si, &pi);
+    if (!ok) {
+        CloseDesktop(hDesk);
+        return false;
+    }
+
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD code = 1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    CloseDesktop(hDesk);
+    outExitCode = static_cast<int>(code);
+    return true;
+}
+
+} // namespace
+
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
     std::wstring cmdLine = lpCmdLine ? lpCmdLine : L"";
     hoverdict::LaunchOptions launchOpts;
     launchOpts.isQaMode = (cmdLine.find(L"--qa-test") != std::wstring::npos);
+    const bool isQaDesktopChild = (cmdLine.find(L"--qa-desktop-child") != std::wstring::npos);
+    const bool isQaVisible = (cmdLine.find(L"--qa-visible") != std::wstring::npos);
+    if (launchOpts.isQaMode && !isQaDesktopChild && !isQaVisible) {
+        int bgExit = 0;
+        if (runQaOnHiddenDesktop(cmdLine, bgExit)) return bgExit;
+    }
     launchOpts.forceOnboarding = (cmdLine.find(L"--onboarding") != std::wstring::npos);
     launchOpts.cliMinimized = (cmdLine.find(L"--minimized") != std::wstring::npos ||
                                cmdLine.find(L"--tray") != std::wstring::npos);
@@ -698,7 +752,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
                         size_t q = rest.find(L'"', 1);
                         if (q != std::wstring::npos) outDir = rest.substr(1, q - 1);
                     } else {
-                        outDir = rest;
+                        size_t sp = rest.find_first_of(L" \t");
+                        std::wstring tok = (sp != std::wstring::npos) ? rest.substr(0, sp) : rest;
+                        if (!tok.empty() && tok.rfind(L"--", 0) != 0) outDir = tok;
                     }
                 }
                 exitCode = app.runQa(outDir);
