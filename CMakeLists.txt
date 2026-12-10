@@ -343,7 +343,9 @@ if(HOVERDICT_BUILD_APP)
             set_source_files_properties(
                 src/ocr/win/winrt_ocr.cpp
                 src/audio/win/tts_engine_win.cpp
-                PROPERTIES COMPILE_OPTIONS "/bigobj"
+                PROPERTIES
+                    COMPILE_OPTIONS "/bigobj"
+                    COMPILE_DEFINITIONS "_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS"
             )
 
             target_link_options(HoverDict PRIVATE

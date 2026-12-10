@@ -1590,7 +1590,7 @@ struct MacSettingsWindow::Impl {
                                          self->updateSnap.latestVersion != copy.latestVersion ||
                                          self->updateSnap.updateAvailable != copy.updateAvailable ||
                                          self->updateSnap.changelogs.size() != copy.changelogs.size());
-                self->updateSnap = std::move(copy);
+                self->updateSnap = copy;
                 if (structuralChange) {
                     if (self->sidebarTable) self->refreshChromeLocalization(true);
                     if (self->activeTab == 4) self->rebuildActiveTab(false);

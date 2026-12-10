@@ -292,6 +292,26 @@ void testMixedCjkOcrAndHoverPrecision() {
 #ifdef _WIN32
 namespace {
 
+bool hasGdiCjkFont(const wchar_t* faceName) {
+    HDC hdc = CreateCompatibleDC(nullptr);
+    if (!hdc) return false;
+    HFONT hf = CreateFontW(-24, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                           DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                           ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE, faceName);
+    if (!hf) {
+        DeleteDC(hdc);
+        return false;
+    }
+    HGDIOBJ old = SelectObject(hdc, hf);
+    const wchar_t sample = L'\x82F6'; // 苶 (rare CJK glyph present in full GB2312/CJK fonts)
+    WORD gid = 0;
+    bool ok = (GetGlyphIndicesW(hdc, &sample, 1, &gid, GGI_MARK_NONEXISTING_GLYPHS) == 1 && gid != 0xFFFF);
+    SelectObject(hdc, old);
+    DeleteObject(hf);
+    DeleteDC(hdc);
+    return ok;
+}
+
 CapturedImage renderTestTextBitmap(int w, int h, COLORREF bg, COLORREF fg,
                                    const wchar_t* fontName, int fontPx, int weight,
                                    const std::wstring& text, bool darkOutline,
@@ -399,21 +419,34 @@ void testCjkGlyphMatcherAndLookAlikes() {
     const std::wstring cacheFile = tempTestDirW() + L"hoverdict_test_cjk_def_v1.bin";
     removeFileIfExistsW(cacheFile);
 
+#ifdef _WIN32
+    const bool hasYaHei   = hasGdiCjkFont(L"Microsoft YaHei");
+    const bool hasYaHeiUi = hasGdiCjkFont(L"Microsoft YaHei UI");
+    const bool hasSimSun  = hasGdiCjkFont(L"SimSun");
+    const bool hasAnyCjkFont = hasYaHei || hasYaHeiUi || hasSimSun;
+#else
+    const bool hasAnyCjkFont = true;
+#endif
+
     CjkGlyphMatcher matcher;
     matcher.buildSync(inTestPool, cacheFile);
-    EXPECT_TRUE(matcher.isReady());
-    EXPECT_TRUE(matcher.indexedCharCount() >= 1150);
-
-    // Reload from disk cache to verify binary persistence
     CjkGlyphMatcher cachedMatcher;
-    cachedMatcher.buildSync(inTestPool, cacheFile);
-    EXPECT_TRUE(cachedMatcher.isReady());
-    EXPECT_EQ(cachedMatcher.indexedCharCount(), matcher.indexedCharCount());
+    if (hasAnyCjkFont) {
+        EXPECT_TRUE(matcher.isReady());
+        EXPECT_TRUE(matcher.indexedCharCount() >= 1150);
+
+        // Reload from disk cache to verify binary persistence
+        cachedMatcher.buildSync(inTestPool, cacheFile);
+        EXPECT_TRUE(cachedMatcher.isReady());
+        EXPECT_EQ(cachedMatcher.indexedCharCount(), matcher.indexedCharCount());
+    } else {
+        std::cout << "[INFO] Skipping CJK glyph index assertions (OS image has no East Asian CJK fonts installed).\n";
+    }
     removeFileIfExistsW(cacheFile);
 
 #ifdef _WIN32
     // 1. Stylized outlined video characters on beige backdrop (苶 vs 茶/荼, 熥, 艮, 薅, 皴)
-    {
+    if (hasYaHei && cachedMatcher.isReady()) {
         struct OutlinedCase { const wchar_t* wch; const char* utf8; COLORREF fill; };
         const OutlinedCase cases[] = {
             { L"\x82F6", "\xE8\x8B\xB6", RGB(236, 86, 86)  }, // Red outlined 苶
@@ -454,10 +487,12 @@ void testCjkGlyphMatcherAndLookAlikes() {
         EXPECT_TRUE(hint.find("\xE8\x8B\xB6") != std::string::npos);
         EXPECT_TRUE(hint.find("ni\xC3\xA9") != std::string::npos);
         EXPECT_TRUE(hint.find("\xE8\x8C\xB6") == std::string::npos); // Never names losing look-alike 茶!
+    } else if (!hasYaHei) {
+        std::cout << "[INFO] Skipping Microsoft YaHei CJK look-alike test (font not installed on OS image).\n";
     }
 
     // 2. Small 14px chat look-alike ('闻' vs '闫') with OCR wordRect
-    {
+    if (hasYaHeiUi && cachedMatcher.isReady()) {
         CapturedImage img = renderTestTextBitmap(
             140, 80, RGB(243, 243, 243), RGB(25, 25, 25), L"Microsoft YaHei UI", 14, FW_NORMAL,
             L"\x4E0D\x95FB\x6C7D", false, 96);
@@ -487,10 +522,12 @@ void testCjkGlyphMatcherAndLookAlikes() {
         const float rWenSc = cachedMatcher.scoreCandidate(rm, "\xE9\x97\xBB"); // 闻
         const float rYanSc = cachedMatcher.scoreCandidate(rm, "\xE9\x97\xAB"); // 闫
         EXPECT_TRUE(rWenSc > rYanSc + 0.05f);
+    } else if (!hasYaHeiUi) {
+        std::cout << "[INFO] Skipping Microsoft YaHei UI CJK look-alike test (font not installed on OS image).\n";
     }
 
     // 3. SimSun serif look-alike pairs (未/末, 苶/茶/荼, 戊/戌/戍) flanked by neighbors
-    {
+    if (hasSimSun && cachedMatcher.isReady()) {
         struct SerifPair { const wchar_t* text; const char* expectUtf8; };
         const SerifPair pairs[] = {
             { L"\x4E0D\x672A\x6C7D", "\xE6\x9C\xAA" }, // 未
@@ -511,10 +548,12 @@ void testCjkGlyphMatcherAndLookAlikes() {
             EXPECT_TRUE(m.valid);
             EXPECT_EQ(m.topCharUtf8, std::string(p.expectUtf8));
         }
+    } else if (!hasSimSun) {
+        std::cout << "[INFO] Skipping SimSun CJK serif look-alike test (font not installed on OS image).\n";
     }
 
     // 4. Negative tests: solid blank patch & English word 'ubiquitous' must NOT produce false strong CJK match
-    {
+    if (cachedMatcher.isReady()) {
         CapturedImage eng = renderTestTextBitmap(
             240, 80, RGB(255, 255, 255), RGB(20, 20, 20), L"Segoe UI", 22, FW_NORMAL, L"ubiquitous", false, 96);
         eng.cursorX = 120; eng.cursorY = 40;
