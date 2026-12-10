@@ -125,6 +125,8 @@ void runOnboardingAndSettingsQa(QaAppContext& ctx, qa::Reporter& rep, const std:
         bool setGenZh = qa::saveHwndToPng(ctx.settings.hwnd(), outDir + L"\\qa_36_settings_gen_zh.png");
         ctx.settings.selectTab(1); qa::pumpMessages(160);
         bool setLangZh = qa::saveHwndToPng(ctx.settings.hwnd(), outDir + L"\\qa_36c_settings_lang_zh.png");
+        ctx.settings.selectTab(4); qa::pumpMessages(160);
+        bool setAboutZh = qa::saveHwndToPng(ctx.settings.hwnd(), outDir + L"\\qa_36d_settings_about_zh.png");
 
         ctx.settings.selectTab(2); qa::pumpMessages(120);
         ctx.settings.openModelLibraryModalForQa(true);
@@ -141,8 +143,8 @@ void runOnboardingAndSettingsQa(QaAppContext& ctx, qa::Reporter& rep, const std:
         ctx.settings.close(); qa::pumpMessages(60);
 
         rep.check("Settings independent top-level window (not pinned above MainWindow)", independentWindow);
-        rep.check("Localized Settings General, Languages, Model Library & Dict Catalog Popup captures (TR + ZH)",
-                  setGenTr && setDictTr && setGenZh && setLangZh && setLibZh && setDictDlgZh);
+        rep.check("Localized Settings General, Languages, About, Model Library & Dict Catalog Popup captures (TR + ZH)",
+                  setGenTr && setDictTr && setGenZh && setLangZh && setAboutZh && setLibZh && setDictDlgZh);
     }
 
     // 3) Settings Light & Dark + Save & Apply dirty-gating

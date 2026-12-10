@@ -6,6 +6,7 @@
 #include "common/config.h"
 #include "common/i18n.h"
 #include "common/utf8.h"
+#include "common/version.h"
 #include "dict/system_dict.h"
 #include "input/touchpad_gesture.h"
 #include "platform/platform.h"
@@ -89,6 +90,11 @@
 - (void)onMoveDictDownAtRow:(id)sender;
 - (void)onDownloadCatalogDict:(id)sender;
 - (void)onCancelDictDownload:(id)sender;
+- (void)onCheckUpdates:(id)sender;
+- (void)onDownloadUpdate:(id)sender;
+- (void)onCancelUpdate:(id)sender;
+- (void)onRestartApplyUpdate:(id)sender;
+- (void)onOpenReleasesPage:(id)sender;
 @end
 
 namespace hoverdict {
@@ -222,6 +228,11 @@ struct MacSettingsWindow::Impl {
     NSSwitch* useSystemDictSw = nil;
     NSTextField* dictDlStatusLbl = nil;
 
+    // Tab 4: About & Updates
+    NSSwitch* autoCheckUpdatesSw = nil;
+    NSTextField* aboutStatusLbl = nil;
+    NSProgressIndicator* aboutProgressBar = nil;
+
     // Model Library Popup dynamic controls
     NSTextField* hfQueryTf = nil;
     NSTextField* hfStatusLbl = nil;
@@ -232,11 +243,14 @@ struct MacSettingsWindow::Impl {
     AppConfig lastApplied{};
     ModelManager* modelMgr = nullptr;
     DictDownloader* dictDl = nullptr;
+    UpdateManager* updateMgr = nullptr;
+    UpdateSnapshot updateSnap;
     ApplyCallback onApply;
     BeforeDeleteModelCallback onBeforeDelete;
     OpenOnboardingCallback onOpenOnboarding;
+    ApplyUpdateRestartCallback onApplyUpdateAndRestart;
 
-    int activeTab = 0;       // 0=General, 1=Languages, 2=AI Setup, 3=Offline Dictionaries
+    int activeTab = 0;       // 0=General, 1=Languages, 2=AI Setup, 3=Offline Dictionaries, 4=About
     int libSubtab = 0;       // 0=Installed, 1=Official Catalog, 2=Hugging Face
     int catalogFilter = 0;   // 0=All, 1=Vision, 2=Translators
     UiLang lastSidebarLang = UiLang::En;
@@ -253,6 +267,7 @@ struct MacSettingsWindow::Impl {
 
     ~Impl() {
         aliveToken->store(false, std::memory_order_release);
+        if (updateMgr) updateMgr->setObserver(nullptr);
         if (modelLibWindow) [modelLibWindow orderOut:nil];
         if (window) [window orderOut:nil];
     }
@@ -312,6 +327,9 @@ struct MacSettingsWindow::Impl {
         cloudVisionSw = nil;
         useSystemDictSw = nil;
         dictDlStatusLbl = nil;
+        autoCheckUpdatesSw = nil;
+        aboutStatusLbl = nil;
+        aboutProgressBar = nil;
     }
 
     void clearModelLibContentRefs() {
@@ -391,6 +409,8 @@ struct MacSettingsWindow::Impl {
             if (cloudVisionSw) draft.ai.cloudVisionEnabled = (cloudVisionSw.state == NSControlStateValueOn);
         } else if (activeTab == 3) {
             if (useSystemDictSw) draft.useSystemDictionary = (useSystemDictSw.state == NSControlStateValueOn);
+        } else if (activeTab == 4) {
+            if (autoCheckUpdatesSw) draft.autoCheckUpdates = (autoCheckUpdatesSw.state == NSControlStateValueOn);
         }
     }
 
@@ -920,7 +940,8 @@ struct MacSettingsWindow::Impl {
         if (activeTab == 0) buildTabGeneral(stack);
         else if (activeTab == 1) buildTabLanguages(stack);
         else if (activeTab == 2) buildTabAiSetup(stack);
-        else buildTabDictionaries(stack);
+        else if (activeTab == 3) buildTabDictionaries(stack);
+        else buildTabAbout(stack);
     }
 
     // -----------------------------------------------------------------------
@@ -1523,6 +1544,237 @@ struct MacSettingsWindow::Impl {
     }
 
     // -----------------------------------------------------------------------
+    // Tab 4: About & Updates
+    // -----------------------------------------------------------------------
+    std::string formatMacUpdateStatus(UiLang lang, const UpdateSnapshot& s) const {
+        switch (s.phase) {
+            case UpdatePhase::Checking:
+                return trUtf8(lang, StrId::SetAboutStatusChecking);
+            case UpdatePhase::UpToDate:
+                return trFmtUtf8(lang, StrId::SetAboutStatusUpToDateFmt, s.installedVersion);
+            case UpdatePhase::UpdateAvailable:
+                if (s.canSelfUpdate && s.updatePkg.valid()) {
+                    std::string sz = s.updatePkg.sizeBytes > 0
+                        ? formatBytesHuman(s.updatePkg.sizeBytes) : "minimal";
+                    return trFmtUtf8(lang, StrId::SetAboutStatusAvailableFmt, s.latestVersion, sz);
+                }
+                return trFmtUtf8(lang, StrId::SetAboutStatusAvailableFullFmt, s.latestVersion);
+            case UpdatePhase::Downloading: {
+                int pct = (s.totalBytes > 0)
+                    ? static_cast<int>((s.downloadedBytes * 100ULL) / s.totalBytes) : 0;
+                return trFmtUtf8(lang, StrId::SetAboutStatusDownloadingFmt, s.latestVersion, std::to_string(pct));
+            }
+            case UpdatePhase::Verifying:
+                return trUtf8(lang, StrId::SetAboutStatusVerifying);
+            case UpdatePhase::Extracting:
+                return trUtf8(lang, StrId::SetAboutStatusExtracting);
+            case UpdatePhase::ReadyToInstall:
+                return trFmtUtf8(lang, StrId::SetAboutStatusReadyFmt, s.latestVersion);
+            case UpdatePhase::Error:
+                return trFmtUtf8(lang, StrId::SetAboutStatusErrorFmt, s.error);
+            case UpdatePhase::Idle:
+            default:
+                return trUtf8(lang, StrId::SetAboutStatusIdle);
+        }
+    }
+
+    void rebindUpdateObserver() {
+        if (!updateMgr) return;
+        auto token = aliveToken;
+        Impl* self = this;
+        updateMgr->setObserver([self, token](const UpdateSnapshot& snap) {
+            UpdateSnapshot copy = snap;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (!token->load(std::memory_order_acquire)) return;
+                bool structuralChange = (self->updateSnap.phase != copy.phase ||
+                                         self->updateSnap.latestVersion != copy.latestVersion ||
+                                         self->updateSnap.updateAvailable != copy.updateAvailable ||
+                                         self->updateSnap.changelogs.size() != copy.changelogs.size());
+                self->updateSnap = std::move(copy);
+                if (structuralChange) {
+                    if (self->sidebarTable) self->refreshChromeLocalization(true);
+                    if (self->activeTab == 4) self->rebuildActiveTab(false);
+                } else if (self->activeTab == 4) {
+                    UiLang lang = self->currentLang();
+                    if (self->aboutStatusLbl) {
+                        self->aboutStatusLbl.stringValue = macui::nsFromUtf8(self->formatMacUpdateStatus(lang, self->updateSnap));
+                    }
+                    if (self->aboutProgressBar && self->updateSnap.totalBytes > 0) {
+                        double pct = (100.0 * static_cast<double>(self->updateSnap.downloadedBytes)) /
+                                     static_cast<double>(self->updateSnap.totalBytes);
+                        self->aboutProgressBar.indeterminate = NO;
+                        self->aboutProgressBar.doubleValue = std::clamp(pct, 0.0, 100.0);
+                    }
+                }
+            });
+        });
+    }
+
+    void buildTabAbout(NSStackView* stack) {
+        UiLang lang = currentLang();
+        const auto& vinfo = appVersionInfo();
+        addPageHeader(stack, trUtf8(lang, StrId::SetHdrAboutTitle), trUtf8(lang, StrId::SetHdrAboutSub));
+
+        // Section 1: Version & Updates
+        NSStackView* verCard = beginSection(stack, trUtf8(lang, StrId::SetSecAboutVersion));
+
+        // Hero row: App Icon + HoverDict vX.Y.Z + Build metadata
+        NSStackView* heroRow = [[NSStackView alloc] init];
+        heroRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+        heroRow.alignment = NSLayoutAttributeCenterY;
+        heroRow.spacing = 12.0;
+        heroRow.edgeInsets = NSEdgeInsetsMake(12, 14, 12, 14);
+
+        NSImageView* iconView = [[NSImageView alloc] initWithFrame:NSMakeRect(0, 0, 40, 40)];
+        iconView.image = [NSApp applicationIconImage];
+        iconView.translatesAutoresizingMaskIntoConstraints = NO;
+        [NSLayoutConstraint activateConstraints:@[
+            [iconView.widthAnchor constraintEqualToConstant:40.0],
+            [iconView.heightAnchor constraintEqualToConstant:40.0],
+        ]];
+        [heroRow addArrangedSubview:iconView];
+
+        NSStackView* metaCol = [[NSStackView alloc] init];
+        metaCol.orientation = NSUserInterfaceLayoutOrientationVertical;
+        metaCol.alignment = NSLayoutAttributeLeading;
+        metaCol.spacing = 3.0;
+        [metaCol setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+
+        std::string titleText = "HoverDict  v" + vinfo.version;
+        if (updateSnap.updateAvailable && !updateSnap.latestVersion.empty()) {
+            titleText += "  \xE2\x86\x92  v" + updateSnap.latestVersion;
+        }
+        NSTextField* nameLbl = [NSTextField labelWithString:macui::nsFromUtf8(titleText)];
+        nameLbl.font = macui::uiFont(15.0, NSFontWeightSemibold);
+        nameLbl.textColor = [NSColor labelColor];
+        [metaCol addArrangedSubview:nameLbl];
+
+        std::string metaText = trFmtUtf8(lang, StrId::SetAboutBuildMetaFmt,
+                                         vinfo.version, vinfo.gitCommit, platformDisplayName(vinfo.platformId));
+        NSTextField* metaLbl = [NSTextField wrappingLabelWithString:macui::nsFromUtf8(metaText)];
+        metaLbl.font = macui::uiFont(11.5, NSFontWeightRegular);
+        metaLbl.textColor = [NSColor secondaryLabelColor];
+        [metaCol addArrangedSubview:metaLbl];
+
+        [heroRow addArrangedSubview:metaCol];
+        appendCardRowView(verCard, heroRow, false);
+
+        // Status + optional progress row
+        NSStackView* stCol = [[NSStackView alloc] init];
+        stCol.orientation = NSUserInterfaceLayoutOrientationVertical;
+        stCol.alignment = NSLayoutAttributeLeading;
+        stCol.spacing = 8.0;
+        stCol.edgeInsets = NSEdgeInsetsMake(10, 14, 10, 14);
+
+        aboutStatusLbl = [NSTextField wrappingLabelWithString:macui::nsFromUtf8(formatMacUpdateStatus(lang, updateSnap))];
+        aboutStatusLbl.font = macui::uiFont(12.5, NSFontWeightMedium);
+        if (updateSnap.phase == UpdatePhase::UpToDate || updateSnap.phase == UpdatePhase::ReadyToInstall) {
+            aboutStatusLbl.textColor = [NSColor systemGreenColor];
+        } else if (updateSnap.phase == UpdatePhase::Error) {
+            aboutStatusLbl.textColor = [NSColor systemOrangeColor];
+        } else if (updateSnap.phase == UpdatePhase::UpdateAvailable || updateSnap.phase == UpdatePhase::Checking ||
+                   updateSnap.phase == UpdatePhase::Downloading || updateSnap.phase == UpdatePhase::Verifying ||
+                   updateSnap.phase == UpdatePhase::Extracting) {
+            aboutStatusLbl.textColor = [NSColor controlAccentColor];
+        } else {
+            aboutStatusLbl.textColor = [NSColor secondaryLabelColor];
+        }
+        [aboutStatusLbl setContentCompressionResistancePriority:250 forOrientation:NSLayoutConstraintOrientationHorizontal];
+        [stCol addArrangedSubview:aboutStatusLbl];
+
+        const bool isWorkingTransfer =
+            (updateSnap.phase == UpdatePhase::Downloading ||
+             updateSnap.phase == UpdatePhase::Verifying ||
+             updateSnap.phase == UpdatePhase::Extracting);
+        if (isWorkingTransfer) {
+            aboutProgressBar = [[NSProgressIndicator alloc] init];
+            aboutProgressBar.style = NSProgressIndicatorStyleBar;
+            aboutProgressBar.minValue = 0.0;
+            aboutProgressBar.maxValue = 100.0;
+            if (updateSnap.phase == UpdatePhase::Downloading && updateSnap.totalBytes > 0) {
+                aboutProgressBar.indeterminate = NO;
+                aboutProgressBar.doubleValue = std::clamp(
+                    (100.0 * static_cast<double>(updateSnap.downloadedBytes)) / static_cast<double>(updateSnap.totalBytes),
+                    0.0, 100.0);
+            } else {
+                aboutProgressBar.indeterminate = YES;
+                [aboutProgressBar startAnimation:nil];
+            }
+            aboutProgressBar.translatesAutoresizingMaskIntoConstraints = NO;
+            [stCol addArrangedSubview:aboutProgressBar];
+            [aboutProgressBar.leadingAnchor constraintEqualToAnchor:stCol.leadingAnchor constant:14.0].active = YES;
+            [aboutProgressBar.trailingAnchor constraintEqualToAnchor:stCol.trailingAnchor constant:-14.0].active = YES;
+        }
+        appendCardRowView(verCard, stCol, true);
+
+        // Action buttons row
+        NSStackView* btnRow = [[NSStackView alloc] init];
+        btnRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+        btnRow.alignment = NSLayoutAttributeCenterY;
+        btnRow.spacing = 10.0;
+        btnRow.edgeInsets = NSEdgeInsetsMake(10, 14, 12, 14);
+
+        if (isWorkingTransfer) {
+            if (updateSnap.phase == UpdatePhase::Downloading) {
+                NSButton* cancelBtn = [NSButton buttonWithTitle:macui::nsFromUtf8(trUtf8(lang, StrId::Cancel))
+                                                         target:delegate action:@selector(onCancelUpdate:)];
+                macui::styleGlassButton(cancelBtn, true);
+                cancelBtn.contentTintColor = [NSColor systemRedColor];
+                [btnRow addArrangedSubview:cancelBtn];
+            }
+        } else if (updateSnap.phase == UpdatePhase::ReadyToInstall) {
+            NSButton* restartBtn = [NSButton buttonWithTitle:macui::nsFromUtf8(trUtf8(lang, StrId::SetAboutBtnRestartApply))
+                                                      target:delegate action:@selector(onRestartApplyUpdate:)];
+            macui::stylePrimaryButton(restartBtn);
+            [btnRow addArrangedSubview:restartBtn];
+        } else if (updateSnap.phase == UpdatePhase::UpdateAvailable && updateSnap.canSelfUpdate && updateSnap.updatePkg.valid()) {
+            std::string updLbl = (updateSnap.updatePkg.sizeBytes > 0)
+                ? trFmtUtf8(lang, StrId::SetAboutBtnDownloadUpdateFmt,
+                            updateSnap.latestVersion, formatBytesHuman(updateSnap.updatePkg.sizeBytes))
+                : std::string(trUtf8(lang, StrId::SetAboutBtnDownloadUpdate));
+            NSButton* updBtn = [NSButton buttonWithTitle:macui::nsFromUtf8(updLbl)
+                                                  target:delegate action:@selector(onDownloadUpdate:)];
+            macui::stylePrimaryButton(updBtn);
+            [btnRow addArrangedSubview:updBtn];
+        } else {
+            NSButton* chkBtn = [NSButton buttonWithTitle:macui::nsFromUtf8(trUtf8(lang, StrId::SetAboutBtnCheckUpdates))
+                                                  target:delegate action:@selector(onCheckUpdates:)];
+            macui::stylePrimaryButton(chkBtn);
+            chkBtn.enabled = !updateSnap.busy;
+            [btnRow addArrangedSubview:chkBtn];
+        }
+
+        NSButton* relBtn = [NSButton buttonWithTitle:macui::nsFromUtf8(trUtf8(lang, StrId::SetAboutBtnReleasesPage))
+                                              target:delegate action:@selector(onOpenReleasesPage:)];
+        macui::styleGlassButton(relBtn, true);
+        [btnRow addArrangedSubview:relBtn];
+
+        appendCardRowView(verCard, btnRow, true);
+
+        autoCheckUpdatesSw = addSwitchRow(verCard,
+            trUtf8(lang, StrId::SetToggleAutoCheckUpdatesTitle),
+            trUtf8(lang, StrId::SetToggleAutoCheckUpdatesSub),
+            draft.autoCheckUpdates, true);
+
+        // Section 2: Localized Changelog ("What's New")
+        NSStackView* logCard = beginSection(stack, trUtf8(lang, StrId::SetSecAboutChangelog));
+        NSStackView* logRow = [[NSStackView alloc] init];
+        logRow.orientation = NSUserInterfaceLayoutOrientationVertical;
+        logRow.alignment = NSLayoutAttributeLeading;
+        logRow.edgeInsets = NSEdgeInsetsMake(12, 14, 14, 14);
+
+        std::string notesUtf8 = formatLocalizedChangelogUtf8(updateSnap.changelogs, lang);
+        if (notesUtf8.empty()) notesUtf8 = trUtf8(lang, StrId::SetAboutChangelogEmpty);
+        NSTextField* logLbl = [NSTextField wrappingLabelWithString:macui::nsFromUtf8(notesUtf8)];
+        logLbl.font = macui::uiFont(12.5, NSFontWeightRegular);
+        logLbl.textColor = updateSnap.changelogs.empty() ? [NSColor secondaryLabelColor] : [NSColor labelColor];
+        logLbl.selectable = YES;
+        [logLbl setContentCompressionResistancePriority:250 forOrientation:NSLayoutConstraintOrientationHorizontal];
+        [logRow addArrangedSubview:logLbl];
+        appendCardRowView(logCard, logRow, false);
+    }
+
+    // -----------------------------------------------------------------------
     // Model Library Popup Window (within AI Setup -> Built-in Local)
     // -----------------------------------------------------------------------
     void ensureModelLibraryWindow() {
@@ -1920,31 +2172,36 @@ struct MacSettingsWindow::Impl {
 }
 
 // Standard macOS Source List NSTableViewDataSource / NSTableViewDelegate
-// Order: 0=General, 1=Languages, 2=AI Setup, 3=Offline Dictionaries
+// Order: 0=General, 1=Languages, 2=AI Setup, 3=Offline Dictionaries, 4=About
 - (NSInteger)numberOfRowsInTableView:(NSTableView*)tableView {
     (void)tableView;
-    return 4;
+    return 5;
 }
 
 - (NSView*)tableView:(NSTableView*)tableView viewForTableColumn:(NSTableColumn*)tableColumn row:(NSInteger)row {
     (void)tableView; (void)tableColumn;
-    static constexpr hoverdict::StrId kTabIds[4] = {
+    static constexpr hoverdict::StrId kTabIds[5] = {
         hoverdict::StrId::SetTabGeneral,
         hoverdict::StrId::SetTabLanguages,
         hoverdict::StrId::SetTabAiSetup,
-        hoverdict::StrId::SetTabDictionaries
+        hoverdict::StrId::SetTabDictionaries,
+        hoverdict::StrId::SetTabAbout
     };
-    NSArray<NSString*>* syms = @[ @"slider.horizontal.3", @"globe", @"sparkles", @"books.vertical" ];
+    NSArray<NSString*>* syms = @[ @"slider.horizontal.3", @"globe", @"sparkles", @"books.vertical", @"info.circle" ];
 
     NSTableCellView* cell = [[NSTableCellView alloc] initWithFrame:NSMakeRect(0, 0, 190, 28)];
-    NSInteger idx = std::clamp<NSInteger>(row, 0, 3);
+    NSInteger idx = std::clamp<NSInteger>(row, 0, 4);
     hoverdict::UiLang lang = self.owner ? self.owner->currentLang() : hoverdict::UiLang::En;
 
     NSImageView* iv = [[NSImageView alloc] init];
     iv.image = hoverdict::macui::symbolImage(syms[idx], nil, 14.0);
     iv.translatesAutoresizingMaskIntoConstraints = NO;
 
-    NSTextField* tf = [NSTextField labelWithString:hoverdict::macui::nsFromUtf8(hoverdict::trUtf8(lang, kTabIds[idx]))];
+    std::string labelStr = hoverdict::trUtf8(lang, kTabIds[idx]);
+    if (idx == 4 && self.owner && (self.owner->updateSnap.updateAvailable || self.owner->updateSnap.readyToInstall)) {
+        labelStr += " \xE2\x80\xA2";
+    }
+    NSTextField* tf = [NSTextField labelWithString:hoverdict::macui::nsFromUtf8(labelStr)];
     tf.font = hoverdict::macui::uiFont(13.0, NSFontWeightRegular);
     tf.textColor = [NSColor labelColor];
     tf.lineBreakMode = NSLineBreakByTruncatingTail;
@@ -1972,7 +2229,7 @@ struct MacSettingsWindow::Impl {
     (void)notification;
     if (!self.owner || !self.owner->sidebarTable || self.owner->suppressingSidebarSelection) return;
     NSInteger sel = self.owner->sidebarTable.selectedRow;
-    if (sel < 0 || sel > 3 || sel == self.owner->activeTab) return;
+    if (sel < 0 || sel > 4 || sel == self.owner->activeTab) return;
     self.owner->captureCurrentTabInputs();
     self.owner->applyDraftIfChanged();
     self.owner->activeTab = static_cast<int>(sel);
@@ -2664,6 +2921,44 @@ struct MacSettingsWindow::Impl {
     if (self.owner && self.owner->dictDl) self.owner->dictDl->cancelDownload();
 }
 
+- (void)onCheckUpdates:(id)sender {
+    (void)sender;
+    if (!self.owner || !self.owner->updateMgr || self.owner->updateMgr->isBusy()) return;
+    self.owner->updateMgr->checkForUpdatesAsync(false);
+    self.owner->updateSnap = self.owner->updateMgr->snapshot();
+    self.owner->rebuildActiveTab(false);
+}
+
+- (void)onDownloadUpdate:(id)sender {
+    (void)sender;
+    if (!self.owner || !self.owner->updateMgr || self.owner->updateMgr->isBusy()) return;
+    self.owner->updateMgr->startDownloadAndStageUpdate();
+    self.owner->updateSnap = self.owner->updateMgr->snapshot();
+    self.owner->rebuildActiveTab(false);
+}
+
+- (void)onCancelUpdate:(id)sender {
+    (void)sender;
+    if (self.owner && self.owner->updateMgr) self.owner->updateMgr->cancelActive();
+}
+
+- (void)onRestartApplyUpdate:(id)sender {
+    (void)sender;
+    if (!self.owner || !self.owner->onApplyUpdateAndRestart) return;
+    auto cb = self.owner->onApplyUpdateAndRestart;
+    if (self.owner->window) [self.owner->window orderOut:nil];
+    cb();
+}
+
+- (void)onOpenReleasesPage:(id)sender {
+    (void)sender;
+    if (!self.owner) return;
+    std::string url = !self.owner->updateSnap.releaseUrl.empty()
+        ? self.owner->updateSnap.releaseUrl
+        : hoverdict::appVersionInfo().releasesPageUrl;
+    hoverdict::platform::openUrlInBrowser(url);
+}
+
 @end
 
 namespace hoverdict {
@@ -2676,18 +2971,33 @@ void MacSettingsWindow::show(const AppConfig& currentCfg,
                              ApplyCallback onApply,
                              BeforeDeleteModelCallback onBeforeDelete,
                              DictDownloader* dictDownloader,
-                             OpenOnboardingCallback onOpenOnboarding) {
+                             OpenOnboardingCallback onOpenOnboarding,
+                             UpdateManager* updateMgr,
+                             ApplyUpdateRestartCallback onApplyUpdateAndRestart,
+                             int initialTab) {
     @autoreleasepool {
         impl_->draft = currentCfg;
         impl_->lastApplied = currentCfg;
         impl_->modelMgr = modelMgr;
         impl_->dictDl = dictDownloader;
+        impl_->updateMgr = updateMgr;
         impl_->onApply = std::move(onApply);
         impl_->onBeforeDelete = std::move(onBeforeDelete);
         impl_->onOpenOnboarding = std::move(onOpenOnboarding);
+        impl_->onApplyUpdateAndRestart = std::move(onApplyUpdateAndRestart);
+        if (updateMgr) {
+            impl_->updateSnap = updateMgr->snapshot();
+        } else {
+            UpdateManager fallback;
+            impl_->updateSnap = fallback.snapshot();
+        }
+        if (initialTab >= 0 && initialTab <= 4) {
+            impl_->activeTab = initialTab;
+        }
         impl_->ensureWindow();
+        impl_->rebindUpdateObserver();
         impl_->refreshInstalledModels();
-        impl_->refreshChromeLocalization(false);
+        impl_->refreshChromeLocalization(true);
         impl_->rebuildActiveTab(false);
         if (impl_->modelLibWindow && impl_->modelLibWindow.isVisible) {
             impl_->rebuildModelLibraryContent();
@@ -2700,6 +3010,7 @@ void MacSettingsWindow::show(const AppConfig& currentCfg,
 void MacSettingsWindow::close() {
     @autoreleasepool {
         if (impl_) {
+            if (impl_->updateMgr) impl_->updateMgr->setObserver(nullptr);
             if (impl_->modelLibWindow) [impl_->modelLibWindow orderOut:nil];
             if (impl_->window) [impl_->window orderOut:nil];
         }

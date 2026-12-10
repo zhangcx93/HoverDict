@@ -7,6 +7,7 @@
 #include "app/lookup_orchestrator.h"
 #include "common/latest_worker.h"
 #include "common/types.h"
+#include "common/updater.h"
 #include "dict/dict_downloader.h"
 #include "dict/dict_manager.h"
 #include "input/hotkey_events.h"
@@ -166,6 +167,7 @@ public:
     const DictManager& dictMgr() const { return dictMgr_; }
     ModelManager& modelMgr() { return modelMgr_; }
     DictDownloader& dictDownloader() { return dictDownloader_; }
+    UpdateManager& updateMgr() { return updateMgr_; }
     LocalRuntimeManager& localRuntime() { return localRuntime_; }
     const LocalRuntimeManager& localRuntime() const { return localRuntime_; }
     LookupHistoryStore& history() { return history_; }
@@ -193,6 +195,7 @@ private:
     DictManager dictMgr_;
     ModelManager modelMgr_;
     DictDownloader dictDownloader_;
+    UpdateManager updateMgr_;
     LocalRuntimeManager localRuntime_;
     LookupHistoryStore history_;
     LookupOrchestrator lookup_;

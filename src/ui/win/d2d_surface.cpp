@@ -283,6 +283,17 @@ float D2DSurface::measureTextW(const std::wstring& text, TextStyle style, float 
     return measureTextWidth(dwrite_.Get(), formats_.get(style), text, maxW);
 }
 
+float D2DSurface::measureTextH(const std::wstring& text, TextStyle style, float maxW) const {
+    IDWriteTextFormat* tf = formats_.get(style);
+    if (!dwrite_ || !tf || text.empty() || maxW <= 1.0f) return 0.0f;
+    ComPtr<IDWriteTextLayout> tl;
+    if (FAILED(dwrite_->CreateTextLayout(text.c_str(), static_cast<UINT32>(text.size()), tf, maxW, 8192.0f, &tl)) || !tl) {
+        return 0.0f;
+    }
+    DWRITE_TEXT_METRICS tm{};
+    return SUCCEEDED(tl->GetMetrics(&tm)) ? tm.height : 0.0f;
+}
+
 float D2DSurface::measureButtonW(const std::wstring& text, float minW, float padX) const {
     return std::max(minW, std::ceil(measureTextW(text, text::controlLabel(), 420.0f) + padX * 2.0f));
 }

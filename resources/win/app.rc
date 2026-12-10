@@ -1,4 +1,5 @@
 #include <windows.h>
+#include "common/version_info.h"
 #include "../../src/ui/win/resource_ids.h"
 
 1 RT_MANIFEST "app.manifest"
@@ -8,8 +9,8 @@ IDI_TRAY_LIGHT      ICON    "tray-light.ico"
 IDI_TRAY_DARK       ICON    "tray-dark.ico"
 
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION     1,0,0,0
-PRODUCTVERSION  1,0,0,0
+FILEVERSION     HOVERDICT_VERSION_MAJOR,HOVERDICT_VERSION_MINOR,HOVERDICT_VERSION_PATCH,0
+PRODUCTVERSION  HOVERDICT_VERSION_MAJOR,HOVERDICT_VERSION_MINOR,HOVERDICT_VERSION_PATCH,0
 FILEFLAGSMASK   0x3fL
 FILEFLAGS       0x0L
 FILEOS          VOS_NT_WINDOWS32
@@ -22,11 +23,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "HoverDict"
             VALUE "FileDescription",  "HoverDict - Fast Modern Hover Dictionary"
-            VALUE "FileVersion",      "1.0.0.0"
+            VALUE "FileVersion",      HOVERDICT_VERSION_WIN_STR
             VALUE "InternalName",     "HoverDict"
             VALUE "OriginalFilename", "HoverDict.exe"
             VALUE "ProductName",      "HoverDict"
-            VALUE "ProductVersion",   "1.0.0.0"
+            VALUE "ProductVersion",   HOVERDICT_VERSION_STR
         END
     END
     BLOCK "VarFileInfo"

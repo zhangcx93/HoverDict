@@ -240,6 +240,10 @@ public:
             }
         }
 
+        if (cfg_.autoCheckUpdates) {
+            services_.updateMgr().checkForUpdatesAsync(/*silentIfOffline=*/true);
+        }
+
         double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         logInfo("HoverDict macOS ready in " + std::to_string(static_cast<int>(ms)) + "ms. Hold " +
                 macui::formatMacShortcut(cfg_.shortcutVks) + " (" + std::to_string(cfg_.holdMs) + "ms).");
@@ -303,7 +307,7 @@ public:
                          });
     }
 
-    void openSettings() {
+    void openSettings(int initialTab = -1, bool triggerUpdateCheck = false) {
         auto activeModels = std::make_shared<ActiveModelsGuard>();
         activeModels->update(cfg_);
 
@@ -317,7 +321,20 @@ public:
                 if (activeModels->matches(m)) services_.localRuntime().stopManagedLlama();
             },
             &services_.dictDownloader(),
-            [this]() { openOnboarding(); });
+            [this]() { openOnboarding(); },
+            &services_.updateMgr(),
+            [this]() {
+                std::string err;
+                if (!services_.updateMgr().launchStagedUpdateInstaller(err)) {
+                    logErr("Failed to launch staged macOS updater: " + err);
+                    return;
+                }
+                [NSApp terminate:nil];
+            },
+            initialTab);
+        if (triggerUpdateCheck && !services_.updateMgr().isBusy()) {
+            services_.updateMgr().checkForUpdatesAsync(/*silentIfOffline=*/false);
+        }
     }
 
     void onDisplayOrWakeChanged() {
@@ -715,8 +732,12 @@ static NSImage* buildMenuBarTemplateIcon() {
     NSMenuItem* appMenuItem = [[NSMenuItem alloc] init];
     [mainMenu addItem:appMenuItem];
     NSMenu* appMenu = [[NSMenu alloc] initWithTitle:@"HoverDict"];
-    [appMenu addItemWithTitle:tr(hoverdict::StrId::MenuAbout)
-                       action:@selector(orderFrontStandardAboutPanel:) keyEquivalent:@""];
+    NSMenuItem* aboutItem = [appMenu addItemWithTitle:tr(hoverdict::StrId::MenuAbout)
+                                               action:@selector(onOpenAbout:) keyEquivalent:@""];
+    aboutItem.target = self;
+    NSMenuItem* checkUpdAppItem = [appMenu addItemWithTitle:tr(hoverdict::StrId::TrayCheckUpdates)
+                                                     action:@selector(onCheckUpdates:) keyEquivalent:@""];
+    checkUpdAppItem.target = self;
     [appMenu addItem:[NSMenuItem separatorItem]];
     NSMenuItem* setItem = [appMenu addItemWithTitle:tr(hoverdict::StrId::TraySettings)
                                              action:@selector(onOpenSettings:) keyEquivalent:@","];
@@ -849,6 +870,10 @@ static NSImage* buildMenuBarTemplateIcon() {
                                           action:@selector(onOpenSettings:) keyEquivalent:@","];
     setItem.target = self;
 
+    NSMenuItem* updItem = [menu addItemWithTitle:hoverdict::macui::nsFromUtf8(hoverdict::trUtf8(lang, hoverdict::StrId::TrayCheckUpdates))
+                                          action:@selector(onCheckUpdates:) keyEquivalent:@""];
+    updItem.target = self;
+
     NSMenuItem* cfgItem = [menu addItemWithTitle:hoverdict::macui::nsFromUtf8(hoverdict::trUtf8(lang, hoverdict::StrId::TrayOpenConfig))
                                           action:@selector(onOpenConfig:) keyEquivalent:@""];
     cfgItem.target = self;
@@ -912,6 +937,8 @@ static NSImage* buildMenuBarTemplateIcon() {
 - (void)onPreview:(id)sender { (void)sender; if (self.controller) self.controller->triggerPreview(); }
 - (void)onOpenOnboarding:(id)sender { (void)sender; if (self.controller) self.controller->openOnboarding(); }
 - (void)onOpenSettings:(id)sender { (void)sender; if (self.controller) self.controller->openSettings(); }
+- (void)onOpenAbout:(id)sender { (void)sender; if (self.controller) self.controller->openSettings(4, false); }
+- (void)onCheckUpdates:(id)sender { (void)sender; if (self.controller) self.controller->openSettings(4, true); }
 - (void)onOpenConfig:(id)sender { (void)sender; if (self.controller) self.controller->openConfigFile(); }
 - (void)onQuit:(id)sender { (void)sender; [NSApp terminate:nil]; }
 

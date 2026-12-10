@@ -161,6 +161,7 @@ void AppServices::stopWorkers() {
 }
 
 void AppServices::shutdownCore(bool persistHistory) {
+    updateMgr_.cancelActive();
     dictDownloader_.cancelDownload();
     modelMgr_.cancelDownload();
     localRuntime_.requestStop();

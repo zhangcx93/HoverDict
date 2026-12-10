@@ -53,6 +53,10 @@ public:
         static const Array kEmpty;
         return isArray() ? arrVal_ : kEmpty;
     }
+    const Object& asObject() const {
+        static const Object kEmpty;
+        return isObject() ? objVal_ : kEmpty;
+    }
     Array& asArrayMut() {
         if (!isArray()) { type_ = Type::Array; arrVal_.clear(); }
         return arrVal_;

@@ -30,10 +30,15 @@ void drawSidebarIcon(ID2D1RenderTarget* rt, int tabIdx, float cx, float cy, ID2D
         rt->DrawLine(D2D1::Point2F(cx, cy - 6.0f), D2D1::Point2F(cx, cy + 6.0f), br, 1.4f);
         rt->DrawLine(D2D1::Point2F(cx - 6.0f, cy), D2D1::Point2F(cx + 6.0f, cy), br, 1.4f);
         rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 3.0f, 3.0f), br, 1.25f);
-    } else {
+    } else if (tabIdx == 3) {
         // Offline Dictionaries: book
         rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cx - 5.5f, cy - 6.0f, cx + 5.5f, cy + 6.0f), 1.8f, 1.8f), br, 1.3f);
         rt->DrawLine(D2D1::Point2F(cx - 2.2f, cy - 6.0f), D2D1::Point2F(cx - 2.2f, cy + 6.0f), br, 1.2f);
+    } else {
+        // About: info circle
+        rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 6.0f, 6.0f), br, 1.25f);
+        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy - 2.6f), 1.0f, 1.0f), br);
+        rt->DrawLine(D2D1::Point2F(cx, cy - 0.5f), D2D1::Point2F(cx, cy + 3.4f), br, 1.35f);
     }
 }
 
@@ -235,11 +240,12 @@ void SettingsWindow::computeLayout() {
     genLay_ = {};
     langLay_ = {};
     dictLay_ = {};
+    aboutLay_ = {};
 
-    // 1) Sidebar navigation stack (General, Languages, AI Setup, Dictionaries)
+    // 1) Sidebar navigation stack (General, Languages, AI Setup, Dictionaries, About)
     {
         ui::VStack navStack(12.0f, kTitleBarH + 16.0f, sidebarW_ - 24.0f, 4.0f);
-        for (int i = 0; i < 4; ++i) addTarget(ACT_NAV_TAB, navStack.take(36.0f), true, i);
+        for (int i = 0; i < 5; ++i) addTarget(ACT_NAV_TAB, navStack.take(36.0f), true, i);
     }
 
     // 2) Header row
@@ -268,10 +274,11 @@ void SettingsWindow::computeLayout() {
 
     // 4) Tab scrollable body
     float y = kHeaderH + ui::kSpaceXL;
-    if (activeTab_ == Tab::General)        y = layoutGeneralTab(m, y);
-    else if (activeTab_ == Tab::Languages) y = layoutLanguagesTab(m, y);
-    else if (activeTab_ == Tab::AiSetup)   y = layoutAiSetupTab(m, y);
-    else                                   y = layoutDictionariesTab(m, y);
+    if (activeTab_ == Tab::General)             y = layoutGeneralTab(m, y);
+    else if (activeTab_ == Tab::Languages)      y = layoutLanguagesTab(m, y);
+    else if (activeTab_ == Tab::AiSetup)        y = layoutAiSetupTab(m, y);
+    else if (activeTab_ == Tab::Dictionaries)   y = layoutDictionariesTab(m, y);
+    else                                        y = layoutAboutTab(m, y);
 
     bodyContentH_ = std::max(0.0f, y - kHeaderH);
     float viewH = std::max(80.0f, m.footerTop - kHeaderH);
@@ -330,10 +337,11 @@ void SettingsWindow::renderToDC(HDC targetDc) {
     p.rt->PushAxisAlignedClip(D2D1::RectF(m.contentX + 1.0f, kHeaderH + 1.0f, clientW_, m.footerTop),
                               D2D1_ANTIALIAS_MODE_ALIASED);
     p.rt->SetTransform(D2D1::Matrix3x2F::Translation(0.0f, -scrollY_));
-    if (activeTab_ == Tab::General)        renderGeneralTab(p, m);
-    else if (activeTab_ == Tab::Languages) renderLanguagesTab(p, m);
-    else if (activeTab_ == Tab::AiSetup)   renderAiSetupTab(p, m);
-    else                                   renderDictionariesTab(p, m);
+    if (activeTab_ == Tab::General)             renderGeneralTab(p, m);
+    else if (activeTab_ == Tab::Languages)      renderLanguagesTab(p, m);
+    else if (activeTab_ == Tab::AiSetup)        renderAiSetupTab(p, m);
+    else if (activeTab_ == Tab::Dictionaries)   renderDictionariesTab(p, m);
+    else                                        renderAboutTab(p, m);
     p.rt->SetTransform(D2D1::Matrix3x2F::Identity());
     p.rt->PopAxisAlignedClip();
 
@@ -349,11 +357,11 @@ void SettingsWindow::renderSidebar(const ui::UiPainter& p) const {
     p.drawHeaderBrand({ 0.0f, 0.0f, sidebarW_, kTitleBarH },
                       L"HoverDict", trW(uiLang_, StrId::Settings), dpiScale_, chrome_.isActive(), 16.0f);
 
-    static const StrId kNavIds[4] = {
-        StrId::SetTabGeneral, StrId::SetTabLanguages, StrId::SetTabAiSetup, StrId::SetTabDictionaries
+    static const StrId kNavIds[5] = {
+        StrId::SetTabGeneral, StrId::SetTabLanguages, StrId::SetTabAiSetup, StrId::SetTabDictionaries, StrId::SetTabAbout
     };
     for (const auto& t : targets_) {
-        if (!t.sticky || t.kind != ACT_NAV_TAB || t.index < 0 || t.index > 3) continue;
+        if (!t.sticky || t.kind != ACT_NAV_TAB || t.index < 0 || t.index > 4) continue;
         const RectF& nr = t.rect;
         bool sel = (static_cast<int>(activeTab_) == t.index);
         bool hov = isTargetHovered(ACT_NAV_TAB, t.index);
@@ -367,17 +375,22 @@ void SettingsWindow::renderSidebar(const ui::UiPainter& p) const {
         drawSidebarIcon(p.rt, t.index, nr.left + 21.0f, (nr.top + nr.bottom) * 0.5f,
                         sel ? p.br.accentTxt.Get() : p.br.muted.Get());
         p.drawVCentered(trW(uiLang_, kNavIds[t.index]), ui::text::kNavItem(sel),
-                        { nr.left + 38.0f, nr.top, nr.right - 10.0f, nr.bottom },
+                        { nr.left + 38.0f, nr.top, nr.right - 20.0f, nr.bottom },
                         sel ? p.br.primary.Get() : p.br.sec.Get());
+        if (t.index == 4 && (updateSnap_.updateAvailable || updateSnap_.readyToInstall)) {
+            p.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(nr.right - 12.0f, (nr.top + nr.bottom) * 0.5f), 3.5f, 3.5f),
+                              p.br.success.Get());
+        }
     }
 }
 
 void SettingsWindow::renderHeader(const ui::UiPainter& p, const LayoutMetrics& m) const {
-    static const std::pair<StrId, StrId> kTabHdr[4] = {
-        { StrId::SetHdrGenTitle,  StrId::SetHdrGenSub },
-        { StrId::SetHdrLangTitle, StrId::SetHdrLangSub },
-        { StrId::SetHdrAiTitle,   StrId::SetHdrAiSub },
-        { StrId::SetHdrDictTitle, StrId::SetHdrDictSub }
+    static const std::pair<StrId, StrId> kTabHdr[5] = {
+        { StrId::SetHdrGenTitle,   StrId::SetHdrGenSub },
+        { StrId::SetHdrLangTitle,  StrId::SetHdrLangSub },
+        { StrId::SetHdrAiTitle,    StrId::SetHdrAiSub },
+        { StrId::SetHdrDictTitle,  StrId::SetHdrDictSub },
+        { StrId::SetHdrAboutTitle, StrId::SetHdrAboutSub }
     };
     const auto& hdrIds = kTabHdr[static_cast<int>(activeTab_)];
     ui::TwoLineSlot hdrLines = ui::layoutTwoLines(rHeaderTitleArea_, 22.0f, 17.0f, 3.0f);

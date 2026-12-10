@@ -4,6 +4,7 @@
 #include "ai/model_manager.h"
 #include "common/i18n.h"
 #include "common/types.h"
+#include "common/updater.h"
 #include "dict/dict_downloader.h"
 #include "platform/platform.h"
 #include "ui/win/d2d_widgets.h"
@@ -33,6 +34,7 @@ public:
     // Called right before deleting a model's files so HoverDictApp can stop llama-server file locks
     using BeforeDeleteCallback = std::function<void(const InstalledModel& model)>;
     using OpenOnboardingCallback = std::function<void()>;
+    using ApplyUpdateRestartCallback = std::function<void()>;
 
     SettingsWindow();
     ~SettingsWindow();
@@ -44,7 +46,10 @@ public:
               ApplyCallback onApply,
               BeforeDeleteCallback onBeforeDelete = nullptr,
               DictDownloader* dictDownloader = nullptr,
-              OpenOnboardingCallback onOpenOnboarding = nullptr);
+              OpenOnboardingCallback onOpenOnboarding = nullptr,
+              UpdateManager* updateMgr = nullptr,
+              ApplyUpdateRestartCallback onApplyUpdateAndRestart = nullptr,
+              int initialTab = -1);
     void close();
     void waitForBackgroundTasks();
     bool isOpen() const { return hwnd_ != nullptr; }
@@ -66,7 +71,7 @@ public:
     void toggleHistoryEnabledForQa();
 
 private:
-    enum class Tab { General = 0, Languages = 1, AiSetup = 2, Dictionaries = 3 };
+    enum class Tab { General = 0, Languages = 1, AiSetup = 2, Dictionaries = 3, About = 4 };
     enum class DropdownKind {
         None = 0, VisionModel = 1, TranslateModel = 2, Shortcut = 3,
         TargetLang = 4, UiLang = 5, ParaDrag = 6, ParaShortcut = 7, TouchpadGesture = 8
@@ -88,7 +93,7 @@ private:
     struct AsyncMsg {
         enum class Type {
             AutoDetectExternal, TestConn, HwProbe,
-            DownloadUpdate, DictDownloadUpdate, ModelDeleted
+            DownloadUpdate, DictDownloadUpdate, ModelDeleted, UpdateState
         } type = Type::TestConn;
 
         bool ok = false;
@@ -99,6 +104,7 @@ private:
         HardwareAccelInventory hwInv;
         DownloadStateSnapshot dlSnap;
         DictDownloadSnapshot dictDlSnap;
+        UpdateSnapshot updateSnap;
     };
 
     struct LayoutMetrics {
@@ -129,6 +135,12 @@ private:
 
     struct DictLayout {
         RectF card{}, sec1{}, box{}, downloadCard{}, sec2{}, desc2{}, dlArea{};
+    };
+
+    struct AboutLayout {
+        RectF cardVer{}, secVer{}, iconRect{}, titleRect{}, metaRect{}, statusRect{}, progressArea{};
+        RectF cardLog{}, secLog{}, logBox{}, logTextRect{};
+        std::wstring changelogText;
     };
 
     // Win32 window plumbing & dialogs (settings_window.cpp)
@@ -182,6 +194,9 @@ private:
     float layoutDictionariesTab(const LayoutMetrics& m, float y);
     void renderDictionariesTab(const ui::UiPainter& p, const LayoutMetrics& m) const;
     bool handleGeneralLangOrDictAction(const ClickTarget& ct);
+    float layoutAboutTab(const LayoutMetrics& m, float y);
+    void renderAboutTab(const ui::UiPainter& p, const LayoutMetrics& m) const;
+    bool handleAboutAction(const ClickTarget& ct);
 
     // Config & draft state (settings_config.cpp)
     void populateFromConfig(const AppConfig& cfg);
@@ -203,6 +218,7 @@ private:
     // Background async operations (settings_async.cpp)
     void rebindModelManagerObserver();
     void rebindDictDownloaderObserver();
+    void rebindUpdateManagerObserver();
     void startHardwareProbe();
     void triggerExternalAutoDetect();
     void triggerProviderTestConnection();
@@ -219,6 +235,8 @@ private:
     std::unique_ptr<ModelManager> ownedModelMgr_;
     DictDownloader* dictDownloader_ = nullptr;
     DictDownloadSnapshot dictDlSnap_;
+    UpdateManager* updateMgr_ = nullptr;
+    UpdateSnapshot updateSnap_;
     std::shared_ptr<settings_ui::AsyncMailbox<AsyncMsg>> mailbox_;
 
     std::unique_ptr<ModelLibraryDialog> modelLibDlg_;
@@ -229,6 +247,7 @@ private:
     ApplyCallback onApply_;
     BeforeDeleteCallback onBeforeDelete_;
     OpenOnboardingCallback onOpenOnboarding_;
+    ApplyUpdateRestartCallback onApplyUpdateAndRestart_;
 
     Tab activeTab_ = Tab::General;
     settings_ui::DropdownOverlay dropdown_;
@@ -252,7 +271,7 @@ private:
     std::string trackpadLookupGesture_ = "quicklook";
     std::vector<std::string> sourceLanguages_;
     bool paraEnabled_ = true, launchAtStartup_ = false, startMinimized_ = false;
-    bool historyEnabled_ = true, highlightWord_ = true;
+    bool historyEnabled_ = true, highlightWord_ = true, autoCheckUpdates_ = true;
     bool autoRead_ = false, autoDismiss_ = true;
     std::vector<DictItem> dicts_;
     int selectedDictIdx_ = -1;
@@ -278,6 +297,7 @@ private:
     GeneralLayout genLay_;
     LanguagesLayout langLay_;
     DictLayout dictLay_;
+    AboutLayout aboutLay_;
 
     ui::D2DSurface surface_;
 };

@@ -1,4 +1,5 @@
 #include "platform/platform.h"
+#include "common/utf8.h"
 
 #import <AppKit/AppKit.h>
 #import <Foundation/Foundation.h>
@@ -8,6 +9,7 @@
 #include <pthread.h>
 #include <sys/qos.h>
 #include <sys/sysctl.h>
+#include <unistd.h>
 
 #include <chrono>
 #include <cstdio>
@@ -158,6 +160,31 @@ bool openPathInFileManager(const std::string& pathUtf8) {
         NSURL* url = [NSURL fileURLWithPath:nsPath];
         return [[NSWorkspace sharedWorkspace] openURL:url] == YES;
     }
+}
+
+bool openUrlInBrowser(const std::string& urlUtf8) {
+    std::string trimmed = trimAscii(urlUtf8);
+    std::string low = toLowerAscii(trimmed);
+    if (low.rfind("https://", 0) != 0 && low.rfind("http://", 0) != 0) return false;
+    @autoreleasepool {
+        NSString* nsUrl = [NSString stringWithUTF8String:trimmed.c_str()];
+        NSURL* url = nsUrl ? [NSURL URLWithString:nsUrl] : nil;
+        return url && [[NSWorkspace sharedWorkspace] openURL:url] == YES;
+    }
+}
+
+uint32_t currentProcessId() {
+    return static_cast<uint32_t>(getpid());
+}
+
+std::string getInstallTargetPathUtf8() {
+    @autoreleasepool {
+        NSString* bundlePath = [[NSBundle mainBundle] bundlePath];
+        if (bundlePath && [bundlePath hasSuffix:@".app"]) {
+            return std::string([bundlePath UTF8String]);
+        }
+    }
+    return getExeDirUtf8();
 }
 
 std::vector<std::string> detectSystemNpuDevices() {

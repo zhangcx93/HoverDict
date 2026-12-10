@@ -471,6 +471,9 @@ struct AppConfig {
     // Lookup & search history (false disables history UI, recording, and persistence completely)
     bool historyEnabled = true;
 
+    // Automatically check GitHub Releases for app updates in the background on launch
+    bool autoCheckUpdates = true;
+
     // AI / Context extraction & translation
     AiConfig ai;
 
@@ -484,7 +487,8 @@ struct AppConfig {
                             c.dictionaries, c.useSystemDictionary, c.trackpadLookupGesture,
                             c.uiLanguage, c.sourceLanguages, c.targetLanguage,
                             c.onboardingCompleted, c.onboardingStep,
-                            c.launchAtStartup, c.startMinimized, c.historyEnabled, c.ai);
+                            c.launchAtStartup, c.startMinimized, c.historyEnabled,
+                            c.autoCheckUpdates, c.ai);
         };
         return tie(*this) == tie(o);
     }

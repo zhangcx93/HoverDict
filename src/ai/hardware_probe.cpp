@@ -366,6 +366,13 @@ bool LocalRuntimeManager::tryGetCachedHardwareAccel(const std::string& serverExe
     return false;
 }
 
+void LocalRuntimeManager::invalidateHardwareAccelCache() {
+    auto& cache = hwProbeCache();
+    std::lock_guard<std::mutex> lock(cache.mu);
+    cache.cachedInv = {};
+    cache.cachedExeUtf8.clear();
+}
+
 bool LocalRuntimeManager::isLocalPortListeningV4(int port) {
     return platform::isLocalPortListeningV4(port);
 }

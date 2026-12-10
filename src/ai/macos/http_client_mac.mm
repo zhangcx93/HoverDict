@@ -1,6 +1,7 @@
 #include "ai/http_client.h"
 #include "common/fs_utils.h"
 #include "common/utf8.h"
+#include "common/version_info.h"
 #include "platform/net.h"
 #include "platform/platform.h"
 
@@ -101,6 +102,7 @@ NSMutableURLRequest* buildRequest(const std::string& method,
 
     [req setValue:(streamMode ? @"text/event-stream, application/json" : @"application/json")
         forHTTPHeaderField:@"Accept"];
+    [req setValue:@"HoverDict/" HOVERDICT_VERSION_STR forHTTPHeaderField:@"User-Agent"];
     if (jsonBody) {
         [req setValue:@"application/json; charset=utf-8" forHTTPHeaderField:@"Content-Type"];
         req.HTTPBody = [NSData dataWithBytes:jsonBody->data() length:jsonBody->size()];

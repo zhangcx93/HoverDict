@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  version-check:
+    name: Validate VERSION & 13-Locale Changelogs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check VERSION, changelogs/releases.json, and CHANGELOG.md
+        run: python3 scripts/bump_version.py --check
+
+  build-windows:
+    name: Windows x64 (MSVC + CTest)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Release & Run Unit Tests
+        shell: pwsh
+        run: .\build.ps1 -Config Release -RunTests
+
+  build-macos:
+    name: macOS ${{ matrix.arch }} (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Release & Run Unit Tests
+        run: |
+          chmod +x build.sh
+          ./build.sh --config Release --test

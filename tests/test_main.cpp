@@ -33,6 +33,7 @@ int main() {
     testI18nAndDefaults();
     testMultilingualConfigRoundTrip();
     testStartupConfigAndRegistry();
+    testVersionUpdaterAndRuntimeDownloader();
     testDictDownloaderBuilders();
     testMultilingualCodeMathAndFallbackOcr();
     testMultilingualAiParsingAndHighlighting();

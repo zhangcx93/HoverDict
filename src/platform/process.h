@@ -64,5 +64,12 @@ bool extractTarArchive(const std::string& archivePathUtf8,
                        const std::atomic<bool>* cancelFlag,
                        std::string& outError);
 
+// Spawns a detached OS helper that waits for the current process to exit, atomically replaces
+// files in `installTargetUtf8` from `stagedDirUtf8` (leaving user data untouched), and relaunches.
+bool launchDetachedSelfUpdate(const std::string& stagedDirUtf8,
+                              const std::string& installTargetUtf8,
+                              const std::string& relaunchPathUtf8,
+                              std::string& outError);
+
 } // namespace platform
 } // namespace hoverdict

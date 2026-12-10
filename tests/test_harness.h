@@ -43,6 +43,7 @@ void testJson();
 void testI18nAndDefaults();
 void testMultilingualConfigRoundTrip();
 void testStartupConfigAndRegistry();
+void testVersionUpdaterAndRuntimeDownloader();
 
 // Dict (test_dict.cpp)
 void testLemmatizer();

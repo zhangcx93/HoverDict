@@ -1,6 +1,7 @@
 #include "test_harness.h"
 
 #include "ai/ai_client.h"
+#include "ai/runtime_downloader.h"
 #include "common/config.h"
 #include "common/fs_utils.h"
 #include "common/i18n.h"
@@ -9,7 +10,9 @@
 #include "common/key_codes.h"
 #include "common/startup.h"
 #include "common/types.h"
+#include "common/updater.h"
 #include "common/utf8.h"
+#include "common/version.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -322,4 +325,156 @@ void testStartupConfigAndRegistry() {
     EXPECT_TRUE(plist.find("/Applications/HoverDict.app/Contents/MacOS/HoverDict") != std::string::npos);
     EXPECT_TRUE(plist.find("<key>RunAtLoad</key>") != std::string::npos);
 #endif
+}
+
+void testVersionUpdaterAndRuntimeDownloader() {
+    // 1. SemVer parsing & ordering
+    SemVer v100 = SemVer::parse("1.0.0");
+    SemVer v101 = SemVer::parse("v1.0.1");
+    SemVer v110 = SemVer::parse("1.1.0");
+    SemVer v200 = SemVer::parse("2.0.0+build42");
+    SemVer vPre1 = SemVer::parse("1.1.0-alpha.1");
+    SemVer vPre2 = SemVer::parse("1.1.0-beta.2");
+    EXPECT_TRUE(v100.valid && v101.valid && v110.valid && v200.valid && vPre1.valid && vPre2.valid);
+    EXPECT_TRUE(v100 < v101 && v101 < vPre1 && vPre1 < vPre2 && vPre2 < v110 && v110 < v200);
+    EXPECT_EQ(v200.toString(), std::string("2.0.0"));
+    EXPECT_TRUE(!SemVer::parse("not-a-ver").valid);
+    EXPECT_TRUE(!SemVer::parse("1.0.0-").valid);
+
+    // 2. FIPS 180-4 SHA-256 test vectors + file hashing
+    EXPECT_EQ(sha256Hex(""), std::string("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"));
+    EXPECT_EQ(sha256Hex("abc"), std::string("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+    {
+        std::string tmpHashFile = wideToUtf8(tempTestDirW() + L"hoverdict_sha256_test.bin");
+        {
+            std::ofstream ofs(fsPathFromUtf8(tmpHashFile), std::ios::binary | std::ios::trunc);
+            ofs << "abc";
+        }
+        std::string fileDigest;
+        EXPECT_TRUE(sha256FileUtf8(tmpHashFile, fileDigest));
+        EXPECT_EQ(fileDigest, std::string("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+        removeFileIfExistsUtf8(tmpHashFile);
+    }
+
+    // 3. Compiled version metadata & embedded 13-locale changelog
+    const auto& vinfo = appVersionInfo();
+    EXPECT_TRUE(SemVer::parse(vinfo.version).valid);
+    EXPECT_TRUE(!vinfo.platformId.empty());
+    EXPECT_TRUE(vinfo.manifestUrl.find("/releases/latest/download/update-manifest.json") != std::string::npos);
+
+    auto embedded = parseReleasesJson(embeddedReleasesJson());
+    EXPECT_TRUE(!embedded.empty());
+    EXPECT_EQ(embedded[0].version, vinfo.version);
+    for (size_t i = 0; i < kUiLangCount; ++i) {
+        auto lines = embedded[0].highlightsFor(static_cast<UiLang>(i));
+        EXPECT_TRUE(!lines.empty());
+    }
+
+    // 4. Update manifest parsing, multi-version selection, and i18n fallback
+    const std::string sampleManifest = R"({
+      "schema_version": 1,
+      "version": "1.2.0",
+      "tag": "v1.2.0",
+      "published_at": "2026-12-20",
+      "release_url": "https://github.com/zhangcx93/HoverDict/releases/tag/v1.2.0",
+      "platforms": {
+        "win-x64": {
+          "update": { "url": "https://example.com/upd-win.tar.gz", "sha256": "deadbeef", "size": 1150000, "format": "tar.gz" },
+          "full":   { "url": "https://example.com/full-win.zip", "sha256": "cafebabe", "size": 1200000, "format": "zip" }
+        },
+        "macos-arm64": {
+          "update": { "url": "https://example.com/upd-mac.tar.gz", "sha256": "11223344", "size": 1350000, "format": "tar.gz" },
+          "full":   { "url": "https://example.com/full-mac.dmg", "sha256": "55667788", "size": 1800000, "format": "dmg" }
+        }
+      },
+      "releases": [
+        { "version": "1.2.0", "date": "2026-12-20", "highlights": { "en": ["Feature B"], "zh-Hans": ["新功能 B"], "tr": ["Özellik B"] } },
+        { "version": "1.1.0", "date": "2026-12-15", "highlights": { "en": ["Feature A"], "zh-Hans": ["新功能 A"] } },
+        { "version": "1.0.0", "date": "2026-12-11", "highlights": { "en": ["Initial"] } }
+      ]
+    })";
+    UpdateManifest parsed;
+    std::string parseErr;
+    EXPECT_TRUE(parseUpdateManifestJson(sampleManifest, "win-x64", parsed, parseErr));
+    EXPECT_EQ(parsed.version, std::string("1.2.0"));
+    EXPECT_EQ(parsed.updatePkg.url, std::string("https://example.com/upd-win.tar.gz"));
+    EXPECT_EQ(parsed.updatePkg.sha256, std::string("deadbeef"));
+    EXPECT_EQ(parsed.updatePkg.sizeBytes, static_cast<uint64_t>(1150000));
+    EXPECT_EQ(parsed.fullPkg.format, std::string("zip"));
+
+    auto newer = selectChangelogsForDisplay(parsed.releases, "1.0.0", true);
+    EXPECT_EQ(newer.size(), static_cast<size_t>(2));
+    EXPECT_EQ(newer[0].version, std::string("1.2.0"));
+    EXPECT_EQ(newer[1].version, std::string("1.1.0"));
+    EXPECT_EQ(newer[0].highlightsFor(UiLang::ZhHans)[0], std::string("\xE6\x96\xB0\xE5\x8A\x9F\xE8\x83\xBD B"));
+    EXPECT_EQ(newer[0].highlightsFor(UiLang::ZhHant)[0], std::string("\xE6\x96\xB0\xE5\x8A\x9F\xE8\x83\xBD B")); // ZhHant -> ZhHans fallback
+    EXPECT_EQ(newer[0].highlightsFor(UiLang::Ja)[0], std::string("Feature B")); // Missing Ja -> En fallback
+    std::string formatted = formatLocalizedChangelogUtf8(newer, UiLang::En);
+    EXPECT_TRUE(formatted.find("v1.2.0") != std::string::npos && formatted.find("Feature A") != std::string::npos);
+
+    // 5. Config round-trip for auto_check_updates
+    {
+        std::wstring cfgPath = tempTestDirW() + L"hoverdict_upd_cfg_test.json";
+        AppConfig c1;
+        EXPECT_TRUE(c1.autoCheckUpdates);
+        c1.autoCheckUpdates = false;
+        EXPECT_TRUE(saveConfig(cfgPath, c1));
+        AppConfig c2;
+        EXPECT_TRUE(loadConfig(cfgPath, c2));
+        EXPECT_TRUE(!c2.autoCheckUpdates);
+        removeFileIfExistsW(cfgPath);
+    }
+
+    // 6. On-demand llama.cpp runtime path detection & selective archive staging
+    EXPECT_TRUE(isDefaultManagedRuntimePath(""));
+    EXPECT_TRUE(isDefaultManagedRuntimePath("runtime/llama-server.exe"));
+    EXPECT_TRUE(isDefaultManagedRuntimePath("runtime\\llama-server"));
+    EXPECT_TRUE(!isDefaultManagedRuntimePath("C:/custom/llama-server.exe"));
+    EXPECT_TRUE(defaultLlamaRuntimeRelease("win-x64").archiveUrl.find("win-vulkan-x64.zip") != std::string::npos);
+    EXPECT_TRUE(defaultLlamaRuntimeRelease("macos-arm64").archiveUrl.find("macos-arm64.tar.gz") != std::string::npos);
+    EXPECT_TRUE(defaultLlamaRuntimeRelease("macos-x64").archiveUrl.find("macos-x64.tar.gz") != std::string::npos);
+
+    {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        fs::path root = fsPathFromWide(tempTestDirW()) / "hoverdict_rt_stage_test";
+        fs::remove_all(root, ec);
+        fs::path nested = root / "extract" / "llama-b13146";
+        fs::path dst = root / "runtime";
+        fs::create_directories(nested, ec);
+
+        auto touch = [](const fs::path& p, const char* data) {
+            std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+            ofs << data;
+        };
+#ifdef _WIN32
+        touch(nested / "llama-server.exe", "bin");
+        touch(nested / "ggml.dll", "dll");
+        touch(nested / "ggml-vulkan.dll", "vk");
+        touch(nested / "llama-cli.exe", "unused");
+        touch(nested / "llama-bench.exe", "unused");
+#else
+        touch(nested / "llama-server", "bin");
+        touch(nested / "libllama.dylib", "dylib");
+        touch(nested / "libggml-metal.so", "metal");
+        touch(nested / "llama-cli", "unused");
+#endif
+
+        std::string rtErr;
+        EXPECT_TRUE(installLlamaRuntimeFromExtractedDir(pathToUtf8(root / "extract"), pathToUtf8(dst), "b13146", rtErr));
+#ifdef _WIN32
+        EXPECT_TRUE(fs::is_regular_file(dst / "llama-server.exe", ec));
+        EXPECT_TRUE(fs::is_regular_file(dst / "ggml.dll", ec));
+        EXPECT_TRUE(fs::is_regular_file(dst / "ggml-vulkan.dll", ec));
+        EXPECT_TRUE(!fs::exists(dst / "llama-cli.exe", ec));
+        EXPECT_TRUE(!fs::exists(dst / "llama-bench.exe", ec));
+#else
+        EXPECT_TRUE(fs::is_regular_file(dst / "llama-server", ec));
+        EXPECT_TRUE(fs::is_regular_file(dst / "libllama.dylib", ec));
+        EXPECT_TRUE(fs::is_regular_file(dst / "libggml-metal.so", ec));
+        EXPECT_TRUE(!fs::exists(dst / "llama-cli", ec));
+#endif
+        EXPECT_TRUE(fs::is_regular_file(dst / "runtime_version.txt", ec));
+        fs::remove_all(root, ec);
+    }
 }

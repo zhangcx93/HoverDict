@@ -44,6 +44,7 @@ void SettingsWindow::close() {
     closeAllChildDialogs();
     if (modelMgr_) modelMgr_->setProgressObserver(nullptr);
     if (dictDownloader_) dictDownloader_->setProgressObserver(nullptr);
+    if (updateMgr_) updateMgr_->setObserver(nullptr);
     if (mailbox_) { mailbox_->cancel(); mailbox_.reset(); }
     if (hwnd_) { DestroyWindow(hwnd_); hwnd_ = nullptr; }
     surface_.releaseBackBuffer();
@@ -58,7 +59,7 @@ void SettingsWindow::relayoutAndRepaint() {
 }
 
 void SettingsWindow::selectTab(int tabIndex) {
-    if (tabIndex < 0 || tabIndex > 3) return;
+    if (tabIndex < 0 || tabIndex > 4) return;
     if (activeTab_ == Tab::AiSetup) {
         if (activeProvider_ == AiProvider::ExternalLocal) saveExternalEditsToConfig();
         else if (activeProvider_ == AiProvider::CloudApi) saveCloudEditsToConfig();
@@ -120,8 +121,12 @@ void SettingsWindow::show(HINSTANCE hInst,
                           ApplyCallback onApply,
                           BeforeDeleteCallback onBeforeDelete,
                           DictDownloader* dictDownloader,
-                          OpenOnboardingCallback onOpenOnboarding) {
+                          OpenOnboardingCallback onOpenOnboarding,
+                          UpdateManager* updateMgr,
+                          ApplyUpdateRestartCallback onApplyUpdateAndRestart,
+                          int initialTab) {
     if (hwnd_) {
+        if (initialTab >= 0 && initialTab <= 4) selectTab(initialTab);
         if (IsIconic(hwnd_)) ShowWindow(hwnd_, SW_RESTORE);
         SetForegroundWindow(hwnd_);
         return;
@@ -134,7 +139,15 @@ void SettingsWindow::show(HINSTANCE hInst,
     onBeforeDelete_ = std::move(onBeforeDelete);
     dictDownloader_ = dictDownloader;
     onOpenOnboarding_ = std::move(onOpenOnboarding);
+    updateMgr_ = updateMgr;
+    onApplyUpdateAndRestart_ = std::move(onApplyUpdateAndRestart);
     dictDlSnap_ = dictDownloader_ ? dictDownloader_->downloadState() : DictDownloadSnapshot{};
+    if (updateMgr_) {
+        updateSnap_ = updateMgr_->snapshot();
+    } else {
+        UpdateManager fallback;
+        updateSnap_ = fallback.snapshot();
+    }
 
     if (modelMgr) {
         modelMgr_ = modelMgr;
@@ -144,7 +157,7 @@ void SettingsWindow::show(HINSTANCE hInst,
         modelMgr_ = ownedModelMgr_.get();
     }
 
-    activeTab_ = Tab::General;
+    activeTab_ = (initialTab >= 0 && initialTab <= 4) ? static_cast<Tab>(initialTab) : Tab::General;
     dropdown_.close();
     scrollY_ = 0.0f;
     hoveredTargetIdx_ = -1;
@@ -166,6 +179,7 @@ void SettingsWindow::show(HINSTANCE hInst,
     mailbox_ = std::make_shared<AsyncMailbox<AsyncMsg>>(WM_APP_SETTINGS_ASYNC);
     rebindModelManagerObserver();
     rebindDictDownloaderObserver();
+    rebindUpdateManagerObserver();
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -367,7 +381,7 @@ void SettingsWindow::openDictCatalogDialog() {
 void SettingsWindow::handleClickTarget(const ClickTarget& ct) {
     switch (ct.kind) {
         case ACT_NAV_TAB:
-            if (ct.index >= 0 && ct.index <= 3) selectTab(ct.index);
+            if (ct.index >= 0 && ct.index <= 4) selectTab(ct.index);
             return;
         case ACT_OPEN_MODEL_LIBRARY:
             openModelLibraryDialog();
@@ -407,6 +421,7 @@ void SettingsWindow::handleClickTarget(const ClickTarget& ct) {
     }
 
     if (handleAiSetupAction(ct)) return;
+    if (handleAboutAction(ct)) return;
     handleGeneralLangOrDictAction(ct);
 }
 

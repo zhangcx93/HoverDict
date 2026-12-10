@@ -1,9 +1,11 @@
 #include "ai/model_manager.h"
 #include "ai/http_client.h"
 #include "ai/model_internal.h"
+#include "ai/runtime_downloader.h"
 #include "common/fs_utils.h"
 #include "common/log.h"
 #include "common/utf8.h"
+#include "platform/platform.h"
 
 #include <algorithm>
 #include <filesystem>
@@ -87,7 +89,33 @@ bool ModelManager::startDownloadInternal(const std::string& modelId,
             bool allOk = true, wasCancelled = false;
             std::string failError;
 
-            for (size_t i = 0; i < tasks.size(); ++i) {
+            // On-demand built-in llama.cpp runtime installation when using the app's default models dir
+            // and llama-server isn't present yet (so Cloud / External / Offline users never download it).
+            if (modelsDirOverride_.empty() && !isLlamaRuntimeAvailable(platform::defaultLlamaServerRelPath())) {
+                const uint64_t rtApprox = defaultLlamaRuntimeRelease().approxBytes;
+                std::string rtErr;
+                bool rtOk = ensureLlamaRuntimeInstalled(
+                    platform::defaultLlamaServerRelPath(),
+                    &cancelFlag,
+                    [&](const std::string& stage, uint64_t done, uint64_t total, double bps) {
+                        dlSlot_.update([&](DownloadStateSnapshot& st) {
+                            st.downloadedBytes = done;
+                            st.totalBytes = expectedTotalBytes + (total > 0 ? total : rtApprox);
+                            st.bytesPerSec = bps;
+                            st.stageText = stage;
+                        });
+                    },
+                    rtErr);
+                if (!rtOk) {
+                    allOk = false;
+                    wasCancelled = cancelFlag.load(std::memory_order_acquire) || rtErr == "Cancelled";
+                    failError = rtErr.empty() ? "Failed to install llama.cpp runtime" : rtErr;
+                } else {
+                    completedPriorBytes += rtApprox;
+                }
+            }
+
+            for (size_t i = 0; allOk && i < tasks.size(); ++i) {
                 const auto& t = tasks[i];
                 std::string url = base + "/" + urlEncodePathPreserveSlashes(repoId) +
                                   "/resolve/main/" + urlEncodePathPreserveSlashes(t.remotePath);

@@ -1,5 +1,6 @@
 #include "ai/runtime_internal.h"
 #include "ai/http_client.h"
+#include "ai/runtime_downloader.h"
 #include "common/log.h"
 #include "platform/platform.h"
 
@@ -166,6 +167,36 @@ void LocalRuntimeManager::startManagedLlamaAsync(const ManagedLlamaConfig& cfg, 
         } startupGuard{ startupInProgress_ };
         HardwareAccelInventory inv;
         std::string probeExe = wantPrimary.valid() ? wantPrimary.serverExe : wantTranslate.serverExe;
+        if (isDefaultManagedRuntimePath(probeExe) && !isLlamaRuntimeAvailable(probeExe)) {
+            uint64_t lastStatusMs = 0;
+            std::string rtErr;
+            bool rtOk = ensureLlamaRuntimeInstalled(
+                probeExe,
+                &stopRequested_,
+                [&](const std::string& stage, uint64_t done, uint64_t total, double) {
+                    if (!onStatus) return;
+                    uint64_t nowMs = platform::monotonicMs();
+                    if (done > 0 && done < total && nowMs - lastStatusMs < 350) return;
+                    lastStatusMs = nowMs;
+                    if (total > 0 && done > 0 && done < total) {
+                        int pct = static_cast<int>((done * 100ULL) / total);
+                        onStatus(false, "Downloading local AI runtime (" + std::to_string(pct) + "%)...");
+                    } else {
+                        onStatus(false, stage);
+                    }
+                },
+                rtErr);
+            if (!rtOk) {
+                if (!stopRequested_.load(std::memory_order_acquire) && onStatus) {
+                    onStatus(false, "Local AI Offline (" + (rtErr.empty() ? "Runtime download failed" : rtErr) + ")");
+                }
+                return;
+            }
+            if (onStatus && !stopRequested_.load(std::memory_order_acquire)) {
+                onStatus(false, "Starting local AI...");
+            }
+        }
+        if (stopRequested_.load(std::memory_order_acquire)) return;
         if (shouldProbeHardwareBeforeLaunch(cfgCopy, tryGetCachedHardwareAccel(probeExe, inv))) {
             inv = probeHardwareAccel(probeExe, &stopRequested_);
         }

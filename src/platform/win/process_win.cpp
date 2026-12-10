@@ -1,9 +1,13 @@
 #include "platform/process.h"
 #include "ai/local_runtime.h"
+#include "common/fs_utils.h"
 #include "common/utf8.h"
+#include "platform/platform.h"
 
 #include <windows.h>
 #include <algorithm>
+#include <filesystem>
+#include <fstream>
 #include <vector>
 
 namespace hoverdict {
@@ -338,6 +342,121 @@ bool extractTarArchive(const std::string& archivePathUtf8,
                        std::string& outError) {
     return runProcessWait("tar.exe", { "-xf", archivePathUtf8, "-C", destDirUtf8 },
                           destDirUtf8, cancelFlag, outError);
+}
+
+bool launchDetachedSelfUpdate(const std::string& stagedDirUtf8,
+                              const std::string& installTargetUtf8,
+                              const std::string& relaunchPathUtf8,
+                              std::string& outError) {
+    outError.clear();
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::path scriptDir = fsPathFromUtf8(getAppCacheDirUtf8()) / "updates";
+    fs::create_directories(scriptDir, ec);
+    fs::path scriptPath = scriptDir / "apply_update.ps1";
+
+    static constexpr const char* kPsScript =
+        "param(\n"
+        "  [int]$ParentPid,\n"
+        "  [string]$StagedDir,\n"
+        "  [string]$TargetDir,\n"
+        "  [string]$RelaunchExe\n"
+        ")\n"
+        "$ErrorActionPreference = 'Stop'\n"
+        "$deadline = (Get-Date).AddSeconds(20)\n"
+        "while ((Get-Date) -lt $deadline) {\n"
+        "  if (-not (Get-Process -Id $ParentPid -ErrorAction SilentlyContinue)) { break }\n"
+        "  Start-Sleep -Milliseconds 150\n"
+        "}\n"
+        "Start-Sleep -Milliseconds 250\n"
+        "$applied = $false\n"
+        "$stagedFiles = Get-ChildItem -Path $StagedDir -Recurse -File\n"
+        "$stagedRoot = (Resolve-Path $StagedDir).Path\n"
+        "$backups = @()\n"
+        "try {\n"
+        "  foreach ($f in $stagedFiles) {\n"
+        "    $rel = $f.FullName.Substring($stagedRoot.Length).TrimStart('\\', '/')\n"
+        "    $dst = Join-Path $TargetDir $rel\n"
+        "    $dstParent = Split-Path -Parent $dst\n"
+        "    if (-not (Test-Path $dstParent)) { New-Item -ItemType Directory -Force -Path $dstParent | Out-Null }\n"
+        "    $bak = $dst + '.update_bak'\n"
+        "    $ok = $false\n"
+        "    for ($i = 0; $i -lt 20; $i++) {\n"
+        "      try {\n"
+        "        if (Test-Path $bak) { Remove-Item $bak -Force -ErrorAction SilentlyContinue }\n"
+        "        if (Test-Path $dst) { Move-Item -LiteralPath $dst -Destination $bak -Force }\n"
+        "        Copy-Item -LiteralPath $f.FullName -Destination $dst -Force\n"
+        "        $backups += ,@($dst, $bak)\n"
+        "        $ok = $true\n"
+        "        break\n"
+        "      } catch {\n"
+        "        Start-Sleep -Milliseconds 300\n"
+        "      }\n"
+        "    }\n"
+        "    if (-not $ok) { throw ('Failed replacing ' + $dst) }\n"
+        "  }\n"
+        "  $applied = $true\n"
+        "  foreach ($pair in $backups) {\n"
+        "    if (Test-Path $pair[1]) { Remove-Item -LiteralPath $pair[1] -Force -ErrorAction SilentlyContinue }\n"
+        "  }\n"
+        "} catch {\n"
+        "  foreach ($pair in $backups) {\n"
+        "    if (Test-Path $pair[1]) {\n"
+        "      Move-Item -LiteralPath $pair[1] -Destination $pair[0] -Force -ErrorAction SilentlyContinue\n"
+        "    }\n"
+        "  }\n"
+        "}\n"
+        "if (Test-Path $RelaunchExe) {\n"
+        "  Start-Process -FilePath $RelaunchExe -ArgumentList '--show' -WorkingDirectory $TargetDir\n"
+        "}\n"
+        "if ($applied) {\n"
+        "  Remove-Item -LiteralPath $StagedDir -Recurse -Force -ErrorAction SilentlyContinue\n"
+        "}\n"
+        "Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue\n";
+
+    {
+        std::ofstream ofs(scriptPath, std::ios::binary | std::ios::trunc);
+        if (!ofs.is_open()) {
+            outError = "Failed to write Windows update script";
+            return false;
+        }
+        // UTF-8 BOM ensures PowerShell 5.1 parses non-ASCII script/path content cleanly.
+        const unsigned char bom[3] = { 0xEF, 0xBB, 0xBF };
+        ofs.write(reinterpret_cast<const char*>(bom), 3);
+        ofs << kPsScript;
+        if (!ofs.good()) {
+            outError = "Failed to flush Windows update script";
+            return false;
+        }
+    }
+
+    std::vector<std::string> args = {
+        "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
+        "-ExecutionPolicy", "Bypass",
+        "-File", pathToUtf8(scriptPath),
+        "-ParentPid", std::to_string(currentProcessId()),
+        "-StagedDir", stagedDirUtf8,
+        "-TargetDir", installTargetUtf8,
+        "-RelaunchExe", relaunchPathUtf8
+    };
+    std::wstring cmd = buildCommandLineW("powershell.exe", args);
+    std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
+    cmdBuf.push_back(L'\0');
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi{};
+    DWORD flags = CREATE_NO_WINDOW | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
+    if (!CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, FALSE, flags,
+                        nullptr, nullptr, &si, &pi)) {
+        outError = "Failed to launch updater helper (error " + std::to_string(GetLastError()) + ")";
+        return false;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
 }
 
 } // namespace platform

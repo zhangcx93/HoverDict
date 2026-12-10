@@ -150,6 +150,8 @@ public:
     // Non-blocking O(1) lookup of a previously cached hardware probe (never spawns a subprocess).
     static bool tryGetCachedHardwareAccel(const std::string& serverExe,
                                           HardwareAccelInventory& out);
+    // Clears the cached hardware probe (e.g. after on-demand llama-server runtime installation).
+    static void invalidateHardwareAccelCache();
 
     // Fast (<0.2ms) check whether any IPv4 or IPv6 TCP socket is listening on loopback/wildcard `port`.
     static bool isLocalPortListening(int port);

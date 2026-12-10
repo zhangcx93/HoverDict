@@ -23,6 +23,7 @@
   "launch_at_startup": false,
   "start_minimized": false,
   "history_enabled": true,
+  "auto_check_updates": true,
   "dictionaries": [
     "dicts/ecdict.hdict"
   ],

@@ -10,10 +10,12 @@ CONFIG="Release"
 SIGN_IDENTITY="-"
 NOTARIZE_PROFILE=""
 LLAMA_SERVER_PATH=""
-NO_LLAMA_SERVER=0
+BUNDLE_HOMEBREW_LLAMA=0
 ECDICT_PATH=""
+GITHUB_REPO="zhangcx93/HoverDict"
 OUT_DIR="$ROOT_DIR/dist"
 SKIP_DMG=0
+SKIP_UPDATE_TAR=0
 SKIP_TESTS=0
 
 usage() {
@@ -28,11 +30,15 @@ Options:
   --sign <identity>              codesign identity (default: "-" for ad-hoc local signing,
                                  or "Developer ID Application: Name (TEAMID)" for release)
   --notarize-profile <profile>   notarytool keychain profile name (requires Developer ID --sign)
-  --llama-server <path>          Bundle Metal llama-server binary (and adjacent dylibs/metal libs)
-                                 into HoverDict.app/Contents/Resources/runtime/
+  --llama-server <path>          Explicitly bundle Metal llama-server binary (and adjacent dylibs)
+                                 into HoverDict.app/Contents/Resources/runtime/ (by default HoverDict
+                                 downloads llama.cpp on demand only when Built-in Local AI is chosen)
+  --bundle-homebrew-llama        Auto-detect and bundle Homebrew llama-server if installed
   --ecdict <path>                Bundle ecdict.hdict into HoverDict.app/Contents/Resources/dicts/
-  --out-dir <dir>                Output directory for staged .app & .dmg (default: ./dist)
+  --github-repo <owner/repo>     GitHub repo embedded for update checks (default: zhangcx93/HoverDict)
+  --out-dir <dir>                Output directory for staged .app, .dmg & update .tar.gz (default: ./dist)
   --skip-dmg                     Stage & sign HoverDict.app only (skip .dmg creation)
+  --skip-update-tar              Skip minimal update .tar.gz creation
   --skip-tests                   Skip running CTest before packaging
   -h, --help                     Show this help
 
@@ -48,26 +54,39 @@ while [[ $# -gt 0 ]]; do
         --config)           CONFIG="${2:-Release}"; shift 2 ;;
         --sign)             SIGN_IDENTITY="${2:--}"; shift 2 ;;
         --notarize-profile) NOTARIZE_PROFILE="${2:-}"; shift 2 ;;
-        --llama-server)     LLAMA_SERVER_PATH="${2:-}"; shift 2 ;;
-        --no-llama-server)  NO_LLAMA_SERVER=1; shift ;;
-        --ecdict)           ECDICT_PATH="${2:-}"; shift 2 ;;
-        --out-dir)          OUT_DIR="${2:-$ROOT_DIR/dist}"; shift 2 ;;
-        --skip-dmg)         SKIP_DMG=1; shift ;;
-        --skip-tests)       SKIP_TESTS=1; shift ;;
+        --llama-server)           LLAMA_SERVER_PATH="${2:-}"; shift 2 ;;
+        --bundle-homebrew-llama)  BUNDLE_HOMEBREW_LLAMA=1; shift ;;
+        --no-llama-server)        BUNDLE_HOMEBREW_LLAMA=0; LLAMA_SERVER_PATH=""; shift ;;
+        --ecdict)                 ECDICT_PATH="${2:-}"; shift 2 ;;
+        --github-repo)            GITHUB_REPO="${2:-zhangcx93/HoverDict}"; shift 2 ;;
+        --out-dir)                OUT_DIR="${2:-$ROOT_DIR/dist}"; shift 2 ;;
+        --skip-dmg)               SKIP_DMG=1; shift ;;
+        --skip-update-tar)        SKIP_UPDATE_TAR=1; shift ;;
+        --skip-tests)             SKIP_TESTS=1; shift ;;
         -h|--help)          usage; exit 0 ;;
         *)                  echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
     esac
 done
 
 echo "=== 1. Building HoverDict ($CONFIG) ==="
-BUILD_ARGS=("--config" "$CONFIG")
-if [[ "$SKIP_TESTS" -eq 0 ]]; then
-    BUILD_ARGS+=("--test")
-fi
-"$ROOT_DIR/build.sh" "${BUILD_ARGS[@]}"
-
 LOWER_CFG="$(echo "$CONFIG" | tr '[:upper:]' '[:lower:]')"
-SRC_APP="$ROOT_DIR/build/macos-${LOWER_CFG}/HoverDict.app"
+BUILD_DIR="$ROOT_DIR/build/macos-${LOWER_CFG}"
+GEN="Unix Makefiles"
+if command -v ninja >/dev/null 2>&1; then
+    GEN="Ninja"
+fi
+pkill -x HoverDict 2>/dev/null || true
+cmake -S "$ROOT_DIR" -B "$BUILD_DIR" -G "$GEN" \
+    -DCMAKE_BUILD_TYPE="$CONFIG" \
+    -DHOVERDICT_BUILD_APP=ON \
+    -DHOVERDICT_GITHUB_REPO="$GITHUB_REPO"
+JOBS="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+cmake --build "$BUILD_DIR" --parallel "$JOBS"
+if [[ "$SKIP_TESTS" -eq 0 ]]; then
+    ctest --test-dir "$BUILD_DIR" --output-on-failure -V
+fi
+
+SRC_APP="$BUILD_DIR/HoverDict.app"
 if [[ ! -d "$SRC_APP" ]]; then
     echo "ERROR: Built app bundle not found at $SRC_APP" >&2
     exit 1
@@ -81,8 +100,8 @@ cp -R "$SRC_APP" "$STAGED_APP"
 RES_DIR="$STAGED_APP/Contents/Resources"
 mkdir -p "$RES_DIR"
 
-echo "=== 2. Bundling Offline Assets & Metal llama-server Runtime ==="
-if [[ "$NO_LLAMA_SERVER" -eq 0 && -z "$LLAMA_SERVER_PATH" ]]; then
+echo "=== 2. Bundling Optional Offline Assets ==="
+if [[ "$BUNDLE_HOMEBREW_LLAMA" -eq 1 && -z "$LLAMA_SERVER_PATH" ]]; then
     if [[ -x "/opt/homebrew/bin/llama-server" ]]; then
         LLAMA_SERVER_PATH="/opt/homebrew/bin/llama-server"
     elif [[ -x "/usr/local/bin/llama-server" ]]; then
@@ -245,22 +264,47 @@ fi
 codesign --verify --deep --strict --verbose=2 "$STAGED_APP"
 echo "Code signing verified OK."
 
-ARCH="$(uname -m)"
-VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$STAGED_APP/Contents/Info.plist" 2>/dev/null || echo "1.0.0")"
+RAW_ARCH="$(uname -m)"
+if [[ "$RAW_ARCH" == "x86_64" ]]; then
+    ARCH="x64"
+else
+    ARCH="$RAW_ARCH"
+fi
+VER="$(tr -d '\r\n' < "$ROOT_DIR/VERSION" 2>/dev/null || /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$STAGED_APP/Contents/Info.plist" 2>/dev/null || echo "1.0.0")"
+
+if [[ "$SKIP_UPDATE_TAR" -eq 0 ]]; then
+    echo "=== 4. Creating Minimal Self-Update Archive ==="
+    UPD_PATH="$OUT_DIR/HoverDict-v${VER}-macos-${ARCH}-update.tar.gz"
+    rm -f "$UPD_PATH"
+    COPYFILE_DISABLE=1 tar -czf "$UPD_PATH" -C "$OUT_DIR" "HoverDict.app"
+    echo "Created minimal update archive: $UPD_PATH"
+fi
 
 if [[ "$SKIP_DMG" -eq 0 ]]; then
-    echo "=== 4. Creating Distributable DMG ==="
+    echo "=== 5. Creating Distributable DMG ==="
     DMG_STAGE="$OUT_DIR/.dmg_stage"
-    DMG_PATH="$OUT_DIR/HoverDict-${VER}-macos-${ARCH}.dmg"
+    DMG_PATH="$OUT_DIR/HoverDict-v${VER}-macos-${ARCH}.dmg"
     rm -rf "$DMG_STAGE" "$DMG_PATH"
     mkdir -p "$DMG_STAGE"
     cp -R "$STAGED_APP" "$DMG_STAGE/HoverDict.app"
     ln -s /Applications "$DMG_STAGE/Applications"
 
-    hdiutil create -volname "HoverDict" \
-        -srcfolder "$DMG_STAGE" \
-        -ov -format UDZO \
-        "$DMG_PATH"
+    DMG_OK=0
+    for attempt in 1 2 3; do
+        if hdiutil create -volname "HoverDict" \
+            -srcfolder "$DMG_STAGE" \
+            -ov -format UDZO \
+            "$DMG_PATH"; then
+            DMG_OK=1
+            break
+        fi
+        echo "hdiutil create attempt $attempt failed (transient macOS busy); retrying..." >&2
+        sleep 3
+    done
+    if [[ "$DMG_OK" -ne 1 ]]; then
+        echo "ERROR: hdiutil create failed after 3 attempts" >&2
+        exit 1
+    fi
     rm -rf "$DMG_STAGE"
 
     if [[ "$SIGN_IDENTITY" != "-" ]]; then
@@ -273,7 +317,7 @@ if [[ "$SKIP_DMG" -eq 0 ]]; then
             echo "ERROR: Notarization requires a Developer ID --sign identity (not ad-hoc '-')." >&2
             exit 1
         fi
-        echo "=== 5. Submitting DMG for Apple Notarization ==="
+        echo "=== 6. Submitting DMG for Apple Notarization ==="
         xcrun notarytool submit "$DMG_PATH" --keychain-profile "$NOTARIZE_PROFILE" --wait
         xcrun stapler staple "$DMG_PATH"
         xcrun stapler validate "$DMG_PATH"
@@ -283,7 +327,10 @@ fi
 
 echo ""
 echo "Packaging complete!"
-echo "  App: $STAGED_APP"
+echo "  App:            $STAGED_APP"
+if [[ "$SKIP_UPDATE_TAR" -eq 0 ]]; then
+    echo "  Minimal Update: $OUT_DIR/HoverDict-v${VER}-macos-${ARCH}-update.tar.gz"
+fi
 if [[ "$SKIP_DMG" -eq 0 ]]; then
-    echo "  DMG: $OUT_DIR/HoverDict-${VER}-macos-${ARCH}.dmg"
+    echo "  DMG:            $OUT_DIR/HoverDict-v${VER}-macos-${ARCH}.dmg"
 fi

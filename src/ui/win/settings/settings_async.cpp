@@ -241,6 +241,15 @@ void SettingsWindow::drainAsyncMailbox() {
             case AsyncMsg::Type::ModelDeleted:
                 onModelsChangedFromLibrary(m.text);
                 break;
+
+            case AsyncMsg::Type::UpdateState: {
+                bool phaseChanged = (updateSnap_.phase != m.updateSnap.phase ||
+                                     updateSnap_.changelogs.size() != m.updateSnap.changelogs.size() ||
+                                     updateSnap_.latestVersion != m.updateSnap.latestVersion);
+                updateSnap_ = std::move(m.updateSnap);
+                if (phaseChanged && activeTab_ == Tab::About) needLayout = true;
+                break;
+            }
         }
     }
     if (needLayout) {

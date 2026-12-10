@@ -84,6 +84,7 @@ void visitAppScalarFields(Cfg& c, const F& f) {
     f.enumField("trackpad_lookup_gesture", c.trackpadLookupGesture, { "quicklook", "three_finger_tap", "force_click", "off" });
     f.field("launch_at_startup", c.launchAtStartup);
     f.field("start_minimized", c.startMinimized);
+    f.field("auto_check_updates", c.autoCheckUpdates);
 }
 
 template <typename Ai, typename F>

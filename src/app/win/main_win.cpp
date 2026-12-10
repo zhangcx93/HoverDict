@@ -192,6 +192,9 @@ public:
             PostMessageW(ctrlHwnd_.load(std::memory_order_acquire), WM_APP_DEFERRED_BOOT, 0, 0);
         } else {
             startManagedAiOrProbe();
+            if (!isQaMode_ && cfg_.autoCheckUpdates) {
+                services_.updateMgr().checkForUpdatesAsync(/*silentIfOffline=*/true);
+            }
         }
 
         initElapsedMs_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tInit0).count();
@@ -298,7 +301,7 @@ private:
                          });
     }
 
-    void openSettings() {
+    void openSettings(int initialTab = -1, bool triggerUpdateCheck = false) {
         HWND owner = mainWnd_.isVisible() ? mainWnd_.hwnd() : ctrlHwnd_.load(std::memory_order_acquire);
         auto activeModels = std::make_shared<ActiveModelsGuard>();
         activeModels->update(cfg_);
@@ -309,7 +312,20 @@ private:
                 if (activeModels->matches(m)) services_.localRuntime().stopManagedLlama();
             },
             &services_.dictDownloader(),
-            [this]() { openOnboarding(); });
+            [this]() { openOnboarding(); },
+            &services_.updateMgr(),
+            [this]() {
+                std::string err;
+                if (!services_.updateMgr().launchStagedUpdateInstaller(err)) {
+                    logErr("Failed to launch staged updater: " + err);
+                    return;
+                }
+                PostQuitMessage(0);
+            },
+            initialTab);
+        if (triggerUpdateCheck && !services_.updateMgr().isBusy()) {
+            services_.updateMgr().checkForUpdatesAsync(/*silentIfOffline=*/false);
+        }
     }
 
     void shutdown() {
@@ -476,7 +492,14 @@ private:
                     mainWnd_.setAiServerStatus(text, ready);
                 });
                 return 0;
-            case WM_APP_DEFERRED_BOOT: if (!shuttingDown_.load(std::memory_order_acquire)) startManagedAiOrProbe(); return 0;
+            case WM_APP_DEFERRED_BOOT:
+                if (!shuttingDown_.load(std::memory_order_acquire)) {
+                    startManagedAiOrProbe();
+                    if (!isQaMode_ && cfg_.autoCheckUpdates) {
+                        services_.updateMgr().checkForUpdatesAsync(/*silentIfOffline=*/true);
+                    }
+                }
+                return 0;
             case WM_APP_DRAIN_UI:      drainUiEvents(); return 0;
             case WM_APP_DRAIN_HOOKS:   drainHookEvents(); return 0;
 
@@ -512,9 +535,10 @@ private:
                         }
                         break;
                     }
-                    case IDM_TRAY_SETUP_GUIDE: openOnboarding(); break;
-                    case IDM_TRAY_SETTINGS:    openSettings(); break;
-                    case IDM_TRAY_OPEN_CONFIG: ShellExecuteW(nullptr, L"open", configPath_.c_str(), nullptr, nullptr, SW_SHOWNORMAL); break;
+                    case IDM_TRAY_SETUP_GUIDE:   openOnboarding(); break;
+                    case IDM_TRAY_SETTINGS:      openSettings(); break;
+                    case IDM_TRAY_CHECK_UPDATES: openSettings(4, true); break;
+                    case IDM_TRAY_OPEN_CONFIG:   ShellExecuteW(nullptr, L"open", configPath_.c_str(), nullptr, nullptr, SW_SHOWNORMAL); break;
                     case IDM_TRAY_QUIT:        PostQuitMessage(0); break;
                     default: break;
                 }

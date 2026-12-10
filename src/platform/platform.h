@@ -54,6 +54,16 @@ bool isSystemDarkMode();
 // Opens a directory or file in Windows Explorer / macOS Finder.
 bool openPathInFileManager(const std::string& pathUtf8);
 
+// Opens an http:// or https:// URL in the user's default web browser.
+bool openUrlInBrowser(const std::string& urlUtf8);
+
+// Returns the current process ID.
+uint32_t currentProcessId();
+
+// Returns the installation target path for in-place updates
+// (exeDir on Windows; the enclosing HoverDict.app bundle on macOS, or exeDir for standalone CLI builds).
+std::string getInstallTargetPathUtf8();
+
 // Detects host OS Neural Processing Units / accelerators (Windows ComputeAccelerator / Apple Neural Engine).
 std::vector<std::string> detectSystemNpuDevices();
 

@@ -1,6 +1,7 @@
 #include "ai/http_client.h"
 #include "common/fs_utils.h"
 #include "common/utf8.h"
+#include "common/version_info.h"
 #include "platform/net.h"
 
 #include <windows.h>
@@ -120,7 +121,8 @@ HINTERNET openWinHttpSession(bool isLocal, const ProxySpec& remoteProxy,
     LPCWSTR proxyBypass = (!isLocal && accessType == WINHTTP_ACCESS_TYPE_NAMED_PROXY && !remoteProxy.bypass.empty())
         ? remoteProxy.bypass.c_str() : WINHTTP_NO_PROXY_BYPASS;
 
-    HINTERNET hSession = WinHttpOpen(L"HoverDict/1.0", accessType, proxyName, proxyBypass, WINHTTP_FLAG_ASYNC);
+    static const std::wstring kUserAgent = L"HoverDict/" + utf8ToWide(HOVERDICT_VERSION_STR);
+    HINTERNET hSession = WinHttpOpen(kUserAgent.c_str(), accessType, proxyName, proxyBypass, WINHTTP_FLAG_ASYNC);
     if (!hSession) return nullptr;
 
 #ifdef WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL

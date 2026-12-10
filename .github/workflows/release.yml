@@ -1,0 +1,198 @@
+name: Release
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'VERSION'
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      force_republish:
+        description: 'Overwrite existing GitHub Release for current VERSION if it already exists'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Prepare Release Metadata
+    runs-on: ubuntu-latest
+    outputs:
+      should_release: ${{ steps.meta.outputs.should_release }}
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      release_repo: ${{ steps.meta.outputs.release_repo }}
+      overwrite: ${{ steps.meta.outputs.overwrite }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate VERSION & 13-Locale Changelogs
+        run: python3 scripts/bump_version.py --check
+
+      - name: Resolve Version & Check Existing Release
+        id: meta
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_REPO_TOKEN || github.token }}
+          RELEASE_REPO_VAR: ${{ vars.RELEASE_REPO }}
+          FORCE_REPUBLISH: ${{ inputs.force_republish || false }}
+        run: |
+          VERSION="$(tr -d '\r\n' < VERSION)"
+          TAG="v${VERSION}"
+          RELEASE_REPO="${RELEASE_REPO_VAR:-${GITHUB_REPOSITORY}}"
+
+          if [[ "${GITHUB_REF_TYPE}" == "tag" && "${GITHUB_REF_NAME}" != "${TAG}" ]]; then
+            echo "ERROR: Tag '${GITHUB_REF_NAME}' does not match VERSION file ('${TAG}')." >&2
+            exit 1
+          fi
+
+          EXISTS=0
+          if gh release view "${TAG}" --repo "${RELEASE_REPO}" >/dev/null 2>&1; then
+            EXISTS=1
+          fi
+
+          SHOULD_RELEASE="true"
+          OVERWRITE="false"
+          if [[ "${EXISTS}" == "1" ]]; then
+            if [[ "${FORCE_REPUBLISH}" == "true" ]]; then
+              OVERWRITE="true"
+            elif [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF_TYPE}" == "branch" ]]; then
+              echo "Release ${TAG} already exists in ${RELEASE_REPO}; skipping duplicate release on branch push."
+              SHOULD_RELEASE="false"
+            else
+              OVERWRITE="true"
+            fi
+          fi
+
+          echo "should_release=${SHOULD_RELEASE}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "release_repo=${RELEASE_REPO}" >> "$GITHUB_OUTPUT"
+          echo "overwrite=${OVERWRITE}" >> "$GITHUB_OUTPUT"
+          echo "Resolved: version=${VERSION}, tag=${TAG}, repo=${RELEASE_REPO}, should_release=${SHOULD_RELEASE}, overwrite=${OVERWRITE}"
+
+  build-windows:
+    name: Build & Package Windows x64
+    needs: prepare
+    if: needs.prepare.outputs.should_release == 'true'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build, Test, and Package Full + Minimal Update
+        shell: pwsh
+        run: |
+          .\scripts\package_windows.ps1 `
+            -Config Release `
+            -GithubRepo "${{ needs.prepare.outputs.release_repo }}" `
+            -OutDir dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-win-x64
+          path: |
+            dist/HoverDict-v*.zip
+            dist/HoverDict-v*-update.tar.gz
+          if-no-files-found: error
+
+  build-macos:
+    name: Build & Package macOS ${{ matrix.arch }}
+    needs: prepare
+    if: needs.prepare.outputs.should_release == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build, Test, Sign, and Package DMG + Minimal Update
+        run: |
+          chmod +x build.sh scripts/package_macos.sh
+          ./scripts/package_macos.sh \
+            --config Release \
+            --github-repo "${{ needs.prepare.outputs.release_repo }}" \
+            --out-dir dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-macos-${{ matrix.arch }}
+          path: |
+            dist/HoverDict-v*.dmg
+            dist/HoverDict-v*-update.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Generate Manifest & Publish GitHub Release
+    needs: [ prepare, build-windows, build-macos ]
+    if: needs.prepare.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download Built Platform Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate update-manifest.json, SHA256SUMS.txt, and Release Notes
+        run: |
+          python3 scripts/generate_manifest.py \
+            --version "${{ needs.prepare.outputs.version }}" \
+            --tag "${{ needs.prepare.outputs.tag }}" \
+            --repo "${{ needs.prepare.outputs.release_repo }}" \
+            --dist-dir dist
+          ls -la dist
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_REPO_TOKEN || github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          RELEASE_REPO: ${{ needs.prepare.outputs.release_repo }}
+          OVERWRITE: ${{ needs.prepare.outputs.overwrite }}
+        run: |
+          ASSETS=(
+            dist/HoverDict-v*.zip
+            dist/HoverDict-v*.dmg
+            dist/HoverDict-v*-update.tar.gz
+            dist/update-manifest.json
+            dist/SHA256SUMS.txt
+          )
+          shopt -s nullglob
+          EXPANDED=(${ASSETS[@]})
+          if [[ ${#EXPANDED[@]} -eq 0 ]]; then
+            echo "ERROR: No release assets found to upload." >&2
+            exit 1
+          fi
+
+          if [[ "${OVERWRITE}" == "true" ]]; then
+            gh release edit "${TAG}" \
+              --repo "${RELEASE_REPO}" \
+              --title "HoverDict ${TAG}" \
+              --notes-file dist/release-notes.md \
+              --latest
+            gh release upload "${TAG}" "${EXPANDED[@]}" \
+              --repo "${RELEASE_REPO}" \
+              --clobber
+          else
+            CREATE_ARGS=(
+              "${TAG}" "${EXPANDED[@]}"
+              --repo "${RELEASE_REPO}"
+              --title "HoverDict ${TAG}"
+              --notes-file dist/release-notes.md
+              --latest
+            )
+            if [[ "${RELEASE_REPO}" == "${GITHUB_REPOSITORY}" ]]; then
+              CREATE_ARGS+=(--target "${GITHUB_SHA}")
+            fi
+            gh release create "${CREATE_ARGS[@]}"
+          fi

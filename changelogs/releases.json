@@ -1,0 +1,102 @@
+{
+  "schema_version": 1,
+  "releases": [
+    {
+      "version": "1.0.0",
+      "date": "2026-12-11",
+      "highlights": {
+        "en": [
+          "Instant hover word lookup and backdrop-adaptive word highlighter across Windows and macOS",
+          "Box-drag & shortcut streaming paragraph translation with bidirectional word alignment",
+          "Built-in version & update checker with minimal self-update packages and localized in-app changelogs",
+          "On-demand local AI runtime (llama.cpp) download when using Built-in Local AI, keeping core downloads ultra-light",
+          "Touchpad Three-Finger Tap / Force Click lookup gestures and context-cached lookup history"
+        ],
+        "zh-Hans": [
+          "支持 Windows 与 macOS 的屏幕悬停即指即查与背景自适应单词高亮",
+          "框选拖拽与快捷键整段流式翻译，支持双向词句高亮对齐",
+          "内置版本与更新检查，支持极简增量更新包与多语言更新日志预览",
+          "选择内置本地 AI 时按需自动下载 llama.cpp 运行时，安装包更轻巧",
+          "支持触控板三指轻点 / 用力点按查词手势与带上下文缓存的历史记录"
+        ],
+        "zh-Hant": [
+          "支援 Windows 與 macOS 的螢幕懸停即指即查與背景自適應單字高亮",
+          "框選拖曳與快捷鍵整段串流翻譯，支援雙向詞句高亮對齊",
+          "內建版本與更新檢查，支援精簡增量更新包與多語系更新日誌預覽",
+          "選擇內建本機 AI 時按需自動下載 llama.cpp 執行環境，安裝包更輕巧",
+          "支援觸控板三指輕點 / 用力點按查詞手勢與含上下文快取的歷史紀錄"
+        ],
+        "tr": [
+          "Windows ve macOS genelinde anında üzerine gelerek kelime arama ve arka plana uyumlu kelime vurgulama",
+          "Çift yönlü kelime hizalamalı, sürükleyerek veya kısayolla anlık paragraf çevirisi",
+          "Minimal güncelleme paketleri ve yerelleştirilmiş değişiklik günlüğü ile yerleşik sürüm ve güncelleme denetleyicisi",
+          "Yerleşik Yerel AI seçildiğinde llama.cpp çalışma zamanını isteğe bağlı otomatik indirme",
+          "Dokunmatik yüzey üç parmak dokunuşu / Force Click hareketleri ve bağlam önbellekli arama geçmişi"
+        ],
+        "ja": [
+          "Windows / macOS 対応のホバー即時辞書検索と背景適応ワードハイライト",
+          "双方向ワード対応付きのドラッグ＆ショートカット段落ストリーミング翻訳",
+          "最小差分アップデートと多言語対応の変更履歴を備えた内蔵バージョン・更新チェッカー",
+          "内蔵ローカル AI 利用時のみ llama.cpp ランタイムをオンデマンド自動取得",
+          "タッチパッド 3 本指タップ / 感圧クリック検索と文脈キャッシュ付き履歴"
+        ],
+        "ko": [
+          "Windows 및 macOS 전역 호버 즉시 단어 검색과 배경 적응형 단어 하이라이트",
+          "양방향 단어 정렬을 지원하는 드래그 및 단축키 문단 실시간 번역",
+          "최소 업데이트 패키지와 다국어 변경 내역을 지원하는 내장 버전 및 업데이트 확인",
+          "내장 로컬 AI 사용 시에만 llama.cpp 런타임을 온디맨드로 자동 다운로드",
+          "터치패드 세 손가락 탭 / 포스 클릭 제스처 및 문맥 캐시 검색 기록"
+        ],
+        "es": [
+          "Búsqueda instantánea al pasar el cursor y resaltado adaptable al fondo en Windows y macOS",
+          "Traducción de párrafos en tiempo real mediante selección o atajo con alineación bidireccional",
+          "Comprobador de versiones y actualizaciones integrado con paquetes mínimos y registro de cambios localizado",
+          "Descarga bajo demanda del motor local llama.cpp solo al usar IA local integrada",
+          "Gestos táctiles de toque con tres dedos / Force Click e historial con contexto en caché"
+        ],
+        "fr": [
+          "Recherche instantanée au survol et surlignage adaptatif du mot sur Windows et macOS",
+          "Traduction de paragraphes en streaming par sélection ou raccourci avec alignement bidirectionnel",
+          "Vérificateur de version et de mises à jour intégré avec paquets minimaux et notes de version traduites",
+          "Téléchargement à la demande du moteur local llama.cpp uniquement pour l'IA locale intégrée",
+          "Gestes trackpad à trois doigts / Force Click et historique contextuel mis en cache"
+        ],
+        "de": [
+          "Sofortige Hover-Wortsuche und hintergrundadaptive Wortmarkierung für Windows und macOS",
+          "Absatz-Streaming-Übersetzung per Rahmenauswahl oder Tastenkürzel mit bidirektionaler Wortzuordnung",
+          "Integrierte Versions- und Update-Prüfung mit minimalen Update-Paketen und lokalisiertem Changelog",
+          "Bedarfsgesteuerter Download der lokalen llama.cpp-Laufzeit nur bei integrierter lokaler KI",
+          "Touchpad-Dreifinger-Tipp- / Force-Click-Gesten und kontextgespeicherter Suchverlauf"
+        ],
+        "ru": [
+          "Мгновенный перевод слов при наведении и адаптивная подсветка на Windows и macOS",
+          "Потоковый перевод абзацев выделением области или горячей клавишей с двусторонней привязкой слов",
+          "Встроенная проверка версий и обновлений с минимальными пакетами и локализованным списком изменений",
+          "Автозагрузка локального движка llama.cpp по требованию при выборе встроенного локального ИИ",
+          "Жесты тачпада (касание тремя пальцами / Force Click) и история поиска с кэшем контекста"
+        ],
+        "ar": [
+          "بحث فوري عن الكلمات عند التمرير وتمييز متكيّف مع الخلفية على Windows و macOS",
+          "ترجمة فورية للفقرات عبر تحديد المنطقة أو الاختصار مع محاذاة ثنائية الاتجاه للكلمات",
+          "مدقق إصدارات وتحديثات مدمج مع حزم تحديث مصغّرة وسجل تغييرات مترجم داخل التطبيق",
+          "تنزيل محرك llama.cpp المحلي عند الطلب فقط عند اختيار الذكاء الاصطناعي المحلي المدمج",
+          "إيماءات لوحة اللمس (النقر بثلاث أصابع / Force Click) وسجل بحث محفوظ مع السياق"
+        ],
+        "pt": [
+          "Consulta instantânea ao passar o cursor e destaque adaptativo de palavras no Windows e macOS",
+          "Tradução de parágrafos em streaming por seleção ou atalho com alinhamento bidirecional",
+          "Verificador integrado de versão e atualizações com pacotes mínimos e histórico de mudanças traduzido",
+          "Download sob demanda do runtime local llama.cpp apenas ao usar a IA local integrada",
+          "Gestos no touchpad de toque com três dedos / Force Click e histórico com cache de contexto"
+        ],
+        "it": [
+          "Ricerca istantanea al passaggio del cursore ed evidenziazione adattiva su Windows e macOS",
+          "Traduzione in streaming di paragrafi tramite riquadro o scorciatoia con allineamento bidirezionale",
+          "Controllo versione e aggiornamenti integrato con pacchetti minimi e changelog localizzato",
+          "Download su richiesta del runtime locale llama.cpp solo quando si usa l'IA locale integrata",
+          "Gesti touchpad con tocco a tre dita / Force Click e cronologia con cache del contesto"
+        ]
+      }
+    }
+  ]
+}

@@ -4,7 +4,90 @@ if(APPLE AND NOT DEFINED CMAKE_OSX_DEPLOYMENT_TARGET)
     set(CMAKE_OSX_DEPLOYMENT_TARGET "13.0" CACHE STRING "Minimum macOS deployment target")
 endif()
 
-project(HoverDict VERSION 1.0.0 LANGUAGES C CXX)
+# Read single-source-of-truth version from VERSION file
+set(HOVERDICT_VERSION_FILE "${CMAKE_SOURCE_DIR}/VERSION")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${HOVERDICT_VERSION_FILE}"
+    "${CMAKE_SOURCE_DIR}/changelogs/releases.json"
+)
+file(STRINGS "${HOVERDICT_VERSION_FILE}" _hoverdict_ver_lines LIMIT_COUNT 1)
+list(GET _hoverdict_ver_lines 0 HOVERDICT_VERSION_FULL)
+string(STRIP "${HOVERDICT_VERSION_FULL}" HOVERDICT_VERSION_FULL)
+if(HOVERDICT_VERSION_FULL MATCHES "^([0-9]+)\\.([0-9]+)\\.([0-9]+)")
+    set(HOVERDICT_VERSION_MAJOR "${CMAKE_MATCH_1}")
+    set(HOVERDICT_VERSION_MINOR "${CMAKE_MATCH_2}")
+    set(HOVERDICT_VERSION_PATCH "${CMAKE_MATCH_3}")
+else()
+    message(FATAL_ERROR "Invalid VERSION file contents: '${HOVERDICT_VERSION_FULL}'")
+endif()
+
+project(HoverDict VERSION "${HOVERDICT_VERSION_MAJOR}.${HOVERDICT_VERSION_MINOR}.${HOVERDICT_VERSION_PATCH}" LANGUAGES C CXX)
+
+set(HOVERDICT_GITHUB_REPO "zhangcx93/HoverDict" CACHE STRING "GitHub owner/repo used for releases and update checks")
+
+# Capture short git commit hash for About diagnostics (non-fatal if built from tarball)
+set(HOVERDICT_GIT_COMMIT "dev")
+find_package(Git QUIET)
+if(Git_FOUND)
+    execute_process(
+        COMMAND "${GIT_EXECUTABLE}" rev-parse --short HEAD
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+        OUTPUT_VARIABLE _git_short_hash
+        ERROR_QUIET
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        RESULT_VARIABLE _git_rc
+    )
+    if(_git_rc EQUAL 0 AND NOT _git_short_hash STREQUAL "")
+        set(HOVERDICT_GIT_COMMIT "${_git_short_hash}")
+    endif()
+endif()
+
+# Target platform identifier matching GitHub release manifest keys
+if(WIN32)
+    string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" _proc_low)
+    if(_proc_low MATCHES "arm64|aarch64")
+        set(HOVERDICT_PLATFORM_ID "win-arm64")
+    else()
+        set(HOVERDICT_PLATFORM_ID "win-x64")
+    endif()
+elseif(APPLE)
+    set(_mac_arch "${CMAKE_OSX_ARCHITECTURES}")
+    if(_mac_arch STREQUAL "")
+        set(_mac_arch "${CMAKE_SYSTEM_PROCESSOR}")
+    endif()
+    string(TOLOWER "${_mac_arch}" _mac_arch_low)
+    if(_mac_arch_low MATCHES "arm64|aarch64")
+        set(HOVERDICT_PLATFORM_ID "macos-arm64")
+    else()
+        set(HOVERDICT_PLATFORM_ID "macos-x64")
+    endif()
+else()
+    set(HOVERDICT_PLATFORM_ID "unknown")
+endif()
+
+file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/generated/common")
+configure_file(
+    "${CMAKE_SOURCE_DIR}/src/common/version_info.h.in"
+    "${CMAKE_BINARY_DIR}/generated/common/version_info.h"
+    @ONLY
+)
+
+# Embed changelogs/releases.json as raw UTF-8 bytes (avoids MSVC 16KB string-literal ceiling)
+file(READ "${CMAKE_SOURCE_DIR}/changelogs/releases.json" _changelog_hex HEX)
+string(LENGTH "${_changelog_hex}" _changelog_hex_len)
+math(EXPR _changelog_byte_len "${_changelog_hex_len} / 2")
+string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," _changelog_c_bytes "${_changelog_hex}")
+set(_embedded_changelog_hdr "${CMAKE_BINARY_DIR}/generated/common/embedded_changelog.h")
+file(WRITE "${_embedded_changelog_hdr}.tmp"
+    "#pragma once\n"
+    "#include <cstddef>\n"
+    "namespace hoverdict {\n"
+    "inline constexpr unsigned char kEmbeddedReleasesJsonBytes[] = { ${_changelog_c_bytes} 0x00 };\n"
+    "inline constexpr size_t kEmbeddedReleasesJsonSize = ${_changelog_byte_len};\n"
+    "} // namespace hoverdict\n"
+)
+configure_file("${_embedded_changelog_hdr}.tmp" "${_embedded_changelog_hdr}" COPYONLY)
+file(REMOVE "${_embedded_changelog_hdr}.tmp")
 
 if(APPLE)
     enable_language(OBJCXX)
@@ -48,6 +131,8 @@ set(HOVERDICT_CORE_SHARED_SOURCES
     src/common/i18n_locales.cpp
     src/common/i18n_catalog.cpp
     src/common/startup.cpp
+    src/common/version.cpp
+    src/common/updater.cpp
     src/dict/lemmatizer.cpp
     src/dict/phonetic_utils.cpp
     src/dict/hdict_reader.cpp
@@ -77,6 +162,7 @@ set(HOVERDICT_CORE_SHARED_SOURCES
     src/ai/ai_client.cpp
     src/ai/hardware_probe.cpp
     src/ai/local_runtime.cpp
+    src/ai/runtime_downloader.cpp
     src/ai/model_catalog.cpp
     src/ai/model_manager.cpp
     src/ai/model_downloader.cpp
@@ -125,7 +211,7 @@ add_library(hoverdict_core STATIC
     ${HOVERDICT_CORE_SHARED_SOURCES}
     ${HOVERDICT_CORE_PLATFORM_SOURCES}
 )
-target_include_directories(hoverdict_core PUBLIC src)
+target_include_directories(hoverdict_core PUBLIC src "${CMAKE_BINARY_DIR}/generated")
 target_link_libraries(hoverdict_core PUBLIC miniz_core)
 
 if(WIN32)
@@ -218,6 +304,7 @@ if(HOVERDICT_BUILD_APP)
             src/ui/win/settings/settings_async.cpp
             src/ui/win/settings/settings_tab_ai.cpp
             src/ui/win/settings/settings_tab_general.cpp
+            src/ui/win/settings/settings_tab_about.cpp
             resources/win/app.rc
         )
 

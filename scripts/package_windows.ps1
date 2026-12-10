@@ -1,0 +1,86 @@
+param(
+    [string]$Config = "Release",
+    [string]$OutDir = "",
+    [string]$BuildDir = "",
+    [string]$GithubRepo = "zhangcx93/HoverDict",
+    [switch]$SkipBuild,
+    [switch]$SkipTests
+)
+
+$ErrorActionPreference = "Stop"
+$Root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
+if (-not $OutDir) { $OutDir = Join-Path $Root "dist" }
+if (-not $BuildDir) { $BuildDir = Join-Path $Root "build" }
+
+$verLines = Get-Content -Path (Join-Path $Root "VERSION") -TotalCount 1
+$Ver = ($verLines | Out-String).Trim()
+if (-not $Ver) { throw "VERSION file is empty." }
+
+function Stop-RunningHoverDict {
+    $procs = Get-Process -Name "HoverDict" -ErrorAction SilentlyContinue
+    if ($procs) {
+        Write-Host "Stopping running HoverDict instance(s)..." -ForegroundColor Yellow
+        $procs | Stop-Process -Force -ErrorAction SilentlyContinue
+        $procs | Wait-Process -Timeout 5 -ErrorAction SilentlyContinue
+    }
+}
+
+Stop-RunningHoverDict
+
+if (-not $SkipBuild) {
+    $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+    $vsPath = & $vswhere -products * -latest -property installationPath
+    if (-not $vsPath) { throw "Visual Studio / Build Tools not found." }
+    $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
+
+    Write-Host "=== 1. Building HoverDict v$Ver (Windows x64, $Config) ===" -ForegroundColor Cyan
+    $cmd = "`"$vcvars`" && cmake -S `"$Root`" -B `"$BuildDir`" -G `"NMake Makefiles`" -DCMAKE_BUILD_TYPE=$Config -DHOVERDICT_BUILD_APP=ON -DHOVERDICT_GITHUB_REPO=$GithubRepo && cmake --build `"$BuildDir`""
+    if (-not $SkipTests) {
+        $cmd += " && ctest --test-dir `"$BuildDir`" --output-on-failure -V"
+    }
+    cmd /c $cmd
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
+
+$exePath = Join-Path $BuildDir "HoverDict.exe"
+if (-not (Test-Path $exePath)) {
+    throw "Built executable not found at $exePath"
+}
+
+New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+
+# 1) Minimal self-update package (HoverDict.exe only — preserves user config, dicts, models, runtime)
+Write-Host "=== 2. Packaging Minimal Update Archive ===" -ForegroundColor Cyan
+$updStage = Join-Path $OutDir ".win_upd_stage"
+if (Test-Path $updStage) { Remove-Item -LiteralPath $updStage -Recurse -Force }
+New-Item -ItemType Directory -Force -Path $updStage | Out-Null
+Copy-Item -LiteralPath $exePath -Destination (Join-Path $updStage "HoverDict.exe") -Force
+
+$updArchive = Join-Path $OutDir "HoverDict-v$Ver-win-x64-update.tar.gz"
+if (Test-Path $updArchive) { Remove-Item -LiteralPath $updArchive -Force }
+& tar.exe -czf $updArchive -C $updStage "HoverDict.exe"
+if ($LASTEXITCODE -ne 0) { throw "tar.exe failed while creating minimal update archive." }
+Remove-Item -LiteralPath $updStage -Recurse -Force
+
+# 2) Full portable ZIP package (clean out-of-the-box folder; dicts & llama.cpp download on demand)
+Write-Host "=== 3. Packaging Full Portable ZIP ===" -ForegroundColor Cyan
+$fullStage = Join-Path $OutDir ".win_full_stage"
+$fullInner = Join-Path $fullStage "HoverDict"
+if (Test-Path $fullStage) { Remove-Item -LiteralPath $fullStage -Recurse -Force }
+New-Item -ItemType Directory -Force -Path $fullInner | Out-Null
+Copy-Item -LiteralPath $exePath -Destination (Join-Path $fullInner "HoverDict.exe") -Force
+if (Test-Path (Join-Path $Root "README.md")) {
+    Copy-Item -LiteralPath (Join-Path $Root "README.md") -Destination (Join-Path $fullInner "README.md") -Force
+}
+
+$fullZip = Join-Path $OutDir "HoverDict-v$Ver-win-x64.zip"
+if (Test-Path $fullZip) { Remove-Item -LiteralPath $fullZip -Force }
+Compress-Archive -Path $fullInner -DestinationPath $fullZip -CompressionLevel Optimal
+Remove-Item -LiteralPath $fullStage -Recurse -Force
+
+$updKB = [math]::Round((Get-Item $updArchive).Length / 1024, 1)
+$fullKB = [math]::Round((Get-Item $fullZip).Length / 1024, 1)
+Write-Host ""
+Write-Host "Windows packaging complete!" -ForegroundColor Green
+Write-Host "  Full ZIP:       $fullZip ($fullKB KB)"
+Write-Host "  Minimal Update: $updArchive ($updKB KB)"

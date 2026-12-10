@@ -135,6 +135,22 @@ bool openPathInFileManager(const std::string& pathUtf8) {
     return reinterpret_cast<intptr_t>(res) > 32;
 }
 
+bool openUrlInBrowser(const std::string& urlUtf8) {
+    std::string low = toLowerAscii(trimAscii(urlUtf8));
+    if (low.rfind("https://", 0) != 0 && low.rfind("http://", 0) != 0) return false;
+    std::wstring w = utf8ToWide(trimAscii(urlUtf8));
+    HINSTANCE res = ShellExecuteW(nullptr, L"open", w.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    return reinterpret_cast<intptr_t>(res) > 32;
+}
+
+uint32_t currentProcessId() {
+    return static_cast<uint32_t>(GetCurrentProcessId());
+}
+
+std::string getInstallTargetPathUtf8() {
+    return getExeDirUtf8();
+}
+
 std::vector<std::string> detectSystemNpuDevices() {
     std::vector<std::string> names;
     HDEVINFO hDevInfo = SetupDiGetClassDevsW(&kGuidComputeAccelerator, nullptr, nullptr, DIGCF_PRESENT);

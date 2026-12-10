@@ -167,6 +167,7 @@ void TrayIcon::showContextMenu(const AppConfig& cfg) {
     AppendMenuW(menu, MF_STRING, IDM_TRAY_IMPORT_DICT, trW(lang, StrId::TrayImportDict).c_str());
     AppendMenuW(menu, MF_STRING, IDM_TRAY_SETUP_GUIDE, trW(lang, StrId::TraySetupGuide).c_str());
     AppendMenuW(menu, MF_STRING, IDM_TRAY_SETTINGS, trW(lang, StrId::TraySettings).c_str());
+    AppendMenuW(menu, MF_STRING, IDM_TRAY_CHECK_UPDATES, trW(lang, StrId::TrayCheckUpdates).c_str());
     AppendMenuW(menu, MF_STRING, IDM_TRAY_OPEN_CONFIG, trW(lang, StrId::TrayOpenConfig).c_str());
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, IDM_TRAY_QUIT, trW(lang, StrId::TrayQuit).c_str());

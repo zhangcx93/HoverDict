@@ -142,6 +142,7 @@ void SettingsWindow::populateFromConfig(const AppConfig& cfg) {
     startMinimized_ = cfg.startMinimized;
     historyEnabled_ = cfg.historyEnabled;
     highlightWord_ = cfg.highlightPickedWord;
+    autoCheckUpdates_ = cfg.autoCheckUpdates;
     themeIdx_ = (cfg.theme == "dark") ? 1 : (cfg.theme == "light" ? 2 : 0);
     autoRead_ = cfg.autoReadOnHover;
     autoDismiss_ = cfg.autoDismissOnLeave;
@@ -258,6 +259,7 @@ AppConfig SettingsWindow::buildDraftConfig() const {
     cfg.startMinimized = startMinimized_;
     cfg.historyEnabled = historyEnabled_;
     cfg.highlightPickedWord = highlightWord_;
+    cfg.autoCheckUpdates = autoCheckUpdates_;
     cfg.trackpadLookupGesture = trackpadLookupGesture_;
     cfg.autoReadOnHover = autoRead_;
     cfg.autoDismissOnLeave = autoDismiss_;

@@ -2,6 +2,7 @@
 
 #include "ai/model_manager.h"
 #include "common/types.h"
+#include "common/updater.h"
 #include "dict/dict_downloader.h"
 
 #include <functional>
@@ -14,6 +15,7 @@ public:
     using ApplyCallback = std::function<void(const AppConfig&)>;
     using BeforeDeleteModelCallback = std::function<void(const InstalledModel&)>;
     using OpenOnboardingCallback = std::function<void()>;
+    using ApplyUpdateRestartCallback = std::function<void()>;
 
     MacSettingsWindow();
     ~MacSettingsWindow();
@@ -23,7 +25,10 @@ public:
               ApplyCallback onApply,
               BeforeDeleteModelCallback onBeforeDelete,
               DictDownloader* dictDownloader,
-              OpenOnboardingCallback onOpenOnboarding);
+              OpenOnboardingCallback onOpenOnboarding,
+              UpdateManager* updateMgr = nullptr,
+              ApplyUpdateRestartCallback onApplyUpdateAndRestart = nullptr,
+              int initialTab = -1);
 
     void close();
 

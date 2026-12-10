@@ -88,6 +88,7 @@ public:
     const DibBuffer& backBuffer() const { return dib_; }
 
     float measureTextW(const std::wstring& text, TextStyle style, float maxW = 480.0f) const;
+    float measureTextH(const std::wstring& text, TextStyle style, float maxW) const;
     float measureButtonW(const std::wstring& text, float minW = 76.0f, float padX = 16.0f) const;
 
 private:

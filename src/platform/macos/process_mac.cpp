@@ -596,5 +596,110 @@ bool extractTarArchive(const std::string& archivePathUtf8,
                           destDirUtf8, cancelFlag, outError);
 }
 
+bool launchDetachedSelfUpdate(const std::string& stagedDirUtf8,
+                              const std::string& installTargetUtf8,
+                              const std::string& relaunchPathUtf8,
+                              std::string& outError) {
+    outError.clear();
+    std::error_code ec;
+    std::filesystem::path scriptDir = std::filesystem::path(getAppCacheDirUtf8()) / "updates";
+    std::filesystem::create_directories(scriptDir, ec);
+    std::filesystem::path scriptPath = scriptDir / "apply_update.sh";
+
+    static constexpr const char* kShScript =
+        "#!/bin/sh\n"
+        "PARENT_PID=\"$1\"\n"
+        "STAGED_DIR=\"$2\"\n"
+        "TARGET=\"$3\"\n"
+        "RELAUNCH=\"$4\"\n"
+        "USER_DATA=\"$5\"\n"
+        "i=0\n"
+        "while [ $i -lt 120 ]; do\n"
+        "  kill -0 \"$PARENT_PID\" 2>/dev/null || break\n"
+        "  sleep 0.15\n"
+        "  i=$((i + 1))\n"
+        "done\n"
+        "sleep 0.25\n"
+        "APPLIED=0\n"
+        "case \"$TARGET\" in\n"
+        "  *.app)\n"
+        "    NEW_APP=\"$STAGED_DIR/HoverDict.app\"\n"
+        "    if [ -d \"$NEW_APP\" ]; then\n"
+        "      if [ -d \"$TARGET/Contents/Resources/runtime\" ] && [ ! -e \"$USER_DATA/runtime/llama-server\" ]; then\n"
+        "        mkdir -p \"$USER_DATA\"\n"
+        "        cp -R \"$TARGET/Contents/Resources/runtime\" \"$USER_DATA/runtime\" 2>/dev/null || true\n"
+        "      fi\n"
+        "      BAK=\"${TARGET}.update_bak\"\n"
+        "      rm -rf \"$BAK\" 2>/dev/null || true\n"
+        "      if mv \"$TARGET\" \"$BAK\"; then\n"
+        "        if mv \"$NEW_APP\" \"$TARGET\"; then\n"
+        "          xattr -dr com.apple.quarantine \"$TARGET\" 2>/dev/null || true\n"
+        "          rm -rf \"$BAK\" 2>/dev/null || true\n"
+        "          APPLIED=1\n"
+        "        else\n"
+        "          mv \"$BAK\" \"$TARGET\" 2>/dev/null || true\n"
+        "        fi\n"
+        "      fi\n"
+        "    fi\n"
+        "    open -n \"$TARGET\" --args --show 2>/dev/null || open \"$TARGET\" 2>/dev/null || true\n"
+        "    ;;\n"
+        "  *)\n"
+        "    if [ -f \"$STAGED_DIR/HoverDict\" ]; then\n"
+        "      cp -f \"$STAGED_DIR/HoverDict\" \"$TARGET/HoverDict\" && chmod +x \"$TARGET/HoverDict\" && APPLIED=1\n"
+        "    fi\n"
+        "    [ -x \"$RELAUNCH\" ] && \"$RELAUNCH\" --show >/dev/null 2>&1 &\n"
+        "    ;;\n"
+        "esac\n"
+        "if [ \"$APPLIED\" -eq 1 ]; then\n"
+        "  rm -rf \"$STAGED_DIR\" 2>/dev/null || true\n"
+        "fi\n"
+        "rm -f \"$0\" 2>/dev/null || true\n";
+
+    {
+        std::ofstream ofs(scriptPath, std::ios::binary | std::ios::trunc);
+        if (!ofs.is_open()) {
+            outError = "Failed to write macOS update script";
+            return false;
+        }
+        ofs << kShScript;
+        if (!ofs.good()) {
+            outError = "Failed to flush macOS update script";
+            return false;
+        }
+    }
+    chmod(scriptPath.c_str(), 0700);
+
+    std::vector<std::string> storage;
+    std::vector<char*> argv = buildArgv("/bin/sh", {
+        scriptPath.string(),
+        std::to_string(currentProcessId()),
+        stagedDirUtf8,
+        installTargetUtf8,
+        relaunchPathUtf8,
+        getUserDataDirUtf8()
+    }, storage);
+
+    posix_spawnattr_t attr;
+    posix_spawnattr_init(&attr);
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
+    posix_spawnattr_setpgroup(&attr, 0);
+
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+    posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+
+    pid_t pid = -1;
+    int rc = posix_spawn(&pid, "/bin/sh", &actions, &attr, argv.data(), environ);
+    posix_spawn_file_actions_destroy(&actions);
+    posix_spawnattr_destroy(&attr);
+    if (rc != 0 || pid <= 0) {
+        outError = "Failed to spawn updater helper (errno " + std::to_string(rc) + ")";
+        return false;
+    }
+    return true;
+}
+
 } // namespace platform
 } // namespace hoverdict
