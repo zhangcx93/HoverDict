@@ -305,13 +305,7 @@ void ModelManager::applyLocalModelSelection(AppConfig& cfg,
                                             const InstalledModel* translateModel) {
     cfg.ai.enabled = true;
     cfg.ai.provider = "builtin_local";
-    if (cfg.ai.managedLlama.serverExe.empty()) {
-        cfg.ai.managedLlama.serverExe = platform::defaultLlamaServerRelPath();
-    }
-    if (cfg.ai.managedLlama.port <= 0) cfg.ai.managedLlama.port = 18080;
-    if (cfg.ai.managedLlama.translatePort <= 0 || cfg.ai.managedLlama.translatePort == cfg.ai.managedLlama.port) {
-        cfg.ai.managedLlama.translatePort = cfg.ai.managedLlama.port + 1;
-    }
+    applyIdealManagedLlamaDefaults(cfg.ai.managedLlama);
 
     if (visionModel) {
         cfg.ai.activeVisionModelId = visionModel->id;

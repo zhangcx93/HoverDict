@@ -10,6 +10,10 @@ namespace hoverdict {
 
 using namespace settings_ui;
 
+// =============================================================================
+// Tab 0: General (Common Settings)
+// =============================================================================
+
 float SettingsWindow::layoutGeneralTab(const LayoutMetrics& m, float y) {
     ui::VStack page(m.cardLeft, y, m.cardW, kCardGap);
 
@@ -22,7 +26,8 @@ float SettingsWindow::layoutGeneralTab(const LayoutMetrics& m, float y) {
         genLay_.fShortcut = ui::makeLabeledField(row1Split.takeRemaining(), kInputH);
         genLay_.fHoldMs   = ui::makeLabeledField(delaySlot, kInputH);
         addTarget(ACT_SHORTCUT_DROP, genLay_.fShortcut.control, false);
-        addTarget(ACT_TOGGLE_PREFETCH, card.body().take(40.0f), false);
+        addTarget(ACT_TOGGLE_AUTODISMISS, card.body().take(28.0f), false);
+        addTarget(ACT_TOGGLE_HIGHLIGHT_WORD, card.body().take(28.0f, ui::kSpaceMD), false);
         genLay_.card1 = card.finish();
     }
 
@@ -43,23 +48,12 @@ float SettingsWindow::layoutGeneralTab(const LayoutMetrics& m, float y) {
         genLay_.cardPara = card.finish();
     }
 
-    // Card 3: Startup
+    // Card 3: Appearance & History
     {
         ui::CardBuilder card(page, kCardPadX, kCardPadY, ui::kSpaceLG);
-        genLay_.secStartup = card.addSectionHeader();
-        addTarget(ACT_TOGGLE_LAUNCH_STARTUP, card.body().take(40.0f), false);
-        addTarget(ACT_TOGGLE_START_MINIMIZED, card.body().take(40.0f), false);
-        genLay_.cardStartup = card.finish();
-    }
-
-    // Card 3: Appearance & Languages
-    {
-        ui::CardBuilder card(page, kCardPadX, kCardPadY, ui::kSpaceLG);
-        genLay_.sec2 = card.addSectionHeader();
+        genLay_.secAppear = card.addSectionHeader();
         auto& body = card.body();
         const float ctrlW = std::min(280.0f, body.width() * 0.54f);
-
-        // Row 1: Theme
         {
             ui::HStack h(body.take(ui::kButtonLgH), ui::kSpaceMD);
             RectF segR = h.takeRight(ctrlW, ui::kButtonLgH, ui::VAlign::Center);
@@ -67,61 +61,24 @@ float SettingsWindow::layoutGeneralTab(const LayoutMetrics& m, float y) {
             auto seg = ui::layoutSegmented(segR, 3);
             for (int i = 0; i < 3; ++i) addTarget(ACT_THEME_SEG, seg.items[i], false, i);
         }
-        // Row 2: Interface Language
-        {
-            ui::HStack h(body.take(kInputH), ui::kSpaceMD);
-            genLay_.uiLangBtn = h.takeRight(ctrlW, kInputH, ui::VAlign::Center);
-            genLay_.uiLangRow = h.takeRemaining();
-            addTarget(ACT_UI_LANG_DROP, genLay_.uiLangBtn, false);
-        }
-        // Row 3: Translate To Language
-        {
-            ui::HStack h(body.take(kInputH), ui::kSpaceMD);
-            genLay_.targetLangBtn = h.takeRight(ctrlW, kInputH, ui::VAlign::Center);
-            genLay_.targetLangRow = h.takeRemaining();
-            addTarget(ACT_TARGET_LANG_DROP, genLay_.targetLangBtn, false);
-        }
-        // Row 4: Prioritized Source Languages multi-select grid
-        {
-            genLay_.sourceLangsHdr = body.take(18.0f, ui::kSpaceXL);
-            genLay_.sourceLangsHint = body.take(16.0f, 3.0f);
-            const auto& sources = sourceLanguagePresets();
-            const int cols = (body.width() >= 480.0f) ? 4 : 3;
-            const float chipGap = 10.0f, chipH = ui::kControlH;
-            float gridH = ui::Grid(body.x(), body.nextY(10.0f), body.width(), cols, chipH, chipGap, chipGap)
-                              .totalHeight(static_cast<int>(sources.size()));
-            genLay_.sourceLangsBox = body.take(gridH, 10.0f);
-            ui::Grid grid(genLay_.sourceLangsBox.left, genLay_.sourceLangsBox.top, genLay_.sourceLangsBox.width(),
-                          cols, chipH, chipGap, chipGap);
-            for (int i = 0; i < static_cast<int>(sources.size()); ++i) {
-                addTarget(ACT_SOURCE_LANG_CHIP, grid.cell(i), false, i, sources[i].code);
-            }
-        }
-        addTarget(ACT_TOGGLE_AUTODISMISS, body.take(28.0f, ui::kSpaceLG), false);
-        genLay_.card2 = card.finish();
+        addTarget(ACT_TOGGLE_HISTORY, body.take(44.0f), false);
+        genLay_.cardAppear = card.finish();
     }
 
-    // Card 4: Pronunciation / TTS + Setup Guide
+    // Card 4: Startup & Setup Guide
     {
         ui::CardBuilder card(page, kCardPadX, kCardPadY, ui::kSpaceLG);
-        genLay_.sec3 = card.addSectionHeader();
+        genLay_.secStartup = card.addSectionHeader();
         auto& body = card.body();
-        addTarget(ACT_TOGGLE_AUTOREAD, body.take(28.0f), false);
-
-        {
-            ui::HStack h(body.take(ui::kButtonLgH), ui::kSpaceMD);
-            RectF segR = h.takeRight(216.0f, ui::kButtonLgH, ui::VAlign::Center);
-            genLay_.ttsAccentRow = h.takeRemaining();
-            auto seg = ui::layoutSegmented(segR, 2);
-            for (int i = 0; i < 2; ++i) addTarget(ACT_TTS_ACCENT_SEG, seg.items[i], false, i);
-        }
+        addTarget(ACT_TOGGLE_LAUNCH_STARTUP, body.take(40.0f), false);
+        addTarget(ACT_TOGGLE_START_MINIMIZED, body.take(40.0f), false);
         if (onOpenOnboarding_) {
             RectF row = body.take(ui::kControlH);
             float btnW = measureBtnW(StrId::SetBtnRunSetupGuide, 168.0f, 16.0f);
             genLay_.setupGuideBtn = { row.left, row.top, std::min(row.right, row.left + btnW), row.bottom };
             addTarget(ACT_RUN_SETUP_GUIDE, genLay_.setupGuideBtn, false);
         }
-        genLay_.card3 = card.finish();
+        genLay_.cardStartup = card.finish();
     }
 
     return page.bottom() + ui::kSpace2XL;
@@ -161,68 +118,152 @@ void SettingsWindow::renderGeneralTab(const ui::UiPainter& p, const LayoutMetric
                    genLay_.paraNote, p.br.muted.Get());
     }
 
-    // Card 3: Startup
-    p.drawCard(genLay_.cardStartup);
-    p.drawSectionLabel(genLay_.secStartup, trW(uiLang_, StrId::SetSecStartup));
-
-    // Card 3: Appearance & Languages
-    p.drawCard(genLay_.card2);
-    p.drawSectionLabel(genLay_.sec2, trW(uiLang_, StrId::SetSecAppearanceLang));
+    // Card 3: Appearance & History
+    p.drawCard(genLay_.cardAppear);
+    p.drawSectionLabel(genLay_.secAppear, trW(uiLang_, StrId::SetSecAppearanceHistory));
     p.drawVCentered(trW(uiLang_, StrId::SetLblTheme), ui::text::body(), genLay_.themeRow, p.br.primary.Get());
     p.drawSegmented(collectSegments(ACT_THEME_SEG, 3), themeIdx_,
                     { trW(uiLang_, StrId::Auto), trW(uiLang_, StrId::Dark), trW(uiLang_, StrId::Light) });
 
-    p.drawVCentered(trW(uiLang_, StrId::SetLblUiLanguage), ui::text::body(), genLay_.uiLangRow, p.br.primary.Get());
-    const auto& uiLangs = uiLanguagePresets();
-    std::wstring curUiLang = localizedUiLangAutoLabel(uiLang_);
-    if (uiLangIdx_ >= 0 && uiLangIdx_ < static_cast<int>(uiLangs.size()) &&
-        std::string(uiLangs[uiLangIdx_].code) != "auto") {
-        curUiLang = uiLangs[uiLangIdx_].nativeLabel;
-    }
-    p.drawPickerBox(genLay_.uiLangBtn, nullptr, curUiLang, L"",
-                    isDropdownOpen(DropdownKind::UiLang), isTargetHovered(ACT_UI_LANG_DROP));
-
-    p.drawVCentered(trW(uiLang_, StrId::SetLblTargetLanguage), ui::text::body(), genLay_.targetLangRow, p.br.primary.Get());
-    const auto& langs = targetLangPresets();
-    std::wstring curLang = (targetLangIdx_ >= 0 && targetLangIdx_ < static_cast<int>(langs.size()))
-        ? langs[targetLangIdx_].label : L"Simplified Chinese";
-    p.drawPickerBox(genLay_.targetLangBtn, nullptr, curLang, L"",
-                    isDropdownOpen(DropdownKind::TargetLang), isTargetHovered(ACT_TARGET_LANG_DROP));
-
-    p.drawVCentered(trW(uiLang_, StrId::SetLblSourceLanguages), ui::text::body(true), genLay_.sourceLangsHdr, p.br.primary.Get());
-    p.drawVCentered(trW(uiLang_, StrId::SetSourceLangHint), ui::text::caption(), genLay_.sourceLangsHint, p.br.muted.Get());
-
-    // Card 4: Pronunciation / TTS
-    p.drawCard(genLay_.card3);
-    p.drawSectionLabel(genLay_.sec3, trW(uiLang_, StrId::SetSecPronunciation));
-    p.drawVCentered(trW(uiLang_, StrId::SetLblVoiceAccent), ui::text::body(), genLay_.ttsAccentRow, p.br.primary.Get());
-    p.drawSegmented(collectSegments(ACT_TTS_ACCENT_SEG, 2), ttsAccentIdx_,
-                    { trW(uiLang_, StrId::SetAccentUs), trW(uiLang_, StrId::SetAccentUk) });
-
+    // Card 4: Startup
+    p.drawCard(genLay_.cardStartup);
+    p.drawSectionLabel(genLay_.secStartup, trW(uiLang_, StrId::SetSecStartup));
     if (!genLay_.setupGuideBtn.empty()) {
         p.drawSecondaryBtn(genLay_.setupGuideBtn, trW(uiLang_, StrId::SetBtnRunSetupGuide),
                            isTargetHovered(ACT_RUN_SETUP_GUIDE), true, false, true);
     }
 
-    // Draw toggles & source-language chips from targets_
-    const auto& sources = sourceLanguagePresets();
+    // Toggles
     for (const auto& t : targets_) {
         if (t.sticky) continue;
-        if (t.kind == ACT_TOGGLE_PREFETCH) {
-            p.drawToggle(t.rect, prefetchOn_, isTargetHovered(ACT_TOGGLE_PREFETCH),
-                         trW(uiLang_, StrId::SetTogglePrefetchTitle), trW(uiLang_, StrId::SetTogglePrefetchSub));
+        if (t.kind == ACT_TOGGLE_AUTODISMISS) {
+            p.drawToggle(t.rect, autoDismiss_, isTargetHovered(ACT_TOGGLE_AUTODISMISS),
+                         trW(uiLang_, StrId::SetToggleAutoDismiss));
+        } else if (t.kind == ACT_TOGGLE_HIGHLIGHT_WORD) {
+            p.drawToggle(t.rect, highlightWord_, isTargetHovered(ACT_TOGGLE_HIGHLIGHT_WORD),
+                         trW(uiLang_, StrId::SetToggleHighlightWord));
         } else if (t.kind == ACT_TOGGLE_PARA_ENABLED) {
             p.drawToggle(t.rect, paraEnabled_, isTargetHovered(ACT_TOGGLE_PARA_ENABLED),
                          trW(uiLang_, StrId::SetToggleParaEnabledTitle), trW(uiLang_, StrId::SetToggleParaEnabledSub));
+        } else if (t.kind == ACT_TOGGLE_HISTORY) {
+            p.drawToggle(t.rect, historyEnabled_, isTargetHovered(ACT_TOGGLE_HISTORY),
+                         trW(uiLang_, StrId::SetToggleHistoryTitle), trW(uiLang_, StrId::SetToggleHistorySub));
         } else if (t.kind == ACT_TOGGLE_LAUNCH_STARTUP) {
             p.drawToggle(t.rect, launchAtStartup_, isTargetHovered(ACT_TOGGLE_LAUNCH_STARTUP),
                          trW(uiLang_, StrId::SetToggleLaunchStartupTitle), trW(uiLang_, StrId::SetToggleLaunchStartupSub));
         } else if (t.kind == ACT_TOGGLE_START_MINIMIZED) {
             p.drawToggle(t.rect, startMinimized_, isTargetHovered(ACT_TOGGLE_START_MINIMIZED),
                          trW(uiLang_, StrId::SetToggleStartMinimizedTitle), trW(uiLang_, StrId::SetToggleStartMinimizedSub));
-        } else if (t.kind == ACT_TOGGLE_AUTODISMISS) {
-            p.drawToggle(t.rect, autoDismiss_, isTargetHovered(ACT_TOGGLE_AUTODISMISS), trW(uiLang_, StrId::SetToggleAutoDismiss));
-        } else if (t.kind == ACT_TOGGLE_AUTOREAD) {
+        }
+    }
+}
+
+// =============================================================================
+// Tab 1: Languages & Pronunciation
+// =============================================================================
+
+float SettingsWindow::layoutLanguagesTab(const LayoutMetrics& m, float y) {
+    ui::VStack page(m.cardLeft, y, m.cardW, kCardGap);
+
+    // Card 1: Interface & Translation
+    {
+        ui::CardBuilder card(page, kCardPadX, kCardPadY, ui::kSpaceLG);
+        langLay_.secDisplay = card.addSectionHeader();
+        auto& body = card.body();
+        const float ctrlW = std::min(280.0f, body.width() * 0.54f);
+        {
+            ui::HStack h(body.take(kInputH), ui::kSpaceMD);
+            langLay_.uiLangBtn = h.takeRight(ctrlW, kInputH, ui::VAlign::Center);
+            langLay_.uiLangRow = h.takeRemaining();
+            addTarget(ACT_UI_LANG_DROP, langLay_.uiLangBtn, false);
+        }
+        {
+            ui::HStack h(body.take(kInputH), ui::kSpaceMD);
+            langLay_.targetLangBtn = h.takeRight(ctrlW, kInputH, ui::VAlign::Center);
+            langLay_.targetLangRow = h.takeRemaining();
+            addTarget(ACT_TARGET_LANG_DROP, langLay_.targetLangBtn, false);
+        }
+        langLay_.cardDisplay = card.finish();
+    }
+
+    // Card 2: Prioritized Lookup Languages
+    {
+        ui::CardBuilder card(page, kCardPadX, kCardPadY, ui::kSpaceMD);
+        langLay_.secLookup = card.addSectionHeader();
+        auto& body = card.body();
+        langLay_.sourceLangsHint = body.take(18.0f, 4.0f);
+        const auto& sources = sourceLanguagePresets();
+        const int cols = (body.width() >= 480.0f) ? 4 : 3;
+        const float chipGap = 10.0f, chipH = ui::kControlH;
+        float gridH = ui::Grid(body.x(), body.nextY(10.0f), body.width(), cols, chipH, chipGap, chipGap)
+                          .totalHeight(static_cast<int>(sources.size()));
+        langLay_.sourceLangsBox = body.take(gridH, 10.0f);
+        ui::Grid grid(langLay_.sourceLangsBox.left, langLay_.sourceLangsBox.top, langLay_.sourceLangsBox.width(),
+                      cols, chipH, chipGap, chipGap);
+        for (int i = 0; i < static_cast<int>(sources.size()); ++i) {
+            addTarget(ACT_SOURCE_LANG_CHIP, grid.cell(i), false, i, sources[i].code);
+        }
+        langLay_.cardLookup = card.finish();
+    }
+
+    // Card 3: Pronunciation (TTS)
+    {
+        ui::CardBuilder card(page, kCardPadX, kCardPadY, ui::kSpaceLG);
+        langLay_.secTts = card.addSectionHeader();
+        auto& body = card.body();
+        addTarget(ACT_TOGGLE_AUTOREAD, body.take(28.0f), false);
+        {
+            ui::HStack h(body.take(ui::kButtonLgH), ui::kSpaceMD);
+            RectF segR = h.takeRight(216.0f, ui::kButtonLgH, ui::VAlign::Center);
+            langLay_.ttsAccentRow = h.takeRemaining();
+            auto seg = ui::layoutSegmented(segR, 2);
+            for (int i = 0; i < 2; ++i) addTarget(ACT_TTS_ACCENT_SEG, seg.items[i], false, i);
+        }
+        langLay_.cardTts = card.finish();
+    }
+
+    return page.bottom() + ui::kSpace2XL;
+}
+
+void SettingsWindow::renderLanguagesTab(const ui::UiPainter& p, const LayoutMetrics&) const {
+    // Card 1: Interface & Translation
+    p.drawCard(langLay_.cardDisplay);
+    p.drawSectionLabel(langLay_.secDisplay, trW(uiLang_, StrId::SetSecLangDisplay));
+
+    p.drawVCentered(trW(uiLang_, StrId::SetLblUiLanguage), ui::text::body(), langLay_.uiLangRow, p.br.primary.Get());
+    const auto& uiLangs = uiLanguagePresets();
+    std::wstring curUiLang = localizedUiLangAutoLabel(uiLang_);
+    if (uiLangIdx_ >= 0 && uiLangIdx_ < static_cast<int>(uiLangs.size()) &&
+        std::string(uiLangs[uiLangIdx_].code) != "auto") {
+        curUiLang = uiLangs[uiLangIdx_].nativeLabel;
+    }
+    p.drawPickerBox(langLay_.uiLangBtn, nullptr, curUiLang, L"",
+                    isDropdownOpen(DropdownKind::UiLang), isTargetHovered(ACT_UI_LANG_DROP));
+
+    p.drawVCentered(trW(uiLang_, StrId::SetLblTargetLanguage), ui::text::body(), langLay_.targetLangRow, p.br.primary.Get());
+    const auto& langs = targetLangPresets();
+    std::wstring curLang = (targetLangIdx_ >= 0 && targetLangIdx_ < static_cast<int>(langs.size()))
+        ? langs[targetLangIdx_].label : L"Simplified Chinese";
+    p.drawPickerBox(langLay_.targetLangBtn, nullptr, curLang, L"",
+                    isDropdownOpen(DropdownKind::TargetLang), isTargetHovered(ACT_TARGET_LANG_DROP));
+
+    // Card 2: Prioritized Lookup Languages
+    p.drawCard(langLay_.cardLookup);
+    p.drawSectionLabel(langLay_.secLookup, trW(uiLang_, StrId::SetSecLangLookup));
+    p.drawVCentered(trW(uiLang_, StrId::SetSourceLangHint), ui::text::caption(), langLay_.sourceLangsHint, p.br.muted.Get());
+
+    // Card 3: Pronunciation (TTS)
+    p.drawCard(langLay_.cardTts);
+    p.drawSectionLabel(langLay_.secTts, trW(uiLang_, StrId::SetSecPronunciation));
+    p.drawVCentered(trW(uiLang_, StrId::SetLblVoiceAccent), ui::text::body(), langLay_.ttsAccentRow, p.br.primary.Get());
+    p.drawSegmented(collectSegments(ACT_TTS_ACCENT_SEG, 2), ttsAccentIdx_,
+                    { trW(uiLang_, StrId::SetAccentUs), trW(uiLang_, StrId::SetAccentUk) });
+
+    // Chips & TTS toggle
+    const auto& sources = sourceLanguagePresets();
+    for (const auto& t : targets_) {
+        if (t.sticky) continue;
+        if (t.kind == ACT_TOGGLE_AUTOREAD) {
             p.drawToggle(t.rect, autoRead_, isTargetHovered(ACT_TOGGLE_AUTOREAD), trW(uiLang_, StrId::SetToggleAutoRead));
         } else if (t.kind == ACT_SOURCE_LANG_CHIP && t.index >= 0 && t.index < static_cast<int>(sources.size())) {
             bool sel = std::find(sourceLanguages_.begin(), sourceLanguages_.end(), sources[t.index].code) != sourceLanguages_.end();
@@ -235,6 +276,10 @@ void SettingsWindow::renderGeneralTab(const ui::UiPainter& p, const LayoutMetric
         }
     }
 }
+
+// =============================================================================
+// Tab 3: Offline Dictionaries
+// =============================================================================
 
 float SettingsWindow::layoutDictionariesTab(const LayoutMetrics& m, float y) {
     ui::VStack page(m.cardLeft, y, m.cardW, kCardGap);
@@ -345,7 +390,7 @@ void SettingsWindow::renderDictionariesTab(const ui::UiPainter& p, const LayoutM
     }
 }
 
-bool SettingsWindow::handleGeneralOrDictAction(const ClickTarget& ct) {
+bool SettingsWindow::handleGeneralLangOrDictAction(const ClickTarget& ct) {
     auto flipBool = [&](bool& v) {
         v = !v;
         footerNotice_.clear();
@@ -357,8 +402,8 @@ bool SettingsWindow::handleGeneralOrDictAction(const ClickTarget& ct) {
         case ACT_SHORTCUT_DROP:      openDropdown(DropdownKind::Shortcut, genLay_.fShortcut.control); return true;
         case ACT_PARA_DRAG_DROP:     openDropdown(DropdownKind::ParaDrag, genLay_.fParaDrag.control); return true;
         case ACT_PARA_SHORTCUT_DROP: openDropdown(DropdownKind::ParaShortcut, genLay_.fParaShortcut.control); return true;
-        case ACT_UI_LANG_DROP:       openDropdown(DropdownKind::UiLang, genLay_.uiLangBtn); return true;
-        case ACT_TARGET_LANG_DROP: openDropdown(DropdownKind::TargetLang, genLay_.targetLangBtn); return true;
+        case ACT_UI_LANG_DROP:       openDropdown(DropdownKind::UiLang, langLay_.uiLangBtn); return true;
+        case ACT_TARGET_LANG_DROP:   openDropdown(DropdownKind::TargetLang, langLay_.targetLangBtn); return true;
         case ACT_SOURCE_LANG_CHIP:
             if (!ct.strArg.empty()) {
                 bool changed = false;
@@ -386,8 +431,9 @@ bool SettingsWindow::handleGeneralOrDictAction(const ClickTarget& ct) {
                 InvalidateRect(hwnd_, nullptr, FALSE);
             }
             return true;
-        case ACT_TOGGLE_PREFETCH:        return flipBool(prefetchOn_);
         case ACT_TOGGLE_PARA_ENABLED:    return flipBool(paraEnabled_);
+        case ACT_TOGGLE_HISTORY:         return flipBool(historyEnabled_);
+        case ACT_TOGGLE_HIGHLIGHT_WORD:  return flipBool(highlightWord_);
         case ACT_TOGGLE_LAUNCH_STARTUP:  return flipBool(launchAtStartup_);
         case ACT_TOGGLE_START_MINIMIZED: return flipBool(startMinimized_);
         case ACT_TOGGLE_AUTOREAD:        return flipBool(autoRead_);

@@ -198,15 +198,14 @@ if(HOVERDICT_BUILD_APP)
             src/ui/win/tray_icon.cpp
             src/ui/win/settings/settings_widgets.cpp
             src/ui/win/settings/native_modal_dialog.cpp
-            src/ui/win/settings/advanced_settings_dialog.cpp
             src/ui/win/settings/dict_catalog_dialog.cpp
             src/ui/win/settings/model_dialogs.cpp
+            src/ui/win/settings/model_library_dialog.cpp
             src/ui/win/settings/settings_window.cpp
             src/ui/win/settings/settings_chrome.cpp
             src/ui/win/settings/settings_config.cpp
             src/ui/win/settings/settings_async.cpp
             src/ui/win/settings/settings_tab_ai.cpp
-            src/ui/win/settings/settings_tab_library.cpp
             src/ui/win/settings/settings_tab_general.cpp
             resources/win/app.rc
         )

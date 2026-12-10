@@ -467,8 +467,27 @@ struct AppConfig {
     bool launchAtStartup = false;
     bool startMinimized = false;
 
+    // Lookup & search history (false disables history UI, recording, and persistence completely)
+    bool historyEnabled = true;
+
     // AI / Context extraction & translation
     AiConfig ai;
+
+    bool operator==(const AppConfig& o) const {
+        auto tie = [](const AppConfig& c) {
+            return std::tie(c.enabled, c.shortcutVks, c.holdMs, c.prefetchMode,
+                            c.paragraphTranslateEnabled, c.paragraphDragVks, c.paragraphShortcutVks,
+                            c.theme, c.popupWidth, c.popupMinHeight, c.popupMaxHeight,
+                            c.autoDismissOnLeave, c.highlightPickedWord,
+                            c.autoReadOnHover, c.ttsAccent, c.ttsVoiceHint,
+                            c.dictionaries, c.useSystemDictionary, c.trackpadLookupGesture,
+                            c.uiLanguage, c.sourceLanguages, c.targetLanguage,
+                            c.onboardingCompleted, c.onboardingStep,
+                            c.launchAtStartup, c.startMinimized, c.historyEnabled, c.ai);
+        };
+        return tie(*this) == tie(o);
+    }
+    bool operator!=(const AppConfig& o) const { return !(*this == o); }
 };
 
 } // namespace hoverdict

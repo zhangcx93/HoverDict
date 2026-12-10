@@ -173,7 +173,7 @@ std::wstring MainWindow::formatHoverPillText() const {
 
 void MainWindow::syncHistoryPills() {
     pillSnapshots_.clear();
-    if (!history_ || history_->empty()) {
+    if (!cfg_.historyEnabled || !history_ || history_->empty()) {
         historyScrollX_ = 0.0f;
         historyMaxScrollX_ = 0.0f;
         return;
@@ -373,6 +373,9 @@ void MainWindow::hide() {
 void MainWindow::updateConfig(const AppConfig& cfg, size_t totalDictEntries) {
     cfg_ = cfg;
     totalDictEntries_ = totalDictEntries;
+    if (!cfg_.historyEnabled && selectedHistoryId_ != 0) {
+        clearDisplayState();
+    }
     rebuildTextFormats();
     if (searchEdit_) {
         std::wstring cue = trW(resolveUiLanguage(cfg_.uiLanguage), StrId::MainSearchCue);
@@ -639,8 +642,10 @@ void MainWindow::onSubmitQuery() {
         ai_ = AiExplainResult{};
     }
 
-    if (cbs_.onRecordManualSearch) {
+    if (cfg_.historyEnabled && cbs_.onRecordManualSearch) {
         selectedHistoryId_ = cbs_.onRecordManualSearch(reqId, q, displayIsSentence_, displayIsSentence_ ? nullptr : &dict_);
+    } else {
+        selectedHistoryId_ = 0;
     }
     syncHistoryPills();
     if (reqId != 0 && cbs_.onAiQuery) {

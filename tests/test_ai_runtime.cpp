@@ -218,6 +218,42 @@ void testExclusiveProvidersAndHardwareAccel() {
     EXPECT_EQ(rGpuFallback.effectiveGpuLayers, 0);
     EXPECT_TRUE(!rGpuFallback.warning.empty());
 
+    // Multi-GPU auto selection prefers discrete high-VRAM GPU over integrated/software adapters
+    {
+        const std::string multiGpuOut =
+            "Available devices:\n"
+            "  Vulkan0: Intel(R) UHD Graphics 770 (4096 MiB, 3800 MiB free)\n"
+            "  Vulkan1: Microsoft Basic Render Driver (1024 MiB, 1024 MiB free)\n"
+            "  Vulkan2: NVIDIA GeForce RTX 4070 Laptop GPU (8188 MiB, 7900 MiB free)\n";
+        auto mDevs = parseLlamaListDevicesOutput(multiGpuOut);
+        HardwareAccelInventory multiInv{ true, mDevs, {} };
+        EXPECT_EQ(multiInv.primaryGpuId(), std::string("Vulkan2"));
+
+        ManagedLlamaConfig idealCfg;
+        idealCfg.accelMode = "cpu";
+        idealCfg.accelDevice = "Vulkan0";
+        idealCfg.gpuLayers = 0;
+        idealCfg.ctxSize = 1024;
+        idealCfg.flashAttn = "off";
+        idealCfg.cpuThreads = 4;
+        applyIdealManagedLlamaDefaults(idealCfg);
+        EXPECT_EQ(idealCfg.accelMode, std::string("auto"));
+        EXPECT_EQ(idealCfg.accelDevice, std::string(""));
+        EXPECT_EQ(idealCfg.gpuLayers, 99);
+        EXPECT_EQ(idealCfg.ctxSize, 4096);
+        EXPECT_EQ(idealCfg.flashAttn, std::string("auto"));
+        EXPECT_EQ(idealCfg.cpuThreads, 0);
+
+        // Even if gpuLayers is 0 in auto mode, resolveAccelLaunch offloads fully (99)
+        ManagedLlamaConfig zeroAuto;
+        zeroAuto.accelMode = "auto";
+        zeroAuto.gpuLayers = 0;
+        auto rBest = resolveAccelLaunch(zeroAuto, false, multiInv);
+        EXPECT_EQ(rBest.effectiveBackend, std::string("GPU"));
+        EXPECT_EQ(rBest.deviceArg, std::string("Vulkan2"));
+        EXPECT_EQ(rBest.effectiveGpuLayers, 99);
+    }
+
     EXPECT_EQ(inferExternalServerLabel("http://127.0.0.1:11434/v1/chat/completions"), std::string("Ollama"));
     EXPECT_EQ(inferExternalServerLabel("http://127.0.0.1:1234/v1/chat/completions"), std::string("LM Studio"));
     EXPECT_EQ(inferExternalServerLabel("http://192.168.1.50:8080/v1/chat/completions"), std::string("External Local"));
@@ -469,6 +505,45 @@ void testNonBlockingRuntimeHelpers() {
         aiCfg.ai.cloudModel.clear();
         auto stUnconf = formatLocalizedAiStatus(aiCfg);
         EXPECT_TRUE(!stUnconf.ready && !stUnconf.text.empty());
+
+        // AppServices historyEnabled lifecycle: disabled skips recording & disk writes, re-enabling restores disk data
+        {
+            std::string histPath = wideToUtf8(tempTestDirW() + L"hoverdict_test_history_toggle.json");
+            removeFileIfExistsUtf8(histPath);
+
+            AppServices svc;
+            svc.setHistoryEnabled(false);
+            svc.initHistoryPath(histPath, false);
+            EXPECT_TRUE(!svc.isHistoryEnabled());
+            EXPECT_EQ(svc.recordManualSearch(1, "ephemeral", false, nullptr, "English"), static_cast<uint64_t>(0));
+            EXPECT_TRUE(svc.history().empty());
+            svc.shutdownCore(true);
+            EXPECT_TRUE(!fileExistsUtf8(histPath));
+
+            // Enable, record one entry, persist to disk
+            AppServices svc2;
+            svc2.setHistoryEnabled(true);
+            svc2.initHistoryPath(histPath, true);
+            uint64_t id = svc2.recordManualSearch(2, "resilient", false, nullptr, "English");
+            EXPECT_TRUE(id != 0);
+            EXPECT_EQ(svc2.history().size(), static_cast<size_t>(1));
+            svc2.shutdownCore(true);
+            EXPECT_TRUE(fileExistsUtf8(histPath));
+
+            // Disabling clears in-memory history without wiping disk; re-enabling reloads from disk
+            AppServices svc3;
+            svc3.setHistoryEnabled(true);
+            svc3.initHistoryPath(histPath, true);
+            EXPECT_EQ(svc3.history().size(), static_cast<size_t>(1));
+            svc3.setHistoryEnabled(false);
+            EXPECT_TRUE(svc3.history().empty());
+            EXPECT_EQ(svc3.recordManualSearch(3, "ignored", false, nullptr, "English"), static_cast<uint64_t>(0));
+            svc3.setHistoryEnabled(true);
+            EXPECT_EQ(svc3.history().size(), static_cast<size_t>(1));
+            EXPECT_EQ(svc3.history().items()[0].query, std::string("resilient"));
+            svc3.shutdownCore(false);
+            removeFileIfExistsUtf8(histPath);
+        }
     }
 
     ml.accelMode = "auto";

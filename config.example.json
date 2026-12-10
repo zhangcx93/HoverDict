@@ -22,6 +22,7 @@
   "onboarding_completed": false,
   "launch_at_startup": false,
   "start_minimized": false,
+  "history_enabled": true,
   "dictionaries": [
     "dicts/ecdict.hdict"
   ],

@@ -1631,7 +1631,7 @@ struct MacMainWindow::Impl {
 
     void rebuildHistoryRail(bool scrollToStart = false) {
         if (!historyRailView) return;
-        if (!history || history->empty()) {
+        if (!cfg.historyEnabled || !history || history->empty()) {
             [historyRailView setPills:{} scrollToStart:YES];
             historyRailView.hidden = YES;
             return;
@@ -2422,8 +2422,10 @@ struct MacMainWindow::Impl {
             activeReqId = 0;
         }
 
-        if (cbs.onRecordManualSearch) {
+        if (cfg.historyEnabled && cbs.onRecordManualSearch) {
             selectedHistoryId = cbs.onRecordManualSearch(reqId, q, isSent, isSent ? nullptr : &currentDict);
+        } else {
+            selectedHistoryId = 0;
         }
 
         if (reqId != 0 && cbs.onAiQuery) {
@@ -2671,6 +2673,9 @@ void MacMainWindow::updateConfig(const AppConfig& cfg, size_t totalDictEntries, 
     impl_->hasSystemDict = hasSystemDict;
     @autoreleasepool {
         if (impl_->window) {
+            if (!impl_->cfg.historyEnabled && impl_->selectedHistoryId != 0) {
+                impl_->clearDisplayState();
+            }
             impl_->applyThemeAppearance();
             impl_->refreshUiLabels();
             if (impl_->hasDisplay && !impl_->displayIsSentence && impl_->cbs.onOfflineLookup) {

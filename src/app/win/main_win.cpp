@@ -136,8 +136,9 @@ public:
             flushPendingHistoryUiIfReady();
         });
 
+        services_.setHistoryEnabled(cfg_.historyEnabled);
         if (!isQaMode_) {
-            services_.initHistoryPath(LookupHistoryStore::defaultFilePathUtf8(), true);
+            services_.initHistoryPath(LookupHistoryStore::defaultFilePathUtf8(), cfg_.historyEnabled);
         }
 
         MainWindow::Callbacks mcbs;
@@ -383,7 +384,7 @@ private:
     }
 
     void notifyMainHistoryUpdated(uint64_t id, bool scrollRailToStart) {
-        if (shutdownDone_) return;
+        if (shutdownDone_ || !cfg_.historyEnabled) return;
         if (historyUiGate_.requestUpdate(id, scrollRailToStart, mainWnd_.isVisible(),
                                          mainWnd_.isHistoryRailVisible(), wordHighlight_.isVisible())) {
             mainWnd_.onHistoryUpdated(id, scrollRailToStart);
@@ -391,7 +392,7 @@ private:
     }
 
     void flushPendingHistoryUiIfReady() {
-        if (shutdownDone_) return;
+        if (shutdownDone_ || !cfg_.historyEnabled) return;
         uint64_t id = 0;
         bool scrollStart = false;
         if (historyUiGate_.takePendingIfReady(mainWnd_.isVisible(), mainWnd_.isHistoryRailVisible(),
@@ -406,7 +407,9 @@ private:
         const bool aiChanged = (newCfg.ai != cfg_.ai);
         const bool langChanged = (newCfg.uiLanguage != cfg_.uiLanguage);
         const bool startupChanged = (newCfg.launchAtStartup != cfg_.launchAtStartup);
+        const bool historyChanged = (newCfg.historyEnabled != cfg_.historyEnabled);
         cfg_ = newCfg;
+        if (historyChanged) services_.setHistoryEnabled(cfg_.historyEnabled);
 
         hotkeys_.updateConfig(cfg_);
         if (!cfg_.highlightPickedWord) wordHighlight_.hideImmediate();

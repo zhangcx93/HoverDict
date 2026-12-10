@@ -62,7 +62,7 @@ void runAntiFreezeWatchdogQa(QaAppContext& ctx, qa::Reporter& rep) {
     const bool stillLoading = !ctx.mainWnd.aiReady();
     ctx.settings.show(ctx.hInst, ctx.mainWnd.hwnd(), ctx.cfg, &ctx.modelMgr, [](const AppConfig&) {});
     qa::pumpMessages(180);                  recordPhase("settingsOpen");
-    ctx.settings.selectTab(1);              qa::pumpMessages(120); recordPhase("tabLib");
+    ctx.settings.selectTab(2);              qa::pumpMessages(120); recordPhase("tabAi");
     ctx.settings.close();                   qa::pumpMessages(60);  recordPhase("settingsClose");
     ctx.triggerPreviewCard();               qa::pumpMessages(150); recordPhase("popup");
     ctx.popup.hide();
@@ -109,10 +109,10 @@ void runOnboardingAndSettingsQa(QaAppContext& ctx, qa::Reporter& rep, const std:
         bool sTr = capStep1("tr", "dark", L"\\qa_33_onb_step1_tr.png");
         rep.check("Onboarding Wizard captures (Steps 1-4 EN + ZH + TR)", s1 && s2 && s3 && s4 && sZh && sTr);
 
-        // Localized Settings TR + ZH
+        // Localized Settings TR + ZH (tabs: 0=General, 1=Languages, 2=AI Setup, 3=Dictionaries)
         AppConfig trSet = ctx.cfg; trSet.uiLanguage = "tr"; trSet.theme = "dark";
         ctx.settings.show(ctx.hInst, ctx.ctrlHwnd, trSet, &ctx.modelMgr, [](const AppConfig&) {}, nullptr, &ctx.dictDownloader, []() {});
-        ctx.settings.selectTab(2); qa::pumpMessages(160);
+        ctx.settings.selectTab(0); qa::pumpMessages(160);
         bool setGenTr = qa::saveHwndToPng(ctx.settings.hwnd(), outDir + L"\\qa_34_settings_gen_tr.png");
         ctx.settings.selectTab(3); qa::pumpMessages(160);
         bool setDictTr = qa::saveHwndToPng(ctx.settings.hwnd(), outDir + L"\\qa_35_settings_dict_tr.png");
@@ -121,16 +121,17 @@ void runOnboardingAndSettingsQa(QaAppContext& ctx, qa::Reporter& rep, const std:
         AppConfig zhSet = ctx.cfg; zhSet.uiLanguage = "zh-Hans"; zhSet.theme = "light";
         ctx.settings.show(ctx.hInst, ctx.mainWnd.hwnd(), zhSet, &ctx.modelMgr, [](const AppConfig&) {}, nullptr, &ctx.dictDownloader, []() {});
         bool independentWindow = (ctx.settings.hwnd() != nullptr && GetWindow(ctx.settings.hwnd(), GW_OWNER) == nullptr);
-        ctx.settings.selectTab(2); qa::pumpMessages(160);
+        ctx.settings.selectTab(0); qa::pumpMessages(160);
         bool setGenZh = qa::saveHwndToPng(ctx.settings.hwnd(), outDir + L"\\qa_36_settings_gen_zh.png");
-        ctx.settings.selectTab(1); ctx.settings.selectLibrarySubTabForQa(1); qa::pumpMessages(160);
-        bool setLibZh = qa::saveHwndToPng(ctx.settings.hwnd(), outDir + L"\\qa_37_settings_lib_zh.png");
+        ctx.settings.selectTab(1); qa::pumpMessages(160);
+        bool setLangZh = qa::saveHwndToPng(ctx.settings.hwnd(), outDir + L"\\qa_36c_settings_lang_zh.png");
 
-        ctx.settings.selectTab(0); qa::pumpMessages(100);
-        ctx.settings.openAdvancedModalForQa(true); qa::pumpMessages(200);
-        bool setAdvZh = (ctx.settings.advancedDialogHwnd() != nullptr &&
-                         qa::saveHwndToPng(ctx.settings.advancedDialogHwnd(), outDir + L"\\qa_38_settings_adv_zh.png"));
-        ctx.settings.openAdvancedModalForQa(false); qa::pumpMessages(80);
+        ctx.settings.selectTab(2); qa::pumpMessages(120);
+        ctx.settings.openModelLibraryModalForQa(true);
+        ctx.settings.selectModelLibrarySubTabForQa(1); qa::pumpMessages(200);
+        bool setLibZh = (ctx.settings.modelLibraryDialogHwnd() != nullptr &&
+                         qa::saveHwndToPng(ctx.settings.modelLibraryDialogHwnd(), outDir + L"\\qa_37_settings_lib_zh.png"));
+        ctx.settings.openModelLibraryModalForQa(false); qa::pumpMessages(80);
 
         ctx.settings.selectTab(3); qa::pumpMessages(100);
         ctx.settings.openDictCatalogModalForQa(true); qa::pumpMessages(900);
@@ -140,8 +141,8 @@ void runOnboardingAndSettingsQa(QaAppContext& ctx, qa::Reporter& rep, const std:
         ctx.settings.close(); qa::pumpMessages(60);
 
         rep.check("Settings independent top-level window (not pinned above MainWindow)", independentWindow);
-        rep.check("Localized Settings General, Library, Advanced & Dict Catalog Popup captures (TR + ZH)",
-                  setGenTr && setDictTr && setGenZh && setLibZh && setAdvZh && setDictDlgZh);
+        rep.check("Localized Settings General, Languages, Model Library & Dict Catalog Popup captures (TR + ZH)",
+                  setGenTr && setDictTr && setGenZh && setLangZh && setLibZh && setDictDlgZh);
     }
 
     // 3) Settings Light & Dark + Save & Apply dirty-gating
@@ -156,7 +157,8 @@ void runOnboardingAndSettingsQa(QaAppContext& ctx, qa::Reporter& rep, const std:
         qa::pumpMessages(180);
         bool cleanInitially = !ctx.settings.hasPendingChanges();
         bool noOpSave = !ctx.settings.clickSaveForQa() && applyCount == 0 && ctx.settings.isOpen();
-        rep.check("Settings window (Light, AI & Models) capture",
+        ctx.settings.selectTab(2); qa::pumpMessages(140);
+        rep.check("Settings window (Light, AI Setup) capture",
                   ctx.settings.isOpen() && qa::saveHwndToPng(ctx.settings.hwnd(), outDir + L"\\qa_8_settings_light.png"));
         const int origProv = static_cast<int>(lightSetCfg.ai.effectiveProvider());
         const int altProv = (origProv == 1) ? 0 : 1;
@@ -166,16 +168,13 @@ void runOnboardingAndSettingsQa(QaAppContext& ctx, qa::Reporter& rep, const std:
                   ctx.settings.isOpen() && qa::saveHwndToPng(ctx.settings.hwnd(), outDir + L"\\qa_22_settings_pending_light.png"));
         ctx.settings.selectProviderForQa(origProv); qa::pumpMessages(60);
         bool cleanAfterRevert = !ctx.settings.hasPendingChanges();
-        ctx.settings.selectTab(1); qa::pumpMessages(140);
-        rep.check("Settings window (Light, Model Library) capture",
-                  ctx.settings.isOpen() && qa::saveHwndToPng(ctx.settings.hwnd(), outDir + L"\\qa_19_settings_library_light.png"));
-        ctx.settings.openAdvancedModalForQa(true); qa::pumpMessages(160);
-        HWND advHwnd = ctx.settings.advancedDialogHwnd();
-        rep.check("Settings window (Light, Advanced Modal Native Popup) capture",
-                  ctx.settings.isOpen() && advHwnd != nullptr && qa::saveHwndToPng(advHwnd, outDir + L"\\qa_20_settings_adv_light.png"));
-        ctx.settings.openAdvancedModalForQa(false);
+        ctx.settings.openModelLibraryModalForQa(true); qa::pumpMessages(160);
+        HWND libHwnd = ctx.settings.modelLibraryDialogHwnd();
+        rep.check("Settings window (Light, Model Library Native Popup) capture",
+                  ctx.settings.isOpen() && libHwnd != nullptr && qa::saveHwndToPng(libHwnd, outDir + L"\\qa_19_settings_library_light.png"));
+        ctx.settings.openModelLibraryModalForQa(false);
 
-        ctx.settings.selectTab(0);
+        ctx.settings.selectTab(2);
         ctx.settings.selectProviderForQa(3); qa::pumpMessages(60);
         bool savedProv = ctx.settings.clickSaveForQa() && applyCount == 1 &&
                          lastAppliedCfg.ai.effectiveProvider() == AiProvider::Off &&
@@ -185,44 +184,50 @@ void runOnboardingAndSettingsQa(QaAppContext& ctx, qa::Reporter& rep, const std:
         qa::saveHwndToPng(ctx.settings.hwnd(), outDir + L"\\qa_22b_settings_saved_light.png");
 
         bool origAutoRead = lightSetCfg.autoReadOnHover;
+        ctx.settings.selectTab(1);
         ctx.settings.toggleAutoReadForQa();
-        bool dirtyAfterGen = ctx.settings.hasPendingChanges();
-        bool savedGen = ctx.settings.clickSaveForQa() && applyCount == 2 &&
-                        lastAppliedCfg.autoReadOnHover == !origAutoRead &&
-                        ctx.settings.isOpen() && !ctx.settings.hasPendingChanges();
+        bool dirtyAfterLang = ctx.settings.hasPendingChanges();
+        bool savedLang = ctx.settings.clickSaveForQa() && applyCount == 2 &&
+                         lastAppliedCfg.autoReadOnHover == !origAutoRead &&
+                         ctx.settings.isOpen() && !ctx.settings.hasPendingChanges();
 
         bool origLaunch = lastAppliedCfg.launchAtStartup, origMin = lastAppliedCfg.startMinimized;
-        ctx.settings.selectTab(2);
+        bool origHistory = lastAppliedCfg.historyEnabled;
+        ctx.settings.selectTab(0);
         ctx.settings.toggleLaunchAtStartupForQa();
         ctx.settings.toggleStartMinimizedForQa();
+        ctx.settings.toggleHistoryEnabledForQa();
         qa::pumpMessages(80);
-        bool dirtyAfterStartup = ctx.settings.hasPendingChanges();
-        bool savedStartup = ctx.settings.clickSaveForQa() && applyCount == 3 &&
-                            lastAppliedCfg.launchAtStartup == !origLaunch &&
-                            lastAppliedCfg.startMinimized == !origMin &&
-                            ctx.settings.isOpen() && !ctx.settings.hasPendingChanges();
+        bool dirtyAfterGen = ctx.settings.hasPendingChanges();
+        bool savedGen = ctx.settings.clickSaveForQa() && applyCount == 3 &&
+                        lastAppliedCfg.launchAtStartup == !origLaunch &&
+                        lastAppliedCfg.startMinimized == !origMin &&
+                        lastAppliedCfg.historyEnabled == !origHistory &&
+                        ctx.settings.isOpen() && !ctx.settings.hasPendingChanges();
         qa::pumpMessages(80);
         qa::saveHwndToPng(ctx.settings.hwnd(), outDir + L"\\qa_36b_settings_gen_en_light.png");
 
         rep.check("Save & Apply keeps Settings open and disables when unchanged",
                   cleanInitially && noOpSave && dirtyAfterProv && cleanAfterRevert &&
-                  savedProv && secondSaveNoOp && dirtyAfterGen && savedGen && dirtyAfterStartup && savedStartup,
+                  savedProv && secondSaveNoOp && dirtyAfterLang && savedLang && dirtyAfterGen && savedGen,
                   "clean0=" + std::to_string(cleanInitially) + " noOp=" + std::to_string(noOpSave) +
                   " dirtyP=" + std::to_string(dirtyAfterProv) + " rev=" + std::to_string(cleanAfterRevert) +
                   " saveP=" + std::to_string(savedProv) + " noOp2=" + std::to_string(secondSaveNoOp) +
-                  " dirtyG=" + std::to_string(dirtyAfterGen) + " saveG=" + std::to_string(savedGen) +
-                  " dirtyS=" + std::to_string(dirtyAfterStartup) + " saveS=" + std::to_string(savedStartup));
+                  " dirtyL=" + std::to_string(dirtyAfterLang) + " saveL=" + std::to_string(savedLang) +
+                  " dirtyG=" + std::to_string(dirtyAfterGen) + " saveG=" + std::to_string(savedGen));
 
         ctx.settings.close(); qa::pumpMessages(50);
 
         AppConfig darkSetCfg = ctx.cfg; darkSetCfg.theme = "dark";
         ctx.settings.show(ctx.hInst, ctx.ctrlHwnd, darkSetCfg, &ctx.modelMgr, [](const AppConfig&) {});
-        qa::pumpMessages(180);
-        rep.check("Settings window (Dark, AI & Models) capture",
+        ctx.settings.selectTab(2); qa::pumpMessages(180);
+        rep.check("Settings window (Dark, AI Setup) capture",
                   ctx.settings.isOpen() && qa::saveHwndToPng(ctx.settings.hwnd(), outDir + L"\\qa_16_settings_dark.png"));
-        ctx.settings.selectTab(1); qa::pumpMessages(140);
-        rep.check("Settings window (Dark, Model Library) capture",
-                  ctx.settings.isOpen() && qa::saveHwndToPng(ctx.settings.hwnd(), outDir + L"\\qa_21_settings_library_dark.png"));
+        ctx.settings.openModelLibraryModalForQa(true); qa::pumpMessages(160);
+        rep.check("Settings window (Dark, Model Library Popup) capture",
+                  ctx.settings.isOpen() && ctx.settings.modelLibraryDialogHwnd() != nullptr &&
+                  qa::saveHwndToPng(ctx.settings.modelLibraryDialogHwnd(), outDir + L"\\qa_21_settings_library_dark.png"));
+        ctx.settings.openModelLibraryModalForQa(false);
         ctx.settings.close(); qa::pumpMessages(50);
     }
 }

@@ -87,7 +87,13 @@ void testI18nAndDefaults() {
         StrId::OnbStep4Title, StrId::OnbBtnStart,
         StrId::PopupParagraphOcrLabel, StrId::PopupParagraphOcrOnlyHint,
         StrId::MainSnipRegion, StrId::OnbMacStep2Title, StrId::OnbMacBtnRelaunch,
-        StrId::SetLblTrackpadGesture, StrId::SetToggleUseSystemDict
+        StrId::SetLblTrackpadGesture, StrId::SetToggleUseSystemDict,
+        StrId::SetTabLanguages, StrId::SetHdrLangTitle, StrId::SetHdrLangSub,
+        StrId::SetSecLangDisplay, StrId::SetSecLangLookup, StrId::SetSecAppearanceHistory,
+        StrId::SetToggleHistoryTitle, StrId::SetToggleHistorySub,
+        StrId::SetBtnOpenModelLibrary, StrId::SetModelLibRowSubEmpty, StrId::SetModelLibRowSubFmt,
+        StrId::SetAutoRuntimeReadyFmt, StrId::SetAutoRuntimeDefault,
+        StrId::SetLibDownloadSource, StrId::SetLibSourceMirror
     };
     // Verify all binary-searched i18n override tables remain strictly sorted by StrId!
     {
@@ -154,6 +160,7 @@ void testMultilingualConfigRoundTrip() {
     out.sourceLanguages = { "en", "zh", "tr" };
     out.targetLanguage = "Turkish";
     out.onboardingCompleted = true;
+    out.historyEnabled = false;
     out.dictionaries.clear();
     EXPECT_TRUE(saveConfig(cfgPath, out));
 
@@ -166,7 +173,13 @@ void testMultilingualConfigRoundTrip() {
     EXPECT_EQ(in.sourceLanguages[2], std::string("tr"));
     EXPECT_EQ(in.targetLanguage, std::string("Turkish"));
     EXPECT_TRUE(in.onboardingCompleted);
+    EXPECT_TRUE(!in.historyEnabled);
     EXPECT_TRUE(in.dictionaries.empty());
+
+    out.historyEnabled = true;
+    EXPECT_TRUE(saveConfig(cfgPath, out));
+    EXPECT_TRUE(loadConfig(cfgPath, in));
+    EXPECT_TRUE(in.historyEnabled);
 
     std::wstring legacyPath = tmpDir + L"hoverdict_test_legacy_cfg.json";
     {
@@ -174,8 +187,10 @@ void testMultilingualConfigRoundTrip() {
         ofs << R"({"enabled":true,"target_language":"Simplified Chinese","dictionaries":["dicts/ecdict.hdict"]})";
     }
     AppConfig legacy;
+    legacy.historyEnabled = false;
     EXPECT_TRUE(loadConfig(legacyPath, legacy));
     EXPECT_TRUE(legacy.onboardingCompleted);
+    EXPECT_TRUE(legacy.historyEnabled);
     EXPECT_EQ(legacy.uiLanguage, std::string("auto"));
 
     removeFileIfExistsW(cfgPath);

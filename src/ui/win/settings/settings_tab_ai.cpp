@@ -50,14 +50,19 @@ float SettingsWindow::layoutAiSetupTab(const LayoutMetrics& m, float y) {
             addTarget(ACT_OPEN_VISION_DROP, aiLay_.fVisionPicker.control, false);
             addTarget(ACT_OPEN_TRANS_DROP, aiLay_.fTranslatePicker.control, false);
 
-            aiLay_.fAccelSeg = ui::makeLabeledField(body.take(ui::labeledFieldHeight(ui::kButtonLgH)), ui::kButtonLgH);
-            auto seg = ui::layoutSegmented(aiLay_.fAccelSeg.control, 4);
-            for (int i = 0; i < 4; ++i) addTarget(ACT_ACCEL_SEG, seg.items[i], false, i);
-            aiLay_.accelHwLine = body.take(18.0f, ui::kSpaceSM);
+            // Model Library inset launcher row
+            aiLay_.modelLibBox = body.take(62.0f);
+            ui::HStack libH(ui::insetRect(aiLay_.modelLibBox, 14.0f, 0.0f), 12.0f);
+            aiLay_.modelLibBtn = libH.takeRight(
+                measureBtnW(StrId::SetBtnOpenModelLibrary, 142.0f, 18.0f),
+                ui::kControlH, ui::VAlign::Center);
+            addTarget(ACT_OPEN_MODEL_LIBRARY, aiLay_.modelLibBtn, false);
 
-            ui::HStack actRow(body.take(ui::kControlH, ui::kSpaceLG), ui::kSpaceMD);
+            // Friendly automatic runtime line (no confusing llama.cpp parameters)
+            aiLay_.autoRuntimeLine = body.take(18.0f, ui::kSpaceSM);
+
+            ui::HStack actRow(body.take(ui::kControlH, ui::kSpaceMD), ui::kSpaceMD);
             addTarget(ACT_BUILTIN_TEST, actRow.takeLeft(measureBtnW(StrId::SetBtnTestConn, 118.0f, 16.0f), ui::kControlH), false);
-            addTarget(ACT_GOTO_LIBRARY_CATALOG, actRow.takeRight(measureBtnW(StrId::SetBtnDownloadModels, 148.0f, 16.0f), ui::kControlH), false);
         } else if (activeProvider_ == AiProvider::ExternalLocal) {
             const float extInH = ui::kControlH;
             const float extFieldH = ui::labeledFieldHeight(extInH);
@@ -77,7 +82,8 @@ float SettingsWindow::layoutAiSetupTab(const LayoutMetrics& m, float y) {
             aiLay_.fExtTransModel = ui::makeLabeledField(r2[1], extInH);
 
             aiLay_.fExtApiKey = ui::makeLabeledField(body.take(extFieldH), extInH);
-            ui::HStack actRow(body.take(ui::kControlH, 12.0f), ui::kSpaceMD);
+            addTarget(ACT_TOGGLE_EXT_VISION, body.take(28.0f, ui::kSpaceSM), false);
+            ui::HStack actRow(body.take(ui::kControlH, 10.0f), ui::kSpaceMD);
             addTarget(ACT_EXT_TEST, actRow.takeLeft(measureBtnW(StrId::SetBtnTestConn, 118.0f, 16.0f), ui::kControlH), false);
         } else if (activeProvider_ == AiProvider::CloudApi) {
             ui::HStack presetRow(body.take(30.0f), ui::kSpaceSM);
@@ -90,6 +96,7 @@ float SettingsWindow::layoutAiSetupTab(const LayoutMetrics& m, float y) {
             aiLay_.fCloudModel  = ui::makeLabeledField(r2[0], kInputH);
             aiLay_.fCloudApiKey = ui::makeLabeledField(r2[1], kInputH);
 
+            addTarget(ACT_TOGGLE_CLOUD_VISION, body.take(28.0f, ui::kSpaceSM), false);
             ui::HStack actRow(body.take(ui::kControlH), ui::kSpaceMD);
             addTarget(ACT_CLOUD_TEST, actRow.takeLeft(measureBtnW(StrId::SetBtnTestConn, 118.0f, 16.0f), ui::kControlH), false);
         } else {
@@ -179,41 +186,36 @@ void SettingsWindow::renderAiSetupTab(const ui::UiPainter& p, const LayoutMetric
         p.drawLabeledPicker(aiLay_.fTranslatePicker, trW(uiLang_, StrId::SetLblTranslateModel), tTitle, tSub,
                             isDropdownOpen(DropdownKind::TranslateModel), isTargetHovered(ACT_OPEN_TRANS_DROP));
 
-        p.drawVCentered(trW(uiLang_, StrId::SetLblHwAccel), ui::text::fieldLabel(), aiLay_.fAccelSeg.label, p.br.sec.Get());
-        p.drawSegmented(collectSegments(ACT_ACCEL_SEG, 4), accelIdx_,
-                        { trW(uiLang_, StrId::Auto), L"GPU", L"NPU", trW(uiLang_, StrId::SetAccelCpuOnly) });
-
-        std::wstring hwLine = formatHwSummaryLocalized(uiLang_, hwInv_);
-        ID2D1Brush* hwBr = p.br.muted.Get();
-        if (accelIdx_ == 3) {
-            hwLine = trW(uiLang_, StrId::SetHwModeCpuNote);
-            hwBr = p.br.sec.Get();
-        } else if (accelIdx_ == 2 && hwInv_.probed && !hwInv_.hasRuntimeNpu()) {
-            hwLine += L" \x00B7 " + trW(uiLang_, StrId::SetHwModeNpuMissing);
-            hwBr = p.br.warning.Get();
-        } else if (accelIdx_ == 1 && hwInv_.probed && !hwInv_.hasRuntimeGpu()) {
-            hwLine = trW(uiLang_, StrId::SetHwModeGpuMissing);
-            hwBr = p.br.warning.Get();
+        // Model Library popup launcher row
+        p.drawBox(aiLay_.modelLibBox, ui::kRadiusInset, p.br.inset.Get(), p.br.insetBorder.Get());
+        {
+            RectF libTextR{ aiLay_.modelLibBox.left + 14.0f, aiLay_.modelLibBox.top + 10.0f,
+                            aiLay_.modelLibBtn.left - 12.0f, aiLay_.modelLibBox.bottom - 10.0f };
+            ui::TwoLineSlot libLines = ui::layoutTwoLines(libTextR, 20.0f, 16.0f, 3.0f);
+            p.drawVCentered(trW(uiLang_, StrId::SetTabModelLibrary), ui::text::cardTitle(), libLines.line1, p.br.primary.Get());
+            std::wstring libSub = installedModels_.empty()
+                ? trW(uiLang_, StrId::SetModelLibRowSubEmpty)
+                : trFmtW(uiLang_, StrId::SetModelLibRowSubFmt,
+                         std::to_wstring(installedModels_.size()),
+                         utf8ToWide(formatBytesHuman(totalStorageBytes_)));
+            p.drawVCentered(libSub, ui::text::caption(), libLines.line2, p.br.muted.Get());
+            p.drawPrimaryBtn(aiLay_.modelLibBtn, trW(uiLang_, StrId::SetBtnOpenModelLibrary),
+                             isTargetHovered(ACT_OPEN_MODEL_LIBRARY));
         }
-        p.drawVCentered(hwLine, ui::text::caption(), aiLay_.accelHwLine, hwBr);
 
-        RectF testR{}, dlR{};
+        // Automatic hardware & runtime summary
+        p.drawVCentered(formatAutoHwSummaryLocalized(uiLang_, hwInv_), ui::text::caption(),
+                        aiLay_.autoRuntimeLine, p.br.muted.Get());
+
         for (const auto& t : targets_) {
-            if (t.kind == ACT_BUILTIN_TEST) testR = t.rect;
-            else if (t.kind == ACT_GOTO_LIBRARY_CATALOG) dlR = t.rect;
-        }
-        if (!testR.empty()) {
-            p.drawSecondaryBtn(testR, trW(uiLang_, StrId::SetBtnTestConn), isTargetHovered(ACT_BUILTIN_TEST));
-            if (!builtinStatusText_.empty()) {
-                float rightLim = dlR.empty() ? (m.ix + m.innerW) : (dlR.left - 12.0f);
-                p.drawVCentered(builtinStatusText_, ui::text::caption(),
-                                { testR.right + 12.0f, testR.top, rightLim, testR.bottom },
-                                noticeBrush(p, builtinStatusKind_));
+            if (t.kind == ACT_BUILTIN_TEST) {
+                p.drawSecondaryBtn(t.rect, trW(uiLang_, StrId::SetBtnTestConn), isTargetHovered(ACT_BUILTIN_TEST));
+                if (!builtinStatusText_.empty()) {
+                    p.drawVCentered(builtinStatusText_, ui::text::caption(),
+                                    { t.rect.right + 12.0f, t.rect.top, m.ix + m.innerW, t.rect.bottom },
+                                    noticeBrush(p, builtinStatusKind_));
+                }
             }
-        }
-        if (!dlR.empty()) {
-            p.drawSecondaryBtn(dlR, trW(uiLang_, StrId::SetBtnDownloadModels),
-                               isTargetHovered(ACT_GOTO_LIBRARY_CATALOG), true, false, true);
         }
     } else if (activeProvider_ == AiProvider::ExternalLocal) {
         p.drawSectionLabel(aiLay_.cfgSecHdr, trW(uiLang_, StrId::SetSecExternalCfg));
@@ -223,6 +225,8 @@ void SettingsWindow::renderAiSetupTab(const ui::UiPainter& p, const LayoutMetric
                 p.drawSecondaryBtn(t.rect, ep[t.index].label, isTargetHovered(ACT_EXT_PRESET, t.index));
             } else if (t.kind == ACT_EXT_AUTO_DETECT) {
                 p.drawSecondaryBtn(t.rect, trW(uiLang_, StrId::SetBtnAutoDetect), isTargetHovered(ACT_EXT_AUTO_DETECT), true, false, true);
+            } else if (t.kind == ACT_TOGGLE_EXT_VISION) {
+                p.drawToggle(t.rect, extVisionOn_, isTargetHovered(ACT_TOGGLE_EXT_VISION), trW(uiLang_, StrId::DlgAdvToggleVision));
             } else if (t.kind == ACT_EXT_TEST) {
                 p.drawSecondaryBtn(t.rect, trW(uiLang_, StrId::SetBtnTestConn), isTargetHovered(ACT_EXT_TEST));
                 const bool hasSt = !externalStatusText_.empty();
@@ -242,6 +246,8 @@ void SettingsWindow::renderAiSetupTab(const ui::UiPainter& p, const LayoutMetric
         for (const auto& t : targets_) {
             if (t.kind == ACT_CLOUD_PRESET && t.index >= 0 && t.index < static_cast<int>(cp.size())) {
                 p.drawSecondaryBtn(t.rect, cp[t.index].label, isTargetHovered(ACT_CLOUD_PRESET, t.index));
+            } else if (t.kind == ACT_TOGGLE_CLOUD_VISION) {
+                p.drawToggle(t.rect, cloudVisionOn_, isTargetHovered(ACT_TOGGLE_CLOUD_VISION), trW(uiLang_, StrId::DlgAdvToggleVision));
             } else if (t.kind == ACT_CLOUD_TEST) {
                 p.drawSecondaryBtn(t.rect, trW(uiLang_, StrId::SetBtnTestConn), isTargetHovered(ACT_CLOUD_TEST));
                 const bool hasSt = !cloudStatusText_.empty();
@@ -280,22 +286,16 @@ bool SettingsWindow::handleAiSetupAction(const ClickTarget& ct) {
         case ACT_OPEN_VISION_DROP: openDropdown(DropdownKind::VisionModel, aiLay_.fVisionPicker.control); return true;
         case ACT_OPEN_TRANS_DROP:  openDropdown(DropdownKind::TranslateModel, aiLay_.fTranslatePicker.control); return true;
 
-        case ACT_ACCEL_SEG:
-            if (ct.index >= 0 && ct.index <= 3 && ct.index != accelIdx_) {
-                accelIdx_ = ct.index;
-                workingCfg_.ai.managedLlama.accelMode = accelIdxToMode(accelIdx_);
-                footerNotice_.clear();
-                InvalidateRect(hwnd_, nullptr, FALSE);
-            }
+        case ACT_TOGGLE_EXT_VISION:
+            extVisionOn_ = !extVisionOn_;
+            footerNotice_.clear();
+            InvalidateRect(hwnd_, nullptr, FALSE);
             return true;
 
-        case ACT_GOTO_LIBRARY_CATALOG:
-            activeTab_ = Tab::Library;
-            librarySubTab_ = 1;
-            dropdown_.close();
-            scrollY_ = 0.0f;
-            refreshInstalledModels();
-            relayoutAndRepaint();
+        case ACT_TOGGLE_CLOUD_VISION:
+            cloudVisionOn_ = !cloudVisionOn_;
+            footerNotice_.clear();
+            InvalidateRect(hwnd_, nullptr, FALSE);
             return true;
 
         case ACT_BUILTIN_TEST:

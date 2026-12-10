@@ -1,11 +1,9 @@
 #include "ui/win/settings_window.h"
-#include "ui/win/settings/advanced_settings_dialog.h"
 #include "ui/win/settings/dict_catalog_dialog.h"
-#include "ui/win/settings/model_dialogs.h"
+#include "ui/win/settings/model_library_dialog.h"
 #include "ui/settings_presets.h"
 #include "common/utf8.h"
 
-#include <shellapi.h>
 #include <windowsx.h>
 #include <algorithm>
 #include <cmath>
@@ -31,16 +29,14 @@ SettingsWindow::~SettingsWindow() {
 }
 
 void SettingsWindow::waitForBackgroundTasks() {
-    if (deleteThread_.joinable()) deleteThread_.join();
+    if (modelLibDlg_) modelLibDlg_->waitForBackgroundTasks();
 }
 
-HWND SettingsWindow::advancedDialogHwnd() const { return advDlg_ ? advDlg_->hwnd() : nullptr; }
+HWND SettingsWindow::modelLibraryDialogHwnd() const { return modelLibDlg_ ? modelLibDlg_->hwnd() : nullptr; }
 HWND SettingsWindow::dictCatalogDialogHwnd() const { return dictDlg_ ? dictDlg_->hwnd() : nullptr; }
 
 void SettingsWindow::closeAllChildDialogs() {
-    if (advDlg_) { advDlg_->close(); advDlg_.reset(); }
-    if (manualDlg_) { manualDlg_->close(); manualDlg_.reset(); }
-    if (deleteDlg_) { deleteDlg_->close(); deleteDlg_.reset(); }
+    if (modelLibDlg_) { modelLibDlg_->close(); modelLibDlg_.reset(); }
     if (dictDlg_) { dictDlg_->close(); dictDlg_.reset(); }
 }
 
@@ -70,7 +66,7 @@ void SettingsWindow::selectTab(int tabIndex) {
     activeTab_ = static_cast<Tab>(tabIndex);
     dropdown_.close();
     scrollY_ = 0.0f;
-    if (activeTab_ == Tab::Library) refreshInstalledModels();
+    if (activeTab_ == Tab::AiSetup) refreshInstalledModels();
     relayoutAndRepaint();
 }
 
@@ -80,16 +76,15 @@ void SettingsWindow::selectProviderForQa(int providerIndex) {
     }
 }
 
-void SettingsWindow::selectLibrarySubTabForQa(int subTab) {
-    if (subTab < 0 || subTab > 2) return;
-    librarySubTab_ = subTab;
-    scrollY_ = 0.0f;
-    relayoutAndRepaint();
+void SettingsWindow::openModelLibraryModalForQa(bool open) {
+    if (open) openModelLibraryDialog();
+    else if (modelLibDlg_) { modelLibDlg_->close(); modelLibDlg_.reset(); }
 }
 
-void SettingsWindow::openAdvancedModalForQa(bool open) {
-    if (open) openAdvancedDialog();
-    else if (advDlg_) { advDlg_->close(); advDlg_.reset(); }
+void SettingsWindow::selectModelLibrarySubTabForQa(int subTab) {
+    if (modelLibDlg_ && modelLibDlg_->isOpen()) {
+        modelLibDlg_->selectSubTabForQa(subTab);
+    }
 }
 
 void SettingsWindow::openDictCatalogModalForQa(bool open) {
@@ -106,6 +101,7 @@ bool SettingsWindow::clickSaveForQa() {
 void SettingsWindow::toggleAutoReadForQa() { handleClickTarget({ ACT_TOGGLE_AUTOREAD }); }
 void SettingsWindow::toggleLaunchAtStartupForQa() { handleClickTarget({ ACT_TOGGLE_LAUNCH_STARTUP }); }
 void SettingsWindow::toggleStartMinimizedForQa() { handleClickTarget({ ACT_TOGGLE_START_MINIMIZED }); }
+void SettingsWindow::toggleHistoryEnabledForQa() { handleClickTarget({ ACT_TOGGLE_HISTORY }); }
 
 void SettingsWindow::updateThemeVisuals() {
     std::string pref = (themeIdx_ == 1) ? "dark" : (themeIdx_ == 2 ? "light" : "auto");
@@ -148,10 +144,8 @@ void SettingsWindow::show(HINSTANCE hInst,
         modelMgr_ = ownedModelMgr_.get();
     }
 
-    activeTab_ = Tab::AiSetup;
-    librarySubTab_ = 0;
+    activeTab_ = Tab::General;
     dropdown_.close();
-    catalogFilter_ = 0;
     scrollY_ = 0.0f;
     hoveredTargetIdx_ = -1;
     trackingMouseLeave_ = false;
@@ -159,10 +153,6 @@ void SettingsWindow::show(HINSTANCE hInst,
     builtinStatusText_.clear();  builtinStatusKind_ = 0;
     externalStatusText_.clear(); externalStatusKind_ = 0;
     cloudStatusText_.clear();    cloudStatusKind_ = 0;
-    marketBusy_ = false;
-    marketStatus_.clear();       marketStatusKind_ = 0;
-    marketSearchHits_.clear();
-    marketInspect_ = {};
     footerNotice_.clear();       footerNoticeKind_ = 0;
     suppressEditChange_ = false;
     deletedActiveModel_ = false;
@@ -174,16 +164,7 @@ void SettingsWindow::show(HINSTANCE hInst,
     if (!appIcons_.bigIcon && !appIcons_.smallIcon) appIcons_.load(hInst_);
 
     mailbox_ = std::make_shared<AsyncMailbox<AsyncMsg>>(WM_APP_SETTINGS_ASYNC);
-    auto mb = mailbox_;
-    modelMgr_->setProgressObserver([mb](const DownloadStateSnapshot& snap) {
-        AsyncMsg m;
-        m.type = AsyncMsg::Type::DownloadUpdate;
-        m.ok = snap.ok;
-        m.dlSnap = snap;
-        mb->postCoalesced(std::move(m), [&](const AsyncMsg& prev) {
-            return prev.type == AsyncMsg::Type::DownloadUpdate && prev.dlSnap.active && snap.active;
-        });
-    });
+    rebindModelManagerObserver();
     rebindDictDownloaderObserver();
 
     WNDCLASSEXW wc{};
@@ -241,8 +222,7 @@ void SettingsWindow::createEditControls() {
         { &edExtApiKey_,     IDE_EXT_KEY,         ES_PASSWORD, L"" },
         { &edCloudEndpoint_, IDE_CLOUD_ENDPOINT,  0,           L"https://api.openai.com/v1/chat/completions" },
         { &edCloudModel_,    IDE_CLOUD_MODEL,     0,           L"gpt-4o-mini" },
-        { &edCloudApiKey_,   IDE_CLOUD_KEY,       ES_PASSWORD, L"sk-..." },
-        { &edMarketQuery_,   IDE_MARKET_QUERY,    0,           L"" }
+        { &edCloudApiKey_,   IDE_CLOUD_KEY,       ES_PASSWORD, L"sk-..." }
     };
     for (const auto& s : specs) *s.slot = editHost_.createEdit(s.id, s.style, s.cue);
     updateEditCueBanners();
@@ -252,13 +232,12 @@ void SettingsWindow::updateEditCueBanners() {
     editHost_.setCue(edExtTransEp_,    trW(uiLang_, StrId::CueExtTransEp));
     editHost_.setCue(edExtTransModel_, trW(uiLang_, StrId::CueExtTransModel));
     editHost_.setCue(edExtApiKey_,     trW(uiLang_, StrId::CueOptional));
-    editHost_.setCue(edMarketQuery_,   trW(uiLang_, StrId::CueMarketQuery));
 }
 
 void SettingsWindow::destroyEditControls() {
     editHost_.destroyEdits();
     edHoldMs_ = edExtEndpoint_ = edExtModel_ = edExtTransEp_ = edExtTransModel_ = edExtApiKey_ = nullptr;
-    edCloudEndpoint_ = edCloudModel_ = edCloudApiKey_ = edMarketQuery_ = nullptr;
+    edCloudEndpoint_ = edCloudModel_ = edCloudApiKey_ = nullptr;
 }
 
 // =============================================================================
@@ -293,95 +272,48 @@ std::vector<ui::SegmentItem> SettingsWindow::collectSegments(int actionKind, int
 // Native child modal dialogs
 // =============================================================================
 
-void SettingsWindow::openAdvancedDialog() {
+void SettingsWindow::openModelLibraryDialog() {
     closeDropdown();
-    if (!hwnd_) return;
-    if (advDlg_ && advDlg_->isOpen()) { SetForegroundWindow(advDlg_->hwnd()); return; }
+    if (!hwnd_ || !modelMgr_) return;
+    if (modelLibDlg_ && modelLibDlg_->isOpen()) { SetForegroundWindow(modelLibDlg_->hwnd()); return; }
 
-    if (activeProvider_ == AiProvider::ExternalLocal) saveExternalEditsToConfig();
-    else if (activeProvider_ == AiProvider::CloudApi) saveCloudEditsToConfig();
-
-    AppConfig preview = buildFinalConfig();
-    AdvancedSettingsDraft draft;
-    draft.llama = workingCfg_.ai.managedLlama;
-    draft.llama.accelMode = accelIdxToMode(accelIdx_);
-    if (draft.llama.serverExe.empty()) draft.llama.serverExe = "runtime/llama-server.exe";
-    draft.visionEnabled = (activeProvider_ == AiProvider::CloudApi) ? workingCfg_.ai.cloudVisionEnabled
-                        : (activeProvider_ == AiProvider::ExternalLocal ? workingCfg_.ai.externalVisionEnabled
-                                                                        : workingCfg_.ai.visionEnabled);
-    draft.timeoutMs = workingCfg_.ai.timeoutMs;
-    draft.hfMirrorUrl = workingCfg_.ai.hfMirrorUrl;
-    draft.hfToken = workingCfg_.ai.hfToken;
-    draft.activeProvider = activeProvider_;
-    draft.activeProviderLabel = wideToUtf8(providerDisplayNameLocalized(uiLang_, activeProvider_));
-    draft.testEndpoint = preview.ai.effectivePrimaryEndpoint();
-    draft.testModel = preview.ai.effectivePrimaryModel();
-    draft.testApiKey = preview.ai.effectivePrimaryApiKey();
-
-    const bool initialVision = draft.visionEnabled;
-    advDlg_ = std::make_unique<AdvancedSettingsDialog>();
-    advDlg_->show(
-        hInst_, hwnd_, dark_, draft, hwInv_,
-        [this, initialVision](const AdvancedSettingsDraft& res) {
-            auto normExe = [](const std::string& s) { return s.empty() ? std::string("runtime/llama-server.exe") : s; };
-            bool exeChanged = (normExe(res.llama.serverExe) != normExe(workingCfg_.ai.managedLlama.serverExe));
-            workingCfg_.ai.managedLlama = res.llama;
-            if (res.visionEnabled != initialVision) {
-                if (activeProvider_ == AiProvider::CloudApi) workingCfg_.ai.cloudVisionEnabled = res.visionEnabled;
-                else if (activeProvider_ == AiProvider::ExternalLocal) workingCfg_.ai.externalVisionEnabled = res.visionEnabled;
-                else workingCfg_.ai.visionEnabled = res.visionEnabled;
+    modelLibDlg_ = std::make_unique<ModelLibraryDialog>();
+    modelLibDlg_->show(
+        hInst_, hwnd_, dark_, uiLang_, modelMgr_, savedCfg_,
+        workingCfg_.ai.hfMirrorUrl, workingCfg_.ai.hfToken,
+        [this](const std::string& deletedModelId) {
+            if (!deletedModelId.empty()) {
+                std::string prevVid = modelMgr_ ? modelMgr_->matchActiveVisionId(savedCfg_, installedModels_) : savedCfg_.ai.activeVisionModelId;
+                std::string prevTid = modelMgr_ ? modelMgr_->matchActiveTranslateId(savedCfg_, installedModels_) : savedCfg_.ai.activeTranslateModelId;
+                if (deletedModelId == prevVid || deletedModelId == prevTid ||
+                    deletedModelId == savedCfg_.ai.activeVisionModelId ||
+                    deletedModelId == savedCfg_.ai.activeTranslateModelId) {
+                    deletedActiveModel_ = true;
+                }
+                if (selectedVisionId_ == deletedModelId) selectedVisionId_.clear();
+                if (selectedTranslateId_ == deletedModelId) selectedTranslateId_.clear();
             }
-            workingCfg_.ai.timeoutMs = res.timeoutMs;
-            workingCfg_.ai.hfMirrorUrl = res.hfMirrorUrl;
-            workingCfg_.ai.hfToken = res.hfToken;
-
-            accelIdx_ = accelModeToIdx(res.llama.accelMode);
-            if (activeProvider_ == AiProvider::BuiltinLocal) applyBuiltinSelectionToWorkingConfig();
-            if (exeChanged) { hwInv_ = {}; startHardwareProbe(); }
-            footerNotice_.clear();
-            relayoutAndRepaint();
-        },
-        [this]() { if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE); },
-        uiLang_);
-}
-
-void SettingsWindow::openAddManualDialog() {
-    closeDropdown();
-    if (!hwnd_) return;
-    if (manualDlg_ && manualDlg_->isOpen()) { SetForegroundWindow(manualDlg_->hwnd()); return; }
-
-    manualDlg_ = std::make_unique<AddManualModelDialog>();
-    manualDlg_->show(
-        hInst_, hwnd_, dark_,
-        [this](const std::string& name, const std::string& mp, const std::string& mm,
-               ModelRole role, bool isDedicatedMt, std::string& outErr) -> bool {
-            if (!modelMgr_) { outErr = "Model manager unavailable"; return false; }
-            std::string newId;
-            if (!modelMgr_->addManualModel(name, mp, mm, role, isDedicatedMt, newId, outErr)) return false;
             refreshInstalledModels();
-            footerNotice_ = trW(uiLang_, StrId::SetFooterAddedManual);
-            footerNoticeKind_ = 2;
+            if (selectedVisionId_.empty()) {
+                for (const auto& inst : installedModels_) {
+                    if (inst.hasVision()) { selectedVisionId_ = inst.id; break; }
+                }
+            }
+            if (activeProvider_ == AiProvider::BuiltinLocal) applyBuiltinSelectionToWorkingConfig();
             relayoutAndRepaint();
-            return true;
         },
-        nullptr, uiLang_);
-}
-
-void SettingsWindow::openConfirmDeleteDialog(const InstalledModel& model) {
-    closeDropdown();
-    if (!hwnd_) return;
-    if (deleteDlg_ && deleteDlg_->isOpen()) { SetForegroundWindow(deleteDlg_->hwnd()); return; }
-
-    deleteDlg_ = std::make_unique<ConfirmDeleteDialog>();
-    deleteDlg_->show(
-        hInst_, hwnd_, dark_, model,
-        [this, model](bool deleteFilesOnDisk, std::string& outErr) -> bool {
-            if (!modelMgr_) { outErr = "Model manager unavailable"; return false; }
-            if (deleteBusy_) { outErr = "Another model deletion is already in progress"; return false; }
-            startAsyncModelDelete(model, deleteFilesOnDisk);
-            return true;
+        [this](const std::string& mirrorUrl) {
+            workingCfg_.ai.hfMirrorUrl = mirrorUrl;
+            footerNotice_.clear();
+            if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
         },
-        nullptr, uiLang_);
+        onBeforeDelete_,
+        [this]() {
+            rebindModelManagerObserver();
+            if (modelMgr_) dlSnap_ = modelMgr_->downloadState();
+            refreshInstalledModels();
+            relayoutAndRepaint();
+        });
 }
 
 void SettingsWindow::openDictCatalogDialog() {
@@ -424,16 +356,11 @@ void SettingsWindow::handleClickTarget(const ClickTarget& ct) {
         case ACT_NAV_TAB:
             if (ct.index >= 0 && ct.index <= 3) selectTab(ct.index);
             return;
-        case ACT_SIDEBAR_STORAGE: selectTab(1); return;
-        case ACT_OPEN_ADVANCED: openAdvancedDialog(); return;
-        case ACT_OPEN_ADD_MANUAL: openAddManualDialog(); return;
-        case ACT_OPEN_DICT_CATALOG: openDictCatalogDialog(); return;
-        case ACT_OPEN_MODELS_FOLDER:
-            if (modelMgr_) {
-                std::wstring dir = modelMgr_->modelsDir();
-                CreateDirectoryW(dir.c_str(), nullptr);
-                ShellExecuteW(hwnd_, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-            }
+        case ACT_OPEN_MODEL_LIBRARY:
+            openModelLibraryDialog();
+            return;
+        case ACT_OPEN_DICT_CATALOG:
+            openDictCatalogDialog();
             return;
         case ACT_SAVE: {
             if (!hasPendingChanges()) return;
@@ -467,8 +394,7 @@ void SettingsWindow::handleClickTarget(const ClickTarget& ct) {
     }
 
     if (handleAiSetupAction(ct)) return;
-    if (handleLibraryAction(ct)) return;
-    handleGeneralOrDictAction(ct);
+    handleGeneralLangOrDictAction(ct);
 }
 
 LRESULT SettingsWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -490,7 +416,7 @@ LRESULT SettingsWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
         case WM_CREATE:
             editHost_.attach(hwnd_, hInst_, {
-                [this](HWND e) { if (e == edMarketQuery_) startMarketLookup(); },
+                nullptr,
                 [this]() { if (dropdown_.isOpen()) closeDropdown(); else if (hwnd_) DestroyWindow(hwnd_); },
                 [this]() { if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE); }
             });
@@ -499,7 +425,7 @@ LRESULT SettingsWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
 
         case WM_COMMAND:
-            if (HIWORD(wParam) == EN_CHANGE && LOWORD(wParam) != IDE_MARKET_QUERY &&
+            if (HIWORD(wParam) == EN_CHANGE &&
                 (activeTab_ == Tab::AiSetup || activeTab_ == Tab::General)) {
                 if (!suppressEditChange_) {
                     footerNotice_.clear();
@@ -647,8 +573,7 @@ LRESULT SettingsWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 { aiLay_.fExtApiKey.control, edExtApiKey_ },
                 { aiLay_.fCloudEndpoint.control, edCloudEndpoint_ },
                 { aiLay_.fCloudModel.control, edCloudModel_ },
-                { aiLay_.fCloudApiKey.control, edCloudApiKey_ },
-                { libLay_.edMarketQuery, edMarketQuery_ }
+                { aiLay_.fCloudApiKey.control, edCloudApiKey_ }
             }, x, ys);
             return 0;
         }

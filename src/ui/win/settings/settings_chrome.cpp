@@ -14,20 +14,23 @@ namespace {
 
 void drawSidebarIcon(ID2D1RenderTarget* rt, int tabIdx, float cx, float cy, ID2D1Brush* br) {
     if (tabIdx == 0) {
-        rt->DrawLine(D2D1::Point2F(cx, cy - 6.0f), D2D1::Point2F(cx, cy + 6.0f), br, 1.4f);
-        rt->DrawLine(D2D1::Point2F(cx - 6.0f, cy), D2D1::Point2F(cx + 6.0f, cy), br, 1.4f);
-        rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 3.0f, 3.0f), br, 1.25f);
-    } else if (tabIdx == 1) {
-        rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cx - 6.0f, cy - 5.5f, cx + 6.0f, cy - 1.0f), 1.5f, 1.5f), br, 1.3f);
-        rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cx - 6.0f, cy + 1.0f, cx + 6.0f, cy + 5.5f), 1.5f, 1.5f), br, 1.3f);
-        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx + 3.0f, cy - 3.25f), 1.0f, 1.0f), br);
-        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx + 3.0f, cy + 3.25f), 1.0f, 1.0f), br);
-    } else if (tabIdx == 2) {
+        // General: sliders
         rt->DrawLine(D2D1::Point2F(cx - 6.0f, cy - 3.5f), D2D1::Point2F(cx + 6.0f, cy - 3.5f), br, 1.3f);
         rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx - 2.0f, cy - 3.5f), 2.1f, 2.1f), br);
         rt->DrawLine(D2D1::Point2F(cx - 6.0f, cy + 3.5f), D2D1::Point2F(cx + 6.0f, cy + 3.5f), br, 1.3f);
         rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx + 2.5f, cy + 3.5f), 2.1f, 2.1f), br);
+    } else if (tabIdx == 1) {
+        // Languages: globe
+        rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 6.0f, 6.0f), br, 1.25f);
+        rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 2.8f, 6.0f), br, 1.1f);
+        rt->DrawLine(D2D1::Point2F(cx - 5.8f, cy), D2D1::Point2F(cx + 5.8f, cy), br, 1.1f);
+    } else if (tabIdx == 2) {
+        // AI Setup: spark/node
+        rt->DrawLine(D2D1::Point2F(cx, cy - 6.0f), D2D1::Point2F(cx, cy + 6.0f), br, 1.4f);
+        rt->DrawLine(D2D1::Point2F(cx - 6.0f, cy), D2D1::Point2F(cx + 6.0f, cy), br, 1.4f);
+        rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 3.0f, 3.0f), br, 1.25f);
     } else {
+        // Offline Dictionaries: book
         rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cx - 5.5f, cy - 6.0f, cx + 5.5f, cy + 6.0f), 1.8f, 1.8f), br, 1.3f);
         rt->DrawLine(D2D1::Point2F(cx - 2.2f, cy - 6.0f), D2D1::Point2F(cx - 2.2f, cy + 6.0f), br, 1.2f);
     }
@@ -140,7 +143,6 @@ void SettingsWindow::handleDropdownPick(int idx) {
         const auto& presets = shortcutPresets();
         if (sIdx >= 0 && sIdx < static_cast<int>(presets.size())) {
             shortcutIdx_ = sIdx;
-            prefetchOn_ = (presets[sIdx].vks.size() >= 2);
             footerNotice_.clear();
         }
     } else if (kind == DropdownKind::ParaDrag) {
@@ -209,27 +211,20 @@ void SettingsWindow::computeLayout() {
     LayoutMetrics m = computeMetrics();
     targets_.clear();
     aiLay_ = {};
-    libLay_ = {};
     genLay_ = {};
+    langLay_ = {};
     dictLay_ = {};
 
-    // 1) Sidebar navigation stack + bottom storage card
+    // 1) Sidebar navigation stack (General, Languages, AI Setup, Dictionaries)
     {
         ui::VStack navStack(12.0f, kTitleBarH + 16.0f, sidebarW_ - 24.0f, 4.0f);
         for (int i = 0; i < 4; ++i) addTarget(ACT_NAV_TAB, navStack.take(36.0f), true, i);
-        rSidebarStorage_ = { 12.0f, clientH_ - 64.0f, sidebarW_ - 12.0f, clientH_ - 12.0f };
-        addTarget(ACT_SIDEBAR_STORAGE, rSidebarStorage_, true);
     }
 
     // 2) Header row
     {
         ui::HStack hdrRow({ m.cardLeft, kTitleBarH, clientW_ - kBodyPadX, kHeaderH }, 10.0f);
-        if (activeTab_ == Tab::AiSetup) {
-            addTarget(ACT_OPEN_ADVANCED, hdrRow.takeRight(measureBtnW(StrId::SetBtnAdvanced, 128.0f, 16.0f), ui::kControlH, ui::VAlign::Center), true, 1);
-        } else if (activeTab_ == Tab::Library) {
-            addTarget(ACT_OPEN_ADD_MANUAL, hdrRow.takeRight(measureBtnW(StrId::SetBtnAddLocal, 108.0f, 16.0f), ui::kControlH, ui::VAlign::Center), true, 0);
-            addTarget(ACT_OPEN_MODELS_FOLDER, hdrRow.takeRight(measureBtnW(StrId::SetBtnOpenFolder, 98.0f, 16.0f), ui::kControlH, ui::VAlign::Center), true, 0);
-        } else if (activeTab_ == Tab::Dictionaries) {
+        if (activeTab_ == Tab::Dictionaries) {
             if (dictDownloader_) {
                 addTarget(ACT_OPEN_DICT_CATALOG, hdrRow.takeRight(measureBtnW(StrId::SetBtnBrowseDicts, 136.0f, 16.0f), ui::kControlH, ui::VAlign::Center), true, 0);
                 addTarget(ACT_DICT_ADD, hdrRow.takeRight(measureBtnW(StrId::SetBtnAddDict, 108.0f, 16.0f), ui::kControlH, ui::VAlign::Center), true, 0);
@@ -240,7 +235,7 @@ void SettingsWindow::computeLayout() {
         rHeaderTitleArea_ = hdrRow.takeRemaining();
     }
 
-    // 3) Sticky footer row
+    // 3) Sticky footer row (Windows Save & Apply / Cancel convention)
     {
         ui::HStack footRow({ m.cardLeft, m.footerTop, clientW_ - kBodyPadX, clientH_ }, 10.0f);
         float saveW = measureBtnW(StrId::SaveAndApply, 114.0f, 18.0f);
@@ -252,10 +247,10 @@ void SettingsWindow::computeLayout() {
 
     // 4) Tab scrollable body
     float y = kHeaderH + ui::kSpaceXL;
-    if (activeTab_ == Tab::AiSetup)      y = layoutAiSetupTab(m, y);
-    else if (activeTab_ == Tab::Library) y = layoutLibraryTab(m, y);
-    else if (activeTab_ == Tab::General) y = layoutGeneralTab(m, y);
-    else                                 y = layoutDictionariesTab(m, y);
+    if (activeTab_ == Tab::General)        y = layoutGeneralTab(m, y);
+    else if (activeTab_ == Tab::Languages) y = layoutLanguagesTab(m, y);
+    else if (activeTab_ == Tab::AiSetup)   y = layoutAiSetupTab(m, y);
+    else                                   y = layoutDictionariesTab(m, y);
 
     bodyContentH_ = std::max(0.0f, y - kHeaderH);
     float viewH = std::max(80.0f, m.footerTop - kHeaderH);
@@ -287,7 +282,6 @@ void SettingsWindow::positionNativeEdits() {
     placeDoc(edCloudEndpoint_, aiLay_.fCloudEndpoint.control, cloudVis);
     placeDoc(edCloudModel_,    aiLay_.fCloudModel.control,    cloudVis);
     placeDoc(edCloudApiKey_,   aiLay_.fCloudApiKey.control,   cloudVis);
-    placeDoc(edMarketQuery_,   libLay_.edMarketQuery,         activeTab_ == Tab::Library && librarySubTab_ == 2);
 }
 
 // =============================================================================
@@ -315,10 +309,10 @@ void SettingsWindow::renderToDC(HDC targetDc) {
     p.rt->PushAxisAlignedClip(D2D1::RectF(m.contentX + 1.0f, kHeaderH + 1.0f, clientW_, m.footerTop),
                               D2D1_ANTIALIAS_MODE_ALIASED);
     p.rt->SetTransform(D2D1::Matrix3x2F::Translation(0.0f, -scrollY_));
-    if (activeTab_ == Tab::AiSetup)      renderAiSetupTab(p, m);
-    else if (activeTab_ == Tab::Library) renderLibraryTab(p, m);
-    else if (activeTab_ == Tab::General) renderGeneralTab(p, m);
-    else                                 renderDictionariesTab(p, m);
+    if (activeTab_ == Tab::General)        renderGeneralTab(p, m);
+    else if (activeTab_ == Tab::Languages) renderLanguagesTab(p, m);
+    else if (activeTab_ == Tab::AiSetup)   renderAiSetupTab(p, m);
+    else                                   renderDictionariesTab(p, m);
     p.rt->SetTransform(D2D1::Matrix3x2F::Identity());
     p.rt->PopAxisAlignedClip();
 
@@ -335,7 +329,7 @@ void SettingsWindow::renderSidebar(const ui::UiPainter& p) const {
                       L"HoverDict", trW(uiLang_, StrId::Settings), dpiScale_, chrome_.isActive(), 16.0f);
 
     static const StrId kNavIds[4] = {
-        StrId::SetTabAiSetup, StrId::SetTabModelLibrary, StrId::SetTabGeneral, StrId::SetTabDictionaries
+        StrId::SetTabGeneral, StrId::SetTabLanguages, StrId::SetTabAiSetup, StrId::SetTabDictionaries
     };
     for (const auto& t : targets_) {
         if (!t.sticky || t.kind != ACT_NAV_TAB || t.index < 0 || t.index > 3) continue;
@@ -355,26 +349,13 @@ void SettingsWindow::renderSidebar(const ui::UiPainter& p) const {
                         { nr.left + 38.0f, nr.top, nr.right - 10.0f, nr.bottom },
                         sel ? p.br.primary.Get() : p.br.sec.Get());
     }
-
-    if (!rSidebarStorage_.empty()) {
-        bool hov = isTargetHovered(ACT_SIDEBAR_STORAGE);
-        p.drawBox(rSidebarStorage_, ui::kRadiusInset,
-                  hov ? p.br.ctrlHover.Get() : p.br.surface.Get(),
-                  hov ? p.br.accentBd.Get() : p.br.border.Get());
-        ui::TwoLineSlot lines = ui::layoutTwoLines(ui::insetRect(rSidebarStorage_, 12.0f, 8.0f), 14.0f, 16.0f, 4.0f);
-        p.drawVCentered(trW(uiLang_, StrId::SetLocalStorage), ui::text::section(), lines.line1, p.br.muted.Get());
-        std::wstring countLbl = utf8ToWide(formatBytesHuman(totalStorageBytes_)) + L" \x00B7 " +
-                                std::to_wstring(installedModels_.size()) + L" " +
-                                trW(uiLang_, installedModels_.size() == 1 ? StrId::SetModelSingular : StrId::SetModelPlural);
-        p.drawVCentered(countLbl, ui::text::caption(true), lines.line2, p.br.primary.Get());
-    }
 }
 
 void SettingsWindow::renderHeader(const ui::UiPainter& p, const LayoutMetrics& m) const {
     static const std::pair<StrId, StrId> kTabHdr[4] = {
-        { StrId::SetHdrAiTitle,   StrId::SetHdrAiSub },
-        { StrId::SetHdrLibTitle,  StrId::SetHdrLibSub },
         { StrId::SetHdrGenTitle,  StrId::SetHdrGenSub },
+        { StrId::SetHdrLangTitle, StrId::SetHdrLangSub },
+        { StrId::SetHdrAiTitle,   StrId::SetHdrAiSub },
         { StrId::SetHdrDictTitle, StrId::SetHdrDictSub }
     };
     const auto& hdrIds = kTabHdr[static_cast<int>(activeTab_)];
@@ -385,10 +366,7 @@ void SettingsWindow::renderHeader(const ui::UiPainter& p, const LayoutMetrics& m
     for (const auto& t : targets_) {
         if (!t.sticky || t.rect.top < kTitleBarH || t.rect.top >= kHeaderH) continue;
         bool hov = isTargetHovered(t.kind, t.index);
-        if (t.kind == ACT_OPEN_ADVANCED && t.rect.left > sidebarW_) p.drawSecondaryBtn(t.rect, trW(uiLang_, StrId::SetBtnAdvanced), hov);
-        else if (t.kind == ACT_OPEN_ADD_MANUAL) p.drawPrimaryBtn(t.rect, trW(uiLang_, StrId::SetBtnAddLocal), hov);
-        else if (t.kind == ACT_OPEN_MODELS_FOLDER) p.drawSecondaryBtn(t.rect, trW(uiLang_, StrId::SetBtnOpenFolder), hov);
-        else if (t.kind == ACT_OPEN_DICT_CATALOG) p.drawPrimaryBtn(t.rect, trW(uiLang_, StrId::SetBtnBrowseDicts), hov);
+        if (t.kind == ACT_OPEN_DICT_CATALOG) p.drawPrimaryBtn(t.rect, trW(uiLang_, StrId::SetBtnBrowseDicts), hov);
         else if (t.kind == ACT_DICT_ADD) {
             if (dictDownloader_) p.drawSecondaryBtn(t.rect, trW(uiLang_, StrId::SetBtnAddDict), hov);
             else p.drawPrimaryBtn(t.rect, trW(uiLang_, StrId::SetBtnAddDict), hov);

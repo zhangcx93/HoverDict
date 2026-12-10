@@ -65,7 +65,7 @@ static constexpr LocaleRow kLocaleTable[] = {
     { StrId::SetWindowTitle, { "HoverDict 設定", "HoverDict 설정", "Configuración de HoverDict", "Paramètres HoverDict", "HoverDict Einstellungen", "Настройки HoverDict", "إعدادات HoverDict", "Configurações do HoverDict", "Impostazioni HoverDict" } },
     { StrId::SetTabAiSetup, { "AI設定", "AI 설정", "IA", "IA", "KI-Einrichtung", "Настройка ИИ", "إعداد الذكاء", "IA", "IA" } },
     { StrId::SetTabModelLibrary, { "モデル管理", "모델 라이브러리", "Modelos", "Modèles", "Modelle", "Модели", "النماذج", "Modelos", "Modelli" } },
-    { StrId::SetTabGeneral, { "一般と言語", "일반 및 언어", "General e idiomas", "Général et langues", "Allgemein & Sprachen", "Общие и языки", "عام واللغات", "Geral e idiomas", "Generale e lingue" } },
+    { StrId::SetTabGeneral, { "一般", "일반", "General", "Général", "Allgemein", "Общие", "عام", "Geral", "Generale" } },
     { StrId::SetTabDictionaries, { "辞書", "사전", "Diccionarios", "Dictionnaires", "Wörterbücher", "Словари", "القواميس", "Dicionários", "Dizionari" } },
     { StrId::SetSecStartup, { "起動設定", "시작 설정", "INICIO", "DÉMARRAGE", "AUTOSTART", "АВТОЗАПУСК", "بدء التشغيل", "INICIALIZAÇÃO", "AVVIO" } },
     { StrId::SetToggleLaunchStartupTitle, { "Windows 起動時に自動起動", "Windows 시작 시 자동 실행", "Iniciar con Windows", "Lancer au démarrage de Windows", "Mit Windows starten", "Запускать вместе с Windows", "التشغيل عند بدء Windows", "Iniciar com o Windows", "Avvia con Windows" } },
@@ -123,6 +123,9 @@ static constexpr LocaleRow kLocaleTable[] = {
     { StrId::MainGenerateAiBtn, { "AI 解説を生成", "AI 설명 생성", "Generar explicación con IA", "Générer une explication IA", "KI-Erklärung erzeugen", "Создать пояснение ИИ", "إنشاء شرح بالذكاء الاصطناعي", "Gerar explicação com IA", "Genera spiegazione IA" } },
     { StrId::MainCapturedContext, { "取得した文脈", "캡처된 문맥", "Contexto capturado", "Contexte capturé", "Erfasster Kontext", "Контекст", "السياق الملتقط", "Contexto capturado", "Contesto catturato" } },
     { StrId::MainTimeJustNow, { "今", "방금", "ahora", "à l'inst.", "jetzt", "сейчас", "الآن", "agora", "ora" } },
+    { StrId::SetTabLanguages, { "言語", "언어", "Idiomas", "Langues", "Sprachen", "Языки", "اللغات", "Idiomas", "Lingue" } },
+    { StrId::SetToggleHistoryTitle, { "検索履歴を保存", "검색 기록 저장", "Guardar historial", "Enregistrer l'historique", "Verlauf speichern", "Сохранять историю", "حفظ سجل البحث", "Salvar histórico", "Salva cronologia" } },
+    { StrId::SetBtnOpenModelLibrary, { "モデル管理...", "모델 라이브러리...", "Biblioteca de modelos...", "Modèles...", "Modellbibliothek...", "Библиотека моделей...", "مكتبة النماذج...", "Biblioteca de modelos...", "Libreria modelli..." } },
 };
 
 const LocaleRow* localeTableData() { return kLocaleTable; }

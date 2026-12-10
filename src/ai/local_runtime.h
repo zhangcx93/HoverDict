@@ -44,13 +44,15 @@ struct HardwareAccelInventory {
     }
     bool hasSystemNpu() const { return !systemNpuNames.empty(); }
 
+    int bestGpuIndex() const;
+
     std::string primaryGpuId() const {
-        for (const auto& d : runtimeDevices) if (d.isGpu) return d.id;
-        return {};
+        int idx = bestGpuIndex();
+        return (idx >= 0 && static_cast<size_t>(idx) < runtimeDevices.size()) ? runtimeDevices[static_cast<size_t>(idx)].id : std::string{};
     }
     std::string primaryGpuDesc() const {
-        for (const auto& d : runtimeDevices) if (d.isGpu) return d.description;
-        return {};
+        int idx = bestGpuIndex();
+        return (idx >= 0 && static_cast<size_t>(idx) < runtimeDevices.size()) ? runtimeDevices[static_cast<size_t>(idx)].description : std::string{};
     }
     std::string primaryNpuId() const {
         for (const auto& d : runtimeDevices) if (d.isNpu) return d.id;
@@ -76,6 +78,7 @@ struct ResolvedAccelLaunch {
 };
 
 // Pure helpers exposed for unit testing
+void applyIdealManagedLlamaDefaults(ManagedLlamaConfig& m);
 std::vector<ComputeDeviceInfo> parseLlamaListDevicesOutput(const std::string& output);
 std::vector<std::string> detectSystemNpuDevices();
 bool shouldProbeHardwareBeforeLaunch(const ManagedLlamaConfig& cfg, bool hasCachedInventory);

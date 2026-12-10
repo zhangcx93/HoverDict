@@ -185,6 +185,7 @@ bool loadConfig(const std::wstring& path, AppConfig& cfg) {
     readEnum(root, "trackpad_lookup_gesture", cfg.trackpadLookupGesture, { "quicklook", "force_click", "off" });
     cfg.launchAtStartup = root.get("launch_at_startup").asBool(cfg.launchAtStartup);
     cfg.startMinimized = root.get("start_minimized").asBool(cfg.startMinimized);
+    cfg.historyEnabled = root.get("history_enabled").asBool(true);
 
     if (root.get("source_languages").isArray()) {
         std::vector<std::string> srcs;
@@ -331,6 +332,7 @@ bool saveConfig(const std::wstring& path, const AppConfig& cfg) {
     root["trackpad_lookup_gesture"] = cfg.trackpadLookupGesture;
     root["launch_at_startup"] = cfg.launchAtStartup;
     root["start_minimized"] = cfg.startMinimized;
+    root["history_enabled"] = cfg.historyEnabled;
 
     JsonValue srcLangs = JsonValue::array();
     for (const auto& sl : cfg.sourceLanguages) if (!sl.empty()) srcLangs.push_back(sl);

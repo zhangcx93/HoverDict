@@ -93,14 +93,14 @@ void AppServices::attachOrchestrator(IScreenCapture* capture,
         capture, ocr, &cjkGlyphMatcher_, &dictMgr_, popup, wordHighlight, cfg,
         postUiEvent_,
         [this, cfg](uint64_t reqId, const OcrHit& hit, const DictEntry& entry, const ScreenContext& ctx) {
-            if (!cfg) return;
+            if (!cfg || !cfg->historyEnabled || !historyEnabled_) return;
             if (uint64_t id = history_.recordHoverOffline(reqId, hit, entry, ctx, cfg->targetLanguage); id != 0) {
                 saveHistoryAsync();
                 if (onHistoryUpdated_) onHistoryUpdated_(id, true);
             }
         },
         [this, cfg](uint64_t reqId, const AiExplainResult& ai, const DictEntry* correctedDict, const ScreenContext& ctx) {
-            if (!cfg) return;
+            if (!cfg || !cfg->historyEnabled || !historyEnabled_) return;
             const size_t beforeCnt = history_.size();
             if (uint64_t id = history_.updateHoverAi(reqId, ai, correctedDict, ctx, cfg->targetLanguage); id != 0) {
                 saveHistoryAsync();
@@ -108,7 +108,8 @@ void AppServices::attachOrchestrator(IScreenCapture* capture,
                 if (onHistoryUpdated_) onHistoryUpdated_(id, createdNew);
             }
         },
-        [this](uint64_t reqId, const std::vector<WordAlignment>& alignments) {
+        [this, cfg](uint64_t reqId, const std::vector<WordAlignment>& alignments) {
+            if (!cfg || !cfg->historyEnabled || !historyEnabled_) return;
             if (uint64_t id = history_.updateHoverAlignments(reqId, alignments); id != 0) {
                 saveHistoryAsync();
                 if (onHistoryUpdated_) onHistoryUpdated_(id, false);
@@ -164,22 +165,33 @@ void AppServices::shutdownCore(bool persistHistory) {
     modelMgr_.cancelDownload();
     localRuntime_.requestStop();
     stopWorkers();
-    if (persistHistory && !historyPath_.empty()) {
+    if (persistHistory && historyEnabled_ && !historyPath_.empty()) {
         history_.saveToFile(historyPath_);
     }
     localRuntime_.stopManagedLlama();
     httpResetConnectionPool();
 }
 
+void AppServices::setHistoryEnabled(bool enabled) {
+    if (historyEnabled_ == enabled) return;
+    historyEnabled_ = enabled;
+    if (!historyEnabled_) {
+        // Clear in-memory history without touching/wiping the file on disk.
+        history_.clear();
+    } else if (history_.empty() && !historyPath_.empty()) {
+        history_.loadFromFile(historyPath_);
+    }
+}
+
 void AppServices::initHistoryPath(std::string pathUtf8, bool loadExisting) {
     historyPath_ = std::move(pathUtf8);
-    if (loadExisting && !historyPath_.empty()) {
+    if (loadExisting && historyEnabled_ && !historyPath_.empty()) {
         history_.loadFromFile(historyPath_);
     }
 }
 
 void AppServices::saveHistoryAsync() {
-    if (historyPath_.empty()) return;
+    if (!historyEnabled_ || historyPath_.empty()) return;
     JsonValue snap = history_.serializeToJson();
     std::string path = historyPath_;
     bgWorker_.submit([path = std::move(path), snap = std::move(snap)](const std::atomic<bool>&) {
@@ -189,12 +201,14 @@ void AppServices::saveHistoryAsync() {
 
 uint64_t AppServices::recordManualSearch(uint64_t reqId, const std::string& query, bool isSentence,
                                          const DictEntry* dict, const std::string& targetLang) {
+    if (!historyEnabled_) return 0;
     uint64_t id = history_.recordManualSearch(reqId, query, isSentence, dict, targetLang);
     if (id != 0) saveHistoryAsync();
     return id;
 }
 
 void AppServices::bindManualAiToItem(uint64_t reqId, uint64_t itemId) {
+    if (!historyEnabled_) return;
     history_.bindManualAiRequestToItem(reqId, itemId);
 }
 
@@ -410,7 +424,8 @@ void AppServices::dispatchUiEvent(UiEvent ev, const AppConfig& cfg, const UiDisp
                                           [this](const std::string& w) { return dictMgr_.lookup(w); });
                     updatedPtr = &updatedDict;
                 }
-                if (history_.updateManualAi(ev.ai->requestId, ev.ai->result, updatedPtr, cfg.targetLanguage) != 0) {
+                if (cfg.historyEnabled && historyEnabled_ &&
+                    history_.updateManualAi(ev.ai->requestId, ev.ai->result, updatedPtr, cfg.targetLanguage) != 0) {
                     saveHistoryAsync();
                 }
                 if (cbs.onMainAiResult) cbs.onMainAiResult(ev.ai->requestId, ev.ai->result);

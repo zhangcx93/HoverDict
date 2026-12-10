@@ -1,0 +1,153 @@
+#pragma once
+
+#include "ai/model_manager.h"
+#include "common/i18n.h"
+#include "common/types.h"
+#include "ui/win/settings/model_dialogs.h"
+#include "ui/win/settings/native_modal_dialog.h"
+#include "ui/win/settings/settings_widgets.h"
+
+#include <atomic>
+#include <functional>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace hoverdict {
+
+// Real native Win32 modal popup for the Model Library (launched from AI Setup -> Built-in Local).
+class ModelLibraryDialog : public NativeModalDialogBase {
+public:
+    using ModelsChangedCallback = std::function<void(const std::string& deletedModelId)>;
+    using MirrorChangedCallback = std::function<void(const std::string& mirrorUrl)>;
+    using BeforeDeleteCallback  = std::function<void(const InstalledModel& model)>;
+
+    ~ModelLibraryDialog() override;
+
+    bool show(HINSTANCE hInst,
+              HWND owner,
+              bool dark,
+              UiLang uiLang,
+              ModelManager* modelMgr,
+              const AppConfig& savedCfg,
+              const std::string& hfMirrorUrl,
+              const std::string& hfToken,
+              ModelsChangedCallback onModelsChanged,
+              MirrorChangedCallback onMirrorChanged,
+              BeforeDeleteCallback onBeforeDelete,
+              ClosedCallback onClosed);
+
+    void waitForBackgroundTasks();
+    void selectSubTabForQa(int subTab);
+
+private:
+    struct AsyncMsg {
+        enum class Type {
+            MarketSearch, MarketInspect, DownloadUpdate, DeleteDone
+        } type = Type::DownloadUpdate;
+
+        bool ok = false;
+        std::string text;
+        std::string deletedModelId;
+        std::string deletedDisplayName;
+        uint64_t freedBytes = 0;
+        bool deletedFilesOnDisk = false;
+        std::vector<MarketSearchHit> searchHits;
+        MarketRepoInspect inspect;
+        DownloadStateSnapshot dlSnap;
+    };
+
+    struct InstalledRowLayout {
+        int installedIdx = 0;
+        RectF rowRect{}, deleteBtnRect{};
+        bool isInUseVision = false, isInUseTranslate = false;
+    };
+
+    struct CatalogCardLayout {
+        int catalogIdx = 0;
+        RectF cardRect{}, actionBtnRect{}, progressBarRect{};
+        bool isInstalled = false, isDownloading = false, isInUseVision = false, isInUseTranslate = false;
+        uint64_t installedBytes = 0;
+    };
+
+    struct MarketRowLayout {
+        int index = 0;
+        RectF rowRect{}, btnRect{};
+    };
+
+    void onCreateControls() override;
+    void onDestroyControls() override;
+    void onComputeLayout() override;
+    void onPositionEdits() override;
+    void onRender(const ui::UiPainter& p) override;
+    void onClickTarget(const ClickTarget& ct) override;
+    bool onClickEditFrame(float x, float y) override;
+    void onEditEnter(HWND editHwnd) override;
+    void onMouseWheel(int delta) override;
+    void onAsyncWake() override;
+
+    void addBodyTarget(int kind, const RectF& r, int idx = -1);
+    void refreshInstalledModels();
+    const InstalledModel* findInstalledById(const std::string& id) const;
+    void openAddManualDialog();
+    void openConfirmDeleteDialog(const InstalledModel& model);
+    void startAsyncModelDelete(const InstalledModel& model, bool deleteFilesOnDisk);
+    void startOfficialDownload(const OfficialModelSpec& spec);
+    void startMarketLookup();
+    void startMarketInspect(const std::string& repoId, const std::string& quantHint);
+    void startMarketDownload();
+
+    ModelManager* modelMgr_ = nullptr;
+    AppConfig savedCfg_;
+    std::string hfMirrorUrl_;
+    std::string hfToken_;
+    int mirrorIdx_ = 0; // 0 = Hugging Face, 1 = hf-mirror.com
+
+    ModelsChangedCallback onModelsChanged_;
+    MirrorChangedCallback onMirrorChanged_;
+    BeforeDeleteCallback onBeforeDelete_;
+
+    std::shared_ptr<settings_ui::AsyncMailbox<AsyncMsg>> mailbox_;
+    std::unique_ptr<AddManualModelDialog> manualDlg_;
+    std::unique_ptr<ConfirmDeleteDialog> deleteDlg_;
+
+    int subTab_ = 0; // 0 = Installed, 1 = Official Catalog, 2 = Hugging Face
+    int catalogFilter_ = 0; // 0 = All, 1 = Vision, 2 = Translators
+
+    std::vector<InstalledModel> installedModels_;
+    uint64_t totalStorageBytes_ = 0;
+    uint64_t freeDiskBytes_ = 0;
+    DownloadStateSnapshot dlSnap_;
+
+    bool marketBusy_ = false;
+    std::wstring marketStatus_;
+    int marketStatusKind_ = 0;
+    std::vector<MarketSearchHit> marketSearchHits_;
+    MarketRepoInspect marketInspect_;
+    int selectedQuantIdx_ = 0;
+
+    std::wstring noticeText_;
+    int noticeKind_ = 0;
+
+    float scrollY_ = 0.0f;
+    float maxScrollY_ = 0.0f;
+    float bodyContentH_ = 0.0f;
+
+    HWND edMarketQuery_ = nullptr;
+
+    RectF rHeaderStorage_{}, rSubTabs_{}, rMirrorSeg_{}, rBodyView_{}, rFooterNotice_{};
+    RectF rInstalledCard_{}, rInstalledSecRow_{}, rInstalledNote_{}, rInstalledEmpty_{};
+    RectF rCatalogHdrRow_{}, rCatalogFilterSeg_{};
+    RectF rMarketCard_{}, rMarketSec_{}, rMarketSub_{}, rEdMarketQuery_{}, rMarketStatus_{};
+    RectF rMarketInspectHdr_{}, rMarketDownloadBtn_{};
+    RectF rMarketLookupBtn_{}, rMarketCancelDlBtn_{};
+    std::vector<InstalledRowLayout> installedRows_;
+    std::vector<CatalogCardLayout> catalogCards_;
+    std::vector<MarketRowLayout> marketHitRows_, marketQuantRows_;
+
+    std::atomic<bool> deleteBusy_{ false };
+    std::thread deleteThread_;
+};
+
+} // namespace hoverdict

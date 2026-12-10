@@ -33,39 +33,24 @@ enum EditId : int {
     IDE_EXT_KEY,
     IDE_CLOUD_ENDPOINT,
     IDE_CLOUD_MODEL,
-    IDE_CLOUD_KEY,
-    IDE_MARKET_QUERY
+    IDE_CLOUD_KEY
 };
 
 enum ActionKind : int {
     ACT_NONE = 0,
     ACT_NAV_TAB,
-    ACT_SIDEBAR_STORAGE,
-    ACT_OPEN_ADVANCED,
-    ACT_OPEN_ADD_MANUAL,
-    ACT_OPEN_MODELS_FOLDER,
     ACT_SELECT_PROVIDER,
     ACT_OPEN_VISION_DROP,
     ACT_OPEN_TRANS_DROP,
-    ACT_ACCEL_SEG,
-    ACT_GOTO_LIBRARY_CATALOG,
+    ACT_OPEN_MODEL_LIBRARY,
     ACT_BUILTIN_TEST,
     ACT_EXT_PRESET,
     ACT_EXT_AUTO_DETECT,
     ACT_EXT_TEST,
+    ACT_TOGGLE_EXT_VISION,
     ACT_CLOUD_PRESET,
     ACT_CLOUD_TEST,
-    ACT_LIB_SUBTAB,
-    ACT_CATALOG_FILTER,
-    ACT_CATALOG_DOWNLOAD,
-    ACT_CATALOG_CANCEL_DL,
-    ACT_INSTALLED_DELETE,
-    ACT_MARKET_LOOKUP,
-    ACT_MARKET_INSPECT_HIT,
-    ACT_MARKET_SELECT_QUANT,
-    ACT_MARKET_TOGGLE_VISION,
-    ACT_MARKET_TOGGLE_MT,
-    ACT_MARKET_DOWNLOAD,
+    ACT_TOGGLE_CLOUD_VISION,
     ACT_SHORTCUT_DROP,
     ACT_TOGGLE_PARA_ENABLED,
     ACT_PARA_DRAG_DROP,
@@ -75,7 +60,8 @@ enum ActionKind : int {
     ACT_TARGET_LANG_DROP,
     ACT_THEME_SEG,
     ACT_TTS_ACCENT_SEG,
-    ACT_TOGGLE_PREFETCH,
+    ACT_TOGGLE_HISTORY,
+    ACT_TOGGLE_HIGHLIGHT_WORD,
     ACT_TOGGLE_LAUNCH_STARTUP,
     ACT_TOGGLE_START_MINIMIZED,
     ACT_TOGGLE_AUTOREAD,
@@ -214,6 +200,27 @@ inline std::wstring formatHwSummaryLocalized(UiLang lang, const HardwareAccelInv
         npuPart = trW(lang, StrId::SetHwNpuNone);
     }
     return gpuPart + L"  \x00B7  " + npuPart;
+}
+
+// Friendly, non-technical automatic runtime status for everyday users (no raw Vulkan0/MTL0/NPU jargon).
+inline std::wstring formatAutoHwSummaryLocalized(UiLang lang, const HardwareAccelInventory& inv) {
+    if (!inv.probed) return trW(lang, StrId::SetAutoRuntimeDefault);
+    auto cleanName = [](std::string d) {
+        size_t lp = d.find('(');
+        if (lp != std::string::npos && lp > 2) d = trimAscii(d.substr(0, lp));
+        return d;
+    };
+    if (inv.hasRuntimeGpu()) {
+        std::string nm = cleanName(inv.primaryGpuDesc());
+        if (nm.empty()) nm = "GPU";
+        return trFmtW(lang, StrId::SetAutoRuntimeReadyFmt, utf8ToWide(nm));
+    }
+    if (inv.hasRuntimeNpu()) {
+        std::string nm = cleanName(inv.primaryNpuDesc());
+        if (nm.empty()) nm = "NPU";
+        return trFmtW(lang, StrId::SetAutoRuntimeReadyFmt, utf8ToWide(nm));
+    }
+    return trFmtW(lang, StrId::SetAutoRuntimeReadyFmt, L"CPU");
 }
 
 inline int accelModeToIdx(const std::string& mode) {

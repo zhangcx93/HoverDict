@@ -16,11 +16,6 @@ std::string normOrDefault(const std::string& s, const char* def) {
     return t.empty() ? std::string(def) : t;
 }
 
-std::string normFlashAttn(const std::string& s) {
-    std::string f = toLowerAscii(trimAscii(s));
-    return (f == "on" || f == "off") ? f : std::string("auto");
-}
-
 int clampHoldMs(int raw) {
     return std::max(50, std::min(2000, raw > 0 ? raw : 200));
 }
@@ -77,16 +72,6 @@ std::vector<std::string> normSourceLangs(const std::vector<std::string>& raw) {
     return out;
 }
 
-bool managedLlamaDiffers(const ManagedLlamaConfig& a, const ManagedLlamaConfig& b) {
-    return accelIdxToMode(accelModeToIdx(a.accelMode)) != accelIdxToMode(accelModeToIdx(b.accelMode)) ||
-           a.gpuLayers != b.gpuLayers || a.ctxSize != b.ctxSize ||
-           a.port != b.port || a.translatePort != b.translatePort ||
-           trimAscii(a.accelDevice) != trimAscii(b.accelDevice) ||
-           normFlashAttn(a.flashAttn) != normFlashAttn(b.flashAttn) ||
-           a.cpuThreads != b.cpuThreads ||
-           normOrDefault(a.serverExe, "runtime/llama-server.exe") != normOrDefault(b.serverExe, "runtime/llama-server.exe");
-}
-
 bool externalProfileDiffers(const AiConfig& a, const AiConfig& b) {
     return normOrDefault(a.externalEndpoint, "http://127.0.0.1:11434/v1/chat/completions") !=
                normOrDefault(b.externalEndpoint, "http://127.0.0.1:11434/v1/chat/completions") ||
@@ -112,14 +97,6 @@ void SettingsWindow::refreshInstalledModels() {
     if (!modelMgr_) return;
     installedModels_ = modelMgr_->scanInstalledModels();
     totalStorageBytes_ = modelMgr_->totalManagedStorageBytes(installedModels_);
-
-    freeDiskBytes_ = 0;
-    ULARGE_INTEGER avail{};
-    std::wstring dir = modelMgr_->modelsDir();
-    if ((!dir.empty() && GetDiskFreeSpaceExW(dir.c_str(), &avail, nullptr, nullptr)) ||
-        GetDiskFreeSpaceExW(utf8ToWide(getExeDirUtf8()).c_str(), &avail, nullptr, nullptr)) {
-        freeDiskBytes_ = avail.QuadPart;
-    }
 
     if (!selectedVisionId_.empty() && !findInstalledById(selectedVisionId_)) selectedVisionId_.clear();
     if (!selectedTranslateId_.empty() && !findInstalledById(selectedTranslateId_)) selectedTranslateId_.clear();
@@ -166,9 +143,10 @@ void SettingsWindow::populateFromConfig(const AppConfig& cfg) {
     paraDragIdx_ = findParaDragIdx(cfg.paragraphDragVks);
     paraShortcutIdx_ = findParaShortcutIdx(cfg.paragraphShortcutVks);
     ui::setEditTextUtf8(edHoldMs_, std::to_string(cfg.holdMs));
-    prefetchOn_ = cfg.shouldPrefetchOnPress();
     launchAtStartup_ = cfg.launchAtStartup;
     startMinimized_ = cfg.startMinimized;
+    historyEnabled_ = cfg.historyEnabled;
+    highlightWord_ = cfg.highlightPickedWord;
     themeIdx_ = (cfg.theme == "dark") ? 1 : (cfg.theme == "light" ? 2 : 0);
     autoRead_ = cfg.autoReadOnHover;
     autoDismiss_ = cfg.autoDismissOnLeave;
@@ -187,7 +165,8 @@ void SettingsWindow::populateFromConfig(const AppConfig& cfg) {
     selectedDictIdx_ = dicts_.empty() ? -1 : 0;
 
     activeProvider_ = cfg.ai.effectiveProvider();
-    accelIdx_ = accelModeToIdx(cfg.ai.managedLlama.accelMode);
+    extVisionOn_ = cfg.ai.externalVisionEnabled;
+    cloudVisionOn_ = cfg.ai.cloudVisionEnabled;
 
     selectedVisionId_ = modelMgr_ ? modelMgr_->matchActiveVisionId(cfg, installedModels_) : cfg.ai.activeVisionModelId;
     selectedTranslateId_ = modelMgr_ ? modelMgr_->matchActiveTranslateId(cfg, installedModels_) : cfg.ai.activeTranslateModelId;
@@ -237,11 +216,8 @@ void SettingsWindow::saveCloudEditsToConfig() {
 }
 
 void SettingsWindow::applyBuiltinSelectionToWorkingConfig() {
-    bool keepVisionPref = workingCfg_.ai.visionEnabled;
     ModelManager::applyLocalModelSelection(workingCfg_, findInstalledById(selectedVisionId_),
                                            findInstalledById(selectedTranslateId_));
-    if (!keepVisionPref) workingCfg_.ai.visionEnabled = false;
-    workingCfg_.ai.managedLlama.accelMode = accelIdxToMode(accelIdx_);
 }
 
 AppConfig SettingsWindow::buildDraftConfig() const {
@@ -254,6 +230,8 @@ AppConfig SettingsWindow::buildDraftConfig() const {
     cfg.ai.cloudEndpoint             = readEditOr(edCloudEndpoint_, cfg.ai.cloudEndpoint);
     cfg.ai.cloudModel                = readEditOr(edCloudModel_,    cfg.ai.cloudModel);
     cfg.ai.cloudApiKey               = readEditOr(edCloudApiKey_,   cfg.ai.cloudApiKey);
+    cfg.ai.externalVisionEnabled     = extVisionOn_;
+    cfg.ai.cloudVisionEnabled        = cloudVisionOn_;
 
     const auto& presets = shortcutPresets();
     if (shortcutIdx_ >= 0 && shortcutIdx_ < static_cast<int>(presets.size())) cfg.shortcutVks = presets[shortcutIdx_].vks;
@@ -271,8 +249,6 @@ AppConfig SettingsWindow::buildDraftConfig() const {
     int rawHold = edHoldMs_ ? std::atoi(ui::getEditTextUtf8(edHoldMs_).c_str()) : savedCfg_.holdMs;
     cfg.holdMs = clampHoldMs(rawHold);
 
-    bool autoDef = (cfg.shortcutVks.size() >= 2);
-    cfg.prefetchMode = (prefetchOn_ == autoDef) ? "auto" : (prefetchOn_ ? "on" : "off");
     cfg.theme = (themeIdx_ == 1) ? "dark" : (themeIdx_ == 2 ? "light" : "auto");
 
     const auto& uiLangs = uiLanguagePresets();
@@ -285,11 +261,12 @@ AppConfig SettingsWindow::buildDraftConfig() const {
     cfg.ttsAccent = (ttsAccentIdx_ == 1) ? "uk" : "us";
     cfg.launchAtStartup = launchAtStartup_;
     cfg.startMinimized = startMinimized_;
+    cfg.historyEnabled = historyEnabled_;
+    cfg.highlightPickedWord = highlightWord_;
     cfg.autoReadOnHover = autoRead_;
     cfg.autoDismissOnLeave = autoDismiss_;
     cfg.dictionaries = dictPaths();
 
-    cfg.ai.managedLlama.accelMode = accelIdxToMode(accelIdx_);
     cfg.ai.provider = aiProviderToString(activeProvider_);
 
     if (activeProvider_ == AiProvider::Off) {
@@ -308,11 +285,8 @@ AppConfig SettingsWindow::buildDraftConfig() const {
                         (!cfg.ai.externalTranslateEndpoint.empty() && cfg.ai.externalTranslateEndpoint != cfg.ai.externalEndpoint));
         cfg.ai.mode = isSplit ? "local_split" : "local_vlm";
     } else {
-        bool keepVisionPref = cfg.ai.visionEnabled;
         ModelManager::applyLocalModelSelection(cfg, findInstalledById(selectedVisionId_),
                                                findInstalledById(selectedTranslateId_));
-        if (!keepVisionPref) cfg.ai.visionEnabled = false;
-        cfg.ai.managedLlama.accelMode = accelIdxToMode(accelIdx_);
     }
     return cfg;
 }
@@ -339,7 +313,6 @@ std::string SettingsWindow::describePipelineUtf8(const AppConfig& cfg, bool isDr
         return srv + " \xC2\xB7 " + m;
     }
 
-    std::string acc = wideToUtf8(accelDisplayTagLocalized(uiLang_, cfg.ai.managedLlama.accelMode));
     std::string vmName, tmName;
     if (isDraft) {
         if (const auto* vm = findInstalledById(selectedVisionId_)) vmName = vm->displayName;
@@ -355,8 +328,8 @@ std::string SettingsWindow::describePipelineUtf8(const AppConfig& cfg, bool isDr
     if (vmName.empty()) {
         return bi + " \xC2\xB7 " + std::string(trUtf8(uiLang_, isDraft ? StrId::SetPipeNoVisionInstalled : StrId::SetPipeNoModelInstalled));
     }
-    if (!tmName.empty() && tmName != vmName) return bi + " \xC2\xB7 " + vmName + " + " + tmName + " (" + acc + ")";
-    return bi + " \xC2\xB7 " + vmName + " (" + acc + ")";
+    if (!tmName.empty() && tmName != vmName) return bi + " \xC2\xB7 " + vmName + " + " + tmName;
+    return bi + " \xC2\xB7 " + vmName;
 }
 
 std::string SettingsWindow::currentSelectedPipelineUtf8() const {
@@ -370,17 +343,15 @@ bool SettingsWindow::hasPendingAiChanges() const {
         if (deletedActiveModel_) return true;
         std::string savedVid = modelMgr_ ? modelMgr_->matchActiveVisionId(savedCfg_, installedModels_) : savedCfg_.ai.activeVisionModelId;
         std::string savedTid = modelMgr_ ? modelMgr_->matchActiveTranslateId(savedCfg_, installedModels_) : savedCfg_.ai.activeTranslateModelId;
-        return selectedVisionId_ != savedVid || selectedTranslateId_ != savedTid ||
-               managedLlamaDiffers(draft.ai.managedLlama, savedCfg_.ai.managedLlama) ||
-               draft.ai.visionEnabled != savedCfg_.ai.visionEnabled;
+        return selectedVisionId_ != savedVid || selectedTranslateId_ != savedTid;
     }
     if (activeProvider_ == AiProvider::ExternalLocal) {
         return externalProfileDiffers(draft.ai, savedCfg_.ai) ||
-               draft.ai.externalVisionEnabled != savedCfg_.ai.externalVisionEnabled;
+               extVisionOn_ != savedCfg_.ai.externalVisionEnabled;
     }
     if (activeProvider_ == AiProvider::CloudApi) {
         return cloudProfileDiffers(draft.ai, savedCfg_.ai) ||
-               draft.ai.cloudVisionEnabled != savedCfg_.ai.cloudVisionEnabled;
+               cloudVisionOn_ != savedCfg_.ai.cloudVisionEnabled;
     }
     return false;
 }
@@ -388,15 +359,11 @@ bool SettingsWindow::hasPendingAiChanges() const {
 bool SettingsWindow::hasPendingChanges() const {
     if (hasPendingAiChanges()) return true;
     AppConfig d = buildDraftConfig();
-    if (d.ai.timeoutMs != savedCfg_.ai.timeoutMs ||
-        normOrDefault(d.ai.hfMirrorUrl, "https://huggingface.co") != normOrDefault(savedCfg_.ai.hfMirrorUrl, "https://huggingface.co") ||
-        trimAscii(d.ai.hfToken) != trimAscii(savedCfg_.ai.hfToken) ||
-        managedLlamaDiffers(d.ai.managedLlama, savedCfg_.ai.managedLlama) ||
+    if (normOrDefault(d.ai.hfMirrorUrl, "https://huggingface.co") != normOrDefault(savedCfg_.ai.hfMirrorUrl, "https://huggingface.co") ||
         externalProfileDiffers(d.ai, savedCfg_.ai) ||
         cloudProfileDiffers(d.ai, savedCfg_.ai) ||
-        d.ai.visionEnabled != savedCfg_.ai.visionEnabled ||
-        d.ai.externalVisionEnabled != savedCfg_.ai.externalVisionEnabled ||
-        d.ai.cloudVisionEnabled != savedCfg_.ai.cloudVisionEnabled) {
+        extVisionOn_ != savedCfg_.ai.externalVisionEnabled ||
+        cloudVisionOn_ != savedCfg_.ai.cloudVisionEnabled) {
         return true;
     }
 
@@ -407,9 +374,10 @@ bool SettingsWindow::hasPendingChanges() const {
            paraDragIdx_ != findParaDragIdx(savedCfg_.paragraphDragVks) ||
            paraShortcutIdx_ != findParaShortcutIdx(savedCfg_.paragraphShortcutVks) ||
            d.holdMs != clampHoldMs(savedCfg_.holdMs) ||
-           prefetchOn_ != savedCfg_.shouldPrefetchOnPress() ||
            launchAtStartup_ != savedCfg_.launchAtStartup ||
            startMinimized_ != savedCfg_.startMinimized ||
+           historyEnabled_ != savedCfg_.historyEnabled ||
+           highlightWord_ != savedCfg_.highlightPickedWord ||
            themeIdx_ != savedThemeIdx ||
            uiLangIdx_ != findUiLangIdx(savedCfg_.uiLanguage) ||
            targetLangIdx_ != findTargetLangIdx(savedCfg_.targetLanguage) ||

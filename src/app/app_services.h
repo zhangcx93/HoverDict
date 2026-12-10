@@ -127,6 +127,8 @@ public:
     void shutdownCore(bool persistHistory);
 
     // History persistence & manual search helpers
+    void setHistoryEnabled(bool enabled);
+    bool isHistoryEnabled() const { return historyEnabled_; }
     void initHistoryPath(std::string pathUtf8, bool loadExisting = true);
     void saveHistoryAsync();
     uint64_t recordManualSearch(uint64_t reqId, const std::string& query, bool isSentence,
@@ -181,6 +183,7 @@ private:
     void emitUiEvent(UiEvent ev);
 
     std::string historyPath_;
+    bool historyEnabled_ = true;
     UiEventSink postUiEvent_;
     HistoryUpdatedFn onHistoryUpdated_;
     int localAiCrashRecoverCount_ = 0;

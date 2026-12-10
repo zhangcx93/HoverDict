@@ -1,5 +1,4 @@
 #include "ui/win/settings_window.h"
-#include "ui/win/settings/advanced_settings_dialog.h"
 #include "ui/settings_presets.h"
 #include "ai/ai_client.h"
 #include "common/utf8.h"
@@ -10,6 +9,20 @@
 namespace hoverdict {
 
 using namespace settings_ui;
+
+void SettingsWindow::rebindModelManagerObserver() {
+    if (!modelMgr_ || !mailbox_) return;
+    auto mb = mailbox_;
+    modelMgr_->setProgressObserver([mb](const DownloadStateSnapshot& snap) {
+        AsyncMsg m;
+        m.type = AsyncMsg::Type::DownloadUpdate;
+        m.ok = snap.ok;
+        m.dlSnap = snap;
+        mb->postCoalesced(std::move(m), [&](const AsyncMsg& prev) {
+            return prev.type == AsyncMsg::Type::DownloadUpdate && prev.dlSnap.active && snap.active;
+        });
+    });
+}
 
 void SettingsWindow::rebindDictDownloaderObserver() {
     if (!dictDownloader_ || !mailbox_) return;
@@ -25,40 +38,10 @@ void SettingsWindow::rebindDictDownloaderObserver() {
     });
 }
 
-void SettingsWindow::startAsyncModelDelete(const InstalledModel& model, bool deleteFilesOnDisk) {
-    if (!modelMgr_ || deleteBusy_.exchange(true, std::memory_order_acq_rel)) return;
-    if (deleteThread_.joinable()) deleteThread_.join();
-    footerNotice_ = trFmtW(uiLang_, StrId::SetFooterRemovingFmt, utf8ToWide(model.displayName));
-    footerNoticeKind_ = 1;
-    if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
-
-    auto mb = mailbox_;
-    ModelManager* mgr = modelMgr_;
-    auto beforeDel = onBeforeDelete_;
-    deleteThread_ = std::thread([this, mb, mgr, beforeDel, model, deleteFilesOnDisk]() {
-        if (beforeDel) beforeDel(model);
-        uint64_t freed = 0;
-        std::string err;
-        bool ok = mgr->deleteModel(model.id, deleteFilesOnDisk, &freed, err);
-        deleteBusy_.store(false, std::memory_order_release);
-        if (!mb || mb->isCancelled()) return;
-        AsyncMsg m;
-        m.type = AsyncMsg::Type::DeleteDone;
-        m.ok = ok;
-        m.text = err;
-        m.deletedModelId = model.id;
-        m.deletedDisplayName = model.displayName;
-        m.freedBytes = freed;
-        m.deletedFilesOnDisk = deleteFilesOnDisk;
-        mb->post(std::move(m));
-    });
-}
-
 void SettingsWindow::startHardwareProbe() {
     std::string serverExe = workingCfg_.ai.managedLlama.serverExe.empty()
         ? "runtime/llama-server.exe" : workingCfg_.ai.managedLlama.serverExe;
     if (LocalRuntimeManager::tryGetCachedHardwareAccel(serverExe, hwInv_)) {
-        if (advDlg_ && advDlg_->isOpen()) advDlg_->updateHardwareInventory(hwInv_);
         if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
         return;
     }
@@ -175,106 +158,6 @@ void SettingsWindow::triggerProviderTestConnection() {
     }).detach();
 }
 
-void SettingsWindow::startOfficialDownload(const OfficialModelSpec& spec) {
-    if (!modelMgr_ || modelMgr_->isDownloading()) return;
-    if (modelMgr_->startDownloadOfficial(spec, workingCfg_.ai.hfMirrorUrl, workingCfg_.ai.hfToken)) {
-        dlSnap_ = modelMgr_->downloadState();
-        footerNotice_ = trFmtW(uiLang_, StrId::SetFooterDownloadingFmt, utf8ToWide(spec.displayName), L"0");
-        footerNoticeKind_ = 1;
-        computeLayout();
-        InvalidateRect(hwnd_, nullptr, FALSE);
-    }
-}
-
-void SettingsWindow::startMarketLookup() {
-    if (marketBusy_) return;
-    std::string repoOrQuery, quantHint;
-    parseMarketInput(ui::getEditTextUtf8(edMarketQuery_), repoOrQuery, quantHint);
-    if (repoOrQuery.empty()) {
-        marketStatus_ = trW(uiLang_, StrId::SetMarketEnterRepoHint);
-        marketStatusKind_ = 3;
-        relayoutAndRepaint();
-        return;
-    }
-    if (repoOrQuery.find('/') != std::string::npos) {
-        startMarketInspect(repoOrQuery, quantHint);
-        return;
-    }
-
-    marketBusy_ = true;
-    marketSearchHits_.clear();
-    marketInspect_ = {};
-    marketStatus_ = trW(uiLang_, StrId::SetMarketSearching);
-    marketStatusKind_ = 1;
-    relayoutAndRepaint();
-
-    auto mb = mailbox_;
-    if (!mb) return;
-    std::string hfBase = workingCfg_.ai.hfMirrorUrl, hfTok = workingCfg_.ai.hfToken;
-    UiLang langSnap = uiLang_;
-    std::thread([mb, repoOrQuery, hfBase, hfTok, langSnap]() {
-        std::vector<MarketSearchHit> hits;
-        std::string err;
-        bool ok = ModelManager::searchMarketRepos(repoOrQuery, hfBase, hfTok, hits, err, mb->cancelFlag());
-        if (mb->isCancelled()) return;
-        AsyncMsg m;
-        m.type = AsyncMsg::Type::MarketSearch;
-        m.ok = ok;
-        m.text = ok ? wideToUtf8(trFmtW(langSnap, StrId::SetMarketFoundReposFmt, std::to_wstring(hits.size()))) : err;
-        m.searchHits = std::move(hits);
-        mb->post(std::move(m));
-    }).detach();
-}
-
-void SettingsWindow::startMarketInspect(const std::string& repoId, const std::string& quantHint) {
-    if (marketBusy_) return;
-    marketBusy_ = true;
-    marketInspect_ = {};
-    marketStatus_ = trFmtW(uiLang_, StrId::SetMarketFetchingFilesFmt, utf8ToWide(repoId));
-    marketStatusKind_ = 1;
-    relayoutAndRepaint();
-
-    auto mb = mailbox_;
-    if (!mb) return;
-    std::string hfBase = workingCfg_.ai.hfMirrorUrl, hfTok = workingCfg_.ai.hfToken;
-    UiLang langSnap = uiLang_;
-    std::thread([mb, repoId, quantHint, hfBase, hfTok, langSnap]() {
-        MarketRepoInspect insp = ModelManager::inspectMarketRepo(repoId, quantHint, hfBase, hfTok, mb->cancelFlag());
-        if (mb->isCancelled()) return;
-        AsyncMsg m;
-        m.type = AsyncMsg::Type::MarketInspect;
-        m.ok = insp.ok;
-        m.text = insp.ok ? wideToUtf8(trFmtW(langSnap, StrId::SetMarketFoundQuantsFmt, std::to_wstring(insp.modelFiles.size()))) : insp.error;
-        m.inspect = std::move(insp);
-        mb->post(std::move(m));
-    }).detach();
-}
-
-void SettingsWindow::startMarketDownload() {
-    if (!modelMgr_ || modelMgr_->isDownloading() || !marketInspect_.ok || marketInspect_.modelFiles.empty()) return;
-    int qi = std::max(0, std::min<int>(selectedQuantIdx_, static_cast<int>(marketInspect_.modelFiles.size()) - 1));
-    const auto& mf = marketInspect_.modelFiles[qi];
-
-    std::string mmFile;
-    uint64_t total = mf.sizeBytes;
-    if (marketIncludeVision_ && !marketInspect_.mmprojFiles.empty()) {
-        int mi = std::max(0, std::min<int>(marketInspect_.defaultMmprojIdx, static_cast<int>(marketInspect_.mmprojFiles.size()) - 1));
-        mmFile = marketInspect_.mmprojFiles[mi].filename;
-        total += marketInspect_.mmprojFiles[mi].sizeBytes;
-    }
-
-    ModelRole role = mmFile.empty() ? ModelRole::TranslatorOnly : ModelRole::VisionAndTranslate;
-    if (modelMgr_->startDownloadCustom(marketInspect_.repoId, "", mf.filename, mmFile, total,
-                                       role, marketDedicatedMt_,
-                                       workingCfg_.ai.hfMirrorUrl, workingCfg_.ai.hfToken)) {
-        dlSnap_ = modelMgr_->downloadState();
-        footerNotice_ = trFmtW(uiLang_, StrId::SetFooterDownloadingFmt, utf8ToWide(dlSnap_.displayName), L"0");
-        footerNoticeKind_ = 1;
-        computeLayout();
-        InvalidateRect(hwnd_, nullptr, FALSE);
-    }
-}
-
 void SettingsWindow::drainAsyncMailbox() {
     if (!mailbox_) return;
     auto batch = mailbox_->drain();
@@ -283,7 +166,6 @@ void SettingsWindow::drainAsyncMailbox() {
         switch (m.type) {
             case AsyncMsg::Type::HwProbe:
                 hwInv_ = std::move(m.hwInv);
-                if (advDlg_ && advDlg_->isOpen()) advDlg_->updateHardwareInventory(hwInv_);
                 break;
 
             case AsyncMsg::Type::AutoDetectExternal:
@@ -309,25 +191,6 @@ void SettingsWindow::drainAsyncMailbox() {
                 kind = m.ok ? 2 : 3;
                 break;
             }
-
-            case AsyncMsg::Type::MarketSearch:
-                marketBusy_ = false;
-                marketSearchHits_ = std::move(m.searchHits);
-                marketStatus_ = utf8ToWide(m.text);
-                marketStatusKind_ = m.ok ? 2 : 3;
-                needLayout = true;
-                break;
-
-            case AsyncMsg::Type::MarketInspect:
-                marketBusy_ = false;
-                marketInspect_ = std::move(m.inspect);
-                selectedQuantIdx_ = std::max(0, marketInspect_.defaultModelIdx);
-                marketIncludeVision_ = !marketInspect_.mmprojFiles.empty();
-                marketDedicatedMt_ = marketInspect_.suggestedDedicatedMt;
-                marketStatus_ = utf8ToWide(m.text);
-                marketStatusKind_ = m.ok ? 2 : 3;
-                needLayout = true;
-                break;
 
             case AsyncMsg::Type::DownloadUpdate: {
                 bool wasActive = dlSnap_.active;
@@ -368,35 +231,6 @@ void SettingsWindow::drainAsyncMailbox() {
                 }
                 break;
             }
-
-            case AsyncMsg::Type::DeleteDone:
-                if (m.ok) {
-                    std::string prevVid = modelMgr_ ? modelMgr_->matchActiveVisionId(savedCfg_, installedModels_) : savedCfg_.ai.activeVisionModelId;
-                    std::string prevTid = modelMgr_ ? modelMgr_->matchActiveTranslateId(savedCfg_, installedModels_) : savedCfg_.ai.activeTranslateModelId;
-                    if (m.deletedModelId == prevVid || m.deletedModelId == prevTid ||
-                        m.deletedModelId == savedCfg_.ai.activeVisionModelId || m.deletedModelId == savedCfg_.ai.activeTranslateModelId) {
-                        deletedActiveModel_ = true;
-                    }
-                    if (selectedVisionId_ == m.deletedModelId) selectedVisionId_.clear();
-                    if (selectedTranslateId_ == m.deletedModelId) selectedTranslateId_.clear();
-                    refreshInstalledModels();
-                    if (selectedVisionId_.empty()) {
-                        for (const auto& inst : installedModels_) {
-                            if (inst.hasVision()) { selectedVisionId_ = inst.id; break; }
-                        }
-                    }
-                    if (activeProvider_ == AiProvider::BuiltinLocal) applyBuiltinSelectionToWorkingConfig();
-                    footerNotice_ = m.deletedFilesOnDisk
-                        ? trFmtW(uiLang_, StrId::SetFooterDeletedFreedFmt, utf8ToWide(m.deletedDisplayName), utf8ToWide(formatBytesHuman(m.freedBytes)))
-                        : trFmtW(uiLang_, StrId::SetFooterRemovedFromLibFmt, utf8ToWide(m.deletedDisplayName));
-                    footerNoticeKind_ = 2;
-                    needLayout = true;
-                } else {
-                    footerNotice_ = trFmtW(uiLang_, StrId::SetFooterDeleteFailedFmt,
-                                           utf8ToWide(m.text.empty() ? "Could not remove model files" : m.text));
-                    footerNoticeKind_ = 3;
-                }
-                break;
         }
     }
     if (needLayout) {

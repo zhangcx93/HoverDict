@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <sstream>
 
 namespace hoverdict {
@@ -220,7 +221,73 @@ bool probeOpenAiModels(const std::string& baseUrl, const std::string& runtimeNam
     return true;
 }
 
+int parseVramMiB(const std::string& desc) {
+    std::string low = toLowerAscii(desc);
+    size_t pos = low.find("mib");
+    if (pos == std::string::npos) pos = low.find("mb");
+    if (pos == std::string::npos || pos == 0) return 0;
+    size_t end = pos;
+    while (end > 0 && low[end - 1] == ' ') --end;
+    size_t start = end;
+    while (start > 0 && low[start - 1] >= '0' && low[start - 1] <= '9') --start;
+    if (start == end) return 0;
+    return std::atoi(low.substr(start, end - start).c_str());
+}
+
+int scoreGpuDevice(const ComputeDeviceInfo& d) {
+    std::string idLow = toLowerAscii(d.id);
+    std::string descLow = toLowerAscii(d.description);
+    int score = 0;
+
+    if (hasAnyPrefix(idLow, { "metal", "mtl" })) score += 50000;
+    else if (hasAnyPrefix(idLow, { "cuda" })) score += 45000;
+    else if (hasAnyPrefix(idLow, { "rocm", "hip" })) score += 40000;
+    else if (hasAnyPrefix(idLow, { "vulkan" })) score += 30000;
+    else if (hasAnyPrefix(idLow, { "sycl" })) score += 20000;
+    else score += 10000;
+
+    // Penalize software renderers so hardware GPUs always win
+    if (hasAnySubstr(descLow, { "microsoft basic", "llvmpipe", "swiftshader", "software", "lavapipe" })) {
+        score -= 200000;
+    } else if (hasAnySubstr(descLow, { "nvidia", "geforce", "rtx", "gtx", "quadro", "tesla", "radeon rx", "radeon pro", "arc ", "apple m" })) {
+        // Prefer discrete / unified Apple Silicon GPUs over basic integrated graphics
+        score += 200000;
+    }
+
+    int vram = parseVramMiB(d.description);
+    score += std::min(vram, 131072) * 4;
+    return score;
+}
+
 } // namespace
+
+int HardwareAccelInventory::bestGpuIndex() const {
+    int bestIdx = -1;
+    int bestScore = -1000000000;
+    for (size_t i = 0; i < runtimeDevices.size(); ++i) {
+        if (!runtimeDevices[i].isGpu) continue;
+        int sc = scoreGpuDevice(runtimeDevices[i]);
+        if (bestIdx < 0 || sc > bestScore) {
+            bestIdx = static_cast<int>(i);
+            bestScore = sc;
+        }
+    }
+    return bestIdx;
+}
+
+void applyIdealManagedLlamaDefaults(ManagedLlamaConfig& m) {
+    m.serverExe = platform::defaultLlamaServerRelPath();
+    m.port = 18080;
+    m.translatePort = 18081;
+    m.gpuLayers = 99;
+    m.translateGpuLayers = 99;
+    m.ctxSize = 4096;
+    m.translateCtxSize = 2048;
+    m.accelMode = "auto";
+    m.accelDevice.clear();
+    m.flashAttn = "auto";
+    m.cpuThreads = 0;
+}
 
 std::string HardwareAccelInventory::summaryLine() const {
     if (!probed) return "Probing compute hardware...";
@@ -312,11 +379,11 @@ ResolvedAccelLaunch resolveAccelLaunch(const ManagedLlamaConfig& cfg, bool isTra
         if (inv.probed) return setCpu("CPU (GPU fallback)", "No GPU compute device reported by llama-server; running on CPU");
         return setDev("GPU", "", offloadLayers, gpuFa);
     }
-    if (!overrideDev.empty()) return setDev("Custom Device", overrideDev, rawLayers, faPref);
-    if (inv.hasRuntimeGpu())  return setDev("GPU", inv.primaryGpuId(), rawLayers, gpuFa);
-    if (inv.hasRuntimeNpu())  return setDev("NPU", inv.primaryNpuId(), rawLayers, faPref);
+    if (!overrideDev.empty()) return setDev("Custom Device", overrideDev, offloadLayers, faPref);
+    if (inv.hasRuntimeGpu())  return setDev("GPU", inv.primaryGpuId(), offloadLayers, gpuFa);
+    if (inv.hasRuntimeNpu())  return setDev("NPU", inv.primaryNpuId(), offloadLayers, faPref);
     if (inv.probed) return setCpu("CPU");
-    return setDev("Auto", "", rawLayers, faPref);
+    return setDev("Auto", "", offloadLayers, faPref);
 }
 
 std::string inferExternalServerLabel(const std::string& endpoint) {

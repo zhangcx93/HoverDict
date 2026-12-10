@@ -151,8 +151,9 @@ public:
             services_.lookup().startParagraphTranslate(r);
         });
 
-        // Load persisted word-picking & search history with cached LLM explanations
-        services_.initHistoryPath(LookupHistoryStore::defaultFilePathUtf8(), true);
+        // Load persisted word-picking & search history with cached LLM explanations (only when enabled)
+        services_.setHistoryEnabled(cfg_.historyEnabled);
+        services_.initHistoryPath(LookupHistoryStore::defaultFilePathUtf8(), cfg_.historyEnabled);
 
         // Wire Main Window
         MacMainWindow::Callbacks mcbs;
@@ -428,9 +429,11 @@ private:
         const bool aiChanged = (cfg_.ai != next.ai);
         const bool langChanged = (cfg_.uiLanguage != next.uiLanguage);
         const bool startupChanged = (cfg_.launchAtStartup != next.launchAtStartup);
+        const bool historyChanged = (cfg_.historyEnabled != next.historyEnabled);
         cfg_ = next;
         saveConfigUtf8(configPath_, cfg_);
         if (langChanged) syncMacBundleLanguagePreference(cfg_.uiLanguage);
+        if (historyChanged) services_.setHistoryEnabled(cfg_.historyEnabled);
 
         hotkeys_.updateConfig(cfg_);
         tts_.updateConfig(cfg_.ttsAccent, cfg_.ttsVoiceHint);
@@ -522,7 +525,7 @@ private:
     }
 
     void notifyMainHistoryUpdated(uint64_t id, bool scrollRailToStart) {
-        if (shutdownDone_.load(std::memory_order_acquire)) return;
+        if (shutdownDone_.load(std::memory_order_acquire) || !cfg_.historyEnabled) return;
         if (historyUiGate_.requestUpdate(id, scrollRailToStart, mainWnd_.isVisible(),
                                          mainWnd_.isHistoryRailVisible(), wordHighlight_.isVisible())) {
             mainWnd_.onHistoryUpdated(id, scrollRailToStart);
@@ -530,7 +533,7 @@ private:
     }
 
     void flushPendingHistoryUiIfReady() {
-        if (shutdownDone_.load(std::memory_order_acquire)) return;
+        if (shutdownDone_.load(std::memory_order_acquire) || !cfg_.historyEnabled) return;
         uint64_t id = 0;
         bool scrollStart = false;
         if (historyUiGate_.takePendingIfReady(mainWnd_.isVisible(), mainWnd_.isHistoryRailVisible(),
