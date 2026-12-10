@@ -30,6 +30,16 @@ public:
     bool handleMouse(const MouseEvent& ev, const HotkeyOps& ops);
     void onHoldTimer(const HotkeyOps& ops);
 
+    // Cross-platform standby efficiency predicates shared by macOS and Windows hooks:
+    // allow disabling high-frequency mouse-move taps / mouse hooks when idle or paused.
+    bool isEnabled() const { return activeCfg_.enabled; }
+    bool isHoldPending() const { return holdPending_; }
+    bool isRegionDragActive() const { return regionDragActive_; }
+    bool autoDismissOnLeave() const { return activeCfg_.autoDismissOnLeave; }
+    bool hasMouseTriggerConfigured() const;
+    bool needsMouseMoveTracking(const PopupSnapshot& snap) const;
+    bool needsMouseHook(const PopupSnapshot& snap) const;
+
 private:
     bool isTargetVk(int vk) const;
     bool matchesTargetExact() const;

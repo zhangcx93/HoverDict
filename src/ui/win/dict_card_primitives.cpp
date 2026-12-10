@@ -466,7 +466,7 @@ bool DictSenseBlock::buildFromModel(IDWriteFactory* dwrite,
         posColW = std::max(posColW, bv.posColW);
 
         const std::string metaCaption = formatDictBlockMeta(vb);
-        const bool inlineSourceOnLastLine = !vb.canExpand && !metaCaption.empty();
+        const bool inlineSourceOnLastLine = !model.fullExpanded && !vb.canExpand && !metaCaption.empty();
 
         for (size_t li = 0; li < vb.lines.size(); ++li) {
             const auto& ln = vb.lines[li];
@@ -545,6 +545,20 @@ bool DictSenseBlock::buildFromModel(IDWriteFactory* dwrite,
                 }
             }
             y += kToggleH;
+        } else if (model.fullExpanded && !metaCaption.empty() && metaFmt) {
+            y += 1.5f;
+            bv.hasFooter = true;
+            bv.footerY = y;
+            std::wstring srcW = utf8ToWide(metaCaption);
+            dwrite->CreateTextLayout(srcW.c_str(), static_cast<UINT32>(srcW.size()), metaFmt, innerW, 18.0f, &bv.sourceLay);
+            if (bv.sourceLay) {
+                ComPtr<IDWriteInlineObject> ellipsis;
+                if (SUCCEEDED(dwrite->CreateEllipsisTrimmingSign(metaFmt, &ellipsis)) && ellipsis) {
+                    DWRITE_TRIMMING trim{ DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 };
+                    bv.sourceLay->SetTrimming(&trim, ellipsis.Get());
+                }
+            }
+            y += 18.0f;
         } else if (!bv.rows.empty()) {
             y = std::max(cardTop + cardPadY, y - rowGap);
         }

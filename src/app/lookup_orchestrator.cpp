@@ -252,6 +252,9 @@ void LookupOrchestrator::handleAiAlignments(uint64_t reqId, std::vector<WordAlig
     if (reqId != currentReqId_.load() || alignments.empty()) return;
     if (uiArmed_) {
         deps_.popup->updateAiAlignments(reqId, alignments);
+        if (reqId != previewReqId_ && deps_.onHistoryAlignments) {
+            deps_.onHistoryAlignments(reqId, alignments);
+        }
     } else if (bufferedAi_ && bufferedAi_->requestId == reqId) {
         bufferedAi_->result.alignments = std::move(alignments);
     }
@@ -289,6 +292,10 @@ void LookupOrchestrator::handleParagraphDone(uint64_t reqId, bool ok,
 
 void LookupOrchestrator::presentOfflinePayload(const OfflinePayload& p) {
     const AppConfig& cfg = *deps_.cfg;
+    if (p.requestId != previewReqId_) {
+        activePickReqId_ = p.requestId;
+        activePickCtx_ = p.capInfo.context;
+    }
     if (p.isVisionFallbackPending) {
         deps_.wordHighlight->hideImmediate();
         deps_.popup->showVisionFallbackPending(p.requestId, p.capInfo, cfg);
@@ -305,11 +312,19 @@ void LookupOrchestrator::presentOfflinePayload(const OfflinePayload& p) {
         deps_.wordHighlight->hideImmediate();
     }
     deps_.popup->showOffline(p.requestId, p.entry, p.ocrHit, p.capInfo, cfg, p.aiPending);
+    if (p.requestId != previewReqId_ && deps_.onHistoryOffline) {
+        deps_.onHistoryOffline(p.requestId, p.ocrHit, p.entry, p.capInfo.context);
+    }
     if (cfg.autoReadOnHover) deps_.popup->speakWord();
 }
 
 void LookupOrchestrator::applyAiPayload(const AiPayload& p) {
     deps_.popup->applyAiResult(p.requestId, p.result, p.hasCorrectedDict ? &p.correctedDict : nullptr);
+    if (p.requestId != previewReqId_ && deps_.onHistoryAi) {
+        const ScreenContext emptyCtx{};
+        const ScreenContext& ctx = (p.requestId == activePickReqId_) ? activePickCtx_ : emptyCtx;
+        deps_.onHistoryAi(p.requestId, p.result, p.hasCorrectedDict ? &p.correctedDict : nullptr, ctx);
+    }
     if (p.headwordReplaced && deps_.cfg->autoReadOnHover) deps_.popup->speakWord();
 }
 
@@ -761,6 +776,7 @@ void LookupOrchestrator::triggerPreviewCard(std::function<void(BoundedTaskWorker
     }
 
     uint64_t reqId = ++currentReqId_;
+    previewReqId_ = reqId;
     cancelActive();
     resetPrefetchState(true);
     if (cfg.highlightPickedWord) {

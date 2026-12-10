@@ -220,6 +220,30 @@ bool HotkeyStateMachine::isTargetVk(int vk) const {
     return false;
 }
 
+bool HotkeyStateMachine::hasMouseTriggerConfigured() const {
+    if (!activeCfg_.enabled) return false;
+    if (activeCfg_.paragraphEnabled && activeCfg_.paraDragBtnVk != 0) return true;
+    for (uint8_t i = 0; i < activeCfg_.targetCount; ++i) {
+        const uint8_t vk = activeCfg_.targetVks[i];
+        if (vk == KeyCode::LButton || vk == KeyCode::RButton || vk == KeyCode::MButton ||
+            vk == KeyCode::XButton1 || vk == KeyCode::XButton2) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool HotkeyStateMachine::needsMouseMoveTracking(const PopupSnapshot& snap) const {
+    if (!activeCfg_.enabled) return false;
+    return holdPending_ || regionDragActive_ ||
+           (snap.visible && !snap.pinned && activeCfg_.autoDismissOnLeave);
+}
+
+bool HotkeyStateMachine::needsMouseHook(const PopupSnapshot& snap) const {
+    if (!activeCfg_.enabled) return false;
+    return hasMouseTriggerConfigured() || snap.visible || holdPending_ || regionDragActive_;
+}
+
 bool HotkeyStateMachine::matchesTargetExact() const {
     if (pressedCount_ != static_cast<int>(activeCfg_.targetCount)) return false;
     for (uint8_t i = 0; i < activeCfg_.targetCount; ++i) {

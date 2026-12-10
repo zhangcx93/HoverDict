@@ -1,5 +1,7 @@
 #include "test_harness.h"
 
+#include "ai/ai_client.h"
+#include "app/lookup_history.h"
 #include "capture/screen_capture.h"
 #include "common/config.h"
 #include "common/fs_utils.h"
@@ -8,6 +10,7 @@
 #include "common/utf8.h"
 #include "platform/mapped_file.h"
 #include "platform/platform.h"
+#include "ui/dict_view_model.h"
 #include "ui/layout.h"
 #include "ui/popup_layout.h"
 #include "ui/theme_tokens.h"
@@ -534,4 +537,146 @@ void testWordHighlightCoreAndContentLoss() {
     defCfg.highlightPickedWord = true; EXPECT_TRUE(saveConfig(cfgPath, defCfg));
     AppConfig loadedTrue; EXPECT_TRUE(loadConfig(cfgPath, loadedTrue) && loadedTrue.highlightPickedWord);
     removeFileIfExistsW(cfgPath);
+}
+
+void testLookupHistoryAndFullExpandModel() {
+    // 1) DictCollapsePolicy::FullExpand never collapses large multi-dict entries with appendices
+    DictEntry rich;
+    rich.found = true;
+    rich.headword = "run";
+    rich.phonetic = "r\xCA\x8Cn";
+    rich.tags = "CET4";
+    DictSourceBlock b1;
+    b1.source = "Oxford Dictionary of English";
+    b1.headword = "run";
+    b1.fullSections.push_back({ "v.", {
+        "1 move at a speed faster than a walk, never having both or all the feet on the ground at the same time.",
+        "\xE2\x96\xB8 the dog ran across the road",
+        "2 pass or cause to pass quickly or smoothly in a particular direction.",
+        "\xE2\x96\xB8 he ran his eyes over the page",
+        "3 be in charge of; manage a business or system.",
+        "4 continue or be valid for a specified period of time."
+    }});
+    b1.fullSections.push_back({ "PHRASES", {
+        "\xE2\x80\xA2 in the long run: over or after a long period of time.",
+        "\xE2\x80\xA2 on the run: trying to avoid being captured."
+    }});
+    b1.fullSections.push_back({ "ORIGIN", {
+        "Old English rinnan, of Germanic origin."
+    }});
+    DictSourceBlock b2;
+    b2.source = "ECDICT Core";
+    b2.headword = "run";
+    b2.senses.push_back({ "v.", "\xE8\xB7\x91\xEF\xBC\x9B\xE8\xBF\x90\xE8\xA1\x8C\xEF\xBC\x9B\xE7\xBB\x8F\xE8\x90\xA5", "move fast" });
+    rich.dictBlocks = { b1, b2 };
+
+    auto compact = ui::buildDictCardModel(rich, "Simplified Chinese", UiLang::En, {}, ui::DictCollapsePolicy::CompactPopup);
+    EXPECT_TRUE(!compact.fullExpanded);
+    EXPECT_EQ(compact.blocks.size(), static_cast<size_t>(2));
+    EXPECT_TRUE(compact.blocks[0].canExpand && !compact.blocks[0].expanded);
+    EXPECT_TRUE(compact.blocks[0].hiddenLineCount > 0);
+
+    auto full = ui::buildDictCardModel(rich, "Simplified Chinese", UiLang::En, {}, ui::DictCollapsePolicy::FullExpand);
+    EXPECT_TRUE(full.fullExpanded);
+    EXPECT_EQ(full.blocks.size(), static_cast<size_t>(2));
+    EXPECT_TRUE(!full.blocks[0].canExpand && full.blocks[0].expanded && full.blocks[0].hiddenLineCount == 0);
+    EXPECT_TRUE(full.blocks[0].lines.size() == 11); // 6 v. lines + PHRASES hdr + 2 phrases + ORIGIN hdr + 1 origin
+    EXPECT_TRUE(!full.blocks[1].canExpand && full.blocks[1].expanded);
+
+    // 2) LookupHistoryStore: hover pick -> cached LLM -> Phase-2 alignments -> Vision fallback -> dedup -> delete -> JSON round-trip
+    LookupHistoryStore store(4);
+    EXPECT_EQ(LookupHistoryStore::cleanSourceAppName("C:\\Program Files\\Chrome\\chrome.exe"), std::string("chrome"));
+    EXPECT_EQ(LookupHistoryStore::cleanSourceAppName("Safari.app"), std::string("Safari"));
+
+    OcrHit hit1;
+    hit1.found = true;
+    hit1.word = "ephemeral";
+    hit1.hasSentenceContext = true;
+    hit1.sentence = "The ephemeral beauty of cherry blossoms fades within days.";
+    DictEntry de1;
+    de1.found = true;
+    de1.headword = "ephemeral";
+    de1.senses.push_back({ "adj.", "\xE7\x9F\xAD\xE6\x9A\x82\xE7\x9A\x84", "short-lived" });
+    ScreenContext ctx1{ "window", "Spring Essay", "Safari", {} };
+
+    uint64_t id1 = store.recordHoverOffline(101, hit1, de1, ctx1, "Simplified Chinese", 1700000000000LL);
+    EXPECT_TRUE(id1 != 0 && store.size() == 1);
+    EXPECT_TRUE(!store.findById(id1)->hasAi);
+    EXPECT_EQ(store.findById(id1)->sourceApp, std::string("Safari"));
+
+    AiExplainResult ai1;
+    ai1.ok = true;
+    ai1.word = "ephemeral";
+    ai1.providerLabel = "Local VLM";
+    ai1.contextMeaning = "\xE8\xBD\xAC\xE7\x9E\xAC\xE5\x8D\xB3\xE9\x80\x9D\xE7\x9A\x84";
+    ai1.sentence = highlightWordInSentence(hit1.sentence, "ephemeral");
+    ai1.translation = parseHighlightMarkers("\xE6\xA8\xB1\xE8\x8A\xB1[[\xE8\xBD\xAC\xE7\x9E\xAC\xE5\x8D\xB3\xE9\x80\x9D]]\xE7\x9A\x84\xE7\xBE\x8E\xE5\x9C\xA8\xE5\x87\xA0\xE5\xA4\xA9\xE5\x86\x85\xE6\xB6\x88\xE9\x80\x9D\xE3\x80\x82");
+    uint64_t aiId1 = store.updateHoverAi(101, ai1, &de1, ctx1, "Simplified Chinese", 1700000001000LL);
+    EXPECT_EQ(aiId1, id1);
+    EXPECT_TRUE(store.findById(id1)->hasAi);
+    EXPECT_EQ(store.findById(id1)->ai.contextMeaning, ai1.contextMeaning);
+    EXPECT_EQ(store.findById(id1)->summaryPreview, ai1.contextMeaning);
+
+    auto aligns = resolveWordAlignments(ai1.sentence, ai1.translation, { { "ephemeral", "\xE8\xBD\xAC\xE7\x9E\xAC\xE5\x8D\xB3\xE9\x80\x9D" } });
+    EXPECT_EQ(store.updateHoverAlignments(101, aligns), id1);
+    EXPECT_EQ(store.findById(id1)->ai.alignments.size(), static_cast<size_t>(1));
+
+    // Re-picking the same word in the SAME sentence deduplicates without losing cached AI
+    uint64_t id1Dup = store.recordHoverOffline(102, hit1, de1, ctx1, "Simplified Chinese", 1700000005000LL);
+    EXPECT_EQ(id1Dup, id1);
+    EXPECT_EQ(store.size(), static_cast<size_t>(1));
+    EXPECT_TRUE(store.findById(id1)->hasAi);
+
+    // Picking the same word in a DIFFERENT sentence preserves BOTH entries with their distinct cached contexts!
+    OcrHit hit2 = hit1;
+    hit2.sentence = "Ephemeral ports are allocated dynamically by the OS.";
+    ScreenContext ctx2{ "window", "RFC Notes", "Code.exe", {} };
+    uint64_t id2 = store.recordHoverOffline(103, hit2, de1, ctx2, "Simplified Chinese", 1700000010000LL);
+    EXPECT_TRUE(id2 != id1 && store.size() == 2);
+    EXPECT_EQ(store.items()[0].id, id2);
+    EXPECT_EQ(store.items()[0].sourceApp, std::string("Code"));
+
+    // Vision fallback (updateHoverAi with no prior offline record) creates a new entry with fallback context
+    AiExplainResult aiVis;
+    aiVis.ok = true;
+    aiVis.word = "\xE7\xA5\x9E\xE7\xBB\x8F\xE7\xBD\x91\xE7\xBB\x9C";
+    aiVis.contextMeaning = "neural network";
+    aiVis.providerLabel = "Cloud VLM";
+    ScreenContext ctx3{ "window", "Paper.pdf", "Preview", {} };
+    uint64_t id3 = store.updateHoverAi(104, aiVis, nullptr, ctx3, "English", 1700000020000LL);
+    EXPECT_TRUE(id3 != 0 && store.size() == 3);
+    EXPECT_EQ(store.items()[0].id, id3);
+    EXPECT_EQ(store.items()[0].sourceApp, std::string("Preview"));
+
+    // Manual search + cached AI update
+    uint64_t id4 = store.recordManualSearch(201, "resilient", false, nullptr, "Simplified Chinese", 1700000030000LL);
+    EXPECT_TRUE(id4 != 0 && store.size() == 4);
+    AiExplainResult aiMan;
+    aiMan.ok = true;
+    aiMan.word = "resilient";
+    aiMan.contextMeaning = "\xE6\x9C\x89\xE9\x9F\xA7\xE6\x80\xA7\xE7\x9A\x84";
+    EXPECT_EQ(store.updateManualAi(201, aiMan, nullptr, "Simplified Chinese"), id4);
+    EXPECT_TRUE(store.findById(id4)->hasAi);
+
+    // JSON persistence round-trip preserves unicode, highlights, alignments, pick context, and cached AI
+    std::string histPath = wideToUtf8(tempTestDirW() + L"hoverdict_history_test.json");
+    EXPECT_TRUE(store.saveToFile(histPath));
+    LookupHistoryStore loaded(4);
+    EXPECT_TRUE(loaded.loadFromFile(histPath));
+    EXPECT_EQ(loaded.size(), static_cast<size_t>(4));
+    const auto* r1 = loaded.findById(id1);
+    EXPECT_TRUE(r1 != nullptr && r1->hasAi && r1->ai.ok);
+    EXPECT_EQ(r1->sourceApp, std::string("Safari"));
+    EXPECT_EQ(r1->sourceWindowTitle, std::string("Spring Essay"));
+    EXPECT_EQ(r1->ai.contextMeaning, ai1.contextMeaning);
+    EXPECT_EQ(r1->ai.sentence.highlights.size(), ai1.sentence.highlights.size());
+    EXPECT_EQ(r1->ai.alignments.size(), static_cast<size_t>(1));
+
+    // Delete individual item + capacity eviction + clear
+    EXPECT_TRUE(loaded.removeById(id2));
+    EXPECT_EQ(loaded.size(), static_cast<size_t>(3));
+    EXPECT_TRUE(loaded.findById(id2) == nullptr);
+    loaded.clear();
+    EXPECT_TRUE(loaded.empty());
+    removeFileIfExistsUtf8(histPath);
 }

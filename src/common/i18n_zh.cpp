@@ -447,6 +447,18 @@ static constexpr ZhOverride kZhTable[] = {
     { StrId::MenuMinimize, "最小化", "縮到最小" },
     { StrId::MenuZoom, "缩放", "縮放" },
     { StrId::MenuBringAllToFront, "前置全部窗口", "將此程式所有視窗移至最前" },
+    { StrId::MainHistoryEmptyTitle, "暂无取词记录", "尚無取詞紀錄" },
+    { StrId::MainHistoryEmptyHint, "在屏幕上悬停取词后，记录会自动保存在这里。", "在螢幕上懸停取詞後，紀錄會自動儲存在這裡。" },
+    { StrId::MainHistoryClear, "清空", "清除" },
+    { StrId::MainHistoryDeleteTip, "从历史中删除", "從歷史紀錄中刪除" },
+    { StrId::MainPickedFromFmt, "取词于 {0}", "取詞於 {0}" },
+    { StrId::MainManualSearchTag, "手动查询", "手動查詢" },
+    { StrId::MainGenerateAiBtn, "生成 AI 语境释义", "產生 AI 語境釋義" },
+    { StrId::MainCapturedContext, "取词原句", "取詞原句" },
+    { StrId::MainTimeJustNow, "刚刚", "剛剛" },
+    { StrId::MainTimeMinsFmt, "{0}分钟前", "{0}分鐘前" },
+    { StrId::MainTimeHoursFmt, "{0}小时前", "{0}小時前" },
+    { StrId::MainTimeDaysFmt, "{0}天前", "{0}天前" },
 };
 
 const ZhOverride* zhTableData() { return kZhTable; }

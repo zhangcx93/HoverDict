@@ -603,3 +603,119 @@ void testSpeakerControllerBehavior() {
         EXPECT_TRUE(sc.onTtsState(gi, false) && !sc.isInlineWordPulsing());
     }
 }
+
+void testStandbyIdlePredicatesAndSnapshotStore() {
+    // 1) PopupSnapshotStore seqlock semantics & visibility/pin change detection
+    {
+        PopupSnapshotStore store;
+        PopupSnapshot snap{};
+        EXPECT_TRUE(store.readLockFree(snap));
+        EXPECT_TRUE(!snap.visible && !snap.pinned && snap.showGeneration == 0);
+
+        RectI card1{ 100, 100, 420, 260 };
+        RectI word1{ 120, 80, 180, 96 };
+        // Hidden -> Visible returns true and increments generation
+        EXPECT_TRUE(store.update(true, card1, word1, true, false, false));
+        EXPECT_TRUE(store.readLockFree(snap));
+        EXPECT_TRUE(snap.visible && !snap.pinned && snap.showGeneration == 1);
+        EXPECT_EQ(snap.cardRect.right, 420);
+
+        // Geometry-only animation frame (still visible & unpinned) returns false -> no hook thread wakeup!
+        RectI cardGrow{ 100, 100, 420, 340 };
+        EXPECT_TRUE(!store.update(true, cardGrow, word1, false, false, false));
+        EXPECT_TRUE(store.readLockFree(snap));
+        EXPECT_EQ(snap.cardRect.bottom, 340);
+        EXPECT_EQ(snap.showGeneration, static_cast<uint64_t>(1));
+
+        // Pin toggle returns true
+        EXPECT_TRUE(store.update(true, cardGrow, word1, false, true, false));
+        EXPECT_TRUE(store.readLockFree(snap));
+        EXPECT_TRUE(snap.visible && snap.pinned);
+
+        // Visible -> Hidden returns true and clears effective pinned state
+        EXPECT_TRUE(store.update(false, {}, {}, false, true, false));
+        EXPECT_TRUE(store.readLockFree(snap));
+        EXPECT_TRUE(!snap.visible && !snap.pinned);
+
+        // Redundant hide returns false
+        EXPECT_TRUE(!store.update(false, {}, {}, false, false, false));
+    }
+
+    // 2) HotkeyStateMachine standby predicates for dynamic mouse-hook & move-tap gating
+    {
+        AppConfig kbOnly;
+        kbOnly.enabled = true;
+        kbOnly.shortcutVks = { KeyCode::Control, KeyCode::Shift, 'D' };
+        kbOnly.paragraphTranslateEnabled = false;
+        kbOnly.paragraphDragVks.clear();
+        kbOnly.autoDismissOnLeave = true;
+
+        HotkeyStateMachine sm;
+        sm.reset(HotkeyStateMachine::buildHookConfig(kbOnly), true);
+
+        PopupSnapshot hidden{};
+        PopupSnapshot visibleUnpinned{};
+        visibleUnpinned.visible = true;
+        visibleUnpinned.pinned = false;
+        PopupSnapshot visiblePinned{};
+        visiblePinned.visible = true;
+        visiblePinned.pinned = true;
+
+        // Keyboard-only idle: neither mouse hook nor mouse-move tracking needed!
+        EXPECT_TRUE(sm.isEnabled());
+        EXPECT_TRUE(!sm.hasMouseTriggerConfigured());
+        EXPECT_TRUE(!sm.needsMouseHook(hidden));
+        EXPECT_TRUE(!sm.needsMouseMoveTracking(hidden));
+
+        // Popup visible unpinned: needs both mouse hook (click-outside/wheel) and move tracking (auto-leave)
+        EXPECT_TRUE(sm.needsMouseHook(visibleUnpinned));
+        EXPECT_TRUE(sm.needsMouseMoveTracking(visibleUnpinned));
+
+        // Popup pinned: still needs mouse hook (wheel scroll), but NOT move tracking
+        EXPECT_TRUE(sm.needsMouseHook(visiblePinned));
+        EXPECT_TRUE(!sm.needsMouseMoveTracking(visiblePinned));
+
+        // Keyboard hold pending activates both mouse hook and move tracking until released
+        HotkeyOps noopOps{};
+        noopOps.nowTickMs = [](void*) -> uint64_t { return 1000ULL; };
+        noopOps.isVkPhysicallyDown = [](void*, int) -> bool { return true; };
+        AppConfig holdCfg = kbOnly;
+        holdCfg.shortcutVks = { KeyCode::Alt };
+        sm.reset(HotkeyStateMachine::buildHookConfig(holdCfg), true);
+        EXPECT_TRUE(!sm.needsMouseHook(hidden));
+        sm.handleKey(keyDown(KeyCode::LAlt), noopOps);
+        EXPECT_TRUE(sm.isHoldPending());
+        EXPECT_TRUE(sm.needsMouseHook(hidden));
+        EXPECT_TRUE(sm.needsMouseMoveTracking(hidden));
+        sm.handleKey(keyUp(KeyCode::LAlt), noopOps);
+        EXPECT_TRUE(!sm.isHoldPending());
+        EXPECT_TRUE(!sm.needsMouseHook(hidden));
+        EXPECT_TRUE(!sm.needsMouseMoveTracking(hidden));
+
+        // autoDismissOnLeave=false: visible unpinned popup does NOT need move tracking
+        AppConfig noAutoLeave = kbOnly;
+        noAutoLeave.autoDismissOnLeave = false;
+        sm.reset(HotkeyStateMachine::buildHookConfig(noAutoLeave), true);
+        EXPECT_TRUE(sm.needsMouseHook(visibleUnpinned));
+        EXPECT_TRUE(!sm.needsMouseMoveTracking(visibleUnpinned));
+
+        // Mouse drag trigger configured: needs mouse hook on standby, but NOT mouse-move tracking until drag starts
+        AppConfig mouseDrag = kbOnly;
+        mouseDrag.paragraphTranslateEnabled = true;
+        mouseDrag.paragraphDragVks = { KeyCode::XButton2 };
+        sm.reset(HotkeyStateMachine::buildHookConfig(mouseDrag), true);
+        EXPECT_TRUE(sm.hasMouseTriggerConfigured());
+        EXPECT_TRUE(sm.needsMouseHook(hidden));
+        EXPECT_TRUE(!sm.needsMouseMoveTracking(hidden));
+
+        // Paused (enabled=false): ZERO hooks and ZERO move tracking even with popup visible or mouse triggers configured
+        AppConfig paused = mouseDrag;
+        paused.enabled = false;
+        sm.reset(HotkeyStateMachine::buildHookConfig(paused), true);
+        EXPECT_TRUE(!sm.isEnabled());
+        EXPECT_TRUE(!sm.hasMouseTriggerConfigured());
+        EXPECT_TRUE(!sm.needsMouseHook(hidden));
+        EXPECT_TRUE(!sm.needsMouseHook(visibleUnpinned));
+        EXPECT_TRUE(!sm.needsMouseMoveTracking(visibleUnpinned));
+    }
+}

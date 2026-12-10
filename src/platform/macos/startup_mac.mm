@@ -3,6 +3,7 @@
 #include "common/fs_utils.h"
 
 #import <Foundation/Foundation.h>
+#import <ServiceManagement/ServiceManagement.h>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -59,39 +60,67 @@ std::string buildMacLaunchAgentPlist(const std::string& label, const std::string
 namespace platform {
 
 bool syncStartupRegistrationPlatform(bool enable, bool /*clearDisabledApproval*/, std::string* outErr) {
-    std::string plistPath = launchAgentPlistPath();
-    if (plistPath.empty()) {
-        if (outErr) *outErr = "Unable to resolve LaunchAgents directory";
-        return false;
-    }
+    @autoreleasepool {
+        // Always clean up any legacy LaunchAgent plist so macOS does not display duplicate
+        // "Background Items Added" entries alongside SMAppService.
+        std::string plistPath = launchAgentPlistPath();
+        if (!plistPath.empty()) {
+            std::error_code ec;
+            if (std::filesystem::exists(plistPath, ec)) {
+                std::filesystem::remove(plistPath, ec);
+            }
+        }
 
-    if (!enable) {
-        std::error_code ec;
-        if (!std::filesystem::exists(plistPath, ec)) return true;
-        std::filesystem::remove(plistPath, ec);
-        if (ec) {
-            if (outErr) *outErr = "Failed to remove LaunchAgent plist: " + ec.message();
+        NSString* bundlePath = [[NSBundle mainBundle] bundlePath];
+        const bool isAppBundle = (bundlePath != nil && [bundlePath hasSuffix:@".app"]);
+
+        if (@available(macOS 13.0, *)) {
+            if (isAppBundle) {
+                SMAppService* svc = [SMAppService mainAppService];
+                SMAppServiceStatus st = svc.status;
+                NSError* err = nil;
+                if (enable) {
+                    if (st == SMAppServiceStatusEnabled) return true;
+                    BOOL ok = [svc registerAndReturnError:&err];
+                    if (!ok && err && outErr) {
+                        *outErr = std::string([[err localizedDescription] UTF8String] ?: "SMAppService register failed");
+                    }
+                    return ok == YES;
+                } else {
+                    if (st != SMAppServiceStatusEnabled && st != SMAppServiceStatusRequiresApproval) {
+                        return true;
+                    }
+                    BOOL ok = [svc unregisterAndReturnError:&err];
+                    if (!ok && err && outErr) {
+                        *outErr = std::string([[err localizedDescription] UTF8String] ?: "SMAppService unregister failed");
+                    }
+                    return ok == YES;
+                }
+            }
+        }
+
+        // Fallback for non-bundle command-line builds (or macOS < 13)
+        if (!enable) return true;
+        if (plistPath.empty()) {
+            if (outErr) *outErr = "Unable to resolve LaunchAgents directory";
             return false;
         }
-        return true;
+        std::string exePath = getCurrentExePathUtf8();
+        if (exePath.empty()) {
+            if (outErr) *outErr = "Empty executable path";
+            return false;
+        }
+        std::error_code ec;
+        std::filesystem::create_directories(std::filesystem::path(plistPath).parent_path(), ec);
+        std::ofstream f(plistPath, std::ios::binary | std::ios::trunc);
+        if (!f.is_open()) {
+            if (outErr) *outErr = "Failed to write LaunchAgent plist";
+            return false;
+        }
+        std::string content = buildMacLaunchAgentPlist("com.hoverdict.app", exePath);
+        f.write(content.data(), static_cast<std::streamsize>(content.size()));
+        return f.good();
     }
-
-    std::string exePath = getCurrentExePathUtf8();
-    if (exePath.empty()) {
-        if (outErr) *outErr = "Empty executable path";
-        return false;
-    }
-
-    std::error_code ec;
-    std::filesystem::create_directories(std::filesystem::path(plistPath).parent_path(), ec);
-    std::ofstream f(plistPath, std::ios::binary | std::ios::trunc);
-    if (!f.is_open()) {
-        if (outErr) *outErr = "Failed to write LaunchAgent plist";
-        return false;
-    }
-    std::string content = buildMacLaunchAgentPlist("com.hoverdict.app", exePath);
-    f.write(content.data(), static_cast<std::streamsize>(content.size()));
-    return f.good();
 }
 
 } // namespace platform

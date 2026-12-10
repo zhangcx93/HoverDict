@@ -62,15 +62,17 @@ TtsEngine::~TtsEngine() { stop(); }
 
 void TtsEngine::start(StateCallback onStateChanged) {
     stop();
+    std::lock_guard<std::mutex> lock(mu_);
     onState_ = std::move(onStateChanged);
     running_ = true;
-    worker_ = std::thread([this]() { workerLoop(); });
+    // Lazy initialization: defer worker thread + WinRT SpeechSynthesizer creation until the
+    // first speakAsync() call so standby consumes 0 threads and 0 audio subsystem resources.
 }
 
 void TtsEngine::stop() {
     {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!running_) return;
+        if (!running_ && !worker_.joinable()) return;
         running_ = false;
         pendingText_.clear();
         ++pendingGen_;
@@ -93,6 +95,9 @@ uint64_t TtsEngine::speakAsync(const std::string& text) {
         if (!running_) return 0;
         pendingText_ = text;
         gen = ++pendingGen_;
+        if (!worker_.joinable()) {
+            worker_ = std::thread([this]() { workerLoop(); });
+        }
     }
     // Never call PlaySoundW on the UI thread; worker wakes immediately and cancels any active sound
     cv_.notify_one();
@@ -102,7 +107,7 @@ uint64_t TtsEngine::speakAsync(const std::string& text) {
 void TtsEngine::cancelPlayback() {
     {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!running_) return;
+        if (!running_ || !worker_.joinable()) return;
         pendingText_.clear();
         ++pendingGen_;
     }

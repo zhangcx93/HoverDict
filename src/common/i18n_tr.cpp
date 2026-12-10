@@ -389,6 +389,18 @@ static constexpr StrOverride kTrTable[] = {
     { StrId::MenuMinimize, "Simge Durumuna Küçült" },
     { StrId::MenuZoom, "Büyüt" },
     { StrId::MenuBringAllToFront, "Tümünü Öne Getir" },
+    { StrId::MainHistoryEmptyTitle, "Henüz geçmiş yok" },
+    { StrId::MainHistoryEmptyHint, "Ekrandan seçtiğiniz kelimeler burada görünür." },
+    { StrId::MainHistoryClear, "Temizle" },
+    { StrId::MainHistoryDeleteTip, "Geçmişten kaldır" },
+    { StrId::MainPickedFromFmt, "{0} üzerinden seçildi" },
+    { StrId::MainManualSearchTag, "Arandı" },
+    { StrId::MainGenerateAiBtn, "AI açıklaması oluştur" },
+    { StrId::MainCapturedContext, "Yakalanan Bağlam" },
+    { StrId::MainTimeJustNow, "şimdi" },
+    { StrId::MainTimeMinsFmt, "{0}dk" },
+    { StrId::MainTimeHoursFmt, "{0}sa" },
+    { StrId::MainTimeDaysFmt, "{0}g" },
 };
 
 const StrOverride* trTableData() { return kTrTable; }

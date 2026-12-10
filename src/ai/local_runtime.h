@@ -85,11 +85,40 @@ ResolvedAccelLaunch resolveAccelLaunch(const ManagedLlamaConfig& cfg,
 std::string inferExternalServerLabel(const std::string& endpoint);
 bool ollamaModelNameMatches(const std::string& installedName, const std::string& configuredName);
 
+struct ManagedLlamaLaunchParams {
+    std::string modelPath;
+    std::string mmprojPath;
+    std::string alias;
+    int port = 18080;
+    int ctxSize = 4096;
+    int cpuThreads = 0;
+};
+
+// Cross-platform CLI argument builder for managed llama-server (includes --poll 0 and
+// --threads-http 2 on all platforms for minimal standby wakeups and thread footprint).
+std::vector<std::string> buildManagedLlamaArgs(const ManagedLlamaLaunchParams& params,
+                                               const ResolvedAccelLaunch& accel,
+                                               bool forceSingleCpuThread =
+#ifdef __APPLE__
+                                                   true
+#else
+                                                   false
+#endif
+);
+
 #ifdef _WIN32
 // Builds a sorted Unicode environment block (CreateProcessW CREATE_UNICODE_ENVIRONMENT)
 // injecting GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1 unless explicitly configured by the user,
 // preventing Windows WDDM host-visible BAR aperture contention and DWM freezes during VRAM upload.
 std::vector<wchar_t> buildManagedLlamaEnvBlock(const std::vector<std::wstring>& baseEntries);
+#elif defined(__APPLE__)
+// Builds macOS child environment entries for managed llama-server, injecting
+// GGML_METAL_NO_RESIDENCY=1 (prevents libggml-metal's 200Hz background residency-set
+// polling thread from waking the CPU/GPU continuously on standby), GGML_BACKEND_PATH when
+// bundled plugins sit next to llama-server, and OpenMP single-thread safety.
+std::vector<std::string> buildMacManagedLlamaEnvEntries(const std::vector<std::string>& baseEntries,
+                                                        const std::vector<std::string>& args,
+                                                        const std::string& resolvedExePathUtf8 = "");
 #endif
 
 // Manages up to two optional local llama-server processes (Primary/Vision + Split Translator),
@@ -137,6 +166,7 @@ public:
     void requestStop();
     void stopManagedLlama();
     uint32_t primaryProcessId() const;
+    uint32_t translateProcessId() const;
     // Returns true if a managed llama-server was started and exited unexpectedly while idle/running.
     bool isManagedLlamaUnexpectedlyDead() const;
 

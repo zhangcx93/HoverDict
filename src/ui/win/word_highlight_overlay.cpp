@@ -140,6 +140,7 @@ void WordHighlightOverlay::onPopupDismissed(bool quickFade) {
 }
 
 void WordHighlightOverlay::hideImmediate() {
+    const bool wasVisible = (phase_ != AnimPhase::Hidden);
     ++watchSessionId_;
     stopAnimTimer();
     stopWatchTimer();
@@ -148,6 +149,7 @@ void WordHighlightOverlay::hideImmediate() {
     armed_ = false;
     alpha_ = sweepProgress_ = 0.0f;
     if (hwnd_) ShowWindow(hwnd_, SW_HIDE);
+    if (wasVisible && onHidden_) onHidden_();
 }
 
 void WordHighlightOverlay::handleDisplayOrDpiChange() {

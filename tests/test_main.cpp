@@ -14,6 +14,7 @@ int main() {
     testRealHdictIfPresent();
     testHotkeyMonitorReliability();
     testParagraphDragAndSnipHotkeys();
+    testStandbyIdlePredicatesAndSnapshotStore();
     testSpeakerControllerBehavior();
     testParagraphSidePlacementAndConfig();
     testStreamingSseAndThinkFilter();
@@ -39,6 +40,7 @@ int main() {
     testBidirectionalWordAlignments();
     testWordHighlightCoreAndContentLoss();
     testScientificIdentifiersAndSentencePreservation();
+    testLookupHistoryAndFullExpandModel();
 
     if (gFailures == 0) {
         std::cout << "ALL HOVERDICT CORE TESTS PASSED!\n";

@@ -1,0 +1,463 @@
+#include "app/app_services.h"
+
+#include "ai/ai_client.h"
+#include "ai/http_client.h"
+#include "common/config.h"
+#include "common/fs_utils.h"
+#include "common/i18n.h"
+#include "common/log.h"
+#include "common/utf8.h"
+#include "dict/phonetic_utils.h"
+#include "platform/platform.h"
+#include "ui/theme_tokens.h"
+
+namespace hoverdict {
+
+void ActiveModelsGuard::update(const AppConfig& cfg) {
+    std::lock_guard<std::mutex> lock(mu_);
+    primPath_ = toLowerAscii(cfg.ai.managedLlama.modelPath);
+    transPath_ = toLowerAscii(cfg.ai.managedLlama.translateModelPath);
+    visId_ = cfg.ai.activeVisionModelId;
+    transId_ = cfg.ai.activeTranslateModelId;
+}
+
+bool ActiveModelsGuard::matches(const InstalledModel& model) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    const std::string mpLow = toLowerAscii(model.modelPath);
+    return (!mpLow.empty() && (mpLow == primPath_ || mpLow == transPath_)) ||
+           (!model.id.empty() && (model.id == visId_ || model.id == transId_));
+}
+
+AiStatusLabel formatLocalizedAiStatus(const AppConfig& cfg) {
+    const UiLang lang = resolveUiLanguage(cfg.uiLanguage);
+    const AiProvider prov = cfg.ai.effectiveProvider();
+    if (prov == AiProvider::Off) {
+        return { trUtf8(lang, StrId::MainAiStatusOffline), false };
+    }
+    if (!isAiEffectivelyConfigured(cfg)) {
+        return { trUtf8(lang, StrId::MainAiStatusNotConfigured), false };
+    }
+    if (prov == AiProvider::CloudApi) {
+        return { "Cloud \xC2\xB7 " + cfg.ai.cloudModel, true };
+    }
+    if (prov == AiProvider::ExternalLocal) {
+        const std::string srv = inferExternalServerLabel(cfg.ai.externalEndpoint);
+        return { srv + " \xC2\xB7 " + std::string(trUtf8(lang, StrId::MainAiStatusChecking)), false };
+    }
+    return formatPendingAiStatus(cfg);
+}
+
+bool autoBindInstalledLocalModelIfNeeded(AppConfig& cfg, ModelManager& modelMgr) {
+    if (cfg.ai.effectiveProvider() != AiProvider::BuiltinLocal) return false;
+    if (!cfg.ai.managedLlama.modelPath.empty() &&
+        fileExistsUtf8(resolvePathUtf8(cfg.ai.managedLlama.modelPath))) {
+        return false;
+    }
+
+    auto installed = modelMgr.scanInstalledModels();
+    const InstalledModel* chosen = nullptr;
+    for (const auto& m : installed) {
+        if (m.hasVision() || m.role == ModelRole::VisionAndTranslate) {
+            chosen = &m;
+            break;
+        }
+    }
+    if (!chosen && !installed.empty()) chosen = &installed[0];
+    if (!chosen) return false;
+
+    ModelManager::applyLocalModelSelection(cfg, chosen, nullptr);
+    logInfo("Auto-selected installed local model: " + chosen->displayName + " (" + chosen->modelPath + ")");
+    return true;
+}
+
+AppServices::~AppServices() {
+    stopWorkers();
+    localRuntime_.stopManagedLlama();
+}
+
+void AppServices::emitUiEvent(UiEvent ev) {
+    if (postUiEvent_) postUiEvent_(std::move(ev));
+}
+
+void AppServices::attachOrchestrator(IScreenCapture* capture,
+                                     IOcrEngine* ocr,
+                                     IPopupPresenter* popup,
+                                     IWordHighlightPresenter* wordHighlight,
+                                     AppConfig* cfg,
+                                     UiEventSink postUiEvent,
+                                     HistoryUpdatedFn onHistoryUpdated) {
+    postUiEvent_ = std::move(postUiEvent);
+    onHistoryUpdated_ = std::move(onHistoryUpdated);
+
+    lookup_.attach({
+        capture, ocr, &cjkGlyphMatcher_, &dictMgr_, popup, wordHighlight, cfg,
+        postUiEvent_,
+        [this, cfg](uint64_t reqId, const OcrHit& hit, const DictEntry& entry, const ScreenContext& ctx) {
+            if (!cfg) return;
+            if (uint64_t id = history_.recordHoverOffline(reqId, hit, entry, ctx, cfg->targetLanguage); id != 0) {
+                saveHistoryAsync();
+                if (onHistoryUpdated_) onHistoryUpdated_(id, true);
+            }
+        },
+        [this, cfg](uint64_t reqId, const AiExplainResult& ai, const DictEntry* correctedDict, const ScreenContext& ctx) {
+            if (!cfg) return;
+            const size_t beforeCnt = history_.size();
+            if (uint64_t id = history_.updateHoverAi(reqId, ai, correctedDict, ctx, cfg->targetLanguage); id != 0) {
+                saveHistoryAsync();
+                const bool createdNew = (history_.size() > beforeCnt);
+                if (onHistoryUpdated_) onHistoryUpdated_(id, createdNew);
+            }
+        },
+        [this](uint64_t reqId, const std::vector<WordAlignment>& alignments) {
+            if (uint64_t id = history_.updateHoverAlignments(reqId, alignments); id != 0) {
+                saveHistoryAsync();
+                if (onHistoryUpdated_) onHistoryUpdated_(id, false);
+            }
+        }
+    });
+}
+
+void AppServices::startWorkers() {
+    lookup_.start();
+    mainAiWorker_.start([this](MainAiJob& job, const std::atomic<bool>& stop) {
+        if (job.cancelFlag && job.cancelFlag->load(std::memory_order_acquire)) return;
+        DictEntry initDict;
+        const DictEntry* initPtr = nullptr;
+        if (job.query.find(' ') == std::string::npos) {
+            initDict = dictMgr_.lookup(job.query);
+            initPtr = &initDict;
+        }
+        AiExplainResult res = AiClient::explainOrTranslateText(job.cfgSnap, job.query, job.cancelFlag.get(), initPtr);
+        if (res.ok && res.hasSentence()) {
+            augmentWordAlignmentsWithDict(res.sentence, res.translation,
+                [this](const std::string& w) { return dictMgr_.lookup(w); }, res.alignments);
+        }
+        if ((!job.cancelFlag || !job.cancelFlag->load(std::memory_order_acquire)) &&
+            !stop.load(std::memory_order_acquire)) {
+            auto payload = std::make_unique<AiPayload>();
+            payload->requestId = job.reqId;
+            payload->result = std::move(res);
+            UiEvent ev;
+            ev.kind = UiEvent::Kind::MainAiResult;
+            ev.ai = std::move(payload);
+            emitUiEvent(std::move(ev));
+        }
+    });
+    bgWorker_.start();
+    runtimeWorker_.start([](BoundedTaskWorker::Task& task, const std::atomic<bool>& stop) {
+        if (task) task(stop);
+    });
+}
+
+void AppServices::stopWorkers() {
+    cancelMainAi();
+    localRuntime_.requestStop();
+    cjkGlyphMatcher_.stop();
+    lookup_.stop();
+    mainAiWorker_.stop();
+    bgWorker_.stop();
+    runtimeWorker_.stop();
+}
+
+void AppServices::shutdownCore(bool persistHistory) {
+    dictDownloader_.cancelDownload();
+    modelMgr_.cancelDownload();
+    localRuntime_.requestStop();
+    stopWorkers();
+    if (persistHistory && !historyPath_.empty()) {
+        history_.saveToFile(historyPath_);
+    }
+    localRuntime_.stopManagedLlama();
+    httpResetConnectionPool();
+}
+
+void AppServices::initHistoryPath(std::string pathUtf8, bool loadExisting) {
+    historyPath_ = std::move(pathUtf8);
+    if (loadExisting && !historyPath_.empty()) {
+        history_.loadFromFile(historyPath_);
+    }
+}
+
+void AppServices::saveHistoryAsync() {
+    if (historyPath_.empty()) return;
+    JsonValue snap = history_.serializeToJson();
+    std::string path = historyPath_;
+    bgWorker_.submit([path = std::move(path), snap = std::move(snap)](const std::atomic<bool>&) {
+        LookupHistoryStore::saveJsonSnapshotAtomic(path, snap);
+    });
+}
+
+uint64_t AppServices::recordManualSearch(uint64_t reqId, const std::string& query, bool isSentence,
+                                         const DictEntry* dict, const std::string& targetLang) {
+    uint64_t id = history_.recordManualSearch(reqId, query, isSentence, dict, targetLang);
+    if (id != 0) saveHistoryAsync();
+    return id;
+}
+
+void AppServices::bindManualAiToItem(uint64_t reqId, uint64_t itemId) {
+    history_.bindManualAiRequestToItem(reqId, itemId);
+}
+
+void AppServices::deleteHistoryItem(uint64_t id) {
+    if (history_.removeById(id)) saveHistoryAsync();
+}
+
+void AppServices::clearHistory() {
+    history_.clear();
+    saveHistoryAsync();
+}
+
+size_t AppServices::totalLoadedEntries() const {
+    size_t total = 0;
+    for (const auto& info : dictMgr_.loadedInfo()) total += info.entries;
+    return total;
+}
+
+void AppServices::enqueueBgDictLoad(const std::vector<std::string>& paths,
+                                    bool useSystemDict,
+                                    const std::string& ttsAccent) {
+    bgWorker_.submit([this, paths, useSystemDict, ttsAccent](const std::atomic<bool>& stop) {
+        if (stop.load(std::memory_order_acquire)) return;
+        dictMgr_.loadFromPaths(paths, useSystemDict, ttsAccent);
+        if (stop.load(std::memory_order_acquire)) return;
+
+        UiEvent ev;
+        ev.kind = UiEvent::Kind::DictsLoaded;
+        ev.count = totalLoadedEntries();
+        ev.flag = dictMgr_.hasSystemDictionary();
+        emitUiEvent(std::move(ev));
+
+        // Warm up local CJK pixel-stroke glyph index asynchronously (disk-cached, non-blocking).
+        auto cps = CjkGlyphMatcher::collectCodepoints([this](const std::string& w) {
+            return dictMgr_.hasLocalOfflineEntry(w);
+        });
+        if (!stop.load(std::memory_order_acquire)) {
+            cjkGlyphMatcher_.warmupAsync(std::move(cps), CjkGlyphMatcher::defaultCachePath());
+        }
+    });
+}
+
+void AppServices::cancelMainAi() {
+    std::lock_guard<std::mutex> lk(mainCancelMu_);
+    if (mainCancel_) mainCancel_->store(true, std::memory_order_release);
+}
+
+void AppServices::enqueueMainAiQuery(uint64_t reqId, const std::string& query, const AppConfig& cfg) {
+    auto cf = std::make_shared<std::atomic<bool>>(false);
+    {
+        std::lock_guard<std::mutex> lk(mainCancelMu_);
+        if (mainCancel_) mainCancel_->store(true, std::memory_order_release);
+        mainCancel_ = cf;
+    }
+    mainAiWorker_.submit(MainAiJob{ reqId, query, cfg, std::move(cf) });
+}
+
+void AppServices::enqueueRuntimeTask(BoundedTaskWorker::Task fn) {
+    localRuntime_.requestStop();
+    runtimeWorker_.submit(std::move(fn));
+}
+
+void AppServices::startManagedAiOrProbe(const AppConfig& cfg,
+                                        bool isAutoRecovery,
+                                        const std::function<void(const std::string&, bool)>& onImmediateStatus) {
+    if (!isAutoRecovery) {
+        localAiCrashRecoverCount_ = 0;
+        lastLocalAiRecoverMs_ = 0;
+    }
+    AppConfig snap = cfg;
+    const AiProvider prov = snap.ai.effectiveProvider();
+    auto st = formatLocalizedAiStatus(snap);
+    if (onImmediateStatus) onImmediateStatus(st.text, st.ready);
+
+    if (prov == AiProvider::Off || prov == AiProvider::CloudApi || !isAiEffectivelyConfigured(snap)) {
+        enqueueRuntimeTask([this](const std::atomic<bool>&) { localRuntime_.stopManagedLlama(); });
+        return;
+    }
+
+    if (prov == AiProvider::ExternalLocal) {
+        const std::string srvLbl = inferExternalServerLabel(snap.ai.externalEndpoint);
+        const std::string mdLbl = trimAscii(snap.ai.externalModel);
+        enqueueRuntimeTask([this, snap, srvLbl, mdLbl](const std::atomic<bool>& stop) {
+            if (stop.load(std::memory_order_acquire)) return;
+            localRuntime_.stopManagedLlama();
+            if (stop.load(std::memory_order_acquire)) return;
+            auto det = LocalRuntimeManager::probeEndpointModels(snap.ai.externalEndpoint, snap.ai.externalApiKey, &stop);
+            if (stop.load(std::memory_order_acquire)) return;
+
+            const UiLang lang = resolveUiLanguage(snap.uiLanguage);
+            UiEvent ev;
+            ev.kind = UiEvent::Kind::AiStatus;
+            if (!det.found) {
+                ev.flag = false;
+                ev.text = srvLbl + " \xC2\xB7 " + std::string(trUtf8(lang, StrId::MainAiStatusOffline));
+            } else if (mdLbl.empty()) {
+                ev.flag = false;
+                ev.text = srvLbl + " \xC2\xB7 " + std::string(trUtf8(lang, StrId::SetPipeNoModelSet));
+            } else {
+                bool modelPresent = det.models.empty() && !det.isOllama;
+                for (const auto& m : det.models) {
+                    if (ollamaModelNameMatches(m, mdLbl)) { modelPresent = true; break; }
+                }
+                if (!modelPresent) {
+                    ev.flag = false;
+                    ev.text = srvLbl + " \xC2\xB7 " + mdLbl + " (?)";
+                } else {
+                    if (det.isOllama) {
+                        probeOllamaModelCapabilities(snap.ai.externalEndpoint, mdLbl, snap.ai.externalApiKey, &stop);
+                        if (snap.ai.effectiveIsSplit() && !stop.load(std::memory_order_acquire)) {
+                            probeOllamaModelCapabilities(snap.ai.effectiveTranslateEndpoint(),
+                                                         snap.ai.effectiveTranslateModel(),
+                                                         snap.ai.effectiveTranslateApiKey(), &stop);
+                        }
+                    }
+                    if (stop.load(std::memory_order_acquire)) return;
+                    ev.flag = true;
+                    ev.text = srvLbl + " \xC2\xB7 " + mdLbl;
+                }
+            }
+            emitUiEvent(std::move(ev));
+        });
+        return;
+    }
+
+    // Built-in local managed llama-server
+    if (snap.ai.managedLlama.autoStart || snap.ai.managedLlama.translateAutoStart) {
+        ManagedLlamaConfig mlCfg = snap.ai.managedLlama;
+        if (mlCfg.serverExe.empty()) mlCfg.serverExe = platform::defaultLlamaServerRelPath();
+        if (mlCfg.modelAlias.empty()) mlCfg.modelAlias = snap.ai.model;
+        if (mlCfg.translateModelAlias.empty()) mlCfg.translateModelAlias = snap.ai.translateModel;
+        if (snap.ai.mode != "local_split") mlCfg.translateAutoStart = false;
+
+        enqueueRuntimeTask([this, mlCfg](const std::atomic<bool>& stop) {
+            if (stop.load(std::memory_order_acquire)) return;
+            localRuntime_.startManagedLlamaAsync(mlCfg, [this](bool ready, const std::string& detail) {
+                UiEvent ev;
+                ev.kind = UiEvent::Kind::AiStatus;
+                ev.flag = ready;
+                ev.text = detail;
+                emitUiEvent(std::move(ev));
+            });
+        });
+    } else {
+        enqueueRuntimeTask([this](const std::atomic<bool>&) { localRuntime_.stopManagedLlama(); });
+    }
+}
+
+bool AppServices::tryRecoverUnexpectedLlamaDeath(const AppConfig& cfg,
+                                                 const std::function<void(const std::string&, bool)>& onStatus) {
+    if (cfg.ai.effectiveProvider() != AiProvider::BuiltinLocal) return false;
+    if (!cfg.ai.managedLlama.autoStart && !cfg.ai.managedLlama.translateAutoStart) return false;
+    if (!localRuntime_.isManagedLlamaUnexpectedlyDead()) return false;
+
+    const uint64_t nowMs = platform::monotonicMs();
+    if (lastLocalAiRecoverMs_ > 0 && nowMs - lastLocalAiRecoverMs_ > 300000ULL) {
+        localAiCrashRecoverCount_ = 0;
+    }
+    if (localAiCrashRecoverCount_ < 3 &&
+        (lastLocalAiRecoverMs_ == 0 || nowMs - lastLocalAiRecoverMs_ >= 5000ULL)) {
+        ++localAiCrashRecoverCount_;
+        lastLocalAiRecoverMs_ = nowMs;
+        logWarn("Managed llama-server exited unexpectedly — restarting automatically (attempt " +
+                std::to_string(localAiCrashRecoverCount_) + "/3)");
+        startManagedAiOrProbe(cfg, true, onStatus);
+        return true;
+    }
+    if (localAiCrashRecoverCount_ >= 3 && onStatus) {
+        const UiLang lang = resolveUiLanguage(cfg.uiLanguage);
+        onStatus(std::string(trUtf8(lang, StrId::MainAiStatusOffline)), false);
+    }
+    return false;
+}
+
+void AppServices::triggerPreviewCard() {
+    lookup_.triggerPreviewCard([this](BoundedTaskWorker::Task fn) { bgWorker_.submit(std::move(fn)); });
+}
+
+void AppServices::dispatchUiEvent(UiEvent ev, const AppConfig& cfg, const UiDispatchCallbacks& cbs) {
+    switch (ev.kind) {
+        case UiEvent::Kind::OfflineReady:
+            if (ev.offline) lookup_.handleOfflineReady(std::move(ev.offline));
+            break;
+        case UiEvent::Kind::LookupMissed:
+            lookup_.handleLookupMissed(ev.requestId, ev.flag);
+            break;
+        case UiEvent::Kind::AiResult:
+            if (ev.ai) lookup_.handleAiResult(std::move(ev.ai));
+            break;
+        case UiEvent::Kind::AiAlignments:
+            lookup_.handleAiAlignments(ev.requestId, std::move(ev.alignments));
+            break;
+        case UiEvent::Kind::AiDone:
+            lookup_.handleAiDone(ev.requestId, ev.flag, ev.text);
+            break;
+        case UiEvent::Kind::ParagraphStarted:
+            if (ev.paragraph) lookup_.handleParagraphStarted(std::move(ev.paragraph));
+            break;
+        case UiEvent::Kind::ParagraphChunk:
+            lookup_.handleParagraphChunk(ev.requestId, ev.text);
+            break;
+        case UiEvent::Kind::ParagraphDone:
+            lookup_.handleParagraphDone(ev.requestId, ev.flag, ev.extraText, ev.text);
+            break;
+        case UiEvent::Kind::MainAiResult:
+            if (ev.ai) {
+                DictEntry updatedDict;
+                const DictEntry* updatedPtr = nullptr;
+                if (ev.ai->result.ok && !ev.ai->result.word.empty() &&
+                    ev.ai->result.word.find(' ') == std::string::npos) {
+                    updatedDict = dictMgr_.lookup(ev.ai->result.word);
+                    applyAiDictionaryGaps(updatedDict, ev.ai->result, cfg.targetLanguage,
+                                          [this](const std::string& w) { return dictMgr_.lookup(w); });
+                    updatedPtr = &updatedDict;
+                }
+                if (history_.updateManualAi(ev.ai->requestId, ev.ai->result, updatedPtr, cfg.targetLanguage) != 0) {
+                    saveHistoryAsync();
+                }
+                if (cbs.onMainAiResult) cbs.onMainAiResult(ev.ai->requestId, ev.ai->result);
+            }
+            break;
+        case UiEvent::Kind::AiStatus:
+            if (cbs.onAiStatus) cbs.onAiStatus(ev.text, ev.flag);
+            break;
+        case UiEvent::Kind::DictsLoaded:
+            if (cbs.onDictsLoaded) cbs.onDictsLoaded(ev.count, ev.flag);
+            break;
+        case UiEvent::Kind::TtsState:
+            if (cbs.onTtsState) cbs.onTtsState(ev.requestId, ev.flag);
+            break;
+    }
+}
+
+void AppServices::dispatchHookEvent(const HookEvent& ev, const AppConfig& cfg, const HookDispatchCallbacks& cbs) {
+    switch (ev.kind) {
+        case HookEventKind::Prefetch:
+            lookup_.beginPrefetchAt(ev.point.x, ev.point.y);
+            break;
+        case HookEventKind::CancelPrefetch:
+            lookup_.cancelPrefetch();
+            break;
+        case HookEventKind::Trigger:
+            lookup_.onHoldTriggeredAt(ev.point.x, ev.point.y);
+            break;
+        case HookEventKind::Dismiss:
+            lookup_.onPopupDismissed(ev.dismissReason == DismissReason::Escape);
+            break;
+        case HookEventKind::Wheel:
+            if (cbs.onWheel) cbs.onWheel(ev.wheelDelta);
+            break;
+        case HookEventKind::RegionUpdate:
+            if (cbs.onRegionUpdate) cbs.onRegionUpdate(ev.rect, ui::resolveDarkTheme(cfg.theme));
+            break;
+        case HookEventKind::RegionCommit:
+            if (cbs.onRegionCommit) cbs.onRegionCommit(ev.rect);
+            break;
+        case HookEventKind::RegionCancel:
+            if (cbs.onRegionCancel) cbs.onRegionCancel();
+            break;
+        case HookEventKind::SnipStart:
+            if (cbs.onSnipStart) cbs.onSnipStart();
+            break;
+    }
+}
+
+} // namespace hoverdict

@@ -11,6 +11,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <string>
 
 namespace hoverdict {
@@ -27,6 +28,7 @@ public:
 
     bool create(HINSTANCE hInst, ScreenCapture* capture = nullptr);
     void destroy();
+    void setHiddenCallback(std::function<void()> cb) { onHidden_ = std::move(cb); }
 
     void showWord(uint64_t requestId,
                   const RectI& wordRect,
@@ -104,6 +106,7 @@ private:
 
     WordHighlightRenderer renderer_;
     WordContentWatcher watcher_;
+    std::function<void()> onHidden_;
 };
 
 } // namespace hoverdict

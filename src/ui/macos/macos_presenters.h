@@ -83,6 +83,7 @@ public:
     bool isVisible() const override;
     uint64_t activeRequestId() const override;
     uint32_t windowNumber() const;
+    void setHiddenCallback(std::function<void()> cb);
 
     struct Impl;
 private:

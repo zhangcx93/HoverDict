@@ -116,6 +116,13 @@ static constexpr LocaleRow kLocaleTable[] = {
     { StrId::MenuCut, { "カット", "오려두기", "Cortar", "Couper", "Ausschneiden", "Вырезать", "قص", "Recortar", "Taglia" } },
     { StrId::MenuPaste, { "ペースト", "붙여넣기", "Pegar", "Coller", "Einsetzen", "Вставить", "لصق", "Colar", "Incolla" } },
     { StrId::MenuSelectAll, { "すべてを選択", "모두 선택", "Seleccionar todo", "Tout sélectionner", "Alle auswählen", "Выбрать всё", "تحديد الكل", "Selecionar tudo", "Seleziona tutto" } },
+    { StrId::MainHistoryEmptyTitle, { "履歴はまだありません", "아직 기록이 없습니다", "Sin historial aún", "Aucun historique", "Noch kein Verlauf", "История пуста", "لا يوجد سجل بعد", "Sem histórico ainda", "Nessuna cronologia" } },
+    { StrId::MainHistoryEmptyHint, { "画面上で選択した単語がここに表示されます。", "화면에서 선택한 단어가 여기에 표시됩니다.", "Las palabras capturadas en pantalla aparecerán aquí.", "Les mots capturés à l'écran apparaîtront ici.", "Auf dem Bildschirm erfasste Wörter erscheinen hier.", "Слова, выбранные на экране, появятся здесь.", "ستظهر الكلمات الملتقطة على الشاشة هنا.", "Palavras capturadas na tela aparecerão aqui.", "Le parole catturate sullo schermo appariranno qui." } },
+    { StrId::MainHistoryClear, { "消去", "지우기", "Limpiar", "Effacer", "Leeren", "Очистить", "مسح", "Limpar", "Cancella" } },
+    { StrId::MainPickedFromFmt, { "{0} から取得", "{0}에서 선택", "Capturado de {0}", "Capturé depuis {0}", "Erfasst aus {0}", "Из {0}", "من {0}", "Capturado de {0}", "Catturato da {0}" } },
+    { StrId::MainGenerateAiBtn, { "AI 解説を生成", "AI 설명 생성", "Generar explicación con IA", "Générer une explication IA", "KI-Erklärung erzeugen", "Создать пояснение ИИ", "إنشاء شرح بالذكاء الاصطناعي", "Gerar explicação com IA", "Genera spiegazione IA" } },
+    { StrId::MainCapturedContext, { "取得した文脈", "캡처된 문맥", "Contexto capturado", "Contexte capturé", "Erfasster Kontext", "Контекст", "السياق الملتقط", "Contexto capturado", "Contesto catturato" } },
+    { StrId::MainTimeJustNow, { "今", "방금", "ahora", "à l'inst.", "jetzt", "сейчас", "الآن", "agora", "ora" } },
 };
 
 const LocaleRow* localeTableData() { return kLocaleTable; }

@@ -73,6 +73,7 @@ void testOllamaLocalEndToEnd();
 // Input, Audio & UI Core (test_input_audio.cpp, test_ui_core.cpp)
 void testHotkeyMonitorReliability();
 void testParagraphDragAndSnipHotkeys();
+void testStandbyIdlePredicatesAndSnapshotStore();
 void testSpeakerControllerBehavior();
 void testPopupDynamicExpansionAndPrefetchDefaults();
 void testParagraphSidePlacementAndConfig();
@@ -83,3 +84,4 @@ void testCrossPlatformSourceInvariants();
 void testPlatformAndVlmEncoder();
 void testWordHighlightCoreAndContentLoss();
 void testStreamingSseAndThinkFilter();
+void testLookupHistoryAndFullExpandModel();

@@ -193,6 +193,8 @@ DictCardModel buildDictCardModel(const DictEntry& entry,
     const std::string moreLbl = trUtf8(uiLang, StrId::PopupDictMore);
     const std::string lessLbl = trUtf8(uiLang, StrId::PopupDictLess);
 
+    model.fullExpanded = (policy == DictCollapsePolicy::FullExpand);
+
     for (size_t i = 0; i < normalized.size(); ++i) {
         const auto& srcBlk = normalized[i];
         DictViewBlock vb;
@@ -211,17 +213,25 @@ DictCardModel buildDictCardModel(const DictEntry& entry,
         auto fullLines = buildFullLinesForBlock(srcBlk, preferZh, vb.altHeadword);
         if (fullLines.empty()) continue;
 
-        bool truncated = false;
-        const bool isSecondaryMulti = (policy == DictCollapsePolicy::CompactPopup) &&
-                                      (normalized.size() > 1) && (i > 0);
-        auto collapsedLines = buildCollapsedLines(fullLines, policy, isSecondaryMulti, truncated);
+        if (policy == DictCollapsePolicy::FullExpand) {
+            vb.canExpand = false;
+            vb.hiddenLineCount = 0;
+            vb.expanded = true;
+            vb.toggleLabel.clear();
+            vb.lines = std::move(fullLines);
+        } else {
+            bool truncated = false;
+            const bool isSecondaryMulti = (policy == DictCollapsePolicy::CompactPopup) &&
+                                          (normalized.size() > 1) && (i > 0);
+            auto collapsedLines = buildCollapsedLines(fullLines, policy, isSecondaryMulti, truncated);
 
-        vb.canExpand = truncated || (fullLines.size() > collapsedLines.size());
-        vb.hiddenLineCount = (fullLines.size() > collapsedLines.size())
-            ? (fullLines.size() - collapsedLines.size()) : 0;
-        vb.expanded = vb.canExpand && (i < expandedBlocks.size()) && expandedBlocks[i];
-        vb.toggleLabel = vb.expanded ? lessLbl : moreLbl;
-        vb.lines = (vb.expanded || !vb.canExpand) ? std::move(fullLines) : std::move(collapsedLines);
+            vb.canExpand = truncated || (fullLines.size() > collapsedLines.size());
+            vb.hiddenLineCount = (fullLines.size() > collapsedLines.size())
+                ? (fullLines.size() - collapsedLines.size()) : 0;
+            vb.expanded = vb.canExpand && (i < expandedBlocks.size()) && expandedBlocks[i];
+            vb.toggleLabel = vb.expanded ? lessLbl : moreLbl;
+            vb.lines = (vb.expanded || !vb.canExpand) ? std::move(fullLines) : std::move(collapsedLines);
+        }
 
         model.blocks.push_back(std::move(vb));
     }

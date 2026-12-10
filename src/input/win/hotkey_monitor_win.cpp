@@ -101,6 +101,7 @@ struct HotkeyMonitor::Impl {
     static constexpr UINT WM_HOOK_RESET_KEYS          = WM_APP + 3;
     static constexpr UINT WM_HOOK_RESET_AND_REINSTALL = WM_APP + 4;
     static constexpr UINT WM_HOOK_REPLAY_MOUSE        = WM_APP + 5;
+    static constexpr UINT WM_HOOK_SYNC_HOOKS          = WM_APP + 6;
 
     static std::atomic<Impl*> sInstance;
 
@@ -109,28 +110,25 @@ struct HotkeyMonitor::Impl {
     std::thread hookThread;
     std::atomic<DWORD> hookThreadId{ 0 };
     std::atomic<HWND> hookHwnd{ nullptr };
+    std::atomic<bool> syncHooksPending{ false };
 
     std::mutex cfgMu;
     HookConfig pendingCfg{};
 
-    mutable std::atomic<uint32_t> popupSeq{ 0 };
-    PopupSnapshot popupSnap{};
-    uint64_t popupGenCounter = 0;
+    PopupSnapshotStore popupStore;
 
     HHOOK kbHook = nullptr;
     HHOOK mouseHook = nullptr;
     HotkeyStateMachine state;
 
-    bool readPopupSnapshotLockFree(PopupSnapshot& out) const {
-        for (int attempt = 0; attempt < 4; ++attempt) {
-            uint32_t s1 = popupSeq.load(std::memory_order_acquire);
-            if ((s1 & 1u) != 0) continue;
-            PopupSnapshot tmp = popupSnap;
-            std::atomic_thread_fence(std::memory_order_acquire);
-            if (s1 == popupSeq.load(std::memory_order_acquire)) { out = tmp; return true; }
+    void requestSyncHooks() {
+        if (!syncHooksPending.exchange(true, std::memory_order_acq_rel)) {
+            if (HWND hw = hookHwnd.load(std::memory_order_acquire)) {
+                PostMessageW(hw, WM_HOOK_SYNC_HOOKS, 0, 0);
+            } else {
+                syncHooksPending.store(false, std::memory_order_release);
+            }
         }
-        out = PopupSnapshot{};
-        return false;
     }
 
     HotkeyOps makeOps() {
@@ -166,7 +164,7 @@ struct HotkeyMonitor::Impl {
                 if (HWND hw = s->hookHwnd.load(std::memory_order_relaxed)) KillTimer(hw, kHoldTimerId);
             },
             [](void* ctx, PopupSnapshot& out) -> bool {
-                return static_cast<Impl*>(ctx)->readPopupSnapshotLockFree(out);
+                return static_cast<Impl*>(ctx)->popupStore.readLockFree(out);
             },
             [](void* ctx, PointI pt) -> uint32_t {
                 auto* s = static_cast<Impl*>(ctx);
@@ -187,12 +185,35 @@ struct HotkeyMonitor::Impl {
         };
     }
 
-    bool installHooks() {
-        uninstallHooks();
+    bool syncHooksOnHookThread(bool forceReinstall = false) {
+        if (forceReinstall) uninstallHooks();
+        const bool wantKb = state.isEnabled();
+        PopupSnapshot snap{};
+        popupStore.readLockFree(snap);
+        const bool wantMouse = state.needsMouseHook(snap);
+
+        bool ok = true;
         HINSTANCE hInst = GetModuleHandleW(nullptr);
-        kbHook = SetWindowsHookExW(WH_KEYBOARD_LL, kbProc, hInst, 0);
-        mouseHook = SetWindowsHookExW(WH_MOUSE_LL, mouseProc, hInst, 0);
-        return kbHook != nullptr && mouseHook != nullptr;
+        if (wantKb) {
+            if (!kbHook) {
+                kbHook = SetWindowsHookExW(WH_KEYBOARD_LL, kbProc, hInst, 0);
+                if (!kbHook) ok = false;
+            }
+        } else if (kbHook) {
+            UnhookWindowsHookEx(kbHook);
+            kbHook = nullptr;
+        }
+
+        if (wantMouse) {
+            if (!mouseHook) {
+                mouseHook = SetWindowsHookExW(WH_MOUSE_LL, mouseProc, hInst, 0);
+                if (!mouseHook) ok = false;
+            }
+        } else if (mouseHook) {
+            UnhookWindowsHookEx(mouseHook);
+            mouseHook = nullptr;
+        }
+        return ok;
     }
 
     void uninstallHooks() {
@@ -219,7 +240,7 @@ struct HotkeyMonitor::Impl {
         state.reset(initialCfg, true);
         sInstance.store(this, std::memory_order_release);
 
-        if (!installHooks()) {
+        if (!syncHooksOnHookThread(true)) {
             logErr("Failed to install global keyboard/mouse hooks on hook thread");
             uninstallHooks();
             sInstance.store(nullptr, std::memory_order_release);
@@ -257,26 +278,37 @@ struct HotkeyMonitor::Impl {
             self = reinterpret_cast<Impl*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
         }
         if (self) {
-            if (msg == WM_TIMER && wParam == kHoldTimerId) { self->state.onHoldTimer(self->makeOps()); return 0; }
+            if (msg == WM_TIMER && wParam == kHoldTimerId) {
+                self->state.onHoldTimer(self->makeOps());
+                self->syncHooksOnHookThread(false);
+                return 0;
+            }
             if (msg == WM_HOOK_APPLY_CONFIG) {
                 HookConfig next{};
                 { std::lock_guard<std::mutex> lock(self->cfgMu); next = self->pendingCfg; }
                 self->state.cancelActiveRegionDrag(self->makeOps());
                 self->state.cancelPendingHold(self->makeOps());
                 self->state.reset(next, false);
+                self->syncHooksOnHookThread(false);
                 return 0;
             }
             if (msg == WM_HOOK_RESET_KEYS) {
                 self->state.cancelActiveRegionDrag(self->makeOps());
                 self->state.cancelPendingHold(self->makeOps());
                 self->state.resetKeys();
+                self->syncHooksOnHookThread(false);
                 return 0;
             }
             if (msg == WM_HOOK_RESET_AND_REINSTALL) {
                 self->state.cancelActiveRegionDrag(self->makeOps());
                 self->state.cancelPendingHold(self->makeOps());
                 self->state.resetKeys();
-                if (!self->installHooks()) logWarn("Hook reinstall partially failed after resume/unlock");
+                if (!self->syncHooksOnHookThread(true)) logWarn("Hook reinstall partially failed after resume/unlock");
+                return 0;
+            }
+            if (msg == WM_HOOK_SYNC_HOOKS) {
+                self->syncHooksPending.store(false, std::memory_order_release);
+                self->syncHooksOnHookThread(false);
                 return 0;
             }
             if (msg == WM_HOOK_REPLAY_MOUSE) {
@@ -296,7 +328,13 @@ struct HotkeyMonitor::Impl {
                     const bool isUp   = (wParam == WM_KEYUP   || wParam == WM_SYSKEYUP);
                     if (isDown || isUp) {
                         KeyEvent kev{ static_cast<int>(kb->vkCode), isDown };
-                        if (self->state.handleKey(kev, self->makeOps())) return 1;
+                        const bool swallow = self->state.handleKey(kev, self->makeOps());
+                        PopupSnapshot snap{};
+                        self->popupStore.readLockFree(snap);
+                        if (self->state.needsMouseHook(snap) != (self->mouseHook != nullptr)) {
+                            self->requestSyncHooks();
+                        }
+                        if (swallow) return 1;
                     }
                 }
             }
@@ -311,9 +349,26 @@ struct HotkeyMonitor::Impl {
                     return CallNextHookEx(nullptr, code, wParam, lParam);
                 }
                 if (Impl* self = sInstance.load(std::memory_order_relaxed)) {
+                    // Ultra-fast standby path for high-frequency WM_MOUSEMOVE events when no
+                    // hold/drag/auto-dismiss tracking is active: avoids building MouseEvent/HotkeyOps.
+                    if (wParam == WM_MOUSEMOVE) {
+                        PopupSnapshot snap{};
+                        self->popupStore.readLockFree(snap);
+                        if (!self->state.needsMouseMoveTracking(snap)) {
+                            return CallNextHookEx(nullptr, code, wParam, lParam);
+                        }
+                    }
                     MouseEvent mev{};
                     if (translateWinMouseMsg(wParam, ms->pt, ms->mouseData, mev)) {
-                        if (self->state.handleMouse(mev, self->makeOps())) return 1;
+                        const bool swallow = self->state.handleMouse(mev, self->makeOps());
+                        if (wParam != WM_MOUSEMOVE) {
+                            PopupSnapshot snap{};
+                            self->popupStore.readLockFree(snap);
+                            if (self->state.needsMouseHook(snap) != (self->mouseHook != nullptr)) {
+                                self->requestSyncHooks();
+                            }
+                        }
+                        if (swallow) return 1;
                     }
                 }
             }
@@ -355,6 +410,7 @@ void HotkeyMonitor::stop() {
     if (impl_->hookThread.joinable()) impl_->hookThread.join();
     impl_->hookHwnd.store(nullptr, std::memory_order_release);
     impl_->hookThreadId.store(0, std::memory_order_release);
+    impl_->syncHooksPending.store(false, std::memory_order_release);
     impl_->onEvent = nullptr;
 }
 
@@ -386,17 +442,10 @@ bool HotkeyMonitor::isHealthy() const {
 
 void HotkeyMonitor::updatePopupState(bool visible, const RectI& cardRect, const RectI& anchorWordRect,
                                      bool isNewShow, bool pinned, bool requireEnterBeforeAutoLeave) {
-    uint64_t nextGen = impl_->popupGenCounter;
-    if (visible && (!impl_->popupSnap.visible || isNewShow)) nextGen = ++impl_->popupGenCounter;
-
-    uint32_t seq = impl_->popupSeq.load(std::memory_order_relaxed);
-    impl_->popupSeq.store(seq + 1, std::memory_order_release);
-    std::atomic_thread_fence(std::memory_order_release);
-    impl_->popupSnap = { visible, nextGen, cardRect, anchorWordRect,
-                         visible && pinned,
-                         visible && requireEnterBeforeAutoLeave };
-    std::atomic_thread_fence(std::memory_order_release);
-    impl_->popupSeq.store(seq + 2, std::memory_order_release);
+    // Only wake hook thread when visibility/pin changes (not on height animation frames).
+    if (impl_->popupStore.update(visible, cardRect, anchorWordRect, isNewShow, pinned, requireEnterBeforeAutoLeave)) {
+        impl_->requestSyncHooks();
+    }
 }
 
 uint64_t HotkeyMonitor::hookThreadId() const {

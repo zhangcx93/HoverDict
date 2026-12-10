@@ -1,5 +1,6 @@
 #pragma once
 
+#include "app/lookup_history.h"
 #include "common/types.h"
 #include "ui/win/d2d_surface.h"
 #include "ui/win/d2d_widgets.h"
@@ -12,7 +13,7 @@
 #include <dwrite.h>
 #include <wrl/client.h>
 
-#include <deque>
+#include <cstdint>
 #include <functional>
 #include <string>
 #include <vector>
@@ -30,17 +31,24 @@ public:
         std::function<void()> onOpenOnboarding;
         std::function<void()> onToggleHoverEnabled;
         std::function<void()> onPreviewPopup;
+        std::function<void()> onStartSnip;
+        std::function<uint64_t(uint64_t reqId, const std::string& query, bool isSentence, const DictEntry* dict)> onRecordManualSearch;
+        std::function<void(uint64_t reqId, uint64_t itemId)> onBindManualAiToItem;
+        std::function<void(uint64_t id)> onDeleteHistory;
+        std::function<void()> onClearHistory;
     };
 
     MainWindow() = default;
     ~MainWindow();
 
-    bool create(HINSTANCE hInst, const AppConfig& cfg, size_t totalDictEntries, Callbacks cbs);
+    bool create(HINSTANCE hInst, const AppConfig& cfg, size_t totalDictEntries,
+                const LookupHistoryStore* history, Callbacks cbs);
     void destroy();
 
     void showAndFocus();
     void hide();
     bool isVisible() const { return hwnd_ && IsWindowVisible(hwnd_); }
+    bool isHistoryRailVisible() const { return !pillSnapshots_.empty(); }
     HWND hwnd() const { return hwnd_; }
 
     void updateConfig(const AppConfig& cfg, size_t totalDictEntries);
@@ -48,14 +56,23 @@ public:
     const std::string& aiStatusText() const { return aiStatusText_; }
     bool aiReady() const { return aiReady_; }
     void applyAiResult(uint64_t reqId, const AiExplainResult& ai);
+    void onHistoryUpdated(uint64_t affectedId, bool scrollRailToStart);
     void setSpeaking(uint64_t gen, bool speaking);
     void handleDisplayOrThemeChange();
     void setQueryAndTrigger(const std::string& query, bool runAi);
 
 private:
-    struct ChipBtn {
-        std::string label;
-        RectF rect;
+    struct PillSnapshot {
+        uint64_t id = 0;
+        std::wstring label;
+        std::wstring tooltip;
+    };
+
+    struct HistPillHit {
+        uint64_t id = 0;
+        RectF pillRect{};
+        RectF deleteRect{};
+        std::wstring tooltipText;
     };
 
     static LRESULT CALLBACK editSubProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
@@ -67,20 +84,35 @@ private:
     void updateThemeAndTitlebar();
     void updateSearchEditFontAndLayout();
     void updateTooltips();
+    void updateHistoryPillTooltip();
+    void syncHistoryPills();
+    void syncPillDeleteRevealTimer(int nextPillIdx);
     std::wstring formatHoverPillText() const;
-    void hitTest(float x, float y, int& outCtrl, int& outChip, bool& outHist) const;
+    float currentBodyTopY() const;
+    bool isPointInHistoryRail(float x, float y) const;
+    void hitTest(float x, float y, int& outCtrl, int& outPillIdx, bool& outPillDel) const;
+    void refreshHoverAtCursor();
 
     void onSearchTextChanged();
     void onSubmitQuery();
-    void addHistory(const std::string& word);
+    void selectHistoryItem(uint64_t id, bool resetScroll = true);
+    void clearDisplayState();
+    void deleteHistoryItem(uint64_t id);
+    void clearAllHistory();
+    void requestOnDemandAi();
+    void showPillContextMenu(uint64_t itemId, int screenX, int screenY);
     void rebuildContentLayouts();
 
     // Implemented in main_window_render.cpp
     void renderToDC(HDC targetDc);
+    void drawHistoryRail(ID2D1RenderTarget* rt, const ui::UiPalette& pal, const ui::UiBrushes& br,
+                         UiLang uiLang, float topY, float W);
     float drawWelcomeView(ID2D1RenderTarget* rt, const ui::UiPalette& pal, const ui::UiBrushes& br,
-                          UiLang uiLang, float startY, float contentW);
+                          UiLang uiLang, float startX, float startY, float contentW);
     float drawResultView(ID2D1RenderTarget* rt, const ui::UiPalette& pal, const ui::UiBrushes& br,
-                         UiLang uiLang, float startY, float contentW);
+                         UiLang uiLang, float startX, float startY, float contentW);
+    void drawStatusBar(ID2D1RenderTarget* rt, const ui::UiPalette& pal, const ui::UiBrushes& br,
+                       UiLang uiLang, float topY, float W, float H);
 
     HWND hwnd_ = nullptr;
     HWND searchEdit_ = nullptr;
@@ -93,15 +125,17 @@ private:
     HINSTANCE hInst_ = nullptr;
     ui::CustomWindowChrome chrome_{ 40.0f };
     bool trackingMouseLeave_ = false;
+    bool suppressEditChange_ = false;
 
     AppConfig cfg_;
     size_t totalDictEntries_ = 0;
+    const LookupHistoryStore* history_ = nullptr;
     Callbacks cbs_;
 
     bool dark_ = true;
     float dpiScale_ = 1.0f;
-    float clientW_ = 740.0f;
-    float clientH_ = 540.0f;
+    float clientW_ = 780.0f;
+    float clientH_ = 588.0f;
 
     std::string aiStatusText_ = "Starting local AI...";
     bool aiReady_ = false;
@@ -109,34 +143,60 @@ private:
     bool copiedToast_ = false;
     uint64_t copiedToastEndTick_ = 0;
 
+    // Displayed detail state
+    bool hasDisplay_ = false;
+    bool displayIsSentence_ = false;
+    uint64_t selectedHistoryId_ = 0;
+    std::string searchText_;
     std::string currentQuery_;
     DictEntry dict_;
-    std::vector<bool> expandedBlocks_;
     AiExplainResult ai_;
     bool hasAi_ = false;
     bool aiLoading_ = false;
+    LookupOrigin currentOrigin_ = LookupOrigin::ManualSearch;
+    std::string currentPickLocation_;
+    std::string currentSourceSentence_;
+    int64_t currentTimestampMs_ = 0;
+
     uint64_t nextReqId_ = 1;
     uint64_t activeReqId_ = 0;
-    std::deque<std::string> history_;
 
+    // Detail vertical scroll + history pill rail horizontal scroll / drag-slide
     float scrollY_ = 0.0f;
     float maxScrollY_ = 0.0f;
     float contentBottomY_ = 0.0f;
+    float historyScrollX_ = 0.0f;
+    float historyMaxScrollX_ = 0.0f;
+    bool railPointerDown_ = false;
+    bool railDragging_ = false;
+    uint64_t railDownPillId_ = 0;
+    bool railDownPillDel_ = false;
+    float railDragStartX_ = 0.0f;
+    float railDragStartScrollX_ = 0.0f;
+    float lastMouseX_ = -1.0f;
+    float lastMouseY_ = -1.0f;
 
     RectF searchBoxRect_{}, clearBtnRect_{}, translateBtnRect_{};
-    RectF hoverPillRect_{}, settingsBtnRect_{}, previewBtnRect_{}, setupGuideBtnRect_{};
-    RectF lemmaChipRect_{}, wordSpeakerRect_{}, sentSpeakerRect_{}, copyAiBtnRect_{};
-    std::vector<ChipBtn> sampleChips_;
-    std::vector<ChipBtn> historyChips_;
+    RectF hoverPillRect_{}, snipBtnRect_{}, previewTopBtnRect_{}, settingsBtnRect_{};
+    RectF previewBtnRect_{}, setupGuideBtnRect_{};
+    RectF lemmaChipRect_{}, wordSpeakerRect_{}, copyResultRect_{}, sentSpeakerRect_{}, capturedSpeakerRect_{}, generateAiBtnRect_{};
+    std::vector<PillSnapshot> pillSnapshots_;
+    std::vector<HistPillHit> histPills_;
 
-    int hoveredCtrl_ = 0; // 1=clear,2=translate,3=hoverPill,4=settings,5=preview,6=wordSpk,7=sentSpk,8=copyAi,9=lemmaChip,10=setupGuide
-    int hoveredChipIdx_ = -1;
-    int hoveredToggleBlock_ = -1;
-    bool hoveredChipIsHist_ = false;
+    // 1=clearSearch, 2=submit, 3=hoverPill, 4=settings, 5=previewWelcome, 6=wordSpk, 7=sentSpk,
+    // 8=copyResult, 9=lemmaChip, 10=setupGuide, 12=previewTop, 13=snipTop, 14=generateAi, 15=capturedSpk
+    int hoveredCtrl_ = 0;
+    int hoveredPillIdx_ = -1;
+    bool hoveredPillDelete_ = false;
+    bool pillDeleteRevealed_ = false;
+    uint64_t pillRevealTargetId_ = 0;
+    uint64_t lastTooltipPillId_ = 0;
     float senseBlockX_ = 0.0f;
     float senseBlockY_ = 0.0f;
     float sentenceBoxX_ = 0.0f;
     float sentenceBoxY_ = 0.0f;
+    float capturedBoxX_ = 0.0f;
+    float capturedBoxY_ = 0.0f;
     ui::SentenceWordHover sentenceHover_{};
 
     ui::D2DSurface surf_;
@@ -144,8 +204,10 @@ private:
     ui::DictTextFormats dictFmt_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fmtTitle_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fmtSmall_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fmtPill_;
     ui::DictSenseBlock senseBlock_;
     ui::BilingualSentenceBlock sentenceBlock_;
+    ui::BilingualSentenceBlock capturedSentBlock_;
 };
 
 } // namespace hoverdict

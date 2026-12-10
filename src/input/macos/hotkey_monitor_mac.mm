@@ -190,10 +190,13 @@ struct HotkeyMonitor::Impl {
     std::atomic<bool> running{ false };
     std::atomic<bool> appEnabled{ true };
     std::atomic<int> trackpadGestureMode{ 1 }; // 0=off, 1=quicklook, 2=force_click
+    bool hasGestureTapMask = false;
     std::atomic<uint64_t> threadId{ 0 };
     std::thread tapThread;
     CFRunLoopRef runLoop = nullptr;
     CFMachPortRef eventTap = nullptr;
+    CFMachPortRef moveTap = nullptr;
+    bool moveTapEnabled = false;
     CFRunLoopTimerRef holdTimer = nullptr;
     std::mutex mu;
 
@@ -204,11 +207,17 @@ struct HotkeyMonitor::Impl {
     std::atomic<bool> leftBtnDown{ false };
     std::atomic<int> leftDownX{ 0 };
     std::atomic<int> leftDownY{ 0 };
-    std::atomic<int64_t> leftDragDistSq{ 0 };
 
     std::shared_ptr<std::atomic<bool>> monitorAlive;
     id globalPressureMonitor = nil;
     id localPressureMonitor = nil;
+
+    bool isForceClickStationary(PointI curPt) const {
+        if (!leftBtnDown.load(std::memory_order_acquire)) return true;
+        const int64_t dx = static_cast<int64_t>(curPt.x) - leftDownX.load(std::memory_order_relaxed);
+        const int64_t dy = static_cast<int64_t>(curPt.y) - leftDownY.load(std::memory_order_relaxed);
+        return (dx * dx + dy * dy) <= (16LL * 16LL);
+    }
 
     void tryEmitTrackpadLookup(const char* sourceTag, PointI pt, uint64_t cooldownMs) {
         const uint64_t now = platform::monotonicMs();
@@ -227,6 +236,10 @@ struct HotkeyMonitor::Impl {
 
     void installPressureMonitors() {
         removePressureMonitors();
+        if (!appEnabled.load(std::memory_order_acquire) ||
+            trackpadGestureMode.load(std::memory_order_acquire) == 0) {
+            return;
+        }
         auto alive = std::make_shared<std::atomic<bool>>(true);
         monitorAlive = alive;
         Impl* rawSelf = this;
@@ -244,12 +257,13 @@ struct HotkeyMonitor::Impl {
                     if (stage >= 2) {
                         const NSEventModifierFlags mods = ev.modifierFlags &
                             (NSEventModifierFlagCommand | NSEventModifierFlagOption | NSEventModifierFlagControl);
-                        const bool stationary = (rawSelf->leftDragDistSq.load(std::memory_order_relaxed) <= 16LL * 16LL);
+                        PointI curPt = currentCursorQuartzPoint(nullptr);
+                        const bool stationary = rawSelf->isForceClickStationary(curPt);
                         if (mods == 0 && stationary && prevStage < 2 &&
                             !rawSelf->forceClickFiredThisPress.load(std::memory_order_acquire)) {
                             rawSelf->forceClickFiredThisPress.store(true, std::memory_order_release);
                             rawSelf->lastForceTriggerMs.store(platform::monotonicMs(), std::memory_order_release);
-                            rawSelf->tryEmitTrackpadLookup("Force Touch (AppKit)", currentCursorQuartzPoint(nullptr), 280ULL);
+                            rawSelf->tryEmitTrackpadLookup("Force Touch (AppKit)", curPt, 280ULL);
                         }
                     } else if (stage == 0) {
                         rawSelf->forceClickFiredThisPress.store(false, std::memory_order_release);
@@ -266,12 +280,13 @@ struct HotkeyMonitor::Impl {
                     if (stage >= 2) {
                         const NSEventModifierFlags mods = ev.modifierFlags &
                             (NSEventModifierFlagCommand | NSEventModifierFlagOption | NSEventModifierFlagControl);
-                        const bool stationary = (rawSelf->leftDragDistSq.load(std::memory_order_relaxed) <= 16LL * 16LL);
+                        PointI curPt = currentCursorQuartzPoint(nullptr);
+                        const bool stationary = rawSelf->isForceClickStationary(curPt);
                         if (mods == 0 && stationary) {
                             if (prevStage < 2 && !rawSelf->forceClickFiredThisPress.load(std::memory_order_acquire)) {
                                 rawSelf->forceClickFiredThisPress.store(true, std::memory_order_release);
                                 rawSelf->lastForceTriggerMs.store(platform::monotonicMs(), std::memory_order_release);
-                                rawSelf->tryEmitTrackpadLookup("Force Touch (local)", currentCursorQuartzPoint(nullptr), 280ULL);
+                                rawSelf->tryEmitTrackpadLookup("Force Touch (local)", curPt, 280ULL);
                             }
                             if (rawSelf->forceClickFiredThisPress.load(std::memory_order_acquire)) {
                                 return nil;
@@ -312,27 +327,28 @@ struct HotkeyMonitor::Impl {
         }
     }
 
-    mutable std::atomic<uint32_t> popupSeq{ 0 };
-    PopupSnapshot popupSnap{};
-    uint64_t popupGenCounter = 0;
+    PopupSnapshotStore popupStore;
 
     HotkeyStateMachine state;
 
-    bool readPopupSnapshotLockFree(PopupSnapshot& out) const {
-        for (int attempt = 0; attempt < 4; ++attempt) {
-            uint32_t s1 = popupSeq.load(std::memory_order_acquire);
-            if ((s1 & 1u) != 0) continue;
-            PopupSnapshot tmp = popupSnap;
-            std::atomic_thread_fence(std::memory_order_acquire);
-            if (s1 == popupSeq.load(std::memory_order_acquire)) { out = tmp; return true; }
+    void syncMoveTapEnabledOnTapThread() {
+        if (!moveTap) return;
+        PopupSnapshot snap{};
+        popupStore.readLockFree(snap);
+        const bool wantMove = appEnabled.load(std::memory_order_acquire) &&
+                              state.needsMouseMoveTracking(snap);
+        if (wantMove != moveTapEnabled) {
+            moveTapEnabled = wantMove;
+            CGEventTapEnable(moveTap, wantMove);
         }
-        out = PopupSnapshot{};
-        return false;
     }
 
     static void holdTimerCallback(CFRunLoopTimerRef /*timer*/, void* info) {
         auto* self = static_cast<Impl*>(info);
-        if (self) self->state.onHoldTimer(self->makeOps());
+        if (self) {
+            self->state.onHoldTimer(self->makeOps());
+            self->syncMoveTapEnabledOnTapThread();
+        }
     }
 
     void cancelHoldTimerOnTapThread() {
@@ -385,7 +401,7 @@ struct HotkeyMonitor::Impl {
                 s->cancelHoldTimerOnTapThread();
             },
             [](void* ctx, PopupSnapshot& out) -> bool {
-                return static_cast<Impl*>(ctx)->readPopupSnapshotLockFree(out);
+                return static_cast<Impl*>(ctx)->popupStore.readLockFree(out);
             },
             [](void* ctx, PointI pt) -> uint32_t {
                 auto* s = static_cast<Impl*>(ctx);
@@ -435,11 +451,38 @@ struct HotkeyMonitor::Impl {
         };
     }
 
+    static CGEventRef moveTapCallback(CGEventTapProxy /*proxy*/, CGEventType type, CGEventRef event, void* refcon) {
+        auto* self = static_cast<Impl*>(refcon);
+        if (!self) return event;
+        if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+            // Only re-enable if we intentionally want moveTap active; calling CGEventTapEnable(tap, false)
+            // itself triggers kCGEventTapDisabledByUserInput and would loop if called again here!
+            if (self->moveTap && self->moveTapEnabled) {
+                CGEventTapEnable(self->moveTap, true);
+            }
+            return event;
+        }
+        if (!self->moveTapEnabled) return event;
+
+        CGPoint loc = CGEventGetLocation(event);
+        MouseEvent mev{};
+        mev.kind = MouseEventKind::Move;
+        mev.point = { static_cast<int>(std::lround(loc.x)), static_cast<int>(std::lround(loc.y)) };
+        self->state.handleMouse(mev, self->makeOps());
+        self->syncMoveTapEnabledOnTapThread();
+        return event;
+    }
+
     static CGEventRef tapCallback(CGEventTapProxy /*proxy*/, CGEventType type, CGEventRef event, void* refcon) {
         auto* self = static_cast<Impl*>(refcon);
         if (!self) return event;
         if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
-            if (self->eventTap) CGEventTapEnable(self->eventTap, true);
+            if (self->eventTap && self->appEnabled.load(std::memory_order_acquire)) {
+                CGEventTapEnable(self->eventTap, true);
+            }
+            return event;
+        }
+        if (!self->appEnabled.load(std::memory_order_acquire)) {
             return event;
         }
         if (CGEventGetIntegerValueField(event, kCGEventSourceUserData) == kReplayMouseMagicUserData) {
@@ -454,7 +497,7 @@ struct HotkeyMonitor::Impl {
             rawType == static_cast<uint64_t>(NSEventTypeQuickLook) ||
             rawType == static_cast<uint64_t>(NSEventTypePressure)) {
             const int mode = self->trackpadGestureMode.load(std::memory_order_acquire);
-            if (!self->appEnabled.load(std::memory_order_acquire) || mode == 0) {
+            if (mode == 0) {
                 return event;
             }
             @autoreleasepool {
@@ -481,12 +524,13 @@ struct HotkeyMonitor::Impl {
                     if (stage >= 2) {
                         const CGEventFlags mods = CGEventGetFlags(event) &
                             (kCGEventFlagMaskCommand | kCGEventFlagMaskAlternate | kCGEventFlagMaskControl);
-                        const bool stationary = (self->leftDragDistSq.load(std::memory_order_relaxed) <= 16LL * 16LL);
+                        PointI curPt = currentCursorQuartzPoint(event);
+                        const bool stationary = self->isForceClickStationary(curPt);
                         if (mods == 0 && stationary) {
                             if (prevStage < 2 && !self->forceClickFiredThisPress.load(std::memory_order_acquire)) {
                                 self->forceClickFiredThisPress.store(true, std::memory_order_release);
                                 self->lastForceTriggerMs.store(platform::monotonicMs(), std::memory_order_release);
-                                self->tryEmitTrackpadLookup("Force Touch", currentCursorQuartzPoint(event), 280ULL);
+                                self->tryEmitTrackpadLookup("Force Touch", curPt, 280ULL);
                             }
                             if (self->forceClickFiredThisPress.load(std::memory_order_acquire)) {
                                 // Suppress Stage-2 Force Click QuickLook preview while keeping Stage-1 normal clicks intact
@@ -511,9 +555,9 @@ struct HotkeyMonitor::Impl {
                     CGEventFlags flags = CGEventGetFlags(event);
                     isDown = isRawModifierDownInEvent(flags, vk);
                 }
-                if (self->state.handleKey({ vk, isDown }, self->makeOps())) {
-                    return nullptr;
-                }
+                bool swallow = self->state.handleKey({ vk, isDown }, self->makeOps());
+                self->syncMoveTapEnabledOnTapThread();
+                if (swallow) return nullptr;
             }
             return event;
         }
@@ -523,26 +567,10 @@ struct HotkeyMonitor::Impl {
         mev.point = { static_cast<int>(std::lround(loc.x)), static_cast<int>(std::lround(loc.y)) };
         bool handled = true;
         switch (type) {
-            case kCGEventMouseMoved:
-            case kCGEventRightMouseDragged:
-            case kCGEventOtherMouseDragged:
-                mev.kind = MouseEventKind::Move;
-                break;
-            case kCGEventLeftMouseDragged:
-                mev.kind = MouseEventKind::Move;
-                if (self->leftBtnDown.load(std::memory_order_relaxed)) {
-                    const int64_t dx = static_cast<int64_t>(mev.point.x) - self->leftDownX.load(std::memory_order_relaxed);
-                    const int64_t dy = static_cast<int64_t>(mev.point.y) - self->leftDownY.load(std::memory_order_relaxed);
-                    const int64_t d2 = dx * dx + dy * dy;
-                    int64_t cur = self->leftDragDistSq.load(std::memory_order_relaxed);
-                    if (d2 > cur) self->leftDragDistSq.store(d2, std::memory_order_relaxed);
-                }
-                break;
             case kCGEventLeftMouseDown:
                 mev.kind = MouseEventKind::ButtonDown; mev.button = MouseButton::Left;
                 self->leftDownX.store(mev.point.x, std::memory_order_relaxed);
                 self->leftDownY.store(mev.point.y, std::memory_order_relaxed);
-                self->leftDragDistSq.store(0, std::memory_order_relaxed);
                 self->leftBtnDown.store(true, std::memory_order_release);
                 self->forceClickFiredThisPress.store(false, std::memory_order_release);
                 break;
@@ -570,8 +598,10 @@ struct HotkeyMonitor::Impl {
                 handled = false;
                 break;
         }
-        if (handled && self->state.handleMouse(mev, self->makeOps())) {
-            return nullptr;
+        if (handled) {
+            bool swallow = self->state.handleMouse(mev, self->makeOps());
+            self->syncMoveTapEnabledOnTapThread();
+            if (swallow) return nullptr;
         }
         return event;
     }
@@ -599,29 +629,32 @@ bool HotkeyMonitor::start(EventCallback onEvent, const AppConfig& cfg) {
         return false;
     }
 
+    const bool wantGestureTap = (parseTrackpadGestureMode(cfg.trackpadLookupGesture) != 0);
+    impl_->hasGestureTapMask = wantGestureTap;
+    const bool initiallyEnabled = cfg.enabled;
+
     std::atomic<bool> ready{ false };
     std::atomic<bool> ok{ false };
-    impl_->tapThread = std::thread([this, &ready, &ok]() {
+    impl_->tapThread = std::thread([this, &ready, &ok, wantGestureTap, initiallyEnabled]() {
         @autoreleasepool {
+            // Primary active tap handles ONLY low-frequency discrete events (keys, mouse clicks,
+            // and optional trackpad gestures). High-frequency mouse move/drag events live on a
+            // separate listen-only tap that stays DISABLED on standby for ~0% idle CPU.
             CGEventMask mask =
                 CGEventMaskBit(kCGEventKeyDown) |
                 CGEventMaskBit(kCGEventKeyUp) |
                 CGEventMaskBit(kCGEventFlagsChanged) |
-                CGEventMaskBit(kCGEventMouseMoved) |
                 CGEventMaskBit(kCGEventLeftMouseDown) |
                 CGEventMaskBit(kCGEventLeftMouseUp) |
                 CGEventMaskBit(kCGEventRightMouseDown) |
                 CGEventMaskBit(kCGEventRightMouseUp) |
                 CGEventMaskBit(kCGEventOtherMouseDown) |
-                CGEventMaskBit(kCGEventOtherMouseUp) |
-                CGEventMaskBit(kCGEventLeftMouseDragged) |
-                CGEventMaskBit(kCGEventRightMouseDragged) |
-                CGEventMaskBit(kCGEventOtherMouseDragged) |
-                // Do NOT intercept kCGEventScrollWheel on macOS: AppKit natively delivers continuous
-                // trackpad/mouse scroll events (with inertial momentum & elasticity) directly to NSScrollView!
-                CGEventMaskBit(static_cast<CGEventType>(NSEventTypeGesture)) |
-                CGEventMaskBit(static_cast<CGEventType>(NSEventTypeQuickLook)) |
-                CGEventMaskBit(static_cast<CGEventType>(NSEventTypePressure));
+                CGEventMaskBit(kCGEventOtherMouseUp);
+            if (wantGestureTap) {
+                mask |= CGEventMaskBit(static_cast<CGEventType>(NSEventTypeGesture)) |
+                        CGEventMaskBit(static_cast<CGEventType>(NSEventTypeQuickLook)) |
+                        CGEventMaskBit(static_cast<CGEventType>(NSEventTypePressure));
+            }
 
             CFMachPortRef tap = CGEventTapCreate(
                 kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault,
@@ -633,15 +666,33 @@ bool HotkeyMonitor::start(EventCallback onEvent, const AppConfig& cfg) {
                 return;
             }
 
+            // Secondary listen-only tap for mouse moves/drags: never blocks WindowServer and
+            // remains disabled whenever HoverDict is idle (no popup, no hold, no region drag).
+            CGEventMask moveMask =
+                CGEventMaskBit(kCGEventMouseMoved) |
+                CGEventMaskBit(kCGEventLeftMouseDragged) |
+                CGEventMaskBit(kCGEventRightMouseDragged) |
+                CGEventMaskBit(kCGEventOtherMouseDragged);
+            CFMachPortRef mTap = CGEventTapCreate(
+                kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionListenOnly,
+                moveMask, Impl::moveTapCallback, impl_.get());
+
             CFRunLoopSourceRef src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0);
+            CFRunLoopSourceRef mSrc = mTap ? CFMachPortCreateRunLoopSource(kCFAllocatorDefault, mTap, 0) : nullptr;
             CFRunLoopRef rl = CFRunLoopGetCurrent();
             {
                 std::lock_guard<std::mutex> lk(impl_->mu);
                 impl_->eventTap = tap;
+                impl_->moveTap = mTap;
+                impl_->moveTapEnabled = false;
                 impl_->runLoop = rl;
             }
             CFRunLoopAddSource(rl, src, kCFRunLoopCommonModes);
-            CGEventTapEnable(tap, true);
+            CGEventTapEnable(tap, initiallyEnabled);
+            if (mTap && mSrc) {
+                CFRunLoopAddSource(rl, mSrc, kCFRunLoopCommonModes);
+                CGEventTapEnable(mTap, false);
+            }
 
             impl_->threadId.store(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(pthread_self())),
                                   std::memory_order_release);
@@ -656,9 +707,19 @@ bool HotkeyMonitor::start(EventCallback onEvent, const AppConfig& cfg) {
             CFRunLoopRemoveSource(rl, src, kCFRunLoopCommonModes);
             CFRelease(src);
             CFRelease(tap);
+            if (mTap) {
+                CGEventTapEnable(mTap, false);
+                if (mSrc) {
+                    CFRunLoopRemoveSource(rl, mSrc, kCFRunLoopCommonModes);
+                    CFRelease(mSrc);
+                }
+                CFRelease(mTap);
+            }
             {
                 std::lock_guard<std::mutex> lk(impl_->mu);
                 impl_->eventTap = nullptr;
+                impl_->moveTap = nullptr;
+                impl_->moveTapEnabled = false;
                 impl_->runLoop = nullptr;
             }
             impl_->running.store(false, std::memory_order_release);
@@ -687,9 +748,27 @@ void HotkeyMonitor::stop() {
 
 void HotkeyMonitor::updateConfig(const AppConfig& cfg) {
     impl_->lastConfig = cfg;
+    const int newGestureMode = parseTrackpadGestureMode(cfg.trackpadLookupGesture);
+    const bool wantGestureTap = (newGestureMode != 0);
+    const bool needMaskRebuild = impl_->running.load(std::memory_order_acquire) &&
+                                 (wantGestureTap != impl_->hasGestureTapMask);
+
     impl_->appEnabled.store(cfg.enabled, std::memory_order_release);
-    impl_->trackpadGestureMode.store(parseTrackpadGestureMode(cfg.trackpadLookupGesture), std::memory_order_release);
+    impl_->trackpadGestureMode.store(newGestureMode, std::memory_order_release);
+
+    if (needMaskRebuild && impl_->onEvent && AXIsProcessTrusted()) {
+        EventCallback cb = impl_->onEvent;
+        start(std::move(cb), cfg);
+        return;
+    }
+
+    if (impl_->running.load(std::memory_order_acquire)) {
+        if (cfg.enabled && wantGestureTap) impl_->installPressureMonitors();
+        else impl_->removePressureMonitors();
+    }
+
     HookConfig next = HotkeyStateMachine::buildHookConfig(cfg);
+    const bool enableTap = cfg.enabled;
     std::lock_guard<std::mutex> lk(impl_->mu);
     if (impl_->runLoop) {
         CFRunLoopPerformBlock(impl_->runLoop, kCFRunLoopCommonModes, ^{
@@ -697,6 +776,8 @@ void HotkeyMonitor::updateConfig(const AppConfig& cfg) {
             impl_->state.cancelActiveRegionDrag(ops);
             impl_->state.cancelPendingHold(ops);
             impl_->state.reset(next, false);
+            if (impl_->eventTap) CGEventTapEnable(impl_->eventTap, enableTap);
+            impl_->syncMoveTapEnabledOnTapThread();
         });
         CFRunLoopWakeUp(impl_->runLoop);
     } else {
@@ -712,6 +793,7 @@ void HotkeyMonitor::resetKeyState() {
             impl_->state.cancelActiveRegionDrag(ops);
             impl_->state.cancelPendingHold(ops);
             impl_->state.resetKeys();
+            impl_->syncMoveTapEnabledOnTapThread();
         });
         CFRunLoopWakeUp(impl_->runLoop);
     }
@@ -720,17 +802,20 @@ void HotkeyMonitor::resetKeyState() {
 bool HotkeyMonitor::isHealthy() const {
     if (!impl_ || !impl_->running.load(std::memory_order_acquire)) return false;
     std::lock_guard<std::mutex> lk(impl_->mu);
-    return impl_->eventTap != nullptr && CGEventTapIsEnabled(impl_->eventTap);
+    if (!impl_->eventTap) return false;
+    if (!impl_->appEnabled.load(std::memory_order_acquire)) return true;
+    return CGEventTapIsEnabled(impl_->eventTap);
 }
 
 void HotkeyMonitor::resetAndReinstall() {
     resetKeyState();
+    const bool wantEnabled = impl_->appEnabled.load(std::memory_order_acquire);
     bool needRestart = false;
     {
         std::lock_guard<std::mutex> lk(impl_->mu);
         if (impl_->eventTap) {
-            CGEventTapEnable(impl_->eventTap, true);
-            if (!CGEventTapIsEnabled(impl_->eventTap)) needRestart = true;
+            CGEventTapEnable(impl_->eventTap, wantEnabled);
+            if (wantEnabled && !CGEventTapIsEnabled(impl_->eventTap)) needRestart = true;
         } else {
             needRestart = true;
         }
@@ -745,17 +830,16 @@ void HotkeyMonitor::resetAndReinstall() {
 
 void HotkeyMonitor::updatePopupState(bool visible, const RectI& cardRect, const RectI& anchorWordRect,
                                      bool isNewShow, bool pinned, bool requireEnterBeforeAutoLeave) {
-    uint64_t nextGen = impl_->popupGenCounter;
-    if (visible && (!impl_->popupSnap.visible || isNewShow)) nextGen = ++impl_->popupGenCounter;
-
-    uint32_t seq = impl_->popupSeq.load(std::memory_order_relaxed);
-    impl_->popupSeq.store(seq + 1, std::memory_order_release);
-    std::atomic_thread_fence(std::memory_order_release);
-    impl_->popupSnap = { visible, nextGen, cardRect, anchorWordRect,
-                         visible && pinned,
-                         visible && requireEnterBeforeAutoLeave };
-    std::atomic_thread_fence(std::memory_order_release);
-    impl_->popupSeq.store(seq + 2, std::memory_order_release);
+    // Only wake tap thread when visibility/pin changes (not on height animation frames).
+    if (impl_->popupStore.update(visible, cardRect, anchorWordRect, isNewShow, pinned, requireEnterBeforeAutoLeave)) {
+        std::lock_guard<std::mutex> lk(impl_->mu);
+        if (impl_->runLoop) {
+            CFRunLoopPerformBlock(impl_->runLoop, kCFRunLoopCommonModes, ^{
+                impl_->syncMoveTapEnabledOnTapThread();
+            });
+            CFRunLoopWakeUp(impl_->runLoop);
+        }
+    }
 }
 
 uint64_t HotkeyMonitor::hookThreadId() const {

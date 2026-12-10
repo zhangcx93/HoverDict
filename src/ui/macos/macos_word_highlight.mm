@@ -191,6 +191,7 @@ struct MacWordHighlightPresenter::Impl {
     bool visible = false;
     bool armed = false;
     uint64_t activeReqId = 0;
+    std::function<void()> onHidden;
 
     NaturalStrokeSpec spec{};
     WordBackdropStyle backdrop{};
@@ -293,12 +294,14 @@ struct MacWordHighlightPresenter::Impl {
     }
 
     void hideNow() {
+        const bool wasVisible = visible;
         visible = false;
         armed = false;
         phase = Phase::Hidden;
         alpha = 0.0f;
         if (timer) { [timer invalidate]; timer = nil; }
         if (window) [window orderOut:nil];
+        if (wasVisible && onHidden) onHidden();
     }
 
     void draw(CGContextRef ctx) {
@@ -499,6 +502,10 @@ uint32_t MacWordHighlightPresenter::windowNumber() const {
     if (!impl_ || !impl_->window) return 0;
     NSInteger num = impl_->window.windowNumber;
     return (num > 0) ? static_cast<uint32_t>(num) : 0;
+}
+
+void MacWordHighlightPresenter::setHiddenCallback(std::function<void()> cb) {
+    if (impl_) impl_->onHidden = std::move(cb);
 }
 
 } // namespace hoverdict

@@ -75,7 +75,9 @@ set(HOVERDICT_CORE_SHARED_SOURCES
     src/ai/model_catalog.cpp
     src/ai/model_manager.cpp
     src/ai/model_downloader.cpp
+    src/app/lookup_history.cpp
     src/app/lookup_orchestrator.cpp
+    src/app/app_services.cpp
     src/ui/dict_view_model.cpp
     src/ui/popup_layout.cpp
     src/ui/word_highlight_core.cpp
@@ -160,6 +162,7 @@ elseif(APPLE)
         "-framework ImageIO"
         "-framework Carbon"
         "-framework ApplicationServices"
+        "-framework ServiceManagement"
     )
 endif()
 

@@ -5,6 +5,7 @@
 #include "ai/http_client.h"
 #include "ai/local_runtime.h"
 #include "ai/model_manager.h"
+#include "app/app_services.h"
 #include "common/config.h"
 #include "common/fs_utils.h"
 #include "common/utf8.h"
@@ -330,6 +331,20 @@ void testNonBlockingRuntimeHelpers() {
     }
 
 #ifdef __APPLE__
+    // Verify macOS managed llama-server env injects GGML_METAL_NO_RESIDENCY=1 (zero 200Hz standby polling)
+    // and OMP_NUM_THREADS=1 while honoring explicit user overrides.
+    {
+        auto envDef = buildMacManagedLlamaEnvEntries({ "PATH=/usr/bin" }, { "-t", "1" }, "");
+        EXPECT_TRUE(std::find(envDef.begin(), envDef.end(), "GGML_METAL_NO_RESIDENCY=1") != envDef.end());
+        EXPECT_TRUE(std::find(envDef.begin(), envDef.end(), "OMP_NUM_THREADS=1") != envDef.end());
+
+        auto envOvr = buildMacManagedLlamaEnvEntries(
+            { "PATH=/usr/bin", "GGML_METAL_NO_RESIDENCY=0", "OMP_NUM_THREADS=4" }, { "-t", "1" }, "");
+        EXPECT_TRUE(std::find(envOvr.begin(), envOvr.end(), "GGML_METAL_NO_RESIDENCY=1") == envOvr.end());
+        EXPECT_TRUE(std::find(envOvr.begin(), envOvr.end(), "GGML_METAL_NO_RESIDENCY=0") != envOvr.end());
+        EXPECT_TRUE(std::find(envOvr.begin(), envOvr.end(), "OMP_NUM_THREADS=4") != envOvr.end());
+    }
+
     // Verify ManagedProcess starts, reports alive, and terminates cleanly without zombies on macOS.
     {
         platform::ManagedProcess proc;
@@ -337,6 +352,7 @@ void testNonBlockingRuntimeHelpers() {
         popts.exePathUtf8 = "/bin/sleep";
         popts.args = { "15" };
         popts.lowPriority = true;
+        popts.killOnParentExit = true;
         std::string err;
         EXPECT_TRUE(proc.start(popts, err));
         EXPECT_TRUE(proc.isAlive() && proc.processId() > 0);
@@ -344,6 +360,116 @@ void testNonBlockingRuntimeHelpers() {
         EXPECT_TRUE(!proc.isAlive());
     }
 #endif
+
+    // Verify cross-platform managed llama-server args include --poll 0 and --threads-http 2
+    // on both Windows (forceSingleCpuThread=false) and macOS (forceSingleCpuThread=true),
+    // and never inject --sleep-idle-seconds (keep local LLM warm and ready with ~0% idle CPU).
+    {
+        auto hasPair = [](const std::vector<std::string>& v, const std::string& k, const std::string& val) {
+            for (size_t i = 0; i + 1 < v.size(); ++i) {
+                if (v[i] == k && v[i + 1] == val) return true;
+            }
+            return false;
+        };
+        auto hasFlag = [](const std::vector<std::string>& v, const std::string& k) {
+            return std::find(v.begin(), v.end(), k) != v.end();
+        };
+
+        ManagedLlamaLaunchParams p;
+        p.modelPath = "/models/qwen.gguf";
+        p.mmprojPath = "/models/mmproj.gguf";
+        p.alias = "local-vlm";
+        p.port = 18080;
+        p.ctxSize = 4096;
+        p.cpuThreads = 0;
+
+        ResolvedAccelLaunch accel;
+        accel.deviceArg = "Vulkan0";
+        accel.effectiveGpuLayers = 99;
+        accel.flashAttnArg = "auto";
+
+        auto winArgs = buildManagedLlamaArgs(p, accel, /*forceSingleCpuThread=*/false);
+        EXPECT_TRUE(hasPair(winArgs, "--poll", "0"));
+        EXPECT_TRUE(hasPair(winArgs, "--threads-http", "2"));
+        EXPECT_TRUE(hasPair(winArgs, "--mmproj", "/models/mmproj.gguf"));
+        EXPECT_TRUE(hasPair(winArgs, "--device", "Vulkan0"));
+        EXPECT_TRUE(hasPair(winArgs, "-ngl", "99"));
+        EXPECT_TRUE(!hasFlag(winArgs, "-t"));
+        EXPECT_TRUE(!hasFlag(winArgs, "-tb"));
+        EXPECT_TRUE(!hasFlag(winArgs, "--sleep-idle-seconds"));
+
+        p.cpuThreads = 6;
+        auto winThreaded = buildManagedLlamaArgs(p, accel, /*forceSingleCpuThread=*/false);
+        EXPECT_TRUE(hasPair(winThreaded, "-t", "6"));
+        EXPECT_TRUE(!hasFlag(winThreaded, "-tb"));
+
+        p.cpuThreads = 0;
+        accel.disableMmprojOffload = true;
+        accel.disableOpOffload = true;
+        auto macArgs = buildManagedLlamaArgs(p, accel, /*forceSingleCpuThread=*/true);
+        EXPECT_TRUE(hasPair(macArgs, "-t", "1"));
+        EXPECT_TRUE(hasPair(macArgs, "-tb", "1"));
+        EXPECT_TRUE(hasPair(macArgs, "--poll", "0"));
+        EXPECT_TRUE(hasPair(macArgs, "--threads-http", "2"));
+        EXPECT_TRUE(hasFlag(macArgs, "--no-mmproj-offload"));
+        EXPECT_TRUE(hasFlag(macArgs, "--no-op-offload"));
+        EXPECT_TRUE(!hasFlag(macArgs, "--sleep-idle-seconds"));
+    }
+
+    // Verify shared AppServices helpers: ActiveModelsGuard, HistoryUiSyncGate, formatLocalizedAiStatus
+    {
+        AppConfig cfg;
+        cfg.ai.managedLlama.modelPath = "models/Qwen3-VL.gguf";
+        cfg.ai.managedLlama.translateModelPath = "models/Hunyuan-MT.gguf";
+        cfg.ai.activeVisionModelId = "qwen3-vl-4b";
+        cfg.ai.activeTranslateModelId = "hunyuan-mt-7b";
+
+        ActiveModelsGuard guard;
+        guard.update(cfg);
+        InstalledModel m1; m1.modelPath = "MODELS/qwen3-vl.gguf";
+        InstalledModel m2; m2.id = "hunyuan-mt-7b";
+        InstalledModel m3; m3.id = "other-model"; m3.modelPath = "models/other.gguf";
+        InstalledModel mEmpty;
+        EXPECT_TRUE(guard.matches(m1));
+        EXPECT_TRUE(guard.matches(m2));
+        EXPECT_TRUE(!guard.matches(m3));
+        EXPECT_TRUE(!guard.matches(mEmpty));
+
+        HistoryUiSyncGate gate;
+        EXPECT_TRUE(gate.requestUpdate(10, true, false, false, false));
+        gate.setPopupVisible(true);
+        EXPECT_TRUE(!gate.requestUpdate(11, true, true, true, false));
+        EXPECT_TRUE(!gate.requestUpdate(12, false, true, true, false)); // preserves scrollToStart=true
+        uint64_t flushId = 0;
+        bool flushScroll = false;
+        EXPECT_TRUE(!gate.takePendingIfReady(true, true, false, flushId, flushScroll));
+        gate.setPopupVisible(false);
+        // Still deferred if word highlight is visible over an empty-rail Main Window
+        EXPECT_TRUE(!gate.takePendingIfReady(true, false, true, flushId, flushScroll));
+        EXPECT_TRUE(gate.takePendingIfReady(true, false, false, flushId, flushScroll));
+        EXPECT_EQ(flushId, static_cast<uint64_t>(12));
+        EXPECT_TRUE(flushScroll);
+        EXPECT_TRUE(!gate.takePendingIfReady(true, false, false, flushId, flushScroll));
+
+        AppConfig aiCfg;
+        aiCfg.uiLanguage = "en";
+        aiCfg.ai.enabled = false;
+        aiCfg.ai.provider = "off";
+        auto stOff = formatLocalizedAiStatus(aiCfg);
+        EXPECT_TRUE(!stOff.ready && !stOff.text.empty());
+
+        aiCfg.ai.enabled = true;
+        aiCfg.ai.provider = "cloud_api";
+        aiCfg.ai.cloudEndpoint = "https://api.openai.com/v1/chat/completions";
+        aiCfg.ai.cloudModel = "gpt-4o-mini";
+        aiCfg.ai.cloudApiKey = "sk-test";
+        auto stCloud = formatLocalizedAiStatus(aiCfg);
+        EXPECT_TRUE(stCloud.ready && stCloud.text.find("gpt-4o-mini") != std::string::npos);
+
+        aiCfg.ai.cloudModel.clear();
+        auto stUnconf = formatLocalizedAiStatus(aiCfg);
+        EXPECT_TRUE(!stUnconf.ready && !stUnconf.text.empty());
+    }
 
     ml.accelMode = "auto";
     HardwareAccelInventory unprobed;

@@ -42,6 +42,64 @@ bool LocalRuntimeManager::waitUntilHealthy(int port, int timeoutMs,
     return false;
 }
 
+std::vector<std::string> buildManagedLlamaArgs(const ManagedLlamaLaunchParams& params,
+                                               const ResolvedAccelLaunch& accel,
+                                               bool forceSingleCpuThread) {
+    std::vector<std::string> args = { "-m", params.modelPath };
+    if (!params.mmprojPath.empty()) {
+        args.push_back("--mmproj");
+        args.push_back(params.mmprojPath);
+    }
+    args.push_back("--host");
+    args.push_back("127.0.0.1");
+    args.push_back("--port");
+    args.push_back(std::to_string(params.port));
+    if (!accel.deviceArg.empty()) {
+        args.push_back("--device");
+        args.push_back(accel.deviceArg);
+    }
+    args.push_back("-ngl");
+    args.push_back(std::to_string(accel.effectiveGpuLayers));
+    if (accel.disableMmprojOffload && !params.mmprojPath.empty()) args.push_back("--no-mmproj-offload");
+    if (accel.disableOpOffload) args.push_back("--no-op-offload");
+
+    if (forceSingleCpuThread) {
+        // Work around LLVM libomp 23.x barrier-suspend SIGSEGV (__kmp_suspend_64) on macOS
+        // when ggml-cpu forks multi-threaded OpenMP workers during Metal inference.
+        // All LLM + vision layers offload to Metal GPU (MTL0), so single-threaded CPU
+        // orchestration preserves full GPU throughput with ~0% idle CPU and zero crashes.
+        const int effectiveCpuThreads = params.cpuThreads > 0 ? params.cpuThreads : 1;
+        args.push_back("-t");
+        args.push_back(std::to_string(effectiveCpuThreads));
+        args.push_back("-tb");
+        args.push_back(std::to_string(effectiveCpuThreads));
+    } else if (params.cpuThreads > 0) {
+        args.push_back("-t");
+        args.push_back(std::to_string(params.cpuThreads));
+    }
+
+    // Cross-platform standby efficiency: disable worker busy spin-polling (--poll 0) and cap
+    // HTTP listener threads (--threads-http 2) so idle llama-server holds ~0% CPU and minimal
+    // thread footprint while remaining warm and instantly ready (no unload/reload penalty).
+    args.push_back("--poll");
+    args.push_back("0");
+    args.push_back("--threads-http");
+    args.push_back("2");
+
+    args.push_back("-c");
+    args.push_back(std::to_string(params.ctxSize > 0 ? params.ctxSize : 4096));
+    args.push_back("--alias");
+    args.push_back(params.alias);
+    args.push_back("--no-ui");
+    args.push_back("--parallel");
+    args.push_back("1");
+    args.push_back("--flash-attn");
+    args.push_back(accel.flashAttnArg);
+    args.push_back("--reasoning");
+    args.push_back("off");
+    return args;
+}
+
 bool LocalRuntimeManager::launchInstanceLocked(const InstanceSpec& spec, const ResolvedAccelLaunch& accel,
                                                platform::ManagedProcess& proc, std::string& outStatus) {
     std::string exeUtf8 = resolvePathUtf8(spec.serverExe);
@@ -52,50 +110,15 @@ bool LocalRuntimeManager::launchInstanceLocked(const InstanceSpec& spec, const R
     opts.lowPriority = true;
     opts.killOnParentExit = true;
     opts.applyLlamaEnv = true;
-    opts.args = { "-m", resolvePathUtf8(spec.modelPath) };
-    if (!spec.mmprojPath.empty()) {
-        opts.args.push_back("--mmproj");
-        opts.args.push_back(resolvePathUtf8(spec.mmprojPath));
-    }
-    opts.args.push_back("--host");
-    opts.args.push_back("127.0.0.1");
-    opts.args.push_back("--port");
-    opts.args.push_back(std::to_string(spec.port));
-    if (!accel.deviceArg.empty()) {
-        opts.args.push_back("--device");
-        opts.args.push_back(accel.deviceArg);
-    }
-    opts.args.push_back("-ngl");
-    opts.args.push_back(std::to_string(accel.effectiveGpuLayers));
-    if (accel.disableMmprojOffload && !spec.mmprojPath.empty()) opts.args.push_back("--no-mmproj-offload");
-    if (accel.disableOpOffload) opts.args.push_back("--no-op-offload");
-#ifdef __APPLE__
-    // Work around LLVM libomp 23.x barrier-suspend SIGSEGV (__kmp_suspend_64) on macOS
-    // when ggml-cpu forks multi-threaded OpenMP workers during Metal inference.
-    // All LLM + vision layers offload to Metal GPU (MTL0), so single-threaded CPU
-    // orchestration preserves full GPU throughput with ~0% idle CPU and zero crashes.
-    const int effectiveCpuThreads = spec.cpuThreads > 0 ? spec.cpuThreads : 1;
-    opts.args.push_back("-t");
-    opts.args.push_back(std::to_string(effectiveCpuThreads));
-    opts.args.push_back("-tb");
-    opts.args.push_back(std::to_string(effectiveCpuThreads));
-#else
-    if (spec.cpuThreads > 0) {
-        opts.args.push_back("-t");
-        opts.args.push_back(std::to_string(spec.cpuThreads));
-    }
-#endif
-    opts.args.push_back("-c");
-    opts.args.push_back(std::to_string(spec.ctxSize > 0 ? spec.ctxSize : 4096));
-    opts.args.push_back("--alias");
-    opts.args.push_back(alias);
-    opts.args.push_back("--no-ui");
-    opts.args.push_back("--parallel");
-    opts.args.push_back("1");
-    opts.args.push_back("--flash-attn");
-    opts.args.push_back(accel.flashAttnArg);
-    opts.args.push_back("--reasoning");
-    opts.args.push_back("off");
+
+    ManagedLlamaLaunchParams launchParams;
+    launchParams.modelPath = resolvePathUtf8(spec.modelPath);
+    if (!spec.mmprojPath.empty()) launchParams.mmprojPath = resolvePathUtf8(spec.mmprojPath);
+    launchParams.alias = alias;
+    launchParams.port = spec.port;
+    launchParams.ctxSize = spec.ctxSize;
+    launchParams.cpuThreads = spec.cpuThreads;
+    opts.args = buildManagedLlamaArgs(launchParams, accel);
 
     std::string err;
     if (!proc.start(opts, err)) {
@@ -185,6 +208,10 @@ void LocalRuntimeManager::startManagedLlamaAsync(const ManagedLlamaConfig& cfg, 
                 proc.terminate();
                 curSpec = {};
             }
+
+            // Reap any orphaned HoverDict-owned llama-server left by a prior crash/SIGKILL
+            // before probing port reuse, so we always own and cleanly shut down our runtime.
+            platform::cleanupOrphanedManagedProcesses(resolvePathUtf8(want.serverExe));
 
             if (isLocalPortListening(want.port) &&
                 httpGet("http://127.0.0.1:" + std::to_string(want.port) + "/health", "", 350, &stopRequested_).statusCode == 200) {
@@ -278,6 +305,11 @@ void LocalRuntimeManager::stopManagedLlama() {
 uint32_t LocalRuntimeManager::primaryProcessId() const {
     std::lock_guard<std::mutex> lock(mu_);
     return primaryProc_.processId();
+}
+
+uint32_t LocalRuntimeManager::translateProcessId() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return translateProc_.processId();
 }
 
 bool LocalRuntimeManager::isManagedLlamaUnexpectedlyDead() const {

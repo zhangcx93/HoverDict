@@ -1,23 +1,13 @@
-#include "ai/ai_client.h"
-#include "ai/http_client.h"
-#include "ai/local_runtime.h"
-#include "ai/model_manager.h"
-#include "app/app_types.h"
-#include "app/lookup_orchestrator.h"
+#include "app/app_services.h"
 #include "audio/tts_engine.h"
 #include "capture/macos/screen_capture_mac.h"
 #include "common/config.h"
 #include "common/fs_utils.h"
 #include "common/i18n.h"
 #include "common/key_codes.h"
-#include "common/latest_worker.h"
 #include "common/log.h"
 #include "common/startup.h"
-#include "dict/dict_downloader.h"
-#include "dict/dict_manager.h"
-#include "dict/system_dict.h"
 #include "input/hotkey_monitor.h"
-#include "ocr/cjk_glyph_matcher.h"
 #include "ocr/macos/vision_ocr.h"
 #include "platform/display.h"
 #include "platform/platform.h"
@@ -33,6 +23,7 @@
 #import <ApplicationServices/ApplicationServices.h>
 #import <Foundation/Foundation.h>
 
+#include <signal.h>
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -83,25 +74,6 @@ void syncMacBundleLanguagePreference(const std::string& uiLanguage) {
     }
 }
 
-AiStatusLabel formatLocalizedAiStatus(const AppConfig& cfg) {
-    UiLang lang = resolveUiLanguage(cfg.uiLanguage);
-    const AiProvider prov = cfg.ai.effectiveProvider();
-    if (prov == AiProvider::Off) {
-        return { trUtf8(lang, StrId::MainAiStatusOffline), false };
-    }
-    if (!isAiEffectivelyConfigured(cfg)) {
-        return { trUtf8(lang, StrId::MainAiStatusNotConfigured), false };
-    }
-    if (prov == AiProvider::CloudApi) {
-        return { "Cloud · " + cfg.ai.cloudModel, true };
-    }
-    if (prov == AiProvider::ExternalLocal) {
-        std::string srv = inferExternalServerLabel(cfg.ai.externalEndpoint);
-        return { srv + " · " + std::string(trUtf8(lang, StrId::MainAiStatusChecking)), false };
-    }
-    return formatPendingAiStatus(cfg);
-}
-
 } // namespace
 
 class MacHoverDictController {
@@ -148,19 +120,8 @@ public:
 
         // Self-heal built-in local AI: if user already downloaded a local model into models/
         // while provider is builtin_local and modelPath is still unset, auto-bind & enable it.
-        if (cfg_.ai.effectiveProvider() == AiProvider::BuiltinLocal &&
-            (cfg_.ai.managedLlama.modelPath.empty() || !fileExistsUtf8(resolvePathUtf8(cfg_.ai.managedLlama.modelPath)))) {
-            auto installed = modelMgr_.scanInstalledModels();
-            const InstalledModel* chosen = nullptr;
-            for (const auto& m : installed) {
-                if (m.hasVision() || m.role == ModelRole::VisionAndTranslate) { chosen = &m; break; }
-            }
-            if (!chosen && !installed.empty()) chosen = &installed[0];
-            if (chosen) {
-                ModelManager::applyLocalModelSelection(cfg_, chosen, nullptr);
-                saveConfigUtf8(configPath_, cfg_);
-                logInfo("Auto-selected installed local model: " + chosen->displayName + " (" + chosen->modelPath + ")");
-            }
+        if (autoBindInstalledLocalModelIfNeeded(cfg_, services_.modelMgr())) {
+            saveConfigUtf8(configPath_, cfg_);
         }
 
         // Exclude ONLY HoverDict's floating overlay windows from ScreenCaptureKit,
@@ -176,19 +137,27 @@ public:
         // Wire presenters & overlays
         popup_.setSpeakCallback([this](const std::string& text) { return tts_.speakAsync(text); });
         popup_.setStopSpeakCallback([this]() { tts_.cancelPlayback(); });
-        popup_.setLookupCallback([this](const std::string& w) { return dictMgr_.lookup(w); });
+        popup_.setLookupCallback([this](const std::string& w) { return services_.dictMgr().lookup(w); });
         popup_.setStateCallback([this](bool vis, const RectI& card, const RectI& word,
                                        bool isNewShow, bool pinned, bool requireEnter) {
             hotkeys_.updatePopupState(vis, card, word, isNewShow, pinned, requireEnter);
+            historyUiGate_.setPopupVisible(vis);
+            if (!vis) flushPendingHistoryUiIfReady();
+        });
+        wordHighlight_.setHiddenCallback([this]() {
+            flushPendingHistoryUiIfReady();
         });
         regionOverlay_.setCommitCallback([this](const RectI& r) {
-            lookup_.startParagraphTranslate(r);
+            services_.lookup().startParagraphTranslate(r);
         });
+
+        // Load persisted word-picking & search history with cached LLM explanations
+        services_.initHistoryPath(LookupHistoryStore::defaultFilePathUtf8(), true);
 
         // Wire Main Window
         MacMainWindow::Callbacks mcbs;
-        mcbs.onOfflineLookup = [this](const std::string& w) { return dictMgr_.lookup(w); };
-        mcbs.onAiQuery = [this](uint64_t reqId, const std::string& q) { enqueueMainAiQuery(reqId, q); };
+        mcbs.onOfflineLookup = [this](const std::string& w) { return services_.dictMgr().lookup(w); };
+        mcbs.onAiQuery = [this](uint64_t reqId, const std::string& q) { services_.enqueueMainAiQuery(reqId, q, cfg_); };
         mcbs.onSpeak = [this](const std::string& t) { return tts_.speakAsync(t); };
         mcbs.onStopSpeak = [this]() { tts_.cancelPlayback(); };
         mcbs.onOpenSettings = [this]() { openSettings(); };
@@ -196,14 +165,22 @@ public:
         mcbs.onToggleHoverEnabled = [this]() { toggleEnabled(); };
         mcbs.onPreviewPopup = [this]() { triggerPreview(); };
         mcbs.onStartSnip = [this]() { startSnipMode(); };
-        mainWnd_.init(cfg_, 0, std::move(mcbs), cfg_.useSystemDictionary);
+        mcbs.onRecordManualSearch = [this](uint64_t reqId, const std::string& q, bool isSent, const DictEntry* dict) {
+            return services_.recordManualSearch(reqId, q, isSent, dict, cfg_.targetLanguage);
+        };
+        mcbs.onBindManualAiToItem = [this](uint64_t reqId, uint64_t itemId) {
+            services_.bindManualAiToItem(reqId, itemId);
+        };
+        mcbs.onDeleteHistory = [this](uint64_t id) { services_.deleteHistoryItem(id); };
+        mcbs.onClearHistory = [this]() { services_.clearHistory(); };
+        mainWnd_.init(cfg_, 0, &services_.history(), std::move(mcbs), cfg_.useSystemDictionary);
 
-        // Attach shared LookupOrchestrator
-        lookup_.attach({
-            &capture_, &ocr_, &cjkGlyphMatcher_, &dictMgr_, &popup_, &wordHighlight_, &cfg_,
-            [this](UiEvent ev) { postUiEvent(std::move(ev)); }
-        });
-        startWorkers();
+        // Attach shared LookupOrchestrator (auto-records picked words + caches LLM output)
+        services_.attachOrchestrator(
+            &capture_, &ocr_, &popup_, &wordHighlight_, &cfg_,
+            [this](UiEvent ev) { postUiEvent(std::move(ev)); },
+            [this](uint64_t id, bool scrollToStart) { notifyMainHistoryUpdated(id, scrollToStart); });
+        services_.startWorkers();
 
         tts_.updateConfig(cfg_.ttsAccent, cfg_.ttsVoiceHint);
         tts_.start([this](uint64_t gen, bool speaking) {
@@ -219,23 +196,31 @@ public:
         if (AXIsProcessTrusted()) {
             startHotkeyTapIfPossible();
         }
-        enqueueBgDictLoad(cfg_.dictionaries, cfg_.useSystemDictionary, cfg_.ttsAccent);
+        services_.enqueueBgDictLoad(cfg_.dictionaries, cfg_.useSystemDictionary, cfg_.ttsAccent);
 
         // Pre-warm Apple Vision OCR on a low-priority background queue so the user's very first
         // hover or region snip never stalls for 20+ seconds compiling the Vision ANE graph.
         ocr_.warmupAsync(cfg_.sourceLanguages);
 
-        // Sync LaunchAgent registration asynchronously (no-op when disabled & no plist exists)
+        // Sync startup login item only if enabled or a legacy LaunchAgent plist needs cleanup.
         bool launchAtStartup = cfg_.launchAtStartup;
-        bgWorker_.submit([launchAtStartup](const std::atomic<bool>&) {
-            std::string err;
-            if (!syncStartupRegistration(launchAtStartup, false, &err)) {
-                logWarn("LaunchAgent sync warning: " + err);
+        bool hasLegacyPlist = false;
+        @autoreleasepool {
+            NSString* home = NSHomeDirectory();
+            if (home && home.length > 0) {
+                NSString* legacyPath = [home stringByAppendingPathComponent:@"Library/LaunchAgents/com.hoverdict.app.plist"];
+                hasLegacyPlist = [[NSFileManager defaultManager] fileExistsAtPath:legacyPath] == YES;
             }
-        });
+        }
+        if (launchAtStartup || hasLegacyPlist) {
+            services_.bgWorker().submit([launchAtStartup](const std::atomic<bool>&) {
+                std::string err;
+                if (!syncStartupRegistration(launchAtStartup, false, &err)) {
+                    logWarn("Startup login item sync warning: " + err);
+                }
+            });
+        }
 
-        auto st = formatLocalizedAiStatus(cfg_);
-        mainWnd_.setAiServerStatus(st.text, st.ready);
         startManagedAiOrProbe();
 
         if (onMenuRefresh_) onMenuRefresh_();
@@ -262,6 +247,7 @@ public:
 
     const AppConfig& config() const { return cfg_; }
     std::string configPath() const { return configPath_; }
+    bool isHotkeysStarted() const { return hotkeysStarted_; }
 
     void openMainWindow() {
         if (onboarding_.isVisible()) {
@@ -271,7 +257,7 @@ public:
         mainWnd_.showAndFocus();
     }
     void triggerPreview() {
-        lookup_.triggerPreviewCard([this](BoundedTaskWorker::Task t) { bgWorker_.submit(std::move(t)); });
+        services_.triggerPreviewCard();
     }
     void startSnipMode() {
         regionOverlay_.startSnipMode(resolveUiLanguage(cfg_.uiLanguage), ui::resolveDarkTheme(cfg_.theme));
@@ -289,7 +275,7 @@ public:
     }
 
     void openOnboarding() {
-        onboarding_.show(cfg_, &dictDownloader_, &modelMgr_,
+        onboarding_.show(cfg_, &services_.dictDownloader(), &services_.modelMgr(),
                          [this](const AppConfig& updated, bool openSettingsAfter) {
                              applyNewConfig(updated);
                              if (AXIsProcessTrusted()) startHotkeyTapIfPossible();
@@ -317,35 +303,19 @@ public:
     }
 
     void openSettings() {
-        struct ActiveModelsState {
-            std::mutex mu;
-            std::string primPath, transPath, visId, transId;
-            void update(const AppConfig& c) {
-                std::lock_guard<std::mutex> lock(mu);
-                primPath = toLowerAscii(c.ai.managedLlama.modelPath);
-                transPath = toLowerAscii(c.ai.managedLlama.translateModelPath);
-                visId = c.ai.activeVisionModelId;
-                transId = c.ai.activeTranslateModelId;
-            }
-            bool matches(const InstalledModel& m) {
-                std::lock_guard<std::mutex> lock(mu);
-                std::string mpLow = toLowerAscii(m.modelPath);
-                return mpLow == primPath || mpLow == transPath || m.id == visId || m.id == transId;
-            }
-        };
-        auto activeModels = std::make_shared<ActiveModelsState>();
+        auto activeModels = std::make_shared<ActiveModelsGuard>();
         activeModels->update(cfg_);
 
         settings_.show(
-            cfg_, &modelMgr_,
+            cfg_, &services_.modelMgr(),
             [this, activeModels](const AppConfig& c) {
                 applyNewConfig(c);
                 activeModels->update(c);
             },
             [this, activeModels](const InstalledModel& m) {
-                if (activeModels->matches(m)) localRuntime_.stopManagedLlama();
+                if (activeModels->matches(m)) services_.localRuntime().stopManagedLlama();
             },
-            &dictDownloader_,
+            &services_.dictDownloader(),
             [this]() { openOnboarding(); });
     }
 
@@ -357,6 +327,7 @@ public:
             if (!hotkeysStarted_) startHotkeyTapIfPossible();
             else hotkeys_.resetAndReinstall();
         }
+        handleManagedLlamaCrashIfNeeded();
     }
 
     void onWorkspaceAppOrSpaceChanged() {
@@ -387,37 +358,23 @@ public:
             }
         }
 
-        if (cfg_.ai.effectiveProvider() == AiProvider::BuiltinLocal &&
-            (cfg_.ai.managedLlama.autoStart || cfg_.ai.managedLlama.translateAutoStart) &&
-            localRuntime_.isManagedLlamaUnexpectedlyDead()) {
-            const uint64_t nowMs = platform::monotonicMs();
-            if (lastLocalAiRecoverMs_ > 0 && nowMs - lastLocalAiRecoverMs_ > 300000ULL) {
-                localAiCrashRecoverCount_ = 0;
-            }
-            if (localAiCrashRecoverCount_ < 3 &&
-                (lastLocalAiRecoverMs_ == 0 || nowMs - lastLocalAiRecoverMs_ >= 5000ULL)) {
-                ++localAiCrashRecoverCount_;
-                lastLocalAiRecoverMs_ = nowMs;
-                logWarn("Managed llama-server exited unexpectedly — restarting automatically (attempt " +
-                        std::to_string(localAiCrashRecoverCount_) + "/3)");
-                startManagedAiOrProbe(true);
-            } else if (localAiCrashRecoverCount_ >= 3) {
-                UiLang lang = resolveUiLanguage(cfg_.uiLanguage);
-                mainWnd_.setAiServerStatus(
-                    std::string(trUtf8(lang, StrId::MainAiStatusOffline)), false);
-            }
-        }
+        handleManagedLlamaCrashIfNeeded();
+    }
+
+    void handleManagedLlamaCrashIfNeeded() {
+        if (shutdownDone_.load(std::memory_order_acquire)) return;
+        if (!services_.localRuntime().isManagedLlamaUnexpectedlyDead()) return;
+        cancelLlamaExitWatchers();
+        services_.tryRecoverUnexpectedLlamaDeath(cfg_, [this](const std::string& text, bool ready) {
+            mainWnd_.setAiServerStatus(text, ready);
+        });
     }
 
     void shutdown() {
         if (shutdownDone_.exchange(true, std::memory_order_acq_rel)) return;
+        cancelLlamaExitWatchers();
         hotkeys_.stop();
-        dictDownloader_.cancelDownload();
-        modelMgr_.cancelDownload();
-        localRuntime_.requestStop();
-        stopWorkers();
-        localRuntime_.stopManagedLlama();
-        httpResetConnectionPool();
+        services_.shutdownCore(true);
         tts_.stop();
         onboarding_.close();
         settings_.close();
@@ -429,13 +386,6 @@ public:
     }
 
 private:
-    struct MainAiJob {
-        uint64_t reqId = 0;
-        std::string query;
-        AppConfig cfgSnap;
-        std::shared_ptr<std::atomic<bool>> cancelFlag;
-    };
-
     void startHotkeyTapIfPossible() {
         if (hotkeysStarted_ && hotkeys_.isHealthy()) return;
         if (!AXIsProcessTrusted()) return;
@@ -463,170 +413,12 @@ private:
         });
     }
 
-    void startWorkers() {
-        lookup_.start();
-        mainAiWorker_.start([this](MainAiJob& job, const std::atomic<bool>& stop) {
-            if (job.cancelFlag && job.cancelFlag->load(std::memory_order_acquire)) return;
-            DictEntry initDict;
-            const DictEntry* initPtr = nullptr;
-            if (job.query.find(' ') == std::string::npos) {
-                initDict = dictMgr_.lookup(job.query);
-                initPtr = &initDict;
-            }
-            AiExplainResult res = AiClient::explainOrTranslateText(job.cfgSnap, job.query, job.cancelFlag.get(), initPtr);
-            if (res.ok && res.hasSentence()) {
-                augmentWordAlignmentsWithDict(res.sentence, res.translation,
-                    [this](const std::string& w) { return dictMgr_.lookup(w); }, res.alignments);
-            }
-            if ((!job.cancelFlag || !job.cancelFlag->load(std::memory_order_acquire)) &&
-                !stop.load(std::memory_order_acquire)) {
-                auto payload = std::make_unique<AiPayload>();
-                payload->requestId = job.reqId;
-                payload->result = std::move(res);
-                UiEvent ev;
-                ev.kind = UiEvent::Kind::MainAiResult;
-                ev.ai = std::move(payload);
-                postUiEvent(std::move(ev));
-            }
-        });
-        bgWorker_.start();
-        runtimeWorker_.start([](BoundedTaskWorker::Task& task, const std::atomic<bool>& stop) {
-            if (task) task(stop);
-        });
-    }
-
-    void stopWorkers() {
-        cancelMainAi();
-        localRuntime_.requestStop();
-        cjkGlyphMatcher_.stop();
-        lookup_.stop();
-        mainAiWorker_.stop();
-        bgWorker_.stop();
-        runtimeWorker_.stop();
-    }
-
-    void cancelMainAi() {
-        std::lock_guard<std::mutex> lk(mainCancelMu_);
-        if (mainCancel_) mainCancel_->store(true, std::memory_order_release);
-    }
-
-    void enqueueMainAiQuery(uint64_t reqId, const std::string& query) {
-        auto cf = std::make_shared<std::atomic<bool>>(false);
-        {
-            std::lock_guard<std::mutex> lk(mainCancelMu_);
-            if (mainCancel_) mainCancel_->store(true, std::memory_order_release);
-            mainCancel_ = cf;
-        }
-        mainAiWorker_.submit(MainAiJob{ reqId, query, cfg_, std::move(cf) });
-    }
-
-    void enqueueRuntimeTask(BoundedTaskWorker::Task fn) {
-        localRuntime_.requestStop();
-        runtimeWorker_.submit(std::move(fn));
-    }
-
-    size_t totalLoadedEntries() const {
-        size_t total = 0;
-        for (const auto& info : dictMgr_.loadedInfo()) total += info.entries;
-        return total;
-    }
-
-    void enqueueBgDictLoad(const std::vector<std::string>& paths, bool useSystemDict, const std::string& accent) {
-        bgWorker_.submit([this, paths, useSystemDict, accent](const std::atomic<bool>& stop) {
-            if (stop.load(std::memory_order_acquire)) return;
-            dictMgr_.loadFromPaths(paths, useSystemDict, accent);
-            if (stop.load(std::memory_order_acquire)) return;
-
-            UiEvent ev;
-            ev.kind = UiEvent::Kind::DictsLoaded;
-            ev.count = totalLoadedEntries();
-            ev.flag = dictMgr_.hasSystemDictionary();
-            postUiEvent(std::move(ev));
-
-            auto cps = CjkGlyphMatcher::collectCodepoints([this](const std::string& w) {
-                return dictMgr_.hasLocalOfflineEntry(w);
-            });
-            if (!stop.load(std::memory_order_acquire)) {
-                cjkGlyphMatcher_.warmupAsync(std::move(cps), CjkGlyphMatcher::defaultCachePath());
-            }
-        });
-    }
-
     void startManagedAiOrProbe(bool isAutoRecovery = false) {
-        if (!isAutoRecovery) {
-            localAiCrashRecoverCount_ = 0;
-            lastLocalAiRecoverMs_ = 0;
-        }
-        AppConfig snap = cfg_;
-        const AiProvider prov = snap.ai.effectiveProvider();
-        auto st = formatLocalizedAiStatus(snap);
-        mainWnd_.setAiServerStatus(st.text, st.ready);
-
-        if (prov == AiProvider::Off || prov == AiProvider::CloudApi || !isAiEffectivelyConfigured(snap)) {
-            enqueueRuntimeTask([this](const std::atomic<bool>&) { localRuntime_.stopManagedLlama(); });
-            return;
-        }
-        if (prov == AiProvider::ExternalLocal) {
-            std::string srvLbl = inferExternalServerLabel(snap.ai.externalEndpoint);
-            std::string mdLbl = trimAscii(snap.ai.externalModel);
-            enqueueRuntimeTask([this, snap, srvLbl, mdLbl](const std::atomic<bool>& stop) {
-                if (stop.load(std::memory_order_acquire)) return;
-                localRuntime_.stopManagedLlama();
-                if (stop.load(std::memory_order_acquire)) return;
-                auto det = LocalRuntimeManager::probeEndpointModels(snap.ai.externalEndpoint, snap.ai.externalApiKey, &stop);
-                if (stop.load(std::memory_order_acquire)) return;
-
-                UiEvent ev;
-                ev.kind = UiEvent::Kind::AiStatus;
-                if (!det.found) {
-                    ev.flag = false;
-                    ev.text = srvLbl + " · " + std::string(trUtf8(resolveUiLanguage(snap.uiLanguage), StrId::MainAiStatusOffline));
-                } else if (mdLbl.empty()) {
-                    ev.flag = false;
-                    ev.text = srvLbl + " · " + std::string(trUtf8(resolveUiLanguage(snap.uiLanguage), StrId::SetPipeNoModelSet));
-                } else {
-                    bool modelPresent = det.models.empty();
-                    for (const auto& m : det.models) {
-                        if (ollamaModelNameMatches(m, mdLbl)) { modelPresent = true; break; }
-                    }
-                    if (!modelPresent) {
-                        ev.flag = false;
-                        ev.text = srvLbl + " · " + mdLbl + " (?)";
-                    } else {
-                        if (det.isOllama) {
-                            probeOllamaModelCapabilities(snap.ai.externalEndpoint, mdLbl, snap.ai.externalApiKey, &stop);
-                        }
-                        if (stop.load(std::memory_order_acquire)) return;
-                        ev.flag = true;
-                        ev.text = srvLbl + " · " + mdLbl;
-                    }
-                }
-                postUiEvent(std::move(ev));
+        cancelLlamaExitWatchers();
+        services_.startManagedAiOrProbe(cfg_, isAutoRecovery,
+            [this](const std::string& text, bool ready) {
+                mainWnd_.setAiServerStatus(text, ready);
             });
-            return;
-        }
-
-        // Built-in local managed Metal llama-server
-        if (snap.ai.managedLlama.autoStart || snap.ai.managedLlama.translateAutoStart) {
-            ManagedLlamaConfig mlCfg = snap.ai.managedLlama;
-            if (mlCfg.serverExe.empty()) mlCfg.serverExe = platform::defaultLlamaServerRelPath();
-            if (mlCfg.modelAlias.empty()) mlCfg.modelAlias = snap.ai.model;
-            if (mlCfg.translateModelAlias.empty()) mlCfg.translateModelAlias = snap.ai.translateModel;
-            if (snap.ai.mode != "local_split") mlCfg.translateAutoStart = false;
-
-            enqueueRuntimeTask([this, mlCfg](const std::atomic<bool>& stop) {
-                if (stop.load(std::memory_order_acquire)) return;
-                localRuntime_.startManagedLlamaAsync(mlCfg, [this](bool ready, const std::string& detail) {
-                    UiEvent ev;
-                    ev.kind = UiEvent::Kind::AiStatus;
-                    ev.flag = ready;
-                    ev.text = detail;
-                    postUiEvent(std::move(ev));
-                });
-            });
-        } else {
-            enqueueRuntimeTask([this](const std::atomic<bool>&) { localRuntime_.stopManagedLlama(); });
-        }
     }
 
     void applyNewConfig(const AppConfig& next) {
@@ -647,14 +439,15 @@ private:
             auto st = formatLocalizedAiStatus(cfg_);
             mainWnd_.setAiServerStatus(st.text, st.ready);
         }
-        mainWnd_.updateConfig(cfg_, totalLoadedEntries(), dictMgr_.hasSystemDictionary() || cfg_.useSystemDictionary);
+        mainWnd_.updateConfig(cfg_, services_.totalLoadedEntries(),
+                              services_.dictMgr().hasSystemDictionary() || cfg_.useSystemDictionary);
         if (onMenuRefresh_) onMenuRefresh_();
 
-        if (dictsChanged) enqueueBgDictLoad(cfg_.dictionaries, cfg_.useSystemDictionary, cfg_.ttsAccent);
+        if (dictsChanged) services_.enqueueBgDictLoad(cfg_.dictionaries, cfg_.useSystemDictionary, cfg_.ttsAccent);
         if (aiChanged) startManagedAiOrProbe();
         if (startupChanged) {
             bool enable = cfg_.launchAtStartup;
-            bgWorker_.submit([enable](const std::atomic<bool>&) {
+            services_.bgWorker().submit([enable](const std::atomic<bool>&) {
                 std::string err;
                 if (!syncStartupRegistration(enable, true, &err)) {
                     logWarn("Failed to sync LaunchAgent: " + err);
@@ -664,94 +457,99 @@ private:
     }
 
     void handleHookEvent(const HookEvent& ev) {
-        switch (ev.kind) {
-            case HookEventKind::Prefetch:
-                lookup_.beginPrefetchAt(ev.point.x, ev.point.y);
-                break;
-            case HookEventKind::CancelPrefetch:
-                lookup_.cancelPrefetch();
-                break;
-            case HookEventKind::Trigger:
-                lookup_.onHoldTriggeredAt(ev.point.x, ev.point.y);
-                break;
-            case HookEventKind::Dismiss:
-                lookup_.onPopupDismissed(ev.dismissReason == DismissReason::Escape);
-                break;
-            case HookEventKind::Wheel:
-                popup_.handleScrollWheelDelta(ev.wheelDelta);
-                break;
-            case HookEventKind::RegionUpdate:
-                regionOverlay_.updateDragRect(ev.rect, ui::resolveDarkTheme(cfg_.theme));
-                break;
-            case HookEventKind::RegionCommit:
-                regionOverlay_.hideImmediate();
-                lookup_.startParagraphTranslate(ev.rect);
-                break;
-            case HookEventKind::RegionCancel:
-                regionOverlay_.hideImmediate();
-                break;
-            case HookEventKind::SnipStart:
-                startSnipMode();
-                break;
-        }
+        AppServices::HookDispatchCallbacks cbs;
+        cbs.onWheel = [this](int delta) { popup_.handleScrollWheelDelta(delta); };
+        cbs.onRegionUpdate = [this](const RectI& rect, bool isDark) { regionOverlay_.updateDragRect(rect, isDark); };
+        cbs.onRegionCommit = [this](const RectI& rect) {
+            regionOverlay_.hideImmediate();
+            services_.lookup().startParagraphTranslate(rect);
+        };
+        cbs.onRegionCancel = [this]() { regionOverlay_.hideImmediate(); };
+        cbs.onSnipStart = [this]() { startSnipMode(); };
+        services_.dispatchHookEvent(ev, cfg_, cbs);
     }
 
     void handleUiEvent(UiEvent ev) {
-        switch (ev.kind) {
-            case UiEvent::Kind::OfflineReady:
-                if (ev.offline) lookup_.handleOfflineReady(std::move(ev.offline));
-                break;
-            case UiEvent::Kind::LookupMissed:
-                lookup_.handleLookupMissed(ev.requestId, ev.flag);
-                break;
-            case UiEvent::Kind::AiResult:
-                if (ev.ai) lookup_.handleAiResult(std::move(ev.ai));
-                break;
-            case UiEvent::Kind::AiAlignments:
-                lookup_.handleAiAlignments(ev.requestId, std::move(ev.alignments));
-                break;
-            case UiEvent::Kind::AiDone:
-                lookup_.handleAiDone(ev.requestId, ev.flag, ev.text);
-                break;
-            case UiEvent::Kind::ParagraphStarted:
-                if (ev.paragraph) lookup_.handleParagraphStarted(std::move(ev.paragraph));
-                break;
-            case UiEvent::Kind::ParagraphChunk:
-                lookup_.handleParagraphChunk(ev.requestId, ev.text);
-                break;
-            case UiEvent::Kind::ParagraphDone:
-                lookup_.handleParagraphDone(ev.requestId, ev.flag, ev.extraText, ev.text);
-                break;
-            case UiEvent::Kind::MainAiResult:
-                if (ev.ai) mainWnd_.applyAiResult(ev.ai->requestId, ev.ai->result);
-                break;
-            case UiEvent::Kind::AiStatus:
-                mainWnd_.setAiServerStatus(ev.text, ev.flag);
-                break;
-            case UiEvent::Kind::DictsLoaded:
-                mainWnd_.updateConfig(cfg_, ev.count, ev.flag);
-                break;
-            case UiEvent::Kind::TtsState:
-                popup_.onTtsStateChanged(ev.requestId, ev.flag);
-                mainWnd_.onTtsStateChanged(ev.requestId, ev.flag);
-                break;
+        AppServices::UiDispatchCallbacks cbs;
+        cbs.onMainAiResult = [this](uint64_t reqId, const AiExplainResult& res) {
+            mainWnd_.applyAiResult(reqId, res);
+        };
+        cbs.onAiStatus = [this](const std::string& text, bool ready) {
+            mainWnd_.setAiServerStatus(text, ready);
+            if (ready) refreshLlamaExitWatchers();
+        };
+        cbs.onDictsLoaded = [this](size_t count, bool hasSysDict) {
+            mainWnd_.updateConfig(cfg_, count, hasSysDict);
+        };
+        cbs.onTtsState = [this](uint64_t gen, bool speaking) {
+            popup_.onTtsStateChanged(gen, speaking);
+            mainWnd_.onTtsStateChanged(gen, speaking);
+        };
+        services_.dispatchUiEvent(std::move(ev), cfg_, cbs);
+    }
+
+    void cancelLlamaExitWatchers() {
+        if (primaryExitWatch_) {
+            dispatch_source_cancel(primaryExitWatch_);
+            primaryExitWatch_ = nil;
+        }
+        if (translateExitWatch_) {
+            dispatch_source_cancel(translateExitWatch_);
+            translateExitWatch_ = nil;
+        }
+    }
+
+    dispatch_source_t createProcExitWatcher(uint32_t pid) {
+        if (pid <= 1) return nil;
+        dispatch_source_t src = dispatch_source_create(
+            DISPATCH_SOURCE_TYPE_PROC, static_cast<uintptr_t>(pid), DISPATCH_PROC_EXIT, dispatch_get_main_queue());
+        if (!src) return nil;
+        MacHoverDictController* rawSelf = this;
+        dispatch_source_set_event_handler(src, ^{
+            if (rawSelf && !rawSelf->shutdownDone_.load(std::memory_order_acquire)) {
+                rawSelf->handleManagedLlamaCrashIfNeeded();
+            }
+        });
+        dispatch_resume(src);
+        return src;
+    }
+
+    void refreshLlamaExitWatchers() {
+        cancelLlamaExitWatchers();
+        if (shutdownDone_.load(std::memory_order_acquire)) return;
+        primaryExitWatch_ = createProcExitWatcher(services_.localRuntime().primaryProcessId());
+        translateExitWatch_ = createProcExitWatcher(services_.localRuntime().translateProcessId());
+    }
+
+    void notifyMainHistoryUpdated(uint64_t id, bool scrollRailToStart) {
+        if (shutdownDone_.load(std::memory_order_acquire)) return;
+        if (historyUiGate_.requestUpdate(id, scrollRailToStart, mainWnd_.isVisible(),
+                                         mainWnd_.isHistoryRailVisible(), wordHighlight_.isVisible())) {
+            mainWnd_.onHistoryUpdated(id, scrollRailToStart);
+        }
+    }
+
+    void flushPendingHistoryUiIfReady() {
+        if (shutdownDone_.load(std::memory_order_acquire)) return;
+        uint64_t id = 0;
+        bool scrollStart = false;
+        if (historyUiGate_.takePendingIfReady(mainWnd_.isVisible(), mainWnd_.isHistoryRailVisible(),
+                                              wordHighlight_.isVisible(), id, scrollStart)) {
+            mainWnd_.onHistoryUpdated(id, scrollStart);
         }
     }
 
     std::string configPath_;
     AppConfig cfg_;
+    HistoryUiSyncGate historyUiGate_;
     MenuRefreshFn onMenuRefresh_;
     bool hotkeysStarted_ = false;
-    int localAiCrashRecoverCount_ = 0;
-    uint64_t lastLocalAiRecoverMs_ = 0;
     std::atomic<bool> shutdownDone_{ false };
+    dispatch_source_t primaryExitWatch_ = nil;
+    dispatch_source_t translateExitWatch_ = nil;
 
     MacScreenCapture capture_;
     VisionOcrEngine ocr_;
-    CjkGlyphMatcher cjkGlyphMatcher_;
-    DictManager dictMgr_;
-    ModelManager modelMgr_;
-    DictDownloader dictDownloader_;
     MacPopupPresenter popup_;
     MacWordHighlightPresenter wordHighlight_;
     MacRegionSelectionOverlay regionOverlay_;
@@ -760,14 +558,7 @@ private:
     MacOnboardingWindow onboarding_;
     TtsEngine tts_;
     HotkeyMonitor hotkeys_;
-    LocalRuntimeManager localRuntime_;
-
-    LatestSlotWorker<MainAiJob> mainAiWorker_;
-    std::mutex mainCancelMu_;
-    std::shared_ptr<std::atomic<bool>> mainCancel_;
-    BoundedTaskWorker bgWorker_;
-    LatestSlotWorker<BoundedTaskWorker::Task> runtimeWorker_;
-    LookupOrchestrator lookup_;
+    AppServices services_;
 };
 
 } // namespace hoverdict
@@ -810,16 +601,68 @@ static NSImage* buildMenuBarTemplateIcon() {
 @interface HoverDictAppDelegate : NSObject <NSApplicationDelegate>
 @property (nonatomic, strong) NSStatusItem* statusItem;
 @property (nonatomic, strong) NSTimer* healthTimer;
+@property (nonatomic, assign) NSTimeInterval healthIntervalSec;
+@property (nonatomic, strong) dispatch_source_t sigtermSource;
+@property (nonatomic, strong) dispatch_source_t sigintSource;
 @property (nonatomic, assign) hoverdict::MacHoverDictController* controller;
 @property (nonatomic, assign) hoverdict::MacLaunchOptions launchOpts;
 - (void)rebuildMainMenu;
 - (void)rebuildStatusMenu;
+- (void)scheduleAdaptiveHealthTimer;
 @end
 
 @implementation HoverDictAppDelegate
 
+- (void)installSignalHandlers {
+    signal(SIGTERM, SIG_IGN);
+    signal(SIGINT, SIG_IGN);
+
+    auto makeSigSource = ^dispatch_source_t(int sig) {
+        dispatch_source_t src = dispatch_source_create(
+            DISPATCH_SOURCE_TYPE_SIGNAL, static_cast<uintptr_t>(sig), 0, dispatch_get_main_queue());
+        if (src) {
+            dispatch_source_set_event_handler(src, ^{
+                hoverdict::logInfo("Received termination signal (" + std::to_string(sig) + ") — shutting down cleanly");
+                [NSApp terminate:nil];
+            });
+            dispatch_resume(src);
+        }
+        return src;
+    };
+    self.sigtermSource = makeSigSource(SIGTERM);
+    self.sigintSource = makeSigSource(SIGINT);
+}
+
+- (void)scheduleAdaptiveHealthTimer {
+    const bool ready = (self.controller != nullptr && self.controller->isHotkeysStarted());
+    // Poll every 3s (1s tolerance) ONLY while waiting for Accessibility permission; once active,
+    // back off to a coalesced 60s safety net (15s tolerance) since tap timeouts, wake events, and
+    // llama-server exit (DISPATCH_SOURCE_TYPE_PROC) are all handled event-driven with zero wakeups.
+    const NSTimeInterval desiredInterval = ready ? 60.0 : 3.0;
+    const NSTimeInterval desiredTolerance = ready ? 15.0 : 1.0;
+    if (self.healthTimer && self.healthIntervalSec == desiredInterval) return;
+
+    if (self.healthTimer) {
+        [self.healthTimer invalidate];
+        self.healthTimer = nil;
+    }
+    self.healthIntervalSec = desiredInterval;
+
+    HoverDictAppDelegate* __weak weakSelf = self;
+    NSTimer* timer = [NSTimer scheduledTimerWithTimeInterval:desiredInterval repeats:YES block:^(NSTimer* /*t*/) {
+        HoverDictAppDelegate* strongSelf = weakSelf;
+        if (strongSelf && strongSelf.controller) {
+            strongSelf.controller->onPeriodicHealthCheck();
+            [strongSelf scheduleAdaptiveHealthTimer];
+        }
+    }];
+    timer.tolerance = desiredTolerance;
+    self.healthTimer = timer;
+}
+
 - (void)applicationDidFinishLaunching:(NSNotification*)notification {
     (void)notification;
+    [self installSignalHandlers];
     self.statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSSquareStatusItemLength];
 
     HoverDictAppDelegate* __weak weakSelf = self;
@@ -852,14 +695,7 @@ static NSImage* buildMenuBarTemplateIcon() {
                name:NSApplicationDidChangeScreenParametersNotification
              object:nil];
 
-    // Lightweight 2s self-healing watchdog: activates CGEventTap the moment Accessibility is granted
-    // and recovers automatically if macOS disables the tap after sleep or Space transitions.
-    self.healthTimer = [NSTimer scheduledTimerWithTimeInterval:2.0 repeats:YES block:^(NSTimer* /*t*/) {
-        HoverDictAppDelegate* strongSelf = weakSelf;
-        if (strongSelf && strongSelf.controller) {
-            strongSelf.controller->onPeriodicHealthCheck();
-        }
-    }];
+    [self scheduleAdaptiveHealthTimer];
 }
 
 - (void)rebuildMainMenu {
@@ -1029,6 +865,14 @@ static NSImage* buildMenuBarTemplateIcon() {
         [self.healthTimer invalidate];
         self.healthTimer = nil;
     }
+    if (self.sigtermSource) {
+        dispatch_source_cancel(self.sigtermSource);
+        self.sigtermSource = nil;
+    }
+    if (self.sigintSource) {
+        dispatch_source_cancel(self.sigintSource);
+        self.sigintSource = nil;
+    }
     [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:self];
     [[NSNotificationCenter defaultCenter] removeObserver:self];
     if (self.controller) self.controller->shutdown();
@@ -1036,7 +880,10 @@ static NSImage* buildMenuBarTemplateIcon() {
 
 - (void)applicationDidBecomeActive:(NSNotification*)notification {
     (void)notification;
-    if (self.controller) self.controller->onAppDidBecomeActive();
+    if (self.controller) {
+        self.controller->onAppDidBecomeActive();
+        [self scheduleAdaptiveHealthTimer];
+    }
 }
 
 - (BOOL)applicationShouldHandleReopen:(NSApplication*)sender hasVisibleWindows:(BOOL)flag {

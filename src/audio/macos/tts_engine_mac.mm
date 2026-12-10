@@ -222,16 +222,8 @@ void TtsEngine::start(StateCallback onStateChanged) {
         std::lock_guard<std::mutex> lk(registryMu());
         runtimeRegistry()[this] = rt;
     }
-    // Pre-initialize AVSpeechSynthesizer lazily on main queue (proper RunLoop for TextToSpeech XPC)
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (!rt->alive.load(std::memory_order_acquire)) return;
-        if (!rt->synth) {
-            rt->synth = [[AVSpeechSynthesizer alloc] init];
-            HoverDictSpeechDelegate* del = [[HoverDictSpeechDelegate alloc] initWithRuntime:rt];
-            rt->delegate = del;
-            rt->synth.delegate = del;
-        }
-    });
+    // Defer AVSpeechSynthesizer initialization until the first speakAsync() call so standby
+    // never spawns macOS's MauiAUSP XPC helper or opens an idle audiomxd audio session.
 }
 
 void TtsEngine::stop() {

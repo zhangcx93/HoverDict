@@ -30,6 +30,9 @@ public:
         IWordHighlightPresenter* wordHighlight = nullptr;
         const AppConfig* cfg = nullptr;
         std::function<void(UiEvent)> postUiEvent;
+        std::function<void(uint64_t reqId, const OcrHit& hit, const DictEntry& entry, const ScreenContext& ctx)> onHistoryOffline;
+        std::function<void(uint64_t reqId, const AiExplainResult& ai, const DictEntry* correctedDict, const ScreenContext& ctx)> onHistoryAi;
+        std::function<void(uint64_t reqId, const std::vector<WordAlignment>& alignments)> onHistoryAlignments;
     };
 
     void attach(Deps deps) { deps_ = std::move(deps); }
@@ -123,6 +126,9 @@ private:
     bool bufferedAiDone_ = false;
     bool bufferedAiDoneHideIfBlank_ = false;
     std::string bufferedAiDoneError_;
+    uint64_t previewReqId_ = 0;
+    uint64_t activePickReqId_ = 0;
+    ScreenContext activePickCtx_{};
 };
 
 } // namespace hoverdict

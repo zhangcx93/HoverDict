@@ -15,8 +15,12 @@ struct ProcessLaunchOptions {
     std::string workingDirUtf8;
     bool lowPriority = true;
     bool killOnParentExit = true;
-    bool applyLlamaEnv = false; // Applies platform-specific Vulkan/VRAM safety env on Windows
+    bool applyLlamaEnv = false; // Applies platform-specific Vulkan/Metal & idle-efficiency env
 };
+
+// Cleans up any orphaned HoverDict-owned managed runtime processes left behind by a prior crash/SIGKILL.
+// Never touches external user-run services (Ollama, LM Studio, or interactive terminal servers).
+void cleanupOrphanedManagedProcesses(const std::string& exePathUtf8);
 
 // Managed long-running child process (e.g. llama-server) with guaranteed cleanup on termination
 // and automatic parent-exit teardown (Windows Job Object / macOS process group + teardown).

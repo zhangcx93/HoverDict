@@ -47,6 +47,10 @@ std::vector<wchar_t> buildManagedLlamaEnvBlock(const std::vector<std::wstring>& 
 
 namespace platform {
 
+void cleanupOrphanedManagedProcesses(const std::string&) {
+    // Windows Job Objects with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE guarantee zero orphaned children.
+}
+
 namespace {
 
 std::vector<wchar_t> buildCurrentManagedLlamaEnvBlockWin() {

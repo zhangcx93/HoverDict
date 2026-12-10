@@ -3,6 +3,7 @@
 #include "common/key_codes.h"
 #include "common/types.h"
 
+#include <atomic>
 #include <cstdint>
 
 namespace hoverdict {
@@ -85,6 +86,50 @@ struct PopupSnapshot {
     RectI anchorWordRect{};
     bool pinned = false;
     bool requireEnterBeforeAutoLeave = false;
+};
+
+// Lock-free seqlock store shared by macOS and Windows HotkeyMonitor implementations
+// so the high-priority input hook thread reads popup geometry without blocking the UI thread.
+class PopupSnapshotStore {
+public:
+    // Updates the snapshot from the UI thread. Returns true if visibility or pin state changed.
+    bool update(bool visible, const RectI& cardRect, const RectI& anchorWordRect,
+                bool isNewShow, bool pinned, bool requireEnterBeforeAutoLeave) {
+        const bool prevVisible = snap_.visible;
+        const bool prevPinned = snap_.pinned;
+        const bool effPinned = visible && pinned;
+        uint64_t nextGen = genCounter_;
+        if (visible && (!prevVisible || isNewShow)) nextGen = ++genCounter_;
+
+        uint32_t seq = seq_.load(std::memory_order_relaxed);
+        seq_.store(seq + 1, std::memory_order_release);
+        std::atomic_thread_fence(std::memory_order_release);
+        snap_ = { visible, nextGen, cardRect, anchorWordRect,
+                  effPinned, visible && requireEnterBeforeAutoLeave };
+        std::atomic_thread_fence(std::memory_order_release);
+        seq_.store(seq + 2, std::memory_order_release);
+        return (visible != prevVisible) || (effPinned != prevPinned);
+    }
+
+    bool readLockFree(PopupSnapshot& out) const {
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            uint32_t s1 = seq_.load(std::memory_order_acquire);
+            if ((s1 & 1u) != 0) continue;
+            PopupSnapshot tmp = snap_;
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (s1 == seq_.load(std::memory_order_acquire)) {
+                out = tmp;
+                return true;
+            }
+        }
+        out = PopupSnapshot{};
+        return false;
+    }
+
+private:
+    mutable std::atomic<uint32_t> seq_{ 0 };
+    PopupSnapshot snap_{};
+    uint64_t genCounter_ = 0;
 };
 
 struct HotkeyOps {
