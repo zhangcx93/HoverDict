@@ -2,6 +2,8 @@
 
 #import <AppKit/AppKit.h>
 #import <Foundation/Foundation.h>
+#import <IOKit/IOKitLib.h>
+#import <IOKit/hid/IOHIDKeys.h>
 #include <mach-o/dyld.h>
 #include <pthread.h>
 #include <sys/qos.h>
@@ -170,6 +172,71 @@ std::vector<std::string> detectSystemNpuDevices() {
     }
 #endif
     return names;
+}
+
+TouchpadCapabilities detectTouchpadCapabilities() {
+    TouchpadCapabilities caps{};
+
+    // 1) Built-in MacBook trackpad & external Bluetooth/USB Apple Magic Trackpad
+    if (CFMutableDictionaryRef match = IOServiceMatching("AppleMultitouchTrackpadHIDEventDriver")) {
+        io_iterator_t it = 0;
+        if (IOServiceGetMatchingServices(kIOMainPortDefault, match, &it) == KERN_SUCCESS) {
+            io_object_t svc = 0;
+            while ((svc = IOIteratorNext(it)) != 0) {
+                caps.hasTouchpad = true;
+                caps.supportsThreeFingerTap = true;
+                if (CFTypeRef act = IORegistryEntryCreateCFProperty(svc, CFSTR("ActuationSupported"), kCFAllocatorDefault, 0)) {
+                    if (CFGetTypeID(act) == CFBooleanGetTypeID() && CFBooleanGetValue(static_cast<CFBooleanRef>(act))) {
+                        caps.supportsForceClick = true;
+                    }
+                    CFRelease(act);
+                }
+                if (!caps.supportsForceClick) {
+                    if (CFTypeRef defProps = IORegistryEntryCreateCFProperty(svc, CFSTR("DefaultMultitouchProperties"), kCFAllocatorDefault, 0)) {
+                        if (CFGetTypeID(defProps) == CFDictionaryGetTypeID()) {
+                            CFTypeRef forceVal = CFDictionaryGetValue(static_cast<CFDictionaryRef>(defProps), CFSTR("ForceSupported"));
+                            if (forceVal && CFGetTypeID(forceVal) == CFBooleanGetTypeID() &&
+                                CFBooleanGetValue(static_cast<CFBooleanRef>(forceVal))) {
+                                caps.supportsForceClick = true;
+                            }
+                        }
+                        CFRelease(defProps);
+                    }
+                }
+                IOObjectRelease(svc);
+            }
+            IOObjectRelease(it);
+        }
+    }
+
+    // 2) Fallback: third-party USB/Bluetooth HID Digitizer TouchPad (UsagePage 0x0D, Usage 0x05)
+    if (!caps.hasTouchpad) {
+        if (CFMutableDictionaryRef match = IOServiceMatching("IOHIDDevice")) {
+            io_iterator_t it = 0;
+            if (IOServiceGetMatchingServices(kIOMainPortDefault, match, &it) == KERN_SUCCESS) {
+                io_object_t svc = 0;
+                while ((svc = IOIteratorNext(it)) != 0) {
+                    int page = 0, usage = 0;
+                    if (CFTypeRef p = IORegistryEntryCreateCFProperty(svc, CFSTR(kIOHIDPrimaryUsagePageKey), kCFAllocatorDefault, 0)) {
+                        if (CFGetTypeID(p) == CFNumberGetTypeID()) CFNumberGetValue(static_cast<CFNumberRef>(p), kCFNumberIntType, &page);
+                        CFRelease(p);
+                    }
+                    if (CFTypeRef u = IORegistryEntryCreateCFProperty(svc, CFSTR(kIOHIDPrimaryUsageKey), kCFAllocatorDefault, 0)) {
+                        if (CFGetTypeID(u) == CFNumberGetTypeID()) CFNumberGetValue(static_cast<CFNumberRef>(u), kCFNumberIntType, &usage);
+                        CFRelease(u);
+                    }
+                    IOObjectRelease(svc);
+                    if (page == 0x0D && usage == 0x05) {
+                        caps.hasTouchpad = true;
+                        caps.supportsThreeFingerTap = true;
+                        break;
+                    }
+                }
+                IOObjectRelease(it);
+            }
+        }
+    }
+    return caps;
 }
 
 uint32_t toSimplifiedChineseCodepoint(uint32_t cp) {

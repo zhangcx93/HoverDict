@@ -2,6 +2,7 @@
 
 #include "ai/ai_client.h"
 #include "app/lookup_history.h"
+#include "app/lookup_orchestrator.h"
 #include "capture/screen_capture.h"
 #include "common/config.h"
 #include "common/fs_utils.h"
@@ -770,4 +771,245 @@ void testLookupHistoryAndFullExpandModel() {
     loaded.clear();
     EXPECT_TRUE(loaded.empty());
     removeFileIfExistsUtf8(histPath);
+}
+
+void testLlmFallbackWordLocatorAndHighlightUpdate() {
+    auto fillRect = [](CapturedImage& img, int l, int t, int r, int b, uint8_t cr, uint8_t cg, uint8_t cb) {
+        for (int y = std::max(0, t); y < std::min(img.height, b); ++y) {
+            for (int x = std::max(0, l); x < std::min(img.width, r); ++x) {
+                size_t idx = (static_cast<size_t>(y) * img.width + x) * 4;
+                img.bgra[idx + 0] = cb;
+                img.bgra[idx + 1] = cg;
+                img.bgra[idx + 2] = cr;
+                img.bgra[idx + 3] = 255;
+            }
+        }
+    };
+
+    // 1) Multi-word Latin line: hovering on middle word "ephemeral" isolates ONLY "ephemeral" (not neighbors)
+    {
+        CapturedImage img;
+        img.screenX = 100; img.screenY = 200; img.width = 320; img.height = 90; img.dpi = 96;
+        img.bgra.assign(static_cast<size_t>(img.width) * img.height * 4, 250);
+        // Word 1: "The" at x=20..52, gap 14px -> Word 2: "ephemeral" at x=66..148, gap 14px -> Word 3: "day" at x=162..196
+        for (int x = 20; x < 52; x += 6) fillRect(img, x, 34, x + 4, 52, 20, 24, 30);
+        for (int x = 66; x < 148; x += 6) fillRect(img, x, 34, x + 4, 52, 20, 24, 30);
+        for (int x = 162; x < 196; x += 6) fillRect(img, x, 34, x + 4, 52, 20, 24, 30);
+        img.cursorX = img.screenX + 105;
+        img.cursorY = img.screenY + 43;
+
+        RectI r = locateWordRectAtCursor(img, "ephemeral");
+        EXPECT_TRUE(!r.empty());
+        EXPECT_TRUE(r.left >= img.screenX + 62 && r.left <= img.screenX + 70);
+        EXPECT_TRUE(r.right >= img.screenX + 144 && r.right <= img.screenX + 152);
+        EXPECT_TRUE(r.top >= img.screenY + 32 && r.bottom <= img.screenY + 54);
+    }
+
+    // 2) Stylized UI button ("Play") with 1px white border on blue fill inside a dark window
+    {
+        CapturedImage img;
+        img.screenX = 50; img.screenY = 50; img.width = 240; img.height = 100; img.dpi = 96;
+        img.bgra.assign(static_cast<size_t>(img.width) * img.height * 4, 255);
+        fillRect(img, 0, 0, 240, 100, 18, 22, 30);          // Dark outer canvas
+        fillRect(img, 60, 28, 176, 72, 240, 244, 250);      // 1px bright border frame
+        fillRect(img, 62, 30, 174, 70, 32, 102, 224);       // Blue button fill
+        // White glyphs "Play" inside x=92..142, y=42..58
+        for (int x = 92; x < 142; x += 7) fillRect(img, x, 42, x + 5, 58, 255, 255, 255);
+        img.cursorX = img.screenX + 115;
+        img.cursorY = img.screenY + 50;
+
+        RectI r = locateWordRectAtCursor(img, "Play");
+        EXPECT_TRUE(!r.empty());
+        EXPECT_TRUE(r.left >= img.screenX + 88 && r.right <= img.screenX + 146);
+        EXPECT_TRUE(r.top >= img.screenY + 38 && r.bottom <= img.screenY + 62);
+    }
+
+    // 3) 4-char CJK compound ("神经网络") in a 6-char CJK line anchored at char #1 ("经")
+    {
+        CapturedImage img;
+        img.screenX = 0; img.screenY = 0; img.width = 260; img.height = 80; img.dpi = 96;
+        img.bgra.assign(static_cast<size_t>(img.width) * img.height * 4, 248);
+        // 6 CJK chars, each 18x18 with 2px pitch (x = 40, 60, 80, 100, 120, 140)
+        for (int i = 0; i < 6; ++i) {
+            int cx0 = 40 + i * 20;
+            fillRect(img, cx0, 30, cx0 + 18, 48, 22, 24, 28);
+            fillRect(img, cx0 + 4, 34, cx0 + 14, 44, 248, 248, 248);
+            fillRect(img, cx0 + 7, 30, cx0 + 11, 48, 22, 24, 28);
+        }
+        // Cursor on char index 2 (x=80..98) representing "经" (index 1 of "神经网络")
+        img.cursorX = 89;
+        img.cursorY = 39;
+        WordLocateHint hint;
+        hint.knownCharRect = { 80, 30, 98, 48 };
+        hint.anchoredSubChar = "\xE7\xBB\x8F"; // 经
+        RectI r = locateWordRectAtCursor(img, "\xE7\xA5\x9E\xE7\xBB\x8F\xE7\xBD\x91\xE7\xBB\x9C", hint); // 神经网络
+        EXPECT_TRUE(!r.empty());
+        EXPECT_TRUE(r.left >= 55 && r.left <= 65);   // Starts 1 char left of 80 -> ~60
+        EXPECT_TRUE(r.right >= 133 && r.right <= 143); // Ends 2 chars right of 98 -> ~138
+    }
+
+    // 4) Retina pixelScale=2.0 coordinate conversion + synthetic fallback guard
+    {
+        CapturedImage ret;
+        ret.screenX = 100; ret.screenY = 100; ret.dpi = 96; ret.pixelScale = 2.0f;
+        ret.width = 320; ret.height = 120; // 160x60 pts
+        ret.bgra.assign(static_cast<size_t>(ret.width) * ret.height * 4, 245);
+        for (int px = 110; px < 190; px += 8) fillRect(ret, px, 44, px + 5, 76, 18, 22, 28);
+        ret.cursorX = 175; ret.cursorY = 130; // pixel (150, 60)
+        RectI r = locateWordRectAtCursor(ret, "hello");
+        EXPECT_TRUE(!r.empty());
+        EXPECT_TRUE(r.left >= 152 && r.left <= 158);
+        EXPECT_TRUE(r.right >= 190 && r.right <= 198);
+        EXPECT_TRUE(r.top >= 120 && r.bottom <= 140);
+
+        CapturedImage blank;
+        blank.screenX = 100; blank.screenY = 100; blank.dpi = 96; blank.width = 200; blank.height = 100;
+        blank.cursorX = 180; blank.cursorY = 140;
+        blank.bgra.assign(static_cast<size_t>(blank.width) * blank.height * 4, 240);
+        WordLocateHint noSynth;
+        noSynth.allowSyntheticFallback = false;
+        EXPECT_TRUE(locateWordRectAtCursor(blank, "hello", noSynth).empty());
+        RectI synth = locateWordRectAtCursor(blank, "hello");
+        EXPECT_TRUE(!synth.empty() && synth.contains(blank.cursorX, blank.cursorY));
+    }
+
+    // 5) LookupOrchestrator: offline OCR miss -> LLM detects word -> word highlight & popup anchor update
+    {
+        struct MockPopup final : IPopupPresenter {
+            int offlineShows = 0, fallbackShows = 0, aiApplies = 0, anchorUpdates = 0, hides = 0;
+            RectI lastAnchorRect{};
+            OcrHit lastOfflineHit{};
+            void showOffline(uint64_t, const DictEntry&, const OcrHit& hit, const CapturedImage&, const AppConfig&, bool) override {
+                ++offlineShows;
+                lastOfflineHit = hit;
+            }
+            void showVisionFallbackPending(uint64_t, const CapturedImage&, const AppConfig&) override { ++fallbackShows; }
+            void applyAiResult(uint64_t, const AiExplainResult&, const DictEntry*) override { ++aiApplies; }
+            void updateAnchorWordRect(uint64_t, const RectI& r) override { ++anchorUpdates; lastAnchorRect = r; }
+            void finishAiPending(uint64_t, bool, const std::string&) override {}
+            void showParagraphPending(uint64_t, const RectI&, const CapturedImage&, const AppConfig&, const std::string&) override {}
+            void appendParagraphStreamChunk(uint64_t, const std::string&) override {}
+            void finishParagraphStream(uint64_t, bool, const std::string&, const std::string&) override {}
+            void speakWord() override {}
+            void hide() override { ++hides; }
+            bool isPinned() const override { return false; }
+        };
+        struct MockHighlight final : IWordHighlightPresenter {
+            int showCount = 0, hideCount = 0, dismissCount = 0;
+            uint64_t lastReqId = 0;
+            RectI lastRect{};
+            bool lastArmed = false;
+            bool visible = false;
+            void showWord(uint64_t reqId, const RectI& wordRect, uint32_t, const RectI&,
+                          const WordBackdropStyle&, const WordContentSignature&, const WordHighlightAnchor&,
+                          float, bool armed) override {
+                ++showCount;
+                lastReqId = reqId;
+                lastRect = wordRect;
+                lastArmed = armed;
+                visible = true;
+            }
+            bool promoteOrAcknowledgeArmed(uint64_t reqId) override { return visible && lastReqId == reqId; }
+            void cancelUnarmed(uint64_t) override { if (!lastArmed) visible = false; }
+            void onPopupDismissed(bool) override { ++dismissCount; visible = false; }
+            void hideImmediate() override { ++hideCount; visible = false; }
+            bool isVisible() const override { return visible; }
+            uint64_t activeRequestId() const override { return lastReqId; }
+        };
+
+        MockPopup popup;
+        MockHighlight hl;
+        AppConfig cfg;
+        cfg.highlightPickedWord = true;
+        cfg.holdMs = 200;
+
+        LookupOrchestrator orch;
+        LookupOrchestrator::Deps deps;
+        deps.popup = &popup;
+        deps.wordHighlight = &hl;
+        deps.cfg = &cfg;
+        deps.postUiEvent = [](UiEvent) {};
+        orch.attach(std::move(deps));
+
+        // Simulate hold trigger -> reqId=1 (worker isn't started, so we drive UI handlers deterministically)
+        orch.onHoldTriggeredAt(200, 150);
+
+        // Step A: Offline OCR missed -> Vision fallback pending hides highlight
+        auto off = std::make_unique<OfflinePayload>();
+        off->requestId = 1;
+        off->isVisionFallbackPending = true;
+        off->aiPending = true;
+        off->capInfo.cursorX = 200; off->capInfo.cursorY = 150; off->capInfo.dpi = 96;
+        orch.handleOfflineReady(std::move(off));
+        EXPECT_EQ(popup.fallbackShows, 1);
+        EXPECT_EQ(hl.showCount, 0);
+        EXPECT_TRUE(!hl.visible);
+
+        // Step B: LLM succeeds and detects word -> highlight & popup anchor update immediately!
+        const RectI llmRect{ 170, 140, 232, 160 };
+        auto ai = std::make_unique<AiPayload>();
+        ai->requestId = 1;
+        ai->result.ok = true;
+        ai->result.word = "resilient";
+        ai->hasCorrectedDict = true;
+        ai->headwordReplaced = true;
+        ai->correctedDict.headword = "resilient";
+        ai->hasWordHighlightUpdate = true;
+        ai->wordRect = llmRect;
+        ai->dpi = 96;
+        ai->monitorRect = { 0, 0, 1920, 1080 };
+        orch.handleAiResult(std::move(ai));
+
+        EXPECT_EQ(hl.showCount, 1);
+        EXPECT_TRUE(hl.visible && hl.lastArmed);
+        EXPECT_EQ(hl.lastRect.left, llmRect.left);
+        EXPECT_EQ(hl.lastRect.right, llmRect.right);
+        EXPECT_EQ(popup.anchorUpdates, 1);
+        EXPECT_EQ(popup.lastAnchorRect.left, llmRect.left);
+        EXPECT_EQ(popup.aiApplies, 1);
+
+        // Step C: Dismissing popup invalidates reqId so late AI result cannot spawn an orphaned highlight
+        orch.onPopupDismissed(true);
+        EXPECT_TRUE(!hl.visible);
+        auto staleAi = std::make_unique<AiPayload>();
+        staleAi->requestId = 1;
+        staleAi->result.ok = true;
+        staleAi->result.word = "resilient";
+        staleAi->hasWordHighlightUpdate = true;
+        staleAi->wordRect = llmRect;
+        orch.handleAiResult(std::move(staleAi));
+        EXPECT_EQ(hl.showCount, 1);
+        EXPECT_TRUE(!hl.visible);
+
+        // Step D: Prefetch Vision fallback + AI finish before hold confirm -> merged cleanly into single showWord!
+        orch.beginPrefetchAt(300, 220); // increments reqId to 3 (after onPopupDismissed incremented to 2)
+        auto preOff = std::make_unique<OfflinePayload>();
+        preOff->requestId = 3;
+        preOff->isVisionFallbackPending = true;
+        preOff->aiPending = true;
+        preOff->capInfo.cursorX = 300; preOff->capInfo.cursorY = 220; preOff->capInfo.dpi = 96;
+        orch.handleOfflineReady(std::move(preOff));
+        EXPECT_EQ(hl.showCount, 1); // Still unarmed & vision fallback pending
+
+        const RectI preLlmRect{ 276, 210, 328, 230 };
+        auto preAi = std::make_unique<AiPayload>();
+        preAi->requestId = 3;
+        preAi->result.ok = true;
+        preAi->result.word = "Play";
+        preAi->hasCorrectedDict = true;
+        preAi->correctedDict.headword = "Play";
+        preAi->hasWordHighlightUpdate = true;
+        preAi->wordRect = preLlmRect;
+        preAi->dpi = 96;
+        orch.handleAiResult(std::move(preAi));
+        EXPECT_EQ(hl.showCount, 1); // Buffered until hold confirms
+
+        orch.onHoldTriggeredAt(300, 220);
+        EXPECT_EQ(hl.showCount, 2); // Presented cleanly once without duplicate flicker!
+        EXPECT_EQ(hl.lastRect.left, preLlmRect.left);
+        EXPECT_EQ(hl.lastRect.right, preLlmRect.right);
+        EXPECT_EQ(popup.offlineShows, 1);
+        EXPECT_EQ(popup.lastOfflineHit.word, std::string("Play"));
+        EXPECT_EQ(popup.lastOfflineHit.wordRect.left, preLlmRect.left);
+    }
 }

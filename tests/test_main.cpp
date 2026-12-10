@@ -40,6 +40,8 @@ int main() {
     testHighlightReconciliationGeneralFix();
     testBidirectionalWordAlignments();
     testWordHighlightCoreAndContentLoss();
+    testLlmFallbackWordLocatorAndHighlightUpdate();
+    testTouchpadGestureAndCapabilities();
     testScientificIdentifiersAndSentencePreservation();
     testLookupHistoryAndFullExpandModel();
 

@@ -444,7 +444,8 @@ struct AppConfig {
     // Include host OS built-in dictionary when available (macOS DictionaryServices: Oxford EN-ZH, Oxford EN, Apple Dict)
     bool useSystemDictionary = true;
 
-    // macOS trackpad native lookup gesture: "quicklook" (Three-Finger Tap / Force Click), "force_click", or "off"
+    // Touchpad lookup gesture (Windows Precision/legacy touchpads & macOS trackpads):
+    // "quicklook" (Three-Finger Tap, plus Force Click on Force-Touch devices), "force_click", or "off"
     std::string trackpadLookupGesture = "quicklook";
 
     // UI display language: "auto" (follows host OS system UI language) or explicit BCP-47 code

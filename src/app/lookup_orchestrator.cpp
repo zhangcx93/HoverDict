@@ -54,6 +54,19 @@ DictEntry lookupOrPlaceholder(DictManager& mgr, const std::string& word) {
     return e;
 }
 
+void populateAiWordHighlightUpdate(AiPayload& aip,
+                                   const CapturedImage& img,
+                                   const RectI& wordRect) {
+    if (wordRect.empty()) return;
+    aip.hasWordHighlightUpdate = true;
+    aip.wordRect = wordRect;
+    aip.dpi = img.dpi;
+    aip.monitorRect = img.monitorRect;
+    aip.wordBackdrop = analyzeWordBackdrop(img, wordRect);
+    aip.wordSignature = extractWordContentSignature(img, wordRect);
+    aip.wordAnchor = platform::captureWordHighlightAnchor(img, wordRect);
+}
+
 } // namespace
 
 void LookupOrchestrator::start() {
@@ -222,6 +235,13 @@ void LookupOrchestrator::onHoldTriggeredAt(int cursorX, int cursorY) {
                     off->aiPending = false;
                     ai->hasCorrectedDict = false;
                 }
+                if (ai && ai->hasWordHighlightUpdate && !ai->wordRect.empty()) {
+                    off->ocrHit.wordRect = ai->wordRect;
+                    off->wordBackdrop = ai->wordBackdrop;
+                    off->wordSignature = ai->wordSignature;
+                    off->wordAnchor = ai->wordAnchor;
+                    ai->hasWordHighlightUpdate = false;
+                }
                 if (!(off->isVisionFallbackPending && !ai && bufferedAiDone_ && bufferedAiDoneHideIfBlank_)) {
                     presentOfflinePayload(*off);
                     if (ai) applyAiPayload(*ai);
@@ -250,6 +270,7 @@ void LookupOrchestrator::onPopupDismissed(bool isEscape) {
     deps_.popup->hide();
     deps_.wordHighlight->onPopupDismissed(isEscape);
     if (uiArmed_ || prefetchReqId_ == 0) {
+        ++currentReqId_;
         cancelActive();
         resetPrefetchState(uiArmed_);
     }
@@ -356,6 +377,15 @@ void LookupOrchestrator::presentOfflinePayload(const OfflinePayload& p) {
 }
 
 void LookupOrchestrator::applyAiPayload(const AiPayload& p) {
+    if (p.hasWordHighlightUpdate && !p.wordRect.empty()) {
+        deps_.popup->updateAnchorWordRect(p.requestId, p.wordRect);
+        if (deps_.cfg->highlightPickedWord) {
+            deps_.wordHighlight->showWord(
+                p.requestId, p.wordRect, p.dpi, p.monitorRect,
+                p.wordBackdrop, p.wordSignature, p.wordAnchor,
+                computeHighlightFadeInMs(deps_.cfg->holdMs, 0.0f, false), true);
+        }
+    }
     deps_.popup->applyAiResult(p.requestId, p.result, p.hasCorrectedDict ? &p.correctedDict : nullptr);
     if (p.requestId != previewReqId_ && deps_.onHistoryAi) {
         const ScreenContext emptyCtx{};
@@ -472,6 +502,13 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
             aip->headwordReplaced = true;
             aip->correctedDict = lookupOrPlaceholder(*deps_.dictMgr, cleanWord);
             applyAiDictionaryGaps(aip->correctedDict, aiRes, cfgSnap.targetLanguage, dictLookupFn);
+            WordLocateHint locHint;
+            if (cjkMatch.valid && !cjkMatch.glyphScreenRect.empty()) {
+                locHint.knownCharRect = cjkMatch.glyphScreenRect;
+                if (cjkMatch.isStrong) locHint.anchoredSubChar = cjkMatch.topCharUtf8;
+            }
+            locHint.allowSyntheticFallback = true;
+            populateAiWordHighlightUpdate(*aip, img, locateWordRectAtCursor(img, cleanWord, locHint));
             publishAiAndAlignments(reqId, cfgSnap, isCloud, std::move(aip), std::move(aiRes),
                                    dictLookupFn, cancelFlag.get());
         } else {
@@ -572,6 +609,28 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
         aip->hasCorrectedDict = true;
         aip->headwordReplaced = true;
         aip->correctedDict = std::move(correctedEntry);
+        const float oldEm = estimateWordVisualEmWidth(hit.word);
+        const float newEm = estimateWordVisualEmWidth(corrected);
+        const bool expandedCjk = hit.isProvisionalCjkChar &&
+            countUtf8Codepoints(corrected) > countUtf8Codepoints(hit.word);
+        const bool needRectUpdate = hit.wordRect.empty() || expandedCjk ||
+            (std::fabs(newEm - oldEm) >= 0.85f &&
+             (oldEm < 0.25f || newEm / oldEm < 0.72f || newEm / oldEm > 1.38f));
+        if (needRectUpdate) {
+            WordLocateHint locHint;
+            if (!hit.wordRect.empty()) locHint.knownCharRect = hit.wordRect;
+            else if (cjkMatch.valid && !cjkMatch.glyphScreenRect.empty()) locHint.knownCharRect = cjkMatch.glyphScreenRect;
+            if (countUtf8Codepoints(hit.word) == 1) locHint.anchoredSubChar = hit.word;
+            else if (cjkMatch.valid && cjkMatch.isStrong) locHint.anchoredSubChar = cjkMatch.topCharUtf8;
+            locHint.allowSyntheticFallback = hit.wordRect.empty();
+            RectI refinedRect = locateWordRectAtCursor(img, corrected, locHint);
+            if (!refinedRect.empty() &&
+                (hit.wordRect.empty() ||
+                 std::abs(refinedRect.left - hit.wordRect.left) >= 4 ||
+                 std::abs(refinedRect.right - hit.wordRect.right) >= 4)) {
+                populateAiWordHighlightUpdate(*aip, img, refinedRect);
+            }
+        }
     } else {
         const bool trMode = hasTurkishSpecificChars(hit.word) || hasTurkishSpecificChars(aiRes.word);
         const bool aiWordMatchesHit = aiRes.word.empty() ||

@@ -130,6 +130,8 @@ void SettingsWindow::populateFromConfig(const AppConfig& cfg) {
     suppressEditChange_ = true;
 
     refreshInstalledModels();
+    touchpadCaps_ = platform::detectTouchpadCapabilities();
+    trackpadLookupGesture_ = cfg.trackpadLookupGesture;
 
     shortcutIdx_ = findShortcutIdx(cfg.shortcutVks);
     paraEnabled_ = cfg.paragraphTranslateEnabled;
@@ -256,6 +258,7 @@ AppConfig SettingsWindow::buildDraftConfig() const {
     cfg.startMinimized = startMinimized_;
     cfg.historyEnabled = historyEnabled_;
     cfg.highlightPickedWord = highlightWord_;
+    cfg.trackpadLookupGesture = trackpadLookupGesture_;
     cfg.autoReadOnHover = autoRead_;
     cfg.autoDismissOnLeave = autoDismiss_;
     cfg.dictionaries = dictPaths();
@@ -371,6 +374,7 @@ bool SettingsWindow::hasPendingChanges() const {
            startMinimized_ != savedCfg_.startMinimized ||
            historyEnabled_ != savedCfg_.historyEnabled ||
            highlightWord_ != savedCfg_.highlightPickedWord ||
+           trackpadLookupGesture_ != savedCfg_.trackpadLookupGesture ||
            themeIdx_ != savedThemeIdx ||
            uiLangIdx_ != findUiLangIdx(savedCfg_.uiLanguage) ||
            targetLangIdx_ != findTargetLangIdx(savedCfg_.targetLanguage) ||

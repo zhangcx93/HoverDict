@@ -57,6 +57,16 @@ bool openPathInFileManager(const std::string& pathUtf8);
 // Detects host OS Neural Processing Units / accelerators (Windows ComputeAccelerator / Apple Neural Engine).
 std::vector<std::string> detectSystemNpuDevices();
 
+// Hardware touchpad/trackpad capabilities on the current machine (Windows Precision/legacy
+// touchpads, built-in MacBook trackpads, external Magic Trackpads, and USB/BT HID touchpads).
+struct TouchpadCapabilities {
+    bool hasTouchpad = false;
+    bool supportsThreeFingerTap = false;
+    bool supportsForceClick = false;
+};
+
+TouchpadCapabilities detectTouchpadCapabilities();
+
 // Maps a Traditional Chinese BMP ideograph codepoint (U+3400..U+9FFF) to its Simplified form
 // when available via OS locale transforms; returns `cp` unchanged otherwise.
 uint32_t toSimplifiedChineseCodepoint(uint32_t cp);

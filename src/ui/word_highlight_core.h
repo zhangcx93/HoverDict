@@ -4,6 +4,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace hoverdict {
@@ -189,6 +190,23 @@ float computeHighlightFadeInMs(int holdMs, float elapsedSincePressMs, bool durin
 NaturalStrokeSpec buildNaturalStrokeSpec(const RectI& wordRect,
                                          const RectI& monitorRect,
                                          uint32_t dpi);
+
+// Hints passed to `locateWordRectAtCursor` when offline OCR missed or returned a partial fragment
+// and the Vision LLM identified the actual hovered word.
+struct WordLocateHint {
+    RectI knownCharRect{};               // Optional known anchor box (e.g. CjkGlyphMatch or provisional OCR box)
+    std::string anchoredSubChar;         // Optional UTF-8 single char known to sit at `knownCharRect`
+    bool allowSyntheticFallback = true;  // Return a tasteful cursor-centered estimate if noisy bg blocks ink isolation
+};
+
+// Estimates the relative visual width (in em units) of a UTF-8 word for highlight box sizing/comparison.
+float estimateWordVisualEmWidth(const std::string& word);
+
+// Locates the tight screen bounding box of `word` around `(img.cursorX, img.cursorY)` directly from `img.bgra`.
+// Works cross-platform across Latin, CJK, Kana, Hangul, Arabic, Cyrillic, and stylized UI/game text.
+RectI locateWordRectAtCursor(const CapturedImage& img,
+                             const std::string& word,
+                             const WordLocateHint& hint = {});
 
 } // namespace hoverdict
 

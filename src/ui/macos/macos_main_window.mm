@@ -5,6 +5,8 @@
 #include "common/i18n.h"
 #include "common/utf8.h"
 #include "dict/phonetic_utils.h"
+#include "input/touchpad_gesture.h"
+#include "platform/platform.h"
 #include "ui/dict_view_model.h"
 #include "ui/layout.h"
 #include "ui/speaker_controller.h"
@@ -22,7 +24,6 @@
 #include <vector>
 
 static NSToolbarItemIdentifier const kTbHoverToggle = @"hoverdict.tb.hover";
-static NSToolbarItemIdentifier const kTbPreview     = @"hoverdict.tb.preview";
 static NSToolbarItemIdentifier const kTbSnip        = @"hoverdict.tb.snip";
 static NSToolbarItemIdentifier const kTbSettings    = @"hoverdict.tb.settings";
 
@@ -1275,7 +1276,6 @@ struct MacHistoryPillEntry {
 @property (nonatomic, assign) hoverdict::MacMainWindow::Impl* owner;
 - (void)onLookupAction:(id)sender;
 - (void)onHoverToggleAction:(id)sender;
-- (void)onPreviewAction:(id)sender;
 - (void)onSnipAction:(id)sender;
 - (void)onSettingsAction:(id)sender;
 - (void)onOnboardingAction:(id)sender;
@@ -1294,7 +1294,6 @@ struct MacMainWindow::Impl {
     // Unified Liquid Glass toolbar items
     NSToolbar* toolbar = nil;
     NSToolbarItem* hoverToggleItem = nil;
-    NSToolbarItem* previewItem = nil;
     NSToolbarItem* snipItem = nil;
     NSToolbarItem* settingsItem = nil;
 
@@ -1688,11 +1687,6 @@ struct MacMainWindow::Impl {
             hoverToggleItem.image = macui::symbolImage(cfg.enabled ? @"cursorarrow.rays" : @"pause.circle",
                                                        macui::nsFromUtf8(hoverShort));
         }
-        if (previewItem) {
-            NSString* t = macui::nsFromUtf8(trUtf8(lang, StrId::MainPreviewPopup));
-            previewItem.label = t;
-            previewItem.toolTip = t;
-        }
         if (snipItem) {
             NSString* t = macui::nsFromUtf8(trUtf8(lang, StrId::MainSnipRegion));
             snipItem.label = t;
@@ -1862,8 +1856,11 @@ struct MacMainWindow::Impl {
             hdr.textColor = macui::toNsColor(pal.accentText);
             addFullWidth(hdr);
 
+            const bool touchpadTapOn = platform::detectTouchpadCapabilities().hasTouchpad &&
+                parseTouchpadLookupMode(cfg.trackpadLookupGesture) != TouchpadLookupMode::Off;
             NSTextField* sample = [NSTextField wrappingLabelWithString:macui::nsFromUtf8(
-                trFmtUtf8(lang, StrId::MainSandboxSampleFmt, sc, std::to_string(cfg.holdMs)))];
+                trFmtUtf8(lang, touchpadTapOn ? StrId::MainSandboxSampleFmt : StrId::MainSandboxSampleNoTpFmt,
+                          sc, std::to_string(cfg.holdMs)))];
             sample.font = macui::uiFont(15.0, NSFontWeightRegular);
             sample.textColor = macui::toNsColor(pal.textPrimary);
             sample.selectable = YES;
@@ -2491,11 +2488,6 @@ struct MacMainWindow::Impl {
     if (self.owner && self.owner->cbs.onToggleHoverEnabled) self.owner->cbs.onToggleHoverEnabled();
 }
 
-- (void)onPreviewAction:(id)sender {
-    (void)sender;
-    if (self.owner && self.owner->cbs.onPreviewPopup) self.owner->cbs.onPreviewPopup();
-}
-
 - (void)onSnipAction:(id)sender {
     (void)sender;
     if (self.owner && self.owner->cbs.onStartSnip) self.owner->cbs.onStartSnip();
@@ -2555,7 +2547,7 @@ struct MacMainWindow::Impl {
 
 - (NSArray<NSToolbarItemIdentifier>*)toolbarDefaultItemIdentifiers:(NSToolbar*)toolbar {
     (void)toolbar;
-    return @[ NSToolbarFlexibleSpaceItemIdentifier, kTbHoverToggle, kTbSnip, kTbPreview, kTbSettings ];
+    return @[ NSToolbarFlexibleSpaceItemIdentifier, kTbHoverToggle, kTbSnip, kTbSettings ];
 }
 
 - (NSArray<NSToolbarItemIdentifier>*)toolbarAllowedItemIdentifiers:(NSToolbar*)toolbar {
@@ -2574,15 +2566,6 @@ willBeInsertedIntoToolbar:(BOOL)flag {
         item.action = @selector(onHoverToggleAction:);
         item.image = hoverdict::macui::symbolImage(@"cursorarrow.rays");
         self.owner->hoverToggleItem = item;
-        return item;
-    }
-    if ([itemIdentifier isEqualToString:kTbPreview]) {
-        NSToolbarItem* item = [[NSToolbarItem alloc] initWithItemIdentifier:itemIdentifier];
-        item.bordered = YES;
-        item.target = self;
-        item.action = @selector(onPreviewAction:);
-        item.image = hoverdict::macui::symbolImage(@"sparkles.rectangle.stack");
-        self.owner->previewItem = item;
         return item;
     }
     if ([itemIdentifier isEqualToString:kTbSnip]) {

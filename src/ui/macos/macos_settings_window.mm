@@ -7,6 +7,7 @@
 #include "common/i18n.h"
 #include "common/utf8.h"
 #include "dict/system_dict.h"
+#include "input/touchpad_gesture.h"
 #include "platform/platform.h"
 #include "ui/settings_presets.h"
 
@@ -929,19 +930,34 @@ struct MacSettingsWindow::Impl {
         UiLang lang = currentLang();
         addPageHeader(stack, trUtf8(lang, StrId::SetHdrGenTitle), trUtf8(lang, StrId::SetHdrGenSub));
 
-        // Section 1: Hover Trigger & Trackpad
+        // Section 1: Hover Trigger (& Touchpad Look Up on touchpad-capable devices)
         NSStackView* trigCard = beginSection(stack, trUtf8(lang, StrId::SetSecHoverTrigger));
 
-        NSPopUpButton* tpPop = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
-        [tpPop.widthAnchor constraintLessThanOrEqualToConstant:290.0].active = YES;
-        [tpPop addItemWithTitle:macui::nsFromUtf8(trUtf8(lang, StrId::SetTrackpadQuickLook))];
-        [tpPop addItemWithTitle:macui::nsFromUtf8(trUtf8(lang, StrId::SetTrackpadForceClick))];
-        [tpPop addItemWithTitle:macui::nsFromUtf8(trUtf8(lang, StrId::SetTrackpadOff))];
-        int selTp = (draft.trackpadLookupGesture == "off") ? 2 : ((draft.trackpadLookupGesture == "force_click") ? 1 : 0);
-        [tpPop selectItemAtIndex:selTp];
-        tpPop.target = delegate;
-        tpPop.action = @selector(onTrackpadGestureChanged:);
-        addControlRow(trigCard, trUtf8(lang, StrId::SetLblTrackpadGesture), "", tpPop, false);
+        const auto tpCaps = platform::detectTouchpadCapabilities();
+        bool hasPrevRow = false;
+        if (tpCaps.hasTouchpad) {
+            NSPopUpButton* tpPop = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+            [tpPop.widthAnchor constraintLessThanOrEqualToConstant:290.0].active = YES;
+            auto addTpItem = [&](StrId sid, TouchpadLookupMode mode) {
+                [tpPop addItemWithTitle:macui::nsFromUtf8(trUtf8(lang, sid))];
+                tpPop.lastItem.tag = static_cast<NSInteger>(mode);
+            };
+            addTpItem(tpCaps.supportsForceClick ? StrId::SetTrackpadQuickLook : StrId::SetTrackpadThreeFingerTap,
+                      TouchpadLookupMode::ThreeFingerOrForce);
+            if (tpCaps.supportsForceClick) {
+                addTpItem(StrId::SetTrackpadForceClick, TouchpadLookupMode::ForceClickOnly);
+            }
+            addTpItem(StrId::SetTrackpadOff, TouchpadLookupMode::Off);
+            auto curMode = parseTouchpadLookupMode(draft.trackpadLookupGesture);
+            if (curMode == TouchpadLookupMode::ForceClickOnly && !tpCaps.supportsForceClick) {
+                curMode = TouchpadLookupMode::Off;
+            }
+            [tpPop selectItemWithTag:static_cast<NSInteger>(curMode)];
+            tpPop.target = delegate;
+            tpPop.action = @selector(onTrackpadGestureChanged:);
+            addControlRow(trigCard, trUtf8(lang, StrId::SetLblTrackpadGesture), "", tpPop, false);
+            hasPrevRow = true;
+        }
 
         NSPopUpButton* scPop = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
         [scPop.widthAnchor constraintEqualToConstant:210.0].active = YES;
@@ -958,7 +974,7 @@ struct MacSettingsWindow::Impl {
         [scPop selectItemAtIndex:selHold];
         scPop.target = delegate;
         scPop.action = @selector(onShortcutChanged:);
-        addControlRow(trigCard, trUtf8(lang, StrId::SetLblHoldShortcut), "", scPop, true);
+        addControlRow(trigCard, trUtf8(lang, StrId::SetLblHoldShortcut), "", scPop, hasPrevRow);
 
         holdMsTf = addNumberRow(trigCard, trUtf8(lang, StrId::SetLblHoldDelay), "", std::to_string(draft.holdMs), "ms", true);
         autoDismissSw = addSwitchRow(trigCard, trUtf8(lang, StrId::SetToggleAutoDismiss), "", draft.autoDismissOnLeave, true);
@@ -2424,8 +2440,9 @@ struct MacSettingsWindow::Impl {
 
 - (void)onTrackpadGestureChanged:(id)sender {
     if (!self.owner || ![sender isKindOfClass:[NSPopUpButton class]]) return;
-    NSInteger idx = [(NSPopUpButton*)sender indexOfSelectedItem];
-    self.owner->draft.trackpadLookupGesture = (idx == 2) ? "off" : ((idx == 1) ? "force_click" : "quicklook");
+    NSInteger tag = [(NSPopUpButton*)sender selectedTag];
+    self.owner->draft.trackpadLookupGesture =
+        hoverdict::touchpadLookupModeToString(static_cast<hoverdict::TouchpadLookupMode>(tag));
     self.owner->applyDraftIfChanged();
 }
 

@@ -24,6 +24,10 @@ public:
         (void)requestId;
         (void)alignments;
     }
+    virtual void updateAnchorWordRect(uint64_t requestId, const RectI& wordRect) {
+        (void)requestId;
+        (void)wordRect;
+    }
     virtual void finishAiPending(uint64_t requestId, bool hideIfBlank = false,
                                  const std::string& errorMessage = "") = 0;
 

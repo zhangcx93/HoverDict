@@ -20,7 +20,6 @@ public:
         std::function<void()> onOpenSettings;
         std::function<void()> onOpenOnboarding;
         std::function<void()> onToggleHoverEnabled;
-        std::function<void()> onPreviewPopup;
         std::function<void()> onStartSnip;
         std::function<uint64_t(uint64_t reqId, const std::string& query, bool isSentence, const DictEntry* dict)> onRecordManualSearch;
         std::function<void(uint64_t reqId, uint64_t itemId)> onBindManualAiToItem;

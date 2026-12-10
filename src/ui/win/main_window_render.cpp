@@ -1,4 +1,5 @@
 #include "ui/win/main_window.h"
+#include "input/touchpad_gesture.h"
 #include "ai/ai_client.h"
 #include "common/config.h"
 #include "common/i18n.h"
@@ -71,19 +72,6 @@ void drawCopyGlyph(ID2D1RenderTarget* rt, const RectF& r, bool hovered, bool cop
     rt->DrawRoundedRectangle(frontR, fg, 1.2f);
 }
 
-void drawPreviewTitleGlyph(ID2D1RenderTarget* rt, const RectF& r, bool hovered, bool winActive,
-                           const ui::UiBrushes& br) {
-    if (!rt || r.empty()) return;
-    if (hovered) drawRoundedBox(rt, r, ui::kRadiusControl, br.ctrlHover.Get());
-    ID2D1Brush* fg = hovered ? br.accentTxt.Get() : (winActive ? br.sec.Get() : br.muted.Get());
-    float cx = (r.left + r.right) * 0.5f;
-    float cy = (r.top + r.bottom) * 0.5f;
-    D2D1_ROUNDED_RECT card = D2D1::RoundedRect(D2D1::RectF(cx - 6.0f, cy - 5.0f, cx + 6.0f, cy + 5.0f), 2.0f, 2.0f);
-    rt->DrawRoundedRectangle(card, fg, 1.25f);
-    rt->DrawLine(D2D1::Point2F(cx - 3.2f, cy - 1.5f), D2D1::Point2F(cx + 3.2f, cy - 1.5f), fg, 1.15f);
-    rt->DrawLine(D2D1::Point2F(cx - 3.2f, cy + 1.8f), D2D1::Point2F(cx + 1.4f, cy + 1.8f), fg, 1.15f);
-}
-
 void drawSnipTitleGlyph(ID2D1RenderTarget* rt, const RectF& r, bool hovered, bool winActive,
                         const ui::UiBrushes& br) {
     if (!rt || r.empty()) return;
@@ -144,8 +132,7 @@ void MainWindow::updateSearchEditFontAndLayout() {
     const float sepX = clientW_ - chrome_.captionButtonsTotalWidth() - 5.0f;
     const float btnTop = (kTitleBarH - 28.0f) * 0.5f;
     settingsBtnRect_ = { sepX - 36.0f, btnTop, sepX - 6.0f, btnTop + 28.0f };
-    previewTopBtnRect_ = { settingsBtnRect_.left - 34.0f, btnTop, settingsBtnRect_.left - 4.0f, btnTop + 28.0f };
-    float rightEdge = previewTopBtnRect_.left;
+    float rightEdge = settingsBtnRect_.left;
     if (cbs_.onStartSnip) {
         snipBtnRect_ = { rightEdge - 34.0f, btnTop, rightEdge - 4.0f, btnTop + 28.0f };
         rightEdge = snipBtnRect_.left;
@@ -279,7 +266,6 @@ void MainWindow::renderToDC(HDC targetDc) {
         if (!snipBtnRect_.empty()) {
             drawSnipTitleGlyph(rt, snipBtnRect_, hoveredCtrl_ == CtrlSnipTop, winActive, br);
         }
-        drawPreviewTitleGlyph(rt, previewTopBtnRect_, hoveredCtrl_ == CtrlPreviewTop, winActive, br);
         ui::drawGearGlyph(surf_.factory(), rt, settingsBtnRect_, hoveredCtrl_ == CtrlSettings, winActive, pal);
 
         float sepX = clientW_ - chrome_.captionButtonsTotalWidth() - 5.0f;
@@ -322,7 +308,7 @@ void MainWindow::renderToDC(HDC targetDc) {
     rt->SetTransform(D2D1::Matrix3x2F::Translation(0.0f, -scrollY_));
 
     lemmaChipRect_ = wordSpeakerRect_ = copyResultRect_ = sentSpeakerRect_ =
-        capturedSpeakerRect_ = previewBtnRect_ = setupGuideBtnRect_ = generateAiBtnRect_ = {};
+        capturedSpeakerRect_ = setupGuideBtnRect_ = generateAiBtnRect_ = {};
     sentenceBoxX_ = sentenceBoxY_ = 0.0f;
 
     float y = bodyTop + 16.0f;
@@ -510,16 +496,16 @@ float MainWindow::drawWelcomeView(ID2D1RenderTarget* rt, const ui::UiPalette&, c
             paraItems.push_back({ lay, card.body().take(std::max(kLineBody, std::ceil(pm.height)), i == 0 ? ui::kSpaceMD : 10.0f) });
         }
 
-        std::wstring holdTip = trFmtW(uiLang, StrId::MainStatusHoldFmt,
+        const bool touchpadTapOn = hasTouchpad_ &&
+            parseTouchpadLookupMode(cfg_.trackpadLookupGesture) == TouchpadLookupMode::ThreeFingerOrForce;
+        std::wstring holdTip = trFmtW(uiLang, touchpadTapOn ? StrId::MainStatusHoldTouchpadFmt : StrId::MainStatusHoldFmt,
                                       utf8ToWide(formatShortcut(cfg_.shortcutVks)), std::to_wstring(cfg_.holdMs));
-        std::wstring prevLbl = trW(uiLang, StrId::MainPreviewPopup);
-        float btnW = std::max(108.0f, ui::measureTextWidth(dw, dictFmt_.badge.Get(), prevLbl, 180.0f) + 24.0f);
         ComPtr<IDWriteTextLayout> tipLay;
         dw->CreateTextLayout(holdTip.c_str(), static_cast<UINT32>(holdTip.size()), dictFmt_.meta.Get(),
-                             std::max(140.0f, card.body().width() - btnW - 14.0f), 64.0f, &tipLay);
+                             std::max(140.0f, card.body().width()), 64.0f, &tipLay);
         DWRITE_TEXT_METRICS tm{};
         if (tipLay) tipLay->GetMetrics(&tm);
-        RectF footR = card.body().take(std::max(30.0f, std::ceil(tm.height) + 4.0f), 14.0f);
+        RectF footR = card.body().take(std::max(20.0f, std::ceil(tm.height) + 4.0f), 14.0f);
 
         drawRoundedBox(rt, card.finish(), ui::kRadiusCard, br.surface.Get(), br.border.Get());
         drawCenteredText(rt, dw, trFmtW(uiLang, StrId::MainSandboxHeaderFmt, utf8ToWide(formatShortcut(cfg_.shortcutVks))),
@@ -528,16 +514,7 @@ float MainWindow::drawWelcomeView(ID2D1RenderTarget* rt, const ui::UiPalette&, c
             if (pi.lay) rt->DrawTextLayout(D2D1::Point2F(pi.rect.left, pi.rect.top), pi.lay.Get(), br.primary.Get());
         }
         rt->DrawLine(D2D1::Point2F(footR.left, footR.top - 7.0f), D2D1::Point2F(footR.right, footR.top - 7.0f), br.div.Get(), 1.0f);
-        ui::HStack footH(footR, 12.0f);
-        previewBtnRect_ = footH.takeRight(btnW, 28.0f, ui::VAlign::Center);
-        RectF tipSlot = footH.takeRemaining();
-        if (tipLay) rt->DrawTextLayout(D2D1::Point2F(tipSlot.left, tipSlot.top + 3.0f), tipLay.Get(), br.muted.Get());
-
-        drawRoundedBox(rt, previewBtnRect_, ui::kRadiusControl,
-                       hoveredCtrl_ == CtrlPreviewWelcome ? br.ctrlHover.Get() : br.ctrl.Get(),
-                       hoveredCtrl_ == CtrlPreviewWelcome ? br.accentBd.Get() : br.border.Get());
-        drawCenteredText(rt, dw, prevLbl, dictFmt_.badge.Get(), kFontBadge, previewBtnRect_,
-                         hoveredCtrl_ == CtrlPreviewWelcome ? br.accentTxt.Get() : br.primary.Get());
+        if (tipLay) rt->DrawTextLayout(D2D1::Point2F(footR.left, footR.top + 2.0f), tipLay.Get(), br.muted.Get());
     }
 
     return page.bottom() + ui::kSpaceMD;

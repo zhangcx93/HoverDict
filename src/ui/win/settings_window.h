@@ -5,6 +5,7 @@
 #include "common/i18n.h"
 #include "common/types.h"
 #include "dict/dict_downloader.h"
+#include "platform/platform.h"
 #include "ui/win/d2d_widgets.h"
 #include "ui/win/settings/settings_widgets.h"
 #include "ui/win/tray_icon.h"
@@ -68,7 +69,7 @@ private:
     enum class Tab { General = 0, Languages = 1, AiSetup = 2, Dictionaries = 3 };
     enum class DropdownKind {
         None = 0, VisionModel = 1, TranslateModel = 2, Shortcut = 3,
-        TargetLang = 4, UiLang = 5, ParaDrag = 6, ParaShortcut = 7
+        TargetLang = 4, UiLang = 5, ParaDrag = 6, ParaShortcut = 7, TouchpadGesture = 8
     };
 
     struct ClickTarget {
@@ -117,7 +118,7 @@ private:
         RectF card1{}, sec1{}, cardPara{}, secPara{}, paraNote{};
         RectF cardAppear{}, secAppear{}, themeRow{};
         RectF cardStartup{}, secStartup{}, setupGuideBtn{};
-        ui::LabeledField fShortcut{}, fHoldMs{}, fParaDrag{}, fParaShortcut{};
+        ui::LabeledField fTouchpadGesture{}, fShortcut{}, fHoldMs{}, fParaDrag{}, fParaShortcut{};
     };
 
     struct LanguagesLayout {
@@ -247,6 +248,8 @@ private:
 
     int shortcutIdx_ = 0, paraDragIdx_ = 0, paraShortcutIdx_ = 0;
     int themeIdx_ = 0, uiLangIdx_ = 0, targetLangIdx_ = 0, ttsAccentIdx_ = 0;
+    platform::TouchpadCapabilities touchpadCaps_{};
+    std::string trackpadLookupGesture_ = "quicklook";
     std::vector<std::string> sourceLanguages_;
     bool paraEnabled_ = true, launchAtStartup_ = false, startMinimized_ = false;
     bool historyEnabled_ = true, highlightWord_ = true;

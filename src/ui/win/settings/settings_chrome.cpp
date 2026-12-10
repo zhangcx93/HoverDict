@@ -1,5 +1,6 @@
 #include "ui/win/settings_window.h"
 #include "ui/settings_presets.h"
+#include "input/touchpad_gesture.h"
 #include "common/utf8.h"
 
 #include <algorithm>
@@ -74,6 +75,30 @@ void SettingsWindow::openDropdown(DropdownKind kind, const RectF& anchorDocRect)
                     m.id == selectedTranslateId_ });
             }
         }
+    } else if (kind == DropdownKind::TouchpadGesture) {
+        const auto curMode = parseTouchpadLookupMode(trackpadLookupGesture_);
+        items.push_back({
+            "quicklook",
+            trW(uiLang_, touchpadCaps_.supportsForceClick
+                ? StrId::SetTrackpadQuickLook : StrId::SetTrackpadThreeFingerTap),
+            trW(uiLang_, StrId::SetTrackpadThreeFingerTapSub),
+            curMode == TouchpadLookupMode::ThreeFingerOrForce
+        });
+        if (touchpadCaps_.supportsForceClick) {
+            items.push_back({
+                "force_click",
+                trW(uiLang_, StrId::SetTrackpadForceClick),
+                L"",
+                curMode == TouchpadLookupMode::ForceClickOnly
+            });
+        }
+        items.push_back({
+            "off",
+            trW(uiLang_, StrId::SetTrackpadOff),
+            trW(uiLang_, StrId::SetTrackpadOffSub),
+            curMode == TouchpadLookupMode::Off ||
+                (curMode == TouchpadLookupMode::ForceClickOnly && !touchpadCaps_.supportsForceClick)
+        });
     } else if (kind == DropdownKind::Shortcut) {
         const auto& presets = shortcutPresets();
         for (int i = 0; i < static_cast<int>(presets.size()); ++i) {
@@ -106,7 +131,7 @@ void SettingsWindow::openDropdown(DropdownKind kind, const RectF& anchorDocRect)
     }
 
     bool tall = (kind == DropdownKind::VisionModel || kind == DropdownKind::TranslateModel ||
-                 kind == DropdownKind::ParaDrag);
+                 kind == DropdownKind::ParaDrag || kind == DropdownKind::TouchpadGesture);
     RectF anchorWin{ anchorDocRect.left, anchorDocRect.top - scrollY_, anchorDocRect.right, anchorDocRect.bottom - scrollY_ };
     dropdown_.open(tag, std::move(items), anchorWin,
                    sidebarW_ + 10.0f, clientW_ - 14.0f, kHeaderH, clientH_ - kFooterH - 6.0f,
@@ -146,6 +171,11 @@ void SettingsWindow::handleDropdownPick(int idx) {
         selectedTranslateId_ = it.id;
         applyBuiltinSelectionToWorkingConfig();
         footerNotice_.clear();
+    } else if (kind == DropdownKind::TouchpadGesture) {
+        if (!it.id.empty()) {
+            trackpadLookupGesture_ = it.id;
+            footerNotice_.clear();
+        }
     } else if (kind == DropdownKind::Shortcut) {
         pickPresetIdx(shortcutIdx_, shortcutPresets().size());
     } else if (kind == DropdownKind::ParaDrag) {

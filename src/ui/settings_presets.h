@@ -52,6 +52,7 @@ enum ActionKind : int {
     ACT_CLOUD_PRESET,
     ACT_CLOUD_TEST,
     ACT_TOGGLE_CLOUD_VISION,
+    ACT_TOUCHPAD_GESTURE_DROP,
     ACT_SHORTCUT_DROP,
     ACT_TOGGLE_PARA_ENABLED,
     ACT_PARA_DRAG_DROP,
@@ -107,11 +108,13 @@ struct ParaDragPreset {
 
 inline const std::vector<ParaDragPreset>& paraDragPresets() {
     static const std::vector<ParaDragPreset> kPresets = {
-        { StrId::SetParaDragMouse5,   StrId::SetParaDragMouse5Sub,   { KeyCode::XButton2 } },
-        { StrId::SetParaDragMouse4,   StrId::SetParaDragMouse4Sub,   { KeyCode::XButton1 } },
-        { StrId::SetParaDragMiddle,   StrId::SetParaDragMiddleSub,   { KeyCode::MButton } },
-        { StrId::SetParaDragAltRight, StrId::SetParaDragAltRightSub, { KeyCode::Alt, KeyCode::RButton } },
-        { StrId::SetParaTriggerOff,   StrId::SetParaTriggerOffSub,   {} }
+        { StrId::SetParaDragMouse5,       StrId::SetParaDragMouse5Sub,       { KeyCode::XButton2 } },
+        { StrId::SetParaDragMouse4,       StrId::SetParaDragMouse4Sub,       { KeyCode::XButton1 } },
+        { StrId::SetParaDragMiddle,       StrId::SetParaDragMiddleSub,       { KeyCode::MButton } },
+        { StrId::SetParaDragAltLeft,      StrId::SetParaDragAltLeftSub,      { KeyCode::Alt, KeyCode::LButton } },
+        { StrId::SetParaDragAltShiftLeft, StrId::SetParaDragAltShiftLeftSub, { KeyCode::Alt, KeyCode::Shift, KeyCode::LButton } },
+        { StrId::SetParaDragAltRight,     StrId::SetParaDragAltRightSub,     { KeyCode::Alt, KeyCode::RButton } },
+        { StrId::SetParaTriggerOff,       StrId::SetParaTriggerOffSub,       {} }
     };
     return kPresets;
 }

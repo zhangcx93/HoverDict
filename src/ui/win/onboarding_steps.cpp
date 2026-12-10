@@ -1,6 +1,7 @@
 #include "ui/win/onboarding_window.h"
 #include "common/config.h"
 #include "common/utf8.h"
+#include "input/touchpad_gesture.h"
 
 #include <algorithm>
 
@@ -236,9 +237,12 @@ void OnboardingWindow::renderStepReady(ui::VStack& page, const ui::UiPainter& p)
     p.drawVCentered(trW(uiLang_, StrId::OnbStep4Title), ui::text::title(), page.take(22.0f), p.br.primary.Get());
     p.drawVCentered(trW(uiLang_, StrId::OnbStep4Sub), ui::text::subtitle(), page.take(18.0f, 4.0f), p.br.sec.Get());
 
+    const bool touchpadTapOn = hasTouchpad_ &&
+        parseTouchpadLookupMode(workingCfg_.trackpadLookupGesture) == TouchpadLookupMode::ThreeFingerOrForce;
     const std::pair<std::wstring, std::wstring> tips[3] = {
-        { trW(uiLang_, StrId::OnbTip1Title),
-          trFmtW(uiLang_, StrId::OnbTip1BodyFmt, utf8ToWide(formatShortcut(workingCfg_.shortcutVks)), std::to_wstring(workingCfg_.holdMs)) },
+        { trW(uiLang_, touchpadTapOn ? StrId::OnbTip1TouchpadTitle : StrId::OnbTip1Title),
+          trFmtW(uiLang_, touchpadTapOn ? StrId::OnbTip1TouchpadBodyFmt : StrId::OnbTip1BodyFmt,
+                 utf8ToWide(formatShortcut(workingCfg_.shortcutVks)), std::to_wstring(workingCfg_.holdMs)) },
         { trW(uiLang_, StrId::OnbTip2Title), trW(uiLang_, StrId::OnbTip2Body) },
         { trW(uiLang_, StrId::OnbTip3Title), trW(uiLang_, StrId::OnbTip3Body) }
     };

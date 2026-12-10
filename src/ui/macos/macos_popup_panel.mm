@@ -1907,6 +1907,13 @@ void MacPopupPresenter::updateAiAlignments(uint64_t requestId, const std::vector
     }
 }
 
+void MacPopupPresenter::updateAnchorWordRect(uint64_t requestId, const RectI& wordRect) {
+    if (requestId != impl_->activeReqId || !impl_->visible || impl_->paragraphMode || wordRect.empty()) return;
+    impl_->wordRect = wordRect;
+    impl_->ocrHit.wordRect = wordRect;
+    impl_->notifyState(false, false);
+}
+
 void MacPopupPresenter::finishAiPending(uint64_t requestId, bool hideIfBlank, const std::string& errorMessage) {
     if (requestId != impl_->activeReqId || !impl_->visible) return;
     @autoreleasepool {

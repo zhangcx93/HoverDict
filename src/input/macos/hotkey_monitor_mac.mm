@@ -1,4 +1,5 @@
 #include "input/hotkey_monitor.h"
+#include "input/touchpad_gesture.h"
 #include "common/log.h"
 #include "platform/display.h"
 #include "platform/platform.h"
@@ -163,9 +164,7 @@ bool isRawModifierDownInEvent(CGEventFlags flags, int rawVk) {
 }
 
 int parseTrackpadGestureMode(const std::string& mode) {
-    if (mode == "off") return 0;
-    if (mode == "force_click") return 2;
-    return 1; // "quicklook" (Three-Finger Tap / Force Click Look Up)
+    return static_cast<int>(parseTouchpadLookupMode(mode));
 }
 
 PointI currentCursorQuartzPoint(CGEventRef fallbackEvent) {
@@ -236,8 +235,10 @@ struct HotkeyMonitor::Impl {
 
     void installPressureMonitors() {
         removePressureMonitors();
+        const auto tpCaps = platform::detectTouchpadCapabilities();
         if (!appEnabled.load(std::memory_order_acquire) ||
-            trackpadGestureMode.load(std::memory_order_acquire) == 0) {
+            trackpadGestureMode.load(std::memory_order_acquire) == 0 ||
+            !tpCaps.supportsForceClick) {
             return;
         }
         auto alive = std::make_shared<std::atomic<bool>>(true);
@@ -629,7 +630,8 @@ bool HotkeyMonitor::start(EventCallback onEvent, const AppConfig& cfg) {
         return false;
     }
 
-    const bool wantGestureTap = (parseTrackpadGestureMode(cfg.trackpadLookupGesture) != 0);
+    const auto tpCaps = platform::detectTouchpadCapabilities();
+    const bool wantGestureTap = tpCaps.hasTouchpad && (parseTrackpadGestureMode(cfg.trackpadLookupGesture) != 0);
     impl_->hasGestureTapMask = wantGestureTap;
     const bool initiallyEnabled = cfg.enabled;
 
@@ -748,8 +750,9 @@ void HotkeyMonitor::stop() {
 
 void HotkeyMonitor::updateConfig(const AppConfig& cfg) {
     impl_->lastConfig = cfg;
+    const auto tpCaps = platform::detectTouchpadCapabilities();
     const int newGestureMode = parseTrackpadGestureMode(cfg.trackpadLookupGesture);
-    const bool wantGestureTap = (newGestureMode != 0);
+    const bool wantGestureTap = tpCaps.hasTouchpad && (newGestureMode != 0);
     const bool needMaskRebuild = impl_->running.load(std::memory_order_acquire) &&
                                  (wantGestureTap != impl_->hasGestureTapMask);
 

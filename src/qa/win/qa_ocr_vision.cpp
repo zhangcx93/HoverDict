@@ -229,17 +229,34 @@ void runMultilingualChecks(QaAppContext& ctx, Reporter& rep, const std::wstring&
         ctx.popup.finishAnimationsNow();
         bool loadingShown = ctx.popup.isVisible() && ctx.popup.isVisionFallbackPending();
         ctx.popup.saveCardSnapshotPng(outDir + L"\\qa_26_fallback_loading.png", 0x181C26);
+        bool hlUpdated = !healthy;
+        RectI locatedArRect{};
         if (healthy && ai.ok && !ai.word.empty()) {
             DictEntry de; de.headword = de.queriedWord = ai.word;
+            locatedArRect = locateWordRectAtCursor(img, ai.word);
+            if (!locatedArRect.empty()) {
+                WordBackdropStyle bg = analyzeWordBackdrop(img, locatedArRect);
+                WordHighlightAnchor anc; anc.enableContentWatch = false;
+                ctx.popup.updateAnchorWordRect(34, locatedArRect);
+                ctx.wordHighlight.showWord(34, locatedArRect, img.dpi, img.monitorRect,
+                                           bg, WordContentSignature{}, anc, 100.0f, true);
+                ctx.wordHighlight.finishAnimationsNow();
+                hlUpdated = ctx.wordHighlight.isVisible() &&
+                            locatedArRect.contains(arX, arY, 12, 12);
+                ctx.wordHighlight.saveCompositeOnImagePng(outDir + L"\\qa_27_fallback_arabic_highlight.png", img);
+            }
             ctx.popup.applyAiResult(34, ai, &de);
             ctx.popup.finishAnimationsNow();
             ctx.popup.saveCardSnapshotPng(outDir + L"\\qa_27_fallback_arabic_resolved.png", 0x181C26);
         }
         bool resolvedOk = !healthy || (ai.ok && !ai.word.empty() && !ctx.popup.isVisionFallbackPending() && ctx.popup.displayedHeadword() == ai.word);
+        ctx.wordHighlight.hideImmediate();
         ctx.popup.hide();
-        rep.check("Unselected Arabic Vision Fallback + Loading Popup UX", !hit.found && loadingShown && resolvedOk,
+        rep.check("Unselected Arabic Vision Fallback + Loading Popup + Highlight UX", !hit.found && loadingShown && resolvedOk && hlUpdated,
                   "ocrDeferred=" + std::to_string(!hit.found) + " ocrWord='" + hit.word + "'" +
-                  " loadingShown=" + std::to_string(loadingShown) + " aiWord='" + ai.word + "' tr='" + ai.translation.text + "'");
+                  " loadingShown=" + std::to_string(loadingShown) + " hlUpdated=" + std::to_string(hlUpdated) +
+                  " rect=" + std::to_string(locatedArRect.width()) + "x" + std::to_string(locatedArRect.height()) +
+                  " aiWord='" + ai.word + "' tr='" + ai.translation.text + "'");
     }
     // (f) Offline dict missing-phonetic gap-fill ('neuroplasticity' in ECDICT has no phonetic -> LLM fills IPA)
     //     + Chinese term missing from CC-CEDICT ('大模型' -> LLM fills tone-marked Pinyin & definition)

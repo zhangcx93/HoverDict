@@ -60,6 +60,7 @@ public:
 
         if (!loadConfig(configPath_, cfg_)) {
             applyFreshInstallLanguageDefaults(cfg_);
+            applyFreshInstallTouchpadDefaults(cfg_, platform::detectTouchpadCapabilities());
             std::vector<std::string> existingDicts;
             for (const auto& d : cfg_.dictionaries) {
                 if (fileExistsW(resolvePathW(d))) existingDicts.push_back(d);
@@ -119,7 +120,6 @@ public:
         mcbs.onOpenSettings = [this]() { openSettings(); };
         mcbs.onOpenOnboarding = [this]() { openOnboarding(); };
         mcbs.onToggleHoverEnabled = [this]() { cfg_.enabled = !cfg_.enabled; applyNewConfig(cfg_); };
-        mcbs.onPreviewPopup = [this]() { triggerPreviewCard(); };
         mcbs.onStartSnip = [this]() { startRegionSnipMode(); };
         mcbs.onRecordManualSearch = [this](uint64_t reqId, const std::string& q, bool isSent, const DictEntry* dict) {
             return services_.recordManualSearch(reqId, q, isSent, dict, cfg_.targetLanguage);

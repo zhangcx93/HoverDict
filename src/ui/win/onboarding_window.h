@@ -100,6 +100,7 @@ private:
     AppConfig workingCfg_;
     UiLang uiLang_ = UiLang::En;
     bool dark_ = true;
+    bool hasTouchpad_ = false;
     int step_ = 0;
 
     DictDownloader* dictDownloader_ = nullptr;

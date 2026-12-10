@@ -81,7 +81,7 @@ void visitAppScalarFields(Cfg& c, const F& f) {
     f.field("ui_language", c.uiLanguage);
     f.field("target_language", c.targetLanguage);
     f.field("use_system_dictionary", c.useSystemDictionary);
-    f.enumField("trackpad_lookup_gesture", c.trackpadLookupGesture, { "quicklook", "force_click", "off" });
+    f.enumField("trackpad_lookup_gesture", c.trackpadLookupGesture, { "quicklook", "three_finger_tap", "force_click", "off" });
     f.field("launch_at_startup", c.launchAtStartup);
     f.field("start_minimized", c.startMinimized);
 }
@@ -248,6 +248,9 @@ bool loadConfig(const std::wstring& path, AppConfig& cfg) {
     if (!readJsonFileW(path, root) || !root.isObject()) return false;
 
     visitAppScalarFields(cfg, ConfigLoader{ root });
+    if (cfg.trackpadLookupGesture == "three_finger_tap") {
+        cfg.trackpadLookupGesture = "quicklook";
+    }
     readVkArray(root, "shortcut", cfg.shortcutVks, false);
     readVkArray(root, "paragraph_drag_trigger", cfg.paragraphDragVks, true);
     readVkArray(root, "paragraph_shortcut", cfg.paragraphShortcutVks, true);
@@ -351,6 +354,15 @@ bool saveConfig(const std::wstring& path, const AppConfig& cfg) {
     root["ai"] = std::move(ai);
 
     return writeJsonFileW(path, root, 2);
+}
+
+void applyFreshInstallTouchpadDefaults(AppConfig& cfg, const platform::TouchpadCapabilities& tp) {
+    if (tp.hasTouchpad) {
+        cfg.trackpadLookupGesture = "quicklook";
+        cfg.paragraphDragVks = { KeyCode::Alt, KeyCode::LButton };
+    } else {
+        cfg.trackpadLookupGesture = "off";
+    }
 }
 
 } // namespace hoverdict

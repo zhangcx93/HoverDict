@@ -59,6 +59,7 @@ set(HOVERDICT_CORE_SHARED_SOURCES
     src/dict/hdict_builder.cpp
     src/dict/dict_downloader.cpp
     src/input/hotkey_state.cpp
+    src/input/touchpad_gesture.cpp
     src/ocr/ocr_tokenizer.cpp
     src/ocr/ocr_quality.cpp
     src/ocr/ocr_paragraph.cpp
@@ -85,6 +86,7 @@ set(HOVERDICT_CORE_SHARED_SOURCES
     src/ui/dict_view_model.cpp
     src/ui/popup_layout.cpp
     src/ui/word_highlight_core.cpp
+    src/ui/word_locator.cpp
 )
 
 if(WIN32)
@@ -98,6 +100,7 @@ if(WIN32)
         src/platform/win/startup_win.cpp
         src/platform/win/display_win.cpp
         src/ai/win/http_client_win.cpp
+        src/input/win/touchpad_input_win.cpp
         src/input/win/hotkey_monitor_win.cpp
     )
 elseif(APPLE)
@@ -136,6 +139,7 @@ if(WIN32)
         advapi32
         dwmapi
         gdi32
+        hid
         iphlpapi
         ole32
         setupapi
@@ -164,6 +168,7 @@ elseif(APPLE)
         "-framework CoreGraphics"
         "-framework CoreText"
         "-framework ImageIO"
+        "-framework IOKit"
         "-framework Carbon"
         "-framework ApplicationServices"
         "-framework ServiceManagement"

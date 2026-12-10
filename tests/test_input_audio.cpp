@@ -1,8 +1,11 @@
 #include "test_harness.h"
 
+#include "common/config.h"
 #include "common/key_codes.h"
 #include "common/types.h"
 #include "input/hotkey_monitor.h"
+#include "input/touchpad_gesture.h"
+#include "platform/platform.h"
 #include "ui/speaker_controller.h"
 
 #include <array>
@@ -717,5 +720,87 @@ void testStandbyIdlePredicatesAndSnapshotStore() {
         EXPECT_TRUE(!sm.needsMouseHook(hidden));
         EXPECT_TRUE(!sm.needsMouseHook(visibleUnpinned));
         EXPECT_TRUE(!sm.needsMouseMoveTracking(visibleUnpinned));
+    }
+}
+
+void testTouchpadGestureAndCapabilities() {
+    // 1) Shared mode parsing & string serialization (cross-platform aliases)
+    EXPECT_TRUE(parseTouchpadLookupMode("off") == TouchpadLookupMode::Off);
+    EXPECT_TRUE(parseTouchpadLookupMode("force_click") == TouchpadLookupMode::ForceClickOnly);
+    EXPECT_TRUE(parseTouchpadLookupMode("quicklook") == TouchpadLookupMode::ThreeFingerOrForce);
+    EXPECT_TRUE(parseTouchpadLookupMode("three_finger_tap") == TouchpadLookupMode::ThreeFingerOrForce);
+    EXPECT_EQ(touchpadLookupModeToString(TouchpadLookupMode::Off), std::string("off"));
+    EXPECT_EQ(touchpadLookupModeToString(TouchpadLookupMode::ForceClickOnly), std::string("force_click"));
+    EXPECT_EQ(touchpadLookupModeToString(TouchpadLookupMode::ThreeFingerOrForce), std::string("quicklook"));
+
+    // 2) Parallel single-packet 3-finger tap (staggered touch-down & lift) -> fires ThreeFingerTap
+    TouchpadGestureRecognizer rec;
+    auto mk = [](uint32_t id, bool tip, bool conf, float x, float y) {
+        return TouchpadContact{ id, tip, conf, x, y };
+    };
+    EXPECT_EQ(rec.processFrame({ 1000, false, { mk(1, true, true, 0.30f, 0.50f) } }), TouchpadGestureEvent::None);
+    EXPECT_EQ(rec.processFrame({ 1015, false, { mk(1, true, true, 0.30f, 0.50f), mk(2, true, true, 0.50f, 0.50f), mk(3, true, true, 0.70f, 0.50f) } }), TouchpadGestureEvent::None);
+    EXPECT_EQ(rec.processFrame({ 1070, false, { mk(1, true, true, 0.31f, 0.51f), mk(2, true, true, 0.50f, 0.51f), mk(3, true, true, 0.69f, 0.50f) } }), TouchpadGestureEvent::None);
+    EXPECT_EQ(rec.processFrame({ 1090, false, { mk(1, false, true, 0.31f, 0.51f), mk(2, true, true, 0.50f, 0.51f), mk(3, false, true, 0.69f, 0.50f) } }), TouchpadGestureEvent::None);
+    EXPECT_EQ(rec.processFrame({ 1105, false, { mk(2, false, true, 0.50f, 0.51f) } }), TouchpadGestureEvent::ThreeFingerTap);
+
+    // 3) Cooldown prevents duplicate rapid firing within 260ms, then allows next tap cleanly
+    EXPECT_EQ(rec.processFrame({ 1180, false, { mk(1, true, true, 0.3f, 0.5f), mk(2, true, true, 0.5f, 0.5f), mk(3, true, true, 0.7f, 0.5f) } }), TouchpadGestureEvent::None);
+    EXPECT_EQ(rec.processFrame({ 1220, false, {} }), TouchpadGestureEvent::None); // only 115ms since 1105 -> suppressed
+
+    // 4) Hybrid multi-packet Windows Precision Touchpad report (2 slots per HID packet, 3 contacts total)
+    EXPECT_EQ(rec.processPacket(1500, 100, 3, false, { mk(10, true, true, 0.25f, 0.45f), mk(11, true, true, 0.45f, 0.45f) }), TouchpadGestureEvent::None);
+    EXPECT_EQ(rec.processPacket(1501, 100, 0, false, { mk(12, true, true, 0.65f, 0.45f) }), TouchpadGestureEvent::None);
+    EXPECT_EQ(rec.processPacket(1580, 180, 3, false, { mk(10, false, true, 0.25f, 0.45f), mk(11, false, true, 0.45f, 0.45f) }), TouchpadGestureEvent::None);
+    EXPECT_EQ(rec.processPacket(1581, 180, 0, false, { mk(12, false, true, 0.65f, 0.45f) }), TouchpadGestureEvent::ThreeFingerTap);
+
+    // 5) Reject 3-finger swipe, 4-finger tap, 2-finger tap, physical clickpad press, palm, and long rest
+    // Swipe
+    EXPECT_EQ(rec.processFrame({ 2000, false, { mk(1, true, true, 0.30f, 0.50f), mk(2, true, true, 0.50f, 0.50f), mk(3, true, true, 0.70f, 0.50f) } }), TouchpadGestureEvent::None);
+    EXPECT_EQ(rec.processFrame({ 2060, false, { mk(1, true, true, 0.30f, 0.35f), mk(2, true, true, 0.50f, 0.35f), mk(3, true, true, 0.70f, 0.35f) } }), TouchpadGestureEvent::None);
+    EXPECT_EQ(rec.processFrame({ 2090, false, {} }), TouchpadGestureEvent::None);
+    // 4-finger tap
+    EXPECT_EQ(rec.processFrame({ 2500, false, { mk(1, true, true, 0.2f, 0.5f), mk(2, true, true, 0.4f, 0.5f), mk(3, true, true, 0.6f, 0.5f), mk(4, true, true, 0.8f, 0.5f) } }), TouchpadGestureEvent::None);
+    EXPECT_EQ(rec.processFrame({ 2560, false, {} }), TouchpadGestureEvent::None);
+    // 2-finger tap
+    EXPECT_EQ(rec.processFrame({ 3000, false, { mk(1, true, true, 0.4f, 0.5f), mk(2, true, true, 0.6f, 0.5f) } }), TouchpadGestureEvent::None);
+    EXPECT_EQ(rec.processFrame({ 3050, false, {} }), TouchpadGestureEvent::None);
+    // Physical clickpad press
+    EXPECT_EQ(rec.processFrame({ 3500, true, { mk(1, true, true, 0.3f, 0.5f), mk(2, true, true, 0.5f, 0.5f), mk(3, true, true, 0.7f, 0.5f) } }), TouchpadGestureEvent::None);
+    EXPECT_EQ(rec.processFrame({ 3560, false, {} }), TouchpadGestureEvent::None);
+    // Palm contact (confident == false)
+    EXPECT_EQ(rec.processFrame({ 4000, false, { mk(1, true, true, 0.3f, 0.5f), mk(2, true, true, 0.5f, 0.5f), mk(3, true, true, 0.7f, 0.5f), mk(4, true, false, 0.1f, 0.9f) } }), TouchpadGestureEvent::None);
+    EXPECT_EQ(rec.processFrame({ 4060, false, {} }), TouchpadGestureEvent::None);
+    // Long rest (> 340ms)
+    EXPECT_EQ(rec.processFrame({ 4500, false, { mk(1, true, true, 0.3f, 0.5f), mk(2, true, true, 0.5f, 0.5f), mk(3, true, true, 0.7f, 0.5f) } }), TouchpadGestureEvent::None);
+    EXPECT_EQ(rec.processFrame({ 4920, false, {} }), TouchpadGestureEvent::None);
+
+    // 6) First-run touchpad-capable vs mouse-only defaults + live hardware capability probe safety
+    AppConfig tpCfg;
+    applyFreshInstallTouchpadDefaults(tpCfg, platform::TouchpadCapabilities{ true, true, false });
+    EXPECT_EQ(tpCfg.trackpadLookupGesture, std::string("quicklook"));
+    EXPECT_EQ(tpCfg.paragraphDragVks.size(), static_cast<size_t>(2));
+    EXPECT_EQ(tpCfg.paragraphDragVks[0], KeyCode::Alt);
+    EXPECT_EQ(tpCfg.paragraphDragVks[1], KeyCode::LButton);
+
+    AppConfig deskCfg;
+    applyFreshInstallTouchpadDefaults(deskCfg, platform::TouchpadCapabilities{ false, false, false });
+    EXPECT_EQ(deskCfg.trackpadLookupGesture, std::string("off"));
+    EXPECT_EQ(deskCfg.paragraphDragVks.size(), static_cast<size_t>(1));
+    EXPECT_EQ(deskCfg.paragraphDragVks[0], KeyCode::XButton2);
+
+    // Config round-trip accepts "three_finger_tap" alias cleanly and normalizes to "quicklook"
+    std::wstring cfgPath = tempTestDirW() + L"hoverdict_tp_cfg_test.json";
+    tpCfg.trackpadLookupGesture = "three_finger_tap";
+    EXPECT_TRUE(saveConfig(cfgPath, tpCfg));
+    AppConfig loadedTp;
+    EXPECT_TRUE(loadConfig(cfgPath, loadedTp));
+    EXPECT_EQ(loadedTp.trackpadLookupGesture, std::string("quicklook"));
+    removeFileIfExistsW(cfgPath);
+
+    // Live hardware detection must be safe & self-consistent on any host
+    auto liveCaps = platform::detectTouchpadCapabilities();
+    if (!liveCaps.hasTouchpad) {
+        EXPECT_TRUE(!liveCaps.supportsThreeFingerTap && !liveCaps.supportsForceClick);
     }
 }

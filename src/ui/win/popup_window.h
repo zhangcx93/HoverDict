@@ -44,6 +44,7 @@ public:
 
     void applyAiResult(uint64_t requestId, const AiExplainResult& ai, const DictEntry* correctedDict = nullptr) override;
     void updateAiAlignments(uint64_t requestId, const std::vector<WordAlignment>& alignments) override;
+    void updateAnchorWordRect(uint64_t requestId, const RectI& wordRect) override;
     void finishAiPending(uint64_t requestId, bool hideIfBlank = false, const std::string& errorMessage = "") override;
 
     // Side-by-side streaming whole-paragraph translation mode (no original text echoed).

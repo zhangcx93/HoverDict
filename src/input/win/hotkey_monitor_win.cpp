@@ -1,6 +1,9 @@
 #include "input/hotkey_monitor.h"
+#include "input/touchpad_gesture.h"
+#include "input/win/touchpad_input_win.h"
 #include "common/log.h"
 #include "platform/display.h"
+#include "platform/platform.h"
 
 #include <windows.h>
 #include <atomic>
@@ -50,6 +53,9 @@ void replayMouseClickWin32(int mouseVk) {
     } else if (mouseVk == KeyCode::RButton) {
         inputs[0].mi.dwFlags = MOUSEEVENTF_RIGHTDOWN;
         inputs[1].mi.dwFlags = MOUSEEVENTF_RIGHTUP;
+    } else if (mouseVk == KeyCode::LButton) {
+        inputs[0].mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
+        inputs[1].mi.dwFlags = MOUSEEVENTF_LEFTUP;
     } else {
         return;
     }
@@ -120,6 +126,28 @@ struct HotkeyMonitor::Impl {
     HHOOK kbHook = nullptr;
     HHOOK mouseHook = nullptr;
     HotkeyStateMachine state;
+    WinPrecisionTouchpadInput touchpadInput;
+    std::atomic<int> touchpadGestureMode{ static_cast<int>(TouchpadLookupMode::ThreeFingerOrForce) };
+    std::atomic<bool> hasTouchpadHardware{ false };
+    std::atomic<uint64_t> lastTouchpadTriggerMs{ 0 };
+    std::atomic<uint64_t> lastHidTapMs{ 0 };
+    std::atomic<bool> swallowedF22Down{ false };
+    std::atomic<bool> swallowedTouchpadMidDown{ false };
+
+    void tryEmitTouchpadLookup(const char* sourceTag, PointI pt, uint64_t cooldownMs) {
+        const uint64_t now = GetTickCount64();
+        uint64_t prev = lastTouchpadTriggerMs.load(std::memory_order_acquire);
+        while (true) {
+            if (prev != 0 && now >= prev && (now - prev) < cooldownMs) return;
+            if (lastTouchpadTriggerMs.compare_exchange_weak(prev, now, std::memory_order_acq_rel)) break;
+        }
+        logInfo(std::string("Touchpad ") + sourceTag + " triggered lookup at (" +
+                std::to_string(pt.x) + ", " + std::to_string(pt.y) + ")");
+        HookEvent ev{};
+        ev.kind = HookEventKind::Trigger;
+        ev.point = pt;
+        if (onEvent) onEvent(ev);
+    }
 
     void requestSyncHooks() {
         if (!syncHooksPending.exchange(true, std::memory_order_acq_rel)) {
@@ -213,10 +241,17 @@ struct HotkeyMonitor::Impl {
             UnhookWindowsHookEx(mouseHook);
             mouseHook = nullptr;
         }
+
+        const bool wantTouchpad = wantKb &&
+            (touchpadGestureMode.load(std::memory_order_acquire) == static_cast<int>(TouchpadLookupMode::ThreeFingerOrForce));
+        if (HWND hw = hookHwnd.load(std::memory_order_acquire)) {
+            touchpadInput.setEnabled(hw, wantTouchpad);
+        }
         return ok;
     }
 
     void uninstallHooks() {
+        touchpadInput.setEnabled(hookHwnd.load(std::memory_order_acquire), false);
         if (kbHook) { UnhookWindowsHookEx(kbHook); kbHook = nullptr; }
         if (mouseHook) { UnhookWindowsHookEx(mouseHook); mouseHook = nullptr; }
     }
@@ -278,6 +313,27 @@ struct HotkeyMonitor::Impl {
             self = reinterpret_cast<Impl*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
         }
         if (self) {
+            if (msg == WM_INPUT) {
+                if (self->state.isEnabled() &&
+                    self->touchpadGestureMode.load(std::memory_order_acquire) == static_cast<int>(TouchpadLookupMode::ThreeFingerOrForce)) {
+                    const uint64_t now = GetTickCount64();
+                    if (self->touchpadInput.handleRawInput(reinterpret_cast<HRAWINPUT>(lParam), now) ==
+                        TouchpadGestureEvent::ThreeFingerTap) {
+                        self->lastHidTapMs.store(now, std::memory_order_release);
+                        POINT pt{};
+                        GetCursorPos(&pt);
+                        self->state.cancelPendingHold(self->makeOps());
+                        self->tryEmitTouchpadLookup("Three-Finger Tap (HID)", { pt.x, pt.y }, 260ULL);
+                    }
+                }
+                return DefWindowProcW(hwnd, msg, wParam, lParam);
+            }
+            if (msg == WM_INPUT_DEVICE_CHANGE) {
+                self->touchpadInput.onDeviceChange();
+                self->hasTouchpadHardware.store(platform::detectTouchpadCapabilities().hasTouchpad,
+                                                std::memory_order_release);
+                return 0;
+            }
             if (msg == WM_TIMER && wParam == kHoldTimerId) {
                 self->state.onHoldTimer(self->makeOps());
                 self->syncHooksOnHookThread(false);
@@ -296,6 +352,9 @@ struct HotkeyMonitor::Impl {
                 self->state.cancelActiveRegionDrag(self->makeOps());
                 self->state.cancelPendingHold(self->makeOps());
                 self->state.resetKeys();
+                self->touchpadInput.reset();
+                self->swallowedF22Down.store(false, std::memory_order_release);
+                self->swallowedTouchpadMidDown.store(false, std::memory_order_release);
                 self->syncHooksOnHookThread(false);
                 return 0;
             }
@@ -303,6 +362,9 @@ struct HotkeyMonitor::Impl {
                 self->state.cancelActiveRegionDrag(self->makeOps());
                 self->state.cancelPendingHold(self->makeOps());
                 self->state.resetKeys();
+                self->touchpadInput.reset();
+                self->hasTouchpadHardware.store(platform::detectTouchpadCapabilities().hasTouchpad,
+                                                std::memory_order_release);
                 if (!self->syncHooksOnHookThread(true)) logWarn("Hook reinstall partially failed after resume/unlock");
                 return 0;
             }
@@ -327,6 +389,30 @@ struct HotkeyMonitor::Impl {
                     const bool isDown = (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN);
                     const bool isUp   = (wParam == WM_KEYUP   || wParam == WM_SYSKEYUP);
                     if (isDown || isUp) {
+                        // Intercept Windows Precision / legacy touchpad synthetic 3-finger tap (Ctrl+Shift+Win+F22)
+                        // so HoverDict triggers cleanly and suppresses the default Windows Search popover.
+                        if (kb->vkCode == VK_F22 && self->state.isEnabled() &&
+                            self->touchpadGestureMode.load(std::memory_order_acquire) == static_cast<int>(TouchpadLookupMode::ThreeFingerOrForce)) {
+                            const uint64_t now = GetTickCount64();
+                            const uint64_t hidTap = self->lastHidTapMs.load(std::memory_order_acquire);
+                            const bool recentHidTap = (hidTap != 0 && now >= hidTap && (now - hidTap) <= 160ULL);
+                            const bool winTapChord =
+                                isCanonicalVkPhysicallyDownWin32(KeyCode::Super) &&
+                                isCanonicalVkPhysicallyDownWin32(KeyCode::Control) &&
+                                isCanonicalVkPhysicallyDownWin32(KeyCode::Shift);
+                            if (isDown && (recentHidTap || (winTapChord && self->hasTouchpadHardware.load(std::memory_order_acquire)))) {
+                                self->swallowedF22Down.store(true, std::memory_order_release);
+                                POINT pt{};
+                                GetCursorPos(&pt);
+                                self->state.cancelPendingHold(self->makeOps());
+                                self->tryEmitTouchpadLookup("Three-Finger Tap (System)", { pt.x, pt.y }, 260ULL);
+                                return 1;
+                            }
+                            if (isUp && self->swallowedF22Down.exchange(false, std::memory_order_acq_rel)) {
+                                return 1;
+                            }
+                        }
+
                         KeyEvent kev{ static_cast<int>(kb->vkCode), isDown };
                         const bool swallow = self->state.handleKey(kev, self->makeOps());
                         PopupSnapshot snap{};
@@ -357,6 +443,18 @@ struct HotkeyMonitor::Impl {
                         if (!self->state.needsMouseMoveTracking(snap)) {
                             return CallNextHookEx(nullptr, code, wParam, lParam);
                         }
+                    } else if (wParam == WM_MBUTTONDOWN) {
+                        // Suppress synthetic Windows middle-click injected right after a HID 3-finger tap
+                        // when user mapped Windows' 3-finger tap to Middle Click.
+                        const uint64_t now = GetTickCount64();
+                        const uint64_t hidTap = self->lastHidTapMs.load(std::memory_order_acquire);
+                        if (hidTap != 0 && now >= hidTap && (now - hidTap) <= 120ULL &&
+                            self->touchpadGestureMode.load(std::memory_order_acquire) == static_cast<int>(TouchpadLookupMode::ThreeFingerOrForce)) {
+                            self->swallowedTouchpadMidDown.store(true, std::memory_order_release);
+                            return 1;
+                        }
+                    } else if (wParam == WM_MBUTTONUP && self->swallowedTouchpadMidDown.exchange(false, std::memory_order_acq_rel)) {
+                        return 1;
                     }
                     MouseEvent mev{};
                     if (translateWinMouseMsg(wParam, ms->pt, ms->mouseData, mev)) {
@@ -386,6 +484,9 @@ bool HotkeyMonitor::start(EventCallback onEvent, const AppConfig& cfg) {
     stop();
     impl_->onEvent = std::move(onEvent);
     impl_->testHooks = nullptr;
+    impl_->hasTouchpadHardware.store(platform::detectTouchpadCapabilities().hasTouchpad, std::memory_order_release);
+    impl_->touchpadGestureMode.store(static_cast<int>(parseTouchpadLookupMode(cfg.trackpadLookupGesture)),
+                                     std::memory_order_release);
     HookConfig initialCfg = HotkeyStateMachine::buildHookConfig(cfg);
 
     HANDLE readyEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -415,6 +516,9 @@ void HotkeyMonitor::stop() {
 }
 
 void HotkeyMonitor::updateConfig(const AppConfig& cfg) {
+    impl_->hasTouchpadHardware.store(platform::detectTouchpadCapabilities().hasTouchpad, std::memory_order_release);
+    impl_->touchpadGestureMode.store(static_cast<int>(parseTouchpadLookupMode(cfg.trackpadLookupGesture)),
+                                     std::memory_order_release);
     {
         std::lock_guard<std::mutex> lock(impl_->cfgMu);
         impl_->pendingCfg = HotkeyStateMachine::buildHookConfig(cfg);

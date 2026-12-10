@@ -84,5 +84,7 @@ void testCrossPlatformSourceInvariants();
 void testStructuralCodebaseInvariants();
 void testPlatformAndVlmEncoder();
 void testWordHighlightCoreAndContentLoss();
+void testLlmFallbackWordLocatorAndHighlightUpdate();
+void testTouchpadGestureAndCapabilities();
 void testStreamingSseAndThinkFilter();
 void testLookupHistoryAndFullExpandModel();

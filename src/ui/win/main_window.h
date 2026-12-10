@@ -30,7 +30,6 @@ public:
         std::function<void()> onOpenSettings;
         std::function<void()> onOpenOnboarding;
         std::function<void()> onToggleHoverEnabled;
-        std::function<void()> onPreviewPopup;
         std::function<void()> onStartSnip;
         std::function<uint64_t(uint64_t reqId, const std::string& query, bool isSentence, const DictEntry* dict)> onRecordManualSearch;
         std::function<void(uint64_t reqId, uint64_t itemId)> onBindManualAiToItem;
@@ -74,13 +73,11 @@ private:
         CtrlSubmit,
         CtrlHoverPill,
         CtrlSettings,
-        CtrlPreviewWelcome,
         CtrlWordSpeaker,
         CtrlSentSpeaker,
         CtrlCopyResult,
         CtrlLemmaChip,
         CtrlSetupGuide,
-        CtrlPreviewTop,
         CtrlSnipTop,
         CtrlGenerateAi,
         CtrlCapturedSpeaker
@@ -172,6 +169,7 @@ private:
 
     std::string aiStatusText_ = "Starting local AI...";
     bool aiReady_ = false;
+    bool hasTouchpad_ = false;
     SpeakerController speaker_;
     bool copiedToast_ = false;
     uint64_t copiedToastEndTick_ = 0;
@@ -209,8 +207,8 @@ private:
     float lastMouseY_ = -1.0f;
 
     RectF searchBoxRect_{}, clearBtnRect_{}, translateBtnRect_{};
-    RectF hoverPillRect_{}, snipBtnRect_{}, previewTopBtnRect_{}, settingsBtnRect_{};
-    RectF previewBtnRect_{}, setupGuideBtnRect_{};
+    RectF hoverPillRect_{}, snipBtnRect_{}, settingsBtnRect_{};
+    RectF setupGuideBtnRect_{};
     RectF lemmaChipRect_{}, wordSpeakerRect_{}, copyResultRect_{}, sentSpeakerRect_{}, capturedSpeakerRect_{}, generateAiBtnRect_{};
     std::vector<PillSnapshot> pillSnapshots_;
     std::vector<HistPillHit> histPills_;

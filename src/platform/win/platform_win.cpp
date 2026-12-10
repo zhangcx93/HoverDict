@@ -20,6 +20,10 @@ constexpr GUID kGuidComputeAccelerator = {
     0xF01A9D53, 0x3FF6, 0x48D2, { 0x9F, 0x97, 0xC8, 0xA7, 0x00, 0x4B, 0xE1, 0x0C }
 };
 
+constexpr GUID kGuidDevClassMouse = {
+    0x4D36E96F, 0xE325, 0x11CE, { 0xBF, 0xC1, 0x08, 0x00, 0x2B, 0xE1, 0x03, 0x18 }
+};
+
 std::wstring getCurrentExePathWinW() {
     std::wstring buf(MAX_PATH, L'\0');
     for (;;) {
@@ -151,6 +155,63 @@ std::vector<std::string> detectSystemNpuDevices() {
     }
     SetupDiDestroyDeviceInfoList(hDevInfo);
     return names;
+}
+
+TouchpadCapabilities detectTouchpadCapabilities() {
+    TouchpadCapabilities caps{};
+
+    // 1) Primary: enumerate HID Raw Input devices for a Windows Precision Touchpad
+    //    (HID Usage Page 0x0D Digitizer, Usage 0x05 Touch Pad).
+    UINT numDevices = 0;
+    if (GetRawInputDeviceList(nullptr, &numDevices, sizeof(RAWINPUTDEVICELIST)) == 0 && numDevices > 0) {
+        std::vector<RAWINPUTDEVICELIST> list(numDevices);
+        if (GetRawInputDeviceList(list.data(), &numDevices, sizeof(RAWINPUTDEVICELIST)) != static_cast<UINT>(-1)) {
+            for (UINT i = 0; i < numDevices; ++i) {
+                if (list[i].dwType != RIM_TYPEHID) continue;
+                RID_DEVICE_INFO info{};
+                info.cbSize = sizeof(info);
+                UINT cb = sizeof(info);
+                if (GetRawInputDeviceInfoW(list[i].hDevice, RIDI_DEVICEINFO, &info, &cb) != static_cast<UINT>(-1) &&
+                    info.dwType == RIM_TYPEHID &&
+                    info.hid.usUsagePage == 0x0D && info.hid.usUsage == 0x05) {
+                    caps.hasTouchpad = true;
+                    caps.supportsThreeFingerTap = true;
+                    return caps;
+                }
+            }
+        }
+    }
+
+    // 2) Fallback: detect legacy non-Precision laptop touchpads (Synaptics / ELAN / ClickPad)
+    //    present under the Mouse device class.
+    HDEVINFO hDevInfo = SetupDiGetClassDevsW(&kGuidDevClassMouse, nullptr, nullptr, DIGCF_PRESENT);
+    if (hDevInfo != INVALID_HANDLE_VALUE) {
+        SP_DEVINFO_DATA devData{};
+        devData.cbSize = sizeof(devData);
+        for (DWORD i = 0; SetupDiEnumDeviceInfo(hDevInfo, i, &devData); ++i) {
+            wchar_t buf[256]{};
+            DWORD regType = 0;
+            auto checkProp = [&](DWORD prop) {
+                if (SetupDiGetDeviceRegistryPropertyW(hDevInfo, &devData, prop, &regType,
+                        reinterpret_cast<PBYTE>(buf), sizeof(buf), nullptr) == FALSE || buf[0] == 0) {
+                    return false;
+                }
+                std::string low = toLowerAscii(wideToUtf8(buf));
+                return low.find("touchpad") != std::string::npos ||
+                       low.find("trackpad") != std::string::npos ||
+                       low.find("clickpad") != std::string::npos ||
+                       low.find("synaptics") != std::string::npos ||
+                       low.find("elan") != std::string::npos;
+            };
+            if (checkProp(SPDRP_FRIENDLYNAME) || checkProp(SPDRP_DEVICEDESC)) {
+                caps.hasTouchpad = true;
+                caps.supportsThreeFingerTap = true;
+                break;
+            }
+        }
+        SetupDiDestroyDeviceInfoList(hDevInfo);
+    }
+    return caps;
 }
 
 uint32_t toSimplifiedChineseCodepoint(uint32_t cp) {

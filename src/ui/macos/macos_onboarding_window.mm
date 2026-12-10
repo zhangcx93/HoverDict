@@ -4,6 +4,8 @@
 #include "capture/macos/screen_capture_mac.h"
 #include "common/i18n.h"
 #include "common/utf8.h"
+#include "input/touchpad_gesture.h"
+#include "platform/platform.h"
 
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
@@ -670,13 +672,20 @@ struct MacOnboardingWindow::Impl {
             std::string title;
             std::string body;
         };
+        const auto tpCaps = platform::detectTouchpadCapabilities();
+        const bool touchpadActive = tpCaps.hasTouchpad &&
+            parseTouchpadLookupMode(draftCfg.trackpadLookupGesture) != TouchpadLookupMode::Off;
         std::vector<TipRow> tips = {
             { @"hand.tap", [NSColor systemBlueColor],
-              trFmtUtf8(lang, StrId::OnbMacTip1TitleFmt, sc, std::to_string(draftCfg.holdMs)),
-              trUtf8(lang, StrId::OnbMacTip1Body) },
+              touchpadActive ? trFmtUtf8(lang, StrId::OnbMacTip1TitleFmt, sc, std::to_string(draftCfg.holdMs))
+                             : std::string(trUtf8(lang, StrId::OnbTip1Title)),
+              touchpadActive ? std::string(trUtf8(lang, StrId::OnbMacTip1Body))
+                             : trFmtUtf8(lang, StrId::OnbTip1BodyFmt, sc, std::to_string(draftCfg.holdMs)) },
             { @"viewfinder", [NSColor systemPurpleColor],
-              trFmtUtf8(lang, StrId::OnbMacTip2TitleFmt, dragSc, snipSc),
-              trUtf8(lang, StrId::OnbMacTip2Body) },
+              tpCaps.hasTouchpad ? trFmtUtf8(lang, StrId::OnbMacTip2TitleFmt, dragSc, snipSc)
+                                 : std::string(trUtf8(lang, StrId::MainSnipRegion)),
+              tpCaps.hasTouchpad ? std::string(trUtf8(lang, StrId::OnbMacTip2Body))
+                                 : trFmtUtf8(lang, StrId::MainSandboxSnipFmt, dragSc, snipSc) },
             { @"menubar.rectangle", [NSColor systemTealColor],
               trUtf8(lang, StrId::OnbMacTip3Title),
               trUtf8(lang, StrId::OnbMacTip3Body) }

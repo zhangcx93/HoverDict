@@ -94,16 +94,17 @@ public:
         configPath_ = getDefaultConfigPathUtf8();
         if (!loadConfigUtf8(configPath_, cfg_)) {
             applyFreshInstallLanguageDefaults(cfg_);
-            // Mac-native trackpad-favored defaults:
-            // - Three-Finger Tap / Force Click (replaces macOS Look Up) + Option (⌥) hold for word pickup
-            // - Option (⌥) + Left-Click Drag on trackpad + Option+Shift+Q for region snip
+            // macOS defaults + hardware-detected touchpad defaults (shared across touchpad-capable devices):
+            // - Option (⌥) hold + Option+Shift+Q snip shortcut
+            // - On touchpad-capable devices: Three-Finger Tap / Force Click + Option + Left-Click Drag
+            // - On mouse-only Macs: touchpad gesture off + Option + Right-Click Drag
             // - macOS System Dictionary (Oxford EN-ZH, Oxford EN, Apple Dict) enabled out of box
             // - AI starts in Offline mode until the user connects Ollama / Built-in GGUF / Cloud API
             cfg_.shortcutVks = { KeyCode::Alt };
             cfg_.holdMs = 200;
-            cfg_.trackpadLookupGesture = "quicklook";
-            cfg_.paragraphDragVks = { KeyCode::Alt, KeyCode::LButton };
+            cfg_.paragraphDragVks = { KeyCode::Alt, KeyCode::RButton };
             cfg_.paragraphShortcutVks = { KeyCode::Alt, KeyCode::Shift, 'Q' };
+            applyFreshInstallTouchpadDefaults(cfg_, platform::detectTouchpadCapabilities());
             cfg_.useSystemDictionary = true;
             cfg_.ai.enabled = false;
             cfg_.ai.provider = "off";
@@ -164,7 +165,6 @@ public:
         mcbs.onOpenSettings = [this]() { openSettings(); };
         mcbs.onOpenOnboarding = [this]() { openOnboarding(); };
         mcbs.onToggleHoverEnabled = [this]() { toggleEnabled(); };
-        mcbs.onPreviewPopup = [this]() { triggerPreview(); };
         mcbs.onStartSnip = [this]() { startSnipMode(); };
         mcbs.onRecordManualSearch = [this](uint64_t reqId, const std::string& q, bool isSent, const DictEntry* dict) {
             return services_.recordManualSearch(reqId, q, isSent, dict, cfg_.targetLanguage);

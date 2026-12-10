@@ -1,5 +1,6 @@
 #include "ui/win/settings_window.h"
 #include "ui/settings_presets.h"
+#include "input/touchpad_gesture.h"
 #include "common/fs_utils.h"
 #include "common/utf8.h"
 
@@ -22,6 +23,10 @@ float SettingsWindow::layoutGeneralTab(const LayoutMetrics& m, float y) {
     {
         ui::CardBuilder card(page, kCardPadX, kCardPadY, ui::kSpaceLG);
         genLay_.sec1 = card.addSectionHeader();
+        if (touchpadCaps_.hasTouchpad) {
+            genLay_.fTouchpadGesture = ui::makeLabeledField(card.body().take(ui::labeledFieldHeight(kInputH)), kInputH);
+            addTarget(ACT_TOUCHPAD_GESTURE_DROP, genLay_.fTouchpadGesture.control, false);
+        }
         ui::HStack row1Split(card.body().take(ui::labeledFieldHeight(kInputH)), ui::kSpaceLG);
         RectF delaySlot = row1Split.takeRight(148.0f);
         genLay_.fShortcut = ui::makeLabeledField(row1Split.takeRemaining(), kInputH);
@@ -89,6 +94,18 @@ void SettingsWindow::renderGeneralTab(const ui::UiPainter& p, const LayoutMetric
     // Card 1: Hover Trigger
     p.drawCard(genLay_.card1);
     p.drawSectionLabel(genLay_.sec1, trW(uiLang_, StrId::SetSecHoverTrigger));
+    if (touchpadCaps_.hasTouchpad) {
+        const auto mode = parseTouchpadLookupMode(trackpadLookupGesture_);
+        std::wstring curTp = trW(uiLang_, StrId::SetTrackpadOff);
+        if (mode == TouchpadLookupMode::ThreeFingerOrForce) {
+            curTp = trW(uiLang_, touchpadCaps_.supportsForceClick
+                ? StrId::SetTrackpadQuickLook : StrId::SetTrackpadThreeFingerTap);
+        } else if (mode == TouchpadLookupMode::ForceClickOnly && touchpadCaps_.supportsForceClick) {
+            curTp = trW(uiLang_, StrId::SetTrackpadForceClick);
+        }
+        p.drawLabeledPicker(genLay_.fTouchpadGesture, trW(uiLang_, StrId::SetLblTrackpadGesture), curTp, L"",
+                            isDropdownOpen(DropdownKind::TouchpadGesture), isTargetHovered(ACT_TOUCHPAD_GESTURE_DROP));
+    }
     const auto& presets = shortcutPresets();
     std::wstring curShort = (shortcutIdx_ >= 0 && shortcutIdx_ < static_cast<int>(presets.size()))
         ? presets[shortcutIdx_].label : L"Ctrl + Shift + Alt";
@@ -397,7 +414,8 @@ bool SettingsWindow::handleGeneralLangOrDictAction(const ClickTarget& ct) {
     };
 
     switch (ct.kind) {
-        case ACT_SHORTCUT_DROP:      openDropdown(DropdownKind::Shortcut, genLay_.fShortcut.control); return true;
+        case ACT_TOUCHPAD_GESTURE_DROP: openDropdown(DropdownKind::TouchpadGesture, genLay_.fTouchpadGesture.control); return true;
+        case ACT_SHORTCUT_DROP:         openDropdown(DropdownKind::Shortcut, genLay_.fShortcut.control); return true;
         case ACT_PARA_DRAG_DROP:     openDropdown(DropdownKind::ParaDrag, genLay_.fParaDrag.control); return true;
         case ACT_PARA_SHORTCUT_DROP: openDropdown(DropdownKind::ParaShortcut, genLay_.fParaShortcut.control); return true;
         case ACT_UI_LANG_DROP:       openDropdown(DropdownKind::UiLang, langLay_.uiLangBtn); return true;

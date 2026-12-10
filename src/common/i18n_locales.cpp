@@ -53,7 +53,6 @@ static constexpr LocaleRow kLocaleTable[] = {
     { StrId::MainHoverActiveFmt, { "ホバー: {0} · {1}ms", "호버: {0} · {1}ms", nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr } },
     { StrId::MainStatusDictFmt, { "オフライン辞書: {0} 語   ·   AI: {1}", "오프라인 사전: {0} 항목   ·   AI: {1}", nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr } },
     { StrId::MainStatusHoldFmt, { "画面上の単語で {0}（{1} ms）を長押し、または上で入力して検索。", nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr } },
-    { StrId::MainPreviewPopup, { "プレビュー", "팝업 미리보기", "Vista previa", nullptr, nullptr, nullptr, nullptr, nullptr, nullptr } },
     { StrId::MainSandboxHeaderFmt, { "ここでホバー検索を試す  ·  {0} を長押し", nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr } },
     { StrId::MainAiWordHeader, { "文脈と例文", nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr } },
     { StrId::MainAiSentenceHeader, { "文章翻訳", nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr } },

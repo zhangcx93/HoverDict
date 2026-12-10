@@ -1,4 +1,5 @@
 #include "ui/win/main_window.h"
+#include "platform/platform.h"
 #include "ai/ai_client.h"
 #include "common/config.h"
 #include "common/i18n.h"
@@ -22,9 +23,8 @@ constexpr wchar_t kMainWndClass[] = L"HoverDict_MainWindow";
 constexpr int IDC_MAIN_SEARCH_EDIT = 5001;
 constexpr UINT_PTR kTipIdSettings = 1;
 constexpr UINT_PTR kTipIdHoverPill = 2;
-constexpr UINT_PTR kTipIdPreviewTop = 3;
-constexpr UINT_PTR kTipIdSnipTop = 4;
-constexpr UINT_PTR kTipIdHistPill = 5;
+constexpr UINT_PTR kTipIdSnipTop = 3;
+constexpr UINT_PTR kTipIdHistPill = 4;
 constexpr UINT kCtxCmdRemove = 6101;
 constexpr UINT kCtxCmdClear = 6102;
 constexpr UINT_PTR kTimerCopiedToast = 7101;
@@ -97,7 +97,6 @@ void MainWindow::updateTooltips() {
     if (!hwnd_ || !tooltip_) return;
     UiLang uiLang = resolveUiLanguage(cfg_.uiLanguage);
     upsertTooltipRect(kTipIdSettings, settingsBtnRect_, trW(uiLang, StrId::Settings).c_str());
-    upsertTooltipRect(kTipIdPreviewTop, previewTopBtnRect_, trW(uiLang, StrId::MainPreviewPopup).c_str());
     if (!snipBtnRect_.empty()) {
         upsertTooltipRect(kTipIdSnipTop, snipBtnRect_, trW(uiLang, StrId::MainSnipRegion).c_str());
     }
@@ -254,6 +253,7 @@ bool MainWindow::create(HINSTANCE hInst, const AppConfig& cfg, size_t totalDictE
     hInst_ = hInst;
     cfg_ = cfg;
     totalDictEntries_ = totalDictEntries;
+    hasTouchpad_ = platform::detectTouchpadCapabilities().hasTouchpad;
     history_ = history;
     cbs_ = std::move(cbs);
     if (!initD2D()) return false;
@@ -317,6 +317,7 @@ void MainWindow::hide() {
 void MainWindow::updateConfig(const AppConfig& cfg, size_t totalDictEntries) {
     cfg_ = cfg;
     totalDictEntries_ = totalDictEntries;
+    hasTouchpad_ = platform::detectTouchpadCapabilities().hasTouchpad;
     if (!cfg_.historyEnabled && selectedHistoryId_ != 0) {
         clearDisplayState();
     }
@@ -557,7 +558,6 @@ void MainWindow::hitTest(float x, float y, int& outCtrl, int& outPillIdx, bool& 
         { &translateBtnRect_,  CtrlSubmit,      true },
         { &hoverPillRect_,     CtrlHoverPill,   true },
         { &settingsBtnRect_,   CtrlSettings,    true },
-        { &previewTopBtnRect_, CtrlPreviewTop,  true },
         { &snipBtnRect_,       CtrlSnipTop,     !snipBtnRect_.empty() },
     };
     for (const auto& h : headerHits) {
@@ -585,7 +585,6 @@ void MainWindow::hitTest(float x, float y, int& outCtrl, int& outPillIdx, bool& 
     // Full-width scrollable detail pane
     float ys = y + scrollY_;
     const HitEntry bodyHits[] = {
-        { &previewBtnRect_,      CtrlPreviewWelcome,  !previewBtnRect_.empty() },
         { &setupGuideBtnRect_,   CtrlSetupGuide,      !setupGuideBtnRect_.empty() },
         { &wordSpeakerRect_,     CtrlWordSpeaker,     !wordSpeakerRect_.empty() },
         { &sentSpeakerRect_,     CtrlSentSpeaker,     !sentSpeakerRect_.empty() },
@@ -660,7 +659,6 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         if (chrome_.handleMessage(hwnd_, msg, wParam, lParam, dpiScale_,
                                   [this](float x, float y) {
                                       return hoverPillRect_.contains(x, y) || settingsBtnRect_.contains(x, y) ||
-                                             previewTopBtnRect_.contains(x, y) ||
                                              (!snipBtnRect_.empty() && snipBtnRect_.contains(x, y));
                                   },
                                   chromeRes)) {
@@ -882,7 +880,6 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             else if (ctrl == CtrlSubmit) onSubmitQuery();
             else if (ctrl == CtrlHoverPill) { if (cbs_.onToggleHoverEnabled) cbs_.onToggleHoverEnabled(); }
             else if (ctrl == CtrlSettings) { if (cbs_.onOpenSettings) cbs_.onOpenSettings(); }
-            else if (ctrl == CtrlPreviewWelcome || ctrl == CtrlPreviewTop) { if (cbs_.onPreviewPopup) cbs_.onPreviewPopup(); }
             else if (ctrl == CtrlSnipTop) { if (cbs_.onStartSnip) cbs_.onStartSnip(); }
             else if (ctrl == CtrlSetupGuide) { if (cbs_.onOpenOnboarding) cbs_.onOpenOnboarding(); }
             else if (ctrl == CtrlGenerateAi) requestOnDemandAi();

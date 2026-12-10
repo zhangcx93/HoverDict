@@ -488,6 +488,13 @@ void PopupWindow::updateAiAlignments(uint64_t requestId, const std::vector<WordA
     renderFrame();
 }
 
+void PopupWindow::updateAnchorWordRect(uint64_t requestId, const RectI& wordRect) {
+    if (!visible_ || paragraphMode_ || requestId != activeRequestId_ || wordRect.empty()) return;
+    wordRect_ = wordRect;
+    ocrHit_.wordRect = wordRect;
+    notifyStateChanged(false);
+}
+
 void PopupWindow::finishAiPending(uint64_t requestId, bool hideIfBlank, const std::string& errorMessage) {
     if (!visible_ || requestId != activeRequestId_) return;
     if (visionFallbackPending_ && hideIfBlank && !hasAi_ && !pinned_) { hide(); return; }

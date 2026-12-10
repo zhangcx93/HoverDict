@@ -131,7 +131,7 @@ HookConfig HotkeyStateMachine::buildHookConfig(const AppConfig& cfg) {
             if (!dup && hc.paraDragModCount < 4) hc.paraDragModVks[hc.paraDragModCount++] = static_cast<uint8_t>(c);
         }
     }
-    // Allow Left-Click Drag ONLY when paired with >= 1 modifier key (e.g. Option + Left-Click Drag on Mac trackpad).
+    // Allow Left-Click Drag ONLY when paired with >= 1 modifier key (e.g. Alt/Option + Left-Click Drag on touchpads).
     // Bare Left-Click is never accepted as a drag trigger so normal clicking & text selection stay untouched.
     if (hc.paraDragBtnVk == 0 && sawLeftDragBtn && hc.paraDragModCount >= 1) {
         hc.paraDragBtnVk = static_cast<uint8_t>(KeyCode::LButton);

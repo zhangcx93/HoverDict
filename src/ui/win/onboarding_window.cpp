@@ -1,4 +1,5 @@
 #include "ui/win/onboarding_window.h"
+#include "platform/platform.h"
 #include "common/config.h"
 #include "common/fs_utils.h"
 #include "common/log.h"
@@ -47,6 +48,7 @@ bool OnboardingWindow::show(HINSTANCE hInst, const AppConfig& currentCfg,
     if (workingCfg_.targetLanguage.empty()) workingCfg_.targetLanguage = defaultTargetLanguageForUiLang(detectSystemUiLanguage());
     uiLang_ = resolveUiLanguage(workingCfg_.uiLanguage);
     dark_ = ui::resolveDarkTheme(workingCfg_.theme);
+    hasTouchpad_ = platform::detectTouchpadCapabilities().hasTouchpad;
     dictDownloader_ = dictDownloader;
     modelManager_ = modelManager;
     onComplete_ = std::move(onComplete);
