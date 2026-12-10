@@ -18,9 +18,10 @@ namespace {
 
 bool isUniformNearCursor(const CapturedImage& img) {
     if (!img.valid()) return true;
-    const float sc = std::max(1.0f, static_cast<float>(img.dpi) / 96.0f);
-    const int cx = img.cursorX - img.screenX;
-    const int cy = img.cursorY - img.screenY;
+    const float pxScale = std::max(1.0f, img.pixelScale);
+    const float sc = std::max(1.0f, static_cast<float>(img.dpi) / 96.0f) * pxScale;
+    const int cx = static_cast<int>(std::lround((img.cursorX - img.screenX) * pxScale));
+    const int cy = static_cast<int>(std::lround((img.cursorY - img.screenY) * pxScale));
     const int halfW = static_cast<int>(std::round(48.0f * sc));
     const int halfH = static_cast<int>(std::round(28.0f * sc));
     const int x0 = std::max(0, cx - halfW);
@@ -247,6 +248,15 @@ void LookupOrchestrator::handleAiResult(std::unique_ptr<AiPayload> ai) {
     else bufferedAi_ = std::move(ai);
 }
 
+void LookupOrchestrator::handleAiAlignments(uint64_t reqId, std::vector<WordAlignment> alignments) {
+    if (reqId != currentReqId_.load() || alignments.empty()) return;
+    if (uiArmed_) {
+        deps_.popup->updateAiAlignments(reqId, alignments);
+    } else if (bufferedAi_ && bufferedAi_->requestId == reqId) {
+        bufferedAi_->result.alignments = std::move(alignments);
+    }
+}
+
 void LookupOrchestrator::handleAiDone(uint64_t reqId, bool hideIfBlank, const std::string& errorMessage) {
     if (reqId != currentReqId_.load()) return;
     if (uiArmed_) {
@@ -344,22 +354,22 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
     if (cancelFlag->load(std::memory_order_acquire)) return;
 
     const AiProvider prov = cfgSnap.ai.effectiveProvider();
-    const bool aiEnabled = (prov != AiProvider::Off);
+    const bool aiEnabled = isAiEffectivelyConfigured(cfgSnap);
     const bool isCloudProvider = (prov == AiProvider::CloudApi);
-    if (prov == AiProvider::ExternalLocal && cfgSnap.ai.effectiveVisionEnabled()) {
+    if (aiEnabled && prov == AiProvider::ExternalLocal && cfgSnap.ai.effectiveVisionEnabled()) {
         probeOllamaModelCapabilities(cfgSnap.ai.effectivePrimaryEndpoint(),
                                      cfgSnap.ai.effectivePrimaryModel(),
                                      cfgSnap.ai.effectivePrimaryApiKey(),
                                      cancelFlag.get());
         if (cancelFlag->load(std::memory_order_acquire)) return;
     }
-    const bool visionCapable = cfgSnap.ai.effectiveVisionEnabled() &&
+    const bool visionCapable = aiEnabled && cfgSnap.ai.effectiveVisionEnabled() &&
         endpointModelSupportsVision(cfgSnap.ai.effectivePrimaryEndpoint(), cfgSnap.ai.effectivePrimaryModel());
 
     if (!hit.found) {
         bool uniform = isUniformNearCursor(img);
         bool useVision = visionCapable;
-        logInfo("WinRT OCR found no word under cursor; trying Vision fallback=" +
+        logInfo("Local OCR found no word under cursor; trying Vision fallback=" +
                 std::string((aiEnabled && useVision && !uniform) ? "yes" : "no") +
                 (uniform ? " (uniform cursor patch)" : ""));
         if (!aiEnabled || !useVision || uniform) {
@@ -385,8 +395,8 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
         }
 
         const bool isCloud = (cfgSnap.ai.effectiveProvider() == AiProvider::CloudApi);
-        const int cropMaxW = isCloud ? 800 : 1152;
-        const int cropMaxH = isCloud ? 560 : 760;
+        const int cropMaxW = isCloud ? 800 : 720;
+        const int cropMaxH = isCloud ? 560 : 480;
         const int cropJpegQ = 85;
 
         auto dictLookupFn = [this](const std::string& w) { return deps_.dictMgr->lookup(w); };
@@ -418,11 +428,29 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
             aip->correctedDict = lookupOrPlaceholder(*deps_.dictMgr, cleanWord);
             applyAiDictionaryGaps(aip->correctedDict, aiRes, cfgSnap.targetLanguage,
                                   [this](const std::string& w) { return deps_.dictMgr->lookup(w); });
+            if (aiRes.hasSentence()) {
+                augmentWordAlignmentsWithDict(aiRes.sentence, aiRes.translation, dictLookupFn, aiRes.alignments);
+            }
+            const bool runPhase2Align = !isCloud && aiRes.hasSentence();
+            HighlightedText sentSnap = runPhase2Align ? aiRes.sentence : HighlightedText{};
+            HighlightedText transSnap = runPhase2Align ? aiRes.translation : HighlightedText{};
             aip->result = std::move(aiRes);
             UiEvent ev;
             ev.kind = UiEvent::Kind::AiResult;
             ev.ai = std::move(aip);
             deps_.postUiEvent(std::move(ev));
+
+            if (runPhase2Align && !cancelFlag->load(std::memory_order_acquire)) {
+                std::vector<WordAlignment> refined;
+                if (AiClient::alignSentencePair(cfgSnap, sentSnap, transSnap, dictLookupFn, refined, cancelFlag.get()) &&
+                    !cancelFlag->load(std::memory_order_acquire) && !refined.empty()) {
+                    UiEvent aev;
+                    aev.kind = UiEvent::Kind::AiAlignments;
+                    aev.requestId = reqId;
+                    aev.alignments = std::move(refined);
+                    deps_.postUiEvent(std::move(aev));
+                }
+            }
         } else {
             postAiDone(aiRes.ok, aiRes.ok ? "" : aiRes.errorMessage);
         }
@@ -471,8 +499,11 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
     }
 
     const bool isCloud = isCloudProvider;
+    // Skip heavy screenshot encoding when OCR already extracted a confirmed offline-dictionary word
+    // inside a clean prose sentence in a normal window — keeps both Cloud and Local VLM 4-5x faster
+    // while still engaging Vision automatically for UI buttons, unknown words, CJK chars, games, & OCR misses.
     const bool attachVision = visionCapable &&
-        (!isCloud || shouldAttachVisionForCloudLookup(hit, initialDict.found, img.context));
+        shouldAttachVisionForCloudLookup(hit, initialDict.found, img.context);
 
     auto dictLookupFn = [this](const std::string& w) { return deps_.dictMgr->lookup(w); };
     std::vector<uint8_t> jpeg;
@@ -482,8 +513,8 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
         const VlmCropMode cropMode = hit.hasSentenceContext ? VlmCropMode::ProseParagraph : VlmCropMode::VisualScene;
         const RectI* focusRect = (cropMode == VlmCropMode::ProseParagraph && !hit.paragraphRect.empty())
             ? &hit.paragraphRect : nullptr;
-        const int cropMaxW = isCloud ? 800 : 1152;
-        const int cropMaxH = isCloud ? 560 : 760;
+        const int cropMaxW = isCloud ? 800 : 720;
+        const int cropMaxH = isCloud ? 560 : 480;
         const int cropJpegQ = 85;
         const int glyphH = !hit.wordRect.empty() ? hit.wordRect.height()
                                                  : (cjkMatch.valid ? cjkMatch.glyphScreenRect.height() : 0);
@@ -541,11 +572,29 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
             aip->correctedDict = std::move(initialDict);
         }
     }
+    if (aiRes.hasSentence()) {
+        augmentWordAlignmentsWithDict(aiRes.sentence, aiRes.translation, dictLookupFn, aiRes.alignments);
+    }
+    const bool runPhase2Align = !isCloud && aiRes.hasSentence();
+    HighlightedText sentSnap = runPhase2Align ? aiRes.sentence : HighlightedText{};
+    HighlightedText transSnap = runPhase2Align ? aiRes.translation : HighlightedText{};
     aip->result = std::move(aiRes);
     UiEvent ev;
     ev.kind = UiEvent::Kind::AiResult;
     ev.ai = std::move(aip);
     deps_.postUiEvent(std::move(ev));
+
+    if (runPhase2Align && !cancelFlag->load(std::memory_order_acquire)) {
+        std::vector<WordAlignment> refined;
+        if (AiClient::alignSentencePair(cfgSnap, sentSnap, transSnap, dictLookupFn, refined, cancelFlag.get()) &&
+            !cancelFlag->load(std::memory_order_acquire) && !refined.empty()) {
+            UiEvent aev;
+            aev.kind = UiEvent::Kind::AiAlignments;
+            aev.requestId = reqId;
+            aev.alignments = std::move(refined);
+            deps_.postUiEvent(std::move(aev));
+        }
+    }
 }
 
 void LookupOrchestrator::executeParagraphJob(const LookupJob& job) {
@@ -572,27 +621,33 @@ void LookupOrchestrator::executeParagraphJob(const LookupJob& job) {
     }
     if (cancelFlag->load(std::memory_order_acquire)) return;
 
+    const UiLang uiLang = resolveUiLanguage(cfgSnap.uiLanguage);
     const AiProvider prov = cfgSnap.ai.effectiveProvider();
+    const bool aiConfigured = isAiEffectivelyConfigured(cfgSnap);
     const bool isCloud = (prov == AiProvider::CloudApi);
     const bool isSplit = cfgSnap.ai.effectiveIsSplit();
-    if (prov == AiProvider::ExternalLocal && cfgSnap.ai.effectiveVisionEnabled()) {
+    if (aiConfigured && prov == AiProvider::ExternalLocal && cfgSnap.ai.effectiveVisionEnabled()) {
         probeOllamaModelCapabilities(cfgSnap.ai.effectivePrimaryEndpoint(),
                                      cfgSnap.ai.effectivePrimaryModel(),
                                      cfgSnap.ai.effectivePrimaryApiKey(),
                                      cancelFlag.get());
         if (cancelFlag->load(std::memory_order_acquire)) return;
     }
-    const bool visionCapable = cfgSnap.ai.effectiveVisionEnabled() &&
+    const bool visionCapable = aiConfigured && cfgSnap.ai.effectiveVisionEnabled() &&
         endpointModelSupportsVision(cfgSnap.ai.effectivePrimaryEndpoint(), cfgSnap.ai.effectivePrimaryModel());
 
-    // Pop up the side-by-side translation card immediately after capturing the clean region!
+    const std::string initialProviderLabel = aiConfigured
+        ? AiClient::describeParagraphProvider(cfgSnap, isSplit)
+        : std::string(trUtf8(uiLang, StrId::PopupParagraphOcrLabel));
+
+    // Pop up the side-by-side translation / OCR card immediately after capturing the clean region!
     {
         auto startPayload = std::make_unique<ParagraphStartPayload>();
         startPayload->requestId = reqId;
         startPayload->regionRect = job.regionRect;
         startPayload->capInfo = img;
         startPayload->capInfo.bgra.clear();
-        startPayload->providerLabel = AiClient::describeParagraphProvider(cfgSnap, isSplit);
+        startPayload->providerLabel = initialProviderLabel;
         UiEvent ev;
         ev.kind = UiEvent::Kind::ParagraphStarted;
         ev.requestId = reqId;
@@ -600,8 +655,23 @@ void LookupOrchestrator::executeParagraphJob(const LookupJob& job) {
         deps_.postUiEvent(std::move(ev));
     }
 
-    if (prov == AiProvider::Off) {
-        postDone(false, "", trUtf8(resolveUiLanguage(cfgSnap.uiLanguage), StrId::PopupParagraphNeedAi));
+    if (!aiConfigured) {
+        // Offline / pre-AI experience: extract clean local OCR text immediately with one-click Copy
+        // instead of stalling or popping up a connection error!
+        OcrPickupOptions ocrOpts;
+        ocrOpts.sourceLanguages = cfgSnap.sourceLanguages;
+        std::string ocrText = deps_.ocr->recognizeRegionText(img, ocrOpts);
+        if (cancelFlag->load(std::memory_order_acquire)) return;
+        if (!ocrText.empty()) {
+            UiEvent chunkEv;
+            chunkEv.kind = UiEvent::Kind::ParagraphChunk;
+            chunkEv.requestId = reqId;
+            chunkEv.text = ocrText;
+            deps_.postUiEvent(std::move(chunkEv));
+            postDone(true, initialProviderLabel, trUtf8(uiLang, StrId::PopupParagraphOcrOnlyHint));
+        } else {
+            postDone(false, initialProviderLabel, trUtf8(uiLang, StrId::PopupParagraphEmpty));
+        }
         return;
     }
 

@@ -1,6 +1,6 @@
 # HoverDict
 
-A minimalist, ultra-fast, modern hover dictionary — focused purely on **user experience, lookup accuracy, and speed** with zero bloat. Currently ships natively on **Windows** with a shared cross-platform C++17 architecture prepared for **macOS**.
+A minimalist, ultra-fast, modern hover dictionary — focused purely on **user experience, lookup accuracy, and speed** with zero bloat. Ships natively on **Windows** (Win32 / Direct2D / WinRT) and **macOS** (AppKit / CoreGraphics / ScreenCaptureKit / Apple Vision / Metal) from a shared C++17 core.
 
 ## Key Features
 
@@ -50,7 +50,7 @@ HoverDict uses a unified CMake + CTest build across Windows and macOS, wrapped b
 uv run python scripts/dev.py all
 ```
 
-### macOS (Architecture Prepared — See Porting Guide)
+### macOS (Apple Silicon & Intel, macOS 13+)
 ```bash
 # Check toolchain prerequisites:
 ./build.sh --doctor
@@ -58,15 +58,18 @@ uv run python scripts/dev.py all
 # Build shared core library + macOS backends + run full CTest suite:
 ./build.sh --core-only --config Debug --test
 
-# Build full HoverDict.app bundle + run tests:
+# Build full native HoverDict.app bundle + run tests:
 ./build.sh --config Release --test
 
-# Or via Python CLI / CMake Presets:
-python3 scripts/dev.py all
-cmake --preset macos-release && cmake --build --preset macos-release && ctest --preset macos-release
+# Launch HoverDict.app (or preview popup card directly):
+open build/macos-release/HoverDict.app
+./build/macos-release/HoverDict.app/Contents/MacOS/HoverDict --preview
+
+# Package signed HoverDict.app + distributable .dmg (supports --llama-server, --ecdict, --sign, --notarize-profile):
+./scripts/package_macos.sh
 ```
 
-See [docs/MACOS_PORTING.md](docs/MACOS_PORTING.md) for the shared-vs-platform architecture map, Day-1 macOS bring-up instructions, and the macOS UI/runtime roadmap.
+See [docs/MACOS_PORTING.md](docs/MACOS_PORTING.md) for the shared-vs-platform architecture map, Retina scaling details, permissions setup, and macOS packaging guide.
 
 ### Rebuild Offline ECDICT Dictionary
 ```powershell

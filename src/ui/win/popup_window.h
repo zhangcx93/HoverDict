@@ -43,6 +43,7 @@ public:
     void showVisionFallbackPending(uint64_t requestId, const CapturedImage& capInfo, const AppConfig& cfg) override;
 
     void applyAiResult(uint64_t requestId, const AiExplainResult& ai, const DictEntry* correctedDict = nullptr) override;
+    void updateAiAlignments(uint64_t requestId, const std::vector<WordAlignment>& alignments) override;
     void finishAiPending(uint64_t requestId, bool hideIfBlank = false, const std::string& errorMessage = "") override;
 
     // Side-by-side streaming whole-paragraph translation mode (no original text echoed).
@@ -112,6 +113,7 @@ private:
                       const CapturedImage& capInfo, const AppConfig& cfg,
                       bool aiPending, bool visionFallback);
     void toggleLemmaView();
+    void toggleDictBlockExpand(size_t blockIndex);
     void startAnimTimer();
     void stopAnimTimer();
     void tickAnimation();
@@ -145,6 +147,7 @@ private:
     DictEntry dict_;
     DictEntry preLemmaDict_;
     bool viewingLemma_ = false;
+    std::vector<bool> expandedBlocks_;
     OcrHit ocrHit_;
     AiExplainResult ai_;
     bool hasOfflineContent_ = false;
@@ -180,13 +183,14 @@ private:
     bool lemmaChipClickable_ = false;
     bool hoverWordSpeaker_ = false, hoverSentenceSpeaker_ = false;
     bool hoverHeadword_ = false, hoverLemma_ = false, hoverPin_ = false;
+    int hoveredToggleBlock_ = -1;
     bool trackingMouseLeave_ = false;
     ui::SentenceWordHover sentenceHover_{};
 
     bool animTimerRunning_ = false;
     std::chrono::steady_clock::time_point lastTick_;
 
-    float headwordMidY_ = 0.0f, phoneticY_ = 0.0f;
+    float headwordMidY_ = 0.0f, phoneticY_ = 0.0f, stickyHeaderH_ = 56.0f;
     float emptyHintY_ = 0.0f, emptyHintH_ = 0.0f;
     float offlineContentH_ = 0.0f, onlineStartY_ = 0.0f, totalContentH_ = 0.0f;
 

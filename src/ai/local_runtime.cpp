@@ -69,10 +69,22 @@ bool LocalRuntimeManager::launchInstanceLocked(const InstanceSpec& spec, const R
     opts.args.push_back(std::to_string(accel.effectiveGpuLayers));
     if (accel.disableMmprojOffload && !spec.mmprojPath.empty()) opts.args.push_back("--no-mmproj-offload");
     if (accel.disableOpOffload) opts.args.push_back("--no-op-offload");
+#ifdef __APPLE__
+    // Work around LLVM libomp 23.x barrier-suspend SIGSEGV (__kmp_suspend_64) on macOS
+    // when ggml-cpu forks multi-threaded OpenMP workers during Metal inference.
+    // All LLM + vision layers offload to Metal GPU (MTL0), so single-threaded CPU
+    // orchestration preserves full GPU throughput with ~0% idle CPU and zero crashes.
+    const int effectiveCpuThreads = spec.cpuThreads > 0 ? spec.cpuThreads : 1;
+    opts.args.push_back("-t");
+    opts.args.push_back(std::to_string(effectiveCpuThreads));
+    opts.args.push_back("-tb");
+    opts.args.push_back(std::to_string(effectiveCpuThreads));
+#else
     if (spec.cpuThreads > 0) {
         opts.args.push_back("-t");
         opts.args.push_back(std::to_string(spec.cpuThreads));
     }
+#endif
     opts.args.push_back("-c");
     opts.args.push_back(std::to_string(spec.ctxSize > 0 ? spec.ctxSize : 4096));
     opts.args.push_back("--alias");
@@ -144,7 +156,12 @@ void LocalRuntimeManager::startManagedLlamaAsync(const ManagedLlamaConfig& cfg, 
 
     ManagedLlamaConfig cfgCopy = cfg;
     stopRequested_.store(false, std::memory_order_release);
+    startupInProgress_.store(true, std::memory_order_release);
     startupThread_ = std::thread([this, cfgCopy, wantPrimary, wantTranslate, onStatus = std::move(onStatus)]() {
+        struct StartupGuard {
+            std::atomic<bool>& flag;
+            ~StartupGuard() { flag.store(false, std::memory_order_release); }
+        } startupGuard{ startupInProgress_ };
         HardwareAccelInventory inv;
         std::string probeExe = wantPrimary.valid() ? wantPrimary.serverExe : wantTranslate.serverExe;
         if (shouldProbeHardwareBeforeLaunch(cfgCopy, tryGetCachedHardwareAccel(probeExe, inv))) {
@@ -261,6 +278,17 @@ void LocalRuntimeManager::stopManagedLlama() {
 uint32_t LocalRuntimeManager::primaryProcessId() const {
     std::lock_guard<std::mutex> lock(mu_);
     return primaryProc_.processId();
+}
+
+bool LocalRuntimeManager::isManagedLlamaUnexpectedlyDead() const {
+    if (stopRequested_.load(std::memory_order_acquire) ||
+        startupInProgress_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(mu_);
+    if (runningPrimary_.valid() && !primaryProc_.isAlive()) return true;
+    if (runningTranslate_.valid() && !translateProc_.isAlive()) return true;
+    return false;
 }
 
 } // namespace hoverdict

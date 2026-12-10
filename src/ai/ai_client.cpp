@@ -596,7 +596,9 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
             outVisRejected = false;
             std::string sysPrompt, userPrompt;
             if (useImg) {
-                sysPrompt =
+                sysPrompt = !ep.isCloud
+                    ? buildLocalHoverSystemPrompt(targetLang, true, sourceHintLine)
+                    : (
                     "You are a fast, precise multilingual visual hover dictionary that understands the FULL screen context — "
                     "not just the hovered word, but everything visible on screen (game menus/HUDs/artwork, chat apps, music/video players, "
                     "desktop icons/taskbar, web UI/buttons/tabs, IDEs/code, documents, and app window metadata).\n"
@@ -612,9 +614,11 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
                     "5) ONLY when `in_sentence` is true: " + buildSentenceCleanupPromptRule(true) + " Wrap the exact hovered word occurrence in [[...]] inside `sentence`, then translate ONLY that cleaned sentence naturally into " + targetLang + " with ZERO untranslated common words (preserve proper nouns, math formulas, code identifiers, or technical acronyms; if already in " + targetLang + ", keep or clarify naturally). Inside `translation`, wrap ONLY the exact translated phrase corresponding to [[word]] (consistent with your `context_meaning`) inside [[...]] — NEVER highlight an adjacent modifier, verb, or noun even when word order reverses between languages — and copy that exact translated substring (without brackets) into `highlight_in_translation`. " + buildAlignmentPromptRule(true) + "\n"
                     "6) When `in_sentence` is false (word is NOT inside a sentence): you MUST set `\"in_sentence\":false`, `\"sentence\":\"\"`, `\"translation\":\"\"`, `\"highlight_in_translation\":\"\"`, `\"alignments\":[]`. NEVER force a single word, short button label, or adjacent menu items into a fake sentence, and NEVER invent an example sentence that is not on screen.\n" +
                     hoverExamples + "\n"
-                    "Output ONLY valid minified JSON with keys in this exact order: word, phonetic, lemma, dict_def, context_meaning, in_sentence, sentence, translation, highlight_in_translation, alignments.";
+                    "Output ONLY valid minified JSON with keys in this exact order: word, phonetic, lemma, dict_def, context_meaning, in_sentence, sentence, translation, highlight_in_translation, alignments.");
 
-                userPrompt = "Inspect the bottom-right red-framed close-up and bottom-left magnified strip FIRST to read the exact characters at the cursor, AND use the top panel for full scene context (game/app/chat/video/web/desktop UI, icons, surrounding labels, and screen context). Identify the hovered word, fill its pronunciation & any missing dictionary fields, explain its exact meaning right here in " + targetLang + ", and ONLY extract/translate the cleaned containing sentence if the word is genuinely inside a sentence (otherwise set in_sentence=false and leave sentence/translation empty).";
+                userPrompt = !ep.isCloud
+                    ? ("Read the red-framed close-up and magnified strip FIRST, use top panel for scene context, and reply in " + targetLang + ".")
+                    : ("Inspect the bottom-right red-framed close-up and bottom-left magnified strip FIRST to read the exact characters at the cursor, AND use the top panel for full scene context (game/app/chat/video/web/desktop UI, icons, surrounding labels, and screen context). Identify the hovered word, fill its pronunciation & any missing dictionary fields, explain its exact meaning right here in " + targetLang + ", and ONLY extract/translate the cleaned containing sentence if the word is genuinely inside a sentence (otherwise set in_sentence=false and leave sentence/translation empty).");
                 if (!visionScreenContextBlock.empty()) userPrompt += "\n" + visionScreenContextBlock;
                 if (!ocrHit.visualGlyphHint.empty()) userPrompt += "\n" + ocrHit.visualGlyphHint;
                 if (!ocrHit.word.empty() && !ocrHit.ocrContradictedByGlyphMatch) {
@@ -629,7 +633,9 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
                 }
                 userPrompt += "\n" + dictGapHint;
             } else {
-                sysPrompt =
+                sysPrompt = !ep.isCloud
+                    ? buildLocalHoverSystemPrompt(targetLang, false, sourceHintLine)
+                    : (
                     "You are a fast, precise multilingual hover dictionary that understands app, game, desktop, web UI, and prose context. "
                     "The input may be in any language, mixed languages, or contain inline math formulas or code identifiers. " +
                     dictGapRule + " "
@@ -638,7 +644,7 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
                     "When `in_sentence` is true, wrap the exact hovered word in [[...]] inside the cleaned `sentence`, translate ONLY that cleaned sentence into natural, idiomatic " + targetLang + " with ZERO untranslated common words (preserve proper nouns, math formulas, code identifiers, or technical acronyms), wrap ONLY the exact translated phrase for [[word]] (consistent with your `context_meaning`) in [[...]] inside `translation` (never highlight a neighboring word even when word order reverses), and copy it into `highlight_in_translation`. " + buildAlignmentPromptRule(true) + " "
                     "If the word is NOT inside a real sentence (standalone UI button, menu item, icon, tab, metadata, or heading), set `\"in_sentence\":false`, `\"sentence\":\"\"`, `\"translation\":\"\"`, `\"highlight_in_translation\":\"\"`, `\"alignments\":[]` — NEVER force or invent a sentence.\n" +
                     hoverExamples + "\n"
-                    "Output ONLY valid minified JSON with keys in this exact order: word, phonetic, lemma, dict_def, context_meaning, in_sentence, sentence, translation, highlight_in_translation, alignments.";
+                    "Output ONLY valid minified JSON with keys in this exact order: word, phonetic, lemma, dict_def, context_meaning, in_sentence, sentence, translation, highlight_in_translation, alignments.");
 
                 userPrompt = "Target word: " + ocrHit.word;
                 if (ocrHasSafeSentence) {
@@ -659,7 +665,9 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
             const bool needMediumDetail = ocrHit.word.empty() || ocrLowConfidence || smallGlyphBox ||
                                           !ocrHit.visualGlyphHint.empty();
             const char* imgDetail = (ep.isCloud && useImg && !needMediumDetail) ? "low" : nullptr;
-            int maxOutToks = ep.isCloud ? 4096 : 2048;
+            const AiJsonSchemaKind hoverSchema = ep.isCloud
+                ? AiJsonSchemaKind::HoverExplain : AiJsonSchemaKind::HoverExplainFast;
+            int maxOutToks = ep.isCloud ? 4096 : 640;
             for (int tryIdx = 0; tryIdx < 2; ++tryIdx) {
                 std::string llmText, err, finishReason;
                 bool truncated = false;
@@ -667,7 +675,7 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
                 if (!callChatCompletion(ep.primaryEp, ep.primaryModel, ep.primaryKey,
                                         sysPrompt, userPrompt, useImg, maxOutToks, cfg.ai.timeoutMs,
                                         cancelFlag, llmText, err, true, imgDetail,
-                                        AiJsonSchemaKind::HoverExplain, &usageSummary, &outVisRejected,
+                                        hoverSchema, &usageSummary, &outVisRejected,
                                         &truncated, &finishReason)) {
                     res.errorMessage = err;
                     return false;
@@ -807,32 +815,43 @@ AiExplainResult AiClient::explainOrTranslateText(const AppConfig& cfg,
     } else {
         std::string sysPrompt, userPrompt;
         if (looksLikeSentence) {
-            sysPrompt =
-                "You are a fast, high-accuracy multilingual translator. "
-                "If the input is already in " + targetLang + ", translate it naturally into idiomatic " + altLang + ". "
-                "Otherwise translate it into natural, idiomatic " + targetLang + " with ZERO untranslated common words (preserve proper nouns, math expressions, code identifiers, and technical acronyms). "
-                "Also give a concise 1-line note in " + targetLang + " explaining any key idiom or nuance (or empty string if straightforward). " +
-                buildAlignmentPromptRule(false) + " "
-                "Output ONLY valid minified JSON: {\"translation\":\"...\",\"context_meaning\":\"...\",\"alignments\":[{\"s\":\"...\",\"t\":\"...\"}]}";
+            sysPrompt = !ep.isCloud
+                ? ("You are a fast, high-accuracy multilingual translator. "
+                   "Translate naturally into " + effectiveDest + " with ZERO untranslated common words (preserve proper nouns, math, code). "
+                   "Optionally add a brief 1-line nuance note in " + targetLang + " (or \"\"). "
+                   "Map up to 6 key content-word pairs in `alignments`. "
+                   "Output ONLY valid minified JSON: {\"translation\":\"...\",\"context_meaning\":\"...\",\"alignments\":[{\"s\":\"...\",\"t\":\"...\"}]}")
+                : ("You are a fast, high-accuracy multilingual translator. "
+                   "If the input is already in " + targetLang + ", translate it naturally into idiomatic " + altLang + ". "
+                   "Otherwise translate it into natural, idiomatic " + targetLang + " with ZERO untranslated common words (preserve proper nouns, math expressions, code identifiers, and technical acronyms). "
+                   "Also give a concise 1-line note in " + targetLang + " explaining any key idiom or nuance (or empty string if straightforward). " +
+                   buildAlignmentPromptRule(false) + " "
+                   "Output ONLY valid minified JSON: {\"translation\":\"...\",\"context_meaning\":\"...\",\"alignments\":[{\"s\":\"...\",\"t\":\"...\"}]}");
             userPrompt = "Text: " + trimmed;
         } else {
-            sysPrompt =
-                "You are a concise, high-accuracy multilingual dictionary. "
-                "The word may be in any language (English, Chinese, Turkish, Arabic, Japanese, Korean, French, German, etc.). " +
-                buildDictGapPromptRule(effectiveDest) + " "
-                "Give a crisp contextual explanation in " + effectiveDest + ", then ONE natural example sentence in the SAME language as the input word (wrapping the target word in [[...]]), "
-                "plus a FULL natural " + effectiveDest + " translation of that example sentence (translate ALL common words into " + effectiveDest + "). "
-                "Wrap ONLY the translated counterpart of the target word (matching your explanation) inside [[...]] and copy it to `highlight_in_translation`. " +
-                buildAlignmentPromptRule(false) + "\n"
-                "Example output: " + buildPromptExampleJson(effectiveDest) + "\n"
-                "Output ONLY valid minified JSON with keys in this exact order: word, phonetic, lemma, dict_def, context_meaning, sentence, translation, highlight_in_translation, alignments.";
+            sysPrompt = !ep.isCloud
+                ? ("You are a fast, concise multilingual dictionary. "
+                   "Leave phonetic, lemma, and dict_def as \"\" if offline dictionary already covers them (else fill IPA/tone-marked Pinyin, base lemma if inflected, and 1 concise POS+def line in " + effectiveDest + "). "
+                   "Give a brief explanation in " + effectiveDest + ", ONE short natural example sentence in the SAME language as the input word (wrapping the target word in [[...]]), "
+                   "its natural " + effectiveDest + " translation (wrapping ONLY the target word's counterpart in [[...]] and copying it to `highlight_in_translation`), and up to 5 key content-word pairs in `alignments`.\n"
+                   "Example: " + buildPromptExampleJson(effectiveDest) + "\n"
+                   "Output ONLY valid minified JSON with keys in order: word, phonetic, lemma, dict_def, context_meaning, sentence, translation, highlight_in_translation, alignments.")
+                : ("You are a concise, high-accuracy multilingual dictionary. "
+                   "The word may be in any language (English, Chinese, Turkish, Arabic, Japanese, Korean, French, German, etc.). " +
+                   buildDictGapPromptRule(effectiveDest) + " "
+                   "Give a crisp contextual explanation in " + effectiveDest + ", then ONE natural example sentence in the SAME language as the input word (wrapping the target word in [[...]]), "
+                   "plus a FULL natural " + effectiveDest + " translation of that example sentence (translate ALL common words into " + effectiveDest + "). "
+                   "Wrap ONLY the translated counterpart of the target word (matching your explanation) inside [[...]] and copy it to `highlight_in_translation`. " +
+                   buildAlignmentPromptRule(false) + "\n"
+                   "Example output: " + buildPromptExampleJson(effectiveDest) + "\n"
+                   "Output ONLY valid minified JSON with keys in this exact order: word, phonetic, lemma, dict_def, context_meaning, sentence, translation, highlight_in_translation, alignments.");
             userPrompt = "Word: " + trimmed + "\n" + formatDictGapHintForPrompt(initialDict, trimmed);
         }
 
         std::string llmText, err, usageSummary;
         const AiJsonSchemaKind textSchema = looksLikeSentence
             ? AiJsonSchemaKind::SentenceTranslate : AiJsonSchemaKind::WordExplain;
-        const int textMaxTok = ep.isCloud ? 4096 : 2048;
+        const int textMaxTok = ep.isCloud ? 4096 : 768;
         if (callChatCompletion(endpoint, model, apiKey, sysPrompt, userPrompt,
                                nullptr, textMaxTok, cfg.ai.timeoutMs, cancelFlag, llmText, err, true,
                                nullptr, textSchema, &usageSummary)) {
@@ -860,6 +879,132 @@ AiExplainResult AiClient::explainOrTranslateText(const AppConfig& cfg,
 
     res.elapsedMs = elapsedMsSince(t0);
     return res;
+}
+
+bool AiClient::alignSentencePair(const AppConfig& cfg,
+                                 const HighlightedText& sentence,
+                                 const HighlightedText& translation,
+                                 const std::function<DictEntry(const std::string&)>& dictLookup,
+                                 std::vector<WordAlignment>& outAlignments,
+                                 const std::atomic<bool>* cancelFlag) {
+    outAlignments.clear();
+    if (sentence.text.empty() || translation.text.empty()) return false;
+    if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) return false;
+
+    const auto ep = resolveAiEndpoints(cfg);
+    if (ep.provider == AiProvider::Off) return false;
+
+    std::string endpoint = ep.primaryEp;
+    std::string model = ep.primaryModel;
+    std::string apiKey = ep.primaryKey;
+    if (ep.isSplit && !ep.transEp.empty() && !ep.transModel.empty()) {
+        const bool isMt = (!ep.isExternal && cfg.ai.translateIsDedicatedMt) || isDedicatedMtModelName(ep.transModel);
+        if (!isMt) {
+            endpoint = ep.transEp;
+            model = ep.transModel;
+            apiKey = ep.transKey;
+        }
+    }
+    if (endpoint.empty() || model.empty()) return false;
+
+    static const std::string kAlignSys =
+        "Align every meaningful word or minimal compound in S to its EXACT verbatim substring in T (in left-to-right order of S).\n"
+        "Rules:\n"
+        "1) Output ONLY valid minified JSON: {\"a\":[{\"s\":\"...\",\"t\":\"...\"}]}.\n"
+        "2) Prefer single-word pairs (split modifiers, nouns, verbs separately), EXCEPT indivisible 2-word compounds/idioms (e.g. \"cherry blossoms\"->\"樱花\", \"machine learning\"->\"机器学习\").\n"
+        "3) Skip omitted articles/particles (a/an/the/of) when they have no real counterpart — NEVER map an article to a noun or a content word to a lone particle like 的/那/这.\n"
+        "4) NEVER map a single word to an entire multi-word clause. For split prepositions like Chinese 在...中, emit two pairs sharing `s`: {\"s\":\"amidst\",\"t\":\"在\"},{\"s\":\"amidst\",\"t\":\"中\"}.\n"
+        "Example 1:\n"
+        "S: The ephemeral beauty of cherry blossoms feels remarkably resilient amidst the bustle of spring.\n"
+        "T: 樱花转瞬即逝的美，在春日喧嚣中显得格外坚韧。\n"
+        "{\"a\":[{\"s\":\"ephemeral\",\"t\":\"转瞬即逝\"},{\"s\":\"beauty\",\"t\":\"美\"},{\"s\":\"cherry blossoms\",\"t\":\"樱花\"},{\"s\":\"feels\",\"t\":\"显得\"},{\"s\":\"remarkably\",\"t\":\"格外\"},{\"s\":\"resilient\",\"t\":\"坚韧\"},{\"s\":\"amidst\",\"t\":\"在\"},{\"s\":\"amidst\",\"t\":\"中\"},{\"s\":\"bustle\",\"t\":\"喧嚣\"},{\"s\":\"spring\",\"t\":\"春日\"}]}\n"
+        "Example 2:\n"
+        "S: She remained resilient despite the setback.\n"
+        "T: 尽管遭遇挫折，她依然保持坚韧。\n"
+        "{\"a\":[{\"s\":\"She\",\"t\":\"她\"},{\"s\":\"remained\",\"t\":\"依然保持\"},{\"s\":\"resilient\",\"t\":\"坚韧\"},{\"s\":\"despite\",\"t\":\"尽管遭遇\"},{\"s\":\"setback\",\"t\":\"挫折\"}]}";
+
+    std::string userMsg = "S: " + sentence.text + "\nT: " + translation.text;
+    auto t0 = std::chrono::steady_clock::now();
+    std::string llmText, err, usageSummary;
+    const int alignTimeout = std::min(std::max(cfg.ai.timeoutMs, 10000), 20000);
+    if (!callChatCompletion(endpoint, model, apiKey, kAlignSys, userMsg,
+                            nullptr, 640, alignTimeout, cancelFlag,
+                            llmText, err, true, nullptr, AiJsonSchemaKind::WordAlign, &usageSummary)) {
+        return false;
+    }
+    if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) return false;
+
+    JsonValue root;
+    if (!parseLlmJsonObject(llmText, root) || !root.isObject()) return false;
+
+    const JsonValue* arrVal = nullptr;
+    if (root.has("a") && root.get("a").isArray()) arrVal = &root.get("a");
+    else if (root.has("alignments") && root.get("alignments").isArray()) arrVal = &root.get("alignments");
+    if (!arrVal) return false;
+
+    std::vector<std::pair<std::string, std::string>> rawPairs;
+    rawPairs.reserve(arrVal->asArray().size());
+    for (const auto& item : arrVal->asArray()) {
+        if (item.isObject()) {
+            std::string s = item.has("s") ? item.get("s").asString()
+                          : (item.has("src") ? item.get("src").asString() : item.get("source").asString());
+            std::string t = item.has("t") ? item.get("t").asString()
+                          : (item.has("tgt") ? item.get("tgt").asString() : item.get("target").asString());
+            if (!s.empty() && !t.empty()) rawPairs.emplace_back(std::move(s), std::move(t));
+        } else if (item.isArray() && item.asArray().size() >= 2) {
+            std::string s = item.asArray()[0].asString();
+            std::string t = item.asArray()[1].asString();
+            if (!s.empty() && !t.empty()) rawPairs.emplace_back(std::move(s), std::move(t));
+        }
+    }
+
+    // Prefer high-confidence offline dictionary matches first so small local models cannot
+    // overwrite exact lexical pairs (e.g. "feels"<->"显得") with nearby adverbs ("依然"),
+    // then merge Phase-2 LLM pairs for all remaining idiomatic/grammatical/non-dictionary spans.
+    std::vector<WordAlignment> llmResolved = resolveWordAlignments(sentence, translation, rawPairs);
+    if (dictLookup) {
+        std::vector<WordAlignment> dictFirst = resolveWordAlignments(sentence, translation, {});
+        augmentWordAlignmentsWithDict(sentence, translation, dictLookup, dictFirst);
+
+        std::vector<uint8_t> srcUsed(sentence.text.size(), 0);
+        std::vector<uint8_t> tgtUsed(translation.text.size(), 0);
+        auto markAll = [](std::vector<uint8_t>& mask, const std::vector<TextSpan>& spans) {
+            for (const auto& sp : spans) {
+                for (size_t i = sp.start; i < sp.start + sp.length && i < mask.size(); ++i) mask[i] = 1;
+            }
+        };
+        auto anyUsed = [](const std::vector<uint8_t>& mask, const std::vector<TextSpan>& spans) {
+            for (const auto& sp : spans) {
+                for (size_t i = sp.start; i < sp.start + sp.length && i < mask.size(); ++i) {
+                    if (mask[i]) return true;
+                }
+            }
+            return false;
+        };
+        for (const auto& a : dictFirst) {
+            markAll(srcUsed, a.sourceSpans);
+            markAll(tgtUsed, a.translationSpans);
+        }
+        for (const auto& a : llmResolved) {
+            if (!anyUsed(srcUsed, a.sourceSpans) && !anyUsed(tgtUsed, a.translationSpans)) {
+                markAll(srcUsed, a.sourceSpans);
+                markAll(tgtUsed, a.translationSpans);
+                dictFirst.push_back(a);
+            }
+        }
+        std::sort(dictFirst.begin(), dictFirst.end(), [](const WordAlignment& a, const WordAlignment& b) {
+            size_t sa = a.sourceSpans.empty() ? 0 : a.sourceSpans[0].start;
+            size_t sb = b.sourceSpans.empty() ? 0 : b.sourceSpans[0].start;
+            return sa < sb;
+        });
+        outAlignments = std::move(dictFirst);
+    } else {
+        outAlignments = std::move(llmResolved);
+    }
+    logInfo("AI alignment refined in " + std::to_string(static_cast<int>(elapsedMsSince(t0))) +
+            "ms (align=" + std::to_string(outAlignments.size()) + "/" + std::to_string(rawPairs.size()) +
+            (usageSummary.empty() ? "" : (", " + usageSummary)) + ")");
+    return !outAlignments.empty();
 }
 
 bool AiClient::testConnection(const std::string& endpoint,
@@ -1048,6 +1193,26 @@ AiClient::ParagraphTranslateResult AiClient::translateParagraphStream(
             res.providerLabel + (useVisionRoute ? ", vision" : ", text") +
             (streamRes.usageSummary.empty() ? "" : (", " + streamRes.usageSummary)) + ")");
     return res;
+}
+
+bool isAiEffectivelyConfigured(const AppConfig& cfg) {
+    const AiProvider prov = cfg.ai.effectiveProvider();
+    switch (prov) {
+        case AiProvider::Off:
+            return false;
+        case AiProvider::BuiltinLocal: {
+            if (!trimAscii(cfg.ai.managedLlama.modelPath).empty() || cfg.ai.managedLlama.autoStart) {
+                return true;
+            }
+            const int port = (cfg.ai.managedLlama.port > 0) ? cfg.ai.managedLlama.port : 18080;
+            return LocalRuntimeManager::isLocalPortListening(port);
+        }
+        case AiProvider::ExternalLocal:
+            return !trimAscii(cfg.ai.externalEndpoint).empty() && !trimAscii(cfg.ai.externalModel).empty();
+        case AiProvider::CloudApi:
+            return !trimAscii(cfg.ai.cloudEndpoint).empty() && !trimAscii(cfg.ai.cloudModel).empty();
+    }
+    return false;
 }
 
 } // namespace hoverdict

@@ -73,8 +73,10 @@ struct CapturedImage {
     // Cursor location in physical screen coordinates
     int cursorX = 0;
     int cursorY = 0;
-    // Monitor DPI at cursor
+    // Monitor DPI at cursor (screen-coordinate units per DIP * 96: Windows monitor DPI; macOS 96 in point space)
     uint32_t dpi = 96;
+    // Pixel density ratio of `bgra` pixels per screen coordinate unit (1.0 on Windows; 2.0 on macOS Retina)
+    float pixelScale = 1.0f;
     // Monitor bounding rects in physical screen coords
     RectI monitorRect;
     RectI workRect;
@@ -128,6 +130,22 @@ struct DictSense {
     std::string en;        // Optional concise English definition
 };
 
+struct DictRichSection {
+    std::string heading;             // e.g. "adj.", "n.", "PHRASES", "DERIVATIVES", "ORIGIN", or ""
+    std::vector<std::string> lines;  // Full formatted lines (numbered senses, ▸ examples, • sub-senses, notes)
+};
+
+struct DictSourceBlock {
+    std::string source;              // Real dictionary name (e.g. "牛津英汉汉英词典", "Oxford Dictionary of English", "ECDICT Core")
+    std::string headword;            // Headword in this dictionary (may differ, e.g. "Apple Inc." or lemma)
+    std::string phonetic;            // Phonetic / Pinyin from this dictionary
+    std::string tags;                // Optional exam / frequency tags from this dictionary
+    std::vector<DictSense> senses;   // Structured concise senses
+    std::vector<DictSense> enSenses; // Optional English senses
+    std::vector<DictRichSection> fullSections; // Complete untruncated content (all senses, examples, phrases, derivatives, origin)
+    std::string rawFallback;         // Fallback raw text when unstructured
+};
+
 struct DictEntry {
     bool found = false;
     bool aiFilledPhonetic = false; // True when phonetic was filled by LLM
@@ -137,10 +155,11 @@ struct DictEntry {
     std::string lemma;          // Non-empty if resolved via lemmatization
     std::string phonetic;       // IPA, tone-marked Pinyin, or reading (e.g. "ɪˈfemərəl" / "shén jīng")
     std::string tags;           // e.g. "CET6 · GRE"
-    std::string source;         // Dictionary name (e.g. "ECDICT", "Oxford", "CC-CEDICT")
-    std::vector<DictSense> senses;   // Primary definitions (e.g. zh for ECDICT, native for others)
+    std::string source;         // Primary dictionary name (e.g. "牛津英汉汉英词典", "ECDICT Core")
+    std::vector<DictSense> senses;   // Primary concise definitions (used for AI context & compact fallback)
     std::vector<DictSense> enSenses; // Optional English definitions (used when translate-to is non-Chinese)
     std::string rawFallback;    // Fallback raw text for unstructured StarDict/MDX
+    std::vector<DictSourceBlock> dictBlocks; // All matched dictionaries in priority order with complete content
 };
 
 struct TextSpan {
@@ -422,6 +441,11 @@ struct AppConfig {
 
     // Local dictionaries (relative to exe dir or absolute path)
     std::vector<std::string> dictionaries = { "dicts/ecdict.hdict" };
+    // Include host OS built-in dictionary when available (macOS DictionaryServices: Oxford EN-ZH, Oxford EN, Apple Dict)
+    bool useSystemDictionary = true;
+
+    // macOS trackpad native lookup gesture: "quicklook" (Three-Finger Tap / Force Click), "force_click", or "off"
+    std::string trackpadLookupGesture = "quicklook";
 
     // UI display language: "auto" (follows Windows system UI language) or explicit BCP-47 code
     // ("en", "zh-Hans", "zh-Hant", "tr", "ja", "ko", "es", "fr", "de", "ru", "ar", "pt", "it")
@@ -436,6 +460,8 @@ struct AppConfig {
 
     // Whether the first-run setup & download tutorial has been completed
     bool onboardingCompleted = false;
+    // Persisted onboarding step index (0..3) so relaunching after macOS Screen Recording grant resumes seamlessly
+    int onboardingStep = 0;
 
     // Startup behavior
     bool launchAtStartup = false;

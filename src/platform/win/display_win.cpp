@@ -87,14 +87,14 @@ uint32_t getDpiAtPoint(PointI pt) {
     return queryMonitorDpiWin(hMon);
 }
 
-CursorDisplayInfo getCursorDisplayInfo() {
-    CursorDisplayInfo info{};
-    POINT pt{};
-    GetCursorPos(&pt);
-    info.cursor = { pt.x, pt.y };
+void refreshDisplayCache() {}
 
-    HMONITOR hMon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+CursorDisplayInfo getDisplayInfoAtPoint(PointI pt) {
+    CursorDisplayInfo info{};
+    info.cursor = pt;
+    HMONITOR hMon = MonitorFromPoint({ pt.x, pt.y }, MONITOR_DEFAULTTONEAREST);
     info.dpi = queryMonitorDpiWin(hMon);
+    info.backingScale = 1.0f;
 
     MONITORINFO mi{ sizeof(mi) };
     if (hMon && GetMonitorInfoW(hMon, &mi)) {
@@ -102,6 +102,12 @@ CursorDisplayInfo getCursorDisplayInfo() {
         info.workRect = { mi.rcWork.left, mi.rcWork.top, mi.rcWork.right, mi.rcWork.bottom };
     }
     return info;
+}
+
+CursorDisplayInfo getCursorDisplayInfo() {
+    POINT pt{};
+    GetCursorPos(&pt);
+    return getDisplayInfoAtPoint({ pt.x, pt.y });
 }
 
 WordHighlightAnchor captureWordHighlightAnchor(const CapturedImage& capInfo, const RectI& wordRect) {

@@ -123,6 +123,16 @@ std::string defaultLlamaServerRelPath() {
 
 std::string detectSystemUiLanguageCode() {
     @autoreleasepool {
+        // Read the global OS language list first so choosing "auto" always reflects macOS System Settings
+        // even if the app previously stored an explicit per-app AppleLanguages override.
+        NSDictionary* globalDom = [[NSUserDefaults standardUserDefaults] persistentDomainForName:NSGlobalDomain];
+        id globalLangs = globalDom[@"AppleLanguages"];
+        if ([globalLangs isKindOfClass:[NSArray class]]) {
+            NSArray* arr = (NSArray*)globalLangs;
+            if (arr.count > 0 && [arr[0] isKindOfClass:[NSString class]] && [arr[0] length] > 0) {
+                return std::string([(NSString*)arr[0] UTF8String]);
+            }
+        }
         NSArray<NSString*>* langs = [NSLocale preferredLanguages];
         if (langs.count > 0 && langs[0].length > 0) {
             return std::string([langs[0] UTF8String]);

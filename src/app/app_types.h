@@ -49,6 +49,7 @@ struct UiEvent {
         OfflineReady,
         LookupMissed,
         AiResult,
+        AiAlignments,
         AiDone,
         ParagraphStarted,
         ParagraphChunk,
@@ -67,6 +68,7 @@ struct UiEvent {
     std::unique_ptr<OfflinePayload> offline;
     std::unique_ptr<AiPayload> ai;
     std::unique_ptr<ParagraphStartPayload> paragraph;
+    std::vector<WordAlignment> alignments;
 };
 
 struct AiStatusLabel {

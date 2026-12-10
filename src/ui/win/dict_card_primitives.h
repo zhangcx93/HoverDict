@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ui/dict_view_model.h"
 #include "ui/win/design_system.h"
 
 #include <d2d1.h>
@@ -123,21 +124,53 @@ struct DictTextFormats {
     void reset();
 };
 
-// Shared POS-aligned dictionary sense list layout & renderer.
+// Shared POS-aligned compact multi-dictionary layout & renderer (backed by cross-platform ui::DictCardModel).
 struct SenseRowLayout {
+    DictLineKind kind = DictLineKind::Definition;
     std::string pos;
     Microsoft::WRL::ComPtr<IDWriteTextLayout> posLay;
     Microsoft::WRL::ComPtr<IDWriteTextLayout> defLay;
+    float relX = 0.0f;
+    float posX = 0.0f;
     float relY = 0.0f;
     float h = 0.0f;
 };
 
-struct DictSenseBlock {
+struct DictBlockVisual {
+    size_t blockIndex = 0;
+    bool drawCardBg = false;
+    RectF cardRect{};
+    float posColW = 0.0f;
+    bool hasFooter = false;
+    float footerY = 0.0f;
+    bool canExpand = false;
+    Microsoft::WRL::ComPtr<IDWriteTextLayout> sourceLay;
+    Microsoft::WRL::ComPtr<IDWriteTextLayout> toggleLay;
+    RectF toggleRect{};
     std::vector<SenseRowLayout> rows;
+};
+
+struct DictSenseBlock {
+    std::vector<DictBlockVisual> blocks;
+    std::vector<SenseRowLayout> rows; // Mirrors flattened rows for legacy checks
     float posColW = 0.0f;
     float totalH = 0.0f;
 
-    void clear() { rows.clear(); posColW = 0.0f; totalH = 0.0f; }
+    void clear() { blocks.clear(); rows.clear(); posColW = 0.0f; totalH = 0.0f; }
+    bool empty() const { return blocks.empty() && rows.empty(); }
+
+    bool buildFromModel(IDWriteFactory* dwrite,
+                        const DictCardModel& model,
+                        IDWriteTextFormat* fmtBadge,
+                        IDWriteTextFormat* fmtDef,
+                        IDWriteTextFormat* fmtMeta,
+                        float availW,
+                        float posGap,
+                        float rowGap,
+                        float lineDef,
+                        float minPosW,
+                        float maxPosW,
+                        float posPad);
 
     bool build(IDWriteFactory* dwrite,
                const DictEntry& dict,
@@ -153,6 +186,23 @@ struct DictSenseBlock {
                float posPad,
                size_t maxSenses,
                bool includeRawFallback);
+
+    void offsetY(float dy);
+
+    int hitTestToggle(float relX, float relY) const;
+
+    void draw(ID2D1RenderTarget* rt,
+              float originX,
+              float originY,
+              float posGap,
+              float fontBadge,
+              float fontDef,
+              float pillH,
+              float minPosW,
+              float posPad,
+              bool dark,
+              const UiPalette& pal,
+              int hoveredToggleBlock = -1) const;
 
     void draw(ID2D1RenderTarget* rt,
               float originX,

@@ -482,6 +482,51 @@ void testWordHighlightCoreAndContentLoss() {
     EXPECT_TRUE(evaluateWordContentMatch(refSig, extractWordContentSignature(makeSyntheticWordImg(160, 70, 20, 24, 34, 242, 245, 252, wordB), wordScreen)).verdict != ContentMatchVerdict::Intact);
     EXPECT_EQ(evaluateWordContentMatch(refSig, extractWordContentSignature(makeSyntheticWordImg(160, 70, 22, 26, 36, 22, 26, 36, {}), wordScreen)).verdict, ContentMatchVerdict::Lost);
 
+    // Retina pixelScale=2.0 coordinate consistency (screen coords in macOS global points with dpi=96,
+    // pixel buffer at full 2x Retina resolution): backdrop, content signature, & stroke geometry must align cleanly.
+    {
+        CapturedImage retImg;
+        retImg.screenX = 100;
+        retImg.screenY = 100;
+        retImg.cursorX = 160;
+        retImg.cursorY = 130;
+        retImg.dpi = 96;
+        retImg.pixelScale = 2.0f;
+        retImg.width = 240;  // 120 pt * 2x
+        retImg.height = 120; // 60 pt * 2x
+        retImg.bgra.assign(static_cast<size_t>(retImg.width) * retImg.height * 4, 255);
+        // Paint dark backdrop (22, 26, 36) everywhere, and bright glyph bars around point rect (140..180, 122..138)
+        for (int y = 0; y < retImg.height; ++y) {
+            for (int x = 0; x < retImg.width; ++x) {
+                size_t idx = (static_cast<size_t>(y) * retImg.width + x) * 4;
+                retImg.bgra[idx + 0] = 36; retImg.bgra[idx + 1] = 26; retImg.bgra[idx + 2] = 22; retImg.bgra[idx + 3] = 255;
+            }
+        }
+        // Point rect {140, 122, 180, 138} maps to pixel rect {80..160, 44..76} inside retImg!
+        for (int py = 50; py < 70; ++py) {
+            for (int px = 90; px < 150; px += 8) {
+                for (int dx = 0; dx < 3; ++dx) {
+                    size_t idx = (static_cast<size_t>(py) * retImg.width + (px + dx)) * 4;
+                    retImg.bgra[idx + 0] = 245; retImg.bgra[idx + 1] = 245; retImg.bgra[idx + 2] = 245; retImg.bgra[idx + 3] = 255;
+                }
+            }
+        }
+        RectI wordPts{ 140, 122, 180, 138 };
+        WordBackdropStyle rBg = analyzeWordBackdrop(retImg, wordPts);
+        EXPECT_TRUE(rBg.isDarkBackdrop);
+
+        WordContentSignature rSig = extractWordContentSignature(retImg, wordPts);
+        EXPECT_TRUE(rSig.valid && rSig.stdLum > 20.0f && rSig.inkPolarity > 0.5f);
+        EXPECT_TRUE(rSig.sampleRect.left >= 136 && rSig.sampleRect.right <= 184);
+
+        NaturalStrokeSpec rStroke = buildNaturalStrokeSpec(wordPts, { 0, 0, 1440, 900 }, retImg.dpi);
+        EXPECT_TRUE(rStroke.valid && rStroke.surfaceWidthPx > wordPts.width() && rStroke.surfaceWidthPx < 120);
+
+        PopupPlacement rPl = computePopupPlacement(wordPts, { 0, 0, 1440, 900 }, { 0, 25, 1440, 860 },
+                                                   false, retImg.dpi, 396.0f, 96.0f, 440.0f, 150.0f);
+        EXPECT_TRUE(rPl.placedBelow && rPl.cardTopPx >= wordPts.bottom && rPl.maxExpandHeightDip >= 440.0f);
+    }
+
     std::wstring cfgPath = tempTestDirW() + L"hoverdict_hl_cfg_test.json";
     AppConfig defCfg; EXPECT_TRUE(defCfg.highlightPickedWord);
     defCfg.highlightPickedWord = false; EXPECT_TRUE(saveConfig(cfgPath, defCfg));

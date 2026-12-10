@@ -133,6 +133,51 @@ std::string buildPromptExampleJson(const std::string& targetLang) {
            "\"alignments\":[{\"s\":\"<verbatim source word/minimal phrase>\",\"t\":\"<verbatim translated word/minimal phrase>\"}]}";
 }
 
+std::string buildLocalHoverSystemPrompt(const std::string& targetLang,
+                                        bool hasImage,
+                                        const std::string& sourceHintLine) {
+    std::string ex;
+    if (const auto* r = matchPromptExampleRow(targetLang)) {
+        ex = std::string("{\"word\":\"") + r->ex1Word +
+             "\",\"phonetic\":\"\",\"lemma\":\"\",\"dict_def\":\"\",\"context_meaning\":\"" + r->ex1Meaning +
+             "\",\"in_sentence\":true,\"sentence\":\"" + r->ex1Sent +
+             "\",\"translation\":\"" + r->ex1Trans +
+             "\",\"highlight_in_translation\":\"" + r->ex1Hl + "\"}";
+    } else {
+        ex = "{\"word\":\"resilient\",\"phonetic\":\"\",\"lemma\":\"\",\"dict_def\":\"\","
+             "\"context_meaning\":\"<concise meaning in " + targetLang + ">\",\"in_sentence\":true,"
+             "\"sentence\":\"She remained [[resilient]] despite the setback.\","
+             "\"translation\":\"<natural " + targetLang + " translation with [[target phrase ONLY]]>\",\"highlight_in_translation\":\"<target phrase>\"}";
+    }
+
+    std::string p;
+    if (hasImage) {
+        p = "You are a fast, precise multilingual visual hover dictionary. "
+            "The screenshot has 3 panels: top=screen context with hollow red ring at cursor, "
+            "bottom-left=magnified cursor line with red border arrows, bottom-right=red-framed close-up of the exact hovered word/glyph. " +
+            sourceHintLine + "\n"
+            "Output ONLY valid minified JSON with keys in order: "
+            "word, phonetic, lemma, dict_def, context_meaning, in_sentence, sentence, translation, highlight_in_translation.\n"
+            "Rules:\n"
+            "1) word: read exact characters from the bottom-right red-framed close-up and bottom-left magnified strip FIRST (trust pixels over any OCR hint; preserve diacritics/surface form; for CJK extract natural 1-4 char term; set \"\" if no readable word at cursor).\n";
+    } else {
+        p = "You are a fast, precise multilingual hover dictionary. "
+            "Output ONLY valid minified JSON with keys in order: "
+            "word, phonetic, lemma, dict_def, context_meaning, in_sentence, sentence, translation, highlight_in_translation.\n"
+            "Rules:\n"
+            "1) word: exact hovered source word.\n";
+    }
+    p += "2) Leave phonetic, lemma, and dict_def as \"\" if offline dictionary already covers them "
+         "(otherwise fill IPA or Unicode tone-marked Pinyin, base lemma if inflected, and 1 concise POS+meaning line in " + targetLang + ").\n"
+         "3) context_meaning: ultra-concise 1-line " + targetLang + " meaning specific to THIS exact scene/context (no filler).\n"
+         "4) If the word is inside a real sentence: set in_sentence=true; `sentence` MUST keep the EXACT ORIGINAL source-language sentence verbatim (NEVER translate `sentence`), trimming unrelated headings/UI noise and wrapping ONLY the hovered word in [[...]]; "
+         "`translation` is a natural, complete " + targetLang + " translation of `sentence` wrapping ONLY the target word's counterpart in [[...]]; "
+         "`highlight_in_translation` is that exact translated substring without brackets.\n"
+         "5) If standalone UI button/menu/tab/icon/heading (NOT a sentence): set in_sentence=false, sentence=\"\", translation=\"\", highlight_in_translation=\"\".\n"
+         "Example: " + ex;
+    return p;
+}
+
 std::string buildSentenceCleanupPromptRule(bool hasImage) {
     if (hasImage) {
         return "Sentence boundary cleanup: any OCR draft excerpt is a rough automated capture and often attaches extra leading/trailing text from adjacent headings/titles, author names, @handles, timestamps, engagement counts, UI buttons/links/badges (e.g. \"Show more\", \"Translate post\"), bullet prefixes, or neighboring unrelated lines/paragraphs. "

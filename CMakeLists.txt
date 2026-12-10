@@ -29,7 +29,7 @@ include(CTest)
 add_library(miniz_core STATIC
     third_party/miniz/miniz.c
 )
-target_include_directories(miniz_core PUBLIC third_party/miniz)
+target_include_directories(miniz_core SYSTEM PUBLIC third_party/miniz)
 target_compile_definitions(miniz_core PUBLIC
     MINIZ_NO_ARCHIVE_APIS
     MINIZ_NO_ARCHIVE_WRITING_APIS
@@ -54,6 +54,7 @@ set(HOVERDICT_CORE_SHARED_SOURCES
     src/dict/stardict_reader.cpp
     src/dict/mdx_reader.cpp
     src/dict/dict_manager.cpp
+    src/dict/system_dict_parser.cpp
     src/dict/dict_catalog.cpp
     src/dict/hdict_builder.cpp
     src/dict/dict_downloader.cpp
@@ -75,6 +76,7 @@ set(HOVERDICT_CORE_SHARED_SOURCES
     src/ai/model_manager.cpp
     src/ai/model_downloader.cpp
     src/app/lookup_orchestrator.cpp
+    src/ui/dict_view_model.cpp
     src/ui/popup_layout.cpp
     src/ui/word_highlight_core.cpp
 )
@@ -102,6 +104,7 @@ elseif(APPLE)
         src/platform/macos/glyph_rasterizer_mac.mm
         src/platform/macos/startup_mac.mm
         src/platform/macos/display_mac.mm
+        src/dict/macos/system_dict_mac.mm
         src/ai/macos/http_client_mac.mm
         src/input/macos/hotkey_monitor_mac.mm
     )
@@ -143,6 +146,7 @@ elseif(APPLE)
         src/platform/macos/glyph_rasterizer_mac.mm
         src/platform/macos/startup_mac.mm
         src/platform/macos/display_mac.mm
+        src/dict/macos/system_dict_mac.mm
         src/ai/macos/http_client_mac.mm
         src/input/macos/hotkey_monitor_mac.mm
         PROPERTIES COMPILE_OPTIONS "-fobjc-arc"
@@ -150,6 +154,7 @@ elseif(APPLE)
     target_link_libraries(hoverdict_core PUBLIC
         "-framework Foundation"
         "-framework AppKit"
+        "-framework CoreServices"
         "-framework CoreGraphics"
         "-framework CoreText"
         "-framework ImageIO"
@@ -249,6 +254,7 @@ if(HOVERDICT_BUILD_APP)
     elseif(APPLE)
         set(HOVERDICT_MAC_RESOURCES
             resources/macos/AppIcon.icns
+            resources/macos/tray-template.png
         )
         set_source_files_properties(${HOVERDICT_MAC_RESOURCES} PROPERTIES
             MACOSX_PACKAGE_LOCATION "Resources"
@@ -257,18 +263,30 @@ if(HOVERDICT_BUILD_APP)
         add_executable(HoverDict MACOSX_BUNDLE
             src/app/macos/main_mac.mm
             src/capture/macos/screen_capture_mac.mm
+            src/ocr/macos/ax_word_picker.mm
             src/ocr/macos/vision_ocr.mm
             src/audio/macos/tts_engine_mac.mm
-            src/ui/macos/macos_presenters.mm
+            src/ui/macos/macos_popup_panel.mm
+            src/ui/macos/macos_word_highlight.mm
+            src/ui/macos/macos_region_overlay.mm
+            src/ui/macos/macos_main_window.mm
+            src/ui/macos/macos_settings_window.mm
+            src/ui/macos/macos_onboarding_window.mm
             ${HOVERDICT_MAC_RESOURCES}
         )
 
         set_source_files_properties(
             src/app/macos/main_mac.mm
             src/capture/macos/screen_capture_mac.mm
+            src/ocr/macos/ax_word_picker.mm
             src/ocr/macos/vision_ocr.mm
             src/audio/macos/tts_engine_mac.mm
-            src/ui/macos/macos_presenters.mm
+            src/ui/macos/macos_popup_panel.mm
+            src/ui/macos/macos_word_highlight.mm
+            src/ui/macos/macos_region_overlay.mm
+            src/ui/macos/macos_main_window.mm
+            src/ui/macos/macos_settings_window.mm
+            src/ui/macos/macos_onboarding_window.mm
             PROPERTIES COMPILE_OPTIONS "-fobjc-arc"
         )
 
@@ -284,6 +302,10 @@ if(HOVERDICT_BUILD_APP)
             "-framework AppKit"
             "-framework Foundation"
             "-framework CoreGraphics"
+            "-framework CoreMedia"
+            "-framework CoreVideo"
+            "-framework QuartzCore"
+            "-framework ScreenCaptureKit"
             "-framework Vision"
             "-framework AVFoundation"
         )
@@ -346,7 +368,7 @@ if(HOVERDICT_BUILD_TESTS AND BUILD_TESTING)
         target_compile_options(hoverdict_tests PRIVATE /W3 /EHsc /utf-8 /permissive-)
         target_link_options(hoverdict_tests PRIVATE $<$<CONFIG:Release>:/LTCG>)
     elseif(APPLE)
-        target_compile_options(hoverdict_tests PRIVATE -Wall -Wextra -Wno-unused-parameter)
+        target_compile_options(hoverdict_tests PRIVATE -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers)
     endif()
 
     add_test(NAME hoverdict_core_tests COMMAND hoverdict_tests)

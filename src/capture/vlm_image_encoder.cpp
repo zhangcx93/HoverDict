@@ -258,9 +258,13 @@ bool IScreenCapture::encodeRoiWithCursorMarkerJpeg(const CapturedImage& img,
                                                   int cursorWordHeightPx) {
     if (!img.valid()) return false;
 
-    const float dpiScale = std::max(1.0f, static_cast<float>(img.dpi) / 96.0f);
-    const int cursorImgX = img.cursorX - img.screenX;
-    const int cursorImgY = img.cursorY - img.screenY;
+    const float pxScale = std::max(1.0f, img.pixelScale);
+    const float dpiScale = std::max(1.0f, static_cast<float>(img.dpi) / 96.0f) * pxScale;
+    const int cursorImgX = static_cast<int>(std::lround((img.cursorX - img.screenX) * pxScale));
+    const int cursorImgY = static_cast<int>(std::lround((img.cursorY - img.screenY) * pxScale));
+    const int scaledWordHeightPx = (cursorWordHeightPx > 0)
+        ? static_cast<int>(std::lround(cursorWordHeightPx * pxScale))
+        : 0;
 
     RectI crop{ 0, 0, img.width, img.height };
     if (cropMode == VlmCropMode::ProseParagraph && focusScreenRect && !focusScreenRect->empty()) {
@@ -268,10 +272,14 @@ bool IScreenCapture::encodeRoiWithCursorMarkerJpeg(const CapturedImage& img,
         const int padY = static_cast<int>(std::round(72.0f * dpiScale));
         const int minCurX = static_cast<int>(std::round(360.0f * dpiScale));
         const int minCurY = static_cast<int>(std::round(200.0f * dpiScale));
-        int fL = std::min(focusScreenRect->left - img.screenX - padX, cursorImgX - minCurX);
-        int fT = std::min(focusScreenRect->top - img.screenY - padY, cursorImgY - minCurY);
-        int fR = std::max(focusScreenRect->right - img.screenX + padX, cursorImgX + minCurX);
-        int fB = std::max(focusScreenRect->bottom - img.screenY + padY, cursorImgY + minCurY);
+        const int focusL = static_cast<int>(std::floor((focusScreenRect->left - img.screenX) * pxScale));
+        const int focusT = static_cast<int>(std::floor((focusScreenRect->top - img.screenY) * pxScale));
+        const int focusR = static_cast<int>(std::ceil((focusScreenRect->right - img.screenX) * pxScale));
+        const int focusB = static_cast<int>(std::ceil((focusScreenRect->bottom - img.screenY) * pxScale));
+        int fL = std::min(focusL - padX, cursorImgX - minCurX);
+        int fT = std::min(focusT - padY, cursorImgY - minCurY);
+        int fR = std::max(focusR + padX, cursorImgX + minCurX);
+        int fB = std::max(focusB + padY, cursorImgY + minCurY);
         crop.left   = std::clamp(fL, 0, img.width - 1);
         crop.top    = std::clamp(fT, 0, img.height - 1);
         crop.right  = std::clamp(fR, crop.left + 1, img.width);
@@ -280,10 +288,10 @@ bool IScreenCapture::encodeRoiWithCursorMarkerJpeg(const CapturedImage& img,
         RectI bounds{ 0, 0, img.width, img.height };
         if (img.context.surfaceKind == "window" && !img.context.targetWindowRect.empty()) {
             RectI wr{
-                std::max(0, img.context.targetWindowRect.left - img.screenX),
-                std::max(0, img.context.targetWindowRect.top - img.screenY),
-                std::min(img.width, img.context.targetWindowRect.right - img.screenX),
-                std::min(img.height, img.context.targetWindowRect.bottom - img.screenY)
+                std::max(0, static_cast<int>(std::floor((img.context.targetWindowRect.left - img.screenX) * pxScale))),
+                std::max(0, static_cast<int>(std::floor((img.context.targetWindowRect.top - img.screenY) * pxScale))),
+                std::min(img.width, static_cast<int>(std::ceil((img.context.targetWindowRect.right - img.screenX) * pxScale))),
+                std::min(img.height, static_cast<int>(std::ceil((img.context.targetWindowRect.bottom - img.screenY) * pxScale)))
             };
             const int minAppW = static_cast<int>(std::round(420.0f * dpiScale));
             const int minAppH = static_cast<int>(std::round(260.0f * dpiScale));
@@ -374,14 +382,14 @@ bool IScreenCapture::encodeRoiWithCursorMarkerJpeg(const CapturedImage& img,
             // Bottom-right panel: UNOCCLUDED square close-up centered directly on the hovered character/word,
             // adaptively sized so both small 12-16px UI text and large 50-75px stylized video glyphs render cleanly.
             int desiredSrcBox = static_cast<int>(std::round(58.0f * dpiScale));
-            if (cursorWordHeightPx > 0) {
+            if (scaledWordHeightPx > 0) {
                 const int smallCutoff = static_cast<int>(std::round(24.0f * dpiScale));
-                if (cursorWordHeightPx <= smallCutoff) {
-                    desiredSrcBox = std::clamp(static_cast<int>(std::round(cursorWordHeightPx * 3.4)),
+                if (scaledWordHeightPx <= smallCutoff) {
+                    desiredSrcBox = std::clamp(static_cast<int>(std::round(scaledWordHeightPx * 3.4)),
                                                static_cast<int>(std::round(40.0f * dpiScale)),
                                                static_cast<int>(std::round(68.0f * dpiScale)));
                 } else {
-                    desiredSrcBox = std::clamp(static_cast<int>(std::round(cursorWordHeightPx * 1.75)),
+                    desiredSrcBox = std::clamp(static_cast<int>(std::round(scaledWordHeightPx * 1.75)),
                                                static_cast<int>(std::round(58.0f * dpiScale)),
                                                static_cast<int>(std::round(132.0f * dpiScale)));
                 }

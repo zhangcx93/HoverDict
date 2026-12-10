@@ -20,6 +20,10 @@ public:
                                            const AppConfig& cfg) = 0;
     virtual void applyAiResult(uint64_t requestId, const AiExplainResult& ai,
                                const DictEntry* correctedDict = nullptr) = 0;
+    virtual void updateAiAlignments(uint64_t requestId, const std::vector<WordAlignment>& alignments) {
+        (void)requestId;
+        (void)alignments;
+    }
     virtual void finishAiPending(uint64_t requestId, bool hideIfBlank = false,
                                  const std::string& errorMessage = "") = 0;
 

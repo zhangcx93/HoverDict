@@ -4,6 +4,7 @@
 #include "dict/mdx_reader.h"
 #include "dict/phonetic_utils.h"
 #include "dict/stardict_reader.h"
+#include "dict/system_dict.h"
 #include "common/log.h"
 #include "common/utf8.h"
 
@@ -64,17 +65,52 @@ bool lookupBuiltinFallback(const std::string& lowerKey, DictEntry& out) {
 
 } // namespace
 
-void DictManager::loadFromPaths(const std::vector<std::string>& paths) {
+void DictManager::loadFromPaths(const std::vector<std::string>& paths,
+                                bool includeSystemDict,
+                                const std::string& accent) {
     auto next = std::make_shared<SlotList>();
     auto tryLoad = [&](auto reader, const char* fmt, const std::string& p, const std::wstring& wp) {
         if (reader->open(wp)) next->push_back({ fmt, p, std::move(reader) });
         else logWarn(std::string("Could not open ") + fmt + ": " + p);
     };
+    auto logSystemDicts = []() {
+        auto names = listActiveSystemDictionaryNames();
+        if (names.empty()) {
+            logInfo("Enabled macOS System Dictionary (DictionaryServices)");
+        } else {
+            std::string joined;
+            for (size_t k = 0; k < names.size(); ++k) {
+                if (k > 0) joined += ", ";
+                joined += names[k];
+            }
+            logInfo("Enabled macOS System Dictionary (" + std::to_string(names.size()) + " active: " + joined + ")");
+        }
+    };
+    bool hasExplicitSystem = false;
     for (const auto& p : paths) {
+        if (isMacSystemDictToken(p)) {
+            if (!hasExplicitSystem && isSystemDictAvailable()) {
+                if (auto sys = createSystemDictReader(accent)) {
+                    logSystemDicts();
+                    next->push_back({ "System", p, std::move(sys) });
+                    hasExplicitSystem = true;
+                }
+            }
+            continue;
+        }
         std::wstring wp = resolvePathW(p);
         if (endsWithI(p, ".hdict"))    tryLoad(std::make_unique<HdictReader>(), "HDICT", p, wp);
         else if (endsWithI(p, ".ifo")) tryLoad(std::make_unique<StarDictReader>(), "StarDict", p, wp);
         else if (endsWithI(p, ".mdx")) tryLoad(std::make_unique<MdxReader>(), "MDict", p, wp);
+    }
+
+    if (includeSystemDict && !hasExplicitSystem && isSystemDictAvailable()) {
+        if (auto sys = createSystemDictReader(accent)) {
+            // Place macOS System Dictionary (all active OS dictionaries) at front so definitions
+            // stay rich and multilingual, while still combining with bundled dictionaries like ECDICT.
+            logSystemDicts();
+            next->insert(next->begin(), { "System", kMacSystemDictToken, std::move(sys) });
+        }
     }
 
     std::shared_ptr<const SlotList> old;
@@ -91,24 +127,96 @@ std::shared_ptr<const DictManager::SlotList> DictManager::snapshotSlots() const 
 }
 
 bool DictManager::lookupExactAcrossDicts(const SlotList& slots, const std::string& lowerKey, DictEntry& out) const {
+    auto appendBlocksFrom = [](DictEntry& dst, const DictEntry& src) {
+        auto pushUnique = [&](DictSourceBlock blk) {
+            if (blk.fullSections.empty() && blk.senses.empty() && blk.rawFallback.empty()) return;
+            for (const auto& existing : dst.dictBlocks) {
+                if (existing.source == blk.source && existing.headword == blk.headword) return;
+            }
+            dst.dictBlocks.push_back(std::move(blk));
+        };
+        if (!src.dictBlocks.empty()) {
+            for (const auto& blk : src.dictBlocks) pushUnique(blk);
+        } else {
+            DictSourceBlock blk;
+            blk.source = src.source;
+            blk.headword = src.headword;
+            blk.phonetic = src.phonetic;
+            blk.tags = src.tags;
+            blk.senses = src.senses;
+            blk.enSenses = src.enSenses;
+            blk.rawFallback = src.rawFallback;
+            pushUnique(std::move(blk));
+        }
+    };
+
+    bool anyFound = false;
     for (size_t i = 0; i < slots.size(); ++i) {
-        if (!slots[i].reader || !slots[i].reader->lookupExact(lowerKey, out)) continue;
-        // If a higher-priority dictionary (e.g. FreeDict StarDict) has definitions but no phonetic,
-        // borrow the phonetic from a lower-priority dictionary (e.g. ECDICT) for the same exact key.
-        if (isMissingOrStubPhonetic(out.phonetic, out.headword)) {
-            for (size_t j = i + 1; j < slots.size(); ++j) {
-                if (!slots[j].reader) continue;
-                DictEntry aux;
-                if (slots[j].reader->lookupExact(lowerKey, aux) &&
-                    !isMissingOrStubPhonetic(aux.phonetic, out.headword)) {
-                    out.phonetic = std::move(aux.phonetic);
-                    break;
+        if (!slots[i].reader) continue;
+        std::vector<DictEntry> hits;
+        if (!slots[i].reader->lookupAllExact(lowerKey, hits) || hits.empty()) continue;
+
+        for (auto& h : hits) {
+            if (!anyFound) {
+                std::vector<DictSourceBlock> initialBlocks = std::move(h.dictBlocks);
+                out = std::move(h);
+                out.dictBlocks.clear();
+                if (!initialBlocks.empty()) {
+                    for (auto& blk : initialBlocks) {
+                        if (!blk.fullSections.empty() || !blk.senses.empty() || !blk.rawFallback.empty()) {
+                            out.dictBlocks.push_back(std::move(blk));
+                        }
+                    }
+                } else {
+                    appendBlocksFrom(out, out);
+                }
+                anyFound = true;
+            } else {
+                if (isMissingOrStubPhonetic(out.phonetic, out.headword) &&
+                    !isMissingOrStubPhonetic(h.phonetic, out.headword)) {
+                    out.phonetic = h.phonetic;
+                }
+                if (out.tags.empty() && !h.tags.empty()) {
+                    out.tags = h.tags;
+                }
+                appendBlocksFrom(out, h);
+            }
+        }
+    }
+
+    if (anyFound) {
+        // If primary hit had a lemma (e.g. "sinicizing" -> "Sinicize"), also borrow missing phonetic/tags
+        // or secondary dictionary hits on that lemma if none matched the exact inflected key.
+        const bool needPhon = isMissingOrStubPhonetic(out.phonetic, out.headword);
+        const bool needTags = out.tags.empty();
+        if ((needPhon || needTags) && !out.lemma.empty()) {
+            std::string lemmaKey = toLowerUtf8(out.lemma, false);
+            if (!lemmaKey.empty() && lemmaKey != lowerKey) {
+                for (size_t j = 0; j < slots.size(); ++j) {
+                    if (!slots[j].reader) continue;
+                    DictEntry aux;
+                    if (!slots[j].reader->lookupExact(lemmaKey, aux)) continue;
+                    if (isMissingOrStubPhonetic(out.phonetic, out.headword) &&
+                        !isMissingOrStubPhonetic(aux.phonetic, out.headword)) {
+                        out.phonetic = std::move(aux.phonetic);
+                    }
+                    if (out.tags.empty() && !aux.tags.empty()) {
+                        out.tags = std::move(aux.tags);
+                    }
+                    if (!isMissingOrStubPhonetic(out.phonetic, out.headword) && !out.tags.empty()) {
+                        break;
+                    }
                 }
             }
         }
         return true;
     }
-    return slots.empty() && lookupBuiltinFallback(lowerKey, out);
+
+    if (slots.empty() && lookupBuiltinFallback(lowerKey, out)) {
+        appendBlocksFrom(out, out);
+        return true;
+    }
+    return false;
 }
 
 DictEntry DictManager::lookup(const std::string& rawWord) const {
@@ -140,6 +248,7 @@ DictEntry DictManager::lookup(const std::string& rawWord) const {
             if (hit.enSenses.empty()) hit.enSenses = baseHit.enSenses;
             hit.lemma = baseHit.headword;
             if (hit.phonetic.empty()) hit.phonetic = baseHit.phonetic;
+            if (!baseHit.dictBlocks.empty()) hit.dictBlocks = baseHit.dictBlocks;
         }
     };
 
@@ -177,6 +286,26 @@ std::vector<DictManager::LoadedDictInfo> DictManager::loadedInfo() const {
                         s.reader ? s.reader->entryCount() : 0, s.path });
     }
     return out;
+}
+
+bool DictManager::hasSystemDictionary() const {
+    auto slots = snapshotSlots();
+    for (const auto& s : *slots) {
+        if (s.format == "System") return true;
+    }
+    return false;
+}
+
+bool DictManager::hasLocalOfflineEntry(const std::string& rawWord) const {
+    auto slots = snapshotSlots();
+    std::string key = toLowerUtf8(trimAscii(rawWord), false);
+    if (key.empty()) return false;
+    DictEntry tmp;
+    for (const auto& s : *slots) {
+        if (s.format == "System" || !s.reader) continue;
+        if (s.reader->lookupExact(key, tmp)) return true;
+    }
+    return false;
 }
 
 } // namespace hoverdict

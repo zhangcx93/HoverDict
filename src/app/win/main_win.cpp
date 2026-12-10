@@ -290,6 +290,7 @@ private:
                 case UiEvent::Kind::OfflineReady: lookup_.handleOfflineReady(std::move(ev.offline)); break;
                 case UiEvent::Kind::LookupMissed: lookup_.handleLookupMissed(ev.requestId, ev.flag); break;
                 case UiEvent::Kind::AiResult:     lookup_.handleAiResult(std::move(ev.ai)); break;
+                case UiEvent::Kind::AiAlignments: lookup_.handleAiAlignments(ev.requestId, std::move(ev.alignments)); break;
                 case UiEvent::Kind::AiDone:       lookup_.handleAiDone(ev.requestId, ev.flag, ev.text); break;
                 case UiEvent::Kind::ParagraphStarted: lookup_.handleParagraphStarted(std::move(ev.paragraph)); break;
                 case UiEvent::Kind::ParagraphChunk:   lookup_.handleParagraphChunk(ev.requestId, ev.text); break;
@@ -319,6 +320,10 @@ private:
                 initDictPtr = &initDict;
             }
             AiExplainResult res = AiClient::explainOrTranslateText(job.cfgSnap, job.query, job.cancelFlag.get(), initDictPtr);
+            if (res.ok && res.hasSentence()) {
+                augmentWordAlignmentsWithDict(res.sentence, res.translation,
+                    [this](const std::string& w) { return dictMgr_.lookup(w); }, res.alignments);
+            }
             if ((!job.cancelFlag || !job.cancelFlag->load(std::memory_order_acquire)) && !stop.load(std::memory_order_acquire)) {
                 auto payload = std::make_unique<AiPayload>();
                 payload->requestId = job.reqId;

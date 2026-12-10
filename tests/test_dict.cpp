@@ -9,6 +9,8 @@
 #include "dict/mdx_reader.h"
 #include "dict/phonetic_utils.h"
 #include "dict/stardict_reader.h"
+#include "dict/system_dict.h"
+#include "ui/dict_view_model.h"
 
 #include <miniz.h>
 #include <atomic>
@@ -324,6 +326,10 @@ void testDictDownloaderBuilders() {
         EXPECT_TRUE(borrowed.found);
         EXPECT_EQ(borrowed.source, std::string("Custom-NoPhon"));
         EXPECT_TRUE(!borrowed.phonetic.empty());
+        // Multi-dictionary lookup returns ALL matched dictionaries in priority order
+        EXPECT_EQ(borrowed.dictBlocks.size(), static_cast<size_t>(2));
+        EXPECT_EQ(borrowed.dictBlocks[0].source, std::string("Custom-NoPhon"));
+        EXPECT_EQ(borrowed.dictBlocks[1].source, std::string("ECDICT Core"));
     }
     removeFileIfExistsW(legacyCeHdict);
     removeFileIfExistsW(noPhonDict);
@@ -458,5 +464,163 @@ void testDictDownloaderBuilders() {
         EXPECT_TRUE(localizedDictLanguageName(UiLang::En, sc).size() > 3);
         EXPECT_TRUE(localizedDictLanguageName(UiLang::ZhHans, sc).size() > 3);
         EXPECT_TRUE(localizedDictLanguageName(UiLang::Tr, sc).size() > 3);
+    }
+
+    // macOS System Dictionary parser tests (cross-platform pure C++)
+    {
+        DictEntry e1;
+        const std::string oxfordEnZh =
+            "ephemeral | BrE \xC9\xAA\xCB\x88""f\xC9\x9B""m(\xC9\x99)r(\xC9\x99)l, AmE \xC9\x99\xCB\x88""f\xC9\x9B""m\xC9\x99""r\xC9\x99""l | "
+            "adjective \xE2\x91\xA0 figurative (short-lived) \xE7\x9F\xAD\xE6\x9A\x82\xE7\x9A\x84 du\xC7\x8E""nz\xC3\xA0""n de "
+            "\xE2\x80\xB9""pleasures\xE2\x80\xBA\xE2\x91\xA1 Botany \xE7\x9F\xAD\xE7\x94\x9F\xE7\x9A\x84 du\xC7\x8E""nsh\xC4\x93""ng de";
+        EXPECT_TRUE(parseMacSystemDictDefinition("ephemeral", oxfordEnZh, "us", e1));
+        EXPECT_TRUE(e1.found);
+        EXPECT_EQ(e1.headword, std::string("ephemeral"));
+        EXPECT_TRUE(e1.lemma.empty());
+        EXPECT_EQ(e1.phonetic, std::string("\xC9\x99\xCB\x88""f\xC9\x9B""m\xC9\x99""r\xC9\x99""l"));
+        EXPECT_EQ(e1.senses.size(), static_cast<size_t>(1));
+        EXPECT_EQ(e1.senses[0].pos, std::string("adj."));
+        EXPECT_TRUE(e1.senses[0].zh.find("\xE7\x9F\xAD\xE6\x9A\x82\xE7\x9A\x84") != std::string::npos);
+        EXPECT_TRUE(e1.senses[0].zh.find("du\xC7\x8E") == std::string::npos); // trailing Pinyin stripped
+        // Full rich sections preserve collocations and every numbered sense untruncated
+        EXPECT_EQ(e1.dictBlocks.size(), static_cast<size_t>(1));
+        EXPECT_TRUE(!e1.dictBlocks[0].fullSections.empty());
+        EXPECT_EQ(e1.dictBlocks[0].fullSections[0].heading, std::string("adj."));
+        EXPECT_EQ(e1.dictBlocks[0].fullSections[0].lines.size(), static_cast<size_t>(2));
+        EXPECT_TRUE(e1.dictBlocks[0].fullSections[0].lines[0].find("pleasures") != std::string::npos);
+
+        // Full Oxford Dictionary of English: mid-body POS transition + DERIVATIVES + ORIGIN preserved
+        DictEntry eFullOde;
+        const std::string odeEphemeral =
+            "ephemeral | \xC9\xAA\xCB\x88""f\xC9\x9B""m(\xC9\x99)r(\xC9\x99)l | "
+            "adjective lasting for a very short time: fashions are ephemeral. "
+            "\xE2\x80\xA2 (chiefly of plants) having a very short life cycle: chickweed is ephemeral. "
+            "noun an ephemeral plant: ephemerals avoid drought as seeds. "
+            "DERIVATIVES ephemerality noun ephemerally adverb "
+            "ORIGIN late 16th century: from Greek ephemeros.";
+        EXPECT_TRUE(parseMacSystemDictDefinition("ephemeral", odeEphemeral, "us", eFullOde, "Oxford Dictionary of English"));
+        EXPECT_EQ(eFullOde.source, std::string("Oxford Dictionary of English"));
+        EXPECT_EQ(eFullOde.dictBlocks.size(), static_cast<size_t>(1));
+        EXPECT_EQ(eFullOde.dictBlocks[0].fullSections.size(), static_cast<size_t>(4));
+        EXPECT_EQ(eFullOde.dictBlocks[0].fullSections[0].heading, std::string("adj."));
+        EXPECT_EQ(eFullOde.dictBlocks[0].fullSections[0].lines.size(), static_cast<size_t>(2));
+        EXPECT_EQ(eFullOde.dictBlocks[0].fullSections[1].heading, std::string("n."));
+        EXPECT_EQ(eFullOde.dictBlocks[0].fullSections[2].heading, std::string("DERIVATIVES"));
+        EXPECT_EQ(eFullOde.dictBlocks[0].fullSections[3].heading, std::string("ORIGIN"));
+
+        // Full Oxford EN-ZH idioms + PHRASES splitting in ODE
+        DictEntry eIdioms;
+        const std::string oxApple =
+            "apple | BrE \xCB\x88""apl, AmE \xCB\x88\xC3\xA6""p(\xC9\x99)l | "
+            "noun (fruit) \xE8\x8B\xB9\xE6\x9E\x9C p\xC3\xAD""nggu\xC7\x92\xE2\x96\xB8 the apple of sb's eye \xE6\x8E\x8C\xE4\xB8\x8A\xE6\x98\x8E\xE7\x8F\xA0"
+            "\xE2\x96\xB8 upset the apple cart \xE6\x89\x93\xE4\xB9\xB1\xE8\xAE\xA1\xE5\x88\x92";
+        EXPECT_TRUE(parseMacSystemDictDefinition("apple", oxApple, "us", eIdioms, "Oxford EN-ZH"));
+        EXPECT_EQ(eIdioms.dictBlocks[0].fullSections[0].lines.size(), static_cast<size_t>(3));
+        EXPECT_TRUE(eIdioms.dictBlocks[0].fullSections[0].lines[1].find("apple of sb's eye") != std::string::npos);
+        EXPECT_TRUE(eIdioms.dictBlocks[0].fullSections[0].lines[2].find("upset the apple cart") != std::string::npos);
+
+        DictEntry ePhrases;
+        const std::string odeApple =
+            "apple | \xCB\x88""apl | noun 1 the round fruit of a tree. 2 the tree bearing apples. "
+            "PHRASES the apple of one's eye a cherished person. [origin note]apples and oranges two different things. "
+            "upset the apple cart spoil a plan. ORIGIN Old English aeppel.";
+        EXPECT_TRUE(parseMacSystemDictDefinition("apple", odeApple, "us", ePhrases, "Oxford Dictionary of English"));
+        EXPECT_EQ(ePhrases.dictBlocks[0].fullSections.size(), static_cast<size_t>(3));
+        EXPECT_EQ(ePhrases.dictBlocks[0].fullSections[0].lines.size(), static_cast<size_t>(2));
+        EXPECT_EQ(ePhrases.dictBlocks[0].fullSections[1].heading, std::string("PHRASES"));
+        EXPECT_EQ(ePhrases.dictBlocks[0].fullSections[1].lines.size(), static_cast<size_t>(3));
+        EXPECT_EQ(ePhrases.dictBlocks[0].fullSections[2].heading, std::string("ORIGIN"));
+
+        DictEntry e2;
+        const std::string oxfordEnEn =
+            "Sinicize | \xCB\x88s\xC9\xAA""n\xC9\xAA""s\xCA\x8C\xC9\xAA""z, \xCB\x88s\xCA\x8C\xC9\xAA""n\xC9\xAA""s\xCA\x8C\xC9\xAA""z | "
+            "(British English also Sinicise) verb [with object] make Chinese in character or form: generations of Chinese children... "
+            "DERIVATIVES Sinicization noun";
+        EXPECT_TRUE(parseMacSystemDictDefinition("sinicizing", oxfordEnEn, "us", e2));
+        EXPECT_EQ(e2.headword, std::string("sinicizing"));
+        EXPECT_EQ(e2.lemma, std::string("Sinicize"));
+        EXPECT_EQ(e2.senses.size(), static_cast<size_t>(1));
+        EXPECT_EQ(e2.senses[0].pos, std::string("v."));
+        EXPECT_EQ(e2.senses[0].zh, std::string("make Chinese in character or form"));
+        EXPECT_EQ(e2.enSenses.size(), static_cast<size_t>(1));
+
+        DictEntry e3;
+        const std::string oxfordZhEn =
+            "\xE7\xBF\xBB\xE8\xAF\x91 f\xC4\x81""ny\xC3\xAC A. verb translate\xE2\x96\xB8 \xE5\x8F\xA3\xE5\xA4\xB4\xE7\xBF\xBB\xE8\xAF\x91 oral interpretation "
+            "B. noun translator\xE2\x96\xB8 \xE6\x8B\x85\xE4\xBB\xBB\xE7\xBF\xBB\xE8\xAF\x91 act as interpreter";
+        EXPECT_TRUE(parseMacSystemDictDefinition("\xE7\xBF\xBB\xE8\xAF\x91", oxfordZhEn, "us", e3));
+        EXPECT_EQ(e3.phonetic, std::string("f\xC4\x81""ny\xC3\xAC"));
+        EXPECT_EQ(e3.senses.size(), static_cast<size_t>(2));
+        EXPECT_EQ(e3.senses[0].pos, std::string("v."));
+        EXPECT_EQ(e3.senses[0].zh, std::string("translate"));
+        EXPECT_EQ(e3.senses[1].pos, std::string("n."));
+        EXPECT_EQ(e3.senses[1].zh, std::string("translator"));
+
+        DictEntry e4;
+        EXPECT_TRUE(parseMacSystemDictDefinition("macos", "macOS\nThe operating system for Mac computers.", "us", e4));
+        EXPECT_EQ(e4.headword, std::string("macOS"));
+        EXPECT_TRUE(!e4.senses.empty() && e4.senses[0].zh.find("operating system") != std::string::npos);
+
+        // Universal cross-platform DictCardModel tests (inline POS, compact collapse & More/Less expand)
+        {
+            DictEntry combined = eIdioms;
+            combined.dictBlocks.push_back(ePhrases.dictBlocks[0]);
+            DictSourceBlock ecBlk;
+            ecBlk.source = "ECDICT Core";
+            ecBlk.headword = "apple";
+            ecBlk.senses.push_back({ "n.", "\xE8\x8B\xB9\xE6\x9E\x9C", "apple" });
+            combined.dictBlocks.push_back(std::move(ecBlk));
+
+            auto collapsed = ui::buildDictCardModel(
+                combined, "Simplified Chinese", UiLang::ZhHans, {}, ui::DictCollapsePolicy::CompactPopup);
+            EXPECT_TRUE(collapsed.hasMultipleDicts);
+            EXPECT_EQ(collapsed.blocks.size(), static_cast<size_t>(3));
+            // Block 0 (Oxford EN-ZH): collapsed to 1 primary line with inline POS ("n."), hiding 2 idioms behind "更多"
+            EXPECT_TRUE(collapsed.blocks[0].canExpand);
+            EXPECT_TRUE(!collapsed.blocks[0].expanded);
+            EXPECT_EQ(collapsed.blocks[0].lines.size(), static_cast<size_t>(1));
+            EXPECT_EQ(collapsed.blocks[0].lines[0].pos, std::string("n."));
+            EXPECT_EQ(collapsed.blocks[0].toggleLabel, std::string("\xE6\x9B\xB4\xE5\xA4\x9A"));
+            // Block 1 (Oxford Dictionary of English): secondary dict collapses to 1 crisp line so AI fits above the fold
+            EXPECT_TRUE(collapsed.blocks[1].canExpand);
+            EXPECT_EQ(collapsed.blocks[1].lines.size(), static_cast<size_t>(1));
+            EXPECT_EQ(collapsed.blocks[1].lines[0].pos, std::string("n."));
+            // Block 2 (ECDICT Core): 1 concise line -> no redundant More button!
+            EXPECT_TRUE(!collapsed.blocks[2].canExpand);
+            EXPECT_EQ(collapsed.blocks[2].lines.size(), static_cast<size_t>(1));
+
+            // Expand block 0 & block 1 -> reveals ALL idioms, PHRASES, and ORIGIN with "收起" label
+            auto expanded = ui::buildDictCardModel(
+                combined, "Simplified Chinese", UiLang::ZhHans, { true, true, false }, ui::DictCollapsePolicy::CompactPopup);
+            EXPECT_TRUE(expanded.blocks[0].expanded);
+            EXPECT_EQ(expanded.blocks[0].toggleLabel, std::string("\xE6\x94\xB6\xE8\xB5\xB7"));
+            EXPECT_EQ(expanded.blocks[0].lines.size(), static_cast<size_t>(3));
+            EXPECT_EQ(expanded.blocks[0].lines[1].kind, ui::DictLineKind::Example);
+            EXPECT_TRUE(expanded.blocks[1].expanded);
+            EXPECT_TRUE(expanded.blocks[1].lines.size() >= 6);
+            bool sawPhrasesHeading = false;
+            for (const auto& ln : expanded.blocks[1].lines) {
+                if (ln.kind == ui::DictLineKind::AppendixHeading && ln.text == "PHRASES") sawPhrasesHeading = true;
+            }
+            EXPECT_TRUE(sawPhrasesHeading);
+        }
+
+#ifdef __APPLE__
+        EXPECT_TRUE(isSystemDictAvailable());
+        DictManager dmSys;
+        dmSys.loadFromPaths({}, /*includeSystemDict=*/true, "us");
+        EXPECT_TRUE(dmSys.hasSystemDictionary());
+        DictEntry liveHit = dmSys.lookup("ephemeral");
+        EXPECT_TRUE(liveHit.found);
+        EXPECT_TRUE(!liveHit.senses.empty());
+        EXPECT_TRUE(!liveHit.dictBlocks.empty());
+        EXPECT_TRUE(!liveHit.dictBlocks[0].fullSections.empty());
+        auto activeNames = listActiveSystemDictionaryNames();
+        if (activeNames.size() >= 2) {
+            DictEntry multiLive = dmSys.lookup("apple");
+            EXPECT_TRUE(multiLive.found);
+            EXPECT_TRUE(multiLive.dictBlocks.size() >= 2);
+        }
+#endif
     }
 }

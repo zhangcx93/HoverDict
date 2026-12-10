@@ -2,6 +2,7 @@
 
 #include "common/types.h"
 
+#include <cmath>
 #include <cstdint>
 #include <vector>
 
@@ -132,10 +133,30 @@ WordContentSignature extractWordContentSignature(const uint8_t* bgra,
 inline WordContentSignature extractWordContentSignature(const CapturedImage& img,
                                                         const RectI& wordRect) {
     if (!img.valid() || wordRect.empty()) return {};
-    RectI imgBounds{ img.screenX, img.screenY, img.screenX + img.width, img.screenY + img.height };
+    const float pxScale = std::max(1.0f, img.pixelScale);
+    if (pxScale <= 1.01f) {
+        RectI imgBounds{ img.screenX, img.screenY, img.screenX + img.width, img.screenY + img.height };
+        RectI sampleRect = computeWordSampleRect(wordRect, imgBounds);
+        return extractWordContentSignature(img.bgra.data(), img.width, img.height,
+                                           img.screenX, img.screenY, sampleRect);
+    }
+    RectI imgBounds{
+        img.screenX,
+        img.screenY,
+        img.screenX + static_cast<int>(std::lround(static_cast<double>(img.width) / pxScale)),
+        img.screenY + static_cast<int>(std::lround(static_cast<double>(img.height) / pxScale))
+    };
     RectI sampleRect = computeWordSampleRect(wordRect, imgBounds);
-    return extractWordContentSignature(img.bgra.data(), img.width, img.height,
-                                       img.screenX, img.screenY, sampleRect);
+    if (sampleRect.empty()) return {};
+    RectI pxRect{
+        static_cast<int>(std::floor((sampleRect.left - img.screenX) * pxScale)),
+        static_cast<int>(std::floor((sampleRect.top - img.screenY) * pxScale)),
+        static_cast<int>(std::ceil((sampleRect.right - img.screenX) * pxScale)),
+        static_cast<int>(std::ceil((sampleRect.bottom - img.screenY) * pxScale))
+    };
+    WordContentSignature sig = extractWordContentSignature(img.bgra.data(), img.width, img.height, 0, 0, pxRect);
+    if (sig.valid) sig.sampleRect = sampleRect;
+    return sig;
 }
 
 // Evaluates whether `cur` still represents the same word content as `ref`.

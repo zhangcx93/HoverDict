@@ -46,6 +46,7 @@ public:
     void handleOfflineReady(std::unique_ptr<OfflinePayload> off);
     void handleLookupMissed(uint64_t reqId, bool captureFailed);
     void handleAiResult(std::unique_ptr<AiPayload> ai);
+    void handleAiAlignments(uint64_t reqId, std::vector<WordAlignment> alignments);
     void handleAiDone(uint64_t reqId, bool hideIfBlank, const std::string& errorMessage = "");
     void handleParagraphStarted(std::unique_ptr<ParagraphStartPayload> payload);
     void handleParagraphChunk(uint64_t reqId, const std::string& deltaUtf8);

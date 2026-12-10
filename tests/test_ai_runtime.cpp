@@ -309,7 +309,41 @@ void testNonBlockingRuntimeHelpers() {
         EXPECT_EQ(metalDevs.size(), static_cast<size_t>(1));
         EXPECT_EQ(metalDevs[0].id, std::string("Metal0"));
         EXPECT_TRUE(metalDevs[0].isGpu && !metalDevs[0].isNpu);
+
+        // Modern llama.cpp on Apple Silicon reports "MTL0: Apple M..."
+        auto mtlDevs = parseLlamaListDevicesOutput(
+            "Available devices:\n"
+            "  MTL0: Apple M4 Max (49152 MiB, 42000 MiB free)\n");
+        EXPECT_TRUE(mtlDevs.size() == 1);
+        EXPECT_EQ(mtlDevs[0].id, std::string("MTL0"));
+        EXPECT_TRUE(mtlDevs[0].isGpu && !mtlDevs[0].isNpu);
+        HardwareAccelInventory mtlInv;
+        mtlInv.probed = true;
+        mtlInv.runtimeDevices = mtlDevs;
+        ManagedLlamaConfig mtlCfg;
+        mtlCfg.accelMode = "gpu";
+        mtlCfg.gpuLayers = 99;
+        auto rMtl = resolveAccelLaunch(mtlCfg, false, mtlInv);
+        EXPECT_EQ(rMtl.effectiveBackend, std::string("GPU"));
+        EXPECT_EQ(rMtl.deviceArg, std::string("MTL0"));
+        EXPECT_EQ(rMtl.effectiveGpuLayers, 99);
     }
+
+#ifdef __APPLE__
+    // Verify ManagedProcess starts, reports alive, and terminates cleanly without zombies on macOS.
+    {
+        platform::ManagedProcess proc;
+        platform::ProcessLaunchOptions popts;
+        popts.exePathUtf8 = "/bin/sleep";
+        popts.args = { "15" };
+        popts.lowPriority = true;
+        std::string err;
+        EXPECT_TRUE(proc.start(popts, err));
+        EXPECT_TRUE(proc.isAlive() && proc.processId() > 0);
+        proc.terminate(1000);
+        EXPECT_TRUE(!proc.isAlive());
+    }
+#endif
 
     ml.accelMode = "auto";
     HardwareAccelInventory unprobed;

@@ -415,82 +415,247 @@ void DictTextFormats::reset() {
     built = false;
 }
 
+bool DictSenseBlock::buildFromModel(IDWriteFactory* dwrite,
+                                    const DictCardModel& model,
+                                    IDWriteTextFormat* fmtBadge,
+                                    IDWriteTextFormat* fmtDef,
+                                    IDWriteTextFormat* fmtMeta,
+                                    float availW,
+                                    float posGap,
+                                    float rowGap,
+                                    float lineDef,
+                                    float minPosW,
+                                    float maxPosW,
+                                    float posPad) {
+    clear();
+    if (!dwrite || !fmtDef || model.blocks.empty()) return false;
+
+    IDWriteTextFormat* metaFmt = fmtMeta ? fmtMeta : fmtBadge;
+    const bool multiCards = model.hasMultipleDicts;
+    const float cardPadX = multiCards ? 10.0f : 0.0f;
+    const float cardPadY = multiCards ? 7.5f : 0.0f;
+    const float innerW = std::max(100.0f, availW - cardPadX * 2.0f);
+
+    float y = 0.0f;
+    for (size_t bi = 0; bi < model.blocks.size(); ++bi) {
+        const auto& vb = model.blocks[bi];
+        if (bi > 0) y += 6.0f;
+
+        DictBlockVisual bv;
+        bv.blockIndex = vb.blockIndex;
+        bv.drawCardBg = multiCards;
+        bv.canExpand = vb.canExpand;
+
+        const float cardTop = y;
+        y += cardPadY;
+
+        float widestPos = 0.0f;
+        for (const auto& ln : vb.lines) {
+            if (!ln.pos.empty() && fmtBadge) {
+                std::wstring pw = utf8ToWide(ln.pos);
+                ComPtr<IDWriteTextLayout> pl;
+                dwrite->CreateTextLayout(pw.c_str(), static_cast<UINT32>(pw.size()), fmtBadge, 56.0f, 22.0f, &pl);
+                if (pl) {
+                    DWRITE_TEXT_METRICS pm{};
+                    pl->GetMetrics(&pm);
+                    widestPos = std::max(widestPos, std::ceil(pm.width) + posPad);
+                }
+            }
+        }
+        bv.posColW = (widestPos > 0.0f) ? std::max(minPosW, std::min(maxPosW, widestPos)) : 0.0f;
+        posColW = std::max(posColW, bv.posColW);
+
+        const std::string metaCaption = formatDictBlockMeta(vb);
+        const bool inlineSourceOnLastLine = !vb.canExpand && !metaCaption.empty();
+
+        for (size_t li = 0; li < vb.lines.size(); ++li) {
+            const auto& ln = vb.lines[li];
+            const bool isLast = (li + 1 == vb.lines.size());
+            SenseRowLayout r;
+            r.kind = ln.kind;
+            r.pos = ln.pos;
+            r.posX = cardPadX;
+
+            if (ln.kind == DictLineKind::AppendixHeading) {
+                if (li > 0) y += 4.0f;
+                r.relX = cardPadX;
+                r.relY = y;
+                std::wstring hw = utf8ToWide(ln.text);
+                dwrite->CreateTextLayout(hw.c_str(), static_cast<UINT32>(hw.size()),
+                                         metaFmt ? metaFmt : fmtDef, innerW, 30.0f, &r.defLay);
+                DWRITE_TEXT_METRICS dm{};
+                if (r.defLay) r.defLay->GetMetrics(&dm);
+                r.h = std::max(14.0f, dm.height);
+                y += r.h + 2.5f;
+            } else {
+                const bool isIndented = (ln.kind == DictLineKind::Example || ln.kind == DictLineKind::SubSense);
+                if (!ln.pos.empty() && fmtBadge) {
+                    std::wstring pw = utf8ToWide(ln.pos);
+                    dwrite->CreateTextLayout(pw.c_str(), static_cast<UINT32>(pw.size()), fmtBadge, 56.0f, 22.0f, &r.posLay);
+                    r.relX = cardPadX + bv.posColW + posGap;
+                } else if (isIndented) {
+                    r.relX = cardPadX + 8.0f;
+                } else {
+                    r.relX = cardPadX;
+                }
+                r.relY = y;
+                const float colW = std::max(80.0f, (cardPadX + innerW) - r.relX);
+                std::string lineTxt = ln.text;
+                if (isLast && inlineSourceOnLastLine) {
+                    lineTxt += "  \xC2\xB7  " + metaCaption;
+                }
+                std::wstring dw = utf8ToWide(lineTxt);
+                dwrite->CreateTextLayout(dw.c_str(), static_cast<UINT32>(dw.size()), fmtDef, colW, 2000.0f, &r.defLay);
+                DWRITE_TEXT_METRICS dm{};
+                if (r.defLay) r.defLay->GetMetrics(&dm);
+                r.h = std::max(!ln.pos.empty() ? lineDef : 16.0f, dm.height);
+                y += r.h + (isIndented ? std::max(2.5f, rowGap * 0.6f) : rowGap);
+            }
+            rows.push_back(r);
+            bv.rows.push_back(std::move(r));
+        }
+
+        if (vb.canExpand) {
+            y += 1.5f;
+            bv.hasFooter = true;
+            bv.footerY = y;
+            std::wstring togW = utf8ToWide(vb.toggleLabel + (vb.expanded ? " \xE2\x96\xB4" : " \xE2\x96\xBE"));
+            if (metaFmt) {
+                dwrite->CreateTextLayout(togW.c_str(), static_cast<UINT32>(togW.size()), metaFmt, 140.0f, 20.0f, &bv.toggleLay);
+            }
+            float btnW = 54.0f;
+            if (bv.toggleLay) {
+                DWRITE_TEXT_METRICS tm{};
+                bv.toggleLay->GetMetrics(&tm);
+                btnW = std::ceil(tm.width) + 12.0f;
+            }
+            constexpr float kToggleH = 18.0f;
+            bv.toggleRect = { cardPadX + innerW - btnW, y - 1.0f, cardPadX + innerW, y - 1.0f + kToggleH };
+
+            if (!metaCaption.empty() && metaFmt) {
+                std::wstring srcW = utf8ToWide(metaCaption);
+                float srcMaxW = std::max(60.0f, innerW - btnW - 8.0f);
+                dwrite->CreateTextLayout(srcW.c_str(), static_cast<UINT32>(srcW.size()), metaFmt, srcMaxW, 18.0f, &bv.sourceLay);
+                if (bv.sourceLay) {
+                    ComPtr<IDWriteInlineObject> ellipsis;
+                    if (SUCCEEDED(dwrite->CreateEllipsisTrimmingSign(metaFmt, &ellipsis)) && ellipsis) {
+                        DWRITE_TRIMMING trim{ DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 };
+                        bv.sourceLay->SetTrimming(&trim, ellipsis.Get());
+                    }
+                }
+            }
+            y += kToggleH;
+        } else if (!bv.rows.empty()) {
+            y = std::max(cardTop + cardPadY, y - rowGap);
+        }
+
+        y += cardPadY;
+        bv.cardRect = { 0.0f, cardTop, availW, y };
+        blocks.push_back(std::move(bv));
+    }
+
+    totalH = y;
+    return !blocks.empty();
+}
+
 bool DictSenseBlock::build(IDWriteFactory* dwrite, const DictEntry& dict, const std::string& targetLang,
                            IDWriteTextFormat* fmtBadge, IDWriteTextFormat* fmtDef,
                            float availW, float posGap, float rowGap, float lineDef,
                            float minPosW, float maxPosW, float posPad,
                            size_t maxSenses, bool includeRawFallback) {
-    clear();
-    if (!dwrite || !fmtDef) return false;
-    const bool preferEn = !isChineseTargetLanguage(targetLang) && !dict.enSenses.empty();
-    const auto& active = preferEn ? dict.enSenses : dict.senses;
+    (void)maxSenses; (void)includeRawFallback;
+    DictCardModel model = buildDictCardModel(dict, targetLang, UiLang::En, {}, DictCollapsePolicy::CompactPopup);
+    return buildFromModel(dwrite, model, fmtBadge, fmtDef, fmtBadge, availW, posGap, rowGap, lineDef, minPosW, maxPosW, posPad);
+}
 
-    if (!active.empty()) {
-        const size_t cnt = std::min(active.size(), maxSenses);
-        float widest = 0.0f;
-        std::vector<ComPtr<IDWriteTextLayout>> posLays(cnt);
-        for (size_t i = 0; i < cnt; ++i) {
-            if (!active[i].pos.empty() && fmtBadge) {
-                std::wstring pw = utf8ToWide(active[i].pos);
-                dwrite->CreateTextLayout(pw.c_str(), static_cast<UINT32>(pw.size()), fmtBadge, 56.0f, 22.0f, &posLays[i]);
-                if (posLays[i]) {
-                    DWRITE_TEXT_METRICS pm{};
-                    posLays[i]->GetMetrics(&pm);
-                    widest = std::max(widest, std::ceil(pm.width) + posPad);
+void DictSenseBlock::offsetY(float dy) {
+    for (auto& b : blocks) {
+        b.cardRect.top += dy;
+        b.cardRect.bottom += dy;
+        b.footerY += dy;
+        b.toggleRect.top += dy;
+        b.toggleRect.bottom += dy;
+        for (auto& r : b.rows) r.relY += dy;
+    }
+    for (auto& r : rows) r.relY += dy;
+}
+
+int DictSenseBlock::hitTestToggle(float relX, float relY) const {
+    for (const auto& b : blocks) {
+        if (b.canExpand && !b.toggleRect.empty() && b.toggleRect.contains(relX, relY)) {
+            return static_cast<int>(b.blockIndex);
+        }
+    }
+    return -1;
+}
+
+void DictSenseBlock::draw(ID2D1RenderTarget* rt, float originX, float originY,
+                          float posGap, float fontBadge, float fontDef, float pillH,
+                          float minPosW, float posPad, bool dark,
+                          const UiPalette& pal, int hoveredToggleBlock) const {
+    if (!rt) return;
+    (void)posGap;
+    ComPtr<ID2D1SolidColorBrush> primaryBr, secBr, mutedBr, accentTxtBr, accentSoftBr, softCardBr;
+    rt->CreateSolidColorBrush(pal.textPrimary, &primaryBr);
+    rt->CreateSolidColorBrush(pal.textSecondary, &secBr);
+    rt->CreateSolidColorBrush(pal.textMuted, &mutedBr);
+    rt->CreateSolidColorBrush(pal.accentText, &accentTxtBr);
+    rt->CreateSolidColorBrush(pal.accentSoft, &accentSoftBr);
+    D2D1_COLOR_F cardCol = dark ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.055f) : D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.032f);
+    rt->CreateSolidColorBrush(cardCol, &softCardBr);
+
+    for (const auto& b : blocks) {
+        if (b.drawCardBg && !b.cardRect.empty()) {
+            D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(
+                D2D1::RectF(originX + b.cardRect.left, originY + b.cardRect.top,
+                            originX + b.cardRect.right, originY + b.cardRect.bottom),
+                9.0f, 9.0f);
+            rt->FillRoundedRectangle(rr, softCardBr.Get());
+        }
+        for (const auto& r : b.rows) {
+            float y = originY + r.relY;
+            if (!r.pos.empty() && r.posLay) {
+                DWRITE_TEXT_METRICS pm{};
+                r.posLay->GetMetrics(&pm);
+                float pw = std::min(b.posColW, std::max(minPosW, std::ceil(pm.width) + posPad));
+                drawAlignedPosBadge(rt, r.pos, r.posLay.Get(), fontBadge, r.defLay.Get(), fontDef,
+                                    originX + r.posX, y, pw, pillH, dark, 1.0f);
+            }
+            if (r.defLay) {
+                ID2D1Brush* useBr = primaryBr.Get();
+                if (r.kind == DictLineKind::Example || r.kind == DictLineKind::SubSense) useBr = secBr.Get();
+                else if (r.kind == DictLineKind::AppendixHeading || r.kind == DictLineKind::MetaNote) useBr = mutedBr.Get();
+                rt->DrawTextLayout(D2D1::Point2F(originX + r.relX, y), r.defLay.Get(), useBr);
+            }
+        }
+        if (b.hasFooter) {
+            float fx = originX + (b.drawCardBg ? 10.0f : 0.0f);
+            if (b.sourceLay) {
+                rt->DrawTextLayout(D2D1::Point2F(fx, originY + b.footerY), b.sourceLay.Get(), mutedBr.Get());
+            }
+            if (b.canExpand && !b.toggleRect.empty()) {
+                D2D1_RECT_F tr = D2D1::RectF(originX + b.toggleRect.left, originY + b.toggleRect.top,
+                                             originX + b.toggleRect.right, originY + b.toggleRect.bottom);
+                if (hoveredToggleBlock == static_cast<int>(b.blockIndex)) {
+                    rt->FillRoundedRectangle(D2D1::RoundedRect(tr, kRadiusPill, kRadiusPill), accentSoftBr.Get());
+                }
+                if (b.toggleLay) {
+                    DWRITE_TEXT_METRICS tm{};
+                    b.toggleLay->GetMetrics(&tm);
+                    float tx = tr.left + ((tr.right - tr.left) - tm.width) * 0.5f;
+                    float ty = tr.top + ((tr.bottom - tr.top) - tm.height) * 0.5f;
+                    rt->DrawTextLayout(D2D1::Point2F(tx, ty), b.toggleLay.Get(), accentTxtBr.Get());
                 }
             }
         }
-        posColW = (widest > 0.0f) ? std::max(minPosW, std::min(maxPosW, widest)) : 0.0f;
-        const float defColW = (posColW > 0.0f) ? (availW - posColW - posGap) : availW;
-
-        float y = 0.0f;
-        for (size_t i = 0; i < cnt; ++i) {
-            SenseRowLayout r;
-            r.pos = active[i].pos;
-            r.posLay = posLays[i];
-            r.relY = y;
-            std::wstring dw = utf8ToWide(active[i].zh);
-            dwrite->CreateTextLayout(dw.c_str(), static_cast<UINT32>(dw.size()), fmtDef, defColW, 600.0f, &r.defLay);
-            DWRITE_TEXT_METRICS dm{};
-            if (r.defLay) r.defLay->GetMetrics(&dm);
-            r.h = std::max(lineDef, dm.height);
-            y += r.h + rowGap;
-            rows.push_back(std::move(r));
-        }
-        totalH = (y > rowGap) ? (y - rowGap) : 0.0f;
-        return true;
     }
-
-    if (includeRawFallback && !dict.rawFallback.empty()) {
-        SenseRowLayout r;
-        std::wstring rw = utf8ToWide(dict.rawFallback);
-        dwrite->CreateTextLayout(rw.c_str(), static_cast<UINT32>(rw.size()), fmtDef, availW, 800.0f, &r.defLay);
-        DWRITE_TEXT_METRICS dm{};
-        if (r.defLay) r.defLay->GetMetrics(&dm);
-        r.h = std::max(lineDef, dm.height);
-        totalH = r.h;
-        rows.push_back(std::move(r));
-        return true;
-    }
-    return false;
 }
 
 void DictSenseBlock::draw(ID2D1RenderTarget* rt, float originX, float originY,
                           float posGap, float fontBadge, float fontDef, float pillH,
                           float minPosW, float posPad, bool dark, ID2D1Brush* defBr) const {
-    if (!rt) return;
-    const float defRailX = (posColW > 0.0f) ? (originX + posColW + posGap) : originX;
-    for (const auto& r : rows) {
-        float y = originY + r.relY;
-        if (!r.pos.empty() && r.posLay) {
-            DWRITE_TEXT_METRICS pm{};
-            r.posLay->GetMetrics(&pm);
-            float pw = std::min(posColW, std::max(minPosW, std::ceil(pm.width) + posPad));
-            drawAlignedPosBadge(rt, r.pos, r.posLay.Get(), fontBadge, r.defLay.Get(), fontDef,
-                                originX, y, pw, pillH, dark, 1.0f);
-        }
-        if (r.defLay) rt->DrawTextLayout(D2D1::Point2F(defRailX, y), r.defLay.Get(), defBr);
-    }
+    (void)defBr;
+    draw(rt, originX, originY, posGap, fontBadge, fontDef, pillH, minPosW, posPad, dark, getPalette(dark), -1);
 }
 
 namespace {

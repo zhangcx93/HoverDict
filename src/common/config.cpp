@@ -31,6 +31,7 @@ constexpr KeyNameRow kSpecialKeys[] = {
     { KeyCode::XButton2, "XButton2", "xbutton2", "mouse5"     },
     { KeyCode::MButton,  "MButton",  "mbutton",  "mouse3"     },
     { KeyCode::RButton,  "RButton",  "rbutton",  "mouseright" },
+    { KeyCode::LButton,  "LButton",  "lbutton",  "mouseleft"  },
     { KeyCode::CapsLock, "CapsLock", "capslock", "caps"       },
     { KeyCode::Tab,      "Tab",      "tab",      nullptr      },
     { KeyCode::Space,    "Space",    "space",    nullptr      },
@@ -179,6 +180,9 @@ bool loadConfig(const std::wstring& path, AppConfig& cfg) {
     cfg.targetLanguage = root.get("target_language").asStringOr(cfg.targetLanguage);
     // Legacy config.json without onboarding_completed -> don't interrupt existing users
     cfg.onboardingCompleted = root.get("onboarding_completed").asBool(true);
+    cfg.onboardingStep = std::clamp(root.get("onboarding_step").asInt(0), 0, 3);
+    cfg.useSystemDictionary = root.get("use_system_dictionary").asBool(cfg.useSystemDictionary);
+    readEnum(root, "trackpad_lookup_gesture", cfg.trackpadLookupGesture, { "quicklook", "force_click", "off" });
     cfg.launchAtStartup = root.get("launch_at_startup").asBool(cfg.launchAtStartup);
     cfg.startMinimized = root.get("start_minimized").asBool(cfg.startMinimized);
 
@@ -322,6 +326,9 @@ bool saveConfig(const std::wstring& path, const AppConfig& cfg) {
     root["ui_language"] = cfg.uiLanguage;
     root["target_language"] = cfg.targetLanguage;
     root["onboarding_completed"] = cfg.onboardingCompleted;
+    root["onboarding_step"] = cfg.onboardingCompleted ? 0 : std::clamp(cfg.onboardingStep, 0, 3);
+    root["use_system_dictionary"] = cfg.useSystemDictionary;
+    root["trackpad_lookup_gesture"] = cfg.trackpadLookupGesture;
     root["launch_at_startup"] = cfg.launchAtStartup;
     root["start_minimized"] = cfg.startMinimized;
 

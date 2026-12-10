@@ -1,96 +1,258 @@
 #include "ai/http_client.h"
 #include "common/fs_utils.h"
 #include "common/utf8.h"
+#include "platform/net.h"
 #include "platform/platform.h"
 
 #import <Foundation/Foundation.h>
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
-#include <filesystem>
 #include <fstream>
+#include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 
-@interface HoverDictStreamDelegate : NSObject <NSURLSessionDataDelegate>
-@property (nonatomic, assign) hoverdict::HttpStreamChunkFn* onChunk;
-@property (nonatomic, assign) const std::atomic<bool>* cancelFlag;
-@property (nonatomic, assign) std::mutex* mu;
-@property (nonatomic, assign) std::condition_variable* cv;
-@property (nonatomic, assign) bool* done;
-@property (nonatomic, assign) int* statusCode;
-@property (nonatomic, assign) std::string* body;
-@property (nonatomic, assign) std::string* error;
-@property (nonatomic, assign) bool* abortedByClient;
-@property (nonatomic, assign) bool isStreamMode;
+namespace hoverdict {
+namespace {
+
+std::string describeNsUrlError(NSError* err) {
+    if (!err) return {};
+    if ([err.domain isEqualToString:NSURLErrorDomain]) {
+        switch (err.code) {
+            case NSURLErrorCancelled:
+                return "Cancelled";
+            case NSURLErrorTimedOut:
+                return "timed out";
+            case NSURLErrorCannotFindHost:
+            case NSURLErrorDNSLookupFailed:
+                return "DNS lookup failed";
+            case NSURLErrorCannotConnectToHost:
+                return "cannot connect";
+            case NSURLErrorNetworkConnectionLost:
+            case NSURLErrorNotConnectedToInternet:
+                return "connection reset";
+            case NSURLErrorSecureConnectionFailed:
+            case NSURLErrorServerCertificateHasBadDate:
+            case NSURLErrorServerCertificateUntrusted:
+            case NSURLErrorServerCertificateHasUnknownRoot:
+            case NSURLErrorServerCertificateNotYetValid:
+            case NSURLErrorClientCertificateRejected:
+            case NSURLErrorClientCertificateRequired:
+                return "TLS/SSL error";
+            default:
+                break;
+        }
+    }
+    if (err.localizedDescription && err.localizedDescription.length > 0) {
+        return std::string([err.localizedDescription UTF8String]);
+    }
+    return "HTTP request failed";
+}
+
+bool isLoopbackHostUtf8(const std::string& host) {
+    std::string low = toLowerAscii(trimAscii(host));
+    return low == "localhost" || low == "127.0.0.1" || low == "::1" || low == "[::1]" || low == "0.0.0.0";
+}
+
+// Rewrites 0.0.0.0 -> 127.0.0.1 and bypasses IPv6 ::1 stalls on localhost when only IPv4 is listening.
+std::string normalizeMacRequestUrl(const std::string& url, bool& outIsLocal) {
+    outIsLocal = false;
+    NSString* nsUrl = [NSString stringWithUTF8String:url.c_str()];
+    if (!nsUrl) return url;
+    NSURLComponents* comps = [NSURLComponents componentsWithString:nsUrl];
+    if (!comps || !comps.host) return url;
+
+    std::string host([comps.host UTF8String]);
+    outIsLocal = isLoopbackHostUtf8(host);
+    if (!outIsLocal) return url;
+
+    int port = comps.port ? [comps.port intValue] : ([comps.scheme isEqualToString:@"https"] ? 443 : 80);
+    std::string low = toLowerAscii(host);
+    if (low == "0.0.0.0") {
+        comps.host = @"127.0.0.1";
+    } else if (low == "localhost" && port > 0 &&
+               platform::isLocalPortListeningV4(port) &&
+               !platform::isLocalPortListeningV6(port)) {
+        comps.host = @"127.0.0.1";
+    }
+    NSString* rebuilt = comps.URL.absoluteString;
+    return rebuilt ? std::string([rebuilt UTF8String]) : url;
+}
+
+NSMutableURLRequest* buildRequest(const std::string& method,
+                                  const std::string& url,
+                                  const std::string& bearerToken,
+                                  int timeoutMs,
+                                  const std::string& extraHeadersUtf8,
+                                  const std::string* jsonBody,
+                                  bool streamMode) {
+    NSString* nsUrl = [NSString stringWithUTF8String:url.c_str()];
+    NSURL* u = nsUrl ? [NSURL URLWithString:nsUrl] : nil;
+    if (!u) return nil;
+
+    NSMutableURLRequest* req = [NSMutableURLRequest requestWithURL:u];
+    req.HTTPMethod = [NSString stringWithUTF8String:method.c_str()];
+    req.timeoutInterval = std::max(0.5, static_cast<double>(timeoutMs) / 1000.0);
+    req.cachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+
+    [req setValue:(streamMode ? @"text/event-stream, application/json" : @"application/json")
+        forHTTPHeaderField:@"Accept"];
+    if (jsonBody) {
+        [req setValue:@"application/json; charset=utf-8" forHTTPHeaderField:@"Content-Type"];
+        req.HTTPBody = [NSData dataWithBytes:jsonBody->data() length:jsonBody->size()];
+    }
+    if (!bearerToken.empty()) {
+        std::string auth = "Bearer " + bearerToken;
+        NSString* nsAuth = [NSString stringWithUTF8String:auth.c_str()];
+        if (nsAuth) [req setValue:nsAuth forHTTPHeaderField:@"Authorization"];
+    }
+    if (!extraHeadersUtf8.empty()) {
+        size_t pos = 0;
+        while (pos < extraHeadersUtf8.size()) {
+            size_t eol = extraHeadersUtf8.find('\n', pos);
+            if (eol == std::string::npos) eol = extraHeadersUtf8.size();
+            std::string line = trimAscii(extraHeadersUtf8.substr(pos, eol - pos));
+            pos = eol + 1;
+            size_t colon = line.find(':');
+            if (colon == std::string::npos || colon == 0) continue;
+            std::string k = trimAscii(line.substr(0, colon));
+            std::string v = trimAscii(line.substr(colon + 1));
+            if (!k.empty()) {
+                NSString* nsK = [NSString stringWithUTF8String:k.c_str()];
+                NSString* nsV = [NSString stringWithUTF8String:v.c_str()];
+                if (nsK && nsV) [req setValue:nsV forHTTPHeaderField:nsK];
+            }
+        }
+    }
+    return req;
+}
+
+struct StreamTaskContext {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool headersReceived = false;
+    bool done = false;
+    bool abortedByClient = false;
+    bool isStreamMode = false;
+    int statusCode = 0;
+    uint64_t lastActivityMs = 0;
+    std::string body;
+    std::string error;
+    HttpStreamChunkFn onChunk;
+    const std::atomic<bool>* cancelFlag = nullptr;
+};
+
+} // namespace
+} // namespace hoverdict
+
+@interface HoverDictPoolDelegate : NSObject <NSURLSessionDataDelegate> {
+    std::mutex _mapMu;
+    std::unordered_map<NSUInteger, std::shared_ptr<hoverdict::StreamTaskContext>> _tasks;
+}
+- (void)registerContext:(std::shared_ptr<hoverdict::StreamTaskContext>)ctx forTaskId:(NSUInteger)taskId;
+- (void)unregisterTaskId:(NSUInteger)taskId;
+- (std::shared_ptr<hoverdict::StreamTaskContext>)contextForTaskId:(NSUInteger)taskId;
 @end
 
-@implementation HoverDictStreamDelegate
+@implementation HoverDictPoolDelegate
+
+- (void)registerContext:(std::shared_ptr<hoverdict::StreamTaskContext>)ctx forTaskId:(NSUInteger)taskId {
+    std::lock_guard<std::mutex> lk(_mapMu);
+    _tasks[taskId] = std::move(ctx);
+}
+
+- (void)unregisterTaskId:(NSUInteger)taskId {
+    std::lock_guard<std::mutex> lk(_mapMu);
+    _tasks.erase(taskId);
+}
+
+- (std::shared_ptr<hoverdict::StreamTaskContext>)contextForTaskId:(NSUInteger)taskId {
+    std::lock_guard<std::mutex> lk(_mapMu);
+    auto it = _tasks.find(taskId);
+    return (it != _tasks.end()) ? it->second : nullptr;
+}
 
 - (void)URLSession:(NSURLSession*)session
           dataTask:(NSURLSessionDataTask*)dataTask
 didReceiveResponse:(NSURLResponse*)response
  completionHandler:(void (^)(NSURLSessionResponseDisposition))completionHandler {
     (void)session;
-    if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
-        NSHTTPURLResponse* http = (NSHTTPURLResponse*)response;
-        std::lock_guard<std::mutex> lk(*self.mu);
-        *self.statusCode = static_cast<int>(http.statusCode);
+    auto ctx = [self contextForTaskId:dataTask.taskIdentifier];
+    if (!ctx) {
+        completionHandler(NSURLSessionResponseCancel);
+        return;
     }
-    if (self.cancelFlag && self.cancelFlag->load(std::memory_order_acquire)) {
+    if (ctx->cancelFlag && ctx->cancelFlag->load(std::memory_order_acquire)) {
         [dataTask cancel];
         completionHandler(NSURLSessionResponseCancel);
         return;
     }
+    {
+        std::lock_guard<std::mutex> lk(ctx->mu);
+        if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
+            ctx->statusCode = static_cast<int>(((NSHTTPURLResponse*)response).statusCode);
+        }
+        ctx->headersReceived = true;
+        ctx->lastActivityMs = hoverdict::platform::monotonicMs();
+    }
+    ctx->cv.notify_all();
     completionHandler(NSURLSessionResponseAllow);
 }
 
 - (void)URLSession:(NSURLSession*)session dataTask:(NSURLSessionDataTask*)dataTask didReceiveData:(NSData*)data {
     (void)session;
-    if (self.cancelFlag && self.cancelFlag->load(std::memory_order_acquire)) {
+    auto ctx = [self contextForTaskId:dataTask.taskIdentifier];
+    if (!ctx) return;
+    if (ctx->cancelFlag && ctx->cancelFlag->load(std::memory_order_acquire)) {
         [dataTask cancel];
         return;
     }
+
     int sc = 0;
+    bool streamMode = false;
     {
-        std::lock_guard<std::mutex> lk(*self.mu);
-        sc = *self.statusCode;
+        std::lock_guard<std::mutex> lk(ctx->mu);
+        sc = ctx->statusCode;
+        streamMode = ctx->isStreamMode;
+        ctx->lastActivityMs = hoverdict::platform::monotonicMs();
     }
+
     const char* bytes = static_cast<const char*>(data.bytes);
     size_t len = static_cast<size_t>(data.length);
-    if (self.isStreamMode && sc >= 200 && sc < 300 && self.onChunk && *self.onChunk) {
-        if (!(*self.onChunk)(bytes, len)) {
+    if (streamMode && sc >= 200 && sc < 300 && ctx->onChunk) {
+        if (!ctx->onChunk(bytes, len)) {
             {
-                std::lock_guard<std::mutex> lk(*self.mu);
-                *self.abortedByClient = true;
+                std::lock_guard<std::mutex> lk(ctx->mu);
+                ctx->abortedByClient = true;
             }
             [dataTask cancel];
         }
     } else {
-        std::lock_guard<std::mutex> lk(*self.mu);
-        if (self.body->size() + len <= 32 * 1024 * 1024) {
-            self.body->append(bytes, len);
+        std::lock_guard<std::mutex> lk(ctx->mu);
+        if (ctx->body.size() + len <= 32 * 1024 * 1024) {
+            ctx->body.append(bytes, len);
         }
     }
+    ctx->cv.notify_all();
 }
 
 - (void)URLSession:(NSURLSession*)session task:(NSURLSessionTask*)task didCompleteWithError:(NSError*)err {
-    (void)session; (void)task;
+    (void)session;
+    auto ctx = [self contextForTaskId:task.taskIdentifier];
+    [self unregisterTaskId:task.taskIdentifier];
+    if (!ctx) return;
     {
-        std::lock_guard<std::mutex> lk(*self.mu);
-        if (err && !(*self.abortedByClient)) {
-            if (err.code == NSURLErrorCancelled) {
-                *self.error = "Cancelled";
-            } else if (err.localizedDescription) {
-                *self.error = std::string([err.localizedDescription UTF8String]);
-            } else {
-                *self.error = "HTTP request failed";
-            }
+        std::lock_guard<std::mutex> lk(ctx->mu);
+        if (err && !ctx->abortedByClient && ctx->error.empty()) {
+            ctx->error = hoverdict::describeNsUrlError(err);
         }
-        *self.done = true;
+        ctx->done = true;
     }
-    self.cv->notify_all();
+    ctx->cv.notify_all();
 }
 
 @end
@@ -169,9 +331,7 @@ didReceiveResponse:(NSURLResponse*)response
     {
         std::lock_guard<std::mutex> lk(*self.mu);
         if (err) {
-            *self.error = (err.code == NSURLErrorCancelled)
-                ? "Cancelled"
-                : (err.localizedDescription ? std::string([err.localizedDescription UTF8String]) : "Download failed");
+            *self.error = hoverdict::describeNsUrlError(err);
         }
         *self.done = true;
     }
@@ -181,54 +341,71 @@ didReceiveResponse:(NSURLResponse*)response
 @end
 
 namespace hoverdict {
-
 namespace {
 
-NSMutableURLRequest* buildRequest(const std::string& method,
-                                  const std::string& url,
-                                  const std::string& bearerToken,
-                                  int timeoutMs,
-                                  const std::string& extraHeadersUtf8,
-                                  const std::string* jsonBody) {
-    NSString* nsUrl = [NSString stringWithUTF8String:url.c_str()];
-    NSURL* u = nsUrl ? [NSURL URLWithString:nsUrl] : nil;
-    if (!u) return nil;
-
-    NSMutableURLRequest* req = [NSMutableURLRequest requestWithURL:u];
-    req.HTTPMethod = [NSString stringWithUTF8String:method.c_str()];
-    req.timeoutInterval = std::max(0.5, static_cast<double>(timeoutMs) / 1000.0);
-    req.cachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
-
-    if (jsonBody) {
-        [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
-        req.HTTPBody = [NSData dataWithBytes:jsonBody->data() length:jsonBody->size()];
+class MacHttpSessionPool {
+public:
+    static MacHttpSessionPool& instance() {
+        static MacHttpSessionPool* s = new MacHttpSessionPool();
+        return *s;
     }
-    if (!bearerToken.empty()) {
-        std::string auth = "Bearer " + bearerToken;
-        [req setValue:[NSString stringWithUTF8String:auth.c_str()] forHTTPHeaderField:@"Authorization"];
-    }
-    if (!extraHeadersUtf8.empty()) {
-        size_t pos = 0;
-        while (pos < extraHeadersUtf8.size()) {
-            size_t eol = extraHeadersUtf8.find('\n', pos);
-            if (eol == std::string::npos) eol = extraHeadersUtf8.size();
-            std::string line = trimAscii(extraHeadersUtf8.substr(pos, eol - pos));
-            pos = eol + 1;
-            size_t colon = line.find(':');
-            if (colon == std::string::npos || colon == 0) continue;
-            std::string k = trimAscii(line.substr(0, colon));
-            std::string v = trimAscii(line.substr(colon + 1));
-            if (!k.empty()) {
-                [req setValue:[NSString stringWithUTF8String:v.c_str()]
-           forHTTPHeaderField:[NSString stringWithUTF8String:k.c_str()]];
+
+    struct Handle {
+        NSURLSession* session = nil;
+        HoverDictPoolDelegate* delegate = nil;
+    };
+
+    Handle acquire(bool isLocal) {
+        std::lock_guard<std::mutex> lk(mu_);
+        NSURLSession* __strong& sess = isLocal ? localSession_ : remoteSession_;
+        HoverDictPoolDelegate* __strong& del = isLocal ? localDelegate_ : remoteDelegate_;
+        if (!sess) {
+            del = [[HoverDictPoolDelegate alloc] init];
+            NSURLSessionConfiguration* cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+            cfg.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+            cfg.URLCache = nil;
+            cfg.HTTPCookieStorage = nil;
+            cfg.HTTPMaximumConnectionsPerHost = 6;
+            cfg.timeoutIntervalForRequest = 60.0;
+            cfg.timeoutIntervalForResource = 300.0;
+            if (isLocal) {
+                // Bypass system HTTP/SOCKS proxies for loopback connections (Ollama / llama-server / tests).
+                cfg.connectionProxyDictionary = @{};
             }
+            NSOperationQueue* q = [[NSOperationQueue alloc] init];
+            q.name = isLocal ? @"com.hoverdict.http.local" : @"com.hoverdict.http.remote";
+            q.maxConcurrentOperationCount = 4;
+            sess = [NSURLSession sessionWithConfiguration:cfg delegate:del delegateQueue:q];
         }
+        return { sess, del };
     }
-    return req;
-}
+
+    void reset() {
+        NSURLSession* oldLocal = nil;
+        NSURLSession* oldRemote = nil;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            oldLocal = localSession_;
+            oldRemote = remoteSession_;
+            localSession_ = nil;
+            remoteSession_ = nil;
+            localDelegate_ = nil;
+            remoteDelegate_ = nil;
+        }
+        if (oldLocal) [oldLocal invalidateAndCancel];
+        if (oldRemote) [oldRemote invalidateAndCancel];
+    }
+
+private:
+    std::mutex mu_;
+    NSURLSession* localSession_ = nil;
+    NSURLSession* remoteSession_ = nil;
+    HoverDictPoolDelegate* localDelegate_ = nil;
+    HoverDictPoolDelegate* remoteDelegate_ = nil;
+};
 
 HttpResponse executeRequest(const std::string& method,
-                            const std::string& url,
+                            const std::string& rawUrl,
                             const std::string* jsonBody,
                             const std::string& bearerToken,
                             int timeoutMs,
@@ -243,54 +420,69 @@ HttpResponse executeRequest(const std::string& method,
     }
 
     @autoreleasepool {
-        NSMutableURLRequest* req = buildRequest(method, url, bearerToken, timeoutMs, extraHeadersUtf8, jsonBody);
+        bool isLocal = false;
+        std::string url = normalizeMacRequestUrl(rawUrl, isLocal);
+        const int effTimeout = std::max(streamMode ? 1000 : 300, timeoutMs);
+        NSMutableURLRequest* req = buildRequest(method, url, bearerToken, effTimeout, extraHeadersUtf8, jsonBody, streamMode);
         if (!req) {
-            resp.error = "Invalid URL";
+            resp.error = "Invalid URL: " + rawUrl;
             return resp;
         }
 
-        std::mutex mu;
-        std::condition_variable cv;
-        bool done = false;
-        bool aborted = false;
+        auto ctx = std::make_shared<StreamTaskContext>();
+        ctx->isStreamMode = streamMode;
+        ctx->onChunk = std::move(onChunk);
+        ctx->cancelFlag = cancelFlag;
+        ctx->lastActivityMs = platform::monotonicMs();
 
-        HoverDictStreamDelegate* del = [[HoverDictStreamDelegate alloc] init];
-        del.onChunk = streamMode ? &onChunk : nullptr;
-        del.cancelFlag = cancelFlag;
-        del.mu = &mu;
-        del.cv = &cv;
-        del.done = &done;
-        del.statusCode = &resp.statusCode;
-        del.body = &resp.body;
-        del.error = &resp.error;
-        del.abortedByClient = &aborted;
-        del.isStreamMode = streamMode;
-
-        NSURLSessionConfiguration* cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
-        cfg.timeoutIntervalForRequest = req.timeoutInterval;
-        cfg.timeoutIntervalForResource = std::max(req.timeoutInterval * 2.0, 15.0);
-        NSURLSession* session = [NSURLSession sessionWithConfiguration:cfg delegate:del delegateQueue:nil];
-        NSURLSessionDataTask* task = [session dataTaskWithRequest:req];
+        auto handle = MacHttpSessionPool::instance().acquire(isLocal);
+        NSURLSessionDataTask* task = [handle.session dataTaskWithRequest:req];
+        [handle.delegate registerContext:ctx forTaskId:task.taskIdentifier];
         [task resume];
 
-        const uint64_t deadline = platform::monotonicMs() + static_cast<uint64_t>(std::max(500, timeoutMs));
+        const uint64_t now0 = platform::monotonicMs();
+        const uint64_t hdrDeadline = now0 + static_cast<uint64_t>(effTimeout);
+        const uint64_t idleBudgetMs = static_cast<uint64_t>(std::max(effTimeout, 15000));
+        const uint64_t hardDeadline = streamMode
+            ? (now0 + static_cast<uint64_t>(std::max(effTimeout * 4, 90000)))
+            : hdrDeadline;
+
         {
-            std::unique_lock<std::mutex> lk(mu);
-            while (!done) {
+            std::unique_lock<std::mutex> lk(ctx->mu);
+            while (!ctx->done) {
                 if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) {
+                    ctx->error = "Cancelled";
+                    lk.unlock();
                     [task cancel];
-                    resp.error = "Cancelled";
+                    lk.lock();
                     break;
                 }
-                if (platform::monotonicMs() >= deadline) {
+                const uint64_t now = platform::monotonicMs();
+                bool timedOut = false;
+                if (!ctx->headersReceived) {
+                    timedOut = (now >= hdrDeadline);
+                } else if (streamMode) {
+                    timedOut = (now >= hardDeadline) || (now >= ctx->lastActivityMs + idleBudgetMs);
+                } else {
+                    timedOut = (now >= hdrDeadline);
+                }
+                if (timedOut) {
+                    ctx->error = "timed out";
+                    lk.unlock();
                     [task cancel];
-                    resp.error = "Timed out";
+                    lk.lock();
                     break;
                 }
-                cv.wait_for(lk, std::chrono::milliseconds(15));
+                ctx->cv.wait_for(lk, std::chrono::milliseconds(15));
+            }
+            resp.statusCode = ctx->statusCode;
+            resp.body = std::move(ctx->body);
+            resp.error = std::move(ctx->error);
+            if (!resp.error.empty() && resp.statusCode == 0) {
+                resp.body.clear();
             }
         }
-        [session invalidateAndCancel];
+        [handle.delegate unregisterTaskId:task.taskIdentifier];
     }
     return resp;
 }
@@ -324,7 +516,7 @@ HttpResponse httpGet(const std::string& url,
 }
 
 void httpResetConnectionPool() {
-    // Ephemeral NSURLSessions clean up per call; persistent pool tuning can be added on macOS if needed.
+    MacHttpSessionPool::instance().reset();
 }
 
 HttpDownloadResult httpDownloadFile(const std::string& url,
@@ -351,11 +543,14 @@ HttpDownloadResult httpDownloadFile(const std::string& url,
     }
 
     @autoreleasepool {
-        NSMutableURLRequest* req = buildRequest("GET", url, bearerToken, 60000, "", nullptr);
+        bool isLocal = false;
+        std::string normUrl = normalizeMacRequestUrl(url, isLocal);
+        NSMutableURLRequest* req = buildRequest("GET", normUrl, bearerToken, 60000, "", nullptr, false);
         if (!req) {
             res.error = "Invalid download URL";
             return res;
         }
+        [req setValue:@"*/*" forHTTPHeaderField:@"Accept"];
         if (existing > 0) {
             std::string rng = "bytes=" + std::to_string(existing) + "-";
             [req setValue:[NSString stringWithUTF8String:rng.c_str()] forHTTPHeaderField:@"Range"];
@@ -385,6 +580,7 @@ HttpDownloadResult httpDownloadFile(const std::string& url,
         NSURLSessionConfiguration* cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
         cfg.timeoutIntervalForRequest = 60.0;
         cfg.timeoutIntervalForResource = 3600.0;
+        if (isLocal) cfg.connectionProxyDictionary = @{};
         NSURLSession* session = [NSURLSession sessionWithConfiguration:cfg delegate:del delegateQueue:nil];
         NSURLSessionDataTask* task = [session dataTaskWithRequest:req];
         [task resume];

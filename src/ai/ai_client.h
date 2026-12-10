@@ -26,6 +26,14 @@ std::vector<WordAlignment> resolveWordAlignments(
     const HighlightedText& translation,
     const std::vector<std::pair<std::string, std::string>>& rawPairs);
 
+// Enriches resolved word alignments with deterministic (<1ms) offline bilingual dictionary matching
+// for unclaimed source words and 2-word compounds whose glosses appear in unclaimed spans of `translation`.
+void augmentWordAlignmentsWithDict(
+    const HighlightedText& sentence,
+    const HighlightedText& translation,
+    const std::function<DictEntry(const std::string&)>& dictLookup,
+    std::vector<WordAlignment>& alignments);
+
 // Strips <think>...</think> and ```json ... ``` fences and extracts the outermost JSON object string.
 std::string extractJsonFromLlmOutput(const std::string& llmText);
 
@@ -93,6 +101,11 @@ void refineVlmLookAlikeWithGlyphMatcher(const CjkGlyphMatcher* matcher,
                                         const std::atomic<bool>* cancelFlag,
                                         AiExplainResult& aiRes);
 
+// Returns true only when the active AI provider is actually configured and usable
+// (prevents unconfigured Built-in Local defaults with empty modelPath from firing doomed
+// localhost requests or popping up "cannot connect" errors before the user sets up AI).
+bool isAiEffectivelyConfigured(const AppConfig& cfg);
+
 class AiClient {
 public:
     // Executes contextual word explanation + optional full-sentence extraction & highlighted translation
@@ -111,7 +124,16 @@ public:
                                                   const std::atomic<bool>* cancelFlag = nullptr,
                                                   const DictEntry* initialDict = nullptr);
 
-    // Quick connection test for Settings dialog (cooperatively cancellable).
+    // Phase-2 focused text-only word alignment pass (temperature=0, no image) for local models,
+    // merging model pairs through outlier guards + offline dictionary verification.
+    static bool alignSentencePair(const AppConfig& cfg,
+                                  const HighlightedText& sentence,
+                                  const HighlightedText& translation,
+                                  const std::function<DictEntry(const std::string&)>& dictLookup,
+                                  std::vector<WordAlignment>& outAlignments,
+                                  const std::atomic<bool>* cancelFlag = nullptr);
+
+        // Quick connection test for Settings dialog (cooperatively cancellable).
     static bool testConnection(const std::string& endpoint,
                                const std::string& model,
                                const std::string& apiKey,

@@ -22,6 +22,13 @@ public:
     virtual const std::string& name() const = 0;
     virtual size_t entryCount() const = 0;
     virtual bool lookupExact(const std::string& lowerKey, DictEntry& outEntry) const = 0;
+    // Optional multi-dictionary lookup hook (e.g. macOS DictionaryServices returns hits from every active OS dictionary).
+    virtual bool lookupAllExact(const std::string& lowerKey, std::vector<DictEntry>& outEntries) const {
+        DictEntry single;
+        if (!lookupExact(lowerKey, single)) return false;
+        outEntries.push_back(std::move(single));
+        return true;
+    }
 };
 
 inline uint16_t readBE16(const uint8_t* p) {

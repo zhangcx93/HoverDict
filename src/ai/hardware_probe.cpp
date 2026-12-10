@@ -252,7 +252,7 @@ std::vector<ComputeDeviceInfo> parseLlamaListDevicesOutput(const std::string& ou
         std::string idLow = toLowerAscii(id);
         std::string combined = idLow + " " + toLowerAscii(desc);
         bool looksDeviceId = sawHeader || hasAnyPrefix(idLow, {
-            "vulkan", "cuda", "rocm", "hip", "sycl", "opencl", "htp", "npu", "qnn", "openvino", "dml", "kompute", "metal"
+            "vulkan", "cuda", "rocm", "hip", "sycl", "opencl", "htp", "npu", "qnn", "openvino", "dml", "kompute", "metal", "mtl"
         });
         if (!looksDeviceId) continue;
 
@@ -260,7 +260,7 @@ std::vector<ComputeDeviceInfo> parseLlamaListDevicesOutput(const std::string& ou
         if (hasAnySubstr(combined, { "npu", "htp", "hexagon", "qnn", "neural", "ai boost", "ryzen ai", "ipu" })) {
             dev.isNpu = true;
         } else if (idLow != "cpu" &&
-                   (hasAnyPrefix(idLow, { "vulkan", "cuda", "rocm", "hip", "sycl", "opencl", "dml", "kompute", "metal" }) ||
+                   (hasAnyPrefix(idLow, { "vulkan", "cuda", "rocm", "hip", "sycl", "opencl", "dml", "kompute", "metal", "mtl" }) ||
                     hasAnySubstr(combined, { "nvidia", "geforce", "radeon", "intel", "apple", "gpu" }))) {
             dev.isGpu = true;
         }
@@ -425,7 +425,8 @@ HardwareAccelInventory LocalRuntimeManager::probeHardwareAccel(const std::string
     HardwareAccelInventory inv;
     inv.systemNpuNames = detectSystemNpuDevices();
     std::string out;
-    if (platform::runProcessCaptureOutput(exeUtf8, { "--list-devices" }, 3500, cancelFlag, out, /*applyLlamaEnv=*/true)) {
+    // Allow up to 8s so cold-start Metal / Vulkan shader compilation never falsely reports GPU: None.
+    if (platform::runProcessCaptureOutput(exeUtf8, { "--list-devices" }, 8000, cancelFlag, out, /*applyLlamaEnv=*/true)) {
         inv.runtimeDevices = parseLlamaListDevicesOutput(out);
     }
     const bool cancelled = (cancelFlag && cancelFlag->load(std::memory_order_acquire));

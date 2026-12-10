@@ -380,6 +380,10 @@ void HotkeyMonitor::resetAndReinstall() {
     }
 }
 
+bool HotkeyMonitor::isHealthy() const {
+    return impl_ && impl_->hookHwnd.load(std::memory_order_acquire) != nullptr;
+}
+
 void HotkeyMonitor::updatePopupState(bool visible, const RectI& cardRect, const RectI& anchorWordRect,
                                      bool isNewShow, bool pinned, bool requireEnterBeforeAutoLeave) {
     uint64_t nextGen = impl_->popupGenCounter;

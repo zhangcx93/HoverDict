@@ -16,40 +16,46 @@ src/
 │   ├── image_codec.h         # BGRA -> JPEG encoding (WIC / ImageIO)
 │   ├── glyph_rasterizer.h    # CJK glyph rasterization (GDI / CoreText)
 │   ├── startup_platform.h    # Login startup sync (Registry / LaunchAgent plist)
-│   ├── display.h             # Cursor monitor/workArea/DPI & highlight anchor capture
+│   ├── display.h             # Cursor monitor/workArea/DPI/backingScale & highlight anchor capture
 │   ├── win/                  # Windows implementations (*.cpp)
 │   └── macos/                # macOS implementations (*.mm / *.cpp)
 ├── common/                   # 100% shared: config, key_codes, utf8, fs_utils, i18n, json_lite, log, startup, types
 ├── dict/                     # 100% shared: .hdict, StarDict, MDict (.mdx), lemmatizer, catalog, builder, downloader
 ├── ocr/                      # Shared: tokenizer, quality, paragraph, sentence_extractor, cjk_glyph_matcher, IOcrEngine
 │   ├── win/                  # WinRT OCR (WinrtOcrEngine)
-│   └── macos/                # Apple Vision OCR (VisionOcrEngine via VNRecognizeTextRequest)
-├── capture/                  # Shared: IScreenCapture, vlm_image_encoder (cursor marker + JPEG)
+│   └── macos/                # Apple Vision OCR (VisionOcrEngine via VNRecognizeTextRequest + per-char CJK boxes)
+├── capture/                  # Shared: IScreenCapture, vlm_image_encoder (cursor marker + JPEG, Retina pixelScale-aware)
 │   ├── win/                  # DXGI Desktop Duplication + BitBlt + screen context
-│   └── macos/                # MacScreenCapture (CGDisplay / ScreenCaptureKit target)
+│   └── macos/                # MacScreenCapture (ScreenCaptureKit SCScreenshotManager / macOS 13 SCStream fallback)
 ├── input/                    # Shared: hotkey_events, hotkey_state (pure state machine), HotkeyMonitor PIMPL
 │   ├── win/                  # Win32 WH_KEYBOARD_LL / WH_MOUSE_LL hooks
 │   └── macos/                # CGEventTap implementation
 ├── audio/                    # Shared: tts_engine.h interface
 │   ├── win/                  # WinRT SpeechSynthesizer
 │   └── macos/                # AVFoundation AVSpeechSynthesizer
-├── ai/                       # Shared: protocol, connectors, client, highlight matcher/reconcile, hardware probe,
+├── ai/                       # Shared: protocol, connectors, client, highlight matcher/reconcile, hardware probe (Metal MTL0),
 │   │                         #         local_runtime, model catalog/manager/downloader
-│   ├── win/                  # WinHTTP client
-│   └── macos/                # NSURLSession client (sync, SSE streaming, resumable file download)
+│   ├── win/                  # WinHTTP pooled client
+│   └── macos/                # Pooled NSURLSession client (sync, SSE streaming, stale-socket retry, resumable download)
 ├── app/                      # Shared: app_types, ui_presenters (IPopupPresenter / IWordHighlightPresenter),
 │   │                         #         LookupOrchestrator (capture -> OCR -> dict -> prefetch -> AI pipeline)
 │   ├── win/                  # Win32 entry point (main_win.cpp)
-│   └── macos/                # AppKit entry point & menu bar scaffold (main_mac.mm)
+│   └── macos/                # Full AppKit controller & menu bar app (main_mac.mm)
 ├── ui/                       # Shared: theme_tokens, typography, layout, popup_layout, word_highlight_core,
 │   │                         #         speaker_controller, settings_presets
 │   ├── win/                  # Direct2D / DirectWrite / Win32 windows & settings
-│   └── macos/                # AppKit NSPanel popup & highlight presenter scaffolds (macos_presenters.mm)
+│   └── macos/                # Native AppKit & CoreGraphics UI:
+│                             #   macos_popup_panel.mm       (NSPanel floating popup, animations, alignment hover, streaming)
+│                             #   macos_word_highlight.mm    (Click-through organic chisel-tip highlighter overlay)
+│                             #   macos_region_overlay.mm    (Mouse-drag box & multi-monitor crosshair snip mode)
+│                             #   macos_main_window.mm       (Search/translate window, hover sandbox, quick examples)
+│                             #   macos_settings_window.mm   (4-tab Settings: AI Setup, Model Library, General, Dictionaries)
+│                             #   macos_onboarding_window.mm (4-step setup & live macOS Permissions wizard)
 └── qa/win/                   # Windows live GUI QA harness
 
 resources/
 ├── win/                      # app.rc, icons, manifest
-└── macos/                    # Info.plist.in, AppIcon.icns
+└── macos/                    # Info.plist.in, AppIcon.icns, entitlements.plist
 ```
 
 ### Automated Cross-Platform Guardrails
@@ -57,60 +63,70 @@ resources/
 
 ---
 
-## 2. All-in-One Build & Test Workflow
+## 2. Coordinate System & Retina Scaling Model
 
-HoverDict provides three consistent entry points backed by the same `CMakeLists.txt` + `CTest` targets (`hoverdict_core`, `HoverDict`, `hoverdict_tests`):
+On macOS, Quartz (`CGEventGetLocation`, `CGDisplayBounds`, `SCDisplay.frame`, `kCGWindowBounds`) uses **global top-left points** (`1 pt == 1 DIP`), while AppKit (`NSScreen`, `NSWindow`) uses **global bottom-left points**, and Retina displays render at `backingScaleFactor` (2× on built-in Retina).
 
-| Task | Cross-Platform Python CLI | Windows PowerShell | macOS / POSIX Shell |
-|---|---|---|---|
-| Check toolchain & assets | `python3 scripts/dev.py doctor` | `uv run python scripts/dev.py doctor` | `./build.sh --doctor` |
-| Build core + run tests only | `python3 scripts/dev.py test --core-only --config Debug` | `.\build.ps1 -CoreOnly -RunTests` | `./build.sh --core-only --config Debug --test` |
-| Full Release build + tests | `python3 scripts/dev.py all` | `.\build.ps1 -Config Release -RunTests` | `./build.sh --config Release --test` |
-| Clean build | `python3 scripts/dev.py all --clean` | `.\build.ps1 -Clean -RunTests` | `./build.sh --clean --test` |
-| CMake Presets | `cmake --preset macos-debug && cmake --build --preset macos-debug && ctest --preset macos-debug` | `cmake --preset windows-release` | `cmake --preset macos-release` |
+HoverDict keeps all multi-monitor and Retina math unified and exact:
+- **Screen / UI Space**: `display_mac.mm` reports `monitorRect`, `workRect`, and `cursor` in global top-left points with `dpi = 96` (`1 screen unit == 1 DIP`), eliminating monitor-seam discontinuities across mixed 2× Retina + 1× external setups.
+- **Full-Resolution Retina Capture**: `MacScreenCapture` captures native Retina pixels via `ScreenCaptureKit` (`width = roi.width * backingScale`, `height = roi.height * backingScale`) and records `CapturedImage::pixelScale = backingScale`.
+- **Pixel-Scale-Aware Pipeline**: `VisionOcrEngine`, `vlm_image_encoder.cpp`, `word_highlight_core.cpp`, `cjk_glyph_matcher.cpp`, and `lookup_orchestrator.cpp` honor `CapturedImage::pixelScale` (always `1.0f` on Windows) so OCR, VLM cursor markers, CJK glyph matching, and word backdrop sampling operate at full native 2× Retina sharpness while emitting global point rectangles.
 
 ---
 
-## 3. Day-1 Bring-Up on a Real Mac
+## 3. Build, Test & Packaging Workflow on macOS
 
 ### Prerequisites
 ```bash
 xcode-select --install
 brew install cmake ninja
+# Optional: install Metal-enabled llama-server for Built-in Local AI
+brew install llama.cpp
 ```
 
-### Step 1: Verify Core Library + All Unit Tests First
-Build and test `hoverdict_core` + `hoverdict_tests` without UI distractions:
+### Build & Run Unit Tests
 ```bash
+# Check toolchain & environment
 ./build.sh --doctor
+
+# Build shared core library + macOS backends + run full CTest suite
 ./build.sh --core-only --config Debug --test
-```
-This compiles and tests:
-- All shared common/dict/OCR/AI/hotkey/layout/orchestrator modules under Apple Clang (`-std=c++17 -Wall -Wextra`)
-- All `src/platform/macos/*` backends (`MappedFile`, `ManagedProcess`, `net_mac`, `image_codec_mac`, `glyph_rasterizer_mac`, `startup_mac`, `display_mac`, `platform_mac`)
-- `src/ai/macos/http_client_mac.mm` (tested live against the cross-platform POSIX `LoopbackMockServer`)
-- `src/input/macos/hotkey_monitor_mac.mm`
 
-### Step 2: Build & Run the macOS App Bundle Scaffold
-```bash
-./build.sh --config Debug --test
-open build/macos-debug/HoverDict.app --args --preview
-```
-To view stdout/stderr logs live during development, launch the bundle binary directly from Terminal:
-```bash
-./build/macos-debug/HoverDict.app/Contents/MacOS/HoverDict --preview
+# Full Release HoverDict.app build + unit tests
+./build.sh --config Release --test
+
+# Launch HoverDict.app (or preview popup card directly)
+open build/macos-release/HoverDict.app
+./build/macos-release/HoverDict.app/Contents/MacOS/HoverDict --preview
 ```
 
-### Step 3: Grant macOS Permissions (During Dev)
-When running from Terminal (or running `HoverDict.app` directly), grant:
-1. **System Settings → Privacy & Security → Screen & System Audio Recording** (for screen capture around cursor)
-2. **System Settings → Privacy & Security → Accessibility** and **Input Monitoring** (for global `CGEventTap` hold-to-lookup hotkey detection)
+### Code Signing, Notarization & `.dmg` Packaging
+```bash
+# Local ad-hoc signed HoverDict.app + .dmg in ./dist/
+./scripts/package_macos.sh
+
+# Bundle Metal llama-server & offline ecdict.hdict into HoverDict.app/Contents/Resources/
+./scripts/package_macos.sh \
+  --llama-server /opt/homebrew/bin/llama-server \
+  --ecdict ./dicts/ecdict.hdict
+
+# Production Developer ID signing + Apple notarization & stapling
+./scripts/package_macos.sh \
+  --sign "Developer ID Application: Your Name (TEAMID)" \
+  --notarize-profile AC_NOTARY_PROFILE
+```
+
+### macOS Runtime Permissions & Default Shortcuts
+- **Fresh-install shortcuts on macOS**: `Option + Shift` (hold 200 ms) for hover lookup; `Option + Shift + Q` for crosshair paragraph snip (configurable in **Settings → General**).
+- **Permissions**: Granted interactively via the built-in **Setup & Permissions** onboarding wizard (or **System Settings → Privacy & Security**):
+  1. **Screen & System Audio Recording** (`ScreenCaptureKit` capture around cursor, excluding HoverDict's own windows).
+  2. **Accessibility** & **Input Monitoring** (global `CGEventTap` hold-to-lookup & dismiss).
 
 ---
 
 ## 4. Storage Paths: Windows Portable vs macOS Bundle
 
-- **Windows**: Portable layout — `exeDir == resourceDir == userDataDir`, so `release/config.json`, `release/dicts/`, `release/models/`, and `release/runtime/llama-server.exe` stay co-located beside `HoverDict.exe`.
+- **Windows**: Portable layout — `exeDir == resourceDir == userDataDir`.
 - **macOS**: Signed `.app` bundles are read-only, so `platform_mac.mm` separates:
   - **Resources** (`getResourceDirUtf8()`): `HoverDict.app/Contents/Resources` (bundled `dicts/`, `runtime/llama-server`)
   - **User Data** (`getUserDataDirUtf8()`): `~/Library/Application Support/HoverDict` (`config.json`, downloaded dicts/models)
@@ -119,28 +135,11 @@ When running from Terminal (or running `HoverDict.app` directly), grant:
 
 ---
 
-## 5. Prioritized macOS Development Checklist (Next Session)
+## 5. Completed macOS Migration Checklist
 
-1. **Green Core & Tests (`hoverdict_core` + `hoverdict_tests`)**
-   - Resolve any Apple Clang warnings or Objective-C++ edge cases in `src/platform/macos/*`, `src/ai/macos/http_client_mac.mm`, and `src/input/macos/hotkey_monitor_mac.mm`.
-   - Verify SSE streaming chunk latency in `http_client_mac.mm` against a local `llama-server` or mock streaming server.
-2. **Coordinate System & Retina Scaling Audit**
-   - Quartz (`CGEvent`, `CGDisplayBounds`) uses **global points** with top-left primary origin; `AppKit` (`NSScreen`, `NSWindow`) uses **global points** with bottom-left primary origin; `CGImage` pixels are scaled by `backingScaleFactor` (2× on Retina).
-   - Verify end-to-end consistency across `display_mac.mm` → `hotkey_monitor_mac.mm` → `screen_capture_mac.mm` → `vision_ocr.mm` → `macos_presenters.mm` on both built-in Retina and external multi-monitor setups.
-3. **Upgrade Screen Capture to ScreenCaptureKit**
-   - `screen_capture_mac.mm` currently uses `CGDisplayCreateImageForRect` as a compiling baseline, which Apple deprecated in macOS 14 and removed in the macOS 15 SDK.
-   - Replace with `ScreenCaptureKit` (`SCScreenshotManager` on macOS 14+ / `SCStream` single-frame fallback on macOS 13), keeping `IScreenCapture` unchanged.
-4. **Hotkey UX & Permissions Onboarding**
-   - Verify `CGEventTap` hold-to-lookup, Escape/click-outside dismiss, and region drag-to-translate on macOS.
-   - Consider macOS-friendly fresh-install shortcut default (e.g., `Option+Shift` or `Cmd+Option`, already parsed by `config.cpp` via `cmd`/`opt` aliases) without changing Windows defaults (`Ctrl+Shift+Alt`).
-   - Add `AXIsProcessTrustedWithOptions` / `CGPreflightScreenCaptureAccess` checks in onboarding UI.
-5. **Native macOS UI Implementation (AppKit / SwiftUI)**
-   - Replace the minimal scaffold in `src/ui/macos/macos_presenters.mm` with full native presenters reusing shared `theme_tokens.h`, `typography.h`, `layout.h`, `popup_layout.h`, `word_highlight_core.h`, and `speaker_controller.h`:
-     - **Floating `NSPanel` Popup**: smooth cubic ease-out height expansion, scrollable AI section, highlighted translation spans, headword/sentence TTS speaker buttons, pin toggle.
-     - **Word Highlight Overlay**: click-through borderless `NSWindow` (`ignoresMouseEvents = YES`) tracking the hovered word using `word_highlight_core.h`.
-     - **Region Selection Overlay**: translucent full-display drag box for paragraph translation.
-     - **Menu Bar (`NSStatusItem`) + Main / Settings / Onboarding Windows**: bind directly to shared `AppConfig`, `DictManager`, `ModelManager`, `LocalRuntimeManager`, and `i18n.h`.
-6. **Local Metal LLM Runtime & Packaging**
-   - Bundle Apple Silicon Metal-enabled `llama-server` into `HoverDict.app/Contents/Resources/runtime/llama-server` and `ecdict.hdict` into `Resources/dicts/ecdict.hdict`.
-   - Verify `LocalRuntimeManager` startup, `-ngl 99` Metal offload, and clean shutdown on app termination.
-   - Add code signing (`codesign`), notarization (`notarytool`), and `.dmg` packaging script.
+- [x] **Green Core & Tests (`hoverdict_core` + `hoverdict_tests`)**: Zero Apple Clang warnings, persistent pooled `NSURLSession` with normalized error mapping, keep-alive stale-socket retry, and low-latency SSE streaming.
+- [x] **Coordinate System & Retina Scaling Audit**: Unified global top-left point space (`dpi = 96`) + `CapturedImage::pixelScale` full Retina capture across `display_mac.mm`, `hotkey_monitor_mac.mm`, `screen_capture_mac.mm`, `vision_ocr.mm`, `vlm_image_encoder.cpp`, `word_highlight_core`, and all AppKit presenters.
+- [x] **ScreenCaptureKit Capture Backend**: `SCScreenshotManager` (macOS 14+) + `SCStream` single-frame fallback (macOS 13), excluding HoverDict's own app windows cleanly and collecting `CGWindowListCopyWindowInfo` window context.
+- [x] **Hotkey UX & Permissions Onboarding**: `CGEventTap` hold/prefetch/dismiss/wheel/region drag, macOS-friendly fresh-install defaults (`Option + Shift` / `Option + Shift + Q`), and live-polled `CGPreflightScreenCaptureAccess` + `AXIsProcessTrusted` onboarding wizard.
+- [x] **Native macOS UI (AppKit + CoreGraphics)**: Floating non-activating `NSPanel` popup (cubic ease-out expansion, colored POS pills, clickable lemma chip, bidirectional alignment hover + click-to-speak, TTS pulsing waves, pin toggle, streaming paragraph card), click-through organic chisel-tip word highlighter overlay, multi-monitor region selection & crosshair snip overlay, menu bar `NSStatusItem`, Main Window, 4-tab Settings Window, and Onboarding Window.
+- [x] **Local Metal LLM Runtime & Packaging**: Apple Silicon `MTL0` Metal GPU detection + `-ngl 99` offload + Homebrew `llama-server` fallback + clean child process teardown + `scripts/package_macos.sh` (`codesign`, `notarytool`, `.dmg`).

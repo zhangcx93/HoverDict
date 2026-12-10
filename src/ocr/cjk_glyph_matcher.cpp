@@ -438,21 +438,26 @@ CjkGlyphMatch CjkGlyphMatcher::matchAtCursor(const CapturedImage& img,
     }
     if (!idx || idx->codepoints.empty()) return out;
 
-    const float dpiScale = std::max(1.0f, static_cast<float>(img.dpi) / 96.0f);
-    const int cx = img.cursorX - img.screenX;
-    const int cy = img.cursorY - img.screenY;
+    const float pxScale = std::max(1.0f, img.pixelScale);
+    const float dpiScale = std::max(1.0f, static_cast<float>(img.dpi) / 96.0f) * pxScale;
+    const int cx = static_cast<int>(std::lround((img.cursorX - img.screenX) * pxScale));
+    const int cy = static_cast<int>(std::lround((img.cursorY - img.screenY) * pxScale));
 
     int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
     const bool hasKnown = (knownCharScreenRect && !knownCharScreenRect->empty() &&
                            knownCharScreenRect->width() >= 6 && knownCharScreenRect->height() >= 6);
     if (hasKnown) {
-        const int kw = knownCharScreenRect->width();
-        const int kh = knownCharScreenRect->height();
-        const int pad = std::max(12, std::max(kw, kh));
-        x0 = std::max(0, knownCharScreenRect->left - img.screenX - pad);
-        y0 = std::max(0, knownCharScreenRect->top - img.screenY - pad);
-        x1 = std::min(img.width, knownCharScreenRect->right - img.screenX + pad);
-        y1 = std::min(img.height, knownCharScreenRect->bottom - img.screenY + pad);
+        const int kl = static_cast<int>(std::floor((knownCharScreenRect->left - img.screenX) * pxScale));
+        const int kt = static_cast<int>(std::floor((knownCharScreenRect->top - img.screenY) * pxScale));
+        const int kr = static_cast<int>(std::ceil((knownCharScreenRect->right - img.screenX) * pxScale));
+        const int kb = static_cast<int>(std::ceil((knownCharScreenRect->bottom - img.screenY) * pxScale));
+        const int kw = std::max(1, kr - kl);
+        const int kh = std::max(1, kb - kt);
+        const int pad = std::max(static_cast<int>(std::lround(12.0f * pxScale)), std::max(kw, kh));
+        x0 = std::max(0, kl - pad);
+        y0 = std::max(0, kt - pad);
+        x1 = std::min(img.width, kr + pad);
+        y1 = std::min(img.height, kb + pad);
     } else {
         const int halfW = static_cast<int>(std::lround(42.0f * dpiScale));
         const int halfH = static_cast<int>(std::lround(34.0f * dpiScale));
@@ -768,10 +773,10 @@ CjkGlyphMatch CjkGlyphMatcher::matchAtCursor(const CapturedImage& img,
     out.margin = (cp2 != 0) ? (best1 - best2) : best1;
     out.aspectRatio = static_cast<float>(gw) / static_cast<float>(gh);
     out.glyphScreenRect = {
-        img.screenX + x0 + bx0,
-        img.screenY + y0 + by0,
-        img.screenX + x0 + bx1 + 1,
-        img.screenY + y0 + by1 + 1
+        img.screenX + static_cast<int>(std::floor(static_cast<double>(x0 + bx0) / pxScale)),
+        img.screenY + static_cast<int>(std::floor(static_cast<double>(y0 + by0) / pxScale)),
+        img.screenX + static_cast<int>(std::ceil(static_cast<double>(x0 + bx1 + 1) / pxScale)),
+        img.screenY + static_cast<int>(std::ceil(static_cast<double>(y0 + by1 + 1) / pxScale))
     };
     out.isStrong = (out.topScore >= 0.75f &&
                     out.margin >= 0.035f &&

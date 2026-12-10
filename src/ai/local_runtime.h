@@ -137,6 +137,8 @@ public:
     void requestStop();
     void stopManagedLlama();
     uint32_t primaryProcessId() const;
+    // Returns true if a managed llama-server was started and exited unexpectedly while idle/running.
+    bool isManagedLlamaUnexpectedlyDead() const;
 
 private:
     struct InstanceSpec {
@@ -181,6 +183,7 @@ private:
     InstanceSpec runningPrimary_;
     InstanceSpec runningTranslate_;
     std::atomic<bool> stopRequested_{ false };
+    std::atomic<bool> startupInProgress_{ false };
     std::thread startupThread_;
 };
 

@@ -111,6 +111,7 @@ private:
 
     std::string currentQuery_;
     DictEntry dict_;
+    std::vector<bool> expandedBlocks_;
     AiExplainResult ai_;
     bool hasAi_ = false;
     bool aiLoading_ = false;
@@ -130,7 +131,10 @@ private:
 
     int hoveredCtrl_ = 0; // 1=clear,2=translate,3=hoverPill,4=settings,5=preview,6=wordSpk,7=sentSpk,8=copyAi,9=lemmaChip,10=setupGuide
     int hoveredChipIdx_ = -1;
+    int hoveredToggleBlock_ = -1;
     bool hoveredChipIsHist_ = false;
+    float senseBlockX_ = 0.0f;
+    float senseBlockY_ = 0.0f;
     float sentenceBoxX_ = 0.0f;
     float sentenceBoxY_ = 0.0f;
     ui::SentenceWordHover sentenceHover_{};

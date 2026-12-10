@@ -243,7 +243,11 @@ BoxPickResult pickTokenInWordBox(const OcrWordBox& w, int cursorX,
     if (subs.size() == 1) {
         const auto& s = subs[0];
         if (prefs.accepts(s.script)) {
-            out.found = true; out.word = s.text; out.wordRect = w.screenRect; out.script = s.script;
+            out.found = true;
+            out.word = s.text;
+            out.wordRect = (!s.estRect.empty() && s.estRect.width() < w.screenRect.width())
+                ? s.estRect : w.screenRect;
+            out.script = s.script;
         } else {
             out.substantiveNonPrioritized = true;
         }

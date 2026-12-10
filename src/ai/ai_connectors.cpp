@@ -344,6 +344,17 @@ const SchemaSpec* getSchemaSpec(ai_detail::AiJsonSchemaKind kind) {
         { "highlight_in_translation", SchemaFieldType::String },
         { "alignments", SchemaFieldType::AlignmentArray }
     };
+    static constexpr SchemaFieldSpec kHoverFastFields[] = {
+        { "word", SchemaFieldType::String },
+        { "phonetic", SchemaFieldType::String },
+        { "lemma", SchemaFieldType::String },
+        { "dict_def", SchemaFieldType::String },
+        { "context_meaning", SchemaFieldType::String },
+        { "in_sentence", SchemaFieldType::Boolean },
+        { "sentence", SchemaFieldType::String },
+        { "translation", SchemaFieldType::String },
+        { "highlight_in_translation", SchemaFieldType::String }
+    };
     static constexpr SchemaFieldSpec kStage1Fields[] = {
         { "word", SchemaFieldType::String },
         { "phonetic", SchemaFieldType::String },
@@ -369,20 +380,27 @@ const SchemaSpec* getSchemaSpec(ai_detail::AiJsonSchemaKind kind) {
         { "context_meaning", SchemaFieldType::String },
         { "alignments", SchemaFieldType::AlignmentArray }
     };
+    static constexpr SchemaFieldSpec kAlignFields[] = {
+        { "a", SchemaFieldType::AlignmentArray }
+    };
     static constexpr SchemaFieldSpec kPingFields[] = {
         { "ok", SchemaFieldType::Boolean }
     };
     static constexpr SchemaSpec kHover{ "hover_explain", kHoverFields, std::size(kHoverFields) };
+    static constexpr SchemaSpec kHoverFast{ "hover_explain_fast", kHoverFastFields, std::size(kHoverFastFields) };
     static constexpr SchemaSpec kStage1{ "vision_stage1", kStage1Fields, std::size(kStage1Fields) };
     static constexpr SchemaSpec kWord{ "word_explain", kWordFields, std::size(kWordFields) };
     static constexpr SchemaSpec kSent{ "sentence_translate", kSentFields, std::size(kSentFields) };
+    static constexpr SchemaSpec kAlign{ "word_align", kAlignFields, std::size(kAlignFields) };
     static constexpr SchemaSpec kPing{ "ping_reply", kPingFields, std::size(kPingFields) };
 
     switch (kind) {
         case ai_detail::AiJsonSchemaKind::HoverExplain:      return &kHover;
+        case ai_detail::AiJsonSchemaKind::HoverExplainFast:  return &kHoverFast;
         case ai_detail::AiJsonSchemaKind::VisionStage1:      return &kStage1;
         case ai_detail::AiJsonSchemaKind::WordExplain:       return &kWord;
         case ai_detail::AiJsonSchemaKind::SentenceTranslate: return &kSent;
+        case ai_detail::AiJsonSchemaKind::WordAlign:         return &kAlign;
         case ai_detail::AiJsonSchemaKind::Ping:              return &kPing;
         default: return nullptr;
     }
@@ -434,7 +452,7 @@ JsonValue buildGeminiResponseSchema(ai_detail::AiJsonSchemaKind kind) {
     return schema;
 }
 
-JsonValue buildOllamaJsonSchema(ai_detail::AiJsonSchemaKind kind) {
+JsonValue buildOllamaJsonSchema(ai_detail::AiJsonSchemaKind kind, int maxAlignItems = 0) {
     const SchemaSpec* spec = getSchemaSpec(kind);
     if (!spec) return JsonValue();
 
@@ -462,6 +480,7 @@ JsonValue buildOllamaJsonSchema(ai_detail::AiJsonSchemaKind kind) {
             itemSchema["properties"] = std::move(itemProps);
             itemSchema["required"] = std::move(itemReq);
             f["type"] = "array";
+            if (maxAlignItems > 0) f["maxItems"] = maxAlignItems;
             f["items"] = std::move(itemSchema);
         } else {
             f["type"] = "string";
@@ -474,11 +493,11 @@ JsonValue buildOllamaJsonSchema(ai_detail::AiJsonSchemaKind kind) {
     return schema;
 }
 
-JsonValue buildOpenAiJsonSchemaResponseFormat(ai_detail::AiJsonSchemaKind kind) {
+JsonValue buildOpenAiJsonSchemaResponseFormat(ai_detail::AiJsonSchemaKind kind, int maxAlignItems = 0) {
     const SchemaSpec* spec = getSchemaSpec(kind);
     if (!spec) return JsonValue();
 
-    JsonValue schema = buildOllamaJsonSchema(kind);
+    JsonValue schema = buildOllamaJsonSchema(kind, maxAlignItems);
     JsonValue js = JsonValue::object();
     js["name"] = spec->name;
     js["strict"] = true;
@@ -788,7 +807,8 @@ JsonValue buildGeminiNativePayload(const ChatCallRequest& req,
     payload["contents"] = std::move(contents);
 
     JsonValue genCfg = JsonValue::object();
-    genCfg["temperature"] = (req.schema == AiJsonSchemaKind::None) ? 0.3 : 0.1;
+    genCfg["temperature"] = (req.schema == AiJsonSchemaKind::None)
+        ? 0.3 : (req.schema == AiJsonSchemaKind::WordAlign ? 0.0 : 0.1);
     genCfg["maxOutputTokens"] = std::max(req.maxTokens, minMaxTokens);
 
     if (req.schema != AiJsonSchemaKind::None) {
@@ -853,7 +873,8 @@ JsonValue buildOpenAiCompatiblePayload(const ChatCallRequest& req,
     } else if (isDeepSeekReasoner) {
         payload["max_tokens"] = std::max(effMaxTok, 1024);
     } else {
-        payload["temperature"] = (req.schema == AiJsonSchemaKind::None) ? 0.3 : 0.1;
+        payload["temperature"] = (req.schema == AiJsonSchemaKind::None)
+            ? 0.3 : (req.schema == AiJsonSchemaKind::WordAlign ? 0.0 : 0.1);
         payload["max_tokens"] = effMaxTok;
     }
 
@@ -936,7 +957,8 @@ JsonValue buildOllamaNativePayload(const ChatCallRequest& req,
     }
 
     JsonValue opts = JsonValue::object();
-    opts["temperature"] = (req.schema == AiJsonSchemaKind::None) ? 0.3 : 0.1;
+    opts["temperature"] = (req.schema == AiJsonSchemaKind::None)
+        ? 0.3 : (req.schema == AiJsonSchemaKind::WordAlign ? 0.0 : 0.1);
     opts["num_predict"] = std::max(req.maxTokens, minNumPredict);
     payload["options"] = std::move(opts);
 

@@ -458,6 +458,50 @@ void testParagraphDragAndSnipHotkeys() {
         hm.feedMouseForTest(mouseMove({ 20, 20 }));
         EXPECT_EQ(env.countKind(HookEventKind::Dismiss), 2);
     }
+
+    // 10) Mac trackpad Option (Alt) + Left-Click Drag box commit, short-click replay, and bare LButton guard
+    {
+        MockEnv env; auto hooks = makeHooks(env);
+        AppConfig cfg;
+        cfg.shortcutVks = { KeyCode::Alt };
+        cfg.paragraphTranslateEnabled = true;
+        cfg.paragraphDragVks = { KeyCode::Alt, KeyCode::LButton };
+        HotkeyMonitor hm;
+        hm.attachTestHooks(&hooks, cfg);
+
+        // Bare Left-Click without Alt must NEVER be swallowed
+        EXPECT_TRUE(!hm.feedMouseForTest(mouseDown(MouseButton::Left, { 100, 100 })));
+        EXPECT_TRUE(!hm.feedMouseForTest(mouseUp(MouseButton::Left, { 100, 100 })));
+        EXPECT_EQ(env.countKind(HookEventKind::RegionCommit), 0);
+
+        // Hold Option + Left-Click Drag -> cancels Option hold timer & commits region cleanly
+        env.physDown[KeyCode::Alt] = true;
+        hm.feedKeyForTest(keyDown(KeyCode::LAlt));
+        EXPECT_TRUE(env.timerActive);
+        env.nowMs += 40;
+        EXPECT_TRUE(hm.feedMouseForTest(mouseDown(MouseButton::Left, { 100, 100 })));
+        EXPECT_TRUE(!env.timerActive);
+        env.nowMs += 120;
+        hm.feedMouseForTest(mouseMove({ 340, 220 }));
+        EXPECT_TRUE(env.countKind(HookEventKind::RegionUpdate) >= 1);
+        EXPECT_TRUE(hm.feedMouseForTest(mouseUp(MouseButton::Left, { 340, 220 })));
+        EXPECT_EQ(env.countKind(HookEventKind::RegionCommit), 1);
+
+        // Short Option + Left-Click -> replays Left-Click instead of committing tiny box
+        env.nowMs += 100;
+        EXPECT_TRUE(hm.feedMouseForTest(mouseDown(MouseButton::Left, { 200, 200 })));
+        env.nowMs += 30;
+        EXPECT_TRUE(hm.feedMouseForTest(mouseUp(MouseButton::Left, { 203, 202 })));
+        EXPECT_EQ(env.countKind(HookEventKind::RegionCommit), 1);
+        EXPECT_EQ(env.replayedButtons.size(), static_cast<size_t>(1));
+        EXPECT_EQ(env.replayedButtons[0], KeyCode::LButton);
+
+        // Bare LButton in paragraphDragVks (without modifier) MUST be rejected by buildHookConfig
+        AppConfig bareLeftCfg;
+        bareLeftCfg.paragraphDragVks = { KeyCode::LButton };
+        HookConfig hcBare = HotkeyStateMachine::buildHookConfig(bareLeftCfg);
+        EXPECT_EQ(hcBare.paraDragBtnVk, static_cast<uint8_t>(0));
+    }
 }
 
 void testSpeakerControllerBehavior() {

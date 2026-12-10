@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <unordered_set>
 
 namespace hoverdict::ai_detail {
 
@@ -711,6 +712,233 @@ void normalizeAndCoalesceSpans(const std::string& text, std::vector<TextSpan>& s
     spans = std::move(merged);
 }
 
+bool isEnglishArticleLower(const std::string& low) {
+    return low == "a" || low == "an" || low == "the";
+}
+
+bool isEnglishDictSkipStopword(const std::string& low) {
+    static const std::unordered_set<std::string> kStop = {
+        "a", "an", "the", "of", "in", "on", "at", "to", "for", "by", "with", "from", "as",
+        "is", "am", "are", "was", "were", "be", "been", "being", "it", "its", "this", "that",
+        "these", "those", "and", "or", "but", "if", "so", "than", "then", "into", "onto",
+        "of", "off", "up", "out", "about", "has", "have", "had", "do", "does", "did",
+        "will", "would", "can", "could", "may", "might", "shall", "should", "must"
+    };
+    return kStop.find(low) != kStop.end();
+}
+
+bool isCjkSingleParticle(const std::string& s) {
+    static const std::unordered_set<std::string> kParticles = {
+        "\xE7\x9A\x84", "\xE5\x9C\xB0", "\xE5\xBE\x97", // 的 地 得
+        "\xE4\xBA\x86", "\xE7\x9D\x80", "\xE8\xBF\x87", // 了 着 过
+        "\xE9\x82\xA3", "\xE8\xBF\x99", "\xE5\x85\xB6", // 那 这 其
+        "\xE5\x90\x97", "\xE5\x91\xA2", "\xE5\x90\xA7", // 吗 呢 吧
+        "\xE5\x9C\xA8", "\xE4\xB8\x8E", "\xE5\x92\x8C", // 在 与 和
+        "\xE6\x98\xAF", "\xE4\xB9\x8B", "\xE8\x80\x8C", // 是 之 而
+        "\xE4\xBB\xA5", "\xE4\xB8\xBA", "\xE4\xBA\x8E", // 以 为 于
+        "\xE6\x8A\x8A", "\xE8\xA2\xAB", "\xE5\xB0\x86", // 把 被 将
+        "\xE4\xB8\xAD", "\xE4\xB8\x8A", "\xE4\xB8\x8B", // 中 上 下
+        "\xE4\xB8\x80", "\xE4\xB8\xAA", "\xE4\xBB\xAC"  // 一 个 们
+    };
+    return kParticles.find(s) != kParticles.end();
+}
+
+// Rejects glaring small-LLM alignment hallucinations before span locking:
+//  - Single source word claiming a giant multi-word target clause (>=40% of sentence, >=8 CJK chars)
+//  - English article ("a"/"an"/"the") claiming a 3+ char CJK content phrase (e.g. "The" <-> "樱花那")
+//  - Long English content word (>=5 letters) mapped solely to a lone CJK structural particle (e.g. "blossoms" <-> "那")
+bool isAlignmentPairOutlier(const std::string& cleanS,
+                            const std::string& cleanT,
+                            size_t sentLen,
+                            size_t trLen) {
+    const size_t sWords = countWordTokens(cleanS);
+    const size_t tCps = countMeaningfulCps(cleanT);
+    const bool tHasCjk = tokenHasCjkOrKana(cleanT);
+
+    if (sWords == 1 && !tokenHasCjkOrKana(cleanS)) {
+        std::string lowS = toLowerAscii(cleanS);
+        if (isEnglishArticleLower(lowS) && tHasCjk && tCps >= 3) {
+            return true;
+        }
+        if (lowS.size() >= 5 && !isEnglishDictSkipStopword(lowS) && tHasCjk && tCps == 1 && isCjkSingleParticle(cleanT)) {
+            return true;
+        }
+        if (tHasCjk && tCps >= 8 && trLen >= 24 && cleanT.size() * 10 >= trLen * 3) {
+            return true;
+        }
+        if (!tHasCjk && countWordTokens(cleanT) >= 5 && trLen >= 24 && cleanT.size() * 10 >= trLen * 3) {
+            return true;
+        }
+    }
+    if (sWords >= 5 && sentLen >= 32 && cleanS.size() * 10 >= sentLen * 4 && !tHasCjk) {
+        return true;
+    }
+    return false;
+}
+
+std::string stripLeadingPosPrefix(std::string s) {
+    s = trimAscii(s);
+    // Strip prefixes like "n. ", "adj. ", "vt. ", "[名] ", "(v.) "
+    for (int pass = 0; pass < 2; ++pass) {
+        size_t dot = s.find('.');
+        if (dot != std::string::npos && dot > 0 && dot <= 5) {
+            bool allAlpha = true;
+            for (size_t i = 0; i < dot; ++i) {
+                unsigned char c = static_cast<unsigned char>(s[i]);
+                if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '/')) {
+                    allAlpha = false;
+                    break;
+                }
+            }
+            if (allAlpha) {
+                s = trimAscii(s.substr(dot + 1));
+                continue;
+            }
+        }
+        if (!s.empty() && (s.front() == '[' || s.front() == '(')) {
+            char close = (s.front() == '[') ? ']' : ')';
+            size_t end = s.find(close);
+            if (end != std::string::npos && end <= 14) {
+                s = trimAscii(s.substr(end + 1));
+                continue;
+            }
+        }
+        break;
+    }
+    return s;
+}
+
+struct DictGlossCandidate {
+    std::string text;
+    size_t cps = 0;
+    bool isExactDictEntry = true;
+};
+
+void collectGlossPieces(const std::string& rawDef,
+                        bool wantCjkTarget,
+                        std::unordered_set<std::string>& seen,
+                        std::vector<DictGlossCandidate>& out) {
+    if (rawDef.empty()) return;
+    // Strip parenthetical explanations like "(尤指...)" or "（用于...）"
+    std::string cleaned;
+    cleaned.reserve(rawDef.size());
+    int parenDepth = 0;
+    for (size_t i = 0; i < rawDef.size(); ) {
+        unsigned char c = static_cast<unsigned char>(rawDef[i]);
+        if (c == '(' || c == '[' || c == '<') { ++parenDepth; ++i; continue; }
+        if (c == ')' || c == ']' || c == '>') { if (parenDepth > 0) --parenDepth; ++i; continue; }
+        if (i + 2 < rawDef.size() && c == 0xEF && static_cast<unsigned char>(rawDef[i + 1]) == 0xBC &&
+            static_cast<unsigned char>(rawDef[i + 2]) == 0x88) { ++parenDepth; i += 3; continue; } // （
+        if (i + 2 < rawDef.size() && c == 0xEF && static_cast<unsigned char>(rawDef[i + 1]) == 0xBC &&
+            static_cast<unsigned char>(rawDef[i + 2]) == 0x89) { if (parenDepth > 0) --parenDepth; i += 3; continue; } // ）
+        if (i + 2 < rawDef.size() && c == 0xE3 && static_cast<unsigned char>(rawDef[i + 1]) == 0x80 &&
+            static_cast<unsigned char>(rawDef[i + 2]) == 0x90) { ++parenDepth; i += 3; continue; } // 【
+        if (i + 2 < rawDef.size() && c == 0xE3 && static_cast<unsigned char>(rawDef[i + 1]) == 0x80 &&
+            static_cast<unsigned char>(rawDef[i + 2]) == 0x91) { if (parenDepth > 0) --parenDepth; i += 3; continue; } // 】
+        if (parenDepth == 0) cleaned.push_back(rawDef[i]);
+        ++i;
+    }
+
+    auto pushPiece = [&](std::string piece, bool exactEntry) {
+        piece = stripLeadingPosPrefix(piece);
+        // Trim leading/trailing ASCII & CJK punctuation
+        while (!piece.empty() && (static_cast<unsigned char>(piece.front()) <= 0x20 ||
+                                  piece.front() == '~' || piece.front() == '-' || piece.front() == ':' ||
+                                  piece.front() == ';')) {
+            piece.erase(piece.begin());
+        }
+        while (!piece.empty() && (static_cast<unsigned char>(piece.back()) <= 0x20 ||
+                                  piece.back() == '.' || piece.back() == ',' || piece.back() == ';' ||
+                                  piece.back() == ':' || piece.back() == '!')) {
+            piece.pop_back();
+        }
+        if (piece.empty()) return;
+
+        if (wantCjkTarget) {
+            // Keep purely CJK/Kana pieces (no stray Latin notes/digits) of 1..6 chars
+            size_t pos = 0, cjkCount = 0;
+            bool hasOther = false;
+            while (pos < piece.size()) {
+                uint32_t cp = decodeUtf8Codepoint(piece, pos);
+                if (isCjkIdeographCp(cp) || isKanaCp(cp)) ++cjkCount;
+                else { hasOther = true; break; }
+            }
+            if (hasOther || cjkCount == 0 || cjkCount > 6) return;
+            if (cjkCount == 1 && isCjkSingleParticle(piece)) return;
+            if (seen.insert(piece).second) {
+                out.push_back({ piece, cjkCount, exactEntry });
+            }
+            if (cjkCount >= 3) {
+                std::string stem = stripTrailingCjkModifier(piece);
+                if (stem != piece && !stem.empty() && seen.insert(stem).second) {
+                    out.push_back({ stem, cjkCount - 1, false });
+                }
+            }
+        } else {
+            if (tokenHasCjkOrKana(piece)) return;
+            size_t wCount = countWordTokens(piece);
+            if (wCount == 0 || wCount > 2 || piece.size() < 3) return;
+            std::string low = toLowerAscii(piece);
+            if (wCount == 1 && isEnglishDictSkipStopword(low)) return;
+            if (seen.insert(low).second) {
+                out.push_back({ piece, piece.size(), exactEntry });
+            }
+        }
+    };
+
+    // Split on ASCII & CJK clause delimiters: ; , / \n ； ， 、 ： 。
+    size_t segStart = 0;
+    for (size_t i = 0; i <= cleaned.size(); ) {
+        bool isDelim = (i == cleaned.size());
+        size_t adv = 1;
+        if (!isDelim) {
+            unsigned char c = static_cast<unsigned char>(cleaned[i]);
+            if (c == ';' || c == ',' || c == '/' || c == '\n' || c == '\r' || c == '|') {
+                isDelim = true;
+            } else if (i + 2 < cleaned.size()) {
+                unsigned char c1 = static_cast<unsigned char>(cleaned[i + 1]);
+                unsigned char c2 = static_cast<unsigned char>(cleaned[i + 2]);
+                if ((c == 0xEF && c1 == 0xBC && (c2 == 0x9B || c2 == 0x8C || c2 == 0x9A)) || // ； ， ：
+                    (c == 0xE3 && c1 == 0x80 && (c2 == 0x81 || c2 == 0x82))) {               // 、 。
+                    isDelim = true;
+                    adv = 3;
+                }
+            }
+        }
+        if (isDelim) {
+            if (i > segStart) pushPiece(cleaned.substr(segStart, i - segStart), true);
+            segStart = i + adv;
+            i += adv;
+        } else {
+            ++i;
+        }
+    }
+}
+
+std::vector<DictGlossCandidate> extractBilingualGlossesFromDict(const DictEntry& entry, bool wantCjkTarget) {
+    std::vector<DictGlossCandidate> out;
+    if (!entry.found) return out;
+    std::unordered_set<std::string> seen;
+
+    auto ingestSenses = [&](const std::vector<DictSense>& senses) {
+        size_t limit = std::min<size_t>(senses.size(), 10);
+        for (size_t i = 0; i < limit; ++i) {
+            const std::string& raw = wantCjkTarget
+                ? (!senses[i].zh.empty() ? senses[i].zh : senses[i].en)
+                : (!senses[i].en.empty() ? senses[i].en : senses[i].zh);
+            collectGlossPieces(raw, wantCjkTarget, seen, out);
+        }
+    };
+    ingestSenses(entry.senses);
+    if (!wantCjkTarget) ingestSenses(entry.enSenses);
+    for (const auto& blk : entry.dictBlocks) {
+        ingestSenses(blk.senses);
+        if (!wantCjkTarget) ingestSenses(blk.enSenses);
+        if (out.size() >= 48) break;
+    }
+    return out;
+}
+
 } // namespace
 
 std::string findAlignedTargetHintForWord(
@@ -817,6 +1045,9 @@ std::vector<WordAlignment> resolveWordAlignments(
     for (const auto& kv : expandedPairs) {
         const std::string& cleanS = kv.first;
         const std::string& cleanT = kv.second;
+        if (isAlignmentPairOutlier(cleanS, cleanT, sentence.text.size(), translation.text.size())) {
+            continue;
+        }
 
         auto allSrc = findAllFlexibleSpans(sentence.text, cleanS);
         std::vector<TextSpan> unclaimed, exactReused, nestedSmaller;
@@ -1178,6 +1409,184 @@ std::vector<WordAlignment> resolveWordAlignments(
     });
 
     return out;
+}
+
+void augmentWordAlignmentsWithDict(
+    const HighlightedText& sentence,
+    const HighlightedText& translation,
+    const std::function<DictEntry(const std::string&)>& dictLookup,
+    std::vector<WordAlignment>& alignments) {
+    using namespace ai_detail;
+    if (!dictLookup || sentence.text.empty() || translation.text.empty()) return;
+
+    const bool srcIsCjk = isCjkDominantUtf8(sentence.text);
+    const bool tgtHasCjk = tokenHasCjkOrKana(translation.text);
+    // Focus dictionary alignment on cross-script pairs (e.g. EN/Latin <-> CJK) where lexical gloss lookup
+    // has high precision and near-zero false positives.
+    if (srcIsCjk == tgtHasCjk) return;
+
+    std::vector<uint8_t> srcClaimed(sentence.text.size(), 0);
+    std::vector<uint8_t> tgtClaimed(translation.text.size(), 0);
+    for (const auto& a : alignments) {
+        for (const auto& sp : a.sourceSpans) markSpanClaimed(srcClaimed, sp);
+        for (const auto& sp : a.translationSpans) markSpanClaimed(tgtClaimed, sp);
+    }
+    for (const auto& sp : sentence.highlights) markSpanClaimed(srcClaimed, sp);
+    for (const auto& sp : translation.highlights) markSpanClaimed(tgtClaimed, sp);
+
+    // Helper: estimate expected target byte center for a source span using nearest existing alignments
+    auto expectedTgtRel = [&](const TextSpan& srcSp) -> double {
+        const double srcMid = static_cast<double>(srcSp.start) + srcSp.length * 0.5;
+        const double srcRel = srcMid / static_cast<double>(sentence.text.size());
+        double leftDist = 1e18, rightDist = 1e18;
+        double leftTgtRel = -1.0, rightTgtRel = -1.0;
+        const double trLen = static_cast<double>(translation.text.size());
+        for (const auto& a : alignments) {
+            if (a.sourceSpans.empty() || a.translationSpans.empty()) continue;
+            const auto& as = a.sourceSpans[0];
+            const auto& at = a.translationSpans[0];
+            double aMid = static_cast<double>(as.start) + as.length * 0.5;
+            double tRel = (static_cast<double>(at.start) + at.length * 0.5) / trLen;
+            if (aMid <= srcMid && (srcMid - aMid) < leftDist) { leftDist = srcMid - aMid; leftTgtRel = tRel; }
+            if (aMid >= srcMid && (aMid - srcMid) < rightDist) { rightDist = aMid - srcMid; rightTgtRel = tRel; }
+        }
+        if (leftTgtRel >= 0.0 && rightTgtRel >= 0.0) return 0.5 * (leftTgtRel + rightTgtRel);
+        if (leftTgtRel >= 0.0) return leftTgtRel;
+        if (rightTgtRel >= 0.0) return rightTgtRel;
+        return srcRel;
+    };
+
+    // Tokenize Latin source sentence into word spans (including hyphenated compounds & apostrophes)
+    if (srcIsCjk) return; // CJK-source -> EN-target is primarily handled by Phase-2 LLM alignment
+
+    struct SrcWord {
+        TextSpan span;
+        std::string text;
+        std::string lower;
+        bool stopword = false;
+    };
+    std::vector<SrcWord> words;
+    auto isWordChar = [](unsigned char c) {
+        return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '\'' || c == '-' || c >= 0x80;
+    };
+    for (size_t i = 0; i < sentence.text.size(); ) {
+        unsigned char c = static_cast<unsigned char>(sentence.text[i]);
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c >= 0x80)) {
+            ++i;
+            continue;
+        }
+        size_t s = i;
+        while (i < sentence.text.size() && isWordChar(static_cast<unsigned char>(sentence.text[i]))) ++i;
+        size_t e = i;
+        while (e > s && (sentence.text[e - 1] == '-' || sentence.text[e - 1] == '\'')) --e;
+        if (e <= s) continue;
+        std::string tok = sentence.text.substr(s, e - s);
+        std::string low = toLowerAscii(tok);
+        words.push_back({ { s, e - s }, std::move(tok), low, isEnglishDictSkipStopword(low) });
+    }
+    if (words.empty()) return;
+
+    struct DictMatchCand {
+        TextSpan srcSpan;
+        TextSpan tgtSpan;
+        double score = 0.0;
+    };
+
+    auto findBestDictMatchForQuery = [&](const TextSpan& srcSpan,
+                                         const std::string& query,
+                                         size_t minCjkCps,
+                                         double bonus,
+                                         std::vector<DictMatchCand>& outCands) {
+        DictEntry de = dictLookup(query);
+        if (!de.found) return;
+        auto glosses = extractBilingualGlossesFromDict(de, /*wantCjkTarget=*/true);
+        if (glosses.empty()) return;
+
+        const double expRel = expectedTgtRel(srcSpan);
+        const double trLen = static_cast<double>(translation.text.size());
+
+        for (const auto& g : glosses) {
+            if (g.cps < minCjkCps) continue;
+            // Find all unclaimed occurrences of g.text in translation.text
+            size_t pos = 0;
+            while ((pos = translation.text.find(g.text, pos)) != std::string::npos) {
+                TextSpan cand{ pos, g.text.size() };
+                pos += g.text.size();
+                if (isSpanClaimed(tgtClaimed, cand) || isWholeSentenceBloated(translation.text, cand)) continue;
+
+                // Optionally include immediately adjacent unclaimed trailing modifier (的/地) if g.cps >= 2
+                if (g.cps >= 2 && cand.start + cand.length + 3 <= translation.text.size()) {
+                    const char* tail = translation.text.c_str() + cand.start + cand.length;
+                    if (std::memcmp(tail, "\xE7\x9A\x84", 3) == 0 || std::memcmp(tail, "\xE5\x9C\xB0", 3) == 0) {
+                        TextSpan ext{ cand.start, cand.length + 3 };
+                        if (!isSpanClaimed(tgtClaimed, ext) && !isWholeSentenceBloated(translation.text, ext)) {
+                            cand = ext;
+                        }
+                    }
+                }
+
+                double tRel = (static_cast<double>(cand.start) + cand.length * 0.5) / trLen;
+                double dist = std::fabs(tRel - expRel);
+                double score = bonus + (g.isExactDictEntry ? 100.0 : 92.0) +
+                               static_cast<double>(g.cps) * 28.0 - dist * 18.0;
+                // Keep 1-char CJK matches strictly below 2+ char matches so multi-char words always win first
+                if (g.cps == 1) score -= 35.0;
+                outCands.push_back({ srcSpan, cand, score });
+            }
+        }
+    };
+
+    // Pass 1: Adjacent 2-word compounds (e.g. "cherry blossoms" -> "樱花", "machine learning" -> "机器学习")
+    std::vector<DictMatchCand> compoundCands;
+    for (size_t i = 0; i + 1 < words.size(); ++i) {
+        if (words[i].stopword || words[i + 1].stopword) continue;
+        const size_t gapStart = words[i].span.start + words[i].span.length;
+        const size_t gapEnd = words[i + 1].span.start;
+        if (gapEnd <= gapStart || gapEnd - gapStart > 2 || !gapIsOnlySpace(sentence.text, gapStart, gapEnd)) continue;
+        TextSpan pairSpan{ words[i].span.start, (words[i + 1].span.start + words[i + 1].span.length) - words[i].span.start };
+        if (isSpanClaimed(srcClaimed, pairSpan)) continue;
+
+        std::string phrase = words[i].text + " " + words[i + 1].text;
+        size_t before = compoundCands.size();
+        findBestDictMatchForQuery(pairSpan, phrase, /*minCjkCps=*/2, /*bonus=*/45.0, compoundCands);
+        // Also try singularizing trailing 's' on the 2nd word (e.g. "cherry blossoms" -> "cherry blossom")
+        if (compoundCands.size() == before && words[i + 1].lower.size() > 3 && words[i + 1].lower.back() == 's') {
+            std::string sing = words[i].text + " " + words[i + 1].text.substr(0, words[i + 1].text.size() - 1);
+            findBestDictMatchForQuery(pairSpan, sing, /*minCjkCps=*/2, /*bonus=*/45.0, compoundCands);
+        }
+    }
+    std::stable_sort(compoundCands.begin(), compoundCands.end(), [](const DictMatchCand& a, const DictMatchCand& b) {
+        return a.score > b.score;
+    });
+    for (const auto& c : compoundCands) {
+        if (isSpanClaimed(srcClaimed, c.srcSpan) || isSpanClaimed(tgtClaimed, c.tgtSpan)) continue;
+        markSpanClaimed(srcClaimed, c.srcSpan);
+        markSpanClaimed(tgtClaimed, c.tgtSpan);
+        alignments.push_back(WordAlignment{ { c.srcSpan }, { c.tgtSpan } });
+    }
+
+    // Pass 2: Unclaimed single content words (longest exact gloss matches win first)
+    std::vector<DictMatchCand> singleCands;
+    for (const auto& w : words) {
+        if (w.stopword || w.text.size() < 2) continue;
+        if (isSpanClaimed(srcClaimed, w.span)) continue;
+        findBestDictMatchForQuery(w.span, w.text, /*minCjkCps=*/1, /*bonus=*/0.0, singleCands);
+    }
+    std::stable_sort(singleCands.begin(), singleCands.end(), [](const DictMatchCand& a, const DictMatchCand& b) {
+        return a.score > b.score;
+    });
+    for (const auto& c : singleCands) {
+        if (isSpanClaimed(srcClaimed, c.srcSpan) || isSpanClaimed(tgtClaimed, c.tgtSpan)) continue;
+        markSpanClaimed(srcClaimed, c.srcSpan);
+        markSpanClaimed(tgtClaimed, c.tgtSpan);
+        alignments.push_back(WordAlignment{ { c.srcSpan }, { c.tgtSpan } });
+    }
+
+    std::sort(alignments.begin(), alignments.end(), [](const WordAlignment& a, const WordAlignment& b) {
+        size_t sa = a.sourceSpans.empty() ? 0 : a.sourceSpans[0].start;
+        size_t sb = b.sourceSpans.empty() ? 0 : b.sourceSpans[0].start;
+        return sa < sb;
+    });
 }
 
 } // namespace hoverdict

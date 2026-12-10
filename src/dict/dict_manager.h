@@ -15,8 +15,12 @@ public:
     DictManager() = default;
     ~DictManager() = default;
 
-    void loadFromPaths(const std::vector<std::string>& paths);
+    void loadFromPaths(const std::vector<std::string>& paths,
+                       bool includeSystemDict = false,
+                       const std::string& accent = "us");
     DictEntry lookup(const std::string& rawWord) const;
+    // Fast O(1) existence check against local file dictionaries only (skips dynamic OS system dictionaries).
+    bool hasLocalOfflineEntry(const std::string& rawWord) const;
 
     struct LoadedDictInfo {
         std::string name;
@@ -25,6 +29,7 @@ public:
         std::string path;
     };
     std::vector<LoadedDictInfo> loadedInfo() const;
+    bool hasSystemDictionary() const;
 
 private:
     struct DictSlot {

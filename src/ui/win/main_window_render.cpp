@@ -304,7 +304,7 @@ float MainWindow::drawResultView(ID2D1RenderTarget* rt, const ui::UiPalette& pal
                                  UiLang uiLang, float y, float contentW) {
     IDWriteFactory* dw = surf_.dwrite();
     const bool isSingleWord = (currentQuery_.find(' ') == std::string::npos);
-    const bool hasSenses = !senseBlock_.rows.empty();
+    const bool hasSenses = !senseBlock_.empty();
     const bool wordMissingReplacedByAi = isSingleWord && !dict_.found && !hasSenses && hasAi_ && ai_.ok;
 
     // 1) Offline Dictionary Card (with LLM gap-filled phonetic / lemma / senses when missing)
@@ -381,7 +381,9 @@ float MainWindow::drawResultView(ID2D1RenderTarget* rt, const ui::UiPalette& pal
         ui::drawSpeakerGlyph(surf_.factory(), rt, wordSpeakerRect_, hoveredCtrl_ == 6, speaker_.isWordPulsing(), 0.0f, pal);
 
         if (hasSenses) {
-            senseBlock_.draw(rt, kPadX + 20.0f, defStartY, 10.0f, kFontBadge, kFontDef, kPosPillH, 26.0f, 12.0f, dark_, br.primary.Get());
+            senseBlockX_ = kPadX + 20.0f;
+            senseBlockY_ = defStartY;
+            senseBlock_.draw(rt, senseBlockX_, senseBlockY_, 10.0f, kFontBadge, kFontDef, kPosPillH, 26.0f, 12.0f, dark_, pal, hoveredToggleBlock_);
         } else if (!wordMissingReplacedByAi) {
             std::wstring hint = trW(uiLang, aiLoading_ ? StrId::MainWordMissingLoading : StrId::MainWordMissingHint);
             ComPtr<IDWriteTextLayout> hl;

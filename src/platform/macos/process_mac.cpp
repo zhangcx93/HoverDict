@@ -23,6 +23,26 @@ namespace platform {
 
 namespace {
 
+std::string resolveMacExecutableFallback(const std::string& exePathUtf8) {
+    if (exePathUtf8.empty()) return exePathUtf8;
+    struct stat st{};
+    if (stat(exePathUtf8.c_str(), &st) == 0) return exePathUtf8;
+    // If bundled runtime/llama-server is absent during local dev, fall back to Homebrew llama-server if installed.
+    const std::string suffix = "/llama-server";
+    if (exePathUtf8 == "llama-server" ||
+        (exePathUtf8.size() >= suffix.size() &&
+         exePathUtf8.compare(exePathUtf8.size() - suffix.size(), suffix.size(), suffix) == 0)) {
+        static constexpr const char* kCandidates[] = {
+            "/opt/homebrew/bin/llama-server",
+            "/usr/local/bin/llama-server"
+        };
+        for (const char* c : kCandidates) {
+            if (stat(c, &st) == 0 && (st.st_mode & S_IXUSR)) return c;
+        }
+    }
+    return exePathUtf8;
+}
+
 std::vector<char*> buildArgv(const std::string& exe, const std::vector<std::string>& args,
                              std::vector<std::string>& storage) {
     storage.clear();
@@ -35,6 +55,45 @@ std::vector<char*> buildArgv(const std::string& exe, const std::vector<std::stri
     for (auto& s : storage) argv.push_back(s.data());
     argv.push_back(nullptr);
     return argv;
+}
+
+std::vector<char*> buildLlamaChildEnv(const std::vector<std::string>& args,
+                                      std::vector<std::string>& storage) {
+    storage.clear();
+    bool hasOmpNumThreads = false;
+    bool hasOmpWaitPolicy = false;
+    bool hasKmpBlocktime = false;
+    if (environ) {
+        for (char** e = environ; *e; ++e) {
+            std::string entry(*e);
+            if (entry.rfind("OMP_NUM_THREADS=", 0) == 0) hasOmpNumThreads = true;
+            else if (entry.rfind("OMP_WAIT_POLICY=", 0) == 0) hasOmpWaitPolicy = true;
+            else if (entry.rfind("KMP_BLOCKTIME=", 0) == 0) hasKmpBlocktime = true;
+            storage.push_back(std::move(entry));
+        }
+    }
+
+    int explicitThreads = 1;
+    for (size_t i = 0; i + 1 < args.size(); ++i) {
+        if (args[i] == "-t" || args[i] == "--threads") {
+            try { explicitThreads = std::stoi(args[i + 1]); } catch (...) {}
+        }
+    }
+
+    // Prevent LLVM libomp 23.x barrier-suspend SIGSEGV (__kmp_suspend_64) on macOS:
+    // keep OpenMP single-threaded for Metal GPU / probe runs, or keep workers active if multi-threaded.
+    if (explicitThreads <= 1) {
+        if (!hasOmpNumThreads) storage.push_back("OMP_NUM_THREADS=1");
+    } else {
+        if (!hasOmpWaitPolicy) storage.push_back("OMP_WAIT_POLICY=ACTIVE");
+        if (!hasKmpBlocktime) storage.push_back("KMP_BLOCKTIME=infinite");
+    }
+
+    std::vector<char*> envp;
+    envp.reserve(storage.size() + 1);
+    for (auto& s : storage) envp.push_back(s.data());
+    envp.push_back(nullptr);
+    return envp;
 }
 
 } // namespace
@@ -53,8 +112,9 @@ bool ManagedProcess::start(const ProcessLaunchOptions& opts, std::string& outErr
         return false;
     }
 
+    std::string resolvedExe = resolveMacExecutableFallback(opts.exePathUtf8);
     std::vector<std::string> storage;
-    std::vector<char*> argv = buildArgv(opts.exePathUtf8, opts.args, storage);
+    std::vector<char*> argv = buildArgv(resolvedExe, opts.args, storage);
 
     posix_spawnattr_t attr;
     posix_spawnattr_init(&attr);
@@ -63,12 +123,31 @@ bool ManagedProcess::start(const ProcessLaunchOptions& opts, std::string& outErr
 
     posix_spawn_file_actions_t actions;
     posix_spawn_file_actions_init(&actions);
+    if (!opts.workingDirUtf8.empty()) {
+        posix_spawn_file_actions_addchdir_np(&actions, opts.workingDirUtf8.c_str());
+    }
     posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
     posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
-    posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+    std::string stderrLog = opts.applyLlamaEnv ? (getAppCacheDirUtf8() + "/llama-server.log") : std::string{};
+    if (!stderrLog.empty()) {
+        std::error_code ec;
+        std::filesystem::create_directories(std::filesystem::path(stderrLog).parent_path(), ec);
+        posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, stderrLog.c_str(),
+                                         O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    } else {
+        posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+    }
+
+    std::vector<std::string> envStorage;
+    std::vector<char*> envp;
+    char** spawnEnv = environ;
+    if (opts.applyLlamaEnv) {
+        envp = buildLlamaChildEnv(opts.args, envStorage);
+        spawnEnv = envp.data();
+    }
 
     pid_t pid = -1;
-    int rc = posix_spawn(&pid, opts.exePathUtf8.c_str(), &actions, &attr, argv.data(), environ);
+    int rc = posix_spawn(&pid, resolvedExe.c_str(), &actions, &attr, argv.data(), spawnEnv);
     posix_spawn_file_actions_destroy(&actions);
     posix_spawnattr_destroy(&attr);
 
@@ -182,17 +261,18 @@ bool runProcessCaptureOutput(const std::string& exePathUtf8,
                              int timeoutMs,
                              const std::atomic<bool>* cancelFlag,
                              std::string& outText,
-                             bool /*applyLlamaEnv*/) {
+                             bool applyLlamaEnv) {
     outText.clear();
+    std::string resolvedExe = resolveMacExecutableFallback(exePathUtf8);
     struct stat st{};
-    if (exePathUtf8.empty() || stat(exePathUtf8.c_str(), &st) != 0) return false;
+    if (resolvedExe.empty() || stat(resolvedExe.c_str(), &st) != 0) return false;
 
     int pipefd[2]{ -1, -1 };
     if (pipe(pipefd) != 0) return false;
     fcntl(pipefd[0], F_SETFL, O_NONBLOCK);
 
     std::vector<std::string> storage;
-    std::vector<char*> argv = buildArgv(exePathUtf8, args, storage);
+    std::vector<char*> argv = buildArgv(resolvedExe, args, storage);
 
     posix_spawn_file_actions_t actions;
     posix_spawn_file_actions_init(&actions);
@@ -201,8 +281,16 @@ bool runProcessCaptureOutput(const std::string& exePathUtf8,
     posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDERR_FILENO);
     posix_spawn_file_actions_addclose(&actions, pipefd[1]);
 
+    std::vector<std::string> envStorage;
+    std::vector<char*> envp;
+    char** spawnEnv = environ;
+    if (applyLlamaEnv) {
+        envp = buildLlamaChildEnv(args, envStorage);
+        spawnEnv = envp.data();
+    }
+
     pid_t pid = -1;
-    int rc = posix_spawn(&pid, exePathUtf8.c_str(), &actions, nullptr, argv.data(), environ);
+    int rc = posix_spawn(&pid, resolvedExe.c_str(), &actions, nullptr, argv.data(), spawnEnv);
     posix_spawn_file_actions_destroy(&actions);
     close(pipefd[1]);
     if (rc != 0 || pid <= 0) {

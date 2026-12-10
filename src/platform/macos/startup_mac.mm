@@ -67,6 +67,7 @@ bool syncStartupRegistrationPlatform(bool enable, bool /*clearDisabledApproval*/
 
     if (!enable) {
         std::error_code ec;
+        if (!std::filesystem::exists(plistPath, ec)) return true;
         std::filesystem::remove(plistPath, ec);
         if (ec) {
             if (outErr) *outErr = "Failed to remove LaunchAgent plist: " + ec.message();

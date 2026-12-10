@@ -30,6 +30,7 @@ public:
     void updateConfig(const AppConfig& cfg);
     void resetKeyState();
     void resetAndReinstall();
+    bool isHealthy() const;
     void updatePopupState(bool visible, const RectI& cardRect, const RectI& anchorWordRect,
                           bool isNewShow = false, bool pinned = false,
                           bool requireEnterBeforeAutoLeave = false);

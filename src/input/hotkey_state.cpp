@@ -115,11 +115,14 @@ HookConfig HotkeyStateMachine::buildHookConfig(const AppConfig& cfg) {
     }
 
     hc.paragraphEnabled = cfg.paragraphTranslateEnabled;
+    bool sawLeftDragBtn = false;
     for (int vk : cfg.paragraphDragVks) {
         int c = canonicalVk(vk);
         if (c <= 0 || c >= 256) continue;
         if (isSupportedDragMouseVk(c)) {
             if (hc.paraDragBtnVk == 0) hc.paraDragBtnVk = static_cast<uint8_t>(c);
+        } else if (c == KeyCode::LButton) {
+            sawLeftDragBtn = true;
         } else if (modifierGroupIndex(c) >= 0) {
             bool dup = false;
             for (uint8_t i = 0; i < hc.paraDragModCount; ++i) {
@@ -127,6 +130,11 @@ HookConfig HotkeyStateMachine::buildHookConfig(const AppConfig& cfg) {
             }
             if (!dup && hc.paraDragModCount < 4) hc.paraDragModVks[hc.paraDragModCount++] = static_cast<uint8_t>(c);
         }
+    }
+    // Allow Left-Click Drag ONLY when paired with >= 1 modifier key (e.g. Option + Left-Click Drag on Mac trackpad).
+    // Bare Left-Click is never accepted as a drag trigger so normal clicking & text selection stay untouched.
+    if (hc.paraDragBtnVk == 0 && sawLeftDragBtn && hc.paraDragModCount >= 1) {
+        hc.paraDragBtnVk = static_cast<uint8_t>(KeyCode::LButton);
     }
     for (int vk : cfg.paragraphShortcutVks) {
         int c = canonicalVk(vk);
@@ -516,6 +524,8 @@ bool HotkeyStateMachine::handleRegionDragBtn(int vk, bool down, PointI pt, const
         if (isTargetVk(vk)) {
             handleMouseBtn(vk, true, ops);
         } else {
+            // Prevent modifier-only hold shortcut (e.g. Option) from firing during/after Option+LeftDrag
+            contaminated_ = true;
             cancelPendingHold(ops);
         }
         return true;
@@ -639,17 +649,20 @@ bool HotkeyStateMachine::handleMouse(const MouseEvent& ev, const HotkeyOps& ops)
             cancelPendingHold(ops);
             tryDismissPopup(DismissReason::ClickOutside, ops, &pt, false);
         }
-    } else if (ev.button == MouseButton::Left && down) {
-        if (regionDragActive_) {
-            regionDragCancelled_ = true;
-            if (regionDragOverlayShown_) {
-                regionDragOverlayShown_ = false;
-                emitSimpleEvent(ops, HookEventKind::RegionCancel);
+    } else if (ev.button == MouseButton::Left) {
+        if (handleRegionDragBtn(KeyCode::LButton, down, pt, ops)) return true;
+        if (down) {
+            if (regionDragActive_) {
+                regionDragCancelled_ = true;
+                if (regionDragOverlayShown_) {
+                    regionDragOverlayShown_ = false;
+                    emitSimpleEvent(ops, HookEventKind::RegionCancel);
+                }
+                return true;
             }
-            return true;
+            cancelPendingHold(ops);
+            tryDismissPopup(DismissReason::ClickOutside, ops, &pt, false);
         }
-        cancelPendingHold(ops);
-        tryDismissPopup(DismissReason::ClickOutside, ops, &pt, false);
     }
     return false;
 }

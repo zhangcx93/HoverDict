@@ -3,6 +3,7 @@
 #include "platform/display.h"
 #include "platform/platform.h"
 
+#import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <Carbon/Carbon.h>
 #import <CoreGraphics/CoreGraphics.h>
@@ -18,6 +19,16 @@ namespace hoverdict {
 namespace {
 
 constexpr int64_t kReplayMouseMagicUserData = 0x48445250LL; // "HDRP"
+
+// Apple IOLLEvent device-dependent modifier masks (stable macOS ABI)
+constexpr uint64_t kDevLeftCtrlMask   = 0x00000001ULL;
+constexpr uint64_t kDevRightCtrlMask  = 0x00002000ULL;
+constexpr uint64_t kDevLeftShiftMask  = 0x00000002ULL;
+constexpr uint64_t kDevRightShiftMask = 0x00000004ULL;
+constexpr uint64_t kDevLeftCmdMask    = 0x00000008ULL;
+constexpr uint64_t kDevRightCmdMask   = 0x00000010ULL;
+constexpr uint64_t kDevLeftOptMask    = 0x00000020ULL;
+constexpr uint64_t kDevRightOptMask   = 0x00000040ULL;
 
 // Maps macOS Carbon virtual keycodes to platform-neutral hoverdict::KeyCode.
 int translateMacKeyCode(CGKeyCode keyCode) {
@@ -64,29 +75,242 @@ int translateMacKeyCode(CGKeyCode keyCode) {
     }
 }
 
-bool isCanonicalVkPhysicallyDownMac(int vk) {
-    CGEventFlags flags = CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState);
+int translateCanonicalVkToMacKeyCode(int vk) {
     switch (vk) {
-        case KeyCode::Control: return (flags & kCGEventFlagMaskControl) != 0;
-        case KeyCode::Shift:   return (flags & kCGEventFlagMaskShift) != 0;
-        case KeyCode::Alt:     return (flags & kCGEventFlagMaskAlternate) != 0;
-        case KeyCode::Super:   return (flags & kCGEventFlagMaskCommand) != 0;
+        case KeyCode::Tab:      return kVK_Tab;
+        case KeyCode::Space:    return kVK_Space;
+        case KeyCode::Escape:   return kVK_Escape;
+        case KeyCode::Grave:    return kVK_ANSI_Grave;
+        case KeyCode::F1:       return kVK_F1;
+        case KeyCode::F1 + 1:   return kVK_F2;
+        case KeyCode::F1 + 2:   return kVK_F3;
+        case KeyCode::F1 + 3:   return kVK_F4;
+        case KeyCode::F1 + 4:   return kVK_F5;
+        case KeyCode::F1 + 5:   return kVK_F6;
+        case KeyCode::F1 + 6:   return kVK_F7;
+        case KeyCode::F8:       return kVK_F8;
+        case KeyCode::F9:       return kVK_F9;
+        case KeyCode::F1 + 9:   return kVK_F10;
+        case KeyCode::F1 + 10:  return kVK_F11;
+        case KeyCode::F12:      return kVK_F12;
+        case 'A': return kVK_ANSI_A; case 'B': return kVK_ANSI_B; case 'C': return kVK_ANSI_C;
+        case 'D': return kVK_ANSI_D; case 'E': return kVK_ANSI_E; case 'F': return kVK_ANSI_F;
+        case 'G': return kVK_ANSI_G; case 'H': return kVK_ANSI_H; case 'I': return kVK_ANSI_I;
+        case 'J': return kVK_ANSI_J; case 'K': return kVK_ANSI_K; case 'L': return kVK_ANSI_L;
+        case 'M': return kVK_ANSI_M; case 'N': return kVK_ANSI_N; case 'O': return kVK_ANSI_O;
+        case 'P': return kVK_ANSI_P; case 'Q': return kVK_ANSI_Q; case 'R': return kVK_ANSI_R;
+        case 'S': return kVK_ANSI_S; case 'T': return kVK_ANSI_T; case 'U': return kVK_ANSI_U;
+        case 'V': return kVK_ANSI_V; case 'W': return kVK_ANSI_W; case 'X': return kVK_ANSI_X;
+        case 'Y': return kVK_ANSI_Y; case 'Z': return kVK_ANSI_Z;
+        case '0': return kVK_ANSI_0; case '1': return kVK_ANSI_1; case '2': return kVK_ANSI_2;
+        case '3': return kVK_ANSI_3; case '4': return kVK_ANSI_4; case '5': return kVK_ANSI_5;
+        case '6': return kVK_ANSI_6; case '7': return kVK_ANSI_7; case '8': return kVK_ANSI_8;
+        case '9': return kVK_ANSI_9;
+        default: return -1;
+    }
+}
+
+bool isCanonicalVkPhysicallyDownMac(int vk) {
+    constexpr CGEventSourceStateID kSrc = kCGEventSourceStateCombinedSessionState;
+    switch (vk) {
+        case KeyCode::Control:
+            return (CGEventSourceFlagsState(kSrc) & kCGEventFlagMaskControl) != 0;
+        case KeyCode::Shift:
+            return (CGEventSourceFlagsState(kSrc) & kCGEventFlagMaskShift) != 0;
+        case KeyCode::Alt:
+            return (CGEventSourceFlagsState(kSrc) & kCGEventFlagMaskAlternate) != 0;
+        case KeyCode::Super:
+            return (CGEventSourceFlagsState(kSrc) & kCGEventFlagMaskCommand) != 0;
+        case KeyCode::CapsLock:
+            return (CGEventSourceFlagsState(kSrc) & kCGEventFlagMaskAlphaShift) != 0;
+        case KeyCode::LButton:
+            return CGEventSourceButtonState(kSrc, kCGMouseButtonLeft);
+        case KeyCode::RButton:
+            return CGEventSourceButtonState(kSrc, kCGMouseButtonRight);
+        case KeyCode::MButton:
+            return CGEventSourceButtonState(kSrc, kCGMouseButtonCenter);
+        case KeyCode::XButton1:
+            return CGEventSourceButtonState(kSrc, static_cast<CGMouseButton>(3));
+        case KeyCode::XButton2:
+            return CGEventSourceButtonState(kSrc, static_cast<CGMouseButton>(4));
+        default: {
+            int cg = translateCanonicalVkToMacKeyCode(vk);
+            return (cg >= 0) ? CGEventSourceKeyState(kSrc, static_cast<CGKeyCode>(cg)) : false;
+        }
+    }
+}
+
+bool isRawModifierDownInEvent(CGEventFlags flags, int rawVk) {
+    const uint64_t f = static_cast<uint64_t>(flags);
+    auto checkSide = [&](uint64_t genericMask, uint64_t sideMask, uint64_t otherSideMask) -> bool {
+        if ((f & genericMask) == 0) return false;
+        // Prefer device-specific left/right mask when present, else fall back to generic flag
+        if ((f & (sideMask | otherSideMask)) != 0) return (f & sideMask) != 0;
+        return true;
+    };
+    switch (rawVk) {
+        case KeyCode::LControl: return checkSide(kCGEventFlagMaskControl, kDevLeftCtrlMask, kDevRightCtrlMask);
+        case KeyCode::RControl: return checkSide(kCGEventFlagMaskControl, kDevRightCtrlMask, kDevLeftCtrlMask);
+        case KeyCode::LShift:   return checkSide(kCGEventFlagMaskShift, kDevLeftShiftMask, kDevRightShiftMask);
+        case KeyCode::RShift:   return checkSide(kCGEventFlagMaskShift, kDevRightShiftMask, kDevLeftShiftMask);
+        case KeyCode::LAlt:     return checkSide(kCGEventFlagMaskAlternate, kDevLeftOptMask, kDevRightOptMask);
+        case KeyCode::RAlt:     return checkSide(kCGEventFlagMaskAlternate, kDevRightOptMask, kDevLeftOptMask);
+        case KeyCode::Super:    return checkSide(kCGEventFlagMaskCommand, kDevLeftCmdMask, kDevRightCmdMask);
+        case KeyCode::RSuper:   return checkSide(kCGEventFlagMaskCommand, kDevRightCmdMask, kDevLeftCmdMask);
+        case KeyCode::CapsLock: return (f & kCGEventFlagMaskAlphaShift) != 0;
         default: return false;
     }
+}
+
+int parseTrackpadGestureMode(const std::string& mode) {
+    if (mode == "off") return 0;
+    if (mode == "force_click") return 2;
+    return 1; // "quicklook" (Three-Finger Tap / Force Click Look Up)
+}
+
+PointI currentCursorQuartzPoint(CGEventRef fallbackEvent) {
+    if (CGEventRef cur = CGEventCreate(nullptr)) {
+        CGPoint loc = CGEventGetLocation(cur);
+        CFRelease(cur);
+        return { static_cast<int>(std::lround(loc.x)), static_cast<int>(std::lround(loc.y)) };
+    }
+    if (fallbackEvent) {
+        CGPoint loc = CGEventGetLocation(fallbackEvent);
+        return { static_cast<int>(std::lround(loc.x)), static_cast<int>(std::lround(loc.y)) };
+    }
+    return platform::getCursorDisplayInfo().cursor;
 }
 
 } // namespace
 
 struct HotkeyMonitor::Impl {
     EventCallback onEvent;
+    AppConfig lastConfig;
     const TestHooks* testHooks = nullptr;
     std::atomic<bool> running{ false };
+    std::atomic<bool> appEnabled{ true };
+    std::atomic<int> trackpadGestureMode{ 1 }; // 0=off, 1=quicklook, 2=force_click
     std::atomic<uint64_t> threadId{ 0 };
     std::thread tapThread;
     CFRunLoopRef runLoop = nullptr;
     CFMachPortRef eventTap = nullptr;
     CFRunLoopTimerRef holdTimer = nullptr;
     std::mutex mu;
+
+    std::atomic<int> lastPressureStage{ 0 };
+    std::atomic<uint64_t> lastGestureTriggerMs{ 0 };
+    std::atomic<uint64_t> lastForceTriggerMs{ 0 };
+    std::atomic<bool> forceClickFiredThisPress{ false };
+    std::atomic<bool> leftBtnDown{ false };
+    std::atomic<int> leftDownX{ 0 };
+    std::atomic<int> leftDownY{ 0 };
+    std::atomic<int64_t> leftDragDistSq{ 0 };
+
+    std::shared_ptr<std::atomic<bool>> monitorAlive;
+    id globalPressureMonitor = nil;
+    id localPressureMonitor = nil;
+
+    void tryEmitTrackpadLookup(const char* sourceTag, PointI pt, uint64_t cooldownMs) {
+        const uint64_t now = platform::monotonicMs();
+        uint64_t prev = lastGestureTriggerMs.load(std::memory_order_acquire);
+        while (true) {
+            if (now >= prev && (now - prev) < cooldownMs) return;
+            if (lastGestureTriggerMs.compare_exchange_weak(prev, now, std::memory_order_acq_rel)) break;
+        }
+        logInfo(std::string("Trackpad ") + sourceTag + " triggered lookup at (" +
+                std::to_string(pt.x) + ", " + std::to_string(pt.y) + ")");
+        HookEvent ev{};
+        ev.kind = HookEventKind::Trigger;
+        ev.point = pt;
+        if (onEvent) onEvent(ev);
+    }
+
+    void installPressureMonitors() {
+        removePressureMonitors();
+        auto alive = std::make_shared<std::atomic<bool>>(true);
+        monitorAlive = alive;
+        Impl* rawSelf = this;
+
+        auto setupBlock = ^{
+            if (!alive->load(std::memory_order_acquire)) return;
+            rawSelf->globalPressureMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskPressure
+                handler:^(NSEvent* ev) {
+                    if (!alive->load(std::memory_order_acquire)) return;
+                    if (!rawSelf->appEnabled.load(std::memory_order_acquire)) return;
+                    const int mode = rawSelf->trackpadGestureMode.load(std::memory_order_acquire);
+                    if (mode != 1 && mode != 2) return;
+                    const int stage = static_cast<int>(ev.stage);
+                    const int prevStage = rawSelf->lastPressureStage.exchange(stage, std::memory_order_acq_rel);
+                    if (stage >= 2) {
+                        const NSEventModifierFlags mods = ev.modifierFlags &
+                            (NSEventModifierFlagCommand | NSEventModifierFlagOption | NSEventModifierFlagControl);
+                        const bool stationary = (rawSelf->leftDragDistSq.load(std::memory_order_relaxed) <= 16LL * 16LL);
+                        if (mods == 0 && stationary && prevStage < 2 &&
+                            !rawSelf->forceClickFiredThisPress.load(std::memory_order_acquire)) {
+                            rawSelf->forceClickFiredThisPress.store(true, std::memory_order_release);
+                            rawSelf->lastForceTriggerMs.store(platform::monotonicMs(), std::memory_order_release);
+                            rawSelf->tryEmitTrackpadLookup("Force Touch (AppKit)", currentCursorQuartzPoint(nullptr), 280ULL);
+                        }
+                    } else if (stage == 0) {
+                        rawSelf->forceClickFiredThisPress.store(false, std::memory_order_release);
+                    }
+                }];
+            rawSelf->localPressureMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskPressure
+                handler:^NSEvent*(NSEvent* ev) {
+                    if (!alive->load(std::memory_order_acquire)) return ev;
+                    if (!rawSelf->appEnabled.load(std::memory_order_acquire)) return ev;
+                    const int mode = rawSelf->trackpadGestureMode.load(std::memory_order_acquire);
+                    if (mode != 1 && mode != 2) return ev;
+                    const int stage = static_cast<int>(ev.stage);
+                    const int prevStage = rawSelf->lastPressureStage.exchange(stage, std::memory_order_acq_rel);
+                    if (stage >= 2) {
+                        const NSEventModifierFlags mods = ev.modifierFlags &
+                            (NSEventModifierFlagCommand | NSEventModifierFlagOption | NSEventModifierFlagControl);
+                        const bool stationary = (rawSelf->leftDragDistSq.load(std::memory_order_relaxed) <= 16LL * 16LL);
+                        if (mods == 0 && stationary) {
+                            if (prevStage < 2 && !rawSelf->forceClickFiredThisPress.load(std::memory_order_acquire)) {
+                                rawSelf->forceClickFiredThisPress.store(true, std::memory_order_release);
+                                rawSelf->lastForceTriggerMs.store(platform::monotonicMs(), std::memory_order_release);
+                                rawSelf->tryEmitTrackpadLookup("Force Touch (local)", currentCursorQuartzPoint(nullptr), 280ULL);
+                            }
+                            if (rawSelf->forceClickFiredThisPress.load(std::memory_order_acquire)) {
+                                return nil;
+                            }
+                        }
+                    } else if (stage == 0) {
+                        rawSelf->forceClickFiredThisPress.store(false, std::memory_order_release);
+                    }
+                    return ev;
+                }];
+        };
+
+        if ([NSThread isMainThread]) {
+            setupBlock();
+        } else {
+            dispatch_async(dispatch_get_main_queue(), setupBlock);
+        }
+    }
+
+    void removePressureMonitors() {
+        if (monitorAlive) {
+            monitorAlive->store(false, std::memory_order_release);
+            monitorAlive.reset();
+        }
+        id gm = globalPressureMonitor;
+        id lm = localPressureMonitor;
+        globalPressureMonitor = nil;
+        localPressureMonitor = nil;
+        if (!gm && !lm) return;
+        auto cleanupBlock = ^{
+            if (gm) [NSEvent removeMonitor:gm];
+            if (lm) [NSEvent removeMonitor:lm];
+        };
+        if ([NSThread isMainThread]) {
+            cleanupBlock();
+        } else {
+            dispatch_async(dispatch_get_main_queue(), cleanupBlock);
+        }
+    }
 
     mutable std::atomic<uint32_t> popupSeq{ 0 };
     PopupSnapshot popupSnap{};
@@ -174,16 +398,20 @@ struct HotkeyMonitor::Impl {
                     s->testHooks->replayMouseClick(s->testHooks->ctx, mouseVk);
                     return;
                 }
-                // Replay synthetic mouse click on macOS using CGEventPost with kReplayMouseMagicUserData.
+                // Replay synthetic mouse click on macOS using CGEventPost with kReplayMouseMagicUserData,
+                // preserving held modifier flags (so e.g. Option+Click on links/menu items still works natively!).
                 CGPoint loc = CGPointZero;
                 if (CGEventRef cur = CGEventCreate(nullptr)) {
                     loc = CGEventGetLocation(cur);
                     CFRelease(cur);
                 }
+                CGEventFlags modFlags = CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState);
                 CGMouseButton btn = kCGMouseButtonCenter;
                 CGEventType downType = kCGEventOtherMouseDown;
                 CGEventType upType = kCGEventOtherMouseUp;
-                if (mouseVk == KeyCode::RButton) {
+                if (mouseVk == KeyCode::LButton) {
+                    btn = kCGMouseButtonLeft; downType = kCGEventLeftMouseDown; upType = kCGEventLeftMouseUp;
+                } else if (mouseVk == KeyCode::RButton) {
                     btn = kCGMouseButtonRight; downType = kCGEventRightMouseDown; upType = kCGEventRightMouseUp;
                 } else if (mouseVk == KeyCode::XButton1) {
                     btn = static_cast<CGMouseButton>(3);
@@ -191,11 +419,13 @@ struct HotkeyMonitor::Impl {
                     btn = static_cast<CGMouseButton>(4);
                 }
                 if (CGEventRef dn = CGEventCreateMouseEvent(nullptr, downType, loc, btn)) {
+                    CGEventSetFlags(dn, modFlags);
                     CGEventSetIntegerValueField(dn, kCGEventSourceUserData, kReplayMouseMagicUserData);
                     CGEventPost(kCGHIDEventTap, dn);
                     CFRelease(dn);
                 }
                 if (CGEventRef up = CGEventCreateMouseEvent(nullptr, upType, loc, btn)) {
+                    CGEventSetFlags(up, modFlags);
                     CGEventSetIntegerValueField(up, kCGEventSourceUserData, kReplayMouseMagicUserData);
                     CGEventPost(kCGHIDEventTap, up);
                     CFRelease(up);
@@ -216,13 +446,70 @@ struct HotkeyMonitor::Impl {
             return event;
         }
 
+        // Native Mac trackpad Three-Finger Tap QuickLook & Force Touch interception.
+        // On macOS Quartz, both QuickLook (33) and Force Touch Pressure (34) travel through CGEventTap
+        // inside CGEventType 29 (NSEventTypeGesture), unpacked via +[NSEvent eventWithCGEvent:].
+        const uint64_t rawType = static_cast<uint64_t>(type);
+        if (rawType == static_cast<uint64_t>(NSEventTypeGesture) ||
+            rawType == static_cast<uint64_t>(NSEventTypeQuickLook) ||
+            rawType == static_cast<uint64_t>(NSEventTypePressure)) {
+            const int mode = self->trackpadGestureMode.load(std::memory_order_acquire);
+            if (!self->appEnabled.load(std::memory_order_acquire) || mode == 0) {
+                return event;
+            }
+            @autoreleasepool {
+                NSEvent* nsEv = [NSEvent eventWithCGEvent:event];
+                const NSEventType nsType = nsEv ? nsEv.type : static_cast<NSEventType>(rawType);
+
+                if (nsType == NSEventTypeQuickLook) {
+                    const uint64_t now = platform::monotonicMs();
+                    if (mode == 1) {
+                        self->tryEmitTrackpadLookup("QuickLook", currentCursorQuartzPoint(event), 260ULL);
+                        // Suppress macOS built-in Dictionary/Look Up popover so HoverDict replaces it cleanly
+                        return nullptr;
+                    }
+                    if (mode == 2 && (self->forceClickFiredThisPress.load(std::memory_order_acquire) ||
+                                      (now - self->lastForceTriggerMs.load(std::memory_order_acquire) <= 220ULL))) {
+                        return nullptr;
+                    }
+                    return event;
+                }
+
+                if (nsType == NSEventTypePressure) {
+                    const int stage = nsEv ? static_cast<int>(nsEv.stage) : 0;
+                    const int prevStage = self->lastPressureStage.exchange(stage, std::memory_order_acq_rel);
+                    if (stage >= 2) {
+                        const CGEventFlags mods = CGEventGetFlags(event) &
+                            (kCGEventFlagMaskCommand | kCGEventFlagMaskAlternate | kCGEventFlagMaskControl);
+                        const bool stationary = (self->leftDragDistSq.load(std::memory_order_relaxed) <= 16LL * 16LL);
+                        if (mods == 0 && stationary) {
+                            if (prevStage < 2 && !self->forceClickFiredThisPress.load(std::memory_order_acquire)) {
+                                self->forceClickFiredThisPress.store(true, std::memory_order_release);
+                                self->lastForceTriggerMs.store(platform::monotonicMs(), std::memory_order_release);
+                                self->tryEmitTrackpadLookup("Force Touch", currentCursorQuartzPoint(event), 280ULL);
+                            }
+                            if (self->forceClickFiredThisPress.load(std::memory_order_acquire)) {
+                                // Suppress Stage-2 Force Click QuickLook preview while keeping Stage-1 normal clicks intact
+                                return nullptr;
+                            }
+                        }
+                    } else if (stage == 0) {
+                        self->forceClickFiredThisPress.store(false, std::memory_order_release);
+                    }
+                    return event;
+                }
+            }
+            return event;
+        }
+
         if (type == kCGEventKeyDown || type == kCGEventKeyUp || type == kCGEventFlagsChanged) {
             CGKeyCode kc = static_cast<CGKeyCode>(CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode));
             int vk = translateMacKeyCode(kc);
             if (vk != KeyCode::None) {
                 bool isDown = (type == kCGEventKeyDown);
                 if (type == kCGEventFlagsChanged) {
-                    isDown = isCanonicalVkPhysicallyDownMac(HotkeyStateMachine::canonicalVk(vk));
+                    CGEventFlags flags = CGEventGetFlags(event);
+                    isDown = isRawModifierDownInEvent(flags, vk);
                 }
                 if (self->state.handleKey({ vk, isDown }, self->makeOps())) {
                     return nullptr;
@@ -237,15 +524,34 @@ struct HotkeyMonitor::Impl {
         bool handled = true;
         switch (type) {
             case kCGEventMouseMoved:
-            case kCGEventLeftMouseDragged:
             case kCGEventRightMouseDragged:
             case kCGEventOtherMouseDragged:
                 mev.kind = MouseEventKind::Move;
                 break;
+            case kCGEventLeftMouseDragged:
+                mev.kind = MouseEventKind::Move;
+                if (self->leftBtnDown.load(std::memory_order_relaxed)) {
+                    const int64_t dx = static_cast<int64_t>(mev.point.x) - self->leftDownX.load(std::memory_order_relaxed);
+                    const int64_t dy = static_cast<int64_t>(mev.point.y) - self->leftDownY.load(std::memory_order_relaxed);
+                    const int64_t d2 = dx * dx + dy * dy;
+                    int64_t cur = self->leftDragDistSq.load(std::memory_order_relaxed);
+                    if (d2 > cur) self->leftDragDistSq.store(d2, std::memory_order_relaxed);
+                }
+                break;
             case kCGEventLeftMouseDown:
-                mev.kind = MouseEventKind::ButtonDown; mev.button = MouseButton::Left; break;
+                mev.kind = MouseEventKind::ButtonDown; mev.button = MouseButton::Left;
+                self->leftDownX.store(mev.point.x, std::memory_order_relaxed);
+                self->leftDownY.store(mev.point.y, std::memory_order_relaxed);
+                self->leftDragDistSq.store(0, std::memory_order_relaxed);
+                self->leftBtnDown.store(true, std::memory_order_release);
+                self->forceClickFiredThisPress.store(false, std::memory_order_release);
+                break;
             case kCGEventLeftMouseUp:
-                mev.kind = MouseEventKind::ButtonUp;   mev.button = MouseButton::Left; break;
+                mev.kind = MouseEventKind::ButtonUp;   mev.button = MouseButton::Left;
+                self->leftBtnDown.store(false, std::memory_order_release);
+                self->lastPressureStage.store(0, std::memory_order_release);
+                self->forceClickFiredThisPress.store(false, std::memory_order_release);
+                break;
             case kCGEventRightMouseDown:
                 mev.kind = MouseEventKind::ButtonDown; mev.button = MouseButton::Right; break;
             case kCGEventRightMouseUp:
@@ -260,10 +566,6 @@ struct HotkeyMonitor::Impl {
                 else handled = false;
                 break;
             }
-            case kCGEventScrollWheel:
-                mev.kind = MouseEventKind::Wheel;
-                mev.wheelDelta = static_cast<int>(CGEventGetIntegerValueField(event, kCGScrollWheelEventDeltaAxis1)) * 120;
-                break;
             default:
                 handled = false;
                 break;
@@ -281,9 +583,21 @@ HotkeyMonitor::~HotkeyMonitor() { stop(); }
 bool HotkeyMonitor::start(EventCallback onEvent, const AppConfig& cfg) {
     stop();
     impl_->onEvent = std::move(onEvent);
+    impl_->lastConfig = cfg;
+    impl_->appEnabled.store(cfg.enabled, std::memory_order_release);
+    impl_->trackpadGestureMode.store(parseTrackpadGestureMode(cfg.trackpadLookupGesture), std::memory_order_release);
     impl_->testHooks = nullptr;
     HookConfig initialCfg = HotkeyStateMachine::buildHookConfig(cfg);
     impl_->state.reset(initialCfg, true);
+
+    // IMPORTANT: Never call CGEventTapCreate before Accessibility is granted!
+    // Calling CGEventTapCreate without Accessibility causes macOS TCC to pop up a confusing extra
+    // "Input Monitoring" permission dialog before the user even reaches the onboarding tutorial.
+    // With Accessibility granted, CGEventTapCreate succeeds with ONLY the 2 expected permissions.
+    if (!AXIsProcessTrusted()) {
+        logInfo("Deferring macOS CGEventTap creation until Accessibility permission is granted");
+        return false;
+    }
 
     std::atomic<bool> ready{ false };
     std::atomic<bool> ok{ false };
@@ -303,13 +617,17 @@ bool HotkeyMonitor::start(EventCallback onEvent, const AppConfig& cfg) {
                 CGEventMaskBit(kCGEventLeftMouseDragged) |
                 CGEventMaskBit(kCGEventRightMouseDragged) |
                 CGEventMaskBit(kCGEventOtherMouseDragged) |
-                CGEventMaskBit(kCGEventScrollWheel);
+                // Do NOT intercept kCGEventScrollWheel on macOS: AppKit natively delivers continuous
+                // trackpad/mouse scroll events (with inertial momentum & elasticity) directly to NSScrollView!
+                CGEventMaskBit(static_cast<CGEventType>(NSEventTypeGesture)) |
+                CGEventMaskBit(static_cast<CGEventType>(NSEventTypeQuickLook)) |
+                CGEventMaskBit(static_cast<CGEventType>(NSEventTypePressure));
 
             CFMachPortRef tap = CGEventTapCreate(
                 kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault,
                 mask, Impl::tapCallback, impl_.get());
             if (!tap) {
-                logErr("Failed to create macOS CGEventTap (grant Accessibility / Input Monitoring permission)");
+                logWarn("Failed to create macOS CGEventTap despite Accessibility trust; will retry on health check");
                 ok.store(false, std::memory_order_release);
                 ready.store(true, std::memory_order_release);
                 return;
@@ -325,6 +643,8 @@ bool HotkeyMonitor::start(EventCallback onEvent, const AppConfig& cfg) {
             CFRunLoopAddSource(rl, src, kCFRunLoopCommonModes);
             CGEventTapEnable(tap, true);
 
+            impl_->threadId.store(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(pthread_self())),
+                                  std::memory_order_release);
             impl_->running.store(true, std::memory_order_release);
             ok.store(true, std::memory_order_release);
             ready.store(true, std::memory_order_release);
@@ -347,14 +667,16 @@ bool HotkeyMonitor::start(EventCallback onEvent, const AppConfig& cfg) {
 
     while (!ready.load(std::memory_order_acquire)) platform::sleepMs(5);
     if (!ok.load(std::memory_order_acquire)) {
-        stop();
+        if (impl_->tapThread.joinable()) impl_->tapThread.join();
         return false;
     }
+    impl_->installPressureMonitors();
     return true;
 }
 
 void HotkeyMonitor::stop() {
     if (!impl_) return;
+    impl_->removePressureMonitors();
     {
         std::lock_guard<std::mutex> lk(impl_->mu);
         if (impl_->runLoop) CFRunLoopStop(impl_->runLoop);
@@ -364,6 +686,9 @@ void HotkeyMonitor::stop() {
 }
 
 void HotkeyMonitor::updateConfig(const AppConfig& cfg) {
+    impl_->lastConfig = cfg;
+    impl_->appEnabled.store(cfg.enabled, std::memory_order_release);
+    impl_->trackpadGestureMode.store(parseTrackpadGestureMode(cfg.trackpadLookupGesture), std::memory_order_release);
     HookConfig next = HotkeyStateMachine::buildHookConfig(cfg);
     std::lock_guard<std::mutex> lk(impl_->mu);
     if (impl_->runLoop) {
@@ -392,10 +717,30 @@ void HotkeyMonitor::resetKeyState() {
     }
 }
 
+bool HotkeyMonitor::isHealthy() const {
+    if (!impl_ || !impl_->running.load(std::memory_order_acquire)) return false;
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    return impl_->eventTap != nullptr && CGEventTapIsEnabled(impl_->eventTap);
+}
+
 void HotkeyMonitor::resetAndReinstall() {
     resetKeyState();
-    std::lock_guard<std::mutex> lk(impl_->mu);
-    if (impl_->eventTap) CGEventTapEnable(impl_->eventTap, true);
+    bool needRestart = false;
+    {
+        std::lock_guard<std::mutex> lk(impl_->mu);
+        if (impl_->eventTap) {
+            CGEventTapEnable(impl_->eventTap, true);
+            if (!CGEventTapIsEnabled(impl_->eventTap)) needRestart = true;
+        } else {
+            needRestart = true;
+        }
+    }
+    if (needRestart && impl_->onEvent && AXIsProcessTrusted()) {
+        EventCallback cb = impl_->onEvent;
+        AppConfig cfg = impl_->lastConfig;
+        logInfo("Reinstalling macOS CGEventTap");
+        start(std::move(cb), cfg);
+    }
 }
 
 void HotkeyMonitor::updatePopupState(bool visible, const RectI& cardRect, const RectI& anchorWordRect,

@@ -24,6 +24,8 @@ Win32/
 
 # Portable release & large runtime assets
 release/
+dist/
+*.dmg
 dicts/
 models/
 runtime/

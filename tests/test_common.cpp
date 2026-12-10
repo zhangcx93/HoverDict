@@ -1,8 +1,10 @@
 #include "test_harness.h"
 
+#include "ai/ai_client.h"
 #include "common/config.h"
 #include "common/fs_utils.h"
 #include "common/i18n.h"
+#include "common/i18n_internal.h"
 #include "common/json_lite.h"
 #include "common/key_codes.h"
 #include "common/startup.h"
@@ -48,6 +50,29 @@ void testJson() {
     EXPECT_EQ(keyNameToVk("command"), KeyCode::Super);
     EXPECT_EQ(keyNameToVk("option"), KeyCode::Alt);
     EXPECT_EQ(keyNameToVk("opt"), KeyCode::Alt);
+    EXPECT_EQ(keyNameToVk("lbutton"), KeyCode::LButton);
+    EXPECT_EQ(vkToKeyName(KeyCode::LButton), std::string("LButton"));
+
+    // Verify isAiEffectivelyConfigured guards unconfigured BuiltinLocal cleanly
+    {
+        AppConfig c;
+        c.ai.enabled = true;
+        c.ai.provider = "builtin_local";
+        c.ai.managedLlama.modelPath.clear();
+        c.ai.managedLlama.autoStart = false;
+        c.ai.managedLlama.port = 59997; // unused port
+        EXPECT_TRUE(!isAiEffectivelyConfigured(c));
+
+        c.ai.provider = "off";
+        c.ai.enabled = false;
+        EXPECT_TRUE(!isAiEffectivelyConfigured(c));
+
+        c.ai.enabled = true;
+        c.ai.provider = "cloud_api";
+        c.ai.cloudEndpoint = "https://api.openai.com/v1/chat/completions";
+        c.ai.cloudModel = "gpt-4o-mini";
+        EXPECT_TRUE(isAiEffectivelyConfigured(c));
+    }
 }
 
 void testI18nAndDefaults() {
@@ -59,8 +84,26 @@ void testI18nAndDefaults() {
         StrId::SetToggleLaunchStartupTitle, StrId::SetToggleLaunchStartupSub,
         StrId::SetToggleStartMinimizedTitle, StrId::SetToggleStartMinimizedSub,
         StrId::OnbWindowTitle, StrId::OnbStep1Title, StrId::OnbStep2Title, StrId::OnbStep3Title,
-        StrId::OnbStep4Title, StrId::OnbBtnStart
+        StrId::OnbStep4Title, StrId::OnbBtnStart,
+        StrId::PopupParagraphOcrLabel, StrId::PopupParagraphOcrOnlyHint,
+        StrId::MainSnipRegion, StrId::OnbMacStep2Title, StrId::OnbMacBtnRelaunch,
+        StrId::SetLblTrackpadGesture, StrId::SetToggleUseSystemDict
     };
+    // Verify all binary-searched i18n override tables remain strictly sorted by StrId!
+    {
+        const auto* zh = i18n_detail::zhTableData();
+        for (size_t i = 1; i < i18n_detail::zhTableSize(); ++i) {
+            EXPECT_TRUE(static_cast<uint16_t>(zh[i - 1].id) < static_cast<uint16_t>(zh[i].id));
+        }
+        const auto* tr = i18n_detail::trTableData();
+        for (size_t i = 1; i < i18n_detail::trTableSize(); ++i) {
+            EXPECT_TRUE(static_cast<uint16_t>(tr[i - 1].id) < static_cast<uint16_t>(tr[i].id));
+        }
+        const auto* loc = i18n_detail::localeTableData();
+        for (size_t i = 1; i < i18n_detail::localeTableSize(); ++i) {
+            EXPECT_TRUE(static_cast<uint16_t>(loc[i - 1].id) < static_cast<uint16_t>(loc[i].id));
+        }
+    }
     for (size_t li = 0; li < kUiLangCount; ++li) {
         UiLang lang = static_cast<UiLang>(li);
         for (StrId id : keyIds) {

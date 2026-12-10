@@ -74,7 +74,7 @@ public:
     ScopedThreadInit& operator=(const ScopedThreadInit&) = delete;
 
 private:
-    bool initialized_ = false;
+    [[maybe_unused]] bool initialized_ = false;
 };
 
 } // namespace platform

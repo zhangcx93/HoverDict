@@ -1,0 +1,501 @@
+#pragma once
+
+#include "common/key_codes.h"
+#include "common/types.h"
+#include "ui/theme_tokens.h"
+
+#import <AppKit/AppKit.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <Foundation/Foundation.h>
+
+#include <algorithm>
+#include <cmath>
+#include <string>
+#include <vector>
+
+namespace hoverdict {
+namespace macui {
+
+inline NSString* nsFromUtf8(const std::string& s) {
+    if (s.empty()) return @"";
+    NSString* ns = [[NSString alloc] initWithBytes:s.data() length:s.size() encoding:NSUTF8StringEncoding];
+    if (ns) return ns;
+    ns = [NSString stringWithUTF8String:s.c_str()];
+    return ns ? ns : @"";
+}
+
+inline std::string utf8FromNs(NSString* ns) {
+    if (!ns || ns.length == 0) return {};
+    const char* p = [ns UTF8String];
+    return p ? std::string(p) : std::string{};
+}
+
+inline NSColor* toNsColor(const ui::RgbaColor& c, float alphaMul = 1.0f) {
+    return [NSColor colorWithSRGBRed:c.r green:c.g blue:c.b
+                               alpha:std::clamp(c.a * alphaMul, 0.0f, 1.0f)];
+}
+
+inline CGFloat primaryDisplayHeightPts() {
+    CGRect mainB = CGDisplayBounds(CGMainDisplayID());
+    if (mainB.size.height > 0.0) return mainB.size.height;
+    NSArray<NSScreen*>* screens = [NSScreen screens];
+    return screens.count > 0 ? screens[0].frame.size.height : 900.0;
+}
+
+// Converts Quartz top-left global points rect -> AppKit bottom-left global points rect.
+inline NSRect quartzRectToAppKit(const RectI& r) {
+    CGFloat primaryH = primaryDisplayHeightPts();
+    CGFloat w = static_cast<CGFloat>(std::max(1, r.width()));
+    CGFloat h = static_cast<CGFloat>(std::max(1, r.height()));
+    CGFloat x = static_cast<CGFloat>(r.left);
+    CGFloat y = primaryH - static_cast<CGFloat>(r.top) - h;
+    return NSMakeRect(x, y, w, h);
+}
+
+inline NSRect quartzRectToAppKitF(CGFloat left, CGFloat top, CGFloat w, CGFloat h) {
+    CGFloat primaryH = primaryDisplayHeightPts();
+    return NSMakeRect(left, primaryH - top - h, w, h);
+}
+
+inline PointI appKitPointToQuartz(NSPoint pt) {
+    CGFloat primaryH = primaryDisplayHeightPts();
+    return {
+        static_cast<int>(std::lround(pt.x)),
+        static_cast<int>(std::lround(primaryH - pt.y))
+    };
+}
+
+inline NSFont* uiFont(CGFloat size, NSFontWeight weight = NSFontWeightRegular) {
+    return [NSFont systemFontOfSize:size weight:weight];
+}
+
+inline std::string macKeyLabel(int vk) {
+    if (vk == KeyCode::LControl || vk == KeyCode::RControl) vk = KeyCode::Control;
+    else if (vk == KeyCode::LAlt || vk == KeyCode::RAlt)    vk = KeyCode::Alt;
+    else if (vk == KeyCode::LShift || vk == KeyCode::RShift) vk = KeyCode::Shift;
+    else if (vk == KeyCode::RSuper)                         vk = KeyCode::Super;
+    switch (vk) {
+        case KeyCode::Control:  return "Ctrl";
+        case KeyCode::Alt:      return "Option";
+        case KeyCode::Shift:    return "Shift";
+        case KeyCode::Super:    return "Cmd";
+        case KeyCode::XButton1: return "Mouse4";
+        case KeyCode::XButton2: return "Mouse5";
+        case KeyCode::MButton:  return "Middle Click";
+        case KeyCode::RButton:  return "Right Click";
+        case KeyCode::LButton:  return "Left Click";
+        case KeyCode::CapsLock: return "CapsLock";
+        case KeyCode::Tab:      return "Tab";
+        case KeyCode::Space:    return "Space";
+        case KeyCode::Grave:    return "`";
+        default: break;
+    }
+    if ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9')) return std::string(1, static_cast<char>(vk));
+    if (vk >= KeyCode::F1 && vk <= KeyCode::F12) return "F" + std::to_string(vk - KeyCode::F1 + 1);
+    return "Key(" + std::to_string(vk) + ")";
+}
+
+inline std::string formatMacShortcut(const std::vector<int>& vks) {
+    if (vks.empty()) return "Off";
+    std::string out;
+    for (size_t i = 0; i < vks.size(); ++i) {
+        if (i > 0) out += " + ";
+        out += macKeyLabel(vks[i]);
+    }
+    return out;
+}
+
+struct MacPosStyle {
+    ui::RgbaColor bg;
+    ui::RgbaColor border;
+    ui::RgbaColor fg;
+};
+
+inline MacPosStyle posBadgeStyle(const std::string& pos, bool dark) {
+    constexpr auto rgb = [](uint8_t r, uint8_t g, uint8_t b, float a = 1.0f) {
+        return ui::RgbaColor::fromRgb8(r, g, b, a);
+    };
+    char c0 = pos.empty() ? 0 : static_cast<char>(std::tolower(static_cast<unsigned char>(pos[0])));
+    if (c0 == 'n') {
+        return dark ? MacPosStyle{ rgb(51, 143, 255, 0.14f), rgb(51, 143, 255, 0.28f), rgb(122, 192, 255) }
+                    : MacPosStyle{ rgb(26, 95, 226, 0.08f),  rgb(26, 95, 226, 0.20f),  rgb(21, 82, 199) };
+    }
+    if (c0 == 'v') {
+        return dark ? MacPosStyle{ rgb(45, 212, 191, 0.13f), rgb(45, 212, 191, 0.26f), rgb(94, 234, 212) }
+                    : MacPosStyle{ rgb(13, 148, 136, 0.085f), rgb(13, 148, 136, 0.20f), rgb(15, 118, 110) };
+    }
+    if (c0 == 'a') {
+        return dark ? MacPosStyle{ rgb(245, 158, 11, 0.13f), rgb(251, 191, 36, 0.25f), rgb(252, 211, 77) }
+                    : MacPosStyle{ rgb(184, 107, 9, 0.085f), rgb(184, 107, 9, 0.20f),  rgb(154, 86, 8) };
+    }
+    return dark ? MacPosStyle{ rgb(148, 163, 184, 0.13f), rgb(148, 163, 184, 0.24f), rgb(186, 200, 218) }
+                : MacPosStyle{ rgb(100, 122, 148, 0.09f), rgb(100, 122, 148, 0.20f), rgb(59, 81, 107) };
+}
+
+inline void fillRoundedRect(CGContextRef ctx, CGRect rect, CGFloat radius, const ui::RgbaColor& color, float alphaMul = 1.0f) {
+    CGPathRef path = CGPathCreateWithRoundedRect(rect, radius, radius, nullptr);
+    CGContextSetRGBFillColor(ctx, color.r, color.g, color.b, std::clamp(color.a * alphaMul, 0.0f, 1.0f));
+    CGContextAddPath(ctx, path);
+    CGContextFillPath(ctx);
+    CGPathRelease(path);
+}
+
+inline void strokeRoundedRect(CGContextRef ctx, CGRect rect, CGFloat radius, CGFloat lineWidth,
+                              const ui::RgbaColor& color, float alphaMul = 1.0f) {
+    CGPathRef path = CGPathCreateWithRoundedRect(rect, radius, radius, nullptr);
+    CGContextSetRGBStrokeColor(ctx, color.r, color.g, color.b, std::clamp(color.a * alphaMul, 0.0f, 1.0f));
+    CGContextSetLineWidth(ctx, lineWidth);
+    CGContextAddPath(ctx, path);
+    CGContextStrokePath(ctx);
+    CGPathRelease(path);
+}
+
+// Draws HoverDict's signature speaker icon with animated soundwave arcs in a flipped CGContext.
+inline void drawSpeakerIcon(CGContextRef ctx, CGRect btn, bool hovered, bool pulsing,
+                            float pulsePhase, const ui::ThemePalette& pal, float alphaMul = 1.0f) {
+    if (CGRectIsEmpty(btn)) return;
+    if (hovered || pulsing) {
+        fillRoundedRect(ctx, btn, 6.0, pulsing ? pal.accentSoft : pal.controlHover, alphaMul);
+    }
+    const ui::RgbaColor col = (hovered || pulsing) ? pal.accentText : pal.textMuted;
+    const CGFloat cx = CGRectGetMidX(btn);
+    const CGFloat cy = CGRectGetMidY(btn);
+
+    CGContextSaveGState(ctx);
+    CGContextSetRGBFillColor(ctx, col.r, col.g, col.b, col.a * alphaMul);
+    CGContextBeginPath(ctx);
+    CGContextMoveToPoint(ctx, cx - 5.2, cy - 2.0);
+    CGContextAddLineToPoint(ctx, cx - 2.8, cy - 2.0);
+    CGContextAddLineToPoint(ctx, cx + 0.3, cy - 4.7);
+    CGContextAddLineToPoint(ctx, cx + 0.3, cy + 4.7);
+    CGContextAddLineToPoint(ctx, cx - 2.8, cy + 2.0);
+    CGContextAddLineToPoint(ctx, cx - 5.2, cy + 2.0);
+    CGContextClosePath(ctx);
+    CGContextFillPath(ctx);
+
+    CGContextSetLineWidth(ctx, 1.35);
+    CGContextSetLineCap(ctx, kCGLineCapRound);
+    auto drawArc = [&](CGFloat radius, float a) {
+        CGContextSetRGBStrokeColor(ctx, col.r, col.g, col.b, std::clamp(col.a * a * alphaMul, 0.0f, 1.0f));
+        CGContextBeginPath(ctx);
+        CGContextAddArc(ctx, cx + 0.4, cy, radius, -0.78, 0.78, 0);
+        CGContextStrokePath(ctx);
+    };
+    drawArc(3.4, pulsing ? (0.45f + 0.55f * std::sin(pulsePhase * 6.28318f)) : 0.88f);
+    drawArc(5.8, pulsing ? (0.45f + 0.55f * std::sin((pulsePhase - 0.25f) * 6.28318f)) : 0.55f);
+    CGContextRestoreGState(ctx);
+}
+
+// Draws HoverDict's signature pushpin icon (tilted when unpinned, vertical + filled when pinned).
+inline void drawPinIcon(CGContextRef ctx, CGRect btn, bool pinned, bool hovered,
+                        const ui::ThemePalette& pal, float alphaMul = 1.0f) {
+    if (CGRectIsEmpty(btn)) return;
+    if (pinned) {
+        fillRoundedRect(ctx, btn, 6.0, hovered ? pal.accent.withAlpha(0.22f) : pal.accentSoft, alphaMul);
+        strokeRoundedRect(ctx, CGRectInset(btn, 0.5, 0.5), 5.5, 0.9, pal.accentBorder, alphaMul);
+    } else if (hovered) {
+        fillRoundedRect(ctx, btn, 6.0, pal.controlHover, alphaMul);
+    }
+
+    const ui::RgbaColor fg = (pinned || hovered) ? pal.accentText : pal.textMuted;
+    const CGFloat cx = CGRectGetMidX(btn);
+    const CGFloat cy = CGRectGetMidY(btn);
+
+    CGContextSaveGState(ctx);
+    CGContextTranslateCTM(ctx, cx, cy);
+    if (!pinned) CGContextRotateCTM(ctx, 38.0 * M_PI / 180.0);
+
+    CGContextSetRGBFillColor(ctx, fg.r, fg.g, fg.b, fg.a * alphaMul);
+    CGContextSetRGBStrokeColor(ctx, fg.r, fg.g, fg.b, fg.a * alphaMul);
+    CGContextSetLineWidth(ctx, 1.25);
+    CGContextSetLineCap(ctx, kCGLineCapRound);
+    CGContextSetLineJoin(ctx, kCGLineJoinRound);
+
+    CGContextBeginPath(ctx);
+    CGContextMoveToPoint(ctx, -1.9, -4.4);
+    CGContextAddLineToPoint(ctx,  1.9, -4.4);
+    CGContextAddLineToPoint(ctx,  2.1, -0.5);
+    CGContextAddLineToPoint(ctx,  4.0,  1.1);
+    CGContextAddLineToPoint(ctx, -4.0,  1.1);
+    CGContextAddLineToPoint(ctx, -2.1, -0.5);
+    CGContextClosePath(ctx);
+    if (pinned) {
+        CGContextFillPath(ctx);
+    } else {
+        CGContextStrokePath(ctx);
+    }
+
+    CGContextBeginPath(ctx);
+    CGContextMoveToPoint(ctx, 0.0, 1.1);
+    CGContextAddLineToPoint(ctx, 0.0, 5.1);
+    CGContextStrokePath(ctx);
+    CGContextRestoreGState(ctx);
+}
+
+// ---------------------------------------------------------------------------
+// macOS 26/27 Liquid Glass helpers (graceful NSVisualEffectView fallback on macOS 13-15)
+// ---------------------------------------------------------------------------
+
+inline bool isLiquidGlassAvailable() {
+#if defined(__MAC_26_0)
+    if (@available(macOS 26.0, *)) return true;
+#endif
+    return false;
+}
+
+inline NSImage* symbolImage(NSString* symbolName, NSString* accessibilityDesc = nil, CGFloat pointSize = 0.0) {
+    if (!symbolName || symbolName.length == 0) return nil;
+    NSImage* img = [NSImage imageWithSystemSymbolName:symbolName accessibilityDescription:accessibilityDesc];
+    if (img && pointSize > 0.0) {
+        NSImageSymbolConfiguration* cfg = [NSImageSymbolConfiguration configurationWithPointSize:pointSize
+                                                                                          weight:NSFontWeightMedium];
+        NSImage* sized = [img imageWithSymbolConfiguration:cfg];
+        if (sized) img = sized;
+    }
+    return img;
+}
+
+inline NSView* makeGlassSurface(NSRect frame,
+                                CGFloat cornerRadius,
+                                bool interactive = false,
+                                NSColor* tintColor = nil,
+                                NSVisualEffectMaterial fallbackMaterial = NSVisualEffectMaterialPopover) {
+#if defined(__MAC_26_0)
+    if (@available(macOS 26.0, *)) {
+        NSGlassEffectView* glass = [[NSGlassEffectView alloc] initWithFrame:frame];
+        glass.style = NSGlassEffectViewStyleRegular;
+        glass.cornerRadius = cornerRadius;
+        if (tintColor) glass.tintColor = tintColor;
+#if defined(__MAC_27_0)
+        if (@available(macOS 27.0, *)) {
+            glass.effectIsInteractive = interactive ? YES : NO;
+        }
+#else
+        (void)interactive;
+#endif
+        return glass;
+    }
+#else
+    (void)interactive;
+    (void)tintColor;
+#endif
+    NSVisualEffectView* vev = [[NSVisualEffectView alloc] initWithFrame:frame];
+    vev.material = fallbackMaterial;
+    vev.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+    vev.state = NSVisualEffectStateActive;
+    vev.wantsLayer = YES;
+    vev.layer.cornerRadius = cornerRadius;
+    vev.layer.masksToBounds = YES;
+    return vev;
+}
+
+inline void attachContentToGlassSurface(NSView* glassSurface, NSView* content, bool useAutoLayout = false) {
+    if (!glassSurface || !content) return;
+#if defined(__MAC_26_0)
+    if (@available(macOS 26.0, *)) {
+        if ([glassSurface isKindOfClass:[NSGlassEffectView class]]) {
+            NSGlassEffectView* gv = (NSGlassEffectView*)glassSurface;
+            gv.contentView = content;
+            return;
+        }
+    }
+#endif
+    if (useAutoLayout) {
+        content.translatesAutoresizingMaskIntoConstraints = NO;
+        [glassSurface addSubview:content];
+        [NSLayoutConstraint activateConstraints:@[
+            [content.topAnchor constraintEqualToAnchor:glassSurface.topAnchor],
+            [content.bottomAnchor constraintEqualToAnchor:glassSurface.bottomAnchor],
+            [content.leadingAnchor constraintEqualToAnchor:glassSurface.leadingAnchor],
+            [content.trailingAnchor constraintEqualToAnchor:glassSurface.trailingAnchor],
+        ]];
+    } else {
+        content.frame = glassSurface.bounds;
+        content.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        [glassSurface addSubview:content];
+    }
+}
+
+inline void updateGlassTint(NSView* glassSurface, NSColor* tintColor) {
+#if defined(__MAC_26_0)
+    if (@available(macOS 26.0, *)) {
+        if ([glassSurface isKindOfClass:[NSGlassEffectView class]]) {
+            ((NSGlassEffectView*)glassSurface).tintColor = tintColor;
+        }
+    }
+#else
+    (void)glassSurface;
+    (void)tintColor;
+#endif
+}
+
+inline NSView* makeGlassContainer(CGFloat spacing, NSView* contentView) {
+#if defined(__MAC_26_0)
+    if (@available(macOS 26.0, *)) {
+        NSGlassEffectContainerView* container = [[NSGlassEffectContainerView alloc] init];
+        container.spacing = spacing;
+        container.contentView = contentView;
+        container.translatesAutoresizingMaskIntoConstraints = NO;
+        return container;
+    }
+#else
+    (void)spacing;
+#endif
+    return contentView;
+}
+
+inline void stylePrimaryButton(NSButton* btn) {
+    if (!btn) return;
+    btn.bezelStyle = NSBezelStylePush;
+#if defined(__MAC_26_0)
+    if (@available(macOS 26.0, *)) {
+        btn.borderShape = NSControlBorderShapeCapsule;
+        btn.tintProminence = NSTintProminencePrimary;
+    }
+#endif
+}
+
+inline void styleGlassButton(NSButton* btn, bool capsule = true) {
+    if (!btn) return;
+#if defined(__MAC_26_0)
+    if (@available(macOS 26.0, *)) {
+        btn.bezelStyle = NSBezelStyleGlass;
+        btn.borderShape = capsule ? NSControlBorderShapeCapsule : NSControlBorderShapeRoundedRectangle;
+        return;
+    }
+#else
+    (void)capsule;
+#endif
+    btn.bezelStyle = NSBezelStylePush;
+}
+
+inline NSVisualEffectView* installWindowBackdrop(NSWindow* win,
+                                                 NSVisualEffectMaterial material = NSVisualEffectMaterialUnderWindowBackground) {
+    if (!win || !win.contentView) return nil;
+    NSView* root = win.contentView;
+    NSVisualEffectView* bg = [[NSVisualEffectView alloc] initWithFrame:root.bounds];
+    bg.material = material;
+    bg.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+    bg.state = NSVisualEffectStateFollowsWindowActiveState;
+    bg.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    [root addSubview:bg positioned:NSWindowBelow relativeTo:nil];
+    return bg;
+}
+
+inline void applyWindowAppearanceForTheme(NSWindow* win, const std::string& theme) {
+    if (!win) return;
+    if (theme == "dark") {
+        win.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    } else if (theme == "light") {
+        win.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+    } else {
+        win.appearance = nil;
+    }
+}
+
+inline bool isDarkAppearance(NSAppearance* appearance) {
+    if (!appearance) return false;
+    NSAppearanceName best = [appearance bestMatchFromAppearancesWithNames:@[
+        NSAppearanceNameDarkAqua, NSAppearanceNameAqua
+    ]];
+    return [best isEqualToString:NSAppearanceNameDarkAqua];
+}
+
+// Dynamic macOS 26/27 grouped card colors (automatically re-evaluate across Dark/Light & High-Contrast changes)
+inline NSColor* adaptiveCardFillColor() {
+    return [NSColor colorWithName:nil dynamicProvider:^NSColor*(NSAppearance* app) {
+        return isDarkAppearance(app)
+            ? [NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.060]
+            : [NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.78];
+    }];
+}
+
+inline NSColor* adaptiveCardBorderColor() {
+    return [NSColor colorWithName:nil dynamicProvider:^NSColor*(NSAppearance* app) {
+        return isDarkAppearance(app)
+            ? [NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.115]
+            : [NSColor colorWithSRGBRed:0.0 green:0.0 blue:0.0 alpha:0.085];
+    }];
+}
+
+inline NSColor* adaptiveHairlineColor() {
+    return [NSColor colorWithName:nil dynamicProvider:^NSColor*(NSAppearance* app) {
+        return isDarkAppearance(app)
+            ? [NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.095]
+            : [NSColor colorWithSRGBRed:0.0 green:0.0 blue:0.0 alpha:0.075];
+    }];
+}
+
+inline NSColor* adaptiveAccentSoftFill() {
+    return [NSColor colorWithName:nil dynamicProvider:^NSColor*(NSAppearance* app) {
+        return [[NSColor controlAccentColor] colorWithAlphaComponent:(isDarkAppearance(app) ? 0.18 : 0.11)];
+    }];
+}
+
+inline NSColor* adaptiveAccentSoftBorder() {
+    return [NSColor colorWithName:nil dynamicProvider:^NSColor*(NSAppearance* app) {
+        return [[NSColor controlAccentColor] colorWithAlphaComponent:(isDarkAppearance(app) ? 0.52 : 0.42)];
+    }];
+}
+
+inline NSBox* makeGroupedCardBox(CGFloat cornerRadius = 12.0) {
+    NSBox* box = [[NSBox alloc] init];
+    box.boxType = NSBoxCustom;
+    box.titlePosition = NSNoTitle;
+    box.cornerRadius = cornerRadius;
+    box.borderWidth = 0.75;
+    box.fillColor = adaptiveCardFillColor();
+    box.borderColor = adaptiveCardBorderColor();
+    box.contentViewMargins = NSZeroSize;
+    box.wantsLayer = YES;
+    box.layer.cornerRadius = cornerRadius;
+    box.layer.masksToBounds = YES;
+    box.translatesAutoresizingMaskIntoConstraints = NO;
+    return box;
+}
+
+inline NSBox* makeHairlineSeparator() {
+    NSBox* line = [[NSBox alloc] init];
+    line.boxType = NSBoxCustom;
+    line.titlePosition = NSNoTitle;
+    line.borderWidth = 0.0;
+    line.fillColor = adaptiveHairlineColor();
+    line.translatesAutoresizingMaskIntoConstraints = NO;
+    [line.heightAnchor constraintEqualToConstant:1.0].active = YES;
+    return line;
+}
+
+// Iconic macOS System Settings / Setup Assistant tinted rounded-square SF Symbol badge
+inline NSView* makeSymbolBadge(NSString* symbolName, NSColor* tint, CGFloat size = 28.0) {
+    NSBox* badge = [[NSBox alloc] init];
+    badge.boxType = NSBoxCustom;
+    badge.titlePosition = NSNoTitle;
+    badge.borderWidth = 0.5;
+    badge.cornerRadius = std::round(size * 0.27);
+    badge.contentViewMargins = NSZeroSize;
+    NSColor* baseTint = tint ? tint : [NSColor controlAccentColor];
+    badge.fillColor = [NSColor colorWithName:nil dynamicProvider:^NSColor*(NSAppearance* app) {
+        return [baseTint colorWithAlphaComponent:(isDarkAppearance(app) ? 0.22 : 0.14)];
+    }];
+    badge.borderColor = [NSColor colorWithName:nil dynamicProvider:^NSColor*(NSAppearance* app) {
+        return [baseTint colorWithAlphaComponent:(isDarkAppearance(app) ? 0.34 : 0.22)];
+    }];
+    badge.translatesAutoresizingMaskIntoConstraints = NO;
+    [badge.widthAnchor constraintEqualToConstant:size].active = YES;
+    [badge.heightAnchor constraintEqualToConstant:size].active = YES;
+
+    if (NSImage* img = symbolImage(symbolName, nil, size * 0.52)) {
+        NSImageView* iv = [NSImageView imageViewWithImage:img];
+        iv.contentTintColor = baseTint;
+        iv.translatesAutoresizingMaskIntoConstraints = NO;
+        [badge.contentView addSubview:iv];
+        [NSLayoutConstraint activateConstraints:@[
+            [iv.centerXAnchor constraintEqualToAnchor:badge.contentView.centerXAnchor],
+            [iv.centerYAnchor constraintEqualToAnchor:badge.contentView.centerYAnchor],
+        ]];
+    }
+    return badge;
+}
+
+} // namespace macui
+} // namespace hoverdict

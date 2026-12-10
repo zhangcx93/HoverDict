@@ -767,4 +767,57 @@ void testBidirectionalWordAlignments() {
         EXPECT_EQ(trimRes.sentence.highlights[0].start, trimRes.sentence.text.rfind("dog"));
         EXPECT_EQ(trimRes.alignments.size(), static_cast<size_t>(3));
     }
+
+    // 7) Small-LLM alignment outlier guards + deterministic offline-dictionary lexical aligner
+    {
+        HighlightedText sent = parseHighlightMarkers(
+            "The ephemeral beauty of cherry blossoms feels remarkably [[resilient]] amidst the ubiquitous bustle of spring.");
+        HighlightedText tr = parseHighlightMarkers(
+            "\xE6\xA8\xB1\xE8\x8A\xB1\xE9\x82\xA3\xE8\xBD\xAC\xE7\x9E\xAC\xE5\x8D\xB3\xE9\x80\x9D\xE7\x9A\x84\xE7\xBE\x8E\xEF\xBC\x8C\xE5\x9C\xA8\xE6\x98\xA5\xE6\x97\xA5\xE6\x97\xA0\xE5\xA4\x84\xE4\xB8\x8D\xE5\x9C\xA8\xE7\x9A\x84\xE5\x96\xA7\xE5\x9A\xA3\xE4\xB8\xAD\xE6\x98\xBE\xE5\xBE\x97\xE6\xA0\xBC\xE5\xA4\x96[[\xE5\x9D\x9A\xE9\x9F\xA7]]\xE3\x80\x82");
+
+        // Bogus 4B outlier pairs must be rejected while valid pairs survive
+        std::vector<std::pair<std::string, std::string>> noisyPairs = {
+            { "The", "\xE6\xA8\xB1\xE8\x8A\xB1\xE9\x82\xA3" },                     // article -> 3-char CJK noun phrase (reject)
+            { "blossoms", "\xE9\x82\xA3" },                                        // long noun -> lone particle 那 (reject)
+            { "feels", "\xE5\x9C\xA8\xE6\x98\xA5\xE6\x97\xA5\xE6\x97\xA0\xE5\xA4\x84\xE4\xB8\x8D\xE5\x9C\xA8\xE7\x9A\x84\xE5\x96\xA7\xE5\x9A\xA3\xE4\xB8\xAD" }, // 1 word -> 11-char clause (reject)
+            { "resilient", "\xE5\x9D\x9A\xE9\x9F\xA7" }                            // valid anchor (keep)
+        };
+        auto cleaned = resolveWordAlignments(sent, tr, noisyPairs);
+        EXPECT_EQ(cleaned.size(), static_cast<size_t>(1));
+        EXPECT_EQ(sliceSpans(sent.text, cleaned[0].sourceSpans), std::string("resilient"));
+        EXPECT_EQ(sliceSpans(tr.text, cleaned[0].translationSpans), std::string("\xE5\x9D\x9A\xE9\x9F\xA7"));
+
+        // Deterministic offline-dictionary aligner enriches unclaimed compounds & content words in <1ms
+        auto mockDict = [](const std::string& w) -> DictEntry {
+            DictEntry e;
+            std::string low = toLowerAscii(w);
+            if (low == "cherry blossom") { e.found = true; e.senses.push_back({ "n.", "\xE6\xA8\xB1\xE8\x8A\xB1", "" }); }
+            else if (low == "ephemeral") { e.found = true; e.senses.push_back({ "adj.", "\xE7\x9F\xAD\xE6\x9A\x82\xE7\x9A\x84\xEF\xBC\x9B\xE8\xBD\xAC\xE7\x9E\xAC\xE5\x8D\xB3\xE9\x80\x9D\xE7\x9A\x84", "" }); }
+            else if (low == "beauty")    { e.found = true; e.senses.push_back({ "n.", "\xE7\xBE\x8E\xEF\xBC\x9B\xE7\xBE\x8E\xE4\xB8\xBD", "" }); }
+            else if (low == "feels")     { e.found = true; e.senses.push_back({ "v.", "\xE6\x84\x9F\xE8\xA7\x89\xEF\xBC\x9B\xE6\x98\xBE\xE5\xBE\x97", "" }); }
+            else if (low == "remarkably"){ e.found = true; e.senses.push_back({ "adv.", "\xE6\xA0\xBC\xE5\xA4\x96\xEF\xBC\x9B\xE6\x98\xBE\xE8\x91\x97\xE5\x9C\xB0", "" }); }
+            else if (low == "ubiquitous"){ e.found = true; e.senses.push_back({ "adj.", "\xE6\x97\xA0\xE5\xA4\x84\xE4\xB8\x8D\xE5\x9C\xA8\xE7\x9A\x84", "" }); }
+            else if (low == "bustle")    { e.found = true; e.senses.push_back({ "n.", "\xE5\x96\xA7\xE5\x9A\xA3\xEF\xBC\x9B\xE5\xBF\x99\xE7\xA2\x8C", "" }); }
+            return e;
+        };
+        augmentWordAlignmentsWithDict(sent, tr, mockDict, cleaned);
+        EXPECT_TRUE(cleaned.size() >= 7);
+
+        auto hasPair = [&](const std::string& wantS, const std::string& wantT) {
+            for (const auto& a : cleaned) {
+                if (sliceSpans(sent.text, a.sourceSpans) == wantS &&
+                    sliceSpans(tr.text, a.translationSpans) == wantT) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        EXPECT_TRUE(hasPair("cherry blossoms", "\xE6\xA8\xB1\xE8\x8A\xB1"));
+        EXPECT_TRUE(hasPair("ephemeral", "\xE8\xBD\xAC\xE7\x9E\xAC\xE5\x8D\xB3\xE9\x80\x9D\xE7\x9A\x84"));
+        EXPECT_TRUE(hasPair("beauty", "\xE7\xBE\x8E"));
+        EXPECT_TRUE(hasPair("feels", "\xE6\x98\xBE\xE5\xBE\x97"));
+        EXPECT_TRUE(hasPair("remarkably", "\xE6\xA0\xBC\xE5\xA4\x96"));
+        EXPECT_TRUE(hasPair("ubiquitous", "\xE6\x97\xA0\xE5\xA4\x84\xE4\xB8\x8D\xE5\x9C\xA8\xE7\x9A\x84"));
+        EXPECT_TRUE(hasPair("bustle", "\xE5\x96\xA7\xE5\x9A\xA3"));
+    }
 }

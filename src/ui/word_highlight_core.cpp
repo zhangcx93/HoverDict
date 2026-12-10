@@ -47,14 +47,15 @@ WordBackdropStyle analyzeWordBackdrop(const CapturedImage& img, const RectI& wor
     WordBackdropStyle st;
     if (!img.valid() || wordRect.empty()) return st;
 
-    const int x0 = std::max(0, std::min(img.width - 1, wordRect.left - img.screenX));
-    const int y0 = std::max(0, std::min(img.height - 1, wordRect.top - img.screenY));
-    const int x1 = std::max(x0 + 1, std::min(img.width, wordRect.right - img.screenX));
-    const int y1 = std::max(y0 + 1, std::min(img.height, wordRect.bottom - img.screenY));
+    const float pxScale = std::max(1.0f, img.pixelScale);
+    const int x0 = std::max(0, std::min(img.width - 1, static_cast<int>(std::floor((wordRect.left - img.screenX) * pxScale))));
+    const int y0 = std::max(0, std::min(img.height - 1, static_cast<int>(std::floor((wordRect.top - img.screenY) * pxScale))));
+    const int x1 = std::max(x0 + 1, std::min(img.width, static_cast<int>(std::ceil((wordRect.right - img.screenX) * pxScale))));
+    const int y1 = std::max(y0 + 1, std::min(img.height, static_cast<int>(std::ceil((wordRect.bottom - img.screenY) * pxScale))));
 
     // Sample a 2-3px ring immediately outside/along the word box perimeter where background
     // dominates over glyph strokes. Fall back to interior corners if word sits on capture edge.
-    const int pad = 3;
+    const int pad = std::max(3, static_cast<int>(std::lround(3.0f * pxScale)));
     const int ox0 = std::max(0, x0 - pad);
     const int oy0 = std::max(0, y0 - pad);
     const int ox1 = std::min(img.width - 1, x1 + pad - 1);
