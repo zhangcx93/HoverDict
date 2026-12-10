@@ -1,16 +1,23 @@
 #include "test_harness.h"
 
+#include "capture/screen_capture.h"
 #include "common/config.h"
+#include "common/fs_utils.h"
+#include "common/key_codes.h"
 #include "common/types.h"
 #include "common/utf8.h"
+#include "platform/mapped_file.h"
+#include "platform/platform.h"
 #include "ui/layout.h"
 #include "ui/popup_layout.h"
+#include "ui/theme_tokens.h"
 #include "ui/typography.h"
 #include "ui/word_highlight_core.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <string>
 #include <vector>
@@ -38,23 +45,23 @@ std::string stripCppComments(const std::string& src) {
     return out;
 }
 
-void collectSourceFilesRecursive(const std::wstring& dir, std::vector<std::wstring>& out) {
-    WIN32_FIND_DATAW fd{};
-    HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
-    if (h == INVALID_HANDLE_VALUE) return;
-    do {
-        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
-        std::wstring full = dir + L"\\" + fd.cFileName;
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-            collectSourceFilesRecursive(full, out);
-        } else {
-            size_t len = wcslen(fd.cFileName);
-            bool isCpp = (len > 4 && _wcsicmp(fd.cFileName + len - 4, L".cpp") == 0);
-            bool isH   = (len > 2 && _wcsicmp(fd.cFileName + len - 2, L".h") == 0);
-            if (isCpp || isH) out.push_back(std::move(full));
+void collectSourceFilesRecursive(const std::filesystem::path& dir,
+                                 std::vector<std::filesystem::path>& out,
+                                 bool skipPlatformSubdirs = false) {
+    std::error_code ec;
+    if (!std::filesystem::is_directory(dir, ec)) return;
+    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+        if (ec) break;
+        std::error_code tEc;
+        if (entry.is_directory(tEc)) {
+            std::string name = toLowerAscii(pathToUtf8(entry.path().filename()));
+            if (skipPlatformSubdirs && (name == "win" || name == "macos")) continue;
+            collectSourceFilesRecursive(entry.path(), out, skipPlatformSubdirs);
+        } else if (entry.is_regular_file(tEc)) {
+            std::string ext = toLowerAscii(pathToUtf8(entry.path().extension()));
+            if (ext == ".cpp" || ext == ".h") out.push_back(entry.path());
         }
-    } while (FindNextFileW(h, &fd));
-    FindClose(h);
+    }
 }
 
 } // namespace
@@ -66,7 +73,7 @@ void testPopupDynamicExpansionAndPrefetchDefaults() {
     EXPECT_TRUE(defCfg.shouldPrefetchOnPress());
 
     AppConfig singleKeyCfg = defCfg;
-    singleKeyCfg.shortcutVks = { VK_CONTROL };
+    singleKeyCfg.shortcutVks = { KeyCode::Control };
     EXPECT_TRUE(!singleKeyCfg.shouldPrefetchOnPress());
     singleKeyCfg.prefetchMode = "on";
     EXPECT_TRUE(singleKeyCfg.shouldPrefetchOnPress());
@@ -134,20 +141,20 @@ void testParagraphSidePlacementAndConfig() {
     AppConfig c1;
     EXPECT_TRUE(c1.paragraphTranslateEnabled);
     EXPECT_EQ(c1.paragraphDragVks.size(), static_cast<size_t>(1));
-    EXPECT_EQ(c1.paragraphDragVks[0], VK_XBUTTON2);
+    EXPECT_EQ(c1.paragraphDragVks[0], KeyCode::XButton2);
     EXPECT_EQ(formatShortcut(c1.paragraphShortcutVks), std::string("Ctrl+Shift+Q"));
 
-    c1.paragraphDragVks = { VK_MENU, VK_RBUTTON };
-    c1.paragraphShortcutVks = { VK_F8 };
+    c1.paragraphDragVks = { KeyCode::Alt, KeyCode::RButton };
+    c1.paragraphShortcutVks = { KeyCode::F8 };
     EXPECT_TRUE(saveConfig(cfgPath, c1));
     AppConfig c2;
     EXPECT_TRUE(loadConfig(cfgPath, c2));
     EXPECT_TRUE(c2.paragraphTranslateEnabled);
     EXPECT_EQ(c2.paragraphDragVks.size(), static_cast<size_t>(2));
-    EXPECT_EQ(c2.paragraphDragVks[0], VK_MENU);
-    EXPECT_EQ(c2.paragraphDragVks[1], VK_RBUTTON);
+    EXPECT_EQ(c2.paragraphDragVks[0], KeyCode::Alt);
+    EXPECT_EQ(c2.paragraphDragVks[1], KeyCode::RButton);
     EXPECT_EQ(c2.paragraphShortcutVks.size(), static_cast<size_t>(1));
-    EXPECT_EQ(c2.paragraphShortcutVks[0], VK_F8);
+    EXPECT_EQ(c2.paragraphShortcutVks[0], KeyCode::F8);
 
     c2.paragraphTranslateEnabled = false;
     c2.paragraphDragVks.clear();
@@ -158,7 +165,7 @@ void testParagraphSidePlacementAndConfig() {
     EXPECT_TRUE(!c3.paragraphTranslateEnabled);
     EXPECT_TRUE(c3.paragraphDragVks.empty());
     EXPECT_TRUE(c3.paragraphShortcutVks.empty());
-    DeleteFileW(cfgPath.c_str());
+    removeFileIfExistsW(cfgPath);
 }
 
 void testTypographyInvariants() {
@@ -240,11 +247,11 @@ void testNonBlockingUiSourceInvariants() {
     EXPECT_TRUE(stripCppComments("D3D11CreateDevice(nullptr);").find("D3D11CreateDevice") != std::string::npos);
 
 #ifdef HOVERDICT_SOURCE_DIR
-    std::wstring uiDir = utf8ToWide(std::string(HOVERDICT_SOURCE_DIR) + "/src/ui");
+    std::filesystem::path uiDir = fsPathFromUtf8(std::string(HOVERDICT_SOURCE_DIR) + "/src/ui/win");
 #else
-    std::wstring uiDir = L"src\\ui";
+    std::filesystem::path uiDir = fsPathFromUtf8("src/ui/win");
 #endif
-    std::vector<std::wstring> files;
+    std::vector<std::filesystem::path> files;
     collectSourceFilesRecursive(uiDir, files);
     EXPECT_TRUE(files.size() >= 15);
 
@@ -252,10 +259,10 @@ void testNonBlockingUiSourceInvariants() {
     const Rule rules[] = {
         { "D2D1_RENDER_TARGET_TYPE_DEFAULT",  nullptr,            "GDI-backed UI render targets must use SOFTWARE via ui::createUiDCRenderTarget" },
         { "D2D1_RENDER_TARGET_TYPE_HARDWARE", nullptr,            "UI DC render targets must never create hardware D3D/DXGI devices on UI thread" },
-        { "D3D11CreateDevice",                nullptr,            "D3D11 device creation is forbidden in src/ui/ (stalls UI/DWM during Vulkan load)" },
+        { "D3D11CreateDevice",                nullptr,            "D3D11 device creation is forbidden in src/ui/win/ (stalls UI/DWM during Vulkan load)" },
         { "CreateDCRenderTarget(",            "design_system.cpp","Route all UI DCRenderTarget creation through ui::createUiDCRenderTarget" },
-        { "WaitForSingleObject(",             nullptr,            "Synchronous WaitForSingleObject is forbidden in src/ui/" },
-        { "Sleep(",                           nullptr,            "Synchronous Sleep is forbidden in src/ui/" },
+        { "WaitForSingleObject(",             nullptr,            "Synchronous WaitForSingleObject is forbidden in src/ui/win/" },
+        { "Sleep(",                           nullptr,            "Synchronous Sleep is forbidden in src/ui/win/" },
         { "stopManagedLlama(",                nullptr,            "Managed llama-server shutdown must run off the UI thread" },
     };
 
@@ -263,12 +270,10 @@ void testNonBlockingUiSourceInvariants() {
         std::ifstream f(path, std::ios::binary);
         EXPECT_TRUE(f.good());
         std::string code = stripCppComments(std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>()));
-        std::string baseName = wideToUtf8(path);
-        size_t sl = baseName.find_last_of("\\/");
-        if (sl != std::string::npos) baseName = baseName.substr(sl + 1);
+        std::string baseName = pathToUtf8(path.filename());
 
         for (const auto& r : rules) {
-            if (r.allowedFile && _stricmp(baseName.c_str(), r.allowedFile) == 0) continue;
+            if (r.allowedFile && asciiCaseInsensitiveEquals(baseName, r.allowedFile)) continue;
             if (code.find(r.token) != std::string::npos) {
                 std::cerr << "[FAIL] UI non-blocking invariant violated in " << baseName
                           << ": forbidden token '" << r.token << "' (" << r.reason << ")\n";
@@ -276,6 +281,114 @@ void testNonBlockingUiSourceInvariants() {
             }
         }
     }
+}
+
+void testCrossPlatformSourceInvariants() {
+#ifdef HOVERDICT_SOURCE_DIR
+    std::filesystem::path srcRoot = fsPathFromUtf8(std::string(HOVERDICT_SOURCE_DIR) + "/src");
+#else
+    std::filesystem::path srcRoot = fsPathFromUtf8("src");
+#endif
+    const char* sharedDirs[] = {
+        "common", "dict", "ocr", "ai", "input", "capture", "audio", "app", "ui", "platform"
+    };
+    std::vector<std::filesystem::path> sharedFiles;
+    for (const char* d : sharedDirs) {
+        collectSourceFilesRecursive(srcRoot / d, sharedFiles, /*skipPlatformSubdirs=*/true);
+    }
+    EXPECT_TRUE(sharedFiles.size() >= 40);
+
+    struct PortableRule { const char* token; const char* reason; };
+    const PortableRule rules[] = {
+        { "<windows.h>",       "Shared layer must not include <windows.h>; route OS calls through src/platform/" },
+        { "<winsock2.h>",      "Shared layer must not include Winsock headers" },
+        { "<winhttp.h>",       "Shared layer must not include WinHTTP headers" },
+        { "<wincodec.h>",      "Shared layer must not include WIC headers; use platform::encodeBgraToJpeg" },
+        { "<d2d1.h>",          "Shared layer must not include Direct2D headers" },
+        { "CreateFileW(",      "Shared layer must use std::filesystem or platform::MappedFile" },
+        { "DeleteFileW(",      "Shared layer must use fs_utils.h / std::filesystem" },
+        { "MoveFileExW(",      "Shared layer must use atomicReplaceFileW / std::filesystem" },
+        { "FindFirstFileW(",   "Shared layer must use std::filesystem::directory_iterator" },
+        { "GetTickCount64(",   "Shared layer must use platform::monotonicMs()" },
+        { "Sleep(",            "Shared layer must use platform::sleepMs()" },
+        { "_stricmp(",         "Shared layer must use asciiCaseInsensitiveEquals / toLowerAscii" },
+        { "_wcsicmp(",         "Shared layer must use portable case-folding" },
+        { "_wfsopen(",         "Shared layer must use platform::openLogFile / std::fstream" },
+        { "_wfopen_s(",        "Shared layer must use std::ifstream / std::ofstream with fsPathFromWide" },
+        { "VK_CONTROL",        "Shared layer must use hoverdict::KeyCode constants" },
+        { "WM_APP",            "Shared layer must not depend on Win32 WM_APP message IDs" },
+    };
+
+    for (const auto& path : sharedFiles) {
+        std::ifstream f(path, std::ios::binary);
+        EXPECT_TRUE(f.good());
+        std::string code = stripCppComments(std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>()));
+        std::string relName = pathToUtf8(path);
+
+        for (const auto& r : rules) {
+            if (code.find(r.token) != std::string::npos) {
+                std::cerr << "[FAIL] Cross-platform invariant violated in " << relName
+                          << ": forbidden Windows/MSVC token '" << r.token << "' (" << r.reason << ")\n";
+                ++gFailures;
+            }
+        }
+    }
+}
+
+void testPlatformAndVlmEncoder() {
+    // 1. Theme palette invariants (shared dark & light brand colors)
+    auto darkPal = ui::getThemePalette(true);
+    auto lightPal = ui::getThemePalette(false);
+    EXPECT_TRUE(darkPal.canvasBg.r < 0.2f && lightPal.canvasBg.r > 0.9f);
+    EXPECT_TRUE(darkPal.textPrimary.r > 0.9f && lightPal.textPrimary.r < 0.2f);
+    EXPECT_TRUE(ui::resolveDarkTheme("dark") && !ui::resolveDarkTheme("light"));
+
+    // 2. Monotonic clock + CJK Traditional->Simplified transform
+    uint64_t t0 = platform::monotonicMs();
+    platform::sleepMs(15);
+    uint64_t t1 = platform::monotonicMs();
+    EXPECT_TRUE(t1 >= t0);
+    EXPECT_EQ(platform::toSimplifiedChineseCodepoint(0x6642u), 0x65F6u); // 時 -> 时
+    EXPECT_EQ(platform::toSimplifiedChineseCodepoint('A'), static_cast<uint32_t>('A'));
+
+    // 3. MappedFile round-trip
+    std::wstring tmpMap = tempTestDirW() + L"hoverdict_test_mmap.bin";
+    const std::string payload = "HoverDict-MappedFile-CrossPlatform-Test-Payload-1234567890";
+    {
+        std::ofstream ofs(fsPathFromWide(tmpMap), std::ios::binary | std::ios::trunc);
+        ofs.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+    }
+    {
+        platform::MappedFile mf;
+        EXPECT_TRUE(mf.open(wideToUtf8(tmpMap)));
+        EXPECT_TRUE(mf.isOpen());
+        EXPECT_EQ(mf.size(), static_cast<uint64_t>(payload.size()));
+        EXPECT_EQ(std::string(reinterpret_cast<const char*>(mf.data()), static_cast<size_t>(mf.size())), payload);
+        mf.close();
+        EXPECT_TRUE(!mf.isOpen());
+    }
+    removeFileIfExistsW(tmpMap);
+
+    // 4. Shared VLM image encoder + OS JPEG codec (WIC on Win, ImageIO on macOS)
+    platform::ScopedThreadInit comInit(true);
+    CapturedImage img;
+    img.width = 320;
+    img.height = 200;
+    img.dpi = 96;
+    img.cursorX = 160;
+    img.cursorY = 100;
+    img.bgra.assign(static_cast<size_t>(img.width) * img.height * 4, 220);
+    for (int y = 90; y < 110; ++y) {
+        for (int x = 140; x < 180; ++x) {
+            size_t idx = (static_cast<size_t>(y) * img.width + x) * 4;
+            img.bgra[idx] = 20; img.bgra[idx + 1] = 25; img.bgra[idx + 2] = 35; img.bgra[idx + 3] = 255;
+        }
+    }
+    std::vector<uint8_t> roiJpeg, regJpeg;
+    EXPECT_TRUE(IScreenCapture::encodeRoiWithCursorMarkerJpeg(img, roiJpeg, 320, 82, nullptr, VlmCropMode::ProseParagraph, 260, 18));
+    EXPECT_TRUE(roiJpeg.size() > 256 && roiJpeg[0] == 0xFF && roiJpeg[1] == 0xD8);
+    EXPECT_TRUE(IScreenCapture::encodeRegionJpeg(img, regJpeg, 320, 200, 85));
+    EXPECT_TRUE(regJpeg.size() > 256 && regJpeg[0] == 0xFF && regJpeg[1] == 0xD8);
 }
 
 void testWordHighlightCoreAndContentLoss() {
@@ -375,5 +488,5 @@ void testWordHighlightCoreAndContentLoss() {
     AppConfig loadedFalse; EXPECT_TRUE(loadConfig(cfgPath, loadedFalse) && !loadedFalse.highlightPickedWord);
     defCfg.highlightPickedWord = true; EXPECT_TRUE(saveConfig(cfgPath, defCfg));
     AppConfig loadedTrue; EXPECT_TRUE(loadConfig(cfgPath, loadedTrue) && loadedTrue.highlightPickedWord);
-    DeleteFileW(cfgPath.c_str());
+    removeFileIfExistsW(cfgPath);
 }

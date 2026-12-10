@@ -2,7 +2,7 @@
 
 #include "common/types.h"
 #include "dict/dict_codec.h"
-#include <windows.h>
+#include "platform/mapped_file.h"
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -47,7 +47,7 @@ public:
 
     bool open(const std::wstring& path);
     void close();
-    bool isOpen() const { return view_ != nullptr; }
+    bool isOpen() const { return file_.isOpen(); }
     const std::string& name() const override { return dictName_; }
     size_t entryCount() const override { return header_.numEntries; }
 
@@ -57,8 +57,7 @@ public:
 private:
     bool readBlock(uint32_t blockIdx, std::vector<uint8_t>& outBlock) const;
 
-    HANDLE file_ = INVALID_HANDLE_VALUE;
-    HANDLE mapping_ = nullptr;
+    platform::MappedFile file_;
     const uint8_t* view_ = nullptr;
     uint64_t fileSize_ = 0;
 

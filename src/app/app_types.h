@@ -3,7 +3,6 @@
 #include "ai/local_runtime.h"
 #include "common/types.h"
 #include "ui/word_highlight_core.h"
-#include "ui/word_highlight_watcher.h"
 
 #include <cstdint>
 #include <memory>

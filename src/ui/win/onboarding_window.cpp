@@ -1,0 +1,430 @@
+#include "ui/win/onboarding_window.h"
+#include "common/config.h"
+#include "common/fs_utils.h"
+#include "common/log.h"
+#include "common/utf8.h"
+
+#include <windowsx.h>
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <filesystem>
+
+namespace fs = std::filesystem;
+
+namespace hoverdict {
+
+namespace {
+
+constexpr wchar_t kOnbClassName[] = L"HoverDict_OnboardingWnd";
+constexpr UINT WM_APP_ONB_DICT_PROGRESS = WM_APP + 141;
+constexpr UINT WM_APP_ONB_MODEL_PROGRESS = WM_APP + 142;
+constexpr float kTitleBarH = ui::kTitleBarH;
+constexpr float kStepperH = 52.0f;
+constexpr float kFooterH = ui::kFooterH;
+
+} // namespace
+
+OnboardingWindow::OnboardingWindow() = default;
+OnboardingWindow::~OnboardingWindow() { close(); }
+
+bool OnboardingWindow::isHov(HitKind k, int idx, const std::string& id) const {
+    return hoverKind_ == k && hoverIndex_ == idx && hoverId_ == id;
+}
+
+bool OnboardingWindow::show(HINSTANCE hInst, const AppConfig& currentCfg,
+                            DictDownloader* dictDownloader, ModelManager* modelManager,
+                            CompleteCallback onComplete) {
+    if (hwnd_ && IsWindow(hwnd_)) {
+        ShowWindow(hwnd_, SW_RESTORE);
+        SetForegroundWindow(hwnd_);
+        return true;
+    }
+
+    hInst_ = hInst;
+    workingCfg_ = currentCfg;
+    if (workingCfg_.sourceLanguages.empty()) workingCfg_.sourceLanguages = defaultSourceLanguagesForUiLang(detectSystemUiLanguage());
+    if (workingCfg_.targetLanguage.empty()) workingCfg_.targetLanguage = defaultTargetLanguageForUiLang(detectSystemUiLanguage());
+    uiLang_ = resolveUiLanguage(workingCfg_.uiLanguage);
+    dark_ = ui::resolveDarkTheme(workingCfg_.theme);
+    dictDownloader_ = dictDownloader;
+    modelManager_ = modelManager;
+    onComplete_ = std::move(onComplete);
+    completedFired_ = openSettingsAfter_ = targetDropOpen_ = false;
+    step_ = 0;
+    scrollY_ = 0.0f;
+    statusNotice_.clear();
+
+    refreshInstalledModels();
+    if (dictDownloader_) dictDlSnap_ = dictDownloader_->downloadState();
+    if (modelManager_) modelDlSnap_ = modelManager_->downloadState();
+    if (!surf_.init(uiLang_)) {
+        logErr("OnboardingWindow: failed to init D2DSurface");
+        return false;
+    }
+    surf_.setUiLanguage(uiLang_);
+
+    WNDCLASSEXW wc{ sizeof(wc), 0,
+                    ui::windowThunk<OnboardingWindow, &OnboardingWindow::hwnd_, &OnboardingWindow::handleMessage>,
+                    0, 0, hInst_, nullptr, LoadCursorW(nullptr, IDC_ARROW), nullptr, nullptr, kOnbClassName, nullptr };
+    applyAppIconToWndClass(wc, hInst_);
+    RegisterClassExW(&wc);
+
+    UINT dpi = std::max<UINT>(96, GetDpiForSystem());
+    dpiScale_ = std::max(1.0f, static_cast<float>(dpi) / 96.0f);
+    SIZE outer = ui::CustomWindowChrome::outerSizeForClient(
+        static_cast<int>(std::round(700.0f * dpiScale_)),
+        static_cast<int>(std::round(580.0f * dpiScale_)), dpi);
+    POINT pos = ui::centerWindowOnCursorMonitor(outer.cx, outer.cy, true);
+
+    std::wstring title = trW(uiLang_, StrId::OnbWindowTitle);
+    hwnd_ = CreateWindowExW(0, kOnbClassName, title.c_str(),
+                            WS_OVERLAPPEDWINDOW & ~(WS_MAXIMIZEBOX | WS_THICKFRAME),
+                            pos.x, pos.y, outer.cx, outer.cy, nullptr, nullptr, hInst_, this);
+    if (!hwnd_) return false;
+
+    appIcons_.load(hInst_);
+    appIcons_.applyTo(hwnd_);
+    ui::applyWindowTheme(hwnd_, dark_);
+
+    rebindDictDownloaderObserver();
+    if (modelManager_) {
+        HWND target = hwnd_;
+        modelManager_->setProgressObserver([target](const DownloadStateSnapshot&) {
+            if (IsWindow(target)) PostMessageW(target, WM_APP_ONB_MODEL_PROGRESS, 0, 0);
+        });
+    }
+
+    ShowWindow(hwnd_, SW_SHOW);
+    SetForegroundWindow(hwnd_);
+    UpdateWindow(hwnd_);
+    return true;
+}
+
+void OnboardingWindow::close() {
+    if (dictDlg_) { dictDlg_->close(); dictDlg_.reset(); }
+    if (dictDownloader_) dictDownloader_->setProgressObserver(nullptr);
+    if (modelManager_) modelManager_->setProgressObserver(nullptr);
+    if (hwnd_ && IsWindow(hwnd_)) DestroyWindow(hwnd_);
+    hwnd_ = nullptr;
+    appIcons_.reset();
+    surf_.release();
+}
+
+void OnboardingWindow::rebindDictDownloaderObserver() {
+    if (!dictDownloader_ || !hwnd_) return;
+    HWND target = hwnd_;
+    dictDownloader_->setProgressObserver([target](const DictDownloadSnapshot&) {
+        if (IsWindow(target)) PostMessageW(target, WM_APP_ONB_DICT_PROGRESS, 0, 0);
+    });
+}
+
+void OnboardingWindow::openDictCatalogDialog() {
+    if (!hwnd_ || !dictDownloader_) return;
+    if (dictDlg_ && dictDlg_->isOpen()) { SetForegroundWindow(dictDlg_->hwnd()); return; }
+
+    std::string initSrc = workingCfg_.sourceLanguages.empty() ? "en" : normalizeSourceLanguageCode(workingCfg_.sourceLanguages[0]);
+    std::string initTgt = targetLanguageNameToShortCode(workingCfg_.targetLanguage);
+
+    dictDlg_ = std::make_unique<DictCatalogDialog>();
+    dictDlg_->show(
+        hInst_, hwnd_, dark_, uiLang_, dictDownloader_, workingCfg_.dictionaries, initSrc, initTgt,
+        [this](const std::string& storedPath) {
+            if (!storedPath.empty()) {
+                addDictPathUnique(storedPath);
+                statusNotice_ = L"\x2713 " + utf8ToWide(storedPath);
+            }
+            if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+        },
+        [this]() {
+            rebindDictDownloaderObserver();
+            if (dictDownloader_) dictDlSnap_ = dictDownloader_->downloadState();
+            if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+        });
+}
+
+void OnboardingWindow::setStep(int step) {
+    step_ = std::max(0, std::min(3, step));
+    scrollY_ = 0.0f;
+    targetDropOpen_ = false;
+    if (hwnd_ && IsWindow(hwnd_)) { InvalidateRect(hwnd_, nullptr, FALSE); UpdateWindow(hwnd_); }
+}
+
+void OnboardingWindow::refreshInstalledModels() {
+    installedModels_ = modelManager_ ? modelManager_->scanInstalledModels() : std::vector<InstalledModel>{};
+}
+
+bool OnboardingWindow::isSourceLangSelected(const std::string& code) const {
+    return std::any_of(workingCfg_.sourceLanguages.begin(), workingCfg_.sourceLanguages.end(),
+                       [&](const std::string& c) { return normalizeSourceLanguageCode(c) == code; });
+}
+
+void OnboardingWindow::toggleSourceLang(const std::string& code) {
+    auto it = std::find_if(workingCfg_.sourceLanguages.begin(), workingCfg_.sourceLanguages.end(),
+                           [&](const std::string& s) { return normalizeSourceLanguageCode(s) == code; });
+    if (it != workingCfg_.sourceLanguages.end()) {
+        if (workingCfg_.sourceLanguages.size() > 1) workingCfg_.sourceLanguages.erase(it);
+    } else {
+        workingCfg_.sourceLanguages.push_back(code);
+    }
+}
+
+void OnboardingWindow::addDictPathUnique(const std::string& storedPath) {
+    if (storedPath.empty()) return;
+    std::string norm = storedPath;
+    std::replace(norm.begin(), norm.end(), '\\', '/');
+    std::string lowNorm = toLowerAscii(norm);
+    for (const auto& d : workingCfg_.dictionaries) {
+        std::string dn = toLowerAscii(d);
+        std::replace(dn.begin(), dn.end(), '\\', '/');
+        if (dn == lowNorm) return;
+    }
+    workingCfg_.dictionaries.push_back(norm);
+}
+
+bool OnboardingWindow::isDictConfiguredOrInstalled(const OfficialDictSpec& spec) const {
+    if (dictDownloader_ && !dictDownloader_->findInstalledPath(spec).empty()) return true;
+    std::string hintLow = toLowerAscii(spec.installedHintRelPath);
+    for (const auto& d : workingCfg_.dictionaries) {
+        std::string dn = toLowerAscii(d);
+        std::replace(dn.begin(), dn.end(), '\\', '/');
+        if (dn.find(hintLow) != std::string::npos) return true;
+    }
+    return false;
+}
+
+bool OnboardingWindow::isModelInstalled(const std::string& modelId) const {
+    return std::any_of(installedModels_.begin(), installedModels_.end(),
+                       [&](const InstalledModel& m) { return m.id == modelId; });
+}
+
+void OnboardingWindow::finishWizard(bool openSettingsAfter) {
+    if (completedFired_) return;
+    completedFired_ = true;
+    openSettingsAfter_ = openSettingsAfter;
+    workingCfg_.onboardingCompleted = true;
+
+    if (modelManager_ && workingCfg_.ai.effectiveProvider() == AiProvider::BuiltinLocal) {
+        refreshInstalledModels();
+        if (modelManager_->matchActiveVisionId(workingCfg_, installedModels_).empty()) {
+            for (const auto& m : installedModels_) {
+                if (m.hasVision()) { ModelManager::applyLocalModelSelection(workingCfg_, &m, nullptr); break; }
+            }
+        }
+    }
+    if (dictDownloader_) {
+        for (const auto& spec : getOfficialDictCatalog()) {
+            if (std::string p = dictDownloader_->findInstalledPath(spec); !p.empty()) addDictPathUnique(p);
+        }
+    }
+
+    auto cb = std::move(onComplete_);
+    AppConfig finalCfg = workingCfg_;
+    close();
+    if (cb) cb(finalCfg, openSettingsAfter_);
+}
+
+void OnboardingWindow::updateScrollBounds() {
+    float viewH = std::max(100.0f, clientH_ - (kTitleBarH + kStepperH) - kFooterH);
+    maxScrollY_ = std::max(0.0f, docHeight_ - viewH);
+    scrollY_ = std::max(0.0f, std::min(scrollY_, maxScrollY_));
+}
+
+bool OnboardingWindow::saveSnapshotPng(const std::wstring& path) {
+    if (!hwnd_ || !IsWindow(hwnd_)) return false;
+    render();
+    RECT rc{};
+    GetClientRect(hwnd_, &rc);
+    int w = rc.right - rc.left, h = rc.bottom - rc.top;
+    ui::DibBuffer dib;
+    if (!dib.ensure(w, h)) return false;
+
+    HDC wndDc = GetDC(hwnd_);
+    BitBlt(dib.dc(), 0, 0, w, h, wndDc, 0, 0, SRCCOPY);
+    ReleaseDC(hwnd_, wndDc);
+
+    std::vector<uint8_t> bgra(static_cast<size_t>(w) * h * 4);
+    std::memcpy(bgra.data(), dib.bits(), bgra.size());
+    for (size_t i = 3; i < bgra.size(); i += 4) bgra[i] = 255;
+    return ui::saveBgraPng(path, bgra.data(), w, h);
+}
+
+const OnboardingWindow::HitRegion* OnboardingWindow::findHit(float x, float y, bool forClick) const {
+    float docY = y - (kTitleBarH + kStepperH) + scrollY_;
+    for (auto it = hits_.rbegin(); it != hits_.rend(); ++it) {
+        if (!it->inViewport && (y < kTitleBarH + kStepperH || y > clientH_ - kFooterH)) continue;
+        if (targetDropOpen_) {
+            if (forClick && it->kind != HitKind::TargetLangItem && it->kind != HitKind::TargetLangPicker) continue;
+            if (!forClick && it->kind != HitKind::TargetLangItem && !it->inViewport) continue;
+        }
+        if (it->rect.contains(x, it->inViewport ? y : docY)) return &(*it);
+    }
+    return nullptr;
+}
+
+void OnboardingWindow::handleClick(const HitRegion& hit) {
+    if (hit.kind != HitKind::TargetLangPicker && hit.kind != HitKind::TargetLangItem) targetDropOpen_ = false;
+    switch (hit.kind) {
+        case HitKind::StepPill:
+            if (hit.index >= 0 && hit.index <= 3) { step_ = hit.index; scrollY_ = 0.0f; }
+            break;
+        case HitKind::SourceLangChip: toggleSourceLang(hit.id); break;
+        case HitKind::TargetLangPicker: targetDropOpen_ = !targetDropOpen_; targetDropHover_ = -1; break;
+        case HitKind::TargetLangItem:
+            if (!hit.id.empty()) workingCfg_.targetLanguage = hit.id;
+            targetDropOpen_ = false;
+            break;
+        case HitKind::DictDownloadBtn:
+            if (dictDownloader_) {
+                if (const auto* spec = findOfficialDictById(hit.id)) {
+                    statusNotice_.clear();
+                    dictDownloader_->startDownload(*spec);
+                    dictDlSnap_ = dictDownloader_->downloadState();
+                }
+            }
+            break;
+        case HitKind::DictCancelBtn: if (dictDownloader_) dictDownloader_->cancelDownload(); break;
+        case HitKind::DictBrowseAllBtn: openDictCatalogDialog(); break;
+        case HitKind::DictImportBtn: {
+            std::wstring bt = trW(uiLang_, StrId::BrowseTitleDict);
+            std::string picked = ui::browseForFile(
+                hwnd_, L"Dictionaries (*.hdict;*.ifo;*.mdx)\0*.hdict;*.ifo;*.mdx\0All Files (*.*)\0*.*\0", bt.c_str());
+            if (!picked.empty()) {
+                addDictPathUnique(toStoredPathUtf8(utf8ToWide(picked)));
+                statusNotice_ = L"\x2713 " + utf8ToWide(fs::path(utf8ToWide(picked)).filename().string());
+            }
+            break;
+        }
+        case HitKind::ModelDownloadBtn:
+            if (modelManager_) {
+                if (const auto* spec = findOfficialModelById(hit.id)) {
+                    statusNotice_.clear();
+                    workingCfg_.ai.provider = aiProviderToString(AiProvider::BuiltinLocal);
+                    workingCfg_.ai.enabled = true;
+                    modelManager_->startDownloadOfficial(*spec, workingCfg_.ai.hfMirrorUrl, workingCfg_.ai.hfToken);
+                    modelDlSnap_ = modelManager_->downloadState();
+                }
+            }
+            break;
+        case HitKind::ModelCancelBtn: if (modelManager_) modelManager_->cancelDownload(); break;
+        case HitKind::ModelAltCloudBtn:
+            openSettingsAfter_ = !openSettingsAfter_;
+            statusNotice_ = openSettingsAfter_ ? trW(uiLang_, StrId::OnbStep3UseCloudOrOllama) : std::wstring{};
+            break;
+        case HitKind::ModelAltOfflineBtn:
+            workingCfg_.ai.provider = aiProviderToString(AiProvider::Off);
+            workingCfg_.ai.enabled = false;
+            workingCfg_.ai.mode = "off";
+            openSettingsAfter_ = false;
+            statusNotice_ = trW(uiLang_, StrId::OnbStep3UseOfflineOnly);
+            break;
+        case HitKind::BackBtn: if (step_ > 0) { --step_; scrollY_ = 0.0f; } break;
+        case HitKind::SkipBtn: if (step_ < 3) { ++step_; scrollY_ = 0.0f; } break;
+        case HitKind::NextOrFinishBtn:
+            if (step_ < 3) { ++step_; scrollY_ = 0.0f; }
+            else { finishWizard(openSettingsAfter_); return; }
+            break;
+        default: break;
+    }
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+LRESULT OnboardingWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
+    LRESULT chromeRes = 0;
+    if (chrome_.handleMessage(hwnd_, msg, wParam, lParam, dpiScale_, [](float, float) { return false; }, chromeRes)) {
+        return chromeRes;
+    }
+    switch (msg) {
+        case WM_CREATE: chrome_.attach(hwnd_); return 0;
+        case WM_APP_ONB_DICT_PROGRESS:
+            if (dictDownloader_) {
+                dictDlSnap_ = dictDownloader_->downloadState();
+                if (dictDlSnap_.finished && dictDlSnap_.ok && !dictDlSnap_.installedPath.empty()) {
+                    addDictPathUnique(dictDlSnap_.installedPath);
+                }
+                InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+            return 0;
+        case WM_APP_ONB_MODEL_PROGRESS:
+            if (modelManager_) {
+                modelDlSnap_ = modelManager_->downloadState();
+                if (modelDlSnap_.finished && modelDlSnap_.ok) {
+                    refreshInstalledModels();
+                    for (const auto& m : installedModels_) {
+                        if (m.id == modelDlSnap_.modelId && m.hasVision()) {
+                            ModelManager::applyLocalModelSelection(workingCfg_, &m, nullptr);
+                            break;
+                        }
+                    }
+                }
+                InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+            return 0;
+        case WM_ERASEBKGND: return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};
+            HDC dc = BeginPaint(hwnd_, &ps);
+            render(dc);
+            EndPaint(hwnd_, &ps);
+            return 0;
+        }
+        case WM_SIZE: InvalidateRect(hwnd_, nullptr, FALSE); return 0;
+        case WM_MOUSEWHEEL:
+            if (maxScrollY_ > 0.5f) {
+                scrollY_ = std::max(0.0f, std::min(maxScrollY_, scrollY_ - static_cast<float>(GET_WHEEL_DELTA_WPARAM(wParam)) * 0.4f));
+                InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+            return 0;
+        case WM_MOUSEMOVE: {
+            chrome_.clearCaptionHover();
+            if (!trackingMouse_) {
+                TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, hwnd_, 0 };
+                TrackMouseEvent(&tme);
+                trackingMouse_ = true;
+            }
+            const HitRegion* hit = findHit(static_cast<float>(GET_X_LPARAM(lParam)) / dpiScale_,
+                                           static_cast<float>(GET_Y_LPARAM(lParam)) / dpiScale_, false);
+            HitKind nk = hit ? hit->kind : HitKind::None;
+            int ni = hit ? hit->index : -1;
+            std::string nid = hit ? hit->id : std::string{};
+            int dropHov = (nk == HitKind::TargetLangItem) ? ni : -1;
+            if (nk != hoverKind_ || ni != hoverIndex_ || nid != hoverId_ || dropHov != targetDropHover_) {
+                hoverKind_ = nk; hoverIndex_ = ni; hoverId_ = nid; targetDropHover_ = dropHov;
+                InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+            SetCursor(LoadCursorW(nullptr, nk != HitKind::None ? IDC_HAND : IDC_ARROW));
+            return 0;
+        }
+        case WM_MOUSELEAVE:
+            trackingMouse_ = false;
+            if (hoverKind_ != HitKind::None || targetDropHover_ != -1) {
+                hoverKind_ = HitKind::None; hoverIndex_ = -1; hoverId_.clear(); targetDropHover_ = -1;
+                InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+            return 0;
+        case WM_LBUTTONUP: {
+            if (const HitRegion* hit = findHit(static_cast<float>(GET_X_LPARAM(lParam)) / dpiScale_,
+                                               static_cast<float>(GET_Y_LPARAM(lParam)) / dpiScale_, true)) {
+                HitRegion picked = *hit;
+                handleClick(picked);
+            } else if (targetDropOpen_) {
+                targetDropOpen_ = false;
+                InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+            return 0;
+        }
+        case WM_KEYDOWN:
+            if (wParam == VK_ESCAPE) {
+                if (targetDropOpen_) { targetDropOpen_ = false; InvalidateRect(hwnd_, nullptr, FALSE); }
+                else finishWizard(false);
+                return 0;
+            }
+            break;
+        case WM_CLOSE: finishWizard(false); return 0;
+        case WM_DESTROY: hwnd_ = nullptr; return 0;
+        default: break;
+    }
+    return DefWindowProcW(hwnd_, msg, wParam, lParam);
+}
+
+} // namespace hoverdict

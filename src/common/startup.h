@@ -4,16 +4,19 @@
 
 namespace hoverdict {
 
+#ifdef _WIN32
 inline constexpr wchar_t kWindowsRunRegSubkey[] =
     L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 inline constexpr wchar_t kWindowsStartupApprovedSubkey[] =
     L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
 inline constexpr wchar_t kStartupValueName[] = L"HoverDict";
+#endif
 
 // Returns the full path of the currently running executable.
+std::string getCurrentExePathUtf8();
 std::wstring getCurrentExePathW();
 
-// Builds a properly quoted command line for HKCU\...\Run.
+// Builds a properly quoted command line for OS login startup.
 std::wstring buildStartupCommand(const std::wstring& exePath);
 
 // Resolves effective boot-to-minimize behavior from config + CLI flags.
@@ -24,6 +27,7 @@ bool resolveStartMinimized(bool cfgStartMinimized,
                            bool cliShow,
                            bool forceOnboarding);
 
+#ifdef _WIN32
 // Low-level testable registry helpers operating on an arbitrary HKCU subkey/value.
 bool readStartupCommandFromReg(const wchar_t* runSubkey,
                                const wchar_t* valueName,
@@ -36,8 +40,14 @@ bool syncStartupRegistrationInReg(const wchar_t* runSubkey,
                                   bool enable,
                                   bool clearDisabledApproval,
                                   std::string* outErr = nullptr);
+#endif
 
-// Production helper operating on HKCU\Software\Microsoft\Windows\CurrentVersion\Run\HoverDict.
+#ifdef __APPLE__
+// Builds a macOS LaunchAgent property list XML for user login startup.
+std::string buildMacLaunchAgentPlist(const std::string& label, const std::string& exePath);
+#endif
+
+// Cross-platform login startup sync (Windows HKCU Run / macOS LaunchAgent plist).
 bool syncStartupRegistration(bool enable,
                              bool clearDisabledApproval = false,
                              std::string* outErr = nullptr);

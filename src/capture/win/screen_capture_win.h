@@ -1,0 +1,58 @@
+#pragma once
+
+#include "capture/screen_capture.h"
+
+#include <d3d11.h>
+#include <dxgi1_5.h>
+#include <wrl/client.h>
+#include <atomic>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace hoverdict {
+
+// Windows DXGI Desktop Duplication (with HDR tone-mapping + Per-Monitor DPI v2 + BitBlt fallback).
+class ScreenCapture final : public IScreenCapture {
+public:
+    ScreenCapture();
+    ~ScreenCapture() override;
+
+    bool captureAroundCursor(int cursorX, int cursorY, CapturedImage& outImg) override;
+    bool captureRegion(const RectI& regionRect, CapturedImage& outImg) override;
+    void invalidate() override;
+
+    // Non-blocking DXGI Desktop Duplication check for a tiny screen patch (used by
+    // WordHighlightOverlay content-loss watch on HDR monitors & fullscreen exclusive games).
+    bool tryCaptureFreshPatchDxgi(const RectI& patchRect, CapturedImage& outPatch, bool& outUnchanged);
+
+private:
+    bool ensureDuplicatorForMonitor(HMONITOR hMon, const std::wstring& deviceName);
+    void releaseDuplicator(bool resetDevice = false);
+    bool copyTextureRoiToImage(ID3D11Texture2D* srcTex, const RectI& roi, CapturedImage& outImg);
+    bool acquireFreshDxgiFrame(int maxAttempts, uint64_t maxBudgetMs, UINT firstTimeoutMs,
+                               Microsoft::WRL::ComPtr<ID3D11Texture2D>& outTex, bool& outTimedOut);
+    void updateCachedFrame(ID3D11Texture2D* srcTex, bool allowCreate, bool isFullscreen);
+    bool tryCaptureDxgi(const RectI& roi, CapturedImage& outImg);
+    bool tryCopyRecentCachedFullscreenFrame(const RectI& roi, CapturedImage& outImg);
+    bool captureBitBlt(const RectI& roi, CapturedImage& outImg);
+    bool captureWindowFallback(int cursorX, int cursorY, const RectI& roi, CapturedImage& outImg);
+
+    std::mutex mu_;
+    std::atomic<uint64_t> invalidGen_{ 0 };
+    uint64_t appliedGen_ = 0;
+    Microsoft::WRL::ComPtr<ID3D11Device> device_;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
+    Microsoft::WRL::ComPtr<IDXGIOutputDuplication> duplication_;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> cachedFrame_;
+    DXGI_FORMAT cachedFormat_ = DXGI_FORMAT_UNKNOWN;
+    std::wstring activeDeviceName_;
+    RectI outputDesktopRect_{};
+    int outputWidth_ = 0;
+    int outputHeight_ = 0;
+    bool hasCachedFrame_ = false;
+    uint64_t cachedFrameTick_ = 0;
+    HWND cachedFullscreenHwnd_ = nullptr;
+};
+
+} // namespace hoverdict

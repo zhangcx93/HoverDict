@@ -23,6 +23,8 @@ int main() {
     testTypographyInvariants();
     testLayoutEngineInvariants();
     testNonBlockingUiSourceInvariants();
+    testCrossPlatformSourceInvariants();
+    testPlatformAndVlmEncoder();
     testNonBlockingRuntimeHelpers();
     testCloudApiOptimizations();
     testOllamaLocalEndToEnd();

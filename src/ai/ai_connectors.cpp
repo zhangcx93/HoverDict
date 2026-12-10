@@ -3,8 +3,8 @@
 #include "common/json_lite.h"
 #include "common/log.h"
 #include "common/utf8.h"
+#include "platform/platform.h"
 
-#include <windows.h>
 #include <algorithm>
 #include <cstring>
 #include <mutex>
@@ -276,11 +276,11 @@ bool isTransientFailure(const HttpResponse& resp, const std::atomic<bool>* cance
 }
 
 bool sleepInterruptibleMs(int ms, const std::atomic<bool>* cancelFlag) {
-    const uint64_t endTick = GetTickCount64() + static_cast<uint64_t>(std::max(0, ms));
-    while (GetTickCount64() < endTick) {
+    const uint64_t endTick = platform::monotonicMs() + static_cast<uint64_t>(std::max(0, ms));
+    while (platform::monotonicMs() < endTick) {
         if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) return false;
-        uint64_t rem = endTick - GetTickCount64();
-        Sleep(static_cast<DWORD>(std::min<uint64_t>(20, rem)));
+        uint64_t rem = endTick - platform::monotonicMs();
+        platform::sleepMs(static_cast<uint32_t>(std::min<uint64_t>(20, rem)));
     }
     return !(cancelFlag && cancelFlag->load(std::memory_order_relaxed));
 }
@@ -1206,7 +1206,7 @@ ChatCallResponse executeChatCompletion(const ChatCallRequest& req) {
     };
 
     const int totalBudgetMs = std::max(1000, req.timeoutMs);
-    const uint64_t overallDeadline = GetTickCount64() + static_cast<uint64_t>(totalBudgetMs);
+    const uint64_t overallDeadline = platform::monotonicMs() + static_cast<uint64_t>(totalBudgetMs);
     const int maxAttempts = (!isLocal && totalBudgetMs >= 3500) ? 2 : 1;
 
     std::string bodyStr = buildBody();
@@ -1215,7 +1215,7 @@ ChatCallResponse executeChatCompletion(const ChatCallRequest& req) {
     bool retriedThinkingBudget = false;
 
     for (int attempt = 0; attempt < maxAttempts; ++attempt) {
-        uint64_t now = GetTickCount64();
+        uint64_t now = platform::monotonicMs();
         if (now >= overallDeadline) { resp.error = "Timed out"; resp.statusCode = 0; break; }
         int remMs = static_cast<int>(overallDeadline - now);
         int attemptTimeoutMs = (attempt + 1 < maxAttempts)
@@ -1227,7 +1227,7 @@ ChatCallResponse executeChatCompletion(const ChatCallRequest& req) {
         // Retry once immediately when a pooled loopback keep-alive socket was closed by Ollama/local server.
         if (!retriedLocalReset && isLocalConnectionReset(isLocal, resp) &&
             !(req.cancelFlag && req.cancelFlag->load(std::memory_order_relaxed))) {
-            uint64_t nowR = GetTickCount64();
+            uint64_t nowR = platform::monotonicMs();
             if (nowR + 800 < overallDeadline) {
                 retriedLocalReset = true;
                 resp = httpPostJson(targetUrl, bodyStr, bearerTok, static_cast<int>(overallDeadline - nowR), req.cancelFlag, extraHdrs);
@@ -1239,7 +1239,7 @@ ChatCallResponse executeChatCompletion(const ChatCallRequest& req) {
         if (kind == CloudConnectorKind::OllamaNative && !explicitOllamaNativeUrl &&
             (resp.statusCode == 404 || resp.statusCode == 405) &&
             toLowerAscii(resp.body).find("model") == std::string::npos) {
-            uint64_t nowFb = GetTickCount64();
+            uint64_t nowFb = platform::monotonicMs();
             if (nowFb + 500 < overallDeadline) {
                 caps.fallbackToOpenAi = true;
                 EndpointCapCache::instance().markFallbackToOpenAi(capKey);
@@ -1337,7 +1337,7 @@ ChatCallResponse executeChatCompletion(const ChatCallRequest& req) {
                 }
             }
             if (!modified) break;
-            uint64_t nowDg = GetTickCount64();
+            uint64_t nowDg = platform::monotonicMs();
             if (nowDg >= overallDeadline) break;
             bodyStr = buildBody();
             resp = httpPostJson(targetUrl, bodyStr, bearerTok, static_cast<int>(overallDeadline - nowDg), req.cancelFlag, extraHdrs);
@@ -1362,7 +1362,7 @@ ChatCallResponse executeChatCompletion(const ChatCallRequest& req) {
             // retry once with thinking disabled (or larger output budget if thinking cannot be turned off).
             if (!parsed && thinkingConsumed && !retriedThinkingBudget &&
                 !(req.cancelFlag && req.cancelFlag->load(std::memory_order_relaxed))) {
-                uint64_t nowTk = GetTickCount64();
+                uint64_t nowTk = platform::monotonicMs();
                 if (nowTk + 1500 < overallDeadline) {
                     retriedThinkingBudget = true;
                     if (kind == CloudConnectorKind::GeminiNative) {
@@ -1392,7 +1392,7 @@ ChatCallResponse executeChatCompletion(const ChatCallRequest& req) {
         }
 
         if (attempt + 1 < maxAttempts && isTransientFailure(resp, req.cancelFlag)) {
-            uint64_t nowAfter = GetTickCount64();
+            uint64_t nowAfter = platform::monotonicMs();
             if (nowAfter + 2500 < overallDeadline) {
                 logInfo("AI transient failure (" +
                         (resp.statusCode > 0 ? ("HTTP " + std::to_string(resp.statusCode)) : resp.error) +

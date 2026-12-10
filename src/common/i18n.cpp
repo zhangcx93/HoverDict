@@ -1,9 +1,10 @@
 #include "common/i18n.h"
 #include "common/i18n_internal.h"
 #include "common/utf8.h"
+#include "platform/platform.h"
 
-#include <windows.h>
 #include <algorithm>
+#include <cstring>
 #include <cwchar>
 
 namespace hoverdict {
@@ -116,15 +117,8 @@ UiLang parseUiLanguageCode(const std::string& raw) {
 }
 
 UiLang detectSystemUiLanguage() {
-    wchar_t name[LOCALE_NAME_MAX_LENGTH]{};
-    LANGID langId = GetUserDefaultUILanguage();
-    if (LCIDToLocaleName(MAKELCID(langId, SORT_DEFAULT), name, LOCALE_NAME_MAX_LENGTH, 0) > 0) {
-        return parseUiLanguageCode(wideToUtf8(name));
-    }
-    if (GetUserDefaultLocaleName(name, LOCALE_NAME_MAX_LENGTH) > 0) {
-        return parseUiLanguageCode(wideToUtf8(name));
-    }
-    return UiLang::En;
+    std::string code = platform::detectSystemUiLanguageCode();
+    return code.empty() ? UiLang::En : parseUiLanguageCode(code);
 }
 
 UiLang resolveUiLanguage(const std::string& configPref) {
@@ -229,6 +223,25 @@ const char* trUtf8(UiLang lang, StrId id) {
         }
     }
     return kEnStrings[si];
+}
+
+std::string trFmtUtf8(UiLang lang, StrId id,
+                      const std::string& a0,
+                      const std::string& a1,
+                      const std::string& a2) {
+    std::string s = trUtf8(lang, id);
+    auto replaceAll = [&](const char* tok, const std::string& val) {
+        size_t pos = 0;
+        size_t tlen = std::strlen(tok);
+        while ((pos = s.find(tok, pos)) != std::string::npos) {
+            s.replace(pos, tlen, val);
+            pos += val.size();
+        }
+    };
+    replaceAll("{0}", a0);
+    replaceAll("{1}", a1);
+    replaceAll("{2}", a2);
+    return s;
 }
 
 std::wstring trW(UiLang lang, StrId id) {

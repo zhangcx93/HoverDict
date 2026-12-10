@@ -1,5 +1,6 @@
 #pragma once
 
+#include "common/fs_utils.h"
 #include "common/types.h"
 #include "common/utf8.h"
 
@@ -42,7 +43,7 @@ inline uint32_t readLE32(const uint8_t* p) {
 }
 
 inline bool readFileBytesW(const std::wstring& path, std::vector<uint8_t>& out) {
-    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    std::ifstream f(fsPathFromWide(path), std::ios::binary | std::ios::ate);
     if (!f.is_open()) return false;
     std::streamsize sz = f.tellg();
     if (sz < 0) return false;

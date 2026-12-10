@@ -113,9 +113,8 @@ HdictReader::~HdictReader() {
 }
 
 void HdictReader::close() {
-    if (view_) { UnmapViewOfFile(view_); view_ = nullptr; }
-    if (mapping_) { CloseHandle(mapping_); mapping_ = nullptr; }
-    if (file_ != INVALID_HANDLE_VALUE) { CloseHandle(file_); file_ = INVALID_HANDLE_VALUE; }
+    file_.close();
+    view_ = nullptr;
     index_ = nullptr;
     keyPool_ = nullptr;
     blocks_ = nullptr;
@@ -125,29 +124,12 @@ void HdictReader::close() {
 
 bool HdictReader::open(const std::wstring& path) {
     close();
-    file_ = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-                        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
-    if (file_ == INVALID_HANDLE_VALUE) {
-        return false;
-    }
-
-    LARGE_INTEGER sz{};
-    if (!GetFileSizeEx(file_, &sz) || sz.QuadPart < static_cast<LONGLONG>(sizeof(HdictHeader))) {
+    if (!file_.open(wideToUtf8(path)) || file_.size() < sizeof(HdictHeader)) {
         close();
         return false;
     }
-    fileSize_ = static_cast<uint64_t>(sz.QuadPart);
-
-    mapping_ = CreateFileMappingW(file_, nullptr, PAGE_READONLY, 0, 0, nullptr);
-    if (!mapping_) {
-        close();
-        return false;
-    }
-    view_ = static_cast<const uint8_t*>(MapViewOfFile(mapping_, FILE_MAP_READ, 0, 0, 0));
-    if (!view_) {
-        close();
-        return false;
-    }
+    view_ = file_.data();
+    fileSize_ = file_.size();
 
     std::memcpy(&header_, view_, sizeof(HdictHeader));
     if (std::memcmp(header_.magic, "HDICT001", 8) != 0 || header_.version != 1) {

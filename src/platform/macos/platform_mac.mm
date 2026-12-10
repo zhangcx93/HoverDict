@@ -1,0 +1,186 @@
+#include "platform/platform.h"
+
+#import <AppKit/AppKit.h>
+#import <Foundation/Foundation.h>
+#include <mach-o/dyld.h>
+#include <pthread.h>
+#include <sys/qos.h>
+#include <sys/sysctl.h>
+
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <ctime>
+#include <filesystem>
+#include <thread>
+#include <vector>
+
+namespace hoverdict {
+namespace platform {
+
+uint64_t monotonicMs() {
+    auto now = std::chrono::steady_clock::now().time_since_epoch();
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(now).count());
+}
+
+void sleepMs(uint32_t ms) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+}
+
+void debugOutput(const std::string& line) {
+    if (!line.empty()) {
+        std::fwrite(line.data(), 1, line.size(), stderr);
+    }
+}
+
+std::FILE* openLogFile(const std::string& pathUtf8, bool truncate, size_t& outSizeBytes) {
+    outSizeBytes = 0;
+    if (pathUtf8.empty()) return nullptr;
+    std::error_code ec;
+    std::filesystem::create_directories(std::filesystem::path(pathUtf8).parent_path(), ec);
+    std::FILE* fp = std::fopen(pathUtf8.c_str(), truncate ? "wb" : "ab");
+    if (!fp) return nullptr;
+    if (fseeko(fp, 0, SEEK_END) == 0) {
+        off_t pos = ftello(fp);
+        outSizeBytes = (pos > 0) ? static_cast<size_t>(pos) : 0;
+    }
+    return fp;
+}
+
+void getLocalTimeFields(uint32_t& hour, uint32_t& minute, uint32_t& second, uint32_t& millis) {
+    auto now = std::chrono::system_clock::now();
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()) % 1000;
+    std::time_t t = std::chrono::system_clock::to_time_t(now);
+    std::tm tmLocal{};
+    localtime_r(&t, &tmLocal);
+    hour = static_cast<uint32_t>(tmLocal.tm_hour);
+    minute = static_cast<uint32_t>(tmLocal.tm_min);
+    second = static_cast<uint32_t>(tmLocal.tm_sec);
+    millis = static_cast<uint32_t>(ms.count() < 0 ? 0 : ms.count());
+}
+
+std::string getCurrentExePathUtf8() {
+    uint32_t size = 0;
+    _NSGetExecutablePath(nullptr, &size);
+    if (size == 0) return {};
+    std::vector<char> buf(size + 1, '\0');
+    if (_NSGetExecutablePath(buf.data(), &size) != 0) return {};
+    std::error_code ec;
+    auto canonical = std::filesystem::weakly_canonical(std::filesystem::path(buf.data()), ec);
+    return ec ? std::string(buf.data()) : canonical.string();
+}
+
+std::string getExeDirUtf8() {
+    std::string exe = getCurrentExePathUtf8();
+    if (exe.empty()) return ".";
+    return std::filesystem::path(exe).parent_path().string();
+}
+
+std::string getResourceDirUtf8() {
+    @autoreleasepool {
+        NSBundle* bundle = [NSBundle mainBundle];
+        NSString* bundlePath = [bundle bundlePath];
+        if (bundlePath && [bundlePath hasSuffix:@".app"]) {
+            NSString* resPath = [bundle resourcePath];
+            if (resPath && [resPath length] > 0) {
+                return std::string([resPath UTF8String]);
+            }
+        }
+    }
+    return getExeDirUtf8();
+}
+
+std::string getUserDataDirUtf8() {
+    if (const char* portable = std::getenv("HOVERDICT_PORTABLE"); portable && portable[0] == '1') {
+        return getExeDirUtf8();
+    }
+    @autoreleasepool {
+        NSArray<NSString*>* dirs = NSSearchPathForDirectoriesInDomains(
+            NSApplicationSupportDirectory, NSUserDomainMask, YES);
+        if (dirs.count > 0) {
+            NSString* appDir = [dirs[0] stringByAppendingPathComponent:@"HoverDict"];
+            return std::string([appDir UTF8String]);
+        }
+    }
+    return getExeDirUtf8();
+}
+
+std::string getAppCacheDirUtf8() {
+    @autoreleasepool {
+        NSArray<NSString*>* dirs = NSSearchPathForDirectoriesInDomains(
+            NSCachesDirectory, NSUserDomainMask, YES);
+        if (dirs.count > 0) {
+            NSString* cacheDir = [dirs[0] stringByAppendingPathComponent:@"HoverDict"];
+            return std::string([cacheDir UTF8String]);
+        }
+    }
+    return getUserDataDirUtf8();
+}
+
+std::string defaultLlamaServerRelPath() {
+    return "runtime/llama-server";
+}
+
+std::string detectSystemUiLanguageCode() {
+    @autoreleasepool {
+        NSArray<NSString*>* langs = [NSLocale preferredLanguages];
+        if (langs.count > 0 && langs[0].length > 0) {
+            return std::string([langs[0] UTF8String]);
+        }
+    }
+    return "en";
+}
+
+bool isSystemDarkMode() {
+    @autoreleasepool {
+        NSString* style = [[NSUserDefaults standardUserDefaults] stringForKey:@"AppleInterfaceStyle"];
+        return style && [style caseInsensitiveCompare:@"Dark"] == NSOrderedSame;
+    }
+}
+
+bool openPathInFileManager(const std::string& pathUtf8) {
+    if (pathUtf8.empty()) return false;
+    @autoreleasepool {
+        NSString* nsPath = [NSString stringWithUTF8String:pathUtf8.c_str()];
+        if (!nsPath) return false;
+        NSURL* url = [NSURL fileURLWithPath:nsPath];
+        return [[NSWorkspace sharedWorkspace] openURL:url] == YES;
+    }
+}
+
+std::vector<std::string> detectSystemNpuDevices() {
+    std::vector<std::string> names;
+#if defined(__arm64__) || defined(__aarch64__)
+    char brand[128]{};
+    size_t sz = sizeof(brand);
+    if (sysctlbyname("machdep.cpu.brand_string", brand, &sz, nullptr, 0) == 0 && brand[0] != '\0') {
+        names.push_back(std::string(brand) + " Neural Engine");
+    } else {
+        names.push_back("Apple Neural Engine");
+    }
+#endif
+    return names;
+}
+
+uint32_t toSimplifiedChineseCodepoint(uint32_t cp) {
+    if (cp < 0x3400 || cp > 0x9FFF) return cp;
+    @autoreleasepool {
+        unichar ch = static_cast<unichar>(cp);
+        NSString* s = [NSString stringWithCharacters:&ch length:1];
+        NSString* simp = [s stringByApplyingTransform:@"Traditional-Simplified" reverse:NO];
+        if (simp && simp.length >= 1) {
+            return static_cast<uint32_t>([simp characterAtIndex:0]);
+        }
+    }
+    return cp;
+}
+
+void setCurrentThreadLowPriority() {
+    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+}
+
+ScopedThreadInit::ScopedThreadInit(bool /*comMta*/) : initialized_(false) {}
+ScopedThreadInit::~ScopedThreadInit() = default;
+
+} // namespace platform
+} // namespace hoverdict

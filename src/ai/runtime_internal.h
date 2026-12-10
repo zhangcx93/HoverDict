@@ -52,13 +52,12 @@ struct HwProbeCacheState {
     std::condition_variable cv;
     bool probing = false;
     int activeModelLoads = 0;
-    std::wstring probingExeW;
-    std::wstring cachedExeW;
+    std::string probingExeUtf8;
+    std::string cachedExeUtf8;
     HardwareAccelInventory cachedInv;
 };
 
 HwProbeCacheState& hwProbeCache();
-std::vector<wchar_t> buildCurrentManagedLlamaEnvBlock();
 
 struct ScopedModelLoadGuard {
     ScopedModelLoadGuard() {

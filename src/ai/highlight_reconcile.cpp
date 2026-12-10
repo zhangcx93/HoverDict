@@ -1,7 +1,7 @@
 #include "ai/ai_internal.h"
 #include "common/utf8.h"
+#include "platform/platform.h"
 
-#include <windows.h>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -394,29 +394,22 @@ std::vector<TextSpan> findSimplifiedNormalizedCjkSpans(const std::string& haysta
     std::vector<TextSpan> out;
     if (haystack.empty() || needle.empty()) return out;
 
-    auto mapCpToSimpWchar = [](uint32_t cp) -> wchar_t {
-        if (cp <= 0xFFFF) {
-            wchar_t inCh = static_cast<wchar_t>(cp);
-            if (cp >= 0x3400 && cp <= 0x9FFF) {
-                wchar_t outCh = inCh;
-                if (LCMapStringEx(L"zh-CN", LCMAP_SIMPLIFIED_CHINESE, &inCh, 1, &outCh, 1, nullptr, nullptr, 0) == 1) {
-                    return outCh;
-                }
-            }
-            return static_cast<wchar_t>(toLowerCodepoint(cp, false));
+    auto mapCpToSimp = [](uint32_t cp) -> char32_t {
+        if (cp >= 0x3400 && cp <= 0x9FFF) {
+            return static_cast<char32_t>(platform::toSimplifiedChineseCodepoint(cp));
         }
-        return L'\uFFFD';
+        return static_cast<char32_t>(toLowerCodepoint(cp, false));
     };
 
-    std::wstring normNeedle;
+    std::u32string normNeedle;
     for (size_t pos = 0; pos < needle.size(); ) {
         uint32_t cp = decodeUtf8Codepoint(needle, pos);
         if (isFlexibleSeparatorCp(cp)) continue;
-        normNeedle.push_back(mapCpToSimpWchar(cp));
+        normNeedle.push_back(mapCpToSimp(cp));
     }
     if (normNeedle.empty()) return out;
 
-    std::wstring normHay;
+    std::u32string normHay;
     std::vector<size_t> origStarts, origEnds;
     normHay.reserve(haystack.size());
     origStarts.reserve(haystack.size());
@@ -426,13 +419,13 @@ std::vector<TextSpan> findSimplifiedNormalizedCjkSpans(const std::string& haysta
         uint32_t cp = decodeUtf8Codepoint(haystack, pos);
         const size_t b1 = pos;
         if (isFlexibleSeparatorCp(cp)) continue;
-        normHay.push_back(mapCpToSimpWchar(cp));
+        normHay.push_back(mapCpToSimp(cp));
         origStarts.push_back(b0);
         origEnds.push_back(b1);
     }
 
     size_t searchPos = 0;
-    while ((searchPos = normHay.find(normNeedle, searchPos)) != std::wstring::npos) {
+    while ((searchPos = normHay.find(normNeedle, searchPos)) != std::u32string::npos) {
         const size_t s = origStarts[searchPos];
         const size_t e = origEnds[searchPos + normNeedle.size() - 1];
         if (e > s) out.push_back({ s, e - s });

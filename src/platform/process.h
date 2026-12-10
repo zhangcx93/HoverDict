@@ -1,0 +1,64 @@
+#pragma once
+
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace hoverdict {
+namespace platform {
+
+struct ProcessLaunchOptions {
+    std::string exePathUtf8;
+    std::vector<std::string> args;
+    std::string workingDirUtf8;
+    bool lowPriority = true;
+    bool killOnParentExit = true;
+    bool applyLlamaEnv = false; // Applies platform-specific Vulkan/VRAM safety env on Windows
+};
+
+// Managed long-running child process (e.g. llama-server) with guaranteed cleanup on termination
+// and automatic parent-exit teardown (Windows Job Object / macOS process group + teardown).
+class ManagedProcess {
+public:
+    ManagedProcess();
+    ~ManagedProcess();
+
+    ManagedProcess(const ManagedProcess&) = delete;
+    ManagedProcess& operator=(const ManagedProcess&) = delete;
+
+    bool start(const ProcessLaunchOptions& opts, std::string& outError);
+    bool isAlive() const;
+    uint32_t processId() const;
+    bool tryLowerGpuPriority() const;
+    void terminate(uint32_t waitMs = 1500);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+// Runs a short-lived process hidden and waits for completion, checking `cancelFlag` cooperatively.
+bool runProcessWait(const std::string& exePathUtf8,
+                    const std::vector<std::string>& args,
+                    const std::string& workingDirUtf8,
+                    const std::atomic<bool>* cancelFlag,
+                    std::string& outError);
+
+// Runs a short-lived process hidden, capturing stdout+stderr up to 32KB with cooperative timeout/cancel.
+bool runProcessCaptureOutput(const std::string& exePathUtf8,
+                             const std::vector<std::string>& args,
+                             int timeoutMs,
+                             const std::atomic<bool>* cancelFlag,
+                             std::string& outText,
+                             bool applyLlamaEnv = false);
+
+// Extracts a .tar.xz / .tar.gz / .tar archive into `destDirUtf8` using OS-native `tar`.
+bool extractTarArchive(const std::string& archivePathUtf8,
+                       const std::string& destDirUtf8,
+                       const std::atomic<bool>* cancelFlag,
+                       std::string& outError);
+
+} // namespace platform
+} // namespace hoverdict

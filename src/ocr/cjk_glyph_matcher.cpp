@@ -1,15 +1,15 @@
 #include "ocr/cjk_glyph_matcher.h"
+#include "common/fs_utils.h"
 #include "common/log.h"
 #include "common/utf8.h"
-
-#include <windows.h>
-#include <shlobj.h>
+#include "platform/glyph_rasterizer.h"
+#include "platform/platform.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <cstdio>
 #include <cstring>
+#include <fstream>
 
 namespace hoverdict {
 
@@ -198,12 +198,11 @@ inline int dotInt8(const int8_t* a, const int8_t* b) {
 }
 
 bool ensureParentDirExists(const std::wstring& filePath) {
-    size_t sep = filePath.find_last_of(L"\\/");
-    if (sep == std::wstring::npos || sep == 0) return true;
-    std::wstring dir = filePath.substr(0, sep);
-    DWORD attr = GetFileAttributesW(dir.c_str());
-    if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) return true;
-    return CreateDirectoryW(dir.c_str(), nullptr) != 0 || GetLastError() == ERROR_ALREADY_EXISTS;
+    auto parent = fsPathFromWide(filePath).parent_path();
+    if (parent.empty()) return true;
+    std::error_code ec;
+    std::filesystem::create_directories(parent, ec);
+    return !ec;
 }
 
 } // namespace
@@ -228,11 +227,9 @@ size_t CjkGlyphMatcher::indexedCharCount() const {
 }
 
 std::wstring CjkGlyphMatcher::defaultCachePath() {
-    wchar_t buf[MAX_PATH]{};
-    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, SHGFP_TYPE_CURRENT, buf)) && buf[0] != 0) {
-        return std::wstring(buf) + L"\\HoverDict\\cjk_glyph_def_v1.bin";
-    }
-    return {};
+    std::string dir = platform::getAppCacheDirUtf8();
+    if (dir.empty()) return {};
+    return pathToWide((fsPathFromUtf8(dir) / "cjk_glyph_def_v1.bin").make_preferred());
 }
 
 std::vector<uint32_t> CjkGlyphMatcher::collectCodepoints(const std::function<bool(const std::string&)>& isKnownChar) {
@@ -259,11 +256,11 @@ std::vector<uint32_t> CjkGlyphMatcher::collectCodepoints(const std::function<boo
 
 bool CjkGlyphMatcher::loadCacheLocked(const std::wstring& cachePath, uint64_t expectedHash, IndexData& out) const {
     if (cachePath.empty()) return false;
-    FILE* f = nullptr;
-    if (_wfopen_s(&f, cachePath.c_str(), L"rb") != 0 || !f) return false;
+    std::ifstream f(fsPathFromWide(cachePath), std::ios::binary);
+    if (!f.is_open()) return false;
 
     CacheHeader hdr{};
-    bool ok = (std::fread(&hdr, sizeof(hdr), 1, f) == 1) &&
+    bool ok = static_cast<bool>(f.read(reinterpret_cast<char*>(&hdr), sizeof(hdr))) &&
               std::memcmp(hdr.magic, kCacheMagic, sizeof(kCacheMagic)) == 0 &&
               hdr.version == kCacheVersion &&
               hdr.fontCount == IndexData::kFontCount &&
@@ -278,12 +275,11 @@ bool CjkGlyphMatcher::loadCacheLocked(const std::wstring& cachePath, uint64_t ex
         out.validMask.resize(slots);
         out.invNorms.resize(slots);
         out.descriptors.resize(slots * kDim);
-        ok = (std::fread(out.codepoints.data(), sizeof(uint32_t), n, f) == n) &&
-             (std::fread(out.validMask.data(), sizeof(uint8_t), slots, f) == slots) &&
-             (std::fread(out.invNorms.data(), sizeof(float), slots, f) == slots) &&
-             (std::fread(out.descriptors.data(), sizeof(int8_t), slots * kDim, f) == slots * kDim);
+        ok = static_cast<bool>(f.read(reinterpret_cast<char*>(out.codepoints.data()), static_cast<std::streamsize>(n * sizeof(uint32_t)))) &&
+             static_cast<bool>(f.read(reinterpret_cast<char*>(out.validMask.data()), static_cast<std::streamsize>(slots * sizeof(uint8_t)))) &&
+             static_cast<bool>(f.read(reinterpret_cast<char*>(out.invNorms.data()), static_cast<std::streamsize>(slots * sizeof(float)))) &&
+             static_cast<bool>(f.read(reinterpret_cast<char*>(out.descriptors.data()), static_cast<std::streamsize>(slots * kDim * sizeof(int8_t))));
     }
-    std::fclose(f);
     return ok;
 }
 
@@ -292,29 +288,35 @@ void CjkGlyphMatcher::saveCache(const std::wstring& cachePath, const IndexData& 
     if (!ensureParentDirExists(cachePath)) return;
 
     std::wstring tmpPath = cachePath + L".tmp";
-    FILE* f = nullptr;
-    if (_wfopen_s(&f, tmpPath.c_str(), L"wb") != 0 || !f) return;
+    bool ok = false;
+    {
+        std::ofstream f(fsPathFromWide(tmpPath), std::ios::binary | std::ios::trunc);
+        if (!f.is_open()) return;
 
-    CacheHeader hdr{};
-    std::memcpy(hdr.magic, kCacheMagic, sizeof(kCacheMagic));
-    hdr.version = kCacheVersion;
-    hdr.fontCount = IndexData::kFontCount;
-    hdr.dim = kDim;
-    hdr.charCount = static_cast<uint32_t>(data.codepoints.size());
-    hdr.poolHash = data.poolHash;
+        CacheHeader hdr{};
+        std::memcpy(hdr.magic, kCacheMagic, sizeof(kCacheMagic));
+        hdr.version = kCacheVersion;
+        hdr.fontCount = IndexData::kFontCount;
+        hdr.dim = kDim;
+        hdr.charCount = static_cast<uint32_t>(data.codepoints.size());
+        hdr.poolHash = data.poolHash;
 
-    const size_t n = data.codepoints.size();
-    const size_t slots = n * IndexData::kFontCount;
-    bool ok = (std::fwrite(&hdr, sizeof(hdr), 1, f) == 1) &&
-              (std::fwrite(data.codepoints.data(), sizeof(uint32_t), n, f) == n) &&
-              (std::fwrite(data.validMask.data(), sizeof(uint8_t), slots, f) == slots) &&
-              (std::fwrite(data.invNorms.data(), sizeof(float), slots, f) == slots) &&
-              (std::fwrite(data.descriptors.data(), sizeof(int8_t), slots * kDim, f) == slots * kDim);
-    std::fclose(f);
+        const size_t n = data.codepoints.size();
+        const size_t slots = n * IndexData::kFontCount;
+        f.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+        f.write(reinterpret_cast<const char*>(data.codepoints.data()), static_cast<std::streamsize>(n * sizeof(uint32_t)));
+        f.write(reinterpret_cast<const char*>(data.validMask.data()), static_cast<std::streamsize>(slots * sizeof(uint8_t)));
+        f.write(reinterpret_cast<const char*>(data.invNorms.data()), static_cast<std::streamsize>(slots * sizeof(float)));
+        f.write(reinterpret_cast<const char*>(data.descriptors.data()), static_cast<std::streamsize>(slots * kDim * sizeof(int8_t)));
+        f.flush();
+        ok = f.good();
+    }
     if (ok) {
-        MoveFileExW(tmpPath.c_str(), cachePath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+        if (!atomicReplaceFileW(tmpPath, cachePath)) {
+            removeFileIfExistsW(tmpPath);
+        }
     } else {
-        DeleteFileW(tmpPath.c_str());
+        removeFileIfExistsW(tmpPath);
     }
 }
 
@@ -323,45 +325,12 @@ bool CjkGlyphMatcher::buildIndexFromCodepoints(const std::vector<uint32_t>& code
                                                IndexData& out) {
     if (codepoints.empty()) return false;
 
-    HDC hdc = CreateCompatibleDC(nullptr);
-    if (!hdc) return false;
-
-    BITMAPINFO bmi{};
-    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bmi.bmiHeader.biWidth = kGlyphCanvas;
-    bmi.bmiHeader.biHeight = -kGlyphCanvas; // top-down
-    bmi.bmiHeader.biPlanes = 1;
-    bmi.bmiHeader.biBitCount = 32;
-    bmi.bmiHeader.biCompression = BI_RGB;
-
-    void* dibBits = nullptr;
-    HBITMAP hbmp = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &dibBits, nullptr, 0);
-    if (!hbmp || !dibBits) {
-        if (hbmp) DeleteObject(hbmp);
-        DeleteDC(hdc);
-        return false;
+    platform::GlyphRasterizer rasterizer;
+    auto fonts = platform::defaultCjkGlyphFonts();
+    if (fonts.size() > static_cast<size_t>(IndexData::kFontCount)) {
+        fonts.resize(IndexData::kFontCount);
     }
-    HGDIOBJ oldBmp = SelectObject(hdc, hbmp);
-    SetBkColor(hdc, RGB(255, 255, 255));
-    SetTextColor(hdc, RGB(0, 0, 0));
-    SetBkMode(hdc, OPAQUE);
-
-    struct FontSpec {
-        const wchar_t* face;
-        int weight;
-    };
-    static constexpr FontSpec kFonts[IndexData::kFontCount] = {
-        { L"Microsoft YaHei", FW_NORMAL },
-        { L"Microsoft YaHei", FW_BOLD },
-        { L"SimSun",          FW_NORMAL }
-    };
-
-    HFONT hFonts[IndexData::kFontCount]{};
-    for (int f = 0; f < IndexData::kFontCount; ++f) {
-        hFonts[f] = CreateFontW(-32, 0, 0, 0, kFonts[f].weight, FALSE, FALSE, FALSE,
-                                GB2312_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                                ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE, kFonts[f].face);
-    }
+    if (!rasterizer.init(kGlyphCanvas, fonts)) return false;
 
     const size_t n = codepoints.size();
     const size_t slots = n * IndexData::kFontCount;
@@ -374,47 +343,21 @@ bool CjkGlyphMatcher::buildIndexFromCodepoints(const std::vector<uint32_t>& code
     std::vector<float> mask(static_cast<size_t>(kGlyphCanvas) * kGlyphCanvas, 0.0f);
     float img32[kGridSize * kGridSize];
     float feat[kDim];
-    const RECT fullRect{ 0, 0, kGlyphCanvas, kGlyphCanvas };
-    const uint8_t* pixels = static_cast<const uint8_t*>(dibBits);
 
     bool cancelled = false;
-    for (int f = 0; f < IndexData::kFontCount && !cancelled; ++f) {
-        if (!hFonts[f]) continue;
-        HGDIOBJ oldFont = SelectObject(hdc, hFonts[f]);
+    const int fontCount = std::min(IndexData::kFontCount, rasterizer.fontCount());
+    for (int f = 0; f < fontCount && !cancelled; ++f) {
+        if (!rasterizer.hasFont(f)) continue;
 
         for (size_t i = 0; i < n; ++i) {
             if ((i & 255) == 0 && stopFlag.load(std::memory_order_acquire)) {
                 cancelled = true;
                 break;
             }
-            const wchar_t wch = static_cast<wchar_t>(codepoints[i]);
-            WORD gid = 0;
-            if (GetGlyphIndicesW(hdc, &wch, 1, &gid, GGI_MARK_NONEXISTING_GLYPHS) != 1 || gid == 0xFFFF) {
-                continue; // Skip missing tofu-box glyphs!
+            int minX = 0, maxX = 0, minY = 0, maxY = 0;
+            if (!rasterizer.rasterizeCodepoint(f, codepoints[i], mask, minX, maxX, minY, maxY)) {
+                continue;
             }
-
-            SIZE ext{};
-            GetTextExtentPoint32W(hdc, &wch, 1, &ext);
-            const int drawX = (kGlyphCanvas - static_cast<int>(ext.cx)) / 2;
-            const int drawY = (kGlyphCanvas - static_cast<int>(ext.cy)) / 2;
-            ExtTextOutW(hdc, drawX, drawY, ETO_OPAQUE, &fullRect, &wch, 1, nullptr);
-
-            int minX = kGlyphCanvas, maxX = -1, minY = kGlyphCanvas, maxY = -1;
-            for (int y = 0; y < kGlyphCanvas; ++y) {
-                const uint8_t* row = pixels + static_cast<size_t>(y) * kGlyphCanvas * 4;
-                for (int x = 0; x < kGlyphCanvas; ++x) {
-                    const uint8_t g = row[x * 4 + 1]; // Grayscale AA glyph -> R=G=B
-                    const float v = static_cast<float>(255 - g) / 255.0f;
-                    mask[static_cast<size_t>(y) * kGlyphCanvas + x] = v;
-                    if (v > 0.14f) {
-                        if (x < minX) minX = x;
-                        if (x > maxX) maxX = x;
-                        if (y < minY) minY = y;
-                        if (y > maxY) maxY = y;
-                    }
-                }
-            }
-            if (maxX <= minX || maxY <= minY) continue;
 
             resampleBoxTo32x32(mask.data(), kGlyphCanvas, kGlyphCanvas, minX, minY, maxX, maxY, img32);
             computeDefFrom32x32(img32, feat);
@@ -426,15 +369,7 @@ bool CjkGlyphMatcher::buildIndexFromCodepoints(const std::vector<uint32_t>& code
                 out.invNorms[slot] = 1.0f / std::sqrt(static_cast<float>(norm2));
             }
         }
-        SelectObject(hdc, oldFont);
     }
-
-    for (int f = 0; f < IndexData::kFontCount; ++f) {
-        if (hFonts[f]) DeleteObject(hFonts[f]);
-    }
-    SelectObject(hdc, oldBmp);
-    DeleteObject(hbmp);
-    DeleteDC(hdc);
     return !cancelled;
 }
 
@@ -469,7 +404,7 @@ void CjkGlyphMatcher::warmupAsync(std::vector<uint32_t> codepoints, std::wstring
     stopFlag_.store(false, std::memory_order_release);
     std::lock_guard<std::mutex> tLock(threadMu_);
     buildThread_ = std::thread([this, cps = std::move(codepoints), path = std::move(cachePath), hash]() {
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        platform::setCurrentThreadLowPriority();
         auto t0 = std::chrono::steady_clock::now();
         auto data = std::make_shared<IndexData>();
         bool fromCache = loadCacheLocked(path, hash, *data);

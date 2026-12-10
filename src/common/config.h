@@ -12,6 +12,9 @@ std::string formatShortcut(const std::vector<int>& vks);
 
 bool loadConfig(const std::wstring& path, AppConfig& outCfg);
 bool saveConfig(const std::wstring& path, const AppConfig& cfg);
+bool loadConfigUtf8(const std::string& pathUtf8, AppConfig& outCfg);
+bool saveConfigUtf8(const std::string& pathUtf8, const AppConfig& cfg);
 std::wstring getDefaultConfigPath();
+std::string getDefaultConfigPathUtf8();
 
 } // namespace hoverdict

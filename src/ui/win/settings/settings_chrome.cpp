@@ -1,0 +1,447 @@
+#include "ui/win/settings_window.h"
+#include "ui/settings_presets.h"
+#include "common/utf8.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+
+namespace hoverdict {
+
+using namespace settings_ui;
+
+namespace {
+
+void drawSidebarIcon(ID2D1RenderTarget* rt, int tabIdx, float cx, float cy, ID2D1Brush* br) {
+    if (tabIdx == 0) {
+        rt->DrawLine(D2D1::Point2F(cx, cy - 6.0f), D2D1::Point2F(cx, cy + 6.0f), br, 1.4f);
+        rt->DrawLine(D2D1::Point2F(cx - 6.0f, cy), D2D1::Point2F(cx + 6.0f, cy), br, 1.4f);
+        rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 3.0f, 3.0f), br, 1.25f);
+    } else if (tabIdx == 1) {
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cx - 6.0f, cy - 5.5f, cx + 6.0f, cy - 1.0f), 1.5f, 1.5f), br, 1.3f);
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cx - 6.0f, cy + 1.0f, cx + 6.0f, cy + 5.5f), 1.5f, 1.5f), br, 1.3f);
+        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx + 3.0f, cy - 3.25f), 1.0f, 1.0f), br);
+        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx + 3.0f, cy + 3.25f), 1.0f, 1.0f), br);
+    } else if (tabIdx == 2) {
+        rt->DrawLine(D2D1::Point2F(cx - 6.0f, cy - 3.5f), D2D1::Point2F(cx + 6.0f, cy - 3.5f), br, 1.3f);
+        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx - 2.0f, cy - 3.5f), 2.1f, 2.1f), br);
+        rt->DrawLine(D2D1::Point2F(cx - 6.0f, cy + 3.5f), D2D1::Point2F(cx + 6.0f, cy + 3.5f), br, 1.3f);
+        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx + 2.5f, cy + 3.5f), 2.1f, 2.1f), br);
+    } else {
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cx - 5.5f, cy - 6.0f, cx + 5.5f, cy + 6.0f), 1.8f, 1.8f), br, 1.3f);
+        rt->DrawLine(D2D1::Point2F(cx - 2.2f, cy - 6.0f), D2D1::Point2F(cx - 2.2f, cy + 6.0f), br, 1.2f);
+    }
+}
+
+} // namespace
+
+// =============================================================================
+// Dropdown overlay state & selection
+// =============================================================================
+
+void SettingsWindow::openDropdown(DropdownKind kind, const RectF& anchorDocRect) {
+    int tag = static_cast<int>(kind);
+    if (dropdown_.isOpen() && dropdown_.tag() == tag) { closeDropdown(); return; }
+
+    std::vector<DropdownItem> items;
+    if (kind == DropdownKind::VisionModel) {
+        for (const auto& m : installedModels_) {
+            if (!m.hasVision()) continue;
+            std::wstring sub = utf8ToWide(formatBytesHuman(m.totalBytes)) + L" \x00B7 " + trW(uiLang_, StrId::SetDropVisionTranslateTag);
+            if (!m.mmprojPath.empty()) {
+                size_t sl = m.mmprojPath.find_last_of("\\/");
+                sub += L" \x00B7 " + utf8ToWide((sl == std::string::npos) ? m.mmprojPath : m.mmprojPath.substr(sl + 1));
+            }
+            items.push_back({ m.id, utf8ToWide(m.displayName), sub, m.id == selectedVisionId_ });
+        }
+        if (items.empty()) {
+            items.push_back({ "", trW(uiLang_, StrId::SetDropNoVlmTitle), trW(uiLang_, StrId::SetDropNoVlmSub), false });
+        }
+    } else if (kind == DropdownKind::TranslateModel) {
+        items.push_back({ "", trW(uiLang_, StrId::SetSameAsVision),
+            trW(uiLang_, StrId::SetDropSameAsVisionSub), selectedTranslateId_.empty() });
+        for (int pass = 0; pass < 2; ++pass) {
+            for (const auto& m : installedModels_) {
+                bool isTransOnly = (m.role == ModelRole::TranslatorOnly);
+                if ((pass == 0 && !isTransOnly) || (pass == 1 && isTransOnly) || m.id == selectedVisionId_) continue;
+                StrId tagId = m.isDedicatedMt ? StrId::SetDropDedicatedMtSplit
+                            : (isTransOnly ? StrId::SetDropTextLlmSplit : StrId::SetDropVlmSplit);
+                items.push_back({ m.id, utf8ToWide(m.displayName),
+                    utf8ToWide(formatBytesHuman(m.totalBytes)) + L" \x00B7 " + trW(uiLang_, tagId),
+                    m.id == selectedTranslateId_ });
+            }
+        }
+    } else if (kind == DropdownKind::Shortcut) {
+        const auto& presets = shortcutPresets();
+        for (int i = 0; i < static_cast<int>(presets.size()); ++i) {
+            items.push_back({ std::to_string(i), presets[i].label, L"", i == shortcutIdx_ });
+        }
+    } else if (kind == DropdownKind::ParaDrag) {
+        const auto& presets = paraDragPresets();
+        for (int i = 0; i < static_cast<int>(presets.size()); ++i) {
+            items.push_back({ std::to_string(i), trW(uiLang_, presets[i].titleId),
+                              trW(uiLang_, presets[i].subId), i == paraDragIdx_ });
+        }
+    } else if (kind == DropdownKind::ParaShortcut) {
+        const auto& presets = paraShortcutPresets();
+        for (int i = 0; i < static_cast<int>(presets.size()); ++i) {
+            std::wstring lbl = presets[i].label ? std::wstring(presets[i].label) : trW(uiLang_, StrId::SetParaTriggerOff);
+            items.push_back({ std::to_string(i), lbl, L"", i == paraShortcutIdx_ });
+        }
+    } else if (kind == DropdownKind::TargetLang) {
+        const auto& langs = targetLangPresets();
+        for (int i = 0; i < static_cast<int>(langs.size()); ++i) {
+            items.push_back({ std::to_string(i), langs[i].label, L"", i == targetLangIdx_ });
+        }
+    } else if (kind == DropdownKind::UiLang) {
+        const auto& uiLangs = uiLanguagePresets();
+        for (int i = 0; i < static_cast<int>(uiLangs.size()); ++i) {
+            std::wstring lbl = (std::string(uiLangs[i].code) == "auto")
+                ? localizedUiLangAutoLabel(uiLang_) : std::wstring(uiLangs[i].nativeLabel);
+            items.push_back({ std::to_string(i), lbl, L"", i == uiLangIdx_ });
+        }
+    }
+
+    bool tall = (kind == DropdownKind::VisionModel || kind == DropdownKind::TranslateModel ||
+                 kind == DropdownKind::ParaDrag);
+    RectF anchorWin{ anchorDocRect.left, anchorDocRect.top - scrollY_, anchorDocRect.right, anchorDocRect.bottom - scrollY_ };
+    dropdown_.open(tag, std::move(items), anchorWin,
+                   sidebarW_ + 10.0f, clientW_ - 14.0f, kHeaderH, clientH_ - kFooterH - 6.0f,
+                   tall ? kDropItemH : kDropItemCompactH, tall, 280.0f, 240.0f);
+    positionNativeEdits();
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void SettingsWindow::closeDropdown() {
+    if (!dropdown_.close()) return;
+    positionNativeEdits();
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void SettingsWindow::handleDropdownPick(int idx) {
+    const auto& items = dropdown_.items();
+    if (idx < 0 || idx >= static_cast<int>(items.size())) { closeDropdown(); return; }
+    const auto it = items[idx];
+    const auto kind = static_cast<DropdownKind>(dropdown_.tag());
+
+    if (kind == DropdownKind::VisionModel) {
+        if (!it.id.empty()) {
+            selectedVisionId_ = it.id;
+            if (selectedTranslateId_ == selectedVisionId_) selectedTranslateId_.clear();
+            applyBuiltinSelectionToWorkingConfig();
+            footerNotice_.clear();
+        }
+    } else if (kind == DropdownKind::TranslateModel) {
+        selectedTranslateId_ = it.id;
+        applyBuiltinSelectionToWorkingConfig();
+        footerNotice_.clear();
+    } else if (kind == DropdownKind::Shortcut) {
+        int sIdx = std::atoi(it.id.c_str());
+        const auto& presets = shortcutPresets();
+        if (sIdx >= 0 && sIdx < static_cast<int>(presets.size())) {
+            shortcutIdx_ = sIdx;
+            prefetchOn_ = (presets[sIdx].vks.size() >= 2);
+            footerNotice_.clear();
+        }
+    } else if (kind == DropdownKind::ParaDrag) {
+        int pIdx = std::atoi(it.id.c_str());
+        if (pIdx >= 0 && pIdx < static_cast<int>(paraDragPresets().size())) {
+            paraDragIdx_ = pIdx;
+            footerNotice_.clear();
+        }
+    } else if (kind == DropdownKind::ParaShortcut) {
+        int pIdx = std::atoi(it.id.c_str());
+        if (pIdx >= 0 && pIdx < static_cast<int>(paraShortcutPresets().size())) {
+            paraShortcutIdx_ = pIdx;
+            footerNotice_.clear();
+        }
+    } else if (kind == DropdownKind::TargetLang) {
+        int lIdx = std::atoi(it.id.c_str());
+        if (lIdx >= 0 && lIdx < static_cast<int>(targetLangPresets().size())) {
+            targetLangIdx_ = lIdx;
+            footerNotice_.clear();
+        }
+    } else if (kind == DropdownKind::UiLang) {
+        int uIdx = std::atoi(it.id.c_str());
+        const auto& uiLangs = uiLanguagePresets();
+        if (uIdx >= 0 && uIdx < static_cast<int>(uiLangs.size())) {
+            uiLangIdx_ = uIdx;
+            workingCfg_.uiLanguage = uiLangs[uIdx].code;
+            uiLang_ = resolveUiLanguage(workingCfg_.uiLanguage);
+            surface_.setUiLanguage(uiLang_);
+            updateEditCueBanners();
+            if (hwnd_) SetWindowTextW(hwnd_, trW(uiLang_, StrId::SetWindowTitle).c_str());
+            footerNotice_.clear();
+        }
+    }
+    dropdown_.close();
+    relayoutAndRepaint();
+}
+
+// =============================================================================
+// Frame layout & native EDIT positioning
+// =============================================================================
+
+SettingsWindow::LayoutMetrics SettingsWindow::computeMetrics() const {
+    LayoutMetrics m;
+    m.contentX = sidebarW_;
+    float contentW = std::max(360.0f, clientW_ - m.contentX);
+    m.cardLeft = m.contentX + kBodyPadX;
+    m.cardW = std::max(310.0f, contentW - kBodyPadX * 2.0f);
+    m.ix = m.cardLeft + kCardPadX;
+    m.innerW = m.cardW - kCardPadX * 2.0f;
+    m.footerTop = clientH_ - kFooterH;
+    return m;
+}
+
+void SettingsWindow::computeLayout() {
+    if (!hwnd_) return;
+    UINT dpi = GetDpiForWindow(hwnd_);
+    dpiScale_ = std::max(1.0f, static_cast<float>(dpi ? dpi : 96) / 96.0f);
+
+    RECT rc{};
+    GetClientRect(hwnd_, &rc);
+    clientW_ = static_cast<float>(rc.right - rc.left) / dpiScale_;
+    clientH_ = static_cast<float>(rc.bottom - rc.top) / dpiScale_;
+    sidebarW_ = (clientW_ >= 820.0f) ? 212.0f : 180.0f;
+    chrome_.updateLayout(clientW_);
+
+    LayoutMetrics m = computeMetrics();
+    targets_.clear();
+    aiLay_ = {};
+    libLay_ = {};
+    genLay_ = {};
+    dictLay_ = {};
+
+    // 1) Sidebar navigation stack + bottom storage card
+    {
+        ui::VStack navStack(12.0f, kTitleBarH + 16.0f, sidebarW_ - 24.0f, 4.0f);
+        for (int i = 0; i < 4; ++i) addTarget(ACT_NAV_TAB, navStack.take(36.0f), true, i);
+        rSidebarStorage_ = { 12.0f, clientH_ - 64.0f, sidebarW_ - 12.0f, clientH_ - 12.0f };
+        addTarget(ACT_SIDEBAR_STORAGE, rSidebarStorage_, true);
+    }
+
+    // 2) Header row
+    {
+        ui::HStack hdrRow({ m.cardLeft, kTitleBarH, clientW_ - kBodyPadX, kHeaderH }, 10.0f);
+        if (activeTab_ == Tab::AiSetup) {
+            addTarget(ACT_OPEN_ADVANCED, hdrRow.takeRight(measureBtnW(StrId::SetBtnAdvanced, 128.0f, 16.0f), ui::kControlH, ui::VAlign::Center), true, 1);
+        } else if (activeTab_ == Tab::Library) {
+            addTarget(ACT_OPEN_ADD_MANUAL, hdrRow.takeRight(measureBtnW(StrId::SetBtnAddLocal, 108.0f, 16.0f), ui::kControlH, ui::VAlign::Center), true, 0);
+            addTarget(ACT_OPEN_MODELS_FOLDER, hdrRow.takeRight(measureBtnW(StrId::SetBtnOpenFolder, 98.0f, 16.0f), ui::kControlH, ui::VAlign::Center), true, 0);
+        } else if (activeTab_ == Tab::Dictionaries) {
+            if (dictDownloader_) {
+                addTarget(ACT_OPEN_DICT_CATALOG, hdrRow.takeRight(measureBtnW(StrId::SetBtnBrowseDicts, 136.0f, 16.0f), ui::kControlH, ui::VAlign::Center), true, 0);
+                addTarget(ACT_DICT_ADD, hdrRow.takeRight(measureBtnW(StrId::SetBtnAddDict, 108.0f, 16.0f), ui::kControlH, ui::VAlign::Center), true, 0);
+            } else {
+                addTarget(ACT_DICT_ADD, hdrRow.takeRight(measureBtnW(StrId::SetBtnAddDict, 118.0f, 16.0f), ui::kControlH, ui::VAlign::Center), true, 0);
+            }
+        }
+        rHeaderTitleArea_ = hdrRow.takeRemaining();
+    }
+
+    // 3) Sticky footer row
+    {
+        ui::HStack footRow({ m.cardLeft, m.footerTop, clientW_ - kBodyPadX, clientH_ }, 10.0f);
+        float saveW = measureBtnW(StrId::SaveAndApply, 114.0f, 18.0f);
+        float cancelW = std::max(measureBtnW(StrId::Cancel, 80.0f, 16.0f), measureBtnW(StrId::Close, 80.0f, 16.0f));
+        addTarget(ACT_SAVE,   footRow.takeRight(saveW, ui::kButtonLgH, ui::VAlign::Center), true);
+        addTarget(ACT_CANCEL, footRow.takeRight(cancelW, ui::kButtonLgH, ui::VAlign::Center), true);
+        rFooterTextArea_ = footRow.takeRemaining();
+    }
+
+    // 4) Tab scrollable body
+    float y = kHeaderH + ui::kSpaceXL;
+    if (activeTab_ == Tab::AiSetup)      y = layoutAiSetupTab(m, y);
+    else if (activeTab_ == Tab::Library) y = layoutLibraryTab(m, y);
+    else if (activeTab_ == Tab::General) y = layoutGeneralTab(m, y);
+    else                                 y = layoutDictionariesTab(m, y);
+
+    bodyContentH_ = std::max(0.0f, y - kHeaderH);
+    float viewH = std::max(80.0f, m.footerTop - kHeaderH);
+    maxScrollY_ = std::max(0.0f, bodyContentH_ - viewH);
+    scrollY_ = std::max(0.0f, std::min(maxScrollY_, scrollY_));
+}
+
+void SettingsWindow::positionNativeEdits() {
+    if (!hwnd_) return;
+    editHost_.ensureFont(dpiScale_, uiLang_);
+
+    const float viewTop = kHeaderH + 2.0f;
+    const float viewBot = clientH_ - kFooterH - 2.0f;
+    const RectF* occ = dropdown_.isOpen() ? &dropdown_.rect() : nullptr;
+
+    auto placeDoc = [&](HWND h, const RectF& r, bool vis, float rightReserve = 10.0f) {
+        editHost_.place(h, r, dpiScale_, vis, true, rightReserve, scrollY_, viewTop, viewBot, occ);
+    };
+
+    bool extVis = (activeTab_ == Tab::AiSetup && activeProvider_ == AiProvider::ExternalLocal);
+    bool cloudVis = (activeTab_ == Tab::AiSetup && activeProvider_ == AiProvider::CloudApi);
+
+    placeDoc(edHoldMs_,        genLay_.fHoldMs.control,       activeTab_ == Tab::General, 32.0f);
+    placeDoc(edExtEndpoint_,   aiLay_.fExtEndpoint.control,   extVis);
+    placeDoc(edExtModel_,      aiLay_.fExtModel.control,      extVis);
+    placeDoc(edExtTransEp_,    aiLay_.fExtTransEp.control,    extVis);
+    placeDoc(edExtTransModel_, aiLay_.fExtTransModel.control, extVis);
+    placeDoc(edExtApiKey_,     aiLay_.fExtApiKey.control,     extVis);
+    placeDoc(edCloudEndpoint_, aiLay_.fCloudEndpoint.control, cloudVis);
+    placeDoc(edCloudModel_,    aiLay_.fCloudModel.control,    cloudVis);
+    placeDoc(edCloudApiKey_,   aiLay_.fCloudApiKey.control,   cloudVis);
+    placeDoc(edMarketQuery_,   libLay_.edMarketQuery,         activeTab_ == Tab::Library && librarySubTab_ == 2);
+}
+
+// =============================================================================
+// Direct2D frame composition
+// =============================================================================
+
+void SettingsWindow::renderToDC(HDC targetDc) {
+    if (!hwnd_ || !targetDc) return;
+    RECT rc{};
+    GetClientRect(hwnd_, &rc);
+    int wPx = rc.right - rc.left, hPx = rc.bottom - rc.top;
+    if (wPx <= 0 || hPx <= 0 || !surface_.beginDraw(wPx, hPx, dpiScale_)) return;
+
+    const auto pal = ui::getPalette(dark_);
+    ui::UiBrushes br;
+    br.init(surface_.rt(), pal);
+    ui::UiPainter p{ surface_.rt(), surface_.dwrite(), pal, surface_.formats(), br, dark_ };
+    LayoutMetrics m = computeMetrics();
+
+    p.rt->Clear(pal.canvasBg);
+    renderSidebar(p);
+    renderHeader(p, m);
+    chrome_.renderCaptionButtons(hwnd_, surface_.rt(), pal, dpiScale_);
+
+    p.rt->PushAxisAlignedClip(D2D1::RectF(m.contentX + 1.0f, kHeaderH + 1.0f, clientW_, m.footerTop),
+                              D2D1_ANTIALIAS_MODE_ALIASED);
+    p.rt->SetTransform(D2D1::Matrix3x2F::Translation(0.0f, -scrollY_));
+    if (activeTab_ == Tab::AiSetup)      renderAiSetupTab(p, m);
+    else if (activeTab_ == Tab::Library) renderLibraryTab(p, m);
+    else if (activeTab_ == Tab::General) renderGeneralTab(p, m);
+    else                                 renderDictionariesTab(p, m);
+    p.rt->SetTransform(D2D1::Matrix3x2F::Identity());
+    p.rt->PopAxisAlignedClip();
+
+    p.drawScrollbar({ m.contentX, kHeaderH, clientW_, m.footerTop }, scrollY_, maxScrollY_, bodyContentH_);
+    renderFooter(p, m);
+    dropdown_.render(p);
+    surface_.endDrawAndBlit(targetDc, wPx, hPx);
+}
+
+void SettingsWindow::renderSidebar(const ui::UiPainter& p) const {
+    p.rt->FillRectangle(D2D1::RectF(0, 0, sidebarW_, clientH_), p.br.sidebar.Get());
+    p.rt->DrawLine(D2D1::Point2F(sidebarW_, 0), D2D1::Point2F(sidebarW_, clientH_), p.br.div.Get(), 1.0f);
+    p.drawHeaderBrand({ 0.0f, 0.0f, sidebarW_, kTitleBarH },
+                      L"HoverDict", trW(uiLang_, StrId::Settings), dpiScale_, chrome_.isActive(), 16.0f);
+
+    static const StrId kNavIds[4] = {
+        StrId::SetTabAiSetup, StrId::SetTabModelLibrary, StrId::SetTabGeneral, StrId::SetTabDictionaries
+    };
+    for (const auto& t : targets_) {
+        if (!t.sticky || t.kind != ACT_NAV_TAB || t.index < 0 || t.index > 3) continue;
+        const RectF& nr = t.rect;
+        bool sel = (static_cast<int>(activeTab_) == t.index);
+        bool hov = isTargetHovered(ACT_NAV_TAB, t.index);
+        if (sel || hov) {
+            p.drawBox(nr, ui::kRadiusControl, sel ? p.br.accentSoft.Get() : p.br.ctrlHover.Get());
+            if (sel) {
+                float indTop = (nr.top + nr.bottom - 16.0f) * 0.5f;
+                p.drawBox({ nr.left + 4.0f, indTop, nr.left + 7.0f, indTop + 16.0f }, 1.5f, p.br.accent.Get());
+            }
+        }
+        drawSidebarIcon(p.rt, t.index, nr.left + 21.0f, (nr.top + nr.bottom) * 0.5f,
+                        sel ? p.br.accentTxt.Get() : p.br.muted.Get());
+        p.drawVCentered(trW(uiLang_, kNavIds[t.index]), ui::text::kNavItem(sel),
+                        { nr.left + 38.0f, nr.top, nr.right - 10.0f, nr.bottom },
+                        sel ? p.br.primary.Get() : p.br.sec.Get());
+    }
+
+    if (!rSidebarStorage_.empty()) {
+        bool hov = isTargetHovered(ACT_SIDEBAR_STORAGE);
+        p.drawBox(rSidebarStorage_, ui::kRadiusInset,
+                  hov ? p.br.ctrlHover.Get() : p.br.surface.Get(),
+                  hov ? p.br.accentBd.Get() : p.br.border.Get());
+        ui::TwoLineSlot lines = ui::layoutTwoLines(ui::insetRect(rSidebarStorage_, 12.0f, 8.0f), 14.0f, 16.0f, 4.0f);
+        p.drawVCentered(trW(uiLang_, StrId::SetLocalStorage), ui::text::section(), lines.line1, p.br.muted.Get());
+        std::wstring countLbl = utf8ToWide(formatBytesHuman(totalStorageBytes_)) + L" \x00B7 " +
+                                std::to_wstring(installedModels_.size()) + L" " +
+                                trW(uiLang_, installedModels_.size() == 1 ? StrId::SetModelSingular : StrId::SetModelPlural);
+        p.drawVCentered(countLbl, ui::text::caption(true), lines.line2, p.br.primary.Get());
+    }
+}
+
+void SettingsWindow::renderHeader(const ui::UiPainter& p, const LayoutMetrics& m) const {
+    static const std::pair<StrId, StrId> kTabHdr[4] = {
+        { StrId::SetHdrAiTitle,   StrId::SetHdrAiSub },
+        { StrId::SetHdrLibTitle,  StrId::SetHdrLibSub },
+        { StrId::SetHdrGenTitle,  StrId::SetHdrGenSub },
+        { StrId::SetHdrDictTitle, StrId::SetHdrDictSub }
+    };
+    const auto& hdrIds = kTabHdr[static_cast<int>(activeTab_)];
+    ui::TwoLineSlot hdrLines = ui::layoutTwoLines(rHeaderTitleArea_, 22.0f, 17.0f, 3.0f);
+    p.drawVCentered(trW(uiLang_, hdrIds.first), ui::text::title(), hdrLines.line1, p.br.primary.Get());
+    p.drawVCentered(trW(uiLang_, hdrIds.second), ui::text::subtitle(), hdrLines.line2, p.br.muted.Get());
+
+    for (const auto& t : targets_) {
+        if (!t.sticky || t.rect.top < kTitleBarH || t.rect.top >= kHeaderH) continue;
+        bool hov = isTargetHovered(t.kind, t.index);
+        if (t.kind == ACT_OPEN_ADVANCED && t.rect.left > sidebarW_) p.drawSecondaryBtn(t.rect, trW(uiLang_, StrId::SetBtnAdvanced), hov);
+        else if (t.kind == ACT_OPEN_ADD_MANUAL) p.drawPrimaryBtn(t.rect, trW(uiLang_, StrId::SetBtnAddLocal), hov);
+        else if (t.kind == ACT_OPEN_MODELS_FOLDER) p.drawSecondaryBtn(t.rect, trW(uiLang_, StrId::SetBtnOpenFolder), hov);
+        else if (t.kind == ACT_OPEN_DICT_CATALOG) p.drawPrimaryBtn(t.rect, trW(uiLang_, StrId::SetBtnBrowseDicts), hov);
+        else if (t.kind == ACT_DICT_ADD) {
+            if (dictDownloader_) p.drawSecondaryBtn(t.rect, trW(uiLang_, StrId::SetBtnAddDict), hov);
+            else p.drawPrimaryBtn(t.rect, trW(uiLang_, StrId::SetBtnAddDict), hov);
+        }
+    }
+    p.rt->DrawLine(D2D1::Point2F(m.contentX, kHeaderH), D2D1::Point2F(clientW_, kHeaderH), p.br.div.Get(), 1.0f);
+}
+
+void SettingsWindow::renderFooter(const ui::UiPainter& p, const LayoutMetrics& m) const {
+    p.rt->FillRectangle(D2D1::RectF(m.contentX + 1.0f, m.footerTop, clientW_, clientH_), p.br.canvas.Get());
+    p.rt->DrawLine(D2D1::Point2F(m.contentX, m.footerTop), D2D1::Point2F(clientW_, m.footerTop), p.br.div.Get(), 1.0f);
+
+    const bool canSave = hasPendingChanges();
+    const RectF& leftArea = rFooterTextArea_;
+    const float midY = (leftArea.top + leftArea.bottom) * 0.5f;
+
+    if (dlSnap_.active) {
+        float pct = calcProgressFrac(dlSnap_.downloadedBytes, dlSnap_.totalBytes);
+        std::wstring txt = trFmtW(uiLang_, StrId::SetFooterDownloadingFmt,
+                                  utf8ToWide(dlSnap_.displayName),
+                                  std::to_wstring(static_cast<int>(std::round(pct * 100.0f))));
+        std::wstring spd = ui::formatSpeed(dlSnap_.bytesPerSec);
+        if (!spd.empty()) txt += L" \x00B7 " + spd;
+        ui::TwoLineSlot dlLines = ui::layoutTwoLines(leftArea, 16.0f, 7.0f, 6.0f);
+        p.drawVCentered(txt, ui::text::caption(), dlLines.line1, p.br.accentTxt.Get());
+        p.drawProgressBar({ dlLines.line2.left, dlLines.line2.top,
+                            std::min(dlLines.line2.right, dlLines.line2.left + 260.0f), dlLines.line2.bottom }, pct);
+    } else if (hasPendingAiChanges() || canSave) {
+        std::wstring pendTxt = hasPendingAiChanges()
+            ? trFmtW(uiLang_, StrId::SetPendingFmt, utf8ToWide(currentSelectedPipelineUtf8()))
+            : trW(uiLang_, StrId::SetFooterDefaultTip);
+        std::wstring unsavedLbl = trW(uiLang_, StrId::Unsaved);
+        float pillW = p.measureBadgeW(unsavedLbl);
+        p.drawPillCenteredY(leftArea.left, midY, unsavedLbl, p.br.warningSoft.Get(), p.br.warningBd.Get(), p.br.warning.Get());
+        p.drawVCentered(pendTxt, ui::text::caption(),
+                        { leftArea.left + pillW + 8.0f, leftArea.top, leftArea.right, leftArea.bottom },
+                        p.br.warning.Get());
+    } else if (!footerNotice_.empty()) {
+        p.drawVCentered(footerNotice_, ui::text::caption(), leftArea, noticeBrush(p, footerNoticeKind_));
+    } else if (activeTab_ != Tab::AiSetup) {
+        p.drawVCentered(utf8ToWide(describePipelineUtf8(savedCfg_)), ui::text::caption(), leftArea, p.br.muted.Get());
+    } else {
+        p.drawVCentered(trW(uiLang_, StrId::SetFooterDefaultTip), ui::text::caption(), leftArea, p.br.muted.Get());
+    }
+
+    for (const auto& t : targets_) {
+        if (!t.sticky || t.rect.top < m.footerTop) continue;
+        if (t.kind == ACT_CANCEL) {
+            p.drawSecondaryBtn(t.rect, trW(uiLang_, canSave ? StrId::Cancel : StrId::Close), isTargetHovered(ACT_CANCEL));
+        } else if (t.kind == ACT_SAVE) {
+            p.drawPrimaryBtn(t.rect, trW(uiLang_, StrId::SaveAndApply), canSave && isTargetHovered(ACT_SAVE), canSave);
+        }
+    }
+}
+
+} // namespace hoverdict

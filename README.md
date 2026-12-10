@@ -1,6 +1,6 @@
 # HoverDict
 
-A minimalist, ultra-fast, modern hover dictionary for Windows — focused purely on **user experience, lookup accuracy, and speed** with zero bloat.
+A minimalist, ultra-fast, modern hover dictionary — focused purely on **user experience, lookup accuracy, and speed** with zero bloat. Currently ships natively on **Windows** with a shared cross-platform C++17 architecture prepared for **macOS**.
 
 ## Key Features
 
@@ -37,11 +37,36 @@ Everything is pre-built and packaged in `release/` (`HoverDict.exe` + 770k `dict
 
 `HoverDict.exe` automatically starts the local `Qwen3-VL-4B` Vision + Translation server on GPU and shuts it down cleanly when you quit HoverDict. Right-click the **H** icon in the Windows system tray to open **Settings** (change shortcut, hold duration, theme, import `.hdict` / StarDict `.ifo` / MDict `.mdx` dictionaries, or switch to a **Cloud OpenAI-Compatible API**).
 
-## Building from Source
+## Building & Testing from Source
 
+HoverDict uses a unified CMake + CTest build across Windows and macOS, wrapped by cross-platform convenience scripts:
+
+### Windows
 ```powershell
+# All-in-one PowerShell build + CTest unit tests + stage release/HoverDict.exe:
 .\build.ps1 -Config Release -RunTests
+
+# Or via the cross-platform Python CLI (also supports `doctor`, `build`, `test`, `qa`, `clean`):
+uv run python scripts/dev.py all
 ```
+
+### macOS (Architecture Prepared — See Porting Guide)
+```bash
+# Check toolchain prerequisites:
+./build.sh --doctor
+
+# Build shared core library + macOS backends + run full CTest suite:
+./build.sh --core-only --config Debug --test
+
+# Build full HoverDict.app bundle + run tests:
+./build.sh --config Release --test
+
+# Or via Python CLI / CMake Presets:
+python3 scripts/dev.py all
+cmake --preset macos-release && cmake --build --preset macos-release && ctest --preset macos-release
+```
+
+See [docs/MACOS_PORTING.md](docs/MACOS_PORTING.md) for the shared-vs-platform architecture map, Day-1 macOS bring-up instructions, and the macOS UI/runtime roadmap.
 
 ### Rebuild Offline ECDICT Dictionary
 ```powershell

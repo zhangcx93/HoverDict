@@ -1,11 +1,12 @@
 #include "app/lookup_orchestrator.h"
 #include "ai/ai_client.h"
-#include "capture/screen_context.h"
 #include "common/i18n.h"
 #include "common/log.h"
 #include "common/utf8.h"
 #include "dict/phonetic_utils.h"
-#include "ui/design_system.h"
+#include "platform/display.h"
+#include "platform/platform.h"
+#include "ui/theme_tokens.h"
 
 #include <algorithm>
 #include <cmath>
@@ -394,7 +395,7 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
 
         std::vector<uint8_t> jpeg;
         const int glyphH = cjkMatch.valid ? cjkMatch.glyphScreenRect.height() : 0;
-        bool encoded = ScreenCapture::encodeRoiWithCursorMarkerJpeg(
+        bool encoded = IScreenCapture::encodeRoiWithCursorMarkerJpeg(
             img, jpeg, cropMaxW, cropJpegQ, nullptr, VlmCropMode::VisionFallback, cropMaxH, glyphH);
         if (!encoded || cancelFlag->load(std::memory_order_acquire)) {
             postAiDone(false);
@@ -452,7 +453,7 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
         if (!hit.wordRect.empty()) {
             off->wordBackdrop = analyzeWordBackdrop(img, hit.wordRect);
             off->wordSignature = extractWordContentSignature(img, hit.wordRect);
-            off->wordAnchor = captureWordHighlightAnchor(img, hit.wordRect);
+            off->wordAnchor = platform::captureWordHighlightAnchor(img, hit.wordRect);
         }
         off->capInfo = img;
         off->capInfo.bgra.clear();
@@ -486,7 +487,7 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
         const int cropJpegQ = 85;
         const int glyphH = !hit.wordRect.empty() ? hit.wordRect.height()
                                                  : (cjkMatch.valid ? cjkMatch.glyphScreenRect.height() : 0);
-        ScreenCapture::encodeRoiWithCursorMarkerJpeg(img, jpeg, cropMaxW, cropJpegQ, focusRect, cropMode, cropMaxH, glyphH);
+        IScreenCapture::encodeRoiWithCursorMarkerJpeg(img, jpeg, cropMaxW, cropJpegQ, focusRect, cropMode, cropMaxH, glyphH);
     }
 
     AiExplainResult aiRes = AiClient::explainAndTranslate(cfgSnap, hit, jpeg, cancelFlag.get(), &img.context, &initialDict);
@@ -619,7 +620,7 @@ void LookupOrchestrator::executeParagraphJob(const LookupJob& job) {
     if (needJpeg) {
         const int maxDim = isCloud ? 1280 : 1400;
         const int jpegQ  = isCloud ? 84 : 88;
-        if (!ScreenCapture::encodeRegionJpeg(img, jpeg, maxDim, maxDim, jpegQ)) {
+        if (!IScreenCapture::encodeRegionJpeg(img, jpeg, maxDim, maxDim, jpegQ)) {
             if (ocrText.empty()) {
                 postDone(false, "", "Failed to encode selected region");
                 return;
@@ -664,23 +665,19 @@ void LookupOrchestrator::executeParagraphJob(const LookupJob& job) {
 
 void LookupOrchestrator::triggerPreviewCard(std::function<void(BoundedTaskWorker::Task)> enqueueBg) {
     const AppConfig& cfg = *deps_.cfg;
-    POINT pt{};
-    GetCursorPos(&pt);
-    HMONITOR hMon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-    MONITORINFO mi{ sizeof(mi) };
-    GetMonitorInfoW(hMon, &mi);
+    const auto disp = platform::getCursorDisplayInfo();
 
     CapturedImage cap;
-    cap.cursorX = pt.x;
-    cap.cursorY = pt.y;
-    cap.dpi = queryMonitorDpiAtPoint(pt.x, pt.y);
-    cap.monitorRect = { mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right, mi.rcMonitor.bottom };
-    cap.workRect = { mi.rcWork.left, mi.rcWork.top, mi.rcWork.right, mi.rcWork.bottom };
+    cap.cursorX = disp.cursor.x;
+    cap.cursorY = disp.cursor.y;
+    cap.dpi = disp.dpi;
+    cap.monitorRect = disp.monitorRect;
+    cap.workRect = disp.workRect;
 
     OcrHit hit;
     hit.found = true;
     hit.word = hit.rawToken = "ephemeral";
-    hit.wordRect = { pt.x - 40, pt.y - 12, pt.x + 40, pt.y + 12 };
+    hit.wordRect = { disp.cursor.x - 40, disp.cursor.y - 12, disp.cursor.x + 40, disp.cursor.y + 12 };
     hit.sentence = "The ephemeral beauty of the cherry blossoms fades within days.";
 
     DictEntry entry = deps_.dictMgr->lookup("ephemeral");
@@ -712,7 +709,7 @@ void LookupOrchestrator::triggerPreviewCard(std::function<void(BoundedTaskWorker
     enqueueBg([this, reqId](const std::atomic<bool>& stop) {
         for (int i = 0; i < 9; ++i) {
             if (stop.load(std::memory_order_acquire) || currentReqId_.load() != reqId) return;
-            Sleep(50);
+            platform::sleepMs(50);
         }
         if (stop.load(std::memory_order_acquire) || currentReqId_.load() != reqId) return;
         auto payload = std::make_unique<AiPayload>();

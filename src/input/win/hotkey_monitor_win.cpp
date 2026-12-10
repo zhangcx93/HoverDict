@@ -1,0 +1,426 @@
+#include "input/hotkey_monitor.h"
+#include "common/log.h"
+#include "platform/display.h"
+
+#include <windows.h>
+#include <atomic>
+#include <mutex>
+#include <thread>
+
+namespace hoverdict {
+
+namespace {
+
+constexpr wchar_t kHookMsgClass[] = L"HoverDict_HookMsgOnlyWnd";
+constexpr ULONG_PTR kReplayMouseExtraInfo = 0x48445250ULL; // "HDRP"
+
+bool isCanonicalVkPhysicallyDownWin32(int vk) {
+    struct ModFam { int canonical; int left; int right; bool hasGen; };
+    static constexpr ModFam kMods[4] = {
+        { KeyCode::Control, KeyCode::LControl, KeyCode::RControl, true  },
+        { KeyCode::Shift,   KeyCode::LShift,   KeyCode::RShift,   true  },
+        { KeyCode::Alt,     KeyCode::LAlt,     KeyCode::RAlt,     true  },
+        { KeyCode::Super,   KeyCode::Super,    KeyCode::RSuper,   false },
+    };
+    for (const auto& f : kMods) {
+        if (vk == f.canonical) {
+            SHORT mask = GetAsyncKeyState(f.left) | GetAsyncKeyState(f.right);
+            if (f.hasGen) mask |= GetAsyncKeyState(f.canonical);
+            return (mask & 0x8000) != 0;
+        }
+    }
+    return (GetAsyncKeyState(vk) & 0x8000) != 0;
+}
+
+void replayMouseClickWin32(int mouseVk) {
+    INPUT inputs[2]{};
+    inputs[0].type = INPUT_MOUSE;
+    inputs[1].type = INPUT_MOUSE;
+    inputs[0].mi.dwExtraInfo = kReplayMouseExtraInfo;
+    inputs[1].mi.dwExtraInfo = kReplayMouseExtraInfo;
+    if (mouseVk == KeyCode::XButton2) {
+        inputs[0].mi.dwFlags = MOUSEEVENTF_XDOWN; inputs[0].mi.mouseData = XBUTTON2;
+        inputs[1].mi.dwFlags = MOUSEEVENTF_XUP;   inputs[1].mi.mouseData = XBUTTON2;
+    } else if (mouseVk == KeyCode::XButton1) {
+        inputs[0].mi.dwFlags = MOUSEEVENTF_XDOWN; inputs[0].mi.mouseData = XBUTTON1;
+        inputs[1].mi.dwFlags = MOUSEEVENTF_XUP;   inputs[1].mi.mouseData = XBUTTON1;
+    } else if (mouseVk == KeyCode::MButton) {
+        inputs[0].mi.dwFlags = MOUSEEVENTF_MIDDLEDOWN;
+        inputs[1].mi.dwFlags = MOUSEEVENTF_MIDDLEUP;
+    } else if (mouseVk == KeyCode::RButton) {
+        inputs[0].mi.dwFlags = MOUSEEVENTF_RIGHTDOWN;
+        inputs[1].mi.dwFlags = MOUSEEVENTF_RIGHTUP;
+    } else {
+        return;
+    }
+    SendInput(2, inputs, sizeof(INPUT));
+}
+
+bool translateWinMouseMsg(WPARAM wParam, POINT pt, DWORD mouseData, MouseEvent& out) {
+    out = MouseEvent{};
+    out.point = { pt.x, pt.y };
+    switch (wParam) {
+        case WM_MOUSEMOVE:
+            out.kind = MouseEventKind::Move;
+            return true;
+        case WM_MOUSEWHEEL:
+            out.kind = MouseEventKind::Wheel;
+            out.wheelDelta = GET_WHEEL_DELTA_WPARAM(mouseData);
+            return true;
+        case WM_LBUTTONDOWN:
+            out.kind = MouseEventKind::ButtonDown; out.button = MouseButton::Left; return true;
+        case WM_LBUTTONUP:
+            out.kind = MouseEventKind::ButtonUp;   out.button = MouseButton::Left; return true;
+        case WM_RBUTTONDOWN:
+            out.kind = MouseEventKind::ButtonDown; out.button = MouseButton::Right; return true;
+        case WM_RBUTTONUP:
+            out.kind = MouseEventKind::ButtonUp;   out.button = MouseButton::Right; return true;
+        case WM_MBUTTONDOWN:
+            out.kind = MouseEventKind::ButtonDown; out.button = MouseButton::Middle; return true;
+        case WM_MBUTTONUP:
+            out.kind = MouseEventKind::ButtonUp;   out.button = MouseButton::Middle; return true;
+        case WM_XBUTTONDOWN:
+            out.kind = MouseEventKind::ButtonDown;
+            out.button = (HIWORD(mouseData) == XBUTTON1) ? MouseButton::X1 : MouseButton::X2;
+            return true;
+        case WM_XBUTTONUP:
+            out.kind = MouseEventKind::ButtonUp;
+            out.button = (HIWORD(mouseData) == XBUTTON1) ? MouseButton::X1 : MouseButton::X2;
+            return true;
+        default:
+            return false;
+    }
+}
+
+} // namespace
+
+struct HotkeyMonitor::Impl {
+    static constexpr UINT_PTR kHoldTimerId = 2001;
+    static constexpr UINT WM_HOOK_APPLY_CONFIG        = WM_APP + 1;
+    static constexpr UINT WM_HOOK_SHUTDOWN            = WM_APP + 2;
+    static constexpr UINT WM_HOOK_RESET_KEYS          = WM_APP + 3;
+    static constexpr UINT WM_HOOK_RESET_AND_REINSTALL = WM_APP + 4;
+    static constexpr UINT WM_HOOK_REPLAY_MOUSE        = WM_APP + 5;
+
+    static std::atomic<Impl*> sInstance;
+
+    EventCallback onEvent;
+    const TestHooks* testHooks = nullptr;
+    std::thread hookThread;
+    std::atomic<DWORD> hookThreadId{ 0 };
+    std::atomic<HWND> hookHwnd{ nullptr };
+
+    std::mutex cfgMu;
+    HookConfig pendingCfg{};
+
+    mutable std::atomic<uint32_t> popupSeq{ 0 };
+    PopupSnapshot popupSnap{};
+    uint64_t popupGenCounter = 0;
+
+    HHOOK kbHook = nullptr;
+    HHOOK mouseHook = nullptr;
+    HotkeyStateMachine state;
+
+    bool readPopupSnapshotLockFree(PopupSnapshot& out) const {
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            uint32_t s1 = popupSeq.load(std::memory_order_acquire);
+            if ((s1 & 1u) != 0) continue;
+            PopupSnapshot tmp = popupSnap;
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (s1 == popupSeq.load(std::memory_order_acquire)) { out = tmp; return true; }
+        }
+        out = PopupSnapshot{};
+        return false;
+    }
+
+    HotkeyOps makeOps() {
+        return HotkeyOps{
+            [](void* ctx) -> uint64_t {
+                auto* s = static_cast<Impl*>(ctx);
+                return (s->testHooks && s->testHooks->nowTickMs) ? s->testHooks->nowTickMs(s->testHooks->ctx) : GetTickCount64();
+            },
+            [](void* ctx, int vk) -> bool {
+                auto* s = static_cast<Impl*>(ctx);
+                return (s->testHooks && s->testHooks->isVkPhysicallyDown)
+                    ? s->testHooks->isVkPhysicallyDown(s->testHooks->ctx, vk)
+                    : isCanonicalVkPhysicallyDownWin32(vk);
+            },
+            [](void* ctx) -> PointI {
+                auto* s = static_cast<Impl*>(ctx);
+                if (s->testHooks && s->testHooks->getCursorPos) return s->testHooks->getCursorPos(s->testHooks->ctx);
+                POINT pt{}; GetCursorPos(&pt); return { pt.x, pt.y };
+            },
+            [](void* ctx, const HookEvent& ev) {
+                auto* s = static_cast<Impl*>(ctx);
+                if (s->testHooks && s->testHooks->postEvent) { s->testHooks->postEvent(s->testHooks->ctx, ev); return; }
+                if (s->onEvent) s->onEvent(ev);
+            },
+            [](void* ctx, uint32_t delayMs) {
+                auto* s = static_cast<Impl*>(ctx);
+                if (s->testHooks && s->testHooks->setHoldTimer) { s->testHooks->setHoldTimer(s->testHooks->ctx, delayMs); return; }
+                if (HWND hw = s->hookHwnd.load(std::memory_order_relaxed)) SetTimer(hw, kHoldTimerId, static_cast<UINT>(delayMs), nullptr);
+            },
+            [](void* ctx) {
+                auto* s = static_cast<Impl*>(ctx);
+                if (s->testHooks && s->testHooks->killHoldTimer) { s->testHooks->killHoldTimer(s->testHooks->ctx); return; }
+                if (HWND hw = s->hookHwnd.load(std::memory_order_relaxed)) KillTimer(hw, kHoldTimerId);
+            },
+            [](void* ctx, PopupSnapshot& out) -> bool {
+                return static_cast<Impl*>(ctx)->readPopupSnapshotLockFree(out);
+            },
+            [](void* ctx, PointI pt) -> uint32_t {
+                auto* s = static_cast<Impl*>(ctx);
+                if (s->testHooks && s->testHooks->getDpiAtPoint) return s->testHooks->getDpiAtPoint(s->testHooks->ctx, pt);
+                return platform::getDpiAtPoint(pt);
+            },
+            [](void* ctx, int mouseVk) {
+                auto* s = static_cast<Impl*>(ctx);
+                if (s->testHooks && s->testHooks->replayMouseClick) {
+                    s->testHooks->replayMouseClick(s->testHooks->ctx, mouseVk);
+                    return;
+                }
+                if (HWND hw = s->hookHwnd.load(std::memory_order_relaxed)) {
+                    PostMessageW(hw, WM_HOOK_REPLAY_MOUSE, static_cast<WPARAM>(mouseVk), 0);
+                }
+            },
+            this
+        };
+    }
+
+    bool installHooks() {
+        uninstallHooks();
+        HINSTANCE hInst = GetModuleHandleW(nullptr);
+        kbHook = SetWindowsHookExW(WH_KEYBOARD_LL, kbProc, hInst, 0);
+        mouseHook = SetWindowsHookExW(WH_MOUSE_LL, mouseProc, hInst, 0);
+        return kbHook != nullptr && mouseHook != nullptr;
+    }
+
+    void uninstallHooks() {
+        if (kbHook) { UnhookWindowsHookEx(kbHook); kbHook = nullptr; }
+        if (mouseHook) { UnhookWindowsHookEx(mouseHook); mouseHook = nullptr; }
+    }
+
+    void hookThreadMain(HookConfig initialCfg, HANDLE readyEvent, bool* outOk) {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        hookThreadId.store(GetCurrentThreadId(), std::memory_order_release);
+
+        HINSTANCE hInst = GetModuleHandleW(nullptr);
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = hookWndProc;
+        wc.hInstance = hInst;
+        wc.lpszClassName = kHookMsgClass;
+        RegisterClassExW(&wc);
+
+        HWND hw = CreateWindowExW(0, kHookMsgClass, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, hInst, this);
+        if (!hw) { *outOk = false; SetEvent(readyEvent); return; }
+
+        hookHwnd.store(hw, std::memory_order_release);
+        state.reset(initialCfg, true);
+        sInstance.store(this, std::memory_order_release);
+
+        if (!installHooks()) {
+            logErr("Failed to install global keyboard/mouse hooks on hook thread");
+            uninstallHooks();
+            sInstance.store(nullptr, std::memory_order_release);
+            DestroyWindow(hw);
+            hookHwnd.store(nullptr, std::memory_order_release);
+            *outOk = false;
+            SetEvent(readyEvent);
+            return;
+        }
+
+        *outOk = true;
+        SetEvent(readyEvent);
+
+        MSG msg{};
+        while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        state.cancelActiveRegionDrag(makeOps());
+        state.cancelPendingHold(makeOps());
+        uninstallHooks();
+        Impl* expected = this;
+        sInstance.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
+        if (IsWindow(hw)) DestroyWindow(hw);
+        hookHwnd.store(nullptr, std::memory_order_release);
+    }
+
+    static LRESULT CALLBACK hookWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+        Impl* self = nullptr;
+        if (msg == WM_NCCREATE) {
+            self = static_cast<Impl*>(reinterpret_cast<CREATESTRUCTW*>(lParam)->lpCreateParams);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+        } else {
+            self = reinterpret_cast<Impl*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        }
+        if (self) {
+            if (msg == WM_TIMER && wParam == kHoldTimerId) { self->state.onHoldTimer(self->makeOps()); return 0; }
+            if (msg == WM_HOOK_APPLY_CONFIG) {
+                HookConfig next{};
+                { std::lock_guard<std::mutex> lock(self->cfgMu); next = self->pendingCfg; }
+                self->state.cancelActiveRegionDrag(self->makeOps());
+                self->state.cancelPendingHold(self->makeOps());
+                self->state.reset(next, false);
+                return 0;
+            }
+            if (msg == WM_HOOK_RESET_KEYS) {
+                self->state.cancelActiveRegionDrag(self->makeOps());
+                self->state.cancelPendingHold(self->makeOps());
+                self->state.resetKeys();
+                return 0;
+            }
+            if (msg == WM_HOOK_RESET_AND_REINSTALL) {
+                self->state.cancelActiveRegionDrag(self->makeOps());
+                self->state.cancelPendingHold(self->makeOps());
+                self->state.resetKeys();
+                if (!self->installHooks()) logWarn("Hook reinstall partially failed after resume/unlock");
+                return 0;
+            }
+            if (msg == WM_HOOK_REPLAY_MOUSE) {
+                replayMouseClickWin32(static_cast<int>(wParam));
+                return 0;
+            }
+            if (msg == WM_HOOK_SHUTDOWN) { PostQuitMessage(0); return 0; }
+        }
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+
+    static LRESULT CALLBACK kbProc(int code, WPARAM wParam, LPARAM lParam) {
+        if (code == HC_ACTION) {
+            if (Impl* self = sInstance.load(std::memory_order_relaxed)) {
+                if (auto* kb = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam)) {
+                    const bool isDown = (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN);
+                    const bool isUp   = (wParam == WM_KEYUP   || wParam == WM_SYSKEYUP);
+                    if (isDown || isUp) {
+                        KeyEvent kev{ static_cast<int>(kb->vkCode), isDown };
+                        if (self->state.handleKey(kev, self->makeOps())) return 1;
+                    }
+                }
+            }
+        }
+        return CallNextHookEx(nullptr, code, wParam, lParam);
+    }
+
+    static LRESULT CALLBACK mouseProc(int code, WPARAM wParam, LPARAM lParam) {
+        if (code == HC_ACTION) {
+            if (auto* ms = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam)) {
+                if (ms->dwExtraInfo == kReplayMouseExtraInfo) {
+                    return CallNextHookEx(nullptr, code, wParam, lParam);
+                }
+                if (Impl* self = sInstance.load(std::memory_order_relaxed)) {
+                    MouseEvent mev{};
+                    if (translateWinMouseMsg(wParam, ms->pt, ms->mouseData, mev)) {
+                        if (self->state.handleMouse(mev, self->makeOps())) return 1;
+                    }
+                }
+            }
+        }
+        return CallNextHookEx(nullptr, code, wParam, lParam);
+    }
+};
+
+std::atomic<HotkeyMonitor::Impl*> HotkeyMonitor::Impl::sInstance{ nullptr };
+
+HotkeyMonitor::HotkeyMonitor() : impl_(std::make_unique<Impl>()) {}
+HotkeyMonitor::~HotkeyMonitor() { stop(); }
+
+bool HotkeyMonitor::start(EventCallback onEvent, const AppConfig& cfg) {
+    stop();
+    impl_->onEvent = std::move(onEvent);
+    impl_->testHooks = nullptr;
+    HookConfig initialCfg = HotkeyStateMachine::buildHookConfig(cfg);
+
+    HANDLE readyEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!readyEvent) return false;
+
+    bool ok = false;
+    impl_->hookThread = std::thread([this, initialCfg, readyEvent, &ok]() {
+        impl_->hookThreadMain(initialCfg, readyEvent, &ok);
+    });
+    WaitForSingleObject(readyEvent, 5000);
+    CloseHandle(readyEvent);
+    if (!ok) { stop(); return false; }
+    return true;
+}
+
+void HotkeyMonitor::stop() {
+    if (!impl_) return;
+    HWND hw = impl_->hookHwnd.load(std::memory_order_acquire);
+    DWORD tid = impl_->hookThreadId.load(std::memory_order_acquire);
+    if (hw) PostMessageW(hw, Impl::WM_HOOK_SHUTDOWN, 0, 0);
+    else if (tid != 0) PostThreadMessageW(tid, WM_QUIT, 0, 0);
+    if (impl_->hookThread.joinable()) impl_->hookThread.join();
+    impl_->hookHwnd.store(nullptr, std::memory_order_release);
+    impl_->hookThreadId.store(0, std::memory_order_release);
+    impl_->onEvent = nullptr;
+}
+
+void HotkeyMonitor::updateConfig(const AppConfig& cfg) {
+    {
+        std::lock_guard<std::mutex> lock(impl_->cfgMu);
+        impl_->pendingCfg = HotkeyStateMachine::buildHookConfig(cfg);
+    }
+    if (HWND hw = impl_->hookHwnd.load(std::memory_order_acquire)) {
+        PostMessageW(hw, Impl::WM_HOOK_APPLY_CONFIG, 0, 0);
+    }
+}
+
+void HotkeyMonitor::resetKeyState() {
+    if (HWND hw = impl_->hookHwnd.load(std::memory_order_acquire)) {
+        PostMessageW(hw, Impl::WM_HOOK_RESET_KEYS, 0, 0);
+    }
+}
+
+void HotkeyMonitor::resetAndReinstall() {
+    if (HWND hw = impl_->hookHwnd.load(std::memory_order_acquire)) {
+        PostMessageW(hw, Impl::WM_HOOK_RESET_AND_REINSTALL, 0, 0);
+    }
+}
+
+void HotkeyMonitor::updatePopupState(bool visible, const RectI& cardRect, const RectI& anchorWordRect,
+                                     bool isNewShow, bool pinned, bool requireEnterBeforeAutoLeave) {
+    uint64_t nextGen = impl_->popupGenCounter;
+    if (visible && (!impl_->popupSnap.visible || isNewShow)) nextGen = ++impl_->popupGenCounter;
+
+    uint32_t seq = impl_->popupSeq.load(std::memory_order_relaxed);
+    impl_->popupSeq.store(seq + 1, std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_release);
+    impl_->popupSnap = { visible, nextGen, cardRect, anchorWordRect,
+                         visible && pinned,
+                         visible && requireEnterBeforeAutoLeave };
+    std::atomic_thread_fence(std::memory_order_release);
+    impl_->popupSeq.store(seq + 2, std::memory_order_release);
+}
+
+uint64_t HotkeyMonitor::hookThreadId() const {
+    return impl_ ? static_cast<uint64_t>(impl_->hookThreadId.load(std::memory_order_acquire)) : 0ULL;
+}
+
+void HotkeyMonitor::attachTestHooks(const TestHooks* hooks, const AppConfig& cfg) {
+    impl_->testHooks = hooks;
+    impl_->state.reset(HotkeyStateMachine::buildHookConfig(cfg), true);
+}
+
+bool HotkeyMonitor::feedKeyForTest(const KeyEvent& ev) {
+    return impl_->state.handleKey(ev, impl_->makeOps());
+}
+
+bool HotkeyMonitor::feedMouseForTest(const MouseEvent& ev) {
+    return impl_->state.handleMouse(ev, impl_->makeOps());
+}
+
+void HotkeyMonitor::fireHoldTimerForTest() {
+    impl_->state.onHoldTimer(impl_->makeOps());
+}
+
+void HotkeyMonitor::resetKeyStateForTest() {
+    auto ops = impl_->makeOps();
+    impl_->state.cancelActiveRegionDrag(ops);
+    impl_->state.cancelPendingHold(ops);
+    impl_->state.resetKeys();
+}
+
+} // namespace hoverdict

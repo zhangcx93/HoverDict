@@ -2,10 +2,13 @@
 #include "common/fs_utils.h"
 #include "common/i18n.h"
 #include "common/json_lite.h"
+#include "common/key_codes.h"
 #include "common/utf8.h"
+#include "platform/platform.h"
 
-#include <windows.h>
 #include <algorithm>
+#include <cstdlib>
+#include <filesystem>
 #include <initializer_list>
 
 namespace hoverdict {
@@ -20,18 +23,18 @@ struct KeyNameRow {
 };
 
 constexpr KeyNameRow kSpecialKeys[] = {
-    { VK_CONTROL,  "Ctrl",     "ctrl",     "control" },
-    { VK_MENU,     "Alt",      "alt",      "menu"    },
-    { VK_SHIFT,    "Shift",    "shift",    nullptr   },
-    { VK_LWIN,     "Win",      "win",      "meta"    },
-    { VK_XBUTTON1, "XButton1", "xbutton1", "mouse4"  },
-    { VK_XBUTTON2, "XButton2", "xbutton2", "mouse5"  },
-    { VK_MBUTTON,  "MButton",  "mbutton",  "mouse3"  },
-    { VK_RBUTTON,  "RButton",  "rbutton",  "mouseright" },
-    { VK_CAPITAL,  "CapsLock", "capslock", "caps"    },
-    { VK_TAB,      "Tab",      "tab",      nullptr   },
-    { VK_SPACE,    "Space",    "space",    nullptr   },
-    { VK_OEM_3,    "`",        "`",        "tilde"   },
+    { KeyCode::Control,  "Ctrl",     "ctrl",     "control"    },
+    { KeyCode::Alt,      "Alt",      "alt",      "menu"       },
+    { KeyCode::Shift,    "Shift",    "shift",    nullptr      },
+    { KeyCode::Super,    "Win",      "win",      "meta"       },
+    { KeyCode::XButton1, "XButton1", "xbutton1", "mouse4"     },
+    { KeyCode::XButton2, "XButton2", "xbutton2", "mouse5"     },
+    { KeyCode::MButton,  "MButton",  "mbutton",  "mouse3"     },
+    { KeyCode::RButton,  "RButton",  "rbutton",  "mouseright" },
+    { KeyCode::CapsLock, "CapsLock", "capslock", "caps"       },
+    { KeyCode::Tab,      "Tab",      "tab",      nullptr      },
+    { KeyCode::Space,    "Space",    "space",    nullptr      },
+    { KeyCode::Grave,    "`",        "`",        "tilde"      },
 };
 
 void readEnum(const JsonValue& obj, const char* key, std::string& dst,
@@ -45,22 +48,51 @@ void readEnum(const JsonValue& obj, const char* key, std::string& dst,
 
 } // namespace
 
+std::string resolvePathUtf8(const std::string& pathUtf8) {
+    if (pathUtf8.empty()) return {};
+    std::filesystem::path p = fsPathFromUtf8(pathUtf8);
+    if (p.is_absolute() || (pathUtf8.size() >= 2 && pathUtf8[1] == ':') ||
+        (pathUtf8.size() >= 2 && pathUtf8[0] == '\\' && pathUtf8[1] == '\\')) {
+        return pathUtf8;
+    }
+    const std::string userDir = platform::getUserDataDirUtf8();
+    std::filesystem::path userCandidate = (fsPathFromUtf8(userDir) / p).make_preferred();
+    std::error_code ec;
+    if (std::filesystem::exists(userCandidate, ec)) {
+        return pathToUtf8(userCandidate);
+    }
+    const std::string resDir = platform::getResourceDirUtf8();
+    if (!resDir.empty() && resDir != userDir) {
+        std::filesystem::path resCandidate = (fsPathFromUtf8(resDir) / p).make_preferred();
+        if (std::filesystem::exists(resCandidate, ec)) {
+            return pathToUtf8(resCandidate);
+        }
+    }
+    return pathToUtf8(userCandidate);
+}
+
+std::wstring resolvePathW(const std::string& pathUtf8) {
+    return utf8ToWide(resolvePathUtf8(pathUtf8));
+}
+
 std::string vkToKeyName(int vk) {
-    if (vk == VK_LCONTROL || vk == VK_RCONTROL) vk = VK_CONTROL;
-    else if (vk == VK_LMENU || vk == VK_RMENU)  vk = VK_MENU;
-    else if (vk == VK_LSHIFT || vk == VK_RSHIFT) vk = VK_SHIFT;
-    else if (vk == VK_RWIN)                     vk = VK_LWIN;
+    if (vk == KeyCode::LControl || vk == KeyCode::RControl) vk = KeyCode::Control;
+    else if (vk == KeyCode::LAlt || vk == KeyCode::RAlt)    vk = KeyCode::Alt;
+    else if (vk == KeyCode::LShift || vk == KeyCode::RShift) vk = KeyCode::Shift;
+    else if (vk == KeyCode::RSuper)                         vk = KeyCode::Super;
     for (const auto& r : kSpecialKeys) {
         if (r.vk == vk) return r.name;
     }
     if ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9')) return std::string(1, static_cast<char>(vk));
-    if (vk >= VK_F1 && vk <= VK_F12) return "F" + std::to_string(vk - VK_F1 + 1);
+    if (vk >= KeyCode::F1 && vk <= KeyCode::F12) return "F" + std::to_string(vk - KeyCode::F1 + 1);
     return "VK_" + std::to_string(vk);
 }
 
 int keyNameToVk(const std::string& raw) {
     std::string k = toLowerAscii(trimAscii(raw));
-    if (k == "grave") return VK_OEM_3;
+    if (k == "grave") return KeyCode::Grave;
+    if (k == "opt" || k == "option") return KeyCode::Alt;
+    if (k == "cmd" || k == "command" || k == "super") return KeyCode::Super;
     for (const auto& r : kSpecialKeys) {
         if (k == r.alias1 || (r.alias2 && k == r.alias2)) return r.vk;
     }
@@ -68,7 +100,7 @@ int keyNameToVk(const std::string& raw) {
     if (k.size() == 1 && k[0] >= '0' && k[0] <= '9') return static_cast<int>(k[0]);
     if (k.size() >= 2 && k[0] == 'f') {
         int n = std::atoi(k.c_str() + 1);
-        if (n >= 1 && n <= 12) return VK_F1 + (n - 1);
+        if (n >= 1 && n <= 12) return KeyCode::F1 + (n - 1);
     }
     if (k.rfind("vk_", 0) == 0) {
         int n = std::atoi(k.c_str() + 3);
@@ -86,8 +118,21 @@ std::string formatShortcut(const std::vector<int>& vks) {
     return out.empty() ? "Ctrl" : out;
 }
 
+std::string getDefaultConfigPathUtf8() {
+    auto p = (fsPathFromUtf8(platform::getUserDataDirUtf8()) / "config.json").make_preferred();
+    return pathToUtf8(p);
+}
+
 std::wstring getDefaultConfigPath() {
-    return getExeDirW() + L"\\config.json";
+    return utf8ToWide(getDefaultConfigPathUtf8());
+}
+
+bool loadConfigUtf8(const std::string& pathUtf8, AppConfig& cfg) {
+    return loadConfig(utf8ToWide(pathUtf8), cfg);
+}
+
+bool saveConfigUtf8(const std::string& pathUtf8, const AppConfig& cfg) {
+    return saveConfig(utf8ToWide(pathUtf8), cfg);
 }
 
 bool loadConfig(const std::wstring& path, AppConfig& cfg) {

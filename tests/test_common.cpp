@@ -1,12 +1,17 @@
 #include "test_harness.h"
 
 #include "common/config.h"
+#include "common/fs_utils.h"
 #include "common/i18n.h"
 #include "common/json_lite.h"
+#include "common/key_codes.h"
 #include "common/startup.h"
 #include "common/types.h"
 #include "common/utf8.h"
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
 #include <fstream>
 #include <string>
 
@@ -27,6 +32,22 @@ void testJson() {
     JsonValue roundtrip;
     EXPECT_TRUE(JsonValue::parse(v.dump(2), roundtrip));
     EXPECT_EQ(roundtrip.get("zh").asString(), v.get("zh").asString());
+
+    // Portable UTF-8 <-> wide / UTF-16LE / UTF-16 span round-trip (including supplementary plane emoji!)
+    const std::string mixed = "Hi \xE6\xB5\x8B\xE8\xAF\x95 \xF0\x9F\x9A\x80!"; // "Hi 测试 🚀!"
+    EXPECT_EQ(wideToUtf8(utf8ToWide(mixed)), mixed);
+    auto u16le = utf8ToUtf16LeBytes(mixed);
+    EXPECT_EQ(utf16LeToUtf8(u16le.data(), u16le.size()), mixed);
+    uint32_t s16 = 0, l16 = 0;
+    utf8SpanToUtf16Span(mixed, 10, 4, s16, l16); // 🚀 is 4 UTF-8 bytes -> 2 UTF-16 code units
+    EXPECT_EQ(s16, 6u);
+    EXPECT_EQ(l16, 2u);
+
+    // Cross-platform macOS modifier aliases
+    EXPECT_EQ(keyNameToVk("cmd"), KeyCode::Super);
+    EXPECT_EQ(keyNameToVk("command"), KeyCode::Super);
+    EXPECT_EQ(keyNameToVk("option"), KeyCode::Alt);
+    EXPECT_EQ(keyNameToVk("opt"), KeyCode::Alt);
 }
 
 void testI18nAndDefaults() {
@@ -106,7 +127,7 @@ void testMultilingualConfigRoundTrip() {
 
     std::wstring legacyPath = tmpDir + L"hoverdict_test_legacy_cfg.json";
     {
-        std::ofstream ofs(legacyPath, std::ios::binary);
+        std::ofstream ofs(fsPathFromWide(legacyPath), std::ios::binary);
         ofs << R"({"enabled":true,"target_language":"Simplified Chinese","dictionaries":["dicts/ecdict.hdict"]})";
     }
     AppConfig legacy;
@@ -114,8 +135,8 @@ void testMultilingualConfigRoundTrip() {
     EXPECT_TRUE(legacy.onboardingCompleted);
     EXPECT_EQ(legacy.uiLanguage, std::string("auto"));
 
-    DeleteFileW(cfgPath.c_str());
-    DeleteFileW(legacyPath.c_str());
+    removeFileIfExistsW(cfgPath);
+    removeFileIfExistsW(legacyPath);
 }
 
 void testStartupConfigAndRegistry() {
@@ -142,7 +163,7 @@ void testStartupConfigAndRegistry() {
     EXPECT_TRUE(!in.startMinimized);
 
     {
-        std::ofstream ofs(cfgPath, std::ios::binary | std::ios::trunc);
+        std::ofstream ofs(fsPathFromWide(cfgPath), std::ios::binary | std::ios::trunc);
         ofs << R"({"enabled":true,"hold_ms":200})";
     }
     AppConfig legacy;
@@ -151,7 +172,7 @@ void testStartupConfigAndRegistry() {
     EXPECT_TRUE(loadConfig(cfgPath, legacy));
     EXPECT_TRUE(!legacy.launchAtStartup);
     EXPECT_TRUE(!legacy.startMinimized);
-    DeleteFileW(cfgPath.c_str());
+    removeFileIfExistsW(cfgPath);
 
     EXPECT_EQ(buildStartupCommand(L"C:\\Program Files\\HoverDict\\HoverDict.exe"),
               std::wstring(L"\"C:\\Program Files\\HoverDict\\HoverDict.exe\""));
@@ -167,6 +188,7 @@ void testStartupConfigAndRegistry() {
     EXPECT_TRUE(!resolveStartMinimized(true, false, false, true));
     EXPECT_TRUE(!resolveStartMinimized(false, true, false, true));
 
+#ifdef _WIN32
     const wchar_t* testRunKey = L"Software\\HoverDict_UnitTest_Startup\\Run";
     const wchar_t* testAppKey = L"Software\\HoverDict_UnitTest_Startup\\Approved";
     const wchar_t* testVal = L"HoverDictTest";
@@ -210,4 +232,10 @@ void testStartupConfigAndRegistry() {
     EXPECT_TRUE(!readStartupCommandFromReg(testRunKey, testVal, readCmd));
 
     RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\HoverDict_UnitTest_Startup");
+#elif defined(__APPLE__)
+    std::string plist = buildMacLaunchAgentPlist("com.hoverdict.app", "/Applications/HoverDict.app/Contents/MacOS/HoverDict");
+    EXPECT_TRUE(plist.find("<string>com.hoverdict.app</string>") != std::string::npos);
+    EXPECT_TRUE(plist.find("/Applications/HoverDict.app/Contents/MacOS/HoverDict") != std::string::npos);
+    EXPECT_TRUE(plist.find("<key>RunAtLoad</key>") != std::string::npos);
+#endif
 }

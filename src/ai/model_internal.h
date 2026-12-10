@@ -1,17 +1,11 @@
 #pragma once
 
+#include "common/fs_utils.h"
 #include "common/utf8.h"
 
-#include <windows.h>
 #include <string>
 
 namespace hoverdict::model_detail {
-
-inline bool dirExistsW(const std::wstring& path) {
-    if (path.empty()) return false;
-    DWORD attr = GetFileAttributesW(path.c_str());
-    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
-}
 
 inline std::string normalizePathForCompare(const std::string& p) {
     std::string out = toLowerAscii(trimAscii(p));

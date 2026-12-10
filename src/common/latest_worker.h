@@ -1,7 +1,6 @@
 #pragma once
 
-#include <windows.h>
-#include <objbase.h>
+#include "platform/platform.h"
 
 #include <atomic>
 #include <condition_variable>
@@ -23,7 +22,7 @@ public:
         stop();
         stop_.store(false, std::memory_order_release);
         thread_ = std::thread([this, handler = std::move(handler), comMta]() {
-            if (comMta) CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            platform::ScopedThreadInit threadInit(comMta);
             while (true) {
                 Job job;
                 {
@@ -37,7 +36,6 @@ public:
                 }
                 handler(job, stop_);
             }
-            if (comMta) CoUninitialize();
         });
     }
 

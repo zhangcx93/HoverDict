@@ -2,7 +2,8 @@ param(
     [string]$Config = "Release",
     [switch]$RunTests,
     [switch]$RunQa,
-    [switch]$Clean
+    [switch]$Clean,
+    [switch]$CoreOnly
 )
 
 $ErrorActionPreference = "Stop"
@@ -38,17 +39,18 @@ $vsPath = & $vswhere -products * -latest -property installationPath
 if (-not $vsPath) { throw "Visual Studio / Build Tools not found." }
 $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
 
+$appFlag = if ($CoreOnly) { "OFF" } else { "ON" }
 $buildFlags = if ($Clean) { " --clean-first" } else { "" }
-$cmd = "`"$vcvars`" && cmake -S `"$Root`" -B `"$BuildDir`" -G `"NMake Makefiles`" -DCMAKE_BUILD_TYPE=$Config && cmake --build `"$BuildDir`"$buildFlags"
+$cmd = "`"$vcvars`" && cmake -S `"$Root`" -B `"$BuildDir`" -G `"NMake Makefiles`" -DCMAKE_BUILD_TYPE=$Config -DHOVERDICT_BUILD_APP=$appFlag && cmake --build `"$BuildDir`"$buildFlags"
 if ($RunTests) {
-    $cmd += " && `"$BuildDir\hoverdict_tests.exe`""
+    $cmd += " && ctest --test-dir `"$BuildDir`" --output-on-failure -V"
 }
 
 cmd /c $cmd
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $exe = Join-Path $BuildDir "HoverDict.exe"
-if (Test-Path $exe) {
+if (-not $CoreOnly -and (Test-Path $exe)) {
     $relDir = Join-Path $Root "release"
     if (Test-Path $relDir) {
         Stop-RunningHoverDict

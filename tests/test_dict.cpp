@@ -67,7 +67,7 @@ void testStarDictAndMdxRoundTrip() {
 
         std::string def = "adj. fleeting; short-lived";
         {
-            std::ofstream df(dict, std::ios::binary);
+            std::ofstream df(fsPathFromWide(dict), std::ios::binary);
             df.write(def.data(), static_cast<std::streamsize>(def.size()));
         }
         {
@@ -76,11 +76,11 @@ void testStarDictAndMdxRoundTrip() {
             ib.insert(ib.end(), w, w + std::strlen(w) + 1);
             writeBE32(ib, 0);
             writeBE32(ib, static_cast<uint32_t>(def.size()));
-            std::ofstream xf(idx, std::ios::binary);
+            std::ofstream xf(fsPathFromWide(idx), std::ios::binary);
             xf.write(reinterpret_cast<const char*>(ib.data()), static_cast<std::streamsize>(ib.size()));
         }
         {
-            std::ofstream f(ifo);
+            std::ofstream f(fsPathFromWide(ifo));
             f << "StarDict's dict ifo file\nversion=2.4.2\nwordcount=1\nidxfilesize=18\n"
               << "bookname=UnitTestSD\nsametypesequence=m\n";
         }
@@ -93,9 +93,9 @@ void testStarDictAndMdxRoundTrip() {
         EXPECT_TRUE(!e.senses.empty());
         EXPECT_EQ(e.senses[0].pos, std::string("adj."));
 
-        DeleteFileW(ifo.c_str());
-        DeleteFileW(idx.c_str());
-        DeleteFileW(dict.c_str());
+        removeFileIfExistsW(ifo);
+        removeFileIfExistsW(idx);
+        removeFileIfExistsW(dict);
     }
 
     // 2) MDict v2.0 (.mdx) zlib round-trip (including @@@LINK redirect)
@@ -113,9 +113,8 @@ void testStarDictAndMdxRoundTrip() {
             return blk;
         };
 
-        std::wstring xmlW = L"<Dictionary GeneratedByEngineVersion=\"2.0\" Encoding=\"UTF-8\" Encrypted=\"0\" Title=\"UnitTestMDX\" />";
-        std::vector<uint8_t> hdrBytes(xmlW.size() * 2);
-        std::memcpy(hdrBytes.data(), xmlW.data(), hdrBytes.size());
+        std::vector<uint8_t> hdrBytes = utf8ToUtf16LeBytes(
+            "<Dictionary GeneratedByEngineVersion=\"2.0\" Encoding=\"UTF-8\" Encrypted=\"0\" Title=\"UnitTestMDX\" />");
 
         std::string rec0 = "<div>n. fleeting beauty</div>";
         std::string rec1 = "@@@LINK=ephemeral";
@@ -171,7 +170,7 @@ void testStarDictAndMdxRoundTrip() {
         mdx.insert(mdx.end(), recBlk.begin(), recBlk.end());
 
         {
-            std::ofstream mf(mdxPath, std::ios::binary);
+            std::ofstream mf(fsPathFromWide(mdxPath), std::ios::binary);
             mf.write(reinterpret_cast<const char*>(mdx.data()), static_cast<std::streamsize>(mdx.size()));
         }
 
@@ -183,7 +182,7 @@ void testStarDictAndMdxRoundTrip() {
         EXPECT_TRUE(!e.senses.empty());
         EXPECT_EQ(e.senses[0].pos, std::string("n."));
 
-        DeleteFileW(mdxPath.c_str());
+        removeFileIfExistsW(mdxPath);
     }
 }
 
@@ -194,9 +193,9 @@ void testRealHdictIfPresent() {
     std::string root = ".";
 #endif
     std::string pathUtf8 = root + "/release/dicts/ecdict.hdict";
-    if (GetFileAttributesW(utf8ToWide(pathUtf8).c_str()) == INVALID_FILE_ATTRIBUTES) {
+    if (!fileExistsUtf8(pathUtf8)) {
         pathUtf8 = root + "/build/dicts/ecdict.hdict";
-        if (GetFileAttributesW(utf8ToWide(pathUtf8).c_str()) == INVALID_FILE_ATTRIBUTES) return;
+        if (!fileExistsUtf8(pathUtf8)) return;
     }
 
     DictManager mgr;
@@ -254,7 +253,7 @@ void testDictDownloaderBuilders() {
     std::wstring csvPath = tmpDir + L"hoverdict_test_ecdict.csv";
     std::wstring ecHdict = tmpDir + L"hoverdict_test_ecdict.hdict";
     {
-        std::ofstream ofs(csvPath, std::ios::binary);
+        std::ofstream ofs(fsPathFromWide(csvPath), std::ios::binary);
         ofs << "word,phonetic,definition,translation,pos,collins,oxford,tag,bnc,frq,exchange,detail,audio\n";
         ofs << "resilient,r\xC9\xAA'z\xC9\xAAlj\xC9\x99nt,\"a. recovering readily from adversity\",\"a. \xE6\x9C\x89\xE5\xBC\xB9\xE6\x80\xA7\xE7\x9A\x84\\na. \xE6\x9C\x89\xE9\x9F\xA7\xE6\x80\xA7\xE7\x9A\x84\",a:100,3,1,toefl gre,5000,4000,,,\n";
     }
@@ -326,8 +325,8 @@ void testDictDownloaderBuilders() {
         EXPECT_EQ(borrowed.source, std::string("Custom-NoPhon"));
         EXPECT_TRUE(!borrowed.phonetic.empty());
     }
-    DeleteFileW(legacyCeHdict.c_str());
-    DeleteFileW(noPhonDict.c_str());
+    removeFileIfExistsW(legacyCeHdict);
+    removeFileIfExistsW(noPhonDict);
 
     // Comprehensive Pinyin tone-mark conversion & multilingual phonetic display tests
     {
@@ -403,10 +402,10 @@ void testDictDownloaderBuilders() {
         EXPECT_TRUE(dm.lookup("\xC3\x87\xC3\xB6z\xC3\xBCmleme").found);
     }
 
-    DeleteFileW(csvPath.c_str());
-    DeleteFileW(ecHdict.c_str());
-    DeleteFileW(ceHdict.c_str());
-    DeleteFileW(trHdict.c_str());
+    removeFileIfExistsW(csvPath);
+    removeFileIfExistsW(ecHdict);
+    removeFileIfExistsW(ceHdict);
+    removeFileIfExistsW(trHdict);
 
     const auto& cat = getOfficialDictCatalog();
     EXPECT_TRUE(cat.size() >= 35);

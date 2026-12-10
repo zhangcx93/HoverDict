@@ -1,6 +1,7 @@
 #include "dict/mdx_reader.h"
 #include "dict/dict_codec.h"
 #include "dict/hdict_reader.h"
+#include "common/fs_utils.h"
 #include "common/log.h"
 #include "common/utf8.h"
 
@@ -149,7 +150,7 @@ bool MdxReader::open(const std::wstring& mdxPath) {
     cache_.clear();
     path_ = mdxPath;
 
-    std::ifstream f(mdxPath, std::ios::binary);
+    std::ifstream f(fsPathFromWide(mdxPath), std::ios::binary);
     if (!f.is_open()) return false;
 
     uint8_t hdrLenBuf[4]{};
@@ -161,11 +162,8 @@ bool MdxReader::open(const std::wstring& mdxPath) {
     if (!f.read(reinterpret_cast<char*>(hdrRaw.data()), hdrLen)) return false;
     f.seekg(4, std::ios::cur); // Skip 4-byte header Adler32
 
-    // Decode UTF-16LE XML header
-    std::wstring hdrW(hdrLen / 2, L'\0');
-    std::memcpy(hdrW.data(), hdrRaw.data(), (hdrLen / 2) * 2);
-    while (!hdrW.empty() && hdrW.back() == L'\0') hdrW.pop_back();
-    std::string xml = wideToUtf8(hdrW);
+    // Decode UTF-16LE XML header portably (independent of sizeof(wchar_t))
+    std::string xml = utf16LeToUtf8(hdrRaw.data(), hdrLen);
 
     std::string verStr = parseXmlAttr(xml, "GeneratedByEngineVersion");
     isV2_ = ((verStr.empty() ? 2.0 : std::atof(verStr.c_str())) >= 2.0);
@@ -273,9 +271,7 @@ bool MdxReader::open(const std::wstring& mdxPath) {
             if (isUtf16_) {
                 size_t start = p;
                 while (p + 1 < decomp.size() && !(decomp[p] == 0 && decomp[p + 1] == 0)) p += 2;
-                std::wstring w((p - start) / 2, L'\0');
-                if (!w.empty()) std::memcpy(w.data(), decomp.data() + start, w.size() * 2);
-                word = wideToUtf8(w);
+                word = utf16LeToUtf8(decomp.data() + start, p - start);
                 p += 2;
             } else {
                 size_t start = p;
@@ -340,7 +336,7 @@ bool MdxReader::readRecordBlock(size_t blockIdx, std::vector<uint8_t>& outBlock)
     {
         std::lock_guard<std::mutex> lock(ioMu_);
         const auto& rbi = recordBlocks_[blockIdx];
-        std::ifstream f(path_, std::ios::binary);
+        std::ifstream f(fsPathFromWide(path_), std::ios::binary);
         if (!f.is_open()) return false;
         f.seekg(static_cast<std::streamoff>(rbi.compOffset), std::ios::beg);
         comp.resize(static_cast<size_t>(rbi.compSize));
@@ -360,11 +356,7 @@ bool MdxReader::readRecordBlock(size_t blockIdx, std::vector<uint8_t>& outBlock)
 
 std::string MdxReader::decodeRecordText(const uint8_t* data, size_t len) const {
     if (isUtf16_) {
-        size_t chars = len / 2;
-        std::wstring w(chars, L'\0');
-        if (chars > 0) std::memcpy(w.data(), data, chars * 2);
-        while (!w.empty() && w.back() == L'\0') w.pop_back();
-        return wideToUtf8(w);
+        return utf16LeToUtf8(data, len);
     }
     while (len > 0 && data[len - 1] == 0) --len;
     return std::string(reinterpret_cast<const char*>(data), len);

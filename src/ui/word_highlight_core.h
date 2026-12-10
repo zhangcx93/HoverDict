@@ -60,6 +60,18 @@ struct PointF {
     float y = 0.0f;
 };
 
+// Platform-neutral structural window anchor captured alongside a highlighted word
+// (HWND on Windows, CGWindowID / active app PID on macOS).
+struct WordHighlightAnchor {
+    uintptr_t targetRootHandle = 0;
+    RectI initialWindowRect{};
+    bool hasInitialWindowRect = false;
+    bool isFullscreenApp = false;
+    uintptr_t initialForegroundHandle = 0;
+    bool preferDxgiWatch = false;
+    bool enableContentWatch = true;
+};
+
 // Deterministic organic chisel-tip highlighter marker geometry in local surface DIPs.
 // Surface bounds include full safety padding for slant overhang, soft feathered ink bleed,
 // and the tapered natural baseline accent stroke.

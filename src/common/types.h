@@ -8,6 +8,11 @@
 
 namespace hoverdict {
 
+struct PointI {
+    int x = 0;
+    int y = 0;
+};
+
 struct RectI {
     int left = 0;
     int top = 0;

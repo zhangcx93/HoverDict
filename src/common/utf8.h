@@ -1,49 +1,14 @@
 #pragma once
 
-#include <windows.h>
+#include "platform/platform.h"
+
 #include <algorithm>
 #include <cctype>
+#include <cstdint>
 #include <string>
 #include <vector>
 
 namespace hoverdict {
-
-inline std::wstring utf8ToWide(const std::string& s) {
-    if (s.empty()) return {};
-    int len = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    if (len <= 0) return {};
-    std::wstring out(static_cast<size_t>(len), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), len);
-    return out;
-}
-
-inline std::string wideToUtf8(const std::wstring& w) {
-    if (w.empty()) return {};
-    int len = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
-    if (len <= 0) return {};
-    std::string out(static_cast<size_t>(len), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), out.data(), len, nullptr, nullptr);
-    return out;
-}
-
-inline std::string trimAscii(const std::string& s) {
-    size_t a = 0;
-    while (a < s.size() && static_cast<unsigned char>(s[a]) <= 0x20) ++a;
-    size_t b = s.size();
-    while (b > a && static_cast<unsigned char>(s[b - 1]) <= 0x20) --b;
-    return s.substr(a, b - a);
-}
-
-inline std::string toLowerAscii(std::string s) {
-    for (char& c : s) {
-        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-    }
-    return s;
-}
-
-inline bool isAsciiAlpha(char c) {
-    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
-}
 
 inline uint32_t decodeUtf8Codepoint(const std::string& s, size_t& pos) {
     if (pos >= s.size()) return 0;
@@ -99,6 +64,132 @@ inline void encodeUtf8Codepoint(uint32_t cp, std::string& out) {
         out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
         out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
     }
+}
+
+// Pure portable UTF-8 <-> std::wstring conversion (UTF-16 on Windows, UTF-32 on macOS/POSIX).
+inline std::wstring utf8ToWide(const std::string& s) {
+    if (s.empty()) return {};
+    std::wstring out;
+    out.reserve(s.size());
+    size_t pos = 0;
+    while (pos < s.size()) {
+        uint32_t cp = decodeUtf8Codepoint(s, pos);
+        if constexpr (sizeof(wchar_t) == 2) {
+            if (cp <= 0xFFFF) {
+                out.push_back(static_cast<wchar_t>(cp));
+            } else if (cp <= 0x10FFFF) {
+                uint32_t v = cp - 0x10000;
+                out.push_back(static_cast<wchar_t>(0xD800 + (v >> 10)));
+                out.push_back(static_cast<wchar_t>(0xDC00 + (v & 0x3FF)));
+            } else {
+                out.push_back(static_cast<wchar_t>(0xFFFD));
+            }
+        } else {
+            out.push_back(static_cast<wchar_t>(cp));
+        }
+    }
+    return out;
+}
+
+inline std::string wideToUtf8(const std::wstring& w) {
+    if (w.empty()) return {};
+    std::string out;
+    out.reserve(w.size() * 2);
+    for (size_t i = 0; i < w.size(); ++i) {
+        if constexpr (sizeof(wchar_t) == 2) {
+            uint32_t u = static_cast<uint16_t>(w[i]);
+            if (u >= 0xD800 && u <= 0xDBFF && i + 1 < w.size()) {
+                uint32_t low = static_cast<uint16_t>(w[i + 1]);
+                if (low >= 0xDC00 && low <= 0xDFFF) {
+                    uint32_t cp = 0x10000 + (((u - 0xD800) << 10) | (low - 0xDC00));
+                    encodeUtf8Codepoint(cp, out);
+                    ++i;
+                    continue;
+                }
+            }
+            encodeUtf8Codepoint(u, out);
+        } else {
+            encodeUtf8Codepoint(static_cast<uint32_t>(w[i]), out);
+        }
+    }
+    return out;
+}
+
+// Explicit binary UTF-16LE <-> UTF-8 helpers (independent of host sizeof(wchar_t)).
+inline std::string utf16LeToUtf8(const uint8_t* bytes, size_t byteLen) {
+    if (!bytes || byteLen < 2) return {};
+    size_t units = byteLen / 2;
+    while (units > 0) {
+        uint16_t last = static_cast<uint16_t>(bytes[(units - 1) * 2] | (bytes[(units - 1) * 2 + 1] << 8));
+        if (last == 0) --units;
+        else break;
+    }
+    std::string out;
+    out.reserve(units * 2);
+    for (size_t i = 0; i < units; ++i) {
+        uint32_t u = static_cast<uint16_t>(bytes[i * 2] | (bytes[i * 2 + 1] << 8));
+        if (u >= 0xD800 && u <= 0xDBFF && i + 1 < units) {
+            uint32_t low = static_cast<uint16_t>(bytes[(i + 1) * 2] | (bytes[(i + 1) * 2 + 1] << 8));
+            if (low >= 0xDC00 && low <= 0xDFFF) {
+                uint32_t cp = 0x10000 + (((u - 0xD800) << 10) | (low - 0xDC00));
+                encodeUtf8Codepoint(cp, out);
+                ++i;
+                continue;
+            }
+        }
+        encodeUtf8Codepoint(u, out);
+    }
+    return out;
+}
+
+inline std::vector<uint8_t> utf8ToUtf16LeBytes(const std::string& s) {
+    std::vector<uint8_t> out;
+    out.reserve(s.size() * 2);
+    auto pushU16 = [&](uint16_t u) {
+        out.push_back(static_cast<uint8_t>(u & 0xFF));
+        out.push_back(static_cast<uint8_t>((u >> 8) & 0xFF));
+    };
+    size_t pos = 0;
+    while (pos < s.size()) {
+        uint32_t cp = decodeUtf8Codepoint(s, pos);
+        if (cp <= 0xFFFF) {
+            pushU16(static_cast<uint16_t>(cp));
+        } else if (cp <= 0x10FFFF) {
+            uint32_t v = cp - 0x10000;
+            pushU16(static_cast<uint16_t>(0xD800 + (v >> 10)));
+            pushU16(static_cast<uint16_t>(0xDC00 + (v & 0x3FF)));
+        }
+    }
+    return out;
+}
+
+inline std::string trimAscii(const std::string& s) {
+    size_t a = 0;
+    while (a < s.size() && static_cast<unsigned char>(s[a]) <= 0x20) ++a;
+    size_t b = s.size();
+    while (b > a && static_cast<unsigned char>(s[b - 1]) <= 0x20) --b;
+    return s.substr(a, b - a);
+}
+
+inline std::string toLowerAscii(std::string s) {
+    for (char& c : s) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return s;
+}
+
+inline bool asciiCaseInsensitiveEquals(const std::string& a, const std::string& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        char ca = (a[i] >= 'A' && a[i] <= 'Z') ? static_cast<char>(a[i] - 'A' + 'a') : a[i];
+        char cb = (b[i] >= 'A' && b[i] <= 'Z') ? static_cast<char>(b[i] - 'A' + 'a') : b[i];
+        if (ca != cb) return false;
+    }
+    return true;
+}
+
+inline bool isAsciiAlpha(char c) {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
 }
 
 inline bool isAsciiLetterCp(uint32_t cp) {
@@ -177,13 +268,11 @@ inline uint32_t toLowerCodepoint(uint32_t cp, bool turkishMode = false) {
     if (cp == 0x0178) return 0x00FF;             // Ÿ -> ÿ
     if (cp == 0x011E) return 0x011F;             // Ğ -> ğ
     if (cp == 0x015E) return 0x015F;             // Ş -> ş
-    // Latin Extended-A standard even->odd pairs (0x0100..0x012E, 0x0132..0x0136, 0x014A..0x0176)
     if ((cp >= 0x0100 && cp <= 0x012E && (cp % 2 == 0)) ||
         (cp >= 0x0132 && cp <= 0x0136 && (cp % 2 == 0)) ||
         (cp >= 0x014A && cp <= 0x0176 && (cp % 2 == 0))) {
         return cp + 1;
     }
-    // Latin Extended-A odd->even pairs (0x0139..0x0147, 0x0179..0x017D)
     if ((cp >= 0x0139 && cp <= 0x0147 && (cp % 2 == 1)) ||
         (cp >= 0x0179 && cp <= 0x017D && (cp % 2 == 1))) {
         return cp + 1;
@@ -200,7 +289,6 @@ inline std::string toLowerUtf8(const std::string& s, bool turkishMode = false) {
     size_t pos = 0;
     while (pos < s.size()) {
         uint32_t cp = decodeUtf8Codepoint(s, pos);
-        // Handle decomposed İ (I + U+0307 combining dot above)
         if (cp == 'I' && pos + 1 < s.size() &&
             static_cast<unsigned char>(s[pos]) == 0xCC &&
             static_cast<unsigned char>(s[pos + 1]) == 0x87) {
@@ -301,46 +389,38 @@ inline bool hasTurkishSpecificChars(const std::string& s) {
     return false;
 }
 
-inline std::wstring getExeDirW() {
-    std::wstring buf(MAX_PATH, L'\0');
-    for (;;) {
-        DWORD n = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
-        if (n == 0) return L".";
-        if (n < buf.size() - 1 || buf.size() >= 32768) {
-            buf.resize(n);
-            break;
-        }
-        buf.resize(buf.size() * 2);
-    }
-    size_t pos = buf.find_last_of(L"\\/");
-    if (pos != std::wstring::npos) buf.resize(pos);
-    return buf;
-}
-
 inline std::string getExeDirUtf8() {
-    return wideToUtf8(getExeDirW());
+    return platform::getExeDirUtf8();
 }
 
-inline std::wstring resolvePathW(const std::string& pathUtf8) {
-    if (pathUtf8.empty()) return {};
-    std::wstring w = utf8ToWide(pathUtf8);
-    if ((w.size() >= 2 && w[1] == L':') || (w.size() >= 2 && w[0] == L'\\' && w[1] == L'\\')) {
-        return w;
-    }
-    return getExeDirW() + L"\\" + w;
+inline std::wstring getExeDirW() {
+    return utf8ToWide(getExeDirUtf8());
 }
 
-// Convert UTF-8 byte offset/length to UTF-16 code unit offset/length (for DirectWrite)
+// Resolves relative config/asset paths against user data dir (and falls back to bundled resource dir on macOS).
+std::string resolvePathUtf8(const std::string& pathUtf8);
+std::wstring resolvePathW(const std::string& pathUtf8);
+
+// Convert UTF-8 byte offset/length to UTF-16 code unit offset/length (for DirectWrite / NSString / CoreText).
 inline void utf8SpanToUtf16Span(const std::string& utf8, size_t byteStart, size_t byteLen,
                                 uint32_t& outStart16, uint32_t& outLen16) {
     if (byteStart > utf8.size()) byteStart = utf8.size();
     if (byteStart + byteLen > utf8.size()) byteLen = utf8.size() - byteStart;
-    outStart16 = (byteStart == 0)
-        ? 0u
-        : static_cast<uint32_t>(MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(byteStart), nullptr, 0));
-    outLen16 = (byteLen == 0)
-        ? 0u
-        : static_cast<uint32_t>(MultiByteToWideChar(CP_UTF8, 0, utf8.data() + byteStart, static_cast<int>(byteLen), nullptr, 0));
+
+    uint32_t s16 = 0;
+    size_t pos = 0;
+    while (pos < byteStart) {
+        uint32_t cp = decodeUtf8Codepoint(utf8, pos);
+        s16 += (cp > 0xFFFF) ? 2u : 1u;
+    }
+    uint32_t l16 = 0;
+    const size_t end = byteStart + byteLen;
+    while (pos < end) {
+        uint32_t cp = decodeUtf8Codepoint(utf8, pos);
+        l16 += (cp > 0xFFFF) ? 2u : 1u;
+    }
+    outStart16 = s16;
+    outLen16 = l16;
 }
 
 inline std::string base64Encode(const uint8_t* data, size_t len) {

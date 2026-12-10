@@ -1,0 +1,103 @@
+#pragma once
+
+#include "common/key_codes.h"
+#include "common/types.h"
+
+#include <cstdint>
+
+namespace hoverdict {
+
+enum class HookEventKind : uint8_t {
+    Prefetch = 0,
+    CancelPrefetch,
+    Trigger,
+    Dismiss,
+    Wheel,
+    RegionUpdate,
+    RegionCommit,
+    RegionCancel,
+    SnipStart
+};
+
+enum class DismissReason : uint32_t {
+    AutoLeave = 0,
+    Escape = 1,
+    ClickOutside = 2
+};
+
+struct HookEvent {
+    HookEventKind kind = HookEventKind::Dismiss;
+    PointI point{};                              // Used by Prefetch, Trigger
+    RectI rect{};                                // Used by RegionUpdate, RegionCommit
+    DismissReason dismissReason = DismissReason::AutoLeave; // Used by Dismiss
+    int wheelDelta = 0;                          // Used by Wheel
+};
+
+enum class MouseButton : uint8_t {
+    None = 0,
+    Left,
+    Right,
+    Middle,
+    X1,
+    X2
+};
+
+enum class MouseEventKind : uint8_t {
+    Move = 0,
+    ButtonDown,
+    ButtonUp,
+    Wheel
+};
+
+struct KeyEvent {
+    int keyCode = 0; // Platform-neutral hoverdict::KeyCode
+    bool isDown = false;
+};
+
+struct MouseEvent {
+    MouseEventKind kind = MouseEventKind::Move;
+    MouseButton button = MouseButton::None;
+    PointI point{};
+    int wheelDelta = 0;
+};
+
+struct HookConfig {
+    bool enabled = true;
+    int holdMs = 200;
+    bool prefetchOnPress = true;
+    bool autoDismissOnLeave = true;
+    uint8_t targetVks[8]{};
+    uint8_t targetCount = 0;
+
+    // Region / paragraph translation triggers (0ms hold delay)
+    bool paragraphEnabled = true;
+    uint8_t paraDragBtnVk = 0;      // KeyCode::XButton2 / XButton1 / MButton / RButton (0 = off)
+    uint8_t paraDragModVks[4]{};    // Optional modifiers required at button-down (e.g. Alt+RightDrag)
+    uint8_t paraDragModCount = 0;
+    uint8_t paraShortcutVks[8]{};   // Instant keyboard snip trigger (e.g. Ctrl+Shift+Q)
+    uint8_t paraShortcutCount = 0;
+};
+
+struct PopupSnapshot {
+    bool visible = false;
+    uint64_t showGeneration = 0;
+    RectI cardRect{};
+    RectI anchorWordRect{};
+    bool pinned = false;
+    bool requireEnterBeforeAutoLeave = false;
+};
+
+struct HotkeyOps {
+    uint64_t (*nowTickMs)(void* ctx) = nullptr;
+    bool (*isVkPhysicallyDown)(void* ctx, int canonicalVk) = nullptr;
+    PointI (*getCursorPos)(void* ctx) = nullptr;
+    void (*postEvent)(void* ctx, const HookEvent& ev) = nullptr;
+    void (*setHoldTimer)(void* ctx, uint32_t delayMs) = nullptr;
+    void (*killHoldTimer)(void* ctx) = nullptr;
+    bool (*readPopupSnapshot)(void* ctx, PopupSnapshot& out) = nullptr;
+    uint32_t (*getDpiAtPoint)(void* ctx, PointI pt) = nullptr;
+    void (*replayMouseClick)(void* ctx, int mouseVk) = nullptr;
+    void* ctx = nullptr;
+};
+
+} // namespace hoverdict

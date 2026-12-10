@@ -1,6 +1,9 @@
 #pragma once
 
-#include <windows.h>
+#include "common/fs_utils.h"
+#include "common/utf8.h"
+
+#include <filesystem>
 #include <iostream>
 #include <string>
 
@@ -22,9 +25,17 @@ extern int gFailures;
 } while (0)
 
 inline std::wstring tempTestDirW() {
-    wchar_t buf[MAX_PATH]{};
-    GetTempPathW(MAX_PATH, buf);
-    return std::wstring(buf);
+    std::error_code ec;
+    auto p = std::filesystem::temp_directory_path(ec);
+    std::wstring w = hoverdict::pathToWide(p);
+    if (!w.empty() && w.back() != L'\\' && w.back() != L'/') {
+#ifdef _WIN32
+        w.push_back(L'\\');
+#else
+        w.push_back(L'/');
+#endif
+    }
+    return w;
 }
 
 // Common (test_common.cpp)
@@ -46,7 +57,7 @@ void testCjkGlyphMatcherAndLookAlikes();
 void testMultilingualCodeMathAndFallbackOcr();
 void testScientificIdentifiersAndSentencePreservation();
 
-// AI & Runtime (test_ai_highlight.cpp, test_ai_runtime.cpp)
+// AI & Runtime (test_ai_highlight.cpp, test_ai_runtime.cpp, test_ollama.cpp)
 void testHighlightAndLlmParsing();
 void testMultilingualAiParsingAndHighlighting();
 void testContextualUiAndNonSentenceHandling();
@@ -68,5 +79,7 @@ void testParagraphSidePlacementAndConfig();
 void testTypographyInvariants();
 void testLayoutEngineInvariants();
 void testNonBlockingUiSourceInvariants();
+void testCrossPlatformSourceInvariants();
+void testPlatformAndVlmEncoder();
 void testWordHighlightCoreAndContentLoss();
 void testStreamingSseAndThinkFilter();

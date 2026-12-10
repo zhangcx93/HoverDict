@@ -1,11 +1,9 @@
 #include "capture/screen_capture.h"
+#include "platform/image_codec.h"
 
-#include <wincodec.h>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
-
-using Microsoft::WRL::ComPtr;
 
 namespace hoverdict {
 
@@ -241,61 +239,16 @@ void drawFocusBoxFrame(std::vector<uint8_t>& buf, int canvasW,
 
 bool encodeBgraBufferToJpeg(const std::vector<uint8_t>& buf, int dstW, int dstH,
                             int jpegQuality, std::vector<uint8_t>& outJpeg) {
-    outJpeg.clear();
-    if (dstW <= 0 || dstH <= 0 || buf.size() < static_cast<size_t>(dstW) * dstH * 4) return false;
-
-    ComPtr<IWICImagingFactory> wic;
-    ComPtr<IStream> stream;
-    ComPtr<IWICBitmapEncoder> encoder;
-    ComPtr<IWICBitmapFrameEncode> frame;
-    ComPtr<IPropertyBag2> props;
-    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic))) ||
-        FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &stream)) ||
-        FAILED(wic->CreateEncoder(GUID_ContainerFormatJpeg, nullptr, &encoder)) ||
-        FAILED(encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache)) ||
-        FAILED(encoder->CreateNewFrame(&frame, &props))) {
+    if (dstW <= 0 || dstH <= 0 || buf.size() < static_cast<size_t>(dstW) * dstH * 4) {
+        outJpeg.clear();
         return false;
     }
-
-    PROPBAG2 opt{};
-    opt.pstrName = const_cast<LPOLESTR>(L"ImageQuality");
-    VARIANT var{};
-    var.vt = VT_R4;
-    var.fltVal = std::clamp(static_cast<float>(jpegQuality) / 100.0f, 0.1f, 1.0f);
-    props->Write(1, &opt, &var);
-
-    WICPixelFormatGUID pf = GUID_WICPixelFormat24bppBGR;
-    if (FAILED(frame->Initialize(props.Get())) ||
-        FAILED(frame->SetSize(static_cast<UINT>(dstW), static_cast<UINT>(dstH))) ||
-        FAILED(frame->SetPixelFormat(&pf))) {
-        return false;
-    }
-
-    std::vector<uint8_t> bgr(static_cast<size_t>(dstW) * dstH * 3);
-    for (size_t i = 0, j = 0; i < static_cast<size_t>(dstW) * dstH * 4; i += 4, j += 3) {
-        bgr[j] = buf[i]; bgr[j + 1] = buf[i + 1]; bgr[j + 2] = buf[i + 2];
-    }
-    if (FAILED(frame->WritePixels(static_cast<UINT>(dstH), static_cast<UINT>(dstW * 3),
-                                  static_cast<UINT>(bgr.size()), bgr.data())) ||
-        FAILED(frame->Commit()) || FAILED(encoder->Commit())) {
-        return false;
-    }
-
-    STATSTG stat{};
-    if (FAILED(stream->Stat(&stat, STATFLAG_NONAME))) return false;
-    size_t sz = static_cast<size_t>(stat.cbSize.QuadPart);
-    outJpeg.resize(sz);
-    LARGE_INTEGER zero{};
-    stream->Seek(zero, STREAM_SEEK_SET, nullptr);
-    ULONG read = 0;
-    if (FAILED(stream->Read(outJpeg.data(), static_cast<ULONG>(sz), &read))) return false;
-    outJpeg.resize(read);
-    return !outJpeg.empty();
+    return platform::encodeBgraToJpeg(buf.data(), dstW, dstH, jpegQuality, outJpeg);
 }
 
 } // namespace
 
-bool ScreenCapture::encodeRoiWithCursorMarkerJpeg(const CapturedImage& img,
+bool IScreenCapture::encodeRoiWithCursorMarkerJpeg(const CapturedImage& img,
                                                   std::vector<uint8_t>& outJpeg,
                                                   int maxWidth,
                                                   int jpegQuality,
@@ -453,7 +406,7 @@ bool ScreenCapture::encodeRoiWithCursorMarkerJpeg(const CapturedImage& img,
     return encodeBgraBufferToJpeg(buf, mainW, totalH, jpegQuality, outJpeg);
 }
 
-bool ScreenCapture::encodeRegionJpeg(const CapturedImage& img,
+bool IScreenCapture::encodeRegionJpeg(const CapturedImage& img,
                                      std::vector<uint8_t>& outJpeg,
                                      int maxWidth,
                                      int maxHeight,

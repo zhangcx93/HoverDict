@@ -20,7 +20,7 @@ bool StarDictReader::open(const std::wstring& ifoPath) {
     dzChunkOffsets_.clear();
     plainFallbackBuf_.clear();
 
-    std::ifstream f(ifoPath);
+    std::ifstream f(fsPathFromWide(ifoPath));
     if (!f.is_open()) return false;
 
     std::string line;
@@ -108,7 +108,7 @@ bool StarDictReader::loadIdx(const std::wstring& idxPath, bool isGzip, int offse
 }
 
 bool StarDictReader::initDictZip(const std::wstring& dzPath) {
-    std::ifstream f(dzPath, std::ios::binary);
+    std::ifstream f(fsPathFromWide(dzPath), std::ios::binary);
     if (!f.is_open()) return false;
 
     uint8_t hdr[10]{};
@@ -181,7 +181,7 @@ bool StarDictReader::readRawRecord(uint64_t offset, uint32_t size, std::string& 
     std::lock_guard<std::mutex> lock(ioMu_);
 
     if (!isDictZip_) {
-        std::ifstream f(dictPath_, std::ios::binary);
+        std::ifstream f(fsPathFromWide(dictPath_), std::ios::binary);
         if (!f.is_open()) return false;
         f.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
         outData.resize(size);
@@ -199,7 +199,7 @@ bool StarDictReader::readRawRecord(uint64_t offset, uint32_t size, std::string& 
     size_t lastChunk  = static_cast<size_t>((offset + size - 1) / dzChunkLen_);
     if (lastChunk >= dzChunkSizes_.size()) return false;
 
-    std::ifstream f(dictPath_, std::ios::binary);
+    std::ifstream f(fsPathFromWide(dictPath_), std::ios::binary);
     if (!f.is_open()) return false;
 
     std::vector<uint8_t> combined;

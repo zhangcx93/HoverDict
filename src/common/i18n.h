@@ -75,6 +75,10 @@ enum class StrId : uint16_t {
 };
 
 const char* trUtf8(UiLang lang, StrId id);
+std::string trFmtUtf8(UiLang lang, StrId id,
+                      const std::string& a0,
+                      const std::string& a1 = "",
+                      const std::string& a2 = "");
 std::wstring trW(UiLang lang, StrId id);
 std::wstring trFmtW(UiLang lang, StrId id,
                     const std::wstring& a0,

@@ -6,7 +6,9 @@
 #include "ai/local_runtime.h"
 #include "ai/model_manager.h"
 #include "common/config.h"
+#include "common/fs_utils.h"
 #include "common/utf8.h"
+#include "platform/platform.h"
 
 #include <algorithm>
 #include <atomic>
@@ -21,7 +23,7 @@ using namespace hoverdict;
 void testAsyncHttpInstantCancel() {
     std::atomic<bool> cancel{ false };
     std::thread canceller([&cancel]() {
-        Sleep(40);
+        platform::sleepMs(40);
         cancel.store(true, std::memory_order_release);
     });
     auto t0 = std::chrono::steady_clock::now();
@@ -84,22 +86,22 @@ void testModelCatalogAndManager() {
 
     std::wstring tmpDir = tempTestDirW();
     std::wstring testDir = tmpDir + L"hoverdict_modelmgr_test";
-    CreateDirectoryW(testDir.c_str(), nullptr);
+    ensureDirRecursiveW(testDir);
 
     auto writeDummy = [](const std::wstring& p, size_t nBytes) {
-        std::ofstream f(p, std::ios::binary | std::ios::trunc);
+        std::ofstream f(fsPathFromWide(p), std::ios::binary | std::ios::trunc);
         std::string payload(nBytes, 'X');
         f.write(payload.data(), static_cast<std::streamsize>(payload.size()));
     };
 
-    writeDummy(testDir + L"\\Qwen3-VL-4B-Instruct-Q4_K_M.gguf", 4096);
-    writeDummy(testDir + L"\\mmproj-F16.gguf", 1024);
+    writeDummy(pathToWide(fsPathFromWide(testDir) / "Qwen3-VL-4B-Instruct-Q4_K_M.gguf"), 4096);
+    writeDummy(pathToWide(fsPathFromWide(testDir) / "mmproj-F16.gguf"), 1024);
 
-    std::wstring mtDir = testDir + L"\\hy-mt3-7b-q4_k_m";
-    CreateDirectoryW(mtDir.c_str(), nullptr);
-    writeDummy(mtDir + L"\\Hy-MT3-7B-Q4_K_M.gguf", 8192);
+    std::wstring mtDir = pathToWide(fsPathFromWide(testDir) / "hy-mt3-7b-q4_k_m");
+    ensureDirRecursiveW(mtDir);
+    writeDummy(pathToWide(fsPathFromWide(mtDir) / "Hy-MT3-7B-Q4_K_M.gguf"), 8192);
     {
-        std::ofstream mf(mtDir + L"\\model.json", std::ios::binary | std::ios::trunc);
+        std::ofstream mf(fsPathFromWide(mtDir) / "model.json", std::ios::binary | std::ios::trunc);
         mf << R"({"id":"hy-mt3-7b-q4_k_m","display_name":"Hy-MT3 7B","alias":"hy-mt3-7b","role":"translator","is_dedicated_mt":true,"source":"official","model_file":"Hy-MT3-7B-Q4_K_M.gguf","mmproj_file":""})";
     }
 
@@ -130,7 +132,7 @@ void testModelCatalogAndManager() {
     EXPECT_EQ(cfg.ai.managedLlama.port, 18080);
     EXPECT_EQ(cfg.ai.managedLlama.translatePort, 18081);
 
-    std::wstring cfgPath = testDir + L"\\test_cfg.json";
+    std::wstring cfgPath = pathToWide(fsPathFromWide(testDir) / "test_cfg.json");
     EXPECT_TRUE(saveConfig(cfgPath, cfg));
     AppConfig loaded;
     EXPECT_TRUE(loadConfig(cfgPath, loaded));
@@ -138,20 +140,20 @@ void testModelCatalogAndManager() {
     EXPECT_EQ(loaded.ai.activeVisionModelId, std::string("qwen3-vl-4b"));
     EXPECT_EQ(loaded.ai.activeTranslateModelId, std::string("hy-mt3-7b-q4_k_m"));
     EXPECT_TRUE(loaded.ai.translateIsDedicatedMt && loaded.ai.managedLlama == cfg.ai.managedLlama);
-    DeleteFileW(cfgPath.c_str());
+    removeFileIfExistsW(cfgPath);
 
     uint64_t freed = 0;
     EXPECT_TRUE(mgr.deleteModel("hy-mt3-7b-q4_k_m", true, &freed, err));
     EXPECT_EQ(freed, static_cast<uint64_t>(8192));
     EXPECT_TRUE(mgr.deleteModel(manId, false, &freed, err));
-    EXPECT_TRUE(GetFileAttributesW(extFile.c_str()) != INVALID_FILE_ATTRIBUTES);
+    EXPECT_TRUE(fileExistsW(extFile));
     EXPECT_TRUE(mgr.deleteModel("qwen3-vl-4b", true, &freed, err));
     EXPECT_EQ(freed, static_cast<uint64_t>(4096 + 1024));
     EXPECT_EQ(mgr.scanInstalledModels().size(), static_cast<size_t>(0));
 
-    DeleteFileW(extFile.c_str());
-    DeleteFileW((testDir + L"\\manual_models.json").c_str());
-    RemoveDirectoryW(testDir.c_str());
+    removeFileIfExistsW(extFile);
+    removeFileIfExistsW(pathToWide(fsPathFromWide(testDir) / "manual_models.json"));
+    removeEmptyDirW(testDir);
 }
 
 void testExclusiveProvidersAndHardwareAccel() {
@@ -256,7 +258,7 @@ void testExclusiveProvidersAndHardwareAccel() {
     EXPECT_EQ(loaded.ai.effectivePrimaryApiKey(), std::string("sk-test-123"));
 
     {
-        std::ofstream lf(cfgPath, std::ios::binary | std::ios::trunc);
+        std::ofstream lf(fsPathFromWide(cfgPath), std::ios::binary | std::ios::trunc);
         lf << R"({"ai":{"enabled":true,"mode":"local_vlm","endpoint":"http://127.0.0.1:11434/v1/chat/completions","model":"qwen2.5vl:3b","managed_llama":{"auto_start":false}}})";
     }
     AppConfig migrated;
@@ -264,7 +266,7 @@ void testExclusiveProvidersAndHardwareAccel() {
     EXPECT_TRUE(migrated.ai.effectiveProvider() == AiProvider::ExternalLocal);
     EXPECT_EQ(migrated.ai.externalEndpoint, std::string("http://127.0.0.1:11434/v1/chat/completions"));
     EXPECT_EQ(migrated.ai.externalModel, std::string("qwen2.5vl:3b"));
-    DeleteFileW(cfgPath.c_str());
+    removeFileIfExistsW(cfgPath);
 }
 
 void testNonBlockingRuntimeHelpers() {
@@ -276,8 +278,7 @@ void testNonBlockingRuntimeHelpers() {
     ml.accelDevice = "HTP0"; EXPECT_TRUE(!shouldProbeHardwareBeforeLaunch(ml, false));
     ml.accelDevice.clear();
 
-    EXPECT_EQ(LocalRuntimeManager::managedSubprocessPriorityClass(), static_cast<DWORD>(BELOW_NORMAL_PRIORITY_CLASS));
-
+#ifdef _WIN32
     {
         auto unpackEnv = [](const std::vector<wchar_t>& blk) {
             std::vector<std::wstring> out;
@@ -299,6 +300,15 @@ void testNonBlockingRuntimeHelpers() {
         EXPECT_EQ(itemsOvr.size(), static_cast<size_t>(2));
         EXPECT_TRUE(std::find(itemsOvr.begin(), itemsOvr.end(), L"GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1") == itemsOvr.end());
         EXPECT_TRUE(std::find(itemsOvr.begin(), itemsOvr.end(), L"ggml_vk_disable_host_visible_vidmem=0") != itemsOvr.end());
+    }
+#endif
+
+    // Verify Apple Metal GPU device parsing works cross-platform too
+    {
+        auto metalDevs = parseLlamaListDevicesOutput("Available devices:\n  Metal0: Apple M3 Max (36864 MiB)\n");
+        EXPECT_EQ(metalDevs.size(), static_cast<size_t>(1));
+        EXPECT_EQ(metalDevs[0].id, std::string("Metal0"));
+        EXPECT_TRUE(metalDevs[0].isGpu && !metalDevs[0].isNpu);
     }
 
     ml.accelMode = "auto";
@@ -324,7 +334,7 @@ void testNonBlockingRuntimeHelpers() {
 
     {
         std::atomic<bool> cancelWait{ false };
-        std::thread canceler([&]() { Sleep(35); cancelWait.store(true, std::memory_order_release); });
+        std::thread canceler([&]() { platform::sleepMs(35); cancelWait.store(true, std::memory_order_release); });
         auto tw0 = std::chrono::steady_clock::now();
         bool ok = LocalRuntimeManager::waitUntilHealthy(59127, 10000, &cancelWait);
         double waitMs = elapsedMs(tw0);

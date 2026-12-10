@@ -1,0 +1,109 @@
+#pragma once
+
+#include "app/ui_presenters.h"
+#include "capture/win/screen_capture_win.h"
+#include "common/types.h"
+#include "ui/word_highlight_core.h"
+#include "ui/win/word_highlight_renderer.h"
+#include "ui/win/word_highlight_watcher.h"
+
+#include <windows.h>
+
+#include <chrono>
+#include <cstdint>
+#include <string>
+
+namespace hoverdict {
+
+// Click-through, capture-excluded layered Direct2D overlay drawing a natural highlighter
+// stroke over the picked word, auto-removing itself when underlying screen content changes.
+class WordHighlightOverlay final : public IWordHighlightPresenter {
+public:
+    WordHighlightOverlay();
+    ~WordHighlightOverlay() override;
+
+    WordHighlightOverlay(const WordHighlightOverlay&) = delete;
+    WordHighlightOverlay& operator=(const WordHighlightOverlay&) = delete;
+
+    bool create(HINSTANCE hInst, ScreenCapture* capture = nullptr);
+    void destroy();
+
+    void showWord(uint64_t requestId,
+                  const RectI& wordRect,
+                  uint32_t dpi,
+                  const RectI& monitorRect,
+                  const WordBackdropStyle& backdrop,
+                  const WordContentSignature& signature,
+                  const WordHighlightAnchor& anchor,
+                  float fadeInMs,
+                  bool armed) override;
+
+    bool promoteOrAcknowledgeArmed(uint64_t requestId) override;
+    void cancelUnarmed(uint64_t requestId = 0) override;
+    void onPopupDismissed(bool quickFade) override;
+    void hideImmediate() override;
+    void handleDisplayOrDpiChange();
+
+    // Inspection & QA helpers
+    bool isVisible() const override { return phase_ != AnimPhase::Hidden; }
+    bool isArmed() const { return armed_; }
+    bool isExcludedFromCapture() const { return excludedFromCapture_; }
+    bool wasContentLost() const { return contentLost_; }
+    float currentAlpha() const { return alpha_; }
+    uint64_t activeRequestId() const override { return activeReqId_; }
+    RectI highlightedWordRect() const { return wordRect_; }
+    HWND hwnd() const { return hwnd_; }
+    void finishAnimationsNow();
+    bool saveSnapshotPng(const std::wstring& path, uint32_t backdropRgb = 0x181C26) const;
+    bool saveCompositeOnImagePng(const std::wstring& path, const CapturedImage& bgImg) const;
+
+private:
+    enum class AnimPhase : uint8_t { Hidden = 0, FadingIn, Steady, PostDismissHold, FadingOut };
+
+    static constexpr UINT_PTR kAnimTimerId  = 3101;
+    static constexpr UINT_PTR kWatchTimerId = 3102;
+    static constexpr UINT WM_APP_HIGHLIGHT_CONTENT_LOST = WM_APP + 160;
+    static constexpr UINT WM_APP_HIGHLIGHT_SAMPLE_LOCAL = WM_APP + 161;
+
+    LRESULT handleMessage(UINT msg, WPARAM wParam, LPARAM lParam);
+    void startAnimTimer();
+    void stopAnimTimer();
+    void startWatchTimer();
+    void stopWatchTimer();
+    void tickAnimation();
+    void tickStructuralWatch();
+    void startFadeOut(float durationMs);
+    void onContentLost(uint64_t sessionId);
+    void sampleSameProcessFallbackOnUiThread(uint64_t sessionId);
+    void renderFrame();
+
+    HWND hwnd_ = nullptr;
+    bool excludedFromCapture_ = false;
+    uint64_t activeReqId_ = 0;
+    uint64_t watchSessionId_ = 0;
+    bool armed_ = false;
+    bool contentLost_ = false;
+    int localFallbackMisses_ = 0;
+
+    RectI wordRect_{};
+    WordBackdropStyle backdrop_{};
+    WordContentSignature refSig_{};
+    WordHighlightAnchor anchor_{};
+    NaturalStrokeSpec spec_{};
+
+    AnimPhase phase_ = AnimPhase::Hidden;
+    std::chrono::steady_clock::time_point phaseStart_;
+    float fadeInDurationMs_ = 160.0f;
+    float fadeOutDurationMs_ = 120.0f;
+    float postDismissHoldMs_ = 650.0f;
+    float fadeStartAlpha_ = 0.0f;
+    float alpha_ = 0.0f;
+    float sweepProgress_ = 0.0f;
+    bool animTimerRunning_ = false;
+    bool watchTimerRunning_ = false;
+
+    WordHighlightRenderer renderer_;
+    WordContentWatcher watcher_;
+};
+
+} // namespace hoverdict

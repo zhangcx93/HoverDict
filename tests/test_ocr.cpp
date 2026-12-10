@@ -1,9 +1,13 @@
 #include "test_harness.h"
 
+#include "common/fs_utils.h"
 #include "common/utf8.h"
 #include "ocr/cjk_glyph_matcher.h"
 #include "ocr/sentence_extractor.h"
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
 #include <cstring>
 #include <string>
 #include <vector>
@@ -285,6 +289,7 @@ void testMixedCjkOcrAndHoverPrecision() {
     }
 }
 
+#ifdef _WIN32
 namespace {
 
 CapturedImage renderTestTextBitmap(int w, int h, COLORREF bg, COLORREF fg,
@@ -348,6 +353,7 @@ CapturedImage renderTestTextBitmap(int w, int h, COLORREF bg, COLORREF fg,
 }
 
 } // namespace
+#endif
 
 void testCjkGlyphMatcherAndLookAlikes() {
     // Build a fast representative CJK subset (1,100+ chars including all tricky rare/look-alike pairs)
@@ -391,7 +397,7 @@ void testCjkGlyphMatcherAndLookAlikes() {
     };
 
     const std::wstring cacheFile = tempTestDirW() + L"hoverdict_test_cjk_def_v1.bin";
-    DeleteFileW(cacheFile.c_str());
+    removeFileIfExistsW(cacheFile);
 
     CjkGlyphMatcher matcher;
     matcher.buildSync(inTestPool, cacheFile);
@@ -403,8 +409,9 @@ void testCjkGlyphMatcherAndLookAlikes() {
     cachedMatcher.buildSync(inTestPool, cacheFile);
     EXPECT_TRUE(cachedMatcher.isReady());
     EXPECT_EQ(cachedMatcher.indexedCharCount(), matcher.indexedCharCount());
-    DeleteFileW(cacheFile.c_str());
+    removeFileIfExistsW(cacheFile);
 
+#ifdef _WIN32
     // 1. Stylized outlined video characters on beige backdrop (苶 vs 茶/荼, 熥, 艮, 薅, 皴)
     {
         struct OutlinedCase { const wchar_t* wch; const char* utf8; COLORREF fill; };
@@ -490,16 +497,18 @@ void testCjkGlyphMatcherAndLookAlikes() {
 
     // 4. Negative tests: solid blank patch & English word 'ubiquitous' must NOT produce false strong CJK match
     {
-        CapturedImage blank;
-        blank.width = 120; blank.height = 100; blank.dpi = 96;
-        blank.cursorX = 60; blank.cursorY = 50;
-        blank.bgra.assign(static_cast<size_t>(120) * 100 * 4, 240);
-        EXPECT_TRUE(!cachedMatcher.matchAtCursor(blank).valid);
-
         CapturedImage eng = renderTestTextBitmap(
             240, 80, RGB(255, 255, 255), RGB(20, 20, 20), L"Segoe UI", 22, FW_NORMAL, L"ubiquitous", false, 96);
         eng.cursorX = 120; eng.cursorY = 40;
         CjkGlyphMatch engM = cachedMatcher.matchAtCursor(eng);
         EXPECT_TRUE(!engM.isStrong);
+    }
+#endif
+    {
+        CapturedImage blank;
+        blank.width = 120; blank.height = 100; blank.dpi = 96;
+        blank.cursorX = 60; blank.cursorY = 50;
+        blank.bgra.assign(static_cast<size_t>(120) * 100 * 4, 240);
+        EXPECT_TRUE(!cachedMatcher.matchAtCursor(blank).valid);
     }
 }

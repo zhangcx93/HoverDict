@@ -1,13 +1,12 @@
 #pragma once
 
 #include "app/app_types.h"
+#include "app/ui_presenters.h"
 #include "capture/screen_capture.h"
 #include "common/latest_worker.h"
 #include "dict/dict_manager.h"
 #include "ocr/cjk_glyph_matcher.h"
-#include "ocr/winrt_ocr.h"
-#include "ui/popup_window.h"
-#include "ui/word_highlight_overlay.h"
+#include "ocr/ocr_engine.h"
 
 #include <atomic>
 #include <chrono>
@@ -23,12 +22,12 @@ namespace hoverdict {
 class LookupOrchestrator {
 public:
     struct Deps {
-        ScreenCapture* capture = nullptr;
-        WinrtOcrEngine* ocr = nullptr;
+        IScreenCapture* capture = nullptr;
+        IOcrEngine* ocr = nullptr;
         CjkGlyphMatcher* cjkGlyphMatcher = nullptr;
         DictManager* dictMgr = nullptr;
-        PopupWindow* popup = nullptr;
-        WordHighlightOverlay* wordHighlight = nullptr;
+        IPopupPresenter* popup = nullptr;
+        IWordHighlightPresenter* wordHighlight = nullptr;
         const AppConfig* cfg = nullptr;
         std::function<void(UiEvent)> postUiEvent;
     };

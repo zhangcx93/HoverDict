@@ -2,11 +2,10 @@
 #include "ai/ai_internal.h"
 #include "ai/http_client.h"
 #include "common/json_lite.h"
+#include "platform/net.h"
+#include "platform/platform.h"
+#include "platform/process.h"
 
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#include <iphlpapi.h>
-#include <setupapi.h>
 #include <algorithm>
 #include <chrono>
 #include <sstream>
@@ -25,10 +24,6 @@ HwProbeCacheState& hwProbeCache() {
 namespace {
 
 using namespace ai_detail;
-
-constexpr GUID kGuidComputeAccelerator = {
-    0xF01A9D53, 0x3FF6, 0x48D2, { 0x9F, 0x97, 0xC8, 0xA7, 0x00, 0x4B, 0xE1, 0x0C }
-};
 
 std::string shortDeviceName(const std::string& desc) {
     size_t paren = desc.find('(');
@@ -50,11 +45,10 @@ std::string normalizeServerBaseUrl(const std::string& rawUrl) {
     if (s.empty()) return {};
     if (s.find("://") == std::string::npos) s = "http://" + s;
 
-    // Strip query string / fragment
     size_t qPos = s.find_first_of("?#");
     if (qPos != std::string::npos) s.resize(qPos);
 
-    // Replace 0.0.0.0 host with 127.0.0.1 (Windows sockets cannot connect to 0.0.0.0)
+    // Replace 0.0.0.0 host with 127.0.0.1
     size_t schemePos = s.find("://");
     if (schemePos != std::string::npos) {
         size_t hostStart = schemePos + 3;
@@ -66,7 +60,6 @@ std::string normalizeServerBaseUrl(const std::string& rawUrl) {
 
     while (!s.empty() && s.back() == '/') s.pop_back();
 
-    // Strip well-known OpenAI / Ollama endpoint suffixes (case-insensitive)
     static constexpr const char* kSuffixes[] = {
         "/v1/chat/completions", "/v1/completions", "/v1/models", "/v1",
         "/api/chat", "/api/generate", "/api/tags", "/api/show", "/api"
@@ -227,67 +220,6 @@ bool probeOpenAiModels(const std::string& baseUrl, const std::string& runtimeNam
     return true;
 }
 
-bool captureProcessOutput(const std::wstring& exeW, const std::wstring& argsW, int timeoutMs,
-                          const std::atomic<bool>* cancelFlag, std::string& outText) {
-    outText.clear();
-    if (exeW.empty() || GetFileAttributesW(exeW.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
-
-    SECURITY_ATTRIBUTES sa{ sizeof(sa), nullptr, TRUE };
-    HANDLE readPipe = nullptr, writePipe = nullptr;
-    if (!CreatePipe(&readPipe, &writePipe, &sa, 0)) return false;
-    SetHandleInformation(readPipe, HANDLE_FLAG_INHERIT, 0);
-
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESHOWWINDOW | STARTF_USESTDHANDLES;
-    si.wShowWindow = SW_HIDE;
-    si.hStdOutput = si.hStdError = writePipe;
-
-    std::wstring cmd = L"\"" + exeW + L"\" " + argsW;
-    std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
-    cmdBuf.push_back(L'\0');
-    std::wstring workDir = exeW;
-    size_t slash = workDir.find_last_of(L"\\/");
-    if (slash != std::wstring::npos) workDir.resize(slash);
-
-    std::vector<wchar_t> envBlock = buildCurrentManagedLlamaEnvBlock();
-    PROCESS_INFORMATION pi{};
-    BOOL ok = CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, TRUE,
-                             CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | LocalRuntimeManager::managedSubprocessPriorityClass(),
-                             envBlock.data(), workDir.empty() ? nullptr : workDir.c_str(), &si, &pi);
-    CloseHandle(writePipe);
-    if (!ok) { CloseHandle(readPipe); return false; }
-
-    auto drainPipe = [&]() {
-        char buf[1024];
-        DWORD avail = 0;
-        while (outText.size() <= 32768 && PeekNamedPipe(readPipe, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
-            DWORD rd = 0;
-            if (!ReadFile(readPipe, buf, std::min<DWORD>(avail, sizeof(buf)), &rd, nullptr) || rd == 0) break;
-            outText.append(buf, rd);
-        }
-    };
-
-    uint64_t deadline = GetTickCount64() + static_cast<uint64_t>(std::max(300, timeoutMs));
-    bool exited = false;
-    while (GetTickCount64() < deadline && outText.size() <= 32768) {
-        if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) { TerminateProcess(pi.hProcess, 0); break; }
-        DWORD avail = 0;
-        if (PeekNamedPipe(readPipe, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
-            drainPipe();
-        } else if (WaitForSingleObject(pi.hProcess, 25) == WAIT_OBJECT_0) {
-            exited = true;
-            drainPipe();
-            break;
-        }
-    }
-    if (!exited) { TerminateProcess(pi.hProcess, 0); WaitForSingleObject(pi.hProcess, 300); }
-    CloseHandle(readPipe);
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-    return !outText.empty();
-}
-
 } // namespace
 
 std::string HardwareAccelInventory::summaryLine() const {
@@ -329,7 +261,7 @@ std::vector<ComputeDeviceInfo> parseLlamaListDevicesOutput(const std::string& ou
             dev.isNpu = true;
         } else if (idLow != "cpu" &&
                    (hasAnyPrefix(idLow, { "vulkan", "cuda", "rocm", "hip", "sycl", "opencl", "dml", "kompute", "metal" }) ||
-                    hasAnySubstr(combined, { "nvidia", "geforce", "radeon", "intel", "gpu" }))) {
+                    hasAnySubstr(combined, { "nvidia", "geforce", "radeon", "intel", "apple", "gpu" }))) {
             dev.isGpu = true;
         }
         devices.push_back(std::move(dev));
@@ -338,25 +270,7 @@ std::vector<ComputeDeviceInfo> parseLlamaListDevicesOutput(const std::string& ou
 }
 
 std::vector<std::string> detectSystemNpuDevices() {
-    std::vector<std::string> names;
-    HDEVINFO hDevInfo = SetupDiGetClassDevsW(&kGuidComputeAccelerator, nullptr, nullptr, DIGCF_PRESENT);
-    if (hDevInfo == INVALID_HANDLE_VALUE) return names;
-    SP_DEVINFO_DATA devData{};
-    devData.cbSize = sizeof(devData);
-    for (DWORD i = 0; SetupDiEnumDeviceInfo(hDevInfo, i, &devData); ++i) {
-        wchar_t buf[256]{};
-        DWORD regType = 0;
-        auto readProp = [&](DWORD prop) {
-            return SetupDiGetDeviceRegistryPropertyW(hDevInfo, &devData, prop, &regType,
-                reinterpret_cast<PBYTE>(buf), sizeof(buf), nullptr) != FALSE && buf[0] != 0;
-        };
-        if (readProp(SPDRP_FRIENDLYNAME) || readProp(SPDRP_DEVICEDESC)) {
-            std::string utf8 = trimAscii(wideToUtf8(buf));
-            if (!utf8.empty()) names.push_back(std::move(utf8));
-        }
-    }
-    SetupDiDestroyDeviceInfoList(hDevInfo);
-    return names;
+    return platform::detectSystemNpuDevices();
 }
 
 bool shouldProbeHardwareBeforeLaunch(const ManagedLlamaConfig& cfg, bool hasCachedInventory) {
@@ -466,7 +380,6 @@ DetectedLocalRuntime LocalRuntimeManager::probeEndpointModels(const std::string&
         if (probeOpenAiModels(base, label, apiKey, cancelFlag, res)) return res;
         probeOllamaTags(base, apiKey, cancelFlag, res);
     } else {
-        // Custom port (e.g. OLLAMA_HOST=127.0.0.1:11435): check /api/tags first so native Ollama is detected.
         if (probeOllamaTags(base, apiKey, cancelFlag, res)) return res;
         probeOpenAiModels(base, label, apiKey, cancelFlag, res);
     }
@@ -474,102 +387,37 @@ DetectedLocalRuntime LocalRuntimeManager::probeEndpointModels(const std::string&
 }
 
 bool LocalRuntimeManager::tryGetCachedHardwareAccel(const std::string& serverExe, HardwareAccelInventory& out) {
-    std::wstring exeW = resolvePathW(serverExe.empty() ? "runtime/llama-server.exe" : serverExe);
+    std::string exeUtf8 = resolvePathUtf8(serverExe.empty() ? platform::defaultLlamaServerRelPath() : serverExe);
     auto& cache = hwProbeCache();
     std::lock_guard<std::mutex> lock(cache.mu);
-    if (cache.cachedInv.probed && cache.cachedExeW == exeW) { out = cache.cachedInv; return true; }
+    if (cache.cachedInv.probed && cache.cachedExeUtf8 == exeUtf8) { out = cache.cachedInv; return true; }
     return false;
 }
 
 bool LocalRuntimeManager::isLocalPortListeningV4(int port) {
-    if (port <= 0 || port > 65535) return false;
-    DWORD size = 0;
-    DWORD rc = GetTcpTable(nullptr, &size, FALSE);
-    if (rc != ERROR_INSUFFICIENT_BUFFER && rc != NO_ERROR) return true;
-    if (size < sizeof(MIB_TCPTABLE)) return false;
-
-    std::vector<uint8_t> buf(size + 4096);
-    auto* table = reinterpret_cast<PMIB_TCPTABLE>(buf.data());
-    DWORD bufSize = static_cast<DWORD>(buf.size());
-    rc = GetTcpTable(table, &bufSize, FALSE);
-    if (rc == ERROR_INSUFFICIENT_BUFFER && bufSize > buf.size()) {
-        buf.resize(bufSize + 4096);
-        table = reinterpret_cast<PMIB_TCPTABLE>(buf.data());
-        bufSize = static_cast<DWORD>(buf.size());
-        rc = GetTcpTable(table, &bufSize, FALSE);
-    }
-    if (rc != NO_ERROR) return true;
-
-    constexpr DWORD kLoopbackAddr = 0x0100007Fu;
-    for (DWORD i = 0; i < table->dwNumEntries; ++i) {
-        const MIB_TCPROW& row = table->table[i];
-        if (row.dwState != MIB_TCP_STATE_LISTEN) continue;
-        if (row.dwLocalAddr != 0 && row.dwLocalAddr != kLoopbackAddr) continue;
-        int rowPort = static_cast<int>(((row.dwLocalPort & 0xFFu) << 8) | ((row.dwLocalPort >> 8) & 0xFFu));
-        if (rowPort == port) return true;
-    }
-    return false;
+    return platform::isLocalPortListeningV4(port);
 }
 
 bool LocalRuntimeManager::isLocalPortListeningV6(int port) {
-    if (port <= 0 || port > 65535) return false;
-    DWORD size = 0;
-    DWORD rc = GetTcp6Table(nullptr, &size, FALSE);
-    if (rc != ERROR_INSUFFICIENT_BUFFER && rc != NO_ERROR) return false;
-    if (size < sizeof(MIB_TCP6TABLE)) return false;
-
-    std::vector<uint8_t> buf(size + 4096);
-    auto* table = reinterpret_cast<PMIB_TCP6TABLE>(buf.data());
-    DWORD bufSize = static_cast<DWORD>(buf.size());
-    rc = GetTcp6Table(table, &bufSize, FALSE);
-    if (rc == ERROR_INSUFFICIENT_BUFFER && bufSize > buf.size()) {
-        buf.resize(bufSize + 4096);
-        table = reinterpret_cast<PMIB_TCP6TABLE>(buf.data());
-        bufSize = static_cast<DWORD>(buf.size());
-        rc = GetTcp6Table(table, &bufSize, FALSE);
-    }
-    if (rc != NO_ERROR) return false;
-
-    auto isLoopbackOrAny6 = [](const IN6_ADDR& addr) {
-        const unsigned char* b = addr.u.Byte;
-        bool allZero15 = true;
-        for (int i = 0; i < 15; ++i) {
-            if (b[i] != 0) { allZero15 = false; break; }
-        }
-        if (allZero15 && (b[15] == 0 || b[15] == 1)) return true; // :: or ::1
-        // IPv4-mapped loopback ::ffff:127.0.0.1
-        bool mapped = true;
-        for (int i = 0; i < 10; ++i) if (b[i] != 0) { mapped = false; break; }
-        return mapped && b[10] == 0xFF && b[11] == 0xFF &&
-               b[12] == 127 && b[13] == 0 && b[14] == 0 && b[15] == 1;
-    };
-
-    for (DWORD i = 0; i < table->dwNumEntries; ++i) {
-        const MIB_TCP6ROW& row = table->table[i];
-        if (row.State != MIB_TCP_STATE_LISTEN) continue;
-        if (!isLoopbackOrAny6(row.LocalAddr)) continue;
-        int rowPort = static_cast<int>(((row.dwLocalPort & 0xFFu) << 8) | ((row.dwLocalPort >> 8) & 0xFFu));
-        if (rowPort == port) return true;
-    }
-    return false;
+    return platform::isLocalPortListeningV6(port);
 }
 
 bool LocalRuntimeManager::isLocalPortListening(int port) {
-    return isLocalPortListeningV4(port) || isLocalPortListeningV6(port);
+    return platform::isLocalPortListening(port);
 }
 
 HardwareAccelInventory LocalRuntimeManager::probeHardwareAccel(const std::string& serverExe,
                                                                const std::atomic<bool>* cancelFlag) {
-    std::wstring exeW = resolvePathW(serverExe.empty() ? "runtime/llama-server.exe" : serverExe);
+    std::string exeUtf8 = resolvePathUtf8(serverExe.empty() ? platform::defaultLlamaServerRelPath() : serverExe);
     auto& cache = hwProbeCache();
     {
-        uint64_t waitDeadline = GetTickCount64() + 10000ULL;
+        uint64_t waitDeadline = platform::monotonicMs() + 10000ULL;
         std::unique_lock<std::mutex> lock(cache.mu);
         while (true) {
-            if (cache.cachedInv.probed && cache.cachedExeW == exeW) return cache.cachedInv;
+            if (cache.cachedInv.probed && cache.cachedExeUtf8 == exeUtf8) return cache.cachedInv;
             if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) return {};
-            const bool modelLoading = (cache.activeModelLoads > 0 && GetTickCount64() < waitDeadline);
-            if (!cache.probing && !modelLoading) { cache.probing = true; cache.probingExeW = exeW; break; }
+            const bool modelLoading = (cache.activeModelLoads > 0 && platform::monotonicMs() < waitDeadline);
+            if (!cache.probing && !modelLoading) { cache.probing = true; cache.probingExeUtf8 = exeUtf8; break; }
             cache.cv.wait_for(lock, std::chrono::milliseconds(30));
         }
     }
@@ -577,7 +425,7 @@ HardwareAccelInventory LocalRuntimeManager::probeHardwareAccel(const std::string
     HardwareAccelInventory inv;
     inv.systemNpuNames = detectSystemNpuDevices();
     std::string out;
-    if (captureProcessOutput(exeW, L"--list-devices", 3500, cancelFlag, out)) {
+    if (platform::runProcessCaptureOutput(exeUtf8, { "--list-devices" }, 3500, cancelFlag, out, /*applyLlamaEnv=*/true)) {
         inv.runtimeDevices = parseLlamaListDevicesOutput(out);
     }
     const bool cancelled = (cancelFlag && cancelFlag->load(std::memory_order_acquire));
@@ -585,9 +433,9 @@ HardwareAccelInventory LocalRuntimeManager::probeHardwareAccel(const std::string
 
     {
         std::lock_guard<std::mutex> lock(cache.mu);
-        if (!cancelled) { cache.cachedExeW = exeW; cache.cachedInv = inv; }
+        if (!cancelled) { cache.cachedExeUtf8 = exeUtf8; cache.cachedInv = inv; }
         cache.probing = false;
-        cache.probingExeW.clear();
+        cache.probingExeUtf8.clear();
     }
     cache.cv.notify_all();
     return inv;

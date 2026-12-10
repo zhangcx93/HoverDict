@@ -2,9 +2,9 @@
 #include "dict/dict_codec.h"
 #include "dict/hdict_reader.h"
 #include "dict/phonetic_utils.h"
+#include "common/fs_utils.h"
 #include "common/utf8.h"
 
-#include <windows.h>
 #include <miniz.h>
 
 #include <algorithm>
@@ -185,11 +185,11 @@ bool writeHdictFile(const std::wstring& outPath, const std::string& dictName,
     if (!flushBlock()) return false;
 
     std::error_code ec;
-    fs::path targetPath(outPath);
+    fs::path targetPath = fsPathFromWide(outPath);
     if (targetPath.has_parent_path()) fs::create_directories(targetPath.parent_path(), ec);
 
     std::wstring tmpPath = outPath + L".tmp";
-    std::ofstream ofs(tmpPath, std::ios::binary | std::ios::trunc);
+    std::ofstream ofs(fsPathFromWide(tmpPath), std::ios::binary | std::ios::trunc);
     if (!ofs.is_open()) { outError = "Cannot create output dictionary file"; return false; }
 
     HdictHeader hdr{};
@@ -235,12 +235,12 @@ bool writeHdictFile(const std::wstring& outPath, const std::string& dictName,
     bool good = ofs.good();
     ofs.close();
     if (!good) {
-        DeleteFileW(tmpPath.c_str());
+        removeFileIfExistsW(tmpPath);
         outError = "Failed while writing HDICT file";
         return false;
     }
-    if (!MoveFileExW(tmpPath.c_str(), outPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        DeleteFileW(tmpPath.c_str());
+    if (!atomicReplaceFileW(tmpPath, outPath)) {
+        removeFileIfExistsW(tmpPath);
         outError = "Failed to finalize HDICT file";
         return false;
     }
@@ -249,7 +249,7 @@ bool writeHdictFile(const std::wstring& outPath, const std::string& dictName,
 
 bool buildHdictFromEcdictCsv(const std::wstring& csvPath, const std::wstring& outHdictPath,
                              bool compact, const std::atomic<bool>* cancelFlag, std::string& outError) {
-    std::ifstream ifs(csvPath, std::ios::binary);
+    std::ifstream ifs(fsPathFromWide(csvPath), std::ios::binary);
     if (!ifs.is_open()) { outError = "Cannot open downloaded ECDICT CSV"; return false; }
 
     std::vector<std::string> header;

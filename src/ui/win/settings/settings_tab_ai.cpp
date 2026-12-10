@@ -1,0 +1,347 @@
+#include "ui/win/settings_window.h"
+#include "ui/settings_presets.h"
+#include "common/utf8.h"
+
+#include <algorithm>
+
+namespace hoverdict {
+
+using namespace settings_ui;
+
+float SettingsWindow::layoutAiSetupTab(const LayoutMetrics& m, float y) {
+    ui::VStack page(m.cardLeft, y, m.cardW, kCardGap);
+    aiLay_.effectiveBanner = page.take(42.0f);
+
+    // Card 1: Mutually exclusive 4-provider radio grid
+    {
+        ui::CardBuilder card(page, kCardPadX, kCardPadY, ui::kSpaceMD);
+        aiLay_.provSecHdr = card.addSectionHeader();
+        int cols = (card.body().width() >= 460.0f) ? 2 : 1;
+        const float tileGap = ui::kSpaceMD, tileH = 64.0f;
+        float gridH = ui::Grid(card.body().x(), card.body().nextY(), card.body().width(), cols, tileH, tileGap, tileGap).totalHeight(4);
+        RectF gridSlot = card.body().take(gridH);
+        ui::Grid grid(gridSlot.left, gridSlot.top, gridSlot.width(), cols, tileH, tileGap, tileGap);
+        for (int i = 0; i < 4; ++i) {
+            aiLay_.providerTiles[i] = grid.cell(i);
+            addTarget(ACT_SELECT_PROVIDER, aiLay_.providerTiles[i], false, i);
+        }
+        aiLay_.providerCard = card.finish();
+    }
+
+    // Card 2: Exclusive configuration for the selected provider
+    {
+        const bool compactExt = (activeProvider_ == AiProvider::ExternalLocal);
+        ui::CardBuilder card(page, kCardPadX, compactExt ? 14.0f : kCardPadY,
+                             compactExt ? 10.0f : ui::kSpaceLG);
+        aiLay_.cfgSecHdr = card.addSectionHeader();
+        auto& body = card.body();
+        float fieldH = ui::labeledFieldHeight(kInputH);
+
+        if (activeProvider_ == AiProvider::BuiltinLocal) {
+            float pickerFieldH = ui::labeledFieldHeight(ui::kPickerTallH);
+            if (body.width() >= 470.0f) {
+                auto cols = ui::splitColumns(body.take(pickerFieldH), 2, ui::kSpaceLG);
+                aiLay_.fVisionPicker    = ui::makeLabeledField(cols[0], ui::kPickerTallH);
+                aiLay_.fTranslatePicker = ui::makeLabeledField(cols[1], ui::kPickerTallH);
+            } else {
+                aiLay_.fVisionPicker    = ui::makeLabeledField(body.take(pickerFieldH), ui::kPickerTallH);
+                aiLay_.fTranslatePicker = ui::makeLabeledField(body.take(pickerFieldH), ui::kPickerTallH);
+            }
+            addTarget(ACT_OPEN_VISION_DROP, aiLay_.fVisionPicker.control, false);
+            addTarget(ACT_OPEN_TRANS_DROP, aiLay_.fTranslatePicker.control, false);
+
+            aiLay_.fAccelSeg = ui::makeLabeledField(body.take(ui::labeledFieldHeight(ui::kButtonLgH)), ui::kButtonLgH);
+            auto seg = ui::layoutSegmented(aiLay_.fAccelSeg.control, 4);
+            for (int i = 0; i < 4; ++i) addTarget(ACT_ACCEL_SEG, seg.items[i], false, i);
+            aiLay_.accelHwLine = body.take(18.0f, ui::kSpaceSM);
+
+            ui::HStack actRow(body.take(ui::kControlH, ui::kSpaceLG), ui::kSpaceMD);
+            addTarget(ACT_BUILTIN_TEST, actRow.takeLeft(measureBtnW(StrId::SetBtnTestConn, 118.0f, 16.0f), ui::kControlH), false);
+            addTarget(ACT_GOTO_LIBRARY_CATALOG, actRow.takeRight(measureBtnW(StrId::SetBtnDownloadModels, 148.0f, 16.0f), ui::kControlH), false);
+        } else if (activeProvider_ == AiProvider::ExternalLocal) {
+            const float extInH = ui::kControlH;
+            const float extFieldH = ui::labeledFieldHeight(extInH);
+            ui::HStack presetRow(body.take(28.0f), ui::kSpaceSM);
+            const auto& ep = externalPresets();
+            for (int i = 0; i < static_cast<int>(ep.size()); ++i) {
+                addTarget(ACT_EXT_PRESET, presetRow.takeLeft(measureBtnW(ep[i].label, 110.0f, 14.0f), 28.0f), false, i);
+            }
+            addTarget(ACT_EXT_AUTO_DETECT, presetRow.takeRight(measureBtnW(StrId::SetBtnAutoDetect, 134.0f, 14.0f), 28.0f), false);
+
+            auto r1 = ui::splitWeighted(body.take(extFieldH), { 0.62f, 0.38f }, 14.0f);
+            aiLay_.fExtEndpoint = ui::makeLabeledField(r1[0], extInH);
+            aiLay_.fExtModel    = ui::makeLabeledField(r1[1], extInH);
+
+            auto r2 = ui::splitWeighted(body.take(extFieldH), { 0.62f, 0.38f }, 14.0f);
+            aiLay_.fExtTransEp    = ui::makeLabeledField(r2[0], extInH);
+            aiLay_.fExtTransModel = ui::makeLabeledField(r2[1], extInH);
+
+            aiLay_.fExtApiKey = ui::makeLabeledField(body.take(extFieldH), extInH);
+            ui::HStack actRow(body.take(ui::kControlH, 12.0f), ui::kSpaceMD);
+            addTarget(ACT_EXT_TEST, actRow.takeLeft(measureBtnW(StrId::SetBtnTestConn, 118.0f, 16.0f), ui::kControlH), false);
+        } else if (activeProvider_ == AiProvider::CloudApi) {
+            ui::HStack presetRow(body.take(30.0f), ui::kSpaceSM);
+            const auto& cp = cloudPresets();
+            for (int i = 0; i < static_cast<int>(cp.size()); ++i) {
+                addTarget(ACT_CLOUD_PRESET, presetRow.takeLeft(measureBtnW(cp[i].label, 84.0f, 14.0f), 30.0f), false, i);
+            }
+            aiLay_.fCloudEndpoint = ui::makeLabeledField(body.take(fieldH), kInputH);
+            auto r2 = ui::splitWeighted(body.take(fieldH), { 0.48f, 0.52f }, 14.0f);
+            aiLay_.fCloudModel  = ui::makeLabeledField(r2[0], kInputH);
+            aiLay_.fCloudApiKey = ui::makeLabeledField(r2[1], kInputH);
+
+            ui::HStack actRow(body.take(ui::kControlH), ui::kSpaceMD);
+            addTarget(ACT_CLOUD_TEST, actRow.takeLeft(measureBtnW(StrId::SetBtnTestConn, 118.0f, 16.0f), ui::kControlH), false);
+        } else {
+            aiLay_.offlineDesc = body.take(40.0f);
+        }
+        aiLay_.configCard = card.finish();
+    }
+
+    return page.bottom() + ui::kSpace2XL;
+}
+
+void SettingsWindow::renderAiSetupTab(const ui::UiPainter& p, const LayoutMetrics& m) const {
+    // 1) Active Pipeline strip
+    {
+        p.drawCard(aiLay_.effectiveBanner, false, ui::kRadiusInset);
+        RectF inner = ui::insetRect(aiLay_.effectiveBanner, 16.0f, 0.0f);
+        const float midY = (inner.top + inner.bottom) * 0.5f;
+        p.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(inner.left + 4.0f, midY), 3.75f, 3.75f), p.br.success.Get());
+        float px = inner.left + 15.0f;
+        float pw = p.drawPillCenteredY(px, midY, trW(uiLang_, StrId::InEffect),
+                                       p.br.successSoft.Get(), p.br.successBd.Get(), p.br.success.Get());
+        p.drawVCentered(utf8ToWide(describePipelineUtf8(savedCfg_)), ui::text::caption(true),
+                        { px + pw + 10.0f, inner.top, inner.right, inner.bottom }, p.br.primary.Get());
+    }
+
+    // 2) Card 1: 4-provider radio grid
+    p.drawCard(aiLay_.providerCard);
+    p.drawSectionLabel(aiLay_.provSecHdr, trW(uiLang_, StrId::SetSecAiProvider));
+
+    struct ProvMeta { AiProvider prov; StrId titleId, subId; };
+    static const ProvMeta kProviders[4] = {
+        { AiProvider::BuiltinLocal,  StrId::SetProvBuiltinTitle,  StrId::SetProvBuiltinSub },
+        { AiProvider::ExternalLocal, StrId::SetProvExternalTitle, StrId::SetProvExternalSub },
+        { AiProvider::CloudApi,      StrId::SetProvCloudTitle,    StrId::SetProvCloudSub },
+        { AiProvider::Off,           StrId::SetProvOffTitle,      StrId::SetProvOffSub }
+    };
+    const AiProvider savedProvider = savedCfg_.ai.effectiveProvider();
+    std::wstring activeBadge = trW(uiLang_, StrId::Active);
+
+    for (int i = 0; i < 4; ++i) {
+        const RectF& tr = aiLay_.providerTiles[i];
+        bool sel = (activeProvider_ == kProviders[i].prov);
+        bool hov = isTargetHovered(ACT_SELECT_PROVIDER, i);
+        p.drawBox(tr, ui::kRadiusInset,
+                  sel ? p.br.accentSoft.Get() : (hov ? p.br.ctrlHover.Get() : p.br.inset.Get()),
+                  sel ? p.br.accent.Get() : p.br.insetBorder.Get(), sel ? 1.35f : 1.0f);
+
+        ui::HStack tileRow(ui::insetRect(tr, 14.0f, 10.0f), 12.0f);
+        RectF radioBox = tileRow.takeLeft(16.0f);
+        float rCx = (radioBox.left + radioBox.right) * 0.5f, rCy = (radioBox.top + radioBox.bottom) * 0.5f;
+        p.rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(rCx, rCy), 7.25f, 7.25f),
+                          sel ? p.br.accent.Get() : p.br.muted.Get(), 1.5f);
+        if (sel) p.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(rCx, rCy), 3.75f, 3.75f), p.br.accent.Get());
+
+        ui::TwoLineSlot lines = ui::layoutTwoLines(tileRow.takeRemaining(), 20.0f, 16.0f, 3.0f);
+        RectF titleR = lines.line1;
+        if (savedProvider == kProviders[i].prov) {
+            float bw = p.measureBadgeW(activeBadge);
+            p.drawPillCenteredY(lines.line1.right - bw, (lines.line1.top + lines.line1.bottom) * 0.5f, activeBadge,
+                                p.br.successSoft.Get(), p.br.successBd.Get(), p.br.success.Get());
+            titleR.right = std::max(titleR.left, lines.line1.right - bw - 8.0f);
+        }
+        p.drawVCentered(trW(uiLang_, kProviders[i].titleId), ui::text::kTileTitle(sel),
+                        titleR, sel ? p.br.primary.Get() : p.br.sec.Get());
+        p.drawVCentered(trW(uiLang_, kProviders[i].subId), ui::text::caption(), lines.line2, p.br.muted.Get());
+    }
+
+    // 3) Card 2: Provider-specific configuration
+    p.drawCard(aiLay_.configCard, false);
+
+    if (activeProvider_ == AiProvider::BuiltinLocal) {
+        p.drawSectionLabel(aiLay_.cfgSecHdr, trW(uiLang_, StrId::SetSecBuiltinCfg));
+        const InstalledModel* vm = findInstalledById(selectedVisionId_);
+        const InstalledModel* tm = findInstalledById(selectedTranslateId_);
+
+        std::wstring vTitle = vm ? utf8ToWide(vm->displayName) : trW(uiLang_, StrId::SetNoVisionInstalled);
+        std::wstring vSub = vm ? (utf8ToWide(formatBytesHuman(vm->totalBytes)) + L" \x00B7 " + trW(uiLang_, StrId::SetTagLocalVlm))
+                               : trW(uiLang_, StrId::SetDownloadFromLibHint);
+        std::wstring tTitle = tm ? utf8ToWide(tm->displayName) : trW(uiLang_, StrId::SetSameAsVision);
+        std::wstring tSub = tm
+            ? (utf8ToWide(formatBytesHuman(tm->totalBytes)) + L" \x00B7 " +
+               trW(uiLang_, tm->isDedicatedMt ? StrId::SetDropDedicatedMtSplit : StrId::SetTagSplitTranslator))
+            : trW(uiLang_, StrId::SetSingleModelSub);
+
+        p.drawLabeledPicker(aiLay_.fVisionPicker, trW(uiLang_, StrId::SetLblVisionModel), vTitle, vSub,
+                            isDropdownOpen(DropdownKind::VisionModel), isTargetHovered(ACT_OPEN_VISION_DROP));
+        p.drawLabeledPicker(aiLay_.fTranslatePicker, trW(uiLang_, StrId::SetLblTranslateModel), tTitle, tSub,
+                            isDropdownOpen(DropdownKind::TranslateModel), isTargetHovered(ACT_OPEN_TRANS_DROP));
+
+        p.drawVCentered(trW(uiLang_, StrId::SetLblHwAccel), ui::text::fieldLabel(), aiLay_.fAccelSeg.label, p.br.sec.Get());
+        p.drawSegmented(collectSegments(ACT_ACCEL_SEG, 4), accelIdx_,
+                        { trW(uiLang_, StrId::Auto), L"GPU", L"NPU", trW(uiLang_, StrId::SetAccelCpuOnly) });
+
+        std::wstring hwLine = formatHwSummaryLocalized(uiLang_, hwInv_);
+        ID2D1Brush* hwBr = p.br.muted.Get();
+        if (accelIdx_ == 3) {
+            hwLine = trW(uiLang_, StrId::SetHwModeCpuNote);
+            hwBr = p.br.sec.Get();
+        } else if (accelIdx_ == 2 && hwInv_.probed && !hwInv_.hasRuntimeNpu()) {
+            hwLine += L" \x00B7 " + trW(uiLang_, StrId::SetHwModeNpuMissing);
+            hwBr = p.br.warning.Get();
+        } else if (accelIdx_ == 1 && hwInv_.probed && !hwInv_.hasRuntimeGpu()) {
+            hwLine = trW(uiLang_, StrId::SetHwModeGpuMissing);
+            hwBr = p.br.warning.Get();
+        }
+        p.drawVCentered(hwLine, ui::text::caption(), aiLay_.accelHwLine, hwBr);
+
+        RectF testR{}, dlR{};
+        for (const auto& t : targets_) {
+            if (t.kind == ACT_BUILTIN_TEST) testR = t.rect;
+            else if (t.kind == ACT_GOTO_LIBRARY_CATALOG) dlR = t.rect;
+        }
+        if (!testR.empty()) {
+            p.drawSecondaryBtn(testR, trW(uiLang_, StrId::SetBtnTestConn), isTargetHovered(ACT_BUILTIN_TEST));
+            if (!builtinStatusText_.empty()) {
+                float rightLim = dlR.empty() ? (m.ix + m.innerW) : (dlR.left - 12.0f);
+                p.drawVCentered(builtinStatusText_, ui::text::caption(),
+                                { testR.right + 12.0f, testR.top, rightLim, testR.bottom },
+                                noticeBrush(p, builtinStatusKind_));
+            }
+        }
+        if (!dlR.empty()) {
+            p.drawSecondaryBtn(dlR, trW(uiLang_, StrId::SetBtnDownloadModels),
+                               isTargetHovered(ACT_GOTO_LIBRARY_CATALOG), true, false, true);
+        }
+    } else if (activeProvider_ == AiProvider::ExternalLocal) {
+        p.drawSectionLabel(aiLay_.cfgSecHdr, trW(uiLang_, StrId::SetSecExternalCfg));
+        const auto& ep = externalPresets();
+        for (const auto& t : targets_) {
+            if (t.kind == ACT_EXT_PRESET && t.index >= 0 && t.index < static_cast<int>(ep.size())) {
+                p.drawSecondaryBtn(t.rect, ep[t.index].label, isTargetHovered(ACT_EXT_PRESET, t.index));
+            } else if (t.kind == ACT_EXT_AUTO_DETECT) {
+                p.drawSecondaryBtn(t.rect, trW(uiLang_, StrId::SetBtnAutoDetect), isTargetHovered(ACT_EXT_AUTO_DETECT), true, false, true);
+            } else if (t.kind == ACT_EXT_TEST) {
+                p.drawSecondaryBtn(t.rect, trW(uiLang_, StrId::SetBtnTestConn), isTargetHovered(ACT_EXT_TEST));
+                const bool hasSt = !externalStatusText_.empty();
+                p.drawVCentered(hasSt ? externalStatusText_ : trW(uiLang_, StrId::SetExtStopNote), ui::text::caption(),
+                                { t.rect.right + 12.0f, t.rect.top, m.ix + m.innerW, t.rect.bottom },
+                                hasSt ? noticeBrush(p, externalStatusKind_) : p.br.muted.Get());
+            }
+        }
+        p.drawLabeledInput(aiLay_.fExtEndpoint, edExtEndpoint_, trW(uiLang_, StrId::SetLblPrimaryEp));
+        p.drawLabeledInput(aiLay_.fExtModel, edExtModel_, trW(uiLang_, StrId::SetLblPrimaryModel));
+        p.drawLabeledInput(aiLay_.fExtTransEp, edExtTransEp_, trW(uiLang_, StrId::SetLblSplitTransEp));
+        p.drawLabeledInput(aiLay_.fExtTransModel, edExtTransModel_, trW(uiLang_, StrId::SetLblSplitTransModel));
+        p.drawLabeledInput(aiLay_.fExtApiKey, edExtApiKey_, trW(uiLang_, StrId::SetLblLocalApiKey));
+    } else if (activeProvider_ == AiProvider::CloudApi) {
+        p.drawSectionLabel(aiLay_.cfgSecHdr, trW(uiLang_, StrId::SetSecCloudCfg));
+        const auto& cp = cloudPresets();
+        for (const auto& t : targets_) {
+            if (t.kind == ACT_CLOUD_PRESET && t.index >= 0 && t.index < static_cast<int>(cp.size())) {
+                p.drawSecondaryBtn(t.rect, cp[t.index].label, isTargetHovered(ACT_CLOUD_PRESET, t.index));
+            } else if (t.kind == ACT_CLOUD_TEST) {
+                p.drawSecondaryBtn(t.rect, trW(uiLang_, StrId::SetBtnTestConn), isTargetHovered(ACT_CLOUD_TEST));
+                const bool hasSt = !cloudStatusText_.empty();
+                p.drawVCentered(hasSt ? cloudStatusText_ : trW(uiLang_, StrId::SetCloudStopNote), ui::text::caption(),
+                                { t.rect.right + 12.0f, t.rect.top, m.ix + m.innerW, t.rect.bottom },
+                                hasSt ? noticeBrush(p, cloudStatusKind_) : p.br.muted.Get());
+            }
+        }
+        p.drawLabeledInput(aiLay_.fCloudEndpoint, edCloudEndpoint_, trW(uiLang_, StrId::SetLblCloudEp));
+        p.drawLabeledInput(aiLay_.fCloudModel, edCloudModel_, trW(uiLang_, StrId::SetLblModelName));
+        p.drawLabeledInput(aiLay_.fCloudApiKey, edCloudApiKey_, trW(uiLang_, StrId::SetLblApiKey));
+    } else {
+        p.drawSectionLabel(aiLay_.cfgSecHdr, trW(uiLang_, StrId::SetSecOfflineMode));
+        p.drawText(trW(uiLang_, StrId::SetOfflineModeDesc), ui::text::captionWrap(), aiLay_.offlineDesc, p.br.muted.Get());
+    }
+}
+
+bool SettingsWindow::handleAiSetupAction(const ClickTarget& ct) {
+    switch (ct.kind) {
+        case ACT_SELECT_PROVIDER:
+            if (ct.index >= 0 && ct.index <= 3) {
+                AiProvider next = static_cast<AiProvider>(ct.index);
+                if (next != activeProvider_) {
+                    if (activeProvider_ == AiProvider::ExternalLocal) saveExternalEditsToConfig();
+                    else if (activeProvider_ == AiProvider::CloudApi) saveCloudEditsToConfig();
+                    activeProvider_ = next;
+                    if (activeProvider_ == AiProvider::ExternalLocal) syncExternalEditsFromConfig();
+                    else if (activeProvider_ == AiProvider::CloudApi) syncCloudEditsFromConfig();
+                    dropdown_.close();
+                    footerNotice_.clear();
+                    relayoutAndRepaint();
+                }
+            }
+            return true;
+
+        case ACT_OPEN_VISION_DROP: openDropdown(DropdownKind::VisionModel, aiLay_.fVisionPicker.control); return true;
+        case ACT_OPEN_TRANS_DROP:  openDropdown(DropdownKind::TranslateModel, aiLay_.fTranslatePicker.control); return true;
+
+        case ACT_ACCEL_SEG:
+            if (ct.index >= 0 && ct.index <= 3 && ct.index != accelIdx_) {
+                accelIdx_ = ct.index;
+                workingCfg_.ai.managedLlama.accelMode = accelIdxToMode(accelIdx_);
+                footerNotice_.clear();
+                InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+            return true;
+
+        case ACT_GOTO_LIBRARY_CATALOG:
+            activeTab_ = Tab::Library;
+            librarySubTab_ = 1;
+            dropdown_.close();
+            scrollY_ = 0.0f;
+            refreshInstalledModels();
+            relayoutAndRepaint();
+            return true;
+
+        case ACT_BUILTIN_TEST:
+        case ACT_EXT_TEST:
+        case ACT_CLOUD_TEST:
+            triggerProviderTestConnection();
+            return true;
+
+        case ACT_EXT_PRESET: {
+            const auto& ep = externalPresets();
+            if (ct.index >= 0 && ct.index < static_cast<int>(ep.size())) {
+                bool prev = suppressEditChange_;
+                suppressEditChange_ = true;
+                ui::setEditTextUtf8(edExtEndpoint_, ep[ct.index].endpoint);
+                if (ep[ct.index].model[0] != '\0') ui::setEditTextUtf8(edExtModel_, ep[ct.index].model);
+                suppressEditChange_ = prev;
+                saveExternalEditsToConfig();
+                externalStatusText_.clear();
+                externalStatusKind_ = 0;
+                footerNotice_.clear();
+                InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+            return true;
+        }
+
+        case ACT_EXT_AUTO_DETECT: triggerExternalAutoDetect(); return true;
+
+        case ACT_CLOUD_PRESET: {
+            const auto& cp = cloudPresets();
+            if (ct.index >= 0 && ct.index < static_cast<int>(cp.size())) {
+                bool prev = suppressEditChange_;
+                suppressEditChange_ = true;
+                ui::setEditTextUtf8(edCloudEndpoint_, cp[ct.index].endpoint);
+                ui::setEditTextUtf8(edCloudModel_, cp[ct.index].model);
+                suppressEditChange_ = prev;
+                saveCloudEditsToConfig();
+                cloudStatusText_.clear();
+                cloudStatusKind_ = 0;
+                footerNotice_.clear();
+                InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+            return true;
+        }
+
+        default: return false;
+    }
+}
+
+} // namespace hoverdict

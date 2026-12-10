@@ -5,11 +5,29 @@
 #include "ai/http_client.h"
 #include "ai/local_runtime.h"
 #include "common/config.h"
+#include "common/fs_utils.h"
 #include "common/json_lite.h"
 #include "common/utf8.h"
+#include "platform/platform.h"
 
+#ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
+using TestSocket = SOCKET;
+constexpr TestSocket kInvalidSocket = INVALID_SOCKET;
+inline void closeTestSocket(TestSocket s) { closesocket(s); }
+using SockLenT = int;
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <unistd.h>
+using TestSocket = int;
+constexpr TestSocket kInvalidSocket = -1;
+inline void closeTestSocket(TestSocket s) { close(s); }
+using SockLenT = socklen_t;
+#endif
 
 #include <atomic>
 #include <chrono>
@@ -50,15 +68,17 @@ public:
     ~LoopbackMockServer() { stop(); }
 
     bool start(Handler h) {
+#ifdef _WIN32
         static std::once_flag wsaOnce;
         std::call_once(wsaOnce, []() {
             WSADATA wsa{};
             WSAStartup(MAKEWORD(2, 2), &wsa);
         });
+#endif
 
         handler_ = std::move(h);
         listenSock_ = socket(ipv6_ ? AF_INET6 : AF_INET, SOCK_STREAM, IPPROTO_TCP);
-        if (listenSock_ == INVALID_SOCKET) return false;
+        if (listenSock_ == kInvalidSocket) return false;
 
         if (ipv6_) {
             int v6only = 1;
@@ -68,9 +88,9 @@ public:
             addr.sin6_addr = in6addr_loopback;
             addr.sin6_port = 0;
             if (bind(listenSock_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
-                closesocket(listenSock_); listenSock_ = INVALID_SOCKET; return false;
+                closeTestSocket(listenSock_); listenSock_ = kInvalidSocket; return false;
             }
-            int len = sizeof(addr);
+            SockLenT len = sizeof(addr);
             getsockname(listenSock_, reinterpret_cast<sockaddr*>(&addr), &len);
             port_ = ntohs(addr.sin6_port);
         } else {
@@ -79,15 +99,15 @@ public:
             addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
             addr.sin_port = 0;
             if (bind(listenSock_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
-                closesocket(listenSock_); listenSock_ = INVALID_SOCKET; return false;
+                closeTestSocket(listenSock_); listenSock_ = kInvalidSocket; return false;
             }
-            int len = sizeof(addr);
+            SockLenT len = sizeof(addr);
             getsockname(listenSock_, reinterpret_cast<sockaddr*>(&addr), &len);
             port_ = ntohs(addr.sin_port);
         }
 
         if (listen(listenSock_, 16) != 0) {
-            closesocket(listenSock_); listenSock_ = INVALID_SOCKET; return false;
+            closeTestSocket(listenSock_); listenSock_ = kInvalidSocket; return false;
         }
 
         running_.store(true, std::memory_order_release);
@@ -97,9 +117,9 @@ public:
 
     void stop() {
         running_.store(false, std::memory_order_release);
-        if (listenSock_ != INVALID_SOCKET) {
-            closesocket(listenSock_);
-            listenSock_ = INVALID_SOCKET;
+        if (listenSock_ != kInvalidSocket) {
+            closeTestSocket(listenSock_);
+            listenSock_ = kInvalidSocket;
         }
         if (thread_.joinable()) thread_.join();
     }
@@ -110,17 +130,17 @@ public:
     }
 
 private:
-    static bool sendAll(SOCKET s, const char* data, size_t len) {
+    static bool sendAll(TestSocket s, const char* data, size_t len) {
         size_t sent = 0;
         while (sent < len) {
-            int n = send(s, data + sent, static_cast<int>(len - sent), 0);
+            auto n = send(s, data + sent, static_cast<int>(len - sent), 0);
             if (n <= 0) return false;
             sent += static_cast<size_t>(n);
         }
         return true;
     }
 
-    static bool readHttpRequest(SOCKET s, MockHttpRequest& out) {
+    static bool readHttpRequest(TestSocket s, MockHttpRequest& out) {
         std::string buf;
         char tmp[4096];
         size_t headerEnd = std::string::npos;
@@ -159,9 +179,14 @@ private:
         return true;
     }
 
-    void handleClient(SOCKET cli) {
+    void handleClient(TestSocket cli) {
+#ifdef _WIN32
         DWORD tv = 1500;
         setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
+#else
+        timeval tv{ 1, 500000 };
+        setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
+#endif
         while (running_.load(std::memory_order_acquire)) {
             MockHttpRequest req;
             if (!readHttpRequest(cli, req)) break;
@@ -186,7 +211,7 @@ private:
                     snprintf(hexBuf, sizeof(hexBuf), "%zx\r\n", ch.size());
                     std::string frame = std::string(hexBuf) + ch + "\r\n";
                     if (!sendAll(cli, frame.data(), frame.size())) break;
-                    Sleep(5);
+                    platform::sleepMs(5);
                 }
                 sendAll(cli, "0\r\n\r\n", 5);
                 break;
@@ -201,7 +226,7 @@ private:
                 if (!sendAll(cli, raw.data(), raw.size())) break;
             }
         }
-        closesocket(cli);
+        closeTestSocket(cli);
     }
 
     void serveLoop() {
@@ -210,16 +235,22 @@ private:
             FD_ZERO(&rfds);
             FD_SET(listenSock_, &rfds);
             timeval tv{ 0, 50000 }; // 50ms poll
-            int r = select(0, &rfds, nullptr, nullptr, &tv);
+            int nfds =
+#ifdef _WIN32
+                0;
+#else
+                static_cast<int>(listenSock_) + 1;
+#endif
+            int r = select(nfds, &rfds, nullptr, nullptr, &tv);
             if (r <= 0) continue;
-            SOCKET cli = accept(listenSock_, nullptr, nullptr);
-            if (cli == INVALID_SOCKET) break;
+            TestSocket cli = accept(listenSock_, nullptr, nullptr);
+            if (cli == kInvalidSocket) break;
             handleClient(cli);
         }
     }
 
     bool ipv6_ = false;
-    SOCKET listenSock_ = INVALID_SOCKET;
+    TestSocket listenSock_ = kInvalidSocket;
     int port_ = 0;
     std::atomic<bool> running_{ false };
     Handler handler_;
@@ -270,7 +301,7 @@ void testOllamaLocalEndToEnd() {
         // UTF-8 BOM JSON parsing + explicit provider precedence over stale legacy mode + "ollama" alias
         std::wstring bomCfgPath = tempTestDirW() + L"hoverdict_ollama_bom_cfg.json";
         {
-            std::ofstream f(bomCfgPath, std::ios::binary | std::ios::trunc);
+            std::ofstream f(fsPathFromWide(bomCfgPath), std::ios::binary | std::ios::trunc);
             f << "\xEF\xBB\xBF"
               << R"({"ai":{"enabled":true,"provider":"ollama","mode":"openai_api","external_endpoint":"http://127.0.0.1:11434/v1/chat/completions","external_model":"qwen3.5:4b","external_translate_endpoint":"http://127.0.0.1:11435/v1/chat/completions","external_translate_model":"qwen3.5:4b"}})";
         }
@@ -281,7 +312,7 @@ void testOllamaLocalEndToEnd() {
         EXPECT_EQ(bomCfg.ai.effectivePrimaryModel(), std::string("qwen3.5:4b"));
         bomCfg.ai.mode = "off"; // Stale legacy mode must NOT override explicit provider="external_local"
         EXPECT_TRUE(bomCfg.ai.effectiveProvider() == AiProvider::ExternalLocal);
-        DeleteFileW(bomCfgPath.c_str());
+        removeFileIfExistsW(bomCfgPath);
 
         // Native Ollama NDJSON streaming unit test (mid-line split, thinking ignored, inline <think> stripped, usage, error)
         {

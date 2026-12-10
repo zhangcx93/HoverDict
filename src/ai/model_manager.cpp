@@ -4,9 +4,10 @@
 #include "common/fs_utils.h"
 #include "common/json_lite.h"
 #include "common/utf8.h"
+#include "platform/platform.h"
 
-#include <windows.h>
 #include <algorithm>
+#include <filesystem>
 
 namespace hoverdict {
 
@@ -46,7 +47,9 @@ ModelManager::~ModelManager() {
 }
 
 std::wstring ModelManager::modelsDir() const {
-    return modelsDirOverride_.empty() ? (getExeDirW() + L"\\models") : modelsDirOverride_;
+    return modelsDirOverride_.empty()
+        ? pathToWide((fsPathFromUtf8(platform::getUserDataDirUtf8()) / "models").make_preferred())
+        : modelsDirOverride_;
 }
 
 std::string ModelManager::modelsDirUtf8() const {
@@ -54,7 +57,7 @@ std::string ModelManager::modelsDirUtf8() const {
 }
 
 std::wstring ModelManager::manualRegistryPath() const {
-    return modelsDir() + L"\\manual_models.json";
+    return pathToWide((fsPathFromWide(modelsDir()) / "manual_models.json").make_preferred());
 }
 
 std::string ModelManager::toStoredPathUtf8(const std::wstring& absPath) const {
@@ -73,26 +76,26 @@ bool ModelManager::writeModelManifest(const std::wstring& folderW, const Install
     obj["hf_repo"] = m.hfRepo;
     obj["model_file"] = extractFileName(m.modelPath);
     obj["mmproj_file"] = m.mmprojPath.empty() ? "" : extractFileName(m.mmprojPath);
-    return writeJsonFileW(folderW + L"\\model.json", obj);
+    return writeJsonFileW(pathToWide((fsPathFromWide(folderW) / "model.json").make_preferred()), obj);
 }
 
 bool ModelManager::readModelManifest(const std::wstring& manifestPath, InstalledModel& out) const {
     JsonValue obj;
     if (!readJsonFileW(manifestPath, obj) || !obj.isObject()) return false;
 
-    std::wstring folderW = manifestPath;
-    if (size_t slash = folderW.find_last_of(L"\\/"); slash != std::wstring::npos) folderW.resize(slash);
+    std::filesystem::path folderPath = fsPathFromWide(manifestPath).parent_path();
+    std::wstring folderW = pathToWide(folderPath);
 
     std::string modelFile = obj.get("model_file").asString();
     std::string mmprojFile = obj.get("mmproj_file").asString();
     if (modelFile.empty()) return false;
 
-    std::wstring modelAbs = folderW + L"\\" + utf8ToWide(modelFile);
+    std::wstring modelAbs = pathToWide((folderPath / fsPathFromUtf8(modelFile)).make_preferred());
     if (!fileExistsW(modelAbs)) return false;
 
     std::wstring mmprojAbs;
     if (!mmprojFile.empty()) {
-        mmprojAbs = folderW + L"\\" + utf8ToWide(mmprojFile);
+        mmprojAbs = pathToWide((folderPath / fsPathFromUtf8(mmprojFile)).make_preferred());
         if (!fileExistsW(mmprojAbs)) mmprojAbs.clear();
     }
 
@@ -173,102 +176,98 @@ std::vector<InstalledModel> ModelManager::scanInstalledModels() const {
     };
 
     if (dirExistsW(baseDir)) {
-        WIN32_FIND_DATAW fd{};
-        HANDLE hFind = FindFirstFileW((baseDir + L"\\*").c_str(), &fd);
-        if (hFind != INVALID_HANDLE_VALUE) {
-            std::vector<std::wstring> flatModels, flatMmprojs;
-            do {
-                std::wstring name = fd.cFileName;
-                if (name == L"." || name == L"..") continue;
-                std::wstring full = baseDir + L"\\" + name;
+        std::error_code ec;
+        std::vector<std::wstring> flatModels, flatMmprojs;
+        for (const auto& entry : std::filesystem::directory_iterator(fsPathFromWide(baseDir), ec)) {
+            if (ec) break;
+            std::filesystem::path fullPath = entry.path();
+            std::wstring full = pathToWide(fullPath);
+            std::string nameUtf8 = pathToUtf8(fullPath.filename());
 
-                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-                    std::wstring manifest = full + L"\\model.json";
-                    InstalledModel m;
-                    if (fileExistsW(manifest) && readModelManifest(manifest, m)) {
-                        if (!hasId(m.id)) result.push_back(std::move(m));
-                    } else {
-                        WIN32_FIND_DATAW sfd{};
-                        HANDLE hs = FindFirstFileW((full + L"\\*.gguf").c_str(), &sfd);
-                        if (hs != INVALID_HANDLE_VALUE) {
-                            std::wstring mainG, mmG;
-                            do {
-                                if (sfd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-                                std::string fn = toLowerAscii(wideToUtf8(sfd.cFileName));
-                                if (fn.find("mmproj") != std::string::npos) {
-                                    if (mmG.empty()) mmG = full + L"\\" + sfd.cFileName;
-                                } else if (mainG.empty()) {
-                                    mainG = full + L"\\" + sfd.cFileName;
-                                }
-                            } while (FindNextFileW(hs, &sfd));
-                            FindClose(hs);
-
-                            if (!mainG.empty()) {
-                                InstalledModel dm;
-                                dm.id = sanitizeModelSlug(wideToUtf8(name));
-                                dm.displayName = wideToUtf8(name);
-                                dm.alias = dm.id;
-                                dm.role = mmG.empty() ? ModelRole::TranslatorOnly : ModelRole::VisionAndTranslate;
-                                dm.isDedicatedMt = isDedicatedMtModelName(dm.displayName);
-                                dm.source = "bundled";
-                                dm.modelPath = toStoredPathUtf8(mainG);
-                                dm.mmprojPath = mmG.empty() ? "" : toStoredPathUtf8(mmG);
-                                dm.folderPath = toStoredPathUtf8(full);
-                                dm.modelBytes = getFileSize64W(mainG);
-                                dm.mmprojBytes = mmG.empty() ? 0 : getFileSize64W(mmG);
-                                dm.totalBytes = dm.modelBytes + dm.mmprojBytes;
-                                dm.isManagedLocal = true;
-                                if (!hasId(dm.id)) result.push_back(std::move(dm));
-                            }
-                        }
-                    }
-                } else {
-                    std::string low = toLowerAscii(wideToUtf8(name));
-                    if (low.size() > 5 && low.compare(low.size() - 5, 5, ".gguf") == 0) {
-                        (low.find("mmproj") != std::string::npos ? flatMmprojs : flatModels).push_back(full);
-                    }
-                }
-            } while (FindNextFileW(hFind, &fd));
-            FindClose(hFind);
-
-            for (const auto& mf : flatModels) {
-                std::string fname = extractFileName(wideToUtf8(mf));
-                std::string low = toLowerAscii(fname);
+            std::error_code typeEc;
+            if (entry.is_directory(typeEc)) {
+                std::wstring manifest = pathToWide((fullPath / "model.json").make_preferred());
                 InstalledModel m;
-                m.source = "bundled";
-                m.modelPath = toStoredPathUtf8(mf);
-                m.modelBytes = getFileSize64W(mf);
-                m.isManagedLocal = true;
-
-                if (ai_detail::isLikelyVisionModelName(fname) && !flatMmprojs.empty()) {
-                    std::wstring chosenMm = flatMmprojs[0];
-                    for (const auto& mm : flatMmprojs) {
-                        std::string mmLow = toLowerAscii(extractFileName(wideToUtf8(mm)));
-                        if (low.find("qwen3-vl-4b") != std::string::npos && mmLow.find("4b") != std::string::npos) {
-                            chosenMm = mm;
-                            break;
+                if (fileExistsW(manifest) && readModelManifest(manifest, m)) {
+                    if (!hasId(m.id)) result.push_back(std::move(m));
+                } else {
+                    std::wstring mainG, mmG;
+                    std::error_code subEc;
+                    for (const auto& sub : std::filesystem::directory_iterator(fullPath, subEc)) {
+                        if (subEc) break;
+                        std::error_code fEc;
+                        if (!sub.is_regular_file(fEc)) continue;
+                        std::string fn = toLowerAscii(pathToUtf8(sub.path().filename()));
+                        if (fn.size() <= 5 || fn.compare(fn.size() - 5, 5, ".gguf") != 0) continue;
+                        if (fn.find("mmproj") != std::string::npos) {
+                            if (mmG.empty()) mmG = pathToWide(sub.path());
+                        } else if (mainG.empty()) {
+                            mainG = pathToWide(sub.path());
                         }
                     }
-                    m.mmprojPath = toStoredPathUtf8(chosenMm);
-                    m.mmprojBytes = getFileSize64W(chosenMm);
+                    if (!mainG.empty()) {
+                        InstalledModel dm;
+                        dm.id = sanitizeModelSlug(nameUtf8);
+                        dm.displayName = nameUtf8;
+                        dm.alias = dm.id;
+                        dm.role = mmG.empty() ? ModelRole::TranslatorOnly : ModelRole::VisionAndTranslate;
+                        dm.isDedicatedMt = isDedicatedMtModelName(dm.displayName);
+                        dm.source = "bundled";
+                        dm.modelPath = toStoredPathUtf8(mainG);
+                        dm.mmprojPath = mmG.empty() ? "" : toStoredPathUtf8(mmG);
+                        dm.folderPath = toStoredPathUtf8(full);
+                        dm.modelBytes = getFileSize64W(mainG);
+                        dm.mmprojBytes = mmG.empty() ? 0 : getFileSize64W(mmG);
+                        dm.totalBytes = dm.modelBytes + dm.mmprojBytes;
+                        dm.isManagedLocal = true;
+                        if (!hasId(dm.id)) result.push_back(std::move(dm));
+                    }
                 }
-
-                if (low.find("qwen3-vl-4b") != std::string::npos || low.find("qwen3vl-4b") != std::string::npos) {
-                    const auto* spec = findOfficialModelById("qwen3-vl-4b");
-                    m.id = "qwen3-vl-4b";
-                    m.displayName = spec ? spec->displayName : "Qwen3-VL 4B";
-                    m.alias = "qwen3-vl-4b";
-                    m.hfRepo = spec ? spec->hfRepo : "";
-                } else {
-                    m.id = sanitizeModelSlug(stripExtension(fname));
-                    m.displayName = stripExtension(fname);
-                    m.alias = m.id;
+            } else if (entry.is_regular_file(typeEc)) {
+                std::string low = toLowerAscii(nameUtf8);
+                if (low.size() > 5 && low.compare(low.size() - 5, 5, ".gguf") == 0) {
+                    (low.find("mmproj") != std::string::npos ? flatMmprojs : flatModels).push_back(full);
                 }
-                m.role = m.mmprojPath.empty() ? ModelRole::TranslatorOnly : ModelRole::VisionAndTranslate;
-                m.isDedicatedMt = isDedicatedMtModelName(m.displayName);
-                m.totalBytes = m.modelBytes + m.mmprojBytes;
-                if (!hasId(m.id)) result.push_back(std::move(m));
             }
+        }
+
+        for (const auto& mf : flatModels) {
+            std::string fname = extractFileName(wideToUtf8(mf));
+            std::string low = toLowerAscii(fname);
+            InstalledModel m;
+            m.source = "bundled";
+            m.modelPath = toStoredPathUtf8(mf);
+            m.modelBytes = getFileSize64W(mf);
+            m.isManagedLocal = true;
+
+            if (ai_detail::isLikelyVisionModelName(fname) && !flatMmprojs.empty()) {
+                std::wstring chosenMm = flatMmprojs[0];
+                for (const auto& mm : flatMmprojs) {
+                    std::string mmLow = toLowerAscii(extractFileName(wideToUtf8(mm)));
+                    if (low.find("qwen3-vl-4b") != std::string::npos && mmLow.find("4b") != std::string::npos) {
+                        chosenMm = mm;
+                        break;
+                    }
+                }
+                m.mmprojPath = toStoredPathUtf8(chosenMm);
+                m.mmprojBytes = getFileSize64W(chosenMm);
+            }
+
+            if (low.find("qwen3-vl-4b") != std::string::npos || low.find("qwen3vl-4b") != std::string::npos) {
+                const auto* spec = findOfficialModelById("qwen3-vl-4b");
+                m.id = "qwen3-vl-4b";
+                m.displayName = spec ? spec->displayName : "Qwen3-VL 4B";
+                m.alias = "qwen3-vl-4b";
+                m.hfRepo = spec ? spec->hfRepo : "";
+            } else {
+                m.id = sanitizeModelSlug(stripExtension(fname));
+                m.displayName = stripExtension(fname);
+                m.alias = m.id;
+            }
+            m.role = m.mmprojPath.empty() ? ModelRole::TranslatorOnly : ModelRole::VisionAndTranslate;
+            m.isDedicatedMt = isDedicatedMtModelName(m.displayName);
+            m.totalBytes = m.modelBytes + m.mmprojBytes;
+            if (!hasId(m.id)) result.push_back(std::move(m));
         }
     }
 
@@ -306,7 +305,9 @@ void ModelManager::applyLocalModelSelection(AppConfig& cfg,
                                             const InstalledModel* translateModel) {
     cfg.ai.enabled = true;
     cfg.ai.provider = "builtin_local";
-    if (cfg.ai.managedLlama.serverExe.empty()) cfg.ai.managedLlama.serverExe = "runtime/llama-server.exe";
+    if (cfg.ai.managedLlama.serverExe.empty()) {
+        cfg.ai.managedLlama.serverExe = platform::defaultLlamaServerRelPath();
+    }
     if (cfg.ai.managedLlama.port <= 0) cfg.ai.managedLlama.port = 18080;
     if (cfg.ai.managedLlama.translatePort <= 0 || cfg.ai.managedLlama.translatePort == cfg.ai.managedLlama.port) {
         cfg.ai.managedLlama.translatePort = cfg.ai.managedLlama.port + 1;
@@ -411,10 +412,11 @@ bool ModelManager::deleteModel(const std::string& modelId,
         std::wstring pW = resolvePathW(pathUtf8);
         if (!fileExistsW(pW)) return true;
         uint64_t sz = getFileSize64W(pW);
-        if (!DeleteFileW(pW.c_str())) {
+        std::error_code ec;
+        if (!std::filesystem::remove(fsPathFromWide(pW), ec) || ec) {
             if (required) {
-                outError = "Could not delete model file (in use or permission denied, err=" +
-                           std::to_string(GetLastError()) + ")";
+                outError = "Could not delete model file (in use or permission denied" +
+                           (ec ? (": " + ec.message()) : std::string{}) + ")";
                 return false;
             }
             return true;
@@ -437,19 +439,19 @@ bool ModelManager::deleteModel(const std::string& modelId,
         if (!tryDelete(target.modelPath, true)) return false;
         tryDelete(target.mmprojPath, false);
         if (!target.folderPath.empty()) {
-            std::wstring folderW = resolvePathW(target.folderPath);
-            DeleteFileW((folderW + L"\\model.json").c_str());
-            WIN32_FIND_DATAW fd{};
-            HANDLE hf = FindFirstFileW((folderW + L"\\*.part").c_str(), &fd);
-            if (hf != INVALID_HANDLE_VALUE) {
-                do {
-                    if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
-                        DeleteFileW((folderW + L"\\" + fd.cFileName).c_str());
-                    }
-                } while (FindNextFileW(hf, &fd));
-                FindClose(hf);
+            std::filesystem::path folderP = fsPathFromWide(resolvePathW(target.folderPath));
+            std::error_code ec;
+            std::filesystem::remove(folderP / "model.json", ec);
+            for (const auto& entry : std::filesystem::directory_iterator(folderP, ec)) {
+                if (ec) break;
+                std::error_code fEc;
+                if (entry.is_regular_file(fEc) &&
+                    toLowerAscii(pathToUtf8(entry.path().extension())) == ".part") {
+                    std::filesystem::remove(entry.path(), fEc);
+                }
             }
-            RemoveDirectoryW(folderW.c_str());
+            std::error_code rmEc;
+            std::filesystem::remove(folderP, rmEc);
         }
     }
     if (outBytesFreed) *outBytesFreed = freed;

@@ -1,11 +1,12 @@
 #pragma once
 
-#include <windows.h>
+#include "common/utf8.h"
+#include "platform/platform.h"
+
 #include <condition_variable>
 #include <cstdio>
 #include <deque>
 #include <mutex>
-#include <share.h>
 #include <string>
 #include <thread>
 
@@ -21,10 +22,10 @@ public:
         return s;
     }
 
-    void init(const std::wstring& logPath) {
+    void initUtf8(const std::string& logPathUtf8) {
         {
             std::lock_guard<std::mutex> lock(mu_);
-            logPath_ = logPath;
+            logPathUtf8_ = logPathUtf8;
             reopenLocked(false);
             if (!running_) {
                 running_ = true;
@@ -32,6 +33,10 @@ public:
             }
         }
         cv_.notify_one();
+    }
+
+    void init(const std::wstring& logPath) {
+        initUtf8(wideToUtf8(logPath));
     }
 
     void shutdown() {
@@ -52,18 +57,17 @@ public:
     }
 
     void log(const char* level, const std::string& msg) {
-        SYSTEMTIME st{};
-        GetLocalTime(&st);
+        uint32_t hour = 0, minute = 0, second = 0, millis = 0;
+        platform::getLocalTimeFields(hour, minute, second, millis);
         char prefix[64];
-        snprintf(prefix, sizeof(prefix), "[%02u:%02u:%02u.%03u][%s] ",
-                 st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, level);
+        std::snprintf(prefix, sizeof(prefix), "[%02u:%02u:%02u.%03u][%s] ",
+                      hour, minute, second, millis, level);
         std::string line = std::string(prefix) + msg + "\n";
 
         {
             std::lock_guard<std::mutex> lock(mu_);
             if (!running_) {
-                // Before init() or after shutdown(), write directly to debugger only (never block)
-                OutputDebugStringA(line.c_str());
+                platform::debugOutput(line);
                 return;
             }
             if (queue_.size() >= kMaxQueueLines) {
@@ -84,25 +88,21 @@ private:
 
     void closeLocked() {
         if (fp_) {
-            fclose(fp_);
+            std::fclose(fp_);
             fp_ = nullptr;
         }
     }
 
     void reopenLocked(bool truncate) {
         closeLocked();
-        if (logPath_.empty()) return;
-        fp_ = _wfsopen(logPath_.c_str(), truncate ? L"wb" : L"ab", _SH_DENYNO);
+        if (logPathUtf8_.empty()) return;
+        size_t sz = 0;
+        fp_ = platform::openLogFile(logPathUtf8_, truncate, sz);
         if (fp_) {
-            if (_fseeki64(fp_, 0, SEEK_END) == 0) {
-                __int64 pos = _ftelli64(fp_);
-                writtenBytes_ = (pos > 0) ? static_cast<size_t>(pos) : 0;
-            } else {
-                writtenBytes_ = 0;
-            }
+            writtenBytes_ = sz;
             if (!truncate && writtenBytes_ > kMaxLogFileBytes) {
-                fclose(fp_);
-                fp_ = _wfsopen(logPath_.c_str(), L"wb", _SH_DENYNO);
+                std::fclose(fp_);
+                fp_ = platform::openLogFile(logPathUtf8_, true, sz);
                 writtenBytes_ = 0;
             }
         }
@@ -119,7 +119,7 @@ private:
             }
 
             for (const auto& line : batch) {
-                OutputDebugStringA(line.c_str());
+                platform::debugOutput(line);
             }
 
             {
@@ -130,10 +130,10 @@ private:
                             reopenLocked(true);
                             if (!fp_) break;
                         }
-                        fwrite(line.data(), 1, line.size(), fp_);
+                        std::fwrite(line.data(), 1, line.size(), fp_);
                         writtenBytes_ += line.size();
                     }
-                    if (fp_) fflush(fp_);
+                    if (fp_) std::fflush(fp_);
                 }
             }
             batch.clear();
@@ -143,8 +143,8 @@ private:
     std::mutex mu_;
     std::condition_variable cv_;
     std::deque<std::string> queue_;
-    std::wstring logPath_;
-    FILE* fp_ = nullptr;
+    std::string logPathUtf8_;
+    std::FILE* fp_ = nullptr;
     size_t writtenBytes_ = 0;
     bool running_ = false;
     std::thread writer_;

@@ -5,8 +5,8 @@
 #include "common/log.h"
 #include "common/utf8.h"
 
-#include <windows.h>
 #include <algorithm>
+#include <filesystem>
 #include <vector>
 
 namespace hoverdict {
@@ -61,7 +61,7 @@ bool ModelManager::startDownloadInternal(const std::string& modelId,
                                          const std::string& hfToken,
                                          ProgressObserver onUpdate) {
     std::string base = normalizeHfBase(hfBaseUrl);
-    std::wstring folderW = modelsDir() + L"\\" + utf8ToWide(modelId);
+    std::wstring folderW = pathToWide((fsPathFromWide(modelsDir()) / fsPathFromUtf8(modelId)).make_preferred());
 
     return dlSlot_.start(
         std::move(onUpdate),
@@ -77,9 +77,10 @@ bool ModelManager::startDownloadInternal(const std::string& modelId,
 
             struct FileTask { std::string remotePath; std::wstring localPath; std::string label; };
             std::vector<FileTask> tasks;
-            tasks.push_back({ ggufFile, folderW + L"\\" + utf8ToWide(extractFileName(ggufFile)), extractFileName(ggufFile) });
+            std::filesystem::path folderP = fsPathFromWide(folderW);
+            tasks.push_back({ ggufFile, pathToWide((folderP / fsPathFromUtf8(extractFileName(ggufFile))).make_preferred()), extractFileName(ggufFile) });
             if (!mmprojFile.empty()) {
-                tasks.push_back({ mmprojFile, folderW + L"\\" + utf8ToWide(extractFileName(mmprojFile)), extractFileName(mmprojFile) });
+                tasks.push_back({ mmprojFile, pathToWide((folderP / fsPathFromUtf8(extractFileName(mmprojFile))).make_preferred()), extractFileName(mmprojFile) });
             }
 
             uint64_t completedPriorBytes = 0;
@@ -133,10 +134,10 @@ bool ModelManager::startDownloadInternal(const std::string& modelId,
             } else {
                 if (wasCancelled) {
                     for (const auto& t : tasks) {
-                        DeleteFileW(t.localPath.c_str());
-                        DeleteFileW((t.localPath + L".part").c_str());
+                        removeFileIfExistsW(t.localPath);
+                        removeFileIfExistsW(t.localPath + L".part");
                     }
-                    RemoveDirectoryW(folderW.c_str());
+                    removeEmptyDirW(folderW);
                 }
                 logWarn("Model download stopped for '" + displayName + "': " + failError);
             }
