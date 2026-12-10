@@ -23,6 +23,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 using namespace hoverdict;
@@ -50,7 +51,9 @@ std::string stripCppComments(const std::string& src) {
 
 void collectSourceFilesRecursive(const std::filesystem::path& dir,
                                  std::vector<std::filesystem::path>& out,
-                                 bool skipPlatformSubdirs = false) {
+                                 bool skipPlatformSubdirs = false,
+                                 bool skipMacosDir = false,
+                                 bool includeObjCpp = false) {
     std::error_code ec;
     if (!std::filesystem::is_directory(dir, ec)) return;
     for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
@@ -59,12 +62,20 @@ void collectSourceFilesRecursive(const std::filesystem::path& dir,
         if (entry.is_directory(tEc)) {
             std::string name = toLowerAscii(pathToUtf8(entry.path().filename()));
             if (skipPlatformSubdirs && (name == "win" || name == "macos")) continue;
-            collectSourceFilesRecursive(entry.path(), out, skipPlatformSubdirs);
+            if (skipMacosDir && name == "macos") continue;
+            collectSourceFilesRecursive(entry.path(), out, skipPlatformSubdirs, skipMacosDir, includeObjCpp);
         } else if (entry.is_regular_file(tEc)) {
             std::string ext = toLowerAscii(pathToUtf8(entry.path().extension()));
-            if (ext == ".cpp" || ext == ".h") out.push_back(entry.path());
+            if (ext == ".cpp" || ext == ".h" || (includeObjCpp && ext == ".mm")) {
+                out.push_back(entry.path());
+            }
         }
     }
+}
+
+bool isIdentChar(char c) {
+    unsigned char u = static_cast<unsigned char>(c);
+    return (u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z') || (u >= '0' && u <= '9') || u == '_';
 }
 
 } // namespace
@@ -334,6 +345,86 @@ void testCrossPlatformSourceInvariants() {
                           << ": forbidden Windows/MSVC token '" << r.token << "' (" << r.reason << ")\n";
                 ++gFailures;
             }
+        }
+    }
+}
+
+void testStructuralCodebaseInvariants() {
+#ifdef HOVERDICT_SOURCE_DIR
+    std::filesystem::path repoRoot = fsPathFromUtf8(std::string(HOVERDICT_SOURCE_DIR));
+#else
+    std::filesystem::path repoRoot = fsPathFromUtf8(".");
+#endif
+    std::filesystem::path srcRoot = repoRoot / "src";
+    std::filesystem::path testsRoot = repoRoot / "tests";
+
+    // 1. File-size ceiling: keep every non-macOS C++ implementation file modular (<= 1,050 lines)
+    //    so both humans and coding agents can read and edit modules cleanly in one context window.
+    constexpr size_t kMaxCppLines = 1050;
+    std::vector<std::filesystem::path> nonMacFiles;
+    collectSourceFilesRecursive(srcRoot, nonMacFiles, /*skipPlatformSubdirs=*/false, /*skipMacosDir=*/true);
+    size_t checkedCpp = 0;
+    for (const auto& path : nonMacFiles) {
+        if (!asciiCaseInsensitiveEquals(pathToUtf8(path.extension()), ".cpp")) continue;
+        ++checkedCpp;
+        std::ifstream f(path, std::ios::binary);
+        EXPECT_TRUE(f.good());
+        std::string raw((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        size_t lines = 0;
+        for (char c : raw) if (c == '\n') ++lines;
+        if (!raw.empty() && raw.back() != '\n') ++lines;
+        if (lines > kMaxCppLines) {
+            std::cerr << "[FAIL] Structural file-size ceiling exceeded in " << pathToUtf8(path)
+                      << ": " << lines << " lines (limit: " << kMaxCppLines << ")\n";
+            ++gFailures;
+        }
+    }
+    EXPECT_TRUE(checkedCpp >= 50);
+
+    // 2. Zero dead i18n StrId keys: every key declared in i18n_en.inc must be referenced outside i18n tables.
+    std::vector<std::string> declaredKeys;
+    {
+        std::ifstream inc(srcRoot / "common" / "i18n_en.inc", std::ios::binary);
+        EXPECT_TRUE(inc.good());
+        std::string line;
+        while (std::getline(inc, line)) {
+            size_t pos = line.find("HOVERDICT_STR(");
+            if (pos == std::string::npos) continue;
+            pos += 14;
+            while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) ++pos;
+            size_t start = pos;
+            while (pos < line.size() && isIdentChar(line[pos])) ++pos;
+            if (pos > start) declaredKeys.push_back(line.substr(start, pos - start));
+        }
+    }
+    EXPECT_TRUE(declaredKeys.size() >= 300);
+
+    std::vector<std::filesystem::path> allCodeFiles;
+    collectSourceFilesRecursive(srcRoot, allCodeFiles, false, false, /*includeObjCpp=*/true);
+    collectSourceFilesRecursive(testsRoot, allCodeFiles, false, false, /*includeObjCpp=*/true);
+
+    std::unordered_set<std::string> usedKeys;
+    usedKeys.reserve(declaredKeys.size() * 2);
+    for (const auto& path : allCodeFiles) {
+        std::string base = toLowerAscii(pathToUtf8(path.filename()));
+        if (base == "i18n.h" || base == "i18n_zh.cpp" || base == "i18n_tr.cpp" || base == "i18n_locales.cpp") {
+            continue;
+        }
+        std::ifstream f(path, std::ios::binary);
+        if (!f.good()) continue;
+        std::string code = stripCppComments(std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>()));
+        size_t pos = 0;
+        while ((pos = code.find("StrId::", pos)) != std::string::npos) {
+            pos += 7;
+            size_t start = pos;
+            while (pos < code.size() && isIdentChar(code[pos])) ++pos;
+            if (pos > start) usedKeys.insert(code.substr(start, pos - start));
+        }
+    }
+    for (const auto& key : declaredKeys) {
+        if (usedKeys.find(key) == usedKeys.end()) {
+            std::cerr << "[FAIL] Dead i18n key in src/common/i18n_en.inc (0 callers): StrId::" << key << "\n";
+            ++gFailures;
         }
     }
 }

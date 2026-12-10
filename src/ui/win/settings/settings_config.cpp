@@ -1,5 +1,6 @@
 #include "ui/win/settings_window.h"
 #include "ui/settings_presets.h"
+#include "common/fs_utils.h"
 #include "common/utf8.h"
 
 #include <algorithm>
@@ -20,46 +21,38 @@ int clampHoldMs(int raw) {
     return std::max(50, std::min(2000, raw > 0 ? raw : 200));
 }
 
-int findShortcutIdx(const std::vector<int>& vks) {
-    const auto& presets = shortcutPresets();
+template <typename Vec, typename Pred>
+int findPresetIdx(const Vec& presets, Pred&& match, int fallback = 0) {
     for (size_t i = 0; i < presets.size(); ++i) {
-        if (presets[i].vks == vks) return static_cast<int>(i);
+        if (match(presets[i])) return static_cast<int>(i);
     }
-    return 0;
+    return fallback;
+}
+
+int findShortcutIdx(const std::vector<int>& vks) {
+    return findPresetIdx(shortcutPresets(), [&](const auto& p) { return p.vks == vks; });
 }
 
 int findParaDragIdx(const std::vector<int>& vks) {
     const auto& presets = paraDragPresets();
-    for (size_t i = 0; i < presets.size(); ++i) {
-        if (presets[i].vks == vks) return static_cast<int>(i);
-    }
-    return vks.empty() ? static_cast<int>(presets.size()) - 1 : 0;
+    return findPresetIdx(presets, [&](const auto& p) { return p.vks == vks; },
+                         vks.empty() ? static_cast<int>(presets.size()) - 1 : 0);
 }
 
 int findParaShortcutIdx(const std::vector<int>& vks) {
     const auto& presets = paraShortcutPresets();
-    for (size_t i = 0; i < presets.size(); ++i) {
-        if (presets[i].vks == vks) return static_cast<int>(i);
-    }
-    return vks.empty() ? static_cast<int>(presets.size()) - 1 : 0;
+    return findPresetIdx(presets, [&](const auto& p) { return p.vks == vks; },
+                         vks.empty() ? static_cast<int>(presets.size()) - 1 : 0);
 }
 
 int findUiLangIdx(const std::string& code) {
-    const auto& uiLangs = uiLanguagePresets();
     std::string low = toLowerAscii(code);
-    for (size_t i = 0; i < uiLangs.size(); ++i) {
-        if (toLowerAscii(uiLangs[i].code) == low) return static_cast<int>(i);
-    }
-    return 0;
+    return findPresetIdx(uiLanguagePresets(), [&](const auto& p) { return toLowerAscii(p.code) == low; });
 }
 
 int findTargetLangIdx(const std::string& val) {
-    const auto& langs = targetLangPresets();
     std::string low = toLowerAscii(val);
-    for (size_t i = 0; i < langs.size(); ++i) {
-        if (toLowerAscii(langs[i].value) == low) return static_cast<int>(i);
-    }
-    return 0;
+    return findPresetIdx(targetLanguagePresets(), [&](const auto& p) { return toLowerAscii(p.value) == low; });
 }
 
 std::vector<std::string> normSourceLangs(const std::vector<std::string>& raw) {
@@ -120,7 +113,7 @@ bool SettingsWindow::addDictionaryPath(const std::string& rawPath) {
         std::replace(dn.begin(), dn.end(), '\\', '/');
         if (toLowerAscii(dn) == normLow) return false;
     }
-    dicts_.push_back({ norm, ui::getFileSize64Utf8(norm) });
+    dicts_.push_back({ norm, getFileSize64W(resolvePathW(norm)) });
     if (selectedDictIdx_ < 0) selectedDictIdx_ = 0;
     return true;
 }
@@ -161,7 +154,7 @@ void SettingsWindow::populateFromConfig(const AppConfig& cfg) {
     sourceLanguages_ = normSourceLangs(cfg.sourceLanguages);
     dicts_.clear();
     dicts_.reserve(cfg.dictionaries.size());
-    for (const auto& p : cfg.dictionaries) dicts_.push_back({ p, ui::getFileSize64Utf8(p) });
+    for (const auto& p : cfg.dictionaries) dicts_.push_back({ p, getFileSize64W(resolvePathW(p)) });
     selectedDictIdx_ = dicts_.empty() ? -1 : 0;
 
     activeProvider_ = cfg.ai.effectiveProvider();
@@ -255,7 +248,7 @@ AppConfig SettingsWindow::buildDraftConfig() const {
     if (uiLangIdx_ >= 0 && uiLangIdx_ < static_cast<int>(uiLangs.size())) cfg.uiLanguage = uiLangs[uiLangIdx_].code;
     cfg.sourceLanguages = sourceLanguages_.empty() ? std::vector<std::string>{ "en" } : sourceLanguages_;
 
-    const auto& langs = targetLangPresets();
+    const auto& langs = targetLanguagePresets();
     if (targetLangIdx_ >= 0 && targetLangIdx_ < static_cast<int>(langs.size())) cfg.targetLanguage = langs[targetLangIdx_].value;
 
     cfg.ttsAccent = (ttsAccentIdx_ == 1) ? "uk" : "us";

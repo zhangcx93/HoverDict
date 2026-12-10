@@ -120,11 +120,11 @@ bool DictDownloader::startDownload(const OfficialDictSpec& spec, ProgressObserve
                 ok = buildHdictFromEcdictCsv(tmpFile, finalAbsPath,
                                              spec.kind == OfficialDictKind::EcdictCompact, &cancelFlag, err);
             } else if (spec.kind == OfficialDictKind::CcCedictGzip) {
-                std::vector<uint8_t> gz;
-                std::string text;
+                std::vector<uint8_t> gz, raw;
                 if (!readFileBytesW(tmpFile, gz)) {
                     err = "Cannot read downloaded CC-CEDICT archive";
-                } else if (decompressGzipBuffer(gz, text, err)) {
+                } else if (inflateGzipRaw(gz.data(), gz.size(), raw, &err)) {
+                    std::string text(reinterpret_cast<const char*>(raw.data()), raw.size());
                     finalAbsPath = pathToWide(dir / "cedict.hdict");
                     ok = buildHdictFromCedictText(text, finalAbsPath, &cancelFlag, err);
                 }

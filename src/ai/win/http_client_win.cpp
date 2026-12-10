@@ -1,7 +1,7 @@
 #include "ai/http_client.h"
-#include "ai/local_runtime.h"
 #include "common/fs_utils.h"
 #include "common/utf8.h"
+#include "platform/net.h"
 
 #include <windows.h>
 #include <winhttp.h>
@@ -43,8 +43,8 @@ ParsedUrl crackUrl(const std::string& urlUtf8) {
     } else if (_wcsicmp(p.host.c_str(), L"localhost") == 0 && p.port > 0) {
         // On Windows, `localhost` resolves IPv6 ::1 before 127.0.0.1, causing a 1-2s connect stall
         // against IPv4-only local servers like default Ollama. Bypass IPv6 when only IPv4 is listening.
-        if (LocalRuntimeManager::isLocalPortListeningV4(p.port) &&
-            !LocalRuntimeManager::isLocalPortListeningV6(p.port)) {
+        if (platform::isLocalPortListeningV4(p.port) &&
+            !platform::isLocalPortListeningV6(p.port)) {
             p.host = L"127.0.0.1";
         }
     }
@@ -155,11 +155,10 @@ struct PooledConnect {
     HINTERNET hConnect = nullptr;
     std::wstring host;
     INTERNET_PORT port = 0;
-    bool isLocal = false;
 
     PooledConnect(std::shared_ptr<PooledSession> s, HINTERNET c,
-                  std::wstring h, INTERNET_PORT p, bool loc)
-        : session(std::move(s)), hConnect(c), host(std::move(h)), port(p), isLocal(loc) {}
+                  std::wstring h, INTERNET_PORT p)
+        : session(std::move(s)), hConnect(c), host(std::move(h)), port(p) {}
     ~PooledConnect() {
         if (hConnect) {
             WinHttpCloseHandle(hConnect);
@@ -218,7 +217,7 @@ public:
 
         HINTERNET hConn = WinHttpConnect(sess->hSession, host.c_str(), port, 0);
         if (!hConn) { outErr = "WinHttpConnect failed"; return nullptr; }
-        auto entry = std::make_shared<PooledConnect>(sess, hConn, host, port, isLocal);
+        auto entry = std::make_shared<PooledConnect>(sess, hConn, host, port);
         if (cache.size() >= kMaxCachedConnects) cache.erase(cache.begin());
         cache.push_back(entry);
         return entry;
@@ -342,7 +341,7 @@ public:
         auto sess = std::make_shared<PooledSession>(hSess);
         HINTERNET hConn = WinHttpConnect(hSess, u.host.c_str(), u.port, 0);
         if (!hConn) { outErr = "WinHttpConnect failed"; return false; }
-        conn_ = std::make_shared<PooledConnect>(std::move(sess), hConn, u.host, u.port, isLocal);
+        conn_ = std::make_shared<PooledConnect>(std::move(sess), hConn, u.host, u.port);
         return openRequestOnConnect(conn_->hConnect, u, verb, resolveMs, connectMs, sendMs, recvMs, outErr);
     }
 
@@ -518,8 +517,9 @@ private:
     bool callbackInstalled_ = false;
 };
 
-HttpResponse performRequest(const wchar_t* verb, const std::string& url, const std::string* body,
+HttpResponse executeRequest(const wchar_t* verb, const std::string& url, const std::string* body,
                             const std::string& bearerToken, int timeoutMs,
+                            HttpStreamChunkFn onChunk, bool streamMode,
                             const std::atomic<bool>* cancelFlag,
                             const std::string& extraHeadersUtf8 = "") {
     HttpResponse resp;
@@ -527,7 +527,9 @@ HttpResponse performRequest(const wchar_t* verb, const std::string& url, const s
     ParsedUrl u = crackUrl(url);
     if (!u.valid) { resp.error = "Invalid URL: " + url; return resp; }
 
-    std::wstring headers = L"Accept: application/json\r\n";
+    std::wstring headers = streamMode
+        ? L"Accept: text/event-stream, application/json\r\n"
+        : L"Accept: application/json\r\n";
     if (body) headers += L"Content-Type: application/json; charset=utf-8\r\n";
     if (!bearerToken.empty()) headers += L"Authorization: Bearer " + utf8ToWide(bearerToken) + L"\r\n";
     if (!extraHeadersUtf8.empty()) {
@@ -537,42 +539,58 @@ HttpResponse performRequest(const wchar_t* verb, const std::string& url, const s
     }
 
     const bool isLocal = isLoopbackHost(u.host);
-    const int effTimeout = std::max(300, timeoutMs);
+    const int effTimeout = std::max(streamMode ? 1000 : 300, timeoutMs);
     const int sendBudgetMs = std::min(effTimeout, std::max(6000, effTimeout / 2));
+    const int recvBudgetMs = streamMode ? std::max(effTimeout, 15000) : effTimeout;
+    const uint64_t maxTotalStreamMs = static_cast<uint64_t>(std::max(effTimeout * 4, 90000));
 
-    std::vector<char> chunk(8192); // Declared BEFORE req so it outlives HANDLE_CLOSING
+    std::vector<char> chunk(streamMode ? 4096u : 8192u); // Declared BEFORE req so it outlives HANDLE_CLOSING
     AsyncWinHttpRequest req;
     if (!req.openPooled(u, verb, std::min(effTimeout, 4000), std::min(effTimeout, 5000),
-                        sendBudgetMs, effTimeout, resp.error)) {
+                        sendBudgetMs, recvBudgetMs, resp.error)) {
         return resp;
     }
 
     const uint64_t now0 = GetTickCount64();
     const uint64_t sendDeadline = now0 + static_cast<uint64_t>(sendBudgetMs);
-    const uint64_t deadline = now0 + static_cast<uint64_t>(effTimeout);
+    const uint64_t hdrDeadline = now0 + static_cast<uint64_t>(effTimeout);
+    const uint64_t hardDeadline = now0 + maxTotalStreamMs;
     bool cancelled = false;
-    if (!req.sendAndReceive(headers, body, sendDeadline, deadline, 15, cancelFlag, cancelled, resp.error)) {
+    if (!req.sendAndReceive(headers, body, sendDeadline, hdrDeadline, 15, cancelFlag, cancelled, resp.error)) {
         if (!cancelled) WinHttpPool::instance().invalidate(isLocal, u.host, u.port);
         return resp;
     }
     resp.statusCode = static_cast<int>(req.queryStatusCode());
+    const bool streamToCaller = streamMode && resp.ok() && static_cast<bool>(onChunk);
+    const DWORD maxReadBytes = streamMode ? static_cast<DWORD>(chunk.size()) : 65536u;
+    const size_t maxBodyBytes = streamMode ? (1024u * 1024u) : (8u * 1024u * 1024u);
 
     while (true) {
+        uint64_t stepDeadline = streamToCaller
+            ? std::min(hardDeadline, GetTickCount64() + static_cast<uint64_t>(recvBudgetMs))
+            : hdrDeadline;
         DWORD read = 0;
         std::string chunkErr;
-        int rc = req.readChunk(chunk, 65536u, deadline, 15, cancelFlag, read, cancelled, chunkErr);
+        int rc = req.readChunk(chunk, maxReadBytes, stepDeadline, 15, cancelFlag, read, cancelled, chunkErr);
         if (rc == 0) break;
         if (rc < 0) {
-            if (cancelled || chunkErr.find("timed out") != std::string::npos ||
-                chunkErr.find("failed") != std::string::npos || chunkErr.find("unexpected") != std::string::npos) {
-                resp.error = chunkErr;
-                resp.statusCode = 0;
-                if (!cancelled) WinHttpPool::instance().invalidate(isLocal, u.host, u.port);
-            }
+            resp.error = chunkErr;
+            resp.statusCode = 0;
+            if (!cancelled) WinHttpPool::instance().invalidate(isLocal, u.host, u.port);
             break;
         }
-        resp.body.append(chunk.data(), read);
-        if (resp.body.size() > 8 * 1024 * 1024) break;
+        if (streamToCaller) {
+            if (!onChunk(chunk.data(), read)) {
+                if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
+                    resp.error = "Cancelled";
+                    resp.statusCode = 0;
+                }
+                break;
+            }
+        } else {
+            resp.body.append(chunk.data(), read);
+            if (resp.body.size() > maxBodyBytes) break;
+        }
     }
     return resp;
 }
@@ -587,7 +605,7 @@ HttpResponse httpPostJson(const std::string& url, const std::string& jsonBody,
                           const std::string& bearerToken, int timeoutMs,
                           const std::atomic<bool>* cancelFlag,
                           const std::string& extraHeadersUtf8) {
-    return performRequest(L"POST", url, &jsonBody, bearerToken, timeoutMs, cancelFlag, extraHeadersUtf8);
+    return executeRequest(L"POST", url, &jsonBody, bearerToken, timeoutMs, nullptr, false, cancelFlag, extraHeadersUtf8);
 }
 
 HttpResponse httpPostJsonStream(const std::string& url, const std::string& jsonBody,
@@ -595,83 +613,12 @@ HttpResponse httpPostJsonStream(const std::string& url, const std::string& jsonB
                                 HttpStreamChunkFn onChunk,
                                 const std::atomic<bool>* cancelFlag,
                                 const std::string& extraHeadersUtf8) {
-    HttpResponse resp;
-    if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) { resp.error = "Cancelled"; return resp; }
-    ParsedUrl u = crackUrl(url);
-    if (!u.valid) { resp.error = "Invalid URL: " + url; return resp; }
-
-    std::wstring headers = L"Accept: text/event-stream, application/json\r\n"
-                           L"Content-Type: application/json; charset=utf-8\r\n";
-    if (!bearerToken.empty()) headers += L"Authorization: Bearer " + utf8ToWide(bearerToken) + L"\r\n";
-    if (!extraHeadersUtf8.empty()) {
-        std::wstring ex = utf8ToWide(extraHeadersUtf8);
-        headers += ex;
-        if (ex.size() < 2 || ex.substr(ex.size() - 2) != L"\r\n") headers += L"\r\n";
-    }
-
-    const bool isLocal = isLoopbackHost(u.host);
-    const int effTimeout = std::max(1000, timeoutMs);
-    const int sendBudgetMs = std::min(effTimeout, std::max(6000, effTimeout / 2));
-    const int idleChunkBudgetMs = std::max(effTimeout, 15000);
-    const uint64_t maxTotalStreamMs = static_cast<uint64_t>(std::max(effTimeout * 4, 90000));
-
-    std::vector<char> chunk(4096); // Declared BEFORE req so it outlives HANDLE_CLOSING
-    AsyncWinHttpRequest req;
-    if (!req.openPooled(u, L"POST", std::min(effTimeout, 4000), std::min(effTimeout, 5000),
-                        sendBudgetMs, idleChunkBudgetMs, resp.error)) {
-        return resp;
-    }
-
-    const uint64_t now0 = GetTickCount64();
-    const uint64_t sendDeadline = now0 + static_cast<uint64_t>(sendBudgetMs);
-    const uint64_t hdrDeadline = now0 + static_cast<uint64_t>(effTimeout);
-    const uint64_t hardDeadline = now0 + maxTotalStreamMs;
-    bool cancelled = false;
-    if (!req.sendAndReceive(headers, &jsonBody, sendDeadline, hdrDeadline, 15, cancelFlag, cancelled, resp.error)) {
-        if (!cancelled) WinHttpPool::instance().invalidate(isLocal, u.host, u.port);
-        return resp;
-    }
-    resp.statusCode = static_cast<int>(req.queryStatusCode());
-    const bool streamToCaller = resp.ok() && static_cast<bool>(onChunk);
-
-    while (true) {
-        uint64_t now = GetTickCount64();
-        uint64_t stepDeadline = streamToCaller
-            ? std::min(hardDeadline, now + static_cast<uint64_t>(idleChunkBudgetMs))
-            : hdrDeadline;
-        DWORD read = 0;
-        std::string chunkErr;
-        int rc = req.readChunk(chunk, static_cast<DWORD>(chunk.size()), stepDeadline, 15,
-                               cancelFlag, read, cancelled, chunkErr);
-        if (rc == 0) break;
-        if (rc < 0) {
-            if (cancelled || chunkErr.find("timed out") != std::string::npos ||
-                chunkErr.find("failed") != std::string::npos || chunkErr.find("unexpected") != std::string::npos) {
-                resp.error = chunkErr;
-                resp.statusCode = 0;
-                if (!cancelled) WinHttpPool::instance().invalidate(isLocal, u.host, u.port);
-            }
-            break;
-        }
-        if (streamToCaller) {
-            if (!onChunk(chunk.data(), read)) {
-                if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
-                    resp.error = "Cancelled";
-                    resp.statusCode = 0;
-                }
-                break;
-            }
-        } else {
-            resp.body.append(chunk.data(), read);
-            if (resp.body.size() > 1024 * 1024) break;
-        }
-    }
-    return resp;
+    return executeRequest(L"POST", url, &jsonBody, bearerToken, timeoutMs, std::move(onChunk), true, cancelFlag, extraHeadersUtf8);
 }
 
 HttpResponse httpGet(const std::string& url, const std::string& bearerToken,
                      int timeoutMs, const std::atomic<bool>* cancelFlag) {
-    return performRequest(L"GET", url, nullptr, bearerToken, timeoutMs, cancelFlag);
+    return executeRequest(L"GET", url, nullptr, bearerToken, timeoutMs, nullptr, false, cancelFlag);
 }
 
 HttpDownloadResult httpDownloadFile(const std::string& url, const std::wstring& destPath,

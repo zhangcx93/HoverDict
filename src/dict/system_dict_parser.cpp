@@ -11,26 +11,16 @@ namespace hoverdict {
 
 namespace {
 
-bool hasCjkChar(const std::string& s) {
-    size_t i = 0;
-    while (i < s.size()) {
-        uint32_t cp = decodeUtf8Codepoint(s, i);
-        if ((cp >= 0x4E00 && cp <= 0x9FFF) ||
-            (cp >= 0x3400 && cp <= 0x4DBF) ||
-            (cp >= 0x3040 && cp <= 0x30FF) ||
-            (cp >= 0xAC00 && cp <= 0xD7AF)) {
-            return true;
-        }
-    }
-    return false;
+bool isCjkCodepoint(uint32_t cp) {
+    return isCjkIdeographCp(cp) || isKanaCp(cp) || isHangulCp(cp);
 }
 
-bool isCjkCodepoint(uint32_t cp) {
-    return (cp >= 0x4E00 && cp <= 0x9FFF) ||
-           (cp >= 0x3400 && cp <= 0x4DBF) ||
-           (cp >= 0xF900 && cp <= 0xFAFF) ||
-           (cp >= 0x3040 && cp <= 0x30FF) ||
-           (cp >= 0xAC00 && cp <= 0xD7AF);
+bool hasCjkChar(const std::string& s) {
+    return countScriptsUtf8(s).cjkAll() > 0;
+}
+
+bool startsWithAt(const std::string& s, size_t pos, const char* lit, size_t len) {
+    return pos + len <= s.size() && s.compare(pos, len, lit, len) == 0;
 }
 
 bool isPinyinChar(uint32_t cp) {
@@ -63,20 +53,7 @@ bool hasPinyinToneMark(const std::string& s) {
 }
 
 std::string collapseSpaces(const std::string& s) {
-    std::string out;
-    out.reserve(s.size());
-    bool prevSpace = false;
-    for (unsigned char c : s) {
-        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
-            if (!out.empty() && !prevSpace) out.push_back(' ');
-            prevSpace = true;
-        } else {
-            out.push_back(static_cast<char>(c));
-            prevSpace = false;
-        }
-    }
-    while (!out.empty() && out.back() == ' ') out.pop_back();
-    return out;
+    return collapseSpacesUtf8(s, true);
 }
 
 // Removes paired UTF-8 delimiters like ‹...› or «...»
@@ -503,11 +480,7 @@ void splitAppendixSections(const std::string& body,
             unsigned char prev = static_cast<unsigned char>(body[i - 1]);
             validPrev = (prev == ' ' || prev == '\n' || prev == '\t' || prev == '.' ||
                          prev == ']' || prev == ')' || prev == ';' || prev == '!' || prev == '?');
-            // Also allow right after UTF-8 › (E2 80 BA)
-            if (!validPrev && i >= 3 &&
-                static_cast<unsigned char>(body[i - 3]) == 0xE2 &&
-                static_cast<unsigned char>(body[i - 2]) == 0x80 &&
-                static_cast<unsigned char>(body[i - 1]) == 0xBA) {
+            if (!validPrev && i >= 3 && startsWithAt(body, i - 3, "\xE2\x80\xBA", 3)) {
                 validPrev = true;
             }
         }
@@ -548,20 +521,7 @@ void splitAppendixSections(const std::string& body,
 }
 
 std::string collapseLineSpaces(const std::string& s) {
-    std::string out;
-    out.reserve(s.size());
-    bool prevSpace = false;
-    for (unsigned char c : s) {
-        if (c == ' ' || c == '\t' || c == '\r') {
-            if (!out.empty() && !prevSpace) out.push_back(' ');
-            prevSpace = true;
-        } else {
-            out.push_back(static_cast<char>(c));
-            prevSpace = false;
-        }
-    }
-    while (!out.empty() && out.back() == ' ') out.pop_back();
-    return out;
+    return collapseSpacesUtf8(s, false);
 }
 
 // Formats a full, untruncated dictionary block into clean structured lines:
@@ -616,26 +576,11 @@ std::vector<std::string> formatFullLinesFromBlock(const std::string& rawBlock, b
             continue;
         }
 
-        // 2) Example / idiom marker ▸ (E2 96 B8) -> own clean line
-        if (i + 3 <= s.size() &&
-            static_cast<unsigned char>(s[i]) == 0xE2 &&
-            static_cast<unsigned char>(s[i + 1]) == 0x96 &&
-            static_cast<unsigned char>(s[i + 2]) == 0xB8) {
+        // 2) Example/idiom marker ▸ or bullet sub-sense marker • -> own clean line
+        if (startsWithAt(s, i, "\xE2\x96\xB8", 3) || startsWithAt(s, i, "\xE2\x80\xA2", 3)) {
             if (!lineEmpty) emitNewline();
-            expanded.append("\xE2\x96\xB8 ");
-            i += 3;
-            while (i < s.size() && (s[i] == ' ' || s[i] == '\t')) ++i;
-            lineEmpty = false;
-            continue;
-        }
-
-        // 3) Bullet sub-sense marker • (E2 80 A2) -> own clean line
-        if (i + 3 <= s.size() &&
-            static_cast<unsigned char>(s[i]) == 0xE2 &&
-            static_cast<unsigned char>(s[i + 1]) == 0x80 &&
-            static_cast<unsigned char>(s[i + 2]) == 0xA2) {
-            if (!lineEmpty) emitNewline();
-            expanded.append("\xE2\x80\xA2 ");
+            expanded.append(s, i, 3);
+            expanded.push_back(' ');
             i += 3;
             while (i < s.size() && (s[i] == ' ' || s[i] == '\t')) ++i;
             lineEmpty = false;
@@ -704,10 +649,7 @@ std::vector<std::string> formatFullLinesFromBlock(const std::string& rawBlock, b
         }
 
         // Insert clean space if › (E2 80 BA) is glued directly to next word/symbol
-        if (i + 3 <= s.size() &&
-            static_cast<unsigned char>(s[i]) == 0xE2 &&
-            static_cast<unsigned char>(s[i + 1]) == 0x80 &&
-            static_cast<unsigned char>(s[i + 2]) == 0xBA) {
+        if (startsWithAt(s, i, "\xE2\x80\xBA", 3)) {
             expanded.append(s, i, 3);
             i += 3;
             if (i < s.size() && s[i] != ' ' && s[i] != '\n') expanded.push_back(' ');

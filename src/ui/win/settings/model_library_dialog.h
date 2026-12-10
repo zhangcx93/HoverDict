@@ -43,6 +43,22 @@ public:
     void selectSubTabForQa(int subTab);
 
 private:
+    enum ModelLibAct : int {
+        MLACT_ADD_LOCAL = 1,
+        MLACT_OPEN_FOLDER,
+        MLACT_SUBTAB,
+        MLACT_MIRROR_SEG,
+        MLACT_INSTALLED_DELETE,
+        MLACT_CATALOG_FILTER,
+        MLACT_CATALOG_DOWNLOAD,
+        MLACT_CATALOG_CANCEL_DL,
+        MLACT_MARKET_LOOKUP,
+        MLACT_MARKET_INSPECT_HIT,
+        MLACT_MARKET_SELECT_QUANT,
+        MLACT_MARKET_DOWNLOAD,
+        MLACT_DONE
+    };
+
     struct AsyncMsg {
         enum class Type {
             MarketSearch, MarketInspect, DownloadUpdate, DeleteDone
@@ -88,7 +104,6 @@ private:
     void onMouseWheel(int delta) override;
     void onAsyncWake() override;
 
-    void addBodyTarget(int kind, const RectF& r, int idx = -1);
     void refreshInstalledModels();
     const InstalledModel* findInstalledById(const std::string& id) const;
     void openAddManualDialog();
@@ -138,7 +153,7 @@ private:
 
     HWND edMarketQuery_ = nullptr;
 
-    RectF rHeaderStorage_{}, rSubTabs_{}, rMirrorSeg_{}, rBodyView_{}, rFooterNotice_{};
+    RectF rHeaderStorage_{}, rBodyView_{}, rFooterNotice_{};
     RectF rInstalledCard_{}, rInstalledSecRow_{}, rInstalledNote_{}, rInstalledEmpty_{};
     RectF rCatalogHdrRow_{}, rCatalogFilterSeg_{};
     RectF rMarketCard_{}, rMarketSec_{}, rMarketSub_{}, rEdMarketQuery_{}, rMarketStatus_{};

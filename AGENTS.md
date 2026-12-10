@@ -1,3 +1,39 @@
-# HoverDict Workspace Rules
+# HoverDict Agent Guide
+
+## Hard Rules
 
 - Before building, copying to `release/HoverDict.exe`, or running QA tests, always kill any running `HoverDict.exe` process instead of leaving `release/HoverDict.exe` outdated due to a file lock.
+- Keep shared `src/` code OS-neutral (route Win32/macOS calls through `src/platform/`). Never edit shared header signatures without checking all `src/**/*.mm` callers.
+- Prefer deleting dead code and reusing existing primitives over introducing parallel helpers.
+
+## Build, Test & Live QA
+
+- **Windows build + unit tests** (PowerShell 5.1; use `;`, not `&&`):
+  `Get-Process HoverDict -ErrorAction SilentlyContinue | Stop-Process -Force; .\build.ps1 -RunTests`
+- **Windows full verification + 51-check live UI/OCR/leak QA**:
+  `Get-Process HoverDict -ErrorAction SilentlyContinue | Stop-Process -Force; .\build.ps1 -RunTests -RunQa`
+- **macOS build + unit tests**: `./build.sh --test` (or `./build.sh --core-only --test`)
+
+## Architecture Map (`src/`)
+
+- `common/`: config, JSON (`json_lite.h`), UTF-8/FS utils, i18n (`i18n_en.inc` single source of truth; sorted locale tables in `i18n_zh.cpp`, `i18n_tr.cpp`, `i18n_locales.cpp`).
+- `platform/`: OS abstractions (`platform.h`, `mapped_file.h`, `net.h`, `win/win32_window_utils.h`, `macos/`).
+- `dict/`: offline dictionary engines (`hdict`, StarDict, MDX, macOS system dict), lemmatizer, phonetic normalization, downloader/catalog.
+- `ocr/`: WinRT/Vision OCR, tokenizer, paragraph layout, CJK glyph look-alike matcher.
+- `capture/`: screen/window capture + VLM ROI/region JPEG encoding (`screen_capture.*`).
+- `ai/`: prompts (`ai_prompts.cpp`), transport/SSE/JSON (`ai_transport.cpp`), provider connectors (`ai_connectors.cpp`), client orchestration (`ai_client.cpp`), highlight reconciliation & word/dict alignment (`highlight_reconcile.cpp`, `word_alignment.cpp`, `dict_alignment.cpp`), managed `llama-server` & model catalog/manager.
+- `input/` & `audio/`: global hotkey state machine + Win32/macOS hooks; TTS engine.
+- `app/`: lookup orchestrator, lookup history store, app services, Win32 (`win/main_win.cpp`) & macOS entrypoints.
+- `ui/`: shared theme tokens, typography, layout engine, popup placement, dictionary view-model, word-highlight geometry; Win32 D2D UI (`ui/win/` + `ui/win/settings/`); macOS Cocoa UI (`ui/macos/`).
+- `qa/win/`: live Windows QA harness (`qa_ui_runner.cpp`, `qa_ocr_vision.cpp`, `qa_helpers.cpp`) invoked via `HoverDict.exe --qa-test <dir>`.
+
+## Enforced Invariants (Rule -> Enforcer)
+
+| Invariant | Enforced By |
+| --- | --- |
+| No blocking Win32 calls or hardware D3D/D2D devices in `src/ui/win/` | `testNonBlockingUiSourceInvariants()` in `tests/test_ui_core.cpp` |
+| No Windows/MSVC headers or APIs in shared `src/` layer | `testCrossPlatformSourceInvariants()` in `tests/test_ui_core.cpp` |
+| Non-macOS `.cpp` files stay `<= 1,050` lines (keep modules split cleanly) | `testStructuralCodebaseInvariants()` in `tests/test_ui_core.cpp` |
+| Zero unused `StrId` keys in `src/common/i18n_en.inc` | `testStructuralCodebaseInvariants()` in `tests/test_ui_core.cpp` |
+| Locale tables sorted strictly by `StrId` enum order | `testI18nAndDefaults()` in `tests/test_common.cpp` |
+| Settings top-level ownership, `WM_PRINT`, UI latency `< 120ms`, GDI/USER/handle/mem budgets | `release/HoverDict.exe --qa-test` (`src/qa/win/qa_ui_runner.cpp`) |

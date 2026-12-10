@@ -36,7 +36,6 @@ public:
     HWND hwnd() const { return hwnd_; }
 
     void setStep(int step);
-    int currentStep() const { return step_; }
     bool saveSnapshotPng(const std::wstring& path);
 
 private:

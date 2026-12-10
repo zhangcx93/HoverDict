@@ -1,4 +1,5 @@
 #include "ui/win/word_highlight_renderer.h"
+#include "ui/theme_tokens.h"
 #include "ui/win/design_system.h"
 
 #include <algorithm>
@@ -10,22 +11,6 @@ using Microsoft::WRL::ComPtr;
 namespace hoverdict {
 
 namespace {
-
-PointF evalCubicBezier(PointF p0, PointF p1, PointF p2, PointF p3, float t) {
-    float u = 1.0f - t, tt = t * t, uu = u * u;
-    return {
-        uu * u * p0.x + 3.0f * uu * t * p1.x + 3.0f * u * tt * p2.x + tt * t * p3.x,
-        uu * u * p0.y + 3.0f * uu * t * p1.y + 3.0f * u * tt * p2.y + tt * t * p3.y
-    };
-}
-
-PointF evalCubicBezierTangent(PointF p0, PointF p1, PointF p2, PointF p3, float t) {
-    float u = 1.0f - t;
-    return {
-        3.0f * u * u * (p1.x - p0.x) + 6.0f * u * t * (p2.x - p1.x) + 3.0f * t * t * (p3.x - p2.x),
-        3.0f * u * u * (p1.y - p0.y) + 6.0f * u * t * (p2.y - p1.y) + 3.0f * t * t * (p3.y - p2.y)
-    };
-}
 
 ComPtr<ID2D1PathGeometry> buildOrganicBodyPath(ID2D1Factory* factory, const NaturalStrokeSpec& spec, float expandDip) {
     ComPtr<ID2D1PathGeometry> geo;
@@ -96,13 +81,9 @@ struct HighlightInkPalette {
 };
 
 HighlightInkPalette resolveInkPalette(const WordBackdropStyle& bg) {
-    if (bg.isBlueTintedBackdrop) {
-        return { ui::rgba(255, 236, 168, 0.28f), ui::rgba(255, 226, 136, 0.11f), ui::rgba(255, 212, 78, 0.92f) };
-    }
-    if (!bg.isDarkBackdrop) {
-        return { ui::rgba(56, 178, 255, 0.23f), ui::rgba(56, 178, 255, 0.085f), ui::rgba(26, 128, 226, 0.78f) };
-    }
-    return { ui::rgba(71, 224, 255, 0.21f), ui::rgba(71, 224, 255, 0.080f), ui::rgba(71, 230, 255, 0.85f) };
+    const auto c = ui::highlightInkColors(bg.isDarkBackdrop, bg.isBlueTintedBackdrop);
+    auto toD2d = [](ui::RgbaColor col) { return D2D1::ColorF(col.r, col.g, col.b, col.a); };
+    return { toD2d(c.fill), toD2d(c.bleed), toD2d(c.underline) };
 }
 
 } // namespace

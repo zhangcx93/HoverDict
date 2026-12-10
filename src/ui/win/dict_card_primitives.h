@@ -37,16 +37,6 @@ void drawAlignedPosBadge(ID2D1RenderTarget* rt,
                          bool dark,
                          float alpha = 1.0f);
 
-void drawEditorialHighlights(ID2D1RenderTarget* rt,
-                             IDWriteTextLayout* layout,
-                             float originX,
-                             float originY,
-                             const std::vector<HighlightRange16>& ranges,
-                             const UiPalette& pal,
-                             float fontSize,
-                             bool isCjk,
-                             float alpha = 1.0f);
-
 void drawEditorialHighlightsStyled(ID2D1RenderTarget* rt,
                                    IDWriteTextLayout* layout,
                                    float originX,
@@ -152,12 +142,11 @@ struct DictBlockVisual {
 
 struct DictSenseBlock {
     std::vector<DictBlockVisual> blocks;
-    std::vector<SenseRowLayout> rows; // Mirrors flattened rows for legacy checks
     float posColW = 0.0f;
     float totalH = 0.0f;
 
-    void clear() { blocks.clear(); rows.clear(); posColW = 0.0f; totalH = 0.0f; }
-    bool empty() const { return blocks.empty() && rows.empty(); }
+    void clear() { blocks.clear(); posColW = 0.0f; totalH = 0.0f; }
+    bool empty() const { return blocks.empty(); }
 
     bool buildFromModel(IDWriteFactory* dwrite,
                         const DictCardModel& model,
@@ -172,29 +161,12 @@ struct DictSenseBlock {
                         float maxPosW,
                         float posPad);
 
-    bool build(IDWriteFactory* dwrite,
-               const DictEntry& dict,
-               const std::string& targetLang,
-               IDWriteTextFormat* fmtBadge,
-               IDWriteTextFormat* fmtDef,
-               float availW,
-               float posGap,
-               float rowGap,
-               float lineDef,
-               float minPosW,
-               float maxPosW,
-               float posPad,
-               size_t maxSenses,
-               bool includeRawFallback);
-
     void offsetY(float dy);
-
     int hitTestToggle(float relX, float relY) const;
 
     void draw(ID2D1RenderTarget* rt,
               float originX,
               float originY,
-              float posGap,
               float fontBadge,
               float fontDef,
               float pillH,
@@ -203,18 +175,6 @@ struct DictSenseBlock {
               bool dark,
               const UiPalette& pal,
               int hoveredToggleBlock = -1) const;
-
-    void draw(ID2D1RenderTarget* rt,
-              float originX,
-              float originY,
-              float posGap,
-              float fontBadge,
-              float fontDef,
-              float pillH,
-              float minPosW,
-              float posPad,
-              bool dark,
-              ID2D1Brush* defBr) const;
 };
 
 enum class SentenceSide {

@@ -62,6 +62,30 @@ public:
     void setQueryAndTrigger(const std::string& query, bool runAi);
 
 private:
+    static constexpr float kTitleBarH = ui::kTitleBarH;
+    static constexpr float kHeaderH = 94.0f;
+    static constexpr float kRailH = 40.0f;
+    static constexpr float kStatusBarH = 28.0f;
+    static constexpr float kPadX = ui::kSpace2XL;
+
+    enum MainCtrl : int {
+        CtrlNone = 0,
+        CtrlClearSearch,
+        CtrlSubmit,
+        CtrlHoverPill,
+        CtrlSettings,
+        CtrlPreviewWelcome,
+        CtrlWordSpeaker,
+        CtrlSentSpeaker,
+        CtrlCopyResult,
+        CtrlLemmaChip,
+        CtrlSetupGuide,
+        CtrlPreviewTop,
+        CtrlSnipTop,
+        CtrlGenerateAi,
+        CtrlCapturedSpeaker
+    };
+
     struct PillSnapshot {
         uint64_t id = 0;
         std::wstring label;
@@ -83,15 +107,24 @@ private:
     void rebuildTextFormats();
     void updateThemeAndTitlebar();
     void updateSearchEditFontAndLayout();
+    void upsertTooltipRect(UINT_PTR id, const RectF& rDip, const wchar_t* text);
     void updateTooltips();
     void updateHistoryPillTooltip();
+    void clampWindowToWorkArea(UINT extraFlags = 0);
+    void clearSearchEditSilently(bool onlyIfNonEmpty = false);
+    void resetPillHoverState();
+    void clearHoverState();
+    void populateWordDict(bool applyAiGaps);
+    void scrollHistoryRailBy(float delta);
+    void speakSentenceText(const std::string& text);
+    void beginManualQuery(const std::string& q, int64_t timestampMs);
     void syncHistoryPills();
     void syncPillDeleteRevealTimer(int nextPillIdx);
     std::wstring formatHoverPillText() const;
     float currentBodyTopY() const;
     bool isPointInHistoryRail(float x, float y) const;
     void hitTest(float x, float y, int& outCtrl, int& outPillIdx, bool& outPillDel) const;
-    void refreshHoverAtCursor();
+    void refreshHoverAtCursor(bool forceRepaint = false);
 
     void onSearchTextChanged();
     void onSubmitQuery();
@@ -164,7 +197,6 @@ private:
     // Detail vertical scroll + history pill rail horizontal scroll / drag-slide
     float scrollY_ = 0.0f;
     float maxScrollY_ = 0.0f;
-    float contentBottomY_ = 0.0f;
     float historyScrollX_ = 0.0f;
     float historyMaxScrollX_ = 0.0f;
     bool railPointerDown_ = false;
@@ -183,20 +215,14 @@ private:
     std::vector<PillSnapshot> pillSnapshots_;
     std::vector<HistPillHit> histPills_;
 
-    // 1=clearSearch, 2=submit, 3=hoverPill, 4=settings, 5=previewWelcome, 6=wordSpk, 7=sentSpk,
-    // 8=copyResult, 9=lemmaChip, 10=setupGuide, 12=previewTop, 13=snipTop, 14=generateAi, 15=capturedSpk
-    int hoveredCtrl_ = 0;
+    int hoveredCtrl_ = CtrlNone;
     int hoveredPillIdx_ = -1;
     bool hoveredPillDelete_ = false;
     bool pillDeleteRevealed_ = false;
     uint64_t pillRevealTargetId_ = 0;
     uint64_t lastTooltipPillId_ = 0;
-    float senseBlockX_ = 0.0f;
-    float senseBlockY_ = 0.0f;
     float sentenceBoxX_ = 0.0f;
     float sentenceBoxY_ = 0.0f;
-    float capturedBoxX_ = 0.0f;
-    float capturedBoxY_ = 0.0f;
     ui::SentenceWordHover sentenceHover_{};
 
     ui::D2DSurface surf_;

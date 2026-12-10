@@ -38,13 +38,6 @@ bool isUnicodeWordCharAt(const std::string& s, size_t bytePos) {
     return isNonCjkWordLetter(decodeUtf8Codepoint(s, tmp));
 }
 
-bool isSingleCjkChar(const std::string& s) {
-    if (s.empty()) return false;
-    size_t pos = 0;
-    uint32_t cp = decodeUtf8Codepoint(s, pos);
-    return pos == s.size() && isCjkIdeographCp(cp);
-}
-
 bool isAsciiDigitBefore(const std::string& s, size_t bytePos) {
     return bytePos > 0 && bytePos <= s.size() && s[bytePos - 1] >= '0' && s[bytePos - 1] <= '9';
 }
@@ -224,6 +217,19 @@ void trimHighlightSpanBounds(const std::string& s, size_t& start, size_t& end) {
         }
     }
     if (start >= end) { start = wsStart; end = wsEnd; }
+}
+
+std::string trimHighlightText(const std::string& s) {
+    size_t hs = 0, he = s.size();
+    trimHighlightSpanBounds(s, hs, he);
+    return s.substr(hs, he - hs);
+}
+
+bool isSingleCjkIdeographUtf8(const std::string& s) {
+    if (s.empty()) return false;
+    size_t pos = 0;
+    uint32_t cp = decodeUtf8Codepoint(s, pos);
+    return pos == s.size() && isCjkIdeographCp(cp);
 }
 
 bool isLemmaOfToken(const std::string& candidateBase, const std::string& surfaceToken) {
@@ -513,10 +519,7 @@ HighlightedText highlightWordInSentence(const std::string& sentence,
     res.text = sentence;
     if (sentence.empty() || word.empty()) return res;
 
-    std::string cleanW = trimAscii(word);
-    size_t ws = 0, we = cleanW.size();
-    ai_detail::trimHighlightSpanBounds(cleanW, ws, we);
-    cleanW = cleanW.substr(ws, we - ws);
+    std::string cleanW = ai_detail::trimHighlightText(trimAscii(word));
     if (cleanW.empty()) return res;
 
     // Pass 1: Unicode-aware whole-word match
@@ -571,9 +574,7 @@ std::string sanitizeAiWord(const std::string& rawWord) {
     }
     if (s.empty()) return {};
 
-    size_t start = 0, end = s.size();
-    ai_detail::trimHighlightSpanBounds(s, start, end);
-    s = s.substr(start, end - start);
+    s = ai_detail::trimHighlightText(s);
     if (s.empty() || s.size() > 64) return {};
 
     int spaceCount = 0;
@@ -598,7 +599,7 @@ bool shouldReplaceOcrWordWithAiWord(const std::string& ocrWord,
 
     std::string cleanOcr = trimAscii(ocrWord);
     if (cleanOcr.empty()) return true;
-    if (isSingleCjkChar(cleanOcr) && cleanAi != cleanOcr && cleanAi.find(cleanOcr) != std::string::npos) {
+    if (ai_detail::isSingleCjkIdeographUtf8(cleanOcr) && cleanAi != cleanOcr && cleanAi.find(cleanOcr) != std::string::npos) {
         return true;
     }
 

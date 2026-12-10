@@ -261,8 +261,11 @@ struct MacSettingsWindow::Impl {
     }
 
     bool applyDraftIfChanged(bool force = false) {
-        if (draft.ai.effectiveProvider() == AiProvider::BuiltinLocal) {
+        const AiProvider prov = draft.ai.effectiveProvider();
+        if (prov == AiProvider::BuiltinLocal) {
             applyIdealManagedLlamaDefaults(draft.ai.managedLlama);
+        } else if (prov == AiProvider::ExternalLocal) {
+            draft.ai.mode = draft.ai.effectiveIsSplit() ? "local_split" : "local_vlm";
         }
         if (!force && draft == lastApplied) return false;
         lastApplied = draft;
@@ -377,6 +380,9 @@ struct MacSettingsWindow::Impl {
             if (extTransModelTf) draft.ai.externalTranslateModel = trimAscii(macui::utf8FromNs(extTransModelTf.stringValue));
             if (extKeyTf) draft.ai.externalApiKey = trimAscii(macui::utf8FromNs(extKeyTf.stringValue));
             if (extVisionSw) draft.ai.externalVisionEnabled = (extVisionSw.state == NSControlStateValueOn);
+            if (draft.ai.effectiveProvider() == AiProvider::ExternalLocal) {
+                draft.ai.mode = draft.ai.effectiveIsSplit() ? "local_split" : "local_vlm";
+            }
 
             if (cloudEndpointTf) draft.ai.cloudEndpoint = trimAscii(macui::utf8FromNs(cloudEndpointTf.stringValue));
             if (cloudModelTf) draft.ai.cloudModel = trimAscii(macui::utf8FromNs(cloudModelTf.stringValue));

@@ -62,9 +62,9 @@ void applyFreshInstallLanguageDefaults(AppConfig& cfg);
 bool isChineseTargetLanguage(const std::string& targetLanguage);
 std::string normalizeSourceLanguageCode(const std::string& raw);
 std::string sourceLanguageEnglishName(const std::string& code);
-std::wstring sourceLanguageNativeLabel(const std::string& code);
 std::string formatSourceLanguagesForPrompt(const std::vector<std::string>& codes);
 std::wstring formatSourceLanguagesSummary(const std::vector<std::string>& codes);
+const char* uiLanguageCode(UiLang lang);
 const wchar_t* preferredLocaleForUiLang(UiLang lang);
 
 enum class StrId : uint16_t {

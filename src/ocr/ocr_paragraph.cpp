@@ -124,13 +124,18 @@ bool lineHasMathGlyphs(const OcrLineBox& lb) {
     return false;
 }
 
-bool lineLooksLikeShortUiMenuItem(const OcrLineBox& lb) {
-    if (lb.words.empty() || lb.words.size() > 3) return false;
+std::string joinLineWords(const OcrLineBox& lb) {
     std::string joined;
     for (size_t wi = 0; wi < lb.words.size(); ++wi) {
         if (wi > 0) joined.push_back(' ');
         joined += lb.words[wi].text;
     }
+    return joined;
+}
+
+bool lineLooksLikeShortUiMenuItem(const OcrLineBox& lb) {
+    if (lb.words.empty() || lb.words.size() > 3) return false;
+    std::string joined = joinLineWords(lb);
     if (joined.empty()) return false;
     if (isCjkDominantUtf8(joined)) {
         if (countUtf8Codepoints(joined) > 5) return false;
@@ -238,12 +243,7 @@ bool lineStartsWithListBullet(const OcrLineBox& lb) {
 
 bool lineLooksLikeUiChromeOrMetadata(const OcrLineBox& lb) {
     if (lb.words.empty()) return false;
-    std::string joined;
-    for (size_t wi = 0; wi < lb.words.size(); ++wi) {
-        if (wi > 0) joined.push_back(' ');
-        joined += lb.words[wi].text;
-    }
-    std::string lowJoined = toLowerAscii(trimAscii(joined));
+    std::string lowJoined = toLowerAscii(trimAscii(joinLineWords(lb)));
     if (lowJoined.empty()) return false;
 
     // 1) Standalone web/social UI action links

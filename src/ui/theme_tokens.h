@@ -246,5 +246,56 @@ inline ThemePalette getThemePalette(bool dark) {
     return p;
 }
 
+struct PosBadgeColors {
+    RgbaColor bg, border, fg;
+};
+
+inline PosBadgeColors posBadgeColors(const std::string& pos, bool dark) {
+    char c = pos.empty() ? '\0' : static_cast<char>(pos[0] >= 'A' && pos[0] <= 'Z' ? (pos[0] + 32) : pos[0]);
+    if (c == 'n') {
+        return dark ? PosBadgeColors{ RgbaColor::fromRgb8(51, 143, 255, 0.14f), RgbaColor::fromRgb8(51, 143, 255, 0.28f), RgbaColor::fromRgb8(122, 192, 255) }
+                    : PosBadgeColors{ RgbaColor::fromRgb8(26, 95, 226, 0.08f),  RgbaColor::fromRgb8(26, 95, 226, 0.20f),  RgbaColor::fromRgb8(21, 82, 199) };
+    }
+    if (c == 'v') {
+        return dark ? PosBadgeColors{ RgbaColor::fromRgb8(45, 212, 191, 0.13f), RgbaColor::fromRgb8(45, 212, 191, 0.26f), RgbaColor::fromRgb8(94, 234, 212) }
+                    : PosBadgeColors{ RgbaColor::fromRgb8(13, 148, 136, 0.085f), RgbaColor::fromRgb8(13, 148, 136, 0.20f), RgbaColor::fromRgb8(15, 118, 110) };
+    }
+    if (c == 'a') {
+        return dark ? PosBadgeColors{ RgbaColor::fromRgb8(245, 158, 11, 0.13f), RgbaColor::fromRgb8(251, 191, 36, 0.25f), RgbaColor::fromRgb8(252, 211, 77) }
+                    : PosBadgeColors{ RgbaColor::fromRgb8(184, 107, 9, 0.085f), RgbaColor::fromRgb8(184, 107, 9, 0.20f),  RgbaColor::fromRgb8(154, 86, 8) };
+    }
+    return dark ? PosBadgeColors{ RgbaColor::fromRgb8(148, 163, 184, 0.13f), RgbaColor::fromRgb8(148, 163, 184, 0.24f), RgbaColor::fromRgb8(186, 200, 218) }
+                : PosBadgeColors{ RgbaColor::fromRgb8(100, 122, 148, 0.09f), RgbaColor::fromRgb8(100, 122, 148, 0.20f), RgbaColor::fromRgb8(59, 81, 107) };
+}
+
+struct HighlightInkColors {
+    RgbaColor fill, bleed, underline;
+};
+
+inline HighlightInkColors highlightInkColors(bool isDarkBackdrop, bool isBlueTintedBackdrop) {
+    if (isBlueTintedBackdrop) {
+        return { RgbaColor::fromRgb8(255, 236, 168, 0.28f), RgbaColor::fromRgb8(255, 226, 136, 0.11f), RgbaColor::fromRgb8(255, 212, 78, 0.92f) };
+    }
+    if (!isDarkBackdrop) {
+        return { RgbaColor::fromRgb8(56, 178, 255, 0.23f), RgbaColor::fromRgb8(56, 178, 255, 0.085f), RgbaColor::fromRgb8(26, 128, 226, 0.78f) };
+    }
+    return { RgbaColor::fromRgb8(71, 224, 255, 0.21f), RgbaColor::fromRgb8(71, 224, 255, 0.080f), RgbaColor::fromRgb8(71, 230, 255, 0.85f) };
+}
+
+struct RegionBoxColors {
+    RgbaColor fill, halo, border, corner, draftFill, draftDash;
+};
+
+inline RegionBoxColors regionBoxColors(bool dark) {
+    return {
+        dark ? RgbaColor::fromRgb8(62, 178, 255, 0.13f)  : RgbaColor::fromRgb8(26, 118, 232, 0.11f),
+        RgbaColor::fromRgb8(8, 12, 22, 0.42f),
+        dark ? RgbaColor::fromRgb8(86, 206, 255, 0.96f)  : RgbaColor::fromRgb8(26, 118, 232, 0.94f),
+        dark ? RgbaColor::fromRgb8(195, 240, 255, 0.98f) : RgbaColor::fromRgb8(15, 92, 204, 0.98f),
+        RgbaColor::fromRgb8(148, 172, 204, 0.05f),
+        dark ? RgbaColor::fromRgb8(180, 204, 232, 0.62f) : RgbaColor::fromRgb8(64, 92, 130, 0.62f)
+    };
+}
+
 } // namespace ui
 } // namespace hoverdict

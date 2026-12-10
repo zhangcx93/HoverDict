@@ -143,6 +143,12 @@ private:
                            const std::string& contextSig,
                            uint64_t excludeId = 0) const;
     int findIndexById(uint64_t id) const;
+    uint64_t upsertItem(LookupOrigin origin, const std::string& query, bool isSentence,
+                        const std::string& sig, int64_t ts,
+                        const std::string& app, const std::string& win, const std::string& sent,
+                        const DictEntry* entry, const AiExplainResult* ai,
+                        const std::string& targetLang,
+                        uint64_t reqId, std::unordered_map<uint64_t, uint64_t>& reqMap);
     void moveToFront(size_t idx);
     void trimToCapacity();
     void pruneReqBindings();

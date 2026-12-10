@@ -115,26 +115,9 @@ AiExplainResult deserializeAiResult(const JsonValue& o) {
 }
 
 std::string collapseWhitespaceSingleLine(const std::string& s, size_t maxBytes) {
-    std::string out;
-    out.reserve(std::min(s.size(), maxBytes + 8));
-    bool prevSpace = true;
-    for (unsigned char c : s) {
-        if (c == '\r' || c == '\n' || c == '\t' || c == ' ') {
-            if (!prevSpace) {
-                out.push_back(' ');
-                prevSpace = true;
-            }
-        } else {
-            out.push_back(static_cast<char>(c));
-            prevSpace = false;
-        }
-        if (out.size() >= maxBytes + 8) break;
-    }
-    out = trimAscii(out);
+    std::string out = collapseSpacesUtf8(s, true, maxBytes + 8);
     if (out.size() > maxBytes) {
-        out = truncateUtf8Bytes(out, maxBytes);
-        out = trimAscii(out);
-        out += "\xE2\x80\xA6";
+        out = trimAscii(truncateUtf8Bytes(out, maxBytes)) + "\xE2\x80\xA6";
     }
     return out;
 }
@@ -363,6 +346,56 @@ void LookupHistoryStore::pruneReqBindings() {
     pruneMap(manualReqToItemId_);
 }
 
+uint64_t LookupHistoryStore::upsertItem(LookupOrigin origin, const std::string& query, bool isSentence,
+                                        const std::string& sig, int64_t ts,
+                                        const std::string& app, const std::string& win, const std::string& sent,
+                                        const DictEntry* entry, const AiExplainResult* ai,
+                                        const std::string& targetLang,
+                                        uint64_t reqId, std::unordered_map<uint64_t, uint64_t>& reqMap) {
+    int dupIdx = findDuplicateIndex(origin, query, sig);
+    if (dupIdx >= 0) {
+        auto& existing = items_[static_cast<size_t>(dupIdx)];
+        existing.query = query;
+        existing.isSentence = isSentence;
+        existing.timestampMs = ts;
+        if (!app.empty()) existing.sourceApp = app;
+        if (!win.empty()) existing.sourceWindowTitle = win;
+        if (!sent.empty()) existing.sourceSentence = sent;
+        if (ai) {
+            existing.hasAi = true;
+            existing.ai = *ai;
+        }
+        if (!targetLang.empty()) existing.targetLanguage = targetLang;
+        std::string preview = buildSummaryPreview(entry, ai ? ai : (existing.hasAi ? &existing.ai : nullptr), targetLang);
+        if (!preview.empty()) existing.summaryPreview = std::move(preview);
+        uint64_t id = existing.id;
+        moveToFront(static_cast<size_t>(dupIdx));
+        if (reqId != 0) reqMap[reqId] = id;
+        return id;
+    }
+
+    LookupHistoryItem item;
+    item.id = nextId_++;
+    item.query = query;
+    item.isSentence = isSentence;
+    item.origin = origin;
+    item.timestampMs = ts;
+    item.sourceApp = app;
+    item.sourceWindowTitle = win;
+    item.sourceSentence = sent;
+    item.targetLanguage = targetLang;
+    if (ai) {
+        item.hasAi = true;
+        item.ai = *ai;
+    }
+    item.summaryPreview = buildSummaryPreview(entry, ai, targetLang);
+    uint64_t id = item.id;
+    items_.insert(items_.begin(), std::move(item));
+    trimToCapacity();
+    if (reqId != 0) reqMap[reqId] = id;
+    return id;
+}
+
 uint64_t LookupHistoryStore::recordHoverOffline(uint64_t reqId,
                                                 const OcrHit& hit,
                                                 const DictEntry& entry,
@@ -377,40 +410,8 @@ uint64_t LookupHistoryStore::recordHoverOffline(uint64_t reqId,
     const std::string win = trimAscii(screenCtx.windowTitle);
     const std::string sent = hit.hasSentenceContext ? trimAscii(hit.sentence) : std::string{};
     const std::string sig = computeContextSignature(LookupOrigin::HoverPick, sent, {}, app, win);
-
-    int dupIdx = findDuplicateIndex(LookupOrigin::HoverPick, q, sig);
-    if (dupIdx >= 0) {
-        auto& existing = items_[static_cast<size_t>(dupIdx)];
-        existing.query = q;
-        existing.timestampMs = ts;
-        if (!app.empty()) existing.sourceApp = app;
-        if (!win.empty()) existing.sourceWindowTitle = win;
-        if (!sent.empty()) existing.sourceSentence = sent;
-        if (!targetLang.empty()) existing.targetLanguage = targetLang;
-        std::string preview = buildSummaryPreview(&entry, existing.hasAi ? &existing.ai : nullptr, targetLang);
-        if (!preview.empty()) existing.summaryPreview = std::move(preview);
-        uint64_t id = existing.id;
-        moveToFront(static_cast<size_t>(dupIdx));
-        if (reqId != 0) hoverReqToItemId_[reqId] = id;
-        return id;
-    }
-
-    LookupHistoryItem item;
-    item.id = nextId_++;
-    item.query = q;
-    item.isSentence = false;
-    item.origin = LookupOrigin::HoverPick;
-    item.timestampMs = ts;
-    item.sourceApp = app;
-    item.sourceWindowTitle = win;
-    item.sourceSentence = sent;
-    item.targetLanguage = targetLang;
-    item.summaryPreview = buildSummaryPreview(&entry, nullptr, targetLang);
-    uint64_t id = item.id;
-    items_.insert(items_.begin(), std::move(item));
-    trimToCapacity();
-    if (reqId != 0) hoverReqToItemId_[reqId] = id;
-    return id;
+    return upsertItem(LookupOrigin::HoverPick, q, false, sig, ts, app, win, sent,
+                      &entry, nullptr, targetLang, reqId, hoverReqToItemId_);
 }
 
 uint64_t LookupHistoryStore::updateHoverAi(uint64_t reqId,
@@ -469,44 +470,8 @@ uint64_t LookupHistoryStore::updateHoverAi(uint64_t reqId,
     const std::string win = trimAscii(fallbackScreenCtx.windowTitle);
     const std::string sent = trimAscii(ai.sentence.text);
     const std::string sig = computeContextSignature(LookupOrigin::HoverPick, sent, sent, app, win);
-
-    int dupIdx = findDuplicateIndex(LookupOrigin::HoverPick, word, sig);
-    if (dupIdx >= 0) {
-        auto& existing = items_[static_cast<size_t>(dupIdx)];
-        existing.query = word;
-        existing.timestampMs = ts;
-        if (!app.empty()) existing.sourceApp = app;
-        if (!win.empty()) existing.sourceWindowTitle = win;
-        if (!sent.empty()) existing.sourceSentence = sent;
-        existing.hasAi = true;
-        existing.ai = ai;
-        if (!targetLang.empty()) existing.targetLanguage = targetLang;
-        std::string preview = buildSummaryPreview(correctedDict, &ai, targetLang);
-        if (!preview.empty()) existing.summaryPreview = std::move(preview);
-        uint64_t id = existing.id;
-        moveToFront(static_cast<size_t>(dupIdx));
-        if (reqId != 0) hoverReqToItemId_[reqId] = id;
-        return id;
-    }
-
-    LookupHistoryItem item;
-    item.id = nextId_++;
-    item.query = word;
-    item.isSentence = false;
-    item.origin = LookupOrigin::HoverPick;
-    item.timestampMs = ts;
-    item.sourceApp = app;
-    item.sourceWindowTitle = win;
-    item.sourceSentence = sent;
-    item.targetLanguage = targetLang;
-    item.hasAi = true;
-    item.ai = ai;
-    item.summaryPreview = buildSummaryPreview(correctedDict, &ai, targetLang);
-    uint64_t id = item.id;
-    items_.insert(items_.begin(), std::move(item));
-    trimToCapacity();
-    if (reqId != 0) hoverReqToItemId_[reqId] = id;
-    return id;
+    return upsertItem(LookupOrigin::HoverPick, word, false, sig, ts, app, win, sent,
+                      correctedDict, &ai, targetLang, reqId, hoverReqToItemId_);
 }
 
 uint64_t LookupHistoryStore::updateHoverAlignments(uint64_t reqId,
@@ -533,34 +498,8 @@ uint64_t LookupHistoryStore::recordManualSearch(uint64_t reqId,
 
     const int64_t ts = (timestampMs > 0) ? timestampMs : nowEpochMs();
     const std::string sig = computeContextSignature(LookupOrigin::ManualSearch, {}, {}, {}, {});
-    int dupIdx = findDuplicateIndex(LookupOrigin::ManualSearch, q, sig);
-    if (dupIdx >= 0) {
-        auto& existing = items_[static_cast<size_t>(dupIdx)];
-        existing.query = q;
-        existing.isSentence = isSentence;
-        existing.timestampMs = ts;
-        if (!targetLang.empty()) existing.targetLanguage = targetLang;
-        std::string preview = buildSummaryPreview(entry, existing.hasAi ? &existing.ai : nullptr, targetLang);
-        if (!preview.empty()) existing.summaryPreview = std::move(preview);
-        uint64_t id = existing.id;
-        moveToFront(static_cast<size_t>(dupIdx));
-        if (reqId != 0) manualReqToItemId_[reqId] = id;
-        return id;
-    }
-
-    LookupHistoryItem item;
-    item.id = nextId_++;
-    item.query = q;
-    item.isSentence = isSentence;
-    item.origin = LookupOrigin::ManualSearch;
-    item.timestampMs = ts;
-    item.targetLanguage = targetLang;
-    item.summaryPreview = buildSummaryPreview(entry, nullptr, targetLang);
-    uint64_t id = item.id;
-    items_.insert(items_.begin(), std::move(item));
-    trimToCapacity();
-    if (reqId != 0) manualReqToItemId_[reqId] = id;
-    return id;
+    return upsertItem(LookupOrigin::ManualSearch, q, isSentence, sig, ts, {}, {}, {},
+                      entry, nullptr, targetLang, reqId, manualReqToItemId_);
 }
 
 void LookupHistoryStore::bindManualAiRequestToItem(uint64_t reqId, uint64_t itemId) {
@@ -683,11 +622,7 @@ bool LookupHistoryStore::loadFromFile(const std::string& pathUtf8) {
 
 bool LookupHistoryStore::saveJsonSnapshotAtomic(const std::string& pathUtf8, const JsonValue& snapshot) {
     if (pathUtf8.empty()) return false;
-    auto dst = fsPathFromUtf8(pathUtf8);
-    if (dst.has_parent_path()) {
-        std::error_code ec;
-        std::filesystem::create_directories(dst.parent_path(), ec);
-    }
+    ensureParentDirExists(fsPathFromUtf8(pathUtf8));
     const std::string tmpPath = pathUtf8 + ".tmp";
     if (!writeJsonFileUtf8(tmpPath, snapshot, 2)) {
         removeFileIfExistsUtf8(tmpPath);

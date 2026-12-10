@@ -5,6 +5,7 @@
 #include "common/key_codes.h"
 #include "common/types.h"
 #include "common/utf8.h"
+#include "ui/layout.h"
 
 #include <algorithm>
 #include <string>
@@ -13,14 +14,14 @@
 namespace hoverdict {
 namespace settings_ui {
 
-constexpr float kTitleBarH = 40.0f;
+constexpr float kTitleBarH = ui::kTitleBarH;
 constexpr float kHeaderH = 104.0f;
-constexpr float kFooterH = 60.0f;
-constexpr float kBodyPadX = 28.0f;
-constexpr float kCardPadX = 20.0f;
+constexpr float kFooterH = ui::kFooterH;
+constexpr float kBodyPadX = ui::kSpace3XL;
+constexpr float kCardPadX = ui::kSpaceXL;
 constexpr float kCardPadY = 18.0f;
-constexpr float kCardGap = 16.0f;
-constexpr float kInputH = 34.0f;
+constexpr float kCardGap = ui::kSpaceLG;
+constexpr float kInputH = ui::kInputH;
 constexpr float kDropItemH = 46.0f;
 constexpr float kDropItemCompactH = 32.0f;
 
@@ -131,10 +132,6 @@ inline const std::vector<ShortcutPreset>& paraShortcutPresets() {
     return kPresets;
 }
 
-inline const std::vector<hoverdict::TargetLangPreset>& targetLangPresets() {
-    return hoverdict::targetLanguagePresets();
-}
-
 struct EndpointPreset {
     const wchar_t* label;
     const char* endpoint;
@@ -169,39 +166,6 @@ inline std::wstring providerDisplayNameLocalized(UiLang lang, AiProvider p) {
     return trW(lang, StrId::SetProvBuiltinTitle);
 }
 
-inline std::wstring accelDisplayTagLocalized(UiLang lang, const std::string& mode) {
-    std::string m = toLowerAscii(trimAscii(mode));
-    if (m == "gpu") return L"GPU";
-    if (m == "npu") return L"NPU";
-    if (m == "cpu") return trW(lang, StrId::SetAccelCpuOnly);
-    return trW(lang, StrId::Auto);
-}
-
-inline std::wstring formatHwSummaryLocalized(UiLang lang, const HardwareAccelInventory& inv) {
-    if (!inv.probed) return trW(lang, StrId::SetHwProbing);
-    auto stripParen = [](std::string d) {
-        size_t lp = d.find('(');
-        return (lp != std::string::npos && lp > 4) ? trimAscii(d.substr(0, lp)) : d;
-    };
-
-    std::wstring gpuPart = inv.hasRuntimeGpu()
-        ? (L"GPU: " + utf8ToWide(inv.primaryGpuDesc()) + L" (" + utf8ToWide(inv.primaryGpuId()) + L")")
-        : trW(lang, StrId::SetHwGpuNone);
-    if (gpuPart.size() > 54) {
-        gpuPart = L"GPU: " + utf8ToWide(stripParen(inv.primaryGpuDesc())) + L" (" + utf8ToWide(inv.primaryGpuId()) + L")";
-    }
-
-    std::wstring npuPart;
-    if (inv.hasRuntimeNpu()) {
-        npuPart = L"NPU: " + utf8ToWide(stripParen(inv.primaryNpuDesc())) + L" (" + utf8ToWide(inv.primaryNpuId()) + L")";
-    } else if (inv.hasSystemNpu()) {
-        npuPart = L"NPU: " + utf8ToWide(inv.systemNpuNames[0]) + L" (" + trW(lang, StrId::SetHwNeedsNpuRuntime) + L")";
-    } else {
-        npuPart = trW(lang, StrId::SetHwNpuNone);
-    }
-    return gpuPart + L"  \x00B7  " + npuPart;
-}
-
 // Friendly, non-technical automatic runtime status for everyday users (no raw Vulkan0/MTL0/NPU jargon).
 inline std::wstring formatAutoHwSummaryLocalized(UiLang lang, const HardwareAccelInventory& inv) {
     if (!inv.probed) return trW(lang, StrId::SetAutoRuntimeDefault);
@@ -221,19 +185,6 @@ inline std::wstring formatAutoHwSummaryLocalized(UiLang lang, const HardwareAcce
         return trFmtW(lang, StrId::SetAutoRuntimeReadyFmt, utf8ToWide(nm));
     }
     return trFmtW(lang, StrId::SetAutoRuntimeReadyFmt, L"CPU");
-}
-
-inline int accelModeToIdx(const std::string& mode) {
-    std::string m = toLowerAscii(trimAscii(mode));
-    if (m == "gpu") return 1;
-    if (m == "npu") return 2;
-    if (m == "cpu") return 3;
-    return 0;
-}
-
-inline std::string accelIdxToMode(int idx) {
-    static const char* kModes[4] = { "auto", "gpu", "npu", "cpu" };
-    return kModes[std::max(0, std::min(3, idx))];
 }
 
 } // namespace settings_ui

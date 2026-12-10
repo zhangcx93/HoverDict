@@ -14,8 +14,7 @@ namespace ui {
 // Controls how aggressively long dictionary blocks collapse behind a "More" toggle.
 enum class DictCollapsePolicy : uint8_t {
     CompactPopup = 0, // Compact hover popup: 2 concise primary lines per dictionary by default
-    SpaciousMain = 1, // Spacious summary mode: 5 primary lines before collapsing giant entries
-    FullExpand   = 2, // Main window detail pane: fully expanded by default with zero collapsing
+    FullExpand   = 1, // Main window detail pane: fully expanded by default with zero collapsing
 };
 
 enum class DictLineKind : uint8_t {

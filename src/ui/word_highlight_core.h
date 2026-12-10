@@ -61,6 +61,22 @@ struct PointF {
     float y = 0.0f;
 };
 
+inline PointF evalCubicBezier(PointF p0, PointF p1, PointF p2, PointF p3, float t) {
+    float u = 1.0f - t, tt = t * t, uu = u * u;
+    return {
+        uu * u * p0.x + 3.0f * uu * t * p1.x + 3.0f * u * tt * p2.x + tt * t * p3.x,
+        uu * u * p0.y + 3.0f * uu * t * p1.y + 3.0f * u * tt * p2.y + tt * t * p3.y
+    };
+}
+
+inline PointF evalCubicBezierTangent(PointF p0, PointF p1, PointF p2, PointF p3, float t) {
+    float u = 1.0f - t;
+    return {
+        3.0f * u * u * (p1.x - p0.x) + 6.0f * u * t * (p2.x - p1.x) + 3.0f * t * t * (p3.x - p2.x),
+        3.0f * u * u * (p1.y - p0.y) + 6.0f * u * t * (p2.y - p1.y) + 3.0f * t * t * (p3.y - p2.y)
+    };
+}
+
 // Platform-neutral structural window anchor captured alongside a highlighted word
 // (HWND on Windows, CGWindowID / active app PID on macOS).
 struct WordHighlightAnchor {

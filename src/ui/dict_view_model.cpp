@@ -107,36 +107,19 @@ std::vector<DictViewLine> buildFullLinesForBlock(const DictSourceBlock& blk,
 
 // Builds the compact collapsed preview lines for a block, returning whether anything was hidden/truncated.
 std::vector<DictViewLine> buildCollapsedLines(const std::vector<DictViewLine>& full,
-                                              DictCollapsePolicy policy,
                                               bool isSecondaryInMultiPopup,
                                               bool& outTruncated) {
     outTruncated = false;
-    const size_t maxPrimaryLines = (policy == DictCollapsePolicy::CompactPopup)
-        ? (isSecondaryInMultiPopup ? 1 : 2)
-        : 5;
-    const size_t maxLineBytes = (policy == DictCollapsePolicy::CompactPopup)
-        ? (isSecondaryInMultiPopup ? 116 : 148)
-        : 260;
+    const size_t maxPrimaryLines = isSecondaryInMultiPopup ? 1 : 2;
+    const size_t maxLineBytes = isSecondaryInMultiPopup ? 116 : 148;
 
     std::vector<DictViewLine> compact;
-    bool hitAppendix = false;
     for (const auto& ln : full) {
-        if (ln.kind == DictLineKind::AppendixHeading) {
-            hitAppendix = true;
-            break;
+        if (ln.kind == DictLineKind::AppendixHeading) break;
+        if (ln.kind == DictLineKind::Example || ln.kind == DictLineKind::SubSense ||
+            ln.kind == DictLineKind::MetaNote) {
+            continue;
         }
-        // In compact popup mode, skip examples (▸), sub-senses (•), and parenthetical variant notes
-        // when collapsed so every dictionary shows a crisp, scannable definition summary first.
-        if (policy == DictCollapsePolicy::CompactPopup) {
-            if (ln.kind == DictLineKind::Example || ln.kind == DictLineKind::SubSense ||
-                ln.kind == DictLineKind::MetaNote) {
-                continue;
-            }
-        } else {
-            // In spacious main mode, allow concise lines up to the limit, still deferring appendix blocks
-            if (ln.kind == DictLineKind::MetaNote && !compact.empty()) continue;
-        }
-
         if (compact.size() >= maxPrimaryLines) break;
 
         DictViewLine copy = ln;
@@ -146,7 +129,6 @@ std::vector<DictViewLine> buildCollapsedLines(const std::vector<DictViewLine>& f
         compact.push_back(std::move(copy));
     }
 
-    // Fallback: if all lines were examples/sub-senses/notes, keep at least the first line
     if (compact.empty() && !full.empty()) {
         DictViewLine copy = full[0];
         bool lineTrunc = false;
@@ -154,7 +136,6 @@ std::vector<DictViewLine> buildCollapsedLines(const std::vector<DictViewLine>& f
         if (lineTrunc) outTruncated = true;
         compact.push_back(std::move(copy));
     }
-    (void)hitAppendix;
     return compact;
 }
 
@@ -221,9 +202,8 @@ DictCardModel buildDictCardModel(const DictEntry& entry,
             vb.lines = std::move(fullLines);
         } else {
             bool truncated = false;
-            const bool isSecondaryMulti = (policy == DictCollapsePolicy::CompactPopup) &&
-                                          (normalized.size() > 1) && (i > 0);
-            auto collapsedLines = buildCollapsedLines(fullLines, policy, isSecondaryMulti, truncated);
+            const bool isSecondaryMulti = (normalized.size() > 1) && (i > 0);
+            auto collapsedLines = buildCollapsedLines(fullLines, isSecondaryMulti, truncated);
 
             vb.canExpand = truncated || (fullLines.size() > collapsedLines.size());
             vb.hiddenLineCount = (fullLines.size() > collapsedLines.size())

@@ -63,8 +63,6 @@ struct HardwareAccelInventory {
         if (!systemNpuNames.empty()) return systemNpuNames[0];
         return {};
     }
-
-    std::string summaryLine() const;
 };
 
 struct ResolvedAccelLaunch {
@@ -80,7 +78,6 @@ struct ResolvedAccelLaunch {
 // Pure helpers exposed for unit testing
 void applyIdealManagedLlamaDefaults(ManagedLlamaConfig& m);
 std::vector<ComputeDeviceInfo> parseLlamaListDevicesOutput(const std::string& output);
-std::vector<std::string> detectSystemNpuDevices();
 bool shouldProbeHardwareBeforeLaunch(const ManagedLlamaConfig& cfg, bool hasCachedInventory);
 ResolvedAccelLaunch resolveAccelLaunch(const ManagedLlamaConfig& cfg,
                                        bool isTranslateSlot,
@@ -189,17 +186,11 @@ private:
 
         bool valid() const { return !serverExe.empty() && !modelPath.empty(); }
         bool operator==(const InstanceSpec& o) const {
-            return serverExe == o.serverExe &&
-                   modelPath == o.modelPath &&
-                   mmprojPath == o.mmprojPath &&
-                   alias == o.alias &&
-                   port == o.port &&
-                   gpuLayers == o.gpuLayers &&
-                   ctxSize == o.ctxSize &&
-                   accelMode == o.accelMode &&
-                   accelDevice == o.accelDevice &&
-                   flashAttn == o.flashAttn &&
-                   cpuThreads == o.cpuThreads;
+            auto tie = [](const InstanceSpec& s) {
+                return std::tie(s.serverExe, s.modelPath, s.mmprojPath, s.alias, s.port,
+                                s.gpuLayers, s.ctxSize, s.accelMode, s.accelDevice, s.flashAttn, s.cpuThreads);
+            };
+            return tie(*this) == tie(o);
         }
     };
 

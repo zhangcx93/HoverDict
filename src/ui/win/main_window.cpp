@@ -30,17 +30,6 @@ constexpr UINT kCtxCmdClear = 6102;
 constexpr UINT_PTR kTimerCopiedToast = 7101;
 constexpr UINT_PTR kTimerPillDeleteReveal = 7102;
 constexpr UINT kPillDeleteRevealDelayMs = 260;
-constexpr float kTitleBarH = ui::kTitleBarH;
-constexpr float kHeaderH = 94.0f;
-constexpr float kRailH = 40.0f;
-constexpr float kStatusBarH = 28.0f;
-constexpr float kPadX = ui::kSpace2XL;
-
-constexpr ui::DictFontSizes kMainFontSizes{
-    26.0f, 13.5f, 11.0f, 11.5f, 11.5f, 12.0f,
-    14.0f, 22.0f, 12.0f, 12.5f,
-    14.0f, 21.5f, 14.0f, 22.0f
-};
 
 std::wstring buildPillTooltipW(const LookupHistoryItem& item, int64_t nowMs, UiLang lang) {
     std::string out;
@@ -72,22 +61,6 @@ bool MainWindow::initD2D() {
     return surf_.ensureRenderTarget();
 }
 
-void MainWindow::rebuildTextFormats() {
-    IDWriteFactory* dw = surf_.dwrite();
-    if (!dw) return;
-    UiLang lang = resolveUiLanguage(cfg_.uiLanguage);
-    if (dictFmt_.built && dictFmt_.builtLang == lang) return;
-
-    dictFmt_.rebuild(dw, lang, kMainFontSizes);
-    ui::ResolvedFontFamilies fam = ui::resolveFontFamilies(dw, lang);
-    ui::createTextFormat(dw, fam.display.c_str(), fam.uiLocale.c_str(), DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                         14.0f, false, 0.0f, fmtTitle_);
-    ui::createTextFormat(dw, fam.ui.c_str(), fam.uiLocale.c_str(), DWRITE_FONT_WEIGHT_NORMAL,
-                         fam.isCjkPrimary ? 12.5f : 12.0f, true, 0.0f, fmtSmall_);
-    ui::createTextFormat(dw, fam.ui.c_str(), fam.uiLocale.c_str(), DWRITE_FONT_WEIGHT_MEDIUM,
-                         fam.isCjkPrimary ? 12.5f : 12.0f, false, 0.0f, fmtPill_);
-}
-
 void MainWindow::updateThemeAndTitlebar() {
     dark_ = ui::resolveDarkTheme(cfg_.theme);
     const auto pal = ui::getPalette(dark_);
@@ -102,32 +75,34 @@ void MainWindow::updateThemeAndTitlebar() {
     }
 }
 
+void MainWindow::upsertTooltipRect(UINT_PTR id, const RectF& rDip, const wchar_t* text) {
+    if (!hwnd_ || !tooltip_) return;
+    TOOLINFOW probe{ sizeof(probe), 0, hwnd_, id };
+    BOOL exists = static_cast<BOOL>(SendMessageW(tooltip_, TTM_GETTOOLINFOW, 0, reinterpret_cast<LPARAM>(&probe)));
+    TOOLINFOW ti{ sizeof(ti), TTF_SUBCLASS, hwnd_, id };
+    ti.rect = { static_cast<LONG>(std::round(rDip.left * dpiScale_)),
+                static_cast<LONG>(std::round(rDip.top * dpiScale_)),
+                static_cast<LONG>(std::round(rDip.right * dpiScale_)),
+                static_cast<LONG>(std::round(rDip.bottom * dpiScale_)) };
+    ti.lpszText = const_cast<wchar_t*>(text);
+    if (!exists) {
+        SendMessageW(tooltip_, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
+    } else {
+        SendMessageW(tooltip_, TTM_NEWTOOLRECTW, 0, reinterpret_cast<LPARAM>(&ti));
+        SendMessageW(tooltip_, TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&ti));
+    }
+}
+
 void MainWindow::updateTooltips() {
     if (!hwnd_ || !tooltip_) return;
-    auto setToolRect = [&](UINT_PTR id, const RectF& rDip, const wchar_t* text) {
-        TOOLINFOW probe{ sizeof(probe), 0, hwnd_, id };
-        BOOL exists = static_cast<BOOL>(SendMessageW(tooltip_, TTM_GETTOOLINFOW, 0, reinterpret_cast<LPARAM>(&probe)));
-        TOOLINFOW ti{ sizeof(ti), TTF_SUBCLASS, hwnd_, id };
-        ti.rect = { static_cast<LONG>(std::round(rDip.left * dpiScale_)),
-                    static_cast<LONG>(std::round(rDip.top * dpiScale_)),
-                    static_cast<LONG>(std::round(rDip.right * dpiScale_)),
-                    static_cast<LONG>(std::round(rDip.bottom * dpiScale_)) };
-        ti.lpszText = const_cast<wchar_t*>(text);
-        if (!exists) {
-            SendMessageW(tooltip_, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
-        } else {
-            SendMessageW(tooltip_, TTM_NEWTOOLRECTW, 0, reinterpret_cast<LPARAM>(&ti));
-            SendMessageW(tooltip_, TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&ti));
-        }
-    };
     UiLang uiLang = resolveUiLanguage(cfg_.uiLanguage);
-    setToolRect(kTipIdSettings, settingsBtnRect_, trW(uiLang, StrId::Settings).c_str());
-    setToolRect(kTipIdPreviewTop, previewTopBtnRect_, trW(uiLang, StrId::MainPreviewPopup).c_str());
+    upsertTooltipRect(kTipIdSettings, settingsBtnRect_, trW(uiLang, StrId::Settings).c_str());
+    upsertTooltipRect(kTipIdPreviewTop, previewTopBtnRect_, trW(uiLang, StrId::MainPreviewPopup).c_str());
     if (!snipBtnRect_.empty()) {
-        setToolRect(kTipIdSnipTop, snipBtnRect_, trW(uiLang, StrId::MainSnipRegion).c_str());
+        upsertTooltipRect(kTipIdSnipTop, snipBtnRect_, trW(uiLang, StrId::MainSnipRegion).c_str());
     }
-    setToolRect(kTipIdHoverPill, hoverPillRect_,
-                trW(uiLang, cfg_.enabled ? StrId::MainTipHoverActive : StrId::MainTipHoverPaused).c_str());
+    upsertTooltipRect(kTipIdHoverPill, hoverPillRect_,
+                      trW(uiLang, cfg_.enabled ? StrId::MainTipHoverActive : StrId::MainTipHoverPaused).c_str());
 }
 
 void MainWindow::updateHistoryPillTooltip() {
@@ -137,29 +112,97 @@ void MainWindow::updateHistoryPillTooltip() {
     if (nextId == lastTooltipPillId_) return;
     lastTooltipPillId_ = nextId;
 
-    TOOLINFOW probe{ sizeof(probe), 0, hwnd_, kTipIdHistPill };
-    BOOL exists = static_cast<BOOL>(SendMessageW(tooltip_, TTM_GETTOOLINFOW, 0, reinterpret_cast<LPARAM>(&probe)));
     if (nextId == 0) {
-        if (exists) {
+        TOOLINFOW probe{ sizeof(probe), 0, hwnd_, kTipIdHistPill };
+        if (SendMessageW(tooltip_, TTM_GETTOOLINFOW, 0, reinterpret_cast<LPARAM>(&probe))) {
             TOOLINFOW emptyTi{ sizeof(emptyTi), TTF_SUBCLASS, hwnd_, kTipIdHistPill };
-            emptyTi.rect = { 0, 0, 0, 0 };
             emptyTi.lpszText = const_cast<wchar_t*>(L"");
             SendMessageW(tooltip_, TTM_NEWTOOLRECTW, 0, reinterpret_cast<LPARAM>(&emptyTi));
         }
         return;
     }
     const auto& hp = histPills_[static_cast<size_t>(hoveredPillIdx_)];
-    TOOLINFOW ti{ sizeof(ti), TTF_SUBCLASS, hwnd_, kTipIdHistPill };
-    ti.rect = { static_cast<LONG>(std::round(hp.pillRect.left * dpiScale_)),
-                static_cast<LONG>(std::round(hp.pillRect.top * dpiScale_)),
-                static_cast<LONG>(std::round(hp.pillRect.right * dpiScale_)),
-                static_cast<LONG>(std::round(hp.pillRect.bottom * dpiScale_)) };
-    ti.lpszText = const_cast<wchar_t*>(hp.tooltipText.c_str());
-    if (!exists) {
-        SendMessageW(tooltip_, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
-    } else {
-        SendMessageW(tooltip_, TTM_NEWTOOLRECTW, 0, reinterpret_cast<LPARAM>(&ti));
-        SendMessageW(tooltip_, TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&ti));
+    upsertTooltipRect(kTipIdHistPill, hp.pillRect, hp.tooltipText.c_str());
+}
+
+void MainWindow::clampWindowToWorkArea(UINT extraFlags) {
+    if (!hwnd_ || IsZoomed(hwnd_)) return;
+    RECT wr{};
+    GetWindowRect(hwnd_, &wr);
+    HMONITOR hMon = MonitorFromRect(&wr, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{ sizeof(mi) };
+    if (!GetMonitorInfoW(hMon, &mi)) return;
+    int w = std::min<int>(wr.right - wr.left, mi.rcWork.right - mi.rcWork.left - 24);
+    int h = std::min<int>(wr.bottom - wr.top, mi.rcWork.bottom - mi.rcWork.top - 24);
+    int x = wr.left, y = wr.top;
+    ui::clampRectToMonitorWorkArea(x, y, w, h, hMon, 12);
+    SetWindowPos(hwnd_, nullptr, x, y, w, h, SWP_NOZORDER | extraFlags);
+}
+
+void MainWindow::clearSearchEditSilently(bool onlyIfNonEmpty) {
+    if (onlyIfNonEmpty && searchText_.empty()) return;
+    if (searchEdit_) {
+        suppressEditChange_ = true;
+        SetWindowTextW(searchEdit_, L"");
+        suppressEditChange_ = false;
+    }
+    searchText_.clear();
+}
+
+void MainWindow::resetPillHoverState() {
+    hoveredPillIdx_ = -1;
+    hoveredPillDelete_ = false;
+    syncPillDeleteRevealTimer(-1);
+    lastTooltipPillId_ = 0;
+}
+
+void MainWindow::clearHoverState() {
+    if (hoveredCtrl_ != CtrlNone || hoveredPillIdx_ >= 0 || hoveredPillDelete_ || sentenceHover_.active()) {
+        hoveredCtrl_ = CtrlNone;
+        hoveredPillIdx_ = -1;
+        hoveredPillDelete_ = false;
+        sentenceHover_ = {};
+        updateHistoryPillTooltip();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::populateWordDict(bool applyAiGaps) {
+    if (displayIsSentence_ || currentQuery_.empty() || !cbs_.onOfflineLookup) return;
+    dict_ = cbs_.onOfflineLookup(currentQuery_);
+    if (applyAiGaps && hasAi_ && ai_.ok) {
+        if (dict_.headword.empty()) dict_.headword = dict_.queriedWord = currentQuery_;
+        applyAiDictionaryGaps(dict_, ai_, cfg_.targetLanguage, cbs_.onOfflineLookup);
+    }
+}
+
+void MainWindow::scrollHistoryRailBy(float delta) {
+    historyScrollX_ = std::max(0.0f, std::min(historyMaxScrollX_, historyScrollX_ + delta));
+    InvalidateRect(hwnd_, nullptr, FALSE);
+    UpdateWindow(hwnd_);
+    refreshHoverAtCursor();
+}
+
+void MainWindow::speakSentenceText(const std::string& text) {
+    speaker_.clickSentence(text,
+        [this](const std::string& t) { return cbs_.onSpeak ? cbs_.onSpeak(t) : 0ULL; },
+        [this]() { if (cbs_.onStopSpeak) cbs_.onStopSpeak(); });
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void MainWindow::beginManualQuery(const std::string& q, int64_t timestampMs) {
+    searchText_ = q;
+    currentQuery_ = q;
+    hasDisplay_ = true;
+    displayIsSentence_ = (q.find(' ') != std::string::npos || q.size() > 40);
+    currentOrigin_ = LookupOrigin::ManualSearch;
+    currentPickLocation_.clear();
+    currentSourceSentence_.clear();
+    currentTimestampMs_ = timestampMs;
+    scrollY_ = 0.0f;
+    dict_ = DictEntry{};
+    if (!displayIsSentence_ && cbs_.onOfflineLookup) {
+        dict_ = cbs_.onOfflineLookup(q);
     }
 }
 
@@ -204,89 +247,6 @@ bool MainWindow::isPointInHistoryRail(float x, float y) const {
     return !pillSnapshots_.empty() &&
            x >= kPadX - 4.0f && x <= clientW_ - kPadX + 4.0f &&
            y >= kHeaderH && y <= kHeaderH + kRailH;
-}
-
-void MainWindow::updateSearchEditFontAndLayout() {
-    if (!hwnd_) return;
-    UINT dpi = GetDpiForWindow(hwnd_);
-    dpiScale_ = std::max(1.0f, static_cast<float>(dpi ? dpi : 96) / 96.0f);
-
-    RECT rc{};
-    GetClientRect(hwnd_, &rc);
-    clientW_ = static_cast<float>(rc.right - rc.left) / dpiScale_;
-    clientH_ = static_cast<float>(rc.bottom - rc.top) / dpiScale_;
-    chrome_.updateLayout(clientW_);
-
-    auto measureW = [&](const std::wstring& s, IDWriteTextFormat* fmt, float maxW) -> float {
-        if (!surf_.dwrite() || !fmt || s.empty()) return 0.0f;
-        ComPtr<IDWriteTextLayout> tl;
-        if (SUCCEEDED(surf_.dwrite()->CreateTextLayout(s.c_str(), static_cast<UINT32>(s.size()), fmt, maxW, 24.0f, &tl)) && tl) {
-            DWRITE_TEXT_METRICS tm{};
-            tl->GetMetrics(&tm);
-            return std::ceil(tm.width);
-        }
-        return 0.0f;
-    };
-
-    const float sepX = clientW_ - chrome_.captionButtonsTotalWidth() - 5.0f;
-    const float btnTop = (kTitleBarH - 28.0f) * 0.5f;
-    settingsBtnRect_ = { sepX - 36.0f, btnTop, sepX - 6.0f, btnTop + 28.0f };
-    previewTopBtnRect_ = { settingsBtnRect_.left - 34.0f, btnTop, settingsBtnRect_.left - 4.0f, btnTop + 28.0f };
-    float rightEdge = previewTopBtnRect_.left;
-    if (cbs_.onStartSnip) {
-        snipBtnRect_ = { rightEdge - 34.0f, btnTop, rightEdge - 4.0f, btnTop + 28.0f };
-        rightEdge = snipBtnRect_.left;
-    } else {
-        snipBtnRect_ = {};
-    }
-
-    float hoverPillW = std::max(80.0f, measureW(formatHoverPillText(), dictFmt_.badge.Get(), 300.0f) + 32.0f);
-    if (hoverPillW <= 80.5f) hoverPillW = 186.0f;
-    const float pillTop = (kTitleBarH - 26.0f) * 0.5f;
-    hoverPillRect_ = { rightEdge - 8.0f - hoverPillW, pillTop, rightEdge - 8.0f, pillTop + 26.0f };
-
-    const float searchH = 38.0f;
-    const float searchY = kTitleBarH + (kHeaderH - kTitleBarH - searchH) * 0.5f;
-    const UiLang uiLang = resolveUiLanguage(cfg_.uiLanguage);
-    float submitW = std::max({ 96.0f,
-                               measureW(trW(uiLang, StrId::Lookup), dictFmt_.section.Get(), 220.0f) + 34.0f,
-                               measureW(trW(uiLang, StrId::Translate), dictFmt_.section.Get(), 220.0f) + 34.0f });
-    ui::HStack searchRow({ kPadX, searchY, clientW_ - kPadX, searchY + searchH }, 10.0f);
-    translateBtnRect_ = searchRow.takeRight(submitW, searchH);
-    searchBoxRect_ = searchRow.takeRemaining(searchH);
-    clearBtnRect_ = ui::alignV({ searchBoxRect_.right - 32.0f, searchBoxRect_.top,
-                                 searchBoxRect_.right - 8.0f, searchBoxRect_.bottom }, 24.0f);
-    updateTooltips();
-
-    if (searchEdit_) {
-        if (!editFont_ || std::fabs(editFontDpi_ - dpiScale_) > 0.01f || editFontLang_ != uiLang) {
-            if (HFONT newFont = CreateFontW(-static_cast<int>(std::round(15.0f * dpiScale_)), 0, 0, 0, FW_NORMAL,
-                                            FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0,
-                                            ui::preferredEditFontForUiLang(uiLang))) {
-                SendMessageW(searchEdit_, WM_SETFONT, reinterpret_cast<WPARAM>(newFont), FALSE);
-                if (editFont_) DeleteObject(editFont_);
-                editFont_ = newFont;
-                editFontDpi_ = dpiScale_;
-                editFontLang_ = uiLang;
-
-                HDC dc = GetDC(searchEdit_);
-                HGDIOBJ old = SelectObject(dc, editFont_);
-                TEXTMETRICW tm{};
-                GetTextMetricsW(dc, &tm);
-                SelectObject(dc, old);
-                ReleaseDC(searchEdit_, dc);
-                editHeightPx_ = std::max(18, static_cast<int>(tm.tmHeight + 2));
-            }
-        }
-        int boxTopPx = static_cast<int>(std::round(searchBoxRect_.top * dpiScale_));
-        int boxHPx = static_cast<int>(std::round(searchH * dpiScale_));
-        MoveWindow(searchEdit_,
-                   static_cast<int>(std::round((searchBoxRect_.left + 14.0f) * dpiScale_)),
-                   boxTopPx + (boxHPx - editHeightPx_) / 2,
-                   std::max(60, static_cast<int>(std::round((searchBoxRect_.width() - 50.0f) * dpiScale_))),
-                   editHeightPx_, TRUE);
-    }
-    rebuildContentLayouts();
 }
 
 bool MainWindow::create(HINSTANCE hInst, const AppConfig& cfg, size_t totalDictEntries,
@@ -334,28 +294,12 @@ void MainWindow::destroy() {
 void MainWindow::showAndFocus() {
     if (!hwnd_) return;
     if (!isVisible()) {
-        if (searchEdit_) {
-            suppressEditChange_ = true;
-            SetWindowTextW(searchEdit_, L"");
-            suppressEditChange_ = false;
-        }
-        searchText_.clear();
+        clearSearchEditSilently();
         clearDisplayState();
         syncHistoryPills();
         historyScrollX_ = 0.0f;
     }
-    if (!IsZoomed(hwnd_)) {
-        RECT wr{};
-        GetWindowRect(hwnd_, &wr);
-        MONITORINFO mi{ sizeof(mi) };
-        if (GetMonitorInfoW(MonitorFromRect(&wr, MONITOR_DEFAULTTONEAREST), &mi)) {
-            int w = std::min<int>(wr.right - wr.left, mi.rcWork.right - mi.rcWork.left - 24);
-            int h = std::min<int>(wr.bottom - wr.top, mi.rcWork.bottom - mi.rcWork.top - 24);
-            int x = std::max<int>(mi.rcWork.left + 12, std::min<int>(mi.rcWork.right - w - 12, wr.left));
-            int y = std::max<int>(mi.rcWork.top + 12, std::min<int>(mi.rcWork.bottom - h - 12, wr.top));
-            SetWindowPos(hwnd_, nullptr, x, y, w, h, SWP_NOZORDER);
-        }
-    }
+    clampWindowToWorkArea();
     ShowWindow(hwnd_, IsIconic(hwnd_) ? SW_RESTORE : SW_SHOW);
     SetForegroundWindow(hwnd_);
     if (searchEdit_) {
@@ -384,13 +328,7 @@ void MainWindow::updateConfig(const AppConfig& cfg, size_t totalDictEntries) {
     updateThemeAndTitlebar();
     syncHistoryPills();
     updateSearchEditFontAndLayout();
-    if (hasDisplay_ && !displayIsSentence_ && !currentQuery_.empty() && cbs_.onOfflineLookup) {
-        dict_ = cbs_.onOfflineLookup(currentQuery_);
-        if (hasAi_ && ai_.ok) {
-            if (dict_.headword.empty()) dict_.headword = dict_.queriedWord = currentQuery_;
-            applyAiDictionaryGaps(dict_, ai_, cfg_.targetLanguage, cbs_.onOfflineLookup);
-        }
-    }
+    if (hasDisplay_) populateWordDict(true);
     rebuildContentLayouts();
     if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
 }
@@ -439,18 +377,7 @@ void MainWindow::handleDisplayOrThemeChange() {
     updateThemeAndTitlebar();
     updateSearchEditFontAndLayout();
     if (hwnd_ && IsWindowVisible(hwnd_)) {
-        if (!IsZoomed(hwnd_)) {
-            RECT wr{};
-            GetWindowRect(hwnd_, &wr);
-            MONITORINFO mi{ sizeof(mi) };
-            if (GetMonitorInfoW(MonitorFromRect(&wr, MONITOR_DEFAULTTONEAREST), &mi)) {
-                int w = std::min<int>(wr.right - wr.left, mi.rcWork.right - mi.rcWork.left - 24);
-                int h = std::min<int>(wr.bottom - wr.top, mi.rcWork.bottom - mi.rcWork.top - 24);
-                int x = std::max<int>(mi.rcWork.left + 12, std::min<int>(mi.rcWork.right - w - 12, wr.left));
-                int y = std::max<int>(mi.rcWork.top + 12, std::min<int>(mi.rcWork.bottom - h - 12, wr.top));
-                SetWindowPos(hwnd_, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
-            }
-        }
+        clampWindowToWorkArea(SWP_NOACTIVATE);
         InvalidateRect(hwnd_, nullptr, FALSE);
     }
 }
@@ -505,13 +432,7 @@ void MainWindow::selectHistoryItem(uint64_t id, bool resetScroll) {
     copiedToast_ = false;
     speaker_.reset();
 
-    if (!displayIsSentence_ && cbs_.onOfflineLookup) {
-        dict_ = cbs_.onOfflineLookup(currentQuery_);
-        if (hasAi_) {
-            if (dict_.headword.empty()) dict_.headword = dict_.queriedWord = currentQuery_;
-            applyAiDictionaryGaps(dict_, ai_, cfg_.targetLanguage, cbs_.onOfflineLookup);
-        }
-    }
+    populateWordDict(true);
     rebuildContentLayouts();
     if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
 }
@@ -522,19 +443,11 @@ void MainWindow::deleteHistoryItem(uint64_t id) {
     cbs_.onDeleteHistory(id);
 
     if (wasSelected) {
-        if (searchEdit_ && !searchText_.empty()) {
-            suppressEditChange_ = true;
-            SetWindowTextW(searchEdit_, L"");
-            suppressEditChange_ = false;
-            searchText_.clear();
-        }
+        clearSearchEditSilently(true);
         clearDisplayState();
     }
     syncHistoryPills();
-    hoveredPillIdx_ = -1;
-    hoveredPillDelete_ = false;
-    syncPillDeleteRevealTimer(-1);
-    lastTooltipPillId_ = 0;
+    resetPillHoverState();
     if (hwnd_) {
         InvalidateRect(hwnd_, nullptr, FALSE);
         UpdateWindow(hwnd_);
@@ -545,19 +458,11 @@ void MainWindow::deleteHistoryItem(uint64_t id) {
 void MainWindow::clearAllHistory() {
     if (!cbs_.onClearHistory) return;
     cbs_.onClearHistory();
-    if (searchEdit_) {
-        suppressEditChange_ = true;
-        SetWindowTextW(searchEdit_, L"");
-        suppressEditChange_ = false;
-    }
-    searchText_.clear();
+    clearSearchEditSilently();
     clearDisplayState();
     syncHistoryPills();
     historyScrollX_ = 0.0f;
-    hoveredPillIdx_ = -1;
-    hoveredPillDelete_ = false;
-    syncPillDeleteRevealTimer(-1);
-    lastTooltipPillId_ = 0;
+    resetPillHoverState();
     if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
@@ -594,9 +499,9 @@ void MainWindow::onSearchTextChanged() {
     if (!searchEdit_ || suppressEditChange_) return;
     std::string q = trimAscii(ui::getEditTextUtf8(searchEdit_));
     if (q == searchText_) return;
-    searchText_ = q;
 
-    if (searchText_.empty()) {
+    if (q.empty()) {
+        searchText_.clear();
         clearDisplayState();
         InvalidateRect(hwnd_, nullptr, FALSE);
         return;
@@ -604,22 +509,11 @@ void MainWindow::onSearchTextChanged() {
 
     selectedHistoryId_ = 0;
     activeReqId_ = 0;
-    hasDisplay_ = true;
-    displayIsSentence_ = (searchText_.find(' ') != std::string::npos || searchText_.size() > 40);
-    currentQuery_ = searchText_;
-    currentOrigin_ = LookupOrigin::ManualSearch;
-    currentPickLocation_.clear();
-    currentSourceSentence_.clear();
-    currentTimestampMs_ = 0;
-    scrollY_ = 0.0f;
     hasAi_ = false;
     aiLoading_ = false;
     ai_ = AiExplainResult{};
-    dict_ = DictEntry{};
     speaker_.reset();
-    if (!displayIsSentence_ && cbs_.onOfflineLookup) {
-        dict_ = cbs_.onOfflineLookup(currentQuery_);
-    }
+    beginManualQuery(q, 0);
     rebuildContentLayouts();
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
@@ -627,33 +521,19 @@ void MainWindow::onSearchTextChanged() {
 void MainWindow::onSubmitQuery() {
     std::string q = trimAscii(searchEdit_ ? ui::getEditTextUtf8(searchEdit_) : searchText_);
     if (q.empty()) return;
-    searchText_ = q;
-    currentQuery_ = q;
-    hasDisplay_ = true;
-    displayIsSentence_ = (q.find(' ') != std::string::npos || q.size() > 40);
-    currentOrigin_ = LookupOrigin::ManualSearch;
-    currentPickLocation_.clear();
-    currentSourceSentence_.clear();
-    currentTimestampMs_ = LookupHistoryStore::nowEpochMs();
-    scrollY_ = 0.0f;
     historyScrollX_ = 0.0f;
-    dict_ = DictEntry{};
-    if (!displayIsSentence_ && cbs_.onOfflineLookup) {
-        dict_ = cbs_.onOfflineLookup(q);
-    }
+    beginManualQuery(q, LookupHistoryStore::nowEpochMs());
 
     uint64_t reqId = 0;
+    hasAi_ = false;
+    ai_ = AiExplainResult{};
     if (isAiEffectivelyConfigured(cfg_) && cbs_.onAiQuery) {
         reqId = ++nextReqId_;
         activeReqId_ = reqId;
         aiLoading_ = true;
-        hasAi_ = false;
-        ai_ = AiExplainResult{};
     } else {
         activeReqId_ = 0;
         aiLoading_ = false;
-        hasAi_ = false;
-        ai_ = AiExplainResult{};
     }
 
     if (cfg_.historyEnabled && cbs_.onRecordManualSearch) {
@@ -669,46 +549,20 @@ void MainWindow::onSubmitQuery() {
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
-void MainWindow::rebuildContentLayouts() {
-    senseBlock_.clear();
-    sentenceBlock_.clear();
-    capturedSentBlock_.clear();
-    sentenceHover_ = {};
-    if (!surf_.dwrite()) return;
-    const float contentW = std::max(280.0f, clientW_ - kPadX * 2.0f);
-    const float innerW = std::max(220.0f, contentW - 40.0f);
-
-    if (hasDisplay_ && !displayIsSentence_ &&
-        (dict_.found || !dict_.senses.empty() || !dict_.enSenses.empty() || !dict_.rawFallback.empty() || !dict_.dictBlocks.empty())) {
-        ui::DictCardModel model = ui::buildDictCardModel(
-            dict_, cfg_.targetLanguage, resolveUiLanguage(cfg_.uiLanguage), {}, ui::DictCollapsePolicy::FullExpand);
-        senseBlock_.buildFromModel(surf_.dwrite(), model,
-                                   dictFmt_.badge.Get(), dictFmt_.def.Get(), dictFmt_.meta.Get(),
-                                   innerW, 10.0f, 6.0f, 22.0f, 26.0f, 52.0f, 12.0f);
-    }
-    if (hasDisplay_ && hasAi_ && ai_.ok && (ai_.hasSentence() || displayIsSentence_)) {
-        HighlightedText src = ai_.sentence.text.empty() && displayIsSentence_
-            ? HighlightedText{ currentQuery_, {} } : ai_.sentence;
-        sentenceBlock_.build(surf_.dwrite(), src, ai_.translation,
-                             dictFmt_.sentEn.Get(), dictFmt_.def.Get(),
-                             14.0f, 21.5f, 22.0f, innerW, 24.0f, 10.0f, 4.0f, ai_.alignments);
-    } else if (hasDisplay_ && !displayIsSentence_ && !currentSourceSentence_.empty()) {
-        std::string hw = !dict_.headword.empty() ? dict_.headword : currentQuery_;
-        HighlightedText srcOnly = highlightWordInSentence(currentSourceSentence_, hw);
-        capturedSentBlock_.build(surf_.dwrite(), srcOnly, {},
-                                 dictFmt_.sentEn.Get(), dictFmt_.def.Get(),
-                                 14.0f, 21.5f, 22.0f, innerW, 24.0f, 10.0f, 4.0f, {});
-    }
-}
-
 void MainWindow::hitTest(float x, float y, int& outCtrl, int& outPillIdx, bool& outPillDel) const {
-    outCtrl = 0; outPillIdx = -1; outPillDel = false;
-    if (!searchText_.empty() && clearBtnRect_.contains(x, y)) { outCtrl = 1; return; }
-    if (translateBtnRect_.contains(x, y)) { outCtrl = 2; return; }
-    if (hoverPillRect_.contains(x, y)) { outCtrl = 3; return; }
-    if (settingsBtnRect_.contains(x, y)) { outCtrl = 4; return; }
-    if (previewTopBtnRect_.contains(x, y)) { outCtrl = 12; return; }
-    if (!snipBtnRect_.empty() && snipBtnRect_.contains(x, y)) { outCtrl = 13; return; }
+    outCtrl = CtrlNone; outPillIdx = -1; outPillDel = false;
+    struct HitEntry { const RectF* rect; int ctrl; bool enabled; };
+    const HitEntry headerHits[] = {
+        { &clearBtnRect_,      CtrlClearSearch, !searchText_.empty() },
+        { &translateBtnRect_,  CtrlSubmit,      true },
+        { &hoverPillRect_,     CtrlHoverPill,   true },
+        { &settingsBtnRect_,   CtrlSettings,    true },
+        { &previewTopBtnRect_, CtrlPreviewTop,  true },
+        { &snipBtnRect_,       CtrlSnipTop,     !snipBtnRect_.empty() },
+    };
+    for (const auto& h : headerHits) {
+        if (h.enabled && h.rect->contains(x, y)) { outCtrl = h.ctrl; return; }
+    }
     if (y <= kHeaderH || y >= clientH_ - kStatusBarH) return;
 
     // Horizontal sliding history pill rail
@@ -730,14 +584,19 @@ void MainWindow::hitTest(float x, float y, int& outCtrl, int& outPillIdx, bool& 
 
     // Full-width scrollable detail pane
     float ys = y + scrollY_;
-    if (!previewBtnRect_.empty() && previewBtnRect_.contains(x, ys)) { outCtrl = 5; return; }
-    if (!setupGuideBtnRect_.empty() && setupGuideBtnRect_.contains(x, ys)) { outCtrl = 10; return; }
-    if (!wordSpeakerRect_.empty() && wordSpeakerRect_.contains(x, ys)) { outCtrl = 6; return; }
-    if (!sentSpeakerRect_.empty() && sentSpeakerRect_.contains(x, ys)) { outCtrl = 7; return; }
-    if (!copyResultRect_.empty() && copyResultRect_.contains(x, ys)) { outCtrl = 8; return; }
-    if (!lemmaChipRect_.empty() && lemmaChipRect_.contains(x, ys)) { outCtrl = 9; return; }
-    if (!generateAiBtnRect_.empty() && generateAiBtnRect_.contains(x, ys)) { outCtrl = 14; return; }
-    if (!capturedSpeakerRect_.empty() && capturedSpeakerRect_.contains(x, ys)) { outCtrl = 15; return; }
+    const HitEntry bodyHits[] = {
+        { &previewBtnRect_,      CtrlPreviewWelcome,  !previewBtnRect_.empty() },
+        { &setupGuideBtnRect_,   CtrlSetupGuide,      !setupGuideBtnRect_.empty() },
+        { &wordSpeakerRect_,     CtrlWordSpeaker,     !wordSpeakerRect_.empty() },
+        { &sentSpeakerRect_,     CtrlSentSpeaker,     !sentSpeakerRect_.empty() },
+        { &copyResultRect_,      CtrlCopyResult,      !copyResultRect_.empty() },
+        { &lemmaChipRect_,       CtrlLemmaChip,       !lemmaChipRect_.empty() },
+        { &generateAiBtnRect_,   CtrlGenerateAi,      !generateAiBtnRect_.empty() },
+        { &capturedSpeakerRect_, CtrlCapturedSpeaker, !capturedSpeakerRect_.empty() },
+    };
+    for (const auto& h : bodyHits) {
+        if (h.enabled && h.rect->contains(x, ys)) { outCtrl = h.ctrl; return; }
+    }
 }
 
 void MainWindow::syncPillDeleteRevealTimer(int nextPillIdx) {
@@ -752,20 +611,20 @@ void MainWindow::syncPillDeleteRevealTimer(int nextPillIdx) {
     }
 }
 
-void MainWindow::refreshHoverAtCursor() {
+void MainWindow::refreshHoverAtCursor(bool forceRepaint) {
     if (!hwnd_ || lastMouseX_ < 0.0f || lastMouseY_ < 0.0f) return;
-    int nextCtrl = 0, nextPill = -1;
+    int nextCtrl = CtrlNone, nextPill = -1;
     bool nextPillDel = false;
     hitTest(lastMouseX_, lastMouseY_, nextCtrl, nextPill, nextPillDel);
     syncPillDeleteRevealTimer(nextPill);
     if (!pillDeleteRevealed_) nextPillDel = false;
     ui::SentenceWordHover nextSentHover{};
     const float bodyTop = currentBodyTopY();
-    if (nextCtrl == 0 && nextPill < 0 && hasDisplay_ && hasAi_ && ai_.ok &&
+    if (nextCtrl == CtrlNone && nextPill < 0 && hasDisplay_ && hasAi_ && ai_.ok &&
         sentenceBlock_.boxH > 4.0f && lastMouseY_ > bodyTop && lastMouseY_ < clientH_ - kStatusBarH) {
         nextSentHover = sentenceBlock_.hitTest(lastMouseX_ - sentenceBoxX_, (lastMouseY_ + scrollY_) - sentenceBoxY_);
     }
-    if (nextCtrl != hoveredCtrl_ || nextPill != hoveredPillIdx_ ||
+    if (forceRepaint || nextCtrl != hoveredCtrl_ || nextPill != hoveredPillIdx_ ||
         nextPillDel != hoveredPillDelete_ || nextSentHover != sentenceHover_) {
         hoveredCtrl_ = nextCtrl;
         hoveredPillIdx_ = nextPill;
@@ -794,11 +653,9 @@ LRESULT CALLBACK MainWindow::editSubProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
 LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
     {
         LRESULT chromeRes = 0;
-        if (msg == WM_NCMOUSEMOVE && (hoveredCtrl_ != 0 || hoveredPillIdx_ >= 0 || sentenceHover_.active())) {
-            hoveredCtrl_ = 0; hoveredPillIdx_ = -1; hoveredPillDelete_ = false; sentenceHover_ = {};
+        if (msg == WM_NCMOUSEMOVE) {
             syncPillDeleteRevealTimer(-1);
-            updateHistoryPillTooltip();
-            InvalidateRect(hwnd_, nullptr, FALSE);
+            clearHoverState();
         }
         if (chrome_.handleMessage(hwnd_, msg, wParam, lParam, dpiScale_,
                                   [this](float x, float y) {
@@ -844,10 +701,7 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
 
         case WM_DPICHANGED:
-            if (const auto* s = reinterpret_cast<const RECT*>(lParam)) {
-                SetWindowPos(hwnd_, nullptr, s->left, s->top, s->right - s->left, s->bottom - s->top,
-                             SWP_NOZORDER | SWP_NOACTIVATE);
-            }
+            ui::applySuggestedDpiRect(hwnd_, lParam);
             updateSearchEditFontAndLayout();
             InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
@@ -871,36 +725,21 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             break;
 
-        case WM_MOUSEWHEEL: {
+        case WM_MOUSEWHEEL:
+        case WM_MOUSEHWHEEL: {
             POINT pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
             ScreenToClient(hwnd_, &pt);
             float mx = static_cast<float>(pt.x) / dpiScale_;
             float my = static_cast<float>(pt.y) / dpiScale_;
             float delta = GET_WHEEL_DELTA_WPARAM(wParam) * (48.0f / 120.0f);
             if (isPointInHistoryRail(mx, my) && historyMaxScrollX_ > 0.5f) {
-                historyScrollX_ = std::max(0.0f, std::min(historyMaxScrollX_, historyScrollX_ - delta));
-                InvalidateRect(hwnd_, nullptr, FALSE);
-                UpdateWindow(hwnd_);
-                refreshHoverAtCursor();
-            } else {
+                scrollHistoryRailBy(msg == WM_MOUSEHWHEEL ? delta : -delta);
+                return 0;
+            }
+            if (msg == WM_MOUSEWHEEL) {
                 if (maxScrollY_ > 0.5f) sentenceHover_ = {};
                 scrollY_ = std::max(0.0f, std::min(maxScrollY_, scrollY_ - delta));
                 InvalidateRect(hwnd_, nullptr, FALSE);
-            }
-            return 0;
-        }
-
-        case WM_MOUSEHWHEEL: {
-            POINT pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
-            ScreenToClient(hwnd_, &pt);
-            float mx = static_cast<float>(pt.x) / dpiScale_;
-            float my = static_cast<float>(pt.y) / dpiScale_;
-            if (isPointInHistoryRail(mx, my) && historyMaxScrollX_ > 0.5f) {
-                float delta = GET_WHEEL_DELTA_WPARAM(wParam) * (48.0f / 120.0f);
-                historyScrollX_ = std::max(0.0f, std::min(historyMaxScrollX_, historyScrollX_ + delta));
-                InvalidateRect(hwnd_, nullptr, FALSE);
-                UpdateWindow(hwnd_);
-                refreshHoverAtCursor();
                 return 0;
             }
             break;
@@ -951,27 +790,7 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                     return 0;
                 }
             }
-
-            int nextCtrl = 0, nextPill = -1;
-            bool nextPillDel = false;
-            hitTest(lastMouseX_, lastMouseY_, nextCtrl, nextPill, nextPillDel);
-            syncPillDeleteRevealTimer(nextPill);
-            if (!pillDeleteRevealed_) nextPillDel = false;
-            ui::SentenceWordHover nextSentHover{};
-            const float bodyTop = currentBodyTopY();
-            if (nextCtrl == 0 && nextPill < 0 && hasDisplay_ && hasAi_ && ai_.ok &&
-                sentenceBlock_.boxH > 4.0f && lastMouseY_ > bodyTop && lastMouseY_ < clientH_ - kStatusBarH) {
-                nextSentHover = sentenceBlock_.hitTest(lastMouseX_ - sentenceBoxX_, (lastMouseY_ + scrollY_) - sentenceBoxY_);
-            }
-            if (chromeDirty || nextCtrl != hoveredCtrl_ || nextPill != hoveredPillIdx_ ||
-                nextPillDel != hoveredPillDelete_ || nextSentHover != sentenceHover_) {
-                hoveredCtrl_ = nextCtrl;
-                hoveredPillIdx_ = nextPill;
-                hoveredPillDelete_ = nextPillDel;
-                sentenceHover_ = std::move(nextSentHover);
-                updateHistoryPillTooltip();
-                InvalidateRect(hwnd_, nullptr, FALSE);
-            }
+            refreshHoverAtCursor(chromeDirty);
             return 0;
         }
 
@@ -1009,11 +828,7 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             trackingMouseLeave_ = false;
             lastMouseX_ = lastMouseY_ = -1.0f;
             syncPillDeleteRevealTimer(-1);
-            if (hoveredCtrl_ != 0 || hoveredPillIdx_ >= 0 || hoveredPillDelete_ || sentenceHover_.active()) {
-                hoveredCtrl_ = 0; hoveredPillIdx_ = -1; hoveredPillDelete_ = false; sentenceHover_ = {};
-                updateHistoryPillTooltip();
-                InvalidateRect(hwnd_, nullptr, FALSE);
-            }
+            clearHoverState();
             return 0;
 
         case WM_SETCURSOR:
@@ -1063,29 +878,22 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             bool pillDel = false;
             hitTest(x, y, ctrl, pill, pillDel);
 
-            if (ctrl == 1) { SetWindowTextW(searchEdit_, L""); SetFocus(searchEdit_); }
-            else if (ctrl == 2) onSubmitQuery();
-            else if (ctrl == 3) { if (cbs_.onToggleHoverEnabled) cbs_.onToggleHoverEnabled(); }
-            else if (ctrl == 4) { if (cbs_.onOpenSettings) cbs_.onOpenSettings(); }
-            else if (ctrl == 5 || ctrl == 12) { if (cbs_.onPreviewPopup) cbs_.onPreviewPopup(); }
-            else if (ctrl == 13) { if (cbs_.onStartSnip) cbs_.onStartSnip(); }
-            else if (ctrl == 10) { if (cbs_.onOpenOnboarding) cbs_.onOpenOnboarding(); }
-            else if (ctrl == 14) requestOnDemandAi();
-            else if (ctrl == 6 && cbs_.onSpeak) {
+            if (ctrl == CtrlClearSearch) { SetWindowTextW(searchEdit_, L""); SetFocus(searchEdit_); }
+            else if (ctrl == CtrlSubmit) onSubmitQuery();
+            else if (ctrl == CtrlHoverPill) { if (cbs_.onToggleHoverEnabled) cbs_.onToggleHoverEnabled(); }
+            else if (ctrl == CtrlSettings) { if (cbs_.onOpenSettings) cbs_.onOpenSettings(); }
+            else if (ctrl == CtrlPreviewWelcome || ctrl == CtrlPreviewTop) { if (cbs_.onPreviewPopup) cbs_.onPreviewPopup(); }
+            else if (ctrl == CtrlSnipTop) { if (cbs_.onStartSnip) cbs_.onStartSnip(); }
+            else if (ctrl == CtrlSetupGuide) { if (cbs_.onOpenOnboarding) cbs_.onOpenOnboarding(); }
+            else if (ctrl == CtrlGenerateAi) requestOnDemandAi();
+            else if (ctrl == CtrlWordSpeaker && cbs_.onSpeak) {
                 speaker_.clickWord((dict_.found && !dict_.headword.empty()) ? dict_.headword : currentQuery_, cbs_.onSpeak);
                 InvalidateRect(hwnd_, nullptr, FALSE);
-            } else if (ctrl == 7) {
-                std::string st = !ai_.sentence.text.empty() ? ai_.sentence.text : currentQuery_;
-                speaker_.clickSentence(st,
-                    [this](const std::string& t) { return cbs_.onSpeak ? cbs_.onSpeak(t) : 0ULL; },
-                    [this]() { if (cbs_.onStopSpeak) cbs_.onStopSpeak(); });
-                InvalidateRect(hwnd_, nullptr, FALSE);
-            } else if (ctrl == 15 && !currentSourceSentence_.empty()) {
-                speaker_.clickSentence(currentSourceSentence_,
-                    [this](const std::string& t) { return cbs_.onSpeak ? cbs_.onSpeak(t) : 0ULL; },
-                    [this]() { if (cbs_.onStopSpeak) cbs_.onStopSpeak(); });
-                InvalidateRect(hwnd_, nullptr, FALSE);
-            } else if (ctrl == 8 && hasDisplay_) {
+            } else if (ctrl == CtrlSentSpeaker) {
+                speakSentenceText(!ai_.sentence.text.empty() ? ai_.sentence.text : currentQuery_);
+            } else if (ctrl == CtrlCapturedSpeaker && !currentSourceSentence_.empty()) {
+                speakSentenceText(currentSourceSentence_);
+            } else if (ctrl == CtrlCopyResult && hasDisplay_) {
                 std::string text = LookupHistoryStore::formatPlainTextForCopy(
                     currentQuery_, displayIsSentence_, dict_, hasAi_ ? &ai_ : nullptr, cfg_.targetLanguage);
                 if (!text.empty()) {
@@ -1095,19 +903,14 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                     SetTimer(hwnd_, kTimerCopiedToast, 1150, nullptr);
                     InvalidateRect(hwnd_, nullptr, FALSE);
                 }
-            } else if (ctrl == 9 && !dict_.lemma.empty()) {
+            } else if (ctrl == CtrlLemmaChip && !dict_.lemma.empty()) {
                 setQueryAndTrigger(dict_.lemma, isAiEffectivelyConfigured(cfg_));
             } else if (pill >= 0 && pill < static_cast<int>(histPills_.size())) {
                 uint64_t id = histPills_[static_cast<size_t>(pill)].id;
                 if (pillDel && downPillDel && downPillId == id) {
                     deleteHistoryItem(id);
                 } else if (!downPillDel) {
-                    if (searchEdit_ && !searchText_.empty()) {
-                        suppressEditChange_ = true;
-                        SetWindowTextW(searchEdit_, L"");
-                        suppressEditChange_ = false;
-                        searchText_.clear();
-                    }
+                    clearSearchEditSilently(true);
                     if (selectedHistoryId_ == id && hasDisplay_) {
                         clearDisplayState();
                         InvalidateRect(hwnd_, nullptr, FALSE);

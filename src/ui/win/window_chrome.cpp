@@ -45,7 +45,6 @@ void CustomWindowChrome::attach(HWND hwnd) {
 }
 
 void CustomWindowChrome::updateLayout(float clientWDip) {
-    clientW_ = clientWDip;
     closeRect_ = { clientWDip - kCaptionBtnW,        0.0f, clientWDip,                    titleBarH_ };
     maxRect_   = { clientWDip - kCaptionBtnW * 2.0f, 0.0f, clientWDip - kCaptionBtnW,     titleBarH_ };
     minRect_   = { clientWDip - kCaptionBtnW * 3.0f, 0.0f, clientWDip - kCaptionBtnW * 2.0f, titleBarH_ };

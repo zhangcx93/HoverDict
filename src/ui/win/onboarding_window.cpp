@@ -283,9 +283,7 @@ void OnboardingWindow::handleClick(const HitRegion& hit) {
         case HitKind::DictCancelBtn: if (dictDownloader_) dictDownloader_->cancelDownload(); break;
         case HitKind::DictBrowseAllBtn: openDictCatalogDialog(); break;
         case HitKind::DictImportBtn: {
-            std::wstring bt = trW(uiLang_, StrId::BrowseTitleDict);
-            std::string picked = ui::browseForFile(
-                hwnd_, L"Dictionaries (*.hdict;*.ifo;*.mdx)\0*.hdict;*.ifo;*.mdx\0All Files (*.*)\0*.*\0", bt.c_str());
+            std::string picked = ui::browseForDictionaryFile(hwnd_, uiLang_);
             if (!picked.empty()) {
                 addDictPathUnique(toStoredPathUtf8(utf8ToWide(picked)));
                 statusNotice_ = L"\x2713 " + utf8ToWide(fs::path(utf8ToWide(picked)).filename().string());
@@ -369,10 +367,7 @@ LRESULT OnboardingWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) 
             render(reinterpret_cast<HDC>(wParam));
             return 0;
         case WM_DPICHANGED:
-            if (const auto* s = reinterpret_cast<const RECT*>(lParam)) {
-                SetWindowPos(hwnd_, nullptr, s->left, s->top, s->right - s->left, s->bottom - s->top,
-                             SWP_NOZORDER | SWP_NOACTIVATE);
-            }
+            ui::applySuggestedDpiRect(hwnd_, lParam);
             InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
         case WM_SIZE: InvalidateRect(hwnd_, nullptr, FALSE); return 0;

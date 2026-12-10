@@ -198,11 +198,8 @@ inline int dotInt8(const int8_t* a, const int8_t* b) {
 }
 
 bool ensureParentDirExists(const std::wstring& filePath) {
-    auto parent = fsPathFromWide(filePath).parent_path();
-    if (parent.empty()) return true;
-    std::error_code ec;
-    std::filesystem::create_directories(parent, ec);
-    return !ec;
+    hoverdict::ensureParentDirExists(fsPathFromWide(filePath));
+    return true;
 }
 
 } // namespace
@@ -444,13 +441,14 @@ CjkGlyphMatch CjkGlyphMatcher::matchAtCursor(const CapturedImage& img,
     const int cy = static_cast<int>(std::lround((img.cursorY - img.screenY) * pxScale));
 
     int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+    int kl = 0, kt = 0, kr = 0, kb = 0;
     const bool hasKnown = (knownCharScreenRect && !knownCharScreenRect->empty() &&
                            knownCharScreenRect->width() >= 6 && knownCharScreenRect->height() >= 6);
     if (hasKnown) {
-        const int kl = static_cast<int>(std::floor((knownCharScreenRect->left - img.screenX) * pxScale));
-        const int kt = static_cast<int>(std::floor((knownCharScreenRect->top - img.screenY) * pxScale));
-        const int kr = static_cast<int>(std::ceil((knownCharScreenRect->right - img.screenX) * pxScale));
-        const int kb = static_cast<int>(std::ceil((knownCharScreenRect->bottom - img.screenY) * pxScale));
+        kl = static_cast<int>(std::floor((knownCharScreenRect->left - img.screenX) * pxScale));
+        kt = static_cast<int>(std::floor((knownCharScreenRect->top - img.screenY) * pxScale));
+        kr = static_cast<int>(std::ceil((knownCharScreenRect->right - img.screenX) * pxScale));
+        kb = static_cast<int>(std::ceil((knownCharScreenRect->bottom - img.screenY) * pxScale));
         const int kw = std::max(1, kr - kl);
         const int kh = std::max(1, kb - kt);
         const int pad = std::max(static_cast<int>(std::lround(12.0f * pxScale)), std::max(kw, kh));
@@ -563,32 +561,39 @@ CjkGlyphMatch CjkGlyphMatcher::matchAtCursor(const CapturedImage& img,
         }
     }
 
+    auto trimInkRows = [&](int& top, int& bot, int left, int right, float thresh) {
+        while (top < bot) {
+            float s = 0.0f; for (int x = left; x <= right; ++x) s += mask[static_cast<size_t>(top) * w + x];
+            if (s > thresh) break;
+            ++top;
+        }
+        while (bot > top) {
+            float s = 0.0f; for (int x = left; x <= right; ++x) s += mask[static_cast<size_t>(bot) * w + x];
+            if (s > thresh) break;
+            --bot;
+        }
+    };
+    auto trimInkCols = [&](int& left, int& right, int top, int bot, float thresh) {
+        while (left < right) {
+            float s = 0.0f; for (int y = top; y <= bot; ++y) s += mask[static_cast<size_t>(y) * w + left];
+            if (s > thresh) break;
+            ++left;
+        }
+        while (right > left) {
+            float s = 0.0f; for (int y = top; y <= bot; ++y) s += mask[static_cast<size_t>(y) * w + right];
+            if (s > thresh) break;
+            --right;
+        }
+    };
+
     int bx0 = 0, by0 = 0, bx1 = -1, by1 = -1;
     if (hasKnown) {
-        bx0 = std::clamp(knownCharScreenRect->left - img.screenX - x0, 0, w - 1);
-        by0 = std::clamp(knownCharScreenRect->top - img.screenY - y0, 0, h - 1);
-        bx1 = std::clamp(knownCharScreenRect->right - img.screenX - 1 - x0, bx0, w - 1);
-        by1 = std::clamp(knownCharScreenRect->bottom - img.screenY - 1 - y0, by0, h - 1);
-        while (bx0 < bx1) {
-            float s = 0.0f; for (int y = by0; y <= by1; ++y) s += mask[static_cast<size_t>(y) * w + bx0];
-            if (s > 0.2f) break;
-            ++bx0;
-        }
-        while (bx1 > bx0) {
-            float s = 0.0f; for (int y = by0; y <= by1; ++y) s += mask[static_cast<size_t>(y) * w + bx1];
-            if (s > 0.2f) break;
-            --bx1;
-        }
-        while (by0 < by1) {
-            float s = 0.0f; for (int x = bx0; x <= bx1; ++x) s += mask[static_cast<size_t>(by0) * w + x];
-            if (s > 0.2f) break;
-            ++by0;
-        }
-        while (by1 > by0) {
-            float s = 0.0f; for (int x = bx0; x <= bx1; ++x) s += mask[static_cast<size_t>(by1) * w + x];
-            if (s > 0.2f) break;
-            --by1;
-        }
+        bx0 = std::clamp(kl - x0, 0, w - 1);
+        by0 = std::clamp(kt - y0, 0, h - 1);
+        bx1 = std::clamp(kr - 1 - x0, bx0, w - 1);
+        by1 = std::clamp(kb - 1 - y0, by0, h - 1);
+        trimInkCols(bx0, bx1, by0, by1, 0.2f);
+        trimInkRows(by0, by1, bx0, bx1, 0.2f);
     } else {
         // Auto-segment the single CJK character at (lcx, lcy) using tight horizontal/vertical projection
         const int tightRx = std::min(w / 2, static_cast<int>(std::lround((isOutlined ? 22.0f : 14.0f) * dpiScale)));
@@ -698,16 +703,7 @@ CjkGlyphMatch CjkGlyphMatcher::matchAtCursor(const CapturedImage& img,
         if (bestL < 0 || bestR2 <= bestL) return out;
 
         bx0 = bestL; bx1 = bestR2; by0 = lineTop; by1 = lineBot;
-        while (by0 < by1) {
-            float s = 0.0f; for (int x = bx0; x <= bx1; ++x) s += mask[static_cast<size_t>(by0) * w + x];
-            if (s > 0.3f) break;
-            ++by0;
-        }
-        while (by1 > by0) {
-            float s = 0.0f; for (int x = bx0; x <= bx1; ++x) s += mask[static_cast<size_t>(by1) * w + x];
-            if (s > 0.3f) break;
-            --by1;
-        }
+        trimInkRows(by0, by1, bx0, bx1, 0.3f);
     }
 
     const int gw = bx1 - bx0 + 1;
@@ -744,17 +740,8 @@ CjkGlyphMatch CjkGlyphMatcher::matchAtCursor(const CapturedImage& img,
     uint32_t cp1 = 0, cp2 = 0;
     const size_t n = idx->codepoints.size();
     const int8_t* qPtr = out.queryVec.data();
-
     for (size_t i = 0; i < n; ++i) {
-        float charBest = -2.0f;
-        const size_t baseSlot = i * IndexData::kFontCount;
-        for (int f = 0; f < IndexData::kFontCount; ++f) {
-            const size_t slot = baseSlot + static_cast<size_t>(f);
-            if (!idx->validMask[slot]) continue;
-            const int dot = dotInt8(qPtr, idx->descriptors.data() + slot * kDim);
-            const float sc = static_cast<float>(dot) * qInvNorm * idx->invNorms[slot];
-            if (sc > charBest) charBest = sc;
-        }
+        const float charBest = scoreIndexChar(*idx, i, qPtr, qInvNorm, -2.0f);
         if (charBest > best1) {
             best2 = best1; cp2 = cp1;
             best1 = charBest; cp1 = idx->codepoints[i];
@@ -784,6 +771,20 @@ CjkGlyphMatch CjkGlyphMatcher::matchAtCursor(const CapturedImage& img,
     return out;
 }
 
+float CjkGlyphMatcher::scoreIndexChar(const IndexData& idx, size_t charIdx,
+                                      const int8_t* qPtr, float qInvNorm, float initVal) {
+    float best = initVal;
+    const size_t baseSlot = charIdx * IndexData::kFontCount;
+    for (int f = 0; f < IndexData::kFontCount; ++f) {
+        const size_t slot = baseSlot + static_cast<size_t>(f);
+        if (!idx.validMask[slot]) continue;
+        const float sc = static_cast<float>(dotInt8(qPtr, idx.descriptors.data() + slot * kDim)) *
+                         qInvNorm * idx.invNorms[slot];
+        if (sc > best) best = sc;
+    }
+    return best;
+}
+
 float CjkGlyphMatcher::scoreCandidate(const CjkGlyphMatch& match, const std::string& singleCharUtf8) const {
     if (!match.valid || match.queryVec.size() != kDim || match.queryNorm2 <= 0 || singleCharUtf8.empty()) {
         return -1.0f;
@@ -804,18 +805,7 @@ float CjkGlyphMatcher::scoreCandidate(const CjkGlyphMatch& match, const std::str
 
     const size_t i = static_cast<size_t>(it - idx->codepoints.begin());
     const float qInvNorm = 1.0f / std::sqrt(static_cast<float>(match.queryNorm2));
-    const int8_t* qPtr = match.queryVec.data();
-    const size_t baseSlot = i * IndexData::kFontCount;
-
-    float best = -1.0f;
-    for (int f = 0; f < IndexData::kFontCount; ++f) {
-        const size_t slot = baseSlot + static_cast<size_t>(f);
-        if (!idx->validMask[slot]) continue;
-        const int dot = dotInt8(qPtr, idx->descriptors.data() + slot * kDim);
-        const float sc = static_cast<float>(dot) * qInvNorm * idx->invNorms[slot];
-        if (sc > best) best = sc;
-    }
-    return best;
+    return scoreIndexChar(*idx, i, match.queryVec.data(), qInvNorm, -1.0f);
 }
 
 std::string CjkGlyphMatcher::formatVisualHint(const CjkGlyphMatch& match, const DictEntry* dictEntry) {

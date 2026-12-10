@@ -146,6 +146,23 @@ struct StreamTaskContext {
     const std::atomic<bool>* cancelFlag = nullptr;
 };
 
+struct DownloadTaskContext {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::ofstream file;
+    uint64_t downloaded = 0;
+    uint64_t total = 0;
+    uint64_t existingOffset = 0;
+    uint64_t startMs = 0;
+    uint64_t lastReportMs = 0;
+    HttpDownloadProgressFn onProgress;
+    const std::atomic<bool>* cancelFlag = nullptr;
+    bool done = false;
+    bool cancelledByClient = false;
+    int statusCode = 0;
+    std::string error;
+};
+
 } // namespace
 } // namespace hoverdict
 
@@ -257,46 +274,55 @@ didReceiveResponse:(NSURLResponse*)response
 
 @end
 
-@interface HoverDictDownloadDelegate : NSObject <NSURLSessionDataDelegate>
-@property (nonatomic, assign) std::ofstream* file;
-@property (nonatomic, assign) uint64_t* downloaded;
-@property (nonatomic, assign) uint64_t* total;
-@property (nonatomic, assign) uint64_t existingOffset;
-@property (nonatomic, assign) uint64_t startMs;
-@property (nonatomic, assign) uint64_t lastReportMs;
-@property (nonatomic, assign) hoverdict::HttpDownloadProgressFn* onProgress;
-@property (nonatomic, assign) const std::atomic<bool>* cancelFlag;
-@property (nonatomic, assign) std::mutex* mu;
-@property (nonatomic, assign) std::condition_variable* cv;
-@property (nonatomic, assign) bool* done;
-@property (nonatomic, assign) int* statusCode;
-@property (nonatomic, assign) std::string* error;
+@interface HoverDictDownloadDelegate : NSObject <NSURLSessionDataDelegate> {
+    std::shared_ptr<hoverdict::DownloadTaskContext> _ctx;
+}
+- (instancetype)initWithContext:(std::shared_ptr<hoverdict::DownloadTaskContext>)ctx;
 @end
 
 @implementation HoverDictDownloadDelegate
+
+- (instancetype)initWithContext:(std::shared_ptr<hoverdict::DownloadTaskContext>)ctx {
+    self = [super init];
+    if (self) {
+        _ctx = std::move(ctx);
+    }
+    return self;
+}
 
 - (void)URLSession:(NSURLSession*)session
           dataTask:(NSURLSessionDataTask*)dataTask
 didReceiveResponse:(NSURLResponse*)response
  completionHandler:(void (^)(NSURLSessionResponseDisposition))completionHandler {
     (void)session;
-    if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
-        NSHTTPURLResponse* http = (NSHTTPURLResponse*)response;
-        int sc = static_cast<int>(http.statusCode);
-        std::lock_guard<std::mutex> lk(*self.mu);
-        *self.statusCode = sc;
-        int64_t expected = http.expectedContentLength;
-        if (sc == 206 && expected > 0) {
-            *self.total = self.existingOffset + static_cast<uint64_t>(expected);
-        } else if (sc == 200) {
-            if (self.existingOffset > 0 && self.file) {
-                self.file->seekp(0, std::ios::beg);
-                *self.downloaded = 0;
+    auto ctx = _ctx;
+    if (!ctx) {
+        completionHandler(NSURLSessionResponseCancel);
+        return;
+    }
+    bool shouldCancel = false;
+    {
+        std::lock_guard<std::mutex> lk(ctx->mu);
+        if (ctx->cancelledByClient || (ctx->cancelFlag && ctx->cancelFlag->load(std::memory_order_acquire))) {
+            shouldCancel = true;
+        } else if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
+            NSHTTPURLResponse* http = (NSHTTPURLResponse*)response;
+            int sc = static_cast<int>(http.statusCode);
+            ctx->statusCode = sc;
+            int64_t expected = http.expectedContentLength;
+            if (sc == 206 && expected > 0) {
+                ctx->total = ctx->existingOffset + static_cast<uint64_t>(expected);
+            } else if (sc == 200) {
+                if (ctx->existingOffset > 0 && ctx->file.is_open()) {
+                    ctx->file.seekp(0, std::ios::beg);
+                    ctx->downloaded = 0;
+                    ctx->existingOffset = 0;
+                }
+                ctx->total = (expected > 0) ? static_cast<uint64_t>(expected) : 0;
             }
-            *self.total = (expected > 0) ? static_cast<uint64_t>(expected) : 0;
         }
     }
-    if (self.cancelFlag && self.cancelFlag->load(std::memory_order_acquire)) {
+    if (shouldCancel) {
         [dataTask cancel];
         completionHandler(NSURLSessionResponseCancel);
         return;
@@ -306,36 +332,47 @@ didReceiveResponse:(NSURLResponse*)response
 
 - (void)URLSession:(NSURLSession*)session dataTask:(NSURLSessionDataTask*)dataTask didReceiveData:(NSData*)data {
     (void)session;
-    if (self.cancelFlag && self.cancelFlag->load(std::memory_order_acquire)) {
-        [dataTask cancel];
-        return;
-    }
-    if (!self.file || !self.file->good()) {
-        [dataTask cancel];
-        return;
-    }
-    self.file->write(static_cast<const char*>(data.bytes), static_cast<std::streamsize>(data.length));
-    *self.downloaded += static_cast<uint64_t>(data.length);
+    auto ctx = _ctx;
+    if (!ctx) return;
+    bool shouldCancel = false;
+    {
+        std::lock_guard<std::mutex> lk(ctx->mu);
+        if (ctx->cancelledByClient || (ctx->cancelFlag && ctx->cancelFlag->load(std::memory_order_acquire))) {
+            shouldCancel = true;
+        } else if (!ctx->file.is_open() || !ctx->file.good()) {
+            shouldCancel = true;
+        } else {
+            ctx->file.write(static_cast<const char*>(data.bytes), static_cast<std::streamsize>(data.length));
+            ctx->downloaded += static_cast<uint64_t>(data.length);
 
-    uint64_t now = hoverdict::platform::monotonicMs();
-    if (self.onProgress && *self.onProgress && (now - self.lastReportMs >= 80)) {
-        self.lastReportMs = now;
-        double secs = std::max(0.05, static_cast<double>(now - self.startMs) / 1000.0);
-        double bps = static_cast<double>(*self.downloaded - self.existingOffset) / secs;
-        (*self.onProgress)(*self.downloaded, *self.total, bps);
+            uint64_t now = hoverdict::platform::monotonicMs();
+            if (ctx->onProgress && (now - ctx->lastReportMs >= 80)) {
+                ctx->lastReportMs = now;
+                double secs = std::max(0.05, static_cast<double>(now - ctx->startMs) / 1000.0);
+                uint64_t deltaBytes = (ctx->downloaded >= ctx->existingOffset)
+                    ? (ctx->downloaded - ctx->existingOffset) : ctx->downloaded;
+                double bps = static_cast<double>(deltaBytes) / secs;
+                ctx->onProgress(ctx->downloaded, ctx->total, bps);
+            }
+        }
+    }
+    if (shouldCancel) {
+        [dataTask cancel];
     }
 }
 
 - (void)URLSession:(NSURLSession*)session task:(NSURLSessionTask*)task didCompleteWithError:(NSError*)err {
     (void)session; (void)task;
+    auto ctx = _ctx;
+    if (!ctx) return;
     {
-        std::lock_guard<std::mutex> lk(*self.mu);
-        if (err) {
-            *self.error = hoverdict::describeNsUrlError(err);
+        std::lock_guard<std::mutex> lk(ctx->mu);
+        if (!ctx->cancelledByClient && err && ctx->error.empty()) {
+            ctx->error = hoverdict::describeNsUrlError(err);
         }
-        *self.done = true;
+        ctx->done = true;
     }
-    self.cv->notify_all();
+    ctx->cv.notify_all();
 }
 
 @end
@@ -534,19 +571,27 @@ HttpDownloadResult httpDownloadFile(const std::string& url,
 
     std::wstring partPath = destPath + L".part";
     uint64_t existing = getFileSize64W(partPath);
-    std::ofstream ofs(fsPathFromWide(partPath),
-                      existing > 0 ? (std::ios::binary | std::ios::in | std::ios::out | std::ios::ate)
-                                   : (std::ios::binary | std::ios::trunc));
-    if (!ofs.is_open()) {
+    auto ctx = std::make_shared<DownloadTaskContext>();
+    ctx->file.open(fsPathFromWide(partPath),
+                   existing > 0 ? (std::ios::binary | std::ios::in | std::ios::out | std::ios::ate)
+                                : (std::ios::binary | std::ios::trunc));
+    if (!ctx->file.is_open()) {
         res.error = "Cannot open download target file";
         return res;
     }
+    ctx->downloaded = existing;
+    ctx->existingOffset = existing;
+    ctx->startMs = platform::monotonicMs();
+    ctx->lastReportMs = ctx->startMs;
+    ctx->onProgress = onProgress;
+    ctx->cancelFlag = cancelFlag;
 
     @autoreleasepool {
         bool isLocal = false;
         std::string normUrl = normalizeMacRequestUrl(url, isLocal);
         NSMutableURLRequest* req = buildRequest("GET", normUrl, bearerToken, 60000, "", nullptr, false);
         if (!req) {
+            ctx->file.close();
             res.error = "Invalid download URL";
             return res;
         }
@@ -556,26 +601,7 @@ HttpDownloadResult httpDownloadFile(const std::string& url,
             [req setValue:[NSString stringWithUTF8String:rng.c_str()] forHTTPHeaderField:@"Range"];
         }
 
-        std::mutex mu;
-        std::condition_variable cv;
-        bool done = false;
-        uint64_t downloaded = existing;
-        uint64_t total = 0;
-
-        HoverDictDownloadDelegate* del = [[HoverDictDownloadDelegate alloc] init];
-        del.file = &ofs;
-        del.downloaded = &downloaded;
-        del.total = &total;
-        del.existingOffset = existing;
-        del.startMs = platform::monotonicMs();
-        del.lastReportMs = del.startMs;
-        del.onProgress = onProgress ? &onProgress : nullptr;
-        del.cancelFlag = cancelFlag;
-        del.mu = &mu;
-        del.cv = &cv;
-        del.done = &done;
-        del.statusCode = &res.statusCode;
-        del.error = &res.error;
+        HoverDictDownloadDelegate* del = [[HoverDictDownloadDelegate alloc] initWithContext:ctx];
 
         NSURLSessionConfiguration* cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
         cfg.timeoutIntervalForRequest = 60.0;
@@ -586,24 +612,37 @@ HttpDownloadResult httpDownloadFile(const std::string& url,
         [task resume];
 
         {
-            std::unique_lock<std::mutex> lk(mu);
-            while (!done) {
+            std::unique_lock<std::mutex> lk(ctx->mu);
+            while (!ctx->done) {
                 if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) {
-                    [task cancel];
+                    ctx->cancelledByClient = true;
+                    ctx->onProgress = nullptr;
+                    ctx->cancelFlag = nullptr;
                     res.cancelled = true;
                     res.error = "Cancelled";
+                    lk.unlock();
+                    [task cancel];
+                    lk.lock();
                     break;
                 }
-                cv.wait_for(lk, std::chrono::milliseconds(30));
+                ctx->cv.wait_for(lk, std::chrono::milliseconds(30));
             }
+            // Detach caller-owned pointers and close file under ctx->mu so any late
+            // NSURLSession delegate callback cannot touch them after we return.
+            ctx->cancelledByClient = true;
+            ctx->onProgress = nullptr;
+            ctx->cancelFlag = nullptr;
+            if (ctx->file.is_open()) {
+                ctx->file.flush();
+                ctx->file.close();
+            }
+            res.bytesDownloaded = ctx->downloaded;
+            res.totalBytes = ctx->total;
+            res.statusCode = ctx->statusCode;
+            if (!res.cancelled) res.error = ctx->error;
         }
         [session invalidateAndCancel];
-        res.bytesDownloaded = downloaded;
-        res.totalBytes = total;
     }
-
-    ofs.flush();
-    ofs.close();
 
     if (res.cancelled || (cancelFlag && cancelFlag->load(std::memory_order_acquire))) {
         res.cancelled = true;

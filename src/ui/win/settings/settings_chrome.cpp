@@ -92,7 +92,7 @@ void SettingsWindow::openDropdown(DropdownKind kind, const RectF& anchorDocRect)
             items.push_back({ std::to_string(i), lbl, L"", i == paraShortcutIdx_ });
         }
     } else if (kind == DropdownKind::TargetLang) {
-        const auto& langs = targetLangPresets();
+        const auto& langs = targetLanguagePresets();
         for (int i = 0; i < static_cast<int>(langs.size()); ++i) {
             items.push_back({ std::to_string(i), langs[i].label, L"", i == targetLangIdx_ });
         }
@@ -127,6 +127,14 @@ void SettingsWindow::handleDropdownPick(int idx) {
     const auto it = items[idx];
     const auto kind = static_cast<DropdownKind>(dropdown_.tag());
 
+    auto pickPresetIdx = [&](int& slot, size_t count) {
+        int picked = std::atoi(it.id.c_str());
+        if (picked >= 0 && picked < static_cast<int>(count)) {
+            slot = picked;
+            footerNotice_.clear();
+        }
+    };
+
     if (kind == DropdownKind::VisionModel) {
         if (!it.id.empty()) {
             selectedVisionId_ = it.id;
@@ -139,30 +147,13 @@ void SettingsWindow::handleDropdownPick(int idx) {
         applyBuiltinSelectionToWorkingConfig();
         footerNotice_.clear();
     } else if (kind == DropdownKind::Shortcut) {
-        int sIdx = std::atoi(it.id.c_str());
-        const auto& presets = shortcutPresets();
-        if (sIdx >= 0 && sIdx < static_cast<int>(presets.size())) {
-            shortcutIdx_ = sIdx;
-            footerNotice_.clear();
-        }
+        pickPresetIdx(shortcutIdx_, shortcutPresets().size());
     } else if (kind == DropdownKind::ParaDrag) {
-        int pIdx = std::atoi(it.id.c_str());
-        if (pIdx >= 0 && pIdx < static_cast<int>(paraDragPresets().size())) {
-            paraDragIdx_ = pIdx;
-            footerNotice_.clear();
-        }
+        pickPresetIdx(paraDragIdx_, paraDragPresets().size());
     } else if (kind == DropdownKind::ParaShortcut) {
-        int pIdx = std::atoi(it.id.c_str());
-        if (pIdx >= 0 && pIdx < static_cast<int>(paraShortcutPresets().size())) {
-            paraShortcutIdx_ = pIdx;
-            footerNotice_.clear();
-        }
+        pickPresetIdx(paraShortcutIdx_, paraShortcutPresets().size());
     } else if (kind == DropdownKind::TargetLang) {
-        int lIdx = std::atoi(it.id.c_str());
-        if (lIdx >= 0 && lIdx < static_cast<int>(targetLangPresets().size())) {
-            targetLangIdx_ = lIdx;
-            footerNotice_.clear();
-        }
+        pickPresetIdx(targetLangIdx_, targetLanguagePresets().size());
     } else if (kind == DropdownKind::UiLang) {
         int uIdx = std::atoi(it.id.c_str());
         const auto& uiLangs = uiLanguagePresets();

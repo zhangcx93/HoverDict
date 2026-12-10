@@ -29,7 +29,7 @@ struct CjkGlyphMatch {
 };
 
 // Fast, font-independent local CJK character stroke-geometry matcher (8x8 x 5-channel DEF/HOG).
-// Built asynchronously on a background thread (and cached to disk) using Windows GDI system fonts
+// Built asynchronously on a background thread (and cached to disk) using platform::GlyphRasterizer
 // so startup latency is untouched and hover queries take ~1-3ms with zero frequency bias.
 class CjkGlyphMatcher {
 public:
@@ -56,7 +56,7 @@ public:
     size_t indexedCharCount() const;
 
     // Non-blocking query at the cursor in `img`. Returns invalid match immediately if index isn't ready.
-    // Pass `knownCharScreenRect` when WinRT OCR already isolated a single CJK character bounding box.
+    // Pass `knownCharScreenRect` when local OCR already isolated a single CJK character bounding box.
     CjkGlyphMatch matchAtCursor(const CapturedImage& img,
                                 const RectI* knownCharScreenRect = nullptr) const;
 
@@ -71,7 +71,7 @@ public:
     // BMP CJK ideographs if fewer than 1000 are found, e.g. when no CJK offline dict is installed).
     static std::vector<uint32_t> collectCodepoints(const std::function<bool(const std::string&)>& isKnownChar);
 
-    // Helper: returns default cache file path under %LOCALAPPDATA%\HoverDict\cjk_glyph_def_v1.bin.
+    // Returns default cache file path under platform::getAppCacheDirUtf8().
     static std::wstring defaultCachePath();
 
 private:
@@ -85,6 +85,8 @@ private:
         std::vector<uint8_t> validMask;
     };
 
+    static float scoreIndexChar(const IndexData& idx, size_t charIdx,
+                                const int8_t* qPtr, float qInvNorm, float initVal);
     bool loadCacheLocked(const std::wstring& cachePath, uint64_t expectedHash, IndexData& out) const;
     void saveCache(const std::wstring& cachePath, const IndexData& data) const;
     static bool buildIndexFromCodepoints(const std::vector<uint32_t>& codepoints,

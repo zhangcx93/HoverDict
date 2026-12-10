@@ -14,6 +14,8 @@ namespace hoverdict::ai_detail {
 
 // Highlight & Unicode text matching primitives (highlight_matcher.cpp)
 void trimHighlightSpanBounds(const std::string& s, size_t& start, size_t& end);
+std::string trimHighlightText(const std::string& s);
+bool isSingleCjkIdeographUtf8(const std::string& s);
 bool isLemmaOfToken(const std::string& candidateBase, const std::string& surfaceToken);
 bool tokenHasCjkOrKana(const std::string& s);
 bool isFlexibleSeparatorCp(uint32_t cp);
@@ -37,7 +39,9 @@ std::string wrapWordWithBrackets(const std::string& sentence,
                                  const std::string& word,
                                  double preferredRelPos = -1.0);
 
-// Highlight reconciliation & gloss extraction (highlight_reconcile.cpp)
+// Highlight reconciliation & alignment helpers (highlight_reconcile.cpp / word_alignment.cpp)
+std::string stripTrailingCjkModifier(const std::string& s);
+std::string stripLeadingPosPrefix(std::string s, bool knownPosOnly = false);
 std::string buildCompactNormalizedKey(const std::string& s, bool stripCjkMod = true);
 void reconcileTranslationHighlight(HighlightedText& trans,
                                    const std::string& hlField,
@@ -48,6 +52,19 @@ std::string findAlignedTargetHintForWord(
     const HighlightedText& sentence,
     const std::string& targetWord,
     const std::vector<std::pair<std::string, std::string>>& rawPairs);
+
+std::string cleanAlignmentPiece(const std::string& raw);
+bool isWholeSentenceBloated(const std::string& fullText, const TextSpan& sp);
+bool isSpanClaimed(const std::vector<uint8_t>& claimed, const TextSpan& sp);
+void markSpanClaimed(std::vector<uint8_t>& claimed, const TextSpan& sp);
+bool gapIsOnlySpace(const std::string& text, size_t aEnd, size_t bStart);
+bool isEnglishDictSkipStopword(const std::string& low);
+bool isCjkSingleParticle(const std::string& s);
+void sortAlignmentsBySourceStart(std::vector<WordAlignment>& alignments);
+std::vector<WordAlignment> mergeAlignmentLists(const std::string& sentenceText,
+                                               const std::string& translationText,
+                                               std::vector<WordAlignment> primary,
+                                               const std::vector<WordAlignment>& secondary);
 
 // Cloud & local connector protocol & schema selection (ai_connectors.cpp)
 enum class CloudConnectorKind {
@@ -94,12 +111,57 @@ struct ChatCallResponse {
     std::string usageSummary;
 };
 
+struct ParsedEndpointUrl {
+    std::string hostLower;
+    int port = 0;
+    std::string pathLower;
+    std::string origin;
+    bool isHttps = false;
+};
+
+struct EndpointCapFlags {
+    bool omitReasoningEffort = false;
+    bool omitJsonSchema = false;
+    bool omitResponseFormat = false;
+    bool omitMediaResolution = false;
+    bool omitVision = false;
+    bool fallbackToOpenAi = false;
+    bool ollamaShowProbed = false;
+    bool ollamaSupportsThinking = false;
+};
+
+struct OllamaShowResult {
+    bool ok = false;
+    int statusCode = 0;
+    std::string rawBody;
+    bool hasCapabilities = false;
+    bool hasVision = false;
+    bool hasThinking = false;
+    bool hasProjector = false;
+};
+
+ParsedEndpointUrl parseEndpointUrl(const std::string& endpoint);
 std::string normalizeEndpointUrl(const std::string& endpoint);
+std::string extractEndpointBaseForApi(const std::string& endpoint);
+bool isLocalEndpointUrl(const std::string& endpoint);
 std::string normalizeOpenAiChatUrl(const std::string& endpoint);
 std::string buildOllamaNativeUrl(const std::string& endpoint);
-std::string buildOllamaApiUrl(const std::string& endpoint, const char* apiPath);
 void registerConfirmedOllamaEndpoint(const std::string& endpoint);
 void resetEndpointCapCacheForTests();
+
+std::string makeEndpointCapKey(const std::string& endpoint, const std::string& model);
+EndpointCapFlags getEndpointCapFlags(const std::string& key);
+void updateEndpointCapFlags(const std::string& key, const std::function<void(EndpointCapFlags&)>& mutator);
+OllamaShowResult queryOllamaShow(const std::string& baseUrl,
+                                 const std::string& model,
+                                 const std::string& apiKey,
+                                 int timeoutMs,
+                                 const std::atomic<bool>* cancelFlag);
+bool isLikelyThinkingModelName(const std::string& model);
+bool isOllamaMandatoryLowThinkModel(const std::string& model);
+bool isVisionRejectionError(int statusCode, const std::string& responseBody);
+std::string sanitizeErrorSnippet(std::string s);
+std::string formatTokenUsage(int inTok, int outTok, int imgTok = 0, int thoughtTok = 0, int cachedTok = 0);
 
 CloudConnectorKind detectCloudConnector(const std::string& endpoint);
 const char* cloudConnectorDisplayTag(CloudConnectorKind kind);
@@ -187,9 +249,11 @@ private:
 ChatCallResponse executeChatCompletionStream(const ChatCallRequest& req,
                                              const std::function<void(const std::string&)>& onDelta);
 
-// LLM protocol & prompt helpers (ai_protocol.cpp / ai_connectors.cpp)
+// LLM protocol & prompt helpers (ai_protocol.cpp / ai_prompts.cpp)
 std::string stripThinkBlocks(std::string s);
 double computeOcrWordRelPos(const OcrHit& hit);
+double computeHighlightRelPos(const HighlightedText& sent, double fallbackRelPos);
+std::vector<std::pair<std::string, std::string>> parseRawAlignmentPairs(const JsonValue& arrVal);
 
 enum class LlmJsonParseStatus {
     Ok = 0,
@@ -208,24 +272,6 @@ LlmJsonParseStatus parseAiExplainJsonDetailed(const std::string& rawLlm,
                                               std::string* outDiagError = nullptr,
                                               size_t* outRawAlignCount = nullptr);
 
-bool callChatCompletion(const std::string& endpoint,
-                        const std::string& model,
-                        const std::string& apiKey,
-                        const std::string& systemPrompt,
-                        const std::string& userText,
-                        const std::vector<uint8_t>* jpegImage,
-                        int maxTokens,
-                        int timeoutMs,
-                        const std::atomic<bool>* cancelFlag,
-                        std::string& outAssistantText,
-                        std::string& outError,
-                        bool requireJson = true,
-                        const char* imageDetail = nullptr,
-                        AiJsonSchemaKind schema = AiJsonSchemaKind::GenericJson,
-                        std::string* outUsageSummary = nullptr,
-                        bool* outVisionRejected = nullptr,
-                        bool* outTruncated = nullptr,
-                        std::string* outFinishReason = nullptr);
 std::string buildPromptExamplesForHover(const std::string& targetLang);
 std::string buildPromptExampleJson(const std::string& targetLang);
 std::string buildLocalHoverSystemPrompt(const std::string& targetLang,
@@ -238,6 +284,46 @@ std::string formatDictGapHintForPrompt(const DictEntry* initialDict, const std::
                                        bool ocrLowConfidence = false);
 std::string sanitizeAiDictDef(const std::string& rawDef);
 std::string buildSourceHintLine(const AppConfig& cfg);
+std::string buildVisionUserPrompt(const std::string& lead,
+                                  const std::string& visionScreenContextBlock,
+                                  const OcrHit& ocrHit,
+                                  bool ocrHasSafeSentence,
+                                  const std::string& dictGapHint);
+std::string buildVisionStage1SystemPrompt(const std::string& targetLang,
+                                          const std::string& sourceHintLine,
+                                          const std::string& dictGapRule);
+std::string buildCloudHoverSystemPrompt(const std::string& targetLang,
+                                        bool hasImage,
+                                        const std::string& sourceHintLine,
+                                        const std::string& dictGapRule,
+                                        const std::string& hoverExamples);
+std::string buildStandaloneContextSystemPrompt(const std::string& targetLang,
+                                               const std::string& dictGapRule,
+                                               const std::string& hoverExamples);
+std::string buildSplitTranslatorSystemPrompt(const std::string& targetLang,
+                                             const std::string& dictGapRule,
+                                             const std::string& exampleJson);
+std::string buildDedicatedMtSentencePrompt(const std::string& targetLang,
+                                           const std::string& markedSrc);
+void buildTextLookupPrompts(bool isCloud,
+                            bool looksLikeSentence,
+                            const std::string& targetLang,
+                            const std::string& altLang,
+                            const std::string& effectiveDest,
+                            const std::string& trimmed,
+                            const DictEntry* initialDict,
+                            std::string& outSys,
+                            std::string& outUser);
+const std::string& getAlignSystemPrompt();
+void buildParagraphPrompts(bool asVision,
+                           bool useDedicatedMt,
+                           const AppConfig& cfg,
+                           const std::string& targetLang,
+                           const std::string& altLang,
+                           const std::string& trimmedOcr,
+                           const std::string& ctxMeta,
+                           std::string& outSys,
+                           std::string& outUser);
 bool inputLooksLikeSentence(const std::string& trimmed);
 std::string pickAlternateTargetForSameLangInput(const AppConfig& cfg, const std::string& targetLang);
 bool inputProbablyMatchesTargetLang(const std::string& text, const std::string& targetLang);

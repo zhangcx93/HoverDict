@@ -447,7 +447,7 @@ struct AppConfig {
     // macOS trackpad native lookup gesture: "quicklook" (Three-Finger Tap / Force Click), "force_click", or "off"
     std::string trackpadLookupGesture = "quicklook";
 
-    // UI display language: "auto" (follows Windows system UI language) or explicit BCP-47 code
+    // UI display language: "auto" (follows host OS system UI language) or explicit BCP-47 code
     // ("en", "zh-Hans", "zh-Hant", "tr", "ja", "ko", "es", "fr", "de", "ru", "ar", "pt", "it")
     std::string uiLanguage = "auto";
 

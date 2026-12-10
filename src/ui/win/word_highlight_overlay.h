@@ -53,7 +53,6 @@ public:
     bool wasContentLost() const { return contentLost_; }
     float currentAlpha() const { return alpha_; }
     uint64_t activeRequestId() const override { return activeReqId_; }
-    RectI highlightedWordRect() const { return wordRect_; }
     HWND hwnd() const { return hwnd_; }
     void finishAnimationsNow();
     bool saveSnapshotPng(const std::wstring& path, uint32_t backdropRgb = 0x181C26) const;

@@ -22,6 +22,8 @@ std::string convertInlineBracketedPinyin(const std::string& text);
 // Returns true if `phonetic` is empty, whitespace-only, a placeholder ("N/A", "xx5"),
 // or an incomplete suffix stub (e.g. ECDICT "-tiv" for a non-suffix headword).
 bool isMissingOrStubPhonetic(const std::string& phonetic, const std::string& headword = "");
+bool hasPinyinUniqueToneMark(const std::string& s);
+bool isPureInflectionStubEntry(const DictEntry& entry);
 
 // Normalizes a raw phonetic string (from offline dictionary or LLM) for storage in DictEntry::phonetic:
 // - Rejects missing/stub/garbage/multiline/overlong values.

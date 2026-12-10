@@ -45,6 +45,8 @@ protected:
     void updateThemeVisuals();
     bool beginLayout();
     void addTarget(int kind, const RectF& r, int idx = -1) { targets_.push_back({ kind, idx, r }); }
+    void addClippedTarget(int kind, const RectF& r, const RectF& clip, int idx = -1);
+    static bool applyScrollWheel(float& scrollY, float maxScrollY, int delta, float step = 48.0f);
     void relayoutAndRepaint();
 
     HWND makeEdit(int id, DWORD extraStyle, const wchar_t* cue = nullptr) {

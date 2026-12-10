@@ -109,6 +109,12 @@ bool savePremulDibSnapshotPng(const DibBuffer& dib, const std::wstring& path,
                               int cropTop = 0, int cropH = -1);
 
 // Shared Win32 & D2D utilities
+void applyEllipsisTrimming(IDWriteFactory* dwrite, IDWriteTextFormat* fmt);
+void applyEllipsisTrimming(IDWriteFactory* dwrite, IDWriteTextFormat* fmt, IDWriteTextLayout* layout);
+float measureTextWidth(IDWriteFactory* dwrite, IDWriteTextFormat* tf, const std::wstring& text, float maxW = 480.0f);
+Microsoft::WRL::ComPtr<ID2D1StrokeStyle> makeRoundStrokeStyle(ID2D1Factory* factory);
+void applySuggestedDpiRect(HWND hwnd, LPARAM lParam);
+void clampRectToMonitorWorkArea(int& x, int& y, int w, int h, HMONITOR hMon, int margin = 0);
 POINT centerWindowOnCursorMonitor(int wPx, int hPx, bool primaryFallback = false);
 void copyUtf8ToClipboard(HWND owner, const std::string& utf8);
 Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> makeLinearGradientBrush(

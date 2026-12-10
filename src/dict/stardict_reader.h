@@ -16,7 +16,6 @@ public:
     ~StarDictReader() override = default;
 
     bool open(const std::wstring& ifoPath);
-    bool isOpen() const { return loaded_; }
     const std::string& name() const override { return bookName_; }
     size_t entryCount() const override { return entries_.size(); }
 

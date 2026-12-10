@@ -336,7 +336,7 @@ void SettingsWindow::openDictCatalogDialog() {
 
     std::string initSrc = sourceLanguages_.empty() ? "en" : normalizeSourceLanguageCode(sourceLanguages_[0]);
     std::string initTgt;
-    const auto& langs = targetLangPresets();
+    const auto& langs = targetLanguagePresets();
     if (targetLangIdx_ >= 0 && targetLangIdx_ < static_cast<int>(langs.size())) {
         initTgt = targetLanguageNameToShortCode(langs[targetLangIdx_].value);
     }
@@ -469,10 +469,7 @@ LRESULT SettingsWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
 
         case WM_DPICHANGED:
-            if (const auto* s = reinterpret_cast<const RECT*>(lParam)) {
-                SetWindowPos(hwnd_, nullptr, s->left, s->top, s->right - s->left, s->bottom - s->top,
-                             SWP_NOZORDER | SWP_NOACTIVATE);
-            }
+            ui::applySuggestedDpiRect(hwnd_, lParam);
             relayoutAndRepaint();
             return 0;
 

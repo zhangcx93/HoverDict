@@ -49,7 +49,6 @@ struct InstalledModel {
     uint64_t modelBytes = 0;
     uint64_t mmprojBytes = 0;
     uint64_t totalBytes = 0;
-    bool isManagedLocal = true;
 
     bool hasVision() const { return !mmprojPath.empty(); }
 };
@@ -58,14 +57,12 @@ struct MarketSearchHit {
     std::string repoId;
     uint64_t downloads = 0;
     bool gated = false;
-    bool hasVisionTag = false;
 };
 
 struct MarketFileOption {
     std::string filename;
     std::string quantLabel;
     uint64_t sizeBytes = 0;
-    bool isMmproj = false;
 };
 
 struct MarketRepoInspect {

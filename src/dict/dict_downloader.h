@@ -99,10 +99,6 @@ bool buildHdictFromCedictText(const std::string& utf8Text,
                               const std::atomic<bool>* cancelFlag,
                               std::string& outError);
 
-bool decompressGzipBuffer(const std::vector<uint8_t>& gzData,
-                          std::string& outText,
-                          std::string& outError);
-
 class DictDownloader {
 public:
     using ProgressObserver = std::function<void(const DictDownloadSnapshot&)>;

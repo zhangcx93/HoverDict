@@ -17,15 +17,6 @@ namespace ui {
 
 namespace {
 
-void applyEllipsisTrimming(IDWriteFactory* dwrite, IDWriteTextFormat* fmt) {
-    if (!dwrite || !fmt) return;
-    ComPtr<IDWriteInlineObject> sign;
-    if (SUCCEEDED(dwrite->CreateEllipsisTrimmingSign(fmt, &sign)) && sign) {
-        DWRITE_TRIMMING tr{ DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 };
-        fmt->SetTrimming(&tr, sign.Get());
-    }
-}
-
 struct CachedIconImage {
     UINT width = 0, height = 0;
     std::vector<uint8_t> pbgra;
@@ -289,11 +280,36 @@ void D2DSurface::release() {
 }
 
 float D2DSurface::measureTextW(const std::wstring& text, TextStyle style, float maxW) const {
-    IDWriteTextFormat* tf = formats_.get(style);
-    if (!dwrite_ || !tf || text.empty()) return 0.0f;
+    return measureTextWidth(dwrite_.Get(), formats_.get(style), text, maxW);
+}
+
+float D2DSurface::measureButtonW(const std::wstring& text, float minW, float padX) const {
+    return std::max(minW, std::ceil(measureTextW(text, text::controlLabel(), 420.0f) + padX * 2.0f));
+}
+
+void applyEllipsisTrimming(IDWriteFactory* dwrite, IDWriteTextFormat* fmt) {
+    if (!dwrite || !fmt) return;
+    ComPtr<IDWriteInlineObject> sign;
+    if (SUCCEEDED(dwrite->CreateEllipsisTrimmingSign(fmt, &sign)) && sign) {
+        DWRITE_TRIMMING tr{ DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 };
+        fmt->SetTrimming(&tr, sign.Get());
+    }
+}
+
+void applyEllipsisTrimming(IDWriteFactory* dwrite, IDWriteTextFormat* fmt, IDWriteTextLayout* layout) {
+    if (!dwrite || !fmt || !layout) return;
+    ComPtr<IDWriteInlineObject> sign;
+    if (SUCCEEDED(dwrite->CreateEllipsisTrimmingSign(fmt, &sign)) && sign) {
+        DWRITE_TRIMMING tr{ DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 };
+        layout->SetTrimming(&tr, sign.Get());
+    }
+}
+
+float measureTextWidth(IDWriteFactory* dwrite, IDWriteTextFormat* tf, const std::wstring& text, float maxW) {
+    if (!dwrite || !tf || text.empty()) return 0.0f;
     ComPtr<IDWriteTextLayout> tl;
-    if (SUCCEEDED(dwrite_->CreateTextLayout(text.c_str(), static_cast<UINT32>(text.size()), tf,
-                                            std::max(1.0f, maxW), 40.0f, &tl)) && tl) {
+    if (SUCCEEDED(dwrite->CreateTextLayout(text.c_str(), static_cast<UINT32>(text.size()), tf,
+                                           std::max(1.0f, maxW), 40.0f, &tl)) && tl) {
         DWRITE_TEXT_METRICS tm{};
         tl->GetMetrics(&tm);
         return std::ceil(tm.width);
@@ -301,13 +317,35 @@ float D2DSurface::measureTextW(const std::wstring& text, TextStyle style, float 
     return 0.0f;
 }
 
-float D2DSurface::measureButtonW(const std::wstring& text, float minW, float padX) const {
-    return std::max(minW, std::ceil(measureTextW(text, text::controlLabel(), 420.0f) + padX * 2.0f));
+ComPtr<ID2D1StrokeStyle> makeRoundStrokeStyle(ID2D1Factory* factory) {
+    ComPtr<ID2D1StrokeStyle> stroke;
+    if (factory) {
+        factory->CreateStrokeStyle(
+            D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
+                                        D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND),
+            nullptr, 0, &stroke);
+    }
+    return stroke;
 }
 
-// =============================================================================
-// App icon, PNG snapshots & Win32/D2D helpers
-// =============================================================================
+void applySuggestedDpiRect(HWND hwnd, LPARAM lParam) {
+    if (!hwnd) return;
+    if (const auto* s = reinterpret_cast<const RECT*>(lParam)) {
+        SetWindowPos(hwnd, nullptr, s->left, s->top, s->right - s->left, s->bottom - s->top,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
+void clampRectToMonitorWorkArea(int& x, int& y, int w, int h, HMONITOR hMon, int margin) {
+    MONITORINFO mi{ sizeof(mi) };
+    if (!GetMonitorInfoW(hMon, &mi)) return;
+    const int minX = mi.rcWork.left + margin;
+    const int minY = mi.rcWork.top + margin;
+    const int maxX = std::max(minX, static_cast<int>(mi.rcWork.right) - w - margin);
+    const int maxY = std::max(minY, static_cast<int>(mi.rcWork.bottom) - h - margin);
+    x = std::max(minX, std::min(maxX, x));
+    y = std::max(minY, std::min(maxY, y));
+}
 
 void drawAppIcon(ID2D1RenderTarget* rt, const RectF& destRect, float dpiScale, float opacity) {
     if (!rt || destRect.empty()) return;

@@ -17,7 +17,6 @@ public:
 
     explicit CustomWindowChrome(float titleBarHeightDip = 40.0f) : titleBarH_(titleBarHeightDip) {}
 
-    float titleBarHeight() const { return titleBarH_; }
     float captionButtonsTotalWidth() const { return kCaptionBtnW * 3.0f; }
     bool isActive() const { return active_; }
 
@@ -37,7 +36,6 @@ private:
     void showSystemMenu(HWND hwnd, POINT screenPt) const;
 
     float titleBarH_ = 40.0f;
-    float clientW_ = 0.0f;
     bool active_ = true;
     int hoveredBtn_ = 0;
     int pressedBtn_ = 0;

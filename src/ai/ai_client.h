@@ -109,7 +109,7 @@ bool isAiEffectivelyConfigured(const AppConfig& cfg);
 class AiClient {
 public:
     // Executes contextual word explanation + optional full-sentence extraction & highlighted translation
-    // according to `cfg.ai.mode` ("local_vlm", "local_split", "openai_api").
+    // according to `cfg.ai.effectiveProvider()` (built-in local, external local, or cloud API).
     // When `initialDict` is supplied, prompts the model to fill only missing dictionary fields (phonetic/lemma/dict_def).
     static AiExplainResult explainAndTranslate(const AppConfig& cfg,
                                                const OcrHit& ocrHit,
@@ -133,7 +133,7 @@ public:
                                   std::vector<WordAlignment>& outAlignments,
                                   const std::atomic<bool>* cancelFlag = nullptr);
 
-        // Quick connection test for Settings dialog (cooperatively cancellable).
+    // Quick connection test for Settings dialog (cooperatively cancellable).
     static bool testConnection(const std::string& endpoint,
                                const std::string& model,
                                const std::string& apiKey,

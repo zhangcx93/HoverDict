@@ -135,26 +135,23 @@ void SettingsWindow::renderGeneralTab(const ui::UiPainter& p, const LayoutMetric
     }
 
     // Toggles
+    struct ToggleRowSpec { int act; bool value; StrId titleId; StrId subId; };
+    const ToggleRowSpec toggles[] = {
+        { ACT_TOGGLE_AUTODISMISS,     autoDismiss_,     StrId::SetToggleAutoDismiss,         StrId::Count },
+        { ACT_TOGGLE_HIGHLIGHT_WORD,  highlightWord_,   StrId::SetToggleHighlightWord,       StrId::Count },
+        { ACT_TOGGLE_PARA_ENABLED,    paraEnabled_,     StrId::SetToggleParaEnabledTitle,    StrId::SetToggleParaEnabledSub },
+        { ACT_TOGGLE_HISTORY,         historyEnabled_,  StrId::SetToggleHistoryTitle,        StrId::SetToggleHistorySub },
+        { ACT_TOGGLE_LAUNCH_STARTUP,  launchAtStartup_, StrId::SetToggleLaunchStartupTitle,  StrId::SetToggleLaunchStartupSub },
+        { ACT_TOGGLE_START_MINIMIZED, startMinimized_,  StrId::SetToggleStartMinimizedTitle, StrId::SetToggleStartMinimizedSub },
+    };
     for (const auto& t : targets_) {
         if (t.sticky) continue;
-        if (t.kind == ACT_TOGGLE_AUTODISMISS) {
-            p.drawToggle(t.rect, autoDismiss_, isTargetHovered(ACT_TOGGLE_AUTODISMISS),
-                         trW(uiLang_, StrId::SetToggleAutoDismiss));
-        } else if (t.kind == ACT_TOGGLE_HIGHLIGHT_WORD) {
-            p.drawToggle(t.rect, highlightWord_, isTargetHovered(ACT_TOGGLE_HIGHLIGHT_WORD),
-                         trW(uiLang_, StrId::SetToggleHighlightWord));
-        } else if (t.kind == ACT_TOGGLE_PARA_ENABLED) {
-            p.drawToggle(t.rect, paraEnabled_, isTargetHovered(ACT_TOGGLE_PARA_ENABLED),
-                         trW(uiLang_, StrId::SetToggleParaEnabledTitle), trW(uiLang_, StrId::SetToggleParaEnabledSub));
-        } else if (t.kind == ACT_TOGGLE_HISTORY) {
-            p.drawToggle(t.rect, historyEnabled_, isTargetHovered(ACT_TOGGLE_HISTORY),
-                         trW(uiLang_, StrId::SetToggleHistoryTitle), trW(uiLang_, StrId::SetToggleHistorySub));
-        } else if (t.kind == ACT_TOGGLE_LAUNCH_STARTUP) {
-            p.drawToggle(t.rect, launchAtStartup_, isTargetHovered(ACT_TOGGLE_LAUNCH_STARTUP),
-                         trW(uiLang_, StrId::SetToggleLaunchStartupTitle), trW(uiLang_, StrId::SetToggleLaunchStartupSub));
-        } else if (t.kind == ACT_TOGGLE_START_MINIMIZED) {
-            p.drawToggle(t.rect, startMinimized_, isTargetHovered(ACT_TOGGLE_START_MINIMIZED),
-                         trW(uiLang_, StrId::SetToggleStartMinimizedTitle), trW(uiLang_, StrId::SetToggleStartMinimizedSub));
+        for (const auto& spec : toggles) {
+            if (t.kind == spec.act) {
+                p.drawToggle(t.rect, spec.value, isTargetHovered(spec.act), trW(uiLang_, spec.titleId),
+                             spec.subId == StrId::Count ? std::wstring{} : trW(uiLang_, spec.subId));
+                break;
+            }
         }
     }
 }
@@ -198,8 +195,8 @@ float SettingsWindow::layoutLanguagesTab(const LayoutMetrics& m, float y) {
         const float chipGap = 10.0f, chipH = ui::kControlH;
         float gridH = ui::Grid(body.x(), body.nextY(10.0f), body.width(), cols, chipH, chipGap, chipGap)
                           .totalHeight(static_cast<int>(sources.size()));
-        langLay_.sourceLangsBox = body.take(gridH, 10.0f);
-        ui::Grid grid(langLay_.sourceLangsBox.left, langLay_.sourceLangsBox.top, langLay_.sourceLangsBox.width(),
+        RectF sourceLangsBox = body.take(gridH, 10.0f);
+        ui::Grid grid(sourceLangsBox.left, sourceLangsBox.top, sourceLangsBox.width(),
                       cols, chipH, chipGap, chipGap);
         for (int i = 0; i < static_cast<int>(sources.size()); ++i) {
             addTarget(ACT_SOURCE_LANG_CHIP, grid.cell(i), false, i, sources[i].code);
@@ -238,14 +235,14 @@ void SettingsWindow::renderLanguagesTab(const ui::UiPainter& p, const LayoutMetr
         std::string(uiLangs[uiLangIdx_].code) != "auto") {
         curUiLang = uiLangs[uiLangIdx_].nativeLabel;
     }
-    p.drawPickerBox(langLay_.uiLangBtn, nullptr, curUiLang, L"",
+    p.drawPickerBox(langLay_.uiLangBtn, curUiLang, L"",
                     isDropdownOpen(DropdownKind::UiLang), isTargetHovered(ACT_UI_LANG_DROP));
 
     p.drawVCentered(trW(uiLang_, StrId::SetLblTargetLanguage), ui::text::body(), langLay_.targetLangRow, p.br.primary.Get());
-    const auto& langs = targetLangPresets();
+    const auto& langs = targetLanguagePresets();
     std::wstring curLang = (targetLangIdx_ >= 0 && targetLangIdx_ < static_cast<int>(langs.size()))
         ? langs[targetLangIdx_].label : L"Simplified Chinese";
-    p.drawPickerBox(langLay_.targetLangBtn, nullptr, curLang, L"",
+    p.drawPickerBox(langLay_.targetLangBtn, curLang, L"",
                     isDropdownOpen(DropdownKind::TargetLang), isTargetHovered(ACT_TARGET_LANG_DROP));
 
     // Card 2: Prioritized Lookup Languages
@@ -451,9 +448,7 @@ bool SettingsWindow::handleGeneralLangOrDictAction(const ClickTarget& ct) {
             InvalidateRect(hwnd_, nullptr, FALSE);
             return true;
         case ACT_DICT_ADD: {
-            std::wstring bt = trW(uiLang_, StrId::BrowseTitleDict);
-            std::string p = ui::browseForFile(hwnd_,
-                L"Dictionaries (*.hdict;*.ifo;*.mdx)\0*.hdict;*.ifo;*.mdx\0All Files (*.*)\0*.*\0", bt.c_str());
+            std::string p = ui::browseForDictionaryFile(hwnd_, uiLang_);
             if (!p.empty()) {
                 if (addDictionaryPath(toStoredPathUtf8(utf8ToWide(p)))) {
                     selectedDictIdx_ = static_cast<int>(dicts_.size()) - 1;

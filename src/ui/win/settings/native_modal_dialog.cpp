@@ -50,6 +50,22 @@ bool NativeModalDialogBase::beginLayout() {
     return true;
 }
 
+void NativeModalDialogBase::addClippedTarget(int kind, const RectF& r, const RectF& clip, int idx) {
+    if (r.bottom <= clip.top || r.top >= clip.bottom) return;
+    RectF clipped{ r.left, std::max(r.top, clip.top), r.right, std::min(r.bottom, clip.bottom) };
+    if (clipped.bottom > clipped.top && clipped.right > clipped.left) {
+        addTarget(kind, clipped, idx);
+    }
+}
+
+bool NativeModalDialogBase::applyScrollWheel(float& scrollY, float maxScrollY, int delta, float step) {
+    if (maxScrollY <= 0.5f) return false;
+    float next = std::max(0.0f, std::min(maxScrollY, scrollY - delta * (step / 120.0f)));
+    if (std::fabs(next - scrollY) <= 0.01f) return false;
+    scrollY = next;
+    return true;
+}
+
 void NativeModalDialogBase::relayoutAndRepaint() {
     hoveredTargetIdx_ = -1;
     onComputeLayout();
@@ -117,8 +133,7 @@ bool NativeModalDialogBase::createModalWindow(HINSTANCE hInst,
         x = orc.left + ((orc.right - orc.left) - winW) / 2;
         y = orc.top + ((orc.bottom - orc.top) - winH) / 2;
     }
-    x = std::max<int>(mi.rcWork.left + 12, std::min<int>(mi.rcWork.right - winW - 12, x));
-    y = std::max<int>(mi.rcWork.top + 12, std::min<int>(mi.rcWork.bottom - winH - 12, y));
+    ui::clampRectToMonitorWorkArea(x, y, winW, winH, hMon, 12);
 
     if (owner && IsWindow(owner) && IsWindowEnabled(owner)) {
         EnableWindow(owner, FALSE);
@@ -134,10 +149,6 @@ bool NativeModalDialogBase::createModalWindow(HINSTANCE hInst,
         return false;
     }
 
-    appIcons_.load(hInst_);
-    appIcons_.applyTo(hwnd_);
-    updateThemeVisuals();
-    relayoutAndRepaint();
     ShowWindow(hwnd_, SW_SHOW);
     SetForegroundWindow(hwnd_);
     return true;
@@ -204,10 +215,7 @@ LRESULT NativeModalDialogBase::handleMessage(UINT msg, WPARAM wParam, LPARAM lPa
             return 0;
 
         case WM_DPICHANGED:
-            if (const auto* s = reinterpret_cast<const RECT*>(lParam)) {
-                SetWindowPos(hwnd_, nullptr, s->left, s->top, s->right - s->left, s->bottom - s->top,
-                             SWP_NOZORDER | SWP_NOACTIVATE);
-            }
+            ui::applySuggestedDpiRect(hwnd_, lParam);
             relayoutAndRepaint();
             return 0;
 

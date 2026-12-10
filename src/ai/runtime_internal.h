@@ -52,7 +52,6 @@ struct HwProbeCacheState {
     std::condition_variable cv;
     bool probing = false;
     int activeModelLoads = 0;
-    std::string probingExeUtf8;
     std::string cachedExeUtf8;
     HardwareAccelInventory cachedInv;
 };

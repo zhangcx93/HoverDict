@@ -67,8 +67,12 @@ set(HOVERDICT_CORE_SHARED_SOURCES
     src/capture/vlm_image_encoder.cpp
     src/ai/highlight_matcher.cpp
     src/ai/highlight_reconcile.cpp
+    src/ai/word_alignment.cpp
+    src/ai/dict_alignment.cpp
+    src/ai/ai_prompts.cpp
     src/ai/ai_protocol.cpp
     src/ai/ai_connectors.cpp
+    src/ai/ai_transport.cpp
     src/ai/ai_client.cpp
     src/ai/hardware_probe.cpp
     src/ai/local_runtime.cpp
@@ -184,6 +188,7 @@ if(HOVERDICT_BUILD_APP)
             src/ui/win/d2d_surface.cpp
             src/ui/win/d2d_widgets.cpp
             src/ui/win/dict_card_primitives.cpp
+            src/ui/win/bilingual_sentence_block.cpp
             src/ui/win/window_chrome.cpp
             src/ui/win/popup_window.cpp
             src/ui/win/popup_render.cpp
@@ -201,6 +206,7 @@ if(HOVERDICT_BUILD_APP)
             src/ui/win/settings/dict_catalog_dialog.cpp
             src/ui/win/settings/model_dialogs.cpp
             src/ui/win/settings/model_library_dialog.cpp
+            src/ui/win/settings/model_library_render.cpp
             src/ui/win/settings/settings_window.cpp
             src/ui/win/settings/settings_chrome.cpp
             src/ui/win/settings/settings_config.cpp

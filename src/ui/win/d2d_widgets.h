@@ -20,7 +20,7 @@ namespace ui {
 std::string getEditTextUtf8(HWND h);
 void setEditTextUtf8(HWND h, const std::string& utf8);
 std::string browseForFile(HWND owner, const wchar_t* filter, const wchar_t* title);
-uint64_t getFileSize64Utf8(const std::string& pathUtf8);
+std::string browseForDictionaryFile(HWND owner, UiLang lang);
 std::wstring formatVramEst(float gb);
 std::wstring formatSpeed(double bps);
 std::wstring formatDownloadsCompact(uint64_t dl);
@@ -38,7 +38,7 @@ struct UiBrushes {
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> warning, warningSoft, warningBd;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> danger, dangerSoft, dangerBd;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> lemmaBg, lemmaBd, lemmaTxt;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> tagBg, tagBd, scrollThumb, hlTxt;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> scrollThumb;
 
     void init(ID2D1RenderTarget* rt, const UiPalette& pal);
 };
@@ -64,7 +64,6 @@ struct UiPainter {
 
     void drawBox(const RectF& r, float radius, ID2D1Brush* fill,
                  ID2D1Brush* border = nullptr, float strokeW = 1.0f) const;
-    ID2D1Brush* statusBrush(int level) const; // 1=success, 2=danger, else muted
 
     void drawText(const std::wstring& s, TextStyle style, const D2D1_RECT_F& r, ID2D1Brush* b) const;
     void drawText(const std::wstring& s, TextStyle style, const RectF& r, ID2D1Brush* b) const {
@@ -94,27 +93,17 @@ struct UiPainter {
     void drawSecondaryBtn(const RectF& r, const std::wstring& text, bool hovered, bool enabled = true,
                           bool dangerHover = false, bool accentTint = false) const;
 
-    void drawLabeledInput(const LabeledField& field, HWND editHwnd, const wchar_t* label,
-                          bool enabled = true, const wchar_t* suffix = nullptr) const;
     void drawLabeledInput(const LabeledField& field, HWND editHwnd, const std::wstring& label,
-                          bool enabled = true, const wchar_t* suffix = nullptr) const {
-        drawLabeledInput(field, editHwnd, label.c_str(), enabled, suffix);
-    }
-    void drawInputFrame(const RectF& r, HWND editHwnd, const wchar_t* label,
+                          bool enabled = true, const wchar_t* suffix = nullptr) const;
+    void drawInputFrame(const RectF& r, HWND editHwnd,
                         bool enabled = true, const wchar_t* suffix = nullptr) const;
 
-    void drawToggle(const RectF& rowR, bool on, bool hovered, const wchar_t* title, const wchar_t* sub = nullptr) const;
-    void drawToggle(const RectF& rowR, bool on, bool hovered, const std::wstring& title, const std::wstring& sub = {}) const {
-        drawToggle(rowR, on, hovered, title.c_str(), sub.empty() ? nullptr : sub.c_str());
-    }
+    void drawToggle(const RectF& rowR, bool on, bool hovered, const std::wstring& title,
+                    const std::wstring& sub = {}) const;
 
-    void drawLabeledPicker(const LabeledField& field, const wchar_t* label, const std::wstring& value,
-                           const std::wstring& sub, bool open, bool hovered) const;
     void drawLabeledPicker(const LabeledField& field, const std::wstring& label, const std::wstring& value,
-                           const std::wstring& sub, bool open, bool hovered) const {
-        drawLabeledPicker(field, label.c_str(), value, sub, open, hovered);
-    }
-    void drawPickerBox(const RectF& r, const wchar_t* label, const std::wstring& value,
+                           const std::wstring& sub, bool open, bool hovered) const;
+    void drawPickerBox(const RectF& r, const std::wstring& value,
                        const std::wstring& sub, bool open, bool hovered) const;
 
     void drawSegmented(const std::vector<SegmentItem>& items, int activeIdx,

@@ -166,6 +166,8 @@ std::string sourceLanguageEnglishName(const std::string& code) {
     return code;
 }
 
+namespace {
+
 std::wstring sourceLanguageNativeLabel(const std::string& code) {
     std::string norm = normalizeSourceLanguageCode(code);
     for (const auto& p : sourceLanguagePresets()) {
@@ -173,6 +175,8 @@ std::wstring sourceLanguageNativeLabel(const std::string& code) {
     }
     return utf8ToWide(code);
 }
+
+} // namespace
 
 std::string formatSourceLanguagesForPrompt(const std::vector<std::string>& codes) {
     std::string out;
@@ -194,6 +198,10 @@ std::wstring formatSourceLanguagesSummary(const std::vector<std::string>& codes)
         out += lbl;
     }
     return out.empty() ? L"English" : out;
+}
+
+const char* uiLanguageCode(UiLang lang) {
+    return metaFor(lang).code;
 }
 
 const wchar_t* preferredLocaleForUiLang(UiLang lang) {
@@ -252,19 +260,7 @@ std::wstring trFmtW(UiLang lang, StrId id,
                     const std::wstring& a0,
                     const std::wstring& a1,
                     const std::wstring& a2) {
-    std::wstring s = trW(lang, id);
-    auto replaceAll = [&](const wchar_t* tok, const std::wstring& val) {
-        size_t pos = 0;
-        size_t tlen = std::wcslen(tok);
-        while ((pos = s.find(tok, pos)) != std::wstring::npos) {
-            s.replace(pos, tlen, val);
-            pos += val.size();
-        }
-    };
-    replaceAll(L"{0}", a0);
-    replaceAll(L"{1}", a1);
-    replaceAll(L"{2}", a2);
-    return s;
+    return utf8ToWide(trFmtUtf8(lang, id, wideToUtf8(a0), wideToUtf8(a1), wideToUtf8(a2)));
 }
 
 } // namespace hoverdict

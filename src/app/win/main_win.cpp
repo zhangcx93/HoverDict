@@ -42,40 +42,9 @@ namespace {
 
 constexpr wchar_t kControllerClass[] = L"HoverDict_ControllerWnd";
 constexpr UINT WM_APP_DRAIN_UI             = WM_APP + 100;
+constexpr UINT WM_APP_DRAIN_HOOKS          = WM_APP + 101;
 constexpr UINT WM_APP_SHOW_MAIN            = WM_APP + 106;
 constexpr UINT WM_APP_DEFERRED_BOOT        = WM_APP + 107;
-constexpr UINT WM_APP_HOOK_PREFETCH        = WM_APP + 120;
-constexpr UINT WM_APP_HOOK_CANCEL_PREFETCH = WM_APP + 121;
-constexpr UINT WM_APP_HOOK_TRIGGER         = WM_APP + 122;
-constexpr UINT WM_APP_HOOK_DISMISS         = WM_APP + 123;
-constexpr UINT WM_APP_HOOK_WHEEL           = WM_APP + 124;
-constexpr UINT WM_APP_HOOK_REGION_UPDATE   = WM_APP + 125;
-constexpr UINT WM_APP_HOOK_REGION_COMMIT   = WM_APP + 126;
-constexpr UINT WM_APP_HOOK_REGION_CANCEL   = WM_APP + 127;
-constexpr UINT WM_APP_HOOK_SNIP_START      = WM_APP + 128;
-
-static_assert(sizeof(WPARAM) == 8 && sizeof(LPARAM) == 8, "64-bit Windows required for packed RectI messages");
-
-inline WPARAM packRectLeftTop(const RectI& r) {
-    return (static_cast<WPARAM>(static_cast<uint32_t>(r.left)) << 32) |
-            static_cast<WPARAM>(static_cast<uint32_t>(r.top));
-}
-
-inline LPARAM packRectRightBottom(const RectI& r) {
-    return static_cast<LPARAM>((static_cast<uint64_t>(static_cast<uint32_t>(r.right)) << 32) |
-                                static_cast<uint64_t>(static_cast<uint32_t>(r.bottom)));
-}
-
-inline RectI unpackHookRect(WPARAM wp, LPARAM lp) {
-    const uint64_t w = static_cast<uint64_t>(wp);
-    const uint64_t l = static_cast<uint64_t>(lp);
-    return {
-        static_cast<int32_t>(static_cast<uint32_t>(w >> 32)),
-        static_cast<int32_t>(static_cast<uint32_t>(w & 0xFFFFFFFFULL)),
-        static_cast<int32_t>(static_cast<uint32_t>(l >> 32)),
-        static_cast<int32_t>(static_cast<uint32_t>(l & 0xFFFFFFFFULL))
-    };
-}
 
 class HoverDictApp {
 public:
@@ -182,40 +151,20 @@ public:
         tray_.updateTooltip(cfg_);
 
         auto postHookEventToCtrl = [this](const HookEvent& ev) {
-            HWND target = ctrlHwnd_.load(std::memory_order_acquire);
-            if (!target) return;
-            switch (ev.kind) {
-                case HookEventKind::Prefetch:
-                    PostMessageW(target, WM_APP_HOOK_PREFETCH,
-                                 static_cast<WPARAM>(static_cast<intptr_t>(ev.point.x)),
-                                 static_cast<LPARAM>(static_cast<intptr_t>(ev.point.y)));
-                    break;
-                case HookEventKind::CancelPrefetch:
-                    PostMessageW(target, WM_APP_HOOK_CANCEL_PREFETCH, 0, 0);
-                    break;
-                case HookEventKind::Trigger:
-                    PostMessageW(target, WM_APP_HOOK_TRIGGER,
-                                 static_cast<WPARAM>(static_cast<intptr_t>(ev.point.x)),
-                                 static_cast<LPARAM>(static_cast<intptr_t>(ev.point.y)));
-                    break;
-                case HookEventKind::Dismiss:
-                    PostMessageW(target, WM_APP_HOOK_DISMISS, static_cast<WPARAM>(ev.dismissReason), 0);
-                    break;
-                case HookEventKind::Wheel:
-                    PostMessageW(target, WM_APP_HOOK_WHEEL, static_cast<WPARAM>(static_cast<intptr_t>(ev.wheelDelta)), 0);
-                    break;
-                case HookEventKind::RegionUpdate:
-                    PostMessageW(target, WM_APP_HOOK_REGION_UPDATE, packRectLeftTop(ev.rect), packRectRightBottom(ev.rect));
-                    break;
-                case HookEventKind::RegionCommit:
-                    PostMessageW(target, WM_APP_HOOK_REGION_COMMIT, packRectLeftTop(ev.rect), packRectRightBottom(ev.rect));
-                    break;
-                case HookEventKind::RegionCancel:
-                    PostMessageW(target, WM_APP_HOOK_REGION_CANCEL, 0, 0);
-                    break;
-                case HookEventKind::SnipStart:
-                    PostMessageW(target, WM_APP_HOOK_SNIP_START, 0, 0);
-                    break;
+            if (shuttingDown_.load(std::memory_order_acquire)) return;
+            bool shouldPost = false;
+            {
+                std::lock_guard<std::mutex> lock(hookQueueMu_);
+                if (ev.kind == HookEventKind::RegionUpdate &&
+                    !hookQueue_.empty() && hookQueue_.back().kind == HookEventKind::RegionUpdate) {
+                    hookQueue_.back() = ev;
+                } else {
+                    shouldPost = hookQueue_.empty();
+                    hookQueue_.push_back(ev);
+                }
+            }
+            if (shouldPost) {
+                if (HWND h = ctrlHwnd_.load(std::memory_order_acquire)) PostMessageW(h, WM_APP_DRAIN_HOOKS, 0, 0);
             }
         };
         if (!hotkeys_.start(std::move(postHookEventToCtrl), cfg_)) { logErr("Global hook installation failed"); return false; }
@@ -313,7 +262,12 @@ private:
         }
     }
 
-    void handleHookEvent(const HookEvent& ev) {
+    void drainHookEvents() {
+        std::deque<HookEvent> batch;
+        {
+            std::lock_guard<std::mutex> lock(hookQueueMu_);
+            batch.swap(hookQueue_);
+        }
         AppServices::HookDispatchCallbacks cbs;
         cbs.onWheel = [this](int delta) { popup_.handleWheelDelta(delta); };
         cbs.onRegionUpdate = [this](const RectI& rect, bool isDark) {
@@ -323,7 +277,9 @@ private:
         cbs.onRegionCommit = [this](const RectI& rect) { triggerParagraphRegion(rect); };
         cbs.onRegionCancel = [this]() { regionOverlay_.hideImmediate(); };
         cbs.onSnipStart = [this]() { startRegionSnipMode(); };
-        services_.dispatchHookEvent(ev, cfg_, cbs);
+        for (const auto& ev : batch) {
+            services_.dispatchHookEvent(ev, cfg_, cbs);
+        }
     }
 
     void startManagedAiOrProbe(bool isAutoRecovery = false) {
@@ -522,69 +478,7 @@ private:
                 return 0;
             case WM_APP_DEFERRED_BOOT: if (!shuttingDown_.load(std::memory_order_acquire)) startManagedAiOrProbe(); return 0;
             case WM_APP_DRAIN_UI:      drainUiEvents(); return 0;
-
-            case WM_APP_HOOK_PREFETCH: {
-                HookEvent ev{};
-                ev.kind = HookEventKind::Prefetch;
-                ev.point = { static_cast<int>(static_cast<intptr_t>(wParam)),
-                             static_cast<int>(static_cast<intptr_t>(lParam)) };
-                handleHookEvent(ev);
-                return 0;
-            }
-            case WM_APP_HOOK_CANCEL_PREFETCH: {
-                HookEvent ev{};
-                ev.kind = HookEventKind::CancelPrefetch;
-                handleHookEvent(ev);
-                return 0;
-            }
-            case WM_APP_HOOK_TRIGGER: {
-                HookEvent ev{};
-                ev.kind = HookEventKind::Trigger;
-                ev.point = { static_cast<int>(static_cast<intptr_t>(wParam)),
-                             static_cast<int>(static_cast<intptr_t>(lParam)) };
-                handleHookEvent(ev);
-                return 0;
-            }
-            case WM_APP_HOOK_DISMISS: {
-                HookEvent ev{};
-                ev.kind = HookEventKind::Dismiss;
-                ev.dismissReason = static_cast<DismissReason>(wParam);
-                handleHookEvent(ev);
-                return 0;
-            }
-            case WM_APP_HOOK_WHEEL: {
-                HookEvent ev{};
-                ev.kind = HookEventKind::Wheel;
-                ev.wheelDelta = static_cast<int>(static_cast<intptr_t>(wParam));
-                handleHookEvent(ev);
-                return 0;
-            }
-            case WM_APP_HOOK_REGION_UPDATE: {
-                HookEvent ev{};
-                ev.kind = HookEventKind::RegionUpdate;
-                ev.rect = unpackHookRect(wParam, lParam);
-                handleHookEvent(ev);
-                return 0;
-            }
-            case WM_APP_HOOK_REGION_CANCEL: {
-                HookEvent ev{};
-                ev.kind = HookEventKind::RegionCancel;
-                handleHookEvent(ev);
-                return 0;
-            }
-            case WM_APP_HOOK_REGION_COMMIT: {
-                HookEvent ev{};
-                ev.kind = HookEventKind::RegionCommit;
-                ev.rect = unpackHookRect(wParam, lParam);
-                handleHookEvent(ev);
-                return 0;
-            }
-            case WM_APP_HOOK_SNIP_START: {
-                HookEvent ev{};
-                ev.kind = HookEventKind::SnipStart;
-                handleHookEvent(ev);
-                return 0;
-            }
+            case WM_APP_DRAIN_HOOKS:   drainHookEvents(); return 0;
 
             case WM_APP_TRAY:
                 if (lParam == WM_RBUTTONUP || lParam == WM_CONTEXTMENU) tray_.showContextMenu(cfg_);
@@ -600,9 +494,7 @@ private:
                     case IDM_TRAY_TEST_POPUP:      triggerPreviewCard(); break;
                     case IDM_TRAY_IMPORT_DICT: {
                         HWND owner = mainWnd_.isVisible() ? mainWnd_.hwnd() : ctrlHwnd_.load(std::memory_order_acquire);
-                        std::string p = ui::browseForFile(
-                            owner, L"Dictionaries (*.hdict;*.ifo;*.mdx)\0*.hdict;*.ifo;*.mdx\0All Files (*.*)\0*.*\0",
-                            trW(resolveUiLanguage(cfg_.uiLanguage), StrId::BrowseTitleDict).c_str());
+                        std::string p = ui::browseForDictionaryFile(owner, resolveUiLanguage(cfg_.uiLanguage));
                         if (!p.empty()) {
                             std::string stored = toStoredPathUtf8(utf8ToWide(p));
                             std::replace(stored.begin(), stored.end(), '\\', '/');
@@ -659,6 +551,8 @@ private:
 
     std::mutex uiQueueMu_;
     std::deque<UiEvent> uiQueue_;
+    std::mutex hookQueueMu_;
+    std::deque<HookEvent> hookQueue_;
     std::atomic<bool> shuttingDown_{ false };
 };
 

@@ -1,25 +1,13 @@
 #include "capture/win/screen_context_win.h"
 #include "common/utf8.h"
+#include "platform/win/win32_window_utils.h"
 
-#include <dwmapi.h>
-#include <shellscalingapi.h>
 #include <algorithm>
 #include <cstring>
 
 namespace hoverdict {
 
 namespace {
-
-bool isHoverDictInternalClass(const wchar_t* cls) {
-    return wcscmp(cls, L"HoverDict_PopupCardWnd") == 0 ||
-           wcscmp(cls, L"HoverDict_WordHighlightWnd") == 0 ||
-           wcscmp(cls, L"HoverDict_ControllerWnd") == 0;
-}
-
-bool isWindowCloaked(HWND hwnd) {
-    DWORD cloaked = 0;
-    return SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0;
-}
 
 std::string queryProcessBasenameUtf8(HWND hwnd) {
     if (!hwnd) return {};
@@ -47,9 +35,7 @@ std::string sanitizeContextTitleUtf8(std::string s, size_t maxBytes = 120) {
 
 RectI queryWindowScreenRect(HWND hwnd, const RectI& monitorRect) {
     RECT wr{};
-    if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &wr, sizeof(wr)))) {
-        if (!GetWindowRect(hwnd, &wr)) return {};
-    }
+    if (!platform::win32::queryExtendedWindowRect(hwnd, wr)) return {};
     RectI r{
         std::max(monitorRect.left, static_cast<int>(wr.left)),
         std::max(monitorRect.top, static_cast<int>(wr.top)),
@@ -60,26 +46,6 @@ RectI queryWindowScreenRect(HWND hwnd, const RectI& monitorRect) {
 }
 
 } // namespace
-
-uint32_t queryMonitorDpi(HMONITOR hMon) {
-    using GetDpiForMonitorFn = HRESULT(WINAPI*)(HMONITOR, MONITOR_DPI_TYPE, UINT*, UINT*);
-    static GetDpiForMonitorFn fn = []() -> GetDpiForMonitorFn {
-        HMODULE mod = LoadLibraryW(L"Shcore.dll");
-        return mod ? reinterpret_cast<GetDpiForMonitorFn>(GetProcAddress(mod, "GetDpiForMonitor")) : nullptr;
-    }();
-    if (fn && hMon) {
-        UINT dx = 96, dy = 96;
-        if (SUCCEEDED(fn(hMon, MDT_EFFECTIVE_DPI, &dx, &dy)) && dx >= 96) return dx;
-    }
-    HDC dc = GetDC(nullptr);
-    int dpi = dc ? GetDeviceCaps(dc, LOGPIXELSX) : 96;
-    if (dc) ReleaseDC(nullptr, dc);
-    return dpi > 0 ? static_cast<uint32_t>(dpi) : 96u;
-}
-
-uint32_t queryMonitorDpiAtPoint(int x, int y) {
-    return queryMonitorDpi(MonitorFromPoint(POINT{ x, y }, MONITOR_DEFAULTTONEAREST));
-}
 
 bool detectFullscreenOnMonitor(HMONITOR targetMon, const RECT& monRect) {
     HWND fg = GetForegroundWindow();
@@ -111,15 +77,8 @@ void captureScreenContextAtCursor(int cursorX, int cursorY, const RectI& monitor
     };
 
     std::wstring rootCls = readClass(hRoot);
-    if (hRoot && isHoverDictInternalClass(rootCls.c_str())) {
-        HWND found = nullptr;
-        for (HWND walk = GetWindow(hRoot, GW_HWNDNEXT); walk; walk = GetWindow(walk, GW_HWNDNEXT)) {
-            if (!IsWindowVisible(walk) || isWindowCloaked(walk)) continue;
-            if (isHoverDictInternalClass(readClass(walk).c_str())) continue;
-            RECT wr{};
-            if (GetWindowRect(walk, &wr) && PtInRect(&wr, pt)) { found = walk; break; }
-        }
-        hRoot = hHit = found;
+    if (hRoot && platform::win32::isHoverDictOverlayClass(rootCls.c_str())) {
+        hRoot = hHit = platform::win32::findWindowBelowHoverDict(hRoot, pt, false, true, false, false);
         rootCls = readClass(hRoot);
     }
 

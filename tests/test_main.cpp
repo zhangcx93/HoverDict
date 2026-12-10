@@ -25,6 +25,7 @@ int main() {
     testLayoutEngineInvariants();
     testNonBlockingUiSourceInvariants();
     testCrossPlatformSourceInvariants();
+    testStructuralCodebaseInvariants();
     testPlatformAndVlmEncoder();
     testNonBlockingRuntimeHelpers();
     testCloudApiOptimizations();

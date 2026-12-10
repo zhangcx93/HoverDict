@@ -469,6 +469,24 @@ void testCjkGlyphMatcherAndLookAlikes() {
         const float wenSc = cachedMatcher.scoreCandidate(m, "\xE9\x97\xBB"); // 闻
         const float yanSc = cachedMatcher.scoreCandidate(m, "\xE9\x97\xAB"); // 闫
         EXPECT_TRUE(wenSc > yanSc + 0.05f);
+
+        // 2b. Retina/HiDPI pixelScale=2.0 with logical screen-point knownCharScreenRect & non-zero screen origin
+        CapturedImage retina = renderTestTextBitmap(
+            280, 160, RGB(243, 243, 243), RGB(25, 25, 25), L"Microsoft YaHei UI", 28, FW_NORMAL,
+            L"\x4E0D\x95FB\x6C7D", false, 96);
+        retina.pixelScale = 2.0f;
+        retina.screenX = 100;
+        retina.screenY = 50;
+        retina.cursorX = 170;
+        retina.cursorY = 90;
+        RectI retinaKnownBox{ 163, 83, 177, 97 };
+        CjkGlyphMatch rm = cachedMatcher.matchAtCursor(retina, &retinaKnownBox);
+        EXPECT_TRUE(rm.valid);
+        EXPECT_TRUE(rm.glyphScreenRect.left >= 160 && rm.glyphScreenRect.right <= 180);
+        EXPECT_TRUE(rm.glyphScreenRect.top >= 80 && rm.glyphScreenRect.bottom <= 100);
+        const float rWenSc = cachedMatcher.scoreCandidate(rm, "\xE9\x97\xBB"); // 闻
+        const float rYanSc = cachedMatcher.scoreCandidate(rm, "\xE9\x97\xAB"); // 闫
+        EXPECT_TRUE(rWenSc > rYanSc + 0.05f);
     }
 
     // 3. SimSun serif look-alike pairs (未/末, 苶/茶/荼, 戊/戌/戍) flanked by neighbors

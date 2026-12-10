@@ -81,6 +81,7 @@ void testTypographyInvariants();
 void testLayoutEngineInvariants();
 void testNonBlockingUiSourceInvariants();
 void testCrossPlatformSourceInvariants();
+void testStructuralCodebaseInvariants();
 void testPlatformAndVlmEncoder();
 void testWordHighlightCoreAndContentLoss();
 void testStreamingSseAndThinkFilter();

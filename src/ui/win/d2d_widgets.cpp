@@ -1,5 +1,5 @@
 #include "ui/win/d2d_widgets.h"
-#include "common/fs_utils.h"
+#include "common/i18n.h"
 #include "common/utf8.h"
 
 #include <commdlg.h>
@@ -44,8 +44,11 @@ std::string browseForFile(HWND owner, const wchar_t* filter, const wchar_t* titl
     return GetOpenFileNameW(&ofn) ? wideToUtf8(fileBuf) : std::string{};
 }
 
-uint64_t getFileSize64Utf8(const std::string& pathUtf8) {
-    return getFileSize64W(resolvePathW(pathUtf8));
+std::string browseForDictionaryFile(HWND owner, UiLang lang) {
+    std::wstring title = trW(lang, StrId::BrowseTitleDict);
+    return browseForFile(owner,
+        L"Dictionaries (*.hdict;*.ifo;*.mdx)\0*.hdict;*.ifo;*.mdx\0All Files (*.*)\0*.*\0",
+        title.c_str());
 }
 
 std::wstring formatVramEst(float gb) {
@@ -118,27 +121,11 @@ void UiBrushes::init(ID2D1RenderTarget* rt, const UiPalette& pal) {
     rt->CreateSolidColorBrush(pal.lemmaBg, &lemmaBg);
     rt->CreateSolidColorBrush(pal.lemmaBorder, &lemmaBd);
     rt->CreateSolidColorBrush(pal.lemmaText, &lemmaTxt);
-    rt->CreateSolidColorBrush(pal.tagBg, &tagBg);
-    rt->CreateSolidColorBrush(pal.tagBorder, &tagBd);
     rt->CreateSolidColorBrush(pal.scrollThumb, &scrollThumb);
-    rt->CreateSolidColorBrush(pal.hlText, &hlTxt);
 }
 
-// =============================================================================
-// UiPainter
-// =============================================================================
-
 float UiPainter::measureTextW(const std::wstring& text, TextStyle style, float maxW) const {
-    IDWriteTextFormat* tf = fmt.get(style);
-    if (!dwrite || !tf || text.empty()) return 0.0f;
-    ComPtr<IDWriteTextLayout> tl;
-    if (SUCCEEDED(dwrite->CreateTextLayout(text.c_str(), static_cast<UINT32>(text.size()), tf,
-                                           std::max(1.0f, maxW), 40.0f, &tl)) && tl) {
-        DWRITE_TEXT_METRICS tm{};
-        tl->GetMetrics(&tm);
-        return std::ceil(tm.width);
-    }
-    return 0.0f;
+    return measureTextWidth(dwrite, fmt.get(style), text, maxW);
 }
 
 float UiPainter::measureTextH(const std::wstring& text, TextStyle style, float maxW) const {
@@ -183,12 +170,6 @@ void UiPainter::drawBox(const RectF& r, float radius, ID2D1Brush* fill,
     D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(r.left, r.top, r.right, r.bottom), radius, radius);
     if (fill) rt->FillRoundedRectangle(rr, fill);
     if (border) rt->DrawRoundedRectangle(rr, border, strokeW);
-}
-
-ID2D1Brush* UiPainter::statusBrush(int level) const {
-    if (level == 1) return br.success.Get();
-    if (level == 2) return br.danger.Get();
-    return br.muted.Get();
 }
 
 void UiPainter::drawText(const std::wstring& s, TextStyle style, const D2D1_RECT_F& r, ID2D1Brush* b) const {
@@ -341,20 +322,16 @@ void UiPainter::drawSecondaryBtn(const RectF& r, const std::wstring& text, bool 
     drawCentered(text, text::controlLabel(), r, fg);
 }
 
-void UiPainter::drawLabeledInput(const LabeledField& field, HWND editHwnd, const wchar_t* label,
+void UiPainter::drawLabeledInput(const LabeledField& field, HWND editHwnd, const std::wstring& label,
                                  bool enabled, const wchar_t* suffix) const {
-    if (label && *label && !field.label.empty()) {
+    if (!label.empty() && !field.label.empty()) {
         drawVCentered(label, text::fieldLabel(), field.label, enabled ? br.sec.Get() : br.disabled.Get());
     }
-    drawInputFrame(field.control, editHwnd, nullptr, enabled, suffix);
+    drawInputFrame(field.control, editHwnd, enabled, suffix);
 }
 
-void UiPainter::drawInputFrame(const RectF& r, HWND editHwnd, const wchar_t* label,
+void UiPainter::drawInputFrame(const RectF& r, HWND editHwnd,
                                bool enabled, const wchar_t* suffix) const {
-    if (label && *label) {
-        drawVCentered(label, text::fieldLabel(), { r.left, r.top - kLabelGap - kLabelH, r.right, r.top - kLabelGap },
-                      enabled ? br.sec.Get() : br.disabled.Get());
-    }
     bool focused = (enabled && editHwnd && GetFocus() == editHwnd);
     drawBox(r, kRadiusControl, enabled ? br.input.Get() : br.inputDisabled.Get(),
             focused ? br.accent.Get() : (enabled ? br.inputBorder.Get() : br.div.Get()),
@@ -365,13 +342,13 @@ void UiPainter::drawInputFrame(const RectF& r, HWND editHwnd, const wchar_t* lab
     }
 }
 
-void UiPainter::drawToggle(const RectF& rowR, bool on, bool hovered, const wchar_t* title, const wchar_t* sub) const {
+void UiPainter::drawToggle(const RectF& rowR, bool on, bool hovered, const std::wstring& title, const std::wstring& sub) const {
     constexpr float swW = 38.0f, swH = 20.0f;
     HStack row(rowR, 14.0f);
     RectF swR = row.takeRight(swW, swH, VAlign::Center);
     RectF txtR = row.takeRemaining();
 
-    if (sub && *sub) {
+    if (!sub.empty()) {
         TwoLineSlot lines = layoutTwoLines(txtR, 18.0f, 16.0f, 2.0f);
         drawVCentered(title, text::body(), lines.line1, br.primary.Get());
         drawVCentered(sub, text::caption(), lines.line2, br.muted.Get());
@@ -389,18 +366,14 @@ void UiPainter::drawToggle(const RectF& rowR, bool on, bool hovered, const wchar
                     on ? br.onAccent.Get() : (dark ? br.sec.Get() : br.surface.Get()));
 }
 
-void UiPainter::drawLabeledPicker(const LabeledField& field, const wchar_t* label, const std::wstring& value,
+void UiPainter::drawLabeledPicker(const LabeledField& field, const std::wstring& label, const std::wstring& value,
                                   const std::wstring& sub, bool open, bool hovered) const {
-    if (label && *label && !field.label.empty()) drawVCentered(label, text::fieldLabel(), field.label, br.sec.Get());
-    drawPickerBox(field.control, nullptr, value, sub, open, hovered);
+    if (!label.empty() && !field.label.empty()) drawVCentered(label, text::fieldLabel(), field.label, br.sec.Get());
+    drawPickerBox(field.control, value, sub, open, hovered);
 }
 
-void UiPainter::drawPickerBox(const RectF& r, const wchar_t* label, const std::wstring& value,
+void UiPainter::drawPickerBox(const RectF& r, const std::wstring& value,
                               const std::wstring& sub, bool open, bool hovered) const {
-    if (label && *label) {
-        drawVCentered(label, text::fieldLabel(), { r.left, r.top - kLabelGap - kLabelH, r.right, r.top - kLabelGap },
-                      br.sec.Get());
-    }
     drawBox(r, kRadiusControl, (hovered && !open) ? br.ctrl.Get() : br.input.Get(),
             open ? br.accent.Get() : br.inputBorder.Get(), open ? 1.5f : 1.0f);
 

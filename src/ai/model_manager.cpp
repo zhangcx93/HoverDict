@@ -113,7 +113,6 @@ bool ModelManager::readModelManifest(const std::wstring& manifestPath, Installed
     out.modelBytes = getFileSize64W(modelAbs);
     out.mmprojBytes = mmprojAbs.empty() ? 0 : getFileSize64W(mmprojAbs);
     out.totalBytes = out.modelBytes + out.mmprojBytes;
-    out.isManagedLocal = true;
     return true;
 }
 
@@ -134,7 +133,6 @@ std::vector<InstalledModel> ModelManager::loadManualRegistry() const {
         m.source = "manual";
         m.modelPath = item.get("model_path").asString();
         m.mmprojPath = item.get("mmproj_path").asString();
-        m.isManagedLocal = false;
 
         std::wstring mAbs = resolvePathW(m.modelPath);
         if (m.id.empty() || !fileExistsW(mAbs)) continue;
@@ -219,7 +217,6 @@ std::vector<InstalledModel> ModelManager::scanInstalledModels() const {
                         dm.modelBytes = getFileSize64W(mainG);
                         dm.mmprojBytes = mmG.empty() ? 0 : getFileSize64W(mmG);
                         dm.totalBytes = dm.modelBytes + dm.mmprojBytes;
-                        dm.isManagedLocal = true;
                         if (!hasId(dm.id)) result.push_back(std::move(dm));
                     }
                 }
@@ -238,7 +235,6 @@ std::vector<InstalledModel> ModelManager::scanInstalledModels() const {
             m.source = "bundled";
             m.modelPath = toStoredPathUtf8(mf);
             m.modelBytes = getFileSize64W(mf);
-            m.isManagedLocal = true;
 
             if (ai_detail::isLikelyVisionModelName(fname) && !flatMmprojs.empty()) {
                 std::wstring chosenMm = flatMmprojs[0];
@@ -382,7 +378,6 @@ bool ModelManager::addManualModel(const std::string& displayName,
     m.source = "manual";
     m.modelPath = toStoredPathUtf8(mpW);
     m.mmprojPath = mm.empty() ? "" : toStoredPathUtf8(resolvePathW(mm));
-    m.isManagedLocal = false;
 
     existing.push_back(m);
     if (!saveManualRegistry(existing)) { outError = "Failed to save manual_models.json"; return false; }

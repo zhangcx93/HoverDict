@@ -1,7 +1,9 @@
 #include "ui/win/region_selection_overlay.h"
-#include "capture/win/screen_context_win.h"
 #include "common/log.h"
 #include "input/hotkey_state.h"
+#include "platform/display.h"
+#include "platform/win/win32_window_utils.h"
+#include "ui/theme_tokens.h"
 
 #include <algorithm>
 #include <cmath>
@@ -101,7 +103,6 @@ void RegionSelectionOverlay::hideBoxOnly() {
     }
     hasPendingRender_ = false;
     boxVisible_ = false;
-    activeRect_ = {};
     pendingRect_ = {};
     if (boxHwnd_) ShowWindow(boxHwnd_, SW_HIDE);
 }
@@ -150,21 +151,21 @@ void RegionSelectionOverlay::updateDragRect(const RectI& screenRect, bool dark) 
 
 void RegionSelectionOverlay::renderBoxNow(bool isRetry) {
     if (!boxHwnd_ || !hasPendingRender_ || pendingRect_.empty()) return;
-    activeRect_ = pendingRect_;
+    const RectI activeRect = pendingRect_;
     hasPendingRender_ = false;
     lastRender_ = std::chrono::steady_clock::now();
 
-    const int cx = (activeRect_.left + activeRect_.right) / 2;
-    const int cy = (activeRect_.top + activeRect_.bottom) / 2;
-    const uint32_t dpi = queryMonitorDpiAtPoint(cx, cy);
+    const int cx = (activeRect.left + activeRect.right) / 2;
+    const int cy = (activeRect.top + activeRect.bottom) / 2;
+    const uint32_t dpi = platform::getDpiAtPoint({ cx, cy });
     const float scale = std::max(1.0f, static_cast<float>(dpi) / 96.0f);
     const float padDip = 12.0f;
     const int padPx = static_cast<int>(std::ceil(padDip * scale));
 
-    const int surfLeft = activeRect_.left - padPx;
-    const int surfTop  = activeRect_.top - padPx;
-    const int surfW = std::min(4096, activeRect_.width() + padPx * 2);
-    const int surfH = std::min(4096, activeRect_.height() + padPx * 2);
+    const int surfLeft = activeRect.left - padPx;
+    const int surfTop  = activeRect.top - padPx;
+    const int surfW = std::min(4096, activeRect.width() + padPx * 2);
+    const int surfH = std::min(4096, activeRect.height() + padPx * 2);
     if (surfW <= 0 || surfH <= 0) return;
 
     if (!boxSurf_.beginDraw(surfW, surfH, scale, true)) return;
@@ -172,24 +173,25 @@ void RegionSelectionOverlay::renderBoxNow(bool isRetry) {
     ID2D1RenderTarget* rt = boxSurf_.rt();
     rt->Clear(D2D1::ColorF(0, 0, 0, 0));
 
-    const float bx0 = static_cast<float>(activeRect_.left - surfLeft) / scale;
-    const float by0 = static_cast<float>(activeRect_.top - surfTop) / scale;
-    const float bx1 = static_cast<float>(activeRect_.right - surfLeft) / scale;
-    const float by1 = static_cast<float>(activeRect_.bottom - surfTop) / scale;
+    const float bx0 = static_cast<float>(activeRect.left - surfLeft) / scale;
+    const float by0 = static_cast<float>(activeRect.top - surfTop) / scale;
+    const float bx1 = static_cast<float>(activeRect.right - surfLeft) / scale;
+    const float by1 = static_cast<float>(activeRect.bottom - surfTop) / scale;
     const float bw = std::max(1.0f, bx1 - bx0);
     const float bh = std::max(1.0f, by1 - by0);
-    const bool ready = HotkeyStateMachine::isIntentionalCropBox(activeRect_, dpi, 200);
+    const bool ready = HotkeyStateMachine::isIntentionalCropBox(activeRect, dpi, 200);
     const float rad = std::min({ 6.0f, bw * 0.25f, bh * 0.25f });
 
     const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(bx0, by0, bx1, by1), rad, rad);
+    const auto boxCol = ui::regionBoxColors(dark_);
+    auto toD2d = [](ui::RgbaColor c) { return D2D1::ColorF(c.r, c.g, c.b, c.a); };
 
     if (ready) {
-        // Subtle luminous fill + dark contrast halo + crisp vibrant accent border + corner brackets
         ComPtr<ID2D1SolidColorBrush> fillBr, haloBr, borderBr, cornerBr;
-        rt->CreateSolidColorBrush(dark_ ? ui::rgba(62, 178, 255, 0.13f) : ui::rgba(26, 118, 232, 0.11f), &fillBr);
-        rt->CreateSolidColorBrush(ui::rgba(8, 12, 22, 0.42f), &haloBr);
-        rt->CreateSolidColorBrush(dark_ ? ui::rgba(86, 206, 255, 0.96f) : ui::rgba(26, 118, 232, 0.94f), &borderBr);
-        rt->CreateSolidColorBrush(dark_ ? ui::rgba(195, 240, 255, 0.98f) : ui::rgba(15, 92, 204, 0.98f), &cornerBr);
+        rt->CreateSolidColorBrush(toD2d(boxCol.fill), &fillBr);
+        rt->CreateSolidColorBrush(toD2d(boxCol.halo), &haloBr);
+        rt->CreateSolidColorBrush(toD2d(boxCol.border), &borderBr);
+        rt->CreateSolidColorBrush(toD2d(boxCol.corner), &cornerBr);
 
         rt->FillRoundedRectangle(rr, fillBr.Get());
         rt->DrawRoundedRectangle(rr, haloBr.Get(), 3.4f);
@@ -197,11 +199,7 @@ void RegionSelectionOverlay::renderBoxNow(bool isRetry) {
 
         const float arm = std::min({ 11.0f, bw * 0.28f, bh * 0.35f });
         if (arm >= 4.0f) {
-            ComPtr<ID2D1StrokeStyle> capStyle;
-            boxSurf_.factory()->CreateStrokeStyle(
-                D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
-                                            D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND),
-                nullptr, 0, &capStyle);
+            auto capStyle = ui::makeRoundStrokeStyle(boxSurf_.factory());
             auto drawCorner = [&](float x, float y, float dx, float dy) {
                 rt->DrawLine(D2D1::Point2F(x, y), D2D1::Point2F(x + dx, y), cornerBr.Get(), 2.3f, capStyle.Get());
                 rt->DrawLine(D2D1::Point2F(x, y), D2D1::Point2F(x, y + dy), cornerBr.Get(), 2.3f, capStyle.Get());
@@ -213,10 +211,9 @@ void RegionSelectionOverlay::renderBoxNow(bool isRetry) {
             drawCorner(bx1 - o, by1 - o, -arm, -arm);
         }
     } else {
-        // Still below intentional box threshold -> faint dashed outline (releasing now triggers original click)
         ComPtr<ID2D1SolidColorBrush> fillBr, dashBr;
-        rt->CreateSolidColorBrush(ui::rgba(148, 172, 204, 0.05f), &fillBr);
-        rt->CreateSolidColorBrush(dark_ ? ui::rgba(180, 204, 232, 0.62f) : ui::rgba(64, 92, 130, 0.62f), &dashBr);
+        rt->CreateSolidColorBrush(toD2d(boxCol.draftFill), &fillBr);
+        rt->CreateSolidColorBrush(toD2d(boxCol.draftDash), &dashBr);
         ComPtr<ID2D1StrokeStyle> dashStyle;
         const float dashes[] = { 3.5f, 3.0f };
         boxSurf_.factory()->CreateStrokeStyle(
@@ -250,7 +247,7 @@ void RegionSelectionOverlay::showHintPill(UiLang uiLang, bool dark) {
     MONITORINFO mi{ sizeof(mi) };
     if (!GetMonitorInfoW(hMon, &mi)) return;
 
-    const uint32_t dpi = queryMonitorDpi(hMon);
+    const uint32_t dpi = platform::win32::queryMonitorDpi(hMon);
     const float scale = std::max(1.0f, static_cast<float>(dpi) / 96.0f);
     hintSurf_.setUiLanguage(uiLang);
 
@@ -309,7 +306,6 @@ void RegionSelectionOverlay::startSnipMode(UiLang uiLang, bool dark) {
     if (!veilHwnd_ || !boxHwnd_) return;
     hideImmediate();
 
-    snipLang_ = uiLang;
     dark_ = dark;
     snipActive_ = true;
     snipDragging_ = false;
@@ -386,7 +382,7 @@ LRESULT RegionSelectionOverlay::handleVeilMessage(UINT msg, WPARAM wParam, LPARA
             POINT pt{};
             GetCursorPos(&pt);
             RectI box = normPoints(snipStart_, pt);
-            const uint32_t dpi = queryMonitorDpiAtPoint(pt.x, pt.y);
+            const uint32_t dpi = platform::getDpiAtPoint({ pt.x, pt.y });
             if (boxVisible_ || HotkeyStateMachine::shouldShowRegionPreview(box, dpi)) {
                 updateDragRect(box, dark_);
             }
@@ -397,7 +393,7 @@ LRESULT RegionSelectionOverlay::handleVeilMessage(UINT msg, WPARAM wParam, LPARA
             POINT pt{};
             GetCursorPos(&pt);
             RectI box = normPoints(snipStart_, pt);
-            const uint32_t dpi = queryMonitorDpiAtPoint(pt.x, pt.y);
+            const uint32_t dpi = platform::getDpiAtPoint({ pt.x, pt.y });
             hideImmediate();
             if (HotkeyStateMachine::isIntentionalCropBox(box, dpi, 200) && onSnipCommit_) {
                 onSnipCommit_(box);

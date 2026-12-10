@@ -122,7 +122,7 @@ private:
 
     struct LanguagesLayout {
         RectF cardDisplay{}, secDisplay{}, uiLangRow{}, uiLangBtn{}, targetLangRow{}, targetLangBtn{};
-        RectF cardLookup{}, secLookup{}, sourceLangsHint{}, sourceLangsBox{};
+        RectF cardLookup{}, secLookup{}, sourceLangsHint{};
         RectF cardTts{}, secTts{}, ttsAccentRow{};
     };
 

@@ -149,6 +149,32 @@ void testI18nAndDefaults() {
     EXPECT_EQ(defaultTargetLanguageForUiLang(UiLang::En), std::string("English"));
     auto trSources = defaultSourceLanguagesForUiLang(UiLang::Tr);
     EXPECT_TRUE(!trSources.empty() && trSources[0] == "en");
+
+    // Verify clean UTF-8 dictionary language labels (no garbled mojibake in Turkish/European entries)
+    EXPECT_EQ(localizedDictLanguageName(UiLang::En, "tr"), utf8ToWide("Turkish (T\xC3\xBCrk\xC3\xA7" "e)"));
+    EXPECT_EQ(localizedDictLanguageName(UiLang::En, "fr"), utf8ToWide("French (Fran\xC3\xA7" "ais)"));
+    EXPECT_EQ(localizedDictLanguageName(UiLang::En, "cs"), utf8ToWide("Czech (\xC4\x8C" "e\xC5\xA1tina)"));
+    EXPECT_EQ(localizedDictLanguageName(UiLang::Tr, "tr"), utf8ToWide("T\xC3\xBCrk\xC3\xA7" "e"));
+    EXPECT_EQ(localizedDictLanguageName(UiLang::Tr, "cs"), utf8ToWide("\xC3\x87" "ek\xC3\xA7" "e (Czech)"));
+    EXPECT_EQ(localizedDictLanguageName(UiLang::Tr, "he"), utf8ToWide("\xC4\xB0" "branice (Hebrew)"));
+    const char* kCheckedIso[] = {
+        "tr", "fr", "ru", "ar", "nl", "pl", "sv", "hi", "cs", "no", "hr", "sk",
+        "sr", "ku", "mg", "nn", "sa", "wo", "fa", "he", "sq", "bs", "eu"
+    };
+    for (const char* code : kCheckedIso) {
+        for (UiLang ul : { UiLang::En, UiLang::ZhHans, UiLang::Tr }) {
+            std::wstring lbl = localizedDictLanguageName(ul, code);
+            EXPECT_TRUE(!lbl.empty());
+            for (wchar_t ch : lbl) {
+                uint32_t cp = static_cast<uint32_t>(ch);
+                bool garbled = (cp >= 0x0E00 && cp <= 0x0E7F) ||
+                               (cp >= 0x0C00 && cp <= 0x0C7F) ||
+                               (cp >= 0x10A0 && cp <= 0x10FF) ||
+                               (cp >= 0x1200 && cp <= 0x137F);
+                EXPECT_TRUE(!garbled);
+            }
+        }
+    }
 }
 
 void testMultilingualConfigRoundTrip() {

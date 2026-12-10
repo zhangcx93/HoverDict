@@ -103,16 +103,12 @@ void PopupWindow::rebuildTextFormats(UiLang uiLang) {
     dictFmt_.rebuild(surf_.dwrite(), uiLang, kPopupFontSizes);
 }
 
-void PopupWindow::presentPopup(uint64_t requestId, const DictEntry& entry, const OcrHit& ocrHit,
-                               const CapturedImage& capInfo, const AppConfig& cfg,
-                               bool aiPending, bool visionFallback) {
-    if (!hwnd_) return;
-
+void PopupWindow::beginPresent(uint64_t requestId, const AppConfig& cfg, bool paragraphMode) {
     activeRequestId_ = requestId;
     pinned_ = false;
     hoverPin_ = false;
     pinBtn_ = {};
-    paragraphMode_ = false;
+    paragraphMode_ = paragraphMode;
     paraStreamDone_ = false;
     paraError_ = false;
     streamingHeightLerp_ = false;
@@ -128,50 +124,30 @@ void PopupWindow::presentPopup(uint64_t requestId, const DictEntry& entry, const
     uiLang_ = resolveUiLanguage(cfg.uiLanguage);
     rebuildTextFormats(uiLang_);
     targetLang_ = cfg.targetLanguage.empty() ? "Simplified Chinese" : cfg.targetLanguage;
-    dict_ = entry;
+    dict_ = DictEntry{};
     preLemmaDict_ = DictEntry{};
     viewingLemma_ = false;
     expandedBlocks_.clear();
     hoveredToggleBlock_ = -1;
-    ocrHit_ = ocrHit;
+    ocrHit_ = OcrHit{};
     ai_ = AiExplainResult{};
     aiErrorText_.clear();
     layAiError_.Reset();
+    hasOfflineContent_ = false;
     hasAi_ = false;
-    aiPending_ = aiPending;
-    visionFallbackPending_ = visionFallback;
+    aiPending_ = false;
+    visionFallbackPending_ = false;
     replacingEmptyHint_ = false;
     aiRevealProgress_ = 1.0f;
     speaker_.reset();
     dark_ = ui::resolveDarkTheme(cfg.theme);
+}
 
-    if (visionFallback) {
-        wordRect_ = { capInfo.cursorX - 6, capInfo.cursorY - 10, capInfo.cursorX + 6, capInfo.cursorY + 10 };
-    } else {
-        wordRect_ = ocrHit.wordRect;
-        if (wordRect_.empty()) {
-            wordRect_ = { capInfo.cursorX - 2, capInfo.cursorY - 10, capInfo.cursorX + 2, capInfo.cursorY + 10 };
-        }
-    }
-
-    minHeightDip_ = static_cast<float>(cfg.popupMinHeight);
-    placement_.cardWidthDip = static_cast<float>(cfg.popupWidth);
-    placement_.dpiScale = std::max(1.0f, static_cast<float>(capInfo.dpi) / 96.0f);
-    buildOfflineLayouts();
-    if (hasOfflineContent_ && aiPending_) {
-        buildAiErrorLayout();
-    }
-
-    const float initialDesiredH = (hasOfflineContent_ && aiPending_) ? totalContentH_ : offlineContentH_;
-    placement_ = computePopupPlacement(
-        wordRect_, capInfo.monitorRect, capInfo.workRect, capInfo.isFullscreenApp, capInfo.dpi,
-        static_cast<float>(cfg.popupWidth), static_cast<float>(cfg.popupMinHeight),
-        static_cast<float>(cfg.popupMaxHeight), initialDesiredH);
-
+void PopupWindow::commitPresent(float initialContentH, bool forceZeroScroll) {
     currentCardH_ = animStartH_ = animTargetH_ = placement_.initialHeightDip;
     animatingHeight_ = false;
     scrollY_ = targetScrollY_ = 0.0f;
-    maxScrollY_ = visionFallback ? 0.0f : std::max(0.0f, initialDesiredH - currentCardH_);
+    maxScrollY_ = forceZeroScroll ? 0.0f : std::max(0.0f, initialContentH - currentCardH_);
     scrollCueAlpha_ = (maxScrollY_ > 1.0f) ? 1.0f : 0.0f;
     fadeAlpha_ = shimmerPhase_ = 0.0f;
     hoverWordSpeaker_ = hoverSentenceSpeaker_ = hoverHeadword_ = hoverLemma_ = copiedToastActive_ = false;
@@ -192,6 +168,40 @@ void PopupWindow::presentPopup(uint64_t requestId, const DictEntry& entry, const
     startAnimTimer();
 }
 
+void PopupWindow::presentPopup(uint64_t requestId, const DictEntry& entry, const OcrHit& ocrHit,
+                               const CapturedImage& capInfo, const AppConfig& cfg,
+                               bool aiPending, bool visionFallback) {
+    if (!hwnd_) return;
+
+    beginPresent(requestId, cfg, false);
+    dict_ = entry;
+    ocrHit_ = ocrHit;
+    aiPending_ = aiPending;
+    visionFallbackPending_ = visionFallback;
+
+    if (visionFallback) {
+        wordRect_ = { capInfo.cursorX - 6, capInfo.cursorY - 10, capInfo.cursorX + 6, capInfo.cursorY + 10 };
+    } else {
+        wordRect_ = ocrHit.wordRect;
+        if (wordRect_.empty()) {
+            wordRect_ = { capInfo.cursorX - 2, capInfo.cursorY - 10, capInfo.cursorX + 2, capInfo.cursorY + 10 };
+        }
+    }
+
+    minHeightDip_ = static_cast<float>(cfg.popupMinHeight);
+    placement_.cardWidthDip = static_cast<float>(cfg.popupWidth);
+    placement_.dpiScale = std::max(1.0f, static_cast<float>(capInfo.dpi) / 96.0f);
+    buildOfflineLayouts();
+    if (hasOfflineContent_ && aiPending_) buildAiErrorLayout();
+
+    const float initialDesiredH = (hasOfflineContent_ && aiPending_) ? totalContentH_ : offlineContentH_;
+    placement_ = computePopupPlacement(
+        wordRect_, capInfo.monitorRect, capInfo.workRect, capInfo.isFullscreenApp, capInfo.dpi,
+        static_cast<float>(cfg.popupWidth), static_cast<float>(cfg.popupMinHeight),
+        static_cast<float>(cfg.popupMaxHeight), initialDesiredH);
+    commitPresent(initialDesiredH, visionFallback);
+}
+
 void PopupWindow::showOffline(uint64_t requestId, const DictEntry& entry, const OcrHit& ocrHit,
                               const CapturedImage& capInfo, const AppConfig& cfg, bool aiPending) {
     presentPopup(requestId, entry, ocrHit, capInfo, cfg, aiPending, false);
@@ -205,40 +215,9 @@ void PopupWindow::showParagraphPending(uint64_t requestId, const RectI& regionRe
                                        const AppConfig& cfg, const std::string& providerLabel) {
     if (!hwnd_) return;
 
-    activeRequestId_ = requestId;
-    pinned_ = false;
-    hoverPin_ = false;
-    pinBtn_ = {};
-    paragraphMode_ = true;
-    paraStreamDone_ = false;
-    paraError_ = false;
-    streamingHeightLerp_ = false;
-    hoverParaCopy_ = false;
-    paraReceivedUtf8_.clear();
-    paraDisplayedUtf8_.clear();
+    beginPresent(requestId, cfg, true);
     paraProviderLabel_ = providerLabel;
-    paraStatusText_.clear();
-    paraRevealBudget_ = 0.0;
-    paraCopyBtn_ = {};
-
-    uiLang_ = resolveUiLanguage(cfg.uiLanguage);
-    rebuildTextFormats(uiLang_);
-    targetLang_ = cfg.targetLanguage.empty() ? "Simplified Chinese" : cfg.targetLanguage;
-    dict_ = DictEntry{};
-    preLemmaDict_ = DictEntry{};
-    viewingLemma_ = false;
-    ocrHit_ = OcrHit{};
-    ai_ = AiExplainResult{};
-    aiErrorText_.clear();
-    layAiError_.Reset();
-    hasOfflineContent_ = false;
-    hasAi_ = false;
     aiPending_ = true;
-    visionFallbackPending_ = false;
-    replacingEmptyHint_ = false;
-    aiRevealProgress_ = 1.0f;
-    speaker_.reset();
-    dark_ = ui::resolveDarkTheme(cfg.theme);
 
     wordRect_ = regionRect.empty()
         ? RectI{ capInfo.cursorX - 6, capInfo.cursorY - 10, capInfo.cursorX + 6, capInfo.cursorY + 10 }
@@ -260,29 +239,7 @@ void PopupWindow::showParagraphPending(uint64_t requestId, const RectI& regionRe
             placement_.cardWidthDip, static_cast<float>(cfg.popupMinHeight),
             static_cast<float>(cfg.popupMaxHeight), totalContentH_);
     }
-
-    currentCardH_ = animStartH_ = animTargetH_ = placement_.initialHeightDip;
-    animatingHeight_ = false;
-    scrollY_ = targetScrollY_ = 0.0f;
-    maxScrollY_ = std::max(0.0f, totalContentH_ - currentCardH_);
-    scrollCueAlpha_ = (maxScrollY_ > 1.0f) ? 1.0f : 0.0f;
-    fadeAlpha_ = shimmerPhase_ = 0.0f;
-    hoverWordSpeaker_ = hoverSentenceSpeaker_ = hoverHeadword_ = hoverLemma_ = copiedToastActive_ = false;
-    sentenceHover_ = {};
-    showTime_ = lastTick_ = std::chrono::steady_clock::now();
-
-    if (!surf_.ensureRenderTarget() || !surf_.ensureBackBuffer(placement_.surfaceWidthPx, placement_.surfaceHeightPx)) {
-        return;
-    }
-
-    SetWindowPos(hwnd_, HWND_TOPMOST,
-                 placement_.surfaceLeftPx, placement_.surfaceTopPx,
-                 placement_.surfaceWidthPx, placement_.surfaceHeightPx,
-                 SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    visible_ = true;
-    notifyStateChanged(true);
-    renderFrame();
-    startAnimTimer();
+    commitPresent(totalContentH_);
 }
 
 void PopupWindow::updateParagraphHeightTarget() {
@@ -455,6 +412,41 @@ void PopupWindow::applyAiResult(uint64_t requestId, const AiExplainResult& ai, c
     renderFrame();
 }
 
+void PopupWindow::reconcileHeightToContent(bool rebuildAll) {
+    if (rebuildAll) {
+        buildOfflineLayouts();
+        if (hasAi_ && ai_.ok) {
+            if (!hasOfflineContent_) layEmptyHint_.Reset();
+            buildOnlineLayouts();
+        } else if (hasOfflineContent_ && (aiPending_ || !aiErrorText_.empty())) {
+            buildAiErrorLayout();
+        }
+    }
+    float desiredH = std::min(placement_.maxExpandHeightDip, std::max(minHeightDip_, totalContentH_));
+    maxScrollY_ = std::max(0.0f, totalContentH_ - desiredH);
+    scrollY_ = std::min(scrollY_, maxScrollY_);
+    targetScrollY_ = std::min(targetScrollY_, maxScrollY_);
+    if (std::fabs(desiredH - currentCardH_) > 0.5f) {
+        animStartH_ = currentCardH_;
+        animTargetH_ = desiredH;
+        animatingHeight_ = true;
+        heightAnimStart_ = std::chrono::steady_clock::now();
+        startAnimTimer();
+    }
+}
+
+void PopupWindow::triggerCopiedToast() {
+    copiedToastActive_ = true;
+    copiedToastStart_ = std::chrono::steady_clock::now();
+    startAnimTimer();
+    renderFrame();
+}
+
+bool PopupWindow::anyHoverActive() const {
+    return hoverHeadword_ || hoverLemma_ || hoverWordSpeaker_ || hoverSentenceSpeaker_ ||
+           hoverParaCopy_ || hoverPin_ || hoveredToggleBlock_ >= 0 || sentenceHover_.active();
+}
+
 void PopupWindow::toggleLemmaView() {
     if (!visible_) return;
     if (viewingLemma_) {
@@ -474,25 +466,7 @@ void PopupWindow::toggleLemmaView() {
     expandedBlocks_.clear();
     sentenceHover_ = {};
 
-    buildOfflineLayouts();
-    if (hasAi_ && ai_.ok) {
-        if (!hasOfflineContent_) layEmptyHint_.Reset();
-        buildOnlineLayouts();
-    } else if (hasOfflineContent_ && (aiPending_ || !aiErrorText_.empty())) {
-        buildAiErrorLayout();
-    }
-
-    float desiredH = std::min(placement_.maxExpandHeightDip, std::max(minHeightDip_, totalContentH_));
-    maxScrollY_ = std::max(0.0f, totalContentH_ - desiredH);
-    scrollY_ = std::min(scrollY_, maxScrollY_);
-    targetScrollY_ = std::min(targetScrollY_, maxScrollY_);
-    if (std::fabs(desiredH - currentCardH_) > 0.5f) {
-        animStartH_ = currentCardH_;
-        animTargetH_ = desiredH;
-        animatingHeight_ = true;
-        heightAnimStart_ = std::chrono::steady_clock::now();
-        startAnimTimer();
-    }
+    reconcileHeightToContent(true);
     renderFrame();
 }
 
@@ -502,25 +476,7 @@ void PopupWindow::toggleDictBlockExpand(size_t blockIndex) {
     expandedBlocks_[blockIndex] = !expandedBlocks_[blockIndex];
     hoveredToggleBlock_ = -1;
 
-    buildOfflineLayouts();
-    if (hasAi_ && ai_.ok) {
-        if (!hasOfflineContent_) layEmptyHint_.Reset();
-        buildOnlineLayouts();
-    } else if (hasOfflineContent_ && (aiPending_ || !aiErrorText_.empty())) {
-        buildAiErrorLayout();
-    }
-
-    float desiredH = std::min(placement_.maxExpandHeightDip, std::max(minHeightDip_, totalContentH_));
-    maxScrollY_ = std::max(0.0f, totalContentH_ - desiredH);
-    scrollY_ = std::min(scrollY_, maxScrollY_);
-    targetScrollY_ = std::min(targetScrollY_, maxScrollY_);
-    if (std::fabs(desiredH - currentCardH_) > 0.5f) {
-        animStartH_ = currentCardH_;
-        animTargetH_ = desiredH;
-        animatingHeight_ = true;
-        heightAnimStart_ = std::chrono::steady_clock::now();
-        startAnimTimer();
-    }
+    reconcileHeightToContent(true);
     renderFrame();
 }
 
@@ -545,19 +501,7 @@ void PopupWindow::finishAiPending(uint64_t requestId, bool hideIfBlank, const st
         buildAiErrorLayout();
     }
 
-    if (!hasAi_) {
-        float desiredH = std::min(placement_.maxExpandHeightDip, std::max(minHeightDip_, totalContentH_));
-        maxScrollY_ = std::max(0.0f, totalContentH_ - desiredH);
-        scrollY_ = std::min(scrollY_, maxScrollY_);
-        targetScrollY_ = std::min(targetScrollY_, maxScrollY_);
-        if (std::fabs(desiredH - currentCardH_) > 0.5f) {
-            animatingHeight_ = true;
-            animStartH_ = currentCardH_;
-            animTargetH_ = desiredH;
-            heightAnimStart_ = std::chrono::steady_clock::now();
-            startAnimTimer();
-        }
-    }
+    if (!hasAi_) reconcileHeightToContent(false);
     renderFrame();
 }
 
@@ -659,12 +603,6 @@ void PopupWindow::finishAnimationsNow() {
     scrollY_ = targetScrollY_;
     scrollCueAlpha_ = (maxScrollY_ > 1.0f && scrollY_ < maxScrollY_ - 4.0f) ? 1.0f : 0.0f;
     stopAnimTimer();
-    renderFrame();
-}
-
-void PopupWindow::setScrollImmediate(float scrollDip) {
-    scrollY_ = targetScrollY_ = std::max(0.0f, std::min(maxScrollY_, scrollDip));
-    scrollCueAlpha_ = (maxScrollY_ > 1.0f && scrollY_ < maxScrollY_ - 4.0f) ? 1.0f : 0.0f;
     renderFrame();
 }
 
@@ -790,9 +728,7 @@ LRESULT PopupWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         case WM_SETCURSOR:
             if (LOWORD(lParam) == HTCLIENT) {
-                SetCursor(LoadCursorW(nullptr,
-                    (hoverHeadword_ || hoverLemma_ || hoverWordSpeaker_ || hoverSentenceSpeaker_ ||
-                     hoverParaCopy_ || hoverPin_ || hoveredToggleBlock_ >= 0 || sentenceHover_.active()) ? IDC_HAND : IDC_ARROW));
+                SetCursor(LoadCursorW(nullptr, anyHoverActive() ? IDC_HAND : IDC_ARROW));
                 return TRUE;
             }
             break;
@@ -839,8 +775,7 @@ LRESULT PopupWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         case WM_MOUSELEAVE:
             trackingMouseLeave_ = false;
-            if (hoverHeadword_ || hoverLemma_ || hoverWordSpeaker_ || hoverSentenceSpeaker_ ||
-                hoverParaCopy_ || hoverPin_ || hoveredToggleBlock_ >= 0 || sentenceHover_.active()) {
+            if (anyHoverActive()) {
                 hoverHeadword_ = hoverLemma_ = hoverWordSpeaker_ = hoverSentenceSpeaker_ = hoverParaCopy_ = hoverPin_ = false;
                 hoveredToggleBlock_ = -1;
                 sentenceHover_ = {};
@@ -860,10 +795,7 @@ LRESULT PopupWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             if (paragraphMode_) {
                 if (inHeader && !paraCopyBtn_.empty() && paraCopyBtn_.contains(lx, vy) && !paraReceivedUtf8_.empty()) {
                     ui::copyUtf8ToClipboard(hwnd_, trimAscii(paraReceivedUtf8_));
-                    copiedToastActive_ = true;
-                    copiedToastStart_ = std::chrono::steady_clock::now();
-                    startAnimTimer();
-                    renderFrame();
+                    triggerCopiedToast();
                 }
                 return 0;
             }
@@ -872,10 +804,7 @@ LRESULT PopupWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 else if (!lemmaChipRect_.empty() && lemmaChipRect_.contains(lx, vy) && lemmaChipClickable_) toggleLemmaView();
                 else if (headwordRect_.contains(lx, vy)) {
                     ui::copyUtf8ToClipboard(hwnd_, displayedHeadword());
-                    copiedToastActive_ = true;
-                    copiedToastStart_ = std::chrono::steady_clock::now();
-                    startAnimTimer();
-                    renderFrame();
+                    triggerCopiedToast();
                 }
                 return 0;
             }

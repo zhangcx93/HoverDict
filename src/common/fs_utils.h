@@ -47,23 +47,55 @@ inline std::wstring pathToWide(const std::filesystem::path& p) {
 #endif
 }
 
-inline bool fileExistsUtf8(const std::string& p) {
-    if (p.empty()) return false;
+namespace fs_detail {
+
+inline bool fileExists(const std::filesystem::path& fp) {
+    if (fp.empty()) return false;
     std::error_code ec;
-    return std::filesystem::is_regular_file(fsPathFromUtf8(p), ec);
+    return std::filesystem::is_regular_file(fp, ec);
 }
 
-inline bool fileExistsW(const std::wstring& p) {
-    if (p.empty()) return false;
+inline uint64_t getFileSize64(const std::filesystem::path& fp) {
+    if (fp.empty()) return 0;
     std::error_code ec;
-    return std::filesystem::is_regular_file(fsPathFromWide(p), ec);
+    if (!std::filesystem::is_regular_file(fp, ec)) return 0;
+    auto sz = std::filesystem::file_size(fp, ec);
+    return ec ? 0 : static_cast<uint64_t>(sz);
 }
 
-inline bool dirExistsUtf8(const std::string& p) {
-    if (p.empty()) return false;
+inline void ensureDirRecursive(const std::filesystem::path& dir) {
+    if (dir.empty()) return;
     std::error_code ec;
-    return std::filesystem::is_directory(fsPathFromUtf8(p), ec);
+    std::filesystem::create_directories(dir, ec);
 }
+
+inline bool removeFileIfExists(const std::filesystem::path& fp) {
+    if (fp.empty()) return true;
+    std::error_code ec;
+    std::filesystem::remove(fp, ec);
+    return !ec;
+}
+
+inline bool readJsonFile(const std::filesystem::path& fp, JsonValue& out) {
+    std::ifstream f(fp, std::ios::binary);
+    if (!f.is_open()) return false;
+    std::ostringstream ss;
+    ss << f.rdbuf();
+    return JsonValue::parse(ss.str(), out);
+}
+
+inline bool writeJsonFile(const std::filesystem::path& fp, const JsonValue& val, int indent) {
+    std::ofstream f(fp, std::ios::binary | std::ios::trunc);
+    if (!f.is_open()) return false;
+    std::string out = val.dump(indent) + "\n";
+    f.write(out.data(), static_cast<std::streamsize>(out.size()));
+    return f.good();
+}
+
+} // namespace fs_detail
+
+inline bool fileExistsUtf8(const std::string& p) { return fs_detail::fileExists(fsPathFromUtf8(p)); }
+inline bool fileExistsW(const std::wstring& p) { return fs_detail::fileExists(fsPathFromWide(p)); }
 
 inline bool dirExistsW(const std::wstring& p) {
     if (p.empty()) return false;
@@ -71,49 +103,17 @@ inline bool dirExistsW(const std::wstring& p) {
     return std::filesystem::is_directory(fsPathFromWide(p), ec);
 }
 
-inline uint64_t getFileSize64Utf8(const std::string& p) {
-    if (p.empty()) return 0;
-    std::error_code ec;
-    auto fp = fsPathFromUtf8(p);
-    if (!std::filesystem::is_regular_file(fp, ec)) return 0;
-    auto sz = std::filesystem::file_size(fp, ec);
-    return ec ? 0 : static_cast<uint64_t>(sz);
+inline uint64_t getFileSize64Utf8(const std::string& p) { return fs_detail::getFileSize64(fsPathFromUtf8(p)); }
+inline uint64_t getFileSize64W(const std::wstring& p) { return fs_detail::getFileSize64(fsPathFromWide(p)); }
+
+inline void ensureDirRecursiveUtf8(const std::string& dir) { fs_detail::ensureDirRecursive(fsPathFromUtf8(dir)); }
+inline void ensureDirRecursiveW(const std::wstring& dir) { fs_detail::ensureDirRecursive(fsPathFromWide(dir)); }
+inline void ensureParentDirExists(const std::filesystem::path& fp) {
+    if (fp.has_parent_path()) fs_detail::ensureDirRecursive(fp.parent_path());
 }
 
-inline uint64_t getFileSize64W(const std::wstring& p) {
-    if (p.empty()) return 0;
-    std::error_code ec;
-    auto fp = fsPathFromWide(p);
-    if (!std::filesystem::is_regular_file(fp, ec)) return 0;
-    auto sz = std::filesystem::file_size(fp, ec);
-    return ec ? 0 : static_cast<uint64_t>(sz);
-}
-
-inline void ensureDirRecursiveUtf8(const std::string& dir) {
-    if (dir.empty()) return;
-    std::error_code ec;
-    std::filesystem::create_directories(fsPathFromUtf8(dir), ec);
-}
-
-inline void ensureDirRecursiveW(const std::wstring& dir) {
-    if (dir.empty()) return;
-    std::error_code ec;
-    std::filesystem::create_directories(fsPathFromWide(dir), ec);
-}
-
-inline bool removeFileIfExistsUtf8(const std::string& p) {
-    if (p.empty()) return true;
-    std::error_code ec;
-    std::filesystem::remove(fsPathFromUtf8(p), ec);
-    return !ec;
-}
-
-inline bool removeFileIfExistsW(const std::wstring& p) {
-    if (p.empty()) return true;
-    std::error_code ec;
-    std::filesystem::remove(fsPathFromWide(p), ec);
-    return !ec;
-}
+inline bool removeFileIfExistsUtf8(const std::string& p) { return fs_detail::removeFileIfExists(fsPathFromUtf8(p)); }
+inline bool removeFileIfExistsW(const std::wstring& p) { return fs_detail::removeFileIfExists(fsPathFromWide(p)); }
 
 inline bool removeEmptyDirW(const std::wstring& dir) {
     if (dir.empty()) return true;
@@ -155,36 +155,14 @@ inline std::string toStoredPathUtf8(const std::wstring& absPath) {
     return full;
 }
 
-inline bool readJsonFileUtf8(const std::string& path, JsonValue& out) {
-    std::ifstream f(fsPathFromUtf8(path), std::ios::binary);
-    if (!f.is_open()) return false;
-    std::ostringstream ss;
-    ss << f.rdbuf();
-    return JsonValue::parse(ss.str(), out);
-}
-
-inline bool readJsonFileW(const std::wstring& path, JsonValue& out) {
-    std::ifstream f(fsPathFromWide(path), std::ios::binary);
-    if (!f.is_open()) return false;
-    std::ostringstream ss;
-    ss << f.rdbuf();
-    return JsonValue::parse(ss.str(), out);
-}
+inline bool readJsonFileUtf8(const std::string& path, JsonValue& out) { return fs_detail::readJsonFile(fsPathFromUtf8(path), out); }
+inline bool readJsonFileW(const std::wstring& path, JsonValue& out) { return fs_detail::readJsonFile(fsPathFromWide(path), out); }
 
 inline bool writeJsonFileUtf8(const std::string& path, const JsonValue& val, int indent = 2) {
-    std::ofstream f(fsPathFromUtf8(path), std::ios::binary | std::ios::trunc);
-    if (!f.is_open()) return false;
-    std::string out = val.dump(indent) + "\n";
-    f.write(out.data(), static_cast<std::streamsize>(out.size()));
-    return f.good();
+    return fs_detail::writeJsonFile(fsPathFromUtf8(path), val, indent);
 }
-
 inline bool writeJsonFileW(const std::wstring& path, const JsonValue& val, int indent = 2) {
-    std::ofstream f(fsPathFromWide(path), std::ios::binary | std::ios::trunc);
-    if (!f.is_open()) return false;
-    std::string out = val.dump(indent) + "\n";
-    f.write(out.data(), static_cast<std::streamsize>(out.size()));
-    return f.good();
+    return fs_detail::writeJsonFile(fsPathFromWide(path), val, indent);
 }
 
 } // namespace hoverdict

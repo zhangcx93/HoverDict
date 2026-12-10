@@ -5,6 +5,22 @@
 
 namespace hoverdict {
 
+namespace {
+
+void finalizeSurfaceBounds(PopupPlacement& p, int cardWidthPx, float scale,
+                           float dynamicExpandCapDip, float roomDip, bool placedBelow) {
+    p.placedBelow = placedBelow;
+    p.maxExpandHeightDip = std::max(p.initialHeightDip, std::min(dynamicExpandCapDip, roomDip));
+    const int padPx = static_cast<int>(std::ceil(p.shadowPadDip * scale));
+    const int maxExpPx = static_cast<int>(std::ceil(p.maxExpandHeightDip * scale));
+    p.surfaceLeftPx = p.cardLeftPx - padPx;
+    p.surfaceTopPx = (placedBelow ? p.cardTopPx : (p.anchorBottomPx - maxExpPx)) - padPx;
+    p.surfaceWidthPx = cardWidthPx + padPx * 2;
+    p.surfaceHeightPx = maxExpPx + padPx * 2;
+}
+
+} // namespace
+
 PopupPlacement computePopupPlacement(const RectI& wordRect,
                                      const RectI& monitorRect,
                                      const RectI& workRect,
@@ -39,57 +55,34 @@ PopupPlacement computePopupPlacement(const RectI& wordRect,
 
     // Available vertical room below and above the hovered word
     int belowTop = wordRect.bottom + wordGapPx;
-    int spaceBelowPx = bounds.bottom - marginPx - belowTop;
-    float spaceBelowDip = static_cast<float>(spaceBelowPx) / scale;
-
+    float spaceBelowDip = static_cast<float>(bounds.bottom - marginPx - belowTop) / scale;
     int aboveBottom = wordRect.top - wordGapPx;
-    int spaceAbovePx = aboveBottom - (bounds.top + marginPx);
-    float spaceAboveDip = static_cast<float>(spaceAbovePx) / scale;
+    float spaceAboveDip = static_cast<float>(aboveBottom - (bounds.top + marginPx)) / scale;
 
     // Prefer BELOW if there is comfortable room to display & expand downward (or below >= above)
     float minPreferredBelowDip = std::max(p.initialHeightDip, std::min(300.0f, availMonHDip * 0.34f));
 
     if (spaceBelowDip >= minPreferredBelowDip || spaceBelowDip >= spaceAboveDip) {
-        p.placedBelow = true;
         if (spaceBelowDip < p.initialHeightDip && spaceBelowDip >= minHeightDip) {
             p.initialHeightDip = spaceBelowDip;
         }
         int initHPx = static_cast<int>(std::round(p.initialHeightDip * scale));
-        int maxTop = bounds.bottom - marginPx - initHPx;
-        p.cardTopPx = std::max(bounds.top + marginPx, std::min(maxTop, belowTop));
+        p.cardTopPx = std::max(bounds.top + marginPx, std::min(bounds.bottom - marginPx - initHPx, belowTop));
         p.anchorBottomPx = p.cardTopPx + initHPx;
-
-        // Position-computed max expand height = available clean room downward, capped at comfortable reading height
         float realBelowDip = static_cast<float>((bounds.bottom - marginPx) - p.cardTopPx) / scale;
-        p.maxExpandHeightDip = std::max(p.initialHeightDip, std::min(dynamicExpandCapDip, realBelowDip));
-
-        int padPx = static_cast<int>(std::ceil(p.shadowPadDip * scale));
-        p.surfaceLeftPx = p.cardLeftPx - padPx;
-        p.surfaceTopPx = p.cardTopPx - padPx;
-        p.surfaceWidthPx = cardWidthPx + padPx * 2;
-        p.surfaceHeightPx = static_cast<int>(std::ceil(p.maxExpandHeightDip * scale)) + padPx * 2;
+        finalizeSurfaceBounds(p, cardWidthPx, scale, dynamicExpandCapDip, realBelowDip, true);
     } else {
-        // Near bottom of screen (e.g. game subtitles!): place ABOVE the word and anchor the bottom edge
-        // so expanding upward keeps the hovered word/subtitle 100% uncovered right underneath!
-        p.placedBelow = false;
+        // Near bottom of screen (e.g. game subtitles): place ABOVE the word and anchor the bottom edge
+        // so expanding upward keeps the hovered word uncovered underneath.
         if (spaceAboveDip < p.initialHeightDip && spaceAboveDip >= minHeightDip) {
             p.initialHeightDip = spaceAboveDip;
         }
         int initHPx = static_cast<int>(std::round(p.initialHeightDip * scale));
-        int clampedBottom = std::max(bounds.top + marginPx + initHPx,
-                                     std::min(bounds.bottom - marginPx, aboveBottom));
-        p.anchorBottomPx = clampedBottom;
-        p.cardTopPx = clampedBottom - initHPx;
-
+        p.anchorBottomPx = std::max(bounds.top + marginPx + initHPx,
+                                    std::min(bounds.bottom - marginPx, aboveBottom));
+        p.cardTopPx = p.anchorBottomPx - initHPx;
         float realAboveDip = static_cast<float>(p.anchorBottomPx - (bounds.top + marginPx)) / scale;
-        p.maxExpandHeightDip = std::max(p.initialHeightDip, std::min(dynamicExpandCapDip, realAboveDip));
-
-        int padPx = static_cast<int>(std::ceil(p.shadowPadDip * scale));
-        int maxExpPx = static_cast<int>(std::ceil(p.maxExpandHeightDip * scale));
-        p.surfaceLeftPx = p.cardLeftPx - padPx;
-        p.surfaceTopPx = p.anchorBottomPx - maxExpPx - padPx;
-        p.surfaceWidthPx = cardWidthPx + padPx * 2;
-        p.surfaceHeightPx = maxExpPx + padPx * 2;
+        finalizeSurfaceBounds(p, cardWidthPx, scale, dynamicExpandCapDip, realAboveDip, false);
     }
 
     return p;
@@ -123,20 +116,17 @@ PopupPlacement computeSidePopupPlacement(const RectI& regionRect,
 
     const bool chooseRight = (spaceRightPx >= desiredCardWidthPx) ||
                              (canPlaceRight && (!canPlaceLeft || spaceRightPx >= spaceLeftPx));
-    const int availSidePx = chooseRight ? spaceRightPx : spaceLeftPx;
-    const int actualWidthPx = std::min(desiredCardWidthPx, availSidePx);
-    const float actualWidthDip = static_cast<float>(actualWidthPx) / scale;
+    const int actualWidthPx = std::min(desiredCardWidthPx, chooseRight ? spaceRightPx : spaceLeftPx);
 
     PopupPlacement p;
     p.dpiScale = scale;
-    p.cardWidthDip = actualWidthDip;
+    p.cardWidthDip = static_cast<float>(actualWidthPx) / scale;
     p.shadowPadDip = 20.0f;
 
     float availMonHDip = std::max(minHeightDip, static_cast<float>(bounds.height() - marginPx * 2) / scale);
     // Paragraph translations benefit from generous vertical reading height alongside the original block.
     float dynamicExpandCapDip = std::min(availMonHDip, std::max(maxHeightDip, std::min(800.0f, availMonHDip * 0.78f)));
-    float initialCapDip = std::min(dynamicExpandCapDip, availMonHDip);
-    p.initialHeightDip = std::max(minHeightDip, std::min(initialCapDip, initialContentHeightDip));
+    p.initialHeightDip = std::max(minHeightDip, std::min(dynamicExpandCapDip, initialContentHeightDip));
 
     p.cardLeftPx = chooseRight
         ? (regionRect.right + sideGapPx)
@@ -152,28 +142,15 @@ PopupPlacement computeSidePopupPlacement(const RectI& regionRect,
     const int alignedBot = std::clamp(regionRect.bottom, bounds.top + marginPx + initHPx, bounds.bottom - marginPx);
     const float roomUpDip = static_cast<float>(alignedBot - (bounds.top + marginPx)) / scale;
 
-    const int padPx = static_cast<int>(std::ceil(p.shadowPadDip * scale));
     const float minComfortableDownDip = std::max(p.initialHeightDip, std::min(320.0f, availMonHDip * 0.42f));
-
     if (roomDownDip >= minComfortableDownDip || roomDownDip >= roomUpDip) {
-        p.placedBelow = true;
         p.cardTopPx = alignedTop;
         p.anchorBottomPx = p.cardTopPx + initHPx;
-        p.maxExpandHeightDip = std::max(p.initialHeightDip, std::min(dynamicExpandCapDip, roomDownDip));
-        p.surfaceLeftPx = p.cardLeftPx - padPx;
-        p.surfaceTopPx = p.cardTopPx - padPx;
-        p.surfaceWidthPx = actualWidthPx + padPx * 2;
-        p.surfaceHeightPx = static_cast<int>(std::ceil(p.maxExpandHeightDip * scale)) + padPx * 2;
+        finalizeSurfaceBounds(p, actualWidthPx, scale, dynamicExpandCapDip, roomDownDip, true);
     } else {
-        p.placedBelow = false;
         p.anchorBottomPx = alignedBot;
         p.cardTopPx = p.anchorBottomPx - initHPx;
-        p.maxExpandHeightDip = std::max(p.initialHeightDip, std::min(dynamicExpandCapDip, roomUpDip));
-        const int maxExpPx = static_cast<int>(std::ceil(p.maxExpandHeightDip * scale));
-        p.surfaceLeftPx = p.cardLeftPx - padPx;
-        p.surfaceTopPx = p.anchorBottomPx - maxExpPx - padPx;
-        p.surfaceWidthPx = actualWidthPx + padPx * 2;
-        p.surfaceHeightPx = maxExpPx + padPx * 2;
+        finalizeSurfaceBounds(p, actualWidthPx, scale, dynamicExpandCapDip, roomUpDip, false);
     }
 
     return p;

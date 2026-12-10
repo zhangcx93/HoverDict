@@ -1,7 +1,7 @@
 #include "ui/win/word_highlight_watcher.h"
+#include "platform/win/win32_window_utils.h"
 #include "ui/win/d2d_surface.h"
 
-#include <dwmapi.h>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -10,60 +10,6 @@
 namespace hoverdict {
 
 namespace {
-
-bool isHoverDictWindow(HWND hwnd) {
-    if (!hwnd) return false;
-    wchar_t cls[96]{};
-    if (GetClassNameW(hwnd, cls, static_cast<int>(std::size(cls))) <= 0) return false;
-    return wcscmp(cls, L"HoverDict_PopupCardWnd") == 0 ||
-           wcscmp(cls, L"HoverDict_WordHighlightWnd") == 0 ||
-           wcscmp(cls, L"HoverDict_ControllerWnd") == 0;
-}
-
-bool isWindowCloakedWin32(HWND hwnd) {
-    DWORD cloaked = 0;
-    return hwnd && SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0;
-}
-
-bool queryRawWindowRect(HWND hwnd, RECT& outRc) {
-    if (!hwnd) return false;
-    return SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &outRc, sizeof(outRc))) ||
-           GetWindowRect(hwnd, &outRc) != FALSE;
-}
-
-bool isDesktopOrTaskbarClass(const wchar_t* cls) {
-    return wcscmp(cls, L"Progman") == 0 || wcscmp(cls, L"WorkerW") == 0 ||
-           wcscmp(cls, L"Shell_TrayWnd") == 0 || wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0 ||
-           wcscmp(cls, L"NotifyIconOverflowWindow") == 0 ||
-           wcscmp(cls, L"TopLevelWindowForOverflowXamlIsland") == 0;
-}
-
-HWND findTargetRootWindowAtPoint(POINT pt) {
-    HWND hHit = WindowFromPoint(pt);
-    HWND hRoot = hHit ? GetAncestor(hHit, GA_ROOT) : nullptr;
-    if (!hRoot) hRoot = hHit;
-
-    if (hRoot && isHoverDictWindow(hRoot)) {
-        HWND walk = GetWindow(hRoot, GW_HWNDNEXT), found = nullptr;
-        while (walk) {
-            if (IsWindowVisible(walk) && !IsIconic(walk) && !isWindowCloakedWin32(walk) && !isHoverDictWindow(walk)) {
-                LONG_PTR ex = GetWindowLongPtrW(walk, GWL_EXSTYLE);
-                RECT wr{};
-                if (!((ex & WS_EX_TRANSPARENT) && (ex & WS_EX_LAYERED)) &&
-                    queryRawWindowRect(walk, wr) && PtInRect(&wr, pt)) {
-                    found = walk;
-                    break;
-                }
-            }
-            walk = GetWindow(walk, GW_HWNDNEXT);
-        }
-        hRoot = found;
-    }
-    if (!hRoot) return nullptr;
-    wchar_t cls[96]{};
-    GetClassNameW(hRoot, cls, static_cast<int>(std::size(cls)));
-    return isDesktopOrTaskbarClass(cls) ? nullptr : hRoot;
-}
 
 bool capturePatchGdi(ui::DibBuffer& dib, const RectI& r, bool& outAllBlack) {
     outAllBlack = false;
@@ -94,16 +40,16 @@ bool checkStructuralAnchorIntact(const WordHighlightAnchor& anchor, const RectI&
     if (anchor.isFullscreenApp) {
         HWND fg = GetForegroundWindow();
         HWND initFg = reinterpret_cast<HWND>(anchor.initialForegroundHandle);
-        if (initFg && fg && fg != initFg && !isHoverDictWindow(fg)) {
+        if (initFg && fg && fg != initFg && !platform::win32::isHoverDictOverlayWindow(fg)) {
             return false;
         }
     }
     HWND root = reinterpret_cast<HWND>(anchor.targetRootHandle);
     if (!root) return true;
-    if (!IsWindow(root) || !IsWindowVisible(root) || IsIconic(root) || isWindowCloakedWin32(root)) return false;
+    if (!IsWindow(root) || !IsWindowVisible(root) || IsIconic(root) || platform::win32::isWindowCloaked(root)) return false;
 
     RECT curRc{};
-    if (!queryRawWindowRect(root, curRc)) return false;
+    if (!platform::win32::queryExtendedWindowRect(root, curRc)) return false;
     if (anchor.hasInitialWindowRect &&
         (std::abs(curRc.left - anchor.initialWindowRect.left) >= 2 ||
          std::abs(curRc.top  - anchor.initialWindowRect.top)  >= 2)) {
@@ -116,7 +62,8 @@ bool checkStructuralAnchorIntact(const WordHighlightAnchor& anchor, const RectI&
 
     POINT center{ (wordRect.left + wordRect.right) / 2, (wordRect.top + wordRect.bottom) / 2 };
     for (HWND walk = GetTopWindow(nullptr); walk && walk != root; walk = GetWindow(walk, GW_HWNDNEXT)) {
-        if (!IsWindowVisible(walk) || IsIconic(walk) || isWindowCloakedWin32(walk) || isHoverDictWindow(walk)) continue;
+        if (!IsWindowVisible(walk) || IsIconic(walk) || platform::win32::isWindowCloaked(walk) ||
+            platform::win32::isHoverDictOverlayWindow(walk)) continue;
         LONG_PTR ex = GetWindowLongPtrW(walk, GWL_EXSTYLE);
         if ((ex & WS_EX_TRANSPARENT) && (ex & WS_EX_LAYERED)) continue;
         if (ex & WS_EX_LAYERED) {
@@ -127,7 +74,7 @@ bool checkStructuralAnchorIntact(const WordHighlightAnchor& anchor, const RectI&
             }
         }
         RECT wr{};
-        if (queryRawWindowRect(walk, wr) && PtInRect(&wr, center)) return false;
+        if (platform::win32::queryExtendedWindowRect(walk, wr) && PtInRect(&wr, center)) return false;
     }
     return true;
 }

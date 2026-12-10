@@ -17,7 +17,6 @@ public:
     ~MdxReader() override = default;
 
     bool open(const std::wstring& mdxPath);
-    bool isOpen() const { return loaded_; }
     const std::string& name() const override { return title_; }
     size_t entryCount() const override { return entries_.size(); }
 

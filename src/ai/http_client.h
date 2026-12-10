@@ -27,9 +27,8 @@ struct HttpDownloadResult {
 using HttpDownloadProgressFn = std::function<void(uint64_t downloadedBytes, uint64_t totalBytes, double bytesPerSec)>;
 using HttpStreamChunkFn = std::function<bool(const char* data, size_t len)>; // return false to abort stream
 
-// Lightweight native WinHTTP POST (JSON) & GET helpers (zero curl/OpenSSL binary bloat).
-// Reuses persistent keep-alive / HTTP/2 sessions and streams large async bodies via WinHttpWriteData.
-// Checks `cancelFlag` cooperatively so stale requests abort immediately.
+// Native HTTP POST (JSON) & GET helpers (WinHTTP on Windows; NSURLSession on macOS).
+// Reuses persistent keep-alive / HTTP/2 sessions and checks `cancelFlag` cooperatively.
 HttpResponse httpPostJson(const std::string& url,
                           const std::string& jsonBody,
                           const std::string& bearerToken,
@@ -55,7 +54,7 @@ HttpResponse httpGet(const std::string& url,
 // Drops cached pooled connections (safe to call during clean app shutdown after workers stop).
 void httpResetConnectionPool();
 
-// Streaming 64-bit WinHTTP file downloader (supports >4GB files, resume via .part, redirects,
+// Streaming 64-bit file downloader (supports >4GB files, resume via .part, redirects,
 // instant cooperative cancellation, and <128KB memory footprint).
 HttpDownloadResult httpDownloadFile(const std::string& url,
                                     const std::wstring& destPath,

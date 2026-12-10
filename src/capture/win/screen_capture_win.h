@@ -39,6 +39,8 @@ private:
     bool tryCopyRecentCachedFullscreenFrame(const RectI& roi, CapturedImage& outImg);
     bool captureBitBlt(const RectI& roi, CapturedImage& outImg);
     bool captureWindowFallback(int cursorX, int cursorY, const RectI& roi, CapturedImage& outImg);
+    bool captureMonitorRoi(HMONITOR hMon, int focusX, int focusY,
+                           const RectI* explicitRegion, CapturedImage& outImg);
 
     std::mutex mu_;
     std::atomic<uint64_t> invalidGen_{ 0 };

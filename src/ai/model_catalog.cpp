@@ -33,12 +33,15 @@ int scoreQuantDefault(const std::string& quantLabel, const std::string& quantHin
 int scoreMmprojDefault(const std::string& filename) {
     std::string low = toLowerAscii(filename);
     if (low == "mmproj-f16.gguf") return 500;
-    if (low.find("f16") != std::string::npos) return 480;
     if (low == "mmproj-bf16.gguf") return 460;
-    if (low.find("bf16") != std::string::npos) return 440;
-    if (low.find("q8_0") != std::string::npos) return 420;
-    if (low.find("f32") != std::string::npos) return 200;
+    struct Entry { const char* key; int score; };
+    static constexpr Entry kScores[] = { { "f16", 480 }, { "bf16", 440 }, { "q8_0", 420 }, { "f32", 200 } };
+    for (const auto& e : kScores) if (low.find(e.key) != std::string::npos) return e.score;
     return 300;
+}
+
+bool parseGatedField(const JsonValue& g) {
+    return g.isBool() ? g.asBool(false) : (g.isString() && !g.asString().empty() && g.asString() != "false");
 }
 
 bool isMultiShardFilename(const std::string& filename) {
@@ -212,9 +215,8 @@ bool parseHfRepoTreeJson(const std::string& treeJson,
         uint64_t sz = parseJsonU64(item.get("size"));
         if (sz == 0 && item.get("lfs").isObject()) sz = parseJsonU64(item.get("lfs").get("size"));
 
-        MarketFileOption opt{ path, extractQuantLabel(path), sz, false };
+        MarketFileOption opt{ path, extractQuantLabel(path), sz };
         if (toLowerAscii(extractFileName(path)).find("mmproj") != std::string::npos) {
-            opt.isMmproj = true;
             out.mmprojFiles.push_back(std::move(opt));
         } else {
             out.modelFiles.push_back(std::move(opt));
@@ -272,10 +274,7 @@ bool ModelManager::searchMarketRepos(const std::string& query,
         hit.repoId = it.get("id").asString();
         if (hit.repoId.empty()) continue;
         hit.downloads = parseJsonU64(it.get("downloads"));
-        const auto& g = it.get("gated");
-        hit.gated = g.isBool() ? g.asBool(false) : (g.isString() && !g.asString().empty());
-        std::string pipe = toLowerAscii(it.get("pipeline_tag").asString());
-        hit.hasVisionTag = (pipe.find("image") != std::string::npos || pipe.find("vision") != std::string::npos);
+        hit.gated = parseGatedField(it.get("gated"));
         outHits.push_back(std::move(hit));
     }
     if (outHits.empty()) {
@@ -310,8 +309,7 @@ MarketRepoInspect ModelManager::inspectMarketRepo(const std::string& repoId,
     JsonValue infoJson;
     if (JsonValue::parse(infoResp.body, infoJson) && infoJson.isObject()) {
         res.downloads = parseJsonU64(infoJson.get("downloads"));
-        const auto& g = infoJson.get("gated");
-        res.gated = g.isBool() ? g.asBool(false) : (g.isString() && !g.asString().empty() && g.asString() != "false");
+        res.gated = parseGatedField(infoJson.get("gated"));
     }
 
     HttpResponse treeResp = httpGet(base + "/api/models/" + encRepo + "/tree/main", hfToken, 12000, cancelFlag);

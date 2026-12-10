@@ -14,26 +14,16 @@ namespace hoverdict {
 
 namespace {
 
-constexpr float kTitleBarH = ui::kTitleBarH;
-constexpr float kHeaderH = 94.0f;
-constexpr float kRailH = 40.0f;
-constexpr float kStatusBarH = 28.0f;
-constexpr float kPadX = ui::kSpace2XL;
 constexpr float kFontTitle = 14.0f, kFontHeadword = 26.0f, kFontPhonetic = 13.5f;
 constexpr float kFontBadge = 11.0f, kFontMeta = 11.5f, kFontDef = 14.0f;
 constexpr float kFontSection = 12.0f, kFontSentEn = 14.0f, kFontSmall = 12.0f, kFontPill = 12.0f;
 constexpr float kLineBody = 22.0f, kPosPillH = 19.0f;
 
-float measureW(IDWriteFactory* dw, const std::wstring& s, IDWriteTextFormat* fmt, float maxW = 360.0f) {
-    if (!dw || !fmt || s.empty()) return 0.0f;
-    ComPtr<IDWriteTextLayout> tl;
-    if (SUCCEEDED(dw->CreateTextLayout(s.c_str(), static_cast<UINT32>(s.size()), fmt, maxW, 32.0f, &tl)) && tl) {
-        DWRITE_TEXT_METRICS tm{};
-        tl->GetMetrics(&tm);
-        return std::ceil(tm.width);
-    }
-    return 0.0f;
-}
+constexpr ui::DictFontSizes kMainFontSizes{
+    kFontHeadword, kFontPhonetic, kFontBadge, kFontMeta, kFontMeta, kFontSection,
+    kFontDef, kLineBody, kFontSection, 12.5f,
+    kFontSentEn, 21.5f, kFontDef, kLineBody
+};
 
 void drawCenteredText(ID2D1RenderTarget* rt, IDWriteFactory* dw, const std::wstring& s,
                       IDWriteTextFormat* fmt, float fontSize, const RectF& r, ID2D1Brush* br,
@@ -44,13 +34,7 @@ void drawCenteredText(ID2D1RenderTarget* rt, IDWriteFactory* dw, const std::wstr
     if (FAILED(dw->CreateTextLayout(s.c_str(), static_cast<UINT32>(s.size()), fmt,
                                     std::max(1.0f, r.width()), std::max(fontSize + 8.0f, r.height()), &tl)) || !tl) return;
     tl->SetTextAlignment(hAlign);
-    if (ellipsisTrim) {
-        ComPtr<IDWriteInlineObject> ell;
-        if (SUCCEEDED(dw->CreateEllipsisTrimmingSign(fmt, &ell)) && ell) {
-            DWRITE_TRIMMING trim{ DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 };
-            tl->SetTrimming(&trim, ell.Get());
-        }
-    }
+    if (ellipsisTrim) ui::applyEllipsisTrimming(dw, fmt, tl.Get());
     float midY = (r.top + r.bottom) * 0.5f;
     rt->DrawTextLayout(D2D1::Point2F(r.left, midY - ui::getOpticalMidOffset(tl.Get(), fontSize, 0.35f)),
                        tl.Get(), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
@@ -119,22 +103,136 @@ void drawSnipTitleGlyph(ID2D1RenderTarget* rt, const RectF& r, bool hovered, boo
 }
 
 void drawEdgeFade(ID2D1RenderTarget* rt, const RectF& r, const D2D1_COLOR_F& bgCol, bool fadeToRight) {
-    D2D1_GRADIENT_STOP stops[2];
-    stops[0].position = 0.0f;
-    stops[0].color = fadeToRight ? bgCol : D2D1::ColorF(bgCol.r, bgCol.g, bgCol.b, 0.0f);
-    stops[1].position = 1.0f;
-    stops[1].color = fadeToRight ? D2D1::ColorF(bgCol.r, bgCol.g, bgCol.b, 0.0f) : bgCol;
-    ComPtr<ID2D1GradientStopCollection> col;
-    if (FAILED(rt->CreateGradientStopCollection(stops, 2, &col)) || !col) return;
-    ComPtr<ID2D1LinearGradientBrush> grad;
-    if (SUCCEEDED(rt->CreateLinearGradientBrush(
-            D2D1::LinearGradientBrushProperties(D2D1::Point2F(r.left, r.top), D2D1::Point2F(r.right, r.top)),
-            col.Get(), &grad)) && grad) {
+    D2D1_GRADIENT_STOP stops[2] = {
+        { 0.0f, fadeToRight ? bgCol : D2D1::ColorF(bgCol.r, bgCol.g, bgCol.b, 0.0f) },
+        { 1.0f, fadeToRight ? D2D1::ColorF(bgCol.r, bgCol.g, bgCol.b, 0.0f) : bgCol }
+    };
+    if (auto grad = ui::makeLinearGradientBrush(rt, D2D1::Point2F(r.left, r.top), D2D1::Point2F(r.right, r.top), stops, 2)) {
         rt->FillRectangle(D2D1::RectF(r.left, r.top, r.right, r.bottom), grad.Get());
     }
 }
 
 } // namespace
+
+void MainWindow::rebuildTextFormats() {
+    IDWriteFactory* dw = surf_.dwrite();
+    if (!dw) return;
+    UiLang lang = resolveUiLanguage(cfg_.uiLanguage);
+    if (dictFmt_.built && dictFmt_.builtLang == lang) return;
+
+    dictFmt_.rebuild(dw, lang, kMainFontSizes);
+    ui::ResolvedFontFamilies fam = ui::resolveFontFamilies(dw, lang);
+    ui::createTextFormat(dw, fam.display.c_str(), fam.uiLocale.c_str(), DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                         kFontTitle, false, 0.0f, fmtTitle_);
+    ui::createTextFormat(dw, fam.ui.c_str(), fam.uiLocale.c_str(), DWRITE_FONT_WEIGHT_NORMAL,
+                         fam.isCjkPrimary ? 12.5f : kFontSmall, true, 0.0f, fmtSmall_);
+    ui::createTextFormat(dw, fam.ui.c_str(), fam.uiLocale.c_str(), DWRITE_FONT_WEIGHT_MEDIUM,
+                         fam.isCjkPrimary ? 12.5f : kFontPill, false, 0.0f, fmtPill_);
+}
+
+void MainWindow::updateSearchEditFontAndLayout() {
+    if (!hwnd_) return;
+    UINT dpi = GetDpiForWindow(hwnd_);
+    dpiScale_ = std::max(1.0f, static_cast<float>(dpi ? dpi : 96) / 96.0f);
+
+    RECT rc{};
+    GetClientRect(hwnd_, &rc);
+    clientW_ = static_cast<float>(rc.right - rc.left) / dpiScale_;
+    clientH_ = static_cast<float>(rc.bottom - rc.top) / dpiScale_;
+    chrome_.updateLayout(clientW_);
+
+    const float sepX = clientW_ - chrome_.captionButtonsTotalWidth() - 5.0f;
+    const float btnTop = (kTitleBarH - 28.0f) * 0.5f;
+    settingsBtnRect_ = { sepX - 36.0f, btnTop, sepX - 6.0f, btnTop + 28.0f };
+    previewTopBtnRect_ = { settingsBtnRect_.left - 34.0f, btnTop, settingsBtnRect_.left - 4.0f, btnTop + 28.0f };
+    float rightEdge = previewTopBtnRect_.left;
+    if (cbs_.onStartSnip) {
+        snipBtnRect_ = { rightEdge - 34.0f, btnTop, rightEdge - 4.0f, btnTop + 28.0f };
+        rightEdge = snipBtnRect_.left;
+    } else {
+        snipBtnRect_ = {};
+    }
+
+    float hoverPillW = std::max(80.0f, ui::measureTextWidth(surf_.dwrite(), dictFmt_.badge.Get(), formatHoverPillText(), 300.0f) + 32.0f);
+    if (hoverPillW <= 80.5f) hoverPillW = 186.0f;
+    const float pillTop = (kTitleBarH - 26.0f) * 0.5f;
+    hoverPillRect_ = { rightEdge - 8.0f - hoverPillW, pillTop, rightEdge - 8.0f, pillTop + 26.0f };
+
+    const float searchH = 38.0f;
+    const float searchY = kTitleBarH + (kHeaderH - kTitleBarH - searchH) * 0.5f;
+    const UiLang uiLang = resolveUiLanguage(cfg_.uiLanguage);
+    float submitW = std::max({ 96.0f,
+                               ui::measureTextWidth(surf_.dwrite(), dictFmt_.section.Get(), trW(uiLang, StrId::Lookup), 220.0f) + 34.0f,
+                               ui::measureTextWidth(surf_.dwrite(), dictFmt_.section.Get(), trW(uiLang, StrId::Translate), 220.0f) + 34.0f });
+    ui::HStack searchRow({ kPadX, searchY, clientW_ - kPadX, searchY + searchH }, 10.0f);
+    translateBtnRect_ = searchRow.takeRight(submitW, searchH);
+    searchBoxRect_ = searchRow.takeRemaining(searchH);
+    clearBtnRect_ = ui::alignV({ searchBoxRect_.right - 32.0f, searchBoxRect_.top,
+                                 searchBoxRect_.right - 8.0f, searchBoxRect_.bottom }, 24.0f);
+    updateTooltips();
+
+    if (searchEdit_) {
+        if (!editFont_ || std::fabs(editFontDpi_ - dpiScale_) > 0.01f || editFontLang_ != uiLang) {
+            if (HFONT newFont = CreateFontW(-static_cast<int>(std::round(15.0f * dpiScale_)), 0, 0, 0, FW_NORMAL,
+                                            FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0,
+                                            ui::preferredEditFontForUiLang(uiLang))) {
+                SendMessageW(searchEdit_, WM_SETFONT, reinterpret_cast<WPARAM>(newFont), FALSE);
+                if (editFont_) DeleteObject(editFont_);
+                editFont_ = newFont;
+                editFontDpi_ = dpiScale_;
+                editFontLang_ = uiLang;
+
+                HDC dc = GetDC(searchEdit_);
+                HGDIOBJ old = SelectObject(dc, editFont_);
+                TEXTMETRICW tm{};
+                GetTextMetricsW(dc, &tm);
+                SelectObject(dc, old);
+                ReleaseDC(searchEdit_, dc);
+                editHeightPx_ = std::max(18, static_cast<int>(tm.tmHeight + 2));
+            }
+        }
+        int boxTopPx = static_cast<int>(std::round(searchBoxRect_.top * dpiScale_));
+        int boxHPx = static_cast<int>(std::round(searchH * dpiScale_));
+        MoveWindow(searchEdit_,
+                   static_cast<int>(std::round((searchBoxRect_.left + 14.0f) * dpiScale_)),
+                   boxTopPx + (boxHPx - editHeightPx_) / 2,
+                   std::max(60, static_cast<int>(std::round((searchBoxRect_.width() - 50.0f) * dpiScale_))),
+                   editHeightPx_, TRUE);
+    }
+    rebuildContentLayouts();
+}
+
+void MainWindow::rebuildContentLayouts() {
+    senseBlock_.clear();
+    sentenceBlock_.clear();
+    capturedSentBlock_.clear();
+    sentenceHover_ = {};
+    if (!surf_.dwrite()) return;
+    const float contentW = std::max(280.0f, clientW_ - kPadX * 2.0f);
+    const float innerW = std::max(220.0f, contentW - 40.0f);
+
+    if (hasDisplay_ && !displayIsSentence_ &&
+        (dict_.found || !dict_.senses.empty() || !dict_.enSenses.empty() || !dict_.rawFallback.empty() || !dict_.dictBlocks.empty())) {
+        ui::DictCardModel model = ui::buildDictCardModel(
+            dict_, cfg_.targetLanguage, resolveUiLanguage(cfg_.uiLanguage), {}, ui::DictCollapsePolicy::FullExpand);
+        senseBlock_.buildFromModel(surf_.dwrite(), model,
+                                   dictFmt_.badge.Get(), dictFmt_.def.Get(), dictFmt_.meta.Get(),
+                                   innerW, 10.0f, 6.0f, kLineBody, 26.0f, 52.0f, 12.0f);
+    }
+    if (hasDisplay_ && hasAi_ && ai_.ok && (ai_.hasSentence() || displayIsSentence_)) {
+        HighlightedText src = ai_.sentence.text.empty() && displayIsSentence_
+            ? HighlightedText{ currentQuery_, {} } : ai_.sentence;
+        sentenceBlock_.build(surf_.dwrite(), src, ai_.translation,
+                             dictFmt_.sentEn.Get(), dictFmt_.def.Get(),
+                             kFontSentEn, 21.5f, kLineBody, innerW, 24.0f, 10.0f, 4.0f, ai_.alignments);
+    } else if (hasDisplay_ && !displayIsSentence_ && !currentSourceSentence_.empty()) {
+        std::string hw = !dict_.headword.empty() ? dict_.headword : currentQuery_;
+        HighlightedText srcOnly = highlightWordInSentence(currentSourceSentence_, hw);
+        capturedSentBlock_.build(surf_.dwrite(), srcOnly, {},
+                                 dictFmt_.sentEn.Get(), dictFmt_.def.Get(),
+                                 kFontSentEn, 21.5f, kLineBody, innerW, 24.0f, 10.0f, 4.0f, {});
+    }
+}
 
 void MainWindow::renderToDC(HDC targetDc) {
     if (!hwnd_ || !targetDc) return;
@@ -170,7 +268,7 @@ void MainWindow::renderToDC(HDC targetDc) {
                          winActive ? br.primary.Get() : br.muted.Get(), DWRITE_TEXT_ALIGNMENT_LEADING);
 
         drawRoundedBox(rt, hoverPillRect_, hoverPillRect_.height() * 0.5f,
-                       hoveredCtrl_ == 3 ? br.ctrlHover.Get() : br.ctrl.Get(), br.border.Get());
+                       hoveredCtrl_ == CtrlHoverPill ? br.ctrlHover.Get() : br.ctrl.Get(), br.border.Get());
         rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(hoverPillRect_.left + 12.0f,
                                                     (hoverPillRect_.top + hoverPillRect_.bottom) * 0.5f), 3.5f, 3.5f),
                         cfg_.enabled ? br.success.Get() : br.warning.Get());
@@ -179,10 +277,10 @@ void MainWindow::renderToDC(HDC targetDc) {
                          winActive ? br.sec.Get() : br.muted.Get(), DWRITE_TEXT_ALIGNMENT_LEADING);
 
         if (!snipBtnRect_.empty()) {
-            drawSnipTitleGlyph(rt, snipBtnRect_, hoveredCtrl_ == 13, winActive, br);
+            drawSnipTitleGlyph(rt, snipBtnRect_, hoveredCtrl_ == CtrlSnipTop, winActive, br);
         }
-        drawPreviewTitleGlyph(rt, previewTopBtnRect_, hoveredCtrl_ == 12, winActive, br);
-        ui::drawGearGlyph(surf_.factory(), rt, settingsBtnRect_, hoveredCtrl_ == 4, winActive, pal);
+        drawPreviewTitleGlyph(rt, previewTopBtnRect_, hoveredCtrl_ == CtrlPreviewTop, winActive, br);
+        ui::drawGearGlyph(surf_.factory(), rt, settingsBtnRect_, hoveredCtrl_ == CtrlSettings, winActive, pal);
 
         float sepX = clientW_ - chrome_.captionButtonsTotalWidth() - 5.0f;
         rt->DrawLine(D2D1::Point2F(sepX, 12.0f), D2D1::Point2F(sepX, kTitleBarH - 12.0f), br.div.Get(), 1.0f);
@@ -195,16 +293,16 @@ void MainWindow::renderToDC(HDC targetDc) {
         drawRoundedBox(rt, searchBoxRect_, ui::kRadiusInset, br.input.Get(),
                        focused ? br.accent.Get() : br.inputBorder.Get(), focused ? 1.5f : 1.0f);
         if (!searchText_.empty()) {
-            if (hoveredCtrl_ == 1) drawRoundedBox(rt, clearBtnRect_, ui::kRadiusControl, br.ctrlHover.Get());
+            if (hoveredCtrl_ == CtrlClearSearch) drawRoundedBox(rt, clearBtnRect_, ui::kRadiusControl, br.ctrlHover.Get());
             float cx = (clearBtnRect_.left + clearBtnRect_.right) * 0.5f;
             float cy = (clearBtnRect_.top + clearBtnRect_.bottom) * 0.5f;
-            ID2D1Brush* xBr = (hoveredCtrl_ == 1) ? br.primary.Get() : br.muted.Get();
+            ID2D1Brush* xBr = (hoveredCtrl_ == CtrlClearSearch) ? br.primary.Get() : br.muted.Get();
             rt->DrawLine(D2D1::Point2F(cx - 4.0f, cy - 4.0f), D2D1::Point2F(cx + 4.0f, cy + 4.0f), xBr, 1.3f);
             rt->DrawLine(D2D1::Point2F(cx + 4.0f, cy - 4.0f), D2D1::Point2F(cx - 4.0f, cy + 4.0f), xBr, 1.3f);
         }
 
         drawRoundedBox(rt, translateBtnRect_, ui::kRadiusInset,
-                       hoveredCtrl_ == 2 ? br.accentHover.Get() : br.accent.Get());
+                       hoveredCtrl_ == CtrlSubmit ? br.accentHover.Get() : br.accent.Get());
         std::wstring lbl = trW(uiLang, (searchText_.find(' ') != std::string::npos) ? StrId::Translate : StrId::Lookup);
         drawCenteredText(rt, dw, lbl, dictFmt_.section.Get(), kFontSection, translateBtnRect_, br.onAccent.Get());
     }
@@ -225,7 +323,7 @@ void MainWindow::renderToDC(HDC targetDc) {
 
     lemmaChipRect_ = wordSpeakerRect_ = copyResultRect_ = sentSpeakerRect_ =
         capturedSpeakerRect_ = previewBtnRect_ = setupGuideBtnRect_ = generateAiBtnRect_ = {};
-    sentenceBoxX_ = sentenceBoxY_ = capturedBoxX_ = capturedBoxY_ = 0.0f;
+    sentenceBoxX_ = sentenceBoxY_ = 0.0f;
 
     float y = bodyTop + 16.0f;
 
@@ -237,7 +335,7 @@ void MainWindow::renderToDC(HDC targetDc) {
         ui::VStack bannerStack(kPadX, y, contentW, ui::kSpaceMD);
         std::wstring bTitle = trW(uiLang, StrId::MainSetupBannerTitle);
         std::wstring bBtn = trW(uiLang, StrId::MainOpenSetupBtn);
-        float btnW = std::max(108.0f, measureW(dw, bBtn, dictFmt_.badge.Get(), 180.0f) + 24.0f);
+        float btnW = std::max(108.0f, ui::measureTextWidth(dw, dictFmt_.badge.Get(), bBtn, 180.0f) + 24.0f);
 
         ui::CardBuilder card(bannerStack, 16.0f, 11.0f, 4.0f);
         RectF rowR = card.body().take(30.0f);
@@ -247,7 +345,7 @@ void MainWindow::renderToDC(HDC targetDc) {
         drawCenteredText(rt, dw, bTitle, dictFmt_.section.Get(), kFontSection, row.takeRemaining(),
                          br.accentTxt.Get(), DWRITE_TEXT_ALIGNMENT_LEADING, true);
         drawRoundedBox(rt, setupGuideBtnRect_, ui::kRadiusControl,
-                       hoveredCtrl_ == 10 ? br.accentHover.Get() : br.accent.Get());
+                       hoveredCtrl_ == CtrlSetupGuide ? br.accentHover.Get() : br.accent.Get());
         drawCenteredText(rt, dw, bBtn, dictFmt_.badge.Get(), kFontBadge, setupGuideBtnRect_, br.onAccent.Get());
         y = bannerStack.bottom() + 14.0f;
     }
@@ -256,9 +354,9 @@ void MainWindow::renderToDC(HDC targetDc) {
         ? drawResultView(rt, pal, br, uiLang, kPadX, y, contentW)
         : drawWelcomeView(rt, pal, br, uiLang, kPadX, y, contentW);
 
-    contentBottomY_ = y + 14.0f;
+    const float contentBottomY = y + 14.0f;
     float viewH = std::max(1.0f, bodyBottom - bodyTop);
-    maxScrollY_ = std::max(0.0f, (contentBottomY_ - bodyTop) - viewH);
+    maxScrollY_ = std::max(0.0f, (contentBottomY - bodyTop) - viewH);
     if (scrollY_ > maxScrollY_) scrollY_ = maxScrollY_;
 
     rt->SetTransform(D2D1::Matrix3x2F::Identity());
@@ -266,7 +364,7 @@ void MainWindow::renderToDC(HDC targetDc) {
 
     if (maxScrollY_ > 1.0f) {
         float trackTop = bodyTop + 8.0f, trackH = std::max(24.0f, viewH - 16.0f);
-        float thumbH = std::max(28.0f, trackH * (viewH / (contentBottomY_ - bodyTop)));
+        float thumbH = std::max(28.0f, trackH * (viewH / (contentBottomY - bodyTop)));
         float thumbY = trackTop + (scrollY_ / maxScrollY_) * (trackH - thumbH);
         drawRoundedBox(rt, { W - 7.5f, thumbY, W - 3.5f, thumbY + thumbH }, 2.0f, br.scrollThumb.Get());
     }
@@ -292,7 +390,7 @@ void MainWindow::drawHistoryRail(ID2D1RenderTarget* rt, const ui::UiPalette& pal
     widths.reserve(pillSnapshots_.size());
     float totalW = 0.0f;
     for (size_t i = 0; i < pillSnapshots_.size(); ++i) {
-        float tw = measureW(dw, pillSnapshots_[i].label, fmtPill_.Get(), 160.0f);
+        float tw = ui::measureTextWidth(dw, fmtPill_.Get(), pillSnapshots_[i].label, 160.0f);
         float pw = std::clamp(tw + 26.0f, 48.0f, 184.0f);
         if (i > 0) totalW += kPillGap;
         totalW += pw;
@@ -415,7 +513,7 @@ float MainWindow::drawWelcomeView(ID2D1RenderTarget* rt, const ui::UiPalette&, c
         std::wstring holdTip = trFmtW(uiLang, StrId::MainStatusHoldFmt,
                                       utf8ToWide(formatShortcut(cfg_.shortcutVks)), std::to_wstring(cfg_.holdMs));
         std::wstring prevLbl = trW(uiLang, StrId::MainPreviewPopup);
-        float btnW = std::max(108.0f, measureW(dw, prevLbl, dictFmt_.badge.Get(), 180.0f) + 24.0f);
+        float btnW = std::max(108.0f, ui::measureTextWidth(dw, dictFmt_.badge.Get(), prevLbl, 180.0f) + 24.0f);
         ComPtr<IDWriteTextLayout> tipLay;
         dw->CreateTextLayout(holdTip.c_str(), static_cast<UINT32>(holdTip.size()), dictFmt_.meta.Get(),
                              std::max(140.0f, card.body().width() - btnW - 14.0f), 64.0f, &tipLay);
@@ -436,10 +534,10 @@ float MainWindow::drawWelcomeView(ID2D1RenderTarget* rt, const ui::UiPalette&, c
         if (tipLay) rt->DrawTextLayout(D2D1::Point2F(tipSlot.left, tipSlot.top + 3.0f), tipLay.Get(), br.muted.Get());
 
         drawRoundedBox(rt, previewBtnRect_, ui::kRadiusControl,
-                       hoveredCtrl_ == 5 ? br.ctrlHover.Get() : br.ctrl.Get(),
-                       hoveredCtrl_ == 5 ? br.accentBd.Get() : br.border.Get());
+                       hoveredCtrl_ == CtrlPreviewWelcome ? br.ctrlHover.Get() : br.ctrl.Get(),
+                       hoveredCtrl_ == CtrlPreviewWelcome ? br.accentBd.Get() : br.border.Get());
         drawCenteredText(rt, dw, prevLbl, dictFmt_.badge.Get(), kFontBadge, previewBtnRect_,
-                         hoveredCtrl_ == 5 ? br.accentTxt.Get() : br.primary.Get());
+                         hoveredCtrl_ == CtrlPreviewWelcome ? br.accentTxt.Get() : br.primary.Get());
     }
 
     return page.bottom() + ui::kSpaceMD;
@@ -536,7 +634,7 @@ float MainWindow::drawResultView(ID2D1RenderTarget* rt, const ui::UiPalette& pal
                 if (showGenAiLink) {
                     genLinkY = curY;
                     genLinkText = L"\x2728  " + trW(uiLang, StrId::MainGenerateAiBtn);
-                    genLinkW = measureW(dw, genLinkText, dictFmt_.badge.Get(), 260.0f) + 16.0f;
+                    genLinkW = ui::measureTextWidth(dw, dictFmt_.badge.Get(), genLinkText, 260.0f) + 16.0f;
                     curY += 26.0f;
                 }
             }
@@ -556,7 +654,7 @@ float MainWindow::drawResultView(ID2D1RenderTarget* rt, const ui::UiPalette& pal
             if (ll) {
                 float pillW = ui::measureLemmaChipWidth(ll.Get());
                 lemmaChipRect_ = { afterHwX, hwMidY - ui::kBadgeH * 0.5f, afterHwX + pillW, hwMidY + ui::kBadgeH * 0.5f };
-                ui::drawLemmaChip(surf_.factory(), rt, dw, lemmaChipRect_, ll.Get(), lw, false, hoveredCtrl_ == 9, pal, dark_);
+                ui::drawLemmaChip(surf_.factory(), rt, dw, lemmaChipRect_, ll.Get(), lw, false, hoveredCtrl_ == CtrlLemmaChip, pal, dark_);
                 afterHwX += pillW + 8.0f;
             }
         }
@@ -571,6 +669,12 @@ float MainWindow::drawResultView(ID2D1RenderTarget* rt, const ui::UiPalette& pal
         }
 
         // Merged inline Speaker + Copy icons (beside phonetic, or beside headword when no phonetic)
+        auto drawWordTools = [&](float toolX, float midY) {
+            wordSpeakerRect_ = { toolX, midY - 12.0f, toolX + 24.0f, midY + 12.0f };
+            copyResultRect_ = { wordSpeakerRect_.right + 3.0f, midY - 12.0f, wordSpeakerRect_.right + 27.0f, midY + 12.0f };
+            ui::drawSpeakerGlyph(surf_.factory(), rt, wordSpeakerRect_, hoveredCtrl_ == CtrlWordSpeaker, speaker_.isWordPulsing(), 0.0f, pal);
+            drawCopyGlyph(rt, copyResultRect_, hoveredCtrl_ == CtrlCopyResult, copiedToast_, br);
+        };
         if (hasPhonetic) {
             std::wstring ph = utf8ToWide(dispPh);
             const float maxPhW = std::max(100.0f, innerW - 120.0f);
@@ -578,22 +682,14 @@ float MainWindow::drawResultView(ID2D1RenderTarget* rt, const ui::UiPalette& pal
             dw->CreateTextLayout(ph.c_str(), static_cast<UINT32>(ph.size()), dictFmt_.phonetic.Get(), maxPhW, 24.0f, &pl);
             float toolX = innerLeft, phMidY = subRowY + 10.0f;
             if (pl) {
-                ComPtr<IDWriteInlineObject> ellipsis;
-                if (SUCCEEDED(dw->CreateEllipsisTrimmingSign(dictFmt_.phonetic.Get(), &ellipsis)) && ellipsis) {
-                    DWRITE_TRIMMING trim{ DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 };
-                    pl->SetTrimming(&trim, ellipsis.Get());
-                }
+                ui::applyEllipsisTrimming(dw, dictFmt_.phonetic.Get(), pl.Get());
                 DWRITE_TEXT_METRICS pm{};
                 pl->GetMetrics(&pm);
                 phMidY = subRowY + ui::getOpticalMidOffset(pl.Get(), kFontPhonetic, 0.34f);
                 rt->DrawTextLayout(D2D1::Point2F(toolX, subRowY), pl.Get(), br.muted.Get());
                 toolX = std::min(toolX + pm.width + 8.0f, cardLeft + contentW - 76.0f);
             }
-            wordSpeakerRect_ = { toolX, phMidY - 12.0f, toolX + 24.0f, phMidY + 12.0f };
-            copyResultRect_ = { wordSpeakerRect_.right + 3.0f, phMidY - 12.0f, wordSpeakerRect_.right + 27.0f, phMidY + 12.0f };
-            ui::drawSpeakerGlyph(surf_.factory(), rt, wordSpeakerRect_, hoveredCtrl_ == 6, speaker_.isWordPulsing(), 0.0f, pal);
-            drawCopyGlyph(rt, copyResultRect_, hoveredCtrl_ == 8, copiedToast_, br);
-
+            drawWordTools(toolX, phMidY);
             if (!origCaption.empty() && copyResultRect_.right + 40.0f < cardLeft + contentW - 20.0f) {
                 std::wstring ow = L"\x00B7  " + utf8ToWide(origCaption);
                 drawCenteredText(rt, dw, ow, dictFmt_.meta.Get(), kFontMeta,
@@ -601,12 +697,7 @@ float MainWindow::drawResultView(ID2D1RenderTarget* rt, const ui::UiPalette& pal
                                  br.muted.Get(), DWRITE_TEXT_ALIGNMENT_LEADING, true);
             }
         } else {
-            float toolX = std::min(afterHwX, cardLeft + contentW - 76.0f);
-            wordSpeakerRect_ = { toolX, hwMidY - 12.0f, toolX + 24.0f, hwMidY + 12.0f };
-            copyResultRect_ = { wordSpeakerRect_.right + 3.0f, hwMidY - 12.0f, wordSpeakerRect_.right + 27.0f, hwMidY + 12.0f };
-            ui::drawSpeakerGlyph(surf_.factory(), rt, wordSpeakerRect_, hoveredCtrl_ == 6, speaker_.isWordPulsing(), 0.0f, pal);
-            drawCopyGlyph(rt, copyResultRect_, hoveredCtrl_ == 8, copiedToast_, br);
-
+            drawWordTools(std::min(afterHwX, cardLeft + contentW - 76.0f), hwMidY);
             if (!origCaption.empty()) {
                 drawCenteredText(rt, dw, utf8ToWide(origCaption), dictFmt_.meta.Get(), kFontMeta,
                                  { innerLeft, subRowY, cardLeft + contentW - 20.0f, subRowY + 20.0f },
@@ -616,9 +707,7 @@ float MainWindow::drawResultView(ID2D1RenderTarget* rt, const ui::UiPalette& pal
 
         // Draw Full-Expanded Dictionary Senses
         if (hasSenses) {
-            senseBlockX_ = innerLeft;
-            senseBlockY_ = defStartY;
-            senseBlock_.draw(rt, senseBlockX_, senseBlockY_, 10.0f, kFontBadge, kFontDef, kPosPillH, 26.0f, 12.0f, dark_, pal, -1);
+            senseBlock_.draw(rt, innerLeft, defStartY, kFontBadge, kFontDef, kPosPillH, 26.0f, 12.0f, dark_, pal, -1);
         } else if (!wordMissingReplacedByAi) {
             std::wstring hint = trW(uiLang, aiLoading_ ? StrId::MainWordMissingLoading : StrId::PopupNotFound);
             ComPtr<IDWriteTextLayout> hl;
@@ -642,7 +731,7 @@ float MainWindow::drawResultView(ID2D1RenderTarget* rt, const ui::UiPalette& pal
                                  br.muted.Get(), DWRITE_TEXT_ALIGNMENT_LEADING, true);
             } else if (showAiOk) {
                 std::wstring hdrLbl = trW(uiLang, ai_.hasSentence() ? StrId::MainAiWordHeader : StrId::PopupAiContextHeader);
-                float hdrW = measureW(dw, hdrLbl, dictFmt_.section.Get(), 260.0f);
+                float hdrW = ui::measureTextWidth(dw, dictFmt_.section.Get(), hdrLbl, 260.0f);
                 drawCenteredText(rt, dw, hdrLbl, dictFmt_.section.Get(), kFontSection,
                                  { innerLeft, aiSecTopY, innerLeft + hdrW + 4.0f, aiSecTopY + 20.0f },
                                  br.accentTxt.Get(), DWRITE_TEXT_ALIGNMENT_LEADING);
@@ -657,7 +746,7 @@ float MainWindow::drawResultView(ID2D1RenderTarget* rt, const ui::UiPalette& pal
                     sentenceBoxX_ = innerLeft;
                     sentenceBoxY_ = sentBoxY;
                     sentenceBlock_.draw(surf_.factory(), rt, sentenceBoxX_, sentenceBoxY_, innerW, kFontSentEn, kFontDef,
-                                        pal, 1.0f, hoveredCtrl_ == 7, speaker_.isSentencePulsing(), 0.0f, &sentSpeakerRect_,
+                                        pal, 1.0f, hoveredCtrl_ == CtrlSentSpeaker, speaker_.isSentencePulsing(), 0.0f, &sentSpeakerRect_,
                                         &sentenceHover_);
                 }
             } else if (showAiErr) {
@@ -672,15 +761,13 @@ float MainWindow::drawResultView(ID2D1RenderTarget* rt, const ui::UiPalette& pal
                     drawCenteredText(rt, dw, trW(uiLang, StrId::MainCapturedContext), dictFmt_.badge.Get(), kFontBadge,
                                      { innerLeft, capHdrY, innerLeft + innerW, capHdrY + 18.0f },
                                      br.muted.Get(), DWRITE_TEXT_ALIGNMENT_LEADING);
-                    capturedBoxX_ = innerLeft;
-                    capturedBoxY_ = capBoxY;
-                    capturedSentBlock_.draw(surf_.factory(), rt, capturedBoxX_, capturedBoxY_, innerW, kFontSentEn, kFontDef,
-                                            pal, 1.0f, hoveredCtrl_ == 15, speaker_.isSentencePulsing(), 0.0f,
+                    capturedSentBlock_.draw(surf_.factory(), rt, innerLeft, capBoxY, innerW, kFontSentEn, kFontDef,
+                                            pal, 1.0f, hoveredCtrl_ == CtrlCapturedSpeaker, speaker_.isSentencePulsing(), 0.0f,
                                             &capturedSpeakerRect_, nullptr);
                 }
                 if (showGenAiLink) {
                     generateAiBtnRect_ = { innerLeft, genLinkY, innerLeft + genLinkW, genLinkY + 26.0f };
-                    if (hoveredCtrl_ == 14) {
+                    if (hoveredCtrl_ == CtrlGenerateAi) {
                         drawRoundedBox(rt, generateAiBtnRect_, ui::kRadiusControl, br.accentSoft.Get());
                     }
                     drawCenteredText(rt, dw, genLinkText, dictFmt_.badge.Get(), kFontBadge, generateAiBtnRect_,
@@ -733,7 +820,7 @@ float MainWindow::drawResultView(ID2D1RenderTarget* rt, const ui::UiPalette& pal
                    ui::kRadiusCard, br.surface.Get(), br.border.Get());
 
     std::wstring hdrLbl = trW(uiLang, StrId::MainAiSentenceHeader);
-    float hdrW = measureW(dw, hdrLbl, dictFmt_.section.Get(), 240.0f);
+    float hdrW = ui::measureTextWidth(dw, dictFmt_.section.Get(), hdrLbl, 240.0f);
     drawCenteredText(rt, dw, hdrLbl, dictFmt_.section.Get(), kFontSection,
                      { innerLeft, hdrY, innerLeft + hdrW + 4.0f, hdrY + 24.0f },
                      br.accentTxt.Get(), DWRITE_TEXT_ALIGNMENT_LEADING);
@@ -741,7 +828,7 @@ float MainWindow::drawResultView(ID2D1RenderTarget* rt, const ui::UiPalette& pal
     float afterHdrX = innerLeft + hdrW + 8.0f;
     if (hasAi_ && ai_.ok && !ai_.providerLabel.empty()) {
         std::wstring pl = L"\x00B7  " + utf8ToWide(ai_.providerLabel);
-        float pw = std::min(220.0f, measureW(dw, pl, dictFmt_.meta.Get(), 220.0f) + 4.0f);
+        float pw = std::min(220.0f, ui::measureTextWidth(dw, dictFmt_.meta.Get(), pl, 220.0f) + 4.0f);
         drawCenteredText(rt, dw, pl, dictFmt_.meta.Get(), kFontMeta,
                          { afterHdrX, hdrY, afterHdrX + pw, hdrY + 24.0f },
                          br.muted.Get(), DWRITE_TEXT_ALIGNMENT_LEADING, true);
@@ -750,7 +837,7 @@ float MainWindow::drawResultView(ID2D1RenderTarget* rt, const ui::UiPalette& pal
 
     if (hasAi_ && ai_.ok) {
         copyResultRect_ = { afterHdrX, hdrY, afterHdrX + 24.0f, hdrY + 24.0f };
-        drawCopyGlyph(rt, copyResultRect_, hoveredCtrl_ == 8, copiedToast_, br);
+        drawCopyGlyph(rt, copyResultRect_, hoveredCtrl_ == CtrlCopyResult, copiedToast_, br);
     }
 
     if (aiLoading_) {
@@ -765,7 +852,7 @@ float MainWindow::drawResultView(ID2D1RenderTarget* rt, const ui::UiPalette& pal
             sentenceBoxX_ = innerLeft;
             sentenceBoxY_ = sentBoxY;
             sentenceBlock_.draw(surf_.factory(), rt, sentenceBoxX_, sentenceBoxY_, innerW, kFontSentEn, kFontDef,
-                                pal, 1.0f, hoveredCtrl_ == 7, speaker_.isSentencePulsing(), 0.0f, &sentSpeakerRect_,
+                                pal, 1.0f, hoveredCtrl_ == CtrlSentSpeaker, speaker_.isSentencePulsing(), 0.0f, &sentSpeakerRect_,
                                 &sentenceHover_);
         }
         if (noteLay) rt->DrawTextLayout(D2D1::Point2F(innerLeft, noteY), noteLay.Get(), br.sec.Get());
@@ -778,9 +865,9 @@ float MainWindow::drawResultView(ID2D1RenderTarget* rt, const ui::UiPalette& pal
                              br.warning.Get(), DWRITE_TEXT_ALIGNMENT_LEADING, true);
         } else if (selectedHistoryId_ != 0 && isAiEffectivelyConfigured(cfg_) && cbs_.onAiQuery) {
             std::wstring genText = L"\x2728  " + trW(uiLang, StrId::MainGenerateAiBtn);
-            float genW = measureW(dw, genText, dictFmt_.badge.Get(), 260.0f) + 16.0f;
+            float genW = ui::measureTextWidth(dw, dictFmt_.badge.Get(), genText, 260.0f) + 16.0f;
             generateAiBtnRect_ = { innerLeft, msgY - 2.0f, innerLeft + genW, msgY + 24.0f };
-            if (hoveredCtrl_ == 14) {
+            if (hoveredCtrl_ == CtrlGenerateAi) {
                 drawRoundedBox(rt, generateAiBtnRect_, ui::kRadiusControl, br.accentSoft.Get());
             }
             drawCenteredText(rt, dw, genText, dictFmt_.badge.Get(), kFontBadge, generateAiBtnRect_,

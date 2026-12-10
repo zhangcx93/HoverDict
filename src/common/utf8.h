@@ -171,6 +171,24 @@ inline std::string trimAscii(const std::string& s) {
     return s.substr(a, b - a);
 }
 
+inline std::string collapseSpacesUtf8(const std::string& s, bool collapseNewlines = true, size_t maxRawBytes = 0) {
+    std::string out;
+    out.reserve(maxRawBytes ? std::min(s.size(), maxRawBytes) : s.size());
+    bool prevSpace = true;
+    for (unsigned char c : s) {
+        bool isWs = collapseNewlines ? (c == ' ' || c == '\t' || c == '\r' || c == '\n')
+                                     : (c == ' ' || c == '\t');
+        if (isWs) {
+            if (!prevSpace) { out.push_back(' '); prevSpace = true; }
+        } else {
+            out.push_back(static_cast<char>(c));
+            prevSpace = false;
+        }
+        if (maxRawBytes && out.size() >= maxRawBytes) break;
+    }
+    return trimAscii(out);
+}
+
 inline std::string toLowerAscii(std::string s) {
     for (char& c : s) {
         if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
@@ -391,10 +409,6 @@ inline bool hasTurkishSpecificChars(const std::string& s) {
 
 inline std::string getExeDirUtf8() {
     return platform::getExeDirUtf8();
-}
-
-inline std::wstring getExeDirW() {
-    return utf8ToWide(getExeDirUtf8());
 }
 
 // Resolves relative config/asset paths against user data dir (and falls back to bundled resource dir on macOS).

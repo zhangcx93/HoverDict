@@ -46,57 +46,36 @@ std::vector<std::string> buildManagedLlamaArgs(const ManagedLlamaLaunchParams& p
                                                const ResolvedAccelLaunch& accel,
                                                bool forceSingleCpuThread) {
     std::vector<std::string> args = { "-m", params.modelPath };
-    if (!params.mmprojPath.empty()) {
-        args.push_back("--mmproj");
-        args.push_back(params.mmprojPath);
-    }
-    args.push_back("--host");
-    args.push_back("127.0.0.1");
-    args.push_back("--port");
-    args.push_back(std::to_string(params.port));
-    if (!accel.deviceArg.empty()) {
-        args.push_back("--device");
-        args.push_back(accel.deviceArg);
-    }
-    args.push_back("-ngl");
-    args.push_back(std::to_string(accel.effectiveGpuLayers));
+    auto add = [&](const char* flag, std::string val) { args.push_back(flag); args.push_back(std::move(val)); };
+
+    if (!params.mmprojPath.empty()) add("--mmproj", params.mmprojPath);
+    add("--host", "127.0.0.1");
+    add("--port", std::to_string(params.port));
+    if (!accel.deviceArg.empty()) add("--device", accel.deviceArg);
+    add("-ngl", std::to_string(accel.effectiveGpuLayers));
     if (accel.disableMmprojOffload && !params.mmprojPath.empty()) args.push_back("--no-mmproj-offload");
     if (accel.disableOpOffload) args.push_back("--no-op-offload");
 
     if (forceSingleCpuThread) {
         // Work around LLVM libomp 23.x barrier-suspend SIGSEGV (__kmp_suspend_64) on macOS
         // when ggml-cpu forks multi-threaded OpenMP workers during Metal inference.
-        // All LLM + vision layers offload to Metal GPU (MTL0), so single-threaded CPU
-        // orchestration preserves full GPU throughput with ~0% idle CPU and zero crashes.
-        const int effectiveCpuThreads = params.cpuThreads > 0 ? params.cpuThreads : 1;
-        args.push_back("-t");
-        args.push_back(std::to_string(effectiveCpuThreads));
-        args.push_back("-tb");
-        args.push_back(std::to_string(effectiveCpuThreads));
+        const std::string tStr = std::to_string(params.cpuThreads > 0 ? params.cpuThreads : 1);
+        add("-t", tStr);
+        add("-tb", tStr);
     } else if (params.cpuThreads > 0) {
-        args.push_back("-t");
-        args.push_back(std::to_string(params.cpuThreads));
+        add("-t", std::to_string(params.cpuThreads));
     }
 
     // Cross-platform standby efficiency: disable worker busy spin-polling (--poll 0) and cap
-    // HTTP listener threads (--threads-http 2) so idle llama-server holds ~0% CPU and minimal
-    // thread footprint while remaining warm and instantly ready (no unload/reload penalty).
-    args.push_back("--poll");
-    args.push_back("0");
-    args.push_back("--threads-http");
-    args.push_back("2");
-
-    args.push_back("-c");
-    args.push_back(std::to_string(params.ctxSize > 0 ? params.ctxSize : 4096));
-    args.push_back("--alias");
-    args.push_back(params.alias);
+    // HTTP listener threads (--threads-http 2) so idle llama-server holds ~0% CPU while staying warm.
+    add("--poll", "0");
+    add("--threads-http", "2");
+    add("-c", std::to_string(params.ctxSize > 0 ? params.ctxSize : 4096));
+    add("--alias", params.alias);
     args.push_back("--no-ui");
-    args.push_back("--parallel");
-    args.push_back("1");
-    args.push_back("--flash-attn");
-    args.push_back(accel.flashAttnArg);
-    args.push_back("--reasoning");
-    args.push_back("off");
+    add("--parallel", "1");
+    add("--flash-attn", accel.flashAttnArg);
+    add("--reasoning", "off");
     return args;
 }
 

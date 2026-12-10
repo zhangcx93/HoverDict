@@ -10,8 +10,8 @@
 
 namespace hoverdict {
 
-// Zero-bloat async TTS engine using built-in Windows WinRT SpeechSynthesizer.
-// 100% non-blocking on caller/UI threads (all WinMM/WinRT calls stay strictly on worker thread).
+// Async cross-platform TTS engine (WinRT SpeechSynthesizer on Windows; AVSpeechSynthesizer on macOS).
+// Non-blocking on caller/UI threads.
 class TtsEngine {
 public:
     using StateCallback = std::function<void(uint64_t gen, bool speaking)>;

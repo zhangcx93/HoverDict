@@ -26,11 +26,6 @@ namespace {
 
 using namespace ai_detail;
 
-std::string shortDeviceName(const std::string& desc) {
-    size_t paren = desc.find('(');
-    return trimAscii((paren == std::string::npos) ? desc : desc.substr(0, paren));
-}
-
 bool hasAnyPrefix(const std::string& s, std::initializer_list<const char*> prefixes) {
     for (const char* p : prefixes) if (s.rfind(p, 0) == 0) return true;
     return false;
@@ -41,93 +36,20 @@ bool hasAnySubstr(const std::string& s, std::initializer_list<const char*> subs)
     return false;
 }
 
-std::string normalizeServerBaseUrl(const std::string& rawUrl) {
-    std::string s = trimAscii(rawUrl);
-    if (s.empty()) return {};
-    if (s.find("://") == std::string::npos) s = "http://" + s;
-
-    size_t qPos = s.find_first_of("?#");
-    if (qPos != std::string::npos) s.resize(qPos);
-
-    // Replace 0.0.0.0 host with 127.0.0.1
-    size_t schemePos = s.find("://");
-    if (schemePos != std::string::npos) {
-        size_t hostStart = schemePos + 3;
-        if (s.compare(hostStart, 7, "0.0.0.0") == 0 &&
-            (hostStart + 7 == s.size() || s[hostStart + 7] == ':' || s[hostStart + 7] == '/')) {
-            s.replace(hostStart, 7, "127.0.0.1");
-        }
-    }
-
-    while (!s.empty() && s.back() == '/') s.pop_back();
-
-    static constexpr const char* kSuffixes[] = {
-        "/v1/chat/completions", "/v1/completions", "/v1/models", "/v1",
-        "/api/chat", "/api/generate", "/api/tags", "/api/show", "/api"
-    };
-    std::string low = toLowerAscii(s);
-    for (const char* suf : kSuffixes) {
-        size_t len = std::char_traits<char>::length(suf);
-        if (low.size() >= len && low.compare(low.size() - len, len, suf) == 0) {
-            s.resize(s.size() - len);
-            break;
-        }
-    }
-    while (!s.empty() && s.back() == '/') s.pop_back();
-    return s;
-}
-
 bool tryExtractLoopbackPort(const std::string& baseUrl, int& outPort) {
     outPort = 0;
-    std::string low = toLowerAscii(baseUrl);
-    size_t schemePos = low.find("://");
-    if (schemePos == std::string::npos) return false;
-    size_t hostStart = schemePos + 3;
-    size_t pathPos = low.find('/', hostStart);
-    std::string auth = (pathPos == std::string::npos) ? low.substr(hostStart) : low.substr(hostStart, pathPos - hostStart);
-    std::string host;
-    std::string portStr;
-    if (!auth.empty() && auth.front() == '[') {
-        size_t rb = auth.find(']');
-        if (rb == std::string::npos) return false;
-        host = auth.substr(0, rb + 1);
-        if (rb + 1 < auth.size() && auth[rb + 1] == ':') portStr = auth.substr(rb + 2);
-    } else {
-        size_t colon = auth.find(':');
-        host = (colon == std::string::npos) ? auth : auth.substr(0, colon);
-        if (colon != std::string::npos) portStr = auth.substr(colon + 1);
-    }
-    if (host != "127.0.0.1" && host != "localhost" && host != "[::1]") return false;
-    if (portStr.empty()) {
-        outPort = (low.rfind("https://", 0) == 0) ? 443 : 80;
-        return true;
-    }
-    int port = 0;
-    for (char c : portStr) {
-        if (c < '0' || c > '9') return false;
-        port = port * 10 + (c - '0');
-        if (port > 65535) return false;
-    }
-    if (port <= 0) return false;
-    outPort = port;
+    ParsedEndpointUrl p = parseEndpointUrl(baseUrl);
+    if (p.origin.empty()) return false;
+    if (p.hostLower != "127.0.0.1" && p.hostLower != "localhost" && p.hostLower != "[::1]") return false;
+    outPort = (p.port > 0) ? p.port : (p.isHttps ? 443 : 80);
     return true;
 }
 
 bool ollamaShowModelHasVision(const std::string& baseUrl, const std::string& model,
                               const std::string& apiKey, const std::atomic<bool>* cancelFlag) {
-    if (model.empty() || (cancelFlag && cancelFlag->load(std::memory_order_relaxed))) return false;
-    JsonValue body = JsonValue::object();
-    body["model"] = model;
-    HttpResponse r = httpPostJson(baseUrl + "/api/show", body.dump(), apiKey, 800, cancelFlag);
-    JsonValue root;
-    if (!r.ok() || !JsonValue::parse(r.body, root) || !root.isObject()) return false;
-    if (root.has("capabilities") && root.get("capabilities").isArray()) {
-        for (const auto& c : root.get("capabilities").asArray()) {
-            if (toLowerAscii(c.asString()) == "vision") return true;
-        }
-        return false;
-    }
-    return root.has("projector_info") && root.get("projector_info").isObject();
+    auto r = queryOllamaShow(baseUrl, model, apiKey, 800, cancelFlag);
+    if (!r.ok) return false;
+    return r.hasCapabilities ? r.hasVision : r.hasProjector;
 }
 
 std::string pickBestSuggestedModel(const std::vector<std::string>& models,
@@ -237,14 +159,15 @@ int parseVramMiB(const std::string& desc) {
 int scoreGpuDevice(const ComputeDeviceInfo& d) {
     std::string idLow = toLowerAscii(d.id);
     std::string descLow = toLowerAscii(d.description);
-    int score = 0;
-
-    if (hasAnyPrefix(idLow, { "metal", "mtl" })) score += 50000;
-    else if (hasAnyPrefix(idLow, { "cuda" })) score += 45000;
-    else if (hasAnyPrefix(idLow, { "rocm", "hip" })) score += 40000;
-    else if (hasAnyPrefix(idLow, { "vulkan" })) score += 30000;
-    else if (hasAnyPrefix(idLow, { "sycl" })) score += 20000;
-    else score += 10000;
+    int score = 10000;
+    struct BackendRank { const char* pref; int bonus; };
+    static constexpr BackendRank kRanks[] = {
+        { "metal", 50000 }, { "mtl", 50000 }, { "cuda", 45000 },
+        { "rocm", 40000 }, { "hip", 40000 }, { "vulkan", 30000 }, { "sycl", 20000 }
+    };
+    for (const auto& r : kRanks) {
+        if (idLow.rfind(r.pref, 0) == 0) { score = r.bonus; break; }
+    }
 
     // Penalize software renderers so hardware GPUs always win
     if (hasAnySubstr(descLow, { "microsoft basic", "llvmpipe", "swiftshader", "software", "lavapipe" })) {
@@ -289,17 +212,6 @@ void applyIdealManagedLlamaDefaults(ManagedLlamaConfig& m) {
     m.cpuThreads = 0;
 }
 
-std::string HardwareAccelInventory::summaryLine() const {
-    if (!probed) return "Probing compute hardware...";
-    std::string gpuPart = hasRuntimeGpu()
-        ? ("GPU: " + shortDeviceName(primaryGpuDesc()) + " (" + primaryGpuId() + ")")
-        : "GPU: None";
-    std::string npuPart = hasRuntimeNpu()
-        ? ("NPU: " + shortDeviceName(primaryNpuDesc()) + " (" + primaryNpuId() + ")")
-        : (hasSystemNpu() ? ("NPU: " + systemNpuNames[0] + " (needs NPU runtime)") : "NPU: Not detected");
-    return gpuPart + "  ·  " + npuPart;
-}
-
 std::vector<ComputeDeviceInfo> parseLlamaListDevicesOutput(const std::string& output) {
     std::vector<ComputeDeviceInfo> devices;
     std::istringstream iss(output);
@@ -334,10 +246,6 @@ std::vector<ComputeDeviceInfo> parseLlamaListDevicesOutput(const std::string& ou
         devices.push_back(std::move(dev));
     }
     return devices;
-}
-
-std::vector<std::string> detectSystemNpuDevices() {
-    return platform::detectSystemNpuDevices();
 }
 
 bool shouldProbeHardwareBeforeLaunch(const ManagedLlamaConfig& cfg, bool hasCachedInventory) {
@@ -437,13 +345,10 @@ DetectedLocalRuntime LocalRuntimeManager::probeEndpointModels(const std::string&
                                                               const std::string& apiKey,
                                                               const std::atomic<bool>* cancelFlag) {
     DetectedLocalRuntime res;
-    std::string base = normalizeServerBaseUrl(chatCompletionsEndpoint);
+    std::string base = extractEndpointBaseForApi(chatCompletionsEndpoint);
     if (base.empty()) return res;
     std::string label = inferExternalServerLabel(chatCompletionsEndpoint);
-    if (label == "Ollama") {
-        if (probeOllamaTags(base, apiKey, cancelFlag, res)) return res;
-        probeOpenAiModels(base, label, apiKey, cancelFlag, res);
-    } else if (label == "LM Studio") {
+    if (label == "LM Studio") {
         if (probeOpenAiModels(base, label, apiKey, cancelFlag, res)) return res;
         probeOllamaTags(base, apiKey, cancelFlag, res);
     } else {
@@ -484,13 +389,13 @@ HardwareAccelInventory LocalRuntimeManager::probeHardwareAccel(const std::string
             if (cache.cachedInv.probed && cache.cachedExeUtf8 == exeUtf8) return cache.cachedInv;
             if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) return {};
             const bool modelLoading = (cache.activeModelLoads > 0 && platform::monotonicMs() < waitDeadline);
-            if (!cache.probing && !modelLoading) { cache.probing = true; cache.probingExeUtf8 = exeUtf8; break; }
+            if (!cache.probing && !modelLoading) { cache.probing = true; break; }
             cache.cv.wait_for(lock, std::chrono::milliseconds(30));
         }
     }
 
     HardwareAccelInventory inv;
-    inv.systemNpuNames = detectSystemNpuDevices();
+    inv.systemNpuNames = platform::detectSystemNpuDevices();
     std::string out;
     // Allow up to 8s so cold-start Metal / Vulkan shader compilation never falsely reports GPU: None.
     if (platform::runProcessCaptureOutput(exeUtf8, { "--list-devices" }, 8000, cancelFlag, out, /*applyLlamaEnv=*/true)) {
@@ -503,7 +408,6 @@ HardwareAccelInventory LocalRuntimeManager::probeHardwareAccel(const std::string
         std::lock_guard<std::mutex> lock(cache.mu);
         if (!cancelled) { cache.cachedExeUtf8 = exeUtf8; cache.cachedInv = inv; }
         cache.probing = false;
-        cache.probingExeUtf8.clear();
     }
     cache.cv.notify_all();
     return inv;

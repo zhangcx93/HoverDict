@@ -141,11 +141,7 @@ void PopupWindow::buildOfflineLayouts() {
         dw->CreateTextLayout(ph.c_str(), static_cast<UINT32>(ph.size()), dictFmt_.phonetic.Get(), maxPhW, 22.0f, &layPhonetic_);
         DWRITE_TEXT_METRICS pm{};
         if (layPhonetic_) {
-            ComPtr<IDWriteInlineObject> ellipsis;
-            if (SUCCEEDED(dw->CreateEllipsisTrimmingSign(dictFmt_.phonetic.Get(), &ellipsis)) && ellipsis) {
-                DWRITE_TRIMMING trim{ DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 };
-                layPhonetic_->SetTrimming(&trim, ellipsis.Get());
-            }
+            ui::applyEllipsisTrimming(dw, dictFmt_.phonetic.Get(), layPhonetic_.Get());
             layPhonetic_->GetMetrics(&pm);
         }
         float phMidY = phoneticY_ + ui::getOpticalMidOffset(layPhonetic_.Get(), kFontPhonetic, 0.34f);
@@ -307,13 +303,7 @@ void PopupWindow::buildParagraphLayouts() {
         if (availProvW >= 54.0f) {
             std::wstring prov = utf8ToWide(paraProviderLabel_);
             dw->CreateTextLayout(prov.c_str(), static_cast<UINT32>(prov.size()), dictFmt_.meta.Get(), availProvW, 18.0f, &layParaProvider_);
-            if (layParaProvider_) {
-                ComPtr<IDWriteInlineObject> ellipsis;
-                if (SUCCEEDED(dw->CreateEllipsisTrimmingSign(dictFmt_.meta.Get(), &ellipsis)) && ellipsis) {
-                    DWRITE_TRIMMING trim{ DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 };
-                    layParaProvider_->SetTrimming(&trim, ellipsis.Get());
-                }
-            }
+            ui::applyEllipsisTrimming(dw, dictFmt_.meta.Get(), layParaProvider_.Get());
         }
     }
 
@@ -327,14 +317,14 @@ void PopupWindow::buildParagraphLayouts() {
 
     if (!paraDisplayedUtf8_.empty()) {
         paraBodyY_ = paraBoxTopY_ + innerY;
-        paraBodyIsCjk_ = isCjkDominantUtf8(paraDisplayedUtf8_);
+        const bool paraBodyIsCjk = isCjkDominantUtf8(paraDisplayedUtf8_);
         std::wstring bodyW = utf8ToWide(paraDisplayedUtf8_);
         dw->CreateTextLayout(bodyW.c_str(), static_cast<UINT32>(bodyW.size()),
-                             paraBodyIsCjk_ ? dictFmt_.sentZh.Get() : dictFmt_.sentEn.Get(),
+                             paraBodyIsCjk ? dictFmt_.sentZh.Get() : dictFmt_.sentEn.Get(),
                              innerW, 4000.0f, &layParaBody_);
         DWRITE_TEXT_METRICS bm{};
         if (layParaBody_) layParaBody_->GetMetrics(&bm);
-        innerY += std::max(paraBodyIsCjk_ ? kLineSentZh : kLineSentEn, bm.height);
+        innerY += std::max(paraBodyIsCjk ? kLineSentZh : kLineSentEn, bm.height);
     }
 
     // Loading / empty / error status line inside box
@@ -447,12 +437,6 @@ void PopupWindow::renderParagraphContent(ID2D1RenderTarget* rt, IDWriteFactory* 
                                          paraHeaderMidY_ - ui::getOpticalMidOffset(layParaProvider_.Get(), kFontMeta, 0.35f)),
                            layParaProvider_.Get(), textMutedBr);
     }
-    if (scrollY_ > 1.5f) {
-        ComPtr<ID2D1SolidColorBrush> hdrSepBr;
-        float a = std::min(1.0f, (scrollY_ - 1.5f) / 14.0f);
-        rt->CreateSolidColorBrush(ui::withAlpha(pal.divider, a * 0.75f), &hdrSepBr);
-        rt->DrawLine(D2D1::Point2F(kPadX, stickyHeaderH_ - 0.5f), D2D1::Point2F(cardW - kPadX, stickyHeaderH_ - 0.5f), hdrSepBr.Get(), 0.75f);
-    }
 }
 
 void PopupWindow::renderFrame(bool isRetry) {
@@ -502,20 +486,18 @@ void PopupWindow::renderFrame(bool isRetry) {
     surf_.factory()->CreateRoundedRectangleGeometry(cardRR, &clipGeo);
     if (!clipLayer_) rt->CreateLayer(&clipLayer_);
     rt->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), clipGeo.Get()), clipLayer_.Get());
-    rt->SetTransform(D2D1::Matrix3x2F::Translation(pad, cardTop - scrollY_));
 
     if (paragraphMode_) {
         renderParagraphContent(rt, dw, pal, pad, cardTop, cardW, cardH,
                                textPrimaryBr.Get(), textMutedBr.Get(), accentTextBr.Get());
     } else {
-    // ---- 1) SCROLLABLE BODY (clipped strictly below the sticky top header) ----
+    // Scrollable body clipped below sticky header
     rt->SetTransform(D2D1::Matrix3x2F::Translation(pad, cardTop));
     rt->PushAxisAlignedClip(D2D1::RectF(0.0f, stickyHeaderH_, cardW, cardH), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     rt->SetTransform(D2D1::Matrix3x2F::Translation(pad, cardTop - scrollY_));
 
-    // ---- 2) OFFLINE DEFINITIONS OR NOT-FOUND STATUS HINT ----
     if (hasOfflineContent_) {
-        senseBlock_.draw(rt, kPadX, 0.0f, kPosGap, kFontBadge, kFontDef, kPosPillH, 24.0f, 11.0f, dark_, pal, hoveredToggleBlock_);
+        senseBlock_.draw(rt, kPadX, 0.0f, kFontBadge, kFontDef, kPosPillH, 24.0f, 11.0f, dark_, pal, hoveredToggleBlock_);
     } else if (layEmptyHint_ && (!hasAi_ || !ai_.ok || replacingEmptyHint_)) {
         float hintAlpha = (hasAi_ && ai_.ok && replacingEmptyHint_) ? std::max(0.0f, 1.0f - aiRevealProgress_ * 2.4f) : 1.0f;
         float hintSlideY = (hasAi_ && ai_.ok && replacingEmptyHint_) ? (-4.0f * std::min(1.0f, aiRevealProgress_ * 2.0f)) : 0.0f;
@@ -600,16 +582,16 @@ void PopupWindow::renderFrame(bool isRetry) {
     if (!visionFallbackPending_ && !wordSpeakerBtn_.empty()) {
         ui::drawSpeakerGlyph(surf_.factory(), rt, wordSpeakerBtn_, hoverWordSpeaker_, speaker_.isWordPulsing(), speakPulse_, pal);
     }
+    } // !paragraphMode_
+
+    // ---- 4) STICKY HEADER DIVIDER, SCROLL FADE CUES, SCROLLBAR & SHIMMER OVERLAY ----
+    rt->SetTransform(D2D1::Matrix3x2F::Translation(pad, cardTop));
     if (scrollY_ > 1.5f) {
         ComPtr<ID2D1SolidColorBrush> hdrSepBr;
         float a = std::min(1.0f, (scrollY_ - 1.5f) / 14.0f);
         rt->CreateSolidColorBrush(ui::withAlpha(pal.divider, a * 0.75f), &hdrSepBr);
         rt->DrawLine(D2D1::Point2F(kPadX, stickyHeaderH_ - 0.5f), D2D1::Point2F(cardW - kPadX, stickyHeaderH_ - 0.5f), hdrSepBr.Get(), 0.75f);
     }
-    } // !paragraphMode_
-
-    // ---- 4) SCROLL FADE CUES, SCROLLBAR & SHIMMER OVERLAY ----
-    rt->SetTransform(D2D1::Matrix3x2F::Translation(pad, cardTop));
     const float bodyTopY = std::max(0.0f, std::min(cardH - 20.0f, stickyHeaderH_));
     if (scrollY_ > 2.0f) {
         D2D1_GRADIENT_STOP stops[2] = {

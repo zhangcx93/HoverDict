@@ -20,20 +20,6 @@ bool endsWithI(const std::string& s, const std::string& suf) {
            toLowerAscii(s.substr(s.size() - suf.size())) == toLowerAscii(suf);
 }
 
-bool isPureInflectionStub(const DictEntry& entry) {
-    if (entry.senses.empty()) return true;
-    if (entry.senses.size() != 1 || !entry.senses[0].pos.empty()) return false;
-    const std::string& zh = entry.senses[0].zh;
-    if (zh.empty() || zh.size() > 72) return false;
-    static constexpr const char* kStubMarkers[] = {
-        "的过去式", "的过去分词", "的现在分词", "的复数", "的第三人称", "的比较级", "的最高级"
-    };
-    for (const char* m : kStubMarkers) {
-        if (zh.find(m) != std::string::npos) return true;
-    }
-    return false;
-}
-
 bool lookupBuiltinFallback(const std::string& lowerKey, DictEntry& out) {
     struct MiniItem { const char* phonetic; const char* zh; const char* tags; };
     static const std::unordered_map<std::string, MiniItem> kMini = {
@@ -243,7 +229,7 @@ DictEntry DictManager::lookup(const std::string& rawWord) const {
         DictEntry baseHit;
         if (!lookupExactAcrossDicts(*slots, lowLem, baseHit)) return;
         if (hit.tags.empty() && !baseHit.tags.empty()) hit.tags = baseHit.tags;
-        if (isPureInflectionStub(hit) && !baseHit.senses.empty()) {
+        if (isPureInflectionStubEntry(hit) && !baseHit.senses.empty()) {
             hit.senses = baseHit.senses;
             if (hit.enSenses.empty()) hit.enSenses = baseHit.enSenses;
             hit.lemma = baseHit.headword;

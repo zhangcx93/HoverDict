@@ -45,23 +45,6 @@ bool hasIpaSpecificChars(const std::string& s) {
     return false;
 }
 
-bool hasPinyinUniqueToneMark(const std::string& s) {
-    size_t pos = 0;
-    while (pos < s.size()) {
-        uint32_t cp = decodeUtf8Codepoint(s, pos);
-        // Macrons (ā ē ī ō ū ǖ), carons (ǎ ě ǐ ǒ ǔ ǚ), and toned ü (ǘ ǜ)
-        if (cp == 0x0100 || cp == 0x0101 || cp == 0x01CD || cp == 0x01CE ||
-            cp == 0x0112 || cp == 0x0113 || cp == 0x011A || cp == 0x011B ||
-            cp == 0x012A || cp == 0x012B || cp == 0x01CF || cp == 0x01D0 ||
-            cp == 0x014C || cp == 0x014D || cp == 0x01D1 || cp == 0x01D2 ||
-            cp == 0x016A || cp == 0x016B || cp == 0x01D3 || cp == 0x01D4 ||
-            (cp >= 0x01D5 && cp <= 0x01DC)) {
-            return true;
-        }
-    }
-    return false;
-}
-
 bool isPinyinVowelCp(uint32_t cp) {
     return cp == 'a' || cp == 'A' || cp == 'e' || cp == 'E' ||
            cp == 'i' || cp == 'I' || cp == 'o' || cp == 'O' ||
@@ -74,60 +57,37 @@ void appendToneMarkedCp(uint32_t cp, int tone, std::string& out) {
         return;
     }
     const int idx = tone - 1;
-    static constexpr uint32_t kLowerA[4] = { 0x0101, 0x00E1, 0x01CE, 0x00E0 }; // ā á ǎ à
-    static constexpr uint32_t kUpperA[4] = { 0x0100, 0x00C1, 0x01CD, 0x00C0 }; // Ā Á Ǎ À
-    static constexpr uint32_t kLowerE[4] = { 0x0113, 0x00E9, 0x011B, 0x00E8 }; // ē é ě è
-    static constexpr uint32_t kUpperE[4] = { 0x0112, 0x00C9, 0x011A, 0x00C8 }; // Ē É Ě È
-    static constexpr uint32_t kLowerI[4] = { 0x012B, 0x00ED, 0x01D0, 0x00EC }; // ī í ǐ ì
-    static constexpr uint32_t kUpperI[4] = { 0x012A, 0x00CD, 0x01CF, 0x00CC }; // Ī Í Ǐ Ì
-    static constexpr uint32_t kLowerO[4] = { 0x014D, 0x00F3, 0x01D2, 0x00F2 }; // ō ó ǒ ò
-    static constexpr uint32_t kUpperO[4] = { 0x014C, 0x00D3, 0x01D1, 0x00D2 }; // Ō Ó Ǒ Ò
-    static constexpr uint32_t kLowerU[4] = { 0x016B, 0x00FA, 0x01D4, 0x00F9 }; // ū ú ǔ ù
-    static constexpr uint32_t kUpperU[4] = { 0x016A, 0x00DA, 0x01D3, 0x00D9 }; // Ū Ú Ǔ Ù
-    static constexpr uint32_t kLowerV[4] = { 0x01D6, 0x01D8, 0x01DA, 0x01DC }; // ǖ ǘ ǚ ǜ
-    static constexpr uint32_t kUpperV[4] = { 0x01D5, 0x01D7, 0x01D9, 0x01DB }; // Ǖ Ǘ Ǚ Ǜ
-
-    switch (cp) {
-        case 'a':    encodeUtf8Codepoint(kLowerA[idx], out); return;
-        case 'A':    encodeUtf8Codepoint(kUpperA[idx], out); return;
-        case 'e':    encodeUtf8Codepoint(kLowerE[idx], out); return;
-        case 'E':    encodeUtf8Codepoint(kUpperE[idx], out); return;
-        case 'i':    encodeUtf8Codepoint(kLowerI[idx], out); return;
-        case 'I':    encodeUtf8Codepoint(kUpperI[idx], out); return;
-        case 'o':    encodeUtf8Codepoint(kLowerO[idx], out); return;
-        case 'O':    encodeUtf8Codepoint(kUpperO[idx], out); return;
-        case 'u':    encodeUtf8Codepoint(kLowerU[idx], out); return;
-        case 'U':    encodeUtf8Codepoint(kUpperU[idx], out); return;
-        case 0x00FC: encodeUtf8Codepoint(kLowerV[idx], out); return;
-        case 0x00DC: encodeUtf8Codepoint(kUpperV[idx], out); return;
-        case 'm':
-            if (tone == 2) { encodeUtf8Codepoint(0x1E3F, out); return; } // ḿ
-            out.push_back('m');
-            encodeUtf8Codepoint(tone == 1 ? 0x0304u : (tone == 3 ? 0x030Cu : 0x0300u), out);
-            return;
-        case 'M':
-            if (tone == 2) { encodeUtf8Codepoint(0x1E3E, out); return; } // Ḿ
-            out.push_back('M');
-            encodeUtf8Codepoint(tone == 1 ? 0x0304u : (tone == 3 ? 0x030Cu : 0x0300u), out);
-            return;
-        case 'n':
-            if (tone == 2) { encodeUtf8Codepoint(0x0144, out); return; } // ń
-            if (tone == 3) { encodeUtf8Codepoint(0x0148, out); return; } // ň
-            if (tone == 4) { encodeUtf8Codepoint(0x01F9, out); return; } // ǹ
-            out.push_back('n');
-            encodeUtf8Codepoint(0x0304u, out);
-            return;
-        case 'N':
-            if (tone == 2) { encodeUtf8Codepoint(0x0143, out); return; } // Ń
-            if (tone == 3) { encodeUtf8Codepoint(0x0147, out); return; } // Ň
-            if (tone == 4) { encodeUtf8Codepoint(0x01F8, out); return; } // Ǹ
-            out.push_back('N');
-            encodeUtf8Codepoint(0x0304u, out);
-            return;
-        default:
+    struct ToneRow { uint32_t base; uint32_t toned[4]; };
+    static constexpr ToneRow kToneTable[] = {
+        { 'a',    { 0x0101, 0x00E1, 0x01CE, 0x00E0 } }, // ā á ǎ à
+        { 'A',    { 0x0100, 0x00C1, 0x01CD, 0x00C0 } }, // Ā Á Ǎ À
+        { 'e',    { 0x0113, 0x00E9, 0x011B, 0x00E8 } }, // ē é ě è
+        { 'E',    { 0x0112, 0x00C9, 0x011A, 0x00C8 } }, // Ē É Ě È
+        { 'i',    { 0x012B, 0x00ED, 0x01D0, 0x00EC } }, // ī í ǐ ì
+        { 'I',    { 0x012A, 0x00CD, 0x01CF, 0x00CC } }, // Ī Í Ǐ Ì
+        { 'o',    { 0x014D, 0x00F3, 0x01D2, 0x00F2 } }, // ō ó ǒ ò
+        { 'O',    { 0x014C, 0x00D3, 0x01D1, 0x00D2 } }, // Ō Ó Ǒ Ò
+        { 'u',    { 0x016B, 0x00FA, 0x01D4, 0x00F9 } }, // ū ú ǔ ù
+        { 'U',    { 0x016A, 0x00DA, 0x01D3, 0x00D9 } }, // Ū Ú Ǔ Ù
+        { 0x00FC, { 0x01D6, 0x01D8, 0x01DA, 0x01DC } }, // ǖ ǘ ǚ ǜ
+        { 0x00DC, { 0x01D5, 0x01D7, 0x01D9, 0x01DB } }, // Ǖ Ǘ Ǚ Ǜ
+        { 'm',    { 0,      0x1E3F, 0,      0      } }, // ḿ
+        { 'M',    { 0,      0x1E3E, 0,      0      } }, // Ḿ
+        { 'n',    { 0,      0x0144, 0x0148, 0x01F9 } }, // ń ň ǹ
+        { 'N',    { 0,      0x0143, 0x0147, 0x01F8 } }, // Ń Ň Ǹ
+    };
+    static constexpr uint32_t kCombining[4] = { 0x0304, 0x0301, 0x030C, 0x0300 };
+    for (const auto& r : kToneTable) {
+        if (r.base != cp) continue;
+        if (r.toned[idx] != 0) {
+            encodeUtf8Codepoint(r.toned[idx], out);
+        } else {
             encodeUtf8Codepoint(cp, out);
-            return;
+            encodeUtf8Codepoint(kCombining[idx], out);
+        }
+        return;
     }
+    encodeUtf8Codepoint(cp, out);
 }
 
 // Validates whether a lowercased UTF-8 syllable base (with u:/v already normalized to ü)
@@ -344,26 +304,6 @@ std::string normalizeIpaQuirks(const std::string& s) {
     return out;
 }
 
-bool isPureInflectionStubEntry(const DictEntry& entry) {
-    if (entry.senses.empty()) return true;
-    if (entry.senses.size() != 1 || !entry.senses[0].pos.empty()) return false;
-    const std::string& zh = entry.senses[0].zh;
-    if (zh.empty() || zh.size() > 72) return false;
-    static constexpr const char* kStubMarkers[] = {
-        "\xE7\x9A\x84\xE8\xBF\x87\xE5\x8E\xBB\xE5\xBC\x8F",         // 的过去式
-        "\xE7\x9A\x84\xE8\xBF\x87\xE5\x8E\xBB\xE5\x88\x86\xE8\xAF\x8D", // 的过去分词
-        "\xE7\x9A\x84\xE7\x8E\xB0\xE5\x9C\xA8\xE5\x88\x86\xE8\xAF\x8D", // 的现在分词
-        "\xE7\x9A\x84\xE5\xA4\x8D\xE6\x95\xB0",                     // 的复数
-        "\xE7\x9A\x84\xE7\xAC\xAC\xE4\xB8\x89\xE4\xBA\xBA\xE7\xA7\xB0", // 的第三人称
-        "\xE7\x9A\x84\xE6\xAF\x94\xE8\xBE\x83\xE7\xBA\xA7",         // 的比较级
-        "\xE7\x9A\x84\xE6\x9C\x80\xE9\xAB\x98\xE7\xBA\xA7"          // 的最高级
-    };
-    for (const char* m : kStubMarkers) {
-        if (zh.find(m) != std::string::npos) return true;
-    }
-    return false;
-}
-
 std::string stripForDedupCompare(const std::string& s) {
     // Take part before parenthetical explanation '(' or '（'
     size_t cut = s.size();
@@ -411,6 +351,42 @@ bool isAlphanumericCodeWord(const std::string& word) {
 }
 
 } // namespace
+
+bool hasPinyinUniqueToneMark(const std::string& s) {
+    size_t pos = 0;
+    while (pos < s.size()) {
+        uint32_t cp = decodeUtf8Codepoint(s, pos);
+        if (cp == 0x0100 || cp == 0x0101 || cp == 0x01CD || cp == 0x01CE ||
+            cp == 0x0112 || cp == 0x0113 || cp == 0x011A || cp == 0x011B ||
+            cp == 0x012A || cp == 0x012B || cp == 0x01CF || cp == 0x01D0 ||
+            cp == 0x014C || cp == 0x014D || cp == 0x01D1 || cp == 0x01D2 ||
+            cp == 0x016A || cp == 0x016B || cp == 0x01D3 || cp == 0x01D4 ||
+            (cp >= 0x01D5 && cp <= 0x01DC)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool isPureInflectionStubEntry(const DictEntry& entry) {
+    if (entry.senses.empty()) return true;
+    if (entry.senses.size() != 1 || !entry.senses[0].pos.empty()) return false;
+    const std::string& zh = entry.senses[0].zh;
+    if (zh.empty() || zh.size() > 72) return false;
+    static constexpr const char* kStubMarkers[] = {
+        "\xE7\x9A\x84\xE8\xBF\x87\xE5\x8E\xBB\xE5\xBC\x8F",         // 的过去式
+        "\xE7\x9A\x84\xE8\xBF\x87\xE5\x8E\xBB\xE5\x88\x86\xE8\xAF\x8D", // 的过去分词
+        "\xE7\x9A\x84\xE7\x8E\xB0\xE5\x9C\xA8\xE5\x88\x86\xE8\xAF\x8D", // 的现在分词
+        "\xE7\x9A\x84\xE5\xA4\x8D\xE6\x95\xB0",                     // 的复数
+        "\xE7\x9A\x84\xE7\xAC\xAC\xE4\xB8\x89\xE4\xBA\xBA\xE7\xA7\xB0", // 的第三人称
+        "\xE7\x9A\x84\xE6\xAF\x94\xE8\xBE\x83\xE7\xBA\xA7",         // 的比较级
+        "\xE7\x9A\x84\xE6\x9C\x80\xE9\xAB\x98\xE7\xBA\xA7"          // 的最高级
+    };
+    for (const char* m : kStubMarkers) {
+        if (zh.find(m) != std::string::npos) return true;
+    }
+    return false;
+}
 
 std::string convertNumberedPinyinToToneMarks(const std::string& input, bool chineseContext) {
     std::string s = trimAscii(input);

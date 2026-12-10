@@ -64,7 +64,6 @@ private:
 
     bool boxVisible_ = false;
     bool dark_ = true;
-    RectI activeRect_{};
     RectI pendingRect_{};
     bool hasPendingRender_ = false;
     bool throttleTimerRunning_ = false;
@@ -74,7 +73,6 @@ private:
     bool snipActive_ = false;
     bool snipDragging_ = false;
     POINT snipStart_{};
-    UiLang snipLang_ = UiLang::En;
 };
 
 } // namespace hoverdict

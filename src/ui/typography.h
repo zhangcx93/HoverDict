@@ -22,8 +22,7 @@ enum class TextWeight : uint8_t {
 constexpr size_t kTextWeightCount = static_cast<size_t>(TextWeight::Count);
 
 enum class TextRole : uint8_t {
-    BigMetric = 0,
-    Title,
+    Title = 0,
     CardTitle,
     Body,
     BodyWrap,
@@ -47,7 +46,6 @@ struct TextRoleSpec {
 };
 
 inline constexpr std::array<TextRoleSpec, kTextRoleCount> kTextRoleSpecs = {{
-    { TextRole::BigMetric,   FontSlot::Display, 22.0f, false,  0.0f, false, TextWeight::Semibold },
     { TextRole::Title,       FontSlot::Display, 17.0f, false,  0.0f, true,  TextWeight::Semibold },
     { TextRole::CardTitle,   FontSlot::Display, 14.0f, false,  0.0f, true,  TextWeight::Semibold },
     { TextRole::Body,        FontSlot::Ui,      12.5f, false,  0.0f, true,  TextWeight::Regular  },
@@ -105,7 +103,6 @@ constexpr bool sameMetrics(TextStyle a, TextStyle b) {
 
 namespace text {
 
-constexpr TextStyle bigMetric() { return { TextRole::BigMetric, TextWeight::Semibold }; }
 constexpr TextStyle title()     { return { TextRole::Title,     TextWeight::Semibold }; }
 constexpr TextStyle cardTitle() { return { TextRole::CardTitle, TextWeight::Semibold }; }
 constexpr TextStyle subtitle()  { return { TextRole::Subtitle,  TextWeight::Regular  }; }

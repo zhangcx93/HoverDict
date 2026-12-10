@@ -289,13 +289,9 @@ bool SettingsWindow::handleAiSetupAction(const ClickTarget& ct) {
         case ACT_OPEN_TRANS_DROP:  openDropdown(DropdownKind::TranslateModel, aiLay_.fTranslatePicker.control); return true;
 
         case ACT_TOGGLE_EXT_VISION:
-            extVisionOn_ = !extVisionOn_;
-            footerNotice_.clear();
-            InvalidateRect(hwnd_, nullptr, FALSE);
-            return true;
-
         case ACT_TOGGLE_CLOUD_VISION:
-            cloudVisionOn_ = !cloudVisionOn_;
+            (ct.kind == ACT_TOGGLE_EXT_VISION ? extVisionOn_ : cloudVisionOn_) =
+                !(ct.kind == ACT_TOGGLE_EXT_VISION ? extVisionOn_ : cloudVisionOn_);
             footerNotice_.clear();
             InvalidateRect(hwnd_, nullptr, FALSE);
             return true;
@@ -306,17 +302,27 @@ bool SettingsWindow::handleAiSetupAction(const ClickTarget& ct) {
             triggerProviderTestConnection();
             return true;
 
-        case ACT_EXT_PRESET: {
-            const auto& ep = externalPresets();
-            if (ct.index >= 0 && ct.index < static_cast<int>(ep.size())) {
+        case ACT_EXT_PRESET:
+        case ACT_CLOUD_PRESET: {
+            const bool isExt = (ct.kind == ACT_EXT_PRESET);
+            const auto& presets = isExt ? externalPresets() : cloudPresets();
+            if (ct.index >= 0 && ct.index < static_cast<int>(presets.size())) {
                 bool prev = suppressEditChange_;
                 suppressEditChange_ = true;
-                ui::setEditTextUtf8(edExtEndpoint_, ep[ct.index].endpoint);
-                if (ep[ct.index].model[0] != '\0') ui::setEditTextUtf8(edExtModel_, ep[ct.index].model);
+                ui::setEditTextUtf8(isExt ? edExtEndpoint_ : edCloudEndpoint_, presets[ct.index].endpoint);
+                if (!isExt || presets[ct.index].model[0] != '\0') {
+                    ui::setEditTextUtf8(isExt ? edExtModel_ : edCloudModel_, presets[ct.index].model);
+                }
                 suppressEditChange_ = prev;
-                saveExternalEditsToConfig();
-                externalStatusText_.clear();
-                externalStatusKind_ = 0;
+                if (isExt) {
+                    saveExternalEditsToConfig();
+                    externalStatusText_.clear();
+                    externalStatusKind_ = 0;
+                } else {
+                    saveCloudEditsToConfig();
+                    cloudStatusText_.clear();
+                    cloudStatusKind_ = 0;
+                }
                 footerNotice_.clear();
                 InvalidateRect(hwnd_, nullptr, FALSE);
             }
@@ -324,23 +330,6 @@ bool SettingsWindow::handleAiSetupAction(const ClickTarget& ct) {
         }
 
         case ACT_EXT_AUTO_DETECT: triggerExternalAutoDetect(); return true;
-
-        case ACT_CLOUD_PRESET: {
-            const auto& cp = cloudPresets();
-            if (ct.index >= 0 && ct.index < static_cast<int>(cp.size())) {
-                bool prev = suppressEditChange_;
-                suppressEditChange_ = true;
-                ui::setEditTextUtf8(edCloudEndpoint_, cp[ct.index].endpoint);
-                ui::setEditTextUtf8(edCloudModel_, cp[ct.index].model);
-                suppressEditChange_ = prev;
-                saveCloudEditsToConfig();
-                cloudStatusText_.clear();
-                cloudStatusKind_ = 0;
-                footerNotice_.clear();
-                InvalidateRect(hwnd_, nullptr, FALSE);
-            }
-            return true;
-        }
 
         default: return false;
     }

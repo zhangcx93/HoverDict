@@ -1,6 +1,7 @@
 #include "capture/win/screen_capture_win.h"
 #include "capture/win/screen_context_win.h"
 #include "common/log.h"
+#include "platform/win/win32_window_utils.h"
 
 #include <algorithm>
 #include <cmath>
@@ -46,26 +47,11 @@ bool isAllBlackBgra(const std::vector<uint8_t>& bgra) {
     return true;
 }
 
-bool isHoverDictOverlayClass(HWND hwnd) {
-    if (!hwnd) return false;
-    wchar_t cls[96]{};
-    if (GetClassNameW(hwnd, cls, static_cast<int>(std::size(cls))) <= 0) return false;
-    return wcscmp(cls, L"HoverDict_PopupCardWnd") == 0 ||
-           wcscmp(cls, L"HoverDict_WordHighlightWnd") == 0 ||
-           wcscmp(cls, L"HoverDict_ControllerWnd") == 0;
-}
-
 HWND findCapturableRootWindowAtPoint(POINT pt) {
     HWND target = WindowFromPoint(pt);
     if (HWND root = target ? GetAncestor(target, GA_ROOT) : nullptr) target = root;
-    if (target && isHoverDictOverlayClass(target)) {
-        HWND found = nullptr;
-        for (HWND walk = GetWindow(target, GW_HWNDNEXT); walk; walk = GetWindow(walk, GW_HWNDNEXT)) {
-            if (!IsWindowVisible(walk) || IsIconic(walk) || isHoverDictOverlayClass(walk)) continue;
-            RECT wr{};
-            if (GetWindowRect(walk, &wr) && PtInRect(&wr, pt)) { found = walk; break; }
-        }
-        target = found;
+    if (target && platform::win32::isHoverDictOverlayWindow(target)) {
+        target = platform::win32::findWindowBelowHoverDict(target, pt, true, false, false, false);
     }
     return target;
 }
@@ -478,34 +464,46 @@ bool ScreenCapture::captureWindowFallback(int cursorX, int cursorY, const RectI&
     return true;
 }
 
-bool ScreenCapture::captureAroundCursor(int cursorX, int cursorY, CapturedImage& outImg) {
+bool ScreenCapture::captureMonitorRoi(HMONITOR hMon, int focusX, int focusY,
+                                      const RectI* explicitRegion, CapturedImage& outImg) {
     std::lock_guard<std::mutex> lock(mu_);
     uint64_t g = invalidGen_.load(std::memory_order_acquire);
     if (g != appliedGen_) { releaseDuplicator(true); appliedGen_ = g; }
 
-    HMONITOR hMon = MonitorFromPoint(POINT{ cursorX, cursorY }, MONITOR_DEFAULTTONEAREST);
     MONITORINFOEXW mi{};
     mi.cbSize = sizeof(mi);
     if (!GetMonitorInfoW(hMon, &mi)) return false;
 
-    uint32_t dpi = queryMonitorDpi(hMon);
-    float dpiScale = static_cast<float>(dpi) / 96.0f;
+    const uint32_t dpi = platform::win32::queryMonitorDpi(hMon);
+    const float dpiScale = static_cast<float>(dpi) / 96.0f;
 
     outImg = CapturedImage{};
-    outImg.cursorX = cursorX;
-    outImg.cursorY = cursorY;
+    outImg.cursorX = focusX;
+    outImg.cursorY = focusY;
     outImg.dpi = dpi;
     outImg.monitorRect = { mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right, mi.rcMonitor.bottom };
     outImg.workRect = { mi.rcWork.left, mi.rcWork.top, mi.rcWork.right, mi.rcWork.bottom };
     outImg.isFullscreenApp = detectFullscreenOnMonitor(hMon, mi.rcMonitor);
     outImg.foregroundHwnd = reinterpret_cast<uintptr_t>(GetForegroundWindow());
-    captureScreenContextAtCursor(cursorX, cursorY, outImg.monitorRect, outImg.isFullscreenApp,
+    captureScreenContextAtCursor(focusX, focusY, outImg.monitorRect, outImg.isFullscreenApp,
                                  outImg.context, &outImg.targetRootHwnd);
 
-    RectI roi = clampAndRebalanceRect(cursorX, cursorY,
-                                      static_cast<int>(840.0f * dpiScale),
-                                      static_cast<int>(480.0f * dpiScale),
-                                      outImg.monitorRect);
+    RectI roi{};
+    if (explicitRegion) {
+        const int padPx = static_cast<int>(std::round(4.0f * std::max(1.0f, dpiScale)));
+        roi = {
+            std::max(outImg.monitorRect.left,   explicitRegion->left - padPx),
+            std::max(outImg.monitorRect.top,    explicitRegion->top - padPx),
+            std::min(outImg.monitorRect.right,  explicitRegion->right + padPx),
+            std::min(outImg.monitorRect.bottom, explicitRegion->bottom + padPx)
+        };
+        if (roi.empty()) return false;
+    } else {
+        roi = clampAndRebalanceRect(focusX, focusY,
+                                    static_cast<int>(840.0f * dpiScale),
+                                    static_cast<int>(480.0f * dpiScale),
+                                    outImg.monitorRect);
+    }
 
     auto markDxgi = [&](CapturedImage& img) {
         img.capturedViaDxgi = true;
@@ -539,7 +537,7 @@ bool ScreenCapture::captureAroundCursor(int cursorX, int cursorY, CapturedImage&
             CapturedImage fbImg = outImg;
             fbImg.bgra.clear(); fbImg.width = 0; fbImg.height = 0;
             if (!preferDxgi && tryDxgiCapture()) return true;
-            if (captureWindowFallback(cursorX, cursorY, roi, fbImg) && !isAllBlackBgra(fbImg.bgra)) {
+            if (captureWindowFallback(focusX, focusY, roi, fbImg) && !isAllBlackBgra(fbImg.bgra)) {
                 outImg = std::move(fbImg);
                 return true;
             }
@@ -549,89 +547,20 @@ bool ScreenCapture::captureAroundCursor(int cursorX, int cursorY, CapturedImage&
 
     if (!preferDxgi && tryDxgiCapture()) return true;
     if (tryCopyRecentCachedFullscreenFrame(roi, outImg)) { markDxgi(outImg); return true; }
-    return captureWindowFallback(cursorX, cursorY, roi, outImg);
+    return captureWindowFallback(focusX, focusY, roi, outImg);
+}
+
+bool ScreenCapture::captureAroundCursor(int cursorX, int cursorY, CapturedImage& outImg) {
+    HMONITOR hMon = MonitorFromPoint(POINT{ cursorX, cursorY }, MONITOR_DEFAULTTONEAREST);
+    return captureMonitorRoi(hMon, cursorX, cursorY, nullptr, outImg);
 }
 
 bool ScreenCapture::captureRegion(const RectI& regionRect, CapturedImage& outImg) {
     if (regionRect.empty()) return false;
-    std::lock_guard<std::mutex> lock(mu_);
-    uint64_t g = invalidGen_.load(std::memory_order_acquire);
-    if (g != appliedGen_) { releaseDuplicator(true); appliedGen_ = g; }
-
     RECT winRect{ regionRect.left, regionRect.top, regionRect.right, regionRect.bottom };
     HMONITOR hMon = MonitorFromRect(&winRect, MONITOR_DEFAULTTONEAREST);
-    MONITORINFOEXW mi{};
-    mi.cbSize = sizeof(mi);
-    if (!GetMonitorInfoW(hMon, &mi)) return false;
-
-    const int cx = (regionRect.left + regionRect.right) / 2;
-    const int cy = (regionRect.top + regionRect.bottom) / 2;
-    const uint32_t dpi = queryMonitorDpi(hMon);
-    const float dpiScale = std::max(1.0f, static_cast<float>(dpi) / 96.0f);
-    const int padPx = static_cast<int>(std::round(4.0f * dpiScale));
-
-    outImg = CapturedImage{};
-    outImg.cursorX = cx;
-    outImg.cursorY = cy;
-    outImg.dpi = dpi;
-    outImg.monitorRect = { mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right, mi.rcMonitor.bottom };
-    outImg.workRect = { mi.rcWork.left, mi.rcWork.top, mi.rcWork.right, mi.rcWork.bottom };
-    outImg.isFullscreenApp = detectFullscreenOnMonitor(hMon, mi.rcMonitor);
-    outImg.foregroundHwnd = reinterpret_cast<uintptr_t>(GetForegroundWindow());
-    captureScreenContextAtCursor(cx, cy, outImg.monitorRect, outImg.isFullscreenApp,
-                                 outImg.context, &outImg.targetRootHwnd);
-
-    RectI roi{
-        std::max(outImg.monitorRect.left,   regionRect.left - padPx),
-        std::max(outImg.monitorRect.top,    regionRect.top - padPx),
-        std::min(outImg.monitorRect.right,  regionRect.right + padPx),
-        std::min(outImg.monitorRect.bottom, regionRect.bottom + padPx)
-    };
-    if (roi.empty()) return false;
-
-    auto markDxgi = [&](CapturedImage& img) {
-        img.capturedViaDxgi = true;
-        img.capturedHdr = (cachedFormat_ == DXGI_FORMAT_R16G16B16A16_FLOAT);
-    };
-    std::wstring devName(mi.szDevice);
-    const bool preferDxgi = outImg.isFullscreenApp || isMonitorHdr(devName);
-
-    auto tryDxgiCapture = [&]() -> bool {
-        for (int attempt = 0; attempt < 2; ++attempt) {
-            if (!ensureDuplicatorForMonitor(hMon, devName)) break;
-            if (tryCaptureDxgi(roi, outImg)) { markDxgi(outImg); return true; }
-            if (duplication_) break;
-        }
-        return false;
-    };
-
-    if (preferDxgi && tryDxgiCapture()) return true;
-
-    if (captureBitBlt(roi, outImg)) {
-        if (!isAllBlackBgra(outImg.bgra)) return true;
-        if (outImg.isFullscreenApp) {
-            CapturedImage cachedImg = outImg;
-            cachedImg.bgra.clear(); cachedImg.width = 0; cachedImg.height = 0;
-            if (tryCopyRecentCachedFullscreenFrame(roi, cachedImg)) {
-                markDxgi(cachedImg);
-                outImg = std::move(cachedImg);
-                return true;
-            }
-        } else {
-            CapturedImage fbImg = outImg;
-            fbImg.bgra.clear(); fbImg.width = 0; fbImg.height = 0;
-            if (!preferDxgi && tryDxgiCapture()) return true;
-            if (captureWindowFallback(cx, cy, roi, fbImg) && !isAllBlackBgra(fbImg.bgra)) {
-                outImg = std::move(fbImg);
-                return true;
-            }
-        }
-        return true;
-    }
-
-    if (!preferDxgi && tryDxgiCapture()) return true;
-    if (tryCopyRecentCachedFullscreenFrame(roi, outImg)) { markDxgi(outImg); return true; }
-    return captureWindowFallback(cx, cy, roi, outImg);
+    return captureMonitorRoi(hMon, (regionRect.left + regionRect.right) / 2,
+                             (regionRect.top + regionRect.bottom) / 2, &regionRect, outImg);
 }
 
 bool ScreenCapture::tryCaptureFreshPatchDxgi(const RectI& patchRect, CapturedImage& outPatch, bool& outUnchanged) {

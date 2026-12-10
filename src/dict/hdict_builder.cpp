@@ -184,9 +184,7 @@ bool writeHdictFile(const std::wstring& outPath, const std::string& dictName,
     }
     if (!flushBlock()) return false;
 
-    std::error_code ec;
-    fs::path targetPath = fsPathFromWide(outPath);
-    if (targetPath.has_parent_path()) fs::create_directories(targetPath.parent_path(), ec);
+    ensureParentDirExists(fsPathFromWide(outPath));
 
     std::wstring tmpPath = outPath + L".tmp";
     std::ofstream ofs(fsPathFromWide(tmpPath), std::ios::binary | std::ios::trunc);
@@ -346,14 +344,6 @@ bool buildHdictFromCedictText(const std::string& utf8Text, const std::wstring& o
         if (trad != simp) pushEntry(trad, simp);
     }
     return writeHdictFile(outHdictPath, "CC-CEDICT", std::move(entries), outError);
-}
-
-bool decompressGzipBuffer(const std::vector<uint8_t>& gzData, std::string& outText, std::string& outError) {
-    outText.clear();
-    std::vector<uint8_t> raw;
-    if (!inflateGzipRaw(gzData.data(), gzData.size(), raw, &outError)) return false;
-    outText.assign(reinterpret_cast<const char*>(raw.data()), raw.size());
-    return true;
 }
 
 } // namespace hoverdict

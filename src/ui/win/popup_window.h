@@ -67,16 +67,10 @@ public:
     HWND hwnd() const { return hwnd_; }
 
     RectI visibleCardScreenRect() const;
-    RectI anchorWordScreenRect() const { return wordRect_; }
     void handleWheelDelta(int wheelDelta);
 
     // QA / diagnostic helpers
     void finishAnimationsNow();
-    void setScrollImmediate(float scrollDip);
-    float currentCardHeightDip() const { return currentCardH_; }
-    float maxScrollDip() const { return maxScrollY_; }
-    float offlineHeightDip() const { return offlineContentH_; }
-    float totalHeightDip() const { return totalContentH_; }
     std::string displayedHeadword() const { return dict_.headword.empty() ? dict_.queriedWord : dict_.headword; }
     std::string displayedPhonetic() const;
     std::string displayedLemma() const { return dict_.lemma; }
@@ -90,16 +84,10 @@ public:
     bool setSentenceHoverAlignmentForQa(size_t alignIdx, ui::SentenceSide side);
     void clearSentenceHoverForQa();
     std::string clickSentenceWordForQa(size_t alignIdx, ui::SentenceSide side);
-    std::string displayedContextMeaning() const { return ai_.contextMeaning; }
     bool hasOfflineContent() const { return hasOfflineContent_; }
     bool isVisionFallbackPending() const { return visionFallbackPending_; }
-    bool isWordSpeaking() const { return speaker_.isWordPulsing(); }
-    bool isSentenceSpeaking() const { return speaker_.isSentencePulsing(); }
-    bool isSentenceSpeakActive() const { return speaker_.isSentenceActive(); }
-    bool isParagraphMode() const { return paragraphMode_; }
     bool isStreamingParagraph() const { return paragraphMode_ && (aiPending_ || paraDisplayedUtf8_.size() < paraReceivedUtf8_.size()); }
     const std::string& displayedParagraphText() const { return paraDisplayedUtf8_; }
-    const std::string& receivedParagraphText() const { return paraReceivedUtf8_; }
     bool saveCardSnapshotPng(const std::wstring& path, uint32_t backdropRgb = 0x262B36) const;
 
 private:
@@ -109,9 +97,14 @@ private:
     void rebuildTextFormats(UiLang uiLang);
     void notifyStateChanged(bool isNewShow = false);
 
+    void beginPresent(uint64_t requestId, const AppConfig& cfg, bool paragraphMode);
+    void commitPresent(float initialContentH, bool forceZeroScroll = false);
     void presentPopup(uint64_t requestId, const DictEntry& entry, const OcrHit& ocrHit,
                       const CapturedImage& capInfo, const AppConfig& cfg,
                       bool aiPending, bool visionFallback);
+    void reconcileHeightToContent(bool rebuildAll);
+    void triggerCopiedToast();
+    bool anyHoverActive() const;
     void toggleLemmaView();
     void toggleDictBlockExpand(size_t blockIndex);
     void startAnimTimer();
@@ -214,7 +207,6 @@ private:
     bool paraError_ = false;
     bool streamingHeightLerp_ = false;
     bool hoverParaCopy_ = false;
-    bool paraBodyIsCjk_ = false;
     std::string paraReceivedUtf8_;
     std::string paraDisplayedUtf8_;
     std::string paraProviderLabel_;

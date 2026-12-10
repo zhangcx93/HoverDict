@@ -1,0 +1,656 @@
+#include "ai/ai_internal.h"
+#include "ai/http_client.h"
+#include "common/json_lite.h"
+#include "common/log.h"
+#include "common/utf8.h"
+#include "platform/platform.h"
+
+#include <algorithm>
+#include <cstring>
+
+namespace hoverdict {
+namespace ai_detail {
+
+namespace {
+
+bool isLocalConnectionReset(bool isLocal, const HttpResponse& resp) {
+    return isLocal && resp.statusCode == 0 && resp.error.find("connection reset") != std::string::npos;
+}
+
+bool isTransientFailure(const HttpResponse& resp, const std::atomic<bool>* cancelFlag) {
+    if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) return false;
+    if (resp.error == "Cancelled") return false;
+    if (resp.statusCode == 0) return true;
+    return resp.statusCode == 429 || resp.statusCode == 500 ||
+           resp.statusCode == 502 || resp.statusCode == 503 || resp.statusCode == 504;
+}
+
+bool sleepInterruptibleMs(int ms, const std::atomic<bool>* cancelFlag) {
+    const uint64_t endTick = platform::monotonicMs() + static_cast<uint64_t>(std::max(0, ms));
+    while (platform::monotonicMs() < endTick) {
+        if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) return false;
+        uint64_t rem = endTick - platform::monotonicMs();
+        platform::sleepMs(static_cast<uint32_t>(std::min<uint64_t>(20, rem)));
+    }
+    return !(cancelFlag && cancelFlag->load(std::memory_order_relaxed));
+}
+
+bool parseChatResponse(CloudConnectorKind kind,
+                       const std::string& body,
+                       std::string& outText,
+                       std::string& outUsage,
+                       std::string& outErr,
+                       bool* outThinkingConsumed = nullptr,
+                       bool* outTruncated = nullptr,
+                       std::string* outFinishReason = nullptr) {
+    if (kind == CloudConnectorKind::GeminiNative) {
+        return parseGeminiNativeResponse(body, outText, outUsage, outErr,
+                                         outThinkingConsumed, outTruncated, outFinishReason);
+    }
+    if (kind == CloudConnectorKind::OllamaNative) {
+        return parseOllamaNativeResponse(body, outText, outUsage, outErr,
+                                         outThinkingConsumed, outTruncated, outFinishReason);
+    }
+    return parseOpenAiChatResponse(body, outText, outUsage, outErr,
+                                   outThinkingConsumed, outTruncated, outFinishReason);
+}
+
+struct ConnectorCallContext {
+    std::string normEp;
+    CloudConnectorKind kind = CloudConnectorKind::GenericOpenAi;
+    bool isLocal = false;
+    bool explicitOllamaNativeUrl = false;
+    bool hasImg = false;
+    std::string capKey;
+    EndpointCapFlags caps;
+    std::string targetUrl;
+    std::string bearerTok;
+    std::string extraHdrs;
+
+    bool init(const ChatCallRequest& req, bool streaming, std::string& outErr) {
+        normEp = normalizeEndpointUrl(req.endpoint);
+        if (normEp.empty()) { outErr = "Endpoint URL is empty"; return false; }
+
+        kind = detectCloudConnector(normEp);
+        isLocal = isLocalEndpointUrl(normEp);
+        capKey = makeEndpointCapKey(normEp, req.model);
+        caps = getEndpointCapFlags(capKey);
+
+        if (kind == CloudConnectorKind::OllamaNative && !caps.fallbackToOpenAi && !caps.ollamaShowProbed) {
+            probeOllamaModelCapabilities(normEp, req.model, req.apiKey, req.cancelFlag);
+            caps = getEndpointCapFlags(capKey);
+        }
+        if (kind == CloudConnectorKind::OllamaNative && caps.fallbackToOpenAi) {
+            kind = CloudConnectorKind::GenericOpenAi;
+        }
+
+        const std::string lowOrigPath = parseEndpointUrl(normEp).pathLower;
+        explicitOllamaNativeUrl = (lowOrigPath.find("/api/chat") != std::string::npos ||
+                                   lowOrigPath.find("/api/generate") != std::string::npos);
+        hasImg = (req.jpegImage && !req.jpegImage->empty());
+        refreshTargetUrl(req, streaming);
+        bearerTok = (kind == CloudConnectorKind::GeminiNative) ? std::string{} : req.apiKey;
+        extraHdrs = (kind == CloudConnectorKind::GeminiNative && !req.apiKey.empty())
+            ? ("x-goog-api-key: " + req.apiKey + "\r\n") : std::string{};
+        return true;
+    }
+
+    void refreshTargetUrl(const ChatCallRequest& req, bool streaming) {
+        if (kind == CloudConnectorKind::GeminiNative) {
+            targetUrl = streaming ? buildGeminiNativeStreamUrl(normEp, req.model)
+                                  : buildGeminiNativeUrl(normEp, req.model);
+        } else if (kind == CloudConnectorKind::OllamaNative) {
+            targetUrl = buildOllamaNativeUrl(normEp);
+        } else {
+            targetUrl = normalizeOpenAiChatUrl(normEp);
+        }
+    }
+
+    bool shouldSendOllamaThink(const std::string& model, bool forceThinkOff = false) const {
+        if (caps.omitReasoningEffort) return false;
+        if (forceThinkOff) return true;
+        return caps.ollamaShowProbed ? caps.ollamaSupportsThinking : isLikelyThinkingModelName(model);
+    }
+
+    bool shouldFallbackOllama404(const HttpResponse& resp) const {
+        return kind == CloudConnectorKind::OllamaNative && !explicitOllamaNativeUrl &&
+               (resp.statusCode == 404 || resp.statusCode == 405) &&
+               toLowerAscii(resp.body).find("model") == std::string::npos;
+    }
+
+    void switchToOpenAiFallback(const ChatCallRequest& req, bool streaming) {
+        caps.fallbackToOpenAi = true;
+        updateEndpointCapFlags(capKey, [](EndpointCapFlags& f) { f.fallbackToOpenAi = true; });
+        kind = CloudConnectorKind::GenericOpenAi;
+        refreshTargetUrl(req, streaming);
+    }
+
+    bool handleVisionRejection(const HttpResponse& resp, const std::string& streamErr, ChatCallResponse& out) const {
+        if (!hasImg) return false;
+        const bool rejected = isVisionRejectionError(resp.statusCode, resp.body) ||
+                              (!streamErr.empty() && isVisionRejectionError(500, streamErr));
+        if (!rejected) return false;
+        updateEndpointCapFlags(capKey, [](EndpointCapFlags& f) { f.omitVision = true; });
+        out.visionRejected = true;
+        out.error = !streamErr.empty() ? streamErr : extractApiErrorMessage(resp.statusCode, resp.body);
+        return true;
+    }
+
+    // Surgical + stepwise 400/422 downgrade shared by non-stream and stream paths.
+    bool tryDowngradeOn4xx(const ChatCallRequest& req,
+                           const std::string& lowBody,
+                           bool allowSchemaDowngrade,
+                           bool forceOllamaThinkOff,
+                           const char*& forceOaiReasoning) {
+        auto mark = [&](auto fn) { fn(caps); updateEndpointCapFlags(capKey, fn); return true; };
+
+        if (kind == CloudConnectorKind::GeminiNative) {
+            if (!caps.omitReasoningEffort && lowBody.find("thinking") != std::string::npos) {
+                return mark([](EndpointCapFlags& f) { f.omitReasoningEffort = true; });
+            }
+            if (!caps.omitMediaResolution &&
+                (lowBody.find("mediaresolution") != std::string::npos || lowBody.find("media_resolution") != std::string::npos)) {
+                return mark([](EndpointCapFlags& f) { f.omitMediaResolution = true; });
+            }
+            if (allowSchemaDowngrade && !caps.omitJsonSchema && req.schema != AiJsonSchemaKind::None &&
+                (lowBody.find("schema") != std::string::npos || lowBody.find("propertyordering") != std::string::npos)) {
+                return mark([](EndpointCapFlags& f) { f.omitJsonSchema = true; });
+            }
+            if (!caps.omitReasoningEffort) return mark([](EndpointCapFlags& f) { f.omitReasoningEffort = true; });
+            if (!caps.omitMediaResolution && hasImg) return mark([](EndpointCapFlags& f) { f.omitMediaResolution = true; });
+            if (allowSchemaDowngrade && !caps.omitJsonSchema &&
+                req.schema != AiJsonSchemaKind::None && req.schema != AiJsonSchemaKind::GenericJson) {
+                return mark([](EndpointCapFlags& f) { f.omitJsonSchema = true; });
+            }
+            return false;
+        }
+        if (kind == CloudConnectorKind::OllamaNative) {
+            const bool sendingThink = shouldSendOllamaThink(req.model, forceOllamaThinkOff);
+            if (sendingThink && (!allowSchemaDowngrade || lowBody.find("think") != std::string::npos)) {
+                return mark([](EndpointCapFlags& f) { f.omitReasoningEffort = true; });
+            }
+            if (allowSchemaDowngrade && !caps.omitJsonSchema &&
+                req.schema != AiJsonSchemaKind::None && req.schema != AiJsonSchemaKind::GenericJson) {
+                return mark([](EndpointCapFlags& f) { f.omitJsonSchema = true; });
+            }
+            if (allowSchemaDowngrade && !caps.omitResponseFormat && req.schema != AiJsonSchemaKind::None) {
+                return mark([](EndpointCapFlags& f) { f.omitResponseFormat = true; });
+            }
+            if (sendingThink) return mark([](EndpointCapFlags& f) { f.omitReasoningEffort = true; });
+            return false;
+        }
+
+        const bool sentReasoning = !caps.omitReasoningEffort &&
+            ((forceOaiReasoning && forceOaiReasoning[0] != '\0') || !chooseDefaultReasoningEffort(normEp, req.model).empty());
+        if (sentReasoning) {
+            forceOaiReasoning = nullptr;
+            return mark([](EndpointCapFlags& f) { f.omitReasoningEffort = true; });
+        }
+        if (allowSchemaDowngrade &&
+            (kind == CloudConnectorKind::OpenAiNative || (kind == CloudConnectorKind::GenericOpenAi && isLocal)) &&
+            !caps.omitJsonSchema && req.schema != AiJsonSchemaKind::None && req.schema != AiJsonSchemaKind::GenericJson) {
+            return mark([](EndpointCapFlags& f) { f.omitJsonSchema = true; });
+        }
+        if (allowSchemaDowngrade && !caps.omitResponseFormat && req.schema != AiJsonSchemaKind::None) {
+            return mark([](EndpointCapFlags& f) { f.omitResponseFormat = true; });
+        }
+        return false;
+    }
+};
+
+} // namespace
+
+ChatCallResponse executeChatCompletion(const ChatCallRequest& req) {
+    ChatCallResponse out;
+    ConnectorCallContext ctx;
+    if (!ctx.init(req, false, out.error)) return out;
+
+    bool forceOllamaThinkOff = false;
+    const char* forceOaiReasoning = nullptr;
+    int minOutputTokens = (ctx.kind == CloudConnectorKind::OllamaNative && isOllamaMandatoryLowThinkModel(req.model))
+        ? std::max(req.maxTokens, 1536) : 0;
+
+    auto buildBody = [&]() -> std::string {
+        if (ctx.kind == CloudConnectorKind::GeminiNative) {
+            return buildGeminiNativePayload(req, ctx.caps.omitReasoningEffort, ctx.caps.omitMediaResolution,
+                                            ctx.caps.omitJsonSchema, minOutputTokens).dump();
+        }
+        if (ctx.kind == CloudConnectorKind::OllamaNative) {
+            const bool sendThink = ctx.shouldSendOllamaThink(req.model, forceOllamaThinkOff);
+            const char* thinkLvl = (sendThink && isOllamaMandatoryLowThinkModel(req.model)) ? "low" : nullptr;
+            return buildOllamaNativePayload(req, false, sendThink, thinkLvl,
+                                            ctx.caps.omitJsonSchema, ctx.caps.omitResponseFormat, minOutputTokens).dump();
+        }
+        return buildOpenAiCompatiblePayload(req, ctx.kind, ctx.caps.omitReasoningEffort, ctx.caps.omitJsonSchema,
+                                            ctx.caps.omitResponseFormat, forceOaiReasoning, minOutputTokens).dump();
+    };
+
+    const int totalBudgetMs = std::max(1000, req.timeoutMs);
+    const uint64_t overallDeadline = platform::monotonicMs() + static_cast<uint64_t>(totalBudgetMs);
+    const int maxAttempts = (!ctx.isLocal && totalBudgetMs >= 3500) ? 2 : 1;
+
+    std::string bodyStr = buildBody();
+    HttpResponse resp;
+    bool retriedLocalReset = false;
+    bool retriedThinkingBudget = false;
+
+    for (int attempt = 0; attempt < maxAttempts; ++attempt) {
+        uint64_t now = platform::monotonicMs();
+        if (now >= overallDeadline) { resp.error = "Timed out"; resp.statusCode = 0; break; }
+        int remMs = static_cast<int>(overallDeadline - now);
+        int attemptTimeoutMs = (attempt + 1 < maxAttempts)
+            ? std::min(remMs, std::max(5500, (totalBudgetMs * 55) / 100)) : remMs;
+
+        resp = httpPostJson(ctx.targetUrl, bodyStr, ctx.bearerTok, attemptTimeoutMs, req.cancelFlag, ctx.extraHdrs);
+
+        // Retry once immediately when a pooled loopback keep-alive socket was closed by Ollama/local server.
+        if (!retriedLocalReset && isLocalConnectionReset(ctx.isLocal, resp) &&
+            !(req.cancelFlag && req.cancelFlag->load(std::memory_order_relaxed))) {
+            uint64_t nowR = platform::monotonicMs();
+            if (nowR + 800 < overallDeadline) {
+                retriedLocalReset = true;
+                resp = httpPostJson(ctx.targetUrl, bodyStr, ctx.bearerTok,
+                                    static_cast<int>(overallDeadline - nowR), req.cancelFlag, ctx.extraHdrs);
+            }
+        }
+
+        // If a non-Ollama OpenAI-only proxy runs on port 11434 and returns 404/405 for /api/chat,
+        // fall back cleanly to /v1/chat/completions and cache per endpoint|model.
+        if (ctx.shouldFallbackOllama404(resp)) {
+            uint64_t nowFb = platform::monotonicMs();
+            if (nowFb + 500 < overallDeadline) {
+                ctx.switchToOpenAiFallback(req, false);
+                bodyStr = buildBody();
+                resp = httpPostJson(ctx.targetUrl, bodyStr, ctx.bearerTok,
+                                    static_cast<int>(overallDeadline - nowFb), req.cancelFlag, ctx.extraHdrs);
+            }
+        }
+
+        if (ctx.handleVisionRejection(resp, {}, out)) return out;
+
+        for (int dg = 0; dg < 3 && (resp.statusCode == 400 || resp.statusCode == 422); ++dg) {
+            if (ctx.handleVisionRejection(resp, {}, out)) return out;
+            if (!ctx.tryDowngradeOn4xx(req, toLowerAscii(resp.body), true, forceOllamaThinkOff, forceOaiReasoning)) break;
+            uint64_t nowDg = platform::monotonicMs();
+            if (nowDg >= overallDeadline) break;
+            bodyStr = buildBody();
+            resp = httpPostJson(ctx.targetUrl, bodyStr, ctx.bearerTok,
+                                static_cast<int>(overallDeadline - nowDg), req.cancelFlag, ctx.extraHdrs);
+        }
+
+        if (resp.ok()) {
+            bool thinkingConsumed = false, truncated = false;
+            std::string finishReason;
+            bool parsed = parseChatResponse(ctx.kind, resp.body, out.assistantText, out.usageSummary, out.error,
+                                            &thinkingConsumed, &truncated, &finishReason);
+            // If a thinking model exhausted max_tokens/num_predict on hidden reasoning and returned empty content,
+            // retry once with thinking disabled (or larger output budget if thinking cannot be turned off).
+            if (!parsed && thinkingConsumed && !retriedThinkingBudget &&
+                !(req.cancelFlag && req.cancelFlag->load(std::memory_order_relaxed))) {
+                uint64_t nowTk = platform::monotonicMs();
+                if (nowTk + 1500 < overallDeadline) {
+                    retriedThinkingBudget = true;
+                    if (ctx.kind == CloudConnectorKind::GeminiNative) {
+                        minOutputTokens = std::max(req.maxTokens * 2, 4096);
+                    } else if (ctx.kind == CloudConnectorKind::OllamaNative) {
+                        if (!ctx.shouldSendOllamaThink(req.model, forceOllamaThinkOff) && !ctx.caps.omitReasoningEffort) {
+                            forceOllamaThinkOff = true;
+                        } else {
+                            minOutputTokens = std::max(req.maxTokens * 2, 3072);
+                        }
+                    } else if (!ctx.caps.omitReasoningEffort && (!forceOaiReasoning || forceOaiReasoning[0] == '\0')) {
+                        forceOaiReasoning = "none";
+                    } else {
+                        minOutputTokens = std::max(req.maxTokens * 2, 4096);
+                    }
+                    bodyStr = buildBody();
+                    --attempt;
+                    continue;
+                }
+            }
+            out.ok = parsed;
+            out.truncated = truncated;
+            out.finishReason = std::move(finishReason);
+            return out;
+        }
+
+        if (attempt + 1 < maxAttempts && isTransientFailure(resp, req.cancelFlag)) {
+            uint64_t nowAfter = platform::monotonicMs();
+            if (nowAfter + 2500 < overallDeadline) {
+                logInfo("AI transient failure (" +
+                        (resp.statusCode > 0 ? ("HTTP " + std::to_string(resp.statusCode)) : resp.error) +
+                        "); retrying once...");
+                if (!sleepInterruptibleMs(280, req.cancelFlag)) {
+                    resp.error = "Cancelled";
+                    resp.statusCode = 0;
+                    break;
+                }
+                continue;
+            }
+        }
+        break;
+    }
+
+    if (!resp.ok()) {
+        ctx.handleVisionRejection(resp, {}, out);
+        out.error = !resp.error.empty() ? resp.error : extractApiErrorMessage(resp.statusCode, resp.body);
+    }
+    return out;
+}
+
+void ThinkTagStreamFilter::feed(const std::string& in, const std::function<void(const std::string&)>& emit) {
+    if (in.empty()) return;
+    static constexpr const char kOpenTag[] = "<think>";
+    static constexpr size_t kOpenLen = 7;
+    static constexpr const char kCloseTag[] = "</think>";
+    static constexpr size_t kCloseLen = 8;
+
+    std::string buf = pending_ + in;
+    pending_.clear();
+
+    std::string out;
+    out.reserve(buf.size());
+    size_t i = 0;
+    while (i < buf.size()) {
+        if (inThink_) {
+            size_t closePos = buf.find(kCloseTag, i);
+            if (closePos != std::string::npos) {
+                i = closePos + kCloseLen;
+                inThink_ = false;
+                skipLeadingWs_ = true;
+                continue;
+            }
+            const size_t maxKeep = std::min(kCloseLen - 1, buf.size() - i);
+            for (size_t k = maxKeep; k > 0; --k) {
+                if (std::memcmp(buf.data() + buf.size() - k, kCloseTag, k) == 0) {
+                    pending_.assign(buf.data() + buf.size() - k, k);
+                    break;
+                }
+            }
+            break;
+        }
+
+        size_t ltPos = buf.find('<', i);
+        if (ltPos == std::string::npos) {
+            out.append(buf, i, buf.size() - i);
+            break;
+        }
+        if (ltPos > i) out.append(buf, i, ltPos - i);
+        const size_t rem = buf.size() - ltPos;
+        if (rem >= kOpenLen) {
+            if (std::memcmp(buf.data() + ltPos, kOpenTag, kOpenLen) == 0) {
+                inThink_ = true;
+                i = ltPos + kOpenLen;
+            } else {
+                out.push_back('<');
+                i = ltPos + 1;
+            }
+        } else {
+            if (std::memcmp(buf.data() + ltPos, kOpenTag, rem) == 0) {
+                pending_.assign(buf.data() + ltPos, rem);
+                break;
+            }
+            out.push_back('<');
+            i = ltPos + 1;
+        }
+    }
+
+    if (skipLeadingWs_ && !out.empty()) {
+        size_t firstNonWs = 0;
+        while (firstNonWs < out.size() &&
+               (out[firstNonWs] == ' ' || out[firstNonWs] == '\t' ||
+                out[firstNonWs] == '\r' || out[firstNonWs] == '\n')) {
+            ++firstNonWs;
+        }
+        if (firstNonWs > 0) out.erase(0, firstNonWs);
+        if (!out.empty()) skipLeadingWs_ = false;
+    }
+
+    if (!out.empty() && emit) emit(out);
+}
+
+void ThinkTagStreamFilter::flush(const std::function<void(const std::string&)>& emit) {
+    if (!inThink_ && !pending_.empty()) {
+        skipLeadingWs_ = false;
+        std::string tail = std::move(pending_);
+        pending_.clear();
+        if (emit) emit(tail);
+    } else {
+        pending_.clear();
+    }
+}
+
+SseDeltaExtractor::SseDeltaExtractor(CloudConnectorKind kind) : kind_(kind) {}
+
+void SseDeltaExtractor::processLine(const std::string& rawLine,
+                                    const std::function<void(const std::string&)>& onText) {
+    if (done_) return;
+    std::string line = rawLine;
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line.empty() || line[0] == ':') return;
+
+    // Native Ollama /api/chat streams NDJSON (one JSON object per line, no "data:" prefix).
+    if (kind_ == CloudConnectorKind::OllamaNative && line.rfind("data:", 0) != 0) {
+        std::string trimmed = trimAscii(line);
+        if (trimmed.empty() || trimmed.front() != '{') return;
+        JsonValue chunk;
+        if (!JsonValue::parse(trimmed, chunk) || !chunk.isObject()) return;
+        sawSseData_ = true;
+        rawFallback_.clear();
+        if (chunk.get("error").isString() && !chunk.get("error").asString().empty()) {
+            streamError_ = sanitizeErrorSnippet(chunk.get("error").asString());
+            done_ = true;
+            return;
+        }
+        if (std::string u = formatTokenUsage(chunk.get("prompt_eval_count").asInt(0),
+                                             chunk.get("eval_count").asInt(0)); !u.empty()) {
+            usageSummary_ = std::move(u);
+        }
+        if (chunk.get("message").isObject()) {
+            const std::string& delta = chunk.get("message").get("content").asString();
+            if (!delta.empty()) thinkFilter_.feed(delta, onText);
+        }
+        if (chunk.get("done").asBool(false)) done_ = true;
+        return;
+    }
+
+    if (line.rfind("data:", 0) != 0) return;
+    sawSseData_ = true;
+    rawFallback_.clear();
+    size_t pos = 5;
+    while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) ++pos;
+    std::string payload = line.substr(pos);
+    if (payload.empty()) return;
+    if (payload == "[DONE]") { done_ = true; return; }
+
+    JsonValue chunk;
+    if (!JsonValue::parse(payload, chunk) || !chunk.isObject()) return;
+
+    if (kind_ == CloudConnectorKind::GeminiNative) {
+        if (chunk.get("usageMetadata").isObject()) {
+            const auto& um = chunk.get("usageMetadata");
+            if (std::string u = formatTokenUsage(um.get("promptTokenCount").asInt(0),
+                                                 um.get("candidatesTokenCount").asInt(0)); !u.empty()) {
+                usageSummary_ = std::move(u);
+            }
+        }
+        const auto& cands = chunk.get("candidates");
+        if (cands.isArray() && !cands.asArray().empty()) {
+            const auto& parts = cands.asArray()[0].get("content").get("parts");
+            if (parts.isArray()) {
+                std::string delta;
+                for (const auto& p : parts.asArray()) {
+                    if (!p.isObject() || p.get("thought").asBool(false)) continue;
+                    const std::string& t = p.get("text").asString();
+                    if (!t.empty()) delta += t;
+                }
+                if (!delta.empty()) thinkFilter_.feed(delta, onText);
+            }
+        }
+        return;
+    }
+
+    if (chunk.get("usage").isObject()) {
+        const auto& u = chunk.get("usage");
+        if (std::string us = formatTokenUsage(u.get("prompt_tokens").asInt(0),
+                                              u.get("completion_tokens").asInt(0)); !us.empty()) {
+            usageSummary_ = std::move(us);
+        }
+    }
+    const auto& choices = chunk.get("choices");
+    if (!choices.isArray() || choices.asArray().empty()) return;
+    const auto& ch0 = choices.asArray()[0];
+    std::string delta = ch0.get("delta").isObject()
+        ? ch0.get("delta").get("content").asString()
+        : (ch0.get("message").isObject() ? ch0.get("message").get("content").asString() : std::string{});
+    if (!delta.empty()) thinkFilter_.feed(delta, onText);
+}
+
+void SseDeltaExtractor::feed(const char* data, size_t len,
+                             const std::function<void(const std::string&)>& onText) {
+    if (!data || len == 0 || done_) return;
+    if (!sawSseData_ && rawFallback_.size() < 262144) {
+        rawFallback_.append(data, std::min<size_t>(len, 262144 - rawFallback_.size()));
+    }
+    lineBuf_.append(data, len);
+    size_t start = 0;
+    while (true) {
+        size_t nl = lineBuf_.find('\n', start);
+        if (nl == std::string::npos) break;
+        processLine(lineBuf_.substr(start, nl - start), onText);
+        start = nl + 1;
+        if (done_) break;
+    }
+    if (start > 0) lineBuf_.erase(0, start);
+}
+
+void SseDeltaExtractor::finish(const std::function<void(const std::string&)>& onText) {
+    if (!lineBuf_.empty() && !done_) {
+        processLine(lineBuf_, onText);
+        lineBuf_.clear();
+    }
+    if (!sawSseData_ && !rawFallback_.empty()) {
+        std::string fullText, usage, err;
+        if (parseChatResponse(kind_, rawFallback_, fullText, usage, err)) {
+            if (!usage.empty()) usageSummary_ = usage;
+            thinkFilter_.feed(fullText, onText);
+        }
+    }
+    thinkFilter_.flush(onText);
+}
+
+ChatCallResponse executeChatCompletionStream(const ChatCallRequest& req,
+                                             const std::function<void(const std::string&)>& onDelta) {
+    ChatCallResponse out;
+    ConnectorCallContext ctx;
+    if (!ctx.init(req, true, out.error)) return out;
+
+    auto buildBody = [&]() -> std::string {
+        if (ctx.kind == CloudConnectorKind::GeminiNative) {
+            return buildGeminiNativePayload(req, ctx.caps.omitReasoningEffort, ctx.caps.omitMediaResolution, true).dump();
+        }
+        if (ctx.kind == CloudConnectorKind::OllamaNative) {
+            const bool sendThink = ctx.shouldSendOllamaThink(req.model);
+            const char* thinkLvl = (sendThink && isOllamaMandatoryLowThinkModel(req.model)) ? "low" : nullptr;
+            const int minTok = (sendThink && thinkLvl) ? std::max(req.maxTokens, 2048) : 0;
+            return buildOllamaNativePayload(req, true, sendThink, thinkLvl, true, true, minTok).dump();
+        }
+        JsonValue payload = buildOpenAiCompatiblePayload(req, ctx.kind, ctx.caps.omitReasoningEffort, true, true);
+        payload["stream"] = true;
+        return payload.dump();
+    };
+
+    const int budgetMs = std::max(2000, req.timeoutMs);
+    std::string bodyStr = buildBody();
+    bool emittedAny = false;
+    std::string accumulated, usageSummary, streamErr;
+    HttpResponse resp;
+
+    auto runOnce = [&]() {
+        accumulated.clear();
+        streamErr.clear();
+        emittedAny = false;
+        SseDeltaExtractor extractor(ctx.kind);
+        auto emitChunk = [&](const std::string& delta) {
+            if (delta.empty()) return;
+            emittedAny = true;
+            accumulated += delta;
+            if (onDelta) onDelta(delta);
+        };
+        resp = httpPostJsonStream(ctx.targetUrl, bodyStr, ctx.bearerTok, budgetMs,
+                                  [&](const char* data, size_t len) -> bool {
+                                      if (req.cancelFlag && req.cancelFlag->load(std::memory_order_relaxed)) return false;
+                                      extractor.feed(data, len, emitChunk);
+                                      return true;
+                                  },
+                                  req.cancelFlag, ctx.extraHdrs);
+        if (resp.ok()) {
+            extractor.finish(emitChunk);
+            usageSummary = extractor.usageSummary();
+            streamErr = extractor.streamError();
+        }
+    };
+
+    runOnce();
+
+    if (!emittedAny && isLocalConnectionReset(ctx.isLocal, resp) &&
+        !(req.cancelFlag && req.cancelFlag->load(std::memory_order_relaxed))) {
+        runOnce();
+    }
+
+    if (!emittedAny && ctx.shouldFallbackOllama404(resp)) {
+        ctx.switchToOpenAiFallback(req, true);
+        bodyStr = buildBody();
+        runOnce();
+    }
+
+    if (!emittedAny && ctx.handleVisionRejection(resp, streamErr, out)) return out;
+
+    const char* unusedReasoning = nullptr;
+    for (int dg = 0; dg < 3 && !emittedAny && (resp.statusCode == 400 || resp.statusCode == 422); ++dg) {
+        if (ctx.handleVisionRejection(resp, {}, out)) return out;
+        std::string lowBody = toLowerAscii(resp.body);
+        if (!ctx.tryDowngradeOn4xx(req, lowBody, false, false, unusedReasoning)) {
+            if (ctx.kind != CloudConnectorKind::GeminiNative &&
+                ctx.kind != CloudConnectorKind::OllamaNative &&
+                lowBody.find("stream") != std::string::npos) {
+                ChatCallResponse fb = executeChatCompletion(req);
+                if (fb.ok) {
+                    std::string clean = stripThinkBlocks(fb.assistantText);
+                    if (!clean.empty() && onDelta) onDelta(clean);
+                    fb.assistantText = std::move(clean);
+                }
+                return fb;
+            }
+            break;
+        }
+        bodyStr = buildBody();
+        runOnce();
+    }
+
+    if (!resp.ok()) {
+        if (emittedAny && resp.error.empty()) {
+            out.ok = true;
+            out.assistantText = std::move(accumulated);
+            out.usageSummary = std::move(usageSummary);
+            return out;
+        }
+        if (!emittedAny) ctx.handleVisionRejection(resp, {}, out);
+        out.assistantText = std::move(accumulated);
+        out.error = !resp.error.empty() ? resp.error : extractApiErrorMessage(resp.statusCode, resp.body);
+        return out;
+    }
+
+    if (!streamErr.empty() && !emittedAny) {
+        out.error = std::move(streamErr);
+        return out;
+    }
+
+    out.ok = true;
+    out.assistantText = std::move(accumulated);
+    out.usageSummary = std::move(usageSummary);
+    return out;
+}
+
+} // namespace ai_detail
+} // namespace hoverdict

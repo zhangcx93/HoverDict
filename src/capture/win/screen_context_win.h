@@ -5,8 +5,6 @@
 
 namespace hoverdict {
 
-uint32_t queryMonitorDpi(HMONITOR hMon);
-uint32_t queryMonitorDpiAtPoint(int x, int y);
 bool detectFullscreenOnMonitor(HMONITOR targetMon, const RECT& monRect);
 void captureScreenContextAtCursor(int cursorX,
                                   int cursorY,

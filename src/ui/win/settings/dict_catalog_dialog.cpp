@@ -201,15 +201,8 @@ void DictCatalogDialog::onComputeLayout() {
             if (rl.isDownloading) {
                 rl.barRect = { inner.left, rr.bottom - 14.0f, rl.btnRect.left - 14.0f, rr.bottom - 7.0f };
             }
-            if (rr.bottom > rListView_.top && rr.top < rListView_.bottom) {
-                RectF clippedBtn = rl.btnRect;
-                clippedBtn.top = std::max(clippedBtn.top, rListView_.top);
-                clippedBtn.bottom = std::min(clippedBtn.bottom, rListView_.bottom);
-                if (clippedBtn.bottom > clippedBtn.top) {
-                    if (rl.isDownloading) addTarget(DACT_CANCEL_ROW, clippedBtn, i);
-                    else if (!rl.isInstalled) addTarget(DACT_DOWNLOAD_ROW, clippedBtn, i);
-                }
-            }
+            if (rl.isDownloading) addClippedTarget(DACT_CANCEL_ROW, rl.btnRect, rListView_, i);
+            else if (!rl.isInstalled) addClippedTarget(DACT_DOWNLOAD_ROW, rl.btnRect, rListView_, i);
             rows_.push_back(rl);
             ry += kRowH + kRowGap;
         }
@@ -257,7 +250,7 @@ void DictCatalogDialog::onRender(const ui::UiPainter& p) {
                         dropdown_.isOpen() && dropdown_.tag() == static_cast<int>(DropKind::Target),
                         isTargetHovered(DACT_TARGET_DROP));
 
-    p.drawInputFrame(rEdSearch_, edSearch_, nullptr);
+    p.drawInputFrame(rEdSearch_, edSearch_);
     bool anyFilter = (!sourceFilter_.empty() || !targetFilter_.empty() || !searchQuery_.empty());
     p.drawSecondaryBtn(rShowAllBtn_, trW(uiLang_, StrId::DlgDictShowAllBtn),
                        anyFilter && isTargetHovered(DACT_SHOW_ALL), anyFilter);
@@ -424,9 +417,7 @@ void DictCatalogDialog::onClickTarget(const ClickTarget& ct) {
             }
             break;
         case DACT_IMPORT_LOCAL: {
-            std::wstring bt = trW(uiLang_, StrId::BrowseTitleDict);
-            std::string p = ui::browseForFile(hwnd_,
-                L"Dictionaries (*.hdict;*.ifo;*.mdx)\0*.hdict;*.ifo;*.mdx\0All Files (*.*)\0*.*\0", bt.c_str());
+            std::string p = ui::browseForDictionaryFile(hwnd_, uiLang_);
             if (!p.empty()) {
                 std::string stored = toStoredPathUtf8(utf8ToWide(p));
                 existingDicts_.push_back(stored);
@@ -460,8 +451,7 @@ void DictCatalogDialog::onMouseWheel(int delta) {
         if (dropdown_.handleWheel(delta)) InvalidateRect(hwnd_, nullptr, FALSE);
         return;
     }
-    if (maxScrollY_ > 0.5f) {
-        scrollY_ = std::max(0.0f, std::min(maxScrollY_, scrollY_ - delta * (48.0f / 120.0f)));
+    if (applyScrollWheel(scrollY_, maxScrollY_, delta)) {
         onComputeLayout();
         InvalidateRect(hwnd_, nullptr, FALSE);
     }
