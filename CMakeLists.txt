@@ -172,6 +172,7 @@ set(HOVERDICT_CORE_SHARED_SOURCES
     src/ui/dict_view_model.cpp
     src/ui/popup_layout.cpp
     src/ui/word_highlight_core.cpp
+    src/ui/word_locator_hints.cpp
     src/ui/word_locator.cpp
 )
 
@@ -458,6 +459,7 @@ if(HOVERDICT_BUILD_TESTS AND BUILD_TESTING)
         tests/test_ollama.cpp
         tests/test_input_audio.cpp
         tests/test_ui_core.cpp
+        tests/test_word_locator.cpp
     )
     target_link_libraries(hoverdict_tests PRIVATE hoverdict_core)
     if(WIN32)

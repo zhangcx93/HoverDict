@@ -118,6 +118,7 @@ struct OcrHit {
     size_t wordLenInSentence = 0;
     bool isProvisionalCjkChar = false; // Single CJK char awaiting VLM compound expansion
     bool hasSentenceContext = false;   // True when hovered word sits inside a real sentence/clause/statement
+    std::vector<OcrWordBox> lineWords; // OCR word boxes from the hovered line (for LLM highlight refinement)
     std::vector<std::string> nearbyUiTexts; // Concise nearby OCR labels outside hovered paragraph
     std::string visualGlyphHint;       // Optional high-confidence local pixel-stroke CJK match hint
     bool ocrContradictedByGlyphMatch = false; // True when pixel-stroke geometry decisively contradicts provisional OCR char

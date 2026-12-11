@@ -194,13 +194,29 @@ NaturalStrokeSpec buildNaturalStrokeSpec(const RectI& wordRect,
 // Hints passed to `locateWordRectAtCursor` when offline OCR missed or returned a partial fragment
 // and the Vision LLM identified the actual hovered word.
 struct WordLocateHint {
-    RectI knownCharRect{};               // Optional known anchor box (e.g. CjkGlyphMatch or provisional OCR box)
+    RectI knownCharRect{};               // Optional known anchor box (e.g. CjkGlyphMatch or OCR wordRect)
     std::string anchoredSubChar;         // Optional UTF-8 single char known to sit at `knownCharRect`
+    std::string knownText;               // Optional UTF-8 OCR text known to sit at `knownCharRect`
+    std::vector<OcrWordBox> lineWords;   // Optional OCR word boxes on the hovered line
+    std::string leftContext;             // Optional cleaned sentence text immediately before `word`
+    std::string rightContext;            // Optional cleaned sentence text immediately after `word`
     bool allowSyntheticFallback = true;  // Return a tasteful cursor-centered estimate if noisy bg blocks ink isolation
 };
 
 // Estimates the relative visual width (in em units) of a UTF-8 word for highlight box sizing/comparison.
 float estimateWordVisualEmWidth(const std::string& word);
+
+// Returns true when an LLM word correction (`ocrWord` -> `correctedWord`) likely changes the
+// on-screen bounding box enough to warrant refining the picked-word highlight rect.
+bool shouldRefineHighlightRectForCorrection(const std::string& ocrWord,
+                                            const std::string& correctedWord,
+                                            const RectI& ocrWordRect,
+                                            bool isProvisionalCjkChar = false);
+
+// Extracts left/right sentence context around the highlighted `targetWord` span into `hint`.
+void attachSentenceContextToLocateHint(const HighlightedText& sentence,
+                                       const std::string& targetWord,
+                                       WordLocateHint& hint);
 
 // Locates the tight screen bounding box of `word` around `(img.cursorX, img.cursorY)` directly from `img.bgra`.
 // Works cross-platform across Latin, CJK, Kana, Hangul, Arabic, Cyrillic, and stylized UI/game text.

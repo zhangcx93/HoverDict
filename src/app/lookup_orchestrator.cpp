@@ -505,8 +505,12 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
             WordLocateHint locHint;
             if (cjkMatch.valid && !cjkMatch.glyphScreenRect.empty()) {
                 locHint.knownCharRect = cjkMatch.glyphScreenRect;
-                if (cjkMatch.isStrong) locHint.anchoredSubChar = cjkMatch.topCharUtf8;
+                if (cjkMatch.isStrong) {
+                    locHint.anchoredSubChar = cjkMatch.topCharUtf8;
+                    locHint.knownText = cjkMatch.topCharUtf8;
+                }
             }
+            attachSentenceContextToLocateHint(aiRes.sentence, cleanWord, locHint);
             locHint.allowSyntheticFallback = true;
             populateAiWordHighlightUpdate(*aip, img, locateWordRectAtCursor(img, cleanWord, locHint));
             publishAiAndAlignments(reqId, cfgSnap, isCloud, std::move(aip), std::move(aiRes),
@@ -538,6 +542,7 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
         off->requestId = reqId;
         off->entry = std::move(entry);
         off->ocrHit = hit;
+        off->ocrHit.lineWords.clear();
         if (!hit.wordRect.empty()) {
             off->wordBackdrop = analyzeWordBackdrop(img, hit.wordRect);
             off->wordSignature = extractWordContentSignature(img, hit.wordRect);
@@ -609,25 +614,34 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
         aip->hasCorrectedDict = true;
         aip->headwordReplaced = true;
         aip->correctedDict = std::move(correctedEntry);
-        const float oldEm = estimateWordVisualEmWidth(hit.word);
-        const float newEm = estimateWordVisualEmWidth(corrected);
-        const bool expandedCjk = hit.isProvisionalCjkChar &&
-            countUtf8Codepoints(corrected) > countUtf8Codepoints(hit.word);
-        const bool needRectUpdate = hit.wordRect.empty() || expandedCjk ||
-            (std::fabs(newEm - oldEm) >= 0.85f &&
-             (oldEm < 0.25f || newEm / oldEm < 0.72f || newEm / oldEm > 1.38f));
-        if (needRectUpdate) {
+        if (shouldRefineHighlightRectForCorrection(hit.word, corrected, hit.wordRect, hit.isProvisionalCjkChar)) {
             WordLocateHint locHint;
-            if (!hit.wordRect.empty()) locHint.knownCharRect = hit.wordRect;
-            else if (cjkMatch.valid && !cjkMatch.glyphScreenRect.empty()) locHint.knownCharRect = cjkMatch.glyphScreenRect;
-            if (countUtf8Codepoints(hit.word) == 1) locHint.anchoredSubChar = hit.word;
-            else if (cjkMatch.valid && cjkMatch.isStrong) locHint.anchoredSubChar = cjkMatch.topCharUtf8;
+            if (!hit.wordRect.empty()) {
+                locHint.knownCharRect = hit.wordRect;
+                locHint.knownText = (hit.ocrContradictedByGlyphMatch && cjkMatch.valid && cjkMatch.isStrong)
+                    ? cjkMatch.topCharUtf8 : hit.word;
+            } else if (cjkMatch.valid && !cjkMatch.glyphScreenRect.empty()) {
+                locHint.knownCharRect = cjkMatch.glyphScreenRect;
+                if (cjkMatch.isStrong) locHint.knownText = cjkMatch.topCharUtf8;
+            }
+            if (!locHint.knownText.empty() && countUtf8Codepoints(locHint.knownText) == 1) {
+                locHint.anchoredSubChar = locHint.knownText;
+            } else if (cjkMatch.valid && cjkMatch.isStrong) {
+                locHint.anchoredSubChar = cjkMatch.topCharUtf8;
+            }
+            locHint.lineWords = hit.lineWords;
+            attachSentenceContextToLocateHint(aiRes.sentence, corrected, locHint);
             locHint.allowSyntheticFallback = hit.wordRect.empty();
             RectI refinedRect = locateWordRectAtCursor(img, corrected, locHint);
             if (!refinedRect.empty() &&
                 (hit.wordRect.empty() ||
-                 std::abs(refinedRect.left - hit.wordRect.left) >= 4 ||
-                 std::abs(refinedRect.right - hit.wordRect.right) >= 4)) {
+                 std::abs(refinedRect.left - hit.wordRect.left) >= 3 ||
+                 std::abs(refinedRect.right - hit.wordRect.right) >= 3)) {
+                logInfo("Refined word highlight rect for '" + corrected + "': (" +
+                        std::to_string(hit.wordRect.left) + "," + std::to_string(hit.wordRect.top) + ")-(" +
+                        std::to_string(hit.wordRect.right) + "," + std::to_string(hit.wordRect.bottom) + ") -> (" +
+                        std::to_string(refinedRect.left) + "," + std::to_string(refinedRect.top) + ")-(" +
+                        std::to_string(refinedRect.right) + "," + std::to_string(refinedRect.bottom) + ")");
                 populateAiWordHighlightUpdate(*aip, img, refinedRect);
             }
         }

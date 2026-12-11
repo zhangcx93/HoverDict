@@ -42,6 +42,7 @@ int main() {
     testBidirectionalWordAlignments();
     testWordHighlightCoreAndContentLoss();
     testLlmFallbackWordLocatorAndHighlightUpdate();
+    testLlmWordHighlightRefinementAndRealFonts();
     testTouchpadGestureAndCapabilities();
     testScientificIdentifiersAndSentencePreservation();
     testLookupHistoryAndFullExpandModel();

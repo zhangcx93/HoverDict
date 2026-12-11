@@ -156,6 +156,7 @@ OcrHit extractHoveredWordAndSentence(const std::vector<OcrLineBox>& lines,
     hit.rawToken = groupedCjk ? bestPick.word : matchedWord.text;
     hit.word = bestPick.word;
     hit.wordRect = bestPick.wordRect;
+    hit.lineWords = lines[bestLine].words;
     extractParagraphAndSentence(lines, bestLine, bestWord, cjkSpanStart, cjkSpanEnd,
                                 groupedCjk, cursorX, cursorY, isKnownWord, hit);
     return hit;
