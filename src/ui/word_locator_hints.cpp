@@ -199,15 +199,16 @@ int snapToColValley(const std::vector<float>& colSum,
     const int hi = std::min(maxX, targetX + searchRadius);
     if (lo > hi) return std::clamp(targetX, minX, maxX);
 
+    const float valleyThresh = std::min(colThresh, 0.45f);
     int bestX = std::clamp(targetX, lo, hi);
     float bestScore = 1e18f;
     for (int x = lo; x <= hi; ++x) {
         const float v = colSum[static_cast<size_t>(x)];
         int valleyW = 0;
-        if (v <= colThresh) {
+        if (v <= valleyThresh) {
             int vl = x, vr = x;
-            while (vl > minX && colSum[static_cast<size_t>(vl - 1)] <= colThresh && (x - vl) < 4) --vl;
-            while (vr < maxX && colSum[static_cast<size_t>(vr + 1)] <= colThresh && (vr - x) < 4) ++vr;
+            while (vl > minX && colSum[static_cast<size_t>(vl - 1)] <= valleyThresh && (x - vl) < 4) --vl;
+            while (vr < maxX && colSum[static_cast<size_t>(vr + 1)] <= valleyThresh && (vr - x) < 4) ++vr;
             valleyW = std::min(6, vr - vl + 1);
         }
         const float distPen = static_cast<float>(std::abs(x - targetX)) * 0.08f;

@@ -155,7 +155,8 @@ bool renderRealFontLineWin(const std::wstring& fontName,
                            COLORREF fgColor,
                            const std::vector<std::wstring>& segments,
                            CapturedImage& outImg,
-                           std::vector<RectI>& outSegRects) {
+                           std::vector<RectI>& outSegRects,
+                           const std::wstring& cjkFontName = L"") {
     outSegRects.clear();
     const int imgW = 920;
     const int imgH = 110;
@@ -187,17 +188,16 @@ bool renderRealFontLineWin(const std::wstring& fontName,
     HFONT font = CreateFontW(-fontPx, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                              DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                              CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, fontName.c_str());
+    HFONT cjkFont = cjkFontName.empty() ? nullptr :
+                    CreateFontW(-fontPx, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, cjkFontName.c_str());
     HGDIOBJ oldFont = SelectObject(memDc, font);
     SetBkMode(memDc, TRANSPARENT);
     SetTextColor(memDc, fgColor);
 
-    std::wstring fullLine;
-    for (const auto& s : segments) fullLine += s;
     const int textX = 36;
     const int textY = 38;
-    TextOutW(memDc, textX, textY, fullLine.c_str(), static_cast<int>(fullLine.size()));
-    GdiFlush();
-
     TEXTMETRICW tm{};
     GetTextMetricsW(memDc, &tm);
     const int lineTop = textY + std::max(0, static_cast<int>(tm.tmInternalLeading) / 2);
@@ -210,27 +210,55 @@ bool renderRealFontLineWin(const std::wstring& fontName,
     outImg.height = imgH;
     outImg.dpi = dpi;
     outImg.pixelScale = 1.0f;
+
+    if (!cjkFont) {
+        std::wstring fullLine;
+        for (const auto& s : segments) fullLine += s;
+        TextOutW(memDc, textX, textY, fullLine.c_str(), static_cast<int>(fullLine.size()));
+        GdiFlush();
+
+        std::wstring prefix;
+        int prevRight = 0;
+        for (const auto& seg : segments) {
+            prefix += seg;
+            SIZE sz{};
+            GetTextExtentPoint32W(memDc, prefix.c_str(), static_cast<int>(prefix.size()), &sz);
+            outSegRects.push_back({
+                outImg.screenX + textX + prevRight,
+                outImg.screenY + lineTop,
+                outImg.screenX + textX + sz.cx,
+                outImg.screenY + lineBot
+            });
+            prevRight = sz.cx;
+        }
+    } else {
+        auto segHasCjk = [](const std::wstring& s) {
+            for (wchar_t ch : s) if (ch >= 0x3000) return true;
+            return false;
+        };
+        int curX = textX;
+        for (const auto& seg : segments) {
+            SelectObject(memDc, segHasCjk(seg) ? cjkFont : font);
+            TextOutW(memDc, curX, textY, seg.c_str(), static_cast<int>(seg.size()));
+            SIZE sz{};
+            GetTextExtentPoint32W(memDc, seg.c_str(), static_cast<int>(seg.size()), &sz);
+            outSegRects.push_back({
+                outImg.screenX + curX,
+                outImg.screenY + lineTop,
+                outImg.screenX + curX + sz.cx,
+                outImg.screenY + lineBot
+            });
+            curX += sz.cx;
+        }
+        GdiFlush();
+    }
+
     outImg.bgra.resize(static_cast<size_t>(imgW) * imgH * 4);
     std::memcpy(outImg.bgra.data(), bits, outImg.bgra.size());
 
-    std::wstring prefix;
-    int prevRight = 0;
-    for (const auto& seg : segments) {
-        prefix += seg;
-        SIZE sz{};
-        GetTextExtentPoint32W(memDc, prefix.c_str(), static_cast<int>(prefix.size()), &sz);
-        RectI r{
-            outImg.screenX + textX + prevRight,
-            outImg.screenY + lineTop,
-            outImg.screenX + textX + sz.cx,
-            outImg.screenY + lineBot
-        };
-        outSegRects.push_back(r);
-        prevRight = sz.cx;
-    }
-
     SelectObject(memDc, oldFont);
     DeleteObject(font);
+    if (cjkFont) DeleteObject(cjkFont);
     SelectObject(memDc, oldBmp);
     DeleteObject(dib);
     DeleteDC(memDc);
@@ -593,15 +621,19 @@ void testLlmWordHighlightRefinementAndRealFonts() {
     {
         struct RealFontCase {
             const wchar_t* fontName;
+            const wchar_t* cjkFontName;
             int fontPx;
             uint32_t dpi;
             COLORREF bg;
             COLORREF fg;
         };
         const RealFontCase cases[] = {
-            { L"Microsoft YaHei UI", 16, 96,  RGB(255, 255, 255), RGB(15, 20, 25) },   // X/Chrome Light 100%
-            { L"Microsoft YaHei UI", 22, 144, RGB(0, 0, 0),       RGB(231, 233, 234) }, // X/Chrome Dark 150%
-            { L"Segoe UI",           18, 96,  RGB(24, 28, 36),    RGB(236, 240, 248) }, // Dark Segoe UI
+            { L"Microsoft YaHei UI", L"",             16, 96,  RGB(255, 255, 255), RGB(15, 20, 25) },   // X/Chrome Light 100%
+            { L"Microsoft YaHei UI", L"",             22, 144, RGB(0, 0, 0),       RGB(231, 233, 234) }, // X/Chrome Dark 150%
+            { L"Segoe UI",           L"",             18, 96,  RGB(24, 28, 36),    RGB(236, 240, 248) }, // Dark Segoe UI
+            { L"Segoe UI",           L"MS UI Gothic", 18, 96,  RGB(24, 28, 36),    RGB(236, 240, 248) }, // EN-US Windows FontLink
+            { L"Segoe UI",           L"SimSun",       18, 96,  RGB(24, 28, 36),    RGB(236, 240, 248) }, // SimSun CJK fallback
+            { L"Arial",              L"SimSun",       22, 144, RGB(0, 0, 0),       RGB(231, 233, 234) }, // Arial + SimSun 150%
         };
 
         for (const auto& fc : cases) {
@@ -612,7 +644,7 @@ void testLlmWordHighlightRefinementAndRealFonts() {
                 fc.fontName, fc.fontPx, fc.dpi, fc.bg, fc.fg,
                 { L"\x6CB9\x7BA1\x767E\x4E07\x535A\x4E3B", L"Autogef", L"\x00FChl",
                   L"\x7684\x4E3B\x6301\x4EBA", L"Thomas\x8BD5\x9A7E\x7406\x60F3L8" },
-                img, segs);
+                img, segs, fc.cjkFontName);
             EXPECT_TRUE(ok && segs.size() == 5);
             if (!ok || segs.size() != 5) continue;
 

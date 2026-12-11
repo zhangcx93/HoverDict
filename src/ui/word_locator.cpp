@@ -450,22 +450,25 @@ RectI locateWordRectAtCursor(const CapturedImage& img,
         const int wordSpaceMin = std::max(static_cast<int>(std::lround(2.5f * pxScale)),
                                           static_cast<int>(std::lround(fontEmPx * 0.22f)));
 
-        auto findNearbyWordGapEdge = [&](int predX, int minX, int maxX, bool wantLeftEdge) -> int {
+        auto findNearbyWordGapEdge = [&](int predX, int anchorEdge, int minX, int maxX, bool wantLeftEdge) -> int {
             if (metrics.isCjkDominant() || metrics.spaceCount > 0) return -1;
-            const int sr = std::clamp(static_cast<int>(std::lround(expectedW * 0.32f)), snapRad,
-                                      static_cast<int>(std::lround(fontEmPx * 2.2f)));
+            const float extPx = static_cast<float>(std::abs(predX - anchorEdge));
+            const int srByExt = std::max(snapRad, static_cast<int>(std::lround(extPx * 0.42f)));
+            const int sr = std::clamp(std::min(static_cast<int>(std::lround(expectedW * 0.32f)), srByExt),
+                                      snapRad, static_cast<int>(std::lround(fontEmPx * 2.2f)));
+            const float gapThresh = std::min(colThresh, 0.45f);
             const int lo = std::max(boundL, std::min(minX, predX - sr) - (wantLeftEdge ? 1 : 0));
             const int hi = std::min(boundR, std::max(maxX, predX + sr) + (wantLeftEdge ? 0 : 1));
             int bestEdge = -1;
             int bestDist = sr + 1;
             for (int x = lo; x <= hi; ) {
-                if (colSum[static_cast<size_t>(x)] > colThresh) { ++x; continue; }
+                if (colSum[static_cast<size_t>(x)] > gapThresh) { ++x; continue; }
                 int gL = x;
-                while (x <= hi && colSum[static_cast<size_t>(x)] <= colThresh) ++x;
+                while (x <= hi && colSum[static_cast<size_t>(x)] <= gapThresh) ++x;
                 int gR = x - 1;
                 int fullL = gL, fullR = gR;
-                while (fullL > boundL && colSum[static_cast<size_t>(fullL - 1)] <= colThresh) --fullL;
-                while (fullR < boundR && colSum[static_cast<size_t>(fullR + 1)] <= colThresh) ++fullR;
+                while (fullL > boundL && colSum[static_cast<size_t>(fullL - 1)] <= gapThresh) --fullL;
+                while (fullR < boundR && colSum[static_cast<size_t>(fullR + 1)] <= gapThresh) ++fullR;
                 if (fullR - fullL + 1 >= wordSpaceMin) {
                     const int edge = wantLeftEdge ? (fullR + 1) : (fullL - 1);
                     const int d = std::abs(edge - predX);
@@ -489,7 +492,7 @@ RectI locateWordRectAtCursor(const CapturedImage& img,
             if (!anchorProj.isShrink && targetL <= runL + 2) {
                 bx0 = runL;
             } else {
-                const int gapEdge = findNearbyWordGapEdge(targetL, minL, maxL, true);
+                const int gapEdge = findNearbyWordGapEdge(targetL, kL, minL, maxL, true);
                 bx0 = (gapEdge >= 0) ? gapEdge : snapToColValley(colSum, colThresh, targetL, minL, maxL, snapRad);
             }
         }
@@ -505,7 +508,7 @@ RectI locateWordRectAtCursor(const CapturedImage& img,
             if (!anchorProj.isShrink && targetR >= runR - 2) {
                 bx1 = runR;
             } else {
-                const int gapEdge = findNearbyWordGapEdge(targetR, minR, maxR, false);
+                const int gapEdge = findNearbyWordGapEdge(targetR, kR, minR, maxR, false);
                 bx1 = (gapEdge >= 0) ? gapEdge : snapToColValley(colSum, colThresh, targetR, minR, maxR, snapRad);
             }
         }
