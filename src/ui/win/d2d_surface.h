@@ -7,8 +7,10 @@
 #include <dwrite.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <string>
 
 namespace hoverdict {
@@ -114,9 +116,16 @@ void applyEllipsisTrimming(IDWriteFactory* dwrite, IDWriteTextFormat* fmt);
 void applyEllipsisTrimming(IDWriteFactory* dwrite, IDWriteTextFormat* fmt, IDWriteTextLayout* layout);
 float measureTextWidth(IDWriteFactory* dwrite, IDWriteTextFormat* tf, const std::wstring& text, float maxW = 480.0f);
 Microsoft::WRL::ComPtr<ID2D1StrokeStyle> makeRoundStrokeStyle(ID2D1Factory* factory);
-void applySuggestedDpiRect(HWND hwnd, LPARAM lParam);
+inline float dpiToScale(UINT dpi) {
+    return std::max(1.0f, static_cast<float>(dpi ? dpi : 96u) / 96.0f);
+}
+UINT queryWindowDpi(HWND hwnd);
+float queryWindowDpiScale(HWND hwnd);
+void applyDpiChanged(HWND hwnd, WPARAM wParam, LPARAM lParam, float& dpiScale, bool& inDpiChange,
+                     const std::function<void()>& onAfterResize = {});
 void clampRectToMonitorWorkArea(int& x, int& y, int w, int h, HMONITOR hMon, int margin = 0);
-POINT centerWindowOnCursorMonitor(int wPx, int hPx, bool primaryFallback = false);
+HMONITOR monitorForCursor(bool primaryFallback = false);
+POINT centerWindowOnMonitor(HMONITOR hMon, int wPx, int hPx);
 void copyUtf8ToClipboard(HWND owner, const std::string& utf8);
 Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> makeLinearGradientBrush(
     ID2D1RenderTarget* rt, D2D1_POINT_2F p0, D2D1_POINT_2F p1,

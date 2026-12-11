@@ -1,5 +1,6 @@
 #include "ui/win/onboarding_window.h"
 #include "platform/platform.h"
+#include "platform/win/win32_window_utils.h"
 #include "common/config.h"
 #include "common/fs_utils.h"
 #include "common/log.h"
@@ -72,12 +73,13 @@ bool OnboardingWindow::show(HINSTANCE hInst, const AppConfig& currentCfg,
     applyAppIconToWndClass(wc, hInst_);
     RegisterClassExW(&wc);
 
-    UINT dpi = std::max<UINT>(96, GetDpiForSystem());
-    dpiScale_ = std::max(1.0f, static_cast<float>(dpi) / 96.0f);
+    HMONITOR hMon = ui::monitorForCursor(true);
+    UINT dpi = std::max<UINT>(96, platform::win32::queryMonitorDpi(hMon));
+    dpiScale_ = ui::dpiToScale(dpi);
     SIZE outer = ui::CustomWindowChrome::outerSizeForClient(
         static_cast<int>(std::round(700.0f * dpiScale_)),
         static_cast<int>(std::round(580.0f * dpiScale_)), dpi);
-    POINT pos = ui::centerWindowOnCursorMonitor(outer.cx, outer.cy, true);
+    POINT pos = ui::centerWindowOnMonitor(hMon, outer.cx, outer.cy);
 
     std::wstring title = trW(uiLang_, StrId::OnbWindowTitle);
     hwnd_ = CreateWindowExW(0, kOnbClassName, title.c_str(),
@@ -226,6 +228,18 @@ void OnboardingWindow::finishWizard(bool openSettingsAfter) {
     if (cb) cb(finalCfg, openSettingsAfter_);
 }
 
+void OnboardingWindow::syncMetricsFromWindow() {
+    if (!hwnd_) return;
+    if (!inDpiChange_) {
+        dpiScale_ = ui::queryWindowDpiScale(hwnd_);
+    }
+    RECT rc{};
+    GetClientRect(hwnd_, &rc);
+    clientW_ = static_cast<float>(rc.right - rc.left) / dpiScale_;
+    clientH_ = static_cast<float>(rc.bottom - rc.top) / dpiScale_;
+    chrome_.updateLayout(clientW_);
+}
+
 void OnboardingWindow::updateScrollBounds() {
     float viewH = std::max(100.0f, clientH_ - (kTitleBarH + kStepperH) - kFooterH);
     maxScrollY_ = std::max(0.0f, docHeight_ - viewH);
@@ -332,7 +346,11 @@ LRESULT OnboardingWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) 
         return chromeRes;
     }
     switch (msg) {
-        case WM_CREATE: chrome_.attach(hwnd_); return 0;
+        case WM_CREATE:
+            dpiScale_ = ui::queryWindowDpiScale(hwnd_);
+            chrome_.attach(hwnd_);
+            syncMetricsFromWindow();
+            return 0;
         case WM_APP_ONB_DICT_PROGRESS:
             if (dictDownloader_) {
                 dictDlSnap_ = dictDownloader_->downloadState();
@@ -369,10 +387,15 @@ LRESULT OnboardingWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) 
             render(reinterpret_cast<HDC>(wParam));
             return 0;
         case WM_DPICHANGED:
-            ui::applySuggestedDpiRect(hwnd_, lParam);
+            targetDropOpen_ = false;
+            ui::applyDpiChanged(hwnd_, wParam, lParam, dpiScale_, inDpiChange_,
+                                [this]() { syncMetricsFromWindow(); });
             InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
-        case WM_SIZE: InvalidateRect(hwnd_, nullptr, FALSE); return 0;
+        case WM_SIZE:
+            syncMetricsFromWindow();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return 0;
         case WM_MOUSEWHEEL:
             if (maxScrollY_ > 0.5f) {
                 scrollY_ = std::max(0.0f, std::min(maxScrollY_, scrollY_ - static_cast<float>(GET_WHEEL_DELTA_WPARAM(wParam)) * 0.4f));

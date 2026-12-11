@@ -2,6 +2,90 @@
   "schema_version": 1,
   "releases": [
     {
+      "version": "1.0.1",
+      "date": "2026-12-11",
+      "highlights": {
+        "en": [
+          "Built-in local AI now automatically unloads when idle or during system sleep and wakes seamlessly on demand",
+          "Fixed cross-monitor window drag jumps on macOS and mixed-DPI scaling/clamping issues on Windows across Main, Settings, Onboarding, and modal windows",
+          "Added a fullscreen-compatible macOS Liquid Glass menu bar panel and streamlined the tray/status menu",
+          "Improved LLM-refined word highlight positioning accuracy for mixed CJK and Latin text"
+        ],
+        "zh-Hans": [
+          "内置本地 AI 现支持空闲或系统休眠时自动卸载释放显存/内存，并在下次查词时按需无感唤醒",
+          "修复 macOS 跨显示器拖拽窗口跳动，以及 Windows 混合 DPI 跨屏拖拽导致的窗口尺寸异常与引导/弹窗缩放问题",
+          "新增兼容全屏应用的 macOS 液态玻璃菜单栏面板，并精简系统托盘与状态栏菜单",
+          "提升中英日韩混排场景下 LLM 单词高亮定位的准确度"
+        ],
+        "zh-Hant": [
+          "內建本機 AI 現支援閒置或系統休眠時自動卸載釋放資源，並在下次查詞時按需無感喚醒",
+          "修復 macOS 跨螢幕拖曳視窗跳動，以及 Windows 混合 DPI 跨螢幕拖曳導致的視窗尺寸異常與引導/對話框縮放問題",
+          "新增相容全螢幕應用的 macOS 液態玻璃選單列面板，並精簡系統匣與狀態列選單",
+          "提升中日韓與拉丁文字混排場景下 LLM 單字高亮定位的準確度"
+        ],
+        "tr": [
+          "Yerleşik yerel AI artık boştayken veya sistem uykusundayken otomatik olarak bellekten boşaltılır ve gerektiğinde sorunsuzca uyanır",
+          "macOS'ta monitörler arası sürükleme sıçraması ve Windows'ta karma DPI ölçekleme/kırpma sorunları (Ana, Ayarlar, Başlangıç ve iletişim pencereleri) giderildi",
+          "Tam ekran uyumlu macOS Liquid Glass menü çubuğu paneli eklendi ve tepsi/durum menüsü sadeleştirildi",
+          "Karışık CJK ve Latin metinlerde LLM destekli kelime vurgulama konumlandırma doğruluğu iyileştirildi"
+        ],
+        "ja": [
+          "内蔵ローカル AI がアイドル時やシステムスリープ時に自動アンロードされ、必要時にシームレスに復帰するようになりました",
+          "macOS のマルチモニター間ドラッグ時のウィンドウ飛びと、Windows の混在 DPI 環境でのサイズ制限・スケーリング不具合を修正しました",
+          "フルスクリーン対応の macOS Liquid Glass メニューバーパネルを追加し、トレイ／ステータスメニューを簡素化しました",
+          "日中韓（CJK）と英数字の混在テキストにおける LLM 単語ハイライト位置の精度を向上させました"
+        ],
+        "ko": [
+          "내장 로컬 AI가 유휴 상태나 시스템 절전 시 자동으로 언로드되어 리소스를 해제하고 필요할 때 매끄럽게 다시 깨어납니다",
+          "macOS 멀티 모니터 드래그 시 창 튐 현상과 Windows 혼합 DPI 환경에서의 창 크기 고정 및 스케일링 문제를 수정했습니다",
+          "전체 화면을 지원하는 macOS Liquid Glass 메뉴 막대 패널을 추가하고 트레이/상태 메뉴를 간소화했습니다",
+          "한중일(CJK) 및 라틴 문자가 혼합된 텍스트에서 LLM 단어 하이라이트 위치 정확도를 개선했습니다"
+        ],
+        "es": [
+          "La IA local integrada ahora se descarga automáticamente al estar inactiva o al suspender el sistema y se reactiva al instante bajo demanda",
+          "Se corrigieron los saltos al arrastrar ventanas entre monitores en macOS y los problemas de escalado y tamaño mínimo con DPI mixto en Windows",
+          "Se añadió un panel de barra de menú Liquid Glass compatible con pantalla completa en macOS y se simplificó el menú de la bandeja",
+          "Se mejoró la precisión del resaltado de palabras refinado por LLM en textos mixtos CJK y latinos"
+        ],
+        "fr": [
+          "L'IA locale intégrée se décharge désormais automatiquement en cas d'inactivité ou de mise en veille et se réveille à la demande sans latence perceptible",
+          "Correction des sauts de fenêtre lors du glisser-déposer multi-écrans sur macOS et des problèmes de mise à l'échelle/taille minimale en DPI mixte sur Windows",
+          "Ajout d'un panneau de barre de menus Liquid Glass compatible plein écran sur macOS et simplification du menu de la zone de notification",
+          "Amélioration de la précision du surlignage de mots affiné par LLM pour les textes mixtes CJK et latins"
+        ],
+        "de": [
+          "Die integrierte lokale KI wird bei Leerlauf oder im Ruhezustand nun automatisch entladen und bei Bedarf nahtlos wieder geweckt",
+          "Sprünge beim Verschieben von Fenstern zwischen Monitoren unter macOS sowie Skalierungs- und Mindestgrößenprobleme bei gemischten DPI-Werten unter Windows behoben",
+          "Ein vollbildkompatibles macOS-Liquid-Glass-Menüleistenpanel hinzugefügt und das Tray-/Statusmenü vereinfacht",
+          "Die Positionierungsgenauigkeit der LLM-verfeinerten Wortmarkierung bei gemischtem CJK- und lateinischem Text wurde verbessert"
+        ],
+        "ru": [
+          "Встроенный локальный ИИ теперь автоматически выгружается при простое или переходе в сон и незаметно пробуждается по запросу",
+          "Исправлены скачки окон при перетаскивании между мониторами в macOS и ошибки масштабирования/ограничения размера при разном DPI в Windows",
+          "Добавлена панель меню macOS Liquid Glass с поддержкой полноэкранного режима и упрощено меню трея/строки состояния",
+          "Повышена точность позиционирования подсветки слов с уточнением LLM для смешанного CJK и латинского текста"
+        ],
+        "ar": [
+          "أصبح الذكاء الاصطناعي المحلي المدمج يفرّغ الذاكرة تلقائياً عند الخمول أو سكون النظام ويستيقظ بسلاسة عند الطلب",
+          "إصلاح قفز النوافذ عند السحب بين الشاشات على macOS ومشكلات تحجيم وتقييد النوافذ مع دقة DPI المختلطة على Windows",
+          "إضافة لوحة شريط قوائم macOS Liquid Glass المتوافقة مع وضع ملء الشاشة وتبسيط قائمة النظام",
+          "تحسين دقة تموضع تمييز الكلمات المعزز بالذكاء الاصطناعي في النصوص المختلطة بين CJK واللاتينية"
+        ],
+        "pt": [
+          "A IA local integrada agora é descarregada automaticamente quando ociosa ou em suspensão do sistema e reativa sob demanda sem interrupções",
+          "Corrigidos os saltos ao arrastar janelas entre monitores no macOS e problemas de escala e tamanho mínimo em DPI misto no Windows",
+          "Adicionado painel Liquid Glass na barra de menus do macOS compatível com tela cheia e menu da bandeja simplificado",
+          "Melhorada a precisão do posicionamento do destaque de palavras refinado por LLM em textos mistos de CJK e latim"
+        ],
+        "it": [
+          "L'IA locale integrata ora si scarica automaticamente in caso di inattività o sospensione del sistema e si riattiva su richiesta senza interruzioni",
+          "Risolti i salti nel trascinamento delle finestre tra monitor su macOS e i problemi di scalatura e limiti minimi con DPI misti su Windows",
+          "Aggiunto un pannello Liquid Glass nella barra dei menu di macOS compatibile con lo schermo intero e semplificato il menu della tray",
+          "Migliorata la precisione del posizionamento dell'evidenziazione delle parole perfezionata da LLM per testi misti CJK e latini"
+        ]
+      }
+    },
+    {
       "version": "1.0.0",
       "date": "2026-12-11",
       "highlights": {

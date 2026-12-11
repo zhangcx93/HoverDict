@@ -49,6 +49,7 @@ public:
     bool isVisible() const { return hwnd_ && IsWindowVisible(hwnd_); }
     bool isHistoryRailVisible() const { return !pillSnapshots_.empty(); }
     HWND hwnd() const { return hwnd_; }
+    float dpiScale() const { return dpiScale_; }
 
     void updateConfig(const AppConfig& cfg, size_t totalDictEntries);
     void setAiServerStatus(const std::string& statusText, bool ready);
@@ -164,6 +165,7 @@ private:
 
     bool dark_ = true;
     float dpiScale_ = 1.0f;
+    bool inDpiChange_ = false;
     float clientW_ = 780.0f;
     float clientH_ = 588.0f;
 

@@ -224,8 +224,9 @@ SettingsWindow::LayoutMetrics SettingsWindow::computeMetrics() const {
 
 void SettingsWindow::computeLayout() {
     if (!hwnd_) return;
-    UINT dpi = GetDpiForWindow(hwnd_);
-    dpiScale_ = std::max(1.0f, static_cast<float>(dpi ? dpi : 96) / 96.0f);
+    if (!inDpiChange_) {
+        dpiScale_ = ui::queryWindowDpiScale(hwnd_);
+    }
 
     RECT rc{};
     GetClientRect(hwnd_, &rc);

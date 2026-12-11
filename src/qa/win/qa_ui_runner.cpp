@@ -1,9 +1,11 @@
 #include "qa/win/qa_helpers.h"
 #include "ai/ai_client.h"
+#include "ui/win/window_chrome.h"
 
 #include <dwmapi.h>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <fstream>
 #include <sstream>
 #include <thread>
@@ -251,6 +253,164 @@ void runOnboardingAndSettingsQa(QaAppContext& ctx, qa::Reporter& rep, const std:
     }
 }
 
+void runCrossMonitorDpiQa(QaAppContext& ctx, qa::Reporter& rep) {
+    auto nearScale = [](float actual, float expected) {
+        return std::fabs(actual - expected) < 0.01f;
+    };
+    auto rectWH = [](HWND hwnd, int& w, int& h) {
+        RECT r{};
+        if (!hwnd || !GetWindowRect(hwnd, &r)) { w = h = 0; return false; }
+        w = r.right - r.left;
+        h = r.bottom - r.top;
+        return true;
+    };
+    auto hitClientDip = [](HWND hwnd, float xDip, float yDip, float scale) -> LRESULT {
+        POINT pt{ static_cast<LONG>(std::lround(xDip * scale)),
+                  static_cast<LONG>(std::lround(yDip * scale)) };
+        ClientToScreen(hwnd, &pt);
+        return SendMessageW(hwnd, WM_NCHITTEST, 0, MAKELPARAM(pt.x, pt.y));
+    };
+    auto sendDpiOuter = [](HWND hwnd, UINT dpi, int clientWDip, int clientHDip, int x, int y,
+                           bool customChrome, DWORD style = 0, DWORD exStyle = 0) -> RECT {
+        float sc = ui::dpiToScale(dpi);
+        int cw = static_cast<int>(std::lround(clientWDip * sc));
+        int ch = static_cast<int>(std::lround(clientHDip * sc));
+        SIZE outer{};
+        if (customChrome) {
+            outer = ui::CustomWindowChrome::outerSizeForClient(cw, ch, dpi);
+        } else {
+            RECT wr{ 0, 0, cw, ch };
+            AdjustWindowRectExForDpi(&wr, style, FALSE, exStyle, dpi);
+            outer = { wr.right - wr.left, wr.bottom - wr.top };
+        }
+        RECT suggested{ x, y, x + outer.cx, y + outer.cy };
+        SendMessageW(hwnd, WM_DPICHANGED, MAKEWPARAM(dpi, dpi), reinterpret_cast<LPARAM>(&suggested));
+        return suggested;
+    };
+
+    // 1) MainWindow: 200% -> 100% -> 200% must honor suggested rect (no stale WM_GETMINMAXINFO clamping) & hit-test chrome accurately
+    bool mainOk = false;
+    std::string mainDiag;
+    {
+        ctx.mainWnd.showAndFocus();
+        qa::pumpMessages(80);
+        HWND h = ctx.mainWnd.hwnd();
+        RECT origRc{};
+        GetWindowRect(h, &origRc);
+        UINT origDpi = ui::queryWindowDpi(h);
+
+        RECT s200 = sendDpiOuter(h, 192, 780, 588, 60, 60, true);
+        int w200 = 0, h200 = 0; rectWH(h, w200, h200);
+        bool ok200 = nearScale(ctx.mainWnd.dpiScale(), 2.0f) &&
+                     w200 == (s200.right - s200.left) && h200 == (s200.bottom - s200.top);
+        LRESULT cap200 = hitClientDip(h, 120.0f, 20.0f, 2.0f);
+        LRESULT cls200 = hitClientDip(h, 780.0f - 23.0f, 20.0f, 2.0f);
+
+        RECT s100 = sendDpiOuter(h, 96, 780, 588, 80, 80, true);
+        int w100 = 0, h100 = 0; rectWH(h, w100, h100);
+        bool ok100 = nearScale(ctx.mainWnd.dpiScale(), 1.0f) &&
+                     w100 == (s100.right - s100.left) && h100 == (s100.bottom - s100.top);
+        LRESULT cap100 = hitClientDip(h, 120.0f, 20.0f, 1.0f);
+        LRESULT cls100 = hitClientDip(h, 780.0f - 23.0f, 20.0f, 1.0f);
+        LRESULT max100 = hitClientDip(h, 780.0f - 69.0f, 20.0f, 1.0f);
+        LRESULT min100 = hitClientDip(h, 780.0f - 115.0f, 20.0f, 1.0f);
+
+        mainOk = ok200 && ok100 && cap200 == HTCAPTION && cls200 == HTCLOSE &&
+                 cap100 == HTCAPTION && cls100 == HTCLOSE && max100 == HTMAXBUTTON && min100 == HTMINBUTTON;
+        mainDiag = "200=" + std::to_string(w200) + "x" + std::to_string(h200) +
+                   " 100=" + std::to_string(w100) + "x" + std::to_string(h100) +
+                   "(exp " + std::to_string(s100.right - s100.left) + "x" + std::to_string(s100.bottom - s100.top) + ")" +
+                   " hit100=" + std::to_string(cap100) + "/" + std::to_string(cls100);
+
+        SendMessageW(h, WM_DPICHANGED, MAKEWPARAM(origDpi, origDpi), reinterpret_cast<LPARAM>(&origRc));
+        ctx.mainWnd.hide();
+        qa::pumpMessages(40);
+    }
+
+    // 2) SettingsWindow + Modal Dialog: 200% -> 100% must not clamp 740x580 DIPs to stale 1360x1080 minTrackSize
+    bool setOk = false, modalOk = false;
+    std::string setDiag, modalDiag;
+    {
+        ctx.settings.show(ctx.hInst, ctx.ctrlHwnd, ctx.cfg, &ctx.modelMgr, [](const AppConfig&) {});
+        qa::pumpMessages(100);
+        HWND hs = ctx.settings.hwnd();
+
+        RECT s200 = sendDpiOuter(hs, 192, 740, 580, 60, 60, true);
+        int w200 = 0, h200 = 0; rectWH(hs, w200, h200);
+        bool ok200 = nearScale(ctx.settings.dpiScale(), 2.0f) &&
+                     w200 == (s200.right - s200.left) && h200 == (s200.bottom - s200.top);
+
+        RECT s100 = sendDpiOuter(hs, 96, 740, 580, 80, 80, true);
+        int w100 = 0, h100 = 0; rectWH(hs, w100, h100);
+        bool ok100 = nearScale(ctx.settings.dpiScale(), 1.0f) &&
+                     w100 == (s100.right - s100.left) && h100 == (s100.bottom - s100.top);
+        LRESULT cap100 = hitClientDip(hs, 120.0f, 20.0f, 1.0f);
+        LRESULT cls100 = hitClientDip(hs, 740.0f - 23.0f, 20.0f, 1.0f);
+        setOk = ok200 && ok100 && cap100 == HTCAPTION && cls100 == HTCLOSE;
+        setDiag = "100=" + std::to_string(w100) + "x" + std::to_string(h100) +
+                  "(exp " + std::to_string(s100.right - s100.left) + "x" + std::to_string(s100.bottom - s100.top) + ")";
+
+        // NativeModalDialogBase (ModelLibraryDialog)
+        ctx.settings.selectTab(2);
+        ctx.settings.openModelLibraryModalForQa(true);
+        qa::pumpMessages(100);
+        HWND hm = ctx.settings.modelLibraryDialogHwnd();
+        if (hm) {
+            DWORD st = static_cast<DWORD>(GetWindowLongPtrW(hm, GWL_STYLE));
+            DWORD ex = static_cast<DWORD>(GetWindowLongPtrW(hm, GWL_EXSTYLE));
+            RECT m200 = sendDpiOuter(hm, 192, 780, 620, 90, 90, false, st, ex);
+            int mw200 = 0, mh200 = 0; rectWH(hm, mw200, mh200);
+            bool mOk200 = nearScale(ctx.settings.modelLibraryDialogDpiScaleForQa(), 2.0f) &&
+                          mw200 == (m200.right - m200.left) && mh200 == (m200.bottom - m200.top);
+            RECT m100 = sendDpiOuter(hm, 96, 780, 620, 100, 100, false, st, ex);
+            int mw100 = 0, mh100 = 0; rectWH(hm, mw100, mh100);
+            bool mOk100 = nearScale(ctx.settings.modelLibraryDialogDpiScaleForQa(), 1.0f) &&
+                          mw100 == (m100.right - m100.left) && mh100 == (m100.bottom - m100.top);
+            modalOk = mOk200 && mOk100;
+            modalDiag = "100=" + std::to_string(mw100) + "x" + std::to_string(mh100) +
+                        " sc=" + std::to_string(ctx.settings.modelLibraryDialogDpiScaleForQa());
+        }
+        ctx.settings.openModelLibraryModalForQa(false);
+        ctx.settings.close();
+        qa::pumpMessages(50);
+    }
+
+    // 3) OnboardingWindow: must update dpiScale_ on WM_DPICHANGED & keep custom titlebar hit-testing aligned
+    bool onbOk = false;
+    std::string onbDiag;
+    {
+        ctx.onboarding.show(ctx.hInst, ctx.cfg, &ctx.dictDownloader, &ctx.modelMgr, [](const AppConfig&, bool) {});
+        qa::pumpMessages(100);
+        HWND ho = ctx.onboarding.hwnd();
+
+        RECT s200 = sendDpiOuter(ho, 192, 700, 580, 60, 60, true);
+        int w200 = 0, h200 = 0; rectWH(ho, w200, h200);
+        bool ok200 = nearScale(ctx.onboarding.dpiScale(), 2.0f) &&
+                     w200 == (s200.right - s200.left) && h200 == (s200.bottom - s200.top);
+        LRESULT cls200 = hitClientDip(ho, 700.0f - 23.0f, 20.0f, 2.0f);
+
+        RECT s100 = sendDpiOuter(ho, 96, 700, 580, 80, 80, true);
+        int w100 = 0, h100 = 0; rectWH(ho, w100, h100);
+        bool ok100 = nearScale(ctx.onboarding.dpiScale(), 1.0f) &&
+                     w100 == (s100.right - s100.left) && h100 == (s100.bottom - s100.top);
+        LRESULT cap100 = hitClientDip(ho, 140.0f, 20.0f, 1.0f);
+        LRESULT topEdge100 = hitClientDip(ho, 200.0f, 2.0f, 1.0f);
+        LRESULT cls100 = hitClientDip(ho, 700.0f - 23.0f, 20.0f, 1.0f);
+
+        onbOk = ok200 && ok100 && cls200 == HTCLOSE &&
+                cap100 == HTCAPTION && topEdge100 == HTCAPTION && cls100 == HTCLOSE;
+        onbDiag = "100=" + std::to_string(w100) + "x" + std::to_string(h100) +
+                  " sc=" + std::to_string(ctx.onboarding.dpiScale()) +
+                  " hit=" + std::to_string(cap100) + "/" + std::to_string(topEdge100) + "/" + std::to_string(cls100);
+        ctx.onboarding.close();
+        qa::pumpMessages(50);
+    }
+
+    rep.check("Cross-monitor WM_DPICHANGED scaling, min-track & chrome hit-test (Main/Settings/Onboarding/Modal)",
+              mainOk && setOk && onbOk && modalOk,
+              "main[" + mainDiag + "] set[" + setDiag + "] onb[" + onbDiag + "] modal[" + modalDiag + "]");
+}
+
 void runLeakStressQa(QaAppContext& ctx, qa::Reporter& rep, qa::LiveSamples& samples) {
     AppConfig darkCfg = ctx.cfg; darkCfg.theme = "dark";
     AppConfig lightCfg = ctx.cfg; lightCfg.theme = "light";
@@ -388,6 +548,9 @@ int runQaSuite(QaAppContext& ctx, const std::wstring& outDir) {
 
     // 2c, 3) Onboarding & Settings UI checks
     runOnboardingAndSettingsQa(ctx, rep, outDir);
+
+    // 3a) Cross-monitor WM_DPICHANGED scaling & custom chrome hit-test verification
+    runCrossMonitorDpiQa(ctx, rep);
 
     // 3b) Streaming Side-by-Side Paragraph Translation Popup (Dark streaming + Light completed)
     {

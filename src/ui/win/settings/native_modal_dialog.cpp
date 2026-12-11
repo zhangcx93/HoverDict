@@ -1,4 +1,5 @@
 #include "ui/win/settings/native_modal_dialog.h"
+#include "platform/win/win32_window_utils.h"
 
 #include <windowsx.h>
 #include <algorithm>
@@ -40,8 +41,9 @@ void NativeModalDialogBase::updateThemeVisuals() {
 
 bool NativeModalDialogBase::beginLayout() {
     if (!hwnd_) return false;
-    UINT dpi = GetDpiForWindow(hwnd_);
-    dpiScale_ = std::max(1.0f, static_cast<float>(dpi ? dpi : 96) / 96.0f);
+    if (!inDpiChange_) {
+        dpiScale_ = ui::queryWindowDpiScale(hwnd_);
+    }
     RECT rc{};
     GetClientRect(hwnd_, &rc);
     clientW_ = static_cast<float>(rc.right - rc.left) / dpiScale_;
@@ -107,9 +109,13 @@ bool NativeModalDialogBase::createModalWindow(HINSTANCE hInst,
     applyAppIconToWndClass(wc, hInst_);
     RegisterClassExW(&wc);
 
-    UINT dpi = (owner && IsWindow(owner)) ? GetDpiForWindow(owner) : GetDpiForSystem();
-    if (dpi < 96) dpi = 96;
-    dpiScale_ = static_cast<float>(dpi) / 96.0f;
+    HMONITOR hMon = (owner && IsWindow(owner))
+        ? MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST)
+        : MonitorFromPoint({ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+    UINT dpi = (owner && IsWindow(owner))
+        ? ui::queryWindowDpi(owner)
+        : std::max<UINT>(96, platform::win32::queryMonitorDpi(hMon));
+    dpiScale_ = ui::dpiToScale(dpi);
 
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
     DWORD exStyle = WS_EX_DLGMODALFRAME;
@@ -119,9 +125,6 @@ bool NativeModalDialogBase::createModalWindow(HINSTANCE hInst,
     int winW = wr.right - wr.left;
     int winH = wr.bottom - wr.top;
 
-    HMONITOR hMon = (owner && IsWindow(owner))
-        ? MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST)
-        : MonitorFromPoint({ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
     MONITORINFO mi{};
     mi.cbSize = sizeof(mi);
     GetMonitorInfoW(hMon, &mi);
@@ -215,8 +218,8 @@ LRESULT NativeModalDialogBase::handleMessage(UINT msg, WPARAM wParam, LPARAM lPa
             return 0;
 
         case WM_DPICHANGED:
-            ui::applySuggestedDpiRect(hwnd_, lParam);
-            relayoutAndRepaint();
+            ui::applyDpiChanged(hwnd_, wParam, lParam, dpiScale_, inDpiChange_,
+                                [this]() { relayoutAndRepaint(); });
             return 0;
 
         case WM_CTLCOLOREDIT:

@@ -34,6 +34,7 @@ public:
     void close();
     bool isOpen() const { return hwnd_ != nullptr && IsWindowVisible(hwnd_); }
     HWND hwnd() const { return hwnd_; }
+    float dpiScale() const { return dpiScale_; }
 
     void setStep(int step);
     bool saveSnapshotPng(const std::wstring& path);
@@ -58,6 +59,7 @@ private:
     const HitRegion* findHit(float x, float y, bool forClick) const;
     bool isHov(HitKind k, int idx = -1, const std::string& id = "") const;
 
+    void syncMetricsFromWindow();
     void updateScrollBounds();
     void toggleSourceLang(const std::string& code);
     bool isSourceLangSelected(const std::string& code) const;
@@ -91,6 +93,7 @@ private:
     HWND hwnd_ = nullptr;
     AppIconHandles appIcons_;
     float dpiScale_ = 1.0f;
+    bool inDpiChange_ = false;
     float clientW_ = 700.0f;
     float clientH_ = 580.0f;
 

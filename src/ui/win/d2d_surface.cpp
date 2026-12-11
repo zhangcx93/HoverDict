@@ -339,12 +339,35 @@ ComPtr<ID2D1StrokeStyle> makeRoundStrokeStyle(ID2D1Factory* factory) {
     return stroke;
 }
 
-void applySuggestedDpiRect(HWND hwnd, LPARAM lParam) {
-    if (!hwnd) return;
-    if (const auto* s = reinterpret_cast<const RECT*>(lParam)) {
-        SetWindowPos(hwnd, nullptr, s->left, s->top, s->right - s->left, s->bottom - s->top,
-                     SWP_NOZORDER | SWP_NOACTIVATE);
+UINT queryWindowDpi(HWND hwnd) {
+    if (hwnd) {
+        if (UINT dpi = GetDpiForWindow(hwnd); dpi > 0) return dpi;
     }
+    UINT sysDpi = GetDpiForSystem();
+    return sysDpi > 0 ? sysDpi : 96u;
+}
+
+float queryWindowDpiScale(HWND hwnd) {
+    return dpiToScale(queryWindowDpi(hwnd));
+}
+
+void applyDpiChanged(HWND hwnd, WPARAM wParam, LPARAM lParam, float& dpiScale, bool& inDpiChange,
+                     const std::function<void()>& onAfterResize) {
+    UINT newDpi = HIWORD(wParam);
+    if (newDpi == 0) newDpi = LOWORD(wParam);
+    if (newDpi == 0) newDpi = queryWindowDpi(hwnd);
+    dpiScale = dpiToScale(newDpi);
+
+    const bool prevInDpiChange = inDpiChange;
+    inDpiChange = true;
+    if (hwnd) {
+        if (const auto* s = reinterpret_cast<const RECT*>(lParam)) {
+            SetWindowPos(hwnd, nullptr, s->left, s->top, s->right - s->left, s->bottom - s->top,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
+    if (onAfterResize) onAfterResize();
+    inDpiChange = prevInDpiChange;
 }
 
 void clampRectToMonitorWorkArea(int& x, int& y, int w, int h, HMONITOR hMon, int margin) {
@@ -424,13 +447,18 @@ bool savePremulDibSnapshotPng(const DibBuffer& dib, const std::wstring& path,
     return saveBgraPng(path, bgra.data(), w, h);
 }
 
-POINT centerWindowOnCursorMonitor(int wPx, int hPx, bool primaryFallback) {
+HMONITOR monitorForCursor(bool primaryFallback) {
     POINT pt{};
     GetCursorPos(&pt);
-    HMONITOR hMon = MonitorFromPoint(pt, primaryFallback ? MONITOR_DEFAULTTOPRIMARY : MONITOR_DEFAULTTONEAREST);
+    return MonitorFromPoint(pt, primaryFallback ? MONITOR_DEFAULTTOPRIMARY : MONITOR_DEFAULTTONEAREST);
+}
+
+POINT centerWindowOnMonitor(HMONITOR hMon, int wPx, int hPx) {
     MONITORINFO mi{};
     mi.cbSize = sizeof(mi);
-    GetMonitorInfoW(hMon, &mi);
+    if (!hMon || !GetMonitorInfoW(hMon, &mi)) {
+        return { 0, 0 };
+    }
     int monW = mi.rcWork.right - mi.rcWork.left;
     int monH = mi.rcWork.bottom - mi.rcWork.top;
     return { mi.rcWork.left + std::max(0, (monW - wPx) / 2),

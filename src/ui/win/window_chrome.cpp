@@ -80,7 +80,9 @@ bool CustomWindowChrome::handleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         case WM_NCCALCSIZE: {
             if (wParam != TRUE || !lParam) return false;
             auto* params = reinterpret_cast<NCCALCSIZE_PARAMS*>(lParam);
-            UINT dpi = std::max<UINT>(96, GetDpiForWindow(hwnd));
+            UINT dpi = (dpiScale > 0.5f)
+                ? std::max<UINT>(96, static_cast<UINT>(std::lround(dpiScale * 96.0f)))
+                : std::max<UINT>(96, GetDpiForWindow(hwnd));
             int fx = GetSystemMetricsForDpi(SM_CXFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
             int fy = GetSystemMetricsForDpi(SM_CYFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
             RECT* rc = &params->rgrc[0];
@@ -90,15 +92,17 @@ bool CustomWindowChrome::handleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             return true;
         }
         case WM_NCHITTEST: {
+            const float sc = std::max(1.0f, dpiScale);
             POINT ptClient{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
             ScreenToClient(hwnd, &ptClient);
+            const bool resizable = (GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_THICKFRAME) != 0;
             const bool zoomed = IsZoomed(hwnd) != FALSE;
-            const int topResizePx = zoomed ? 0 : std::max(4, static_cast<int>(std::round(5.0f * dpiScale)));
-            const int cornerPx = std::max(10, static_cast<int>(std::round(12.0f * dpiScale)));
+            const int topResizePx = (!resizable || zoomed) ? 0 : std::max(4, static_cast<int>(std::round(5.0f * sc)));
+            const int cornerPx = std::max(10, static_cast<int>(std::round(12.0f * sc)));
 
             LRESULT defHit = DefWindowProcW(hwnd, msg, wParam, lParam);
             if (defHit != HTCLIENT) {
-                if (!zoomed && ptClient.y < topResizePx) {
+                if (resizable && !zoomed && ptClient.y < topResizePx) {
                     if (defHit == HTLEFT)  { outResult = HTTOPLEFT;  return true; }
                     if (defHit == HTRIGHT) { outResult = HTTOPRIGHT; return true; }
                 }
@@ -108,12 +112,12 @@ bool CustomWindowChrome::handleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             RECT cr{};
             GetClientRect(hwnd, &cr);
             int wPx = cr.right - cr.left;
-            if (!zoomed && ptClient.y >= 0 && ptClient.y < topResizePx) {
+            if (resizable && !zoomed && ptClient.y >= 0 && ptClient.y < topResizePx) {
                 outResult = (ptClient.x < cornerPx) ? HTTOPLEFT : (ptClient.x >= wPx - cornerPx ? HTTOPRIGHT : HTTOP);
                 return true;
             }
-            float xDip = static_cast<float>(ptClient.x) / dpiScale;
-            float yDip = static_cast<float>(ptClient.y) / dpiScale;
+            float xDip = static_cast<float>(ptClient.x) / sc;
+            float yDip = static_cast<float>(ptClient.y) / sc;
             if (yDip >= 0.0f && yDip < titleBarH_) {
                 if (closeRect_.contains(xDip, yDip)) { outResult = HTCLOSE;     return true; }
                 if (maxRect_.contains(xDip, yDip))   { outResult = HTMAXBUTTON; return true; }

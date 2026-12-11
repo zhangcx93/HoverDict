@@ -23,6 +23,7 @@ public:
 
     bool isOpen() const { return hwnd_ != nullptr; }
     HWND hwnd() const { return hwnd_; }
+    float dpiScale() const { return dpiScale_; }
     void close();
 
 protected:
@@ -91,6 +92,7 @@ protected:
     ClosedCallback onClosed_;
     bool ownerDisabled_ = false;
     float dpiScale_ = 1.0f;
+    bool inDpiChange_ = false;
     float clientW_ = 520.0f;
     float clientH_ = 400.0f;
 

@@ -1,5 +1,6 @@
 #include "ui/win/main_window.h"
 #include "platform/platform.h"
+#include "platform/win/win32_window_utils.h"
 #include "ai/ai_client.h"
 #include "common/config.h"
 #include "common/i18n.h"
@@ -265,11 +266,13 @@ bool MainWindow::create(HINSTANCE hInst, const AppConfig& cfg, size_t totalDictE
     applyAppIconToWndClass(wc, hInst_);
     RegisterClassExW(&wc);
 
-    UINT sysDpi = std::max<UINT>(96, GetDpiForSystem());
-    float sc = static_cast<float>(sysDpi) / 96.0f;
+    HMONITOR hMon = ui::monitorForCursor(false);
+    UINT monDpi = std::max<UINT>(96, platform::win32::queryMonitorDpi(hMon));
+    dpiScale_ = ui::dpiToScale(monDpi);
     SIZE outer = ui::CustomWindowChrome::outerSizeForClient(
-        static_cast<int>(std::round(780 * sc)), static_cast<int>(std::round(588 * sc)), sysDpi);
-    POINT pos = ui::centerWindowOnCursorMonitor(outer.cx, outer.cy, false);
+        static_cast<int>(std::round(780.0f * dpiScale_)),
+        static_cast<int>(std::round(588.0f * dpiScale_)), monDpi);
+    POINT pos = ui::centerWindowOnMonitor(hMon, outer.cx, outer.cy);
 
     hwnd_ = CreateWindowExW(0, kMainWndClass, L"HoverDict", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                             pos.x, pos.y, outer.cx, outer.cy, nullptr, nullptr, hInst_, this);
@@ -668,6 +671,7 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
     switch (msg) {
         case WM_CREATE:
+            dpiScale_ = ui::queryWindowDpiScale(hwnd_);
             searchEdit_ = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
                                           0, 0, 200, 24, hwnd_,
                                           reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_MAIN_SEARCH_EDIT)),
@@ -687,20 +691,21 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             return 0;
 
-        case WM_GETMINMAXINFO: {
-            auto* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
-            mmi->ptMinTrackSize = { static_cast<LONG>(std::round(600 * dpiScale_)),
-                                    static_cast<LONG>(std::round(440 * dpiScale_)) };
+        case WM_GETMINMAXINFO:
+            if (auto* mmi = reinterpret_cast<MINMAXINFO*>(lParam)) {
+                float sc = inDpiChange_ ? std::max(1.0f, dpiScale_) : ui::queryWindowDpiScale(hwnd_);
+                mmi->ptMinTrackSize = { static_cast<LONG>(std::round(600.0f * sc)),
+                                        static_cast<LONG>(std::round(440.0f * sc)) };
+            }
             return 0;
-        }
         case WM_SIZE:
             updateSearchEditFontAndLayout();
             InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
 
         case WM_DPICHANGED:
-            ui::applySuggestedDpiRect(hwnd_, lParam);
-            updateSearchEditFontAndLayout();
+            ui::applyDpiChanged(hwnd_, wParam, lParam, dpiScale_, inDpiChange_,
+                                [this]() { updateSearchEditFontAndLayout(); });
             InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
 

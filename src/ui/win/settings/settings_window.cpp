@@ -2,6 +2,7 @@
 #include "ui/win/settings/dict_catalog_dialog.h"
 #include "ui/win/settings/model_library_dialog.h"
 #include "ui/settings_presets.h"
+#include "platform/win/win32_window_utils.h"
 #include "common/utf8.h"
 
 #include <windowsx.h>
@@ -33,6 +34,7 @@ void SettingsWindow::waitForBackgroundTasks() {
 }
 
 HWND SettingsWindow::modelLibraryDialogHwnd() const { return modelLibDlg_ ? modelLibDlg_->hwnd() : nullptr; }
+float SettingsWindow::modelLibraryDialogDpiScaleForQa() const { return modelLibDlg_ ? modelLibDlg_->dpiScale() : 0.0f; }
 HWND SettingsWindow::dictCatalogDialogHwnd() const { return dictDlg_ ? dictDlg_->hwnd() : nullptr; }
 
 void SettingsWindow::closeAllChildDialogs() {
@@ -191,28 +193,26 @@ void SettingsWindow::show(HINSTANCE hInst,
     applyAppIconToWndClass(wc, hInst);
     RegisterClassExW(&wc);
 
-    POINT pt{};
-    GetCursorPos(&pt);
-    HMONITOR hMon = owner ? MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST)
-                          : MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    HMONITOR hMon = (owner && IsWindow(owner))
+        ? MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST)
+        : ui::monitorForCursor(false);
     MONITORINFO mi{};
     mi.cbSize = sizeof(mi);
     GetMonitorInfoW(hMon, &mi);
 
-    UINT sysDpi = std::max<UINT>(96, GetDpiForSystem());
-    float scale = static_cast<float>(sysDpi) / 96.0f;
+    UINT monDpi = std::max<UINT>(96, platform::win32::queryMonitorDpi(hMon));
+    dpiScale_ = ui::dpiToScale(monDpi);
     int monW = mi.rcWork.right - mi.rcWork.left;
     int monH = mi.rcWork.bottom - mi.rcWork.top;
-    int clientW = std::min(static_cast<int>(std::round(980.0f * scale)), std::max(720, monW - 72));
-    int clientH = std::min(static_cast<int>(std::round(772.0f * scale)), std::max(580, monH - 64));
+    int clientW = std::min(static_cast<int>(std::round(980.0f * dpiScale_)), std::max(720, monW - 72));
+    int clientH = std::min(static_cast<int>(std::round(772.0f * dpiScale_)), std::max(580, monH - 64));
 
-    SIZE outer = ui::CustomWindowChrome::outerSizeForClient(clientW, clientH, sysDpi);
-    int sx = mi.rcWork.left + std::max<int>(0, (monW - outer.cx) / 2);
-    int sy = mi.rcWork.top + std::max<int>(0, (monH - outer.cy) / 2);
+    SIZE outer = ui::CustomWindowChrome::outerSizeForClient(clientW, clientH, monDpi);
+    POINT pos = ui::centerWindowOnMonitor(hMon, outer.cx, outer.cy);
 
     std::wstring wndTitle = trW(uiLang_, StrId::SetWindowTitle);
     hwnd_ = CreateWindowExW(0, kSettingsClass, wndTitle.c_str(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-                            sx, sy, outer.cx, outer.cy, nullptr, nullptr, hInst, this);
+                            pos.x, pos.y, outer.cx, outer.cy, nullptr, nullptr, hInst, this);
     if (hwnd_) {
         if (mailbox_) mailbox_->attach(hwnd_);
         appIcons_.applyTo(hwnd_);
@@ -443,6 +443,7 @@ LRESULT SettingsWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
     switch (msg) {
         case WM_CREATE:
+            dpiScale_ = ui::queryWindowDpiScale(hwnd_);
             editHost_.attach(hwnd_, hInst_, {
                 nullptr,
                 [this]() { if (dropdown_.isOpen()) closeDropdown(); else if (hwnd_) DestroyWindow(hwnd_); },
@@ -472,7 +473,7 @@ LRESULT SettingsWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_GETMINMAXINFO:
             if (auto* mmi = reinterpret_cast<MINMAXINFO*>(lParam)) {
-                float sc = std::max(1.0f, dpiScale_);
+                float sc = inDpiChange_ ? std::max(1.0f, dpiScale_) : ui::queryWindowDpiScale(hwnd_);
                 mmi->ptMinTrackSize.x = static_cast<LONG>(std::round(680.0f * sc));
                 mmi->ptMinTrackSize.y = static_cast<LONG>(std::round(540.0f * sc));
             }
@@ -484,8 +485,9 @@ LRESULT SettingsWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
 
         case WM_DPICHANGED:
-            ui::applySuggestedDpiRect(hwnd_, lParam);
-            relayoutAndRepaint();
+            closeDropdown();
+            ui::applyDpiChanged(hwnd_, wParam, lParam, dpiScale_, inDpiChange_,
+                                [this]() { relayoutAndRepaint(); });
             return 0;
 
         case WM_CTLCOLOREDIT:

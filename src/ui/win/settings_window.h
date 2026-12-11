@@ -54,7 +54,9 @@ public:
     void waitForBackgroundTasks();
     bool isOpen() const { return hwnd_ != nullptr; }
     HWND hwnd() const { return hwnd_; }
+    float dpiScale() const { return dpiScale_; }
     HWND modelLibraryDialogHwnd() const;
+    float modelLibraryDialogDpiScaleForQa() const;
     HWND dictCatalogDialogHwnd() const;
 
     // For QA automation / navigation
@@ -282,6 +284,7 @@ private:
     bool deletedActiveModel_ = false;
 
     bool dark_ = true;
+    bool inDpiChange_ = false;
     float dpiScale_ = 1.0f, clientW_ = 940.0f, clientH_ = 672.0f, sidebarW_ = 204.0f;
     float scrollY_ = 0.0f, maxScrollY_ = 0.0f, bodyContentH_ = 0.0f;
 
