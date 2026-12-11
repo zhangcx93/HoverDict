@@ -6,7 +6,6 @@
 #include "dict/phonetic_utils.h"
 #include "platform/display.h"
 #include "platform/platform.h"
-#include "ui/theme_tokens.h"
 
 #include <algorithm>
 #include <cmath>
@@ -113,9 +112,12 @@ uint64_t LookupOrchestrator::submitJob(bool isParagraphRegion, int cursorX, int 
                                        const RectI& regionRect, bool deferCloudAi) {
     uint64_t reqId = ++currentReqId_;
     auto cancelFlag = std::make_shared<std::atomic<bool>>(false);
-    const bool useCloudGate = !isParagraphRegion && deferCloudAi &&
-        (deps_.cfg->ai.effectiveProvider() == AiProvider::CloudApi);
-    auto aiGate = useCloudGate ? std::make_shared<AiGate>() : nullptr;
+    const AiProvider prov = deps_.cfg->ai.effectiveProvider();
+    const bool deferLocalWake = (prov == AiProvider::BuiltinLocal) &&
+        deps_.isLocalAiStandby && deps_.isLocalAiStandby();
+    const bool useAiGate = !isParagraphRegion && deferCloudAi &&
+        (prov == AiProvider::CloudApi || deferLocalWake);
+    auto aiGate = useAiGate ? std::make_shared<AiGate>() : nullptr;
     {
         std::lock_guard<std::mutex> lock(cancelMu_);
         if (activeCancel_) activeCancel_->store(true, std::memory_order_release);
@@ -310,7 +312,7 @@ void LookupOrchestrator::handleAiAlignments(uint64_t reqId, std::vector<WordAlig
     if (reqId != currentReqId_.load() || alignments.empty()) return;
     if (uiArmed_) {
         deps_.popup->updateAiAlignments(reqId, alignments);
-        if (reqId != previewReqId_ && deps_.onHistoryAlignments) {
+        if (deps_.onHistoryAlignments) {
             deps_.onHistoryAlignments(reqId, alignments);
         }
     } else if (bufferedAi_ && bufferedAi_->requestId == reqId) {
@@ -350,10 +352,8 @@ void LookupOrchestrator::handleParagraphDone(uint64_t reqId, bool ok,
 
 void LookupOrchestrator::presentOfflinePayload(const OfflinePayload& p) {
     const AppConfig& cfg = *deps_.cfg;
-    if (p.requestId != previewReqId_) {
-        activePickReqId_ = p.requestId;
-        activePickCtx_ = p.capInfo.context;
-    }
+    activePickReqId_ = p.requestId;
+    activePickCtx_ = p.capInfo.context;
     if (p.isVisionFallbackPending) {
         deps_.wordHighlight->hideImmediate();
         deps_.popup->showVisionFallbackPending(p.requestId, p.capInfo, cfg);
@@ -370,7 +370,7 @@ void LookupOrchestrator::presentOfflinePayload(const OfflinePayload& p) {
         deps_.wordHighlight->hideImmediate();
     }
     deps_.popup->showOffline(p.requestId, p.entry, p.ocrHit, p.capInfo, cfg, p.aiPending);
-    if (p.requestId != previewReqId_ && deps_.onHistoryOffline) {
+    if (deps_.onHistoryOffline) {
         deps_.onHistoryOffline(p.requestId, p.ocrHit, p.entry, p.capInfo.context);
     }
     if (cfg.autoReadOnHover) deps_.popup->speakWord();
@@ -387,7 +387,7 @@ void LookupOrchestrator::applyAiPayload(const AiPayload& p) {
         }
     }
     deps_.popup->applyAiResult(p.requestId, p.result, p.hasCorrectedDict ? &p.correctedDict : nullptr);
-    if (p.requestId != previewReqId_ && deps_.onHistoryAi) {
+    if (deps_.onHistoryAi) {
         const ScreenContext emptyCtx{};
         const ScreenContext& ctx = (p.requestId == activePickReqId_) ? activePickCtx_ : emptyCtx;
         deps_.onHistoryAi(p.requestId, p.result, p.hasCorrectedDict ? &p.correctedDict : nullptr, ctx);
@@ -484,6 +484,16 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
             img, jpeg, cropMaxW, cropJpegQ, nullptr, VlmCropMode::VisionFallback, cropMaxH, glyphH);
         if (!encoded || cancelFlag->load(std::memory_order_acquire)) {
             postAiDone(false);
+            return;
+        }
+
+        std::shared_ptr<void> localAiGuard;
+        std::string wakeErr;
+        if (deps_.prepareLocalAi &&
+            !deps_.prepareLocalAi(cfgSnap, cancelFlag.get(), localAiGuard, wakeErr)) {
+            if (!cancelFlag->load(std::memory_order_acquire)) {
+                postAiDone(false, wakeErr);
+            }
             return;
         }
 
@@ -584,6 +594,16 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
         const int glyphH = !hit.wordRect.empty() ? hit.wordRect.height()
                                                  : (cjkMatch.valid ? cjkMatch.glyphScreenRect.height() : 0);
         IScreenCapture::encodeRoiWithCursorMarkerJpeg(img, jpeg, cropMaxW, cropJpegQ, focusRect, cropMode, cropMaxH, glyphH);
+    }
+
+    std::shared_ptr<void> localAiGuard;
+    std::string wakeErr;
+    if (deps_.prepareLocalAi &&
+        !deps_.prepareLocalAi(cfgSnap, cancelFlag.get(), localAiGuard, wakeErr)) {
+        if (!cancelFlag->load(std::memory_order_acquire)) {
+            postAiDone(false, wakeErr);
+        }
+        return;
     }
 
     AiExplainResult aiRes = AiClient::explainAndTranslate(cfgSnap, hit, jpeg, cancelFlag.get(), &img.context, &initialDict);
@@ -781,6 +801,16 @@ void LookupOrchestrator::executeParagraphJob(const LookupJob& job) {
         deps_.postUiEvent(std::move(ev));
     };
 
+    std::shared_ptr<void> localAiGuard;
+    std::string wakeErr;
+    if (deps_.prepareLocalAi &&
+        !deps_.prepareLocalAi(cfgSnap, cancelFlag.get(), localAiGuard, wakeErr)) {
+        if (!cancelFlag->load(std::memory_order_acquire)) {
+            postDone(false, initialProviderLabel, wakeErr);
+        }
+        return;
+    }
+
     auto res = AiClient::translateParagraphStream(
         cfgSnap, jpeg, ocrText, &img.context, deltaCb, cancelFlag.get(), highDetail);
 
@@ -799,83 +829,6 @@ void LookupOrchestrator::executeParagraphJob(const LookupJob& job) {
 
     if (cancelFlag->load(std::memory_order_acquire)) return;
     postDone(res.ok, res.providerLabel, res.ok ? "" : res.errorMessage);
-}
-
-void LookupOrchestrator::triggerPreviewCard(std::function<void(BoundedTaskWorker::Task)> enqueueBg) {
-    const AppConfig& cfg = *deps_.cfg;
-    const auto disp = platform::getCursorDisplayInfo();
-
-    CapturedImage cap;
-    cap.cursorX = disp.cursor.x;
-    cap.cursorY = disp.cursor.y;
-    cap.dpi = disp.dpi;
-    cap.monitorRect = disp.monitorRect;
-    cap.workRect = disp.workRect;
-
-    OcrHit hit;
-    hit.found = true;
-    hit.word = hit.rawToken = "ephemeral";
-    hit.wordRect = { disp.cursor.x - 40, disp.cursor.y - 12, disp.cursor.x + 40, disp.cursor.y + 12 };
-    hit.sentence = "The ephemeral beauty of the cherry blossoms fades within days.";
-
-    DictEntry entry = deps_.dictMgr->lookup("ephemeral");
-    if (!entry.found) {
-        entry.found = true;
-        entry.headword = "ephemeral";
-        entry.phonetic = "\xC9\xAA\xCB\x88""fem\xC9\x99r\xC9\x99l";
-        entry.tags = "GRE \xC2\xB7 TOEFL";
-        entry.source = "ECDICT";
-        entry.senses.push_back({ "adj.", "\xE7\x9F\xAD\xE6\x9A\x82\xE7\x9A\x84\xEF\xBC\x9B\xE8\xBD\xAC\xE7\x9E\xAC\xE5\x8D\xB3\xE9\x80\x9D\xE7\x9A\x84\xEF\xBC\x9B\xE6\x9C\x9D\xE7\x94\x9F\xE6\x9A\xAE\xE6\xAD\xBB\xE7\x9A\x84", "" });
-    }
-
-    uint64_t reqId = ++currentReqId_;
-    previewReqId_ = reqId;
-    cancelActive();
-    resetPrefetchState(true);
-    if (cfg.highlightPickedWord) {
-        WordBackdropStyle previewBg;
-        previewBg.isDarkBackdrop = ui::resolveDarkTheme(cfg.theme);
-        previewBg.luminance = previewBg.isDarkBackdrop ? 0.14f : 0.94f;
-        WordHighlightAnchor previewAnchor;
-        previewAnchor.enableContentWatch = false;
-        deps_.wordHighlight->showWord(reqId, hit.wordRect, cap.dpi, cap.monitorRect,
-                                      previewBg, WordContentSignature{}, previewAnchor,
-                                      computeHighlightFadeInMs(cfg.holdMs, 0.0f, false), true);
-    }
-    deps_.popup->showOffline(reqId, entry, hit, cap, cfg, true);
-    if (cfg.autoReadOnHover) deps_.popup->speakWord();
-
-    enqueueBg([this, reqId](const std::atomic<bool>& stop) {
-        for (int i = 0; i < 9; ++i) {
-            if (stop.load(std::memory_order_acquire) || currentReqId_.load() != reqId) return;
-            platform::sleepMs(50);
-        }
-        if (stop.load(std::memory_order_acquire) || currentReqId_.load() != reqId) return;
-        auto payload = std::make_unique<AiPayload>();
-        payload->requestId = reqId;
-        payload->result.ok = true;
-        payload->result.word = "ephemeral";
-        payload->result.providerLabel = "Local VLM \xC2\xB7 Qwen3-VL";
-        payload->result.contextMeaning = "\xE8\xBD\xAC\xE7\x9E\xAC\xE5\x8D\xB3\xE9\x80\x9D\xE7\x9A\x84\xEF\xBC\x88\xE6\xAD\xA4\xE5\xA4\x84\xE5\xBD\xA2\xE5\xAE\xB9\xE6\xA8\xB1\xE8\x8A\xB1\xE8\x8A\xB1\xE6\x9C\x9F\xE6\x9E\x81\xE7\x9F\xAD\xE3\x80\x81\xE7\xA8\x8D\xE7\xBA\xB5\xE5\x8D\xB3\xE9\x80\x9D\xEF\xBC\x89";
-        payload->result.sentence = highlightWordInSentence(
-            "The ephemeral beauty of the cherry blossoms fades within days.", "ephemeral");
-        payload->result.translation = parseHighlightMarkers(
-            "\xE6\xA8\xB1\xE8\x8A\xB1[[\xE8\xBD\xAC\xE7\x9E\xAC\xE5\x8D\xB3\xE9\x80\x9D]]\xE7\x9A\x84\xE7\xBE\x8E\xE5\x9C\xA8\xE5\x87\xA0\xE5\xA4\xA9\xE5\x86\x85\xE4\xBE\xBF\xE4\xBC\x9A\xE6\xB6\x88\xE9\x80\x9D\xE3\x80\x82");
-        payload->result.alignments = resolveWordAlignments(
-            payload->result.sentence,
-            payload->result.translation,
-            {
-                { "ephemeral", "\xE8\xBD\xAC\xE7\x9E\xAC\xE5\x8D\xB3\xE9\x80\x9D" },
-                { "beauty", "\xE7\xBE\x8E" },
-                { "cherry blossoms", "\xE6\xA8\xB1\xE8\x8A\xB1" },
-                { "fades", "\xE6\xB6\x88\xE9\x80\x9D" },
-                { "within days", "\xE5\x9C\xA8\xE5\x87\xA0\xE5\xA4\xA9\xE5\x86\x85" }
-            });
-        UiEvent ev;
-        ev.kind = UiEvent::Kind::AiResult;
-        ev.ai = std::move(payload);
-        deps_.postUiEvent(std::move(ev));
-    });
 }
 
 } // namespace hoverdict

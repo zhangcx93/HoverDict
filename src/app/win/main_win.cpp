@@ -45,6 +45,7 @@ constexpr UINT WM_APP_DRAIN_UI             = WM_APP + 100;
 constexpr UINT WM_APP_DRAIN_HOOKS          = WM_APP + 101;
 constexpr UINT WM_APP_SHOW_MAIN            = WM_APP + 106;
 constexpr UINT WM_APP_DEFERRED_BOOT        = WM_APP + 107;
+constexpr UINT_PTR kTimerIdleUnload        = 1;
 
 class HoverDictApp {
 public:
@@ -197,6 +198,10 @@ public:
             }
         }
 
+        if (!isQaMode_) {
+            SetTimer(ctrlHwnd_.load(std::memory_order_acquire), kTimerIdleUnload, 60000, nullptr);
+        }
+
         initElapsedMs_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tInit0).count();
         logInfo("HoverDict ready in " + std::to_string(static_cast<int>(initElapsedMs_)) + "ms" +
                 ((!isQaMode_ && startMinimized) ? " (minimized to tray)" : "") +
@@ -214,17 +219,12 @@ public:
         return static_cast<int>(msg.wParam);
     }
 
-    void triggerPreviewCard() {
-        services_.triggerPreviewCard();
-    }
-
     int runQa(const std::wstring& outDir) {
         QaAppContext ctx{
             hInst_, ctrlHwnd_.load(std::memory_order_acquire), cfg_, initElapsedMs_,
             capture_, ocr_, services_.cjkGlyphMatcher(), services_.dictMgr(), popup_, wordHighlight_, mainWnd_, hotkeys_,
             settings_, onboarding_, services_.localRuntime(), services_.modelMgr(), services_.dictDownloader(), services_.lookup(),
             [this]() { return services_.totalLoadedEntries(); },
-            [this]() { triggerPreviewCard(); },
             [this]() { shutdown(); }
         };
         return runQaSuite(ctx, outDir);
@@ -346,6 +346,7 @@ private:
         tray_.destroy();
 
         if (HWND h = ctrlHwnd_.exchange(nullptr, std::memory_order_acq_rel)) {
+            KillTimer(h, kTimerIdleUnload);
             WTSUnRegisterSessionNotification(h);
             DestroyWindow(h);
         }
@@ -389,7 +390,7 @@ private:
         tts_.updateConfig(cfg_.ttsAccent, cfg_.ttsVoiceHint);
         tray_.updateTooltip(cfg_);
         if (langChanged || aiChanged) {
-            auto st = formatLocalizedAiStatus(cfg_);
+            auto st = aiChanged ? formatLocalizedAiStatus(cfg_) : services_.formatCurrentAiStatus(cfg_);
             mainWnd_.setAiServerStatus(st.text, st.ready);
         }
         mainWnd_.updateConfig(cfg_, services_.totalLoadedEntries());
@@ -469,10 +470,28 @@ private:
                 return 0;
 
             case WM_POWERBROADCAST:
-                if (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND) {
+                if (wParam == PBT_APMSUSPEND) {
+                    services_.lookup().cancelActive();
+                    services_.cancelMainAi();
+                    popup_.hide();
+                    wordHighlight_.hideImmediate();
+                    regionOverlay_.hideImmediate();
+                    hotkeys_.resetKeyState();
+                    services_.suspendManagedLlamaForStandby(cfg_, [this](const std::string& text, bool ready) {
+                        mainWnd_.setAiServerStatus(text, ready);
+                    });
+                } else if (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND) {
                     resetDisplayAndHooks("System resume detected; resetting DXGI capture, popup, and hooks");
                 }
                 return TRUE;
+
+            case WM_TIMER:
+                if (wParam == kTimerIdleUnload && !shuttingDown_.load(std::memory_order_acquire)) {
+                    services_.checkIdleManagedLlamaUnload(cfg_, [this](const std::string& text, bool ready) {
+                        mainWnd_.setAiServerStatus(text, ready);
+                    });
+                }
+                return 0;
 
             case WM_WTSSESSION_CHANGE:
                 if (wParam == WTS_SESSION_UNLOCK || wParam == WTS_CONSOLE_CONNECT || wParam == WTS_REMOTE_CONNECT) {
@@ -514,7 +533,6 @@ private:
                     case IDM_TRAY_TOGGLE_ENABLED:  cfg_.enabled = !cfg_.enabled; applyNewConfig(cfg_); break;
                     case IDM_TRAY_TOGGLE_AUTOREAD: cfg_.autoReadOnHover = !cfg_.autoReadOnHover; applyNewConfig(cfg_); break;
                     case IDM_TRAY_TRANSLATE_REGION: startRegionSnipMode(); break;
-                    case IDM_TRAY_TEST_POPUP:      triggerPreviewCard(); break;
                     case IDM_TRAY_IMPORT_DICT: {
                         HWND owner = mainWnd_.isVisible() ? mainWnd_.hwnd() : ctrlHwnd_.load(std::memory_order_acquire);
                         std::string p = ui::browseForDictionaryFile(owner, resolveUiLanguage(cfg_.uiLanguage));
@@ -538,7 +556,6 @@ private:
                     case IDM_TRAY_SETUP_GUIDE:   openOnboarding(); break;
                     case IDM_TRAY_SETTINGS:      openSettings(); break;
                     case IDM_TRAY_CHECK_UPDATES: openSettings(4, true); break;
-                    case IDM_TRAY_OPEN_CONFIG:   ShellExecuteW(nullptr, L"open", configPath_.c_str(), nullptr, nullptr, SW_SHOWNORMAL); break;
                     case IDM_TRAY_QUIT:        PostQuitMessage(0); break;
                     default: break;
                 }
@@ -677,7 +694,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
                 }
                 exitCode = app.runQa(outDir);
             } else {
-                if (cmdLine.find(L"--preview") != std::wstring::npos) app.triggerPreviewCard();
                 exitCode = app.runMessageLoop();
             }
         } else {

@@ -33,6 +33,9 @@ public:
         std::function<void(uint64_t reqId, const OcrHit& hit, const DictEntry& entry, const ScreenContext& ctx)> onHistoryOffline;
         std::function<void(uint64_t reqId, const AiExplainResult& ai, const DictEntry* correctedDict, const ScreenContext& ctx)> onHistoryAi;
         std::function<void(uint64_t reqId, const std::vector<WordAlignment>& alignments)> onHistoryAlignments;
+        std::function<bool()> isLocalAiStandby;
+        std::function<bool(const AppConfig& cfg, const std::atomic<bool>* cancelFlag,
+                           std::shared_ptr<void>& outGuard, std::string& outError)> prepareLocalAi;
     };
 
     void attach(Deps deps) { deps_ = std::move(deps); }
@@ -54,8 +57,6 @@ public:
     void handleParagraphStarted(std::unique_ptr<ParagraphStartPayload> payload);
     void handleParagraphChunk(uint64_t reqId, const std::string& deltaUtf8);
     void handleParagraphDone(uint64_t reqId, bool ok, const std::string& providerLabel, const std::string& errorMessage);
-
-    void triggerPreviewCard(std::function<void(BoundedTaskWorker::Task)> enqueueBg);
 
 private:
     struct AiGate {
@@ -131,7 +132,6 @@ private:
     bool bufferedAiDone_ = false;
     bool bufferedAiDoneHideIfBlank_ = false;
     std::string bufferedAiDoneError_;
-    uint64_t previewReqId_ = 0;
     uint64_t activePickReqId_ = 0;
     ScreenContext activePickCtx_{};
 };

@@ -28,6 +28,19 @@ bool ActiveModelsGuard::matches(const InstalledModel& model) const {
            (!model.id.empty() && (model.id == visId_ || model.id == transId_));
 }
 
+namespace {
+
+ManagedLlamaConfig buildManagedLlamaConfig(const AppConfig& cfg) {
+    ManagedLlamaConfig mlCfg = cfg.ai.managedLlama;
+    if (mlCfg.serverExe.empty()) mlCfg.serverExe = platform::defaultLlamaServerRelPath();
+    if (mlCfg.modelAlias.empty()) mlCfg.modelAlias = cfg.ai.model;
+    if (mlCfg.translateModelAlias.empty()) mlCfg.translateModelAlias = cfg.ai.translateModel;
+    if (cfg.ai.mode != "local_split") mlCfg.translateAutoStart = false;
+    return mlCfg;
+}
+
+} // namespace
+
 AiStatusLabel formatLocalizedAiStatus(const AppConfig& cfg) {
     const UiLang lang = resolveUiLanguage(cfg.uiLanguage);
     const AiProvider prov = cfg.ai.effectiveProvider();
@@ -45,6 +58,14 @@ AiStatusLabel formatLocalizedAiStatus(const AppConfig& cfg) {
         return { srv + " \xC2\xB7 " + std::string(trUtf8(lang, StrId::MainAiStatusChecking)), false };
     }
     return formatPendingAiStatus(cfg);
+}
+
+std::string formatStandbyAiStatus(const AppConfig& cfg) {
+    const UiLang lang = resolveUiLanguage(cfg.uiLanguage);
+    std::string label = !cfg.ai.managedLlama.modelAlias.empty()
+        ? cfg.ai.managedLlama.modelAlias
+        : (!cfg.ai.model.empty() ? cfg.ai.model : std::string("Local AI"));
+    return label + " \xC2\xB7 " + std::string(trUtf8(lang, StrId::MainAiStatusStandby));
 }
 
 bool autoBindInstalledLocalModelIfNeeded(AppConfig& cfg, ModelManager& modelMgr) {
@@ -114,11 +135,17 @@ void AppServices::attachOrchestrator(IScreenCapture* capture,
                 saveHistoryAsync();
                 if (onHistoryUpdated_) onHistoryUpdated_(id, false);
             }
+        },
+        [this]() { return localRuntime_.isInStandby(); },
+        [this](const AppConfig& cfgSnap, const std::atomic<bool>* cancelFlag,
+               std::shared_ptr<void>& outGuard, std::string& outError) {
+            return prepareLocalAiForRequest(cfgSnap, cancelFlag, outGuard, outError);
         }
     });
 }
 
 void AppServices::startWorkers() {
+    shuttingDown_.store(false, std::memory_order_release);
     lookup_.start();
     mainAiWorker_.start([this](MainAiJob& job, const std::atomic<bool>& stop) {
         if (job.cancelFlag && job.cancelFlag->load(std::memory_order_acquire)) return;
@@ -128,7 +155,19 @@ void AppServices::startWorkers() {
             initDict = dictMgr_.lookup(job.query);
             initPtr = &initDict;
         }
-        AiExplainResult res = AiClient::explainOrTranslateText(job.cfgSnap, job.query, job.cancelFlag.get(), initPtr);
+        std::shared_ptr<void> localAiGuard;
+        std::string wakeErr;
+        AiExplainResult res;
+        if (!prepareLocalAiForRequest(job.cfgSnap, job.cancelFlag.get(), localAiGuard, wakeErr)) {
+            if ((job.cancelFlag && job.cancelFlag->load(std::memory_order_acquire)) ||
+                stop.load(std::memory_order_acquire)) {
+                return;
+            }
+            res.ok = false;
+            res.errorMessage = wakeErr.empty() ? "Local AI failed to start" : wakeErr;
+        } else {
+            res = AiClient::explainOrTranslateText(job.cfgSnap, job.query, job.cancelFlag.get(), initPtr);
+        }
         if (res.ok && res.hasSentence()) {
             augmentWordAlignmentsWithDict(res.sentence, res.translation,
                 [this](const std::string& w) { return dictMgr_.lookup(w); }, res.alignments);
@@ -151,6 +190,7 @@ void AppServices::startWorkers() {
 }
 
 void AppServices::stopWorkers() {
+    shuttingDown_.store(true, std::memory_order_release);
     cancelMainAi();
     localRuntime_.requestStop();
     cjkGlyphMatcher_.stop();
@@ -337,11 +377,7 @@ void AppServices::startManagedAiOrProbe(const AppConfig& cfg,
 
     // Built-in local managed llama-server
     if (snap.ai.managedLlama.autoStart || snap.ai.managedLlama.translateAutoStart) {
-        ManagedLlamaConfig mlCfg = snap.ai.managedLlama;
-        if (mlCfg.serverExe.empty()) mlCfg.serverExe = platform::defaultLlamaServerRelPath();
-        if (mlCfg.modelAlias.empty()) mlCfg.modelAlias = snap.ai.model;
-        if (mlCfg.translateModelAlias.empty()) mlCfg.translateModelAlias = snap.ai.translateModel;
-        if (snap.ai.mode != "local_split") mlCfg.translateAutoStart = false;
+        ManagedLlamaConfig mlCfg = buildManagedLlamaConfig(snap);
 
         enqueueRuntimeTask([this, mlCfg](const std::atomic<bool>& stop) {
             if (stop.load(std::memory_order_acquire)) return;
@@ -356,6 +392,68 @@ void AppServices::startManagedAiOrProbe(const AppConfig& cfg,
     } else {
         enqueueRuntimeTask([this](const std::atomic<bool>&) { localRuntime_.stopManagedLlama(); });
     }
+}
+
+bool AppServices::suspendManagedLlamaForStandby(const AppConfig& cfg,
+                                                const std::function<void(const std::string&, bool)>& onStatus) {
+    if (cfg.ai.effectiveProvider() != AiProvider::BuiltinLocal) return false;
+    const uint64_t gen = localRuntime_.requestStandbyForSuspend();
+    if (gen == 0) return false;
+    logInfo("System sleep detected — unloading managed llama-server to save RAM/battery (will wake automatically on next lookup)");
+    if (onStatus) onStatus(formatStandbyAiStatus(cfg), false);
+    runtimeWorker_.submit([this, gen](const std::atomic<bool>&) {
+        localRuntime_.stopManagedLlamaForStandby(gen);
+    });
+    return true;
+}
+
+bool AppServices::checkIdleManagedLlamaUnload(const AppConfig& cfg,
+                                              const std::function<void(const std::string&, bool)>& onStatus,
+                                              uint64_t idleTimeoutMs) {
+    if (cfg.ai.effectiveProvider() != AiProvider::BuiltinLocal) return false;
+    const uint64_t gen = localRuntime_.requestStandbyIfIdle(platform::monotonicMs(), idleTimeoutMs);
+    if (gen == 0) return false;
+    const uint64_t mins = std::max<uint64_t>(1, idleTimeoutMs / 60000ULL);
+    logInfo("Managed llama-server idle for " + std::to_string(mins) +
+            " min — unloading to save RAM/battery (will wake automatically on next lookup)");
+    if (onStatus) onStatus(formatStandbyAiStatus(cfg), false);
+    runtimeWorker_.submit([this, gen](const std::atomic<bool>&) {
+        localRuntime_.stopManagedLlamaForStandby(gen);
+    });
+    return true;
+}
+
+bool AppServices::prepareLocalAiForRequest(const AppConfig& cfg,
+                                           const std::atomic<bool>* cancelFlag,
+                                           std::shared_ptr<void>& outGuard,
+                                           std::string& outError) {
+    if (shuttingDown_.load(std::memory_order_acquire) ||
+        (cancelFlag && cancelFlag->load(std::memory_order_acquire))) {
+        return false;
+    }
+    if (cfg.ai.effectiveProvider() != AiProvider::BuiltinLocal) return true;
+    if (!cfg.ai.managedLlama.autoStart && !cfg.ai.managedLlama.translateAutoStart) return true;
+
+    outGuard = std::make_shared<LocalRuntimeManager::ScopedActivityGuard>(&localRuntime_);
+    ManagedLlamaConfig mlCfg = buildManagedLlamaConfig(cfg);
+    return localRuntime_.ensureManagedLlamaReady(
+        mlCfg,
+        [this](bool ready, const std::string& detail) {
+            UiEvent ev;
+            ev.kind = UiEvent::Kind::AiStatus;
+            ev.flag = ready;
+            ev.text = detail;
+            emitUiEvent(std::move(ev));
+        },
+        cancelFlag,
+        &outError);
+}
+
+AiStatusLabel AppServices::formatCurrentAiStatus(const AppConfig& cfg) const {
+    if (cfg.ai.effectiveProvider() == AiProvider::BuiltinLocal && localRuntime_.isInStandby()) {
+        return { formatStandbyAiStatus(cfg), false };
+    }
+    return formatLocalizedAiStatus(cfg);
 }
 
 bool AppServices::tryRecoverUnexpectedLlamaDeath(const AppConfig& cfg,
@@ -382,10 +480,6 @@ bool AppServices::tryRecoverUnexpectedLlamaDeath(const AppConfig& cfg,
         onStatus(std::string(trUtf8(lang, StrId::MainAiStatusOffline)), false);
     }
     return false;
-}
-
-void AppServices::triggerPreviewCard() {
-    lookup_.triggerPreviewCard([this](BoundedTaskWorker::Task fn) { bgWorker_.submit(std::move(fn)); });
 }
 
 void AppServices::dispatchUiEvent(UiEvent ev, const AppConfig& cfg, const UiDispatchCallbacks& cbs) {

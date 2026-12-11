@@ -44,7 +44,6 @@ struct QaAppContext {
     LookupOrchestrator& lookup;
 
     std::function<size_t()> totalLoadedEntries;
-    std::function<void()> triggerPreviewCard;
     std::function<void()> shutdown;
 };
 

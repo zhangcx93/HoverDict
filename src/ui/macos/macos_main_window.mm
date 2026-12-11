@@ -1370,7 +1370,7 @@ struct MacMainWindow::Impl {
         NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
                                   NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable |
                                   NSWindowStyleMaskFullSizeContentView;
-        window = [[NSWindow alloc] initWithContentRect:frame styleMask:style backing:NSBackingStoreBuffered defer:NO];
+        window = [[HoverDictStandardWindow alloc] initWithContentRect:frame styleMask:style backing:NSBackingStoreBuffered defer:NO];
         window.title = @"HoverDict";
         window.titleVisibility = NSWindowTitleHidden;
         window.titlebarAppearsTransparent = YES;
@@ -2630,8 +2630,7 @@ void MacMainWindow::showAndFocus() {
         } else {
             impl_->rebuildHistoryRail(false);
         }
-        [NSApp activateIgnoringOtherApps:YES];
-        [impl_->window makeKeyAndOrderFront:nil];
+        macui::presentStandardWindow(impl_->window);
         [impl_->window makeFirstResponder:impl_->searchField];
     }
 }

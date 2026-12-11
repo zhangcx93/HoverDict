@@ -4,6 +4,7 @@
 #include "platform/process.h"
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <mutex>
@@ -84,6 +85,13 @@ ResolvedAccelLaunch resolveAccelLaunch(const ManagedLlamaConfig& cfg,
                                        const HardwareAccelInventory& inv);
 std::string inferExternalServerLabel(const std::string& endpoint);
 bool ollamaModelNameMatches(const std::string& installedName, const std::string& configuredName);
+bool shouldUnloadManagedLlamaForIdle(bool hasRunningProcess,
+                                     bool inStandby,
+                                     bool startupInProgress,
+                                     int activeRequests,
+                                     uint64_t lastActivityMs,
+                                     uint64_t nowMs,
+                                     uint64_t idleTimeoutMs);
 
 struct ManagedLlamaLaunchParams {
     std::string modelPath;
@@ -127,6 +135,23 @@ std::vector<std::string> buildMacManagedLlamaEnvEntries(const std::vector<std::s
 class LocalRuntimeManager {
 public:
     using StatusCallback = std::function<void(bool ready, const std::string& statusText)>;
+    static constexpr uint64_t kDefaultIdleUnloadMs = 10ULL * 60ULL * 1000ULL;
+
+    // RAII guard marking an in-flight local AI request so idle unload never interrupts inference
+    // and resets the idle timer both when the request starts and when it completes.
+    class ScopedActivityGuard {
+    public:
+        explicit ScopedActivityGuard(LocalRuntimeManager* mgr) : mgr_(mgr) {
+            if (mgr_) mgr_->beginActivity();
+        }
+        ~ScopedActivityGuard() {
+            if (mgr_) mgr_->endActivity();
+        }
+        ScopedActivityGuard(const ScopedActivityGuard&) = delete;
+        ScopedActivityGuard& operator=(const ScopedActivityGuard&) = delete;
+    private:
+        LocalRuntimeManager* mgr_ = nullptr;
+    };
 
     LocalRuntimeManager() = default;
     ~LocalRuntimeManager();
@@ -163,10 +188,32 @@ public:
                                  const platform::ManagedProcess* managedProcForGpuPrio = nullptr);
 
     // Non-blocking launch + health wait + warmup on managed background thread.
-    void startManagedLlamaAsync(const ManagedLlamaConfig& cfg, StatusCallback onStatus = nullptr);
+    void startManagedLlamaAsync(const ManagedLlamaConfig& cfg, StatusCallback onStatus = nullptr,
+                                bool skipWarmup = false);
+    // Ensures managed llama-server is running and healthy for `cfg`. O(1) fast path when already
+    // running; wakes from standby or waits for an in-flight startup cooperatively.
+    bool ensureManagedLlamaReady(const ManagedLlamaConfig& cfg,
+                                 StatusCallback onStatus = nullptr,
+                                 const std::atomic<bool>* cancelFlag = nullptr,
+                                 std::string* outError = nullptr);
     // Signals any in-flight startup/probe/warmup to abort cooperatively without blocking the caller.
     void requestStop();
     void stopManagedLlama();
+
+    // Standby lifecycle (system sleep & idle auto-unload): non-blocking request on UI thread,
+    // actual process teardown via stopManagedLlamaForStandby(gen) on a worker thread.
+    uint64_t requestStandbyForSuspend();
+    uint64_t requestStandbyIfIdle(uint64_t nowMs, uint64_t idleTimeoutMs = kDefaultIdleUnloadMs);
+    void stopManagedLlamaForStandby(uint64_t standbyGen);
+
+    void beginActivity();
+    void endActivity();
+    void touchActivity(uint64_t nowMs = 0);
+    int activeRequestCount() const { return activeRequests_.load(std::memory_order_acquire); }
+    bool isInStandby() const { return inStandby_.load(std::memory_order_acquire); }
+    bool isRunningOrStarting() const;
+    bool shouldUnloadForIdle(uint64_t nowMs, uint64_t idleTimeoutMs = kDefaultIdleUnloadMs) const;
+
     uint32_t primaryProcessId() const;
     uint32_t translateProcessId() const;
     // Returns true if a managed llama-server was started and exited unexpectedly while idle/running.
@@ -196,6 +243,15 @@ private:
         }
     };
 
+    static void buildInstanceSpecs(const ManagedLlamaConfig& cfg,
+                                   InstanceSpec& outPrimary,
+                                   InstanceSpec& outTranslate);
+    bool isSpecReadyLocked(bool isTranslate, const InstanceSpec& want) const;
+    void startManagedLlamaLocked(const ManagedLlamaConfig& cfg,
+                                 const InstanceSpec& wantPrimary,
+                                 const InstanceSpec& wantTranslate,
+                                 StatusCallback onStatus,
+                                 bool skipWarmup);
     bool launchInstanceLocked(const InstanceSpec& spec,
                               const ResolvedAccelLaunch& accel,
                               platform::ManagedProcess& proc,
@@ -203,13 +259,23 @@ private:
     void terminateAllLocked();
 
     mutable std::mutex mu_;
+    std::condition_variable startupCv_;
     std::mutex lifecycleMu_;
     platform::ManagedProcess primaryProc_;
     platform::ManagedProcess translateProc_;
     InstanceSpec runningPrimary_;
     InstanceSpec runningTranslate_;
+    InstanceSpec pendingPrimary_;
+    InstanceSpec pendingTranslate_;
+    bool primaryReusedPort_ = false;
+    bool translateReusedPort_ = false;
+    std::string lastStartupError_;
     std::atomic<bool> stopRequested_{ false };
     std::atomic<bool> startupInProgress_{ false };
+    std::atomic<bool> inStandby_{ false };
+    std::atomic<uint64_t> standbyGen_{ 0 };
+    std::atomic<uint64_t> lastActivityMs_{ 0 };
+    std::atomic<int> activeRequests_{ 0 };
     std::thread startupThread_;
 };
 

@@ -115,13 +115,88 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
+      - name: Import macOS Signing Certificate (Self-Signed or Developer ID)
+        id: macos_sign
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          MACOS_NOTARY_APPLE_ID: ${{ secrets.MACOS_NOTARY_APPLE_ID }}
+          MACOS_NOTARY_TEAM_ID: ${{ secrets.MACOS_NOTARY_TEAM_ID }}
+          MACOS_NOTARY_APP_PASSWORD: ${{ secrets.MACOS_NOTARY_APP_PASSWORD }}
+        run: |
+          if [[ -z "${MACOS_CERT_P12_BASE64}" ]]; then
+            echo "MACOS_CERT_P12_BASE64 secret not set — falling back to ad-hoc signing (-)."
+            echo "sign_identity=-" >> "$GITHUB_OUTPUT"
+            echo "keychain_path=" >> "$GITHUB_OUTPUT"
+            echo "notarize_profile=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          KC_PATH="${RUNNER_TEMP}/hoverdict-signing.keychain-db"
+          KC_PASS="$(uuidgen)"
+          CERT_FILE="${RUNNER_TEMP}/hoverdict-cert.p12"
+
+          printf '%s' "${MACOS_CERT_P12_BASE64}" | base64 --decode > "${CERT_FILE}"
+          security create-keychain -p "${KC_PASS}" "${KC_PATH}"
+          security set-keychain-settings -lut 21600 "${KC_PATH}"
+          security unlock-keychain -p "${KC_PASS}" "${KC_PATH}"
+          security import "${CERT_FILE}" -k "${KC_PATH}" -P "${MACOS_CERT_PASSWORD}" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KC_PASS}" "${KC_PATH}" >/dev/null
+          security list-keychains -d user -s "${KC_PATH}" $(security list-keychains -d user | tr -d '"')
+          rm -f "${CERT_FILE}"
+
+          IDENT_LIST="$(security find-identity -p codesigning "${KC_PATH}")"
+          echo "${IDENT_LIST}"
+          SIGN_ID="${MACOS_SIGN_IDENTITY}"
+          if [[ -z "${SIGN_ID}" ]]; then
+            SIGN_ID="$(printf '%s\n' "${IDENT_LIST}" | awk '/1\)/ {print $2; exit}')"
+          fi
+          if [[ -z "${SIGN_ID}" ]]; then
+            echo "ERROR: No code-signing identity found inside MACOS_CERT_P12_BASE64." >&2
+            exit 1
+          fi
+
+          NOTARY_PROF=""
+          if [[ "${IDENT_LIST}" == *"Developer ID Application"* && \
+                -n "${MACOS_NOTARY_APPLE_ID}" && \
+                -n "${MACOS_NOTARY_TEAM_ID}" && \
+                -n "${MACOS_NOTARY_APP_PASSWORD}" ]]; then
+            NOTARY_PROF="hoverdict-ci-notary"
+            xcrun notarytool store-credentials "${NOTARY_PROF}" \
+              --apple-id "${MACOS_NOTARY_APPLE_ID}" \
+              --team-id "${MACOS_NOTARY_TEAM_ID}" \
+              --password "${MACOS_NOTARY_APP_PASSWORD}" \
+              --keychain "${KC_PATH}"
+          fi
+
+          echo "sign_identity=${SIGN_ID}" >> "$GITHUB_OUTPUT"
+          echo "keychain_path=${KC_PATH}" >> "$GITHUB_OUTPUT"
+          echo "notarize_profile=${NOTARY_PROF}" >> "$GITHUB_OUTPUT"
+
       - name: Build, Test, Sign, and Package DMG + Minimal Update
         run: |
           chmod +x build.sh scripts/package_macos.sh
-          ./scripts/package_macos.sh \
-            --config Release \
-            --github-repo "${{ needs.prepare.outputs.release_repo }}" \
+          PKG_ARGS=(
+            --config Release
+            --github-repo "${{ needs.prepare.outputs.release_repo }}"
             --out-dir dist
+            --sign "${{ steps.macos_sign.outputs.sign_identity }}"
+          )
+          if [[ -n "${{ steps.macos_sign.outputs.keychain_path }}" ]]; then
+            PKG_ARGS+=(--keychain "${{ steps.macos_sign.outputs.keychain_path }}")
+          fi
+          if [[ -n "${{ steps.macos_sign.outputs.notarize_profile }}" ]]; then
+            PKG_ARGS+=(--notarize-profile "${{ steps.macos_sign.outputs.notarize_profile }}")
+          fi
+          ./scripts/package_macos.sh "${PKG_ARGS[@]}"
+
+      - name: Clean Up Temporary Signing Keychain
+        if: always() && steps.macos_sign.outputs.keychain_path != ''
+        run: |
+          security delete-keychain "${{ steps.macos_sign.outputs.keychain_path }}" 2>/dev/null || true
+          rm -f "${RUNNER_TEMP}/hoverdict-cert.p12"
+
       - uses: actions/upload-artifact@v7
         with:
           name: dist-macos-${{ matrix.arch }}

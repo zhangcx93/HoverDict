@@ -541,11 +541,11 @@ struct MacSettingsWindow::Impl {
         [splitVC addSplitViewItem:detailItem];
 
         // 4) Window configuration
-        window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 880, 620)
-                                             styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
-                                                        NSWindowStyleMaskResizable | NSWindowStyleMaskFullSizeContentView)
-                                               backing:NSBackingStoreBuffered
-                                                 defer:NO];
+        window = [[HoverDictStandardWindow alloc] initWithContentRect:NSMakeRect(0, 0, 880, 620)
+                                                            styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
+                                                                       NSWindowStyleMaskResizable | NSWindowStyleMaskFullSizeContentView)
+                                                              backing:NSBackingStoreBuffered
+                                                                defer:NO];
         window.titlebarAppearsTransparent = YES;
         window.titleVisibility = NSWindowTitleHidden;
         window.toolbarStyle = NSWindowToolbarStyleUnifiedCompact;
@@ -1780,11 +1780,11 @@ struct MacSettingsWindow::Impl {
     void ensureModelLibraryWindow() {
         if (modelLibWindow) return;
 
-        modelLibWindow = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 740, 590)
-                                                     styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
-                                                                NSWindowStyleMaskResizable | NSWindowStyleMaskFullSizeContentView)
-                                                       backing:NSBackingStoreBuffered
-                                                         defer:NO];
+        modelLibWindow = [[HoverDictStandardWindow alloc] initWithContentRect:NSMakeRect(0, 0, 740, 590)
+                                                                    styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
+                                                                               NSWindowStyleMaskResizable | NSWindowStyleMaskFullSizeContentView)
+                                                                      backing:NSBackingStoreBuffered
+                                                                        defer:NO];
         modelLibWindow.titlebarAppearsTransparent = YES;
         modelLibWindow.titleVisibility = NSWindowTitleHidden;
         modelLibWindow.titlebarSeparatorStyle = NSTitlebarSeparatorStyleNone;
@@ -3002,8 +3002,7 @@ void MacSettingsWindow::show(const AppConfig& currentCfg,
         if (impl_->modelLibWindow && impl_->modelLibWindow.isVisible) {
             impl_->rebuildModelLibraryContent();
         }
-        [NSApp activateIgnoringOtherApps:YES];
-        [impl_->window makeKeyAndOrderFront:nil];
+        macui::presentStandardWindow(impl_->window);
     }
 }
 

@@ -149,27 +149,35 @@ void TrayIcon::showContextMenu(const AppConfig& cfg) {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
     UiLang lang = resolveUiLanguage(cfg.uiLanguage);
+
+    // Group 1: Open UI
     AppendMenuW(menu, MF_STRING, IDM_TRAY_OPEN_MAIN, trW(lang, StrId::TrayOpenMain).c_str());
     SetMenuDefaultItem(menu, IDM_TRAY_OPEN_MAIN, FALSE);
+    AppendMenuW(menu, MF_STRING, IDM_TRAY_SETTINGS, trW(lang, StrId::TraySettings).c_str());
+    AppendMenuW(menu, MF_STRING, IDM_TRAY_SETUP_GUIDE, trW(lang, StrId::TraySetupGuide).c_str());
+    AppendMenuW(menu, MF_STRING, IDM_TRAY_CHECK_UPDATES, trW(lang, StrId::TrayCheckUpdates).c_str());
+
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
+    // Group 2: Functions / Actions
+    std::wstring regionLabel = cfg.paragraphShortcutVks.empty()
+        ? trW(lang, StrId::TrayTranslateRegion)
+        : trFmtW(lang, StrId::TrayTranslateRegionFmt, utf8ToWide(formatShortcut(cfg.paragraphShortcutVks)));
+    AppendMenuW(menu, MF_STRING, IDM_TRAY_TRANSLATE_REGION, regionLabel.c_str());
+    AppendMenuW(menu, MF_STRING, IDM_TRAY_IMPORT_DICT, trW(lang, StrId::TrayImportDict).c_str());
+
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+
+    // Group 3: Toggle Options
     std::wstring enLabel = trFmtW(lang, StrId::TrayEnabledFmt,
                                   utf8ToWide(formatShortcut(cfg.shortcutVks)),
                                   std::to_wstring(cfg.holdMs));
     AppendMenuW(menu, MF_STRING | (cfg.enabled ? MF_CHECKED : MF_UNCHECKED), IDM_TRAY_TOGGLE_ENABLED, enLabel.c_str());
     AppendMenuW(menu, MF_STRING | (cfg.autoReadOnHover ? MF_CHECKED : MF_UNCHECKED), IDM_TRAY_TOGGLE_AUTOREAD, trW(lang, StrId::TrayAutoRead).c_str());
-    std::wstring regionLabel = cfg.paragraphShortcutVks.empty()
-        ? trW(lang, StrId::TrayTranslateRegion)
-        : trFmtW(lang, StrId::TrayTranslateRegionFmt, utf8ToWide(formatShortcut(cfg.paragraphShortcutVks)));
-    AppendMenuW(menu, MF_STRING, IDM_TRAY_TRANSLATE_REGION, regionLabel.c_str());
-    AppendMenuW(menu, MF_STRING, IDM_TRAY_TEST_POPUP, trW(lang, StrId::TrayPreviewPopup).c_str());
+
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, IDM_TRAY_IMPORT_DICT, trW(lang, StrId::TrayImportDict).c_str());
-    AppendMenuW(menu, MF_STRING, IDM_TRAY_SETUP_GUIDE, trW(lang, StrId::TraySetupGuide).c_str());
-    AppendMenuW(menu, MF_STRING, IDM_TRAY_SETTINGS, trW(lang, StrId::TraySettings).c_str());
-    AppendMenuW(menu, MF_STRING, IDM_TRAY_CHECK_UPDATES, trW(lang, StrId::TrayCheckUpdates).c_str());
-    AppendMenuW(menu, MF_STRING, IDM_TRAY_OPEN_CONFIG, trW(lang, StrId::TrayOpenConfig).c_str());
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+
+    // Group 4: Quit
     AppendMenuW(menu, MF_STRING, IDM_TRAY_QUIT, trW(lang, StrId::TrayQuit).c_str());
 
     POINT pt{};

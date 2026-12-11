@@ -79,6 +79,7 @@ private:
 
 // Shared localized AI status formatter (used on launch, config changes, and probing on all platforms).
 AiStatusLabel formatLocalizedAiStatus(const AppConfig& cfg);
+std::string formatStandbyAiStatus(const AppConfig& cfg);
 
 // Self-heals BuiltinLocal config when a model exists in models/ while modelPath is empty/missing.
 // Returns true if `cfg` was updated (caller should persist config).
@@ -148,16 +149,25 @@ public:
     void cancelMainAi();
     void enqueueMainAiQuery(uint64_t reqId, const std::string& query, const AppConfig& cfg);
 
-    // Managed local llama-server / external local probe + 3-attempt crash recovery
+    // Managed local llama-server / external local probe + standby & 3-attempt crash recovery
     void enqueueRuntimeTask(BoundedTaskWorker::Task fn);
     void startManagedAiOrProbe(const AppConfig& cfg,
                                bool isAutoRecovery,
                                const std::function<void(const std::string&, bool)>& onImmediateStatus);
     bool tryRecoverUnexpectedLlamaDeath(const AppConfig& cfg,
                                         const std::function<void(const std::string&, bool)>& onStatus);
+    bool suspendManagedLlamaForStandby(const AppConfig& cfg,
+                                       const std::function<void(const std::string&, bool)>& onStatus);
+    bool checkIdleManagedLlamaUnload(const AppConfig& cfg,
+                                     const std::function<void(const std::string&, bool)>& onStatus,
+                                     uint64_t idleTimeoutMs = LocalRuntimeManager::kDefaultIdleUnloadMs);
+    bool prepareLocalAiForRequest(const AppConfig& cfg,
+                                  const std::atomic<bool>* cancelFlag,
+                                  std::shared_ptr<void>& outGuard,
+                                  std::string& outError);
+    AiStatusLabel formatCurrentAiStatus(const AppConfig& cfg) const;
 
-    // Preview card + unified UI/Hook event routers
-    void triggerPreviewCard();
+    // Unified UI/Hook event routers
     void dispatchUiEvent(UiEvent ev, const AppConfig& cfg, const UiDispatchCallbacks& cbs);
     void dispatchHookEvent(const HookEvent& ev, const AppConfig& cfg, const HookDispatchCallbacks& cbs);
 
@@ -186,6 +196,7 @@ private:
 
     std::string historyPath_;
     bool historyEnabled_ = true;
+    std::atomic<bool> shuttingDown_{ false };
     UiEventSink postUiEvent_;
     HistoryUpdatedFn onHistoryUpdated_;
     int localAiCrashRecoverCount_ = 0;

@@ -43,6 +43,12 @@ runtime/
 config.json
 *.log
 
+# Local signing certificates & private keys (never commit)
+*.p12
+*.cer
+*.key
+*.pem
+
 # Python tooling
 __pycache__/
 *.py[cod]

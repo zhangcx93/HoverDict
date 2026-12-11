@@ -5,9 +5,22 @@
 #include "platform/platform.h"
 
 #include <algorithm>
+#include <chrono>
 #include <vector>
 
 namespace hoverdict {
+
+bool shouldUnloadManagedLlamaForIdle(bool hasRunningProcess,
+                                     bool inStandby,
+                                     bool startupInProgress,
+                                     int activeRequests,
+                                     uint64_t lastActivityMs,
+                                     uint64_t nowMs,
+                                     uint64_t idleTimeoutMs) {
+    if (!hasRunningProcess || inStandby || startupInProgress || activeRequests > 0) return false;
+    if (idleTimeoutMs == 0 || lastActivityMs == 0 || nowMs < lastActivityMs) return false;
+    return (nowMs - lastActivityMs) >= idleTimeoutMs;
+}
 
 LocalRuntimeManager::~LocalRuntimeManager() { stopManagedLlama(); }
 
@@ -116,13 +129,13 @@ void LocalRuntimeManager::terminateAllLocked() {
     primaryProc_.terminate();
     runningPrimary_ = {};
     runningTranslate_ = {};
+    primaryReusedPort_ = false;
+    translateReusedPort_ = false;
 }
 
-void LocalRuntimeManager::startManagedLlamaAsync(const ManagedLlamaConfig& cfg, StatusCallback onStatus) {
-    stopRequested_.store(true, std::memory_order_release);
-    std::lock_guard<std::mutex> lcLock(lifecycleMu_);
-    if (startupThread_.joinable()) startupThread_.join();
-
+void LocalRuntimeManager::buildInstanceSpecs(const ManagedLlamaConfig& cfg,
+                                             InstanceSpec& outPrimary,
+                                             InstanceSpec& outTranslate) {
     auto makeSpec = [&](bool active, const std::string& modelPath, const std::string& mmprojPath,
                         const std::string& rawAlias, const char* fallbackAlias,
                         int port, int defPort, int gpuLayers, int ctxSize, int defCtx) {
@@ -142,29 +155,78 @@ void LocalRuntimeManager::startManagedLlamaAsync(const ManagedLlamaConfig& cfg, 
         return s;
     };
 
-    InstanceSpec wantPrimary = makeSpec(cfg.autoStart, cfg.modelPath, cfg.mmprojPath,
+    outPrimary = makeSpec(cfg.autoStart, cfg.modelPath, cfg.mmprojPath,
         cfg.modelAlias, "local-vlm", cfg.port, 18080, cfg.gpuLayers, cfg.ctxSize, 4096);
-    InstanceSpec wantTranslate = makeSpec(cfg.translateAutoStart, cfg.translateModelPath, "",
+    outTranslate = makeSpec(cfg.translateAutoStart, cfg.translateModelPath, "",
         cfg.translateModelAlias, "local-mt", cfg.translatePort, 18081,
         cfg.translateGpuLayers, cfg.translateCtxSize, 2048);
-    if (wantTranslate.valid() && wantPrimary.valid() && wantTranslate.port == wantPrimary.port) {
-        wantTranslate.port = wantPrimary.port + 1;
+    if (outTranslate.valid() && outPrimary.valid() && outTranslate.port == outPrimary.port) {
+        outTranslate.port = outPrimary.port + 1;
     }
+}
+
+bool LocalRuntimeManager::isSpecReadyLocked(bool isTranslate, const InstanceSpec& want) const {
+    if (!want.valid()) return true;
+    const platform::ManagedProcess& proc = isTranslate ? translateProc_ : primaryProc_;
+    const InstanceSpec& curSpec = isTranslate ? runningTranslate_ : runningPrimary_;
+    const bool reused = isTranslate ? translateReusedPort_ : primaryReusedPort_;
+    if (!(curSpec == want)) return false;
+    return proc.isAlive() || (reused && isLocalPortListening(want.port));
+}
+
+void LocalRuntimeManager::startManagedLlamaLocked(const ManagedLlamaConfig& cfg,
+                                                  const InstanceSpec& wantPrimary,
+                                                  const InstanceSpec& wantTranslate,
+                                                  StatusCallback onStatus,
+                                                  bool skipWarmup) {
+    stopRequested_.store(true, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        startupCv_.notify_all();
+    }
+    if (startupThread_.joinable()) startupThread_.join();
+
+    standbyGen_.fetch_add(1, std::memory_order_acq_rel);
+    inStandby_.store(false, std::memory_order_release);
 
     if (!wantPrimary.valid() && !wantTranslate.valid()) {
-        { std::lock_guard<std::mutex> lock(mu_); terminateAllLocked(); }
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            terminateAllLocked();
+            pendingPrimary_ = {};
+            pendingTranslate_ = {};
+            lastStartupError_ = "Local AI model not configured";
+        }
         if (onStatus) onStatus(false, "Local AI model not configured");
         return;
     }
 
     ManagedLlamaConfig cfgCopy = cfg;
-    stopRequested_.store(false, std::memory_order_release);
-    startupInProgress_.store(true, std::memory_order_release);
-    startupThread_ = std::thread([this, cfgCopy, wantPrimary, wantTranslate, onStatus = std::move(onStatus)]() {
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        pendingPrimary_ = wantPrimary;
+        pendingTranslate_ = wantTranslate;
+        lastStartupError_.clear();
+        stopRequested_.store(false, std::memory_order_release);
+        startupInProgress_.store(true, std::memory_order_release);
+    }
+
+    startupThread_ = std::thread([this, cfgCopy, wantPrimary, wantTranslate, skipWarmup,
+                                  onStatus = std::move(onStatus)]() {
         struct StartupGuard {
-            std::atomic<bool>& flag;
-            ~StartupGuard() { flag.store(false, std::memory_order_release); }
-        } startupGuard{ startupInProgress_ };
+            LocalRuntimeManager* self;
+            ~StartupGuard() {
+                std::lock_guard<std::mutex> lock(self->mu_);
+                self->startupInProgress_.store(false, std::memory_order_release);
+                self->startupCv_.notify_all();
+            }
+        } startupGuard{ this };
+
+        auto recordError = [&](const std::string& msg) {
+            std::lock_guard<std::mutex> lock(mu_);
+            lastStartupError_ = msg;
+        };
+
         HardwareAccelInventory inv;
         std::string probeExe = wantPrimary.valid() ? wantPrimary.serverExe : wantTranslate.serverExe;
         if (isDefaultManagedRuntimePath(probeExe) && !isLlamaRuntimeAvailable(probeExe)) {
@@ -187,8 +249,10 @@ void LocalRuntimeManager::startManagedLlamaAsync(const ManagedLlamaConfig& cfg, 
                 },
                 rtErr);
             if (!rtOk) {
+                std::string msg = "Local AI Offline (" + (rtErr.empty() ? "Runtime download failed" : rtErr) + ")";
+                recordError(msg);
                 if (!stopRequested_.load(std::memory_order_acquire) && onStatus) {
-                    onStatus(false, "Local AI Offline (" + (rtErr.empty() ? "Runtime download failed" : rtErr) + ")");
+                    onStatus(false, msg);
                 }
                 return;
             }
@@ -213,10 +277,12 @@ void LocalRuntimeManager::startManagedLlamaAsync(const ManagedLlamaConfig& cfg, 
                 std::lock_guard<std::mutex> lock(mu_);
                 platform::ManagedProcess& proc = isTranslate ? translateProc_ : primaryProc_;
                 InstanceSpec& curSpec = isTranslate ? runningTranslate_ : runningPrimary_;
-                if (!want.valid()) { proc.terminate(); curSpec = {}; return true; }
+                bool& reusedFlag = isTranslate ? translateReusedPort_ : primaryReusedPort_;
+                if (!want.valid()) { proc.terminate(); curSpec = {}; reusedFlag = false; return true; }
                 if (proc.isAlive() && curSpec == want) return true;
                 proc.terminate();
                 curSpec = {};
+                reusedFlag = false;
             }
 
             // Reap any orphaned HoverDict-owned llama-server left by a prior crash/SIGKILL
@@ -226,6 +292,11 @@ void LocalRuntimeManager::startManagedLlamaAsync(const ManagedLlamaConfig& cfg, 
             if (isLocalPortListening(want.port) &&
                 httpGet("http://127.0.0.1:" + std::to_string(want.port) + "/health", "", 350, &stopRequested_).statusCode == 200) {
                 logInfo("Reusing healthy server already listening on port " + std::to_string(want.port));
+                std::lock_guard<std::mutex> lock(mu_);
+                InstanceSpec& curSpec = isTranslate ? runningTranslate_ : runningPrimary_;
+                bool& reusedFlag = isTranslate ? translateReusedPort_ : primaryReusedPort_;
+                curSpec = want;
+                reusedFlag = true;
                 return true;
             }
             if (stopRequested_.load(std::memory_order_acquire)) return false;
@@ -239,9 +310,11 @@ void LocalRuntimeManager::startManagedLlamaAsync(const ManagedLlamaConfig& cfg, 
                 if (stopRequested_.load(std::memory_order_acquire)) return false;
                 platform::ManagedProcess& proc = isTranslate ? translateProc_ : primaryProc_;
                 InstanceSpec& curSpec = isTranslate ? runningTranslate_ : runningPrimary_;
+                bool& reusedFlag = isTranslate ? translateReusedPort_ : primaryReusedPort_;
                 launched = launchInstanceLocked(want, accel, proc, launchMsg);
                 if (launched) {
                     curSpec = want;
+                    reusedFlag = false;
                     launchedProcPtr = &proc;
                 }
             }
@@ -254,16 +327,21 @@ void LocalRuntimeManager::startManagedLlamaAsync(const ManagedLlamaConfig& cfg, 
             }
             if (stopRequested_.load(std::memory_order_acquire)) return false;
 
-            std::string chatUrl = "http://127.0.0.1:" + std::to_string(want.port) + "/v1/chat/completions";
-            std::string body = !want.mmprojPath.empty()
-                ? (std::string(R"({"model":")") + want.alias +
-                   R"(","max_tokens":1,"messages":[{"role":"user","content":[{"type":"text","text":"ok"},{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAJklEQVR4nO3NMQ0AAAwDoEqv9KrYsQQMkB6LQCAQCAQCgUAg+BIMLd4AW+JNPdoAAAAASUVORK5CYII="}}]}]})")
-                : (std::string(R"({"model":")") + want.alias +
-                   R"(","max_tokens":1,"messages":[{"role":"user","content":"hi"}]})");
-            httpPostJson(chatUrl, body, "", 30000, &stopRequested_);
-            if (!stopRequested_.load(std::memory_order_acquire)) {
+            if (!skipWarmup) {
+                std::string chatUrl = "http://127.0.0.1:" + std::to_string(want.port) + "/v1/chat/completions";
+                std::string body = !want.mmprojPath.empty()
+                    ? (std::string(R"({"model":")") + want.alias +
+                       R"(","max_tokens":1,"messages":[{"role":"user","content":[{"type":"text","text":"ok"},{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAJklEQVR4nO3NMQ0AAAwDoEqv9KrYsQQMkB6LQCAQCAQCgUAg+BIMLd4AW+JNPdoAAAAASUVORK5CYII="}}]}]})")
+                    : (std::string(R"({"model":")") + want.alias +
+                       R"(","max_tokens":1,"messages":[{"role":"user","content":"hi"}]})");
+                httpPostJson(chatUrl, body, "", 30000, &stopRequested_);
+                if (!stopRequested_.load(std::memory_order_acquire)) {
+                    logInfo("Local llama-server (" + want.alias + ", " + accel.effectiveBackend +
+                            ") warmup complete on port " + std::to_string(want.port));
+                }
+            } else {
                 logInfo("Local llama-server (" + want.alias + ", " + accel.effectiveBackend +
-                        ") warmup complete on port " + std::to_string(want.port));
+                        ") woke from standby on port " + std::to_string(want.port));
             }
             return true;
         };
@@ -272,12 +350,15 @@ void LocalRuntimeManager::startManagedLlamaAsync(const ManagedLlamaConfig& cfg, 
             std::lock_guard<std::mutex> lock(mu_);
             translateProc_.terminate();
             runningTranslate_ = {};
+            translateReusedPort_ = false;
         }
 
         std::string errPrimary;
         if (!ensureSlot(false, wantPrimary, primaryAccel, errPrimary)) {
+            std::string msg = "Local AI Offline (" + (errPrimary.empty() ? "Check Settings" : errPrimary) + ")";
+            recordError(msg);
             if (!stopRequested_.load(std::memory_order_acquire) && onStatus) {
-                onStatus(false, "Local AI Offline (" + (errPrimary.empty() ? "Check Settings" : errPrimary) + ")");
+                onStatus(false, msg);
             }
             return;
         }
@@ -288,28 +369,219 @@ void LocalRuntimeManager::startManagedLlamaAsync(const ManagedLlamaConfig& cfg, 
             if (onStatus) onStatus(false, "Loading translator " + wantTranslate.alias + " (" + accelTag + ")...");
             std::string errTrans;
             if (!ensureSlot(true, wantTranslate, transAccel, errTrans)) {
+                std::string msg = "Translator Offline (" + (errTrans.empty() ? "Check VRAM" : errTrans) + ")";
+                recordError(msg);
                 if (!stopRequested_.load(std::memory_order_acquire) && onStatus) {
-                    onStatus(false, "Translator Offline (" + (errTrans.empty() ? "Check VRAM" : errTrans) + ")");
+                    onStatus(false, msg);
                 }
                 return;
             }
+            touchActivity();
             if (!stopRequested_.load(std::memory_order_acquire) && onStatus) {
                 onStatus(true, wantPrimary.alias + " + " + wantTranslate.alias + " (Built-in · " + accelTag + ")");
             }
-        } else if (onStatus) {
-            onStatus(true, wantPrimary.alias + " (Built-in · " + accelTag + ")");
+        } else {
+            touchActivity();
+            if (!stopRequested_.load(std::memory_order_acquire) && onStatus) {
+                onStatus(true, wantPrimary.alias + " (Built-in · " + accelTag + ")");
+            }
         }
     });
 }
 
-void LocalRuntimeManager::requestStop() { stopRequested_.store(true, std::memory_order_release); }
+void LocalRuntimeManager::startManagedLlamaAsync(const ManagedLlamaConfig& cfg, StatusCallback onStatus,
+                                                 bool skipWarmup) {
+    stopRequested_.store(true, std::memory_order_release);
+    std::lock_guard<std::mutex> lcLock(lifecycleMu_);
+    InstanceSpec wantPrimary, wantTranslate;
+    buildInstanceSpecs(cfg, wantPrimary, wantTranslate);
+    startManagedLlamaLocked(cfg, wantPrimary, wantTranslate, std::move(onStatus), skipWarmup);
+}
+
+bool LocalRuntimeManager::ensureManagedLlamaReady(const ManagedLlamaConfig& cfg,
+                                                  StatusCallback onStatus,
+                                                  const std::atomic<bool>* cancelFlag,
+                                                  std::string* outError) {
+    if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) return false;
+
+    InstanceSpec wantPrimary, wantTranslate;
+    buildInstanceSpecs(cfg, wantPrimary, wantTranslate);
+    if (!wantPrimary.valid() && !wantTranslate.valid()) {
+        if (outError) *outError = "Local AI model not configured";
+        return false;
+    }
+
+    // Fast path: server already running & healthy for matching specs.
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!inStandby_.load(std::memory_order_acquire) &&
+            !startupInProgress_.load(std::memory_order_acquire) &&
+            isSpecReadyLocked(false, wantPrimary) &&
+            isSpecReadyLocked(true, wantTranslate)) {
+            touchActivity();
+            return true;
+        }
+    }
+
+    // Slow path: wake from standby or attach to an already-running startup.
+    {
+        std::lock_guard<std::mutex> lcLock(lifecycleMu_);
+        if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) return false;
+
+        bool alreadyReady = false;
+        bool alreadyStartingSame = false;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (!inStandby_.load(std::memory_order_acquire) &&
+                !startupInProgress_.load(std::memory_order_acquire) &&
+                isSpecReadyLocked(false, wantPrimary) &&
+                isSpecReadyLocked(true, wantTranslate)) {
+                alreadyReady = true;
+            } else if (startupInProgress_.load(std::memory_order_acquire) &&
+                       !stopRequested_.load(std::memory_order_acquire) &&
+                       pendingPrimary_ == wantPrimary &&
+                       pendingTranslate_ == wantTranslate) {
+                alreadyStartingSame = true;
+            }
+        }
+        if (alreadyReady) {
+            touchActivity();
+            return true;
+        }
+        if (!alreadyStartingSame) {
+            const bool wakingFromStandby = inStandby_.load(std::memory_order_acquire);
+            if (wakingFromStandby) {
+                logInfo("Waking managed llama-server from standby for incoming AI request");
+            }
+            if (onStatus) onStatus(false, "Starting local AI...");
+            startManagedLlamaLocked(cfg, wantPrimary, wantTranslate, std::move(onStatus),
+                                    /*skipWarmup=*/wakingFromStandby);
+        }
+    }
+
+    // Wait cooperatively without holding lifecycleMu_ so sleep/shutdown can preempt immediately.
+    const uint64_t deadline = platform::monotonicMs() + 65000ULL;
+    {
+        std::unique_lock<std::mutex> lock(mu_);
+        while (startupInProgress_.load(std::memory_order_acquire)) {
+            if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) return false;
+            if (stopRequested_.load(std::memory_order_acquire)) return false;
+            if (platform::monotonicMs() >= deadline) {
+                if (outError) *outError = "Timed out starting local AI";
+                return false;
+            }
+            startupCv_.wait_for(lock, std::chrono::milliseconds(25));
+        }
+
+        if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) return false;
+        if (isSpecReadyLocked(false, wantPrimary) && isSpecReadyLocked(true, wantTranslate)) {
+            touchActivity();
+            return true;
+        }
+        if (outError) {
+            *outError = !lastStartupError_.empty() ? lastStartupError_ : "Local AI failed to start";
+        }
+    }
+    return false;
+}
+
+void LocalRuntimeManager::requestStop() {
+    stopRequested_.store(true, std::memory_order_release);
+    std::lock_guard<std::mutex> lock(mu_);
+    startupCv_.notify_all();
+}
 
 void LocalRuntimeManager::stopManagedLlama() {
-    stopRequested_.store(true, std::memory_order_release);
+    standbyGen_.fetch_add(1, std::memory_order_acq_rel);
+    inStandby_.store(false, std::memory_order_release);
+    requestStop();
     std::lock_guard<std::mutex> lcLock(lifecycleMu_);
     if (startupThread_.joinable()) startupThread_.join();
     std::lock_guard<std::mutex> lock(mu_);
     terminateAllLocked();
+    pendingPrimary_ = {};
+    pendingTranslate_ = {};
+}
+
+uint64_t LocalRuntimeManager::requestStandbyForSuspend() {
+    std::lock_guard<std::mutex> lock(mu_);
+    const bool activeOrStarting =
+        primaryProc_.isAlive() || translateProc_.isAlive() ||
+        runningPrimary_.valid() || runningTranslate_.valid() ||
+        startupInProgress_.load(std::memory_order_acquire);
+    if (!activeOrStarting || inStandby_.load(std::memory_order_acquire)) {
+        return 0;
+    }
+    inStandby_.store(true, std::memory_order_release);
+    stopRequested_.store(true, std::memory_order_release);
+    const uint64_t gen = standbyGen_.fetch_add(1, std::memory_order_acq_rel) + 1;
+    startupCv_.notify_all();
+    return gen;
+}
+
+uint64_t LocalRuntimeManager::requestStandbyIfIdle(uint64_t nowMs, uint64_t idleTimeoutMs) {
+    std::lock_guard<std::mutex> lock(mu_);
+    const bool hasRunning = primaryProc_.isAlive() || translateProc_.isAlive();
+    if (!shouldUnloadManagedLlamaForIdle(
+            hasRunning,
+            inStandby_.load(std::memory_order_acquire),
+            startupInProgress_.load(std::memory_order_acquire),
+            activeRequests_.load(std::memory_order_acquire),
+            lastActivityMs_.load(std::memory_order_acquire),
+            nowMs,
+            idleTimeoutMs)) {
+        return 0;
+    }
+    inStandby_.store(true, std::memory_order_release);
+    stopRequested_.store(true, std::memory_order_release);
+    const uint64_t gen = standbyGen_.fetch_add(1, std::memory_order_acq_rel) + 1;
+    startupCv_.notify_all();
+    return gen;
+}
+
+void LocalRuntimeManager::stopManagedLlamaForStandby(uint64_t standbyGen) {
+    if (standbyGen == 0) return;
+    std::lock_guard<std::mutex> lcLock(lifecycleMu_);
+    if (standbyGen_.load(std::memory_order_acquire) != standbyGen) return;
+    stopRequested_.store(true, std::memory_order_release);
+    if (startupThread_.joinable()) startupThread_.join();
+    if (standbyGen_.load(std::memory_order_acquire) != standbyGen) return;
+    std::lock_guard<std::mutex> lock(mu_);
+    terminateAllLocked();
+}
+
+void LocalRuntimeManager::beginActivity() {
+    activeRequests_.fetch_add(1, std::memory_order_acq_rel);
+    touchActivity();
+}
+
+void LocalRuntimeManager::endActivity() {
+    touchActivity();
+    const int prev = activeRequests_.fetch_sub(1, std::memory_order_acq_rel);
+    if (prev <= 0) activeRequests_.store(0, std::memory_order_release);
+}
+
+void LocalRuntimeManager::touchActivity(uint64_t nowMs) {
+    lastActivityMs_.store(nowMs > 0 ? nowMs : platform::monotonicMs(), std::memory_order_release);
+}
+
+bool LocalRuntimeManager::isRunningOrStarting() const {
+    if (startupInProgress_.load(std::memory_order_acquire)) return true;
+    std::lock_guard<std::mutex> lock(mu_);
+    return primaryProc_.isAlive() || translateProc_.isAlive();
+}
+
+bool LocalRuntimeManager::shouldUnloadForIdle(uint64_t nowMs, uint64_t idleTimeoutMs) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    const bool hasRunning = primaryProc_.isAlive() || translateProc_.isAlive();
+    return shouldUnloadManagedLlamaForIdle(
+        hasRunning,
+        inStandby_.load(std::memory_order_acquire),
+        startupInProgress_.load(std::memory_order_acquire),
+        activeRequests_.load(std::memory_order_acquire),
+        lastActivityMs_.load(std::memory_order_acquire),
+        nowMs,
+        idleTimeoutMs);
 }
 
 uint32_t LocalRuntimeManager::primaryProcessId() const {
@@ -324,12 +596,13 @@ uint32_t LocalRuntimeManager::translateProcessId() const {
 
 bool LocalRuntimeManager::isManagedLlamaUnexpectedlyDead() const {
     if (stopRequested_.load(std::memory_order_acquire) ||
-        startupInProgress_.load(std::memory_order_acquire)) {
+        startupInProgress_.load(std::memory_order_acquire) ||
+        inStandby_.load(std::memory_order_acquire)) {
         return false;
     }
     std::lock_guard<std::mutex> lock(mu_);
-    if (runningPrimary_.valid() && !primaryProc_.isAlive()) return true;
-    if (runningTranslate_.valid() && !translateProc_.isAlive()) return true;
+    if (runningPrimary_.valid() && !primaryReusedPort_ && !primaryProc_.isAlive()) return true;
+    if (runningTranslate_.valid() && !translateReusedPort_ && !translateProc_.isAlive()) return true;
     return false;
 }
 

@@ -96,7 +96,8 @@ void testI18nAndDefaults() {
         StrId::SetToggleHistoryTitle, StrId::SetToggleHistorySub,
         StrId::SetBtnOpenModelLibrary, StrId::SetModelLibRowSubEmpty, StrId::SetModelLibRowSubFmt,
         StrId::SetAutoRuntimeReadyFmt, StrId::SetAutoRuntimeDefault,
-        StrId::SetLibDownloadSource, StrId::SetLibSourceMirror
+        StrId::SetLibDownloadSource, StrId::SetLibSourceMirror,
+        StrId::MainAiStatusStandby
     };
     // Verify all binary-searched i18n override tables remain strictly sorted by StrId!
     {

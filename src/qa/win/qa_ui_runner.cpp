@@ -64,7 +64,22 @@ void runAntiFreezeWatchdogQa(QaAppContext& ctx, qa::Reporter& rep) {
     qa::pumpMessages(180);                  recordPhase("settingsOpen");
     ctx.settings.selectTab(2);              qa::pumpMessages(120); recordPhase("tabAi");
     ctx.settings.close();                   qa::pumpMessages(60);  recordPhase("settingsClose");
-    ctx.triggerPreviewCard();               qa::pumpMessages(150); recordPhase("popup");
+    {
+        CapturedImage cap;
+        cap.dpi = 96;
+        cap.monitorRect = { 0, 0, 1920, 1080 };
+        cap.workRect = { 0, 0, 1920, 1040 };
+        cap.cursorX = 400;
+        cap.cursorY = 260;
+        OcrHit hit;
+        hit.found = true;
+        hit.word = hit.rawToken = "ephemeral";
+        hit.wordRect = { 360, 248, 440, 272 };
+        DictEntry de = ctx.dictMgr.lookup("ephemeral");
+        if (!de.found) { de.found = true; de.headword = "ephemeral"; }
+        ctx.popup.showOffline(1, de, hit, cap, ctx.cfg, false);
+    }
+    qa::pumpMessages(150); recordPhase("popup");
     ctx.popup.hide();
     ctx.wordHighlight.hideImmediate();
     ctx.mainWnd.hide();                     qa::pumpMessages(60);  recordPhase("hide");

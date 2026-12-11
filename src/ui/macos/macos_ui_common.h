@@ -13,6 +13,13 @@
 #include <string>
 #include <vector>
 
+// Standard NSWindow subclass for HoverDict desktop windows with transparent titlebars.
+// Prevents a macOS 26/27 AppKit bug where titlebarAppearsTransparent = YES causes a redundant
+// performWindowDragWithEvent: call on top of WindowServer's already-started server-side drag,
+// which breaks _windowIsBeingMoved and causes cross-monitor drags to jump.
+@interface HoverDictStandardWindow : NSWindow
+@end
+
 namespace hoverdict {
 namespace macui {
 
@@ -495,6 +502,13 @@ inline NSView* makeSymbolBadge(NSString* symbolName, NSColor* tint, CGFloat size
         ]];
     }
     return badge;
+}
+
+inline void presentStandardWindow(NSWindow* win) {
+    if (!win) return;
+    if (win.isMiniaturized) [win deminiaturize:nil];
+    [NSApp activateIgnoringOtherApps:YES];
+    [win makeKeyAndOrderFront:nil];
 }
 
 } // namespace macui

@@ -162,11 +162,11 @@ struct MacOnboardingWindow::Impl {
         delegate.owner = this;
 
         NSRect frame = NSMakeRect(0, 0, 680, 610);
-        window = [[NSWindow alloc] initWithContentRect:frame
-                                             styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
-                                                        NSWindowStyleMaskFullSizeContentView)
-                                               backing:NSBackingStoreBuffered
-                                                 defer:NO];
+        window = [[HoverDictStandardWindow alloc] initWithContentRect:frame
+                                                            styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
+                                                                       NSWindowStyleMaskFullSizeContentView)
+                                                              backing:NSBackingStoreBuffered
+                                                                defer:NO];
         window.titlebarAppearsTransparent = YES;
         window.titleVisibility = NSWindowTitleHidden;
         window.titlebarSeparatorStyle = NSTitlebarSeparatorStyleNone;
@@ -1005,8 +1005,7 @@ void MacOnboardingWindow::show(const AppConfig& currentCfg,
         impl_->ensureWindow();
         impl_->rebuildStep();
         impl_->startPermTimer();
-        [NSApp activateIgnoringOtherApps:YES];
-        [impl_->window makeKeyAndOrderFront:nil];
+        macui::presentStandardWindow(impl_->window);
     }
 }
 

@@ -375,6 +375,8 @@ if(HOVERDICT_BUILD_APP)
             src/ui/macos/macos_main_window.mm
             src/ui/macos/macos_settings_window.mm
             src/ui/macos/macos_onboarding_window.mm
+            src/ui/macos/macos_status_menu.mm
+            src/ui/macos/macos_ui_common.mm
             ${HOVERDICT_MAC_RESOURCES}
         )
 
@@ -390,6 +392,8 @@ if(HOVERDICT_BUILD_APP)
             src/ui/macos/macos_main_window.mm
             src/ui/macos/macos_settings_window.mm
             src/ui/macos/macos_onboarding_window.mm
+            src/ui/macos/macos_status_menu.mm
+            src/ui/macos/macos_ui_common.mm
             PROPERTIES COMPILE_OPTIONS "-fobjc-arc"
         )
 

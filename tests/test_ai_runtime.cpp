@@ -601,6 +601,73 @@ void testNonBlockingRuntimeHelpers() {
     mgr.requestStop();
     mgr.stopManagedLlama();
     EXPECT_TRUE(elapsedMs(t3) < 50.0);
+
+    // Managed llama-server idle auto-unload & standby lifecycle invariants
+    {
+        constexpr uint64_t kTenMin = LocalRuntimeManager::kDefaultIdleUnloadMs;
+        EXPECT_EQ(kTenMin, 600000ULL);
+        EXPECT_TRUE(!shouldUnloadManagedLlamaForIdle(false, false, false, 0, 1000, 1000 + kTenMin, kTenMin));
+        EXPECT_TRUE(!shouldUnloadManagedLlamaForIdle(true, true, false, 0, 1000, 1000 + kTenMin, kTenMin));
+        EXPECT_TRUE(!shouldUnloadManagedLlamaForIdle(true, false, true, 0, 1000, 1000 + kTenMin, kTenMin));
+        EXPECT_TRUE(!shouldUnloadManagedLlamaForIdle(true, false, false, 1, 1000, 1000 + kTenMin, kTenMin));
+        EXPECT_TRUE(!shouldUnloadManagedLlamaForIdle(true, false, false, 0, 0, 1000 + kTenMin, kTenMin));
+        EXPECT_TRUE(!shouldUnloadManagedLlamaForIdle(true, false, false, 0, 5000, 4999, kTenMin));
+        EXPECT_TRUE(!shouldUnloadManagedLlamaForIdle(true, false, false, 0, 1000, 1000 + kTenMin - 1, kTenMin));
+        EXPECT_TRUE(shouldUnloadManagedLlamaForIdle(true, false, false, 0, 1000, 1000 + kTenMin, kTenMin));
+        EXPECT_TRUE(shouldUnloadManagedLlamaForIdle(true, false, false, 0, 1000, 1000 + kTenMin + 5000, kTenMin));
+
+        LocalRuntimeManager idleMgr;
+        EXPECT_EQ(idleMgr.activeRequestCount(), 0);
+        EXPECT_TRUE(!idleMgr.isInStandby());
+        EXPECT_TRUE(!idleMgr.isRunningOrStarting());
+        EXPECT_EQ(idleMgr.requestStandbyForSuspend(), static_cast<uint64_t>(0));
+        EXPECT_EQ(idleMgr.requestStandbyIfIdle(platform::monotonicMs() + kTenMin, kTenMin), static_cast<uint64_t>(0));
+
+        {
+            LocalRuntimeManager::ScopedActivityGuard g1(&idleMgr);
+            EXPECT_EQ(idleMgr.activeRequestCount(), 1);
+            {
+                LocalRuntimeManager::ScopedActivityGuard g2(&idleMgr);
+                EXPECT_EQ(idleMgr.activeRequestCount(), 2);
+            }
+            EXPECT_EQ(idleMgr.activeRequestCount(), 1);
+        }
+        EXPECT_EQ(idleMgr.activeRequestCount(), 0);
+
+        // Pre-cancelled ensureManagedLlamaReady must abort immediately without spawning
+        ManagedLlamaConfig dummyMl;
+        dummyMl.autoStart = true;
+        dummyMl.serverExe = "nonexistent/llama-server";
+        dummyMl.modelPath = "nonexistent/model.gguf";
+        std::atomic<bool> preCancelWake{ true };
+        auto twWake = std::chrono::steady_clock::now();
+        std::string wakeErr;
+        EXPECT_TRUE(!idleMgr.ensureManagedLlamaReady(dummyMl, nullptr, &preCancelWake, &wakeErr));
+        EXPECT_TRUE(elapsedMs(twWake) < 50.0);
+
+        // Standby status label formats cleanly across locales
+        AppConfig stCfg;
+        stCfg.uiLanguage = "en";
+        stCfg.ai.enabled = true;
+        stCfg.ai.provider = "builtin_local";
+        stCfg.ai.managedLlama.modelAlias = "qwen3.5-4b";
+        EXPECT_TRUE(formatStandbyAiStatus(stCfg).find("qwen3.5-4b") != std::string::npos);
+        EXPECT_TRUE(formatStandbyAiStatus(stCfg).find("Standby") != std::string::npos);
+        stCfg.uiLanguage = "zh-Hans";
+        EXPECT_TRUE(formatStandbyAiStatus(stCfg).find("\xE5\xBE\x85\xE6\x9C\xBA\xE4\xB8\xAD") != std::string::npos);
+
+        // AppServices::prepareLocalAiForRequest respects cancellation & non-builtin providers immediately
+        AppServices svc;
+        AppConfig cloudCfg;
+        cloudCfg.ai.enabled = true;
+        cloudCfg.ai.provider = "cloud_api";
+        std::shared_ptr<void> guard;
+        std::string prepErr;
+        std::atomic<bool> noCancel{ false };
+        EXPECT_TRUE(svc.prepareLocalAiForRequest(cloudCfg, &noCancel, guard, prepErr));
+        EXPECT_TRUE(guard == nullptr);
+        EXPECT_TRUE(!svc.prepareLocalAiForRequest(stCfg, &preCancelWake, guard, prepErr));
+    }
 }
 
 void testCloudApiOptimizations() {

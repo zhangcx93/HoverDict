@@ -16,6 +16,7 @@
 #include "ui/macos/macos_presenters.h"
 #include "ui/macos/macos_region_overlay.h"
 #include "ui/macos/macos_settings_window.h"
+#include "ui/macos/macos_status_menu.h"
 #include "ui/macos/macos_ui_common.h"
 #include "ui/theme_tokens.h"
 
@@ -35,7 +36,6 @@
 namespace hoverdict {
 
 struct MacLaunchOptions {
-    bool preview = false;
     bool cliMinimized = false;
     bool cliShow = false;
     bool forceOnboarding = false;
@@ -131,6 +131,7 @@ public:
             std::vector<uint32_t> ids;
             if (uint32_t p = popup_.windowNumber()) ids.push_back(p);
             if (uint32_t h = wordHighlight_.windowNumber()) ids.push_back(h);
+            if (uint32_t m = statusMenu_.windowNumber()) ids.push_back(m);
             for (uint32_t r : regionOverlay_.windowNumbers()) ids.push_back(r);
             return ids;
         });
@@ -228,9 +229,7 @@ public:
 
         const bool startMinimized = resolveStartMinimized(
             cfg_.startMinimized, opts.cliMinimized, opts.cliShow, opts.forceOnboarding);
-        if (opts.preview) {
-            triggerPreview();
-        } else if (opts.forceSettings) {
+        if (opts.forceSettings) {
             openSettings();
         } else if (!startMinimized) {
             if (!cfg_.onboardingCompleted || opts.forceOnboarding) {
@@ -261,9 +260,6 @@ public:
         }
         mainWnd_.showAndFocus();
     }
-    void triggerPreview() {
-        services_.triggerPreviewCard();
-    }
     void startSnipMode() {
         regionOverlay_.startSnipMode(resolveUiLanguage(cfg_.uiLanguage), ui::resolveDarkTheme(cfg_.theme));
     }
@@ -275,8 +271,49 @@ public:
         cfg_.autoReadOnHover = !cfg_.autoReadOnHover;
         applyNewConfig(cfg_);
     }
-    void openConfigFile() {
-        platform::openPathInFileManager(configPath_);
+
+    void toggleStatusMenu(NSStatusBarButton* anchorButton) {
+        const UiLang lang = resolveUiLanguage(cfg_.uiLanguage);
+        std::vector<MacStatusMenuEntry> entries;
+
+        // Group 1: Open UI
+        entries.push_back({ false, std::string(trUtf8(lang, StrId::TrayOpenMain)), "", false, false,
+                            [this]() { openMainWindow(); } });
+        entries.push_back({ false, std::string(trUtf8(lang, StrId::TraySettings)), "\xE2\x8C\x98,", false, false,
+                            [this]() { openSettings(); } });
+        entries.push_back({ false, std::string(trUtf8(lang, StrId::TraySetupAndPerms)), "", false, false,
+                            [this]() { openOnboarding(); } });
+        entries.push_back({ false, std::string(trUtf8(lang, StrId::TrayCheckUpdates)), "", false, false,
+                            [this]() { openSettings(4, true); } });
+
+        entries.push_back(MacStatusMenuEntry::separator());
+
+        // Group 2: Functions / Actions
+        std::string snipTitle = cfg_.paragraphShortcutVks.empty()
+            ? std::string(trUtf8(lang, StrId::TrayTranslateRegion))
+            : trFmtUtf8(lang, StrId::TrayTranslateRegionFmt,
+                        macui::formatMacShortcut(cfg_.paragraphShortcutVks));
+        entries.push_back({ false, std::move(snipTitle), "", false, false,
+                            [this]() { startSnipMode(); } });
+
+        entries.push_back(MacStatusMenuEntry::separator());
+
+        // Group 3: Toggle Options
+        std::string enTitle = trFmtUtf8(lang, StrId::TrayEnabledFmt,
+                                        macui::formatMacShortcut(cfg_.shortcutVks),
+                                        std::to_string(cfg_.holdMs));
+        entries.push_back({ false, std::move(enTitle), "", true, cfg_.enabled,
+                            [this]() { toggleEnabled(); } });
+        entries.push_back({ false, std::string(trUtf8(lang, StrId::TrayAutoRead)), "", true, cfg_.autoReadOnHover,
+                            [this]() { toggleAutoRead(); } });
+
+        entries.push_back(MacStatusMenuEntry::separator());
+
+        // Group 4: Quit
+        entries.push_back({ false, std::string(trUtf8(lang, StrId::TrayQuit)), "\xE2\x8C\x98Q", false, false,
+                            []() { [NSApp terminate:nil]; } });
+
+        statusMenu_.toggle(anchorButton, std::move(entries), cfg_.theme);
     }
 
     void openOnboarding() {
@@ -337,7 +374,23 @@ public:
         }
     }
 
+    void onSystemWillSleep() {
+        if (shutdownDone_.load(std::memory_order_acquire)) return;
+        services_.lookup().cancelActive();
+        services_.cancelMainAi();
+        regionOverlay_.hideImmediate();
+        wordHighlight_.hideImmediate();
+        statusMenu_.hide();
+        popup_.hide();
+        hotkeys_.resetKeyState();
+        services_.suspendManagedLlamaForStandby(cfg_, [this](const std::string& text, bool ready) {
+            cancelLlamaExitWatchers();
+            mainWnd_.setAiServerStatus(text, ready);
+        });
+    }
+
     void onDisplayOrWakeChanged() {
+        statusMenu_.hide();
         platform::refreshDisplayCache();
         capture_.invalidate();
         regionOverlay_.hideImmediate();
@@ -349,6 +402,7 @@ public:
     }
 
     void onWorkspaceAppOrSpaceChanged() {
+        statusMenu_.hide();
         capture_.invalidate();
         hotkeys_.resetKeyState();
     }
@@ -376,6 +430,10 @@ public:
             }
         }
 
+        services_.checkIdleManagedLlamaUnload(cfg_, [this](const std::string& text, bool ready) {
+            cancelLlamaExitWatchers();
+            mainWnd_.setAiServerStatus(text, ready);
+        });
         handleManagedLlamaCrashIfNeeded();
     }
 
@@ -399,6 +457,7 @@ public:
         mainWnd_.close();
         regionOverlay_.hideImmediate();
         wordHighlight_.hideImmediate();
+        statusMenu_.hide();
         popup_.hide();
         Logger::instance().shutdown();
     }
@@ -456,7 +515,7 @@ private:
         tts_.updateConfig(cfg_.ttsAccent, cfg_.ttsVoiceHint);
         if (!cfg_.highlightPickedWord) wordHighlight_.hideImmediate();
         if (langChanged || aiChanged) {
-            auto st = formatLocalizedAiStatus(cfg_);
+            auto st = aiChanged ? formatLocalizedAiStatus(cfg_) : services_.formatCurrentAiStatus(cfg_);
             mainWnd_.setAiServerStatus(st.text, st.ready);
         }
         mainWnd_.updateConfig(cfg_, services_.totalLoadedEntries(),
@@ -576,6 +635,7 @@ private:
     MacMainWindow mainWnd_;
     MacSettingsWindow settings_;
     MacOnboardingWindow onboarding_;
+    MacStatusMenuPanel statusMenu_;
     TtsEngine tts_;
     HotkeyMonitor hotkeys_;
     AppServices services_;
@@ -684,6 +744,7 @@ static NSImage* buildMenuBarTemplateIcon() {
     (void)notification;
     [self installSignalHandlers];
     self.statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSSquareStatusItemLength];
+    self.statusItem.autosaveName = @"com.hoverdict.app.statusItem";
 
     HoverDictAppDelegate* __weak weakSelf = self;
     self.controller->init(self.launchOpts, [weakSelf]() {
@@ -697,6 +758,10 @@ static NSImage* buildMenuBarTemplateIcon() {
     [self rebuildStatusMenu];
 
     NSNotificationCenter* wsCenter = [[NSWorkspace sharedWorkspace] notificationCenter];
+    [wsCenter addObserver:self
+                 selector:@selector(onSystemWillSleep:)
+                     name:NSWorkspaceWillSleepNotification
+                   object:nil];
     [wsCenter addObserver:self
                  selector:@selector(onSystemWakeOrDisplayChange:)
                      name:NSWorkspaceDidWakeNotification
@@ -771,16 +836,10 @@ static NSImage* buildMenuBarTemplateIcon() {
     NSMenuItem* openItem = [fileMenu addItemWithTitle:tr(hoverdict::StrId::TrayOpenMain)
                                                action:@selector(onOpenMain:) keyEquivalent:@"n"];
     openItem.target = self;
+    [fileMenu addItem:[NSMenuItem separatorItem]];
     NSMenuItem* snipItem = [fileMenu addItemWithTitle:tr(hoverdict::StrId::TrayTranslateRegion)
                                                action:@selector(onStartSnip:) keyEquivalent:@""];
     snipItem.target = self;
-    NSMenuItem* prevItem = [fileMenu addItemWithTitle:tr(hoverdict::StrId::TrayPreviewPopup)
-                                               action:@selector(onPreview:) keyEquivalent:@"p"];
-    prevItem.target = self;
-    [fileMenu addItem:[NSMenuItem separatorItem]];
-    NSMenuItem* cfgItem = [fileMenu addItemWithTitle:tr(hoverdict::StrId::TrayOpenConfig)
-                                              action:@selector(onOpenConfig:) keyEquivalent:@""];
-    cfgItem.target = self;
     [fileMenu addItem:[NSMenuItem separatorItem]];
     [fileMenu addItemWithTitle:tr(hoverdict::StrId::MenuCloseWindow)
                         action:@selector(performClose:) keyEquivalent:@"w"];
@@ -826,65 +885,13 @@ static NSImage* buildMenuBarTemplateIcon() {
         : std::string(hoverdict::trUtf8(lang, hoverdict::StrId::TrayTooltipPaused));
     self.statusItem.button.toolTip = hoverdict::macui::nsFromUtf8(tooltip);
 
-    NSMenu* menu = [[NSMenu alloc] initWithTitle:@"HoverDict"];
-
-    NSMenuItem* openItem = [menu addItemWithTitle:hoverdict::macui::nsFromUtf8(hoverdict::trUtf8(lang, hoverdict::StrId::TrayOpenMain))
-                                           action:@selector(onOpenMain:) keyEquivalent:@""];
-    openItem.target = self;
-
-    [menu addItem:[NSMenuItem separatorItem]];
-
-    std::string enTitle = hoverdict::trFmtUtf8(
-        lang, hoverdict::StrId::TrayEnabledFmt,
-        hoverdict::macui::formatMacShortcut(cfg.shortcutVks),
-        std::to_string(cfg.holdMs));
-    NSMenuItem* enItem = [menu addItemWithTitle:hoverdict::macui::nsFromUtf8(enTitle)
-                                         action:@selector(onToggleEnabled:) keyEquivalent:@""];
-    enItem.state = cfg.enabled ? NSControlStateValueOn : NSControlStateValueOff;
-    enItem.target = self;
-
-    std::string snipTitle = cfg.paragraphShortcutVks.empty()
-        ? std::string(hoverdict::trUtf8(lang, hoverdict::StrId::TrayTranslateRegion))
-        : hoverdict::trFmtUtf8(lang, hoverdict::StrId::TrayTranslateRegionFmt,
-                               hoverdict::macui::formatMacShortcut(cfg.paragraphShortcutVks));
-    NSMenuItem* snipItem = [menu addItemWithTitle:hoverdict::macui::nsFromUtf8(snipTitle)
-                                           action:@selector(onStartSnip:) keyEquivalent:@""];
-    snipItem.target = self;
-
-    NSMenuItem* autoReadItem = [menu addItemWithTitle:hoverdict::macui::nsFromUtf8(hoverdict::trUtf8(lang, hoverdict::StrId::TrayAutoRead))
-                                               action:@selector(onToggleAutoRead:) keyEquivalent:@""];
-    autoReadItem.state = cfg.autoReadOnHover ? NSControlStateValueOn : NSControlStateValueOff;
-    autoReadItem.target = self;
-
-    NSMenuItem* prevItem = [menu addItemWithTitle:hoverdict::macui::nsFromUtf8(hoverdict::trUtf8(lang, hoverdict::StrId::TrayPreviewPopup))
-                                           action:@selector(onPreview:) keyEquivalent:@"p"];
-    prevItem.target = self;
-
-    [menu addItem:[NSMenuItem separatorItem]];
-
-    NSMenuItem* setupItem = [menu addItemWithTitle:hoverdict::macui::nsFromUtf8(hoverdict::trUtf8(lang, hoverdict::StrId::TraySetupAndPerms))
-                                            action:@selector(onOpenOnboarding:) keyEquivalent:@""];
-    setupItem.target = self;
-
-    NSMenuItem* setItem = [menu addItemWithTitle:hoverdict::macui::nsFromUtf8(hoverdict::trUtf8(lang, hoverdict::StrId::TraySettings))
-                                          action:@selector(onOpenSettings:) keyEquivalent:@","];
-    setItem.target = self;
-
-    NSMenuItem* updItem = [menu addItemWithTitle:hoverdict::macui::nsFromUtf8(hoverdict::trUtf8(lang, hoverdict::StrId::TrayCheckUpdates))
-                                          action:@selector(onCheckUpdates:) keyEquivalent:@""];
-    updItem.target = self;
-
-    NSMenuItem* cfgItem = [menu addItemWithTitle:hoverdict::macui::nsFromUtf8(hoverdict::trUtf8(lang, hoverdict::StrId::TrayOpenConfig))
-                                          action:@selector(onOpenConfig:) keyEquivalent:@""];
-    cfgItem.target = self;
-
-    [menu addItem:[NSMenuItem separatorItem]];
-
-    NSMenuItem* quitItem = [menu addItemWithTitle:hoverdict::macui::nsFromUtf8(hoverdict::trUtf8(lang, hoverdict::StrId::TrayQuit))
-                                           action:@selector(onQuit:) keyEquivalent:@"q"];
-    quitItem.target = self;
-
-    self.statusItem.menu = menu;
+    // Use a custom click handler + fullscreen-auxiliary Liquid Glass NSPanel instead of
+    // statusItem.menu so the dropdown opens reliably over third-party Fullscreen Spaces
+    // while keeping NSApplicationActivationPolicyRegular for normal Desktop windows.
+    self.statusItem.menu = nil;
+    self.statusItem.button.target = self;
+    self.statusItem.button.action = @selector(onStatusItemClicked:);
+    [self.statusItem.button sendActionOn:(NSEventMaskLeftMouseUp | NSEventMaskRightMouseUp)];
 }
 
 - (void)applicationWillTerminate:(NSNotification*)notification {
@@ -920,6 +927,11 @@ static NSImage* buildMenuBarTemplateIcon() {
     return YES;
 }
 
+- (void)onSystemWillSleep:(NSNotification*)notification {
+    (void)notification;
+    if (self.controller) self.controller->onSystemWillSleep();
+}
+
 - (void)onSystemWakeOrDisplayChange:(NSNotification*)notification {
     (void)notification;
     if (self.controller) self.controller->onDisplayOrWakeChanged();
@@ -930,16 +942,21 @@ static NSImage* buildMenuBarTemplateIcon() {
     if (self.controller) self.controller->onWorkspaceAppOrSpaceChanged();
 }
 
+- (void)onStatusItemClicked:(id)sender {
+    (void)sender;
+    if (self.controller && self.statusItem) {
+        self.controller->toggleStatusMenu(self.statusItem.button);
+    }
+}
+
 - (void)onOpenMain:(id)sender { (void)sender; if (self.controller) self.controller->openMainWindow(); }
 - (void)onToggleEnabled:(id)sender { (void)sender; if (self.controller) self.controller->toggleEnabled(); }
 - (void)onStartSnip:(id)sender { (void)sender; if (self.controller) self.controller->startSnipMode(); }
 - (void)onToggleAutoRead:(id)sender { (void)sender; if (self.controller) self.controller->toggleAutoRead(); }
-- (void)onPreview:(id)sender { (void)sender; if (self.controller) self.controller->triggerPreview(); }
 - (void)onOpenOnboarding:(id)sender { (void)sender; if (self.controller) self.controller->openOnboarding(); }
 - (void)onOpenSettings:(id)sender { (void)sender; if (self.controller) self.controller->openSettings(); }
 - (void)onOpenAbout:(id)sender { (void)sender; if (self.controller) self.controller->openSettings(4, false); }
 - (void)onCheckUpdates:(id)sender { (void)sender; if (self.controller) self.controller->openSettings(4, true); }
-- (void)onOpenConfig:(id)sender { (void)sender; if (self.controller) self.controller->openConfigFile(); }
 - (void)onQuit:(id)sender { (void)sender; [NSApp terminate:nil]; }
 
 @end
@@ -947,8 +964,7 @@ static NSImage* buildMenuBarTemplateIcon() {
 int main(int argc, const char* argv[]) {
     hoverdict::MacLaunchOptions opts{};
     for (int i = 1; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--preview") == 0) opts.preview = true;
-        else if (std::strcmp(argv[i], "--minimized") == 0) opts.cliMinimized = true;
+        if (std::strcmp(argv[i], "--minimized") == 0) opts.cliMinimized = true;
         else if (std::strcmp(argv[i], "--show") == 0) opts.cliShow = true;
         else if (std::strcmp(argv[i], "--onboarding") == 0) opts.forceOnboarding = true;
         else if (std::strcmp(argv[i], "--settings") == 0) opts.forceSettings = true;
@@ -956,8 +972,9 @@ int main(int argc, const char* argv[]) {
 
     @autoreleasepool {
         NSApplication* app = [NSApplication sharedApplication];
-        // Regular macOS app policy: appears properly in the Dock, Cmd+Tab, and native macOS top menu bar
-        // while keeping the convenient H status item in the menu bar for instant global access.
+        // Regular macOS app policy: Main Window, Settings, and Onboarding behave as genuine
+        // Desktop-Space windows (never floating over fullscreen apps or glitching across displays),
+        // while the menu bar dropdown uses a FullScreenAuxiliary Liquid Glass NSPanel.
         [app setActivationPolicy:NSApplicationActivationPolicyRegular];
 
         hoverdict::MacHoverDictController controller;

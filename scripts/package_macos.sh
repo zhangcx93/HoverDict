@@ -7,7 +7,8 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 
 CONFIG="Release"
-SIGN_IDENTITY="-"
+SIGN_IDENTITY="${HOVERDICT_MACOS_SIGN_IDENTITY:--}"
+SIGN_KEYCHAIN=""
 NOTARIZE_PROFILE=""
 LLAMA_SERVER_PATH=""
 BUNDLE_HOMEBREW_LLAMA=0
@@ -27,8 +28,10 @@ Usage:
 
 Options:
   --config <Release|Debug>       CMake build configuration (default: Release)
-  --sign <identity>              codesign identity (default: "-" for ad-hoc local signing,
-                                 or "Developer ID Application: Name (TEAMID)" for release)
+  --sign <identity>              codesign identity (default: $HOVERDICT_MACOS_SIGN_IDENTITY or "-"
+                                 for ad-hoc signing; accepts a self-signed cert name/SHA-1 or
+                                 "Developer ID Application: Name (TEAMID)")
+  --keychain <path>              Keychain path containing the signing identity (for CI temp keychains)
   --notarize-profile <profile>   notarytool keychain profile name (requires Developer ID --sign)
   --llama-server <path>          Explicitly bundle Metal llama-server binary (and adjacent dylibs)
                                  into HoverDict.app/Contents/Resources/runtime/ (by default HoverDict
@@ -53,6 +56,7 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --config)           CONFIG="${2:-Release}"; shift 2 ;;
         --sign)             SIGN_IDENTITY="${2:--}"; shift 2 ;;
+        --keychain)         SIGN_KEYCHAIN="${2:-}"; shift 2 ;;
         --notarize-profile) NOTARIZE_PROFILE="${2:-}"; shift 2 ;;
         --llama-server)           LLAMA_SERVER_PATH="${2:-}"; shift 2 ;;
         --bundle-homebrew-llama)  BUNDLE_HOMEBREW_LLAMA=1; shift ;;
@@ -242,26 +246,60 @@ fi
 
 echo "=== 3. Code Signing ($SIGN_IDENTITY) ==="
 ENTITLEMENTS="$ROOT_DIR/resources/macos/entitlements.plist"
-SIGN_OPTS=(--force --sign "$SIGN_IDENTITY")
+IS_DEVELOPER_ID=0
 if [[ "$SIGN_IDENTITY" != "-" ]]; then
-    SIGN_OPTS+=(--timestamp --options runtime --entitlements "$ENTITLEMENTS")
+    if [[ -n "$SIGN_KEYCHAIN" ]]; then
+        MATCHED_LINE="$(security find-identity -p codesigning "$SIGN_KEYCHAIN" 2>/dev/null | grep -F "$SIGN_IDENTITY" | head -n 1 || true)"
+    else
+        MATCHED_LINE="$(security find-identity -p codesigning 2>/dev/null | grep -F "$SIGN_IDENTITY" | head -n 1 || true)"
+    fi
+    if [[ "$SIGN_IDENTITY" == *"Developer ID Application"* || "$MATCHED_LINE" == *"Developer ID Application"* ]]; then
+        IS_DEVELOPER_ID=1
+        echo "Signing mode: Apple Developer ID (hardened runtime + secure timestamp)"
+    else
+        echo "Signing mode: Persistent self-signed certificate (hardened runtime, stable cert leaf hash)"
+    fi
+else
+    echo "Signing mode: Ad-hoc local signing (-)"
+fi
+
+SIGN_BASE_OPTS=(--force --sign "$SIGN_IDENTITY")
+if [[ -n "$SIGN_KEYCHAIN" ]]; then
+    SIGN_BASE_OPTS+=(--keychain "$SIGN_KEYCHAIN")
+fi
+
+SIGN_LIB_OPTS=("${SIGN_BASE_OPTS[@]}")
+SIGN_EXEC_OPTS=("${SIGN_BASE_OPTS[@]}")
+if [[ "$SIGN_IDENTITY" != "-" ]]; then
+    if [[ "$IS_DEVELOPER_ID" -eq 1 ]]; then
+        SIGN_LIB_OPTS+=(--timestamp)
+        SIGN_EXEC_OPTS+=(--timestamp --options runtime --entitlements "$ENTITLEMENTS")
+    else
+        SIGN_LIB_OPTS+=(--timestamp=none)
+        SIGN_EXEC_OPTS+=(--timestamp=none --options runtime --entitlements "$ENTITLEMENTS")
+    fi
 fi
 
 # Sign nested runtime binaries/dylibs/plugins first (inside-out signing requirement)
 if [[ -d "$RES_DIR/runtime" ]]; then
     while IFS= read -r -d '' bin; do
-        codesign "${SIGN_OPTS[@]}" "$bin"
+        if [[ "$(basename "$bin")" == "llama-server" ]]; then
+            codesign "${SIGN_EXEC_OPTS[@]}" "$bin"
+        else
+            codesign "${SIGN_LIB_OPTS[@]}" "$bin"
+        fi
     done < <(find "$RES_DIR/runtime" -type f \( -name "*.dylib" -o -name "*.so" -o -name "llama-server" \) -print0)
 fi
 
 if [[ "$SIGN_IDENTITY" == "-" ]]; then
     # Use a bundle-identifier designated requirement for ad-hoc local builds so subsequent local
     # rebuilds keep a consistent code-signing identity instead of changing CDHash on every build.
-    codesign "${SIGN_OPTS[@]}" -r='designated => identifier "com.hoverdict.app"' "$STAGED_APP"
+    codesign "${SIGN_BASE_OPTS[@]}" -r='designated => identifier "com.hoverdict.app"' "$STAGED_APP"
 else
-    codesign "${SIGN_OPTS[@]}" "$STAGED_APP"
+    codesign "${SIGN_EXEC_OPTS[@]}" "$STAGED_APP"
 fi
 codesign --verify --deep --strict --verbose=2 "$STAGED_APP"
+codesign -d -r- "$STAGED_APP" 2>&1 || true
 echo "Code signing verified OK."
 
 RAW_ARCH="$(uname -m)"
@@ -307,14 +345,14 @@ if [[ "$SKIP_DMG" -eq 0 ]]; then
     fi
     rm -rf "$DMG_STAGE"
 
-    if [[ "$SIGN_IDENTITY" != "-" ]]; then
-        codesign --force --sign "$SIGN_IDENTITY" --timestamp "$DMG_PATH"
+    if [[ "$SIGN_IDENTITY" != "-" && "$IS_DEVELOPER_ID" -eq 1 ]]; then
+        codesign "${SIGN_LIB_OPTS[@]}" "$DMG_PATH"
     fi
     echo "Created DMG: $DMG_PATH"
 
     if [[ -n "$NOTARIZE_PROFILE" ]]; then
-        if [[ "$SIGN_IDENTITY" == "-" ]]; then
-            echo "ERROR: Notarization requires a Developer ID --sign identity (not ad-hoc '-')." >&2
+        if [[ "$IS_DEVELOPER_ID" -ne 1 ]]; then
+            echo "ERROR: Notarization requires an Apple Developer ID Application --sign identity." >&2
             exit 1
         fi
         echo "=== 6. Submitting DMG for Apple Notarization ==="
