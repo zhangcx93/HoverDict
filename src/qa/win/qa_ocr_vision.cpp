@@ -564,34 +564,109 @@ void runVisualContextAndPaperChecks(QaAppContext& ctx, Reporter& rep, const std:
         const std::vector<uint8_t> noImg;
         AiExplainResult cleanAi = AiClient::explainAndTranslate(c, noisyHit, noImg, nullptr, &xCtx, &confDict);
         const std::string& cs = cleanAi.sentence.text;
+        const std::string& ct = cleanAi.translation.text;
         const bool trimmedNoise =
+            cs.size() >= 85 && cs.size() <= 115 &&
             cs.find("History Insights") == std::string::npos &&
             cs.find("@HistInsights") == std::string::npos &&
             cs.find("East Asian Thought") == std::string::npos &&
             cs.find("Translate post") == std::string::npos &&
             cs.find("890") == std::string::npos &&
+            cs.find("15K") == std::string::npos &&
             cs.find("Confucianism") != std::string::npos &&
+            cs.find("shaped") != std::string::npos &&
+            cs.find("institutions") != std::string::npos &&
+            cs.find("cities") != std::string::npos &&
             cs.find("Edo period") != std::string::npos;
 
+        const bool hlOk = !cleanAi.sentence.highlights.empty() &&
+            !cleanAi.translation.highlights.empty() &&
+            cleanAi.sentence.highlights[0].start + cleanAi.sentence.highlights[0].length <= cs.size() &&
+            toLowerAscii(cs.substr(cleanAi.sentence.highlights[0].start, cleanAi.sentence.highlights[0].length)) == "confucianism";
+
+        static constexpr const char* kContentWords[] = {
+            "confucianism", "deeply", "shaped", "japanese", "political",
+            "institutions", "major", "cities", "edo", "period"
+        };
+        bool contentSeen[10] = {};
+        std::vector<uint8_t> trCoveredBytes(ct.size(), 0);
         std::string alignPreview;
         bool hasPrep = false;
+        bool noBloat = !cleanAi.alignments.empty();
+
         for (const auto& a : cleanAi.alignments) {
             if (a.sourceSpans.empty() || a.translationSpans.empty()) continue;
-            std::string sTok = cs.substr(a.sourceSpans[0].start, a.sourceSpans[0].length);
-            std::string tTok = cleanAi.translation.text.substr(a.translationSpans[0].start, a.translationSpans[0].length);
-            for (size_t k = 1; k < a.translationSpans.size(); ++k) {
-                tTok += "+" + cleanAi.translation.text.substr(a.translationSpans[k].start, a.translationSpans[k].length);
+            size_t srcBytes = 0, tgtBytes = 0;
+            std::string sTok;
+            for (size_t k = 0; k < a.sourceSpans.size(); ++k) {
+                const auto& sp = a.sourceSpans[k];
+                if (sp.start + sp.length > cs.size()) continue;
+                srcBytes += sp.length;
+                if (k > 0) sTok += "+";
+                sTok += cs.substr(sp.start, sp.length);
+            }
+            std::string tTok;
+            for (size_t k = 0; k < a.translationSpans.size(); ++k) {
+                const auto& sp = a.translationSpans[k];
+                if (sp.start + sp.length > ct.size()) continue;
+                tgtBytes += sp.length;
+                for (size_t b = sp.start; b < sp.start + sp.length; ++b) trCoveredBytes[b] = 1;
+                if (k > 0) tTok += "+";
+                tTok += ct.substr(sp.start, sp.length);
+            }
+            if ((cs.size() >= 20 && srcBytes * 100 > cs.size() * 45) ||
+                (ct.size() >= 18 && tgtBytes * 100 > ct.size() * 45)) {
+                noBloat = false;
             }
             std::string loS = toLowerAscii(sTok);
             if (loS.find("across") != std::string::npos || loS.find("during") != std::string::npos) hasPrep = true;
+            for (size_t wi = 0; wi < 10; ++wi) {
+                if (loS.find(kContentWords[wi]) != std::string::npos) contentSeen[wi] = true;
+            }
             if (!alignPreview.empty()) alignPreview += ", ";
             alignPreview += sTok + "->" + tTok;
         }
 
+        int contentHits = 0;
+        for (bool seen : contentSeen) if (seen) ++contentHits;
+
+        int trTotalCps = 0, trCoveredCps = 0;
+        for (size_t pos = 0; pos < ct.size(); ) {
+            const size_t b0 = pos;
+            const uint32_t cp = decodeUtf8Codepoint(ct, pos);
+            if (isUnicodeLetterCp(cp) || (cp >= '0' && cp <= '9')) {
+                ++trTotalCps;
+                bool cov = false;
+                for (size_t b = b0; b < pos && b < trCoveredBytes.size(); ++b) {
+                    if (trCoveredBytes[b]) { cov = true; break; }
+                }
+                if (cov) ++trCoveredCps;
+            }
+        }
+        const int trCovPct = (trTotalCps > 0) ? ((trCoveredCps * 100) / trTotalCps) : 0;
+
+        // Require explicit preposition alignment whenever the translation contains an explicit spatial/temporal marker
+        // ("在", "期间", "之中", "遍布", "跨越", "横跨", "涵盖", "各地"); if fluent Chinese absorbed prepositions into
+        // nominal modifiers ("江户时期各大城市的"), complete content-word + translation coverage verifies accuracy.
+        static constexpr const char* kExplicitPrepMarkers[] = {
+            "\xE5\x9C\xA8", "\xE6\x9C\x9F\xE9\x97\xB4", "\xE4\xB9\x8B\xE4\xB8\xAD",
+            "\xE9\x81\x8D\xE5\xB8\x83", "\xE8\xB7\xA8\xE8\xB6\x8A", "\xE6\xA8\xAA\xE8\xB7\xA8",
+            "\xE6\xB6\xB5\xE7\x9B\x96", "\xE5\x90\x84\xE5\x9C\xB0"
+        };
+        bool trHasExplicitPrep = false;
+        for (const char* m : kExplicitPrepMarkers) {
+            if (ct.find(m) != std::string::npos) { trHasExplicitPrep = true; break; }
+        }
+        const bool prepOk = !trHasExplicitPrep || hasPrep;
+
         rep.check("Noisy OCR sentence cleanup + complete word alignments (text-only X post)",
-                  cleanAi.ok && trimmedNoise && cleanAi.alignments.size() >= 10 && hasPrep,
-                  "sent='" + cs + "' | align=" + std::to_string(cleanAi.alignments.size()) +
-                  " [" + alignPreview + "] | tr='" + cleanAi.translation.text + "'");
+                  cleanAi.ok && trimmedNoise && hlOk && noBloat &&
+                  cleanAi.alignments.size() >= 9 && contentHits >= 9 && trCovPct >= 80 && prepOk,
+                  "sent='" + cs + "' | hl=" + std::to_string(hlOk) +
+                  " content=" + std::to_string(contentHits) + "/10 trCov=" + std::to_string(trCovPct) + "%" +
+                  " prep=" + std::to_string(hasPrep) + "/" + std::to_string(trHasExplicitPrep) +
+                  " | align=" + std::to_string(cleanAi.alignments.size()) +
+                  " [" + alignPreview + "] | tr='" + ct + "'");
     }
 
     DestroyWindow(ctxWnd);
