@@ -5,9 +5,11 @@
 #include "platform/platform.h"
 
 #include <windows.h>
+#include <shellapi.h>
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <utility>
 #include <vector>
 
 namespace hoverdict {
@@ -344,102 +346,254 @@ bool extractTarArchive(const std::string& archivePathUtf8,
                           destDirUtf8, cancelFlag, outError);
 }
 
-bool launchDetachedSelfUpdate(const std::string& stagedDirUtf8,
-                              const std::string& installTargetUtf8,
-                              const std::string& relaunchPathUtf8,
-                              std::string& outError) {
-    outError.clear();
+bool cleanupSelfUpdateArtifacts() {
     namespace fs = std::filesystem;
     std::error_code ec;
-    fs::path scriptDir = fsPathFromUtf8(getAppCacheDirUtf8()) / "updates";
-    fs::create_directories(scriptDir, ec);
-    fs::path scriptPath = scriptDir / "apply_update.ps1";
+    fs::path updDir = fsPathFromUtf8(getAppCacheDirUtf8()) / "updates";
+    if (!fs::is_directory(updDir, ec)) return true;
 
-    static constexpr const char* kPsScript =
-        "param(\n"
-        "  [int]$ParentPid,\n"
-        "  [string]$StagedDir,\n"
-        "  [string]$TargetDir,\n"
-        "  [string]$RelaunchExe\n"
-        ")\n"
-        "$ErrorActionPreference = 'Stop'\n"
-        "$deadline = (Get-Date).AddSeconds(20)\n"
-        "while ((Get-Date) -lt $deadline) {\n"
-        "  if (-not (Get-Process -Id $ParentPid -ErrorAction SilentlyContinue)) { break }\n"
-        "  Start-Sleep -Milliseconds 150\n"
-        "}\n"
-        "Start-Sleep -Milliseconds 250\n"
-        "$applied = $false\n"
-        "$stagedFiles = Get-ChildItem -Path $StagedDir -Recurse -File\n"
-        "$stagedRoot = (Resolve-Path $StagedDir).Path\n"
-        "$backups = @()\n"
-        "try {\n"
-        "  foreach ($f in $stagedFiles) {\n"
-        "    $rel = $f.FullName.Substring($stagedRoot.Length).TrimStart('\\', '/')\n"
-        "    $dst = Join-Path $TargetDir $rel\n"
-        "    $dstParent = Split-Path -Parent $dst\n"
-        "    if (-not (Test-Path $dstParent)) { New-Item -ItemType Directory -Force -Path $dstParent | Out-Null }\n"
-        "    $bak = $dst + '.update_bak'\n"
-        "    $ok = $false\n"
-        "    for ($i = 0; $i -lt 20; $i++) {\n"
-        "      try {\n"
-        "        if (Test-Path $bak) { Remove-Item $bak -Force -ErrorAction SilentlyContinue }\n"
-        "        if (Test-Path $dst) { Move-Item -LiteralPath $dst -Destination $bak -Force }\n"
-        "        Copy-Item -LiteralPath $f.FullName -Destination $dst -Force\n"
-        "        $backups += ,@($dst, $bak)\n"
-        "        $ok = $true\n"
-        "        break\n"
-        "      } catch {\n"
-        "        Start-Sleep -Milliseconds 300\n"
-        "      }\n"
-        "    }\n"
-        "    if (-not $ok) { throw ('Failed replacing ' + $dst) }\n"
-        "  }\n"
-        "  $applied = $true\n"
-        "  foreach ($pair in $backups) {\n"
-        "    if (Test-Path $pair[1]) { Remove-Item -LiteralPath $pair[1] -Force -ErrorAction SilentlyContinue }\n"
-        "  }\n"
-        "} catch {\n"
-        "  foreach ($pair in $backups) {\n"
-        "    if (Test-Path $pair[1]) {\n"
-        "      Move-Item -LiteralPath $pair[1] -Destination $pair[0] -Force -ErrorAction SilentlyContinue\n"
-        "    }\n"
-        "  }\n"
-        "}\n"
-        "if (Test-Path $RelaunchExe) {\n"
-        "  Start-Process -FilePath $RelaunchExe -ArgumentList '--show' -WorkingDirectory $TargetDir\n"
-        "}\n"
-        "if ($applied) {\n"
-        "  Remove-Item -LiteralPath $StagedDir -Recurse -Force -ErrorAction SilentlyContinue\n"
-        "}\n"
-        "Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue\n";
+    bool allClean = true;
+    for (const auto& entry : fs::directory_iterator(updDir, ec)) {
+        if (ec) break;
+        std::error_code fEc;
+        if (!entry.is_regular_file(fEc)) continue;
+        std::string name = toLowerAscii(pathToUtf8(entry.path().filename()));
+        const bool isHelperExe = (name.rfind("hoverdict_updater", 0) == 0 && name.size() > 4 &&
+                                  name.compare(name.size() - 4, 4, ".exe") == 0);
+        const bool isLegacyPs1 = (name == "apply_update.ps1");
+        if (!isHelperExe && !isLegacyPs1) continue;
 
-    {
-        std::ofstream ofs(scriptPath, std::ios::binary | std::ios::trunc);
-        if (!ofs.is_open()) {
-            outError = "Failed to write Windows update script";
-            return false;
+        if (!DeleteFileW(entry.path().c_str())) {
+            DWORD err = GetLastError();
+            if (err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND) {
+                allClean = false;
+            }
         }
-        // UTF-8 BOM ensures PowerShell 5.1 parses non-ASCII script/path content cleanly.
-        const unsigned char bom[3] = { 0xEF, 0xBB, 0xBF };
-        ofs.write(reinterpret_cast<const char*>(bom), 3);
-        ofs << kPsScript;
-        if (!ofs.good()) {
-            outError = "Failed to flush Windows update script";
-            return false;
+    }
+    return allClean;
+}
+
+bool tryRunSelfUpdateHelperIfRequested(int& outExitCode) {
+    outExitCode = 0;
+    const wchar_t* rawCmd = GetCommandLineW();
+    if (!rawCmd || wcsstr(rawCmd, L"--apply-update") == nullptr) {
+        return false;
+    }
+
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(rawCmd, &argc);
+    if (!argv || argc < 2) {
+        if (argv) LocalFree(argv);
+        return false;
+    }
+
+    bool hasFlag = false;
+    uint32_t parentPid = 0;
+    std::wstring stagedW, targetW, relaunchW;
+    for (int i = 1; i < argc; ++i) {
+        if (wcscmp(argv[i], L"--apply-update") == 0) {
+            hasFlag = true;
+        } else if (wcscmp(argv[i], L"--pid") == 0 && i + 1 < argc) {
+            parentPid = static_cast<uint32_t>(_wtoi64(argv[++i]));
+        } else if (wcscmp(argv[i], L"--staged") == 0 && i + 1 < argc) {
+            stagedW = argv[++i];
+        } else if (wcscmp(argv[i], L"--target") == 0 && i + 1 < argc) {
+            targetW = argv[++i];
+        } else if (wcscmp(argv[i], L"--relaunch") == 0 && i + 1 < argc) {
+            relaunchW = argv[++i];
+        }
+    }
+    LocalFree(argv);
+    if (!hasFlag) return false;
+
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::path updDir = fsPathFromUtf8(getAppCacheDirUtf8()) / "updates";
+    fs::create_directories(updDir, ec);
+    fs::path logPath = updDir / "update_apply.log";
+
+    auto writeApplyError = [&](const std::string& msg) {
+        std::ofstream ofs(logPath, std::ios::binary | std::ios::trunc);
+        if (ofs.is_open()) ofs << msg << "\n";
+    };
+
+    if (parentPid > 0) {
+        if (HANDLE hParent = OpenProcess(SYNCHRONIZE, FALSE, parentPid)) {
+            WaitForSingleObject(hParent, 20000);
+            CloseHandle(hParent);
+        }
+        Sleep(150);
+    }
+
+    bool applied = false;
+    fs::path stagedPath(stagedW);
+    fs::path targetPath(targetW);
+    fs::path relaunchPath(relaunchW);
+    std::vector<std::pair<fs::path, fs::path>> backups; // {dst, bak}
+
+    if (stagedPath.empty() || targetPath.empty() || !fs::is_directory(stagedPath, ec)) {
+        writeApplyError("Invalid staged or target directory");
+    } else {
+        std::vector<fs::path> stagedFiles;
+        for (const auto& entry : fs::recursive_directory_iterator(stagedPath, ec)) {
+            if (ec) break;
+            std::error_code fEc;
+            if (entry.is_regular_file(fEc)) {
+                stagedFiles.push_back(entry.path());
+            }
+        }
+
+        if (stagedFiles.empty()) {
+            writeApplyError("No staged update files found in " + pathToUtf8(stagedPath));
+        } else {
+            bool allOk = true;
+            std::string failMsg;
+            for (const auto& srcFile : stagedFiles) {
+                std::error_code relEc;
+                fs::path rel = fs::relative(srcFile, stagedPath, relEc);
+                if (relEc || rel.empty() || rel.is_absolute()) {
+                    allOk = false;
+                    failMsg = "Failed to compute relative path for " + pathToUtf8(srcFile);
+                    break;
+                }
+                bool escapes = false;
+                for (const auto& part : rel) {
+                    if (part == L"..") { escapes = true; break; }
+                }
+                if (escapes) {
+                    allOk = false;
+                    failMsg = "Refusing staged path escaping target: " + pathToUtf8(rel);
+                    break;
+                }
+
+                fs::path dstFile = targetPath / rel;
+                fs::create_directories(dstFile.parent_path(), ec);
+                fs::path bakFile = dstFile;
+                bakFile += L".update_bak";
+
+                bool replacedOne = false;
+                DWORD lastErr = 0;
+                for (int attempt = 0; attempt < 25; ++attempt) {
+                    if (GetFileAttributesW(bakFile.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                        DeleteFileW(bakFile.c_str());
+                    }
+                    bool movedOrig = false;
+                    if (GetFileAttributesW(dstFile.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                        if (!MoveFileExW(dstFile.c_str(), bakFile.c_str(),
+                                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                            lastErr = GetLastError();
+                            Sleep(200);
+                            continue;
+                        }
+                        movedOrig = true;
+                    }
+                    if (CopyFileW(srcFile.c_str(), dstFile.c_str(), FALSE)) {
+                        backups.emplace_back(dstFile, movedOrig ? bakFile : fs::path{});
+                        replacedOne = true;
+                        break;
+                    }
+                    lastErr = GetLastError();
+                    if (movedOrig) {
+                        MoveFileExW(bakFile.c_str(), dstFile.c_str(), MOVEFILE_REPLACE_EXISTING);
+                    }
+                    Sleep(200);
+                }
+
+                if (!replacedOne) {
+                    allOk = false;
+                    failMsg = "Failed replacing " + pathToUtf8(dstFile) +
+                              " (Win32 error " + std::to_string(lastErr) + ")";
+                    break;
+                }
+            }
+
+            if (allOk) {
+                applied = true;
+                for (const auto& pair : backups) {
+                    if (!pair.second.empty()) DeleteFileW(pair.second.c_str());
+                }
+                DeleteFileW(logPath.c_str());
+            } else {
+                writeApplyError(failMsg);
+                for (const auto& pair : backups) {
+                    if (!pair.second.empty()) {
+                        MoveFileExW(pair.second.c_str(), pair.first.c_str(), MOVEFILE_REPLACE_EXISTING);
+                    } else {
+                        DeleteFileW(pair.first.c_str());
+                    }
+                }
+            }
         }
     }
 
+    if (applied) {
+        fs::remove_all(stagedPath, ec);
+        fs::path verDir = stagedPath.parent_path();
+        if (!verDir.empty() && fs::is_directory(verDir, ec) && fs::is_empty(verDir, ec)) {
+            fs::remove(verDir, ec);
+        }
+    }
+
+    if (!relaunchPath.empty() && fs::is_regular_file(relaunchPath, ec)) {
+        std::wstring relaunchCmd = L"\"" + relaunchPath.wstring() + L"\" --show";
+        std::wstring workDir = targetPath.wstring();
+        for (int attempt = 0; attempt < 10; ++attempt) {
+            std::vector<wchar_t> cmdBuf(relaunchCmd.begin(), relaunchCmd.end());
+            cmdBuf.push_back(L'\0');
+            STARTUPINFOW si{};
+            si.cb = sizeof(si);
+            si.dwFlags = STARTF_USESHOWWINDOW;
+            si.wShowWindow = SW_SHOWNORMAL;
+            PROCESS_INFORMATION pi{};
+            if (CreateProcessW(relaunchPath.c_str(), cmdBuf.data(), nullptr, nullptr, FALSE,
+                               CREATE_NEW_PROCESS_GROUP, nullptr,
+                               workDir.empty() ? nullptr : workDir.c_str(), &si, &pi)) {
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+                break;
+            }
+            Sleep(250);
+        }
+    }
+
+    outExitCode = applied ? 0 : 1;
+    return true;
+}
+
+bool launchDetachedSelfUpdate(const std::string& stagedDirUtf8,
+                              const std::string& installTargetUtf8,
+                              const std::string& relaunchPathUtf8,
+                              std::string& outError,
+                              int64_t waitForPid) {
+    outError.clear();
+    cleanupSelfUpdateArtifacts();
+
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::path updDir = fsPathFromUtf8(getAppCacheDirUtf8()) / "updates";
+    fs::create_directories(updDir, ec);
+
+    std::wstring selfExeW = utf8ToWide(getCurrentExePathUtf8());
+    if (selfExeW.empty() || GetFileAttributesW(selfExeW.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        outError = "Failed to locate current executable";
+        return false;
+    }
+
+    fs::path helperPath = updDir / ("HoverDict_updater_" + std::to_string(currentProcessId()) + ".exe");
+    if (!CopyFileW(selfExeW.c_str(), helperPath.c_str(), FALSE)) {
+        outError = "Failed to stage native updater helper (error " + std::to_string(GetLastError()) + ")";
+        return false;
+    }
+
+    const uint32_t pidToWait = (waitForPid < 0) ? currentProcessId() : static_cast<uint32_t>(waitForPid);
     std::vector<std::string> args = {
-        "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
-        "-ExecutionPolicy", "Bypass",
-        "-File", pathToUtf8(scriptPath),
-        "-ParentPid", std::to_string(currentProcessId()),
-        "-StagedDir", stagedDirUtf8,
-        "-TargetDir", installTargetUtf8,
-        "-RelaunchExe", relaunchPathUtf8
+        "--apply-update",
+        "--pid", std::to_string(pidToWait),
+        "--staged", stagedDirUtf8,
+        "--target", installTargetUtf8,
+        "--relaunch", relaunchPathUtf8
     };
-    std::wstring cmd = buildCommandLineW("powershell.exe", args);
+    std::wstring cmd = buildCommandLineW(pathToUtf8(helperPath), args);
     std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
     cmdBuf.push_back(L'\0');
 
@@ -448,10 +602,14 @@ bool launchDetachedSelfUpdate(const std::string& stagedDirUtf8,
     si.dwFlags = STARTF_USESHOWWINDOW;
     si.wShowWindow = SW_HIDE;
     PROCESS_INFORMATION pi{};
-    DWORD flags = CREATE_NO_WINDOW | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
-    if (!CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, FALSE, flags,
-                        nullptr, nullptr, &si, &pi)) {
-        outError = "Failed to launch updater helper (error " + std::to_string(GetLastError()) + ")";
+    // HoverDict.exe is a native Windows GUI-subsystem binary, so spawning this copied helper
+    // never allocates a console or flashes a black window (no PowerShell / cmd.exe needed).
+    // CREATE_NO_WINDOW additionally keeps console-subsystem test binaries completely silent.
+    DWORD flags = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP;
+    if (!CreateProcessW(helperPath.c_str(), cmdBuf.data(), nullptr, nullptr, FALSE, flags,
+                        nullptr, updDir.c_str(), &si, &pi)) {
+        outError = "Failed to launch native updater helper (error " + std::to_string(GetLastError()) + ")";
+        DeleteFileW(helperPath.c_str());
         return false;
     }
     CloseHandle(pi.hThread);

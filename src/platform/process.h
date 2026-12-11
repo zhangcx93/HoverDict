@@ -64,12 +64,22 @@ bool extractTarArchive(const std::string& archivePathUtf8,
                        const std::atomic<bool>* cancelFlag,
                        std::string& outError);
 
-// Spawns a detached OS helper that waits for the current process to exit, atomically replaces
-// files in `installTargetUtf8` from `stagedDirUtf8` (leaving user data untouched), and relaunches.
+// Spawns a detached OS helper that waits for the current process to exit (or `waitForPid` when >= 0;
+// pass 0 in tests to skip waiting), atomically replaces files in `installTargetUtf8` from `stagedDirUtf8`
+// (leaving user data untouched), and relaunches.
 bool launchDetachedSelfUpdate(const std::string& stagedDirUtf8,
                               const std::string& installTargetUtf8,
                               const std::string& relaunchPathUtf8,
-                              std::string& outError);
+                              std::string& outError,
+                              int64_t waitForPid = -1);
+
+// If this process was launched as HoverDict's native self-updater helper (`--apply-update ...`),
+// performs the file swap + relaunch silently and returns true with `outExitCode` set.
+bool tryRunSelfUpdateHelperIfRequested(int& outExitCode);
+
+// Best-effort cleanup of leftover temporary self-updater helper files in the update cache dir.
+// Returns true if no temporary helper binaries remain (or none existed).
+bool cleanupSelfUpdateArtifacts();
 
 } // namespace platform
 } // namespace hoverdict

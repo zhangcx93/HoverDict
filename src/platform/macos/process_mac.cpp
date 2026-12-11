@@ -599,7 +599,8 @@ bool extractTarArchive(const std::string& archivePathUtf8,
 bool launchDetachedSelfUpdate(const std::string& stagedDirUtf8,
                               const std::string& installTargetUtf8,
                               const std::string& relaunchPathUtf8,
-                              std::string& outError) {
+                              std::string& outError,
+                              int64_t waitForPid) {
     outError.clear();
     std::error_code ec;
     std::filesystem::path scriptDir = std::filesystem::path(getAppCacheDirUtf8()) / "updates";
@@ -613,13 +614,15 @@ bool launchDetachedSelfUpdate(const std::string& stagedDirUtf8,
         "TARGET=\"$3\"\n"
         "RELAUNCH=\"$4\"\n"
         "USER_DATA=\"$5\"\n"
-        "i=0\n"
-        "while [ $i -lt 120 ]; do\n"
-        "  kill -0 \"$PARENT_PID\" 2>/dev/null || break\n"
-        "  sleep 0.15\n"
-        "  i=$((i + 1))\n"
-        "done\n"
-        "sleep 0.25\n"
+        "if [ \"$PARENT_PID\" -gt 0 ] 2>/dev/null; then\n"
+        "  i=0\n"
+        "  while [ $i -lt 120 ]; do\n"
+        "    kill -0 \"$PARENT_PID\" 2>/dev/null || break\n"
+        "    sleep 0.15\n"
+        "    i=$((i + 1))\n"
+        "  done\n"
+        "  sleep 0.25\n"
+        "fi\n"
         "APPLIED=0\n"
         "case \"$TARGET\" in\n"
         "  *.app)\n"
@@ -645,6 +648,7 @@ bool launchDetachedSelfUpdate(const std::string& stagedDirUtf8,
         "    ;;\n"
         "  *)\n"
         "    if [ -f \"$STAGED_DIR/HoverDict\" ]; then\n"
+        "      rm -f \"$TARGET/HoverDict\" 2>/dev/null || true\n"
         "      cp -f \"$STAGED_DIR/HoverDict\" \"$TARGET/HoverDict\" && chmod +x \"$TARGET/HoverDict\" && APPLIED=1\n"
         "    fi\n"
         "    [ -x \"$RELAUNCH\" ] && \"$RELAUNCH\" --show >/dev/null 2>&1 &\n"
@@ -669,10 +673,11 @@ bool launchDetachedSelfUpdate(const std::string& stagedDirUtf8,
     }
     chmod(scriptPath.c_str(), 0700);
 
+    const uint32_t pidToWait = (waitForPid < 0) ? currentProcessId() : static_cast<uint32_t>(waitForPid);
     std::vector<std::string> storage;
     std::vector<char*> argv = buildArgv("/bin/sh", {
         scriptPath.string(),
-        std::to_string(currentProcessId()),
+        std::to_string(pidToWait),
         stagedDirUtf8,
         installTargetUtf8,
         relaunchPathUtf8,
@@ -698,6 +703,18 @@ bool launchDetachedSelfUpdate(const std::string& stagedDirUtf8,
         outError = "Failed to spawn updater helper (errno " + std::to_string(rc) + ")";
         return false;
     }
+    return true;
+}
+
+bool tryRunSelfUpdateHelperIfRequested(int& outExitCode) {
+    outExitCode = 0;
+    return false;
+}
+
+bool cleanupSelfUpdateArtifacts() {
+    std::error_code ec;
+    std::filesystem::path scriptPath = std::filesystem::path(getAppCacheDirUtf8()) / "updates" / "apply_update.sh";
+    std::filesystem::remove(scriptPath, ec);
     return true;
 }
 

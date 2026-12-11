@@ -1,8 +1,14 @@
 #include "test_harness.h"
+#include "platform/process.h"
 
 int gFailures = 0;
 
 int main() {
+    int selfUpdateExit = 0;
+    if (hoverdict::platform::tryRunSelfUpdateHelperIfRequested(selfUpdateExit)) {
+        return selfUpdateExit;
+    }
+
     testJson();
     testLemmatizer();
     testSentenceExtraction();

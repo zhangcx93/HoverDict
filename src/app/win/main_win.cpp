@@ -10,6 +10,7 @@
 #include "common/utf8.h"
 #include "input/hotkey_monitor.h"
 #include "ocr/win/winrt_ocr.h"
+#include "platform/process.h"
 #include "qa/win/qa_runner.h"
 #include "ui/theme_tokens.h"
 #include "ui/win/d2d_widgets.h"
@@ -174,6 +175,10 @@ public:
         if (!isQaMode_) {
             bool launchAtStartup = cfg_.launchAtStartup;
             services_.bgWorker().submit([launchAtStartup](const std::atomic<bool>&) {
+                for (int i = 0; i < 6; ++i) {
+                    if (platform::cleanupSelfUpdateArtifacts()) break;
+                    platform::sleepMs(200);
+                }
                 std::string err;
                 if (!syncStartupRegistration(launchAtStartup, false, &err)) {
                     logWarn("Failed to sync Windows startup registration: " + err);
@@ -639,6 +644,11 @@ bool runQaOnHiddenDesktop(const std::wstring& origCmdLine, int& outExitCode) {
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
+    int selfUpdateExit = 0;
+    if (hoverdict::platform::tryRunSelfUpdateHelperIfRequested(selfUpdateExit)) {
+        return selfUpdateExit;
+    }
+
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
     std::wstring cmdLine = lpCmdLine ? lpCmdLine : L"";

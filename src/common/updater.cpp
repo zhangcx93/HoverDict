@@ -510,6 +510,7 @@ bool UpdateManager::launchStagedUpdateInstaller(std::string& outError) const {
     }
     const std::string target = platform::getInstallTargetPathUtf8();
     const std::string relaunch = platform::getCurrentExePathUtf8();
+    logInfo("Launching detached self-updater: staged=" + stagedDir + " target=" + target);
     return platform::launchDetachedSelfUpdate(stagedDir, target, relaunch, outError);
 }
 

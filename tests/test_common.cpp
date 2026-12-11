@@ -13,6 +13,8 @@
 #include "common/updater.h"
 #include "common/utf8.h"
 #include "common/version.h"
+#include "platform/platform.h"
+#include "platform/process.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -476,6 +478,62 @@ void testVersionUpdaterAndRuntimeDownloader() {
         EXPECT_TRUE(!fs::exists(dst / "llama-cli", ec));
 #endif
         EXPECT_TRUE(fs::is_regular_file(dst / "runtime_version.txt", ec));
+        fs::remove_all(root, ec);
+    }
+
+    // 7. Real detached self-updater execution (replaces target binary, preserves user data, cleans up staged dir)
+    {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        fs::path root = fsPathFromWide(tempTestDirW()) / "hoverdict selfupd [test]";
+        fs::remove_all(root, ec);
+        fs::path staged = root / "v9.9.9" / "staged";
+        fs::path target = root / "install";
+        fs::create_directories(staged, ec);
+        fs::create_directories(target, ec);
+
+#ifdef _WIN32
+        const char* binName = "HoverDict.exe";
+#else
+        const char* binName = "HoverDict";
+#endif
+        auto writeFile = [](const fs::path& p, const std::string& data) {
+            std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+            ofs << data;
+        };
+        auto readFile = [](const fs::path& p) {
+            std::ifstream ifs(p, std::ios::binary);
+            return std::string((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        };
+
+        writeFile(target / binName, "OLD_BINARY_V100");
+        writeFile(target / "config.json", "{\"keep\":true}");
+        writeFile(staged / binName, "NEW_BINARY_V101");
+
+        std::string updErr;
+        EXPECT_TRUE(platform::launchDetachedSelfUpdate(
+            pathToUtf8(staged), pathToUtf8(target), pathToUtf8(target / "no_relaunch_test.bin"), updErr, 0));
+
+        // Wait up to 12s for the detached OS helper (PowerShell on Win / sh on macOS) to finish applying & cleanup.
+        bool replaced = false;
+        const uint64_t deadline = platform::monotonicMs() + 12000ULL;
+        while (platform::monotonicMs() < deadline) {
+            if (readFile(target / binName) == "NEW_BINARY_V101" && !fs::exists(staged, ec)) {
+                replaced = true;
+                break;
+            }
+            platform::sleepMs(100);
+        }
+        EXPECT_TRUE(replaced);
+        EXPECT_EQ(readFile(target / binName), std::string("NEW_BINARY_V101"));
+        EXPECT_EQ(readFile(target / "config.json"), std::string("{\"keep\":true}"));
+        EXPECT_TRUE(!fs::exists(target / (std::string(binName) + ".update_bak"), ec));
+        EXPECT_TRUE(!fs::exists(staged, ec));
+        for (int i = 0; i < 15; ++i) {
+            if (platform::cleanupSelfUpdateArtifacts()) break;
+            platform::sleepMs(100);
+        }
+        EXPECT_TRUE(platform::cleanupSelfUpdateArtifacts());
         fs::remove_all(root, ec);
     }
 }
