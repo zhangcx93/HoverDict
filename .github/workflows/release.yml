@@ -108,9 +108,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-15
+          - runner: macos-26
             arch: arm64
-          - runner: macos-15-intel
+          - runner: macos-26-intel
             arch: x64
     runs-on: ${{ matrix.runner }}
     steps:
@@ -176,6 +176,12 @@ jobs:
 
       - name: Build, Test, Sign, and Package DMG + Minimal Update
         run: |
+          SDK_VER="$(xcrun --show-sdk-version)"
+          echo "macOS SDK version: ${SDK_VER}"
+          if (( "${SDK_VER%%.*}" < 26 )); then
+            echo "::error::macOS SDK >= 26 required to preserve Liquid Glass (got ${SDK_VER})"
+            exit 1
+          fi
           chmod +x build.sh scripts/package_macos.sh
           PKG_ARGS=(
             --config Release
