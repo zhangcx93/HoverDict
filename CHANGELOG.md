@@ -3,6 +3,11 @@
 All notable changes to HoverDict are documented here.
 This file is automatically synchronized from `changelogs/releases.json` (which powers the in-app 13-language What's New view).
 
+## v1.0.2 (2026-12-11)
+
+- Replaced the Windows self-updater with a native zero-console GUI updater, fixing silent update failures, console window flashes, and short-path installs
+- Built macOS releases with the macOS 26 SDK to preserve native Liquid Glass appearance and hardened macOS binary update replacement
+
 ## v1.0.1 (2026-12-11)
 
 - Built-in local AI now automatically unloads when idle or during system sleep and wakes seamlessly on demand

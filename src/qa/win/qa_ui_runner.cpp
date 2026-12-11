@@ -288,7 +288,8 @@ void runCrossMonitorDpiQa(QaAppContext& ctx, qa::Reporter& rep) {
         return suggested;
     };
 
-    // 1) MainWindow: 200% -> 100% -> 200% must honor suggested rect (no stale WM_GETMINMAXINFO clamping) & hit-test chrome accurately
+    // 1) MainWindow: 200% -> 100% must honor suggested rect (no stale WM_GETMINMAXINFO clamping) & hit-test chrome accurately
+    //    Use 680x480 DIPs so 200% (~1386x973 px) stays within 1080p SM_CYMAXTRACK while still below stale 1200x880 minTrack at 100%.
     bool mainOk = false;
     std::string mainDiag;
     {
@@ -299,21 +300,21 @@ void runCrossMonitorDpiQa(QaAppContext& ctx, qa::Reporter& rep) {
         GetWindowRect(h, &origRc);
         UINT origDpi = ui::queryWindowDpi(h);
 
-        RECT s200 = sendDpiOuter(h, 192, 780, 588, 60, 60, true);
+        RECT s200 = sendDpiOuter(h, 192, 680, 480, 60, 60, true);
         int w200 = 0, h200 = 0; rectWH(h, w200, h200);
         bool ok200 = nearScale(ctx.mainWnd.dpiScale(), 2.0f) &&
                      w200 == (s200.right - s200.left) && h200 == (s200.bottom - s200.top);
         LRESULT cap200 = hitClientDip(h, 120.0f, 20.0f, 2.0f);
-        LRESULT cls200 = hitClientDip(h, 780.0f - 23.0f, 20.0f, 2.0f);
+        LRESULT cls200 = hitClientDip(h, 680.0f - 23.0f, 20.0f, 2.0f);
 
-        RECT s100 = sendDpiOuter(h, 96, 780, 588, 80, 80, true);
+        RECT s100 = sendDpiOuter(h, 96, 680, 480, 80, 80, true);
         int w100 = 0, h100 = 0; rectWH(h, w100, h100);
         bool ok100 = nearScale(ctx.mainWnd.dpiScale(), 1.0f) &&
                      w100 == (s100.right - s100.left) && h100 == (s100.bottom - s100.top);
         LRESULT cap100 = hitClientDip(h, 120.0f, 20.0f, 1.0f);
-        LRESULT cls100 = hitClientDip(h, 780.0f - 23.0f, 20.0f, 1.0f);
-        LRESULT max100 = hitClientDip(h, 780.0f - 69.0f, 20.0f, 1.0f);
-        LRESULT min100 = hitClientDip(h, 780.0f - 115.0f, 20.0f, 1.0f);
+        LRESULT cls100 = hitClientDip(h, 680.0f - 23.0f, 20.0f, 1.0f);
+        LRESULT max100 = hitClientDip(h, 680.0f - 69.0f, 20.0f, 1.0f);
+        LRESULT min100 = hitClientDip(h, 680.0f - 115.0f, 20.0f, 1.0f);
 
         mainOk = ok200 && ok100 && cap200 == HTCAPTION && cls200 == HTCLOSE &&
                  cap100 == HTCAPTION && cls100 == HTCLOSE && max100 == HTMAXBUTTON && min100 == HTMINBUTTON;
@@ -327,7 +328,7 @@ void runCrossMonitorDpiQa(QaAppContext& ctx, qa::Reporter& rep) {
         qa::pumpMessages(40);
     }
 
-    // 2) SettingsWindow + Modal Dialog: 200% -> 100% must not clamp 740x580 DIPs to stale 1360x1080 minTrackSize
+    // 2) SettingsWindow + Modal Dialog: 150% -> 100% must not clamp 740x560 DIPs to stale 1020x810 minTrackSize
     bool setOk = false, modalOk = false;
     std::string setDiag, modalDiag;
     {
@@ -335,19 +336,20 @@ void runCrossMonitorDpiQa(QaAppContext& ctx, qa::Reporter& rep) {
         qa::pumpMessages(100);
         HWND hs = ctx.settings.hwnd();
 
-        RECT s200 = sendDpiOuter(hs, 192, 740, 580, 60, 60, true);
-        int w200 = 0, h200 = 0; rectWH(hs, w200, h200);
-        bool ok200 = nearScale(ctx.settings.dpiScale(), 2.0f) &&
-                     w200 == (s200.right - s200.left) && h200 == (s200.bottom - s200.top);
+        RECT s150 = sendDpiOuter(hs, 144, 740, 560, 60, 60, true);
+        int w150 = 0, h150 = 0; rectWH(hs, w150, h150);
+        bool ok150 = nearScale(ctx.settings.dpiScale(), 1.5f) &&
+                     w150 == (s150.right - s150.left) && h150 == (s150.bottom - s150.top);
 
-        RECT s100 = sendDpiOuter(hs, 96, 740, 580, 80, 80, true);
+        RECT s100 = sendDpiOuter(hs, 96, 740, 560, 80, 80, true);
         int w100 = 0, h100 = 0; rectWH(hs, w100, h100);
         bool ok100 = nearScale(ctx.settings.dpiScale(), 1.0f) &&
                      w100 == (s100.right - s100.left) && h100 == (s100.bottom - s100.top);
         LRESULT cap100 = hitClientDip(hs, 120.0f, 20.0f, 1.0f);
         LRESULT cls100 = hitClientDip(hs, 740.0f - 23.0f, 20.0f, 1.0f);
-        setOk = ok200 && ok100 && cap100 == HTCAPTION && cls100 == HTCLOSE;
-        setDiag = "100=" + std::to_string(w100) + "x" + std::to_string(h100) +
+        setOk = ok150 && ok100 && cap100 == HTCAPTION && cls100 == HTCLOSE;
+        setDiag = "150=" + std::to_string(w150) + "x" + std::to_string(h150) +
+                  " 100=" + std::to_string(w100) + "x" + std::to_string(h100) +
                   "(exp " + std::to_string(s100.right - s100.left) + "x" + std::to_string(s100.bottom - s100.top) + ")";
 
         // NativeModalDialogBase (ModelLibraryDialog)
@@ -358,15 +360,15 @@ void runCrossMonitorDpiQa(QaAppContext& ctx, qa::Reporter& rep) {
         if (hm) {
             DWORD st = static_cast<DWORD>(GetWindowLongPtrW(hm, GWL_STYLE));
             DWORD ex = static_cast<DWORD>(GetWindowLongPtrW(hm, GWL_EXSTYLE));
-            RECT m200 = sendDpiOuter(hm, 192, 780, 620, 90, 90, false, st, ex);
-            int mw200 = 0, mh200 = 0; rectWH(hm, mw200, mh200);
-            bool mOk200 = nearScale(ctx.settings.modelLibraryDialogDpiScaleForQa(), 2.0f) &&
-                          mw200 == (m200.right - m200.left) && mh200 == (m200.bottom - m200.top);
+            RECT m150 = sendDpiOuter(hm, 144, 780, 620, 90, 90, false, st, ex);
+            int mw150 = 0, mh150 = 0; rectWH(hm, mw150, mh150);
+            bool mOk150 = nearScale(ctx.settings.modelLibraryDialogDpiScaleForQa(), 1.5f) &&
+                          mw150 == (m150.right - m150.left) && mh150 == (m150.bottom - m150.top);
             RECT m100 = sendDpiOuter(hm, 96, 780, 620, 100, 100, false, st, ex);
             int mw100 = 0, mh100 = 0; rectWH(hm, mw100, mh100);
             bool mOk100 = nearScale(ctx.settings.modelLibraryDialogDpiScaleForQa(), 1.0f) &&
                           mw100 == (m100.right - m100.left) && mh100 == (m100.bottom - m100.top);
-            modalOk = mOk200 && mOk100;
+            modalOk = mOk150 && mOk100;
             modalDiag = "100=" + std::to_string(mw100) + "x" + std::to_string(mh100) +
                         " sc=" + std::to_string(ctx.settings.modelLibraryDialogDpiScaleForQa());
         }
@@ -383,11 +385,11 @@ void runCrossMonitorDpiQa(QaAppContext& ctx, qa::Reporter& rep) {
         qa::pumpMessages(100);
         HWND ho = ctx.onboarding.hwnd();
 
-        RECT s200 = sendDpiOuter(ho, 192, 700, 580, 60, 60, true);
-        int w200 = 0, h200 = 0; rectWH(ho, w200, h200);
-        bool ok200 = nearScale(ctx.onboarding.dpiScale(), 2.0f) &&
-                     w200 == (s200.right - s200.left) && h200 == (s200.bottom - s200.top);
-        LRESULT cls200 = hitClientDip(ho, 700.0f - 23.0f, 20.0f, 2.0f);
+        RECT s150 = sendDpiOuter(ho, 144, 700, 580, 60, 60, true);
+        int w150 = 0, h150 = 0; rectWH(ho, w150, h150);
+        bool ok150 = nearScale(ctx.onboarding.dpiScale(), 1.5f) &&
+                     w150 == (s150.right - s150.left) && h150 == (s150.bottom - s150.top);
+        LRESULT cls150 = hitClientDip(ho, 700.0f - 23.0f, 20.0f, 1.5f);
 
         RECT s100 = sendDpiOuter(ho, 96, 700, 580, 80, 80, true);
         int w100 = 0, h100 = 0; rectWH(ho, w100, h100);
@@ -397,7 +399,7 @@ void runCrossMonitorDpiQa(QaAppContext& ctx, qa::Reporter& rep) {
         LRESULT topEdge100 = hitClientDip(ho, 200.0f, 2.0f, 1.0f);
         LRESULT cls100 = hitClientDip(ho, 700.0f - 23.0f, 20.0f, 1.0f);
 
-        onbOk = ok200 && ok100 && cls200 == HTCLOSE &&
+        onbOk = ok150 && ok100 && cls150 == HTCLOSE &&
                 cap100 == HTCAPTION && topEdge100 == HTCAPTION && cls100 == HTCLOSE;
         onbDiag = "100=" + std::to_string(w100) + "x" + std::to_string(h100) +
                   " sc=" + std::to_string(ctx.onboarding.dpiScale()) +

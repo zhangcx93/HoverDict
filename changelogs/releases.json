@@ -2,6 +2,64 @@
   "schema_version": 1,
   "releases": [
     {
+      "version": "1.0.2",
+      "date": "2026-12-11",
+      "highlights": {
+        "en": [
+          "Replaced the Windows self-updater with a native zero-console GUI updater, fixing silent update failures, console window flashes, and short-path installs",
+          "Built macOS releases with the macOS 26 SDK to preserve native Liquid Glass appearance and hardened macOS binary update replacement"
+        ],
+        "zh-Hans": [
+          "将 Windows 自动更新器重构为原生无控制台窗口的 GUI 更新程序，修复点击重启后更新未生效、黑框闪烁及短路径安装目录问题",
+          "macOS 正式版改用 macOS 26 SDK 构建以保留原生液态玻璃界面效果，并加固 macOS 自动更新替换逻辑"
+        ],
+        "zh-Hant": [
+          "將 Windows 自動更新器重構為原生無主控台視窗的 GUI 更新程式，修復點擊重啟後更新未生效、黑框閃爍與短路徑安裝目錄問題",
+          "macOS 正式版改用 macOS 26 SDK 建置以保留原生液態玻璃介面效果，並強化 macOS 自動更新替換邏輯"
+        ],
+        "tr": [
+          "Windows otomatik güncelleyici, sessiz güncelleme hatalarını, konsol penceresi parlamasını ve kısa yol kurulum sorunlarını gideren yerel konsolsuz bir GUI güncelleyici ile değiştirildi",
+          "Yerel Liquid Glass görünümünü korumak için macOS sürümleri macOS 26 SDK ile derlendi ve macOS güncelleme değiştirme süreci güçlendirildi"
+        ],
+        "ja": [
+          "Windows の自動アップデータをコンソール画面を表示しないネイティブ GUI 方式に刷新し、再起動後の更新失敗・黒い画面の点滅・8.3 短縮パス環境での不具合を修正しました",
+          "ネイティブの Liquid Glass 外観を維持するため macOS リリースを macOS 26 SDK でビルドし、macOS のバイナリ更新置換処理も堅牢化しました"
+        ],
+        "ko": [
+          "Windows 자동 업데이터를 콘솔 창이 뜨지 않는 네이티브 GUI 업데이터로 교체하여 재시작 후 업데이트 미적용, 검은 창 깜박임 및 짧은 경로 설치 문제를 수정했습니다",
+          "네이티브 Liquid Glass 외관을 유지하도록 macOS 릴리스를 macOS 26 SDK로 빌드하고 macOS 바이너리 업데이트 교체 로직을 강화했습니다"
+        ],
+        "es": [
+          "Se reemplazó el actualizador automático de Windows por un actualizador GUI nativo sin consola, corrigiendo fallos silenciosos al reiniciar, destellos de ventana negra e instalaciones con rutas cortas",
+          "Las compilaciones de macOS ahora usan el SDK de macOS 26 para conservar la apariencia Liquid Glass nativa y refuerzan el reemplazo de binarios al actualizar"
+        ],
+        "fr": [
+          "Remplacement du module de mise à jour Windows par un utilitaire GUI natif sans console, corrigeant les échecs silencieux au redémarrage, les flashs de fenêtre noire et les chemins courts",
+          "Compilation des versions macOS avec le SDK macOS 26 afin de préserver l'apparence native Liquid Glass et fiabilisation du remplacement lors des mises à jour macOS"
+        ],
+        "de": [
+          "Der Windows-Updater wurde durch einen nativen GUI-Updater ohne Konsole ersetzt, wodurch stille Update-Fehler, aufblitzende Konsolenfenster und Probleme mit kurzen Pfaden behoben wurden",
+          "macOS-Releases werden nun mit dem macOS 26 SDK erstellt, um das native Liquid-Glass-Design zu bewahren, und das Ersetzen von Binärdateien unter macOS wurde robuster gemacht"
+        ],
+        "ru": [
+          "Автообновление в Windows заменено на нативный GUI-обновлятор без консоли: исправлены тихие сбои после перезапуска, мелькание чёрного окна и установка в короткие пути",
+          "Сборки для macOS теперь используют macOS 26 SDK для сохранения нативного эффекта Liquid Glass, а замена бинарного файла при обновлении стала надёжнее"
+        ],
+        "ar": [
+          "استبدال محدّث Windows بمحدّث واجهة رسومية أصلي دون نافذة أوامر، مما أصلح فشل التحديث الصامت ووميض النافذة السوداء ومشكلات المسارات القصيرة",
+          "بناء إصدارات macOS باستخدام macOS 26 SDK للحفاظ على مظهر Liquid Glass الأصلي وتعزيز موثوقية استبدال الملفات أثناء التحديث"
+        ],
+        "pt": [
+          "O atualizador do Windows foi substituído por um atualizador GUI nativo sem console, corrigindo falhas silenciosas ao reiniciar, piscadas de janela preta e instalações em caminhos curtos",
+          "As versões para macOS passaram a ser compiladas com o SDK do macOS 26 para preservar o visual nativo Liquid Glass, com substituição de binários mais robusta"
+        ],
+        "it": [
+          "Sostituito l'updater di Windows con un updater GUI nativo senza console, risolvendo gli aggiornamenti falliti silenziosamente al riavvio, i lampi di finestra nera e i percorsi brevi",
+          "Le release per macOS ora vengono compilate con l'SDK di macOS 26 per preservare l'aspetto nativo Liquid Glass e rendono più affidabile la sostituzione dei binari in aggiornamento"
+        ]
+      }
+    },
+    {
       "version": "1.0.1",
       "date": "2026-12-11",
       "highlights": {
