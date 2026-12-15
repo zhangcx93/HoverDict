@@ -16,51 +16,62 @@ enum class LookupOrigin : uint8_t {
     ManualSearch = 1,
 };
 
-struct LookupHistoryItem {
-    uint64_t id = 0;
-    std::string query;             // Picked word or searched word/sentence
-    bool isSentence = false;       // True when multi-word sentence query
-    LookupOrigin origin = LookupOrigin::HoverPick;
-    int64_t timestampMs = 0;       // Wall-clock Unix epoch ms
-
-    // Pick context ("where it was picked")
-    std::string sourceApp;         // Cleaned application / process name (e.g. "Safari", "Chrome")
-    std::string sourceWindowTitle; // Window title under cursor when picked
+struct LookupContextEntry {
+    int64_t timestampMs = 0;       // Most recent encounter timestamp (Unix epoch ms)
     std::string sourceSentence;    // Raw OCR sentence captured at pick site (if any)
-
-    // Concise 1-line cached preview for fast sidebar rendering without re-querying dictionaries
-    std::string summaryPreview;
-    std::string targetLanguage;
-
-    // Cached LLM output from where it was picked (never regenerated on history click)
     bool hasAi = false;
-    AiExplainResult ai;
+    AiExplainResult ai;            // Cached LLM output for this specific encounter
+
+    std::string effectiveSentence() const {
+        if (hasAi && ai.ok && !ai.sentence.text.empty()) return ai.sentence.text;
+        return sourceSentence;
+    }
+
+    bool hasContent() const {
+        return !sourceSentence.empty() ||
+               (hasAi && ai.ok && (!ai.contextMeaning.empty() || ai.hasSentence()));
+    }
 };
 
-// Cross-platform lookup history store with cached LLM explanations & pick context.
-// Designed for UI-thread ownership + lock-free snapshot serialization onto background disk writers.
+struct LookupHistoryItem {
+    uint64_t id = 0;
+    std::string query;             // Picked word (corrected if typo/OCR fix) or searched word/sentence
+    bool isSentence = false;       // True when multi-word sentence query
+    LookupOrigin origin = LookupOrigin::HoverPick;
+    int64_t timestampMs = 0;       // Wall-clock Unix epoch ms of latest lookup
+    int lookupCount = 1;           // Total times this word/query was looked up
+
+    // Latest encounter mirror (kept synchronized with contexts[0] when contexts is non-empty)
+    std::string sourceSentence;
+    std::string targetLanguage;
+    bool hasAi = false;
+    AiExplainResult ai;
+
+    // Distinct contextual encounters for this word, sorted newest-first (latest sentence/meaning on top).
+    std::vector<LookupContextEntry> contexts;
+};
+
+// Cross-platform lookup history store with per-word deduplication, pickup counts,
+// and newest-first distinct contextual encounter lists.
 class LookupHistoryStore {
 public:
     static constexpr size_t kDefaultMaxItems = 200;
+    static constexpr size_t kMaxContextsPerItem = 16;
 
     explicit LookupHistoryStore(size_t maxItems = kDefaultMaxItems) : maxItems_(maxItems) {}
 
     // Default persistence path inside platform::getUserDataDirUtf8()
     static std::string defaultFilePathUtf8();
 
-    // Clean display helper: strips trailing ".exe" and trims whitespace.
-    static std::string cleanSourceAppName(const std::string& processName);
-
-    // Concise single-line sidebar preview preferring cached AI context meaning or first offline sense.
-    static std::string buildSummaryPreview(const DictEntry* entry,
-                                           const AiExplainResult* ai,
-                                           const std::string& targetLang);
-
     // Formats concise relative timestamp ("now", "3m", "2h", "4d") in the given UI language.
     static std::string formatRelativeTime(int64_t timestampMs, int64_t nowMs, UiLang uiLang);
 
-    // Formats concise pick-source label (e.g. "Safari · Nature" or "Chrome").
-    static std::string formatPickLocation(const LookupHistoryItem& item);
+    // Returns true when two sentences represent the same/near-duplicate context rather than drastically different ones.
+    static bool areSentencesSimilar(const std::string& a, const std::string& b);
+
+    // Returns true when two contextual meanings express the same core sense (used to collapse redundant
+    // sentence-less encounters such as standalone picks duplicating a sentence-backed encounter).
+    static bool areMeaningsSimilar(const std::string& a, const std::string& b);
 
     // Current wall-clock Unix epoch milliseconds.
     static int64_t nowEpochMs();
@@ -77,16 +88,14 @@ public:
     uint64_t recordHoverOffline(uint64_t reqId,
                                 const OcrHit& hit,
                                 const DictEntry& entry,
-                                const ScreenContext& screenCtx,
                                 const std::string& targetLang,
                                 int64_t timestampMs = 0);
 
-    // Updates the bound hover pick (or creates a new item for Vision Fallback) with cached LLM output.
+    // Updates the bound hover pick (or creates/merges a corrected or Vision Fallback item) with cached LLM output.
     // Returns the affected item's unique ID (0 if ignored).
     uint64_t updateHoverAi(uint64_t reqId,
                            const AiExplainResult& ai,
                            const DictEntry* correctedDict,
-                           const ScreenContext& fallbackScreenCtx,
                            const std::string& targetLang,
                            int64_t timestampMs = 0);
 
@@ -132,32 +141,38 @@ public:
     bool saveToFile(const std::string& pathUtf8) const;
 
 private:
+    struct HoverReqBinding {
+        uint64_t itemId = 0;
+        bool createdNewItem = false;
+        int64_t timestampMs = 0;
+        std::string rawSentence;
+    };
+
+    struct ManualReqBinding {
+        uint64_t itemId = 0;
+        bool createdNewItem = false;
+        int64_t timestampMs = 0;
+    };
+
     static std::string normalizeTextKey(const std::string& s, size_t maxBytes = 160);
-    static std::string computeContextSignature(LookupOrigin origin,
-                                               const std::string& sourceSentence,
-                                               const std::string& aiSentence,
-                                               const std::string& sourceApp,
-                                               const std::string& sourceWindowTitle);
-    int findDuplicateIndex(LookupOrigin origin,
-                           const std::string& query,
-                           const std::string& contextSig,
-                           uint64_t excludeId = 0) const;
+    static AiExplainResult sanitizeAiForHistory(const AiExplainResult& ai);
+    static void mergeContextEntry(LookupHistoryItem& item, LookupContextEntry incoming);
+    static void syncLatestContextFields(LookupHistoryItem& item);
+
+    int findIndexByQuery(const std::string& query, uint64_t excludeId = 0) const;
     int findIndexById(uint64_t id) const;
-    uint64_t upsertItem(LookupOrigin origin, const std::string& query, bool isSentence,
-                        const std::string& sig, int64_t ts,
-                        const std::string& app, const std::string& win, const std::string& sent,
-                        const DictEntry* entry, const AiExplainResult* ai,
-                        const std::string& targetLang,
-                        uint64_t reqId, std::unordered_map<uint64_t, uint64_t>& reqMap);
+    uint64_t upsertHistoryItem(const std::string& query, bool isSentence, LookupOrigin origin,
+                               int64_t ts, const std::string& targetLang,
+                               LookupContextEntry* ctx, bool& outCreated);
     void moveToFront(size_t idx);
     void trimToCapacity();
     void pruneReqBindings();
 
     size_t maxItems_ = kDefaultMaxItems;
     uint64_t nextId_ = 1;
-    std::vector<LookupHistoryItem> items_; // Newest first
-    std::unordered_map<uint64_t, uint64_t> hoverReqToItemId_;
-    std::unordered_map<uint64_t, uint64_t> manualReqToItemId_;
+    std::vector<LookupHistoryItem> items_; // Newest first, unique by normalized query
+    std::unordered_map<uint64_t, HoverReqBinding> hoverReqToBinding_;
+    std::unordered_map<uint64_t, ManualReqBinding> manualReqToBinding_;
 };
 
 } // namespace hoverdict

@@ -533,6 +533,21 @@ int runQaSuite(QaAppContext& ctx, const std::wstring& outDir) {
     ctx.mainWnd.setQueryAndTrigger("ephemeral", healthy); qa::pumpMessages(healthy ? 2500 : 200);
     rep.check("MainWindow word lookup + AI capture", qa::saveHwndToPng(ctx.mainWnd.hwnd(), outDir + L"\\qa_10_main_word.png"));
 
+    if (healthy) {
+        ctx.mainWnd.setQueryAndTrigger("homeostacis", true);
+        for (int wait = 0; wait < 80; ++wait) {
+            qa::pumpMessages(100);
+            if (!ctx.mainWnd.displayedTypoOriginal().empty()) break;
+        }
+        qa::pumpMessages(120);
+        const std::string mainHw = ctx.mainWnd.displayedHeadword();
+        const std::string mainTypo = ctx.mainWnd.displayedTypoOriginal();
+        bool mainTypoSnap = qa::saveHwndToPng(ctx.mainWnd.hwnd(), outDir + L"\\qa_10b_main_typo_homeostasis.png");
+        rep.check("MainWindow formal spelling typo fix ('homeostacis' -> 'homeostasis')",
+                  mainTypoSnap && toLowerAscii(mainHw) == "homeostasis" && mainTypo == "homeostacis",
+                  "hw='" + mainHw + "' typoOrig='" + mainTypo + "'");
+    }
+
     ctx.mainWnd.setQueryAndTrigger("The ephemeral beauty of spring blossoms fades within days.", healthy);
     qa::pumpMessages(healthy ? 2500 : 200);
     rep.check("MainWindow sentence translation capture", qa::saveHwndToPng(ctx.mainWnd.hwnd(), outDir + L"\\qa_11_main_sentence.png"));

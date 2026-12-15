@@ -75,7 +75,8 @@ void drawLemmaChip(ID2D1Factory* factory,
                    bool hovered,
                    const UiPalette& pal,
                    bool dark,
-                   float alpha = 1.0f);
+                   float alpha = 1.0f,
+                   bool isTypoStyle = false);
 
 void drawRightAlignedPill(ID2D1RenderTarget* rt,
                           IDWriteTextLayout* layout,

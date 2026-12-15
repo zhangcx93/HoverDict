@@ -550,8 +550,9 @@ private:
 
     void handleUiEvent(UiEvent ev) {
         AppServices::UiDispatchCallbacks cbs;
-        cbs.onMainAiResult = [this](uint64_t reqId, const AiExplainResult& res) {
-            mainWnd_.applyAiResult(reqId, res);
+        cbs.onMainAiResult = [this](uint64_t reqId, const AiExplainResult& res,
+                                    const DictEntry* correctedDict, uint64_t resolvedHistId) {
+            mainWnd_.applyAiResult(reqId, res, correctedDict, resolvedHistId);
         };
         cbs.onAiStatus = [this](const std::string& text, bool ready) {
             mainWnd_.setAiServerStatus(text, ready);

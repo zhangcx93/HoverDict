@@ -387,7 +387,7 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
         // ---- TWO-STAGE LOCAL PIPELINE ----
         OcrHit refined = ocrHit;
         if (!ocrHasSafeSentence) refined.sentence.clear();
-        std::string stage1ContextMeaning, stage1Phonetic, stage1Lemma, stage1DictDef, stage1Err;
+        std::string stage1ContextMeaning, stage1Phonetic, stage1Lemma, stage1DictDef, stage1TypoOf, stage1Err;
         bool stage1InSentence = ocrHasSafeSentence;
         bool stage1Succeeded = false;
 
@@ -414,6 +414,9 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
                     stage1ContextMeaning = trimAscii(vo.get("context_meaning").asString());
                     if (!w.empty()) refined.word = w;
                     else if (hasW && trimAscii(rawW).empty() && ocrHit.word.empty()) refined.word.clear();
+                    if (vo.get("typo_of").isString()) {
+                        stage1TypoOf = sanitizeAiWord(vo.get("typo_of").asString());
+                    }
 
                     if (vo.get("phonetic").isString()) {
                         stage1Phonetic = normalizePhoneticForWord(refined.word, vo.get("phonetic").asString());
@@ -463,6 +466,7 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
         if (!hasRealSentence && stage1Succeeded && !stage1ContextMeaning.empty()) {
             res.ok = true;
             res.word = refined.word;
+            res.typoOf = (initialDict && initialDict->found) ? std::string{} : stage1TypoOf;
             res.phonetic = stage1Phonetic;
             res.lemma = stage1Lemma;
             res.dictDef = stage1DictDef;
@@ -476,6 +480,7 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
         const bool useDedicatedMt = ep.isDedicatedMtTranslate(cfg, ep.transModel);
         const std::string splitLabel = formatProviderLabel(ep.sourceTag + " Split · " + ep.transModel, ep.sourceTag + " Split");
         auto fillStage1Gaps = [&]() {
+            if (res.typoOf.empty() && !stage1TypoOf.empty()) res.typoOf = stage1TypoOf;
             if (res.contextMeaning.empty() && !stage1ContextMeaning.empty()) res.contextMeaning = stage1ContextMeaning;
             if (res.phonetic.empty() && !stage1Phonetic.empty()) res.phonetic = stage1Phonetic;
             if (res.lemma.empty() && !stage1Lemma.empty()) res.lemma = stage1Lemma;
@@ -514,38 +519,54 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
                 res.errorMessage = std::move(tRes.error);
             }
         } else if (useDedicatedMt) {
-            const std::string markedSrc = (refined.sentence.find("[[") != std::string::npos)
-                ? refined.sentence : wrapWordWithBrackets(plainRefinedSentence, refined.word, ocrRelPos);
-            ChatCallResponse mtRes = executeChatCompletion({
-                ep.transEp, ep.transModel, ep.transKey, "",
-                buildDedicatedMtSentencePrompt(targetLang, markedSrc), nullptr, 1536,
-                cfg.ai.timeoutMs, cancelFlag, AiJsonSchemaKind::None, nullptr
-            });
-            if (mtRes.ok) {
-                std::string cleanTrans = stripThinkBlocks(mtRes.assistantText);
-                if (cleanTrans.size() >= 2 && cleanTrans.front() == '"' && cleanTrans.back() == '"') {
-                    cleanTrans = trimAscii(cleanTrans.substr(1, cleanTrans.size() - 2));
+            const std::string& hlSentWord = !stage1TypoOf.empty() ? stage1TypoOf : refined.word;
+            if (stage1Succeeded && !stage1ContextMeaning.empty() &&
+                sentenceMatchesTargetLanguage(plainRefinedSentence, targetLang)) {
+                res.ok = true;
+                res.word = refined.word;
+                fillStage1Gaps();
+                res.sentence = (refined.sentence.find("[[") != std::string::npos)
+                    ? parseHighlightMarkers(refined.sentence)
+                    : highlightWordInSentence(plainRefinedSentence, hlSentWord, ocrRelPos);
+                if (res.sentence.highlights.empty()) {
+                    res.sentence = highlightWordInSentence(plainRefinedSentence, hlSentWord, ocrRelPos);
                 }
-                if (!cleanTrans.empty()) {
-                    res.ok = true;
-                    res.word = refined.word;
-                    fillStage1Gaps();
-                    res.sentence = (refined.sentence.find("[[") != std::string::npos)
-                        ? parseHighlightMarkers(refined.sentence)
-                        : highlightWordInSentence(plainRefinedSentence, refined.word, ocrRelPos);
-                    if (res.sentence.highlights.empty()) {
-                        res.sentence = highlightWordInSentence(plainRefinedSentence, refined.word, ocrRelPos);
-                    }
-                    res.translation = parseHighlightMarkers(cleanTrans);
-                    const double srcRelPos = computeHighlightRelPos(res.sentence, ocrRelPos);
-                    reconcileTranslationHighlight(res.translation, "", stage1ContextMeaning, refined.word, srcRelPos);
-                    res.alignments = resolveWordAlignments(res.sentence, res.translation, {});
-                    res.providerLabel = splitLabel;
-                } else {
-                    res.errorMessage = "Empty translation from dedicated MT model";
-                }
+                res.providerLabel = formatProviderLabel(ep.sourceTag + " · " + ep.primaryModel,
+                                                        imgPtr ? (ep.sourceTag + " VLM") : ep.sourceTag);
             } else {
-                res.errorMessage = std::move(mtRes.error);
+                const std::string markedSrc = (refined.sentence.find("[[") != std::string::npos)
+                    ? refined.sentence : wrapWordWithBrackets(plainRefinedSentence, hlSentWord, ocrRelPos);
+                ChatCallResponse mtRes = executeChatCompletion({
+                    ep.transEp, ep.transModel, ep.transKey, "",
+                    buildDedicatedMtSentencePrompt(targetLang, markedSrc), nullptr, 1536,
+                    cfg.ai.timeoutMs, cancelFlag, AiJsonSchemaKind::None, nullptr
+                });
+                if (mtRes.ok) {
+                    std::string cleanTrans = stripThinkBlocks(mtRes.assistantText);
+                    if (cleanTrans.size() >= 2 && cleanTrans.front() == '"' && cleanTrans.back() == '"') {
+                        cleanTrans = trimAscii(cleanTrans.substr(1, cleanTrans.size() - 2));
+                    }
+                    if (!cleanTrans.empty()) {
+                        res.ok = true;
+                        res.word = refined.word;
+                        fillStage1Gaps();
+                        res.sentence = (refined.sentence.find("[[") != std::string::npos)
+                            ? parseHighlightMarkers(refined.sentence)
+                            : highlightWordInSentence(plainRefinedSentence, hlSentWord, ocrRelPos);
+                        if (res.sentence.highlights.empty()) {
+                            res.sentence = highlightWordInSentence(plainRefinedSentence, hlSentWord, ocrRelPos);
+                        }
+                        res.translation = parseHighlightMarkers(cleanTrans);
+                        const double srcRelPos = computeHighlightRelPos(res.sentence, ocrRelPos);
+                        reconcileTranslationHighlight(res.translation, "", stage1ContextMeaning, refined.word, srcRelPos);
+                        res.alignments = resolveWordAlignments(res.sentence, res.translation, {});
+                        res.providerLabel = splitLabel;
+                    } else {
+                        res.errorMessage = "Empty translation from dedicated MT model";
+                    }
+                } else {
+                    res.errorMessage = std::move(mtRes.error);
+                }
             }
         } else {
             const bool usingRawOcrDraft = !stage1Succeeded && !ocrHit.sentenceLines.empty() &&
@@ -649,6 +670,15 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
         usedVision = (activeImg != nullptr);
     }
 
+    if (res.ok) {
+        if (initialDict && initialDict->found) res.typoOf.clear();
+        if (!res.sentence.text.empty() &&
+            sentenceMatchesTargetLanguage(res.sentence.text, targetLang, res.translation.text)) {
+            res.translation = HighlightedText{};
+            res.alignments.clear();
+        }
+    }
+
     res.elapsedMs = elapsedMsSince(t0);
     if (res.ok) {
         logInfo("AI explain OK in " + std::to_string(static_cast<int>(res.elapsedMs)) + "ms (" +
@@ -730,13 +760,16 @@ AiExplainResult AiClient::explainOrTranslateText(const AppConfig& cfg,
         if (textRes.ok) {
             OcrHit synthetic;
             synthetic.word = looksLikeSentence ? "" : trimmed;
-            synthetic.sentence = trimmed;
+            synthetic.sentence = looksLikeSentence ? trimmed : "";
             const std::string fallbackTag = ep.sourceTag;
             if (parseAiExplainJson(textRes.assistantText, synthetic, res)) {
                 if (looksLikeSentence) {
                     res.sentence.text = trimmed;
                     res.sentence.highlights.clear();
                     res.translation.highlights.clear();
+                    res.typoOf.clear();
+                } else if (initialDict && initialDict->found) {
+                    res.typoOf.clear();
                 }
                 res.providerLabel = formatProviderLabel(ep.sourceTag + " · " + model, fallbackTag);
             } else {

@@ -154,6 +154,7 @@ struct DictEntry {
     std::string headword;
     std::string queriedWord;
     std::string lemma;          // Non-empty if resolved via lemmatization
+    std::string typoOriginal;   // Non-empty when corrected from an unmistakable spelling typo (e.g. "Juestic")
     std::string phonetic;       // IPA, tone-marked Pinyin, or reading (e.g. "ɪˈfemərəl" / "shén jīng")
     std::string tags;           // e.g. "CET6 · GRE"
     std::string source;         // Primary dictionary name (e.g. "牛津英汉汉英词典", "ECDICT Core")
@@ -180,7 +181,8 @@ struct WordAlignment {
 
 struct AiExplainResult {
     bool ok = false;
-    std::string word;                   // Confirmed / VLM-corrected word
+    std::string word;                   // Confirmed / VLM-corrected / typo-corrected word
+    std::string typoOf;                 // Original misspelled surface token when confirmed as a spelling typo
     std::string phonetic;               // LLM-filled pronunciation (tone-marked Pinyin / IPA / Kana+IPA)
     std::string lemma;                  // LLM-filled base/dictionary form when `word` is inflected
     std::string dictDef;                // LLM-filled concise POS + lexical definitions when offline dict missed

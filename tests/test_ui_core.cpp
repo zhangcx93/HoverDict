@@ -675,10 +675,16 @@ void testLookupHistoryAndFullExpandModel() {
     EXPECT_TRUE(full.blocks[0].lines.size() == 11); // 6 v. lines + PHRASES hdr + 2 phrases + ORIGIN hdr + 1 origin
     EXPECT_TRUE(!full.blocks[1].canExpand && full.blocks[1].expanded);
 
-    // 2) LookupHistoryStore: hover pick -> cached LLM -> Phase-2 alignments -> Vision fallback -> dedup -> delete -> JSON round-trip
-    LookupHistoryStore store(4);
-    EXPECT_EQ(LookupHistoryStore::cleanSourceAppName("C:\\Program Files\\Chrome\\chrome.exe"), std::string("chrome"));
-    EXPECT_EQ(LookupHistoryStore::cleanSourceAppName("Safari.app"), std::string("Safari"));
+    // 2) LookupHistoryStore: per-word dedup, pickup counts, distinct newest-first contexts, typo fix & v1 migration
+    LookupHistoryStore store(5);
+
+    // Sentence similarity helper distinguishes near-duplicate OCR jitter from drastically different sentences
+    EXPECT_TRUE(LookupHistoryStore::areSentencesSimilar(
+        "\xE9\xBB\x91\xE4\xBA\xBA\xE5\x8F\x91\xE8\xA8\x80\xEF\xBC\x8C\xE4\xB8\x8D\xE7\x9F\xA5\xE9\x81\x93\xE6\x80\x8E\xE4\xB9\x88\xE6\x89\xBE\xE6\x9D\xA5\xE7\x9A\x84\xEF\xBC\x8C\xE5\xA4\xA7\xE5\xAE\xB6\xE5\xA4\xA7\xE5\x96\x8A" "Juestic\xEF\xBC\x81\xE8\xA2\xAB\xE8\xBD\xB0\xE4\xB8\x8B\xE5\x8E\xBB\xE4\xBA\x86\xE3\x80\x82",
+        "\xE4\xB8\x8D\xE7\x9F\xA5\xE9\x81\x93\xE6\x80\x8E\xE4\xB9\x88\xE6\x89\xBE\xE6\x9D\xA5\xE7\x9A\x84\xEF\xBC\x8C\xE5\xA4\xA7\xE5\xAE\xB6\xE5\xA4\xA7\xE5\x96\x8A Juestic\xEF\xBC\x81\xE8\xA2\xAB\xE8\xBD\xB0\xE4\xB8\x8B\xE5\x8E\xBB\xE4\xBA\x86\xE3\x80\x82"));
+    EXPECT_TRUE(!LookupHistoryStore::areSentencesSimilar(
+        "The ephemeral beauty of cherry blossoms fades within days.",
+        "Ephemeral ports are allocated dynamically by the OS."));
 
     OcrHit hit1;
     hit1.found = true;
@@ -689,12 +695,12 @@ void testLookupHistoryAndFullExpandModel() {
     de1.found = true;
     de1.headword = "ephemeral";
     de1.senses.push_back({ "adj.", "\xE7\x9F\xAD\xE6\x9A\x82\xE7\x9A\x84", "short-lived" });
-    ScreenContext ctx1{ "window", "Spring Essay", "Safari", {} };
 
-    uint64_t id1 = store.recordHoverOffline(101, hit1, de1, ctx1, "Simplified Chinese", 1700000000000LL);
+    uint64_t id1 = store.recordHoverOffline(101, hit1, de1, "Simplified Chinese", 1700000000000LL);
     EXPECT_TRUE(id1 != 0 && store.size() == 1);
     EXPECT_TRUE(!store.findById(id1)->hasAi);
-    EXPECT_EQ(store.findById(id1)->sourceApp, std::string("Safari"));
+    EXPECT_EQ(store.findById(id1)->lookupCount, 1);
+    EXPECT_EQ(store.findById(id1)->contexts.size(), static_cast<size_t>(1));
 
     AiExplainResult ai1;
     ai1.ok = true;
@@ -703,42 +709,77 @@ void testLookupHistoryAndFullExpandModel() {
     ai1.contextMeaning = "\xE8\xBD\xAC\xE7\x9E\xAC\xE5\x8D\xB3\xE9\x80\x9D\xE7\x9A\x84";
     ai1.sentence = highlightWordInSentence(hit1.sentence, "ephemeral");
     ai1.translation = parseHighlightMarkers("\xE6\xA8\xB1\xE8\x8A\xB1[[\xE8\xBD\xAC\xE7\x9E\xAC\xE5\x8D\xB3\xE9\x80\x9D]]\xE7\x9A\x84\xE7\xBE\x8E\xE5\x9C\xA8\xE5\x87\xA0\xE5\xA4\xA9\xE5\x86\x85\xE6\xB6\x88\xE9\x80\x9D\xE3\x80\x82");
-    uint64_t aiId1 = store.updateHoverAi(101, ai1, &de1, ctx1, "Simplified Chinese", 1700000001000LL);
+    uint64_t aiId1 = store.updateHoverAi(101, ai1, &de1, "Simplified Chinese", 1700000001000LL);
     EXPECT_EQ(aiId1, id1);
+    EXPECT_EQ(store.findById(id1)->lookupCount, 1); // Same reqId never double-counts!
     EXPECT_TRUE(store.findById(id1)->hasAi);
     EXPECT_EQ(store.findById(id1)->ai.contextMeaning, ai1.contextMeaning);
-    EXPECT_EQ(store.findById(id1)->summaryPreview, ai1.contextMeaning);
+    EXPECT_EQ(store.findById(id1)->contexts.size(), static_cast<size_t>(1));
 
     auto aligns = resolveWordAlignments(ai1.sentence, ai1.translation, { { "ephemeral", "\xE8\xBD\xAC\xE7\x9E\xAC\xE5\x8D\xB3\xE9\x80\x9D" } });
     EXPECT_EQ(store.updateHoverAlignments(101, aligns), id1);
     EXPECT_EQ(store.findById(id1)->ai.alignments.size(), static_cast<size_t>(1));
 
-    // Re-picking the same word in the SAME sentence deduplicates without losing cached AI
-    uint64_t id1Dup = store.recordHoverOffline(102, hit1, de1, ctx1, "Simplified Chinese", 1700000005000LL);
+    // Re-picking the same word in the SAME sentence increments lookupCount without duplicating context or losing cached AI
+    uint64_t id1Dup = store.recordHoverOffline(102, hit1, de1, "Simplified Chinese", 1700000005000LL);
     EXPECT_EQ(id1Dup, id1);
     EXPECT_EQ(store.size(), static_cast<size_t>(1));
+    EXPECT_EQ(store.findById(id1)->lookupCount, 2);
+    EXPECT_EQ(store.findById(id1)->contexts.size(), static_cast<size_t>(1));
     EXPECT_TRUE(store.findById(id1)->hasAi);
 
-    // Picking the same word in a DIFFERENT sentence preserves BOTH entries with their distinct cached contexts!
+    // Picking the same word in a DRASTICALLY DIFFERENT sentence replaces the single word pill,
+    // increments lookupCount, and stores BOTH contexts sorted newest-first!
     OcrHit hit2 = hit1;
+    hit2.word = "Ephemeral";
     hit2.sentence = "Ephemeral ports are allocated dynamically by the OS.";
-    ScreenContext ctx2{ "window", "RFC Notes", "Code.exe", {} };
-    uint64_t id2 = store.recordHoverOffline(103, hit2, de1, ctx2, "Simplified Chinese", 1700000010000LL);
-    EXPECT_TRUE(id2 != id1 && store.size() == 2);
-    EXPECT_EQ(store.items()[0].id, id2);
-    EXPECT_EQ(store.items()[0].sourceApp, std::string("Code"));
+    uint64_t id2 = store.recordHoverOffline(103, hit2, de1, "Simplified Chinese", 1700000010000LL);
+    EXPECT_EQ(id2, id1);
+    EXPECT_EQ(store.size(), static_cast<size_t>(1));
+    EXPECT_EQ(store.findById(id1)->lookupCount, 3);
+    EXPECT_EQ(store.findById(id1)->contexts.size(), static_cast<size_t>(2));
+    AiExplainResult ai2;
+    ai2.ok = true;
+    ai2.word = "Ephemeral";
+    ai2.contextMeaning = "\xE4\xB8\xB4\xE6\x97\xB6\xE7\xAB\xAF\xE5\x8F\xA3\xE7\x9A\x84";
+    ai2.sentence = highlightWordInSentence(hit2.sentence, "Ephemeral");
+    EXPECT_EQ(store.updateHoverAi(103, ai2, &de1, "Simplified Chinese", 1700000011000LL), id1);
+    EXPECT_EQ(store.findById(id1)->contexts.size(), static_cast<size_t>(2));
+    EXPECT_EQ(store.findById(id1)->contexts[0].ai.contextMeaning, ai2.contextMeaning); // Latest on top!
+    EXPECT_EQ(store.findById(id1)->contexts[1].ai.contextMeaning, ai1.contextMeaning); // Older below!
+    EXPECT_EQ(store.findById(id1)->contexts[1].ai.alignments.size(), static_cast<size_t>(1));
 
-    // Vision fallback (updateHoverAi with no prior offline record) creates a new entry with fallback context
+    // Typo correction stores ONLY the corrected word in history (never leaves the misspelled word behind)
+    OcrHit hitTypo;
+    hitTypo.found = true;
+    hitTypo.word = "Juestic";
+    hitTypo.hasSentenceContext = true;
+    hitTypo.sentence = "Everyone shouted Juestic in the hall.";
+    DictEntry deMiss; deMiss.found = false; deMiss.headword = "Juestic";
+    uint64_t tmpTypoId = store.recordHoverOffline(105, hitTypo, deMiss, "Simplified Chinese", 1700000015000LL);
+    EXPECT_TRUE(tmpTypoId != 0 && store.size() == 2);
+    DictEntry deJustice; deJustice.found = true; deJustice.headword = "justice"; deJustice.typoOriginal = "Juestic";
+    AiExplainResult aiTypo;
+    aiTypo.ok = true;
+    aiTypo.word = "justice";
+    aiTypo.typoOf = "Juestic";
+    aiTypo.contextMeaning = "\xE6\xAD\xA3\xE4\xB9\x89";
+    aiTypo.sentence = highlightWordInSentence(hitTypo.sentence, "Juestic");
+    uint64_t fixedId = store.updateHoverAi(105, aiTypo, &deJustice, "Simplified Chinese", 1700000016000LL);
+    EXPECT_TRUE(fixedId != 0 && store.size() == 2);
+    EXPECT_EQ(store.items()[0].query, std::string("justice"));
+    EXPECT_TRUE(store.items()[0].ai.typoOf.empty());
+    EXPECT_TRUE(store.findById(tmpTypoId) == nullptr); // Misspelled "Juestic" removed!
+
+    // Vision fallback (updateHoverAi with no prior offline record) creates a new entry
     AiExplainResult aiVis;
     aiVis.ok = true;
     aiVis.word = "\xE7\xA5\x9E\xE7\xBB\x8F\xE7\xBD\x91\xE7\xBB\x9C";
     aiVis.contextMeaning = "neural network";
     aiVis.providerLabel = "Cloud VLM";
-    ScreenContext ctx3{ "window", "Paper.pdf", "Preview", {} };
-    uint64_t id3 = store.updateHoverAi(104, aiVis, nullptr, ctx3, "English", 1700000020000LL);
+    uint64_t id3 = store.updateHoverAi(104, aiVis, nullptr, "English", 1700000020000LL);
     EXPECT_TRUE(id3 != 0 && store.size() == 3);
     EXPECT_EQ(store.items()[0].id, id3);
-    EXPECT_EQ(store.items()[0].sourceApp, std::string("Preview"));
 
     // Manual search + cached AI update
     uint64_t id4 = store.recordManualSearch(201, "resilient", false, nullptr, "Simplified Chinese", 1700000030000LL);
@@ -750,24 +791,76 @@ void testLookupHistoryAndFullExpandModel() {
     EXPECT_EQ(store.updateManualAi(201, aiMan, nullptr, "Simplified Chinese"), id4);
     EXPECT_TRUE(store.findById(id4)->hasAi);
 
-    // JSON persistence round-trip preserves unicode, highlights, alignments, pick context, and cached AI
+    // Manual search typo correction ('homeostacis' -> 'homeostasis') deletes temporary misspelling
+    DictEntry deHomeoMiss; deHomeoMiss.found = false; deHomeoMiss.headword = "homeostacis";
+    DictEntry deHomeo; deHomeo.found = true; deHomeo.headword = "homeostasis"; deHomeo.typoOriginal = "homeostacis";
+    uint64_t tmpManTypoId = store.recordManualSearch(205, "homeostacis", false, &deHomeoMiss, "Simplified Chinese", 1700000035000LL);
+    EXPECT_TRUE(tmpManTypoId != 0 && store.size() == 5);
+    AiExplainResult aiHomeo;
+    aiHomeo.ok = true;
+    aiHomeo.word = "homeostasis";
+    aiHomeo.typoOf = "homeostacis";
+    aiHomeo.contextMeaning = "\xE4\xBD\x93\xE5\x86\x85\xE5\xB9\xB3\xE8\xA1\xA1\xEF\xBC\x9B\xE7\xA8\xB3\xE6\x80\x81";
+    aiHomeo.sentence = highlightWordInSentence("The body maintains homeostasis through feedback loops.", "homeostasis");
+    uint64_t fixedManId = store.updateManualAi(205, aiHomeo, &deHomeo, "Simplified Chinese");
+    EXPECT_TRUE(fixedManId != 0 && store.findById(tmpManTypoId) == nullptr && store.size() == 5);
+    EXPECT_EQ(store.items()[0].query, std::string("homeostasis"));
+    EXPECT_TRUE(store.items()[0].ai.typoOf.empty());
+
+    // JSON persistence round-trip preserves lookupCount, newest-first contexts, highlights, alignments & cached AI
     std::string histPath = wideToUtf8(tempTestDirW() + L"hoverdict_history_test.json");
     EXPECT_TRUE(store.saveToFile(histPath));
-    LookupHistoryStore loaded(4);
+    LookupHistoryStore loaded(5);
     EXPECT_TRUE(loaded.loadFromFile(histPath));
-    EXPECT_EQ(loaded.size(), static_cast<size_t>(4));
+    EXPECT_EQ(loaded.size(), static_cast<size_t>(5));
     const auto* r1 = loaded.findById(id1);
     EXPECT_TRUE(r1 != nullptr && r1->hasAi && r1->ai.ok);
-    EXPECT_EQ(r1->sourceApp, std::string("Safari"));
-    EXPECT_EQ(r1->sourceWindowTitle, std::string("Spring Essay"));
-    EXPECT_EQ(r1->ai.contextMeaning, ai1.contextMeaning);
-    EXPECT_EQ(r1->ai.sentence.highlights.size(), ai1.sentence.highlights.size());
-    EXPECT_EQ(r1->ai.alignments.size(), static_cast<size_t>(1));
+    EXPECT_EQ(r1->lookupCount, 3);
+    EXPECT_EQ(r1->contexts.size(), static_cast<size_t>(2));
+    EXPECT_EQ(r1->contexts[0].ai.contextMeaning, ai2.contextMeaning);
+    EXPECT_EQ(r1->contexts[1].ai.contextMeaning, ai1.contextMeaning);
+    EXPECT_EQ(r1->contexts[1].ai.alignments.size(), static_cast<size_t>(1));
+    const auto* rHomeo = loaded.findById(fixedManId);
+    EXPECT_TRUE(rHomeo != nullptr && rHomeo->hasAi && rHomeo->ai.ok);
+    EXPECT_EQ(rHomeo->query, std::string("homeostasis"));
+    EXPECT_EQ(rHomeo->lookupCount, 1);
 
-    // Delete individual item + capacity eviction + clear
-    EXPECT_TRUE(loaded.removeById(id2));
-    EXPECT_EQ(loaded.size(), static_cast<size_t>(3));
-    EXPECT_TRUE(loaded.findById(id2) == nullptr);
+    // Meaning similarity & smart merge of sentence-less duplicate encounters (the real-world 'steric' case!)
+    EXPECT_TRUE(LookupHistoryStore::areMeaningsSimilar(
+        "\xE4\xBD\x8D\xE9\x98\xBB\xE7\x9A\x84\xEF\xBC\x9B\xE7\xA9\xBA\xE9\x97\xB4\xE4\xBD\x8D\xE9\x98\xBB\xE7\x9A\x84\xEF\xBC\x88\xE7\x94\x9F\xE7\x89\xA9\xE7\x89\xA9\xE7\x90\x86\xE5\xAD\xA6\xE4\xB8\xAD\xE6\x8C\x87\xE5\x88\x86\xE5\xAD\x90\xE5\x9B\xA0\xE7\xA9\xBA\xE9\x97\xB4\xE4\xBD\x93\xE7\xA7\xAF\xE9\x99\x90\xE5\x88\xB6\xE8\x80\x8C\xE4\xBA\xA7\xE7\x94\x9F\xE7\x9A\x84\xE9\xA5\xB1\xE5\x92\x8C\xE6\x95\x88\xE5\xBA\x94\xEF\xBC\x89",
+        "\xE4\xBD\x8D\xE9\x98\xBB\xE7\x9A\x84\xEF\xBC\x9B\xE7\xA9\xBA\xE9\x97\xB4\xE9\x98\xBB\xE7\xA2\x8D\xE7\x9A\x84\xEF\xBC\x88\xE6\xAD\xA4\xE5\xA4\x84\xE6\x8C\x87\xE7\x94\xB1\xE4\xBA\x8E\xE7\xA9\xBA\xE9\x97\xB4\xE4\xBD\x8D\xE9\x98\xBB\xE5\xBC\x95\xE8\xB5\xB7\xE7\x9A\x84\xE6\x8A\x91\xE5\x88\xB6\xE4\xBD\x9C\xE7\x94\xA8\xEF\xBC\x89"));
+    EXPECT_TRUE(!LookupHistoryStore::areMeaningsSimilar(
+        "\xE5\xBC\x80\xE5\xA7\x8B\xE6\xB8\xB8\xE6\x88\x8F\xEF\xBC\x88\xE6\xB8\xB8\xE6\x88\x8F\xE4\xB8\xBB\xE8\x8F\x9C\xE5\x8D\x95\xEF\xBC\x89",
+        "\xE6\x92\xAD\xE6\x94\xBE\xEF\xBC\x88\xE9\x9F\xB3\xE4\xB9\x90\xE6\x92\xAD\xE6\x94\xBE\xE5\x99\xA8\xEF\xBC\x89"));
+
+    // Legacy v1 history JSON with duplicate words merges automatically on load:
+    // - 'steric' sentence + redundant sentence-less same meaning -> collapses into 1 context preserving the sentence!
+    // - 'Play' standalone game menu + distinct prose sentence -> keeps both contexts newest-first!
+    JsonValue legacyV1;
+    EXPECT_TRUE(JsonValue::parse(
+        R"({"version":1,"items":[)"
+        R"({"id":68,"query":"steric","origin":"hover","timestampMs":2000,"sourceSentence":"Up to steric saturation in PSD.","ai":{"ok":true,"word":"steric","contextMeaning":"位阻的；空间位阻的（饱和效应）","sentence":{"text":"Up to steric saturation in PSD."}}},)"
+        R"({"id":47,"query":"Steric","origin":"hover","timestampMs":1000,"ai":{"ok":true,"word":"Steric","contextMeaning":"位阻的；空间阻碍的（抑制作用）"}},)"
+        R"({"id":51,"query":"Play","origin":"hover","timestampMs":4000,"sourceSentence":"Children play outside after school.","ai":{"ok":true,"word":"play","contextMeaning":"玩耍；嬉戏","sentence":{"text":"Children play outside after school."}}},)"
+        R"({"id":50,"query":"Play","origin":"hover","timestampMs":3000,"ai":{"ok":true,"word":"Play","contextMeaning":"开始游戏（游戏主菜单按钮）"}})"
+        R"(]})", legacyV1));
+    LookupHistoryStore migrated(10);
+    EXPECT_TRUE(migrated.deserializeFromJson(legacyV1));
+    EXPECT_EQ(migrated.size(), static_cast<size_t>(2));
+    EXPECT_EQ(migrated.items()[0].query, std::string("steric"));
+    EXPECT_EQ(migrated.items()[0].lookupCount, 2);
+    EXPECT_EQ(migrated.items()[0].contexts.size(), static_cast<size_t>(1)); // Duplicate sentence-less meaning collapsed!
+    EXPECT_EQ(migrated.items()[0].contexts[0].effectiveSentence(), std::string("Up to steric saturation in PSD."));
+    EXPECT_EQ(migrated.items()[1].query, std::string("Play"));
+    EXPECT_EQ(migrated.items()[1].lookupCount, 2);
+    EXPECT_EQ(migrated.items()[1].contexts.size(), static_cast<size_t>(2)); // Distinct domain meanings kept newest-first!
+    EXPECT_EQ(migrated.items()[1].contexts[0].effectiveSentence(), std::string("Children play outside after school."));
+    EXPECT_EQ(migrated.items()[1].contexts[1].ai.contextMeaning, std::string("\xE5\xBC\x80\xE5\xA7\x8B\xE6\xB8\xB8\xE6\x88\x8F\xEF\xBC\x88\xE6\xB8\xB8\xE6\x88\x8F\xE4\xB8\xBB\xE8\x8F\x9C\xE5\x8D\x95\xE6\x8C\x89\xE9\x92\xAE\xEF\xBC\x89"));
+
+    // Delete individual item + clear
+    EXPECT_TRUE(loaded.removeById(fixedId));
+    EXPECT_EQ(loaded.size(), static_cast<size_t>(4));
+    EXPECT_TRUE(loaded.findById(fixedId) == nullptr);
     loaded.clear();
     EXPECT_TRUE(loaded.empty());
     removeFileIfExistsUtf8(histPath);

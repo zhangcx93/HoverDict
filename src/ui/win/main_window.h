@@ -55,7 +55,10 @@ public:
     void setAiServerStatus(const std::string& statusText, bool ready);
     const std::string& aiStatusText() const { return aiStatusText_; }
     bool aiReady() const { return aiReady_; }
-    void applyAiResult(uint64_t reqId, const AiExplainResult& ai);
+    void applyAiResult(uint64_t reqId, const AiExplainResult& ai,
+                       const DictEntry* correctedDict = nullptr, uint64_t resolvedHistoryId = 0);
+    std::string displayedHeadword() const { return !dict_.headword.empty() ? dict_.headword : currentQuery_; }
+    const std::string& displayedTypoOriginal() const { return dict_.typoOriginal; }
     void onHistoryUpdated(uint64_t affectedId, bool scrollRailToStart);
     void setSpeaking(uint64_t gen, bool speaking);
     void handleDisplayOrThemeChange();
@@ -81,20 +84,31 @@ private:
         CtrlSetupGuide,
         CtrlSnipTop,
         CtrlGenerateAi,
-        CtrlCapturedSpeaker
+        CtrlEncounterSpeaker
     };
 
     struct PillSnapshot {
         uint64_t id = 0;
         std::wstring label;
-        std::wstring tooltip;
     };
 
     struct HistPillHit {
         uint64_t id = 0;
         RectF pillRect{};
         RectF deleteRect{};
-        std::wstring tooltipText;
+    };
+
+    struct WordEncounterLayout {
+        int64_t timestampMs = 0;
+        std::string providerLabel;
+        std::string contextMeaning;
+        std::string speakText;
+        bool hasAi = false;
+        bool hasTranslation = false;
+        ui::BilingualSentenceBlock sentBlock;
+        float boxX = 0.0f;
+        float boxY = 0.0f;
+        RectF speakerRect{};
     };
 
     static LRESULT CALLBACK editSubProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
@@ -107,7 +121,6 @@ private:
     void updateSearchEditFontAndLayout();
     void upsertTooltipRect(UINT_PTR id, const RectF& rDip, const wchar_t* text);
     void updateTooltips();
-    void updateHistoryPillTooltip();
     void clampWindowToWorkArea(UINT extraFlags = 0);
     void clearSearchEditSilently(bool onlyIfNonEmpty = false);
     void resetPillHoverState();
@@ -121,7 +134,7 @@ private:
     std::wstring formatHoverPillText() const;
     float currentBodyTopY() const;
     bool isPointInHistoryRail(float x, float y) const;
-    void hitTest(float x, float y, int& outCtrl, int& outPillIdx, bool& outPillDel) const;
+    void hitTest(float x, float y, int& outCtrl, int& outPillIdx, bool& outPillDel, int& outEncSpkIdx) const;
     void refreshHoverAtCursor(bool forceRepaint = false);
 
     void onSearchTextChanged();
@@ -187,8 +200,8 @@ private:
     bool hasAi_ = false;
     bool aiLoading_ = false;
     LookupOrigin currentOrigin_ = LookupOrigin::ManualSearch;
-    std::string currentPickLocation_;
-    std::string currentSourceSentence_;
+    int currentLookupCount_ = 0;
+    std::vector<LookupContextEntry> currentContexts_;
     int64_t currentTimestampMs_ = 0;
 
     uint64_t nextReqId_ = 1;
@@ -211,7 +224,7 @@ private:
     RectF searchBoxRect_{}, clearBtnRect_{}, translateBtnRect_{};
     RectF hoverPillRect_{}, snipBtnRect_{}, settingsBtnRect_{};
     RectF setupGuideBtnRect_{};
-    RectF lemmaChipRect_{}, wordSpeakerRect_{}, copyResultRect_{}, sentSpeakerRect_{}, capturedSpeakerRect_{}, generateAiBtnRect_{};
+    RectF lemmaChipRect_{}, wordSpeakerRect_{}, copyResultRect_{}, sentSpeakerRect_{}, generateAiBtnRect_{};
     std::vector<PillSnapshot> pillSnapshots_;
     std::vector<HistPillHit> histPills_;
 
@@ -220,7 +233,9 @@ private:
     bool hoveredPillDelete_ = false;
     bool pillDeleteRevealed_ = false;
     uint64_t pillRevealTargetId_ = 0;
-    uint64_t lastTooltipPillId_ = 0;
+    int hoveredEncounterIdx_ = -1;
+    int hoveredEncounterSpeakerIdx_ = -1;
+    int activeEncounterSpeakerIdx_ = -1;
     float sentenceBoxX_ = 0.0f;
     float sentenceBoxY_ = 0.0f;
     ui::SentenceWordHover sentenceHover_{};
@@ -233,7 +248,7 @@ private:
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fmtPill_;
     ui::DictSenseBlock senseBlock_;
     ui::BilingualSentenceBlock sentenceBlock_;
-    ui::BilingualSentenceBlock capturedSentBlock_;
+    std::vector<WordEncounterLayout> wordEncounters_;
 };
 
 } // namespace hoverdict

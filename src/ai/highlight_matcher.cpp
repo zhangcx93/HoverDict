@@ -1,6 +1,7 @@
 #include "ai/ai_internal.h"
 #include "common/utf8.h"
 #include "dict/lemmatizer.h"
+#include "dict/phonetic_utils.h"
 
 #include <algorithm>
 #include <cmath>
@@ -618,6 +619,196 @@ bool shouldReplaceOcrWordWithAiWord(const std::string& ocrWord,
         }
     }
     return true;
+}
+
+namespace {
+
+bool looksLikeCodeOrSpecialToken(const std::string& s) {
+    bool hasLower = false;
+    bool hasInternalUpper = false;
+    size_t cpIdx = 0;
+    for (size_t pos = 0; pos < s.size(); ++cpIdx) {
+        uint32_t cp = decodeUtf8Codepoint(s, pos);
+        if ((cp >= '0' && cp <= '9') || cp == '_' || cp == '/' || cp == '\\' || cp == '@') return true;
+        if (cp >= 'a' && cp <= 'z') hasLower = true;
+        if (cpIdx > 0 && cp >= 'A' && cp <= 'Z') hasInternalUpper = true;
+    }
+    // Reject mixed-case identifiers like "iGluSnFR3" or "CortexNet", while allowing "Juestic" or "JUESTIC"
+    return hasLower && hasInternalUpper;
+}
+
+std::vector<uint32_t> decodeLowerCodepoints(const std::string& s, bool trMode) {
+    std::string low = toLowerUtf8(s, trMode);
+    std::vector<uint32_t> out;
+    for (size_t pos = 0; pos < low.size(); ) {
+        out.push_back(decodeUtf8Codepoint(low, pos));
+    }
+    return out;
+}
+
+size_t damerauLevenshteinDistance(const std::vector<uint32_t>& a, const std::vector<uint32_t>& b) {
+    const size_t n = a.size(), m = b.size();
+    if (n == 0) return m;
+    if (m == 0) return n;
+    std::vector<size_t> dp((n + 1) * (m + 1), 0);
+    auto at = [&](size_t i, size_t j) -> size_t& { return dp[i * (m + 1) + j]; };
+    for (size_t i = 0; i <= n; ++i) at(i, 0) = i;
+    for (size_t j = 0; j <= m; ++j) at(0, j) = j;
+    for (size_t i = 1; i <= n; ++i) {
+        for (size_t j = 1; j <= m; ++j) {
+            const size_t cost = (a[i - 1] == b[j - 1]) ? 0 : 1;
+            size_t best = std::min({ at(i - 1, j) + 1, at(i, j - 1) + 1, at(i - 1, j - 1) + cost });
+            if (i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1]) {
+                best = std::min(best, at(i - 2, j - 2) + 1);
+            }
+            at(i, j) = best;
+        }
+    }
+    return at(n, m);
+}
+
+} // namespace
+
+bool isValidSpellingTypoCorrection(const std::string& ocrWord,
+                                   const DictEntry& initialDict,
+                                   const std::string& typoOf,
+                                   const std::string& correctedWord,
+                                   const DictEntry& correctedDict) {
+    // Hard precondition 1: picked word must NOT exist in any offline dictionary
+    if (initialDict.found) return false;
+    // Hard precondition 2: corrected word MUST resolve to a real dictionary entry
+    if (!correctedDict.found) return false;
+
+    const std::string cleanTypo = sanitizeAiWord(typoOf);
+    const std::string cleanCorr = sanitizeAiWord(correctedWord);
+    if (cleanTypo.empty() || cleanCorr.empty()) return false;
+    if (looksLikeCodeOrSpecialToken(cleanTypo)) return false;
+
+    const bool trMode = hasTurkishSpecificChars(cleanTypo) || hasTurkishSpecificChars(cleanCorr) ||
+                        hasTurkishSpecificChars(ocrWord);
+    const std::string lowTypo = toLowerUtf8(cleanTypo, trMode);
+    const std::string lowCorr = toLowerUtf8(cleanCorr, trMode);
+    if (lowTypo == lowCorr) return false;
+
+    // When OCR captured a word, `typoOf` must correspond to that picked surface word
+    const std::string cleanOcr = trimAscii(ocrWord);
+    if (!cleanOcr.empty() && toLowerUtf8(cleanOcr, trMode) != lowTypo) return false;
+
+    // Tight edit-distance bound to guarantee a genuine spelling mistake rather than an unrelated substitution
+    const auto cpsA = decodeLowerCodepoints(cleanTypo, trMode);
+    const auto cpsB = decodeLowerCodepoints(cleanCorr, trMode);
+    const size_t minLen = std::min(cpsA.size(), cpsB.size());
+    const size_t maxLen = std::max(cpsA.size(), cpsB.size());
+    if (minLen < 3 || maxLen > 32) return false;
+
+    const size_t dist = damerauLevenshteinDistance(cpsA, cpsB);
+    const size_t maxDist = std::max<size_t>(1, (maxLen + 1) / 3);
+    if (dist == 0 || dist > maxDist || dist * 2 > maxLen) return false;
+    return true;
+}
+
+namespace {
+
+std::string matchInitialAsciiCase(const std::string& sample, const std::string& replacement) {
+    if (sample.empty() || replacement.empty()) return replacement;
+    const unsigned char c0 = static_cast<unsigned char>(sample[0]);
+    const unsigned char r0 = static_cast<unsigned char>(replacement[0]);
+    if (c0 >= 'A' && c0 <= 'Z' && r0 >= 'a' && r0 <= 'z') {
+        std::string out = replacement;
+        out[0] = static_cast<char>(r0 - 'a' + 'A');
+        return out;
+    }
+    return replacement;
+}
+
+bool replaceWholeWordOccurrences(std::string& text, const std::string& fromWord, const std::string& toWord) {
+    if (text.empty() || fromWord.empty() || toWord.empty()) return false;
+    bool changed = false;
+    size_t searchFrom = 0;
+    while (searchFrom < text.size()) {
+        size_t relS = 0, relL = 0;
+        if (!ai_detail::findWordSpanUnicode(text.substr(searchFrom), fromWord, true, relS, relL)) break;
+        const size_t absS = searchFrom + relS;
+        std::string rep = matchInitialAsciiCase(text.substr(absS, relL), toWord);
+        text.replace(absS, relL, rep);
+        searchFrom = absS + rep.size();
+        changed = true;
+    }
+    return changed;
+}
+
+} // namespace
+
+TypoResolutionResult resolveSpellingTypoCorrection(
+    const std::string& inputWord,
+    const DictEntry* initialDict,
+    AiExplainResult& ioAi,
+    const std::string& targetLanguage,
+    const std::function<DictEntry(const std::string&)>& dictLookup,
+    bool rewriteGeneratedSentence) {
+    TypoResolutionResult out;
+    if (!ioAi.ok || ioAi.typoOf.empty()) return out;
+
+    const std::string cleanTypo = sanitizeAiWord(ioAi.typoOf);
+    const std::string cleanCorr = sanitizeAiWord(ioAi.word);
+    DictEntry origDict;
+    if (initialDict) {
+        origDict = *initialDict;
+    } else if (!cleanTypo.empty() && dictLookup) {
+        origDict = dictLookup(cleanTypo);
+    }
+
+    DictEntry corrDict = (!cleanCorr.empty() && dictLookup) ? dictLookup(cleanCorr) : DictEntry{};
+    if (!isValidSpellingTypoCorrection(inputWord, origDict, cleanTypo, cleanCorr, corrDict)) {
+        const std::string cleanInput = trimAscii(inputWord);
+        if (!cleanInput.empty() && !cleanTypo.empty()) {
+            const bool trMode = hasTurkishSpecificChars(cleanInput) || hasTurkishSpecificChars(cleanTypo);
+            if (toLowerUtf8(cleanTypo, trMode) == toLowerUtf8(cleanInput, trMode)) {
+                out.rejectedForInput = true;
+                ioAi.word = cleanInput;
+            }
+        }
+        ioAi.typoOf.clear();
+        return out;
+    }
+
+    const std::string canonical = !corrDict.headword.empty() ? corrDict.headword : cleanCorr;
+    ioAi.word = canonical;
+    ioAi.typoOf = cleanTypo;
+    corrDict.typoOriginal = cleanTypo;
+
+    // For AI-generated example sentences (Main UI word search), ensure the misspelled token
+    // never survives inside the example sentence as if it were a valid spelling.
+    if (rewriteGeneratedSentence && !ioAi.sentence.text.empty()) {
+        std::vector<std::pair<std::string, std::string>> oldPairs;
+        if (!ioAi.alignments.empty() && !ioAi.translation.text.empty()) {
+            oldPairs.reserve(ioAi.alignments.size());
+            for (const auto& a : ioAi.alignments) {
+                if (a.sourceSpans.empty() || a.translationSpans.empty()) continue;
+                const auto& sp = a.sourceSpans.front();
+                const auto& tp = a.translationSpans.front();
+                if (sp.start + sp.length > ioAi.sentence.text.size() ||
+                    tp.start + tp.length > ioAi.translation.text.size()) continue;
+                std::string sTok = ioAi.sentence.text.substr(sp.start, sp.length);
+                replaceWholeWordOccurrences(sTok, cleanTypo, canonical);
+                oldPairs.emplace_back(std::move(sTok), ioAi.translation.text.substr(tp.start, tp.length));
+            }
+        }
+        std::string newSent = ioAi.sentence.text;
+        if (replaceWholeWordOccurrences(newSent, cleanTypo, canonical)) {
+            ioAi.sentence = highlightWordInSentence(newSent, canonical);
+            if (!ioAi.translation.text.empty() && !oldPairs.empty()) {
+                ioAi.alignments = resolveWordAlignments(ioAi.sentence, ioAi.translation, oldPairs);
+            }
+        }
+    }
+
+    applyAiDictionaryGaps(corrDict, ioAi, targetLanguage, dictLookup);
+    out.applied = true;
+    out.originalTypo = cleanTypo;
+    out.correctedWord = canonical;
+    out.correctedDict = std::move(corrDict);
+    return out;
 }
 
 } // namespace hoverdict

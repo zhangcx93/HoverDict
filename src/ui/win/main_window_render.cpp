@@ -193,7 +193,9 @@ void MainWindow::updateSearchEditFontAndLayout() {
 void MainWindow::rebuildContentLayouts() {
     senseBlock_.clear();
     sentenceBlock_.clear();
-    capturedSentBlock_.clear();
+    wordEncounters_.clear();
+    hoveredEncounterIdx_ = -1;
+    hoveredEncounterSpeakerIdx_ = -1;
     sentenceHover_ = {};
     if (!surf_.dwrite()) return;
     const float contentW = std::max(280.0f, clientW_ - kPadX * 2.0f);
@@ -207,18 +209,47 @@ void MainWindow::rebuildContentLayouts() {
                                    dictFmt_.badge.Get(), dictFmt_.def.Get(), dictFmt_.meta.Get(),
                                    innerW, 10.0f, 6.0f, kLineBody, 26.0f, 52.0f, 12.0f);
     }
-    if (hasDisplay_ && hasAi_ && ai_.ok && (ai_.hasSentence() || displayIsSentence_)) {
-        HighlightedText src = ai_.sentence.text.empty() && displayIsSentence_
-            ? HighlightedText{ currentQuery_, {} } : ai_.sentence;
-        sentenceBlock_.build(surf_.dwrite(), src, ai_.translation,
-                             dictFmt_.sentEn.Get(), dictFmt_.def.Get(),
-                             kFontSentEn, 21.5f, kLineBody, innerW, 24.0f, 10.0f, 4.0f, ai_.alignments);
-    } else if (hasDisplay_ && !displayIsSentence_ && !currentSourceSentence_.empty()) {
-        std::string hw = !dict_.headword.empty() ? dict_.headword : currentQuery_;
-        HighlightedText srcOnly = highlightWordInSentence(currentSourceSentence_, hw);
-        capturedSentBlock_.build(surf_.dwrite(), srcOnly, {},
+    if (hasDisplay_ && displayIsSentence_) {
+        if (hasAi_ && ai_.ok) {
+            HighlightedText src = ai_.sentence.text.empty() ? HighlightedText{ currentQuery_, {} } : ai_.sentence;
+            sentenceBlock_.build(surf_.dwrite(), src, ai_.translation,
                                  dictFmt_.sentEn.Get(), dictFmt_.def.Get(),
-                                 kFontSentEn, 21.5f, kLineBody, innerW, 24.0f, 10.0f, 4.0f, {});
+                                 kFontSentEn, 21.5f, kLineBody, innerW, 24.0f, 10.0f, 4.0f, ai_.alignments);
+        }
+        return;
+    }
+    if (!hasDisplay_) return;
+
+    const std::string hw = !dict_.headword.empty() ? dict_.headword : currentQuery_;
+    std::vector<LookupContextEntry> sourceList = currentContexts_;
+    if (sourceList.empty() && hasAi_ && ai_.ok) {
+        sourceList.push_back({ currentTimestampMs_, ai_.sentence.text, true, ai_ });
+    }
+    wordEncounters_.reserve(sourceList.size());
+    for (const auto& ce : sourceList) {
+        WordEncounterLayout el;
+        el.timestampMs = ce.timestampMs;
+        if (ce.hasAi && ce.ai.ok) {
+            el.hasAi = true;
+            el.providerLabel = ce.ai.providerLabel;
+            el.contextMeaning = ce.ai.contextMeaning;
+            el.hasTranslation = !ce.ai.translation.text.empty();
+            if (ce.ai.hasSentence()) {
+                el.sentBlock.build(surf_.dwrite(), ce.ai.sentence, ce.ai.translation,
+                                   dictFmt_.sentEn.Get(), dictFmt_.def.Get(),
+                                   kFontSentEn, 21.5f, kLineBody, innerW, 24.0f, 10.0f, 4.0f, ce.ai.alignments);
+                el.speakText = !ce.ai.sentence.text.empty() ? ce.ai.sentence.text : ce.sourceSentence;
+            }
+        } else if (!ce.sourceSentence.empty()) {
+            HighlightedText srcOnly = highlightWordInSentence(ce.sourceSentence, hw);
+            el.sentBlock.build(surf_.dwrite(), srcOnly, {},
+                               dictFmt_.sentEn.Get(), dictFmt_.def.Get(),
+                               kFontSentEn, 21.5f, kLineBody, innerW, 24.0f, 10.0f, 4.0f, {});
+            el.speakText = ce.sourceSentence;
+        }
+        if (!el.contextMeaning.empty() || el.sentBlock.boxH > 4.0f) {
+            wordEncounters_.push_back(std::move(el));
+        }
     }
 }
 
@@ -309,7 +340,7 @@ void MainWindow::renderToDC(HDC targetDc) {
     rt->SetTransform(D2D1::Matrix3x2F::Translation(0.0f, -scrollY_));
 
     lemmaChipRect_ = wordSpeakerRect_ = copyResultRect_ = sentSpeakerRect_ =
-        capturedSpeakerRect_ = setupGuideBtnRect_ = generateAiBtnRect_ = {};
+        setupGuideBtnRect_ = generateAiBtnRect_ = {};
     sentenceBoxX_ = sentenceBoxY_ = 0.0f;
 
     float y = bodyTop + 16.0f;
@@ -398,7 +429,7 @@ void MainWindow::drawHistoryRail(ID2D1RenderTarget* rt, const ui::UiPalette& pal
 
         if (r.right >= railLeft - 4.0f && r.left <= railRight + 4.0f) {
             const int hitIdx = static_cast<int>(histPills_.size());
-            histPills_.push_back({ p.id, r, delR, p.tooltip });
+            histPills_.push_back({ p.id, r, delR });
 
             const bool selected = (selectedHistoryId_ == p.id);
             const bool hovered = (hoveredPillIdx_ == hitIdx);
@@ -546,11 +577,13 @@ float MainWindow::drawResultView(ID2D1RenderTarget* rt, const ui::UiPalette& pal
 
         std::string dispPh = formatPhoneticForDisplay(hwUtf8, dict_.phonetic);
         const bool hasPhonetic = !dispPh.empty();
-        std::string origCaption;
-        if (currentOrigin_ == LookupOrigin::HoverPick && !currentPickLocation_.empty()) {
-            origCaption = trFmtUtf8(uiLang, StrId::MainPickedFromFmt, currentPickLocation_);
+        std::string countCaption;
+        if (currentLookupCount_ > 0) {
+            countCaption = (currentLookupCount_ == 1)
+                ? std::string(trUtf8(uiLang, StrId::MainLookupCountOnce))
+                : trFmtUtf8(uiLang, StrId::MainLookupCountFmt, std::to_string(currentLookupCount_));
         }
-        const bool hasSubRow = hasPhonetic || !origCaption.empty();
+        const bool hasSubRow = hasPhonetic || !countCaption.empty();
         float subRowY = curY + 4.0f;
         if (hasSubRow) curY = subRowY + 26.0f;
         else curY += 10.0f;
@@ -563,20 +596,29 @@ float MainWindow::drawResultView(ID2D1RenderTarget* rt, const ui::UiPalette& pal
         }
 
         const bool showAiLoading = aiLoading_;
-        const bool showAiOk = !aiLoading_ && hasAi_ && ai_.ok;
-        const bool showAiErr = !aiLoading_ && hasAi_ && !ai_.ok && !ai_.errorMessage.empty();
-        const bool showCapturedSent = !showAiLoading && !showAiOk && !showAiErr && capturedSentBlock_.boxH > 4.0f;
-        const bool showGenAiLink = !showAiLoading && !showAiOk && !showAiErr &&
+        const bool hasAnyAiEncounter = [&]() {
+            for (const auto& e : wordEncounters_) if (e.hasAi) return true;
+            return false;
+        }();
+        const bool showEncounters = !aiLoading_ && !wordEncounters_.empty();
+        const bool showAiErr = !aiLoading_ && !showEncounters && hasAi_ && !ai_.ok && !ai_.errorMessage.empty();
+        const bool showGenAiLink = !showAiLoading && !hasAnyAiEncounter && !showAiErr &&
                                    isAiEffectivelyConfigured(cfg_) && static_cast<bool>(cbs_.onAiQuery);
-        const bool showLowerSection = showAiLoading || showAiOk || showAiErr || showCapturedSent || showGenAiLink;
+        const bool showLowerSection = showAiLoading || showEncounters || showAiErr || showGenAiLink;
 
-        float dividerY = 0.0f;
-        float aiSecTopY = 0.0f;
-        ComPtr<IDWriteTextLayout> ctxLay;
-        DWRITE_TEXT_METRICS ctxM{};
-        float ctxY = 0.0f, sentBoxY = 0.0f, capHdrY = 0.0f, capBoxY = 0.0f, genLinkY = 0.0f;
+        struct EncounterDrawPlan {
+            float sepY = 0.0f;
+            float metaY = 0.0f;
+            float ctxY = 0.0f;
+            float boxY = 0.0f;
+            std::wstring metaText;
+            ComPtr<IDWriteTextLayout> ctxLay;
+        };
+        std::vector<EncounterDrawPlan> encPlans;
+        float dividerY = 0.0f, aiSecTopY = 0.0f, genLinkY = 0.0f;
         std::wstring genLinkText;
         float genLinkW = 0.0f;
+        const int64_t nowMs = LookupHistoryStore::nowEpochMs();
 
         if (showLowerSection) {
             curY += 14.0f;
@@ -586,35 +628,58 @@ float MainWindow::drawResultView(ID2D1RenderTarget* rt, const ui::UiPalette& pal
 
             if (showAiLoading) {
                 curY += 48.0f;
-            } else if (showAiOk) {
+            } else if (showEncounters) {
                 curY += 24.0f;
-                if (!ai_.contextMeaning.empty()) {
-                    std::wstring cw = utf8ToWide(ai_.contextMeaning);
-                    dw->CreateTextLayout(cw.c_str(), static_cast<UINT32>(cw.size()), dictFmt_.sentZh.Get(), innerW, 400.0f, &ctxLay);
-                    if (ctxLay) ctxLay->GetMetrics(&ctxM);
-                    ctxY = curY;
-                    curY += std::max(20.0f, ctxM.height) + (sentenceBlock_.boxH > 0.0f ? 12.0f : 0.0f);
-                }
-                if (sentenceBlock_.boxH > 0.0f) {
-                    sentBoxY = curY;
-                    curY += sentenceBlock_.boxH;
-                }
-            } else if (showAiErr) {
-                curY += 44.0f;
-            } else {
-                if (showCapturedSent) {
-                    capHdrY = curY;
-                    curY += 22.0f;
-                    capBoxY = curY;
-                    curY += capturedSentBlock_.boxH;
-                    if (showGenAiLink) curY += 10.0f;
+                const bool multi = wordEncounters_.size() > 1;
+                encPlans.resize(wordEncounters_.size());
+                for (size_t i = 0; i < wordEncounters_.size(); ++i) {
+                    const auto& enc = wordEncounters_[i];
+                    auto& pl = encPlans[i];
+                    if (i > 0) {
+                        curY += 12.0f;
+                        pl.sepY = curY;
+                        curY += 12.0f;
+                    }
+                    if (multi) {
+                        std::string rel = LookupHistoryStore::formatRelativeTime(enc.timestampMs, nowMs, uiLang);
+                        std::string meta = rel;
+                        if (!enc.providerLabel.empty()) {
+                            if (!meta.empty()) meta += "  \xC2\xB7  ";
+                            meta += enc.providerLabel;
+                        }
+                        if (!meta.empty()) {
+                            pl.metaText = utf8ToWide(meta);
+                            pl.metaY = curY;
+                            curY += 20.0f;
+                        }
+                    }
+                    if (!enc.contextMeaning.empty()) {
+                        std::wstring cw = utf8ToWide(enc.contextMeaning);
+                        dw->CreateTextLayout(cw.c_str(), static_cast<UINT32>(cw.size()), dictFmt_.sentZh.Get(), innerW, 400.0f, &pl.ctxLay);
+                        DWRITE_TEXT_METRICS cm{};
+                        if (pl.ctxLay) pl.ctxLay->GetMetrics(&cm);
+                        pl.ctxY = curY;
+                        curY += std::max(20.0f, cm.height) + (enc.sentBlock.boxH > 4.0f ? 10.0f : 0.0f);
+                    }
+                    if (enc.sentBlock.boxH > 4.0f) {
+                        pl.boxY = curY;
+                        curY += enc.sentBlock.boxH;
+                    }
                 }
                 if (showGenAiLink) {
+                    curY += 10.0f;
                     genLinkY = curY;
                     genLinkText = L"\x2728  " + trW(uiLang, StrId::MainGenerateAiBtn);
                     genLinkW = ui::measureTextWidth(dw, dictFmt_.badge.Get(), genLinkText, 260.0f) + 16.0f;
                     curY += 26.0f;
                 }
+            } else if (showAiErr) {
+                curY += 44.0f;
+            } else if (showGenAiLink) {
+                genLinkY = curY;
+                genLinkText = L"\x2728  " + trW(uiLang, StrId::MainGenerateAiBtn);
+                genLinkW = ui::measureTextWidth(dw, dictFmt_.badge.Get(), genLinkText, 260.0f) + 16.0f;
+                curY += 26.0f;
             }
         }
 
@@ -622,27 +687,52 @@ float MainWindow::drawResultView(ID2D1RenderTarget* rt, const ui::UiPalette& pal
         drawRoundedBox(rt, { cardLeft, startY, cardLeft + contentW, startY + cardH },
                        ui::kRadiusCard, br.surface.Get(), br.border.Get());
 
-        // Draw Headword + inline Lemma chip
+        // Passive exam/source tag pill at top-right (measure first so inline chips never collide)
+        float rightTagsReserve = 0.0f;
+        ComPtr<IDWriteTextLayout> tagsLay;
+        if (dict_.found && !dict_.tags.empty()) {
+            std::wstring tg = utf8ToWide(dict_.tags);
+            dw->CreateTextLayout(tg.c_str(), static_cast<UINT32>(tg.size()), dictFmt_.badge.Get(), 200.0f, 22.0f, &tagsLay);
+            if (tagsLay) {
+                DWRITE_TEXT_METRICS tgm{};
+                tagsLay->GetMetrics(&tgm);
+                rightTagsReserve = std::ceil(tgm.width) + 24.0f;
+            }
+        }
+        const float chipRightLimit = cardLeft + contentW - 20.0f - rightTagsReserve;
+
+        // Draw Headword + inline Typo chip + inline Lemma chip
         if (hwLay) rt->DrawTextLayout(D2D1::Point2F(innerLeft, hwY), hwLay.Get(), br.primary.Get());
         float afterHwX = innerLeft + hwm.width + 10.0f;
+        if (!dict_.typoOriginal.empty() && toLowerUtf8(dict_.typoOriginal) != toLowerUtf8(hwUtf8)) {
+            std::wstring tw = trFmtW(uiLang, StrId::PopupTypoChipFmt, utf8ToWide(dict_.typoOriginal));
+            ComPtr<IDWriteTextLayout> tl;
+            dw->CreateTextLayout(tw.c_str(), static_cast<UINT32>(tw.size()), dictFmt_.badge.Get(), 240.0f, 22.0f, &tl);
+            if (tl) {
+                float pillW = ui::measureLemmaChipWidth(tl.Get());
+                if (afterHwX + pillW <= chipRightLimit) {
+                    RectF typoR{ afterHwX, hwMidY - ui::kBadgeH * 0.5f, afterHwX + pillW, hwMidY + ui::kBadgeH * 0.5f };
+                    ui::drawLemmaChip(surf_.factory(), rt, dw, typoR, tl.Get(), tw, false, false, pal, dark_, 1.0f, true);
+                    afterHwX += pillW + 8.0f;
+                }
+            }
+        }
         if (!dict_.lemma.empty() && toLowerUtf8(dict_.lemma) != toLowerUtf8(hwUtf8)) {
             std::wstring lw = utf8ToWide(dict_.lemma);
             ComPtr<IDWriteTextLayout> ll;
             dw->CreateTextLayout(lw.c_str(), static_cast<UINT32>(lw.size()), dictFmt_.badge.Get(), 200.0f, 22.0f, &ll);
             if (ll) {
                 float pillW = ui::measureLemmaChipWidth(ll.Get());
-                lemmaChipRect_ = { afterHwX, hwMidY - ui::kBadgeH * 0.5f, afterHwX + pillW, hwMidY + ui::kBadgeH * 0.5f };
-                ui::drawLemmaChip(surf_.factory(), rt, dw, lemmaChipRect_, ll.Get(), lw, false, hoveredCtrl_ == CtrlLemmaChip, pal, dark_);
-                afterHwX += pillW + 8.0f;
+                if (afterHwX + pillW <= chipRightLimit) {
+                    lemmaChipRect_ = { afterHwX, hwMidY - ui::kBadgeH * 0.5f, afterHwX + pillW, hwMidY + ui::kBadgeH * 0.5f };
+                    ui::drawLemmaChip(surf_.factory(), rt, dw, lemmaChipRect_, ll.Get(), lw, false, hoveredCtrl_ == CtrlLemmaChip, pal, dark_);
+                    afterHwX += pillW + 8.0f;
+                }
             }
         }
 
-        // Passive exam/source tag pill at top-right (non-button metadata only)
-        if (dict_.found && !dict_.tags.empty()) {
-            std::wstring tg = utf8ToWide(dict_.tags);
-            ComPtr<IDWriteTextLayout> tl;
-            dw->CreateTextLayout(tg.c_str(), static_cast<UINT32>(tg.size()), dictFmt_.badge.Get(), 200.0f, 22.0f, &tl);
-            ui::drawRightAlignedPill(rt, tl.Get(), kFontBadge, cardLeft + contentW - 20.0f, hwMidY, 20.0f, 7.0f,
+        if (tagsLay) {
+            ui::drawRightAlignedPill(rt, tagsLay.Get(), kFontBadge, cardLeft + contentW - 20.0f, hwMidY, 20.0f, 7.0f,
                                      pal.tagBg, pal.tagBorder, br.muted.Get());
         }
 
@@ -668,16 +758,16 @@ float MainWindow::drawResultView(ID2D1RenderTarget* rt, const ui::UiPalette& pal
                 toolX = std::min(toolX + pm.width + 8.0f, cardLeft + contentW - 76.0f);
             }
             drawWordTools(toolX, phMidY);
-            if (!origCaption.empty() && copyResultRect_.right + 40.0f < cardLeft + contentW - 20.0f) {
-                std::wstring ow = L"\x00B7  " + utf8ToWide(origCaption);
-                drawCenteredText(rt, dw, ow, dictFmt_.meta.Get(), kFontMeta,
+            if (!countCaption.empty() && copyResultRect_.right + 40.0f < cardLeft + contentW - 20.0f) {
+                std::wstring cw = L"\x00B7  " + utf8ToWide(countCaption);
+                drawCenteredText(rt, dw, cw, dictFmt_.meta.Get(), kFontMeta,
                                  { copyResultRect_.right + 10.0f, phMidY - 10.0f, cardLeft + contentW - 20.0f, phMidY + 10.0f },
                                  br.muted.Get(), DWRITE_TEXT_ALIGNMENT_LEADING, true);
             }
         } else {
             drawWordTools(std::min(afterHwX, cardLeft + contentW - 76.0f), hwMidY);
-            if (!origCaption.empty()) {
-                drawCenteredText(rt, dw, utf8ToWide(origCaption), dictFmt_.meta.Get(), kFontMeta,
+            if (!countCaption.empty()) {
+                drawCenteredText(rt, dw, utf8ToWide(countCaption), dictFmt_.meta.Get(), kFontMeta,
                                  { innerLeft, subRowY, cardLeft + contentW - 20.0f, subRowY + 20.0f },
                                  br.muted.Get(), DWRITE_TEXT_ALIGNMENT_LEADING, true);
             }
@@ -694,7 +784,7 @@ float MainWindow::drawResultView(ID2D1RenderTarget* rt, const ui::UiPalette& pal
                                   aiLoading_ ? pal.accent : pal.textMuted, br.muted.Get());
         }
 
-        // Draw Merged Lower Section (Hairline + Cached AI / Loading / Captured Context)
+        // Draw Merged Lower Section (Hairline + Chronological Encounter List / Loading / Generate AI)
         if (showLowerSection) {
             rt->DrawLine(D2D1::Point2F(innerLeft, dividerY), D2D1::Point2F(innerLeft + innerW, dividerY), br.div.Get(), 1.0f);
 
@@ -707,41 +797,56 @@ float MainWindow::drawResultView(ID2D1RenderTarget* rt, const ui::UiPalette& pal
                                  dictFmt_.sentZh.Get(), kFontDef,
                                  { innerLeft, aiSecTopY + 24.0f, innerLeft + innerW, aiSecTopY + 46.0f },
                                  br.muted.Get(), DWRITE_TEXT_ALIGNMENT_LEADING, true);
-            } else if (showAiOk) {
-                std::wstring hdrLbl = trW(uiLang, ai_.hasSentence() ? StrId::MainAiWordHeader : StrId::PopupAiContextHeader);
+            } else if (showEncounters) {
+                const bool anySent = [&]() {
+                    for (const auto& e : wordEncounters_) if (e.sentBlock.boxH > 4.0f) return true;
+                    return false;
+                }();
+                StrId hdrId = hasAnyAiEncounter
+                    ? (anySent ? StrId::MainAiWordHeader : StrId::PopupAiContextHeader)
+                    : StrId::MainCapturedContext;
+                std::wstring hdrLbl = trW(uiLang, hdrId);
                 float hdrW = ui::measureTextWidth(dw, dictFmt_.section.Get(), hdrLbl, 260.0f);
                 drawCenteredText(rt, dw, hdrLbl, dictFmt_.section.Get(), kFontSection,
                                  { innerLeft, aiSecTopY, innerLeft + hdrW + 4.0f, aiSecTopY + 20.0f },
-                                 br.accentTxt.Get(), DWRITE_TEXT_ALIGNMENT_LEADING);
-                if (!ai_.providerLabel.empty()) {
-                    std::wstring pl = L"\x00B7  " + utf8ToWide(ai_.providerLabel);
-                    drawCenteredText(rt, dw, pl, dictFmt_.meta.Get(), kFontMeta,
-                                     { innerLeft + hdrW + 10.0f, aiSecTopY, innerLeft + innerW, aiSecTopY + 20.0f },
-                                     br.muted.Get(), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+                                 hasAnyAiEncounter ? br.accentTxt.Get() : br.muted.Get(), DWRITE_TEXT_ALIGNMENT_LEADING);
+                if (wordEncounters_.size() == 1) {
+                    std::string rightMeta;
+                    if (!wordEncounters_[0].providerLabel.empty()) rightMeta = wordEncounters_[0].providerLabel;
+                    std::string rel = LookupHistoryStore::formatRelativeTime(wordEncounters_[0].timestampMs, nowMs, uiLang);
+                    if (!rel.empty()) {
+                        if (!rightMeta.empty()) rightMeta += "  \xC2\xB7  ";
+                        rightMeta += rel;
+                    }
+                    if (!rightMeta.empty()) {
+                        std::wstring pl = L"\x00B7  " + utf8ToWide(rightMeta);
+                        drawCenteredText(rt, dw, pl, dictFmt_.meta.Get(), kFontMeta,
+                                         { innerLeft + hdrW + 10.0f, aiSecTopY, innerLeft + innerW, aiSecTopY + 20.0f },
+                                         br.muted.Get(), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+                    }
                 }
-                if (ctxLay) rt->DrawTextLayout(D2D1::Point2F(innerLeft, ctxY), ctxLay.Get(), br.primary.Get());
-                if (sentenceBlock_.boxH > 0.0f) {
-                    sentenceBoxX_ = innerLeft;
-                    sentenceBoxY_ = sentBoxY;
-                    sentenceBlock_.draw(surf_.factory(), rt, sentenceBoxX_, sentenceBoxY_, innerW, kFontSentEn, kFontDef,
-                                        pal, 1.0f, hoveredCtrl_ == CtrlSentSpeaker, speaker_.isSentencePulsing(), 0.0f, &sentSpeakerRect_,
-                                        &sentenceHover_);
-                }
-            } else if (showAiErr) {
-                drawCenteredText(rt, dw, trW(uiLang, StrId::MainAiUnavailable), dictFmt_.section.Get(), kFontSection,
-                                 { innerLeft, aiSecTopY, innerLeft + innerW, aiSecTopY + 20.0f },
-                                 br.warning.Get(), DWRITE_TEXT_ALIGNMENT_LEADING);
-                drawCenteredText(rt, dw, utf8ToWide(ai_.errorMessage), fmtSmall_.Get(), kFontSmall,
-                                 { innerLeft, aiSecTopY + 22.0f, innerLeft + innerW, aiSecTopY + 42.0f },
-                                 br.muted.Get(), DWRITE_TEXT_ALIGNMENT_LEADING, true);
-            } else {
-                if (showCapturedSent) {
-                    drawCenteredText(rt, dw, trW(uiLang, StrId::MainCapturedContext), dictFmt_.badge.Get(), kFontBadge,
-                                     { innerLeft, capHdrY, innerLeft + innerW, capHdrY + 18.0f },
-                                     br.muted.Get(), DWRITE_TEXT_ALIGNMENT_LEADING);
-                    capturedSentBlock_.draw(surf_.factory(), rt, innerLeft, capBoxY, innerW, kFontSentEn, kFontDef,
-                                            pal, 1.0f, hoveredCtrl_ == CtrlCapturedSpeaker, speaker_.isSentencePulsing(), 0.0f,
-                                            &capturedSpeakerRect_, nullptr);
+                for (size_t i = 0; i < wordEncounters_.size(); ++i) {
+                    auto& enc = wordEncounters_[i];
+                    const auto& pl = encPlans[i];
+                    enc.speakerRect = {};
+                    if (pl.sepY > 0.0f) {
+                        rt->DrawLine(D2D1::Point2F(innerLeft, pl.sepY), D2D1::Point2F(innerLeft + innerW, pl.sepY), br.div.Get(), 0.75f);
+                    }
+                    if (!pl.metaText.empty()) {
+                        drawCenteredText(rt, dw, pl.metaText, dictFmt_.meta.Get(), kFontMeta,
+                                         { innerLeft, pl.metaY, innerLeft + innerW, pl.metaY + 18.0f },
+                                         br.muted.Get(), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+                    }
+                    if (pl.ctxLay) rt->DrawTextLayout(D2D1::Point2F(innerLeft, pl.ctxY), pl.ctxLay.Get(), br.primary.Get());
+                    if (enc.sentBlock.boxH > 4.0f) {
+                        enc.boxX = innerLeft;
+                        enc.boxY = pl.boxY;
+                        const bool spkHov = (hoveredCtrl_ == CtrlEncounterSpeaker && hoveredEncounterSpeakerIdx_ == static_cast<int>(i));
+                        const bool spkPulsing = speaker_.isSentencePulsing() && (activeEncounterSpeakerIdx_ == static_cast<int>(i));
+                        const ui::SentenceWordHover* hovPtr = (hoveredEncounterIdx_ == static_cast<int>(i)) ? &sentenceHover_ : nullptr;
+                        enc.sentBlock.draw(surf_.factory(), rt, enc.boxX, enc.boxY, innerW, kFontSentEn, kFontDef,
+                                           pal, 1.0f, spkHov, spkPulsing, 0.0f, &enc.speakerRect, hovPtr);
+                    }
                 }
                 if (showGenAiLink) {
                     generateAiBtnRect_ = { innerLeft, genLinkY, innerLeft + genLinkW, genLinkY + 26.0f };
@@ -751,6 +856,20 @@ float MainWindow::drawResultView(ID2D1RenderTarget* rt, const ui::UiPalette& pal
                     drawCenteredText(rt, dw, genLinkText, dictFmt_.badge.Get(), kFontBadge, generateAiBtnRect_,
                                      br.accentTxt.Get(), DWRITE_TEXT_ALIGNMENT_CENTER);
                 }
+            } else if (showAiErr) {
+                drawCenteredText(rt, dw, trW(uiLang, StrId::MainAiUnavailable), dictFmt_.section.Get(), kFontSection,
+                                 { innerLeft, aiSecTopY, innerLeft + innerW, aiSecTopY + 20.0f },
+                                 br.warning.Get(), DWRITE_TEXT_ALIGNMENT_LEADING);
+                drawCenteredText(rt, dw, utf8ToWide(ai_.errorMessage), fmtSmall_.Get(), kFontSmall,
+                                 { innerLeft, aiSecTopY + 22.0f, innerLeft + innerW, aiSecTopY + 42.0f },
+                                 br.muted.Get(), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+            } else if (showGenAiLink) {
+                generateAiBtnRect_ = { innerLeft, genLinkY, innerLeft + genLinkW, genLinkY + 26.0f };
+                if (hoveredCtrl_ == CtrlGenerateAi) {
+                    drawRoundedBox(rt, generateAiBtnRect_, ui::kRadiusControl, br.accentSoft.Get());
+                }
+                drawCenteredText(rt, dw, genLinkText, dictFmt_.badge.Get(), kFontBadge, generateAiBtnRect_,
+                                 br.accentTxt.Get(), DWRITE_TEXT_ALIGNMENT_CENTER);
             }
         }
 

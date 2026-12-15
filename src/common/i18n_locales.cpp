@@ -109,7 +109,6 @@ static constexpr LocaleRow kLocaleTable[] = {
     { StrId::MenuPaste, { "ペースト", "붙여넣기", "Pegar", "Coller", "Einsetzen", "Вставить", "لصق", "Colar", "Incolla" } },
     { StrId::MenuSelectAll, { "すべてを選択", "모두 선택", "Seleccionar todo", "Tout sélectionner", "Alle auswählen", "Выбрать всё", "تحديد الكل", "Selecionar tudo", "Seleziona tutto" } },
     { StrId::MainHistoryClear, { "消去", "지우기", "Limpiar", "Effacer", "Leeren", "Очистить", "مسح", "Limpar", "Cancella" } },
-    { StrId::MainPickedFromFmt, { "{0} から取得", "{0}에서 선택", "Capturado de {0}", "Capturé depuis {0}", "Erfasst aus {0}", "Из {0}", "من {0}", "Capturado de {0}", "Catturato da {0}" } },
     { StrId::MainGenerateAiBtn, { "AI 解説を生成", "AI 설명 생성", "Generar explicación con IA", "Générer une explication IA", "KI-Erklärung erzeugen", "Создать пояснение ИИ", "إنشاء شرح بالذكاء الاصطناعي", "Gerar explicação com IA", "Genera spiegazione IA" } },
     { StrId::MainCapturedContext, { "取得した文脈", "캡처된 문맥", "Contexto capturado", "Contexte capturé", "Erfasster Kontext", "Контекст", "السياق الملتقط", "Contexto capturado", "Contesto catturato" } },
     { StrId::MainTimeJustNow, { "今", "방금", "ahora", "à l'inst.", "jetzt", "сейчас", "الآن", "agora", "ora" } },
@@ -131,6 +130,9 @@ static constexpr LocaleRow kLocaleTable[] = {
     { StrId::SetToggleAutoCheckUpdatesTitle, { "起動時にアップデートを自動確認", "시작 시 자동 업데이트 확인", "Buscar actualizaciones automáticamente", "Vérifier automatiquement les mises à jour", "Automatisch nach Updates suchen", "Автоматически проверять обновления", "التحقق التلقائي من التحديثات", "Verificar atualizações automaticamente", "Controlla automaticamente gli aggiornamenti" } },
     { StrId::SetSecAboutChangelog, { "変更履歴", "변경 내역", "NOVEDADES", "NOUVEAUTÉS", "NEUERUNGEN", "ЧТО НОВОГО", "ما الجديد", "NOVIDADES", "NOVITÀ" } },
     { StrId::TrayCheckUpdates, { "アップデートを確認...", "업데이트 확인...", "Buscar actualizaciones...", "Vérifier les mises à jour...", "Nach Updates suchen...", "Проверить обновления...", "التحقق من التحديثات...", "Verificar atualizações...", "Controlla aggiornamenti..." } },
+    { StrId::MainLookupCountOnce, { "1回検索", "1회 조회", "Consultado 1 vez", "Consulté 1 fois", "1× nachgeschlagen", "Проверено 1 раз", "تم البحث مرة واحدة", "Consultado 1 vez", "Cercato 1 volta" } },
+    { StrId::MainLookupCountFmt, { "{0}回検索", "{0}회 조회", "Consultado {0} veces", "Consulté {0} fois", "{0}× nachgeschlagen", "Проверено {0} раз", "تم البحث {0} مرات", "Consultado {0} vezes", "Cercato {0} volte" } },
+    { StrId::PopupTypoChipFmt, { "誤字: {0}", "오타: {0}", "errata: {0}", "faute : {0}", "Tippfehler: {0}", "опечатка: {0}", "تصحيح: {0}", "erro: {0}", "refuso: {0}" } },
 };
 
 const LocaleRow* localeTableData() { return kLocaleTable; }

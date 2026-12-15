@@ -20,7 +20,6 @@
 #include <algorithm>
 #include <cmath>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 static NSToolbarItemIdentifier const kTbHoverToggle = @"hoverdict.tb.hover";
@@ -196,26 +195,6 @@ std::string extractTokenAroundIndex(NSString* ns, int charIdx) {
     return trimAscii(macui::utf8FromNs([ns substringWithRange:NSMakeRange(s, e - s)]));
 }
 
-std::string buildPillTooltip(const LookupHistoryItem& item, int64_t nowMs, UiLang lang) {
-    std::string out;
-    if (item.origin == LookupOrigin::HoverPick) {
-        std::string loc = LookupHistoryStore::formatPickLocation(item);
-        if (!loc.empty()) out = trFmtUtf8(lang, StrId::MainPickedFromFmt, loc);
-    } else {
-        out = trUtf8(lang, StrId::MainManualSearchTag);
-    }
-    std::string rel = LookupHistoryStore::formatRelativeTime(item.timestampMs, nowMs, lang);
-    if (!rel.empty()) {
-        if (!out.empty()) out += " \xC2\xB7 ";
-        out += rel;
-    }
-    if (!item.summaryPreview.empty()) {
-        if (!out.empty()) out += "\n";
-        out += item.summaryPreview;
-    }
-    return out;
-}
-
 } // namespace
 } // namespace hoverdict
 
@@ -334,7 +313,6 @@ std::string buildPillTooltip(const LookupHistoryItem& item, int64_t nowMs, UiLan
 struct MacHistoryPillEntry {
     uint64_t id = 0;
     NSString* title = nil;
-    NSString* tooltip = nil;
     CGFloat x = 0.0;
     CGFloat width = 0.0;
 };
@@ -530,7 +508,6 @@ struct MacHistoryPillEntry {
             uint64_t curId = _pills[static_cast<size_t>(idx)].id;
             _hoveredIdx = idx;
             _hoveredEntryId = curId;
-            self.toolTip = _pills[static_cast<size_t>(idx)].tooltip;
             if (curId == prevHoverId && prevRevealed) {
                 _deleteRevealed = YES;
                 _deleteAlpha = 1.0;
@@ -633,7 +610,6 @@ struct MacHistoryPillEntry {
         _deleteRevealed = NO;
         _deleteHovered = NO;
         _deleteAlpha = 0.0;
-        self.toolTip = _pills[static_cast<size_t>(idx)].tooltip;
         [[NSCursor pointingHandCursor] set];
         [self scheduleDeleteRevealForEntryId:curId];
         [self setNeedsDisplay:YES];
@@ -1321,7 +1297,8 @@ struct MacMainWindow::Impl {
     // Dynamic inline controls inside current detail view
     HoverDictGhostIconButton* inlineWordSpeakBtn = nil;
     HoverDictGhostIconButton* inlineCopyBtn = nil;
-    HoverDictMainSentenceView* activeSentenceView = nil;
+    std::vector<HoverDictMainSentenceView*> activeSentenceViews;
+    HoverDictMainSentenceView* speakingSentenceView = nil;
 
     // Bottom status bar
     NSImageView* statusDot = nil;
@@ -1348,8 +1325,8 @@ struct MacMainWindow::Impl {
     AiExplainResult currentAi;
     bool aiLoading = false;
     LookupOrigin currentOrigin = LookupOrigin::ManualSearch;
-    std::string currentPickLocation;
-    std::string currentSourceSentence;
+    int currentLookupCount = 0;
+    std::vector<LookupContextEntry> currentContexts;
     int64_t currentTimestampMs = 0;
 
     bool copiedFeedback = false;
@@ -1639,14 +1616,7 @@ struct MacMainWindow::Impl {
         if (historyRailWidthConstraint) historyRailWidthConstraint.active = YES;
 
         UiLang lang = resolveUiLanguage(cfg.uiLanguage);
-        const int64_t nowMs = LookupHistoryStore::nowEpochMs();
         const auto& items = history->items();
-
-        // Count duplicate queries so pills only append "· App" when disambiguation is actually needed.
-        std::unordered_map<std::string, int> queryCounts;
-        for (const auto& it : items) {
-            queryCounts[toLowerUtf8(it.query, false)]++;
-        }
 
         historyRailView.removeMenuTitle = macui::nsFromUtf8(trUtf8(lang, StrId::MainHistoryDeleteTip));
         historyRailView.clearMenuTitle = macui::nsFromUtf8(trUtf8(lang, StrId::MainHistoryClear));
@@ -1654,15 +1624,9 @@ struct MacMainWindow::Impl {
         std::vector<MacHistoryPillEntry> entries;
         entries.reserve(items.size());
         for (const auto& item : items) {
-            std::string label = item.query;
-            if (queryCounts[toLowerUtf8(item.query, false)] > 1 && !item.sourceApp.empty()) {
-                label += " \xC2\xB7 " + LookupHistoryStore::cleanSourceAppName(item.sourceApp);
-            }
             MacHistoryPillEntry e;
             e.id = item.id;
-            e.title = macui::nsFromUtf8(label);
-            std::string tip = buildPillTooltip(item, nowMs, lang);
-            e.tooltip = tip.empty() ? nil : macui::nsFromUtf8(tip);
+            e.title = macui::nsFromUtf8(item.query);
             entries.push_back(std::move(e));
         }
 
@@ -1836,7 +1800,8 @@ struct MacMainWindow::Impl {
         }
         inlineWordSpeakBtn = nil;
         inlineCopyBtn = nil;
-        activeSentenceView = nil;
+        activeSentenceViews.clear();
+        speakingSentenceView = nil;
 
         const bool dark = ui::resolveDarkTheme(cfg.theme);
         const auto pal = ui::getThemePalette(dark);
@@ -1907,6 +1872,31 @@ struct MacMainWindow::Impl {
             [hwLabel setContentCompressionResistancePriority:250 forOrientation:NSLayoutConstraintOrientationHorizontal];
             [hwRow addArrangedSubview:hwLabel];
 
+            if (!currentDict.typoOriginal.empty() &&
+                toLowerUtf8(currentDict.typoOriginal, false) != toLowerUtf8(hw, false)) {
+                NSBox* typoPill = [[NSBox alloc] init];
+                typoPill.boxType = NSBoxCustom;
+                typoPill.titlePosition = NSNoTitle;
+                typoPill.cornerRadius = 6.0;
+                typoPill.borderWidth = 0.75;
+                typoPill.fillColor = macui::toNsColor(pal.warningSoft);
+                typoPill.borderColor = macui::toNsColor(pal.warningBorder);
+                typoPill.contentViewMargins = NSMakeSize(7, 2);
+                std::string typoText = "\xE2\x86\x90 " + trFmtUtf8(lang, StrId::PopupTypoChipFmt, currentDict.typoOriginal);
+                NSTextField* typoLbl = [NSTextField labelWithString:macui::nsFromUtf8(typoText)];
+                typoLbl.font = macui::uiFont(11.5, NSFontWeightMedium);
+                typoLbl.textColor = macui::toNsColor(pal.warning);
+                typoLbl.translatesAutoresizingMaskIntoConstraints = NO;
+                [typoPill.contentView addSubview:typoLbl];
+                [NSLayoutConstraint activateConstraints:@[
+                    [typoLbl.topAnchor constraintEqualToAnchor:typoPill.contentView.topAnchor],
+                    [typoLbl.bottomAnchor constraintEqualToAnchor:typoPill.contentView.bottomAnchor],
+                    [typoLbl.leadingAnchor constraintEqualToAnchor:typoPill.contentView.leadingAnchor],
+                    [typoLbl.trailingAnchor constraintEqualToAnchor:typoPill.contentView.trailingAnchor],
+                ]];
+                [hwRow addArrangedSubview:typoPill];
+            }
+
             if (!model.lemma.empty() && toLowerUtf8(model.lemma, false) != toLowerUtf8(hw, false)) {
                 NSButton* lemmaBtn = [NSButton buttonWithTitle:macui::nsFromUtf8("\xE2\x86\x92 " + model.lemma)
                                                         target:delegate
@@ -1959,12 +1949,14 @@ struct MacMainWindow::Impl {
             }
             addFullWidth(hwRow);
 
-            // 2) Phonetic & merged inline actions / pick origin row
-            std::string originCaption;
-            if (currentOrigin == LookupOrigin::HoverPick && !currentPickLocation.empty()) {
-                originCaption = trFmtUtf8(lang, StrId::MainPickedFromFmt, currentPickLocation);
+            // 2) Phonetic & merged inline actions / lookup count row
+            std::string countCaption;
+            if (currentLookupCount > 0) {
+                countCaption = (currentLookupCount == 1)
+                    ? std::string(trUtf8(lang, StrId::MainLookupCountOnce))
+                    : trFmtUtf8(lang, StrId::MainLookupCountFmt, std::to_string(currentLookupCount));
             }
-            if (hasPhonetic || !originCaption.empty()) {
+            if (hasPhonetic || !countCaption.empty()) {
                 NSStackView* subRow = [[NSStackView alloc] init];
                 subRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
                 subRow.alignment = NSLayoutAttributeCenterY;
@@ -1982,19 +1974,19 @@ struct MacMainWindow::Impl {
                     [subRow addArrangedSubview:inlineWordSpeakBtn];
                     [subRow addArrangedSubview:inlineCopyBtn];
                 }
-                if (!originCaption.empty()) {
+                if (!countCaption.empty()) {
                     if (hasPhonetic) {
                         NSTextField* dot = [NSTextField labelWithString:@"\xC2\xB7"];
                         dot.font = macui::uiFont(12.0, NSFontWeightRegular);
                         dot.textColor = [NSColor tertiaryLabelColor];
                         [subRow addArrangedSubview:dot];
                     }
-                    NSTextField* origLbl = [NSTextField labelWithString:macui::nsFromUtf8(originCaption)];
-                    origLbl.font = macui::uiFont(11.5, NSFontWeightRegular);
-                    origLbl.textColor = macui::toNsColor(pal.textMuted);
-                    origLbl.lineBreakMode = NSLineBreakByTruncatingTail;
-                    [origLbl setContentCompressionResistancePriority:250 forOrientation:NSLayoutConstraintOrientationHorizontal];
-                    [subRow addArrangedSubview:origLbl];
+                    NSTextField* countLbl = [NSTextField labelWithString:macui::nsFromUtf8(countCaption)];
+                    countLbl.font = macui::uiFont(11.5, NSFontWeightRegular);
+                    countLbl.textColor = macui::toNsColor(pal.textMuted);
+                    countLbl.lineBreakMode = NSLineBreakByTruncatingTail;
+                    [countLbl setContentCompressionResistancePriority:250 forOrientation:NSLayoutConstraintOrientationHorizontal];
+                    [subRow addArrangedSubview:countLbl];
                 }
                 addFullWidth(subRow);
                 [detailStack setCustomSpacing:14.0 afterView:subRow];
@@ -2077,10 +2069,23 @@ struct MacMainWindow::Impl {
                 addFullWidth(missLbl);
             }
 
-            // 4) Merged AI Context & Example Section (inside the SAME unified detail card!)
-            const bool showAiSection = aiLoading || (hasAi && currentAi.ok) ||
-                                       !currentAi.errorMessage.empty() || !currentSourceSentence.empty() ||
-                                       (!hasAi && isAiEffectivelyConfigured(cfg));
+            // 4) Merged Chronological Context & Example List (latest on top!)
+            std::vector<LookupContextEntry> displayContexts = currentContexts;
+            if (displayContexts.empty() && hasAi && currentAi.ok) {
+                displayContexts.push_back({ currentTimestampMs, currentAi.sentence.text, true, currentAi });
+            }
+            bool anyAiCtx = false, anySentCtx = false;
+            for (const auto& ce : displayContexts) {
+                if (ce.hasAi && ce.ai.ok) {
+                    anyAiCtx = true;
+                    if (ce.ai.hasSentence()) anySentCtx = true;
+                } else if (!ce.sourceSentence.empty()) {
+                    anySentCtx = true;
+                }
+            }
+            const bool showAiSection = aiLoading || !displayContexts.empty() ||
+                                       !currentAi.errorMessage.empty() ||
+                                       (!anyAiCtx && isAiEffectivelyConfigured(cfg));
             if (showAiSection) {
                 NSBox* sep = macui::makeHairlineSeparator();
                 addFullWidth(sep);
@@ -2102,56 +2107,78 @@ struct MacMainWindow::Impl {
                     [loadRow addArrangedSubview:spin];
                     [loadRow addArrangedSubview:loadLbl];
                     addFullWidth(loadRow);
-                } else if (hasAi && currentAi.ok) {
+                } else if (!displayContexts.empty()) {
+                    const int64_t nowMs = LookupHistoryStore::nowEpochMs();
                     NSStackView* aiHdrRow = [[NSStackView alloc] init];
                     aiHdrRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
                     aiHdrRow.alignment = NSLayoutAttributeCenterY;
                     aiHdrRow.spacing = 8.0;
-                    std::string hdrStr = trUtf8(lang, currentAi.hasSentence() ? StrId::MainAiWordHeader : StrId::PopupAiContextHeader);
-                    NSTextField* aiHdr = [NSTextField labelWithString:macui::nsFromUtf8(hdrStr)];
+                    StrId hdrId = anyAiCtx
+                        ? (anySentCtx ? StrId::MainAiWordHeader : StrId::PopupAiContextHeader)
+                        : StrId::MainCapturedContext;
+                    NSTextField* aiHdr = [NSTextField labelWithString:macui::nsFromUtf8(trUtf8(lang, hdrId))];
                     aiHdr.font = macui::uiFont(12.0, NSFontWeightSemibold);
-                    aiHdr.textColor = macui::toNsColor(pal.accentText);
+                    aiHdr.textColor = macui::toNsColor(anyAiCtx ? pal.accentText : pal.textMuted);
                     [aiHdrRow addArrangedSubview:aiHdr];
 
-                    if (!currentAi.providerLabel.empty()) {
-                        NSTextField* prov = [NSTextField labelWithString:macui::nsFromUtf8("\xC2\xB7  " + currentAi.providerLabel)];
-                        prov.font = macui::uiFont(11.5, NSFontWeightRegular);
-                        prov.textColor = macui::toNsColor(pal.textMuted);
-                        prov.lineBreakMode = NSLineBreakByTruncatingTail;
-                        [prov setContentCompressionResistancePriority:250 forOrientation:NSLayoutConstraintOrientationHorizontal];
-                        [aiHdrRow addArrangedSubview:prov];
+                    if (displayContexts.size() == 1) {
+                        std::string meta;
+                        if (displayContexts[0].hasAi && !displayContexts[0].ai.providerLabel.empty()) {
+                            meta = displayContexts[0].ai.providerLabel;
+                        }
+                        std::string rel = LookupHistoryStore::formatRelativeTime(displayContexts[0].timestampMs, nowMs, lang);
+                        if (!rel.empty()) {
+                            if (!meta.empty()) meta += "  \xC2\xB7  ";
+                            meta += rel;
+                        }
+                        if (!meta.empty()) {
+                            NSTextField* prov = [NSTextField labelWithString:macui::nsFromUtf8("\xC2\xB7  " + meta)];
+                            prov.font = macui::uiFont(11.5, NSFontWeightRegular);
+                            prov.textColor = macui::toNsColor(pal.textMuted);
+                            prov.lineBreakMode = NSLineBreakByTruncatingTail;
+                            [prov setContentCompressionResistancePriority:250 forOrientation:NSLayoutConstraintOrientationHorizontal];
+                            [aiHdrRow addArrangedSubview:prov];
+                        }
                     }
                     addFullWidth(aiHdrRow);
 
-                    if (!currentAi.contextMeaning.empty()) {
-                        NSTextField* ctxLbl = [NSTextField wrappingLabelWithString:macui::nsFromUtf8(currentAi.contextMeaning)];
-                        ctxLbl.font = macui::uiFont(14.0, NSFontWeightRegular);
-                        ctxLbl.textColor = macui::toNsColor(pal.textPrimary);
-                        ctxLbl.selectable = YES;
-                        addFullWidth(ctxLbl);
+                    const bool multi = displayContexts.size() > 1;
+                    for (size_t ci = 0; ci < displayContexts.size(); ++ci) {
+                        const auto& ce = displayContexts[ci];
+                        if (ci > 0) {
+                            addFullWidth(macui::makeHairlineSeparator());
+                        }
+                        if (multi) {
+                            std::string meta = LookupHistoryStore::formatRelativeTime(ce.timestampMs, nowMs, lang);
+                            if (ce.hasAi && !ce.ai.providerLabel.empty()) {
+                                if (!meta.empty()) meta += "  \xC2\xB7  ";
+                                meta += ce.ai.providerLabel;
+                            }
+                            if (!meta.empty()) {
+                                NSTextField* metaLbl = [NSTextField labelWithString:macui::nsFromUtf8(meta)];
+                                metaLbl.font = macui::uiFont(11.5, NSFontWeightRegular);
+                                metaLbl.textColor = macui::toNsColor(pal.textMuted);
+                                addFullWidth(metaLbl);
+                            }
+                        }
+                        if (ce.hasAi && ce.ai.ok) {
+                            if (!ce.ai.contextMeaning.empty()) {
+                                NSTextField* ctxLbl = [NSTextField wrappingLabelWithString:macui::nsFromUtf8(ce.ai.contextMeaning)];
+                                ctxLbl.font = macui::uiFont(14.0, NSFontWeightRegular);
+                                ctxLbl.textColor = macui::toNsColor(pal.textPrimary);
+                                ctxLbl.selectable = YES;
+                                addFullWidth(ctxLbl);
+                            }
+                            if (ce.ai.hasSentence()) {
+                                addSentenceView(ce.ai.sentence, ce.ai.translation, ce.ai.alignments, dark, false);
+                            }
+                        } else if (!ce.sourceSentence.empty()) {
+                            HighlightedText srcOnly = highlightWordInSentence(ce.sourceSentence, hw);
+                            addSentenceView(srcOnly, {}, {}, dark, false);
+                        }
                     }
 
-                    if (currentAi.hasSentence()) {
-                        addSentenceView(currentAi.sentence, currentAi.translation, currentAi.alignments, dark, false);
-                    }
-                } else if (!currentAi.errorMessage.empty()) {
-                    NSTextField* errLbl = [NSTextField wrappingLabelWithString:macui::nsFromUtf8(
-                        trFmtUtf8(lang, StrId::PopupAiErrorFmt, currentAi.errorMessage))];
-                    errLbl.font = macui::uiFont(12.5, NSFontWeightRegular);
-                    errLbl.textColor = macui::toNsColor(pal.warning);
-                    addFullWidth(errLbl);
-                } else {
-                    if (!currentSourceSentence.empty()) {
-                        NSTextField* capHdr = [NSTextField labelWithString:macui::nsFromUtf8(
-                            trUtf8(lang, StrId::MainCapturedContext))];
-                        capHdr.font = macui::uiFont(11.5, NSFontWeightSemibold);
-                        capHdr.textColor = macui::toNsColor(pal.textMuted);
-                        addFullWidth(capHdr);
-
-                        HighlightedText srcOnly = highlightWordInSentence(currentSourceSentence, hw);
-                        addSentenceView(srcOnly, {}, {}, dark, false);
-                    }
-                    if (isAiEffectivelyConfigured(cfg) && cbs.onAiQuery) {
+                    if (!anyAiCtx && isAiEffectivelyConfigured(cfg) && cbs.onAiQuery) {
                         NSButton* genBtn = [NSButton buttonWithTitle:macui::nsFromUtf8(trUtf8(lang, StrId::MainGenerateAiBtn))
                                                               target:delegate
                                                               action:@selector(onGenerateAiAction:)];
@@ -2162,6 +2189,22 @@ struct MacMainWindow::Impl {
                         genBtn.contentTintColor = macui::toNsColor(pal.accentText);
                         [detailStack addArrangedSubview:genBtn];
                     }
+                } else if (!currentAi.errorMessage.empty()) {
+                    NSTextField* errLbl = [NSTextField wrappingLabelWithString:macui::nsFromUtf8(
+                        trFmtUtf8(lang, StrId::PopupAiErrorFmt, currentAi.errorMessage))];
+                    errLbl.font = macui::uiFont(12.5, NSFontWeightRegular);
+                    errLbl.textColor = macui::toNsColor(pal.warning);
+                    addFullWidth(errLbl);
+                } else if (isAiEffectivelyConfigured(cfg) && cbs.onAiQuery) {
+                    NSButton* genBtn = [NSButton buttonWithTitle:macui::nsFromUtf8(trUtf8(lang, StrId::MainGenerateAiBtn))
+                                                          target:delegate
+                                                          action:@selector(onGenerateAiAction:)];
+                    genBtn.bordered = NO;
+                    genBtn.image = macui::symbolImage(@"sparkles", nil, 12.0);
+                    genBtn.imagePosition = NSImageLeading;
+                    genBtn.font = macui::uiFont(12.5, NSFontWeightMedium);
+                    genBtn.contentTintColor = macui::toNsColor(pal.accentText);
+                    [detailStack addArrangedSubview:genBtn];
                 }
             }
         } else {
@@ -2256,8 +2299,10 @@ struct MacMainWindow::Impl {
         sv.sentencePulsing = speaker.isSentencePulsing() ? YES : NO;
         [sv configureWithSentence:src translation:tr alignments:alignments dark:dark];
         std::string speakSentText = src.text;
+        __weak HoverDictMainSentenceView* weakSv = sv;
         sv.onSpeakSentence = ^{
             if (!cbs.onSpeak || speakSentText.empty()) return;
+            speakingSentenceView = weakSv;
             auto stopFn = [this]() { if (cbs.onStopSpeak) cbs.onStopSpeak(); };
             speaker.clickSentence(speakSentText, cbs.onSpeak, stopFn);
             syncSpeakerVisuals();
@@ -2270,7 +2315,7 @@ struct MacMainWindow::Impl {
         sv.onCopy = ^{
             performCopy();
         };
-        activeSentenceView = sv;
+        activeSentenceViews.push_back(sv);
         sv.translatesAutoresizingMaskIntoConstraints = NO;
         [detailStack addArrangedSubview:sv];
         [sv.widthAnchor constraintEqualToAnchor:detailStack.widthAnchor constant:-44.0].active = YES;
@@ -2281,9 +2326,11 @@ struct MacMainWindow::Impl {
             inlineWordSpeakBtn.activeTint = speaker.isWordPulsing() ? YES : NO;
             [inlineWordSpeakBtn refreshAppearance];
         }
-        if (activeSentenceView) {
-            activeSentenceView.sentencePulsing = speaker.isSentencePulsing() ? YES : NO;
-            [activeSentenceView setNeedsDisplay:YES];
+        const bool sentPulsing = speaker.isSentencePulsing();
+        for (HoverDictMainSentenceView* sv : activeSentenceViews) {
+            if (!sv) continue;
+            sv.sentencePulsing = (sentPulsing && (speakingSentenceView == nil || sv == speakingSentenceView)) ? YES : NO;
+            [sv setNeedsDisplay:YES];
         }
     }
 
@@ -2305,9 +2352,11 @@ struct MacMainWindow::Impl {
             [inlineCopyBtn refreshAppearance];
             inlineCopyBtn.contentTintColor = [NSColor systemGreenColor];
         }
-        if (activeSentenceView) {
-            activeSentenceView.copiedFeedback = YES;
-            [activeSentenceView setNeedsDisplay:YES];
+        for (HoverDictMainSentenceView* sv : activeSentenceViews) {
+            if (sv && sv.showCopyAction) {
+                sv.copiedFeedback = YES;
+                [sv setNeedsDisplay:YES];
+            }
         }
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(1.1 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
@@ -2320,9 +2369,11 @@ struct MacMainWindow::Impl {
                 inlineCopyBtn.activeTint = NO;
                 [inlineCopyBtn refreshAppearance];
             }
-            if (activeSentenceView) {
-                activeSentenceView.copiedFeedback = NO;
-                [activeSentenceView setNeedsDisplay:YES];
+            for (HoverDictMainSentenceView* sv : activeSentenceViews) {
+                if (sv && sv.showCopyAction) {
+                    sv.copiedFeedback = NO;
+                    [sv setNeedsDisplay:YES];
+                }
             }
         });
     }
@@ -2342,8 +2393,8 @@ struct MacMainWindow::Impl {
         displayIsSentence = item->isSentence;
         currentQuery = item->query;
         currentOrigin = item->origin;
-        currentPickLocation = LookupHistoryStore::formatPickLocation(*item);
-        currentSourceSentence = item->sourceSentence;
+        currentLookupCount = std::max(1, item->lookupCount);
+        currentContexts = item->contexts;
         currentTimestampMs = item->timestampMs;
         hasAi = item->hasAi && item->ai.ok;
         currentAi = hasAi ? item->ai : AiExplainResult{};
@@ -2377,8 +2428,8 @@ struct MacMainWindow::Impl {
         currentQuery.clear();
         currentDict = {};
         currentAi = {};
-        currentPickLocation.clear();
-        currentSourceSentence.clear();
+        currentLookupCount = 0;
+        currentContexts.clear();
         currentTimestampMs = 0;
         speaker.reset();
     }
@@ -2399,8 +2450,8 @@ struct MacMainWindow::Impl {
         currentAi = {};
         currentDict = {};
         currentOrigin = LookupOrigin::ManualSearch;
-        currentPickLocation.clear();
-        currentSourceSentence.clear();
+        currentLookupCount = 0;
+        currentContexts.clear();
         currentTimestampMs = LookupHistoryStore::nowEpochMs();
         speaker.reset();
         copiedFeedback = false;
@@ -2421,6 +2472,12 @@ struct MacMainWindow::Impl {
 
         if (cfg.historyEnabled && cbs.onRecordManualSearch) {
             selectedHistoryId = cbs.onRecordManualSearch(reqId, q, isSent, isSent ? nullptr : &currentDict);
+            if (selectedHistoryId != 0 && history) {
+                if (const auto* it = history->findById(selectedHistoryId)) {
+                    currentLookupCount = std::max(1, it->lookupCount);
+                    currentContexts = it->contexts;
+                }
+            }
         } else {
             selectedHistoryId = 0;
         }
@@ -2681,18 +2738,42 @@ void MacMainWindow::setAiServerStatus(const std::string& statusText, bool ready)
     }
 }
 
-void MacMainWindow::applyAiResult(uint64_t reqId, const AiExplainResult& ai) {
+void MacMainWindow::applyAiResult(uint64_t reqId, const AiExplainResult& ai,
+                                  const DictEntry* correctedDict, uint64_t resolvedHistoryId) {
     if (reqId != impl_->activeReqId) return;
     impl_->aiLoading = false;
     impl_->currentAi = ai;
     impl_->hasAi = ai.ok;
-    if (ai.ok && !impl_->displayIsSentence && !impl_->currentQuery.empty()) {
-        if (impl_->currentDict.headword.empty()) impl_->currentDict.headword = impl_->currentDict.queriedWord = impl_->currentQuery;
-        applyAiDictionaryGaps(impl_->currentDict, impl_->currentAi, impl_->cfg.targetLanguage, impl_->cbs.onOfflineLookup);
+    bool wordReplaced = false;
+    if (ai.ok && !impl_->displayIsSentence) {
+        if (correctedDict && !correctedDict->headword.empty()) {
+            impl_->currentDict = *correctedDict;
+            impl_->currentQuery = impl_->currentDict.headword;
+            wordReplaced = true;
+        } else if (!impl_->currentQuery.empty()) {
+            if (impl_->currentDict.headword.empty()) impl_->currentDict.headword = impl_->currentDict.queriedWord = impl_->currentQuery;
+            applyAiDictionaryGaps(impl_->currentDict, impl_->currentAi, impl_->cfg.targetLanguage, impl_->cbs.onOfflineLookup);
+        }
+    }
+    if (resolvedHistoryId != 0) {
+        impl_->selectedHistoryId = resolvedHistoryId;
+    }
+    if (impl_->selectedHistoryId != 0 && impl_->history) {
+        if (const auto* item = impl_->history->findById(impl_->selectedHistoryId)) {
+            impl_->currentLookupCount = std::max(1, item->lookupCount);
+            impl_->currentContexts = item->contexts;
+        }
+    } else if (ai.ok && !impl_->displayIsSentence) {
+        LookupContextEntry ce;
+        ce.timestampMs = impl_->currentTimestampMs;
+        ce.sourceSentence = ai.sentence.text;
+        ce.hasAi = true;
+        ce.ai = ai;
+        impl_->currentContexts = { std::move(ce) };
     }
     @autoreleasepool {
         if (impl_->window) {
-            impl_->rebuildHistoryRail(false);
+            impl_->rebuildHistoryRail(wordReplaced);
             impl_->rebuildDetailView();
         }
     }

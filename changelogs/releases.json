@@ -2,6 +2,77 @@
   "schema_version": 1,
   "releases": [
     {
+      "version": "1.1.0",
+      "date": "2026-12-15",
+      "highlights": {
+        "en": [
+          "Added high-confidence AI spelling typo correction across both hover pickup and Main Window search, showing a correction chip with full dictionary definitions while storing only the corrected word in history",
+          "Upgraded lookup history with per-word deduplication, lookup counts, and newest-first multi-context encounter lists that merge duplicate sentences and redundant meanings while keeping history pills clean without hover tooltips or app labels",
+          "Omitted redundant sentence translations when the captured sentence is already in your target language, showing only the contextual meaning and highlighted original sentence"
+        ],
+        "zh-Hans": [
+          "新增高置信度 AI 拼写纠错功能，覆盖悬停取词与主窗口查词：自动识别明显拼写错误并展示纠错标签与完整词典释义，历史记录仅保留正确单词",
+          "升级查词历史体验：按单词智能合并重复记录并显示查询次数，按最新优先保存不同语境例句、自动合并重复语境与义项，同时移除历史标签悬停提示与应用来源后缀",
+          "当取词所在原句与目标语言相同时，自动隐藏冗余整句翻译，仅展示精准语境释义与高亮原句"
+        ],
+        "zh-Hant": [
+          "新增高信心度 AI 拼寫糾錯功能，支援懸停取詞與主視窗查詞：自動辨識明顯拼寫錯誤並顯示糾錯標籤與完整詞典釋義，歷史紀錄僅保留正確單字",
+          "升級查詞歷史體驗：依單字智慧合併重複紀錄並顯示查詢次數，以最新優先保存不同語境例句、自動合併重複語境與義項，同時移除歷史標籤懸停提示與應用來源後綴",
+          "當取詞所在原句與目標語言相同時，自動略過多餘的整句翻譯，僅顯示精準語境釋義與高亮原句"
+        ],
+        "tr": [
+          "Hem imleçle yakalama hem de Ana Pencere araması için yüksek güvenli AI yazım hatası düzeltmesi eklendi; tam sözlük tanımlarıyla birlikte düzeltme etiketi gösterilir ve geçmişte yalnızca doğru kelime saklanır",
+          "Arama geçmişi kelime bazlı tekilleştirme, arama sayacı ve en yeni üstte olacak şekilde çoklu bağlam listesiyle yenilendi; yinelenen cümleler ve anlamlar akıllıca birleştirilir, geçmiş etiketlerindeki ipuçları ve uygulama adları kaldırıldı",
+          "Yakalanan cümle zaten hedef dilinizdeyse gereksiz cümle çevirisi gizlenir; yalnızca bağlamsal anlam ve vurgulanmış özgün cümle gösterilir"
+        ],
+        "ja": [
+          "ホバー辞書とメインウィンドウ検索の両方に高精度な AI スペル修正機能を追加しました。明確な誤字を自動補正して修正チップと辞書定義を表示し、履歴には正しい単語のみを保存します",
+          "検索履歴を刷新し、単語ごとの重複統合・検索回数の表示・最新順の複数コンテキスト一覧に対応しました。重複する例文や意味を自動で統合し、履歴ピルのツールチップやアプリ名表示を省いてすっきりさせました",
+          "取得した文がすでに翻訳先の目標言語と同じ場合、不要な全文翻訳を省き、文脈に応じた意味とハイライト付きの原文のみを表示します"
+        ],
+        "ko": [
+          "호버 사전과 메인 창 검색 모두에 높은 신뢰도의 AI 철자 오타 교정 기능을 추가했습니다. 명백한 오타를 자동 교정해 교정 배지와 전체 사전 뜻을 표시하며, 기록에는 올바른 단어만 저장합니다",
+          "검색 기록을 단어별 중복 병합, 조회 횟수 표시, 최신순 다중 문맥 목록으로 업그레이드했습니다. 중복된 문장과 의미를 지능적으로 합치고 기록 알약의 호버 툴팁과 앱 이름 표시를 제거했습니다",
+          "캡처된 문장이 이미 목표 언어와 같은 경우 불필요한 문장 번역을 생략하고 문맥 의미와 강조된 원문만 깔끔하게 표시합니다"
+        ],
+        "es": [
+          "Se añadió corrección ortográfica con IA de alta confianza tanto en la captura al pasar el cursor como en la búsqueda de la ventana principal, mostrando una etiqueta de corrección con definiciones completas y guardando solo la palabra correcta en el historial",
+          "Se mejoró el historial con deduplicación por palabra, contador de consultas y listas cronológicas de contextos distintos que fusionan oraciones y significados repetidos, manteniendo las píldoras limpias sin tooltips ni nombres de aplicación",
+          "Se omiten las traducciones redundantes cuando la oración capturada ya está en el idioma de destino, mostrando únicamente el significado contextual y la oración original resaltada"
+        ],
+        "fr": [
+          "Ajout de la correction orthographique par IA à haute confiance pour le survol et la recherche dans la fenêtre principale, avec un badge de correction, les définitions complètes du dictionnaire et l'enregistrement du seul mot corrigé dans l'historique",
+          "Amélioration de l'historique avec déduplication par mot, compteur de consultations et liste chronologique des contextes distincts fusionnant les phrases et sens redondants, sans infobulles ni noms d'applications sur les pastilles",
+          "Suppression des traductions de phrases redondantes lorsque la phrase capturée est déjà dans votre langue cible, pour n'afficher que le sens contextuel et la phrase d'origine surlignée"
+        ],
+        "de": [
+          "Zuverlässige KI-Rechtschreibkorrektur für Hover-Abfragen und die Suche im Hauptfenster hinzugefügt: Zeigt ein Korrektur-Badge samt vollständigem Wörterbucheintrag an und speichert im Verlauf nur das korrigierte Wort",
+          "Verlauf mit Wort-Deduplizierung, Abfragezähler und chronologischen Kontextlisten verbessert, die doppelte Sätze und Bedeutungen intelligent zusammenführen, ohne störende Hover-Tooltips oder App-Namen auf den Verlaufs-Pills",
+          "Überflüssige Satzübersetzungen werden ausgeblendet, wenn der erfasste Satz bereits in der Zielsprache vorliegt – angezeigt werden nur die kontextbezogene Bedeutung und der hervorgehobene Originalsatz"
+        ],
+        "ru": [
+          "Добавлено высокоточное ИИ-исправление опечаток при наведении и в поиске главного окна: показывается метка исправления с полным словарным определением, а в истории сохраняется только правильное слово",
+          "Обновлена история поиска: объединение повторов по слову, счётчик просмотров и список разных контекстов от новых к старым с умным слиянием дублей, а также чистые теги истории без всплывающих подсказок и названий приложений",
+          "Если исходное предложение уже написано на вашем целевом языке, лишний перевод предложения скрывается — отображаются только контекстное значение и исходная фраза с подсветкой"
+        ],
+        "ar": [
+          "إضافة تصحيح إملائي بالذكاء الاصطناعي عالي الدقة لكل من الالتقاط بالتمرير والبحث في النافذة الرئيسية، مع عرض شارة التصحيح وتعريفات القاموس الكاملة وحفظ الكلمة الصحيحة فقط في السجل",
+          "ترقية سجل البحث بدمج الكلمات المكررة وعدّاد مرات البحث وقائمة سياقات متعددة مرتبة من الأحدث للأقدم تدمج الجمل والمعاني المتكررة بذكاء، مع إزالة التلميحات وأسماء التطبيقات من بطاقات السجل",
+          "إخفاء ترجمة الجملة غير الضرورية عندما تكون الجملة الملتقطة مكتوبة بالفعل بلغتك المستهدفة، مع الاكتفاء بعرض المعنى السياقي والجملة الأصلية المظللة"
+        ],
+        "pt": [
+          "Adicionada correção ortográfica por IA de alta confiança tanto na captura ao passar o cursor quanto na busca da janela principal, exibindo uma etiqueta de correção com definições completas e salvando apenas a palavra correta no histórico",
+          "Histórico aprimorado com deduplicação por palavra, contagem de consultas e lista de contextos distintos do mais recente ao mais antigo, mesclando frases e sentidos duplicados e removendo tooltips e nomes de aplicativos das pílulas",
+          "Traduções redundantes são ocultadas quando a frase capturada já está no seu idioma de destino, exibindo apenas o significado contextual e a frase original destacada"
+        ],
+        "it": [
+          "Aggiunta la correzione ortografica IA ad alta affidabilità sia nel passaggio del cursore sia nella ricerca dalla finestra principale, mostrando un badge di correzione con le definizioni complete e salvando nella cronologia solo la parola corretta",
+          "Cronologia migliorata con deduplicazione per parola, conteggio delle ricerche ed elenchi cronologici dei contesti distinti che uniscono frasi e significati duplicati, eliminando tooltip e nomi delle app dalle pillole",
+          "Omessa la traduzione ridondante della frase quando il testo acquisito è già nella lingua di destinazione, mostrando solo il significato contestuale e la frase originale evidenziata"
+        ]
+      }
+    },
+    {
       "version": "1.0.2",
       "date": "2026-12-11",
       "highlights": {

@@ -254,13 +254,17 @@ float measureLemmaChipWidth(IDWriteTextLayout* wordLayout) {
 
 void drawLemmaChip(ID2D1Factory* factory, ID2D1RenderTarget* rt, IDWriteFactory* dwrite,
                    const RectF& chipRect, IDWriteTextLayout* wordLayout, const std::wstring& wordText,
-                   bool isReturnArrow, bool hovered, const UiPalette& pal, bool dark, float alpha) {
+                   bool isReturnArrow, bool hovered, const UiPalette& pal, bool dark, float alpha, bool isTypoStyle) {
     if (!rt || !wordLayout || chipRect.empty() || alpha <= 0.01f) return;
 
+    const D2D1_COLOR_F baseBg = isTypoStyle ? pal.warningSoft : pal.lemmaBg;
+    const D2D1_COLOR_F baseBd = isTypoStyle ? pal.warningBorder : pal.lemmaBorder;
+    const D2D1_COLOR_F baseFg = isTypoStyle ? pal.warning : pal.lemmaText;
+
     ComPtr<ID2D1SolidColorBrush> bgBr, bdBr, fgBr;
-    rt->CreateSolidColorBrush(hovered ? withAlpha(pal.lemmaText, (dark ? 0.22f : 0.16f) * alpha) : withAlpha(pal.lemmaBg, alpha), &bgBr);
-    rt->CreateSolidColorBrush(hovered ? withAlpha(pal.lemmaText, (dark ? 0.55f : 0.45f) * alpha) : withAlpha(pal.lemmaBorder, alpha), &bdBr);
-    rt->CreateSolidColorBrush(withAlpha(pal.lemmaText, alpha), &fgBr);
+    rt->CreateSolidColorBrush(hovered ? withAlpha(baseFg, (dark ? 0.22f : 0.16f) * alpha) : withAlpha(baseBg, alpha), &bgBr);
+    rt->CreateSolidColorBrush(hovered ? withAlpha(baseFg, (dark ? 0.55f : 0.45f) * alpha) : withAlpha(baseBd, alpha), &bdBr);
+    rt->CreateSolidColorBrush(withAlpha(baseFg, alpha), &fgBr);
 
     D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(chipRect.left, chipRect.top, chipRect.right, chipRect.bottom),
                                              kRadiusPill, kRadiusPill);

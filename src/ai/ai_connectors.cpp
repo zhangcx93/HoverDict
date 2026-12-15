@@ -89,6 +89,7 @@ struct SchemaSpec { const char* name; const SchemaFieldSpec* fields; size_t coun
 const SchemaSpec* getSchemaSpec(AiJsonSchemaKind kind) {
     static constexpr SchemaFieldSpec kHoverFields[] = {
         { "word", SchemaFieldType::String },
+        { "typo_of", SchemaFieldType::String },
         { "phonetic", SchemaFieldType::String },
         { "lemma", SchemaFieldType::String },
         { "dict_def", SchemaFieldType::String },
@@ -101,6 +102,7 @@ const SchemaSpec* getSchemaSpec(AiJsonSchemaKind kind) {
     };
     static constexpr SchemaFieldSpec kWordFields[] = {
         { "word", SchemaFieldType::String },
+        { "typo_of", SchemaFieldType::String },
         { "phonetic", SchemaFieldType::String },
         { "lemma", SchemaFieldType::String },
         { "dict_def", SchemaFieldType::String },
@@ -118,9 +120,9 @@ const SchemaSpec* getSchemaSpec(AiJsonSchemaKind kind) {
     static constexpr SchemaFieldSpec kAlignFields[] = { { "a", SchemaFieldType::AlignmentArray } };
     static constexpr SchemaFieldSpec kPingFields[]  = { { "ok", SchemaFieldType::Boolean } };
 
-    static constexpr SchemaSpec kHover{ "hover_explain", kHoverFields, 10 };
-    static constexpr SchemaSpec kHoverFast{ "hover_explain_fast", kHoverFields, 9 };
-    static constexpr SchemaSpec kStage1{ "vision_stage1", kHoverFields, 7 };
+    static constexpr SchemaSpec kHover{ "hover_explain", kHoverFields, 11 };
+    static constexpr SchemaSpec kHoverFast{ "hover_explain_fast", kHoverFields, 10 };
+    static constexpr SchemaSpec kStage1{ "vision_stage1", kHoverFields, 8 };
     static constexpr SchemaSpec kWord{ "word_explain", kWordFields, std::size(kWordFields) };
     static constexpr SchemaSpec kSent{ "sentence_translate", kSentFields, std::size(kSentFields) };
     static constexpr SchemaSpec kAlign{ "word_align", kAlignFields, std::size(kAlignFields) };

@@ -113,20 +113,20 @@ void AppServices::attachOrchestrator(IScreenCapture* capture,
     lookup_.attach({
         capture, ocr, &cjkGlyphMatcher_, &dictMgr_, popup, wordHighlight, cfg,
         postUiEvent_,
-        [this, cfg](uint64_t reqId, const OcrHit& hit, const DictEntry& entry, const ScreenContext& ctx) {
+        [this, cfg](uint64_t reqId, const OcrHit& hit, const DictEntry& entry) {
             if (!cfg || !cfg->historyEnabled || !historyEnabled_) return;
-            if (uint64_t id = history_.recordHoverOffline(reqId, hit, entry, ctx, cfg->targetLanguage); id != 0) {
+            if (uint64_t id = history_.recordHoverOffline(reqId, hit, entry, cfg->targetLanguage); id != 0) {
                 saveHistoryAsync();
                 if (onHistoryUpdated_) onHistoryUpdated_(id, true);
             }
         },
-        [this, cfg](uint64_t reqId, const AiExplainResult& ai, const DictEntry* correctedDict, const ScreenContext& ctx) {
+        [this, cfg](uint64_t reqId, const AiExplainResult& ai, const DictEntry* correctedDict) {
             if (!cfg || !cfg->historyEnabled || !historyEnabled_) return;
-            const size_t beforeCnt = history_.size();
-            if (uint64_t id = history_.updateHoverAi(reqId, ai, correctedDict, ctx, cfg->targetLanguage); id != 0) {
+            const uint64_t prevTopId = history_.empty() ? 0 : history_.items().front().id;
+            if (uint64_t id = history_.updateHoverAi(reqId, ai, correctedDict, cfg->targetLanguage); id != 0) {
                 saveHistoryAsync();
-                const bool createdNew = (history_.size() > beforeCnt);
-                if (onHistoryUpdated_) onHistoryUpdated_(id, createdNew);
+                const bool movedToTop = (!history_.empty() && history_.items().front().id == id && id != prevTopId);
+                if (onHistoryUpdated_) onHistoryUpdated_(id, movedToTop);
             }
         },
         [this, cfg](uint64_t reqId, const std::vector<WordAlignment>& alignments) {
@@ -168,6 +168,16 @@ void AppServices::startWorkers() {
         } else {
             res = AiClient::explainOrTranslateText(job.cfgSnap, job.query, job.cancelFlag.get(), initPtr);
         }
+        TypoResolutionResult typoRes;
+        if (res.ok && initPtr && !res.typoOf.empty()) {
+            typoRes = resolveSpellingTypoCorrection(
+                job.query, initPtr, res, job.cfgSnap.targetLanguage,
+                [this](const std::string& w) { return dictMgr_.lookup(w); },
+                /*rewriteGeneratedSentence=*/true);
+            if (typoRes.applied) {
+                logInfo("Main UI spelling typo fix '" + typoRes.originalTypo + "' -> '" + typoRes.correctedWord + "'");
+            }
+        }
         if (res.ok && res.hasSentence()) {
             augmentWordAlignmentsWithDict(res.sentence, res.translation,
                 [this](const std::string& w) { return dictMgr_.lookup(w); }, res.alignments);
@@ -177,6 +187,11 @@ void AppServices::startWorkers() {
             auto payload = std::make_unique<AiPayload>();
             payload->requestId = job.reqId;
             payload->result = std::move(res);
+            if (typoRes.applied) {
+                payload->hasCorrectedDict = true;
+                payload->headwordReplaced = true;
+                payload->correctedDict = std::move(typoRes.correctedDict);
+            }
             UiEvent ev;
             ev.kind = UiEvent::Kind::MainAiResult;
             ev.ai = std::move(payload);
@@ -512,18 +527,25 @@ void AppServices::dispatchUiEvent(UiEvent ev, const AppConfig& cfg, const UiDisp
             if (ev.ai) {
                 DictEntry updatedDict;
                 const DictEntry* updatedPtr = nullptr;
-                if (ev.ai->result.ok && !ev.ai->result.word.empty() &&
-                    ev.ai->result.word.find(' ') == std::string::npos) {
+                if (ev.ai->hasCorrectedDict) {
+                    updatedPtr = &ev.ai->correctedDict;
+                } else if (ev.ai->result.ok && !ev.ai->result.word.empty() &&
+                           ev.ai->result.word.find(' ') == std::string::npos) {
                     updatedDict = dictMgr_.lookup(ev.ai->result.word);
                     applyAiDictionaryGaps(updatedDict, ev.ai->result, cfg.targetLanguage,
                                           [this](const std::string& w) { return dictMgr_.lookup(w); });
                     updatedPtr = &updatedDict;
                 }
-                if (cfg.historyEnabled && historyEnabled_ &&
-                    history_.updateManualAi(ev.ai->requestId, ev.ai->result, updatedPtr, cfg.targetLanguage) != 0) {
-                    saveHistoryAsync();
+                uint64_t resolvedHistId = 0;
+                if (cfg.historyEnabled && historyEnabled_) {
+                    resolvedHistId = history_.updateManualAi(ev.ai->requestId, ev.ai->result, updatedPtr, cfg.targetLanguage);
+                    if (resolvedHistId != 0) saveHistoryAsync();
                 }
-                if (cbs.onMainAiResult) cbs.onMainAiResult(ev.ai->requestId, ev.ai->result);
+                if (cbs.onMainAiResult) {
+                    cbs.onMainAiResult(ev.ai->requestId, ev.ai->result,
+                                       ev.ai->hasCorrectedDict ? &ev.ai->correctedDict : nullptr,
+                                       resolvedHistId);
+                }
             }
             break;
         case UiEvent::Kind::AiStatus:

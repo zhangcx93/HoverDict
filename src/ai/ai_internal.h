@@ -281,7 +281,8 @@ std::string buildSentenceCleanupPromptRule(bool hasImage);
 std::string buildAlignmentPromptRule(bool withInSentence);
 std::string buildDictGapPromptRule(const std::string& targetLang);
 std::string formatDictGapHintForPrompt(const DictEntry* initialDict, const std::string& word,
-                                       bool ocrLowConfidence = false);
+                                       bool ocrLowConfidence = false,
+                                       bool isStandaloneSearch = false);
 std::string sanitizeAiDictDef(const std::string& rawDef);
 std::string buildSourceHintLine(const AppConfig& cfg);
 std::string buildVisionUserPrompt(const std::string& lead,

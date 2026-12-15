@@ -5,7 +5,116 @@
 #include "dict/phonetic_utils.h"
 #include "ocr/sentence_extractor.h"
 
+#include <unordered_set>
+
 namespace hoverdict {
+
+namespace {
+
+bool hasNonAsciiLatinDiacritic(const std::string& s) {
+    for (size_t pos = 0; pos < s.size(); ) {
+        const uint32_t cp = decodeUtf8Codepoint(s, pos);
+        if ((cp >= 0x00C0 && cp <= 0x024F) || (cp >= 0x1E00 && cp <= 0x1EFF)) return true;
+    }
+    return false;
+}
+
+bool containsEnoughEnglishFunctionWords(const std::string& s) {
+    static const std::unordered_set<std::string> kEnStop = {
+        "the", "and", "of", "to", "in", "is", "are", "was", "were", "that",
+        "with", "for", "from", "have", "has", "had", "this", "not", "they",
+        "which", "their", "would", "about", "been", "into", "there", "after",
+        "also", "being", "through", "between", "while", "should", "could",
+        "without", "where", "when", "because", "before", "under", "across"
+    };
+    std::string low = toLowerAscii(s);
+    std::unordered_set<std::string> seen;
+    std::string tok;
+    for (size_t i = 0; i <= low.size(); ++i) {
+        char c = (i < low.size()) ? low[i] : ' ';
+        if (c >= 'a' && c <= 'z') {
+            tok.push_back(c);
+        } else if (!tok.empty()) {
+            if (kEnStop.find(tok) != kEnStop.end()) seen.insert(tok);
+            tok.clear();
+        }
+    }
+    return seen.size() >= 2;
+}
+
+bool isSameScriptNearEcho(const std::string& a, const std::string& b) {
+    if (a.empty() || b.empty()) return false;
+    const std::string la = toLowerUtf8(trimAscii(a), hasTurkishSpecificChars(a));
+    const std::string lb = toLowerUtf8(trimAscii(b), hasTurkishSpecificChars(b));
+    if (la == lb) return true;
+
+    auto extractTokens = [](const std::string& s) {
+        std::unordered_set<std::string> toks;
+        std::string cur;
+        for (size_t pos = 0; pos < s.size(); ) {
+            const size_t b0 = pos;
+            const uint32_t cp = decodeUtf8Codepoint(s, pos);
+            if (isCjkIdeographCp(cp) || isKanaCp(cp) || isHangulCp(cp)) {
+                if (!cur.empty()) { toks.insert(cur); cur.clear(); }
+                toks.insert(s.substr(b0, pos - b0));
+            } else if (isUnicodeLetterCp(cp) || (cp >= '0' && cp <= '9')) {
+                cur.append(s, b0, pos - b0);
+            } else if (!cur.empty()) {
+                toks.insert(cur);
+                cur.clear();
+            }
+        }
+        if (!cur.empty()) toks.insert(cur);
+        return toks;
+    };
+    auto ta = extractTokens(la);
+    auto tb = extractTokens(lb);
+    if (ta.empty() || tb.empty()) return false;
+    size_t inter = 0;
+    for (const auto& t : ta) if (tb.find(t) != tb.end()) ++inter;
+    const size_t uni = ta.size() + tb.size() - inter;
+    return uni > 0 && (inter * 100 >= uni * 72);
+}
+
+} // namespace
+
+bool sentenceMatchesTargetLanguage(const std::string& sentence,
+                                   const std::string& targetLang,
+                                   const std::string& translation) {
+    if (sentence.empty() || targetLang.empty()) return false;
+    const std::string low = toLowerAscii(targetLang);
+    const ScriptCounts sc = countScriptsUtf8(sentence);
+    const int total = sc.cjkAll() + sc.latin + sc.cyrillic + sc.arabic + sc.greek;
+    if (total <= 0) return false;
+
+    if (isChineseTargetLanguage(targetLang)) {
+        // Weight each Han ideograph 3x vs alphabetic letters so Chinese sentences with inline English terms match cleanly
+        const int nonHan = total - sc.cjk;
+        if (sc.cjk >= 3 && sc.kana == 0 && sc.hangul == 0 && sc.cjk * 3 >= nonHan) return true;
+    } else if (low.find("japanese") != std::string::npos) {
+        const int jp = sc.kana + sc.cjk;
+        if (sc.kana >= 2 && jp * 3 >= (total - jp)) return true;
+    } else if (low.find("korean") != std::string::npos) {
+        const int ko = sc.hangul + sc.cjk;
+        if (sc.hangul >= 2 && ko * 3 >= (total - ko)) return true;
+    } else if (low.find("russian") != std::string::npos) {
+        if (sc.cyrillic >= 3 && sc.cyrillic * 2 >= total) return true;
+    } else if (low.find("arabic") != std::string::npos) {
+        if (sc.arabic >= 3 && sc.arabic * 2 >= total) return true;
+    } else if (low.find("turkish") != std::string::npos) {
+        if (sc.latin * 2 >= total && hasTurkishSpecificChars(sentence)) return true;
+    } else if (low.find("english") != std::string::npos) {
+        if (sc.latin * 5 >= total * 4 && !hasTurkishSpecificChars(sentence) &&
+            !hasNonAsciiLatinDiacritic(sentence) && containsEnoughEnglishFunctionWords(sentence)) {
+            return true;
+        }
+    }
+
+    if (!translation.empty() && isSameScriptNearEcho(sentence, translation)) {
+        return true;
+    }
+    return false;
+}
 
 namespace ai_detail {
 
@@ -534,6 +643,8 @@ LlmJsonParseStatus parseAiExplainJsonDetailed(const std::string& rawLlm,
     bool hasWordField = obj.has("word") && obj.get("word").isString();
     std::string rawWord = hasWordField ? obj.get("word").asString() : ocrHit.word;
     std::string word = sanitizeAiWord(rawWord);
+    std::string rawTypoOf = obj.get("typo_of").isString() ? obj.get("typo_of").asString() : "";
+    std::string typoOf = sanitizeAiWord(rawTypoOf);
     std::string rawPhonetic = obj.get("phonetic").isString() ? trimAscii(obj.get("phonetic").asString()) : "";
     std::string rawLemma = obj.get("lemma").isString() ? trimAscii(obj.get("lemma").asString()) : "";
     std::string rawDictDef = obj.get("dict_def").isString() ? obj.get("dict_def").asString() : "";
@@ -569,8 +680,22 @@ LlmJsonParseStatus parseAiExplainJsonDetailed(const std::string& rawLlm,
     else if (hasWordField && trimAscii(rawWord).empty() && ocrHit.word.empty()) out.word.clear();
     else out.word = ocrHit.word;
 
+    if (!typoOf.empty() && !out.word.empty()) {
+        const bool trMode = hasTurkishSpecificChars(typoOf) || hasTurkishSpecificChars(out.word);
+        if (toLowerUtf8(typoOf, trMode) == toLowerUtf8(out.word, trMode)) typoOf.clear();
+    }
+    out.typoOf = std::move(typoOf);
+
+    const std::string plainSentPreview = trimAscii(parseHighlightMarkers(sent).text);
+    // For hover typo fixes, the screen's verbatim sentence contains `typoOf` (e.g. "大家大喊 [[Juestic]]！");
+    // for Main UI word searches, the AI-generated example sentence uses the corrected `word` (e.g. "maintains [[homeostasis]]").
+    const std::string sentenceTargetWord =
+        (!out.typoOf.empty() && !plainSentPreview.empty() &&
+         !containsWholeWordUnicode(plainSentPreview, out.word) &&
+         containsWholeWordUnicode(plainSentPreview, out.typoOf))
+            ? out.typoOf : out.word;
     bool suppressSentence = (hasInSentenceField && !inSentence) || sent.empty() ||
-        (!out.word.empty() && !textLooksLikeSentenceContext(trimAscii(parseHighlightMarkers(sent).text), out.word, false));
+        (!sentenceTargetWord.empty() && !textLooksLikeSentenceContext(plainSentPreview, sentenceTargetWord, false));
     if (suppressSentence) {
         if (ctx.empty() && !trans.empty()) ctx = trimAscii(parseHighlightMarkers(trans).text);
         sent.clear();
@@ -597,7 +722,7 @@ LlmJsonParseStatus parseAiExplainJsonDetailed(const std::string& rawLlm,
     if (!sent.empty()) {
         if (sent.find("[[") != std::string::npos) {
             out.sentence = parseHighlightMarkers(sent);
-            if (out.sentence.highlights.size() == 1 && !out.word.empty()) {
+            if (out.sentence.highlights.size() == 1 && !sentenceTargetWord.empty() && out.typoOf.empty()) {
                 size_t dummyS = 0, dummyL = 0;
                 if (!findWordSpanUnicode(out.sentence.text, out.word, false, dummyS, dummyL)) {
                     const auto& sp = out.sentence.highlights[0];
@@ -607,30 +732,31 @@ LlmJsonParseStatus parseAiExplainJsonDetailed(const std::string& rawLlm,
                     }
                 }
             }
-            if (!out.word.empty() && !out.sentence.highlights.empty()) {
+            const std::string& activeSentWord = sentenceTargetWord;
+            if (!activeSentWord.empty() && !out.sentence.highlights.empty()) {
                 const auto& sp = out.sentence.highlights[0];
                 std::string hlTok = (sp.start + sp.length <= out.sentence.text.size())
                     ? out.sentence.text.substr(sp.start, sp.length) : "";
                 std::string kHl = buildCompactNormalizedKey(hlTok, false);
-                std::string kW = buildCompactNormalizedKey(out.word, false);
+                std::string kW = buildCompactNormalizedKey(activeSentWord, false);
                 bool matchesWord = (!kHl.empty() && !kW.empty()) &&
                     (kHl == kW || isLemmaOfToken(kW, kHl) || isLemmaOfToken(kHl, kW) ||
                      (countUtf8Codepoints(kW) >= 3 && kHl.size() > kW.size() && kHl.compare(0, kW.size(), kW) == 0));
                 if (!matchesWord || out.sentence.highlights.size() > 1) {
-                    auto reHl = highlightWordInSentence(out.sentence.text, out.word, ocrRelPos);
+                    auto reHl = highlightWordInSentence(out.sentence.text, activeSentWord, ocrRelPos);
                     if (!reHl.highlights.empty()) out.sentence = std::move(reHl);
                 }
             }
-            if (out.sentence.highlights.empty() && !out.word.empty()) {
-                out.sentence = highlightWordInSentence(out.sentence.text, out.word, ocrRelPos);
+            if (out.sentence.highlights.empty() && !activeSentWord.empty()) {
+                out.sentence = highlightWordInSentence(out.sentence.text, activeSentWord, ocrRelPos);
             }
         } else {
-            out.sentence = highlightWordInSentence(sent, out.word, ocrRelPos);
+            out.sentence = highlightWordInSentence(sent, sentenceTargetWord, ocrRelPos);
         }
 
         const bool isSyntheticMainWord = (!ocrHit.word.empty() && ocrHit.sentence == ocrHit.word &&
                                           toLowerUtf8(out.word) == toLowerUtf8(ocrHit.word));
-        if (!isSyntheticMainWord && !out.word.empty() && out.sentence.highlights.size() == 1 &&
+        if (out.typoOf.empty() && !isSyntheticMainWord && !out.word.empty() && out.sentence.highlights.size() == 1 &&
             !containsWholeWordUnicode(out.sentence.text, out.word)) {
             const auto& sp = out.sentence.highlights[0];
             if (sp.start + sp.length <= out.sentence.text.size()) {
@@ -649,8 +775,9 @@ LlmJsonParseStatus parseAiExplainJsonDetailed(const std::string& rawLlm,
     if (!trans.empty()) {
         out.translation = parseHighlightMarkers(trans);
         const double srcRelPos = computeHighlightRelPos(out.sentence, ocrRelPos);
-        if (hlTrans.empty() && !rawAlignPairs.empty() && !out.word.empty()) {
-            hlTrans = findAlignedTargetHintForWord(out.sentence, out.word, rawAlignPairs);
+        const std::string& alignLookupWord = sentenceTargetWord;
+        if (hlTrans.empty() && !rawAlignPairs.empty() && !alignLookupWord.empty()) {
+            hlTrans = findAlignedTargetHintForWord(out.sentence, alignLookupWord, rawAlignPairs);
         }
         reconcileTranslationHighlight(out.translation, hlTrans, ctx, out.word, srcRelPos);
     }

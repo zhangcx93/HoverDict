@@ -669,6 +669,74 @@ void runVisualContextAndPaperChecks(QaAppContext& ctx, Reporter& rep, const std:
                   " [" + alignPreview + "] | tr='" + ct + "'");
     }
 
+    // (9) High-confidence spelling typo fix ('Juestic' -> 'justice') + same-language sentence translation suppression
+    if (healthy) {
+        OcrHit typoHit;
+        typoHit.found = true;
+        typoHit.word = "Juestic";
+        typoHit.rawToken = "Juestic";
+        typoHit.hasSentenceContext = true;
+        typoHit.sentence =
+            "\xE4\xB8\x8D\xE7\x9F\xA5\xE9\x81\x93\xE6\x80\x8E\xE4\xB9\x88\xE6\x89\xBE\xE6\x9D\xA5\xE7\x9A\x84\xEF\xBC\x8C"
+            "\xE8\xAE\xB2\xE7\x9A\x84\xE4\xB8\x8D\xE7\x9F\xA5\xE6\x89\x80\xE4\xBA\x91\xEF\xBC\x8C"
+            "\xE5\xA4\xA7\xE5\xAE\xB6\xE5\xA4\xA7\xE5\x96\x8A Juestic\xEF\xBC\x81"
+            "\xE8\xA2\xAB\xE8\xBD\xB0\xE4\xB8\x8B\xE5\x8E\xBB\xE4\xBA\x86\xE3\x80\x82";
+        typoHit.wordOffsetInSentence = typoHit.sentence.find("Juestic");
+        typoHit.wordLenInSentence = std::string("Juestic").size();
+
+        ScreenContext zhCtx;
+        zhCtx.surfaceKind = "window";
+        zhCtx.windowTitle = "Discussion - Google Chrome";
+        zhCtx.processName = "chrome.exe";
+
+        AppConfig c = ctx.cfg;
+        c.uiLanguage = "zh-Hans";
+        c.sourceLanguages = { "en", "zh" };
+        c.targetLanguage = "Simplified Chinese";
+        c.theme = "dark";
+
+        DictEntry missDict = ctx.dictMgr.lookup("Juestic");
+        if (!missDict.found) {
+            missDict.headword = "Juestic";
+            missDict.queriedWord = "Juestic";
+        }
+
+        const std::vector<uint8_t> noImg;
+        AiExplainResult typoAi = AiClient::explainAndTranslate(c, typoHit, noImg, nullptr, &zhCtx, &missDict);
+        TypoResolutionResult typoRes = resolveSpellingTypoCorrection(
+            typoHit.word, &missDict, typoAi, c.targetLanguage,
+            [&](const std::string& w) { return ctx.dictMgr.lookup(w); }, false);
+        const bool typoValid = typoRes.applied;
+
+        CapturedImage dummyImg;
+        dummyImg.dpi = 96;
+        dummyImg.cursorX = 320;
+        dummyImg.cursorY = 240;
+        dummyImg.monitorRect = { 0, 0, 1920, 1080 };
+        dummyImg.workRect = { 0, 0, 1920, 1040 };
+        ctx.popup.showOffline(48, missDict, typoHit, dummyImg, c, true);
+        ctx.popup.applyAiResult(48, typoAi, typoValid ? &typoRes.correctedDict : nullptr);
+        ctx.popup.finishAnimationsNow();
+        const bool hasTypoChip = ctx.popup.hasVisibleTypoChip();
+        const std::string shownHw = ctx.popup.displayedHeadword();
+        const std::string shownTypoOrig = ctx.popup.displayedTypoOriginal();
+        ctx.popup.saveCardSnapshotPng(outDir + L"\\qa_48_typo_same_lang_dark.png", 0x181C26);
+        ctx.popup.hide();
+
+        const bool sameLangOmitted = !typoAi.sentence.text.empty() &&
+                                     typoAi.translation.text.empty() &&
+                                     typoAi.alignments.empty();
+        rep.check("High-confidence spelling typo fix ('Juestic' -> 'justice') + same-language no-translation",
+                  !missDict.found && typoAi.ok && typoValid &&
+                  toLowerAscii(typoAi.word) == "justice" &&
+                  hasTypoChip && toLowerAscii(shownHw) == "justice" && shownTypoOrig == "Juestic" &&
+                  sameLangOmitted,
+                  "aiWord='" + typoAi.word + "' typoOf='" + typoAi.typoOf + "'" +
+                  " chip=" + std::to_string(hasTypoChip) + " shown='" + shownHw + "'<-'" + shownTypoOrig + "'" +
+                  " sent='" + typoAi.sentence.text + "' tr='" + typoAi.translation.text + "'" +
+                  " align=" + std::to_string(typoAi.alignments.size()));
+    }
+
     DestroyWindow(ctxWnd);
     pumpMessages(50);
 }

@@ -393,8 +393,6 @@ static constexpr ZhOverride kZhTable[] = {
     { StrId::MenuBringAllToFront, "前置全部窗口", "將此程式所有視窗移至最前" },
     { StrId::MainHistoryClear, "清空", "清除" },
     { StrId::MainHistoryDeleteTip, "从历史中删除", "從歷史紀錄中刪除" },
-    { StrId::MainPickedFromFmt, "取词于 {0}", "取詞於 {0}" },
-    { StrId::MainManualSearchTag, "手动查询", "手動查詢" },
     { StrId::MainGenerateAiBtn, "生成 AI 语境释义", "產生 AI 語境釋義" },
     { StrId::MainCapturedContext, "取词原句", "取詞原句" },
     { StrId::MainTimeJustNow, "刚刚", "剛剛" },
@@ -453,6 +451,9 @@ static constexpr ZhOverride kZhTable[] = {
     { StrId::SetSecAboutChangelog, "更新日志", "更新日誌" },
     { StrId::SetAboutChangelogEmpty, "暂无更新日志。", "暫無更新日誌。" },
     { StrId::TrayCheckUpdates, "检查更新...", "檢查更新..." },
+    { StrId::MainLookupCountOnce, "已查 1 次", "已查 1 次" },
+    { StrId::MainLookupCountFmt, "已查 {0} 次", "已查 {0} 次" },
+    { StrId::PopupTypoChipFmt, "纠错: {0}", "糾錯: {0}" },
 };
 
 const ZhOverride* zhTableData() { return kZhTable; }

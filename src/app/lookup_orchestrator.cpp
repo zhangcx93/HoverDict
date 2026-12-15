@@ -149,10 +149,11 @@ void LookupOrchestrator::publishAiAndAlignments(
     std::unique_ptr<AiPayload> aip, AiExplainResult&& aiRes,
     const std::function<DictEntry(const std::string&)>& dictLookupFn,
     const std::atomic<bool>* cancelFlag) {
-    if (aiRes.hasSentence()) {
+    const bool hasTrans = !aiRes.sentence.text.empty() && !aiRes.translation.text.empty();
+    if (hasTrans) {
         augmentWordAlignmentsWithDict(aiRes.sentence, aiRes.translation, dictLookupFn, aiRes.alignments);
     }
-    const bool runPhase2Align = !isCloud && aiRes.hasSentence();
+    const bool runPhase2Align = !isCloud && hasTrans;
     HighlightedText sentSnap = runPhase2Align ? aiRes.sentence : HighlightedText{};
     HighlightedText transSnap = runPhase2Align ? aiRes.translation : HighlightedText{};
     aip->result = std::move(aiRes);
@@ -352,8 +353,6 @@ void LookupOrchestrator::handleParagraphDone(uint64_t reqId, bool ok,
 
 void LookupOrchestrator::presentOfflinePayload(const OfflinePayload& p) {
     const AppConfig& cfg = *deps_.cfg;
-    activePickReqId_ = p.requestId;
-    activePickCtx_ = p.capInfo.context;
     if (p.isVisionFallbackPending) {
         deps_.wordHighlight->hideImmediate();
         deps_.popup->showVisionFallbackPending(p.requestId, p.capInfo, cfg);
@@ -371,7 +370,7 @@ void LookupOrchestrator::presentOfflinePayload(const OfflinePayload& p) {
     }
     deps_.popup->showOffline(p.requestId, p.entry, p.ocrHit, p.capInfo, cfg, p.aiPending);
     if (deps_.onHistoryOffline) {
-        deps_.onHistoryOffline(p.requestId, p.ocrHit, p.entry, p.capInfo.context);
+        deps_.onHistoryOffline(p.requestId, p.ocrHit, p.entry);
     }
     if (cfg.autoReadOnHover) deps_.popup->speakWord();
 }
@@ -388,9 +387,7 @@ void LookupOrchestrator::applyAiPayload(const AiPayload& p) {
     }
     deps_.popup->applyAiResult(p.requestId, p.result, p.hasCorrectedDict ? &p.correctedDict : nullptr);
     if (deps_.onHistoryAi) {
-        const ScreenContext emptyCtx{};
-        const ScreenContext& ctx = (p.requestId == activePickReqId_) ? activePickCtx_ : emptyCtx;
-        deps_.onHistoryAi(p.requestId, p.result, p.hasCorrectedDict ? &p.correctedDict : nullptr, ctx);
+        deps_.onHistoryAi(p.requestId, p.result, p.hasCorrectedDict ? &p.correctedDict : nullptr);
     }
     if (p.headwordReplaced && deps_.cfg->autoReadOnHover) deps_.popup->speakWord();
 }
@@ -510,8 +507,16 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
             aip->requestId = reqId;
             aip->hasCorrectedDict = true;
             aip->headwordReplaced = true;
-            aip->correctedDict = lookupOrPlaceholder(*deps_.dictMgr, cleanWord);
-            applyAiDictionaryGaps(aip->correctedDict, aiRes, cfgSnap.targetLanguage, dictLookupFn);
+            TypoResolutionResult typoRes = resolveSpellingTypoCorrection(
+                "", nullptr, aiRes, cfgSnap.targetLanguage, dictLookupFn, false);
+            if (typoRes.applied) {
+                cleanWord = typoRes.correctedWord;
+                aip->correctedDict = std::move(typoRes.correctedDict);
+                logInfo("AI vision spelling typo fix '" + typoRes.originalTypo + "' -> '" + cleanWord + "'");
+            } else {
+                aip->correctedDict = lookupOrPlaceholder(*deps_.dictMgr, cleanWord);
+                applyAiDictionaryGaps(aip->correctedDict, aiRes, cfgSnap.targetLanguage, dictLookupFn);
+            }
             WordLocateHint locHint;
             if (cjkMatch.valid && !cjkMatch.glyphScreenRect.empty()) {
                 locHint.knownCharRect = cjkMatch.glyphScreenRect;
@@ -520,9 +525,10 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
                     locHint.knownText = cjkMatch.topCharUtf8;
                 }
             }
-            attachSentenceContextToLocateHint(aiRes.sentence, cleanWord, locHint);
+            const std::string& locateWord = !aiRes.typoOf.empty() ? aiRes.typoOf : cleanWord;
+            attachSentenceContextToLocateHint(aiRes.sentence, locateWord, locHint);
             locHint.allowSyntheticFallback = true;
-            populateAiWordHighlightUpdate(*aip, img, locateWordRectAtCursor(img, cleanWord, locHint));
+            populateAiWordHighlightUpdate(*aip, img, locateWordRectAtCursor(img, locateWord, locHint));
             publishAiAndAlignments(reqId, cfgSnap, isCloud, std::move(aip), std::move(aiRes),
                                    dictLookupFn, cancelFlag.get());
         } else {
@@ -621,7 +627,17 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
 
     auto aip = std::make_unique<AiPayload>();
     aip->requestId = reqId;
-    if (shouldReplaceOcrWordWithAiWord(hit.word, initialDict, aiRes.word, aiRes.sentence.text)) {
+
+    TypoResolutionResult typoRes = resolveSpellingTypoCorrection(
+        hit.word, &initialDict, aiRes, cfgSnap.targetLanguage, dictLookupFn, false);
+    if (typoRes.applied) {
+        logInfo("AI spelling typo fix '" + typoRes.originalTypo + "' -> '" + typoRes.correctedWord + "'" +
+                (typoRes.correctedDict.found ? " (dict hit)" : ""));
+        aip->hasCorrectedDict = true;
+        aip->headwordReplaced = true;
+        aip->correctedDict = std::move(typoRes.correctedDict);
+    } else if (!typoRes.rejectedForInput &&
+               shouldReplaceOcrWordWithAiWord(hit.word, initialDict, aiRes.word, aiRes.sentence.text)) {
         std::string corrected = sanitizeAiWord(aiRes.word);
         aiRes.word = corrected;
         DictEntry correctedEntry = lookupOrPlaceholder(*deps_.dictMgr, corrected);

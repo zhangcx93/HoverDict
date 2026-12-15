@@ -75,7 +75,9 @@ public:
     std::string displayedHeadword() const { return dict_.headword.empty() ? dict_.queriedWord : dict_.headword; }
     std::string displayedPhonetic() const;
     std::string displayedLemma() const { return dict_.lemma; }
+    std::string displayedTypoOriginal() const { return dict_.typoOriginal; }
     bool hasVisibleLemmaChip() const { return layLemma_ != nullptr && !lemmaChipRect_.empty(); }
+    bool hasVisibleTypoChip() const { return lemmaChipIsTypo_ && hasVisibleLemmaChip(); }
     RectF sentenceSpeakerRectDip() const { return sentenceSpeakerBtn_; }
     RectF pinButtonRectDip() const { return pinBtn_; }
     float sentenceBoxTopDip() const { return sentenceBoxY_; }
@@ -176,6 +178,7 @@ private:
     RectF headwordRect_{}, lemmaChipRect_{}, wordSpeakerBtn_{}, sentenceSpeakerBtn_{}, pinBtn_{};
     std::wstring lemmaChipWord_;
     bool lemmaChipClickable_ = false;
+    bool lemmaChipIsTypo_ = false;
     bool hoverWordSpeaker_ = false, hoverSentenceSpeaker_ = false;
     bool hoverHeadword_ = false, hoverLemma_ = false, hoverPin_ = false;
     int hoveredToggleBlock_ = -1;

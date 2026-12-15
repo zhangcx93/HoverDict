@@ -120,6 +120,87 @@ void testHighlightAndLlmParsing() {
         "suggesting that representations within L5 neurons could change."));
     EXPECT_TRUE(shouldReplaceOcrWordWithAiWord("reader", foundSimple, "render",
         "The GPU can render frames smoothly."));
+
+    // Spelling typo correction strict guards & JSON parsing
+    DictEntry justiceDict; justiceDict.found = true; justiceDict.headword = "justice";
+    DictEntry receiveDict; receiveDict.found = true; receiveDict.headword = "receive";
+    DictEntry stericDict; stericDict.found = true; stericDict.headword = "steric";
+    DictEntry staticDict; staticDict.found = true; staticDict.headword = "static";
+    EXPECT_TRUE(isValidSpellingTypoCorrection("Juestic", missingDict, "Juestic", "justice", justiceDict));
+    EXPECT_TRUE(isValidSpellingTypoCorrection("recieve", missingDict, "recieve", "receive", receiveDict));
+    EXPECT_TRUE(!isValidSpellingTypoCorrection("steric", stericDict, "steric", "static", staticDict)); // Found in dict -> blocked!
+    EXPECT_TRUE(!isValidSpellingTypoCorrection("Juestic", missingDict, "Juestic", "notawordxyz", missingDict)); // Target missing from dict -> blocked!
+    EXPECT_TRUE(!isValidSpellingTypoCorrection("iGluSnFR3", missingDict, "iGluSnFR3", "justice", justiceDict)); // Code/numeric ID -> blocked!
+    EXPECT_TRUE(!isValidSpellingTypoCorrection("CortexNet", missingDict, "CortexNet", "justice", justiceDict)); // Mixed-case ID -> blocked!
+    EXPECT_TRUE(!isValidSpellingTypoCorrection("foo", missingDict, "Juestic", "justice", justiceDict)); // Mismatched OCR word -> blocked!
+    EXPECT_TRUE(!isValidSpellingTypoCorrection("xyzabc", missingDict, "xyzabc", "justice", justiceDict)); // Edit distance too high -> blocked!
+
+    OcrHit typoHit; typoHit.found = true; typoHit.word = "Juestic"; typoHit.hasSentenceContext = true;
+    typoHit.sentence = "\xE5\xA4\xA7\xE5\xAE\xB6\xE5\xA4\xA7\xE5\x96\x8A Juestic\xEF\xBC\x81\xE8\xA2\xAB\xE8\xBD\xB0\xE4\xB8\x8B\xE5\x8E\xBB\xE4\xBA\x86\xE3\x80\x82";
+    AiExplainResult typoRes;
+    EXPECT_TRUE(parseAiExplainJson(
+        R"({"word":"justice","typo_of":"Juestic","phonetic":"dʒʌstɪs","lemma":"","dict_def":"","context_meaning":"正义","in_sentence":true,"sentence":"大家大喊 [[Juestic]]！被轰下去了。","translation":"","highlight_in_translation":"","alignments":[]})",
+        typoHit, typoRes));
+    EXPECT_EQ(typoRes.word, std::string("justice"));
+    EXPECT_EQ(typoRes.typoOf, std::string("Juestic"));
+    EXPECT_EQ(extractFirstHl(typoRes.sentence), std::string("Juestic"));
+    EXPECT_TRUE(typoRes.translation.text.empty());
+
+    // Formal Main UI spelling typo resolution ('homeostacis' -> 'homeostasis') + stray typo rewrite in generated example
+    DictEntry homeoDict; homeoDict.found = true; homeoDict.headword = "homeostasis"; homeoDict.phonetic = "ˌhəʊmiəʊˈsteɪsɪs";
+    homeoDict.senses.push_back({ "n.", "\xE4\xBD\x93\xE5\x86\x85\xE5\xB9\xB3\xE8\xA1\xA1", "" });
+    auto mockTypoLookup = [&](const std::string& w) -> DictEntry {
+        std::string lo = toLowerAscii(w);
+        if (lo == "homeostasis") return homeoDict;
+        if (lo == "justice") return justiceDict;
+        return DictEntry{};
+    };
+    {
+        OcrHit mainHit; mainHit.word = "homeostacis"; mainHit.sentence = "";
+        AiExplainResult mainAi;
+        EXPECT_TRUE(parseAiExplainJson(
+            R"({"word":"homeostasis","typo_of":"homeostacis","phonetic":"","lemma":"","dict_def":"","context_meaning":"体内平衡；稳态","sentence":"The human body maintains [[homeostasis]] carefully.","translation":"人体谨慎地维持[[稳态]]。","highlight_in_translation":"稳态","alignments":[{"s":"body","t":"人体"},{"s":"maintains","t":"维持"},{"s":"homeostasis","t":"稳态"}]})",
+            mainHit, mainAi));
+        EXPECT_EQ(mainAi.word, std::string("homeostasis"));
+        EXPECT_EQ(mainAi.typoOf, std::string("homeostacis"));
+        EXPECT_EQ(extractFirstHl(mainAi.sentence), std::string("homeostasis"));
+        EXPECT_EQ(extractFirstHl(mainAi.translation), std::string("\xE7\xA8\xB3\xE6\x80\x81"));
+
+        // Even if an LLM accidentally kept 'homeostacis' inside a generated example sentence,
+        // resolveSpellingTypoCorrection(rewriteGeneratedSentence=true) sanitizes it to 'homeostasis'!
+        AiExplainResult strayAi = mainAi;
+        strayAi.sentence = highlightWordInSentence("The human body maintains homeostacis carefully.", "homeostacis");
+        strayAi.alignments = resolveWordAlignments(strayAi.sentence, strayAi.translation,
+            { { "body", "\xE4\xBA\xBA\xE4\xBD\x93" }, { "maintains", "\xE7\xBB\xB4\xE6\x8C\x81" }, { "homeostacis", "\xE7\xA8\xB3\xE6\x80\x81" } });
+        TypoResolutionResult resolved = resolveSpellingTypoCorrection(
+            "homeostacis", &missingDict, strayAi, "Simplified Chinese", mockTypoLookup, true);
+        EXPECT_TRUE(resolved.applied);
+        EXPECT_EQ(resolved.originalTypo, std::string("homeostacis"));
+        EXPECT_EQ(resolved.correctedWord, std::string("homeostasis"));
+        EXPECT_EQ(resolved.correctedDict.typoOriginal, std::string("homeostacis"));
+        EXPECT_EQ(strayAi.word, std::string("homeostasis"));
+        EXPECT_TRUE(strayAi.sentence.text.find("homeostacis") == std::string::npos);
+        EXPECT_TRUE(strayAi.sentence.text.find("homeostasis") != std::string::npos);
+        EXPECT_EQ(extractFirstHl(strayAi.sentence), std::string("homeostasis"));
+        EXPECT_EQ(strayAi.alignments.size(), static_cast<size_t>(3));
+    }
+
+    // Same-language sentence translation suppression detection
+    EXPECT_TRUE(sentenceMatchesTargetLanguage(
+        "\xE4\xB8\x8D\xE7\x9F\xA5\xE9\x81\x93\xE6\x80\x8E\xE4\xB9\x88\xE6\x89\xBE\xE6\x9D\xA5\xE7\x9A\x84\xEF\xBC\x8C\xE5\xA4\xA7\xE5\xAE\xB6\xE5\xA4\xA7\xE5\x96\x8A Juestic\xEF\xBC\x81\xE8\xA2\xAB\xE8\xBD\xB0\xE4\xB8\x8B\xE5\x8E\xBB\xE4\xBA\x86\xE3\x80\x82",
+        "Simplified Chinese"));
+    EXPECT_TRUE(sentenceMatchesTargetLanguage(
+        "\xE8\xBF\x99\xE6\xAE\xB5\xE5\x8E\x86\xE5\x8F\xB2\xE4\xB9\x9F\xE9\x80\x9A\xE8\xBF\x87\xE8\x91\x97\xE5\x90\x8D\xE7\x9A\x84\xE3\x80\x8A" "Bayeux Tapestry\xE3\x80\x8B\xE6\xB5\x81\xE4\xBC\xA0\xE8\x87\xB3\xE4\xBB\x8A\xE3\x80\x82",
+        "Simplified Chinese"));
+    EXPECT_TRUE(!sentenceMatchesTargetLanguage("The ephemeral beauty of cherry blossoms fades within days.", "Simplified Chinese"));
+    EXPECT_TRUE(!sentenceMatchesTargetLanguage("result = dictMgr_.compute_\xE6\xA2\xAF\xE5\xBA\xA6(loss_tensor);", "Simplified Chinese"));
+    EXPECT_TRUE(sentenceMatchesTargetLanguage("The ephemeral beauty of cherry blossoms fades within days.", "English"));
+    EXPECT_TRUE(!sentenceMatchesTargetLanguage("\xE6\xB7\xB1\xE5\xBA\xA6\xE5\xAD\xA6\xE4\xB9\xA0\xE4\xB8\xAD\xE7\x9A\x84\xE7\xA5\x9E\xE7\xBB\x8F\xE7\xBD\x91\xE7\xBB\x9C\xE5\xBB\xBA\xE6\xA8\xA1\xE5\xA4\xA7\xE5\xB9\x85\xE6\x8F\x90\xE5\x8D\x87\xE4\xBA\x86\xE7\xBF\xBB\xE8\xAF\x91\xE8\xB4\xA8\xE9\x87\x8F\xE3\x80\x82", "English"));
+    EXPECT_TRUE(!sentenceMatchesTargetLanguage("\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E\xE3\x81\xAE\xE3\x83\x86\xE3\x82\xB9\xE3\x83\x88\xE3\x81\xA7\xE3\x81\x99\xE3\x80\x82", "Simplified Chinese"));
+    EXPECT_TRUE(sentenceMatchesTargetLanguage("\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E\xE3\x81\xAE\xE3\x83\x86\xE3\x82\xB9\xE3\x83\x88\xE3\x81\xA7\xE3\x81\x99\xE3\x80\x82", "Japanese"));
+    EXPECT_TRUE(sentenceMatchesTargetLanguage("Modern yapay zeka algoritmalar\xC4\xB1 h\xC4\xB1zla \xC3\xA7\xC3\xB6z\xC3\xBCmleyebilir.", "Turkish"));
+    EXPECT_TRUE(!sentenceMatchesTargetLanguage("Modern yapay zeka algoritmalar\xC4\xB1 h\xC4\xB1zla \xC3\xA7\xC3\xB6z\xC3\xBCmleyebilir.", "English"));
+    EXPECT_TRUE(sentenceMatchesTargetLanguage("Bonjour le monde entier.", "French", "Bonjour le monde entier."));
 }
 
 void testMultilingualAiParsingAndHighlighting() {

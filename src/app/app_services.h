@@ -93,7 +93,8 @@ using UiEventSink = std::function<void(UiEvent)>;
 class AppServices {
 public:
     struct UiDispatchCallbacks {
-        std::function<void(uint64_t reqId, const AiExplainResult& res)> onMainAiResult;
+        std::function<void(uint64_t reqId, const AiExplainResult& res,
+                           const DictEntry* correctedDict, uint64_t resolvedHistoryId)> onMainAiResult;
         std::function<void(const std::string& text, bool ready)> onAiStatus;
         std::function<void(size_t dictCount, bool hasSystemDict)> onDictsLoaded;
         std::function<void(uint64_t gen, bool speaking)> onTtsState;

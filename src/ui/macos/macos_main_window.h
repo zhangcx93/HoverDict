@@ -39,7 +39,8 @@ public:
 
     void updateConfig(const AppConfig& cfg, size_t totalDictEntries, bool hasSystemDict = false);
     void setAiServerStatus(const std::string& statusText, bool ready);
-    void applyAiResult(uint64_t reqId, const AiExplainResult& ai);
+    void applyAiResult(uint64_t reqId, const AiExplainResult& ai,
+                       const DictEntry* correctedDict = nullptr, uint64_t resolvedHistoryId = 0);
     void onHistoryUpdated(uint64_t affectedId, bool scrollRailToStart);
     void onTtsStateChanged(uint64_t gen, bool speaking);
     void refreshPermissionsBanner();

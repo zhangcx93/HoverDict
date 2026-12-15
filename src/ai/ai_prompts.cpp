@@ -67,7 +67,8 @@ const PromptExampleRow* matchPromptExampleRow(const std::string& targetLang) {
 std::string formatExample1Json(const PromptExampleRow& r, bool withInSentence,
                                bool includePhonetic = true, bool includeAlign = true) {
     std::string out = std::string("{\"word\":\"") + r.ex1Word +
-        "\",\"phonetic\":\"" + (includePhonetic ? r.ex1Phonetic : "") +
+        "\",\"typo_of\":\"\"" +
+        ",\"phonetic\":\"" + (includePhonetic ? r.ex1Phonetic : "") +
         "\",\"lemma\":\"" + (includePhonetic ? r.ex1Lemma : "") +
         "\",\"dict_def\":\"" + (includePhonetic ? r.ex1DictDef : "") +
         "\",\"context_meaning\":\"" + r.ex1Meaning +
@@ -80,7 +81,7 @@ std::string formatExample1Json(const PromptExampleRow& r, bool withInSentence,
 }
 
 std::string formatStandaloneExampleJson(const char* word, const char* phonetic, const char* meaning) {
-    return std::string("{\"word\":\"") + word + "\",\"phonetic\":\"" + phonetic +
+    return std::string("{\"word\":\"") + word + "\",\"typo_of\":\"\",\"phonetic\":\"" + phonetic +
            "\",\"lemma\":\"\",\"dict_def\":\"\",\"context_meaning\":\"" + meaning +
            "\",\"in_sentence\":false,\"sentence\":\"\",\"translation\":\"\",\"highlight_in_translation\":\"\",\"alignments\":[]}";
 }
@@ -95,6 +96,12 @@ const char* kVisionWordReadRule =
     "Fast OCR frequently misreads visually similar characters (especially CJK look-alikes such as 闻/闫, 臭/皇, 己/已, rare/classical/dialect characters, or clipped Latin letters/diacritics) — trust the unoccluded magnified pixels and contextual sense over any Fast OCR hint, and correct \"word\" whenever the pixels differ. "
     "When a Local pixel-stroke glyph match is provided, it comes from a font-independent pixel-stroke geometry matcher on the exact hovered glyph (zero character-frequency bias): if its strokes match the red-framed close-up AND its meaning/context fits the scene, ALWAYS use that exact character (or the natural multi-character term containing it) — NEVER replace a rare/classical/dialect character with a more common look-alike. "
     "Identify the exact word or compound term at the cursor in whatever language it is written (preserve all diacritics/accents such as Turkish ç/ğ/ı/İ/ö/ş/ü; for Chinese/Japanese/Korean extract the natural 1-4 character word/term around the cursor; if surrounded by math equations or code, extract only the meaningful word/identifier at the cursor without surrounding operators/brackets; if split across a line break with a hyphen, join both halves; keep the exact surface word without reducing derived forms; never mistake the red ring itself for 'O' or '0'; if no readable word is at the cursor, set \"word\" to \"\").";
+
+const char* kHoverTypoFieldRule =
+    "`typo_of`: leave \"\" by default; ONLY when the offline dictionary has NO entry AND the visible token is clearly a spelling typo of a standard dictionary word with no other valid explanation (e.g. \"recieve\"->\"receive\", even if capitalized; NEVER for real proper nouns, names, brands, slang, codes/acronyms, or OCR misreads), set `word` to the corrected spelling, set `typo_of` to the misspelled surface token, and write `phonetic`/`lemma`/`dict_def`/`context_meaning` purely for the corrected standard word as a normal lookup (keep the screen's verbatim token wrapped in [[...]] in `sentence`).";
+
+const char* kSearchTypoFieldRule =
+    "`typo_of`: leave \"\" by default; ONLY when the offline dictionary has NO entry AND the queried word is clearly a spelling typo of a standard dictionary word with no other valid explanation (e.g. \"recieve\"->\"receive\", even if capitalized; NEVER for real proper nouns, names, brands, slang, or technical codes), set `word` to the corrected standard spelling, set `typo_of` to the misspelled input, and generate ALL remaining fields (`phonetic`, `lemma`, `dict_def`, `context_meaning`, example `sentence` wrapping `[[corrected word]]`, `translation`, `alignments`) purely for the corrected word as a normal dictionary lookup — NEVER write the misspelled token in `sentence` or explain it as if it were a real word.";
 
 } // namespace
 
@@ -141,18 +148,18 @@ std::string buildPromptExamplesForHover(const std::string& targetLang) {
                formatStandaloneExampleJson(r->ex3Word, r->ex3Phonetic, r->ex3Meaning);
     }
     return "Example 1 (word inside a sentence):\n"
-           "{\"word\":\"<exact source word>\",\"phonetic\":\"<tone-marked Pinyin / Kana+IPA / standard IPA>\",\"lemma\":\"<base form if inflected, else empty>\",\"dict_def\":\"<concise POS+def in " + targetLang + " only if offline dict missing, else empty>\",\"context_meaning\":\"<concise 1-line contextual meaning in " + targetLang + ">\",\"in_sentence\":true,"
-           "\"sentence\":\"<complete source sentence with [[exact hovered word]]>\",\"translation\":\"<natural translation in " + targetLang + " with [[translated target phrase ONLY]]>\","
-           "\"highlight_in_translation\":\"<verbatim translated target phrase without brackets>\","
+           "{\"word\":\"<exact source word>\",\"typo_of\":\"\",\"phonetic\":\"<tone-marked Pinyin / Kana+IPA / standard IPA>\",\"lemma\":\"<base form if inflected, else empty>\",\"dict_def\":\"<concise POS+def in " + targetLang + " only if offline dict missing, else empty>\",\"context_meaning\":\"<concise 1-line contextual meaning in " + targetLang + ">\",\"in_sentence\":true,"
+           "\"sentence\":\"<complete source sentence with [[exact hovered word]]>\",\"translation\":\"<natural translation in " + targetLang + " with [[translated target phrase ONLY]], or empty if sentence is already in " + targetLang + ">\","
+           "\"highlight_in_translation\":\"<verbatim translated target phrase without brackets, or empty if no translation>\","
            "\"alignments\":[{\"s\":\"<verbatim source word/minimal phrase>\",\"t\":\"<verbatim translated word/minimal phrase>\"}]}\n"
            "Example 2 (standalone UI/game/desktop label — NOT in a sentence):\n"
-           "{\"word\":\"<exact source word>\",\"phonetic\":\"<pronunciation>\",\"lemma\":\"\",\"dict_def\":\"\",\"context_meaning\":\"<domain-specific meaning in " + targetLang + " based on the visual scene and app UI>\",\"in_sentence\":false,"
+           "{\"word\":\"<exact source word>\",\"typo_of\":\"\",\"phonetic\":\"<pronunciation>\",\"lemma\":\"\",\"dict_def\":\"\",\"context_meaning\":\"<domain-specific meaning in " + targetLang + " based on the visual scene and app UI>\",\"in_sentence\":false,"
            "\"sentence\":\"\",\"translation\":\"\",\"highlight_in_translation\":\"\",\"alignments\":[]}";
 }
 
 std::string buildPromptExampleJson(const std::string& targetLang) {
     if (const auto* r = matchPromptExampleRow(targetLang)) return formatExample1Json(*r, false);
-    return "{\"word\":\"<exact source word>\",\"phonetic\":\"<tone-marked Pinyin / Kana+IPA / standard IPA>\",\"lemma\":\"<base form if inflected, else empty>\",\"dict_def\":\"<concise POS+def in " + targetLang + " only if offline dict missing, else empty>\",\"context_meaning\":\"<concise 1-line contextual meaning in " + targetLang + ">\","
+    return "{\"word\":\"<exact source word>\",\"typo_of\":\"\",\"phonetic\":\"<tone-marked Pinyin / Kana+IPA / standard IPA>\",\"lemma\":\"<base form if inflected, else empty>\",\"dict_def\":\"<concise POS+def in " + targetLang + " only if offline dict missing, else empty>\",\"context_meaning\":\"<concise 1-line contextual meaning in " + targetLang + ">\","
            "\"sentence\":\"<complete source sentence with [[exact target word]]>\",\"translation\":\"<natural translation in " + targetLang + " with [[translated target phrase ONLY]]>\","
            "\"highlight_in_translation\":\"<verbatim translated target phrase without brackets>\","
            "\"alignments\":[{\"s\":\"<verbatim source word/minimal phrase>\",\"t\":\"<verbatim translated word/minimal phrase>\"}]}";
@@ -164,10 +171,10 @@ std::string buildLocalHoverSystemPrompt(const std::string& targetLang,
     const auto* r = matchPromptExampleRow(targetLang);
     std::string ex = r
         ? formatExample1Json(*r, true, /*includePhonetic=*/false, /*includeAlign=*/false)
-        : ("{\"word\":\"resilient\",\"phonetic\":\"\",\"lemma\":\"\",\"dict_def\":\"\","
+        : ("{\"word\":\"resilient\",\"typo_of\":\"\",\"phonetic\":\"\",\"lemma\":\"\",\"dict_def\":\"\","
            "\"context_meaning\":\"<concise meaning in " + targetLang + ">\",\"in_sentence\":true,"
            "\"sentence\":\"She remained [[resilient]] despite the setback.\","
-           "\"translation\":\"<natural " + targetLang + " translation with [[target phrase ONLY]]>\",\"highlight_in_translation\":\"<target phrase>\"}");
+           "\"translation\":\"<natural " + targetLang + " translation with [[target phrase ONLY]], or empty if already in " + targetLang + ">\",\"highlight_in_translation\":\"<target phrase>\"}");
 
     std::string p;
     if (hasImage) {
@@ -176,22 +183,23 @@ std::string buildLocalHoverSystemPrompt(const std::string& targetLang,
             "bottom-left=magnified cursor line with red border arrows, bottom-right=red-framed close-up of the exact hovered word/glyph. " +
             sourceHintLine + "\n"
             "Output ONLY valid minified JSON with keys in order: "
-            "word, phonetic, lemma, dict_def, context_meaning, in_sentence, sentence, translation, highlight_in_translation.\n"
+            "word, typo_of, phonetic, lemma, dict_def, context_meaning, in_sentence, sentence, translation, highlight_in_translation.\n"
             "Rules:\n"
-            "1) word: read exact characters from the bottom-right red-framed close-up and bottom-left magnified strip FIRST (trust pixels over any OCR hint; preserve diacritics/surface form; for CJK extract natural 1-4 char term; set \"\" if no readable word at cursor).\n";
+            "1) word & typo_of: read exact characters from the bottom-right red-framed close-up and bottom-left magnified strip FIRST (trust pixels over any OCR hint; preserve diacritics/surface form; for CJK extract natural 1-4 char term; set \"\" if no readable word at cursor). "
+            "Leave typo_of=\"\" by default; ONLY when the offline dictionary has NO entry AND the exact visible text on screen is unmistakably a spelling typo with NO other valid explanation (never proper nouns, slang, technical codes, or OCR misreads), set word to the corrected standard word and typo_of to the exact misspelled surface token.\n";
     } else {
         p = "You are a fast, precise multilingual hover dictionary. "
             "Output ONLY valid minified JSON with keys in order: "
-            "word, phonetic, lemma, dict_def, context_meaning, in_sentence, sentence, translation, highlight_in_translation.\n"
+            "word, typo_of, phonetic, lemma, dict_def, context_meaning, in_sentence, sentence, translation, highlight_in_translation.\n"
             "Rules:\n"
-            "1) word: exact hovered source word.\n";
+            "1) word & typo_of: exact hovered source word and typo_of=\"\" by default. ONLY when the offline dictionary has NO entry AND the token is unmistakably a spelling typo with NO other valid explanation (never proper nouns, slang, technical codes, or valid words), set word to the corrected standard word and typo_of to the misspelled token.\n";
     }
     p += "2) Leave phonetic, lemma, and dict_def as \"\" if offline dictionary already covers them "
          "(otherwise fill IPA or Unicode tone-marked Pinyin, base lemma if inflected, and 1 concise POS+meaning line in " + targetLang + ").\n"
          "3) context_meaning: ultra-concise 1-line " + targetLang + " meaning specific to THIS exact scene/context (no filler).\n"
-         "4) If the word is inside a real sentence: set in_sentence=true; `sentence` MUST keep the EXACT ORIGINAL source-language sentence verbatim (NEVER translate `sentence`), trimming unrelated headings/UI noise and wrapping ONLY the hovered word in [[...]]; "
-         "`translation` is a natural, complete " + targetLang + " translation of `sentence` wrapping ONLY the target word's counterpart in [[...]]; "
-         "`highlight_in_translation` is that exact translated substring without brackets.\n"
+         "4) If the word is inside a real sentence: set in_sentence=true; `sentence` MUST keep the EXACT ORIGINAL source-language sentence verbatim (NEVER translate `sentence`), trimming unrelated headings/UI noise and wrapping ONLY the hovered surface token in [[...]]. "
+         "If `sentence` is already in " + targetLang + ", leave `translation`=\"\" and `highlight_in_translation`=\"\". "
+         "Otherwise `translation` is a natural, complete " + targetLang + " translation of `sentence` wrapping ONLY the target word's counterpart in [[...]], and `highlight_in_translation` is that exact translated substring without brackets.\n"
          "5) If standalone UI button/menu/tab/icon/heading (NOT a sentence): set in_sentence=false, sentence=\"\", translation=\"\", highlight_in_translation=\"\".\n"
          "Example: " + ex;
     return p;
@@ -234,9 +242,14 @@ std::string buildDictGapPromptRule(const std::string& targetLang) {
 }
 
 std::string formatDictGapHintForPrompt(const DictEntry* initialDict, const std::string& word,
-                                       bool ocrLowConfidence) {
+                                       bool ocrLowConfidence, bool isStandaloneSearch) {
     if (!initialDict || !initialDict->found || (initialDict->senses.empty() && initialDict->rawFallback.empty())) {
-        return "Offline dictionary status: missing entry — fill phonetic, lemma (if inflected), and concise dict_def.";
+        if (isStandaloneSearch) {
+            return "Offline dictionary status: missing entry — fill phonetic, lemma (if inflected), and concise dict_def. "
+                   "ONLY if the queried word is clearly a spelling typo of a standard dictionary word with no other valid explanation (even if capitalized; never real proper nouns, names, brands, slang, or technical codes/acronyms), set \"word\" to the corrected standard spelling, set \"typo_of\" to the misspelled input, and write ALL remaining fields (phonetic, lemma, dict_def, context_meaning, example sentence wrapping [[corrected word]], translation, alignments) purely for the corrected word as a normal dictionary lookup — NEVER keep the misspelled token in the example sentence or pretend it is a real word; otherwise leave \"typo_of\":\"\".";
+        }
+        return "Offline dictionary status: missing entry — fill phonetic, lemma (if inflected), and concise dict_def. "
+               "ONLY if the exact visible token is clearly a spelling typo of a standard dictionary word with no other valid explanation (even if capitalized; never real proper nouns, names, brands, slang, codes/acronyms, or OCR misreads), set \"word\" to the corrected spelling, set \"typo_of\" to the misspelled token, and write phonetic/dict_def/context_meaning purely for the corrected standard word (do not explain the misspelling as if it were a real word; keep the screen's verbatim token wrapped in [[...]] in `sentence`); otherwise leave \"typo_of\":\"\".";
     }
     const std::string hw = !word.empty() ? word : initialDict->headword;
     if (ocrLowConfidence) {
@@ -285,12 +298,12 @@ std::string buildVisionStage1SystemPrompt(const std::string& targetLang,
         sourceHintLine + " "
         "Use EVERYTHING visible in the screenshot and screen metadata — game visuals/menus/HUDs, music/video players, desktop icons/taskbar, web UI/buttons/tabs, IDE/code, surrounding labels, and window title/process — not just the isolated word. "
         "Tasks: (1) " + kVisionWordReadRule + " "
-        "(2) " + dictGapRule + " "
+        "(2) " + dictGapRule + " " + kHoverTypoFieldRule + " "
         "(3) Write a concise 1-line `context_meaning` in " + targetLang + " giving the exact domain-specific meaning right here (e.g., differentiate a game menu button vs music player button vs desktop app icon vs web action vs prose usage). "
         "(4) Set `in_sentence` to true ONLY if the hovered word is genuinely part of a complete prose sentence, dialogue/chat line, tooltip sentence, or code/math statement (note: technical terms, acronyms, and gene/protein/vector codes inside a prose sentence STILL have `in_sentence`: true), and extract ONLY that single complete sentence into `sentence` (wrapping the hovered occurrence in [[...]]). " +
         buildSentenceCleanupPromptRule(true) + " "
         "If the word is an isolated UI label, button, menu item, tab, desktop icon, app/game title, or HUD tag (NOT in a sentence), you MUST set `\"in_sentence\":false` and `\"sentence\":\"\"` — never echo the single word or glue adjacent menu buttons into a fake sentence. "
-        "Output ONLY valid minified JSON with keys in this exact order: {\"word\":\"...\",\"phonetic\":\"...\",\"lemma\":\"...\",\"dict_def\":\"...\",\"context_meaning\":\"...\",\"in_sentence\":true/false,\"sentence\":\"...\"}";
+        "Output ONLY valid minified JSON with keys in this exact order: {\"word\":\"...\",\"typo_of\":\"...\",\"phonetic\":\"...\",\"lemma\":\"...\",\"dict_def\":\"...\",\"context_meaning\":\"...\",\"in_sentence\":true/false,\"sentence\":\"...\"}";
 }
 
 std::string buildCloudHoverSystemPrompt(const std::string& targetLang,
@@ -306,23 +319,24 @@ std::string buildCloudHoverSystemPrompt(const std::string& targetLang,
             kThreePanelLayout + sourceHintLine + "\n"
             "Tasks:\n"
             "1) " + kVisionWordReadRule + "\n"
-            "2) " + dictGapRule + "\n"
+            "2) " + dictGapRule + " " + kHoverTypoFieldRule + "\n"
             "3) Give a concise 1-line `context_meaning` in " + targetLang + " grounded in EVERYTHING you can understand from the visual scene, icons, layout, surrounding controls, and Screen/App metadata — put the exact domain-specific equivalent for THIS scene first (never give generic dictionary lists when the game/app/web/desktop context clearly determines the exact meaning).\n"
             "4) Decide whether the hovered word is genuinely inside a complete prose sentence, dialogue/chat line, tooltip sentence, or code/math statement (`in_sentence`: true — note: technical terms, acronyms, and gene/protein/vector/code identifiers appearing inside a prose sentence STILL have `in_sentence`: true), OR is an isolated UI element — such as a button, menu item, tab, navigation label, desktop icon, app/game title, HUD stat label, or standalone heading (`in_sentence`: false).\n"
-            "5) ONLY when `in_sentence` is true: " + buildSentenceCleanupPromptRule(true) + " Wrap the exact hovered word occurrence in [[...]] inside `sentence`, then translate ONLY that cleaned sentence naturally into " + targetLang + " with ZERO untranslated common words (preserve proper nouns, math formulas, code identifiers, or technical acronyms; if already in " + targetLang + ", keep or clarify naturally). Inside `translation`, wrap ONLY the exact translated phrase corresponding to [[word]] (consistent with your `context_meaning`) inside [[...]] — NEVER highlight an adjacent modifier, verb, or noun even when word order reverses between languages — and copy that exact translated substring (without brackets) into `highlight_in_translation`. " + buildAlignmentPromptRule(true) + "\n"
+            "5) ONLY when `in_sentence` is true: " + buildSentenceCleanupPromptRule(true) + " Wrap the exact hovered surface word occurrence in [[...]] inside `sentence`. If `sentence` is already in " + targetLang + ", keep `sentence` as-is and leave `translation`=\"\", `highlight_in_translation`=\"\", `alignments`=[]. Otherwise translate ONLY that cleaned sentence naturally into " + targetLang + " with ZERO untranslated common words (preserve proper nouns, math formulas, code identifiers, or technical acronyms). Inside `translation`, wrap ONLY the exact translated phrase corresponding to [[word]] (consistent with your `context_meaning`) inside [[...]] — NEVER highlight an adjacent modifier, verb, or noun even when word order reverses between languages — and copy that exact translated substring (without brackets) into `highlight_in_translation`. " + buildAlignmentPromptRule(true) + "\n"
             "6) When `in_sentence` is false (word is NOT inside a sentence): you MUST set `\"in_sentence\":false`, `\"sentence\":\"\"`, `\"translation\":\"\"`, `\"highlight_in_translation\":\"\"`, `\"alignments\":[]`. NEVER force a single word, short button label, or adjacent menu items into a fake sentence, and NEVER invent an example sentence that is not on screen.\n" +
             hoverExamples + "\n"
-            "Output ONLY valid minified JSON with keys in this exact order: word, phonetic, lemma, dict_def, context_meaning, in_sentence, sentence, translation, highlight_in_translation, alignments.";
+            "Output ONLY valid minified JSON with keys in this exact order: word, typo_of, phonetic, lemma, dict_def, context_meaning, in_sentence, sentence, translation, highlight_in_translation, alignments.";
     }
     return "You are a fast, precise multilingual hover dictionary that understands app, game, desktop, web UI, and prose context. "
            "The input may be in any language, mixed languages, or contain inline math formulas or code identifiers. " +
            dictGapRule + " "
            "Use the Screen context (window title, process, desktop/fullscreen state), Nearby visible UI/screen text, and any OCR excerpt to give a concise 1-line `context_meaning` in " + targetLang + " with the exact domain-specific meaning for THIS context first. " +
            buildSentenceCleanupPromptRule(false) + " "
-           "When `in_sentence` is true, wrap the exact hovered word in [[...]] inside the cleaned `sentence`, translate ONLY that cleaned sentence into natural, idiomatic " + targetLang + " with ZERO untranslated common words (preserve proper nouns, math formulas, code identifiers, or technical acronyms), wrap ONLY the exact translated phrase for [[word]] (consistent with your `context_meaning`) in [[...]] inside `translation` (never highlight a neighboring word even when word order reverses), and copy it into `highlight_in_translation`. " + buildAlignmentPromptRule(true) + " "
+           "When `in_sentence` is true, wrap the exact hovered surface word in [[...]] inside the cleaned `sentence`. If `sentence` is already in " + targetLang + ", keep `sentence` as-is and leave `translation`=\"\", `highlight_in_translation`=\"\", `alignments`=[]. Otherwise translate ONLY that cleaned sentence into natural, idiomatic " + targetLang + " with ZERO untranslated common words (preserve proper nouns, math formulas, code identifiers, or technical acronyms), wrap ONLY the exact translated phrase for [[word]] (consistent with your `context_meaning`) in [[...]] inside `translation` (never highlight a neighboring word even when word order reverses), and copy it into `highlight_in_translation`. " + buildAlignmentPromptRule(true) + " " +
+           kHoverTypoFieldRule + " "
            "If the word is NOT inside a real sentence (standalone UI button, menu item, icon, tab, metadata, or heading), set `\"in_sentence\":false`, `\"sentence\":\"\"`, `\"translation\":\"\"`, `\"highlight_in_translation\":\"\"`, `\"alignments\":[]` — NEVER force or invent a sentence.\n" +
            hoverExamples + "\n"
-           "Output ONLY valid minified JSON with keys in this exact order: word, phonetic, lemma, dict_def, context_meaning, in_sentence, sentence, translation, highlight_in_translation, alignments.";
+           "Output ONLY valid minified JSON with keys in this exact order: word, typo_of, phonetic, lemma, dict_def, context_meaning, in_sentence, sentence, translation, highlight_in_translation, alignments.";
 }
 
 std::string buildStandaloneContextSystemPrompt(const std::string& targetLang,
@@ -331,10 +345,10 @@ std::string buildStandaloneContextSystemPrompt(const std::string& targetLang,
     return "You are a concise, ultra-accurate multilingual contextual dictionary. "
            "The user hovered over a standalone UI label, button, menu item, icon, or heading (NOT inside a sentence). "
            "Use the Screen context (window title, app process, desktop/fullscreen state) and Nearby visible UI/screen text to infer the exact domain-specific meaning of the hovered word right here in " + targetLang + ". " +
-           dictGapRule + " "
+           dictGapRule + " " + kHoverTypoFieldRule + " "
            "Do NOT invent or force a sentence or sentence translation: keep `in_sentence` false, `sentence`/`translation`/`highlight_in_translation` empty, and `alignments` as [].\n" +
            hoverExamples + "\n"
-           "Output ONLY valid minified JSON with keys in this exact order: word, phonetic, lemma, dict_def, context_meaning, in_sentence, sentence, translation, highlight_in_translation, alignments.";
+           "Output ONLY valid minified JSON with keys in this exact order: word, typo_of, phonetic, lemma, dict_def, context_meaning, in_sentence, sentence, translation, highlight_in_translation, alignments.";
 }
 
 std::string buildSplitTranslatorSystemPrompt(const std::string& targetLang,
@@ -345,12 +359,13 @@ std::string buildSplitTranslatorSystemPrompt(const std::string& targetLang,
            dictGapRule + " " +
            buildSentenceCleanupPromptRule(false) + " "
            "Give a concise 1-line `context_meaning` of the [[target word]] in " + targetLang + " considering both the cleaned sentence and any Screen/App context. "
-           "Then translate ONLY the cleaned `sentence` into natural, idiomatic " + targetLang + " with ZERO untranslated common words (preserve only proper nouns, math expressions, code identifiers, or technical acronyms; if the sentence is already in " + targetLang + ", keep or lightly clarify it in " + targetLang + "). "
+           "If the cleaned `sentence` is already in " + targetLang + ", keep `sentence` as-is and leave `translation`=\"\", `highlight_in_translation`=\"\", `alignments`=[]. "
+           "Otherwise translate ONLY the cleaned `sentence` into natural, idiomatic " + targetLang + " with ZERO untranslated common words (preserve only proper nouns, math expressions, code identifiers, or technical acronyms). "
            "Inside `translation`, wrap ONLY the exact translated phrase for the [[target word]] (matching your `context_meaning`) in [[...]] — NEVER highlight a neighboring modifier, verb, or noun even when word order reverses between languages. "
            "Copy that exact translated substring (without brackets) into `highlight_in_translation`. " +
            buildAlignmentPromptRule(false) + "\n"
            "Example output: " + exampleJson + "\n"
-           "Output ONLY valid minified JSON with keys in this exact order: word, phonetic, lemma, dict_def, context_meaning, sentence, translation, highlight_in_translation, alignments.";
+           "Output ONLY valid minified JSON with keys in this exact order: word, typo_of, phonetic, lemma, dict_def, context_meaning, sentence, translation, highlight_in_translation, alignments.";
 }
 
 std::string buildDedicatedMtSentencePrompt(const std::string& targetLang,
@@ -390,21 +405,22 @@ void buildTextLookupPrompts(bool isCloud,
 
     outSys = !isCloud
         ? ("You are a fast, concise multilingual dictionary. "
+           "Leave typo_of=\"\" by default; ONLY when the offline dictionary has NO entry AND the queried word is unmistakably a spelling typo of a standard word with NO other valid explanation, set word to the corrected standard spelling, set typo_of to the misspelled input, and write ALL other fields (including example sentence wrapping [[corrected word]]) purely for the corrected word as a normal lookup. "
            "Leave phonetic, lemma, and dict_def as \"\" if offline dictionary already covers them (else fill IPA/tone-marked Pinyin, base lemma if inflected, and 1 concise POS+def line in " + effectiveDest + "). "
-           "Give a brief explanation in " + effectiveDest + ", ONE short natural example sentence in the SAME language as the input word (wrapping the target word in [[...]]), "
+           "Give a brief explanation in " + effectiveDest + ", ONE short natural example sentence in the SAME language as `word` (wrapping `word` in [[...]]), "
            "its natural " + effectiveDest + " translation (wrapping ONLY the target word's counterpart in [[...]] and copying it to `highlight_in_translation`), and up to 5 key content-word pairs in `alignments`.\n"
            "Example: " + buildPromptExampleJson(effectiveDest) + "\n"
-           "Output ONLY valid minified JSON with keys in order: word, phonetic, lemma, dict_def, context_meaning, sentence, translation, highlight_in_translation, alignments.")
+           "Output ONLY valid minified JSON with keys in order: word, typo_of, phonetic, lemma, dict_def, context_meaning, sentence, translation, highlight_in_translation, alignments.")
         : ("You are a concise, high-accuracy multilingual dictionary. "
            "The word may be in any language (English, Chinese, Turkish, Arabic, Japanese, Korean, French, German, etc.). " +
-           buildDictGapPromptRule(effectiveDest) + " "
-           "Give a crisp contextual explanation in " + effectiveDest + ", then ONE natural example sentence in the SAME language as the input word (wrapping the target word in [[...]]), "
+           buildDictGapPromptRule(effectiveDest) + " " + kSearchTypoFieldRule + " "
+           "Give a crisp contextual explanation of `word` in " + effectiveDest + ", then ONE natural example sentence in the SAME language as `word` (wrapping `word` in [[...]]), "
            "plus a FULL natural " + effectiveDest + " translation of that example sentence (translate ALL common words into " + effectiveDest + "). "
-           "Wrap ONLY the translated counterpart of the target word (matching your explanation) inside [[...]] and copy it to `highlight_in_translation`. " +
+           "Wrap ONLY the translated counterpart of `word` (matching your explanation) inside [[...]] and copy it to `highlight_in_translation`. " +
            buildAlignmentPromptRule(false) + "\n"
            "Example output: " + buildPromptExampleJson(effectiveDest) + "\n"
-           "Output ONLY valid minified JSON with keys in this exact order: word, phonetic, lemma, dict_def, context_meaning, sentence, translation, highlight_in_translation, alignments.");
-    outUser = "Word: " + trimmed + "\n" + formatDictGapHintForPrompt(initialDict, trimmed);
+           "Output ONLY valid minified JSON with keys in this exact order: word, typo_of, phonetic, lemma, dict_def, context_meaning, sentence, translation, highlight_in_translation, alignments.");
+    outUser = "Word: " + trimmed + "\n" + formatDictGapHintForPrompt(initialDict, trimmed, false, /*isStandaloneSearch=*/true);
 }
 
 const std::string& getAlignSystemPrompt() {
@@ -477,5 +493,17 @@ void buildParagraphPrompts(bool asVision,
     }
 }
 
+const char* kHoverTypoFieldRule =
+    "`typo_of`: leave \"\" by default; ONLY when the offline dictionary has NO entry AND the visible token is clearly a spelling typo of a standard dictionary word with no other valid explanation (e.g. \"recieve\"->\"receive\", even if capitalized; NEVER for real proper nouns, names, brands, slang, codes/acronyms, or OCR misreads), set `word` to the corrected spelling, set `typo_of` to the misspelled surface token, and write `phonetic`/`lemma`/`dict_def`/`context_meaning` purely for the corrected standard word as a normal lookup (keep the screen's verbatim token wrapped in [[...]] in `sentence`).";
+
+const char* kSearchTypoFieldRule =
+    "`typo_of`: leave \"\" by default; ONLY when the offline dictionary has NO entry AND the queried word is clearly a spelling typo of a standard dictionary word with no other valid explanation (e.g. \"recieve\"->\"receive\", even if capitalized; NEVER for real proper nouns, names, brands, slang, or technical codes), set `word` to the corrected standard spelling, set `typo_of` to the misspelled input, and generate ALL remaining fields (`phonetic`, `lemma`, `dict_def`, `context_meaning`, example `sentence` wrapping `[[corrected word]]`, `translation`, `alignments`) purely for the corrected word as a normal dictionary lookup — NEVER write the misspelled token in `sentence` or explain it as if it were a real word.";
+
 } // namespace ai_detail
+const char* kHoverTypoFieldRule =
+    "`typo_of`: leave \"\" by default; ONLY when the offline dictionary has NO entry AND the visible token is clearly a spelling typo of a standard dictionary word with no other valid explanation (e.g. \"recieve\"->\"receive\", even if capitalized; NEVER for real proper nouns, names, brands, slang, codes/acronyms, or OCR misreads), set `word` to the corrected spelling, set `typo_of` to the misspelled surface token, and write `phonetic`/`lemma`/`dict_def`/`context_meaning` purely for the corrected standard word as a normal lookup (keep the screen's verbatim token wrapped in [[...]] in `sentence`).";
+
+const char* kSearchTypoFieldRule =
+    "`typo_of`: leave \"\" by default; ONLY when the offline dictionary has NO entry AND the queried word is clearly a spelling typo of a standard dictionary word with no other valid explanation (e.g. \"recieve\"->\"receive\", even if capitalized; NEVER for real proper nouns, names, brands, slang, or technical codes), set `word` to the corrected standard spelling, set `typo_of` to the misspelled input, and generate ALL remaining fields (`phonetic`, `lemma`, `dict_def`, `context_meaning`, example `sentence` wrapping `[[corrected word]]`, `translation`, `alignments`) purely for the corrected word as a normal dictionary lookup — NEVER write the misspelled token in `sentence` or explain it as if it were a real word.";
+
 } // namespace hoverdict

@@ -47,6 +47,41 @@ bool shouldReplaceOcrWordWithAiWord(const std::string& ocrWord,
                                     const std::string& aiWord,
                                     const std::string& aiSentence = "");
 
+// Strict guard for LLM-flagged spelling typos (e.g. "Juestic" -> "justice", "homeostacis" -> "homeostasis").
+// Only returns true when the input token is missing from all offline dictionaries, the corrected word
+// is a real dictionary entry, the token is not a code/numeric/mixed-case identifier, and edit distance is tight.
+bool isValidSpellingTypoCorrection(const std::string& ocrWord,
+                                   const DictEntry& initialDict,
+                                   const std::string& typoOf,
+                                   const std::string& correctedWord,
+                                   const DictEntry& correctedDict);
+
+struct TypoResolutionResult {
+    bool applied = false;          // True when a high-confidence spelling typo was validated and applied
+    bool rejectedForInput = false; // True when AI claimed inputWord was a typo, but validation rejected it
+    std::string originalTypo;      // Original misspelled surface token (e.g. "homeostacis", "Juestic")
+    std::string correctedWord;     // Validated canonical dictionary headword (e.g. "homeostasis", "justice")
+    DictEntry correctedDict;       // Looked-up & gap-filled dictionary entry with typoOriginal populated
+};
+
+// Formal high-confidence spelling typo resolver shared by both Hover pickup and Main UI search.
+// Validates AI's `typoOf` -> `word` claim, loads & gap-fills `correctedDict` (setting `typoOriginal`),
+// optionally rewrites any stray misspelling out of AI-generated example sentences (`rewriteGeneratedSentence`),
+// and clears/reverts rejected typo claims on `ioAi`.
+TypoResolutionResult resolveSpellingTypoCorrection(
+    const std::string& inputWord,
+    const DictEntry* initialDict,
+    AiExplainResult& ioAi,
+    const std::string& targetLanguage,
+    const std::function<DictEntry(const std::string&)>& dictLookup,
+    bool rewriteGeneratedSentence = false);
+
+// Returns true when `sentence` is already written in `targetLang` (or `translation` merely echoes it),
+// so redundant same-language sentence translation should be omitted while keeping the original sentence.
+bool sentenceMatchesTargetLanguage(const std::string& sentence,
+                                   const std::string& targetLang,
+                                   const std::string& translation = "");
+
 // Returns false for known text-only cloud endpoints (such as api.deepseek.com) so vision crops
 // are skipped cleanly instead of triggering HTTP 400 image rejections.
 bool endpointSupportsVision(const std::string& endpoint);

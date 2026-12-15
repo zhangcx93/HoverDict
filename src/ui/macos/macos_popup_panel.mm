@@ -376,6 +376,7 @@ struct MacPopupPresenter::Impl {
 
     std::string lemmaChipWord;
     bool lemmaChipClickable = false;
+    bool lemmaChipIsTypo = false;
 
     // Hover states
     bool hoverHeadword = false;
@@ -708,21 +709,32 @@ struct MacPopupPresenter::Impl {
         headwordMidY = hy + layHeadword.size.height * 0.52;
         pinBtnRect = CGRectMake(pinRight - kPinBtnSize, headwordMidY - kPinBtnSize * 0.5, kPinBtnSize, kPinBtnSize);
 
-        // Optional clickable lemma chip
+        // Optional clickable lemma chip (or non-clickable spelling typo correction chip)
         lemmaChipWord.clear();
         lemmaChipClickable = false;
-        std::string chipWord = viewingLemma
-            ? (preLemmaDict.headword.empty() ? preLemmaDict.queriedWord : preLemmaDict.headword)
-            : ((!dict.lemma.empty() && toLowerUtf8(dict.lemma) != toLowerUtf8(dict.headword)) ? dict.lemma : "");
+        lemmaChipIsTypo = false;
         CGFloat lemmaPillW = 0.0;
         bool lemmaPlacedInline = false;
-        if (!chipWord.empty()) {
-            lemmaChipWord = chipWord;
-            lemmaChipClickable = viewingLemma || (onLookup != nullptr && onLookup(chipWord).found);
-            std::string chipLabel = (viewingLemma ? "\xE2\x86\xA9 " : "\xE2\x86\x90 ") + chipWord;
+        if (!viewingLemma && !dict.typoOriginal.empty() &&
+            toLowerUtf8(dict.typoOriginal) != toLowerUtf8(displayedHeadword())) {
+            lemmaChipIsTypo = true;
+            lemmaChipWord = dict.typoOriginal;
+            std::string chipLabel = "\xE2\x86\x90 " + trFmtUtf8(uiLang, StrId::PopupTypoChipFmt, dict.typoOriginal);
             layLemma.build(chipLabel, macui::uiFont(kFontBadge, NSFontWeightMedium),
-                           macui::toNsColor(pal.lemmaText), contentW - 40.0, 0.0, true);
+                           macui::toNsColor(pal.warning), contentW - 40.0, 0.0, true);
             if (layLemma.valid()) lemmaPillW = layLemma.size.width + 14.0;
+        } else {
+            std::string chipWord = viewingLemma
+                ? (preLemmaDict.headword.empty() ? preLemmaDict.queriedWord : preLemmaDict.headword)
+                : ((!dict.lemma.empty() && toLowerUtf8(dict.lemma) != toLowerUtf8(dict.headword)) ? dict.lemma : "");
+            if (!chipWord.empty()) {
+                lemmaChipWord = chipWord;
+                lemmaChipClickable = viewingLemma || (onLookup != nullptr && onLookup(chipWord).found);
+                std::string chipLabel = (viewingLemma ? "\xE2\x86\xA9 " : "\xE2\x86\x90 ") + chipWord;
+                layLemma.build(chipLabel, macui::uiFont(kFontBadge, NSFontWeightMedium),
+                               macui::toNsColor(pal.lemmaText), contentW - 40.0, 0.0, true);
+                if (layLemma.valid()) lemmaPillW = layLemma.size.width + 14.0;
+            }
         }
 
         CGFloat afterHwX = CGRectGetMaxX(headwordRect) + 8.0;
@@ -970,9 +982,10 @@ struct MacPopupPresenter::Impl {
 
         CGFloat y = onlineStartBodyY + 10.0;
         const bool hasSentenceBlock = !ai.sentence.text.empty() || !ai.translation.text.empty();
+        const bool hasTranslation = !ai.translation.text.empty();
 
         aiHeaderBodyY = y;
-        std::string hdr = trUtf8(uiLang, hasSentenceBlock ? StrId::PopupAiHeader : StrId::PopupAiContextHeader);
+        std::string hdr = trUtf8(uiLang, hasTranslation ? StrId::PopupAiHeader : StrId::PopupAiContextHeader);
         layAiHeader.build(hdr, macui::uiFont(kFontSection, NSFontWeightSemibold),
                           macui::toNsColor(pal.accentText), 210.0, 0.0, true);
         aiHeaderMidBodyY = aiHeaderBodyY + layAiHeader.size.height * 0.5;
@@ -1189,10 +1202,14 @@ struct MacPopupPresenter::Impl {
                 layHeadword.drawAt(NSMakePoint(kPadX, kPadTop), hwCol);
             }
             if (layLemma.valid() && !CGRectIsEmpty(lemmaChipRect)) {
-                macui::fillRoundedRect(ctx, lemmaChipRect, ui::kRadiusPill,
-                                       (hoverLemma && lemmaChipClickable) ? pal.accentSoft : pal.lemmaBg);
-                macui::strokeRoundedRect(ctx, CGRectInset(lemmaChipRect, 0.4, 0.4), ui::kRadiusPill, 0.8,
-                                         (hoverLemma && lemmaChipClickable) ? pal.accentBorder : pal.lemmaBorder);
+                const ui::RgbaColor chipBg = lemmaChipIsTypo
+                    ? pal.warningSoft
+                    : ((hoverLemma && lemmaChipClickable) ? pal.accentSoft : pal.lemmaBg);
+                const ui::RgbaColor chipBd = lemmaChipIsTypo
+                    ? pal.warningBorder
+                    : ((hoverLemma && lemmaChipClickable) ? pal.accentBorder : pal.lemmaBorder);
+                macui::fillRoundedRect(ctx, lemmaChipRect, ui::kRadiusPill, chipBg);
+                macui::strokeRoundedRect(ctx, CGRectInset(lemmaChipRect, 0.4, 0.4), ui::kRadiusPill, 0.8, chipBd);
                 layLemma.drawAt(NSMakePoint(lemmaChipRect.origin.x + 7.0,
                                             lemmaChipRect.origin.y + (lemmaChipRect.size.height - layLemma.size.height) * 0.5));
             }

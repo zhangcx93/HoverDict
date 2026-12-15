@@ -3,6 +3,12 @@
 All notable changes to HoverDict are documented here.
 This file is automatically synchronized from `changelogs/releases.json` (which powers the in-app 13-language What's New view).
 
+## v1.1.0 (2026-12-15)
+
+- Added high-confidence AI spelling typo correction across both hover pickup and Main Window search, showing a correction chip with full dictionary definitions while storing only the corrected word in history
+- Upgraded lookup history with per-word deduplication, lookup counts, and newest-first multi-context encounter lists that merge duplicate sentences and redundant meanings while keeping history pills clean without hover tooltips or app labels
+- Omitted redundant sentence translations when the captured sentence is already in your target language, showing only the contextual meaning and highlighted original sentence
+
 ## v1.0.2 (2026-12-11)
 
 - Replaced the Windows self-updater with a native zero-console GUI updater, fixing silent update failures, console window flashes, and short-path installs

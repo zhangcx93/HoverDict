@@ -101,15 +101,25 @@ void PopupWindow::buildOfflineLayouts() {
     bool lemmaPlacedInline = false;
     lemmaChipWord_.clear();
     lemmaChipClickable_ = false;
-    std::string chipWord = viewingLemma_
-        ? (preLemmaDict_.headword.empty() ? preLemmaDict_.queriedWord : preLemmaDict_.headword)
-        : ((!dict_.lemma.empty() && toLowerUtf8(dict_.lemma) != toLowerUtf8(dict_.headword)) ? dict_.lemma : "");
-    if (!chipWord.empty()) {
-        lemmaChipWord_ = utf8ToWide(chipWord);
-        lemmaChipClickable_ = viewingLemma_ || (onLookup_ != nullptr && onLookup_(chipWord).found);
+    lemmaChipIsTypo_ = false;
+    if (!viewingLemma_ && !dict_.typoOriginal.empty() &&
+        toLowerUtf8(dict_.typoOriginal) != toLowerUtf8(displayedHeadword())) {
+        lemmaChipIsTypo_ = true;
+        lemmaChipWord_ = trFmtW(uiLang_, StrId::PopupTypoChipFmt, utf8ToWide(dict_.typoOriginal));
         dw->CreateTextLayout(lemmaChipWord_.c_str(), static_cast<UINT32>(lemmaChipWord_.size()),
                              dictFmt_.badge.Get(), std::max(120.0f, contentW - 44.0f), 20.0f, &layLemma_);
         if (layLemma_) lemmaPillW = ui::measureLemmaChipWidth(layLemma_.Get());
+    } else {
+        std::string chipWord = viewingLemma_
+            ? (preLemmaDict_.headword.empty() ? preLemmaDict_.queriedWord : preLemmaDict_.headword)
+            : ((!dict_.lemma.empty() && toLowerUtf8(dict_.lemma) != toLowerUtf8(dict_.headword)) ? dict_.lemma : "");
+        if (!chipWord.empty()) {
+            lemmaChipWord_ = utf8ToWide(chipWord);
+            lemmaChipClickable_ = viewingLemma_ || (onLookup_ != nullptr && onLookup_(chipWord).found);
+            dw->CreateTextLayout(lemmaChipWord_.c_str(), static_cast<UINT32>(lemmaChipWord_.size()),
+                                 dictFmt_.badge.Get(), std::max(120.0f, contentW - 44.0f), 20.0f, &layLemma_);
+            if (layLemma_) lemmaPillW = ui::measureLemmaChipWidth(layLemma_.Get());
+        }
     }
 
     float afterHwX = headwordRect_.right + 8.0f;
@@ -200,9 +210,10 @@ void PopupWindow::buildOnlineLayouts() {
     const float contentW = placement_.cardWidthDip - kPadX * 2.0f;
     float y = onlineStartY_ + 12.0f;
     const bool hasSentenceBlock = !ai_.sentence.text.empty() || !ai_.translation.text.empty();
+    const bool hasTranslation = !ai_.translation.text.empty();
 
     aiHeaderY_ = y;
-    std::wstring hdr = trW(uiLang_, hasSentenceBlock ? StrId::PopupAiHeader : StrId::PopupAiContextHeader);
+    std::wstring hdr = trW(uiLang_, hasTranslation ? StrId::PopupAiHeader : StrId::PopupAiContextHeader);
     dw->CreateTextLayout(hdr.c_str(), static_cast<UINT32>(hdr.size()), dictFmt_.section.Get(), 210.0f, 20.0f, &layAiHeader_);
     DWRITE_TEXT_METRICS hdrM{};
     if (layAiHeader_) layAiHeader_->GetMetrics(&hdrM);
@@ -562,7 +573,7 @@ void PopupWindow::renderFrame(bool isRetry) {
     }
     if (layLemma_ && !lemmaChipRect_.empty()) {
         ui::drawLemmaChip(surf_.factory(), rt, dw, lemmaChipRect_, layLemma_.Get(),
-                          lemmaChipWord_, viewingLemma_, hoverLemma_, pal, dark_);
+                          lemmaChipWord_, viewingLemma_, hoverLemma_, pal, dark_, 1.0f, lemmaChipIsTypo_);
     }
     const float tagRightX = !pinBtn_.empty() ? (pinBtn_.left - kPinGap) : (cardW - kPadX);
     if (copiedToastActive_) {
