@@ -80,6 +80,7 @@ enum class AiJsonSchemaKind {
     GenericJson,
     HoverExplain,
     HoverExplainFast,
+    FastHoverTranslate,
     VisionStage1,
     WordExplain,
     SentenceTranslate,
@@ -160,6 +161,7 @@ OllamaShowResult queryOllamaShow(const std::string& baseUrl,
                                  const std::atomic<bool>* cancelFlag);
 bool isLikelyThinkingModelName(const std::string& model);
 bool isOllamaMandatoryLowThinkModel(const std::string& model);
+bool isSlowerCloudReasoningModel(const std::string& model);
 bool isVisionRejectionError(int statusCode, const std::string& responseBody);
 std::string sanitizeErrorSnippet(std::string s);
 std::string formatTokenUsage(int inTok, int outTok, int imgTok = 0, int thoughtTok = 0, int cachedTok = 0);
@@ -282,6 +284,10 @@ LlmJsonParseStatus parseAiExplainJsonDetailed(const std::string& rawLlm,
 bool tryExtractPartialStreamingHoverJson(const std::string& accumulatedJson,
                                          const std::string& fallbackWord,
                                          AiExplainResult& outPartial);
+// Incrementally extracts completed `context_meaning` from a streaming FastHoverTranslate JSON prefix
+// as soon as `"translation"` begins streaming.
+bool tryExtractPartialFastTranslateJson(const std::string& accumulatedJson,
+                                        std::string& outContextMeaning);
 
 std::string buildPromptExamplesForHover(const std::string& targetLang, bool includeAlignments = true);
 std::string buildPromptExampleJson(const std::string& targetLang);

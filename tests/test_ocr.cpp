@@ -163,6 +163,133 @@ void testSentenceExtraction() {
         EXPECT_TRUE(bHit.sentence.find("Third") == std::string::npos);
         EXPECT_TRUE(bHit.sentence.find("Confucianism shaped civic duty") != std::string::npos);
     }
+
+    // Dotted inline code inside parentheses & OCR-split filenames must NOT chop off sentence prefix
+    {
+        // Case A: Tightly touching WinRT boxes "(cr." + "truncated" rejoin cleanly without a bogus space
+        std::vector<OcrLineBox> tightCodeLines = {
+            { "Added strict truncation retry (cr. truncated / salvaged JSON) plus", {
+                { "Added", { 100, 100, 148, 120 } }, { "strict", { 155, 100, 195, 120 } },
+                { "truncation", { 202, 100, 278, 120 } }, { "retry", { 285, 100, 322, 120 } },
+                { "(cr.", { 329, 100, 355, 120 } }, { "truncated", { 356, 100, 430, 120 } },
+                { "/", { 437, 100, 444, 120 } }, { "salvaged", { 451, 100, 518, 120 } },
+                { "JSON)", { 525, 100, 572, 120 } }, { "plus", { 579, 100, 612, 120 } }
+            }, { 100, 100, 612, 120 } },
+            { "completeness guard so partial translations are never saved.", {
+                { "completeness", { 100, 126, 200, 146 } }, { "guard", { 207, 126, 250, 146 } },
+                { "so", { 257, 126, 275, 146 } }, { "partial", { 282, 126, 332, 146 } },
+                { "translations", { 339, 126, 430, 146 } }, { "are", { 437, 126, 462, 146 } },
+                { "never", { 469, 126, 512, 146 } }, { "saved.", { 519, 126, 568, 146 } }
+            }, { 100, 126, 568, 146 } }
+        };
+        OcrHit sHit = extractHoveredWordAndSentence(tightCodeLines, 480, 110, 96);
+        EXPECT_TRUE(sHit.found && sHit.hasSentenceContext);
+        EXPECT_EQ(sHit.word, std::string("salvaged"));
+        EXPECT_EQ(sHit.sentence, std::string("Added strict truncation retry (cr.truncated / salvaged JSON) plus completeness guard so partial translations are never saved."));
+
+        // Case B: Wrapped across line break ("(cr." at end of line 1, "truncated / salvaged JSON)" on line 2)
+        std::vector<OcrLineBox> wrappedCodeLines = {
+            { "- Added strict truncation retry (cr.", {
+                { "-", { 86, 100, 94, 120 } }, { "Added", { 100, 100, 148, 120 } },
+                { "strict", { 155, 100, 195, 120 } }, { "truncation", { 202, 100, 278, 120 } },
+                { "retry", { 285, 100, 322, 120 } }, { "(cr.", { 329, 100, 355, 120 } }
+            }, { 86, 100, 355, 120 } },
+            { "truncated / salvaged JSON) plus completeness guard.", {
+                { "truncated", { 100, 126, 174, 146 } }, { "/", { 181, 126, 188, 146 } },
+                { "salvaged", { 195, 126, 262, 146 } }, { "JSON)", { 269, 126, 316, 146 } },
+                { "plus", { 323, 126, 356, 146 } }, { "completeness", { 363, 126, 462, 146 } },
+                { "guard.", { 469, 126, 518, 146 } }
+            }, { 100, 126, 518, 146 } }
+        };
+        OcrHit wHit = extractHoveredWordAndSentence(wrappedCodeLines, 225, 136, 96);
+        EXPECT_TRUE(wHit.found && wHit.hasSentenceContext);
+        EXPECT_EQ(wHit.word, std::string("salvaged"));
+        EXPECT_TRUE(wHit.sentence.find("Added strict truncation retry") != std::string::npos);
+        EXPECT_TRUE(wHit.sentence.find("completeness guard.") != std::string::npos);
+
+        // Case C: Number+unit sentence end ("1.5s. I left...") MUST terminate sentence cleanly (not treated as initial 's.')
+        std::vector<OcrLineBox> unitEndLines = {
+            { "Latency stayed around 0.9s-1.5s. I left config.json untouched.", {
+                { "Latency", { 100, 100, 158, 120 } }, { "stayed", { 165, 100, 215, 120 } },
+                { "around", { 222, 100, 276, 120 } }, { "0.9s-1.5s.", { 283, 100, 362, 120 } },
+                { "I", { 370, 100, 378, 120 } }, { "left", { 385, 100, 412, 120 } },
+                { "config.json", { 419, 100, 500, 120 } }, { "untouched.", { 507, 100, 588, 120 } }
+            }, { 100, 100, 588, 120 } }
+        };
+        OcrHit uHit1 = extractHoveredWordAndSentence(unitEndLines, 125, 110, 96);
+        EXPECT_EQ(uHit1.sentence, std::string("Latency stayed around 0.9s-1.5s."));
+        OcrHit uHit2 = extractHoveredWordAndSentence(unitEndLines, 540, 110, 96);
+        EXPECT_EQ(uHit2.sentence, std::string("I left config.json untouched."));
+
+        // Case D: Casual all-lowercase sentences & standalone parenthesized sentence still split cleanly
+        std::vector<OcrLineBox> casualLines = {
+            { "i tried it. it worked great.", {
+                { "i", { 100, 100, 108, 120 } }, { "tried", { 115, 100, 150, 120 } },
+                { "it.", { 157, 100, 175, 120 } }, { "it", { 183, 100, 196, 120 } },
+                { "worked", { 203, 100, 258, 120 } }, { "great.", { 265, 100, 312, 120 } }
+            }, { 100, 100, 312, 120 } }
+        };
+        OcrHit cHit = extractHoveredWordAndSentence(casualLines, 225, 110, 96);
+        EXPECT_EQ(cHit.sentence, std::string("it worked great."));
+
+        std::vector<OcrLineBox> parenSentLines = {
+            { "First sentence. (Second sentence.) Third sentence.", {
+                { "First", { 100, 100, 136, 120 } }, { "sentence.", { 143, 100, 215, 120 } },
+                { "(Second", { 223, 100, 285, 120 } }, { "sentence.)", { 292, 100, 372, 120 } },
+                { "Third", { 380, 100, 422, 120 } }, { "sentence.", { 429, 100, 502, 120 } }
+            }, { 100, 100, 502, 120 } }
+        };
+        OcrHit p3Hit = extractHoveredWordAndSentence(parenSentLines, 400, 110, 96);
+        EXPECT_EQ(p3Hit.sentence, std::string("Third sentence."));
+
+        // Case E: Exact 'clustering' regression — OCR misreads "0.72" as "( o. 72" and wraps "0.65," on line 2
+        std::vector<OcrLineBox> clusteringLines = {
+            { "\xE2\x80\xA2 Slightly relaxed lower line-height clustering ratio ( o. 72 \xE2\x86\x92", {
+                { "\xE2\x80\xA2", { 84, 100, 94, 120 } }, { "Slightly", { 100, 100, 155, 120 } },
+                { "relaxed", { 162, 100, 218, 120 } }, { "lower", { 225, 100, 268, 120 } },
+                { "line-height", { 275, 100, 358, 120 } }, { "clustering", { 365, 100, 442, 120 } },
+                { "ratio", { 449, 100, 486, 120 } }, { "(", { 492, 100, 498, 120 } },
+                { "o.", { 504, 100, 518, 120 } }, { "72", { 524, 100, 542, 120 } },
+                { "\xE2\x86\x92", { 548, 100, 562, 120 } }
+            }, { 84, 100, 562, 120 } },
+            { "0. 65, keeping upper bound 1.35) so short lines stay attached.", {
+                { "0.", { 100, 126, 116, 146 } }, { "65,", { 122, 126, 146, 146 } },
+                { "keeping", { 153, 126, 212, 146 } }, { "upper", { 219, 126, 262, 146 } },
+                { "bound", { 269, 126, 316, 146 } }, { "1.35)", { 323, 126, 362, 146 } },
+                { "so", { 369, 126, 386, 146 } }, { "short", { 393, 126, 434, 146 } },
+                { "lines", { 441, 126, 478, 146 } }, { "stay", { 485, 126, 518, 146 } },
+                { "attached.", { 525, 126, 595, 146 } }
+            }, { 100, 126, 595, 146 } }
+        };
+        OcrHit clHit = extractHoveredWordAndSentence(clusteringLines, 400, 110, 96);
+        EXPECT_TRUE(clHit.found && clHit.hasSentenceContext);
+        EXPECT_EQ(clHit.word, std::string("clustering"));
+        EXPECT_TRUE(clHit.sentence.rfind("Slightly relaxed", 0) == 0); // Leading "• " bullet stripped cleanly
+        EXPECT_TRUE(clHit.sentence.find("stay attached.") != std::string::npos);
+        EXPECT_TRUE(!hasSuspiciousOcrSentenceBoundary(clHit));
+
+        // Case F: Universal structural integrity detector catches ANY broken/unbalanced/truncated OCR fragment
+        OcrHit brokenOpen;
+        brokenOpen.found = true; brokenOpen.word = "clustering"; brokenOpen.hasSentenceContext = true;
+        brokenOpen.sentence = "Slightly relaxed lower line-height clustering ratio ( o.";
+        EXPECT_TRUE(hasSuspiciousOcrSentenceBoundary(brokenOpen));
+
+        OcrHit brokenClose;
+        brokenClose.found = true; brokenClose.word = "salvaged"; brokenClose.hasSentenceContext = true;
+        brokenClose.sentence = "truncated / salvaged JSON) plus completeness guard.";
+        EXPECT_TRUE(hasSuspiciousOcrSentenceBoundary(brokenClose));
+
+        OcrHit clampedHit;
+        clampedHit.found = true; clampedHit.word = "thinking"; clampedHit.hasSentenceContext = true;
+        clampedHit.sentence = "Note on config.json: latency spikes occurred";
+        clampedHit.sentenceTruncated = true;
+        EXPECT_TRUE(hasSuspiciousOcrSentenceBoundary(clampedHit));
+
+        OcrHit cleanNumList;
+        cleanNumList.found = true; cleanNumList.word = "resilient"; cleanNumList.hasSentenceContext = true;
+        cleanNumList.sentence = "1) She remained resilient (even after setbacks).";
+        EXPECT_TRUE(!hasSuspiciousOcrSentenceBoundary(cleanNumList));
+    }
 }
 
 void testMixedCjkOcrAndHoverPrecision() {

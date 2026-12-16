@@ -2,6 +2,7 @@
 #include "common/i18n.h"
 #include "common/utf8.h"
 #include "dict/phonetic_utils.h"
+#include "ocr/sentence_extractor.h"
 
 namespace hoverdict {
 
@@ -244,11 +245,11 @@ std::string buildDictGapPromptRule(const std::string& targetLang) {
     return "Dictionary gap-fill fields: "
            "`phonetic`: exact pronunciation of `word` — for Chinese ALWAYS use Hanyu Pinyin with Unicode tone marks (e.g. \"shén jīng wǎng luò\", \"lǚ xíng\", NEVER tone numbers like shen2); "
            "for Japanese use Hiragana reading + IPA when kanji is present (e.g. \"にほんご /ɲihoŋɡo/\") or IPA for pure kana; "
-           "for English and all other languages (Turkish, French, German, Spanish, Russian, Arabic, Korean, etc.) use standard IPA without outer slashes (e.g. \"rɪˈzɪliənt\", \"alɡoɾitmaˈlaɾɯ\", \"ʁe.zi.ljɑ̃\"); "
+           "for English and all other languages (Turkish, French, German, Spanish, Russian, Arabic, Korean, etc.) use standard IPA of `word` without outer slashes (e.g. \"rɪˈzɪliənt\", \"alɡoɾitmaˈlaɾɯ\", \"ʁe.zi.ljɑ̃\", \"k͈ot̚\" — NEVER plain Romanization); "
            "set \"\" ONLY for unpronounceable alphanumeric codes/IDs/symbols (e.g. \"iGluSnFR3\", \"pAAV9\", \"0xFF\"). "
            "`lemma`: base/dictionary form ONLY if `word` is an inflected or conjugated form (e.g. \"algoritmaları\"->\"algoritma\", \"running\"->\"run\", \"食べました\"->\"食べる\"), else \"\". "
            "`dict_def`: ONLY when the offline dictionary is missing definitions for `word` (or you corrected `word` to a different term), give 1-2 ultra-concise lexical definition lines in " + targetLang +
-           " with standard POS prefix(es) separated by \\n (e.g. \"n. 神经网络；人工神经网络\" or \"adj. durable; resilient\"); otherwise set \"\" (also set \"\" for codes/proper nouns already fully explained by `context_meaning`).";
+           " with standard English POS prefix(es) (`n.`, `v.`, `adj.`, `adv.`, `prep.`, `int.`, `phr.`) separated by \\n (e.g. \"n. 神经网络；人工神经网络\" or \"adj. durable; resilient\" — NEVER localized POS tags like \"[名词]\" or \"代词+名词：\"); otherwise set \"\" (also set \"\" for codes/proper nouns already fully explained by `context_meaning`).";
 }
 
 std::string formatDictGapHintForPrompt(const DictEntry* initialDict, const std::string& word,
@@ -293,8 +294,16 @@ std::string buildVisionUserPrompt(const std::string& lead,
             : "\nFast OCR hint (may be wrong, truncated, or missing diacritics — always trust the magnified close-up pixels): word=\"";
         out += ocrHit.word + "\"";
         if (ocrHasSafeSentence) {
-            const std::string& draftSrc = !ocrHit.sentenceLines.empty() ? ocrHit.sentenceLines : ocrHit.sentence;
-            out += "\nRough OCR draft excerpt (may include attached headings, metadata, UI chrome, or adjacent lines — trim to ONLY the real sentence):\n" + draftSrc;
+            if (hasSuspiciousOcrSentenceBoundary(ocrHit)) {
+                if (!ocrHit.paragraphContext.empty()) {
+                    out += "\nRough OCR paragraph excerpt (local sentence boundary looked incomplete — isolate the FULL complete sentence containing the hovered word directly from the screenshot pixels):\n" + ocrHit.paragraphContext;
+                } else {
+                    out += "\nNote: local OCR truncated the sentence boundary — read the FULL complete sentence containing the hovered word directly from the screenshot pixels.";
+                }
+            } else {
+                const std::string& draftSrc = !ocrHit.sentenceLines.empty() ? ocrHit.sentenceLines : ocrHit.sentence;
+                out += "\nRough OCR draft excerpt (may include attached headings, metadata, UI chrome, or adjacent lines — trim to ONLY the real sentence):\n" + draftSrc;
+            }
         }
     }
     out += "\n" + dictGapHint;
@@ -337,12 +346,24 @@ std::string buildCloudHoverSystemPrompt(const std::string& targetLang,
                "Rules:\n"
                "1) word: Read exact characters from bottom-right close-up & bottom-left strip FIRST (trust pixels over any OCR hint; if a Local pixel-stroke glyph match fits the close-up, use that exact char — never substitute a common look-alike; preserve diacritics; for CJK/KR extract the natural 1-4 char term; ignore code/math operators; join hyphenated wraps; keep surface form; \"\" if blank).\n"
                "2) typo_of: \"\" by default; ONLY when offline dict is missing AND visible text is unmistakably a spelling typo of a standard word (never proper nouns, slang, codes, or OCR misreads), set `word` to the corrected spelling and `typo_of` to the misspelled token.\n"
-               "3) Dict gap-fill: `phonetic` (Unicode tone-marked Pinyin for ZH, Kana+IPA for JA, IPA without slashes for others, \"\" for codes/IDs), `lemma` (base form if inflected, else \"\"), `dict_def` (1-2 concise POS+def lines in " + targetLang + " ONLY if offline dict missing or word corrected, else \"\").\n"
+               "3) Dict gap-fill: `phonetic` of exact `word` (Unicode tone-marked Pinyin for ZH, Kana+IPA for JA, standard IPA without slashes for EN/KO/TR/EU — NEVER plain Romanization; \"\" for codes/IDs), `lemma` (base form if inflected, else \"\"), `dict_def` (1-2 concise lines in " + targetLang + " with standard English POS prefix like n./v./adj./adv./prep./int./phr., e.g. \"n. 乱码；乱码现象\" — NEVER \"[名词]\" or \"代词+名词：\", ONLY if offline dict missing or word corrected, else \"\").\n"
                "4) context_meaning: concise 1-line " + targetLang + " meaning grounded in THIS exact visual scene/app (put exact game/app/web/UI meaning first).\n"
                "5) Sentence & translation: Set `in_sentence`=true ONLY if hovered word sits inside a real prose/chat/code/math sentence (isolated UI buttons, menus, tabs, icons, or headings MUST set `in_sentence`=false with empty `sentence`/`translation`/`highlight_in_translation`). "
                "When true: isolate ONLY that single sentence/message into `sentence` (join wrapped lines; strip headings, @handles, timestamps, counts, UI chrome; "
-               "CHAT / LIVE-STREAM SPEAKER STRIPPING: in Twitch/Chzzk/SOOP/YouTube/Bilibili/Discord/KakaoTalk/game chats, strip leading speaker nicknames, badges, level tags, and timestamps via visual color/weight/badge or grammar EVEN WITH NO COLON unless [[word]] is inside the nickname), wrapping hovered word in [[...]]. "
-               "If `sentence` is already in " + targetLang + ", leave `translation`=\"\" and `highlight_in_translation`=\"\"; otherwise translate naturally into " + targetLang + " (zero untranslated common words; preserve proper nouns/math/code), wrap ONLY the target word's counterpart in [[...]] in `translation` (even if word order reverses), and copy it without brackets to `highlight_in_translation`.\n" +
+               "CHAT / LIVE-STREAM SPEAKER STRIPPING: in Twitch/Chzzk/SOOP/YouTube/Bilibili/Discord/KakaoTalk/game chats, strip leading speaker nicknames, badges, level tags, and timestamps via visual color/weight/badge or grammar EVEN WITH NO COLON unless [[word]] is inside the nickname — never translate a speaker's handle as part of the sentence), wrapping hovered word in [[...]]. "
+               "If `sentence` is already in " + targetLang + ", leave `translation`=\"\" and `highlight_in_translation`=\"\"; otherwise translate completely and naturally into " + targetLang + " (zero untranslated common words or slang such as Korean ㅋㅋ->哈哈, zero slash alternatives like A/B; preserve proper nouns/math/code), wrap ONLY the exact counterpart of [[word]] (consistent with `context_meaning`; never highlight an adjacent modifier, verb, or noun even when word order reverses) in [[...]] inside `translation`, and copy it without brackets to `highlight_in_translation`.\n" +
+               hoverExamples + "\n"
+               "Output ONLY valid minified JSON with keys in exact order: " + keyOrder;
+    }
+    if (!hasImage && !includeAlignments) {
+        return "You are a fast, precise multilingual hover dictionary that understands app, game, desktop, web UI, and prose context.\n"
+               "Rules:\n"
+               "1) word & typo_of: exact hovered source word; leave `typo_of`=\"\" by default (ONLY when offline dict is missing AND the token is unmistakably a spelling typo with no other valid explanation — never proper nouns, slang, or codes — set `word` to the corrected spelling and `typo_of` to the misspelled token).\n"
+               "2) Dict gap-fill: `phonetic` of exact `word` (Unicode tone-marked Pinyin for ZH, Kana+IPA for JA, standard IPA without slashes for others — NEVER plain Romanization; \"\" for codes/IDs), `lemma` (base form if inflected, else \"\"), `dict_def` (1-2 concise lines in " + targetLang + " with standard English POS prefix like n./v./adj./adv./prep./int./phr. ONLY if offline dict missing or word corrected, else \"\").\n"
+               "3) context_meaning: concise 1-line " + targetLang + " meaning specific to THIS exact sentence/app/domain (put the exact contextual sense first).\n"
+               "4) Sentence & translation: " + buildSentenceCleanupPromptRule(false) + " "
+               "When `in_sentence` is true, wrap ONLY the hovered surface word in [[...]] inside `sentence`. If `sentence` is already in " + targetLang + ", leave `translation`=\"\" and `highlight_in_translation`=\"\"; otherwise translate completely and naturally into " + targetLang + " (zero untranslated common words/slang, zero slash alternatives like A/B; preserve proper nouns/math/code), wrap ONLY the exact counterpart of [[word]] (consistent with `context_meaning`; never highlight an adjacent word even when word order reverses) in [[...]], and copy it without brackets to `highlight_in_translation`. "
+               "If standalone UI button/menu/tab/icon/heading (NOT in a sentence), set `in_sentence`=false with empty `sentence`/`translation`/`highlight_in_translation`.\n" +
                hoverExamples + "\n"
                "Output ONLY valid minified JSON with keys in exact order: " + keyOrder;
     }
@@ -460,20 +481,15 @@ void buildTextLookupPrompts(bool isCloud,
 
 const std::string& getAlignSystemPrompt() {
     static const std::string kAlignSys =
-        "Align every meaningful word or minimal compound in S to its EXACT verbatim substring in T (in left-to-right order of S).\n"
-        "Rules:\n"
-        "1) Output ONLY valid minified JSON: {\"a\":[{\"s\":\"...\",\"t\":\"...\"}]}.\n"
-        "2) Prefer single-word pairs (split modifiers, nouns, verbs separately), EXCEPT indivisible 2-word compounds/idioms (e.g. \"cherry blossoms\"->\"樱花\", \"machine learning\"->\"机器学习\").\n"
-        "3) Skip omitted articles/particles (a/an/the/of) when they have no real counterpart — NEVER map an article to a noun or a content word to a lone particle like 的/那/这.\n"
-        "4) NEVER map a single word to an entire multi-word clause. For split prepositions like Chinese 在...中, emit two pairs sharing `s`: {\"s\":\"amidst\",\"t\":\"在\"},{\"s\":\"amidst\",\"t\":\"中\"}.\n"
-        "Example 1:\n"
+        "Align every meaningful word or minimal compound in S to its EXACT verbatim substring in T (left-to-right order of S).\n"
+        "Rules: (1) Output ONLY minified JSON: {\"a\":[{\"s\":\"...\",\"t\":\"...\"}]}. "
+        "(2) Prefer single-word pairs (split modifiers, nouns, verbs separately), except indivisible 2-word compounds/idioms. "
+        "(3) Skip omitted articles/particles (a/an/the/of); never map an article to a noun or a content word to a lone particle like 的/那/这. "
+        "(4) Never map a single word to a whole clause. For split prepositions like 在...中, emit two pairs sharing `s`: {\"s\":\"amidst\",\"t\":\"在\"},{\"s\":\"amidst\",\"t\":\"中\"}.\n"
+        "Example:\n"
         "S: The ephemeral beauty of cherry blossoms feels remarkably resilient amidst the bustle of spring.\n"
         "T: 樱花转瞬即逝的美，在春日喧嚣中显得格外坚韧。\n"
-        "{\"a\":[{\"s\":\"ephemeral\",\"t\":\"转瞬即逝\"},{\"s\":\"beauty\",\"t\":\"美\"},{\"s\":\"cherry blossoms\",\"t\":\"樱花\"},{\"s\":\"feels\",\"t\":\"显得\"},{\"s\":\"remarkably\",\"t\":\"格外\"},{\"s\":\"resilient\",\"t\":\"坚韧\"},{\"s\":\"amidst\",\"t\":\"在\"},{\"s\":\"amidst\",\"t\":\"中\"},{\"s\":\"bustle\",\"t\":\"喧嚣\"},{\"s\":\"spring\",\"t\":\"春日\"}]}\n"
-        "Example 2:\n"
-        "S: She remained resilient despite the setback.\n"
-        "T: 尽管遭遇挫折，她依然保持坚韧。\n"
-        "{\"a\":[{\"s\":\"She\",\"t\":\"她\"},{\"s\":\"remained\",\"t\":\"依然保持\"},{\"s\":\"resilient\",\"t\":\"坚韧\"},{\"s\":\"despite\",\"t\":\"尽管遭遇\"},{\"s\":\"setback\",\"t\":\"挫折\"}]}";
+        "{\"a\":[{\"s\":\"ephemeral\",\"t\":\"转瞬即逝\"},{\"s\":\"beauty\",\"t\":\"美\"},{\"s\":\"cherry blossoms\",\"t\":\"樱花\"},{\"s\":\"feels\",\"t\":\"显得\"},{\"s\":\"remarkably\",\"t\":\"格外\"},{\"s\":\"resilient\",\"t\":\"坚韧\"},{\"s\":\"amidst\",\"t\":\"在\"},{\"s\":\"amidst\",\"t\":\"中\"},{\"s\":\"bustle\",\"t\":\"喧嚣\"},{\"s\":\"spring\",\"t\":\"春日\"}]}";
     return kAlignSys;
 }
 
@@ -529,17 +545,5 @@ void buildParagraphPrompts(bool asVision,
     }
 }
 
-const char* kHoverTypoFieldRule =
-    "`typo_of`: leave \"\" by default; ONLY when the offline dictionary has NO entry AND the visible token is clearly a spelling typo of a standard dictionary word with no other valid explanation (e.g. \"recieve\"->\"receive\", even if capitalized; NEVER for real proper nouns, names, brands, slang, codes/acronyms, or OCR misreads), set `word` to the corrected spelling, set `typo_of` to the misspelled surface token, and write `phonetic`/`lemma`/`dict_def`/`context_meaning` purely for the corrected standard word as a normal lookup (keep the screen's verbatim token wrapped in [[...]] in `sentence`).";
-
-const char* kSearchTypoFieldRule =
-    "`typo_of`: leave \"\" by default; ONLY when the offline dictionary has NO entry AND the queried word is clearly a spelling typo of a standard dictionary word with no other valid explanation (e.g. \"recieve\"->\"receive\", even if capitalized; NEVER for real proper nouns, names, brands, slang, or technical codes), set `word` to the corrected standard spelling, set `typo_of` to the misspelled input, and generate ALL remaining fields (`phonetic`, `lemma`, `dict_def`, `context_meaning`, example `sentence` wrapping `[[corrected word]]`, `translation`, `alignments`) purely for the corrected word as a normal dictionary lookup — NEVER write the misspelled token in `sentence` or explain it as if it were a real word.";
-
 } // namespace ai_detail
-const char* kHoverTypoFieldRule =
-    "`typo_of`: leave \"\" by default; ONLY when the offline dictionary has NO entry AND the visible token is clearly a spelling typo of a standard dictionary word with no other valid explanation (e.g. \"recieve\"->\"receive\", even if capitalized; NEVER for real proper nouns, names, brands, slang, codes/acronyms, or OCR misreads), set `word` to the corrected spelling, set `typo_of` to the misspelled surface token, and write `phonetic`/`lemma`/`dict_def`/`context_meaning` purely for the corrected standard word as a normal lookup (keep the screen's verbatim token wrapped in [[...]] in `sentence`).";
-
-const char* kSearchTypoFieldRule =
-    "`typo_of`: leave \"\" by default; ONLY when the offline dictionary has NO entry AND the queried word is clearly a spelling typo of a standard dictionary word with no other valid explanation (e.g. \"recieve\"->\"receive\", even if capitalized; NEVER for real proper nouns, names, brands, slang, or technical codes), set `word` to the corrected standard spelling, set `typo_of` to the misspelled input, and generate ALL remaining fields (`phonetic`, `lemma`, `dict_def`, `context_meaning`, example `sentence` wrapping `[[corrected word]]`, `translation`, `alignments`) purely for the corrected word as a normal dictionary lookup — NEVER write the misspelled token in `sentence` or explain it as if it were a real word.";
-
 } // namespace hoverdict

@@ -146,8 +146,10 @@ struct ConnectorCallContext {
 
         if (kind == CloudConnectorKind::GeminiNative) {
             if (!caps.omitReasoningEffort &&
-                (lowBody.find("thinking") != std::string::npos || lowBody.find("minimal") != std::string::npos)) {
-                if (!caps.geminiPreferLowThinking && lowBody.find("minimal") != std::string::npos) {
+                (lowBody.find("thinking") != std::string::npos ||
+                 lowBody.find("minimal") != std::string::npos ||
+                 lowBody.find("budget") != std::string::npos)) {
+                if (!caps.geminiPreferLowThinking) {
                     return mark([](EndpointCapFlags& f) { f.geminiPreferLowThinking = true; });
                 }
                 return mark([](EndpointCapFlags& f) { f.omitReasoningEffort = true; });
@@ -582,20 +584,22 @@ ChatCallResponse executeChatCompletionStream(const ChatCallRequest& req,
     ConnectorCallContext ctx;
     if (!ctx.init(req, true, out.error)) return out;
 
+    int minOutputTokens = 0;
     auto buildBody = [&]() -> std::string {
         if (ctx.kind == CloudConnectorKind::GeminiNative) {
             return buildGeminiNativePayload(req, ctx.caps.omitReasoningEffort, ctx.caps.omitMediaResolution,
-                                            ctx.caps.omitJsonSchema, 0, ctx.caps.geminiPreferLowThinking).dump();
+                                            ctx.caps.omitJsonSchema, minOutputTokens, ctx.caps.geminiPreferLowThinking).dump();
         }
         if (ctx.kind == CloudConnectorKind::OllamaNative) {
             const bool sendThink = ctx.shouldSendOllamaThink(req.model);
             const char* thinkLvl = (sendThink && isOllamaMandatoryLowThinkModel(req.model)) ? "low" : nullptr;
-            const int minTok = (sendThink && thinkLvl) ? std::max(req.maxTokens, 2048) : 0;
+            const int minTok = std::max(minOutputTokens, (sendThink && thinkLvl) ? std::max(req.maxTokens, 2048) : 0);
             return buildOllamaNativePayload(req, true, sendThink, thinkLvl,
                                             ctx.caps.omitJsonSchema, ctx.caps.omitResponseFormat, minTok).dump();
         }
         JsonValue payload = buildOpenAiCompatiblePayload(req, ctx.kind, ctx.caps.omitReasoningEffort,
-                                                         ctx.caps.omitJsonSchema, ctx.caps.omitResponseFormat);
+                                                         ctx.caps.omitJsonSchema, ctx.caps.omitResponseFormat,
+                                                         nullptr, minOutputTokens);
         payload["stream"] = true;
         return payload.dump();
     };
@@ -678,6 +682,14 @@ ChatCallResponse executeChatCompletionStream(const ChatCallRequest& req,
             }
             break;
         }
+        bodyStr = buildBody();
+        runOnce();
+    }
+
+    if (resp.ok() && truncated && !emittedAny &&
+        !(req.cancelFlag && req.cancelFlag->load(std::memory_order_relaxed))) {
+        logInfo("AI stream exhausted output budget before emitting content; retrying with larger token limit");
+        minOutputTokens = std::max(req.maxTokens * 2, 4096);
         bodyStr = buildBody();
         runOnce();
     }

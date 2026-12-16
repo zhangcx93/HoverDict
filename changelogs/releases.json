@@ -2,6 +2,77 @@
   "schema_version": 1,
   "releases": [
     {
+      "version": "1.2.1",
+      "date": "2026-12-16",
+      "highlights": {
+        "en": [
+          "Fixed incomplete Smart Multi-API translations and latency spikes on Gemini 3.7/3.8 Flash by using thinkingBudget: 0 (with safe LOW fallback and higher token floors), adding strict truncation/completeness guards, and streaming rich contextual meanings from the fast translation track",
+          "Accelerated background word alignment by keeping it on fast Flash models with a ~50% leaner prompt, tightened Vision and Text prompts for consistent IPA/POS formatting and natural translations, and surfaced streaming phonetic/definition gap-fills earlier",
+          "Hardened OCR sentence extraction around dotted inline code, wrapped decimals, number-unit endings, and inline parentheses, with automatic Vision/paragraph boundary recovery whenever an OCR excerpt is unbalanced or truncated"
+        ],
+        "zh-Hans": [
+          "修复 Gemini 3.7/3.8 Flash 在云端多 API 智能管线中因隐藏思考消耗输出额度导致的译文截断与长尾卡顿问题（改为 thinkingBudget: 0 并保留 LOW 自动回退与充足 Token 下限），新增严格截断/完整性校验，并升级高速翻译通道流式输出更丰富的语境释义",
+          "将后台词级对齐保留在高速 Flash 模型并精简约 50% 对齐提示词，优化视觉与纯文本提示词以规范 IPA 音标与词性前缀、消除斜杠译法并提升自然度，同时在流式局部阶段提前补全缺失音标与释义",
+          "全面增强 OCR 整句边界识别，兼容点号代码标识符、跨行小数、数字单位句尾与行内括号，并新增通用句子结构完整性检测——一旦检测到括号失衡或截断即自动升级视觉/整段上下文恢复完整原句"
+        ],
+        "zh-Hant": [
+          "修正 Gemini 3.7/3.8 Flash 在雲端多 API 智慧管線中因隱藏思考耗盡輸出額度導致的譯文截斷與延遲飆升問題（改用 thinkingBudget: 0 並保留 LOW 自動降級與充足 Token 下限），新增嚴格截斷／完整性檢查，並升級高速翻譯通道串流輸出更完整的語境釋義",
+          "將背景詞級對齊保留於高速 Flash 模型並精簡約 50% 對齊提示詞，最佳化視覺與純文字提示詞以規範 IPA 音標與詞性前綴、消除斜線譯法並提升自然度，同時於串流局部階段提前補齊缺失音標與定義",
+          "全面強化 OCR 整句邊界辨識，妥善處理點號程式碼識別字、跨行小數、數字單位句尾與行內括號，並新增通用句子結構完整性檢測——偵測到括號失衡或截斷時自動升級視覺／整段上下文以還原完整原句"
+        ],
+        "tr": [
+          "Gemini 3.7/3.8 Flash üzerinde Akıllı Çoklu-API çevirilerinde eksik/kesilmiş sonuçlara ve gecikme sıçramalarına yol açan düşünme bütçesi sorunu thinkingBudget: 0 (güvenli LOW geri dönüşü ve yüksek token tabanı) ile giderildi; sıkı kesilme/bütünlük koruması ve zengin bağlamsal anlam akışı eklendi",
+          "Arka plan kelime hizalaması ~%50 daha kısa istemle hızlı Flash modellerinde tutularak hızlandırıldı; tutarlı IPA/sözcük türü biçimi ve daha doğal çeviriler için Vision ve Metin istemleri iyileştirildi, eksik fonetik/tanım tamamlamaları akış sırasında daha erken gösterilmeye başlandı",
+          "Noktalı satır içi kodlar, bölünmüş ondalık sayılar, sayı-birim bitişleri ve satır içi parantezler için OCR cümle ayrıştırması güçlendirildi; dengesiz veya kesik OCR parçalarını otomatik olarak Vision veya tam paragraf bağlamıyla onaran yapısal bütünlük denetimi eklendi"
+        ],
+        "ja": [
+          "Gemini 3.7/3.8 Flash で思考トークンによりスマート マルチ API の翻訳が途中で切れたり遅延したりする問題を修正しました（thinkingBudget: 0 と安全な LOW フォールバック・出力上限引き上げを適用し、厳密な途切れ検証と高速トラックからの豊かな文脈解説ストリーミングを追加）",
+          "バックグラウンド単語アライメントを高速な Flash モデルに維持しプロンプトを約 50% 軽量化しました。また Vision／テキストプロンプトを改善して IPA・品詞表記の統一と自然な訳文を強化し、欠落した発音・定義補完をストリーミング中に早期表示するようにしました",
+          "ドット区切りのインラインコード、改行をまたぐ小数、数値＋単位の文末、文中の括弧に対する OCR 文境界判定を強化し、括弧の不一致や途切れを検知すると自動的に Vision や段落全体から完全な文を復元する構造整合性チェックを追加しました"
+        ],
+        "ko": [
+          "Gemini 3.7/3.8 Flash에서 숨겨진 사고 토큰으로 인해 스마트 멀티-API 번역이 중간에 잘리거나 지연되던 문제를 수정했습니다(thinkingBudget: 0 및 안전한 LOW 폴백·충분한 출력 토큰 하한 적용, 엄격한 절단/완전성 검사, 빠른 번역 트랙의 풍부한 문맥 의미 스트리밍 추가)",
+          "백그라운드 단어 정렬을 빠른 Flash 모델에 유지하고 프롬프트를 약 50% 경량화해 속도를 높였으며, 일관된 IPA·품사 표기와 자연스러운 번역을 위해 Vision 및 텍스트 프롬프트를 다듬고 스트리밍 중 누락된 발음·정의 보완을 더 빠르게 표시합니다",
+          "점(.)이 포함된 인라인 코드, 줄바꿈 소수, 숫자+단위 문장 끝, 문장 내 괄호에 대한 OCR 문장 경계 인식을 강화하고, 괄호 불균형이나 잘림이 감지되면 Vision 또는 전체 문단 문맥으로 자동 복구하는 구조 무결성 검사를 추가했습니다"
+        ],
+        "es": [
+          "Se corrigieron las traducciones incompletas y los picos de latencia de la aceleración inteligente multi-API en Gemini 3.7/3.8 Flash mediante thinkingBudget: 0 (con respaldo seguro a LOW y mayor margen de tokens), controles estrictos de truncado/integridad y streaming de significados contextuales más ricos",
+          "Se aceleró la alineación de palabras en segundo plano manteniéndola en modelos Flash rápidos con un prompt ~50 % más compacto, se afinaron los prompts de Vision y texto para obtener IPA/categorías gramaticales coherentes y traducciones más naturales, y se muestran antes la fonética y definiciones completadas en streaming",
+          "Se reforzó la detección de límites de oración en OCR frente a código en línea con puntos, decimales partidos, finales con número y unidad y paréntesis internos, añadiendo un detector de integridad estructural que escala automáticamente fragmentos desequilibrados o cortados a Vision o al párrafo completo"
+        ],
+        "fr": [
+          "Correction des traductions tronquées et des pics de latence du pipeline Cloud multi-API sur Gemini 3.7/3.8 Flash grâce à thinkingBudget: 0 (avec repli sécurisé vers LOW et plancher de jetons relevé), ajout de vérifications strictes de complétude et streaming de sens contextuels enrichis",
+          "Accélération de l'alignement lexical en arrière-plan en le conservant sur des modèles Flash rapides avec un prompt allégé d'environ 50 %, affinage des prompts Vision/texte pour des notations IPA/catégories grammaticales homogènes et affichage anticipé de la phonétique et des définitions complétées en streaming",
+          "Renforcement de la détection des frontières de phrase OCR pour le code en ligne à points, les décimales coupées, les fins avec nombre et unité et les parenthèses intégrées, avec un contrôle d'intégrité structurelle escaladant automatiquement les extraits tronqués ou déséquilibrés vers Vision ou le paragraphe complet"
+        ],
+        "de": [
+          "Unvollständige Smart-Multi-API-Übersetzungen und Latenzspitzen bei Gemini 3.7/3.8 Flash wurden durch thinkingBudget: 0 (mit sicherem LOW-Fallback und höherem Token-Minimum), strikte Kürzungs-/Vollständigkeitsprüfungen sowie das Streaming präziser Kontextbedeutungen behoben",
+          "Hintergrund-Wortausrichtung durch Verbleib auf schnellen Flash-Modellen und einen um ~50 % kompakteren Prompt beschleunigt; Vision- und Text-Prompts für konsistente IPA-/Wortart-Formatierung und natürlichere Übersetzungen verfeinert sowie frühere Streaming-Ergänzung fehlender Lautschrift/Definitionen aktiviert",
+          "OCR-Satzgrenzenerkennung für Inline-Code mit Punkten, umbrochene Dezimalzahlen, Zahl-Einheit-Enden und eingeschobene Klammern gehärtet sowie eine strukturelle Integritätsprüfung ergänzt, die abgebrochene oder unausgeglichene OCR-Auszüge automatisch per Vision oder Gesamtabsatz wiederherstellt"
+        ],
+        "ru": [
+          "Исправлены обрывы переводов и скачки задержки в умном мульти-API конвейере на Gemini 3.7/3.8 Flash с помощью thinkingBudget: 0 (с безопасным откатом на LOW и увеличенным лимитом токенов), строгой проверки полноты и потоковой выдачи развёрнутых контекстных пояснений",
+          "Ускорено фоновое выравнивание слов за счёт выполнения на быстрых моделях Flash и сокращения промпта примерно на 50 %; улучшены Vision- и текстовые промпты для единообразной транскрипции IPA/частей речи и естественного перевода, а недостающая фонетика и определения отображаются раньше при стриминге",
+          "Усилено определение границ предложений в OCR для встроенного кода с точками, перенесённых десятичных чисел, окончаний с числом и единицей измерения и скобок внутри фразы; добавлена проверка структурной целостности с автоматическим восстановлением обрезанных фрагментов через Vision или полный абзац"
+        ],
+        "ar": [
+          "إصلاح الترجمات الناقصة وارتفاع زمن الاستجابة في مسار Cloud متعدد الواجهات مع نماذج Gemini 3.7/3.8 Flash عبر استخدام thinkingBudget: 0 (مع تراجع آمن إلى LOW ورفع الحد الأدنى للرموز)، وإضافة فحوصات صارمة للاكتمال وبث معانٍ سياقية أكثر دقة",
+          "تسريع محاذاة الكلمات في الخلفية بإبقائها على نماذج Flash السريعة وتقليص موجه المحاذاة بنحو 50%، وتحسين موجهات الرؤية والنص لتوحيد رموز النطق IPA وأقسام الكلام وترجمة أكثر طبيعية مع عرض النطق والتعريفات المستكملة أبكر أثناء البث",
+          "تعزيز اكتشاف حدود الجمل في OCR مع الأكواد المنقوطة والكسور العشرية الملتفة ونهايات الأرقام والوحدات والأقواس الداخلية، مع فحص تلقائي لسلامة البنية يرقّي المقاطع المبتورة أو غير المتوازنة إلى الرؤية أو سياق الفقرة الكاملة"
+        ],
+        "pt": [
+          "Corrigidas traduções incompletas e picos de latência do pipeline inteligente multi-API no Gemini 3.7/3.8 Flash usando thinkingBudget: 0 (com fallback seguro para LOW e piso maior de tokens), adicionando verificações rigorosas de truncamento/completude e streaming de sentidos contextuais mais ricos",
+          "Acelerado o alinhamento de palavras em segundo plano ao mantê-lo em modelos Flash rápidos com prompt ~50% mais enxuto, aprimorados os prompts de Vision e texto para IPA/classes gramaticais consistentes e traduções mais naturais, e antecipada a exibição de fonética/definições preenchidas via streaming",
+          "Fortalecida a detecção de limites de frases no OCR para código em linha com pontos, decimais quebrados entre linhas, finais com número e unidade e parênteses internos, com verificação automática de integridade estrutural que recupera trechos cortados ou desbalanceados via Vision ou parágrafo completo"
+        ],
+        "it": [
+          "Risolti i problemi di traduzioni incomplete e picchi di latenza nella pipeline Cloud multi-API su Gemini 3.7/3.8 Flash tramite thinkingBudget: 0 (con fallback sicuro a LOW e soglia token più ampia), controlli rigorosi di completezza e streaming di significati contestuali più ricchi",
+          "Velocizzato l'allineamento parole in background mantenendolo sui modelli Flash rapidi con un prompt ridotto di circa il 50%, perfezionati i prompt Vision e testo per IPA/parti del discorso coerenti e traduzioni più naturali, e anticipata la visualizzazione di fonetica e definizioni completate in streaming",
+          "Rafforzato il rilevamento dei confini di frase OCR per codice inline con punti, decimali su più righe, finali con numero e unità e parentesi interne, con un controllo di integrità strutturale che recupera automaticamente gli estratti troncati o sbilanciati tramite Vision o l'intero paragrafo"
+        ]
+      }
+    },
+    {
       "version": "1.2.0",
       "date": "2026-12-16",
       "highlights": {

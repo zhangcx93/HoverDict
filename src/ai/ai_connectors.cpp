@@ -117,11 +117,17 @@ const SchemaSpec* getSchemaSpec(AiJsonSchemaKind kind) {
         { "context_meaning", SchemaFieldType::String },
         { "alignments", SchemaFieldType::AlignmentArray }
     };
+    static constexpr SchemaFieldSpec kFastHoverTransFields[] = {
+        { "context_meaning", SchemaFieldType::String },
+        { "translation", SchemaFieldType::String },
+        { "highlight_in_translation", SchemaFieldType::String }
+    };
     static constexpr SchemaFieldSpec kAlignFields[] = { { "a", SchemaFieldType::AlignmentArray } };
     static constexpr SchemaFieldSpec kPingFields[]  = { { "ok", SchemaFieldType::Boolean } };
 
     static constexpr SchemaSpec kHover{ "hover_explain", kHoverFields, 11 };
     static constexpr SchemaSpec kHoverFast{ "hover_explain_fast", kHoverFields, 10 };
+    static constexpr SchemaSpec kFastHoverTrans{ "fast_hover_translate", kFastHoverTransFields, std::size(kFastHoverTransFields) };
     static constexpr SchemaSpec kStage1{ "vision_stage1", kHoverFields, 8 };
     static constexpr SchemaSpec kWord{ "word_explain", kWordFields, std::size(kWordFields) };
     static constexpr SchemaSpec kSent{ "sentence_translate", kSentFields, std::size(kSentFields) };
@@ -129,13 +135,14 @@ const SchemaSpec* getSchemaSpec(AiJsonSchemaKind kind) {
     static constexpr SchemaSpec kPing{ "ping_reply", kPingFields, std::size(kPingFields) };
 
     switch (kind) {
-        case AiJsonSchemaKind::HoverExplain:      return &kHover;
-        case AiJsonSchemaKind::HoverExplainFast:  return &kHoverFast;
-        case AiJsonSchemaKind::VisionStage1:      return &kStage1;
-        case AiJsonSchemaKind::WordExplain:       return &kWord;
-        case AiJsonSchemaKind::SentenceTranslate: return &kSent;
-        case AiJsonSchemaKind::WordAlign:         return &kAlign;
-        case AiJsonSchemaKind::Ping:              return &kPing;
+        case AiJsonSchemaKind::HoverExplain:       return &kHover;
+        case AiJsonSchemaKind::HoverExplainFast:   return &kHoverFast;
+        case AiJsonSchemaKind::FastHoverTranslate: return &kFastHoverTrans;
+        case AiJsonSchemaKind::VisionStage1:       return &kStage1;
+        case AiJsonSchemaKind::WordExplain:        return &kWord;
+        case AiJsonSchemaKind::SentenceTranslate:  return &kSent;
+        case AiJsonSchemaKind::WordAlign:          return &kAlign;
+        case AiJsonSchemaKind::Ping:               return &kPing;
         default: return nullptr;
     }
 }
@@ -430,6 +437,17 @@ bool isOllamaMandatoryLowThinkModel(const std::string& model) {
     return toLowerAscii(trimAscii(model)).find("gpt-oss") != std::string::npos;
 }
 
+bool isSlowerCloudReasoningModel(const std::string& model) {
+    std::string low = toLowerAscii(trimAscii(model));
+    if (low.empty()) return false;
+    return low.find("gemini-3.7") != std::string::npos ||
+           low.find("gemini-3.8") != std::string::npos ||
+           low.find("gemini-4") != std::string::npos ||
+           low.find("-pro") != std::string::npos ||
+           isOpenAiReasoningModel(low) ||
+           low.find("reasoner") != std::string::npos;
+}
+
 bool isVisionRejectionError(int statusCode, const std::string& responseBody) {
     if (statusCode != 400 && statusCode != 422 && statusCode != 500) return false;
     std::string low = toLowerAscii(responseBody);
@@ -667,7 +685,6 @@ JsonValue buildGeminiNativePayload(const ChatCallRequest& req,
 
     JsonValue genCfg = JsonValue::object();
     genCfg["temperature"] = defaultTemperatureForSchema(req.schema);
-    genCfg["maxOutputTokens"] = std::max(req.maxTokens, minMaxTokens);
 
     if (req.schema != AiJsonSchemaKind::None) {
         genCfg["responseMimeType"] = "application/json";
@@ -677,6 +694,7 @@ JsonValue buildGeminiNativePayload(const ChatCallRequest& req,
         }
     }
 
+    bool thinkingActive = false;
     if (!omitThinking) {
         std::string lowMd = toLowerAscii(trimAscii(req.model));
         if (lowMd.rfind("models/", 0) == 0) lowMd = lowMd.substr(7);
@@ -684,6 +702,7 @@ JsonValue buildGeminiNativePayload(const ChatCallRequest& req,
             JsonValue tc = JsonValue::object();
             tc["thinkingBudget"] = 128;
             genCfg["thinkingConfig"] = std::move(tc);
+            thinkingActive = true;
         } else if (lowMd.find("gemini-2.5-") != std::string::npos) {
             JsonValue tc = JsonValue::object();
             tc["thinkingBudget"] = 0;
@@ -692,17 +711,33 @@ JsonValue buildGeminiNativePayload(const ChatCallRequest& req,
                    lowMd.find("gemini-4") != std::string::npos ||
                    lowMd.find("gemini-flash") != std::string::npos ||
                    lowMd.find("gemini-omni") != std::string::npos) {
+            const bool isBudgetZeroFlash = !preferLowThinking &&
+                lowMd.find("-pro") == std::string::npos &&
+                (lowMd.find("gemini-3.7") != std::string::npos ||
+                 lowMd.find("gemini-3.8") != std::string::npos ||
+                 lowMd.find("gemini-flash-latest") != std::string::npos);
             const bool needsLow = preferLowThinking ||
-                lowMd.find("gemini-3.7") != std::string::npos ||
-                lowMd.find("gemini-3.8") != std::string::npos ||
                 lowMd.find("gemini-4") != std::string::npos ||
-                lowMd.find("gemini-flash-latest") != std::string::npos ||
                 lowMd.find("-pro") != std::string::npos;
             JsonValue tc = JsonValue::object();
-            tc["thinkingLevel"] = needsLow ? "LOW" : "MINIMAL";
+            if (isBudgetZeroFlash) {
+                // Gemini 3.7/3.8 Flash reject MINIMAL (HTTP 400) while LOW can burn 300+ hidden thought tokens.
+                // thinkingBudget=0 disables thinking cleanly; 4xx auto-downgrades to LOW if a variant rejects it.
+                tc["thinkingBudget"] = 0;
+            } else {
+                tc["thinkingLevel"] = needsLow ? "LOW" : "MINIMAL";
+                thinkingActive = needsLow;
+            }
             genCfg["thinkingConfig"] = std::move(tc);
         }
     }
+
+    int effMaxTok = std::max(req.maxTokens, minMaxTokens);
+    // Gemini's maxOutputTokens counts thoughtsTokenCount + candidatesTokenCount; never starve thinking models.
+    if (thinkingActive && req.schema != AiJsonSchemaKind::Ping) {
+        effMaxTok = std::max(effMaxTok, 2048);
+    }
+    genCfg["maxOutputTokens"] = effMaxTok;
 
     if (!omitMediaRes && hasImg) {
         const bool isLow  = (req.imageDetail && std::strcmp(req.imageDetail, "low") == 0);
@@ -731,9 +766,12 @@ JsonValue buildOpenAiCompatiblePayload(const ChatCallRequest& req,
     JsonValue payload = JsonValue::object();
     payload["model"] = req.model;
 
+    const bool isOaiNonMinimalReasoning = isOaiReasoning &&
+        !(lowMd.rfind("gpt-5", 0) == 0 || lowMd.find("/gpt-5") != std::string::npos);
     if (isOaiReasoning) {
-        // OpenAI GPT-5 / o-series expect max_completion_tokens and default temperature.
-        payload["max_completion_tokens"] = effMaxTok;
+        // OpenAI GPT-5 / o-series expect max_completion_tokens (includes hidden reasoning tokens) and default temperature.
+        payload["max_completion_tokens"] = (isOaiNonMinimalReasoning && req.schema != AiJsonSchemaKind::Ping)
+            ? std::max(effMaxTok, 2048) : effMaxTok;
     } else if (isDeepSeekReasoner) {
         payload["max_tokens"] = std::max(effMaxTok, 1024);
     } else {

@@ -861,6 +861,52 @@ bool tryExtractPartialStreamingHoverJson(const std::string& accumulatedJson,
     return true;
 }
 
+bool tryExtractPartialFastTranslateJson(const std::string& accumulatedJson,
+                                        std::string& outContextMeaning) {
+    outContextMeaning.clear();
+    size_t objStart = accumulatedJson.find('{');
+    if (objStart == std::string::npos) return false;
+
+    bool inStr = false, esc = false;
+    int depth = 0;
+    size_t lastCommaAtDepth1 = std::string::npos;
+    size_t cutPos = std::string::npos;
+    for (size_t i = objStart; i < accumulatedJson.size(); ++i) {
+        char c = accumulatedJson[i];
+        if (inStr) {
+            if (esc) esc = false;
+            else if (c == '\\') esc = true;
+            else if (c == '"') inStr = false;
+            continue;
+        }
+        if (c == '"') {
+            if (depth == 1 && lastCommaAtDepth1 != std::string::npos &&
+                accumulatedJson.compare(i, 13, "\"translation\"") == 0) {
+                cutPos = lastCommaAtDepth1;
+                break;
+            }
+            inStr = true;
+        } else if (c == '{' || c == '[') {
+            ++depth;
+        } else if (c == '}' || c == ']') {
+            --depth;
+            if (depth <= 0) break;
+        } else if (c == ',' && depth == 1) {
+            lastCommaAtDepth1 = i;
+        }
+    }
+    if (cutPos == std::string::npos || cutPos <= objStart) return false;
+
+    JsonValue obj;
+    std::string closedPrefix = accumulatedJson.substr(objStart, cutPos - objStart) + "}";
+    if (!JsonValue::parse(closedPrefix, obj) || !obj.isObject()) return false;
+
+    std::string ctx = trimAscii(obj.get("context_meaning").asString());
+    if (ctx.empty()) return false;
+    outContextMeaning = std::move(ctx);
+    return true;
+}
+
 } // namespace ai_detail
 
 bool parseAiExplainJson(const std::string& rawLlm,

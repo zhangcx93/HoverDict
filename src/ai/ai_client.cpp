@@ -197,7 +197,7 @@ bool shouldAttachVisionForCloudLookup(const OcrHit& hit,
     if (!offlineDictFound) return true;
     if (!hit.hasSentenceContext || hit.sentence.empty()) return true;
     if (looksLikeMojibakeToken(hit.word) || looksLikeMojibakeToken(hit.rawToken)) return true;
-    if (looksLikeGarbledOcrText(hit.sentence)) return true;
+    if (looksLikeGarbledOcrText(hit.sentence) || hasSuspiciousOcrSentenceBoundary(hit)) return true;
     if (ctx.surfaceKind == "fullscreen" || ctx.surfaceKind == "desktop" || ctx.surfaceKind == "taskbar") {
         return true;
     }
@@ -635,8 +635,9 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
                     : buildCloudHoverSystemPrompt(targetLang, false, sourceHintLine, dictGapRule, hoverExamples, includeInlineAlign);
                 userPrompt = "Target word: " + ocrHit.word;
                 if (ocrHasSafeSentence) {
-                    const bool hasLineBreaks = !ocrHit.sentenceLines.empty();
-                    const std::string& draftSrc = hasLineBreaks ? ocrHit.sentenceLines : ocrHit.sentence;
+                    const bool useParaCtx = hasSuspiciousOcrSentenceBoundary(ocrHit) && !ocrHit.paragraphContext.empty();
+                    const bool hasLineBreaks = !useParaCtx && !ocrHit.sentenceLines.empty();
+                    const std::string& draftSrc = useParaCtx ? ocrHit.paragraphContext : (hasLineBreaks ? ocrHit.sentenceLines : ocrHit.sentence);
                     userPrompt += hasLineBreaks
                         ? "\nOCR excerpt (rough capture with screen line breaks; trim any attached headings, author/@handle/timestamp metadata, UI chrome/counts, or unrelated lines to isolate ONLY the true sentence):\n"
                         : "\nOCR excerpt (rough capture; trim any attached headings, author/@handle/timestamp metadata, UI chrome/counts, or unrelated fragments to isolate ONLY the true sentence):\n";
@@ -831,7 +832,8 @@ bool AiClient::alignSentencePair(const AppConfig& cfg,
         endpoint = ep.transEp;
         model = ep.transModel;
         apiKey = ep.transKey;
-    } else if (ep.isCloud && cfg.ai.cloudFastPipeline && !ep.transModel.empty()) {
+    } else if (ep.isCloud && cfg.ai.cloudFastPipeline && !ep.transModel.empty() &&
+               (!isSlowerCloudReasoningModel(ep.transModel) || isSlowerCloudReasoningModel(ep.primaryModel))) {
         model = ep.transModel;
     }
     if (endpoint.empty() || model.empty()) return false;
@@ -840,7 +842,7 @@ bool AiClient::alignSentencePair(const AppConfig& cfg,
     auto t0 = std::chrono::steady_clock::now();
     const int alignTimeout = std::min(std::max(cfg.ai.timeoutMs, 10000), 20000);
     ChatCallResponse alignRes = executeChatCompletion({
-        endpoint, model, apiKey, getAlignSystemPrompt(), userMsg, nullptr, 640,
+        endpoint, model, apiKey, getAlignSystemPrompt(), userMsg, nullptr, ep.isCloud ? 2048 : 1024,
         alignTimeout, cancelFlag, AiJsonSchemaKind::WordAlign, nullptr
     });
     if (!alignRes.ok) return false;
@@ -868,7 +870,7 @@ bool AiClient::alignSentencePair(const AppConfig& cfg,
         outAlignments = std::move(llmResolved);
     }
     logInfo("AI alignment refined in " + std::to_string(static_cast<int>(elapsedMsSince(t0))) +
-            "ms (align=" + std::to_string(outAlignments.size()) + "/" + std::to_string(rawPairs.size()) +
+            "ms (" + model + ", align=" + std::to_string(outAlignments.size()) + "/" + std::to_string(rawPairs.size()) +
             (alignRes.usageSummary.empty() ? "" : (", " + alignRes.usageSummary)) + ")");
     return !outAlignments.empty();
 }

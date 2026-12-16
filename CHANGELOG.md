@@ -3,6 +3,12 @@
 All notable changes to HoverDict are documented here.
 This file is automatically synchronized from `changelogs/releases.json` (which powers the in-app 13-language What's New view).
 
+## v1.2.1 (2026-12-16)
+
+- Fixed incomplete Smart Multi-API translations and latency spikes on Gemini 3.7/3.8 Flash by using thinkingBudget: 0 (with safe LOW fallback and higher token floors), adding strict truncation/completeness guards, and streaming rich contextual meanings from the fast translation track
+- Accelerated background word alignment by keeping it on fast Flash models with a ~50% leaner prompt, tightened Vision and Text prompts for consistent IPA/POS formatting and natural translations, and surfaced streaming phonetic/definition gap-fills earlier
+- Hardened OCR sentence extraction around dotted inline code, wrapped decimals, number-unit endings, and inline parentheses, with automatic Vision/paragraph boundary recovery whenever an OCR excerpt is unbalanced or truncated
+
 ## v1.2.0 (2026-12-16)
 
 - Added Smart Multi-API Cloud Acceleration for hover lookups (pairing fast Decision API sense selection with a dedicated translation model), automatic Gemini 3.6/3.8 thinking-level negotiation, and non-destructive provider presets that only fill blank model fields

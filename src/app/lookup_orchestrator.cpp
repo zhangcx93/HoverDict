@@ -569,7 +569,9 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
             for (char& ch : ocrSentSnippet) if (ch == '\r' || ch == '\n') ch = ' ';
         }
         logInfo("OCR hit '" + hit.word + "' in " + std::to_string(static_cast<int>(hit.elapsedMs)) + "ms" +
-                (hit.hasSentenceContext ? " [sentence]" : " [ui/standalone]") +
+                (hit.hasSentenceContext
+                    ? (hasSuspiciousOcrSentenceBoundary(hit) ? " [sentence:vision-repair]" : " [sentence]")
+                    : " [ui/standalone]") +
                 (!img.context.windowTitle.empty() ? (" | win=\"" + img.context.windowTitle + "\"") : "") +
                 (!img.context.processName.empty() ? (" (" + img.context.processName + ")") : "") +
                 (!ocrSentSnippet.empty() ? (" | sent=\"" + ocrSentSnippet + "\"") : ""));
@@ -656,10 +658,17 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
         aiRes = std::move(smart.result);
         runPhase2Align = smart.needsPhase2Align;
     } else {
-        auto onHoverPartial = [this, reqId, cancelFlag](AiExplainResult partialRes) {
+        auto onHoverPartial = [this, reqId, cfgSnap, initialDict, dictLookupFn, cancelFlag](AiExplainResult partialRes) {
             if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) return;
             auto partPayload = std::make_unique<AiPayload>();
             partPayload->requestId = reqId;
+            if (!partialRes.phonetic.empty() || !partialRes.dictDef.empty()) {
+                DictEntry partialDict = initialDict;
+                if (applyAiDictionaryGaps(partialDict, partialRes, cfgSnap.targetLanguage, dictLookupFn)) {
+                    partPayload->hasCorrectedDict = true;
+                    partPayload->correctedDict = std::move(partialDict);
+                }
+            }
             partPayload->result = std::move(partialRes);
             UiEvent ev;
             ev.kind = UiEvent::Kind::AiResult;

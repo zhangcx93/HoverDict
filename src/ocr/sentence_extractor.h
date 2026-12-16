@@ -50,6 +50,11 @@ bool textLooksLikeSentenceContext(const std::string& sentence,
                                   const std::string& word,
                                   bool checkOcrGarbled = true);
 
+// Returns true when local OCR's extracted sentence shows structural signs of a broken boundary
+// (unbalanced parentheses/brackets, mid-sentence front/tail chop, dangling OCR fragment like "( o.",
+// or max-length clamp) so Vision / full paragraph cleanup should recover the true complete sentence.
+bool hasSuspiciousOcrSentenceBoundary(const OcrHit& hit);
+
 // Given OCR lines in physical screen coordinates and cursor location (cursorX, cursorY),
 // pinpoints the hovered word (supporting prioritized multi-language scripts, CJK compound grouping,
 // code/math/mixed-language sub-token splitting, and line-break hyphenated word reassembly),

@@ -13,10 +13,13 @@ namespace hoverdict {
 
 struct LeanTranslateResult {
     bool ok = false;
+    std::string contextMeaning;
     std::string translationMarked;
+    std::string highlightInTranslation;
     std::string usageSummary;
     std::string error;
     double elapsedMs = 0.0;
+    bool truncated = false;
 };
 
 struct SmartHoverOutcome {
@@ -62,17 +65,26 @@ bool shouldUseSmartCloudHoverPipeline(const AppConfig& cfg,
                                       const DictEntry* initialDict,
                                       bool hasVisionImage = false);
 
-// Runs lean streaming sentence-only translation (~20-35 output tokens, ~750-950ms total)
-// preserving [[...]] around the exact translated counterpart of the target word.
-LeanTranslateResult runLeanHoverSentenceTranslate(const std::string& endpoint,
-                                                  const std::string& model,
-                                                  const std::string& apiKey,
-                                                  const std::string& targetLanguage,
-                                                  const std::string& word,
-                                                  const std::string& markedSentence,
-                                                  const ScreenContext* screenCtx,
-                                                  int timeoutMs,
-                                                  const std::atomic<bool>* cancelFlag = nullptr);
+// Runs lean streaming contextual meaning + sentence translation (~70-110 output tokens)
+// preserving [[...]] around the exact translated counterpart of the target word, with strict
+// truncation and completeness verification so half-cut translations are never accepted.
+LeanTranslateResult runLeanHoverSentenceTranslate(
+    const std::string& endpoint,
+    const std::string& model,
+    const std::string& apiKey,
+    const std::string& targetLanguage,
+    const std::string& word,
+    const std::string& markedSentence,
+    const ScreenContext* screenCtx,
+    int timeoutMs,
+    const std::atomic<bool>* cancelFlag = nullptr,
+    const std::function<void(const std::string&)>& onEarlyContextMeaning = nullptr);
+
+// Pure completeness guard exposed for deterministic unit testing: returns true when `translationPlain`
+// is suspiciously short relative to a substantial `sourcePlain` sentence (e.g. cut off mid-sentence).
+bool looksLikeIncompleteSentenceTranslation(const std::string& sourcePlain,
+                                            const std::string& translationPlain,
+                                            bool hasTranslationHighlight);
 
 // Orchestrates parallel Track A (Decision / Sense Classifier) + Track B (Lean Streaming Sentence Translation)
 // under a single scoped coordinator with RAII thread join, cooperative cancellation, monotonic partial updates,

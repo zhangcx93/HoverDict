@@ -24,6 +24,29 @@ std::string cleanModelId(const std::string& raw) {
     return m;
 }
 
+bool isEnglishInflectionStubGloss(const std::string& gloss) {
+    std::string low = toLowerAscii(trimAscii(gloss));
+    if (low.empty() || low.size() > 72) return false;
+    static constexpr const char* kPrefixes[] = {
+        "plural of ", "past tense of ", "past participle of ", "present participle of ",
+        "third-person singular", "third person singular", "simple past of ",
+        "comparative of ", "superlative of ", "inflection of "
+    };
+    for (const char* p : kPrefixes) {
+        if (low.rfind(p, 0) == 0) return true;
+    }
+    return false;
+}
+
+std::string normalizeDisplayPosTag(const std::string& rawPos) {
+    std::string p = trimAscii(rawPos);
+    std::string low = toLowerAscii(p);
+    if (low == "a." || low == "a") return "adj.";
+    if (low == "ad." || low == "ad") return "adv.";
+    if (low == "vi." || low == "vt." || low == "v.i." || low == "v.t.") return "v.";
+    return p;
+}
+
 // Splits a packed dictionary definition string on ';' or '；' into concise distinct sense glosses.
 std::vector<std::string> splitDefinitionClauses(const std::string& text) {
     std::vector<std::string> parts;
@@ -120,13 +143,14 @@ std::vector<SenseCandidate> extractSenseCandidatesFromDict(const DictEntry& entr
     auto pushCandidate = [&](const std::string& pos, const std::string& rawGloss) {
         if (out.size() >= maxCount) return;
         std::string g = trimAscii(rawGloss);
-        if (g.empty()) return;
+        if (g.empty() || isEnglishInflectionStubGloss(g)) return;
         g = truncateUtf8Bytes(g, 96);
-        std::string key = toLowerAscii(trimAscii(pos)) + "|" + toLowerUtf8(g);
+        std::string normPos = normalizeDisplayPosTag(pos);
+        std::string key = toLowerAscii(normPos) + "|" + toLowerUtf8(g);
         if (!seen.insert(key).second) return;
         SenseCandidate sc;
         sc.id = "s" + std::to_string(out.size());
-        sc.pos = trimAscii(pos);
+        sc.pos = std::move(normPos);
         sc.gloss = std::move(g);
         out.push_back(std::move(sc));
     };
@@ -188,9 +212,10 @@ std::vector<SenseCandidate> extractSenseCandidatesFromDict(const DictEntry& entr
 }
 
 std::string formatChosenSenseMeaning(const SenseCandidate& sense) {
-    if (sense.pos.empty()) return sense.gloss;
-    if (sense.gloss.empty()) return sense.pos;
-    return sense.pos + " " + sense.gloss;
+    const std::string pos = normalizeDisplayPosTag(sense.pos);
+    if (pos.empty()) return sense.gloss;
+    if (sense.gloss.empty()) return pos;
+    return pos + " " + sense.gloss;
 }
 
 std::string buildGeminiHoverDecisionPayloadJson(const std::string& model,

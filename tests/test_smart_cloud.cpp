@@ -97,11 +97,12 @@ void testSmartCloudPipelineAndTts() {
         removeFileIfExistsW(cfgPath);
     }
 
-    // 2. Gemini thinking-level negotiation (MINIMAL vs LOW for 3.7 / 3.8 / 4 / flash-latest)
+    // 2. Gemini thinking-level negotiation (MINIMAL vs thinkingBudget=0 for 3.7/3.8/flash-latest vs LOW for 4/pro)
     {
         ai_detail::ChatCallRequest req;
         req.endpoint = "https://generativelanguage.googleapis.com/v1beta";
         req.userText = "hello";
+        req.maxTokens = 320;
         req.schema = ai_detail::AiJsonSchemaKind::None;
 
         req.model = "gemini-3.5-flash-lite";
@@ -112,15 +113,45 @@ void testSmartCloudPipelineAndTts() {
         JsonValue p36 = ai_detail::buildGeminiNativePayload(req, false, false, false, 0, false);
         EXPECT_EQ(p36.get("generationConfig").get("thinkingConfig").get("thinkingLevel").asString(), std::string("MINIMAL"));
 
-        // Explicit downgrade preferLowThinking=true switches MINIMAL -> LOW without stripping thinkingConfig
+        // Explicit downgrade preferLowThinking=true switches to LOW and protects maxOutputTokens >= 2048
         JsonValue p36Low = ai_detail::buildGeminiNativePayload(req, false, false, false, 0, true);
         EXPECT_EQ(p36Low.get("generationConfig").get("thinkingConfig").get("thinkingLevel").asString(), std::string("LOW"));
+        EXPECT_TRUE(p36Low.get("generationConfig").get("maxOutputTokens").asInt(0) >= 2048);
 
-        for (const char* lowModel : { "gemini-3.7-flash", "gemini-3.8-flash", "gemini-4-hydrogen", "gemini-flash-latest" }) {
+        // Gemini 3.7/3.8 Flash & flash-latest use thinkingBudget=0 by default (zero hidden thoughts / zero spikes),
+        // and gracefully downgrade to thinkingLevel=LOW when preferLowThinking=true.
+        for (const char* b0Model : { "gemini-3.7-flash", "gemini-3.8-flash", "gemini-flash-latest" }) {
+            req.model = b0Model;
+            JsonValue pb0 = ai_detail::buildGeminiNativePayload(req, false, false, false, 0, false);
+            EXPECT_EQ(pb0.get("generationConfig").get("thinkingConfig").get("thinkingBudget").asInt(-1), 0);
+            JsonValue pLow = ai_detail::buildGeminiNativePayload(req, false, false, false, 0, true);
+            EXPECT_EQ(pLow.get("generationConfig").get("thinkingConfig").get("thinkingLevel").asString(), std::string("LOW"));
+            EXPECT_TRUE(pLow.get("generationConfig").get("maxOutputTokens").asInt(0) >= 2048);
+        }
+
+        for (const char* lowModel : { "gemini-4-hydrogen", "gemini-3.8-pro" }) {
             req.model = lowModel;
             JsonValue pm = ai_detail::buildGeminiNativePayload(req, false, false, false, 0, false);
             EXPECT_EQ(pm.get("generationConfig").get("thinkingConfig").get("thinkingLevel").asString(), std::string("LOW"));
+            EXPECT_TRUE(pm.get("generationConfig").get("maxOutputTokens").asInt(0) >= 2048);
         }
+
+        // FastHoverTranslate schema payload builds cleanly with propertyOrdering
+        req.model = "gemini-3.6-flash";
+        req.schema = ai_detail::AiJsonSchemaKind::FastHoverTranslate;
+        JsonValue pFast = ai_detail::buildGeminiNativePayload(req, false, false, false, 0, false);
+        const auto& rs = pFast.get("generationConfig").get("responseSchema");
+        EXPECT_TRUE(rs.isObject() && rs.get("properties").has("context_meaning") &&
+                    rs.get("properties").has("translation") &&
+                    rs.get("properties").has("highlight_in_translation"));
+
+        // Slower cloud reasoning model classification for Phase-2 alignment routing
+        EXPECT_TRUE(ai_detail::isSlowerCloudReasoningModel("gemini-3.8-flash"));
+        EXPECT_TRUE(ai_detail::isSlowerCloudReasoningModel("gemini-4-hydrogen"));
+        EXPECT_TRUE(ai_detail::isSlowerCloudReasoningModel("o3-mini"));
+        EXPECT_TRUE(!ai_detail::isSlowerCloudReasoningModel("gemini-3.6-flash"));
+        EXPECT_TRUE(!ai_detail::isSlowerCloudReasoningModel("gemini-3.5-flash-lite"));
+        EXPECT_TRUE(!ai_detail::isSlowerCloudReasoningModel("gpt-4o-mini"));
     }
 
     // 3. Decisions API target detection, sense extraction, payload build & response parse
@@ -491,6 +522,15 @@ void testSmartCloudPipelineAndTts() {
         EXPECT_TRUE(!shouldUseSmartCloudHoverPipeline(cfg, cleanHit, &enStub, /*hasVisionImage=*/false));
         EXPECT_TRUE(!shouldUseSmartCloudHoverPipeline(cfg, cleanHit, &missingPhon, /*hasVisionImage=*/false));
 
+        // Broken/unbalanced OCR sentence automatically bypasses Smart text-only fast path & escalates to Vision
+        OcrHit brokenSentHit = cleanHit;
+        brokenSentHit.sentence = "Slightly relaxed lower line-height clustering ratio ( o.";
+        ScreenContext normalWinCtx;
+        normalWinCtx.surfaceKind = "window";
+        EXPECT_TRUE(!shouldUseSmartCloudHoverPipeline(cfg, brokenSentHit, &scrDict, /*hasVisionImage=*/false));
+        EXPECT_TRUE(shouldAttachVisionForCloudLookup(brokenSentHit, true, normalWinCtx));
+        EXPECT_TRUE(!shouldAttachVisionForCloudLookup(cleanHit, true, normalWinCtx));
+
         // (c) Deterministic spatial/temporal preposition recovery ("during" -> "在")
         HighlightedText sent;
         sent.text = "Confucianism deeply shaped Japanese political institutions across major cities during the Edo period.";
@@ -600,6 +640,68 @@ void testSmartCloudPipelineAndTts() {
             EXPECT_TRUE(ext.usageSummary().find("img=540") != std::string::npos);
             EXPECT_TRUE(ext.usageSummary().find("out=85") != std::string::npos);
         }
+
+        // (h) Truncation / incomplete-translation guard (exact 'shattered' regression) & FastHoverTranslate partial streaming
+        {
+            const std::string shatteredSrc =
+                "Readers who live in academic PDFs know the frustration: traditional text-layer and accessibility pickers constantly pull mojibake, broken ligatures, shattered characters, or mangled math tokens out of LaTeX papers and two-column layouts.";
+            // Half-cut 10-token translation must be rejected
+            EXPECT_TRUE(looksLikeIncompleteSentenceTranslation(
+                shatteredSrc, "\xE5\xB8\xB8\xE5\xB9\xB4\xE9\x98\x85\xE8\xAF\xBB\xE5\xAD\xA6\xE6\x9C\xAF PDF \xE7\x9A\x84\xE8\xAF\xBB\xE8\x80\x85\xE9\x83\xBD\xE6\xB7\xB1\xE7\x9F\xA5", false));
+            // Complete Chinese translation must pass
+            EXPECT_TRUE(!looksLikeIncompleteSentenceTranslation(
+                shatteredSrc,
+                "\xE5\xB8\xB8\xE5\xB9\xB4\xE6\xB3\xA1\xE5\x9C\xA8\xE5\xAD\xA6\xE6\x9C\xAF PDF \xE9\x87\x8C\xE7\x9A\x84\xE8\xAF\xBB\xE8\x80\x85\xE9\x83\xBD\xE7\x9F\xA5\xE9\x81\x93\xE8\xBF\x99\xE7\xA7\x8D\xE6\x97\xA0\xE5\xA5\x88\xEF\xBC\x9A\xE4\xBC\xA0\xE7\xBB\x9F\xE7\x9A\x84\xE6\x96\x87\xE6\x9C\xAC\xE5\xB1\x82\xE4\xB8\x8E\xE6\x97\xA0\xE9\x9A\x9C\xE7\xA2\x8D\xE9\x80\x89\xE5\x8F\x96\xE5\xB7\xA5\xE5\x85\xB7\xE6\x80\xBB\xE6\x98\xAF\xE4\xBC\x9A\xE4\xBB\x8E LaTeX \xE8\xAE\xBA\xE6\x96\x87\xE5\x92\x8C\xE5\x8F\x8C\xE6\xA0\x8F\xE6\x8E\x92\xE7\x89\x88\xE4\xB8\xAD\xE6\x8A\x93\xE5\x8F\x96\xE5\x88\xB0\xE4\xB9\xB1\xE7\xA0\x81\xE3\x80\x81\xE6\x96\xAD\xE8\xA3\x82\xE7\x9A\x84\xE8\xBF\x9E\xE5\xAD\x97\xE3\x80\x81\xE7\xA0\xB4\xE7\xA2\x8E\xE7\x9A\x84\xE5\xAD\x97\xE7\xAC\xA6\xE6\x88\x96\xE6\x8D\x9F\xE5\x9D\x8F\xE7\x9A\x84\xE6\x95\xB0\xE5\xAD\xA6\xE7\xAC\xA6\xE5\x8F\xB7\xE3\x80\x82",
+                true));
+            // Short sentence never false-positives
+            EXPECT_TRUE(!looksLikeIncompleteSentenceTranslation("She remained resilient.", "\xE5\xA5\xB9\xE4\xBE\x9D\xE7\x84\xB6\xE5\x9D\x9A\xE9\x9F\xA7\xE3\x80\x82", true));
+
+            // Streaming partial context_meaning extraction from FastHoverTranslate JSON
+            std::string earlyCtx;
+            EXPECT_TRUE(!ai_detail::tryExtractPartialFastTranslateJson("{\"context_meaning\":\"\xE7\xA0\xB4\xE7\xA2\x8E", earlyCtx));
+            EXPECT_TRUE(!ai_detail::tryExtractPartialFastTranslateJson("{\"context_meaning\":\"field \\\"translation\\\" note", earlyCtx));
+            EXPECT_TRUE(ai_detail::tryExtractPartialFastTranslateJson(
+                "{\"context_meaning\":\"\xE7\xA0\xB4\xE7\xA2\x8E\xE7\x9A\x84\xEF\xBC\x88\xE6\x8C\x87\xE6\x96\xAD\xE8\xA3\x82\xE7\x9A\x84\xE5\xAD\x97\xE7\xAC\xA6\xEF\xBC\x89\",\"translation\":\"\xE5\xB8\xB8\xE5\xB9\xB4", earlyCtx));
+            EXPECT_EQ(earlyCtx, std::string("\xE7\xA0\xB4\xE7\xA2\x8E\xE7\x9A\x84\xEF\xBC\x88\xE6\x8C\x87\xE6\x96\xAD\xE8\xA3\x82\xE7\x9A\x84\xE5\xAD\x97\xE7\xAC\xA6\xEF\xBC\x89"));
+
+            // Decision POS normalization (raw ECDICT "a." -> "adj.") & Track B rich context_meaning priority
+            SenseCandidate rawAdj{ "s0", "a.", "\xE7\xA0\xB4\xE7\xA2\x8E\xE7\x9A\x84" };
+            EXPECT_EQ(formatChosenSenseMeaning(rawAdj), std::string("adj. \xE7\xA0\xB4\xE7\xA2\x8E\xE7\x9A\x84"));
+
+            AppConfig pCfg = makeSmartGeminiConfig();
+            DictEntry shatDict;
+            shatDict.found = true; shatDict.headword = "shattered"; shatDict.phonetic = "\xCB\x88\xCA\x83\xC3\xA6t\xC9\x99" "d";
+            shatDict.senses.push_back({ "a.", "\xE7\xA0\xB4\xE7\xA2\x8E\xE7\x9A\x84", "broken into pieces" });
+            OcrHit shatHit;
+            shatHit.found = true; shatHit.word = "shattered"; shatHit.hasSentenceContext = true; shatHit.sentence = shatteredSrc;
+
+            SmartPipelineOps richOps;
+            richOps.runDecision = [](const std::string&, const std::string&, const std::string&,
+                                     const HoverDecisionInput&, int, const std::atomic<bool>*) {
+                HoverDecisionResult r;
+                r.ok = true; r.chosenSenseIndex = 0; r.senseConfidence = 0.95;
+                r.hasInSentence = true; r.inSentence = true; r.inSentenceProb = 0.34; // Low noisy score on long prose must NOT kill Track B
+                return r;
+            };
+            richOps.runLeanTranslate = [](const std::string&, const std::string&, const std::string&,
+                                          const std::string&, const std::string&, const std::string&,
+                                          const ScreenContext*, int, const std::atomic<bool>*) {
+                LeanTranslateResult r;
+                r.ok = true;
+                r.contextMeaning = "\xE7\xA0\xB4\xE7\xA2\x8E\xE7\x9A\x84\xEF\xBC\x88\xE6\x8C\x87\xE6\x96\xAD\xE8\xA3\x82\xE7\x9A\x84\xE5\xAD\x97\xE7\xAC\xA6\xEF\xBC\x89";
+                r.translationMarked = "\xE4\xBC\xA0\xE7\xBB\x9F\xE5\xB7\xA5\xE5\x85\xB7\xE6\x80\xBB\xE6\x98\xAF\xE6\x8A\x93\xE5\x8F\x96\xE5\x88\xB0[[\xE7\xA0\xB4\xE7\xA2\x8E\xE7\x9A\x84]]\xE5\xAD\x97\xE7\xAC\xA6\xE3\x80\x82";
+                r.highlightInTranslation = "\xE7\xA0\xB4\xE7\xA2\x8E\xE7\x9A\x84";
+                return r;
+            };
+            richOps.runFullExplain = [](const AppConfig&, const OcrHit&, const std::vector<uint8_t>&,
+                                        const std::atomic<bool>*, const ScreenContext*, const DictEntry*) {
+                return AiExplainResult{};
+            };
+            auto richOut = runSmartCloudHoverPipeline(pCfg, shatHit, {}, nullptr, &shatDict, nullptr, nullptr, &richOps);
+            EXPECT_TRUE(richOut.usedFastPipeline && richOut.result.ok);
+            EXPECT_EQ(richOut.result.contextMeaning, std::string("\xE7\xA0\xB4\xE7\xA2\x8E\xE7\x9A\x84\xEF\xBC\x88\xE6\x8C\x87\xE6\x96\xAD\xE8\xA3\x82\xE7\x9A\x84\xE5\xAD\x97\xE7\xAC\xA6\xEF\xBC\x89"));
+            EXPECT_TRUE(!richOut.result.translation.highlights.empty());
+        }
     }
 
     // 6. Optional opt-in live Gemini end-to-end smoke test (disabled by default in CI/ctest).
@@ -645,13 +747,36 @@ void testSmartCloudPipelineAndTts() {
             EXPECT_TRUE(ok);
         }
 
-        // 6b) Gemini 3.8 thinking-level negotiation probe (must auto-use LOW instead of HTTP 400 MINIMAL)
+        // 6b) Gemini 3.8 thinkingBudget=0 probe + real 'shattered' Smart Pipeline end-to-end regression test
         {
             std::string msg;
             bool ok = AiClient::testConnection(liveCfg.ai.cloudEndpoint, "gemini-3.8-flash",
                                                liveCfg.ai.cloudApiKey, msg, nullptr, 15000);
-            std::cout << "[LIVE] Gemini 3.8 probe (LOW thinking): ok=" << ok << " msg=" << msg << "\n";
+            std::cout << "[LIVE] Gemini 3.8 probe (budget=0): ok=" << ok << " msg=" << msg << "\n";
             EXPECT_TRUE(ok);
+
+            AppConfig cfg38 = liveCfg;
+            cfg38.ai.cloudTranslateModel = "gemini-3.8-flash";
+            DictEntry shatDict;
+            shatDict.found = true; shatDict.headword = "shattered"; shatDict.phonetic = "\xCB\x88\xCA\x83\xC3\xA6t\xC9\x99" "d";
+            shatDict.senses.push_back({ "a.", "\xE6\x9E\x81\xE5\xBA\xA6\xE7\x96\xB2\xE5\x8A\xB3\xE7\x9A\x84", "exhausted" });
+            shatDict.senses.push_back({ "a.", "\xE7\xA0\xB4\xE7\xA2\x8E\xE7\x9A\x84", "broken into pieces" });
+            OcrHit shatHit;
+            shatHit.found = true; shatHit.word = "shattered"; shatHit.hasSentenceContext = true;
+            shatHit.sentence = "Readers who live in academic PDFs know the frustration: traditional text-layer and accessibility pickers constantly pull mojibake, broken ligatures, shattered characters, or mangled math tokens out of LaTeX papers and two-column layouts.";
+            ScreenContext sctx;
+            sctx.windowTitle = "zhangcx93/HoverDict - Google Chrome";
+            auto shatOut = runSmartCloudHoverPipeline(cfg38, shatHit, {}, &sctx, &shatDict, nullptr, nullptr);
+            std::cout << "[LIVE] Smart Multi-API ('shattered' on 3.8-flash): ok=" << shatOut.result.ok
+                      << " ms=" << static_cast<int>(shatOut.result.elapsedMs)
+                      << " meaning='" << shatOut.result.contextMeaning
+                      << "' tr='" << shatOut.result.translation.text
+                      << "' hl=" << shatOut.result.translation.highlights.size() << "\n";
+            EXPECT_TRUE(shatOut.result.ok);
+            EXPECT_TRUE(!shatOut.result.contextMeaning.empty());
+            EXPECT_TRUE(!looksLikeIncompleteSentenceTranslation(shatHit.sentence, shatOut.result.translation.text,
+                                                                !shatOut.result.translation.highlights.empty()));
+            EXPECT_TRUE(!shatOut.result.translation.highlights.empty());
         }
 
         // 6c) Parallel Multi-API hover lookup on polysemous word in context

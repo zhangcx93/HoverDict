@@ -114,10 +114,12 @@ struct OcrHit {
     RectI paragraphRect;         // Screen rect of clustered paragraph containing hovered word
     std::string sentence;        // Extracted containing sentence (or local line text when not in a sentence)
     std::string sentenceLines;   // Optional \n-separated line-preserving draft when sentence spans >= 2 OCR lines
+    std::string paragraphContext; // Full clustered paragraph around `sentence` when wider than `sentence` (for LLM boundary recovery)
     size_t wordOffsetInSentence = std::string::npos;
     size_t wordLenInSentence = 0;
     bool isProvisionalCjkChar = false; // Single CJK char awaiting VLM compound expansion
     bool hasSentenceContext = false;   // True when hovered word sits inside a real sentence/clause/statement
+    bool sentenceTruncated = false;    // True when extracted sentence hit max-length clamp mid-sentence
     std::vector<OcrWordBox> lineWords; // OCR word boxes from the hovered line (for LLM highlight refinement)
     std::vector<std::string> nearbyUiTexts; // Concise nearby OCR labels outside hovered paragraph
     std::string visualGlyphHint;       // Optional high-confidence local pixel-stroke CJK match hint

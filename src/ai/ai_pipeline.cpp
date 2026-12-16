@@ -20,11 +20,12 @@ namespace {
 
 using namespace ai_detail;
 
-constexpr double kMinStandaloneSenseConf = 0.65;
-constexpr double kMinPartialSenseConf    = 0.58;
-constexpr double kMinDisplaySenseConf    = 0.42;
-constexpr double kStandaloneSentenceProb = 0.25;
-constexpr double kAlreadyTargetLangProb  = 0.85;
+constexpr double kMinStandaloneSenseConf   = 0.65;
+constexpr double kMinPartialSenseConf      = 0.58;
+constexpr double kMinDisplaySenseConf      = 0.42;
+constexpr double kStandaloneSentenceProb   = 0.15;
+constexpr double kLongProseStandaloneProb  = 0.10;
+constexpr double kAlreadyTargetLangProb    = 0.88;
 
 bool isCancelled(const std::atomic<bool>* flag) {
     return flag && flag->load(std::memory_order_acquire);
@@ -41,6 +42,7 @@ std::string shortProviderTag(const std::string& endpoint, const std::string& mod
 bool hasCleanFastPathSentence(const OcrHit& hit) {
     if (!hit.hasSentenceContext || hit.sentence.empty()) return false;
     if (looksLikeGarbledOcrText(hit.sentence)) return false;
+    if (hasSuspiciousOcrSentenceBoundary(hit)) return false;
     if (hit.sentence.size() > 340) return false;
     if (hit.sentence.find('\n') != std::string::npos) return false;
     return true;
@@ -74,13 +76,31 @@ private:
     std::shared_ptr<std::atomic<bool>> cancel_;
 };
 
-std::string buildCompactContextMeaningFromTrans(const HighlightedText& trans,
+double measureEquivalentContentLength(const std::string& s) {
+    double weight = 0.0;
+    for (size_t pos = 0; pos < s.size(); ) {
+        const uint32_t cp = decodeUtf8Codepoint(s, pos);
+        if (isCjkIdeographCp(cp)) weight += 3.5;
+        else if (isKanaCp(cp) || isHangulCp(cp)) weight += 2.2;
+        else if (isUnicodeLetterCp(cp) || (cp >= '0' && cp <= '9')) weight += 1.0;
+    }
+    return weight;
+}
+
+std::string buildCompactContextMeaningFromTrans(const LeanTranslateResult& transRes,
+                                                const HighlightedText& trans,
                                                 const std::vector<SenseCandidate>& senses,
                                                 const HoverDecisionResult& dec) {
+    if (!transRes.contextMeaning.empty()) {
+        return transRes.contextMeaning;
+    }
     if (dec.ok && dec.chosenSenseIndex >= 0 &&
         static_cast<size_t>(dec.chosenSenseIndex) < senses.size() &&
         dec.senseConfidence >= kMinDisplaySenseConf) {
         return formatChosenSenseMeaning(senses[static_cast<size_t>(dec.chosenSenseIndex)]);
+    }
+    if (!transRes.highlightInTranslation.empty()) {
+        return transRes.highlightInTranslation;
     }
     if (!trans.highlights.empty()) {
         const auto& sp = trans.highlights.front();
@@ -95,7 +115,11 @@ std::string buildCompactContextMeaningFromTrans(const HighlightedText& trans,
 SmartPipelineOps makeDefaultOps() {
     SmartPipelineOps ops;
     ops.runDecision = runHoverDecision;
-    ops.runLeanTranslate = runLeanHoverSentenceTranslate;
+    ops.runLeanTranslate = [](const std::string& ep, const std::string& md, const std::string& key,
+                              const std::string& tgt, const std::string& w, const std::string& sent,
+                              const ScreenContext* sctx, int timeoutMs, const std::atomic<bool>* cancel) {
+        return runLeanHoverSentenceTranslate(ep, md, key, tgt, w, sent, sctx, timeoutMs, cancel, nullptr);
+    };
     ops.runFullExplain = [](const AppConfig& c, const OcrHit& h, const std::vector<uint8_t>& jpg,
                             const std::atomic<bool>* cancel, const ScreenContext* sctx, const DictEntry* dict) {
         return AiClient::explainAndTranslate(c, h, jpg, cancel, sctx, dict, /*deferAlignments=*/true);
@@ -125,15 +149,36 @@ bool shouldUseSmartCloudHoverPipeline(const AppConfig& cfg,
     return !trimAscii(cfg.ai.cloudDecisionModel).empty() || !trimAscii(cfg.ai.effectiveTranslateModel()).empty();
 }
 
-LeanTranslateResult runLeanHoverSentenceTranslate(const std::string& endpoint,
-                                                  const std::string& model,
-                                                  const std::string& apiKey,
-                                                  const std::string& targetLanguage,
-                                                  const std::string& word,
-                                                  const std::string& markedSentence,
-                                                  const ScreenContext* screenCtx,
-                                                  int timeoutMs,
-                                                  const std::atomic<bool>* cancelFlag) {
+bool looksLikeIncompleteSentenceTranslation(const std::string& sourcePlain,
+                                            const std::string& translationPlain,
+                                            bool hasTranslationHighlight) {
+    const std::string src = trimAscii(sourcePlain);
+    const std::string tr = trimAscii(translationPlain);
+    if (src.empty()) return false;
+    if (tr.empty()) return true;
+
+    const double srcEq = measureEquivalentContentLength(src);
+    const size_t srcWords = countWordTokens(src);
+    if (srcEq < 75.0 && srcWords < 12) return false;
+
+    const double trEq = measureEquivalentContentLength(tr);
+    const double ratio = (srcEq > 0.0) ? (trEq / srcEq) : 1.0;
+    if (ratio < 0.25) return true;
+    if (!hasTranslationHighlight && ratio < 0.36) return true;
+    return false;
+}
+
+LeanTranslateResult runLeanHoverSentenceTranslate(
+    const std::string& endpoint,
+    const std::string& model,
+    const std::string& apiKey,
+    const std::string& targetLanguage,
+    const std::string& word,
+    const std::string& markedSentence,
+    const ScreenContext* screenCtx,
+    int timeoutMs,
+    const std::atomic<bool>* cancelFlag,
+    const std::function<void(const std::string&)>& onEarlyContextMeaning) {
     LeanTranslateResult out;
     if (trimAscii(endpoint).empty() || trimAscii(model).empty() || trimAscii(markedSentence).empty()) {
         out.error = "Lean translate request missing required fields";
@@ -146,51 +191,130 @@ LeanTranslateResult runLeanHoverSentenceTranslate(const std::string& endpoint,
 
     const std::string tgt = targetLanguage.empty() ? "Simplified Chinese" : targetLanguage;
     std::string sys =
-        "Translate the sentence naturally and idiomatically into " + tgt +
-        " with ZERO untranslated common words (preserve proper nouns, math symbols, and code identifiers). "
-        "Keep [[...]] around ONLY the exact translated counterpart of the [[...]] word "
-        "(never highlight an adjacent modifier or noun even when word order changes). "
-        "Output ONLY the translated sentence, nothing else.";
+        "You are a fast, precise hover dictionary & contextual translator. "
+        "Output ONLY valid minified JSON with keys in exact order: "
+        "{\"context_meaning\":\"...\",\"translation\":\"...\",\"highlight_in_translation\":\"...\"}.\n"
+        "Rules:\n"
+        "1) context_meaning: concise 1-line " + tgt + " meaning of the [[...]] target word tailored specifically to THIS exact sentence/domain "
+        "(give the exact contextual sense first plus brief parenthetical nuance when helpful; never emit raw POS prefixes like 'a.' or a bare single word without nuance when context adds clarity).\n"
+        "2) translation: natural, idiomatic, COMPLETE " + tgt + " translation of the ENTIRE sentence with ZERO omissions, ZERO untranslated common words, and ZERO slash alternatives like A/B "
+        "(preserve proper nouns, math symbols, code identifiers, and technical acronyms; silently read past obvious minor OCR glitches such as 'Al'->'AI' or 'Ul'->'UI'). "
+        "Keep [[...]] around ONLY the exact translated counterpart of the [[...]] target word (consistent with context_meaning; never highlight an adjacent modifier, verb, or noun even when word order changes).\n"
+        "3) highlight_in_translation: exact verbatim substring inside [[...]] from translation (without brackets).";
+
+    std::string userMsg;
     if (screenCtx && !screenCtx->windowTitle.empty()) {
-        sys += " App context: " + truncateUtf8Bytes(screenCtx->windowTitle, 80) + ".";
+        userMsg = "App: " + truncateUtf8Bytes(screenCtx->windowTitle, 80) + "\n";
     }
+    if (!word.empty()) {
+        userMsg += "Target word: " + word + "\n";
+    }
+    userMsg += "Sentence: " + markedSentence;
+
+    const std::string plainSrc = trimAscii(parseHighlightMarkers(markedSentence).text);
 
     ChatCallRequest req;
     req.endpoint = endpoint;
     req.model = model;
     req.apiKey = apiKey;
     req.systemPrompt = std::move(sys);
-    req.userText = markedSentence;
-    req.maxTokens = 320;
+    req.userText = std::move(userMsg);
+    req.maxTokens = 2048;
     req.timeoutMs = std::max(3000, timeoutMs);
     req.cancelFlag = cancelFlag;
-    req.schema = AiJsonSchemaKind::None;
+    req.schema = AiJsonSchemaKind::FastHoverTranslate;
 
     const uint64_t t0 = platform::monotonicMs();
-    ChatCallResponse cr = executeChatCompletionStream(req, nullptr);
-    out.elapsedMs = static_cast<double>(platform::monotonicMs() - t0);
-    out.usageSummary = std::move(cr.usageSummary);
-    if (!cr.ok) {
-        out.error = std::move(cr.error);
-        return out;
-    }
+    for (int tryIdx = 0; tryIdx < 2; ++tryIdx) {
+        std::string acc;
+        bool emittedEarly = false;
+        ChatCallResponse cr = (tryIdx == 0)
+            ? executeChatCompletionStream(req, [&](const std::string& delta) {
+                  acc += delta;
+                  if (onEarlyContextMeaning && !emittedEarly && acc.size() >= 24) {
+                      std::string earlyCtx;
+                      if (tryExtractPartialFastTranslateJson(acc, earlyCtx)) {
+                          emittedEarly = true;
+                          onEarlyContextMeaning(earlyCtx);
+                      }
+                  }
+              })
+            : executeChatCompletion(req);
+        out.elapsedMs = static_cast<double>(platform::monotonicMs() - t0);
+        out.usageSummary = std::move(cr.usageSummary);
+        out.truncated = cr.truncated;
+        if (!cr.ok) {
+            out.error = std::move(cr.error);
+            return out;
+        }
 
-    std::string cleaned = trimAscii(stripThinkBlocks(cr.assistantText));
-    // Strip stray surrounding quotes or newlines emitted by occasional models
-    if (cleaned.size() >= 2 && cleaned.front() == '"' && cleaned.back() == '"') {
-        cleaned = trimAscii(cleaned.substr(1, cleaned.size() - 2));
-    }
-    if (size_t nl = cleaned.find('\n'); nl != std::string::npos) {
-        std::string firstLine = trimAscii(cleaned.substr(0, nl));
-        if (!firstLine.empty()) cleaned = std::move(firstLine);
-    }
-    if (cleaned.empty()) {
-        out.error = "Empty translation from lean translator";
+        if (cr.truncated) {
+            if (tryIdx == 0 && !isCancelled(cancelFlag) && (out.elapsedMs + 2500.0 < req.timeoutMs)) {
+                logInfo("Smart pipeline Track B truncated (" +
+                        (cr.finishReason.empty() ? "MAX_TOKENS" : cr.finishReason) +
+                        (out.usageSummary.empty() ? "" : (", " + out.usageSummary)) +
+                        "); retrying once with larger token budget");
+                req.maxTokens = 4096;
+                continue;
+            }
+            out.error = "Translation truncated before completion (" +
+                        (cr.finishReason.empty() ? "MAX_TOKENS" : cr.finishReason) + ")";
+            return out;
+        }
+
+        std::string ctxMean, transMarked, hlTrans;
+        JsonValue obj;
+        bool wasSalvaged = false;
+        if (parseLlmJsonObject(cr.assistantText, obj, nullptr, &wasSalvaged) && obj.isObject() &&
+            obj.get("translation").isString()) {
+            if (wasSalvaged) {
+                if (tryIdx == 0 && !isCancelled(cancelFlag) && (out.elapsedMs + 2500.0 < req.timeoutMs)) {
+                    req.maxTokens = 4096;
+                    continue;
+                }
+                out.truncated = true;
+                out.error = "Fast translate JSON truncated before closing";
+                return out;
+            }
+            ctxMean = trimAscii(obj.get("context_meaning").asString());
+            transMarked = trimAscii(obj.get("translation").asString());
+            hlTrans = trimAscii(obj.get("highlight_in_translation").asString());
+        } else {
+            // Graceful plain-text fallback for third-party proxies that ignore responseSchema
+            std::string cleaned = trimAscii(stripThinkBlocks(cr.assistantText));
+            if (cleaned.size() >= 2 && cleaned.front() == '"' && cleaned.back() == '"') {
+                cleaned = trimAscii(cleaned.substr(1, cleaned.size() - 2));
+            }
+            if (size_t nl = cleaned.find('\n'); nl != std::string::npos) {
+                std::string firstLine = trimAscii(cleaned.substr(0, nl));
+                if (!firstLine.empty()) cleaned = std::move(firstLine);
+            }
+            transMarked = std::move(cleaned);
+        }
+
+        if (transMarked.empty()) {
+            out.error = "Empty translation from lean translator";
+            return out;
+        }
+        HighlightedText parsedCheck = parseHighlightMarkers(transMarked);
+        const bool hasHl = !parsedCheck.highlights.empty() || !hlTrans.empty();
+        if (looksLikeIncompleteSentenceTranslation(plainSrc, parsedCheck.text, hasHl)) {
+            if (tryIdx == 0 && !isCancelled(cancelFlag) && (out.elapsedMs + 2500.0 < req.timeoutMs)) {
+                logInfo("Smart pipeline Track B output looked incomplete; retrying once");
+                req.maxTokens = 4096;
+                continue;
+            }
+            out.truncated = true;
+            out.error = "Translation appears incomplete relative to source sentence";
+            return out;
+        }
+
+        out.ok = true;
+        out.contextMeaning = std::move(ctxMean);
+        out.translationMarked = std::move(transMarked);
+        out.highlightInTranslation = std::move(hlTrans);
         return out;
     }
-    (void)word;
-    out.ok = true;
-    out.translationMarked = std::move(cleaned);
     return out;
 }
 
@@ -272,6 +396,8 @@ SmartHoverOutcome runSmartCloudHoverPipeline(
         std::condition_variable cv;
         bool trackADone = false;
         bool trackBDone = false;
+        bool trackBEarlyReady = false;
+        std::string trackBEarlyCtx;
         HoverDecisionResult decRes;
         LeanTranslateResult transRes;
     };
@@ -314,14 +440,30 @@ SmartHoverOutcome runSmartCloudHoverPipeline(
     if (launchTrackB) {
         auto screenCopy = screenCtx ? std::make_shared<ScreenContext>(*screenCtx) : nullptr;
         auto fnTranslate = ops.runLeanTranslate;
+        const bool useNativeStream = (opsOverride == nullptr);
         int timeoutMs = cfg.ai.timeoutMs;
         std::string wordCopy = ocrHit.word;
 
-        std::thread tB([sync, cancelB, fnTranslate, endpoint, translateModel, apiKey,
+        std::thread tB([sync, cancelB, fnTranslate, useNativeStream, endpoint, translateModel, apiKey,
                         targetLang, wordCopy, markedSrc, screenCopy, timeoutMs]() {
-            LeanTranslateResult r = fnTranslate(endpoint, translateModel, apiKey, targetLang,
-                                                wordCopy, markedSrc, screenCopy.get(),
-                                                timeoutMs, cancelB.get());
+            LeanTranslateResult r;
+            if (useNativeStream) {
+                r = runLeanHoverSentenceTranslate(
+                    endpoint, translateModel, apiKey, targetLang, wordCopy, markedSrc,
+                    screenCopy.get(), timeoutMs, cancelB.get(),
+                    [sync](const std::string& earlyCtx) {
+                        {
+                            std::lock_guard<std::mutex> lk(sync->mu);
+                            sync->trackBEarlyCtx = earlyCtx;
+                            sync->trackBEarlyReady = true;
+                        }
+                        sync->cv.notify_one();
+                    });
+            } else {
+                r = fnTranslate(endpoint, translateModel, apiKey, targetLang,
+                                wordCopy, markedSrc, screenCopy.get(),
+                                timeoutMs, cancelB.get());
+            }
             {
                 std::lock_guard<std::mutex> lk(sync->mu);
                 sync->transRes = std::move(r);
@@ -336,6 +478,8 @@ SmartHoverOutcome runSmartCloudHoverPipeline(
     // on this worker thread, guaranteeing monotonic UI transitions and zero callback races.
     bool handledA = !launchTrackA;
     bool handledB = !launchTrackB;
+    bool handledBEarly = !launchTrackB;
+    bool emittedPartial = false;
     bool needFallback = false;
     std::string fallbackReason;
     bool finishedEarly = false;
@@ -343,6 +487,11 @@ SmartHoverOutcome runSmartCloudHoverPipeline(
 
     HoverDecisionResult decSnap;
     LeanTranslateResult transSnap;
+    std::string earlyCtxSnap;
+
+    const double effStandaloneProb =
+        (countWordTokens(ocrHit.sentence) >= 8 || ocrHit.sentence.size() >= 60)
+            ? kLongProseStandaloneProb : kStandaloneSentenceProb;
 
     while (!finishedEarly && !needFallback && (!handledA || !handledB)) {
         if (isCancelled(cancelFlag)) {
@@ -354,11 +503,13 @@ SmartHoverOutcome runSmartCloudHoverPipeline(
 
         bool aReadyNow = false;
         bool bReadyNow = false;
+        bool bEarlyNow = false;
         {
             std::unique_lock<std::mutex> lk(sync->mu);
             sync->cv.wait_for(lk, std::chrono::milliseconds(25), [&]() {
                 return (sync->trackADone && !handledA) ||
                        (sync->trackBDone && !handledB) ||
+                       (sync->trackBEarlyReady && !handledBEarly) ||
                        isCancelled(cancelFlag);
             });
             if (isCancelled(cancelFlag)) {
@@ -372,10 +523,29 @@ SmartHoverOutcome runSmartCloudHoverPipeline(
                 handledA = true;
                 aReadyNow = true;
             }
+            if (sync->trackBEarlyReady && !handledBEarly) {
+                earlyCtxSnap = sync->trackBEarlyCtx;
+                handledBEarly = true;
+                bEarlyNow = true;
+            }
             if (sync->trackBDone && !handledB) {
                 transSnap = sync->transRes;
                 handledB = true;
                 bReadyNow = true;
+            }
+        }
+
+        // ---- Process Track B early streamed context_meaning (richer than raw offline dict!) ----
+        if (bEarlyNow && !bReadyNow && !earlyCtxSnap.empty() && !emittedPartial) {
+            emittedPartial = true;
+            partialSaved.ok = true;
+            partialSaved.isPartial = true;
+            partialSaved.word = ocrHit.word;
+            partialSaved.contextMeaning = earlyCtxSnap;
+            partialSaved.providerLabel = shortProviderTag(endpoint, translateModel);
+            partialSaved.elapsedMs = static_cast<double>(platform::monotonicMs() - tStart);
+            if (onPartialResult && !isCancelled(cancelFlag)) {
+                onPartialResult(partialSaved);
             }
         }
 
@@ -400,7 +570,7 @@ SmartHoverOutcome runSmartCloudHoverPipeline(
                         (decSnap.inputTokens > 0 ? (" in=" + std::to_string(decSnap.inputTokens)) : "") + ")");
 
                 // Case 1: Decision detected OCR glued non-sentence UI fragments into a fake sentence
-                if (decSnap.hasInSentence && decSnap.inSentenceProb < kStandaloneSentenceProb) {
+                if (decSnap.hasInSentence && decSnap.inSentenceProb < effStandaloneProb) {
                     workerB.cancel();
                     if (validSense && decSnap.senseConfidence >= kMinStandaloneSenseConf) {
                         outcome.usedFastPipeline = true;
@@ -438,7 +608,9 @@ SmartHoverOutcome runSmartCloudHoverPipeline(
                     }
                 }
                 // Case 3: Word IS in a foreign sentence and Track B is still streaming -> emit instant partial sense!
-                else if (launchTrackB && !handledB && validSense && decSnap.senseConfidence >= kMinPartialSenseConf) {
+                else if (launchTrackB && !handledB && !emittedPartial && validSense &&
+                         decSnap.senseConfidence >= kMinPartialSenseConf) {
+                    emittedPartial = true;
                     partialSaved.ok = true;
                     partialSaved.isPartial = true;
                     partialSaved.word = ocrHit.word;
@@ -458,32 +630,36 @@ SmartHoverOutcome runSmartCloudHoverPipeline(
             }
         }
 
-        // ---- Process Track B (Lean Streaming Sentence Translation) ----
+        // ---- Process Track B (Lean Streaming Contextual Meaning + Sentence Translation) ----
         if (bReadyNow && !finishedEarly && !needFallback) {
             if (!transSnap.ok) {
                 if (transSnap.error != "Cancelled") {
                     logWarn("Smart pipeline Track B (lean translate) failed in " +
                             std::to_string(static_cast<int>(transSnap.elapsedMs)) + "ms (" + transSnap.error + ")");
                 }
-                // Wait for Track A if it's still running? No — cancel Track A cleanly and escalate once!
                 workerA.cancel();
                 needFallback = true;
                 fallbackReason = "lean translate failed: " + transSnap.error;
             }
-            // If Track B succeeded and Track A hasn't finished yet, give Track A a tiny grace window
-            // (if Track A is almost done) or just wait for the loop — Track A is typically 2x faster than Track B.
-            // If Track A is still running >250ms AFTER Track B finished, don't block on Track A!
+            // If Track B already produced rich context_meaning + complete translation, cancel Track A
+            // immediately with ZERO extra wait! Only give Track A a tiny grace window when Track B
+            // returned no context_meaning (e.g. plain-text fallback).
             if (transSnap.ok && !handledA) {
-                std::unique_lock<std::mutex> lk(sync->mu);
-                sync->cv.wait_for(lk, std::chrono::milliseconds(200), [&]() {
-                    return sync->trackADone || isCancelled(cancelFlag);
-                });
-                if (sync->trackADone && !handledA) {
-                    decSnap = sync->decRes;
+                if (!transSnap.contextMeaning.empty()) {
+                    workerA.cancel();
                     handledA = true;
                 } else {
-                    workerA.cancel();
-                    handledA = true; // Do not stall finished translation waiting on a slow decision call
+                    std::unique_lock<std::mutex> lk(sync->mu);
+                    sync->cv.wait_for(lk, std::chrono::milliseconds(150), [&]() {
+                        return sync->trackADone || isCancelled(cancelFlag);
+                    });
+                    if (sync->trackADone && !handledA) {
+                        decSnap = sync->decRes;
+                        handledA = true;
+                    } else {
+                        workerA.cancel();
+                        handledA = true;
+                    }
                 }
             }
         }
@@ -504,13 +680,13 @@ SmartHoverOutcome runSmartCloudHoverPipeline(
         return runFullFallback(fallbackReason.c_str(), partialSaved.ok ? &partialSaved : nullptr);
     }
 
-    // Assemble final result from Track B (+ Track A sense if available)
+    // Assemble final result from Track B (+ Track A sense fallback if needed)
     if (launchTrackB && transSnap.ok) {
         HighlightedText srcHl = highlightWordInSentence(ocrHit.sentence, ocrHit.word, ocrRelPos);
         HighlightedText trHl = parseHighlightMarkers(transSnap.translationMarked);
-        std::string ctxMean = buildCompactContextMeaningFromTrans(trHl, senses, decSnap);
+        std::string ctxMean = buildCompactContextMeaningFromTrans(transSnap, trHl, senses, decSnap);
         const double srcRelPos = computeHighlightRelPos(srcHl, ocrRelPos);
-        reconcileTranslationHighlight(trHl, "", ctxMean, ocrHit.word, srcRelPos);
+        reconcileTranslationHighlight(trHl, transSnap.highlightInTranslation, ctxMean, ocrHit.word, srcRelPos);
 
         outcome.usedFastPipeline = true;
         outcome.needsPhase2Align = !srcHl.text.empty() && !trHl.text.empty();
