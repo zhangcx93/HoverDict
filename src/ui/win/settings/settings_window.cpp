@@ -234,24 +234,32 @@ void SettingsWindow::createEditControls() {
         { &edExtTransEp_,    IDE_EXT_TRANS_EP,    0,           L"" },
         { &edExtTransModel_, IDE_EXT_TRANS_MODEL, 0,           L"" },
         { &edExtApiKey_,     IDE_EXT_KEY,         ES_PASSWORD, L"" },
-        { &edCloudEndpoint_, IDE_CLOUD_ENDPOINT,  0,           L"https://api.openai.com/v1/chat/completions" },
-        { &edCloudModel_,    IDE_CLOUD_MODEL,     0,           L"gpt-4o-mini" },
-        { &edCloudApiKey_,   IDE_CLOUD_KEY,       ES_PASSWORD, L"sk-..." }
+        { &edCloudEndpoint_,      IDE_CLOUD_ENDPOINT,       0,           L"https://api.openai.com/v1/chat/completions" },
+        { &edCloudModel_,         IDE_CLOUD_MODEL,          0,           L"gpt-4o-mini" },
+        { &edCloudApiKey_,        IDE_CLOUD_KEY,            ES_PASSWORD, L"sk-..." },
+        { &edCloudTransModel_,    IDE_CLOUD_TRANS_MODEL,    0,           L"" },
+        { &edCloudDecisionModel_, IDE_CLOUD_DECISION_MODEL, 0,           L"" },
+        { &edTtsCloudModel_,      IDE_TTS_CLOUD_MODEL,      0,           L"" },
+        { &edTtsCloudVoice_,      IDE_TTS_CLOUD_VOICE,      0,           L"Kore" }
     };
     for (const auto& s : specs) *s.slot = editHost_.createEdit(s.id, s.style, s.cue);
     updateEditCueBanners();
 }
 
 void SettingsWindow::updateEditCueBanners() {
-    editHost_.setCue(edExtTransEp_,    trW(uiLang_, StrId::CueExtTransEp));
-    editHost_.setCue(edExtTransModel_, trW(uiLang_, StrId::CueExtTransModel));
-    editHost_.setCue(edExtApiKey_,     trW(uiLang_, StrId::CueOptional));
+    editHost_.setCue(edExtTransEp_,         trW(uiLang_, StrId::CueExtTransEp));
+    editHost_.setCue(edExtTransModel_,      trW(uiLang_, StrId::CueExtTransModel));
+    editHost_.setCue(edExtApiKey_,          trW(uiLang_, StrId::CueOptional));
+    editHost_.setCue(edCloudTransModel_,    trW(uiLang_, StrId::CueCloudTransModel));
+    editHost_.setCue(edCloudDecisionModel_, trW(uiLang_, StrId::CueCloudDecisionModel));
+    editHost_.setCue(edTtsCloudModel_,      trW(uiLang_, StrId::CueTtsCloudModel));
 }
 
 void SettingsWindow::destroyEditControls() {
     editHost_.destroyEdits();
     edHoldMs_ = edExtEndpoint_ = edExtModel_ = edExtTransEp_ = edExtTransModel_ = edExtApiKey_ = nullptr;
-    edCloudEndpoint_ = edCloudModel_ = edCloudApiKey_ = nullptr;
+    edCloudEndpoint_ = edCloudModel_ = edCloudApiKey_ = edCloudTransModel_ = edCloudDecisionModel_ = nullptr;
+    edTtsCloudModel_ = edTtsCloudVoice_ = nullptr;
 }
 
 // =============================================================================
@@ -455,14 +463,14 @@ LRESULT SettingsWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_COMMAND:
             if (HIWORD(wParam) == EN_CHANGE &&
-                (activeTab_ == Tab::AiSetup || activeTab_ == Tab::General)) {
+                (activeTab_ == Tab::AiSetup || activeTab_ == Tab::General || activeTab_ == Tab::Languages)) {
                 if (!suppressEditChange_) {
                     footerNotice_.clear();
                     int id = LOWORD(wParam);
                     if (id >= IDE_EXT_ENDPOINT && id <= IDE_EXT_KEY) {
                         externalStatusText_.clear();
                         externalStatusKind_ = 0;
-                    } else if (id >= IDE_CLOUD_ENDPOINT && id <= IDE_CLOUD_KEY) {
+                    } else if (id >= IDE_CLOUD_ENDPOINT && id <= IDE_CLOUD_DECISION_MODEL) {
                         cloudStatusText_.clear();
                         cloudStatusKind_ = 0;
                     }

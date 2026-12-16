@@ -412,6 +412,19 @@ static constexpr StrOverride kTrTable[] = {
     { StrId::MainLookupCountOnce, "1 kez bakıldı" },
     { StrId::MainLookupCountFmt, "{0} kez bakıldı" },
     { StrId::PopupTypoChipFmt, "yazım: {0}" },
+    { StrId::SetToggleCloudFastTitle, "Akıllı Çoklu API Hattı" },
+    { StrId::SetToggleCloudFastSub, "Daha hızlı sonuçlar için paralel anlam sınıflandırma, hafif akışlı çeviri ve arka plan hizalama" },
+    { StrId::SetLblCloudTransModel, "Hızlı Çeviri Modeli" },
+    { StrId::SetLblCloudDecisionModel, "Karar / Sınıflandırıcı Modeli" },
+    { StrId::CueCloudTransModel, "İsteğe bağlı (varsayılan: ana model)" },
+    { StrId::CueCloudDecisionModel, "İsteğe bağlı (ör. gemini-decision-2)" },
+    { StrId::SetLblTtsEngine, "Ses Motoru" },
+    { StrId::SetTtsEngineSystem, "Sistem" },
+    { StrId::SetTtsEngineCloud, "Bulut Nöral" },
+    { StrId::SetLblTtsCloudModel, "TTS Modeli" },
+    { StrId::SetLblTtsCloudVoice, "Ses" },
+    { StrId::CueTtsCloudModel, "Otomatik (ör. gemini-3.8-flash-lite-tts)" },
+    { StrId::SetTtsCloudHint, "Bulut API adres ve anahtarınızı otomatik kullanır; yerel önbellek ve çevrimdışı sistem yedeği içerir." },
 };
 
 const StrOverride* trTableData() { return kTrTable; }

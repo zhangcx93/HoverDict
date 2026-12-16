@@ -120,6 +120,7 @@ private:
         ui::LabeledField fVisionPicker{}, fTranslatePicker{};
         ui::LabeledField fExtEndpoint{}, fExtModel{}, fExtTransEp{}, fExtTransModel{}, fExtApiKey{};
         ui::LabeledField fCloudEndpoint{}, fCloudModel{}, fCloudApiKey{};
+        ui::LabeledField fCloudTransModel{}, fCloudDecisionModel{};
     };
 
     struct GeneralLayout {
@@ -132,7 +133,8 @@ private:
     struct LanguagesLayout {
         RectF cardDisplay{}, secDisplay{}, uiLangRow{}, uiLangBtn{}, targetLangRow{}, targetLangBtn{};
         RectF cardLookup{}, secLookup{}, sourceLangsHint{};
-        RectF cardTts{}, secTts{}, ttsAccentRow{};
+        RectF cardTts{}, secTts{}, ttsAccentRow{}, ttsEngineRow{}, ttsCloudHint{};
+        ui::LabeledField fTtsCloudModel{}, fTtsCloudVoice{};
     };
 
     struct DictLayout {
@@ -263,12 +265,13 @@ private:
     std::string selectedVisionId_, selectedTranslateId_;
     bool extVisionOn_ = true;
     bool cloudVisionOn_ = true;
+    bool cloudFastPipeline_ = false;
 
     std::wstring builtinStatusText_, externalStatusText_, cloudStatusText_;
     int builtinStatusKind_ = 0, externalStatusKind_ = 0, cloudStatusKind_ = 0;
 
     int shortcutIdx_ = 0, paraDragIdx_ = 0, paraShortcutIdx_ = 0;
-    int themeIdx_ = 0, uiLangIdx_ = 0, targetLangIdx_ = 0, ttsAccentIdx_ = 0;
+    int themeIdx_ = 0, uiLangIdx_ = 0, targetLangIdx_ = 0, ttsAccentIdx_ = 0, ttsProviderIdx_ = 0;
     platform::TouchpadCapabilities touchpadCaps_{};
     std::string trackpadLookupGesture_ = "quicklook";
     std::vector<std::string> sourceLanguages_;
@@ -294,6 +297,8 @@ private:
     HWND edHoldMs_ = nullptr, edExtEndpoint_ = nullptr, edExtModel_ = nullptr;
     HWND edExtTransEp_ = nullptr, edExtTransModel_ = nullptr, edExtApiKey_ = nullptr;
     HWND edCloudEndpoint_ = nullptr, edCloudModel_ = nullptr, edCloudApiKey_ = nullptr;
+    HWND edCloudTransModel_ = nullptr, edCloudDecisionModel_ = nullptr;
+    HWND edTtsCloudModel_ = nullptr, edTtsCloudVoice_ = nullptr;
 
     RectF rHeaderTitleArea_{}, rFooterTextArea_{};
     AiLayout aiLay_;

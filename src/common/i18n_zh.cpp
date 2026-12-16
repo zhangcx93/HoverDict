@@ -454,6 +454,19 @@ static constexpr ZhOverride kZhTable[] = {
     { StrId::MainLookupCountOnce, "已查 1 次", "已查 1 次" },
     { StrId::MainLookupCountFmt, "已查 {0} 次", "已查 {0} 次" },
     { StrId::PopupTypoChipFmt, "纠错: {0}", "糾錯: {0}" },
+    { StrId::SetToggleCloudFastTitle, "智能多 API 并发管线", "智慧多 API 併發管線" },
+    { StrId::SetToggleCloudFastSub, "并行执行词义决策、轻量流式翻译与后台词对齐，显著降低取词延迟", "平行執行詞義決策、輕量串流翻譯與背景詞對齊，顯著降低取詞延遲" },
+    { StrId::SetLblCloudTransModel, "快速翻译模型", "快速翻譯模型" },
+    { StrId::SetLblCloudDecisionModel, "决策 / 分类模型", "決策 / 分類模型" },
+    { StrId::CueCloudTransModel, "可选（留空则复用主模型）", "可選（留空則沿用主模型）" },
+    { StrId::CueCloudDecisionModel, "可选（如 gemini-decision-2）", "可選（如 gemini-decision-2）" },
+    { StrId::SetLblTtsEngine, "朗读引擎", "朗讀引擎" },
+    { StrId::SetTtsEngineSystem, "系统语音", "系統語音" },
+    { StrId::SetTtsEngineCloud, "云端神经语音", "雲端神經語音" },
+    { StrId::SetLblTtsCloudModel, "TTS 模型", "TTS 模型" },
+    { StrId::SetLblTtsCloudVoice, "音色", "音色" },
+    { StrId::CueTtsCloudModel, "自动（如 gemini-3.8-flash-lite-tts）", "自動（如 gemini-3.8-flash-lite-tts）" },
+    { StrId::SetTtsCloudHint, "自动复用云端 API 地址与密钥，支持本地秒级缓存及离线自动回退系统语音。", "自動沿用雲端 API 位址與金鑰，支援本機秒級快取及離線自動回退系統語音。" },
 };
 
 const ZhOverride* zhTableData() { return kZhTable; }

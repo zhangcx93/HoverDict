@@ -794,6 +794,128 @@ std::vector<WordAlignment> resolveWordAlignments(
             markSpanClaimed(finalTgtClaimed, validUnclaimed[bestIdx]);
             out.push_back(WordAlignment{ { srcSp }, { validUnclaimed[bestIdx] } });
         }
+
+        // 3.6) Deterministic gap recovery for unclaimed spatial/temporal prepositions adjacent to
+        //      their already-aligned CJK object (e.g. "during [the] Edo period" <-> "在[江户时期]").
+        if (!isCjkDominantUtf8(sentence.text) && tokenHasCjkOrKana(translation.text) && !out.empty()) {
+            struct PrepRule {
+                const char* prep;
+                const char* prefixes[5];
+                const char* suffixes[5];
+            };
+            static constexpr PrepRule kPrepRules[] = {
+                { "during",     { "\xE5\x9C\xA8", "\xE4\xBA\x8E", nullptr, nullptr, nullptr },
+                                { "\xE6\x9C\x9F\xE9\x97\xB4", "\xE4\xB9\x8B\xE4\xB8\xAD", "\xE4\xB8\xAD", "\xE9\x87\x8C", nullptr } },
+                { "in",         { "\xE5\x9C\xA8", "\xE4\xBA\x8E", nullptr, nullptr, nullptr },
+                                { "\xE4\xB9\x8B\xE4\xB8\xAD", "\xE4\xB8\xAD", "\xE5\x86\x85", "\xE9\x87\x8C", "\xE6\x9C\x9F\xE9\x97\xB4" } },
+                { "within",     { "\xE5\x9C\xA8", "\xE4\xBA\x8E", nullptr, nullptr, nullptr },
+                                { "\xE4\xB9\x8B\xE5\x86\x85", "\xE5\x86\x85", "\xE4\xB8\xAD", nullptr, nullptr } },
+                { "at",         { "\xE5\x9C\xA8", "\xE4\xBA\x8E", nullptr, nullptr, nullptr },
+                                { "\xE5\xA4\x84", "\xE6\x97\xB6", nullptr, nullptr, nullptr } },
+                { "on",         { "\xE5\x9C\xA8", "\xE4\xBA\x8E", nullptr, nullptr, nullptr },
+                                { "\xE4\xB9\x8B\xE4\xB8\x8A", "\xE4\xB8\x8A", nullptr, nullptr, nullptr } },
+                { "across",     { "\xE9\x81\x8D\xE5\xB8\x83", "\xE6\xA8\xAA\xE8\xB7\xA8", "\xE8\xB7\xA8\xE8\xB6\x8A", "\xE6\xB6\xB5\xE7\x9B\x96", "\xE5\x9C\xA8" },
+                                { "\xE5\x90\x84\xE5\x9C\xB0", "\xE5\x85\xA8\xE5\xA2\x83", nullptr, nullptr, nullptr } },
+                { "throughout", { "\xE8\xB4\xAF\xE7\xA9\xBF", "\xE9\x81\x8D\xE5\xB8\x83", "\xE5\x9C\xA8", nullptr, nullptr },
+                                { "\xE5\x90\x84\xE5\x9C\xB0", "\xE6\x9C\x9F\xE9\x97\xB4", "\xE4\xB8\xAD", nullptr, nullptr } },
+                { "among",      { "\xE5\x9C\xA8", nullptr, nullptr, nullptr, nullptr },
+                                { "\xE4\xB9\x8B\xE4\xB8\xAD", "\xE4\xB8\xAD", "\xE4\xB9\x8B\xE9\x97\xB4", nullptr, nullptr } },
+                { "between",    { "\xE5\x9C\xA8", nullptr, nullptr, nullptr, nullptr },
+                                { "\xE4\xB9\x8B\xE9\x97\xB4", "\xE9\x97\xB4", nullptr, nullptr, nullptr } },
+                { "before",     { "\xE5\x9C\xA8", nullptr, nullptr, nullptr, nullptr },
+                                { "\xE4\xB9\x8B\xE5\x89\x8D", "\xE5\x89\x8D", nullptr, nullptr, nullptr } },
+                { "after",      { "\xE5\x9C\xA8", nullptr, nullptr, nullptr, nullptr },
+                                { "\xE4\xB9\x8B\xE5\x90\x8E", "\xE5\x90\x8E", nullptr, nullptr, nullptr } },
+                { "under",      { "\xE5\x9C\xA8", nullptr, nullptr, nullptr, nullptr },
+                                { "\xE4\xB9\x8B\xE4\xB8\x8B", "\xE4\xB8\x8B", nullptr, nullptr, nullptr } },
+            };
+            auto findPrepRule = [&](const std::string& low) -> const PrepRule* {
+                for (const auto& r : kPrepRules) if (low == r.prep) return &r;
+                return nullptr;
+            };
+
+            struct SrcTok { TextSpan sp; std::string low; };
+            std::vector<SrcTok> toks;
+            for (size_t i = 0; i < sentence.text.size(); ) {
+                unsigned char c = static_cast<unsigned char>(sentence.text[i]);
+                if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))) { ++i; continue; }
+                size_t s = i;
+                while (i < sentence.text.size() &&
+                       ((sentence.text[i] >= 'A' && sentence.text[i] <= 'Z') ||
+                        (sentence.text[i] >= 'a' && sentence.text[i] <= 'z') ||
+                        sentence.text[i] == '-' || sentence.text[i] == '\'')) ++i;
+                toks.push_back({ { s, i - s }, toLowerAscii(sentence.text.substr(s, i - s)) });
+            }
+
+            auto hasClauseBreakBetween = [&](size_t aEnd, size_t bStart) {
+                for (size_t k = aEnd; k < bStart && k < sentence.text.size(); ++k) {
+                    char ch = sentence.text[k];
+                    if (ch == ',' || ch == '.' || ch == ';' || ch == ':' || ch == '!' || ch == '?') return true;
+                }
+                return false;
+            };
+
+            for (size_t ti = 0; ti < toks.size(); ++ti) {
+                if (isSpanClaimed(finalSrcClaimed, toks[ti].sp)) continue;
+                const PrepRule* rule = findPrepRule(toks[ti].low);
+                if (!rule) continue;
+
+                // Collect target byte range of the preposition's immediate object noun phrase (next 1-3 tokens)
+                size_t objMin = translation.text.size(), objMax = 0;
+                int objMatched = 0;
+                for (size_t nj = ti + 1; nj < toks.size() && nj <= ti + 4 && objMatched < 3; ++nj) {
+                    if (hasClauseBreakBetween(toks[nj - 1].sp.start + toks[nj - 1].sp.length, toks[nj].sp.start)) break;
+                    if (toks[nj].low == "the" || toks[nj].low == "a" || toks[nj].low == "an") continue;
+                    bool foundObj = false;
+                    for (const auto& a : out) {
+                        bool srcHit = false;
+                        for (const auto& ssp : a.sourceSpans) {
+                            if (spanOverlapBytes(ssp, toks[nj].sp) * 2 >= toks[nj].sp.length) { srcHit = true; break; }
+                        }
+                        if (!srcHit) continue;
+                        for (const auto& tsp : a.translationSpans) {
+                            if (tsp.start + tsp.length <= translation.text.size()) {
+                                objMin = std::min(objMin, tsp.start);
+                                objMax = std::max(objMax, tsp.start + tsp.length);
+                                foundObj = true;
+                            }
+                        }
+                    }
+                    if (foundObj) ++objMatched;
+                    else if (objMatched > 0) break;
+                }
+                if (objMatched == 0 || objMin >= objMax) continue;
+
+                std::vector<TextSpan> matchedMarkers;
+                for (const char* pfx : rule->prefixes) {
+                    if (!pfx) break;
+                    size_t plen = std::strlen(pfx);
+                    if (objMin >= plen && translation.text.compare(objMin - plen, plen, pfx) == 0) {
+                        TextSpan sp{ objMin - plen, plen };
+                        if (!isSpanClaimed(finalTgtClaimed, sp)) {
+                            matchedMarkers.push_back(sp);
+                            break;
+                        }
+                    }
+                }
+                for (const char* sfx : rule->suffixes) {
+                    if (!sfx) break;
+                    size_t slen = std::strlen(sfx);
+                    if (objMax + slen <= translation.text.size() && translation.text.compare(objMax, slen, sfx) == 0) {
+                        TextSpan sp{ objMax, slen };
+                        if (!isSpanClaimed(finalTgtClaimed, sp)) {
+                            matchedMarkers.push_back(sp);
+                            break;
+                        }
+                    }
+                }
+                if (!matchedMarkers.empty()) {
+                    markSpanClaimed(finalSrcClaimed, toks[ti].sp);
+                    for (const auto& msp : matchedMarkers) markSpanClaimed(finalTgtClaimed, msp);
+                    out.push_back(WordAlignment{ { toks[ti].sp }, std::move(matchedMarkers) });
+                }
+            }
+        }
     }
 
     // 4) Guarantee default selected word is present and consistent with reconciled highlights

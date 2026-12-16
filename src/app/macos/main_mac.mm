@@ -185,6 +185,7 @@ public:
         services_.startWorkers();
 
         tts_.updateConfig(cfg_.ttsAccent, cfg_.ttsVoiceHint);
+        tts_.updateCloudConfig(TtsCloudConfig::fromAppConfig(cfg_));
         tts_.start([this](uint64_t gen, bool speaking) {
             UiEvent ev;
             ev.kind = UiEvent::Kind::TtsState;
@@ -513,6 +514,7 @@ private:
 
         hotkeys_.updateConfig(cfg_);
         tts_.updateConfig(cfg_.ttsAccent, cfg_.ttsVoiceHint);
+        tts_.updateCloudConfig(TtsCloudConfig::fromAppConfig(cfg_));
         if (!cfg_.highlightPickedWord) wordHighlight_.hideImmediate();
         if (langChanged || aiChanged) {
             auto st = aiChanged ? formatLocalizedAiStatus(cfg_) : services_.formatCurrentAiStatus(cfg_);

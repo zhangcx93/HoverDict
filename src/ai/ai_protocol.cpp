@@ -796,6 +796,71 @@ LlmJsonParseStatus parseAiExplainJsonDetailed(const std::string& rawLlm,
     return wasSalvaged ? LlmJsonParseStatus::OkSalvaged : LlmJsonParseStatus::Ok;
 }
 
+bool tryExtractPartialStreamingHoverJson(const std::string& accumulatedJson,
+                                         const std::string& fallbackWord,
+                                         AiExplainResult& outPartial) {
+    // Locate top-level `"in_sentence"` key after a comma (outside string literals) so we know
+    // `word`, `typo_of`, `phonetic`, `lemma`, `dict_def`, and `context_meaning` have completed.
+    size_t objStart = accumulatedJson.find('{');
+    if (objStart == std::string::npos) return false;
+
+    bool inStr = false, esc = false;
+    int depth = 0;
+    size_t lastCommaAtDepth1 = std::string::npos;
+    size_t cutPos = std::string::npos;
+    for (size_t i = objStart; i < accumulatedJson.size(); ++i) {
+        char c = accumulatedJson[i];
+        if (inStr) {
+            if (esc) esc = false;
+            else if (c == '\\') esc = true;
+            else if (c == '"') inStr = false;
+            continue;
+        }
+        if (c == '"') {
+            if (depth == 1 && lastCommaAtDepth1 != std::string::npos &&
+                accumulatedJson.compare(i, 13, "\"in_sentence\"") == 0) {
+                cutPos = lastCommaAtDepth1;
+                break;
+            }
+            inStr = true;
+        } else if (c == '{' || c == '[') {
+            ++depth;
+        } else if (c == '}' || c == ']') {
+            --depth;
+            if (depth <= 0) break;
+        } else if (c == ',' && depth == 1) {
+            lastCommaAtDepth1 = i;
+        }
+    }
+    if (cutPos == std::string::npos || cutPos <= objStart) return false;
+
+    JsonValue obj;
+    std::string closedPrefix = accumulatedJson.substr(objStart, cutPos - objStart) + "}";
+    if (!JsonValue::parse(closedPrefix, obj) || !obj.isObject()) return false;
+
+    std::string typo = sanitizeAiWord(obj.get("typo_of").asString());
+    if (!typo.empty()) return false; // Wait for full pass to validate spelling typo corrections
+
+    std::string word = sanitizeAiWord(obj.get("word").asString());
+    if (word.empty()) word = sanitizeAiWord(fallbackWord);
+    std::string ctx = trimAscii(obj.get("context_meaning").asString());
+    if (word.empty() || ctx.empty()) return false;
+
+    outPartial = AiExplainResult{};
+    outPartial.ok = true;
+    outPartial.isPartial = true;
+    outPartial.word = word;
+    outPartial.phonetic = normalizePhoneticForWord(word, obj.get("phonetic").asString());
+    outPartial.lemma = sanitizeAiWord(obj.get("lemma").asString());
+    if (!outPartial.lemma.empty()) {
+        const bool trMode = hasTurkishSpecificChars(word) || hasTurkishSpecificChars(outPartial.lemma);
+        if (toLowerUtf8(outPartial.lemma, trMode) == toLowerUtf8(word, trMode)) outPartial.lemma.clear();
+    }
+    outPartial.dictDef = sanitizeAiDictDef(obj.get("dict_def").asString());
+    outPartial.contextMeaning = std::move(ctx);
+    return true;
+}
+
 } // namespace ai_detail
 
 bool parseAiExplainJson(const std::string& rawLlm,

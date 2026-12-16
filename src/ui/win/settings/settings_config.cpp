@@ -77,7 +77,10 @@ bool externalProfileDiffers(const AiConfig& a, const AiConfig& b) {
 bool cloudProfileDiffers(const AiConfig& a, const AiConfig& b) {
     return trimAscii(a.cloudEndpoint) != trimAscii(b.cloudEndpoint) ||
            trimAscii(a.cloudModel) != trimAscii(b.cloudModel) ||
-           trimAscii(a.cloudApiKey) != trimAscii(b.cloudApiKey);
+           trimAscii(a.cloudApiKey) != trimAscii(b.cloudApiKey) ||
+           a.cloudFastPipeline != b.cloudFastPipeline ||
+           trimAscii(a.cloudTranslateModel) != trimAscii(b.cloudTranslateModel) ||
+           trimAscii(a.cloudDecisionModel) != trimAscii(b.cloudDecisionModel);
 }
 
 std::string readEditOr(HWND edit, const std::string& fallback) {
@@ -147,6 +150,9 @@ void SettingsWindow::populateFromConfig(const AppConfig& cfg) {
     autoRead_ = cfg.autoReadOnHover;
     autoDismiss_ = cfg.autoDismissOnLeave;
     ttsAccentIdx_ = (toLowerAscii(cfg.ttsAccent) == "uk") ? 1 : 0;
+    ttsProviderIdx_ = (toLowerAscii(cfg.ttsProvider) == "cloud") ? 1 : 0;
+    ui::setEditTextUtf8(edTtsCloudModel_, cfg.ttsCloudModel);
+    ui::setEditTextUtf8(edTtsCloudVoice_, cfg.ttsCloudVoice);
 
     targetLangIdx_ = findTargetLangIdx(cfg.targetLanguage);
     uiLangIdx_ = findUiLangIdx(cfg.uiLanguage);
@@ -163,6 +169,7 @@ void SettingsWindow::populateFromConfig(const AppConfig& cfg) {
     activeProvider_ = cfg.ai.effectiveProvider();
     extVisionOn_ = cfg.ai.externalVisionEnabled;
     cloudVisionOn_ = cfg.ai.cloudVisionEnabled;
+    cloudFastPipeline_ = cfg.ai.cloudFastPipeline;
 
     selectedVisionId_ = modelMgr_ ? modelMgr_->matchActiveVisionId(cfg, installedModels_) : cfg.ai.activeVisionModelId;
     selectedTranslateId_ = modelMgr_ ? modelMgr_->matchActiveTranslateId(cfg, installedModels_) : cfg.ai.activeTranslateModelId;
@@ -202,6 +209,8 @@ void SettingsWindow::syncCloudEditsFromConfig() {
     ui::setEditTextUtf8(edCloudEndpoint_, workingCfg_.ai.cloudEndpoint);
     ui::setEditTextUtf8(edCloudModel_, workingCfg_.ai.cloudModel);
     ui::setEditTextUtf8(edCloudApiKey_, workingCfg_.ai.cloudApiKey);
+    ui::setEditTextUtf8(edCloudTransModel_, workingCfg_.ai.cloudTranslateModel);
+    ui::setEditTextUtf8(edCloudDecisionModel_, workingCfg_.ai.cloudDecisionModel);
     suppressEditChange_ = prev;
 }
 
@@ -209,6 +218,9 @@ void SettingsWindow::saveCloudEditsToConfig() {
     workingCfg_.ai.cloudEndpoint = ui::getEditTextUtf8(edCloudEndpoint_);
     workingCfg_.ai.cloudModel = ui::getEditTextUtf8(edCloudModel_);
     workingCfg_.ai.cloudApiKey = ui::getEditTextUtf8(edCloudApiKey_);
+    workingCfg_.ai.cloudFastPipeline = cloudFastPipeline_;
+    workingCfg_.ai.cloudTranslateModel = ui::getEditTextUtf8(edCloudTransModel_);
+    workingCfg_.ai.cloudDecisionModel = ui::getEditTextUtf8(edCloudDecisionModel_);
 }
 
 void SettingsWindow::applyBuiltinSelectionToWorkingConfig() {
@@ -226,6 +238,9 @@ AppConfig SettingsWindow::buildDraftConfig() const {
     cfg.ai.cloudEndpoint             = readEditOr(edCloudEndpoint_, cfg.ai.cloudEndpoint);
     cfg.ai.cloudModel                = readEditOr(edCloudModel_,    cfg.ai.cloudModel);
     cfg.ai.cloudApiKey               = readEditOr(edCloudApiKey_,   cfg.ai.cloudApiKey);
+    cfg.ai.cloudFastPipeline         = cloudFastPipeline_;
+    cfg.ai.cloudTranslateModel       = readEditOr(edCloudTransModel_,    cfg.ai.cloudTranslateModel);
+    cfg.ai.cloudDecisionModel        = readEditOr(edCloudDecisionModel_, cfg.ai.cloudDecisionModel);
     cfg.ai.externalVisionEnabled     = extVisionOn_;
     cfg.ai.cloudVisionEnabled        = cloudVisionOn_;
 
@@ -255,6 +270,9 @@ AppConfig SettingsWindow::buildDraftConfig() const {
     if (targetLangIdx_ >= 0 && targetLangIdx_ < static_cast<int>(langs.size())) cfg.targetLanguage = langs[targetLangIdx_].value;
 
     cfg.ttsAccent = (ttsAccentIdx_ == 1) ? "uk" : "us";
+    cfg.ttsProvider = (ttsProviderIdx_ == 1) ? "cloud" : "system";
+    cfg.ttsCloudModel = readEditOr(edTtsCloudModel_, cfg.ttsCloudModel);
+    cfg.ttsCloudVoice = readEditOr(edTtsCloudVoice_, cfg.ttsCloudVoice);
     cfg.launchAtStartup = launchAtStartup_;
     cfg.startMinimized = startMinimized_;
     cfg.historyEnabled = historyEnabled_;
@@ -300,6 +318,14 @@ std::string SettingsWindow::describePipelineUtf8(const AppConfig& cfg, bool isDr
     if (p == AiProvider::Off) return trUtf8(uiLang_, StrId::SetPipeOffline);
     if (p == AiProvider::CloudApi) {
         std::string m = cfg.ai.cloudModel.empty() ? std::string(trUtf8(uiLang_, StrId::SetPipeNotConfigured)) : cfg.ai.cloudModel;
+        if (cfg.ai.cloudFastPipeline) {
+            if (!cfg.ai.cloudTranslateModel.empty() && cfg.ai.cloudTranslateModel != cfg.ai.cloudModel) {
+                m += " + " + cfg.ai.cloudTranslateModel;
+            }
+            if (!cfg.ai.cloudDecisionModel.empty()) {
+                m += " + " + cfg.ai.cloudDecisionModel;
+            }
+        }
         return std::string(trUtf8(uiLang_, StrId::SetProvCloudTitle)) + " \xC2\xB7 " + m;
     }
     if (p == AiProvider::ExternalLocal) {
@@ -367,6 +393,7 @@ bool SettingsWindow::hasPendingChanges() const {
 
     int savedThemeIdx = (savedCfg_.theme == "dark") ? 1 : (savedCfg_.theme == "light" ? 2 : 0);
     int savedAccentIdx = (toLowerAscii(savedCfg_.ttsAccent) == "uk") ? 1 : 0;
+    int savedTtsProvIdx = (toLowerAscii(savedCfg_.ttsProvider) == "cloud") ? 1 : 0;
     return shortcutIdx_ != findShortcutIdx(savedCfg_.shortcutVks) ||
            paraEnabled_ != savedCfg_.paragraphTranslateEnabled ||
            paraDragIdx_ != findParaDragIdx(savedCfg_.paragraphDragVks) ||
@@ -382,6 +409,9 @@ bool SettingsWindow::hasPendingChanges() const {
            targetLangIdx_ != findTargetLangIdx(savedCfg_.targetLanguage) ||
            d.sourceLanguages != normSourceLangs(savedCfg_.sourceLanguages) ||
            ttsAccentIdx_ != savedAccentIdx ||
+           ttsProviderIdx_ != savedTtsProvIdx ||
+           trimAscii(d.ttsCloudModel) != trimAscii(savedCfg_.ttsCloudModel) ||
+           trimAscii(d.ttsCloudVoice) != trimAscii(savedCfg_.ttsCloudVoice) ||
            autoRead_ != savedCfg_.autoReadOnHover ||
            autoDismiss_ != savedCfg_.autoDismissOnLeave ||
            d.dictionaries != savedCfg_.dictionaries;

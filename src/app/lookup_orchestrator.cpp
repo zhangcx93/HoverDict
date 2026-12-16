@@ -1,5 +1,6 @@
 #include "app/lookup_orchestrator.h"
 #include "ai/ai_client.h"
+#include "ai/ai_pipeline.h"
 #include "common/i18n.h"
 #include "common/log.h"
 #include "common/utf8.h"
@@ -145,7 +146,7 @@ bool LookupOrchestrator::probeVisionCapability(const AppConfig& cfgSnap, bool ai
 }
 
 void LookupOrchestrator::publishAiAndAlignments(
-    uint64_t reqId, const AppConfig& cfgSnap, bool isCloud,
+    uint64_t reqId, const AppConfig& cfgSnap, bool runPhase2Align,
     std::unique_ptr<AiPayload> aip, AiExplainResult&& aiRes,
     const std::function<DictEntry(const std::string&)>& dictLookupFn,
     const std::atomic<bool>* cancelFlag) {
@@ -153,16 +154,16 @@ void LookupOrchestrator::publishAiAndAlignments(
     if (hasTrans) {
         augmentWordAlignmentsWithDict(aiRes.sentence, aiRes.translation, dictLookupFn, aiRes.alignments);
     }
-    const bool runPhase2Align = !isCloud && hasTrans;
-    HighlightedText sentSnap = runPhase2Align ? aiRes.sentence : HighlightedText{};
-    HighlightedText transSnap = runPhase2Align ? aiRes.translation : HighlightedText{};
+    const bool shouldAlign = runPhase2Align && hasTrans;
+    HighlightedText sentSnap = shouldAlign ? aiRes.sentence : HighlightedText{};
+    HighlightedText transSnap = shouldAlign ? aiRes.translation : HighlightedText{};
     aip->result = std::move(aiRes);
     UiEvent ev;
     ev.kind = UiEvent::Kind::AiResult;
     ev.ai = std::move(aip);
     deps_.postUiEvent(std::move(ev));
 
-    if (runPhase2Align && !(cancelFlag && cancelFlag->load(std::memory_order_acquire))) {
+    if (shouldAlign && !(cancelFlag && cancelFlag->load(std::memory_order_acquire))) {
         std::vector<WordAlignment> refined;
         if (AiClient::alignSentencePair(cfgSnap, sentSnap, transSnap, dictLookupFn, refined, cancelFlag) &&
             !(cancelFlag && cancelFlag->load(std::memory_order_acquire)) && !refined.empty()) {
@@ -235,7 +236,7 @@ void LookupOrchestrator::onHoldTriggeredAt(int cursorX, int cursorY) {
                     off->entry = ai->correctedDict;
                     if (!ai->result.word.empty()) off->ocrHit.word = ai->result.word;
                     off->isVisionFallbackPending = false;
-                    off->aiPending = false;
+                    off->aiPending = ai->result.isPartial;
                     ai->hasCorrectedDict = false;
                 }
                 if (ai && ai->hasWordHighlightUpdate && !ai->wordRect.empty()) {
@@ -386,10 +387,10 @@ void LookupOrchestrator::applyAiPayload(const AiPayload& p) {
         }
     }
     deps_.popup->applyAiResult(p.requestId, p.result, p.hasCorrectedDict ? &p.correctedDict : nullptr);
-    if (deps_.onHistoryAi) {
+    if (!p.result.isPartial && deps_.onHistoryAi) {
         deps_.onHistoryAi(p.requestId, p.result, p.hasCorrectedDict ? &p.correctedDict : nullptr);
     }
-    if (p.headwordReplaced && deps_.cfg->autoReadOnHover) deps_.popup->speakWord();
+    if (!p.result.isPartial && p.headwordReplaced && deps_.cfg->autoReadOnHover) deps_.popup->speakWord();
 }
 
 void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
@@ -462,15 +463,13 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
             deps_.postUiEvent(std::move(ev));
         }
 
-        if (job.aiGate && !job.aiGate->waitUntilReleasedOrCancelled(*cancelFlag)) {
-            return;
-        }
-
         const bool isCloud = (cfgSnap.ai.effectiveProvider() == AiProvider::CloudApi);
         const int cropMaxW = isCloud ? 800 : 720;
         const int cropMaxH = isCloud ? 560 : 480;
         const int cropJpegQ = 85;
 
+        // Prepare CJK stroke hint and 3-panel JPEG locally BEFORE waiting on the 200ms hold gate
+        // (zero network cost if cancelled early; eliminates 40-80ms of post-hold encoding delay).
         auto dictLookupFn = [this](const std::string& w) { return deps_.dictMgr->lookup(w); };
         CjkGlyphMatch cjkMatch;
         attachCjkPixelGlyphHint(deps_.cjkGlyphMatcher, dictLookupFn, cfgSnap, img, hit, cjkMatch);
@@ -484,6 +483,10 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
             return;
         }
 
+        if (job.aiGate && !job.aiGate->waitUntilReleasedOrCancelled(*cancelFlag)) {
+            return;
+        }
+
         std::shared_ptr<void> localAiGuard;
         std::string wakeErr;
         if (deps_.prepareLocalAi &&
@@ -494,7 +497,29 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
             return;
         }
 
-        AiExplainResult aiRes = AiClient::explainAndTranslate(cfgSnap, hit, jpeg, cancelFlag.get(), &img.context, nullptr);
+        // Defer inline alignments on Cloud hover into background Phase-2 alignSentencePair and stream
+        // early word+meaning fields progressively so the popup updates ~500ms before full translation completes.
+        auto onVisionPartial = [this, reqId, cfgSnap, dictLookupFn, &cjkMatch, cancelFlag](AiExplainResult partial) {
+            if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) return;
+            std::string cleanW = sanitizeAiWord(partial.word);
+            if (cleanW.empty()) return;
+            if (cjkMatch.valid && cjkMatch.isStrong && cleanW.find(cjkMatch.topCharUtf8) == std::string::npos) return;
+            partial.word = cleanW;
+            auto aip = std::make_unique<AiPayload>();
+            aip->requestId = reqId;
+            aip->hasCorrectedDict = true;
+            aip->headwordReplaced = true;
+            aip->correctedDict = lookupOrPlaceholder(*deps_.dictMgr, cleanW);
+            applyAiDictionaryGaps(aip->correctedDict, partial, cfgSnap.targetLanguage, dictLookupFn);
+            aip->result = std::move(partial);
+            UiEvent ev;
+            ev.kind = UiEvent::Kind::AiResult;
+            ev.ai = std::move(aip);
+            deps_.postUiEvent(std::move(ev));
+        };
+        AiExplainResult aiRes = AiClient::explainAndTranslate(
+            cfgSnap, hit, jpeg, cancelFlag.get(), &img.context, nullptr, /*deferAlignments=*/isCloud,
+            isCloud ? onVisionPartial : std::function<void(AiExplainResult)>{});
         if (cancelFlag->load(std::memory_order_acquire)) return;
         refineVlmLookAlikeWithGlyphMatcher(deps_.cjkGlyphMatcher, dictLookupFn, cfgSnap, img, hit, cjkMatch,
                                            cancelFlag.get(), aiRes);
@@ -529,7 +554,7 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
             attachSentenceContextToLocateHint(aiRes.sentence, locateWord, locHint);
             locHint.allowSyntheticFallback = true;
             populateAiWordHighlightUpdate(*aip, img, locateWordRectAtCursor(img, locateWord, locHint));
-            publishAiAndAlignments(reqId, cfgSnap, isCloud, std::move(aip), std::move(aiRes),
+            publishAiAndAlignments(reqId, cfgSnap, /*runPhase2Align=*/true, std::move(aip), std::move(aiRes),
                                    dictLookupFn, cancelFlag.get());
         } else {
             postAiDone(aiRes.ok, aiRes.ok ? "" : aiRes.errorMessage);
@@ -575,10 +600,6 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
 
     if (!aiEnabled || cancelFlag->load(std::memory_order_acquire)) return;
 
-    if (job.aiGate && !job.aiGate->waitUntilReleasedOrCancelled(*cancelFlag)) {
-        return;
-    }
-
     const bool isCloud = isCloudProvider;
     // Skip heavy screenshot encoding when OCR already extracted a confirmed offline-dictionary word
     // inside a clean prose sentence in a normal window — keeps both Cloud and Local VLM 4-5x faster
@@ -586,6 +607,7 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
     const bool attachVision = visionCapable &&
         shouldAttachVisionForCloudLookup(hit, initialDict.found, img.context);
 
+    // Prepare CJK stroke hint and 3-panel JPEG locally BEFORE waiting on the 200ms hold gate.
     auto dictLookupFn = [this](const std::string& w) { return deps_.dictMgr->lookup(w); };
     std::vector<uint8_t> jpeg;
     CjkGlyphMatch cjkMatch;
@@ -602,6 +624,10 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
         IScreenCapture::encodeRoiWithCursorMarkerJpeg(img, jpeg, cropMaxW, cropJpegQ, focusRect, cropMode, cropMaxH, glyphH);
     }
 
+    if (job.aiGate && !job.aiGate->waitUntilReleasedOrCancelled(*cancelFlag)) {
+        return;
+    }
+
     std::shared_ptr<void> localAiGuard;
     std::string wakeErr;
     if (deps_.prepareLocalAi &&
@@ -612,7 +638,38 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
         return;
     }
 
-    AiExplainResult aiRes = AiClient::explainAndTranslate(cfgSnap, hit, jpeg, cancelFlag.get(), &img.context, &initialDict);
+    AiExplainResult aiRes;
+    bool runPhase2Align = true;
+    if (isCloud && shouldUseSmartCloudHoverPipeline(cfgSnap, hit, &initialDict, !jpeg.empty())) {
+        auto onPartial = [this, reqId, cancelFlag](AiExplainResult partialRes) {
+            if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) return;
+            auto partPayload = std::make_unique<AiPayload>();
+            partPayload->requestId = reqId;
+            partPayload->result = std::move(partialRes);
+            UiEvent ev;
+            ev.kind = UiEvent::Kind::AiResult;
+            ev.ai = std::move(partPayload);
+            deps_.postUiEvent(std::move(ev));
+        };
+        SmartHoverOutcome smart = runSmartCloudHoverPipeline(
+            cfgSnap, hit, jpeg, &img.context, &initialDict, cancelFlag.get(), onPartial);
+        aiRes = std::move(smart.result);
+        runPhase2Align = smart.needsPhase2Align;
+    } else {
+        auto onHoverPartial = [this, reqId, cancelFlag](AiExplainResult partialRes) {
+            if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) return;
+            auto partPayload = std::make_unique<AiPayload>();
+            partPayload->requestId = reqId;
+            partPayload->result = std::move(partialRes);
+            UiEvent ev;
+            ev.kind = UiEvent::Kind::AiResult;
+            ev.ai = std::move(partPayload);
+            deps_.postUiEvent(std::move(ev));
+        };
+        aiRes = AiClient::explainAndTranslate(
+            cfgSnap, hit, jpeg, cancelFlag.get(), &img.context, &initialDict, /*deferAlignments=*/isCloud,
+            isCloud ? onHoverPartial : std::function<void(AiExplainResult)>{});
+    }
     if (cancelFlag->load(std::memory_order_acquire)) return;
     if (attachVision) {
         refineVlmLookAlikeWithGlyphMatcher(deps_.cjkGlyphMatcher, dictLookupFn, cfgSnap, img, hit, cjkMatch,
@@ -704,7 +761,7 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
             aip->correctedDict = std::move(initialDict);
         }
     }
-    publishAiAndAlignments(reqId, cfgSnap, isCloud, std::move(aip), std::move(aiRes),
+    publishAiAndAlignments(reqId, cfgSnap, runPhase2Align, std::move(aip), std::move(aiRes),
                            dictLookupFn, cancelFlag.get());
 }
 

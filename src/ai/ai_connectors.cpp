@@ -576,6 +576,13 @@ std::string chooseDefaultReasoningEffort(const std::string& endpoint, const std:
         lowMd.find("gemini-") != std::string::npos) {
         if (lowMd.find("gemini-2.5-pro") != std::string::npos) return "low";
         if (lowMd.find("gemini-2.5-") != std::string::npos) return "none";
+        if (lowMd.find("gemini-3.7") != std::string::npos ||
+            lowMd.find("gemini-3.8") != std::string::npos ||
+            lowMd.find("gemini-4") != std::string::npos ||
+            lowMd.find("gemini-flash-latest") != std::string::npos ||
+            lowMd.find("-pro") != std::string::npos) {
+            return "low";
+        }
         return "minimal";
     }
     if (isOpenAiReasoningModel(lowMd)) {
@@ -622,7 +629,8 @@ JsonValue buildGeminiNativePayload(const ChatCallRequest& req,
                                    bool omitThinking,
                                    bool omitMediaRes,
                                    bool omitSchema,
-                                   int minMaxTokens) {
+                                   int minMaxTokens,
+                                   bool preferLowThinking) {
     JsonValue payload = JsonValue::object();
 
     if (!req.systemPrompt.empty()) {
@@ -684,8 +692,14 @@ JsonValue buildGeminiNativePayload(const ChatCallRequest& req,
                    lowMd.find("gemini-4") != std::string::npos ||
                    lowMd.find("gemini-flash") != std::string::npos ||
                    lowMd.find("gemini-omni") != std::string::npos) {
+            const bool needsLow = preferLowThinking ||
+                lowMd.find("gemini-3.7") != std::string::npos ||
+                lowMd.find("gemini-3.8") != std::string::npos ||
+                lowMd.find("gemini-4") != std::string::npos ||
+                lowMd.find("gemini-flash-latest") != std::string::npos ||
+                lowMd.find("-pro") != std::string::npos;
             JsonValue tc = JsonValue::object();
-            tc["thinkingLevel"] = "MINIMAL";
+            tc["thinkingLevel"] = needsLow ? "LOW" : "MINIMAL";
             genCfg["thinkingConfig"] = std::move(tc);
         }
     }

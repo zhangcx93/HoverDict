@@ -1,6 +1,7 @@
 #include "ui/macos/macos_settings_window.h"
 #include "ui/macos/macos_ui_common.h"
 #include "ai/ai_client.h"
+#include "ai/ai_decision.h"
 #include "ai/local_runtime.h"
 #include "capture/macos/screen_capture_mac.h"
 #include "common/config.h"
@@ -82,6 +83,7 @@
 - (void)onTargetLangChanged:(id)sender;
 - (void)onSourceLangToggle:(id)sender;
 - (void)onAccentChanged:(id)sender;
+- (void)onTtsProviderChanged:(id)sender;
 - (void)onOpenSetupGuide:(id)sender;
 - (void)onToggleSystemDict:(id)sender;
 - (void)onAddDictFile:(id)sender;
@@ -201,6 +203,8 @@ struct MacSettingsWindow::Impl {
 
     // Tab 1: Languages
     NSSwitch* autoReadSw = nil;
+    NSTextField* ttsCloudModelTf = nil;
+    NSTextField* ttsCloudVoiceTf = nil;
 
     // Tab 2: AI Setup
     NSPopUpButton* visionModelPop = nil;
@@ -223,6 +227,9 @@ struct MacSettingsWindow::Impl {
     NSTextField* cloudModelTf = nil;
     NSSecureTextField* cloudKeyTf = nil;
     NSSwitch* cloudVisionSw = nil;
+    NSSwitch* cloudFastSw = nil;
+    NSTextField* cloudTransModelTf = nil;
+    NSTextField* cloudDecisionModelTf = nil;
 
     // Tab 3: Dictionaries
     NSSwitch* useSystemDictSw = nil;
@@ -314,6 +321,7 @@ struct MacSettingsWindow::Impl {
         autoDismissSw = highlightWordSw = paraEnabledSw = historyEnabledSw = nil;
         launchStartupSw = startMinimizedSw = nil;
         autoReadSw = nil;
+        ttsCloudModelTf = ttsCloudVoiceTf = nil;
         visionModelPop = transModelPop = nil;
         hwSummaryLbl = aiTestStatusLbl = nil;
         aiTestStatusRow = nil;
@@ -322,9 +330,9 @@ struct MacSettingsWindow::Impl {
         extEndpointTf = extModelTf = extTransEpTf = extTransModelTf = nil;
         extKeyTf = nil;
         extVisionSw = nil;
-        cloudEndpointTf = cloudModelTf = nil;
+        cloudEndpointTf = cloudModelTf = cloudTransModelTf = cloudDecisionModelTf = nil;
         cloudKeyTf = nil;
-        cloudVisionSw = nil;
+        cloudVisionSw = cloudFastSw = nil;
         useSystemDictSw = nil;
         dictDlStatusLbl = nil;
         autoCheckUpdatesSw = nil;
@@ -378,6 +386,8 @@ struct MacSettingsWindow::Impl {
             if (startMinimizedSw) draft.startMinimized = (startMinimizedSw.state == NSControlStateValueOn);
         } else if (activeTab == 1) {
             if (autoReadSw) draft.autoReadOnHover = (autoReadSw.state == NSControlStateValueOn);
+            if (ttsCloudModelTf) draft.ttsCloudModel = trimAscii(macui::utf8FromNs(ttsCloudModelTf.stringValue));
+            if (ttsCloudVoiceTf) draft.ttsCloudVoice = trimAscii(macui::utf8FromNs(ttsCloudVoiceTf.stringValue));
         } else if (activeTab == 2) {
             if (draft.ai.effectiveProvider() == AiProvider::BuiltinLocal && visionModelPop && visionModelPop.enabled) {
                 NSInteger idx = visionModelPop.indexOfSelectedItem;
@@ -407,6 +417,9 @@ struct MacSettingsWindow::Impl {
             if (cloudModelTf) draft.ai.cloudModel = trimAscii(macui::utf8FromNs(cloudModelTf.stringValue));
             if (cloudKeyTf) draft.ai.cloudApiKey = trimAscii(macui::utf8FromNs(cloudKeyTf.stringValue));
             if (cloudVisionSw) draft.ai.cloudVisionEnabled = (cloudVisionSw.state == NSControlStateValueOn);
+            if (cloudFastSw) draft.ai.cloudFastPipeline = (cloudFastSw.state == NSControlStateValueOn);
+            if (cloudTransModelTf) draft.ai.cloudTranslateModel = trimAscii(macui::utf8FromNs(cloudTransModelTf.stringValue));
+            if (cloudDecisionModelTf) draft.ai.cloudDecisionModel = trimAscii(macui::utf8FromNs(cloudDecisionModelTf.stringValue));
         } else if (activeTab == 3) {
             if (useSystemDictSw) draft.useSystemDictionary = (useSystemDictSw.state == NSControlStateValueOn);
         } else if (activeTab == 4) {
@@ -1190,6 +1203,21 @@ struct MacSettingsWindow::Impl {
         ] trackingMode:NSSegmentSwitchTrackingSelectOne target:delegate action:@selector(onAccentChanged:)];
         accSeg.selectedSegment = (toLowerAscii(draft.ttsAccent) == "uk") ? 1 : 0;
         addControlRow(ttsCard, trUtf8(lang, StrId::SetLblVoiceAccent), "", accSeg, true);
+
+        const bool cloudTtsOn = (toLowerAscii(draft.ttsProvider) == "cloud");
+        NSSegmentedControl* engSeg = [NSSegmentedControl segmentedControlWithLabels:@[
+            macui::nsFromUtf8(trUtf8(lang, StrId::SetTtsEngineSystem)),
+            macui::nsFromUtf8(trUtf8(lang, StrId::SetTtsEngineCloud))
+        ] trackingMode:NSSegmentSwitchTrackingSelectOne target:delegate action:@selector(onTtsProviderChanged:)];
+        engSeg.selectedSegment = cloudTtsOn ? 1 : 0;
+        addControlRow(ttsCard, trUtf8(lang, StrId::SetLblTtsEngine),
+                      cloudTtsOn ? trUtf8(lang, StrId::SetTtsCloudHint) : "", engSeg, true);
+        if (cloudTtsOn) {
+            ttsCloudModelTf = addFullWidthInputRow(ttsCard, trUtf8(lang, StrId::SetLblTtsCloudModel),
+                                                   draft.ttsCloudModel, trUtf8(lang, StrId::CueTtsCloudModel), false, true);
+            ttsCloudVoiceTf = addFullWidthInputRow(ttsCard, trUtf8(lang, StrId::SetLblTtsCloudVoice),
+                                                   draft.ttsCloudVoice, "Kore", false, true);
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -1404,6 +1432,11 @@ struct MacSettingsWindow::Impl {
             cloudModelTf    = addFullWidthInputRow(cfgCard, trUtf8(lang, StrId::SetLblModelName), draft.ai.cloudModel, "gpt-4o-mini", false, true);
             cloudKeyTf      = (NSSecureTextField*)addFullWidthInputRow(cfgCard, trUtf8(lang, StrId::SetLblApiKey), draft.ai.cloudApiKey, "sk-...", true, true);
             cloudVisionSw   = addSwitchRow(cfgCard, trUtf8(lang, StrId::DlgAdvToggleVision), "", draft.ai.cloudVisionEnabled, true);
+            cloudFastSw     = addSwitchRow(cfgCard, trUtf8(lang, StrId::SetToggleCloudFastTitle), trUtf8(lang, StrId::SetToggleCloudFastSub), draft.ai.cloudFastPipeline, true);
+            if (draft.ai.cloudFastPipeline) {
+                cloudTransModelTf    = addFullWidthInputRow(cfgCard, trUtf8(lang, StrId::SetLblCloudTransModel), draft.ai.cloudTranslateModel, trUtf8(lang, StrId::CueCloudTransModel), false, true);
+                cloudDecisionModelTf = addFullWidthInputRow(cfgCard, trUtf8(lang, StrId::SetLblCloudDecisionModel), draft.ai.cloudDecisionModel, trUtf8(lang, StrId::CueCloudDecisionModel), false, true);
+            }
         } else {
             NSStackView* offCard = beginSection(stack, trUtf8(lang, StrId::SetSecOfflineMode));
             NSStackView* row = [[NSStackView alloc] init];
@@ -2255,10 +2288,13 @@ struct MacSettingsWindow::Impl {
 }
 
 - (void)onSwitchChanged:(id)sender {
-    (void)sender;
     if (!self.owner) return;
+    bool prevFast = self.owner->draft.ai.cloudFastPipeline;
     self.owner->captureCurrentTabInputs();
     self.owner->applyDraftIfChanged();
+    if (sender == self.owner->cloudFastSw || self.owner->draft.ai.cloudFastPipeline != prevFast) {
+        self.owner->rebuildActiveTab(false);
+    }
 }
 
 - (void)onSelectProvider:(id)sender {
@@ -2343,15 +2379,36 @@ struct MacSettingsWindow::Impl {
     std::string ep = cfg.ai.effectivePrimaryEndpoint();
     std::string md = cfg.ai.effectivePrimaryModel();
     std::string key = cfg.ai.effectivePrimaryApiKey();
+    bool testCloudFast = (cfg.ai.effectiveProvider() == hoverdict::AiProvider::CloudApi && cfg.ai.cloudFastPipeline);
+    std::string cloudTrMd = testCloudFast ? hoverdict::trimAscii(cfg.ai.cloudTranslateModel) : std::string{};
+    std::string cloudDecMd = testCloudFast ? hoverdict::trimAscii(cfg.ai.cloudDecisionModel) : std::string{};
     self.owner->setAiTestStatus(
         hoverdict::MacSettingsWindow::Impl::AiTestState::Testing,
         hoverdict::trUtf8(lang, hoverdict::StrId::SetStatusTestingCloud));
 
     auto token = self.owner->aliveToken;
     auto* owner = self.owner;
-    std::thread([owner, ep, md, key, token]() {
+    std::thread([owner, ep, md, key, cloudTrMd, cloudDecMd, token]() {
         std::string msg;
         bool ok = hoverdict::AiClient::testConnection(ep, md, key, msg);
+        if (ok && !cloudTrMd.empty() && cloudTrMd != md && token->load(std::memory_order_acquire)) {
+            std::string trMsg;
+            if (!hoverdict::AiClient::testConnection(ep, cloudTrMd, key, trMsg)) {
+                ok = false;
+                msg = "Primary OK, translator " + trMsg;
+            } else {
+                msg += " · Translate OK";
+            }
+        }
+        if (ok && !cloudDecMd.empty() && token->load(std::memory_order_acquire)) {
+            std::string decMsg;
+            if (!hoverdict::testDecisionConnection(ep, cloudDecMd, key, decMsg)) {
+                ok = false;
+                msg = "Primary OK, decision " + decMsg;
+            } else {
+                msg += " · Decision OK";
+            }
+        }
         dispatch_async(dispatch_get_main_queue(), ^{
             if (!token->load(std::memory_order_acquire)) return;
             owner->setAiTestStatus(
@@ -2400,8 +2457,8 @@ struct MacSettingsWindow::Impl {
     size_t idx = static_cast<size_t>([(NSButton*)sender tag]);
     const auto& pre = hoverdict::settings_ui::externalPresets();
     if (idx < pre.size()) {
-        self.owner->draft.ai.externalEndpoint = pre[idx].endpoint;
-        if (pre[idx].model && pre[idx].model[0] != '\0') self.owner->draft.ai.externalModel = pre[idx].model;
+        self.owner->captureCurrentTabInputs();
+        hoverdict::settings_ui::applyExternalPreset(self.owner->draft.ai, pre[idx]);
         self.owner->applyDraftIfChanged();
         self.owner->rebuildActiveTab(false);
     }
@@ -2412,8 +2469,8 @@ struct MacSettingsWindow::Impl {
     size_t idx = static_cast<size_t>([(NSButton*)sender tag]);
     const auto& pre = hoverdict::settings_ui::cloudPresets();
     if (idx < pre.size()) {
-        self.owner->draft.ai.cloudEndpoint = pre[idx].endpoint;
-        self.owner->draft.ai.cloudModel = pre[idx].model;
+        self.owner->captureCurrentTabInputs();
+        hoverdict::settings_ui::applyCloudPreset(self.owner->draft.ai, pre[idx]);
         self.owner->applyDraftIfChanged();
         self.owner->rebuildActiveTab(false);
     }
@@ -2792,6 +2849,13 @@ struct MacSettingsWindow::Impl {
     if (!self.owner || ![sender isKindOfClass:[NSSegmentedControl class]]) return;
     self.owner->draft.ttsAccent = ([(NSSegmentedControl*)sender selectedSegment] == 1) ? "uk" : "us";
     self.owner->applyDraftIfChanged();
+}
+
+- (void)onTtsProviderChanged:(id)sender {
+    if (!self.owner || ![sender isKindOfClass:[NSSegmentedControl class]]) return;
+    self.owner->draft.ttsProvider = ([(NSSegmentedControl*)sender selectedSegment] == 1) ? "cloud" : "system";
+    self.owner->applyDraftIfChanged();
+    self.owner->rebuildActiveTab(false);
 }
 
 - (void)onOpenSetupGuide:(id)sender {

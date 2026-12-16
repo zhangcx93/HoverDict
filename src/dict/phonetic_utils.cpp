@@ -370,20 +370,39 @@ bool hasPinyinUniqueToneMark(const std::string& s) {
 
 bool isPureInflectionStubEntry(const DictEntry& entry) {
     if (entry.senses.empty()) return true;
-    if (entry.senses.size() != 1 || !entry.senses[0].pos.empty()) return false;
-    const std::string& zh = entry.senses[0].zh;
-    if (zh.empty() || zh.size() > 72) return false;
-    static constexpr const char* kStubMarkers[] = {
-        "\xE7\x9A\x84\xE8\xBF\x87\xE5\x8E\xBB\xE5\xBC\x8F",         // 的过去式
-        "\xE7\x9A\x84\xE8\xBF\x87\xE5\x8E\xBB\xE5\x88\x86\xE8\xAF\x8D", // 的过去分词
-        "\xE7\x9A\x84\xE7\x8E\xB0\xE5\x9C\xA8\xE5\x88\x86\xE8\xAF\x8D", // 的现在分词
-        "\xE7\x9A\x84\xE5\xA4\x8D\xE6\x95\xB0",                     // 的复数
-        "\xE7\x9A\x84\xE7\xAC\xAC\xE4\xB8\x89\xE4\xBA\xBA\xE7\xA7\xB0", // 的第三人称
-        "\xE7\x9A\x84\xE6\xAF\x94\xE8\xBE\x83\xE7\xBA\xA7",         // 的比较级
-        "\xE7\x9A\x84\xE6\x9C\x80\xE9\xAB\x98\xE7\xBA\xA7"          // 的最高级
-    };
-    for (const char* m : kStubMarkers) {
-        if (zh.find(m) != std::string::npos) return true;
+    if (entry.senses.size() != 1) return false;
+    const auto& s = entry.senses[0];
+    if (!s.zh.empty()) {
+        if (s.zh.size() > 72) return false;
+        static constexpr const char* kZhStubMarkers[] = {
+            "\xE7\x9A\x84\xE8\xBF\x87\xE5\x8E\xBB\xE5\xBC\x8F",             // 的过去式
+            "\xE7\x9A\x84\xE8\xBF\x87\xE5\x8E\xBB\xE5\x88\x86\xE8\xAF\x8D", // 的过去分词
+            "\xE7\x9A\x84\xE7\x8E\xB0\xE5\x9C\xA8\xE5\x88\x86\xE8\xAF\x8D", // 的现在分词
+            "\xE7\x9A\x84\xE5\xA4\x8D\xE6\x95\xB0",                         // 的复数
+            "\xE7\x9A\x84\xE7\xAC\xAC\xE4\xB8\x89\xE4\xBA\xBA\xE7\xA7\xB0", // 的第三人称
+            "\xE7\x9A\x84\xE6\xAF\x94\xE8\xBE\x83\xE7\xBA\xA7",             // 的比较级
+            "\xE7\x9A\x84\xE6\x9C\x80\xE9\xAB\x98\xE7\xBA\xA7"              // 的最高级
+        };
+        // Only a pure stub when the entire gloss is an inflection pointer (no real gloss before '(' or ';' or '；')
+        if (s.zh.find('(') != std::string::npos || s.zh.find("\xEF\xBC\x88") != std::string::npos ||
+            s.zh.find(';') != std::string::npos || s.zh.find("\xEF\xBC\x9B") != std::string::npos) {
+            return false;
+        }
+        for (const char* m : kZhStubMarkers) {
+            if (s.zh.find(m) != std::string::npos) return true;
+        }
+        return false;
+    }
+    if (!s.en.empty() && s.en.size() <= 72 && s.en.find(';') == std::string::npos) {
+        std::string low = toLowerAscii(trimAscii(s.en));
+        static constexpr const char* kEnStubPrefixes[] = {
+            "plural of ", "past tense of ", "past participle of ", "present participle of ",
+            "third-person singular", "third person singular", "simple past of ",
+            "comparative of ", "superlative of ", "inflection of "
+        };
+        for (const char* p : kEnStubPrefixes) {
+            if (low.rfind(p, 0) == 0) return true;
+        }
     }
     return false;
 }

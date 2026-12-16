@@ -133,6 +133,14 @@ static constexpr LocaleRow kLocaleTable[] = {
     { StrId::MainLookupCountOnce, { "1回検索", "1회 조회", "Consultado 1 vez", "Consulté 1 fois", "1× nachgeschlagen", "Проверено 1 раз", "تم البحث مرة واحدة", "Consultado 1 vez", "Cercato 1 volta" } },
     { StrId::MainLookupCountFmt, { "{0}回検索", "{0}회 조회", "Consultado {0} veces", "Consulté {0} fois", "{0}× nachgeschlagen", "Проверено {0} раз", "تم البحث {0} مرات", "Consultado {0} vezes", "Cercato {0} volte" } },
     { StrId::PopupTypoChipFmt, { "誤字: {0}", "오타: {0}", "errata: {0}", "faute : {0}", "Tippfehler: {0}", "опечатка: {0}", "تصحيح: {0}", "erro: {0}", "refuso: {0}" } },
+    { StrId::SetToggleCloudFastTitle, { "スマート並列マルチAPI", "스마트 멀티 API 파이프라인", "Canalización multi-API", "Pipeline multi-API", "Multi-API-Pipeline", "Мульти-API конвейер", "مسار API متعدد ذكي", "Pipeline Multi-API", "Pipeline Multi-API" } },
+    { StrId::SetLblCloudTransModel, { "高速翻訳モデル", "빠른 번역 모델", "Modelo de traducción rápida", "Modèle de traduction rapide", "Schnelles Übersetzungsmodell", "Модель быстрого перевода", "نموذج الترجمة السريعة", "Modelo de tradução rápida", "Modello traduzione rapida" } },
+    { StrId::SetLblCloudDecisionModel, { "判定・分類モデル", "결정 / 분류 모델", "Modelo de decisión", "Modèle de décision", "Entscheidungsmodell", "Модель классификации", "نموذج القرار / التصنيف", "Modelo de decisão", "Modello di decisione" } },
+    { StrId::SetLblTtsEngine, { "音声エンジン", "음성 엔진", "Motor de voz", "Moteur vocal", "Sprach-Engine", "Голосовой движок", "محرك الصوت", "Motor de voz", "Motore vocale" } },
+    { StrId::SetTtsEngineSystem, { "システム", "시스템", "Sistema", "Système", "System", "Система", "النظام", "Sistema", "Sistema" } },
+    { StrId::SetTtsEngineCloud, { "クラウド音声", "클라우드 음성", "Nube neuronal", "Cloud neuronal", "Cloud Neural", "Облачный TTS", "سحابي عصبي", "Nuvem neural", "Cloud neurale" } },
+    { StrId::SetLblTtsCloudModel, { "TTS モデル", "TTS 모델", "Modelo TTS", "Modèle TTS", "TTS-Modell", "Модель TTS", "نموذج TTS", "Modelo TTS", "Modello TTS" } },
+    { StrId::SetLblTtsCloudVoice, { "音声", "목소리", "Voz", "Voix", "Stimme", "Голос", "الصوت", "Voz", "Voce" } },
 };
 
 const LocaleRow* localeTableData() { return kLocaleTable; }

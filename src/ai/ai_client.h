@@ -151,7 +151,9 @@ public:
                                                const std::vector<uint8_t>& markedRoiJpeg,
                                                const std::atomic<bool>* cancelFlag = nullptr,
                                                const ScreenContext* screenCtx = nullptr,
-                                               const DictEntry* initialDict = nullptr);
+                                               const DictEntry* initialDict = nullptr,
+                                               bool deferAlignments = false,
+                                               const std::function<void(AiExplainResult)>& onPartialResult = nullptr);
 
     // Translates or explains free-form typed text (single word or full sentence) from the Main UI.
     static AiExplainResult explainOrTranslateText(const AppConfig& cfg,

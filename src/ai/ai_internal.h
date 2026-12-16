@@ -121,6 +121,7 @@ struct ParsedEndpointUrl {
 
 struct EndpointCapFlags {
     bool omitReasoningEffort = false;
+    bool geminiPreferLowThinking = false;
     bool omitJsonSchema = false;
     bool omitResponseFormat = false;
     bool omitMediaResolution = false;
@@ -173,7 +174,8 @@ JsonValue buildGeminiNativePayload(const ChatCallRequest& req,
                                    bool omitThinking = false,
                                    bool omitMediaRes = false,
                                    bool omitSchema = false,
-                                   int minMaxTokens = 0);
+                                   int minMaxTokens = 0,
+                                   bool preferLowThinking = false);
 JsonValue buildOpenAiCompatiblePayload(const ChatCallRequest& req,
                                        CloudConnectorKind kind,
                                        bool omitReasoning = false,
@@ -232,6 +234,8 @@ public:
     bool sawAnySseLine() const { return sawSseData_; }
     const std::string& usageSummary() const { return usageSummary_; }
     const std::string& streamError() const { return streamError_; }
+    const std::string& finishReason() const { return finishReason_; }
+    bool truncated() const { return truncated_; }
 
 private:
     void processLine(const std::string& line, const std::function<void(const std::string&)>& onText);
@@ -241,8 +245,10 @@ private:
     std::string rawFallback_;
     bool sawSseData_ = false;
     bool done_ = false;
+    bool truncated_ = false;
     std::string usageSummary_;
     std::string streamError_;
+    std::string finishReason_;
     ThinkTagStreamFilter thinkFilter_;
 };
 
@@ -271,8 +277,13 @@ LlmJsonParseStatus parseAiExplainJsonDetailed(const std::string& rawLlm,
                                               AiExplainResult& out,
                                               std::string* outDiagError = nullptr,
                                               size_t* outRawAlignCount = nullptr);
+// Incrementally extracts completed early fields (word, phonetic, lemma, dict_def, context_meaning)
+// from a streaming hover JSON prefix once `"in_sentence"` begins streaming.
+bool tryExtractPartialStreamingHoverJson(const std::string& accumulatedJson,
+                                         const std::string& fallbackWord,
+                                         AiExplainResult& outPartial);
 
-std::string buildPromptExamplesForHover(const std::string& targetLang);
+std::string buildPromptExamplesForHover(const std::string& targetLang, bool includeAlignments = true);
 std::string buildPromptExampleJson(const std::string& targetLang);
 std::string buildLocalHoverSystemPrompt(const std::string& targetLang,
                                         bool hasImage,
@@ -297,7 +308,8 @@ std::string buildCloudHoverSystemPrompt(const std::string& targetLang,
                                         bool hasImage,
                                         const std::string& sourceHintLine,
                                         const std::string& dictGapRule,
-                                        const std::string& hoverExamples);
+                                        const std::string& hoverExamples,
+                                        bool includeAlignments = true);
 std::string buildStandaloneContextSystemPrompt(const std::string& targetLang,
                                                const std::string& dictGapRule,
                                                const std::string& hoverExamples);

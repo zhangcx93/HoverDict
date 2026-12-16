@@ -222,19 +222,37 @@ DictEntry DictManager::lookup(const std::string& rawWord) const {
     }
     if (candidates.empty()) return result;
 
-    auto enrichWithLemma = [&](DictEntry& hit) {
-        if (hit.lemma.empty()) return;
-        std::string lowLem = toLowerAscii(hit.lemma);
-        if (lowLem == toLowerAscii(hit.headword)) return;
-        DictEntry baseHit;
-        if (!lookupExactAcrossDicts(*slots, lowLem, baseHit)) return;
-        if (hit.tags.empty() && !baseHit.tags.empty()) hit.tags = baseHit.tags;
-        if (isPureInflectionStubEntry(hit) && !baseHit.senses.empty()) {
-            hit.senses = baseHit.senses;
-            if (hit.enSenses.empty()) hit.enSenses = baseHit.enSenses;
-            hit.lemma = baseHit.headword;
-            if (hit.phonetic.empty()) hit.phonetic = baseHit.phonetic;
-            if (!baseHit.dictBlocks.empty()) hit.dictBlocks = baseHit.dictBlocks;
+    auto enrichWithLemma = [&](DictEntry& hit, const std::vector<std::string>& lemmaCands) {
+        const bool isStub = isPureInflectionStubEntry(hit);
+        const std::string lowHw = toLowerAscii(hit.headword);
+        std::vector<std::string> tryKeys;
+        if (!hit.lemma.empty()) {
+            std::string lowLem = toLowerAscii(hit.lemma);
+            if (lowLem != lowHw) tryKeys.push_back(std::move(lowLem));
+        }
+        if (isStub) {
+            for (size_t k = 1; k < lemmaCands.size(); ++k) {
+                if (lemmaCands[k] != lowHw &&
+                    std::find(tryKeys.begin(), tryKeys.end(), lemmaCands[k]) == tryKeys.end()) {
+                    tryKeys.push_back(lemmaCands[k]);
+                }
+            }
+        }
+        for (const auto& lk : tryKeys) {
+            DictEntry baseHit;
+            if (!lookupExactAcrossDicts(*slots, lk, baseHit)) continue;
+            if (isPureInflectionStubEntry(baseHit)) continue;
+            if (hit.tags.empty() && !baseHit.tags.empty()) hit.tags = baseHit.tags;
+            if (isStub && !baseHit.senses.empty()) {
+                hit.senses = baseHit.senses;
+                hit.enSenses = baseHit.enSenses;
+                hit.lemma = baseHit.headword;
+                if (isMissingOrStubPhonetic(hit.phonetic, hit.headword) && !baseHit.phonetic.empty()) {
+                    hit.phonetic = baseHit.phonetic;
+                }
+                if (!baseHit.dictBlocks.empty()) hit.dictBlocks = baseHit.dictBlocks;
+            }
+            return;
         }
     };
 
@@ -242,7 +260,7 @@ DictEntry DictManager::lookup(const std::string& rawWord) const {
         for (size_t i = 0; i < cands.size(); ++i) {
             if (!lookupExactAcrossDicts(*slots, cands[i], hit)) continue;
             hit.queriedWord = rawWord;
-            if (i == 0) enrichWithLemma(hit);
+            if (i == 0) enrichWithLemma(hit, cands);
             else { hit.lemma = hit.headword; hit.headword = fallbackHw; }
             return true;
         }

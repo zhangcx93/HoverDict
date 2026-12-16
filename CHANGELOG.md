@@ -3,6 +3,13 @@
 All notable changes to HoverDict are documented here.
 This file is automatically synchronized from `changelogs/releases.json` (which powers the in-app 13-language What's New view).
 
+## v1.2.0 (2026-12-16)
+
+- Added Smart Multi-API Cloud Acceleration for hover lookups (pairing fast Decision API sense selection with a dedicated translation model), automatic Gemini 3.6/3.8 thinking-level negotiation, and non-destructive provider presets that only fill blank model fields
+- Accelerated screenshot and Vision pickup with progressive SSE streaming (showing the recognized word and contextual meaning as soon as they arrive), a ~55% slimmer Vision prompt, pre-hold JPEG encoding, and removal of sequential pre-Vision stalls
+- Added Streaming Cloud Neural TTS (supporting Gemini streaming TTS and OpenAI-compatible TTS with local disk caching and automatic fallback to system voices) on both Windows and macOS
+- Added live-stream and game-chat speaker nickname stripping (even without colons), cleaner inflection-stub dictionary resolution, and improved preposition word alignment
+
 ## v1.1.0 (2026-12-15)
 
 - Added high-confidence AI spelling typo correction across both hover pickup and Main Window search, showing a correction chip with full dictionary definitions while storing only the corrected word in history

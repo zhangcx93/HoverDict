@@ -13,6 +13,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <deque>
+#include <memory>
 #include <vector>
 
 using namespace winrt;
@@ -55,6 +57,105 @@ int computeWavDurationMs(const std::vector<uint8_t>& wav) {
     return static_cast<int>(std::max<uint64_t>(120ULL, std::min<uint64_t>(60000ULL, ms + 90ULL)));
 }
 
+// Lightweight WinMM streaming PCM player (runs strictly on TtsEngine's dedicated worker thread).
+// Begins playback on the very first decoded PCM chunk (~600ms TTFA) and halts cleanly in <10ms on cancel.
+class WaveOutPcmStreamer {
+public:
+    ~WaveOutPcmStreamer() { close(true); }
+
+    bool pushChunk(const uint8_t* data, size_t len, uint32_t sampleRate) {
+        if (!data || len < 2) return true;
+        if (!hwo_ && !open(sampleRate)) return false;
+        reclaimDone();
+
+        auto buf = std::make_unique<ChunkBuf>();
+        buf->pcm.assign(data, data + (len & ~size_t(1)));
+        buf->hdr.lpData = reinterpret_cast<LPSTR>(buf->pcm.data());
+        buf->hdr.dwBufferLength = static_cast<DWORD>(buf->pcm.size());
+        if (waveOutPrepareHeader(hwo_, &buf->hdr, sizeof(WAVEHDR)) != MMSYSERR_NOERROR) {
+            return false;
+        }
+        if (waveOutWrite(hwo_, &buf->hdr, sizeof(WAVEHDR)) != MMSYSERR_NOERROR) {
+            waveOutUnprepareHeader(hwo_, &buf->hdr, sizeof(WAVEHDR));
+            return false;
+        }
+        active_.push_back(std::move(buf));
+        return true;
+    }
+
+    void drainOrAbort(const std::function<bool()>& isCancelled) {
+        if (!hwo_) return;
+        while (!active_.empty()) {
+            reclaimDone();
+            if (active_.empty()) break;
+            if (isCancelled && isCancelled()) {
+                close(true);
+                return;
+            }
+            if (doneEvent_) WaitForSingleObject(doneEvent_, 20);
+            else Sleep(15);
+        }
+        close(false);
+    }
+
+    void abortImmediate() { close(true); }
+    bool started() const { return hwo_ != nullptr; }
+
+private:
+    struct ChunkBuf {
+        WAVEHDR hdr{};
+        std::vector<uint8_t> pcm;
+    };
+
+    bool open(uint32_t sampleRate) {
+        if (sampleRate < 8000u || sampleRate > 96000u) sampleRate = 24000u;
+        doneEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        WAVEFORMATEX wfx{};
+        wfx.wFormatTag = WAVE_FORMAT_PCM;
+        wfx.nChannels = 1;
+        wfx.nSamplesPerSec = sampleRate;
+        wfx.wBitsPerSample = 16;
+        wfx.nBlockAlign = 2;
+        wfx.nAvgBytesPerSec = sampleRate * 2u;
+        MMRESULT mr = waveOutOpen(&hwo_, WAVE_MAPPER, &wfx,
+                                  reinterpret_cast<DWORD_PTR>(doneEvent_), 0,
+                                  doneEvent_ ? CALLBACK_EVENT : CALLBACK_NULL);
+        if (mr != MMSYSERR_NOERROR) {
+            hwo_ = nullptr;
+            if (doneEvent_) { CloseHandle(doneEvent_); doneEvent_ = nullptr; }
+            return false;
+        }
+        return true;
+    }
+
+    void reclaimDone() {
+        while (!active_.empty() && (active_.front()->hdr.dwFlags & WHDR_DONE)) {
+            waveOutUnprepareHeader(hwo_, &active_.front()->hdr, sizeof(WAVEHDR));
+            active_.pop_front();
+        }
+    }
+
+    void close(bool resetFirst) {
+        if (hwo_) {
+            if (resetFirst) waveOutReset(hwo_);
+            for (auto& b : active_) {
+                waveOutUnprepareHeader(hwo_, &b->hdr, sizeof(WAVEHDR));
+            }
+            active_.clear();
+            waveOutClose(hwo_);
+            hwo_ = nullptr;
+        }
+        if (doneEvent_) {
+            CloseHandle(doneEvent_);
+            doneEvent_ = nullptr;
+        }
+    }
+
+    HWAVEOUT hwo_ = nullptr;
+    HANDLE doneEvent_ = nullptr;
+    std::deque<std::unique_ptr<ChunkBuf>> active_;
+};
+
 } // namespace
 
 TtsEngine::TtsEngine() = default;
@@ -76,6 +177,7 @@ void TtsEngine::stop() {
         running_ = false;
         pendingText_.clear();
         ++pendingGen_;
+        if (activeCancel_) activeCancel_->store(true, std::memory_order_release);
     }
     cv_.notify_all();
     if (worker_.joinable()) worker_.join();
@@ -87,6 +189,11 @@ void TtsEngine::updateConfig(const std::string& accent, const std::string& voice
     voiceHint_ = voiceHint;
 }
 
+void TtsEngine::updateCloudConfig(const TtsCloudConfig& cloudCfg) {
+    std::lock_guard<std::mutex> lock(mu_);
+    cloudCfg_ = cloudCfg;
+}
+
 uint64_t TtsEngine::speakAsync(const std::string& text) {
     if (text.empty()) return 0;
     uint64_t gen = 0;
@@ -95,11 +202,13 @@ uint64_t TtsEngine::speakAsync(const std::string& text) {
         if (!running_) return 0;
         pendingText_ = text;
         gen = ++pendingGen_;
+        if (activeCancel_) activeCancel_->store(true, std::memory_order_release);
+        activeCancel_ = std::make_shared<std::atomic<bool>>(false);
         if (!worker_.joinable()) {
             worker_ = std::thread([this]() { workerLoop(); });
         }
     }
-    // Never call PlaySoundW on the UI thread; worker wakes immediately and cancels any active sound
+    // Never call PlaySoundW/waveOut on the UI thread; worker wakes immediately and cancels any active sound
     cv_.notify_one();
     return gen;
 }
@@ -110,6 +219,7 @@ void TtsEngine::cancelPlayback() {
         if (!running_ || !worker_.joinable()) return;
         pendingText_.clear();
         ++pendingGen_;
+        if (activeCancel_) activeCancel_->store(true, std::memory_order_release);
     }
     cv_.notify_one();
 }
@@ -118,17 +228,22 @@ void TtsEngine::workerLoop() {
     init_apartment(apartment_type::multi_threaded);
 
     SpeechSynthesizer synth{ nullptr };
-    try {
-        synth = SpeechSynthesizer();
-    } catch (...) {
-        logWarn("WinRT SpeechSynthesizer unavailable");
-        {
-            std::lock_guard<std::mutex> lock(mu_);
-            running_ = false;
+    bool synthInitAttempted = false;
+    winrt::Windows::Foundation::Collections::IVectorView<VoiceInformation> voices{ nullptr };
+
+    auto ensureWinRtSynth = [&]() -> bool {
+        if (synth) return true;
+        if (synthInitAttempted) return false;
+        synthInitAttempted = true;
+        try {
+            synth = SpeechSynthesizer();
+            voices = SpeechSynthesizer::AllVoices();
+            return true;
+        } catch (...) {
+            logWarn("WinRT SpeechSynthesizer unavailable");
+            return false;
         }
-        uninit_apartment();
-        return;
-    }
+    };
 
     auto detectTtsLangPrefix = [](const std::string& text) -> std::wstring {
         const ScriptCounts sc = countScriptsUtf8(text);
@@ -141,9 +256,8 @@ void TtsEngine::workerLoop() {
         return hasTurkishSpecificChars(text) ? L"tr" : L"en";
     };
 
-    auto voices = SpeechSynthesizer::AllVoices();
-
     auto selectVoice = [&](const std::string& accent, const std::string& hint, const std::wstring& langPrefix) {
+        if (!synth || !voices) return;
         try {
             const bool isEn = (langPrefix == L"en");
             std::wstring targetLang = isEn
@@ -195,6 +309,8 @@ void TtsEngine::workerLoop() {
     while (true) {
         std::string text;
         std::string accent, hint;
+        TtsCloudConfig cloudSnap;
+        std::shared_ptr<std::atomic<bool>> cancelSnap;
         {
             std::unique_lock<std::mutex> lock(mu_);
             cv_.wait(lock, [&]() { return !running_ || pendingGen_ != lastGen; });
@@ -204,10 +320,54 @@ void TtsEngine::workerLoop() {
             pendingText_.clear();
             accent = accent_;
             hint = voiceHint_;
+            cloudSnap = cloudCfg_;
+            cancelSnap = activeCancel_;
         }
 
         if (text.empty()) {
             PlaySoundW(nullptr, nullptr, 0);
+            continue;
+        }
+
+        auto isSuperseded = [&]() {
+            if (cancelSnap && cancelSnap->load(std::memory_order_acquire)) return true;
+            std::lock_guard<std::mutex> lock(mu_);
+            return !running_ || pendingGen_ != lastGen;
+        };
+
+        // 1. Try Cloud Neural TTS (streaming raw PCM w/ ~600ms TTFA + 0ms disk cache) when enabled
+        if (cloudSnap.isUsable()) {
+            WaveOutPcmStreamer streamer;
+            bool signaledSpeaking = false;
+            auto onChunk = [&](const uint8_t* pcm, size_t len, uint32_t sr) -> bool {
+                if (isSuperseded()) return false;
+                if (!streamer.pushChunk(pcm, len, sr)) return false;
+                if (!signaledSpeaking) {
+                    signaledSpeaking = true;
+                    if (onState_) onState_(lastGen, true);
+                }
+                return true;
+            };
+
+            TtsStreamResult cloudRes = synthesizeCloudTtsStream(cloudSnap, text, onChunk, cancelSnap.get());
+            if (cloudRes.ok && !isSuperseded()) {
+                streamer.drainOrAbort(isSuperseded);
+                if (signaledSpeaking && onState_) onState_(lastGen, false);
+                logInfo(std::string("Cloud TTS OK (") + cloudSnap.model +
+                        (cloudRes.fromCache ? ", cache 0ms)" :
+                            (", TTFA=" + std::to_string(static_cast<int>(cloudRes.ttfaMs)) +
+                             "ms total=" + std::to_string(static_cast<int>(cloudRes.totalMs)) + "ms)")));
+                continue;
+            }
+            streamer.abortImmediate();
+            if (signaledSpeaking && onState_) onState_(lastGen, false);
+            if (isSuperseded() || cloudRes.cancelled) continue;
+            logWarn("Cloud TTS failed (" + cloudRes.error + "); falling back to Windows TTS");
+        }
+
+        // 2. Local WinRT SpeechSynthesizer (primary when System TTS selected, automatic fallback if Cloud TTS fails)
+        if (!ensureWinRtSynth()) {
+            if (onState_) onState_(lastGen, false);
             continue;
         }
 
@@ -218,11 +378,6 @@ void TtsEngine::workerLoop() {
             lastHint = hint;
             lastLangPrefix = langPrefix;
         }
-
-        auto isSuperseded = [&]() {
-            std::lock_guard<std::mutex> lock(mu_);
-            return !running_ || pendingGen_ != lastGen;
-        };
 
         try {
             std::wstring wtext = utf8ToWide(text);
@@ -248,7 +403,6 @@ void TtsEngine::workerLoop() {
 
                 int durationMs = computeWavDurationMs(wav);
                 if (onState_) onState_(lastGen, true);
-                // SND_ASYNC plays from `wav` while we wait interruptibly on cv_ (keeping `wav` alive until stopped!)
                 if (PlaySoundW(reinterpret_cast<LPCWSTR>(wav.data()), nullptr,
                                SND_MEMORY | SND_ASYNC | SND_NODEFAULT)) {
                     {
@@ -256,7 +410,6 @@ void TtsEngine::workerLoop() {
                         cv_.wait_for(lock, std::chrono::milliseconds(durationMs),
                                      [&]() { return !running_ || pendingGen_ != lastGen; });
                     }
-                    // Stop playback cleanly BEFORE `wav` buffer is freed on scope exit!
                     PlaySoundW(nullptr, nullptr, 0);
                 }
                 if (onState_) onState_(lastGen, false);
@@ -276,7 +429,7 @@ void TtsEngine::workerLoop() {
     }
 
     PlaySoundW(nullptr, nullptr, 0);
-    synth.Close();
+    if (synth) synth.Close();
     uninit_apartment();
 }
 

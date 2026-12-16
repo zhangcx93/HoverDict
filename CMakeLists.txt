@@ -159,7 +159,10 @@ set(HOVERDICT_CORE_SHARED_SOURCES
     src/ai/ai_protocol.cpp
     src/ai/ai_connectors.cpp
     src/ai/ai_transport.cpp
+    src/ai/ai_decision.cpp
+    src/ai/ai_pipeline.cpp
     src/ai/ai_client.cpp
+    src/audio/tts_cloud.cpp
     src/ai/hardware_probe.cpp
     src/ai/local_runtime.cpp
     src/ai/runtime_downloader.cpp
@@ -461,6 +464,7 @@ if(HOVERDICT_BUILD_TESTS AND BUILD_TESTING)
         tests/test_ai_highlight.cpp
         tests/test_ai_runtime.cpp
         tests/test_ollama.cpp
+        tests/test_smart_cloud.cpp
         tests/test_input_audio.cpp
         tests/test_ui_core.cpp
         tests/test_word_locator.cpp

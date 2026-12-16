@@ -1,6 +1,7 @@
 #include "ui/win/settings_window.h"
 #include "ui/settings_presets.h"
 #include "ai/ai_client.h"
+#include "ai/ai_decision.h"
 #include "common/utf8.h"
 
 #include <algorithm>
@@ -134,8 +135,12 @@ void SettingsWindow::triggerProviderTestConnection() {
     std::string trEp = testSplit ? preview.ai.effectiveTranslateEndpoint() : std::string{};
     std::string trMd = testSplit ? preview.ai.effectiveTranslateModel() : std::string{};
     std::string trKey = testSplit ? preview.ai.effectiveTranslateApiKey() : std::string{};
+    bool testCloudFast = (target == 2 && preview.ai.cloudFastPipeline);
+    std::string cloudTrMd = testCloudFast ? trimAscii(preview.ai.cloudTranslateModel) : std::string{};
+    std::string cloudDecMd = testCloudFast ? trimAscii(preview.ai.cloudDecisionModel) : std::string{};
     int testTimeoutMs = std::max(preview.ai.timeoutMs, target == 2 ? 15000 : 30000);
-    std::thread([mb, target, ep, md, key, testSplit, trEp, trMd, trKey, testTimeoutMs]() {
+    std::thread([mb, target, ep, md, key, testSplit, trEp, trMd, trKey,
+                 cloudTrMd, cloudDecMd, testTimeoutMs]() {
         std::string msgStr;
         bool ok = AiClient::testConnection(ep, md, key, msgStr, mb->cancelFlag(), testTimeoutMs);
         if (ok && testSplit && !mb->isCancelled()) {
@@ -146,6 +151,26 @@ void SettingsWindow::triggerProviderTestConnection() {
                 msgStr = "Primary OK, split translator " + trMsg;
             } else {
                 msgStr += " (split OK)";
+            }
+        }
+        if (ok && !cloudTrMd.empty() && cloudTrMd != md && !mb->isCancelled()) {
+            std::string trMsg;
+            bool trOk = AiClient::testConnection(ep, cloudTrMd, key, trMsg, mb->cancelFlag(), testTimeoutMs);
+            if (!trOk) {
+                ok = false;
+                msgStr = "Primary OK, translator " + trMsg;
+            } else {
+                msgStr += " · Translate OK";
+            }
+        }
+        if (ok && !cloudDecMd.empty() && !mb->isCancelled()) {
+            std::string decMsg;
+            bool decOk = testDecisionConnection(ep, cloudDecMd, key, decMsg, mb->cancelFlag(), std::min(testTimeoutMs, 10000));
+            if (!decOk) {
+                ok = false;
+                msgStr = "Primary OK, decision " + decMsg;
+            } else {
+                msgStr += " · Decision OK";
             }
         }
         if (mb->isCancelled()) return;

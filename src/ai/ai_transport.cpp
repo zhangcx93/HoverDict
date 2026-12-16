@@ -145,7 +145,11 @@ struct ConnectorCallContext {
         auto mark = [&](auto fn) { fn(caps); updateEndpointCapFlags(capKey, fn); return true; };
 
         if (kind == CloudConnectorKind::GeminiNative) {
-            if (!caps.omitReasoningEffort && lowBody.find("thinking") != std::string::npos) {
+            if (!caps.omitReasoningEffort &&
+                (lowBody.find("thinking") != std::string::npos || lowBody.find("minimal") != std::string::npos)) {
+                if (!caps.geminiPreferLowThinking && lowBody.find("minimal") != std::string::npos) {
+                    return mark([](EndpointCapFlags& f) { f.geminiPreferLowThinking = true; });
+                }
                 return mark([](EndpointCapFlags& f) { f.omitReasoningEffort = true; });
             }
             if (!caps.omitMediaResolution &&
@@ -155,6 +159,9 @@ struct ConnectorCallContext {
             if (allowSchemaDowngrade && !caps.omitJsonSchema && req.schema != AiJsonSchemaKind::None &&
                 (lowBody.find("schema") != std::string::npos || lowBody.find("propertyordering") != std::string::npos)) {
                 return mark([](EndpointCapFlags& f) { f.omitJsonSchema = true; });
+            }
+            if (!caps.geminiPreferLowThinking && !caps.omitReasoningEffort) {
+                return mark([](EndpointCapFlags& f) { f.geminiPreferLowThinking = true; });
             }
             if (!caps.omitReasoningEffort) return mark([](EndpointCapFlags& f) { f.omitReasoningEffort = true; });
             if (!caps.omitMediaResolution && hasImg) return mark([](EndpointCapFlags& f) { f.omitMediaResolution = true; });
@@ -213,7 +220,8 @@ ChatCallResponse executeChatCompletion(const ChatCallRequest& req) {
     auto buildBody = [&]() -> std::string {
         if (ctx.kind == CloudConnectorKind::GeminiNative) {
             return buildGeminiNativePayload(req, ctx.caps.omitReasoningEffort, ctx.caps.omitMediaResolution,
-                                            ctx.caps.omitJsonSchema, minOutputTokens).dump();
+                                            ctx.caps.omitJsonSchema, minOutputTokens,
+                                            ctx.caps.geminiPreferLowThinking).dump();
         }
         if (ctx.kind == CloudConnectorKind::OllamaNative) {
             const bool sendThink = ctx.shouldSendOllamaThink(req.model, forceOllamaThinkOff);
@@ -450,7 +458,14 @@ void SseDeltaExtractor::processLine(const std::string& rawLine,
             const std::string& delta = chunk.get("message").get("content").asString();
             if (!delta.empty()) thinkFilter_.feed(delta, onText);
         }
-        if (chunk.get("done").asBool(false)) done_ = true;
+        if (chunk.get("done").asBool(false)) {
+            std::string doneReason = chunk.get("done_reason").asString();
+            if (!doneReason.empty()) {
+                finishReason_ = doneReason;
+                if (doneReason == "length") truncated_ = true;
+            }
+            done_ = true;
+        }
         return;
     }
 
@@ -469,14 +484,31 @@ void SseDeltaExtractor::processLine(const std::string& rawLine,
     if (kind_ == CloudConnectorKind::GeminiNative) {
         if (chunk.get("usageMetadata").isObject()) {
             const auto& um = chunk.get("usageMetadata");
+            int imgTok = 0;
+            if (um.get("promptTokensDetails").isArray()) {
+                for (const auto& d : um.get("promptTokensDetails").asArray()) {
+                    if (d.isObject() && d.get("modality").asString() == "IMAGE") {
+                        imgTok += d.get("tokenCount").asInt(0);
+                    }
+                }
+            }
             if (std::string u = formatTokenUsage(um.get("promptTokenCount").asInt(0),
-                                                 um.get("candidatesTokenCount").asInt(0)); !u.empty()) {
+                                                 um.get("candidatesTokenCount").asInt(0),
+                                                 imgTok,
+                                                 um.get("thoughtsTokenCount").asInt(0),
+                                                 um.get("cachedContentTokenCount").asInt(0)); !u.empty()) {
                 usageSummary_ = std::move(u);
             }
         }
         const auto& cands = chunk.get("candidates");
         if (cands.isArray() && !cands.asArray().empty()) {
-            const auto& parts = cands.asArray()[0].get("content").get("parts");
+            const auto& cand0 = cands.asArray()[0];
+            std::string finish = cand0.get("finishReason").asString();
+            if (!finish.empty()) {
+                finishReason_ = finish;
+                if (finish == "MAX_TOKENS") truncated_ = true;
+            }
+            const auto& parts = cand0.get("content").get("parts");
             if (parts.isArray()) {
                 std::string delta;
                 for (const auto& p : parts.asArray()) {
@@ -500,6 +532,11 @@ void SseDeltaExtractor::processLine(const std::string& rawLine,
     const auto& choices = chunk.get("choices");
     if (!choices.isArray() || choices.asArray().empty()) return;
     const auto& ch0 = choices.asArray()[0];
+    std::string finish = ch0.get("finish_reason").asString();
+    if (!finish.empty()) {
+        finishReason_ = finish;
+        if (finish == "length") truncated_ = true;
+    }
     std::string delta = ch0.get("delta").isObject()
         ? ch0.get("delta").get("content").asString()
         : (ch0.get("message").isObject() ? ch0.get("message").get("content").asString() : std::string{});
@@ -547,15 +584,18 @@ ChatCallResponse executeChatCompletionStream(const ChatCallRequest& req,
 
     auto buildBody = [&]() -> std::string {
         if (ctx.kind == CloudConnectorKind::GeminiNative) {
-            return buildGeminiNativePayload(req, ctx.caps.omitReasoningEffort, ctx.caps.omitMediaResolution, true).dump();
+            return buildGeminiNativePayload(req, ctx.caps.omitReasoningEffort, ctx.caps.omitMediaResolution,
+                                            ctx.caps.omitJsonSchema, 0, ctx.caps.geminiPreferLowThinking).dump();
         }
         if (ctx.kind == CloudConnectorKind::OllamaNative) {
             const bool sendThink = ctx.shouldSendOllamaThink(req.model);
             const char* thinkLvl = (sendThink && isOllamaMandatoryLowThinkModel(req.model)) ? "low" : nullptr;
             const int minTok = (sendThink && thinkLvl) ? std::max(req.maxTokens, 2048) : 0;
-            return buildOllamaNativePayload(req, true, sendThink, thinkLvl, true, true, minTok).dump();
+            return buildOllamaNativePayload(req, true, sendThink, thinkLvl,
+                                            ctx.caps.omitJsonSchema, ctx.caps.omitResponseFormat, minTok).dump();
         }
-        JsonValue payload = buildOpenAiCompatiblePayload(req, ctx.kind, ctx.caps.omitReasoningEffort, true, true);
+        JsonValue payload = buildOpenAiCompatiblePayload(req, ctx.kind, ctx.caps.omitReasoningEffort,
+                                                         ctx.caps.omitJsonSchema, ctx.caps.omitResponseFormat);
         payload["stream"] = true;
         return payload.dump();
     };
@@ -563,12 +603,15 @@ ChatCallResponse executeChatCompletionStream(const ChatCallRequest& req,
     const int budgetMs = std::max(2000, req.timeoutMs);
     std::string bodyStr = buildBody();
     bool emittedAny = false;
-    std::string accumulated, usageSummary, streamErr;
+    bool truncated = false;
+    std::string accumulated, usageSummary, streamErr, finishReason;
     HttpResponse resp;
 
     auto runOnce = [&]() {
         accumulated.clear();
         streamErr.clear();
+        finishReason.clear();
+        truncated = false;
         emittedAny = false;
         SseDeltaExtractor extractor(ctx.kind);
         auto emitChunk = [&](const std::string& delta) {
@@ -588,6 +631,8 @@ ChatCallResponse executeChatCompletionStream(const ChatCallRequest& req,
             extractor.finish(emitChunk);
             usageSummary = extractor.usageSummary();
             streamErr = extractor.streamError();
+            finishReason = extractor.finishReason();
+            truncated = extractor.truncated();
         }
     };
 
@@ -595,6 +640,14 @@ ChatCallResponse executeChatCompletionStream(const ChatCallRequest& req,
 
     if (!emittedAny && isLocalConnectionReset(ctx.isLocal, resp) &&
         !(req.cancelFlag && req.cancelFlag->load(std::memory_order_relaxed))) {
+        runOnce();
+    }
+
+    if (!emittedAny && !ctx.isLocal && !resp.ok() && isTransientFailure(resp, req.cancelFlag) &&
+        sleepInterruptibleMs(280, req.cancelFlag)) {
+        logInfo("AI stream transient failure (" +
+                (resp.statusCode > 0 ? ("HTTP " + std::to_string(resp.statusCode)) : resp.error) +
+                "); retrying once...");
         runOnce();
     }
 
@@ -606,11 +659,12 @@ ChatCallResponse executeChatCompletionStream(const ChatCallRequest& req,
 
     if (!emittedAny && ctx.handleVisionRejection(resp, streamErr, out)) return out;
 
+    const bool allowSchemaDowngrade = (req.schema != AiJsonSchemaKind::None);
     const char* unusedReasoning = nullptr;
     for (int dg = 0; dg < 3 && !emittedAny && (resp.statusCode == 400 || resp.statusCode == 422); ++dg) {
         if (ctx.handleVisionRejection(resp, {}, out)) return out;
         std::string lowBody = toLowerAscii(resp.body);
-        if (!ctx.tryDowngradeOn4xx(req, lowBody, false, false, unusedReasoning)) {
+        if (!ctx.tryDowngradeOn4xx(req, lowBody, allowSchemaDowngrade, false, unusedReasoning)) {
             if (ctx.kind != CloudConnectorKind::GeminiNative &&
                 ctx.kind != CloudConnectorKind::OllamaNative &&
                 lowBody.find("stream") != std::string::npos) {
@@ -633,6 +687,8 @@ ChatCallResponse executeChatCompletionStream(const ChatCallRequest& req,
             out.ok = true;
             out.assistantText = std::move(accumulated);
             out.usageSummary = std::move(usageSummary);
+            out.truncated = truncated;
+            out.finishReason = std::move(finishReason);
             return out;
         }
         if (!emittedAny) ctx.handleVisionRejection(resp, {}, out);
@@ -649,6 +705,8 @@ ChatCallResponse executeChatCompletionStream(const ChatCallRequest& req,
     out.ok = true;
     out.assistantText = std::move(accumulated);
     out.usageSummary = std::move(usageSummary);
+    out.truncated = truncated;
+    out.finishReason = std::move(finishReason);
     return out;
 }
 

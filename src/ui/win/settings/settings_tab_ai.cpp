@@ -99,7 +99,13 @@ float SettingsWindow::layoutAiSetupTab(const LayoutMetrics& m, float y) {
             aiLay_.fCloudApiKey = ui::makeLabeledField(r2[1], kInputH);
 
             addTarget(ACT_TOGGLE_CLOUD_VISION, body.take(28.0f, ui::kSpaceSM), false);
-            ui::HStack actRow(body.take(ui::kControlH), ui::kSpaceMD);
+            addTarget(ACT_TOGGLE_CLOUD_FAST, body.take(40.0f, 6.0f), false);
+            if (cloudFastPipeline_) {
+                auto r3 = ui::splitWeighted(body.take(fieldH), { 0.50f, 0.50f }, 14.0f);
+                aiLay_.fCloudTransModel    = ui::makeLabeledField(r3[0], kInputH);
+                aiLay_.fCloudDecisionModel = ui::makeLabeledField(r3[1], kInputH);
+            }
+            ui::HStack actRow(body.take(ui::kControlH, ui::kSpaceSM), ui::kSpaceMD);
             addTarget(ACT_CLOUD_TEST, actRow.takeLeft(measureBtnW(StrId::SetBtnTestConn, 118.0f, 16.0f), ui::kControlH), false);
         } else {
             aiLay_.offlineDesc = body.take(40.0f);
@@ -250,6 +256,9 @@ void SettingsWindow::renderAiSetupTab(const ui::UiPainter& p, const LayoutMetric
                 p.drawSecondaryBtn(t.rect, cp[t.index].label, isTargetHovered(ACT_CLOUD_PRESET, t.index));
             } else if (t.kind == ACT_TOGGLE_CLOUD_VISION) {
                 p.drawToggle(t.rect, cloudVisionOn_, isTargetHovered(ACT_TOGGLE_CLOUD_VISION), trW(uiLang_, StrId::DlgAdvToggleVision));
+            } else if (t.kind == ACT_TOGGLE_CLOUD_FAST) {
+                p.drawToggle(t.rect, cloudFastPipeline_, isTargetHovered(ACT_TOGGLE_CLOUD_FAST),
+                             trW(uiLang_, StrId::SetToggleCloudFastTitle), trW(uiLang_, StrId::SetToggleCloudFastSub));
             } else if (t.kind == ACT_CLOUD_TEST) {
                 p.drawSecondaryBtn(t.rect, trW(uiLang_, StrId::SetBtnTestConn), isTargetHovered(ACT_CLOUD_TEST));
                 const bool hasSt = !cloudStatusText_.empty();
@@ -261,6 +270,10 @@ void SettingsWindow::renderAiSetupTab(const ui::UiPainter& p, const LayoutMetric
         p.drawLabeledInput(aiLay_.fCloudEndpoint, edCloudEndpoint_, trW(uiLang_, StrId::SetLblCloudEp));
         p.drawLabeledInput(aiLay_.fCloudModel, edCloudModel_, trW(uiLang_, StrId::SetLblModelName));
         p.drawLabeledInput(aiLay_.fCloudApiKey, edCloudApiKey_, trW(uiLang_, StrId::SetLblApiKey));
+        if (cloudFastPipeline_) {
+            p.drawLabeledInput(aiLay_.fCloudTransModel, edCloudTransModel_, trW(uiLang_, StrId::SetLblCloudTransModel));
+            p.drawLabeledInput(aiLay_.fCloudDecisionModel, edCloudDecisionModel_, trW(uiLang_, StrId::SetLblCloudDecisionModel));
+        }
     } else {
         p.drawSectionLabel(aiLay_.cfgSecHdr, trW(uiLang_, StrId::SetSecOfflineMode));
         p.drawText(trW(uiLang_, StrId::SetOfflineModeDesc), ui::text::captionWrap(), aiLay_.offlineDesc, p.br.muted.Get());
@@ -296,6 +309,16 @@ bool SettingsWindow::handleAiSetupAction(const ClickTarget& ct) {
             InvalidateRect(hwnd_, nullptr, FALSE);
             return true;
 
+        case ACT_TOGGLE_CLOUD_FAST:
+            saveCloudEditsToConfig();
+            cloudFastPipeline_ = !cloudFastPipeline_;
+            workingCfg_.ai.cloudFastPipeline = cloudFastPipeline_;
+            cloudStatusText_.clear();
+            cloudStatusKind_ = 0;
+            footerNotice_.clear();
+            relayoutAndRepaint();
+            return true;
+
         case ACT_BUILTIN_TEST:
         case ACT_EXT_TEST:
         case ACT_CLOUD_TEST:
@@ -307,24 +330,24 @@ bool SettingsWindow::handleAiSetupAction(const ClickTarget& ct) {
             const bool isExt = (ct.kind == ACT_EXT_PRESET);
             const auto& presets = isExt ? externalPresets() : cloudPresets();
             if (ct.index >= 0 && ct.index < static_cast<int>(presets.size())) {
-                bool prev = suppressEditChange_;
-                suppressEditChange_ = true;
-                ui::setEditTextUtf8(isExt ? edExtEndpoint_ : edCloudEndpoint_, presets[ct.index].endpoint);
-                if (!isExt || presets[ct.index].model[0] != '\0') {
-                    ui::setEditTextUtf8(isExt ? edExtModel_ : edCloudModel_, presets[ct.index].model);
-                }
-                suppressEditChange_ = prev;
                 if (isExt) {
                     saveExternalEditsToConfig();
+                    applyExternalPreset(workingCfg_.ai, presets[ct.index]);
+                    syncExternalEditsFromConfig();
                     externalStatusText_.clear();
                     externalStatusKind_ = 0;
+                    footerNotice_.clear();
+                    InvalidateRect(hwnd_, nullptr, FALSE);
                 } else {
                     saveCloudEditsToConfig();
+                    applyCloudPreset(workingCfg_.ai, presets[ct.index]);
+                    cloudFastPipeline_ = workingCfg_.ai.cloudFastPipeline;
+                    syncCloudEditsFromConfig();
                     cloudStatusText_.clear();
                     cloudStatusKind_ = 0;
+                    footerNotice_.clear();
+                    relayoutAndRepaint();
                 }
-                footerNotice_.clear();
-                InvalidateRect(hwnd_, nullptr, FALSE);
             }
             return true;
         }

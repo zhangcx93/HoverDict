@@ -90,3 +90,4 @@ void testLlmWordHighlightRefinementAndRealFonts();
 void testTouchpadGestureAndCapabilities();
 void testStreamingSseAndThinkFilter();
 void testLookupHistoryAndFullExpandModel();
+void testSmartCloudPipelineAndTts();

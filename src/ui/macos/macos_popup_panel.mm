@@ -1882,7 +1882,8 @@ void MacPopupPresenter::showVisionFallbackPending(uint64_t requestId, const Capt
 void MacPopupPresenter::applyAiResult(uint64_t requestId, const AiExplainResult& ai, const DictEntry* correctedDict) {
     if (requestId != impl_->activeReqId || !impl_->visible || impl_->paragraphMode) return;
     @autoreleasepool {
-        impl_->aiPending = false;
+        const bool upgradingFromPartial = (impl_->hasAi && impl_->ai.ok && impl_->ai.isPartial);
+        impl_->aiPending = ai.ok && ai.isPartial;
         impl_->visionFallbackPending = false;
         impl_->aiErrorText.clear();
         if (correctedDict) {
@@ -1892,7 +1893,7 @@ void MacPopupPresenter::applyAiResult(uint64_t requestId, const AiExplainResult&
         }
         impl_->ai = ai;
         impl_->hasAi = ai.ok;
-        impl_->aiRevealProgress = 0.0f;
+        impl_->aiRevealProgress = upgradingFromPartial ? 1.0f : 0.0f;
         impl_->aiRevealStartMs = platform::monotonicMs();
 
         impl_->buildOfflineLayouts();

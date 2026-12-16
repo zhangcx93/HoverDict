@@ -301,16 +301,22 @@ void SettingsWindow::positionNativeEdits() {
 
     bool extVis = (activeTab_ == Tab::AiSetup && activeProvider_ == AiProvider::ExternalLocal);
     bool cloudVis = (activeTab_ == Tab::AiSetup && activeProvider_ == AiProvider::CloudApi);
+    bool cloudFastVis = cloudVis && cloudFastPipeline_;
+    bool ttsCloudVis = (activeTab_ == Tab::Languages && ttsProviderIdx_ == 1);
 
-    placeDoc(edHoldMs_,        genLay_.fHoldMs.control,       activeTab_ == Tab::General, 32.0f);
-    placeDoc(edExtEndpoint_,   aiLay_.fExtEndpoint.control,   extVis);
-    placeDoc(edExtModel_,      aiLay_.fExtModel.control,      extVis);
-    placeDoc(edExtTransEp_,    aiLay_.fExtTransEp.control,    extVis);
-    placeDoc(edExtTransModel_, aiLay_.fExtTransModel.control, extVis);
-    placeDoc(edExtApiKey_,     aiLay_.fExtApiKey.control,     extVis);
-    placeDoc(edCloudEndpoint_, aiLay_.fCloudEndpoint.control, cloudVis);
-    placeDoc(edCloudModel_,    aiLay_.fCloudModel.control,    cloudVis);
-    placeDoc(edCloudApiKey_,   aiLay_.fCloudApiKey.control,   cloudVis);
+    placeDoc(edHoldMs_,             genLay_.fHoldMs.control,              activeTab_ == Tab::General, 32.0f);
+    placeDoc(edExtEndpoint_,        aiLay_.fExtEndpoint.control,          extVis);
+    placeDoc(edExtModel_,           aiLay_.fExtModel.control,             extVis);
+    placeDoc(edExtTransEp_,         aiLay_.fExtTransEp.control,           extVis);
+    placeDoc(edExtTransModel_,      aiLay_.fExtTransModel.control,        extVis);
+    placeDoc(edExtApiKey_,          aiLay_.fExtApiKey.control,            extVis);
+    placeDoc(edCloudEndpoint_,      aiLay_.fCloudEndpoint.control,        cloudVis);
+    placeDoc(edCloudModel_,         aiLay_.fCloudModel.control,           cloudVis);
+    placeDoc(edCloudApiKey_,        aiLay_.fCloudApiKey.control,          cloudVis);
+    placeDoc(edCloudTransModel_,    aiLay_.fCloudTransModel.control,      cloudFastVis);
+    placeDoc(edCloudDecisionModel_, aiLay_.fCloudDecisionModel.control,   cloudFastVis);
+    placeDoc(edTtsCloudModel_,      langLay_.fTtsCloudModel.control,      ttsCloudVis);
+    placeDoc(edTtsCloudVoice_,      langLay_.fTtsCloudVoice.control,      ttsCloudVis);
 }
 
 // =============================================================================

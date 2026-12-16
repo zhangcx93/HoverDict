@@ -34,7 +34,11 @@ enum EditId : int {
     IDE_EXT_KEY,
     IDE_CLOUD_ENDPOINT,
     IDE_CLOUD_MODEL,
-    IDE_CLOUD_KEY
+    IDE_CLOUD_KEY,
+    IDE_CLOUD_TRANS_MODEL,
+    IDE_CLOUD_DECISION_MODEL,
+    IDE_TTS_CLOUD_MODEL,
+    IDE_TTS_CLOUD_VOICE
 };
 
 enum ActionKind : int {
@@ -52,6 +56,7 @@ enum ActionKind : int {
     ACT_CLOUD_PRESET,
     ACT_CLOUD_TEST,
     ACT_TOGGLE_CLOUD_VISION,
+    ACT_TOGGLE_CLOUD_FAST,
     ACT_TOUCHPAD_GESTURE_DROP,
     ACT_SHORTCUT_DROP,
     ACT_TOGGLE_PARA_ENABLED,
@@ -62,6 +67,7 @@ enum ActionKind : int {
     ACT_TARGET_LANG_DROP,
     ACT_THEME_SEG,
     ACT_TTS_ACCENT_SEG,
+    ACT_TTS_PROVIDER_SEG,
     ACT_TOGGLE_HISTORY,
     ACT_TOGGLE_HIGHLIGHT_WORD,
     ACT_TOGGLE_LAUNCH_STARTUP,
@@ -145,6 +151,9 @@ struct EndpointPreset {
     const wchar_t* label;
     const char* endpoint;
     const char* model;
+    bool fastPipeline = false;
+    const char* translateModel = "";
+    const char* decisionModel = "";
 };
 
 inline const std::vector<EndpointPreset>& externalPresets() {
@@ -157,12 +166,43 @@ inline const std::vector<EndpointPreset>& externalPresets() {
 
 inline const std::vector<EndpointPreset>& cloudPresets() {
     static const std::vector<EndpointPreset> kPresets = {
-        { L"OpenAI",     "https://api.openai.com/v1/chat/completions",             "gpt-4o-mini" },
-        { L"Gemini",     "https://generativelanguage.googleapis.com/v1beta",       "gemini-3.5-flash-lite" },
-        { L"DeepSeek",   "https://api.deepseek.com/v1/chat/completions",           "deepseek-chat" },
-        { L"OpenRouter", "https://openrouter.ai/api/v1/chat/completions",          "google/gemini-3.5-flash-lite" }
+        { L"OpenAI",     "https://api.openai.com/v1/chat/completions",             "gpt-4o-mini",                 false, "",                 "" },
+        { L"Gemini",     "https://generativelanguage.googleapis.com/v1beta",       "gemini-3.5-flash-lite",       true,  "gemini-3.6-flash", "gemini-decision-2" },
+        { L"DeepSeek",   "https://api.deepseek.com/v1/chat/completions",           "deepseek-chat",               false, "",                 "" },
+        { L"OpenRouter", "https://openrouter.ai/api/v1/chat/completions",          "google/gemini-3.5-flash-lite", false, "",                "" }
     };
     return kPresets;
+}
+
+// Applies an external-local endpoint preset without overwriting a user-specified model name.
+inline void applyExternalPreset(AiConfig& ai, const EndpointPreset& preset) {
+    ai.externalEndpoint = preset.endpoint;
+    if (trimAscii(ai.externalModel).empty() && preset.model && preset.model[0] != '\0') {
+        ai.externalModel = preset.model;
+    }
+}
+
+// Applies a cloud endpoint preset, filling model fields only when currently blank so existing
+// user-selected models are never silently overwritten.
+inline void applyCloudPreset(AiConfig& ai, const EndpointPreset& preset) {
+    const bool switchingEndpoint =
+        !trimAscii(ai.cloudEndpoint).empty() &&
+        toLowerAscii(trimAscii(ai.cloudEndpoint)) != toLowerAscii(trimAscii(preset.endpoint));
+    ai.cloudEndpoint = preset.endpoint;
+    if (trimAscii(ai.cloudModel).empty() && preset.model && preset.model[0] != '\0') {
+        ai.cloudModel = preset.model;
+    }
+    if (preset.fastPipeline) {
+        ai.cloudFastPipeline = true;
+        if (trimAscii(ai.cloudTranslateModel).empty() && preset.translateModel && preset.translateModel[0] != '\0') {
+            ai.cloudTranslateModel = preset.translateModel;
+        }
+        if (trimAscii(ai.cloudDecisionModel).empty() && preset.decisionModel && preset.decisionModel[0] != '\0') {
+            ai.cloudDecisionModel = preset.decisionModel;
+        }
+    } else if (switchingEndpoint) {
+        ai.cloudFastPipeline = false;
+    }
 }
 
 inline std::wstring providerDisplayNameLocalized(UiLang lang, AiProvider p) {

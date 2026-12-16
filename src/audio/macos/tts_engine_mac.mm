@@ -10,6 +10,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 @interface HoverDictSpeechUtterance : AVSpeechUtterance
 @property (nonatomic, assign) uint64_t generation;
@@ -26,8 +27,12 @@ struct MacTtsRuntime {
     TtsEngine::StateCallback onState;
     std::atomic<bool> alive{ true };
     std::atomic<uint64_t> latestGen{ 0 };
+    std::mutex cancelMu;
+    std::shared_ptr<std::atomic<bool>> activeCloudCancel;
     // Accessed strictly on main queue:
     AVSpeechSynthesizer* synth = nil;
+    AVAudioPlayer* cloudPlayer = nil;
+    uint64_t cloudPlayerGen = 0;
     id delegate = nil;
 };
 
@@ -153,7 +158,7 @@ void emitState(const std::shared_ptr<MacTtsRuntime>& rt, uint64_t gen, bool spea
 } // namespace
 } // namespace hoverdict
 
-@interface HoverDictSpeechDelegate : NSObject <AVSpeechSynthesizerDelegate> {
+@interface HoverDictSpeechDelegate : NSObject <AVSpeechSynthesizerDelegate, AVAudioPlayerDelegate> {
     std::weak_ptr<hoverdict::MacTtsRuntime> _runtime;
 }
 - (instancetype)initWithRuntime:(std::shared_ptr<hoverdict::MacTtsRuntime>)rt;
@@ -202,6 +207,18 @@ void emitState(const std::shared_ptr<MacTtsRuntime>& rt, uint64_t gen, bool spea
     }
 }
 
+- (void)audioPlayerDidFinishPlaying:(AVAudioPlayer*)player successfully:(BOOL)flag {
+    (void)flag;
+    if (auto rt = _runtime.lock()) {
+        if (rt->cloudPlayer == player) {
+            uint64_t gen = rt->cloudPlayerGen;
+            rt->cloudPlayer = nil;
+            rt->cloudPlayerGen = 0;
+            hoverdict::emitState(rt, gen, false);
+        }
+    }
+}
+
 @end
 
 namespace hoverdict {
@@ -245,10 +262,20 @@ void TtsEngine::stop() {
     if (rt) {
         rt->alive.store(false, std::memory_order_release);
         {
+            std::lock_guard<std::mutex> lk(rt->cancelMu);
+            if (rt->activeCloudCancel) rt->activeCloudCancel->store(true, std::memory_order_release);
+        }
+        {
             std::lock_guard<std::mutex> lk(rt->cbMu);
             rt->onState = nullptr;
         }
         auto cleanup = ^{
+            if (rt->cloudPlayer) {
+                [rt->cloudPlayer stop];
+                rt->cloudPlayer.delegate = nil;
+                rt->cloudPlayer = nil;
+                rt->cloudPlayerGen = 0;
+            }
             if (rt->synth) {
                 if (rt->synth.isSpeaking || rt->synth.isPaused) {
                     [rt->synth stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
@@ -269,6 +296,11 @@ void TtsEngine::updateConfig(const std::string& accent, const std::string& voice
     voiceHint_ = voiceHint;
 }
 
+void TtsEngine::updateCloudConfig(const TtsCloudConfig& cloudCfg) {
+    std::lock_guard<std::mutex> lock(mu_);
+    cloudCfg_ = cloudCfg;
+}
+
 uint64_t TtsEngine::speakAsync(const std::string& text) {
     std::string trimmed = trimAscii(text);
     if (trimmed.empty()) return 0;
@@ -276,56 +308,130 @@ uint64_t TtsEngine::speakAsync(const std::string& text) {
     uint64_t gen = 0;
     std::string accent;
     std::string voiceHint;
+    TtsCloudConfig cloudSnap;
     {
         std::lock_guard<std::mutex> lock(mu_);
         if (!running_) return 0;
         gen = ++pendingGen_;
         accent = accent_;
         voiceHint = voiceHint_;
+        cloudSnap = cloudCfg_;
     }
 
     auto rt = lookupRuntime(this);
     if (!rt) return 0;
     rt->latestGen.store(gen, std::memory_order_release);
 
+    auto cloudCancel = std::make_shared<std::atomic<bool>>(false);
+    {
+        std::lock_guard<std::mutex> lk(rt->cancelMu);
+        if (rt->activeCloudCancel) rt->activeCloudCancel->store(true, std::memory_order_release);
+        rt->activeCloudCancel = cloudCancel;
+    }
+
     std::string textCopy = std::move(trimmed);
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (!rt->alive.load(std::memory_order_acquire)) return;
-        // Skip superseded utterances if user clicked rapidly
-        if (rt->latestGen.load(std::memory_order_acquire) != gen) return;
+    auto speakSystemOnMain = [rt, gen, textCopy, accent, voiceHint]() {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!rt->alive.load(std::memory_order_acquire)) return;
+            if (rt->latestGen.load(std::memory_order_acquire) != gen) return;
 
-        @autoreleasepool {
-            if (!rt->synth) {
-                rt->synth = [[AVSpeechSynthesizer alloc] init];
-                HoverDictSpeechDelegate* del = [[HoverDictSpeechDelegate alloc] initWithRuntime:rt];
-                rt->delegate = del;
-                rt->synth.delegate = del;
+            @autoreleasepool {
+                if (rt->cloudPlayer) {
+                    [rt->cloudPlayer stop];
+                    rt->cloudPlayer.delegate = nil;
+                    rt->cloudPlayer = nil;
+                    rt->cloudPlayerGen = 0;
+                }
+                if (!rt->synth) {
+                    rt->synth = [[AVSpeechSynthesizer alloc] init];
+                    if (!rt->delegate) {
+                        rt->delegate = [[HoverDictSpeechDelegate alloc] initWithRuntime:rt];
+                    }
+                    rt->synth.delegate = rt->delegate;
+                }
+
+                if (rt->synth.isSpeaking || rt->synth.isPaused) {
+                    [rt->synth stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
+                }
+
+                NSString* nsText = [[NSString alloc] initWithBytes:textCopy.data()
+                                                            length:textCopy.size()
+                                                          encoding:NSUTF8StringEncoding];
+                if (!nsText || nsText.length == 0) {
+                    emitState(rt, gen, false);
+                    return;
+                }
+
+                HoverDictSpeechUtterance* utt = [[HoverDictSpeechUtterance alloc] initWithString:nsText];
+                utt.generation = gen;
+                utt.rate = AVSpeechUtteranceDefaultSpeechRate;
+                utt.volume = 1.0f;
+                NSString* langTag = detectLanguageTagForText(textCopy, accent);
+                AVSpeechSynthesisVoice* voice = selectBestMacVoice(langTag, voiceHint);
+                if (voice) utt.voice = voice;
+
+                [rt->synth speakUtterance:utt];
             }
+        });
+    };
 
-            // Only interrupt if currently speaking/paused (calling stopSpeaking when idle can stall macOS AVSpeechSynthesizer)
-            if (rt->synth.isSpeaking || rt->synth.isPaused) {
-                [rt->synth stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
-            }
+    if (cloudSnap.isUsable()) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            if (!rt->alive.load(std::memory_order_acquire) ||
+                rt->latestGen.load(std::memory_order_acquire) != gen) return;
 
-            NSString* nsText = [[NSString alloc] initWithBytes:textCopy.data()
-                                                        length:textCopy.size()
-                                                      encoding:NSUTF8StringEncoding];
-            if (!nsText || nsText.length == 0) {
-                emitState(rt, gen, false);
+            TtsStreamResult res = synthesizeCloudTtsStream(cloudSnap, textCopy, nullptr, cloudCancel.get());
+            if (!rt->alive.load(std::memory_order_acquire) ||
+                rt->latestGen.load(std::memory_order_acquire) != gen) return;
+
+            if (res.ok && !res.fullPcm.empty()) {
+                std::vector<uint8_t> wav = buildWavFromPcm16Mono(res.fullPcm.data(), res.fullPcm.size(), res.sampleRate);
+                auto wavPtr = std::make_shared<std::vector<uint8_t>>(std::move(wav));
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (!rt->alive.load(std::memory_order_acquire) ||
+                        rt->latestGen.load(std::memory_order_acquire) != gen) return;
+                    @autoreleasepool {
+                        if (rt->synth && (rt->synth.isSpeaking || rt->synth.isPaused)) {
+                            [rt->synth stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
+                        }
+                        if (rt->cloudPlayer) {
+                            [rt->cloudPlayer stop];
+                            rt->cloudPlayer.delegate = nil;
+                            rt->cloudPlayer = nil;
+                        }
+                        if (!rt->delegate) {
+                            rt->delegate = [[HoverDictSpeechDelegate alloc] initWithRuntime:rt];
+                        }
+                        NSData* data = [NSData dataWithBytes:wavPtr->data() length:wavPtr->size()];
+                        NSError* err = nil;
+                        AVAudioPlayer* player = [[AVAudioPlayer alloc] initWithData:data error:&err];
+                        if (player && !err) {
+                            player.delegate = rt->delegate;
+                            rt->cloudPlayer = player;
+                            rt->cloudPlayerGen = gen;
+                            emitState(rt, gen, true);
+                            if (![player play]) {
+                                rt->cloudPlayer = nil;
+                                rt->cloudPlayerGen = 0;
+                                emitState(rt, gen, false);
+                                speakSystemOnMain();
+                            }
+                        } else {
+                            speakSystemOnMain();
+                        }
+                    }
+                });
                 return;
             }
+            if (!res.cancelled) {
+                logWarn("Cloud TTS failed on macOS (" + res.error + "); falling back to AVSpeechSynthesizer");
+                speakSystemOnMain();
+            }
+        });
+        return gen;
+    }
 
-            HoverDictSpeechUtterance* utt = [[HoverDictSpeechUtterance alloc] initWithString:nsText];
-            utt.generation = gen;
-            utt.rate = AVSpeechUtteranceDefaultSpeechRate;
-            utt.volume = 1.0f;
-            NSString* langTag = detectLanguageTagForText(textCopy, accent);
-            AVSpeechSynthesisVoice* voice = selectBestMacVoice(langTag, voiceHint);
-            if (voice) utt.voice = voice;
-
-            [rt->synth speakUtterance:utt];
-        }
-    });
+    speakSystemOnMain();
     return gen;
 }
 
@@ -339,8 +445,20 @@ void TtsEngine::cancelPlayback() {
     auto rt = lookupRuntime(this);
     if (!rt) return;
     rt->latestGen.store(gen, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lk(rt->cancelMu);
+        if (rt->activeCloudCancel) rt->activeCloudCancel->store(true, std::memory_order_release);
+    }
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!rt->alive.load(std::memory_order_acquire)) return;
+        if (rt->cloudPlayer) {
+            uint64_t pGen = rt->cloudPlayerGen;
+            [rt->cloudPlayer stop];
+            rt->cloudPlayer.delegate = nil;
+            rt->cloudPlayer = nil;
+            rt->cloudPlayerGen = 0;
+            emitState(rt, pGen, false);
+        }
         if (rt->synth && (rt->synth.isSpeaking || rt->synth.isPaused)) {
             [rt->synth stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
         }

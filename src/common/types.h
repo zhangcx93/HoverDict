@@ -193,6 +193,7 @@ struct AiExplainResult {
     std::string providerLabel;          // e.g. "Local VLM" or "OpenAI API"
     std::string errorMessage;
     double elapsedMs = 0.0;
+    bool isPartial = false;             // True for early progressive stage updates (e.g. fast sense before translation)
 
     bool hasSentence() const {
         return !sentence.text.empty() || !translation.text.empty();
@@ -295,6 +296,10 @@ struct AiConfig {
     std::string cloudModel = "gpt-4o-mini";
     std::string cloudApiKey;
     bool cloudVisionEnabled = true;
+    // Generalized Cloud multi-API / smart parallel pipeline (optional; blank models reuse cloudModel)
+    bool cloudFastPipeline = false;
+    std::string cloudTranslateModel;     // Optional fast translator (e.g. "gemini-3.6-flash"; empty = cloudModel)
+    std::string cloudDecisionModel;      // Optional fast classifier/decision model (e.g. "gemini-decision-2")
 
     // Hugging Face model market download settings
     std::string hfMirrorUrl = "https://huggingface.co";
@@ -367,18 +372,21 @@ struct AiConfig {
 
     std::string effectiveTranslateEndpoint() const {
         AiProvider p = effectiveProvider();
+        if (p == AiProvider::CloudApi)      return cloudEndpoint;
         if (p == AiProvider::ExternalLocal) return externalTranslateEndpoint.empty() ? externalEndpoint : externalTranslateEndpoint;
         return (p == AiProvider::BuiltinLocal) ? translateEndpoint : std::string{};
     }
 
     std::string effectiveTranslateModel() const {
         AiProvider p = effectiveProvider();
+        if (p == AiProvider::CloudApi)      return cloudTranslateModel.empty() ? cloudModel : cloudTranslateModel;
         if (p == AiProvider::ExternalLocal) return externalTranslateModel;
         return (p == AiProvider::BuiltinLocal) ? translateModel : std::string{};
     }
 
     std::string effectiveTranslateApiKey() const {
         AiProvider p = effectiveProvider();
+        if (p == AiProvider::CloudApi)      return cloudApiKey;
         if (p == AiProvider::ExternalLocal) return externalTranslateApiKey.empty() ? externalApiKey : externalTranslateApiKey;
         return (p == AiProvider::BuiltinLocal) ? translateApiKey : std::string{};
     }
@@ -393,6 +401,7 @@ struct AiConfig {
                             c.externalTranslateEndpoint, c.externalTranslateModel, c.externalTranslateApiKey,
                             c.externalVisionEnabled,
                             c.cloudEndpoint, c.cloudModel, c.cloudApiKey, c.cloudVisionEnabled,
+                            c.cloudFastPipeline, c.cloudTranslateModel, c.cloudDecisionModel,
                             c.hfMirrorUrl, c.hfToken, c.timeoutMs, c.managedLlama);
         };
         return tie(*this) == tie(o);
@@ -441,6 +450,14 @@ struct AppConfig {
     // "us" or "uk"
     std::string ttsAccent = "us";
     std::string ttsVoiceHint;
+    // Voice engine: "system" (OS built-in WinRT/AVSpeech) or "cloud" (Cloud Neural TTS w/ disk cache & OS fallback)
+    std::string ttsProvider = "system";
+    // Optional Cloud TTS overrides (empty endpoint/apiKey inherit from ai.cloudEndpoint / ai.cloudApiKey;
+    // empty model auto-selects provider default such as "gemini-3.8-flash-lite-tts" or "gpt-4o-mini-tts")
+    std::string ttsCloudEndpoint;
+    std::string ttsCloudModel;
+    std::string ttsCloudApiKey;
+    std::string ttsCloudVoice = "Kore";
 
     // Local dictionaries (relative to exe dir or absolute path)
     std::vector<std::string> dictionaries = { "dicts/ecdict.hdict" };
@@ -487,6 +504,7 @@ struct AppConfig {
                             c.theme, c.popupWidth, c.popupMinHeight, c.popupMaxHeight,
                             c.autoDismissOnLeave, c.highlightPickedWord,
                             c.autoReadOnHover, c.ttsAccent, c.ttsVoiceHint,
+                            c.ttsProvider, c.ttsCloudEndpoint, c.ttsCloudModel, c.ttsCloudApiKey, c.ttsCloudVoice,
                             c.dictionaries, c.useSystemDictionary, c.trackpadLookupGesture,
                             c.uiLanguage, c.sourceLanguages, c.targetLanguage,
                             c.onboardingCompleted, c.onboardingStep,

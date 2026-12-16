@@ -324,12 +324,13 @@ void PopupWindow::applyAiResult(uint64_t requestId, const AiExplainResult& ai, c
     if (!visible_ || requestId != activeRequestId_) return;
     const bool wasShowingEmptyHint = (!hasOfflineContent_ && layEmptyHint_ != nullptr);
     const bool wasVisionFallback = visionFallbackPending_;
+    const bool upgradingFromPartial = (hasAi_ && ai_.ok && ai_.isPartial);
 
     ai_ = ai;
     aiErrorText_.clear();
     layAiError_.Reset();
     hasAi_ = ai.ok;
-    aiPending_ = false;
+    aiPending_ = ai.ok && ai.isPartial;
     if (hasAi_) visionFallbackPending_ = false;
     if (!hasAi_) {
         if (!hasOfflineContent_) rebuildEmptyHintLayout();
@@ -384,7 +385,7 @@ void PopupWindow::applyAiResult(uint64_t requestId, const AiExplainResult& ai, c
     replacingEmptyHint_ = (!hasOfflineContent_ && wasShowingEmptyHint && !wasVisionFallback);
     if (!replacingEmptyHint_) layEmptyHint_.Reset();
 
-    aiRevealProgress_ = 0.0f;
+    aiRevealProgress_ = upgradingFromPartial ? 1.0f : 0.0f;
     aiRevealStart_ = std::chrono::steady_clock::now();
     sentenceHover_ = {};
     buildOnlineLayouts();

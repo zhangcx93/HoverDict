@@ -78,6 +78,11 @@ void visitAppScalarFields(Cfg& c, const F& f) {
     f.field("auto_read_on_hover", c.autoReadOnHover);
     f.field("tts_accent", c.ttsAccent);
     f.field("tts_voice_hint", c.ttsVoiceHint);
+    f.enumField("tts_provider", c.ttsProvider, { "system", "cloud" });
+    f.field("tts_cloud_endpoint", c.ttsCloudEndpoint);
+    f.field("tts_cloud_model", c.ttsCloudModel);
+    f.field("tts_cloud_api_key", c.ttsCloudApiKey);
+    f.field("tts_cloud_voice", c.ttsCloudVoice);
     f.field("ui_language", c.uiLanguage);
     f.field("target_language", c.targetLanguage);
     f.field("use_system_dictionary", c.useSystemDictionary);
@@ -111,6 +116,9 @@ void visitAiScalarFields(Ai& a, const F& f) {
     f.field("cloud_model", a.cloudModel);
     f.field("cloud_api_key", a.cloudApiKey);
     f.field("cloud_vision_enabled", a.cloudVisionEnabled);
+    f.field("cloud_fast_pipeline", a.cloudFastPipeline);
+    f.field("cloud_translate_model", a.cloudTranslateModel);
+    f.field("cloud_decision_model", a.cloudDecisionModel);
     f.field("hf_mirror_url", a.hfMirrorUrl);
     f.field("hf_token", a.hfToken);
     f.field("timeout_ms", a.timeoutMs, 2000, 60000);

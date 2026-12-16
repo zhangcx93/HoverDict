@@ -1,0 +1,467 @@
+#include "ai/ai_decision.h"
+#include "ai/ai_internal.h"
+#include "ai/http_client.h"
+#include "common/i18n.h"
+#include "common/json_lite.h"
+#include "common/log.h"
+#include "common/utf8.h"
+#include "platform/platform.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <unordered_set>
+
+namespace hoverdict {
+
+namespace {
+
+using namespace ai_detail;
+
+std::string cleanModelId(const std::string& raw) {
+    std::string m = trimAscii(raw);
+    if (m.rfind("models/", 0) == 0) m = m.substr(7);
+    return m;
+}
+
+// Splits a packed dictionary definition string on ';' or '；' into concise distinct sense glosses.
+std::vector<std::string> splitDefinitionClauses(const std::string& text) {
+    std::vector<std::string> parts;
+    std::string cur;
+    for (size_t i = 0; i < text.size(); ) {
+        if (text[i] == ';') {
+            std::string t = trimAscii(cur);
+            if (!t.empty()) parts.push_back(std::move(t));
+            cur.clear();
+            ++i;
+            continue;
+        }
+        // UTF-8 full-width semicolon '；' = EF BC 9B
+        if (i + 2 < text.size() &&
+            static_cast<unsigned char>(text[i]) == 0xEF &&
+            static_cast<unsigned char>(text[i + 1]) == 0xBC &&
+            static_cast<unsigned char>(text[i + 2]) == 0x9B) {
+            std::string t = trimAscii(cur);
+            if (!t.empty()) parts.push_back(std::move(t));
+            cur.clear();
+            i += 3;
+            continue;
+        }
+        cur.push_back(text[i++]);
+    }
+    std::string t = trimAscii(cur);
+    if (!t.empty()) parts.push_back(std::move(t));
+    return parts;
+}
+
+std::string buildDecisionContextText(const HoverDecisionInput& in) {
+    std::string out = "Target word: \"" + in.word + "\"";
+    if (!in.sentence.empty()) {
+        out += "\nContext excerpt: \"" + truncateUtf8Bytes(in.sentence, 360) + "\"";
+    } else {
+        out += "\nContext excerpt: (none — standalone element or short label)";
+    }
+    std::string screenMeta = formatScreenContextForPrompt(in.screenCtx, in.nearbyUiTexts);
+    if (!screenMeta.empty()) {
+        out += "\n" + screenMeta;
+    }
+    if (in.jpegImage && !in.jpegImage->empty()) {
+        out += "\nScreenshot layout: top panel = surrounding scene with hollow red ring at cursor; "
+               "bottom-left = magnified cursor line; bottom-right red-framed square = close-up of hovered word.";
+    }
+    return out;
+}
+
+int parseSenseIndexId(const std::string& id, size_t senseCount) {
+    if (id.size() < 2 || id[0] != 's') return -1;
+    char* end = nullptr;
+    long idx = std::strtol(id.c_str() + 1, &end, 10);
+    if (!end || *end != '\0' || idx < 0 || static_cast<size_t>(idx) >= senseCount) return -1;
+    return static_cast<int>(idx);
+}
+
+bool readDecisionBoolAnswer(const JsonValue& answers, const char* key,
+                            bool& outHas, bool& outVal, double& outProb) {
+    outHas = false;
+    if (!answers.has(key) || !answers.get(key).isObject()) return false;
+    const auto& a = answers.get(key);
+    if (!a.has("noul") || !a.get("noul").isNumber()) return false;
+    outProb = std::clamp(a.get("noul").asDouble(0.5), 0.0, 1.0);
+    outVal = (outProb >= 0.5);
+    outHas = true;
+    return true;
+}
+
+} // namespace
+
+bool isGeminiDecisionsTarget(const std::string& endpoint, const std::string& model) {
+    if (detectCloudConnector(endpoint) != CloudConnectorKind::GeminiNative) return false;
+    std::string low = toLowerAscii(cleanModelId(model));
+    return low.find("decision") != std::string::npos;
+}
+
+std::string buildGeminiDecisionsUrl(const std::string& endpoint) {
+    std::string ep = normalizeEndpointUrl(endpoint);
+    if (ep.find("/v1beta/decisions") != std::string::npos) return ep;
+    std::string origin = parseEndpointUrl(ep).origin;
+    if (origin.empty()) origin = "https://generativelanguage.googleapis.com";
+    return origin + "/v1beta/decisions";
+}
+
+std::vector<SenseCandidate> extractSenseCandidatesFromDict(const DictEntry& entry,
+                                                           const std::string& targetLanguage,
+                                                           size_t maxCount) {
+    std::vector<SenseCandidate> out;
+    if (!entry.found || maxCount == 0) return out;
+
+    const bool preferZh = isChineseTargetLanguage(targetLanguage);
+    std::unordered_set<std::string> seen;
+
+    auto pushCandidate = [&](const std::string& pos, const std::string& rawGloss) {
+        if (out.size() >= maxCount) return;
+        std::string g = trimAscii(rawGloss);
+        if (g.empty()) return;
+        g = truncateUtf8Bytes(g, 96);
+        std::string key = toLowerAscii(trimAscii(pos)) + "|" + toLowerUtf8(g);
+        if (!seen.insert(key).second) return;
+        SenseCandidate sc;
+        sc.id = "s" + std::to_string(out.size());
+        sc.pos = trimAscii(pos);
+        sc.gloss = std::move(g);
+        out.push_back(std::move(sc));
+    };
+
+    auto collectFromSenseList = [&](const std::vector<DictSense>& list, bool useZhField) {
+        for (const auto& s : list) {
+            if (out.size() >= maxCount) break;
+            const std::string& primary = useZhField ? s.zh : s.en;
+            if (primary.empty()) continue;
+            auto clauses = splitDefinitionClauses(primary);
+            if (clauses.size() <= 1) {
+                pushCandidate(s.pos, primary);
+            } else {
+                // Keep up to 3 distinct clauses per POS block so polysemous entries (e.g. "play", "pitch")
+                // expose each distinct sense separately without drowning out other parts of speech.
+                size_t addedForBlock = 0;
+                for (const auto& cl : clauses) {
+                    if (out.size() >= maxCount || addedForBlock >= 3) break;
+                    pushCandidate(s.pos, cl);
+                    ++addedForBlock;
+                }
+            }
+        }
+    };
+
+    // Pass 1: strictly collect target-language senses first (never pollute Chinese choices with English stubs!)
+    if (preferZh) {
+        collectFromSenseList(entry.senses, true);
+        for (const auto& blk : entry.dictBlocks) {
+            if (out.size() >= maxCount) break;
+            collectFromSenseList(blk.senses, true);
+        }
+        // Only fall back to English glosses if ZERO target-language glosses exist
+        if (out.empty()) {
+            collectFromSenseList(entry.enSenses, false);
+            collectFromSenseList(entry.senses, false);
+            for (const auto& blk : entry.dictBlocks) {
+                if (out.size() >= maxCount) break;
+                collectFromSenseList(blk.enSenses, false);
+            }
+        }
+    } else {
+        collectFromSenseList(entry.enSenses, false);
+        collectFromSenseList(entry.senses, false);
+        for (const auto& blk : entry.dictBlocks) {
+            if (out.size() >= maxCount) break;
+            collectFromSenseList(blk.enSenses, false);
+            collectFromSenseList(blk.senses, false);
+        }
+        if (out.empty()) {
+            collectFromSenseList(entry.senses, true);
+            for (const auto& blk : entry.dictBlocks) {
+                if (out.size() >= maxCount) break;
+                collectFromSenseList(blk.senses, true);
+            }
+        }
+    }
+    return out;
+}
+
+std::string formatChosenSenseMeaning(const SenseCandidate& sense) {
+    if (sense.pos.empty()) return sense.gloss;
+    if (sense.gloss.empty()) return sense.pos;
+    return sense.pos + " " + sense.gloss;
+}
+
+std::string buildGeminiHoverDecisionPayloadJson(const std::string& model,
+                                                const HoverDecisionInput& in) {
+    JsonValue payload = JsonValue::object();
+    payload["model"] = cleanModelId(model);
+
+    const std::string textBlock = buildDecisionContextText(in);
+    if (in.jpegImage && !in.jpegImage->empty()) {
+        JsonValue arr = JsonValue::array();
+        JsonValue tObj = JsonValue::object();
+        tObj["type"] = "text";
+        tObj["text"] = textBlock;
+        arr.push_back(std::move(tObj));
+
+        JsonValue imgObj = JsonValue::object();
+        imgObj["type"] = "image";
+        imgObj["data"] = base64Encode(in.jpegImage->data(), in.jpegImage->size());
+        imgObj["mime_type"] = "image/jpeg";
+        arr.push_back(std::move(imgObj));
+        payload["input"] = std::move(arr);
+    } else {
+        payload["input"] = textBlock;
+    }
+
+    JsonValue qs = JsonValue::object();
+
+    if (in.senses.size() >= 2) {
+        JsonValue senseQ = JsonValue::object();
+        senseQ["type"] = "choice";
+        senseQ["instructions"] =
+            "Select the single dictionary sense that best matches the target word in this exact context (or 'none' if none fit).";
+        JsonValue criteria = JsonValue::object();
+        for (const auto& sc : in.senses) {
+            criteria[sc.id] = formatChosenSenseMeaning(sc);
+        }
+        criteria["none"] = "Completely unrelated to ALL listed senses (e.g., an unrelated proper noun, acronym, brand, idiom, or opposite meaning).";
+        senseQ["criteria"] = std::move(criteria);
+        qs["sense"] = std::move(senseQ);
+    } else if (in.senses.size() == 1) {
+        JsonValue fitQ = JsonValue::object();
+        fitQ["type"] = "noul";
+        fitQ["instructions"] = "Does the dictionary meaning \"" + formatChosenSenseMeaning(in.senses[0]) +
+                               "\" accurately describe the target word in this exact context?";
+        qs["sense_fits"] = std::move(fitQ);
+    }
+
+    {
+        JsonValue q = JsonValue::object();
+        q["type"] = "noul";
+        q["instructions"] =
+            "Is the target word genuinely inside a complete prose sentence, chat line, or statement "
+            "(NOT a standalone UI button, menu item, tab, heading, icon, or isolated label)?";
+        qs["in_sentence"] = std::move(q);
+    }
+
+    if (in.hasSentenceContext && !in.sentence.empty() && !in.targetLanguage.empty()) {
+        JsonValue q = JsonValue::object();
+        q["type"] = "noul";
+        q["instructions"] = "Is the context excerpt already written primarily in " + in.targetLanguage + "?";
+        qs["already_target_lang"] = std::move(q);
+    }
+
+    if (in.jpegImage && !in.jpegImage->empty()) {
+        JsonValue q = JsonValue::object();
+        q["type"] = "noul";
+        q["instructions"] =
+            "Does the target word \"" + in.word + "\" accurately match the exact characters visible inside the "
+            "bottom-right red-framed close-up (not misread or missing diacritics/characters)?";
+        qs["ocr_matches_pixels"] = std::move(q);
+    }
+
+    payload["questions"] = std::move(qs);
+    return payload.dump();
+}
+
+bool parseGeminiHoverDecisionResponse(const std::string& body,
+                                      size_t senseCount,
+                                      HoverDecisionResult& out) {
+    JsonValue root;
+    if (!JsonValue::parse(body, root) || !root.isObject()) {
+        out.error = "Invalid JSON response from Decisions API";
+        return false;
+    }
+
+    if (root.get("usage").isObject()) {
+        const auto& u = root.get("usage");
+        out.inputTokens = u.get("total_input_tokens").asInt(u.get("total_tokens").asInt(0));
+    }
+
+    if (!root.get("answers").isObject()) {
+        out.error = "Decisions API response missing answers";
+        return false;
+    }
+    const auto& answers = root.get("answers");
+
+    if (senseCount >= 2 && answers.has("sense") && answers.get("sense").isObject()) {
+        const auto& sa = answers.get("sense");
+        std::string choice = sa.get("choice").asString();
+        double conf = std::clamp(sa.get("confidence").asDouble(0.0), 0.0, 1.0);
+        int idx = parseSenseIndexId(choice, senseCount);
+        if (idx >= 0) {
+            out.chosenSenseIndex = idx;
+            out.senseConfidence = conf;
+        }
+    } else if (senseCount == 1 && answers.has("sense_fits") && answers.get("sense_fits").isObject()) {
+        const auto& sa = answers.get("sense_fits");
+        double prob = std::clamp(sa.get("noul").asDouble(0.0), 0.0, 1.0);
+        if (prob >= 0.5) {
+            out.chosenSenseIndex = 0;
+            out.senseConfidence = prob;
+        }
+    }
+
+    readDecisionBoolAnswer(answers, "in_sentence",
+                           out.hasInSentence, out.inSentence, out.inSentenceProb);
+    readDecisionBoolAnswer(answers, "already_target_lang",
+                           out.hasAlreadyTargetLang, out.alreadyTargetLang, out.alreadyTargetProb);
+    readDecisionBoolAnswer(answers, "ocr_matches_pixels",
+                           out.hasOcrMatchesPixels, out.ocrMatchesPixels, out.ocrMatchesProb);
+
+    out.ok = true;
+    return true;
+}
+
+namespace {
+
+HoverDecisionResult runGenericClassifierDecision(const std::string& endpoint,
+                                                 const std::string& model,
+                                                 const std::string& apiKey,
+                                                 const HoverDecisionInput& in,
+                                                 int timeoutMs,
+                                                 const std::atomic<bool>* cancelFlag) {
+    HoverDecisionResult res;
+    const uint64_t t0 = platform::monotonicMs();
+
+    std::string sys =
+        "You are a fast hover-dictionary sense & context classifier. Output ONLY valid minified JSON:\n"
+        "{\"sense_idx\":<0-based index or -1>,\"sense_conf\":<0.0-1.0>,\"in_sentence\":true/false,"
+        "\"already_target_lang\":true/false,\"ocr_matches_pixels\":true/false}";
+
+    std::string usr = buildDecisionContextText(in);
+    usr += "\nTarget language: " + in.targetLanguage;
+    if (!in.senses.empty()) {
+        usr += "\nCandidate offline senses:";
+        for (size_t i = 0; i < in.senses.size(); ++i) {
+            usr += "\n" + std::to_string(i) + ": " + formatChosenSenseMeaning(in.senses[i]);
+        }
+    }
+
+    ChatCallRequest req;
+    req.endpoint = endpoint;
+    req.model = model;
+    req.apiKey = apiKey;
+    req.systemPrompt = std::move(sys);
+    req.userText = std::move(usr);
+    req.jpegImage = (in.jpegImage && !in.jpegImage->empty() && endpointModelSupportsVision(endpoint, model))
+        ? in.jpegImage : nullptr;
+    req.maxTokens = 160;
+    req.timeoutMs = std::min(std::max(2500, timeoutMs), 8000);
+    req.cancelFlag = cancelFlag;
+    req.schema = AiJsonSchemaKind::GenericJson;
+    req.imageDetail = req.jpegImage ? "low" : nullptr;
+
+    ChatCallResponse cr = executeChatCompletion(req);
+    res.elapsedMs = static_cast<double>(platform::monotonicMs() - t0);
+    if (!cr.ok) {
+        res.error = std::move(cr.error);
+        return res;
+    }
+
+    JsonValue obj;
+    if (!parseLlmJsonObject(cr.assistantText, obj) || !obj.isObject()) {
+        res.error = "Invalid classifier JSON";
+        return res;
+    }
+
+    int idx = obj.get("sense_idx").asInt(-1);
+    if (idx >= 0 && static_cast<size_t>(idx) < in.senses.size()) {
+        res.chosenSenseIndex = idx;
+        res.senseConfidence = std::clamp(obj.get("sense_conf").asDouble(0.8), 0.0, 1.0);
+    }
+    if (obj.has("in_sentence") && obj.get("in_sentence").isBool()) {
+        res.hasInSentence = true;
+        res.inSentence = obj.get("in_sentence").asBool(false);
+        res.inSentenceProb = res.inSentence ? 0.90 : 0.10;
+    }
+    if (obj.has("already_target_lang") && obj.get("already_target_lang").isBool()) {
+        res.hasAlreadyTargetLang = true;
+        res.alreadyTargetLang = obj.get("already_target_lang").asBool(false);
+        res.alreadyTargetProb = res.alreadyTargetLang ? 0.90 : 0.10;
+    }
+    if (in.jpegImage && !in.jpegImage->empty() &&
+        obj.has("ocr_matches_pixels") && obj.get("ocr_matches_pixels").isBool()) {
+        res.hasOcrMatchesPixels = true;
+        res.ocrMatchesPixels = obj.get("ocr_matches_pixels").asBool(true);
+        res.ocrMatchesProb = res.ocrMatchesPixels ? 0.90 : 0.10;
+    }
+    res.ok = true;
+    return res;
+}
+
+} // namespace
+
+HoverDecisionResult runHoverDecision(const std::string& endpoint,
+                                     const std::string& model,
+                                     const std::string& apiKey,
+                                     const HoverDecisionInput& in,
+                                     int timeoutMs,
+                                     const std::atomic<bool>* cancelFlag) {
+    HoverDecisionResult res;
+    if (trimAscii(endpoint).empty() || trimAscii(model).empty()) {
+        res.error = "Decision model not configured";
+        return res;
+    }
+    if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) {
+        res.error = "Cancelled";
+        return res;
+    }
+
+    if (!isGeminiDecisionsTarget(endpoint, model)) {
+        return runGenericClassifierDecision(endpoint, model, apiKey, in, timeoutMs, cancelFlag);
+    }
+
+    const uint64_t t0 = platform::monotonicMs();
+    const std::string url = buildGeminiDecisionsUrl(endpoint);
+    const std::string bodyJson = buildGeminiHoverDecisionPayloadJson(model, in);
+    const std::string extraHdrs = apiKey.empty() ? std::string{} : ("x-goog-api-key: " + apiKey + "\r\n");
+    const int effTimeout = std::min(std::max(2500, timeoutMs), 8000);
+
+    HttpResponse resp = httpPostJson(url, bodyJson, "", effTimeout, cancelFlag, extraHdrs);
+    res.elapsedMs = static_cast<double>(platform::monotonicMs() - t0);
+
+    if (!resp.ok()) {
+        res.error = !resp.error.empty() ? resp.error : extractApiErrorMessage(resp.statusCode, resp.body);
+        return res;
+    }
+    parseGeminiHoverDecisionResponse(resp.body, in.senses.size(), res);
+    return res;
+}
+
+bool testDecisionConnection(const std::string& endpoint,
+                            const std::string& model,
+                            const std::string& apiKey,
+                            std::string& outMessage,
+                            const std::atomic<bool>* cancelFlag,
+                            int timeoutMs) {
+    if (!isGeminiDecisionsTarget(endpoint, model)) {
+        return AiClient::testConnection(endpoint, model, apiKey, outMessage, cancelFlag, timeoutMs);
+    }
+    const uint64_t t0 = platform::monotonicMs();
+    JsonValue q = JsonValue::object();
+    q["type"] = "noul";
+    q["instructions"] = "Is this a ping?";
+    JsonValue qs = JsonValue::object();
+    qs["ping"] = std::move(q);
+    JsonValue payload = JsonValue::object();
+    payload["model"] = cleanModelId(model);
+    payload["input"] = "ping";
+    payload["questions"] = std::move(qs);
+
+    const std::string url = buildGeminiDecisionsUrl(endpoint);
+    const std::string extraHdrs = apiKey.empty() ? std::string{} : ("x-goog-api-key: " + apiKey + "\r\n");
+    HttpResponse resp = httpPostJson(url, payload.dump(), "", std::max(3000, timeoutMs), cancelFlag, extraHdrs);
+    int ms = static_cast<int>(platform::monotonicMs() - t0);
+    if (resp.ok()) {
+        outMessage = "Connected (" + std::to_string(ms) + " ms)";
+        return true;
+    }
+    outMessage = "Failed: " + (!resp.error.empty() ? resp.error : extractApiErrorMessage(resp.statusCode, resp.body));
+    return false;
+}
+
+} // namespace hoverdict

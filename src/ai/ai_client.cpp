@@ -124,10 +124,30 @@ ExplainJsonCallOutcome executeExplainJsonWithRetry(
     int timeoutMs,
     const char* logRole,
     AiExplainResult& outRes,
-    size_t& outRawAlignCount) {
+    size_t& outRawAlignCount,
+    const std::function<void(AiExplainResult)>& onPartial = nullptr,
+    const std::string& partialProvLabel = {}) {
     ExplainJsonCallOutcome out;
     for (int tryIdx = 0; tryIdx < 2; ++tryIdx) {
-        ChatCallResponse cRes = executeChatCompletion(req);
+        ChatCallResponse cRes;
+        if (onPartial && tryIdx == 0) {
+            std::string acc;
+            bool emittedPartial = false;
+            cRes = executeChatCompletionStream(req, [&](const std::string& delta) {
+                acc += delta;
+                if (!emittedPartial && acc.size() >= 32) {
+                    AiExplainResult partial;
+                    if (tryExtractPartialStreamingHoverJson(acc, parseHit.word, partial)) {
+                        emittedPartial = true;
+                        partial.providerLabel = partialProvLabel;
+                        partial.elapsedMs = elapsedMsSince(t0);
+                        onPartial(std::move(partial));
+                    }
+                }
+            });
+        } else {
+            cRes = executeChatCompletion(req);
+        }
         out.usageSummary = std::move(cRes.usageSummary);
         out.visionRejected = cRes.visionRejected;
         if (!cRes.ok) {
@@ -337,7 +357,9 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
                                               const std::vector<uint8_t>& markedRoiJpeg,
                                               const std::atomic<bool>* cancelFlag,
                                               const ScreenContext* screenCtx,
-                                              const DictEntry* initialDict) {
+                                              const DictEntry* initialDict,
+                                              bool deferAlignments,
+                                              const std::function<void(AiExplainResult)>& onPartialResult) {
     auto t0 = std::chrono::steady_clock::now();
     AiExplainResult res;
 
@@ -349,7 +371,8 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
     }
 
     const std::string targetLang = cfg.targetLanguage.empty() ? "Simplified Chinese" : cfg.targetLanguage;
-    const std::string hoverExamples = buildPromptExamplesForHover(targetLang);
+    const bool includeInlineAlign = !(ep.isCloud && deferAlignments);
+    const std::string hoverExamples = buildPromptExamplesForHover(targetLang, includeInlineAlign);
     const std::string exampleJson = buildPromptExampleJson(targetLang);
     const std::string dictGapRule = buildDictGapPromptRule(targetLang);
     const bool ocrLowConfidence = ocrHit.isProvisionalCjkChar ||
@@ -601,15 +624,15 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
             if (useImg) {
                 sysPrompt = !ep.isCloud
                     ? buildLocalHoverSystemPrompt(targetLang, true, sourceHintLine)
-                    : buildCloudHoverSystemPrompt(targetLang, true, sourceHintLine, dictGapRule, hoverExamples);
+                    : buildCloudHoverSystemPrompt(targetLang, true, sourceHintLine, dictGapRule, hoverExamples, includeInlineAlign);
                 const std::string lead = !ep.isCloud
                     ? ("Read the red-framed close-up and magnified strip FIRST, use top panel for scene context, and reply in " + targetLang + ".")
-                    : ("Inspect the bottom-right red-framed close-up and bottom-left magnified strip FIRST to read the exact characters at the cursor, AND use the top panel for full scene context (game/app/chat/video/web/desktop UI, icons, surrounding labels, and screen context). Identify the hovered word, fill its pronunciation & any missing dictionary fields, explain its exact meaning right here in " + targetLang + ", and ONLY extract/translate the cleaned containing sentence if the word is genuinely inside a sentence (otherwise set in_sentence=false and leave sentence/translation empty).");
+                    : ("Read the bottom-right red-framed close-up and bottom-left magnified strip FIRST, use the top panel for full scene context, and reply with JSON in " + targetLang + ".");
                 userPrompt = buildVisionUserPrompt(lead, visionScreenContextBlock, ocrHit, ocrHasSafeSentence, dictGapHint);
             } else {
                 sysPrompt = !ep.isCloud
                     ? buildLocalHoverSystemPrompt(targetLang, false, sourceHintLine)
-                    : buildCloudHoverSystemPrompt(targetLang, false, sourceHintLine, dictGapRule, hoverExamples);
+                    : buildCloudHoverSystemPrompt(targetLang, false, sourceHintLine, dictGapRule, hoverExamples, includeInlineAlign);
                 userPrompt = "Target word: " + ocrHit.word;
                 if (ocrHasSafeSentence) {
                     const bool hasLineBreaks = !ocrHit.sentenceLines.empty();
@@ -629,7 +652,7 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
             const bool needMediumDetail = ocrHit.word.empty() || ocrLowConfidence || smallGlyphBox ||
                                           !ocrHit.visualGlyphHint.empty();
             const char* imgDetail = (ep.isCloud && useImg && !needMediumDetail) ? "low" : nullptr;
-            const AiJsonSchemaKind hoverSchema = ep.isCloud
+            const AiJsonSchemaKind hoverSchema = (ep.isCloud && includeInlineAlign)
                 ? AiJsonSchemaKind::HoverExplain : AiJsonSchemaKind::HoverExplainFast;
             const std::string provLabel = formatProviderLabel(
                 ep.sourceTag + " · " + ep.primaryModel,
@@ -638,7 +661,8 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
             auto outcome = executeExplainJsonWithRetry(
                 { ep.primaryEp, ep.primaryModel, ep.primaryKey, sysPrompt, userPrompt, useImg,
                   ep.isCloud ? 4096 : 640, cfg.ai.timeoutMs, cancelFlag, hoverSchema, imgDetail },
-                ep.isCloud ? 8192 : 3072, ocrHit, t0, cfg.ai.timeoutMs, "model", res, rawAlignCount);
+                ep.isCloud ? 8192 : 3072, ocrHit, t0, cfg.ai.timeoutMs, "model", res, rawAlignCount,
+                (ep.isCloud && deferAlignments) ? onPartialResult : nullptr, provLabel);
             usageSummary = std::move(outcome.usageSummary);
             outVisRejected = outcome.visionRejected;
             if (outcome.status == LlmJsonParseStatus::Ok || outcome.status == LlmJsonParseStatus::OkSalvaged) {
@@ -712,15 +736,15 @@ AiExplainResult AiClient::explainOrTranslateText(const AppConfig& cfg,
     const std::string altLang = pickAlternateTargetForSameLangInput(cfg, targetLang);
     const std::string effectiveDest = inputProbablyMatchesTargetLang(trimmed, targetLang) ? altLang : targetLang;
 
+    const bool looksLikeSentence = inputLooksLikeSentence(trimmed);
+    const bool useCloudFastTrans = ep.isCloud && cfg.ai.cloudFastPipeline && looksLikeSentence && !ep.transModel.empty();
     std::string endpoint = (ep.isSplit && !ep.transEp.empty()) ? ep.transEp : ep.primaryEp;
-    std::string model    = (ep.isSplit && !ep.transModel.empty()) ? ep.transModel : ep.primaryModel;
+    std::string model    = ((ep.isSplit || useCloudFastTrans) && !ep.transModel.empty()) ? ep.transModel : ep.primaryModel;
     std::string apiKey   = ep.isSplit ? ep.transKey : ep.primaryKey;
     if (endpoint.empty() || model.empty()) {
         res.errorMessage = "AI endpoint/model not configured";
         return res;
     }
-
-    const bool looksLikeSentence = inputLooksLikeSentence(trimmed);
     bool useDedicatedMt = !ep.isCloud && ep.isSplit && ep.isDedicatedMtTranslate(cfg, model);
     if (!looksLikeSentence && useDedicatedMt && !ep.primaryEp.empty() && !ep.primaryModel.empty()) {
         endpoint = ep.primaryEp;
@@ -807,6 +831,8 @@ bool AiClient::alignSentencePair(const AppConfig& cfg,
         endpoint = ep.transEp;
         model = ep.transModel;
         apiKey = ep.transKey;
+    } else if (ep.isCloud && cfg.ai.cloudFastPipeline && !ep.transModel.empty()) {
+        model = ep.transModel;
     }
     if (endpoint.empty() || model.empty()) return false;
 
@@ -883,6 +909,10 @@ std::string AiClient::describeParagraphProvider(const AppConfig& cfg, bool useSp
     if (useSplitTranslator && ep.isSplit && !ep.transModel.empty()) {
         return formatProviderLabel(ep.sourceTag + " \xC2\xB7 " + ep.transModel, ep.sourceTag + " Split");
     }
+    if (ep.isCloud && cfg.ai.cloudFastPipeline && !ep.transModel.empty() &&
+        (useSplitTranslator || endpointModelSupportsVision(ep.transEp, ep.transModel))) {
+        return formatProviderLabel(ep.sourceTag + " \xC2\xB7 " + ep.transModel, ep.sourceTag);
+    }
     if (ep.primaryModel.empty()) return ep.sourceTag;
     return formatProviderLabel(ep.sourceTag + " \xC2\xB7 " + ep.primaryModel, ep.sourceTag);
 }
@@ -913,10 +943,12 @@ AiClient::ParagraphTranslateResult AiClient::translateParagraphStream(
     // Route priority: split translator + clean OCR -> VLM cropped region -> text-only OCR fallback.
     const bool useSplitTextRoute = (ep.hasSplitTranslator() && hasCleanOcr);
     bool useVisionRoute = (!useSplitTextRoute && canUseVision);
+    const bool useCloudTransModel = ep.isCloud && cfg.ai.cloudFastPipeline && !ep.transModel.empty() &&
+                                    (!useVisionRoute || endpointModelSupportsVision(ep.transEp, ep.transModel));
 
-    const std::string& endpoint = useSplitTextRoute ? ep.transEp    : ep.primaryEp;
-    const std::string& model    = useSplitTextRoute ? ep.transModel : ep.primaryModel;
-    const std::string& apiKey   = useSplitTextRoute ? ep.transKey   : ep.primaryKey;
+    const std::string& endpoint = (useSplitTextRoute || useCloudTransModel) ? ep.transEp    : ep.primaryEp;
+    const std::string& model    = (useSplitTextRoute || useCloudTransModel) ? ep.transModel : ep.primaryModel;
+    const std::string& apiKey   = (useSplitTextRoute || useCloudTransModel) ? ep.transKey   : ep.primaryKey;
     if (endpoint.empty() || model.empty()) {
         res.errorMessage = "AI endpoint/model not configured";
         return res;

@@ -2,6 +2,90 @@
   "schema_version": 1,
   "releases": [
     {
+      "version": "1.2.0",
+      "date": "2026-12-16",
+      "highlights": {
+        "en": [
+          "Added Smart Multi-API Cloud Acceleration for hover lookups (pairing fast Decision API sense selection with a dedicated translation model), automatic Gemini 3.6/3.8 thinking-level negotiation, and non-destructive provider presets that only fill blank model fields",
+          "Accelerated screenshot and Vision pickup with progressive SSE streaming (showing the recognized word and contextual meaning as soon as they arrive), a ~55% slimmer Vision prompt, pre-hold JPEG encoding, and removal of sequential pre-Vision stalls",
+          "Added Streaming Cloud Neural TTS (supporting Gemini streaming TTS and OpenAI-compatible TTS with local disk caching and automatic fallback to system voices) on both Windows and macOS",
+          "Added live-stream and game-chat speaker nickname stripping (even without colons), cleaner inflection-stub dictionary resolution, and improved preposition word alignment"
+        ],
+        "zh-Hans": [
+          "新增云端多 API 智能加速管线（将 Decision API 义项决策与高速翻译模型并行协同），支持 Gemini 3.6/3.8 思考级别自动协商，且点击服务商预设时仅在留空时填充模型名称、不再覆盖自定义配置",
+          "大幅优化截图/视觉取词延迟：新增云端视觉流式增量渲染（单词与语境释义生成即刻显示）、精简约 55% 视觉提示词 Token、前置截图编码至按住阈值之前，并移除串行前置决策阻塞",
+          "新增流式云端神经网络 TTS（支持 Gemini 流式 TTS 与 OpenAI 兼容接口，内置本地磁盘缓存与系统语音自动回退），同时支持 Windows 与 macOS",
+          "新增直播弹幕/游戏聊天发言人昵称与徽章自动剥离（无冒号亦可识别）、优化词典纯变体词条补全，并增强介词词级对齐精度"
+        ],
+        "zh-Hant": [
+          "新增雲端多 API 智慧加速管線（結合 Decision API 義項決策與高速翻譯模型並行協同），支援 Gemini 3.6/3.8 思考層級自動協商，且點擊服務商預設時僅在留空時填入模型名稱、不再覆蓋自訂設定",
+          "大幅最佳化截圖與視覺取詞延遲：新增雲端視覺串流漸進渲染（辨識出的單字與語境釋義即刻顯示）、精簡約 55% 視覺提示詞 Token、前置截圖編碼至按住門檻之前，並移除串行前置阻塞",
+          "新增串流雲端神經網路 TTS（支援 Gemini 串流 TTS 與 OpenAI 相容介面，內建本機磁碟快取與系統語音自動備援），同時支援 Windows 與 macOS",
+          "新增直播聊天室與遊戲對話發言人暱稱自動剝離（無冒號亦可辨識）、改進詞典純變體詞條補全，並提升介系詞詞級對齊準確度"
+        ],
+        "tr": [
+          "Bulut sorguları için Akıllı Çoklu-API Hızlandırma (hızlı Decision API anlam seçimi + ayrı çeviri modeli), otomatik Gemini 3.6/3.8 düşünme seviyesi uyumu ve yalnızca boş model alanlarını dolduran sağlayıcı ön ayarları eklendi",
+          "Ekran görüntüsü ve Vision yakalama gecikmesi, aşamalı SSE akışı (kelime ve bağlamsal anlam hazır olur olmaz gösterim), ~%55 daha kompakt Vision istemi, basılı tutma eşiği öncesi JPEG kodlama ve sıralı ön-Vision beklemelerinin kaldırılmasıyla hızlandırıldı",
+          "Windows ve macOS için yerel disk önbellekli ve sistem sesine otomatik geri dönüşlü Akışlı Bulut Nöral TTS (Gemini akışlı TTS ve OpenAI uyumlu TTS) eklendi",
+          "Canlı yayın ve oyun sohbetlerinde konuşmacı takma adı temizleme (iki nokta olmadan bile), daha temiz çekim eki sözlük çözümlemesi ve geliştirilmiş edat kelime hizalaması eklendi"
+        ],
+        "ja": [
+          "クラウド API のスマート マルチ API 高速化（Decision API による高速な語義選択と翻訳モデルの並列処理）と Gemini 3.6/3.8 の思考レベル自動調整を追加し、プリセット選択時も入力済みのモデル名を上書きしないように改善しました",
+          "スクリーンショット・Vision 読み取りを大幅に高速化しました。プログレッシブ SSE ストリーミング（単語と文脈上の意味を先行表示）、約 55% のプロンプト削減、ホールド前の JPEG エンコード、不要な事前呼び出しの削除を実施しました",
+          "Windows と macOS の両方で、ローカルキャッシュとシステム音声への自動フォールバックを備えたストリーミング クラウド ニューラル TTS（Gemini / OpenAI 互換）を追加しました",
+          "ライブ配信やゲームチャットの発言者ニックネーム自動除去（コロンなし対応）、活用形のみの見出し語補完の改善、前置詞の単語アライメント精度向上を行いました"
+        ],
+        "ko": [
+          "클라우드 호버 조회용 스마트 멀티-API 가속(Decision API 의미 선택 + 고속 번역 모델 병렬 실행), Gemini 3.6/3.8 사고 수준 자동 협상, 비어 있는 모델 칸만 채우는 프리셋 동작을 추가했습니다",
+          "점진적 SSE 스트리밍(인식된 단어와 문맥 의미를 먼저 표시), 약 55% 경량화된 Vision 프롬프트, 홀드 대기 전 JPEG 인코딩, 순차 사전 호출 제거로 스크린샷·Vision 인식 지연을 크게 줄였습니다",
+          "Windows와 macOS 모두에서 로컬 디스크 캐시와 시스템 음성 자동 폴백을 지원하는 스트리밍 클라우드 뉴럴 TTS(Gemini / OpenAI 호환)를 추가했습니다",
+          "라이브 방송·게임 채팅의 화자 닉네임 및 배지 자동 제거(콜론 없는 형식 포함), 굴절형 표제어 사전 보완 개선, 전치사 단어 정렬 정확도 향상을 적용했습니다"
+        ],
+        "es": [
+          "Se añadió aceleración inteligente multi-API en la nube (combinando selección rápida de acepciones con Decision API y un modelo de traducción paralelo), negociación automática del nivel de razonamiento en Gemini 3.6/3.8 y preajustes que solo rellenan campos de modelo vacíos",
+          "Se aceleró la captura visual y de pantalla mediante streaming SSE progresivo (mostrando la palabra y su significado contextual en cuanto llegan), un prompt Vision ~55 % más ligero, codificación JPEG previa al umbral de pulsación y eliminación de esperas secuenciales",
+          "Se incorporó TTS neuronal en la nube con streaming (compatible con Gemini TTS y APIs OpenAI, con caché local en disco y respaldo automático a la voz del sistema) en Windows y macOS",
+          "Se añadió la eliminación automática de apodos de usuarios en chats en directo y juegos (incluso sin dos puntos), mejor resolución de entradas flexionadas del diccionario y alineación mejorada de preposiciones"
+        ],
+        "fr": [
+          "Ajout de l'accélération Cloud multi-API intelligente (combinant sélection rapide de sens via Decision API et modèle de traduction dédié), négociation automatique du niveau de réflexion Gemini 3.6/3.8 et préréglages ne remplissant que les champs de modèle vides",
+          "Accélération de la capture visuelle grâce au streaming SSE progressif (affichage immédiat du mot reconnu et du sens contextuel), réduction d'environ 55 % des jetons du prompt Vision, encodage JPEG anticipé et suppression des attentes séquentielles",
+          "Ajout de la synthèse vocale neuronale Cloud en streaming (Gemini TTS et API compatibles OpenAI, avec cache disque local et bascule automatique vers la voix système) sur Windows et macOS",
+          "Ajout du filtrage automatique des pseudos dans les chats de streams et de jeux (même sans deux-points), résolution améliorée des formes fléchies et alignement affiné des prépositions"
+        ],
+        "de": [
+          "Intelligente Multi-API-Cloud-Beschleunigung für Hover-Abfragen (schnelle Decision-API-Bedeutungsauswahl parallel zum Übersetzungsmodell), automatische Gemini-3.6/3.8-Thinking-Level-Aushandlung und Anbieter-Presets, die nur leere Modellfelder ausfüllen",
+          "Screenshot- und Vision-Erkennung stark beschleunigt: progressives SSE-Streaming (Wort und Kontextbedeutung erscheinen sofort), ~55 % kompakterer Vision-Prompt, JPEG-Kodierung vor der Halte-Schwelle und Wegfall sequenzieller Vorab-Aufrufe",
+          "Streaming-Cloud-Neural-TTS (Gemini-Streaming-TTS und OpenAI-kompatible Endpunkte mit lokalem Festplatten-Cache und automatischem Fallback auf Systemstimmen) für Windows und macOS hinzugefügt",
+          "Automatische Entfernung von Sprecher-Spitznamen in Livestream- und Game-Chats (auch ohne Doppelpunkt), sauberere Auflösung von Flexions-Kurzeinträgen und präzisere Präpositions-Wortzuordnung"
+        ],
+        "ru": [
+          "Добавлено умное мульти-API ускорение в облаке (параллельный выбор значения через Decision API и быстрая модель перевода), автоподбор уровня размышления для Gemini 3.6/3.8 и пресеты провайдеров, заполняющие только пустые поля моделей",
+          "Ускорено распознавание скриншотов и Vision: добавлен прогрессивный SSE-стриминг (слово и контекстное значение появляются сразу), промпт Vision сокращён примерно на 55 %, JPEG кодируется заранее, а последовательные задержки до Vision устранены",
+          "Добавлен потоковый облачный нейросетевой TTS (Gemini streaming TTS и OpenAI-совместимые API с локальным дисковым кэшем и автоматическим откатом на системный голос) для Windows и macOS",
+          "Добавлено автоматическое удаление ников и бейджей спикеров в чатах стримов и игр (даже без двоеточия), улучшено раскрытие словарных форм склонений и выравнивание предлогов"
+        ],
+        "ar": [
+          "إضافة تسريع سحابي ذكي متعدد الواجهات للالتقاط بالتمرير (يدمج اختيار المعنى عبر Decision API مع نموذج ترجمة سريع بالتوازي)، وتفاوض تلقائي لمستوى التفكير في نماذج Gemini 3.6/3.8، وإعدادات مسبقة لا تستبدل أسماء النماذج المخصصة",
+          "تسريع الالتقاط البصري ولقطات الشاشة عبر البث التدريجي SSE (عرض الكلمة والمعنى السياقي فور وصولهما)، وتقليص موجه الرؤية بنحو 55%، وترميز الصور مسبقاً، وإزالة الانتظار التسلسلي قبل الرؤية",
+          "إضافة النطق العصبي السحابي بالبث المباشر (يدعم Gemini TTS والواجهات المتوافقة مع OpenAI مع تخزين مؤقت محلي وعودة تلقائية لصوت النظام) على Windows وmacOS",
+          "إضافة إزالة تلقائية لأسماء المتحدثين وشاراتهم في دردشات البث المباشر والألعاب (حتى دون نقطتين)، وتحسين معالجة مداخل التصريف في القاموس ومحاذاة حروف الجر"
+        ],
+        "pt": [
+          "Adicionada aceleração inteligente multi-API na nuvem (combinando seleção rápida de sentido via Decision API com um modelo de tradução paralelo), negociação automática do nível de raciocínio no Gemini 3.6/3.8 e predefinições que só preenchem campos de modelo em branco",
+          "Acelerada a captura visual e de tela com streaming SSE progressivo (exibindo a palavra e o sentido contextual assim que chegam), prompt Vision ~55% menor, codificação JPEG antes do tempo de retenção e remoção de esperas sequenciais",
+          "Adicionado TTS neural na nuvem via streaming (compatível com Gemini TTS e APIs OpenAI, com cache local em disco e fallback automático para a voz do sistema) no Windows e macOS",
+          "Adicionada remoção automática de apelidos de usuários em chats de lives e jogos (mesmo sem dois-pontos), melhor resolução de verbetes flexionados no dicionário e alinhamento aprimorado de preposições"
+        ],
+        "it": [
+          "Aggiunta l'accelerazione Cloud multi-API intelligente (che abbina la scelta rapida del significato tramite Decision API a un modello di traduzione parallelo), negoziazione automatica del livello di ragionamento per Gemini 3.6/3.8 e preset che compilano solo i campi modello vuoti",
+          "Velocizzata l'acquisizione visiva con streaming SSE progressivo (mostrando subito la parola riconosciuta e il significato contestuale), prompt Vision ridotto di circa il 55%, codifica JPEG anticipata ed eliminazione delle attese sequenziali pre-Vision",
+          "Aggiunto TTS neurale Cloud in streaming (supporto per Gemini TTS e API compatibili con OpenAI, con cache locale su disco e fallback automatico alla voce di sistema) su Windows e macOS",
+          "Aggiunta la rimozione automatica dei nickname degli utenti nelle chat di live streaming e giochi (anche senza due punti), risoluzione migliorata delle forme flesse del dizionario e allineamento più preciso delle preposizioni"
+        ]
+      }
+    },
+    {
       "version": "1.1.0",
       "date": "2026-12-15",
       "highlights": {
