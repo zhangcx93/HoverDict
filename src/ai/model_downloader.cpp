@@ -201,6 +201,14 @@ void ModelManager::setProgressObserver(ProgressObserver onUpdate) {
     dlSlot_.setObserver(std::move(onUpdate));
 }
 
+uint64_t ModelManager::addProgressObserver(ProgressObserver onUpdate) {
+    return dlSlot_.addObserver(std::move(onUpdate));
+}
+
+void ModelManager::removeProgressObserver(uint64_t token) {
+    dlSlot_.removeObserver(token);
+}
+
 void ModelManager::cancelDownload() {
     dlSlot_.cancelAndJoin();
 }

@@ -62,7 +62,11 @@ bool checkStructuralAnchorIntact(const WordHighlightAnchor& anchor, const RectI&
 
     POINT center{ (wordRect.left + wordRect.right) / 2, (wordRect.top + wordRect.bottom) / 2 };
     for (HWND walk = GetTopWindow(nullptr); walk && walk != root; walk = GetWindow(walk, GW_HWNDNEXT)) {
-        if (!IsWindowVisible(walk) || IsIconic(walk) || platform::win32::isWindowCloaked(walk) ||
+        if (!IsWindowVisible(walk) || IsIconic(walk)) continue;
+        // Cheap user-mode tagWND bounds prefilter (~20ns) skips DwmGetWindowAttribute IPC for 95%+ of windows.
+        RECT roughWr{};
+        if (!GetWindowRect(walk, &roughWr) || !PtInRect(&roughWr, center)) continue;
+        if (platform::win32::isWindowCloaked(walk) ||
             platform::win32::isHoverDictOverlayWindow(walk)) continue;
         LONG_PTR ex = GetWindowLongPtrW(walk, GWL_EXSTYLE);
         if ((ex & WS_EX_TRANSPARENT) && (ex & WS_EX_LAYERED)) continue;

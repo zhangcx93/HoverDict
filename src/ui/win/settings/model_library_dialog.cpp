@@ -15,7 +15,7 @@ ModelLibraryDialog::~ModelLibraryDialog() {
 }
 
 void ModelLibraryDialog::waitForBackgroundTasks() {
-    if (deleteThread_.joinable()) deleteThread_.join();
+    asyncTasks_.joinAll();
 }
 
 void ModelLibraryDialog::selectSubTabForQa(int subTab) {
@@ -72,8 +72,9 @@ bool ModelLibraryDialog::show(HINSTANCE hInst,
     if (ok && mailbox_) {
         mailbox_->attach(hwnd_);
         if (modelMgr_) {
+            if (modelObsToken_ != 0) modelMgr_->removeProgressObserver(modelObsToken_);
             auto mb = mailbox_;
-            modelMgr_->setProgressObserver([mb](const DownloadStateSnapshot& snap) {
+            modelObsToken_ = modelMgr_->addProgressObserver([mb](const DownloadStateSnapshot& snap) {
                 AsyncMsg m;
                 m.type = AsyncMsg::Type::DownloadUpdate;
                 m.ok = snap.ok;
@@ -117,7 +118,10 @@ void ModelLibraryDialog::onCreateControls() {
 void ModelLibraryDialog::onDestroyControls() {
     if (manualDlg_) { manualDlg_->close(); manualDlg_.reset(); }
     if (deleteDlg_) { deleteDlg_->close(); deleteDlg_.reset(); }
-    if (modelMgr_) modelMgr_->setProgressObserver(nullptr);
+    if (modelMgr_ && modelObsToken_ != 0) {
+        modelMgr_->removeProgressObserver(modelObsToken_);
+        modelObsToken_ = 0;
+    }
     if (mailbox_) { mailbox_->cancel(); mailbox_.reset(); }
     edMarketQuery_ = nullptr;
 }
@@ -153,7 +157,7 @@ void ModelLibraryDialog::openConfirmDeleteDialog(const InstalledModel& model) {
         hInst_, hwnd_, dark_, model,
         [this, model](bool deleteFilesOnDisk, std::string& outErr) -> bool {
             if (!modelMgr_) { outErr = "Model manager unavailable"; return false; }
-            if (deleteBusy_.load(std::memory_order_acquire)) {
+            if (deleteBusy_->load(std::memory_order_acquire)) {
                 outErr = "Another model deletion is already in progress";
                 return false;
             }
@@ -164,22 +168,22 @@ void ModelLibraryDialog::openConfirmDeleteDialog(const InstalledModel& model) {
 }
 
 void ModelLibraryDialog::startAsyncModelDelete(const InstalledModel& model, bool deleteFilesOnDisk) {
-    if (!modelMgr_ || deleteBusy_.exchange(true, std::memory_order_acq_rel)) return;
-    if (deleteThread_.joinable()) deleteThread_.join();
+    if (!modelMgr_ || deleteBusy_->exchange(true, std::memory_order_acq_rel)) return;
     noticeText_ = trFmtW(uiLang_, StrId::SetFooterRemovingFmt, utf8ToWide(model.displayName));
     noticeKind_ = 1;
     if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
 
     auto mb = mailbox_;
+    auto busyFlag = deleteBusy_;
     ModelManager* mgr = modelMgr_;
     auto beforeDel = onBeforeDelete_;
     auto bgDelDone = onBackgroundDeleteDone_;
-    deleteThread_ = std::thread([this, mb, mgr, beforeDel, bgDelDone, model, deleteFilesOnDisk]() {
+    asyncTasks_.spawn([mb, busyFlag, mgr, beforeDel, bgDelDone, model, deleteFilesOnDisk]() {
         if (beforeDel) beforeDel(model);
         uint64_t freed = 0;
         std::string err;
         bool ok = mgr->deleteModel(model.id, deleteFilesOnDisk, &freed, err);
-        deleteBusy_.store(false, std::memory_order_release);
+        busyFlag->store(false, std::memory_order_release);
         if (!mb || mb->isCancelled()) {
             if (ok && bgDelDone) bgDelDone(model.id);
             return;
@@ -232,18 +236,20 @@ void ModelLibraryDialog::startMarketLookup() {
     if (!mb) return;
     std::string hfBase = hfMirrorUrl_, hfTok = hfToken_;
     UiLang langSnap = uiLang_;
-    std::thread([mb, repoOrQuery, hfBase, hfTok, langSnap]() {
+    const uint64_t reqGen = ++marketReqGen_;
+    asyncTasks_.spawn([mb, repoOrQuery, hfBase, hfTok, langSnap, reqGen]() {
         std::vector<MarketSearchHit> hits;
         std::string err;
         bool ok = ModelManager::searchMarketRepos(repoOrQuery, hfBase, hfTok, hits, err, mb->cancelFlag());
         if (mb->isCancelled()) return;
         AsyncMsg m;
         m.type = AsyncMsg::Type::MarketSearch;
+        m.reqGen = reqGen;
         m.ok = ok;
         m.text = ok ? wideToUtf8(trFmtW(langSnap, StrId::SetMarketFoundReposFmt, std::to_wstring(hits.size()))) : err;
         m.searchHits = std::move(hits);
         mb->post(std::move(m));
-    }).detach();
+    });
 }
 
 void ModelLibraryDialog::startMarketInspect(const std::string& repoId, const std::string& quantHint) {
@@ -258,16 +264,18 @@ void ModelLibraryDialog::startMarketInspect(const std::string& repoId, const std
     if (!mb) return;
     std::string hfBase = hfMirrorUrl_, hfTok = hfToken_;
     UiLang langSnap = uiLang_;
-    std::thread([mb, repoId, quantHint, hfBase, hfTok, langSnap]() {
+    const uint64_t reqGen = ++marketReqGen_;
+    asyncTasks_.spawn([mb, repoId, quantHint, hfBase, hfTok, langSnap, reqGen]() {
         MarketRepoInspect insp = ModelManager::inspectMarketRepo(repoId, quantHint, hfBase, hfTok, mb->cancelFlag());
         if (mb->isCancelled()) return;
         AsyncMsg m;
         m.type = AsyncMsg::Type::MarketInspect;
+        m.reqGen = reqGen;
         m.ok = insp.ok;
         m.text = insp.ok ? wideToUtf8(trFmtW(langSnap, StrId::SetMarketFoundQuantsFmt, std::to_wstring(insp.modelFiles.size()))) : insp.error;
         m.inspect = std::move(insp);
         mb->post(std::move(m));
-    }).detach();
+    });
 }
 
 void ModelLibraryDialog::startMarketDownload() {
@@ -392,6 +400,7 @@ void ModelLibraryDialog::onAsyncWake() {
     for (auto& m : batch) {
         switch (m.type) {
             case AsyncMsg::Type::MarketSearch:
+                if (m.reqGen != 0 && m.reqGen != marketReqGen_) break;
                 marketBusy_ = false;
                 marketSearchHits_ = std::move(m.searchHits);
                 marketStatus_ = utf8ToWide(m.text);
@@ -400,6 +409,7 @@ void ModelLibraryDialog::onAsyncWake() {
                 break;
 
             case AsyncMsg::Type::MarketInspect:
+                if (m.reqGen != 0 && m.reqGen != marketReqGen_) break;
                 marketBusy_ = false;
                 marketInspect_ = std::move(m.inspect);
                 selectedQuantIdx_ = std::max(0, marketInspect_.defaultModelIdx);

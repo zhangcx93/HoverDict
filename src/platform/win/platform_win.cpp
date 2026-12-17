@@ -8,8 +8,10 @@
 #include <shlobj.h>
 
 #include <chrono>
+#include <mutex>
 #include <share.h>
 #include <thread>
+#include <vector>
 
 namespace hoverdict {
 namespace platform {
@@ -173,11 +175,7 @@ std::vector<std::string> detectSystemNpuDevices() {
     return names;
 }
 
-TouchpadCapabilities detectTouchpadCapabilities() {
-    TouchpadCapabilities caps{};
-
-    // 1) Primary: enumerate HID Raw Input devices for a Windows Precision Touchpad
-    //    (HID Usage Page 0x0D Digitizer, Usage 0x05 Touch Pad).
+bool hasPrecisionTouchpadRawInput() {
     UINT numDevices = 0;
     if (GetRawInputDeviceList(nullptr, &numDevices, sizeof(RAWINPUTDEVICELIST)) == 0 && numDevices > 0) {
         std::vector<RAWINPUTDEVICELIST> list(numDevices);
@@ -190,18 +188,20 @@ TouchpadCapabilities detectTouchpadCapabilities() {
                 if (GetRawInputDeviceInfoW(list[i].hDevice, RIDI_DEVICEINFO, &info, &cb) != static_cast<UINT>(-1) &&
                     info.dwType == RIM_TYPEHID &&
                     info.hid.usUsagePage == 0x0D && info.hid.usUsage == 0x05) {
-                    caps.hasTouchpad = true;
-                    caps.supportsThreeFingerTap = true;
-                    return caps;
+                    return true;
                 }
             }
         }
     }
+    return false;
+}
 
-    // 2) Fallback: detect legacy non-Precision laptop touchpads (Synaptics / ELAN / ClickPad)
-    //    present under the Mouse device class.
-    HDEVINFO hDevInfo = SetupDiGetClassDevsW(&kGuidDevClassMouse, nullptr, nullptr, DIGCF_PRESENT);
-    if (hDevInfo != INVALID_HANDLE_VALUE) {
+bool hasLegacyTouchpadCached() {
+    static std::once_flag sOnce;
+    static bool sHasLegacy = false;
+    std::call_once(sOnce, []() {
+        HDEVINFO hDevInfo = SetupDiGetClassDevsW(&kGuidDevClassMouse, nullptr, nullptr, DIGCF_PRESENT);
+        if (hDevInfo == INVALID_HANDLE_VALUE) return;
         SP_DEVINFO_DATA devData{};
         devData.cbSize = sizeof(devData);
         for (DWORD i = 0; SetupDiEnumDeviceInfo(hDevInfo, i, &devData); ++i) {
@@ -220,12 +220,20 @@ TouchpadCapabilities detectTouchpadCapabilities() {
                        low.find("elan") != std::string::npos;
             };
             if (checkProp(SPDRP_FRIENDLYNAME) || checkProp(SPDRP_DEVICEDESC)) {
-                caps.hasTouchpad = true;
-                caps.supportsThreeFingerTap = true;
+                sHasLegacy = true;
                 break;
             }
         }
         SetupDiDestroyDeviceInfoList(hDevInfo);
+    });
+    return sHasLegacy;
+}
+
+TouchpadCapabilities detectTouchpadCapabilities() {
+    TouchpadCapabilities caps{};
+    if (hasPrecisionTouchpadRawInput() || hasLegacyTouchpadCached()) {
+        caps.hasTouchpad = true;
+        caps.supportsThreeFingerTap = true;
     }
     return caps;
 }

@@ -31,6 +31,8 @@ SettingsWindow::~SettingsWindow() {
 
 void SettingsWindow::waitForBackgroundTasks() {
     if (modelLibDlg_) modelLibDlg_->waitForBackgroundTasks();
+    if (dictDlg_) dictDlg_->waitForBackgroundTasks();
+    asyncTasks_.joinAll();
 }
 
 HWND SettingsWindow::modelLibraryDialogHwnd() const { return modelLibDlg_ ? modelLibDlg_->hwnd() : nullptr; }
@@ -38,15 +40,21 @@ float SettingsWindow::modelLibraryDialogDpiScaleForQa() const { return modelLibD
 HWND SettingsWindow::dictCatalogDialogHwnd() const { return dictDlg_ ? dictDlg_->hwnd() : nullptr; }
 
 void SettingsWindow::closeAllChildDialogs() {
-    if (modelLibDlg_) { modelLibDlg_->close(); modelLibDlg_.reset(); }
-    if (dictDlg_) { dictDlg_->close(); dictDlg_.reset(); }
+    if (modelLibDlg_) {
+        modelLibDlg_->close();
+        asyncTasks_.adoptFrom(modelLibDlg_->taskGroup());
+        modelLibDlg_.reset();
+    }
+    if (dictDlg_) {
+        dictDlg_->close();
+        asyncTasks_.adoptFrom(dictDlg_->taskGroup());
+        dictDlg_.reset();
+    }
 }
 
 void SettingsWindow::close() {
     closeAllChildDialogs();
-    if (modelMgr_) modelMgr_->setProgressObserver(nullptr);
-    if (dictDownloader_) dictDownloader_->setProgressObserver(nullptr);
-    if (updateMgr_) updateMgr_->setObserver(nullptr);
+    detachAllObservers();
     if (mailbox_) { mailbox_->cancel(); mailbox_.reset(); }
     if (hwnd_) { DestroyWindow(hwnd_); hwnd_ = nullptr; }
     surface_.releaseBackBuffer();
@@ -81,7 +89,11 @@ void SettingsWindow::selectProviderForQa(int providerIndex) {
 
 void SettingsWindow::openModelLibraryModalForQa(bool open) {
     if (open) openModelLibraryDialog();
-    else if (modelLibDlg_) { modelLibDlg_->close(); modelLibDlg_.reset(); }
+    else if (modelLibDlg_) {
+        modelLibDlg_->close();
+        asyncTasks_.adoptFrom(modelLibDlg_->taskGroup());
+        modelLibDlg_.reset();
+    }
 }
 
 void SettingsWindow::selectModelLibrarySubTabForQa(int subTab) {
@@ -92,7 +104,11 @@ void SettingsWindow::selectModelLibrarySubTabForQa(int subTab) {
 
 void SettingsWindow::openDictCatalogModalForQa(bool open) {
     if (open) openDictCatalogDialog();
-    else if (dictDlg_) { dictDlg_->close(); dictDlg_.reset(); }
+    else if (dictDlg_) {
+        dictDlg_->close();
+        asyncTasks_.adoptFrom(dictDlg_->taskGroup());
+        dictDlg_.reset();
+    }
 }
 
 bool SettingsWindow::clickSaveForQa() {
@@ -608,7 +624,11 @@ LRESULT SettingsWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 { aiLay_.fExtApiKey.control, edExtApiKey_ },
                 { aiLay_.fCloudEndpoint.control, edCloudEndpoint_ },
                 { aiLay_.fCloudModel.control, edCloudModel_ },
-                { aiLay_.fCloudApiKey.control, edCloudApiKey_ }
+                { aiLay_.fCloudApiKey.control, edCloudApiKey_ },
+                { aiLay_.fCloudTransModel.control, edCloudTransModel_ },
+                { aiLay_.fCloudDecisionModel.control, edCloudDecisionModel_ },
+                { langLay_.fTtsCloudModel.control, edTtsCloudModel_ },
+                { langLay_.fTtsCloudVoice.control, edTtsCloudVoice_ }
             }, x, ys);
             return 0;
         }
@@ -634,8 +654,7 @@ LRESULT SettingsWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_DESTROY:
             closeAllChildDialogs();
-            if (modelMgr_) modelMgr_->setProgressObserver(nullptr);
-            if (dictDownloader_) dictDownloader_->setProgressObserver(nullptr);
+            detachAllObservers();
             if (mailbox_) { mailbox_->cancel(); mailbox_.reset(); }
             destroyEditControls();
             hwnd_ = nullptr;

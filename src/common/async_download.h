@@ -1,10 +1,12 @@
 #pragma once
 
 #include <atomic>
+#include <cstdint>
 #include <functional>
 #include <mutex>
 #include <thread>
 #include <utility>
+#include <vector>
 
 namespace hoverdict {
 
@@ -20,6 +22,25 @@ public:
     void setObserver(Observer cb) {
         std::lock_guard<std::mutex> lk(mu_);
         observer_ = std::move(cb);
+    }
+
+    uint64_t addObserver(Observer cb) {
+        if (!cb) return 0;
+        std::lock_guard<std::mutex> lk(mu_);
+        uint64_t id = ++nextObserverId_;
+        extraObservers_.push_back({ id, std::move(cb) });
+        return id;
+    }
+
+    void removeObserver(uint64_t id) {
+        if (id == 0) return;
+        std::lock_guard<std::mutex> lk(mu_);
+        for (size_t i = 0; i < extraObservers_.size(); ++i) {
+            if (extraObservers_[i].first == id) {
+                extraObservers_.erase(extraObservers_.begin() + static_cast<std::ptrdiff_t>(i));
+                return;
+            }
+        }
     }
 
     Snapshot snapshot() const {
@@ -61,15 +82,17 @@ public:
     template <typename MutateFn>
     void update(MutateFn&& mutate, bool emit = true) {
         Snapshot snap;
-        Observer cb;
+        std::vector<Observer> cbs;
         {
             std::lock_guard<std::mutex> lk(mu_);
             mutate(state_);
             if (!emit) return;
             snap = state_;
-            cb = observer_;
+            collectObserversLocked(cbs);
         }
-        if (cb) cb(snap);
+        for (auto& cb : cbs) {
+            if (cb) cb(snap);
+        }
     }
 
     void requestCancel() {
@@ -90,19 +113,32 @@ public:
 
     void notify() {
         Snapshot snap;
-        Observer cb;
+        std::vector<Observer> cbs;
         {
             std::lock_guard<std::mutex> lk(mu_);
             snap = state_;
-            cb = observer_;
+            collectObserversLocked(cbs);
         }
-        if (cb) cb(snap);
+        for (auto& cb : cbs) {
+            if (cb) cb(snap);
+        }
     }
 
 private:
+    void collectObserversLocked(std::vector<Observer>& out) const {
+        out.clear();
+        out.reserve((observer_ ? 1 : 0) + extraObservers_.size());
+        if (observer_) out.push_back(observer_);
+        for (const auto& kv : extraObservers_) {
+            if (kv.second) out.push_back(kv.second);
+        }
+    }
+
     mutable std::mutex mu_;
     Snapshot state_;
     Observer observer_;
+    uint64_t nextObserverId_ = 0;
+    std::vector<std::pair<uint64_t, Observer>> extraObservers_;
     std::atomic<bool> cancelFlag_{ false };
     std::thread worker_;
 };

@@ -90,6 +90,7 @@ private:
     struct PillSnapshot {
         uint64_t id = 0;
         std::wstring label;
+        float widthDip = 0.0f;
     };
 
     struct HistPillHit {

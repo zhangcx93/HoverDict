@@ -173,6 +173,8 @@ public:
                              ProgressObserver onUpdate = nullptr);
 
     void setProgressObserver(ProgressObserver onUpdate);
+    uint64_t addProgressObserver(ProgressObserver onUpdate);
+    void removeProgressObserver(uint64_t token);
     void cancelDownload();
     DownloadStateSnapshot downloadState() const;
     bool isDownloading() const;

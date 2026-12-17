@@ -936,7 +936,7 @@ struct MacOnboardingWindow::Impl {
         owner->aiStatusLbl.stringValue = hoverdict::macui::nsFromUtf8(
             hoverdict::trUtf8(lang, hoverdict::StrId::SetStatusScanningExt));
     }
-    std::thread([owner, token]() {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         auto det = hoverdict::LocalRuntimeManager::probeExternalServers();
         dispatch_async(dispatch_get_main_queue(), ^{
             if (!token->load(std::memory_order_acquire) || !owner->aiStatusLbl) return;
@@ -956,7 +956,7 @@ struct MacOnboardingWindow::Impl {
                     hoverdict::trUtf8(l, hoverdict::StrId::SetStatusNoExtFound));
             }
         });
-    }).detach();
+    });
 }
 
 - (void)onChooseOfflineOnly:(id)sender {

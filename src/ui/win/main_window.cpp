@@ -174,16 +174,27 @@ std::wstring MainWindow::formatHoverPillText() const {
 }
 
 void MainWindow::syncHistoryPills() {
-    pillSnapshots_.clear();
     if (!cfg_.historyEnabled || !history_ || history_->empty()) {
+        pillSnapshots_.clear();
         historyScrollX_ = 0.0f;
         historyMaxScrollX_ = 0.0f;
         return;
     }
+    std::unordered_map<uint64_t, PillSnapshot> prevById;
+    prevById.reserve(pillSnapshots_.size());
+    for (auto& old : pillSnapshots_) prevById.emplace(old.id, std::move(old));
+
+    pillSnapshots_.clear();
     const auto& items = history_->items();
     pillSnapshots_.reserve(items.size());
     for (const auto& it : items) {
-        pillSnapshots_.push_back({ it.id, utf8ToWide(it.query) });
+        std::wstring lbl = utf8ToWide(it.query);
+        float cachedW = 0.0f;
+        auto pit = prevById.find(it.id);
+        if (pit != prevById.end() && pit->second.label == lbl) {
+            cachedW = pit->second.widthDip;
+        }
+        pillSnapshots_.push_back({ it.id, std::move(lbl), cachedW });
     }
 }
 

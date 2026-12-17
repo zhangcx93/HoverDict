@@ -212,7 +212,13 @@ private:
     LookupHistoryStore history_;
     LookupOrchestrator lookup_;
 
+    struct HistorySaveJob {
+        std::string path;
+        std::vector<LookupHistoryItem> items;
+    };
+
     LatestSlotWorker<MainAiJob> mainAiWorker_;
+    LatestSlotWorker<HistorySaveJob> historySaveWorker_;
     std::mutex mainCancelMu_;
     std::shared_ptr<std::atomic<bool>> mainCancel_;
     BoundedTaskWorker bgWorker_{ 32 };

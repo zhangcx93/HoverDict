@@ -191,12 +191,23 @@ void AppServices::startWorkers() {
                 payload->hasCorrectedDict = true;
                 payload->headwordReplaced = true;
                 payload->correctedDict = std::move(typoRes.correctedDict);
+            } else if (payload->result.ok && !payload->result.word.empty() &&
+                       payload->result.word.find(' ') == std::string::npos) {
+                payload->enrichedHistoryDict = dictMgr_.lookup(payload->result.word);
+                applyAiDictionaryGaps(payload->enrichedHistoryDict, payload->result, job.cfgSnap.targetLanguage,
+                                      [this](const std::string& w) { return dictMgr_.lookup(w); });
+                payload->hasEnrichedHistoryDict = true;
             }
             UiEvent ev;
             ev.kind = UiEvent::Kind::MainAiResult;
             ev.ai = std::move(payload);
             emitUiEvent(std::move(ev));
         }
+    });
+    historySaveWorker_.start([](HistorySaveJob& job, const std::atomic<bool>&) {
+        if (job.path.empty()) return;
+        JsonValue snap = LookupHistoryStore::serializeItemsToJson(job.items);
+        LookupHistoryStore::saveJsonSnapshotAtomic(job.path, snap);
     });
     bgWorker_.start();
     runtimeWorker_.start([](BoundedTaskWorker::Task& task, const std::atomic<bool>& stop) {
@@ -211,6 +222,7 @@ void AppServices::stopWorkers() {
     cjkGlyphMatcher_.stop();
     lookup_.stop();
     mainAiWorker_.stop();
+    historySaveWorker_.flushAndStop();
     bgWorker_.stop();
     runtimeWorker_.stop();
 }
@@ -250,11 +262,13 @@ void AppServices::initHistoryPath(std::string pathUtf8, bool loadExisting) {
 
 void AppServices::saveHistoryAsync() {
     if (!historyEnabled_ || historyPath_.empty()) return;
-    JsonValue snap = history_.serializeToJson();
-    std::string path = historyPath_;
-    bgWorker_.submit([path = std::move(path), snap = std::move(snap)](const std::atomic<bool>&) {
-        LookupHistoryStore::saveJsonSnapshotAtomic(path, snap);
-    });
+    HistorySaveJob job{ historyPath_, history_.snapshotItems() };
+    if (!historySaveWorker_.isRunning()) {
+        JsonValue snap = LookupHistoryStore::serializeItemsToJson(job.items);
+        LookupHistoryStore::saveJsonSnapshotAtomic(job.path, snap);
+        return;
+    }
+    historySaveWorker_.submit(std::move(job));
 }
 
 uint64_t AppServices::recordManualSearch(uint64_t reqId, const std::string& query, bool isSentence,
@@ -527,17 +541,8 @@ void AppServices::dispatchUiEvent(UiEvent ev, const AppConfig& cfg, const UiDisp
             break;
         case UiEvent::Kind::MainAiResult:
             if (ev.ai) {
-                DictEntry updatedDict;
-                const DictEntry* updatedPtr = nullptr;
-                if (ev.ai->hasCorrectedDict) {
-                    updatedPtr = &ev.ai->correctedDict;
-                } else if (ev.ai->result.ok && !ev.ai->result.word.empty() &&
-                           ev.ai->result.word.find(' ') == std::string::npos) {
-                    updatedDict = dictMgr_.lookup(ev.ai->result.word);
-                    applyAiDictionaryGaps(updatedDict, ev.ai->result, cfg.targetLanguage,
-                                          [this](const std::string& w) { return dictMgr_.lookup(w); });
-                    updatedPtr = &updatedDict;
-                }
+                const DictEntry* updatedPtr = ev.ai->hasCorrectedDict ? &ev.ai->correctedDict
+                    : (ev.ai->hasEnrichedHistoryDict ? &ev.ai->enrichedHistoryDict : nullptr);
                 uint64_t resolvedHistId = 0;
                 if (cfg.historyEnabled && historyEnabled_) {
                     resolvedHistId = history_.updateManualAi(ev.ai->requestId, ev.ai->result, updatedPtr, cfg.targetLanguage);

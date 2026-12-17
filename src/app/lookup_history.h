@@ -130,10 +130,12 @@ public:
 
     const LookupHistoryItem* findById(uint64_t id) const;
     const std::vector<LookupHistoryItem>& items() const { return items_; }
+    std::vector<LookupHistoryItem> snapshotItems() const { return items_; }
     size_t size() const { return items_.size(); }
     bool empty() const { return items_.empty(); }
 
     // Serialization / persistence (atomic temp-file write safe for background worker)
+    static JsonValue serializeItemsToJson(const std::vector<LookupHistoryItem>& items);
     JsonValue serializeToJson() const;
     bool deserializeFromJson(const JsonValue& root);
     bool loadFromFile(const std::string& pathUtf8);

@@ -288,9 +288,14 @@ bool SettingsWindow::handleAboutAction(const ClickTarget& ct) {
 }
 
 void SettingsWindow::rebindUpdateManagerObserver() {
-    if (!updateMgr_ || !mailbox_) return;
+    if (!updateMgr_) return;
+    if (updateObsToken_ != 0) {
+        updateMgr_->removeObserver(updateObsToken_);
+        updateObsToken_ = 0;
+    }
+    if (!mailbox_) return;
     auto mb = mailbox_;
-    updateMgr_->setObserver([mb](const UpdateSnapshot& snap) {
+    updateObsToken_ = updateMgr_->addObserver([mb](const UpdateSnapshot& snap) {
         AsyncMsg m;
         m.type = AsyncMsg::Type::UpdateState;
         m.ok = (snap.phase != UpdatePhase::Error);

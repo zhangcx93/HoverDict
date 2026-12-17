@@ -35,6 +35,8 @@ struct AiPayload {
     bool hasCorrectedDict = false;
     bool headwordReplaced = false; // True only when the headword itself changed (controls TTS re-read)
     DictEntry correctedDict;
+    bool hasEnrichedHistoryDict = false; // Precomputed off-UI-thread dict entry for MainAiResult history persistence
+    DictEntry enrichedHistoryDict;
 
     // Set when offline OCR missed (Vision fallback detected the word) or when AI expanded/corrected
     // the word into a meaningfully different span so the on-screen word highlight updates accordingly.

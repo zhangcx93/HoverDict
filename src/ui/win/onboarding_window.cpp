@@ -93,8 +93,9 @@ bool OnboardingWindow::show(HINSTANCE hInst, const AppConfig& currentCfg,
 
     rebindDictDownloaderObserver();
     if (modelManager_) {
+        if (modelObsToken_ != 0) modelManager_->removeProgressObserver(modelObsToken_);
         HWND target = hwnd_;
-        modelManager_->setProgressObserver([target](const DownloadStateSnapshot&) {
+        modelObsToken_ = modelManager_->addProgressObserver([target](const DownloadStateSnapshot&) {
             if (IsWindow(target)) PostMessageW(target, WM_APP_ONB_MODEL_PROGRESS, 0, 0);
         });
     }
@@ -107,8 +108,14 @@ bool OnboardingWindow::show(HINSTANCE hInst, const AppConfig& currentCfg,
 
 void OnboardingWindow::close() {
     if (dictDlg_) { dictDlg_->close(); dictDlg_.reset(); }
-    if (dictDownloader_) dictDownloader_->setProgressObserver(nullptr);
-    if (modelManager_) modelManager_->setProgressObserver(nullptr);
+    if (dictDownloader_ && dictObsToken_ != 0) {
+        dictDownloader_->removeProgressObserver(dictObsToken_);
+        dictObsToken_ = 0;
+    }
+    if (modelManager_ && modelObsToken_ != 0) {
+        modelManager_->removeProgressObserver(modelObsToken_);
+        modelObsToken_ = 0;
+    }
     if (hwnd_ && IsWindow(hwnd_)) DestroyWindow(hwnd_);
     hwnd_ = nullptr;
     appIcons_.reset();
@@ -116,9 +123,14 @@ void OnboardingWindow::close() {
 }
 
 void OnboardingWindow::rebindDictDownloaderObserver() {
-    if (!dictDownloader_ || !hwnd_) return;
+    if (!dictDownloader_) return;
+    if (dictObsToken_ != 0) {
+        dictDownloader_->removeProgressObserver(dictObsToken_);
+        dictObsToken_ = 0;
+    }
+    if (!hwnd_) return;
     HWND target = hwnd_;
-    dictDownloader_->setProgressObserver([target](const DictDownloadSnapshot&) {
+    dictObsToken_ = dictDownloader_->addProgressObserver([target](const DictDownloadSnapshot&) {
         if (IsWindow(target)) PostMessageW(target, WM_APP_ONB_DICT_PROGRESS, 0, 0);
     });
 }
@@ -448,7 +460,17 @@ LRESULT OnboardingWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) 
             }
             break;
         case WM_CLOSE: finishWizard(false); return 0;
-        case WM_DESTROY: hwnd_ = nullptr; return 0;
+        case WM_DESTROY:
+            if (dictDownloader_ && dictObsToken_ != 0) {
+                dictDownloader_->removeProgressObserver(dictObsToken_);
+                dictObsToken_ = 0;
+            }
+            if (modelManager_ && modelObsToken_ != 0) {
+                modelManager_->removeProgressObserver(modelObsToken_);
+                modelObsToken_ = 0;
+            }
+            hwnd_ = nullptr;
+            return 0;
         default: break;
     }
     return DefWindowProcW(hwnd_, msg, wParam, lParam);

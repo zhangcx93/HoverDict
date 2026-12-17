@@ -47,6 +47,11 @@ std::wstring localizeStageText(UiLang lang, const std::string& raw) {
 DictCatalogDialog::~DictCatalogDialog() {
     if (mailbox_) { mailbox_->cancel(); mailbox_.reset(); }
     close();
+    waitForBackgroundTasks();
+}
+
+void DictCatalogDialog::waitForBackgroundTasks() {
+    asyncTasks_.joinAll();
 }
 
 bool DictCatalogDialog::show(HINSTANCE hInst,
@@ -76,6 +81,7 @@ bool DictCatalogDialog::show(HINSTANCE hInst,
     catalogLoading_ = true;
     liveCatalogLoaded_ = false;
     dlSnap_ = downloader_ ? downloader_->downloadState() : DictDownloadSnapshot{};
+    refreshInstalledSpecs();
     rebuildFilteredList();
 
     mailbox_ = std::make_shared<settings_ui::AsyncMailbox<AsyncMsg>>(WM_APP_MODAL_DIALOG_ASYNC);
@@ -85,8 +91,9 @@ bool DictCatalogDialog::show(HINSTANCE hInst,
     if (ok && mailbox_) {
         mailbox_->attach(hwnd_);
         if (downloader_) {
+            if (dictObsToken_ != 0) downloader_->removeProgressObserver(dictObsToken_);
             auto mb = mailbox_;
-            downloader_->setProgressObserver([mb](const DictDownloadSnapshot& snap) {
+            dictObsToken_ = downloader_->addProgressObserver([mb](const DictDownloadSnapshot& snap) {
                 AsyncMsg m{ AsyncMsg::Type::DownloadUpdate, snap.ok, {}, snap };
                 mb->postCoalesced(std::move(m), [&](const AsyncMsg& prev) {
                     return prev.type == AsyncMsg::Type::DownloadUpdate && prev.dlSnap.active && snap.active;
@@ -101,25 +108,40 @@ bool DictCatalogDialog::show(HINSTANCE hInst,
 void DictCatalogDialog::startLiveCatalogFetch() {
     auto mb = mailbox_;
     if (!mb) return;
-    std::thread([mb]() {
+    asyncTasks_.spawn([mb]() {
         std::vector<OfficialDictSpec> merged;
         std::string err;
         bool ok = fetchLiveFreeDictCatalog(merged, err, mb->cancelFlag());
         if (mb->isCancelled()) return;
         mb->post({ AsyncMsg::Type::CatalogLoaded, ok, std::move(merged), {} });
-    }).detach();
+    });
 }
 
-bool DictCatalogDialog::isSpecInstalled(const OfficialDictSpec& spec) const {
-    if (downloader_ && !downloader_->findInstalledPath(spec).empty()) return true;
-    std::string hintLow = toLowerAscii(spec.installedHintRelPath);
-    if (hintLow.empty()) return false;
+void DictCatalogDialog::refreshInstalledSpecs() {
+    installedSpecIds_.clear();
+    std::vector<std::string> normExisting;
+    normExisting.reserve(existingDicts_.size());
     for (const auto& d : existingDicts_) {
         std::string dn = toLowerAscii(d);
         std::replace(dn.begin(), dn.end(), '\\', '/');
-        if (dn.find(hintLow) != std::string::npos) return true;
+        normExisting.push_back(std::move(dn));
     }
-    return false;
+    for (const auto& spec : fullCatalog_) {
+        bool inst = (downloader_ && !downloader_->findInstalledPath(spec).empty());
+        if (!inst) {
+            std::string hintLow = toLowerAscii(spec.installedHintRelPath);
+            if (!hintLow.empty()) {
+                for (const auto& dn : normExisting) {
+                    if (dn.find(hintLow) != std::string::npos) { inst = true; break; }
+                }
+            }
+        }
+        if (inst) installedSpecIds_.insert(spec.id);
+    }
+}
+
+bool DictCatalogDialog::isSpecInstalled(const OfficialDictSpec& spec) const {
+    return installedSpecIds_.find(spec.id) != installedSpecIds_.end();
 }
 
 void DictCatalogDialog::rebuildFilteredList() {
@@ -133,7 +155,10 @@ void DictCatalogDialog::onCreateControls() {
 }
 
 void DictCatalogDialog::onDestroyControls() {
-    if (downloader_) downloader_->setProgressObserver(nullptr);
+    if (downloader_ && dictObsToken_ != 0) {
+        downloader_->removeProgressObserver(dictObsToken_);
+        dictObsToken_ = 0;
+    }
     if (mailbox_) { mailbox_->cancel(); mailbox_.reset(); }
     edSearch_ = nullptr;
 }
@@ -421,6 +446,7 @@ void DictCatalogDialog::onClickTarget(const ClickTarget& ct) {
             if (!p.empty()) {
                 std::string stored = toStoredPathUtf8(utf8ToWide(p));
                 existingDicts_.push_back(stored);
+                refreshInstalledSpecs();
                 if (onDictAdded_) onDictAdded_(stored);
                 noticeText_ = L"\x2713 " + utf8ToWide(stored);
                 noticeKind_ = 2;
@@ -487,6 +513,7 @@ void DictCatalogDialog::onAsyncWake() {
             if (!m.catalog.empty()) {
                 fullCatalog_ = std::move(m.catalog);
                 liveCatalogLoaded_ = m.ok;
+                refreshInstalledSpecs();
                 rebuildFilteredList();
             }
             needLayout = true;
@@ -496,6 +523,7 @@ void DictCatalogDialog::onAsyncWake() {
             if (wasActive && !dlSnap_.active && dlSnap_.finished) {
                 if (dlSnap_.ok && !dlSnap_.installedPath.empty()) {
                     existingDicts_.push_back(dlSnap_.installedPath);
+                    refreshInstalledSpecs();
                     if (onDictAdded_) onDictAdded_(dlSnap_.installedPath);
                     noticeText_ = L"\x2713 " + utf8ToWide(dlSnap_.displayName);
                     noticeKind_ = 2;

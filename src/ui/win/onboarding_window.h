@@ -108,6 +108,8 @@ private:
 
     DictDownloader* dictDownloader_ = nullptr;
     ModelManager* modelManager_ = nullptr;
+    uint64_t dictObsToken_ = 0;
+    uint64_t modelObsToken_ = 0;
     std::unique_ptr<DictCatalogDialog> dictDlg_;
     CompleteCallback onComplete_;
     bool completedFired_ = false;

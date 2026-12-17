@@ -463,7 +463,7 @@ struct MacSettingsWindow::Impl {
         if (LocalRuntimeManager::tryGetCachedHardwareAccel(exe, hwInv)) return;
         auto token = aliveToken;
         Impl* self = this;
-        std::thread([self, exe, token]() {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             HardwareAccelInventory inv = LocalRuntimeManager::probeHardwareAccel(exe);
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (!token->load(std::memory_order_acquire)) return;
@@ -474,7 +474,7 @@ struct MacSettingsWindow::Impl {
                         wideToUtf8(settings_ui::formatAutoHwSummaryLocalized(lang, self->hwInv)));
                 }
             });
-        }).detach();
+        });
     }
 
     void ensureWindow() {
@@ -2388,7 +2388,7 @@ struct MacSettingsWindow::Impl {
 
     auto token = self.owner->aliveToken;
     auto* owner = self.owner;
-    std::thread([owner, ep, md, key, cloudTrMd, cloudDecMd, token]() {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         std::string msg;
         bool ok = hoverdict::AiClient::testConnection(ep, md, key, msg);
         if (ok && !cloudTrMd.empty() && cloudTrMd != md && token->load(std::memory_order_acquire)) {
@@ -2416,7 +2416,7 @@ struct MacSettingsWindow::Impl {
                    : hoverdict::MacSettingsWindow::Impl::AiTestState::Error,
                 msg);
         });
-    }).detach();
+    });
 }
 
 - (void)onAutoDetectExternal:(id)sender {
@@ -2428,7 +2428,7 @@ struct MacSettingsWindow::Impl {
         hoverdict::trUtf8(lang, hoverdict::StrId::SetStatusScanningExt));
     auto token = self.owner->aliveToken;
     auto* owner = self.owner;
-    std::thread([owner, token]() {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         auto det = hoverdict::LocalRuntimeManager::probeExternalServers();
         dispatch_async(dispatch_get_main_queue(), ^{
             if (!token->load(std::memory_order_acquire)) return;
@@ -2449,7 +2449,7 @@ struct MacSettingsWindow::Impl {
                     hoverdict::trUtf8(l, hoverdict::StrId::SetStatusNoExtFound));
             }
         });
-    }).detach();
+    });
 }
 
 - (void)onExternalPreset:(id)sender {
@@ -2591,35 +2591,47 @@ struct MacSettingsWindow::Impl {
                                  m.id == self.owner->draft.ai.activeVisionModelId ||
                                  m.id == self.owner->draft.ai.activeTranslateModelId);
 
-    if (self.owner->onBeforeDelete) self.owner->onBeforeDelete(m);
-    uint64_t freed = 0;
-    std::string err;
     bool delFiles = (resp == NSAlertFirstButtonReturn);
-    if (self.owner->modelMgr->deleteModel(m.id, delFiles, &freed, err)) {
-        self.owner->refreshInstalledModels();
-        if (affectedActive && self.owner->draft.ai.effectiveProvider() == hoverdict::AiProvider::BuiltinLocal) {
-            const hoverdict::InstalledModel* nextV = nullptr;
-            const hoverdict::InstalledModel* nextT = nullptr;
-            for (const auto& im : self.owner->visionModels) {
-                if (im.id == prevVid && im.id != m.id) { nextV = &im; break; }
-            }
-            if (!nextV && !self.owner->visionModels.empty()) nextV = &self.owner->visionModels[0];
-            if (!prevTid.empty() && prevTid != m.id) {
-                for (const auto& im : self.owner->transModels) {
-                    if (im.id == prevTid) { nextT = &im; break; }
+    auto token = self.owner->aliveToken;
+    auto* owner = self.owner;
+    hoverdict::ModelManager* mgr = owner->modelMgr;
+    auto beforeDel = owner->onBeforeDelete;
+    owner->setModelLibStatus(hoverdict::trFmtUtf8(lang, hoverdict::StrId::SetFooterRemovingFmt, m.displayName));
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        if (beforeDel) beforeDel(m);
+        uint64_t freed = 0;
+        std::string err;
+        bool ok = mgr->deleteModel(m.id, delFiles, &freed, err);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!token->load(std::memory_order_acquire)) return;
+            hoverdict::UiLang curLang = owner->currentLang();
+            if (ok) {
+                owner->refreshInstalledModels();
+                if (affectedActive && owner->draft.ai.effectiveProvider() == hoverdict::AiProvider::BuiltinLocal) {
+                    const hoverdict::InstalledModel* nextV = nullptr;
+                    const hoverdict::InstalledModel* nextT = nullptr;
+                    for (const auto& im : owner->visionModels) {
+                        if (im.id == prevVid && im.id != m.id) { nextV = &im; break; }
+                    }
+                    if (!nextV && !owner->visionModels.empty()) nextV = &owner->visionModels[0];
+                    if (!prevTid.empty() && prevTid != m.id) {
+                        for (const auto& im : owner->transModels) {
+                            if (im.id == prevTid) { nextT = &im; break; }
+                        }
+                    }
+                    hoverdict::ModelManager::applyLocalModelSelection(owner->draft, nextV, nextT);
+                    owner->applyDraftIfChanged(true);
                 }
+                owner->setModelLibStatus(delFiles
+                    ? hoverdict::trFmtUtf8(curLang, hoverdict::StrId::SetFooterDeletedFreedFmt, m.displayName, hoverdict::formatBytesHuman(freed))
+                    : hoverdict::trFmtUtf8(curLang, hoverdict::StrId::SetFooterRemovedFromLibFmt, m.displayName));
+                owner->rebuildModelLibraryContent();
+                if (owner->activeTab == 2) owner->rebuildActiveTab(false);
+            } else {
+                owner->setModelLibStatus(hoverdict::trFmtUtf8(curLang, hoverdict::StrId::SetFooterDeleteFailedFmt, err));
             }
-            hoverdict::ModelManager::applyLocalModelSelection(self.owner->draft, nextV, nextT);
-            self.owner->applyDraftIfChanged(true);
-        }
-        self.owner->setModelLibStatus(delFiles
-            ? hoverdict::trFmtUtf8(lang, hoverdict::StrId::SetFooterDeletedFreedFmt, m.displayName, hoverdict::formatBytesHuman(freed))
-            : hoverdict::trFmtUtf8(lang, hoverdict::StrId::SetFooterRemovedFromLibFmt, m.displayName));
-        self.owner->rebuildModelLibraryContent();
-        if (self.owner->activeTab == 2) self.owner->rebuildActiveTab(false);
-    } else {
-        self.owner->setModelLibStatus(hoverdict::trFmtUtf8(lang, hoverdict::StrId::SetFooterDeleteFailedFmt, err));
-    }
+        });
+    });
 }
 
 - (void)onHfSearch:(id)sender {
@@ -2641,7 +2653,7 @@ struct MacSettingsWindow::Impl {
     }
 
     if (repoOrQuery.find('/') != std::string::npos) {
-        std::thread([owner, repoOrQuery, quantHint, mirror, hfTok, token]() {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             auto insp = hoverdict::ModelManager::inspectMarketRepo(repoOrQuery, quantHint, mirror, hfTok);
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (!token->load(std::memory_order_acquire)) return;
@@ -2653,9 +2665,9 @@ struct MacSettingsWindow::Impl {
                     : owner->hfInspect.error;
                 owner->rebuildModelLibraryContent();
             });
-        }).detach();
+        });
     } else {
-        std::thread([owner, repoOrQuery, mirror, hfTok, token]() {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             std::vector<hoverdict::MarketSearchHit> hits;
             std::string err;
             bool ok = hoverdict::ModelManager::searchMarketRepos(repoOrQuery, mirror, hfTok, hits, err);
@@ -2669,7 +2681,7 @@ struct MacSettingsWindow::Impl {
                     : err;
                 owner->rebuildModelLibraryContent();
             });
-        }).detach();
+        });
     }
 }
 
@@ -2686,7 +2698,7 @@ struct MacSettingsWindow::Impl {
     if (owner->hfStatusLbl) {
         owner->hfStatusLbl.stringValue = hoverdict::macui::nsFromUtf8(owner->hfLastStatus);
     }
-    std::thread([owner, repoId, mirror, hfTok, token]() {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         auto insp = hoverdict::ModelManager::inspectMarketRepo(repoId, "", mirror, hfTok);
         dispatch_async(dispatch_get_main_queue(), ^{
             if (!token->load(std::memory_order_acquire)) return;
@@ -2697,7 +2709,7 @@ struct MacSettingsWindow::Impl {
                 : owner->hfInspect.error;
             owner->rebuildModelLibraryContent();
         });
-    }).detach();
+    });
 }
 
 - (void)onHfDownload:(id)sender {

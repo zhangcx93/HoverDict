@@ -12,6 +12,7 @@
 #include <initializer_list>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -73,6 +74,72 @@ private:
     std::atomic<HWND> hwnd_{ nullptr };
     std::mutex mu_;
     std::deque<Msg> items_;
+};
+
+// Tracks short-lived background tasks without `.detach()`: automatically reaps finished threads
+// on spawn, supports non-blocking handoff from child modal dialogs to parent SettingsWindow so
+// closing a modal never freezes the UI thread, and joins all remaining workers at shutdown.
+class JoinableTaskGroup {
+public:
+    ~JoinableTaskGroup() { joinAll(); }
+
+    template <typename Fn>
+    void spawn(Fn&& fn) {
+        std::vector<std::thread> finished;
+        auto doneFlag = std::make_shared<std::atomic<bool>>(false);
+        std::thread worker([doneFlag, f = std::forward<Fn>(fn)]() mutable {
+            f();
+            doneFlag->store(true, std::memory_order_release);
+        });
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (size_t i = 0; i < slots_.size(); ) {
+                if (slots_[i].done->load(std::memory_order_acquire)) {
+                    finished.push_back(std::move(slots_[i].th));
+                    slots_.erase(slots_.begin() + static_cast<std::ptrdiff_t>(i));
+                } else {
+                    ++i;
+                }
+            }
+            slots_.push_back({ std::move(worker), std::move(doneFlag) });
+        }
+        for (auto& t : finished) {
+            if (t.joinable()) t.join();
+        }
+    }
+
+    void adoptFrom(JoinableTaskGroup& child) {
+        if (&child == this) return;
+        std::vector<Slot> moved;
+        {
+            std::lock_guard<std::mutex> lk(child.mu_);
+            moved.swap(child.slots_);
+        }
+        if (moved.empty()) return;
+        std::lock_guard<std::mutex> lk(mu_);
+        for (auto& s : moved) slots_.push_back(std::move(s));
+    }
+
+    void joinAll() {
+        std::vector<Slot> batch;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            batch.swap(slots_);
+        }
+        for (auto& s : batch) {
+            if (s.th.joinable() && s.th.get_id() != std::this_thread::get_id()) {
+                s.th.join();
+            }
+        }
+    }
+
+private:
+    struct Slot {
+        std::thread th;
+        std::shared_ptr<std::atomic<bool>> done;
+    };
+    std::mutex mu_;
+    std::vector<Slot> slots_;
 };
 
 // Reusable Win32 child EDIT control manager: creation, subclassing, DPI font, theme brushes, layout.

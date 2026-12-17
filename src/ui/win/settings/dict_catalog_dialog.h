@@ -7,6 +7,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace hoverdict {
@@ -18,6 +19,8 @@ public:
     using DictAddedCallback = std::function<void(const std::string& storedPath)>;
 
     ~DictCatalogDialog() override;
+    void waitForBackgroundTasks();
+    settings_ui::JoinableTaskGroup& taskGroup() { return asyncTasks_; }
 
     bool show(HINSTANCE hInst,
               HWND owner,
@@ -63,15 +66,19 @@ private:
 
     void startLiveCatalogFetch();
     void rebuildFilteredList();
+    void refreshInstalledSpecs();
     bool isSpecInstalled(const OfficialDictSpec& spec) const;
     void openDrop(DropKind kind, const RectF& anchor);
     void closeDrop();
     void pickDropItem(int idx);
 
     DictDownloader* downloader_ = nullptr;
+    uint64_t dictObsToken_ = 0;
     std::vector<std::string> existingDicts_;
+    std::unordered_set<std::string> installedSpecIds_;
     DictAddedCallback onDictAdded_;
     std::shared_ptr<settings_ui::AsyncMailbox<AsyncMsg>> mailbox_;
+    settings_ui::JoinableTaskGroup asyncTasks_;
 
     std::vector<OfficialDictSpec> fullCatalog_;
     std::vector<OfficialDictSpec> filtered_;

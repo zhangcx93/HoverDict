@@ -222,6 +222,25 @@ void UpdateManager::setObserver(Observer cb) {
     observer_ = std::move(cb);
 }
 
+uint64_t UpdateManager::addObserver(Observer cb) {
+    if (!cb) return 0;
+    std::lock_guard<std::mutex> lk(mu_);
+    uint64_t id = ++nextObserverId_;
+    extraObservers_.push_back({ id, std::move(cb) });
+    return id;
+}
+
+void UpdateManager::removeObserver(uint64_t token) {
+    if (token == 0) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    for (size_t i = 0; i < extraObservers_.size(); ++i) {
+        if (extraObservers_[i].first == token) {
+            extraObservers_.erase(extraObservers_.begin() + static_cast<std::ptrdiff_t>(i));
+            return;
+        }
+    }
+}
+
 UpdateSnapshot UpdateManager::snapshot() const {
     std::lock_guard<std::mutex> lk(mu_);
     return state_;
@@ -250,9 +269,16 @@ void UpdateManager::cancelAndJoin() {
 
 void UpdateManager::notifyLocked(std::unique_lock<std::mutex>& lk) {
     UpdateSnapshot snap = state_;
-    Observer cb = observer_;
+    std::vector<Observer> cbs;
+    cbs.reserve((observer_ ? 1 : 0) + extraObservers_.size());
+    if (observer_) cbs.push_back(observer_);
+    for (const auto& kv : extraObservers_) {
+        if (kv.second) cbs.push_back(kv.second);
+    }
     lk.unlock();
-    if (cb) cb(snap);
+    for (auto& cb : cbs) {
+        if (cb) cb(snap);
+    }
 }
 
 void UpdateManager::joinWorkerIfDone() {

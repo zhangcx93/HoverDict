@@ -168,11 +168,6 @@ int parseTrackpadGestureMode(const std::string& mode) {
 }
 
 PointI currentCursorQuartzPoint(CGEventRef fallbackEvent) {
-    if (CGEventRef cur = CGEventCreate(nullptr)) {
-        CGPoint loc = CGEventGetLocation(cur);
-        CFRelease(cur);
-        return { static_cast<int>(std::lround(loc.x)), static_cast<int>(std::lround(loc.y)) };
-    }
     if (fallbackEvent) {
         CGPoint loc = CGEventGetLocation(fallbackEvent);
         return { static_cast<int>(std::lround(loc.x)), static_cast<int>(std::lround(loc.y)) };
@@ -208,6 +203,7 @@ struct HotkeyMonitor::Impl {
     std::atomic<int> leftDownY{ 0 };
 
     std::shared_ptr<std::atomic<bool>> monitorAlive;
+    bool pressureMonitorsInstalled = false;
     id globalPressureMonitor = nil;
     id localPressureMonitor = nil;
 
@@ -234,13 +230,17 @@ struct HotkeyMonitor::Impl {
     }
 
     void installPressureMonitors() {
-        removePressureMonitors();
         const auto tpCaps = platform::detectTouchpadCapabilities();
-        if (!appEnabled.load(std::memory_order_acquire) ||
-            trackpadGestureMode.load(std::memory_order_acquire) == 0 ||
-            !tpCaps.supportsForceClick) {
+        const bool want = appEnabled.load(std::memory_order_acquire) &&
+                          trackpadGestureMode.load(std::memory_order_acquire) != 0 &&
+                          tpCaps.supportsForceClick;
+        if (!want) {
+            removePressureMonitors();
             return;
         }
+        if (pressureMonitorsInstalled) return;
+        removePressureMonitors();
+        pressureMonitorsInstalled = true;
         auto alive = std::make_shared<std::atomic<bool>>(true);
         monitorAlive = alive;
         Impl* rawSelf = this;
@@ -308,6 +308,7 @@ struct HotkeyMonitor::Impl {
     }
 
     void removePressureMonitors() {
+        pressureMonitorsInstalled = false;
         if (monitorAlive) {
             monitorAlive->store(false, std::memory_order_release);
             monitorAlive.reset();
@@ -417,11 +418,8 @@ struct HotkeyMonitor::Impl {
                 }
                 // Replay synthetic mouse click on macOS using CGEventPost with kReplayMouseMagicUserData,
                 // preserving held modifier flags (so e.g. Option+Click on links/menu items still works natively!).
-                CGPoint loc = CGPointZero;
-                if (CGEventRef cur = CGEventCreate(nullptr)) {
-                    loc = CGEventGetLocation(cur);
-                    CFRelease(cur);
-                }
+                PointI curPt = platform::getCursorDisplayInfo().cursor;
+                CGPoint loc = CGPointMake(static_cast<CGFloat>(curPt.x), static_cast<CGFloat>(curPt.y));
                 CGEventFlags modFlags = CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState);
                 CGMouseButton btn = kCGMouseButtonCenter;
                 CGEventType downType = kCGEventOtherMouseDown;

@@ -1,9 +1,11 @@
 #include "test_harness.h"
 
 #include "ai/ai_client.h"
+#include "app/app_services.h"
 #include "app/lookup_history.h"
 #include "app/lookup_orchestrator.h"
 #include "capture/screen_capture.h"
+#include "common/async_download.h"
 #include "common/config.h"
 #include "common/fs_utils.h"
 #include "common/key_codes.h"
@@ -262,16 +264,17 @@ void testNonBlockingUiSourceInvariants() {
     EXPECT_TRUE(stripCppComments("D3D11CreateDevice(nullptr);").find("D3D11CreateDevice") != std::string::npos);
 
 #ifdef HOVERDICT_SOURCE_DIR
-    std::filesystem::path uiDir = fsPathFromUtf8(std::string(HOVERDICT_SOURCE_DIR) + "/src/ui/win");
+    std::filesystem::path srcRoot = fsPathFromUtf8(std::string(HOVERDICT_SOURCE_DIR) + "/src");
 #else
-    std::filesystem::path uiDir = fsPathFromUtf8("src/ui/win");
+    std::filesystem::path srcRoot = fsPathFromUtf8("src");
 #endif
-    std::vector<std::filesystem::path> files;
-    collectSourceFilesRecursive(uiDir, files);
-    EXPECT_TRUE(files.size() >= 15);
+    std::filesystem::path uiWinDir = srcRoot / "ui" / "win";
+    std::vector<std::filesystem::path> uiWinFiles;
+    collectSourceFilesRecursive(uiWinDir, uiWinFiles);
+    EXPECT_TRUE(uiWinFiles.size() >= 15);
 
     struct Rule { const char* token; const char* allowedFile; const char* reason; };
-    const Rule rules[] = {
+    const Rule winUiRules[] = {
         { "D2D1_RENDER_TARGET_TYPE_DEFAULT",  nullptr,            "GDI-backed UI render targets must use SOFTWARE via ui::createUiDCRenderTarget" },
         { "D2D1_RENDER_TARGET_TYPE_HARDWARE", nullptr,            "UI DC render targets must never create hardware D3D/DXGI devices on UI thread" },
         { "D3D11CreateDevice",                nullptr,            "D3D11 device creation is forbidden in src/ui/win/ (stalls UI/DWM during Vulkan load)" },
@@ -281,21 +284,46 @@ void testNonBlockingUiSourceInvariants() {
         { "stopManagedLlama(",                nullptr,            "Managed llama-server shutdown must run off the UI thread" },
     };
 
-    for (const auto& path : files) {
-        std::ifstream f(path, std::ios::binary);
-        EXPECT_TRUE(f.good());
-        std::string code = stripCppComments(std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>()));
-        std::string baseName = pathToUtf8(path.filename());
-
-        for (const auto& r : rules) {
-            if (r.allowedFile && asciiCaseInsensitiveEquals(baseName, r.allowedFile)) continue;
-            if (code.find(r.token) != std::string::npos) {
-                std::cerr << "[FAIL] UI non-blocking invariant violated in " << baseName
-                          << ": forbidden token '" << r.token << "' (" << r.reason << ")\n";
-                ++gFailures;
+    auto checkRules = [](const std::vector<std::filesystem::path>& fileList, const Rule* ruleArr, size_t ruleCnt, const char* domain) {
+        for (const auto& path : fileList) {
+            std::ifstream f(path, std::ios::binary);
+            EXPECT_TRUE(f.good());
+            std::string code = stripCppComments(std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>()));
+            std::string baseName = pathToUtf8(path.filename());
+            for (size_t ri = 0; ri < ruleCnt; ++ri) {
+                const auto& r = ruleArr[ri];
+                if (r.allowedFile && asciiCaseInsensitiveEquals(baseName, r.allowedFile)) continue;
+                if (code.find(r.token) != std::string::npos) {
+                    std::cerr << "[FAIL] " << domain << " invariant violated in " << baseName
+                              << ": forbidden token '" << r.token << "' (" << r.reason << ")\n";
+                    ++gFailures;
+                }
             }
         }
-    }
+    };
+
+    checkRules(uiWinFiles, winUiRules, std::size(winUiRules), "Win32 UI non-blocking");
+
+    std::vector<std::filesystem::path> allUiFiles;
+    collectSourceFilesRecursive(srcRoot / "ui", allUiFiles, false, false, true);
+    EXPECT_TRUE(allUiFiles.size() >= 20);
+    const Rule crossUiRules[] = {
+        { ".detach(",          nullptr, "UI async tasks must use JoinableTaskGroup or GCD queues, never detached threads" },
+        { "saveConfig(",       nullptr, "Config disk persistence must run on AppServices::bgWorker, not UI code" },
+        { "saveConfigUtf8(",   nullptr, "Config disk persistence must run on AppServices::bgWorker, not UI code" },
+        { "stopManagedLlama(", nullptr, "Managed llama-server shutdown must run off the UI thread" },
+    };
+    checkRules(allUiFiles, crossUiRules, std::size(crossUiRules), "Cross-platform UI non-blocking");
+
+    std::vector<std::filesystem::path> allInputFiles;
+    collectSourceFilesRecursive(srcRoot / "input", allInputFiles, false, false, true);
+    EXPECT_TRUE(allInputFiles.size() >= 4);
+    const Rule inputHookRules[] = {
+        { ".detach(",              nullptr, "Input hook layer must never spawn detached threads" },
+        { "SetupDiGetClassDevs",   nullptr, "SetupAPI PnP registry enumeration is forbidden in input hook layer (risks LowLevelHooksTimeout)" },
+        { "CGEventCreate(nullptr)",nullptr, "Use CGEventGetLocation(event) or display cursor query instead of CGEventCreate(nullptr) IPC in event taps" },
+    };
+    checkRules(allInputFiles, inputHookRules, std::size(inputHookRules), "Input hook non-blocking");
 }
 
 void testCrossPlatformSourceInvariants() {
@@ -864,6 +892,90 @@ void testLookupHistoryAndFullExpandModel() {
     loaded.clear();
     EXPECT_TRUE(loaded.empty());
     removeFileIfExistsUtf8(histPath);
+
+    // Wave 4 behavioral proofs:
+    // A) Multi-observer token registration never clobbers sibling observers when a child dialog/wizard closes
+    {
+        struct TestSnap { bool active = false; int progress = 0; };
+        AsyncDownloadSlot<TestSnap> slot;
+        int settingsNotifies = 0, modalNotifies = 0;
+        int lastSettingsProg = -1;
+        uint64_t settingsTok = slot.addObserver([&](const TestSnap& s) {
+            ++settingsNotifies;
+            lastSettingsProg = s.progress;
+        });
+        uint64_t modalTok = slot.addObserver([&](const TestSnap&) {
+            ++modalNotifies;
+        });
+        EXPECT_TRUE(settingsTok != 0 && modalTok != 0 && settingsTok != modalTok);
+        slot.update([](TestSnap& s) { s.progress = 42; });
+        EXPECT_EQ(settingsNotifies, 1);
+        EXPECT_EQ(modalNotifies, 1);
+        EXPECT_EQ(lastSettingsProg, 42);
+
+        // Child modal closes and removes ONLY its own observer token
+        slot.removeObserver(modalTok);
+        slot.update([](TestSnap& s) { s.progress = 100; });
+        EXPECT_EQ(settingsNotifies, 2);
+        EXPECT_EQ(modalNotifies, 1);
+        EXPECT_EQ(lastSettingsProg, 100);
+        slot.removeObserver(settingsTok);
+
+        UpdateManager upd;
+        uint64_t u1 = upd.addObserver([](const UpdateSnapshot&) {});
+        uint64_t u2 = upd.addObserver([](const UpdateSnapshot&) {});
+        EXPECT_TRUE(u1 != 0 && u2 != 0 && u1 != u2);
+        upd.removeObserver(u2);
+        upd.removeObserver(u1);
+    }
+
+    // B) Atomic saveConfig overwrites cleanly without leaving stale .tmp files behind
+    {
+        std::wstring atomicCfgPath = tempTestDirW() + L"hoverdict_atomic_cfg_test.json";
+        removeFileIfExistsW(atomicCfgPath);
+        removeFileIfExistsW(atomicCfgPath + L".tmp");
+        AppConfig cfgA;
+        cfgA.holdMs = 245;
+        cfgA.targetLanguage = "Turkish";
+        EXPECT_TRUE(saveConfig(atomicCfgPath, cfgA));
+        EXPECT_TRUE(!fileExistsW(atomicCfgPath + L".tmp"));
+        cfgA.holdMs = 315;
+        cfgA.targetLanguage = "Japanese";
+        EXPECT_TRUE(saveConfig(atomicCfgPath, cfgA));
+        EXPECT_TRUE(!fileExistsW(atomicCfgPath + L".tmp"));
+        AppConfig cfgLoaded;
+        EXPECT_TRUE(loadConfig(atomicCfgPath, cfgLoaded));
+        EXPECT_EQ(cfgLoaded.holdMs, 315);
+        EXPECT_EQ(cfgLoaded.targetLanguage, std::string("Japanese"));
+        removeFileIfExistsW(atomicCfgPath);
+    }
+
+    // C) Off-UI coalesced AppServices::saveHistoryAsync() + schema v2 fast-path reload
+    {
+        std::string coalescedHistPath = wideToUtf8(tempTestDirW() + L"hoverdict_coalesced_hist.json");
+        removeFileIfExistsUtf8(coalescedHistPath);
+        removeFileIfExistsUtf8(coalescedHistPath + ".tmp");
+        {
+            AppServices svc;
+            svc.setHistoryEnabled(true);
+            svc.initHistoryPath(coalescedHistPath, false);
+            svc.startWorkers();
+            for (int i = 0; i < 12; ++i) {
+                svc.recordManualSearch(static_cast<uint64_t>(500 + i),
+                                       "word_" + std::to_string(i % 6),
+                                       false, nullptr, "Simplified Chinese");
+            }
+            svc.shutdownCore(false); // Joins historySaveWorker_, flushing coalesced async snapshot
+        }
+        EXPECT_TRUE(fileExistsUtf8(coalescedHistPath));
+        EXPECT_TRUE(!fileExistsUtf8(coalescedHistPath + ".tmp"));
+        LookupHistoryStore reloaded;
+        EXPECT_TRUE(reloaded.loadFromFile(coalescedHistPath));
+        EXPECT_EQ(reloaded.size(), static_cast<size_t>(6));
+        EXPECT_EQ(reloaded.items()[0].query, std::string("word_5"));
+        EXPECT_EQ(reloaded.items()[0].lookupCount, 2);
+        removeFileIfExistsUtf8(coalescedHistPath);
+    }
 }
 
 void testLlmFallbackWordLocatorAndHighlightUpdate() {

@@ -2,7 +2,10 @@
 
 #include <dwmapi.h>
 #include <algorithm>
+#include <cmath>
 #include <initializer_list>
+#include <mutex>
+#include <vector>
 
 using Microsoft::WRL::ComPtr;
 
@@ -191,6 +194,27 @@ FontMetricsDip queryFontMetricsDip(IDWriteFactory* dwrite,
                                    DWRITE_FONT_WEIGHT weight,
                                    float fontSize,
                                    float lineSpacingDip) {
+    struct CachedMetricsEntry {
+        std::wstring family;
+        DWRITE_FONT_WEIGHT weight = DWRITE_FONT_WEIGHT_NORMAL;
+        float fontSize = 0.0f;
+        float lineSpacingDip = 0.0f;
+        FontMetricsDip metrics{};
+    };
+    static std::mutex sMetricsMu;
+    static std::vector<CachedMetricsEntry> sMetricsCache;
+    if (dwrite && family && family[0]) {
+        std::lock_guard<std::mutex> lk(sMetricsMu);
+        for (const auto& e : sMetricsCache) {
+            if (e.weight == weight &&
+                std::fabs(e.fontSize - fontSize) < 0.001f &&
+                std::fabs(e.lineSpacingDip - lineSpacingDip) < 0.001f &&
+                e.family == family) {
+                return e.metrics;
+            }
+        }
+    }
+
     FontMetricsDip out{};
     out.fontSize = fontSize;
     out.ascent = fontSize * 0.85f;
@@ -230,6 +254,11 @@ FontMetricsDip queryFontMetricsDip(IDWriteFactory* dwrite,
         out.baseline = out.ascent;
     }
     out.opticalMidOffset = out.baseline - out.capHeight * 0.5f;
+    if (dwrite && family && family[0]) {
+        std::lock_guard<std::mutex> lk(sMetricsMu);
+        if (sMetricsCache.size() >= 24) sMetricsCache.erase(sMetricsCache.begin());
+        sMetricsCache.push_back({ family, weight, fontSize, lineSpacingDip, out });
+    }
     return out;
 }
 

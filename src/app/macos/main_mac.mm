@@ -127,13 +127,13 @@ public:
 
         // Exclude ONLY HoverDict's floating overlay windows from ScreenCaptureKit,
         // keeping HoverDict's own Main Window practice sandbox 100% capturable!
+        refreshOverlayWindowNumbersOnMain();
         capture_.setOverlayWindowNumbersProvider([this]() {
-            std::vector<uint32_t> ids;
-            if (uint32_t p = popup_.windowNumber()) ids.push_back(p);
-            if (uint32_t h = wordHighlight_.windowNumber()) ids.push_back(h);
-            if (uint32_t m = statusMenu_.windowNumber()) ids.push_back(m);
-            for (uint32_t r : regionOverlay_.windowNumbers()) ids.push_back(r);
-            return ids;
+            if ([NSThread isMainThread]) {
+                return refreshOverlayWindowNumbersOnMain();
+            }
+            std::lock_guard<std::mutex> lk(overlayWinIdsMu_);
+            return cachedOverlayWinIds_;
         });
 
         // Wire presenters & overlays
@@ -263,7 +263,12 @@ public:
         mainWnd_.showAndFocus();
     }
     void startSnipMode() {
+        services_.lookup().cancelActive();
+        popup_.hide();
+        wordHighlight_.hideImmediate();
+        statusMenu_.hide();
         regionOverlay_.startSnipMode(resolveUiLanguage(cfg_.uiLanguage), ui::resolveDarkTheme(cfg_.theme));
+        refreshOverlayWindowNumbersOnMain();
     }
     void toggleEnabled() {
         cfg_.enabled = !cfg_.enabled;
@@ -316,6 +321,7 @@ public:
                             []() { [NSApp terminate:nil]; } });
 
         statusMenu_.toggle(anchorButton, std::move(entries), cfg_.theme);
+        refreshOverlayWindowNumbersOnMain();
     }
 
     void openOnboarding() {
@@ -340,7 +346,13 @@ public:
                              cfg_.dictionaries = progressDraft.dictionaries;
                              cfg_.ai = progressDraft.ai;
                              cfg_.onboardingStep = progressDraft.onboardingStep;
-                             saveConfigUtf8(configPath_, cfg_);
+                             {
+                                 AppConfig cfgSnap = cfg_;
+                                 std::string pathSnap = configPath_;
+                                 services_.bgWorker().submit([pathSnap, cfgSnap](const std::atomic<bool>&) {
+                                     saveConfigUtf8(pathSnap, cfgSnap);
+                                 });
+                             }
                              syncMacBundleLanguagePreference(cfg_.uiLanguage);
                              if (onMenuRefresh_) onMenuRefresh_();
                          });
@@ -509,7 +521,13 @@ private:
         const bool startupChanged = (cfg_.launchAtStartup != next.launchAtStartup);
         const bool historyChanged = (cfg_.historyEnabled != next.historyEnabled);
         cfg_ = next;
-        saveConfigUtf8(configPath_, cfg_);
+        {
+            AppConfig cfgSnap = cfg_;
+            std::string pathSnap = configPath_;
+            services_.bgWorker().submit([pathSnap, cfgSnap](const std::atomic<bool>&) {
+                saveConfigUtf8(pathSnap, cfgSnap);
+            });
+        }
         if (langChanged) syncMacBundleLanguagePreference(cfg_.uiLanguage);
         if (historyChanged) services_.setHistoryEnabled(cfg_.historyEnabled);
 
@@ -549,6 +567,7 @@ private:
         cbs.onRegionCancel = [this]() { regionOverlay_.hideImmediate(); };
         cbs.onSnipStart = [this]() { startSnipMode(); };
         services_.dispatchHookEvent(ev, cfg_, cbs);
+        refreshOverlayWindowNumbersOnMain();
     }
 
     void handleUiEvent(UiEvent ev) {
@@ -569,6 +588,7 @@ private:
             mainWnd_.onTtsStateChanged(gen, speaking);
         };
         services_.dispatchUiEvent(std::move(ev), cfg_, cbs);
+        refreshOverlayWindowNumbersOnMain();
     }
 
     void cancelLlamaExitWatchers() {
@@ -622,6 +642,19 @@ private:
         }
     }
 
+    std::vector<uint32_t> refreshOverlayWindowNumbersOnMain() {
+        std::vector<uint32_t> ids;
+        if (uint32_t p = popup_.windowNumber()) ids.push_back(p);
+        if (uint32_t h = wordHighlight_.windowNumber()) ids.push_back(h);
+        if (uint32_t m = statusMenu_.windowNumber()) ids.push_back(m);
+        for (uint32_t r : regionOverlay_.windowNumbers()) ids.push_back(r);
+        std::lock_guard<std::mutex> lk(overlayWinIdsMu_);
+        cachedOverlayWinIds_ = ids;
+        return ids;
+    }
+
+    std::mutex overlayWinIdsMu_;
+    std::vector<uint32_t> cachedOverlayWinIds_;
     std::string configPath_;
     AppConfig cfg_;
     HistoryUiSyncGate historyUiGate_;

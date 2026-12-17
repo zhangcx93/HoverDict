@@ -849,11 +849,11 @@ const LookupHistoryItem* LookupHistoryStore::findById(uint64_t id) const {
     return (idx >= 0) ? &items_[static_cast<size_t>(idx)] : nullptr;
 }
 
-JsonValue LookupHistoryStore::serializeToJson() const {
+JsonValue LookupHistoryStore::serializeItemsToJson(const std::vector<LookupHistoryItem>& items) {
     JsonValue root = JsonValue::object();
     root["version"] = kHistorySchemaVersion;
     JsonValue arr = JsonValue::array();
-    for (const auto& item : items_) {
+    for (const auto& item : items) {
         JsonValue o = JsonValue::object();
         o["id"] = static_cast<int64_t>(item.id);
         o["query"] = item.query;
@@ -878,15 +878,22 @@ JsonValue LookupHistoryStore::serializeToJson() const {
     return root;
 }
 
+JsonValue LookupHistoryStore::serializeToJson() const {
+    return serializeItemsToJson(items_);
+}
+
 bool LookupHistoryStore::deserializeFromJson(const JsonValue& root) {
     if (!root.isObject()) return false;
     const auto& arr = root.get("items");
     if (!arr.isArray()) return false;
 
+    const int schemaVer = root.get("version").asInt(1);
     items_.clear();
     hoverReqToBinding_.clear();
     manualReqToBinding_.clear();
     uint64_t maxSeenId = 0;
+    std::unordered_map<std::string, size_t> seenByKey;
+    seenByKey.reserve(arr.asArray().size());
 
     for (const auto& v : arr.asArray()) {
         if (!v.isObject()) continue;
@@ -906,10 +913,24 @@ bool LookupHistoryStore::deserializeFromJson(const JsonValue& root) {
         item.targetLanguage = v.get("targetLanguage").asString();
 
         if (v.has("contexts") && v.get("contexts").isArray()) {
-            for (const auto& cv : v.get("contexts").asArray()) {
-                LookupContextEntry ce = deserializeContextEntry(cv);
-                if (ce.timestampMs <= 0) ce.timestampMs = item.timestampMs;
-                if (ce.hasContent()) mergeContextEntry(item, std::move(ce));
+            const auto& ctxJson = v.get("contexts").asArray();
+            if (schemaVer >= 2) {
+                item.contexts.reserve(std::min<size_t>(ctxJson.size(), kMaxContextsPerItem));
+                for (const auto& cv : ctxJson) {
+                    LookupContextEntry ce = deserializeContextEntry(cv);
+                    if (ce.timestampMs <= 0) ce.timestampMs = item.timestampMs;
+                    if (ce.hasContent()) {
+                        item.contexts.push_back(std::move(ce));
+                        if (item.contexts.size() >= kMaxContextsPerItem) break;
+                    }
+                }
+                syncLatestContextFields(item);
+            } else {
+                for (const auto& cv : ctxJson) {
+                    LookupContextEntry ce = deserializeContextEntry(cv);
+                    if (ce.timestampMs <= 0) ce.timestampMs = item.timestampMs;
+                    if (ce.hasContent()) mergeContextEntry(item, std::move(ce));
+                }
             }
         } else {
             // Backwards compatibility with schema v1 single-context items
@@ -923,10 +944,10 @@ bool LookupHistoryStore::deserializeFromJson(const JsonValue& root) {
             if (legacy.hasContent()) mergeContextEntry(item, std::move(legacy));
         }
 
-        // Merge duplicate words from legacy v1 history files automatically
-        int dupIdx = findIndexByQuery(item.query);
-        if (dupIdx >= 0) {
-            auto& existing = items_[static_cast<size_t>(dupIdx)];
+        const std::string qKey = normalizeTextKey(item.query, 160);
+        auto dupIt = qKey.empty() ? seenByKey.end() : seenByKey.find(qKey);
+        if (dupIt != seenByKey.end()) {
+            auto& existing = items_[dupIt->second];
             const bool incomingNewer = item.timestampMs > existing.timestampMs;
             existing.lookupCount += item.lookupCount;
             if (incomingNewer) {
@@ -939,6 +960,7 @@ bool LookupHistoryStore::deserializeFromJson(const JsonValue& root) {
                 mergeContextEntry(existing, std::move(ce));
             }
         } else {
+            if (!qKey.empty()) seenByKey.emplace(qKey, items_.size());
             items_.push_back(std::move(item));
             if (items_.size() >= maxItems_) break;
         }
@@ -957,17 +979,7 @@ bool LookupHistoryStore::loadFromFile(const std::string& pathUtf8) {
 
 bool LookupHistoryStore::saveJsonSnapshotAtomic(const std::string& pathUtf8, const JsonValue& snapshot) {
     if (pathUtf8.empty()) return false;
-    ensureParentDirExists(fsPathFromUtf8(pathUtf8));
-    const std::string tmpPath = pathUtf8 + ".tmp";
-    if (!writeJsonFileUtf8(tmpPath, snapshot, 2)) {
-        removeFileIfExistsUtf8(tmpPath);
-        return false;
-    }
-    if (!atomicReplaceFileW(utf8ToWide(tmpPath), utf8ToWide(pathUtf8))) {
-        removeFileIfExistsUtf8(tmpPath);
-        return false;
-    }
-    return true;
+    return writeJsonFileUtf8(pathUtf8, snapshot, 2);
 }
 
 bool LookupHistoryStore::saveToFile(const std::string& pathUtf8) const {

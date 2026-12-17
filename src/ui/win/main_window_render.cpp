@@ -107,6 +107,7 @@ void MainWindow::rebuildTextFormats() {
     if (!dw) return;
     UiLang lang = resolveUiLanguage(cfg_.uiLanguage);
     if (dictFmt_.built && dictFmt_.builtLang == lang) return;
+    for (auto& p : pillSnapshots_) p.widthDip = 0.0f;
 
     dictFmt_.rebuild(dw, lang, kMainFontSizes);
     ui::ResolvedFontFamilies fam = ui::resolveFontFamilies(dw, lang);
@@ -404,15 +405,14 @@ void MainWindow::drawHistoryRail(ID2D1RenderTarget* rt, const ui::UiPalette& pal
     const float pillTop = topY + (kRailH - pillH) * 0.5f - 1.0f;
     constexpr float kPillGap = 7.0f;
 
-    std::vector<float> widths;
-    widths.reserve(pillSnapshots_.size());
     float totalW = 0.0f;
     for (size_t i = 0; i < pillSnapshots_.size(); ++i) {
-        float tw = ui::measureTextWidth(dw, fmtPill_.Get(), pillSnapshots_[i].label, 160.0f);
-        float pw = std::clamp(tw + 26.0f, 48.0f, 184.0f);
+        if (pillSnapshots_[i].widthDip <= 0.0f) {
+            float tw = ui::measureTextWidth(dw, fmtPill_.Get(), pillSnapshots_[i].label, 160.0f);
+            pillSnapshots_[i].widthDip = std::clamp(tw + 26.0f, 48.0f, 184.0f);
+        }
         if (i > 0) totalW += kPillGap;
-        totalW += pw;
-        widths.push_back(pw);
+        totalW += pillSnapshots_[i].widthDip;
     }
 
     historyMaxScrollX_ = std::max(0.0f, totalW - railW);
@@ -423,7 +423,7 @@ void MainWindow::drawHistoryRail(ID2D1RenderTarget* rt, const ui::UiPalette& pal
     float x = railLeft - historyScrollX_;
     for (size_t i = 0; i < pillSnapshots_.size(); ++i) {
         const auto& p = pillSnapshots_[i];
-        const float pw = widths[i];
+        const float pw = p.widthDip;
         RectF r{ x, pillTop, x + pw, pillTop + pillH };
         RectF delR{ r.right - 22.0f, r.top + 5.0f, r.right - 4.0f, r.top + 23.0f };
 

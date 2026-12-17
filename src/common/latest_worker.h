@@ -21,22 +21,39 @@ public:
     void start(std::function<void(Job&, const std::atomic<bool>&)> handler, bool comMta = false) {
         stop();
         stop_.store(false, std::memory_order_release);
+        flushOnStop_.store(false, std::memory_order_release);
+        running_.store(true, std::memory_order_release);
         thread_ = std::thread([this, handler = std::move(handler), comMta]() {
             platform::ScopedThreadInit threadInit(comMta);
             while (true) {
                 Job job;
+                bool flushing = false;
                 {
                     std::unique_lock<std::mutex> lock(mu_);
                     cv_.wait(lock, [this]() {
                         return stop_.load(std::memory_order_acquire) || hasPending_;
                     });
-                    if (stop_.load(std::memory_order_acquire)) break;
+                    if (stop_.load(std::memory_order_acquire)) {
+                        if (!flushOnStop_.load(std::memory_order_acquire) || !hasPending_) {
+                            break;
+                        }
+                        flushing = true;
+                    }
                     job = std::move(pending_);
                     hasPending_ = false;
                 }
-                handler(job, stop_);
+                if (flushing) {
+                    std::atomic<bool> neverStop{ false };
+                    handler(job, neverStop);
+                } else {
+                    handler(job, stop_);
+                }
             }
         });
+    }
+
+    bool isRunning() const {
+        return running_.load(std::memory_order_acquire);
     }
 
     void submit(Job job) {
@@ -48,16 +65,24 @@ public:
         cv_.notify_one();
     }
 
-    void stop() {
+    void stop() { stopImpl(false); }
+    void flushAndStop() { stopImpl(true); }
+
+private:
+    void stopImpl(bool flush) {
+        running_.store(false, std::memory_order_release);
+        if (flush) flushOnStop_.store(true, std::memory_order_release);
         stop_.store(true, std::memory_order_release);
         cv_.notify_all();
         if (thread_.joinable()) thread_.join();
         std::lock_guard<std::mutex> lock(mu_);
         hasPending_ = false;
+        flushOnStop_.store(false, std::memory_order_relaxed);
     }
 
-private:
+    std::atomic<bool> running_{ false };
     std::atomic<bool> stop_{ false };
+    std::atomic<bool> flushOnStop_{ false };
     std::mutex mu_;
     std::condition_variable cv_;
     Job pending_{};

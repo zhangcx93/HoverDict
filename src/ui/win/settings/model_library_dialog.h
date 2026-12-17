@@ -40,6 +40,7 @@ public:
               ModelsChangedCallback onBackgroundDeleteDone = {});
 
     void waitForBackgroundTasks();
+    settings_ui::JoinableTaskGroup& taskGroup() { return asyncTasks_; }
     void selectSubTabForQa(int subTab);
 
 private:
@@ -65,6 +66,7 @@ private:
         } type = Type::DownloadUpdate;
 
         bool ok = false;
+        uint64_t reqGen = 0;
         std::string text;
         std::string deletedModelId;
         std::string deletedDisplayName;
@@ -163,8 +165,10 @@ private:
     std::vector<CatalogCardLayout> catalogCards_;
     std::vector<MarketRowLayout> marketHitRows_, marketQuantRows_;
 
-    std::atomic<bool> deleteBusy_{ false };
-    std::thread deleteThread_;
+    uint64_t modelObsToken_ = 0;
+    uint64_t marketReqGen_ = 0;
+    std::shared_ptr<std::atomic<bool>> deleteBusy_ = std::make_shared<std::atomic<bool>>(false);
+    settings_ui::JoinableTaskGroup asyncTasks_;
 };
 
 } // namespace hoverdict

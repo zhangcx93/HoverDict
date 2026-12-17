@@ -85,11 +85,34 @@ inline bool readJsonFile(const std::filesystem::path& fp, JsonValue& out) {
 }
 
 inline bool writeJsonFile(const std::filesystem::path& fp, const JsonValue& val, int indent) {
-    std::ofstream f(fp, std::ios::binary | std::ios::trunc);
-    if (!f.is_open()) return false;
+    if (fp.empty()) return false;
+    if (fp.has_parent_path()) ensureDirRecursive(fp.parent_path());
     std::string out = val.dump(indent) + "\n";
-    f.write(out.data(), static_cast<std::streamsize>(out.size()));
-    return f.good();
+    std::filesystem::path tmp = fp;
+    tmp += ".tmp";
+    {
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        if (!f.is_open()) return false;
+        f.write(out.data(), static_cast<std::streamsize>(out.size()));
+        f.flush();
+        if (!f.good()) {
+            f.close();
+            removeFileIfExists(tmp);
+            return false;
+        }
+    }
+    std::error_code ec;
+    std::filesystem::rename(tmp, fp, ec);
+    if (!ec) return true;
+    std::error_code rmEc;
+    std::filesystem::remove(fp, rmEc);
+    ec.clear();
+    std::filesystem::rename(tmp, fp, ec);
+    if (ec) {
+        removeFileIfExists(tmp);
+        return false;
+    }
+    return true;
 }
 
 } // namespace fs_detail

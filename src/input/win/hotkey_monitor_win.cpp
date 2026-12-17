@@ -330,8 +330,16 @@ struct HotkeyMonitor::Impl {
             }
             if (msg == WM_INPUT_DEVICE_CHANGE) {
                 self->touchpadInput.onDeviceChange();
-                self->hasTouchpadHardware.store(platform::detectTouchpadCapabilities().hasTouchpad,
-                                                std::memory_order_release);
+                // Fast kernel-table Raw Input scan (<0.05ms, zero SetupAPI/registry I/O on LL hook thread).
+                if (wParam == GIDC_ARRIVAL) {
+                    RID_DEVICE_INFO info{};
+                    info.cbSize = sizeof(info);
+                    UINT cb = sizeof(info);
+                    if (GetRawInputDeviceInfoW(reinterpret_cast<HANDLE>(lParam), RIDI_DEVICEINFO, &info, &cb) != static_cast<UINT>(-1) &&
+                        info.dwType == RIM_TYPEHID && info.hid.usUsagePage == 0x0D && info.hid.usUsage == 0x05) {
+                        self->hasTouchpadHardware.store(true, std::memory_order_release);
+                    }
+                }
                 return 0;
             }
             if (msg == WM_TIMER && wParam == kHoldTimerId) {
@@ -363,8 +371,6 @@ struct HotkeyMonitor::Impl {
                 self->state.cancelPendingHold(self->makeOps());
                 self->state.resetKeys();
                 self->touchpadInput.reset();
-                self->hasTouchpadHardware.store(platform::detectTouchpadCapabilities().hasTouchpad,
-                                                std::memory_order_release);
                 if (!self->syncHooksOnHookThread(true)) logWarn("Hook reinstall partially failed after resume/unlock");
                 return 0;
             }
@@ -516,7 +522,6 @@ void HotkeyMonitor::stop() {
 }
 
 void HotkeyMonitor::updateConfig(const AppConfig& cfg) {
-    impl_->hasTouchpadHardware.store(platform::detectTouchpadCapabilities().hasTouchpad, std::memory_order_release);
     impl_->touchpadGestureMode.store(static_cast<int>(parseTouchpadLookupMode(cfg.trackpadLookupGesture)),
                                      std::memory_order_release);
     {

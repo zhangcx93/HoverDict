@@ -116,6 +116,8 @@ public:
 
     bool startDownload(const OfficialDictSpec& spec, ProgressObserver onUpdate = nullptr);
     void setProgressObserver(ProgressObserver onUpdate);
+    uint64_t addProgressObserver(ProgressObserver onUpdate);
+    void removeProgressObserver(uint64_t token);
     void cancelDownload();
     void cancelAndJoin();
     DictDownloadSnapshot downloadState() const;

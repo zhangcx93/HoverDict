@@ -100,6 +100,7 @@ private:
 
         bool ok = false;
         int connTarget = 0; // 0=builtin, 1=external, 2=cloud
+        uint64_t reqGen = 0;
         std::string text;
         std::string endpoint;
         std::string suggestedModel;
@@ -223,6 +224,7 @@ private:
     void rebindModelManagerObserver();
     void rebindDictDownloaderObserver();
     void rebindUpdateManagerObserver();
+    void detachAllObservers();
     void startHardwareProbe();
     void triggerExternalAutoDetect();
     void triggerProviderTestConnection();
@@ -241,7 +243,12 @@ private:
     DictDownloadSnapshot dictDlSnap_;
     UpdateManager* updateMgr_ = nullptr;
     UpdateSnapshot updateSnap_;
+    uint64_t modelObsToken_ = 0;
+    uint64_t dictObsToken_ = 0;
+    uint64_t updateObsToken_ = 0;
+    uint64_t asyncReqGen_ = 0;
     std::shared_ptr<settings_ui::AsyncMailbox<AsyncMsg>> mailbox_;
+    settings_ui::JoinableTaskGroup asyncTasks_;
 
     std::unique_ptr<ModelLibraryDialog> modelLibDlg_;
     std::unique_ptr<DictCatalogDialog> dictDlg_;

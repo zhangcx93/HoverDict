@@ -11,10 +11,30 @@ namespace hoverdict {
 
 using namespace settings_ui;
 
+void SettingsWindow::detachAllObservers() {
+    if (modelMgr_ && modelObsToken_ != 0) {
+        modelMgr_->removeProgressObserver(modelObsToken_);
+        modelObsToken_ = 0;
+    }
+    if (dictDownloader_ && dictObsToken_ != 0) {
+        dictDownloader_->removeProgressObserver(dictObsToken_);
+        dictObsToken_ = 0;
+    }
+    if (updateMgr_ && updateObsToken_ != 0) {
+        updateMgr_->removeObserver(updateObsToken_);
+        updateObsToken_ = 0;
+    }
+}
+
 void SettingsWindow::rebindModelManagerObserver() {
-    if (!modelMgr_ || !mailbox_) return;
+    if (!modelMgr_) return;
+    if (modelObsToken_ != 0) {
+        modelMgr_->removeProgressObserver(modelObsToken_);
+        modelObsToken_ = 0;
+    }
+    if (!mailbox_) return;
     auto mb = mailbox_;
-    modelMgr_->setProgressObserver([mb](const DownloadStateSnapshot& snap) {
+    modelObsToken_ = modelMgr_->addProgressObserver([mb](const DownloadStateSnapshot& snap) {
         AsyncMsg m;
         m.type = AsyncMsg::Type::DownloadUpdate;
         m.ok = snap.ok;
@@ -26,9 +46,14 @@ void SettingsWindow::rebindModelManagerObserver() {
 }
 
 void SettingsWindow::rebindDictDownloaderObserver() {
-    if (!dictDownloader_ || !mailbox_) return;
+    if (!dictDownloader_) return;
+    if (dictObsToken_ != 0) {
+        dictDownloader_->removeProgressObserver(dictObsToken_);
+        dictObsToken_ = 0;
+    }
+    if (!mailbox_) return;
     auto mb = mailbox_;
-    dictDownloader_->setProgressObserver([mb](const DictDownloadSnapshot& snap) {
+    dictObsToken_ = dictDownloader_->addProgressObserver([mb](const DictDownloadSnapshot& snap) {
         AsyncMsg m;
         m.type = AsyncMsg::Type::DictDownloadUpdate;
         m.ok = snap.ok;
@@ -48,7 +73,7 @@ void SettingsWindow::startHardwareProbe() {
     }
     auto mb = mailbox_;
     if (!mb) return;
-    std::thread([mb, serverExe]() {
+    asyncTasks_.spawn([mb, serverExe]() {
         HardwareAccelInventory inv = LocalRuntimeManager::probeHardwareAccel(serverExe, mb->cancelFlag());
         if (mb->isCancelled()) return;
         AsyncMsg m;
@@ -56,7 +81,7 @@ void SettingsWindow::startHardwareProbe() {
         m.ok = inv.probed;
         m.hwInv = std::move(inv);
         mb->post(std::move(m));
-    }).detach();
+    });
 }
 
 void SettingsWindow::triggerExternalAutoDetect() {
@@ -69,7 +94,8 @@ void SettingsWindow::triggerExternalAutoDetect() {
     auto mb = mailbox_;
     if (!mb) return;
     UiLang langSnap = uiLang_;
-    std::thread([mb, langSnap, curEp, curKey]() {
+    const uint64_t reqGen = ++asyncReqGen_;
+    asyncTasks_.spawn([mb, langSnap, curEp, curKey, reqGen]() {
         DetectedLocalRuntime det;
         std::string lowCur = toLowerAscii(curEp);
         bool isDefaultLoopback = lowCur.empty() ||
@@ -85,6 +111,7 @@ void SettingsWindow::triggerExternalAutoDetect() {
         if (mb->isCancelled()) return;
         AsyncMsg m;
         m.type = AsyncMsg::Type::AutoDetectExternal;
+        m.reqGen = reqGen;
         m.ok = det.found;
         m.connTarget = (!det.found || det.suggestedVlmModel.empty()) ? 3 : 2;
         if (det.found) {
@@ -102,7 +129,7 @@ void SettingsWindow::triggerExternalAutoDetect() {
         m.endpoint = std::move(det.endpoint);
         m.suggestedModel = std::move(det.suggestedVlmModel);
         mb->post(std::move(m));
-    }).detach();
+    });
 }
 
 void SettingsWindow::triggerProviderTestConnection() {
@@ -139,8 +166,9 @@ void SettingsWindow::triggerProviderTestConnection() {
     std::string cloudTrMd = testCloudFast ? trimAscii(preview.ai.cloudTranslateModel) : std::string{};
     std::string cloudDecMd = testCloudFast ? trimAscii(preview.ai.cloudDecisionModel) : std::string{};
     int testTimeoutMs = std::max(preview.ai.timeoutMs, target == 2 ? 15000 : 30000);
-    std::thread([mb, target, ep, md, key, testSplit, trEp, trMd, trKey,
-                 cloudTrMd, cloudDecMd, testTimeoutMs]() {
+    const uint64_t reqGen = ++asyncReqGen_;
+    asyncTasks_.spawn([mb, target, reqGen, ep, md, key, testSplit, trEp, trMd, trKey,
+                       cloudTrMd, cloudDecMd, testTimeoutMs]() {
         std::string msgStr;
         bool ok = AiClient::testConnection(ep, md, key, msgStr, mb->cancelFlag(), testTimeoutMs);
         if (ok && testSplit && !mb->isCancelled()) {
@@ -177,10 +205,11 @@ void SettingsWindow::triggerProviderTestConnection() {
         AsyncMsg m;
         m.type = AsyncMsg::Type::TestConn;
         m.connTarget = target;
+        m.reqGen = reqGen;
         m.ok = ok;
         m.text = std::move(msgStr);
         mb->post(std::move(m));
-    }).detach();
+    });
 }
 
 void SettingsWindow::drainAsyncMailbox() {
@@ -194,6 +223,7 @@ void SettingsWindow::drainAsyncMailbox() {
                 break;
 
             case AsyncMsg::Type::AutoDetectExternal:
+                if (m.reqGen != 0 && m.reqGen != asyncReqGen_) break;
                 if (m.ok) {
                     bool prev = suppressEditChange_;
                     suppressEditChange_ = true;
@@ -208,6 +238,7 @@ void SettingsWindow::drainAsyncMailbox() {
                 break;
 
             case AsyncMsg::Type::TestConn: {
+                if (m.reqGen != 0 && m.reqGen != asyncReqGen_) break;
                 std::wstring& dst = (m.connTarget == 0) ? builtinStatusText_
                                   : (m.connTarget == 1 ? externalStatusText_ : cloudStatusText_);
                 int& kind = (m.connTarget == 0) ? builtinStatusKind_

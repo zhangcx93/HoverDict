@@ -62,6 +62,8 @@ std::string DictDownloader::findInstalledPath(const OfficialDictSpec& spec) cons
 }
 
 void DictDownloader::setProgressObserver(ProgressObserver onUpdate) { slot_.setObserver(std::move(onUpdate)); }
+uint64_t DictDownloader::addProgressObserver(ProgressObserver onUpdate) { return slot_.addObserver(std::move(onUpdate)); }
+void DictDownloader::removeProgressObserver(uint64_t token) { slot_.removeObserver(token); }
 void DictDownloader::cancelDownload() { slot_.requestCancel(); }
 void DictDownloader::cancelAndJoin() { slot_.cancelAndJoin(); }
 DictDownloadSnapshot DictDownloader::downloadState() const { return slot_.snapshot(); }

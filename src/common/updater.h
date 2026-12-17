@@ -104,6 +104,8 @@ public:
     UpdateManager& operator=(const UpdateManager&) = delete;
 
     void setObserver(Observer cb);
+    uint64_t addObserver(Observer cb);
+    void removeObserver(uint64_t token);
     UpdateSnapshot snapshot() const;
     bool isBusy() const;
 
@@ -133,6 +135,8 @@ private:
     mutable std::mutex mu_;
     UpdateSnapshot state_;
     Observer observer_;
+    uint64_t nextObserverId_ = 0;
+    std::vector<std::pair<uint64_t, Observer>> extraObservers_;
     std::atomic<bool> cancelFlag_{ false };
     std::thread worker_;
 };
