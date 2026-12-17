@@ -1,9 +1,16 @@
 #include "test_harness.h"
 #include "platform/process.h"
 
+#ifndef _WIN32
+#include <csignal>
+#endif
+
 int gFailures = 0;
 
 int main() {
+#ifndef _WIN32
+    std::signal(SIGPIPE, SIG_IGN);
+#endif
     int selfUpdateExit = 0;
     if (hoverdict::platform::tryRunSelfUpdateHelperIfRequested(selfUpdateExit)) {
         return selfUpdateExit;

@@ -999,6 +999,7 @@ static NSImage* buildMenuBarTemplateIcon() {
 @end
 
 int main(int argc, const char* argv[]) {
+    signal(SIGPIPE, SIG_IGN);
     hoverdict::MacLaunchOptions opts{};
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--minimized") == 0) opts.cliMinimized = true;

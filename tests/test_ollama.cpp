@@ -135,8 +135,12 @@ public:
 private:
     static bool sendAll(TestSocket s, const char* data, size_t len) {
         size_t sent = 0;
+        int sendFlags = 0;
+#ifdef MSG_NOSIGNAL
+        sendFlags |= MSG_NOSIGNAL;
+#endif
         while (sent < len) {
-            auto n = send(s, data + sent, static_cast<int>(len - sent), 0);
+            auto n = send(s, data + sent, static_cast<int>(len - sent), sendFlags);
             if (n <= 0) return false;
             sent += static_cast<size_t>(n);
         }
@@ -187,6 +191,10 @@ private:
         DWORD tv = 1500;
         setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
 #else
+#ifdef SO_NOSIGPIPE
+        int noSigPipe = 1;
+        setsockopt(cli, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, sizeof(noSigPipe));
+#endif
         timeval tv{ 1, 500000 };
         setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
 #endif
