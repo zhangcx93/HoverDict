@@ -24,6 +24,7 @@ public:
     using SpeakCallback = std::function<uint64_t(const std::string& text)>;
     using StopSpeakCallback = std::function<void()>;
     using LookupCallback = std::function<DictEntry(const std::string& word)>;
+    using ContainsCallback = std::function<bool(const std::string& word)>;
     using StateCallback = std::function<void(bool visible, const RectI& cardRect, const RectI& wordRect,
                                              bool isNewShow, bool pinned, bool requireEnterBeforeAutoLeave)>;
 
@@ -36,6 +37,7 @@ public:
     void setSpeakCallback(SpeakCallback cb) { onSpeak_ = std::move(cb); }
     void setStopSpeakCallback(StopSpeakCallback cb) { onStopSpeak_ = std::move(cb); }
     void setLookupCallback(LookupCallback cb) { onLookup_ = std::move(cb); }
+    void setContainsCallback(ContainsCallback cb) { onContains_ = std::move(cb); }
     void setStateCallback(StateCallback cb) { onStateChanged_ = std::move(cb); }
 
     void showOffline(uint64_t requestId, const DictEntry& entry, const OcrHit& ocrHit,
@@ -139,6 +141,7 @@ private:
     SpeakCallback onSpeak_;
     StopSpeakCallback onStopSpeak_;
     LookupCallback onLookup_;
+    ContainsCallback onContains_;
     StateCallback onStateChanged_;
 
     DictEntry dict_;

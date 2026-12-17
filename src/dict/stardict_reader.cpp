@@ -12,13 +12,19 @@
 
 namespace hoverdict {
 
-bool StarDictReader::open(const std::wstring& ifoPath) {
+void StarDictReader::close() {
     loaded_ = false;
+    dictFile_.close();
     entries_.clear();
     hasRaChunks_ = false;
     dzChunkSizes_.clear();
     dzChunkOffsets_.clear();
     plainFallbackBuf_.clear();
+    chunkCache_.clear();
+}
+
+bool StarDictReader::open(const std::wstring& ifoPath) {
+    close();
 
     std::ifstream f(fsPathFromWide(ifoPath));
     if (!f.is_open()) return false;
@@ -57,18 +63,23 @@ bool StarDictReader::open(const std::wstring& ifoPath) {
     if (fileExistsW(dzPath)) {
         dictPath_ = dzPath;
         isDictZip_ = true;
-        if (!initDictZip(dzPath)) return false;
+        if (!initDictZip(dzPath)) { close(); return false; }
+        if (hasRaChunks_ && !dictFile_.open(wideToUtf8(dzPath))) { close(); return false; }
     } else if (fileExistsW(rawDictPath)) {
         dictPath_ = rawDictPath;
         isDictZip_ = false;
+        if (getFileSize64W(rawDictPath) > 0 && !dictFile_.open(wideToUtf8(rawDictPath))) {
+            close();
+            return false;
+        }
     } else {
         return false;
     }
 
     entries_.reserve(expectedWords > 0 ? expectedWords : 1024);
-    if (!loadIdx(idxPath, idxGz, offsetBits)) return false;
+    if (!loadIdx(idxPath, idxGz, offsetBits)) { close(); return false; }
 
-    std::sort(entries_.begin(), entries_.end(), [](const EntryRef& a, const EntryRef& b) {
+    std::stable_sort(entries_.begin(), entries_.end(), [](const EntryRef& a, const EntryRef& b) {
         return a.keyLower < b.keyLower;
     });
 
@@ -96,7 +107,7 @@ bool StarDictReader::loadIdx(const std::wstring& idxPath, bool isGzip, int offse
 
         EntryRef ref;
         ref.headword.assign(reinterpret_cast<const char*>(idx.data() + pos), nul - pos);
-        ref.keyLower = toLowerAscii(ref.headword);
+        ref.keyLower = toLowerUtf8(ref.headword, hasTurkishSpecificChars(ref.headword));
         const uint8_t* meta = idx.data() + nul + 1;
         ref.offset = (offBytes == 8) ? readBE64(meta) : readBE32(meta);
         ref.size = readBE32(meta + offBytes);
@@ -176,16 +187,40 @@ bool StarDictReader::initDictZip(const std::wstring& dzPath) {
     return inflateGzipRaw(raw.data(), raw.size(), plainFallbackBuf_);
 }
 
+std::shared_ptr<const std::vector<uint8_t>> StarDictReader::readDzChunk(size_t ci) const {
+    if (ci >= dzChunkSizes_.size() || !dictFile_.isOpen()) return nullptr;
+    if (auto cached = chunkCache_.getShared(ci)) return cached;
+
+    const uint64_t off = dzChunkOffsets_[ci];
+    const uint32_t csize = dzChunkSizes_[ci];
+    if (off + csize > dictFile_.size()) return nullptr;
+
+    mz_stream strm{};
+    if (mz_inflateInit2(&strm, -MZ_DEFAULT_WINDOW_BITS) != MZ_OK) return nullptr;
+    strm.next_in = dictFile_.data() + off;
+    strm.avail_in = csize;
+
+    auto decomp = std::make_shared<std::vector<uint8_t>>(dzChunkLen_ + 64);
+    strm.next_out = decomp->data();
+    strm.avail_out = static_cast<unsigned int>(decomp->size());
+    int ret = mz_inflate(&strm, MZ_SYNC_FLUSH);
+    size_t have = decomp->size() - strm.avail_out;
+    mz_inflateEnd(&strm);
+    if (ret != MZ_OK && ret != MZ_STREAM_END && ret != MZ_BUF_ERROR) return nullptr;
+    decomp->resize(have);
+
+    std::shared_ptr<const std::vector<uint8_t>> cptr = std::move(decomp);
+    chunkCache_.putShared(ci, cptr);
+    return cptr;
+}
+
 bool StarDictReader::readRawRecord(uint64_t offset, uint32_t size, std::string& outData) const {
     if (size == 0 || size > 4 * 1024 * 1024) return false;
-    std::lock_guard<std::mutex> lock(ioMu_);
 
     if (!isDictZip_) {
-        std::ifstream f(fsPathFromWide(dictPath_), std::ios::binary);
-        if (!f.is_open()) return false;
-        f.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
-        outData.resize(size);
-        return f.read(outData.data(), size).good();
+        if (!dictFile_.isOpen() || offset + size > dictFile_.size()) return false;
+        outData.assign(reinterpret_cast<const char*>(dictFile_.data() + offset), size);
+        return true;
     }
 
     if (!hasRaChunks_) {
@@ -199,37 +234,31 @@ bool StarDictReader::readRawRecord(uint64_t offset, uint32_t size, std::string& 
     size_t lastChunk  = static_cast<size_t>((offset + size - 1) / dzChunkLen_);
     if (lastChunk >= dzChunkSizes_.size()) return false;
 
-    std::ifstream f(fsPathFromWide(dictPath_), std::ios::binary);
-    if (!f.is_open()) return false;
+    size_t rel = static_cast<size_t>(offset - static_cast<uint64_t>(firstChunk) * dzChunkLen_);
+    if (firstChunk == lastChunk) {
+        auto chunk = readDzChunk(firstChunk);
+        if (!chunk || rel + size > chunk->size()) return false;
+        outData.assign(reinterpret_cast<const char*>(chunk->data() + rel), size);
+        return true;
+    }
 
     std::vector<uint8_t> combined;
     combined.reserve((lastChunk - firstChunk + 1) * dzChunkLen_);
-
     for (size_t ci = firstChunk; ci <= lastChunk; ++ci) {
-        std::vector<uint8_t> comp(dzChunkSizes_[ci]);
-        f.seekg(static_cast<std::streamoff>(dzChunkOffsets_[ci]), std::ios::beg);
-        if (!f.read(reinterpret_cast<char*>(comp.data()), static_cast<std::streamsize>(comp.size()))) {
-            return false;
-        }
-        mz_stream strm{};
-        if (mz_inflateInit2(&strm, -MZ_DEFAULT_WINDOW_BITS) != MZ_OK) return false;
-        strm.next_in = comp.data();
-        strm.avail_in = static_cast<unsigned int>(comp.size());
-
-        std::vector<uint8_t> decomp(dzChunkLen_ + 64);
-        strm.next_out = decomp.data();
-        strm.avail_out = static_cast<unsigned int>(decomp.size());
-        int ret = mz_inflate(&strm, MZ_SYNC_FLUSH);
-        size_t have = decomp.size() - strm.avail_out;
-        mz_inflateEnd(&strm);
-        if (ret != MZ_OK && ret != MZ_STREAM_END && ret != MZ_BUF_ERROR) return false;
-        combined.insert(combined.end(), decomp.begin(), decomp.begin() + have);
+        auto chunk = readDzChunk(ci);
+        if (!chunk) return false;
+        combined.insert(combined.end(), chunk->begin(), chunk->end());
     }
-
-    size_t rel = static_cast<size_t>(offset - static_cast<uint64_t>(firstChunk) * dzChunkLen_);
     if (rel + size > combined.size()) return false;
     outData.assign(reinterpret_cast<const char*>(combined.data() + rel), size);
     return true;
+}
+
+bool StarDictReader::containsExact(const std::string& lowerKey) const {
+    if (!loaded_ || lowerKey.empty()) return false;
+    auto it = std::lower_bound(entries_.begin(), entries_.end(), lowerKey,
+        [](const EntryRef& a, const std::string& k) { return a.keyLower < k; });
+    return it != entries_.end() && it->keyLower == lowerKey && it->size > 0;
 }
 
 bool StarDictReader::lookupExact(const std::string& lowerKey, DictEntry& outEntry) const {

@@ -36,7 +36,7 @@ bool MappedFile::open(const std::string& pathUtf8) {
     close();
     if (pathUtf8.empty()) return false;
     std::wstring pathW = utf8ToWide(pathUtf8);
-    impl_->file = CreateFileW(pathW.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+    impl_->file = CreateFileW(pathW.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
     if (impl_->file == INVALID_HANDLE_VALUE) {
         return false;

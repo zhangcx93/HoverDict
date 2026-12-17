@@ -131,6 +131,46 @@ public:
         }
     }
 
+    bool containsExact(const std::string& lowerKey) const override {
+        if (lowerKey.empty()) return false;
+        @autoreleasepool {
+            NSString* nsWord = [NSString stringWithUTF8String:lowerKey.c_str()];
+            if (!nsWord || nsWord.length == 0) return false;
+            CFRange range = CFRangeMake(0, static_cast<CFIndex>(nsWord.length));
+            const DcsApi& api = dcsApi();
+            std::lock_guard<std::mutex> lock(dcsMutex());
+            if (api.copyActive) {
+                CFArrayRef active = api.copyActive(nullptr);
+                if (active) {
+                    const CFIndex count = CFArrayGetCount(active);
+                    for (CFIndex i = 0; i < count; ++i) {
+                        auto dict = static_cast<DCSDictionaryRef>(CFArrayGetValueAtIndex(active, i));
+                        if (!dict || (api.isNetwork && api.isNetwork(dict))) continue;
+                        CFStringRef defRef = DCSCopyTextDefinition(dict, (__bridge CFStringRef)nsWord, range);
+                        if (defRef) {
+                            Boolean nonEmpty = CFStringGetLength(defRef) > 0;
+                            CFRelease(defRef);
+                            if (nonEmpty) {
+                                CFRelease(active);
+                                return true;
+                            }
+                        }
+                    }
+                    if (count > 0) {
+                        CFRelease(active);
+                        return false;
+                    }
+                    CFRelease(active);
+                }
+            }
+            CFStringRef defRef = DCSCopyTextDefinition(nullptr, (__bridge CFStringRef)nsWord, range);
+            if (!defRef) return false;
+            Boolean nonEmpty = CFStringGetLength(defRef) > 0;
+            CFRelease(defRef);
+            return nonEmpty;
+        }
+    }
+
     bool lookupExact(const std::string& lowerKey, DictEntry& outEntry) const override {
         std::vector<DictEntry> all;
         if (!lookupAllExact(lowerKey, all) || all.empty()) return false;

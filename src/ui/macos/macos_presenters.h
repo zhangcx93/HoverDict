@@ -20,6 +20,7 @@ public:
     using SpeakCallback = std::function<uint64_t(const std::string&)>;
     using StopSpeakCallback = std::function<void()>;
     using LookupCallback = std::function<DictEntry(const std::string&)>;
+    using ContainsCallback = std::function<bool(const std::string&)>;
     using StateCallback = std::function<void(bool visible, const RectI& cardRect, const RectI& wordRect,
                                              bool isNewShow, bool pinned, bool requireEnterBeforeAutoLeave)>;
 
@@ -29,6 +30,7 @@ public:
     void setSpeakCallback(SpeakCallback cb);
     void setStopSpeakCallback(StopSpeakCallback cb);
     void setLookupCallback(LookupCallback cb);
+    void setContainsCallback(ContainsCallback cb);
     void setStateCallback(StateCallback cb);
 
     void onTtsStateChanged(uint64_t generation, bool speaking);

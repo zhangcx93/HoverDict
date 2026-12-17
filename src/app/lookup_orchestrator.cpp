@@ -429,7 +429,7 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
     OcrPickupOptions ocrOpts;
     ocrOpts.sourceLanguages = cfgSnap.sourceLanguages;
     OcrHit hit = deps_.ocr->recognizeAtCursor(img, [this](const std::string& w) {
-        return deps_.dictMgr->lookup(w).found;
+        return deps_.dictMgr->containsWord(w);
     }, ocrOpts);
     if (cancelFlag->load(std::memory_order_acquire)) return;
 

@@ -205,6 +205,11 @@ bool DictManager::lookupExactAcrossDicts(const SlotList& slots, const std::strin
     return false;
 }
 
+bool containsBuiltinFallback(const std::string& lowerKey) {
+    DictEntry dummy;
+    return lookupBuiltinFallback(lowerKey, dummy);
+}
+
 DictEntry DictManager::lookup(const std::string& rawWord) const {
     auto slots = snapshotSlots();
     DictEntry result;
@@ -224,10 +229,10 @@ DictEntry DictManager::lookup(const std::string& rawWord) const {
 
     auto enrichWithLemma = [&](DictEntry& hit, const std::vector<std::string>& lemmaCands) {
         const bool isStub = isPureInflectionStubEntry(hit);
-        const std::string lowHw = toLowerAscii(hit.headword);
+        const std::string lowHw = toLowerUtf8(hit.headword, false);
         std::vector<std::string> tryKeys;
         if (!hit.lemma.empty()) {
-            std::string lowLem = toLowerAscii(hit.lemma);
+            std::string lowLem = toLowerUtf8(hit.lemma, false);
             if (lowLem != lowHw) tryKeys.push_back(std::move(lowLem));
         }
         if (isStub) {
@@ -300,14 +305,49 @@ bool DictManager::hasSystemDictionary() const {
     return false;
 }
 
+bool DictManager::containsWord(const std::string& rawWord) const {
+    auto slots = snapshotSlots();
+    auto candidates = generateLemmaCandidates(rawWord);
+    if (candidates.empty()) return false;
+
+    auto containsKey = [&](const std::string& lowerKey) -> bool {
+        if (lowerKey.empty()) return false;
+        // Probe local memory-mapped / indexed file dictionaries first (~50ns) before any OS dictionary IPC.
+        for (const auto& s : *slots) {
+            if (s.format != "System" && s.reader && s.reader->containsExact(lowerKey)) return true;
+        }
+        for (const auto& s : *slots) {
+            if (s.format == "System" && s.reader && s.reader->containsExact(lowerKey)) return true;
+        }
+        return slots->empty() && containsBuiltinFallback(lowerKey);
+    };
+
+    for (const auto& cand : candidates) {
+        if (containsKey(cand)) return true;
+    }
+
+    const std::string& exactLower = candidates[0];
+    size_t dash = exactLower.find('-');
+    if (dash != std::string::npos && dash > 1) {
+        std::string noDash;
+        for (char c : exactLower) if (c != '-') noDash.push_back(c);
+        for (const auto& cand : generateLemmaCandidates(noDash)) {
+            if (containsKey(cand)) return true;
+        }
+    }
+    return false;
+}
+
 bool DictManager::hasLocalOfflineEntry(const std::string& rawWord) const {
     auto slots = snapshotSlots();
-    std::string key = toLowerUtf8(trimAscii(rawWord), false);
+    std::string trimmed = trimAscii(rawWord);
+    std::string key = toLowerUtf8(trimmed, false);
     if (key.empty()) return false;
-    DictEntry tmp;
+    std::string keyTr = toLowerUtf8(trimmed, true);
     for (const auto& s : *slots) {
         if (s.format == "System" || !s.reader) continue;
-        if (s.reader->lookupExact(key, tmp)) return true;
+        if (s.reader->containsExact(key)) return true;
+        if (keyTr != key && s.reader->containsExact(keyTr)) return true;
     }
     return false;
 }

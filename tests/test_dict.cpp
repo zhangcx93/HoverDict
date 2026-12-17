@@ -95,6 +95,9 @@ void testStarDictAndMdxRoundTrip() {
         EXPECT_EQ(e.source, std::string("UnitTestSD"));
         EXPECT_TRUE(!e.senses.empty());
         EXPECT_EQ(e.senses[0].pos, std::string("adj."));
+        EXPECT_TRUE(sd.containsExact("ephemeral"));
+        EXPECT_TRUE(!sd.containsExact("nonexistent"));
+        sd.close();
 
         removeFileIfExistsW(ifo);
         removeFileIfExistsW(idx);
@@ -184,8 +187,214 @@ void testStarDictAndMdxRoundTrip() {
         EXPECT_EQ(e.source, std::string("UnitTestMDX"));
         EXPECT_TRUE(!e.senses.empty());
         EXPECT_EQ(e.senses[0].pos, std::string("n."));
+        EXPECT_TRUE(mr.containsExact("ephemera"));
+        EXPECT_TRUE(mr.containsExact("ephemeral"));
+        EXPECT_TRUE(!mr.containsExact("nonexistent"));
+        mr.close();
 
         removeFileIfExistsW(mdxPath);
+    }
+
+    // 3) Zero-copy BlockLruCache::getShared identity check
+    {
+        BlockLruCache<uint32_t, 4> lru;
+        lru.put(7u, std::vector<uint8_t>{ 1, 2, 3, 4 });
+        auto p1 = lru.getShared(7u);
+        auto p2 = lru.getShared(7u);
+        EXPECT_TRUE(p1 != nullptr && p2 != nullptr);
+        EXPECT_TRUE(p1.get() == p2.get());
+        EXPECT_EQ(p1->size(), static_cast<size_t>(4));
+    }
+
+    // 4) Unicode case-folding consistency across StarDict, MDict (@LINK), Lemmatizer, and DictManager
+    {
+        EXPECT_EQ(generateLemmaCandidates("\xC3\x9C" "BUNGEN")[0], std::string("\xC3\xBC" "bungen"));
+
+        // StarDict with capitalized German, French, Cyrillic, and Turkish headwords
+        std::wstring ifo = base + L"uni_sd.ifo";
+        std::wstring idx = base + L"uni_sd.idx";
+        std::wstring dict = base + L"uni_sd.dict";
+        struct KwDef { const char* hw; const char* def; };
+        const KwDef sdItems[] = {
+            { "\xC3\x9C" "bung", "n. exercise; practice" },
+            { "\xC3\x89" "cole", "n. school" },
+            { "\xD0\x9C\xD0\xBE\xD1\x81\xD0\xBA\xD0\xB2\xD0\xB0", "n. Moscow" },
+            { "I\xC5\x9F\xC4\xB1" "k", "n. light" },
+            { "\xC4\xB0" "stanbul", "n. Istanbul" }
+        };
+        std::vector<uint8_t> dictBytes;
+        std::vector<uint8_t> idxBytes;
+        for (const auto& it : sdItems) {
+            uint32_t off = static_cast<uint32_t>(dictBytes.size());
+            uint32_t sz = static_cast<uint32_t>(std::strlen(it.def));
+            dictBytes.insert(dictBytes.end(), it.def, it.def + sz);
+            idxBytes.insert(idxBytes.end(), it.hw, it.hw + std::strlen(it.hw) + 1);
+            writeBE32(idxBytes, off);
+            writeBE32(idxBytes, sz);
+        }
+        {
+            std::ofstream df(fsPathFromWide(dict), std::ios::binary);
+            df.write(reinterpret_cast<const char*>(dictBytes.data()), static_cast<std::streamsize>(dictBytes.size()));
+            std::ofstream xf(fsPathFromWide(idx), std::ios::binary);
+            xf.write(reinterpret_cast<const char*>(idxBytes.data()), static_cast<std::streamsize>(idxBytes.size()));
+            std::ofstream f(fsPathFromWide(ifo));
+            f << "StarDict's dict ifo file\nversion=2.4.2\nwordcount=5\nidxfilesize=" << idxBytes.size()
+              << "\nbookname=UnicodeSD\nsametypesequence=m\n";
+        }
+
+        DictManager dmSd;
+        dmSd.loadFromPaths({ wideToUtf8(ifo) });
+        for (const char* q : { "\xC3\x9C" "bung", "\xC3\xBC" "bung", "\xC3\x9C" "BUNG",
+                               "\xC3\x89" "cole", "\xC3\xA9" "cole", "\xC3\x89" "COLE",
+                               "\xD0\x9C\xD0\xBE\xD1\x81\xD0\xBA\xD0\xB2\xD0\xB0",
+                               "\xD0\xBC\xD0\xBE\xD1\x81\xD0\xBA\xD0\xB2\xD0\xB0",
+                               "\xD0\x9C\xD0\x9E\xD0\xA1\xD0\x9A\xD0\x92\xD0\x90",
+                               "I\xC5\x9F\xC4\xB1" "k", "\xC4\xB1\xC5\x9F\xC4\xB1" "k", "I\xC5\x9E" "IK",
+                               "\xC4\xB0" "stanbul", "istanbul", "\xC4\xB0" "STANBUL" }) {
+            EXPECT_TRUE(dmSd.containsWord(q));
+            EXPECT_TRUE(dmSd.lookup(q).found);
+        }
+        dmSd.loadFromPaths({});
+        removeFileIfExistsW(ifo);
+        removeFileIfExistsW(idx);
+        removeFileIfExistsW(dict);
+
+        // MDict v2.0 with capitalized Unicode headword + @@@LINK= redirect to capitalized Unicode target
+        std::wstring mdxUni = base + L"uni.mdx";
+        auto zlibBlock = [](const std::vector<uint8_t>& raw) {
+            mz_ulong cLen = mz_compressBound(static_cast<mz_ulong>(raw.size()));
+            std::vector<uint8_t> comp(cLen);
+            mz_compress(comp.data(), &cLen, raw.data(), static_cast<mz_ulong>(raw.size()));
+            comp.resize(cLen);
+            std::vector<uint8_t> blk;
+            writeBE32(blk, 0x02000000u);
+            writeBE32(blk, 0x00000000u);
+            blk.insert(blk.end(), comp.begin(), comp.end());
+            return blk;
+        };
+        std::vector<uint8_t> hdrBytes = utf8ToUtf16LeBytes(
+            "<Dictionary GeneratedByEngineVersion=\"2.0\" Encoding=\"UTF-8\" Encrypted=\"0\" Title=\"UniMDX\" />");
+        std::string r0 = "<div>n. school</div>";
+        std::string r1 = "@@@LINK=\xC3\x89" "cole";
+        std::vector<uint8_t> recRaw(r0.begin(), r0.end());
+        recRaw.push_back(0);
+        uint64_t r1Off = recRaw.size();
+        recRaw.insert(recRaw.end(), r1.begin(), r1.end());
+        recRaw.push_back(0);
+        auto recBlk = zlibBlock(recRaw);
+
+        const std::string w0 = "\xC3\x89" "cole";
+        const std::string w1 = "\xC3\x89" "coles";
+        std::vector<uint8_t> kbRaw;
+        writeBE64(kbRaw, 0);
+        kbRaw.insert(kbRaw.end(), w0.begin(), w0.end());
+        kbRaw.push_back(0);
+        writeBE64(kbRaw, r1Off);
+        kbRaw.insert(kbRaw.end(), w1.begin(), w1.end());
+        kbRaw.push_back(0);
+        auto kbComp = zlibBlock(kbRaw);
+
+        std::vector<uint8_t> kbiRaw;
+        writeBE64(kbiRaw, 2);
+        writeBE16(kbiRaw, static_cast<uint16_t>(w0.size()));
+        kbiRaw.insert(kbiRaw.end(), w0.begin(), w0.end());
+        kbiRaw.push_back(0);
+        writeBE16(kbiRaw, static_cast<uint16_t>(w1.size()));
+        kbiRaw.insert(kbiRaw.end(), w1.begin(), w1.end());
+        kbiRaw.push_back(0);
+        writeBE64(kbiRaw, kbComp.size());
+        writeBE64(kbiRaw, kbRaw.size());
+        auto kbiComp = zlibBlock(kbiRaw);
+
+        std::vector<uint8_t> mdx;
+        writeBE32(mdx, static_cast<uint32_t>(hdrBytes.size()));
+        mdx.insert(mdx.end(), hdrBytes.begin(), hdrBytes.end());
+        writeBE32(mdx, 0);
+        writeBE64(mdx, 1);
+        writeBE64(mdx, 2);
+        writeBE64(mdx, kbiRaw.size());
+        writeBE64(mdx, kbiComp.size());
+        writeBE64(mdx, kbComp.size());
+        writeBE32(mdx, 0);
+        mdx.insert(mdx.end(), kbiComp.begin(), kbiComp.end());
+        mdx.insert(mdx.end(), kbComp.begin(), kbComp.end());
+        writeBE64(mdx, 1);
+        writeBE64(mdx, 2);
+        writeBE64(mdx, 16);
+        writeBE64(mdx, recBlk.size());
+        writeBE64(mdx, recBlk.size());
+        writeBE64(mdx, recRaw.size());
+        size_t mdxRecPayloadStart = mdx.size();
+        mdx.insert(mdx.end(), recBlk.begin(), recBlk.end());
+        {
+            std::ofstream mf(fsPathFromWide(mdxUni), std::ios::binary);
+            mf.write(reinterpret_cast<const char*>(mdx.data()), static_cast<std::streamsize>(mdx.size()));
+        }
+
+        DictManager dmMdx;
+        dmMdx.loadFromPaths({ wideToUtf8(mdxUni) });
+        EXPECT_TRUE(dmMdx.lookup("\xC3\xA9" "cole").found);
+        EXPECT_TRUE(dmMdx.lookup("\xC3\x89" "COLE").found);
+        DictEntry redir = dmMdx.lookup("\xC3\xA9" "coles");
+        EXPECT_TRUE(redir.found);
+        EXPECT_TRUE(!redir.senses.empty() && redir.senses[0].zh.find("school") != std::string::npos);
+        dmMdx.loadFromPaths({});
+
+        // 5) Corrupt compressed record payload in MDX & HDICT to prove containsExact / containsWord /
+        //    hasLocalOfflineEntry perform ZERO block decompression or record reads.
+        for (size_t i = mdxRecPayloadStart + 8; i < mdx.size(); ++i) mdx[i] = 0xFFu;
+        {
+            std::ofstream mf(fsPathFromWide(mdxUni), std::ios::binary | std::ios::trunc);
+            mf.write(reinterpret_cast<const char*>(mdx.data()), static_cast<std::streamsize>(mdx.size()));
+        }
+
+        std::wstring corruptHdict = base + L"corrupt.hdict";
+        std::string hdErr;
+        std::vector<HdictRawEntry> hdRaw = {
+            { "run", "run", "", "", "", "v. move fast", "" },
+            { "\xC3\xBC" "bung", "\xC3\x9C" "bung", "", "DE", "", "n. exercise", "" },
+            { "\xC3\xBC" "bungen", "\xC3\x9C" "bungen", "", "", "\xC3\x9C" "bung", "pl. of \xC3\x9C" "bung", "" }
+        };
+        EXPECT_TRUE(writeHdictFile(corruptHdict, "CorruptTest", std::move(hdRaw), hdErr));
+        // Verify Unicode lemma enrichment before corrupting HDICT block bytes
+        {
+            DictManager dmEnrich;
+            dmEnrich.loadFromPaths({ wideToUtf8(corruptHdict) });
+            DictEntry plHit = dmEnrich.lookup("\xC3\x9C" "bungen");
+            EXPECT_TRUE(plHit.found);
+            EXPECT_EQ(plHit.tags, std::string("DE"));
+        }
+        {
+            std::vector<uint8_t> hbytes;
+            EXPECT_TRUE(readFileBytesW(corruptHdict, hbytes));
+            HdictHeader hdr{};
+            std::memcpy(&hdr, hbytes.data(), sizeof(HdictHeader));
+            HdictBlockMeta bm{};
+            std::memcpy(&bm, hbytes.data() + hdr.blockTableOffset, sizeof(HdictBlockMeta));
+            for (size_t i = 0; i < bm.compressedSize; ++i) {
+                hbytes[static_cast<size_t>(bm.fileOffset) + i] = 0xFFu;
+            }
+            std::ofstream hf(fsPathFromWide(corruptHdict), std::ios::binary | std::ios::trunc);
+            hf.write(reinterpret_cast<const char*>(hbytes.data()), static_cast<std::streamsize>(hbytes.size()));
+        }
+
+        DictManager dmIndexOnly;
+        dmIndexOnly.loadFromPaths({ wideToUtf8(corruptHdict), wideToUtf8(mdxUni) });
+        // Full lookup must fail because record payloads are intentionally corrupted
+        EXPECT_TRUE(!dmIndexOnly.lookup("run").found);
+        EXPECT_TRUE(!dmIndexOnly.lookup("\xC3\xA9" "cole").found);
+        // Index-only existence probes must succeed in O(log N) without touching record blocks!
+        EXPECT_TRUE(dmIndexOnly.hasLocalOfflineEntry("RUN"));
+        EXPECT_TRUE(dmIndexOnly.hasLocalOfflineEntry("\xC3\x9C" "BUNG"));
+        EXPECT_TRUE(dmIndexOnly.hasLocalOfflineEntry("\xC3\x89" "COLE"));
+        EXPECT_TRUE(dmIndexOnly.containsWord("Running"));
+        EXPECT_TRUE(dmIndexOnly.containsWord("ru-n"));
+        EXPECT_TRUE(dmIndexOnly.containsWord("\xC3\xA9" "coles"));
+        EXPECT_TRUE(!dmIndexOnly.containsWord("definitelynotawordxyz"));
+        dmIndexOnly.loadFromPaths({});
+
+        removeFileIfExistsW(mdxUni);
+        removeFileIfExistsW(corruptHdict);
     }
 }
 
@@ -217,6 +426,19 @@ void testRealHdictIfPresent() {
     auto t1 = std::chrono::steady_clock::now();
     double avgUs = std::chrono::duration<double, std::micro>(t1 - t0).count() / std::size(words);
     std::cout << "Real ECDICT (" << info[0].entries << " entries) avg lookup: " << avgUs << " us\n";
+
+    auto tCjk0 = std::chrono::steady_clock::now();
+    size_t cjkHits = 0;
+    for (uint32_t cp = 0x4E00; cp <= 0x9FFF; ++cp) {
+        std::string ch;
+        encodeUtf8Codepoint(cp, ch);
+        if (mgr.hasLocalOfflineEntry(ch)) ++cjkHits;
+    }
+    double cjkScanMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tCjk0).count();
+    std::cout << "Real ECDICT 20992-CJK index-only scan: " << cjkScanMs << " ms (hits=" << cjkHits << ")\n";
+    EXPECT_TRUE(cjkScanMs < 150.0);
+    EXPECT_TRUE(mgr.containsWord("Representations"));
+    EXPECT_TRUE(!mgr.containsWord("nonexistent_token_xyz"));
 
     DictEntry reprE = mgr.lookup("representations");
     EXPECT_TRUE(reprE.found);

@@ -2,8 +2,9 @@
 
 #include "common/types.h"
 #include "dict/dict_codec.h"
+#include "platform/mapped_file.h"
 #include <cstdint>
-#include <mutex>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -14,13 +15,15 @@ namespace hoverdict {
 class MdxReader : public IDictReader {
 public:
     MdxReader() = default;
-    ~MdxReader() override = default;
+    ~MdxReader() override { close(); }
 
     bool open(const std::wstring& mdxPath);
+    void close();
     const std::string& name() const override { return title_; }
     size_t entryCount() const override { return entries_.size(); }
 
     bool lookupExact(const std::string& lowerKey, DictEntry& outEntry) const override;
+    bool containsExact(const std::string& lowerKey) const override;
 
 private:
     struct KeyEntry {
@@ -38,11 +41,12 @@ private:
     };
 
     bool lookupInternal(const std::string& lowerKey, DictEntry& outEntry, int depth) const;
-    bool readRecordBlock(size_t blockIdx, std::vector<uint8_t>& outBlock) const;
+    std::shared_ptr<const std::vector<uint8_t>> readRecordBlock(size_t blockIdx) const;
     std::string decodeRecordText(const uint8_t* data, size_t len) const;
 
     bool loaded_ = false;
     std::wstring path_;
+    platform::MappedFile file_;
     std::string title_ = "MDict";
     bool isV2_ = true;
     bool isUtf16_ = false;
@@ -51,8 +55,7 @@ private:
     std::vector<KeyEntry> entries_;
     std::vector<RecordBlockInfo> recordBlocks_;
 
-    mutable std::mutex ioMu_;
-    BlockLruCache<size_t, 8> cache_;
+    BlockLruCache<size_t, 16> cache_;
 };
 
 } // namespace hoverdict

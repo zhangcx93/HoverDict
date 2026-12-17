@@ -19,7 +19,9 @@ public:
                        bool includeSystemDict = false,
                        const std::string& accent = "us");
     DictEntry lookup(const std::string& rawWord) const;
-    // Fast O(1) existence check against local file dictionaries only (skips dynamic OS system dictionaries).
+    // Fast index-only existence check across loaded dictionaries + lemmatizer (zero block decompression for local readers).
+    bool containsWord(const std::string& rawWord) const;
+    // Fast O(log N) index-only existence check against local file dictionaries only (skips dynamic OS system dictionaries).
     bool hasLocalOfflineEntry(const std::string& rawWord) const;
 
     struct LoadedDictInfo {

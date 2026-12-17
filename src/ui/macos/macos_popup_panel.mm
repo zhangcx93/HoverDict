@@ -264,6 +264,7 @@ struct MacPopupPresenter::Impl {
     MacPopupPresenter::SpeakCallback onSpeak;
     MacPopupPresenter::StopSpeakCallback onStopSpeak;
     MacPopupPresenter::LookupCallback onLookup;
+    MacPopupPresenter::ContainsCallback onContains;
     MacPopupPresenter::StateCallback onState;
 
     // Active state
@@ -729,7 +730,8 @@ struct MacPopupPresenter::Impl {
                 : ((!dict.lemma.empty() && toLowerUtf8(dict.lemma) != toLowerUtf8(dict.headword)) ? dict.lemma : "");
             if (!chipWord.empty()) {
                 lemmaChipWord = chipWord;
-                lemmaChipClickable = viewingLemma || (onLookup != nullptr && onLookup(chipWord).found);
+                lemmaChipClickable = viewingLemma ||
+                    (onContains ? onContains(chipWord) : (onLookup != nullptr && onLookup(chipWord).found));
                 std::string chipLabel = (viewingLemma ? "\xE2\x86\xA9 " : "\xE2\x86\x90 ") + chipWord;
                 layLemma.build(chipLabel, macui::uiFont(kFontBadge, NSFontWeightMedium),
                                macui::toNsColor(pal.lemmaText), contentW - 40.0, 0.0, true);
@@ -1760,6 +1762,7 @@ MacPopupPresenter::~MacPopupPresenter() {
 void MacPopupPresenter::setSpeakCallback(SpeakCallback cb) { impl_->onSpeak = std::move(cb); }
 void MacPopupPresenter::setStopSpeakCallback(StopSpeakCallback cb) { impl_->onStopSpeak = std::move(cb); }
 void MacPopupPresenter::setLookupCallback(LookupCallback cb) { impl_->onLookup = std::move(cb); }
+void MacPopupPresenter::setContainsCallback(ContainsCallback cb) { impl_->onContains = std::move(cb); }
 void MacPopupPresenter::setStateCallback(StateCallback cb) { impl_->onState = std::move(cb); }
 
 void MacPopupPresenter::onTtsStateChanged(uint64_t generation, bool speaking) {

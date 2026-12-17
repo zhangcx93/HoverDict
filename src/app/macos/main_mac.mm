@@ -140,6 +140,7 @@ public:
         popup_.setSpeakCallback([this](const std::string& text) { return tts_.speakAsync(text); });
         popup_.setStopSpeakCallback([this]() { tts_.cancelPlayback(); });
         popup_.setLookupCallback([this](const std::string& w) { return services_.dictMgr().lookup(w); });
+        popup_.setContainsCallback([this](const std::string& w) { return services_.dictMgr().containsWord(w); });
         popup_.setStateCallback([this](bool vis, const RectI& card, const RectI& word,
                                        bool isNewShow, bool pinned, bool requireEnter) {
             hotkeys_.updatePopupState(vis, card, word, isNewShow, pinned, requireEnter);

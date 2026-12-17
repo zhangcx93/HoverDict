@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <fstream>
 #include <list>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -22,6 +23,11 @@ public:
     virtual const std::string& name() const = 0;
     virtual size_t entryCount() const = 0;
     virtual bool lookupExact(const std::string& lowerKey, DictEntry& outEntry) const = 0;
+    // Fast index-only existence probe (O(log N), zero block decompression / HTML parsing for local readers).
+    virtual bool containsExact(const std::string& lowerKey) const {
+        DictEntry tmp;
+        return lookupExact(lowerKey, tmp);
+    }
     // Optional multi-dictionary lookup hook (e.g. macOS DictionaryServices returns hits from every active OS dictionary).
     virtual bool lookupAllExact(const std::string& lowerKey, std::vector<DictEntry>& outEntries) const {
         DictEntry single;
@@ -174,24 +180,26 @@ inline std::string stripDictHtml(const std::string& html, bool collapseBlankLine
 template <typename Key, size_t Capacity>
 class BlockLruCache {
 public:
+    using BlockPtr = std::shared_ptr<const std::vector<uint8_t>>;
+
     void clear() {
         std::lock_guard<std::mutex> lk(mu_);
         order_.clear();
         map_.clear();
     }
 
-    bool get(const Key& k, std::vector<uint8_t>& out) const {
+    BlockPtr getShared(const Key& k) const {
         std::lock_guard<std::mutex> lk(mu_);
         auto it = map_.find(k);
-        if (it == map_.end()) return false;
+        if (it == map_.end()) return nullptr;
         order_.erase(it->second.second);
         order_.push_front(k);
         it->second.second = order_.begin();
-        out = it->second.first;
-        return true;
+        return it->second.first;
     }
 
-    void put(const Key& k, const std::vector<uint8_t>& data) const {
+    void putShared(const Key& k, BlockPtr data) const {
+        if (!data) return;
         std::lock_guard<std::mutex> lk(mu_);
         auto it = map_.find(k);
         if (it != map_.end()) {
@@ -205,13 +213,24 @@ public:
             order_.pop_back();
         }
         order_.push_front(k);
-        map_[k] = { data, order_.begin() };
+        map_[k] = { std::move(data), order_.begin() };
+    }
+
+    bool get(const Key& k, std::vector<uint8_t>& out) const {
+        BlockPtr ptr = getShared(k);
+        if (!ptr) return false;
+        out = *ptr;
+        return true;
+    }
+
+    void put(const Key& k, std::vector<uint8_t> data) const {
+        putShared(k, std::make_shared<const std::vector<uint8_t>>(std::move(data)));
     }
 
 private:
     mutable std::mutex mu_;
     mutable std::list<Key> order_;
-    mutable std::unordered_map<Key, std::pair<std::vector<uint8_t>, typename std::list<Key>::iterator>> map_;
+    mutable std::unordered_map<Key, std::pair<BlockPtr, typename std::list<Key>::iterator>> map_;
 };
 
 } // namespace hoverdict

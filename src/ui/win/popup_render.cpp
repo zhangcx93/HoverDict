@@ -115,7 +115,8 @@ void PopupWindow::buildOfflineLayouts() {
             : ((!dict_.lemma.empty() && toLowerUtf8(dict_.lemma) != toLowerUtf8(dict_.headword)) ? dict_.lemma : "");
         if (!chipWord.empty()) {
             lemmaChipWord_ = utf8ToWide(chipWord);
-            lemmaChipClickable_ = viewingLemma_ || (onLookup_ != nullptr && onLookup_(chipWord).found);
+            lemmaChipClickable_ = viewingLemma_ ||
+                (onContains_ ? onContains_(chipWord) : (onLookup_ != nullptr && onLookup_(chipWord).found));
             dw->CreateTextLayout(lemmaChipWord_.c_str(), static_cast<UINT32>(lemmaChipWord_.size()),
                                  dictFmt_.badge.Get(), std::max(120.0f, contentW - 44.0f), 20.0f, &layLemma_);
             if (layLemma_) lemmaPillW = ui::measureLemmaChipWidth(layLemma_.Get());

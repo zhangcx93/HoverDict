@@ -162,27 +162,27 @@ bool HdictReader::open(const std::wstring& path) {
     return true;
 }
 
-bool HdictReader::readBlock(uint32_t blockIdx, std::vector<uint8_t>& outBlock) const {
-    if (blockIdx >= header_.numBlocks) return false;
-    if (cache_.get(blockIdx, outBlock)) return true;
+std::shared_ptr<const std::vector<uint8_t>> HdictReader::readBlock(uint32_t blockIdx) const {
+    if (blockIdx >= header_.numBlocks) return nullptr;
+    if (auto cached = cache_.getShared(blockIdx)) return cached;
 
     const HdictBlockMeta& meta = blocks_[blockIdx];
-    if (meta.fileOffset + meta.compressedSize > fileSize_) return false;
+    if (meta.fileOffset + meta.compressedSize > fileSize_) return nullptr;
 
-    std::vector<uint8_t> raw(meta.uncompressedSize);
+    auto raw = std::make_shared<std::vector<uint8_t>>(meta.uncompressedSize);
     mz_ulong dstLen = meta.uncompressedSize;
-    if (mz_uncompress(raw.data(), &dstLen, view_ + meta.fileOffset, meta.compressedSize) != MZ_OK ||
+    if (mz_uncompress(raw->data(), &dstLen, view_ + meta.fileOffset, meta.compressedSize) != MZ_OK ||
         dstLen != meta.uncompressedSize) {
-        return false;
+        return nullptr;
     }
 
-    cache_.put(blockIdx, raw);
-    outBlock = std::move(raw);
-    return true;
+    std::shared_ptr<const std::vector<uint8_t>> cptr = std::move(raw);
+    cache_.putShared(blockIdx, cptr);
+    return cptr;
 }
 
-bool HdictReader::lookupExact(const std::string& lowerKey, DictEntry& outEntry) const {
-    if (!view_ || header_.numEntries == 0 || lowerKey.empty()) return false;
+const HdictIndexEntry* HdictReader::findIndexEntry(const std::string& lowerKey) const {
+    if (!view_ || header_.numEntries == 0 || lowerKey.empty()) return nullptr;
 
     // Binary search sorted index
     uint32_t lo = 0;
@@ -190,6 +190,7 @@ bool HdictReader::lookupExact(const std::string& lowerKey, DictEntry& outEntry) 
     while (lo < hi) {
         uint32_t mid = lo + (hi - lo) / 2;
         const HdictIndexEntry& e = index_[mid];
+        if (static_cast<uint64_t>(header_.keyPoolOffset) + e.keyOffset + e.keyLen > fileSize_) return nullptr;
         const char* k = keyPool_ + e.keyOffset;
         size_t minLen = std::min<size_t>(e.keyLen, lowerKey.size());
         int cmp = std::memcmp(k, lowerKey.data(), minLen);
@@ -201,17 +202,29 @@ bool HdictReader::lookupExact(const std::string& lowerKey, DictEntry& outEntry) 
         else hi = mid;
     }
 
-    if (lo >= header_.numEntries) return false;
+    if (lo >= header_.numEntries) return nullptr;
     const HdictIndexEntry& hit = index_[lo];
+    if (static_cast<uint64_t>(header_.keyPoolOffset) + hit.keyOffset + hit.keyLen > fileSize_) return nullptr;
     if (hit.keyLen != lowerKey.size() ||
         std::memcmp(keyPool_ + hit.keyOffset, lowerKey.data(), lowerKey.size()) != 0) {
-        return false;
+        return nullptr;
     }
+    return &hit;
+}
 
-    std::vector<uint8_t> block;
-    if (!readBlock(hit.blockIdx, block)) return false;
+bool HdictReader::containsExact(const std::string& lowerKey) const {
+    return findIndexEntry(lowerKey) != nullptr;
+}
 
-    size_t pos = hit.offsetInBlock;
+bool HdictReader::lookupExact(const std::string& lowerKey, DictEntry& outEntry) const {
+    const HdictIndexEntry* hit = findIndexEntry(lowerKey);
+    if (!hit) return false;
+
+    auto blockPtr = readBlock(hit->blockIdx);
+    if (!blockPtr) return false;
+    const auto& block = *blockPtr;
+
+    size_t pos = hit->offsetInBlock;
     auto readStr = [&](std::string& dst) -> bool {
         if (pos + 2 > block.size()) return false;
         uint16_t len = 0;

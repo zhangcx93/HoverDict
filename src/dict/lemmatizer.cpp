@@ -81,10 +81,13 @@ std::vector<std::string> generateLemmaCandidates(const std::string& rawWord) {
         if (seen.insert(s).second) out.push_back(s);
     };
 
-    std::string w = toLowerAscii(trimAscii(rawWord));
+    std::string trimmed = trimAscii(rawWord);
+    std::string w = toLowerUtf8(trimmed, false);
     if (w.empty()) return out;
 
     add(w);
+    std::string wTr = toLowerUtf8(trimmed, true);
+    if (!wTr.empty() && wTr != w) add(wTr);
 
     // Contraction base strip
     size_t apos = w.find('\'');

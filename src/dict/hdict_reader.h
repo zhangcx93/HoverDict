@@ -53,9 +53,11 @@ public:
 
     // Exact lowercase key lookup (thread-safe).
     bool lookupExact(const std::string& lowerKey, DictEntry& outEntry) const override;
+    bool containsExact(const std::string& lowerKey) const override;
 
 private:
-    bool readBlock(uint32_t blockIdx, std::vector<uint8_t>& outBlock) const;
+    const HdictIndexEntry* findIndexEntry(const std::string& lowerKey) const;
+    std::shared_ptr<const std::vector<uint8_t>> readBlock(uint32_t blockIdx) const;
 
     platform::MappedFile file_;
     const uint8_t* view_ = nullptr;

@@ -143,11 +143,16 @@ std::string parseXmlAttr(const std::string& xml, const std::string& attrName) {
 
 } // namespace
 
-bool MdxReader::open(const std::wstring& mdxPath) {
+void MdxReader::close() {
     loaded_ = false;
+    file_.close();
     entries_.clear();
     recordBlocks_.clear();
     cache_.clear();
+}
+
+bool MdxReader::open(const std::wstring& mdxPath) {
+    close();
     path_ = mdxPath;
 
     std::ifstream f(fsPathFromWide(mdxPath), std::ios::binary);
@@ -279,7 +284,8 @@ bool MdxReader::open(const std::wstring& mdxPath) {
                 word.assign(reinterpret_cast<const char*>(decomp.data() + start), p - start);
                 ++p;
             }
-            entries_.push_back({ toLowerAscii(word), std::move(word), recOff, 0 });
+            std::string keyLow = toLowerUtf8(word, hasTurkishSpecificChars(word));
+            entries_.push_back({ std::move(keyLow), std::move(word), recOff, 0 });
         }
     }
 
@@ -319,39 +325,35 @@ bool MdxReader::open(const std::wstring& mdxPath) {
         }
     }
 
-    std::sort(entries_.begin(), entries_.end(), [](const KeyEntry& a, const KeyEntry& b) {
+    std::stable_sort(entries_.begin(), entries_.end(), [](const KeyEntry& a, const KeyEntry& b) {
         return a.keyLower < b.keyLower;
     });
+    f.close();
+    if (!file_.open(wideToUtf8(mdxPath))) {
+        close();
+        return false;
+    }
 
     loaded_ = true;
     logInfo("Loaded MDX '" + title_ + "' (" + std::to_string(entries_.size()) + " entries)");
     return true;
 }
 
-bool MdxReader::readRecordBlock(size_t blockIdx, std::vector<uint8_t>& outBlock) const {
-    if (blockIdx >= recordBlocks_.size()) return false;
-    if (cache_.get(blockIdx, outBlock)) return true;
+std::shared_ptr<const std::vector<uint8_t>> MdxReader::readRecordBlock(size_t blockIdx) const {
+    if (blockIdx >= recordBlocks_.size() || !file_.isOpen()) return nullptr;
+    if (auto cached = cache_.getShared(blockIdx)) return cached;
 
-    std::vector<uint8_t> comp;
-    {
-        std::lock_guard<std::mutex> lock(ioMu_);
-        const auto& rbi = recordBlocks_[blockIdx];
-        std::ifstream f(fsPathFromWide(path_), std::ios::binary);
-        if (!f.is_open()) return false;
-        f.seekg(static_cast<std::streamoff>(rbi.compOffset), std::ios::beg);
-        comp.resize(static_cast<size_t>(rbi.compSize));
-        if (!f.read(reinterpret_cast<char*>(comp.data()), static_cast<std::streamsize>(comp.size()))) {
-            return false;
-        }
-    }
+    const auto& rbi = recordBlocks_[blockIdx];
+    if (rbi.compOffset + rbi.compSize > file_.size()) return nullptr;
 
-    std::vector<uint8_t> decomp;
-    if (!decompressMdxBlock(comp.data(), comp.size(), static_cast<size_t>(recordBlocks_[blockIdx].decompSize), decomp)) {
-        return false;
+    auto decomp = std::make_shared<std::vector<uint8_t>>();
+    if (!decompressMdxBlock(file_.data() + rbi.compOffset, static_cast<size_t>(rbi.compSize),
+                            static_cast<size_t>(rbi.decompSize), *decomp)) {
+        return nullptr;
     }
-    cache_.put(blockIdx, decomp);
-    outBlock = std::move(decomp);
-    return true;
+    std::shared_ptr<const std::vector<uint8_t>> cptr = std::move(decomp);
+    cache_.putShared(blockIdx, cptr);
+    return cptr;
 }
 
 std::string MdxReader::decodeRecordText(const uint8_t* data, size_t len) const {
@@ -376,8 +378,9 @@ bool MdxReader::lookupInternal(const std::string& lowerKey, DictEntry& outEntry,
     --rbIt;
     size_t blockIdx = static_cast<size_t>(rbIt - recordBlocks_.begin());
 
-    std::vector<uint8_t> block;
-    if (!readRecordBlock(blockIdx, block)) return false;
+    auto blockPtr = readRecordBlock(blockIdx);
+    if (!blockPtr) return false;
+    const auto& block = *blockPtr;
 
     size_t rel = static_cast<size_t>(it->recordOffset - rbIt->decompOffset);
     if (rel >= block.size()) return false;
@@ -386,7 +389,8 @@ bool MdxReader::lookupInternal(const std::string& lowerKey, DictEntry& outEntry,
 
     // Follow MDict @@@LINK= redirects
     if (raw.rfind("@@@LINK=", 0) == 0) {
-        std::string target = toLowerAscii(trimAscii(raw.substr(8)));
+        std::string rawTarget = trimAscii(raw.substr(8));
+        std::string target = toLowerUtf8(rawTarget, hasTurkishSpecificChars(rawTarget));
         if (!target.empty() && target != lowerKey) {
             return lookupInternal(target, outEntry, depth + 1);
         }
@@ -411,6 +415,13 @@ bool MdxReader::lookupInternal(const std::string& lowerKey, DictEntry& outEntry,
         outEntry.rawFallback = plain;
     }
     return true;
+}
+
+bool MdxReader::containsExact(const std::string& lowerKey) const {
+    if (!loaded_ || lowerKey.empty()) return false;
+    auto it = std::lower_bound(entries_.begin(), entries_.end(), lowerKey,
+        [](const KeyEntry& a, const std::string& k) { return a.keyLower < k; });
+    return it != entries_.end() && it->keyLower == lowerKey && it->recordLength > 0;
 }
 
 bool MdxReader::lookupExact(const std::string& lowerKey, DictEntry& outEntry) const {

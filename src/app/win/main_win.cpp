@@ -99,6 +99,7 @@ public:
         popup_.setSpeakCallback([this](const std::string& t) { return tts_.speakAsync(t); });
         popup_.setStopSpeakCallback([this]() { tts_.cancelPlayback(); });
         popup_.setLookupCallback([this](const std::string& w) { return services_.dictMgr().lookup(w); });
+        popup_.setContainsCallback([this](const std::string& w) { return services_.dictMgr().containsWord(w); });
         popup_.setStateCallback([this](bool vis, const RectI& card, const RectI& word,
                                        bool isNewShow, bool pinned, bool requireEnterBeforeAutoLeave) {
             hotkeys_.updatePopupState(vis, card, word, isNewShow, pinned, requireEnterBeforeAutoLeave);
