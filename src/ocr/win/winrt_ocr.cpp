@@ -412,6 +412,7 @@ struct WinrtOcrEngine::Impl {
             if (hasWordBoxAtCursor(primaryLines, img.cursorX, img.cursorY, img.dpi)) diag.sawBoxAtCursor = true;
 
             for (size_t k = 1; k < order.size(); ++k) {
+                if (opts.cancelFlag && opts.cancelFlag->load(std::memory_order_acquire)) break;
                 bool needNext = !hit.found;
                 if (!needNext) {
                     if (looksLikeGarbledOcrText(hit.sentence)) {
@@ -511,7 +512,7 @@ OcrHit WinrtOcrEngine::recognizeAtCursor(const CapturedImage& img,
 
     // On HiDPI screens (scale == 1), small fonts (<=18 DIPs) can suffer interior-stroke collapse
     // on CJK glyphs (e.g. 闻->闫) or miss entirely at 1x. Retry on a tight cursor strip at 2x.
-    if (scale == 1) {
+    if (scale == 1 && !(opts.cancelFlag && opts.cancelFlag->load(std::memory_order_acquire))) {
         const float dpiScale = std::max(1.0f, static_cast<float>(img.dpi) / 96.0f);
         const int smallGlyphMaxPx = std::max(20, static_cast<int>(std::round(18.0f * dpiScale)));
         const bool needSmallGlyph2x =
@@ -539,7 +540,7 @@ OcrHit WinrtOcrEngine::recognizeAtCursor(const CapturedImage& img,
         }
     }
 
-    if (!hit.found) {
+    if (!hit.found && !(opts.cancelFlag && opts.cancelFlag->load(std::memory_order_acquire))) {
         const Impl::CursorLocalStats localStats = Impl::estimateCursorLocalStats(img);
         // Only retry with inverted contrast on dark backgrounds when OCR failed due to low contrast
         // or missed boxes — NOT when crisp high-contrast glyphs were already segmented at the cursor
@@ -615,6 +616,7 @@ std::string WinrtOcrEngine::recognizeRegionText(const CapturedImage& img,
             SoftwareBitmap bmp = Impl::buildSoftwareBitmap(img, fullRect, scale, invertContrast);
             Impl::ScopeClose<SoftwareBitmap> bmpGuard{ bmp };
             for (size_t idx : order) {
+                if (opts.cancelFlag && opts.cancelFlag->load(std::memory_order_acquire)) break;
                 OcrResult res = impl_->engines[idx].engine.RecognizeAsync(bmp).get();
                 auto lines = Impl::extractLines(res, img.screenX, img.screenY, scale);
                 std::string text = joinLinesToParagraphs(std::move(lines));
@@ -632,7 +634,7 @@ std::string WinrtOcrEngine::recognizeRegionText(const CapturedImage& img,
     };
 
     std::string text = runRegionPass(false);
-    if (text.empty()) {
+    if (text.empty() && !(opts.cancelFlag && opts.cancelFlag->load(std::memory_order_acquire))) {
         // Compute average luminance across region for dark-UI contrast-inversion retry
         uint64_t sum = 0, cnt = 0;
         const int stepX = std::max(1, img.width / 48);

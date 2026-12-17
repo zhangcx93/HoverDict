@@ -168,7 +168,8 @@ public:
                                   const HighlightedText& translation,
                                   const std::function<DictEntry(const std::string&)>& dictLookup,
                                   std::vector<WordAlignment>& outAlignments,
-                                  const std::atomic<bool>* cancelFlag = nullptr);
+                                  const std::atomic<bool>* cancelFlag = nullptr,
+                                  const std::vector<WordAlignment>* precomputedDictAlignments = nullptr);
 
     // Quick connection test for Settings dialog (cooperatively cancellable).
     static bool testConnection(const std::string& endpoint,

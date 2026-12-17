@@ -970,20 +970,24 @@ void testLlmFallbackWordLocatorAndHighlightUpdate() {
     {
         struct MockPopup final : IPopupPresenter {
             int offlineShows = 0, fallbackShows = 0, aiApplies = 0, anchorUpdates = 0, hides = 0;
+            int speakCalls = 0, finishPendingCalls = 0;
+            bool lastOfflineAiPending = false;
+            std::string lastFinishError;
             RectI lastAnchorRect{};
             OcrHit lastOfflineHit{};
-            void showOffline(uint64_t, const DictEntry&, const OcrHit& hit, const CapturedImage&, const AppConfig&, bool) override {
+            void showOffline(uint64_t, const DictEntry&, const OcrHit& hit, const CapturedImage&, const AppConfig&, bool aiPend) override {
                 ++offlineShows;
                 lastOfflineHit = hit;
+                lastOfflineAiPending = aiPend;
             }
             void showVisionFallbackPending(uint64_t, const CapturedImage&, const AppConfig&) override { ++fallbackShows; }
             void applyAiResult(uint64_t, const AiExplainResult&, const DictEntry*) override { ++aiApplies; }
             void updateAnchorWordRect(uint64_t, const RectI& r) override { ++anchorUpdates; lastAnchorRect = r; }
-            void finishAiPending(uint64_t, bool, const std::string&) override {}
+            void finishAiPending(uint64_t, bool, const std::string& err) override { ++finishPendingCalls; lastFinishError = err; }
             void showParagraphPending(uint64_t, const RectI&, const CapturedImage&, const AppConfig&, const std::string&) override {}
             void appendParagraphStreamChunk(uint64_t, const std::string&) override {}
             void finishParagraphStream(uint64_t, bool, const std::string&, const std::string&) override {}
-            void speakWord() override {}
+            void speakWord() override { ++speakCalls; }
             void hide() override { ++hides; }
             bool isPinned() const override { return false; }
         };
@@ -1104,5 +1108,203 @@ void testLlmFallbackWordLocatorAndHighlightUpdate() {
         EXPECT_EQ(popup.offlineShows, 1);
         EXPECT_EQ(popup.lastOfflineHit.word, std::string("Play"));
         EXPECT_EQ(popup.lastOfflineHit.wordRect.left, preLlmRect.left);
+        EXPECT_TRUE(!popup.lastOfflineAiPending); // Final AI folded before showOffline -> no transient aiPending!
+
+        // Step E: Pre-hold hasCorrectedDict + headwordReplaced + autoReadOnHover speaks word ONCE (not twice!)
+        cfg.autoReadOnHover = true;
+        popup.speakCalls = 0;
+        orch.beginPrefetchAt(400, 260); // reqId = 4
+        {
+            auto offE = std::make_unique<OfflinePayload>();
+            offE->requestId = 4;
+            offE->aiPending = true;
+            offE->ocrHit.found = true;
+            offE->ocrHit.word = "Juestic";
+            offE->ocrHit.wordRect = { 385, 250, 425, 270 };
+            offE->entry.headword = "Juestic";
+            orch.handleOfflineReady(std::move(offE));
+
+            auto aiE = std::make_unique<AiPayload>();
+            aiE->requestId = 4;
+            aiE->result.ok = true;
+            aiE->result.isPartial = false;
+            aiE->result.word = "justice";
+            aiE->hasCorrectedDict = true;
+            aiE->headwordReplaced = true;
+            aiE->correctedDict.found = true;
+            aiE->correctedDict.headword = "justice";
+            orch.handleAiResult(std::move(aiE));
+        }
+        orch.onHoldTriggeredAt(400, 260);
+        EXPECT_EQ(popup.speakCalls, 1);
+        cfg.autoReadOnHover = false;
+
+        // Step F: Pre-hold partial AiResult (isPartial=true) + pre-hold AiDone error calls finishAiPending on hold
+        popup.finishPendingCalls = 0;
+        popup.lastFinishError.clear();
+        const int prevAiApplies = popup.aiApplies;
+        orch.beginPrefetchAt(420, 280); // reqId = 5
+        {
+            auto offF = std::make_unique<OfflinePayload>();
+            offF->requestId = 5;
+            offF->aiPending = true;
+            offF->ocrHit.found = true;
+            offF->ocrHit.word = "ephemeral";
+            offF->ocrHit.wordRect = { 400, 270, 460, 290 };
+            offF->entry.found = true;
+            offF->entry.headword = "ephemeral";
+            orch.handleOfflineReady(std::move(offF));
+
+            auto aiPart = std::make_unique<AiPayload>();
+            aiPart->requestId = 5;
+            aiPart->result.ok = true;
+            aiPart->result.isPartial = true;
+            aiPart->result.word = "ephemeral";
+            aiPart->result.contextMeaning = "fleeting";
+            orch.handleAiResult(std::move(aiPart));
+            orch.handleAiDone(5, false, "Stream interrupted before completion");
+        }
+        orch.onHoldTriggeredAt(420, 280);
+        EXPECT_EQ(popup.aiApplies, prevAiApplies + 1);
+        EXPECT_EQ(popup.finishPendingCalls, 1);
+        EXPECT_EQ(popup.lastFinishError, std::string("Stream interrupted before completion"));
+
+        // Step G: onPopupDismissed during an already-in-flight unarmed prefetch preserves the unarmed highlight,
+        // whereas dismissing an armed popup resets uiArmed_ back to false.
+        orch.beginPrefetchAt(500, 300); // reqId = 6
+        {
+            auto offG = std::make_unique<OfflinePayload>();
+            offG->requestId = 6;
+            offG->ocrHit.found = true;
+            offG->ocrHit.word = "window";
+            offG->ocrHit.wordRect = { 480, 290, 530, 310 };
+            offG->entry.found = true;
+            offG->entry.headword = "window";
+            orch.handleOfflineReady(std::move(offG));
+        }
+        EXPECT_TRUE(hl.visible && !hl.lastArmed);
+        orch.onPopupDismissed(false); // Old popup auto-leave timer fires after new prefetch began
+        EXPECT_TRUE(hl.visible && !hl.lastArmed); // Unarmed prefetch highlight NOT clobbered!
+        const int prevOfflineShows = popup.offlineShows;
+        orch.onHoldTriggeredAt(500, 300);
+        EXPECT_EQ(popup.offlineShows, prevOfflineShows + 1); // Instant 0ms promotion succeeded!
+        orch.onPopupDismissed(true); // Armed dismiss -> uiArmed_ must reset to false (reqId advances to 7)
+        EXPECT_TRUE(!hl.visible);
+
+        // Step H: Live worker gates local/external AI behind hold threshold on beginPrefetchAt so cancelled
+        // < holdMs modifier taps run Capture+OCR+OfflineReady with ZERO wasted prepareLocalAi/LLM calls!
+        {
+            struct StubCapture final : IScreenCapture {
+                bool captureAroundCursor(int cx, int cy, CapturedImage& out) override {
+                    out = {};
+                    out.width = 120; out.height = 60; out.dpi = 96;
+                    out.cursorX = cx; out.cursorY = cy;
+                    out.monitorRect = out.workRect = { 0, 0, 1920, 1080 };
+                    out.bgra.assign(static_cast<size_t>(out.width) * out.height * 4, 240);
+                    return true;
+                }
+                bool captureRegion(const RectI&, CapturedImage&) override { return false; }
+                void invalidate() override {}
+            };
+            struct StubOcr final : IOcrEngine {
+                OcrHit recognizeAtCursor(const CapturedImage& img, const WordExistsFn&, const OcrPickupOptions&) override {
+                    OcrHit h;
+                    h.found = true;
+                    h.word = "hover";
+                    h.wordRect = { img.cursorX - 20, img.cursorY - 10, img.cursorX + 20, img.cursorY + 10 };
+                    return h;
+                }
+                std::string recognizeRegionText(const CapturedImage&, const OcrPickupOptions&) override { return {}; }
+            };
+            StubCapture capStub;
+            StubOcr ocrStub;
+            DictManager dmStub;
+            AppConfig liveCfg = cfg;
+            liveCfg.ai.enabled = true;
+            liveCfg.ai.provider = "builtin_local";
+            liveCfg.ai.model = "qwen3.5-4b";
+            liveCfg.ai.managedLlama.modelPath = "models/fake.gguf";
+
+            std::atomic<int> offlineReadyEvents{ 0 };
+            std::atomic<int> prepareLocalAiCalls{ 0 };
+            LookupOrchestrator liveOrch;
+            LookupOrchestrator::Deps liveDeps;
+            liveDeps.capture = &capStub;
+            liveDeps.ocr = &ocrStub;
+            liveDeps.dictMgr = &dmStub;
+            liveDeps.popup = &popup;
+            liveDeps.wordHighlight = &hl;
+            liveDeps.cfg = &liveCfg;
+            liveDeps.postUiEvent = [&](UiEvent ev) {
+                if (ev.kind == UiEvent::Kind::OfflineReady) {
+                    offlineReadyEvents.fetch_add(1, std::memory_order_acq_rel);
+                }
+            };
+            liveDeps.prepareLocalAi = [&](const AppConfig&, const std::atomic<bool>*,
+                                          std::shared_ptr<void>&, std::string& outErr) {
+                prepareLocalAiCalls.fetch_add(1, std::memory_order_acq_rel);
+                outErr = "stub abort";
+                return false;
+            };
+            liveOrch.attach(std::move(liveDeps));
+            liveOrch.start();
+
+            liveOrch.beginPrefetchAt(200, 200);
+            for (int i = 0; i < 60 && offlineReadyEvents.load(std::memory_order_acquire) == 0; ++i) {
+                platform::sleepMs(5);
+            }
+            EXPECT_EQ(offlineReadyEvents.load(), 1);
+            platform::sleepMs(25);
+            // Must remain gated at 0 calls while unarmed before holdMs!
+            EXPECT_EQ(prepareLocalAiCalls.load(), 0);
+            liveOrch.cancelPrefetch();
+            liveOrch.stop();
+            EXPECT_EQ(prepareLocalAiCalls.load(), 0);
+        }
+    }
+
+    // 6) CapturedImage::cloneMetadata() zero-allocation proof & 65,536-entry FP16->sRGB8 LUT bit-exact proof
+    {
+        CapturedImage full;
+        full.width = 640; full.height = 360;
+        full.screenX = 120; full.screenY = 240;
+        full.cursorX = 330; full.cursorY = 410;
+        full.dpi = 144; full.pixelScale = 2.0f;
+        full.monitorRect = { 0, 0, 3840, 2160 };
+        full.workRect = { 0, 0, 3840, 2100 };
+        full.isFullscreenApp = true;
+        full.context.surfaceKind = "fullscreen";
+        full.context.windowTitle = "Elden Ring";
+        full.context.processName = "eldenring.exe";
+        full.targetRootHwnd = 0x12345u;
+        full.foregroundHwnd = 0x67890u;
+        full.capturedViaDxgi = true;
+        full.capturedHdr = true;
+        full.bgra.assign(static_cast<size_t>(full.width) * full.height * 4, 0xAB);
+
+        CapturedImage meta = full.cloneMetadata();
+        EXPECT_TRUE(meta.bgra.empty() && meta.bgra.capacity() == 0);
+        EXPECT_EQ(meta.width, 640);
+        EXPECT_EQ(meta.height, 360);
+        EXPECT_EQ(meta.screenX, 120);
+        EXPECT_EQ(meta.cursorX, 330);
+        EXPECT_EQ(meta.dpi, 144u);
+        EXPECT_EQ(meta.pixelScale, 2.0f);
+        EXPECT_EQ(meta.monitorRect.right, 3840);
+        EXPECT_TRUE(meta.isFullscreenApp && meta.capturedViaDxgi && meta.capturedHdr);
+        EXPECT_EQ(meta.context.windowTitle, std::string("Elden Ring"));
+        EXPECT_EQ(meta.targetRootHwnd, static_cast<uintptr_t>(0x12345u));
+
+        int lutMismatches = 0;
+        for (uint32_t bits = 0; bits < 65536u; ++bits) {
+            uint16_t h = static_cast<uint16_t>(bits);
+            if (fp16BitsToSrgb8(h) != fp16BitsToSrgb8Reference(h)) ++lutMismatches;
+        }
+        EXPECT_EQ(lutMismatches, 0);
+        EXPECT_EQ(fp16BitsToSrgb8(0x0000u), static_cast<uint8_t>(0));   // +0.0
+        EXPECT_EQ(fp16BitsToSrgb8(0xBC00u), static_cast<uint8_t>(0));   // -1.0
+        EXPECT_EQ(fp16BitsToSrgb8(0x7E00u), static_cast<uint8_t>(0));   // NaN
+        EXPECT_EQ(fp16BitsToSrgb8(0x3C00u), static_cast<uint8_t>(255)); // +1.0
+        EXPECT_EQ(fp16BitsToSrgb8(0x4400u), static_cast<uint8_t>(255)); // +4.0 HDR shoulder
     }
 }

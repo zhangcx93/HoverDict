@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common/types.h"
+#include <atomic>
 #include <functional>
 #include <string>
 #include <vector>
@@ -14,6 +15,8 @@ struct OcrPickupOptions {
     // Used as a soft tip for fast OCR pickup; unselected scripts do not steal neighboring
     // words and cleanly fall back to Vision LLM identification.
     std::vector<std::string> sourceLanguages = { "en" };
+    // Optional cooperative cancellation flag checked between multi-language / upscale / contrast OCR passes.
+    const std::atomic<bool>* cancelFlag = nullptr;
 };
 
 // Returns true if a raw OCR token looks like garbled mojibake (e.g. en-US OCR misreading CJK

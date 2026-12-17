@@ -327,7 +327,7 @@ void LocalRuntimeManager::startManagedLlamaLocked(const ManagedLlamaConfig& cfg,
             }
             if (stopRequested_.load(std::memory_order_acquire)) return false;
 
-            if (!skipWarmup) {
+            if (!skipWarmup && activeRequests_.load(std::memory_order_acquire) == 0) {
                 std::string chatUrl = "http://127.0.0.1:" + std::to_string(want.port) + "/v1/chat/completions";
                 std::string body = !want.mmprojPath.empty()
                     ? (std::string(R"({"model":")") + want.alias +

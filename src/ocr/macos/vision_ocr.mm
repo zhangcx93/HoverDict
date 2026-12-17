@@ -383,6 +383,8 @@ OcrHit VisionOcrEngine::recognizeAtCursor(const CapturedImage& img,
         return axHit;
     }
 
+    if (opts.cancelFlag && opts.cancelFlag->load(std::memory_order_acquire)) return OcrHit{};
+
     // Tier-1: Pre-warmed Apple Vision OCR + Retina pixel ink-tightening.
     std::vector<OcrLineBox> lines = runVisionLines(img, opts);
     OcrHit hit = extractHoveredWordAndSentence(lines, img.cursorX, img.cursorY, img.dpi, isKnownWord, opts);

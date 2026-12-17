@@ -50,6 +50,11 @@ private:
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
     Microsoft::WRL::ComPtr<IDXGIOutputDuplication> duplication_;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> cachedFrame_;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> stagingTex_;
+    UINT stagingW_ = 0;
+    UINT stagingH_ = 0;
+    DXGI_FORMAT stagingFmt_ = DXGI_FORMAT_UNKNOWN;
+    DXGI_FORMAT lastDxgiFormat_ = DXGI_FORMAT_UNKNOWN;
     DXGI_FORMAT cachedFormat_ = DXGI_FORMAT_UNKNOWN;
     std::wstring activeDeviceName_;
     RectI outputDesktopRect_{};

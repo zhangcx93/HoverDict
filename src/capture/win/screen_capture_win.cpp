@@ -13,32 +13,6 @@ namespace hoverdict {
 
 namespace {
 
-float halfToFloat(uint16_t h) {
-    uint32_t s = (h >> 15) & 0x1, e = (h >> 10) & 0x1F, m = h & 0x3FF, f = 0;
-    if (e == 0) {
-        if (m == 0) f = s << 31;
-        else {
-            while ((m & 0x400) == 0) { m <<= 1; --e; }
-            ++e; m &= ~0x400u;
-            f = (s << 31) | ((e + 112) << 23) | (m << 13);
-        }
-    } else if (e == 31) {
-        f = (s << 31) | 0x7F800000u | (m << 13);
-    } else {
-        f = (s << 31) | ((e + 112) << 23) | (m << 13);
-    }
-    float out = 0.0f;
-    std::memcpy(&out, &f, 4);
-    return out;
-}
-
-uint8_t linearHdrToSrgb8(float v) {
-    if (!(v > 0.0f)) return 0;
-    if (v > 1.0f) v = std::min(1.0f, v / (1.0f + (v - 1.0f) * 0.5f));
-    float s = (v <= 0.0031308f) ? (12.92f * v) : (1.055f * std::pow(v, 1.0f / 2.4f) - 0.055f);
-    return static_cast<uint8_t>(std::clamp(static_cast<int>(std::round(s * 255.0f)), 0, 255));
-}
-
 bool isAllBlackBgra(const std::vector<uint8_t>& bgra) {
     if (bgra.empty()) return true;
     for (size_t i = 0; i + 3 < bgra.size(); i += 4) {
@@ -106,6 +80,11 @@ void ScreenCapture::invalidate() {
 void ScreenCapture::releaseDuplicator(bool resetDevice) {
     duplication_.Reset();
     cachedFrame_.Reset();
+    stagingTex_.Reset();
+    stagingW_ = 0;
+    stagingH_ = 0;
+    stagingFmt_ = DXGI_FORMAT_UNKNOWN;
+    lastDxgiFormat_ = DXGI_FORMAT_UNKNOWN;
     cachedFormat_ = DXGI_FORMAT_UNKNOWN;
     hasCachedFrame_ = false;
     cachedFrameTick_ = 0;
@@ -244,26 +223,39 @@ bool ScreenCapture::copyTextureRoiToImage(ID3D11Texture2D* srcTex, const RectI& 
     int relB = std::clamp(static_cast<int>(std::ceil((roi.bottom - outputDesktopRect_.top) * scaleY)),
                           relT + 1, static_cast<int>(srcDesc.Height));
     int cropW = relR - relL, cropH = relB - relT;
+    lastDxgiFormat_ = srcDesc.Format;
 
-    D3D11_TEXTURE2D_DESC stDesc{};
-    stDesc.Width = static_cast<UINT>(cropW);
-    stDesc.Height = static_cast<UINT>(cropH);
-    stDesc.MipLevels = 1;
-    stDesc.ArraySize = 1;
-    stDesc.Format = srcDesc.Format;
-    stDesc.SampleDesc.Count = 1;
-    stDesc.Usage = D3D11_USAGE_STAGING;
-    stDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-
-    ComPtr<ID3D11Texture2D> staging;
-    if (FAILED(device_->CreateTexture2D(&stDesc, nullptr, &staging))) return false;
+    const UINT wantW = static_cast<UINT>(cropW);
+    const UINT wantH = static_cast<UINT>(cropH);
+    if (!stagingTex_ || stagingFmt_ != srcDesc.Format || stagingW_ < wantW || stagingH_ < wantH) {
+        const UINT allocW = (stagingFmt_ == srcDesc.Format) ? std::max(stagingW_, wantW) : wantW;
+        const UINT allocH = (stagingFmt_ == srcDesc.Format) ? std::max(stagingH_, wantH) : wantH;
+        D3D11_TEXTURE2D_DESC stDesc{};
+        stDesc.Width = std::min(allocW, srcDesc.Width);
+        stDesc.Height = std::min(allocH, srcDesc.Height);
+        stDesc.MipLevels = 1;
+        stDesc.ArraySize = 1;
+        stDesc.Format = srcDesc.Format;
+        stDesc.SampleDesc.Count = 1;
+        stDesc.Usage = D3D11_USAGE_STAGING;
+        stDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        stagingTex_.Reset();
+        if (FAILED(device_->CreateTexture2D(&stDesc, nullptr, &stagingTex_))) {
+            stagingW_ = stagingH_ = 0;
+            stagingFmt_ = DXGI_FORMAT_UNKNOWN;
+            return false;
+        }
+        stagingW_ = stDesc.Width;
+        stagingH_ = stDesc.Height;
+        stagingFmt_ = stDesc.Format;
+    }
 
     D3D11_BOX box{ static_cast<UINT>(relL), static_cast<UINT>(relT), 0,
                    static_cast<UINT>(relR), static_cast<UINT>(relB), 1 };
-    context_->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, srcTex, 0, &box);
+    context_->CopySubresourceRegion(stagingTex_.Get(), 0, 0, 0, 0, srcTex, 0, &box);
 
     D3D11_MAPPED_SUBRESOURCE mapped{};
-    if (FAILED(context_->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return false;
+    if (FAILED(context_->Map(stagingTex_.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return false;
 
     outImg.width = cropW;
     outImg.height = cropH;
@@ -276,13 +268,14 @@ bool ScreenCapture::copyTextureRoiToImage(ID3D11Texture2D* srcTex, const RectI& 
     const size_t rowBytes = static_cast<size_t>(cropW) * 4;
 
     if (srcDesc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+        const uint8_t* lut = fp16ToSrgb8Lut();
         for (int y = 0; y < cropH; ++y) {
             const auto* s16 = reinterpret_cast<const uint16_t*>(srcRow + y * mapped.RowPitch);
             uint8_t* d = dstRow + y * rowBytes;
             for (int x = 0; x < cropW; ++x) {
-                d[x * 4 + 2] = linearHdrToSrgb8(halfToFloat(s16[x * 4 + 0]));
-                d[x * 4 + 1] = linearHdrToSrgb8(halfToFloat(s16[x * 4 + 1]));
-                d[x * 4 + 0] = linearHdrToSrgb8(halfToFloat(s16[x * 4 + 2]));
+                d[x * 4 + 2] = lut[s16[x * 4 + 0]];
+                d[x * 4 + 1] = lut[s16[x * 4 + 1]];
+                d[x * 4 + 0] = lut[s16[x * 4 + 2]];
                 d[x * 4 + 3] = 255;
             }
         }
@@ -313,7 +306,7 @@ bool ScreenCapture::copyTextureRoiToImage(ID3D11Texture2D* srcTex, const RectI& 
             std::memcpy(dstRow + y * rowBytes, srcRow + y * mapped.RowPitch, rowBytes);
         }
     }
-    context_->Unmap(staging.Get(), 0);
+    context_->Unmap(stagingTex_.Get(), 0);
     return true;
 }
 
@@ -387,7 +380,15 @@ bool ScreenCapture::tryCaptureDxgi(const RectI& roi, CapturedImage& outImg) {
         outImg.bgra.clear(); outImg.width = 0; outImg.height = 0;
         ok = false;
     } else if (ok) {
-        updateCachedFrame(srcTex.Get(), true, outImg.isFullscreenApp);
+        if (outImg.isFullscreenApp) {
+            updateCachedFrame(srcTex.Get(), true, true);
+        } else if (cachedFrame_) {
+            // Cached full-frame VRAM backup is only ever consumed by tryCopyRecentCachedFullscreenFrame;
+            // release it on desktop HDR captures instead of blitting 66MB of 4K FP16 VRAM every hover.
+            cachedFrame_.Reset();
+            hasCachedFrame_ = false;
+            cachedFullscreenHwnd_ = nullptr;
+        }
     }
     srcTex.Reset();
     duplication_->ReleaseFrame();
@@ -507,7 +508,7 @@ bool ScreenCapture::captureMonitorRoi(HMONITOR hMon, int focusX, int focusY,
 
     auto markDxgi = [&](CapturedImage& img) {
         img.capturedViaDxgi = true;
-        img.capturedHdr = (cachedFormat_ == DXGI_FORMAT_R16G16B16A16_FLOAT);
+        img.capturedHdr = (lastDxgiFormat_ == DXGI_FORMAT_R16G16B16A16_FLOAT);
     };
     std::wstring devName(mi.szDevice);
     const bool preferDxgi = outImg.isFullscreenApp || isMonitorHdr(devName);
@@ -526,16 +527,16 @@ bool ScreenCapture::captureMonitorRoi(HMONITOR hMon, int focusX, int focusY,
     if (captureBitBlt(roi, outImg)) {
         if (!isAllBlackBgra(outImg.bgra)) return true;
         if (outImg.isFullscreenApp) {
-            CapturedImage cachedImg = outImg;
-            cachedImg.bgra.clear(); cachedImg.width = 0; cachedImg.height = 0;
+            CapturedImage cachedImg = outImg.cloneMetadata();
+            cachedImg.width = 0; cachedImg.height = 0;
             if (tryCopyRecentCachedFullscreenFrame(roi, cachedImg)) {
                 markDxgi(cachedImg);
                 outImg = std::move(cachedImg);
                 return true;
             }
         } else {
-            CapturedImage fbImg = outImg;
-            fbImg.bgra.clear(); fbImg.width = 0; fbImg.height = 0;
+            CapturedImage fbImg = outImg.cloneMetadata();
+            fbImg.width = 0; fbImg.height = 0;
             if (!preferDxgi && tryDxgiCapture()) return true;
             if (captureWindowFallback(focusX, focusY, roi, fbImg) && !isAllBlackBgra(fbImg.bgra)) {
                 outImg = std::move(fbImg);

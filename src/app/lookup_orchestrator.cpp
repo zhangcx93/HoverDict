@@ -114,10 +114,10 @@ uint64_t LookupOrchestrator::submitJob(bool isParagraphRegion, int cursorX, int 
     uint64_t reqId = ++currentReqId_;
     auto cancelFlag = std::make_shared<std::atomic<bool>>(false);
     const AiProvider prov = deps_.cfg->ai.effectiveProvider();
-    const bool deferLocalWake = (prov == AiProvider::BuiltinLocal) &&
-        deps_.isLocalAiStandby && deps_.isLocalAiStandby();
-    const bool useAiGate = !isParagraphRegion && deferCloudAi &&
-        (prov == AiProvider::CloudApi || deferLocalWake);
+    // Gate all LLM/VLM inference behind the hold threshold during speculative key-press prefetch so
+    // short modifier taps (< holdMs, e.g. Ctrl+Shift IME switch) still prefetch capture+OCR+dict+JPEG
+    // for 0ms popup latency without burning GPU/CPU/API calls before hold confirmation.
+    const bool useAiGate = !isParagraphRegion && deferCloudAi && (prov != AiProvider::Off);
     auto aiGate = useAiGate ? std::make_shared<AiGate>() : nullptr;
     {
         std::lock_guard<std::mutex> lock(cancelMu_);
@@ -157,6 +157,7 @@ void LookupOrchestrator::publishAiAndAlignments(
     const bool shouldAlign = runPhase2Align && hasTrans;
     HighlightedText sentSnap = shouldAlign ? aiRes.sentence : HighlightedText{};
     HighlightedText transSnap = shouldAlign ? aiRes.translation : HighlightedText{};
+    std::vector<WordAlignment> dictSeedSnap = shouldAlign ? aiRes.alignments : std::vector<WordAlignment>{};
     aip->result = std::move(aiRes);
     UiEvent ev;
     ev.kind = UiEvent::Kind::AiResult;
@@ -165,7 +166,8 @@ void LookupOrchestrator::publishAiAndAlignments(
 
     if (shouldAlign && !(cancelFlag && cancelFlag->load(std::memory_order_acquire))) {
         std::vector<WordAlignment> refined;
-        if (AiClient::alignSentencePair(cfgSnap, sentSnap, transSnap, dictLookupFn, refined, cancelFlag) &&
+        if (AiClient::alignSentencePair(cfgSnap, sentSnap, transSnap, dictLookupFn, refined,
+                                        cancelFlag, &dictSeedSnap) &&
             !(cancelFlag && cancelFlag->load(std::memory_order_acquire)) && !refined.empty()) {
             UiEvent aev;
             aev.kind = UiEvent::Kind::AiAlignments;
@@ -236,8 +238,13 @@ void LookupOrchestrator::onHoldTriggeredAt(int cursorX, int cursorY) {
                     off->entry = ai->correctedDict;
                     if (!ai->result.word.empty()) off->ocrHit.word = ai->result.word;
                     off->isVisionFallbackPending = false;
-                    off->aiPending = ai->result.isPartial;
                     ai->hasCorrectedDict = false;
+                    // presentOfflinePayload(*off) will already speak the folded corrected headword once
+                    // when autoReadOnHover is enabled; clear headwordReplaced to prevent duplicate TTS.
+                    ai->headwordReplaced = false;
+                }
+                if (ai && !ai->result.isPartial) {
+                    off->aiPending = false;
                 }
                 if (ai && ai->hasWordHighlightUpdate && !ai->wordRect.empty()) {
                     off->ocrHit.wordRect = ai->wordRect;
@@ -249,7 +256,9 @@ void LookupOrchestrator::onHoldTriggeredAt(int cursorX, int cursorY) {
                 if (!(off->isVisionFallbackPending && !ai && bufferedAiDone_ && bufferedAiDoneHideIfBlank_)) {
                     presentOfflinePayload(*off);
                     if (ai) applyAiPayload(*ai);
-                    else if (bufferedAiDone_) deps_.popup->finishAiPending(reqId, bufferedAiDoneHideIfBlank_, bufferedAiDoneError_);
+                    if (bufferedAiDone_ && (!ai || ai->result.isPartial)) {
+                        deps_.popup->finishAiPending(reqId, bufferedAiDoneHideIfBlank_, bufferedAiDoneError_);
+                    }
                 }
                 bufferedAiDone_ = false;
                 bufferedAiDoneHideIfBlank_ = false;
@@ -272,11 +281,14 @@ void LookupOrchestrator::onHoldTriggeredAt(int cursorX, int cursorY) {
 void LookupOrchestrator::onPopupDismissed(bool isEscape) {
     if (deps_.popup->isPinned()) return;
     deps_.popup->hide();
-    deps_.wordHighlight->onPopupDismissed(isEscape);
-    if (uiArmed_ || prefetchReqId_ == 0) {
+    // If a brand-new unarmed key-press prefetch is already in flight, do not tear down its
+    // unarmed highlight or cancel its worker when the previous popup auto-hides on mouse-leave.
+    const bool hasInFlightUnarmedPrefetch = (!uiArmed_ && prefetchReqId_ != 0);
+    if (!hasInFlightUnarmedPrefetch) {
+        deps_.wordHighlight->onPopupDismissed(isEscape);
         ++currentReqId_;
         cancelActive();
-        resetPrefetchState(uiArmed_);
+        resetPrefetchState(false);
     }
 }
 
@@ -418,6 +430,7 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
         }
     };
 
+    const auto tJob0 = std::chrono::steady_clock::now();
     CapturedImage img;
     if (!deps_.capture->captureAroundCursor(job.cursorX, job.cursorY, img)) {
         logWarn("ScreenCapture failed at (" + std::to_string(job.cursorX) + ", " + std::to_string(job.cursorY) + ")");
@@ -425,23 +438,27 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
         return;
     }
     if (cancelFlag->load(std::memory_order_acquire)) return;
+    const auto tCapDone = std::chrono::steady_clock::now();
 
     OcrPickupOptions ocrOpts;
     ocrOpts.sourceLanguages = cfgSnap.sourceLanguages;
+    ocrOpts.cancelFlag = cancelFlag.get();
     OcrHit hit = deps_.ocr->recognizeAtCursor(img, [this](const std::string& w) {
         return deps_.dictMgr->containsWord(w);
     }, ocrOpts);
     if (cancelFlag->load(std::memory_order_acquire)) return;
+    const auto tOcrDone = std::chrono::steady_clock::now();
 
     const AiProvider prov = cfgSnap.ai.effectiveProvider();
     const bool aiEnabled = isAiEffectivelyConfigured(cfgSnap);
     const bool isCloudProvider = (prov == AiProvider::CloudApi);
-    const bool visionCapable = probeVisionCapability(cfgSnap, aiEnabled, cancelFlag.get());
-    if (cancelFlag->load(std::memory_order_acquire)) return;
 
     if (!hit.found) {
         bool uniform = isUniformNearCursor(img);
-        bool useVision = visionCapable;
+        bool useVision = (aiEnabled && !uniform)
+            ? probeVisionCapability(cfgSnap, aiEnabled, cancelFlag.get())
+            : false;
+        if (cancelFlag->load(std::memory_order_acquire)) return;
         logInfo("Local OCR found no word under cursor; trying Vision fallback=" +
                 std::string((aiEnabled && useVision && !uniform) ? "yes" : "no") +
                 (uniform ? " (uniform cursor patch)" : ""));
@@ -453,8 +470,7 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
         {
             auto off = std::make_unique<OfflinePayload>();
             off->requestId = reqId;
-            off->capInfo = img;
-            off->capInfo.bgra.clear();
+            off->capInfo = img.cloneMetadata();
             off->aiPending = true;
             off->isVisionFallbackPending = true;
             UiEvent ev;
@@ -473,6 +489,7 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
         auto dictLookupFn = [this](const std::string& w) { return deps_.dictMgr->lookup(w); };
         CjkGlyphMatch cjkMatch;
         attachCjkPixelGlyphHint(deps_.cjkGlyphMatcher, dictLookupFn, cfgSnap, img, hit, cjkMatch);
+        if (cancelFlag->load(std::memory_order_acquire)) return;
 
         std::vector<uint8_t> jpeg;
         const int glyphH = cjkMatch.valid ? cjkMatch.glyphScreenRect.height() : 0;
@@ -579,6 +596,14 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
 
     DictEntry entry = lookupOrPlaceholder(*deps_.dictMgr, hit.word);
     DictEntry initialDict = entry;
+    const auto tDictDone = std::chrono::steady_clock::now();
+    {
+        const int capMs = static_cast<int>(std::chrono::duration<double, std::milli>(tCapDone - tJob0).count());
+        const int ocrMs = static_cast<int>(std::chrono::duration<double, std::milli>(tOcrDone - tCapDone).count());
+        const int dictMs = static_cast<int>(std::chrono::duration<double, std::milli>(tDictDone - tOcrDone).count());
+        logInfo("Offline ready '" + hit.word + "' [phases: cap=" + std::to_string(capMs) +
+                "ms ocr=" + std::to_string(ocrMs) + "ms dict=" + std::to_string(dictMs) + "ms]");
+    }
 
     {
         auto off = std::make_unique<OfflinePayload>();
@@ -591,8 +616,7 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
             off->wordSignature = extractWordContentSignature(img, hit.wordRect);
             off->wordAnchor = platform::captureWordHighlightAnchor(img, hit.wordRect);
         }
-        off->capInfo = img;
-        off->capInfo.bgra.clear();
+        off->capInfo = img.cloneMetadata();
         off->aiPending = aiEnabled;
         UiEvent ev;
         ev.kind = UiEvent::Kind::OfflineReady;
@@ -603,11 +627,10 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
     if (!aiEnabled || cancelFlag->load(std::memory_order_acquire)) return;
 
     const bool isCloud = isCloudProvider;
-    // Skip heavy screenshot encoding when OCR already extracted a confirmed offline-dictionary word
-    // inside a clean prose sentence in a normal window — keeps both Cloud and Local VLM 4-5x faster
-    // while still engaging Vision automatically for UI buttons, unknown words, CJK chars, games, & OCR misses.
-    const bool attachVision = visionCapable &&
-        shouldAttachVisionForCloudLookup(hit, initialDict.found, img.context);
+    const bool needVisionCheck = shouldAttachVisionForCloudLookup(hit, initialDict.found, img.context);
+    const bool attachVision = needVisionCheck &&
+        probeVisionCapability(cfgSnap, aiEnabled, cancelFlag.get());
+    if (cancelFlag->load(std::memory_order_acquire)) return;
 
     // Prepare CJK stroke hint and 3-panel JPEG locally BEFORE waiting on the 200ms hold gate.
     auto dictLookupFn = [this](const std::string& w) { return deps_.dictMgr->lookup(w); };
@@ -615,6 +638,7 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
     CjkGlyphMatch cjkMatch;
     if (attachVision) {
         attachCjkPixelGlyphHint(deps_.cjkGlyphMatcher, dictLookupFn, cfgSnap, img, hit, cjkMatch);
+        if (cancelFlag->load(std::memory_order_acquire)) return;
         const VlmCropMode cropMode = hit.hasSentenceContext ? VlmCropMode::ProseParagraph : VlmCropMode::VisualScene;
         const RectI* focusRect = (cropMode == VlmCropMode::ProseParagraph && !hit.paragraphRect.empty())
             ? &hit.paragraphRect : nullptr;
@@ -678,6 +702,9 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
         aiRes = AiClient::explainAndTranslate(
             cfgSnap, hit, jpeg, cancelFlag.get(), &img.context, &initialDict, /*deferAlignments=*/isCloud,
             isCloud ? onHoverPartial : std::function<void(AiExplainResult)>{});
+        // Skip redundant Phase-2 LLM alignment pass when Split translator or inline-align already
+        // returned multi-word alignments; run Phase-2 only when Stage 1 deferred alignments (<= 1 target span).
+        runPhase2Align = (aiRes.alignments.size() <= 1);
     }
     if (cancelFlag->load(std::memory_order_acquire)) return;
     if (attachVision) {
@@ -803,20 +830,18 @@ void LookupOrchestrator::executeParagraphJob(const LookupJob& job) {
     const bool aiConfigured = isAiEffectivelyConfigured(cfgSnap);
     const bool isCloud = (prov == AiProvider::CloudApi);
     const bool isSplit = cfgSnap.ai.effectiveIsSplit();
-    const bool visionCapable = probeVisionCapability(cfgSnap, aiConfigured, cancelFlag.get());
-    if (cancelFlag->load(std::memory_order_acquire)) return;
 
     const std::string initialProviderLabel = aiConfigured
         ? AiClient::describeParagraphProvider(cfgSnap, isSplit)
         : std::string(trUtf8(uiLang, StrId::PopupParagraphOcrLabel));
 
-    // Pop up the side-by-side translation / OCR card immediately after capturing the clean region!
+    // Pop up the side-by-side translation / OCR card immediately after capturing the clean region
+    // BEFORE running any Vision capability HTTP probe or OCR pass!
     {
         auto startPayload = std::make_unique<ParagraphStartPayload>();
         startPayload->requestId = reqId;
         startPayload->regionRect = job.regionRect;
-        startPayload->capInfo = img;
-        startPayload->capInfo.bgra.clear();
+        startPayload->capInfo = img.cloneMetadata();
         startPayload->providerLabel = initialProviderLabel;
         UiEvent ev;
         ev.kind = UiEvent::Kind::ParagraphStarted;
@@ -830,6 +855,7 @@ void LookupOrchestrator::executeParagraphJob(const LookupJob& job) {
         // instead of stalling or popping up a connection error!
         OcrPickupOptions ocrOpts;
         ocrOpts.sourceLanguages = cfgSnap.sourceLanguages;
+        ocrOpts.cancelFlag = cancelFlag.get();
         std::string ocrText = deps_.ocr->recognizeRegionText(img, ocrOpts);
         if (cancelFlag->load(std::memory_order_acquire)) return;
         if (!ocrText.empty()) {
@@ -845,11 +871,15 @@ void LookupOrchestrator::executeParagraphJob(const LookupJob& job) {
         return;
     }
 
+    const bool visionCapable = probeVisionCapability(cfgSnap, aiConfigured, cancelFlag.get());
+    if (cancelFlag->load(std::memory_order_acquire)) return;
+
     // Run fast local OCR only when Vision is unavailable or Split Mode can route to a fast text/MT model.
     std::string ocrText;
     if (!visionCapable || isSplit) {
         OcrPickupOptions ocrOpts;
         ocrOpts.sourceLanguages = cfgSnap.sourceLanguages;
+        ocrOpts.cancelFlag = cancelFlag.get();
         ocrText = deps_.ocr->recognizeRegionText(img, ocrOpts);
         if (cancelFlag->load(std::memory_order_acquire)) return;
     }
@@ -857,7 +887,7 @@ void LookupOrchestrator::executeParagraphJob(const LookupJob& job) {
     // Encode clean box crop JPEG (no cursor ring!) when using direct Vision or when Split OCR missed/garbled.
     std::vector<uint8_t> jpeg;
     const bool needJpeg = visionCapable && (!isSplit || ocrText.empty() || looksLikeGarbledOcrText(ocrText));
-    if (needJpeg) {
+    if (needJpeg && !cancelFlag->load(std::memory_order_acquire)) {
         const int maxDim = isCloud ? 1280 : 1400;
         const int jpegQ  = isCloud ? 84 : 88;
         if (!IScreenCapture::encodeRegionJpeg(img, jpeg, maxDim, maxDim, jpegQ)) {
@@ -901,6 +931,7 @@ void LookupOrchestrator::executeParagraphJob(const LookupJob& job) {
     if (!res.ok && res.visionRejected && ocrText.empty() && !cancelFlag->load(std::memory_order_acquire)) {
         OcrPickupOptions ocrOpts;
         ocrOpts.sourceLanguages = cfgSnap.sourceLanguages;
+        ocrOpts.cancelFlag = cancelFlag.get();
         ocrText = deps_.ocr->recognizeRegionText(img, ocrOpts);
         if (!cancelFlag->load(std::memory_order_acquire) && !ocrText.empty()) {
             logInfo("Paragraph vision rejected by text-only model; retrying with local OCR text");

@@ -831,7 +831,8 @@ bool AiClient::alignSentencePair(const AppConfig& cfg,
                                  const HighlightedText& translation,
                                  const std::function<DictEntry(const std::string&)>& dictLookup,
                                  std::vector<WordAlignment>& outAlignments,
-                                 const std::atomic<bool>* cancelFlag) {
+                                 const std::atomic<bool>* cancelFlag,
+                                 const std::vector<WordAlignment>* precomputedDictAlignments) {
     outAlignments.clear();
     if (sentence.text.empty() || translation.text.empty()) return false;
     if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) return false;
@@ -839,13 +840,9 @@ bool AiClient::alignSentencePair(const AppConfig& cfg,
     const auto ep = resolveAiEndpoints(cfg);
     if (ep.provider == AiProvider::Off) return false;
 
-    std::string endpoint = ep.primaryEp;
-    std::string model = ep.primaryModel;
-    std::string apiKey = ep.primaryKey;
+    std::string endpoint = ep.primaryEp, model = ep.primaryModel, apiKey = ep.primaryKey;
     if (ep.hasSplitTranslator() && !ep.isDedicatedMtTranslate(cfg, ep.transModel)) {
-        endpoint = ep.transEp;
-        model = ep.transModel;
-        apiKey = ep.transKey;
+        endpoint = ep.transEp; model = ep.transModel; apiKey = ep.transKey;
     } else if (ep.isCloud && cfg.ai.cloudFastPipeline && !ep.transModel.empty() &&
                (!isSlowerCloudReasoningModel(ep.transModel) || isSlowerCloudReasoningModel(ep.primaryModel))) {
         model = ep.transModel;
@@ -859,24 +856,20 @@ bool AiClient::alignSentencePair(const AppConfig& cfg,
         endpoint, model, apiKey, getAlignSystemPrompt(), userMsg, nullptr, ep.isCloud ? 2048 : 1024,
         alignTimeout, cancelFlag, AiJsonSchemaKind::WordAlign, nullptr
     });
-    if (!alignRes.ok) return false;
-    if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) return false;
+    if (!alignRes.ok || (cancelFlag && cancelFlag->load(std::memory_order_acquire))) return false;
 
     JsonValue root;
     if (!parseLlmJsonObject(alignRes.assistantText, root) || !root.isObject()) return false;
-
-    const JsonValue* arrVal = nullptr;
-    if (root.has("a") && root.get("a").isArray()) arrVal = &root.get("a");
-    else if (root.has("alignments") && root.get("alignments").isArray()) arrVal = &root.get("alignments");
+    const JsonValue* arrVal = (root.has("a") && root.get("a").isArray()) ? &root.get("a")
+        : ((root.has("alignments") && root.get("alignments").isArray()) ? &root.get("alignments") : nullptr);
     if (!arrVal) return false;
 
     auto rawPairs = parseRawAlignmentPairs(*arrVal);
-
-    // Prefer high-confidence offline dictionary matches first so small local models cannot
-    // overwrite exact lexical pairs (e.g. "feels"<->"显得") with nearby adverbs ("依然"),
-    // then merge Phase-2 LLM pairs for all remaining idiomatic/grammatical/non-dictionary spans.
+    // Prefer high-confidence offline dictionary matches first, reusing precomputed sweep when provided.
     std::vector<WordAlignment> llmResolved = resolveWordAlignments(sentence, translation, rawPairs);
-    if (dictLookup) {
+    if (precomputedDictAlignments && !precomputedDictAlignments->empty()) {
+        outAlignments = mergeAlignmentLists(sentence.text, translation.text, *precomputedDictAlignments, llmResolved);
+    } else if (dictLookup) {
         std::vector<WordAlignment> dictFirst = resolveWordAlignments(sentence, translation, {});
         augmentWordAlignmentsWithDict(sentence, translation, dictLookup, dictFirst);
         outAlignments = mergeAlignmentLists(sentence.text, translation.text, std::move(dictFirst), llmResolved);

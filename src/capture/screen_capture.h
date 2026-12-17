@@ -2,10 +2,53 @@
 
 #include "common/types.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <mutex>
 #include <vector>
 
 namespace hoverdict {
+
+// Exact IEEE-754 binary16 -> linear HDR shoulder -> sRGB8 reference conversion.
+inline uint8_t fp16BitsToSrgb8Reference(uint16_t h) {
+    uint32_t s = (h >> 15) & 0x1u, e = (h >> 10) & 0x1Fu, m = h & 0x3FFu, f = 0;
+    if (e == 0) {
+        if (m == 0) f = s << 31;
+        else {
+            while ((m & 0x400u) == 0) { m <<= 1; --e; }
+            ++e; m &= ~0x400u;
+            f = (s << 31) | ((e + 112u) << 23) | (m << 13);
+        }
+    } else if (e == 31) {
+        f = (s << 31) | 0x7F800000u | (m << 13);
+    } else {
+        f = (s << 31) | ((e + 112u) << 23) | (m << 13);
+    }
+    float v = 0.0f;
+    std::memcpy(&v, &f, 4);
+    if (!(v > 0.0f)) return 0;
+    if (v > 1.0f) v = std::min(1.0f, v / (1.0f + (v - 1.0f) * 0.5f));
+    float sr = (v <= 0.0031308f) ? (12.92f * v) : (1.055f * std::pow(v, 1.0f / 2.4f) - 0.055f);
+    return static_cast<uint8_t>(std::clamp(static_cast<int>(std::round(sr * 255.0f)), 0, 255));
+}
+
+// O(1) 64 KB lookup table mapping every 16-bit FP16 channel directly to sRGB8 (eliminates ~19.3M std::pow calls on 4K HDR).
+inline const uint8_t* fp16ToSrgb8Lut() {
+    static uint8_t sLut[65536];
+    static std::once_flag sOnce;
+    std::call_once(sOnce, []() {
+        for (uint32_t i = 0; i < 65536u; ++i) {
+            sLut[i] = fp16BitsToSrgb8Reference(static_cast<uint16_t>(i));
+        }
+    });
+    return sLut;
+}
+
+inline uint8_t fp16BitsToSrgb8(uint16_t h) {
+    return fp16ToSrgb8Lut()[h];
+}
 
 enum class VlmCropMode {
     ProseParagraph = 0, // Word sits in a sentence/paragraph: keep full paragraph crisp + generous visual margins

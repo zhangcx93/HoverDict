@@ -93,6 +93,28 @@ struct CapturedImage {
     bool valid() const {
         return width > 0 && height > 0 && bgra.size() == static_cast<size_t>(width) * height * 4;
     }
+
+    // Copies lightweight geometry, monitor, DPI, and window context without copying `bgra` pixels.
+    CapturedImage cloneMetadata() const {
+        CapturedImage meta;
+        meta.width = width;
+        meta.height = height;
+        meta.screenX = screenX;
+        meta.screenY = screenY;
+        meta.cursorX = cursorX;
+        meta.cursorY = cursorY;
+        meta.dpi = dpi;
+        meta.pixelScale = pixelScale;
+        meta.monitorRect = monitorRect;
+        meta.workRect = workRect;
+        meta.isFullscreenApp = isFullscreenApp;
+        meta.context = context;
+        meta.targetRootHwnd = targetRootHwnd;
+        meta.foregroundHwnd = foregroundHwnd;
+        meta.capturedViaDxgi = capturedViaDxgi;
+        meta.capturedHdr = capturedHdr;
+        return meta;
+    }
 };
 
 struct OcrWordBox {
