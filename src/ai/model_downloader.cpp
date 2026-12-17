@@ -117,6 +117,15 @@ bool ModelManager::startDownloadInternal(const std::string& modelId,
 
             for (size_t i = 0; allOk && i < tasks.size(); ++i) {
                 const auto& t = tasks[i];
+                const uint64_t doneFileBytes = getFileSize64W(t.localPath);
+                if (doneFileBytes > 1024 && getFileSize64W(t.localPath + L".part") == 0) {
+                    completedPriorBytes += doneFileBytes;
+                    dlSlot_.update([&](DownloadStateSnapshot& st) {
+                        st.downloadedBytes = completedPriorBytes;
+                        st.totalBytes = std::max(expectedTotalBytes, completedPriorBytes);
+                    });
+                    continue;
+                }
                 std::string url = base + "/" + urlEncodePathPreserveSlashes(repoId) +
                                   "/resolve/main/" + urlEncodePathPreserveSlashes(t.remotePath);
                 std::string stage = "Downloading " + t.label + " (" +

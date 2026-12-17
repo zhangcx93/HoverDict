@@ -117,6 +117,7 @@ public:
 
     // Cancels any active check/download cooperatively.
     void cancelActive();
+    void cancelAndJoin();
 
     // Launches the detached OS updater script for the already-staged update.
     // Caller should immediately stop child processes and exit the application cleanly on success.

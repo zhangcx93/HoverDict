@@ -100,6 +100,7 @@ struct ChatCallRequest {
     const std::atomic<bool>* cancelFlag = nullptr;
     AiJsonSchemaKind schema = AiJsonSchemaKind::HoverExplain;
     const char* imageDetail = nullptr;
+    bool allowLocalTransientRetry = false;
 };
 
 struct ChatCallResponse {
@@ -130,7 +131,11 @@ struct EndpointCapFlags {
     bool fallbackToOpenAi = false;
     bool ollamaShowProbed = false;
     bool ollamaSupportsThinking = false;
+    uint64_t ollamaShowRetryAfterMs = 0;
 };
+
+bool isNonCapability4xxErrorBody(const std::string& lowBody);
+bool isFatalSameEndpointError(const std::string& errText);
 
 struct OllamaShowResult {
     bool ok = false;

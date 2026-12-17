@@ -214,15 +214,7 @@ UpdateManager::UpdateManager() {
 }
 
 UpdateManager::~UpdateManager() {
-    cancelActive();
-    std::thread t;
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        if (worker_.joinable() && worker_.get_id() != std::this_thread::get_id()) {
-            t = std::move(worker_);
-        }
-    }
-    if (t.joinable()) t.join();
+    cancelAndJoin();
 }
 
 void UpdateManager::setObserver(Observer cb) {
@@ -242,6 +234,18 @@ bool UpdateManager::isBusy() const {
 
 void UpdateManager::cancelActive() {
     cancelFlag_.store(true, std::memory_order_release);
+}
+
+void UpdateManager::cancelAndJoin() {
+    cancelActive();
+    std::thread t;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (worker_.joinable() && worker_.get_id() != std::this_thread::get_id()) {
+            t = std::move(worker_);
+        }
+    }
+    if (t.joinable()) t.join();
 }
 
 void UpdateManager::notifyLocked(std::unique_lock<std::mutex>& lk) {

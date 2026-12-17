@@ -219,12 +219,21 @@ LeanTranslateResult runLeanHoverSentenceTranslate(
     req.apiKey = apiKey;
     req.systemPrompt = std::move(sys);
     req.userText = std::move(userMsg);
+    const int baseBudgetMs = std::max(3000, timeoutMs);
     req.maxTokens = 2048;
-    req.timeoutMs = std::max(3000, timeoutMs);
+    req.timeoutMs = baseBudgetMs;
     req.cancelFlag = cancelFlag;
     req.schema = AiJsonSchemaKind::FastHoverTranslate;
 
     const uint64_t t0 = platform::monotonicMs();
+    auto prepareRetryBudget = [&]() -> bool {
+        if (isCancelled(cancelFlag)) return false;
+        const int remMs = baseBudgetMs - static_cast<int>(out.elapsedMs);
+        if (remMs < 2500) return false;
+        req.maxTokens = 4096;
+        req.timeoutMs = remMs;
+        return true;
+    };
     for (int tryIdx = 0; tryIdx < 2; ++tryIdx) {
         std::string acc;
         bool emittedEarly = false;
@@ -249,12 +258,11 @@ LeanTranslateResult runLeanHoverSentenceTranslate(
         }
 
         if (cr.truncated) {
-            if (tryIdx == 0 && !isCancelled(cancelFlag) && (out.elapsedMs + 2500.0 < req.timeoutMs)) {
+            if (tryIdx == 0 && prepareRetryBudget()) {
                 logInfo("Smart pipeline Track B truncated (" +
                         (cr.finishReason.empty() ? "MAX_TOKENS" : cr.finishReason) +
                         (out.usageSummary.empty() ? "" : (", " + out.usageSummary)) +
                         "); retrying once with larger token budget");
-                req.maxTokens = 4096;
                 continue;
             }
             out.error = "Translation truncated before completion (" +
@@ -268,8 +276,7 @@ LeanTranslateResult runLeanHoverSentenceTranslate(
         if (parseLlmJsonObject(cr.assistantText, obj, nullptr, &wasSalvaged) && obj.isObject() &&
             obj.get("translation").isString()) {
             if (wasSalvaged) {
-                if (tryIdx == 0 && !isCancelled(cancelFlag) && (out.elapsedMs + 2500.0 < req.timeoutMs)) {
-                    req.maxTokens = 4096;
+                if (tryIdx == 0 && prepareRetryBudget()) {
                     continue;
                 }
                 out.truncated = true;
@@ -299,9 +306,8 @@ LeanTranslateResult runLeanHoverSentenceTranslate(
         HighlightedText parsedCheck = parseHighlightMarkers(transMarked);
         const bool hasHl = !parsedCheck.highlights.empty() || !hlTrans.empty();
         if (looksLikeIncompleteSentenceTranslation(plainSrc, parsedCheck.text, hasHl)) {
-            if (tryIdx == 0 && !isCancelled(cancelFlag) && (out.elapsedMs + 2500.0 < req.timeoutMs)) {
+            if (tryIdx == 0 && prepareRetryBudget()) {
                 logInfo("Smart pipeline Track B output looked incomplete; retrying once");
-                req.maxTokens = 4096;
                 continue;
             }
             out.truncated = true;
@@ -332,16 +338,36 @@ SmartHoverOutcome runSmartCloudHoverPipeline(
     SmartHoverOutcome outcome;
     const uint64_t tStart = platform::monotonicMs();
 
-    auto runFullFallback = [&](const char* reason, const AiExplainResult* partialBackup) -> SmartHoverOutcome {
+    const int pipelineBudgetMs = std::max(3000, cfg.ai.timeoutMs);
+
+    auto runFullFallback = [&](const char* reason, const AiExplainResult* partialBackup,
+                               const std::string& priorTrackError = {}) -> SmartHoverOutcome {
         if (isCancelled(cancelFlag)) {
             outcome.result.errorMessage = "Cancelled";
+            return outcome;
+        }
+        const int elapsedMs = static_cast<int>(platform::monotonicMs() - tStart);
+        const int remMs = pipelineBudgetMs - elapsedMs;
+        if (!priorTrackError.empty() && (isFatalSameEndpointError(priorTrackError) || remMs < 2500)) {
+            if (partialBackup && partialBackup->ok) {
+                logWarn("Skipping doomed/expired full fallback (" + priorTrackError + "); keeping fast-track sense result");
+                outcome.result = *partialBackup;
+                outcome.result.isPartial = false;
+                outcome.usedFastPipeline = true;
+            } else {
+                outcome.result.ok = false;
+                outcome.result.errorMessage = priorTrackError;
+                outcome.result.elapsedMs = static_cast<double>(elapsedMs);
+            }
             return outcome;
         }
         logInfo(std::string("Smart cloud pipeline -> full single-pass fallback (") + reason + ")");
         outcome.usedFallbackFullPass = true;
         outcome.usedFastPipeline = false;
         outcome.needsPhase2Align = false;
-        AiExplainResult fullRes = ops.runFullExplain(cfg, ocrHit, markedRoiJpeg, cancelFlag, screenCtx, initialDict);
+        AppConfig fbCfg = cfg;
+        fbCfg.ai.timeoutMs = std::max(2500, remMs);
+        AiExplainResult fullRes = ops.runFullExplain(fbCfg, ocrHit, markedRoiJpeg, cancelFlag, screenCtx, initialDict);
         if (fullRes.ok) {
             outcome.result = std::move(fullRes);
             outcome.needsPhase2Align = outcome.result.alignments.empty() &&
@@ -677,7 +703,9 @@ SmartHoverOutcome runSmartCloudHoverPipeline(
         return outcome;
     }
     if (needFallback) {
-        return runFullFallback(fallbackReason.c_str(), partialSaved.ok ? &partialSaved : nullptr);
+        return runFullFallback(fallbackReason.c_str(),
+                               partialSaved.ok ? &partialSaved : nullptr,
+                               (launchTrackB && !transSnap.ok) ? transSnap.error : std::string{});
     }
 
     // Assemble final result from Track B (+ Track A sense fallback if needed)

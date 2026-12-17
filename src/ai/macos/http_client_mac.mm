@@ -16,6 +16,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace hoverdict {
 namespace {
@@ -59,25 +60,54 @@ bool isLoopbackHostUtf8(const std::string& host) {
     return low == "localhost" || low == "127.0.0.1" || low == "::1" || low == "[::1]" || low == "0.0.0.0";
 }
 
+bool shouldRewriteMacLocalhostToV4(int port, bool invalidateOnly = false) {
+    struct Entry { int port = 0; bool rewriteV4 = false; uint64_t expiresMs = 0; };
+    static std::mutex sMu;
+    static std::vector<Entry> sCache;
+    const uint64_t now = platform::monotonicMs();
+    {
+        std::lock_guard<std::mutex> lk(sMu);
+        if (invalidateOnly) {
+            if (port <= 0) sCache.clear();
+            else sCache.erase(std::remove_if(sCache.begin(), sCache.end(),
+                                             [port](const Entry& e) { return e.port == port; }), sCache.end());
+            return false;
+        }
+        for (const auto& e : sCache) {
+            if (e.port == port && now < e.expiresMs) return e.rewriteV4;
+        }
+    }
+    const bool rewrite = platform::isLocalPortListeningV4(port) && !platform::isLocalPortListeningV6(port);
+    {
+        std::lock_guard<std::mutex> lk(sMu);
+        for (auto& e : sCache) {
+            if (e.port == port) { e.rewriteV4 = rewrite; e.expiresMs = now + 8000ULL; return rewrite; }
+        }
+        if (sCache.size() >= 16) sCache.erase(sCache.begin());
+        sCache.push_back({ port, rewrite, now + 8000ULL });
+    }
+    return rewrite;
+}
+
 // Rewrites 0.0.0.0 -> 127.0.0.1 and bypasses IPv6 ::1 stalls on localhost when only IPv4 is listening.
-std::string normalizeMacRequestUrl(const std::string& url, bool& outIsLocal) {
+std::string normalizeMacRequestUrl(const std::string& url, bool& outIsLocal, int* outPort = nullptr) {
     outIsLocal = false;
+    if (outPort) *outPort = 0;
     NSString* nsUrl = [NSString stringWithUTF8String:url.c_str()];
     if (!nsUrl) return url;
     NSURLComponents* comps = [NSURLComponents componentsWithString:nsUrl];
     if (!comps || !comps.host) return url;
 
     std::string host([comps.host UTF8String]);
+    int port = comps.port ? [comps.port intValue] : ([comps.scheme isEqualToString:@"https"] ? 443 : 80);
+    if (outPort) *outPort = port;
     outIsLocal = isLoopbackHostUtf8(host);
     if (!outIsLocal) return url;
 
-    int port = comps.port ? [comps.port intValue] : ([comps.scheme isEqualToString:@"https"] ? 443 : 80);
     std::string low = toLowerAscii(host);
     if (low == "0.0.0.0") {
         comps.host = @"127.0.0.1";
-    } else if (low == "localhost" && port > 0 &&
-               platform::isLocalPortListeningV4(port) &&
-               !platform::isLocalPortListeningV6(port)) {
+    } else if (low == "localhost" && port > 0 && shouldRewriteMacLocalhostToV4(port)) {
         comps.host = @"127.0.0.1";
     }
     NSString* rebuilt = comps.URL.absoluteString;
@@ -138,6 +168,8 @@ struct StreamTaskContext {
     std::condition_variable cv;
     bool headersReceived = false;
     bool done = false;
+    bool detachedByCaller = false;
+    bool inChunkCallback = false;
     bool abortedByClient = false;
     bool isStreamMode = false;
     int statusCode = 0;
@@ -152,6 +184,7 @@ struct DownloadTaskContext {
     std::mutex mu;
     std::condition_variable cv;
     std::ofstream file;
+    std::wstring partPath;
     uint64_t downloaded = 0;
     uint64_t total = 0;
     uint64_t existingOffset = 0;
@@ -161,6 +194,7 @@ struct DownloadTaskContext {
     const std::atomic<bool>* cancelFlag = nullptr;
     bool done = false;
     bool cancelledByClient = false;
+    bool acceptBody = false;
     int statusCode = 0;
     std::string error;
 };
@@ -205,7 +239,17 @@ didReceiveResponse:(NSURLResponse*)response
         completionHandler(NSURLSessionResponseCancel);
         return;
     }
-    if (ctx->cancelFlag && ctx->cancelFlag->load(std::memory_order_acquire)) {
+    const std::atomic<bool>* cfSnap = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(ctx->mu);
+        if (ctx->detachedByCaller) {
+            [dataTask cancel];
+            completionHandler(NSURLSessionResponseCancel);
+            return;
+        }
+        cfSnap = ctx->cancelFlag;
+    }
+    if (cfSnap && cfSnap->load(std::memory_order_acquire)) {
         [dataTask cancel];
         completionHandler(NSURLSessionResponseCancel);
         return;
@@ -226,30 +270,36 @@ didReceiveResponse:(NSURLResponse*)response
     (void)session;
     auto ctx = [self contextForTaskId:dataTask.taskIdentifier];
     if (!ctx) return;
-    if (ctx->cancelFlag && ctx->cancelFlag->load(std::memory_order_acquire)) {
-        [dataTask cancel];
-        return;
-    }
 
     int sc = 0;
     bool streamMode = false;
+    hoverdict::HttpStreamChunkFn chunkCb;
     {
         std::lock_guard<std::mutex> lk(ctx->mu);
+        if (ctx->detachedByCaller ||
+            (ctx->cancelFlag && ctx->cancelFlag->load(std::memory_order_acquire))) {
+            [dataTask cancel];
+            return;
+        }
         sc = ctx->statusCode;
         streamMode = ctx->isStreamMode;
         ctx->lastActivityMs = hoverdict::platform::monotonicMs();
+        if (streamMode && sc >= 200 && sc < 300 && ctx->onChunk) {
+            chunkCb = ctx->onChunk;
+            ctx->inChunkCallback = true;
+        }
     }
 
     const char* bytes = static_cast<const char*>(data.bytes);
     size_t len = static_cast<size_t>(data.length);
-    if (streamMode && sc >= 200 && sc < 300 && ctx->onChunk) {
-        if (!ctx->onChunk(bytes, len)) {
-            {
-                std::lock_guard<std::mutex> lk(ctx->mu);
-                ctx->abortedByClient = true;
-            }
-            [dataTask cancel];
+    if (chunkCb) {
+        bool keepGoing = chunkCb(bytes, len);
+        {
+            std::lock_guard<std::mutex> lk(ctx->mu);
+            ctx->inChunkCallback = false;
+            if (!keepGoing) ctx->abortedByClient = true;
         }
+        if (!keepGoing) [dataTask cancel];
     } else {
         std::lock_guard<std::mutex> lk(ctx->mu);
         if (ctx->body.size() + len <= 32 * 1024 * 1024) {
@@ -312,19 +362,28 @@ didReceiveResponse:(NSURLResponse*)response
             int sc = static_cast<int>(http.statusCode);
             ctx->statusCode = sc;
             int64_t expected = http.expectedContentLength;
-            if (sc == 206 && expected > 0) {
-                ctx->total = ctx->existingOffset + static_cast<uint64_t>(expected);
+            if (sc == 206) {
+                ctx->acceptBody = true;
+                if (expected > 0) ctx->total = ctx->existingOffset + static_cast<uint64_t>(expected);
             } else if (sc == 200) {
-                if (ctx->existingOffset > 0 && ctx->file.is_open()) {
-                    ctx->file.seekp(0, std::ios::beg);
+                ctx->acceptBody = true;
+                if (ctx->existingOffset > 0) {
+                    if (ctx->file.is_open()) ctx->file.close();
+                    ctx->file.open(hoverdict::fsPathFromWide(ctx->partPath), std::ios::binary | std::ios::trunc);
                     ctx->downloaded = 0;
                     ctx->existingOffset = 0;
                 }
                 ctx->total = (expected > 0) ? static_cast<uint64_t>(expected) : 0;
+            } else {
+                // Never append 4xx/5xx/416 error bodies onto an existing .part file.
+                ctx->acceptBody = false;
+                ctx->done = true;
+                shouldCancel = true;
             }
         }
     }
     if (shouldCancel) {
+        ctx->cv.notify_all();
         [dataTask cancel];
         completionHandler(NSURLSessionResponseCancel);
         return;
@@ -341,7 +400,7 @@ didReceiveResponse:(NSURLResponse*)response
         std::lock_guard<std::mutex> lk(ctx->mu);
         if (ctx->cancelledByClient || (ctx->cancelFlag && ctx->cancelFlag->load(std::memory_order_acquire))) {
             shouldCancel = true;
-        } else if (!ctx->file.is_open() || !ctx->file.good()) {
+        } else if (!ctx->acceptBody || !ctx->file.is_open() || !ctx->file.good()) {
             shouldCancel = true;
         } else {
             ctx->file.write(static_cast<const char*>(data.bytes), static_cast<std::streamsize>(data.length));
@@ -369,7 +428,8 @@ didReceiveResponse:(NSURLResponse*)response
     if (!ctx) return;
     {
         std::lock_guard<std::mutex> lk(ctx->mu);
-        if (!ctx->cancelledByClient && err && ctx->error.empty()) {
+        if (!ctx->cancelledByClient && err && ctx->error.empty() &&
+            (ctx->acceptBody || ctx->statusCode == 0)) {
             ctx->error = hoverdict::describeNsUrlError(err);
         }
         ctx->done = true;
@@ -413,13 +473,16 @@ public:
             }
             NSOperationQueue* q = [[NSOperationQueue alloc] init];
             q.name = isLocal ? @"com.hoverdict.http.local" : @"com.hoverdict.http.remote";
-            q.maxConcurrentOperationCount = 4;
+            // NSURLSession requires a serial delegateQueue (maxConcurrentOperationCount = 1) to guarantee
+            // strictly ordered per-task response/chunk/completion delivery.
+            q.maxConcurrentOperationCount = 1;
             sess = [NSURLSession sessionWithConfiguration:cfg delegate:del delegateQueue:q];
         }
         return { sess, del };
     }
 
     void reset() {
+        shouldRewriteMacLocalhostToV4(0, /*invalidateOnly=*/true);
         NSURLSession* oldLocal = nil;
         NSURLSession* oldRemote = nil;
         {
@@ -460,7 +523,8 @@ HttpResponse executeRequest(const std::string& method,
 
     @autoreleasepool {
         bool isLocal = false;
-        std::string url = normalizeMacRequestUrl(rawUrl, isLocal);
+        int resolvedPort = 0;
+        std::string url = normalizeMacRequestUrl(rawUrl, isLocal, &resolvedPort);
         const int effTimeout = std::max(streamMode ? 1000 : 300, timeoutMs);
         NSMutableURLRequest* req = buildRequest(method, url, bearerToken, effTimeout, extraHeadersUtf8, jsonBody, streamMode);
         if (!req) {
@@ -486,14 +550,14 @@ HttpResponse executeRequest(const std::string& method,
             ? (now0 + static_cast<uint64_t>(std::max(effTimeout * 4, 90000)))
             : hdrDeadline;
 
+        bool clientCancelled = false;
+        bool timedOutOrNetErr = false;
         {
             std::unique_lock<std::mutex> lk(ctx->mu);
             while (!ctx->done) {
                 if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) {
                     ctx->error = "Cancelled";
-                    lk.unlock();
-                    [task cancel];
-                    lk.lock();
+                    clientCancelled = true;
                     break;
                 }
                 const uint64_t now = platform::monotonicMs();
@@ -507,12 +571,22 @@ HttpResponse executeRequest(const std::string& method,
                 }
                 if (timedOut) {
                     ctx->error = "timed out";
-                    lk.unlock();
-                    [task cancel];
-                    lk.lock();
+                    timedOutOrNetErr = true;
                     break;
                 }
                 ctx->cv.wait_for(lk, std::chrono::milliseconds(15));
+            }
+            const bool needAbortTask = !ctx->done;
+            // Detach caller-owned callback/cancel pointers and wait for any in-flight chunk callback
+            // to complete BEFORE popping the caller's stack frame.
+            ctx->detachedByCaller = true;
+            ctx->cancelFlag = nullptr;
+            while (ctx->inChunkCallback) {
+                ctx->cv.wait(lk);
+            }
+            ctx->onChunk = nullptr;
+            if (!ctx->error.empty() && ctx->statusCode == 0 && !clientCancelled) {
+                timedOutOrNetErr = true;
             }
             resp.statusCode = ctx->statusCode;
             resp.body = std::move(ctx->body);
@@ -520,8 +594,17 @@ HttpResponse executeRequest(const std::string& method,
             if (!resp.error.empty() && resp.statusCode == 0) {
                 resp.body.clear();
             }
+            lk.unlock();
+            if (needAbortTask) [task cancel];
         }
         [handle.delegate unregisterTaskId:task.taskIdentifier];
+        if (timedOutOrNetErr) {
+            if (isLocal && resolvedPort > 0) {
+                shouldRewriteMacLocalhostToV4(resolvedPort, /*invalidateOnly=*/true);
+            }
+            // Evict half-open/stalled HTTP/2 or keep-alive sockets without aborting healthy in-flight tasks.
+            [handle.session flushWithCompletionHandler:^{}];
+        }
     }
     return resp;
 }
@@ -571,9 +654,13 @@ HttpDownloadResult httpDownloadFile(const std::string& url,
         return res;
     }
 
+    size_t slash = destPath.find_last_of(L"\\/");
+    if (slash != std::wstring::npos) ensureDirRecursiveW(destPath.substr(0, slash));
+
     std::wstring partPath = destPath + L".part";
     uint64_t existing = getFileSize64W(partPath);
     auto ctx = std::make_shared<DownloadTaskContext>();
+    ctx->partPath = partPath;
     ctx->file.open(fsPathFromWide(partPath),
                    existing > 0 ? (std::ios::binary | std::ios::in | std::ios::out | std::ios::ate)
                                 : (std::ios::binary | std::ios::trunc));
@@ -607,9 +694,12 @@ HttpDownloadResult httpDownloadFile(const std::string& url,
 
         NSURLSessionConfiguration* cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
         cfg.timeoutIntervalForRequest = 60.0;
-        cfg.timeoutIntervalForResource = 3600.0;
+        cfg.timeoutIntervalForResource = 7.0 * 86400.0;
         if (isLocal) cfg.connectionProxyDictionary = @{};
-        NSURLSession* session = [NSURLSession sessionWithConfiguration:cfg delegate:del delegateQueue:nil];
+        NSOperationQueue* dlQueue = [[NSOperationQueue alloc] init];
+        dlQueue.name = @"com.hoverdict.http.download";
+        dlQueue.maxConcurrentOperationCount = 1;
+        NSURLSession* session = [NSURLSession sessionWithConfiguration:cfg delegate:del delegateQueue:dlQueue];
         NSURLSessionDataTask* task = [session dataTaskWithRequest:req];
         [task resume];
 
@@ -651,7 +741,16 @@ HttpDownloadResult httpDownloadFile(const std::string& url,
         if (deletePartOnCancel) removeFileIfExistsW(partPath);
         return res;
     }
-    if (res.statusCode >= 200 && res.statusCode < 300 && res.error.empty()) {
+    if (res.statusCode == 416 && existing > 0) {
+        removeFileIfExistsW(partPath);
+        return httpDownloadFile(url, destPath, bearerToken, std::move(onProgress), cancelFlag, deletePartOnCancel);
+    }
+    if ((res.statusCode == 200 || res.statusCode == 206) && res.error.empty()) {
+        if (res.totalBytes > 0 && res.bytesDownloaded < res.totalBytes) {
+            res.error = "Incomplete download (" + std::to_string(res.bytesDownloaded) + "/" +
+                        std::to_string(res.totalBytes) + " bytes)";
+            return res;
+        }
         if (!atomicReplaceFileW(partPath, destPath)) {
             res.error = "Failed to move downloaded file into place";
             return res;

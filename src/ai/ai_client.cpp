@@ -174,6 +174,7 @@ ExplainJsonCallOutcome executeExplainJsonWithRetry(
                     (out.usageSummary.empty() ? "" : (", " + out.usageSummary)) +
                     "); retrying once with larger token limit");
             req.maxTokens = retryMaxTokens;
+            req.timeoutMs = std::max(1500, timeoutMs - static_cast<int>(elapsedMsSince(t0)));
             outRes = AiExplainResult{};
             continue;
         }
@@ -402,6 +403,10 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
     const std::vector<uint8_t>* imgPtr =
         ep.resolveEffectiveVision(!markedRoiJpeg.empty(), cancelFlag) ? &markedRoiJpeg : nullptr;
 
+    const int totalBudgetMs = std::max(2000, cfg.ai.timeoutMs);
+    auto remainingBudgetMs = [&]() {
+        return std::max(1500, totalBudgetMs - static_cast<int>(elapsedMsSince(t0)));
+    };
     size_t rawAlignCount = 0;
     std::string usageSummary;
     bool usedVision = (imgPtr != nullptr);
@@ -520,7 +525,7 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
 
             ChatCallResponse tRes = executeChatCompletion({
                 callEp, callMd, callKey, ctxOnlySys, ctxOnlyUser, nullptr, 1024,
-                cfg.ai.timeoutMs, cancelFlag, AiJsonSchemaKind::HoverExplain, nullptr
+                remainingBudgetMs(), cancelFlag, AiJsonSchemaKind::HoverExplain, nullptr
             });
             if (tRes.ok) {
                 std::string parseErr;
@@ -562,7 +567,7 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
                 ChatCallResponse mtRes = executeChatCompletion({
                     ep.transEp, ep.transModel, ep.transKey, "",
                     buildDedicatedMtSentencePrompt(targetLang, markedSrc), nullptr, 1536,
-                    cfg.ai.timeoutMs, cancelFlag, AiJsonSchemaKind::None, nullptr
+                    remainingBudgetMs(), cancelFlag, AiJsonSchemaKind::None, nullptr
                 });
                 if (mtRes.ok) {
                     std::string cleanTrans = stripThinkBlocks(mtRes.assistantText);
@@ -604,10 +609,11 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
             if (!screenContextBlock.empty()) transUser += "\n" + screenContextBlock;
 
             refined.sentence = plainRefinedSentence;
+            const int transRemMs = remainingBudgetMs();
             auto outcome = executeExplainJsonWithRetry(
                 { ep.transEp, ep.transModel, ep.transKey, transSys, transUser, nullptr,
-                  ep.isCloud ? 4096 : 2048, cfg.ai.timeoutMs, cancelFlag, AiJsonSchemaKind::WordExplain, nullptr },
-                ep.isCloud ? 8192 : 3072, refined, t0, cfg.ai.timeoutMs, "translator", res, rawAlignCount);
+                  ep.isCloud ? 4096 : 2048, transRemMs, cancelFlag, AiJsonSchemaKind::WordExplain, nullptr },
+                ep.isCloud ? 8192 : 3072, refined, t0, transRemMs, "translator", res, rawAlignCount);
             if (outcome.status == LlmJsonParseStatus::Ok || outcome.status == LlmJsonParseStatus::OkSalvaged) {
                 fillStage1Gaps();
                 res.providerLabel = splitLabel;
@@ -659,10 +665,11 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
                 ep.sourceTag + " · " + ep.primaryModel,
                 ep.isCloud ? ep.sourceTag : (useImg ? (ep.sourceTag + " VLM") : ep.sourceTag));
 
+            const int passBudgetMs = remainingBudgetMs();
             auto outcome = executeExplainJsonWithRetry(
                 { ep.primaryEp, ep.primaryModel, ep.primaryKey, sysPrompt, userPrompt, useImg,
-                  ep.isCloud ? 4096 : 640, cfg.ai.timeoutMs, cancelFlag, hoverSchema, imgDetail },
-                ep.isCloud ? 8192 : 3072, ocrHit, t0, cfg.ai.timeoutMs, "model", res, rawAlignCount,
+                  ep.isCloud ? 4096 : 640, passBudgetMs, cancelFlag, hoverSchema, imgDetail },
+                ep.isCloud ? 8192 : 3072, ocrHit, t0, totalBudgetMs, "model", res, rawAlignCount,
                 (ep.isCloud && deferAlignments) ? onPartialResult : nullptr, provLabel);
             usageSummary = std::move(outcome.usageSummary);
             outVisRejected = outcome.visionRejected;
@@ -780,14 +787,15 @@ AiExplainResult AiClient::explainOrTranslateText(const AppConfig& cfg,
             ? AiJsonSchemaKind::SentenceTranslate : AiJsonSchemaKind::WordExplain;
         ChatCallResponse textRes = executeChatCompletion({
             endpoint, model, apiKey, sysPrompt, userPrompt, nullptr,
-            ep.isCloud ? 4096 : 768, cfg.ai.timeoutMs, cancelFlag, textSchema, nullptr
+            ep.isCloud ? 4096 : 1536, cfg.ai.timeoutMs, cancelFlag, textSchema, nullptr
         });
         if (textRes.ok) {
             OcrHit synthetic;
             synthetic.word = looksLikeSentence ? "" : trimmed;
             synthetic.sentence = looksLikeSentence ? trimmed : "";
             const std::string fallbackTag = ep.sourceTag;
-            if (parseAiExplainJson(textRes.assistantText, synthetic, res)) {
+            auto st = parseAiExplainJsonDetailed(textRes.assistantText, synthetic, res);
+            if (st == LlmJsonParseStatus::Ok || st == LlmJsonParseStatus::OkSalvaged) {
                 if (looksLikeSentence) {
                     res.sentence.text = trimmed;
                     res.sentence.highlights.clear();
@@ -798,10 +806,16 @@ AiExplainResult AiClient::explainOrTranslateText(const AppConfig& cfg,
                 }
                 res.providerLabel = formatProviderLabel(ep.sourceTag + " · " + model, fallbackTag);
             } else {
-                res.ok = true;
-                res.sentence.text = trimmed;
-                res.translation.text = stripThinkBlocks(textRes.assistantText);
-                res.providerLabel = fallbackTag;
+                std::string plain = trimAscii(stripThinkBlocks(textRes.assistantText));
+                if (textRes.truncated && !plain.empty() && plain.front() == '{') {
+                    res.ok = false;
+                    res.errorMessage = "Model response truncated before JSON completed";
+                } else {
+                    res.ok = true;
+                    res.sentence.text = trimmed;
+                    res.translation.text = std::move(plain);
+                    res.providerLabel = fallbackTag;
+                }
             }
         } else {
             res.errorMessage = std::move(textRes.error);
@@ -875,22 +889,12 @@ bool AiClient::alignSentencePair(const AppConfig& cfg,
     return !outAlignments.empty();
 }
 
-bool AiClient::testConnection(const std::string& endpoint,
-                              const std::string& model,
-                              const std::string& apiKey,
-                              std::string& outMessage,
-                              const std::atomic<bool>* cancelFlag,
-                              int timeoutMs) {
-    std::string cleanEp = trimAscii(endpoint);
-    std::string cleanMd = trimAscii(model);
-    if (cleanEp.empty()) {
-        outMessage = "Failed: Endpoint URL is empty";
-        return false;
-    }
-    if (cleanMd.empty()) {
-        outMessage = "Failed: Please enter a model name";
-        return false;
-    }
+bool AiClient::testConnection(const std::string& endpoint, const std::string& model,
+                              const std::string& apiKey, std::string& outMessage,
+                              const std::atomic<bool>* cancelFlag, int timeoutMs) {
+    std::string cleanEp = trimAscii(endpoint), cleanMd = trimAscii(model);
+    if (cleanEp.empty()) { outMessage = "Failed: Endpoint URL is empty"; return false; }
+    if (cleanMd.empty()) { outMessage = "Failed: Please enter a model name"; return false; }
     const ParsedEndpointUrl parsed = parseEndpointUrl(cleanEp);
     const bool looksLocal = isLocalEndpointUrl(cleanEp) || parsed.port == 11434 || parsed.port == 1234;
     const int effTimeout = (timeoutMs > 0) ? timeoutMs : (looksLocal ? 30000 : 15000);
@@ -959,13 +963,14 @@ AiClient::ParagraphTranslateResult AiClient::translateParagraphStream(
     res.providerLabel = describeParagraphProvider(cfg, useSplitTextRoute);
     const std::string ctxMeta = formatScreenContextForPrompt(screenCtx, {});
 
-    auto buildParagraphReq = [&](bool asVision) -> ChatCallRequest {
+    const int paraBudgetMs = std::max(cfg.ai.timeoutMs, 25000);
+    auto buildParagraphReq = [&](bool asVision, int reqTimeoutMs) -> ChatCallRequest {
         ChatCallRequest req;
         req.endpoint = endpoint;
         req.model = model;
         req.apiKey = apiKey;
         req.maxTokens = ep.isCloud ? 4096 : 2048;
-        req.timeoutMs = std::max(cfg.ai.timeoutMs, 25000);
+        req.timeoutMs = reqTimeoutMs;
         req.cancelFlag = cancelFlag;
         req.schema = AiJsonSchemaKind::None;
         if (asVision) {
@@ -984,7 +989,7 @@ AiClient::ParagraphTranslateResult AiClient::translateParagraphStream(
         return res;
     }
 
-    ChatCallRequest req = buildParagraphReq(useVisionRoute);
+    ChatCallRequest req = buildParagraphReq(useVisionRoute, paraBudgetMs);
     ChatCallResponse streamRes = executeChatCompletionStream(req, onDelta);
 
     // If a local/Ollama model rejected the vision image before emitting any text, automatically retry
@@ -993,7 +998,8 @@ AiClient::ParagraphTranslateResult AiClient::translateParagraphStream(
         if (!trimmedOcr.empty() && !(cancelFlag && cancelFlag->load())) {
             logInfo("Paragraph stream model rejected vision input; retrying cleanly with OCR text");
             useVisionRoute = false;
-            ChatCallRequest textReq = buildParagraphReq(false);
+            int remMs = std::max(2000, paraBudgetMs - static_cast<int>(elapsedMsSince(t0)));
+            ChatCallRequest textReq = buildParagraphReq(false, remMs);
             streamRes = executeChatCompletionStream(textReq, onDelta);
         } else {
             res.visionRejected = true;

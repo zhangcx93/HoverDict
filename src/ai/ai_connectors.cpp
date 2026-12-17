@@ -2,6 +2,7 @@
 #include "ai/http_client.h"
 #include "common/json_lite.h"
 #include "common/utf8.h"
+#include "platform/platform.h"
 
 #include <algorithm>
 #include <cstring>
@@ -88,38 +89,26 @@ struct SchemaSpec { const char* name; const SchemaFieldSpec* fields; size_t coun
 
 const SchemaSpec* getSchemaSpec(AiJsonSchemaKind kind) {
     static constexpr SchemaFieldSpec kHoverFields[] = {
-        { "word", SchemaFieldType::String },
-        { "typo_of", SchemaFieldType::String },
-        { "phonetic", SchemaFieldType::String },
-        { "lemma", SchemaFieldType::String },
-        { "dict_def", SchemaFieldType::String },
-        { "context_meaning", SchemaFieldType::String },
-        { "in_sentence", SchemaFieldType::Boolean },
-        { "sentence", SchemaFieldType::String },
-        { "translation", SchemaFieldType::String },
-        { "highlight_in_translation", SchemaFieldType::String },
+        { "word", SchemaFieldType::String }, { "typo_of", SchemaFieldType::String },
+        { "phonetic", SchemaFieldType::String }, { "lemma", SchemaFieldType::String },
+        { "dict_def", SchemaFieldType::String }, { "context_meaning", SchemaFieldType::String },
+        { "in_sentence", SchemaFieldType::Boolean }, { "sentence", SchemaFieldType::String },
+        { "translation", SchemaFieldType::String }, { "highlight_in_translation", SchemaFieldType::String },
         { "alignments", SchemaFieldType::AlignmentArray }
     };
     static constexpr SchemaFieldSpec kWordFields[] = {
-        { "word", SchemaFieldType::String },
-        { "typo_of", SchemaFieldType::String },
-        { "phonetic", SchemaFieldType::String },
-        { "lemma", SchemaFieldType::String },
-        { "dict_def", SchemaFieldType::String },
-        { "context_meaning", SchemaFieldType::String },
-        { "sentence", SchemaFieldType::String },
-        { "translation", SchemaFieldType::String },
-        { "highlight_in_translation", SchemaFieldType::String },
-        { "alignments", SchemaFieldType::AlignmentArray }
+        { "word", SchemaFieldType::String }, { "typo_of", SchemaFieldType::String },
+        { "phonetic", SchemaFieldType::String }, { "lemma", SchemaFieldType::String },
+        { "dict_def", SchemaFieldType::String }, { "context_meaning", SchemaFieldType::String },
+        { "sentence", SchemaFieldType::String }, { "translation", SchemaFieldType::String },
+        { "highlight_in_translation", SchemaFieldType::String }, { "alignments", SchemaFieldType::AlignmentArray }
     };
     static constexpr SchemaFieldSpec kSentFields[] = {
-        { "translation", SchemaFieldType::String },
-        { "context_meaning", SchemaFieldType::String },
+        { "translation", SchemaFieldType::String }, { "context_meaning", SchemaFieldType::String },
         { "alignments", SchemaFieldType::AlignmentArray }
     };
     static constexpr SchemaFieldSpec kFastHoverTransFields[] = {
-        { "context_meaning", SchemaFieldType::String },
-        { "translation", SchemaFieldType::String },
+        { "context_meaning", SchemaFieldType::String }, { "translation", SchemaFieldType::String },
         { "highlight_in_translation", SchemaFieldType::String }
     };
     static constexpr SchemaFieldSpec kAlignFields[] = { { "a", SchemaFieldType::AlignmentArray } };
@@ -169,13 +158,9 @@ JsonValue buildStructuredSchema(AiJsonSchemaKind kind, bool geminiDialect) {
             f["type"] = kBool;
         } else if (spec->fields[i].type == SchemaFieldType::AlignmentArray) {
             JsonValue itemProps = JsonValue::object();
-            JsonValue sProp = JsonValue::object(); sProp["type"] = kStr;
-            JsonValue tProp = JsonValue::object(); tProp["type"] = kStr;
-            itemProps["s"] = std::move(sProp);
-            itemProps["t"] = std::move(tProp);
-            JsonValue itemReq = JsonValue::array();
-            itemReq.push_back("s");
-            itemReq.push_back("t");
+            JsonValue sProp = JsonValue::object(); sProp["type"] = kStr; itemProps["s"] = std::move(sProp);
+            JsonValue tProp = JsonValue::object(); tProp["type"] = kStr; itemProps["t"] = std::move(tProp);
+            JsonValue itemReq = JsonValue::array(); itemReq.push_back("s"); itemReq.push_back("t");
             JsonValue itemSchema = JsonValue::object();
             itemSchema["type"] = kObj;
             if (!geminiDialect) itemSchema["additionalProperties"] = false;
@@ -201,22 +186,16 @@ JsonValue buildStructuredSchema(AiJsonSchemaKind kind, bool geminiDialect) {
 JsonValue buildOpenAiJsonSchemaResponseFormat(AiJsonSchemaKind kind) {
     const SchemaSpec* spec = getSchemaSpec(kind);
     if (!spec) return JsonValue();
-
     JsonValue js = JsonValue::object();
-    js["name"] = spec->name;
-    js["strict"] = true;
-    js["schema"] = buildStructuredSchema(kind, false);
-
+    js["name"] = spec->name; js["strict"] = true; js["schema"] = buildStructuredSchema(kind, false);
     JsonValue fmt = JsonValue::object();
-    fmt["type"] = "json_schema";
-    fmt["json_schema"] = std::move(js);
+    fmt["type"] = "json_schema"; fmt["json_schema"] = std::move(js);
     return fmt;
 }
 
 JsonValue makeChatMessage(const char* role, JsonValue content) {
     JsonValue msg = JsonValue::object();
-    msg["role"] = role;
-    msg["content"] = std::move(content);
+    msg["role"] = role; msg["content"] = std::move(content);
     return msg;
 }
 
@@ -243,8 +222,12 @@ void probeOllamaModelCapabilities(const std::string& endpoint,
     if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) return;
 
     const std::string capKey = makeEndpointCapKey(normEp, cleanModel);
+    const uint64_t nowMs = platform::monotonicMs();
     EndpointCapFlags existing = getEndpointCapFlags(capKey);
-    if (existing.ollamaShowProbed || existing.fallbackToOpenAi) return;
+    if (existing.ollamaShowProbed || existing.fallbackToOpenAi ||
+        (existing.ollamaShowRetryAfterMs > 0 && nowMs < existing.ollamaShowRetryAfterMs)) {
+        return;
+    }
 
     const std::string base = extractEndpointBaseForApi(normEp);
     if (base.empty()) return;
@@ -255,12 +238,11 @@ void probeOllamaModelCapabilities(const std::string& endpoint,
     if (show.ok) {
         updateEndpointCapFlags(capKey, [&](EndpointCapFlags& f) {
             f.ollamaShowProbed = true;
+            f.ollamaShowRetryAfterMs = 0;
             if (show.hasCapabilities) {
                 f.ollamaSupportsThinking = show.hasThinking;
                 if (!show.hasVision) f.omitVision = true;
             } else {
-                // Older Ollama builds without `capabilities`: preserve vision unless rejected,
-                // and infer thinking from model family name.
                 f.ollamaSupportsThinking = isLikelyThinkingModelName(cleanModel);
             }
         });
@@ -276,8 +258,13 @@ void probeOllamaModelCapabilities(const std::string& endpoint,
                                lowPath.find("/api/generate") != std::string::npos);
         if (!explicitNative && lowBody.find("model") == std::string::npos) {
             updateEndpointCapFlags(capKey, [](EndpointCapFlags& f) { f.fallbackToOpenAi = true; });
+            return;
         }
     }
+    const uint64_t cooldownUntil = platform::monotonicMs() + 15000ULL;
+    updateEndpointCapFlags(capKey, [cooldownUntil](EndpointCapFlags& f) {
+        f.ollamaShowRetryAfterMs = cooldownUntil;
+    });
 }
 
 namespace ai_detail {
@@ -529,10 +516,38 @@ std::string buildOllamaNativeUrl(const std::string& endpoint) {
     return base.empty() ? std::string{} : (base + "/api/chat");
 }
 
+bool isNonCapability4xxErrorBody(const std::string& lowBody) {
+    if (lowBody.empty()) return false;
+    static constexpr const char* kNonCapKeys[] = {
+        "api key", "api_key", "apikey", "invalid_api_key", "authentication", "unauthorized",
+        "permission_denied", "permission denied", "forbidden", "access denied",
+        "location is not supported", "user location", "region",
+        "quota", "resource_exhausted", "billing", "insufficient_quota", "balance", "credit",
+        "context_length", "maximum context", "too many tokens", "too large", "payload size",
+        "model_not_found", "model not found", "does not exist", "safety", "blocked"
+    };
+    return containsAnySubstr(lowBody, kNonCapKeys, std::size(kNonCapKeys));
+}
+
+bool isFatalSameEndpointError(const std::string& errText) {
+    if (errText.empty() || errText == "Cancelled") return false;
+    std::string low = toLowerAscii(errText);
+    static constexpr const char* kFatal[] = {
+        "http 401", "http 402", "http 403", "api key", "api_key", "unauthorized",
+        "access denied", "permission", "location is not supported", "billing",
+        "insufficient credits", "quota", "dns lookup failed", "cannot connect", "tls/ssl error"
+    };
+    return containsAnySubstr(low, kFatal, std::size(kFatal));
+}
+
 CloudConnectorKind detectCloudConnector(const std::string& endpoint) {
     const std::string norm = normalizeEndpointUrl(endpoint);
     const ParsedEndpointUrl p = parseEndpointUrl(norm);
-    if (p.hostLower == "generativelanguage.googleapis.com") return CloudConnectorKind::GeminiNative;
+    if (p.hostLower == "generativelanguage.googleapis.com" ||
+        (p.pathLower.find("/v1beta") != std::string::npos &&
+         p.pathLower.find("/openai") == std::string::npos)) {
+        return CloudConnectorKind::GeminiNative;
+    }
     if (p.hostLower == "api.openai.com") return CloudConnectorKind::OpenAiNative;
     if (p.hostLower == "api.deepseek.com") return CloudConnectorKind::DeepSeek;
     if (p.port == 11434 || p.hostLower.find("ollama") != std::string::npos ||
@@ -652,35 +667,26 @@ JsonValue buildGeminiNativePayload(const ChatCallRequest& req,
     JsonValue payload = JsonValue::object();
 
     if (!req.systemPrompt.empty()) {
-        JsonValue sysPart = JsonValue::object();
-        sysPart["text"] = req.systemPrompt;
-        JsonValue sysParts = JsonValue::array();
-        sysParts.push_back(std::move(sysPart));
-        JsonValue sysInst = JsonValue::object();
-        sysInst["parts"] = std::move(sysParts);
+        JsonValue sysPart = JsonValue::object(); sysPart["text"] = req.systemPrompt;
+        JsonValue sysParts = JsonValue::array(); sysParts.push_back(std::move(sysPart));
+        JsonValue sysInst = JsonValue::object(); sysInst["parts"] = std::move(sysParts);
         payload["systemInstruction"] = std::move(sysInst);
     }
 
     JsonValue userParts = JsonValue::array();
-    {
-        JsonValue tp = JsonValue::object();
-        tp["text"] = req.userText;
-        userParts.push_back(std::move(tp));
-    }
+    { JsonValue tp = JsonValue::object(); tp["text"] = req.userText; userParts.push_back(std::move(tp)); }
     const bool hasImg = (req.jpegImage && !req.jpegImage->empty());
     if (hasImg) {
-        JsonValue inlineData = JsonValue::object();
-        inlineData["mimeType"] = "image/jpeg";
-        inlineData["data"] = base64Encode(req.jpegImage->data(), req.jpegImage->size());
-        JsonValue ip = JsonValue::object();
-        ip["inlineData"] = std::move(inlineData);
+        JsonValue id = JsonValue::object();
+        id["mimeType"] = "image/jpeg";
+        id["data"] = base64Encode(req.jpegImage->data(), req.jpegImage->size());
+        JsonValue ip = JsonValue::object(); ip["inlineData"] = std::move(id);
         userParts.push_back(std::move(ip));
     }
     JsonValue userContent = JsonValue::object();
     userContent["role"] = "user";
     userContent["parts"] = std::move(userParts);
-    JsonValue contents = JsonValue::array();
-    contents.push_back(std::move(userContent));
+    JsonValue contents = JsonValue::array(); contents.push_back(std::move(userContent));
     payload["contents"] = std::move(contents);
 
     JsonValue genCfg = JsonValue::object();
@@ -734,8 +740,8 @@ JsonValue buildGeminiNativePayload(const ChatCallRequest& req,
 
     int effMaxTok = std::max(req.maxTokens, minMaxTokens);
     // Gemini's maxOutputTokens counts thoughtsTokenCount + candidatesTokenCount; never starve thinking models.
-    if (thinkingActive && req.schema != AiJsonSchemaKind::Ping) {
-        effMaxTok = std::max(effMaxTok, 2048);
+    if (thinkingActive) {
+        effMaxTok = std::max(effMaxTok, (req.schema == AiJsonSchemaKind::Ping) ? 512 : 2048);
     }
     genCfg["maxOutputTokens"] = effMaxTok;
 
@@ -770,8 +776,8 @@ JsonValue buildOpenAiCompatiblePayload(const ChatCallRequest& req,
         !(lowMd.rfind("gpt-5", 0) == 0 || lowMd.find("/gpt-5") != std::string::npos);
     if (isOaiReasoning) {
         // OpenAI GPT-5 / o-series expect max_completion_tokens (includes hidden reasoning tokens) and default temperature.
-        payload["max_completion_tokens"] = (isOaiNonMinimalReasoning && req.schema != AiJsonSchemaKind::Ping)
-            ? std::max(effMaxTok, 2048) : effMaxTok;
+        payload["max_completion_tokens"] = isOaiNonMinimalReasoning
+            ? std::max(effMaxTok, (req.schema == AiJsonSchemaKind::Ping) ? 512 : 2048) : effMaxTok;
     } else if (isDeepSeekReasoner) {
         payload["max_tokens"] = std::max(effMaxTok, 1024);
     } else {

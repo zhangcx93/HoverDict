@@ -136,6 +136,22 @@ void testSmartCloudPipelineAndTts() {
             EXPECT_TRUE(pm.get("generationConfig").get("maxOutputTokens").asInt(0) >= 2048);
         }
 
+        // Ping schema on mandatory-thinking models gets >= 512 tokens so hidden thoughts never starve {"ok":true}
+        {
+            ai_detail::ChatCallRequest pingReq = req;
+            pingReq.maxTokens = 128;
+            pingReq.schema = ai_detail::AiJsonSchemaKind::Ping;
+            pingReq.model = "gemini-2.5-pro";
+            JsonValue pGemPing = ai_detail::buildGeminiNativePayload(pingReq, false, false, false, 0, false);
+            EXPECT_TRUE(pGemPing.get("generationConfig").get("maxOutputTokens").asInt(0) >= 512);
+
+            pingReq.endpoint = "https://api.openai.com/v1/chat/completions";
+            pingReq.model = "o3-mini";
+            JsonValue pOaiPing = ai_detail::buildOpenAiCompatiblePayload(
+                pingReq, ai_detail::CloudConnectorKind::OpenAiNative, false, false, false, nullptr, 0);
+            EXPECT_TRUE(pOaiPing.get("max_completion_tokens").asInt(0) >= 512);
+        }
+
         // FastHoverTranslate schema payload builds cleanly with propertyOrdering
         req.model = "gemini-3.6-flash";
         req.schema = ai_detail::AiJsonSchemaKind::FastHoverTranslate;
@@ -394,6 +410,53 @@ void testSmartCloudPipelineAndTts() {
             killer.join();
             EXPECT_TRUE(!out.result.ok);
             EXPECT_EQ(out.result.errorMessage, std::string("Cancelled"));
+        }
+
+        // 4g) Fatal auth/connectivity errors or exhausted budget skip doomed runFullFallback,
+        //     while recoverable Track B failures pass strictly remaining budget into runFullFallback.
+        {
+            std::atomic<int> fbCalls{ 0 };
+            SmartPipelineOps fatalOps;
+            fatalOps.runDecision = [](const std::string&, const std::string&, const std::string&,
+                                      const HoverDecisionInput&, int, const std::atomic<bool>*) {
+                HoverDecisionResult r; r.ok = false; r.error = "HTTP 401: Invalid API key"; return r;
+            };
+            fatalOps.runLeanTranslate = [](const std::string&, const std::string&, const std::string&,
+                                           const std::string&, const std::string&, const std::string&,
+                                           const ScreenContext*, int, const std::atomic<bool>*) {
+                LeanTranslateResult r; r.ok = false; r.error = "HTTP 401: Invalid API key"; return r;
+            };
+            fatalOps.runFullExplain = [&](const AppConfig&, const OcrHit&, const std::vector<uint8_t>&,
+                                          const std::atomic<bool>*, const ScreenContext*, const DictEntry*) {
+                ++fbCalls;
+                return AiExplainResult{};
+            };
+            auto fatalOut = runSmartCloudHoverPipeline(cfg, sentHit, {}, nullptr, &dict, nullptr, nullptr, &fatalOps);
+            EXPECT_TRUE(!fatalOut.result.ok);
+            EXPECT_EQ(fbCalls.load(), 0);
+            EXPECT_TRUE(fatalOut.result.errorMessage.find("401") != std::string::npos);
+
+            int capturedFbTimeout = 0;
+            AppConfig timedCfg = cfg;
+            timedCfg.ai.timeoutMs = 8000;
+            SmartPipelineOps remOps = fatalOps;
+            remOps.runLeanTranslate = [](const std::string&, const std::string&, const std::string&,
+                                         const std::string&, const std::string&, const std::string&,
+                                         const ScreenContext*, int, const std::atomic<bool>*) {
+                platform::sleepMs(60);
+                LeanTranslateResult r; r.ok = false; r.error = "Empty translation from lean translator"; return r;
+            };
+            remOps.runFullExplain = [&](const AppConfig& fbC, const OcrHit&, const std::vector<uint8_t>&,
+                                        const std::atomic<bool>*, const ScreenContext*, const DictEntry*) {
+                ++fbCalls;
+                capturedFbTimeout = fbC.ai.timeoutMs;
+                AiExplainResult r; r.ok = true; r.word = "resilient"; r.contextMeaning = "tough";
+                return r;
+            };
+            auto remOut = runSmartCloudHoverPipeline(timedCfg, sentHit, {}, nullptr, &dict, nullptr, nullptr, &remOps);
+            EXPECT_TRUE(remOut.result.ok && remOut.usedFallbackFullPass);
+            EXPECT_EQ(fbCalls.load(), 1);
+            EXPECT_TRUE(capturedFbTimeout > 0 && capturedFbTimeout < timedCfg.ai.timeoutMs);
         }
     }
 

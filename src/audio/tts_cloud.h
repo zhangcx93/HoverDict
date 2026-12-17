@@ -74,5 +74,6 @@ TtsStreamResult synthesizeCloudTtsStream(const TtsCloudConfig& cfg,
                                          TtsPcmChunkCallback onPcmChunk,
                                          const std::atomic<bool>* cancelFlag = nullptr,
                                          const std::string& cacheDirOverrideUtf8 = "");
+void resetCloudTtsCapCacheForTests();
 
 } // namespace hoverdict

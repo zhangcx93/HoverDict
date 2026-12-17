@@ -218,8 +218,10 @@ void AppServices::stopWorkers() {
 void AppServices::shutdownCore(bool persistHistory) {
     updateMgr_.cancelActive();
     dictDownloader_.cancelDownload();
-    modelMgr_.cancelDownload();
     localRuntime_.requestStop();
+    updateMgr_.cancelAndJoin();
+    dictDownloader_.cancelAndJoin();
+    modelMgr_.cancelDownload();
     stopWorkers();
     if (persistHistory && historyEnabled_ && !historyPath_.empty()) {
         history_.saveToFile(historyPath_);

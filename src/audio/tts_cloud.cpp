@@ -12,6 +12,8 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
+#include <unordered_set>
 
 namespace hoverdict {
 
@@ -142,7 +144,43 @@ std::string buildGeminiGenerateContentTtsPayloadJson(const TtsCloudConfig& cfg, 
     return payload.dump();
 }
 
+class GeminiTtsFallbackCache {
+public:
+    static GeminiTtsFallbackCache& instance() {
+        static GeminiTtsFallbackCache s;
+        return s;
+    }
+
+    bool prefersGenerateContent(const std::string& key) {
+        std::lock_guard<std::mutex> lk(mu_);
+        return set_.find(key) != set_.end();
+    }
+
+    void rememberGenerateContent(const std::string& key) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (set_.size() >= 64) set_.clear();
+        set_.insert(key);
+    }
+
+    void clear() {
+        std::lock_guard<std::mutex> lk(mu_);
+        set_.clear();
+    }
+
+private:
+    std::mutex mu_;
+    std::unordered_set<std::string> set_;
+};
+
+std::string makeGeminiTtsCapKey(const TtsCloudConfig& cfg) {
+    return normalizeEndpointUrl(cfg.endpoint) + "|" + toLowerAscii(trimAscii(cfg.model));
+}
+
 } // namespace
+
+void resetCloudTtsCapCacheForTests() {
+    GeminiTtsFallbackCache::instance().clear();
+}
 
 TtsCloudConfig TtsCloudConfig::fromAppConfig(const AppConfig& cfg) {
     TtsCloudConfig out;
@@ -349,7 +387,11 @@ bool writeCachedTtsWav(const std::string& cacheDirUtf8,
             return false;
         }
     }
-    evictTtsCacheIfNeeded(dir);
+    static std::atomic<uint32_t> sWritesSinceEvict{ 0 };
+    const uint32_t n = sWritesSinceEvict.fetch_add(1, std::memory_order_relaxed);
+    if ((n & 15u) == 0u) {
+        evictTtsCacheIfNeeded(dir);
+    }
     return true;
 }
 
@@ -522,7 +564,12 @@ TtsStreamResult synthesizeCloudTtsStream(const TtsCloudConfig& cfg,
     }
 
     const CloudConnectorKind kind = detectCloudConnector(cfg.endpoint);
-    const int timeoutMs = 20000;
+    constexpr int kTtsBudgetMs = 8000;
+    const uint64_t deadlineMs = t0 + static_cast<uint64_t>(kTtsBudgetMs);
+    auto remainingBudgetMs = [&]() -> int {
+        uint64_t now = platform::monotonicMs();
+        return (now < deadlineMs) ? static_cast<int>(deadlineMs - now) : 0;
+    };
     bool callbackAborted = false;
 
     auto emitPcmBytes = [&](const uint8_t* ptr, size_t len, uint32_t sr) -> bool {
@@ -547,7 +594,7 @@ TtsStreamResult synthesizeCloudTtsStream(const TtsCloudConfig& cfg,
     if (kind == CloudConnectorKind::GeminiNative) {
         const std::string extraHdrs = "x-goog-api-key: " + cfg.apiKey + "\r\n";
 
-        auto runGeminiSse = [&](const std::string& url, const std::string& body) -> HttpResponse {
+        auto runGeminiSse = [&](const std::string& url, const std::string& body, int callTimeoutMs) -> HttpResponse {
             std::string lineBuf;
             std::vector<uint8_t> decoded;
             uint32_t sr = 24000;
@@ -568,7 +615,7 @@ TtsStreamResult synthesizeCloudTtsStream(const TtsCloudConfig& cfg,
             };
 
             HttpResponse resp = httpPostJsonStream(
-                url, body, "", timeoutMs,
+                url, body, "", std::max(1000, callTimeoutMs),
                 [&](const char* data, size_t len) -> bool {
                     if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) return false;
                     lineBuf.append(data, len);
@@ -590,16 +637,37 @@ TtsStreamResult synthesizeCloudTtsStream(const TtsCloudConfig& cfg,
             return resp;
         };
 
-        // Primary: Gemini /v1beta/interactions streaming (supports speech_metadata accent control + ~600ms TTFA)
-        HttpResponse resp = runGeminiSse(buildGeminiInteractionsTtsUrl(cfg.endpoint),
-                                         buildGeminiInteractionsTtsPayloadJson(cfg, text, true));
+        const std::string capKey = makeGeminiTtsCapKey(cfg);
+        const bool skipInteractions = GeminiTtsFallbackCache::instance().prefersGenerateContent(capKey);
 
-        // Clean fallback for older Gemini TTS models if /v1beta/interactions returns 400/404 before any audio
-        if (!resp.ok() && res.fullPcm.empty() && !callbackAborted &&
-            (resp.statusCode == 400 || resp.statusCode == 404) &&
-            !(cancelFlag && cancelFlag->load(std::memory_order_acquire))) {
+        HttpResponse resp;
+        if (skipInteractions) {
             resp = runGeminiSse(buildGeminiNativeStreamUrl(cfg.endpoint, cfg.model),
-                                buildGeminiGenerateContentTtsPayloadJson(cfg, text));
+                                buildGeminiGenerateContentTtsPayloadJson(cfg, text),
+                                remainingBudgetMs());
+        } else {
+            // Primary: Gemini /v1beta/interactions streaming (supports speech_metadata accent control + ~600ms TTFA)
+            resp = runGeminiSse(buildGeminiInteractionsTtsUrl(cfg.endpoint),
+                                buildGeminiInteractionsTtsPayloadJson(cfg, text, true),
+                                remainingBudgetMs());
+
+            // Clean fallback for older Gemini TTS models if /v1beta/interactions returns a non-auth 400/404.
+            // Cache per endpoint|model once confirmed so subsequent clicks pay zero extra round-trip.
+            const std::string lowErrBody = toLowerAscii(resp.body);
+            if (!resp.ok() && res.fullPcm.empty() && !callbackAborted &&
+                (resp.statusCode == 400 || resp.statusCode == 404) &&
+                !isNonCapability4xxErrorBody(lowErrBody) &&
+                !(cancelFlag && cancelFlag->load(std::memory_order_acquire))) {
+                const bool interactionsMissing = (resp.statusCode == 404);
+                if (int rem = remainingBudgetMs(); rem >= 1200) {
+                    resp = runGeminiSse(buildGeminiNativeStreamUrl(cfg.endpoint, cfg.model),
+                                        buildGeminiGenerateContentTtsPayloadJson(cfg, text),
+                                        rem);
+                    if (interactionsMissing || (resp.ok() && !res.fullPcm.empty())) {
+                        GeminiTtsFallbackCache::instance().rememberGenerateContent(capKey);
+                    }
+                }
+            }
         }
 
         res.totalMs = static_cast<double>(platform::monotonicMs() - t0);
@@ -626,7 +694,7 @@ TtsStreamResult synthesizeCloudTtsStream(const TtsCloudConfig& cfg,
 
         std::vector<uint8_t> oddCarry;
         HttpResponse resp = httpPostJsonStream(
-            buildOpenAiTtsUrl(cfg.endpoint), payload.dump(), cfg.apiKey, timeoutMs,
+            buildOpenAiTtsUrl(cfg.endpoint), payload.dump(), cfg.apiKey, std::max(1000, remainingBudgetMs()),
             [&](const char* data, size_t len) -> bool {
                 if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) return false;
                 if (!data || len == 0) return true;

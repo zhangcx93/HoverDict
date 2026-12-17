@@ -4,6 +4,8 @@
 #include "ai/ai_internal.h"
 #include "ai/http_client.h"
 #include "ai/local_runtime.h"
+#include "ai/model_manager.h"
+#include "audio/tts_cloud.h"
 #include "common/config.h"
 #include "common/fs_utils.h"
 #include "common/json_lite.h"
@@ -57,6 +59,7 @@ struct MockHttpResponse {
     std::string body;
     std::vector<std::string> streamChunks; // If non-empty, sent chunk-by-chunk with tiny delay
     bool resetConnection = false;          // Abruptly close socket without response (simulates stale keep-alive reset)
+    int delayBeforeHeadersMs = 0;          // Simulate slow server TTFB after full request has been received
 };
 
 // Lightweight loopback HTTP/1.1 test server (supports IPv4 127.0.0.1 or IPv6 [::1]).
@@ -195,6 +198,13 @@ private:
                 linger lg{ 1, 0 }; // Send TCP RST immediately
                 setsockopt(cli, SOL_SOCKET, SO_LINGER, reinterpret_cast<const char*>(&lg), sizeof(lg));
                 break;
+            }
+            if (resp.delayBeforeHeadersMs > 0) {
+                const uint64_t wakeAt = platform::monotonicMs() + static_cast<uint64_t>(resp.delayBeforeHeadersMs);
+                while (running_.load(std::memory_order_acquire) && platform::monotonicMs() < wakeAt) {
+                    platform::sleepMs(15);
+                }
+                if (!running_.load(std::memory_order_acquire)) break;
             }
             const char* reason = (resp.status == 200) ? "OK" : (resp.status == 400 ? "Bad Request"
                                 : (resp.status == 404 ? "Not Found" : (resp.status == 405 ? "Method Not Allowed" : "Error")));
@@ -899,6 +909,319 @@ void testOllamaLocalEndToEnd() {
             std::string msg;
             EXPECT_TRUE(AiClient::testConnection(ipv6Srv.baseUrl() + "/v1/chat/completions", "qwen2.5vl:3b", "", msg));
             ipv6Srv.stop();
+        }
+    }
+
+    // =========================================================================
+    // 5. Transport phase separation (POST WriteData + GET REQUEST_SENT) & pool recovery
+    // =========================================================================
+    {
+        resetEndpointCapCacheForTests();
+        httpResetConnectionPool();
+        std::string lastEchoBody;
+        LoopbackMockServer phaseSrv(false);
+        bool startedPhase = phaseSrv.start([&](const MockHttpRequest& req) -> MockHttpResponse {
+            if (req.path == "/echo") {
+                lastEchoBody = req.body;
+                return { 200, "application/json", req.body };
+            }
+            if (req.path == "/slow-stall") {
+                MockHttpResponse r{ 200, "application/json", R"({"ok":true})" };
+                r.delayBeforeHeadersMs = 900;
+                return r;
+            }
+            return { 200, "application/json", R"({"ok":true})" };
+        });
+        EXPECT_TRUE(startedPhase);
+
+        // 5a) Small POST and multi-chunk >32KB POST both deliver exact body bytes via unified WriteData path
+        const std::string smallBody = R"({"q":"epistemology"})";
+        HttpResponse rSmall = httpPostJson(phaseSrv.baseUrl() + "/echo", smallBody, "", 3000);
+        EXPECT_TRUE(rSmall.ok() && rSmall.body == smallBody && lastEchoBody == smallBody);
+
+        const std::string bigBody = std::string("{\"blob\":\"") + std::string(40000, 'A') + "\"}";
+        HttpResponse rBig = httpPostJson(phaseSrv.baseUrl() + "/echo", bigBody, "", 3000);
+        EXPECT_TRUE(rBig.ok() && rBig.body == bigBody && lastEchoBody == bigBody);
+
+        // 5b) Server stalling AFTER receiving full POST/GET must report Receive/TTFB timeout, never Send timeout
+        HttpResponse rPostTo = httpPostJson(phaseSrv.baseUrl() + "/slow-stall", smallBody, "", 400);
+        EXPECT_TRUE(!rPostTo.ok());
+        EXPECT_TRUE(rPostTo.error.find("timed out") != std::string::npos);
+#ifdef _WIN32
+        EXPECT_TRUE(rPostTo.error.find("Receive timed out") != std::string::npos);
+        EXPECT_TRUE(rPostTo.error.find("server_ttfb") != std::string::npos);
+#endif
+        // Pool remains clean & subsequent request on same host succeeds immediately
+        HttpResponse rRecover = httpPostJson(phaseSrv.baseUrl() + "/echo", smallBody, "", 3000);
+        EXPECT_TRUE(rRecover.ok() && rRecover.body == smallBody);
+
+        HttpResponse rGetTo = httpGet(phaseSrv.baseUrl() + "/slow-stall", "", 400);
+        EXPECT_TRUE(!rGetTo.ok());
+        EXPECT_TRUE(rGetTo.error.find("timed out") != std::string::npos);
+#ifdef _WIN32
+        EXPECT_TRUE(rGetTo.error.find("Receive timed out") != std::string::npos);
+        EXPECT_TRUE(rGetTo.error.find("server_ttfb") != std::string::npos);
+#endif
+
+        phaseSrv.stop();
+    }
+
+    // =========================================================================
+    // 6. Wave 1 regressions: 4xx non-poisoning, streaming 55% TTFB retry,
+    //    /api/show negative cache, multi-file GGUF resume skip & Cloud TTS fallback cache
+    // =========================================================================
+    {
+        resetEndpointCapCacheForTests();
+        resetCloudTtsCapCacheForTests();
+        httpResetConnectionPool();
+
+        std::atomic<int> geminiPosts{ 0 };
+        std::atomic<bool> failInvalidKey{ true };
+        std::atomic<bool> failOpaque400{ false };
+        std::atomic<bool> rejectBudgetZero{ false };
+        std::string lastGeminiReqBody;
+
+        LoopbackMockServer gemSrv(false);
+        bool startedGem = gemSrv.start([&](const MockHttpRequest& req) -> MockHttpResponse {
+            if (req.path.find(":generateContent") != std::string::npos ||
+                req.path.find(":streamGenerateContent") != std::string::npos) {
+                ++geminiPosts;
+                lastGeminiReqBody = req.body;
+                if (failInvalidKey.load()) {
+                    return { 400, "application/json",
+                             R"({"error":{"code":400,"message":"API key not valid. Please pass a valid API key.","status":"INVALID_ARGUMENT"}})" };
+                }
+                if (failOpaque400.load()) {
+                    return { 400, "application/json",
+                             R"({"error":{"code":400,"message":"Malformed custom field"}})" };
+                }
+                if (rejectBudgetZero.load() && req.body.find("\"thinkingBudget\":0") != std::string::npos) {
+                    return { 400, "application/json",
+                             R"({"error":{"code":400,"message":"Opaque thinking rejection"}})" };
+                }
+                return { 200, "application/json",
+                         R"({"candidates":[{"content":{"parts":[{"text":"{\"ok\":true}"}]}, "finishReason":"STOP"}]})" };
+            }
+            return { 404, "text/plain", "not found" };
+        });
+        EXPECT_TRUE(startedGem);
+
+        const std::string gemEp = gemSrv.baseUrl() + "/v1beta";
+        const std::string capKey = makeEndpointCapKey(gemEp, "gemini-3.8-flash");
+
+        // 6a) Gemini HTTP 400 API_KEY_INVALID must NOT retry 4x and must NOT poison EndpointCapCache
+        ChatCallRequest badKeyReq;
+        badKeyReq.endpoint = gemEp;
+        badKeyReq.model = "gemini-3.8-flash";
+        badKeyReq.apiKey = "typo-key";
+        badKeyReq.userText = "ping";
+        badKeyReq.maxTokens = 128;
+        badKeyReq.timeoutMs = 3000;
+        badKeyReq.schema = AiJsonSchemaKind::Ping;
+        ChatCallResponse badKeyRes = executeChatCompletion(badKeyReq);
+        EXPECT_TRUE(!badKeyRes.ok);
+        EXPECT_EQ(geminiPosts.load(), 1);
+        EndpointCapFlags afterBadKey = getEndpointCapFlags(capKey);
+        EXPECT_TRUE(!afterBadKey.omitReasoningEffort && !afterBadKey.geminiPreferLowThinking &&
+                    !afterBadKey.omitJsonSchema && !afterBadKey.omitMediaResolution);
+
+        // Fixing the API key immediately preserves thinkingBudget=0 and responseSchema!
+        failInvalidKey.store(false);
+        badKeyReq.apiKey = "valid-key";
+        ChatCallResponse fixedKeyRes = executeChatCompletion(badKeyReq);
+        EXPECT_TRUE(fixedKeyRes.ok);
+        EXPECT_TRUE(lastGeminiReqBody.find("\"thinkingBudget\":0") != std::string::npos);
+        EXPECT_TRUE(lastGeminiReqBody.find("\"responseSchema\"") != std::string::npos);
+
+        // 6b) Opaque 400 that keeps failing must NOT commit speculative downgrades globally,
+        //     whereas a speculative downgrade that succeeds DOES commit globally.
+        failOpaque400.store(true);
+        ChatCallResponse opqFail = executeChatCompletion(badKeyReq);
+        EXPECT_TRUE(!opqFail.ok);
+        EndpointCapFlags afterOpqFail = getEndpointCapFlags(capKey);
+        EXPECT_TRUE(!afterOpqFail.geminiPreferLowThinking && !afterOpqFail.omitReasoningEffort && !afterOpqFail.omitJsonSchema);
+
+        failOpaque400.store(false);
+        rejectBudgetZero.store(true);
+        ChatCallResponse specOk = executeChatCompletion(badKeyReq);
+        EXPECT_TRUE(specOk.ok);
+        EXPECT_TRUE(getEndpointCapFlags(capKey).geminiPreferLowThinking);
+        gemSrv.stop();
+
+        // 6c) Streaming Attempt-1 55% TTFB split leaves budget for Attempt 2 to recover from a hung node
+        {
+            std::atomic<int> streamHits{ 0 };
+            LoopbackMockServer ttfbSrv(false);
+            bool startedTtfb = ttfbSrv.start([&](const MockHttpRequest& req) -> MockHttpResponse {
+                if (req.path == "/v1/chat/completions") {
+                    int n = ++streamHits;
+                    MockHttpResponse r;
+                    r.status = 200;
+                    r.contentType = "text/event-stream";
+                    if (n == 1) {
+                        r.delayBeforeHeadersMs = 3100; // Exceeds 55% of 5000ms (2750ms)
+                    }
+                    r.streamChunks = {
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"Recovered after TTFB stall\"}}]}\n\n",
+                        "data: [DONE]\n\n"
+                    };
+                    return r;
+                }
+                return { 404, "text/plain", "not found" };
+            });
+            EXPECT_TRUE(startedTtfb);
+
+            ChatCallRequest sreq;
+            sreq.endpoint = ttfbSrv.baseUrl() + "/v1/chat/completions";
+            sreq.model = "cloud-fast";
+            sreq.userText = "hello";
+            sreq.timeoutMs = 5000;
+            sreq.schema = AiJsonSchemaKind::None;
+            sreq.allowLocalTransientRetry = true;
+            std::string acc;
+            ChatCallResponse sres = executeChatCompletionStream(sreq, [&](const std::string& d) { acc += d; });
+            EXPECT_TRUE(sres.ok);
+            EXPECT_EQ(streamHits.load(), 2);
+            EXPECT_EQ(acc, std::string("Recovered after TTFB stall"));
+            ttfbSrv.stop();
+        }
+
+        // 6d) Negative-caching failed /api/show avoids 3x-5x sequential probes on the same lookup
+        {
+            resetEndpointCapCacheForTests();
+            std::atomic<int> showHits{ 0 };
+            LoopbackMockServer badShowSrv(false);
+            bool startedBadShow = badShowSrv.start([&](const MockHttpRequest& req) -> MockHttpResponse {
+                if (req.path == "/api/show") {
+                    ++showHits;
+                    return { 500, "application/json", R"({"error":"ollama busy"})" };
+                }
+                return { 404, "text/plain", "not found" };
+            });
+            EXPECT_TRUE(startedBadShow);
+            registerConfirmedOllamaEndpoint(badShowSrv.baseUrl());
+            for (int i = 0; i < 4; ++i) {
+                probeOllamaModelCapabilities(badShowSrv.baseUrl(), "qwen3:4b", "", nullptr);
+            }
+            EXPECT_EQ(showHits.load(), 1);
+            badShowSrv.stop();
+        }
+
+        // 6e) Multi-file ModelManager download skips already-completed GGUF when retrying failed mmproj
+        {
+            std::atomic<int> ggufHits{ 0 }, mmprojHits{ 0 };
+            std::atomic<bool> failMmprojOnce{ true };
+            const std::string fakeGguf(2048, 'G');
+            const std::string fakeMmproj(1536, 'M');
+
+            LoopbackMockServer hfSrv(false);
+            bool startedHf = hfSrv.start([&](const MockHttpRequest& req) -> MockHttpResponse {
+                if (req.path.find("vision.gguf") != std::string::npos) {
+                    ++ggufHits;
+                    return { 200, "application/octet-stream", fakeGguf };
+                }
+                if (req.path.find("mmproj.gguf") != std::string::npos) {
+                    ++mmprojHits;
+                    if (failMmprojOnce.exchange(false)) {
+                        return { 503, "text/plain", "temporary error" };
+                    }
+                    return { 200, "application/octet-stream", fakeMmproj };
+                }
+                return { 404, "text/plain", "not found" };
+            });
+            EXPECT_TRUE(startedHf);
+
+            std::wstring tmpModelsDir = tempTestDirW() + L"hoverdict_wave1_models_test";
+            std::error_code ec;
+            std::filesystem::remove_all(fsPathFromWide(tmpModelsDir), ec);
+            {
+                ModelManager mgr(tmpModelsDir);
+                EXPECT_TRUE(mgr.startDownloadCustom("org/test-vlm-GGUF", "Test VLM", "vision.gguf", "mmproj.gguf",
+                                                    fakeGguf.size() + fakeMmproj.size(), ModelRole::VisionAndTranslate,
+                                                    false, hfSrv.baseUrl(), ""));
+                while (mgr.isDownloading()) platform::sleepMs(10);
+                EXPECT_TRUE(!mgr.downloadState().ok);
+                EXPECT_EQ(ggufHits.load(), 1);
+                EXPECT_EQ(mmprojHits.load(), 1);
+
+                // Retry: vision.gguf (>1KB, no .part) must be skipped, downloading ONLY mmproj.gguf!
+                EXPECT_TRUE(mgr.startDownloadCustom("org/test-vlm-GGUF", "Test VLM", "vision.gguf", "mmproj.gguf",
+                                                    fakeGguf.size() + fakeMmproj.size(), ModelRole::VisionAndTranslate,
+                                                    false, hfSrv.baseUrl(), ""));
+                while (mgr.isDownloading()) platform::sleepMs(10);
+                EXPECT_TRUE(mgr.downloadState().ok);
+                EXPECT_EQ(ggufHits.load(), 1);
+                EXPECT_EQ(mmprojHits.load(), 2);
+            }
+            std::filesystem::remove_all(fsPathFromWide(tmpModelsDir), ec);
+            hfSrv.stop();
+        }
+
+        // 6f) Cloud TTS Gemini /v1beta/interactions -> :streamGenerateContent fallback cache & 400 auth guard
+        {
+            resetCloudTtsCapCacheForTests();
+            std::atomic<int> interHits{ 0 }, genHits{ 0 };
+            std::atomic<bool> failTtsAuth{ true };
+            std::vector<uint8_t> pcm(640, 1);
+            const std::string b64Audio = base64Encode(pcm.data(), pcm.size());
+
+            LoopbackMockServer ttsSrv(false);
+            bool startedTts = ttsSrv.start([&](const MockHttpRequest& req) -> MockHttpResponse {
+                if (req.path == "/v1beta/interactions") {
+                    ++interHits;
+                    if (failTtsAuth.load()) {
+                        return { 400, "application/json",
+                                 R"({"error":{"code":400,"message":"API key not valid","status":"INVALID_ARGUMENT"}})" };
+                    }
+                    return { 404, "application/json", R"({"error":{"message":"Interactions unsupported for model"}})" };
+                }
+                if (req.path.find(":streamGenerateContent") != std::string::npos) {
+                    ++genHits;
+                    MockHttpResponse r;
+                    r.status = 200;
+                    r.contentType = "text/event-stream";
+                    r.streamChunks = {
+                        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"inlineData\":{\"mimeType\":\"audio/l16;rate=24000\",\"data\":\"" + b64Audio + "\"}}]}}]}\n\n"
+                    };
+                    return r;
+                }
+                return { 404, "text/plain", "not found" };
+            });
+            EXPECT_TRUE(startedTts);
+
+            std::string ttsCacheDir = pathToUtf8(fsPathFromWide(tempTestDirW()) / "hoverdict_wave1_tts_cache");
+            std::error_code ec;
+            std::filesystem::remove_all(fsPathFromUtf8(ttsCacheDir), ec);
+
+            TtsCloudConfig tcfg;
+            tcfg.enabled = true;
+            tcfg.endpoint = ttsSrv.baseUrl() + "/v1beta";
+            tcfg.model = "gemini-2.5-flash-preview-tts";
+            tcfg.apiKey = "bad-key";
+            tcfg.voice = "Kore";
+
+            // Invalid key 400 must NOT fall back to :streamGenerateContent and must NOT cache fallback
+            TtsStreamResult rAuth = synthesizeCloudTtsStream(tcfg, "alpha", nullptr, nullptr, ttsCacheDir);
+            EXPECT_TRUE(!rAuth.ok);
+            EXPECT_EQ(interHits.load(), 1);
+            EXPECT_EQ(genHits.load(), 0);
+
+            // Model without /v1beta/interactions (404) falls back once and caches for all subsequent words!
+            failTtsAuth.store(false);
+            tcfg.apiKey = "good-key";
+            TtsStreamResult r1 = synthesizeCloudTtsStream(tcfg, "alpha", nullptr, nullptr, ttsCacheDir);
+            EXPECT_TRUE(r1.ok && !r1.fromCache);
+            EXPECT_EQ(interHits.load(), 2);
+            EXPECT_EQ(genHits.load(), 1);
+
+            TtsStreamResult r2 = synthesizeCloudTtsStream(tcfg, "bravo", nullptr, nullptr, ttsCacheDir);
+            EXPECT_TRUE(r2.ok && !r2.fromCache);
+            EXPECT_EQ(interHits.load(), 2); // Zero wasted /v1beta/interactions POST on 2nd word!
+            EXPECT_EQ(genHits.load(), 2);
+
+            std::filesystem::remove_all(fsPathFromUtf8(ttsCacheDir), ec);
+            ttsSrv.stop();
+            resetCloudTtsCapCacheForTests();
         }
     }
 

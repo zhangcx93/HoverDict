@@ -137,12 +137,32 @@ struct ConnectorCallContext {
     }
 
     // Surgical + stepwise 400/422 downgrade shared by non-stream and stream paths.
+    // Never mutates global EndpointCapCache on auth/key/region/quota/size errors, and only persists
+    // speculative fallthrough downgrades to global cache once a downgraded retry succeeds.
+    bool hasPendingSpeculativeCaps = false;
+
+    void commitPendingCapsIfAny() {
+        if (!hasPendingSpeculativeCaps) return;
+        hasPendingSpeculativeCaps = false;
+        const EndpointCapFlags committed = caps;
+        updateEndpointCapFlags(capKey, [committed](EndpointCapFlags& f) {
+            f.omitReasoningEffort   |= committed.omitReasoningEffort;
+            f.geminiPreferLowThinking |= committed.geminiPreferLowThinking;
+            f.omitJsonSchema        |= committed.omitJsonSchema;
+            f.omitResponseFormat    |= committed.omitResponseFormat;
+            f.omitMediaResolution   |= committed.omitMediaResolution;
+        });
+    }
+
     bool tryDowngradeOn4xx(const ChatCallRequest& req,
                            const std::string& lowBody,
                            bool allowSchemaDowngrade,
                            bool forceOllamaThinkOff,
                            const char*& forceOaiReasoning) {
-        auto mark = [&](auto fn) { fn(caps); updateEndpointCapFlags(capKey, fn); return true; };
+        if (isNonCapability4xxErrorBody(lowBody)) return false;
+
+        auto markExplicit = [&](auto fn) { fn(caps); updateEndpointCapFlags(capKey, fn); return true; };
+        auto markSpeculative = [&](auto fn) { fn(caps); hasPendingSpeculativeCaps = true; return true; };
 
         if (kind == CloudConnectorKind::GeminiNative) {
             if (!caps.omitReasoningEffort &&
@@ -150,42 +170,47 @@ struct ConnectorCallContext {
                  lowBody.find("minimal") != std::string::npos ||
                  lowBody.find("budget") != std::string::npos)) {
                 if (!caps.geminiPreferLowThinking) {
-                    return mark([](EndpointCapFlags& f) { f.geminiPreferLowThinking = true; });
+                    return markExplicit([](EndpointCapFlags& f) { f.geminiPreferLowThinking = true; });
                 }
-                return mark([](EndpointCapFlags& f) { f.omitReasoningEffort = true; });
+                return markExplicit([](EndpointCapFlags& f) { f.omitReasoningEffort = true; });
             }
             if (!caps.omitMediaResolution &&
                 (lowBody.find("mediaresolution") != std::string::npos || lowBody.find("media_resolution") != std::string::npos)) {
-                return mark([](EndpointCapFlags& f) { f.omitMediaResolution = true; });
+                return markExplicit([](EndpointCapFlags& f) { f.omitMediaResolution = true; });
             }
             if (allowSchemaDowngrade && !caps.omitJsonSchema && req.schema != AiJsonSchemaKind::None &&
                 (lowBody.find("schema") != std::string::npos || lowBody.find("propertyordering") != std::string::npos)) {
-                return mark([](EndpointCapFlags& f) { f.omitJsonSchema = true; });
+                return markExplicit([](EndpointCapFlags& f) { f.omitJsonSchema = true; });
             }
             if (!caps.geminiPreferLowThinking && !caps.omitReasoningEffort) {
-                return mark([](EndpointCapFlags& f) { f.geminiPreferLowThinking = true; });
+                return markSpeculative([](EndpointCapFlags& f) { f.geminiPreferLowThinking = true; });
             }
-            if (!caps.omitReasoningEffort) return mark([](EndpointCapFlags& f) { f.omitReasoningEffort = true; });
-            if (!caps.omitMediaResolution && hasImg) return mark([](EndpointCapFlags& f) { f.omitMediaResolution = true; });
+            if (!caps.omitReasoningEffort) return markSpeculative([](EndpointCapFlags& f) { f.omitReasoningEffort = true; });
+            if (!caps.omitMediaResolution && hasImg) return markSpeculative([](EndpointCapFlags& f) { f.omitMediaResolution = true; });
             if (allowSchemaDowngrade && !caps.omitJsonSchema &&
                 req.schema != AiJsonSchemaKind::None && req.schema != AiJsonSchemaKind::GenericJson) {
-                return mark([](EndpointCapFlags& f) { f.omitJsonSchema = true; });
+                return markSpeculative([](EndpointCapFlags& f) { f.omitJsonSchema = true; });
             }
             return false;
         }
         if (kind == CloudConnectorKind::OllamaNative) {
             const bool sendingThink = shouldSendOllamaThink(req.model, forceOllamaThinkOff);
-            if (sendingThink && (!allowSchemaDowngrade || lowBody.find("think") != std::string::npos)) {
-                return mark([](EndpointCapFlags& f) { f.omitReasoningEffort = true; });
+            if (sendingThink && lowBody.find("think") != std::string::npos) {
+                return markExplicit([](EndpointCapFlags& f) { f.omitReasoningEffort = true; });
+            }
+            if (sendingThink && !allowSchemaDowngrade) {
+                return markSpeculative([](EndpointCapFlags& f) { f.omitReasoningEffort = true; });
             }
             if (allowSchemaDowngrade && !caps.omitJsonSchema &&
                 req.schema != AiJsonSchemaKind::None && req.schema != AiJsonSchemaKind::GenericJson) {
-                return mark([](EndpointCapFlags& f) { f.omitJsonSchema = true; });
+                return (lowBody.find("schema") != std::string::npos || lowBody.find("format") != std::string::npos)
+                    ? markExplicit([](EndpointCapFlags& f) { f.omitJsonSchema = true; })
+                    : markSpeculative([](EndpointCapFlags& f) { f.omitJsonSchema = true; });
             }
             if (allowSchemaDowngrade && !caps.omitResponseFormat && req.schema != AiJsonSchemaKind::None) {
-                return mark([](EndpointCapFlags& f) { f.omitResponseFormat = true; });
+                return markSpeculative([](EndpointCapFlags& f) { f.omitResponseFormat = true; });
             }
-            if (sendingThink) return mark([](EndpointCapFlags& f) { f.omitReasoningEffort = true; });
+            if (sendingThink) return markSpeculative([](EndpointCapFlags& f) { f.omitReasoningEffort = true; });
             return false;
         }
 
@@ -193,15 +218,22 @@ struct ConnectorCallContext {
             ((forceOaiReasoning && forceOaiReasoning[0] != '\0') || !chooseDefaultReasoningEffort(normEp, req.model).empty());
         if (sentReasoning) {
             forceOaiReasoning = nullptr;
-            return mark([](EndpointCapFlags& f) { f.omitReasoningEffort = true; });
+            return (lowBody.find("reasoning") != std::string::npos)
+                ? markExplicit([](EndpointCapFlags& f) { f.omitReasoningEffort = true; })
+                : markSpeculative([](EndpointCapFlags& f) { f.omitReasoningEffort = true; });
         }
         if (allowSchemaDowngrade &&
             (kind == CloudConnectorKind::OpenAiNative || (kind == CloudConnectorKind::GenericOpenAi && isLocal)) &&
             !caps.omitJsonSchema && req.schema != AiJsonSchemaKind::None && req.schema != AiJsonSchemaKind::GenericJson) {
-            return mark([](EndpointCapFlags& f) { f.omitJsonSchema = true; });
+            return (lowBody.find("json_schema") != std::string::npos || lowBody.find("schema") != std::string::npos ||
+                    lowBody.find("response_format") != std::string::npos)
+                ? markExplicit([](EndpointCapFlags& f) { f.omitJsonSchema = true; })
+                : markSpeculative([](EndpointCapFlags& f) { f.omitJsonSchema = true; });
         }
         if (allowSchemaDowngrade && !caps.omitResponseFormat && req.schema != AiJsonSchemaKind::None) {
-            return mark([](EndpointCapFlags& f) { f.omitResponseFormat = true; });
+            return (lowBody.find("response_format") != std::string::npos)
+                ? markExplicit([](EndpointCapFlags& f) { f.omitResponseFormat = true; })
+                : markSpeculative([](EndpointCapFlags& f) { f.omitResponseFormat = true; });
         }
         return false;
     }
@@ -235,9 +267,10 @@ ChatCallResponse executeChatCompletion(const ChatCallRequest& req) {
                                             ctx.caps.omitResponseFormat, forceOaiReasoning, minOutputTokens).dump();
     };
 
+    const bool canRetryTransient = (!ctx.isLocal || req.allowLocalTransientRetry);
     const int totalBudgetMs = std::max(1000, req.timeoutMs);
     const uint64_t overallDeadline = platform::monotonicMs() + static_cast<uint64_t>(totalBudgetMs);
-    const int maxAttempts = (!ctx.isLocal && totalBudgetMs >= 3500) ? 2 : 1;
+    const int maxAttempts = (canRetryTransient && totalBudgetMs >= 3500) ? 2 : 1;
 
     std::string bodyStr = buildBody();
     HttpResponse resp;
@@ -248,8 +281,8 @@ ChatCallResponse executeChatCompletion(const ChatCallRequest& req) {
         uint64_t now = platform::monotonicMs();
         if (now >= overallDeadline) { resp.error = "Timed out"; resp.statusCode = 0; break; }
         int remMs = static_cast<int>(overallDeadline - now);
-        int attemptTimeoutMs = (attempt + 1 < maxAttempts)
-            ? std::min(remMs, std::max(5500, (totalBudgetMs * 55) / 100)) : remMs;
+        int attemptTimeoutMs = (!retriedThinkingBudget && attempt + 1 < maxAttempts && remMs >= 5000)
+            ? std::min(remMs - 2200, std::max(2500, (totalBudgetMs * 55) / 100)) : remMs;
 
         resp = httpPostJson(ctx.targetUrl, bodyStr, ctx.bearerTok, attemptTimeoutMs, req.cancelFlag, ctx.extraHdrs);
 
@@ -289,6 +322,7 @@ ChatCallResponse executeChatCompletion(const ChatCallRequest& req) {
         }
 
         if (resp.ok()) {
+            ctx.commitPendingCapsIfAny();
             bool thinkingConsumed = false, truncated = false;
             std::string finishReason;
             bool parsed = parseChatResponse(ctx.kind, resp.body, out.assistantText, out.usageSummary, out.error,
@@ -330,7 +364,9 @@ ChatCallResponse executeChatCompletion(const ChatCallRequest& req) {
                 logInfo("AI transient failure (" +
                         (resp.statusCode > 0 ? ("HTTP " + std::to_string(resp.statusCode)) : resp.error) +
                         "); retrying once...");
-                if (!sleepInterruptibleMs(280, req.cancelFlag)) {
+                // Back off briefly for server overload (429/5xx); reconnect immediately after a dead socket.
+                const int backoffMs = (resp.statusCode > 0) ? 280 : 0;
+                if (backoffMs > 0 && !sleepInterruptibleMs(backoffMs, req.cancelFlag)) {
                     resp.error = "Cancelled";
                     resp.statusCode = 0;
                     break;
@@ -605,13 +641,19 @@ ChatCallResponse executeChatCompletionStream(const ChatCallRequest& req,
     };
 
     const int budgetMs = std::max(2000, req.timeoutMs);
+    const uint64_t overallDeadline = platform::monotonicMs() + static_cast<uint64_t>(budgetMs);
+    auto remainingBudgetMs = [&]() -> int {
+        uint64_t now = platform::monotonicMs();
+        return (now < overallDeadline) ? static_cast<int>(overallDeadline - now) : 0;
+    };
+
     std::string bodyStr = buildBody();
     bool emittedAny = false;
     bool truncated = false;
     std::string accumulated, usageSummary, streamErr, finishReason;
     HttpResponse resp;
 
-    auto runOnce = [&]() {
+    auto runOnce = [&](int callTimeoutMs) {
         accumulated.clear();
         streamErr.clear();
         finishReason.clear();
@@ -624,7 +666,7 @@ ChatCallResponse executeChatCompletionStream(const ChatCallRequest& req,
             accumulated += delta;
             if (onDelta) onDelta(delta);
         };
-        resp = httpPostJsonStream(ctx.targetUrl, bodyStr, ctx.bearerTok, budgetMs,
+        resp = httpPostJsonStream(ctx.targetUrl, bodyStr, ctx.bearerTok, std::max(1000, callTimeoutMs),
                                   [&](const char* data, size_t len) -> bool {
                                       if (req.cancelFlag && req.cancelFlag->load(std::memory_order_relaxed)) return false;
                                       extractor.feed(data, len, emitChunk);
@@ -640,25 +682,38 @@ ChatCallResponse executeChatCompletionStream(const ChatCallRequest& req,
         }
     };
 
-    runOnce();
+    const bool canRetryTransient = (!ctx.isLocal || req.allowLocalTransientRetry);
+    const int attempt1TimeoutMs = (canRetryTransient && budgetMs >= 5000)
+        ? std::min(budgetMs - 2200, std::max(2500, (budgetMs * 55) / 100))
+        : budgetMs;
+    runOnce(attempt1TimeoutMs);
 
     if (!emittedAny && isLocalConnectionReset(ctx.isLocal, resp) &&
         !(req.cancelFlag && req.cancelFlag->load(std::memory_order_relaxed))) {
-        runOnce();
+        if (int rem = remainingBudgetMs(); rem >= 800) runOnce(rem);
     }
 
-    if (!emittedAny && !ctx.isLocal && !resp.ok() && isTransientFailure(resp, req.cancelFlag) &&
-        sleepInterruptibleMs(280, req.cancelFlag)) {
-        logInfo("AI stream transient failure (" +
-                (resp.statusCode > 0 ? ("HTTP " + std::to_string(resp.statusCode)) : resp.error) +
-                "); retrying once...");
-        runOnce();
+    if (!emittedAny && canRetryTransient && !resp.ok() && isTransientFailure(resp, req.cancelFlag)) {
+        if (remainingBudgetMs() >= 2000) {
+            logInfo("AI stream transient failure (" +
+                    (resp.statusCode > 0 ? ("HTTP " + std::to_string(resp.statusCode)) : resp.error) +
+                    "); retrying once...");
+            const int backoffMs = (resp.statusCode > 0) ? 280 : 0;
+            if (backoffMs == 0 || sleepInterruptibleMs(backoffMs, req.cancelFlag)) {
+                if (int rem = remainingBudgetMs(); rem >= 1500) runOnce(rem);
+            } else {
+                resp.error = "Cancelled";
+                resp.statusCode = 0;
+            }
+        }
     }
 
     if (!emittedAny && ctx.shouldFallbackOllama404(resp)) {
-        ctx.switchToOpenAiFallback(req, true);
-        bodyStr = buildBody();
-        runOnce();
+        if (int rem = remainingBudgetMs(); rem >= 500) {
+            ctx.switchToOpenAiFallback(req, true);
+            bodyStr = buildBody();
+            runOnce(rem);
+        }
     }
 
     if (!emittedAny && ctx.handleVisionRejection(resp, streamErr, out)) return out;
@@ -672,8 +727,13 @@ ChatCallResponse executeChatCompletionStream(const ChatCallRequest& req,
             if (ctx.kind != CloudConnectorKind::GeminiNative &&
                 ctx.kind != CloudConnectorKind::OllamaNative &&
                 lowBody.find("stream") != std::string::npos) {
-                ChatCallResponse fb = executeChatCompletion(req);
+                int rem = remainingBudgetMs();
+                if (rem < 1000) break;
+                ChatCallRequest fbReq = req;
+                fbReq.timeoutMs = rem;
+                ChatCallResponse fb = executeChatCompletion(fbReq);
                 if (fb.ok) {
+                    ctx.commitPendingCapsIfAny();
                     std::string clean = stripThinkBlocks(fb.assistantText);
                     if (!clean.empty() && onDelta) onDelta(clean);
                     fb.assistantText = std::move(clean);
@@ -682,16 +742,20 @@ ChatCallResponse executeChatCompletionStream(const ChatCallRequest& req,
             }
             break;
         }
+        int rem = remainingBudgetMs();
+        if (rem < 500) break;
         bodyStr = buildBody();
-        runOnce();
+        runOnce(rem);
     }
 
     if (resp.ok() && truncated && !emittedAny &&
         !(req.cancelFlag && req.cancelFlag->load(std::memory_order_relaxed))) {
-        logInfo("AI stream exhausted output budget before emitting content; retrying with larger token limit");
-        minOutputTokens = std::max(req.maxTokens * 2, 4096);
-        bodyStr = buildBody();
-        runOnce();
+        if (int rem = remainingBudgetMs(); rem >= 2000) {
+            logInfo("AI stream exhausted output budget before emitting content; retrying with larger token limit");
+            minOutputTokens = std::max(req.maxTokens * 2, 4096);
+            bodyStr = buildBody();
+            runOnce(rem);
+        }
     }
 
     if (!resp.ok()) {
@@ -708,6 +772,8 @@ ChatCallResponse executeChatCompletionStream(const ChatCallRequest& req,
         out.error = !resp.error.empty() ? resp.error : extractApiErrorMessage(resp.statusCode, resp.body);
         return out;
     }
+
+    if (resp.ok()) ctx.commitPendingCapsIfAny();
 
     if (!streamErr.empty() && !emittedAny) {
         out.error = std::move(streamErr);
