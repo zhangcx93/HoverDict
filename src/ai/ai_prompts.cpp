@@ -273,6 +273,10 @@ std::string formatDictGapHintForPrompt(const DictEntry* initialDict, const std::
         return "Offline dictionary status: has definitions for \"" + hw +
                "\" but missing phonetic — fill phonetic (and lemma if inflected; leave dict_def=\"\" unless you correct \"word\" to a different term).";
     }
+    if (isChineseHeadwordDictSource(initialDict->source, initialDict->phonetic)) {
+        return "Offline dictionary status: has Chinese entry for \"" + hw +
+               "\" ONLY — if this text is actually Japanese/Korean (not Chinese) OR part of a longer compound, set \"word\" to the true term and fill its Japanese/Korean phonetic and concise dict_def; otherwise leave phonetic/dict_def=\"\".";
+    }
     return "Offline dictionary status: already has definitions & phonetic for \"" + hw +
            "\" (leave dict_def=\"\" unless you correct \"word\" to a different term).";
 }
@@ -507,7 +511,8 @@ const std::string& getAlignSystemPrompt() {
         "Rules: (1) Output ONLY minified JSON: {\"a\":[{\"s\":\"...\",\"t\":\"...\"}]}. "
         "(2) Prefer single-word pairs (split modifiers, nouns, verbs separately), except indivisible 2-word compounds/idioms. "
         "(3) Skip omitted articles/particles (a/an/the/of); never map an article to a noun or a content word to a lone particle like 的/那/这. "
-        "(4) Never map a single word to a whole clause. For split prepositions like 在...中, emit two pairs sharing `s`: {\"s\":\"amidst\",\"t\":\"在\"},{\"s\":\"amidst\",\"t\":\"中\"}.\n"
+        "(4) If a word/term repeats in S, emit a pair for EACH occurrence in left-to-right order (even if T merged them). "
+        "(5) Never map a single word to a whole clause. For split prepositions like 在...中, emit two pairs sharing `s`: {\"s\":\"amidst\",\"t\":\"在\"},{\"s\":\"amidst\",\"t\":\"中\"}.\n"
         "Example:\n"
         "S: The ephemeral beauty of cherry blossoms feels remarkably resilient amidst the bustle of spring.\n"
         "T: 樱花转瞬即逝的美，在春日喧嚣中显得格外坚韧。\n"

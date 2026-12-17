@@ -2,6 +2,7 @@
 
 #include "ai/ai_client.h"
 #include "common/utf8.h"
+#include "dict/phonetic_utils.h"
 #include "ocr/sentence_extractor.h"
 
 #include <string>
@@ -306,5 +307,61 @@ void testScientificIdentifiersAndSentencePreservation() {
             R"({"word":"Settings","context_meaning":"设置","in_sentence":true,"sentence":"[[Settings]]","translation":"[[设置]]","highlight_in_translation":"设置"})",
             OcrHit{}, bareEchoRes));
         EXPECT_TRUE(bareEchoRes.ok && !bareEchoRes.hasSentence());
+    }
+
+    // Regression: Japanese cross-script OCR corruption detection, Kana-bounded Kanji compounds,
+    // and Chinese CC-CEDICT suppression on Japanese contexts ('著作'/'著作権' & '現在'/'現在地').
+    {
+        // 1) Chinese WinRT OCR hallucinating Japanese Kana as standalone CJK radicals/strokes & non-numeric '℃'
+        EXPECT_TRUE(looksLikeGarbledOcrText(
+            "14h ShOW translation @\xE6\xB0\xB5\xE5\x86\xAB\xE2\x84\x83\xE8\x91\x97\xE4\xBD\x9C\xE6\xA6\xB7\xE7\x9A\x84\xE9\x95\xBF\xE4\xB8\x86\xE5\x90\xBB\xE5\x8D\x9C\xE9\x81\x8E \xE2\x84\x83\xE7\xB5\xB6\xE5\xAF\xB9\xE5\xA4\x8A\xE4\xB9\x99\xE7\xB5\x84\xE5\x90\x88" "b\xE4\xB8\x96\xE4\xB9\x99\xE4\xB8\x86\xE4\xBA\x8C\xE4\xB8\x80\xE5\x86\xAB\xE5\xBD\x90\xE4\xB8\xBF\xE2\x84\x83\xE8\xA6\x8B\xE4\xB9\x99\xE5\x8C\x95\xE4\xB8\xBF\xE3\x80\x82"));
+        EXPECT_TRUE(looksLikeGarbledOcrText(
+            "ShOW translation @\xE3\x80\x8C\xE7\x8F\xBE\xE5\x9C\xA8\xE5\x9C\xB0\xE3\x80\x8D\xE5\x88\x80\xE8\x8B\xB1\xE8\xA8\x81\xE5\xB0\xBA\xE5\xB0\x8F\xE3\x80\x8CYou a re here \xE4\xBA\x8C\xE3\x80\x82"));
+        // Real temperature values with digits must NOT be flagged as garbled
+        EXPECT_TRUE(!looksLikeGarbledOcrText("\xE5\xAE\xA4\xE6\xB8\xA9\xE4\xBF\x9D\xE6\x8C\x81\xE5\x9C\xA8 25\xE2\x84\x83 \xE5\xB7\xA6\xE5\x8F\xB3\xE3\x80\x82"));
+
+        // Unbalanced Japanese corner quotes 「...」 flag suspicious sentence boundary
+        OcrHit unclosedCorner;
+        unclosedCorner.found = true; unclosedCorner.word = "\xE7\x8F\xBE\xE5\x9C\xA8\xE5\x9C\xB0"; unclosedCorner.hasSentenceContext = true;
+        unclosedCorner.sentence = "\xE3\x80\x8C\xE7\x8F\xBE\xE5\x9C\xA8\xE5\x9C\xB0\xE3\x80\x8D\xE3\x81\xAE\xE8\x8B\xB1\xE8\xA8\xB3\xE3\x81\x8C\xE3\x80\x8CYou are here";
+        EXPECT_TRUE(hasSuspiciousOcrSentenceBoundary(unclosedCorner));
+
+        // 2) Clean Japanese OCR line with Kana must NOT let Chinese CC-CEDICT chop 3-Kanji '現在地' into 2-char '現在'
+        auto zhOnlyKnown = [](const std::string& w) {
+            return w == "\xE7\x8F\xBE\xE5\x9C\xA8" || w == "\xE8\x91\x97\xE4\xBD\x9C"; // 現在, 著作 in CC-CEDICT
+        };
+        std::vector<OcrLineBox> jaLines = {
+            { "\xE3\x80\x8C\xE7\x8F\xBE\xE5\x9C\xA8\xE5\x9C\xB0\xE3\x80\x8D\xE3\x81\xAE\xE8\x8B\xB1\xE8\xA8\xB3\xE3\x81\x8C\xE3\x80\x8CYou are here\xE3\x80\x8D\xE3\x81\xAB\xE3\x81\xAA\xE3\x81\xA3\xE3\x81\xA6\xE3\x82\x8B\xE3\x80\x82", {
+                { "\xE3\x80\x8C", { 100, 100, 116, 122 } },
+                { "\xE7\x8F\xBE", { 117, 100, 138, 122 } },
+                { "\xE5\x9C\xA8", { 139, 100, 160, 122 } },
+                { "\xE5\x9C\xB0", { 161, 100, 182, 122 } },
+                { "\xE3\x80\x8D\xE3\x81\xAE", { 183, 100, 222, 122 } },
+                { "\xE8\x8B\xB1\xE8\xA8\xB3\xE3\x81\x8C", { 223, 100, 285, 122 } }
+            }, { 100, 100, 285, 122 } }
+        };
+        OcrPickupOptions jaOpts;
+        jaOpts.sourceLanguages = { "en", "zh", "ja" };
+        OcrHit jaHit = extractHoveredWordAndSentence(jaLines, 128, 110, 96, zhOnlyKnown, jaOpts);
+        EXPECT_TRUE(jaHit.found);
+        EXPECT_EQ(jaHit.word, std::string("\xE7\x8F\xBE\xE5\x9C\xA8\xE5\x9C\xB0")); // Full 現在地 preserved!
+
+        // 3) stripMismatchedChineseDictForContext strips Chinese CC-CEDICT on Japanese Kana sentences
+        //    while keeping CC-CEDICT intact on real Chinese sentences
+        DictEntry cedictEntry;
+        cedictEntry.found = true;
+        cedictEntry.headword = "\xE7\x8F\xBE\xE5\x9C\xA8";
+        cedictEntry.queriedWord = "\xE7\x8F\xBE\xE5\x9C\xA8";
+        cedictEntry.phonetic = "xi\xC3\xA0n z\xC3\xA0i";
+        cedictEntry.source = "CC-CEDICT";
+        cedictEntry.senses.push_back({ "", "", "now; at present; currently" });
+
+        DictEntry zhKeep = cedictEntry;
+        EXPECT_TRUE(!stripMismatchedChineseDictForContext(zhKeep, "\xE4\xBB\x96\xE7\x8F\xBE\xE5\x9C\xA8\xE4\xB8\x8D\xE5\x9C\xA8\xE5\xAE\xB6\xE3\x80\x82"));
+        EXPECT_TRUE(zhKeep.found);
+
+        DictEntry jaStrip = cedictEntry;
+        EXPECT_TRUE(stripMismatchedChineseDictForContext(jaStrip, jaLines[0].text));
+        EXPECT_TRUE(!jaStrip.found && jaStrip.phonetic.empty() && jaStrip.senses.empty());
     }
 }

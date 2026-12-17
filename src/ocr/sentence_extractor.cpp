@@ -250,8 +250,30 @@ OcrHit extractHoveredWordAndSentence(const std::vector<OcrLineBox>& lines,
             return s;
         };
 
+        bool lineHasKana = (countScriptsUtf8(lines[bestLine].text).kana > 0);
+        if (!lineHasKana) {
+            for (const auto& lw : bw) {
+                if (countScriptsUtf8(lw.text).kana > 0) { lineHasKana = true; break; }
+            }
+        }
+
+        const std::string fullRunText = concatSpan(runL, runR);
+        const size_t fullRunCps = countUtf8Codepoints(fullRunText);
         bool foundDictCompound = false;
-        if (isKnownWord) {
+        if (lineHasKana) {
+            // In Japanese lines, Kanji compounds are short islands naturally delimited by Kana/punctuation
+            // (e.g. 「現在地」の, マジで著作権的に). Never let a Chinese dictionary chop a 3-Kanji Japanese
+            // compound like 現在地 into 2-char 現在; keep the Kana-bounded Kanji island (2..4 chars) intact!
+            if (fullRunCps >= 2 && fullRunCps <= 4) {
+                cjkSpanStart = runL; cjkSpanEnd = runR;
+                bestPick.word = fullRunText;
+                groupedCjk = true;
+                foundDictCompound = (isKnownWord && isKnownWord(fullRunText));
+                if (!foundDictCompound && fullRunCps >= 4) hit.isProvisionalCjkChar = true;
+            } else if (fullRunCps == 1) {
+                hit.isProvisionalCjkChar = true;
+            }
+        } else if (isKnownWord) {
             for (int len = 4; len >= 2 && !foundDictCompound; --len) {
                 for (int s = std::max(runL, bestWord - len + 1); s <= std::min(bestWord, runR - len + 1); ++s) {
                     std::string cand = concatSpan(s, s + len - 1);
@@ -264,11 +286,11 @@ OcrHit extractHoveredWordAndSentence(const std::vector<OcrLineBox>& lines,
                 }
             }
         }
-        if (!foundDictCompound) {
+        if (!lineHasKana && !foundDictCompound) {
             int runLen = runR - runL + 1;
-            if (runLen >= 2 && runLen <= 3 && countUtf8Codepoints(concatSpan(runL, runR)) <= 3) {
+            if (runLen >= 2 && runLen <= 3 && fullRunCps <= 3) {
                 cjkSpanStart = runL; cjkSpanEnd = runR;
-                bestPick.word = concatSpan(runL, runR);
+                bestPick.word = fullRunText;
                 groupedCjk = true;
             } else if (countUtf8Codepoints(bestPick.word) == 1) {
                 hit.isProvisionalCjkChar = true;

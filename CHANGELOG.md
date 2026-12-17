@@ -6,7 +6,7 @@ This file is automatically synchronized from `changelogs/releases.json` (which p
 ## v1.2.2 (2026-12-17)
 
 - Upgraded the Smart Cloud Pipeline to stream contextual meanings, LLM-cleaned source sentences, and live translations progressively while smart-gating redundant Decision API calls on prose, using multi-line spatial OCR blocks so the LLM cleanly strips UI/translation banners, author headers, @handles, and adjacent sentences in any language
-- Added universal Unicode letter and combining-mark support across all writing systems (restoring full sentence context, word highlights, and alignments for Thai and other unspaced scripts) and improved same-baseline OCR coalescing across inline code spans
+- Added universal Unicode letter/combining-mark support (restoring full sentence context and highlights for Thai and unspaced scripts), Japanese cross-script OCR/Vision escalation with automatic Chinese CC-CEDICT disambiguation, same-baseline inline-code OCR coalescing, and reliable Phase-2 bidirectional word alignment across repeated words and inline quotes
 - Synchronized popup scrolling and animations directly to the monitor's compositor VBlank clock with device-pixel snapping, crisp aliased sticky-header clipping, zero artificial framerate cap, and native Windows/macOS system wheel scroll distance
 - Eliminated remaining UI/hook blocking calls, accelerated dictionary index-only lookups and HDR screen capture, coalesced history disk writes, and hardened HTTP connection pooling, retry budgets, and model/dictionary downloaders
 

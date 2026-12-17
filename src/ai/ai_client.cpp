@@ -198,7 +198,9 @@ bool shouldAttachVisionForCloudLookup(const OcrHit& hit,
     if (!offlineDictFound) return true;
     if (!hit.hasSentenceContext || hit.sentence.empty()) return true;
     if (looksLikeMojibakeToken(hit.word) || looksLikeMojibakeToken(hit.rawToken)) return true;
-    if (looksLikeGarbledOcrText(hit.sentence) || hasSuspiciousOcrSentenceBoundary(hit)) return true;
+    if (looksLikeGarbledOcrText(hit.sentence) ||
+        (!hit.paragraphContext.empty() && looksLikeGarbledOcrText(hit.paragraphContext)) ||
+        hasSuspiciousOcrSentenceBoundary(hit)) return true;
     if (ctx.surfaceKind == "fullscreen" || ctx.surfaceKind == "desktop" || ctx.surfaceKind == "taskbar") {
         return true;
     }
@@ -376,10 +378,11 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
     const std::string hoverExamples = buildPromptExamplesForHover(targetLang, includeInlineAlign);
     const std::string exampleJson = buildPromptExampleJson(targetLang);
     const std::string dictGapRule = buildDictGapPromptRule(targetLang);
-    const bool ocrLowConfidence = ocrHit.isProvisionalCjkChar ||
-                                  ocrHit.ocrContradictedByGlyphMatch ||
+    const bool ocrSentGarbled = looksLikeGarbledOcrText(ocrHit.sentence) ||
+                                (!ocrHit.paragraphContext.empty() && looksLikeGarbledOcrText(ocrHit.paragraphContext));
+    const bool ocrLowConfidence = ocrHit.isProvisionalCjkChar || ocrHit.ocrContradictedByGlyphMatch ||
                                   (initialDict && !initialDict->found) ||
-                                  looksLikeMojibakeToken(ocrHit.word);
+                                  looksLikeMojibakeToken(ocrHit.word) || ocrSentGarbled;
     const DictEntry* promptDict = ocrHit.ocrContradictedByGlyphMatch ? nullptr : initialDict;
     const std::string promptDictWord = ocrHit.ocrContradictedByGlyphMatch ? std::string{} : ocrHit.word;
     const std::string dictGapHint = formatDictGapHintForPrompt(promptDict, promptDictWord, ocrLowConfidence);
@@ -398,7 +401,7 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
     }
     const std::string visionScreenContextBlock = formatScreenContextForPrompt(screenCtx, visionNearbyTexts);
     const bool ocrHasSafeSentence =
-        ocrHit.hasSentenceContext && !ocrHit.sentence.empty() && !looksLikeGarbledOcrText(ocrHit.sentence);
+        ocrHit.hasSentenceContext && !ocrHit.sentence.empty() && !ocrSentGarbled;
     const double ocrRelPos = computeOcrWordRelPos(ocrHit);
     const std::vector<uint8_t>* imgPtr =
         ep.resolveEffectiveVision(!markedRoiJpeg.empty(), cancelFlag) ? &markedRoiJpeg : nullptr;
@@ -865,14 +868,16 @@ bool AiClient::alignSentencePair(const AppConfig& cfg,
     if (!arrVal) return false;
 
     auto rawPairs = parseRawAlignmentPairs(*arrVal);
-    // Prefer high-confidence offline dictionary matches first, reusing precomputed sweep when provided.
+    // Contextual LLM pairs are primary (preserving full compounds & repeated words); offline dict fills unclaimed gaps.
     std::vector<WordAlignment> llmResolved = resolveWordAlignments(sentence, translation, rawPairs);
-    if (precomputedDictAlignments && !precomputedDictAlignments->empty()) {
-        outAlignments = mergeAlignmentLists(sentence.text, translation.text, *precomputedDictAlignments, llmResolved);
-    } else if (dictLookup) {
-        std::vector<WordAlignment> dictFirst = resolveWordAlignments(sentence, translation, {});
-        augmentWordAlignmentsWithDict(sentence, translation, dictLookup, dictFirst);
-        outAlignments = mergeAlignmentLists(sentence.text, translation.text, std::move(dictFirst), llmResolved);
+    const ScriptCounts alignSc = countScriptsUtf8(sentence.text);
+    const bool allowDictGapFill = (alignSc.kana == 0 && alignSc.hangul == 0);
+    if (allowDictGapFill && precomputedDictAlignments && !precomputedDictAlignments->empty()) {
+        outAlignments = mergeAlignmentLists(sentence.text, translation.text, std::move(llmResolved), *precomputedDictAlignments);
+    } else if (allowDictGapFill && dictLookup) {
+        std::vector<WordAlignment> dictGap = resolveWordAlignments(sentence, translation, {});
+        augmentWordAlignmentsWithDict(sentence, translation, dictLookup, dictGap);
+        outAlignments = mergeAlignmentLists(sentence.text, translation.text, std::move(llmResolved), dictGap);
     } else {
         outAlignments = std::move(llmResolved);
     }

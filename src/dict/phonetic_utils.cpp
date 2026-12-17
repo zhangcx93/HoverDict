@@ -630,6 +630,69 @@ std::string formatPhoneticForDisplay(const std::string& word, const std::string&
     return "/" + norm + "/";
 }
 
+bool isChineseHeadwordDictSource(const std::string& source, const std::string& phonetic) {
+    const std::string low = toLowerAscii(source);
+    const bool explicitNonZh =
+        low.find("jpn") != std::string::npos || low.find("japanese") != std::string::npos ||
+        low.find("jmdict") != std::string::npos || low.find("kor") != std::string::npos ||
+        source.find("\xE6\x97\xA5") != std::string::npos || // 日
+        source.find("\xE9\x9F\xA9") != std::string::npos || // 韩
+        source.find("\xE9\x9F\x93") != std::string::npos;   // 韓
+    if (explicitNonZh) return false;
+    if (low.find("cedict") != std::string::npos || low.rfind("zho-", 0) == 0 ||
+        low.find("chinese") != std::string::npos ||
+        source.find("\xE6\xB1\x89") != std::string::npos || // 汉
+        source.find("\xE6\xBC\xA2") != std::string::npos) { // 漢
+        return true;
+    }
+    return !phonetic.empty() && hasPinyinUniqueToneMark(phonetic) &&
+           !hasKanaOrHangul(phonetic) && phonetic.find('/') == std::string::npos;
+}
+
+bool stripMismatchedChineseDictForContext(DictEntry& dict,
+                                          const std::string& contextSentence,
+                                          const std::string& aiPhonetic) {
+    if (!dict.found) return false;
+    const ScriptCounts ctxSc = countScriptsUtf8(contextSentence);
+    const bool isJaOrKo = (ctxSc.kana > 0 || ctxSc.hangul > 0 || hasKanaOrHangul(aiPhonetic));
+    if (!isJaOrKo) return false;
+
+    const std::string hw = !dict.headword.empty() ? dict.headword : dict.queriedWord;
+    if (countScriptsUtf8(hw).latin > 0) return false;
+
+    bool strippedAny = false;
+    if (!dict.dictBlocks.empty()) {
+        std::vector<DictSourceBlock> kept;
+        kept.reserve(dict.dictBlocks.size());
+        for (auto& blk : dict.dictBlocks) {
+            if (isChineseHeadwordDictSource(blk.source, blk.phonetic)) strippedAny = true;
+            else kept.push_back(std::move(blk));
+        }
+        if (!kept.empty()) {
+            if (!strippedAny) return false;
+            dict.dictBlocks = std::move(kept);
+            const auto& top = dict.dictBlocks.front();
+            dict.source = top.source;
+            if (!top.headword.empty()) dict.headword = top.headword;
+            dict.phonetic = top.phonetic;
+            dict.tags = top.tags;
+            dict.senses = top.senses;
+            dict.enSenses = top.enSenses;
+            dict.rawFallback = top.rawFallback;
+            return true;
+        }
+    }
+
+    if (strippedAny || isChineseHeadwordDictSource(dict.source, dict.phonetic)) {
+        const std::string qw = !dict.queriedWord.empty() ? dict.queriedWord : hw;
+        dict = DictEntry{};
+        dict.headword = hw;
+        dict.queriedWord = qw;
+        return true;
+    }
+    return false;
+}
+
 bool applyAiDictionaryGaps(DictEntry& dict,
                            const AiExplainResult& ai,
                            const std::string& targetLang,
@@ -656,6 +719,7 @@ bool applyAiDictionaryGaps(DictEntry& dict,
         (dict.senses.empty() && dict.rawFallback.empty()) || isPureInflectionStubEntry(dict);
     if (needsSensesInitially && !cleanLemma.empty() && dictLookup) {
         DictEntry base = dictLookup(cleanLemma);
+        stripMismatchedChineseDictForContext(base, {}, ai.phonetic);
         if (base.found && (!base.senses.empty() || !base.rawFallback.empty())) {
             dict.found = true;
             dict.senses = std::move(base.senses);

@@ -29,6 +29,70 @@ bool tokenHasSevereMojibakeChars(const std::string& tok) {
     return false;
 }
 
+// Standalone Kangxi/CJK radicals, strokes, and Bopomofo that never appear as lexical characters in
+// normal Chinese/Japanese/Korean prose, emitted when a Chinese OCR engine misreads uninstalled scripts (e.g. Kana).
+bool isNonWordCjkRadicalOrStrokeCp(uint32_t cp) {
+    if ((cp >= 0x2E80 && cp <= 0x2EFF) || // CJK Radicals Supplement
+        (cp >= 0x2F00 && cp <= 0x2FDF) || // Kangxi Radicals
+        (cp >= 0x2FF0 && cp <= 0x2FFF) || // Ideographic Description Characters
+        (cp >= 0x3100 && cp <= 0x312F) || // Bopomofo
+        (cp >= 0x31A0 && cp <= 0x31EF)) { // Bopomofo Extended + CJK Strokes
+        return true;
+    }
+    switch (cp) {
+        case 0x4E06: // 丆
+        case 0x4E28: // 丨
+        case 0x4E36: // 丶
+        case 0x4E3F: // 丿
+        case 0x4E5A: // 乚
+        case 0x4E85: // 亅
+        case 0x51AB: // 冫
+        case 0x5369: // 卩
+        case 0x5902: // 夂
+        case 0x5F50: // 彐
+        case 0x5FC4: // 忄
+        case 0x624C: // 扌
+        case 0x6535: // 攵
+        case 0x6C35: // 氵
+        case 0x72AD: // 犭
+        case 0x7592: // 疒
+        case 0x7676: // 癶
+        case 0x793B: // 礻
+        case 0x7CF9: // 糹
+        case 0x7E9F: // 纟
+        case 0x8279: // 艹
+        case 0x864D: // 虍
+        case 0x8864: // 衤
+        case 0x8A01: // 訁
+        case 0x8FB6: // 辶
+        case 0x91D2: // 釒
+        case 0x9485: // 钅
+        case 0x961D: // 阝
+        case 0x98E0: // 飠
+        case 0x9963: // 饣
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool hasCrossScriptCjkOcrCorruption(const std::string& text) {
+    uint32_t prevNonSpaceCp = 0;
+    for (size_t pos = 0; pos < text.size(); ) {
+        const uint32_t cp = decodeUtf8Codepoint(text, pos);
+        if (cp <= 0x20 || cp == 0x3000) continue;
+        if (isNonWordCjkRadicalOrStrokeCp(cp)) return true;
+        // '℃' / '℉' hallucinated from Kana/particles (e.g. "で" -> "℃") with no preceding digit
+        if (cp == 0x2103 || cp == 0x2109) {
+            const bool prevIsDigit = (prevNonSpaceCp >= '0' && prevNonSpaceCp <= '9') ||
+                                     (prevNonSpaceCp >= 0xFF10 && prevNonSpaceCp <= 0xFF19);
+            if (!prevIsDigit) return true;
+        }
+        prevNonSpaceCp = cp;
+    }
+    return false;
+}
+
 struct OcrGarbleStats {
     int totalToks = 0;
     int substantive = 0;
@@ -199,8 +263,12 @@ bool looksLikeMojibakeToken(const std::string& rawToken) {
 
 bool isGarbledOcrLine(const OcrLineBox& line) {
     if (line.words.empty()) return false;
+    if (hasCrossScriptCjkOcrCorruption(line.text)) return true;
     OcrGarbleStats st;
-    for (const auto& w : line.words) st.feed(w.text);
+    for (const auto& w : line.words) {
+        if (hasCrossScriptCjkOcrCorruption(w.text)) return true;
+        st.feed(w.text);
+    }
     if (st.mojibake > 0) {
         if (st.substantive <= 2 || (st.mathOps == 0 && st.cleanLongWords == 0)) return true;
         if (st.mojibake >= 2 && st.mojibake * 100 >= st.substantive * 35) return true;
@@ -210,6 +278,7 @@ bool isGarbledOcrLine(const OcrLineBox& line) {
 
 bool looksLikeGarbledOcrText(const std::string& text) {
     if (text.empty()) return false;
+    if (hasCrossScriptCjkOcrCorruption(text)) return true;
     OcrGarbleStats st;
     for (size_t i = 0; i < text.size(); ) {
         while (i < text.size() && static_cast<unsigned char>(text[i]) <= 0x20) ++i;
@@ -319,7 +388,7 @@ bool hasSuspiciousOcrSentenceBoundary(const OcrHit& hit) {
 
     // 1) Unbalanced parentheses or brackets across the captured OCR block (e.g. "... ratio ( o." or
     //    "truncated / salvaged JSON) plus ..." when the opening/closing line was physically clipped)
-    int paren = 0, square = 0, fullParen = 0, fullBracket = 0;
+    int paren = 0, square = 0, fullParen = 0, fullBracket = 0, cornerQuote = 0, dblCornerQuote = 0;
     for (size_t pos = 0; pos < s.size(); ) {
         const size_t b0 = pos;
         const uint32_t cp = decodeUtf8Codepoint(s, pos);
@@ -337,8 +406,13 @@ bool hasSuspiciousOcrSentenceBoundary(const OcrHit& hit) {
         else if (cp == 0xFF09) { if (--fullParen < 0) return true; }
         else if (cp == 0x3010) ++fullBracket;
         else if (cp == 0x3011) { if (--fullBracket < 0) return true; }
+        else if (cp == 0x300C) ++cornerQuote;
+        else if (cp == 0x300D) { if (--cornerQuote < 0) return true; }
+        else if (cp == 0x300E) ++dblCornerQuote;
+        else if (cp == 0x300F) { if (--dblCornerQuote < 0) return true; }
     }
-    if (paren != 0 || square != 0 || fullParen != 0 || fullBracket != 0) return true;
+    if (paren != 0 || square != 0 || fullParen != 0 || fullBracket != 0 ||
+        cornerQuote != 0 || dblCornerQuote != 0) return true;
 
     // 2) Dangling leading or trailing operators/connectors on the captured block
     const char firstCh = s.front();

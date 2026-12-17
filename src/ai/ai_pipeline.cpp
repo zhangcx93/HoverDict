@@ -41,6 +41,7 @@ std::string shortProviderTag(const std::string& endpoint, const std::string& mod
 bool hasCleanFastPathSentence(const OcrHit& hit) {
     if (!hit.hasSentenceContext || hit.sentence.empty()) return false;
     if (looksLikeGarbledOcrText(hit.sentence)) return false;
+    if (!hit.paragraphContext.empty() && looksLikeGarbledOcrText(hit.paragraphContext)) return false;
     if (hasSuspiciousOcrSentenceBoundary(hit)) return false;
     return true;
 }
@@ -215,6 +216,14 @@ bool shouldUseSmartCloudHoverPipeline(const AppConfig& cfg,
     if (!hasCleanFastPathSentence(ocrHit)) return false;
     if (!initialDict || !initialDict->found || isPureInflectionStubEntry(*initialDict)) return false;
     if (isMissingOrStubPhonetic(initialDict->phonetic, initialDict->headword)) return false;
+    {
+        const std::string& ctx = !ocrHit.paragraphContext.empty() ? ocrHit.paragraphContext : ocrHit.sentence;
+        const ScriptCounts sc = countScriptsUtf8(ctx);
+        if ((sc.kana > 0 || sc.hangul > 0) &&
+            isChineseHeadwordDictSource(initialDict->source, initialDict->phonetic)) {
+            return false;
+        }
+    }
     if (initialDict->senses.empty() && initialDict->enSenses.empty() && initialDict->dictBlocks.empty()) {
         return false;
     }
@@ -531,7 +540,7 @@ SmartHoverOutcome runSmartCloudHoverPipeline(
         AiExplainResult fullRes = ops.runFullExplain(fbCfg, ocrHit, markedRoiJpeg, cancelFlag, screenCtx, initialDict);
         if (fullRes.ok) {
             outcome.result = std::move(fullRes);
-            outcome.needsPhase2Align = outcome.result.alignments.empty() &&
+            outcome.needsPhase2Align = !outcome.result.hasLlmAlignments &&
                                        !outcome.result.sentence.text.empty() &&
                                        !outcome.result.translation.text.empty();
         } else if (partialBackup && partialBackup->ok) {
@@ -549,7 +558,7 @@ SmartHoverOutcome runSmartCloudHoverPipeline(
     if (!shouldUseSmartCloudHoverPipeline(cfg, ocrHit, initialDict, !markedRoiJpeg.empty())) {
         outcome.result = ops.runFullExplain(cfg, ocrHit, markedRoiJpeg, cancelFlag, screenCtx, initialDict);
         outcome.usedFallbackFullPass = true;
-        outcome.needsPhase2Align = outcome.result.ok && outcome.result.alignments.empty() &&
+        outcome.needsPhase2Align = outcome.result.ok && !outcome.result.hasLlmAlignments &&
                                    !outcome.result.sentence.text.empty() &&
                                    !outcome.result.translation.text.empty();
         return outcome;

@@ -484,6 +484,57 @@ void testSmartCloudPipelineAndTts() {
             EXPECT_EQ(out.result.word, std::string("corrected"));
         }
 
+        // 4d-2) Deferred-alignment full fallback (`hasLlmAlignments == false`) MUST still set `needsPhase2Align = true`
+        //       even when `resolveWordAlignments` auto-seeded target-word + verbatim quoted English spans ("You are here")!
+        {
+            SmartPipelineOps ops;
+            ops.runFullExplain = [](const AppConfig&, const OcrHit& h, const std::vector<uint8_t>&,
+                                    const std::atomic<bool>*, const ScreenContext*, const DictEntry*) {
+                AiExplainResult r;
+                parseAiExplainJson(
+                    "{\"word\":\"\xE7\x8F\xBE\xE5\x9C\xA8\xE5\x9C\xB0\",\"phonetic\":\"\xE3\x81\x92\xE3\x82\x93\xE3\x81\x96\xE3\x81\x84\xE3\x81\xA1\","
+                    "\"dict_def\":\"n. \xE5\xBD\x93\xE5\x89\x8D\xE4\xBD\x8D\xE7\xBD\xAE\",\"context_meaning\":\"\xE5\xBD\x93\xE5\x89\x8D\xE4\xBD\x8D\xE7\xBD\xAE\","
+                    "\"in_sentence\":true,"
+                    "\"sentence\":\"\xE3\x80\x8C[[\xE7\x8F\xBE\xE5\x9C\xA8\xE5\x9C\xB0]]\xE3\x80\x8D\xE3\x81\xAE\xE8\x8B\xB1\xE8\xA8\xB3\xE3\x81\x8C\xE3\x80\x8CYou are here\xE3\x80\x8D\xE3\x81\xA8\xE8\xA6\x8B\xE3\x81\x8B\xE3\x81\x91\xE3\x82\x8B\xE3\x80\x8C\xE7\x8F\xBE\xE5\x9C\xA8\xE5\x9C\xB0\xE3\x80\x8D\xE8\xA1\xA8\xE7\xA4\xBA\xE3\x80\x82\","
+                    "\"translation\":\"\xE6\x8A\x8A\xE2\x80\x9C[[\xE5\xBD\x93\xE5\x89\x8D\xE4\xBD\x8D\xE7\xBD\xAE]]\xE2\x80\x9D\xE8\xAF\x91\xE6\x88\x90\xE2\x80\x9CYou are here\xE2\x80\x9D\xE7\x9A\x84\xE6\xA0\x87\xE8\xAF\x86\xE3\x80\x82\","
+                    "\"highlight_in_translation\":\"\xE5\xBD\x93\xE5\x89\x8D\xE4\xBD\x8D\xE7\xBD\xAE\"}",
+                    h, r);
+                return r;
+            };
+            OcrHit jaHit; jaHit.found = true; jaHit.word = "\xE7\x8F\xBE\xE5\x9C\xA8"; jaHit.hasSentenceContext = true;
+            jaHit.sentence = "\xE3\x80\x8C\xE7\x8F\xBE\xE5\x9C\xA8\xE5\x9C\xB0\xE3\x80\x8D\xE3\x81\xAE\xE8\x8B\xB1\xE8\xA8\xB3";
+            DictEntry cedict; cedict.found = true; cedict.headword = "\xE7\x8F\xBE\xE5\x9C\xA8";
+            cedict.phonetic = "xi\xC3\xA0n z\xC3\xA0i"; cedict.source = "CC-CEDICT";
+            cedict.senses.push_back({ "", "", "now; at present" });
+
+            EXPECT_TRUE(!shouldUseSmartCloudHoverPipeline(cfg, jaHit, &cedict));
+            auto out = runSmartCloudHoverPipeline(cfg, jaHit, {}, nullptr, &cedict, nullptr, nullptr, &ops);
+            EXPECT_TRUE(out.usedFallbackFullPass && out.result.ok);
+            EXPECT_TRUE(out.result.alignments.size() >= 2); // Auto-seeded target + "You are here"
+            EXPECT_TRUE(!out.result.hasLlmAlignments);
+            EXPECT_TRUE(out.needsPhase2Align); // MUST still trigger Phase-2 word alignment!
+
+            // Repeated-word Phase-2 alignment preserves BOTH occurrences of '現在地' even when merged with single-occurrence seed
+            std::vector<std::pair<std::string, std::string>> phase2Pairs = {
+                { "\xE7\x8F\xBE\xE5\x9C\xA8\xE5\x9C\xB0", "\xE5\xBD\x93\xE5\x89\x8D\xE4\xBD\x8D\xE7\xBD\xAE" },
+                { "\xE8\x8B\xB1\xE8\xA8\xB3", "\xE8\xAF\x91\xE6\x88\x90" },
+                { "You are here", "You are here" },
+                { "\xE7\x8F\xBE\xE5\x9C\xA8\xE5\x9C\xB0", "\xE5\xBD\x93\xE5\x89\x8D\xE4\xBD\x8D\xE7\xBD\xAE" },
+                { "\xE8\xA1\xA8\xE7\xA4\xBA", "\xE6\xA0\x87\xE8\xAF\x86" }
+            };
+            auto llmAligns = resolveWordAlignments(out.result.sentence, out.result.translation, phase2Pairs);
+            auto merged = ai_detail::mergeAlignmentLists(
+                out.result.sentence.text, out.result.translation.text, llmAligns, out.result.alignments);
+            size_t secondGenzaiPos = out.result.sentence.text.rfind("\xE7\x8F\xBE\xE5\x9C\xA8\xE5\x9C\xB0");
+            bool secondGenzaiAligned = false;
+            for (const auto& a : merged) {
+                for (const auto& sp : a.sourceSpans) {
+                    if (sp.start == secondGenzaiPos && !a.translationSpans.empty()) secondGenzaiAligned = true;
+                }
+            }
+            EXPECT_TRUE(secondGenzaiAligned);
+        }
+
         // 4e) Track B fails AND full fallback also fails -> preserves valid Track A partial sense cleanly!
         {
             SmartPipelineOps ops;
@@ -1245,6 +1296,41 @@ void testSmartCloudPipelineAndTts() {
             EXPECT_TRUE(thaiRes.sentence.text.find(thaiWord) != std::string::npos);
             EXPECT_TRUE(!thaiRes.sentence.highlights.empty());
             EXPECT_TRUE(!thaiRes.translation.text.empty());
+
+            // Case 4: Japanese '著作権' with Chinese CC-CEDICT '著作' false match + repeated '現在地' Phase-2 alignment
+            DictEntry zhuzuoCedict;
+            zhuzuoCedict.found = true; zhuzuoCedict.headword = "\xE8\x91\x97\xE4\xBD\x9C";
+            zhuzuoCedict.phonetic = "zh\xC3\xB9 zu\xC3\xB2"; zhuzuoCedict.source = "CC-CEDICT";
+            zhuzuoCedict.senses.push_back({ "", "", "writings; work" });
+            OcrHit jaChosaku;
+            jaChosaku.found = true; jaChosaku.word = "\xE8\x91\x97\xE4\xBD\x9C\xE6\xA8\xA9"; jaChosaku.hasSentenceContext = true;
+            jaChosaku.sentence =
+                "\xE3\x83\x9E\xE3\x82\xB8\xE3\x81\xA7\xE8\x91\x97\xE4\xBD\x9C\xE6\xA8\xA9\xE7\x9A\x84\xE3\x81\xAB\xE3\x82\xA2\xE3\x82\xA6\xE3\x83\x88\xE9\x81\x8E\xE3\x81\x8E\xE3\x81\xA6\xE7\xB5\xB6\xE5\xAF\xBE\xE3\x81\xAB\xE3\x83\x80\xE3\x83\xA1\xE3\x81\xAA\xE3\x81\xAE\xE3\x81\xAB\xE3\x80\x81"
+                "\xE3\x81\x93\xE3\x81\xAE\xE7\xB5\x84\xE3\x81\xBF\xE5\x90\x88\xE3\x82\x8F\xE3\x81\x9B\xE3\x82\x92\xE3\x81\x93\xE3\x81\xAE\xE3\x82\xA2\xE3\x83\x8B\xE3\x83\xA1\xE3\x83\xBC\xE3\x82\xB7\xE3\x83\xA7\xE3\x83\xB3\xE3\x81\xA7\xE8\xA6\x8B\xE3\x82\x89\xE3\x82\x8C\xE3\x82\x8B\xE3\x81\x93\xE3\x81\xA8\xE3\x81\xAB\xE3\x83\x97\xE3\x83\x81\xE6\x84\x9F\xE5\x8B\x95\xE3\x81\x97\xE3\x81\xA6\xE3\x81\x97\xE3\x81\xBE\xE3\x81\xA3\xE3\x81\xA6\xE3\x81\x84\xE3\x82\x8B\xE3\x81\xAE\xE3\x81\xA7\xE3\x82\x82\xE3\x81\x86\xE3\x81\x82\xE3\x81\x8B\xE3\x82\x93\xE3\x80\x82";
+            jaChosaku.paragraphContext = "\xE4\xBD\x95 @ganma_cat \xC2\xB7 14h\nShow translation\n" + jaChosaku.sentence;
+            AiExplainResult jaRes = AiClient::explainAndTranslate(
+                liveCfg, jaChosaku, {}, nullptr, &xCtx, &zhuzuoCedict, /*deferAlignments=*/true);
+            std::cout << "[LIVE] Japanese ('著作権'): ok=" << jaRes.ok
+                      << " word='" << jaRes.word
+                      << "' phon='" << jaRes.phonetic
+                      << "' def='" << jaRes.dictDef
+                      << "' hasLlmAlign=" << jaRes.hasLlmAlignments
+                      << " tr='" << jaRes.translation.text << "'\n";
+            EXPECT_TRUE(jaRes.ok && !jaRes.hasLlmAlignments);
+            EXPECT_TRUE(!jaRes.phonetic.empty() && !jaRes.dictDef.empty());
+            EXPECT_TRUE(jaRes.sentence.text.find("Show translation") == std::string::npos);
+            EXPECT_TRUE(!jaRes.translation.text.empty());
+
+            // Live Phase-2 word alignment on repeated Japanese '現在地' + quoted English 'You are here'
+            HighlightedText genSent = parseHighlightMarkers(
+                "\xE3\x80\x8C[[\xE7\x8F\xBE\xE5\x9C\xA8\xE5\x9C\xB0]]\xE3\x80\x8D\xE3\x82\x92\xE8\x8B\xB1\xE8\xAA\x9E\xE3\x81\xAB\xE8\xA8\xB3\xE3\x81\x99\xE3\x81\xA8\xE3\x80\x8CYou are here\xE3\x80\x8D\xE3\x81\xA8\xE8\xA6\x8B\xE3\x81\x8B\xE3\x81\x91\xE3\x82\x8B\xE3\x80\x8C\xE7\x8F\xBE\xE5\x9C\xA8\xE5\x9C\xB0\xE3\x80\x8D\xE8\xA1\xA8\xE7\xA4\xBA\xE3\x81\xAF\xE8\x8B\xB1\xE5\x8D\x98\xE8\xAA\x9E\xE4\xB8\x80\xE3\x81\xA4\xE3\x81\xA7\xE3\x81\xAF\xE7\x84\xA1\xE3\x81\x8B\xE3\x81\xA3\xE3\x81\x9F\xE3\x81\xA8\xE6\x80\x9D\xE3\x81\x84\xE3\x81\xBE\xE3\x81\x99\xE3\x80\x82");
+            HighlightedText genTr = parseHighlightMarkers(
+                "\xE5\xB0\x86\xE2\x80\x9C[[\xE5\xBD\x93\xE5\x89\x8D\xE4\xBD\x8D\xE7\xBD\xAE]]\xE2\x80\x9D\xE7\xBF\xBB\xE8\xAF\x91\xE6\x88\x90\xE8\x8B\xB1\xE6\x96\x87\xE6\x97\xB6\xE5\xB8\xB8\xE7\x9C\x8B\xE5\x88\xB0\xE7\x9A\x84\xE2\x80\x9CYou are here\xE2\x80\x9D\xE6\xA0\x87\xE8\xAF\x86\xEF\xBC\x8C\xE6\x88\x91\xE6\x83\xB3\xE5\xB9\xB6\xE4\xB8\x8D\xE6\x98\xAF\xE5\x8D\x95\xE4\xB8\xAA\xE8\x8B\xB1\xE6\x96\x87\xE5\x8D\x95\xE8\xAF\x8D\xE3\x80\x82");
+            std::vector<WordAlignment> seedAlign = resolveWordAlignments(genSent, genTr, {});
+            std::vector<WordAlignment> refinedAlign;
+            EXPECT_TRUE(AiClient::alignSentencePair(liveCfg, genSent, genTr, nullptr, refinedAlign, nullptr, &seedAlign));
+            std::cout << "[LIVE] Japanese Phase-2 align ('現在地' x2): pairs=" << refinedAlign.size() << "\n";
+            EXPECT_TRUE(refinedAlign.size() >= 6);
         }
     }
 }

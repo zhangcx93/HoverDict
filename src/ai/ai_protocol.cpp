@@ -793,6 +793,7 @@ LlmJsonParseStatus parseAiExplainJsonDetailed(const std::string& rawLlm,
     }
     if (!out.sentence.text.empty() && !out.translation.text.empty()) {
         out.alignments = resolveWordAlignments(out.sentence, out.translation, rawAlignPairs);
+        out.hasLlmAlignments = !rawAlignPairs.empty();
     }
     out.phonetic = normalizePhoneticForWord(out.word, rawPhonetic);
     out.lemma = sanitizeAiWord(rawLemma);

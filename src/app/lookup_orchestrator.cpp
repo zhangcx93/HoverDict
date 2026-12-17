@@ -151,7 +151,8 @@ void LookupOrchestrator::publishAiAndAlignments(
     const std::function<DictEntry(const std::string&)>& dictLookupFn,
     const std::atomic<bool>* cancelFlag) {
     const bool hasTrans = !aiRes.sentence.text.empty() && !aiRes.translation.text.empty();
-    if (hasTrans) {
+    const ScriptCounts sentSc = countScriptsUtf8(aiRes.sentence.text);
+    if (hasTrans && sentSc.kana == 0 && sentSc.hangul == 0) {
         augmentWordAlignmentsWithDict(aiRes.sentence, aiRes.translation, dictLookupFn, aiRes.alignments);
     }
     const bool shouldAlign = runPhase2Align && hasTrans;
@@ -527,6 +528,7 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
             aip->hasCorrectedDict = true;
             aip->headwordReplaced = true;
             aip->correctedDict = lookupOrPlaceholder(*deps_.dictMgr, cleanW);
+            stripMismatchedChineseDictForContext(aip->correctedDict, partial.sentence.text, partial.phonetic);
             applyAiDictionaryGaps(aip->correctedDict, partial, cfgSnap.targetLanguage, dictLookupFn);
             aip->result = std::move(partial);
             UiEvent ev;
@@ -557,6 +559,7 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
                 logInfo("AI vision spelling typo fix '" + typoRes.originalTypo + "' -> '" + cleanWord + "'");
             } else {
                 aip->correctedDict = lookupOrPlaceholder(*deps_.dictMgr, cleanWord);
+                stripMismatchedChineseDictForContext(aip->correctedDict, aiRes.sentence.text, aiRes.phonetic);
                 applyAiDictionaryGaps(aip->correctedDict, aiRes, cfgSnap.targetLanguage, dictLookupFn);
             }
             WordLocateHint locHint;
@@ -595,6 +598,7 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
     }
 
     DictEntry entry = lookupOrPlaceholder(*deps_.dictMgr, hit.word);
+    stripMismatchedChineseDictForContext(entry, !hit.paragraphContext.empty() ? hit.paragraphContext : hit.sentence);
     DictEntry initialDict = entry;
     const auto tDictDone = std::chrono::steady_clock::now();
     {
@@ -688,7 +692,9 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
             partPayload->requestId = reqId;
             if (!partialRes.phonetic.empty() || !partialRes.dictDef.empty()) {
                 DictEntry partialDict = initialDict;
-                if (applyAiDictionaryGaps(partialDict, partialRes, cfgSnap.targetLanguage, dictLookupFn)) {
+                const bool stripped = stripMismatchedChineseDictForContext(
+                    partialDict, partialRes.sentence.text, partialRes.phonetic);
+                if (applyAiDictionaryGaps(partialDict, partialRes, cfgSnap.targetLanguage, dictLookupFn) || stripped) {
                     partPayload->hasCorrectedDict = true;
                     partPayload->correctedDict = std::move(partialDict);
                 }
@@ -702,9 +708,8 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
         aiRes = AiClient::explainAndTranslate(
             cfgSnap, hit, jpeg, cancelFlag.get(), &img.context, &initialDict, /*deferAlignments=*/isCloud,
             isCloud ? onHoverPartial : std::function<void(AiExplainResult)>{});
-        // Skip redundant Phase-2 LLM alignment pass when Split translator or inline-align already
-        // returned multi-word alignments; run Phase-2 only when Stage 1 deferred alignments (<= 1 target span).
-        runPhase2Align = (aiRes.alignments.size() <= 1);
+        // Run Phase-2 LLM alignment whenever Stage 1 deferred inline alignments (`!aiRes.hasLlmAlignments`).
+        runPhase2Align = !aiRes.hasLlmAlignments;
     }
     if (cancelFlag->load(std::memory_order_acquire)) return;
     if (attachVision) {
@@ -734,6 +739,7 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
         std::string corrected = sanitizeAiWord(aiRes.word);
         aiRes.word = corrected;
         DictEntry correctedEntry = lookupOrPlaceholder(*deps_.dictMgr, corrected);
+        stripMismatchedChineseDictForContext(correctedEntry, aiRes.sentence.text, aiRes.phonetic);
         bool gapsFilled = applyAiDictionaryGaps(correctedEntry, aiRes, cfgSnap.targetLanguage, dictLookupFn);
         logInfo("AI corrected word '" + hit.word + "' -> '" + corrected + "'" +
                 (correctedEntry.found ? " (dict hit" +
@@ -788,13 +794,20 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
                 auto reHl = highlightWordInSentence(aiRes.sentence.text, hit.word);
                 if (!reHl.highlights.empty()) aiRes.sentence = std::move(reHl);
             }
-        } else if (applyAiDictionaryGaps(initialDict, aiRes, cfgSnap.targetLanguage, dictLookupFn)) {
-            logInfo("AI filled dictionary gap(s) for '" + hit.word + "'" +
-                    (initialDict.aiFilledPhonetic ? (" phonetic='" + initialDict.phonetic + "'") : "") +
-                    (initialDict.aiFilledSenses ? " +senses" : ""));
-            aip->hasCorrectedDict = true;
-            aip->headwordReplaced = false;
-            aip->correctedDict = std::move(initialDict);
+        } else {
+            const bool strippedZhMismatch =
+                stripMismatchedChineseDictForContext(initialDict, aiRes.sentence.text, aiRes.phonetic);
+            const bool filledGaps =
+                applyAiDictionaryGaps(initialDict, aiRes, cfgSnap.targetLanguage, dictLookupFn);
+            if (strippedZhMismatch || filledGaps) {
+                logInfo("AI filled dictionary gap(s) for '" + hit.word + "'" +
+                        (strippedZhMismatch ? " [replaced mismatched ZH dict]" : "") +
+                        (initialDict.aiFilledPhonetic ? (" phonetic='" + initialDict.phonetic + "'") : "") +
+                        (initialDict.aiFilledSenses ? " +senses" : ""));
+                aip->hasCorrectedDict = true;
+                aip->headwordReplaced = false;
+                aip->correctedDict = std::move(initialDict);
+            }
         }
     }
     publishAiAndAlignments(reqId, cfgSnap, runPhase2Align, std::move(aip), std::move(aiRes),

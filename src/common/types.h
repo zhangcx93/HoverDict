@@ -218,6 +218,7 @@ struct AiExplainResult {
     std::string errorMessage;
     double elapsedMs = 0.0;
     bool isPartial = false;             // True for early progressive stage updates (e.g. fast sense before translation)
+    bool hasLlmAlignments = false;      // True when `alignments` came from an explicit LLM alignment array (not auto-seed)
 
     bool hasSentence() const {
         return !sentence.text.empty() || !translation.text.empty();
