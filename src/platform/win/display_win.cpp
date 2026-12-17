@@ -1,8 +1,233 @@
 #include "platform/display.h"
 #include "platform/win/win32_window_utils.h"
 
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <thread>
+
 namespace hoverdict {
 namespace platform {
+
+namespace win32 {
+
+namespace {
+
+using WaitForCompositorClockFn = DWORD(WINAPI*)(UINT, const HANDLE*, DWORD);
+using BoostCompositorClockFn = HRESULT(WINAPI*)(BOOL);
+
+struct DCompClockApi {
+    WaitForCompositorClockFn waitForClock = nullptr;
+    BoostCompositorClockFn boostClock = nullptr;
+};
+
+const DCompClockApi& getDCompClockApi() {
+    static const DCompClockApi api = []() {
+        DCompClockApi out{};
+        if (HMODULE mod = LoadLibraryW(L"dcomp.dll")) {
+            out.waitForClock = reinterpret_cast<WaitForCompositorClockFn>(
+                GetProcAddress(mod, "DCompositionWaitForCompositorClock"));
+            out.boostClock = reinterpret_cast<BoostCompositorClockFn>(
+                GetProcAddress(mod, "DCompositionBoostCompositorClock"));
+        }
+        return out;
+    }();
+    return api;
+}
+
+} // namespace
+
+float computeWheelScrollStepDip(int wheelDelta,
+                                float lineHeightDip,
+                                float pageHeightDip,
+                                UINT systemScrollLines) {
+    if (wheelDelta == 0 || systemScrollLines == 0) return 0.0f;
+    const float lineH = std::max(1.0f, lineHeightDip);
+    const float perDetentDip = (systemScrollLines == WHEEL_PAGESCROLL)
+        ? std::max(lineH, pageHeightDip - lineH)
+        : (static_cast<float>(std::min<UINT>(systemScrollLines, 100u)) * lineH);
+    return (static_cast<float>(wheelDelta) / static_cast<float>(WHEEL_DELTA)) * perDetentDip;
+}
+
+float querySystemWheelScrollDip(int wheelDelta, float lineHeightDip, float pageHeightDip) {
+    if (wheelDelta == 0) return 0.0f;
+    UINT lines = 3;
+    if (!SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &lines, 0)) {
+        lines = 3;
+    }
+    return computeWheelScrollStepDip(wheelDelta, lineHeightDip, pageHeightDip, lines);
+}
+
+float querySystemHWheelScrollDip(int wheelDelta, float charWidthDip) {
+    if (wheelDelta == 0) return 0.0f;
+    UINT chars = 3;
+    if (!SystemParametersInfoW(SPI_GETWHEELSCROLLCHARS, 0, &chars, 0)) {
+        chars = 3;
+    }
+    if (chars == 0) return 0.0f;
+    const float cw = std::max(1.0f, charWidthDip);
+    return (static_cast<float>(wheelDelta) / static_cast<float>(WHEEL_DELTA)) *
+           (static_cast<float>(std::min<UINT>(chars, 100u)) * cw);
+}
+
+uint32_t queryMonitorRefreshHzAtPoint(POINT ptScreen) {
+    HMONITOR hMon = MonitorFromPoint(ptScreen, MONITOR_DEFAULTTONEAREST);
+    MONITORINFOEXW mi{};
+    mi.cbSize = sizeof(mi);
+    if (hMon && GetMonitorInfoW(hMon, &mi)) {
+        DEVMODEW dm{};
+        dm.dmSize = sizeof(dm);
+        if (EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) &&
+            dm.dmDisplayFrequency > 1) {
+            return std::clamp<uint32_t>(dm.dmDisplayFrequency, 30u, 500u);
+        }
+    }
+    return 60u;
+}
+
+struct VsyncFramePacer::State {
+    HWND targetHwnd = nullptr;
+    UINT tickMsg = 0;
+    HANDLE wakeEvent = nullptr;
+    HANDLE interruptEvent = nullptr;
+    std::atomic<bool> stop{ false };
+    std::atomic<bool> active{ false };
+    std::atomic<bool> singleFrame{ false };
+    std::atomic<bool> tickQueued{ false };
+    std::atomic<uint32_t> fallbackWaitMs{ 16 };
+    std::thread worker;
+};
+
+bool VsyncFramePacer::start(HWND targetHwnd, UINT tickMessage) {
+    shutdown();
+    if (!targetHwnd || tickMessage == 0) return false;
+
+    auto* st = new State();
+    st->targetHwnd = targetHwnd;
+    st->tickMsg = tickMessage;
+    st->wakeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    st->interruptEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!st->wakeEvent || !st->interruptEvent) {
+        if (st->wakeEvent) CloseHandle(st->wakeEvent);
+        if (st->interruptEvent) CloseHandle(st->interruptEvent);
+        delete st;
+        return false;
+    }
+
+    state_ = st;
+    st->worker = std::thread([st]() {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        const auto& dcomp = getDCompClockApi();
+        bool boosted = false;
+
+        auto setBoost = [&](bool want) {
+            if (boosted == want) return;
+            if (dcomp.boostClock) dcomp.boostClock(want ? TRUE : FALSE);
+            boosted = want;
+        };
+
+        while (!st->stop.load(std::memory_order_acquire)) {
+            const bool isAct = st->active.load(std::memory_order_acquire);
+            const bool wantOne = st->singleFrame.load(std::memory_order_acquire);
+            if (!isAct && !wantOne) {
+                setBoost(false);
+                WaitForSingleObject(st->wakeEvent, INFINITE);
+                continue;
+            }
+
+            setBoost(isAct);
+            const DWORD fbMs = std::clamp<DWORD>(st->fallbackWaitMs.load(std::memory_order_relaxed), 2u, 33u);
+
+            if (dcomp.waitForClock) {
+                // With count=1: WAIT_OBJECT_0 => interruptEvent signaled; WAIT_OBJECT_0 + 1 => compositor VBlank tick.
+                // Cap wait timeout to ~1 refresh period + small slack so an idle/static desktop wakes on the first
+                // UpdateLayeredWindow without a 50ms stall while an active compositor still aligns strictly to VBlank.
+                const DWORD clockTimeoutMs = std::clamp<DWORD>(fbMs + 6u, 8u, 25u);
+                const DWORD rc = dcomp.waitForClock(1, &st->interruptEvent, clockTimeoutMs);
+                if (rc == WAIT_OBJECT_0) {
+                    continue;
+                }
+                if (rc != WAIT_OBJECT_0 + 1 && rc != WAIT_TIMEOUT) {
+                    // Display occluded or off: throttle cleanly on interruptible wait.
+                    if (WaitForSingleObject(st->interruptEvent, fbMs) == WAIT_OBJECT_0) continue;
+                }
+            } else {
+                if (FAILED(DwmFlush())) {
+                    if (WaitForSingleObject(st->interruptEvent, fbMs) == WAIT_OBJECT_0) continue;
+                }
+            }
+
+            if (st->stop.load(std::memory_order_acquire)) break;
+            const bool consumedOne = st->singleFrame.exchange(false, std::memory_order_acq_rel);
+            if (!st->active.load(std::memory_order_acquire) && !consumedOne) continue;
+
+            if (!st->tickQueued.exchange(true, std::memory_order_acq_rel)) {
+                if (!PostMessageW(st->targetHwnd, st->tickMsg, 0, 0)) {
+                    st->tickQueued.store(false, std::memory_order_release);
+                }
+            }
+        }
+
+        setBoost(false);
+    });
+    return true;
+}
+
+void VsyncFramePacer::shutdown() {
+    if (!state_) return;
+    State* st = state_;
+    state_ = nullptr;
+
+    st->stop.store(true, std::memory_order_release);
+    st->active.store(false, std::memory_order_release);
+    st->singleFrame.store(false, std::memory_order_release);
+    if (st->interruptEvent) SetEvent(st->interruptEvent);
+    if (st->wakeEvent) SetEvent(st->wakeEvent);
+    if (st->worker.joinable()) st->worker.join();
+    if (st->wakeEvent) CloseHandle(st->wakeEvent);
+    if (st->interruptEvent) CloseHandle(st->interruptEvent);
+    delete st;
+}
+
+void VsyncFramePacer::setActive(bool active) {
+    if (!state_) return;
+    const bool prev = state_->active.exchange(active, std::memory_order_acq_rel);
+    if (active) {
+        if (!state_->stop.load(std::memory_order_acquire)) ResetEvent(state_->interruptEvent);
+        if (!prev) SetEvent(state_->wakeEvent);
+    } else {
+        state_->tickQueued.store(false, std::memory_order_release);
+        if (prev && !state_->singleFrame.load(std::memory_order_acquire)) {
+            SetEvent(state_->interruptEvent);
+        }
+    }
+}
+
+bool VsyncFramePacer::isActive() const {
+    return state_ && state_->active.load(std::memory_order_acquire);
+}
+
+void VsyncFramePacer::requestSingleFrame() {
+    if (!state_) return;
+    if (state_->active.load(std::memory_order_acquire)) return;
+    if (!state_->stop.load(std::memory_order_acquire)) ResetEvent(state_->interruptEvent);
+    if (!state_->singleFrame.exchange(true, std::memory_order_acq_rel)) {
+        SetEvent(state_->wakeEvent);
+    }
+}
+
+void VsyncFramePacer::acknowledgeTick() {
+    if (state_) state_->tickQueued.store(false, std::memory_order_release);
+}
+
+void VsyncFramePacer::updateTargetMonitorAt(POINT ptScreen) {
+    if (!state_) return;
+    const uint32_t hz = queryMonitorRefreshHzAtPoint(ptScreen);
+    const uint32_t ms = std::clamp<uint32_t>(static_cast<uint32_t>(std::lround(1000.0 / static_cast<double>(hz))), 2u, 33u);
+    state_->fallbackWaitMs.store(ms, std::memory_order_relaxed);
+}
+
+} // namespace win32
 
 uint32_t getDpiAtPoint(PointI pt) {
     HMONITOR hMon = MonitorFromPoint({ pt.x, pt.y }, MONITOR_DEFAULTTONEAREST);

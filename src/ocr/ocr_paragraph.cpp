@@ -40,7 +40,9 @@ bool stripTrailingLineBreakHyphen(const std::string& tok, std::string& outStem) 
 bool isAbbreviationEndingAt(const std::string& s, size_t dotPos) {
     if (dotPos == 0 || dotPos >= s.size() || s[dotPos] != '.') return false;
     if (dotPos + 1 < s.size() && isAsciiDigit(s[dotPos - 1]) && isAsciiDigit(s[dotPos + 1])) return true;
-    if ((dotPos + 1 < s.size() && s[dotPos + 1] == '.') || s[dotPos - 1] == '.') return true;
+    // Non-final dots of ".." / "..." never split; let the final dot reach continuation/bracket checks.
+    if (dotPos + 1 < s.size() && s[dotPos + 1] == '.') return true;
+    if (s[dotPos - 1] == '.') return false;
 
     size_t start = dotPos;
     while (start > 0 && (isAsciiAlpha(s[start - 1]) || s[start - 1] == '.')) --start;
@@ -53,17 +55,40 @@ bool isAbbreviationEndingAt(const std::string& s, size_t dotPos) {
 
     static const std::set<std::string> kAbbrevs = {
         "mr", "mrs", "ms", "dr", "prof", "sr", "jr", "st", "vs", "etc",
-        "fig", "no", "vol", "pp", "al", "inc", "ltd", "corp", "co",
+        "fig", "figs", "no", "vol", "pp", "al", "inc", "ltd", "corp", "co",
         "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec",
         "approx", "est", "dept", "govt", "min", "max", "sec", "tel", "ext", "eg", "ie",
+        "esp", "mech", "cf", "eq", "eqs", "ch", "chap", "ref", "refs", "ed", "eds",
+        "trans", "rev", "univ", "assn", "op", "cit", "viz", "ca", "fl",
+        "tech", "phys", "chem", "biol", "math", "stat", "proc", "intl", "natl",
         "vb", "vd", "bkz", "yy"
     };
     return kAbbrevs.count(tok) > 0;
 }
 
-bool isNonSentenceContinuationAfterDot(const std::string& s, size_t dotPos) {
-    if (dotPos + 1 >= s.size() || s[dotPos] != '.' || s[dotPos + 1] != ' ') return false;
-    size_t nextPos = dotPos + 1;
+size_t skipClosingQuotesAndBrackets(const std::string& s, size_t pos) {
+    while (pos < s.size()) {
+        char c = s[pos];
+        if (c == ')' || c == ']' || c == '"' || c == '\'') {
+            ++pos;
+            continue;
+        }
+        if (pos + 3 <= s.size() &&
+            (s.compare(pos, 3, "\xE2\x80\x9D") == 0 || s.compare(pos, 3, "\xE2\x80\x99") == 0 ||
+             s.compare(pos, 3, "\xEF\xBC\x89") == 0 || s.compare(pos, 3, "\xE3\x80\x91") == 0)) {
+            pos += 3;
+            continue;
+        }
+        break;
+    }
+    return pos;
+}
+
+bool isNonSentenceContinuationAfterDot(const std::string& s, size_t termEndPos, size_t punctPos) {
+    const size_t afterClose = skipClosingQuotesAndBrackets(s, termEndPos);
+    const bool hadClosingWrapper = (afterClose > termEndPos);
+    if (afterClose >= s.size() || s[afterClose] != ' ') return false;
+    size_t nextPos = afterClose + 1;
     while (nextPos < s.size() && s[nextPos] == ' ') ++nextPos;
     if (nextPos >= s.size()) return false;
 
@@ -76,16 +101,18 @@ bool isNonSentenceContinuationAfterDot(const std::string& s, size_t dotPos) {
         static_cast<unsigned char>(s[nextPos + 2]) == 0x92) return true; // →
 
     // Extract contiguous token immediately before '.'
-    size_t pStart = dotPos;
+    size_t pStart = punctPos;
+    while (pStart > 0 && s[pStart - 1] == '.') --pStart;
+    const size_t tokEnd = pStart;
     while (pStart > 0 && (isAsciiAlpha(s[pStart - 1]) || isAsciiDigit(s[pStart - 1]) ||
                           s[pStart - 1] == '_' || s[pStart - 1] == '/' || s[pStart - 1] == '\\')) {
         --pStart;
     }
-    const std::string prevTok = s.substr(pStart, dotPos - pStart);
+    const std::string prevTok = s.substr(pStart, tokEnd - pStart);
 
     // 2) Digit after ". " (e.g. OCR-misread decimal "o. 72", "l. 35", "0. 65", "v. 2"):
     //    only allow a sentence boundary when preceded by a real multi-letter word (e.g. "failed. 3 checks").
-    if (isAsciiDigit(s[nextPos])) {
+    if (!hadClosingWrapper && tokEnd == punctPos && isAsciiDigit(s[nextPos])) {
         size_t prevAlpha = 0;
         for (char ch : prevTok) if (isAsciiAlpha(ch)) ++prevAlpha;
         return prevAlpha < 2;
@@ -105,10 +132,10 @@ bool isNonSentenceContinuationAfterDot(const std::string& s, size_t dotPos) {
         "so", "dylib", "png", "jpg", "jpeg", "wav", "pdf", "html", "css", "sh", "ps1",
         "bat", "inc", "hdict", "gguf", "com", "org", "net", "io", "dev", "ai", "gov", "edu"
     };
-    if (kSplitExts.count(nextWord) > 0) return true;
+    if (!hadClosingWrapper && tokEnd == punctPos && kSplitExts.count(nextWord) > 0) return true;
 
     // 4) Code/member identifier before '.' followed by lowercase continuation (e.g. "cr. truncated", "aiRes. ok")
-    if (!prevTok.empty()) {
+    if (!hadClosingWrapper && tokEnd == punctPos && !prevTok.empty()) {
         bool hasCodeCue = false;
         for (size_t k = 0; k < prevTok.size(); ++k) {
             char ch = prevTok[k];
@@ -128,18 +155,34 @@ bool isNonSentenceContinuationAfterDot(const std::string& s, size_t dotPos) {
     }
 
     // 5) Normally-capitalized Latin prose does not start a new sentence with a lowercase word
-    //    (skip camelCase brands like "iOS"/"iPhone"/"macOS", and keep all-lowercase casual posts splittable).
+    //    (including after an inline parenthetical like "In Physics (esp. in fluid mech.) we're trying...").
     if (nextWord.size() >= 2 && isAsciiUpper(nextWord[1])) return false;
-    size_t clauseStart = dotPos;
+    size_t clauseStart = afterClose;
+    int groupDepth = 0;
     while (clauseStart > 0) {
         char ch = s[clauseStart - 1];
-        if (ch == '!' || ch == '?' || ch == '\n') break;
-        if (ch == '.' && clauseStart < dotPos && !isAbbreviationEndingAt(s, clauseStart - 1)) {
-            if (clauseStart < s.size() && s[clauseStart] == ' ') break;
+        if (ch == ')' || ch == ']') {
+            ++groupDepth;
+            --clauseStart;
+            continue;
+        }
+        if ((ch == '(' || ch == '[') && groupDepth > 0) {
+            --groupDepth;
+            --clauseStart;
+            continue;
+        }
+        if (groupDepth == 0) {
+            if (ch == '!' || ch == '?' || ch == '\n') break;
+            if (ch == '.' && clauseStart - 1 < punctPos &&
+                !(punctPos >= clauseStart && s[clauseStart] == '.') &&
+                !isAbbreviationEndingAt(s, clauseStart - 1)) {
+                size_t closeCheck = skipClosingQuotesAndBrackets(s, clauseStart);
+                if (closeCheck < punctPos && closeCheck < s.size() && s[closeCheck] == ' ') break;
+            }
         }
         --clauseStart;
     }
-    for (size_t k = clauseStart; k < dotPos; ) {
+    for (size_t k = clauseStart; k < punctPos; ) {
         uint32_t cp = decodeUtf8Codepoint(s, k);
         if (isLatinLetterCp(cp)) return isUnicodeUpperCp(cp);
     }
@@ -199,6 +242,21 @@ size_t sentenceTerminatorLen(const std::string& s, size_t idx) {
         unsigned char b2 = static_cast<unsigned char>(s[idx + 2]);
         if (b2 == 0x81 || b2 == 0x9F) return 3;
     }
+    if (b0 == 0xE2 && idx + 2 < s.size() &&
+        static_cast<unsigned char>(s[idx + 1]) == 0x80 &&
+        static_cast<unsigned char>(s[idx + 2]) == 0xA6) { // … (Unicode ellipsis)
+        if (idx + 3 < s.size() && s[idx + 3] == '\xE2' && idx + 5 < s.size() &&
+            static_cast<unsigned char>(s[idx + 4]) == 0x80 &&
+            static_cast<unsigned char>(s[idx + 5]) == 0xA6) return 0;
+        if (idx + 3 < s.size()) {
+            unsigned char next = static_cast<unsigned char>(s[idx + 3]);
+            if (next != ' ' && next != '"' && next != '\'' && next != ')' &&
+                next != ']' && next != '\n' && next < 0x80) return 0;
+        }
+        if (isNonSentenceContinuationAfterDot(s, idx + 3, idx)) return 0;
+        if (isInsideInlineBrackets(s, idx)) return 0;
+        return 3;
+    }
     if (b0 == 0xD8 && idx + 1 < s.size() && static_cast<unsigned char>(s[idx + 1]) == 0x9F) return 2;
 
     char c = s[idx];
@@ -214,7 +272,7 @@ size_t sentenceTerminatorLen(const std::string& s, size_t idx) {
             if (next != ' ' && next != '"' && next != '\'' && next != ')' &&
                 next != ']' && next != '\n' && next < 0x80) return 0;
         }
-        if (isNonSentenceContinuationAfterDot(s, idx)) return 0;
+        if (isNonSentenceContinuationAfterDot(s, idx + 1, idx)) return 0;
         if (isInsideInlineBrackets(s, idx)) return 0;
         return 1;
     }
@@ -235,11 +293,11 @@ bool shouldInsertSpaceBetween(const std::string& prevText, const std::string& ne
                               bool sameLine, const RectI* prevRect, const RectI* nextRect, int lineH) {
     if (prevText.empty() || nextText.empty()) return false;
     uint32_t prevCp = lastCodepoint(prevText), nextCp = firstCodepoint(nextText);
-    bool prevCjk = isCjkIdeographCp(prevCp) || isKanaCp(prevCp) || isHangulCp(prevCp);
-    bool nextCjk = isCjkIdeographCp(nextCp) || isKanaCp(nextCp) || isHangulCp(nextCp);
+    bool prevUnspaced = isCjkIdeographCp(prevCp) || isKanaCp(prevCp) || isUnspacedBrahmicCp(prevCp);
+    bool nextUnspaced = isCjkIdeographCp(nextCp) || isKanaCp(nextCp) || isUnspacedBrahmicCp(nextCp);
     if (isCjkOrFullwidthPunct(prevCp) || isCjkOrFullwidthPunct(nextCp)) return false;
-    if (prevCjk && nextCjk) return false;
-    if (prevCjk != nextCjk) {
+    if (prevUnspaced && nextUnspaced) return false;
+    if ((prevUnspaced || isHangulCp(prevCp)) != (nextUnspaced || isHangulCp(nextCp))) {
         return sameLine && prevRect && nextRect &&
                (nextRect->left - prevRect->right) >= std::max(4, static_cast<int>(std::round(lineH * 0.26)));
     }
@@ -281,7 +339,7 @@ bool lineLooksLikeShortUiMenuItem(const OcrLineBox& lb) {
     if (lb.words.empty() || lb.words.size() > 3) return false;
     std::string joined = joinLineWords(lb);
     if (joined.empty()) return false;
-    if (isCjkDominantUtf8(joined)) {
+    if (isUnspacedDominantUtf8(joined)) {
         if (countUtf8Codepoints(joined) > 5) return false;
         for (size_t k = 0; k < joined.size(); ++k) if (sentenceTerminatorLen(joined, k) > 0) return false;
         return true;
@@ -289,70 +347,51 @@ bool lineLooksLikeShortUiMenuItem(const OcrLineBox& lb) {
     if (joined.size() > 28 || trailingLineBreakHyphenLen(lb.words.back().text) > 0) return false;
     char lastCh = joined.back();
     if (lastCh == ',' || lastCh == ';' || lastCh == '.' || lastCh == '!' || lastCh == '?') return false;
-    if (!isUnicodeUpperCp(firstCodepoint(lb.words.front().text))) return false;
-    static const std::set<std::string> kProseTrail = {
-        "the", "a", "an", "of", "to", "in", "on", "at", "by", "for", "with", "from",
-        "and", "or", "but", "that", "which", "who", "as", "is", "are", "was", "were", "be"
-    };
-    return kProseTrail.count(toLowerAscii(cleanLookupToken(lb.words.back().text))) == 0;
+    return isUnicodeUpperCp(firstCodepoint(lb.words.front().text)) &&
+           isUnicodeUpperCp(firstCodepoint(lb.words.back().text));
 }
 
-bool isCompactMetricToken(const std::string& raw) {
-    std::string t = stripOuterForCompare(trimAscii(raw));
-    if (t.empty()) return false;
-    size_t digits = 0;
-    size_t i = 0;
-    while (i < t.size()) {
-        char c = t[i];
-        if (isAsciiDigit(c)) { ++digits; ++i; continue; }
-        if ((c == '.' || c == ',') && digits > 0 && i + 1 < t.size() && isAsciiDigit(t[i + 1])) { ++i; continue; }
-        break;
+// Language-agnostic structural separator for non-prose counter/metadata rows
+// (e.g. numeric/icon counter bars "12 45 890 15K" or "@handle · 3h" middle-dot metadata bars).
+bool lineIsStructuralCounterOrTagBar(const OcrLineBox& lb) {
+    if (lb.words.empty() || lineHasMathGlyphs(lb)) return false;
+    int multiLetterWords = 0;
+    int numericOrSingleSym = 0;
+    bool hasAtToken = false;
+    bool hasMidDotOrPipe = false;
+    bool hasSentenceEndPunct = false;
+
+    for (const auto& wb : lb.words) {
+        const std::string& raw = wb.text;
+        if (raw.empty()) continue;
+        if (raw == "\xC2\xB7" || raw == "\xE2\x80\xA2" || raw == "|" || raw == "\xE2\x80\xA7" ||
+            raw.find("\xC2\xB7") != std::string::npos || raw.find("\xE2\x80\xA2") != std::string::npos) {
+            hasMidDotOrPipe = true;
+            continue;
+        }
+        if (raw.size() >= 3 && raw[0] == '@' &&
+            (isAsciiAlpha(raw[1]) || isAsciiDigit(raw[1]) || raw[1] == '_')) {
+            hasAtToken = true;
+            continue;
+        }
+        if (raw.back() == '.' || raw.back() == '!' || raw.back() == '?') hasSentenceEndPunct = true;
+
+        int letters = 0, digits = 0;
+        for (size_t pos = 0; pos < raw.size(); ) {
+            uint32_t cp = decodeUtf8Codepoint(raw, pos);
+            if (cp < 0x80 && isAsciiDigit(static_cast<char>(cp))) ++digits;
+            else if (isUnicodeLetterCp(cp) && !isUnicodeCombiningMarkCp(cp)) {
+                letters += (isCjkIdeographCp(cp) || isKanaCp(cp) || isHangulCp(cp) || isUnspacedBrahmicCp(cp)) ? 2 : 1;
+            }
+        }
+        if (digits > 0 && letters <= 1) ++numericOrSingleSym;
+        else if (letters >= 2) ++multiLetterWords;
+        else ++numericOrSingleSym;
     }
-    if (digits == 0) return false;
-    if (i == t.size()) return true;
-    if (i + 1 == t.size()) {
-        char suf = t[i];
-        return suf == 'K' || suf == 'k' || suf == 'M' || suf == 'm' ||
-               suf == 'B' || suf == 'b' || suf == '%' || suf == '+';
-    }
+
+    if (multiLetterWords == 0 && numericOrSingleSym >= 2) return true;
+    if (!hasSentenceEndPunct && hasAtToken && (hasMidDotOrPipe || lb.words.size() <= 2)) return true;
     return false;
-}
-
-bool isRelativeAgeToken(const std::string& raw) {
-    std::string t = stripOuterForCompare(trimAscii(raw));
-    if (t.size() < 2 || t.size() > 4) return false;
-    size_t i = 0;
-    while (i < t.size() && isAsciiDigit(t[i])) ++i;
-    if (i == 0 || i == t.size()) return false;
-    std::string unit = toLowerAscii(t.substr(i));
-    return unit == "s" || unit == "m" || unit == "h" || unit == "d" || unit == "w" || unit == "y" || unit == "mo";
-}
-
-bool isClockOrIsoDateToken(const std::string& raw) {
-    std::string t = stripOuterForCompare(trimAscii(raw));
-    if (t.size() < 4 || t.size() > 10) return false;
-    // HH:MM or H:MM
-    size_t col = t.find(':');
-    if (col != std::string::npos && col >= 1 && col <= 2 && t.size() == col + 3) {
-        bool ok = true;
-        for (size_t i = 0; i < t.size(); ++i) if (i != col && !isAsciiDigit(t[i])) ok = false;
-        if (ok) return true;
-    }
-    // YYYY-MM-DD or YYYY/MM/DD
-    if (t.size() == 10 && (t[4] == '-' || t[4] == '/') && t[7] == t[4]) {
-        bool ok = true;
-        for (size_t i = 0; i < 10; ++i) if (i != 4 && i != 7 && !isAsciiDigit(t[i])) ok = false;
-        if (ok) return true;
-    }
-    return false;
-}
-
-bool isMonthAbbrevToken(const std::string& raw) {
-    std::string lo = toLowerAscii(stripOuterForCompare(trimAscii(raw)));
-    static const std::set<std::string> kMonths = {
-        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec"
-    };
-    return kMonths.count(lo) > 0;
 }
 
 bool lineStartsWithListBullet(const OcrLineBox& lb) {
@@ -387,85 +426,6 @@ bool lineStartsWithListBullet(const OcrLineBox& lb) {
     return false;
 }
 
-bool lineLooksLikeUiChromeOrMetadata(const OcrLineBox& lb) {
-    if (lb.words.empty()) return false;
-    std::string lowJoined = toLowerAscii(trimAscii(joinLineWords(lb)));
-    if (lowJoined.empty()) return false;
-
-    // 1) Standalone web/social UI action links
-    static const std::set<std::string> kUiActions = {
-        "show more", "show less", "translate post", "show translation", "see more", "read more",
-        "view more replies", "show this thread", "show replies", "reply", "repost", "like",
-        "bookmark", "share", "copy link", "quote", "promoted", "sponsored", "ad",
-        "follow", "following", "subscribe", "subscribed",
-        "\xE6\x98\xBE\xE7\xA4\xBA\xE6\x9B\xB4\xE5\xA4\x9A", "\xE7\xBF\xBB\xE8\xAF\x91\xE5\xB8\x96\xE5\xAD\x90",
-        "\xE6\x9F\xA5\xE7\x9C\x8B\xE7\xBF\xBB\xE8\xAF\x91", "\xE6\x9F\xA5\xE7\x9C\x8B\xE6\x9B\xB4\xE5\xA4\x9A"
-    };
-    if (kUiActions.count(lowJoined) > 0) return true;
-    if (lowJoined.rfind("replying to @", 0) == 0) return true;
-
-    bool hasAtHandle = false;
-    bool hasMidSep = false;
-    bool hasRelAge = false;
-    bool hasClockOrDate = false;
-    bool hasMonth = false;
-    bool hasAmPm = false;
-    int metricTokens = 0;
-    int metricLabels = 0;
-    int iconNoiseTokens = 0;
-    int proseWordTokens = 0;
-
-    static const std::set<std::string> kMetricLabels = {
-        "views", "view", "likes", "like", "replies", "reply", "reposts", "repost",
-        "retweets", "comments", "comment", "shares", "share", "bookmarks", "edited"
-    };
-
-    for (const auto& wb : lb.words) {
-        const std::string& raw = wb.text;
-        if (raw.empty()) continue;
-        if (raw == "\xC2\xB7" || raw == "\xE2\x80\xA2" || raw == "|" || raw == "\xE2\x80\xA7") {
-            hasMidSep = true;
-            continue;
-        }
-        if (raw.find("\xC2\xB7") != std::string::npos || raw.find("\xE2\x80\xA2") != std::string::npos) {
-            hasMidSep = true;
-        }
-        if (raw.size() >= 3 && raw[0] == '@' &&
-            (isAsciiAlpha(raw[1]) || isAsciiDigit(raw[1]) || raw[1] == '_')) {
-            hasAtHandle = true;
-            continue;
-        }
-        if (isRelativeAgeToken(raw)) { hasRelAge = true; continue; }
-        if (isClockOrIsoDateToken(raw)) { hasClockOrDate = true; continue; }
-        std::string lo = toLowerAscii(stripOuterForCompare(trimAscii(raw)));
-        if (lo == "am" || lo == "pm") { hasAmPm = true; continue; }
-        if (isMonthAbbrevToken(raw)) { hasMonth = true; continue; }
-        if (isCompactMetricToken(raw)) { ++metricTokens; continue; }
-        if (kMetricLabels.count(lo) > 0) { ++metricLabels; continue; }
-
-        size_t cps = countUtf8Codepoints(raw);
-        if (cps == 1 && !isCjkIdeographCp(firstCodepoint(raw))) {
-            ++iconNoiseTokens;
-        } else {
-            ++proseWordTokens;
-        }
-    }
-
-    // 2) Social author / handle header line (e.g. "Alice @alice · 4h", "@handle · Dec 9")
-    if (hasAtHandle && (hasMidSep || hasRelAge || hasMonth || hasClockOrDate || lb.words.size() == 1)) {
-        return true;
-    }
-    // 3) Timestamp / date / views metadata bar (e.g. "2:15 PM · Dec 9, 2026 · 14.2K Views")
-    if (hasClockOrDate && (hasMidSep || hasAmPm || hasMonth || metricLabels > 0 || proseWordTokens == 0)) {
-        return true;
-    }
-    // 4) Engagement / metric counter bar (e.g. "12 45 230 15K", "Q 12 45 890 15K")
-    if (metricTokens >= 2 && proseWordTokens == 0 && (metricTokens + metricLabels + iconNoiseTokens) <= 8) {
-        return true;
-    }
-    return false;
-}
-
 } // namespace
 
 bool textLooksLikeSentenceContext(const std::string& sentence, const std::string& word, bool checkOcrGarbled) {
@@ -488,19 +448,29 @@ bool textLooksLikeSentenceContext(const std::string& sentence, const std::string
     }
     if (hasCodeMathOp && (trimmed.size() >= 8 || hasParenPair)) return true;
 
-    if (isCjkDominantUtf8(cleanSent)) {
-        size_t nonWsCps = 0;
-        bool hasCjkPunct = false;
+    auto countBaseWordCps = [](const std::string& str) {
+        size_t n = 0;
+        for (size_t p = 0; p < str.size(); ) {
+            uint32_t cp = decodeUtf8Codepoint(str, p);
+            if ((isUnicodeLetterCp(cp) && !isUnicodeCombiningMarkCp(cp)) ||
+                (cp < 0x80 && isAsciiDigit(static_cast<char>(cp)))) {
+                ++n;
+            }
+        }
+        return n;
+    };
+
+    if (isUnspacedDominantUtf8(cleanSent)) {
+        bool hasSentPunct = false;
         for (size_t pos = 0; pos < trimmed.size(); ) {
             uint32_t cp = decodeUtf8Codepoint(trimmed, pos);
-            if (cp > 0x20 && cp != 0x3000) ++nonWsCps;
             if (cp == 0x3002 || cp == 0xFF01 || cp == 0xFF1F || cp == 0xFF0C || cp == 0xFF1B ||
-                cp == '.' || cp == '!' || cp == '?' || cp == ',') hasCjkPunct = true;
+                cp == '.' || cp == '!' || cp == '?' || cp == ',') hasSentPunct = true;
         }
-        if (hasCjkPunct && nonWsCps >= 5) return true;
-        const size_t sentCps = countUtf8Codepoints(cleanSent);
-        const size_t wordCps = countUtf8Codepoints(cleanWord);
-        return nonWsCps >= 6 && sentCps >= wordCps + 3;
+        const size_t sentCps = countBaseWordCps(cleanSent);
+        const size_t wordCps = countBaseWordCps(cleanWord);
+        if (hasSentPunct && sentCps >= 5) return true;
+        return sentCps >= 6 && sentCps >= wordCps + 3;
     }
 
     std::vector<std::string> toks;
@@ -514,6 +484,7 @@ bool textLooksLikeSentenceContext(const std::string& sentence, const std::string
     if (toks.size() <= 1) return false;
 
     bool hasEndPunct = false;
+    bool hasEllipsisEnd = false;
     size_t endIdx = trimmed.size();
     while (endIdx > 0 && (trimmed[endIdx - 1] == '"' || trimmed[endIdx - 1] == '\'' ||
                           trimmed[endIdx - 1] == ')' || trimmed[endIdx - 1] == ']')) --endIdx;
@@ -523,9 +494,14 @@ bool textLooksLikeSentenceContext(const std::string& sentence, const std::string
             hasEndPunct = true;
         } else if (trimmed[endIdx - 1] == '!' || trimmed[endIdx - 1] == '?') {
             hasEndPunct = true;
-        } else if (trimmed[endIdx - 1] == '.' && !(endIdx >= 2 && trimmed[endIdx - 2] == '.') &&
-                   !isAbbreviationEndingAt(trimmed, endIdx - 1)) {
-            hasEndPunct = true;
+        } else if (endIdx >= 3 &&
+                   static_cast<unsigned char>(trimmed[endIdx - 3]) == 0xE2 &&
+                   static_cast<unsigned char>(trimmed[endIdx - 2]) == 0x80 &&
+                   static_cast<unsigned char>(trimmed[endIdx - 1]) == 0xA6) {
+            hasEllipsisEnd = true;
+        } else if (trimmed[endIdx - 1] == '.') {
+            if (endIdx >= 2 && trimmed[endIdx - 2] == '.') hasEllipsisEnd = true;
+            else if (!isAbbreviationEndingAt(trimmed, endIdx - 1)) hasEndPunct = true;
         }
     }
 
@@ -537,31 +513,34 @@ bool textLooksLikeSentenceContext(const std::string& sentence, const std::string
             break;
         }
     }
-    if (toks.size() == 2) return hasEndPunct;
-    if (toks.size() == 3) return hasEndPunct || hasClausePunct;
 
-    if (!hasEndPunct && !hasClausePunct) {
-        int casedAlphaWords = 0, upperStartWords = 0;
-        bool hasProseGrammarWord = false;
-        static const std::set<std::string> kProseWords = {
-            "the", "is", "are", "was", "were", "have", "has", "had", "will", "would", "can", "could",
-            "should", "must", "not", "don't", "doesn't", "didn't", "cannot", "you", "your", "we",
-            "they", "their", "he", "she", "it", "this", "that", "these", "those", "with", "from",
-            "into", "over", "under", "through", "between", "because", "when", "where", "while",
-            "to", "of", "for", "by", "on", "in", "at"
-        };
-        for (const auto& t : toks) {
-            std::string cl = stripOuterForCompare(t);
-            if (cl.empty()) continue;
-            uint32_t fcp = firstCodepoint(cl);
-            if (isLatinLetterCp(fcp) || isCyrillicCp(fcp) || isGreekCp(fcp)) {
-                ++casedAlphaWords;
-                if (isUnicodeUpperCp(fcp)) ++upperStartWords;
+    int casedWords = 0, titleCaseWords = 0, lowerStartWords = 0;
+    for (const auto& t : toks) {
+        std::string cl = stripOuterForCompare(t);
+        if (cl.empty()) continue;
+        size_t p = 0;
+        uint32_t fcp = decodeUtf8Codepoint(cl, p);
+        if (isLatinLetterCp(fcp) || isCyrillicCp(fcp) || isGreekCp(fcp)) {
+            ++casedWords;
+            if (isUnicodeUpperCp(fcp)) {
+                bool hasLowerRest = false;
+                while (p < cl.size()) {
+                    uint32_t rcp = decodeUtf8Codepoint(cl, p);
+                    if ((isLatinLetterCp(rcp) || isCyrillicCp(rcp) || isGreekCp(rcp)) && !isUnicodeUpperCp(rcp)) {
+                        hasLowerRest = true;
+                        break;
+                    }
+                }
+                if (hasLowerRest) ++titleCaseWords;
+            } else {
+                ++lowerStartWords;
             }
-            if (kProseWords.count(toLowerAscii(cl)) > 0) hasProseGrammarWord = true;
         }
-        if (casedAlphaWords >= 4 && upperStartWords == casedAlphaWords && !hasProseGrammarWord) return false;
     }
+    const bool isProseEllipsis = hasEllipsisEnd && casedWords > 0 && lowerStartWords >= 1;
+    if (toks.size() == 2) return hasEndPunct || (isProseEllipsis && toks[0].size() <= 4);
+    if (toks.size() == 3) return hasEndPunct || hasClausePunct || isProseEllipsis;
+    if (!hasEndPunct && !hasClausePunct && casedWords >= 4 && titleCaseWords == casedWords) return false;
     return true;
 }
 
@@ -603,9 +582,9 @@ void extractParagraphAndSentence(const std::vector<OcrLineBox>& lines,
             if (vgap > static_cast<int>(baseH * 0.65)) break;
             double ratio = static_cast<double>(std::max(8, r.height())) / baseH;
             bool mathPair = baseIsMath || lineHasMathGlyphs(lines[idx]);
-            if (ratio < (mathPair ? 0.52 : 0.65) || ratio > (mathPair ? 1.90 : 1.35)) continue;
+            if (ratio < (mathPair ? 0.52 : 0.62) || ratio > (mathPair ? 1.90 : 1.48)) continue;
             if (!linesHorizontallyCompatible(paraBounds, r, baseH)) continue;
-            if (isGarbledOcrLine(lines[idx]) || lineLooksLikeUiChromeOrMetadata(lines[idx])) break;
+            if (isGarbledOcrLine(lines[idx]) || lineIsStructuralCounterOrTagBar(lines[idx])) break;
             if (dir > 0 && lineStartsWithListBullet(lines[idx])) break;
             if (dir < 0 && baseStartsBullet) break;
             if (vgap >= 0 && (localLineGap < 0 || vgap < localLineGap)) localLineGap = vgap;
@@ -621,7 +600,7 @@ void extractParagraphAndSentence(const std::vector<OcrLineBox>& lines,
             const RectI& r = lines[idx].screenRect;
             double ratio = static_cast<double>(std::max(8, r.height())) / baseH;
             bool mathPair = baseIsMath || lineHasMathGlyphs(lines[idx]);
-            if (ratio < (mathPair ? 0.52 : 0.65) || ratio > (mathPair ? 1.90 : 1.35)) continue;
+            if (ratio < (mathPair ? 0.52 : 0.62) || ratio > (mathPair ? 1.90 : 1.48)) continue;
 
             int vgap = (step < 0) ? (anchor.top - r.bottom) : (r.top - anchor.bottom);
             const int maxVgap = static_cast<int>(baseH * (mathPair ? 1.25 : 1.05));
@@ -633,7 +612,7 @@ void extractParagraphAndSentence(const std::vector<OcrLineBox>& lines,
                 break;
             }
             if (isGarbledOcrLine(lines[idx])) break;
-            if (lineLooksLikeUiChromeOrMetadata(lines[idx])) break;
+            if (lineIsStructuralCounterOrTagBar(lines[idx])) break;
             if (baseIsShortMenu && vgap >= static_cast<int>(baseH * 0.35) && lineLooksLikeShortUiMenuItem(lines[idx])) break;
 
             const bool curStartsBullet = lineStartsWithListBullet(lines[idx]);
@@ -799,9 +778,11 @@ void extractParagraphAndSentence(const std::vector<OcrLineBox>& lines,
     for (size_t i = targetStart; i > 0; --i) {
         size_t idx = i - 1, tlen = sentenceTerminatorLen(paragraph, idx);
         if (tlen > 0 && idx + tlen <= targetStart) {
-            size_t cand = idx + tlen;
-            while (cand < targetStart && (paragraph[cand] == ' ' || paragraph[cand] == '"' ||
-                   paragraph[cand] == '\'' || paragraph[cand] == ')' || paragraph[cand] == ']')) ++cand;
+            size_t cand = skipClosingQuotesAndBrackets(paragraph, idx + tlen);
+            while (cand < targetStart && paragraph[cand] == ' ') {
+                ++cand;
+                cand = skipClosingQuotesAndBrackets(paragraph, cand);
+            }
             sentStart = cand;
             break;
         }
@@ -811,14 +792,39 @@ void extractParagraphAndSentence(const std::vector<OcrLineBox>& lines,
         size_t tlen = sentenceTerminatorLen(paragraph, i);
         if (tlen > 0) {
             sentEnd = i + tlen;
-            if (sentEnd < paragraph.size() && (paragraph[sentEnd] == '"' || paragraph[sentEnd] == '\'')) ++sentEnd;
+            while (sentEnd < paragraph.size()) {
+                if (paragraph[sentEnd] == '"' || paragraph[sentEnd] == '\'') {
+                    ++sentEnd;
+                    continue;
+                }
+                if (sentEnd + 3 <= paragraph.size() &&
+                    (paragraph.compare(sentEnd, 3, "\xE2\x80\x9D") == 0 ||
+                     paragraph.compare(sentEnd, 3, "\xE2\x80\x99") == 0)) {
+                    sentEnd += 3;
+                    continue;
+                }
+                if (paragraph[sentEnd] == ')' || paragraph[sentEnd] == ']') {
+                    const char openCh = (paragraph[sentEnd] == ')') ? '(' : '[';
+                    const char closeCh = paragraph[sentEnd];
+                    int openCount = 0;
+                    for (size_t k = sentStart; k < sentEnd; ++k) {
+                        if (paragraph[k] == openCh) ++openCount;
+                        else if (paragraph[k] == closeCh && openCount > 0) --openCount;
+                    }
+                    if (openCount > 0) {
+                        ++sentEnd;
+                        continue;
+                    }
+                }
+                break;
+            }
             break;
         }
     }
 
     // Strip a leading standalone list-bullet prefix (e.g. "• ", "- ", "* ") before `targetStart`
-    if (sentStart == 0 && targetStart > 0) {
-        size_t b = 0;
+    if (sentStart < targetStart) {
+        size_t b = sentStart;
         uint32_t firstCp = decodeUtf8Codepoint(paragraph, b);
         const bool isBulletCp = (firstCp == '-' || firstCp == '*' || firstCp == 0x2022 || firstCp == 0x25AA ||
                                  firstCp == 0x25B8 || firstCp == 0x25E6 || firstCp == 0x25CF ||
@@ -828,6 +834,27 @@ void extractParagraphAndSentence(const std::vector<OcrLineBox>& lines,
             if (b <= targetStart) sentStart = b;
         }
     }
+
+    auto sliceWithLineBreaks = [&](size_t rStart, size_t rEnd, bool& outHadBreak) -> std::string {
+        outHadBreak = false;
+        if (rEnd <= rStart) return {};
+        if (lineBreakMarks.empty()) return paragraph.substr(rStart, rEnd - rStart);
+        std::string withLines;
+        withLines.reserve((rEnd - rStart) + lineBreakMarks.size());
+        size_t cursor = rStart;
+        for (const auto& m : lineBreakMarks) {
+            if (m.pos <= rStart || m.pos >= rEnd) continue;
+            if (m.replacesSpace && m.pos + 1 >= rEnd) continue;
+            if (m.pos < cursor) continue;
+            withLines.append(paragraph, cursor, m.pos - cursor);
+            withLines.push_back('\n');
+            cursor = m.replacesSpace ? (m.pos + 1) : m.pos;
+            outHadBreak = true;
+        }
+        if (!outHadBreak) return paragraph.substr(rStart, rEnd - rStart);
+        if (cursor < rEnd) withLines.append(paragraph, cursor, rEnd - cursor);
+        return withLines;
+    };
 
     hit.sentenceTruncated = false;
     constexpr size_t kMaxSentenceChars = 340;
@@ -851,50 +878,37 @@ void extractParagraphAndSentence(const std::vector<OcrLineBox>& lines,
 
     hit.sentence = paragraph.substr(sentStart, sentEnd - sentStart);
     hit.paragraphContext.clear();
-    if (paragraph.size() > hit.sentence.size()) {
-        constexpr size_t kMaxParaCtx = 640;
-        if (paragraph.size() <= kMaxParaCtx) {
-            hit.paragraphContext = paragraph;
-        } else {
-            size_t pStart = (targetStart > 260) ? (targetStart - 260) : 0;
+    if (paragraph.size() > hit.sentence.size() || !lineBreakMarks.empty()) {
+        constexpr size_t kMaxParaCtx = 720;
+        size_t pStart = 0, pEnd = paragraph.size();
+        if (paragraph.size() > kMaxParaCtx) {
+            pStart = (targetStart > 300) ? (targetStart - 300) : 0;
             while (pStart < targetStart && (static_cast<unsigned char>(paragraph[pStart]) & 0xC0) == 0x80) ++pStart;
             if (pStart > 0) {
                 size_t sp = paragraph.find(' ', pStart);
                 if (sp != std::string::npos && sp < targetStart) pStart = sp + 1;
             }
-            size_t pEnd = std::min(paragraph.size(), pStart + kMaxParaCtx);
+            pEnd = std::min(paragraph.size(), pStart + kMaxParaCtx);
             while (pEnd > targetStart + targetLen && pEnd < paragraph.size() &&
                    (static_cast<unsigned char>(paragraph[pEnd]) & 0xC0) == 0x80) --pEnd;
             if (pEnd < paragraph.size()) {
                 size_t sp = paragraph.rfind(' ', pEnd);
                 if (sp != std::string::npos && sp > targetStart + targetLen) pEnd = sp;
             }
-            hit.paragraphContext = paragraph.substr(pStart, pEnd - pStart);
         }
+        bool dummyBrk = false;
+        hit.paragraphContext = sliceWithLineBreaks(pStart, pEnd, dummyBrk);
     }
     hit.sentenceLines.clear();
     if (!lineBreakMarks.empty() && sentEnd > sentStart) {
-        std::string withLines;
-        withLines.reserve(sentEnd - sentStart + lineBreakMarks.size());
-        size_t cursor = sentStart;
-        bool hasAnyBreak = false;
-        for (const auto& m : lineBreakMarks) {
-            if (m.pos <= sentStart || m.pos >= sentEnd) continue;
-            if (m.replacesSpace && m.pos + 1 >= sentEnd) continue;
-            if (m.pos < cursor) continue;
-            withLines.append(paragraph, cursor, m.pos - cursor);
-            withLines.push_back('\n');
-            cursor = m.replacesSpace ? (m.pos + 1) : m.pos;
-            hasAnyBreak = true;
-        }
-        if (hasAnyBreak) {
-            if (cursor < sentEnd) withLines.append(paragraph, cursor, sentEnd - cursor);
-            hit.sentenceLines = std::move(withLines);
-        }
+        bool hadBreak = false;
+        std::string withLines = sliceWithLineBreaks(sentStart, sentEnd, hadBreak);
+        if (hadBreak) hit.sentenceLines = std::move(withLines);
     }
     hit.wordOffsetInSentence = targetStart - sentStart;
     hit.wordLenInSentence = targetLen;
-    hit.hasSentenceContext = textLooksLikeSentenceContext(hit.sentence, hit.word);
+    hit.hasSentenceContext = textLooksLikeSentenceContext(
+        !hit.paragraphContext.empty() ? hit.paragraphContext : hit.sentence, hit.word);
 
     // Collect concise nearby UI/scene text clues outside the clustered paragraph
     std::set<int> clusterSet(cluster.begin(), cluster.end());
@@ -933,100 +947,5 @@ void extractParagraphAndSentence(const std::vector<OcrLineBox>& lines,
 }
 
 } // namespace ocr_detail
-
-bool hasSuspiciousOcrSentenceBoundary(const OcrHit& hit) {
-    if (!hit.hasSentenceContext || hit.sentence.empty()) return false;
-    if (hit.sentenceTruncated) return true;
-
-    const std::string s = trimAscii(hit.sentence);
-    if (s.empty()) return false;
-
-    // 1) Unbalanced parentheses or brackets (e.g. "... ratio ( o." or "truncated / salvaged JSON) plus ...")
-    int paren = 0, square = 0, fullParen = 0, fullBracket = 0;
-    for (size_t pos = 0; pos < s.size(); ) {
-        const size_t b0 = pos;
-        const uint32_t cp = decodeUtf8Codepoint(s, pos);
-        if (cp == '(') ++paren;
-        else if (cp == ')') {
-            // Allow leading list-item markers like "1) ..." or "a) ..." at the very start
-            if (paren == 0 && b0 >= 1 && b0 <= 2 &&
-                (isAsciiDigit(s[0]) || (b0 == 1 && isAsciiAlpha(s[0]))) &&
-                pos < s.size() && s[pos] == ' ') {
-                continue;
-            }
-            if (--paren < 0) return true;
-        } else if (cp == '[') ++square;
-        else if (cp == ']') { if (--square < 0) return true; }
-        else if (cp == 0xFF08) ++fullParen;
-        else if (cp == 0xFF09) { if (--fullParen < 0) return true; }
-        else if (cp == 0x3010) ++fullBracket;
-        else if (cp == 0x3011) { if (--fullBracket < 0) return true; }
-    }
-    if (paren != 0 || square != 0 || fullParen != 0 || fullBracket != 0) return true;
-
-    // 2) Dangling leading or trailing punctuation / connectors (clear mid-sentence chop)
-    const char firstCh = s.front();
-    if (firstCh == ')' || firstCh == ']' || firstCh == '}' || firstCh == ',' ||
-        firstCh == ';' || firstCh == ':' || firstCh == '/') return true;
-
-    const char lastCh = s.back();
-    if (lastCh == '(' || lastCh == '[' || lastCh == '{' || lastCh == ',' ||
-        lastCh == ';' || lastCh == ':' || lastCh == '/' || lastCh == '+') return true;
-    if (s.size() >= 3 &&
-        ((static_cast<unsigned char>(s[s.size() - 3]) == 0xE2 &&
-          static_cast<unsigned char>(s[s.size() - 2]) == 0x86 &&
-          static_cast<unsigned char>(s[s.size() - 1]) == 0x92) || // →
-         (static_cast<unsigned char>(s[s.size() - 3]) == 0xE2 &&
-          static_cast<unsigned char>(s[s.size() - 2]) == 0x80 &&
-          static_cast<unsigned char>(s[s.size() - 1]) == 0x94))) { // —
-        return true;
-    }
-
-    // 3) Dangling single-letter lowercase OCR fragment + '.' at end (e.g. "( o.", " l.")
-    if (lastCh == '.' && s.size() >= 3 && isAsciiLower(s[s.size() - 2])) {
-        char before = s[s.size() - 3];
-        if (before == ' ' || before == '(' || before == '[') return true;
-    }
-
-    // 4) Paragraph context shows OCR sliced mid-sentence at front or back
-    if (!hit.paragraphContext.empty() && hit.paragraphContext.size() > s.size()) {
-        size_t posInPara = hit.paragraphContext.find(s);
-        if (posInPara != std::string::npos) {
-            bool hasPrefix = false;
-            for (size_t i = 0; i < posInPara; ++i) {
-                if (static_cast<unsigned char>(hit.paragraphContext[i]) > 0x20) { hasPrefix = true; break; }
-            }
-            if (hasPrefix && isAsciiLower(firstCh) && !(s.size() >= 2 && isAsciiUpper(s[1]))) {
-                return true;
-            }
-            bool hasSuffix = false;
-            for (size_t i = posInPara + s.size(); i < hit.paragraphContext.size(); ++i) {
-                if (static_cast<unsigned char>(hit.paragraphContext[i]) > 0x20) { hasSuffix = true; break; }
-            }
-            if (hasSuffix) {
-                size_t endIdx = s.size();
-                while (endIdx > 0 && (s[endIdx - 1] == '"' || s[endIdx - 1] == '\'' ||
-                                      s[endIdx - 1] == ')' || s[endIdx - 1] == ']')) --endIdx;
-                bool endsClean = false;
-                if (endIdx > 0) {
-                    char ec = s[endIdx - 1];
-                    if (ec == '.' || ec == '!' || ec == '?') endsClean = true;
-                    else if (endIdx >= 3 &&
-                             ((static_cast<unsigned char>(s[endIdx - 3]) == 0xE3 &&
-                               static_cast<unsigned char>(s[endIdx - 2]) == 0x80 &&
-                               static_cast<unsigned char>(s[endIdx - 1]) == 0x82) ||
-                              (static_cast<unsigned char>(s[endIdx - 3]) == 0xEF &&
-                               static_cast<unsigned char>(s[endIdx - 2]) == 0xBC &&
-                               (static_cast<unsigned char>(s[endIdx - 1]) == 0x81 ||
-                                static_cast<unsigned char>(s[endIdx - 1]) == 0x9F)))) {
-                        endsClean = true;
-                    }
-                }
-                if (!endsClean) return true;
-            }
-        }
-    }
-    return false;
-}
 
 } // namespace hoverdict

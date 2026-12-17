@@ -259,12 +259,59 @@ inline bool isArabicCp(uint32_t cp) {
 }
 
 inline bool isGreekCp(uint32_t cp) {
-    return (cp >= 0x0370 && cp <= 0x03FF);
+    return (cp >= 0x0370 && cp <= 0x03FF) || (cp >= 0x1F00 && cp <= 0x1FFF);
 }
 
+// Universal non-spacing combining marks (Latin/Cyrillic/Greek diacritics, Hebrew/Arabic points,
+// Indic/Southeast Asian/Tibetan stacked vowels & tone marks).
+inline bool isUnicodeCombiningMarkCp(uint32_t cp) {
+    return (cp >= 0x0300 && cp <= 0x036F) ||
+           (cp >= 0x0483 && cp <= 0x0489) ||
+           (cp >= 0x0591 && cp <= 0x05BD) || cp == 0x05BF || cp == 0x05C1 || cp == 0x05C2 ||
+           cp == 0x05C4 || cp == 0x05C5 || cp == 0x05C7 ||
+           (cp >= 0x064B && cp <= 0x065F) || cp == 0x0670 ||
+           cp == 0x0E31 || (cp >= 0x0E34 && cp <= 0x0E3A) || (cp >= 0x0E47 && cp <= 0x0E4E) ||
+           cp == 0x0EB1 || (cp >= 0x0EB4 && cp <= 0x0EBC) || (cp >= 0x0EC8 && cp <= 0x0ECD) ||
+           (cp >= 0x0F71 && cp <= 0x0F84) || (cp >= 0x0F8D && cp <= 0x0FBC) ||
+           (cp >= 0x102D && cp <= 0x103A) || (cp >= 0x17B7 && cp <= 0x17D3) ||
+           (cp >= 0x1AB0 && cp <= 0x1AFF) || (cp >= 0x1DC0 && cp <= 0x1DFF) ||
+           (cp >= 0x20D0 && cp <= 0x20FF) || (cp >= 0xFE20 && cp <= 0xFE2F);
+}
+
+// Brahmic/Tibetan scripts written continuously without inter-word ASCII spaces.
+inline bool isUnspacedBrahmicCp(uint32_t cp) {
+    return (cp >= 0x0E01 && cp <= 0x0E5B) || // Thai
+           (cp >= 0x0E81 && cp <= 0x0EFF) || // Lao
+           (cp >= 0x0F00 && cp <= 0x0FFF) || // Tibetan
+           (cp >= 0x1000 && cp <= 0x109F) || (cp >= 0xAA60 && cp <= 0xAA7F) || // Myanmar
+           (cp >= 0x1780 && cp <= 0x17FF) || (cp >= 0x19E0 && cp <= 0x19FF);   // Khmer
+}
+
+inline bool isUnspacedBrahmicCombiningCp(uint32_t cp) {
+    return isUnicodeCombiningMarkCp(cp);
+}
+
+inline bool isUnicodePunctOrSymbolCp(uint32_t cp) {
+    if (cp < 0x80) return !isAsciiLetterCp(cp) && !(cp >= '0' && cp <= '9');
+    if (cp <= 0x00BF || cp == 0x00D7 || cp == 0x00F7) return true;
+    if (cp >= 0x2000 && cp <= 0x2BFF) return true; // General punct, spaces, currency, arrows, math, box, symbols, dingbats
+    if (cp >= 0x2E00 && cp <= 0x2E7F) return true; // Supplemental punctuation
+    if (cp >= 0x3000 && cp <= 0x303F && !(cp >= 0x3005 && cp <= 0x3007)) return true; // CJK punct (keep 々〆〇)
+    if (cp == 0xFEFF || (cp >= 0xFE30 && cp <= 0xFE6F)) return true;
+    if ((cp >= 0xFF01 && cp <= 0xFF0F) || (cp >= 0xFF1A && cp <= 0xFF20) ||
+        (cp >= 0xFF3B && cp <= 0xFF40) || (cp >= 0xFF5B && cp <= 0xFF65) ||
+        (cp >= 0xFFE0 && cp <= 0xFFEE)) return true;
+    if ((cp >= 0xD800 && cp <= 0xDFFF) || (cp >= 0xFDD0 && cp <= 0xFDEF) ||
+        cp >= 0xFFFD || (cp >= 0x1F000 && cp <= 0x1FFFF)) return true; // Surrogates, replacement, emoji/pictographs
+    return false;
+}
+
+// Universal Unicode word-letter / mark test across all human writing systems (no per-script allowlist).
 inline bool isUnicodeLetterCp(uint32_t cp) {
-    return isLatinLetterCp(cp) || isCjkIdeographCp(cp) || isKanaCp(cp) ||
-           isHangulCp(cp) || isCyrillicCp(cp) || isArabicCp(cp) || isGreekCp(cp);
+    if (cp < 0x80) return isAsciiLetterCp(cp);
+    if (cp > 0x10FFFF) return false;
+    if (cp >= 0xFF10 && cp <= 0xFF19) return false; // Fullwidth digits
+    return !isUnicodePunctOrSymbolCp(cp);
 }
 
 inline bool isUnicodeUpperCp(uint32_t cp) {
@@ -327,8 +374,11 @@ struct ScriptCounts {
     int cyrillic = 0;
     int arabic = 0;
     int greek = 0;
+    int unspacedBrahmic = 0;
+    int otherAlpha = 0;
     int cjkAll() const { return cjk + kana + hangul; }
-    int nonCjk() const { return latin + cyrillic + arabic + greek; }
+    int nonCjk() const { return latin + cyrillic + arabic + greek + unspacedBrahmic + otherAlpha; }
+    int total() const { return cjkAll() + nonCjk(); }
 };
 
 inline ScriptCounts countScriptsUtf8(const std::string& s) {
@@ -343,6 +393,11 @@ inline ScriptCounts countScriptsUtf8(const std::string& s) {
         else if (isCyrillicCp(cp)) ++sc.cyrillic;
         else if (isArabicCp(cp)) ++sc.arabic;
         else if (isGreekCp(cp)) ++sc.greek;
+        else if (isUnspacedBrahmicCp(cp)) {
+            if (!isUnicodeCombiningMarkCp(cp)) ++sc.unspacedBrahmic;
+        } else if (isUnicodeLetterCp(cp) && !isUnicodeCombiningMarkCp(cp)) {
+            ++sc.otherAlpha;
+        }
     }
     return sc;
 }
@@ -350,8 +405,15 @@ inline ScriptCounts countScriptsUtf8(const std::string& s) {
 inline bool isCjkDominantUtf8(const std::string& s) {
     ScriptCounts sc = countScriptsUtf8(s);
     int cjk = sc.cjkAll();
-    int other = sc.latin + sc.cyrillic + sc.arabic;
+    int other = sc.latin + sc.cyrillic + sc.arabic + sc.unspacedBrahmic + sc.otherAlpha;
     return cjk > 0 && cjk * 2 >= other;
+}
+
+inline bool isUnspacedDominantUtf8(const std::string& s) {
+    ScriptCounts sc = countScriptsUtf8(s);
+    int unspaced = sc.cjkAll() + sc.unspacedBrahmic;
+    int spaced = sc.latin + sc.cyrillic + sc.arabic + sc.greek + sc.otherAlpha;
+    return unspaced > 0 && unspaced * 2 >= spaced;
 }
 
 inline size_t countUtf8Codepoints(const std::string& s) {

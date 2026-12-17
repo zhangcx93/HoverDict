@@ -152,12 +152,14 @@ void testSmartCloudPipelineAndTts() {
             EXPECT_TRUE(pOaiPing.get("max_completion_tokens").asInt(0) >= 512);
         }
 
-        // FastHoverTranslate schema payload builds cleanly with propertyOrdering
+        // FastHoverTranslate schema payload builds cleanly with 5-key LLM sentence cleanup & propertyOrdering
         req.model = "gemini-3.6-flash";
         req.schema = ai_detail::AiJsonSchemaKind::FastHoverTranslate;
         JsonValue pFast = ai_detail::buildGeminiNativePayload(req, false, false, false, 0, false);
         const auto& rs = pFast.get("generationConfig").get("responseSchema");
         EXPECT_TRUE(rs.isObject() && rs.get("properties").has("context_meaning") &&
+                    rs.get("properties").has("in_sentence") &&
+                    rs.get("properties").has("sentence") &&
                     rs.get("properties").has("translation") &&
                     rs.get("properties").has("highlight_in_translation"));
 
@@ -227,32 +229,82 @@ void testSmartCloudPipelineAndTts() {
         sentHit.hasSentenceContext = true;
         sentHit.sentence = "She remained resilient despite the setback.";
 
-        // Eligibility checks
+        OcrHit ambigUiHit = sentHit;
+        ambigUiHit.sentence = "Resilient Mode   Settings   Profiles";
+
+        OcrHit shortFragHit = sentHit;
+        shortFragHit.sentence = "resilient despite the setback";
+
+        // Eligibility & Track A smart-gating checks
         EXPECT_TRUE(shouldUseSmartCloudHoverPipeline(cfg, sentHit, &dict));
+        EXPECT_TRUE(shouldUseSmartCloudHoverPipeline(cfg, ambigUiHit, &dict));
         AppConfig offCfg = cfg; offCfg.ai.cloudFastPipeline = false;
         EXPECT_TRUE(!shouldUseSmartCloudHoverPipeline(offCfg, sentHit, &dict));
         DictEntry missDict; missDict.found = false;
         EXPECT_TRUE(!shouldUseSmartCloudHoverPipeline(cfg, sentHit, &missDict));
 
-        // 4a) Progressive Track A -> Partial UI -> Track B completes cleanly (0 fallback calls)
+        // Unambiguous prose smart-gates Track A out across scripts; UI strips, short unpunctuated fragments,
+        // and locally confirmed same-language sentences keep Track A active.
+        EXPECT_TRUE(shouldGateOutDecisionTrack(sentHit, "Simplified Chinese", false));
+        EXPECT_TRUE(!shouldGateOutDecisionTrack(sentHit, "Simplified Chinese", true));
+        EXPECT_TRUE(!shouldGateOutDecisionTrack(ambigUiHit, "Simplified Chinese", false));
+        EXPECT_TRUE(!shouldGateOutDecisionTrack(shortFragHit, "Simplified Chinese", false));
+        OcrHit menuDotHit = sentHit;
+        menuDotHit.sentence = "File Edit View History Bookmarks.";
+        EXPECT_TRUE(!shouldGateOutDecisionTrack(menuDotHit, "Simplified Chinese", false));
+        OcrHit pipeHit = sentHit;
+        pipeHit.sentence = "She remained resilient | Settings | General.";
+        EXPECT_TRUE(!shouldGateOutDecisionTrack(pipeHit, "Simplified Chinese", false));
+        EXPECT_TRUE(shouldGateOutDecisionTrack(sentHit, "Spanish", false));
+
+        // 4a) Unambiguous prose smart-gates Track A (0 Decision calls!), passes multi-line paragraphContext to Track B,
+        //     withholds uncleaned OCR sentence on TTFT partial, and streams LLM-cleaned sentence + translation
         {
-            std::atomic<int> fallbackCalls{ 0 };
+            OcrHit noisyFeedHit = sentHit;
+            noisyFeedHit.sentence = "Translated from Russian Show original She remained resilient despite the setback.";
+            noisyFeedHit.paragraphContext =
+                "Alenky @AlenkyNew \xC2\xB7 17h\n"
+                "Translated from Russian Show original\n"
+                "She remained resilient despite the setback.\n"
+                "Next unrelated comment below.";
+
+            std::atomic<int> decCalls{ 0 }, fallbackCalls{ 0 };
+            std::string capturedMarkedBlock;
             std::vector<AiExplainResult> partials;
             SmartPipelineOps ops;
-            ops.runDecision = [](const std::string&, const std::string&, const std::string&,
-                                 const HoverDecisionInput&, int, const std::atomic<bool>*) {
-                HoverDecisionResult r;
-                r.ok = true; r.chosenSenseIndex = 1; r.senseConfidence = 0.94;
-                r.hasInSentence = true; r.inSentence = true; r.inSentenceProb = 0.98;
-                return r;
+            ops.runDecision = [&](const std::string&, const std::string&, const std::string&,
+                                  const HoverDecisionInput&, int, const std::atomic<bool>*) {
+                ++decCalls;
+                return HoverDecisionResult{};
             };
-            ops.runLeanTranslate = [](const std::string&, const std::string&, const std::string&,
-                                      const std::string&, const std::string&, const std::string&,
-                                      const ScreenContext*, int, const std::atomic<bool>*) {
-                platform::sleepMs(40);
+            ops.runLeanTranslateStream = [&](const std::string&, const std::string&, const std::string&,
+                                             const std::string&, const std::string&, const std::string& markedSrc,
+                                             const ScreenContext*, int, const std::atomic<bool>*,
+                                             const LeanStreamProgressFn& onProg) {
+                capturedMarkedBlock = markedSrc;
+                if (onProg) {
+                    LeanStreamProgress p1;
+                    p1.contextMeaning = "\xE5\x9D\x9A\xE9\x9F\xA7\xE7\x9A\x84\xEF\xBC\x88\xE6\x8A\x97\xE6\x8C\xAB\xEF\xBC\x89";
+                    onProg(p1);
+                    platform::sleepMs(15);
+                    LeanStreamProgress p2;
+                    p2.contextMeaning = p1.contextMeaning;
+                    p2.hasInSentence = true;
+                    p2.inSentence = true;
+                    p2.cleanedSentence = parseHighlightMarkers("She remained [[resilient]] despite the setback.");
+                    p2.partialTranslation = parseHighlightMarkers(
+                        "\xE5\xB0\xBD\xE7\xAE\xA1\xE9\x81\xAD\xE9\x81\x87\xE6\x8C\xAB\xE6\x8A\x98\xEF\xBC\x8C\xE5\xA5\xB9\xE4\xBE\x9D\xE7\x84\xB6[[\xE5\x9D\x9A\xE9\x9F\xA7]]");
+                    onProg(p2);
+                }
+                platform::sleepMs(20);
                 LeanTranslateResult r;
                 r.ok = true;
+                r.hasInSentence = true;
+                r.inSentence = true;
+                r.contextMeaning = "\xE5\x9D\x9A\xE9\x9F\xA7\xE7\x9A\x84\xEF\xBC\x88\xE6\x8A\x97\xE6\x8C\xAB\xEF\xBC\x89";
+                r.sentenceMarked = "She remained [[resilient]] despite the setback.";
                 r.translationMarked = "\xE5\xB0\xBD\xE7\xAE\xA1\xE9\x81\xAD\xE9\x81\x87\xE6\x8C\xAB\xE6\x8A\x98\xEF\xBC\x8C\xE5\xA5\xB9\xE4\xBE\x9D\xE7\x84\xB6\xE4\xBF\x9D\xE6\x8C\x81[[\xE5\x9D\x9A\xE9\x9F\xA7]]\xE3\x80\x82";
+                r.highlightInTranslation = "\xE5\x9D\x9A\xE9\x9F\xA7";
                 return r;
             };
             ops.runFullExplain = [&](const AppConfig&, const OcrHit&, const std::vector<uint8_t>&,
@@ -261,18 +313,91 @@ void testSmartCloudPipelineAndTts() {
                 return AiExplainResult{};
             };
 
-            auto out = runSmartCloudHoverPipeline(cfg, sentHit, {}, nullptr, &dict, nullptr,
+            auto out = runSmartCloudHoverPipeline(cfg, noisyFeedHit, {}, nullptr, &dict, nullptr,
                 [&](AiExplainResult p) { partials.push_back(std::move(p)); }, &ops);
-            EXPECT_TRUE(out.usedFastPipeline && !out.usedFallbackFullPass);
+            EXPECT_TRUE(out.usedFastPipeline && !out.usedFallbackFullPass && out.gatedOutDecision);
             EXPECT_TRUE(out.needsPhase2Align);
             EXPECT_TRUE(out.result.ok && !out.result.isPartial);
+            EXPECT_EQ(decCalls.load(), 0);
             EXPECT_EQ(fallbackCalls.load(), 0);
-            EXPECT_EQ(partials.size(), static_cast<size_t>(1));
-            EXPECT_TRUE(partials[0].isPartial && !partials[0].contextMeaning.empty());
+            EXPECT_TRUE(capturedMarkedBlock.find('\n') != std::string::npos);
+            EXPECT_TRUE(capturedMarkedBlock.find("[[resilient]]") != std::string::npos);
+            EXPECT_EQ(partials.size(), 2u);
+            EXPECT_TRUE(partials[0].sentence.text.empty()); // Never flashes dirty OCR UI banner before LLM cleans sentence!
+            EXPECT_EQ(partials[1].sentence.text, std::string("She remained resilient despite the setback."));
+            for (const auto& p : partials) {
+                EXPECT_TRUE(p.isPartial && p.contextMeaning == out.result.contextMeaning);
+                EXPECT_EQ(p.providerLabel, out.result.providerLabel);
+            }
+            EXPECT_EQ(out.result.sentence.text, std::string("She remained resilient despite the setback."));
+            EXPECT_EQ(out.result.sentence.highlights.size(), 1u);
+            EXPECT_TRUE(!partials.back().translation.text.empty() && !partials.back().translation.highlights.empty());
             EXPECT_TRUE(!out.result.translation.text.empty() && !out.result.translation.highlights.empty());
         }
 
-        // 4b) Standalone UI early exit: Track A says in_sentence=false -> cancels Track B immediately!
+        // 4a-1b) Track B LLM semantic judgement (`in_sentence: false`) suppresses UI chrome cleanly even when Track A is gated
+        {
+            SmartPipelineOps ops;
+            ops.runDecision = [](const std::string&, const std::string&, const std::string&,
+                                 const HoverDecisionInput&, int, const std::atomic<bool>*) {
+                return HoverDecisionResult{};
+            };
+            ops.runLeanTranslate = [](const std::string&, const std::string&, const std::string&,
+                                      const std::string&, const std::string&, const std::string&,
+                                      const ScreenContext*, int, const std::atomic<bool>*) {
+                LeanTranslateResult r;
+                r.ok = true;
+                r.hasInSentence = true;
+                r.inSentence = false;
+                r.contextMeaning = "\xE6\x9F\xA5\xE7\x9C\x8B\xE5\x8E\x9F\xE6\x96\x87\xEF\xBC\x88UI \xE6\x8C\x89\xE9\x92\xAE\xEF\xBC\x89";
+                return r;
+            };
+            ops.runFullExplain = [](const AppConfig&, const OcrHit&, const std::vector<uint8_t>&,
+                                    const std::atomic<bool>*, const ScreenContext*, const DictEntry*) {
+                return AiExplainResult{};
+            };
+            auto out = runSmartCloudHoverPipeline(cfg, sentHit, {}, nullptr, &dict, nullptr, nullptr, &ops);
+            EXPECT_TRUE(out.usedFastPipeline && !out.needsPhase2Align && out.result.ok);
+            EXPECT_TRUE(!out.result.contextMeaning.empty());
+            EXPECT_TRUE(out.result.sentence.text.empty() && out.result.translation.text.empty());
+        }
+
+        // 4a-2) Ambiguous unpunctuated fragment runs Track A as UI-chrome guard, but Track A never emits
+        //       redundant offline-dict partial text when in_sentence=true
+        {
+            std::atomic<int> decCalls{ 0 };
+            std::vector<AiExplainResult> partials;
+            SmartPipelineOps ops;
+            ops.runDecision = [&](const std::string&, const std::string&, const std::string&,
+                                  const HoverDecisionInput&, int, const std::atomic<bool>*) {
+                ++decCalls;
+                HoverDecisionResult r;
+                r.ok = true; r.chosenSenseIndex = 1; r.senseConfidence = 0.94;
+                r.hasInSentence = true; r.inSentence = true; r.inSentenceProb = 0.96;
+                return r;
+            };
+            ops.runLeanTranslate = [](const std::string&, const std::string&, const std::string&,
+                                      const std::string&, const std::string&, const std::string&,
+                                      const ScreenContext*, int, const std::atomic<bool>*) {
+                platform::sleepMs(35);
+                LeanTranslateResult r;
+                r.ok = true;
+                r.contextMeaning = "\xE5\x9D\x9A\xE9\x9F\xA7\xE7\x9A\x84";
+                r.translationMarked = "\xE9\x9D\xA2\xE5\xAF\xB9\xE6\x8C\xAB\xE6\x8A\x98\xE4\xBE\x9D\xE7\x84\xB6[[\xE5\x9D\x9A\xE9\x9F\xA7]]";
+                return r;
+            };
+            ops.runFullExplain = [](const AppConfig&, const OcrHit&, const std::vector<uint8_t>&,
+                                    const std::atomic<bool>*, const ScreenContext*, const DictEntry*) {
+                return AiExplainResult{};
+            };
+            auto out = runSmartCloudHoverPipeline(cfg, shortFragHit, {}, nullptr, &dict, nullptr,
+                [&](AiExplainResult p) { partials.push_back(std::move(p)); }, &ops);
+            EXPECT_TRUE(out.usedFastPipeline && !out.gatedOutDecision && out.result.ok);
+            EXPECT_EQ(decCalls.load(), 1);
+            EXPECT_TRUE(partials.empty()); // Zero redundant Decision dict-gloss partial emitted!
+        }
+
+        // 4b) Standalone UI early exit on ambiguous UI strip: Track A says in_sentence=false -> cancels Track B immediately!
         {
             std::atomic<bool> trackBSawCancel{ false };
             SmartPipelineOps ops;
@@ -297,7 +422,7 @@ void testSmartCloudPipelineAndTts() {
                 return AiExplainResult{};
             };
 
-            auto out = runSmartCloudHoverPipeline(cfg, sentHit, {}, nullptr, &dict, nullptr, nullptr, &ops);
+            auto out = runSmartCloudHoverPipeline(cfg, ambigUiHit, {}, nullptr, &dict, nullptr, nullptr, &ops);
             EXPECT_TRUE(out.usedFastPipeline && !out.usedFallbackFullPass && !out.needsPhase2Align);
             EXPECT_TRUE(out.result.ok && out.result.translation.text.empty());
             EXPECT_TRUE(trackBSawCancel.load());
@@ -323,7 +448,7 @@ void testSmartCloudPipelineAndTts() {
                 return AiExplainResult{};
             };
 
-            auto out = runSmartCloudHoverPipeline(cfg, sentHit, {}, nullptr, &dict, nullptr, nullptr, &ops);
+            auto out = runSmartCloudHoverPipeline(cfg, shortFragHit, {}, nullptr, &dict, nullptr, nullptr, &ops);
             EXPECT_TRUE(out.usedFastPipeline && !out.usedFallbackFullPass);
             EXPECT_TRUE(out.result.ok && !out.result.translation.text.empty());
             EXPECT_EQ(out.result.contextMeaning, std::string("\xE5\x9D\x9A\xE9\x9F\xA7"));
@@ -380,7 +505,7 @@ void testSmartCloudPipelineAndTts() {
                 AiExplainResult r; r.ok = false; r.errorMessage = "HTTP 429"; return r;
             };
 
-            auto out = runSmartCloudHoverPipeline(cfg, sentHit, {}, nullptr, &dict, nullptr, nullptr, &ops);
+            auto out = runSmartCloudHoverPipeline(cfg, shortFragHit, {}, nullptr, &dict, nullptr, nullptr, &ops);
             EXPECT_TRUE(out.result.ok && !out.result.isPartial);
             EXPECT_TRUE(!out.result.contextMeaning.empty());
         }
@@ -719,13 +844,64 @@ void testSmartCloudPipelineAndTts() {
             // Short sentence never false-positives
             EXPECT_TRUE(!looksLikeIncompleteSentenceTranslation("She remained resilient.", "\xE5\xA5\xB9\xE4\xBE\x9D\xE7\x84\xB6\xE5\x9D\x9A\xE9\x9F\xA7\xE3\x80\x82", true));
 
-            // Streaming partial context_meaning extraction from FastHoverTranslate JSON
+            // Streaming partial context_meaning + progressive translation extraction (zero raw [[ / ]] bracket flicker)
             std::string earlyCtx;
             EXPECT_TRUE(!ai_detail::tryExtractPartialFastTranslateJson("{\"context_meaning\":\"\xE7\xA0\xB4\xE7\xA2\x8E", earlyCtx));
             EXPECT_TRUE(!ai_detail::tryExtractPartialFastTranslateJson("{\"context_meaning\":\"field \\\"translation\\\" note", earlyCtx));
             EXPECT_TRUE(ai_detail::tryExtractPartialFastTranslateJson(
                 "{\"context_meaning\":\"\xE7\xA0\xB4\xE7\xA2\x8E\xE7\x9A\x84\xEF\xBC\x88\xE6\x8C\x87\xE6\x96\xAD\xE8\xA3\x82\xE7\x9A\x84\xE5\xAD\x97\xE7\xAC\xA6\xEF\xBC\x89\",\"translation\":\"\xE5\xB8\xB8\xE5\xB9\xB4", earlyCtx));
             EXPECT_EQ(earlyCtx, std::string("\xE7\xA0\xB4\xE7\xA2\x8E\xE7\x9A\x84\xEF\xBC\x88\xE6\x8C\x87\xE6\x96\xAD\xE8\xA3\x82\xE7\x9A\x84\xE5\xAD\x97\xE7\xAC\xA6\xEF\xBC\x89"));
+
+            {
+                const std::string pfx = "{\"context_meaning\":\"\xE5\x9D\x9A\xE9\x9F\xA7\",\"translation\":\"";
+                std::string sCtx;
+                HighlightedText sTr;
+                // 1) Trailing single '[' suppressed cleanly
+                EXPECT_TRUE(ai_detail::tryExtractStreamingFastTranslateProgress(pfx + "\xE5\xB0\xBD\xE7\xAE\xA1[", sCtx, sTr));
+                EXPECT_EQ(sTr.text, std::string("\xE5\xB0\xBD\xE7\xAE\xA1"));
+                EXPECT_TRUE(sTr.highlights.empty());
+
+                // 2) Trailing empty '[[' suppressed cleanly (no raw "[[]]" fallback!)
+                EXPECT_TRUE(ai_detail::tryExtractStreamingFastTranslateProgress(pfx + "\xE5\xB0\xBD\xE7\xAE\xA1[[", sCtx, sTr));
+                EXPECT_EQ(sTr.text, std::string("\xE5\xB0\xBD\xE7\xAE\xA1"));
+                EXPECT_TRUE(sTr.highlights.empty());
+
+                // 3) Mid-marker '[[坚' highlights '坚' live with zero visible brackets!
+                EXPECT_TRUE(ai_detail::tryExtractStreamingFastTranslateProgress(pfx + "\xE5\xB0\xBD\xE7\xAE\xA1[[\xE5\x9D\x9A", sCtx, sTr));
+                EXPECT_EQ(sTr.text, std::string("\xE5\xB0\xBD\xE7\xAE\xA1\xE5\x9D\x9A"));
+                EXPECT_EQ(sTr.highlights.size(), 1u);
+
+                // 4) Half-closed '[[坚韧]' highlights '坚韧' live without trailing ']'!
+                EXPECT_TRUE(ai_detail::tryExtractStreamingFastTranslateProgress(pfx + "\xE5\xB0\xBD\xE7\xAE\xA1[[\xE5\x9D\x9A\xE9\x9F\xA7]", sCtx, sTr));
+                EXPECT_EQ(sTr.text, std::string("\xE5\xB0\xBD\xE7\xAE\xA1\xE5\x9D\x9A\xE9\x9F\xA7"));
+                EXPECT_EQ(sTr.highlights.size(), 1u);
+
+                // 5) Closed '[[坚韧]]。' + incomplete trailing '\u4e' escape stops cleanly before incomplete escape
+                EXPECT_TRUE(ai_detail::tryExtractStreamingFastTranslateProgress(
+                    pfx + "\xE5\xB0\xBD\xE7\xAE\xA1[[\xE5\x9D\x9A\xE9\x9F\xA7]]\xE3\x80\x82\\u4e", sCtx, sTr));
+                EXPECT_EQ(sTr.text, std::string("\xE5\xB0\xBD\xE7\xAE\xA1\xE5\x9D\x9A\xE9\x9F\xA7\xE3\x80\x82"));
+                EXPECT_EQ(sTr.highlights.size(), 1u);
+
+                // 6) Full 5-key FastHoverTranslate progressive streaming (`context_meaning` -> `in_sentence` + `sentence` -> `translation`)
+                ai_detail::FastTranslateStreamState st1, st2, st3;
+                EXPECT_TRUE(ai_detail::tryExtractStreamingFastTranslateProgress(
+                    "{\"context_meaning\":\"\xE6\xB5\x81\xE6\xB3\xAA\",\"in_sentence\":tr", "teared", st1));
+                EXPECT_EQ(st1.contextMeaning, std::string("\xE6\xB5\x81\xE6\xB3\xAA"));
+                EXPECT_TRUE(st1.cleanedSentence.text.empty() && st1.partialTranslation.text.empty());
+
+                EXPECT_TRUE(ai_detail::tryExtractStreamingFastTranslateProgress(
+                    "{\"context_meaning\":\"\xE6\xB5\x81\xE6\xB3\xAA\",\"in_sentence\":true,\"sentence\":\"I [[teared]] up...\",\"translation\":\"\xE6\x88\x91[[\xE6\xB5\x81\xE4\xB8\x8B\xE4\xBA\x86",
+                    "teared", st2));
+                EXPECT_TRUE(st2.hasInSentence && st2.inSentence);
+                EXPECT_EQ(st2.cleanedSentence.text, std::string("I teared up..."));
+                EXPECT_EQ(st2.cleanedSentence.highlights.size(), 1u);
+                EXPECT_EQ(st2.partialTranslation.text, std::string("\xE6\x88\x91\xE6\xB5\x81\xE4\xB8\x8B\xE4\xBA\x86"));
+
+                EXPECT_TRUE(ai_detail::tryExtractStreamingFastTranslateProgress(
+                    "{\"context_meaning\":\"\xE6\x9F\xA5\xE7\x9C\x8B\xE5\x8E\x9F\xE6\x96\x87\",\"in_sentence\":false,\"sentence\":\"\"",
+                    "original", st3));
+                EXPECT_TRUE(st3.hasInSentence && !st3.inSentence);
+            }
 
             // Decision POS normalization (raw ECDICT "a." -> "adj.") & Track B rich context_meaning priority
             SenseCandidate rawAdj{ "s0", "a.", "\xE7\xA0\xB4\xE7\xA2\x8E\xE7\x9A\x84" };
@@ -993,6 +1169,82 @@ void testSmartCloudPipelineAndTts() {
             EXPECT_TRUE(!vRes.word.empty());
             EXPECT_TRUE(!vRes.contextMeaning.empty());
             EXPECT_TRUE(partialMs > 0.0 && partialMs < totalMs);
+        }
+
+        // 6f) Real-world noisy social/UI multi-line excerpts & Thai unspaced sentence isolation
+        {
+            ScreenContext xCtx;
+            xCtx.windowTitle = "Home / X - Google Chrome";
+
+            // Case 1: 'teared' with author header, 'Translated from Russian Show original' banner, and next sentence
+            DictEntry tearDict;
+            tearDict.found = true; tearDict.headword = "teared"; tearDict.lemma = "tear"; tearDict.phonetic = "t\xC9\xAA\xC9\x99";
+            tearDict.senses.push_back({ "n.", "\xE6\xB3\xAA\xE6\xBB\xB4\xEF\xBC\x8C\xE7\x9C\xBC\xE6\xB3\xAA", "teardrop" });
+            tearDict.senses.push_back({ "vi.", "\xE6\xB5\x81\xE6\xB3\xAA\xEF\xBC\x8C\xE6\x92\x95\xE7\xA0\xB4", "shed tears; rip" });
+            OcrHit tearHit;
+            tearHit.found = true; tearHit.word = "teared"; tearHit.hasSentenceContext = true;
+            tearHit.sentence = "Translated from Russian Show original I teared up...";
+            tearHit.paragraphContext =
+                "Alenky @AlenkyNew \xC2\xB7 17h\n"
+                "Translated from Russian Show original\n"
+                "I teared up...\n"
+                "This is literally a test of how well-off you are";
+            auto tearOut = runSmartCloudHoverPipeline(liveCfg, tearHit, {}, &xCtx, &tearDict, nullptr, nullptr);
+            std::cout << "[LIVE] Noisy feed ('teared'): ok=" << tearOut.result.ok
+                      << " sent='" << tearOut.result.sentence.text
+                      << "' tr='" << tearOut.result.translation.text
+                      << "' meaning='" << tearOut.result.contextMeaning << "'\n";
+            EXPECT_TRUE(tearOut.result.ok && tearOut.usedFastPipeline);
+            EXPECT_TRUE(tearOut.result.sentence.text.find("Translated from") == std::string::npos);
+            EXPECT_TRUE(tearOut.result.sentence.text.find("Show original") == std::string::npos);
+            EXPECT_TRUE(tearOut.result.sentence.text.find("Alenky") == std::string::npos);
+            EXPECT_TRUE(tearOut.result.sentence.text.find("well-off") == std::string::npos);
+            EXPECT_TRUE(tearOut.result.sentence.text.find("teared") != std::string::npos);
+            EXPECT_TRUE(!tearOut.result.translation.text.empty());
+
+            // Case 2: 'races' with Thai author line + 'Translated from Thai' banner
+            DictEntry raceDict;
+            raceDict.found = true; raceDict.headword = "races"; raceDict.lemma = "race"; raceDict.phonetic = "re\xC9\xAAs";
+            raceDict.senses.push_back({ "n.", "\xE8\xB5\x9B\xE9\xA9\xAC\xE4\xBC\x9A\xEF\xBC\x9B\xE7\xA7\x8D\xE6\x97\x8F", "horse races; ethnic groups" });
+            OcrHit raceHit;
+            raceHit.found = true; raceHit.word = "races"; raceHit.hasSentenceContext = true;
+            raceHit.sentence = "Translated from Thai The differences between races are wild.";
+            raceHit.paragraphContext =
+                "\xE0\xB8\x99\xE0\xB9\x89\xE0\xB8\xB2\xE0\xB9\x80\xE0\xB8\xA1\xE0\xB8\x86 @Im3k4 \xC2\xB7 Dec 16\n"
+                "Translated from Thai\n"
+                "The differences between races are wild.\n"
+                "The person eating 6 (bones) in that clip I saw was Black too.";
+            auto raceOut = runSmartCloudHoverPipeline(liveCfg, raceHit, {}, &xCtx, &raceDict, nullptr, nullptr);
+            std::cout << "[LIVE] Noisy feed ('races'): ok=" << raceOut.result.ok
+                      << " sent='" << raceOut.result.sentence.text
+                      << "' tr='" << raceOut.result.translation.text
+                      << "' meaning='" << raceOut.result.contextMeaning << "'\n";
+            EXPECT_TRUE(raceOut.result.ok && raceOut.usedFastPipeline);
+            EXPECT_TRUE(raceOut.result.sentence.text.find("Translated from") == std::string::npos);
+            EXPECT_EQ(raceOut.result.sentence.text, std::string("The differences between races are wild."));
+            EXPECT_TRUE(!raceOut.result.translation.text.empty());
+
+            // Case 3: Thai unspaced sentence ('เชื้อชาติ' inside 'ความต่างของแต่ล่ะเชื้อชาติสุดๆ') with 'Show translation' banner
+            const std::string thaiWord = "\xE0\xB9\x80\xE0\xB8\x8A\xE0\xB8\xB7\xE0\xB9\x89\xE0\xB8\xAD\xE0\xB8\x8A\xE0\xB8\xB2\xE0\xB8\x95\xE0\xB8\xB4";
+            const std::string thaiLine =
+                "\xE0\xB8\x84\xE0\xB8\xA7\xE0\xB8\xB2\xE0\xB8\xA1\xE0\xB8\x95\xE0\xB9\x88\xE0\xB8\xB2\xE0\xB8\x87"
+                "\xE0\xB8\x82\xE0\xB8\xAD\xE0\xB8\x87\xE0\xB9\x81\xE0\xB8\x95\xE0\xB9\x88\xE0\xB8\xA5\xE0\xB9\x88\xE0\xB8\xB0"
+                "\xE0\xB9\x80\xE0\xB8\x8A\xE0\xB8\xB7\xE0\xB9\x89\xE0\xB8\xAD\xE0\xB8\x8A\xE0\xB8\xB2\xE0\xB8\x95\xE0\xB8\xB4"
+                "\xE0\xB8\xAA\xE0\xB8\xB8\xE0\xB8\x94\xE0\xB9\x86";
+            OcrHit thaiHit;
+            thaiHit.found = true; thaiHit.word = thaiWord; thaiHit.hasSentenceContext = true;
+            thaiHit.sentence = thaiLine;
+            thaiHit.paragraphContext = "Show translation\n" + thaiLine;
+            AiExplainResult thaiRes = AiClient::explainAndTranslate(liveCfg, thaiHit, {}, nullptr, &xCtx, nullptr, /*deferAlignments=*/true);
+            std::cout << "[LIVE] Thai hover ('" << thaiWord << "'): ok=" << thaiRes.ok
+                      << " sent='" << thaiRes.sentence.text
+                      << "' tr='" << thaiRes.translation.text
+                      << "' meaning='" << thaiRes.contextMeaning << "'\n";
+            EXPECT_TRUE(thaiRes.ok && thaiRes.hasSentence());
+            EXPECT_TRUE(thaiRes.sentence.text.find("Show translation") == std::string::npos);
+            EXPECT_TRUE(thaiRes.sentence.text.find(thaiWord) != std::string::npos);
+            EXPECT_TRUE(!thaiRes.sentence.highlights.empty());
+            EXPECT_TRUE(!thaiRes.translation.text.empty());
         }
     }
 }

@@ -62,7 +62,9 @@ void NativeModalDialogBase::addClippedTarget(int kind, const RectF& r, const Rec
 
 bool NativeModalDialogBase::applyScrollWheel(float& scrollY, float maxScrollY, int delta, float step) {
     if (maxScrollY <= 0.5f) return false;
-    float next = std::max(0.0f, std::min(maxScrollY, scrollY - delta * (step / 120.0f)));
+    const float lineH = std::max(14.0f, step / 2.2f);
+    const float stepDip = platform::win32::querySystemWheelScrollDip(delta, lineH, lineH * 16.0f);
+    float next = std::max(0.0f, std::min(maxScrollY, scrollY - stepDip));
     if (std::fabs(next - scrollY) <= 0.01f) return false;
     scrollY = next;
     return true;

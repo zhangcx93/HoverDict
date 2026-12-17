@@ -252,4 +252,59 @@ void testScientificIdentifiersAndSentencePreservation() {
         EXPECT_EQ(res.sentence.text, std::string("Sample bE9LlCu passed validation."));
         EXPECT_TRUE(!res.translation.text.empty());
     }
+
+    // Regression: Thai & unspaced Southeast Asian scripts must preserve full sentence context,
+    // target word highlighting, and word-by-word alignments without requiring ASCII word spaces.
+    {
+        const std::string thaiWord = "\xE0\xB9\x80\xE0\xB8\x8A\xE0\xB8\xB7\xE0\xB9\x89\xE0\xB8\xAD\xE0\xB8\x8A\xE0\xB8\xB2\xE0\xB8\x95\xE0\xB8\xB4"; // เชื้อชาติ
+        const std::string thaiSent =
+            "\xE0\xB8\x84\xE0\xB8\xA7\xE0\xB8\xB2\xE0\xB8\xA1\xE0\xB8\x95\xE0\xB9\x88\xE0\xB8\xB2\xE0\xB8\x87"
+            "\xE0\xB8\x82\xE0\xB8\xAD\xE0\xB8\x87\xE0\xB9\x81\xE0\xB8\x95\xE0\xB9\x88\xE0\xB8\xA5\xE0\xB9\x88\xE0\xB8\xB0"
+            "\xE0\xB9\x80\xE0\xB8\x8A\xE0\xB8\xB7\xE0\xB9\x89\xE0\xB8\xAD\xE0\xB8\x8A\xE0\xB8\xB2\xE0\xB8\x95\xE0\xB8\xB4"
+            "\xE0\xB8\xAA\xE0\xB8\xB8\xE0\xB8\x94\xE0\xB9\x86"; // ความต่างของแต่ล่ะเชื้อชาติสุดๆ
+        EXPECT_TRUE(textLooksLikeSentenceContext(thaiSent, thaiWord, false));
+        EXPECT_TRUE(!textLooksLikeSentenceContext(thaiWord, thaiWord, false));
+
+        OcrHit thaiHint;
+        std::string rawThaiJson =
+            "{\"word\":\"" + thaiWord + "\","
+            "\"phonetic\":\"/ch\xC9\xAF\xCC\x81\xCB\x90" "a-ch\xC3\xA2\xCB\x90t/\","
+            "\"dict_def\":\"n. \xE7\xA7\x8D\xE6\x97\x8F\xEF\xBC\x9B\xE8\xA1\x80\xE7\xBB\x9F\xEF\xBC\x9B\xE6\xB0\x91\xE6\x97\x8F\","
+            "\"context_meaning\":\"\xE7\xA7\x8D\xE6\x97\x8F\xEF\xBC\x9B\xE8\xA1\x80\xE7\xBB\x9F\","
+            "\"in_sentence\":true,"
+            "\"sentence\":\"\xE0\xB8\x84\xE0\xB8\xA7\xE0\xB8\xB2\xE0\xB8\xA1\xE0\xB8\x95\xE0\xB9\x88\xE0\xB8\xB2\xE0\xB8\x87"
+            "\xE0\xB8\x82\xE0\xB8\xAD\xE0\xB8\x87\xE0\xB9\x81\xE0\xB8\x95\xE0\xB9\x88\xE0\xB8\xA5\xE0\xB9\x88\xE0\xB8\xB0"
+            "[[" + thaiWord + "]]\xE0\xB8\xAA\xE0\xB8\xB8\xE0\xB8\x94\xE0\xB9\x86\","
+            "\"translation\":\"\xE4\xB8\x8D\xE5\x90\x8C[[\xE7\xA7\x8D\xE6\x97\x8F]]\xE4\xB9\x8B\xE9\x97\xB4\xE7\x9A\x84\xE5\xB7\xAE\xE5\xBC\x82\xE5\xA4\xAA\xE5\xA4\xB8\xE5\xBC\xA0\xE4\xBA\x86\xE3\x80\x82\","
+            "\"highlight_in_translation\":\"\xE7\xA7\x8D\xE6\x97\x8F\"}";
+        AiExplainResult thaiRes;
+        EXPECT_TRUE(parseAiExplainJson(rawThaiJson, thaiHint, thaiRes));
+        EXPECT_TRUE(thaiRes.ok && thaiRes.hasSentence());
+        EXPECT_EQ(thaiRes.word, thaiWord);
+        EXPECT_EQ(thaiRes.sentence.text, thaiSent);
+        EXPECT_EQ(thaiRes.sentence.highlights.size(), static_cast<size_t>(1));
+        EXPECT_EQ(thaiRes.sentence.text.substr(thaiRes.sentence.highlights[0].start,
+                                               thaiRes.sentence.highlights[0].length), thaiWord);
+        EXPECT_EQ(thaiRes.translation.highlights.size(), static_cast<size_t>(1));
+
+        HighlightedText unbracketedThai = highlightWordInSentence(thaiSent, thaiWord);
+        EXPECT_EQ(unbracketedThai.highlights.size(), static_cast<size_t>(1));
+        EXPECT_EQ(unbracketedThai.text.substr(unbracketedThai.highlights[0].start,
+                                              unbracketedThai.highlights[0].length), thaiWord);
+
+        // C++ must NEVER veto an LLM's explicit `in_sentence: true` on short 2-word utterances in any script,
+        // while still rejecting a degenerate bare single-word echo.
+        AiExplainResult shortChatRes;
+        EXPECT_TRUE(parseAiExplainJson(
+            R"({"word":"봐","context_meaning":"看","in_sentence":true,"sentence":"이거 [[봐]]","translation":"[[看]]这个","highlight_in_translation":"看"})",
+            OcrHit{}, shortChatRes));
+        EXPECT_TRUE(shortChatRes.ok && shortChatRes.hasSentence());
+        EXPECT_EQ(shortChatRes.sentence.text, std::string("이거 봐"));
+
+        AiExplainResult bareEchoRes;
+        EXPECT_TRUE(parseAiExplainJson(
+            R"({"word":"Settings","context_meaning":"设置","in_sentence":true,"sentence":"[[Settings]]","translation":"[[设置]]","highlight_in_translation":"设置"})",
+            OcrHit{}, bareEchoRes));
+        EXPECT_TRUE(bareEchoRes.ok && !bareEchoRes.hasSentence());
+    }
 }

@@ -92,6 +92,45 @@ inline uint32_t queryMonitorDpi(HMONITOR hMon) {
     return dpi > 0 ? static_cast<uint32_t>(dpi) : 96u;
 }
 
+// Pure wheel-scroll distance formula (exposed for deterministic unit testing).
+float computeWheelScrollStepDip(int wheelDelta,
+                                float lineHeightDip,
+                                float pageHeightDip,
+                                UINT systemScrollLines);
+
+// Queries Windows SPI_GETWHEELSCROLLLINES (including WHEEL_PAGESCROLL and 0) and scales fractional wheelDelta.
+float querySystemWheelScrollDip(int wheelDelta, float lineHeightDip, float pageHeightDip);
+
+// Queries Windows SPI_GETWHEELSCROLLCHARS for horizontal wheel scrolling.
+float querySystemHWheelScrollDip(int wheelDelta, float charWidthDip = 16.0f);
+
+// Queries the physical refresh rate (Hz) of the monitor containing `ptScreen` (clamped to [30, 500]).
+uint32_t queryMonitorRefreshHzAtPoint(POINT ptScreen);
+
+// Zero-idle-cost compositor VBlank frame pacer for smooth tear-free layered-window animations & scrolling.
+// Syncs directly to the Windows Compositor Clock (DCompositionWaitForCompositorClock + DRR boost on Win11,
+// falling back cleanly to DwmFlush on Win10) with zero artificial framerate cap and coalesced UI posting.
+class VsyncFramePacer {
+public:
+    VsyncFramePacer() = default;
+    ~VsyncFramePacer() { shutdown(); }
+    VsyncFramePacer(const VsyncFramePacer&) = delete;
+    VsyncFramePacer& operator=(const VsyncFramePacer&) = delete;
+
+    bool start(HWND targetHwnd, UINT tickMessage);
+    void shutdown();
+
+    void setActive(bool active);
+    bool isActive() const;
+    void requestSingleFrame();
+    void acknowledgeTick();
+    void updateTargetMonitorAt(POINT ptScreen);
+
+private:
+    struct State;
+    State* state_ = nullptr;
+};
+
 } // namespace win32
 } // namespace platform
 } // namespace hoverdict

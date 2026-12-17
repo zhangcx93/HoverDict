@@ -18,6 +18,7 @@ std::string trimHighlightText(const std::string& s);
 bool isSingleCjkIdeographUtf8(const std::string& s);
 bool isLemmaOfToken(const std::string& candidateBase, const std::string& surfaceToken);
 bool tokenHasCjkOrKana(const std::string& s);
+bool tokenHasUnspacedScript(const std::string& s);
 bool isFlexibleSeparatorCp(uint32_t cp);
 size_t countWordTokens(const std::string& s);
 size_t countMeaningfulCps(const std::string& s);
@@ -43,6 +44,7 @@ std::string wrapWordWithBrackets(const std::string& sentence,
 std::string stripTrailingCjkModifier(const std::string& s);
 std::string stripLeadingPosPrefix(std::string s, bool knownPosOnly = false);
 std::string buildCompactNormalizedKey(const std::string& s, bool stripCjkMod = true);
+bool isBareSingleWordEcho(const std::string& plainSent, const std::string& targetWord);
 void reconcileTranslationHighlight(HighlightedText& trans,
                                    const std::string& hlField,
                                    const std::string& contextMeaning,
@@ -289,8 +291,22 @@ LlmJsonParseStatus parseAiExplainJsonDetailed(const std::string& rawLlm,
 bool tryExtractPartialStreamingHoverJson(const std::string& accumulatedJson,
                                          const std::string& fallbackWord,
                                          AiExplainResult& outPartial);
-// Incrementally extracts completed `context_meaning` from a streaming FastHoverTranslate JSON prefix
-// as soon as `"translation"` begins streaming.
+// Incrementally extracts completed `context_meaning`, optional `in_sentence` + cleaned `sentence`,
+// and any in-progress decoded `translation` prefix (with zero raw bracket flicker) from a streaming
+// FastHoverTranslate JSON prefix.
+struct FastTranslateStreamState {
+    std::string contextMeaning;
+    bool hasInSentence = false;
+    bool inSentence = true;
+    HighlightedText cleanedSentence;
+    HighlightedText partialTranslation;
+};
+bool tryExtractStreamingFastTranslateProgress(const std::string& accumulatedJson,
+                                              const std::string& targetWord,
+                                              FastTranslateStreamState& outState);
+bool tryExtractStreamingFastTranslateProgress(const std::string& accumulatedJson,
+                                              std::string& outContextMeaning,
+                                              HighlightedText& outPartialTranslation);
 bool tryExtractPartialFastTranslateJson(const std::string& accumulatedJson,
                                         std::string& outContextMeaning);
 
@@ -306,6 +322,7 @@ std::string formatDictGapHintForPrompt(const DictEntry* initialDict, const std::
                                        bool ocrLowConfidence = false,
                                        bool isStandaloneSearch = false);
 std::string sanitizeAiDictDef(const std::string& rawDef);
+std::string buildMarkedOcrExcerptBlock(const OcrHit& ocrHit, double ocrRelPos);
 std::string buildSourceHintLine(const AppConfig& cfg);
 std::string buildVisionUserPrompt(const std::string& lead,
                                   const std::string& visionScreenContextBlock,

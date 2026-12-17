@@ -173,6 +173,10 @@ BoxPickResult pickTokenInWordBox(const OcrWordBox& w, int cursorX,
                                  const ScriptPrefs& prefs, const WordExistsFn& isKnownWord);
 bool isSuspectLatinHallucination(const std::string& word, const OcrLineBox& line,
                                  const WordExistsFn& isKnownWord);
+void coalesceSameRowLineFragments(const std::vector<OcrLineBox>& rawLines,
+                                  int& ioBestLine, int& ioBestWord,
+                                  int& ioCjkSpanStart, int& ioCjkSpanEnd,
+                                  std::vector<OcrLineBox>& outLines);
 void extractParagraphAndSentence(const std::vector<OcrLineBox>& lines,
                                  int bestLine, int bestWord, int cjkSpanStart, int cjkSpanEnd,
                                  bool groupedCjk, int cursorX, int cursorY,

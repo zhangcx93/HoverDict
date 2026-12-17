@@ -87,6 +87,7 @@ bool looksLikeMojibakeToken(const std::string& rawToken) {
     }
 
     int asciiLetters = 0, asciiUpperCount = 0, asciiLowerCount = 0, upperRuns = 0;
+    int curLowerRun = 0, maxLowerRun = 0;
     int digits = 0, lettersAfterLastDigit = 0, latinAccented = 0, rareAccented = 0;
     int nonAsciiMiscSymbols = 0, weirdInternalSymbols = 0, internalPunct = 0;
     int lowerToUpper = 0, upperRunToLowerAfterWeird = 0, consecutiveUpperAfterWeird = 0;
@@ -110,6 +111,7 @@ bool looksLikeMojibakeToken(const std::string& rawToken) {
             if (digits > 0) ++lettersAfterLastDigit;
             if (isAsciiUpper(static_cast<char>(cp))) {
                 ++asciiUpperCount;
+                curLowerRun = 0;
                 if (hasInteriorDigit) hasUpperAfterInteriorDigit = true;
                 if (!inUpperRun) { ++upperRuns; inUpperRun = true; }
                 if (prevWasLower) ++lowerToUpper;
@@ -117,12 +119,14 @@ bool looksLikeMojibakeToken(const std::string& rawToken) {
                 if (sawWeirdSym) ++consecutiveUpperAfterWeird;
             } else {
                 ++asciiLowerCount;
+                maxLowerRun = std::max(maxLowerRun, ++curLowerRun);
                 inUpperRun = false;
                 if (sawWeirdSym && consecutiveUpperAfterWeird >= 2) ++upperRunToLowerAfterWeird;
                 consecutiveUpperAfterWeird = 0;
                 prevWasLower = true;
             }
         } else if (isLatinExtendedLetterCp(cp)) {
+            curLowerRun = 0;
             ++latinAccented;
             if (digits > 0) ++lettersAfterLastDigit;
             if (isRareMojibakeDiacritic(cp)) ++rareAccented;
@@ -136,6 +140,7 @@ bool looksLikeMojibakeToken(const std::string& rawToken) {
             }
             consecutiveUpperAfterWeird = 0;
         } else {
+            curLowerRun = 0;
             inUpperRun = false; prevWasLower = false; consecutiveUpperAfterWeird = 0;
             if (cp < 0x80 && isAsciiDigit(static_cast<char>(cp))) {
                 ++digits;
@@ -158,7 +163,7 @@ bool looksLikeMojibakeToken(const std::string& rawToken) {
     if (latinAccented >= 1 && lowerToUpper >= 1) return true;
     if (nonAsciiMiscSymbols >= 2 && (asciiLetters >= 1 || digits >= 1)) return true;
     if (weirdInternalSymbols >= 1 && upperRunToLowerAfterWeird >= 1) return true;
-    if (hasInteriorDigit && !hasHyphenOrUnderscore && hasUpperAfterInteriorDigit) {
+    if (hasInteriorDigit && !hasHyphenOrUnderscore && hasUpperAfterInteriorDigit && maxLowerRun < 4) {
         if (asciiLetters >= 3 && lowerToUpper >= 2) return true;
         if (asciiLowerCount >= 1 && asciiUpperCount >= 2 && upperRuns >= 2 &&
             lettersAfterLastDigit >= 1 && lettersAfterLastDigit <= 3) return true;
@@ -303,6 +308,62 @@ OcrHit chooseBetterOcrHit(const OcrHit& primaryHit, const OcrHit& secondaryHit,
             countUtf8Codepoints(secondaryHit.word) >= 3 && !sGarbSent) return secondaryHit;
     }
     return primaryHit;
+}
+
+bool hasSuspiciousOcrSentenceBoundary(const OcrHit& hit) {
+    if (!hit.hasSentenceContext || hit.sentence.empty()) return false;
+    if (hit.sentenceTruncated) return true;
+
+    const std::string s = trimAscii(!hit.paragraphContext.empty() ? hit.paragraphContext : hit.sentence);
+    if (s.empty()) return false;
+
+    // 1) Unbalanced parentheses or brackets across the captured OCR block (e.g. "... ratio ( o." or
+    //    "truncated / salvaged JSON) plus ..." when the opening/closing line was physically clipped)
+    int paren = 0, square = 0, fullParen = 0, fullBracket = 0;
+    for (size_t pos = 0; pos < s.size(); ) {
+        const size_t b0 = pos;
+        const uint32_t cp = decodeUtf8Codepoint(s, pos);
+        if (cp == '(') ++paren;
+        else if (cp == ')') {
+            if (paren == 0 && b0 >= 1 && b0 <= 2 &&
+                (isAsciiDigit(s[0]) || (b0 == 1 && isAsciiAlpha(s[0]))) &&
+                pos < s.size() && s[pos] == ' ') {
+                continue;
+            }
+            if (--paren < 0) return true;
+        } else if (cp == '[') ++square;
+        else if (cp == ']') { if (--square < 0) return true; }
+        else if (cp == 0xFF08) ++fullParen;
+        else if (cp == 0xFF09) { if (--fullParen < 0) return true; }
+        else if (cp == 0x3010) ++fullBracket;
+        else if (cp == 0x3011) { if (--fullBracket < 0) return true; }
+    }
+    if (paren != 0 || square != 0 || fullParen != 0 || fullBracket != 0) return true;
+
+    // 2) Dangling leading or trailing operators/connectors on the captured block
+    const char firstCh = s.front();
+    if (firstCh == ')' || firstCh == ']' || firstCh == '}' || firstCh == ',' ||
+        firstCh == ';' || firstCh == ':' || firstCh == '/') return true;
+
+    const char lastCh = s.back();
+    if (lastCh == '(' || lastCh == '[' || lastCh == '{' || lastCh == ',' ||
+        lastCh == ';' || lastCh == ':' || lastCh == '/' || lastCh == '+') return true;
+    if (s.size() >= 3 &&
+        ((static_cast<unsigned char>(s[s.size() - 3]) == 0xE2 &&
+          static_cast<unsigned char>(s[s.size() - 2]) == 0x86 &&
+          static_cast<unsigned char>(s[s.size() - 1]) == 0x92) || // →
+         (static_cast<unsigned char>(s[s.size() - 3]) == 0xE2 &&
+          static_cast<unsigned char>(s[s.size() - 2]) == 0x80 &&
+          static_cast<unsigned char>(s[s.size() - 1]) == 0x94))) { // —
+        return true;
+    }
+
+    // 3) Dangling single-letter lowercase OCR fragment + '.' at end (e.g. "( o.", " l.")
+    if (lastCh == '.' && s.size() >= 3 && isAsciiLower(s[s.size() - 2])) {
+        char before = s[s.size() - 3];
+        if (before == ' ' || before == '(' || before == '[') return true;
+    }
+    return false;
 }
 
 } // namespace hoverdict

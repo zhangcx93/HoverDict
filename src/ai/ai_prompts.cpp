@@ -4,6 +4,8 @@
 #include "dict/phonetic_utils.h"
 #include "ocr/sentence_extractor.h"
 
+#include <algorithm>
+
 namespace hoverdict {
 
 namespace {
@@ -275,6 +277,24 @@ std::string formatDictGapHintForPrompt(const DictEntry* initialDict, const std::
            "\" (leave dict_def=\"\" unless you correct \"word\" to a different term).";
 }
 
+std::string buildMarkedOcrExcerptBlock(const OcrHit& ocrHit, double ocrRelPos) {
+    const std::string& rawBlock = !ocrHit.paragraphContext.empty()
+        ? ocrHit.paragraphContext
+        : (!ocrHit.sentenceLines.empty() ? ocrHit.sentenceLines : ocrHit.sentence);
+    double blockRelPos = ocrRelPos;
+    if (!ocrHit.paragraphContext.empty() && !ocrHit.sentence.empty() &&
+        ocrHit.wordOffsetInSentence < ocrHit.sentence.size()) {
+        std::string flatBlock = collapseSpacesUtf8(rawBlock, true);
+        std::string flatSent = collapseSpacesUtf8(ocrHit.sentence, true);
+        size_t sub = flatBlock.find(flatSent);
+        if (sub != std::string::npos && !flatBlock.empty()) {
+            double approxOff = static_cast<double>(sub) + ocrRelPos * static_cast<double>(flatSent.size());
+            blockRelPos = std::clamp(approxOff / static_cast<double>(flatBlock.size()), 0.0, 1.0);
+        }
+    }
+    return wrapWordWithBrackets(rawBlock, ocrHit.word, blockRelPos);
+}
+
 std::string buildSourceHintLine(const AppConfig& cfg) {
     return "User commonly reads " + formatSourceLanguagesForPrompt(cfg.sourceLanguages) +
            " (soft hint only — the text at the red ring may be in ANY language such as English, Chinese, Turkish, Arabic, Japanese, etc., or mixed languages, or surrounded by code/math formulas).";
@@ -301,7 +321,9 @@ std::string buildVisionUserPrompt(const std::string& lead,
                     out += "\nNote: local OCR truncated the sentence boundary — read the FULL complete sentence containing the hovered word directly from the screenshot pixels.";
                 }
             } else {
-                const std::string& draftSrc = !ocrHit.sentenceLines.empty() ? ocrHit.sentenceLines : ocrHit.sentence;
+                const std::string& draftSrc = !ocrHit.paragraphContext.empty()
+                    ? ocrHit.paragraphContext
+                    : (!ocrHit.sentenceLines.empty() ? ocrHit.sentenceLines : ocrHit.sentence);
                 out += "\nRough OCR draft excerpt (may include attached headings, metadata, UI chrome, or adjacent lines — trim to ONLY the real sentence):\n" + draftSrc;
             }
         }

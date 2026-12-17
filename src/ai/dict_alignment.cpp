@@ -108,7 +108,7 @@ void augmentWordAlignmentsWithDict(
     using namespace ai_detail;
     if (!dictLookup || sentence.text.empty() || translation.text.empty()) return;
 
-    const bool srcIsCjk = isCjkDominantUtf8(sentence.text);
+    const bool srcIsCjk = isUnspacedDominantUtf8(sentence.text);
     const bool tgtHasCjk = tokenHasCjkOrKana(translation.text);
     // Focus dictionary alignment on cross-script Latin -> CJK pairs where lexical gloss lookup
     // has high precision and near-zero false positives.

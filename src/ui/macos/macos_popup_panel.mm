@@ -984,7 +984,7 @@ struct MacPopupPresenter::Impl {
 
         CGFloat y = onlineStartBodyY + 10.0;
         const bool hasSentenceBlock = !ai.sentence.text.empty() || !ai.translation.text.empty();
-        const bool hasTranslation = !ai.translation.text.empty();
+        const bool hasTranslation = !ai.translation.text.empty() || (ai.isPartial && !ai.sentence.text.empty());
 
         aiHeaderBodyY = y;
         std::string hdr = trUtf8(uiLang, hasTranslation ? StrId::PopupAiHeader : StrId::PopupAiContextHeader);
@@ -1896,8 +1896,10 @@ void MacPopupPresenter::applyAiResult(uint64_t requestId, const AiExplainResult&
         }
         impl_->ai = ai;
         impl_->hasAi = ai.ok;
-        impl_->aiRevealProgress = upgradingFromPartial ? 1.0f : 0.0f;
-        impl_->aiRevealStartMs = platform::monotonicMs();
+        if (!upgradingFromPartial) {
+            impl_->aiRevealProgress = 0.0f;
+            impl_->aiRevealStartMs = platform::monotonicMs();
+        }
 
         impl_->buildOfflineLayouts();
         impl_->buildOnlineLayouts();

@@ -22,7 +22,8 @@ bool matchSuffixAt(const std::string& s, size_t endPos, const char* tok, size_t&
 }
 
 bool isNonCjkWordLetter(uint32_t cp) {
-    return isUnicodeLetterCp(cp) && !isCjkIdeographCp(cp) && !isKanaCp(cp) && !isHangulCp(cp);
+    return isUnicodeLetterCp(cp) && !isCjkIdeographCp(cp) && !isKanaCp(cp) &&
+           !isHangulCp(cp) && !isUnspacedBrahmicCp(cp);
 }
 
 bool isUnicodeWordCharBefore(const std::string& s, size_t bytePos) {
@@ -117,17 +118,17 @@ std::vector<TextSpan> findMappedSpans(const std::string& haystack,
     if (haystack.empty() || needle.empty()) return spans;
 
     const bool trMode = hasTurkishSpecificChars(haystack) || hasTurkishSpecificChars(needle);
-    const bool isCjk = ai_detail::tokenHasCjkOrKana(needle);
+    const bool isUnspaced = ai_detail::tokenHasUnspacedScript(needle);
 
     std::string foldedNeedle;
-    foldUtf8WithMap(needle, trMode, collapseSep, isCjk, foldedNeedle, nullptr, nullptr);
+    foldUtf8WithMap(needle, trMode, collapseSep, isUnspaced, foldedNeedle, nullptr, nullptr);
     if (foldedNeedle.empty()) return spans;
 
     std::string foldedHay;
     std::vector<size_t> origStarts, origEnds;
-    foldUtf8WithMap(haystack, trMode, collapseSep, isCjk, foldedHay, &origStarts, &origEnds);
+    foldUtf8WithMap(haystack, trMode, collapseSep, isUnspaced, foldedHay, &origStarts, &origEnds);
 
-    const bool checkBounds = wholeWord && !isCjk;
+    const bool checkBounds = wholeWord && !isUnspaced;
     const bool startDigit = (foldedNeedle.front() >= '0' && foldedNeedle.front() <= '9');
     const bool endDigit = (foldedNeedle.back() >= '0' && foldedNeedle.back() <= '9');
     size_t searchPos = 0;
@@ -251,6 +252,15 @@ bool tokenHasCjkOrKana(const std::string& s) {
     return false;
 }
 
+bool tokenHasUnspacedScript(const std::string& s) {
+    size_t pos = 0;
+    while (pos < s.size()) {
+        uint32_t cp = decodeUtf8Codepoint(s, pos);
+        if (isCjkIdeographCp(cp) || isKanaCp(cp) || isUnspacedBrahmicCp(cp)) return true;
+    }
+    return false;
+}
+
 bool isFlexibleSeparatorCp(uint32_t cp) {
     return cp <= 0x20 || cp == 0x00A0 || cp == 0x3000 ||
            cp == '-' || cp == 0x2010 || cp == 0x2011 || cp == 0x2012 ||
@@ -298,7 +308,7 @@ bool findFlexibleSpanInText(const std::string& haystack,
                             double preferredRelPos,
                             TextSpan& outSpan) {
     if (haystack.empty() || needle.empty()) return false;
-    const bool isCjk = tokenHasCjkOrKana(needle);
+    const bool isCjk = tokenHasUnspacedScript(needle);
 
     size_t s = 0, l = 0;
     if (findWordSpanUnicode(haystack, needle, !isCjk, s, l, preferredRelPos)) {
@@ -324,7 +334,7 @@ std::vector<TextSpan> findAllFlexibleSpans(const std::string& haystack,
     std::vector<TextSpan> spans;
     if (haystack.empty() || needle.empty()) return spans;
 
-    const bool isCjk = tokenHasCjkOrKana(needle);
+    const bool isCjk = tokenHasUnspacedScript(needle);
 
     // Pass 1: Exact Unicode match (whole-word for non-CJK, substring for CJK/Kana)
     spans = findMappedSpans(haystack, needle, !isCjk, false);
@@ -555,7 +565,7 @@ HighlightedText highlightWordInSentence(const std::string& sentence,
         if (ai_detail::findWordSpanUnicode(sentence, cleanW, false, pS, pL, preferredRelPos) &&
             (pS == 0 || !isUnicodeWordCharBefore(sentence, pS))) {
             size_t end = pS + pL;
-            if (!ai_detail::tokenHasCjkOrKana(cleanW)) {
+            if (!ai_detail::tokenHasUnspacedScript(cleanW)) {
                 while (end < sentence.size() && isUnicodeWordCharAt(sentence, end)) {
                     decodeUtf8Codepoint(sentence, end);
                 }

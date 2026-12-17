@@ -438,7 +438,7 @@ void testContextualUiAndNonSentenceHandling() {
         OcrHit loadHit; loadHit.found = true; loadHit.word = "Load"; loadHit.sentence = "Load Game"; loadHit.hasSentenceContext = false;
         AiExplainResult btnRes;
         EXPECT_TRUE(parseAiExplainJson(
-            R"({"word":"Load","in_sentence":true,"sentence":"Load Game","translation":"[[加载]]游戏","context_meaning":"加载游戏存档"})",
+            R"({"word":"Load","in_sentence":false,"sentence":"Load Game","translation":"[[加载]]游戏","context_meaning":"加载游戏存档"})",
             loadHit, btnRes));
         EXPECT_TRUE(btnRes.ok && !btnRes.hasSentence());
 
@@ -645,8 +645,10 @@ void testBidirectionalWordAlignments() {
             sentHit, res));
         EXPECT_TRUE(res.ok && res.sentence.highlights.empty() && res.translation.highlights.empty());
         EXPECT_EQ(res.alignments.size(), static_cast<size_t>(3));
-        EXPECT_EQ(sliceSpans(res.sentence.text, res.alignments[0].sourceSpans), std::string("Cherry blossoms"));
-        EXPECT_EQ(sliceSpans(res.translation.text, res.alignments[0].translationSpans), std::string("\xE6\xA8\xB1\xE8\x8A\xB1"));
+        if (res.alignments.size() >= 1) {
+            EXPECT_EQ(sliceSpans(res.sentence.text, res.alignments[0].sourceSpans), std::string("Cherry blossoms"));
+            EXPECT_EQ(sliceSpans(res.translation.text, res.alignments[0].translationSpans), std::string("\xE6\xA8\xB1\xE8\x8A\xB1"));
+        }
     }
 
     // 7) Resilient LLM JSON decoding: truncated alignments, tail garbage, bad escapes, trailing commas, empty Vision

@@ -333,7 +333,7 @@ void refineVlmLookAlikeWithGlyphMatcher(const CjkGlyphMatcher* matcher,
 
     if (!aiRes.sentence.text.empty()) {
         std::string fixedSent = replaceSubstrAll(aiRes.sentence.text, suspectedChar, cjkMatch.topCharUtf8);
-        if (textLooksLikeSentenceContext(fixedSent, lockedHit.word, false)) {
+        if (!isBareSingleWordEcho(fixedSent, lockedHit.word)) {
             lockedHit.sentence = std::move(fixedSent);
             lockedHit.hasSentenceContext = true;
         }
@@ -463,7 +463,7 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
                     bool hasInSent = vo.has("in_sentence") && vo.get("in_sentence").isBool();
                     std::string plainS = trimAscii(parseHighlightMarkers(s).text);
                     bool modelInSent = hasInSent ? vo.get("in_sentence").asBool(true) : !plainS.empty();
-                    if (!modelInSent || plainS.empty() || !textLooksLikeSentenceContext(plainS, refined.word, false)) {
+                    if (!modelInSent || plainS.empty() || isBareSingleWordEcho(plainS, refined.word)) {
                         stage1InSentence = false;
                         refined.sentence.clear();
                     } else {
@@ -490,7 +490,8 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
 
         const std::string plainRefinedSentence = trimAscii(parseHighlightMarkers(refined.sentence).text);
         const bool hasRealSentence = stage1InSentence && !plainRefinedSentence.empty() &&
-                                     textLooksLikeSentenceContext(plainRefinedSentence, refined.word, false);
+                                     (stage1Succeeded ? !isBareSingleWordEcho(plainRefinedSentence, refined.word)
+                                                      : textLooksLikeSentenceContext(plainRefinedSentence, refined.word, false));
         if (!hasRealSentence && stage1Succeeded && !stage1ContextMeaning.empty()) {
             res.ok = true;
             res.word = refined.word;
@@ -641,13 +642,12 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
                     : buildCloudHoverSystemPrompt(targetLang, false, sourceHintLine, dictGapRule, hoverExamples, includeInlineAlign);
                 userPrompt = "Target word: " + ocrHit.word;
                 if (ocrHasSafeSentence) {
-                    const bool useParaCtx = hasSuspiciousOcrSentenceBoundary(ocrHit) && !ocrHit.paragraphContext.empty();
-                    const bool hasLineBreaks = !useParaCtx && !ocrHit.sentenceLines.empty();
-                    const std::string& draftSrc = useParaCtx ? ocrHit.paragraphContext : (hasLineBreaks ? ocrHit.sentenceLines : ocrHit.sentence);
+                    const std::string markedBlock = buildMarkedOcrExcerptBlock(ocrHit, ocrRelPos);
+                    const bool hasLineBreaks = (markedBlock.find('\n') != std::string::npos);
                     userPrompt += hasLineBreaks
-                        ? "\nOCR excerpt (rough capture with screen line breaks; trim any attached headings, author/@handle/timestamp metadata, UI chrome/counts, or unrelated lines to isolate ONLY the true sentence):\n"
-                        : "\nOCR excerpt (rough capture; trim any attached headings, author/@handle/timestamp metadata, UI chrome/counts, or unrelated fragments to isolate ONLY the true sentence):\n";
-                    userPrompt += wrapWordWithBrackets(draftSrc, ocrHit.word, ocrRelPos);
+                        ? "\nOCR excerpt (rough capture with screen line breaks; trim any attached headings, author/@handle/timestamp metadata, UI banners/buttons/counts, or adjacent unrelated sentences/lines to isolate ONLY the single true sentence):\n"
+                        : "\nOCR excerpt (rough capture; trim any attached headings, author/@handle/timestamp metadata, UI banners/buttons/counts, or unrelated fragments to isolate ONLY the single true sentence):\n";
+                    userPrompt += markedBlock;
                 } else {
                     userPrompt += "\nContext type: Standalone UI label / menu / icon / heading (not in a sentence — set in_sentence=false and leave sentence/translation empty).";
                 }

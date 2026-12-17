@@ -19,6 +19,9 @@
 #include "ui/theme_tokens.h"
 #include "ui/typography.h"
 #include "ui/word_highlight_core.h"
+#ifdef _WIN32
+#include "platform/win/win32_window_utils.h"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -1419,4 +1422,70 @@ void testLlmFallbackWordLocatorAndHighlightUpdate() {
         EXPECT_EQ(fp16BitsToSrgb8(0x3C00u), static_cast<uint8_t>(255)); // +1.0
         EXPECT_EQ(fp16BitsToSrgb8(0x4400u), static_cast<uint8_t>(255)); // +4.0 HDR shoulder
     }
+
+#ifdef _WIN32
+    // 7) System wheel-scroll distance math (SPI_GETWHEELSCROLLLINES / WHEEL_PAGESCROLL / precision deltas)
+    //    and VsyncFramePacer VBlank tick delivery & deterministic shutdown
+    {
+        auto nearF = [](float a, float b) { return std::fabs(a - b) < 0.001f; };
+        EXPECT_TRUE(nearF(platform::win32::computeWheelScrollStepDip(120, 21.0f, 321.0f, 3u), 63.0f));
+        EXPECT_TRUE(nearF(platform::win32::computeWheelScrollStepDip(-120, 21.0f, 321.0f, 3u), -63.0f));
+        EXPECT_TRUE(nearF(platform::win32::computeWheelScrollStepDip(120, 21.0f, 321.0f, 6u), 126.0f));
+        EXPECT_TRUE(nearF(platform::win32::computeWheelScrollStepDip(120, 21.0f, 321.0f, 0u), 0.0f));
+        EXPECT_TRUE(nearF(platform::win32::computeWheelScrollStepDip(0, 21.0f, 321.0f, 3u), 0.0f));
+        EXPECT_TRUE(nearF(platform::win32::computeWheelScrollStepDip(120, 21.0f, 321.0f, WHEEL_PAGESCROLL), 300.0f));
+        EXPECT_TRUE(nearF(platform::win32::computeWheelScrollStepDip(15, 21.0f, 321.0f, 3u), 7.875f));
+
+        const uint32_t hz = platform::win32::queryMonitorRefreshHzAtPoint({ 0, 0 });
+        EXPECT_TRUE(hz >= 30u && hz <= 500u);
+
+        constexpr UINT kTestVsyncMsg = WM_APP + 77;
+        HWND msgWnd = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, GetModuleHandleW(nullptr), nullptr);
+        EXPECT_TRUE(msgWnd != nullptr);
+        if (msgWnd) {
+            platform::win32::VsyncFramePacer pacer;
+            EXPECT_TRUE(pacer.start(msgWnd, kTestVsyncMsg));
+            pacer.updateTargetMonitorAt({ 0, 0 });
+            EXPECT_TRUE(!pacer.isActive());
+
+            // Single-frame request while inactive delivers exactly one coalesced VBlank tick
+            pacer.requestSingleFrame();
+            int singleTicks = 0;
+            const uint64_t t0 = GetTickCount64();
+            while (GetTickCount64() - t0 < 500ULL && singleTicks == 0) {
+                MSG m{};
+                while (PeekMessageW(&m, msgWnd, 0, 0, PM_REMOVE)) {
+                    if (m.message == kTestVsyncMsg) {
+                        pacer.acknowledgeTick();
+                        ++singleTicks;
+                    }
+                }
+                if (singleTicks == 0) Sleep(2);
+            }
+            EXPECT_EQ(singleTicks, 1);
+
+            // Continuous active pacing delivers sequential VBlank ticks cleanly
+            pacer.setActive(true);
+            EXPECT_TRUE(pacer.isActive());
+            int activeTicks = 0;
+            const uint64_t t1 = GetTickCount64();
+            while (GetTickCount64() - t1 < 600ULL && activeTicks < 3) {
+                MSG m{};
+                while (PeekMessageW(&m, msgWnd, 0, 0, PM_REMOVE)) {
+                    if (m.message == kTestVsyncMsg) {
+                        pacer.acknowledgeTick();
+                        ++activeTicks;
+                    }
+                }
+                if (activeTicks < 3) Sleep(2);
+            }
+            EXPECT_TRUE(activeTicks >= 3);
+
+            pacer.setActive(false);
+            EXPECT_TRUE(!pacer.isActive());
+            pacer.shutdown();
+            DestroyWindow(msgWnd);
+        }
+    }
+#endif
 }

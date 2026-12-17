@@ -290,6 +290,125 @@ void testSentenceExtraction() {
         cleanNumList.sentence = "1) She remained resilient (even after setbacks).";
         EXPECT_TRUE(!hasSuspiciousOcrSentenceBoundary(cleanNumList));
     }
+
+    // Regression: Parenthetical period + abbreviations ("In Physics (esp. in fluid mech.) we're trying...")
+    {
+        std::vector<OcrLineBox> physLines = {
+            { "In Physics (esp. in fluid mech.) we're trying to model details", {
+                { "In", { 100, 100, 118, 120 } }, { "Physics", { 125, 100, 185, 120 } },
+                { "(esp.", { 192, 100, 232, 120 } }, { "in", { 239, 100, 255, 120 } },
+                { "fluid", { 262, 100, 298, 120 } }, { "mech.)", { 305, 100, 358, 120 } },
+                { "we're", { 365, 100, 408, 120 } }, { "trying", { 415, 100, 462, 120 } },
+                { "to", { 469, 100, 486, 120 } }, { "model", { 493, 100, 542, 120 } },
+                { "details", { 549, 100, 602, 120 } }
+            }, { 100, 100, 602, 120 } },
+            { "such as turbulences, vortices, correct spectra/phases.", {
+                { "such", { 100, 126, 136, 146 } }, { "as", { 143, 126, 162, 146 } },
+                { "turbulences,", { 169, 126, 268, 146 } }, { "vortices,", { 275, 126, 342, 146 } },
+                { "correct", { 349, 126, 405, 146 } }, { "spectra/phases.", { 412, 126, 535, 146 } }
+            }, { 100, 126, 535, 146 } }
+        };
+        OcrHit vHit = extractHoveredWordAndSentence(physLines, 305, 136, 96);
+        EXPECT_TRUE(vHit.found && vHit.hasSentenceContext);
+        EXPECT_EQ(vHit.word, std::string("vortices"));
+        EXPECT_EQ(vHit.sentence, std::string("In Physics (esp. in fluid mech.) we're trying to model details such as turbulences, vortices, correct spectra/phases."));
+        EXPECT_TRUE(!hasSuspiciousOcrSentenceBoundary(vHit));
+    }
+
+    // Regression: Spatial multi-line paragraphContext preserves screen '\n' line breaks for LLM semantic cleanup,
+    // while geometric punctuation/ellipsis boundaries split distinct sentences without hardcoded UI phrase lists.
+    {
+        std::vector<OcrLineBox> tearedFeed = {
+            { "Alenky @AlenkyNew", {
+                { "Alenky", { 100, 72, 160, 92 } }, { "@AlenkyNew", { 168, 72, 275, 92 } }
+            }, { 100, 72, 275, 92 } },
+            { "O Translated from Russian Show original", {
+                { "O", { 100, 100, 114, 118 } }, { "Translated", { 122, 100, 204, 118 } },
+                { "from", { 210, 100, 246, 118 } }, { "Russian", { 252, 100, 312, 118 } },
+                { "Show", { 320, 100, 362, 118 } }, { "original", { 368, 100, 428, 118 } }
+            }, { 100, 100, 428, 118 } },
+            { "I teared up...", {
+                { "I", { 100, 126, 108, 146 } }, { "teared", { 115, 126, 172, 146 } },
+                { "up...", { 179, 126, 218, 146 } }
+            }, { 100, 126, 218, 146 } },
+            { "This is literally a test of how well-off you are", {
+                { "This", { 100, 152, 135, 172 } }, { "is", { 142, 152, 156, 172 } },
+                { "literally", { 163, 152, 224, 172 } }, { "a", { 231, 152, 242, 172 } },
+                { "test", { 249, 152, 282, 172 } }, { "of", { 289, 152, 306, 172 } },
+                { "how", { 313, 152, 346, 172 } }, { "well-off", { 353, 152, 418, 172 } },
+                { "you", { 425, 152, 455, 172 } }, { "are", { 462, 152, 490, 172 } }
+            }, { 100, 152, 490, 172 } }
+        };
+        OcrHit tearHit = extractHoveredWordAndSentence(tearedFeed, 140, 136, 96);
+        EXPECT_TRUE(tearHit.found && tearHit.hasSentenceContext);
+        EXPECT_EQ(tearHit.word, std::string("teared"));
+        EXPECT_TRUE(tearHit.paragraphContext.find('\n') != std::string::npos);
+        EXPECT_TRUE(tearHit.paragraphContext.find("I teared up...") != std::string::npos);
+        EXPECT_TRUE(tearHit.sentence.find("This is literally") == std::string::npos);
+        EXPECT_TRUE(!hasSuspiciousOcrSentenceBoundary(tearHit));
+        EXPECT_TRUE(!textLooksLikeSentenceContext("Save As...", "Save"));
+        EXPECT_TRUE(!textLooksLikeSentenceContext("Open Recent File...", "Recent"));
+
+        OcrHit wellHit = extractHoveredWordAndSentence(tearedFeed, 380, 162, 96);
+        EXPECT_TRUE(wellHit.found && wellHit.hasSentenceContext);
+        EXPECT_EQ(wellHit.word, std::string("well-off"));
+        EXPECT_EQ(wellHit.sentence, std::string("This is literally a test of how well-off you are"));
+
+        // Mid-sentence ellipsis followed by lowercase continuation must stay intact
+        std::vector<OcrLineBox> midEllipsis = {
+            { "He paused... and then smiled quietly.", {
+                { "He", { 100, 100, 122, 120 } }, { "paused...", { 129, 100, 202, 120 } },
+                { "and", { 210, 100, 240, 120 } }, { "then", { 247, 100, 282, 120 } },
+                { "smiled", { 289, 100, 342, 120 } }, { "quietly.", { 349, 100, 412, 120 } }
+            }, { 100, 100, 412, 120 } }
+        };
+        EXPECT_EQ(extractHoveredWordAndSentence(midEllipsis, 315, 110, 96).sentence,
+                  std::string("He paused... and then smiled quietly."));
+
+        std::vector<OcrLineBox> realTranslatedProse = {
+            { "Translated from Russian, the novel became a classic.", {
+                { "Translated", { 100, 100, 182, 120 } }, { "from", { 189, 100, 224, 120 } },
+                { "Russian,", { 231, 100, 296, 120 } }, { "the", { 303, 100, 330, 120 } },
+                { "novel", { 337, 100, 380, 120 } }, { "became", { 387, 100, 448, 120 } },
+                { "a", { 455, 100, 466, 120 } }, { "classic.", { 473, 100, 532, 120 } }
+            }, { 100, 100, 532, 120 } }
+        };
+        EXPECT_EQ(extractHoveredWordAndSentence(realTranslatedProse, 355, 110, 96).sentence,
+                  std::string("Translated from Russian, the novel became a classic."));
+    }
+
+    // Regression: Horizontal same-row OcrLineBox fragmentation across inline `code` pills & camelCase 'l'->'1'
+    {
+        EXPECT_TRUE(!looksLikeMojibakeToken("queryOver1ayWindowIds()"));
+        EXPECT_TRUE(!looksLikeMojibakeToken("runSmartC1oudHoverPipe1ine"));
+        EXPECT_TRUE(!looksLikeMojibakeToken("WinHttpGetDefau1tProxyConfiguration"));
+
+        std::vector<OcrLineBox> splitRowLines = {
+            { "Compounding Timeout Multiplication:", {
+                { "Compounding", { 100, 100, 205, 120 } }, { "Timeout", { 212, 100, 275, 120 } },
+                { "Multiplication:", { 282, 100, 395, 120 } }
+            }, { 100, 100, 395, 120 } },
+            { "executeChatComp1etionStream", {
+                { "executeChatComp1etionStream", { 406, 99, 625, 121 } }
+            }, { 406, 99, 625, 121 } },
+            { "previously passed 100% of budgetMs into", {
+                { "previously", { 636, 100, 712, 120 } }, { "passed", { 719, 100, 772, 120 } },
+                { "100%", { 779, 100, 818, 120 } }, { "of", { 825, 100, 842, 120 } },
+                { "budgetMs", { 849, 100, 922, 120 } }, { "into", { 929, 100, 960, 120 } }
+            }, { 636, 100, 960, 120 } },
+            { "fallback, 4xx downgrade, and thinking-truncation retry.", {
+                { "fallback,", { 100, 128, 172, 148 } }, { "4xx", { 179, 128, 208, 148 } },
+                { "downgrade,", { 215, 128, 305, 148 } }, { "and", { 312, 128, 342, 148 } },
+                { "thinking-truncation", { 349, 128, 502, 148 } }, { "retry.", { 509, 128, 558, 148 } }
+            }, { 100, 128, 558, 148 } }
+        };
+        OcrHit multHit = extractHoveredWordAndSentence(splitRowLines, 330, 110, 96);
+        EXPECT_TRUE(multHit.found && multHit.hasSentenceContext);
+        EXPECT_EQ(multHit.word, std::string("Multiplication"));
+        EXPECT_EQ(multHit.sentence, std::string(
+            "Compounding Timeout Multiplication: executeChatComp1etionStream previously passed 100% of budgetMs into "
+            "fallback, 4xx downgrade, and thinking-truncation retry."));
+    }
 }
 
 void testMixedCjkOcrAndHoverPrecision() {

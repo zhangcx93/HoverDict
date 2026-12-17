@@ -63,7 +63,8 @@ uint32_t parseSampleRateFromMime(const std::string& mime, uint32_t fallback = 24
 
 bool isEnglishAccentApplicable(const std::string& text) {
     const ScriptCounts sc = countScriptsUtf8(text);
-    if (sc.cjk > 0 || sc.kana > 0 || sc.hangul > 0 || sc.cyrillic > 0 || sc.arabic > 0 || sc.greek > 0) {
+    if (sc.cjk > 0 || sc.kana > 0 || sc.hangul > 0 || sc.cyrillic > 0 || sc.arabic > 0 ||
+        sc.greek > 0 || sc.unspacedBrahmic > 0 || sc.otherAlpha > 0) {
         return false;
     }
     if (hasTurkishSpecificChars(text)) return false;

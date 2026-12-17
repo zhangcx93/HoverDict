@@ -18,41 +18,32 @@ using namespace ai_detail;
 
 class EndpointCapCache {
 public:
-    static EndpointCapCache& instance() {
-        static EndpointCapCache s;
-        return s;
-    }
-
+    static EndpointCapCache& instance() { static EndpointCapCache s; return s; }
     EndpointCapFlags get(const std::string& key) {
         std::lock_guard<std::mutex> lock(mu_);
         auto it = map_.find(key);
         return (it != map_.end()) ? it->second : EndpointCapFlags{};
     }
-
     template <typename Fn>
     void mutate(const std::string& key, Fn&& fn) {
         std::lock_guard<std::mutex> lock(mu_);
         if (map_.size() >= 64) map_.clear();
         fn(map_[key]);
     }
-
     void markConfirmedOllama(const std::string& base) {
         std::lock_guard<std::mutex> lock(mu_);
         if (confirmedOllamaBases_.size() >= 32) confirmedOllamaBases_.clear();
         confirmedOllamaBases_.insert(base);
     }
-
     bool isConfirmedOllama(const std::string& base) {
         std::lock_guard<std::mutex> lock(mu_);
         return confirmedOllamaBases_.find(base) != confirmedOllamaBases_.end();
     }
-
     void clear() {
         std::lock_guard<std::mutex> lock(mu_);
         map_.clear();
         confirmedOllamaBases_.clear();
     }
-
 private:
     std::mutex mu_;
     std::unordered_map<std::string, EndpointCapFlags> map_;
@@ -108,7 +99,10 @@ const SchemaSpec* getSchemaSpec(AiJsonSchemaKind kind) {
         { "alignments", SchemaFieldType::AlignmentArray }
     };
     static constexpr SchemaFieldSpec kFastHoverTransFields[] = {
-        { "context_meaning", SchemaFieldType::String }, { "translation", SchemaFieldType::String },
+        { "context_meaning", SchemaFieldType::String },
+        { "in_sentence", SchemaFieldType::Boolean },
+        { "sentence", SchemaFieldType::String },
+        { "translation", SchemaFieldType::String },
         { "highlight_in_translation", SchemaFieldType::String }
     };
     static constexpr SchemaFieldSpec kAlignFields[] = { { "a", SchemaFieldType::AlignmentArray } };

@@ -3,6 +3,7 @@
 #include "app/ui_presenters.h"
 #include "common/i18n.h"
 #include "common/types.h"
+#include "platform/win/win32_window_utils.h"
 #include "ui/win/d2d_surface.h"
 #include "ui/win/dict_card_primitives.h"
 #include "ui/popup_layout.h"
@@ -114,7 +115,11 @@ private:
     void toggleDictBlockExpand(size_t blockIndex);
     void startAnimTimer();
     void stopAnimTimer();
+    void requestVsyncRepaint();
     void tickAnimation();
+    float scrollConvergenceEpsDip() const;
+    bool isActivelyScrolling() const;
+    void updateHoverStateAtClientPt(int clientX, int clientY, bool scheduleRepaint);
     float cardTopLocalDip() const;
 
     // Implemented in popup_render.cpp
@@ -173,6 +178,7 @@ private:
     float fadeAlpha_ = 0.0f;
     std::chrono::steady_clock::time_point showTime_;
     float scrollY_ = 0.0f, targetScrollY_ = 0.0f, maxScrollY_ = 0.0f, scrollCueAlpha_ = 0.0f;
+    float scrollSmoothRate_ = 22.0f;
     float shimmerPhase_ = 0.0f, speakPulse_ = 0.0f;
     SpeakerController speaker_;
     bool copiedToastActive_ = false;
@@ -186,8 +192,12 @@ private:
     bool hoverHeadword_ = false, hoverLemma_ = false, hoverPin_ = false;
     int hoveredToggleBlock_ = -1;
     bool trackingMouseLeave_ = false;
+    bool hasCursorClientPt_ = false;
+    POINT lastCursorClientPt_{};
     ui::SentenceWordHover sentenceHover_{};
 
+    platform::win32::VsyncFramePacer vsyncPacer_;
+    bool vsyncReady_ = false;
     bool animTimerRunning_ = false;
     std::chrono::steady_clock::time_point lastTick_;
 

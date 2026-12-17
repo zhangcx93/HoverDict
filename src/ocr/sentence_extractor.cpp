@@ -1,9 +1,143 @@
 #include "ocr/ocr_internal.h"
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 
 namespace hoverdict {
+
+namespace ocr_detail {
+
+// Purely geometric row coalescing: rejoins horizontal `OcrLineBox` segments that OCR split across
+// inline `code` spans, font changes, or formulas on the same visual baseline, without crossing
+// multi-column gutters or sidebars.
+void coalesceSameRowLineFragments(const std::vector<OcrLineBox>& rawLines,
+                                  int& ioBestLine, int& ioBestWord,
+                                  int& ioCjkSpanStart, int& ioCjkSpanEnd,
+                                  std::vector<OcrLineBox>& outLines) {
+    if (rawLines.size() <= 1) {
+        outLines = rawLines;
+        return;
+    }
+
+    const int n = static_cast<int>(rawLines.size());
+    std::vector<bool> unmergeable(n, false);
+    for (int i = 0; i < n; ++i) {
+        unmergeable[i] = rawLines[i].words.empty() || isGarbledOcrLine(rawLines[i]);
+    }
+
+    std::vector<int> order(n);
+    for (int i = 0; i < n; ++i) order[i] = i;
+    std::sort(order.begin(), order.end(), [&](int a, int b) {
+        const RectI& ra = rawLines[a].screenRect;
+        const RectI& rb = rawLines[b].screenRect;
+        int cyA = (ra.top + ra.bottom) / 2;
+        int cyB = (rb.top + rb.bottom) / 2;
+        int minH = std::max(8, std::min(ra.height(), rb.height()));
+        return (std::abs(cyA - cyB) > minH / 2) ? (cyA < cyB) : (ra.left < rb.left);
+    });
+
+    std::vector<std::vector<int>> groups;
+    groups.reserve(n);
+
+    for (int idx : order) {
+        if (unmergeable[idx]) {
+            groups.push_back({ idx });
+            continue;
+        }
+        const RectI& R = rawLines[idx].screenRect;
+        const int hR = std::max(8, R.height());
+        int attachGroup = -1;
+
+        for (int gi = static_cast<int>(groups.size()) - 1; gi >= 0; --gi) {
+            const int lastIdx = groups[gi].back();
+            if (unmergeable[lastIdx]) continue;
+            const RectI& L = rawLines[lastIdx].screenRect;
+            if (L.bottom < R.top - hR * 2) break;
+
+            const int hL = std::max(8, L.height());
+            const int minH = std::min(hL, hR);
+            const int maxH = std::max(hL, hR);
+            if (maxH > static_cast<int>(std::round(minH * 1.60))) continue;
+
+            const int ovY = std::min(L.bottom, R.bottom) - std::max(L.top, R.top);
+            const int cyDiff2 = std::abs((L.top + L.bottom) - (R.top + R.bottom));
+            if (ovY * 2 < minH || cyDiff2 > minH) continue;
+
+            const int hgap = R.left - L.right;
+            if (L.left >= R.left || hgap < -std::max(3, minH / 3)) continue;
+
+            const bool inlineClose = (hgap <= static_cast<int>(std::round(minH * 1.75)));
+            bool bridgedSameCol = false;
+            if (!inlineClose && hgap <= static_cast<int>(std::round(minH * 6.5))) {
+                const int rowTop = std::min(L.top, R.top);
+                const int rowBot = std::max(L.bottom, R.bottom);
+                for (int k = 0; k < n; ++k) {
+                    if (k == lastIdx || k == idx || unmergeable[k]) continue;
+                    const RectI& C = rawLines[k].screenRect;
+                    if (C.top > rowBot + maxH * 3 || C.bottom < rowTop - maxH * 3) continue;
+                    const int hC = std::max(8, C.height());
+                    if (hC < static_cast<int>(minH * 0.55) || hC > static_cast<int>(maxH * 1.60)) continue;
+                    if (C.left <= L.right + minH / 2 && C.right >= R.left - minH / 2) {
+                        bridgedSameCol = true;
+                        break;
+                    }
+                }
+            }
+            if (!inlineClose && !bridgedSameCol) continue;
+
+            attachGroup = gi;
+            break;
+        }
+
+        if (attachGroup >= 0) groups[attachGroup].push_back(idx);
+        else groups.push_back({ idx });
+    }
+
+    outLines.clear();
+    outLines.reserve(groups.size());
+    int newBestLine = ioBestLine;
+
+    for (size_t gi = 0; gi < groups.size(); ++gi) {
+        auto& g = groups[gi];
+        if (g.size() == 1) {
+            if (g[0] == ioBestLine) newBestLine = static_cast<int>(gi);
+            outLines.push_back(rawLines[g[0]]);
+            continue;
+        }
+        std::sort(g.begin(), g.end(), [&](int a, int b) {
+            return rawLines[a].screenRect.left < rawLines[b].screenRect.left;
+        });
+        OcrLineBox comb;
+        int wordOffset = 0;
+        for (size_t k = 0; k < g.size(); ++k) {
+            const auto& part = rawLines[g[k]];
+            if (g[k] == ioBestLine) {
+                newBestLine = static_cast<int>(gi);
+                ioBestWord += wordOffset;
+                ioCjkSpanStart += wordOffset;
+                ioCjkSpanEnd += wordOffset;
+            }
+            if (k == 0) {
+                comb.screenRect = part.screenRect;
+                comb.text = part.text;
+            } else {
+                comb.screenRect.left = std::min(comb.screenRect.left, part.screenRect.left);
+                comb.screenRect.top = std::min(comb.screenRect.top, part.screenRect.top);
+                comb.screenRect.right = std::max(comb.screenRect.right, part.screenRect.right);
+                comb.screenRect.bottom = std::max(comb.screenRect.bottom, part.screenRect.bottom);
+                if (!comb.text.empty() && !part.text.empty()) comb.text.push_back(' ');
+                comb.text += part.text;
+            }
+            comb.words.insert(comb.words.end(), part.words.begin(), part.words.end());
+            wordOffset += static_cast<int>(part.words.size());
+        }
+        outLines.push_back(std::move(comb));
+    }
+    ioBestLine = newBestLine;
+}
+
+} // namespace ocr_detail
 
 OcrHit extractHoveredWordAndSentence(const std::vector<OcrLineBox>& lines,
                                      int cursorX, int cursorY, uint32_t dpi,
@@ -156,8 +290,10 @@ OcrHit extractHoveredWordAndSentence(const std::vector<OcrLineBox>& lines,
     hit.rawToken = groupedCjk ? bestPick.word : matchedWord.text;
     hit.word = bestPick.word;
     hit.wordRect = bestPick.wordRect;
-    hit.lineWords = lines[bestLine].words;
-    extractParagraphAndSentence(lines, bestLine, bestWord, cjkSpanStart, cjkSpanEnd,
+    std::vector<OcrLineBox> mergedLines;
+    coalesceSameRowLineFragments(lines, bestLine, bestWord, cjkSpanStart, cjkSpanEnd, mergedLines);
+    hit.lineWords = mergedLines[bestLine].words;
+    extractParagraphAndSentence(mergedLines, bestLine, bestWord, cjkSpanStart, cjkSpanEnd,
                                 groupedCjk, cursorX, cursorY, isKnownWord, hit);
     return hit;
 }

@@ -38,6 +38,7 @@ bool isMatchableWordCp(uint32_t cp) {
 }
 
 float emWidthOfCodepoint(uint32_t cp) {
+    if (isUnspacedBrahmicCombiningCp(cp) || (cp >= 0x0300 && cp <= 0x036F)) return 0.0f;
     if (isWhitespaceCp(cp)) return 0.38f;
     if (isCjkWideCp(cp) || (cp >= 0x3001 && cp <= 0x303F)) return 1.00f;
     if (cp == 'i' || cp == 'l' || cp == 'I' || cp == '1' || cp == 'j' || cp == 't' ||

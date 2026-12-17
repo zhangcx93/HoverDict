@@ -523,7 +523,9 @@ LRESULT SettingsWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (dropdown_.handleWheel(delta)) InvalidateRect(hwnd_, nullptr, FALSE);
                 return 0;
             }
-            float next = std::max(0.0f, std::min(maxScrollY_, scrollY_ - delta * (48.0f / 120.0f)));
+            const float bodyViewH = std::max(22.0f, clientH_ - kHeaderH - kFooterH);
+            const float stepDip = platform::win32::querySystemWheelScrollDip(delta, 22.0f, bodyViewH);
+            float next = std::max(0.0f, std::min(maxScrollY_, scrollY_ - stepDip));
             if (std::fabs(next - scrollY_) > 0.25f) {
                 scrollY_ = next;
                 positionNativeEdits();

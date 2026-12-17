@@ -3,6 +3,13 @@
 All notable changes to HoverDict are documented here.
 This file is automatically synchronized from `changelogs/releases.json` (which powers the in-app 13-language What's New view).
 
+## v1.2.2 (2026-12-17)
+
+- Upgraded the Smart Cloud Pipeline to stream contextual meanings, LLM-cleaned source sentences, and live translations progressively while smart-gating redundant Decision API calls on prose, using multi-line spatial OCR blocks so the LLM cleanly strips UI/translation banners, author headers, @handles, and adjacent sentences in any language
+- Added universal Unicode letter and combining-mark support across all writing systems (restoring full sentence context, word highlights, and alignments for Thai and other unspaced scripts) and improved same-baseline OCR coalescing across inline code spans
+- Synchronized popup scrolling and animations directly to the monitor's compositor VBlank clock with device-pixel snapping, crisp aliased sticky-header clipping, zero artificial framerate cap, and native Windows/macOS system wheel scroll distance
+- Eliminated remaining UI/hook blocking calls, accelerated dictionary index-only lookups and HDR screen capture, coalesced history disk writes, and hardened HTTP connection pooling, retry budgets, and model/dictionary downloaders
+
 ## v1.2.1 (2026-12-16)
 
 - Fixed incomplete Smart Multi-API translations and latency spikes on Gemini 3.7/3.8 Flash by using thinkingBudget: 0 (with safe LOW fallback and higher token floors), adding strict truncation/completeness guards, and streaming rich contextual meanings from the fast translation track

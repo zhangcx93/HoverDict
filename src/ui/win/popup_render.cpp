@@ -211,7 +211,7 @@ void PopupWindow::buildOnlineLayouts() {
     const float contentW = placement_.cardWidthDip - kPadX * 2.0f;
     float y = onlineStartY_ + 12.0f;
     const bool hasSentenceBlock = !ai_.sentence.text.empty() || !ai_.translation.text.empty();
-    const bool hasTranslation = !ai_.translation.text.empty();
+    const bool hasTranslation = !ai_.translation.text.empty() || (ai_.isPartial && !ai_.sentence.text.empty());
 
     aiHeaderY_ = y;
     std::wstring hdr = trW(uiLang_, hasTranslation ? StrId::PopupAiHeader : StrId::PopupAiContextHeader);
@@ -368,10 +368,15 @@ void PopupWindow::renderParagraphContent(ID2D1RenderTarget* rt, IDWriteFactory* 
                                          float pad, float cardTop, float cardW, float cardH,
                                          ID2D1Brush* textPrimaryBr, ID2D1Brush* textMutedBr,
                                          ID2D1Brush* accentTextBr) {
-    // 1) Scrollable translated paragraph body (clipped strictly below the sticky top header)
+    const float scale = std::max(1.0f, placement_.dpiScale);
+    const auto snapPx = [scale](float dip) { return std::round(dip * scale) / scale; };
+    const float effStickyH = snapPx(stickyHeaderH_);
+    const float effScrollY = snapPx(scrollY_);
+
+    // 1) Scrollable translated paragraph body (pixel-aligned clip strictly below the sticky top header)
     rt->SetTransform(D2D1::Matrix3x2F::Translation(pad, cardTop));
-    rt->PushAxisAlignedClip(D2D1::RectF(0.0f, stickyHeaderH_, cardW, cardH), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-    rt->SetTransform(D2D1::Matrix3x2F::Translation(pad, cardTop - scrollY_));
+    rt->PushAxisAlignedClip(D2D1::RectF(0.0f, effStickyH, cardW, cardH), D2D1_ANTIALIAS_MODE_ALIASED);
+    rt->SetTransform(D2D1::Matrix3x2F::Translation(pad, cardTop - effScrollY));
 
     const float boxW = cardW - kPadX * 2.0f;
     ComPtr<ID2D1SolidColorBrush> ibg, ibd;
@@ -461,8 +466,14 @@ void PopupWindow::renderFrame(bool isRetry) {
     ID2D1RenderTarget* rt = surf_.rt();
     IDWriteFactory* dw = surf_.dwrite();
     const ui::UiPalette pal = ui::getPalette(dark_);
-    const float pad = placement_.shadowPadDip, cardTop = cardTopLocalDip();
-    const float cardW = placement_.cardWidthDip, cardH = currentCardH_;
+    const float scale = std::max(1.0f, placement_.dpiScale);
+    const auto snapPx = [scale](float dip) { return std::round(dip * scale) / scale; };
+    const float pad = snapPx(placement_.shadowPadDip);
+    const float cardTop = snapPx(cardTopLocalDip());
+    const float cardW = snapPx(placement_.cardWidthDip);
+    const float cardH = snapPx(currentCardH_);
+    const float effStickyH = snapPx(stickyHeaderH_);
+    const float effScrollY = snapPx(scrollY_);
 
     rt->Clear(D2D1::ColorF(0, 0, 0, 0));
 
@@ -503,16 +514,16 @@ void PopupWindow::renderFrame(bool isRetry) {
         renderParagraphContent(rt, dw, pal, pad, cardTop, cardW, cardH,
                                textPrimaryBr.Get(), textMutedBr.Get(), accentTextBr.Get());
     } else {
-    // Scrollable body clipped below sticky header
+    // Scrollable body clipped on exact physical pixel boundary below sticky header
     rt->SetTransform(D2D1::Matrix3x2F::Translation(pad, cardTop));
-    rt->PushAxisAlignedClip(D2D1::RectF(0.0f, stickyHeaderH_, cardW, cardH), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-    rt->SetTransform(D2D1::Matrix3x2F::Translation(pad, cardTop - scrollY_));
+    rt->PushAxisAlignedClip(D2D1::RectF(0.0f, effStickyH, cardW, cardH), D2D1_ANTIALIAS_MODE_ALIASED);
+    rt->SetTransform(D2D1::Matrix3x2F::Translation(pad, cardTop - effScrollY));
 
     if (hasOfflineContent_) {
         senseBlock_.draw(rt, kPadX, 0.0f, kFontBadge, kFontDef, kPosPillH, 24.0f, 11.0f, dark_, pal, hoveredToggleBlock_);
     } else if (layEmptyHint_ && (!hasAi_ || !ai_.ok || replacingEmptyHint_)) {
         float hintAlpha = (hasAi_ && ai_.ok && replacingEmptyHint_) ? std::max(0.0f, 1.0f - aiRevealProgress_ * 2.4f) : 1.0f;
-        float hintSlideY = (hasAi_ && ai_.ok && replacingEmptyHint_) ? (-4.0f * std::min(1.0f, aiRevealProgress_ * 2.0f)) : 0.0f;
+        float hintSlideY = (hasAi_ && ai_.ok && replacingEmptyHint_) ? snapPx(-4.0f * std::min(1.0f, aiRevealProgress_ * 2.0f)) : 0.0f;
         if (hintAlpha > 0.01f) {
             float dotPulse = aiPending_ ? (0.45f + 0.55f * (0.5f + 0.5f * std::sin(shimmerPhase_ * 6.28318f))) : 0.7f;
             ComPtr<ID2D1SolidColorBrush> hintBr;
@@ -530,9 +541,9 @@ void PopupWindow::renderFrame(bool isRetry) {
         float eased = easeOutCubic(aiRevealProgress_);
         float aiAlpha = replacingEmptyHint_
             ? easeOutCubic(std::max(0.0f, std::min(1.0f, (aiRevealProgress_ - 0.14f) / 0.86f))) : eased;
-        float aiSlideY = (replacingEmptyHint_ ? 6.0f : 3.0f) * (1.0f - eased);
+        float aiSlideY = snapPx((replacingEmptyHint_ ? 6.0f : 3.0f) * (1.0f - eased));
         if (aiAlpha > 0.01f) {
-            rt->SetTransform(D2D1::Matrix3x2F::Translation(pad, cardTop - scrollY_ + aiSlideY));
+            rt->SetTransform(D2D1::Matrix3x2F::Translation(pad, cardTop - effScrollY + aiSlideY));
             ComPtr<ID2D1SolidColorBrush> divBr, aiPrimaryBr, aiMutedBr, aiAccentTxtBr;
             rt->CreateSolidColorBrush(ui::withAlpha(pal.divider, aiAlpha * 0.65f), &divBr);
             rt->CreateSolidColorBrush(ui::withAlpha(pal.textPrimary, aiAlpha), &aiPrimaryBr);
@@ -598,16 +609,16 @@ void PopupWindow::renderFrame(bool isRetry) {
 
     // ---- 4) STICKY HEADER DIVIDER, SCROLL FADE CUES, SCROLLBAR & SHIMMER OVERLAY ----
     rt->SetTransform(D2D1::Matrix3x2F::Translation(pad, cardTop));
-    if (scrollY_ > 1.5f) {
+    if (effScrollY > 1.0f) {
         ComPtr<ID2D1SolidColorBrush> hdrSepBr;
-        float a = std::min(1.0f, (scrollY_ - 1.5f) / 14.0f);
+        float a = std::min(1.0f, (effScrollY - 1.0f) / 14.0f);
         rt->CreateSolidColorBrush(ui::withAlpha(pal.divider, a * 0.75f), &hdrSepBr);
-        rt->DrawLine(D2D1::Point2F(kPadX, stickyHeaderH_ - 0.5f), D2D1::Point2F(cardW - kPadX, stickyHeaderH_ - 0.5f), hdrSepBr.Get(), 0.75f);
+        rt->DrawLine(D2D1::Point2F(kPadX, effStickyH - 0.5f), D2D1::Point2F(cardW - kPadX, effStickyH - 0.5f), hdrSepBr.Get(), 0.75f);
     }
-    const float bodyTopY = std::max(0.0f, std::min(cardH - 20.0f, stickyHeaderH_));
-    if (scrollY_ > 2.0f) {
+    const float bodyTopY = std::max(0.0f, std::min(cardH - 20.0f, effStickyH));
+    if (effScrollY > 1.0f) {
         D2D1_GRADIENT_STOP stops[2] = {
-            { 0.0f, D2D1::ColorF(pal.popupBg.r, pal.popupBg.g, pal.popupBg.b, 0.94f * std::min(1.0f, scrollY_ / 18.0f)) },
+            { 0.0f, D2D1::ColorF(pal.popupBg.r, pal.popupBg.g, pal.popupBg.b, std::min(1.0f, effScrollY / 16.0f)) },
             { 1.0f, D2D1::ColorF(pal.popupBg.r, pal.popupBg.g, pal.popupBg.b, 0.0f) }
         };
         if (auto grad = ui::makeLinearGradientBrush(rt, D2D1::Point2F(0, bodyTopY), D2D1::Point2F(0, bodyTopY + 18.0f), stops, 2)) {
@@ -617,7 +628,7 @@ void PopupWindow::renderFrame(bool isRetry) {
     if (scrollCueAlpha_ > 0.01f && maxScrollY_ > 1.0f) {
         D2D1_GRADIENT_STOP stops[2] = {
             { 0.0f, D2D1::ColorF(pal.popupBg.r, pal.popupBg.g, pal.popupBg.b, 0.0f) },
-            { 1.0f, D2D1::ColorF(pal.popupBg.r, pal.popupBg.g, pal.popupBg.b, 0.92f * scrollCueAlpha_) }
+            { 1.0f, D2D1::ColorF(pal.popupBg.r, pal.popupBg.g, pal.popupBg.b, scrollCueAlpha_) }
         };
         if (auto grad = ui::makeLinearGradientBrush(rt, D2D1::Point2F(0, cardH - 26.0f), D2D1::Point2F(0, cardH), stops, 2)) {
             rt->FillRectangle(D2D1::RectF(0, cardH - 26.0f, cardW, cardH), grad.Get());
@@ -634,7 +645,7 @@ void PopupWindow::renderFrame(bool isRetry) {
         const float bodyViewH = std::max(1.0f, cardH - bodyTopY);
         const float bodyContentH = std::max(bodyViewH, totalContentH_ - bodyTopY);
         float thumbH = std::min(trackH, std::max(24.0f, trackH * (bodyViewH / bodyContentH)));
-        float thumbY = trackTop + (scrollY_ / maxScrollY_) * (trackH - thumbH);
+        float thumbY = trackTop + (std::clamp(effScrollY, 0.0f, maxScrollY_) / maxScrollY_) * (trackH - thumbH);
         ComPtr<ID2D1SolidColorBrush> sbBr;
         rt->CreateSolidColorBrush(pal.scrollThumb, &sbBr);
         rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cardW - 6.5f, thumbY, cardW - 3.0f, thumbY + thumbH), 1.8f, 1.8f), sbBr.Get());

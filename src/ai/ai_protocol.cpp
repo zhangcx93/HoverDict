@@ -21,23 +21,17 @@ bool hasNonAsciiLatinDiacritic(const std::string& s) {
 
 bool containsEnoughEnglishFunctionWords(const std::string& s) {
     static const std::unordered_set<std::string> kEnStop = {
-        "the", "and", "of", "to", "in", "is", "are", "was", "were", "that",
-        "with", "for", "from", "have", "has", "had", "this", "not", "they",
-        "which", "their", "would", "about", "been", "into", "there", "after",
-        "also", "being", "through", "between", "while", "should", "could",
-        "without", "where", "when", "because", "before", "under", "across"
+        "the", "and", "of", "to", "in", "is", "are", "was", "were", "that", "with", "for", "from", "have",
+        "has", "had", "this", "not", "they", "which", "their", "would", "about", "been", "into", "there",
+        "after", "also", "being", "through", "between", "while", "should", "could", "without", "where",
+        "when", "because", "before", "under", "across"
     };
-    std::string low = toLowerAscii(s);
+    std::string low = toLowerAscii(s), tok;
     std::unordered_set<std::string> seen;
-    std::string tok;
     for (size_t i = 0; i <= low.size(); ++i) {
         char c = (i < low.size()) ? low[i] : ' ';
-        if (c >= 'a' && c <= 'z') {
-            tok.push_back(c);
-        } else if (!tok.empty()) {
-            if (kEnStop.find(tok) != kEnStop.end()) seen.insert(tok);
-            tok.clear();
-        }
+        if (c >= 'a' && c <= 'z') tok.push_back(c);
+        else if (!tok.empty()) { if (kEnStop.find(tok) != kEnStop.end()) seen.insert(tok); tok.clear(); }
     }
     return seen.size() >= 2;
 }
@@ -84,7 +78,7 @@ bool sentenceMatchesTargetLanguage(const std::string& sentence,
     if (sentence.empty() || targetLang.empty()) return false;
     const std::string low = toLowerAscii(targetLang);
     const ScriptCounts sc = countScriptsUtf8(sentence);
-    const int total = sc.cjkAll() + sc.latin + sc.cyrillic + sc.arabic + sc.greek;
+    const int total = sc.total();
     if (total <= 0) return false;
 
     if (isChineseTargetLanguage(targetLang)) {
@@ -588,8 +582,8 @@ std::string collapseSentenceLineBreaks(const std::string& raw) {
                 uint32_t prevCp = decodeUtf8Codepoint(out, tmpPrev);
                 size_t tmpNext = i;
                 uint32_t nextCp = decodeUtf8Codepoint(raw, tmpNext);
-                bool prevCjk = isCjkIdeographCp(prevCp) || isKanaCp(prevCp);
-                bool nextCjk = isCjkIdeographCp(nextCp) || isKanaCp(nextCp);
+                bool prevCjk = isCjkIdeographCp(prevCp) || isKanaCp(prevCp) || isUnspacedBrahmicCp(prevCp);
+                bool nextCjk = isCjkIdeographCp(nextCp) || isKanaCp(nextCp) || isUnspacedBrahmicCp(nextCp);
                 if (!(prevCjk && nextCjk)) out.push_back(' ');
             }
         } else {
@@ -625,6 +619,18 @@ double rebaseRelPosForCleanedSentence(const OcrHit& ocrHit, const std::string& c
 }
 
 } // namespace
+
+bool isBareSingleWordEcho(const std::string& plainSent, const std::string& targetWord) {
+    const std::string cs = trimHighlightText(trimAscii(plainSent));
+    if (cs.empty()) return true;
+    const std::string cw = trimHighlightText(trimAscii(targetWord));
+    if (cw.empty()) return false;
+    const bool trMode = hasTurkishSpecificChars(cs) || hasTurkishSpecificChars(cw);
+    if (toLowerUtf8(cs, trMode) == toLowerUtf8(cw, trMode)) return true;
+    const std::string ks = buildCompactNormalizedKey(cs, false);
+    const std::string kw = buildCompactNormalizedKey(cw, false);
+    return !ks.empty() && ks == kw;
+}
 
 LlmJsonParseStatus parseAiExplainJsonDetailed(const std::string& rawLlm,
                                               const OcrHit& ocrHit,
@@ -694,8 +700,12 @@ LlmJsonParseStatus parseAiExplainJsonDetailed(const std::string& rawLlm,
          !containsWholeWordUnicode(plainSentPreview, out.word) &&
          containsWholeWordUnicode(plainSentPreview, out.typoOf))
             ? out.typoOf : out.word;
-    bool suppressSentence = (hasInSentenceField && !inSentence) || sent.empty() ||
-        (!sentenceTargetWord.empty() && !textLooksLikeSentenceContext(plainSentPreview, sentenceTargetWord, false));
+    // Respect the LLM's explicit `in_sentence` decision across all scripts/languages; only guard against
+    // degenerate single-word echo (or non-sentence OCR hover fallback when a non-schema model omitted both fields).
+    const bool usedFallbackOcrSent =
+        ocrHit.found && !ocrHit.word.empty() && !ocrHit.hasSentenceContext && !obj.has("sentence") && !hasInSentenceField;
+    bool suppressSentence = (hasInSentenceField && !inSentence) || sent.empty() || usedFallbackOcrSent ||
+        (!sentenceTargetWord.empty() && isBareSingleWordEcho(plainSentPreview, sentenceTargetWord));
     if (suppressSentence) {
         if (ctx.empty() && !trans.empty()) ctx = trimAscii(parseHighlightMarkers(trans).text);
         sent.clear();
@@ -861,16 +871,18 @@ bool tryExtractPartialStreamingHoverJson(const std::string& accumulatedJson,
     return true;
 }
 
-bool tryExtractPartialFastTranslateJson(const std::string& accumulatedJson,
-                                        std::string& outContextMeaning) {
-    outContextMeaning.clear();
+bool tryExtractStreamingFastTranslateProgress(const std::string& accumulatedJson,
+                                              const std::string& targetWord,
+                                              FastTranslateStreamState& outState) {
+    outState = FastTranslateStreamState{};
     size_t objStart = accumulatedJson.find('{');
     if (objStart == std::string::npos) return false;
 
     bool inStr = false, esc = false;
     int depth = 0;
     size_t lastCommaAtDepth1 = std::string::npos;
-    size_t cutPos = std::string::npos;
+    size_t inSentCutPos = std::string::npos, sentCutPos = std::string::npos;
+    size_t transCutPos = std::string::npos, transKeyPos = std::string::npos;
     for (size_t i = objStart; i < accumulatedJson.size(); ++i) {
         char c = accumulatedJson[i];
         if (inStr) {
@@ -880,31 +892,142 @@ bool tryExtractPartialFastTranslateJson(const std::string& accumulatedJson,
             continue;
         }
         if (c == '"') {
-            if (depth == 1 && lastCommaAtDepth1 != std::string::npos &&
-                accumulatedJson.compare(i, 13, "\"translation\"") == 0) {
-                cutPos = lastCommaAtDepth1;
-                break;
+            if (depth == 1 && lastCommaAtDepth1 != std::string::npos) {
+                if (inSentCutPos == std::string::npos && accumulatedJson.compare(i, 13, "\"in_sentence\"") == 0) {
+                    inSentCutPos = lastCommaAtDepth1;
+                } else if (sentCutPos == std::string::npos && accumulatedJson.compare(i, 10, "\"sentence\"") == 0) {
+                    sentCutPos = lastCommaAtDepth1;
+                } else if (accumulatedJson.compare(i, 13, "\"translation\"") == 0) {
+                    transCutPos = lastCommaAtDepth1;
+                    transKeyPos = i;
+                    break;
+                }
             }
             inStr = true;
-        } else if (c == '{' || c == '[') {
-            ++depth;
-        } else if (c == '}' || c == ']') {
-            --depth;
-            if (depth <= 0) break;
-        } else if (c == ',' && depth == 1) {
-            lastCommaAtDepth1 = i;
-        }
+        } else if (c == '{' || c == '[') { ++depth;
+        } else if (c == '}' || c == ']') { if (--depth <= 0) break;
+        } else if (c == ',' && depth == 1) { lastCommaAtDepth1 = i; }
     }
+
+    const size_t cutPos = (transCutPos != std::string::npos) ? transCutPos
+                        : (sentCutPos != std::string::npos ? sentCutPos : inSentCutPos);
     if (cutPos == std::string::npos || cutPos <= objStart) return false;
 
     JsonValue obj;
-    std::string closedPrefix = accumulatedJson.substr(objStart, cutPos - objStart) + "}";
-    if (!JsonValue::parse(closedPrefix, obj) || !obj.isObject()) return false;
-
+    if (!JsonValue::parse(accumulatedJson.substr(objStart, cutPos - objStart) + "}", obj) || !obj.isObject()) {
+        return false;
+    }
     std::string ctx = trimAscii(obj.get("context_meaning").asString());
     if (ctx.empty()) return false;
-    outContextMeaning = std::move(ctx);
+    outState.contextMeaning = std::move(ctx);
+    if (obj.has("in_sentence") && obj.get("in_sentence").isBool()) {
+        outState.hasInSentence = true;
+        outState.inSentence = obj.get("in_sentence").asBool(true);
+    }
+    if (transCutPos == std::string::npos) return true;
+    if (!outState.hasInSentence || outState.inSentence) {
+        std::string rawSent = obj.get("sentence").isString()
+            ? collapseSentenceLineBreaks(trimAscii(obj.get("sentence").asString())) : std::string{};
+        std::string plainSent = trimAscii(parseHighlightMarkers(rawSent).text);
+        if (!plainSent.empty() && !isBareSingleWordEcho(plainSent, targetWord)) {
+            outState.cleanedSentence = (rawSent.find("[[") != std::string::npos)
+                ? parseHighlightMarkers(rawSent)
+                : highlightWordInSentence(rawSent, targetWord);
+            if (outState.cleanedSentence.highlights.empty() && !targetWord.empty()) {
+                outState.cleanedSentence = highlightWordInSentence(outState.cleanedSentence.text, targetWord);
+            }
+        }
+    }
+    if (outState.hasInSentence && !outState.inSentence) return true;
+
+    // Decode any already-arrived characters of `"translation": "..."` safely across escape & UTF-8 boundaries.
+    size_t p = transKeyPos + 13;
+    skipJsonWs(accumulatedJson, p);
+    if (p >= accumulatedJson.size() || accumulatedJson[p] != ':') return true;
+    ++p;
+    skipJsonWs(accumulatedJson, p);
+    if (p >= accumulatedJson.size() || accumulatedJson[p] != '"') return true;
+
+    size_t safeEnd = p + 1;
+    for (size_t i = p + 1; i < accumulatedJson.size(); ) {
+        char c = accumulatedJson[i];
+        if (c == '"') { safeEnd = i; break; }
+        if (c == '\\') {
+            if (i + 1 >= accumulatedJson.size()) break;
+            char e = accumulatedJson[i + 1];
+            if (e == 'u') {
+                if (i + 5 >= accumulatedJson.size() ||
+                    !isHexChar(accumulatedJson[i + 2]) || !isHexChar(accumulatedJson[i + 3]) ||
+                    !isHexChar(accumulatedJson[i + 4]) || !isHexChar(accumulatedJson[i + 5])) {
+                    break;
+                }
+                const char h0 = static_cast<char>(accumulatedJson[i + 2] | 0x20);
+                const char h1 = static_cast<char>(accumulatedJson[i + 3] | 0x20);
+                if (h0 == 'd' && ((h1 >= '8' && h1 <= '9') || (h1 >= 'a' && h1 <= 'b'))) {
+                    if (i + 11 >= accumulatedJson.size() ||
+                        accumulatedJson[i + 6] != '\\' || accumulatedJson[i + 7] != 'u' ||
+                        !isHexChar(accumulatedJson[i + 8]) || !isHexChar(accumulatedJson[i + 9]) ||
+                        !isHexChar(accumulatedJson[i + 10]) || !isHexChar(accumulatedJson[i + 11])) {
+                        break;
+                    }
+                    i += 12; safeEnd = i; continue;
+                }
+                i += 6; safeEnd = i; continue;
+            }
+            i += 2; safeEnd = i; continue;
+        }
+        const unsigned char b = static_cast<unsigned char>(c);
+        size_t cpLen = (b < 0x80u) ? 1 : ((b & 0xE0u) == 0xC0u) ? 2 : ((b & 0xF0u) == 0xE0u) ? 3 : ((b & 0xF8u) == 0xF0u) ? 4 : 1;
+        if (i + cpLen > accumulatedJson.size()) break;
+        bool validCont = true;
+        for (size_t k = 1; k < cpLen; ++k) {
+            if ((static_cast<unsigned char>(accumulatedJson[i + k]) & 0xC0u) != 0x80u) { validCont = false; break; }
+        }
+        i += validCont ? cpLen : 1;
+        safeEnd = i;
+    }
+
+    if (safeEnd > p + 1) {
+        JsonValue strVal;
+        if (JsonValue::parse(repairLlmJsonSyntax(accumulatedJson.substr(p, safeEnd - p) + "\""), strVal) && strVal.isString()) {
+            std::string decoded = collapseSentenceLineBreaks(strVal.asString());
+            bool openPair = false;
+            size_t openPos = std::string::npos;
+            for (size_t k = 0; k + 1 < decoded.size(); ++k) {
+                if (!openPair && decoded[k] == '[' && decoded[k + 1] == '[') { openPair = true; openPos = k; ++k; }
+                else if (openPair && decoded[k] == ']' && decoded[k + 1] == ']') { openPair = false; openPos = std::string::npos; ++k; }
+            }
+            if (openPair && openPos != std::string::npos) {
+                if (!decoded.empty() && decoded.back() == ']') decoded.pop_back();
+                if (trimAscii(decoded.substr(openPos + 2)).empty()) decoded.erase(openPos);
+                else decoded += "]]";
+            } else if (!decoded.empty() && decoded.back() == '[') {
+                decoded.pop_back();
+            }
+            if (!decoded.empty()) outState.partialTranslation = parseHighlightMarkers(decoded);
+        }
+    }
     return true;
+}
+
+bool tryExtractStreamingFastTranslateProgress(const std::string& accumulatedJson,
+                                              std::string& outContextMeaning,
+                                              HighlightedText& outPartialTranslation) {
+    FastTranslateStreamState st;
+    if (!tryExtractStreamingFastTranslateProgress(accumulatedJson, {}, st)) {
+        outContextMeaning.clear();
+        outPartialTranslation = HighlightedText{};
+        return false;
+    }
+    outContextMeaning = std::move(st.contextMeaning);
+    outPartialTranslation = std::move(st.partialTranslation);
+    return true;
+}
+
+bool tryExtractPartialFastTranslateJson(const std::string& accumulatedJson,
+                                        std::string& outContextMeaning) {
+    HighlightedText unusedTr;
+    return tryExtractStreamingFastTranslateProgress(accumulatedJson, outContextMeaning, unusedTr);
 }
 
 } // namespace ai_detail

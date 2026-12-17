@@ -750,15 +750,22 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             ScreenToClient(hwnd_, &pt);
             float mx = static_cast<float>(pt.x) / dpiScale_;
             float my = static_cast<float>(pt.y) / dpiScale_;
-            float delta = GET_WHEEL_DELTA_WPARAM(wParam) * (48.0f / 120.0f);
+            const int rawDelta = GET_WHEEL_DELTA_WPARAM(wParam);
             if (isPointInHistoryRail(mx, my) && historyMaxScrollX_ > 0.5f) {
-                scrollHistoryRailBy(msg == WM_MOUSEHWHEEL ? delta : -delta);
+                const float railStep = (msg == WM_MOUSEHWHEEL)
+                    ? platform::win32::querySystemHWheelScrollDip(rawDelta, 22.0f)
+                    : -platform::win32::querySystemWheelScrollDip(rawDelta, 22.0f, std::max(120.0f, clientW_ - kPadX * 2.0f));
+                if (std::fabs(railStep) > 0.01f) scrollHistoryRailBy(railStep);
                 return 0;
             }
             if (msg == WM_MOUSEWHEEL) {
-                if (maxScrollY_ > 0.5f) sentenceHover_ = {};
-                scrollY_ = std::max(0.0f, std::min(maxScrollY_, scrollY_ - delta));
-                InvalidateRect(hwnd_, nullptr, FALSE);
+                const float bodyViewH = std::max(22.0f, clientH_ - currentBodyTopY() - kStatusBarH);
+                const float stepDip = platform::win32::querySystemWheelScrollDip(rawDelta, 22.0f, bodyViewH);
+                if (std::fabs(stepDip) > 0.01f) {
+                    if (maxScrollY_ > 0.5f) sentenceHover_ = {};
+                    scrollY_ = std::max(0.0f, std::min(maxScrollY_, scrollY_ - stepDip));
+                    InvalidateRect(hwnd_, nullptr, FALSE);
+                }
                 return 0;
             }
             break;

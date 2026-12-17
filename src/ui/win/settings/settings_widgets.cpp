@@ -1,4 +1,5 @@
 #include "ui/win/settings/settings_widgets.h"
+#include "platform/win/win32_window_utils.h"
 
 #include <commctrl.h>
 #include <algorithm>
@@ -231,7 +232,9 @@ bool DropdownOverlay::handleMouseMove(float x, float y) {
 
 bool DropdownOverlay::handleWheel(int delta) {
     if (!open_ || maxScrollY_ <= 0.5f) return false;
-    float next = std::max(0.0f, std::min(maxScrollY_, scrollY_ - delta * (36.0f / 120.0f)));
+    const float stepDip = platform::win32::querySystemWheelScrollDip(
+        delta, std::max(14.0f, itemH_ * 0.55f), std::max(itemH_, rect_.height()));
+    float next = std::max(0.0f, std::min(maxScrollY_, scrollY_ - stepDip));
     if (std::fabs(next - scrollY_) <= 0.1f) return false;
     scrollY_ = next;
     return true;

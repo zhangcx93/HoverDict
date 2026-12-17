@@ -23,7 +23,7 @@ bool isWholeSentenceBloated(const std::string& fullText, const TextSpan& sp) {
     const size_t fullCps = countMeaningfulCps(fullText);
     const size_t subCps = countMeaningfulCps(sub);
     if (subCps == 0) return true;
-    if (tokenHasCjkOrKana(fullText)) {
+    if (tokenHasUnspacedScript(fullText)) {
         if (subCps <= 3) return false;
         if (fullCps >= 8 && subCps * 100 >= fullCps * 85) return true;
         if (fullCps >= 4 && subCps >= fullCps) return true;
@@ -439,9 +439,9 @@ bool isAlignmentPairOutlier(const std::string& cleanS,
                             size_t trLen) {
     const size_t sWords = countWordTokens(cleanS);
     const size_t tCps = countMeaningfulCps(cleanT);
-    const bool tHasCjk = tokenHasCjkOrKana(cleanT);
+    const bool tHasCjk = tokenHasUnspacedScript(cleanT);
 
-    if (sWords == 1 && !tokenHasCjkOrKana(cleanS)) {
+    if (sWords == 1 && !tokenHasUnspacedScript(cleanS)) {
         std::string lowS = toLowerAscii(cleanS);
         if ((lowS == "a" || lowS == "an" || lowS == "the") && tHasCjk && tCps >= 3) return true;
         if (lowS.size() >= 5 && !isEnglishDictSkipStopword(lowS) && tHasCjk && tCps == 1 && isCjkSingleParticle(cleanT)) return true;
