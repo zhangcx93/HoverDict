@@ -1,0 +1,748 @@
+#include "caption/realtime_caption_session.h"
+#include "common/log.h"
+#include "common/utf8.h"
+#include "platform/platform.h"
+
+#include <algorithm>
+#include <chrono>
+
+namespace hoverdict {
+
+namespace {
+
+bool isAuthOrBillingFatalError(const std::string& msg) {
+    const std::string low = toLowerAscii(msg);
+    return low.find("http 401") != std::string::npos ||
+           low.find("http 402") != std::string::npos ||
+           low.find("http 403") != std::string::npos ||
+           low.find("api key") != std::string::npos ||
+           low.find("invalid_api_key") != std::string::npos ||
+           low.find("unauthorized") != std::string::npos ||
+           low.find("permission") != std::string::npos ||
+           low.find("quota") != std::string::npos ||
+           low.find("billing") != std::string::npos;
+}
+
+} // namespace
+
+bool RealtimeCaptionSession::connectAndSetup(platform::WebSocketClient& ws,
+                                             const std::shared_ptr<WsConnState>& connState,
+                                             int setupTier,
+                                             const std::string& resumptionHandle,
+                                             std::string& outModelName,
+                                             bool& outIsDedicatedTranscribe,
+                                             bool& outUseManualCommit,
+                                             std::string& outError,
+                                             bool& outPermanentModelReject) {
+    outError.clear();
+    outPermanentModelReject = false;
+    outIsDedicatedTranscribe = true;
+    outUseManualCommit = false;
+    if (!connState) {
+        outError = "Internal connection state unavailable";
+        return false;
+    }
+
+    platform::WebSocketConnectOptions wsOpts;
+    wsOpts.connectTimeoutMs = 7000;
+
+    std::string curPromptHint;
+    {
+        std::lock_guard<std::mutex> mlk(metaMu_);
+        curPromptHint = promptHint_;
+    }
+
+    std::string setupJson;
+    if (cfg_.kind == RealtimeStreamKind::GeminiLiveTranscribe) {
+        wsOpts.url = buildGeminiLiveWsUrl(cfg_.endpoint, cfg_.apiKey);
+        const bool customOverride = !trimAscii(cfg_.modelOverride).empty();
+        bool minimalSetup = false;
+        if (setupTier == 0) {
+            outModelName = customOverride ? trimAscii(cfg_.modelOverride) : "gemini-transcribe-live-1";
+            outIsDedicatedTranscribe = (toLowerAscii(outModelName).find("transcribe") != std::string::npos);
+            minimalSetup = false;
+        } else if (setupTier == 1) {
+            outModelName = customOverride ? trimAscii(cfg_.modelOverride) : "gemini-transcribe-live-1";
+            outIsDedicatedTranscribe = (toLowerAscii(outModelName).find("transcribe") != std::string::npos);
+            minimalSetup = true;
+        } else if (setupTier == 2) {
+            outModelName = "gemini-3.5-transcribe-live";
+            outIsDedicatedTranscribe = true;
+            minimalSetup = true;
+        } else if (setupTier == 3) {
+            outModelName = "gemini-2.5-flash-native-audio-preview-12-2025";
+            outIsDedicatedTranscribe = false;
+            minimalSetup = false;
+        } else {
+            outModelName = "gemini-2.5-flash-native-audio-preview-12-2025";
+            outIsDedicatedTranscribe = false;
+            minimalSetup = true;
+        }
+        setupJson = buildGeminiLiveSetupJson(outModelName, outIsDedicatedTranscribe, minimalSetup,
+                                             resumptionHandle, curPromptHint);
+    } else {
+        wsOpts.url = buildOpenAiRealtimeWsUrl(cfg_.endpoint);
+        if (!trimAscii(cfg_.apiKey).empty()) {
+            wsOpts.headers.push_back("Authorization: Bearer " + trimAscii(cfg_.apiKey));
+        }
+        const bool customOverride = !trimAscii(cfg_.modelOverride).empty();
+        if (setupTier == 0) {
+            outModelName = customOverride ? trimAscii(cfg_.modelOverride) : "gpt-live-transcribe";
+            outUseManualCommit = (toLowerAscii(outModelName).find("live-transcribe") != std::string::npos);
+        } else {
+            outModelName = "gpt-4o-mini-transcribe";
+            outUseManualCommit = false;
+        }
+        setupJson = buildOpenAiRealtimeSetupJson(outModelName, /*useServerVad=*/!outUseManualCommit, curPromptHint);
+    }
+
+    {
+        std::lock_guard<std::mutex> wlk(connState->mu);
+        connState->setupComplete = false;
+        connState->peerClosed = false;
+        connState->peerCloseCode = 0;
+        connState->peerCloseReason.clear();
+        connState->peerError.clear();
+        connState->goAwayReceived = false;
+        connState->wakeLoop.store(false, std::memory_order_release);
+    }
+
+    const bool dedicatedFlag = outIsDedicatedTranscribe;
+    platform::WebSocketCallbacks wsCbs;
+    wsCbs.onTextMessage = [this, connState, dedicatedFlag](const std::string& txt) {
+        handleIncomingJson(connState, txt, dedicatedFlag);
+    };
+    wsCbs.onBinaryMessage = [this, connState, dedicatedFlag](const uint8_t* data, size_t len) {
+        if (!data || len == 0) return;
+        std::string utf8(reinterpret_cast<const char*>(data), len);
+        handleIncomingJson(connState, utf8, dedicatedFlag);
+    };
+    wsCbs.onClosed = [this, connState](uint16_t code, const std::string& reason) {
+        {
+            std::lock_guard<std::mutex> wlk(connState->mu);
+            connState->peerClosed = true;
+            connState->peerCloseCode = code;
+            connState->peerCloseReason = reason;
+            connState->wakeLoop.store(true, std::memory_order_release);
+        }
+        connState->cv.notify_all();
+        queueCv_.notify_all();
+    };
+    wsCbs.onError = [this, connState](const std::string& err) {
+        {
+            std::lock_guard<std::mutex> wlk(connState->mu);
+            connState->peerClosed = true;
+            if (connState->peerError.empty()) connState->peerError = err;
+            connState->wakeLoop.store(true, std::memory_order_release);
+        }
+        connState->cv.notify_all();
+        queueCv_.notify_all();
+    };
+
+    if (!ws.connect(wsOpts, std::move(wsCbs), &stopRequested_, outError)) {
+        if (outError.find("HTTP 400") != std::string::npos ||
+            outError.find("HTTP 404") != std::string::npos ||
+            outError.find("HTTP 405") != std::string::npos ||
+            outError.find("HTTP 501") != std::string::npos) {
+            outPermanentModelReject = true;
+        }
+        return false;
+    }
+
+    if (!ws.sendText(setupJson, outError)) {
+        ws.close();
+        return false;
+    }
+
+    const uint64_t deadline = platform::monotonicMs() + 5500ULL;
+    {
+        std::unique_lock<std::mutex> wlk(connState->mu);
+        while (!connState->setupComplete && !connState->peerClosed &&
+               !stopRequested_.load(std::memory_order_acquire) &&
+               !paused_.load(std::memory_order_acquire)) {
+            const uint64_t now = platform::monotonicMs();
+            if (now >= deadline) {
+                outError = "Timed out waiting for live session handshake";
+                break;
+            }
+            connState->cv.wait_for(wlk, std::chrono::milliseconds(std::min<uint64_t>(40, deadline - now)));
+        }
+        if (connState->setupComplete) {
+            return true;
+        }
+        if (connState->peerClosed) {
+            if (connState->peerCloseCode == 1007 || connState->peerCloseCode == 1008 || !connState->peerError.empty()) {
+                outPermanentModelReject = true;
+            }
+            if (!connState->peerError.empty()) {
+                outError = connState->peerError;
+            } else {
+                outError = "Server closed live setup (" + std::to_string(connState->peerCloseCode) +
+                           (connState->peerCloseReason.empty() ? ")" : (": " + connState->peerCloseReason + ")"));
+            }
+        }
+    }
+
+    ws.close();
+    return false;
+}
+
+void RealtimeCaptionSession::runLoop() {
+    const int maxTiers = (cfg_.kind == RealtimeStreamKind::GeminiLiveTranscribe) ? 5 : 2;
+    const uint64_t softFreshRolloverMs = (cfg_.freshRolloverSoftAudioMs > 0) ? cfg_.freshRolloverSoftAudioMs : 95000ULL;
+    const uint64_t hardFreshRolloverMs = std::max(softFreshRolloverMs + 400ULL,
+        (cfg_.freshRolloverHardAudioMs > 0) ? cfg_.freshRolloverHardAudioMs : 125000ULL);
+    const uint64_t stallWatchdogMs = (cfg_.stallWatchdogMs > 0) ? cfg_.stallWatchdogMs : 10000ULL;
+    const uint64_t stallPokeMs = std::max<uint64_t>(200ULL, (stallWatchdogMs * 2ULL) / 3ULL);
+
+    int preferredTier = 0;
+    bool everEstablished = false;
+    int consecutiveTransportFailures = 0;
+    int rapidDisconnectStreak = 0;
+    Upsampler16kTo24k up24k;
+    std::vector<int16_t> pcm24kBuf;
+
+    struct StandbyWarm {
+        std::unique_ptr<platform::WebSocketClient> ws;
+        std::shared_ptr<WsConnState> connState;
+        std::string modelName;
+        bool isDedicated = true;
+        bool useManualCommit = false;
+        uint64_t readyAtMs = 0;
+        bool started = false;
+        bool ok = false;
+        std::atomic<bool> finished{ false };
+        std::atomic<bool> wakeOnce{ false };
+        std::thread thr;
+
+        ~StandbyWarm() {
+            if (thr.joinable()) thr.join();
+            if (ws) ws->close();
+        }
+
+        void reset(std::mutex& connMu, std::shared_ptr<WsConnState>& sharedStandby) {
+            if (thr.joinable()) thr.join();
+            {
+                std::lock_guard<std::mutex> lk(connMu);
+                if (sharedStandby == connState) sharedStandby.reset();
+            }
+            if (ws) { ws->close(); ws.reset(); }
+            connState.reset();
+            started = false;
+            ok = false;
+            readyAtMs = 0;
+            finished.store(false, std::memory_order_release);
+            wakeOnce.store(false, std::memory_order_release);
+        }
+    };
+
+    auto stripLeadingFlushEnd = [&]() {
+        std::lock_guard<std::mutex> qlk(queueMu_);
+        while (!sendQueue_.empty() && sendQueue_.front().kind == OutboundItem::Kind::FlushEnd) {
+            sendQueue_.pop_front();
+        }
+    };
+
+    while (!stopRequested_.load(std::memory_order_acquire)) {
+        {
+            std::unique_lock<std::mutex> qlk(queueMu_);
+            queueCv_.wait_for(qlk, std::chrono::milliseconds(200), [&]() {
+                if (stopRequested_.load(std::memory_order_acquire)) return true;
+                if (paused_.load(std::memory_order_acquire)) return false;
+                return wakeRequested_ || !sendQueue_.empty();
+            });
+            if (stopRequested_.load(std::memory_order_acquire)) break;
+            if (paused_.load(std::memory_order_acquire)) continue;
+            if (!wakeRequested_ && sendQueue_.empty()) continue;
+            wakeRequested_ = false;
+        }
+
+        auto activeWs = std::make_unique<platform::WebSocketClient>();
+        auto activeState = std::make_shared<WsConnState>();
+        activeState->routingActive.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> clk(connMu_);
+            activeConn_ = activeState;
+        }
+
+        std::string modelName;
+        bool isDedicatedTranscribe = true;
+        bool useManualCommit = false;
+        std::string connectErr;
+        bool connectedOk = false;
+        bool fatalAuthErr = false;
+
+        std::string savedHandle;
+        {
+            std::lock_guard<std::mutex> clk(connMu_);
+            savedHandle = savedResumptionHandle_;
+        }
+
+        bool allTiersPermRejected = true;
+        for (int tier = preferredTier; tier < maxTiers &&
+             !stopRequested_.load(std::memory_order_acquire) &&
+             !paused_.load(std::memory_order_acquire); ++tier) {
+            bool permReject = false;
+            std::string useHandle = (tier == preferredTier) ? savedHandle : std::string{};
+            if (!useHandle.empty()) {
+                if (connectAndSetup(*activeWs, activeState, tier, useHandle, modelName,
+                                    isDedicatedTranscribe, useManualCommit, connectErr, permReject)) {
+                    preferredTier = tier;
+                    connectedOk = true;
+                    everEstablished = true;
+                    consecutiveTransportFailures = 0;
+                    allTiersPermRejected = false;
+                    break;
+                }
+                if (stopRequested_.load(std::memory_order_acquire) || paused_.load(std::memory_order_acquire)) break;
+                if (isAuthOrBillingFatalError(connectErr)) {
+                    fatalAuthErr = true;
+                    allTiersPermRejected = false;
+                    break;
+                }
+                logInfo("RealtimeCaption: resumption handle rejected on tier " + std::to_string(tier) +
+                        " (" + connectErr + "); retrying fresh setup on same tier");
+                {
+                    std::lock_guard<std::mutex> clk(connMu_);
+                    savedResumptionHandle_.clear();
+                }
+                savedHandle.clear();
+                useHandle.clear();
+                permReject = false;
+            }
+            if (connectAndSetup(*activeWs, activeState, tier, {}, modelName,
+                                isDedicatedTranscribe, useManualCommit, connectErr, permReject)) {
+                preferredTier = tier;
+                connectedOk = true;
+                everEstablished = true;
+                consecutiveTransportFailures = 0;
+                allTiersPermRejected = false;
+                break;
+            }
+            if (stopRequested_.load(std::memory_order_acquire) || paused_.load(std::memory_order_acquire)) break;
+            logWarn("RealtimeCaption: setup tier " + std::to_string(tier) + " (" + modelName + ") failed: " + connectErr);
+
+            if (isAuthOrBillingFatalError(connectErr)) {
+                fatalAuthErr = true;
+                allTiersPermRejected = false;
+                break;
+            }
+            if (permReject) {
+                std::lock_guard<std::mutex> clk(connMu_);
+                savedResumptionHandle_.clear();
+                continue;
+            }
+            allTiersPermRejected = false;
+            break;
+        }
+
+        if (stopRequested_.load(std::memory_order_acquire)) {
+            activeWs->close();
+            break;
+        }
+        if (paused_.load(std::memory_order_acquire)) {
+            activeWs->close();
+            continue;
+        }
+
+        if (!connectedOk) {
+            activeWs->close();
+            if (fatalAuthErr) {
+                if (cbs_.onStatus) cbs_.onStatus(connectErr, true);
+                break;
+            }
+            ++consecutiveTransportFailures;
+            if (!everEstablished && (allTiersPermRejected || consecutiveTransportFailures >= 2)) {
+                logWarn("RealtimeCaption: falling back to pipelined REST (" + connectErr + ")");
+                if (cbs_.onFatalFallbackToRest) cbs_.onFatalFallbackToRest(connectErr);
+                break;
+            }
+            if (cbs_.onStatus) cbs_.onStatus(connectErr, true);
+            const uint64_t waitEnd = platform::monotonicMs() + static_cast<uint64_t>(std::min(4000, 600 * consecutiveTransportFailures));
+            while (!stopRequested_.load(std::memory_order_acquire) &&
+                   !paused_.load(std::memory_order_acquire) &&
+                   platform::monotonicMs() < waitEnd) {
+                platform::sleepMs(25);
+            }
+            continue;
+        }
+
+        {
+            std::lock_guard<std::mutex> mlk(metaMu_);
+            activeModelName_ = modelName;
+        }
+        useManualCommit_.store(useManualCommit, std::memory_order_release);
+        connected_.store(true, std::memory_order_release);
+        resetPerConnectionParserState();
+        stripLeadingFlushEnd();
+        up24k.reset();
+
+        uint64_t sessionStartMs = platform::monotonicMs();
+        uint64_t lastActivityMs = sessionStartMs;
+        // Total PCM audio streamed on this socket (speech + trailing silence, matching server `audioOffset`).
+        uint64_t totalAudioSentMs = 0;
+        uint64_t activeAudioSinceServerRxMs = 0;
+        uint64_t seenServerRxMs = lastServerRxMs_.load(std::memory_order_acquire);
+        uint64_t lastAudibleFinalSeq = serverFinalSeq_.load(std::memory_order_acquire);
+        bool hasUncommittedAudio = false;
+        bool stallPokeSent = false;
+        bool plannedRolloverOrSleep = false;
+        bool clearHandleOnExit = false;
+        uint64_t nextStandbyRetryMs = 0;
+        StandbyWarm standby;
+
+        logInfo("RealtimeCaption: connected [" + modelName + "]");
+
+        auto startStandbyPrewarm = [&]() {
+            if (standby.started || stopRequested_.load(std::memory_order_acquire) || paused_.load(std::memory_order_acquire)) {
+                return;
+            }
+            standby.started = true;
+            standby.ok = false;
+            standby.finished.store(false, std::memory_order_release);
+            standby.wakeOnce.store(false, std::memory_order_release);
+            standby.ws = std::make_unique<platform::WebSocketClient>();
+            standby.connState = std::make_shared<WsConnState>();
+            standby.connState->routingActive.store(false, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> clk(connMu_);
+                standbyConn_ = standby.connState;
+            }
+            const int tierSnap = preferredTier;
+            standby.thr = std::thread([this, &standby, tierSnap]() {
+                std::string err;
+                bool perm = false;
+                const bool ok = connectAndSetup(*standby.ws, standby.connState, tierSnap, /*resumptionHandle=*/{},
+                                                standby.modelName, standby.isDedicated, standby.useManualCommit,
+                                                err, perm);
+                standby.ok = ok;
+                if (ok) standby.readyAtMs = platform::monotonicMs();
+                standby.finished.store(true, std::memory_order_release);
+                standby.wakeOnce.store(true, std::memory_order_release);
+                queueCv_.notify_all();
+            });
+        };
+
+        auto promoteReadyStandby = [&](bool flushOldBeforeSwap, const std::string& reasonTag) -> bool {
+            if (!standby.started || !standby.finished.load(std::memory_order_acquire)) return false;
+            if (standby.thr.joinable()) standby.thr.join();
+            bool standbyAlive = standby.ok && standby.ws && standby.connState;
+            if (standbyAlive) {
+                std::lock_guard<std::mutex> slk(standby.connState->mu);
+                if (standby.connState->peerClosed) standbyAlive = false;
+            }
+            if (!standbyAlive) {
+                standby.reset(connMu_, standbyConn_);
+                return false;
+            }
+
+            // Drain any in-flight utterance cleanly with `audioStreamEnd: true` before closing old socket;
+            // incoming audio continues buffering safely in `sendQueue_` for the already-open fresh socket.
+            if (flushOldBeforeSwap && hasUncommittedAudio && cfg_.kind == RealtimeStreamKind::GeminiLiveTranscribe) {
+                const uint64_t preSeq = serverFinalSeq_.load(std::memory_order_acquire);
+                std::string flushErr;
+                if (activeWs->sendText(buildGeminiLiveAudioStreamEndJson(), flushErr)) {
+                    const uint64_t waitEnd = platform::monotonicMs() + 800ULL;
+                    while (!stopRequested_.load(std::memory_order_acquire) &&
+                           !paused_.load(std::memory_order_acquire) &&
+                           !activeState->wakeLoop.load(std::memory_order_acquire) &&
+                           serverFinalSeq_.load(std::memory_order_acquire) == preSeq &&
+                           platform::monotonicMs() < waitEnd) {
+                        platform::sleepMs(20);
+                    }
+                }
+            }
+
+            activeState->routingActive.store(false, std::memory_order_release);
+            if (!isDedicatedTranscribe && !paused_.load(std::memory_order_acquire)) {
+                flushFallbackAccumIfNeeded(/*force=*/true);
+            }
+            activeWs->close();
+            if (cbs_.onSessionBoundary && !stopRequested_.load(std::memory_order_acquire) &&
+                !paused_.load(std::memory_order_acquire)) {
+                cbs_.onSessionBoundary();
+            }
+
+            const uint64_t oldAudioSec = totalAudioSentMs / 1000ULL;
+            activeWs = std::move(standby.ws);
+            activeState = std::move(standby.connState);
+            modelName = standby.modelName;
+            isDedicatedTranscribe = standby.isDedicated;
+            useManualCommit = standby.useManualCommit;
+            standby.started = false;
+            standby.ok = false;
+            standby.readyAtMs = 0;
+            standby.finished.store(false, std::memory_order_release);
+            standby.wakeOnce.store(false, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> clk(connMu_);
+                activeConn_ = activeState;
+                standbyConn_.reset();
+                savedResumptionHandle_.clear();
+            }
+            {
+                std::lock_guard<std::mutex> mlk(metaMu_);
+                activeModelName_ = modelName;
+            }
+            resetPerConnectionParserState();
+            stripLeadingFlushEnd();
+            activeState->routingActive.store(true, std::memory_order_release);
+
+            const uint64_t nowSwap = platform::monotonicMs();
+            sessionStartMs = nowSwap;
+            lastActivityMs = nowSwap;
+            totalAudioSentMs = 0;
+            activeAudioSinceServerRxMs = 0;
+            seenServerRxMs = lastServerRxMs_.load(std::memory_order_acquire);
+            lastAudibleFinalSeq = serverFinalSeq_.load(std::memory_order_acquire);
+            hasUncommittedAudio = false;
+            stallPokeSent = false;
+            nextStandbyRetryMs = 0;
+            logInfo("RealtimeCaption: seamless fresh rollover [" + modelName + "] (" + reasonTag +
+                    ", streamedAudio=" + std::to_string(oldAudioSec) + "s)");
+            return true;
+        };
+
+        while (!stopRequested_.load(std::memory_order_acquire) && !paused_.load(std::memory_order_acquire)) {
+            const uint64_t curRx = lastServerRxMs_.load(std::memory_order_acquire);
+            if (curRx != seenServerRxMs) {
+                seenServerRxMs = curRx;
+                activeAudioSinceServerRxMs = 0;
+                stallPokeSent = false;
+            }
+            if (serverFinalSeq_.load(std::memory_order_acquire) != lastAudibleFinalSeq) {
+                hasUncommittedAudio = false;
+            }
+
+            bool peerClosed = false;
+            bool goAway = false;
+            {
+                std::lock_guard<std::mutex> wlk(activeState->mu);
+                peerClosed = activeState->peerClosed;
+                goAway = activeState->goAwayReceived;
+                if (!activeState->resumptionHandle.empty()) {
+                    std::lock_guard<std::mutex> clk(connMu_);
+                    savedResumptionHandle_ = activeState->resumptionHandle;
+                }
+            }
+
+            const uint64_t now = platform::monotonicMs();
+            bool needReconnect = peerClosed;
+            bool needIdleSleep = false;
+
+            if (!needReconnect && goAway && !hearingSpeech_.load(std::memory_order_acquire)) {
+                needReconnect = true;
+                plannedRolloverOrSleep = true;
+            }
+
+            // Transport stall watchdog: if continuous audible speech yields zero transcripts for >= stallWatchdogMs,
+            // nudge once with `audioStreamEnd: true`, then rotate cleanly to a fresh connection.
+            if (!needReconnect && activeAudioSinceServerRxMs >= stallPokeMs && !stallPokeSent &&
+                cfg_.kind == RealtimeStreamKind::GeminiLiveTranscribe) {
+                std::string pokeErr;
+                if (activeWs->sendText(buildGeminiLiveAudioStreamEndJson(), pokeErr)) {
+                    stallPokeSent = true;
+                    logInfo("RealtimeCaption: nudging quiet server turn with audioStreamEnd after " +
+                            std::to_string(activeAudioSinceServerRxMs) + "ms continuous audio");
+                }
+            }
+            if (!needReconnect && activeAudioSinceServerRxMs >= stallWatchdogMs) {
+                logWarn("RealtimeCaption: server transcription stall (" + std::to_string(activeAudioSinceServerRxMs) +
+                        "ms active speech with no response); resetting fresh session");
+                if (promoteReadyStandby(/*flushOldBeforeSwap=*/false, "stall-recovery")) {
+                    continue;
+                }
+                needReconnect = true;
+                plannedRolloverOrSleep = true;
+                clearHandleOnExit = true;
+            }
+
+            // Seamless pre-warmed fresh socket rotation for `gemini-transcribe-live-1`:
+            // rotates cleanly onto a fresh socket before the empirically observed ~144s server-side
+            // audio-offset degradation window (2-3s interim stalls + transient CoT interim glitches),
+            // draining the in-flight turn on the old socket while new audio buffers for the standby socket.
+            if (!needReconnect && cfg_.kind == RealtimeStreamKind::GeminiLiveTranscribe &&
+                isDedicatedTranscribe && totalAudioSentMs >= softFreshRolloverMs) {
+                if (!standby.started && now >= nextStandbyRetryMs) {
+                    startStandbyPrewarm();
+                } else if (standby.started && standby.finished.load(std::memory_order_acquire)) {
+                    standby.wakeOnce.store(false, std::memory_order_release);
+                    if (standby.ok) {
+                        const bool cleanSpot = !hasUncommittedAudio || !hearingSpeech_.load(std::memory_order_acquire);
+                        const bool mustCutover = (totalAudioSentMs >= hardFreshRolloverMs) ||
+                                                 (standby.readyAtMs > 0 && now >= standby.readyAtMs + 25000ULL);
+                        if (cleanSpot || mustCutover) {
+                            if (promoteReadyStandby(/*flushOldBeforeSwap=*/true, "fresh-window")) {
+                                continue;
+                            }
+                            nextStandbyRetryMs = now + 6000ULL;
+                        }
+                    } else {
+                        standby.reset(connMu_, standbyConn_);
+                        nextStandbyRetryMs = now + 8000ULL;
+                    }
+                }
+                const bool standbyDoneFailed = standby.finished.load(std::memory_order_acquire) && !standby.ok;
+                if (totalAudioSentMs >= hardFreshRolloverMs &&
+                    (!standby.started || standbyDoneFailed || totalAudioSentMs >= hardFreshRolloverMs + 6000ULL)) {
+                    logInfo("RealtimeCaption: proactive fresh rollover at streamed-audio ceiling");
+                    needReconnect = true;
+                    plannedRolloverOrSleep = true;
+                    clearHandleOnExit = true;
+                }
+            }
+
+            // Proactive 8.5-minute wall-clock rollover ceiling before Gemini's 10-minute connection cap
+            if (!needReconnect &&
+                cfg_.kind == RealtimeStreamKind::GeminiLiveTranscribe &&
+                now - sessionStartMs >= 510000ULL &&
+                (!hearingSpeech_.load(std::memory_order_acquire) || now - sessionStartMs >= 555000ULL)) {
+                logInfo("RealtimeCaption: proactive 8.5m session rollover");
+                needReconnect = true;
+                plannedRolloverOrSleep = true;
+                clearHandleOnExit = true;
+            }
+
+            // Sleep idle socket cleanly after 55 seconds of pure silence
+            if (!needReconnect && !hearingSpeech_.load(std::memory_order_acquire) &&
+                now - lastActivityMs >= 55000ULL) {
+                std::lock_guard<std::mutex> qlk(queueMu_);
+                if (sendQueue_.empty()) {
+                    needIdleSleep = true;
+                    plannedRolloverOrSleep = true;
+                    clearHandleOnExit = true;
+                }
+            }
+
+            if (!isDedicatedTranscribe) {
+                flushFallbackAccumIfNeeded(/*force=*/false);
+            }
+
+            if (needReconnect || needIdleSleep) break;
+
+            OutboundItem item;
+            bool hasItem = false;
+            {
+                std::unique_lock<std::mutex> qlk(queueMu_);
+                if (sendQueue_.empty()) {
+                    queueCv_.wait_for(qlk, std::chrono::milliseconds(40), [&]() {
+                        return stopRequested_.load(std::memory_order_acquire) ||
+                               paused_.load(std::memory_order_acquire) ||
+                               !sendQueue_.empty() ||
+                               activeState->wakeLoop.load(std::memory_order_acquire) ||
+                               standby.wakeOnce.load(std::memory_order_acquire);
+                    });
+                }
+                if (!sendQueue_.empty()) {
+                    item = std::move(sendQueue_.front());
+                    sendQueue_.pop_front();
+                    hasItem = true;
+                }
+            }
+            if (!hasItem) continue;
+
+            std::string frameJson;
+            if (item.kind == OutboundItem::Kind::AudioPcm16k) {
+                if (item.pcm.empty()) continue;
+                if (cfg_.kind == RealtimeStreamKind::GeminiLiveTranscribe) {
+                    frameJson = buildGeminiLiveAudioChunkJson(item.pcm.data(), item.pcm.size());
+                } else {
+                    up24k.process(item.pcm.data(), item.pcm.size(), pcm24kBuf);
+                    if (pcm24kBuf.empty()) continue;
+                    frameJson = buildOpenAiRealtimeAudioAppendJson(pcm24kBuf.data(), pcm24kBuf.size());
+                }
+            } else if (item.kind == OutboundItem::Kind::UpdatePrompt) {
+                if (cfg_.kind == RealtimeStreamKind::OpenAiRealtimeTranscribe) {
+                    frameJson = buildOpenAiRealtimeSetupJson(modelName, /*useServerVad=*/!useManualCommit, item.promptHint);
+                } else {
+                    continue;
+                }
+            } else {
+                if (cfg_.kind == RealtimeStreamKind::GeminiLiveTranscribe) {
+                    frameJson = buildGeminiLiveAudioStreamEndJson();
+                } else {
+                    up24k.flushTail(pcm24kBuf);
+                    if (!pcm24kBuf.empty()) {
+                        std::string tailErr;
+                        const std::string tailJson = buildOpenAiRealtimeAudioAppendJson(pcm24kBuf.data(), pcm24kBuf.size());
+                        if (!activeWs->sendText(tailJson, tailErr)) {
+                            logWarn("RealtimeCaption: send failed (" + tailErr + "); reconnecting");
+                            break;
+                        }
+                    }
+                    if (useManualCommit) {
+                        frameJson = buildOpenAiRealtimeAudioCommitJson();
+                    } else {
+                        continue;
+                    }
+                }
+            }
+
+            std::string sendErr;
+            if (!activeWs->sendText(frameJson, sendErr)) {
+                logWarn("RealtimeCaption: send failed (" + sendErr + "); reconnecting");
+                break;
+            }
+            lastActivityMs = platform::monotonicMs();
+            if (item.kind == OutboundItem::Kind::AudioPcm16k) {
+                const uint64_t chunkMs = std::max<uint64_t>(20ULL, (item.pcm.size() * 1000ULL) / kCaptionSampleRate);
+                totalAudioSentMs += chunkMs;
+                if (item.isAudible) {
+                    activeAudioSinceServerRxMs += chunkMs;
+                    hasUncommittedAudio = true;
+                    lastAudibleFinalSeq = serverFinalSeq_.load(std::memory_order_acquire);
+                }
+            }
+        }
+
+        standby.reset(connMu_, standbyConn_);
+        activeState->routingActive.store(false, std::memory_order_release);
+        const bool isPaused = paused_.load(std::memory_order_acquire);
+        if (!isPaused && !clearHandleOnExit) flushFallbackAccumIfNeeded(/*force=*/true);
+        connected_.store(false, std::memory_order_release);
+        activeWs->close();
+        {
+            std::lock_guard<std::mutex> clk(connMu_);
+            if (activeConn_ == activeState) activeConn_.reset();
+            if (clearHandleOnExit) savedResumptionHandle_.clear();
+        }
+        if (cbs_.onSessionBoundary && !stopRequested_.load(std::memory_order_acquire) && !isPaused) {
+            cbs_.onSessionBoundary();
+        }
+
+        if (stopRequested_.load(std::memory_order_acquire)) break;
+        if (paused_.load(std::memory_order_acquire)) continue;
+
+        const uint64_t liveDurMs = platform::monotonicMs() - sessionStartMs;
+        if (!plannedRolloverOrSleep && liveDurMs < 4000ULL) {
+            ++rapidDisconnectStreak;
+            const uint64_t backoffMs = static_cast<uint64_t>(
+                std::min(3000, 300 * (1 << std::min(rapidDisconnectStreak - 1, 3))));
+            const uint64_t waitEnd = platform::monotonicMs() + backoffMs;
+            while (!stopRequested_.load(std::memory_order_acquire) &&
+                   !paused_.load(std::memory_order_acquire) &&
+                   platform::monotonicMs() < waitEnd) {
+                platform::sleepMs(25);
+            }
+        } else {
+            rapidDisconnectStreak = 0;
+        }
+
+        {
+            std::lock_guard<std::mutex> qlk(queueMu_);
+            bool shouldWake = clearHandleOnExit || !sendQueue_.empty() || hearingSpeech_.load(std::memory_order_acquire);
+            if (!shouldWake) {
+                std::lock_guard<std::mutex> wlk(activeState->mu);
+                shouldWake = activeState->peerClosed || activeState->goAwayReceived;
+            }
+            if (!paused_.load(std::memory_order_acquire) && shouldWake) {
+                wakeRequested_ = true;
+            }
+        }
+    }
+
+    connected_.store(false, std::memory_order_release);
+    running_.store(false, std::memory_order_release);
+}
+
+} // namespace hoverdict

@@ -166,6 +166,32 @@ bool isKnownLatinTargetLanguageName(const std::string& low) {
     return isLatinLanguageCode(low);
 }
 
+bool shouldHoldBackStreamingPartialEcho(const std::string& originalText,
+                                        const std::string& partialTrans,
+                                        const std::string& targetLang) {
+    if (originalText.empty() || partialTrans.empty()) return false;
+    const ScriptCounts tSc = countScriptsUtf8(partialTrans);
+    if (tSc.total() == 0) return false;
+    const std::string low = toLowerAscii(targetLang.empty() ? "Simplified Chinese" : targetLang);
+    bool missingTargetScript = false;
+    if (low.find("chinese") != std::string::npos || low.find("zh") != std::string::npos ||
+        low.find("\xE4\xB8\xAD\xE6\x96\x87") != std::string::npos) {
+        missingTargetScript = (tSc.cjk == 0);
+    } else if (low.find("japanese") != std::string::npos || low == "ja") {
+        missingTargetScript = (tSc.kana == 0 && tSc.cjk == 0);
+    } else if (low.find("korean") != std::string::npos || low == "ko") {
+        missingTargetScript = (tSc.hangul == 0);
+    } else if (low.find("russian") != std::string::npos || low == "ru") {
+        missingTargetScript = (tSc.cyrillic == 0);
+    } else if (low.find("arabic") != std::string::npos || low == "ar") {
+        missingTargetScript = (tSc.arabic == 0);
+    }
+    if (!missingTargetScript) return false;
+    const std::string nOrig = normalizeDedupKey(originalText);
+    const std::string nPart = normalizeDedupKey(partialTrans);
+    return !nPart.empty() && !nOrig.empty() && nOrig.find(nPart) != std::string::npos;
+}
+
 } // namespace
 
 bool isSameLanguageCaptionSentinel(const std::string& raw) {
@@ -723,7 +749,8 @@ void CaptionTranslationPool::workerMain() {
                 if (lastEmitMs == 0 || now - lastEmitMs >= 16ULL) {
                     const std::string clean = cleanTranslatedCaptionOutput(acc, /*streamingPartial=*/true);
                     if (!clean.empty() && cbs.onPartial &&
-                        !isUntranslatedCaptionEcho(entry.job.originalText, clean, destLang)) {
+                        !isUntranslatedCaptionEcho(entry.job.originalText, clean, destLang) &&
+                        !shouldHoldBackStreamingPartialEcho(entry.job.originalText, clean, destLang)) {
                         lastEmitMs = now;
                         const bool effFinal = entry.job.isFinal || promotedFinal->load(std::memory_order_acquire);
                         cbs.onPartial(entry.job.sessionGen, entry.job.segId, clean, effFinal);
@@ -767,6 +794,7 @@ void CaptionTranslationPool::workerMain() {
 
         std::string finalTrans = isSameLang ? std::string{} : cleanTranslatedCaptionOutput(rawResult, /*streamingPartial=*/false);
 
+        bool suppressedEcho = false;
         if (resp.ok && !isSameLang && !finalTrans.empty() && !cancel->load(std::memory_order_acquire) &&
             isUntranslatedCaptionEcho(entry.job.originalText, finalTrans, destLang)) {
             logWarn("LiveCaption [Translate] rejected untranslated source echo on seg=" +
@@ -786,15 +814,16 @@ void CaptionTranslationPool::workerMain() {
                 logWarn("LiveCaption [Translate] retry still echoed source language on seg=" +
                         std::to_string(entry.job.segId) + " — suppressing untranslated echo");
                 finalTrans.clear();
-                resp.ok = false;
+                suppressedEcho = true;
+                resp.ok = true;
                 resp.error.clear();
             }
         }
 
-        const bool okDone = resp.ok && (isSameLang || !finalTrans.empty());
+        const bool okDone = resp.ok && (isSameLang || suppressedEcho || !finalTrans.empty());
         bool stillCurrent = false;
         bool effFinal = false;
-        finalizeAndReleaseSlot(okDone, finalTrans, stillCurrent, effFinal);
+        finalizeAndReleaseSlot(okDone && !suppressedEcho, finalTrans, stillCurrent, effFinal);
 
         if (!stillCurrent) continue;
 

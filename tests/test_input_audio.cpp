@@ -852,6 +852,14 @@ void testTouchpadGestureAndCapabilities() {
             rs.processSilence(441, 44100, silOut); // 100 * 10ms = 1.000s -> 16000 samples
         }
         EXPECT_TRUE(silOut.size() >= 15999u && silOut.size() <= 16001u);
+
+        // Regression: 256-sample chunk @ 48 kHz hits exact boundary `srcPhase == 255.0 == frameCount - 1`
+        // (must clamp i1 to frameCount - 1 without reading past mono[255]).
+        StreamingResampler16k rs48;
+        std::vector<int16_t> sil48;
+        rs48.processSilence(256, 48000, sil48);
+        EXPECT_EQ(sil48.size(), static_cast<size_t>(86));
+        for (int16_t s : sil48) EXPECT_EQ(s, static_cast<int16_t>(0));
     }
 
     // 8) LookupOrchestrator direct Live Caption hit skips screen capture & notifyPopupHidden unfreezes pinned popup

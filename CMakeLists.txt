@@ -176,6 +176,7 @@ set(HOVERDICT_CORE_SHARED_SOURCES
     src/caption/speech_runtime.cpp
     src/caption/realtime_protocol.cpp
     src/caption/realtime_caption_session.cpp
+    src/caption/realtime_caption_loop.cpp
     src/caption/caption_context.cpp
     src/caption/caption_translator.cpp
     src/caption/caption_client.cpp

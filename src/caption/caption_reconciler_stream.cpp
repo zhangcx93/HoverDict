@@ -5,6 +5,49 @@
 
 namespace hoverdict {
 
+namespace {
+
+bool isUnspacedCjkJoinBoundary(const std::string& left, const std::string& right) {
+    if (left.empty() || right.empty()) return false;
+    uint32_t lastCp = 0;
+    for (size_t i = 0; i < left.size(); ) {
+        lastCp = decodeUtf8Codepoint(left, i);
+    }
+    size_t rPos = 0;
+    const uint32_t firstRightCp = decodeUtf8Codepoint(right, rPos);
+    const bool rightCjk = isCjkIdeographCp(firstRightCp) || isKanaCp(firstRightCp);
+    const bool leftCjkOrFullwidthPunct =
+        isCjkIdeographCp(lastCp) || isKanaCp(lastCp) ||
+        (lastCp >= 0x3000u && lastCp <= 0x303Fu) ||
+        (lastCp >= 0xFF01u && lastCp <= 0xFF60u);
+    return rightCjk && leftCjkOrFullwidthPunct;
+}
+
+std::string joinCaptionClauses(const std::vector<std::string>& clauses, size_t startIdx) {
+    if (startIdx >= clauses.size()) return {};
+    if (startIdx + 1 == clauses.size()) return clauses[startIdx];
+    std::string out = clauses[startIdx];
+    for (size_t i = startIdx + 1; i < clauses.size(); ++i) {
+        if (clauses[i].empty()) continue;
+        if (!out.empty() && !isUnspacedCjkJoinBoundary(out, clauses[i])) {
+            out.push_back(' ');
+        }
+        out += clauses[i];
+    }
+    return out;
+}
+
+bool interimUtteranceSharesContext(const std::string& oldNorm, const std::string& newNorm) {
+    if (oldNorm.empty() || newNorm.empty()) return false;
+    const size_t prefCheck = std::min<size_t>({ 4u, oldNorm.size(), newNorm.size() });
+    if (prefCheck >= 2u && oldNorm.compare(0, prefCheck, newNorm, 0, prefCheck) == 0) return true;
+    if (newNorm.size() >= 4u && oldNorm.find(newNorm) != std::string::npos) return true;
+    if (oldNorm.size() >= 4u && newNorm.find(oldNorm) != std::string::npos) return true;
+    return false;
+}
+
+} // namespace
+
 std::string CaptionReconciler::findPriorSentenceContext(uint64_t excludeSegId) const {
     bool passedExcluded = (excludeSegId == 0);
     for (auto it = segments_.rbegin(); it != segments_.rend(); ++it) {
@@ -165,6 +208,8 @@ bool CaptionReconciler::applyRealtimeInterim(const std::string& rawInterim,
                 }
             }
             activeTailSegId_ = 0;
+            activeTailCreatedMs_ = 0;
+            activeTailStableHits_ = 0;
         }
         if (segId == 0) {
             CaptionSegment created;
@@ -183,13 +228,41 @@ bool CaptionReconciler::applyRealtimeInterim(const std::string& rawInterim,
         changed = true;
     };
 
+    // 4) Local-Agreement (LA-2) stability confirmation for speculative interim sentence peeling:
+    //    `interimInputTranscription` is explicitly speculative and can be revised or completely replaced
+    //    on the next frame (~300-450ms). Never permanently lock leading sentences from a single unconfirmed
+    //    interim frame — require the normalized leading sentence to remain stable across >= 2 consecutive
+    //    interim updates (authoritative `inputTranscription` still commits immediately via commitRealtimeFinal).
+    size_t confirmedCount = 0;
     if (sentences.size() >= 2) {
-        for (size_t j = 0; j + 1 < sentences.size(); ++j) {
+        const size_t leadCount = sentences.size() - 1;
+        std::vector<PendingInterimLead> nextLeads;
+        nextLeads.reserve(leadCount);
+        bool prefixStillMatching = true;
+        for (size_t j = 0; j < leadCount; ++j) {
+            const std::string key = normalizeCaptionCompareKey(sentences[j]);
+            uint32_t hits = 1;
+            if (prefixStillMatching && j < pendingInterimLeads_.size() &&
+                !key.empty() && pendingInterimLeads_[j].normKey == key) {
+                hits = pendingInterimLeads_[j].seenCount + 1;
+            } else {
+                prefixStillMatching = false;
+            }
+            nextLeads.push_back(PendingInterimLead{ key, hits });
+        }
+        while (confirmedCount < leadCount && nextLeads[confirmedCount].seenCount >= 2u) {
+            ++confirmedCount;
+        }
+        for (size_t j = 0; j < confirmedCount; ++j) {
             commitImmutableRow(sentences[j]);
         }
+        pendingInterimLeads_.assign(nextLeads.begin() + static_cast<std::ptrdiff_t>(confirmedCount),
+                                    nextLeads.end());
+    } else {
+        pendingInterimLeads_.clear();
     }
 
-    const std::string& activeTail = sentences.back();
+    const std::string activeTail = joinCaptionClauses(sentences, confirmedCount);
     CaptionSegment* active = (activeTailSegId_ != 0) ? findById(activeTailSegId_) : nullptr;
     if (!active) {
         CaptionSegment created;
@@ -198,6 +271,8 @@ bool CaptionReconciler::applyRealtimeInterim(const std::string& rawInterim,
         created.streaming = true;
         created.updatedAtMs = nowMs;
         activeTailSegId_ = created.id;
+        activeTailCreatedMs_ = nowMs;
+        activeTailStableHits_ = 1;
         segments_.push_back(std::move(created));
         trimToLimit();
         outActions.push_back(RealtimeSegmentAction{
@@ -205,43 +280,58 @@ bool CaptionReconciler::applyRealtimeInterim(const std::string& rawInterim,
         });
         changed = true;
     } else if (active->original != activeTail) {
-        // Distinguish transient ASR truncation flicker from a brand-new disjoint utterance after pause/rollover
+        // Distinguish transient ASR truncation flicker, retracted 1-frame speculative hypotheses,
+        // and genuine brand-new disjoint utterances after a silent server turn rollover.
         const std::string oldNorm = normalizeCaptionCompareKey(active->original);
         const std::string newNorm = normalizeCaptionCompareKey(activeTail);
         const size_t oldNormLen = oldNorm.size();
         const size_t newNormLen = newNorm.size();
+        const bool sharesOldUtterance = (newNormLen == 0) || interimUtteranceSharesContext(oldNorm, newNorm);
+        const bool oldTailConfirmedStable =
+            (activeTailStableHits_ >= 2u) ||
+            (nowMs >= activeTailCreatedMs_ && (nowMs - activeTailCreatedMs_) >= 700ULL);
+
         if (oldNormLen >= 16 && newNormLen * 2 < oldNormLen) {
-            const size_t prefCheck = std::min<size_t>(4, newNormLen);
-            const bool sharesOldUtterance =
-                (newNormLen == 0) ||
-                (prefCheck >= 2 && oldNorm.compare(0, prefCheck, newNorm, 0, prefCheck) == 0) ||
-                (newNormLen >= 4 && oldNorm.find(newNorm) != std::string::npos);
             if (sharesOldUtterance) {
                 return changed;
             }
-            active->streaming = expectTranslation;
-            active->updatedAtMs = nowMs;
-            outActions.push_back(RealtimeSegmentAction{
-                active->id, active->original, buildPriorDialogueContext(active->id), active->translation, true
-            });
-            committedTurnAnchors_.clear();
-            turnPrevFinal_ = active->original;
+            if (oldTailConfirmedStable) {
+                active->streaming = expectTranslation;
+                active->updatedAtMs = nowMs;
+                outActions.push_back(RealtimeSegmentAction{
+                    active->id, active->original, buildPriorDialogueContext(active->id), active->translation, true
+                });
+                committedTurnAnchors_.clear();
+                pendingInterimLeads_.clear();
+                turnPrevFinal_ = active->original;
 
-            CaptionSegment created;
-            created.id = nextId_++;
-            created.original = activeTail;
-            created.streaming = true;
-            created.updatedAtMs = nowMs;
-            activeTailSegId_ = created.id;
-            segments_.push_back(std::move(created));
-            trimToLimit();
-            outActions.push_back(RealtimeSegmentAction{
-                activeTailSegId_, activeTail, buildPriorDialogueContext(activeTailSegId_), {}, false
-            });
-            changed = true;
-            lastRawInterim_ = cleanFull;
-            lastActivityMs_ = nowMs;
-            return true;
+                CaptionSegment created;
+                created.id = nextId_++;
+                created.original = activeTail;
+                created.streaming = true;
+                created.updatedAtMs = nowMs;
+                activeTailSegId_ = created.id;
+                activeTailCreatedMs_ = nowMs;
+                activeTailStableHits_ = 1;
+                segments_.push_back(std::move(created));
+                trimToLimit();
+                outActions.push_back(RealtimeSegmentAction{
+                    activeTailSegId_, activeTail, buildPriorDialogueContext(activeTailSegId_), {}, false
+                });
+                changed = true;
+                lastRawInterim_ = cleanFull;
+                lastActivityMs_ = nowMs;
+                return true;
+            }
+        }
+        if (sharesOldUtterance) {
+            ++activeTailStableHits_;
+        } else {
+            if (!oldTailConfirmedStable) {
+                active->translation.clear();
+            }
+            activeTailCreatedMs_ = nowMs;
+            activeTailStableHits_ = 1;
         }
         active->original = activeTail;
         if (expectTranslation && active->translation.empty()) active->sameLanguage = false;
@@ -309,7 +399,10 @@ std::vector<RealtimeSegmentAction> CaptionReconciler::commitRealtimeFinal(const 
             }
         }
         committedTurnAnchors_.clear();
+        pendingInterimLeads_.clear();
         activeTailSegId_ = 0;
+        activeTailCreatedMs_ = 0;
+        activeTailStableHits_ = 0;
         turnPrevFinal_.clear();
         lastRawInterim_.clear();
         return actions;
@@ -347,7 +440,10 @@ std::vector<RealtimeSegmentAction> CaptionReconciler::commitRealtimeFinal(const 
     }
 
     committedTurnAnchors_.clear();
+    pendingInterimLeads_.clear();
     activeTailSegId_ = 0;
+    activeTailCreatedMs_ = 0;
+    activeTailStableHits_ = 0;
     turnPrevFinal_.clear();
     lastRawInterim_.clear();
     lastActivityMs_ = nowMs;
@@ -370,7 +466,10 @@ std::vector<RealtimeSegmentAction> CaptionReconciler::sealOpenRealtimeTurn(uint6
         }
     }
     committedTurnAnchors_.clear();
+    pendingInterimLeads_.clear();
     activeTailSegId_ = 0;
+    activeTailCreatedMs_ = 0;
+    activeTailStableHits_ = 0;
     turnPrevFinal_.clear();
     lastRawInterim_.clear();
     return actions;
@@ -387,7 +486,10 @@ void CaptionReconciler::sealSessionForStop(uint64_t nowMs) {
         }
     }
     committedTurnAnchors_.clear();
+    pendingInterimLeads_.clear();
     activeTailSegId_ = 0;
+    activeTailCreatedMs_ = 0;
+    activeTailStableHits_ = 0;
     turnPrevFinal_.clear();
     lastRawInterim_.clear();
     for (auto& s : segments_) {

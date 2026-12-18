@@ -380,11 +380,16 @@ void testCaptionContextWarmupAndVisualAccumulation() {
         EXPECT_TRUE(JsonValue::parse(buildOpenAiRealtimeSetupJson("gpt-live-transcribe", false, ""), oaiNoHint));
         EXPECT_TRUE(!oaiNoHint.get("session").get("audio").get("input").get("transcription").has("prompt"));
 
-        // Dedicated Gemini transcribe MUST NOT emit systemInstruction (keeps WS setup safe)
+        // Dedicated Gemini transcribe MUST NOT emit systemInstruction, and maps ASR hints into official `customVocabulary`
         JsonValue gemDed;
         EXPECT_TRUE(JsonValue::parse(
-            buildGeminiLiveSetupJson("gemini-transcribe-live-1", true, false, "", "Overwatch"), gemDed));
+            buildGeminiLiveSetupJson("gemini-transcribe-live-1", true, false, "", "Overwatch, Ruliad"), gemDed));
         EXPECT_TRUE(!gemDed.get("setup").has("systemInstruction"));
+        EXPECT_TRUE(gemDed.get("setup").get("inputAudioTranscription").get("languageCodes").isArray());
+        EXPECT_EQ(gemDed.get("setup").get("inputAudioTranscription").get("customVocabulary").asArray().size(),
+                  static_cast<size_t>(2));
+        EXPECT_EQ(gemDed.get("setup").get("inputAudioTranscription").get("customVocabulary").asArray()[0].asString(),
+                  std::string("Overwatch"));
 
         // Non-dedicated native audio fallback includes domain vocabulary hint in systemInstruction
         JsonValue gemFb;

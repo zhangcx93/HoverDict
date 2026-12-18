@@ -74,11 +74,11 @@ struct CaptionTranslateCallbacks {
 
 // Non-blocking concurrent streaming translation worker pool for Live Caption.
 // Completely decouples translation from Stage-1 ASR so slow sentences never stall incoming speech,
-// runs up to 3 concurrent HTTP/2 SSE translations on cloud endpoints (1 serialized slot on local GPUs),
+// runs up to 5 concurrent HTTP/2 SSE translations on cloud endpoints (1 serialized slot on local GPUs),
 // prioritizes finalized sentences over speculative interim updates, and cancels stale in-flight jobs immediately.
 class CaptionTranslationPool {
 public:
-    static constexpr size_t kPoolThreads = 3;
+    static constexpr size_t kPoolThreads = 5;
 
     CaptionTranslationPool();
     ~CaptionTranslationPool();

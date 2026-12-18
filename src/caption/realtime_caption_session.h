@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -30,10 +31,14 @@ struct RealtimeSessionConfig {
     std::string modelOverride;
     // Optional canonical vocabulary bias prompt for ASR backends that support it
     std::string initialPromptHint;
+    // Optional session-hygiene overrides (0 = production defaults; overridden in deterministic unit tests).
+    uint64_t freshRolloverSoftAudioMs = 0; // Default 95,000 ms total streamed audio before pre-warming fresh socket
+    uint64_t freshRolloverHardAudioMs = 0; // Default 125,000 ms hard total streamed audio ceiling before cutover
+    uint64_t stallWatchdogMs = 0;          // Default 10,000 ms continuous audible speech with zero server transcripts
 };
 
 struct RealtimeCaptionCallbacks {
-    // Low-latency live partial text updated while speaker is actively talking (~100-350ms).
+    // Low-latency live partial text updated while speaker is actively talking (~100-450ms).
     std::function<void(const std::string& interimText)> onInterimTranscript;
     // Finalized, auto-corrected, punctuated segment committed by server ASR.
     std::function<void(const std::string& finalText)> onFinalTranscript;
@@ -109,7 +114,7 @@ struct Upsampler16kTo24k {
 // Full-duplex real-time WebSocket ASR streamer for Gemini Live (gemini-transcribe-live-1) and
 // OpenAI Realtime (gpt-live-transcribe / gpt-4o-mini-transcribe).
 // Streams 100ms raw PCM16 chunks continuously with zero audio-thread blocking, handles automatic
-// model negotiation, idle connection sleep, and seamless 8.5-min / GoAway session rollover.
+// model negotiation, idle connection sleep, and seamless pre-warmed socket rollover.
 class RealtimeCaptionSession {
 public:
     RealtimeCaptionSession();
@@ -128,7 +133,7 @@ public:
     void flushActiveSpeech();
 
     // Updates ASR vocabulary bias prompt mid-session (sends in-band session.update on OpenAI Realtime
-    // without disconnecting; cached for next reconnect/rollover on fallback audio streams).
+    // without disconnecting; cached for next reconnect/rollover on Gemini Live).
     void updatePromptHint(const std::string& promptHint);
 
     // Suspends or resumes streaming cleanly: pausing closes the active WebSocket, clears stale
@@ -146,10 +151,26 @@ private:
         Kind kind = Kind::AudioPcm16k;
         std::vector<int16_t> pcm;
         std::string promptHint;
+        bool isAudible = false;
+    };
+
+    struct WsConnState {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool setupComplete = false;
+        bool peerClosed = false;
+        uint16_t peerCloseCode = 0;
+        std::string peerCloseReason;
+        std::string peerError;
+        bool goAwayReceived = false;
+        std::string resumptionHandle;
+        std::atomic<bool> wakeLoop{ false };
+        std::atomic<bool> routingActive{ false };
     };
 
     void runLoop();
     bool connectAndSetup(platform::WebSocketClient& ws,
+                         const std::shared_ptr<WsConnState>& connState,
                          int setupTier,
                          const std::string& resumptionHandle,
                          std::string& outModelName,
@@ -157,9 +178,11 @@ private:
                          bool& outUseManualCommit,
                          std::string& outError,
                          bool& outPermanentModelReject);
-    void handleIncomingJson(const std::string& jsonText,
+    void handleIncomingJson(const std::shared_ptr<WsConnState>& connState,
+                            const std::string& jsonText,
                             bool isDedicatedTranscribe);
     void flushFallbackAccumIfNeeded(bool force);
+    void resetPerConnectionParserState();
 
     static constexpr size_t kChunkSamples100Ms = (kCaptionSampleRate * 100) / 1000; // 1600 samples = 100 ms
     static constexpr size_t kPreRollChunks = 3;                                     // 300 ms pre-roll
@@ -174,6 +197,8 @@ private:
     std::atomic<bool> connected_{ false };
     std::atomic<bool> hearingSpeech_{ false };
     std::atomic<bool> useManualCommit_{ false };
+    std::atomic<uint64_t> serverFinalSeq_{ 0 };
+    std::atomic<uint64_t> lastServerRxMs_{ 0 };
 
     mutable std::mutex metaMu_;
     std::string activeModelName_;
@@ -186,7 +211,6 @@ private:
     bool streamAwake_ = false;
     uint32_t silentChunksSinceVoice_ = 0;
     uint32_t activeChunksSinceCommit_ = 0;
-    uint32_t voiceStreakChunks_ = 0;
     float noiseFloorRms_ = 0.0020f;
 
     // Outbound send queue (protected by queueMu_)
@@ -196,16 +220,11 @@ private:
     bool wakeRequested_ = false;
     uint64_t lastAudioEnqueueMs_ = 0;
 
-    // Live socket session state (protected by wsEventMu_)
-    std::mutex wsEventMu_;
-    std::condition_variable wsEventCv_;
-    bool setupComplete_ = false;
-    bool peerClosed_ = false;
-    uint16_t peerCloseCode_ = 0;
-    std::string peerCloseReason_;
-    std::string peerError_;
-    bool goAwayReceived_ = false;
-    std::string resumptionHandle_;
+    // Active / standby socket state & session resumption token (protected by connMu_)
+    std::mutex connMu_;
+    std::shared_ptr<WsConnState> activeConn_;
+    std::shared_ptr<WsConnState> standbyConn_;
+    std::string savedResumptionHandle_;
 
     // Parser accumulation state (protected by parseMu_)
     std::mutex parseMu_;

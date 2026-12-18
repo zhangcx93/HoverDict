@@ -4,7 +4,7 @@
 #include "common/utf8.h"
 
 #include <algorithm>
-#include <cmath>
+#include <unordered_set>
 
 namespace hoverdict {
 
@@ -45,6 +45,44 @@ std::string normalizeGeminiModelPath(const std::string& modelName) {
     return "models/" + m;
 }
 
+// Parses comma/semicolon-separated domain terms for Gemini Live `inputAudioTranscription.customVocabulary`
+// (officially documented up to 1,000 terms; capped conservatively here to keep setup payload compact).
+std::vector<std::string> parseGeminiCustomVocabulary(const std::string& promptHint) {
+    std::vector<std::string> terms;
+    if (promptHint.empty()) return terms;
+
+    std::string norm;
+    norm.reserve(promptHint.size());
+    for (size_t i = 0; i < promptHint.size(); ) {
+        if (promptHint[i] == ';' || promptHint[i] == '\n' || promptHint[i] == '\r') {
+            norm.push_back(',');
+            ++i;
+        } else if (i + 3 <= promptHint.size() &&
+                   (promptHint.compare(i, 3, "\xEF\xBC\x8C") == 0 ||
+                    promptHint.compare(i, 3, "\xE3\x80\x81") == 0 ||
+                    promptHint.compare(i, 3, "\xEF\xBC\x9B") == 0)) {
+            norm.push_back(',');
+            i += 3;
+        } else {
+            norm.push_back(promptHint[i++]);
+        }
+    }
+
+    std::unordered_set<std::string> seen;
+    for (size_t pos = 0; pos < norm.size() && terms.size() < 64u; ) {
+        size_t sep = norm.find(',', pos);
+        if (sep == std::string::npos) sep = norm.size();
+        std::string term = trimAscii(norm.substr(pos, sep - pos));
+        pos = sep + 1;
+        if (term.empty() || term.size() > 48u) continue;
+        const std::string key = toLowerAscii(term);
+        if (seen.insert(key).second) {
+            terms.push_back(std::move(term));
+        }
+    }
+    return terms;
+}
+
 } // namespace
 
 std::string buildGeminiLiveWsUrl(const std::string& endpoint, const std::string& apiKey) {
@@ -76,9 +114,25 @@ std::string buildGeminiLiveSetupJson(const std::string& modelName,
     genCfg["responseModalities"] = std::move(modalities);
     setup["generationConfig"] = std::move(genCfg);
 
-    setup["inputAudioTranscription"] = JsonValue::object();
+    if (isDedicatedTranscribe) {
+        // Follow Google's official `live-transcribe` WebSocket setup verbatim:
+        // automatic language detection (`languageCodes: []`), optional `customVocabulary`,
+        // and Google's default Automatic VAD (~800 ms) without aggressive sensitivity/silence overrides
+        // or unsupported Live Agent fields (`sessionResumption` / `contextWindowCompression`).
+        JsonValue iat = JsonValue::object();
+        iat["languageCodes"] = JsonValue::array();
+        if (!minimalSetup) {
+            const auto vocab = parseGeminiCustomVocabulary(promptHint);
+            if (!vocab.empty()) {
+                JsonValue arr = JsonValue::array();
+                for (const auto& t : vocab) arr.push_back(t);
+                iat["customVocabulary"] = std::move(arr);
+            }
+        }
+        setup["inputAudioTranscription"] = std::move(iat);
+    } else {
+        setup["inputAudioTranscription"] = JsonValue::object();
 
-    if (!isDedicatedTranscribe) {
         std::string sysTxt = "You are a silent passive speech transcriber. Listen silently and never speak or reply.";
         const std::string cleanHint = trimAscii(truncateUtf8Bytes(trimAscii(promptHint), 200));
         if (!cleanHint.empty()) {
@@ -91,35 +145,33 @@ std::string buildGeminiLiveSetupJson(const std::string& modelName,
         JsonValue sysInst = JsonValue::object();
         sysInst["parts"] = std::move(sysParts);
         setup["systemInstruction"] = std::move(sysInst);
-    }
 
-    if (!minimalSetup) {
-        JsonValue aad = JsonValue::object();
-        aad["disabled"] = false;
-        aad["startOfSpeechSensitivity"] = "START_SENSITIVITY_HIGH";
-        aad["endOfSpeechSensitivity"] = "END_SENSITIVITY_HIGH";
-        aad["prefixPaddingMs"] = 180;
-        aad["silenceDurationMs"] = isDedicatedTranscribe ? 360 : 400;
+        if (!minimalSetup) {
+            // Native-audio Live Agent models support official sliding-window compression,
+            // sessionResumption, and Google's recommended 500-800ms VAD silenceDurationMs.
+            JsonValue aad = JsonValue::object();
+            aad["disabled"] = false;
+            aad["prefixPaddingMs"] = 200;
+            aad["silenceDurationMs"] = 600;
 
-        JsonValue rtCfg = JsonValue::object();
-        rtCfg["automaticActivityDetection"] = std::move(aad);
-        setup["realtimeInputConfig"] = std::move(rtCfg);
+            JsonValue rtCfg = JsonValue::object();
+            rtCfg["automaticActivityDetection"] = std::move(aad);
+            setup["realtimeInputConfig"] = std::move(rtCfg);
 
-        JsonValue resump = JsonValue::object();
-        if (!resumptionHandle.empty()) {
-            resump["handle"] = resumptionHandle;
-        }
-        setup["sessionResumption"] = std::move(resump);
+            JsonValue resump = JsonValue::object();
+            if (!resumptionHandle.empty()) {
+                resump["handle"] = resumptionHandle;
+            }
+            setup["sessionResumption"] = std::move(resump);
 
-        if (!isDedicatedTranscribe) {
             JsonValue comp = JsonValue::object();
             comp["slidingWindow"] = JsonValue::object();
             setup["contextWindowCompression"] = std::move(comp);
+        } else if (!resumptionHandle.empty()) {
+            JsonValue resump = JsonValue::object();
+            resump["handle"] = resumptionHandle;
+            setup["sessionResumption"] = std::move(resump);
         }
-    } else if (!resumptionHandle.empty()) {
-        JsonValue resump = JsonValue::object();
-        resump["handle"] = resumptionHandle;
-        setup["sessionResumption"] = std::move(resump);
     }
 
     JsonValue root = JsonValue::object();

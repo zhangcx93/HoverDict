@@ -621,13 +621,17 @@ void testLiveCaptionPipelineAndLayout() {
         std::vector<RealtimeSegmentAction> rwActs;
         EXPECT_TRUE(rewriteRec.applyRealtimeInterim(
             "The architecture handles ten thousand requests per second. "
-            "And we built it for the team. Now latency stays", 1000, true, rwActs));
+            "And we built it for the team. Now latency", 1000, true, rwActs));
+        // Second consecutive interim confirms leading S1 & S2 via LA-2 before committing immutable anchors
+        EXPECT_TRUE(rewriteRec.applyRealtimeInterim(
+            "The architecture handles ten thousand requests per second. "
+            "And we built it for the team. Now latency stays", 1150, true, rwActs));
         EXPECT_EQ(rewriteRec.segments().size(), static_cast<size_t>(3));
         const uint64_t rId0 = rewriteRec.segments()[0].id;
         const uint64_t rId1 = rewriteRec.segments()[1].id;
         const uint64_t rId2 = rewriteRec.segments()[2].id;
-        rewriteRec.updateSegmentTranslation(rId0, "ZH_S1", true, 1050);
-        rewriteRec.updateSegmentTranslation(rId1, "ZH_S2", true, 1060);
+        rewriteRec.updateSegmentTranslation(rId0, "ZH_S1", true, 1180);
+        rewriteRec.updateSegmentTranslation(rId1, "ZH_S2", true, 1190);
 
         // Sentence 2 is heavily rewritten (>60% words changed) while Sentence 3 extends: 0 duplicate rows!
         EXPECT_TRUE(rewriteRec.applyRealtimeInterim(
@@ -641,10 +645,13 @@ void testLiveCaptionPipelineAndLayout() {
         EXPECT_EQ(rewriteRec.segments()[1].translation, std::string("ZH_S2"));
         EXPECT_EQ(rewriteRec.segments()[2].original, std::string("Now latency stays ultra low"));
 
-        // Middle-anchor rewrite resyncs cleanly onto Sentence 3 without duplicating anything
+        // Middle-anchor rewrite resyncs cleanly onto Sentence 3 without duplicating anything (2 frames confirm S3)
         EXPECT_TRUE(rewriteRec.applyRealtimeInterim(
             "The architecture handles ten thousand requests per second. "
-            "Completely rewritten middle clause words here. Now latency stays ultra low. Fourth begins", 1600, true, rwActs));
+            "Completely rewritten middle clause words here. Now latency stays ultra low. Fourth", 1600, true, rwActs));
+        EXPECT_TRUE(rewriteRec.applyRealtimeInterim(
+            "The architecture handles ten thousand requests per second. "
+            "Completely rewritten middle clause words here. Now latency stays ultra low. Fourth begins", 1750, true, rwActs));
         EXPECT_EQ(rewriteRec.segments().size(), static_cast<size_t>(4));
         EXPECT_EQ(rewriteRec.segments()[2].original, std::string("Now latency stays ultra low."));
         EXPECT_EQ(rewriteRec.segments()[3].original, std::string("Fourth begins"));

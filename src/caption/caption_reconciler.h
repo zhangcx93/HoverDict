@@ -175,6 +175,11 @@ private:
         std::vector<std::string> tokens;
     };
 
+    struct PendingInterimLead {
+        std::string normKey;
+        uint32_t seenCount = 0;
+    };
+
     CaptionSegment* findById(uint64_t segId);
     CaptionSegment* insertSegmentOrdered(CaptionSegment&& seg);
     std::string findPriorSentenceContext(uint64_t excludeSegId) const;
@@ -184,7 +189,10 @@ private:
     uint64_t nextId_ = 1;
     uint64_t lastActivityMs_ = 0;
     std::vector<CommittedTurnAnchor> committedTurnAnchors_;
+    std::vector<PendingInterimLead> pendingInterimLeads_;
     uint64_t activeTailSegId_ = 0;
+    uint64_t activeTailCreatedMs_ = 0;
+    uint32_t activeTailStableHits_ = 0;
     std::string turnPrevFinal_;
     std::string lastRawInterim_;
 };

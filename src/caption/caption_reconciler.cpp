@@ -546,7 +546,10 @@ void CaptionReconciler::clear() {
     nextId_ = 1;
     lastActivityMs_ = 0;
     committedTurnAnchors_.clear();
+    pendingInterimLeads_.clear();
     activeTailSegId_ = 0;
+    activeTailCreatedMs_ = 0;
+    activeTailStableHits_ = 0;
     turnPrevFinal_.clear();
     lastRawInterim_.clear();
 }
@@ -782,7 +785,12 @@ void CaptionReconciler::finalizeSegment(uint64_t segId,
 }
 
 void CaptionReconciler::discardSegment(uint64_t segId) {
-    if (segId == activeTailSegId_) activeTailSegId_ = 0;
+    if (segId == activeTailSegId_) {
+        activeTailSegId_ = 0;
+        activeTailCreatedMs_ = 0;
+        activeTailStableHits_ = 0;
+        pendingInterimLeads_.clear();
+    }
     committedTurnAnchors_.erase(
         std::remove_if(committedTurnAnchors_.begin(), committedTurnAnchors_.end(),
                        [segId](const CommittedTurnAnchor& a) { return a.segId == segId; }),

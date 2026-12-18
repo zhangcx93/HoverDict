@@ -126,7 +126,9 @@ void StreamingResampler16k::processFloat(const float* interleaved,
         const int i0 = static_cast<int>(std::floor(srcPhase));
         const float frac = static_cast<float>(srcPhase - static_cast<double>(i0));
         const float s0 = (i0 < 0) ? prevMono : mono[static_cast<size_t>(i0)];
-        const float s1 = (i0 + 1 < 0) ? prevMono : mono[static_cast<size_t>(i0 + 1)];
+        const float s1 = (i0 + 1 < 0)
+            ? prevMono
+            : mono[std::min(static_cast<size_t>(i0 + 1), frameCount - 1)];
         appendOutMono16k.push_back(clampToInt16(s0 + (s1 - s0) * frac));
         srcPhase += step;
     }

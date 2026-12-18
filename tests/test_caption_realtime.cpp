@@ -237,11 +237,74 @@ public:
             closeWsTestSock(listenSock_);
             listenSock_ = kWsInvalidSock;
         }
+        {
+            std::lock_guard<std::mutex> lk(clientsMu_);
+            for (WsTestSock s : activeClients_) {
+                if (s != kWsInvalidSock) closeWsTestSock(s);
+            }
+            activeClients_.clear();
+        }
         if (thr_.joinable()) thr_.join();
+        for (auto& w : workers_) {
+            if (w.joinable()) w.join();
+        }
+        workers_.clear();
     }
 
 private:
     static constexpr WsTestSock kInvalidSocket = kWsInvalidSock;
+
+    void handleClient(WsTestSock client) {
+        {
+            std::lock_guard<std::mutex> lk(clientsMu_);
+            activeClients_.push_back(client);
+        }
+        std::string req;
+        char buf[2048];
+        while (req.find("\r\n\r\n") == std::string::npos && req.size() < 16384) {
+            int r = recv(client, buf, sizeof(buf), 0);
+            if (r <= 0) break;
+            req.append(buf, static_cast<size_t>(r));
+        }
+        const size_t eol = req.find("\r\n");
+        const std::string reqLine = (eol != std::string::npos) ? req.substr(0, eol) : req;
+
+        std::string wsKey;
+        const std::string lowReq = toLowerAscii(req);
+        const size_t keyPos = lowReq.find("sec-websocket-key:");
+        if (keyPos != std::string::npos) {
+            size_t vStart = keyPos + 18;
+            while (vStart < req.size() && (req[vStart] == ' ' || req[vStart] == '\t')) ++vStart;
+            size_t vEnd = req.find("\r\n", vStart);
+            wsKey = trimAscii(req.substr(vStart, vEnd - vStart));
+        }
+
+        if (!wsKey.empty()) {
+            const std::string combined = wsKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+            uint8_t digest[20]{};
+            computeSha1(reinterpret_cast<const uint8_t*>(combined.data()), combined.size(), digest);
+            const std::string acceptVal = base64Encode(digest, 20);
+            const std::string resp =
+                "HTTP/1.1 101 Switching Protocols\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                "Sec-WebSocket-Accept: " + acceptVal + "\r\n\r\n";
+            sendAllBytes(client, resp.data(), resp.size());
+
+            ClientConn cc{ client, reqLine, req };
+            if (handler_) handler_(cc);
+        }
+        bool shouldClose = false;
+        {
+            std::lock_guard<std::mutex> lk(clientsMu_);
+            auto it = std::find(activeClients_.begin(), activeClients_.end(), client);
+            if (it != activeClients_.end()) {
+                activeClients_.erase(it);
+                shouldClose = true;
+            }
+        }
+        if (shouldClose) closeWsTestSock(client);
+    }
 
     void acceptLoop() {
         while (!stop_.load(std::memory_order_acquire)) {
@@ -254,43 +317,7 @@ private:
 
             WsTestSock client = accept(listenSock_, nullptr, nullptr);
             if (client == kWsInvalidSock) continue;
-
-            std::string req;
-            char buf[2048];
-            while (req.find("\r\n\r\n") == std::string::npos && req.size() < 16384) {
-                int r = recv(client, buf, sizeof(buf), 0);
-                if (r <= 0) break;
-                req.append(buf, static_cast<size_t>(r));
-            }
-            const size_t eol = req.find("\r\n");
-            const std::string reqLine = (eol != std::string::npos) ? req.substr(0, eol) : req;
-
-            std::string wsKey;
-            const std::string lowReq = toLowerAscii(req);
-            const size_t keyPos = lowReq.find("sec-websocket-key:");
-            if (keyPos != std::string::npos) {
-                size_t vStart = keyPos + 18;
-                while (vStart < req.size() && (req[vStart] == ' ' || req[vStart] == '\t')) ++vStart;
-                size_t vEnd = req.find("\r\n", vStart);
-                wsKey = trimAscii(req.substr(vStart, vEnd - vStart));
-            }
-
-            if (!wsKey.empty()) {
-                const std::string combined = wsKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-                uint8_t digest[20]{};
-                computeSha1(reinterpret_cast<const uint8_t*>(combined.data()), combined.size(), digest);
-                const std::string acceptVal = base64Encode(digest, 20);
-                const std::string resp =
-                    "HTTP/1.1 101 Switching Protocols\r\n"
-                    "Upgrade: websocket\r\n"
-                    "Connection: Upgrade\r\n"
-                    "Sec-WebSocket-Accept: " + acceptVal + "\r\n\r\n";
-                sendAllBytes(client, resp.data(), resp.size());
-
-                ClientConn cc{ client, reqLine, req };
-                if (handler_) handler_(cc);
-            }
-            closeWsTestSock(client);
+            workers_.emplace_back([this, client]() { handleClient(client); });
         }
     }
 
@@ -298,7 +325,10 @@ private:
     WsTestSock listenSock_ = kWsInvalidSock;
     int port_ = 0;
     std::atomic<bool> stop_{ false };
+    std::mutex clientsMu_;
+    std::vector<WsTestSock> activeClients_;
     std::thread thr_;
+    std::vector<std::thread> workers_;
 };
 
 // Minimal loopback HTTP SSE mock server for testing concurrent CaptionTranslationPool.
@@ -385,6 +415,7 @@ private:
         const bool returnFalseSame = (body.find("<draft>TRIGGER_FALSE_SAME</draft>") != std::string::npos);
         const bool returnKoEcho = (body.find("TRIGGER_KO_ECHO") != std::string::npos) &&
                                   (body.find("CRITICAL: Do NOT echo") == std::string::npos);
+        const bool returnDoubleNLogNEcho = (body.find("TRIGGER_DOUBLE_NLOGN_ECHO") != std::string::npos);
         std::string tag = "X";
         const size_t pSent = body.find("Sentence ");
         if (pSent != std::string::npos && pSent + 10 <= body.size()) {
@@ -397,6 +428,10 @@ private:
         std::string sseBody;
         if (returnFalseSame) {
             sseBody = "data: {\"choices\":[{\"delta\":{\"content\":\"[SAME]\"}}]}\n\ndata: [DONE]\n\n";
+        } else if (returnDoubleNLogNEcho) {
+            // Simulates delta 1 = "N" followed by " log N" echoing source on both primary & retry!
+            sseBody = "data: {\"choices\":[{\"delta\":{\"content\":\"N\"}}]}\n\n"
+                      "data: {\"choices\":[{\"delta\":{\"content\":\" log N\"}}]}\n\ndata: [DONE]\n\n";
         } else if (returnKoEcho) {
             // Simulates flash-lite echoing Korean Hangul ("아 이게 방송이") instead of translating to Chinese
             sseBody = "data: {\"choices\":[{\"delta\":{\"content\":\"\\uc544 \\uc774\\uac8c \\ubc29\\uc1a1\\uc774\"}}]}\n\ndata: [DONE]\n\n";
@@ -460,10 +495,20 @@ void testRealtimeStreamingCaptionPipeline() {
                   std::string("wss://api.openai.com/v1/realtime?intent=transcription"));
 
         JsonValue gSetup;
-        EXPECT_TRUE(JsonValue::parse(buildGeminiLiveSetupJson("gemini-transcribe-live-1", true, false, "tok123"), gSetup));
+        EXPECT_TRUE(JsonValue::parse(buildGeminiLiveSetupJson("gemini-transcribe-live-1", true, false, "tok123", "Wolfram, Ruliad"), gSetup));
         EXPECT_EQ(gSetup.get("setup").get("model").asString(), std::string("models/gemini-transcribe-live-1"));
         EXPECT_EQ(gSetup.get("setup").get("generationConfig").get("responseModalities").asArray()[0].asString(), std::string("TEXT"));
-        EXPECT_EQ(gSetup.get("setup").get("sessionResumption").get("handle").asString(), std::string("tok123"));
+        EXPECT_TRUE(gSetup.get("setup").get("inputAudioTranscription").get("languageCodes").isArray());
+        EXPECT_EQ(gSetup.get("setup").get("inputAudioTranscription").get("customVocabulary").asArray().size(), static_cast<size_t>(2));
+        EXPECT_TRUE(!gSetup.get("setup").has("realtimeInputConfig"));
+        EXPECT_TRUE(!gSetup.get("setup").has("sessionResumption"));
+        EXPECT_TRUE(!gSetup.get("setup").has("contextWindowCompression"));
+
+        JsonValue gNativeSetup;
+        EXPECT_TRUE(JsonValue::parse(buildGeminiLiveSetupJson("gemini-2.5-flash-native-audio-preview-12-2025", false, false, "tok123"), gNativeSetup));
+        EXPECT_EQ(gNativeSetup.get("setup").get("sessionResumption").get("handle").asString(), std::string("tok123"));
+        EXPECT_TRUE(gNativeSetup.get("setup").has("contextWindowCompression"));
+        EXPECT_EQ(gNativeSetup.get("setup").get("realtimeInputConfig").get("automaticActivityDetection").get("silenceDurationMs").asInt(), 600);
 
         JsonValue oSetup;
         EXPECT_TRUE(JsonValue::parse(buildOpenAiRealtimeSetupJson("gpt-live-transcribe", false), oSetup));
@@ -514,8 +559,14 @@ void testRealtimeStreamingCaptionPipeline() {
         EXPECT_EQ(rec.segments().size(), static_cast<size_t>(1));
         const uint64_t seg1Id = rec.segments()[0].id;
 
-        // Non-stop monologue grows into 2 sentences -> peels sentence 1 as finalized & starts sentence 2 live!
-        EXPECT_TRUE(rec.applyRealtimeInterim("First sentence is done. Second sentence is starting", 1400, true, acts));
+        // First multi-sentence interim holds unconfirmed lead safely in mutable tail (LA-2 stability guard)
+        EXPECT_TRUE(rec.applyRealtimeInterim("First sentence is done. Second sentence is", 1300, true, acts));
+        EXPECT_EQ(rec.segments().size(), static_cast<size_t>(1));
+        EXPECT_EQ(acts.size(), static_cast<size_t>(1));
+        EXPECT_TRUE(!acts[0].isFinal);
+
+        // Second consecutive interim confirms sentence 1 -> peels sentence 1 as finalized & starts sentence 2 live!
+        EXPECT_TRUE(rec.applyRealtimeInterim("First sentence is done. Second sentence is starting", 1600, true, acts));
         EXPECT_EQ(rec.segments().size(), static_cast<size_t>(2));
         EXPECT_EQ(rec.segments()[0].id, seg1Id); // Zero visual jump!
         EXPECT_EQ(rec.segments()[0].original, std::string("First sentence is done."));
@@ -849,14 +900,18 @@ void testRealtimeStreamingCaptionPipeline() {
         CaptionReconciler mono;
         std::vector<RealtimeSegmentAction> acts;
 
-        // 5 completed sentences + 6th active tail inside one long continuous monologue
+        // 5 completed sentences + 6th active tail inside one long continuous monologue (2 frames confirm LA-2)
         EXPECT_TRUE(mono.applyRealtimeInterim(
             "Hola amigos, vamos a probar esto. La segunda frase sigue bien. "
             "La tercera llega sin pausas. La cuarta funciona rapido. "
-            "La quinta casi termina. La sexta esta", 1000, true, acts));
+            "La quinta casi termina. La sexta", 1000, true, acts));
+        EXPECT_TRUE(mono.applyRealtimeInterim(
+            "Hola amigos, vamos a probar esto. La segunda frase sigue bien. "
+            "La tercera llega sin pausas. La cuarta funciona rapido. "
+            "La quinta casi termina. La sexta esta", 1200, true, acts));
         EXPECT_EQ(mono.segments().size(), static_cast<size_t>(6));
         for (size_t i = 0; i < 5; ++i) {
-            mono.updateSegmentTranslation(mono.segments()[i].id, "ZH_" + std::to_string(i + 1), true, 1100);
+            mono.updateSegmentTranslation(mono.segments()[i].id, "ZH_" + std::to_string(i + 1), true, 1250);
         }
 
         // Now Gemini auto-corrects 1 char in Sentence 1 ("vamos" -> "íbamos") + casing while continuing Sentence 6!
@@ -891,13 +946,15 @@ void testRealtimeStreamingCaptionPipeline() {
             CaptionReconciler punc;
             std::vector<RealtimeSegmentAction> pActs;
             EXPECT_TRUE(punc.applyRealtimeInterim(
-                "Hola amigos, vamos a probar esto. La segunda frase sigue bien. Tercera frase", 1000, true, pActs));
+                "Hola amigos, vamos a probar esto. La segunda frase sigue bien. Tercera", 1000, true, pActs));
+            EXPECT_TRUE(punc.applyRealtimeInterim(
+                "Hola amigos, vamos a probar esto. La segunda frase sigue bien. Tercera frase", 1100, true, pActs));
             EXPECT_EQ(punc.segments().size(), static_cast<size_t>(3));
             const uint64_t id1 = punc.segments()[0].id;
             const uint64_t id2 = punc.segments()[1].id;
             const uint64_t id3 = punc.segments()[2].id;
-            punc.updateSegmentTranslation(id1, "ZH_1", true, 1050);
-            punc.updateSegmentTranslation(id2, "ZH_2", true, 1060);
+            punc.updateSegmentTranslation(id1, "ZH_1", true, 1120);
+            punc.updateSegmentTranslation(id2, "ZH_2", true, 1140);
 
             // Gemini merges S1 + S2 with a comma AND edits "vamos" -> "íbamos": committed rows 1 & 2 stay IMMUTABLE!
             EXPECT_TRUE(punc.applyRealtimeInterim(
@@ -914,9 +971,11 @@ void testRealtimeStreamingCaptionPipeline() {
             EXPECT_TRUE(!punc.applyRealtimeInterim("Hola amigos, vamos a probar esto.", 1300, true, pActs));
             EXPECT_EQ(punc.segments().size(), static_cast<size_t>(3));
 
-            // Sliding-window head drop: Gemini drops S1 and emits "La segunda frase sigue bien. Tercera frase acaba. Cuarta empieza"
+            // Sliding-window head drop: Gemini drops S1 and emits S2 + S3 + S4 (2 frames confirm S3)
             EXPECT_TRUE(punc.applyRealtimeInterim(
-                "La segunda frase sigue bien. Tercera frase acaba. Cuarta empieza", 1500, true, pActs));
+                "La segunda frase sigue bien. Tercera frase acaba. Cuarta", 1500, true, pActs));
+            EXPECT_TRUE(punc.applyRealtimeInterim(
+                "La segunda frase sigue bien. Tercera frase acaba. Cuarta empieza", 1650, true, pActs));
             EXPECT_EQ(punc.segments().size(), static_cast<size_t>(4));
             EXPECT_EQ(punc.segments()[0].id, id1);
             EXPECT_EQ(punc.segments()[1].id, id2);
@@ -925,20 +984,24 @@ void testRealtimeStreamingCaptionPipeline() {
             EXPECT_EQ(punc.segments()[3].original, std::string("Cuarta empieza"));
         }
 
-        // 7c) Long unpunctuated run-on clause auto-peeling creates clean new lines automatically!
+        // 7c) Long unpunctuated run-on clause auto-peeling creates clean new lines automatically once confirmed!
         {
             CaptionReconciler runon;
             std::vector<RealtimeSegmentAction> rActs;
             EXPECT_TRUE(runon.applyRealtimeInterim(
                 "When a podcast speaker talks very quickly for a long time without stopping, "
-                "new clauses should automatically flow onto a fresh line below", 1000, true, rActs));
+                "new clauses should automatically flow onto a fresh line", 1000, true, rActs));
+            EXPECT_EQ(runon.segments().size(), static_cast<size_t>(1));
+            EXPECT_TRUE(runon.applyRealtimeInterim(
+                "When a podcast speaker talks very quickly for a long time without stopping, "
+                "new clauses should automatically flow onto a fresh line below", 1300, true, rActs));
             EXPECT_EQ(runon.segments().size(), static_cast<size_t>(2));
             const uint64_t headId = runon.segments()[0].id;
             const std::string headOrig = runon.segments()[0].original;
             // Continuing the run-on speech keeps the peeled head clause 100% immutable and extends only row 2!
             EXPECT_TRUE(runon.applyRealtimeInterim(
                 "When a podcast speaker talks very quickly for a long time without stopping, "
-                "new clauses should automatically flow onto a fresh line below smoothly", 1300, true, rActs));
+                "new clauses should automatically flow onto a fresh line below smoothly", 1600, true, rActs));
             EXPECT_EQ(runon.segments().size(), static_cast<size_t>(2));
             EXPECT_EQ(runon.segments()[0].id, headId);
             EXPECT_EQ(runon.segments()[0].original, headOrig);
@@ -1098,11 +1161,15 @@ void testRealtimeStreamingCaptionPipeline() {
     {
         CaptionReconciler ling;
         std::vector<RealtimeSegmentAction> lActs;
-        // Unpunctuated 24+ word stream with a clear "because" clause boundary near word 12
+        // Unpunctuated 24+ word stream with a clear "because" clause boundary near word 12 (2 frames confirm LA-2)
+        EXPECT_TRUE(ling.applyRealtimeInterim(
+            "Engineers design low latency streaming pipelines carefully for the desktop "
+            "because responsive captions feel much smoother during fast technical",
+            1000, true, lActs));
         EXPECT_TRUE(ling.applyRealtimeInterim(
             "Engineers design low latency streaming pipelines carefully for the desktop "
             "because responsive captions feel much smoother during fast technical discussions",
-            1000, true, lActs));
+            1300, true, lActs));
         EXPECT_EQ(ling.segments().size(), static_cast<size_t>(2));
         // Row 2 should start cleanly with "because", and row 1 must NOT end with dangling "the"/"for"!
         EXPECT_TRUE(ling.segments()[1].original.rfind("because ", 0) == 0);
@@ -1187,9 +1254,11 @@ void testRealtimeStreamingCaptionPipeline() {
         EXPECT_EQ(peelDraft.segments().size(), static_cast<size_t>(1));
         const uint64_t sid = peelDraft.segments()[0].id;
         EXPECT_TRUE(peelDraft.updateSegmentTranslation(sid, "OVERSIZED_MULTI_CLAUSE_DRAFT", false, 1100));
-        // Now enough words arrive to trigger run-on peel -> row 1 keeps visible translation, but action omits oversized draft!
+        // Now enough words arrive across 2 frames to confirm run-on peel -> row 1 keeps visible translation, omits oversized draft!
         EXPECT_TRUE(peelDraft.applyRealtimeInterim(
-            "When a speaker talks very quickly for a long time without stopping, new clauses keep flowing nicely", 1300, true, acts));
+            "When a speaker talks very quickly for a long time without stopping, new clauses keep flowing", 1300, true, acts));
+        EXPECT_TRUE(peelDraft.applyRealtimeInterim(
+            "When a speaker talks very quickly for a long time without stopping, new clauses keep flowing nicely", 1600, true, acts));
         EXPECT_EQ(peelDraft.segments().size(), static_cast<size_t>(2));
         EXPECT_EQ(peelDraft.segments()[0].translation, std::string("OVERSIZED_MULTI_CLAUSE_DRAFT"));
         bool sawCleanFinalForHead = false;
@@ -1258,15 +1327,16 @@ void testRealtimeStreamingCaptionPipeline() {
     {
         CaptionReconciler rec;
         std::vector<RealtimeSegmentAction> acts;
+        EXPECT_TRUE(rec.applyRealtimeInterim("The area of the circle", 1000, true, acts));
         EXPECT_TRUE(rec.applyRealtimeInterim(
-            "The area of the circle equals pi times radius squared", 1000, true, acts));
+            "The area of the circle equals pi times radius squared", 1200, true, acts));
         EXPECT_EQ(rec.segments().size(), static_cast<size_t>(1));
         const uint64_t seg1 = rec.segments()[0].id;
         // Same-prefix transient truncation flicker -> suppressed cleanly
-        EXPECT_TRUE(!rec.applyRealtimeInterim("The area of", 1100, true, acts));
+        EXPECT_TRUE(!rec.applyRealtimeInterim("The area of", 1300, true, acts));
         EXPECT_EQ(rec.segments().size(), static_cast<size_t>(1));
-        // Brand-new disjoint utterance (e.g., silent server turn rollover) -> NEVER blocked!
-        EXPECT_TRUE(rec.applyRealtimeInterim("Now look at this", 1300, true, acts));
+        // Brand-new disjoint utterance after a stable spoken tail -> seals stable row & starts new row!
+        EXPECT_TRUE(rec.applyRealtimeInterim("Now look at this", 1500, true, acts));
         EXPECT_EQ(rec.segments().size(), static_cast<size_t>(2));
         EXPECT_EQ(rec.segments()[0].id, seg1);
         EXPECT_EQ(rec.segments()[1].original, std::string("Now look at this"));
@@ -1896,6 +1966,7 @@ void testRealtimeStreamingCaptionPipeline() {
         gcfg.kind = RealtimeStreamKind::GeminiLiveTranscribe;
         gcfg.endpoint = "http://127.0.0.1:" + std::to_string(gemResSrv.port()) + "/v1beta";
         gcfg.apiKey = "test-key";
+        gcfg.modelOverride = "gemini-2.5-flash-native-audio-preview-12-2025"; // Native-audio model using sessionResumption + VAD
         RealtimeCaptionCallbacks gcbs;
         gcbs.onFinalTranscript = [&](const std::string& txt) {
             std::lock_guard<std::mutex> lk(gmu);
@@ -1963,5 +2034,325 @@ void testRealtimeStreamingCaptionPipeline() {
         sse.finish(onSseDelta);
         EXPECT_TRUE(!sseInvalidUtf8);
         EXPECT_EQ(sseJoined, std::string("\xE8\xB7\xAF\xE9\x9C\xB8"));
+    }
+
+    // 23) Official Gemini Live Transcribe setup compliance:
+    //     `gemini-transcribe-live-1` uses official `languageCodes: []` + optional deduplicated `customVocabulary`
+    //     and omits aggressive VAD overrides / unsupported Live Agent fields; native-audio fallback keeps them.
+    {
+        JsonValue gDed, gDedMin, gNative;
+        EXPECT_TRUE(JsonValue::parse(
+            buildGeminiLiveSetupJson("gemini-transcribe-live-1", true, false, "ignored_handle",
+                                     "Wolfram, Ruliad; wolfram\xEF\xBC\x8C""Cellular Automata"), gDed));
+        const auto& sDed = gDed.get("setup");
+        EXPECT_EQ(sDed.get("model").asString(), std::string("models/gemini-transcribe-live-1"));
+        EXPECT_EQ(sDed.get("generationConfig").get("responseModalities").asArray()[0].asString(), std::string("TEXT"));
+        EXPECT_TRUE(sDed.get("inputAudioTranscription").get("languageCodes").isArray());
+        EXPECT_EQ(sDed.get("inputAudioTranscription").get("languageCodes").asArray().size(), static_cast<size_t>(0));
+        const auto& vocab = sDed.get("inputAudioTranscription").get("customVocabulary").asArray();
+        EXPECT_EQ(vocab.size(), static_cast<size_t>(3)); // Deduplicated case-insensitively!
+        if (vocab.size() == 3) {
+            EXPECT_EQ(vocab[0].asString(), std::string("Wolfram"));
+            EXPECT_EQ(vocab[1].asString(), std::string("Ruliad"));
+            EXPECT_EQ(vocab[2].asString(), std::string("Cellular Automata"));
+        }
+        EXPECT_TRUE(!sDed.has("realtimeInputConfig"));
+        EXPECT_TRUE(!sDed.has("sessionResumption"));
+        EXPECT_TRUE(!sDed.has("contextWindowCompression"));
+        EXPECT_TRUE(!sDed.has("systemInstruction"));
+
+        // Minimal Tier 1 fallback omits customVocabulary while keeping official languageCodes: []
+        EXPECT_TRUE(JsonValue::parse(
+            buildGeminiLiveSetupJson("gemini-transcribe-live-1", true, true, "", "Wolfram, Ruliad"), gDedMin));
+        EXPECT_TRUE(!gDedMin.get("setup").get("inputAudioTranscription").has("customVocabulary"));
+        EXPECT_TRUE(gDedMin.get("setup").get("inputAudioTranscription").get("languageCodes").isArray());
+
+        // Native-audio fallback retains slidingWindow compression, sessionResumption, and 600ms VAD
+        EXPECT_TRUE(JsonValue::parse(
+            buildGeminiLiveSetupJson("gemini-2.5-flash-native-audio-preview-12-2025", false, false, "res_tok", "Wolfram"), gNative));
+        const auto& sNat = gNative.get("setup");
+        EXPECT_TRUE(sNat.has("contextWindowCompression") && sNat.get("contextWindowCompression").has("slidingWindow"));
+        EXPECT_EQ(sNat.get("sessionResumption").get("handle").asString(), std::string("res_tok"));
+        EXPECT_EQ(sNat.get("realtimeInputConfig").get("automaticActivityDetection").get("silenceDurationMs").asInt(), 600);
+    }
+
+    // 24) CaptionReconciler Local-Agreement (LA-2) speculative interim guard:
+    //     A transient unconfirmed multi-sentence or disjoint speculative interim hallucination (before server
+    //     self-correction) NEVER freezes immutable rows or triggers final translations; genuine speech commits cleanly!
+    {
+        CaptionReconciler rec;
+        std::vector<RealtimeSegmentAction> acts;
+        auto fin0 = rec.commitRealtimeFinal(
+            "What are you going to conclude from whatever you say consciousness is?", 1000, true);
+        EXPECT_EQ(fin0.size(), static_cast<size_t>(1));
+        EXPECT_EQ(rec.segments().size(), static_cast<size_t>(1));
+
+        // Frame 1 (t=2000): Sudden 1-frame multi-sentence speculative glitch (exact screenshot failure pattern!)
+        EXPECT_TRUE(rec.applyRealtimeInterim(
+            "10^6. * N <= 10^5. * N log N. "
+            "* The most common way to do this is using the fs.promises API or fs.promises.readFile. "
+            "10^5, N=10^5, M=10^5. * Time limit: 2. care what?", 2000, true, acts));
+        // Must stay inside 1 mutable tail segment with ZERO finalized rows!
+        EXPECT_EQ(rec.segments().size(), static_cast<size_t>(2));
+        for (const auto& a : acts) EXPECT_TRUE(!a.isFinal);
+
+        // Frame 2 (t=2350): Server mutates to a different disjoint speculative glitch -> overwrites tail in place!
+        EXPECT_TRUE(rec.applyRealtimeInterim(
+            "* **The user's goal:** They want to know if they can use the", 2350, true, acts));
+        EXPECT_EQ(rec.segments().size(), static_cast<size_t>(2));
+        for (const auto& a : acts) EXPECT_TRUE(!a.isFinal);
+
+        // Frame 3 (t=2700): Server self-corrects back to real speech (shorter & disjoint) -> overwrites tail in place!
+        EXPECT_TRUE(rec.applyRealtimeInterim("I think that consciousness", 2700, true, acts));
+        EXPECT_EQ(rec.segments().size(), static_cast<size_t>(2));
+        for (const auto& a : acts) EXPECT_TRUE(!a.isFinal);
+        EXPECT_EQ(rec.segments()[1].original, std::string("I think that consciousness"));
+
+        // Authoritative FINAL arrives -> commits cleanly with ZERO leaked hallucination rows!
+        auto fin1 = rec.commitRealtimeFinal(
+            "I think that consciousness is a remarkable property of observers.", 3400, true);
+        EXPECT_EQ(fin1.size(), static_cast<size_t>(1));
+        EXPECT_EQ(rec.segments().size(), static_cast<size_t>(2));
+        EXPECT_EQ(rec.segments()[1].original, std::string("I think that consciousness is a remarkable property of observers."));
+        for (const auto& seg : rec.segments()) {
+            EXPECT_TRUE(seg.original.find("10^") == std::string::npos);
+            EXPECT_TRUE(seg.original.find("promises") == std::string::npos);
+            EXPECT_TRUE(seg.original.find("user's goal") == std::string::npos);
+        }
+
+        // Unconfirmed CJK multi-sentence interim joins cleanly without inserting spurious ASCII spaces
+        CaptionReconciler cjkRec;
+        EXPECT_TRUE(cjkRec.applyRealtimeInterim(
+            "\xE7\xAC\xAC\xE4\xB8\x80\xE5\x8F\xA5\xE5\xAE\x8C\xE6\x88\x90\xE3\x80\x82"
+            "\xE7\xAC\xAC\xE4\xBA\x8C\xE5\x8F\xA5\xE5\xBC\x80\xE5\xA7\x8B", 1000, true, acts));
+        EXPECT_EQ(cjkRec.segments().size(), static_cast<size_t>(1));
+        EXPECT_EQ(cjkRec.segments()[0].original,
+                  std::string("\xE7\xAC\xAC\xE4\xB8\x80\xE5\x8F\xA5\xE5\xAE\x8C\xE6\x88\x90\xE3\x80\x82"
+                              "\xE7\xAC\xAC\xE4\xBA\x8C\xE5\x8F\xA5\xE5\xBC\x80\xE5\xA7\x8B"));
+        EXPECT_TRUE(cjkRec.applyRealtimeInterim(
+            "\xE7\xAC\xAC\xE4\xB8\x80\xE5\x8F\xA5\xE5\xAE\x8C\xE6\x88\x90\xE3\x80\x82"
+            "\xE7\xAC\xAC\xE4\xBA\x8C\xE5\x8F\xA5\xE5\xBC\x80\xE5\xA7\x8B\xE4\xBA\x86", 1300, true, acts));
+        EXPECT_EQ(cjkRec.segments().size(), static_cast<size_t>(2));
+        EXPECT_EQ(cjkRec.segments()[0].original,
+                  std::string("\xE7\xAC\xAC\xE4\xB8\x80\xE5\x8F\xA5\xE5\xAE\x8C\xE6\x88\x90\xE3\x80\x82"));
+        EXPECT_EQ(cjkRec.segments()[1].original,
+                  std::string("\xE7\xAC\xAC\xE4\xBA\x8C\xE5\x8F\xA5\xE5\xBC\x80\xE5\xA7\x8B\xE4\xBA\x86"));
+    }
+
+    // 25) Tier 0->1 `customVocabulary` Fallback + Pre-Warmed Fresh-Window Socket Rotation (total streamed audio)
+    //     + Zero-Drop `audioStreamEnd` Drain + Transport Stall Watchdog Recovery!
+    {
+        // 25a) Tier 0 rejects customVocabulary -> latches Tier 1 minimal official setup -> pre-warms fresh
+        //      standby socket concurrently -> drains pending turn with audioStreamEnd before seamless cutover!
+        std::atomic<int> connIdx{ 0 };
+        std::atomic<int> liveOpenConns{ 0 };
+        std::atomic<bool> sawConcurrentStandby{ false };
+        std::atomic<bool> conn2DrainedWithAudioEnd{ false };
+        std::atomic<int> minimalSetupCount{ 0 };
+        std::mutex rmu;
+        std::condition_variable rcv;
+        std::vector<std::string> finals;
+
+        LoopbackMockWsServer rollSrv;
+        EXPECT_TRUE(rollSrv.start([&](const LoopbackMockWsServer::ClientConn& cc) {
+            const int cid = ++connIdx;
+            uint8_t op = 0;
+            std::string msg;
+            if (!cc.recvMsg(op, msg)) return;
+            JsonValue setup;
+            if (!JsonValue::parse(msg, setup) || !setup.get("setup").isObject()) return;
+            const auto& st = setup.get("setup");
+            if (st.get("inputAudioTranscription").has("customVocabulary")) {
+                // Simulate proxy rejecting customVocabulary on Tier 0 -> must cleanly fall back to Tier 1!
+                cc.sendClose(1007, "unsupported customVocabulary");
+                return;
+            }
+            if (st.get("inputAudioTranscription").get("languageCodes").isArray() &&
+                !st.has("realtimeInputConfig") && !st.has("sessionResumption")) {
+                ++minimalSetupCount;
+            }
+            if (++liveOpenConns >= 2) sawConcurrentStandby.store(true, std::memory_order_release);
+            struct OpenGuard {
+                std::atomic<int>* c;
+                ~OpenGuard() { --(*c); }
+            } openGuard{ &liveOpenConns };
+            cc.sendText("{\"setupComplete\":{}}");
+
+            int audioN = 0;
+            bool emittedDrainFinal = false;
+            while (cc.recvMsg(op, msg)) {
+                if (op == 0x8) break;
+                JsonValue j;
+                if (!JsonValue::parse(msg, j)) continue;
+                if (j.get("realtimeInput").get("audio").isObject()) {
+                    ++audioN;
+                    if (cid == 2 && audioN == 1) {
+                        cc.sendText("{\"serverContent\":{\"interimInputTranscription\":{\"text\":\"Before rollover\"}}}");
+                    } else if (cid >= 3 && audioN == 1) {
+                        cc.sendText("{\"serverContent\":{\"inputTranscription\":{\"text\":\"After fresh rollover.\"}}}");
+                    }
+                } else if (j.get("realtimeInput").get("audioStreamEnd").asBool(false)) {
+                    if (cid == 2 && !emittedDrainFinal) {
+                        emittedDrainFinal = true;
+                        conn2DrainedWithAudioEnd.store(true, std::memory_order_release);
+                        cc.sendText("{\"serverContent\":{\"inputTranscription\":{\"text\":\"Before rollover.\"}}}");
+                    }
+                }
+            }
+        }));
+
+        RealtimeCaptionSession rrt;
+        RealtimeSessionConfig rcfg;
+        rcfg.kind = RealtimeStreamKind::GeminiLiveTranscribe;
+        rcfg.endpoint = "http://127.0.0.1:" + std::to_string(rollSrv.port()) + "/v1beta";
+        rcfg.apiKey = "test-key";
+        rcfg.initialPromptHint = "Wolfram, Ruliad";
+        rcfg.freshRolloverSoftAudioMs = 300;
+        rcfg.freshRolloverHardAudioMs = 700;
+        RealtimeCaptionCallbacks rcbs;
+        rcbs.onFinalTranscript = [&](const std::string& t) {
+            std::lock_guard<std::mutex> lk(rmu);
+            finals.push_back(t);
+            rcv.notify_all();
+        };
+
+        rrt.start(rcfg, std::move(rcbs));
+        for (int i = 0; i < 100 && !rrt.isConnected(); ++i) platform::sleepMs(20);
+        EXPECT_TRUE(rrt.isConnected());
+
+        // Feed 400ms speech -> Conn 2 streams audio & arms pre-warmed Conn 3 (standby) concurrently!
+        auto spA = makeTestSpeechPcm16(400);
+        rrt.pushPcm16(spA.data(), spA.size());
+        for (int i = 0; i < 120 && connIdx.load() < 3; ++i) platform::sleepMs(20);
+        // Feed brief silence -> clean cutover drains Conn 2 via audioStreamEnd ("Before rollover.") & swaps to Conn 3!
+        std::vector<int16_t> gap400((kCaptionSampleRate * 400) / 1000, 0);
+        rrt.pushPcm16(gap400.data(), gap400.size());
+        platform::sleepMs(180);
+        auto spB = makeTestSpeechPcm16(300);
+        rrt.pushPcm16(spB.data(), spB.size());
+        {
+            std::unique_lock<std::mutex> lk(rmu);
+            rcv.wait_for(lk, std::chrono::seconds(4), [&]() { return finals.size() >= 2; });
+        }
+        rrt.stop();
+        rollSrv.stop();
+
+        EXPECT_TRUE(connIdx.load() >= 3);           // Conn 1 (Tier 0 rejected) -> Conn 2 (Tier 1) -> Conn 3 (pre-warmed Tier 1!)
+        EXPECT_TRUE(sawConcurrentStandby.load());   // Conn 3 pre-warmed concurrently WHILE Conn 2 was still open!
+        EXPECT_TRUE(conn2DrainedWithAudioEnd.load()); // Old socket drained cleanly via audioStreamEnd before closing!
+        EXPECT_TRUE(minimalSetupCount.load() >= 2); // Tier 1 latched official minimal setup (languageCodes: [])!
+        EXPECT_EQ(finals.size(), static_cast<size_t>(2));
+        if (finals.size() == 2) {
+            EXPECT_EQ(finals[0], std::string("Before rollover."));
+            EXPECT_EQ(finals[1], std::string("After fresh rollover."));
+        }
+
+        // 25b) Stall Watchdog: Conn 1 ignores all audio -> client nudges audioStreamEnd, then resets fresh to Conn 2!
+        std::atomic<int> stallConnIdx{ 0 };
+        std::atomic<bool> conn1SawAudioEndPoke{ false };
+        std::mutex smu;
+        std::condition_variable scv;
+        std::string stallRecovered;
+
+        LoopbackMockWsServer stallSrv;
+        EXPECT_TRUE(stallSrv.start([&](const LoopbackMockWsServer::ClientConn& cc) {
+            const int cid = ++stallConnIdx;
+            uint8_t op = 0;
+            std::string msg;
+            if (!cc.recvMsg(op, msg)) return;
+            cc.sendText("{\"setupComplete\":{}}");
+            while (cc.recvMsg(op, msg)) {
+                if (op == 0x8) break;
+                JsonValue j;
+                if (!JsonValue::parse(msg, j)) continue;
+                if (cid == 1) {
+                    if (j.get("realtimeInput").get("audioStreamEnd").asBool(false)) {
+                        conn1SawAudioEndPoke.store(true, std::memory_order_release);
+                    }
+                } else if (cid >= 2 && j.get("realtimeInput").get("audio").isObject()) {
+                    cc.sendText("{\"serverContent\":{\"inputTranscription\":{\"text\":\"Stall recovered.\"}}}");
+                }
+            }
+        }));
+
+        RealtimeCaptionSession srt;
+        RealtimeSessionConfig scfg;
+        scfg.kind = RealtimeStreamKind::GeminiLiveTranscribe;
+        scfg.endpoint = "http://127.0.0.1:" + std::to_string(stallSrv.port()) + "/v1beta";
+        scfg.apiKey = "test-key";
+        scfg.stallWatchdogMs = 600;
+        RealtimeCaptionCallbacks scbs;
+        scbs.onFinalTranscript = [&](const std::string& t) {
+            std::lock_guard<std::mutex> lk(smu);
+            stallRecovered = t;
+            scv.notify_all();
+        };
+
+        srt.start(scfg, std::move(scbs));
+        for (int i = 0; i < 80 && !srt.isConnected(); ++i) platform::sleepMs(15);
+        EXPECT_TRUE(srt.isConnected());
+        auto spStall = makeTestSpeechPcm16(900); // > 600ms continuous audio with zero server replies
+        srt.pushPcm16(spStall.data(), spStall.size());
+        for (int i = 0; i < 150 && (stallConnIdx.load() < 2 || !srt.isConnected()); ++i) platform::sleepMs(20);
+        EXPECT_TRUE(stallConnIdx.load() >= 2);
+        auto spNext = makeTestSpeechPcm16(200);
+        srt.pushPcm16(spNext.data(), spNext.size());
+        {
+            std::unique_lock<std::mutex> lk(smu);
+            scv.wait_for(lk, std::chrono::seconds(4), [&]() { return !stallRecovered.empty(); });
+        }
+        srt.stop();
+        stallSrv.stop();
+
+        EXPECT_TRUE(conn1SawAudioEndPoke.load());
+        EXPECT_EQ(stallRecovered, std::string("Stall recovered."));
+    }
+
+    // 26) CaptionTranslationPool: single-letter source-script streaming partial ("N" from "* N log N")
+    //     MUST NOT leak via onPartial, and double-echo suppression completes cleanly with empty translation!
+    {
+        LoopbackMockTranslateServer nSrv;
+        EXPECT_TRUE(nSrv.start(10));
+        CaptionTranslationPool npool;
+        std::mutex nmu;
+        std::condition_variable ncv;
+        bool leakedPartial = false;
+        bool done = false;
+        bool finalOk = false;
+        std::string finalTr = "UNSET";
+
+        CaptionTranslateCallbacks ncbs;
+        ncbs.onPartial = [&](uint64_t, uint64_t, const std::string& p, bool) {
+            std::lock_guard<std::mutex> lk(nmu);
+            if (!p.empty()) leakedPartial = true;
+        };
+        ncbs.onFinished = [&](uint64_t, uint64_t, bool ok, const std::string& tr, bool isFinal, const std::string&) {
+            std::lock_guard<std::mutex> lk(nmu);
+            if (isFinal) {
+                done = true;
+                finalOk = ok;
+                finalTr = tr;
+                ncv.notify_all();
+            }
+        };
+        AppConfig ncfg;
+        npool.configure(ncfg, std::move(ncbs));
+        npool.resetSession(1);
+
+        CaptionTranslateTarget ntgt;
+        ntgt.endpoint = "http://127.0.0.1:" + std::to_string(nSrv.port()) + "/v1/chat/completions";
+        ntgt.model = "mock-flash";
+        ntgt.targetLanguage = "Simplified Chinese";
+
+        npool.submit(CaptionTranslateJob{ 88, 1, "N log N TRIGGER_DOUBLE_NLOGN_ECHO", "", "", true, ntgt });
+        {
+            std::unique_lock<std::mutex> lk(nmu);
+            ncv.wait_for(lk, std::chrono::seconds(4), [&]() { return done; });
+        }
+        nSrv.stop();
+
+        EXPECT_TRUE(done && finalOk);
+        EXPECT_TRUE(!leakedPartial);
+        EXPECT_EQ(finalTr, std::string(""));
     }
 }
