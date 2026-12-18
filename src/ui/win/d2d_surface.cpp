@@ -281,6 +281,7 @@ bool D2DSurface::beginDraw(int wPx, int hPx, float dpiScale,
         boundDc_ = dib_.dc();
         boundW_ = wPx;
         boundH_ = hPx;
+        boundDpiScale_ = 0.0f; // Re-apply DPI after every BindDC so resized HiDPI surfaces never drift
     }
     if (std::fabs(boundDpiScale_ - dpiScale) > 1e-4f) {
         rt_->SetDpi(96.0f * dpiScale, 96.0f * dpiScale);

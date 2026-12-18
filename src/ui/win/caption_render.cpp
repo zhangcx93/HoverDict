@@ -31,6 +31,9 @@ void CaptionWindow::renderFrame(bool isRetry) {
         layoutDirty_ = false;
         pendingResizeLayout_ = false;
         rebuildChromeAndTextLayouts(/*viewportOnly=*/fastResizing, /*snapScrollImmediate=*/wasResize);
+        if (state_.isScrollMoving() && !animTimerRunning_) {
+            startAnimTimer();
+        }
     }
 
     if (!surf_.beginDraw(winWPx_, winHPx_, dpiScale_, /*layeredGrayscale=*/true,
@@ -89,9 +92,11 @@ void CaptionWindow::renderFrame(bool isRetry) {
         ((state_.mouseInside && !state_.locked) ? 0.96f : 0.84f) * bm);
 
     if (paneGlass > 0.01f) {
-        glassSurface_.drawFrostedGlassPane(rt, cardRR, wDip, hDip, paneGlass);
+        glassSurface_.drawFrostedGlassPane(rt, cardRR, wDip, hDip, paneGlass, !fastResizing);
     }
-    if (bgAlpha > 0.0f) {
+    if (invisibleHitFill) {
+        rt->FillRectangle(cardRect, brushA(cardFillCol));
+    } else if (bgAlpha > 0.0f) {
         rt->FillRoundedRectangle(cardRR, brushA(cardFillCol));
     }
 
@@ -302,10 +307,9 @@ void CaptionWindow::renderFrame(bool isRetry) {
 
     // 4. Unified Continuous Flowing Transcript Viewport
     const RectF& vp = chrome_.bodyViewportDip;
-    const float effScrollY = state_.effectiveScrollY(dpiScale_);
     const float clipPadX = (transMix > 0.02f && transStyle_.lineStripAlpha > 0.01f) ? 8.0f : 3.0f;
-    const D2D1_RECT_F vpClip = D2D1::RectF(vp.left - clipPadX, vp.top, vp.right + clipPadX, vp.bottom + 2.0f);
-    rt->PushAxisAlignedClip(vpClip, D2D1_ANTIALIAS_MODE_ALIASED);
+    rt->PushAxisAlignedClip(D2D1::RectF(vp.left - clipPadX, vp.top, vp.right + clipPadX, vp.bottom + 2.0f),
+                            D2D1_ANTIALIAS_MODE_ALIASED);
 
     if (visualBlocks_.empty()) {
         ensureStatusTextLayout(vp.width());
@@ -328,6 +332,7 @@ void CaptionWindow::renderFrame(bool isRetry) {
                                brushA(lerpColorF(cardStCol, transStCol, transMix)));
         }
     } else {
+        const float effScrollY = state_.effectiveScrollY(dpiScale_);
         const float baseY = vp.top - effScrollY;
         float runY = ui::kCaptionFeedTopPadDip;
         for (size_t bi = 0; bi < visualBlocks_.size(); ++bi) {
@@ -356,52 +361,275 @@ void CaptionWindow::renderFrame(bool isRetry) {
         const D2D1_COLOR_F transTextCol = D2D1::ColorF(
             transStyle_.textColor.r, transStyle_.textColor.g, transStyle_.textColor.b, 1.0f);
         const bool heavyResizeSpike = fastResizing && (lastResizeRenderCostMs_ > 8.5f);
-
-        const auto& srcCur = state_.textAnim.sourceCursor();
-        const auto& trCur = state_.textAnim.translationCursor();
-        const float srcBreath = 0.58f + 0.42f * (0.5f + 0.5f * std::sin(srcCur.pulse * 6.2831853f));
-        const float trBreath = 0.58f + 0.42f * (0.5f + 0.5f * std::sin(trCur.pulse * 6.2831853f));
-        const D2D1_COLOR_F srcCol = srcCur.correcting
-            ? D2D1::ColorF(1.0f, 0.76f, 0.24f, 1.0f)
-            : lerpColorF(dark_ ? D2D1::ColorF(0.22f, 0.74f, 0.97f, 1.0f) : D2D1::ColorF(0.01f, 0.52f, 0.78f, 1.0f),
-                         D2D1::ColorF(0.28f, 0.82f, 1.0f, 1.0f), transMix);
-        const D2D1_COLOR_F trCol = trCur.correcting
-            ? D2D1::ColorF(1.0f, 0.58f, 0.24f, 1.0f)
-            : lerpColorF(dark_ ? D2D1::ColorF(0.20f, 0.83f, 0.60f, 1.0f) : D2D1::ColorF(0.02f, 0.59f, 0.41f, 1.0f),
-                         D2D1::ColorF(0.24f, 0.90f, 0.66f, 1.0f), transMix);
-
         const D2D1_COLOR_F priToneCol = dark_ ? D2D1::ColorF(0.98f, 0.99f, 1.0f, 1.0f) : cardPal.textPrimary;
         const D2D1_COLOR_F secToneCol = dark_ ? D2D1::ColorF(0.84f, 0.88f, 0.94f, 1.0f) : cardPal.textSecondary;
+        const uint64_t curBitmapGen = ++bitmapRenderGen_;
+        const bool scrollMoving = state_.isScrollMoving();
+        const D2D1_PIXEL_FORMAT premulPf =
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED);
 
-        for (size_t bi = 0; bi < visualBlocks_.size(); ++bi) {
-            const auto& blk = visualBlocks_[bi];
-            const float focus = state_.textAnim.segmentFocusFactor(blk.segmentId, blk.isTail, chrome_.tallFeedMode);
-            const float cardSlotAlpha = 0.72f + 0.28f * focus;
-            const float fillAlpha = cardSlotAlpha + (1.0f - cardSlotAlpha) * transMix;
-
-            auto paintLine = [&](int lineIdx, float primaryToneMix, float caretAlpha, const D2D1_COLOR_F& caretCol) {
-                if (lineIdx < 0) return;
-                const auto& rl = renderedLines_[static_cast<size_t>(lineIdx)];
-                if (!rl.layout) return;
-
-                float lx = rl.rectDip.left;
-                float ly = rl.rectDip.top;
-                const float lh = rl.rectDip.height();
-                if (!rl.isTranslation) {
-                    if (const auto* tr = state_.textAnim.findTransferForTarget(rl.segmentId)) {
-                        tr->resolveGlideOrigin(lx, ly, vp.right, effScrollY, rl.contentWidthDip, lx, ly);
+        auto bakeLineIntoTarget = [&](ID2D1BitmapRenderTarget* compRt,
+                                      ID2D1SolidColorBrush* fgBr,
+                                      ID2D1SolidColorBrush* shBr,
+                                      const RenderedLineHit& rl,
+                                      bool pureTrans,
+                                      float padDip,
+                                      UINT pxW,
+                                      UINT pxH,
+                                      float exactDipW,
+                                      float exactDipH) -> bool {
+            if (!compRt || !fgBr) return false;
+            if (pureTrans && transStyle_.drawOutline) {
+                if (scratchMaskParentRt_ != rt || !scratchMaskRt_ || !scratchMaskBr_ ||
+                    std::fabs(scratchMaskScale_ - sc) > 1e-3f ||
+                    scratchMaskWPx_ < pxW || scratchMaskHPx_ < pxH) {
+                    scratchMaskRt_.Reset();
+                    scratchMaskBr_.Reset();
+                    scratchMaskParentRt_ = nullptr;
+                    const UINT allocW = std::min<UINT>(4096u, std::max<UINT>(scratchMaskWPx_, ((pxW + 127u) / 128u) * 128u));
+                    const UINT allocH = std::min<UINT>(4096u, std::max<UINT>(scratchMaskHPx_, ((pxH + 63u) / 64u) * 64u));
+                    const D2D1_SIZE_F mDipSz = D2D1::SizeF(static_cast<float>(allocW) / sc, static_cast<float>(allocH) / sc);
+                    const D2D1_SIZE_U mPxSz = D2D1::SizeU(allocW, allocH);
+                    if (SUCCEEDED(rt->CreateCompatibleRenderTarget(
+                            &mDipSz, &mPxSz, &premulPf, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, &scratchMaskRt_)) &&
+                        scratchMaskRt_ &&
+                        SUCCEEDED(scratchMaskRt_->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 1.0f), &scratchMaskBr_)) &&
+                        scratchMaskBr_) {
+                        scratchMaskRt_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                        scratchMaskRt_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                        if (textRenderParams_) scratchMaskRt_->SetTextRenderingParams(textRenderParams_.Get());
+                        scratchMaskParentRt_ = rt;
+                        scratchMaskWPx_ = allocW;
+                        scratchMaskHPx_ = allocH;
+                        scratchMaskScale_ = sc;
                     }
                 }
-                if (ly + lh <= vp.top + 1.5f || ly >= vp.bottom - 1.0f) return;
+                Microsoft::WRL::ComPtr<ID2D1Bitmap> maskBmp;
+                if (scratchMaskRt_ && scratchMaskBr_) {
+                    // Full clear ensures bilinear sampling at srcSub's boundary always sees pure (0,0,0,0).
+                    scratchMaskRt_->BeginDraw();
+                    scratchMaskRt_->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+                    scratchMaskRt_->DrawTextLayout(D2D1::Point2F(padDip, padDip), rl.layout.Get(), scratchMaskBr_.Get());
+                    if (SUCCEEDED(scratchMaskRt_->EndDraw())) scratchMaskRt_->GetBitmap(&maskBmp);
+                }
+                if (!maskBmp) return false;
+                const D2D1_RECT_F srcSub = D2D1::RectF(0.0f, 0.0f, exactDipW, exactDipH);
+                compRt->BeginDraw();
+                compRt->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+                auto stamp = [&](float dx, float dy, float opacity) {
+                    compRt->DrawBitmap(maskBmp.Get(),
+                                       D2D1::RectF(dx, dy, dx + exactDipW, dy + exactDipH),
+                                       opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, &srcSub);
+                };
+                if (transStyle_.drawShadow) stamp(0.0f, 1.85f, 0.68f);
+                constexpr float kCard = 1.20f, kDiag = 0.90f;
+                stamp(-kCard, 0.0f, 0.96f);
+                stamp(kCard, 0.0f, 0.96f);
+                stamp(0.0f, -kCard, 0.96f);
+                stamp(0.0f, kCard, 0.96f);
+                stamp(-kDiag, -kDiag, 0.86f);
+                stamp(kDiag, -kDiag, 0.86f);
+                stamp(-kDiag, kDiag, 0.86f);
+                stamp(kDiag, kDiag, 0.86f);
+                compRt->DrawTextLayout(D2D1::Point2F(padDip, padDip), rl.layout.Get(), fgBr);
+                return SUCCEEDED(compRt->EndDraw());
+            }
 
-                if (transMix > 0.02f) {
-                    if (transStyle_.lineStripAlpha > 0.01f) {
-                        const float rightPad = (caretAlpha > 0.02f) ? 14.0f : 7.0f;
-                        const float stripRight = std::min(vp.right + 6.0f, lx + rl.contentWidthDip + rightPad);
-                        rt->FillRoundedRectangle(
-                            D2D1::RoundedRect(D2D1::RectF(lx - 7.0f, ly - 1.5f, stripRight, ly + lh + 1.5f), 5.0f, 5.0f),
-                            brushA(D2D1::ColorF(0.02f, 0.03f, 0.05f, transStyle_.lineStripAlpha * transMix)));
+            compRt->BeginDraw();
+            compRt->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+            if (shBr) {
+                if (pureTrans && transStyle_.drawShadow) {
+                    shBr->SetColor(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.88f));
+                    compRt->DrawTextLayout(D2D1::Point2F(padDip, padDip + 1.85f), rl.layout.Get(), shBr);
+                    if (transStyle_.lineStripAlpha <= 0.01f) {
+                        shBr->SetColor(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.80f));
+                        compRt->DrawTextLayout(D2D1::Point2F(padDip + 0.85f, padDip + 1.15f), rl.layout.Get(), shBr);
                     }
+                } else if (!pureTrans && dark_) {
+                    shBr->SetColor(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.52f));
+                    compRt->DrawTextLayout(D2D1::Point2F(padDip + 0.8f, padDip + 1.0f), rl.layout.Get(), shBr);
+                }
+            }
+            compRt->DrawTextLayout(D2D1::Point2F(padDip, padDip), rl.layout.Get(), fgBr);
+            return SUCCEEDED(compRt->EndDraw());
+        };
+
+        auto drawLine = [&](int lineIdx, float fillAlpha, float primaryToneMix,
+                            float caretAlpha, const D2D1_COLOR_F& caretCol) {
+            if (lineIdx < 0) return;
+            const auto& rl = renderedLines_[static_cast<size_t>(lineIdx)];
+            if (!rl.layout) return;
+            float lx = rl.rectDip.left;
+            float ly = rl.rectDip.top;
+            const float lh = rl.rectDip.height();
+            bool hasGlide = false;
+            if (!rl.isTranslation) {
+                if (const auto* tr = state_.textAnim.findTransferForTarget(rl.segmentId)) {
+                    tr->resolveGlideOrigin(lx, ly, vp.right, effScrollY, rl.contentWidthDip, lx, ly);
+                    hasGlide = true;
+                }
+            }
+            if (ly + lh <= vp.top + 1.5f || ly >= vp.bottom - 1.0f) return;
+
+            if (transMix > 0.02f && transStyle_.lineStripAlpha > 0.01f) {
+                const float rightPad = (caretAlpha > 0.02f) ? 14.0f : 7.0f;
+                const float stripRight = std::min(vp.right + 6.0f, lx + rl.contentWidthDip + rightPad);
+                rt->FillRoundedRectangle(
+                    D2D1::RoundedRect(D2D1::RectF(lx - 7.0f, ly - 1.5f, stripRight, ly + lh + 1.5f), 5.0f, 5.0f),
+                    brushA(D2D1::ColorF(0.02f, 0.03f, 0.05f, transStyle_.lineStripAlpha * transMix)));
+            }
+
+            const float cardSlotAlpha = (bm > 0.01f)
+                ? std::clamp((fillAlpha - transMix) / std::max(0.01f, bm), 0.0f, 1.0f)
+                : 1.0f;
+            const D2D1_COLOR_F cardCol = lerpColorF(secToneCol, priToneCol, primaryToneMix);
+            const bool pureTrans = (transMix >= 0.99f);
+            const bool pureCard = (bm >= 0.99f) && (primaryToneMix <= 0.01f || primaryToneMix >= 0.99f);
+            bool drawnViaBitmap = false;
+
+            if (!fastResizing && (pureTrans || pureCard) && rl.layoutVersion != 0) {
+                const uint64_t lineKey = (rl.segmentId << 1u) | (rl.isTranslation ? 1u : 0u);
+                uint32_t styleKey = (pureTrans ? 1u : 0u) | (dark_ ? 2u : 0u);
+                if (pureTrans) {
+                    if (transStyle_.drawOutline) styleKey |= 4u;
+                    if (transStyle_.drawShadow) styleKey |= 8u;
+                    if (transStyle_.lineStripAlpha > 0.01f) styleKey |= 32u;
+                    const uint32_t rgb24 =
+                        (static_cast<uint32_t>(transStyle_.textColor.r8()) << 16u) |
+                        (static_cast<uint32_t>(transStyle_.textColor.g8()) << 8u) |
+                        static_cast<uint32_t>(transStyle_.textColor.b8());
+                    styleKey |= (rgb24 << 8u);
+                } else if (primaryToneMix >= 0.5f) {
+                    styleKey |= 16u;
+                }
+
+                auto blitCachedBitmap = [&](ID2D1Bitmap* bmp, float wB, float hB, float padB, bool hasSubRect) {
+                    const float drawX = lx - padB;
+                    const float drawY = ly - padB;
+                    const bool pixelAligned = !scrollMoving && !hasGlide &&
+                        std::fabs(drawX * sc - std::round(drawX * sc)) < 0.06f &&
+                        std::fabs(drawY * sc - std::round(drawY * sc)) < 0.06f;
+                    const D2D1_RECT_F dstR = D2D1::RectF(drawX, drawY, drawX + wB, drawY + hB);
+                    const D2D1_RECT_F srcR = D2D1::RectF(0.0f, 0.0f, wB, hB);
+                    rt->DrawBitmap(bmp, dstR, fillAlpha,
+                                   pixelAligned ? D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR
+                                                : D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                                   hasSubRect ? &srcR : nullptr);
+                    drawnViaBitmap = true;
+                };
+
+                // Fast path 1: reuse persistent ActiveLineSurface for actively typing lines (zero per-char RT allocation)
+                // and for just-settled lines that already match the active slot.
+                auto& activeSlot = activeLineSurfs_[rl.isTranslation ? 1u : 0u];
+                const bool activeMatches =
+                    activeSlot.bitmap && activeSlot.parentRt == rt &&
+                    activeSlot.key == lineKey && activeSlot.layoutVersion == rl.layoutVersion &&
+                    activeSlot.styleKey == styleKey && std::fabs(activeSlot.dpiScale - sc) <= 1e-3f;
+                if (activeMatches) {
+                    blitCachedBitmap(activeSlot.bitmap.Get(), activeSlot.widthDip, activeSlot.heightDip,
+                                     activeSlot.padDip, /*hasSubRect=*/true);
+                } else if (state_.textAnim.isLineAnimating(rl.segmentId, rl.isTranslation)) {
+                    const float padDip = std::ceil(5.0f * sc) / sc;
+                    const float rawW = std::max(16.0f, std::min(rl.rectDip.width(), rl.contentWidthDip) + 4.0f) + padDip * 2.0f;
+                    const float rawH = std::max(14.0f, lh) + padDip * 2.0f;
+                    const UINT pxW = static_cast<UINT>(std::clamp<int>(static_cast<int>(std::ceil(rawW * sc)), 1, 4096));
+                    const UINT pxH = static_cast<UINT>(std::clamp<int>(static_cast<int>(std::ceil(rawH * sc)), 1, 4096));
+                    const float exactDipW = static_cast<float>(pxW) / sc;
+                    const float exactDipH = static_cast<float>(pxH) / sc;
+
+                    if (activeSlot.parentRt != rt || !activeSlot.rt || !activeSlot.fgBr || !activeSlot.shBr ||
+                        std::fabs(activeSlot.dpiScale - sc) > 1e-3f ||
+                        activeSlot.capWPx < pxW || activeSlot.capHPx < pxH) {
+                        const UINT prevW = (activeSlot.parentRt == rt && std::fabs(activeSlot.dpiScale - sc) <= 1e-3f) ? activeSlot.capWPx : 0u;
+                        const UINT prevH = (activeSlot.parentRt == rt && std::fabs(activeSlot.dpiScale - sc) <= 1e-3f) ? activeSlot.capHPx : 0u;
+                        activeSlot.reset();
+                        const UINT allocW = std::min<UINT>(4096u, std::max<UINT>(prevW, ((pxW + 127u) / 128u) * 128u));
+                        const UINT allocH = std::min<UINT>(4096u, std::max<UINT>(prevH, ((pxH + 63u) / 64u) * 64u));
+                        const D2D1_SIZE_F aDipSz = D2D1::SizeF(static_cast<float>(allocW) / sc, static_cast<float>(allocH) / sc);
+                        const D2D1_SIZE_U aPxSz = D2D1::SizeU(allocW, allocH);
+                        if (SUCCEEDED(rt->CreateCompatibleRenderTarget(
+                                &aDipSz, &aPxSz, &premulPf, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, &activeSlot.rt)) &&
+                            activeSlot.rt &&
+                            SUCCEEDED(activeSlot.rt->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), &activeSlot.fgBr)) &&
+                            SUCCEEDED(activeSlot.rt->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 1.0f), &activeSlot.shBr)) &&
+                            activeSlot.fgBr && activeSlot.shBr) {
+                            activeSlot.rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                            activeSlot.rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                            if (textRenderParams_) activeSlot.rt->SetTextRenderingParams(textRenderParams_.Get());
+                            activeSlot.parentRt = rt;
+                            activeSlot.capWPx = allocW;
+                            activeSlot.capHPx = allocH;
+                            activeSlot.dpiScale = sc;
+                        } else {
+                            activeSlot.reset();
+                        }
+                    }
+
+                    if (activeSlot.rt && activeSlot.fgBr && activeSlot.shBr) {
+                        activeSlot.fgBr->SetColor(pureTrans ? transTextCol : cardCol);
+                        if (bakeLineIntoTarget(activeSlot.rt.Get(), activeSlot.fgBr.Get(), activeSlot.shBr.Get(),
+                                               rl, pureTrans, padDip, pxW, pxH, exactDipW, exactDipH) &&
+                            SUCCEEDED(activeSlot.rt->GetBitmap(&activeSlot.bitmap)) && activeSlot.bitmap) {
+                            activeSlot.key = lineKey;
+                            activeSlot.layoutVersion = rl.layoutVersion;
+                            activeSlot.styleKey = styleKey;
+                            activeSlot.widthDip = exactDipW;
+                            activeSlot.heightDip = exactDipH;
+                            activeSlot.padDip = padDip;
+                            blitCachedBitmap(activeSlot.bitmap.Get(), exactDipW, exactDipH, padDip, /*hasSubRect=*/true);
+                        }
+                    }
+                } else {
+                    // Fast path 2: settled historical lines bake once into tight per-line ID2D1Bitmaps.
+                    auto& cached = lineBitmapCache_[lineKey];
+                    if (!cached.bitmap || cached.rt != rt || cached.layoutVersion != rl.layoutVersion ||
+                        std::fabs(cached.dpiScale - sc) > 1e-3f || cached.styleKey != styleKey) {
+                        cached = CachedLineBitmap{};
+                        const float padDip = std::ceil(5.0f * sc) / sc;
+                        const float rawW = std::max(16.0f, std::min(rl.rectDip.width(), rl.contentWidthDip) + 4.0f) + padDip * 2.0f;
+                        const float rawH = std::max(14.0f, lh) + padDip * 2.0f;
+                        const UINT pxW = static_cast<UINT>(std::clamp<int>(static_cast<int>(std::ceil(rawW * sc)), 1, 4096));
+                        const UINT pxH = static_cast<UINT>(std::clamp<int>(static_cast<int>(std::ceil(rawH * sc)), 1, 4096));
+                        const float exactDipW = static_cast<float>(pxW) / sc;
+                        const float exactDipH = static_cast<float>(pxH) / sc;
+                        const D2D1_SIZE_F dipSz = D2D1::SizeF(exactDipW, exactDipH);
+                        const D2D1_SIZE_U pxSz = D2D1::SizeU(pxW, pxH);
+
+                        Microsoft::WRL::ComPtr<ID2D1BitmapRenderTarget> compRt;
+                        if (SUCCEEDED(rt->CreateCompatibleRenderTarget(
+                                &dipSz, &pxSz, &premulPf, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, &compRt)) &&
+                            compRt) {
+                            compRt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                            compRt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                            if (textRenderParams_) compRt->SetTextRenderingParams(textRenderParams_.Get());
+                            Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> fgBr, shBr;
+                            compRt->CreateSolidColorBrush(pureTrans ? transTextCol : cardCol, &fgBr);
+                            compRt->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 1.0f), &shBr);
+                            if (fgBr &&
+                                bakeLineIntoTarget(compRt.Get(), fgBr.Get(), shBr.Get(),
+                                                   rl, pureTrans, padDip, pxW, pxH, exactDipW, exactDipH) &&
+                                SUCCEEDED(compRt->GetBitmap(&cached.bitmap)) && cached.bitmap) {
+                                cached.rt = rt;
+                                cached.layoutVersion = rl.layoutVersion;
+                                cached.dpiScale = sc;
+                                cached.widthDip = exactDipW;
+                                cached.heightDip = exactDipH;
+                                cached.padDip = padDip;
+                                cached.styleKey = styleKey;
+                            }
+                        }
+                    }
+
+                    if (cached.bitmap) {
+                        cached.usedRenderGen = curBitmapGen;
+                        blitCachedBitmap(cached.bitmap.Get(), cached.widthDip, cached.heightDip,
+                                         cached.padDip, /*hasSubRect=*/false);
+                    }
+                }
+            }
+
+            if (!drawnViaBitmap) {
+                if (transMix > 0.02f) {
                     if (transStyle_.drawShadow && (!fastResizing || heavyResizeSpike)) {
                         const float shA = (transStyle_.drawOutline && !heavyResizeSpike ? 0.68f : 0.88f) * transMix;
                         rt->DrawTextLayout(D2D1::Point2F(lx, ly + 1.85f), rl.layout.Get(),
@@ -431,49 +659,68 @@ void CaptionWindow::renderFrame(bool isRetry) {
                                        brushA(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.52f * bm * cardSlotAlpha)));
                 }
 
-                const D2D1_COLOR_F cardCol = lerpColorF(secToneCol, priToneCol, primaryToneMix);
                 rt->DrawTextLayout(D2D1::Point2F(lx, ly), rl.layout.Get(),
                                    brushA(ui::withAlpha(lerpColorF(cardCol, transTextCol, transMix), fillAlpha)));
+            }
 
-                if (caretAlpha > 0.02f && !rl.u16.empty()) {
-                    const UINT32 lastIdx = static_cast<UINT32>(rl.u16.size() - 1);
-                    FLOAT hx = 0.0f, hy = 0.0f;
-                    DWRITE_HIT_TEST_METRICS hm{};
-                    if (SUCCEEDED(rl.layout->HitTestTextPosition(lastIdx, TRUE, &hx, &hy, &hm))) {
-                        const float cAlpha = std::clamp(caretAlpha, 0.0f, 1.0f);
-                        const float cx = std::min(lx + hx + 2.2f, vp.right - 3.6f);
-                        const float caretH = std::max(13.0f, hm.height * 0.76f);
-                        const float cyTop = ly + hy + std::max(1.0f, (hm.height - caretH) * 0.5f);
-                        if (transMix > 0.05f) {
-                            rt->FillRoundedRectangle(
-                                D2D1::RoundedRect(D2D1::RectF(cx - 1.1f, cyTop - 1.0f, cx + 3.5f, cyTop + caretH + 1.0f), 2.1f, 2.1f),
-                                brushA(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.80f * transMix * cAlpha)));
-                        }
+            if (caretAlpha > 0.02f && rl.text && !rl.text->u16.empty()) {
+                const UINT32 lastIdx = static_cast<UINT32>(rl.text->u16.size() - 1);
+                FLOAT hx = 0.0f, hy = 0.0f;
+                DWRITE_HIT_TEST_METRICS hm{};
+                if (SUCCEEDED(rl.layout->HitTestTextPosition(lastIdx, TRUE, &hx, &hy, &hm))) {
+                    const float cAlpha = std::clamp(caretAlpha, 0.0f, 1.0f);
+                    const float cx = std::min(lx + hx + 2.2f, vp.right - 3.6f);
+                    const float caretH = std::max(13.0f, hm.height * 0.76f);
+                    const float cyTop = ly + hy + std::max(1.0f, (hm.height - caretH) * 0.5f);
+                    if (transMix > 0.05f) {
                         rt->FillRoundedRectangle(
-                            D2D1::RoundedRect(D2D1::RectF(cx - 1.5f, cyTop - 1.2f, cx + 3.9f, cyTop + caretH + 1.2f), 2.4f, 2.4f),
-                            brushA(ui::withAlpha(caretCol, 0.24f * cAlpha)));
-                        rt->FillRoundedRectangle(
-                            D2D1::RoundedRect(D2D1::RectF(cx, cyTop, cx + 2.4f, cyTop + caretH), 1.2f, 1.2f),
-                            brushA(ui::withAlpha(caretCol, 0.96f * cAlpha)));
+                            D2D1::RoundedRect(D2D1::RectF(cx - 1.1f, cyTop - 1.0f, cx + 3.5f, cyTop + caretH + 1.0f), 2.1f, 2.1f),
+                            brushA(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.80f * transMix * cAlpha)));
                     }
+                    rt->FillRoundedRectangle(
+                        D2D1::RoundedRect(D2D1::RectF(cx - 1.5f, cyTop - 1.2f, cx + 3.9f, cyTop + caretH + 1.2f), 2.4f, 2.4f),
+                        brushA(ui::withAlpha(caretCol, 0.24f * cAlpha)));
+                    rt->FillRoundedRectangle(
+                        D2D1::RoundedRect(D2D1::RectF(cx, cyTop, cx + 2.4f, cyTop + caretH), 1.2f, 1.2f),
+                        brushA(ui::withAlpha(caretCol, 0.96f * cAlpha)));
                 }
-            };
+            }
+        };
 
+        const auto& srcCur = state_.textAnim.sourceCursor();
+        const auto& trCur = state_.textAnim.translationCursor();
+        const D2D1_COLOR_F srcCol = srcCur.correcting
+            ? D2D1::ColorF(1.0f, 0.76f, 0.24f, 1.0f)
+            : lerpColorF(dark_ ? D2D1::ColorF(0.22f, 0.74f, 0.97f, 1.0f) : D2D1::ColorF(0.01f, 0.52f, 0.78f, 1.0f),
+                         D2D1::ColorF(0.28f, 0.82f, 1.0f, 1.0f), transMix);
+        const D2D1_COLOR_F trCol = trCur.correcting
+            ? D2D1::ColorF(1.0f, 0.58f, 0.24f, 1.0f)
+            : lerpColorF(dark_ ? D2D1::ColorF(0.20f, 0.83f, 0.60f, 1.0f) : D2D1::ColorF(0.02f, 0.59f, 0.41f, 1.0f),
+                         D2D1::ColorF(0.24f, 0.90f, 0.66f, 1.0f), transMix);
+
+        for (size_t bi = 0; bi < visualBlocks_.size(); ++bi) {
+            const auto& blk = visualBlocks_[bi];
+            const float focus = state_.textAnim.segmentFocusFactor(blk.segmentId, blk.isTail, chrome_.tallFeedMode);
+            const float cardSlotAlpha = 0.72f + 0.28f * focus;
+            const float fillAlpha = cardSlotAlpha + (1.0f - cardSlotAlpha) * transMix;
             const bool singleLineSeg = (blk.origLineIdx < 0 || blk.transLineIdx < 0);
-            const float origCaretA = (blk.origLineIdx >= 0 && blk.segmentId == srcCur.segId)
-                ? (srcCur.alpha * (srcCur.activelyStreaming ? 1.0f : srcBreath))
-                : 0.0f;
-            float transCaretA = (blk.transLineIdx >= 0 && blk.segmentId == trCur.segId)
-                ? (trCur.alpha * (trCur.activelyStreaming ? 1.0f : trBreath))
-                : 0.0f;
+            const float origCaretA = (blk.origLineIdx >= 0 && blk.segmentId == srcCur.segId) ? srcCur.alpha : 0.0f;
+            float transCaretA = (blk.transLineIdx >= 0 && blk.segmentId == trCur.segId) ? trCur.alpha : 0.0f;
             D2D1_COLOR_F effTrCol = trCol;
             if (transCaretA <= 0.02f && blk.origLineIdx < 0 && blk.transLineIdx >= 0 &&
                 blk.segmentId == srcCur.segId && srcCur.alpha > 0.02f) {
-                transCaretA = srcCur.alpha * (srcCur.activelyStreaming ? 1.0f : srcBreath);
+                transCaretA = srcCur.alpha;
                 effTrCol = srcCol;
             }
-            paintLine(blk.origLineIdx, singleLineSeg ? focus : 0.0f, origCaretA, srcCol);
-            paintLine(blk.transLineIdx, focus, transCaretA, effTrCol);
+            drawLine(blk.origLineIdx, fillAlpha, singleLineSeg ? focus : 0.0f, origCaretA, srcCol);
+            drawLine(blk.transLineIdx, fillAlpha, focus, transCaretA, effTrCol);
+        }
+
+        if (lineBitmapCache_.size() > 24) {
+            for (auto it = lineBitmapCache_.begin(); it != lineBitmapCache_.end(); ) {
+                if (it->second.usedRenderGen != curBitmapGen) it = lineBitmapCache_.erase(it);
+                else ++it;
+            }
         }
 
         const float scrollRange = state_.scrollRangeDip();
@@ -511,7 +758,7 @@ void CaptionWindow::renderFrame(bool isRetry) {
                      brushA(ui::withAlpha(cardPal.topSpecular, 0.85f * bm)), 0.8f);
     }
     if (glassHover > 0.01f) {
-        glassSurface_.drawFrostedGlassRim(rt, cardRR, wDip, hDip, glassHover);
+        glassSurface_.drawFrostedGlassRim(rt, cardRR, wDip, hDip, glassHover, !fastResizing);
     }
 
     const BYTE alphaByte = static_cast<BYTE>(std::lround(255.0f * std::max(0.05f, std::min(1.0f, state_.fadeAlpha))));
@@ -519,6 +766,13 @@ void CaptionWindow::renderFrame(bool isRetry) {
         scratchBrushA_.Reset();
         scratchBrushB_.Reset();
         cachedBrushRt_ = nullptr;
+        scratchMaskRt_.Reset();
+        scratchMaskBr_.Reset();
+        scratchMaskParentRt_ = nullptr;
+        scratchMaskWPx_ = scratchMaskHPx_ = 0;
+        scratchMaskScale_ = 0.0f;
+        for (auto& slot : activeLineSurfs_) slot.reset();
+        lineBitmapCache_.clear();
         glassSurface_.reset();
         if (!isRetry) {
             logWarn("CaptionWindow: D2DERR_RECREATE_TARGET — recreating surface");

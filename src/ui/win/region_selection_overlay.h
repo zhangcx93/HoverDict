@@ -40,6 +40,7 @@ public:
     void handleDisplayOrDpiChange();
     bool isVisible() const { return boxVisible_ || snipActive_; }
     bool isSnipActive() const { return snipActive_; }
+    bool saveBoxSnapshotPng(const std::wstring& path, uint32_t backdropRgb = 0xFFFFFF) const;
 
 private:
     static constexpr UINT_PTR kThrottleTimerId = 3201;
@@ -61,6 +62,9 @@ private:
 
     ui::D2DSurface boxSurf_;
     ui::D2DSurface hintSurf_;
+    ID2D1RenderTarget* cachedBoxRt_ = nullptr;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> boxBrush_;
+    Microsoft::WRL::ComPtr<ID2D1StrokeStyle> draftDashStyle_;
     SnipCommitCallback onSnipCommit_;
 
     bool boxVisible_ = false;

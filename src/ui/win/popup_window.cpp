@@ -836,13 +836,14 @@ void PopupWindow::tickAnimation() {
 LRESULT PopupWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
         case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
-        case WM_APP_POPUP_VSYNC:
-            vsyncPacer_.acknowledgeTick();
+        case WM_APP_POPUP_VSYNC: {
+            platform::win32::VsyncFramePacer::ScopedTickAck ack(vsyncPacer_);
             if (visible_) {
                 if (animTimerRunning_) tickAnimation();
                 else renderFrame();
             }
             return 0;
+        }
         case WM_TIMER:
             if (wParam == kAnimTimerId) { tickAnimation(); return 0; }
             break;

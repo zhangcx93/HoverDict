@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 
 using Microsoft::WRL::ComPtr;
@@ -55,6 +56,15 @@ void drawTransparentToggleIcon(ID2D1RenderTarget* rt, float cx, float cy, bool t
     rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cx - 2.2f, cy + 1.6f, cx + 2.2f, cy + 2.9f), 0.65f, 0.65f), br);
 }
 
+void CaptionGlassSurface::releaseBakedBitmaps() {
+    bakedPaneBmp_.Reset();
+    bakedPaneWPx_ = bakedPaneHPx_ = 0;
+    bakedPaneRadius_ = 0.0f;
+    bakedRimBmp_.Reset();
+    bakedRimWPx_ = bakedRimHPx_ = 0;
+    bakedRimRadius_ = 0.0f;
+}
+
 void CaptionGlassSurface::reset() {
     playTriGeom_.Reset();
     speakerConeGeom_.Reset();
@@ -62,6 +72,7 @@ void CaptionGlassSurface::reset() {
     micArcGeom_.Reset();
     cachedFactory_ = nullptr;
 
+    releaseBakedBitmaps();
     grainBrush_.Reset();
     solidBr_.Reset();
     paneVeilBr_.Reset();
@@ -196,6 +207,7 @@ bool CaptionGlassSurface::ensureGlassBrushes(ID2D1RenderTarget* rt) {
         return true;
     }
 
+    releaseBakedBitmaps();
     grainBrush_.Reset();
     solidBr_.Reset();
     paneVeilBr_.Reset();
@@ -318,39 +330,80 @@ bool CaptionGlassSurface::ensureGlassBrushes(ID2D1RenderTarget* rt) {
     return true;
 }
 
-void CaptionGlassSurface::drawFrostedGlassPane(ID2D1RenderTarget* rt,
-                                               const D2D1_ROUNDED_RECT& cardRR,
-                                               float wDip, float hDip,
-                                               float intensity) {
-    const float g = std::clamp(intensity, 0.0f, 1.0f);
-    if (!rt || g <= 0.01f || !ensureGlassBrushes(rt)) return;
-
+void CaptionGlassSurface::renderPanePasses(ID2D1RenderTarget* target,
+                                           const D2D1_ROUNDED_RECT& cardRR,
+                                           float wDip, float hDip, float g) {
     paneVeilBr_->SetStartPoint(D2D1::Point2F(0.0f, 0.0f));
     paneVeilBr_->SetEndPoint(D2D1::Point2F(0.0f, hDip));
     paneVeilBr_->SetOpacity(g);
-    rt->FillRoundedRectangle(cardRR, paneVeilBr_.Get());
+    target->FillRoundedRectangle(cardRR, paneVeilBr_.Get());
 
     paneCrystalBr_->SetStartPoint(D2D1::Point2F(0.0f, 0.0f));
     paneCrystalBr_->SetEndPoint(D2D1::Point2F(wDip * 0.26f, hDip));
     paneCrystalBr_->SetOpacity(g);
-    rt->FillRoundedRectangle(cardRR, paneCrystalBr_.Get());
+    target->FillRoundedRectangle(cardRR, paneCrystalBr_.Get());
 
     paneGlareBr_->SetStartPoint(D2D1::Point2F(wDip * 0.05f, 0.0f));
     paneGlareBr_->SetEndPoint(D2D1::Point2F(wDip * 0.62f, hDip));
     paneGlareBr_->SetOpacity(g);
-    rt->FillRoundedRectangle(cardRR, paneGlareBr_.Get());
+    target->FillRoundedRectangle(cardRR, paneGlareBr_.Get());
 
     const float crownH = std::min(hDip - 2.0f, 34.0f);
     paneCrownBr_->SetStartPoint(D2D1::Point2F(0.0f, 1.0f));
     paneCrownBr_->SetEndPoint(D2D1::Point2F(0.0f, crownH));
     paneCrownBr_->SetOpacity(g);
-    rt->FillRoundedRectangle(
+    target->FillRoundedRectangle(
         D2D1::RoundedRect(D2D1::RectF(1.2f, 1.2f, wDip - 1.2f, crownH),
                           std::max(4.0f, cardRR.radiusX - 1.0f), std::max(4.0f, cardRR.radiusY - 1.0f)),
         paneCrownBr_.Get());
 
     grainBrush_->SetOpacity(g);
-    rt->FillRoundedRectangle(cardRR, grainBrush_.Get());
+    target->FillRoundedRectangle(cardRR, grainBrush_.Get());
+}
+
+void CaptionGlassSurface::drawFrostedGlassPane(ID2D1RenderTarget* rt,
+                                               const D2D1_ROUNDED_RECT& cardRR,
+                                               float wDip, float hDip,
+                                               float intensity,
+                                               bool allowBitmapCache) {
+    const float g = std::clamp(intensity, 0.0f, 1.0f);
+    if (!rt || g <= 0.01f || !ensureGlassBrushes(rt)) return;
+
+    if (allowBitmapCache && wDip > 1.0f && hDip > 1.0f) {
+        FLOAT dpiX = 96.0f, dpiY = 96.0f;
+        rt->GetDpi(&dpiX, &dpiY);
+        const float scX = std::max(1.0f, dpiX / 96.0f);
+        const float scY = std::max(1.0f, dpiY / 96.0f);
+        const UINT pxW = static_cast<UINT>(std::clamp<int>(static_cast<int>(std::lround(wDip * scX)), 1, 4096));
+        const UINT pxH = static_cast<UINT>(std::clamp<int>(static_cast<int>(std::lround(hDip * scY)), 1, 4096));
+        if (!bakedPaneBmp_ || bakedPaneWPx_ != pxW || bakedPaneHPx_ != pxH ||
+            std::fabs(bakedPaneRadius_ - cardRR.radiusX) > 0.05f) {
+            bakedPaneBmp_.Reset();
+            ComPtr<ID2D1BitmapRenderTarget> offRt;
+            const D2D1_SIZE_F dipSz = D2D1::SizeF(wDip, hDip);
+            const D2D1_SIZE_U pxSz = D2D1::SizeU(pxW, pxH);
+            const D2D1_PIXEL_FORMAT pf = D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED);
+            if (SUCCEEDED(rt->CreateCompatibleRenderTarget(&dipSz, &pxSz, &pf,
+                                                           D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, &offRt)) &&
+                offRt) {
+                offRt->BeginDraw();
+                offRt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                offRt->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+                renderPanePasses(offRt.Get(), cardRR, wDip, hDip, 1.0f);
+                if (SUCCEEDED(offRt->EndDraw()) && SUCCEEDED(offRt->GetBitmap(&bakedPaneBmp_)) && bakedPaneBmp_) {
+                    bakedPaneWPx_ = pxW;
+                    bakedPaneHPx_ = pxH;
+                    bakedPaneRadius_ = cardRR.radiusX;
+                }
+            }
+        }
+        if (bakedPaneBmp_) {
+            rt->DrawBitmap(bakedPaneBmp_.Get(), D2D1::RectF(0.0f, 0.0f, wDip, hDip),
+                           g, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
+            return;
+        }
+    }
+    renderPanePasses(rt, cardRR, wDip, hDip, g);
 }
 
 void CaptionGlassSurface::drawFrostedGlassCapsule(ID2D1RenderTarget* rt,
@@ -382,16 +435,12 @@ void CaptionGlassSurface::drawFrostedGlassCapsule(ID2D1RenderTarget* rt,
     rt->DrawRoundedRectangle(gr, capRimBr_.Get(), 0.95f);
 }
 
-void CaptionGlassSurface::drawFrostedGlassRim(ID2D1RenderTarget* rt,
-                                              const D2D1_ROUNDED_RECT& cardRR,
-                                              float wDip, float hDip,
-                                              float intensity) {
-    const float g = std::clamp(intensity, 0.0f, 1.0f);
-    if (!rt || g <= 0.01f || !ensureGlassBrushes(rt)) return;
-
+void CaptionGlassSurface::renderRimPasses(ID2D1RenderTarget* target,
+                                          const D2D1_ROUNDED_RECT& cardRR,
+                                          float wDip, float hDip, float g) {
     solidBr_->SetColor(D2D1::ColorF(0.05f, 0.09f, 0.16f, 0.28f * g));
     solidBr_->SetOpacity(1.0f);
-    rt->DrawRoundedRectangle(cardRR, solidBr_.Get(), 1.35f);
+    target->DrawRoundedRectangle(cardRR, solidBr_.Get(), 1.35f);
 
     const D2D1_ROUNDED_RECT midRR = D2D1::RoundedRect(
         D2D1::RectF(1.15f, 1.15f, wDip - 1.15f, hDip - 1.15f),
@@ -399,7 +448,7 @@ void CaptionGlassSurface::drawFrostedGlassRim(ID2D1RenderTarget* rt,
     rimBevelBr_->SetStartPoint(D2D1::Point2F(0.0f, 0.0f));
     rimBevelBr_->SetEndPoint(D2D1::Point2F(wDip, hDip));
     rimBevelBr_->SetOpacity(g);
-    rt->DrawRoundedRectangle(midRR, rimBevelBr_.Get(), 1.35f);
+    target->DrawRoundedRectangle(midRR, rimBevelBr_.Get(), 1.35f);
 
     const D2D1_ROUNDED_RECT inRR = D2D1::RoundedRect(
         D2D1::RectF(2.2f, 2.2f, wDip - 2.2f, hDip - 2.2f),
@@ -407,7 +456,52 @@ void CaptionGlassSurface::drawFrostedGlassRim(ID2D1RenderTarget* rt,
     rimInnerBr_->SetStartPoint(D2D1::Point2F(0.0f, 2.0f));
     rimInnerBr_->SetEndPoint(D2D1::Point2F(0.0f, hDip - 2.0f));
     rimInnerBr_->SetOpacity(g);
-    rt->DrawRoundedRectangle(inRR, rimInnerBr_.Get(), 0.9f);
+    target->DrawRoundedRectangle(inRR, rimInnerBr_.Get(), 0.9f);
+}
+
+void CaptionGlassSurface::drawFrostedGlassRim(ID2D1RenderTarget* rt,
+                                              const D2D1_ROUNDED_RECT& cardRR,
+                                              float wDip, float hDip,
+                                              float intensity,
+                                              bool allowBitmapCache) {
+    const float g = std::clamp(intensity, 0.0f, 1.0f);
+    if (!rt || g <= 0.01f || !ensureGlassBrushes(rt)) return;
+
+    if (allowBitmapCache && wDip > 1.0f && hDip > 1.0f) {
+        FLOAT dpiX = 96.0f, dpiY = 96.0f;
+        rt->GetDpi(&dpiX, &dpiY);
+        const float scX = std::max(1.0f, dpiX / 96.0f);
+        const float scY = std::max(1.0f, dpiY / 96.0f);
+        const UINT pxW = static_cast<UINT>(std::clamp<int>(static_cast<int>(std::lround(wDip * scX)), 1, 4096));
+        const UINT pxH = static_cast<UINT>(std::clamp<int>(static_cast<int>(std::lround(hDip * scY)), 1, 4096));
+        if (!bakedRimBmp_ || bakedRimWPx_ != pxW || bakedRimHPx_ != pxH ||
+            std::fabs(bakedRimRadius_ - cardRR.radiusX) > 0.05f) {
+            bakedRimBmp_.Reset();
+            ComPtr<ID2D1BitmapRenderTarget> offRt;
+            const D2D1_SIZE_F dipSz = D2D1::SizeF(wDip, hDip);
+            const D2D1_SIZE_U pxSz = D2D1::SizeU(pxW, pxH);
+            const D2D1_PIXEL_FORMAT pf = D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED);
+            if (SUCCEEDED(rt->CreateCompatibleRenderTarget(&dipSz, &pxSz, &pf,
+                                                           D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, &offRt)) &&
+                offRt) {
+                offRt->BeginDraw();
+                offRt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                offRt->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+                renderRimPasses(offRt.Get(), cardRR, wDip, hDip, 1.0f);
+                if (SUCCEEDED(offRt->EndDraw()) && SUCCEEDED(offRt->GetBitmap(&bakedRimBmp_)) && bakedRimBmp_) {
+                    bakedRimWPx_ = pxW;
+                    bakedRimHPx_ = pxH;
+                    bakedRimRadius_ = cardRR.radiusX;
+                }
+            }
+        }
+        if (bakedRimBmp_) {
+            rt->DrawBitmap(bakedRimBmp_.Get(), D2D1::RectF(0.0f, 0.0f, wDip, hDip),
+                           g, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
+            return;
+        }
+    }
+    renderRimPasses(rt, cardRR, wDip, hDip, g);
 }
 
 } // namespace ui

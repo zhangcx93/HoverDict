@@ -330,11 +330,118 @@ void runLiveCaptionQa(QaAppContext& ctx, Reporter& rep, const std::wstring& outD
     ctx.captionWnd.show(capLight, snap3);
     ctx.captionWnd.finishAnimationsNow();
     const bool snapTallLightOk = ctx.captionWnd.saveSnapshotPng(outDir + L"\\qa_44_live_caption_tall_light.png", 0xECEFF4);
+
+    // Session restart responsiveness check: locking, hiding, and restarting in Transparent Mode
+    // must ALWAYS reopen unlocked (no stale WS_EX_TRANSPARENT) and respond immediately to toolbar clicks.
+    ctx.captionWnd.setClickThroughLocked(true);
     ctx.captionWnd.hide();
+    AppConfig capRestart = capDark;
+    capRestart.captionTransparent = true;
+    ctx.captionWnd.show(capRestart, snap3);
+    ctx.captionWnd.finishAnimationsNow();
+    const bool restartUnlockedOk = !ctx.captionWnd.isClickThroughLocked() &&
+        ((GetWindowLongPtrW(ctx.captionWnd.hwnd(), GWL_EXSTYLE) & WS_EX_TRANSPARENT) == 0);
+    const bool restartClickOk = clickCapDip(ctx.captionWnd.chromeLayoutDip().pauseBtnDip) &&
+                                ctx.captionWnd.isPaused() &&
+                                clickCapDip(ctx.captionWnd.chromeLayoutDip().pauseBtnDip) &&
+                                !ctx.captionWnd.isPaused();
+
+    // Event-driven Transparent Mode streaming verification with cursor outside:
+    // verifies 0 Hz idle sleep at rest, zero wakeup on metadata-only snapshots, immediate on-demand
+    // reveal & atomic presentation when streaming text arrives, and automatic return to 0 Hz sleep.
+    bool transStreamEventDrivenOk = false;
+    {
+        AppConfig cfgT = capDark;
+        cfgT.captionTransparent = true;
+        cfgT.captionHeight = 250;
+        CaptionViewSnapshot baseSnap = snap3;
+        baseSnap.segments.back().streaming = true;
+        ctx.captionWnd.show(cfgT, baseSnap);
+        SendMessageW(ctx.captionWnd.hwnd(), WM_MOUSELEAVE, 0, 0);
+        ctx.captionWnd.finishAnimationsNow();
+
+        const bool asleepInitially = !ctx.captionWnd.isAnimTimerRunning();
+
+        CaptionViewSnapshot metaOnly = baseSnap;
+        metaOnly.hearingSpeech = true;
+        metaOnly.meterLevel = 0.92f;
+        ctx.captionWnd.applySnapshot(metaOnly);
+        const bool ignoredMetaOnly = !ctx.captionWnd.isAnimTimerRunning();
+
+        CaptionViewSnapshot streamSnap = baseSnap;
+        streamSnap.segments.back().original += " quantum";
+        ctx.captionWnd.applySnapshot(streamSnap);
+        const bool wokeOnText = ctx.captionWnd.isAnimTimerRunning();
+
+        for (int i = 0; i < 40 && ctx.captionWnd.isAnimTimerRunning(); ++i) {
+            Sleep(5);
+            SendMessageW(ctx.captionWnd.hwnd(), WM_APP + 188, 0, 0);
+        }
+        const bool sleptAfterReveal = !ctx.captionWnd.isAnimTimerRunning();
+
+        bool resolvedNewWord = false;
+        const RectI wr = ctx.captionWnd.windowScreenRect();
+        for (int sy = wr.top + 28; sy < wr.bottom - 6 && !resolvedNewWord; sy += 6) {
+            for (int sx = wr.left + 16; sx < wr.right - 16; sx += 10) {
+                OcrHit h{};
+                if (ctx.captionWnd.tryResolveWordAtScreenPoint(sx, sy, {}, h) &&
+                    h.found && h.word == "quantum") {
+                    resolvedNewWord = true;
+                    break;
+                }
+            }
+        }
+        transStreamEventDrivenOk = asleepInitially && ignoredMetaOnly && wokeOnText &&
+                                   sleptAfterReveal && resolvedNewWord;
+    }
+    ctx.captionWnd.hide();
+
+    // Region selection clean-box rendering & HiDPI BindDC resize preservation verification:
+    // drag across draft -> initial ready -> larger resized -> smaller resized rects and snapshot both themes.
+    ctx.regionOverlay.updateDragRect({ 200, 200, 224, 218 }, true);
+    qa::pumpMessages(20);
+    ctx.regionOverlay.updateDragRect({ 200, 200, 440, 320 }, true);
+    qa::pumpMessages(35);
+    ctx.regionOverlay.updateDragRect({ 200, 200, 620, 420 }, true);
+    qa::pumpMessages(35);
+    const bool regionDarkOk = ctx.regionOverlay.isVisible() &&
+        ctx.regionOverlay.saveBoxSnapshotPng(outDir + L"\\qa_45_region_box_dark.png", 0x161B26);
+    ctx.regionOverlay.updateDragRect({ 220, 220, 560, 390 }, false);
+    qa::pumpMessages(35);
+    const bool regionLightOk = ctx.regionOverlay.isVisible() &&
+        ctx.regionOverlay.saveBoxSnapshotPng(outDir + L"\\qa_45b_region_box_light.png", 0xF7F9FC);
+    ctx.regionOverlay.hideImmediate();
+
+    // Verify D2DSurface::beginDraw preserves HiDPI scale across multiple allowOversizeDib=true resizes
+    bool d2dOversizeDpiOk = false;
+    {
+        ui::D2DSurface testSurf;
+        if (testSurf.initMinimal(false) &&
+            testSurf.beginDraw(180, 120, 1.5f, true, nullptr, true)) {
+            FLOAT dx1 = 0.0f, dy1 = 0.0f;
+            testSurf.rt()->GetDpi(&dx1, &dy1);
+            testSurf.rt()->EndDraw();
+            if (testSurf.beginDraw(320, 210, 1.5f, true, nullptr, true)) {
+                FLOAT dx2 = 0.0f, dy2 = 0.0f;
+                testSurf.rt()->GetDpi(&dx2, &dy2);
+                testSurf.rt()->EndDraw();
+                if (testSurf.beginDraw(480, 300, 2.0f, true, nullptr, true)) {
+                    FLOAT dx3 = 0.0f, dy3 = 0.0f;
+                    testSurf.rt()->GetDpi(&dx3, &dy3);
+                    testSurf.rt()->EndDraw();
+                    d2dOversizeDpiOk = (std::fabs(dx1 - 144.0f) < 0.1f) &&
+                                       (std::fabs(dx2 - 144.0f) < 0.1f) &&
+                                       (std::fabs(dx3 - 192.0f) < 0.1f);
+                }
+            }
+        }
+        testSurf.release();
+    }
 
     rep.check("Live Caption floating overlay & real Win32 button clicks (Main CC + toolbar controls)",
               topmostNoActivate && capOpenMs < 120.0 && mainCcBtnValid && allToolbarClicksOk &&
-              snap2SlotOk && tallModeActive && bottomAnchoredSingleOk && transOnlyNoOrigFlash && snapTallLightOk,
+              snap2SlotOk && tallModeActive && bottomAnchoredSingleOk && transOnlyNoOrigFlash && snapTallLightOk &&
+              restartUnlockedOk && restartClickOk && transStreamEventDrivenOk && regionDarkOk && regionLightOk && d2dOversizeDpiOk,
               "open=" + std::to_string(static_cast<int>(capOpenMs)) + "ms transToggle60Seg=" +
               std::to_string(static_cast<int>(maxTransToggleMs)) + "ms moveAvg=" +
               std::to_string(static_cast<int>(std::lround(avgMove60Ms * 10.0)) / 10) + "." +
@@ -344,7 +451,10 @@ void runLiveCaptionQa(QaAppContext& ctx, Reporter& rep, const std::wstring& outD
               ") bottomAnchor=" +
               std::to_string(bottomAnchoredSingleOk ? 1 : 0) + " transOnlyClean=" +
               std::to_string(transOnlyNoOrigFlash ? 1 : 0) + " mainCC=" +
-              std::to_string(mainCcBtnValid ? 1 : 0) + " toolbar=" + std::to_string(allToolbarClicksOk ? 1 : 0));
+              std::to_string(mainCcBtnValid ? 1 : 0) + " toolbar=" + std::to_string(allToolbarClicksOk ? 1 : 0) +
+              " restart=" + std::to_string((restartUnlockedOk && restartClickOk) ? 1 : 0) +
+              " transEventDriven=" + std::to_string(transStreamEventDrivenOk ? 1 : 0) +
+              " regionBox=" + std::to_string((regionDarkOk && regionLightOk && d2dOversizeDpiOk) ? 1 : 0));
     rep.check("Live Caption direct hover word pickup, freeze-on-lookup & click-through lock",
               foundDirectWord && directHit.hasSentenceContext && stayedFrozenOnWord && lockClickOk && unlockCleared,
               "word='" + directHit.word + "'");

@@ -159,6 +159,16 @@ uint32_t queryMonitorRefreshHzAtPoint(POINT ptScreen);
 // falling back cleanly to DwmFlush on Win10) with zero artificial framerate cap and coalesced UI posting.
 class VsyncFramePacer {
 public:
+    class ScopedTickAck {
+    public:
+        explicit ScopedTickAck(VsyncFramePacer& pacer) : pacer_(pacer) {}
+        ~ScopedTickAck() { pacer_.acknowledgeTick(); }
+        ScopedTickAck(const ScopedTickAck&) = delete;
+        ScopedTickAck& operator=(const ScopedTickAck&) = delete;
+    private:
+        VsyncFramePacer& pacer_;
+    };
+
     VsyncFramePacer() = default;
     ~VsyncFramePacer() { shutdown(); }
     VsyncFramePacer(const VsyncFramePacer&) = delete;

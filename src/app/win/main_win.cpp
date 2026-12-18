@@ -270,6 +270,23 @@ public:
     int runMessageLoop() {
         MSG msg{};
         while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+            // Win32 GetMessageW prioritizes posted messages (QS_POSTMESSAGE: VSync ticks,
+            // background caption snapshots, hook drains) ahead of hardware input (QS_INPUT:
+            // mouse/keyboard). Drain pending user input before dispatching any WM_APP posted
+            // message so continuous streaming or heavy frames can never starve UI interactivity.
+            if (msg.message >= WM_APP && msg.message <= 0xBFFF) {
+                MSG inMsg{};
+                for (int drained = 0; drained < 16 &&
+                     PeekMessageW(&inMsg, nullptr, 0, 0, PM_REMOVE | PM_QS_INPUT); ++drained) {
+                    if (inMsg.message == WM_QUIT) {
+                        PostQuitMessage(static_cast<int>(inMsg.wParam));
+                        break;
+                    }
+                    TranslateMessage(&inMsg);
+                    DispatchMessageW(&inMsg);
+                }
+                if (msg.hwnd && !IsWindow(msg.hwnd)) continue;
+            }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -280,7 +297,7 @@ public:
     int runQa(const std::wstring& outDir) {
         QaAppContext ctx{
             hInst_, ctrlHwnd_.load(std::memory_order_acquire), cfg_, initElapsedMs_,
-            capture_, ocr_, services_.cjkGlyphMatcher(), services_.dictMgr(), popup_, wordHighlight_, mainWnd_, hotkeys_,
+            capture_, ocr_, services_.cjkGlyphMatcher(), services_.dictMgr(), popup_, wordHighlight_, regionOverlay_, mainWnd_, hotkeys_,
             settings_, onboarding_, services_.localRuntime(), services_.modelMgr(), services_.dictDownloader(), services_.lookup(),
             services_.caption(), captionWnd_,
             [this]() { return services_.totalLoadedEntries(); },
@@ -639,6 +656,9 @@ private:
                     services_.checkIdleManagedLlamaUnload(cfg_, [this](const std::string& text, bool ready) {
                         mainWnd_.setAiServerStatus(text, ready);
                     });
+                    if (!wordHighlight_.isVisible()) {
+                        capture_.releaseIdleDuplicator(30000ULL);
+                    }
                 }
                 return 0;
 

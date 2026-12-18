@@ -77,6 +77,13 @@ public:
         return captureRegion(monitorRect, outImg);
     }
 
+    // Lightweight zero-pixel query for the topmost non-overlay application window on `monitorRect`.
+    // Returns true when fast metadata-only probing is supported so window-switch checks avoid GPU capture.
+    virtual bool querySceneWindowContextExcludingOverlays(const RectI& /*monitorRect*/,
+                                                          ScreenContext& /*outCtx*/) {
+        return false;
+    }
+
     // Called on display topology / HDR / resolution / DPI changes to tear down stale capture resources.
     virtual void invalidate() = 0;
 

@@ -296,10 +296,11 @@ LRESULT WordHighlightOverlay::handleMessage(UINT msg, WPARAM wParam, LPARAM lPar
             if (wParam == kAnimTimerId)  { tickAnimation(); return 0; }
             if (wParam == kWatchTimerId) { tickStructuralWatch(); return 0; }
             break;
-        case WM_APP_HIGHLIGHT_VSYNC:
-            vsyncPacer_.acknowledgeTick();
+        case WM_APP_HIGHLIGHT_VSYNC: {
+            platform::win32::VsyncFramePacer::ScopedTickAck ack(vsyncPacer_);
             tickAnimation();
             return 0;
+        }
         case WM_APP_HIGHLIGHT_CONTENT_LOST: onContentLost(static_cast<uint64_t>(wParam)); return 0;
         case WM_APP_HIGHLIGHT_SAMPLE_LOCAL: sampleSameProcessFallbackOnUiThread(static_cast<uint64_t>(wParam)); return 0;
         default: break;

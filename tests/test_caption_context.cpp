@@ -279,6 +279,13 @@ public:
         return true;
     }
 
+    bool querySceneWindowContextExcludingOverlays(const RectI&, ScreenContext& outCtx) override {
+        metaQueryCalls.fetch_add(1, std::memory_order_acq_rel);
+        std::lock_guard<std::mutex> lk(mu_);
+        outCtx = nextCtx_;
+        return true;
+    }
+
     void invalidate() override {}
 
     void setFrame(CapturedImage img) {
@@ -292,6 +299,7 @@ public:
     }
 
     std::atomic<int> captureCalls{ 0 };
+    std::atomic<int> metaQueryCalls{ 0 };
 
 private:
     std::mutex mu_;
@@ -905,6 +913,18 @@ void testCaptionContextWarmupAndVisualAccumulation() {
         wacc.configure(uiOnlyCfg);
         EXPECT_EQ(wacc.currentContext().revision, 2ULL);
         EXPECT_TRUE(wacc.currentContext().glossary.find("\xE8\xB7\xAF\xE9\x9C\xB8") != std::string::npos);
+
+        // Unchanged window probe MUST use lightweight metadata query with ZERO GPU pixel capture!
+        const int capBeforeSameProbe = winCap.captureCalls.load(std::memory_order_acquire);
+        const int metaBeforeSameProbe = winCap.metaQueryCalls.load(std::memory_order_acquire);
+        platform::sleepMs(40);
+        wacc.notifyFinalizedSegment(1);
+        for (int i = 0; i < 40 && winCap.metaQueryCalls.load(std::memory_order_acquire) == metaBeforeSameProbe; ++i) {
+            platform::sleepMs(5);
+        }
+        EXPECT_TRUE(winCap.metaQueryCalls.load(std::memory_order_acquire) > metaBeforeSameProbe);
+        EXPECT_EQ(winCap.captureCalls.load(std::memory_order_acquire), capBeforeSameProbe);
+        EXPECT_EQ(updates.size(), static_cast<size_t>(2));
 
         // Now user switches browser tab from Overwatch to CS229 lecture (even on static frame):
         // WindowSwitchProbe fires in ~30ms (despite 60s steady interval!) and replaces stale glossary!

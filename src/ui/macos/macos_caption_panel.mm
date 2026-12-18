@@ -713,13 +713,23 @@ struct MacCaptionPanel::Impl {
                 if (!raw->state.mouseInside) raw->ensureAnimTimer();
                 return;
             }
-            // Never wake repaints for an audio meter that is hidden (Locked or unhovered Transparent mode)
-            if (raw->animPacer.isRunning() || !raw->state.isMeterVisible()) return;
+            // Never wake repaints for an audio meter that is hidden (Locked or unhovered Transparent mode).
+            // While idle, also let finite post-speech caret holds expire and kick off the smooth fade-out.
+            if (raw->animPacer.isRunning()) return;
+            const bool liveUnpaused = raw->state.isSessionLiveUnpaused();
+            if (raw->state.textAnim.hasPendingCursorHold(liveUnpaused)) {
+                raw->state.textAnim.tick(0.08f, liveUnpaused, nullptr);
+                if (raw->state.textAnim.needsContinuousVSync(liveUnpaused)) {
+                    raw->ensureAnimTimer();
+                    return;
+                }
+            }
+            if (!raw->state.isMeterVisible()) return;
             const float rawMeter = (raw->state.displayedSnapshot.active && raw->cbs.queryLiveMeter)
                 ? raw->cbs.queryLiveMeter()
                 : 0.0f;
-            if (std::fabs(rawMeter - raw->state.liveMeterSmoothed) >= 0.03f) {
-                raw->ensureAnimTimer();
+            if (raw->state.stepIdleMeter(0.08f, rawMeter)) {
+                [raw->contentView setNeedsDisplay:YES];
             }
         }];
     }
@@ -756,7 +766,7 @@ struct MacCaptionPanel::Impl {
             layoutDirty = true;
             visualDirty = true;
         }
-        if (state.textAnim.hasActiveMotion(liveUnpaused)) {
+        if (state.textAnim.needsContinuousVSync(liveUnpaused)) {
             keep = true;
         }
 
@@ -1116,8 +1126,6 @@ struct MacCaptionPanel::Impl {
 
         const auto& srcCur = _owner->state.textAnim.sourceCursor();
         const auto& trCur = _owner->state.textAnim.translationCursor();
-        const float srcBreath = 0.58f + 0.42f * (0.5f + 0.5f * std::sin(srcCur.pulse * 6.2831853f));
-        const float trBreath = 0.58f + 0.42f * (0.5f + 0.5f * std::sin(trCur.pulse * 6.2831853f));
         const hoverdict::ui::RgbaColor srcCol = srcCur.correcting
             ? hoverdict::ui::RgbaColor{ 1.0f, 0.76f, 0.24f, 1.0f }
             : ((_owner->dark || transMix > 0.25f)
@@ -1184,16 +1192,12 @@ struct MacCaptionPanel::Impl {
                 }
             };
 
-            const float origA = (blk.origLineIdx >= 0 && blk.segmentId == srcCur.segId)
-                ? (srcCur.alpha * (srcCur.activelyStreaming ? 1.0f : srcBreath))
-                : 0.0f;
-            float transA = (blk.transLineIdx >= 0 && blk.segmentId == trCur.segId)
-                ? (trCur.alpha * (trCur.activelyStreaming ? 1.0f : trBreath))
-                : 0.0f;
+            const float origA = (blk.origLineIdx >= 0 && blk.segmentId == srcCur.segId) ? srcCur.alpha : 0.0f;
+            float transA = (blk.transLineIdx >= 0 && blk.segmentId == trCur.segId) ? trCur.alpha : 0.0f;
             hoverdict::ui::RgbaColor effTrCol = trCol;
             if (transA <= 0.02f && blk.origLineIdx < 0 && blk.transLineIdx >= 0 &&
                 blk.segmentId == srcCur.segId && srcCur.alpha > 0.02f) {
-                transA = srcCur.alpha * (srcCur.activelyStreaming ? 1.0f : srcBreath);
+                transA = srcCur.alpha;
                 effTrCol = srcCol;
             }
             drawMacLine(blk.origLineIdx, origA, srcCol);
@@ -1303,14 +1307,19 @@ void MacCaptionPanel::applyConfig(const AppConfig& cfg) {
 
 void MacCaptionPanel::applySnapshot(const CaptionViewSnapshot& snap) {
     @autoreleasepool {
-        if (!impl_->state.receiveSnapshot(snap)) {
+        bool immediateVisual = false;
+        if (!impl_->state.receiveSnapshot(snap, &immediateVisual)) {
             return;
         }
         impl_->capturePendingTransferOrigins();
         if (impl_->visible) {
-            impl_->layoutDirty = true;
-            impl_->ensureAnimTimer();
-            [impl_->contentView setNeedsDisplay:YES];
+            if (immediateVisual) impl_->layoutDirty = true;
+            const bool liveUnpaused = impl_->state.isSessionLiveUnpaused();
+            if (impl_->state.textAnim.needsContinuousVSync(liveUnpaused) || impl_->state.isScrollMoving()) {
+                impl_->ensureAnimTimer();
+            } else if (immediateVisual) {
+                [impl_->contentView setNeedsDisplay:YES];
+            }
         }
     }
 }

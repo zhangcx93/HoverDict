@@ -283,15 +283,14 @@ inline HighlightInkColors highlightInkColors(bool isDarkBackdrop, bool isBlueTin
 }
 
 struct RegionBoxColors {
-    RgbaColor fill, halo, border, corner, draftFill, draftDash;
+    RgbaColor fill, halo, border, draftFill, draftDash;
 };
 
 inline RegionBoxColors regionBoxColors(bool dark) {
     return {
-        dark ? RgbaColor::fromRgb8(62, 178, 255, 0.13f)  : RgbaColor::fromRgb8(26, 118, 232, 0.11f),
-        RgbaColor::fromRgb8(8, 12, 22, 0.42f),
+        dark ? RgbaColor::fromRgb8(62, 178, 255, 0.12f)  : RgbaColor::fromRgb8(26, 118, 232, 0.10f),
+        RgbaColor::fromRgb8(8, 12, 22, 0.40f),
         dark ? RgbaColor::fromRgb8(86, 206, 255, 0.96f)  : RgbaColor::fromRgb8(26, 118, 232, 0.94f),
-        dark ? RgbaColor::fromRgb8(195, 240, 255, 0.98f) : RgbaColor::fromRgb8(15, 92, 204, 0.98f),
         RgbaColor::fromRgb8(148, 172, 204, 0.05f),
         dark ? RgbaColor::fromRgb8(180, 204, 232, 0.62f) : RgbaColor::fromRgb8(64, 92, 130, 0.62f)
     };

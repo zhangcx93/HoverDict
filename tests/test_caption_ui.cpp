@@ -288,8 +288,8 @@ void testCaptionUiPresentationAndAnimation() {
         EXPECT_EQ(clampedMin.width(), static_cast<int>(ui::kCaptionMinWidthDip * 2.0f));
     }
 
-    // 6) Uncapped native high-refresh-rate (240 Hz & 500 Hz) wall-clock convergence and
-    //    `outVisualDirty` tracking across caret breathing, audio meter, and idle rest
+    // 6) Uncapped native high-refresh-rate (240 Hz & 500 Hz) wall-clock convergence,
+    //    event-driven 0 Hz idle sleep, zero-latency wakeup, and restart lock-reset
     {
         auto simulateScrollAfter250Ms = [](int hz) -> float {
             ui::CaptionPresentationState s;
@@ -306,24 +306,88 @@ void testCaptionUiPresentationAndAnimation() {
         EXPECT_TRUE(std::fabs(y60 - y240) < 0.05f);
         EXPECT_TRUE(std::fabs(y240 - y500) < 0.05f);
 
-        // Active breathing caret flags `visualDirty` on 240 Hz VBlank slopes, then settles to 0 dirty ticks once idle
+        // Event-driven caret lifecycle: smooth 240 Hz fade-in -> 0 Hz steady rest -> one-shot hold expiry -> smooth 240 Hz fade-out
         ui::CaptionTextAnimator anim240;
-        std::vector<CaptionSegment> segs{ CaptionSegment{ 1, "High refresh VSync", "", true, false, 100 } };
-        anim240.syncFromSegments(segs, /*snapImmediate=*/true);
-        int breathingDirtyFrames = 0;
-        for (int f = 0; f < 60; ++f) {
+        std::vector<CaptionSegment> segs{ CaptionSegment{ 1, "Hi", "", true, false, 100 } };
+        anim240.syncFromSegments(segs, /*snapImmediate=*/false);
+        EXPECT_TRUE(anim240.needsContinuousVSync(true));
+        int fadeInDirty = 0;
+        for (int f = 0; f < 160 && anim240.needsContinuousVSync(true); ++f) {
             bool vd = false;
             anim240.tick(1.0f / 240.0f, /*sessionLiveUnpaused=*/true, &vd);
-            if (vd) ++breathingDirtyFrames;
+            if (vd) ++fadeInDirty;
         }
-        EXPECT_TRUE(breathingDirtyFrames >= 40); // Smooth continuous breathing at 240 Hz without 30 Hz stepping
+        EXPECT_TRUE(fadeInDirty >= 10);
+        EXPECT_TRUE(anim240.sourceCursor().alpha >= 0.99f);
+        EXPECT_TRUE(!anim240.needsContinuousVSync(true)); // Sleeps at 0 Hz while waiting between words
+
+        int restDirtyFrames = 0;
+        for (int f = 0; f < 60; ++f) {
+            bool vd = false;
+            anim240.tick(1.0f / 240.0f, true, &vd);
+            if (vd) ++restDirtyFrames;
+        }
+        EXPECT_EQ(restDirtyFrames, 0);
 
         segs[0].streaming = false;
         anim240.syncFromSegments(segs, false);
-        for (int f = 0; f < 600; ++f) anim240.tick(1.0f / 240.0f, true);
+        EXPECT_TRUE(!anim240.needsContinuousVSync(true));
+        EXPECT_TRUE(anim240.hasPendingCursorHold(true));
+        anim240.expireCursorHolds();
+        EXPECT_TRUE(anim240.needsContinuousVSync(true));
+
+        int fadeOutDirty = 0;
+        for (int f = 0; f < 300 && anim240.needsContinuousVSync(true); ++f) {
+            bool vd = false;
+            anim240.tick(1.0f / 240.0f, true, &vd);
+            if (vd) ++fadeOutDirty;
+        }
+        EXPECT_TRUE(fadeOutDirty >= 15);
+        EXPECT_TRUE(anim240.sourceCursor().alpha <= 0.001f);
         EXPECT_TRUE(!anim240.hasActiveMotion(true));
         bool idleDirty = false;
         EXPECT_TRUE(!anim240.tick(1.0f / 240.0f, true, &idleDirty));
         EXPECT_TRUE(!idleDirty);
+
+        // Non-visual metadata filtering + zero-latency wakeup when caught-up streaming resumes
+        ui::CaptionPresentationState ps;
+        CaptionViewSnapshot baseSnap;
+        baseSnap.active = true;
+        baseSnap.segments.push_back(CaptionSegment{ 1, "Hello ", "", true, false, 100 });
+        ps.resetForShow(baseSnap, /*initialTransparent=*/true, 1000, 0);
+        ps.snapAllAnimations();
+
+        CaptionViewSnapshot metaOnly = baseSnap;
+        metaOnly.hearingSpeech = true;
+        metaOnly.meterLevel = 0.85f;
+        bool immMeta = true;
+        EXPECT_TRUE(!ps.receiveSnapshot(metaOnly, &immMeta));
+        EXPECT_TRUE(!immMeta);
+
+        CaptionViewSnapshot extSnap = baseSnap;
+        extSnap.segments[0].original = "Hello world";
+        bool immExt = true;
+        EXPECT_TRUE(ps.receiveSnapshot(extSnap, &immExt));
+        EXPECT_TRUE(!immExt); // Queued future typing without redundant immediate layout rebuild
+        EXPECT_TRUE(ps.textAnim.needsContinuousVSync(true));
+        bool firstTickDirty = false;
+        EXPECT_TRUE(ps.textAnim.tick(1.0f / 240.0f, true, &firstTickDirty)); // Immediate first-VBlank reveal!
+        EXPECT_TRUE(firstTickDirty);
+        EXPECT_EQ(ps.textAnim.displayedOriginal(extSnap.segments[0]), std::string("Hello w"));
+
+        // Idle audio meter: zero work when hidden in unhovered Transparent Mode, updates only on change in Normal Mode
+        EXPECT_TRUE(!ps.isMeterVisible());
+        EXPECT_TRUE(!ps.stepIdleMeter(0.07f, 0.9f));
+        ps.setTransparent(false);
+        ps.snapAllAnimations();
+        EXPECT_TRUE(ps.isMeterVisible());
+        EXPECT_TRUE(ps.stepIdleMeter(0.07f, 0.8f));
+        for (int i = 0; i < 60; ++i) ps.stepIdleMeter(0.07f, 0.0f);
+        EXPECT_TRUE(!ps.stepIdleMeter(0.07f, 0.0f));
+
+        // Restarting a stopped session must never reopen stuck click-through
+        ps.locked = true;
+        ps.resetForHide();
+        EXPECT_TRUE(!ps.locked);
     }
 }

@@ -914,8 +914,26 @@ void CaptionContextAccumulator::workerLoop() {
         float frameMad = 255.0f;
         CaptionFrameLumaSig candidateSig = lastSig;
         const bool deferProbeJpeg = (reason == RefreshReason::WindowSwitchProbe);
-        bool hasScreenshot = canCaptureWindowOrScene && captureSceneAndSignature(
-            cfg, isLocal, /*encodeJpeg=*/allowScreenshot && !deferProbeJpeg, pol, candidateSig, jpeg, curWinCtx, frameMad);
+        bool hasScreenshot = false;
+        if (deferProbeJpeg && canCaptureWindowOrScene) {
+            bool probedMeta = false;
+            IScreenCapture* capPtr = nullptr;
+            { std::lock_guard<std::mutex> lk(mu_); capPtr = capture_; }
+            if (capPtr) {
+                const RectI monRect = resolveTargetMonitorRect(cfg);
+                ScreenContext probed;
+                if (!monRect.empty() && capPtr->querySceneWindowContextExcludingOverlays(monRect, probed)) {
+                    probedMeta = true;
+                    if (!isSelfOrShellWindowContext(probed)) curWinCtx = std::move(probed);
+                }
+            }
+            if (!probedMeta) {
+                captureSceneAndSignature(cfg, isLocal, /*encodeJpeg=*/false, pol, candidateSig, jpeg, curWinCtx, frameMad);
+            }
+        } else if (canCaptureWindowOrScene) {
+            hasScreenshot = captureSceneAndSignature(
+                cfg, isLocal, /*encodeJpeg=*/allowScreenshot, pol, candidateSig, jpeg, curWinCtx, frameMad);
+        }
 
         const bool windowSwitched = hasCaptionWindowTopicSwitched(prevWinCtx, curWinCtx);
         if (deferProbeJpeg) {

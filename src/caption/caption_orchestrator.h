@@ -71,7 +71,6 @@ private:
     void ctrlWorkerLoop();
     uint64_t signalCtrlWorker();
     void notifyUpdated();
-    void notifyUpdatedThrottled(uint64_t minIntervalMs);
 
     void configureTranslationPoolLocked();
     void submitTranslationActions(uint64_t gen,
@@ -91,7 +90,6 @@ private:
 
     mutable std::mutex notifyCbMu_;
     SnapshotUpdatedFn onUpdated_;
-    std::atomic<uint64_t> lastUiNotifyMs_{ 0 };
 
     mutable std::mutex stateMu_;
     AppConfig cfgSnap_;

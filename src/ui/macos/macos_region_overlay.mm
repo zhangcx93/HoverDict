@@ -29,49 +29,20 @@
     CGRect box = CGRectInset(self.bounds, pad, pad);
     if (box.size.width < 2.0 || box.size.height < 2.0) return;
 
-    const CGFloat rad = std::min<CGFloat>({ 6.0, box.size.width * 0.25, box.size.height * 0.25 });
-    constexpr auto rgb = [](uint8_t r, uint8_t g, uint8_t b, float a) {
-        return hoverdict::ui::RgbaColor::fromRgb8(r, g, b, a);
-    };
+    const CGFloat rad = std::min<CGFloat>({ 4.0, box.size.width * 0.25, box.size.height * 0.25 });
+    const auto boxCol = hoverdict::ui::regionBoxColors(self.isDark);
 
     if (self.isReady) {
-        auto fillCol   = self.isDark ? rgb(62, 178, 255, 0.13f)  : rgb(26, 118, 232, 0.11f);
-        auto haloCol   = rgb(8, 12, 22, 0.42f);
-        auto borderCol = self.isDark ? rgb(86, 206, 255, 0.96f)  : rgb(26, 118, 232, 0.94f);
-        auto cornerCol = self.isDark ? rgb(195, 240, 255, 0.98f) : rgb(15, 92, 204, 0.98f);
-
-        hoverdict::macui::fillRoundedRect(ctx, box, rad, fillCol);
-        hoverdict::macui::strokeRoundedRect(ctx, box, rad, 3.4, haloCol);
-        hoverdict::macui::strokeRoundedRect(ctx, box, rad, 1.75, borderCol);
-
-        const CGFloat arm = std::min<CGFloat>({ 11.0, box.size.width * 0.28, box.size.height * 0.35 });
-        if (arm >= 4.0) {
-            CGContextSetRGBStrokeColor(ctx, cornerCol.r, cornerCol.g, cornerCol.b, cornerCol.a);
-            CGContextSetLineWidth(ctx, 2.3);
-            CGContextSetLineCap(ctx, kCGLineCapRound);
-            auto drawCorner = [&](CGFloat x, CGFloat y, CGFloat dx, CGFloat dy) {
-                CGContextBeginPath(ctx);
-                CGContextMoveToPoint(ctx, x, y + dy);
-                CGContextAddLineToPoint(ctx, x, y);
-                CGContextAddLineToPoint(ctx, x + dx, y);
-                CGContextStrokePath(ctx);
-            };
-            CGFloat x0 = CGRectGetMinX(box), y0 = CGRectGetMinY(box);
-            CGFloat x1 = CGRectGetMaxX(box), y1 = CGRectGetMaxY(box);
-            drawCorner(x0, y0,  arm,  arm);
-            drawCorner(x1, y0, -arm,  arm);
-            drawCorner(x0, y1,  arm, -arm);
-            drawCorner(x1, y1, -arm, -arm);
-        }
+        hoverdict::macui::fillRoundedRect(ctx, box, rad, boxCol.fill);
+        hoverdict::macui::strokeRoundedRect(ctx, box, rad, 3.0, boxCol.halo);
+        hoverdict::macui::strokeRoundedRect(ctx, box, rad, 1.6, boxCol.border);
     } else {
-        auto fillCol = rgb(148, 172, 204, 0.05f);
-        auto dashCol = self.isDark ? rgb(180, 204, 232, 0.65f) : rgb(64, 92, 130, 0.65f);
-        hoverdict::macui::fillRoundedRect(ctx, box, rad, fillCol);
+        hoverdict::macui::fillRoundedRect(ctx, box, rad, boxCol.draftFill);
         CGPathRef path = CGPathCreateWithRoundedRect(box, rad, rad, nullptr);
         CGFloat lengths[2] = { 5.0, 4.0 };
         CGContextSaveGState(ctx);
         CGContextSetLineDash(ctx, 0.0, lengths, 2);
-        CGContextSetRGBStrokeColor(ctx, dashCol.r, dashCol.g, dashCol.b, dashCol.a);
+        CGContextSetRGBStrokeColor(ctx, boxCol.draftDash.r, boxCol.draftDash.g, boxCol.draftDash.b, boxCol.draftDash.a);
         CGContextSetLineWidth(ctx, 1.5);
         CGContextAddPath(ctx, path);
         CGContextStrokePath(ctx);

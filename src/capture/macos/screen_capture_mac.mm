@@ -557,6 +557,63 @@ bool MacScreenCapture::captureRegion(const RectI& regionRect, CapturedImage& out
     return impl_->captureRectScreenCaptureKit(regionRect, disp.displayId, disp.backingScale, overlayIds, outImg);
 }
 
+bool MacScreenCapture::querySceneWindowContextExcludingOverlays(const RectI& monitorRect,
+                                                                ScreenContext& outCtx) {
+    outCtx = ScreenContext{};
+    if (monitorRect.empty()) return false;
+    const pid_t selfPid = getpid();
+    const auto overlayIds = impl_->queryOverlayWindowIds();
+    auto isOverlayWin = [&](uint32_t wid) {
+        return wid != 0 && std::find(overlayIds.begin(), overlayIds.end(), wid) != overlayIds.end();
+    };
+    bool matched = false;
+    CFArrayRef winList = CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+        kCGNullWindowID);
+    if (winList) {
+        @autoreleasepool {
+            NSArray* arr = (__bridge NSArray*)winList;
+            for (NSDictionary* info in arr) {
+                NSNumber* pidNum = info[(__bridge NSString*)kCGWindowOwnerPID];
+                if (!pidNum || [pidNum intValue] == selfPid) continue;
+                NSNumber* winIdNum = info[(__bridge NSString*)kCGWindowNumber];
+                const uint32_t wid = winIdNum ? static_cast<uint32_t>([winIdNum unsignedIntValue]) : 0;
+                if (isOverlayWin(wid)) continue;
+                NSNumber* layerNum = info[(__bridge NSString*)kCGWindowLayer];
+                if (layerNum && [layerNum intValue] != 0) continue;
+                NSNumber* alphaNum = info[(__bridge NSString*)kCGWindowAlpha];
+                if (alphaNum && [alphaNum doubleValue] <= 0.01) continue;
+                NSDictionary* boundsDict = info[(__bridge NSString*)kCGWindowBounds];
+                CGRect b = CGRectZero;
+                if (!boundsDict || !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsDict, &b)) {
+                    continue;
+                }
+                RectI wr{
+                    std::max(monitorRect.left, static_cast<int>(std::lround(b.origin.x))),
+                    std::max(monitorRect.top, static_cast<int>(std::lround(b.origin.y))),
+                    std::min(monitorRect.right, static_cast<int>(std::lround(b.origin.x + b.size.width))),
+                    std::min(monitorRect.bottom, static_cast<int>(std::lround(b.origin.y + b.size.height)))
+                };
+                if (wr.width() < 120 || wr.height() < 80) continue;
+                NSString* owner = info[(__bridge NSString*)kCGWindowOwnerName];
+                if (owner && owner.length > 0) outCtx.processName = std::string([owner UTF8String]);
+                NSString* title = info[(__bridge NSString*)kCGWindowName];
+                if (title && title.length > 0) outCtx.windowTitle = std::string([title UTF8String]);
+                outCtx.targetWindowRect = wr;
+                const bool coversMonitor =
+                    wr.left <= monitorRect.left + 4 && wr.top <= monitorRect.top + 4 &&
+                    wr.right >= monitorRect.right - 4 && wr.bottom >= monitorRect.bottom - 4;
+                outCtx.surfaceKind = coversMonitor ? "fullscreen" : "window";
+                matched = true;
+                break;
+            }
+        }
+        CFRelease(winList);
+    }
+    if (!matched) outCtx.surfaceKind = "desktop";
+    return true;
+}
+
 bool MacScreenCapture::captureSceneExcludingOverlays(const RectI& monitorRect,
                                                      CapturedImage& outImg,
                                                      bool maskCaptionOverlay) {

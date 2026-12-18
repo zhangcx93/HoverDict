@@ -342,8 +342,17 @@ bool CaptionTextAnimator::advanceLine(LineState& st, float dtSec, bool isTransla
     return false;
 }
 
-void CaptionTextAnimator::syncFromSegments(const std::vector<CaptionSegment>& segments, bool snapImmediate) {
-    if (segments.empty()) { clear(); return; }
+bool CaptionTextAnimator::syncFromSegments(const std::vector<CaptionSegment>& segments, bool snapImmediate) {
+    if (segments.empty()) {
+        const bool hadAny = !anims_.empty() || !transfers_.empty() ||
+                            origCursor_.alpha > 0.01f || transCursor_.alpha > 0.01f;
+        clear();
+        return hadAny;
+    }
+
+    const FocusCursorState prevOrigCur = origCursor_;
+    const FocusCursorState prevTransCur = transCursor_;
+    bool immediateVisualChanged = false;
 
     latestTailSegId_ = segments.back().id;
     latestTailStreaming_ = segments.back().streaming;
@@ -359,6 +368,7 @@ void CaptionTextAnimator::syncFromSegments(const std::vector<CaptionSegment>& se
     bool anyOrigChanged = false, anyTransChanged = false;
 
     if (snapImmediate) {
+        if (!transfers_.empty()) immediateVisualChanged = true;
         transfers_.clear();
     } else if (segments.size() >= firstIdx + 2) {
         for (size_t i = firstIdx; i + 1 < segments.size(); ++i) {
@@ -404,8 +414,27 @@ void CaptionTextAnimator::syncFromSegments(const std::vector<CaptionSegment>& se
             tr.carriedUtf8Bytes = matchedBytes;
             transfers_.push_back(tr);
             anyOrigChanged = true;
+            immediateVisualChanged = true;
         }
     }
+
+    auto updateTarget = [&](LineState& line, const std::string& nextText, bool& changedFlag) {
+        if (line.target == nextText) return;
+        const bool wasCaughtUp = !line.shown.empty() && line.shown == line.target;
+        line.target = nextText;
+        changedFlag = true;
+        if (nextText.empty() && !line.shown.empty()) {
+            line.shown.clear();
+            line.budget = 0.0;
+            line.pauseTimerSec = 0.0f;
+            line.erasing = line.retyping = false;
+            immediateVisualChanged = true;
+        } else if (wasCaughtUp && nextText.size() > line.shown.size() &&
+                   nextText.compare(0, line.shown.size(), line.shown) == 0) {
+            // Prime 1 grapheme so waking from idle reveals the first newly arrived character on the very next VBlank.
+            line.budget = std::max(line.budget, 1.0);
+        }
+    };
 
     for (size_t i = firstIdx; i < segments.size(); ++i) {
         const CaptionSegment& seg = segments[i];
@@ -423,19 +452,30 @@ void CaptionTextAnimator::syncFromSegments(const std::vector<CaptionSegment>& se
             if (snapImmediate || (!isTail && !seg.streaming)) {
                 sa.orig.shown = seg.original;
                 sa.trans.shown = seg.translation;
+                if (!sa.orig.shown.empty() || !sa.trans.shown.empty()) immediateVisualChanged = true;
             } else {
-                if (!sa.orig.target.empty()) { advanceLine(sa.orig, 0.0f, false); anyOrigChanged = true; }
-                if (!sa.trans.target.empty()) { advanceLine(sa.trans, 0.0f, true); anyTransChanged = true; }
+                if (!sa.orig.target.empty() && advanceLine(sa.orig, 0.0f, false)) {
+                    anyOrigChanged = true;
+                    immediateVisualChanged = true;
+                }
+                if (!sa.trans.target.empty() && advanceLine(sa.trans, 0.0f, true)) {
+                    anyTransChanged = true;
+                    immediateVisualChanged = true;
+                }
             }
             anims_.emplace(seg.id, std::move(sa));
         } else {
             auto& sa = it->second;
             sa.isTail = isTail;
-            if (sa.orig.target != seg.original) { sa.orig.target = seg.original; anyOrigChanged = true; }
+            updateTarget(sa.orig, seg.original, anyOrigChanged);
             sa.orig.targetDone = !seg.streaming;
-            if (sa.trans.target != seg.translation) { sa.trans.target = seg.translation; anyTransChanged = true; }
+            updateTarget(sa.trans, seg.translation, anyTransChanged);
             sa.trans.targetDone = !seg.streaming;
             if (snapImmediate) {
+                if (sa.orig.shown != sa.orig.target || sa.trans.shown != sa.trans.target ||
+                    sa.focus != (isTail ? 1.0f : 0.0f)) {
+                    immediateVisualChanged = true;
+                }
                 sa.focus = isTail ? 1.0f : 0.0f;
                 sa.orig.shown = sa.orig.target;
                 sa.orig.erasing = sa.orig.retyping = false;
@@ -446,16 +486,24 @@ void CaptionTextAnimator::syncFromSegments(const std::vector<CaptionSegment>& se
                 sa.trans.pauseTimerSec = 0.0f;
                 sa.trans.budget = 0.0;
             } else {
-                if (isTail) sa.focus = 1.0f;
-                if (sa.orig.shown.empty() && !sa.orig.target.empty()) advanceLine(sa.orig, 0.0f, false);
-                if (sa.trans.shown.empty() && !sa.trans.target.empty()) advanceLine(sa.trans, 0.0f, true);
+                if (isTail && sa.focus != 1.0f) { sa.focus = 1.0f; immediateVisualChanged = true; }
+                if (sa.orig.shown.empty() && !sa.orig.target.empty() && advanceLine(sa.orig, 0.0f, false)) {
+                    immediateVisualChanged = true;
+                }
+                if (sa.trans.shown.empty() && !sa.trans.target.empty() && advanceLine(sa.trans, 0.0f, true)) {
+                    immediateVisualChanged = true;
+                }
             }
         }
     }
 
     for (auto it = anims_.begin(); it != anims_.end(); ) {
-        if (keepIds.find(it->first) == keepIds.end()) it = anims_.erase(it);
-        else ++it;
+        if (keepIds.find(it->first) == keepIds.end()) {
+            it = anims_.erase(it);
+            immediateVisualChanged = true;
+        } else {
+            ++it;
+        }
     }
     transfers_.erase(std::remove_if(transfers_.begin(), transfers_.end(), [&](const SplitCarryTransfer& t) {
         return keepIds.find(t.toSegId) == keepIds.end();
@@ -466,10 +514,19 @@ void CaptionTextAnimator::syncFromSegments(const std::vector<CaptionSegment>& se
         origCursor_.holdTimerSec = transCursor_.holdTimerSec = 0.0f;
         origCursor_.alpha = (latestTailStreaming_ && origCursor_.segId != 0) ? 1.0f : 0.0f;
         transCursor_.alpha = (latestTailStreaming_ && transCursor_.segId != 0) ? 1.0f : 0.0f;
+        origCursor_.lastDirtyAlpha = transCursor_.lastDirtyAlpha = -1.0f;
+        if (origCursor_.alpha != prevOrigCur.alpha || transCursor_.alpha != prevTransCur.alpha) {
+            immediateVisualChanged = true;
+        }
     } else {
         if (anyOrigChanged) origCursor_.holdTimerSec = 1.85f;
         if (anyTransChanged) transCursor_.holdTimerSec = 1.85f;
+        if ((origCursor_.alpha > 0.01f && origCursor_.segId != prevOrigCur.segId) ||
+            (transCursor_.alpha > 0.01f && transCursor_.segId != prevTransCur.segId)) {
+            immediateVisualChanged = true;
+        }
     }
+    return immediateVisualChanged;
 }
 
 bool CaptionTextAnimator::tick(float dtSec, bool sessionLiveUnpaused, bool* outVisualDirty) {
@@ -501,7 +558,7 @@ bool CaptionTextAnimator::tick(float dtSec, bool sessionLiveUnpaused, bool* outV
     const FocusCursorState prevOrigCur = origCursor_;
     const FocusCursorState prevTransCur = transCursor_;
     refreshCursorAnchors();
-    auto stepCursor = [&](FocusCursorState& cur, const FocusCursorState& prev, bool trackLive, float pulseHz) {
+    auto stepCursor = [&](FocusCursorState& cur, const FocusCursorState& prev, bool trackLive) {
         if (cur.activelyStreaming || (sessionLiveUnpaused && trackLive && cur.segId != 0)) {
             cur.holdTimerSec = std::max(cur.holdTimerSec, 1.55f);
         } else if (cur.holdTimerSec > 0.0f) {
@@ -512,25 +569,28 @@ bool CaptionTextAnimator::tick(float dtSec, bool sessionLiveUnpaused, bool* outV
         const float fadeRate = (targetAlpha > cur.alpha) ? 18.0f : 6.5f;
         if (std::fabs(targetAlpha - cur.alpha) > 0.008f) {
             cur.alpha += (targetAlpha - cur.alpha) * (1.0f - std::exp(-fadeRate * dtSec));
+            if (std::fabs(targetAlpha - cur.alpha) <= 0.008f) cur.alpha = targetAlpha;
         } else {
             cur.alpha = targetAlpha;
         }
-        if (cur.alpha > 0.01f || cur.activelyStreaming) cur.pulse = std::fmod(cur.pulse + dtSec * pulseHz, 1.0f);
 
-        auto breathLevel = [](float pulse) {
-            return 0.58f + 0.42f * (0.5f + 0.5f * std::sin(pulse * 6.2831853f));
-        };
-        const float prevEffectiveAlpha = prev.alpha * (prev.activelyStreaming ? 1.0f : breathLevel(prev.pulse));
-        const float curEffectiveAlpha  = cur.alpha  * (cur.activelyStreaming  ? 1.0f : breathLevel(cur.pulse));
-        if (std::fabs(curEffectiveAlpha - prevEffectiveAlpha) >= (0.45f / 255.0f) ||
-            (cur.alpha > 0.01f && (cur.segId != prev.segId ||
-                                   cur.correcting != prev.correcting ||
-                                   cur.activelyStreaming != prev.activelyStreaming))) {
+        if (cur.lastDirtyAlpha < 0.0f) {
+            cur.lastDirtyAlpha = prev.alpha;
+        }
+        const bool stateSwitched =
+            (cur.alpha > 0.01f || prev.alpha > 0.01f) &&
+            (cur.segId != prev.segId || cur.correcting != prev.correcting);
+        const bool endpointSettled =
+            (cur.lastDirtyAlpha > 0.001f && cur.alpha <= 0.001f) ||
+            (cur.lastDirtyAlpha < 0.999f && cur.alpha >= 0.999f);
+        if (std::fabs(cur.alpha - cur.lastDirtyAlpha) >= (0.45f / 255.0f) ||
+            stateSwitched || endpointSettled) {
+            cur.lastDirtyAlpha = cur.alpha;
             visualChanged = true;
         }
     };
-    stepCursor(origCursor_, prevOrigCur, latestTailStreaming_, 1.15f);
-    stepCursor(transCursor_, prevTransCur, latestTailStreaming_ && latestTransSegId_ != 0, 1.05f);
+    stepCursor(origCursor_, prevOrigCur, latestTailStreaming_);
+    stepCursor(transCursor_, prevTransCur, latestTailStreaming_ && latestTransSegId_ != 0);
     if (outVisualDirty && visualChanged) *outVisualDirty = true;
     return anyTextChanged;
 }
@@ -543,18 +603,43 @@ bool CaptionTextAnimator::hasActiveVisualTransition() const {
     return false;
 }
 
-bool CaptionTextAnimator::hasActiveMotion(bool sessionLiveUnpaused) const {
-    if (hasActiveVisualTransition()) return true;
+bool CaptionTextAnimator::hasActiveTyping() const {
     for (const auto& kv : anims_) {
         if (kv.second.orig.isAnimating() || kv.second.trans.isAnimating()) return true;
     }
-    auto cursorBusy = [&](const FocusCursorState& cur, bool trackLive) {
-        if (cur.alpha > 0.015f) return true;
-        return sessionLiveUnpaused && cur.segId != 0 &&
-               (cur.activelyStreaming || trackLive || cur.holdTimerSec > 0.0f);
+    return false;
+}
+
+bool CaptionTextAnimator::needsContinuousVSync(bool sessionLiveUnpaused) const {
+    if (hasActiveVisualTransition() || hasActiveTyping()) return true;
+    auto cursorFading = [&](const FocusCursorState& cur, bool trackLive) {
+        const float targetAlpha = (sessionLiveUnpaused && cur.segId != 0 &&
+                                   (cur.activelyStreaming || trackLive || cur.holdTimerSec > 0.0f)) ? 1.0f : 0.0f;
+        return std::fabs(targetAlpha - cur.alpha) > 0.008f;
     };
-    return cursorBusy(origCursor_, latestTailStreaming_) ||
-           cursorBusy(transCursor_, latestTailStreaming_ && latestTransSegId_ != 0);
+    return cursorFading(origCursor_, latestTailStreaming_) ||
+           cursorFading(transCursor_, latestTailStreaming_ && latestTransSegId_ != 0);
+}
+
+bool CaptionTextAnimator::hasPendingCursorHold(bool sessionLiveUnpaused) const {
+    auto cursorHolding = [&](const FocusCursorState& cur, bool trackLive) {
+        return !cur.activelyStreaming && !trackLive && cur.alpha > 0.015f &&
+               sessionLiveUnpaused && cur.holdTimerSec > 0.0f;
+    };
+    return cursorHolding(origCursor_, latestTailStreaming_) ||
+           cursorHolding(transCursor_, latestTailStreaming_ && latestTransSegId_ != 0);
+}
+
+void CaptionTextAnimator::expireCursorHolds() {
+    if (!origCursor_.activelyStreaming && !latestTailStreaming_) origCursor_.holdTimerSec = 0.0f;
+    if (!transCursor_.activelyStreaming && !(latestTailStreaming_ && latestTransSegId_ != 0)) {
+        transCursor_.holdTimerSec = 0.0f;
+    }
+}
+
+bool CaptionTextAnimator::hasActiveMotion(bool sessionLiveUnpaused) const {
+    if (needsContinuousVSync(sessionLiveUnpaused)) return true;
+    return hasPendingCursorHold(sessionLiveUnpaused);
 }
 
 const CaptionTextAnimator::SplitCarryTransfer* CaptionTextAnimator::findTransferForTarget(uint64_t toSegId) const {
@@ -609,21 +694,54 @@ void CaptionPresentationState::resetForShow(const CaptionViewSnapshot& initialSn
     toolbarHoldUntilMs = locked ? 0 : (nowMs + holdDurationMs);
     toolbarReveal = locked ? 0.0f : 1.0f;
     glassMix = (transparentMode && !locked) ? 1.0f : 0.0f;
+    lastRenderedMeter = -1.0f;
     textAnim.syncFromSegments(displayedSnapshot.segments, /*snapImmediate=*/true);
 }
 
 void CaptionPresentationState::resetForHide() {
+    locked = false;
     hoverFrozen = hasPendingFrozenSnapshot = mouseInside = false;
     unlockZoneHovered = unlockPillHovered = false;
     toolbarHoldUntilMs = 0;
     toolbarReveal = unlockReveal = glassMix = 0.0f;
+    lastRenderedMeter = -1.0f;
 }
 
-bool CaptionPresentationState::receiveSnapshot(const CaptionViewSnapshot& snap) {
+bool CaptionPresentationState::receiveSnapshot(const CaptionViewSnapshot& snap,
+                                               bool* outImmediateVisualChange) {
+    if (outImmediateVisualChange) *outImmediateVisualChange = false;
     liveSnapshot = snap;
     if (hoverFrozen) { hasPendingFrozenSnapshot = true; return false; }
+
+    // Ignore non-visual metadata-only snapshot notifications (e.g. hearingSpeech / meterLevel ticks)
+    // so the UI never rebuilds text layouts or wakes the VSync loop when nothing visible changed.
+    bool chromeOrStructDiff = false;
+    bool segContentOrFlagDiff = false;
+    if (displayedSnapshot.active != snap.active ||
+        displayedSnapshot.paused != snap.paused ||
+        displayedSnapshot.source != snap.source ||
+        displayedSnapshot.displayMode != snap.displayMode ||
+        displayedSnapshot.isErrorStatus != snap.isErrorStatus ||
+        displayedSnapshot.statusText != snap.statusText ||
+        displayedSnapshot.segments.size() != snap.segments.size()) {
+        chromeOrStructDiff = true;
+    } else {
+        for (size_t i = 0; i < displayedSnapshot.segments.size(); ++i) {
+            const auto& x = displayedSnapshot.segments[i];
+            const auto& y = snap.segments[i];
+            if (x.id != y.id || x.sameLanguage != y.sameLanguage) {
+                chromeOrStructDiff = true;
+                break;
+            }
+            if (x.streaming != y.streaming || x.original != y.original || x.translation != y.translation) {
+                segContentOrFlagDiff = true;
+            }
+        }
+    }
     displayedSnapshot = snap;
-    textAnim.syncFromSegments(displayedSnapshot.segments, /*snapImmediate=*/false);
+    if (!chromeOrStructDiff && !segContentOrFlagDiff) return false;
+    const bool animImmediate = textAnim.syncFromSegments(displayedSnapshot.segments, /*snapImmediate=*/false);
+    if (outImmediateVisualChange) *outImmediateVisualChange = chromeOrStructDiff || animImmediate;
     return true;
 }
 
@@ -677,12 +795,45 @@ bool CaptionPresentationState::stepChromeAndMeter(
 
     if (sampleMeter && isMeterVisible()) {
         const float targetMeter = isSessionLiveUnpaused() ? std::clamp(rawMeter, 0.0f, 1.0f) : 0.0f;
-        approach(liveMeterSmoothed, targetMeter, (targetMeter > liveMeterSmoothed) ? 22.0f : 10.0f, 0.004f, false);
+        if (std::fabs(targetMeter - liveMeterSmoothed) > 0.004f) {
+            const float rate = (targetMeter > liveMeterSmoothed) ? 22.0f : 10.0f;
+            liveMeterSmoothed += (targetMeter - liveMeterSmoothed) * (1.0f - std::exp(-rate * dtSec));
+            if (std::fabs(targetMeter - liveMeterSmoothed) <= 0.004f) liveMeterSmoothed = targetMeter;
+        } else {
+            liveMeterSmoothed = targetMeter;
+        }
+        const bool meterSettledZero = (lastRenderedMeter > 0.004f && liveMeterSmoothed <= 0.004f);
+        if (lastRenderedMeter < 0.0f) {
+            lastRenderedMeter = liveMeterSmoothed;
+            if (liveMeterSmoothed > 0.004f) outVisualDirty = true;
+        } else if (std::fabs(liveMeterSmoothed - lastRenderedMeter) >= 0.020f || meterSettledZero) {
+            lastRenderedMeter = liveMeterSmoothed;
+            outVisualDirty = true;
+        }
     } else if (!isSessionLiveUnpaused() && liveMeterSmoothed > 0.004f) {
         liveMeterSmoothed = 0.0f;
+        lastRenderedMeter = 0.0f;
         outVisualDirty = true;
     }
     return keepRunning;
+}
+
+bool CaptionPresentationState::stepIdleMeter(float dtSec, float rawMeter) {
+    if (!isMeterVisible()) return false;
+    const float targetMeter = isSessionLiveUnpaused() ? std::clamp(rawMeter, 0.0f, 1.0f) : 0.0f;
+    if (std::fabs(targetMeter - liveMeterSmoothed) > 0.006f) {
+        const float rate = (targetMeter > liveMeterSmoothed) ? 18.0f : 9.0f;
+        liveMeterSmoothed += (targetMeter - liveMeterSmoothed) * (1.0f - std::exp(-rate * dtSec));
+        if (std::fabs(targetMeter - liveMeterSmoothed) <= 0.006f) liveMeterSmoothed = targetMeter;
+    } else {
+        liveMeterSmoothed = targetMeter;
+    }
+    const bool settledZero = (lastRenderedMeter > 0.006f && liveMeterSmoothed <= 0.006f);
+    if (lastRenderedMeter < 0.0f || std::fabs(liveMeterSmoothed - lastRenderedMeter) >= 0.025f || settledZero) {
+        lastRenderedMeter = liveMeterSmoothed;
+        return true;
+    }
+    return false;
 }
 
 CaptionScrollAnchor CaptionPresentationState::captureScrollAnchor(

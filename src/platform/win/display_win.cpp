@@ -115,6 +115,7 @@ struct VsyncFramePacer::State {
     UINT tickMsg = 0;
     HANDLE wakeEvent = nullptr;
     HANDLE interruptEvent = nullptr;
+    HANDLE ackEvent = nullptr;
     std::atomic<bool> stop{ false };
     std::atomic<bool> active{ false };
     std::atomic<bool> singleFrame{ false };
@@ -134,9 +135,11 @@ bool VsyncFramePacer::start(HWND targetHwnd, UINT tickMessage) {
     st->tickMsg = tickMessage;
     st->wakeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     st->interruptEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    if (!st->wakeEvent || !st->interruptEvent) {
+    st->ackEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!st->wakeEvent || !st->interruptEvent || !st->ackEvent) {
         if (st->wakeEvent) CloseHandle(st->wakeEvent);
         if (st->interruptEvent) CloseHandle(st->interruptEvent);
+        if (st->ackEvent) CloseHandle(st->ackEvent);
         delete st;
         return false;
     }
@@ -144,7 +147,6 @@ bool VsyncFramePacer::start(HWND targetHwnd, UINT tickMessage) {
     state_ = st;
     updateTargetMonitor(targetHwnd);
     st->worker = std::thread([st]() {
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
         const auto& dcomp = getDCompClockApi();
         bool boosted = false;
 
@@ -164,19 +166,25 @@ bool VsyncFramePacer::start(HWND targetHwnd, UINT tickMessage) {
             }
 
             setBoost(isAct);
+
+            // Never spin on VBlank while the previous frame is still rendering on the UI thread;
+            // sleep cleanly until acknowledgeTick() signals ackEvent (or state/shutdown interrupts).
+            if (st->tickQueued.load(std::memory_order_acquire)) {
+                HANDLE waitHandles[2] = { st->interruptEvent, st->ackEvent };
+                WaitForMultipleObjects(2, waitHandles, FALSE, 250);
+                continue;
+            }
+
             const DWORD fbMs = std::clamp<DWORD>(st->fallbackWaitMs.load(std::memory_order_relaxed), 2u, 33u);
 
             if (dcomp.waitForClock) {
                 // With count=1: WAIT_OBJECT_0 => interruptEvent signaled; WAIT_OBJECT_0 + 1 => compositor VBlank tick.
-                // Cap wait timeout to ~1 refresh period + small slack so an idle/static desktop wakes on the first
-                // UpdateLayeredWindow without a 50ms stall while an active compositor still aligns strictly to VBlank.
                 const DWORD clockTimeoutMs = std::clamp<DWORD>(fbMs + 6u, 8u, 25u);
                 const DWORD rc = dcomp.waitForClock(1, &st->interruptEvent, clockTimeoutMs);
                 if (rc == WAIT_OBJECT_0) {
                     continue;
                 }
                 if (rc != WAIT_OBJECT_0 + 1 && rc != WAIT_TIMEOUT) {
-                    // Display occluded or off: throttle cleanly on interruptible wait.
                     if (WaitForSingleObject(st->interruptEvent, fbMs) == WAIT_OBJECT_0) continue;
                 }
             } else {
@@ -219,10 +227,12 @@ void VsyncFramePacer::shutdown() {
     st->active.store(false, std::memory_order_release);
     st->singleFrame.store(false, std::memory_order_release);
     if (st->interruptEvent) SetEvent(st->interruptEvent);
+    if (st->ackEvent) SetEvent(st->ackEvent);
     if (st->wakeEvent) SetEvent(st->wakeEvent);
     if (st->worker.joinable()) st->worker.join();
     if (st->wakeEvent) CloseHandle(st->wakeEvent);
     if (st->interruptEvent) CloseHandle(st->interruptEvent);
+    if (st->ackEvent) CloseHandle(st->ackEvent);
     delete st;
 }
 
@@ -230,10 +240,10 @@ void VsyncFramePacer::setActive(bool active) {
     if (!state_) return;
     const bool prev = state_->active.exchange(active, std::memory_order_acq_rel);
     if (active) {
-        if (!state_->stop.load(std::memory_order_acquire)) ResetEvent(state_->interruptEvent);
         if (!prev) SetEvent(state_->wakeEvent);
     } else {
         state_->tickQueued.store(false, std::memory_order_release);
+        SetEvent(state_->ackEvent);
         if (prev && !state_->singleFrame.load(std::memory_order_acquire)) {
             SetEvent(state_->interruptEvent);
         }
@@ -246,7 +256,6 @@ bool VsyncFramePacer::isActive() const {
 
 void VsyncFramePacer::requestSingleFrame() {
     if (!state_) return;
-    if (!state_->stop.load(std::memory_order_acquire)) ResetEvent(state_->interruptEvent);
     const bool wasSet = state_->singleFrame.exchange(true, std::memory_order_acq_rel);
     if (!wasSet && !state_->active.load(std::memory_order_acquire)) {
         SetEvent(state_->wakeEvent);
@@ -254,7 +263,9 @@ void VsyncFramePacer::requestSingleFrame() {
 }
 
 void VsyncFramePacer::acknowledgeTick() {
-    if (state_) state_->tickQueued.store(false, std::memory_order_release);
+    if (!state_) return;
+    state_->tickQueued.store(false, std::memory_order_release);
+    SetEvent(state_->ackEvent);
 }
 
 void VsyncFramePacer::applyTargetMonitor(HMONITOR hMon) {

@@ -15,6 +15,7 @@
 #include "ui/win/main_window.h"
 #include "ui/win/onboarding_window.h"
 #include "ui/win/popup_window.h"
+#include "ui/win/region_selection_overlay.h"
 #include "ui/win/settings_window.h"
 #include "ui/win/word_highlight_overlay.h"
 
@@ -36,6 +37,7 @@ struct QaAppContext {
     DictManager& dictMgr;
     PopupWindow& popup;
     WordHighlightOverlay& wordHighlight;
+    RegionSelectionOverlay& regionOverlay;
     MainWindow& mainWnd;
     HotkeyMonitor& hotkeys;
     SettingsWindow& settings;

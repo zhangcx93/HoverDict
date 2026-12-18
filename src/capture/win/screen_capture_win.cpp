@@ -82,6 +82,15 @@ void ScreenCapture::invalidate() {
     }
 }
 
+void ScreenCapture::releaseIdleDuplicator(uint64_t idleMs) {
+    std::unique_lock<std::mutex> lock(mu_, std::try_to_lock);
+    if (!lock.owns_lock() || !duplication_) return;
+    const uint64_t now = GetTickCount64();
+    if (cachedFrameTick_ == 0 || (now >= cachedFrameTick_ && (now - cachedFrameTick_) >= idleMs)) {
+        releaseDuplicator(/*resetDevice=*/false);
+    }
+}
+
 void ScreenCapture::releaseDuplicator(bool resetDevice) {
     duplication_.Reset();
     cachedFrame_.Reset();
@@ -484,10 +493,20 @@ bool ScreenCapture::captureWindowFallback(int cursorX, int cursorY, const RectI&
 bool ScreenCapture::captureMonitorRoi(HMONITOR hMon, int focusX, int focusY,
                                       const RectI* explicitRegion, CapturedImage& outImg,
                                       bool allowWindowFallback,
-                                      bool populateCursorContext) {
+                                      bool populateCursorContext,
+                                      bool releaseTransientDuplicator) {
     std::lock_guard<std::mutex> lock(mu_);
     uint64_t g = invalidGen_.load(std::memory_order_acquire);
     if (g != appliedGen_) { releaseDuplicator(true); appliedGen_ = g; }
+
+    const bool hadDuplicatorBefore = (duplication_ != nullptr);
+    struct TransientDupGuard {
+        ScreenCapture* self = nullptr;
+        bool active = false;
+        ~TransientDupGuard() {
+            if (active && self && self->duplication_) self->releaseDuplicator(false);
+        }
+    } transientDupGuard{ this, releaseTransientDuplicator && !hadDuplicatorBefore };
 
     MONITORINFOEXW mi{};
     mi.cbSize = sizeof(mi);
@@ -586,18 +605,18 @@ bool ScreenCapture::captureRegion(const RectI& regionRect, CapturedImage& outImg
                              (regionRect.top + regionRect.bottom) / 2, &regionRect, outImg);
 }
 
-bool ScreenCapture::captureSceneExcludingOverlays(const RectI& monitorRect,
-                                                  CapturedImage& outImg,
-                                                  bool maskCaptionOverlay) {
-    if (monitorRect.empty()) return false;
-    // Never capture while a screenshot/snipping overlay is active on top of the desktop.
-    if (platform::win32::isSystemScreenshotForeground()) return false;
+namespace {
 
+void findTopSceneWindowOnMonitor(const RectI& monitorRect,
+                                 bool maskCaptionOverlay,
+                                 std::vector<RectI>* outMaskRects,
+                                 HWND& outTopHwnd,
+                                 DWORD& outTopPid,
+                                 RectI& outTopRect) {
+    outTopHwnd = nullptr;
+    outTopPid = 0;
+    outTopRect = {};
     const DWORD selfPid = GetCurrentProcessId();
-    std::vector<RectI> maskRects;
-    HWND topSceneHwnd = nullptr;
-    DWORD topScenePid = 0;
-    RectI topSceneRect{};
     for (HWND h = GetTopWindow(nullptr); h; h = GetWindow(h, GW_HWNDNEXT)) {
         if (!IsWindowVisible(h) || IsIconic(h) || platform::win32::isWindowCloaked(h)) continue;
         DWORD pid = 0;
@@ -616,27 +635,74 @@ bool ScreenCapture::captureSceneExcludingOverlays(const RectI& monitorRect,
         if (r.empty()) continue;
 
         if (isSelf) {
-            // In transparent subtitle mode, leave the caption overlay unmasked so the live video pixels
-            // behind the outlined text remain 100% visible to the context reasoner.
-            if (!maskCaptionOverlay && wcscmp(cls, L"HoverDict_LiveCaptionWnd") == 0) continue;
-            maskRects.push_back(r);
+            if (outMaskRects) {
+                // In transparent subtitle mode, leave the caption overlay unmasked so the live video pixels
+                // behind the outlined text remain 100% visible to the context reasoner.
+                if (!maskCaptionOverlay && wcscmp(cls, L"HoverDict_LiveCaptionWnd") == 0) continue;
+                outMaskRects->push_back(r);
+            }
             continue;
         }
 
-        if (!topSceneHwnd && pid != 0 && !platform::win32::isDesktopOrTaskbarClass(cls) &&
+        if (!outTopHwnd && pid != 0 && !platform::win32::isDesktopOrTaskbarClass(cls) &&
             r.width() >= 120 && r.height() >= 80) {
             LONG_PTR ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
             const bool clickThrough = ((ex & WS_EX_TRANSPARENT) != 0) && ((ex & WS_EX_LAYERED) != 0);
             if (!clickThrough && !IsHungAppWindow(h)) {
-                topSceneHwnd = h;
-                topScenePid = pid;
-                topSceneRect = r;
+                outTopHwnd = h;
+                outTopPid = pid;
+                outTopRect = r;
+                if (!outMaskRects) break;
             }
         }
     }
+}
+
+} // namespace
+
+bool ScreenCapture::querySceneWindowContextExcludingOverlays(const RectI& monitorRect,
+                                                             ScreenContext& outCtx) {
+    outCtx = ScreenContext{};
+    if (monitorRect.empty() || platform::win32::isSystemScreenshotForeground()) return false;
+
+    HWND topSceneHwnd = nullptr;
+    DWORD topScenePid = 0;
+    RectI topSceneRect{};
+    findTopSceneWindowOnMonitor(monitorRect, /*maskCaptionOverlay=*/true, nullptr,
+                                topSceneHwnd, topScenePid, topSceneRect);
+
+    RECT winRect{ monitorRect.left, monitorRect.top, monitorRect.right, monitorRect.bottom };
+    HMONITOR hMon = MonitorFromRect(&winRect, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{ sizeof(mi) };
+    const bool isFullscreen = (hMon && GetMonitorInfoW(hMon, &mi))
+        ? detectFullscreenOnMonitor(hMon, mi.rcMonitor)
+        : false;
+    if (topSceneHwnd) {
+        populateSceneWindowContextWin32(topSceneHwnd, topScenePid, topSceneRect, isFullscreen, outCtx);
+    } else {
+        outCtx.surfaceKind = isFullscreen ? "fullscreen" : "desktop";
+    }
+    return true;
+}
+
+bool ScreenCapture::captureSceneExcludingOverlays(const RectI& monitorRect,
+                                                  CapturedImage& outImg,
+                                                  bool maskCaptionOverlay) {
+    if (monitorRect.empty()) return false;
+    // Never capture while a screenshot/snipping overlay is active on top of the desktop.
+    if (platform::win32::isSystemScreenshotForeground()) return false;
+
+    std::vector<RectI> maskRects;
+    HWND topSceneHwnd = nullptr;
+    DWORD topScenePid = 0;
+    RectI topSceneRect{};
+    findTopSceneWindowOnMonitor(monitorRect, maskCaptionOverlay, &maskRects,
+                                topSceneHwnd, topScenePid, topSceneRect);
 
     // Use pure non-intrusive DXGI / BitBlt capture (NEVER synchronous cross-process PrintWindow,
     // which returns stale frames on Chromium video and can stall other apps or screenshot tools!).
+    // Release any transiently created IDXGIOutputDuplication immediately afterwards so DWM keeps
+    // Multi-Plane Overlay (MPO) hardware presentation active instead of copying 4K frames every VBlank.
     RECT winRect{ monitorRect.left, monitorRect.top, monitorRect.right, monitorRect.bottom };
     HMONITOR hMon = MonitorFromRect(&winRect, MONITOR_DEFAULTTONEAREST);
     if (!captureMonitorRoi(hMon,
@@ -645,7 +711,8 @@ bool ScreenCapture::captureSceneExcludingOverlays(const RectI& monitorRect,
                            &monitorRect,
                            outImg,
                            /*allowWindowFallback=*/false,
-                           /*populateCursorContext=*/false) ||
+                           /*populateCursorContext=*/false,
+                           /*releaseTransientDuplicator=*/true) ||
         !outImg.valid()) {
         return false;
     }

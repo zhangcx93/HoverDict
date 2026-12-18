@@ -91,6 +91,9 @@ void RegionSelectionOverlay::destroy() {
     hideImmediate();
     vsyncPacer_.shutdown();
     vsyncReady_ = false;
+    boxBrush_.Reset();
+    draftDashStyle_.Reset();
+    cachedBoxRt_ = nullptr;
     boxSurf_.release();
     hintSurf_.release();
     if (boxHwnd_)  { DestroyWindow(boxHwnd_);  boxHwnd_ = nullptr; }
@@ -129,8 +132,14 @@ void RegionSelectionOverlay::hideImmediate() {
 
 void RegionSelectionOverlay::handleDisplayOrDpiChange() {
     hideImmediate();
+    boxBrush_.Reset();
+    cachedBoxRt_ = nullptr;
     boxSurf_.releaseTargetOnly();
     hintSurf_.releaseTargetOnly();
+}
+
+bool RegionSelectionOverlay::saveBoxSnapshotPng(const std::wstring& path, uint32_t backdropRgb) const {
+    return ui::savePremulDibSnapshotPng(boxSurf_.backBuffer(), path, backdropRgb);
 }
 
 void RegionSelectionOverlay::updateDragRect(const RectI& screenRect, bool dark) {
@@ -191,51 +200,49 @@ void RegionSelectionOverlay::renderBoxNow(bool isRetry) {
     const float bw = std::max(1.0f, bx1 - bx0);
     const float bh = std::max(1.0f, by1 - by0);
     const bool ready = HotkeyStateMachine::isIntentionalCropBox(activeRect, dpi, 200);
-    const float rad = std::min({ 6.0f, bw * 0.25f, bh * 0.25f });
+    const float rad = std::min({ 4.0f, bw * 0.25f, bh * 0.25f });
 
-    const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(bx0, by0, bx1, by1), rad, rad);
+    // Pixel-align the selection border so all four edges and corners render cleanly and uniformly.
+    const float halfPxDip = 0.5f / scale;
+    const float ax0 = std::round(bx0 * scale) / scale + halfPxDip;
+    const float ay0 = std::round(by0 * scale) / scale + halfPxDip;
+    const float ax1 = std::max(ax0 + 1.0f, std::round(bx1 * scale) / scale - halfPxDip);
+    const float ay1 = std::max(ay0 + 1.0f, std::round(by1 * scale) / scale - halfPxDip);
+    const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(ax0, ay0, ax1, ay1), rad, rad);
+
+    if (cachedBoxRt_ != rt || !boxBrush_) {
+        boxBrush_.Reset();
+        if (FAILED(rt->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), &boxBrush_)) || !boxBrush_) {
+            boxSurf_.endDrawToLayeredWindow(boxHwnd_, { surfLeft, surfTop }, 255);
+            return;
+        }
+        cachedBoxRt_ = rt;
+    }
+    auto setBrush = [&](ui::RgbaColor c) -> ID2D1SolidColorBrush* {
+        boxBrush_->SetColor(D2D1::ColorF(c.r, c.g, c.b, c.a));
+        return boxBrush_.Get();
+    };
     const auto boxCol = ui::regionBoxColors(dark_);
-    auto toD2d = [](ui::RgbaColor c) { return D2D1::ColorF(c.r, c.g, c.b, c.a); };
 
     if (ready) {
-        ComPtr<ID2D1SolidColorBrush> fillBr, haloBr, borderBr, cornerBr;
-        rt->CreateSolidColorBrush(toD2d(boxCol.fill), &fillBr);
-        rt->CreateSolidColorBrush(toD2d(boxCol.halo), &haloBr);
-        rt->CreateSolidColorBrush(toD2d(boxCol.border), &borderBr);
-        rt->CreateSolidColorBrush(toD2d(boxCol.corner), &cornerBr);
-
-        rt->FillRoundedRectangle(rr, fillBr.Get());
-        rt->DrawRoundedRectangle(rr, haloBr.Get(), 3.4f);
-        rt->DrawRoundedRectangle(rr, borderBr.Get(), 1.75f);
-
-        const float arm = std::min({ 11.0f, bw * 0.28f, bh * 0.35f });
-        if (arm >= 4.0f) {
-            auto capStyle = ui::makeRoundStrokeStyle(boxSurf_.factory());
-            auto drawCorner = [&](float x, float y, float dx, float dy) {
-                rt->DrawLine(D2D1::Point2F(x, y), D2D1::Point2F(x + dx, y), cornerBr.Get(), 2.3f, capStyle.Get());
-                rt->DrawLine(D2D1::Point2F(x, y), D2D1::Point2F(x, y + dy), cornerBr.Get(), 2.3f, capStyle.Get());
-            };
-            const float o = 0.25f;
-            drawCorner(bx0 + o, by0 + o,  arm,  arm);
-            drawCorner(bx1 - o, by0 + o, -arm,  arm);
-            drawCorner(bx0 + o, by1 - o,  arm, -arm);
-            drawCorner(bx1 - o, by1 - o, -arm, -arm);
-        }
+        rt->FillRoundedRectangle(rr, setBrush(boxCol.fill));
+        rt->DrawRoundedRectangle(rr, setBrush(boxCol.halo), 3.0f);
+        rt->DrawRoundedRectangle(rr, setBrush(boxCol.border), 1.6f);
     } else {
-        ComPtr<ID2D1SolidColorBrush> fillBr, dashBr;
-        rt->CreateSolidColorBrush(toD2d(boxCol.draftFill), &fillBr);
-        rt->CreateSolidColorBrush(toD2d(boxCol.draftDash), &dashBr);
-        ComPtr<ID2D1StrokeStyle> dashStyle;
-        const float dashes[] = { 3.5f, 3.0f };
-        boxSurf_.factory()->CreateStrokeStyle(
-            D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_FLAT,
-                                        D2D1_LINE_JOIN_MITER, 10.0f, D2D1_DASH_STYLE_CUSTOM, 0.0f),
-            dashes, static_cast<UINT32>(std::size(dashes)), &dashStyle);
-        rt->FillRoundedRectangle(rr, fillBr.Get());
-        rt->DrawRoundedRectangle(rr, dashBr.Get(), 1.35f, dashStyle.Get());
+        if (!draftDashStyle_ && boxSurf_.factory()) {
+            const float dashes[] = { 3.5f, 3.0f };
+            boxSurf_.factory()->CreateStrokeStyle(
+                D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_FLAT,
+                                            D2D1_LINE_JOIN_MITER, 10.0f, D2D1_DASH_STYLE_CUSTOM, 0.0f),
+                dashes, static_cast<UINT32>(std::size(dashes)), &draftDashStyle_);
+        }
+        rt->FillRoundedRectangle(rr, setBrush(boxCol.draftFill));
+        rt->DrawRoundedRectangle(rr, setBrush(boxCol.draftDash), 1.35f, draftDashStyle_.Get());
     }
 
     if (!boxSurf_.endDrawToLayeredWindow(boxHwnd_, { surfLeft, surfTop }, 255)) {
+        boxBrush_.Reset();
+        cachedBoxRt_ = nullptr;
         if (!isRetry) {
             hasPendingRender_ = true;
             renderBoxNow(true);
@@ -336,10 +343,11 @@ LRESULT RegionSelectionOverlay::handleBoxMessage(UINT msg, WPARAM wParam, LPARAM
     switch (msg) {
         case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
         case WM_NCHITTEST:     return HTTRANSPARENT;
-        case WM_APP_REGION_VSYNC:
-            vsyncPacer_.acknowledgeTick();
+        case WM_APP_REGION_VSYNC: {
+            platform::win32::VsyncFramePacer::ScopedTickAck ack(vsyncPacer_);
             if (hasPendingRender_) renderBoxNow();
             return 0;
+        }
         case WM_TIMER:
             if (wParam == kThrottleTimerId) {
                 KillTimer(boxHwnd_, kThrottleTimerId);

@@ -24,7 +24,13 @@ public:
     bool captureSceneExcludingOverlays(const RectI& monitorRect,
                                        CapturedImage& outImg,
                                        bool maskCaptionOverlay = true) override;
+    bool querySceneWindowContextExcludingOverlays(const RectI& monitorRect,
+                                                  ScreenContext& outCtx) override;
     void invalidate() override;
+
+    // Releases an idle IDXGIOutputDuplication session when unused for `idleMs` so DWM can re-enable
+    // Multi-Plane Overlay (MPO) hardware video presentation and avoid continuous desktop duplication.
+    void releaseIdleDuplicator(uint64_t idleMs);
 
     // Non-blocking DXGI Desktop Duplication check for a tiny screen patch (used by
     // WordHighlightOverlay content-loss watch on HDR monitors & fullscreen exclusive games).
@@ -45,7 +51,8 @@ private:
     bool captureMonitorRoi(HMONITOR hMon, int focusX, int focusY,
                            const RectI* explicitRegion, CapturedImage& outImg,
                            bool allowWindowFallback = true,
-                           bool populateCursorContext = true);
+                           bool populateCursorContext = true,
+                           bool releaseTransientDuplicator = false);
 
     std::mutex mu_;
     std::atomic<uint64_t> invalidGen_{ 0 };

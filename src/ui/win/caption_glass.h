@@ -22,6 +22,7 @@ void drawTransparentToggleIcon(ID2D1RenderTarget* rt, float cx, float cy, bool t
 class CaptionGlassSurface {
 public:
     void reset();
+    void releaseBakedBitmaps();
 
     void drawPausePlayIcon(ID2D1RenderTarget* rt, ID2D1Factory* factory,
                            float cx, float cy, bool paused, ID2D1Brush* br);
@@ -33,7 +34,8 @@ public:
     void drawFrostedGlassPane(ID2D1RenderTarget* rt,
                               const D2D1_ROUNDED_RECT& cardRR,
                               float wDip, float hDip,
-                              float intensity);
+                              float intensity,
+                              bool allowBitmapCache = true);
 
     void drawFrostedGlassCapsule(ID2D1RenderTarget* rt,
                                  float x0, float x1,
@@ -42,11 +44,18 @@ public:
     void drawFrostedGlassRim(ID2D1RenderTarget* rt,
                              const D2D1_ROUNDED_RECT& cardRR,
                              float wDip, float hDip,
-                             float intensity);
+                             float intensity,
+                             bool allowBitmapCache = true);
 
 private:
     bool ensureIconGeometries(ID2D1Factory* factory);
     bool ensureGlassBrushes(ID2D1RenderTarget* rt);
+    void renderPanePasses(ID2D1RenderTarget* target,
+                          const D2D1_ROUNDED_RECT& cardRR,
+                          float wDip, float hDip, float g);
+    void renderRimPasses(ID2D1RenderTarget* target,
+                         const D2D1_ROUNDED_RECT& cardRR,
+                         float wDip, float hDip, float g);
 
     ID2D1Factory* cachedFactory_ = nullptr;
     Microsoft::WRL::ComPtr<ID2D1PathGeometry> playTriGeom_;
@@ -66,6 +75,15 @@ private:
     Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> capRimBr_;
     Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> rimBevelBr_;
     Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> rimInnerBr_;
+
+    Microsoft::WRL::ComPtr<ID2D1Bitmap> bakedPaneBmp_;
+    UINT bakedPaneWPx_ = 0;
+    UINT bakedPaneHPx_ = 0;
+    float bakedPaneRadius_ = 0.0f;
+    Microsoft::WRL::ComPtr<ID2D1Bitmap> bakedRimBmp_;
+    UINT bakedRimWPx_ = 0;
+    UINT bakedRimHPx_ = 0;
+    float bakedRimRadius_ = 0.0f;
 };
 
 } // namespace ui

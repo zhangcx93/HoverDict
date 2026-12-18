@@ -21,6 +21,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -77,6 +78,7 @@ public:
                                      OcrHit& outHit) const;
 
     bool isVisible() const { return visible_; }
+    bool isAnimTimerRunning() const { return animTimerRunning_; }
     HWND hwnd() const { return hwnd_; }
     RectI windowScreenRect() const {
         return { winLeftPx_, winTopPx_, winLeftPx_ + winWPx_, winTopPx_ + winHPx_ };
@@ -113,30 +115,76 @@ private:
         float heightDip = 0.0f;
     };
 
-    struct RenderedLineHit {
-        uint64_t segmentId = 0;
-        bool isTranslation = false;
-        size_t leadingTrimBytes = 0;
+    struct LineTextBlob {
         std::string utf8;
         std::u16string u16;
         std::vector<size_t> u16ToU8;
+    };
+
+    struct RenderedLineHit {
+        uint64_t segmentId = 0;
+        uint64_t layoutVersion = 0;
+        bool isTranslation = false;
+        size_t leadingTrimBytes = 0;
+        std::shared_ptr<const LineTextBlob> text;
         Microsoft::WRL::ComPtr<IDWriteTextLayout> layout;
         float contentWidthDip = 0.0f;
         RectF rectDip{};
     };
 
     struct CachedLineLayout {
-        std::string utf8;
         float maxW = 0.0f;
         int fontPt = 0;
         UiLang uiLang = UiLang::En;
         bool singlePrimary = false;
+        uint64_t layoutVersion = 0;
         uint64_t usedGen = 0;
-        std::u16string u16;
-        std::vector<size_t> u16ToU8;
+        std::shared_ptr<const LineTextBlob> text;
         Microsoft::WRL::ComPtr<IDWriteTextLayout> layout;
         float heightDip = 0.0f;
         float contentWidthDip = 0.0f;
+    };
+
+    struct ActiveLineSurface {
+        ID2D1RenderTarget* parentRt = nullptr;
+        UINT capWPx = 0;
+        UINT capHPx = 0;
+        float dpiScale = 0.0f;
+        uint64_t key = 0;
+        uint64_t layoutVersion = 0;
+        uint32_t styleKey = 0;
+        float widthDip = 0.0f;
+        float heightDip = 0.0f;
+        float padDip = 0.0f;
+        Microsoft::WRL::ComPtr<ID2D1BitmapRenderTarget> rt;
+        Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> fgBr;
+        Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> shBr;
+        Microsoft::WRL::ComPtr<ID2D1Bitmap> bitmap;
+
+        void reset() {
+            bitmap.Reset();
+            shBr.Reset();
+            fgBr.Reset();
+            rt.Reset();
+            parentRt = nullptr;
+            capWPx = capHPx = 0;
+            dpiScale = 0.0f;
+            key = layoutVersion = 0;
+            styleKey = 0;
+            widthDip = heightDip = padDip = 0.0f;
+        }
+    };
+
+    struct CachedLineBitmap {
+        ID2D1RenderTarget* rt = nullptr;
+        uint64_t layoutVersion = 0;
+        float dpiScale = 0.0f;
+        float widthDip = 0.0f;
+        float heightDip = 0.0f;
+        float padDip = 0.0f;
+        uint32_t styleKey = 0;
+        uint64_t usedRenderGen = 0;
+        Microsoft::WRL::ComPtr<ID2D1Bitmap> bitmap;
     };
 
     struct SegmentVisualBlock {
@@ -154,6 +202,7 @@ private:
     static constexpr UINT_PTR kLockHoverTimerId  = 4202;
     static constexpr UINT_PTR kTopmostGuardTimer = 4203;
     static constexpr UINT_PTR kMeterWakeTimerId  = 4204;
+    static constexpr UINT_PTR kCaretFadeTimerId  = 4205;
     static constexpr UINT WM_APP_CAPTION_VSYNC   = WM_APP + 188;
 
     static void CALLBACK winEventHookProc(HWINEVENTHOOK hHook, DWORD event, HWND hwnd,
@@ -197,6 +246,8 @@ private:
     void startAnimTimer();
     void stopAnimTimer();
     void requestVsyncRepaint();
+    void armCaretFadeTimerIfNeeded();
+    void cancelCaretFadeTimer();
     void tickAnimation();
 
     HWND hwnd_ = nullptr;
@@ -220,6 +271,7 @@ private:
     bool pendingResizeLayout_ = false;
     bool layoutDirty_ = false;
     bool singleFramePending_ = false;
+    bool caretFadeTimerArmed_ = false;
     std::chrono::steady_clock::time_point showTime_;
 
     ui::CaptionControlHit hoveredControl_ = ui::CaptionControlHit::None;
@@ -246,13 +298,23 @@ private:
     std::vector<RenderedLineHit> renderedLines_;
     std::vector<SegmentVisualBlock> visualBlocks_;
     std::unordered_map<uint64_t, CachedLineLayout> lineLayoutCache_;
+    std::unordered_map<uint64_t, CachedLineBitmap> lineBitmapCache_;
     uint64_t layoutBuildGen_ = 0;
+    uint64_t nextLayoutVersion_ = 0;
+    uint64_t bitmapRenderGen_ = 0;
 
     ui::D2DSurface surf_;
     ui::CaptionGlassSurface glassSurface_;
     ID2D1RenderTarget* cachedBrushRt_ = nullptr;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> scratchBrushA_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> scratchBrushB_;
+    ID2D1RenderTarget* scratchMaskParentRt_ = nullptr;
+    UINT scratchMaskWPx_ = 0;
+    UINT scratchMaskHPx_ = 0;
+    float scratchMaskScale_ = 0.0f;
+    Microsoft::WRL::ComPtr<ID2D1BitmapRenderTarget> scratchMaskRt_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> scratchMaskBr_;
+    std::array<ActiveLineSurface, 2> activeLineSurfs_{};
     Microsoft::WRL::ComPtr<IDWriteRenderingParams> textRenderParams_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fmtOrigLatin_, fmtOrigCjk_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fmtTransLatin_, fmtTransCjk_;

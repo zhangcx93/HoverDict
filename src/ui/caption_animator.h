@@ -69,6 +69,7 @@ public:
         float alpha = 0.0f;
         float pulse = 0.0f;
         float holdTimerSec = 0.0f;
+        float lastDirtyAlpha = -1.0f;
         bool activelyStreaming = false;
         bool correcting = false;
     };
@@ -77,7 +78,8 @@ public:
 
     // Synchronizes animation targets from the latest snapshot.
     // When `snapImmediate` is true (initial show / QA finishAnimationsNow), snaps all shown text to target.
-    void syncFromSegments(const std::vector<CaptionSegment>& segments, bool snapImmediate);
+    // Returns true if displayed `shown` text, transfers, or visible cursor position changed immediately.
+    bool syncFromSegments(const std::vector<CaptionSegment>& segments, bool snapImmediate);
 
     // Advances all active segment animations, focus transitions & carry transfers by `dtSec`.
     // Returns true if any displayed string changed (requiring a text-layout rebuild), and sets
@@ -87,8 +89,23 @@ public:
     // Returns true if animation loop should keep running (text typing/erasing, carry glide, focus fade, or cursor).
     bool hasActiveMotion(bool sessionLiveUnpaused) const;
 
+    // Returns true only when continuous VSync frames are actively needed right now (typing/erasing,
+    // carry glide, focus fade, or caret alpha fade). Returns false while a live caret is resting
+    // steadily at alpha=1.0 so the VSync pacer sleeps at 0 Hz between events.
+    bool needsContinuousVSync(bool sessionLiveUnpaused) const;
+
+    // Returns true when speech has finished and a visible caret is waiting out its hold timer
+    // before fading out (allows the host window to arm a single one-shot timer instead of polling).
+    bool hasPendingCursorHold(bool sessionLiveUnpaused) const;
+
+    // Immediately expires idle cursor hold timers (called by the host window's one-shot timer).
+    void expireCursorHolds();
+
     // Returns true if high-framerate visual motion (carry transfer or focus dimming fade) is in flight.
     bool hasActiveVisualTransition() const;
+
+    // Returns true if any segment is actively typing or erasing characters right now.
+    bool hasActiveTyping() const;
 
     // Resolves currently displayed UTF-8 text for `seg.id` (falling back to `seg.original`/`seg.translation`).
     const std::string& displayedOriginal(const CaptionSegment& seg) const;
@@ -169,6 +186,7 @@ struct CaptionPresentationState {
     float fadeAlpha = 1.0f;
     uint64_t toolbarHoldUntilMs = 0;
     float liveMeterSmoothed = 0.0f;
+    float lastRenderedMeter = -1.0f;
 
     bool pinnedToLive = true;
     float scrollY = 0.0f;
@@ -184,7 +202,9 @@ struct CaptionPresentationState {
     void resetForHide();
 
     // Applies incoming snapshot unless held by `hoverFrozen` (returns true when `displayedSnapshot` updated).
-    bool receiveSnapshot(const CaptionViewSnapshot& snap);
+    // When `outImmediateVisualChange` is non-null, sets it true only if pixels need an immediate layout/frame
+    // right now (false when only future typewriter targets or streaming hold flags were queued).
+    bool receiveSnapshot(const CaptionViewSnapshot& snap, bool* outImmediateVisualChange = nullptr);
 
     // Toggles hover-lookup freeze; sets `outThawedSnapshot = true` when a deferred snapshot is flushed on thaw.
     bool setHoverFreeze(bool frozen, bool& outThawedSnapshot);
@@ -200,12 +220,17 @@ struct CaptionPresentationState {
         return displayedSnapshot.active && !displayedSnapshot.paused;
     }
 
+    // Returns true if the live meter or chrome animations need another frame.
     bool stepChromeAndMeter(float dtSec,
                             uint64_t nowMs,
                             bool sampleMeter,
                             float rawMeter,
                             bool& outChromeMoving,
                             bool& outVisualDirty);
+
+    // Steps only the audio level meter (used by event-driven idle timer when VSync is asleep).
+    // Returns true if the meter visibly changed and warrants a single repaint.
+    bool stepIdleMeter(float dtSec, float rawMeter);
 
     CaptionScrollAnchor captureScrollAnchor(const std::vector<CaptionFeedBlockMetric>& prevBlocks) const;
 

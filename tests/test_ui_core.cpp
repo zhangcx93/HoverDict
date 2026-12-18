@@ -1583,7 +1583,7 @@ void testLlmFallbackWordLocatorAndHighlightUpdate() {
             EXPECT_TRUE(platform::win32::isHoverDictOverlayClass(L"HoverDict_SnipHintWnd"));
             EXPECT_TRUE(platform::win32::isHoverDictOverlayClass(L"HoverDict_SnipVeilWnd"));
 
-            // Continuous active pacing delivers sequential VBlank ticks cleanly
+            // Continuous active pacing delivers sequential uncapped VBlank ticks cleanly
             pacer.setActive(true);
             EXPECT_TRUE(pacer.isActive());
             int activeTicks = 0;
@@ -1592,7 +1592,7 @@ void testLlmFallbackWordLocatorAndHighlightUpdate() {
                 MSG m{};
                 while (PeekMessageW(&m, msgWnd, 0, 0, PM_REMOVE)) {
                     if (m.message == kTestVsyncMsg) {
-                        pacer.acknowledgeTick();
+                        platform::win32::VsyncFramePacer::ScopedTickAck ack(pacer);
                         ++activeTicks;
                     }
                 }

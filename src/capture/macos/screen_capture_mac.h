@@ -30,6 +30,8 @@ public:
     bool captureSceneExcludingOverlays(const RectI& monitorRect,
                                        CapturedImage& outImg,
                                        bool maskCaptionOverlay = true) override;
+    bool querySceneWindowContextExcludingOverlays(const RectI& monitorRect,
+                                                  ScreenContext& outCtx) override;
     void invalidate() override;
 
     // Fast preflight check without triggering a system prompt.

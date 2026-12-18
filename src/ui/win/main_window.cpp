@@ -594,10 +594,11 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             if (vsyncReady_) vsyncPacer_.updateTargetMonitorAt({ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) });
             return 0;
 
-        case WM_APP_MAIN_VSYNC:
-            vsyncPacer_.acknowledgeTick();
+        case WM_APP_MAIN_VSYNC: {
+            platform::win32::VsyncFramePacer::ScopedTickAck ack(vsyncPacer_);
             tickAnimation();
             return 0;
+        }
 
         case WM_DPICHANGED:
             ui::applyDpiChanged(hwnd_, wParam, lParam, dpiScale_, inDpiChange_,

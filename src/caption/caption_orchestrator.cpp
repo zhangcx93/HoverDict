@@ -175,7 +175,7 @@ void CaptionOrchestrator::configureTranslationPoolLocked() {
             changed = reconciler_.updateSegmentTranslation(segId, partialTrans, /*isFinalTranslation=*/false,
                                                            platform::monotonicMs());
         }
-        if (changed) notifyUpdatedThrottled(16ULL);
+        if (changed) notifyUpdated();
     };
     tcbs.onFinished = [this](uint64_t sessGen, uint64_t segId, bool ok, const std::string& finalTrans,
                              bool isFinalJob, const std::string& err) {
@@ -216,21 +216,6 @@ uint64_t CaptionOrchestrator::signalCtrlWorker() {
 
 void CaptionOrchestrator::notifyUpdated() {
     if (shuttingDown_.load(std::memory_order_acquire)) return;
-    lastUiNotifyMs_.store(platform::monotonicMs(), std::memory_order_release);
-    SnapshotUpdatedFn cb;
-    { std::lock_guard<std::mutex> lk(notifyCbMu_); cb = onUpdated_; }
-    if (cb) cb();
-}
-
-void CaptionOrchestrator::notifyUpdatedThrottled(uint64_t minIntervalMs) {
-    if (shuttingDown_.load(std::memory_order_acquire)) return;
-    const uint64_t now = platform::monotonicMs();
-    uint64_t prev = lastUiNotifyMs_.load(std::memory_order_relaxed);
-    while (true) {
-        if (prev != 0 && now >= prev && (now - prev) < minIntervalMs) return;
-        if (lastUiNotifyMs_.compare_exchange_weak(
-                prev, now, std::memory_order_acq_rel, std::memory_order_relaxed)) break;
-    }
     SnapshotUpdatedFn cb;
     { std::lock_guard<std::mutex> lk(notifyCbMu_); cb = onUpdated_; }
     if (cb) cb();
@@ -268,7 +253,7 @@ void CaptionOrchestrator::handleRealtimeInterim(uint64_t gen, const std::string&
     }
     if (!changed) return;
 
-    notifyUpdatedThrottled(16ULL);
+    notifyUpdated();
     submitTranslationActions(gen, cfg, route, mode, actions);
 }
 
@@ -710,18 +695,13 @@ void CaptionOrchestrator::ctrlWorkerLoop() {
                                 paused_.load(std::memory_order_acquire)) return;
                             if (useRealtimeWs_.load(std::memory_order_acquire)) {
                                 realtimeSession_.pushPcm16(pcm, count);
-                                const bool inSpeech = realtimeSession_.isHearingSpeech();
-                                if (hearingSpeech_.exchange(inSpeech, std::memory_order_acq_rel) != inSpeech) {
-                                    notifyUpdatedThrottled(30ULL);
-                                }
+                                hearingSpeech_.store(realtimeSession_.isHearingSpeech(), std::memory_order_release);
                                 return;
                             }
                             const bool accept = active_.load(std::memory_order_acquire) &&
                                                 !paused_.load(std::memory_order_acquire);
-                            const bool inSpeech = fallbackPipeline_.feedPcm16(pcm, count, accept);
-                            if (hearingSpeech_.exchange(inSpeech, std::memory_order_acq_rel) != inSpeech) {
-                                notifyUpdatedThrottled(30ULL);
-                            }
+                            hearingSpeech_.store(fallbackPipeline_.feedPcm16(pcm, count, accept),
+                                                 std::memory_order_release);
                         },
                         [this](const std::string& errMsg) {
                             { std::lock_guard<std::mutex> lk(stateMu_); statusText_ = errMsg; isErrorStatus_ = true; }
