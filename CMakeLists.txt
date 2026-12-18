@@ -510,6 +510,7 @@ if(HOVERDICT_BUILD_TESTS AND BUILD_TESTING)
         tests/test_input_audio.cpp
         tests/test_ui_core.cpp
         tests/test_word_locator.cpp
+        tests/test_word_locator_multilingual.cpp
         tests/test_caption.cpp
         tests/test_caption_realtime.cpp
         tests/test_caption_context.cpp

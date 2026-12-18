@@ -87,6 +87,7 @@ void testPlatformAndVlmEncoder();
 void testWordHighlightCoreAndContentLoss();
 void testLlmFallbackWordLocatorAndHighlightUpdate();
 void testLlmWordHighlightRefinementAndRealFonts();
+void testMultilingualOcrMojibakeAndHighlightOffsets();
 void testTouchpadGestureAndCapabilities();
 void testStreamingSseAndThinkFilter();
 void testLookupHistoryAndFullExpandModel();

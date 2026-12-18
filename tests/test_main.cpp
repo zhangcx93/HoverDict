@@ -56,6 +56,7 @@ int main() {
     testWordHighlightCoreAndContentLoss();
     testLlmFallbackWordLocatorAndHighlightUpdate();
     testLlmWordHighlightRefinementAndRealFonts();
+    testMultilingualOcrMojibakeAndHighlightOffsets();
     testTouchpadGestureAndCapabilities();
     testScientificIdentifiersAndSentencePreservation();
     testLookupHistoryAndFullExpandModel();

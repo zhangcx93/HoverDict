@@ -198,8 +198,23 @@ bool shouldAttachVisionForCloudLookup(const OcrHit& hit,
     if (!offlineDictFound) return true;
     if (!hit.hasSentenceContext || hit.sentence.empty()) return true;
     if (looksLikeMojibakeToken(hit.word) || looksLikeMojibakeToken(hit.rawToken)) return true;
+    // Guard against OCR slicing a short accidental dictionary fragment (e.g. "ene" out of "3eneHcbKMii")
+    // from a digit-glued or suspicious non-code raw token.
+    if (!hit.rawToken.empty() && hit.rawToken != hit.word && hit.word.size() * 2 <= hit.rawToken.size()) {
+        bool hasCodeDelim = false, hasDigit = false, hasMixedCase = false, hasUpper = false, hasLower = false;
+        for (unsigned char c : hit.rawToken) {
+            if (c == '_' || c == '(' || c == ')' || c == ':' || c == '/' || c == '<' || c == '>') hasCodeDelim = true;
+            else if (c >= '0' && c <= '9') hasDigit = true;
+            else if (c >= 'A' && c <= 'Z') hasUpper = true;
+            else if (c >= 'a' && c <= 'z') hasLower = true;
+        }
+        hasMixedCase = hasUpper && hasLower;
+        if (!hasCodeDelim && hasDigit && hasMixedCase) return true;
+    }
     if (looksLikeGarbledOcrText(hit.sentence) ||
-        (!hit.paragraphContext.empty() && looksLikeGarbledOcrText(hit.paragraphContext)) ||
+        looksLikeKanaStrippedJapaneseCjk(hit.sentence) ||
+        (!hit.paragraphContext.empty() &&
+         (looksLikeGarbledOcrText(hit.paragraphContext) || looksLikeKanaStrippedJapaneseCjk(hit.paragraphContext))) ||
         hasSuspiciousOcrSentenceBoundary(hit)) return true;
     if (ctx.surfaceKind == "fullscreen" || ctx.surfaceKind == "desktop" || ctx.surfaceKind == "taskbar") {
         return true;

@@ -79,6 +79,10 @@ struct SmartPipelineOps {
                                   const std::atomic<bool>* cancelFlag,
                                   const ScreenContext* screenCtx,
                                   const DictEntry* initialDict)> runFullExplain;
+
+    // Optional lazy Vision JPEG encoder invoked ONLY when the fast text-only pipeline escalates to
+    // full single-pass fallback (e.g. Track A low sense confidence / garbled non-installed script).
+    std::function<std::vector<uint8_t>()> encodeFallbackVisionJpeg;
 };
 
 // Returns true when `cfg`, `ocrHit`, and `initialDict` qualify for the fast cloud pipeline:

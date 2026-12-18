@@ -40,8 +40,11 @@ std::string shortProviderTag(const std::string& endpoint, const std::string& mod
 
 bool hasCleanFastPathSentence(const OcrHit& hit) {
     if (!hit.hasSentenceContext || hit.sentence.empty()) return false;
-    if (looksLikeGarbledOcrText(hit.sentence)) return false;
-    if (!hit.paragraphContext.empty() && looksLikeGarbledOcrText(hit.paragraphContext)) return false;
+    if (looksLikeGarbledOcrText(hit.sentence) || looksLikeKanaStrippedJapaneseCjk(hit.sentence)) return false;
+    if (!hit.paragraphContext.empty() &&
+        (looksLikeGarbledOcrText(hit.paragraphContext) || looksLikeKanaStrippedJapaneseCjk(hit.paragraphContext))) {
+        return false;
+    }
     if (hasSuspiciousOcrSentenceBoundary(hit)) return false;
     return true;
 }
@@ -212,7 +215,7 @@ bool shouldUseSmartCloudHoverPipeline(const AppConfig& cfg,
     if (hasVisionImage) return false;
     if (!ocrHit.found || ocrHit.word.empty()) return false;
     if (ocrHit.isProvisionalCjkChar || ocrHit.ocrContradictedByGlyphMatch) return false;
-    if (looksLikeMojibakeToken(ocrHit.word)) return false;
+    if (looksLikeMojibakeToken(ocrHit.word) || looksLikeMojibakeToken(ocrHit.rawToken)) return false;
     if (!hasCleanFastPathSentence(ocrHit)) return false;
     if (!initialDict || !initialDict->found || isPureInflectionStubEntry(*initialDict)) return false;
     if (isMissingOrStubPhonetic(initialDict->phonetic, initialDict->headword)) return false;
@@ -504,7 +507,16 @@ SmartHoverOutcome runSmartCloudHoverPipeline(
     const std::function<void(AiExplainResult)>& onPartialResult,
     const SmartPipelineOps* opsOverride) {
 
-    const SmartPipelineOps ops = opsOverride ? *opsOverride : makeDefaultOps();
+    SmartPipelineOps ops = makeDefaultOps();
+    if (opsOverride) {
+        if (opsOverride->runDecision) ops.runDecision = opsOverride->runDecision;
+        if (opsOverride->runLeanTranslate || opsOverride->runLeanTranslateStream) {
+            ops.runLeanTranslate = opsOverride->runLeanTranslate;
+            ops.runLeanTranslateStream = opsOverride->runLeanTranslateStream;
+        }
+        if (opsOverride->runFullExplain) ops.runFullExplain = opsOverride->runFullExplain;
+        if (opsOverride->encodeFallbackVisionJpeg) ops.encodeFallbackVisionJpeg = opsOverride->encodeFallbackVisionJpeg;
+    }
     SmartHoverOutcome outcome;
     const uint64_t tStart = platform::monotonicMs();
 
@@ -531,13 +543,17 @@ SmartHoverOutcome runSmartCloudHoverPipeline(
             }
             return outcome;
         }
-        logInfo(std::string("Smart cloud pipeline -> full single-pass fallback (") + reason + ")");
+        const std::vector<uint8_t> lazyJpeg =
+            (markedRoiJpeg.empty() && ops.encodeFallbackVisionJpeg) ? ops.encodeFallbackVisionJpeg() : std::vector<uint8_t>{};
+        const std::vector<uint8_t>& fbJpeg = !markedRoiJpeg.empty() ? markedRoiJpeg : lazyJpeg;
+        logInfo(std::string("Smart cloud pipeline -> full single-pass fallback") +
+                (!fbJpeg.empty() ? " [vision] (" : " (") + reason + ")");
         outcome.usedFallbackFullPass = true;
         outcome.usedFastPipeline = false;
         outcome.needsPhase2Align = false;
         AppConfig fbCfg = cfg;
         fbCfg.ai.timeoutMs = std::max(2500, remMs);
-        AiExplainResult fullRes = ops.runFullExplain(fbCfg, ocrHit, markedRoiJpeg, cancelFlag, screenCtx, initialDict);
+        AiExplainResult fullRes = ops.runFullExplain(fbCfg, ocrHit, fbJpeg, cancelFlag, screenCtx, initialDict);
         if (fullRes.ok) {
             outcome.result = std::move(fullRes);
             outcome.needsPhase2Align = !outcome.result.hasLlmAlignments &&

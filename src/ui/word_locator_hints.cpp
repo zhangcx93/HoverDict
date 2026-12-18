@@ -11,17 +11,23 @@ namespace {
 
 uint32_t foldLatinDiacriticLowerCp(uint32_t cp, bool turkishMode) {
     cp = toLowerCodepoint(cp, turkishMode);
+    if (cp == 0x0451) return 0x0435; // Cyrillic ё -> е
     if (cp == 0x0131) return 'i'; // Turkish dotless ı -> i
-    if (cp >= 0x00E0 && cp <= 0x00E5) return 'a';
-    if (cp == 0x00E7) return 'c';
-    if (cp >= 0x00E8 && cp <= 0x00EB) return 'e';
-    if (cp >= 0x00EC && cp <= 0x00EF) return 'i';
-    if (cp == 0x00F1) return 'n';
-    if ((cp >= 0x00F2 && cp <= 0x00F6) || cp == 0x00F8) return 'o';
-    if (cp >= 0x00F9 && cp <= 0x00FC) return 'u';
+    if ((cp >= 0x00E0 && cp <= 0x00E5) || cp == 0x0101 || cp == 0x0103 || cp == 0x0105) return 'a';
+    if (cp == 0x00E7 || cp == 0x0107 || cp == 0x010D) return 'c';
+    if (cp == 0x010F || cp == 0x0111) return 'd';
+    if ((cp >= 0x00E8 && cp <= 0x00EB) || cp == 0x0113 || cp == 0x0119 || cp == 0x011B) return 'e';
+    if ((cp >= 0x00EC && cp <= 0x00EF) || cp == 0x012B) return 'i';
+    if (cp == 0x013A || cp == 0x013C || cp == 0x0142) return 'l';
+    if (cp == 0x00F1 || cp == 0x0144 || cp == 0x0148) return 'n';
+    if ((cp >= 0x00F2 && cp <= 0x00F6) || cp == 0x00F8 || cp == 0x014D || cp == 0x0151 || cp == 0x01A1) return 'o';
+    if (cp == 0x0155 || cp == 0x0159) return 'r';
+    if (cp == 0x015B || cp == 0x015F || cp == 0x0161 || cp == 0x0219) return 's';
+    if (cp == 0x0163 || cp == 0x0165 || cp == 0x021B) return 't';
+    if ((cp >= 0x00F9 && cp <= 0x00FC) || cp == 0x016B || cp == 0x016F || cp == 0x0171 || cp == 0x01B0) return 'u';
     if (cp == 0x00FD || cp == 0x00FF) return 'y';
     if (cp == 0x011F) return 'g';
-    if (cp == 0x015F) return 's';
+    if (cp == 0x017A || cp == 0x017C || cp == 0x017E) return 'z';
     return cp;
 }
 
@@ -29,26 +35,121 @@ bool isWhitespaceCp(uint32_t cp) {
     return cp <= 0x20 || cp == 0x00A0 || cp == 0x3000;
 }
 
-bool isCjkWideCp(uint32_t cp) {
-    return isCjkIdeographCp(cp) || isKanaCp(cp) || isHangulCp(cp) || (cp >= 0xFF01 && cp <= 0xFF60);
+bool isUnspacedCjkWideCp(uint32_t cp) {
+    return isCjkIdeographCp(cp) || isKanaCp(cp) || (cp >= 0xFF01 && cp <= 0xFF60);
+}
+
+bool isHebrewCp(uint32_t cp) {
+    return cp >= 0x0590 && cp <= 0x05FF;
+}
+
+bool isConnectedTopBarBrahmicCp(uint32_t cp) {
+    return (cp >= 0x0900 && cp <= 0x0A7F); // Devanagari, Bengali, Gurmukhi (shirorekha/matra bar)
+}
+
+bool isIndicSpacingVowelSignCp(uint32_t cp) {
+    return (cp >= 0x093B && cp <= 0x0940) || (cp >= 0x0949 && cp <= 0x094C) || cp == 0x094E || cp == 0x094F ||
+           (cp >= 0x09BE && cp <= 0x09C0) || (cp >= 0x09C7 && cp <= 0x09CC) || cp == 0x09D7 ||
+           (cp >= 0x0A3E && cp <= 0x0A40) || (cp >= 0x0ABE && cp <= 0x0AC0) || (cp >= 0x0AC9 && cp <= 0x0ACC);
+}
+
+bool isTallOrDescenderCp(uint32_t cp) {
+    if (isUnicodeUpperCp(cp) || isUnspacedCjkWideCp(cp) || isHangulCp(cp) ||
+        isArabicCp(cp) || isUnspacedBrahmicCp(cp) || isConnectedTopBarBrahmicCp(cp)) {
+        return true;
+    }
+    if (cp == 'b' || cp == 'd' || cp == 'f' || cp == 'g' || cp == 'h' || cp == 'i' ||
+        cp == 'j' || cp == 'k' || cp == 'l' || cp == 'p' || cp == 'q' || cp == 't' || cp == 'y' ||
+        (cp >= '0' && cp <= '9')) {
+        return true;
+    }
+    if (isLatinExtendedLetterCp(cp)) return true; // Diacritics above/below extend vertical extent
+    // Cyrillic ascenders/descenders: б, д, ё, й, р, у, ф, ц, щ, і, ї, ґ, ј
+    if (cp == 0x0431 || cp == 0x0434 || cp == 0x0451 || cp == 0x0439 || cp == 0x0440 ||
+        cp == 0x0443 || cp == 0x0444 || cp == 0x0446 || cp == 0x0449 || cp == 0x0456 ||
+        cp == 0x0457 || cp == 0x0491 || cp == 0x0458) {
+        return true;
+    }
+    // Hebrew ascender (ל) and final descenders (ך ן ף ץ)
+    if (cp == 0x05DC || cp == 0x05DA || cp == 0x05DF || cp == 0x05E3 || cp == 0x05E5) return true;
+    // Greek ascenders/descenders
+    if (cp == 0x03B2 || cp == 0x03B3 || cp == 0x03B4 || cp == 0x03B6 || cp == 0x03B7 ||
+        cp == 0x03B8 || cp == 0x03BB || cp == 0x03BC || cp == 0x03BE || cp == 0x03C1 ||
+        cp == 0x03C2 || cp == 0x03C6 || cp == 0x03C7 || cp == 0x03C8) {
+        return true;
+    }
+    return false;
 }
 
 bool isMatchableWordCp(uint32_t cp) {
     return isUnicodeLetterCp(cp) || (cp >= '0' && cp <= '9');
 }
 
+enum class ScriptBucket : uint8_t {
+    None = 0,
+    Latin,
+    Cyrillic,
+    Greek,
+    Arabic,
+    Hebrew,
+    Hangul,
+    CjkOrKana,
+    Brahmic,
+    Other
+};
+
+ScriptBucket dominantWordScriptBucket(const std::string& s) {
+    int counts[10] = {};
+    for (size_t pos = 0; pos < s.size(); ) {
+        const uint32_t cp = decodeUtf8Codepoint(s, pos);
+        if (isUnicodeCombiningMarkCp(cp) || isUnspacedBrahmicCombiningCp(cp)) continue;
+        if (isLatinLetterCp(cp)) ++counts[static_cast<int>(ScriptBucket::Latin)];
+        else if (isCyrillicCp(cp)) ++counts[static_cast<int>(ScriptBucket::Cyrillic)];
+        else if (isGreekCp(cp)) ++counts[static_cast<int>(ScriptBucket::Greek)];
+        else if (isArabicCp(cp)) ++counts[static_cast<int>(ScriptBucket::Arabic)];
+        else if (isHebrewCp(cp)) ++counts[static_cast<int>(ScriptBucket::Hebrew)];
+        else if (isHangulCp(cp)) ++counts[static_cast<int>(ScriptBucket::Hangul)];
+        else if (isCjkIdeographCp(cp) || isKanaCp(cp)) ++counts[static_cast<int>(ScriptBucket::CjkOrKana)];
+        else if (isUnspacedBrahmicCp(cp) || (cp >= 0x0900 && cp <= 0x0D7F)) ++counts[static_cast<int>(ScriptBucket::Brahmic)];
+        else if (isUnicodeLetterCp(cp)) ++counts[static_cast<int>(ScriptBucket::Other)];
+    }
+    ScriptBucket best = ScriptBucket::None;
+    int bestCnt = 0;
+    for (int i = 1; i < 10; ++i) {
+        if (counts[i] > bestCnt) {
+            bestCnt = counts[i];
+            best = static_cast<ScriptBucket>(i);
+        }
+    }
+    return best;
+}
+
 float emWidthOfCodepoint(uint32_t cp) {
-    if (isUnspacedBrahmicCombiningCp(cp) || (cp >= 0x0300 && cp <= 0x036F)) return 0.0f;
+    if (isUnicodeCombiningMarkCp(cp) || isUnspacedBrahmicCombiningCp(cp)) return 0.0f;
     if (isWhitespaceCp(cp)) return 0.38f;
-    if (isCjkWideCp(cp) || (cp >= 0x3001 && cp <= 0x303F)) return 1.00f;
+    if (isUnspacedCjkWideCp(cp) || (cp >= 0x3001 && cp <= 0x303F)) return 1.00f;
+    if (isHangulCp(cp)) return 0.94f;
     if (cp == 'i' || cp == 'l' || cp == 'I' || cp == '1' || cp == 'j' || cp == 't' ||
         cp == 'f' || cp == 'r' || cp == '\'' || cp == '.' || cp == ',' || cp == ':' ||
-        cp == ';' || cp == '!' || cp == '|') {
+        cp == ';' || cp == '!' || cp == '|' ||
+        (cp >= 0x00EC && cp <= 0x00EF) || cp == 0x0130 || cp == 0x0131 || cp == 0x0142 ||
+        cp == 0x0456 || cp == 0x0457 || cp == 0x0406 || cp == 0x0407 || cp == 0x0458 || cp == 0x0408 || // і ї І Ї ј Ј
+        cp == 0x03B9 || cp == 0x03AF || cp == 0x03CA || cp == 0x0390 || cp == 0x0399 || // ι ί ϊ ΐ Ι
+        cp == 0x05D9 || cp == 0x05D5 || cp == 0x05DF) { // י ו ן
         return 0.34f;
     }
-    if (cp == 'm' || cp == 'w' || cp == 'M' || cp == 'W' || cp == '@' || cp == '%') {
+    if (cp == 'm' || cp == 'w' || cp == 'M' || cp == 'W' || cp == '@' || cp == '%' ||
+        cp == 0x0416 || cp == 0x0436 || cp == 0x041C || cp == 0x043C || // Ж ж М м
+        cp == 0x0424 || cp == 0x0444 || cp == 0x0428 || cp == 0x0448 || // Ф ф Ш ш
+        cp == 0x0429 || cp == 0x0449 || cp == 0x042B || cp == 0x044B || // Щ щ Ы ы
+        cp == 0x042E || cp == 0x044E || // Ю ю
+        cp == 0x03A9 || cp == 0x03C9 || cp == 0x03CE || cp == 0x03A8 || cp == 0x03C8) { // Ω ω ώ Ψ ψ
         return 0.82f;
     }
+    if (isArabicCp(cp)) return 0.40f;
+    if (isIndicSpacingVowelSignCp(cp)) return 0.24f;
+    if (isConnectedTopBarBrahmicCp(cp)) return 0.48f;
+    if (isUnspacedBrahmicCp(cp)) return 0.44f;
     if (isUnicodeUpperCp(cp)) return 0.66f;
     return 0.56f;
 }
@@ -82,6 +183,7 @@ float glyphRangeEm(const std::vector<locator_detail::VisualGlyph>& g, size_t a, 
 
 struct TrimmedOcrBox {
     std::u32string key;
+    std::string rawText;
     RectI rect;
     bool trimmedLeft = false;
     bool trimmedRight = false;
@@ -89,6 +191,7 @@ struct TrimmedOcrBox {
 
 TrimmedOcrBox makeTrimmedOcrBox(const OcrWordBox& wb, bool trMode) {
     TrimmedOcrBox out;
+    out.rawText = wb.text;
     out.rect = wb.screenRect;
     if (wb.text.empty() || wb.screenRect.empty()) return out;
 
@@ -167,9 +270,16 @@ WordVisualMetrics measureWordVisualMetrics(const std::string& word) {
             continue;
         }
         prevWasSpace = false;
+        const bool isCombining = isUnicodeCombiningMarkCp(cp) || isUnspacedBrahmicCombiningCp(cp);
+        if (isCombining) continue;
         ++m.totalCps;
-        const bool cjk = isCjkWideCp(cp);
+        const bool cjk = isUnspacedCjkWideCp(cp);
         if (cjk) ++m.cjkCps;
+        else if (isHangulCp(cp)) ++m.hangulCps;
+        else if (isArabicCp(cp)) ++m.arabicCps;
+        else if (isUnspacedBrahmicCp(cp)) ++m.unspacedBrahmicCps;
+        else if (isConnectedTopBarBrahmicCp(cp)) ++m.connectedBrahmicCps;
+        if (isTallOrDescenderCp(cp)) m.hasTallOrDescenderGlyph = true;
         const float w = emWidthOfCodepoint(cp);
         const float s0 = m.visualEmWidth;
         m.visualEmWidth += w;
@@ -181,6 +291,28 @@ WordVisualMetrics measureWordVisualMetrics(const std::string& word) {
         m.visualEmWidth = m.glyphs.empty() ? 0.0f : m.glyphs.back().emEnd;
     }
     return m;
+}
+
+bool isAnchorCompatibleForScale(const std::string& targetWord, const std::string& anchorText) {
+    if (targetWord.empty() || anchorText.empty()) return false;
+    const ScriptBucket sTgt = dominantWordScriptBucket(targetWord);
+    const ScriptBucket sAnc = dominantWordScriptBucket(anchorText);
+    if (sTgt != ScriptBucket::None && sAnc != ScriptBucket::None && sTgt != sAnc) return false;
+
+    const bool trMode = hasTurkishSpecificChars(targetWord) || hasTurkishSpecificChars(anchorText);
+    const std::u32string kTgt = foldCompactMatchKey(targetWord, trMode);
+    const std::u32string kAnc = foldCompactMatchKey(anchorText, trMode);
+    if (kTgt.empty() || kAnc.empty()) return false;
+    if (kTgt == kAnc || kTgt.find(kAnc) != std::u32string::npos || kAnc.find(kTgt) != std::u32string::npos) {
+        return true;
+    }
+    const size_t minLen = std::min(kTgt.size(), kAnc.size());
+    size_t pref = 0;
+    while (pref < minLen && kTgt[pref] == kAnc[pref]) ++pref;
+    if (pref >= 2) return true;
+    size_t suf = 0;
+    while (suf < minLen && kTgt[kTgt.size() - 1 - suf] == kAnc[kAnc.size() - 1 - suf]) ++suf;
+    return suf >= 2;
 }
 
 int computeMedianInt(std::vector<int>& v) {
@@ -340,6 +472,7 @@ OcrLineGuidance analyzeOcrLineHints(const std::string& word,
         float bestDist = 1e18f;
         int bestBoundX = 0;
         bool bestTrimmed = false;
+        int bestLeftIdx = -1;
 
         for (int i = n - 1; i >= 0; --i) {
             const auto& bk = boxes[static_cast<size_t>(i)].key;
@@ -381,9 +514,32 @@ OcrLineGuidance analyzeOcrLineHints(const std::string& word,
                 bestDist = dist;
                 bestBoundX = rx;
                 bestTrimmed = boxes[static_cast<size_t>(i)].trimmedRight;
+                bestLeftIdx = i;
             }
         }
         if (g.hasHardLeft) {
+            // Advance past standalone separator/punctuation boxes (e.g. "/", "—", "«", "(") between
+            // the matched left neighbor and the hovered word so they are never swallowed into the highlight.
+            if (bestLeftIdx >= 0) {
+                size_t lastWordEnd = 0;
+                for (size_t p = 0; p < hint.leftContext.size(); ) {
+                    uint32_t cp = decodeUtf8Codepoint(hint.leftContext, p);
+                    if (isMatchableWordCp(cp)) lastWordEnd = p;
+                }
+                const std::string trailPunct = hint.leftContext.substr(lastWordEnd);
+                if (!trailPunct.empty()) {
+                    for (int k = bestLeftIdx + 1; k < n; ++k) {
+                        if (!boxes[static_cast<size_t>(k)].key.empty()) break;
+                        const int gap = boxes[static_cast<size_t>(k)].rect.left - bestBoundX;
+                        if (gap > maxIntraLineGap || boxes[static_cast<size_t>(k)].rect.right > leftLimitX) break;
+                        const std::string tok = trimAscii(boxes[static_cast<size_t>(k)].rawText);
+                        if (!tok.empty() && trailPunct.find(tok) != std::string::npos) {
+                            bestBoundX = boxes[static_cast<size_t>(k)].rect.right;
+                            bestTrimmed = false;
+                        }
+                    }
+                }
+            }
             g.hardLeftScreen = bestBoundX;
             g.leftFromTrimmedPunct = bestTrimmed;
         }
@@ -397,6 +553,7 @@ OcrLineGuidance analyzeOcrLineHints(const std::string& word,
         float bestDist = 1e18f;
         int bestBoundX = 0;
         bool bestTrimmed = false;
+        int bestRightIdx = -1;
 
         for (int j = 0; j < n; ++j) {
             const auto& bk = boxes[static_cast<size_t>(j)].key;
@@ -437,9 +594,31 @@ OcrLineGuidance analyzeOcrLineHints(const std::string& word,
                 bestDist = dist;
                 bestBoundX = lx;
                 bestTrimmed = boxes[static_cast<size_t>(j)].trimmedLeft;
+                bestRightIdx = j;
             }
         }
         if (g.hasHardRight) {
+            if (bestRightIdx >= 0) {
+                size_t firstWordStart = hint.rightContext.size();
+                for (size_t p = 0; p < hint.rightContext.size(); ) {
+                    const size_t b0 = p;
+                    uint32_t cp = decodeUtf8Codepoint(hint.rightContext, p);
+                    if (isMatchableWordCp(cp)) { firstWordStart = b0; break; }
+                }
+                const std::string leadPunct = hint.rightContext.substr(0, firstWordStart);
+                if (!leadPunct.empty()) {
+                    for (int k = bestRightIdx - 1; k >= 0; --k) {
+                        if (!boxes[static_cast<size_t>(k)].key.empty()) break;
+                        const int gap = bestBoundX - boxes[static_cast<size_t>(k)].rect.right;
+                        if (gap > maxIntraLineGap || boxes[static_cast<size_t>(k)].rect.left < rightLimitX) break;
+                        const std::string tok = trimAscii(boxes[static_cast<size_t>(k)].rawText);
+                        if (!tok.empty() && leadPunct.find(tok) != std::string::npos) {
+                            bestBoundX = boxes[static_cast<size_t>(k)].rect.left;
+                            bestTrimmed = false;
+                        }
+                    }
+                }
+            }
             g.hardRightScreen = bestBoundX;
             g.rightFromTrimmedPunct = bestTrimmed;
         }
@@ -636,6 +815,12 @@ bool shouldRefineHighlightRectForCorrection(const std::string& ocrWord,
 
     const bool trMode = hasTurkishSpecificChars(ocrWord) || hasTurkishSpecificChars(correctedWord);
     if (toLowerUtf8(ocrWord, trMode) == toLowerUtf8(correctedWord, trMode)) return false;
+
+    // Cross-script OCR corrections (e.g. Latin misread "YKpaiH1" -> Cyrillic "України") frequently
+    // originate from truncated or mis-segmented OCR sub-boxes; always refine highlight bounds.
+    const ScriptBucket sOld = dominantWordScriptBucket(ocrWord);
+    const ScriptBucket sNew = dominantWordScriptBucket(correctedWord);
+    if (sOld != ScriptBucket::None && sNew != ScriptBucket::None && sOld != sNew) return true;
 
     const size_t oldCps = countUtf8Codepoints(ocrWord);
     const size_t newCps = countUtf8Codepoints(correctedWord);

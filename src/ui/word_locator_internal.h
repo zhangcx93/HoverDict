@@ -20,12 +20,24 @@ struct VisualGlyph {
 struct WordVisualMetrics {
     int totalCps = 0;
     int cjkCps = 0;
+    int hangulCps = 0;
+    int arabicCps = 0;
+    int unspacedBrahmicCps = 0;
+    int connectedBrahmicCps = 0; // Top-bar connected scripts (Devanagari, Bengali, Gurmukhi)
     int spaceCount = 0;
     float visualEmWidth = 0.0f;
+    bool hasTallOrDescenderGlyph = false;
     std::vector<VisualGlyph> glyphs;
 
     bool isSingleCjk() const { return totalCps == 1 && cjkCps == 1 && spaceCount == 0; }
     bool isCjkDominant() const { return cjkCps > 0 && cjkCps * 2 >= totalCps; }
+    bool isUnspacedDominant() const {
+        const int unsp = cjkCps + unspacedBrahmicCps;
+        return unsp > 0 && unsp * 2 >= totalCps;
+    }
+    bool isHangulDominant() const { return hangulCps > 0 && hangulCps * 2 >= totalCps; }
+    bool isArabicDominant() const { return arabicCps > 0 && arabicCps * 2 >= totalCps; }
+    bool isConnectedBrahmicDominant() const { return connectedBrahmicCps > 0 && connectedBrahmicCps * 2 >= totalCps; }
 };
 
 struct OcrLineGuidance {
@@ -50,6 +62,7 @@ struct AnchorProjection {
 };
 
 WordVisualMetrics measureWordVisualMetrics(const std::string& word);
+bool isAnchorCompatibleForScale(const std::string& targetWord, const std::string& anchorText);
 int computeMedianInt(std::vector<int>& v);
 
 int snapToColValley(const std::vector<float>& colSum,

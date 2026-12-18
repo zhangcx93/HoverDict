@@ -27,6 +27,10 @@ bool looksLikeMojibakeToken(const std::string& rawToken);
 // Returns true if an OCR text snippet / sentence shows mojibake or shattered single-letter noise.
 bool looksLikeGarbledOcrText(const std::string& text);
 
+// Returns true if a kana-free CJK OCR snippet exhibits Japanese Shinjitai / mixed Simplified+Traditional
+// kanji signatures indicating Japanese text misread by a Chinese-only OCR pack (needs Vision).
+bool looksLikeKanaStrippedJapaneseCjk(const std::string& text);
+
 // Returns true if an OCR line looks garbled or shattered by a mismatched OCR language model.
 bool isGarbledOcrLine(const OcrLineBox& line);
 

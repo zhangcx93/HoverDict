@@ -314,6 +314,20 @@ inline bool isUnicodeCombiningMarkCp(uint32_t cp) {
            (cp >= 0x0591 && cp <= 0x05BD) || cp == 0x05BF || cp == 0x05C1 || cp == 0x05C2 ||
            cp == 0x05C4 || cp == 0x05C5 || cp == 0x05C7 ||
            (cp >= 0x064B && cp <= 0x065F) || cp == 0x0670 ||
+           (cp >= 0x0900 && cp <= 0x0902) || cp == 0x093A || cp == 0x093C ||
+           (cp >= 0x0941 && cp <= 0x0948) || cp == 0x094D || (cp >= 0x0951 && cp <= 0x0957) ||
+           (cp >= 0x0962 && cp <= 0x0963) || // Devanagari Mn
+           cp == 0x0981 || cp == 0x09BC || (cp >= 0x09C1 && cp <= 0x09C4) || cp == 0x09CD ||
+           (cp >= 0x09E2 && cp <= 0x09E3) || // Bengali Mn
+           (cp >= 0x0A01 && cp <= 0x0A02) || cp == 0x0A3C || (cp >= 0x0A41 && cp <= 0x0A42) ||
+           (cp >= 0x0A47 && cp <= 0x0A48) || (cp >= 0x0A4B && cp <= 0x0A4D) || cp == 0x0A51 ||
+           (cp >= 0x0A70 && cp <= 0x0A71) || cp == 0x0A75 || // Gurmukhi Mn
+           (cp >= 0x0A81 && cp <= 0x0A82) || cp == 0x0ABC || (cp >= 0x0AC1 && cp <= 0x0AC5) ||
+           (cp >= 0x0AC7 && cp <= 0x0AC8) || cp == 0x0ACD || (cp >= 0x0AE2 && cp <= 0x0AE3) || // Gujarati Mn
+           cp == 0x0B82 || cp == 0x0BC0 || cp == 0x0BCD ||
+           (cp >= 0x0C3E && cp <= 0x0C40) || (cp >= 0x0C46 && cp <= 0x0C48) || (cp >= 0x0C4A && cp <= 0x0C4D) ||
+           cp == 0x0CBC || cp == 0x0CCD || (cp >= 0x0D3B && cp <= 0x0D3C) ||
+           (cp >= 0x0D41 && cp <= 0x0D44) || cp == 0x0D4D || // South Indic Mn
            cp == 0x0E31 || (cp >= 0x0E34 && cp <= 0x0E3A) || (cp >= 0x0E47 && cp <= 0x0E4E) ||
            cp == 0x0EB1 || (cp >= 0x0EB4 && cp <= 0x0EBC) || (cp >= 0x0EC8 && cp <= 0x0ECD) ||
            (cp >= 0x0F71 && cp <= 0x0F84) || (cp >= 0x0F8D && cp <= 0x0FBC) ||

@@ -686,9 +686,12 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
     auto dictLookupFn = [this](const std::string& w) { return deps_.dictMgr->lookup(w); };
     std::vector<uint8_t> jpeg;
     CjkGlyphMatch cjkMatch;
-    if (attachVision) {
-        attachCjkPixelGlyphHint(deps_.cjkGlyphMatcher, dictLookupFn, cfgSnap, img, hit, cjkMatch);
-        if (cancelFlag->load(std::memory_order_acquire)) return;
+    bool usedVision = attachVision;
+    auto encodeHoverVisionJpeg = [&]() -> std::vector<uint8_t> {
+        if (!cjkMatch.valid) {
+            attachCjkPixelGlyphHint(deps_.cjkGlyphMatcher, dictLookupFn, cfgSnap, img, hit, cjkMatch);
+            if (cancelFlag->load(std::memory_order_acquire)) return {};
+        }
         const VlmCropMode cropMode = hit.hasSentenceContext ? VlmCropMode::ProseParagraph : VlmCropMode::VisualScene;
         const RectI* focusRect = (cropMode == VlmCropMode::ProseParagraph && !hit.paragraphRect.empty())
             ? &hit.paragraphRect : nullptr;
@@ -697,7 +700,13 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
         const int cropJpegQ = 85;
         const int glyphH = !hit.wordRect.empty() ? hit.wordRect.height()
                                                  : (cjkMatch.valid ? cjkMatch.glyphScreenRect.height() : 0);
-        IScreenCapture::encodeRoiWithCursorMarkerJpeg(img, jpeg, cropMaxW, cropJpegQ, focusRect, cropMode, cropMaxH, glyphH);
+        std::vector<uint8_t> outJpeg;
+        IScreenCapture::encodeRoiWithCursorMarkerJpeg(img, outJpeg, cropMaxW, cropJpegQ, focusRect, cropMode, cropMaxH, glyphH);
+        return outJpeg;
+    };
+    if (attachVision) {
+        jpeg = encodeHoverVisionJpeg();
+        if (cancelFlag->load(std::memory_order_acquire)) return;
     }
 
     if (job.aiGate && !job.aiGate->waitUntilReleasedOrCancelled(*cancelFlag)) {
@@ -727,8 +736,16 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
             ev.ai = std::move(partPayload);
             deps_.postUiEvent(std::move(ev));
         };
+        SmartPipelineOps smartOps;
+        smartOps.encodeFallbackVisionJpeg = [&]() -> std::vector<uint8_t> {
+            if (job.hasDirectHit || cancelFlag->load(std::memory_order_acquire)) return {};
+            if (!probeVisionCapability(cfgSnap, aiEnabled, cancelFlag.get())) return {};
+            std::vector<uint8_t> fbJpeg = encodeHoverVisionJpeg();
+            if (!fbJpeg.empty()) usedVision = true;
+            return fbJpeg;
+        };
         SmartHoverOutcome smart = runSmartCloudHoverPipeline(
-            cfgSnap, hit, jpeg, &img.context, &initialDict, cancelFlag.get(), onPartial);
+            cfgSnap, hit, jpeg, &img.context, &initialDict, cancelFlag.get(), onPartial, &smartOps);
         aiRes = std::move(smart.result);
         runPhase2Align = smart.needsPhase2Align;
     } else {
@@ -758,7 +775,7 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
         runPhase2Align = !aiRes.hasLlmAlignments;
     }
     if (cancelFlag->load(std::memory_order_acquire)) return;
-    if (attachVision) {
+    if (usedVision) {
         refineVlmLookAlikeWithGlyphMatcher(deps_.cjkGlyphMatcher, dictLookupFn, cfgSnap, img, hit, cjkMatch,
                                            cancelFlag.get(), aiRes);
         if (cancelFlag->load(std::memory_order_acquire)) return;
@@ -816,7 +833,9 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
             RectI refinedRect = locateWordRectAtCursor(img, corrected, locHint);
             if (!refinedRect.empty() &&
                 (hit.wordRect.empty() || std::abs(refinedRect.left - hit.wordRect.left) >= 3 ||
-                 std::abs(refinedRect.right - hit.wordRect.right) >= 3)) {
+                 std::abs(refinedRect.right - hit.wordRect.right) >= 3 ||
+                 std::abs(refinedRect.top - hit.wordRect.top) >= 3 ||
+                 std::abs(refinedRect.bottom - hit.wordRect.bottom) >= 3)) {
                 populateAiWordHighlightUpdate(*aip, img, refinedRect);
             }
         }

@@ -198,9 +198,35 @@ RectI locateWordRectAtCursor(const CapturedImage& img,
         }
     }
 
-    // 1) Detect horizontal text line band [lineTop..lineBot] without inflating metricLineH into adjacent lines.
+    // 1) Detect horizontal text line band [lineTop..lineBot] capturing full ascenders/descenders
+    //    on the current line without bleeding across inter-line whitespace gaps.
+    auto measureRowProfile = [&](int rx0, int rx1) -> std::vector<float> {
+        const int sw = std::max(1, rx1 - rx0);
+        std::vector<float> rSum(static_cast<size_t>(h), 0.0f);
+        std::vector<float> rFrac(static_cast<size_t>(h), 0.0f);
+        for (int y = 0; y < h; ++y) {
+            float s = 0.0f;
+            int cnt = 0;
+            for (int x = rx0; x < rx1; ++x) {
+                const float v = mask[static_cast<size_t>(y) * w + x];
+                if (v > 0.25f) { s += v; ++cnt; }
+            }
+            rSum[static_cast<size_t>(y)] = s;
+            rFrac[static_cast<size_t>(y)] = static_cast<float>(cnt) / static_cast<float>(sw);
+        }
+        for (int y = 0; y < h; ++y) {
+            if (rFrac[static_cast<size_t>(y)] > 0.88f) {
+                const float up = (y >= 2) ? rFrac[static_cast<size_t>(y - 2)] : 0.0f;
+                const float dn = (y + 2 < h) ? rFrac[static_cast<size_t>(y + 2)] : 0.0f;
+                if (up < 0.25f || dn < 0.25f) rSum[static_cast<size_t>(y)] = 0.0f;
+            }
+        }
+        return rSum;
+    };
+
     int lineTop = -1, lineBot = -1;
     int metricLineH = 0;
+    bool lineIsFlatXHeight = false;
     const bool hasKnown = (!hint.knownCharRect.empty() &&
                            hint.knownCharRect.width() >= 5 && hint.knownCharRect.height() >= 6);
     int kL = 0, kT = 0, kR = 0, kB = 0;
@@ -209,53 +235,34 @@ RectI locateWordRectAtCursor(const CapturedImage& img,
         kT = std::clamp(static_cast<int>(std::floor((hint.knownCharRect.top    - img.screenY) * pxScale)) - y0, 0, h - 1);
         kR = std::clamp(static_cast<int>(std::ceil ((hint.knownCharRect.right  - img.screenX) * pxScale)) - 1 - x0, kL, w - 1);
         kB = std::clamp(static_cast<int>(std::ceil ((hint.knownCharRect.bottom - img.screenY) * pxScale)) - 1 - y0, kT, h - 1);
-        metricLineH = kB - kT + 1;
-        const int smallPadY = std::clamp(metricLineH / 10, 1, std::max(2, static_cast<int>(std::lround(3.0f * pxScale))));
-        const int tx0 = std::max(0, std::min(kL, lcx) - metricLineH);
-        const int tx1 = std::min(w, std::max(kR + 1, lcx + 1) + metricLineH);
-        auto rowHasInk = [&](int ry) -> bool {
-            float s = 0.0f;
-            for (int x = tx0; x < tx1; ++x) {
-                const float v = mask[static_cast<size_t>(ry) * w + x];
-                if (v > 0.25f) s += v;
-            }
-            return s > 0.45f;
-        };
+        const int kH = kB - kT + 1;
+        const int expandStrip = std::max(kH * 3, static_cast<int>(std::lround(72.0f * effScale)));
+        const int tx0 = std::max(0, std::min(kL, lcx) - expandStrip);
+        const int tx1 = std::min(w, std::max(kR + 1, lcx + 1) + expandStrip);
+        const std::vector<float> rowSum = measureRowProfile(tx0, tx1);
+
+        // Expand outward from [kT..kB] to recover ascenders/descenders when OCR returned an x-height fragment
+        // (e.g. "ene" or "cozum"), stopping immediately at any inter-line gap (>= gAllow blank rows).
+        const int maxExpY = std::clamp(static_cast<int>(std::lround(kH * 0.65f)),
+                                       std::max(4, static_cast<int>(std::lround(4.0f * effScale))),
+                                       std::max(10, static_cast<int>(std::lround(20.0f * effScale))));
+        const int gAllow = std::clamp(static_cast<int>(std::lround(1.5f * effScale)), 1, 3);
         lineTop = kT;
         lineBot = kB;
-        for (int y = kT - 1, gap = 0; y >= std::max(0, kT - smallPadY); --y) {
-            if (rowHasInk(y)) { lineTop = y; gap = 0; }
-            else if (++gap >= 2) break;
+        for (int y = kT - 1, gap = 0; y >= std::max(0, kT - maxExpY); --y) {
+            if (rowSum[static_cast<size_t>(y)] > 0.45f) { lineTop = y; gap = 0; }
+            else if (++gap > gAllow) break;
         }
-        for (int y = kB + 1, gap = 0; y <= std::min(h - 1, kB + smallPadY); ++y) {
-            if (rowHasInk(y)) { lineBot = y; gap = 0; }
-            else if (++gap >= 2) break;
+        for (int y = kB + 1, gap = 0; y <= std::min(h - 1, kB + maxExpY); ++y) {
+            if (rowSum[static_cast<size_t>(y)] > 0.45f) { lineBot = y; gap = 0; }
+            else if (++gap > gAllow) break;
         }
+        metricLineH = lineBot - lineTop + 1;
     } else {
         const int stripRx = std::min(w / 2, static_cast<int>(std::lround(32.0f * effScale)));
         const int tx0 = std::max(0, lcx - stripRx);
         const int tx1 = std::min(w, lcx + stripRx);
-        const int stripW = std::max(1, tx1 - tx0);
-
-        std::vector<float> rowSum(static_cast<size_t>(h), 0.0f);
-        std::vector<float> rowFrac(static_cast<size_t>(h), 0.0f);
-        for (int y = 0; y < h; ++y) {
-            float s = 0.0f;
-            int cnt = 0;
-            for (int x = tx0; x < tx1; ++x) {
-                const float v = mask[static_cast<size_t>(y) * w + x];
-                if (v > 0.25f) { s += v; ++cnt; }
-            }
-            rowSum[static_cast<size_t>(y)] = s;
-            rowFrac[static_cast<size_t>(y)] = static_cast<float>(cnt) / static_cast<float>(stripW);
-        }
-        for (int y = 0; y < h; ++y) {
-            if (rowFrac[static_cast<size_t>(y)] > 0.88f) {
-                const float up = (y >= 2) ? rowFrac[static_cast<size_t>(y - 2)] : 0.0f;
-                const float dn = (y + 2 < h) ? rowFrac[static_cast<size_t>(y + 2)] : 0.0f;
-                if (up < 0.25f || dn < 0.25f) rowSum[static_cast<size_t>(y)] = 0.0f;
-            }
-        }
+        const std::vector<float> rowSum = measureRowProfile(tx0, tx1);
 
         const int seedRadiusY = static_cast<int>(std::lround(14.0f * effScale));
         int seedY = -1;
@@ -270,14 +277,15 @@ RectI locateWordRectAtCursor(const CapturedImage& img,
         }
         if (seedY < 0) return fallbackOrEmpty();
 
+        const int peakRad = std::max(8, static_cast<int>(std::lround(8.0f * effScale)));
         float peakRow = rowSum[static_cast<size_t>(seedY)];
-        for (int yy = std::max(0, seedY - 8); yy <= std::min(h - 1, seedY + 8); ++yy) {
+        for (int yy = std::max(0, seedY - peakRad); yy <= std::min(h - 1, seedY + peakRad); ++yy) {
             peakRow = std::max(peakRow, rowSum[static_cast<size_t>(yy)]);
         }
-        const float rThresh = isOutlined ? 1.5f : std::max(0.45f, peakRow * 0.08f);
+        const float rThresh = isOutlined ? 1.5f : std::clamp(peakRow * 0.04f, 0.45f, 1.6f * effScale);
         const int gAllow = isOutlined
             ? std::clamp(static_cast<int>(std::lround(3.5f * effScale)), 3, 6)
-            : std::clamp(static_cast<int>(std::lround(2.0f * pxScale)), 2, 4);
+            : std::clamp(static_cast<int>(std::lround(2.0f * effScale)), 2, 4);
 
         lineTop = seedY;
         lineBot = seedY;
@@ -289,17 +297,82 @@ RectI locateWordRectAtCursor(const CapturedImage& img,
             if (rowSum[static_cast<size_t>(y)] >= rThresh) { lineBot = y; gap = 0; }
             else if (++gap > gAllow) break;
         }
+
+        // Expand vertically across the full contiguous text line (stopping at large inter-column
+        // gaps or vertical UI walls) so hovering over x-height-only interiors of long words
+        // (e.g. Cyrillic "Зеленський", "Современное", "меняет", Polish "zauważyć", Arabic "الاصطناعي",
+        // Hebrew "משנה") recovers true ascenders, descenders, and fontEmPx without crossing lines.
+        const int seedTop = lineTop;
+        const int seedBot = lineBot;
+        const int seedH = seedBot - seedTop + 1;
+        const int maxLineReach = std::min(w / 2, static_cast<int>(std::lround(160.0f * effScale)));
+        const int maxColGap = std::max(static_cast<int>(std::lround(32.0f * effScale)),
+                                       static_cast<int>(std::lround(seedH * 2.8f)));
+        const int wallCheckExt = std::max(10, static_cast<int>(std::lround(seedH * 1.4f)));
+        auto isLongVerticalWall = [&](int x) -> bool {
+            const int a0 = std::max(0, seedTop - wallCheckExt);
+            const int b1 = std::min(h, seedBot + 1 + wallCheckExt);
+            int upInk = 0, dnInk = 0;
+            for (int y = a0; y < seedTop; ++y) if (mask[static_cast<size_t>(y) * w + x] > 0.35f) ++upInk;
+            for (int y = seedBot + 1; y < b1; ++y) if (mask[static_cast<size_t>(y) * w + x] > 0.35f) ++dnInk;
+            return (seedTop - a0 >= 10 && upInk * 10 >= (seedTop - a0) * 8) ||
+                   (b1 - (seedBot + 1) >= 10 && dnInk * 10 >= (b1 - (seedBot + 1)) * 8);
+        };
+        auto colActiveInSeed = [&](int x) -> bool {
+            for (int y = seedTop; y <= seedBot; ++y) {
+                if (mask[static_cast<size_t>(y) * w + x] > 0.25f) return true;
+            }
+            return false;
+        };
+        int lineX0 = tx0;
+        for (int x = std::max(0, lcx - 1), gap = 0; x >= std::max(0, lcx - maxLineReach); --x) {
+            if (isLongVerticalWall(x)) break;
+            if (colActiveInSeed(x)) { lineX0 = std::min(lineX0, x); gap = 0; }
+            else if (++gap > maxColGap) break;
+        }
+        int lineX1 = tx1;
+        for (int x = std::min(w - 1, lcx + 1), gap = 0; x <= std::min(w - 1, lcx + maxLineReach); ++x) {
+            if (isLongVerticalWall(x)) break;
+            if (colActiveInSeed(x)) { lineX1 = std::max(lineX1, x + 1); gap = 0; }
+            else if (++gap > maxColGap) break;
+        }
+        if (lineX0 < tx0 || lineX1 > tx1) {
+            const std::vector<float> wideRowSum = measureRowProfile(lineX0, lineX1);
+            const int maxExpY = std::clamp(static_cast<int>(std::lround(seedH * 0.95f)),
+                                           std::max(4, static_cast<int>(std::lround(5.0f * effScale))),
+                                           std::max(12, static_cast<int>(std::lround(20.0f * effScale))));
+            const float wideThresh = isOutlined ? 1.5f : std::max(0.55f, 0.70f * effScale);
+            const int expGap = isOutlined ? gAllow : std::clamp(static_cast<int>(std::lround(1.8f * effScale)), 1, 3);
+            for (int y = seedTop - 1, gap = 0; y >= std::max(0, seedTop - maxExpY); --y) {
+                if (wideRowSum[static_cast<size_t>(y)] >= wideThresh) { lineTop = y; gap = 0; }
+                else if (++gap > expGap) break;
+            }
+            for (int y = seedBot + 1, gap = 0; y <= std::min(h - 1, seedBot + maxExpY); ++y) {
+                if (wideRowSum[static_cast<size_t>(y)] >= wideThresh) { lineBot = y; gap = 0; }
+                else if (++gap > expGap) break;
+            }
+        }
+        if (!metrics.hasTallOrDescenderGlyph && !metrics.isUnspacedDominant() &&
+            !metrics.isHangulDominant() && !metrics.isArabicDominant() &&
+            !metrics.isConnectedBrahmicDominant() &&
+            lineTop == seedTop && lineBot == seedBot && seedH >= 6 &&
+            rowSum[static_cast<size_t>(std::min(h - 1, lineTop + 1))] >= peakRow * 0.40f &&
+            rowSum[static_cast<size_t>(std::max(0, lineBot - 1))] >= peakRow * 0.40f) {
+            lineIsFlatXHeight = true;
+        }
         metricLineH = lineBot - lineTop + 1;
     }
 
     const int lineH = lineBot - lineTop + 1;
-    const int minLineH = std::max(6, static_cast<int>(std::lround(6.0f * pxScale)));
+    const int minLineH = std::max(6, static_cast<int>(std::lround(6.0f * effScale)));
     const int maxLineH = static_cast<int>(std::lround(96.0f * effScale));
     if (lineH < minLineH || lineH > maxLineH) return fallbackOrEmpty();
 
-    // 2) Column projection along [lineTop..lineBot], masking out vertical UI dividers / button borders.
+    // 2) Column projection along [lineTop..lineBot], preserving 1px horizontal strokes
+    //    (hyphens, Arabic connectors, Devanagari shirorekha, Korean ㅡ) while masking UI walls.
     std::vector<float> colSum(static_cast<size_t>(w), 0.0f);
-    const int wallExt = std::max(4, static_cast<int>(std::lround(metricLineH * 0.55f)));
+    std::vector<float> colMax(static_cast<size_t>(w), 0.0f);
+    const int wallExt = std::max(5, static_cast<int>(std::lround(metricLineH * 0.60f)));
     for (int x = 0; x < w; ++x) {
         int aboveInk = 0, belowInk = 0;
         const int a0 = std::max(0, lineTop - wallExt);
@@ -311,16 +384,18 @@ RectI locateWordRectAtCursor(const CapturedImage& img,
             if (mask[static_cast<size_t>(y) * w + x] > 0.35f) ++belowInk;
         }
         const bool isVerticalWall =
-            (lineTop - a0 >= 4 && aboveInk * 10 >= (lineTop - a0) * 8) ||
-            (b1 - (lineBot + 1) >= 4 && belowInk * 10 >= (b1 - (lineBot + 1)) * 8);
+            (lineTop - a0 >= 5 && aboveInk * 10 >= (lineTop - a0) * 8) ||
+            (b1 - (lineBot + 1) >= 5 && belowInk * 10 >= (b1 - (lineBot + 1)) * 8);
         if (isVerticalWall) continue;
 
-        float s = 0.0f;
+        float s = 0.0f, mx = 0.0f;
         for (int y = lineTop; y <= lineBot; ++y) {
             const float v = mask[static_cast<size_t>(y) * w + x];
             if (v > 0.22f) s += v;
+            if (v > mx) mx = v;
         }
         colSum[static_cast<size_t>(x)] = s;
+        colMax[static_cast<size_t>(x)] = mx;
     }
 
     float maxColNear = 0.0f;
@@ -329,14 +404,19 @@ RectI locateWordRectAtCursor(const CapturedImage& img,
         maxColNear = std::max(maxColNear, colSum[static_cast<size_t>(x)]);
     }
     if (maxColNear < 0.8f) return fallbackOrEmpty();
-    const float colThresh = std::max(0.35f, maxColNear * 0.08f);
+    const float colThresh = std::clamp(maxColNear * 0.05f, 0.32f, 0.85f * effScale);
+    auto colHasInk = [&](int x) -> bool {
+        const size_t idx = static_cast<size_t>(x);
+        if (colSum[idx] > colThresh) return true;
+        return !isOutlined && colMax[idx] >= 0.55f && colSum[idx] >= 0.45f;
+    };
 
     // 3) Compute calibrated expected word width, OCR line-box guidance, and known-text anchor projection.
-    const float fontEmPx = static_cast<float>(metricLineH);
+    const float fontEmPx = static_cast<float>(metricLineH) * (lineIsFlatXHeight ? 1.45f : 1.0f);
     const std::string& anchorStr = !hint.knownText.empty() ? hint.knownText : hint.anchoredSubChar;
 
     float estPxPerEm = fontEmPx;
-    if (hasKnown && !anchorStr.empty()) {
+    if (hasKnown && !anchorStr.empty() && isAnchorCompatibleForScale(word, anchorStr)) {
         const float aEm = estimateWordVisualEmWidth(anchorStr);
         if (aEm >= 1.35f) {
             estPxPerEm = std::clamp(static_cast<float>(kR - kL + 1) / aEm, fontEmPx * 0.55f, fontEmPx * 1.55f);
@@ -416,42 +496,42 @@ RectI locateWordRectAtCursor(const CapturedImage& img,
         }
         fromVerifiedOcrBounds = true;
     } else if (anchorProj.valid) {
-        const int runGapMax = metrics.isCjkDominant()
+        const int runGapMax = (metrics.isUnspacedDominant() || metrics.isHangulDominant())
             ? std::max(4, static_cast<int>(std::lround(fontEmPx * 0.48f)))
             : (metrics.spaceCount > 0
                 ? std::max(6, static_cast<int>(std::lround(fontEmPx * 0.95f)))
                 : std::max(4, static_cast<int>(std::lround(fontEmPx * 0.34f))));
 
         int seedX = std::clamp((kL + kR) / 2, boundL, boundR);
-        if (colSum[static_cast<size_t>(seedX)] <= colThresh) {
+        if (!colHasInk(seedX)) {
             for (int d = 1; d <= std::max(metricLineH, kR - kL + 1); ++d) {
-                if (seedX - d >= boundL && colSum[static_cast<size_t>(seedX - d)] > colThresh) { seedX -= d; break; }
-                if (seedX + d <= boundR && colSum[static_cast<size_t>(seedX + d)] > colThresh) { seedX += d; break; }
+                if (seedX - d >= boundL && colHasInk(seedX - d)) { seedX -= d; break; }
+                if (seedX + d <= boundR && colHasInk(seedX + d)) { seedX += d; break; }
             }
         }
         int runL = std::clamp(kL, boundL, boundR);
         int runR = std::clamp(kR, boundL, boundR);
-        if (colSum[static_cast<size_t>(seedX)] > colThresh) {
+        if (colHasInk(seedX)) {
             runL = seedX;
             runR = seedX;
             for (int x = seedX - 1, gap = 0; x >= boundL; --x) {
-                if (colSum[static_cast<size_t>(x)] > colThresh) { runL = x; gap = 0; }
+                if (colHasInk(x)) { runL = x; gap = 0; }
                 else if (++gap > runGapMax) break;
             }
             for (int x = seedX + 1, gap = 0; x <= boundR; ++x) {
-                if (colSum[static_cast<size_t>(x)] > colThresh) { runR = x; gap = 0; }
+                if (colHasInk(x)) { runR = x; gap = 0; }
                 else if (++gap > runGapMax) break;
             }
         }
 
         const int snapRad = std::clamp(
-            static_cast<int>(std::lround(anchorProj.pxPerEm * (metrics.isCjkDominant() ? 0.36f : 0.52f))),
+            static_cast<int>(std::lround(anchorProj.pxPerEm * (metrics.isUnspacedDominant() ? 0.36f : 0.52f))),
             3, std::max(6, static_cast<int>(std::lround(expectedW * 0.28f))));
-        const int wordSpaceMin = std::max(static_cast<int>(std::lround(2.5f * pxScale)),
-                                          static_cast<int>(std::lround(fontEmPx * 0.22f)));
+        const int wordSpaceMin = std::max(static_cast<int>(std::lround(2.5f * effScale)),
+                                          static_cast<int>(std::lround(fontEmPx * (metrics.isHangulDominant() ? 0.44f : 0.22f))));
 
         auto findNearbyWordGapEdge = [&](int predX, int anchorEdge, int minX, int maxX, bool wantLeftEdge) -> int {
-            if (metrics.isCjkDominant() || metrics.spaceCount > 0) return -1;
+            if (metrics.isUnspacedDominant() || metrics.spaceCount > 0) return -1;
             const float extPx = static_cast<float>(std::abs(predX - anchorEdge));
             const int srByExt = std::max(snapRad, static_cast<int>(std::lround(extPx * 0.42f)));
             const int sr = std::clamp(std::min(static_cast<int>(std::lround(expectedW * 0.32f)), srByExt),
@@ -483,8 +563,8 @@ RectI locateWordRectAtCursor(const CapturedImage& img,
 
         if (anchorProj.lockLeft) {
             bx0 = std::clamp(kL, boundL, boundR);
-            const int contMax = std::max(boundL, bx0 - std::max(2, static_cast<int>(std::lround(2.0f * pxScale))));
-            while (bx0 > contMax && colSum[static_cast<size_t>(bx0 - 1)] > colThresh) --bx0;
+            const int contMax = std::max(boundL, bx0 - std::max(2, static_cast<int>(std::lround(2.0f * effScale))));
+            while (bx0 > contMax && colHasInk(bx0 - 1)) --bx0;
         } else {
             const int minL = std::max(boundL, runL);
             const int maxL = anchorProj.isShrink ? std::clamp(kR, minL, boundR) : std::clamp(kL, minL, boundR);
@@ -499,8 +579,8 @@ RectI locateWordRectAtCursor(const CapturedImage& img,
 
         if (anchorProj.lockRight) {
             bx1 = std::clamp(kR, std::max(boundL, bx0), boundR);
-            const int contMax = std::min(boundR, bx1 + std::max(2, static_cast<int>(std::lround(2.0f * pxScale))));
-            while (bx1 < contMax && colSum[static_cast<size_t>(bx1 + 1)] > colThresh) ++bx1;
+            const int contMax = std::min(boundR, bx1 + std::max(2, static_cast<int>(std::lround(2.0f * effScale))));
+            while (bx1 < contMax && colHasInk(bx1 + 1)) ++bx1;
         } else {
             const int maxR = std::min(boundR, runR);
             const int minR = anchorProj.isShrink ? std::clamp(bx0 + 2, boundL, maxR) : std::clamp(kR, boundL, maxR);
@@ -513,39 +593,43 @@ RectI locateWordRectAtCursor(const CapturedImage& img,
             }
         }
         trimEdgeInk(colSum, colThresh * 0.5f, bx0, bx1);
-    } else if (metrics.isCjkDominant()) {
+    } else if (metrics.isUnspacedDominant()) {
         const int runGapMax = std::max(4, static_cast<int>(std::lround(fontEmPx * 0.45f)));
         int seedX = std::clamp(lcx, boundL, boundR);
-        if (colSum[static_cast<size_t>(seedX)] <= colThresh) {
+        if (!colHasInk(seedX)) {
             int bestD = metricLineH + 1;
             for (int dx = -metricLineH; dx <= metricLineH; ++dx) {
                 const int xx = seedX + dx;
-                if (xx >= boundL && xx <= boundR && colSum[static_cast<size_t>(xx)] > colThresh && std::abs(dx) < bestD) {
+                if (xx >= boundL && xx <= boundR && colHasInk(xx) && std::abs(dx) < bestD) {
                     bestD = std::abs(dx);
                     seedX = xx;
                 }
             }
         }
-        if (colSum[static_cast<size_t>(seedX)] <= colThresh) return fallbackOrEmpty();
+        if (!colHasInk(seedX)) return fallbackOrEmpty();
 
         int runL = seedX, runR = seedX;
         for (int x = seedX - 1, gap = 0; x >= boundL; --x) {
-            if (colSum[static_cast<size_t>(x)] > colThresh) { runL = x; gap = 0; }
+            if (colHasInk(x)) { runL = x; gap = 0; }
             else if (++gap > runGapMax) break;
         }
         for (int x = seedX + 1, gap = 0; x <= boundR; ++x) {
-            if (colSum[static_cast<size_t>(x)] > colThresh) { runR = x; gap = 0; }
+            if (colHasInk(x)) { runR = x; gap = 0; }
             else if (++gap > runGapMax) break;
         }
         const int runW = runR - runL + 1;
-        const float charW = hasKnown
-            ? std::clamp(static_cast<float>(kR - kL + 1), fontEmPx * 0.65f, fontEmPx * 1.30f)
-            : (fontEmPx * 0.96f);
-        const float cjkExpW = static_cast<float>(metrics.totalCps) * charW +
-                              static_cast<float>(std::max(0, metrics.totalCps - 1)) * (fontEmPx * 0.08f);
+        const bool isCjk = metrics.isCjkDominant();
+        const float charW = isCjk
+            ? (hasKnown ? std::clamp(static_cast<float>(kR - kL + 1), fontEmPx * 0.65f, fontEmPx * 1.30f)
+                        : (fontEmPx * 0.96f))
+            : (fontEmPx * 0.46f);
+        const float unspExpW = isCjk
+            ? (static_cast<float>(metrics.totalCps) * charW +
+               static_cast<float>(std::max(0, metrics.totalCps - 1)) * (fontEmPx * 0.08f))
+            : expectedW;
 
-        if (metrics.totalCps >= 2 && runW >= static_cast<int>(cjkExpW * 0.72f) &&
-            runW <= static_cast<int>(cjkExpW * 1.38f)) {
+        if (metrics.totalCps >= 2 && runW >= static_cast<int>(unspExpW * 0.72f) &&
+            runW <= static_cast<int>(unspExpW * 1.38f)) {
             bx0 = runL;
             bx1 = runR;
         } else {
@@ -556,16 +640,16 @@ RectI locateWordRectAtCursor(const CapturedImage& img,
             int targetL = charL;
             int targetR = charR;
             if (metrics.totalCps >= 2) {
-                const int halfSpan = static_cast<int>(std::lround(cjkExpW * 0.5f));
+                const int halfSpan = static_cast<int>(std::lround(unspExpW * 0.5f));
                 const int mid = (charL + charR) / 2;
                 targetL = mid - halfSpan;
-                targetR = targetL + static_cast<int>(std::lround(cjkExpW)) - 1;
+                targetR = targetL + static_cast<int>(std::lround(unspExpW)) - 1;
                 if (targetL < runL) { targetR += (runL - targetL); targetL = runL; }
                 if (targetR > runR) { targetL -= (targetR - runR); targetR = runR; }
                 targetL = std::clamp(targetL, runL, runR);
                 targetR = std::clamp(targetR, targetL, runR);
             }
-            const int snapRad = std::max(3, static_cast<int>(std::lround(charW * 0.30f)));
+            const int snapRad = std::max(3, static_cast<int>(std::lround(std::max(charW, fontEmPx * 0.5f) * 0.30f)));
             bx0 = (targetL <= runL + 2) ? runL : snapToColValley(colSum, colThresh, targetL, runL, std::max(runL, charL), snapRad);
             bx1 = (targetR >= runR - 2) ? runR : snapToColValley(colSum, colThresh, targetR, std::min(runR, charR), runR, snapRad);
             trimEdgeInk(colSum, colThresh * 0.5f, bx0, bx1);
@@ -574,15 +658,82 @@ RectI locateWordRectAtCursor(const CapturedImage& img,
         struct ColSpan { int l; int r; };
         std::vector<ColSpan> strokes;
         for (int x = boundL; x <= boundR; ) {
-            if (colSum[static_cast<size_t>(x)] <= colThresh) { ++x; continue; }
+            if (!colHasInk(x)) { ++x; continue; }
             int sL = x;
-            while (x <= boundR && colSum[static_cast<size_t>(x)] > colThresh) ++x;
+            while (x <= boundR && colHasInk(x)) ++x;
             strokes.push_back({ sL, x - 1 });
         }
         if (strokes.empty()) return fallbackOrEmpty();
 
-        const int intraGap = std::max(static_cast<int>(std::lround(1.6f * pxScale)),
-                                      static_cast<int>(std::lround(fontEmPx * 0.16f)));
+        const int clampedLcx = std::clamp(lcx, boundL, boundR);
+        const bool isHangul = metrics.isHangulDominant();
+        const bool isArabic = metrics.isArabicDominant();
+        const bool isConnectedBrahmic = metrics.isConnectedBrahmicDominant();
+
+        // Line-adaptive bimodal gap analysis: separates the line's actual intra-word letter gaps
+        // from its inter-word spaces across all scripts, weights, and DPIs (e.g. Cyrillic П-р=4px vs space=7px,
+        // Hebrew intra=3px vs space=6px, Hangul syllable=5-6px vs space=8-12px, Devanagari shirorekha break=1-2px vs space=3-5px).
+        int intraGap = isConnectedBrahmic
+            ? std::max(1, static_cast<int>(std::lround(fontEmPx * 0.075f)))
+            : std::max(
+                static_cast<int>(std::lround((isHangul ? 3.0f : (isArabic ? 2.0f : 1.6f)) * effScale)),
+                static_cast<int>(std::lround(fontEmPx * (isHangul ? 0.36f : (isArabic ? 0.22f : 0.19f)))));
+        int detectedWordSpaceMin = isConnectedBrahmic
+            ? std::max(static_cast<int>(std::lround(2.6f * effScale)),
+                       static_cast<int>(std::lround(fontEmPx * 0.115f)))
+            : 0;
+        {
+            const int localWin = std::max(static_cast<int>(std::lround(expectedW * 3.0f)),
+                                          static_cast<int>(std::lround(fontEmPx * 14.0f)));
+            const int maxCandGap = std::max(8, static_cast<int>(std::lround(fontEmPx * 1.25f)));
+            std::vector<int> localGaps;
+            localGaps.reserve(strokes.size());
+            for (size_t i = 1; i < strokes.size(); ++i) {
+                const int mid = (strokes[i - 1].r + strokes[i].l) / 2;
+                if (std::abs(mid - clampedLcx) > localWin) continue;
+                const int g = strokes[i].l - strokes[i - 1].r - 1;
+                if (g >= 0 && g <= maxCandGap) localGaps.push_back(g);
+            }
+            if (localGaps.size() >= 4) {
+                std::sort(localGaps.begin(), localGaps.end());
+                const int baseGap = localGaps[localGaps.size() * 40 / 100];
+                const int minWordSpace = std::max({
+                    static_cast<int>(std::lround(2.5f * effScale)),
+                    static_cast<int>(std::lround(fontEmPx * (isHangul ? 0.44f : (isConnectedBrahmic ? 0.115f : 0.23f)))),
+                    baseGap + (isConnectedBrahmic ? 1 : 2)
+                });
+                const int maxIntraCap = isConnectedBrahmic
+                    ? std::max(intraGap, static_cast<int>(std::lround(fontEmPx * 0.095f)))
+                    : std::max({
+                        intraGap + static_cast<int>(std::lround(2.0f * effScale)),
+                        static_cast<int>(std::lround(fontEmPx * (isHangul ? 0.48f : (isArabic ? 0.32f : 0.26f))))
+                    });
+                const float idealSpace = fontEmPx * (isHangul ? 0.56f : (isConnectedBrahmic ? 0.15f : 0.34f));
+                const int minGapStep = isConnectedBrahmic ? 1 : 2;
+                float bestScore = -1e18f;
+                int bestLo = -1, bestHi = -1;
+                for (size_t k = 0; k + 1 < localGaps.size(); ++k) {
+                    if ((k + 1) * 100 < localGaps.size() * 45) continue;
+                    const int gLo = localGaps[k];
+                    const int gHi = localGaps[k + 1];
+                    if (gLo > maxIntraCap || gHi < minWordSpace || (gHi - gLo) < minGapStep) continue;
+                    const int rightCnt = static_cast<int>(localGaps.size() - 1 - k);
+                    const float score = (static_cast<float>(gHi - gLo) * 10.0f) / std::max(1.0f, static_cast<float>(gLo)) +
+                                        (rightCnt >= 2 ? 2.0f : 0.0f) -
+                                        std::fabs(static_cast<float>(gHi) - idealSpace) * 0.35f;
+                    if (score > bestScore) {
+                        bestScore = score;
+                        bestLo = gLo;
+                        bestHi = gHi;
+                    }
+                }
+                if (bestLo >= 0 && bestHi > bestLo) {
+                    detectedWordSpaceMin = bestHi;
+                    intraGap = std::min(bestHi - 1, std::max(bestLo, (bestLo + bestHi - 1) / 2));
+                }
+            }
+        }
+
         std::vector<ColSpan> clusters;
         for (const auto& st : strokes) {
             if (!clusters.empty() && (st.l - clusters.back().r - 1) <= intraGap) {
@@ -592,7 +743,6 @@ RectI locateWordRectAtCursor(const CapturedImage& img,
             }
         }
 
-        const int clampedLcx = std::clamp(lcx, boundL, boundR);
         int seedIdx = -1;
         int bestDist = std::max(static_cast<int>(std::lround(8.0f * effScale)), metricLineH);
         for (int i = 0; i < static_cast<int>(clusters.size()); ++i) {
@@ -605,7 +755,7 @@ RectI locateWordRectAtCursor(const CapturedImage& img,
         int spanStart = seedIdx;
         int spanEnd = seedIdx;
         if (metrics.spaceCount > 0) {
-            const int maxSpaceGap = std::max(static_cast<int>(std::lround(6.0f * pxScale)),
+            const int maxSpaceGap = std::max(static_cast<int>(std::lround(6.0f * effScale)),
                                              static_cast<int>(std::lround(fontEmPx * 0.90f)));
             const int wantTokens = metrics.spaceCount + 1;
             float bestErr = 1e18f;
@@ -629,30 +779,49 @@ RectI locateWordRectAtCursor(const CapturedImage& img,
             bx0 = clusters[static_cast<size_t>(spanStart)].l;
             bx1 = clusters[static_cast<size_t>(spanEnd)].r;
         } else {
-            const int curW = clusters[static_cast<size_t>(seedIdx)].r - clusters[static_cast<size_t>(seedIdx)].l + 1;
-            if (static_cast<float>(curW) < expectedW * 0.52f && metrics.totalCps >= 2) {
-                const int trackGapMax = std::max(static_cast<int>(std::lround(4.0f * pxScale)),
-                                                 static_cast<int>(std::lround(fontEmPx * 0.55f)));
-                const float capW = expectedW * 1.30f;
-                int maxMergedGap = intraGap;
+            // Width-aware cluster merge (no rigid 52% cliff): recovers outlier intra-word splits
+            // (e.g. wide kerning pair П-р or disconnected Arabic glyph) while strictly respecting word spaces.
+            if (metrics.totalCps >= 2) {
+                const int mergeGapLimit = (detectedWordSpaceMin > 0)
+                    ? (detectedWordSpaceMin - 1)
+                    : std::max(static_cast<int>(std::lround(3.5f * effScale)),
+                               static_cast<int>(std::lround(fontEmPx * (isHangul ? 0.46f : (isArabic ? 0.34f : 0.30f)))));
+                const float capW = expectedW * 1.32f;
                 for (;;) {
                     const int curSpanW = clusters[static_cast<size_t>(spanEnd)].r - clusters[static_cast<size_t>(spanStart)].l + 1;
-                    const int gapL = (spanStart > 0)
-                        ? (clusters[static_cast<size_t>(spanStart)].l - clusters[static_cast<size_t>(spanStart - 1)].r - 1) : 99999;
-                    const int gapR = (spanEnd + 1 < static_cast<int>(clusters.size()))
-                        ? (clusters[static_cast<size_t>(spanEnd + 1)].l - clusters[static_cast<size_t>(spanEnd)].r - 1) : 99999;
-                    const int nextGap = std::min(gapL, gapR);
-                    if (static_cast<float>(curSpanW) >= expectedW * 0.85f &&
-                        (nextGap > maxMergedGap + 1 || static_cast<float>(curSpanW) >= expectedW * 1.15f)) {
-                        break;
-                    }
-                    const bool canL = (gapL <= trackGapMax) &&
-                        static_cast<float>(clusters[static_cast<size_t>(spanEnd)].r - clusters[static_cast<size_t>(spanStart - 1)].l + 1) <= capW;
-                    const bool canR = (gapR <= trackGapMax) &&
-                        static_cast<float>(clusters[static_cast<size_t>(spanEnd + 1)].r - clusters[static_cast<size_t>(spanStart)].l + 1) <= capW;
+                    if (static_cast<float>(curSpanW) >= expectedW * 1.15f) break;
+
+                    auto evalMerge = [&](bool mergeLeft, int& outGap, float& outNewErr) -> bool {
+                        const int nIdx = mergeLeft ? (spanStart - 1) : (spanEnd + 1);
+                        if (nIdx < 0 || nIdx >= static_cast<int>(clusters.size())) return false;
+                        const int gap = mergeLeft
+                            ? (clusters[static_cast<size_t>(spanStart)].l - clusters[static_cast<size_t>(nIdx)].r - 1)
+                            : (clusters[static_cast<size_t>(nIdx)].l - clusters[static_cast<size_t>(spanEnd)].r - 1);
+                        if (gap > mergeGapLimit) return false;
+                        const int newW = mergeLeft
+                            ? (clusters[static_cast<size_t>(spanEnd)].r - clusters[static_cast<size_t>(nIdx)].l + 1)
+                            : (clusters[static_cast<size_t>(nIdx)].r - clusters[static_cast<size_t>(spanStart)].l + 1);
+                        if (static_cast<float>(newW) > capW) return false;
+                        const float curErr = std::fabs(static_cast<float>(curSpanW) - expectedW);
+                        const float newErr = std::fabs(static_cast<float>(newW) - expectedW);
+                        if (static_cast<float>(curSpanW) >= expectedW * 0.62f) {
+                            const int nW = clusters[static_cast<size_t>(nIdx)].r - clusters[static_cast<size_t>(nIdx)].l + 1;
+                            const bool isStrayFrag = static_cast<float>(nW) <= fontEmPx * 1.15f;
+                            if (newErr > curErr + fontEmPx * 0.20f) return false;
+                            if (gap > intraGap + 1 && !isStrayFrag) return false;
+                        }
+                        outGap = gap;
+                        outNewErr = newErr;
+                        return true;
+                    };
+
+                    int gapL = 99999, gapR = 99999;
+                    float errL = 1e18f, errR = 1e18f;
+                    const bool canL = evalMerge(true, gapL, errL);
+                    const bool canR = evalMerge(false, gapR, errR);
                     if (!canL && !canR) break;
-                    if (canL && (!canR || gapL <= gapR)) { maxMergedGap = std::max(maxMergedGap, gapL); --spanStart; }
-                    else { maxMergedGap = std::max(maxMergedGap, gapR); ++spanEnd; }
+                    if (canL && (!canR || gapL < gapR || (gapL == gapR && errL <= errR))) --spanStart;
+                    else ++spanEnd;
                 }
             }
             bx0 = clusters[static_cast<size_t>(spanStart)].l;
@@ -675,7 +844,7 @@ RectI locateWordRectAtCursor(const CapturedImage& img,
                     std::vector<int> sortedGaps = innerGaps;
                     const int medGap = computeMedianInt(sortedGaps);
                     const int maxGap = *std::max_element(innerGaps.begin(), innerGaps.end());
-                    const int minSplitGap = std::max(medGap + 2, static_cast<int>(std::lround(1.8f * pxScale)));
+                    const int minSplitGap = std::max(medGap + 2, static_cast<int>(std::lround(1.8f * effScale)));
                     if (maxGap >= minSplitGap) {
                         for (int thr = maxGap; thr >= minSplitGap; --thr) {
                             int segL = innerStrokes.front().l, segR = innerStrokes.front().r;
@@ -705,7 +874,15 @@ RectI locateWordRectAtCursor(const CapturedImage& img,
                     }
                 }
 
-                if (!splitOk && static_cast<float>(clustW) > std::max(expectedW * 1.62f, fontEmPx * 2.6f)) {
+                const bool cleanlySpaceBounded =
+                    (detectedWordSpaceMin > 0 &&
+                     (spanStart == 0 ||
+                      (clusters[static_cast<size_t>(spanStart)].l - clusters[static_cast<size_t>(spanStart - 1)].r - 1) >= detectedWordSpaceMin) &&
+                     (spanEnd + 1 == static_cast<int>(clusters.size()) ||
+                      (clusters[static_cast<size_t>(spanEnd + 1)].l - clusters[static_cast<size_t>(spanEnd)].r - 1) >= detectedWordSpaceMin)) ||
+                    (!metrics.hasTallOrDescenderGlyph && clusters.size() == 1);
+                const float blindSliceMult = cleanlySpaceBounded ? 2.30f : 1.62f;
+                if (!splitOk && static_cast<float>(clustW) > std::max(expectedW * blindSliceMult, fontEmPx * 2.6f)) {
                     const int clustL = bx0, clustR = bx1;
                     const int wantW = std::max(8, static_cast<int>(std::lround(expectedW)));
                     int targetL = clampedLcx - wantW / 2;
@@ -717,6 +894,11 @@ RectI locateWordRectAtCursor(const CapturedImage& img,
                         targetR = clustR;
                         targetL = std::max(clustL, targetR - wantW + 1);
                     } else {
+                        if (hasKnown && kL >= clustL && kR <= clustR && (kR - kL + 1) <= wantW) {
+                            const int mid = (kL + kR) / 2;
+                            targetL = mid - wantW / 2;
+                            targetR = targetL + wantW - 1;
+                        }
                         if (targetL < clustL) { targetR += (clustL - targetL); targetL = clustL; }
                         if (targetR > clustR) { targetL -= (targetR - clustR); targetR = clustR; }
                         targetL = std::clamp(targetL, clustL, clustR);
@@ -731,6 +913,31 @@ RectI locateWordRectAtCursor(const CapturedImage& img,
                     trimEdgeInk(colSum, colThresh * 0.5f, bx0, bx1);
                 }
             }
+
+            // Trim attached trailing baseline punctuation (e.g. '.' or ',' on "learning." / "України,")
+            // when the target word itself does not end with punctuation.
+            if (!isArabic && !word.empty() && word.back() != '.' && word.back() != ',' && word.back() != ';') {
+                std::vector<ColSpan> wordStrokes;
+                for (const auto& st : strokes) {
+                    if (st.l >= bx0 && st.r <= bx1) wordStrokes.push_back(st);
+                }
+                if (wordStrokes.size() >= 2) {
+                    const auto& tail = wordStrokes.back();
+                    const int tailW = tail.r - tail.l + 1;
+                    if (tailW <= std::max(3, static_cast<int>(std::lround(fontEmPx * 0.24f)))) {
+                        const int upperCutoff = lineTop + (lineH * 55) / 100;
+                        bool hasUpperInk = false;
+                        for (int y = lineTop; y < upperCutoff && !hasUpperInk; ++y) {
+                            for (int x = tail.l; x <= tail.r; ++x) {
+                                if (mask[static_cast<size_t>(y) * w + x] > 0.25f) { hasUpperInk = true; break; }
+                            }
+                        }
+                        if (!hasUpperInk) {
+                            bx1 = wordStrokes[wordStrokes.size() - 2].r;
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -739,7 +946,7 @@ RectI locateWordRectAtCursor(const CapturedImage& img,
     // 5) Tighten vertical bounds strictly inside [bx0..bx1] (preserving umlauts/diacritics, never crossing line gaps).
     int by0 = lineTop;
     int by1 = lineBot;
-    const int diacriticGap = std::max(2, static_cast<int>(std::lround(3.0f * pxScale)));
+    const int diacriticGap = std::max(2, static_cast<int>(std::lround(3.0f * effScale)));
     const int scanTop = std::max(0, lineTop - diacriticGap);
     const int scanBot = std::min(h - 1, lineBot + diacriticGap);
     const int spanCols = bx1 - bx0 + 1;
@@ -762,7 +969,7 @@ RectI locateWordRectAtCursor(const CapturedImage& img,
         }
     }
     if (tightTop >= 0 && tightBot > tightTop + 3) {
-        const int maxDiacGap = std::max(2, static_cast<int>(std::lround(2.0f * pxScale)));
+        const int maxDiacGap = std::max(2, static_cast<int>(std::lround(2.0f * effScale)));
         for (int y = tightTop - 1, gap = 0; y >= scanTop; --y) {
             if (spanRowInk(y) > 0.35f) { tightTop = y; gap = 0; }
             else if (++gap > maxDiacGap) break;
@@ -784,11 +991,12 @@ RectI locateWordRectAtCursor(const CapturedImage& img,
     };
     const float outWDip = static_cast<float>(out.width()) / dpiScale;
     const float outHDip = static_cast<float>(out.height()) / dpiScale;
-    if (outWDip < 6.0f || outWDip > 520.0f || outHDip < 7.0f || outHDip > 120.0f) {
+    if (outWDip < 3.0f || outWDip > 520.0f || outHDip < 7.0f || outHDip > 120.0f) {
         return fallbackOrEmpty();
     }
     if (!fromVerifiedOcrBounds) {
-        const float maxAllowedPx = std::max(expectedW * 1.95f, fontEmPx * 2.8f);
+        const float maxAllowedMult = metrics.hasTallOrDescenderGlyph ? 2.10f : 2.55f;
+        const float maxAllowedPx = std::max(expectedW * maxAllowedMult, fontEmPx * 2.8f);
         if (static_cast<float>(bx1 - bx0 + 1) > maxAllowedPx) {
             return fallbackOrEmpty();
         }

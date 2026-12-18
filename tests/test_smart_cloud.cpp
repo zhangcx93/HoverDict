@@ -454,6 +454,56 @@ void testSmartCloudPipelineAndTts() {
             EXPECT_EQ(out.result.contextMeaning, std::string("\xE5\x9D\x9A\xE9\x9F\xA7"));
         }
 
+        // 4c-2) Smart pipeline escalation to full single-pass fallback lazily attaches Vision JPEG from screen capture!
+        {
+            OcrHit sameLangSuspect;
+            sameLangSuspect.found = true;
+            sameLangSuspect.word = "\xE5\x88\x9D\xE7\xBA\xA7"; // 初级
+            sameLangSuspect.hasSentenceContext = true;
+            sameLangSuspect.sentence = "\xE6\x97\xA5\xE6\x9C\xAC\xE5\xA4\xA7\xE5\xAD\xA6\xE5\x88\x9D\xE7\xBA\xA7\xE5\xAD\xA6\xE7\x94\x9F\xE7\x9A\x84\xE8\xAF\xBE\xE7\xA8\x8B";
+
+            DictEntry zhDict;
+            zhDict.found = true;
+            zhDict.headword = sameLangSuspect.word;
+            zhDict.phonetic = "chu1 ji2";
+            zhDict.source = "CC-CEDICT";
+            zhDict.senses = { { "", "junior; primary" } };
+
+            std::atomic<int> visionEncCalls{ 0 };
+            size_t fallbackJpegSize = 0;
+            SmartPipelineOps ops;
+            ops.runDecision = [](const std::string&, const std::string&, const std::string&,
+                                 const HoverDecisionInput&, int, const std::atomic<bool>*) {
+                HoverDecisionResult r;
+                r.ok = true;
+                r.chosenSenseIndex = 0;
+                r.senseConfidence = 0.42; // Low confidence -> triggers fallback!
+                r.hasInSentence = true;
+                r.inSentenceProb = 0.51;
+                return r;
+            };
+            ops.encodeFallbackVisionJpeg = [&]() -> std::vector<uint8_t> {
+                ++visionEncCalls;
+                return { 0xFF, 0xD8, 0xFF, 0xE0 };
+            };
+            ops.runFullExplain = [&](const AppConfig&, const OcrHit&, const std::vector<uint8_t>& jpg,
+                                     const std::atomic<bool>*, const ScreenContext*, const DictEntry*) {
+                fallbackJpegSize = jpg.size();
+                AiExplainResult r;
+                r.ok = true;
+                r.word = "\xE5\x88\x9D\xE7\xB4\x9A";
+                r.sentence.text = "\xE3\x81\x93\xE3\x82\x8C\xE3\x81\x8C\xE6\x95\xB0\xE5\xAD\xA6\xE3\x81\xAE\xE5\x88\x9D\xE7\xB4\x9A\xE8\x80\x85";
+                r.translation.text = "\xE8\xBF\x99\xE6\x98\xAF\xE6\x95\xB0\xE5\xAD\xA6\xE7\x9A\x84\xE5\x88\x9D\xE5\xAD\xA6\xE8\x80\x85";
+                return r;
+            };
+
+            auto out = runSmartCloudHoverPipeline(cfg, sameLangSuspect, {}, nullptr, &zhDict, nullptr, nullptr, &ops);
+            EXPECT_TRUE(out.usedFallbackFullPass && !out.usedFastPipeline && out.result.ok);
+            EXPECT_EQ(visionEncCalls.load(), 1);
+            EXPECT_EQ(fallbackJpegSize, 4u);
+            EXPECT_TRUE(!out.result.sentence.text.empty() && !out.result.translation.text.empty());
+        }
+
         // 4d) Vision-attached lookup (markedRoiJpeg non-empty) bypasses Decision/Track B directly to single-pass VLM!
         {
             std::atomic<int> decCalls{ 0 }, transCalls{ 0 }, fallbackCalls{ 0 };

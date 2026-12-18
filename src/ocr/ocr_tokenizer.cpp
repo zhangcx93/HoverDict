@@ -103,7 +103,7 @@ std::vector<SubTokenSpan> splitBoxSubTokens(const std::string& rawText,
         result.push_back(std::move(st));
     };
 
-    auto emitLatinRun = [&](size_t sIdx, size_t eIdx) {
+    auto emitLatinRun = [&](size_t sIdx, size_t eIdx, bool precededByDigit) {
         while (sIdx < eIdx && (cps[sIdx].cp == '-' || cps[sIdx].cp == '\'')) ++sIdx;
         while (eIdx > sIdx && (cps[eIdx - 1].cp == '-' || cps[eIdx - 1].cp == '\'')) --eIdx;
         if (sIdx >= eIdx) return;
@@ -142,7 +142,7 @@ std::vector<SubTokenSpan> splitBoxSubTokens(const std::string& rawText,
 
         bool startsLower = (cps[sIdx].cp < 0x80 && isAsciiLower(static_cast<char>(cps[sIdx].cp)));
         bool hasCamelSplit = false;
-        if (startsLower && (eIdx - sIdx) >= 5 && (!isKnownWord || !isKnownWord(seg))) {
+        if (!precededByDigit && startsLower && (eIdx - sIdx) >= 5 && (!isKnownWord || !isKnownWord(seg))) {
             size_t firstLowerLen = 0;
             while (sIdx + firstLowerLen < eIdx && cps[sIdx + firstLowerLen].cp < 0x80 &&
                    isAsciiLower(static_cast<char>(cps[sIdx + firstLowerLen].cp))) {
@@ -215,7 +215,9 @@ std::vector<SubTokenSpan> splitBoxSubTokens(const std::string& rawText,
                     }
                 }
             }
-            emitLatinRun(start, i);
+            const bool precededByDigit = (start > 0 && cps[start - 1].cp < 0x80 &&
+                                          isAsciiDigit(static_cast<char>(cps[start - 1].cp)));
+            emitLatinRun(start, i, precededByDigit);
         } else {
             size_t start = i++;
             while (i < cps.size()) {

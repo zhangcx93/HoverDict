@@ -2,6 +2,7 @@
 #include "common/utf8.h"
 #include "dict/lemmatizer.h"
 #include "dict/phonetic_utils.h"
+#include "ocr/sentence_extractor.h"
 
 #include <algorithm>
 #include <cmath>
@@ -618,6 +619,9 @@ bool shouldReplaceOcrWordWithAiWord(const std::string& ocrWord,
     std::string lowAi = toLowerUtf8(cleanAi, trMode);
     std::string lowOcr = toLowerUtf8(cleanOcr, trMode);
     if (lowAi == lowOcr) return !initialDict.found && cleanAi != cleanOcr;
+
+    // Never allow AI to "correct" an OCR word into a garbled mojibake string (e.g. "ene" -> "eneHcbKMii").
+    if (looksLikeMojibakeToken(cleanAi)) return false;
 
     if (initialDict.found) {
         if (!initialDict.lemma.empty() && toLowerUtf8(initialDict.lemma, trMode) == lowAi) return false;
