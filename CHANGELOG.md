@@ -3,6 +3,14 @@
 All notable changes to HoverDict are documented here.
 This file is automatically synchronized from `changelogs/releases.json` (which powers the in-app 13-language What's New view).
 
+## v1.3.0 (2026-12-19)
+
+- Added real-time streaming Live Caption & bilingual subtitles on Windows and macOS with dual-stream system + microphone audio capture, low-latency WebSocket ASR (Gemini Live with zero-drop pre-warmed session rotation & Local-Agreement stability confirmation, OpenAI Realtime, and Deepgram), visual/dialogue context sensing, backspace-retype auto-correction, LaTeX/Markdown normalization, frosted liquid-glass hover overlay, direct hover word lookup inside captions, click-through lock, Retina vector toolbar icons, and VSync-paced drag/resize
+- Simplified official Gemini and OpenAI Cloud API setup in Onboarding and Settings—just paste an API key to auto-configure hover lookup, Vision, Smart Cloud Pipeline, Live Caption, and Cloud TTS, while retaining full Custom API support
+- Cut macOS Vision OCR latency 30–50x via zero-copy cursor-band cropping, Fast mode with Accurate fallback, and ScreenCaptureKit BGRA caching; fixed the macOS trackpad/Force Touch HIToolbox crash by moving CGEventTap to the main run loop; and hardened macOS audio capture, AAC encoding, and WebSocket lifecycle locking
+- Replaced idle polling with event-driven on-demand VSync wakeups (0 Hz idle sleep) and uncapped Windows/macOS UI animations, scrolling, and overlay dragging to native monitor refresh rates (60–500 Hz), added input-first anti-freeze pacing, moved model/dictionary disk scans and config saves off the UI thread, and reduced idle background threads from 23 to 8
+- Hardened cross-script OCR/Vision routing (Cyrillic-as-Latin and kana-stripped Japanese CJK mojibake detection with lazy Vision JPEG fallback in Smart Cloud Pipeline), blocked mojibake AI word replacements, and refined multilingual word-highlight geometry across 14 scripts and HiDPI/Retina displays
+
 ## v1.2.2 (2026-12-17)
 
 - Upgraded the Smart Cloud Pipeline to stream contextual meanings, LLM-cleaned source sentences, and live translations progressively while smart-gating redundant Decision API calls on prose, using multi-line spatial OCR blocks so the LLM cleanly strips UI/translation banners, author headers, @handles, and adjacent sentences in any language
