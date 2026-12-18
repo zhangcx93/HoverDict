@@ -193,14 +193,27 @@ struct WsDuplexState {
     }
 };
 
+struct HandshakeCallbackRef {
+    std::shared_ptr<HandshakeAsyncState> state;
+};
+
+struct WsDuplexCallbackRef {
+    std::shared_ptr<WsDuplexState> state;
+};
+
 void CALLBACK handshakeCallback(HINTERNET, DWORD_PTR dwContext, DWORD dwStatus,
                                 LPVOID lpvInfo, DWORD dwInfoLen) {
-    auto* st = reinterpret_cast<HandshakeAsyncState*>(dwContext);
+    auto* ref = reinterpret_cast<HandshakeCallbackRef*>(dwContext);
+    if (!ref) return;
+    if (dwStatus == WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING) {
+        auto st = std::move(ref->state);
+        delete ref;
+        if (st && st->closedEvent) SetEvent(st->closedEvent);
+        return;
+    }
+    HandshakeAsyncState* st = ref->state.get();
     if (!st) return;
     switch (dwStatus) {
-        case WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING:
-            if (st->closedEvent) SetEvent(st->closedEvent);
-            break;
         case WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE:
         case WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE:
             st->lastStatus.store(dwStatus, std::memory_order_release);
@@ -234,15 +247,22 @@ void CALLBACK handshakeCallback(HINTERNET, DWORD_PTR dwContext, DWORD dwStatus,
 
 void CALLBACK wsDuplexCallback(HINTERNET, DWORD_PTR dwContext, DWORD dwStatus,
                                LPVOID lpvInfo, DWORD dwInfoLen) {
-    auto* st = reinterpret_cast<WsDuplexState*>(dwContext);
-    if (!st) return;
-    switch (dwStatus) {
-        case WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING:
+    auto* ref = reinterpret_cast<WsDuplexCallbackRef*>(dwContext);
+    if (!ref) return;
+    if (dwStatus == WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING) {
+        auto st = std::move(ref->state);
+        delete ref;
+        if (st) {
             st->handleClosed.store(true, std::memory_order_release);
             if (st->recvEvent) SetEvent(st->recvEvent);
             if (st->sendEvent) SetEvent(st->sendEvent);
             if (st->closedEvent) SetEvent(st->closedEvent);
-            break;
+        }
+        return;
+    }
+    WsDuplexState* st = ref->state.get();
+    if (!st) return;
+    switch (dwStatus) {
         case WINHTTP_CALLBACK_STATUS_READ_COMPLETE:
             if (lpvInfo && dwInfoLen >= sizeof(WINHTTP_WEB_SOCKET_STATUS)) {
                 const auto* ws = reinterpret_cast<const WINHTTP_WEB_SOCKET_STATUS*>(lpvInfo);
@@ -435,12 +455,23 @@ struct WebSocketClient::Impl {
             return false;
         }
 
-        DWORD_PTR hsCtx = reinterpret_cast<DWORD_PTR>(hsState.get());
-        WinHttpSetOption(req, WINHTTP_OPTION_CONTEXT_VALUE, &hsCtx, sizeof(hsCtx));
         if (WinHttpSetStatusCallback(req, handshakeCallback,
                                      WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS | WINHTTP_CALLBACK_FLAG_HANDLES,
                                      0) == WINHTTP_INVALID_STATUS_CALLBACK) {
             outError = "WinHttpSetStatusCallback failed";
+            WinHttpCloseHandle(req);
+            WinHttpCloseHandle(conn);
+            WinHttpCloseHandle(sess);
+            return false;
+        }
+        // Self-owning heap ref freed strictly inside WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING
+        // so OS DNS/TLS background threads can never touch freed memory even if close wait times out.
+        auto* hsRef = new HandshakeCallbackRef{ hsState };
+        DWORD_PTR hsCtx = reinterpret_cast<DWORD_PTR>(hsRef);
+        if (!WinHttpSetOption(req, WINHTTP_OPTION_CONTEXT_VALUE, &hsCtx, sizeof(hsCtx))) {
+            delete hsRef;
+            WinHttpSetStatusCallback(req, nullptr, 0, 0);
+            outError = "WinHttpSetOption(CONTEXT_VALUE) failed";
             WinHttpCloseHandle(req);
             WinHttpCloseHandle(conn);
             WinHttpCloseHandle(sess);
@@ -520,8 +551,9 @@ struct WebSocketClient::Impl {
             return false;
         }
 
-        // CompleteUpgrade copies callback from `req`; swap callback to wsDuplexCallback right after.
-        HINTERNET ws = WinHttpWebSocketCompleteUpgrade(req, reinterpret_cast<DWORD_PTR>(state.get()));
+        // Pass 0 context during CompleteUpgrade so the inherited handshakeCallback cannot misinterpret
+        // `WsDuplexState*` as `HandshakeCallbackRef*`, then install `wsDuplexCallback` + self-owning ref.
+        HINTERNET ws = WinHttpWebSocketCompleteUpgrade(req, 0);
         cleanupReqOnly();
         if (!ws) {
             outError = "WinHttpWebSocketCompleteUpgrade failed (" + describeWinHttpWsError(GetLastError()) + ")";
@@ -534,6 +566,18 @@ struct WebSocketClient::Impl {
                                      WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS | WINHTTP_CALLBACK_FLAG_HANDLES,
                                      0) == WINHTTP_INVALID_STATUS_CALLBACK) {
             outError = "WinHttpSetStatusCallback(ws) failed";
+            WinHttpSetStatusCallback(ws, nullptr, 0, 0);
+            WinHttpCloseHandle(ws);
+            WinHttpCloseHandle(conn);
+            WinHttpCloseHandle(sess);
+            return false;
+        }
+        auto* wsRef = new WsDuplexCallbackRef{ state };
+        DWORD_PTR wsCtx = reinterpret_cast<DWORD_PTR>(wsRef);
+        if (!WinHttpSetOption(ws, WINHTTP_OPTION_CONTEXT_VALUE, &wsCtx, sizeof(wsCtx))) {
+            delete wsRef;
+            WinHttpSetStatusCallback(ws, nullptr, 0, 0);
+            outError = "WinHttpSetOption(ws CONTEXT_VALUE) failed";
             WinHttpCloseHandle(ws);
             WinHttpCloseHandle(conn);
             WinHttpCloseHandle(sess);
@@ -616,6 +660,8 @@ struct WebSocketClient::Impl {
     void recvLoop(std::shared_ptr<WsDuplexState> st) {
         std::string textAccum;
         std::vector<uint8_t> binAccum;
+        bool textOverflow = false;
+        bool binOverflow = false;
 
         while (!closing.load(std::memory_order_acquire)) {
             DWORD rc = ERROR_INVALID_HANDLE;
@@ -676,23 +722,35 @@ struct WebSocketClient::Impl {
 
             if (bType == WINHTTP_WEB_SOCKET_UTF8_FRAGMENT_BUFFER_TYPE ||
                 bType == WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE) {
-                if (textAccum.size() + bytes <= kMaxWsMessageBytes) {
+                if (!textOverflow && textAccum.size() + bytes <= kMaxWsMessageBytes) {
                     textAccum.append(reinterpret_cast<const char*>(st->recvBuf.data()), bytes);
+                } else {
+                    textOverflow = true;
+                    textAccum.clear();
                 }
                 if (bType == WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE) {
-                    std::string msg = std::move(textAccum);
-                    textAccum.clear();
-                    notifyText(msg);
+                    if (!textOverflow) {
+                        std::string msg = std::move(textAccum);
+                        textAccum.clear();
+                        notifyText(msg);
+                    }
+                    textOverflow = false;
                 }
             } else if (bType == WINHTTP_WEB_SOCKET_BINARY_FRAGMENT_BUFFER_TYPE ||
                        bType == WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE) {
-                if (binAccum.size() + bytes <= kMaxWsMessageBytes) {
+                if (!binOverflow && binAccum.size() + bytes <= kMaxWsMessageBytes) {
                     binAccum.insert(binAccum.end(), st->recvBuf.data(), st->recvBuf.data() + bytes);
+                } else {
+                    binOverflow = true;
+                    binAccum.clear();
                 }
                 if (bType == WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE) {
-                    std::vector<uint8_t> msg = std::move(binAccum);
-                    binAccum.clear();
-                    notifyBinary(msg.data(), msg.size());
+                    if (!binOverflow) {
+                        std::vector<uint8_t> msg = std::move(binAccum);
+                        binAccum.clear();
+                        notifyBinary(msg.data(), msg.size());
+                    }
+                    binOverflow = false;
                 }
             }
         }

@@ -70,8 +70,10 @@ float querySystemHWheelScrollDip(int wheelDelta, float charWidthDip) {
            (static_cast<float>(std::min<UINT>(chars, 100u)) * cw);
 }
 
-uint32_t queryMonitorRefreshHzAtPoint(POINT ptScreen) {
-    HMONITOR hMon = MonitorFromPoint(ptScreen, MONITOR_DEFAULTTONEAREST);
+namespace {
+std::atomic<uint32_t> gMonitorHzCacheEpoch{ 1 };
+
+uint32_t queryMonitorRefreshHzUncached(HMONITOR hMon) {
     MONITORINFOEXW mi{};
     mi.cbSize = sizeof(mi);
     if (hMon && GetMonitorInfoW(hMon, &mi)) {
@@ -85,6 +87,29 @@ uint32_t queryMonitorRefreshHzAtPoint(POINT ptScreen) {
     return 60u;
 }
 
+uint32_t queryMonitorRefreshHzCached(HMONITOR hMon) {
+    if (!hMon) return 60u;
+    struct MonitorHzSlot {
+        HMONITOR mon = nullptr;
+        uint32_t epoch = 0;
+        uint32_t hz = 60u;
+    };
+    thread_local MonitorHzSlot sSlot{};
+    const uint32_t epoch = gMonitorHzCacheEpoch.load(std::memory_order_acquire);
+    if (sSlot.mon == hMon && sSlot.epoch == epoch) {
+        return sSlot.hz;
+    }
+    const uint32_t hz = queryMonitorRefreshHzUncached(hMon);
+    sSlot = { hMon, epoch, hz };
+    return hz;
+}
+} // namespace
+
+uint32_t queryMonitorRefreshHzAtPoint(POINT ptScreen) {
+    HMONITOR hMon = MonitorFromPoint(ptScreen, MONITOR_DEFAULTTONEAREST);
+    return queryMonitorRefreshHzCached(hMon);
+}
+
 struct VsyncFramePacer::State {
     HWND targetHwnd = nullptr;
     UINT tickMsg = 0;
@@ -95,6 +120,8 @@ struct VsyncFramePacer::State {
     std::atomic<bool> singleFrame{ false };
     std::atomic<bool> tickQueued{ false };
     std::atomic<uint32_t> fallbackWaitMs{ 16 };
+    std::atomic<HMONITOR> lastMonitor{ nullptr };
+    std::atomic<uint32_t> lastMonitorEpoch{ 0 };
     std::thread worker;
 };
 
@@ -115,6 +142,7 @@ bool VsyncFramePacer::start(HWND targetHwnd, UINT tickMessage) {
     }
 
     state_ = st;
+    updateTargetMonitor(targetHwnd);
     st->worker = std::thread([st]() {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
         const auto& dcomp = getDCompClockApi();
@@ -158,10 +186,19 @@ bool VsyncFramePacer::start(HWND targetHwnd, UINT tickMessage) {
             }
 
             if (st->stop.load(std::memory_order_acquire)) break;
-            const bool consumedOne = st->singleFrame.exchange(false, std::memory_order_acq_rel);
-            if (!st->active.load(std::memory_order_acquire) && !consumedOne) continue;
+            if (!st->active.load(std::memory_order_acquire) &&
+                !st->singleFrame.load(std::memory_order_acquire)) {
+                continue;
+            }
 
+            // Only consume singleFrame once tickQueued transitions false -> true so a single-frame
+            // request arriving while a previous tick is still unacknowledged is never dropped.
             if (!st->tickQueued.exchange(true, std::memory_order_acq_rel)) {
+                const bool consumedOne = st->singleFrame.exchange(false, std::memory_order_acq_rel);
+                if (!st->active.load(std::memory_order_acquire) && !consumedOne) {
+                    st->tickQueued.store(false, std::memory_order_release);
+                    continue;
+                }
                 if (!PostMessageW(st->targetHwnd, st->tickMsg, 0, 0)) {
                     st->tickQueued.store(false, std::memory_order_release);
                 }
@@ -209,9 +246,9 @@ bool VsyncFramePacer::isActive() const {
 
 void VsyncFramePacer::requestSingleFrame() {
     if (!state_) return;
-    if (state_->active.load(std::memory_order_acquire)) return;
     if (!state_->stop.load(std::memory_order_acquire)) ResetEvent(state_->interruptEvent);
-    if (!state_->singleFrame.exchange(true, std::memory_order_acq_rel)) {
+    const bool wasSet = state_->singleFrame.exchange(true, std::memory_order_acq_rel);
+    if (!wasSet && !state_->active.load(std::memory_order_acquire)) {
         SetEvent(state_->wakeEvent);
     }
 }
@@ -220,11 +257,32 @@ void VsyncFramePacer::acknowledgeTick() {
     if (state_) state_->tickQueued.store(false, std::memory_order_release);
 }
 
+void VsyncFramePacer::applyTargetMonitor(HMONITOR hMon) {
+    const uint32_t epoch = gMonitorHzCacheEpoch.load(std::memory_order_acquire);
+    if (state_ && hMon &&
+        state_->lastMonitor.load(std::memory_order_relaxed) == hMon &&
+        state_->lastMonitorEpoch.load(std::memory_order_relaxed) == epoch) {
+        return;
+    }
+    const uint32_t hz = queryMonitorRefreshHzCached(hMon);
+    cachedHz_ = static_cast<int>(hz);
+    if (state_) {
+        const uint32_t ms = std::clamp<uint32_t>(
+            static_cast<uint32_t>(std::lround(1000.0 / static_cast<double>(hz))), 2u, 33u);
+        state_->fallbackWaitMs.store(ms, std::memory_order_relaxed);
+        state_->lastMonitor.store(hMon, std::memory_order_relaxed);
+        state_->lastMonitorEpoch.store(epoch, std::memory_order_relaxed);
+    }
+}
+
+void VsyncFramePacer::updateTargetMonitor(HWND hwnd) {
+    HMONITOR hMon = hwnd ? MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+                         : MonitorFromPoint({ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+    applyTargetMonitor(hMon);
+}
+
 void VsyncFramePacer::updateTargetMonitorAt(POINT ptScreen) {
-    if (!state_) return;
-    const uint32_t hz = queryMonitorRefreshHzAtPoint(ptScreen);
-    const uint32_t ms = std::clamp<uint32_t>(static_cast<uint32_t>(std::lround(1000.0 / static_cast<double>(hz))), 2u, 33u);
-    state_->fallbackWaitMs.store(ms, std::memory_order_relaxed);
+    applyTargetMonitor(MonitorFromPoint(ptScreen, MONITOR_DEFAULTTONEAREST));
 }
 
 } // namespace win32
@@ -234,7 +292,9 @@ uint32_t getDpiAtPoint(PointI pt) {
     return win32::queryMonitorDpi(hMon);
 }
 
-void refreshDisplayCache() {}
+void refreshDisplayCache() {
+    win32::gMonitorHzCacheEpoch.fetch_add(1, std::memory_order_acq_rel);
+}
 
 CursorDisplayInfo getDisplayInfoAtPoint(PointI pt) {
     CursorDisplayInfo info{};

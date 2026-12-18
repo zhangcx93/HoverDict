@@ -161,20 +161,18 @@ void PopupWindow::commitPresent(float initialContentH, bool forceZeroScroll) {
     sentenceHover_ = {};
     showTime_ = lastTick_ = std::chrono::steady_clock::now();
 
-    if (!surf_.ensureRenderTarget() || !surf_.ensureBackBuffer(placement_.surfaceWidthPx, placement_.surfaceHeightPx)) {
+    if (!surf_.ensureRenderTarget() || !surf_.ensureBackBuffer(placement_.surfaceWidthPx, placement_.surfaceHeightPx, true)) {
         return;
     }
-    if (vsyncReady_) {
-        vsyncPacer_.updateTargetMonitorAt({ placement_.cardLeftPx, placement_.cardTopPx });
-    }
+    vsyncPacer_.updateTargetMonitorAt({ placement_.cardLeftPx, placement_.cardTopPx });
 
-    SetWindowPos(hwnd_, HWND_TOPMOST,
-                 placement_.surfaceLeftPx, placement_.surfaceTopPx,
-                 placement_.surfaceWidthPx, placement_.surfaceHeightPx,
-                 SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    // Upload the fresh layered bitmap and geometry via UpdateLayeredWindow BEFORE revealing
+    // the HWND so DWM never flashes stale pixels from a previous lookup.
     visible_ = true;
-    notifyStateChanged(true);
     renderFrame();
+    SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    notifyStateChanged(true);
     startAnimTimer();
 }
 
@@ -268,7 +266,7 @@ bool PopupWindow::advanceParagraphReveal(float dt) {
     const size_t remCps = countUtf8CodepointsRange(paraReceivedUtf8_, paraDisplayedUtf8_.size());
     if (remCps == 0) {
         paraDisplayedUtf8_ = paraReceivedUtf8_;
-        buildParagraphLayouts();
+        updateParagraphBodyLayout();
         updateParagraphHeightTarget();
         return true;
     }
@@ -285,7 +283,7 @@ bool PopupWindow::advanceParagraphReveal(float dt) {
     size_t nextEnd = advanceUtf8ByCodepoints(paraReceivedUtf8_, paraDisplayedUtf8_.size(), stepCps);
     if (nextEnd > paraDisplayedUtf8_.size()) {
         paraDisplayedUtf8_.assign(paraReceivedUtf8_, 0, nextEnd);
-        buildParagraphLayouts();
+        updateParagraphBodyLayout();
         updateParagraphHeightTarget();
         return true;
     }
@@ -642,7 +640,7 @@ void PopupWindow::finishAnimationsNow() {
     fadeAlpha_ = 1.0f;
     if (paragraphMode_ && paraDisplayedUtf8_.size() < paraReceivedUtf8_.size()) {
         paraDisplayedUtf8_ = paraReceivedUtf8_;
-        buildParagraphLayouts();
+        updateParagraphBodyLayout();
         updateParagraphHeightTarget();
     }
     if (animatingHeight_ || streamingHeightLerp_) {
@@ -700,7 +698,8 @@ void PopupWindow::startAnimTimer() {
         if (vsyncReady_) {
             vsyncPacer_.setActive(true);
         } else {
-            SetTimer(hwnd_, kAnimTimerId, 4, nullptr);
+            const UINT fbMs = static_cast<UINT>(std::max(1, 1000 / std::max(30, vsyncPacer_.refreshHz())));
+            SetTimer(hwnd_, kAnimTimerId, fbMs, nullptr);
         }
         animTimerRunning_ = true;
     }
@@ -768,7 +767,7 @@ void PopupWindow::updateHoverStateAtClientPt(int clientX, int clientY, bool sche
 
 void PopupWindow::tickAnimation() {
     auto now = std::chrono::steady_clock::now();
-    float dt = std::max(0.001f, std::min(0.05f, std::chrono::duration<float>(now - lastTick_).count()));
+    float dt = std::max(0.0005f, std::min(0.05f, std::chrono::duration<float>(now - lastTick_).count()));
     lastTick_ = now;
     bool keepRunning = false;
 

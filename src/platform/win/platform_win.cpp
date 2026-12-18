@@ -176,24 +176,29 @@ std::vector<std::string> detectSystemNpuDevices() {
 }
 
 bool hasPrecisionTouchpadRawInput() {
-    UINT numDevices = 0;
-    if (GetRawInputDeviceList(nullptr, &numDevices, sizeof(RAWINPUTDEVICELIST)) == 0 && numDevices > 0) {
-        std::vector<RAWINPUTDEVICELIST> list(numDevices);
-        if (GetRawInputDeviceList(list.data(), &numDevices, sizeof(RAWINPUTDEVICELIST)) != static_cast<UINT>(-1)) {
-            for (UINT i = 0; i < numDevices; ++i) {
-                if (list[i].dwType != RIM_TYPEHID) continue;
-                RID_DEVICE_INFO info{};
-                info.cbSize = sizeof(info);
-                UINT cb = sizeof(info);
-                if (GetRawInputDeviceInfoW(list[i].hDevice, RIDI_DEVICEINFO, &info, &cb) != static_cast<UINT>(-1) &&
-                    info.dwType == RIM_TYPEHID &&
-                    info.hid.usUsagePage == 0x0D && info.hid.usUsage == 0x05) {
-                    return true;
+    static std::once_flag sOnce;
+    static bool sHasPtp = false;
+    std::call_once(sOnce, []() {
+        UINT numDevices = 0;
+        if (GetRawInputDeviceList(nullptr, &numDevices, sizeof(RAWINPUTDEVICELIST)) == 0 && numDevices > 0) {
+            std::vector<RAWINPUTDEVICELIST> list(numDevices);
+            if (GetRawInputDeviceList(list.data(), &numDevices, sizeof(RAWINPUTDEVICELIST)) != static_cast<UINT>(-1)) {
+                for (UINT i = 0; i < numDevices; ++i) {
+                    if (list[i].dwType != RIM_TYPEHID) continue;
+                    RID_DEVICE_INFO info{};
+                    info.cbSize = sizeof(info);
+                    UINT cb = sizeof(info);
+                    if (GetRawInputDeviceInfoW(list[i].hDevice, RIDI_DEVICEINFO, &info, &cb) != static_cast<UINT>(-1) &&
+                        info.dwType == RIM_TYPEHID &&
+                        info.hid.usUsagePage == 0x0D && info.hid.usUsage == 0x05) {
+                        sHasPtp = true;
+                        return;
+                    }
                 }
             }
         }
-    }
-    return false;
+    });
+    return sHasPtp;
 }
 
 bool hasLegacyTouchpadCached() {

@@ -1,5 +1,5 @@
 #include "caption/realtime_caption_session.h"
-#include "ai/ai_internal.h"
+#include "ai/ai_chat_transport.h"
 #include "common/json_lite.h"
 #include "common/utf8.h"
 
@@ -65,7 +65,8 @@ std::string buildOpenAiRealtimeWsUrl(const std::string& endpoint) {
 std::string buildGeminiLiveSetupJson(const std::string& modelName,
                                      bool isDedicatedTranscribe,
                                      bool minimalSetup,
-                                     const std::string& resumptionHandle) {
+                                     const std::string& resumptionHandle,
+                                     const std::string& promptHint) {
     JsonValue setup = JsonValue::object();
     setup["model"] = normalizeGeminiModelPath(modelName);
 
@@ -78,8 +79,13 @@ std::string buildGeminiLiveSetupJson(const std::string& modelName,
     setup["inputAudioTranscription"] = JsonValue::object();
 
     if (!isDedicatedTranscribe) {
+        std::string sysTxt = "You are a silent passive speech transcriber. Listen silently and never speak or reply.";
+        const std::string cleanHint = trimAscii(truncateUtf8Bytes(trimAscii(promptHint), 200));
+        if (!cleanHint.empty()) {
+            sysTxt += " Domain vocabulary (use only when actually heard in audio): " + cleanHint;
+        }
         JsonValue sysPart = JsonValue::object();
-        sysPart["text"] = "You are a silent passive speech transcriber. Listen silently and never speak or reply.";
+        sysPart["text"] = std::move(sysTxt);
         JsonValue sysParts = JsonValue::array();
         sysParts.push_back(std::move(sysPart));
         JsonValue sysInst = JsonValue::object();
@@ -182,13 +188,19 @@ bool parseGeminiLiveServerMessage(const std::string& jsonText, GeminiLiveServerE
     return true;
 }
 
-std::string buildOpenAiRealtimeSetupJson(const std::string& modelName, bool useServerVad) {
+std::string buildOpenAiRealtimeSetupJson(const std::string& modelName,
+                                         bool useServerVad,
+                                         const std::string& promptHint) {
     JsonValue fmt = JsonValue::object();
     fmt["type"] = "audio/pcm";
     fmt["rate"] = 24000;
 
     JsonValue trans = JsonValue::object();
     trans["model"] = modelName.empty() ? "gpt-live-transcribe" : modelName;
+    const std::string cleanHint = trimAscii(truncateUtf8Bytes(trimAscii(promptHint), 220));
+    if (!cleanHint.empty()) {
+        trans["prompt"] = cleanHint;
+    }
 
     JsonValue input = JsonValue::object();
     input["format"] = std::move(fmt);
@@ -284,6 +296,16 @@ void Upsampler16kTo24k::process(const int16_t* in16k, size_t count, std::vector<
         pendingOdd = in16k[idx];
         hasPendingOdd = true;
     }
+}
+
+void Upsampler16kTo24k::flushTail(std::vector<int16_t>& out24k) {
+    out24k.clear();
+    if (hasPendingOdd) {
+        const int16_t pair[2] = { pendingOdd, pendingOdd };
+        hasPendingOdd = false;
+        process(pair, 2, out24k);
+    }
+    reset();
 }
 
 } // namespace hoverdict

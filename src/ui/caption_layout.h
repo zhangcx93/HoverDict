@@ -1,7 +1,7 @@
 #pragma once
 
 #include "audio/audio_capture.h"
-#include "caption/caption_orchestrator.h"
+#include "caption/caption_types.h"
 #include "common/i18n.h"
 #include "common/types.h"
 #include "ui/theme_tokens.h"
@@ -26,10 +26,14 @@ inline constexpr int kCaptionMinFontSizePt     = 13;
 inline constexpr int kCaptionMaxFontSizePt     = 34;
 inline constexpr int kCaptionDefaultFontSizePt = 17;
 
-inline constexpr float kCaptionHeaderLaneDip   = 30.0f;
-inline constexpr float kCaptionPadXDip         = 18.0f;
-inline constexpr float kCaptionPadBottomDip    = 12.0f;
-inline constexpr float kCaptionResizeGripDip   = 7.0f;
+inline constexpr float kCaptionHeaderLaneDip      = 30.0f;
+inline constexpr float kCaptionPadXDip            = 18.0f;
+inline constexpr float kCaptionPadBottomDip       = 12.0f;
+inline constexpr float kCaptionResizeGripDip      = 7.0f;
+inline constexpr float kCaptionSegmentLineGapDip  = 2.0f;
+inline constexpr float kCaptionSegmentBlockGapDip = 9.0f;
+inline constexpr float kCaptionFeedTopPadDip      = 2.0f;
+inline constexpr size_t kCaptionMaxFeedSegments   = 80;
 
 struct CaptionToolbarLabels {
     std::string pausedBadge;
@@ -90,6 +94,25 @@ enum class CaptionControlHit : uint8_t {
     JumpLivePill
 };
 
+enum class CaptionDragKind : uint8_t {
+    None = 0,
+    MoveWindow,
+    ResizeL, ResizeR, ResizeT, ResizeB,
+    ResizeTL, ResizeTR, ResizeBL, ResizeBR
+};
+
+CaptionDragKind hitTestCaptionResizeGripDip(float xDip,
+                                            float yDip,
+                                            float widthDip,
+                                            float heightDip,
+                                            bool locked);
+
+RectI computeCaptionDraggedRect(CaptionDragKind kind,
+                                const RectI& startRectPx,
+                                int dxPx,
+                                int dyPx,
+                                float dpiScale = 1.0f);
+
 struct CaptionWordHitSpan {
     bool found = false;
     std::string word;
@@ -146,6 +169,21 @@ struct CaptionTransStyle {
 // Resolves user-configured Transparent Mode subtitle font color & background style presets.
 CaptionTransStyle resolveCaptionTransStyle(const std::string& fontColorKey,
                                            const std::string& bgStyleKey);
+
+struct CaptionSegmentDisplayLines {
+    std::string originalText;
+    std::string translationText;
+    // True only when Original is the sole permanent row for this segment (OriginalOnly, or
+    // Bilingual + confirmed sameLanguage). Never flips true transiently during the async gap
+    // after ASR commit (!seg.streaming) while translation tokens are still in flight.
+    bool origIsPrimary = false;
+};
+
+CaptionSegmentDisplayLines resolveCaptionSegmentDisplayLines(
+    CaptionDisplayMode mode,
+    const CaptionSegment& seg,
+    const std::string& animatedOriginal,
+    const std::string& animatedTranslation);
 
 // Converts UTF-8 string to UTF-16 (`std::u16string`) with parallel byte-offset table (`utf16ToUtf8Byte` of size `u16.size() + 1`).
 std::u16string utf8ToUtf16WithOffsets(const std::string& utf8,

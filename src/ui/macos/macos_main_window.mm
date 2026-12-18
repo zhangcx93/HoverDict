@@ -350,8 +350,8 @@ struct MacHistoryPillEntry {
     CGFloat _deleteAlpha;
 
     NSTimer* _revealDelayTimer;
-    NSTimer* _fadeTimer;
-    NSTimeInterval _fadeStartTime;
+    hoverdict::macui::MacDisplayFramePacer _fadePacer;
+    CFTimeInterval _fadeStartTime;
 
     BOOL _mouseDownActive;
     BOOL _didDrag;
@@ -397,10 +397,7 @@ struct MacHistoryPillEntry {
         [_revealDelayTimer invalidate];
         _revealDelayTimer = nil;
     }
-    if (_fadeTimer) {
-        [_fadeTimer invalidate];
-        _fadeTimer = nil;
-    }
+    _fadePacer.stop();
 }
 
 - (CGRect)pillRectAtIndex:(int)idx {
@@ -551,27 +548,25 @@ struct MacHistoryPillEntry {
         s->_deleteRevealed = YES;
         CGRect r = [s pillRectAtIndex:idx];
         s->_deleteHovered = CGRectContainsPoint([s deleteRectForPillRect:r], NSPointToCGPoint(pt));
-        s->_fadeStartTime = [NSDate timeIntervalSinceReferenceDate];
+        s->_fadeStartTime = CACurrentMediaTime();
         s->_deleteAlpha = 0.08;
         [s setNeedsDisplay:YES];
 
-        s->_fadeTimer = [NSTimer scheduledTimerWithTimeInterval:(1.0 / 60.0) repeats:YES block:^(NSTimer* ft) {
+        s->_fadePacer.start(s.window, [weakSelf, targetId]() {
             HoverDictHistoryRailView* fs = weakSelf;
-            if (!fs || !fs->_deleteRevealed || fs->_hoveredEntryId != targetId) {
-                [ft invalidate];
-                if (fs && fs->_fadeTimer == ft) fs->_fadeTimer = nil;
+            if (!fs) return;
+            if (!fs->_deleteRevealed || fs->_hoveredEntryId != targetId) {
+                fs->_fadePacer.stop();
                 return;
             }
-            CGFloat elapsed = static_cast<CGFloat>([NSDate timeIntervalSinceReferenceDate] - fs->_fadeStartTime);
+            CGFloat elapsed = static_cast<CGFloat>(CACurrentMediaTime() - fs->_fadeStartTime);
             CGFloat t = std::clamp<CGFloat>(elapsed / 0.11, 0.0, 1.0);
             fs->_deleteAlpha = 1.0 - (1.0 - t) * (1.0 - t);
             [fs setNeedsDisplay:YES];
             if (t >= 1.0) {
-                [ft invalidate];
-                if (fs->_fadeTimer == ft) fs->_fadeTimer = nil;
+                fs->_fadePacer.stop();
             }
-        }];
-        [[NSRunLoop mainRunLoop] addTimer:s->_fadeTimer forMode:NSRunLoopCommonModes];
+        });
     }];
     [[NSRunLoop mainRunLoop] addTimer:_revealDelayTimer forMode:NSRunLoopCommonModes];
 }

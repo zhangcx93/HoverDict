@@ -19,8 +19,7 @@ namespace hoverdict {
 namespace {
 
 constexpr wchar_t kOnbClassName[] = L"HoverDict_OnboardingWnd";
-constexpr UINT WM_APP_ONB_DICT_PROGRESS = WM_APP + 141;
-constexpr UINT WM_APP_ONB_MODEL_PROGRESS = WM_APP + 142;
+constexpr UINT WM_APP_ONB_ASYNC = WM_APP + 141;
 constexpr float kTitleBarH = ui::kTitleBarH;
 constexpr float kStepperH = 52.0f;
 constexpr float kFooterH = ui::kFooterH;
@@ -28,7 +27,10 @@ constexpr float kFooterH = ui::kFooterH;
 } // namespace
 
 OnboardingWindow::OnboardingWindow() = default;
-OnboardingWindow::~OnboardingWindow() { close(); }
+OnboardingWindow::~OnboardingWindow() {
+    close();
+    asyncTasks_.joinAll();
+}
 
 bool OnboardingWindow::isHov(HitKind k, int idx, const std::string& id) const {
     return hoverKind_ == k && hoverIndex_ == idx && hoverId_ == id;
@@ -57,8 +59,10 @@ bool OnboardingWindow::show(HINSTANCE hInst, const AppConfig& currentCfg,
     step_ = 0;
     scrollY_ = 0.0f;
     statusNotice_.clear();
+    installedModels_.clear();
+    installedDictIds_.clear();
+    discoveredDictPaths_.clear();
 
-    refreshInstalledModels();
     if (dictDownloader_) dictDlSnap_ = dictDownloader_->downloadState();
     if (modelManager_) modelDlSnap_ = modelManager_->downloadState();
     if (!surf_.init(uiLang_)) {
@@ -66,6 +70,8 @@ bool OnboardingWindow::show(HINSTANCE hInst, const AppConfig& currentCfg,
         return false;
     }
     surf_.setUiLanguage(uiLang_);
+    mailbox_ = std::make_shared<settings_ui::AsyncMailbox<AsyncMsg>>(WM_APP_ONB_ASYNC);
+    refreshInstalledAssetsAsync();
 
     WNDCLASSEXW wc{ sizeof(wc), 0,
                     ui::windowThunk<OnboardingWindow, &OnboardingWindow::hwnd_, &OnboardingWindow::handleMessage>,
@@ -91,12 +97,18 @@ bool OnboardingWindow::show(HINSTANCE hInst, const AppConfig& currentCfg,
     appIcons_.applyTo(hwnd_);
     ui::applyWindowTheme(hwnd_, dark_);
 
+    if (mailbox_) mailbox_->attach(hwnd_);
     rebindDictDownloaderObserver();
-    if (modelManager_) {
+    if (modelManager_ && mailbox_) {
         if (modelObsToken_ != 0) modelManager_->removeProgressObserver(modelObsToken_);
-        HWND target = hwnd_;
-        modelObsToken_ = modelManager_->addProgressObserver([target](const DownloadStateSnapshot&) {
-            if (IsWindow(target)) PostMessageW(target, WM_APP_ONB_MODEL_PROGRESS, 0, 0);
+        auto mb = mailbox_;
+        modelObsToken_ = modelManager_->addProgressObserver([mb](const DownloadStateSnapshot& snap) {
+            AsyncMsg m;
+            m.type = AsyncMsg::Type::ModelProgress;
+            m.modelSnap = snap;
+            mb->postCoalesced(std::move(m), [&](const AsyncMsg& prev) {
+                return prev.type == AsyncMsg::Type::ModelProgress && prev.modelSnap.active && snap.active;
+            });
         });
     }
 
@@ -107,7 +119,11 @@ bool OnboardingWindow::show(HINSTANCE hInst, const AppConfig& currentCfg,
 }
 
 void OnboardingWindow::close() {
-    if (dictDlg_) { dictDlg_->close(); dictDlg_.reset(); }
+    if (dictDlg_) {
+        dictDlg_->close();
+        asyncTasks_.adoptFrom(dictDlg_->taskGroup());
+        dictDlg_.reset();
+    }
     if (dictDownloader_ && dictObsToken_ != 0) {
         dictDownloader_->removeProgressObserver(dictObsToken_);
         dictObsToken_ = 0;
@@ -116,6 +132,8 @@ void OnboardingWindow::close() {
         modelManager_->removeProgressObserver(modelObsToken_);
         modelObsToken_ = 0;
     }
+    if (mailbox_) { mailbox_->cancel(); mailbox_.reset(); }
+    asyncTasks_.reapFinished();
     if (hwnd_ && IsWindow(hwnd_)) DestroyWindow(hwnd_);
     hwnd_ = nullptr;
     appIcons_.reset();
@@ -128,16 +146,26 @@ void OnboardingWindow::rebindDictDownloaderObserver() {
         dictDownloader_->removeProgressObserver(dictObsToken_);
         dictObsToken_ = 0;
     }
-    if (!hwnd_) return;
-    HWND target = hwnd_;
-    dictObsToken_ = dictDownloader_->addProgressObserver([target](const DictDownloadSnapshot&) {
-        if (IsWindow(target)) PostMessageW(target, WM_APP_ONB_DICT_PROGRESS, 0, 0);
+    if (!mailbox_) return;
+    auto mb = mailbox_;
+    dictObsToken_ = dictDownloader_->addProgressObserver([mb](const DictDownloadSnapshot& snap) {
+        AsyncMsg m;
+        m.type = AsyncMsg::Type::DictProgress;
+        m.dictSnap = snap;
+        mb->postCoalesced(std::move(m), [&](const AsyncMsg& prev) {
+            return prev.type == AsyncMsg::Type::DictProgress && prev.dictSnap.active && snap.active;
+        });
     });
 }
 
 void OnboardingWindow::openDictCatalogDialog() {
     if (!hwnd_ || !dictDownloader_) return;
     if (dictDlg_ && dictDlg_->isOpen()) { SetForegroundWindow(dictDlg_->hwnd()); return; }
+    if (dictDlg_) {
+        dictDlg_->close();
+        asyncTasks_.adoptFrom(dictDlg_->taskGroup());
+        dictDlg_.reset();
+    }
 
     std::string initSrc = workingCfg_.sourceLanguages.empty() ? "en" : normalizeSourceLanguageCode(workingCfg_.sourceLanguages[0]);
     std::string initTgt = targetLanguageNameToShortCode(workingCfg_.targetLanguage);
@@ -149,12 +177,14 @@ void OnboardingWindow::openDictCatalogDialog() {
             if (!storedPath.empty()) {
                 addDictPathUnique(storedPath);
                 statusNotice_ = L"\x2713 " + utf8ToWide(storedPath);
+                refreshInstalledAssetsAsync();
             }
             if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
         },
         [this]() {
             rebindDictDownloaderObserver();
             if (dictDownloader_) dictDlSnap_ = dictDownloader_->downloadState();
+            refreshInstalledAssetsAsync();
             if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
         });
 }
@@ -166,8 +196,57 @@ void OnboardingWindow::setStep(int step) {
     if (hwnd_ && IsWindow(hwnd_)) { InvalidateRect(hwnd_, nullptr, FALSE); UpdateWindow(hwnd_); }
 }
 
-void OnboardingWindow::refreshInstalledModels() {
-    installedModels_ = modelManager_ ? modelManager_->scanInstalledModels() : std::vector<InstalledModel>{};
+void OnboardingWindow::refreshInstalledAssetsAsync() {
+    auto mb = mailbox_;
+    if (!mb) return;
+    ModelManager* mgr = modelManager_;
+    DictDownloader* dl = dictDownloader_;
+    std::vector<std::string> existingSnap = workingCfg_.dictionaries;
+    asyncTasks_.spawn([mb, mgr, dl, existingSnap = std::move(existingSnap)]() {
+        auto mScan = settings_ui::scanModelsOnWorker(mgr, false);
+        auto dScan = settings_ui::scanInstalledDictsOnWorker(dl, getOfficialDictCatalog(), existingSnap);
+        if (mb->isCancelled()) return;
+        AsyncMsg m;
+        m.type = AsyncMsg::Type::StorageScan;
+        m.models = std::move(mScan.models);
+        m.installedDictIds = std::move(dScan.installedSpecIds);
+        m.discoveredDictPaths = std::move(dScan.installedPaths);
+        mb->post(std::move(m));
+    });
+}
+
+void OnboardingWindow::drainAsyncMailbox() {
+    if (!mailbox_) return;
+    auto batch = mailbox_->drain();
+    for (auto& m : batch) {
+        if (m.type == AsyncMsg::Type::StorageScan) {
+            installedModels_ = std::move(m.models);
+            installedDictIds_ = std::move(m.installedDictIds);
+            discoveredDictPaths_ = std::move(m.discoveredDictPaths);
+            if (modelDlSnap_.finished && modelDlSnap_.ok) {
+                for (const auto& inst : installedModels_) {
+                    if (inst.id == modelDlSnap_.modelId && inst.hasVision()) {
+                        ModelManager::applyLocalModelSelection(workingCfg_, &inst, nullptr);
+                        break;
+                    }
+                }
+            }
+        } else if (m.type == AsyncMsg::Type::DictProgress) {
+            dictDlSnap_ = std::move(m.dictSnap);
+            if (dictDlSnap_.finished && dictDlSnap_.ok) {
+                if (!dictDlSnap_.installedPath.empty()) addDictPathUnique(dictDlSnap_.installedPath);
+                if (!dictDlSnap_.dictId.empty()) installedDictIds_.insert(dictDlSnap_.dictId);
+                refreshInstalledAssetsAsync();
+            }
+        } else if (m.type == AsyncMsg::Type::ModelProgress) {
+            modelDlSnap_ = std::move(m.modelSnap);
+            if (modelDlSnap_.finished && modelDlSnap_.ok) {
+                refreshInstalledAssetsAsync();
+            }
+        }
+    }
+    asyncTasks_.reapFinished();
+    if (!batch.empty() && hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
 bool OnboardingWindow::isSourceLangSelected(const std::string& code) const {
@@ -199,12 +278,14 @@ void OnboardingWindow::addDictPathUnique(const std::string& storedPath) {
 }
 
 bool OnboardingWindow::isDictConfiguredOrInstalled(const OfficialDictSpec& spec) const {
-    if (dictDownloader_ && !dictDownloader_->findInstalledPath(spec).empty()) return true;
+    if (installedDictIds_.find(spec.id) != installedDictIds_.end()) return true;
     std::string hintLow = toLowerAscii(spec.installedHintRelPath);
-    for (const auto& d : workingCfg_.dictionaries) {
-        std::string dn = toLowerAscii(d);
-        std::replace(dn.begin(), dn.end(), '\\', '/');
-        if (dn.find(hintLow) != std::string::npos) return true;
+    if (!hintLow.empty()) {
+        for (const auto& d : workingCfg_.dictionaries) {
+            std::string dn = toLowerAscii(d);
+            std::replace(dn.begin(), dn.end(), '\\', '/');
+            if (dn.find(hintLow) != std::string::npos) return true;
+        }
     }
     return false;
 }
@@ -221,17 +302,14 @@ void OnboardingWindow::finishWizard(bool openSettingsAfter) {
     workingCfg_.onboardingCompleted = true;
 
     if (modelManager_ && workingCfg_.ai.effectiveProvider() == AiProvider::BuiltinLocal) {
-        refreshInstalledModels();
         if (modelManager_->matchActiveVisionId(workingCfg_, installedModels_).empty()) {
             for (const auto& m : installedModels_) {
                 if (m.hasVision()) { ModelManager::applyLocalModelSelection(workingCfg_, &m, nullptr); break; }
             }
         }
     }
-    if (dictDownloader_) {
-        for (const auto& spec : getOfficialDictCatalog()) {
-            if (std::string p = dictDownloader_->findInstalledPath(spec); !p.empty()) addDictPathUnique(p);
-        }
+    for (const auto& p : discoveredDictPaths_) {
+        addDictPathUnique(p);
     }
 
     auto cb = std::move(onComplete_);
@@ -268,8 +346,13 @@ bool OnboardingWindow::saveSnapshotPng(const std::wstring& path) {
 
     render(dib.dc());
 
+    const auto* src = static_cast<const uint8_t*>(dib.bits());
+    const size_t srcStride = dib.strideBytes();
     std::vector<uint8_t> bgra(static_cast<size_t>(w) * h * 4);
-    std::memcpy(bgra.data(), dib.bits(), bgra.size());
+    for (int y = 0; y < h; ++y) {
+        uint8_t* dstRow = bgra.data() + static_cast<size_t>(y) * w * 4;
+        std::memcpy(dstRow, src + static_cast<size_t>(y) * srcStride, static_cast<size_t>(w) * 4);
+    }
     for (size_t i = 3; i < bgra.size(); i += 4) bgra[i] = 255;
     return ui::saveBgraPng(path, bgra.data(), w, h);
 }
@@ -363,29 +446,8 @@ LRESULT OnboardingWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) 
             chrome_.attach(hwnd_);
             syncMetricsFromWindow();
             return 0;
-        case WM_APP_ONB_DICT_PROGRESS:
-            if (dictDownloader_) {
-                dictDlSnap_ = dictDownloader_->downloadState();
-                if (dictDlSnap_.finished && dictDlSnap_.ok && !dictDlSnap_.installedPath.empty()) {
-                    addDictPathUnique(dictDlSnap_.installedPath);
-                }
-                InvalidateRect(hwnd_, nullptr, FALSE);
-            }
-            return 0;
-        case WM_APP_ONB_MODEL_PROGRESS:
-            if (modelManager_) {
-                modelDlSnap_ = modelManager_->downloadState();
-                if (modelDlSnap_.finished && modelDlSnap_.ok) {
-                    refreshInstalledModels();
-                    for (const auto& m : installedModels_) {
-                        if (m.id == modelDlSnap_.modelId && m.hasVision()) {
-                            ModelManager::applyLocalModelSelection(workingCfg_, &m, nullptr);
-                            break;
-                        }
-                    }
-                }
-                InvalidateRect(hwnd_, nullptr, FALSE);
-            }
+        case WM_APP_ONB_ASYNC:
+            drainAsyncMailbox();
             return 0;
         case WM_ERASEBKGND: return 1;
         case WM_PAINT: {
@@ -410,12 +472,18 @@ LRESULT OnboardingWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) 
             return 0;
         case WM_MOUSEWHEEL:
             if (maxScrollY_ > 0.5f) {
-                scrollY_ = std::max(0.0f, std::min(maxScrollY_, scrollY_ - static_cast<float>(GET_WHEEL_DELTA_WPARAM(wParam)) * 0.4f));
-                InvalidateRect(hwnd_, nullptr, FALSE);
+                const float viewH = std::max(100.0f, clientH_ - (kTitleBarH + kStepperH) - kFooterH);
+                const float stepDip = platform::win32::querySystemWheelScrollDip(
+                    GET_WHEEL_DELTA_WPARAM(wParam), 22.0f, viewH);
+                float next = std::clamp(scrollY_ - stepDip, 0.0f, maxScrollY_);
+                if (std::fabs(next - scrollY_) > 0.2f) {
+                    scrollY_ = next;
+                    InvalidateRect(hwnd_, nullptr, FALSE);
+                }
             }
             return 0;
         case WM_MOUSEMOVE: {
-            chrome_.clearCaptionHover();
+            bool chromeDirty = chrome_.clearCaptionHover(false);
             if (!trackingMouse_) {
                 TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, hwnd_, 0 };
                 TrackMouseEvent(&tme);
@@ -427,13 +495,18 @@ LRESULT OnboardingWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) 
             int ni = hit ? hit->index : -1;
             std::string nid = hit ? hit->id : std::string{};
             int dropHov = (nk == HitKind::TargetLangItem) ? ni : -1;
-            if (nk != hoverKind_ || ni != hoverIndex_ || nid != hoverId_ || dropHov != targetDropHover_) {
+            if (chromeDirty || nk != hoverKind_ || ni != hoverIndex_ || nid != hoverId_ || dropHov != targetDropHover_) {
                 hoverKind_ = nk; hoverIndex_ = ni; hoverId_ = nid; targetDropHover_ = dropHov;
                 InvalidateRect(hwnd_, nullptr, FALSE);
             }
-            SetCursor(LoadCursorW(nullptr, nk != HitKind::None ? IDC_HAND : IDC_ARROW));
             return 0;
         }
+        case WM_SETCURSOR:
+            if (LOWORD(lParam) == HTCLIENT) {
+                SetCursor(LoadCursorW(nullptr, hoverKind_ != HitKind::None ? IDC_HAND : IDC_ARROW));
+                return TRUE;
+            }
+            break;
         case WM_MOUSELEAVE:
             trackingMouse_ = false;
             if (hoverKind_ != HitKind::None || targetDropHover_ != -1) {
@@ -469,6 +542,7 @@ LRESULT OnboardingWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) 
                 modelManager_->removeProgressObserver(modelObsToken_);
                 modelObsToken_ = 0;
             }
+            if (mailbox_) { mailbox_->cancel(); mailbox_.reset(); }
             hwnd_ = nullptr;
             return 0;
         default: break;

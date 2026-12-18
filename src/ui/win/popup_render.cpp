@@ -274,15 +274,13 @@ void PopupWindow::buildParagraphLayouts() {
     layParaTitle_.Reset();
     layParaProvider_.Reset();
     layParaCopy_.Reset();
-    layParaBody_.Reset();
-    layParaStatus_.Reset();
+    layParaCopied_.Reset();
     paraCopyBtn_ = {};
     pinBtn_ = {};
 
     IDWriteFactory* dw = surf_.dwrite();
     if (!dw) return;
     const float cardW = placement_.cardWidthDip;
-    const float contentW = std::max(160.0f, cardW - kPadX * 2.0f);
     float y = kPadTop - 2.0f;
 
     // Header: Title on left, optional Provider label + optional Copy pill + Pin button on right
@@ -298,8 +296,10 @@ void PopupWindow::buildParagraphLayouts() {
     rightEdge = pinBtn_.left - kPinGap;
 
     if (!paraReceivedUtf8_.empty()) {
-        std::wstring cpLbl = trW(uiLang_, copiedToastActive_ ? StrId::Copied : StrId::Copy);
+        std::wstring cpLbl = trW(uiLang_, StrId::Copy);
         dw->CreateTextLayout(cpLbl.c_str(), static_cast<UINT32>(cpLbl.size()), dictFmt_.badge.Get(), 80.0f, 18.0f, &layParaCopy_);
+        std::wstring cpdLbl = trW(uiLang_, StrId::Copied);
+        dw->CreateTextLayout(cpdLbl.c_str(), static_cast<UINT32>(cpdLbl.size()), dictFmt_.badge.Get(), 80.0f, 18.0f, &layParaCopied_);
         if (layParaCopy_) {
             DWRITE_TEXT_METRICS cm{};
             layParaCopy_->GetMetrics(&cm);
@@ -323,6 +323,23 @@ void PopupWindow::buildParagraphLayouts() {
     stickyHeaderH_ = y - 2.0f;
     paraBoxTopY_ = y;
 
+    updateParagraphBodyLayout();
+}
+
+void PopupWindow::updateParagraphBodyLayout() {
+    layParaBody_.Reset();
+    layParaStatus_.Reset();
+    hasParaCaret_ = false;
+    paraCaretX_ = paraCaretY_ = 0.0f;
+
+    IDWriteFactory* dw = surf_.dwrite();
+    if (!dw) return;
+    if (!layParaTitle_) {
+        buildParagraphLayouts();
+        return;
+    }
+
+    const float contentW = std::max(160.0f, placement_.cardWidthDip - kPadX * 2.0f);
     constexpr float kBoxPadX = 14.0f, kBoxPadY = 12.0f;
     const float innerW = std::max(120.0f, contentW - kBoxPadX * 2.0f);
     float innerY = kBoxPadY;
@@ -335,7 +352,18 @@ void PopupWindow::buildParagraphLayouts() {
                              paraBodyIsCjk ? dictFmt_.sentZh.Get() : dictFmt_.sentEn.Get(),
                              innerW, 4000.0f, &layParaBody_);
         DWRITE_TEXT_METRICS bm{};
-        if (layParaBody_) layParaBody_->GetMetrics(&bm);
+        if (layParaBody_) {
+            layParaBody_->GetMetrics(&bm);
+            if (!bodyW.empty()) {
+                FLOAT hx = 0.0f, hy = 0.0f;
+                DWRITE_HIT_TEST_METRICS hm{};
+                if (SUCCEEDED(layParaBody_->HitTestTextPosition(static_cast<UINT32>(bodyW.size() - 1), TRUE, &hx, &hy, &hm))) {
+                    hasParaCaret_ = true;
+                    paraCaretX_ = hx + 2.0f;
+                    paraCaretY_ = hy + std::max(1.0f, (hm.height - 14.5f) * 0.5f);
+                }
+            }
+        }
         innerY += std::max(paraBodyIsCjk ? kLineSentZh : kLineSentEn, bm.height);
     }
 
@@ -393,23 +421,15 @@ void PopupWindow::renderParagraphContent(ID2D1RenderTarget* rt, IDWriteFactory* 
         rt->DrawTextLayout(D2D1::Point2F(tx, paraBodyY_), layParaBody_.Get(), textPrimaryBr);
 
         // Live pulsing streaming caret at end of streamed text while model is generating
-        if (isStreamingParagraph()) {
-            std::wstring wideBody = utf8ToWide(paraDisplayedUtf8_);
-            if (!wideBody.empty()) {
-                UINT32 lastIdx = static_cast<UINT32>(wideBody.size() - 1);
-                FLOAT hx = 0.0f, hy = 0.0f;
-                DWRITE_HIT_TEST_METRICS hm{};
-                if (SUCCEEDED(layParaBody_->HitTestTextPosition(lastIdx, TRUE, &hx, &hy, &hm))) {
-                    float caretAlpha = 0.45f + 0.55f * (0.5f + 0.5f * std::sin(shimmerPhase_ * 6.28318f * 1.4f));
-                    ComPtr<ID2D1SolidColorBrush> caretBr;
-                    rt->CreateSolidColorBrush(ui::withAlpha(pal.accent, caretAlpha), &caretBr);
-                    float cx = tx + hx + 2.0f;
-                    float cyTop = paraBodyY_ + hy + std::max(1.0f, (hm.height - 14.5f) * 0.5f);
-                    rt->FillRoundedRectangle(
-                        D2D1::RoundedRect(D2D1::RectF(cx, cyTop, cx + 2.2f, cyTop + 14.5f), 1.1f, 1.1f),
-                        caretBr.Get());
-                }
-            }
+        if (isStreamingParagraph() && hasParaCaret_) {
+            float caretAlpha = 0.45f + 0.55f * (0.5f + 0.5f * std::sin(shimmerPhase_ * 6.28318f * 1.4f));
+            ComPtr<ID2D1SolidColorBrush> caretBr;
+            rt->CreateSolidColorBrush(ui::withAlpha(pal.accent, caretAlpha), &caretBr);
+            float cx = tx + paraCaretX_;
+            float cyTop = paraBodyY_ + paraCaretY_;
+            rt->FillRoundedRectangle(
+                D2D1::RoundedRect(D2D1::RectF(cx, cyTop, cx + 2.2f, cyTop + 14.5f), 1.1f, 1.1f),
+                caretBr.Get());
         }
     }
 
@@ -433,11 +453,8 @@ void PopupWindow::renderParagraphContent(ID2D1RenderTarget* rt, IDWriteFactory* 
     }
     const float copyRightEdge = !pinBtn_.empty() ? (pinBtn_.left - kPinGap) : (cardW - kPadX);
     if (!paraCopyBtn_.empty()) {
-        if (copiedToastActive_) {
-            std::wstring cp = trW(uiLang_, StrId::Copied);
-            ComPtr<IDWriteTextLayout> cpLay;
-            dw->CreateTextLayout(cp.c_str(), static_cast<UINT32>(cp.size()), dictFmt_.badge.Get(), 80.0f, 18.0f, &cpLay);
-            ui::drawRightAlignedPill(rt, cpLay.Get(), kFontBadge, copyRightEdge, paraHeaderMidY_, 19.0f, 6.0f,
+        if (copiedToastActive_ && layParaCopied_) {
+            ui::drawRightAlignedPill(rt, layParaCopied_.Get(), kFontBadge, copyRightEdge, paraHeaderMidY_, 19.0f, 6.0f,
                                      pal.accentSoft, pal.accentBorder, accentTextBr);
         } else if (layParaCopy_) {
             ui::drawRightAlignedPill(rt, layParaCopy_.Get(), kFontBadge, copyRightEdge, paraHeaderMidY_, 19.0f, 6.0f,
@@ -459,7 +476,7 @@ void PopupWindow::renderParagraphContent(ID2D1RenderTarget* rt, IDWriteFactory* 
 void PopupWindow::renderFrame(bool isRetry) {
     if (!hwnd_ || !visible_) return;
     if (!surf_.beginDraw(placement_.surfaceWidthPx, placement_.surfaceHeightPx,
-                         placement_.dpiScale, true, textRenderParams_.Get())) {
+                         placement_.dpiScale, true, textRenderParams_.Get(), true)) {
         return;
     }
 
@@ -508,7 +525,7 @@ void PopupWindow::renderFrame(bool isRetry) {
     ComPtr<ID2D1RoundedRectangleGeometry> clipGeo;
     surf_.factory()->CreateRoundedRectangleGeometry(cardRR, &clipGeo);
     if (!clipLayer_) rt->CreateLayer(&clipLayer_);
-    rt->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), clipGeo.Get()), clipLayer_.Get());
+    rt->PushLayer(D2D1::LayerParameters(cardRR.rect, clipGeo.Get()), clipLayer_.Get());
 
     if (paragraphMode_) {
         renderParagraphContent(rt, dw, pal, pad, cardTop, cardW, cardH,

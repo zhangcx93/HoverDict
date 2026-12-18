@@ -96,10 +96,12 @@ private:
     struct AsyncMsg {
         enum class Type {
             AutoDetectExternal, TestConn, HwProbe,
-            DownloadUpdate, DictDownloadUpdate, ModelDeleted, UpdateState
+            DownloadUpdate, DictDownloadUpdate, ModelDeleted, UpdateState, StorageScan
         } type = Type::TestConn;
 
         bool ok = false;
+        bool hasModelScan = false;
+        bool hasDictSizes = false;
         int connTarget = 0; // 0=builtin, 1=external, 2=cloud
         uint64_t reqGen = 0;
         std::string text;
@@ -109,6 +111,8 @@ private:
         DownloadStateSnapshot dlSnap;
         DictDownloadSnapshot dictDlSnap;
         UpdateSnapshot updateSnap;
+        settings_ui::InstalledModelScanResult modelScan;
+        std::unordered_map<std::string, uint64_t> dictSizes;
     };
 
     struct LayoutMetrics {
@@ -220,6 +224,12 @@ private:
     std::string describePipelineUtf8(const AppConfig& cfg, bool isDraft = false) const;
     std::string currentSelectedPipelineUtf8() const;
     bool hasPendingAiChanges() const;
+    void invalidateDirtyCache() { dirtyCacheValid_ = false; }
+    void ensureDirtyCache() const;
+    bool computeHasPendingAiChanges(const AppConfig& draft) const;
+    bool computeHasPendingChanges(const AppConfig& draft, bool pendingAi) const;
+    const std::wstring& savedPipelineSummaryW() const { ensureDirtyCache(); return cachedSavedPipelineW_; }
+    const std::wstring& selectedPipelineSummaryW() const { ensureDirtyCache(); return cachedSelectedPipelineW_; }
 
     // Background async operations (settings_async.cpp)
     void rebindModelManagerObserver();
@@ -227,6 +237,7 @@ private:
     void rebindUpdateManagerObserver();
     void detachAllObservers();
     void startHardwareProbe();
+    void startStorageScan(bool scanModels, bool scanDictSizes);
     void triggerExternalAutoDetect();
     void triggerProviderTestConnection();
     void drainAsyncMailbox();
@@ -294,6 +305,12 @@ private:
     int footerNoticeKind_ = 0;
     bool suppressEditChange_ = false;
     bool deletedActiveModel_ = false;
+    bool userPickedBuiltinModel_ = false;
+    mutable bool dirtyCacheValid_ = false;
+    mutable bool cachedHasPendingChanges_ = false;
+    mutable bool cachedHasPendingAiChanges_ = false;
+    mutable std::wstring cachedSelectedPipelineW_;
+    mutable std::wstring cachedSavedPipelineW_;
 
     bool dark_ = true;
     bool inDpiChange_ = false;

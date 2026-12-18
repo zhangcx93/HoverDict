@@ -62,9 +62,15 @@ void RealtimeCaptionSession::start(const RealtimeSessionConfig& cfg, RealtimeCap
     paused_.store(false, std::memory_order_release);
     connected_.store(false, std::memory_order_release);
     hearingSpeech_.store(false, std::memory_order_release);
+    const bool defaultManualCommit =
+        (cfg_.kind == RealtimeStreamKind::OpenAiRealtimeTranscribe) &&
+        (trimAscii(cfg_.modelOverride).empty() ||
+         toLowerAscii(cfg_.modelOverride).find("live-transcribe") != std::string::npos);
+    useManualCommit_.store(defaultManualCommit, std::memory_order_release);
     {
         std::lock_guard<std::mutex> lk(metaMu_);
         activeModelName_.clear();
+        promptHint_ = trimAscii(truncateUtf8Bytes(trimAscii(cfg_.initialPromptHint), 220));
     }
     {
         std::lock_guard<std::mutex> alk(audioMu_);
@@ -127,6 +133,8 @@ void RealtimeCaptionSession::pushPcm16(const int16_t* samples, size_t count) {
 
     std::vector<OutboundItem> toPush;
     bool nowHearing = false;
+    const bool oaiManual = (cfg_.kind == RealtimeStreamKind::OpenAiRealtimeTranscribe) &&
+                           useManualCommit_.load(std::memory_order_acquire);
 
     {
         std::lock_guard<std::mutex> alk(audioMu_);
@@ -175,7 +183,7 @@ void RealtimeCaptionSession::pushPcm16(const int16_t* samples, size_t count) {
                 toPush.push_back(std::move(it));
                 ++activeChunksSinceCommit_;
                 // Periodic commit during continuous fast speech (helps manual-commit OpenAI gpt-live-transcribe)
-                if (cfg_.kind == RealtimeStreamKind::OpenAiRealtimeTranscribe && activeChunksSinceCommit_ >= 65) {
+                if (oaiManual && activeChunksSinceCommit_ >= 65) {
                     OutboundItem fl;
                     fl.kind = OutboundItem::Kind::FlushEnd;
                     toPush.push_back(std::move(fl));
@@ -184,20 +192,32 @@ void RealtimeCaptionSession::pushPcm16(const int16_t* samples, size_t count) {
             } else if (streamAwake_) {
                 voiceStreakChunks_ = 0;
                 ++silentChunksSinceVoice_;
-                if (silentChunksSinceVoice_ <= 24) {
-                    // Stream trailing silence (up to 2.4s) so server-side VAD commits naturally.
+                if (oaiManual) {
+                    // OpenAI manual-commit (`turn_detection: null`): stream 400ms trailing room tone, commit
+                    // immediately (even for 100-200ms short replies like "Yes"/"OK"/"好" since 300ms pre-roll
+                    // is already buffered), and go idle WITHOUT uploading/force-committing 2.0s of pure silence!
+                    OutboundItem it;
+                    it.kind = OutboundItem::Kind::AudioPcm16k;
+                    it.pcm = chunk;
+                    toPush.push_back(std::move(it));
+                    if (silentChunksSinceVoice_ >= 4) {
+                        if (activeChunksSinceCommit_ >= 1) {
+                            OutboundItem fl;
+                            fl.kind = OutboundItem::Kind::FlushEnd;
+                            toPush.push_back(std::move(fl));
+                            activeChunksSinceCommit_ = 0;
+                        }
+                        streamAwake_ = false;
+                        preRoll_.clear();
+                        preRoll_.push_back(std::move(chunk));
+                    }
+                } else if (silentChunksSinceVoice_ <= 24) {
+                    // Server-VAD streams (Gemini Live / OpenAI server_vad): stream trailing silence (up to 2.4s)
+                    // so server-side activity detection commits naturally.
                     OutboundItem it;
                     it.kind = OutboundItem::Kind::AudioPcm16k;
                     it.pcm = std::move(chunk);
                     toPush.push_back(std::move(it));
-                    // For OpenAI manual-commit mode, commit promptly after 400ms silence
-                    if (cfg_.kind == RealtimeStreamKind::OpenAiRealtimeTranscribe &&
-                        silentChunksSinceVoice_ == 4 && activeChunksSinceCommit_ >= 3) {
-                        OutboundItem fl;
-                        fl.kind = OutboundItem::Kind::FlushEnd;
-                        toPush.push_back(std::move(fl));
-                        activeChunksSinceCommit_ = 0;
-                    }
                 } else {
                     // Prolonged silence (>2.4s): send explicit stream end flush and go zero-cost idle!
                     OutboundItem fl;
@@ -315,6 +335,38 @@ void RealtimeCaptionSession::flushActiveSpeech() {
         lastAudioEnqueueMs_ = platform::monotonicMs();
     }
     queueCv_.notify_one();
+}
+
+void RealtimeCaptionSession::updatePromptHint(const std::string& promptHint) {
+    const std::string clean = trimAscii(truncateUtf8Bytes(trimAscii(promptHint), 220));
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lk(metaMu_);
+        if (promptHint_ != clean) {
+            promptHint_ = clean;
+            changed = true;
+        }
+    }
+    if (!changed || !running_.load(std::memory_order_acquire) ||
+        stopRequested_.load(std::memory_order_acquire) ||
+        paused_.load(std::memory_order_acquire)) {
+        return;
+    }
+    // Live in-band prompt update for OpenAI Realtime transcription sessions (zero reconnect!)
+    if (cfg_.kind == RealtimeStreamKind::OpenAiRealtimeTranscribe &&
+        connected_.load(std::memory_order_acquire)) {
+        {
+            std::lock_guard<std::mutex> qlk(queueMu_);
+            sendQueue_.erase(std::remove_if(sendQueue_.begin(), sendQueue_.end(), [](const OutboundItem& it) {
+                return it.kind == OutboundItem::Kind::UpdatePrompt;
+            }), sendQueue_.end());
+            OutboundItem up;
+            up.kind = OutboundItem::Kind::UpdatePrompt;
+            up.promptHint = clean;
+            sendQueue_.push_back(std::move(up));
+        }
+        queueCv_.notify_one();
+    }
 }
 
 void RealtimeCaptionSession::flushFallbackAccumIfNeeded(bool force) {
@@ -499,6 +551,12 @@ bool RealtimeCaptionSession::connectAndSetup(platform::WebSocketClient& ws,
     platform::WebSocketConnectOptions wsOpts;
     wsOpts.connectTimeoutMs = 7000;
 
+    std::string curPromptHint;
+    {
+        std::lock_guard<std::mutex> mlk(metaMu_);
+        curPromptHint = promptHint_;
+    }
+
     std::string setupJson;
     if (cfg_.kind == RealtimeStreamKind::GeminiLiveTranscribe) {
         wsOpts.url = buildGeminiLiveWsUrl(cfg_.endpoint, cfg_.apiKey);
@@ -521,7 +579,8 @@ bool RealtimeCaptionSession::connectAndSetup(platform::WebSocketClient& ws,
             outIsDedicatedTranscribe = false;
             minimalSetup = true;
         }
-        setupJson = buildGeminiLiveSetupJson(outModelName, outIsDedicatedTranscribe, minimalSetup, resumptionHandle);
+        setupJson = buildGeminiLiveSetupJson(outModelName, outIsDedicatedTranscribe, minimalSetup,
+                                             resumptionHandle, curPromptHint);
     } else {
         wsOpts.url = buildOpenAiRealtimeWsUrl(cfg_.endpoint);
         if (!trimAscii(cfg_.apiKey).empty()) {
@@ -535,7 +594,7 @@ bool RealtimeCaptionSession::connectAndSetup(platform::WebSocketClient& ws,
             outModelName = "gpt-4o-mini-transcribe";
             outUseManualCommit = false;
         }
-        setupJson = buildOpenAiRealtimeSetupJson(outModelName, /*useServerVad=*/!outUseManualCommit);
+        setupJson = buildOpenAiRealtimeSetupJson(outModelName, /*useServerVad=*/!outUseManualCommit, curPromptHint);
     }
 
     {
@@ -633,6 +692,7 @@ void RealtimeCaptionSession::runLoop() {
     int preferredTier = 0;
     bool everEstablished = false;
     int consecutiveTransportFailures = 0;
+    int rapidDisconnectStreak = 0;
     Upsampler16kTo24k up24k;
     std::vector<int16_t> pcm24kBuf;
 
@@ -670,8 +730,36 @@ void RealtimeCaptionSession::runLoop() {
              !stopRequested_.load(std::memory_order_acquire) &&
              !paused_.load(std::memory_order_acquire); ++tier) {
             bool permReject = false;
-            const std::string useHandle = (tier == preferredTier) ? savedHandle : std::string{};
-            if (connectAndSetup(ws, tier, useHandle, modelName, isDedicatedTranscribe, useManualCommit,
+            std::string useHandle = (tier == preferredTier) ? savedHandle : std::string{};
+            if (!useHandle.empty()) {
+                if (connectAndSetup(ws, tier, useHandle, modelName, isDedicatedTranscribe, useManualCommit,
+                                    connectErr, permReject)) {
+                    preferredTier = tier;
+                    connectedOk = true;
+                    everEstablished = true;
+                    consecutiveTransportFailures = 0;
+                    allTiersPermRejected = false;
+                    break;
+                }
+                if (stopRequested_.load(std::memory_order_acquire) || paused_.load(std::memory_order_acquire)) break;
+                if (isAuthOrBillingFatalError(connectErr)) {
+                    fatalAuthErr = true;
+                    allTiersPermRejected = false;
+                    break;
+                }
+                // Expired/invalid sessionResumption handle must NOT permanently downgrade `preferredTier`!
+                // Clear the stale handle and retry the exact same tier cleanly once.
+                logInfo("RealtimeCaption: resumption handle rejected on tier " + std::to_string(tier) +
+                        " (" + connectErr + "); retrying fresh setup on same tier");
+                {
+                    std::lock_guard<std::mutex> wlk(wsEventMu_);
+                    resumptionHandle_.clear();
+                }
+                savedHandle.clear();
+                useHandle.clear();
+                permReject = false;
+            }
+            if (connectAndSetup(ws, tier, {}, modelName, isDedicatedTranscribe, useManualCommit,
                                 connectErr, permReject)) {
                 preferredTier = tier;
                 connectedOk = true;
@@ -689,7 +777,6 @@ void RealtimeCaptionSession::runLoop() {
                 break;
             }
             if (permReject) {
-                // Clear stale resumption handle when stepping to next tier
                 std::lock_guard<std::mutex> wlk(wsEventMu_);
                 resumptionHandle_.clear();
                 continue;
@@ -734,10 +821,12 @@ void RealtimeCaptionSession::runLoop() {
             std::lock_guard<std::mutex> mlk(metaMu_);
             activeModelName_ = modelName;
         }
+        useManualCommit_.store(useManualCommit, std::memory_order_release);
         connected_.store(true, std::memory_order_release);
         up24k.reset();
         const uint64_t sessionStartMs = platform::monotonicMs();
         uint64_t lastActivityMs = sessionStartMs;
+        bool plannedRolloverOrSleep = false;
         logInfo("RealtimeCaption: connected [" + modelName + "]");
 
         // Active full-duplex streaming pump: drains 100ms audio chunks immediately onto WebSocket!
@@ -750,6 +839,7 @@ void RealtimeCaptionSession::runLoop() {
                     needReconnect = true;
                 } else if (goAwayReceived_ && !hearingSpeech_.load(std::memory_order_acquire)) {
                     needReconnect = true;
+                    plannedRolloverOrSleep = true;
                 }
             }
 
@@ -761,6 +851,7 @@ void RealtimeCaptionSession::runLoop() {
                 (!hearingSpeech_.load(std::memory_order_acquire) || now - sessionStartMs >= 555000ULL)) {
                 logInfo("RealtimeCaption: proactive 8.5m session rollover");
                 needReconnect = true;
+                plannedRolloverOrSleep = true;
             }
 
             // Sleep idle socket cleanly after 55 seconds of pure silence (avoids server 120s idle timeout & saves cost)
@@ -769,6 +860,7 @@ void RealtimeCaptionSession::runLoop() {
                 std::lock_guard<std::mutex> qlk(queueMu_);
                 if (sendQueue_.empty()) {
                     needIdleSleep = true;
+                    plannedRolloverOrSleep = true;
                 }
             }
 
@@ -809,13 +901,30 @@ void RealtimeCaptionSession::runLoop() {
                     if (pcm24kBuf.empty()) continue;
                     frameJson = buildOpenAiRealtimeAudioAppendJson(pcm24kBuf.data(), pcm24kBuf.size());
                 }
+            } else if (item.kind == OutboundItem::Kind::UpdatePrompt) {
+                if (cfg_.kind == RealtimeStreamKind::OpenAiRealtimeTranscribe) {
+                    frameJson = buildOpenAiRealtimeSetupJson(modelName, /*useServerVad=*/!useManualCommit, item.promptHint);
+                } else {
+                    continue;
+                }
             } else {
                 if (cfg_.kind == RealtimeStreamKind::GeminiLiveTranscribe) {
                     frameJson = buildGeminiLiveAudioStreamEndJson();
-                } else if (useManualCommit) {
-                    frameJson = buildOpenAiRealtimeAudioCommitJson();
                 } else {
-                    continue; // Server VAD manages commits automatically
+                    up24k.flushTail(pcm24kBuf);
+                    if (!pcm24kBuf.empty()) {
+                        std::string tailErr;
+                        const std::string tailJson = buildOpenAiRealtimeAudioAppendJson(pcm24kBuf.data(), pcm24kBuf.size());
+                        if (!ws.sendText(tailJson, tailErr)) {
+                            logWarn("RealtimeCaption: send failed (" + tailErr + "); reconnecting");
+                            break;
+                        }
+                    }
+                    if (useManualCommit) {
+                        frameJson = buildOpenAiRealtimeAudioCommitJson();
+                    } else {
+                        continue; // Server VAD manages commits automatically
+                    }
                 }
             }
 
@@ -837,6 +946,21 @@ void RealtimeCaptionSession::runLoop() {
 
         if (stopRequested_.load(std::memory_order_acquire)) break;
         if (paused_.load(std::memory_order_acquire)) continue;
+
+        const uint64_t liveDurMs = platform::monotonicMs() - sessionStartMs;
+        if (!plannedRolloverOrSleep && liveDurMs < 4000ULL) {
+            ++rapidDisconnectStreak;
+            const uint64_t backoffMs = static_cast<uint64_t>(
+                std::min(3000, 300 * (1 << std::min(rapidDisconnectStreak - 1, 3))));
+            const uint64_t waitEnd = platform::monotonicMs() + backoffMs;
+            while (!stopRequested_.load(std::memory_order_acquire) &&
+                   !paused_.load(std::memory_order_acquire) &&
+                   platform::monotonicMs() < waitEnd) {
+                platform::sleepMs(25);
+            }
+        } else {
+            rapidDisconnectStreak = 0;
+        }
 
         // If closed due to unexpected disconnect while audio is still active, wake immediately to reconnect!
         {

@@ -30,6 +30,7 @@ struct ResolvedCaptionRoute {
     std::string primaryApiKey;
     std::string translateEndpoint;
     std::string translateModel;
+    std::string translateInterimModel; // Optional ultra-fast model for speculative live interim drafts
     std::string translateFallbackModel;
     std::string translateApiKey;
     bool translateIsDedicatedMt = false;
@@ -72,6 +73,8 @@ CaptionTurnOutcome executeCaptionChunk(const AppConfig& cfg,
                                        const std::atomic<bool>* cancelFlag,
                                        const std::string& activeSentenceDraft = {},
                                        const std::string& activeTranslationDraft = {},
-                                       bool skipStage2Translation = false);
+                                       bool skipStage2Translation = false,
+                                       const std::string& sceneContextBlock = {},
+                                       const std::string& asrContextHint = {});
 
 } // namespace hoverdict

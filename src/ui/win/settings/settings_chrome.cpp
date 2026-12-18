@@ -184,16 +184,19 @@ void SettingsWindow::handleDropdownPick(int idx) {
 
     if (kind == DropdownKind::VisionModel) {
         if (!it.id.empty()) {
+            userPickedBuiltinModel_ = true;
             selectedVisionId_ = it.id;
             if (selectedTranslateId_ == selectedVisionId_) selectedTranslateId_.clear();
             applyBuiltinSelectionToWorkingConfig();
             footerNotice_.clear();
         }
     } else if (kind == DropdownKind::TranslateModel) {
+        userPickedBuiltinModel_ = true;
         selectedTranslateId_ = it.id;
         applyBuiltinSelectionToWorkingConfig();
         footerNotice_.clear();
     } else if (kind == DropdownKind::SpeechModel) {
+        userPickedBuiltinModel_ = true;
         selectedSpeechId_ = it.id;
         workingCfg_.ai.activeSpeechModelId = selectedSpeechId_;
         footerNotice_.clear();
@@ -226,6 +229,7 @@ void SettingsWindow::handleDropdownPick(int idx) {
         }
     }
     dropdown_.close();
+    invalidateDirtyCache();
     relayoutAndRepaint();
 }
 
@@ -327,6 +331,7 @@ void SettingsWindow::positionNativeEdits() {
     bool cloudFastVis = cloudVis && cloudFastPipeline_;
     bool ttsCloudVis = (activeTab_ == Tab::Languages && ttsProviderIdx_ == 1);
 
+    editHost_.beginBatch();
     placeDoc(edHoldMs_,             genLay_.fHoldMs.control,              activeTab_ == Tab::General, 32.0f);
     placeDoc(edExtEndpoint_,        aiLay_.fExtEndpoint.control,          extVis);
     placeDoc(edExtModel_,           aiLay_.fExtModel.control,             extVis);
@@ -340,6 +345,7 @@ void SettingsWindow::positionNativeEdits() {
     placeDoc(edCloudDecisionModel_, aiLay_.fCloudDecisionModel.control,   cloudFastVis);
     placeDoc(edTtsCloudModel_,      langLay_.fTtsCloudModel.control,      ttsCloudVis);
     placeDoc(edTtsCloudVoice_,      langLay_.fTtsCloudVoice.control,      ttsCloudVis);
+    editHost_.endBatch();
 }
 
 // =============================================================================
@@ -351,7 +357,7 @@ void SettingsWindow::renderToDC(HDC targetDc) {
     RECT rc{};
     GetClientRect(hwnd_, &rc);
     int wPx = rc.right - rc.left, hPx = rc.bottom - rc.top;
-    if (wPx <= 0 || hPx <= 0 || !surface_.beginDraw(wPx, hPx, dpiScale_)) return;
+    if (wPx <= 0 || hPx <= 0 || !surface_.beginDraw(wPx, hPx, dpiScale_, false, nullptr, true)) return;
 
     const auto pal = ui::getPalette(dark_);
     ui::UiBrushes br;
@@ -460,7 +466,7 @@ void SettingsWindow::renderFooter(const ui::UiPainter& p, const LayoutMetrics& m
                             std::min(dlLines.line2.right, dlLines.line2.left + 260.0f), dlLines.line2.bottom }, pct);
     } else if (hasPendingAiChanges() || canSave) {
         std::wstring pendTxt = hasPendingAiChanges()
-            ? trFmtW(uiLang_, StrId::SetPendingFmt, utf8ToWide(currentSelectedPipelineUtf8()))
+            ? trFmtW(uiLang_, StrId::SetPendingFmt, selectedPipelineSummaryW())
             : trW(uiLang_, StrId::SetFooterDefaultTip);
         std::wstring unsavedLbl = trW(uiLang_, StrId::Unsaved);
         float pillW = p.measureBadgeW(unsavedLbl);
@@ -471,7 +477,7 @@ void SettingsWindow::renderFooter(const ui::UiPainter& p, const LayoutMetrics& m
     } else if (!footerNotice_.empty()) {
         p.drawVCentered(footerNotice_, ui::text::caption(), leftArea, noticeBrush(p, footerNoticeKind_));
     } else if (activeTab_ != Tab::AiSetup) {
-        p.drawVCentered(utf8ToWide(describePipelineUtf8(savedCfg_)), ui::text::caption(), leftArea, p.br.muted.Get());
+        p.drawVCentered(savedPipelineSummaryW(), ui::text::caption(), leftArea, p.br.muted.Get());
     } else {
         p.drawVCentered(trW(uiLang_, StrId::SetFooterDefaultTip), ui::text::caption(), leftArea, p.br.muted.Get());
     }

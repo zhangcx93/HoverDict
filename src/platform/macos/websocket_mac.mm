@@ -138,12 +138,19 @@ didOpenWithProtocol:(NSString*)protocol {
 
 - (void)URLSession:(NSURLSession*)session task:(NSURLSessionTask*)task didCompleteWithError:(NSError*)error {
     (void)session;
-    (void)task;
     if (!_shared) return;
     _shared->open.store(false, std::memory_order_release);
     std::string errMsg = (error && error.localizedDescription)
         ? std::string([error.localizedDescription UTF8String])
         : "WebSocket disconnected";
+    int httpStatus = 0;
+    if (task && task.response && [task.response isKindOfClass:[NSHTTPURLResponse class]]) {
+        httpStatus = static_cast<int>([(NSHTTPURLResponse*)task.response statusCode]);
+    }
+    if (httpStatus > 0 && httpStatus != 101) {
+        errMsg = "WebSocket upgrade rejected (HTTP " + std::to_string(httpStatus) + ")" +
+                 (errMsg.empty() ? std::string{} : (": " + errMsg));
+    }
     {
         std::lock_guard<std::mutex> lk(_shared->mu);
         if (!_shared->openResolved) {
@@ -188,8 +195,10 @@ struct WebSocketClient::Impl {
             }
             if (message) {
                 if (message.type == NSURLSessionWebSocketMessageTypeString && message.string) {
-                    const char* utf8 = [message.string UTF8String];
-                    if (utf8) st->notifyText(std::string(utf8));
+                    NSData* utf8Data = [message.string dataUsingEncoding:NSUTF8StringEncoding];
+                    if (utf8Data) {
+                        st->notifyText(std::string(static_cast<const char*>(utf8Data.bytes), utf8Data.length));
+                    }
                 } else if (message.type == NSURLSessionWebSocketMessageTypeData && message.data) {
                     st->notifyBinary(static_cast<const uint8_t*>(message.data.bytes), message.data.length);
                 }

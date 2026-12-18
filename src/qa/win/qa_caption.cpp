@@ -1,0 +1,354 @@
+#include "qa/win/qa_helpers.h"
+#include "platform/platform.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <string>
+
+namespace hoverdict {
+namespace qa {
+
+void runLiveCaptionQa(QaAppContext& ctx, Reporter& rep, const std::wstring& outDir) {
+    AppConfig capDark = ctx.cfg;
+    capDark.theme = "dark";
+    capDark.uiLanguage = "en";
+    capDark.captionWidth = 680;
+    capDark.captionHeight = 156;
+    capDark.captionFontSize = 17;
+    capDark.captionPosX = -100000;
+    capDark.captionPosY = -100000;
+    capDark.captionTransparent = false;
+    capDark.captionTransFontColor = "white";
+    capDark.captionTransBgStyle = "outline";
+
+    CaptionViewSnapshot snap2;
+    snap2.active = true;
+    snap2.paused = false;
+    snap2.source = AudioCaptureSource::System;
+    snap2.displayMode = CaptionDisplayMode::Bilingual;
+    snap2.meterLevel = 0.42f;
+    snap2.lastSpeechMs = platform::monotonicMs();
+    snap2.segments.push_back(CaptionSegment{
+        1,
+        "Official subtitles are often missing on live streams.",
+        "\xE7\x9B\xB4\xE6\x92\xAD\xE8\xA7\x86\xE9\xA2\x91\xE5\xBE\x80\xE5\xBE\x80\xE7\xBC\xBA\xE5\xB0\x91\xE5\xAE\x98\xE6\x96\xB9\xE5\xAD\x97\xE5\xB9\x95\xE3\x80\x82",
+        false, false, snap2.lastSpeechMs
+    });
+    snap2.segments.push_back(CaptionSegment{
+        2,
+        "The ephemeral beauty of cherry blossoms fades within days.",
+        "\xE6\xA8\xB1\xE8\x8A\xB1\xE8\xBD\xAC\xE7\x9E\xAC\xE5\x8D\xB3\xE9\x80\x9D\xE7\x9A\x84\xE7\xBE\x8E\xE5\x9C\xA8\xE5\x87\xA0\xE5\xA4\xA9\xE5\x86\x85\xE4\xBE\xBF\xE4\xBC\x9A\xE6\xB6\x88\xE9\x80\x9D\xE3\x80\x82",
+        true, false, snap2.lastSpeechMs
+    });
+
+    const auto tCapOpen0 = std::chrono::steady_clock::now();
+    ctx.captionWnd.show(capDark, snap2);
+    ctx.captionWnd.finishAnimationsNow();
+    const double capOpenMs = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - tCapOpen0).count();
+
+    const LONG_PTR exStyle = GetWindowLongPtrW(ctx.captionWnd.hwnd(), GWL_EXSTYLE);
+    const bool topmostNoActivate =
+        ctx.captionWnd.isVisible() &&
+        ((exStyle & WS_EX_TOPMOST) != 0) &&
+        ((exStyle & WS_EX_NOACTIVATE) != 0) &&
+        ((exStyle & WS_EX_LAYERED) != 0);
+
+    // End-to-end Win32 message click test on MainWindow [CC] button (WM_NCHITTEST + WM_LBUTTONDOWN/UP):
+    // verifies [CC] starts AND stops Live Caption without being swallowed as HTCAPTION!
+    ctx.captionWnd.hide();
+    ctx.caption.stopAsync();
+    const RectF ccDip = ctx.mainWnd.captionButtonRectDip();
+    const float mainSc = std::max(1.0f, ctx.mainWnd.dpiScale());
+    const int mainCcX = static_cast<int>(std::lround(((ccDip.left + ccDip.right) * 0.5f) * mainSc));
+    const int mainCcY = static_cast<int>(std::lround(((ccDip.top + ccDip.bottom) * 0.5f) * mainSc));
+    POINT mainCcScreen{ mainCcX, mainCcY };
+    ClientToScreen(ctx.mainWnd.hwnd(), &mainCcScreen);
+    const LPARAM mainCcLp = MAKELPARAM(mainCcX, mainCcY);
+    const LRESULT mainCcHit = SendMessageW(ctx.mainWnd.hwnd(), WM_NCHITTEST, 0, MAKELPARAM(mainCcScreen.x, mainCcScreen.y));
+    SendMessageW(ctx.mainWnd.hwnd(), WM_MOUSEMOVE, 0, mainCcLp);
+    SendMessageW(ctx.mainWnd.hwnd(), WM_LBUTTONDOWN, MK_LBUTTON, mainCcLp);
+    SendMessageW(ctx.mainWnd.hwnd(), WM_LBUTTONUP, 0, mainCcLp);
+    const bool mainCcClickStarted = ctx.captionWnd.isVisible() && ctx.mainWnd.isLiveCaptionActive();
+    SendMessageW(ctx.mainWnd.hwnd(), WM_LBUTTONDOWN, MK_LBUTTON, mainCcLp);
+    SendMessageW(ctx.mainWnd.hwnd(), WM_LBUTTONUP, 0, mainCcLp);
+    const bool mainCcBtnValid = (mainCcHit == HTCLIENT) && mainCcClickStarted &&
+                                !ctx.captionWnd.isVisible() && !ctx.mainWnd.isLiveCaptionActive();
+
+    ctx.captionWnd.show(capDark, snap2);
+    ctx.captionWnd.finishAnimationsNow();
+    const bool snap2SlotOk = ctx.captionWnd.saveSnapshotPng(outDir + L"\\qa_43_live_caption_2slot_dark.png", 0x141822);
+
+    const RectI wndR = ctx.captionWnd.windowScreenRect();
+    bool foundDirectWord = false;
+    OcrHit directHit{};
+    for (int sy = wndR.top + 32; sy < wndR.bottom - 10 && !foundDirectWord; sy += 6) {
+        for (int sx = wndR.left + 20; sx < wndR.right - 20; sx += 10) {
+            OcrHit cand{};
+            if (ctx.captionWnd.tryResolveWordAtScreenPoint(
+                    sx, sy, [&](const std::string& w) { return ctx.dictMgr.containsWord(w); }, cand) &&
+                cand.found && cand.word == "ephemeral") {
+                foundDirectWord = true; directHit = cand; break;
+            }
+        }
+    }
+
+    // Hover-lookup freeze holds visual display steady while new segment arrives, then catches up on unfreeze
+    ctx.captionWnd.setHoverLookupFreeze(true);
+    CaptionViewSnapshot snap3 = snap2;
+    snap3.segments.push_back(CaptionSegment{
+        3,
+        "Live streaming subtitles now float smoothly over video.",
+        "\xE5\xAE\x9E\xE6\x97\xB6\xE5\xAD\x97\xE5\xB9\x95\xE7\x8E\xB0\xE5\xB7\xB2\xE5\xB9\xB3\xE6\xBB\x91\xE6\xB5\xAE\xE4\xBA\x8E\xE8\xA7\x86\xE9\xA2\x91\xE4\xB9\x8B\xE4\xB8\x8A\xE3\x80\x82",
+        true, false, snap2.lastSpeechMs
+    });
+    ctx.captionWnd.applySnapshot(snap3);
+    OcrHit frozenCheck{};
+    const int midWordX = (directHit.wordRect.left + directHit.wordRect.right) / 2;
+    const int midWordY = (directHit.wordRect.top + directHit.wordRect.bottom) / 2;
+    const bool stayedFrozenOnWord = foundDirectWord &&
+        ctx.captionWnd.tryResolveWordAtScreenPoint(midWordX, midWordY, {}, frozenCheck) &&
+        frozenCheck.word == "ephemeral";
+    ctx.captionWnd.setHoverLookupFreeze(false);
+    ctx.captionWnd.finishAnimationsNow();
+
+    // Real Win32 mouse-click verification across EVERY CaptionWindow micro-toolbar control
+    auto clickCapDip = [&](const RectF& rDip) -> bool {
+        const float sc = std::max(1.0f, ctx.captionWnd.dpiScale());
+        const int cx = static_cast<int>(std::lround(((rDip.left + rDip.right) * 0.5f) * sc));
+        const int cy = static_cast<int>(std::lround(((rDip.top + rDip.bottom) * 0.5f) * sc));
+        POINT sp{ cx, cy }; ClientToScreen(ctx.captionWnd.hwnd(), &sp);
+        if (SendMessageW(ctx.captionWnd.hwnd(), WM_NCHITTEST, 0, MAKELPARAM(sp.x, sp.y)) != HTCLIENT) return false;
+        const LPARAM lp = MAKELPARAM(cx, cy);
+        SendMessageW(ctx.captionWnd.hwnd(), WM_MOUSEMOVE, 0, lp);
+        SendMessageW(ctx.captionWnd.hwnd(), WM_LBUTTONDOWN, MK_LBUTTON, lp);
+        SendMessageW(ctx.captionWnd.hwnd(), WM_LBUTTONUP, 0, lp);
+        return true;
+    };
+
+    const auto ch0 = ctx.captionWnd.chromeLayoutDip();
+    const bool pauseClickOk = clickCapDip(ch0.pauseBtnDip) && ctx.captionWnd.isPaused() &&
+                              clickCapDip(ctx.captionWnd.chromeLayoutDip().pauseBtnDip) && !ctx.captionWnd.isPaused();
+    // Capture toolbar-revealed dark snapshot so we can visually verify Pause + [System] + [Mic] buttons!
+    ctx.captionWnd.finishAnimationsNow();
+    (void)ctx.captionWnd.saveSnapshotPng(outDir + L"\\qa_43b_live_caption_toolbar_dark.png", 0x10141D);
+
+    // Two clean independent toggles: System -> click Mic -> Both -> click System -> Mic -> click Mic -> System
+    const bool srcClickOk = clickCapDip(ctx.captionWnd.chromeLayoutDip().sourceMicDip) &&
+                            ctx.captionWnd.currentSource() == AudioCaptureSource::Both &&
+                            clickCapDip(ctx.captionWnd.chromeLayoutDip().sourceSystemDip) &&
+                            ctx.captionWnd.currentSource() == AudioCaptureSource::Microphone &&
+                            clickCapDip(ctx.captionWnd.chromeLayoutDip().sourceMicDip) &&
+                            ctx.captionWnd.currentSource() == AudioCaptureSource::System;
+    const bool modeClickOk = clickCapDip(ctx.captionWnd.chromeLayoutDip().modeOrigDip) &&
+                             ctx.captionWnd.currentDisplayMode() == CaptionDisplayMode::OriginalOnly &&
+                             clickCapDip(ctx.captionWnd.chromeLayoutDip().modeTransDip) &&
+                             ctx.captionWnd.currentDisplayMode() == CaptionDisplayMode::TranslationOnly &&
+                             clickCapDip(ctx.captionWnd.chromeLayoutDip().modeBilingualDip) &&
+                             ctx.captionWnd.currentDisplayMode() == CaptionDisplayMode::Bilingual;
+    // Transparent native-subtitle mode click test + zero word repositioning + white/dark backdrop captures!
+    OcrHit beforeTransHit{};
+    int probeTransX = 0, probeTransY = 0;
+    {
+        const auto wr = ctx.captionWnd.windowScreenRect();
+        const auto vp = ctx.captionWnd.chromeLayoutDip().bodyViewportDip;
+        const float sc = std::max(1.0f, ctx.captionWnd.dpiScale());
+        for (float fy = vp.top + 8.0f; fy < vp.bottom - 4.0f && !beforeTransHit.found; fy += 10.0f) {
+            for (float fx = vp.left + 12.0f; fx < vp.right - 12.0f && !beforeTransHit.found; fx += 24.0f) {
+                const int sx = wr.left + static_cast<int>(std::lround(fx * sc));
+                const int sy = wr.top  + static_cast<int>(std::lround(fy * sc));
+                if (ctx.captionWnd.tryResolveWordAtScreenPoint(sx, sy, {}, beforeTransHit) && beforeTransHit.found) {
+                    probeTransX = sx;
+                    probeTransY = sy;
+                }
+            }
+        }
+    }
+    const bool transOnOk = clickCapDip(ctx.captionWnd.chromeLayoutDip().transparentBtnDip) &&
+                           ctx.captionWnd.isTransparentMode();
+    // Capture frosted-glass Transparent HOVER overlay (floating glass control capsules, zero gray box over text!)
+    ctx.captionWnd.finishAnimationsNow();
+    (void)ctx.captionWnd.saveSnapshotPng(outDir + L"\\qa_43g_live_caption_transparent_hover_glass_white.png", 0xFFFFFF);
+    (void)ctx.captionWnd.saveSnapshotPng(outDir + L"\\qa_43h_live_caption_transparent_hover_glass_dark.png", 0x10141D);
+    (void)ctx.captionWnd.saveSnapshotPng(outDir + L"\\qa_43i_live_caption_transparent_hover_glass_color.png", 0x3B76B8);
+    SendMessageW(ctx.captionWnd.hwnd(), WM_MOUSELEAVE, 0, 0);
+    ctx.captionWnd.finishAnimationsNow();
+    OcrHit afterTransHit{};
+    const bool samePosInTransparent = beforeTransHit.found &&
+        ctx.captionWnd.tryResolveWordAtScreenPoint(probeTransX, probeTransY, {}, afterTransHit) &&
+        afterTransHit.word == beforeTransHit.word &&
+        afterTransHit.wordRect.left == beforeTransHit.wordRect.left && afterTransHit.wordRect.top == beforeTransHit.wordRect.top &&
+        afterTransHit.wordRect.right == beforeTransHit.wordRect.right && afterTransHit.wordRect.bottom == beforeTransHit.wordRect.bottom;
+    const bool snapTransWhiteOk = ctx.captionWnd.saveSnapshotPng(outDir + L"\\qa_43c_live_caption_transparent_on_white.png", 0xFFFFFF);
+    const bool snapTransDarkOk = ctx.captionWnd.saveSnapshotPng(outDir + L"\\qa_43d_live_caption_transparent_on_dark.png", 0x000000);
+    {
+        AppConfig capStrip = capDark; capStrip.captionTransparent = true; capStrip.captionTransFontColor = "white"; capStrip.captionTransBgStyle = "pill";
+        ctx.captionWnd.applyConfig(capStrip); ctx.captionWnd.finishAnimationsNow();
+        (void)ctx.captionWnd.saveSnapshotPng(outDir + L"\\qa_43e_live_caption_transparent_strip_white.png", 0xFFFFFF);
+        capStrip.captionTransBgStyle = "outline"; ctx.captionWnd.applyConfig(capStrip); ctx.captionWnd.finishAnimationsNow();
+    }
+    // Hover & click Transparent toggle back OFF cleanly
+    const bool transOffOk = clickCapDip(ctx.captionWnd.chromeLayoutDip().transparentBtnDip) &&
+                            !ctx.captionWnd.isTransparentMode();
+
+    // Anti-freeze stress test: rapid Transparent toggle + 60-seg live drag-move & edge resize!
+    double maxTransToggleMs = 0.0, avgMove60Ms = 0.0, avgResize60Ms = 0.0;
+    bool dragMoveWorked = false, dragResizeWorked = false;
+    int movedDx = 0, resizedDw = 0;
+    {
+        CaptionViewSnapshot heavySnap = snap3;
+        for (uint64_t sid = 4; sid <= 60; ++sid) {
+            heavySnap.segments.push_back(CaptionSegment{
+                sid,
+                "Live dictation segment number " + std::to_string(sid) + " with streaming clauses.",
+                "\xE5\xAE\x9E\xE6\x97\xB6\xE8\xAF\xAD\xE9\x9F\xB3\xE8\xBD\xAC\xE5\x86\x99\xE7\xAC\xAC " + std::to_string(sid) + " \xE5\x8F\xA5\xE6\xB5\x81\xE5\xBC\x8F\xE5\xAD\x97\xE5\xB9\x95\xE3\x80\x82",
+                (sid == 60), false, snap2.lastSpeechMs + sid * 100
+            });
+        }
+        ctx.captionWnd.applySnapshot(heavySnap);
+        ctx.captionWnd.finishAnimationsNow();
+        for (int iter = 0; iter < 10; ++iter) {
+            heavySnap.segments.back().original += " more";
+            heavySnap.segments.back().translation += "\xE6\x9B\xB4\xE6\xB5\x81\xE7\x95\x85";
+            auto t0 = std::chrono::steady_clock::now();
+            ctx.captionWnd.applySnapshot(heavySnap);
+            ctx.captionWnd.setTransparentMode((iter % 2) == 0);
+            ctx.captionWnd.finishAnimationsNow();
+            double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            if (ms > maxTransToggleMs) maxTransToggleMs = ms;
+        }
+        ctx.captionWnd.setTransparentMode(true);
+        ctx.captionWnd.finishAnimationsNow();
+        const RectI wr0 = ctx.captionWnd.windowScreenRect();
+        const int midCx = wr0.width() / 2, midCy = wr0.height() / 2;
+        const LPARAM lpMid = MAKELPARAM(midCx, midCy);
+        SendMessageW(ctx.captionWnd.hwnd(), WM_MOUSEMOVE, 0, lpMid);
+        SendMessageW(ctx.captionWnd.hwnd(), WM_LBUTTONDOWN, MK_LBUTTON, lpMid);
+        auto tm0 = std::chrono::steady_clock::now();
+        for (int step = 1; step <= 16; ++step) {
+            const RectI curR = ctx.captionWnd.windowScreenRect();
+            const int targetScreenX = wr0.left + midCx + step * 4;
+            SendMessageW(ctx.captionWnd.hwnd(), WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(targetScreenX - curR.left, midCy));
+            SendMessageW(ctx.captionWnd.hwnd(), WM_APP + 188, 0, 0);
+        }
+        avgMove60Ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tm0).count() / 16.0;
+        movedDx = ctx.captionWnd.windowScreenRect().left - wr0.left;
+        dragMoveWorked = (movedDx >= 48);
+        SendMessageW(ctx.captionWnd.hwnd(), WM_LBUTTONUP, 0, lpMid);
+        const RectI wr1 = ctx.captionWnd.windowScreenRect();
+        const int edgeCx = wr1.width() - 2, edgeCy = wr1.height() / 2;
+        const LPARAM lpEdge = MAKELPARAM(edgeCx, edgeCy);
+        SendMessageW(ctx.captionWnd.hwnd(), WM_MOUSEMOVE, 0, lpEdge);
+        SendMessageW(ctx.captionWnd.hwnd(), WM_LBUTTONDOWN, MK_LBUTTON, lpEdge);
+        auto tr0 = std::chrono::steady_clock::now();
+        for (int step = 1; step <= 16; ++step) {
+            SendMessageW(ctx.captionWnd.hwnd(), WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(edgeCx + step * 5, edgeCy));
+            SendMessageW(ctx.captionWnd.hwnd(), WM_APP + 188, 0, 0);
+        }
+        avgResize60Ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr0).count() / 16.0;
+        resizedDw = ctx.captionWnd.windowScreenRect().width() - wr1.width();
+        dragResizeWorked = (resizedDw >= 60);
+        SendMessageW(ctx.captionWnd.hwnd(), WM_LBUTTONUP, 0, lpEdge);
+        ctx.captionWnd.setTransparentMode(false);
+        ctx.captionWnd.applySnapshot(snap3);
+        ctx.captionWnd.finishAnimationsNow();
+    }
+    const bool transStressNoFreeze = (maxTransToggleMs < 40.0) && dragMoveWorked && dragResizeWorked &&
+                                     (avgMove60Ms < 4.0) && (avgResize60Ms < 12.0);
+
+    const bool lockClickOk = clickCapDip(ctx.captionWnd.chromeLayoutDip().lockBtnDip) &&
+                             ctx.captionWnd.isClickThroughLocked() &&
+                             ((GetWindowLongPtrW(ctx.captionWnd.hwnd(), GWL_EXSTYLE) & WS_EX_TRANSPARENT) != 0);
+    ctx.captionWnd.setClickThroughLocked(false);
+    const bool unlockCleared = (GetWindowLongPtrW(ctx.captionWnd.hwnd(), GWL_EXSTYLE) & WS_EX_TRANSPARENT) == 0;
+    const bool closeClickOk = clickCapDip(ctx.captionWnd.chromeLayoutDip().closeBtnDip) &&
+                              !ctx.captionWnd.isVisible();
+    const bool allToolbarClicksOk = pauseClickOk && srcClickOk && modeClickOk &&
+                                    transOnOk && samePosInTransparent && snapTransWhiteOk &&
+                                    snapTransDarkOk && transOffOk && transStressNoFreeze &&
+                                    lockClickOk && unlockCleared && closeClickOk;
+
+    // Tall Multi-Row Transcript Feed mode (Light theme) + Bottom-Anchored Initial Generation check!
+    AppConfig capLight = capDark;
+    capLight.theme = "light";
+    capLight.captionHeight = 250;
+    CaptionViewSnapshot singleSnap = snap2;
+    singleSnap.segments.clear();
+    singleSnap.segments.push_back(snap2.segments.back()); // Single segment ("ephemeral") in 250 DIP tall window
+    ctx.captionWnd.show(capLight, singleSnap);
+    ctx.captionWnd.finishAnimationsNow();
+    const bool tallModeActive = ctx.captionWnd.chromeLayoutDip().tallFeedMode;
+    bool bottomAnchoredSingleOk = false;
+    {
+        const RectI wr = ctx.captionWnd.windowScreenRect();
+        const int midY = wr.top + wr.height() / 2;
+        OcrHit botHit{};
+        for (int sy = midY; sy < wr.bottom - 6 && !bottomAnchoredSingleOk; sy += 6) {
+            for (int sx = wr.left + 20; sx < wr.right - 20; sx += 12) {
+                if (ctx.captionWnd.tryResolveWordAtScreenPoint(sx, sy, {}, botHit) &&
+                    botHit.found && botHit.word == "ephemeral") {
+                    bottomAnchoredSingleOk = (botHit.wordRect.top >= midY);
+                    break;
+                }
+            }
+        }
+    }
+    // Locked + Transparent unhovered snapshot over pure white (verifies bottom anchor + hidden unlock pill!)
+    {
+        AppConfig capLockTrans = capDark;
+        capLockTrans.captionHeight = 250;
+        capLockTrans.captionTransparent = true;
+        ctx.captionWnd.applyConfig(capLockTrans);
+        ctx.captionWnd.setClickThroughLocked(true);
+        SendMessageW(ctx.captionWnd.hwnd(), WM_MOUSELEAVE, 0, 0);
+        ctx.captionWnd.finishAnimationsNow();
+        (void)ctx.captionWnd.saveSnapshotPng(
+            outDir + L"\\qa_43f_live_caption_bottom_anchor_locked_white.png", 0xFFFFFF);
+        ctx.captionWnd.setClickThroughLocked(false);
+    }
+    // Verify TranslationOnly waits silently for translation (NEVER flashes foreign original text!)
+    bool transOnlyNoOrigFlash = true;
+    {
+        CaptionViewSnapshot waitSnap = snap2;
+        waitSnap.displayMode = CaptionDisplayMode::TranslationOnly;
+        waitSnap.segments.clear();
+        waitSnap.segments.push_back(CaptionSegment{ 99, "ephemeral waiting sentence", "", true, false, snap2.lastSpeechMs, false });
+        ctx.captionWnd.applySnapshot(waitSnap);
+        ctx.captionWnd.finishAnimationsNow();
+        const RectI wr = ctx.captionWnd.windowScreenRect();
+        for (int sy = wr.top + 24; sy < wr.bottom - 6 && transOnlyNoOrigFlash; sy += 8) {
+            for (int sx = wr.left + 16; sx < wr.right - 16; sx += 16) {
+                OcrHit h{};
+                if (ctx.captionWnd.tryResolveWordAtScreenPoint(sx, sy, {}, h) && h.found) {
+                    transOnlyNoOrigFlash = false;
+                    break;
+                }
+            }
+        }
+    }
+    ctx.captionWnd.show(capLight, snap3);
+    ctx.captionWnd.finishAnimationsNow();
+    const bool snapTallLightOk = ctx.captionWnd.saveSnapshotPng(outDir + L"\\qa_44_live_caption_tall_light.png", 0xECEFF4);
+    ctx.captionWnd.hide();
+
+    rep.check("Live Caption floating overlay & real Win32 button clicks (Main CC + toolbar controls)",
+              topmostNoActivate && capOpenMs < 120.0 && mainCcBtnValid && allToolbarClicksOk &&
+              snap2SlotOk && tallModeActive && bottomAnchoredSingleOk && transOnlyNoOrigFlash && snapTallLightOk,
+              "open=" + std::to_string(static_cast<int>(capOpenMs)) + "ms transToggle60Seg=" +
+              std::to_string(static_cast<int>(maxTransToggleMs)) + "ms moveAvg=" +
+              std::to_string(static_cast<int>(std::lround(avgMove60Ms * 10.0)) / 10) + "." +
+              std::to_string(static_cast<int>(std::lround(avgMove60Ms * 10.0)) % 10) + "ms(dx=" + std::to_string(movedDx) +
+              ") resize60Avg=" + std::to_string(static_cast<int>(std::lround(avgResize60Ms * 10.0)) / 10) + "." +
+              std::to_string(static_cast<int>(std::lround(avgResize60Ms * 10.0)) % 10) + "ms(dw=" + std::to_string(resizedDw) +
+              ") bottomAnchor=" +
+              std::to_string(bottomAnchoredSingleOk ? 1 : 0) + " transOnlyClean=" +
+              std::to_string(transOnlyNoOrigFlash ? 1 : 0) + " mainCC=" +
+              std::to_string(mainCcBtnValid ? 1 : 0) + " toolbar=" + std::to_string(allToolbarClicksOk ? 1 : 0));
+    rep.check("Live Caption direct hover word pickup, freeze-on-lookup & click-through lock",
+              foundDirectWord && directHit.hasSentenceContext && stayedFrozenOnWord && lockClickOk && unlockCleared,
+              "word='" + directHit.word + "'");
+}
+
+} // namespace qa
+} // namespace hoverdict

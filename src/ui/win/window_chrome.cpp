@@ -283,5 +283,61 @@ void drawGearGlyph(ID2D1Factory* factory, ID2D1RenderTarget* rt, const RectF& bt
     rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 2.15f, 2.15f), br.Get(), 1.25f);
 }
 
+void drawLiveCaptionTitleGlyph(ID2D1RenderTarget* rt,
+                               ID2D1Factory* /*factory*/,
+                               const RectF& btnRect,
+                               bool liveActive,
+                               bool hovered,
+                               const UiPalette& pal) {
+    if (!rt || btnRect.empty()) return;
+
+    const D2D1_COLOR_F liveRed = D2D1::ColorF(0.95f, 0.28f, 0.30f, 1.0f);
+    const D2D1_ROUNDED_RECT btnRR = D2D1::RoundedRect(
+        D2D1::RectF(btnRect.left, btnRect.top, btnRect.right, btnRect.bottom),
+        kRadiusControl, kRadiusControl);
+
+    if (liveActive) {
+        ComPtr<ID2D1SolidColorBrush> bgBr, bdBr;
+        rt->CreateSolidColorBrush(D2D1::ColorF(0.95f, 0.28f, 0.30f, hovered ? 0.24f : 0.15f), &bgBr);
+        rt->CreateSolidColorBrush(D2D1::ColorF(0.95f, 0.28f, 0.30f, hovered ? 0.58f : 0.40f), &bdBr);
+        rt->FillRoundedRectangle(btnRR, bgBr.Get());
+        rt->DrawRoundedRectangle(btnRR, bdBr.Get(), 1.0f);
+    } else if (hovered) {
+        ComPtr<ID2D1SolidColorBrush> hBr;
+        rt->CreateSolidColorBrush(pal.controlHover, &hBr);
+        rt->FillRoundedRectangle(btnRR, hBr.Get());
+    }
+
+    const float cx = (btnRect.left + btnRect.right) * 0.5f;
+    const float cy = (btnRect.top + btnRect.bottom) * 0.5f;
+
+    ComPtr<ID2D1SolidColorBrush> fgBr;
+    const D2D1_COLOR_F fgCol = liveActive ? liveRed : (hovered ? pal.accentText : pal.textSecondary);
+    rt->CreateSolidColorBrush(fgCol, &fgBr);
+
+    const D2D1_ROUNDED_RECT box = D2D1::RoundedRect(
+        D2D1::RectF(cx - 8.2f, cy - 5.8f, cx + 8.2f, cy + 5.8f), 2.5f, 2.5f);
+    rt->DrawRoundedRectangle(box, fgBr.Get(), 1.25f);
+
+    auto drawMiniC = [&](float xMid) {
+        const float l = xMid - 2.0f, r = xMid + 1.9f;
+        const float t = cy - 2.5f,   b = cy + 2.5f;
+        rt->DrawLine(D2D1::Point2F(r, t), D2D1::Point2F(l + 0.5f, t), fgBr.Get(), 1.3f);
+        rt->DrawLine(D2D1::Point2F(l, t + 0.4f), D2D1::Point2F(l, b - 0.4f), fgBr.Get(), 1.3f);
+        rt->DrawLine(D2D1::Point2F(l + 0.5f, b), D2D1::Point2F(r, b), fgBr.Get(), 1.3f);
+    };
+    drawMiniC(cx - 3.2f);
+    drawMiniC(cx + 3.0f);
+
+    if (liveActive) {
+        ComPtr<ID2D1SolidColorBrush> dotBr, haloBr;
+        rt->CreateSolidColorBrush(liveRed, &dotBr);
+        rt->CreateSolidColorBrush(D2D1::ColorF(0.95f, 0.28f, 0.30f, 0.32f), &haloBr);
+        const D2D1_POINT_2F dotPt = D2D1::Point2F(cx + 8.2f, cy - 5.8f);
+        rt->FillEllipse(D2D1::Ellipse(dotPt, 4.0f, 4.0f), haloBr.Get());
+        rt->FillEllipse(D2D1::Ellipse(dotPt, 2.3f, 2.3f), dotBr.Get());
+    }
+}
+
 } // namespace ui
 } // namespace hoverdict

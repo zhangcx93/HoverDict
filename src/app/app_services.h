@@ -135,11 +135,13 @@ public:
     void stopWorkers();
     void shutdownCore(bool persistHistory);
 
-    // History persistence & manual search helpers
+    // History & config persistence (coalesced LatestSlotWorkers with deterministic flush on shutdown)
     void setHistoryEnabled(bool enabled);
     bool isHistoryEnabled() const { return historyEnabled_; }
     void initHistoryPath(std::string pathUtf8, bool loadExisting = true);
     void saveHistoryAsync();
+    void saveConfigAsync(const std::string& pathUtf8, const AppConfig& cfg);
+    void saveConfigAsync(const std::wstring& pathW, const AppConfig& cfg);
     uint64_t recordManualSearch(uint64_t reqId, const std::string& query, bool isSentence,
                                 const DictEntry* dict, const std::string& targetLang);
     void bindManualAiToItem(uint64_t reqId, uint64_t itemId);
@@ -226,8 +228,22 @@ private:
         std::vector<LookupHistoryItem> items;
     };
 
+    struct ConfigSaveJob {
+        std::string pathUtf8;
+        std::wstring pathW;
+        AppConfig cfg;
+    };
+
+    void applyPendingAsyncHistoryLoadOnUiThread();
+
+    std::atomic<uint64_t> historyToggleGen_{ 0 };
+    std::mutex asyncHistoryLoadMu_;
+    uint64_t completedHistoryGen_ = 0;
+    std::unique_ptr<LookupHistoryStore> completedHistoryLoad_;
+
     LatestSlotWorker<MainAiJob> mainAiWorker_;
     LatestSlotWorker<HistorySaveJob> historySaveWorker_;
+    LatestSlotWorker<ConfigSaveJob> configSaveWorker_;
     std::mutex mainCancelMu_;
     std::shared_ptr<std::atomic<bool>> mainCancel_;
     BoundedTaskWorker bgWorker_{ 32 };

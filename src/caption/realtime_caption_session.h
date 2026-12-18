@@ -28,6 +28,8 @@ struct RealtimeSessionConfig {
     std::string apiKey;
     // Optional explicit model override (empty = latest provider default: gemini-transcribe-live-1 / gpt-live-transcribe)
     std::string modelOverride;
+    // Optional canonical vocabulary bias prompt for ASR backends that support it
+    std::string initialPromptHint;
 };
 
 struct RealtimeCaptionCallbacks {
@@ -73,12 +75,15 @@ std::string buildOpenAiRealtimeWsUrl(const std::string& endpoint);
 std::string buildGeminiLiveSetupJson(const std::string& modelName,
                                      bool isDedicatedTranscribe,
                                      bool minimalSetup,
-                                     const std::string& resumptionHandle = {});
+                                     const std::string& resumptionHandle = {},
+                                     const std::string& promptHint = {});
 std::string buildGeminiLiveAudioChunkJson(const int16_t* pcm16Mono16k, size_t sampleCount);
 std::string buildGeminiLiveAudioStreamEndJson();
 bool parseGeminiLiveServerMessage(const std::string& jsonText, GeminiLiveServerEvent& out);
 
-std::string buildOpenAiRealtimeSetupJson(const std::string& modelName, bool useServerVad);
+std::string buildOpenAiRealtimeSetupJson(const std::string& modelName,
+                                         bool useServerVad,
+                                         const std::string& promptHint = {});
 std::string buildOpenAiRealtimeAudioAppendJson(const int16_t* pcm16Mono24k, size_t sampleCount);
 std::string buildOpenAiRealtimeAudioCommitJson();
 bool parseOpenAiRealtimeServerMessage(const std::string& jsonText, OpenAiRealtimeServerEvent& out);
@@ -98,6 +103,7 @@ struct Upsampler16kTo24k {
     }
 
     void process(const int16_t* in16k, size_t count, std::vector<int16_t>& out24k);
+    void flushTail(std::vector<int16_t>& out24k);
 };
 
 // Full-duplex real-time WebSocket ASR streamer for Gemini Live (gemini-transcribe-live-1) and
@@ -121,6 +127,10 @@ public:
     // Flushes trailing active utterance (e.g. when switching audio source or ending a clip).
     void flushActiveSpeech();
 
+    // Updates ASR vocabulary bias prompt mid-session (sends in-band session.update on OpenAI Realtime
+    // without disconnecting; cached for next reconnect/rollover on fallback audio streams).
+    void updatePromptHint(const std::string& promptHint);
+
     // Suspends or resumes streaming cleanly: pausing closes the active WebSocket, clears stale
     // audio queues & resumption handles, and sleeps at 0% CPU; resuming opens a fresh low-latency socket.
     void setPaused(bool paused);
@@ -132,9 +142,10 @@ public:
 
 private:
     struct OutboundItem {
-        enum class Kind : uint8_t { AudioPcm16k, FlushEnd };
+        enum class Kind : uint8_t { AudioPcm16k, FlushEnd, UpdatePrompt };
         Kind kind = Kind::AudioPcm16k;
         std::vector<int16_t> pcm;
+        std::string promptHint;
     };
 
     void runLoop();
@@ -162,9 +173,11 @@ private:
     std::atomic<bool> paused_{ false };
     std::atomic<bool> connected_{ false };
     std::atomic<bool> hearingSpeech_{ false };
+    std::atomic<bool> useManualCommit_{ false };
 
     mutable std::mutex metaMu_;
     std::string activeModelName_;
+    std::string promptHint_;
 
     // Audio ingress gate state (protected by audioMu_)
     std::mutex audioMu_;

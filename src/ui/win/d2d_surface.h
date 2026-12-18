@@ -35,6 +35,7 @@ public:
     int capacityWidth() const { return capW_; }
     int capacityHeight() const { return capH_; }
     size_t strideBytes() const { return static_cast<size_t>(capW_) * 4; }
+    uint64_t generation() const { return generation_; }
     bool valid() const { return dc_ != nullptr && bmp_ != nullptr && bits_ != nullptr && w_ > 0 && h_ > 0; }
 
 private:
@@ -46,6 +47,7 @@ private:
     int h_ = 0;
     int capW_ = 0;
     int capH_ = 0;
+    uint64_t generation_ = 0;
 };
 
 // Shared DirectWrite typography cache indexed by (TextRole, TextWeight).
@@ -85,7 +87,13 @@ public:
     bool endDrawAndBlit(HDC targetDc, int wPx, int hPx);
     bool endDrawToLayeredWindow(HWND hwnd, POINT ptDst, BYTE constAlpha);
 
-    void releaseBackBuffer() { dib_.release(); }
+    void releaseBackBuffer() {
+        dib_.release();
+        boundDibGen_ = 0;
+        boundDc_ = nullptr;
+        boundW_ = 0;
+        boundH_ = 0;
+    }
     void releaseTargetOnly();
     void release();
 
@@ -105,6 +113,11 @@ private:
     Microsoft::WRL::ComPtr<IDWriteFactory> dwrite_;
     UiTextFormats formats_;
     DibBuffer dib_;
+    uint64_t boundDibGen_ = 0;
+    HDC boundDc_ = nullptr;
+    int boundW_ = 0;
+    int boundH_ = 0;
+    float boundDpiScale_ = 0.0f;
     bool fullFormats_ = false;
 };
 

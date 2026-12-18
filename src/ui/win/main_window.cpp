@@ -25,11 +25,6 @@ constexpr UINT_PTR kTipIdSettings = 1;
 constexpr UINT_PTR kTipIdHoverPill = 2;
 constexpr UINT_PTR kTipIdSnipTop = 3;
 constexpr UINT_PTR kTipIdLiveCaptionTop = 4;
-constexpr UINT kCtxCmdRemove = 6101;
-constexpr UINT kCtxCmdClear = 6102;
-constexpr UINT_PTR kTimerCopiedToast = 7101;
-constexpr UINT_PTR kTimerPillDeleteReveal = 7102;
-constexpr UINT kPillDeleteRevealDelayMs = 260;
 
 } // namespace
 
@@ -46,7 +41,6 @@ void MainWindow::updateThemeAndTitlebar() {
     const auto pal = ui::getPalette(dark_);
     if (editBgBrush_) { DeleteObject(editBgBrush_); editBgBrush_ = nullptr; }
     editBgBrush_ = CreateSolidBrush(pal.inputBgRef);
-
     if (hwnd_) {
         ui::applyWindowTheme(hwnd_, dark_);
         if (tooltip_) SetWindowTheme(tooltip_, dark_ ? L"DarkMode_Explorer" : L"Explorer", nullptr);
@@ -56,20 +50,28 @@ void MainWindow::updateThemeAndTitlebar() {
 }
 
 void MainWindow::upsertTooltipRect(UINT_PTR id, const RectF& rDip, const wchar_t* text) {
-    if (!hwnd_ || !tooltip_) return;
-    TOOLINFOW probe{ sizeof(probe), 0, hwnd_, id };
-    BOOL exists = static_cast<BOOL>(SendMessageW(tooltip_, TTM_GETTOOLINFOW, 0, reinterpret_cast<LPARAM>(&probe)));
+    if (!hwnd_ || !tooltip_ || id < 1 || id > cachedTips_.size()) return;
+    RECT rectPx{ static_cast<LONG>(std::round(rDip.left * dpiScale_)),
+                 static_cast<LONG>(std::round(rDip.top * dpiScale_)),
+                 static_cast<LONG>(std::round(rDip.right * dpiScale_)),
+                 static_cast<LONG>(std::round(rDip.bottom * dpiScale_)) };
+    const wchar_t* safeText = text ? text : L"";
+    auto& slot = cachedTips_[id - 1];
+    const bool rectSame = slot.added &&
+        slot.rectPx.left == rectPx.left && slot.rectPx.top == rectPx.top &&
+        slot.rectPx.right == rectPx.right && slot.rectPx.bottom == rectPx.bottom;
+    const bool textSame = slot.added && slot.text == safeText;
+    if (rectSame && textSame) return;
+
     TOOLINFOW ti{ sizeof(ti), TTF_SUBCLASS, hwnd_, id };
-    ti.rect = { static_cast<LONG>(std::round(rDip.left * dpiScale_)),
-                static_cast<LONG>(std::round(rDip.top * dpiScale_)),
-                static_cast<LONG>(std::round(rDip.right * dpiScale_)),
-                static_cast<LONG>(std::round(rDip.bottom * dpiScale_)) };
-    ti.lpszText = const_cast<wchar_t*>(text);
-    if (!exists) {
+    ti.rect = rectPx;
+    ti.lpszText = const_cast<wchar_t*>(safeText);
+    if (!slot.added) {
         SendMessageW(tooltip_, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
+        slot = { id, true, rectPx, safeText };
     } else {
-        SendMessageW(tooltip_, TTM_NEWTOOLRECTW, 0, reinterpret_cast<LPARAM>(&ti));
-        SendMessageW(tooltip_, TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&ti));
+        if (!rectSame) { SendMessageW(tooltip_, TTM_NEWTOOLRECTW, 0, reinterpret_cast<LPARAM>(&ti)); slot.rectPx = rectPx; }
+        if (!textSame) { SendMessageW(tooltip_, TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&ti)); slot.text = safeText; }
     }
 }
 
@@ -77,58 +79,13 @@ void MainWindow::updateTooltips() {
     if (!hwnd_ || !tooltip_) return;
     UiLang uiLang = resolveUiLanguage(cfg_.uiLanguage);
     upsertTooltipRect(kTipIdSettings, settingsBtnRect_, trW(uiLang, StrId::Settings).c_str());
-    if (!snipBtnRect_.empty()) {
-        upsertTooltipRect(kTipIdSnipTop, snipBtnRect_, trW(uiLang, StrId::MainSnipRegion).c_str());
-    }
+    if (!snipBtnRect_.empty()) upsertTooltipRect(kTipIdSnipTop, snipBtnRect_, trW(uiLang, StrId::MainSnipRegion).c_str());
     if (!captionBtnRect_.empty()) {
         upsertTooltipRect(kTipIdLiveCaptionTop, captionBtnRect_,
                           trW(uiLang, liveCaptionActive_ ? StrId::MainLiveCaptionActive : StrId::MainLiveCaption).c_str());
     }
     upsertTooltipRect(kTipIdHoverPill, hoverPillRect_,
                       trW(uiLang, cfg_.enabled ? StrId::MainTipHoverActive : StrId::MainTipHoverPaused).c_str());
-}
-
-void MainWindow::clampWindowToWorkArea(UINT extraFlags) {
-    if (!hwnd_ || IsZoomed(hwnd_)) return;
-    RECT wr{};
-    GetWindowRect(hwnd_, &wr);
-    HMONITOR hMon = MonitorFromRect(&wr, MONITOR_DEFAULTTONEAREST);
-    MONITORINFO mi{ sizeof(mi) };
-    if (!GetMonitorInfoW(hMon, &mi)) return;
-    int w = std::min<int>(wr.right - wr.left, mi.rcWork.right - mi.rcWork.left - 24);
-    int h = std::min<int>(wr.bottom - wr.top, mi.rcWork.bottom - mi.rcWork.top - 24);
-    int x = wr.left, y = wr.top;
-    ui::clampRectToMonitorWorkArea(x, y, w, h, hMon, 12);
-    SetWindowPos(hwnd_, nullptr, x, y, w, h, SWP_NOZORDER | extraFlags);
-}
-
-void MainWindow::clearSearchEditSilently(bool onlyIfNonEmpty) {
-    if (onlyIfNonEmpty && searchText_.empty()) return;
-    if (searchEdit_) {
-        suppressEditChange_ = true;
-        SetWindowTextW(searchEdit_, L"");
-        suppressEditChange_ = false;
-    }
-    searchText_.clear();
-}
-
-void MainWindow::resetPillHoverState() {
-    hoveredPillIdx_ = -1;
-    hoveredPillDelete_ = false;
-    syncPillDeleteRevealTimer(-1);
-}
-
-void MainWindow::clearHoverState() {
-    if (hoveredCtrl_ != CtrlNone || hoveredPillIdx_ >= 0 || hoveredPillDelete_ ||
-        hoveredEncounterIdx_ >= 0 || hoveredEncounterSpeakerIdx_ >= 0 || sentenceHover_.active()) {
-        hoveredCtrl_ = CtrlNone;
-        hoveredPillIdx_ = -1;
-        hoveredPillDelete_ = false;
-        hoveredEncounterIdx_ = -1;
-        hoveredEncounterSpeakerIdx_ = -1;
-        sentenceHover_ = {};
-        InvalidateRect(hwnd_, nullptr, FALSE);
-    }
 }
 
 void MainWindow::populateWordDict(bool applyAiGaps) {
@@ -140,17 +97,11 @@ void MainWindow::populateWordDict(bool applyAiGaps) {
     }
 }
 
-void MainWindow::scrollHistoryRailBy(float delta) {
-    historyScrollX_ = std::max(0.0f, std::min(historyMaxScrollX_, historyScrollX_ + delta));
-    InvalidateRect(hwnd_, nullptr, FALSE);
-    UpdateWindow(hwnd_);
-    refreshHoverAtCursor();
-}
-
 void MainWindow::speakSentenceText(const std::string& text) {
     speaker_.clickSentence(text,
         [this](const std::string& t) { return cbs_.onSpeak ? cbs_.onSpeak(t) : 0ULL; },
         [this]() { if (cbs_.onStopSpeak) cbs_.onStopSpeak(); });
+    if (speaker_.speaking) startAnimPacer();
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
@@ -163,54 +114,60 @@ void MainWindow::beginManualQuery(const std::string& q, int64_t timestampMs) {
     currentLookupCount_ = 0;
     currentContexts_.clear();
     currentTimestampMs_ = timestampMs;
-    scrollY_ = 0.0f;
-    dict_ = DictEntry{};
-    if (!displayIsSentence_ && cbs_.onOfflineLookup) {
-        dict_ = cbs_.onOfflineLookup(q);
-    }
+    scrollY_ = targetScrollY_ = 0.0f;
+    dict_ = (!displayIsSentence_ && cbs_.onOfflineLookup) ? cbs_.onOfflineLookup(q) : DictEntry{};
 }
 
-std::wstring MainWindow::formatHoverPillText() const {
-    UiLang uiLang = resolveUiLanguage(cfg_.uiLanguage);
-    if (!cfg_.enabled) return trW(uiLang, StrId::MainHoverPaused);
-    return trFmtW(uiLang, StrId::MainHoverActiveFmt,
-                  utf8ToWide(formatShortcut(cfg_.shortcutVks)),
-                  std::to_wstring(cfg_.holdMs));
+void MainWindow::startAnimPacer() {
+    if (!hwnd_ || !vsyncReady_ || animRunning_) return;
+    lastAnimTick_ = std::chrono::steady_clock::now();
+    vsyncPacer_.setActive(true);
+    animRunning_ = true;
 }
 
-void MainWindow::syncHistoryPills() {
-    if (!cfg_.historyEnabled || !history_ || history_->empty()) {
-        pillSnapshots_.clear();
-        historyScrollX_ = 0.0f;
-        historyMaxScrollX_ = 0.0f;
-        return;
-    }
-    std::unordered_map<uint64_t, PillSnapshot> prevById;
-    prevById.reserve(pillSnapshots_.size());
-    for (auto& old : pillSnapshots_) prevById.emplace(old.id, std::move(old));
+void MainWindow::stopAnimPacer() {
+    if (!animRunning_) return;
+    vsyncPacer_.setActive(false);
+    animRunning_ = false;
+}
 
-    pillSnapshots_.clear();
-    const auto& items = history_->items();
-    pillSnapshots_.reserve(items.size());
-    for (const auto& it : items) {
-        std::wstring lbl = utf8ToWide(it.query);
-        float cachedW = 0.0f;
-        auto pit = prevById.find(it.id);
-        if (pit != prevById.end() && pit->second.label == lbl) {
-            cachedW = pit->second.widthDip;
+void MainWindow::tickAnimation() {
+    if (!hwnd_ || !IsWindowVisible(hwnd_)) { stopAnimPacer(); return; }
+    const auto now = std::chrono::steady_clock::now();
+    const float dt = std::clamp(std::chrono::duration<float>(now - lastAnimTick_).count(), 0.0005f, 0.05f);
+    lastAnimTick_ = now;
+
+    const float eps = 0.35f / std::max(1.0f, dpiScale_);
+    const float blend = 1.0f - std::exp(-24.0f * dt);
+    bool keepRunning = false, railMoved = false;
+
+    targetScrollY_ = std::clamp(targetScrollY_, 0.0f, maxScrollY_);
+    if (std::fabs(targetScrollY_ - scrollY_) > eps) {
+        scrollY_ += (targetScrollY_ - scrollY_) * blend;
+        if (std::fabs(targetScrollY_ - scrollY_) > eps) keepRunning = true;
+        else scrollY_ = targetScrollY_;
+    } else {
+        scrollY_ = targetScrollY_;
+    }
+
+    if (!railDragging_) {
+        targetHistoryScrollX_ = std::clamp(targetHistoryScrollX_, 0.0f, historyMaxScrollX_);
+        if (std::fabs(targetHistoryScrollX_ - historyScrollX_) > eps) {
+            historyScrollX_ += (targetHistoryScrollX_ - historyScrollX_) * blend;
+            railMoved = true;
+            if (std::fabs(targetHistoryScrollX_ - historyScrollX_) > eps) keepRunning = true;
+            else historyScrollX_ = targetHistoryScrollX_;
+        } else {
+            historyScrollX_ = targetHistoryScrollX_;
         }
-        pillSnapshots_.push_back({ it.id, std::move(lbl), cachedW });
     }
-}
 
-float MainWindow::currentBodyTopY() const {
-    return !pillSnapshots_.empty() ? (kHeaderH + kRailH) : kHeaderH;
-}
+    if (speaker_.speaking) { speakPulse_ = std::fmod(speakPulse_ + dt * 2.5f, 1.0f); keepRunning = true; }
+    else speakPulse_ = 0.0f;
 
-bool MainWindow::isPointInHistoryRail(float x, float y) const {
-    return !pillSnapshots_.empty() &&
-           x >= kPadX - 4.0f && x <= clientW_ - kPadX + 4.0f &&
-           y >= kHeaderH && y <= kHeaderH + kRailH;
+    InvalidateRect(hwnd_, nullptr, FALSE);
+    if (railMoved && !keepRunning) refreshHoverAtCursor();
+    if (!keepRunning) stopAnimPacer();
 }
 
 bool MainWindow::create(HINSTANCE hInst, const AppConfig& cfg, size_t totalDictEntries,
@@ -242,15 +199,22 @@ bool MainWindow::create(HINSTANCE hInst, const AppConfig& cfg, size_t totalDictE
                             pos.x, pos.y, outer.cx, outer.cy, nullptr, nullptr, hInst_, this);
     if (!hwnd_) return false;
 
+    vsyncReady_ = vsyncPacer_.start(hwnd_, WM_APP_MAIN_VSYNC);
+    if (vsyncReady_) vsyncPacer_.updateTargetMonitorAt(pos);
     appIcons_.applyTo(hwnd_);
     chrome_.attach(hwnd_);
     syncHistoryPills();
     updateThemeAndTitlebar();
     updateSearchEditFontAndLayout();
+    rebuildContentLayouts();
     return true;
 }
 
 void MainWindow::destroy() {
+    stopAnimPacer();
+    vsyncPacer_.shutdown();
+    vsyncReady_ = false;
+    cachedTips_ = {};
     surf_.releaseTargetOnly();
     if (hwnd_) { DestroyWindow(hwnd_); hwnd_ = nullptr; }
     if (editFont_) { DeleteObject(editFont_); editFont_ = nullptr; editFontDpi_ = 0.0f; }
@@ -265,6 +229,7 @@ void MainWindow::showAndFocus() {
         clearDisplayState();
         syncHistoryPills();
         historyScrollX_ = 0.0f;
+        targetHistoryScrollX_ = 0.0f;
     }
     clampWindowToWorkArea();
     ShowWindow(hwnd_, IsIconic(hwnd_) ? SW_RESTORE : SW_SHOW);
@@ -277,6 +242,9 @@ void MainWindow::showAndFocus() {
 }
 
 void MainWindow::hide() {
+    stopAnimPacer();
+    scrollY_ = targetScrollY_;
+    historyScrollX_ = targetHistoryScrollX_;
     if (hwnd_) ShowWindow(hwnd_, SW_HIDE);
     surf_.releaseBackBuffer();
 }
@@ -348,26 +316,18 @@ void MainWindow::applyAiResult(uint64_t reqId, const AiExplainResult& ai,
         currentContexts_ = { std::move(ce) };
     }
     syncHistoryPills();
-    if (wordReplaced) historyScrollX_ = 0.0f;
+    if (wordReplaced) {
+        historyScrollX_ = 0.0f;
+        targetHistoryScrollX_ = 0.0f;
+    }
     rebuildContentLayouts();
     if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
-void MainWindow::onHistoryUpdated(uint64_t affectedId, bool scrollRailToStart) {
-    if (!history_) return;
-    // Adding to history only updates the pill rail — never hijacks the welcome page or current view.
-    // If the user already opened this exact item while its background AI/alignment was finishing, refresh it.
-    syncHistoryPills();
-    if (scrollRailToStart) historyScrollX_ = 0.0f;
-    if (affectedId != 0 && selectedHistoryId_ == affectedId && hasDisplay_) {
-        selectHistoryItem(affectedId, false);
-        return;
-    }
-    if (hwnd_ && IsWindowVisible(hwnd_)) InvalidateRect(hwnd_, nullptr, FALSE);
-}
-
 void MainWindow::setSpeaking(uint64_t gen, bool speaking) {
     if (speaker_.onTtsState(gen, speaking) && hwnd_ && IsWindowVisible(hwnd_)) {
+        if (speaker_.speaking) startAnimPacer();
+        else speakPulse_ = 0.0f;
         InvalidateRect(hwnd_, nullptr, FALSE);
     }
 }
@@ -389,85 +349,6 @@ void MainWindow::setQueryAndTrigger(const std::string& query, bool runAi) {
     if (runAi) onSubmitQuery();
 }
 
-void MainWindow::clearDisplayState() {
-    selectedHistoryId_ = 0;
-    activeReqId_ = 0;
-    hasDisplay_ = false;
-    displayIsSentence_ = false;
-    aiLoading_ = false;
-    hasAi_ = false;
-    currentQuery_.clear();
-    dict_ = DictEntry{};
-    ai_ = AiExplainResult{};
-    currentOrigin_ = LookupOrigin::ManualSearch;
-    currentLookupCount_ = 0;
-    currentContexts_.clear();
-    currentTimestampMs_ = 0;
-    scrollY_ = 0.0f;
-    activeEncounterSpeakerIdx_ = -1;
-    speaker_.reset();
-    rebuildContentLayouts();
-}
-
-void MainWindow::selectHistoryItem(uint64_t id, bool resetScroll) {
-    const LookupHistoryItem* item = history_ ? history_->findById(id) : nullptr;
-    if (!item) {
-        clearDisplayState();
-        if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
-        return;
-    }
-    selectedHistoryId_ = item->id;
-    activeReqId_ = 0; // Never regenerate LLM when selecting cached history!
-    aiLoading_ = false;
-    hasDisplay_ = true;
-    displayIsSentence_ = item->isSentence;
-    currentQuery_ = item->query;
-    currentOrigin_ = item->origin;
-    currentLookupCount_ = std::max(1, item->lookupCount);
-    currentContexts_ = item->contexts;
-    currentTimestampMs_ = item->timestampMs;
-    hasAi_ = item->hasAi && item->ai.ok;
-    ai_ = hasAi_ ? item->ai : AiExplainResult{};
-    dict_ = DictEntry{};
-    if (resetScroll) scrollY_ = 0.0f;
-    copiedToast_ = false;
-    activeEncounterSpeakerIdx_ = -1;
-    speaker_.reset();
-
-    populateWordDict(true);
-    rebuildContentLayouts();
-    if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
-}
-
-void MainWindow::deleteHistoryItem(uint64_t id) {
-    if (!cbs_.onDeleteHistory || !history_) return;
-    bool wasSelected = (selectedHistoryId_ == id);
-    cbs_.onDeleteHistory(id);
-
-    if (wasSelected) {
-        clearSearchEditSilently(true);
-        clearDisplayState();
-    }
-    syncHistoryPills();
-    resetPillHoverState();
-    if (hwnd_) {
-        InvalidateRect(hwnd_, nullptr, FALSE);
-        UpdateWindow(hwnd_);
-        refreshHoverAtCursor();
-    }
-}
-
-void MainWindow::clearAllHistory() {
-    if (!cbs_.onClearHistory) return;
-    cbs_.onClearHistory();
-    clearSearchEditSilently();
-    clearDisplayState();
-    syncHistoryPills();
-    historyScrollX_ = 0.0f;
-    resetPillHoverState();
-    if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
-}
-
 void MainWindow::requestOnDemandAi() {
     if (!hasDisplay_ || currentQuery_.empty() || aiLoading_ || !isAiEffectivelyConfigured(cfg_) || !cbs_.onAiQuery) return;
     uint64_t reqId = ++nextReqId_;
@@ -481,20 +362,6 @@ void MainWindow::requestOnDemandAi() {
     cbs_.onAiQuery(reqId, currentQuery_);
     rebuildContentLayouts();
     if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
-}
-
-void MainWindow::showPillContextMenu(uint64_t itemId, int screenX, int screenY) {
-    if (!hwnd_) return;
-    HMENU menu = CreatePopupMenu();
-    if (!menu) return;
-    UiLang lang = resolveUiLanguage(cfg_.uiLanguage);
-    AppendMenuW(menu, MF_STRING, kCtxCmdRemove, trW(lang, StrId::MainHistoryDeleteTip).c_str());
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, kCtxCmdClear, trW(lang, StrId::MainHistoryClear).c_str());
-    UINT cmd = static_cast<UINT>(TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, screenX, screenY, 0, hwnd_, nullptr));
-    DestroyMenu(menu);
-    if (cmd == kCtxCmdRemove) deleteHistoryItem(itemId);
-    else if (cmd == kCtxCmdClear) clearAllHistory();
 }
 
 void MainWindow::onSearchTextChanged() {
@@ -524,6 +391,7 @@ void MainWindow::onSubmitQuery() {
     std::string q = trimAscii(searchEdit_ ? ui::getEditTextUtf8(searchEdit_) : searchText_);
     if (q.empty()) return;
     historyScrollX_ = 0.0f;
+    targetHistoryScrollX_ = 0.0f;
     beginManualQuery(q, LookupHistoryStore::nowEpochMs());
 
     uint64_t reqId = 0;
@@ -610,18 +478,6 @@ void MainWindow::hitTest(float x, float y, int& outCtrl, int& outPillIdx, bool& 
             outEncSpkIdx = i;
             return;
         }
-    }
-}
-
-void MainWindow::syncPillDeleteRevealTimer(int nextPillIdx) {
-    uint64_t nextId = (nextPillIdx >= 0 && nextPillIdx < static_cast<int>(histPills_.size()))
-        ? histPills_[static_cast<size_t>(nextPillIdx)].id : 0;
-    if (nextId == pillRevealTargetId_) return;
-    if (hwnd_) KillTimer(hwnd_, kTimerPillDeleteReveal);
-    pillRevealTargetId_ = nextId;
-    pillDeleteRevealed_ = false;
-    if (nextId != 0 && hwnd_ && !railDragging_) {
-        SetTimer(hwnd_, kTimerPillDeleteReveal, kPillDeleteRevealDelayMs, nullptr);
     }
 }
 
@@ -734,6 +590,15 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
 
+        case WM_MOVE:
+            if (vsyncReady_) vsyncPacer_.updateTargetMonitorAt({ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) });
+            return 0;
+
+        case WM_APP_MAIN_VSYNC:
+            vsyncPacer_.acknowledgeTick();
+            tickAnimation();
+            return 0;
+
         case WM_DPICHANGED:
             ui::applyDpiChanged(hwnd_, wParam, lParam, dpiScale_, inDpiChange_,
                                 [this]() { updateSearchEditFontAndLayout(); });
@@ -778,37 +643,18 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 const float stepDip = platform::win32::querySystemWheelScrollDip(rawDelta, 22.0f, bodyViewH);
                 if (std::fabs(stepDip) > 0.01f) {
                     if (maxScrollY_ > 0.5f) sentenceHover_ = {};
-                    scrollY_ = std::max(0.0f, std::min(maxScrollY_, scrollY_ - stepDip));
-                    InvalidateRect(hwnd_, nullptr, FALSE);
+                    targetScrollY_ = std::clamp(targetScrollY_ - stepDip, 0.0f, maxScrollY_);
+                    if (vsyncReady_) startAnimPacer();
+                    else { scrollY_ = targetScrollY_; InvalidateRect(hwnd_, nullptr, FALSE); }
                 }
                 return 0;
             }
             break;
         }
-
-        case WM_LBUTTONDOWN: {
-            float x = static_cast<float>(GET_X_LPARAM(lParam)) / dpiScale_;
-            float y = static_cast<float>(GET_Y_LPARAM(lParam)) / dpiScale_;
-            railDownPillId_ = 0;
-            railDownPillDel_ = false;
-            if (isPointInHistoryRail(x, y)) {
-                int ctrl = 0, pill = -1, encSpk = -1;
-                bool pillDel = false;
-                hitTest(x, y, ctrl, pill, pillDel, encSpk);
-                if (pill >= 0 && pill < static_cast<int>(histPills_.size())) {
-                    railDownPillId_ = histPills_[static_cast<size_t>(pill)].id;
-                    railDownPillDel_ = pillDel;
-                }
-                if (!pillDel && historyMaxScrollX_ > 0.5f) {
-                    railPointerDown_ = true;
-                    railDragging_ = false;
-                    railDragStartX_ = x;
-                    railDragStartScrollX_ = historyScrollX_;
-                    SetCapture(hwnd_);
-                }
-            }
+        case WM_LBUTTONDOWN:
+            handleRailMouseDown(static_cast<float>(GET_X_LPARAM(lParam)) / dpiScale_,
+                                static_cast<float>(GET_Y_LPARAM(lParam)) / dpiScale_);
             return 0;
-        }
 
         case WM_MOUSEMOVE: {
             bool chromeDirty = chrome_.clearCaptionHover(false);
@@ -818,28 +664,13 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             lastMouseX_ = static_cast<float>(GET_X_LPARAM(lParam)) / dpiScale_;
             lastMouseY_ = static_cast<float>(GET_Y_LPARAM(lParam)) / dpiScale_;
-
-            if (railPointerDown_) {
-                float dx = lastMouseX_ - railDragStartX_;
-                if (!railDragging_ && std::fabs(dx) > 5.0f) railDragging_ = true;
-                if (railDragging_) {
-                    historyScrollX_ = std::max(0.0f, std::min(historyMaxScrollX_, railDragStartScrollX_ - dx));
-                    hoveredPillIdx_ = -1;
-                    hoveredPillDelete_ = false;
-                    syncPillDeleteRevealTimer(-1);
-                    InvalidateRect(hwnd_, nullptr, FALSE);
-                    return 0;
-                }
-            }
+            if (handleRailMouseMove(lastMouseX_)) return 0;
             refreshHoverAtCursor(chromeDirty);
             return 0;
         }
-
         case WM_CAPTURECHANGED:
-            railPointerDown_ = false;
-            railDragging_ = false;
+            railPointerDown_ = railDragging_ = railDownPillDel_ = false;
             railDownPillId_ = 0;
-            railDownPillDel_ = false;
             return 0;
 
         case WM_TIMER:
@@ -896,16 +727,10 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         }
 
         case WM_LBUTTONUP: {
-            bool wasDragging = railDragging_;
-            uint64_t downPillId = railDownPillId_;
-            bool downPillDel = railDownPillDel_;
-            railDownPillId_ = 0;
-            railDownPillDel_ = false;
-            if (railPointerDown_) {
-                railPointerDown_ = false;
-                railDragging_ = false;
-                if (GetCapture() == hwnd_) ReleaseCapture();
-            }
+            bool wasDragging = false;
+            uint64_t downPillId = 0;
+            bool downPillDel = false;
+            handleRailMouseUp(wasDragging, downPillId, downPillDel);
             if (wasDragging) {
                 refreshHoverAtCursor();
                 return 0;
@@ -930,6 +755,7 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             else if (ctrl == CtrlWordSpeaker && cbs_.onSpeak) {
                 activeEncounterSpeakerIdx_ = -1;
                 speaker_.clickWord((dict_.found && !dict_.headword.empty()) ? dict_.headword : currentQuery_, cbs_.onSpeak);
+                if (speaker_.speaking) startAnimPacer();
                 InvalidateRect(hwnd_, nullptr, FALSE);
             } else if (ctrl == CtrlSentSpeaker) {
                 activeEncounterSpeakerIdx_ = -1;
@@ -976,6 +802,7 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 }
                 if (hit.hasSpeakText()) {
                     speaker_.clickInlineWord(hit.speakText, cbs_.onSpeak);
+                    if (speaker_.speaking) startAnimPacer();
                     InvalidateRect(hwnd_, nullptr, FALSE);
                 }
             } else if (searchBoxRect_.contains(x, y) && searchEdit_) {
@@ -1000,6 +827,10 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
 
         case WM_DESTROY:
+            stopAnimPacer();
+            vsyncPacer_.shutdown();
+            vsyncReady_ = false;
+            cachedTips_ = {};
             KillTimer(hwnd_, kTimerCopiedToast);
             KillTimer(hwnd_, kTimerPillDeleteReveal);
             if (searchEdit_) { RemoveWindowSubclass(searchEdit_, editSubProc, 1); searchEdit_ = nullptr; }

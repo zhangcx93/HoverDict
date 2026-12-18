@@ -11,6 +11,9 @@ using Microsoft::WRL::ComPtr;
 
 namespace hoverdict {
 
+void populateSceneWindowContextWin32(HWND hRoot, DWORD rootPid, const RectI& clippedRect,
+                                     bool isFullscreenApp, ScreenContext& outCtx);
+
 namespace {
 
 bool isAllBlackBgra(const std::vector<uint8_t>& bgra) {
@@ -24,8 +27,10 @@ bool isAllBlackBgra(const std::vector<uint8_t>& bgra) {
 HWND findCapturableRootWindowAtPoint(POINT pt) {
     HWND target = WindowFromPoint(pt);
     if (HWND root = target ? GetAncestor(target, GA_ROOT) : nullptr) target = root;
-    if (target && platform::win32::isHoverDictOverlayWindow(target)) {
-        target = platform::win32::findWindowBelowHoverDict(target, pt, true, false, false, false);
+    if (target && (platform::win32::isHoverDictOverlayWindow(target) ||
+                   !IsWindowVisible(target) || IsIconic(target) ||
+                   platform::win32::isWindowCloaked(target))) {
+        target = platform::win32::findWindowBelowHoverDict(target, pt, true, true, true, true);
     }
     return target;
 }
@@ -426,7 +431,18 @@ bool ScreenCapture::captureBitBlt(const RectI& roi, CapturedImage& outImg) {
 
 bool ScreenCapture::captureWindowFallback(int cursorX, int cursorY, const RectI& roi, CapturedImage& outImg) {
     HWND target = findCapturableRootWindowAtPoint(POINT{ cursorX, cursorY });
-    if (!target) return false;
+    if (!target || !IsWindowVisible(target) || IsIconic(target) || platform::win32::isWindowCloaked(target)) {
+        return false;
+    }
+    DWORD pid = 0;
+    const DWORD targetTid = GetWindowThreadProcessId(target, &pid);
+    if (pid == 0 || IsHungAppWindow(target)) return false;
+    if (targetTid != GetCurrentThreadId()) {
+        DWORD_PTR pingAck = 0;
+        if (!SendMessageTimeoutW(target, WM_NULL, 0, 0, SMTO_ABORTIFHUNG | SMTO_NORMAL, 50, &pingAck)) {
+            return false;
+        }
+    }
     RECT wr{};
     if (!GetWindowRect(target, &wr)) return false;
     int ww = wr.right - wr.left, wh = wr.bottom - wr.top;
@@ -466,7 +482,9 @@ bool ScreenCapture::captureWindowFallback(int cursorX, int cursorY, const RectI&
 }
 
 bool ScreenCapture::captureMonitorRoi(HMONITOR hMon, int focusX, int focusY,
-                                      const RectI* explicitRegion, CapturedImage& outImg) {
+                                      const RectI* explicitRegion, CapturedImage& outImg,
+                                      bool allowWindowFallback,
+                                      bool populateCursorContext) {
     std::lock_guard<std::mutex> lock(mu_);
     uint64_t g = invalidGen_.load(std::memory_order_acquire);
     if (g != appliedGen_) { releaseDuplicator(true); appliedGen_ = g; }
@@ -486,8 +504,10 @@ bool ScreenCapture::captureMonitorRoi(HMONITOR hMon, int focusX, int focusY,
     outImg.workRect = { mi.rcWork.left, mi.rcWork.top, mi.rcWork.right, mi.rcWork.bottom };
     outImg.isFullscreenApp = detectFullscreenOnMonitor(hMon, mi.rcMonitor);
     outImg.foregroundHwnd = reinterpret_cast<uintptr_t>(GetForegroundWindow());
-    captureScreenContextAtCursor(focusX, focusY, outImg.monitorRect, outImg.isFullscreenApp,
-                                 outImg.context, &outImg.targetRootHwnd);
+    if (populateCursorContext) {
+        captureScreenContextAtCursor(focusX, focusY, outImg.monitorRect, outImg.isFullscreenApp,
+                                     outImg.context, &outImg.targetRootHwnd);
+    }
 
     RectI roi{};
     if (explicitRegion) {
@@ -535,12 +555,14 @@ bool ScreenCapture::captureMonitorRoi(HMONITOR hMon, int focusX, int focusY,
                 return true;
             }
         } else {
-            CapturedImage fbImg = outImg.cloneMetadata();
-            fbImg.width = 0; fbImg.height = 0;
             if (!preferDxgi && tryDxgiCapture()) return true;
-            if (captureWindowFallback(focusX, focusY, roi, fbImg) && !isAllBlackBgra(fbImg.bgra)) {
-                outImg = std::move(fbImg);
-                return true;
+            if (allowWindowFallback) {
+                CapturedImage fbImg = outImg.cloneMetadata();
+                fbImg.width = 0; fbImg.height = 0;
+                if (captureWindowFallback(focusX, focusY, roi, fbImg) && !isAllBlackBgra(fbImg.bgra)) {
+                    outImg = std::move(fbImg);
+                    return true;
+                }
             }
         }
         return true;
@@ -548,7 +570,7 @@ bool ScreenCapture::captureMonitorRoi(HMONITOR hMon, int focusX, int focusY,
 
     if (!preferDxgi && tryDxgiCapture()) return true;
     if (tryCopyRecentCachedFullscreenFrame(roi, outImg)) { markDxgi(outImg); return true; }
-    return captureWindowFallback(focusX, focusY, roi, outImg);
+    return allowWindowFallback ? captureWindowFallback(focusX, focusY, roi, outImg) : false;
 }
 
 bool ScreenCapture::captureAroundCursor(int cursorX, int cursorY, CapturedImage& outImg) {
@@ -562,6 +584,94 @@ bool ScreenCapture::captureRegion(const RectI& regionRect, CapturedImage& outImg
     HMONITOR hMon = MonitorFromRect(&winRect, MONITOR_DEFAULTTONEAREST);
     return captureMonitorRoi(hMon, (regionRect.left + regionRect.right) / 2,
                              (regionRect.top + regionRect.bottom) / 2, &regionRect, outImg);
+}
+
+bool ScreenCapture::captureSceneExcludingOverlays(const RectI& monitorRect,
+                                                  CapturedImage& outImg,
+                                                  bool maskCaptionOverlay) {
+    if (monitorRect.empty()) return false;
+    // Never capture while a screenshot/snipping overlay is active on top of the desktop.
+    if (platform::win32::isSystemScreenshotForeground()) return false;
+
+    const DWORD selfPid = GetCurrentProcessId();
+    std::vector<RectI> maskRects;
+    HWND topSceneHwnd = nullptr;
+    DWORD topScenePid = 0;
+    RectI topSceneRect{};
+    for (HWND h = GetTopWindow(nullptr); h; h = GetWindow(h, GW_HWNDNEXT)) {
+        if (!IsWindowVisible(h) || IsIconic(h) || platform::win32::isWindowCloaked(h)) continue;
+        DWORD pid = 0;
+        GetWindowThreadProcessId(h, &pid);
+        wchar_t cls[96]{};
+        GetClassNameW(h, cls, static_cast<int>(std::size(cls)));
+        const bool isSelf = (pid == selfPid || platform::win32::isHoverDictOverlayClass(cls));
+        RECT wr{};
+        if (!platform::win32::queryExtendedWindowRect(h, wr)) continue;
+        RectI r{
+            std::max(monitorRect.left, static_cast<int>(wr.left)),
+            std::max(monitorRect.top, static_cast<int>(wr.top)),
+            std::min(monitorRect.right, static_cast<int>(wr.right)),
+            std::min(monitorRect.bottom, static_cast<int>(wr.bottom))
+        };
+        if (r.empty()) continue;
+
+        if (isSelf) {
+            // In transparent subtitle mode, leave the caption overlay unmasked so the live video pixels
+            // behind the outlined text remain 100% visible to the context reasoner.
+            if (!maskCaptionOverlay && wcscmp(cls, L"HoverDict_LiveCaptionWnd") == 0) continue;
+            maskRects.push_back(r);
+            continue;
+        }
+
+        if (!topSceneHwnd && pid != 0 && !platform::win32::isDesktopOrTaskbarClass(cls) &&
+            r.width() >= 120 && r.height() >= 80) {
+            LONG_PTR ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+            const bool clickThrough = ((ex & WS_EX_TRANSPARENT) != 0) && ((ex & WS_EX_LAYERED) != 0);
+            if (!clickThrough && !IsHungAppWindow(h)) {
+                topSceneHwnd = h;
+                topScenePid = pid;
+                topSceneRect = r;
+            }
+        }
+    }
+
+    // Use pure non-intrusive DXGI / BitBlt capture (NEVER synchronous cross-process PrintWindow,
+    // which returns stale frames on Chromium video and can stall other apps or screenshot tools!).
+    RECT winRect{ monitorRect.left, monitorRect.top, monitorRect.right, monitorRect.bottom };
+    HMONITOR hMon = MonitorFromRect(&winRect, MONITOR_DEFAULTTONEAREST);
+    if (!captureMonitorRoi(hMon,
+                           (monitorRect.left + monitorRect.right) / 2,
+                           (monitorRect.top + monitorRect.bottom) / 2,
+                           &monitorRect,
+                           outImg,
+                           /*allowWindowFallback=*/false,
+                           /*populateCursorContext=*/false) ||
+        !outImg.valid()) {
+        return false;
+    }
+    if (topSceneHwnd) {
+        outImg.targetRootHwnd = reinterpret_cast<uintptr_t>(topSceneHwnd);
+        populateSceneWindowContextWin32(topSceneHwnd, topScenePid, topSceneRect,
+                                        outImg.isFullscreenApp, outImg.context);
+    } else {
+        outImg.context.surfaceKind = outImg.isFullscreenApp ? "fullscreen" : "desktop";
+    }
+    for (const RectI& sr : maskRects) {
+        const int x0 = std::clamp(sr.left - outImg.screenX, 0, outImg.width);
+        const int y0 = std::clamp(sr.top - outImg.screenY, 0, outImg.height);
+        const int x1 = std::clamp(sr.right - outImg.screenX, 0, outImg.width);
+        const int y1 = std::clamp(sr.bottom - outImg.screenY, 0, outImg.height);
+        for (int y = y0; y < y1; ++y) {
+            uint8_t* row = outImg.bgra.data() + static_cast<size_t>(y) * outImg.width * 4u;
+            for (int x = x0; x < x1; ++x) {
+                row[x * 4 + 0] = 44;
+                row[x * 4 + 1] = 38;
+                row[x * 4 + 2] = 40;
+                row[x * 4 + 3] = 255;
+            }
+        }
+    }
+    return true;
 }
 
 bool ScreenCapture::tryCaptureFreshPatchDxgi(const RectI& patchRect, CapturedImage& outPatch, bool& outUnchanged) {

@@ -7,6 +7,7 @@
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
+#import <QuartzCore/QuartzCore.h>
 
 #include <algorithm>
 #include <cmath>
@@ -170,7 +171,7 @@ namespace hoverdict {
 struct MacWordHighlightPresenter::Impl {
     HoverDictWordHighlightPanel* window = nil;
     HoverDictHighlightView* view = nil;
-    NSTimer* timer = nil;
+    macui::MacDisplayFramePacer pacer;
 
     bool visible = false;
     bool armed = false;
@@ -189,11 +190,11 @@ struct MacWordHighlightPresenter::Impl {
     float sweepProgress = 0.0f;
     float animStartAlpha = 0.0f;
     float animDurationMs = 150.0f;
-    uint64_t animStartMs = 0;
+    CFTimeInterval animStartSec = 0.0;
 
     ~Impl() {
         releasePaths();
-        if (timer) { [timer invalidate]; timer = nil; }
+        pacer.stop();
         if (window) { [window orderOut:nil]; window = nil; }
     }
 
@@ -236,15 +237,14 @@ struct MacWordHighlightPresenter::Impl {
 
     void ensureTimer() {
         bool need = visible && (phase == Phase::FadingIn || phase == Phase::FadingOut);
-        if (need && !timer) {
-            Impl* self = this;
-            timer = [NSTimer scheduledTimerWithTimeInterval:(1.0 / 60.0) repeats:YES block:^(NSTimer* /*t*/) {
-                self->onTick();
-            }];
-            [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
-        } else if (!need && timer) {
-            [timer invalidate];
-            timer = nil;
+        if (need) {
+            if (!pacer.isRunning()) {
+                pacer.start(window, [this]() { onTick(); });
+            } else {
+                pacer.updateWindow(window);
+            }
+        } else if (pacer.isRunning()) {
+            pacer.stop();
         }
     }
 
@@ -253,8 +253,8 @@ struct MacWordHighlightPresenter::Impl {
             ensureTimer();
             return;
         }
-        const uint64_t now = platform::monotonicMs();
-        float t = std::clamp(static_cast<float>(now - animStartMs) / std::max(16.0f, animDurationMs), 0.0f, 1.0f);
+        const float elapsedMs = static_cast<float>((CACurrentMediaTime() - animStartSec) * 1000.0);
+        float t = std::clamp(elapsedMs / std::max(16.0f, animDurationMs), 0.0f, 1.0f);
         if (phase == Phase::FadingIn) {
             float e = easeOutCubic(t);
             sweepProgress = e;
@@ -283,7 +283,7 @@ struct MacWordHighlightPresenter::Impl {
         armed = false;
         phase = Phase::Hidden;
         alpha = 0.0f;
-        if (timer) { [timer invalidate]; timer = nil; }
+        pacer.stop();
         if (window) [window orderOut:nil];
         if (wasVisible && onHidden) onHidden();
     }
@@ -423,7 +423,7 @@ void MacWordHighlightPresenter::showWord(uint64_t requestId,
         impl_->sweepProgress = 0.05f;
         impl_->alpha = 0.20f;
         impl_->animDurationMs = std::clamp(fadeInMs, 60.0f, 320.0f);
-        impl_->animStartMs = platform::monotonicMs();
+        impl_->animStartSec = CACurrentMediaTime();
 
         RectI surfRect{ spec.surfaceLeftPx, spec.surfaceTopPx,
                         spec.surfaceLeftPx + spec.surfaceWidthPx,
@@ -463,7 +463,7 @@ void MacWordHighlightPresenter::onPopupDismissed(bool quickFade) {
         impl_->phase = Impl::Phase::FadingOut;
         impl_->animStartAlpha = impl_->alpha;
         impl_->animDurationMs = quickFade ? 110.0f : 185.0f;
-        impl_->animStartMs = platform::monotonicMs();
+        impl_->animStartSec = CACurrentMediaTime();
         impl_->ensureTimer();
     }
 }

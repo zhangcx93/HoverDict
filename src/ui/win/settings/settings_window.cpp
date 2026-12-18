@@ -56,6 +56,7 @@ void SettingsWindow::close() {
     closeAllChildDialogs();
     detachAllObservers();
     if (mailbox_) { mailbox_->cancel(); mailbox_.reset(); }
+    asyncTasks_.reapFinished();
     if (hwnd_) { DestroyWindow(hwnd_); hwnd_ = nullptr; }
     surface_.releaseBackBuffer();
     editHost_.resetResources();
@@ -187,6 +188,8 @@ void SettingsWindow::show(HINSTANCE hInst,
     footerNotice_.clear();       footerNoticeKind_ = 0;
     suppressEditChange_ = false;
     deletedActiveModel_ = false;
+    userPickedBuiltinModel_ = false;
+    dirtyCacheValid_ = false;
     hwInv_ = {};
     dlSnap_ = modelMgr_->downloadState();
 
@@ -331,6 +334,7 @@ void SettingsWindow::onModelsChangedFromLibrary(const std::string& deletedModelI
         }
     }
     if (activeProvider_ == AiProvider::BuiltinLocal) applyBuiltinSelectionToWorkingConfig();
+    invalidateDirtyCache();
     relayoutAndRepaint();
 }
 
@@ -338,6 +342,11 @@ void SettingsWindow::openModelLibraryDialog() {
     closeDropdown();
     if (!hwnd_ || !modelMgr_) return;
     if (modelLibDlg_ && modelLibDlg_->isOpen()) { SetForegroundWindow(modelLibDlg_->hwnd()); return; }
+    if (modelLibDlg_) {
+        modelLibDlg_->close();
+        asyncTasks_.adoptFrom(modelLibDlg_->taskGroup());
+        modelLibDlg_.reset();
+    }
 
     auto settingsMb = mailbox_;
     modelLibDlg_ = std::make_unique<ModelLibraryDialog>();
@@ -350,6 +359,7 @@ void SettingsWindow::openModelLibraryDialog() {
         [this](const std::string& mirrorUrl) {
             workingCfg_.ai.hfMirrorUrl = mirrorUrl;
             footerNotice_.clear();
+            invalidateDirtyCache();
             if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
         },
         onBeforeDelete_,
@@ -357,6 +367,7 @@ void SettingsWindow::openModelLibraryDialog() {
             rebindModelManagerObserver();
             if (modelMgr_) dlSnap_ = modelMgr_->downloadState();
             refreshInstalledModels();
+            invalidateDirtyCache();
             relayoutAndRepaint();
         },
         [settingsMb](const std::string& deletedModelId) {
@@ -373,6 +384,11 @@ void SettingsWindow::openDictCatalogDialog() {
     closeDropdown();
     if (!hwnd_ || !dictDownloader_) return;
     if (dictDlg_ && dictDlg_->isOpen()) { SetForegroundWindow(dictDlg_->hwnd()); return; }
+    if (dictDlg_) {
+        dictDlg_->close();
+        asyncTasks_.adoptFrom(dictDlg_->taskGroup());
+        dictDlg_.reset();
+    }
 
     std::string initSrc = sourceLanguages_.empty() ? "en" : normalizeSourceLanguageCode(sourceLanguages_[0]);
     std::string initTgt;
@@ -421,6 +437,7 @@ void SettingsWindow::handleClickTarget(const ClickTarget& ct) {
             AppConfig updated = buildFinalConfig();
             savedCfg_ = workingCfg_ = updated;
             deletedActiveModel_ = false;
+            userPickedBuiltinModel_ = false;
             if (edHoldMs_) {
                 std::string holdStr = std::to_string(updated.holdMs);
                 if (ui::getEditTextUtf8(edHoldMs_) != holdStr) {
@@ -430,6 +447,7 @@ void SettingsWindow::handleClickTarget(const ClickTarget& ct) {
                     suppressEditChange_ = prev;
                 }
             }
+            invalidateDirtyCache();
             if (onApply_) onApply_(updated);
             footerNotice_ = L"\x2713 " + trW(uiLang_, StrId::SetFooterSaved);
             footerNoticeKind_ = 2;
@@ -446,9 +464,11 @@ void SettingsWindow::handleClickTarget(const ClickTarget& ct) {
             break;
     }
 
-    if (handleAiSetupAction(ct)) return;
-    if (handleAboutAction(ct)) return;
+    invalidateDirtyCache();
+    if (handleAiSetupAction(ct)) { invalidateDirtyCache(); return; }
+    if (handleAboutAction(ct)) { invalidateDirtyCache(); return; }
     handleGeneralLangOrDictAction(ct);
+    invalidateDirtyCache();
 }
 
 LRESULT SettingsWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -492,8 +512,9 @@ LRESULT SettingsWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                         cloudStatusText_.clear();
                         cloudStatusKind_ = 0;
                     }
+                    invalidateDirtyCache();
+                    InvalidateRect(hwnd_, nullptr, FALSE);
                 }
-                InvalidateRect(hwnd_, nullptr, FALSE);
             }
             return 0;
 

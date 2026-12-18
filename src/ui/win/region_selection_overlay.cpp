@@ -83,11 +83,14 @@ bool RegionSelectionOverlay::create(HINSTANCE hInst) {
     SetWindowDisplayAffinity(boxHwnd_,  kWdaExcludeFromCapture);
     SetWindowDisplayAffinity(veilHwnd_, kWdaExcludeFromCapture);
     SetWindowDisplayAffinity(hintHwnd_, kWdaExcludeFromCapture);
+    vsyncReady_ = vsyncPacer_.start(boxHwnd_, WM_APP_REGION_VSYNC);
     return true;
 }
 
 void RegionSelectionOverlay::destroy() {
     hideImmediate();
+    vsyncPacer_.shutdown();
+    vsyncReady_ = false;
     boxSurf_.release();
     hintSurf_.release();
     if (boxHwnd_)  { DestroyWindow(boxHwnd_);  boxHwnd_ = nullptr; }
@@ -97,6 +100,9 @@ void RegionSelectionOverlay::destroy() {
 }
 
 void RegionSelectionOverlay::hideBoxOnly() {
+    if (vsyncReady_) {
+        vsyncPacer_.setActive(false);
+    }
     if (throttleTimerRunning_ && boxHwnd_) {
         KillTimer(boxHwnd_, kThrottleTimerId);
         throttleTimerRunning_ = false;
@@ -133,18 +139,24 @@ void RegionSelectionOverlay::updateDragRect(const RectI& screenRect, bool dark) 
     pendingRect_ = screenRect;
     hasPendingRender_ = true;
 
-    const auto now = std::chrono::steady_clock::now();
-    const double sinceLastMs = boxVisible_
-        ? std::chrono::duration<double, std::milli>(now - lastRender_).count()
-        : 100.0;
-    if (sinceLastMs >= 7.0) {
+    const POINT midPt{ (screenRect.left + screenRect.right) / 2,
+                       (screenRect.top + screenRect.bottom) / 2 };
+    vsyncPacer_.updateTargetMonitorAt(midPt);
+
+    if (!boxVisible_) {
         if (throttleTimerRunning_) {
             KillTimer(boxHwnd_, kThrottleTimerId);
             throttleTimerRunning_ = false;
         }
         renderBoxNow();
+        return;
+    }
+
+    if (vsyncReady_) {
+        vsyncPacer_.requestSingleFrame();
     } else if (!throttleTimerRunning_) {
-        SetTimer(boxHwnd_, kThrottleTimerId, 8, nullptr);
+        const UINT fbMs = static_cast<UINT>(std::max(1, 1000 / std::max(30, vsyncPacer_.refreshHz())));
+        SetTimer(boxHwnd_, kThrottleTimerId, fbMs, nullptr);
         throttleTimerRunning_ = true;
     }
 }
@@ -153,7 +165,6 @@ void RegionSelectionOverlay::renderBoxNow(bool isRetry) {
     if (!boxHwnd_ || !hasPendingRender_ || pendingRect_.empty()) return;
     const RectI activeRect = pendingRect_;
     hasPendingRender_ = false;
-    lastRender_ = std::chrono::steady_clock::now();
 
     const int cx = (activeRect.left + activeRect.right) / 2;
     const int cy = (activeRect.top + activeRect.bottom) / 2;
@@ -168,7 +179,7 @@ void RegionSelectionOverlay::renderBoxNow(bool isRetry) {
     const int surfH = std::min(4096, activeRect.height() + padPx * 2);
     if (surfW <= 0 || surfH <= 0) return;
 
-    if (!boxSurf_.beginDraw(surfW, surfH, scale, true)) return;
+    if (!boxSurf_.beginDraw(surfW, surfH, scale, true, nullptr, true)) return;
 
     ID2D1RenderTarget* rt = boxSurf_.rt();
     rt->Clear(D2D1::ColorF(0, 0, 0, 0));
@@ -224,18 +235,17 @@ void RegionSelectionOverlay::renderBoxNow(bool isRetry) {
         rt->DrawRoundedRectangle(rr, dashBr.Get(), 1.35f, dashStyle.Get());
     }
 
-    if (!boxVisible_) {
-        SetWindowPos(boxHwnd_, HWND_TOPMOST, surfLeft, surfTop, surfW, surfH, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        boxVisible_ = true;
-    } else {
-        SetWindowPos(boxHwnd_, HWND_TOPMOST, surfLeft, surfTop, surfW, surfH, SWP_NOACTIVATE);
-    }
-
     if (!boxSurf_.endDrawToLayeredWindow(boxHwnd_, { surfLeft, surfTop }, 255)) {
         if (!isRetry) {
             hasPendingRender_ = true;
             renderBoxNow(true);
         }
+        return;
+    }
+    if (!boxVisible_) {
+        SetWindowPos(boxHwnd_, HWND_TOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        boxVisible_ = true;
     }
 }
 
@@ -298,8 +308,9 @@ void RegionSelectionOverlay::showHintPill(UiLang uiLang, bool dark) {
         }
     }
 
-    SetWindowPos(hintHwnd_, HWND_TOPMOST, dstX, dstY, surfW, surfH, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     hintSurf_.endDrawToLayeredWindow(hintHwnd_, { dstX, dstY }, 255);
+    SetWindowPos(hintHwnd_, HWND_TOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
 }
 
 void RegionSelectionOverlay::startSnipMode(UiLang uiLang, bool dark) {
@@ -325,6 +336,10 @@ LRESULT RegionSelectionOverlay::handleBoxMessage(UINT msg, WPARAM wParam, LPARAM
     switch (msg) {
         case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
         case WM_NCHITTEST:     return HTTRANSPARENT;
+        case WM_APP_REGION_VSYNC:
+            vsyncPacer_.acknowledgeTick();
+            if (hasPendingRender_) renderBoxNow();
+            return 0;
         case WM_TIMER:
             if (wParam == kThrottleTimerId) {
                 KillTimer(boxHwnd_, kThrottleTimerId);

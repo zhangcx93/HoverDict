@@ -1,5 +1,7 @@
 #include "test_harness.h"
 
+#include "app/lookup_orchestrator.h"
+#include "audio/audio_codec.h"
 #include "common/config.h"
 #include "common/key_codes.h"
 #include "common/types.h"
@@ -802,5 +804,180 @@ void testTouchpadGestureAndCapabilities() {
     auto liveCaps = platform::detectTouchpadCapabilities();
     if (!liveCaps.hasTouchpad) {
         EXPECT_TRUE(!liveCaps.supportsThreeFingerTap && !liveCaps.supportsForceClick);
+    }
+
+    // 7) DualStreamAudioMixer16k & IdleSilencePacer16k behavioral invariants (Both mode + pause heartbeat)
+    {
+        DualStreamAudioMixer16k mixer;
+        std::vector<int16_t> sys20ms(320, 4000);  // 20ms @ 16 kHz
+        std::vector<int16_t> mic10ms(160, 2000);  // 10ms @ 16 kHz
+        std::vector<int16_t> out;
+
+        // Tick 1 (t=100ms): sys pushes 320 samples, mic pushes 160 -> mixes 160 lock-step (zero mid-speech 0-holes!)
+        mixer.pushSystem(sys20ms.data(), sys20ms.size(), 100);
+        mixer.pushMic(mic10ms.data(), mic10ms.size(), 100);
+        mixer.drainReady(100, true, true, out);
+        EXPECT_EQ(out.size(), static_cast<size_t>(160));
+        for (int16_t s : out) EXPECT_EQ(s, static_cast<int16_t>(6000));
+
+        // Tick 2 (t=110ms): only mic pushes its second 10ms packet -> mixes remaining 160 sys + 160 mic seamlessly!
+        mixer.pushMic(mic10ms.data(), mic10ms.size(), 110);
+        mixer.drainReady(110, true, true, out);
+        EXPECT_EQ(out.size(), static_cast<size_t>(160));
+        for (int16_t s : out) EXPECT_EQ(s, static_cast<int16_t>(6000));
+
+        // Loopback pauses (no more pushSystem), mic keeps pushing at t=125ms & t=145ms (>=32ms since lastSysPush=100ms)
+        mixer.pushMic(mic10ms.data(), mic10ms.size(), 125);
+        mixer.drainReady(125, true, true, out);
+        EXPECT_TRUE(out.empty()); // < 32ms skew wait: holds 10ms briefly in case loopback packet is slightly late
+        mixer.pushMic(mic10ms.data(), mic10ms.size(), 145);
+        mixer.drainReady(145, true, true, out);
+        EXPECT_EQ(out.size(), static_cast<size_t>(320)); // Both mic packets flushed cleanly with 0-padded loopback!
+        for (int16_t s : out) EXPECT_EQ(s, static_cast<int16_t>(2000));
+
+        // IdleSilencePacer16k delivers exact 1.0x wall-clock silence across 16ms polling ticks
+        IdleSilencePacer16k pacer;
+        pacer.onRealSamples(1000);
+        size_t totalSil = 0;
+        for (uint64_t t = 1016; t <= 1496; t += 16) {
+            totalSil += pacer.pollSilenceSamples(t);
+        }
+        // 496ms elapsed @ 16 samples/ms = 7936 samples (within one 16ms poll tick of 1.0x real-time)
+        EXPECT_TRUE(totalSil >= 7600u && totalSil <= 8000u);
+
+        // StreamingResampler16k::processSilence preserves fractional 44.1->16kHz phase across packets
+        StreamingResampler16k rs;
+        std::vector<int16_t> silOut;
+        for (int pkt = 0; pkt < 100; ++pkt) {
+            rs.processSilence(441, 44100, silOut); // 100 * 10ms = 1.000s -> 16000 samples
+        }
+        EXPECT_TRUE(silOut.size() >= 15999u && silOut.size() <= 16001u);
+    }
+
+    // 8) LookupOrchestrator direct Live Caption hit skips screen capture & notifyPopupHidden unfreezes pinned popup
+    {
+        struct FailScreenCapture final : IScreenCapture {
+            std::atomic<int> captureCalls{ 0 };
+            bool captureAroundCursor(int, int, CapturedImage&) override {
+                captureCalls.fetch_add(1, std::memory_order_acq_rel);
+                return false;
+            }
+            bool captureRegion(const RectI&, CapturedImage&) override { return false; }
+            void invalidate() override {}
+        };
+        struct DummyOcr final : IOcrEngine {
+            OcrHit recognizeAtCursor(const CapturedImage&, const WordExistsFn&, const OcrPickupOptions&) override {
+                return {};
+            }
+            std::string recognizeRegionText(const CapturedImage&, const OcrPickupOptions&) override { return {}; }
+        };
+        struct FakePopup final : IPopupPresenter {
+            bool visible = false;
+            bool pinned = false;
+            std::string shownWord;
+            std::function<void(bool)> onVisChanged;
+            void showOffline(uint64_t, const DictEntry& entry, const OcrHit& hit, const CapturedImage&, const AppConfig&, bool) override {
+                visible = true;
+                shownWord = !hit.word.empty() ? hit.word : entry.headword;
+                if (onVisChanged) onVisChanged(true);
+            }
+            void showVisionFallbackPending(uint64_t, const CapturedImage&, const AppConfig&) override {}
+            void applyAiResult(uint64_t, const AiExplainResult&, const DictEntry*) override {}
+            void finishAiPending(uint64_t, bool, const std::string&) override {}
+            void showParagraphPending(uint64_t, const RectI&, const CapturedImage&, const AppConfig&, const std::string&) override {}
+            void appendParagraphStreamChunk(uint64_t, const std::string&) override {}
+            void finishParagraphStream(uint64_t, bool, const std::string&, const std::string&) override {}
+            void speakWord() override {}
+            void hide() override {
+                if (visible) {
+                    visible = false;
+                    pinned = false;
+                    if (onVisChanged) onVisChanged(false);
+                }
+            }
+            bool isPinned() const override { return pinned; }
+        };
+        struct FakeHighlight final : IWordHighlightPresenter {
+            void showWord(uint64_t, const RectI&, uint32_t, const RectI&, const WordBackdropStyle&,
+                          const WordContentSignature&, const WordHighlightAnchor&, float, bool) override {}
+            bool promoteOrAcknowledgeArmed(uint64_t) override { return true; }
+            void cancelUnarmed(uint64_t) override {}
+            void onPopupDismissed(bool) override {}
+            void hideImmediate() override {}
+            bool isVisible() const override { return false; }
+            uint64_t activeRequestId() const override { return 0; }
+        };
+
+        FailScreenCapture failCap;
+        DummyOcr dummyOcr;
+        DictManager dictMgr;
+        FakePopup popup;
+        FakeHighlight highlight;
+        AppConfig cfg;
+        cfg.ai.enabled = false;
+        cfg.ai.provider = "off";
+        cfg.autoReadOnHover = false;
+
+        std::mutex evMu;
+        std::vector<UiEvent> uiEvents;
+        bool captionFrozen = false;
+
+        LookupOrchestrator orch;
+        popup.onVisChanged = [&](bool vis) {
+            if (!vis) orch.notifyPopupHidden();
+        };
+        orch.attach({
+            &failCap, &dummyOcr, nullptr, &dictMgr, &popup, &highlight, &cfg,
+            [&](UiEvent ev) {
+                std::lock_guard<std::mutex> lk(evMu);
+                uiEvents.push_back(std::move(ev));
+            },
+            nullptr, nullptr, nullptr, nullptr, nullptr,
+            [](int cx, int cy, OcrHit& outHit) {
+                outHit.found = true;
+                outHit.rawToken = "ephemeral";
+                outHit.word = "ephemeral";
+                outHit.sentence = "Live caption ephemeral subtitle.";
+                outHit.hasSentenceContext = true;
+                outHit.wordRect = { cx - 20, cy - 8, cx + 20, cy + 8 };
+                return true;
+            },
+            [&](bool frozen) { captionFrozen = frozen; }
+        });
+        orch.start();
+
+        orch.onHoldTriggeredAt(400, 300);
+        EXPECT_TRUE(captionFrozen);
+
+        const uint64_t deadline = platform::monotonicMs() + 2000ULL;
+        while (platform::monotonicMs() < deadline) {
+            std::vector<UiEvent> batch;
+            {
+                std::lock_guard<std::mutex> lk(evMu);
+                batch.swap(uiEvents);
+            }
+            for (auto& ev : batch) {
+                if (ev.kind == UiEvent::Kind::OfflineReady && ev.offline) {
+                    orch.handleOfflineReady(std::move(ev.offline));
+                }
+            }
+            if (popup.visible) break;
+            platform::sleepMs(5);
+        }
+        EXPECT_TRUE(popup.visible);
+        EXPECT_EQ(popup.shownWord, std::string("ephemeral"));
+        EXPECT_EQ(failCap.captureCalls.load(std::memory_order_acquire), 0); // Zero screen capture calls!
+
+        // Pinning keeps popup open & caption frozen on mouse-leave dismiss, while closing via [X] (popup.hide) unfreezes!
+        popup.pinned = true;
+        orch.onPopupDismissed(false);
+        EXPECT_TRUE(popup.visible);
+        EXPECT_TRUE(captionFrozen);
+
+        popup.hide();
+        EXPECT_TRUE(!popup.visible);
+        EXPECT_TRUE(!captionFrozen);
+
+        orch.stop();
     }
 }

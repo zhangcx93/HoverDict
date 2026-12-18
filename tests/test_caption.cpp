@@ -6,7 +6,12 @@
 #include "audio/audio_capture.h"
 #include "audio/audio_codec.h"
 #include "caption/caption_client.h"
+#include "caption/caption_fallback_pipeline.h"
+#include "caption/caption_orchestrator.h"
 #include "caption/caption_reconciler.h"
+#include "caption/caption_stream_align.h"
+#include "caption/caption_text_format.h"
+#include "caption/caption_types.h"
 #include "caption/vad_chunker.h"
 #include "common/config.h"
 #include "common/fs_utils.h"
@@ -354,7 +359,7 @@ void testLiveCaptionPipelineAndLayout() {
         EXPECT_TRUE(!autoBindInstalledLocalModelIfNeeded(bindCfg, mmReload));
         EXPECT_TRUE(bindCfg.ai.managedLlama.modelPath.empty());
 
-        // Route A: Gemini Cloud API -> RealtimeGeminiLive (WebSocket gemini-transcribe-live-1 + async SSE translate)
+        // Route A: Gemini Cloud API -> RealtimeGeminiLive (WebSocket gemini-transcribe-live-1 + two-tier async SSE translate)
         AppConfig geminiCfg;
         geminiCfg.ai.enabled = true;
         geminiCfg.ai.provider = "cloud_api";
@@ -363,13 +368,24 @@ void testLiveCaptionPipelineAndLayout() {
         geminiCfg.ai.cloudApiKey = "test-key";
         auto rGemini = resolveCaptionRoute(geminiCfg, mmReload);
         EXPECT_TRUE(rGemini.kind == CaptionRouteKind::RealtimeGeminiLive);
-        EXPECT_EQ(rGemini.translateModel, std::string("gemini-3.5-flash-lite"));
-        EXPECT_EQ(rGemini.translateFallbackModel, std::string("gemini-3.6-flash"));
+        EXPECT_EQ(rGemini.translateModel, std::string("gemini-3.6-flash"));
+        EXPECT_EQ(rGemini.translateInterimModel, std::string("gemini-3.5-flash-lite"));
+        EXPECT_EQ(rGemini.translateFallbackModel, std::string("gemini-3.5-flash-lite"));
+
+        // Slow Pro reasoning model still auto-routes live captions to gemini-3.5-flash-lite for snappy latency
+        AppConfig geminiProCfg = geminiCfg;
+        geminiProCfg.ai.cloudModel = "gemini-4-pro";
+        auto rGeminiPro = resolveCaptionRoute(geminiProCfg, mmReload);
+        EXPECT_EQ(rGeminiPro.translateModel, std::string("gemini-3.5-flash-lite"));
+        EXPECT_TRUE(rGeminiPro.translateInterimModel.empty());
+        EXPECT_EQ(rGeminiPro.translateFallbackModel, std::string("gemini-4-pro"));
 
         // Explicit user override for cloudTranslateModel is respected with fallback to primary model
-        geminiCfg.ai.cloudTranslateModel = "gemini-3.6-flash";
+        geminiCfg.ai.cloudTranslateModel = "gemini-3.5-flash-lite";
         auto rGeminiCustom = resolveCaptionRoute(geminiCfg, mmReload);
-        EXPECT_EQ(rGeminiCustom.translateModel, std::string("gemini-3.6-flash"));
+        EXPECT_EQ(rGeminiCustom.translateModel, std::string("gemini-3.5-flash-lite"));
+        EXPECT_TRUE(rGeminiCustom.translateInterimModel.empty());
+        EXPECT_EQ(rGeminiCustom.translateFallbackModel, std::string("gemini-3.6-flash"));
 
         // Route B: OpenAI Cloud API -> RealtimeOpenAi (WebSocket gpt-live-transcribe + async SSE translate)
         AppConfig oaiCfg;
@@ -573,5 +589,252 @@ void testLiveCaptionPipelineAndLayout() {
         EXPECT_EQ(c2.ai.activeSpeechModelId, std::string("qwen3-asr-1.7b-q8_0"));
         EXPECT_TRUE(c1 == c2);
         removeFileIfExistsW(cfgPath);
+    }
+
+    // 6) Stream Alignment, Multilingual Case-Folding, Smart Quotes, Korean Peeling & Monologue Rewrite Safety
+    {
+        // A) Accented Latin / Cyrillic / Greek case-folding & 2-letter Cyrillic non-fuzzy-collision
+        EXPECT_EQ(normalizeCaptionCompareKey("\xC3\x8D""bamos \xC3\x89""tait \xC3\x9C""ber \xD0\xAD\xD1\x82\xD0\xBE"),
+                  normalizeCaptionCompareKey("\xC3\xAD""bamos \xC3\xA9""tait \xC3\xBC""ber \xD1\x8D\xD1\x82\xD0\xBE"));
+        // 2-letter 4-byte UTF-8 Russian words ("да", "на", "не", "за") must NEVER false-match as fuzzy-equal
+        EXPECT_TRUE(!areCaptionWordsFuzzyEchoEqual("\xD0\xB4\xD0\xB0", "\xD0\xBD\xD0\xB0"));
+        EXPECT_TRUE(!areCaptionWordsFuzzyEchoEqual("\xD0\xBD\xD0\xB0", "\xD0\xBD\xD0\xB5"));
+        EXPECT_TRUE(!areCaptionWordsFuzzyEchoEqual("\xD0\xB4\xD0\xB0", "\xD0\xB7\xD0\xB0"));
+        // Genuine >= 4-codepoint single-letter ASR substitution still fuzzy-matches cleanly
+        EXPECT_TRUE(areCaptionWordsFuzzyEchoEqual("\xD0\xBF\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82",
+                                                  "\xD0\xBF\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD0\xB4"));
+
+        // B) Smart closing quotes & mid-sentence "p.m." abbreviation handling
+        auto smartSents = splitCaptionSentences(
+            "He said, \xE2\x80\x9CHello world.\xE2\x80\x9D Let's meet at 3 p.m. tomorrow! "
+            "\xE3\x80\x8C\xE4\xBD\xA0\xE5\xA5\xBD\xE3\x80\x82\xE3\x80\x8F\xE7\xBB\xA7\xE7\xBB\xAD\xE6\xB5\x8B\xE8\xAF\x95");
+        EXPECT_EQ(smartSents.size(), static_cast<size_t>(4));
+        if (smartSents.size() == 4) {
+            EXPECT_EQ(smartSents[0], std::string("He said, \xE2\x80\x9CHello world.\xE2\x80\x9D"));
+            EXPECT_EQ(smartSents[1], std::string("Let's meet at 3 p.m. tomorrow!"));
+            EXPECT_EQ(smartSents[2], std::string("\xE3\x80\x8C\xE4\xBD\xA0\xE5\xA5\xBD\xE3\x80\x82\xE3\x80\x8F"));
+            EXPECT_EQ(smartSents[3], std::string("\xE7\xBB\xA7\xE7\xBB\xAD\xE6\xB5\x8B\xE8\xAF\x95"));
+        }
+
+        // C) Heavy ASR rewrite of last committed clause in a multi-sentence monologue NEVER re-duplicates earlier rows
+        CaptionReconciler rewriteRec;
+        std::vector<RealtimeSegmentAction> rwActs;
+        EXPECT_TRUE(rewriteRec.applyRealtimeInterim(
+            "The architecture handles ten thousand requests per second. "
+            "And we built it for the team. Now latency stays", 1000, true, rwActs));
+        EXPECT_EQ(rewriteRec.segments().size(), static_cast<size_t>(3));
+        const uint64_t rId0 = rewriteRec.segments()[0].id;
+        const uint64_t rId1 = rewriteRec.segments()[1].id;
+        const uint64_t rId2 = rewriteRec.segments()[2].id;
+        rewriteRec.updateSegmentTranslation(rId0, "ZH_S1", true, 1050);
+        rewriteRec.updateSegmentTranslation(rId1, "ZH_S2", true, 1060);
+
+        // Sentence 2 is heavily rewritten (>60% words changed) while Sentence 3 extends: 0 duplicate rows!
+        EXPECT_TRUE(rewriteRec.applyRealtimeInterim(
+            "The architecture handles ten thousand requests per second. "
+            "But they designed those modules around users. Now latency stays ultra low", 1300, true, rwActs));
+        EXPECT_EQ(rewriteRec.segments().size(), static_cast<size_t>(3));
+        EXPECT_EQ(rewriteRec.segments()[0].id, rId0);
+        EXPECT_EQ(rewriteRec.segments()[1].id, rId1);
+        EXPECT_EQ(rewriteRec.segments()[2].id, rId2);
+        EXPECT_EQ(rewriteRec.segments()[0].translation, std::string("ZH_S1"));
+        EXPECT_EQ(rewriteRec.segments()[1].translation, std::string("ZH_S2"));
+        EXPECT_EQ(rewriteRec.segments()[2].original, std::string("Now latency stays ultra low"));
+
+        // Middle-anchor rewrite resyncs cleanly onto Sentence 3 without duplicating anything
+        EXPECT_TRUE(rewriteRec.applyRealtimeInterim(
+            "The architecture handles ten thousand requests per second. "
+            "Completely rewritten middle clause words here. Now latency stays ultra low. Fourth begins", 1600, true, rwActs));
+        EXPECT_EQ(rewriteRec.segments().size(), static_cast<size_t>(4));
+        EXPECT_EQ(rewriteRec.segments()[2].original, std::string("Now latency stays ultra low."));
+        EXPECT_EQ(rewriteRec.segments()[3].original, std::string("Fourth begins"));
+
+        // D) Korean space-delimited eojeol clause peeling never slices a Korean word mid-eojeol
+        const std::string koRunOn =
+            "\xEC\x98\xA4\xEB\x8A\x98 \xEC\x9A\xB0\xEB\xA6\xAC\xEA\xB0\x80 \xEC\x8B\xA4\xEC\x8B\x9C\xEA\xB0\x84 "
+            "\xEC\x9E\x90\xEB\xA7\x89 \xEC\x8B\x9C\xEC\x8A\xA4\xED\x85\x9C\xEC\x9D\x98 \xEB\xB0\x98\xEC\x9D\x91 "
+            "\xEC\x86\x8D\xEB\x8F\x84\xEC\x99\x80 \xEB\xB2\x88\xEC\x97\xAD \xED\x92\x88\xEC\xA7\x88\xEC\x9D\x84 "
+            "\xED\x95\xA8\xEA\xBB\x98 \xEC\xA0\x90\xEA\xB2\x80\xED\x95\x98\xEA\xB3\xA0 \xEC\x9E\x88\xEC\x8A\xB5\xEB\x8B\x88\xEB\x8B\xA4";
+        std::string koHead, koRest;
+        EXPECT_TRUE(tryPeelLongRunOnClause(koRunOn, koHead, koRest));
+        // Joining `koHead + " " + koRest` must reproduce `koRunOn` verbatim (proving split occurred at a space!)
+        EXPECT_EQ(koHead + " " + koRest, koRunOn);
+
+        // E) Oversized unpunctuated final commit peels into >= 2 readable segments
+        CaptionReconciler finalPeelRec;
+        auto fpActs = finalPeelRec.commitRealtimeFinal(
+            "When a speaker delivers a very fast continuous thirty word explanation without any terminal period "
+            "at all because the microphone stayed open across multiple connected clauses in real time",
+            2000, true);
+        EXPECT_TRUE(fpActs.size() >= 2);
+        EXPECT_EQ(finalPeelRec.segments().size(), fpActs.size());
+
+        // F) Session stop sealing prevents next session from matching old anchors or overwriting last row,
+        //    and collectUntranslatedRecent skips confirmed sameLanguage rows
+        CaptionReconciler stopRec;
+        stopRec.applyRealtimeInterim("Unfinished sentence before closing overlay", 1000, true, rwActs);
+        EXPECT_EQ(stopRec.segments().size(), static_cast<size_t>(1));
+        EXPECT_TRUE(stopRec.segments()[0].streaming);
+        stopRec.sealSessionForStop(1200);
+        EXPECT_TRUE(!stopRec.segments()[0].streaming);
+        // Pure target-language row marked sameLanguage does not consume backfill slot
+        stopRec.applyRealtimeInterim("\xE4\xBA\xAF\xE4\xB8\xAD\xE6\x96\x87\xE8\xA1\x8C", 1500, true, rwActs);
+        const uint64_t zhId = stopRec.segments().back().id;
+        stopRec.sealSessionForStop(1600);
+        stopRec.clearSegmentTranslationAndFinish(zhId);
+        EXPECT_EQ(stopRec.segments().size(), static_cast<size_t>(2));
+        EXPECT_EQ(stopRec.segments()[0].original, std::string("Unfinished sentence before closing overlay"));
+        auto backfill = stopRec.collectUntranslatedRecent(1);
+        EXPECT_EQ(backfill.size(), static_cast<size_t>(1));
+        if (!backfill.empty()) {
+            EXPECT_EQ(backfill[0].segId, stopRec.segments()[0].id);
+        }
+    }
+
+    // 7) Rich-Text Currency/Pointer Safety, Streaming Protocol Partial Suppression & CJK Stutter Guard
+    {
+        EXPECT_EQ(normalizeCaptionRichText("Tickets are $5-$10 or $10/$20 today."),
+                  std::string("Tickets are $5-$10 or $10/$20 today."));
+        EXPECT_EQ(normalizeCaptionRichText("Tickets are $5-$", /*streamingPartial=*/true),
+                  std::string("Tickets are $5-"));
+        EXPECT_EQ(normalizeCaptionRichText("Compute *ptr1 + deref*ptr2 and (*p) + (*q)"),
+                  std::string("Compute *ptr1 + deref*ptr2 and (*p) + (*q)"));
+        EXPECT_EQ(normalizeCaptionRichText("$e^\\pi + e^{2\\pi}$"),
+                  std::string("e^\xCF\x80 + e^(2\xCF\x80)"));
+
+        // Streaming protocol parser suppresses incomplete LaTeX/Markdown while preserving parenthesized translations
+        auto partPt = parseCaptionProtocolText("O: Area $\\p\nT: (optional) **bol",
+                                               CaptionDisplayMode::Bilingual,
+                                               /*streamingPartial=*/true);
+        EXPECT_EQ(partPt.original, std::string("Area"));
+        EXPECT_EQ(partPt.translation, std::string("(optional) bol"));
+
+        auto parenDone = parseCaptionProtocolText("O: Optional parameter.\nT: (optional)",
+                                                  CaptionDisplayMode::Bilingual,
+                                                  /*streamingPartial=*/false);
+        EXPECT_EQ(parenDone.translation, std::string("(optional)"));
+
+        // Unspaced CJK single-char & 2-char repetition hallucinations rejected
+        EXPECT_TRUE(!isPlausibleSpeechForAudioDuration(
+            "\xE5\x95\x8A\xE5\x95\x8A\xE5\x95\x8A\xE5\x95\x8A\xE5\x95\x8A\xE5\x95\x8A\xE5\x95\x8A\xE5\x95\x8A\xE5\x95\x8A\xE5\x95\x8A",
+            "", 2.0));
+        EXPECT_TRUE(!isPlausibleSpeechForAudioDuration(
+            "\xE8\xB0\xA2\xE8\xB0\xA2\xE8\xB0\xA2\xE8\xB0\xA2\xE8\xB0\xA2\xE8\xB0\xA2\xE8\xB0\xA2\xE8\xB0\xA2\xE8\xB0\xA2\xE8\xB0\xA2",
+            "", 2.0));
+        EXPECT_TRUE(isPlausibleSpeechForAudioDuration(
+            "\xE4\xBB\x8A\xE5\xA4\xA9\xE6\x88\x91\xE4\xBB\xAC\xE4\xB8\x80\xE8\xB5\xB7\xE6\xB5\x8B\xE8\xAF\x95\xE5\xAD\x97\xE5\xB9\x95",
+            "", 2.0));
+    }
+
+    // 8) VAD Exact Overlap Tracking, Coalescing, Out-of-Order Ascending segId & Orchestrator Config Sync
+    {
+        // A) Breath-pause continuation carries 0 leadingOverlapSamples; mid-speech valley cut carries exact overlap
+        VadClauseChunker vad;
+        std::vector<SpeechAudioChunk> chunks;
+        auto sink = [&](SpeechAudioChunk&& c) { chunks.push_back(std::move(c)); };
+
+        auto leadSpeech = makeSineSpeechPcm16(820, 0.28f);
+        std::vector<int16_t> microPause((kCaptionSampleRate * 200) / 1000, 0);
+        auto contSpeech = makeSineSpeechPcm16(400, 0.28f);
+        std::vector<int16_t> fullStop((kCaptionSampleRate * 520) / 1000, 0);
+        vad.feedPcm16(leadSpeech.data(), leadSpeech.size(), sink);
+        vad.feedPcm16(microPause.data(), microPause.size(), sink);
+        vad.feedPcm16(contSpeech.data(), contSpeech.size(), sink);
+        vad.feedPcm16(fullStop.data(), fullStop.size(), sink);
+        EXPECT_EQ(chunks.size(), static_cast<size_t>(2));
+        if (chunks.size() == 2) {
+            EXPECT_EQ(chunks[0].leadingOverlapSamples, static_cast<size_t>(0));
+            EXPECT_TRUE(chunks[1].isContinuation);
+            EXPECT_EQ(chunks[1].leadingOverlapSamples, static_cast<size_t>(0));
+            EXPECT_TRUE(chunks[1].endedWithFullPause);
+
+            // Coalescing a pause-continuation chunk strips 0 onset samples and propagates endedWithFullPause!
+            const size_t expectedTotal = chunks[0].pcm16Mono.size() + chunks[1].pcm16Mono.size();
+            SpeechAudioChunk merged = chunks[0];
+            merged.endedWithFullPause = false;
+            EXPECT_TRUE(CaptionFallbackPipeline::coalesceQueuedAudioChunk(
+                merged, SpeechAudioChunk(chunks[1]), expectedTotal + 64));
+            EXPECT_EQ(merged.pcm16Mono.size(), expectedTotal);
+            EXPECT_TRUE(merged.endedWithFullPause);
+        }
+
+        // Mid-speech hardMax valley cut populates exact leadingOverlapSamples and strips it cleanly on coalesce
+        chunks.clear();
+        vad.reset();
+        auto nonStopSpeech = makeSineSpeechPcm16(2300, 0.30f);
+        vad.feedPcm16(nonStopSpeech.data(), nonStopSpeech.size(), sink);
+        vad.flush(sink);
+        EXPECT_EQ(chunks.size(), static_cast<size_t>(2));
+        if (chunks.size() == 2) {
+            EXPECT_TRUE(chunks[1].isContinuation && chunks[1].leadingOverlapSamples > 0);
+            const size_t expectedDeduped =
+                chunks[0].pcm16Mono.size() + chunks[1].pcm16Mono.size() - chunks[1].leadingOverlapSamples;
+            SpeechAudioChunk merged = chunks[0];
+            EXPECT_TRUE(CaptionFallbackPipeline::coalesceQueuedAudioChunk(
+                merged, SpeechAudioChunk(chunks[1]), expectedDeduped + 64));
+            EXPECT_EQ(merged.pcm16Mono.size(), expectedDeduped);
+        }
+
+        // Small custom VadChunkConfig never underflows unsigned search indices
+        VadChunkConfig tinyCfg;
+        tinyCfg.onsetSpeechFrames = 2;
+        tinyCfg.minActiveVoiceFrames = 3;
+        tinyCfg.softMaxFrames = 5;
+        tinyCfg.hardMaxFrames = 7;
+        tinyCfg.overlapFrames = 2;
+        VadClauseChunker tinyVad(tinyCfg);
+        chunks.clear();
+        auto shortBurst = makeSineSpeechPcm16(300, 0.30f);
+        tinyVad.feedPcm16(shortBurst.data(), shortBurst.size(), sink);
+        EXPECT_TRUE(!chunks.empty());
+
+        // B) Out-of-order concurrent cloud REST chunks maintain ascending chronological segId order
+        CaptionReconciler oooRec;
+        auto turnA = oooRec.prepareTurnContext(false, 1000, /*allowExtendTail=*/true);
+        auto turnB = oooRec.prepareTurnContext(true, 1500, /*allowExtendTail=*/true);
+        EXPECT_TRUE(!turnB.extendingExistingSegment && turnB.targetSegmentId > turnA.targetSegmentId);
+        // Chunk B arrives from HTTP first, then Chunk A arrives second -> A is inserted ABOVE B!
+        EXPECT_TRUE(oooRec.upsertSegmentOriginalDraft(turnB.targetSegmentId, true, "Second clause arrived early.", true, 1700));
+        EXPECT_TRUE(oooRec.upsertSegmentOriginalDraft(turnA.targetSegmentId, false, "First clause arrived later.", false, 1800));
+        EXPECT_EQ(oooRec.segments().size(), static_cast<size_t>(2));
+        if (oooRec.segments().size() == 2) {
+            EXPECT_EQ(oooRec.segments()[0].id, turnA.targetSegmentId);
+            EXPECT_EQ(oooRec.segments()[1].id, turnB.targetSegmentId);
+        }
+
+        // C) CaptionSpeculativeGate pacing & CaptionOrchestrator config sync + clean teardown
+        CaptionSpeculativeGate gate;
+        EXPECT_TRUE(!gate.shouldSubmit(1, "Too short", CaptionDisplayMode::Bilingual, 1000));
+        EXPECT_TRUE(gate.shouldSubmit(1, "This sentence now has enough words", CaptionDisplayMode::Bilingual, 1100));
+        EXPECT_TRUE(!gate.shouldSubmit(1, "This sentence now has enough words", CaptionDisplayMode::Bilingual, 1200));
+        EXPECT_TRUE(gate.shouldSubmit(1, "This sentence now has enough words, and hits clause punct,", CaptionDisplayMode::Bilingual, 1300));
+
+        CaptionOrchestrator orch;
+        AppConfig oCfg;
+        oCfg.captionSource = "mic";
+        oCfg.captionDisplayMode = "trans";
+        orch.updateConfig(oCfg);
+        auto snap = orch.snapshot();
+        EXPECT_TRUE(snap.source == AudioCaptureSource::Microphone);
+        EXPECT_TRUE(snap.displayMode == CaptionDisplayMode::TranslationOnly);
+        orch.shutdownBlocking();
+
+        // D) reconcileCompletedFallbackChunk: decoupled Stage-2 async translation handoff vs single-pass finalize
+        CaptionReconciler fbRec;
+        const uint64_t fbSeg = fbRec.allocatePendingSegmentId();
+        ResolvedCaptionRoute twoStageRoute;
+        twoStageRoute.kind = CaptionRouteKind::TwoStageLocalSpeech;
+        twoStageRoute.translateEndpoint = "http://127.0.0.1:18080/v1/chat/completions";
+        twoStageRoute.translateModel = "local-llm";
+        CaptionTurnOutcome okOut;
+        okOut.ok = true;
+        okOut.finalTurn.original = "Fast local speech stage one.";
+        okOut.finalTurn.sawStructuredTag = true;
+        std::vector<RealtimeSegmentAction> fbTransActs;
+        bool fbNotifyCtx = false;
+        reconcileCompletedFallbackChunk(fbRec, fbSeg, false, false, CaptionDisplayMode::Bilingual,
+                                        twoStageRoute, okOut, 2000, fbTransActs, fbNotifyCtx);
+        EXPECT_EQ(fbTransActs.size(), static_cast<size_t>(1));
+        EXPECT_TRUE(!fbNotifyCtx && fbRec.segments().size() == 1 && fbRec.segments()[0].streaming);
     }
 }

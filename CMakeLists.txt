@@ -157,23 +157,29 @@ set(HOVERDICT_CORE_SHARED_SOURCES
     src/ai/dict_alignment.cpp
     src/ai/ai_prompts.cpp
     src/ai/ai_protocol.cpp
+    src/ai/ai_stream_json.cpp
+    src/ai/ai_endpoint_caps.cpp
     src/ai/ai_connectors.cpp
     src/ai/ai_hedge.cpp
     src/ai/ai_transport.cpp
     src/ai/ai_decision.cpp
     src/ai/ai_pipeline.cpp
     src/ai/ai_client.cpp
+    src/ai/ai_paragraph_client.cpp
     src/audio/audio_codec.cpp
     src/audio/tts_cloud.cpp
     src/caption/vad_chunker.cpp
     src/caption/caption_text_format.cpp
+    src/caption/caption_stream_align.cpp
     src/caption/caption_reconciler.cpp
     src/caption/caption_reconciler_stream.cpp
     src/caption/speech_runtime.cpp
     src/caption/realtime_protocol.cpp
     src/caption/realtime_caption_session.cpp
+    src/caption/caption_context.cpp
     src/caption/caption_translator.cpp
     src/caption/caption_client.cpp
+    src/caption/caption_fallback_pipeline.cpp
     src/caption/caption_orchestrator.cpp
     src/ai/hardware_probe.cpp
     src/ai/local_runtime.cpp
@@ -301,6 +307,7 @@ if(HOVERDICT_BUILD_APP)
             src/app/win/main_win.cpp
             src/qa/win/qa_helpers.cpp
             src/qa/win/qa_ocr_vision.cpp
+            src/qa/win/qa_caption.cpp
             src/qa/win/qa_ui_runner.cpp
             src/capture/win/screen_context_win.cpp
             src/capture/win/screen_capture_win.cpp
@@ -316,12 +323,14 @@ if(HOVERDICT_BUILD_APP)
             src/ui/win/popup_render.cpp
             src/ui/win/caption_window.cpp
             src/ui/win/caption_glass.cpp
+            src/ui/win/caption_text_layout_win.cpp
             src/ui/win/caption_render.cpp
             src/ui/win/word_highlight_watcher.cpp
             src/ui/win/word_highlight_renderer.cpp
             src/ui/win/word_highlight_overlay.cpp
             src/ui/win/region_selection_overlay.cpp
             src/ui/win/main_window.cpp
+            src/ui/win/main_window_rail.cpp
             src/ui/win/main_window_render.cpp
             src/ui/win/onboarding_window.cpp
             src/ui/win/onboarding_steps.cpp
@@ -502,6 +511,8 @@ if(HOVERDICT_BUILD_TESTS AND BUILD_TESTING)
         tests/test_word_locator.cpp
         tests/test_caption.cpp
         tests/test_caption_realtime.cpp
+        tests/test_caption_context.cpp
+        tests/test_caption_ui.cpp
     )
     target_link_libraries(hoverdict_tests PRIVATE hoverdict_core)
     if(WIN32)

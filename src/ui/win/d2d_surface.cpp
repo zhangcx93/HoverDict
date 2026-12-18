@@ -100,6 +100,24 @@ const CachedIconImage* getCachedAppIconFrame(int targetPx) {
     return res.first->second.pbgra.empty() ? nullptr : &res.first->second;
 }
 
+struct CachedRtIconBitmap {
+    ID2D1RenderTarget* rt = nullptr;
+    UINT chosenPx = 0;
+    ComPtr<ID2D1Bitmap> bmp;
+};
+
+std::mutex gRtIconBitmapMu;
+std::vector<CachedRtIconBitmap> gRtIconBitmaps;
+
+void evictCachedAppIconsForTarget(ID2D1RenderTarget* rt) {
+    if (!rt) return;
+    std::lock_guard<std::mutex> lk(gRtIconBitmapMu);
+    gRtIconBitmaps.erase(
+        std::remove_if(gRtIconBitmaps.begin(), gRtIconBitmaps.end(),
+                       [rt](const CachedRtIconBitmap& e) { return e.rt == rt; }),
+        gRtIconBitmaps.end());
+}
+
 } // namespace
 
 // =============================================================================
@@ -108,9 +126,12 @@ const CachedIconImage* getCachedAppIconFrame(int targetPx) {
 
 bool DibBuffer::ensure(int wPx, int hPx, bool allowOversize) {
     if (wPx <= 0 || hPx <= 0) return false;
+    const int allocW = allowOversize ? std::max(wPx, ((wPx + 255) / 256) * 256) : wPx;
+    const int allocH = allowOversize ? std::max(hPx, ((hPx + 191) / 192) * 192) : hPx;
     if (dc_ && bmp_ && bits_) {
         if (allowOversize) {
-            if (wPx <= capW_ && hPx <= capH_) {
+            const bool shrinkExcessive = (capW_ > allocW + 512) || (capH_ > allocH + 384);
+            if (wPx <= capW_ && hPx <= capH_ && !shrinkExcessive) {
                 w_ = wPx;
                 h_ = hPx;
                 return true;
@@ -120,9 +141,6 @@ bool DibBuffer::ensure(int wPx, int hPx, bool allowOversize) {
         }
     }
     release();
-
-    const int allocW = allowOversize ? std::max(wPx, ((wPx + 255) / 256) * 256) : wPx;
-    const int allocH = allowOversize ? std::max(hPx, ((hPx + 191) / 192) * 192) : hPx;
 
     HDC sdc = GetDC(nullptr);
     if (!sdc) return false;
@@ -145,6 +163,8 @@ bool DibBuffer::ensure(int wPx, int hPx, bool allowOversize) {
     h_ = hPx;
     capW_ = allocW;
     capH_ = allocH;
+    ++generation_;
+    if (generation_ == 0) generation_ = 1;
     return true;
 }
 
@@ -248,12 +268,24 @@ bool D2DSurface::beginDraw(int wPx, int hPx, float dpiScale,
                            bool layeredGrayscale, IDWriteRenderingParams* textParams,
                            bool allowOversizeDib) {
     if (!rt_) {
+        boundDibGen_ = 0;
+        boundDc_ = nullptr;
+        boundDpiScale_ = 0.0f;
         if (fullFormats_ ? !init() : !ensureRenderTarget()) return false;
     }
     if (!dib_.ensure(wPx, hPx, allowOversizeDib)) return false;
-    RECT bindRc{ 0, 0, wPx, hPx };
-    if (FAILED(rt_->BindDC(dib_.dc(), &bindRc))) return false;
-    rt_->SetDpi(96.0f * dpiScale, 96.0f * dpiScale);
+    if (boundDibGen_ != dib_.generation() || boundDc_ != dib_.dc() || boundW_ != wPx || boundH_ != hPx) {
+        RECT bindRc{ 0, 0, wPx, hPx };
+        if (FAILED(rt_->BindDC(dib_.dc(), &bindRc))) return false;
+        boundDibGen_ = dib_.generation();
+        boundDc_ = dib_.dc();
+        boundW_ = wPx;
+        boundH_ = hPx;
+    }
+    if (std::fabs(boundDpiScale_ - dpiScale) > 1e-4f) {
+        rt_->SetDpi(96.0f * dpiScale, 96.0f * dpiScale);
+        boundDpiScale_ = dpiScale;
+    }
     rt_->BeginDraw();
     rt_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     rt_->SetTextAntialiasMode(layeredGrayscale ? D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE
@@ -285,8 +317,14 @@ bool D2DSurface::endDrawToLayeredWindow(HWND hwnd, POINT ptDst, BYTE constAlpha)
 }
 
 void D2DSurface::releaseTargetOnly() {
+    evictCachedAppIconsForTarget(rt_.Get());
     rt_.Reset();
     dib_.release();
+    boundDibGen_ = 0;
+    boundDc_ = nullptr;
+    boundW_ = 0;
+    boundH_ = 0;
+    boundDpiScale_ = 0.0f;
 }
 
 void D2DSurface::release() {
@@ -406,11 +444,26 @@ void drawAppIcon(ID2D1RenderTarget* rt, const RectF& destRect, float dpiScale, f
     const CachedIconImage* img = getCachedAppIconFrame(targetPx);
     if (!img || img->width == 0 || img->height == 0 || img->pbgra.empty()) return;
 
-    D2D1_BITMAP_PROPERTIES bmpProps = D2D1::BitmapProperties(
-        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.0f, 96.0f);
     ComPtr<ID2D1Bitmap> bmp;
-    if (SUCCEEDED(rt->CreateBitmap(D2D1::SizeU(img->width, img->height),
-                                   img->pbgra.data(), img->width * 4, bmpProps, &bmp)) && bmp) {
+    {
+        std::lock_guard<std::mutex> lk(gRtIconBitmapMu);
+        for (const auto& entry : gRtIconBitmaps) {
+            if (entry.rt == rt && entry.chosenPx == img->width) {
+                bmp = entry.bmp;
+                break;
+            }
+        }
+    }
+    if (!bmp) {
+        D2D1_BITMAP_PROPERTIES bmpProps = D2D1::BitmapProperties(
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.0f, 96.0f);
+        if (SUCCEEDED(rt->CreateBitmap(D2D1::SizeU(img->width, img->height),
+                                       img->pbgra.data(), img->width * 4, bmpProps, &bmp)) && bmp) {
+            std::lock_guard<std::mutex> lk(gRtIconBitmapMu);
+            gRtIconBitmaps.push_back({ rt, img->width, bmp });
+        }
+    }
+    if (bmp) {
         rt->DrawBitmap(bmp.Get(), D2D1::RectF(destRect.left, destRect.top, destRect.right, destRect.bottom),
                        opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
     }

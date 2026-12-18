@@ -297,7 +297,6 @@ void LookupOrchestrator::onHoldTriggeredAt(int cursorX, int cursorY) {
 
 void LookupOrchestrator::onPopupDismissed(bool isEscape) {
     if (deps_.popup->isPinned()) return;
-    deps_.popup->hide();
     // If a brand-new unarmed key-press prefetch is already in flight, do not tear down its
     // unarmed highlight or cancel its worker when the previous popup auto-hides on mouse-leave.
     const bool hasInFlightUnarmedPrefetch = (!uiArmed_ && prefetchReqId_ != 0);
@@ -306,6 +305,19 @@ void LookupOrchestrator::onPopupDismissed(bool isEscape) {
         ++currentReqId_;
         cancelActive();
         setCaptionHoverFrozen(false);
+        resetPrefetchState(false);
+    }
+    deps_.popup->hide();
+}
+
+void LookupOrchestrator::notifyPopupHidden() {
+    const bool hasInFlightUnarmedPrefetch = (!uiArmed_ && prefetchReqId_ != 0);
+    if (hasInFlightUnarmedPrefetch) return;
+    setCaptionHoverFrozen(false);
+    if (uiArmed_) {
+        deps_.wordHighlight->onPopupDismissed(false);
+        ++currentReqId_;
+        cancelActive();
         resetPrefetchState(false);
     }
 }
@@ -450,7 +462,17 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
 
     const auto tJob0 = std::chrono::steady_clock::now();
     CapturedImage img;
-    if (!deps_.capture->captureAroundCursor(job.cursorX, job.cursorY, img)) {
+    if (job.hasDirectHit) {
+        // Direct in-memory hit on HoverDict's Live Caption overlay: zero DXGI/BitBlt screen capture,
+        // zero ScreenCapture::mu_ contention with background context sensing, and works without Screen Recording permission.
+        auto disp = platform::getDisplayInfoAtPoint({ job.cursorX, job.cursorY });
+        img.cursorX = job.cursorX;
+        img.cursorY = job.cursorY;
+        img.dpi = disp.dpi > 0 ? disp.dpi : 96u;
+        img.monitorRect = disp.monitorRect;
+        img.workRect = disp.workRect;
+        img.context.surfaceKind = "caption_overlay";
+    } else if (!deps_.capture->captureAroundCursor(job.cursorX, job.cursorY, img)) {
         logWarn("ScreenCapture failed at (" + std::to_string(job.cursorX) + ", " + std::to_string(job.cursorY) + ")");
         postMissed(true);
         return;
@@ -462,9 +484,7 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
     if (job.hasDirectHit) {
         hit = job.directHit;
     } else {
-        OcrPickupOptions ocrOpts;
-        ocrOpts.sourceLanguages = cfgSnap.sourceLanguages;
-        ocrOpts.cancelFlag = cancelFlag.get();
+        OcrPickupOptions ocrOpts{ cfgSnap.sourceLanguages, cancelFlag.get() };
         hit = deps_.ocr->recognizeAtCursor(img, [this](const std::string& w) {
             return deps_.dictMgr->containsWord(w);
         }, ocrOpts);
@@ -605,31 +625,23 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
     }
 
     {
-        std::string ocrSentSnippet;
-        if (hit.hasSentenceContext && !hit.sentence.empty()) {
-            ocrSentSnippet = truncateUtf8Bytes(hit.sentence, 160);
-            for (char& ch : ocrSentSnippet) if (ch == '\r' || ch == '\n') ch = ' ';
-        }
+        std::string sn = (hit.hasSentenceContext && !hit.sentence.empty()) ? truncateUtf8Bytes(hit.sentence, 160) : std::string{};
+        for (char& ch : sn) if (ch == '\r' || ch == '\n') ch = ' ';
         logInfo("OCR hit '" + hit.word + "' in " + std::to_string(static_cast<int>(hit.elapsedMs)) + "ms" +
-                (hit.hasSentenceContext
-                    ? (hasSuspiciousOcrSentenceBoundary(hit) ? " [sentence:vision-repair]" : " [sentence]")
-                    : " [ui/standalone]") +
+                (hit.hasSentenceContext ? (hasSuspiciousOcrSentenceBoundary(hit) ? " [sentence:vision-repair]" : " [sentence]") : " [ui/standalone]") +
                 (!img.context.windowTitle.empty() ? (" | win=\"" + img.context.windowTitle + "\"") : "") +
                 (!img.context.processName.empty() ? (" (" + img.context.processName + ")") : "") +
-                (!ocrSentSnippet.empty() ? (" | sent=\"" + ocrSentSnippet + "\"") : ""));
+                (!sn.empty() ? (" | sent=\"" + sn + "\"") : ""));
     }
 
     DictEntry entry = lookupOrPlaceholder(*deps_.dictMgr, hit.word);
     stripMismatchedChineseDictForContext(entry, !hit.paragraphContext.empty() ? hit.paragraphContext : hit.sentence);
     DictEntry initialDict = entry;
     const auto tDictDone = std::chrono::steady_clock::now();
-    {
-        const int capMs = static_cast<int>(std::chrono::duration<double, std::milli>(tCapDone - tJob0).count());
-        const int ocrMs = static_cast<int>(std::chrono::duration<double, std::milli>(tOcrDone - tCapDone).count());
-        const int dictMs = static_cast<int>(std::chrono::duration<double, std::milli>(tDictDone - tOcrDone).count());
-        logInfo("Offline ready '" + hit.word + "' [phases: cap=" + std::to_string(capMs) +
-                "ms ocr=" + std::to_string(ocrMs) + "ms dict=" + std::to_string(dictMs) + "ms]");
-    }
+    logInfo("Offline ready '" + hit.word + "' [phases: cap=" +
+            std::to_string(static_cast<int>(std::chrono::duration<double, std::milli>(tCapDone - tJob0).count())) + "ms ocr=" +
+            std::to_string(static_cast<int>(std::chrono::duration<double, std::milli>(tOcrDone - tCapDone).count())) + "ms dict=" +
+            std::to_string(static_cast<int>(std::chrono::duration<double, std::milli>(tDictDone - tOcrDone).count())) + "ms]");
 
     {
         auto off = std::make_unique<OfflinePayload>();
@@ -638,10 +650,17 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
         off->ocrHit = hit;
         off->ocrHit.lineWords.clear();
         if (!hit.wordRect.empty()) {
-            off->wordBackdrop = analyzeWordBackdrop(img, hit.wordRect);
             if (job.hasDirectHit) {
+                const bool lightCard = !cfgSnap.captionTransparent &&
+                    (cfgSnap.theme == "light" || (cfgSnap.theme != "dark" && !platform::isSystemDarkMode()));
+                off->wordBackdrop.isDarkBackdrop = !lightCard;
+                off->wordBackdrop.luminance = lightCard ? 0.94f : (28.0f / 255.0f);
+                off->wordBackdrop.bgR = lightCard ? 242 : 24;
+                off->wordBackdrop.bgG = lightCard ? 244 : 28;
+                off->wordBackdrop.bgB = lightCard ? 248 : 38;
                 off->wordAnchor.enableContentWatch = false;
             } else {
+                off->wordBackdrop = analyzeWordBackdrop(img, hit.wordRect);
                 off->wordSignature = extractWordContentSignature(img, hit.wordRect);
                 off->wordAnchor = platform::captureWordHighlightAnchor(img, hit.wordRect);
             }
@@ -796,14 +815,8 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
             locHint.allowSyntheticFallback = hit.wordRect.empty();
             RectI refinedRect = locateWordRectAtCursor(img, corrected, locHint);
             if (!refinedRect.empty() &&
-                (hit.wordRect.empty() ||
-                 std::abs(refinedRect.left - hit.wordRect.left) >= 3 ||
+                (hit.wordRect.empty() || std::abs(refinedRect.left - hit.wordRect.left) >= 3 ||
                  std::abs(refinedRect.right - hit.wordRect.right) >= 3)) {
-                logInfo("Refined word highlight rect for '" + corrected + "': (" +
-                        std::to_string(hit.wordRect.left) + "," + std::to_string(hit.wordRect.top) + ")-(" +
-                        std::to_string(hit.wordRect.right) + "," + std::to_string(hit.wordRect.bottom) + ") -> (" +
-                        std::to_string(refinedRect.left) + "," + std::to_string(refinedRect.top) + ")-(" +
-                        std::to_string(refinedRect.right) + "," + std::to_string(refinedRect.bottom) + ")");
                 populateAiWordHighlightUpdate(*aip, img, refinedRect);
             }
         }
@@ -891,12 +904,8 @@ void LookupOrchestrator::executeParagraphJob(const LookupJob& job) {
     }
 
     if (!aiConfigured) {
-        // Offline / pre-AI experience: extract clean local OCR text immediately with one-click Copy
-        // instead of stalling or popping up a connection error!
-        OcrPickupOptions ocrOpts;
-        ocrOpts.sourceLanguages = cfgSnap.sourceLanguages;
-        ocrOpts.cancelFlag = cancelFlag.get();
-        std::string ocrText = deps_.ocr->recognizeRegionText(img, ocrOpts);
+        // Offline / pre-AI experience: extract clean local OCR text immediately with one-click Copy.
+        std::string ocrText = deps_.ocr->recognizeRegionText(img, OcrPickupOptions{ cfgSnap.sourceLanguages, cancelFlag.get() });
         if (cancelFlag->load(std::memory_order_acquire)) return;
         if (!ocrText.empty()) {
             UiEvent chunkEv;
@@ -917,10 +926,7 @@ void LookupOrchestrator::executeParagraphJob(const LookupJob& job) {
     // Run fast local OCR only when Vision is unavailable or Split Mode can route to a fast text/MT model.
     std::string ocrText;
     if (!visionCapable || isSplit) {
-        OcrPickupOptions ocrOpts;
-        ocrOpts.sourceLanguages = cfgSnap.sourceLanguages;
-        ocrOpts.cancelFlag = cancelFlag.get();
-        ocrText = deps_.ocr->recognizeRegionText(img, ocrOpts);
+        ocrText = deps_.ocr->recognizeRegionText(img, OcrPickupOptions{ cfgSnap.sourceLanguages, cancelFlag.get() });
         if (cancelFlag->load(std::memory_order_acquire)) return;
     }
 
@@ -966,13 +972,8 @@ void LookupOrchestrator::executeParagraphJob(const LookupJob& job) {
     auto res = AiClient::translateParagraphStream(
         cfgSnap, jpeg, ocrText, &img.context, deltaCb, cancelFlag.get(), highDetail);
 
-    // If a local/Ollama model rejected the vision image and we hadn't run local OCR yet,
-    // immediately run local OCR and stream the text-only translation instead of failing.
     if (!res.ok && res.visionRejected && ocrText.empty() && !cancelFlag->load(std::memory_order_acquire)) {
-        OcrPickupOptions ocrOpts;
-        ocrOpts.sourceLanguages = cfgSnap.sourceLanguages;
-        ocrOpts.cancelFlag = cancelFlag.get();
-        ocrText = deps_.ocr->recognizeRegionText(img, ocrOpts);
+        ocrText = deps_.ocr->recognizeRegionText(img, OcrPickupOptions{ cfgSnap.sourceLanguages, cancelFlag.get() });
         if (!cancelFlag->load(std::memory_order_acquire) && !ocrText.empty()) {
             logInfo("Paragraph vision rejected by text-only model; retrying with local OCR text");
             res = AiClient::translateParagraphStream(

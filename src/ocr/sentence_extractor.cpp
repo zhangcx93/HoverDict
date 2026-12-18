@@ -26,16 +26,7 @@ void coalesceSameRowLineFragments(const std::vector<OcrLineBox>& rawLines,
         unmergeable[i] = rawLines[i].words.empty() || isGarbledOcrLine(rawLines[i]);
     }
 
-    std::vector<int> order(n);
-    for (int i = 0; i < n; ++i) order[i] = i;
-    std::sort(order.begin(), order.end(), [&](int a, int b) {
-        const RectI& ra = rawLines[a].screenRect;
-        const RectI& rb = rawLines[b].screenRect;
-        int cyA = (ra.top + ra.bottom) / 2;
-        int cyB = (rb.top + rb.bottom) / 2;
-        int minH = std::max(8, std::min(ra.height(), rb.height()));
-        return (std::abs(cyA - cyB) > minH / 2) ? (cyA < cyB) : (ra.left < rb.left);
-    });
+    std::vector<int> order = sortOcrLineIndicesByReadingOrder(rawLines);
 
     std::vector<std::vector<int>> groups;
     groups.reserve(n);
@@ -224,29 +215,74 @@ OcrHit extractHoveredWordAndSentence(const std::vector<OcrLineBox>& lines,
         return hit;
     }
 
-    // CJK multi-character compound grouping
+    // CJK multi-character compound grouping (supports pure CJK boxes and outer-punct-wrapped edge boxes like 「現 / 地」)
+    struct CjkBoxSlice {
+        bool valid = false;
+        bool hasLeadingWrap = false;
+        bool hasTrailingWrap = false;
+        std::string cjkText;
+        RectI cjkRect{};
+    };
+    auto parseCjkBoxSlice = [&](const OcrWordBox& wb) -> CjkBoxSlice {
+        CjkBoxSlice out;
+        if (wb.text.empty()) return out;
+        size_t pos = 0, cjkStart = std::string::npos, cjkEnd = 0;
+        int state = 0; // 0=leading wrappers, 1=cjk run, 2=trailing wrappers
+        while (pos < wb.text.size()) {
+            size_t b0 = pos;
+            uint32_t cp = decodeUtf8Codepoint(wb.text, pos);
+            if (isCjkIdeographCp(cp)) {
+                if (state == 2) return CjkBoxSlice{};
+                if (state == 0) { cjkStart = b0; state = 1; }
+                cjkEnd = pos;
+            } else if (isOuterWrapperCodepoint(cp)) {
+                if (state == 0) out.hasLeadingWrap = true;
+                else { out.hasTrailingWrap = true; state = 2; }
+            } else {
+                return CjkBoxSlice{};
+            }
+        }
+        if (cjkStart == std::string::npos || cjkEnd <= cjkStart) return CjkBoxSlice{};
+        out.valid = true;
+        out.cjkText = wb.text.substr(cjkStart, cjkEnd - cjkStart);
+        out.cjkRect = wb.screenRect;
+        if (out.hasLeadingWrap || out.hasTrailingWrap) {
+            auto subs = splitBoxSubTokens(wb.text, wb.screenRect, nullptr);
+            if (subs.size() == 1 && subs[0].script == TokenScript::Cjk && !subs[0].estRect.empty()) {
+                out.cjkRect = subs[0].estRect;
+            }
+        }
+        return out;
+    };
+
     int cjkSpanStart = bestWord, cjkSpanEnd = bestWord;
     bool groupedCjk = false;
     const auto& matchedWord = lines[bestLine].words[bestWord];
-    if (bestPick.script == TokenScript::Cjk && isPureCjkToken(matchedWord.text)) {
+    const CjkBoxSlice centerSlice = (bestPick.script == TokenScript::Cjk)
+        ? parseCjkBoxSlice(matchedWord) : CjkBoxSlice{};
+    if (bestPick.script == TokenScript::Cjk && centerSlice.valid) {
         const auto& bw = lines[bestLine].words;
+        std::vector<CjkBoxSlice> slices(bw.size());
+        for (size_t k = 0; k < bw.size(); ++k) slices[k] = parseCjkBoxSlice(bw[k]);
         const int lineH = std::max(10, lines[bestLine].screenRect.height());
         const int maxCjkGap = std::max(4, static_cast<int>(std::round(lineH * 0.45)));
 
         int runL = bestWord, runR = bestWord;
-        while (runL > 0 && isPureCjkToken(bw[runL - 1].text)) {
+        while (runL > 0 && !slices[runL].hasLeadingWrap &&
+               slices[runL - 1].valid && !slices[runL - 1].hasTrailingWrap) {
             int gap = bw[runL].screenRect.left - bw[runL - 1].screenRect.right;
             if (gap > maxCjkGap || gap < -lineH) break;
             --runL;
         }
-        while (runR + 1 < static_cast<int>(bw.size()) && isPureCjkToken(bw[runR + 1].text)) {
+        while (runR + 1 < static_cast<int>(bw.size()) && !slices[runR].hasTrailingWrap &&
+               slices[runR + 1].valid && !slices[runR + 1].hasLeadingWrap) {
             int gap = bw[runR + 1].screenRect.left - bw[runR].screenRect.right;
             if (gap > maxCjkGap || gap < -lineH) break;
             ++runR;
         }
         auto concatSpan = [&](int a, int b) {
             std::string s;
-            for (int k = a; k <= b; ++k) s += bw[k].text;
+            for (int k = a; k <= b; ++k) s += slices[k].cjkText;
             return s;
         };
 
@@ -297,12 +333,13 @@ OcrHit extractHoveredWordAndSentence(const std::vector<OcrLineBox>& lines,
             }
         }
         if (groupedCjk) {
-            RectI u = bw[cjkSpanStart].screenRect;
+            RectI u = slices[cjkSpanStart].cjkRect;
             for (int k = cjkSpanStart + 1; k <= cjkSpanEnd; ++k) {
-                u.left = std::min(u.left, bw[k].screenRect.left);
-                u.top = std::min(u.top, bw[k].screenRect.top);
-                u.right = std::max(u.right, bw[k].screenRect.right);
-                u.bottom = std::max(u.bottom, bw[k].screenRect.bottom);
+                const RectI& rk = slices[k].cjkRect;
+                u.left = std::min(u.left, rk.left);
+                u.top = std::min(u.top, rk.top);
+                u.right = std::max(u.right, rk.right);
+                u.bottom = std::max(u.bottom, rk.bottom);
             }
             bestPick.wordRect = u;
         }

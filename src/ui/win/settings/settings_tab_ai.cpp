@@ -128,7 +128,7 @@ void SettingsWindow::renderAiSetupTab(const ui::UiPainter& p, const LayoutMetric
         float px = inner.left + 15.0f;
         float pw = p.drawPillCenteredY(px, midY, trW(uiLang_, StrId::InEffect),
                                        p.br.successSoft.Get(), p.br.successBd.Get(), p.br.success.Get());
-        p.drawVCentered(utf8ToWide(describePipelineUtf8(savedCfg_)), ui::text::caption(true),
+        p.drawVCentered(savedPipelineSummaryW(), ui::text::caption(true),
                         { px + pw + 10.0f, inner.top, inner.right, inner.bottom }, p.br.primary.Get());
     }
 

@@ -3,6 +3,7 @@
 #include "app/ui_presenters.h"
 #include "capture/win/screen_capture_win.h"
 #include "common/types.h"
+#include "platform/win/win32_window_utils.h"
 #include "ui/word_highlight_core.h"
 #include "ui/win/word_highlight_renderer.h"
 #include "ui/win/word_highlight_watcher.h"
@@ -65,6 +66,7 @@ private:
     static constexpr UINT_PTR kWatchTimerId = 3102;
     static constexpr UINT WM_APP_HIGHLIGHT_CONTENT_LOST = WM_APP + 160;
     static constexpr UINT WM_APP_HIGHLIGHT_SAMPLE_LOCAL = WM_APP + 161;
+    static constexpr UINT WM_APP_HIGHLIGHT_VSYNC        = WM_APP + 162;
 
     LRESULT handleMessage(UINT msg, WPARAM wParam, LPARAM lParam);
     void startAnimTimer();
@@ -105,6 +107,8 @@ private:
 
     WordHighlightRenderer renderer_;
     WordContentWatcher watcher_;
+    platform::win32::VsyncFramePacer vsyncPacer_;
+    bool vsyncReady_ = false;
     std::function<void()> onHidden_;
 };
 

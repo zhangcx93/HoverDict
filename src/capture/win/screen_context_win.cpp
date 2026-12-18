@@ -103,7 +103,19 @@ void captureScreenContextAtCursor(int cursorX, int cursorY, const RectI& monitor
     if (outRootHwnd) *outRootHwnd = reinterpret_cast<uintptr_t>(hRoot);
 
     wchar_t titleBuf[256]{};
-    int tlen = GetWindowTextW(hRoot, titleBuf, static_cast<int>(std::size(titleBuf)));
+    DWORD rootPid = 0;
+    GetWindowThreadProcessId(hRoot, &rootPid);
+    int tlen = 0;
+    if (rootPid == GetCurrentProcessId()) {
+        DWORD_PTR resLen = 0;
+        if (SendMessageTimeoutW(hRoot, WM_GETTEXT, static_cast<WPARAM>(std::size(titleBuf)),
+                                reinterpret_cast<LPARAM>(titleBuf),
+                                SMTO_ABORTIFHUNG | SMTO_BLOCK, 15, &resLen) && resLen > 0) {
+            tlen = static_cast<int>(std::min<DWORD_PTR>(resLen, std::size(titleBuf) - 1));
+        }
+    } else {
+        tlen = GetWindowTextW(hRoot, titleBuf, static_cast<int>(std::size(titleBuf)));
+    }
     if (tlen > 0) outCtx.windowTitle = sanitizeContextTitleUtf8(wideToUtf8(std::wstring(titleBuf, tlen)));
 
     outCtx.processName = queryProcessBasenameUtf8(hRoot);
@@ -121,6 +133,41 @@ void captureScreenContextAtCursor(int cursorX, int cursorY, const RectI& monitor
         }
     }
     if (!isFullscreenApp) outCtx.targetWindowRect = queryWindowScreenRect(hRoot, monitorRect);
+}
+
+void populateSceneWindowContextWin32(HWND hRoot, DWORD rootPid, const RectI& clippedRect,
+                                     bool isFullscreenApp, ScreenContext& outCtx) {
+    outCtx = ScreenContext{};
+    if (!hRoot || rootPid == 0 || rootPid == GetCurrentProcessId()) {
+        outCtx.surfaceKind = isFullscreenApp ? "fullscreen" : "desktop";
+        return;
+    }
+    outCtx.surfaceKind = isFullscreenApp ? "fullscreen" : "window";
+    if (!isFullscreenApp) outCtx.targetWindowRect = clippedRect;
+
+    wchar_t titleBuf[256]{};
+    int tlen = 0;
+    if (!IsHungAppWindow(hRoot)) {
+        DWORD_PTR resLen = 0;
+        if (SendMessageTimeoutW(hRoot, WM_GETTEXT, static_cast<WPARAM>(std::size(titleBuf)),
+                                reinterpret_cast<LPARAM>(titleBuf),
+                                SMTO_ABORTIFHUNG | SMTO_BLOCK, 15, &resLen) && resLen > 0) {
+            tlen = static_cast<int>(std::min<DWORD_PTR>(resLen, std::size(titleBuf) - 1));
+        } else {
+            tlen = GetWindowTextW(hRoot, titleBuf, static_cast<int>(std::size(titleBuf)));
+        }
+    }
+    if (tlen > 0) outCtx.windowTitle = sanitizeContextTitleUtf8(wideToUtf8(std::wstring(titleBuf, tlen)));
+
+    outCtx.processName = queryProcessBasenameUtf8(hRoot);
+    if (toLowerAscii(outCtx.processName) == "applicationframehost.exe") {
+        if (HWND child = FindWindowExW(hRoot, nullptr, L"Windows.UI.Core.CoreWindow", nullptr)) {
+            std::string p = queryProcessBasenameUtf8(child);
+            if (!p.empty() && toLowerAscii(p) != "applicationframehost.exe") {
+                outCtx.processName = std::move(p);
+            }
+        }
+    }
 }
 
 } // namespace hoverdict

@@ -6,6 +6,7 @@
 #include <cctype>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace hoverdict {
@@ -20,28 +21,37 @@ inline uint32_t decodeUtf8Codepoint(const std::string& s, size_t& pos) {
     if ((b0 & 0xE0) == 0xC0 && pos + 1 < s.size()) {
         unsigned char b1 = static_cast<unsigned char>(s[pos + 1]);
         if ((b1 & 0xC0) == 0x80) {
-            pos += 2;
-            return ((static_cast<uint32_t>(b0 & 0x1F) << 6) | (b1 & 0x3F));
+            uint32_t cp = ((static_cast<uint32_t>(b0 & 0x1F) << 6) | (b1 & 0x3F));
+            if (cp >= 0x80) {
+                pos += 2;
+                return cp;
+            }
         }
     } else if ((b0 & 0xF0) == 0xE0 && pos + 2 < s.size()) {
         unsigned char b1 = static_cast<unsigned char>(s[pos + 1]);
         unsigned char b2 = static_cast<unsigned char>(s[pos + 2]);
         if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80) {
-            pos += 3;
-            return ((static_cast<uint32_t>(b0 & 0x0F) << 12) |
-                    (static_cast<uint32_t>(b1 & 0x3F) << 6) |
-                    (b2 & 0x3F));
+            uint32_t cp = ((static_cast<uint32_t>(b0 & 0x0F) << 12) |
+                           (static_cast<uint32_t>(b1 & 0x3F) << 6) |
+                           (b2 & 0x3F));
+            if (cp >= 0x800 && (cp < 0xD800 || cp > 0xDFFF)) {
+                pos += 3;
+                return cp;
+            }
         }
     } else if ((b0 & 0xF8) == 0xF0 && pos + 3 < s.size()) {
         unsigned char b1 = static_cast<unsigned char>(s[pos + 1]);
         unsigned char b2 = static_cast<unsigned char>(s[pos + 2]);
         unsigned char b3 = static_cast<unsigned char>(s[pos + 3]);
         if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80) {
-            pos += 4;
-            return ((static_cast<uint32_t>(b0 & 0x07) << 18) |
-                    (static_cast<uint32_t>(b1 & 0x3F) << 12) |
-                    (static_cast<uint32_t>(b2 & 0x3F) << 6) |
-                    (b3 & 0x3F));
+            uint32_t cp = ((static_cast<uint32_t>(b0 & 0x07) << 18) |
+                           (static_cast<uint32_t>(b1 & 0x3F) << 12) |
+                           (static_cast<uint32_t>(b2 & 0x3F) << 6) |
+                           (b3 & 0x3F));
+            if (cp >= 0x10000 && cp <= 0x10FFFF) {
+                pos += 4;
+                return cp;
+            }
         }
     }
     ++pos;
@@ -49,6 +59,7 @@ inline uint32_t decodeUtf8Codepoint(const std::string& s, size_t& pos) {
 }
 
 inline void encodeUtf8Codepoint(uint32_t cp, std::string& out) {
+    if ((cp >= 0xD800 && cp <= 0xDFFF) || cp > 0x10FFFF) cp = 0xFFFD;
     if (cp < 0x80) {
         out.push_back(static_cast<char>(cp));
     } else if (cp < 0x800) {
@@ -58,7 +69,7 @@ inline void encodeUtf8Codepoint(uint32_t cp, std::string& out) {
         out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
         out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
         out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-    } else if (cp <= 0x10FFFF) {
+    } else {
         out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
         out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
         out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
@@ -175,14 +186,37 @@ inline std::string collapseSpacesUtf8(const std::string& s, bool collapseNewline
     std::string out;
     out.reserve(maxRawBytes ? std::min(s.size(), maxRawBytes) : s.size());
     bool prevSpace = true;
-    for (unsigned char c : s) {
-        bool isWs = collapseNewlines ? (c == ' ' || c == '\t' || c == '\r' || c == '\n')
-                                     : (c == ' ' || c == '\t');
-        if (isWs) {
-            if (!prevSpace) { out.push_back(' '); prevSpace = true; }
+    size_t pos = 0;
+    while (pos < s.size()) {
+        unsigned char c = static_cast<unsigned char>(s[pos]);
+        if (c < 0x80) {
+            ++pos;
+            bool isWs = collapseNewlines ? (c == ' ' || c == '\t' || c == '\r' || c == '\n')
+                                         : (c == ' ' || c == '\t');
+            if (isWs) {
+                if (!prevSpace) {
+                    if (maxRawBytes && out.size() + 1 > maxRawBytes) break;
+                    out.push_back(' ');
+                    prevSpace = true;
+                }
+            } else {
+                if (maxRawBytes && out.size() + 1 > maxRawBytes) break;
+                out.push_back(static_cast<char>(c));
+                prevSpace = false;
+            }
         } else {
-            out.push_back(static_cast<char>(c));
+            size_t nextPos = pos;
+            uint32_t cp = decodeUtf8Codepoint(s, nextPos);
+            if (cp == 0xFFFD && (nextPos - pos) != 3) {
+                if (maxRawBytes && out.size() + 3 > maxRawBytes) break;
+                encodeUtf8Codepoint(cp, out);
+            } else {
+                size_t len = nextPos - pos;
+                if (maxRawBytes && out.size() + len > maxRawBytes) break;
+                out.append(s, pos, len);
+            }
             prevSpace = false;
+            pos = nextPos;
         }
         if (maxRawBytes && out.size() >= maxRawBytes) break;
     }
@@ -201,6 +235,16 @@ inline bool asciiCaseInsensitiveEquals(const std::string& a, const std::string& 
     for (size_t i = 0; i < a.size(); ++i) {
         char ca = (a[i] >= 'A' && a[i] <= 'Z') ? static_cast<char>(a[i] - 'A' + 'a') : a[i];
         char cb = (b[i] >= 'A' && b[i] <= 'Z') ? static_cast<char>(b[i] - 'A' + 'a') : b[i];
+        if (ca != cb) return false;
+    }
+    return true;
+}
+
+inline bool asciiStartsWithIgnoreCase(std::string_view s, std::string_view prefix) {
+    if (s.size() < prefix.size()) return false;
+    for (size_t i = 0; i < prefix.size(); ++i) {
+        char ca = (s[i] >= 'A' && s[i] <= 'Z') ? static_cast<char>(s[i] - 'A' + 'a') : s[i];
+        char cb = (prefix[i] >= 'A' && prefix[i] <= 'Z') ? static_cast<char>(prefix[i] - 'A' + 'a') : prefix[i];
         if (ca != cb) return false;
     }
     return true;
@@ -314,17 +358,6 @@ inline bool isUnicodeLetterCp(uint32_t cp) {
     return !isUnicodePunctOrSymbolCp(cp);
 }
 
-inline bool isUnicodeUpperCp(uint32_t cp) {
-    if (cp >= 'A' && cp <= 'Z') return true;
-    if (cp >= 0x00C0 && cp <= 0x00DE && cp != 0x00D7) return true;
-    if (cp == 0x0130 || cp == 0x011E || cp == 0x015E || cp == 0x0178) return true;
-    if (cp >= 0x0100 && cp <= 0x017E && (cp % 2 == 0) && cp != 0x0130 && cp != 0x0138) return true;
-    if (cp >= 0x0410 && cp <= 0x042F) return true;
-    if (cp == 0x0401) return true;
-    if (cp >= 0x0391 && cp <= 0x03A9) return true;
-    return false;
-}
-
 inline uint32_t toLowerCodepoint(uint32_t cp, bool turkishMode = false) {
     if (turkishMode && cp == 'I') return 0x0131; // Turkish I -> ı
     if (cp == 0x0130) return 'i';                // Turkish İ -> i
@@ -342,10 +375,22 @@ inline uint32_t toLowerCodepoint(uint32_t cp, bool turkishMode = false) {
         (cp >= 0x0179 && cp <= 0x017D && (cp % 2 == 1))) {
         return cp + 1;
     }
+    if (((cp >= 0x1E00 && cp <= 0x1E94) || (cp >= 0x1EA0 && cp <= 0x1EFE)) && (cp % 2 == 0)) {
+        return cp + 1;
+    }
+    if (cp == 0x1E9E) return 0x00DF;                    // ẞ -> ß
     if (cp >= 0x0410 && cp <= 0x042F) return cp + 0x20; // Cyrillic А-Я -> а-я
-    if (cp == 0x0401) return 0x0451;                    // Ё -> ё
+    if (cp >= 0x0400 && cp <= 0x040F) return cp + 0x50; // Cyrillic Ѐ-Џ (incl. Ё -> ё)
     if (cp >= 0x0391 && cp <= 0x03A9 && cp != 0x03A2) return cp + 0x20; // Greek Α-Ω -> α-ω
+    if (cp == 0x0386) return 0x03AC;
+    if (cp >= 0x0388 && cp <= 0x038A) return cp + 0x25;
+    if (cp == 0x038C) return 0x03CC;
+    if (cp == 0x038E || cp == 0x038F) return cp + 0x3F;
     return cp;
+}
+
+inline bool isUnicodeUpperCp(uint32_t cp) {
+    return toLowerCodepoint(cp, false) != cp;
 }
 
 inline std::string toLowerUtf8(const std::string& s, bool turkishMode = false) {
@@ -405,8 +450,7 @@ inline ScriptCounts countScriptsUtf8(const std::string& s) {
 inline bool isCjkDominantUtf8(const std::string& s) {
     ScriptCounts sc = countScriptsUtf8(s);
     int cjk = sc.cjkAll();
-    int other = sc.latin + sc.cyrillic + sc.arabic + sc.unspacedBrahmic + sc.otherAlpha;
-    return cjk > 0 && cjk * 2 >= other;
+    return cjk > 0 && cjk * 2 >= sc.nonCjk();
 }
 
 inline bool isUnspacedDominantUtf8(const std::string& s) {

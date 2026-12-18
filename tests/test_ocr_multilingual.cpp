@@ -363,5 +363,61 @@ void testScientificIdentifiersAndSentencePreservation() {
         DictEntry jaStrip = cedictEntry;
         EXPECT_TRUE(stripMismatchedChineseDictForContext(jaStrip, jaLines[0].text));
         EXPECT_TRUE(!jaStrip.found && jaStrip.phonetic.empty() && jaStrip.senses.empty());
+
+        // 4) Outer-punct-attached Kanji boxes (e.g. ["「現", "在", "地」", "の"]) still group full '現在地'
+        //    with exact sentence span, while separate adjacent quoted words ["「現在」", "「未来」"] never merge!
+        std::vector<OcrLineBox> attachedQuoteJa = {
+            { "\xE3\x80\x8C\xE7\x8F\xBE\xE5\x9C\xA8\xE5\x9C\xB0\xE3\x80\x8D\xE3\x81\xAE\xE7\xA2\xBA\xE8\xAA\x8D\xE3\x80\x82", {
+                { "\xE3\x80\x8C\xE7\x8F\xBE", { 100, 100, 138, 122 } }, // 「現
+                { "\xE5\x9C\xA8",             { 139, 100, 160, 122 } }, // 在
+                { "\xE5\x9C\xB0\xE3\x80\x8D", { 161, 100, 198, 122 } }, // 地」
+                { "\xE3\x81\xAE",             { 199, 100, 220, 122 } }, // の
+                { "\xE7\xA2\xBA\xE8\xAA\x8D\xE3\x80\x82", { 221, 100, 282, 122 } } // 確認。
+            }, { 100, 100, 282, 122 } }
+        };
+        for (int hx : { 130, 149, 168 }) {
+            OcrHit attHit = extractHoveredWordAndSentence(attachedQuoteJa, hx, 110, 96, zhOnlyKnown, jaOpts);
+            EXPECT_TRUE(attHit.found);
+            EXPECT_EQ(attHit.word, std::string("\xE7\x8F\xBE\xE5\x9C\xA8\xE5\x9C\xB0"));
+            EXPECT_EQ(attHit.sentence.substr(attHit.wordOffsetInSentence, attHit.wordLenInSentence),
+                      std::string("\xE7\x8F\xBE\xE5\x9C\xA8\xE5\x9C\xB0"));
+            EXPECT_TRUE(!hasSuspiciousOcrSentenceBoundary(attHit));
+        }
+
+        std::vector<OcrLineBox> separateQuotedCjk = {
+            { "\xE3\x80\x8C\xE7\x8F\xBE\xE5\x9C\xA8\xE3\x80\x8D\xE3\x80\x8C\xE6\x9C\xAA\xE6\x9D\xA5\xE3\x80\x8D\xE3\x81\xAE\xE9\x81\xB8\xE6\x8A\x9E\xE3\x80\x82", {
+                { "\xE3\x80\x8C\xE7\x8F\xBE\xE5\x9C\xA8\xE3\x80\x8D", { 100, 100, 180, 122 } }, // 「現在」
+                { "\xE3\x80\x8C\xE6\x9C\xAA\xE6\x9D\xA5\xE3\x80\x8D", { 182, 100, 262, 122 } }, // 「未来」
+                { "\xE3\x81\xAE\xE9\x81\xB8\xE6\x8A\x9E\xE3\x80\x82", { 264, 100, 344, 122 } }
+            }, { 100, 100, 344, 122 } }
+        };
+        OcrHit sepHit = extractHoveredWordAndSentence(separateQuotedCjk, 140, 110, 96, nullptr, jaOpts);
+        EXPECT_TRUE(sepHit.found);
+        EXPECT_EQ(sepHit.word, std::string("\xE7\x8F\xBE\xE5\x9C\xA8"));
+
+        // 5) Multi-sentence Japanese dialogue with 「...。」 and 『...？』 keeps closing corner quotes balanced
+        //    on sentence 1 and strips them cleanly from sentence 2 (zero false suspicious-boundary flags!)
+        std::vector<OcrLineBox> dialogueJa = {
+            { "\xE3\x80\x8C\xE6\x98\xA8\xE6\x97\xA5\xE3\x81\xAF\xE9\x9B\xA8\xE3\x81\xA0\xE3\x81\xA3\xE3\x81\x9F\xE3\x80\x82\xE3\x80\x8D\xE4\xBB\x8A\xE6\x97\xA5\xE3\x81\xAF\xE6\x99\xB4\xE3\x82\x8C\xE3\x81\xA6\xE3\x81\x84\xE3\x82\x8B\xE3\x80\x82", {
+                { "\xE3\x80\x8C\xE6\x98\xA8\xE6\x97\xA5", { 100, 100, 160, 122 } }, // 「昨日
+                { "\xE3\x81\xAF\xE9\x9B\xA8\xE3\x81\xA0\xE3\x81\xA3\xE3\x81\x9F\xE3\x80\x82\xE3\x80\x8D", { 161, 100, 290, 122 } }, // は雨だった。」
+                { "\xE4\xBB\x8A\xE6\x97\xA5",             { 292, 100, 336, 122 } }, // 今日
+                { "\xE3\x81\xAF\xE6\x99\xB4\xE3\x82\x8C\xE3\x81\xA6\xE3\x81\x84\xE3\x82\x8B\xE3\x80\x82", { 337, 100, 466, 122 } } // は晴れている。
+            }, { 100, 100, 466, 122 } }
+        };
+        OcrHit s1Hit = extractHoveredWordAndSentence(dialogueJa, 140, 110, 96, nullptr, jaOpts);
+        EXPECT_TRUE(s1Hit.found);
+        EXPECT_EQ(s1Hit.sentence, std::string("\xE3\x80\x8C\xE6\x98\xA8\xE6\x97\xA5\xE3\x81\xAF\xE9\x9B\xA8\xE3\x81\xA0\xE3\x81\xA3\xE3\x81\x9F\xE3\x80\x82\xE3\x80\x8D"));
+        EXPECT_TRUE(!hasSuspiciousOcrSentenceBoundary(s1Hit));
+
+        OcrHit s2Hit = extractHoveredWordAndSentence(dialogueJa, 314, 110, 96, nullptr, jaOpts);
+        EXPECT_TRUE(s2Hit.found);
+        EXPECT_EQ(s2Hit.sentence, std::string("\xE4\xBB\x8A\xE6\x97\xA5\xE3\x81\xAF\xE6\x99\xB4\xE3\x82\x8C\xE3\x81\xA6\xE3\x81\x84\xE3\x82\x8B\xE3\x80\x82"));
+        EXPECT_TRUE(!hasSuspiciousOcrSentenceBoundary(s2Hit));
+
+        // 6) Polish sentence starting with uppercase Ł (U+0141, odd codepoint) with lowercase ł (U+0142) words
+        //    is recognized as genuine prose rather than title-case menu labels
+        EXPECT_TRUE(textLooksLikeSentenceContext(
+            "\xC5\x81" "atwo zauwa\xC5\xBCy\xC4\x87 ma\xC5\x82y b\xC5\x82\xC4\x85" "d w kodzie", "zauwa\xC5\xBCy\xC4\x87", false));
     }
 }

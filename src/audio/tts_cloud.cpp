@@ -1,5 +1,5 @@
 #include "audio/tts_cloud.h"
-#include "ai/ai_internal.h"
+#include "ai/ai_chat_transport.h"
 #include "ai/http_client.h"
 #include "common/fs_utils.h"
 #include "common/json_lite.h"

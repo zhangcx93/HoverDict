@@ -61,11 +61,10 @@ bool ModelLibraryDialog::show(HINSTANCE hInst,
     selectedQuantIdx_ = 0;
     noticeText_.clear();
     noticeKind_ = 0;
-
-    refreshInstalledModels();
     dlSnap_ = modelMgr_ ? modelMgr_->downloadState() : DownloadStateSnapshot{};
 
     mailbox_ = std::make_shared<settings_ui::AsyncMailbox<AsyncMsg>>(WM_APP_MODAL_DIALOG_ASYNC);
+    refreshInstalledModels();
     std::wstring dlgTitle = trW(uiLang, StrId::SetTabModelLibrary);
     bool ok = createModalWindow(hInst, owner, L"HoverDict_ModelLibraryDlg", dlgTitle.c_str(),
                                 780.0f, 620.0f, dark, uiLang, std::move(onClosed));
@@ -89,17 +88,18 @@ bool ModelLibraryDialog::show(HINSTANCE hInst,
 }
 
 void ModelLibraryDialog::refreshInstalledModels() {
-    if (!modelMgr_) return;
-    installedModels_ = modelMgr_->scanInstalledModels();
-    totalStorageBytes_ = modelMgr_->totalManagedStorageBytes(installedModels_);
-
-    freeDiskBytes_ = 0;
-    ULARGE_INTEGER avail{};
-    std::wstring dir = modelMgr_->modelsDir();
-    if ((!dir.empty() && GetDiskFreeSpaceExW(dir.c_str(), &avail, nullptr, nullptr)) ||
-        GetDiskFreeSpaceExW(utf8ToWide(getExeDirUtf8()).c_str(), &avail, nullptr, nullptr)) {
-        freeDiskBytes_ = avail.QuadPart;
-    }
+    if (!modelMgr_ || !mailbox_) return;
+    auto mb = mailbox_;
+    ModelManager* mgr = modelMgr_;
+    asyncTasks_.spawn([mb, mgr]() {
+        auto scan = settings_ui::scanModelsOnWorker(mgr, true);
+        if (mb->isCancelled()) return;
+        AsyncMsg m;
+        m.type = AsyncMsg::Type::InstalledScan;
+        m.ok = true;
+        m.scan = std::move(scan);
+        mb->post(std::move(m));
+    });
 }
 
 const InstalledModel* ModelLibraryDialog::findInstalledById(const std::string& id) const {
@@ -401,6 +401,13 @@ void ModelLibraryDialog::onAsyncWake() {
     bool needLayout = false;
     for (auto& m : batch) {
         switch (m.type) {
+            case AsyncMsg::Type::InstalledScan:
+                installedModels_ = std::move(m.scan.models);
+                totalStorageBytes_ = m.scan.totalStorageBytes;
+                freeDiskBytes_ = m.scan.freeDiskBytes;
+                needLayout = true;
+                break;
+
             case AsyncMsg::Type::MarketSearch:
                 if (m.reqGen != 0 && m.reqGen != marketReqGen_) break;
                 marketBusy_ = false;
@@ -463,6 +470,7 @@ void ModelLibraryDialog::onAsyncWake() {
         onComputeLayout();
         onPositionEdits();
     }
+    asyncTasks_.reapFinished();
     if (!batch.empty() && hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
 }
 

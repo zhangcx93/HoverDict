@@ -1,5 +1,6 @@
 #pragma once
 
+#include "caption/caption_types.h"
 #include "common/utf8.h"
 
 #include <cstddef>
@@ -9,40 +10,6 @@
 #include <vector>
 
 namespace hoverdict {
-
-enum class CaptionDisplayMode : uint8_t {
-    OriginalOnly = 0,
-    TranslationOnly = 1,
-    Bilingual = 2
-};
-
-inline CaptionDisplayMode parseCaptionDisplayMode(const std::string& raw) {
-    const std::string s = toLowerAscii(trimAscii(raw));
-    if (s == "orig" || s == "original" || s == "subtitle") return CaptionDisplayMode::OriginalOnly;
-    if (s == "trans" || s == "translation") return CaptionDisplayMode::TranslationOnly;
-    return CaptionDisplayMode::Bilingual;
-}
-
-inline const char* captionDisplayModeToString(CaptionDisplayMode m) {
-    switch (m) {
-        case CaptionDisplayMode::OriginalOnly:    return "orig";
-        case CaptionDisplayMode::TranslationOnly: return "trans";
-        case CaptionDisplayMode::Bilingual:
-        default:                                  return "bilingual";
-    }
-}
-
-struct CaptionSegment {
-    uint64_t id = 0;
-    std::string original;
-    std::string translation;
-    bool streaming = false;
-    bool isContinuation = false;
-    uint64_t updatedAtMs = 0;
-    bool sameLanguage = false; // True only when confirmed already in target language (no translation needed)
-
-    bool empty() const { return original.empty() && translation.empty(); }
-};
 
 struct ParsedCaptionTurn {
     std::string revisePrevOrig;
@@ -70,14 +37,16 @@ struct RealtimeSegmentAction {
 };
 
 // Splits a multi-sentence spoken transcript cleanly at sentence-ending punctuation
-// while preserving decimal numbers, ellipses, and common abbreviations (Dr., U.S., e.g.).
+// while preserving decimal numbers, ellipses, smart quotes, and common abbreviations (Dr., U.S., e.g.).
 std::vector<std::string> splitCaptionSentences(const std::string& text);
 
-// Cleans raw ASR / Audio-LLM transcript output: strips <think>...</think>, Qwen3-ASR "language <Name>"
-// preamble, and isolated non-speech hallucination markers ("[Music]", "Subtitles by...", etc.).
-std::string sanitizeCaptionTranscript(std::string raw);
+// Cleans raw ASR / Audio-LLM transcript or translation output: strips <think>...</think>,
+// Qwen3-ASR "language <Name>" preamble, rich-text LaTeX/Markdown, and non-speech hallucination markers.
+std::string sanitizeCaptionTranscript(std::string raw,
+                                      bool streamingPartial = false,
+                                      bool isTranslation = false);
 
-// Joins `existingPrefix` and `newSlice` while deduplicating 1-4 overlapping boundary words/characters.
+// Joins `existingPrefix` and `newSlice` while deduplicating 1-5 overlapping boundary words/characters.
 std::string joinOverlapDedupedTranscript(const std::string& existingPrefix, const std::string& newSlice);
 
 // Reconciles an active-sentence extension response (handles both full-sentence auto-correction and delta-only replies,
@@ -87,14 +56,15 @@ ParsedCaptionTurn reconcileExtendedSentenceTurn(const std::string& prevOrig,
                                                 const ParsedCaptionTurn& incoming,
                                                 bool isFinal);
 
-// Rejects physically impossible speech rates on short noise clips (e.g. 25 hallucinated words from 0.9s of noise).
+// Rejects physically impossible speech rates and degenerate Latin/CJK repetition loops on short noise clips.
 bool isPlausibleSpeechForAudioDuration(const std::string& candidateOrig,
                                        const std::string& priorPrefixOrig,
                                        double clipDurationSec);
 
 // Parses incremental or complete `R: / O: / T:` line-protocol output from streaming SSE deltas.
 ParsedCaptionTurn parseCaptionProtocolText(const std::string& rawAcc,
-                                           CaptionDisplayMode mode);
+                                           CaptionDisplayMode mode,
+                                           bool streamingPartial = false);
 
 // Splits an overly long run-on spoken clause into <= 2 balanced display-sized clause couplets.
 std::vector<CaptionSegment> splitLongCaptionClauseIfNeeded(const CaptionSegment& seg,
@@ -112,8 +82,10 @@ public:
     uint64_t allocatePendingSegmentId() { return nextId_++; }
 
     // Decides whether the next audio slice should extend & auto-correct the current incomplete tail sentence
-    // in place (keeping the user's eye anchor rock-solid) or start a new sentence block below it.
-    PreparedCaptionTurn prepareTurnContext(bool chunkIsContinuation, uint64_t nowMs);
+    // in place (only when no newer segment ID was allocated and `allowExtendTail` is true) or start a new row.
+    PreparedCaptionTurn prepareTurnContext(bool chunkIsContinuation,
+                                           uint64_t nowMs,
+                                           bool allowExtendTail = true);
 
     bool upsertStreamingSegment(uint64_t segId,
                                 bool isContinuation,
@@ -145,14 +117,13 @@ public:
     void discardSegment(uint64_t segId);
 
     // Real-time streaming WebSocket ingestion API (millisecond interim updates + sentence-peeling + final commit).
-    // Returns true if the visible transcript changed; `outActions` lists any peeled finalized sentences plus the active interim.
     bool applyRealtimeInterim(const std::string& rawInterim,
                               uint64_t nowMs,
                               bool expectTranslation,
                               std::vector<RealtimeSegmentAction>& outActions);
 
     // Commits finalized streaming ASR text, reusing the active interim segment ID for zero visual jump
-    // and splitting multi-sentence commits into individual display segments.
+    // and splitting multi-sentence or overly long run-on commits into individual display segments.
     std::vector<RealtimeSegmentAction> commitRealtimeFinal(const std::string& rawFinal,
                                                            uint64_t nowMs,
                                                            bool expectTranslation);
@@ -166,16 +137,31 @@ public:
     void markSegmentTranslationDone(uint64_t segId);
     void clearSegmentTranslationAndFinish(uint64_t segId);
 
-    // Seals any open streaming turn (e.g. on WebSocket rollover/reconnect/source switch) so future turns
+    // Seals any open streaming turn (e.g. on WebSocket rollover/reconnect/source switch/fallback) so future turns
     // never overwrite earlier rows; returns any unfinalized non-empty tail needing final translation.
     std::vector<RealtimeSegmentAction> sealOpenRealtimeTurn(uint64_t nowMs, bool expectTranslation);
 
-    // Returns recent finalized segments that lack a translation (used when switching OriginalOnly -> Bilingual).
-    std::vector<RealtimeSegmentAction> collectUntranslatedRecent(size_t maxCount = 2) const;
+    // Seals open turn state AND clears all dangling `streaming` flags across segments when Live Caption stops.
+    void sealSessionForStop(uint64_t nowMs);
+
+    // Clears `streaming` on all finalized non-activeTail segments (e.g. when switching Bilingual -> OriginalOnly).
+    void finishNonActiveStreamingSegments();
+
+    // Returns recent segments lacking translation (skipping confirmed `sameLanguage` segments).
+    std::vector<RealtimeSegmentAction> collectUntranslatedRecent(size_t maxCount = 4) const;
 
     std::string buildRollingContextBlock(size_t maxTurns = 2,
                                          size_t maxBytes = 220,
                                          uint64_t excludeSegId = 0) const;
+
+    // Builds compact multi-turn bilingual dialogue context (`orig => trans`) preceding `excludeSegId`.
+    std::string buildPriorDialogueContext(uint64_t excludeSegId = 0,
+                                          size_t maxTurns = 4,
+                                          size_t maxBytes = 420) const;
+
+    // Builds a chronological recent raw-ASR transcript block for the background context/glossary accumulator.
+    std::string buildContextReasonerTranscript(size_t maxTurns = 10,
+                                               size_t maxBytes = 1000) const;
 
     std::string buildAsrContinuationPrompt(size_t maxBytes = 180) const;
 
@@ -190,6 +176,7 @@ private:
     };
 
     CaptionSegment* findById(uint64_t segId);
+    CaptionSegment* insertSegmentOrdered(CaptionSegment&& seg);
     std::string findPriorSentenceContext(uint64_t excludeSegId) const;
     void trimToLimit();
 

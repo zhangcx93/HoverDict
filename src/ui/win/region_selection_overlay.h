@@ -2,11 +2,11 @@
 
 #include "common/i18n.h"
 #include "common/types.h"
+#include "platform/win/win32_window_utils.h"
 #include "ui/win/d2d_surface.h"
 
 #include <windows.h>
 
-#include <chrono>
 #include <functional>
 
 namespace hoverdict {
@@ -43,6 +43,7 @@ public:
 
 private:
     static constexpr UINT_PTR kThrottleTimerId = 3201;
+    static constexpr UINT WM_APP_REGION_VSYNC  = WM_APP + 163;
 
     LRESULT handleBoxMessage(UINT msg, WPARAM wParam, LPARAM lParam);
     LRESULT handleVeilMessage(UINT msg, WPARAM wParam, LPARAM lParam);
@@ -67,7 +68,8 @@ private:
     RectI pendingRect_{};
     bool hasPendingRender_ = false;
     bool throttleTimerRunning_ = false;
-    std::chrono::steady_clock::time_point lastRender_{};
+    platform::win32::VsyncFramePacer vsyncPacer_;
+    bool vsyncReady_ = false;
 
     // Keyboard snip mode state
     bool snipActive_ = false;

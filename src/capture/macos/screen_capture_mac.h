@@ -20,12 +20,16 @@ public:
     MacScreenCapture();
     ~MacScreenCapture() override;
 
-    // Provides CGWindowIDs of HoverDict's overlay windows (popup, highlight, snip veil)
+    // Provides CGWindowIDs of HoverDict's overlay windows (popup, highlight, snip veil, caption)
     // to exclude from capture without hiding HoverDict's normal Main/Settings windows.
     void setOverlayWindowNumbersProvider(OverlayWindowIdsProvider provider);
+    void setCaptionWindowNumber(uint32_t windowNumber);
 
     bool captureAroundCursor(int cursorX, int cursorY, CapturedImage& outImg) override;
     bool captureRegion(const RectI& regionRect, CapturedImage& outImg) override;
+    bool captureSceneExcludingOverlays(const RectI& monitorRect,
+                                       CapturedImage& outImg,
+                                       bool maskCaptionOverlay = true) override;
     void invalidate() override;
 
     // Fast preflight check without triggering a system prompt.

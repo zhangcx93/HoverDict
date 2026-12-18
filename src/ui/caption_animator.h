@@ -1,7 +1,8 @@
 #pragma once
 
-#include "caption/caption_reconciler.h"
+#include "caption/caption_types.h"
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -11,10 +12,8 @@
 namespace hoverdict {
 namespace ui {
 
-// Pure OS-neutral VSync text reveal, continuous line-break carry-over, and backspace-and-retype
-// auto-correction animator for Live Caption.
-// Tracks ALL recently active segments concurrently so finalized rows still receiving SSE translation
-// tokens stream smoothly at full monitor refresh rate (60/120/144/240 Hz) right alongside the live tail.
+// Pure OS-neutral VSync text reveal, continuous line-break carry-over, smooth context-focus
+// dimming, and grapheme-safe backspace-and-retype auto-correction animator for Live Caption.
 class CaptionTextAnimator {
 public:
     struct LineState {
@@ -33,21 +32,34 @@ public:
     struct SegmentAnim {
         LineState orig;
         LineState trans;
+        float focus = 1.0f; // 1.0 = active primary tail brightness, 0.0 = dimmed historical slot
+        bool isTail = true;
     };
 
     // Continuous visual transfer when a streaming line splits/peels its trailing words onto a new
     // segment below: moves the already-displayed words smoothly from their old glyph position
-    // `(fromX, fromViewportY)` into the new line's start with zero focus jump or re-typing.
+    // into the new line's start in feed-space with zero focus jump, scroll lag, or X-jitter.
     struct SplitCarryTransfer {
         uint64_t fromSegId = 0;
         uint64_t toSegId = 0;
         size_t fromSplitUtf8Byte = 0;
         size_t carriedUtf8Bytes = 0;
-        float progress = 0.0f;       // 0.0 -> 1.0
+        float progress = 0.0f;        // 0.0 -> 1.0
         float durationSec = 0.24f;
-        bool originCaptured = false; // Filled once by renderer from previous frame's text layout
+        bool originCaptured = false;  // Filled once by renderer from previous frame's text layout
+        bool hasFeedAnchor = false;   // True when `fromFeedY` tracks scrolling feed coordinates
         float fromX = 0.0f;
         float fromViewportY = 0.0f;
+        float fromFeedY = 0.0f;       // `fromViewportY + captureScrollY`
+        float carriedWidthDip = 0.0f; // Fixed width of carried prefix at split time
+
+        void resolveGlideOrigin(float targetLeftX,
+                                float targetViewportY,
+                                float viewportRightX,
+                                float currentScrollY,
+                                float fallbackContentWidthDip,
+                                float& outDrawX,
+                                float& outDrawY) const;
     };
 
     // Independent per-track focus cursor state (Source ASR cursor & Translation cursor have
@@ -67,16 +79,23 @@ public:
     // When `snapImmediate` is true (initial show / QA finishAnimationsNow), snaps all shown text to target.
     void syncFromSegments(const std::vector<CaptionSegment>& segments, bool snapImmediate);
 
-    // Advances all active segment animations & line-break carry transfers by `dtSec` at full VSync framerate.
-    // Returns true if any displayed string changed (requiring a text-layout rebuild).
-    bool tick(float dtSec, bool sessionLiveUnpaused);
+    // Advances all active segment animations, focus transitions & carry transfers by `dtSec`.
+    // Returns true if any displayed string changed (requiring a text-layout rebuild), and sets
+    // `*outVisualDirty = true` whenever any glyph, focus fade, carry glide, or visible cursor changed.
+    bool tick(float dtSec, bool sessionLiveUnpaused, bool* outVisualDirty = nullptr);
 
-    // Returns true if VSync animation timer should keep running (text typing/erasing, carry glide, or cursor pulse).
+    // Returns true if animation loop should keep running (text typing/erasing, carry glide, focus fade, or cursor).
     bool hasActiveMotion(bool sessionLiveUnpaused) const;
+
+    // Returns true if high-framerate visual motion (carry transfer or focus dimming fade) is in flight.
+    bool hasActiveVisualTransition() const;
 
     // Resolves currently displayed UTF-8 text for `seg.id` (falling back to `seg.original`/`seg.translation`).
     const std::string& displayedOriginal(const CaptionSegment& seg) const;
     const std::string& displayedTranslation(const CaptionSegment& seg) const;
+
+    // Returns smooth `[0.0, 1.0]` focus weight (`1.0` = active primary row, `0.0` = dimmed context row).
+    float segmentFocusFactor(uint64_t segId, bool isTail, bool tallFeedMode) const;
 
     // Returns true if `segId` is currently running a backspace-and-retype auto-correction animation.
     bool isSegmentCorrecting(uint64_t segId, bool isTranslation) const;
@@ -84,11 +103,10 @@ public:
     // Returns true if `segId`'s original or translation text is actively typing/erasing right now.
     bool isLineAnimating(uint64_t segId, bool isTranslation) const;
 
-    // Active continuous line-break carry transfers (renderer populates `originCaptured/fromX/fromViewportY`).
     std::vector<SplitCarryTransfer>& activeTransfers() { return transfers_; }
+    const std::vector<SplitCarryTransfer>& activeTransfers() const { return transfers_; }
     const SplitCarryTransfer* findTransferForTarget(uint64_t toSegId) const;
 
-    // Independent focus cursors for Source speech (ASR) and Translation tracks.
     const FocusCursorState& sourceCursor() const { return origCursor_; }
     const FocusCursorState& translationCursor() const { return transCursor_; }
 
@@ -108,6 +126,104 @@ private:
     bool latestTailStreaming_ = false;
     FocusCursorState origCursor_{};
     FocusCursorState transCursor_{};
+};
+
+struct CaptionFeedBlockMetric {
+    uint64_t segmentId = 0;
+    float feedTopDip = 0.0f;
+    float heightDip = 0.0f;
+};
+
+struct CaptionScrollAnchor {
+    bool hadBlocks = false;
+    uint64_t primarySegId = 0;
+    float primaryRelY = 0.0f;
+    uint64_t fallbackSegId = 0;
+    float fallbackRelY = 0.0f;
+};
+
+// Unified OS-neutral presentation state machine (hover-lookup freeze queue, solid-card <-> frosted-glass
+// <-> transparent cross-fades, and bidirectional damped feed scrolling with 2-anchor eviction continuity)
+// shared by Win32 CaptionWindow and macOS MacCaptionPanel.
+struct CaptionPresentationState {
+    static constexpr float kLiveShrinkOverscrollDip = 120.0f;
+    static constexpr float kScrollSettleEpsDip      = 0.08f;
+
+    CaptionViewSnapshot liveSnapshot;
+    CaptionViewSnapshot displayedSnapshot;
+    bool hoverFrozen = false;
+    bool hasPendingFrozenSnapshot = false;
+
+    CaptionTextAnimator textAnim;
+
+    bool transparentMode = false;
+    bool locked = false;
+    bool mouseInside = false;
+    bool unlockZoneHovered = false;
+    bool unlockPillHovered = false;
+
+    float backdropMix = 1.0f;   // 1.0 = solid card, 0.0 = transparent mode
+    float glassMix = 0.0f;      // 1.0 = frosted glass hover overlay, 0.0 = none
+    float toolbarReveal = 0.0f;
+    float unlockReveal = 0.0f;
+    float fadeAlpha = 1.0f;
+    uint64_t toolbarHoldUntilMs = 0;
+    float liveMeterSmoothed = 0.0f;
+
+    bool pinnedToLive = true;
+    float scrollY = 0.0f;
+    float targetScrollY = 0.0f;
+    float minScrollY = 0.0f;
+    float maxScrollY = 0.0f;
+    float totalFeedHeightDip = 0.0f;
+
+    void resetForShow(const CaptionViewSnapshot& initialSnap,
+                      bool initialTransparent,
+                      uint64_t nowMs,
+                      uint64_t holdDurationMs);
+    void resetForHide();
+
+    // Applies incoming snapshot unless held by `hoverFrozen` (returns true when `displayedSnapshot` updated).
+    bool receiveSnapshot(const CaptionViewSnapshot& snap);
+
+    // Toggles hover-lookup freeze; sets `outThawedSnapshot = true` when a deferred snapshot is flushed on thaw.
+    bool setHoverFreeze(bool frozen, bool& outThawedSnapshot);
+
+    // Toggles transparent mode while pre-arming frosted glass beneath a hovered card (zero transparent dip).
+    bool setTransparent(bool transparent);
+
+    bool isMeterVisible() const {
+        return !locked && !displayedSnapshot.paused &&
+               (toolbarReveal > 0.02f || backdropMix > 0.02f);
+    }
+    bool isSessionLiveUnpaused() const {
+        return displayedSnapshot.active && !displayedSnapshot.paused;
+    }
+
+    bool stepChromeAndMeter(float dtSec,
+                            uint64_t nowMs,
+                            bool sampleMeter,
+                            float rawMeter,
+                            bool& outChromeMoving,
+                            bool& outVisualDirty);
+
+    CaptionScrollAnchor captureScrollAnchor(const std::vector<CaptionFeedBlockMetric>& prevBlocks) const;
+
+    void reconcileFeedScroll(const std::vector<CaptionFeedBlockMetric>& newBlocks,
+                             float newTotalFeedHeightDip,
+                             float bodyHeightDip,
+                             const CaptionScrollAnchor& anchor,
+                             bool snapImmediate);
+
+    bool isScrollMoving() const { return std::fabs(targetScrollY - scrollY) > kScrollSettleEpsDip; }
+    bool stepScroll(float dtSec);
+    float effectiveScrollY(float dpiScale = 1.0f) const;
+    float scrollRangeDip() const { return (maxScrollY > minScrollY) ? (maxScrollY - minScrollY) : 0.0f; }
+
+    // Positive `deltaDip` scrolls up into earlier history. Returns true if `pinnedToLive` changed.
+    bool applyWheelDeltaDip(float deltaDip);
+
+    void snapAllAnimations();
 };
 
 } // namespace ui

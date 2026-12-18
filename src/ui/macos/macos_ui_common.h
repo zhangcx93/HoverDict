@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -510,6 +511,27 @@ inline void presentStandardWindow(NSWindow* win) {
     [NSApp activateIgnoringOtherApps:YES];
     [win makeKeyAndOrderFront:nil];
 }
+
+// Display-native VBlank frame pacer for smooth macOS animations & scrolling (ProMotion 120Hz &
+// 144Hz/240Hz+ external displays). Uses NSWindow/NSScreen CADisplayLink on macOS 14+ with full
+// native refresh rate range and falls back cleanly on macOS 13 to an NSTimer synced to the active
+// screen's physical refresh rate (automatically retargeting across NSWindowDidChangeScreenNotification).
+class MacDisplayFramePacer {
+public:
+    MacDisplayFramePacer();
+    ~MacDisplayFramePacer();
+    MacDisplayFramePacer(const MacDisplayFramePacer&) = delete;
+    MacDisplayFramePacer& operator=(const MacDisplayFramePacer&) = delete;
+
+    void start(NSWindow* window, std::function<void()> onFrame);
+    void updateWindow(NSWindow* window);
+    void stop();
+    bool isRunning() const;
+
+private:
+    struct Impl;
+    Impl* impl_ = nullptr;
+};
 
 } // namespace macui
 } // namespace hoverdict

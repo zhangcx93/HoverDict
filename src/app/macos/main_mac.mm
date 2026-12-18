@@ -1,5 +1,6 @@
 #include "app/app_services.h"
 #include "audio/tts_engine.h"
+#include "caption/caption_orchestrator.h"
 #include "capture/macos/screen_capture_mac.h"
 #include "common/config.h"
 #include "common/fs_utils.h"
@@ -146,7 +147,10 @@ public:
                                        bool isNewShow, bool pinned, bool requireEnter) {
             hotkeys_.updatePopupState(vis, card, word, isNewShow, pinned, requireEnter);
             historyUiGate_.setPopupVisible(vis);
-            if (!vis) flushPendingHistoryUiIfReady();
+            if (!vis) {
+                services_.lookup().notifyPopupHidden();
+                flushPendingHistoryUiIfReady();
+            }
         });
         wordHighlight_.setHiddenCallback([this]() {
             flushPendingHistoryUiIfReady();
@@ -170,6 +174,7 @@ public:
             };
             ccbs.onToggleTransparent = [this](bool transparent) {
                 cfg_.captionTransparent = transparent;
+                if (services_.caption().isActive()) services_.caption().updateConfig(cfg_);
                 persistConfigAsync();
             };
             ccbs.onChangeFontSize = [this](int fontPt) {
@@ -181,6 +186,7 @@ public:
                 cfg_.captionPosY = yPts;
                 cfg_.captionWidth = wPts;
                 cfg_.captionHeight = hPts;
+                if (services_.caption().isActive()) services_.caption().updateConfig(cfg_);
                 persistConfigAsync();
             };
             ccbs.queryLiveMeter = [this]() { return services_.caption().currentMeterLevel(); };
@@ -327,12 +333,14 @@ public:
         if (captionPanel_.isVisible()) return;
         services_.caption().start(cfg_);
         captionPanel_.show(cfg_, services_.caption().snapshot());
+        refreshOverlayWindowNumbersOnMain();
         mainWnd_.setLiveCaptionActive(true);
         if (onMenuRefresh_) onMenuRefresh_();
     }
     void stopLiveCaption() {
         if (!captionPanel_.isVisible() && !services_.caption().isActive()) return;
         captionPanel_.hide();
+        refreshOverlayWindowNumbersOnMain();
         services_.caption().stopAsync();
         mainWnd_.setLiveCaptionActive(false);
         if (onMenuRefresh_) onMenuRefresh_();
@@ -416,13 +424,7 @@ public:
                              cfg_.dictionaries = progressDraft.dictionaries;
                              cfg_.ai = progressDraft.ai;
                              cfg_.onboardingStep = progressDraft.onboardingStep;
-                             {
-                                 AppConfig cfgSnap = cfg_;
-                                 std::string pathSnap = configPath_;
-                                 services_.bgWorker().submit([pathSnap, cfgSnap](const std::atomic<bool>&) {
-                                     saveConfigUtf8(pathSnap, cfgSnap);
-                                 });
-                             }
+                             services_.saveConfigAsync(configPath_, cfg_);
                              syncMacBundleLanguagePreference(cfg_.uiLanguage);
                              if (onMenuRefresh_) onMenuRefresh_();
                          });
@@ -463,6 +465,10 @@ public:
 
     void onSystemWillSleep() {
         if (shutdownDone_.load(std::memory_order_acquire)) return;
+        if (services_.caption().isActive() && !services_.caption().isPaused()) {
+            services_.caption().setPaused(true, cfg_);
+            if (captionPanel_.isVisible()) captionPanel_.applySnapshot(services_.caption().snapshot());
+        }
         services_.lookup().cancelActive();
         services_.cancelMainAi();
         regionOverlay_.hideImmediate();
@@ -537,10 +543,10 @@ public:
         if (shutdownDone_.exchange(true, std::memory_order_acq_rel)) return;
         cancelLlamaExitWatchers();
         hotkeys_.stop();
-        services_.shutdownCore(true);
-        tts_.stop();
         onboarding_.close();
         settings_.close();
+        services_.shutdownCore(true);
+        tts_.stop();
         mainWnd_.close();
         captionPanel_.hide();
         regionOverlay_.hideImmediate();
@@ -570,6 +576,11 @@ private:
 
     void postUiEvent(UiEvent ev) {
         if (shutdownDone_.load(std::memory_order_acquire)) return;
+        if (ev.kind == UiEvent::Kind::CaptionUpdated) {
+            if (captionUpdateQueued_.exchange(true, std::memory_order_acq_rel)) {
+                return;
+            }
+        }
         auto sharedEv = std::make_shared<UiEvent>(std::move(ev));
         dispatch_async(dispatch_get_main_queue(), ^{
             if (!shutdownDone_.load(std::memory_order_acquire)) {
@@ -596,17 +607,16 @@ private:
                                            (cfg_.targetLanguage != next.targetLanguage) ||
                                            (cfg_.sourceLanguages != next.sourceLanguages) ||
                                            (cfg_.captionSource != next.captionSource) ||
-                                           (cfg_.captionDisplayMode != next.captionDisplayMode);
+                                           (cfg_.captionDisplayMode != next.captionDisplayMode) ||
+                                           (cfg_.captionTransparent != next.captionTransparent) ||
+                                           (cfg_.captionPosX != next.captionPosX) ||
+                                           (cfg_.captionPosY != next.captionPosY) ||
+                                           (cfg_.captionWidth != next.captionWidth) ||
+                                           (cfg_.captionHeight != next.captionHeight);
         const bool startupChanged = (cfg_.launchAtStartup != next.launchAtStartup);
         const bool historyChanged = (cfg_.historyEnabled != next.historyEnabled);
         cfg_ = next;
-        {
-            AppConfig cfgSnap = cfg_;
-            std::string pathSnap = configPath_;
-            services_.bgWorker().submit([pathSnap, cfgSnap](const std::atomic<bool>&) {
-                saveConfigUtf8(pathSnap, cfgSnap);
-            });
-        }
+        services_.saveConfigAsync(configPath_, cfg_);
         if (langChanged) syncMacBundleLanguagePreference(cfg_.uiLanguage);
         if (historyChanged) services_.setHistoryEnabled(cfg_.historyEnabled);
 
@@ -653,6 +663,10 @@ private:
     }
 
     void handleUiEvent(UiEvent ev) {
+        const UiEvent::Kind kind = ev.kind;
+        if (kind == UiEvent::Kind::CaptionUpdated) {
+            captionUpdateQueued_.store(false, std::memory_order_release);
+        }
         AppServices::UiDispatchCallbacks cbs;
         cbs.onMainAiResult = [this](uint64_t reqId, const AiExplainResult& res,
                                     const DictEntry* correctedDict, uint64_t resolvedHistId) {
@@ -675,7 +689,12 @@ private:
             }
         };
         services_.dispatchUiEvent(std::move(ev), cfg_, cbs);
-        refreshOverlayWindowNumbersOnMain();
+        if (kind == UiEvent::Kind::OfflineReady ||
+            kind == UiEvent::Kind::AiDone ||
+            kind == UiEvent::Kind::ParagraphStarted ||
+            kind == UiEvent::Kind::ParagraphDone) {
+            refreshOverlayWindowNumbersOnMain();
+        }
     }
 
     void cancelLlamaExitWatchers() {
@@ -730,11 +749,7 @@ private:
     }
 
     void persistConfigAsync() {
-        AppConfig cfgSnap = cfg_;
-        std::string pathSnap = configPath_;
-        services_.bgWorker().submit([pathSnap, cfgSnap](const std::atomic<bool>&) {
-            saveConfigUtf8(pathSnap, cfgSnap);
-        });
+        services_.saveConfigAsync(configPath_, cfg_);
     }
 
     std::vector<uint32_t> refreshOverlayWindowNumbersOnMain() {
@@ -743,6 +758,19 @@ private:
         if (uint32_t h = wordHighlight_.windowNumber()) ids.push_back(h);
         if (uint32_t m = statusMenu_.windowNumber()) ids.push_back(m);
         for (uint32_t r : regionOverlay_.windowNumbers()) ids.push_back(r);
+        uint32_t capWid = 0;
+        if (captionPanel_.isVisible()) {
+            if (Class capCls = NSClassFromString(@"HoverDictCaptionPanelWindow")) {
+                for (NSWindow* w in [NSApp windows]) {
+                    if ([w isKindOfClass:capCls] && w.windowNumber > 0) {
+                        capWid = static_cast<uint32_t>(w.windowNumber);
+                        ids.push_back(capWid);
+                        break;
+                    }
+                }
+            }
+        }
+        capture_.setCaptionWindowNumber(capWid);
         std::lock_guard<std::mutex> lk(overlayWinIdsMu_);
         cachedOverlayWinIds_ = ids;
         return ids;
@@ -756,6 +784,7 @@ private:
     MenuRefreshFn onMenuRefresh_;
     bool hotkeysStarted_ = false;
     std::atomic<bool> shutdownDone_{ false };
+    std::atomic<bool> captionUpdateQueued_{ false };
     dispatch_source_t primaryExitWatch_ = nil;
     dispatch_source_t translateExitWatch_ = nil;
 

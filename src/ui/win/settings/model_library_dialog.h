@@ -62,7 +62,7 @@ private:
 
     struct AsyncMsg {
         enum class Type {
-            MarketSearch, MarketInspect, DownloadUpdate, DeleteDone
+            InstalledScan, MarketSearch, MarketInspect, DownloadUpdate, DeleteDone
         } type = Type::DownloadUpdate;
 
         bool ok = false;
@@ -72,6 +72,7 @@ private:
         std::string deletedDisplayName;
         uint64_t freedBytes = 0;
         bool deletedFilesOnDisk = false;
+        settings_ui::InstalledModelScanResult scan;
         std::vector<MarketSearchHit> searchHits;
         MarketRepoInspect inspect;
         DownloadStateSnapshot dlSnap;

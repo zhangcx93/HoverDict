@@ -1,0 +1,62 @@
+#pragma once
+
+#include "audio/audio_capture.h"
+#include "common/utf8.h"
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace hoverdict {
+
+enum class CaptionDisplayMode : uint8_t {
+    OriginalOnly = 0,
+    TranslationOnly = 1,
+    Bilingual = 2
+};
+
+inline CaptionDisplayMode parseCaptionDisplayMode(const std::string& raw) {
+    const std::string s = toLowerAscii(trimAscii(raw));
+    if (s == "orig" || s == "original" || s == "subtitle") return CaptionDisplayMode::OriginalOnly;
+    if (s == "trans" || s == "translation") return CaptionDisplayMode::TranslationOnly;
+    return CaptionDisplayMode::Bilingual;
+}
+
+inline const char* captionDisplayModeToString(CaptionDisplayMode m) {
+    switch (m) {
+        case CaptionDisplayMode::OriginalOnly:    return "orig";
+        case CaptionDisplayMode::TranslationOnly: return "trans";
+        case CaptionDisplayMode::Bilingual:
+        default:                                  return "bilingual";
+    }
+}
+
+struct CaptionSegment {
+    uint64_t id = 0;
+    std::string original;
+    std::string translation;
+    bool streaming = false;
+    bool isContinuation = false;
+    uint64_t updatedAtMs = 0;
+    bool sameLanguage = false; // True only when confirmed already in target language (no translation needed)
+
+    bool empty() const { return original.empty() && translation.empty(); }
+};
+
+struct CaptionViewSnapshot {
+    bool active = false;
+    bool paused = false;
+    bool warmingUp = false;
+    bool hearingSpeech = false; // Instant (<30ms) speech-detected indicator
+    bool transcribing = false;  // Active ASR or translation indicator
+    AudioCaptureSource source = AudioCaptureSource::System;
+    CaptionDisplayMode displayMode = CaptionDisplayMode::Bilingual;
+    float meterLevel = 0.0f;
+    std::string statusText;     // Non-empty when warming up, paused, idle hint, or error
+    bool isErrorStatus = false;
+    std::string providerBadge;
+    uint64_t lastSpeechMs = 0;
+    std::vector<CaptionSegment> segments;
+};
+
+} // namespace hoverdict

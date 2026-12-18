@@ -70,10 +70,10 @@ bool SpeechRuntimeRunner::ensureReady(const AppConfig& cfg,
                                       std::string& outModelAlias,
                                       std::string& outError) {
     outError.clear();
-    abortFlag_.store(false, std::memory_order_release);
+    const uint64_t startEpoch = abortEpoch_.load(std::memory_order_acquire);
 
     auto isCancelled = [&]() {
-        return abortFlag_.load(std::memory_order_acquire) ||
+        return abortEpoch_.load(std::memory_order_acquire) != startEpoch ||
                (cancelFlag && cancelFlag->load(std::memory_order_acquire));
     };
 
@@ -142,6 +142,18 @@ bool SpeechRuntimeRunner::ensureReady(const AppConfig& cfg,
     const ResolvedAccelLaunch accel = resolveAccelLaunch(mlCfg, /*isTranslateSlot=*/false, inv);
 
     std::lock_guard<std::mutex> lk(mu_);
+    if (isCancelled()) {
+        outError = "Cancelled";
+        return false;
+    }
+    if (proc_.isAlive() &&
+        activeModelPath_ == resolvedModel &&
+        activeMmprojPath_ == resolvedMmproj &&
+        LocalRuntimeManager::isLocalPortListening(port_)) {
+        outEndpointUrl = "http://127.0.0.1:" + std::to_string(port_) + "/v1/chat/completions";
+        outModelAlias = activeAlias_;
+        return true;
+    }
     if (proc_.isAlive()) {
         proc_.terminate(800);
     }
@@ -172,6 +184,10 @@ bool SpeechRuntimeRunner::ensureReady(const AppConfig& cfg,
     opts.killOnParentExit = true;
     opts.applyLlamaEnv = true;
 
+    if (isCancelled()) {
+        outError = "Cancelled";
+        return false;
+    }
     std::string startErr;
     if (!proc_.start(opts, startErr)) {
         outError = "Failed to start speech runtime: " + startErr;
@@ -216,11 +232,11 @@ bool SpeechRuntimeRunner::ensureReady(const AppConfig& cfg,
 }
 
 void SpeechRuntimeRunner::requestAbort() {
-    abortFlag_.store(true, std::memory_order_release);
+    abortEpoch_.fetch_add(1, std::memory_order_acq_rel);
 }
 
 void SpeechRuntimeRunner::stopImmediate() {
-    abortFlag_.store(true, std::memory_order_release);
+    abortEpoch_.fetch_add(1, std::memory_order_acq_rel);
     std::lock_guard<std::mutex> lk(mu_);
     if (proc_.isAlive()) {
         logInfo("SpeechRuntime: unloading on-demand speech model (freeing RAM/VRAM)");

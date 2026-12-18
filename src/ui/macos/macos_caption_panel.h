@@ -1,6 +1,7 @@
 #pragma once
 
-#include "caption/caption_orchestrator.h"
+#include "caption/caption_types.h"
+#include "common/config.h"
 #include "common/types.h"
 #include "ui/caption_layout.h"
 

@@ -38,6 +38,7 @@ bool isSameLanguageCaptionSentinel(const std::string& raw);
 struct CaptionTranslateTarget {
     std::string endpoint;
     std::string model;
+    std::string interimModel;  // Optional fast model for speculative (!isFinal) live drafts
     std::string fallbackModel;
     std::string apiKey;
     bool isDedicatedMt = false;
@@ -50,10 +51,11 @@ struct CaptionTranslateJob {
     uint64_t segId = 0;
     uint64_t sessionGen = 0;
     std::string originalText;
-    std::string priorContextSentence;     // Concise 1-sentence read-only context for terminology consistency
+    std::string priorContextSentence;     // Compact multi-turn bilingual read-only context for continuity
     std::string existingTranslationDraft; // Existing visible draft so extensions preserve opening words smoothly
     bool isFinal = true;                  // Finalized sentences always have priority over speculative interim drafts
     CaptionTranslateTarget target;
+    std::string sceneContextBlock;        // Accumulated `<scene>` topic & glossary card (prefix-cached in system prompt)
 };
 
 struct CaptionTranslateCallbacks {
@@ -106,6 +108,7 @@ private:
         bool isFinal = false;
         std::string origNormKey;
         std::string targetLang;
+        std::string model;
         std::shared_ptr<std::atomic<bool>> cancel;
         std::shared_ptr<std::atomic<bool>> promotedFinal;
     };
@@ -113,6 +116,7 @@ private:
     struct CompletedSegCache {
         std::string origNormKey;
         std::string targetLang;
+        std::string model;
         std::string translation;
     };
 
@@ -120,6 +124,8 @@ private:
     bool popNextJob(QueuedEntry& outEntry,
                     std::shared_ptr<std::atomic<bool>>& outCancel,
                     std::shared_ptr<std::atomic<bool>>& outPromotedFinal);
+    std::string resolveEffectiveModelLocked(const std::string& endpoint,
+                                            const std::string& requestedModel) const;
 
     mutable std::mutex mu_;
     std::condition_variable cv_;

@@ -388,7 +388,7 @@ bool hasSuspiciousOcrSentenceBoundary(const OcrHit& hit) {
 
     // 1) Unbalanced parentheses or brackets across the captured OCR block (e.g. "... ratio ( o." or
     //    "truncated / salvaged JSON) plus ..." when the opening/closing line was physically clipped)
-    int paren = 0, square = 0, fullParen = 0, fullBracket = 0, cornerQuote = 0, dblCornerQuote = 0;
+    int paren = 0, square = 0, fullParen = 0, fullBracket = 0, cornerQuote = 0, dblCornerQuote = 0, bookTitle = 0;
     for (size_t pos = 0; pos < s.size(); ) {
         const size_t b0 = pos;
         const uint32_t cp = decodeUtf8Codepoint(s, pos);
@@ -410,9 +410,11 @@ bool hasSuspiciousOcrSentenceBoundary(const OcrHit& hit) {
         else if (cp == 0x300D) { if (--cornerQuote < 0) return true; }
         else if (cp == 0x300E) ++dblCornerQuote;
         else if (cp == 0x300F) { if (--dblCornerQuote < 0) return true; }
+        else if (cp == 0x300A) ++bookTitle;
+        else if (cp == 0x300B) { if (--bookTitle < 0) return true; }
     }
     if (paren != 0 || square != 0 || fullParen != 0 || fullBracket != 0 ||
-        cornerQuote != 0 || dblCornerQuote != 0) return true;
+        cornerQuote != 0 || dblCornerQuote != 0 || bookTitle != 0) return true;
 
     // 2) Dangling leading or trailing operators/connectors on the captured block
     const char firstCh = s.front();

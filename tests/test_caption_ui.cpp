@@ -1,0 +1,329 @@
+#include "test_harness.h"
+
+#include "ui/caption_animator.h"
+#include "ui/caption_layout.h"
+
+#include <algorithm>
+#include <cmath>
+#include <string>
+#include <vector>
+
+using namespace hoverdict;
+
+namespace {
+
+bool hasDanglingCombiningOrZwjTail(const std::string& utf8, const std::string& fullTarget) {
+    if (utf8.empty()) return false;
+    // Check if the last decoded codepoint in `utf8` is a ZWJ (`U+200D`), or if `fullTarget`
+    // immediately continues at `utf8.size()` with a combining mark / variation selector / ZWJ
+    // when `utf8` is a prefix of `fullTarget`.
+    size_t pos = 0;
+    uint32_t lastCp = 0;
+    while (pos < utf8.size()) {
+        lastCp = decodeUtf8Codepoint(utf8, pos);
+    }
+    if (lastCp == 0x200Du) return true;
+
+    if (utf8.size() < fullTarget.size() && fullTarget.compare(0, utf8.size(), utf8) == 0) {
+        size_t nextPos = utf8.size();
+        const uint32_t nextCp = decodeUtf8Codepoint(fullTarget, nextPos);
+        if ((nextCp >= 0x0300u && nextCp <= 0x036Fu) ||
+            nextCp == 0x3099u || nextCp == 0x309Au ||
+            nextCp == 0x200Du ||
+            (nextCp >= 0xFE00u && nextCp <= 0xFE0Fu) ||
+            (nextCp >= 0x1F3FBu && nextCp <= 0x1F3FFu)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+void testCaptionUiPresentationAndAnimation() {
+    // 1) Bilingual draft-to-committed handoff never pops font size (`origIsPrimary` stays false
+    //    during the async gap after `!seg.streaming` while translation SSE is still in flight)
+    {
+        CaptionSegment seg;
+        seg.id = 7;
+        seg.original = "Real-time speech recognition commits before translation finishes.";
+        seg.translation.clear();
+        seg.streaming = true;
+        seg.sameLanguage = false;
+
+        const auto draftBi = ui::resolveCaptionSegmentDisplayLines(
+            CaptionDisplayMode::Bilingual, seg, seg.original, seg.translation);
+        EXPECT_EQ(draftBi.originalText, seg.original);
+        EXPECT_TRUE(draftBi.translationText.empty());
+        EXPECT_TRUE(!draftBi.origIsPrimary);
+
+        // ASR commits (`streaming` -> false), async translation still empty: MUST NOT promote to primary!
+        seg.streaming = false;
+        const auto committedAwaitingTrans = ui::resolveCaptionSegmentDisplayLines(
+            CaptionDisplayMode::Bilingual, seg, seg.original, seg.translation);
+        EXPECT_TRUE(!committedAwaitingTrans.origIsPrimary);
+
+        // TranslationOnly waits silently during this gap (never flashes foreign original text)
+        const auto transOnlyWaiting = ui::resolveCaptionSegmentDisplayLines(
+            CaptionDisplayMode::TranslationOnly, seg, seg.original, seg.translation);
+        EXPECT_TRUE(transOnlyWaiting.originalText.empty());
+        EXPECT_TRUE(transOnlyWaiting.translationText.empty());
+
+        // First translation token arrives -> `origIsPrimary` remains false with zero font-size jump
+        seg.translation = "\xE5\xAE\x9E\xE6\x97\xB6\xE8\xAF\xAD\xE9\x9F\xB3\xE8\xAF\x86\xE5\x88\xAB";
+        const auto withTrans = ui::resolveCaptionSegmentDisplayLines(
+            CaptionDisplayMode::Bilingual, seg, seg.original, seg.translation);
+        EXPECT_TRUE(!withTrans.origIsPrimary);
+        EXPECT_EQ(withTrans.translationText, seg.translation);
+
+        // Confirmed `sameLanguage` promotes cleanly when no translation row is needed
+        CaptionSegment sameLangSeg = seg;
+        sameLangSeg.translation.clear();
+        sameLangSeg.sameLanguage = true;
+        const auto biSame = ui::resolveCaptionSegmentDisplayLines(
+            CaptionDisplayMode::Bilingual, sameLangSeg, sameLangSeg.original, "");
+        EXPECT_TRUE(biSame.origIsPrimary);
+        const auto trSame = ui::resolveCaptionSegmentDisplayLines(
+            CaptionDisplayMode::TranslationOnly, sameLangSeg, sameLangSeg.original, "");
+        EXPECT_EQ(trSame.translationText, sameLangSeg.original);
+
+        const auto origOnly = ui::resolveCaptionSegmentDisplayLines(
+            CaptionDisplayMode::OriginalOnly, seg, seg.original, seg.translation);
+        EXPECT_TRUE(origOnly.origIsPrimary);
+        EXPECT_TRUE(origOnly.translationText.empty());
+    }
+
+    // 2) Smooth bidirectional scroll damping: line unwrap/shrink glides smoothly instead of
+    //    downward-teleporting in 1 frame, using subpixel positions while moving and pixel-snap at rest
+    {
+        ui::CaptionPresentationState st;
+        CaptionViewSnapshot snap;
+        snap.active = true;
+        snap.segments.push_back(CaptionSegment{ 1, "Two-line wrapped caption segment", "", true, false, 100 });
+        st.resetForShow(snap, /*initialTransparent=*/false, 1000, 2400);
+
+        const float bodyH = 210.0f;
+        std::vector<ui::CaptionFeedBlockMetric> wrappedBlocks{ { 1, 2.0f, 62.0f } };
+        const auto initAnchor = st.captureScrollAnchor({});
+        st.reconcileFeedScroll(wrappedBlocks, /*newTotalFeedHeightDip=*/68.0f, bodyH, initAnchor, /*snapImmediate=*/true);
+        EXPECT_TRUE(std::fabs(st.scrollY - (-142.0f)) < 0.01f);
+        EXPECT_TRUE(std::fabs(st.targetScrollY - (-142.0f)) < 0.01f);
+
+        // Segment unwraps from 62 DIP -> 40 DIP (`maxScrollY` drops from -142 -> -164 DIP)
+        const auto preShrinkAnchor = st.captureScrollAnchor(wrappedBlocks);
+        std::vector<ui::CaptionFeedBlockMetric> unwrappedBlocks{ { 1, 2.0f, 40.0f } };
+        st.reconcileFeedScroll(unwrappedBlocks, /*newTotalFeedHeightDip=*/46.0f, bodyH, preShrinkAnchor, /*snapImmediate=*/false);
+
+        // Frame 0 MUST hold `-142.0f` (zero downward teleport!) and target `-164.0f` smoothly
+        EXPECT_TRUE(std::fabs(st.scrollY - (-142.0f)) < 0.01f);
+        EXPECT_TRUE(std::fabs(st.targetScrollY - (-164.0f)) < 0.01f);
+        EXPECT_TRUE(st.isScrollMoving());
+
+        bool sawSubpixelWhileMoving = false;
+        float prevY = st.scrollY;
+        for (int f = 0; f < 120 && st.isScrollMoving(); ++f) {
+            st.stepScroll(1.0f / 120.0f);
+            EXPECT_TRUE(st.scrollY <= prevY + 0.001f); // Strictly monotonic glide
+            prevY = st.scrollY;
+            if (st.isScrollMoving()) {
+                const float eff = st.effectiveScrollY(1.0f);
+                if (std::fabs(eff - std::round(eff)) > 0.02f) {
+                    sawSubpixelWhileMoving = true;
+                }
+            }
+        }
+        EXPECT_TRUE(sawSubpixelWhileMoving);
+        EXPECT_TRUE(!st.isScrollMoving());
+        EXPECT_TRUE(std::fabs(st.scrollY - (-164.0f)) < 0.01f);
+        // At rest (`!isScrollMoving()`), `effectiveScrollY` snaps cleanly to device pixel grid
+        st.scrollY = st.targetScrollY = -164.37f;
+        EXPECT_TRUE(!st.isScrollMoving());
+        EXPECT_TRUE(std::fabs(st.effectiveScrollY(2.0f) - (-164.5f)) < 0.001f);
+    }
+
+    // 3) 80-segment top-of-ring eviction preserves exact viewport anchor via 2-anchor fallback
+    {
+        ui::CaptionPresentationState st;
+        std::vector<ui::CaptionFeedBlockMetric> blocks1To80;
+        float y = 2.0f;
+        for (uint64_t id = 1; id <= 80; ++id) {
+            blocks1To80.push_back({ id, y, 41.0f });
+            y += 50.0f;
+        }
+        const float total80 = y - 5.0f;
+        st.reconcileFeedScroll(blocks1To80, total80, 200.0f, st.captureScrollAnchor({}), true);
+
+        // Case A: user scrolled mid-history reading segment #10 (`feedTopDip = 452.0f`, +14 DIP inside)
+        st.pinnedToLive = false;
+        st.scrollY = st.targetScrollY = 466.0f;
+        const float seg10ViewportOffsetBefore = blocks1To80[9].feedTopDip - st.scrollY; // -14.0f
+        const auto midAnchor = st.captureScrollAnchor(blocks1To80);
+
+        // Segment #81 arrives, evicting #1 and shifting segments #2..#80 up by -50 DIP in feed space
+        std::vector<ui::CaptionFeedBlockMetric> blocks2To81;
+        y = 2.0f;
+        for (uint64_t id = 2; id <= 81; ++id) {
+            blocks2To81.push_back({ id, y, 41.0f });
+            y += 50.0f;
+        }
+        st.reconcileFeedScroll(blocks2To81, y - 5.0f, 200.0f, midAnchor, false);
+        const float seg10ViewportOffsetAfter = blocks2To81[8].feedTopDip - st.scrollY;
+        EXPECT_TRUE(std::fabs(seg10ViewportOffsetAfter - seg10ViewportOffsetBefore) < 0.01f);
+
+        // Case B: user scrolled near the very top inside segment #1 (`scrollY = 24.0f`), then #1 evicts
+        st.reconcileFeedScroll(blocks1To80, total80, 200.0f, st.captureScrollAnchor({}), true);
+        st.pinnedToLive = false;
+        st.scrollY = st.targetScrollY = 24.0f;
+        const auto topEvictAnchor = st.captureScrollAnchor(blocks1To80);
+        EXPECT_EQ(topEvictAnchor.primarySegId, static_cast<uint64_t>(1));
+        EXPECT_EQ(topEvictAnchor.fallbackSegId, static_cast<uint64_t>(2));
+        st.reconcileFeedScroll(blocks2To81, y - 5.0f, 200.0f, topEvictAnchor, false);
+        // Must clamp cleanly to top of surviving segment #2 (`0.0f`), never jumping +24 DIP into #2!
+        EXPECT_TRUE(std::fabs(st.scrollY) < 0.01f);
+        EXPECT_TRUE(std::fabs(st.targetScrollY) < 0.01f);
+    }
+
+    // 4) Grapheme-cluster-safe UTF-8 reveal & backspace (combining marks, kana dakuten, ZWJ emoji)
+    //    + sub-step divergence jitter guard (`retyping` never latches before an actual erase)
+    {
+        // Decomposed 'e' + U+0301, Japanese 'か' + U+3099, and Woman Technologist ZWJ sequence
+        const std::string richTarget =
+            "Cafe\xCC\x81 \xE3\x81\x8B\xE3\x82\x99 \xF0\x9F\x91\xA9\xE2\x80\x8D\xF0\x9F\x92\xBB ok";
+        ui::CaptionTextAnimator::LineState ls;
+        ls.target = richTarget;
+        for (int f = 0; f < 240 && ls.shown != ls.target; ++f) {
+            ui::CaptionTextAnimator::advanceLine(ls, 1.0f / 240.0f, false);
+            EXPECT_TRUE(!hasDanglingCombiningOrZwjTail(ls.shown, richTarget));
+        }
+        EXPECT_EQ(ls.shown, richTarget);
+
+        // Diverging accent (`Cafe` + acute -> `Cafe` + grave) erases the whole `e\xCC\x81` cluster atomically
+        ui::CaptionTextAnimator::LineState acc;
+        acc.shown = "Cafe\xCC\x81";
+        acc.target = "Cafe\xCC\x80";
+        bool sawNakedBaseE = false;
+        for (int f = 0; f < 120 && acc.shown != acc.target; ++f) {
+            ui::CaptionTextAnimator::advanceLine(acc, 1.0f / 120.0f, false);
+            if (acc.shown == "Cafe") sawNakedBaseE = true;
+        }
+        EXPECT_TRUE(!sawNakedBaseE);
+        EXPECT_EQ(acc.shown, std::string("Cafe\xCC\x80"));
+
+        // Sub-step jitter: target diverges for 0.5ms (`step == 0`, 0 chars erased) then extends cleanly
+        ui::CaptionTextAnimator::LineState jit;
+        jit.shown = "Streaming fast";
+        jit.target = "Streaming slow";
+        EXPECT_TRUE(!ui::CaptionTextAnimator::advanceLine(jit, 0.0005f, false));
+        EXPECT_TRUE(jit.erasing && !jit.retyping);
+        jit.target = "Streaming faster now";
+        ui::CaptionTextAnimator::advanceLine(jit, 1.0f / 60.0f, false);
+        EXPECT_TRUE(!jit.erasing && !jit.retyping);
+    }
+
+    // 5) Feed-space `SplitCarryTransfer` tracking, smooth context-focus dimming, & dip-free glass morph
+    {
+        ui::CaptionTextAnimator::SplitCarryTransfer tr;
+        tr.originCaptured = true;
+        tr.hasFeedAnchor = true;
+        tr.fromX = 310.0f;
+        tr.fromViewportY = 82.0f;
+        tr.fromFeedY = 182.0f; // Captured when `scrollY == 100.0f`
+        tr.carriedWidthDip = 94.0f;
+        tr.progress = 0.35f;
+
+        float x1 = 0.0f, y1 = 0.0f, x2 = 0.0f, y2 = 0.0f;
+        // As `toSegId` streams additional words (`fallbackContentWidthDip` grows 94 -> 340 DIP),
+        // `outDrawX` must NOT jump backward mid-glide; and scrolling `100 -> 120` shifts originY by -20 DIP.
+        tr.resolveGlideOrigin(18.0f, 86.0f, 640.0f, /*currentScrollY=*/100.0f, 94.0f, x1, y1);
+        tr.resolveGlideOrigin(18.0f, 86.0f, 640.0f, /*currentScrollY=*/120.0f, 340.0f, x2, y2);
+        EXPECT_TRUE(std::fabs(x1 - x2) < 0.001f);
+        EXPECT_TRUE(y2 < y1 - 5.0f);
+
+        // Smooth context-focus dimming when segment 2 pushes segment 1 out of the primary slot
+        ui::CaptionPresentationState st;
+        CaptionViewSnapshot s1;
+        s1.active = true;
+        s1.segments.push_back(CaptionSegment{ 1, "First active line.", "", false, false, 100 });
+        st.resetForShow(s1, /*initialTransparent=*/false, 1000, 2400);
+        st.mouseInside = true;
+        EXPECT_TRUE(std::fabs(st.textAnim.segmentFocusFactor(1, true, false) - 1.0f) < 0.001f);
+
+        CaptionViewSnapshot s2 = s1;
+        s2.segments.push_back(CaptionSegment{ 2, "New live tail line", "", true, false, 200 });
+        EXPECT_TRUE(st.receiveSnapshot(s2));
+        // Frame 0 right after seg 2 starts: seg 1 is still near 1.0 focus (no 1-frame snap to 0.0!)
+        const float f0 = st.textAnim.segmentFocusFactor(1, false, false);
+        EXPECT_TRUE(f0 > 0.95f);
+        st.textAnim.tick(0.08f, true);
+        const float fMid = st.textAnim.segmentFocusFactor(1, false, false);
+        EXPECT_TRUE(fMid > 0.15f && fMid < 0.85f);
+        for (int i = 0; i < 40; ++i) st.textAnim.tick(1.0f / 60.0f, true);
+        EXPECT_TRUE(st.textAnim.segmentFocusFactor(1, false, false) < 0.02f);
+
+        // Hover-lookup freeze queues incoming snapshots and flushes cleanly on unfreeze
+        st.setHoverFreeze(true, /*outThawedSnapshot=*/s2.paused);
+        CaptionViewSnapshot s3 = s2;
+        s3.segments.push_back(CaptionSegment{ 3, "Held while frozen", "", true, false, 300 });
+        EXPECT_TRUE(!st.receiveSnapshot(s3));
+        EXPECT_EQ(st.displayedSnapshot.segments.size(), static_cast<size_t>(2));
+        bool thawed = false;
+        EXPECT_TRUE(st.setHoverFreeze(false, thawed) && thawed);
+        EXPECT_EQ(st.displayedSnapshot.segments.size(), static_cast<size_t>(3));
+
+        // Dip-free Solid Card -> Frosted Glass morph while hovered (`max(backdropMix, glassMix) == 1.0f`)
+        EXPECT_TRUE(st.setTransparent(true));
+        for (int i = 0; i < 30; ++i) {
+            bool ch = false, vd = false;
+            st.stepChromeAndMeter(1.0f / 60.0f, 2000 + static_cast<uint64_t>(i * 16), false, 0.0f, ch, vd);
+            EXPECT_TRUE(std::max(st.backdropMix, st.glassMix) >= 0.99f);
+        }
+
+        // Shared 8-way resize grip hit-test & DPI-scaled min/max drag rect clamping
+        EXPECT_TRUE(ui::hitTestCaptionResizeGripDip(2.0f, 2.0f, 680.0f, 156.0f, false) == ui::CaptionDragKind::ResizeTL);
+        EXPECT_TRUE(ui::hitTestCaptionResizeGripDip(678.0f, 154.0f, 680.0f, 156.0f, false) == ui::CaptionDragKind::ResizeBR);
+        EXPECT_TRUE(ui::hitTestCaptionResizeGripDip(678.0f, 80.0f, 680.0f, 156.0f, false) == ui::CaptionDragKind::ResizeR);
+        EXPECT_TRUE(ui::hitTestCaptionResizeGripDip(2.0f, 2.0f, 680.0f, 156.0f, true) == ui::CaptionDragKind::None);
+        const RectI start200{ 200, 200, 1560, 512 }; // 680x156 DIP @ 200% DPI
+        const RectI clampedMin = ui::computeCaptionDraggedRect(ui::CaptionDragKind::ResizeR, start200, -2000, 0, 2.0f);
+        EXPECT_EQ(clampedMin.width(), static_cast<int>(ui::kCaptionMinWidthDip * 2.0f));
+    }
+
+    // 6) Uncapped native high-refresh-rate (240 Hz & 500 Hz) wall-clock convergence and
+    //    `outVisualDirty` tracking across caret breathing, audio meter, and idle rest
+    {
+        auto simulateScrollAfter250Ms = [](int hz) -> float {
+            ui::CaptionPresentationState s;
+            s.scrollY = 0.0f;
+            s.targetScrollY = 120.0f;
+            const float dt = 1.0f / static_cast<float>(hz);
+            const int frames = hz / 4; // 250 ms
+            for (int f = 0; f < frames; ++f) s.stepScroll(dt);
+            return s.scrollY;
+        };
+        const float y60  = simulateScrollAfter250Ms(60);
+        const float y240 = simulateScrollAfter250Ms(240);
+        const float y500 = simulateScrollAfter250Ms(500);
+        EXPECT_TRUE(std::fabs(y60 - y240) < 0.05f);
+        EXPECT_TRUE(std::fabs(y240 - y500) < 0.05f);
+
+        // Active breathing caret flags `visualDirty` on 240 Hz VBlank slopes, then settles to 0 dirty ticks once idle
+        ui::CaptionTextAnimator anim240;
+        std::vector<CaptionSegment> segs{ CaptionSegment{ 1, "High refresh VSync", "", true, false, 100 } };
+        anim240.syncFromSegments(segs, /*snapImmediate=*/true);
+        int breathingDirtyFrames = 0;
+        for (int f = 0; f < 60; ++f) {
+            bool vd = false;
+            anim240.tick(1.0f / 240.0f, /*sessionLiveUnpaused=*/true, &vd);
+            if (vd) ++breathingDirtyFrames;
+        }
+        EXPECT_TRUE(breathingDirtyFrames >= 40); // Smooth continuous breathing at 240 Hz without 30 Hz stepping
+
+        segs[0].streaming = false;
+        anim240.syncFromSegments(segs, false);
+        for (int f = 0; f < 600; ++f) anim240.tick(1.0f / 240.0f, true);
+        EXPECT_TRUE(!anim240.hasActiveMotion(true));
+        bool idleDirty = false;
+        EXPECT_TRUE(!anim240.tick(1.0f / 240.0f, true, &idleDirty));
+        EXPECT_TRUE(!idleDirty);
+    }
+}

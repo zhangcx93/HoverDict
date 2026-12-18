@@ -3,6 +3,7 @@
 #include "common/fs_utils.h"
 #include "common/utf8.h"
 #include "ocr/cjk_glyph_matcher.h"
+#include "ocr/ocr_internal.h"
 #include "ocr/sentence_extractor.h"
 
 #ifdef _WIN32
@@ -408,6 +409,58 @@ void testSentenceExtraction() {
         EXPECT_EQ(multHit.sentence, std::string(
             "Compounding Timeout Multiplication: executeChatComp1etionStream previously passed 100% of budgetMs into "
             "fallback, 4xx downgrade, and thinking-truncation retry."));
+    }
+
+    // Regression: Adversarial staggered-Y OCR lines that formed a strict cycle (C < B < A < C) under
+    // naive `abs(cyA - cyB) <= minH/2 ? leftA < leftB : cyA < cyB` comparators must sort deterministically.
+    {
+        std::vector<OcrLineBox> staggered = {
+            { "right",  { { "right",  { 300,  90, 360, 110 } } }, { 300,  90, 360, 110 } }, // cy = 100
+            { "middle", { { "middle", { 180,  96, 250, 116 } } }, { 180,  96, 250, 116 } }, // cy = 106
+            { "left",   { { "left",   {  60, 102, 110, 122 } } }, {  60, 102, 110, 122 } }, // cy = 112
+            { "nextRow",{ { "nextRow",{  60, 134, 140, 154 } } }, {  60, 134, 140, 154 } }  // cy = 144
+        };
+        auto ord = ocr_detail::sortOcrLineIndicesByReadingOrder(staggered);
+        EXPECT_EQ(ord.size(), static_cast<size_t>(4));
+        EXPECT_EQ(ord[3], 3); // Lower row strictly after upper row(s)
+        OcrHit stHit = extractHoveredWordAndSentence(staggered, 210, 106, 96);
+        EXPECT_TRUE(stHit.found);
+        EXPECT_EQ(stHit.word, std::string("middle"));
+    }
+
+    // Regression: >340-byte unspaced CJK sentence containing embedded English words must NOT snap across
+    // 100+ CJK bytes to an interior ASCII space and chop away surrounding CJK clauses.
+    {
+        const std::string cjkLead =
+            "\xE5\x9C\xA8\xE7\x8E\xB0\xE4\xBB\xA3\xE5\xA4\xA7\xE8\xA7\x84\xE6\xA8\xA1\xE5\x88\x86\xE5\xB8\x83\xE5\xBC\x8F"
+            "\xE5\xAD\x98\xE5\x82\xA8\xE4\xB8\x8E\xE5\xAE\xB9\xE9\x94\x99\xE5\xA4\x8D\xE5\x88\xB6\xE7\xB3\xBB\xE7\xBB\x9F"
+            "\xE7\x9A\x84\xE5\xB7\xA5\xE7\xA8\x8B\xE5\xAE\x9E\xE8\xB7\xB5\xE5\xBD\x93\xE4\xB8\xAD\xEF\xBC\x8C\xE4\xB8\xBA"
+            "\xE4\xBA\x86\xE5\x9C\xA8\xE7\xBD\x91\xE7\xBB\x9C\xE5\x88\x86\xE5\x8C\xBA\xE5\x92\x8C\xE8\x8A\x82\xE7\x82\xB9"
+            "\xE6\x95\x85\xE9\x9A\x9C\xE6\x9C\x9F\xE9\x97\xB4\xE4\xBE\x9D\xE7\x84\xB6\xE4\xBF\x9D\xE8\xAF\x81\xE7\x8A\xB6"
+            "\xE6\x80\x81\xE6\x9C\xBA\xE6\x97\xA5\xE5\xBF\x97\xE7\x9A\x84\xE4\xB8\xA5\xE6\xA0\xBC\xE7\xBA\xBF\xE6\x80\xA7"
+            "\xE4\xB8\x80\xE8\x87\xB4\xE6\x80\xA7\xE4\xB8\x8E\xE8\xB7\xA8\xE5\x9C\xB0\xE5\x9F\x9F\xE5\xA4\x9A\xE5\x89\xAF"
+            "\xE6\x9C\xAC\xE9\xAB\x98\xE5\x8F\xAF\xE7\x94\xA8\xE5\xAE\xB9\xE7\x81\xBE\xE8\x83\xBD\xE5\x8A\x9B\xEF\xBC\x8C";
+        const std::string cjkTail =
+            "\xE9\x80\x9A\xE8\xBF\x87\xE4\xBB\xBB\xE6\x9C\x9F\xE9\x80\x89\xE4\xB8\xBE\xE4\xB8\x8E\xE5\xA4\x9A\xE6\x95\xB0"
+            "\xE6\xB4\xBE\xE6\x97\xA5\xE5\xBF\x97\xE6\x8F\x90\xE4\xBA\xA4\xE6\x9C\xBA\xE5\x88\xB6\xE7\xA1\xAE\xE4\xBF\x9D"
+            "\xE6\xAF\x8F\xE4\xB8\xAA\xE5\x89\xAF\xE6\x9C\xAC\xE6\x8C\x89\xE7\x9B\xB8\xE5\x90\x8C\xE9\xA1\xBA\xE5\xBA\x8F"
+            "\xE5\xBA\x94\xE7\x94\xA8\xE6\x89\x80\xE6\x9C\x89\xE5\xB7\xB2\xE6\x8F\x90\xE4\xBA\xA4\xE7\x9A\x84\xE7\x8A\xB6"
+            "\xE6\x80\x81\xE5\x8F\x98\xE6\x9B\xB4\xE6\x8C\x87\xE4\xBB\xA4\xE5\xB9\xB6\xE9\x81\xBF\xE5\x85\x8D\xE8\x84\x91"
+            "\xE8\xA3\x82\xE9\xA3\x8E\xE9\x99\xA9\xE4\xBB\xA5\xE5\x8F\x8A\xE9\x99\x88\xE6\x97\xA7\xE9\xA2\x86\xE5\xAF\xBC"
+            "\xE8\x80\x85\xE8\x8A\x82\xE7\x82\xB9\xE7\x9A\x84\xE8\x84\x8F\xE8\xAF\xBB\xE8\xAF\xB7\xE6\xB1\x82\xE3\x80\x82";
+        std::vector<OcrLineBox> longCjk = {
+            { cjkLead + " Raft consensus " + cjkTail, {
+                { cjkLead,     { 100, 100, 420, 122 } },
+                { "Raft",      { 426, 100, 466, 122 } },
+                { "consensus", { 473, 100, 555, 122 } },
+                { cjkTail,     { 561, 100, 920, 122 } }
+            }, { 100, 100, 920, 122 } }
+        };
+        OcrHit rHit = extractHoveredWordAndSentence(longCjk, 510, 110, 96);
+        EXPECT_TRUE(rHit.found && rHit.sentenceTruncated);
+        EXPECT_EQ(rHit.word, std::string("consensus"));
+        EXPECT_TRUE(rHit.wordOffsetInSentence >= 80u); // Leading CJK context before "Raft consensus" is preserved!
+        EXPECT_TRUE(rHit.sentence.size() >= rHit.wordOffsetInSentence + rHit.wordLenInSentence + 80u);
     }
 }
 

@@ -29,7 +29,25 @@ namespace {
 #define AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY 0x08000000
 #endif
 
-constexpr size_t kHeartbeatSamples20Ms = (kCaptionSampleRate * 20) / 1000; // 320 samples @ 16 kHz
+constexpr size_t kMaxSilenceChunkSamples = (kCaptionSampleRate * 80) / 1000; // 1280 samples (80 ms)
+
+std::wstring queryDefaultEndpointId(IMMDeviceEnumerator* enumr, bool isLoopback) {
+    if (!enumr) return {};
+    const EDataFlow flow = isLoopback ? eRender : eCapture;
+    ComPtr<IMMDevice> dev;
+    HRESULT hr = enumr->GetDefaultAudioEndpoint(flow, eConsole, &dev);
+    if (FAILED(hr) || !dev) {
+        hr = enumr->GetDefaultAudioEndpoint(flow, eMultimedia, &dev);
+    }
+    if (FAILED(hr) || !dev) return {};
+    LPWSTR rawId = nullptr;
+    std::wstring out;
+    if (SUCCEEDED(dev->GetId(&rawId)) && rawId) {
+        out = rawId;
+        CoTaskMemFree(rawId);
+    }
+    return out;
+}
 
 bool isWaveFormatFloat(const WAVEFORMATEX* wfx) {
     if (!wfx) return false;
@@ -74,10 +92,10 @@ public:
     }
 
     HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR, DWORD) override { bump(); return S_OK; }
-    HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR) override { bump(); return S_OK; }
     HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR) override { bump(); return S_OK; }
     HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow, ERole role, LPCWSTR) override {
-        if (role == eConsole || role == eMultimedia) bump();
+        if (role == eConsole || role == eMultimedia || role == eCommunications) bump();
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR, const PROPERTYKEY) override { return S_OK; }
@@ -103,6 +121,7 @@ struct WasapiEndpointStream {
     bool isFloat = false;
     bool isDirect16kMono = false;
     bool active = false;
+    std::wstring deviceId;
     StreamingResampler16k resampler;
 
     void close() {
@@ -110,6 +129,7 @@ struct WasapiEndpointStream {
         capture.Reset();
         client.Reset();
         device.Reset();
+        deviceId.clear();
         resampler.reset();
         active = false;
     }
@@ -126,6 +146,11 @@ struct WasapiEndpointStream {
         if (FAILED(hr) || !device) {
             outErr = isLoopback ? "No active audio output device found" : "No active microphone found";
             return false;
+        }
+        LPWSTR rawId = nullptr;
+        if (SUCCEEDED(device->GetId(&rawId)) && rawId) {
+            deviceId = rawId;
+            CoTaskMemFree(rawId);
         }
 
         hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
@@ -220,11 +245,7 @@ struct WasapiEndpointStream {
 
             if (numFrames > 0) {
                 if ((flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 || !data) {
-                    const size_t outN = (sampleRate == kCaptionSampleRate)
-                        ? numFrames
-                        : std::max<size_t>(1, (static_cast<size_t>(numFrames) * kCaptionSampleRate) / std::max<uint32_t>(1u, sampleRate));
-                    outSamples.insert(outSamples.end(), outN, 0);
-                    resampler.reset();
+                    resampler.processSilence(numFrames, sampleRate, outSamples);
                 } else if (isDirect16kMono) {
                     const auto* s = reinterpret_cast<const int16_t*>(data);
                     outSamples.insert(outSamples.end(), s, s + numFrames);
@@ -321,19 +342,22 @@ struct AudioCaptureEngine::Impl {
 
         WasapiEndpointStream sysStream;
         WasapiEndpointStream micStream;
+        DualStreamAudioMixer16k mixer;
+        IdleSilencePacer16k silencePacer;
         uint64_t appliedGen = 0;
         uint8_t appliedSrc = 255;
-        uint64_t lastSampleTick = GetTickCount64();
         uint64_t nextRetryTick = 0;
 
         std::vector<int16_t> sysBuf, micBuf, mixBuf;
-        const std::vector<int16_t> silence20Ms(kHeartbeatSamples20Ms, 0);
+        const std::vector<int16_t> silenceBlock(kMaxSilenceChunkSamples, 0);
 
         while (running.load(std::memory_order_acquire)) {
             if (paused.load(std::memory_order_acquire)) {
                 if (sysStream.active || micStream.active) {
                     sysStream.close();
                     micStream.close();
+                    mixer.reset();
+                    silencePacer.reset(0);
                     appliedGen = 0;
                 }
                 meterLevel.store(0.0f, std::memory_order_release);
@@ -346,23 +370,42 @@ struct AudioCaptureEngine::Impl {
             const uint64_t nowTick = GetTickCount64();
 
             if (curGen != appliedGen || wantSrc != appliedSrc) {
-                if (nowTick >= nextRetryTick) {
-                    sysStream.close();
-                    micStream.close();
+                const auto srcEnum = static_cast<AudioCaptureSource>(wantSrc);
+                const bool needSys = (srcEnum == AudioCaptureSource::System || srcEnum == AudioCaptureSource::Both);
+                const bool needMic = (srcEnum == AudioCaptureSource::Microphone || srcEnum == AudioCaptureSource::Both);
 
-                    const auto srcEnum = static_cast<AudioCaptureSource>(wantSrc);
-                    const bool needSys = (srcEnum == AudioCaptureSource::System || srcEnum == AudioCaptureSource::Both);
-                    const bool needMic = (srcEnum == AudioCaptureSource::Microphone || srcEnum == AudioCaptureSource::Both);
+                // Avoid tearing down healthy live streams when unrelated audio endpoints change state.
+                const bool sysStillMatches = !needSys
+                    ? !sysStream.active
+                    : (sysStream.active && !sysStream.deviceId.empty() &&
+                       sysStream.deviceId == queryDefaultEndpointId(enumr.Get(), true));
+                const bool micStillMatches = !needMic
+                    ? !micStream.active
+                    : (micStream.active && !micStream.deviceId.empty() &&
+                       micStream.deviceId == queryDefaultEndpointId(enumr.Get(), false));
+
+                if (wantSrc == appliedSrc && sysStillMatches && micStillMatches) {
+                    appliedGen = curGen;
+                } else if (nowTick >= nextRetryTick) {
+                    if (!needSys || !sysStillMatches) sysStream.close();
+                    if (!needMic || !micStillMatches) micStream.close();
+                    if (wantSrc != appliedSrc) mixer.reset();
 
                     std::string errSys, errMic;
-                    bool okSys = !needSys || sysStream.open(enumr.Get(), /*isLoopback=*/true, errSys);
-                    bool okMic = !needMic || micStream.open(enumr.Get(), /*isLoopback=*/false, errMic);
+                    bool okSys = !needSys || sysStream.active || sysStream.open(enumr.Get(), /*isLoopback=*/true, errSys);
+                    bool okMic = !needMic || micStream.active || micStream.open(enumr.Get(), /*isLoopback=*/false, errMic);
 
                     if ((needSys && okSys) || (needMic && okMic)) {
-                        appliedGen = curGen;
+                        // Only latch appliedGen if every requested endpoint succeeded; if one device in
+                        // Both mode was missing, keep retrying cleanly on device plug-in / backoff.
+                        if ((!needSys || okSys) && (!needMic || okMic)) {
+                            appliedGen = curGen;
+                            nextRetryTick = 0;
+                        } else {
+                            nextRetryTick = nowTick + 1500ULL;
+                        }
                         appliedSrc = wantSrc;
-                        nextRetryTick = 0;
-                        lastSampleTick = nowTick;
+                        silencePacer.reset(nowTick);
                         logInfo(std::string("AudioCapture active: source=") + audioCaptureSourceToString(srcEnum) +
                                 " sys=" + std::to_string(sysStream.sampleRate) + "Hz/" + std::to_string(sysStream.channels) + "ch" +
                                 (needMic ? (" mic=" + std::to_string(micStream.sampleRate) + "Hz/" + std::to_string(micStream.channels) + "ch") : ""));
@@ -376,27 +419,36 @@ struct AudioCaptureEngine::Impl {
             bool ok1 = sysStream.drainTo16kMono(sysBuf);
             bool ok2 = micStream.drainTo16kMono(micBuf);
             if (!ok1 || !ok2) {
-                // Device unplugged/invalidated mid-stream -> force immediate rebind on next tick
+                if (!ok1) sysStream.close();
+                if (!ok2) micStream.close();
                 appliedGen = 0;
                 nextRetryTick = 0;
                 continue;
             }
 
-            if (!sysBuf.empty() && !micBuf.empty()) {
-                mixPcm16MonoStreams(sysBuf.data(), sysBuf.size(), micBuf.data(), micBuf.size(), mixBuf);
-                emitSamples(mixBuf.data(), mixBuf.size());
-                lastSampleTick = GetTickCount64();
+            const uint64_t postDrainTick = GetTickCount64();
+            if (sysStream.active && micStream.active) {
+                if (!sysBuf.empty()) mixer.pushSystem(sysBuf.data(), sysBuf.size(), postDrainTick);
+                if (!micBuf.empty()) mixer.pushMic(micBuf.data(), micBuf.size(), postDrainTick);
+                mixer.drainReady(postDrainTick, true, true, mixBuf);
+                if (!mixBuf.empty()) {
+                    emitSamples(mixBuf.data(), mixBuf.size());
+                    silencePacer.onRealSamples(postDrainTick);
+                } else if (size_t silN = silencePacer.pollSilenceSamples(postDrainTick); silN > 0) {
+                    emitSamples(silenceBlock.data(), std::min(silN, silenceBlock.size()));
+                }
             } else if (!sysBuf.empty()) {
                 emitSamples(sysBuf.data(), sysBuf.size());
-                lastSampleTick = GetTickCount64();
+                silencePacer.onRealSamples(postDrainTick);
             } else if (!micBuf.empty()) {
                 emitSamples(micBuf.data(), micBuf.size());
-                lastSampleTick = GetTickCount64();
-            } else if ((sysStream.active || micStream.active) && (GetTickCount64() - lastSampleTick >= 32ULL)) {
-                // WASAPI Loopback stops delivering packets when system audio output is paused/idle.
-                // Injecting 20ms zero-PCM heartbeat lets VAD immediately detect trailing silence & flush captions!
-                emitSamples(silence20Ms.data(), silence20Ms.size());
-                lastSampleTick = GetTickCount64();
+                silencePacer.onRealSamples(postDrainTick);
+            } else if (sysStream.active || micStream.active) {
+                if (size_t silN = silencePacer.pollSilenceSamples(postDrainTick); silN > 0) {
+                    // WASAPI Loopback stops delivering packets when system audio output is paused/idle.
+                    // Pumping exact 1.0x wall-clock zero-PCM lets VAD & Realtime server-VAD flush without delay.
+                    emitSamples(silenceBlock.data(), std::min(silN, silenceBlock.size()));
+                }
             }
 
             WaitForSingleObject(wakeEvent, 16);

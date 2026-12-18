@@ -130,7 +130,8 @@ void AppServices::attachOrchestrator(IScreenCapture* capture,
             UiEvent ev;
             ev.kind = UiEvent::Kind::CaptionUpdated;
             emitUiEvent(std::move(ev));
-        });
+        },
+        capture);
 
     lookup_.attach({
         capture, ocr, &cjkGlyphMatcher_, &dictMgr_, popup, wordHighlight, cfg,
@@ -233,6 +234,10 @@ void AppServices::startWorkers() {
         JsonValue snap = LookupHistoryStore::serializeItemsToJson(job.items);
         LookupHistoryStore::saveJsonSnapshotAtomic(job.path, snap);
     });
+    configSaveWorker_.start([](ConfigSaveJob& job, const std::atomic<bool>&) {
+        if (!job.pathW.empty()) saveConfig(job.pathW, job.cfg);
+        else if (!job.pathUtf8.empty()) saveConfigUtf8(job.pathUtf8, job.cfg);
+    });
     bgWorker_.start();
     runtimeWorker_.start([](BoundedTaskWorker::Task& task, const std::atomic<bool>& stop) {
         if (task) task(stop);
@@ -247,6 +252,7 @@ void AppServices::stopWorkers() {
     lookup_.stop();
     mainAiWorker_.stop();
     historySaveWorker_.flushAndStop();
+    configSaveWorker_.flushAndStop();
     bgWorker_.stop();
     runtimeWorker_.stop();
 }
@@ -267,14 +273,64 @@ void AppServices::shutdownCore(bool persistHistory) {
     httpResetConnectionPool();
 }
 
+void AppServices::applyPendingAsyncHistoryLoadOnUiThread() {
+    std::unique_ptr<LookupHistoryStore> loaded;
+    {
+        std::lock_guard<std::mutex> hlk(asyncHistoryLoadMu_);
+        if (!completedHistoryLoad_) return;
+        if (completedHistoryGen_ == historyToggleGen_.load(std::memory_order_acquire)) {
+            loaded = std::move(completedHistoryLoad_);
+        } else {
+            completedHistoryLoad_.reset();
+        }
+    }
+    if (!loaded || !historyEnabled_) return;
+    if (history_.empty()) {
+        history_ = std::move(*loaded);
+        if (onHistoryUpdated_ && !history_.empty()) {
+            onHistoryUpdated_(history_.items().front().id, false);
+        }
+    }
+}
+
 void AppServices::setHistoryEnabled(bool enabled) {
     if (historyEnabled_ == enabled) return;
     historyEnabled_ = enabled;
+    const uint64_t gen = historyToggleGen_.fetch_add(1, std::memory_order_acq_rel) + 1;
     if (!historyEnabled_) {
+        {
+            std::lock_guard<std::mutex> hlk(asyncHistoryLoadMu_);
+            completedHistoryLoad_.reset();
+        }
         // Clear in-memory history without touching/wiping the file on disk.
         history_.clear();
     } else if (history_.empty() && !historyPath_.empty()) {
-        history_.loadFromFile(historyPath_);
+        if (!shuttingDown_.load(std::memory_order_acquire) && postUiEvent_) {
+            const std::string pathSnap = historyPath_;
+            bgWorker_.submit([this, gen, pathSnap](const std::atomic<bool>& stop) {
+                if (stop.load(std::memory_order_acquire) ||
+                    gen != historyToggleGen_.load(std::memory_order_acquire)) {
+                    return;
+                }
+                auto loaded = std::make_unique<LookupHistoryStore>();
+                loaded->loadFromFile(pathSnap);
+                if (stop.load(std::memory_order_acquire) ||
+                    gen != historyToggleGen_.load(std::memory_order_acquire)) {
+                    return;
+                }
+                {
+                    std::lock_guard<std::mutex> hlk(asyncHistoryLoadMu_);
+                    completedHistoryGen_ = gen;
+                    completedHistoryLoad_ = std::move(loaded);
+                }
+                UiEvent wakeEv;
+                wakeEv.kind = UiEvent::Kind::ParagraphChunk;
+                wakeEv.requestId = 0;
+                emitUiEvent(std::move(wakeEv));
+            });
+        } else {
+            history_.loadFromFile(historyPath_);
+        }
     }
 }
 
@@ -294,6 +350,24 @@ void AppServices::saveHistoryAsync() {
         return;
     }
     historySaveWorker_.submit(std::move(job));
+}
+
+void AppServices::saveConfigAsync(const std::string& pathUtf8, const AppConfig& cfg) {
+    if (pathUtf8.empty()) return;
+    if (!configSaveWorker_.isRunning()) {
+        saveConfigUtf8(pathUtf8, cfg);
+        return;
+    }
+    configSaveWorker_.submit(ConfigSaveJob{ pathUtf8, {}, cfg });
+}
+
+void AppServices::saveConfigAsync(const std::wstring& pathW, const AppConfig& cfg) {
+    if (pathW.empty()) return;
+    if (!configSaveWorker_.isRunning()) {
+        saveConfig(pathW, cfg);
+        return;
+    }
+    configSaveWorker_.submit(ConfigSaveJob{ {}, pathW, cfg });
 }
 
 uint64_t AppServices::recordManualSearch(uint64_t reqId, const std::string& query, bool isSentence,
@@ -539,6 +613,7 @@ bool AppServices::tryRecoverUnexpectedLlamaDeath(const AppConfig& cfg,
 }
 
 void AppServices::dispatchUiEvent(UiEvent ev, const AppConfig& cfg, const UiDispatchCallbacks& cbs) {
+    applyPendingAsyncHistoryLoadOnUiThread();
     switch (ev.kind) {
         case UiEvent::Kind::OfflineReady:
             if (ev.offline) lookup_.handleOfflineReady(std::move(ev.offline));

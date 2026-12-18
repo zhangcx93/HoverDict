@@ -1,7 +1,9 @@
 #pragma once
 
+#include "ai/model_manager.h"
 #include "common/i18n.h"
 #include "common/types.h"
+#include "dict/dict_downloader.h"
 #include "ui/win/d2d_widgets.h"
 
 #include <windows.h>
@@ -13,6 +15,8 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -25,7 +29,16 @@ class AsyncMailbox {
 public:
     explicit AsyncMailbox(UINT wakeMsg) : wakeMsg_(wakeMsg) {}
 
-    void attach(HWND h) { hwnd_.store(h, std::memory_order_release); }
+    void attach(HWND h) {
+        hwnd_.store(h, std::memory_order_release);
+        if (!h || isCancelled()) return;
+        bool hasPending = false;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            hasPending = !items_.empty();
+        }
+        if (hasPending) PostMessageW(h, wakeMsg_, 0, 0);
+    }
     void cancel() {
         cancelled_.store(true, std::memory_order_release);
         hwnd_.store(nullptr, std::memory_order_release);
@@ -116,8 +129,29 @@ public:
             moved.swap(child.slots_);
         }
         if (moved.empty()) return;
-        std::lock_guard<std::mutex> lk(mu_);
-        for (auto& s : moved) slots_.push_back(std::move(s));
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (auto& s : moved) slots_.push_back(std::move(s));
+        }
+        reapFinished();
+    }
+
+    void reapFinished() {
+        std::vector<std::thread> finished;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (size_t i = 0; i < slots_.size(); ) {
+                if (slots_[i].done->load(std::memory_order_acquire)) {
+                    finished.push_back(std::move(slots_[i].th));
+                    slots_.erase(slots_.begin() + static_cast<std::ptrdiff_t>(i));
+                } else {
+                    ++i;
+                }
+            }
+        }
+        for (auto& t : finished) {
+            if (t.joinable() && t.get_id() != std::this_thread::get_id()) t.join();
+        }
     }
 
     void joinAll() {
@@ -161,6 +195,8 @@ public:
     LRESULT handleCtlColor(HDC hdc, HWND ctrl, bool dark) const;
     void ensureFont(float dpiScale, UiLang uiLang);
 
+    void beginBatch() const;
+    void endBatch() const;
     void place(HWND h,
                const RectF& frameDoc,
                float dpiScale,
@@ -177,13 +213,25 @@ public:
     void resetResources();
 
 private:
+    struct EditSlot {
+        HWND hwnd = nullptr;
+        bool known = false;
+        bool visible = false;
+        bool enabled = true;
+        int x = 0;
+        int y = 0;
+        int w = 0;
+        int h = 0;
+    };
+
     static LRESULT CALLBACK subProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
                                     UINT_PTR uid, DWORD_PTR refData);
 
     HWND parent_ = nullptr;
     HINSTANCE hInst_ = nullptr;
     Callbacks cb_;
-    std::vector<HWND> edits_;
+    mutable std::vector<EditSlot> edits_;
+    mutable HDWP hdwp_ = nullptr;
 
     HFONT font_ = nullptr;
     float fontDpi_ = 0.0f;
@@ -252,6 +300,24 @@ inline float calcProgressFrac(uint64_t done, uint64_t total, float fallback = 0.
     double r = static_cast<double>(done) / static_cast<double>(total);
     return static_cast<float>(r < 0.0 ? 0.0 : (r > 1.0 ? 1.0 : r));
 }
+
+// Background-worker-only disk scan gateways (MUST NEVER be called on the Win32 UI thread).
+struct InstalledModelScanResult {
+    std::vector<InstalledModel> models;
+    uint64_t totalStorageBytes = 0;
+    uint64_t freeDiskBytes = 0;
+};
+
+struct InstalledDictScanResult {
+    std::unordered_set<std::string> installedSpecIds;
+    std::vector<std::string> installedPaths;
+};
+
+InstalledModelScanResult scanModelsOnWorker(ModelManager* mgr, bool queryFreeDisk = false);
+InstalledDictScanResult scanInstalledDictsOnWorker(DictDownloader* downloader,
+                                                   const std::vector<OfficialDictSpec>& catalog,
+                                                   const std::vector<std::string>& existingDictPaths);
+std::unordered_map<std::string, uint64_t> statDictFileSizesOnWorker(const std::vector<std::string>& paths);
 
 } // namespace settings_ui
 } // namespace hoverdict

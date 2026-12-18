@@ -1,0 +1,641 @@
+#include "ui/win/caption_window.h"
+
+#include "common/utf8.h"
+
+#include <algorithm>
+#include <cmath>
+
+using Microsoft::WRL::ComPtr;
+
+namespace hoverdict {
+
+namespace {
+
+size_t countLeadingAsciiTrimBytes(const std::string& s) {
+    size_t i = 0;
+    while (i < s.size() && static_cast<unsigned char>(s[i]) <= 0x20u) ++i;
+    return i;
+}
+
+template <typename SlotT>
+void buildUnwrappedStaticLayout(IDWriteFactory* dw,
+                                IDWriteTextFormat* tf,
+                                const std::string& utf8,
+                                float maxW,
+                                int fontPt,
+                                UiLang lang,
+                                float& outWidthDip,
+                                float minWidthFloor,
+                                SlotT& outSlot) {
+    outSlot.utf8 = utf8;
+    outSlot.maxWidthDip = maxW;
+    outSlot.fontPt = fontPt;
+    outSlot.uiLang = lang;
+    outSlot.layout.Reset();
+    outSlot.widthDip = 0.0f;
+    outSlot.heightDip = 0.0f;
+    if (!dw || !tf || utf8.empty()) {
+        outWidthDip = minWidthFloor;
+        return;
+    }
+    const std::wstring w = utf8ToWide(utf8);
+    if (w.empty()) {
+        outWidthDip = minWidthFloor;
+        return;
+    }
+    if (SUCCEEDED(dw->CreateTextLayout(w.c_str(), static_cast<UINT32>(w.size()),
+                                       tf, std::max(32.0f, maxW), 48.0f, &outSlot.layout)) &&
+        outSlot.layout) {
+        outSlot.layout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        DWRITE_TEXT_METRICS tm{};
+        if (SUCCEEDED(outSlot.layout->GetMetrics(&tm))) {
+            outSlot.widthDip = std::ceil(tm.widthIncludingTrailingWhitespace);
+            outSlot.heightDip = tm.height;
+        }
+    }
+    outWidthDip = std::max(minWidthFloor, outSlot.widthDip);
+}
+
+} // namespace
+
+void CaptionWindow::resetTextAndRenderCaches() {
+    renderedLines_.clear();
+    visualBlocks_.clear();
+    lineLayoutCache_.clear();
+    for (auto& slot : toolbarLabelLayouts_) slot = CachedStaticTextLayout{};
+    statusLayout_ = CachedStaticTextLayout{};
+    toolbarMeasureValid_ = false;
+    scratchBrushA_.Reset();
+    scratchBrushB_.Reset();
+    cachedBrushRt_ = nullptr;
+    glassSurface_.reset();
+}
+
+void CaptionWindow::syncStreamTargetFromSnapshot(bool snapImmediate) {
+    state_.textAnim.syncFromSegments(state_.displayedSnapshot.segments, snapImmediate);
+    if (!snapImmediate) {
+        capturePendingTransferOrigins();
+    }
+}
+
+void CaptionWindow::capturePendingTransferOrigins() {
+    auto& transfers = state_.textAnim.activeTransfers();
+    if (transfers.empty() || renderedLines_.empty()) return;
+    const float curScrollY = state_.effectiveScrollY(dpiScale_);
+
+    for (auto& tr : transfers) {
+        if (tr.originCaptured) continue;
+        for (const auto& rl : renderedLines_) {
+            if (rl.segmentId != tr.fromSegId || rl.isTranslation || !rl.layout || rl.u16.empty()) continue;
+
+            const size_t adjSplitByte = (tr.fromSplitUtf8Byte > rl.leadingTrimBytes)
+                ? (tr.fromSplitUtf8Byte - rl.leadingTrimBytes)
+                : 0;
+            UINT32 splitU16 = static_cast<UINT32>(rl.u16.size());
+            for (size_t k = 0; k < rl.u16.size() && k < rl.u16ToU8.size(); ++k) {
+                if (rl.u16ToU8[k] >= adjSplitByte) {
+                    splitU16 = static_cast<UINT32>(k);
+                    break;
+                }
+            }
+            const bool trailing = (splitU16 >= rl.u16.size());
+            const UINT32 queryU16 = trailing ? static_cast<UINT32>(rl.u16.size() - 1) : splitU16;
+            FLOAT hx = 0.0f, hy = 0.0f;
+            DWRITE_HIT_TEST_METRICS hm{};
+            if (SUCCEEDED(rl.layout->HitTestTextPosition(queryU16, trailing ? TRUE : FALSE, &hx, &hy, &hm))) {
+                tr.fromX = rl.rectDip.left + hx;
+                tr.fromViewportY = rl.rectDip.top + hy;
+                tr.fromFeedY = tr.fromViewportY + curScrollY;
+                tr.hasFeedAnchor = true;
+                tr.carriedWidthDip = std::max(0.0f, rl.contentWidthDip - hx);
+                if (!trailing && splitU16 < rl.u16.size()) {
+                    const UINT32 remLen = static_cast<UINT32>(rl.u16.size()) - splitU16;
+                    UINT32 boxCnt = 0;
+                    rl.layout->HitTestTextRange(splitU16, remLen, 0.0f, 0.0f, nullptr, 0, &boxCnt);
+                    if (boxCnt > 0 && boxCnt <= 16) {
+                        std::vector<DWRITE_HIT_TEST_METRICS> boxes(boxCnt);
+                        if (SUCCEEDED(rl.layout->HitTestTextRange(
+                                splitU16, remLen, 0.0f, 0.0f, boxes.data(), boxCnt, &boxCnt)) &&
+                            boxCnt > 0) {
+                            tr.carriedWidthDip = std::max(12.0f, boxes[0].width);
+                        }
+                    }
+                }
+                tr.originCaptured = true;
+            }
+            break;
+        }
+    }
+}
+
+bool CaptionWindow::isActivelyRevealingStream() const {
+    return state_.textAnim.hasActiveMotion(state_.isSessionLiveUnpaused());
+}
+
+bool CaptionWindow::advanceStreamReveal(float dt) {
+    return state_.textAnim.tick(dt, state_.isSessionLiveUnpaused());
+}
+
+bool CaptionWindow::tryResolveWordAtScreenPoint(int screenX,
+                                                int screenY,
+                                                const DictContainsFn& dictContains,
+                                                OcrHit& outHit) const {
+    outHit = OcrHit{};
+    if (!visible_ || renderedLines_.empty()) return false;
+    if (screenX < winLeftPx_ || screenX >= winLeftPx_ + winWPx_ ||
+        screenY < winTopPx_  || screenY >= winTopPx_ + winHPx_) {
+        return false;
+    }
+
+    const float sc = std::max(1.0f, dpiScale_);
+    const float xDip = static_cast<float>(screenX - winLeftPx_) / sc;
+    const float yDip = static_cast<float>(screenY - winTopPx_) / sc;
+
+    if (!chrome_.bodyViewportDip.contains(xDip, yDip)) return false;
+    if (!chrome_.jumpLivePillDip.empty() && chrome_.jumpLivePillDip.contains(xDip, yDip)) return false;
+
+    for (const auto& line : renderedLines_) {
+        if (!line.layout || line.utf8.empty() || line.u16.empty()) continue;
+        if (xDip < line.rectDip.left - 3.0f || xDip > line.rectDip.right + 3.0f ||
+            yDip < line.rectDip.top  - 2.5f || yDip > line.rectDip.bottom + 2.5f) {
+            continue;
+        }
+
+        const float lx = xDip - line.rectDip.left;
+        const float ly = yDip - line.rectDip.top;
+        BOOL isTrailing = FALSE, isInside = FALSE;
+        DWRITE_HIT_TEST_METRICS htm{};
+        if (FAILED(line.layout->HitTestPoint(lx, ly, &isTrailing, &isInside, &htm))) continue;
+        if (htm.textPosition >= line.u16.size()) continue;
+        if (!isInside) {
+            if (lx < htm.left - 3.0f || lx > htm.left + htm.width + 3.0f ||
+                ly < htm.top  - 3.0f || ly > htm.top  + htm.height + 3.0f) {
+                continue;
+            }
+        }
+
+        const auto span = ui::extractCaptionWordAtUtf16(
+            line.utf8, line.u16.data(), line.u16.size(), line.u16ToU8,
+            htm.textPosition, dictContains);
+        if (!span.found || span.utf16Length == 0) continue;
+
+        UINT32 rangeCnt = 0;
+        line.layout->HitTestTextRange(span.utf16Start, span.utf16Length, 0.0f, 0.0f, nullptr, 0, &rangeCnt);
+        if (rangeCnt == 0) continue;
+        std::vector<DWRITE_HIT_TEST_METRICS> boxes(rangeCnt);
+        if (FAILED(line.layout->HitTestTextRange(
+                span.utf16Start, span.utf16Length, 0.0f, 0.0f,
+                boxes.data(), rangeCnt, &rangeCnt)) || rangeCnt == 0) {
+            continue;
+        }
+
+        DWRITE_HIT_TEST_METRICS chosen = boxes[0];
+        for (UINT32 bi = 0; bi < rangeCnt; ++bi) {
+            const auto& b = boxes[bi];
+            if (lx >= b.left - 3.0f && lx <= b.left + b.width + 3.0f &&
+                ly >= b.top  - 3.0f && ly <= b.top  + b.height + 3.0f) {
+                chosen = b;
+                break;
+            }
+        }
+
+        const RectI wordScreen{
+            winLeftPx_ + static_cast<int>(std::floor((line.rectDip.left + chosen.left) * sc)),
+            winTopPx_  + static_cast<int>(std::floor((line.rectDip.top  + chosen.top) * sc)),
+            winLeftPx_ + static_cast<int>(std::ceil((line.rectDip.left + chosen.left + chosen.width) * sc)),
+            winTopPx_  + static_cast<int>(std::ceil((line.rectDip.top  + chosen.top  + chosen.height) * sc))
+        };
+        const RectI paraScreen{
+            winLeftPx_ + static_cast<int>(std::floor(line.rectDip.left * sc)),
+            winTopPx_  + static_cast<int>(std::floor(line.rectDip.top * sc)),
+            winLeftPx_ + static_cast<int>(std::ceil(line.rectDip.right * sc)),
+            winTopPx_  + static_cast<int>(std::ceil(line.rectDip.bottom * sc))
+        };
+        if (wordScreen.empty()) continue;
+
+        outHit = ui::buildCaptionDirectOcrHit(span, line.utf8, wordScreen, paraScreen);
+        return outHit.found;
+    }
+
+    return false;
+}
+
+void CaptionWindow::rebuildCaptionTextFormats() {
+    IDWriteFactory* dw = surf_.dwrite();
+    if (!dw) return;
+    const int pt = ui::clampCaptionFontSizePt(fontSizePt_);
+    if (builtFontSizePt_ == pt && builtUiLang_ == uiLang_ && fmtTransLatin_ && fmtOrigLatin_) {
+        return;
+    }
+
+    const auto fams = ui::resolveFontFamilies(dw, uiLang_);
+    const float transSz = static_cast<float>(pt);
+    const float origSz  = std::max(12.5f, std::round(transSz * 0.88f * 2.0f) * 0.5f);
+
+    ui::createTextFormat(dw, fams.ui.c_str(), fams.uiLocale.c_str(),
+                         DWRITE_FONT_WEIGHT_REGULAR, origSz, true, origSz * 1.36f, fmtOrigLatin_);
+    ui::createTextFormat(dw, fams.cjk.c_str(), fams.cjkLocale.c_str(),
+                         DWRITE_FONT_WEIGHT_REGULAR, origSz, true, origSz * 1.40f, fmtOrigCjk_);
+
+    ui::createTextFormat(dw, fams.ui.c_str(), fams.uiLocale.c_str(),
+                         DWRITE_FONT_WEIGHT_SEMI_BOLD, transSz, true, transSz * 1.36f, fmtTransLatin_);
+    ui::createTextFormat(dw, fams.cjk.c_str(), fams.cjkLocale.c_str(),
+                         DWRITE_FONT_WEIGHT_SEMI_BOLD, transSz, true, transSz * 1.40f, fmtTransCjk_);
+
+    ui::createTextFormat(dw, fams.ui.c_str(), fams.uiLocale.c_str(),
+                         DWRITE_FONT_WEIGHT_MEDIUM, 11.5f, false, 0.0f, fmtToolbar_);
+    ui::createTextFormat(dw, fams.ui.c_str(), fams.uiLocale.c_str(),
+                         DWRITE_FONT_WEIGHT_REGULAR, std::max(12.5f, origSz * 0.92f), true, 0.0f, fmtStatus_);
+
+    builtFontSizePt_ = pt;
+    builtUiLang_ = uiLang_;
+}
+
+void CaptionWindow::ensureStatusTextLayout(float maxWidthDip) {
+    const std::string& st = state_.displayedSnapshot.statusText;
+    if (st.empty()) {
+        statusLayout_ = CachedStaticTextLayout{};
+        return;
+    }
+    const float clampedW = std::max(80.0f, maxWidthDip);
+    if (statusLayout_.layout &&
+        statusLayout_.utf8 == st &&
+        std::fabs(statusLayout_.maxWidthDip - clampedW) < 0.5f &&
+        statusLayout_.fontPt == builtFontSizePt_ &&
+        statusLayout_.uiLang == builtUiLang_) {
+        return;
+    }
+    statusLayout_.utf8 = st;
+    statusLayout_.maxWidthDip = clampedW;
+    statusLayout_.fontPt = builtFontSizePt_;
+    statusLayout_.uiLang = builtUiLang_;
+    statusLayout_.layout.Reset();
+    statusLayout_.widthDip = 0.0f;
+    statusLayout_.heightDip = 0.0f;
+
+    IDWriteFactory* dw = surf_.dwrite();
+    if (!dw || !fmtStatus_) return;
+    const std::wstring ws = utf8ToWide(st);
+    if (ws.empty()) return;
+    if (SUCCEEDED(dw->CreateTextLayout(ws.c_str(), static_cast<UINT32>(ws.size()),
+                                       fmtStatus_.Get(), clampedW, 400.0f, &statusLayout_.layout)) &&
+        statusLayout_.layout) {
+        DWRITE_TEXT_METRICS tm{};
+        if (SUCCEEDED(statusLayout_.layout->GetMetrics(&tm))) {
+            statusLayout_.widthDip = tm.widthIncludingTrailingWhitespace;
+            statusLayout_.heightDip = tm.height;
+        }
+    }
+}
+
+void CaptionWindow::rebuildChromeAndTextLayouts(bool viewportOnly, bool snapScrollImmediate) {
+    IDWriteFactory* dw = surf_.dwrite();
+    if (!dw) return;
+    rebuildCaptionTextFormats();
+
+    const float sc = std::max(1.0f, dpiScale_);
+    const float wDip = std::max(ui::kCaptionMinWidthDip, static_cast<float>(winWPx_) / sc);
+    const float hDip = std::max(ui::kCaptionMinHeightDip, static_cast<float>(winHPx_) / sc);
+
+    // Pre-build & cache unwrapped toolbar IDWriteTextLayouts once per (uiLang_, builtFontSizePt_)
+    // so both layout measurement and 60-240Hz `renderFrame()` perform zero `DrawText`/`utf8ToWide`.
+    if (!toolbarMeasureValid_ || measuredToolbarLang_ != uiLang_ || measuredToolbarFontPt_ != builtFontSizePt_) {
+        labels_ = ui::buildCaptionToolbarLabels(uiLang_, state_.displayedSnapshot.paused, state_.displayedSnapshot.source);
+        toolbarMeasure_ = ui::estimateCaptionToolbarMeasure(labels_);
+        if (fmtToolbar_) {
+            buildUnwrappedStaticLayout(dw, fmtToolbar_.Get(), labels_.pausedBadge, 320.0f, builtFontSizePt_, uiLang_,
+                                       toolbarMeasure_.pausedTextW, 32.0f, toolbarLabelLayouts_[kTbPaused]);
+            buildUnwrappedStaticLayout(dw, fmtToolbar_.Get(), labels_.sourceSystem, 320.0f, builtFontSizePt_, uiLang_,
+                                       toolbarMeasure_.sourceSystemW, 30.0f, toolbarLabelLayouts_[kTbSourceSystem]);
+            buildUnwrappedStaticLayout(dw, fmtToolbar_.Get(), labels_.sourceMic, 320.0f, builtFontSizePt_, uiLang_,
+                                       toolbarMeasure_.sourceMicW, 22.0f, toolbarLabelLayouts_[kTbSourceMic]);
+            buildUnwrappedStaticLayout(dw, fmtToolbar_.Get(), labels_.modeOrig, 320.0f, builtFontSizePt_, uiLang_,
+                                       toolbarMeasure_.modeOrigW, 36.0f, toolbarLabelLayouts_[kTbModeOrig]);
+            buildUnwrappedStaticLayout(dw, fmtToolbar_.Get(), labels_.modeTrans, 320.0f, builtFontSizePt_, uiLang_,
+                                       toolbarMeasure_.modeTransW, 34.0f, toolbarLabelLayouts_[kTbModeTrans]);
+            buildUnwrappedStaticLayout(dw, fmtToolbar_.Get(), labels_.modeBilingual, 320.0f, builtFontSizePt_, uiLang_,
+                                       toolbarMeasure_.modeBilingualW, 40.0f, toolbarLabelLayouts_[kTbModeBilingual]);
+            buildUnwrappedStaticLayout(dw, fmtToolbar_.Get(), labels_.unlockTip, 320.0f, builtFontSizePt_, uiLang_,
+                                       toolbarMeasure_.unlockTextW, 36.0f, toolbarLabelLayouts_[kTbUnlockTip]);
+            buildUnwrappedStaticLayout(dw, fmtToolbar_.Get(), labels_.jumpLive, 320.0f, builtFontSizePt_, uiLang_,
+                                       toolbarMeasure_.jumpLiveTextW, 36.0f, toolbarLabelLayouts_[kTbJumpLive]);
+        }
+        measuredToolbarLang_ = uiLang_;
+        measuredToolbarFontPt_ = builtFontSizePt_;
+        toolbarMeasureValid_ = true;
+    }
+
+    std::vector<ui::CaptionFeedBlockMetric> prevMetrics;
+    prevMetrics.reserve(visualBlocks_.size());
+    for (const auto& blk : visualBlocks_) {
+        prevMetrics.push_back({ blk.segmentId, blk.feedTopDip, blk.heightDip });
+    }
+    const ui::CaptionScrollAnchor scrollAnchor = state_.captureScrollAnchor(prevMetrics);
+
+    const bool showJumpPill = !state_.pinnedToLive && state_.scrollRangeDip() > 4.0f;
+    chrome_ = ui::computeCaptionChromeLayout(wDip, hDip, fontSizePt_, state_.locked, showJumpPill, toolbarMeasure_);
+
+    renderedLines_.clear();
+    visualBlocks_.clear();
+
+    const auto& segs = state_.displayedSnapshot.segments;
+    if (segs.empty()) {
+        state_.reconcileFeedScroll({}, 0.0f, chrome_.bodyViewportDip.height(), scrollAnchor, true);
+        return;
+    }
+
+    const CaptionDisplayMode mode = state_.displayedSnapshot.displayMode;
+    const float textMaxW = std::max(120.0f, chrome_.bodyViewportDip.width() - 4.0f);
+    const float bodyH = std::max(32.0f, chrome_.bodyViewportDip.height());
+    const uint64_t curGen = ++layoutBuildGen_;
+
+    auto buildLineLayout = [&](uint64_t segId,
+                               const std::string& trimmedText,
+                               size_t leadingTrimBytes,
+                               bool isTrans,
+                               bool singlePrimary) -> int {
+        if (trimmedText.empty()) return -1;
+
+        const uint64_t cacheKey = (segId << 1u) | (isTrans ? 1u : 0u);
+        auto it = lineLayoutCache_.find(cacheKey);
+        if (it != lineLayoutCache_.end() &&
+            it->second.layout &&
+            it->second.utf8 == trimmedText &&
+            std::fabs(it->second.maxW - textMaxW) < 0.25f &&
+            it->second.fontPt == builtFontSizePt_ &&
+            it->second.uiLang == builtUiLang_ &&
+            it->second.singlePrimary == singlePrimary) {
+            it->second.usedGen = curGen;
+            RenderedLineHit item;
+            item.segmentId = segId;
+            item.isTranslation = isTrans;
+            item.leadingTrimBytes = leadingTrimBytes;
+            item.utf8 = it->second.utf8;
+            item.u16 = it->second.u16;
+            item.u16ToU8 = it->second.u16ToU8;
+            item.layout = it->second.layout;
+            item.contentWidthDip = it->second.contentWidthDip;
+            item.rectDip = { chrome_.bodyViewportDip.left, 0.0f, chrome_.bodyViewportDip.left + textMaxW, it->second.heightDip };
+            const int idx = static_cast<int>(renderedLines_.size());
+            renderedLines_.push_back(std::move(item));
+            return idx;
+        }
+
+        CachedLineLayout fresh;
+        fresh.utf8 = trimmedText;
+        fresh.maxW = textMaxW;
+        fresh.fontPt = builtFontSizePt_;
+        fresh.uiLang = builtUiLang_;
+        fresh.singlePrimary = singlePrimary;
+        fresh.usedGen = curGen;
+        fresh.u16 = ui::utf8ToUtf16WithOffsets(fresh.utf8, &fresh.u16ToU8);
+        if (fresh.u16.empty()) return -1;
+
+        const bool cjk = isCjkDominantUtf8(fresh.utf8);
+        IDWriteTextFormat* tf = (isTrans || singlePrimary)
+            ? (cjk ? fmtTransCjk_.Get() : fmtTransLatin_.Get())
+            : (cjk ? fmtOrigCjk_.Get() : fmtOrigLatin_.Get());
+        if (!tf) return -1;
+
+        const wchar_t* wptr = reinterpret_cast<const wchar_t*>(fresh.u16.data());
+        if (FAILED(dw->CreateTextLayout(
+                wptr, static_cast<UINT32>(fresh.u16.size()),
+                tf, textMaxW, 800.0f, &fresh.layout)) || !fresh.layout) {
+            return -1;
+        }
+
+        DWRITE_TEXT_METRICS tm{};
+        fresh.layout->GetMetrics(&tm);
+        fresh.heightDip = std::max(14.0f, tm.height);
+        fresh.contentWidthDip = std::min(textMaxW, std::max(16.0f, tm.widthIncludingTrailingWhitespace));
+
+        RenderedLineHit item;
+        item.segmentId = segId;
+        item.isTranslation = isTrans;
+        item.leadingTrimBytes = leadingTrimBytes;
+        item.utf8 = fresh.utf8;
+        item.u16 = fresh.u16;
+        item.u16ToU8 = fresh.u16ToU8;
+        item.layout = fresh.layout;
+        item.contentWidthDip = fresh.contentWidthDip;
+        item.rectDip = { chrome_.bodyViewportDip.left, 0.0f, chrome_.bodyViewportDip.left + textMaxW, fresh.heightDip };
+
+        lineLayoutCache_[cacheKey] = std::move(fresh);
+        const int idx = static_cast<int>(renderedLines_.size());
+        renderedLines_.push_back(std::move(item));
+        return idx;
+    };
+
+    const size_t startIdx = (segs.size() > ui::kCaptionMaxFeedSegments)
+        ? (segs.size() - ui::kCaptionMaxFeedSegments)
+        : 0;
+
+    auto makeBlockForSeg = [&](size_t i, SegmentVisualBlock& outBlk) -> bool {
+        const CaptionSegment& seg = segs[i];
+        const bool isTail = (i + 1 == segs.size());
+        const std::string& effOrigSrc  = state_.textAnim.displayedOriginal(seg);
+        const std::string& effTransSrc = state_.textAnim.displayedTranslation(seg);
+        const auto resolved = ui::resolveCaptionSegmentDisplayLines(mode, seg, effOrigSrc, effTransSrc);
+
+        outBlk = SegmentVisualBlock{};
+        outBlk.segmentId = seg.id;
+        outBlk.isTail = isTail;
+        outBlk.streaming = isTail && (seg.streaming || isActivelyRevealingStream());
+        float h = 0.0f;
+        if (!resolved.originalText.empty()) {
+            outBlk.origLineIdx = buildLineLayout(
+                seg.id, resolved.originalText, countLeadingAsciiTrimBytes(effOrigSrc),
+                false, resolved.origIsPrimary);
+            if (outBlk.origLineIdx >= 0) h += renderedLines_[static_cast<size_t>(outBlk.origLineIdx)].rectDip.height();
+        }
+        if (!resolved.translationText.empty()) {
+            if (outBlk.origLineIdx >= 0) h += ui::kCaptionSegmentLineGapDip;
+            outBlk.transLineIdx = buildLineLayout(
+                seg.id, resolved.translationText, countLeadingAsciiTrimBytes(effTransSrc),
+                true, true);
+            if (outBlk.transLineIdx >= 0) h += renderedLines_[static_cast<size_t>(outBlk.transLineIdx)].rectDip.height();
+        }
+        if (outBlk.origLineIdx < 0 && outBlk.transLineIdx < 0) return false;
+        outBlk.heightDip = h;
+        return true;
+    };
+
+    float y = ui::kCaptionFeedTopPadDip;
+    if (viewportOnly && state_.pinnedToLive && segs.size() > startIdx + 10) {
+        std::vector<SegmentVisualBlock> revBlocks;
+        float accumH = 0.0f;
+        const float needH = bodyH + 72.0f;
+        for (size_t i = segs.size(); i > startIdx; --i) {
+            SegmentVisualBlock blk;
+            if (!makeBlockForSeg(i - 1, blk)) continue;
+            accumH += blk.heightDip + ui::kCaptionSegmentBlockGapDip;
+            revBlocks.push_back(blk);
+            if (accumH >= needH) break;
+        }
+        visualBlocks_.reserve(revBlocks.size());
+        for (auto it = revBlocks.rbegin(); it != revBlocks.rend(); ++it) {
+            it->feedTopDip = y;
+            it->topDip = y;
+            visualBlocks_.push_back(*it);
+            y += it->heightDip + ui::kCaptionSegmentBlockGapDip;
+        }
+    } else {
+        size_t lo = startIdx;
+        size_t hi = segs.size();
+        if (viewportOnly && !state_.pinnedToLive && scrollAnchor.primarySegId != 0 && segs.size() > startIdx + 18) {
+            for (size_t i = startIdx; i < segs.size(); ++i) {
+                if (segs[i].id == scrollAnchor.primarySegId) {
+                    lo = (i > startIdx + 4) ? (i - 4) : startIdx;
+                    hi = std::min(segs.size(), i + 14);
+                    break;
+                }
+            }
+        }
+        for (size_t i = lo; i < hi; ++i) {
+            SegmentVisualBlock blk;
+            if (!makeBlockForSeg(i, blk)) continue;
+            blk.feedTopDip = y;
+            blk.topDip = y;
+            visualBlocks_.push_back(blk);
+            y += blk.heightDip + ui::kCaptionSegmentBlockGapDip;
+        }
+    }
+
+    const float totalFeedH = (y > ui::kCaptionFeedTopPadDip) ? (y - 5.0f) : 0.0f;
+    if (!viewportOnly && lineLayoutCache_.size() > renderedLines_.size() + 32) {
+        for (auto it = lineLayoutCache_.begin(); it != lineLayoutCache_.end(); ) {
+            if (it->second.usedGen != curGen) it = lineLayoutCache_.erase(it);
+            else ++it;
+        }
+    }
+
+    std::vector<ui::CaptionFeedBlockMetric> newMetrics;
+    newMetrics.reserve(visualBlocks_.size());
+    for (const auto& blk : visualBlocks_) {
+        newMetrics.push_back({ blk.segmentId, blk.feedTopDip, blk.heightDip });
+    }
+    state_.reconcileFeedScroll(newMetrics, totalFeedH, bodyH, scrollAnchor, snapScrollImmediate);
+
+    const bool nowJump = !state_.pinnedToLive && state_.scrollRangeDip() > 4.0f;
+    if (nowJump != showJumpPill) {
+        chrome_ = ui::computeCaptionChromeLayout(wDip, hDip, fontSizePt_, state_.locked, nowJump, toolbarMeasure_);
+    }
+}
+
+void CaptionWindow::queryMonitorBounds(HMONITOR hMon, RectI& outWork, RectI& outMon, float& outScale) {
+    if (!hMon) hMon = ui::monitorForCursor(true);
+    MONITORINFO mi{ sizeof(mi) };
+    if (hMon && GetMonitorInfoW(hMon, &mi)) {
+        outWork = { mi.rcWork.left, mi.rcWork.top, mi.rcWork.right, mi.rcWork.bottom };
+        outMon  = { mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right, mi.rcMonitor.bottom };
+    } else {
+        const int sw = GetSystemMetrics(SM_CXSCREEN);
+        const int sh = GetSystemMetrics(SM_CYSCREEN);
+        outWork = outMon = { 0, 0, std::max(800, sw), std::max(600, sh) };
+    }
+    outScale = ui::dpiToScale(platform::win32::queryMonitorDpi(hMon));
+}
+
+void CaptionWindow::applyConfig(const AppConfig& cfg) {
+    const bool newDark = ui::resolveDarkTheme(cfg.theme);
+    const UiLang newLang = resolveUiLanguage(cfg.uiLanguage);
+    const int newFontPt = ui::clampCaptionFontSizePt(cfg.captionFontSize);
+    const ui::CaptionTransStyle newTransStyle =
+        ui::resolveCaptionTransStyle(cfg.captionTransFontColor, cfg.captionTransBgStyle);
+    const bool transChanged = state_.setTransparent(cfg.captionTransparent);
+    const bool styleChanged =
+        (newDark != dark_) ||
+        (newTransStyle.textColor.r != transStyle_.textColor.r ||
+         newTransStyle.textColor.g != transStyle_.textColor.g ||
+         newTransStyle.textColor.b != transStyle_.textColor.b ||
+         newTransStyle.drawOutline != transStyle_.drawOutline ||
+         newTransStyle.drawShadow != transStyle_.drawShadow ||
+         newTransStyle.lineStripAlpha != transStyle_.lineStripAlpha);
+    const bool layoutChanged = (newLang != uiLang_ || newFontPt != fontSizePt_);
+
+    dark_ = newDark;
+    uiLang_ = newLang;
+    fontSizePt_ = newFontPt;
+    transStyle_ = newTransStyle;
+
+    if (layoutChanged) {
+        lineLayoutCache_.clear();
+        statusLayout_ = CachedStaticTextLayout{};
+        toolbarMeasureValid_ = false;
+        rebuildCaptionTextFormats();
+        if (visible_) {
+            layoutDirty_ = true;
+            startAnimTimer();
+            requestVsyncRepaint();
+        }
+    } else if (visible_ && (transChanged || styleChanged)) {
+        if (transChanged) startAnimTimer();
+        requestVsyncRepaint();
+    }
+}
+
+void CaptionWindow::handleDisplayOrDpiChange() {
+    applyDisplayOrDpiChange(0, nullptr);
+}
+
+void CaptionWindow::applyDisplayOrDpiChange(UINT explicitDpi, const RECT* suggestedRect) {
+    if (!hwnd_) return;
+    const float prevScale = std::max(1.0f, dpiScale_);
+    const int prevLeft = winLeftPx_, prevTop = winTopPx_;
+    const int prevW = std::max(1, winWPx_), prevH = std::max(1, winHPx_);
+    const int curWDip = static_cast<int>(std::lround(static_cast<float>(prevW) / prevScale));
+    const int curHDip = static_cast<int>(std::lround(static_cast<float>(prevH) / prevScale));
+
+    POINT probePt = (activeDrag_ != DragKind::None)
+        ? dragLastScreenPt_
+        : POINT{ prevLeft + prevW / 2, prevTop + prevH / 2 };
+    if (activeDrag_ != DragKind::None && dragUseHardwareCursor_) {
+        GetCursorPos(&probePt);
+        dragLastScreenPt_ = probePt;
+    }
+
+    HMONITOR hMon = MonitorFromPoint(probePt, MONITOR_DEFAULTTONEAREST);
+    RectI workR{}, monR{};
+    float queriedScale = prevScale;
+    queryMonitorBounds(hMon, workR, monR, queriedScale);
+    dpiScale_ = (explicitDpi >= 72u) ? ui::dpiToScale(explicitDpi) : queriedScale;
+
+    if (activeDrag_ != DragKind::None) {
+        // Re-anchor active drag cleanly around the cursor so crossing a 100% <-> 200% DPI monitor
+        // boundary preserves exact DIP window size with zero jump, freeze, or config corruption.
+        const float rx = std::clamp(static_cast<float>(probePt.x - prevLeft) / static_cast<float>(prevW), 0.0f, 1.0f);
+        const float ry = std::clamp(static_cast<float>(probePt.y - prevTop)  / static_cast<float>(prevH), 0.0f, 1.0f);
+        winWPx_ = std::max(1, static_cast<int>(std::lround(static_cast<float>(curWDip) * dpiScale_)));
+        winHPx_ = std::max(1, static_cast<int>(std::lround(static_cast<float>(curHDip) * dpiScale_)));
+        winLeftPx_ = probePt.x - static_cast<int>(std::lround(rx * static_cast<float>(winWPx_)));
+        winTopPx_  = probePt.y - static_cast<int>(std::lround(ry * static_cast<float>(winHPx_)));
+        dragStartScreenPt_ = probePt;
+        dragStartWinRect_ = windowScreenRect();
+    } else {
+        const int targetX = (suggestedRect && suggestedRect->right > suggestedRect->left) ? suggestedRect->left : winLeftPx_;
+        const int targetY = (suggestedRect && suggestedRect->bottom > suggestedRect->top) ? suggestedRect->top : winTopPx_;
+        const RectI clamped = ui::computeCaptionWindowPlacement(
+            targetX, targetY, curWDip, curHDip, dpiScale_, workR, monR);
+        winLeftPx_ = clamped.left;
+        winTopPx_  = clamped.top;
+        winWPx_    = clamped.width();
+        winHPx_    = clamped.height();
+    }
+
+    if (visible_) {
+        SetWindowPos(hwnd_, HWND_TOPMOST, winLeftPx_, winTopPx_, winWPx_, winHPx_,
+                     SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSENDCHANGING);
+        if (vsyncReady_) {
+            vsyncPacer_.updateTargetMonitorAt({ winLeftPx_ + winWPx_ / 2, winTopPx_ + winHPx_ / 2 });
+        }
+        rebuildChromeAndTextLayouts(/*viewportOnly=*/isActivelyResizing(),
+                                    /*snapScrollImmediate=*/state_.pinnedToLive);
+        renderFrame();
+    }
+}
+
+bool CaptionWindow::saveSnapshotPng(const std::wstring& path, uint32_t backdropRgb) const {
+    return ui::savePremulDibSnapshotPng(surf_.backBuffer(), path, backdropRgb);
+}
+
+} // namespace hoverdict

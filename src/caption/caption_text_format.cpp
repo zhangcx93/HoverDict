@@ -357,7 +357,7 @@ std::string convertLatexMathInner(const std::string& inner, int depth = 0) {
                 out += mapped;
             } else {
                 out.push_back(isSup ? '^' : '_');
-                if (arg.size() > 1 && isSup) out += "(" + arg + ")";
+                if (countUtf8Codepoints(arg) > 1 && isSup) out += "(" + arg + ")";
                 else out += arg;
             }
             continue;
@@ -408,6 +408,7 @@ bool looksLikeInlineLatexMath(const std::string& inner) {
 
     bool hasLatexSyntax = false;
     bool hasMathOp = false;
+    bool hasAlpha = false;
     int consecutiveWords = 0;
     int curWordLen = 0;
     for (size_t i = 0; i < inner.size(); ++i) {
@@ -419,6 +420,7 @@ bool looksLikeInlineLatexMath(const std::string& inner) {
             hasMathOp = true;
         }
         if (isAsciiAlpha(c)) {
+            hasAlpha = true;
             ++curWordLen;
         } else {
             if (curWordLen >= 3) ++consecutiveWords;
@@ -430,12 +432,15 @@ bool looksLikeInlineLatexMath(const std::string& inner) {
     if (curWordLen >= 3) ++consecutiveWords;
 
     if (hasLatexSyntax) return true;
-    if (hasMathOp && consecutiveWords <= 1) return true;
+    if (hasMathOp && consecutiveWords <= 1) {
+        const char last = inner.back();
+        const bool danglingBinaryOp = (last == '+' || last == '-' || last == '*' || last == '/');
+        if (isAsciiDigit(inner[0]) && !hasAlpha && danglingBinaryOp) return false;
+        return true;
+    }
     // Short single-variable or function call math: $x$, $r$, $f(x)$, $2x$, $n$
-    if (inner.size() <= 8 && consecutiveWords == 0) {
-        for (char c : inner) {
-            if (isAsciiAlpha(c)) return true;
-        }
+    if (inner.size() <= 8 && consecutiveWords == 0 && hasAlpha) {
+        return true;
     }
     return false;
 }
@@ -496,8 +501,11 @@ std::string replaceLatexDelimitersAndBareCommands(const std::string& input, bool
         if (input[i] == '$' && (i == 0 || input[i - 1] != '\\')) {
             const size_t close = input.find('$', i + 1);
             if (close != std::string::npos && close > i + 1) {
+                const bool secondCurrency =
+                    isAsciiDigit(input[i + 1]) &&
+                    (close + 1 < input.size() && isAsciiDigit(input[close + 1]));
                 const std::string inner = input.substr(i + 1, close - (i + 1));
-                if (looksLikeInlineLatexMath(inner)) {
+                if (!secondCurrency && looksLikeInlineLatexMath(inner)) {
                     out += convertLatexMathInner(inner);
                     i = close + 1;
                     continue;
@@ -676,7 +684,8 @@ std::string stripMarkdownFormatting(const std::string& input, bool streamingPart
             if (s[i] == '*' && i + 1 < s.size() && s[i + 1] != ' ' && s[i + 1] != '*' &&
                 (i == 0 || !isAsciiAlnum(s[i - 1]))) {
                 const size_t close = s.find('*', i + 1);
-                if (close != std::string::npos && close > i + 1 && s[close - 1] != ' ') {
+                if (close != std::string::npos && close > i + 1 && s[close - 1] != ' ' &&
+                    (close + 1 >= s.size() || !isAsciiAlnum(s[close + 1]))) {
                     out.append(s, i + 1, close - (i + 1));
                     i = close + 1;
                     continue;
@@ -719,10 +728,38 @@ std::string stripMarkdownFormatting(const std::string& input, bool streamingPart
     return trimAscii(finalOut);
 }
 
+bool isAlreadyCleanPlainSubtitle(const std::string& raw) {
+    if (raw.empty()) return true;
+    const unsigned char first = static_cast<unsigned char>(raw.front());
+    const unsigned char last  = static_cast<unsigned char>(raw.back());
+    if (first <= 0x20u || last <= 0x20u || first == '#' || first == '>') return false;
+
+    bool prevSpace = false;
+    bool prevUnderscore = false;
+    for (unsigned char c : raw) {
+        if (c < 0x20u) return false;
+        if (c == '$' || c == '\\' || c == '*' || c == '`' || c == '~' || c == '[') return false;
+        if (c == ' ') {
+            if (prevSpace) return false;
+            prevSpace = true;
+            prevUnderscore = false;
+        } else if (c == '_') {
+            if (prevUnderscore) return false;
+            prevUnderscore = true;
+            prevSpace = false;
+        } else {
+            prevSpace = false;
+            prevUnderscore = false;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 std::string normalizeCaptionRichText(const std::string& raw, bool streamingPartial) {
     if (raw.empty()) return {};
+    if (isAlreadyCleanPlainSubtitle(raw)) return raw;
     std::string s = replaceLatexDelimitersAndBareCommands(raw, streamingPartial);
     s = stripMarkdownFormatting(s, streamingPartial);
     return s;

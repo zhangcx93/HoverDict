@@ -280,7 +280,7 @@ void OnboardingWindow::render(HDC targetDc) {
     clientW_ = static_cast<float>(wPx) / dpiScale_;
     clientH_ = static_cast<float>(hPx) / dpiScale_;
     chrome_.updateLayout(clientW_);
-    if (!surf_.beginDraw(wPx, hPx, dpiScale_)) return;
+    if (!surf_.beginDraw(wPx, hPx, dpiScale_, false, nullptr, true)) return;
 
     ID2D1RenderTarget* rt = surf_.rt();
     const ui::UiPalette pal = ui::getPalette(dark_);

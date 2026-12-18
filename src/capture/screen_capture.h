@@ -68,6 +68,15 @@ public:
     // Captures an explicit screen rectangle (e.g., user-drawn paragraph box).
     virtual bool captureRegion(const RectI& regionRect, CapturedImage& outImg) = 0;
 
+    // Captures the underlying visual scene on `monitorRect` cleanly for background context reasoning,
+    // excluding HoverDict's own opaque windows without sending synchronous cross-process WM_PRINT calls.
+    // Default implementation delegates to `captureRegion(monitorRect, outImg)`.
+    virtual bool captureSceneExcludingOverlays(const RectI& monitorRect,
+                                               CapturedImage& outImg,
+                                               bool /*maskCaptionOverlay*/ = true) {
+        return captureRegion(monitorRect, outImg);
+    }
+
     // Called on display topology / HDR / resolution / DPI changes to tear down stale capture resources.
     virtual void invalidate() = 0;
 

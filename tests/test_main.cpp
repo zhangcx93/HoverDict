@@ -62,6 +62,8 @@ int main() {
     testSmartCloudPipelineAndTts();
     testLiveCaptionPipelineAndLayout();
     testRealtimeStreamingCaptionPipeline();
+    testCaptionContextWarmupAndVisualAccumulation();
+    testCaptionUiPresentationAndAnimation();
 
     if (gFailures == 0) {
         std::cout << "ALL HOVERDICT CORE TESTS PASSED!\n";

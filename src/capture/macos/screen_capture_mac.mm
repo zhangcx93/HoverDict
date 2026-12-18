@@ -1,5 +1,6 @@
 #include "capture/macos/screen_capture_mac.h"
 #include "common/log.h"
+#include "common/utf8.h"
 #include "platform/display.h"
 #include "platform/platform.h"
 
@@ -16,16 +17,27 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
 
-@interface HoverDictSingleFrameOutput : NSObject <SCStreamOutput>
-@property (nonatomic, assign) dispatch_semaphore_t sem;
-@property (nonatomic, assign) std::vector<uint8_t>* bgraOut;
-@property (nonatomic, assign) int* widthOut;
-@property (nonatomic, assign) int* heightOut;
-@property (nonatomic, assign) std::atomic<bool>* captured;
+namespace hoverdict {
+struct SingleFrameCaptureSlot {
+    std::mutex mu;
+    std::atomic<bool> captured{ false };
+    bool abandoned = false;
+    std::vector<uint8_t> bgra;
+    int width = 0;
+    int height = 0;
+};
+} // namespace hoverdict
+
+@interface HoverDictSingleFrameOutput : NSObject <SCStreamOutput> {
+@public
+    std::shared_ptr<hoverdict::SingleFrameCaptureSlot> _slot;
+    dispatch_semaphore_t _sem;
+}
 @end
 
 @implementation HoverDictSingleFrameOutput
@@ -35,11 +47,12 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         ofType:(SCStreamOutputType)type {
     (void)stream;
     if (type != SCStreamOutputTypeScreen || !sampleBuffer || !CMSampleBufferIsValid(sampleBuffer)) return;
-    if (!self.captured || self.captured->exchange(true, std::memory_order_acq_rel)) return;
+    auto slot = _slot;
+    if (!slot || slot->captured.exchange(true, std::memory_order_acq_rel)) return;
 
     CVImageBufferRef imgBuf = CMSampleBufferGetImageBuffer(sampleBuffer);
     if (!imgBuf) {
-        self.captured->store(false, std::memory_order_release);
+        slot->captured.store(false, std::memory_order_release);
         return;
     }
 
@@ -49,18 +62,21 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     const size_t bytesPerRow = CVPixelBufferGetBytesPerRow(imgBuf);
     const uint8_t* src = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddress(imgBuf));
 
-    if (src && w > 0 && h > 0 && self.bgraOut && self.widthOut && self.heightOut) {
-        const size_t dstStride = w * 4;
-        self.bgraOut->resize(dstStride * h);
-        for (size_t y = 0; y < h; ++y) {
-            std::memcpy(self.bgraOut->data() + y * dstStride, src + y * bytesPerRow, dstStride);
+    if (src && w > 0 && h > 0) {
+        std::lock_guard<std::mutex> lk(slot->mu);
+        if (!slot->abandoned) {
+            const size_t dstStride = w * 4;
+            slot->bgra.resize(dstStride * h);
+            for (size_t y = 0; y < h; ++y) {
+                std::memcpy(slot->bgra.data() + y * dstStride, src + y * bytesPerRow, dstStride);
+            }
+            slot->width = static_cast<int>(w);
+            slot->height = static_cast<int>(h);
         }
-        *self.widthOut = static_cast<int>(w);
-        *self.heightOut = static_cast<int>(h);
     }
     CVPixelBufferUnlockBaseAddress(imgBuf, kCVPixelBufferLock_ReadOnly);
 
-    if (self.sem) dispatch_semaphore_signal(self.sem);
+    if (_sem) dispatch_semaphore_signal(_sem);
 }
 
 @end
@@ -174,8 +190,15 @@ struct MacScreenCapture::Impl {
     std::mutex mu;
     SCShareableContent* cachedContent = nil;
     uint64_t cachedAtMs = 0;
-    uint64_t lastPermWarnMs = 0;
+    std::atomic<uint64_t> lastPermWarnMs{ 0 };
+    std::atomic<uint32_t> captionWindowId{ 0 };
     OverlayWindowIdsProvider overlayIdsProvider;
+
+    bool shouldEmitPermWarn(uint64_t now) {
+        uint64_t prev = lastPermWarnMs.load(std::memory_order_acquire);
+        if (now >= prev && (now - prev) <= 5000) return false;
+        return lastPermWarnMs.compare_exchange_strong(prev, now, std::memory_order_acq_rel);
+    }
 
     std::vector<uint32_t> queryOverlayWindowIds() {
         OverlayWindowIdsProvider fn;
@@ -212,8 +235,7 @@ struct MacScreenCapture::Impl {
             return nil;
         }
         if (!fetched) {
-            if (now - lastPermWarnMs > 5000) {
-                lastPermWarnMs = now;
+            if (shouldEmitPermWarn(now)) {
                 std::string msg = (fetchErr && fetchErr.localizedDescription)
                     ? std::string([fetchErr.localizedDescription UTF8String])
                     : "Screen Recording permission required";
@@ -235,13 +257,16 @@ struct MacScreenCapture::Impl {
     }
 
     bool captureRectScreenCaptureKit(const RectI& roi, uint32_t targetDisplayId, float backingScale,
-                                     const std::vector<uint32_t>& overlayWinIds, CapturedImage& outImg) {
+                                     const std::vector<uint32_t>& overlayWinIds, CapturedImage& outImg,
+                                     bool excludeAllSelfNormalWindows = false,
+                                     bool excludeCaptionOverlay = true,
+                                     int maxOutW = 0, int maxOutH = 0,
+                                     bool populateSceneTopWindow = false) {
         if (roi.empty()) return false;
         @autoreleasepool {
             if (!CGPreflightScreenCaptureAccess()) {
                 const uint64_t now = platform::monotonicMs();
-                if (now - lastPermWarnMs > 5000) {
-                    lastPermWarnMs = now;
+                if (shouldEmitPermWarn(now)) {
                     logWarn("macOS Screen Recording permission not granted; open Onboarding/Settings to enable it.");
                 }
                 return false;
@@ -296,39 +321,93 @@ struct MacScreenCapture::Impl {
             outImg.screenX = clamped.left;
             outImg.screenY = clamped.top;
 
-            // Exclude ONLY HoverDict's floating overlay windows (popup, word highlight, snip veil —
-            // all live above normal windowLayer 0 or match explicit overlayWinIds).
-            // Never exclude HoverDict's normal Main/Settings/Onboarding windows so the built-in
-            // practice sandbox and any visible HoverDict text can be hovered & picked seamlessly!
+            // Exclude HoverDict's floating overlay windows on normal hover/snip captures so the built-in
+            // MainWindow practice sandbox stays hover-capturable, or exclude ALL selfPid windows on
+            // background Live Caption scene captures (respecting `excludeCaptionOverlay`).
             const pid_t selfPid = getpid();
+            const uint32_t capWid = captionWindowId.load(std::memory_order_acquire);
             NSMutableArray<SCWindow*>* excludedWindows = [NSMutableArray array];
+            bool foundTopSceneWin = false;
             for (SCWindow* win in content.windows) {
                 const uint32_t wid = static_cast<uint32_t>(win.windowID);
+                const bool isSelfApp = (win.owningApplication && win.owningApplication.processID == selfPid);
                 const bool explicitOverlay =
                     std::find(overlayWinIds.begin(), overlayWinIds.end(), wid) != overlayWinIds.end();
-                const bool selfFloatingOverlay =
-                    (win.owningApplication && win.owningApplication.processID == selfPid && win.windowLayer != 0);
-                if (explicitOverlay || selfFloatingOverlay) {
-                    [excludedWindows addObject:win];
+                bool shouldExclude = false;
+                if (excludeAllSelfNormalWindows) {
+                    if (isSelfApp) {
+                        const bool isUnmaskedCaption = (!excludeCaptionOverlay && capWid != 0 && wid == capWid);
+                        shouldExclude = !isUnmaskedCaption;
+                    } else if (explicitOverlay) {
+                        shouldExclude = true;
+                    }
+                } else {
+                    shouldExclude = explicitOverlay || (isSelfApp && win.windowLayer != 0);
                 }
+                if (shouldExclude) {
+                    [excludedWindows addObject:win];
+                    continue;
+                }
+                if (populateSceneTopWindow && !foundTopSceneWin && !isSelfApp && win.isOnScreen && win.windowLayer == 0) {
+                    CGRect wf = win.frame;
+                    RectI wr{
+                        std::max(clamped.left, static_cast<int>(std::lround(wf.origin.x))),
+                        std::max(clamped.top, static_cast<int>(std::lround(wf.origin.y))),
+                        std::min(clamped.right, static_cast<int>(std::lround(wf.origin.x + wf.size.width))),
+                        std::min(clamped.bottom, static_cast<int>(std::lround(wf.origin.y + wf.size.height)))
+                    };
+                    if (wr.width() >= 120 && wr.height() >= 80) {
+                        outImg.targetRootHwnd = static_cast<uintptr_t>(wid);
+                        if (win.owningApplication) {
+                            outImg.foregroundHwnd = static_cast<uintptr_t>(win.owningApplication.processID);
+                            NSString* appName = win.owningApplication.applicationName;
+                            if (appName && appName.length > 0) {
+                                outImg.context.processName = std::string([appName UTF8String]);
+                            }
+                        }
+                        if (win.title && win.title.length > 0) {
+                            std::string rawTitle([win.title UTF8String]);
+                            for (char& ch : rawTitle) if (ch == '\r' || ch == '\n' || ch == '\t') ch = ' ';
+                            outImg.context.windowTitle = trimAscii(truncateUtf8Bytes(trimAscii(rawTitle), 120));
+                        }
+                        outImg.context.targetWindowRect = wr;
+                        const bool coversMon =
+                            wr.left <= clamped.left + 4 && wr.top <= clamped.top + 4 &&
+                            wr.right >= clamped.right - 4 && wr.bottom >= clamped.bottom - 4;
+                        outImg.isFullscreenApp = coversMon;
+                        outImg.context.surfaceKind = coversMon ? "fullscreen" : "window";
+                        foundTopSceneWin = true;
+                    }
+                }
+            }
+            if (populateSceneTopWindow && !foundTopSceneWin) {
+                outImg.context.surfaceKind = "desktop";
             }
 
             SCContentFilter* filter = [[SCContentFilter alloc] initWithDisplay:targetDisplay
                                                               excludingWindows:excludedWindows];
 
-            const float scale = std::clamp(backingScale, 1.0f, 4.0f);
+            double effScale = std::clamp(static_cast<double>(backingScale), 1.0, 4.0);
+            if (maxOutW > 0 && clamped.width() * effScale > maxOutW) {
+                effScale = std::min(effScale, static_cast<double>(maxOutW) / std::max(1, clamped.width()));
+            }
+            if (maxOutH > 0 && clamped.height() * effScale > maxOutH) {
+                effScale = std::min(effScale, static_cast<double>(maxOutH) / std::max(1, clamped.height()));
+            }
             SCStreamConfiguration* config = [[SCStreamConfiguration alloc] init];
             config.sourceRect = CGRectMake(
                 static_cast<CGFloat>(clamped.left) - dispFrame.origin.x,
                 static_cast<CGFloat>(clamped.top) - dispFrame.origin.y,
                 static_cast<CGFloat>(clamped.width()),
                 static_cast<CGFloat>(clamped.height()));
-            config.width = static_cast<size_t>(std::max<long>(1, std::lround(clamped.width() * scale)));
-            config.height = static_cast<size_t>(std::max<long>(1, std::lround(clamped.height() * scale)));
+            config.width = static_cast<size_t>(std::max<long>(1, std::lround(clamped.width() * effScale)));
+            config.height = static_cast<size_t>(std::max<long>(1, std::lround(clamped.height() * effScale)));
             config.showsCursor = NO;
-            config.scalesToFit = NO;
+            config.scalesToFit = (maxOutW > 0 || maxOutH > 0) ? YES : NO;
             if (@available(macOS 14.0, *)) {
-                config.captureResolution = SCCaptureResolutionBest;
+                if (maxOutW <= 0 && maxOutH <= 0) {
+                    config.captureResolution = SCCaptureResolutionBest;
+                }
             }
             config.pixelFormat = kCVPixelFormatType_32BGRA;
 
@@ -360,15 +439,12 @@ struct MacScreenCapture::Impl {
                 CGImageRelease(capturedImg);
                 if (!ok) return false;
             } else {
-                // macOS 13 single-frame SCStream fallback
-                std::atomic<bool> gotFrame{ false };
+                // macOS 13 single-frame SCStream fallback (heap-owned slot survives async stream teardown)
+                auto slot = std::make_shared<SingleFrameCaptureSlot>();
                 dispatch_semaphore_t sem = dispatch_semaphore_create(0);
                 HoverDictSingleFrameOutput* output = [[HoverDictSingleFrameOutput alloc] init];
-                output.sem = sem;
-                output.bgraOut = &outImg.bgra;
-                output.widthOut = &outImg.width;
-                output.heightOut = &outImg.height;
-                output.captured = &gotFrame;
+                output->_sem = sem;
+                output->_slot = slot;
 
                 SCStream* stream = [[SCStream alloc] initWithFilter:filter configuration:config delegate:nil];
                 dispatch_queue_t q = dispatch_queue_create("com.hoverdict.scstream.frame", DISPATCH_QUEUE_SERIAL);
@@ -386,6 +462,10 @@ struct MacScreenCapture::Impl {
                 }];
                 dispatch_semaphore_wait(startSem, dispatch_time(DISPATCH_TIME_NOW, 1500LL * NSEC_PER_MSEC));
                 if (startErr) {
+                    {
+                        std::lock_guard<std::mutex> lk(slot->mu);
+                        slot->abandoned = true;
+                    }
                     invalidateCache();
                     return false;
                 }
@@ -398,12 +478,19 @@ struct MacScreenCapture::Impl {
                 }];
                 dispatch_semaphore_wait(stopSem, dispatch_time(DISPATCH_TIME_NOW, 1000LL * NSEC_PER_MSEC));
 
+                {
+                    std::lock_guard<std::mutex> lk(slot->mu);
+                    slot->abandoned = true;
+                    outImg.bgra = std::move(slot->bgra);
+                    outImg.width = slot->width;
+                    outImg.height = slot->height;
+                }
                 if (!outImg.valid()) return false;
             }
 
             outImg.pixelScale = (clamped.width() > 0)
                 ? static_cast<float>(static_cast<double>(outImg.width) / static_cast<double>(clamped.width()))
-                : scale;
+                : static_cast<float>(effScale);
             return outImg.valid();
         }
     }
@@ -416,6 +503,10 @@ void MacScreenCapture::setOverlayWindowNumbersProvider(OverlayWindowIdsProvider 
     if (!impl_) return;
     std::lock_guard<std::mutex> lk(impl_->mu);
     impl_->overlayIdsProvider = std::move(provider);
+}
+
+void MacScreenCapture::setCaptionWindowNumber(uint32_t windowNumber) {
+    if (impl_) impl_->captionWindowId.store(windowNumber, std::memory_order_release);
 }
 
 bool MacScreenCapture::hasScreenCapturePermission() {
@@ -464,6 +555,32 @@ bool MacScreenCapture::captureRegion(const RectI& regionRect, CapturedImage& out
     auto overlayIds = impl_->queryOverlayWindowIds();
     populateWindowContextAtPoint(center.x, center.y, disp.monitorRect, overlayIds, outImg);
     return impl_->captureRectScreenCaptureKit(regionRect, disp.displayId, disp.backingScale, overlayIds, outImg);
+}
+
+bool MacScreenCapture::captureSceneExcludingOverlays(const RectI& monitorRect,
+                                                     CapturedImage& outImg,
+                                                     bool maskCaptionOverlay) {
+    outImg = CapturedImage{};
+    if (monitorRect.empty()) return false;
+    PointI center{ (monitorRect.left + monitorRect.right) / 2, (monitorRect.top + monitorRect.bottom) / 2 };
+    auto disp = platform::getDisplayInfoAtPoint(center);
+    outImg.cursorX = center.x;
+    outImg.cursorY = center.y;
+    outImg.dpi = disp.dpi;
+    outImg.monitorRect = disp.monitorRect;
+    outImg.workRect = disp.workRect;
+    outImg.screenX = monitorRect.left;
+    outImg.screenY = monitorRect.top;
+
+    auto overlayIds = impl_->queryOverlayWindowIds();
+    const int maxW = (monitorRect.width() >= monitorRect.height()) ? 1920 : 1080;
+    const int maxH = (monitorRect.width() >= monitorRect.height()) ? 1080 : 1920;
+    return impl_->captureRectScreenCaptureKit(
+        monitorRect, disp.displayId, disp.backingScale, overlayIds, outImg,
+        /*excludeAllSelfNormalWindows=*/true,
+        /*excludeCaptionOverlay=*/maskCaptionOverlay,
+        maxW, maxH,
+        /*populateSceneTopWindow=*/true);
 }
 
 void MacScreenCapture::invalidate() {

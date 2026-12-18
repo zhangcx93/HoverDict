@@ -1,6 +1,7 @@
 #pragma once
 
-#include "caption/caption_orchestrator.h"
+#include "caption/caption_types.h"
+#include "common/config.h"
 #include "common/i18n.h"
 #include "common/types.h"
 #include "platform/win/win32_window_utils.h"
@@ -9,12 +10,14 @@
 #include "ui/win/caption_glass.h"
 #include "ui/win/d2d_surface.h"
 #include "ui/win/d2d_widgets.h"
+#include "ui/win/window_chrome.h"
 
 #include <windows.h>
 #include <d2d1.h>
 #include <dwrite.h>
 #include <wrl/client.h>
 
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -23,16 +26,6 @@
 #include <vector>
 
 namespace hoverdict {
-
-namespace ui {
-// Reusable titlebar CC glyph + active live dot painter shared with MainWindow titlebar.
-void drawLiveCaptionTitleGlyph(ID2D1RenderTarget* rt,
-                               ID2D1Factory* factory,
-                               const RectF& btnRect,
-                               bool liveActive,
-                               bool hovered,
-                               const UiPalette& pal);
-} // namespace ui
 
 class CaptionWindow {
 public:
@@ -65,15 +58,15 @@ public:
     void applySnapshot(const CaptionViewSnapshot& snap);
 
     void setHoverLookupFreeze(bool frozen);
-    bool isHoverLookupFrozen() const { return hoverFrozen_; }
+    bool isHoverLookupFrozen() const { return state_.hoverFrozen; }
 
     void setClickThroughLocked(bool locked);
-    bool isClickThroughLocked() const { return locked_; }
+    bool isClickThroughLocked() const { return state_.locked; }
     void setTransparentMode(bool transparent);
-    bool isTransparentMode() const { return transparentMode_; }
-    bool isPaused() const { return displayedSnapshot_.paused; }
-    AudioCaptureSource currentSource() const { return displayedSnapshot_.source; }
-    CaptionDisplayMode currentDisplayMode() const { return displayedSnapshot_.displayMode; }
+    bool isTransparentMode() const { return state_.transparentMode; }
+    bool isPaused() const { return state_.displayedSnapshot.paused; }
+    AudioCaptureSource currentSource() const { return state_.displayedSnapshot.source; }
+    CaptionDisplayMode currentDisplayMode() const { return state_.displayedSnapshot.displayMode; }
 
     void handleDisplayOrDpiChange();
     void reassertTopmostZOrder();
@@ -96,17 +89,34 @@ public:
     bool saveSnapshotPng(const std::wstring& path, uint32_t backdropRgb = 0x141822) const;
 
 private:
-    enum class DragKind : uint8_t {
-        None = 0,
-        MoveWindow,
-        ResizeL, ResizeR, ResizeT, ResizeB,
-        ResizeTL, ResizeTR, ResizeBL, ResizeBR
+    using DragKind = ui::CaptionDragKind;
+
+    enum ToolbarLabelSlot : size_t {
+        kTbPaused = 0,
+        kTbSourceSystem,
+        kTbSourceMic,
+        kTbModeOrig,
+        kTbModeTrans,
+        kTbModeBilingual,
+        kTbUnlockTip,
+        kTbJumpLive,
+        kTbSlotCount
+    };
+
+    struct CachedStaticTextLayout {
+        std::string utf8;
+        float maxWidthDip = 0.0f;
+        int fontPt = 0;
+        UiLang uiLang = UiLang::En;
+        Microsoft::WRL::ComPtr<IDWriteTextLayout> layout;
+        float widthDip = 0.0f;
+        float heightDip = 0.0f;
     };
 
     struct RenderedLineHit {
         uint64_t segmentId = 0;
         bool isTranslation = false;
-        bool dimmedSlot = false;
+        size_t leadingTrimBytes = 0;
         std::string utf8;
         std::u16string u16;
         std::vector<size_t> u16ToU8;
@@ -131,8 +141,8 @@ private:
 
     struct SegmentVisualBlock {
         uint64_t segmentId = 0;
+        bool isTail = false;
         bool streaming = false;
-        bool dimmedContext = false;
         float feedTopDip = 0.0f; // Immutable feed-space Y for exact zero-jump scroll anchoring
         float topDip = 0.0f;     // Viewport-space Y updated during renderFrame()
         float heightDip = 0.0f;
@@ -151,15 +161,21 @@ private:
 
     LRESULT handleMessage(UINT msg, WPARAM wParam, LPARAM lParam);
 
+    static void queryMonitorBounds(HMONITOR hMon, RectI& outWork, RectI& outMon, float& outScale);
     bool initFactories();
+    void resetTextAndRenderCaches();
     void rebuildCaptionTextFormats();
-    void rebuildChromeAndTextLayouts(bool viewportOnly = false);
+    void ensureStatusTextLayout(float maxWidthDip);
+    void rebuildChromeAndTextLayouts(bool viewportOnly = false, bool snapScrollImmediate = false);
     void renderFrame(bool isRetry = false);
+
     bool isActivelyResizing() const {
         return activeDrag_ != DragKind::None && activeDrag_ != DragKind::MoveWindow;
     }
     bool computeActiveDragRect(POINT ptScreen, RectI& outRect) const;
     bool applyActiveDragAtCursor(bool& outSizeChanged, bool& outPosChanged);
+    void applyDisplayOrDpiChange(UINT explicitDpi, const RECT* suggestedRect);
+    void reassertTopmostInternal(bool forceOverlaySync);
 
     void syncStreamTargetFromSnapshot(bool snapImmediate);
     void capturePendingTransferOrigins();
@@ -196,41 +212,15 @@ private:
     int winWPx_    = 680;
     int winHPx_    = 136;
 
-    CaptionViewSnapshot liveSnapshot_;
-    CaptionViewSnapshot displayedSnapshot_;
-    bool hasPendingFrozenSnapshot_ = false;
-    bool hoverFrozen_ = false;
-
-    // Per-segment full-VSync streaming reveal & backspace-retype auto-correction animator
-    ui::CaptionTextAnimator textAnim_;
-
-    bool transparentMode_ = false;
+    ui::CaptionPresentationState state_;
     ui::CaptionTransStyle transStyle_{};
-    float backdropMix_ = 1.0f; // 1.0 = solid card, 0.0 = transparent mode
-    float glassMix_ = 0.0f;    // 1.0 = frosted glass hover overlay in transparent mode, 0.0 = none
 
-    bool locked_ = false;
     bool exTransparentApplied_ = false;
-    bool unlockZoneHovered_ = false;
-    bool unlockPillHovered_ = false;
-    float unlockReveal_ = 0.0f;
-
-    bool mouseInside_ = false;
     bool trackingMouseLeave_ = false;
     bool pendingResizeLayout_ = false;
     bool layoutDirty_ = false;
-    uint64_t toolbarHoldUntilMs_ = 0;
-    float toolbarReveal_ = 0.0f;
-    float fadeAlpha_ = 1.0f;
+    bool singleFramePending_ = false;
     std::chrono::steady_clock::time_point showTime_;
-    float liveMeterSmoothed_ = 0.0f;
-
-    bool pinnedToLive_ = true;
-    float scrollY_ = 0.0f;
-    float targetScrollY_ = 0.0f;
-    float minScrollY_ = 0.0f;
-    float maxScrollY_ = 0.0f;
-    float totalFeedHeightDip_ = 0.0f;
 
     ui::CaptionControlHit hoveredControl_ = ui::CaptionControlHit::None;
     ui::CaptionControlHit pressedControl_ = ui::CaptionControlHit::None;
@@ -243,11 +233,12 @@ private:
     bool dragMoved_ = false;
     bool dragPosDirty_ = false;
     bool dragUseHardwareCursor_ = false;
-    uint64_t lastDragCommitMs_ = 0;
-    uint64_t lastDragTextPaintMs_ = 0;
+    float lastResizeRenderCostMs_ = 0.0f;
 
     ui::CaptionToolbarLabels labels_;
     ui::CaptionToolbarMeasure toolbarMeasure_;
+    std::array<CachedStaticTextLayout, kTbSlotCount> toolbarLabelLayouts_;
+    CachedStaticTextLayout statusLayout_;
     UiLang measuredToolbarLang_ = UiLang::En;
     int measuredToolbarFontPt_ = 0;
     bool toolbarMeasureValid_ = false;
@@ -259,6 +250,9 @@ private:
 
     ui::D2DSurface surf_;
     ui::CaptionGlassSurface glassSurface_;
+    ID2D1RenderTarget* cachedBrushRt_ = nullptr;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> scratchBrushA_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> scratchBrushB_;
     Microsoft::WRL::ComPtr<IDWriteRenderingParams> textRenderParams_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fmtOrigLatin_, fmtOrigCjk_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fmtTransLatin_, fmtTransCjk_;
@@ -271,6 +265,7 @@ private:
     bool animTimerRunning_ = false;
     std::chrono::steady_clock::time_point lastTick_;
     HWINEVENTHOOK fgEventHook_ = nullptr;
+    HWINEVENTHOOK moveSizeEventHook_ = nullptr;
 };
 
 } // namespace hoverdict

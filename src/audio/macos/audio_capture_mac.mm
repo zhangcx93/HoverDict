@@ -38,9 +38,11 @@ namespace hoverdict {
 
 namespace {
 
-constexpr size_t kHeartbeatSamples20Ms = (kCaptionSampleRate * 20) / 1000;
+constexpr size_t kMaxSilenceChunkSamples = (kCaptionSampleRate * 80) / 1000;
 
-void extractSampleBufferTo16kMono(CMSampleBufferRef sb, std::vector<int16_t>& outMono) {
+void extractSampleBufferTo16kMono(CMSampleBufferRef sb,
+                                  StreamingResampler16k& resampler,
+                                  std::vector<int16_t>& outMono) {
     outMono.clear();
     CMFormatDescriptionRef fmtDesc = CMSampleBufferGetFormatDescription(sb);
     if (!fmtDesc) return;
@@ -72,8 +74,8 @@ void extractSampleBufferTo16kMono(CMSampleBufferRef sb, std::vector<int16_t>& ou
 
     if (isFloat && asbd->mBitsPerChannel == 32) {
         if (!nonInterleaved && abl->mNumberBuffers >= 1 && abl->mBuffers[0].mData) {
-            downmixAndResampleFloatTo16kMono(static_cast<const float*>(abl->mBuffers[0].mData),
-                                             static_cast<size_t>(numFrames), ch, rate, outMono);
+            resampler.processFloat(static_cast<const float*>(abl->mBuffers[0].mData),
+                                   static_cast<size_t>(numFrames), ch, rate, outMono);
         } else if (nonInterleaved && abl->mNumberBuffers >= 1) {
             const uint32_t useCh = std::min<uint32_t>(abl->mNumberBuffers, 2u);
             std::vector<float> interleaved(static_cast<size_t>(numFrames) * useCh, 0.0f);
@@ -82,12 +84,12 @@ void extractSampleBufferTo16kMono(CMSampleBufferRef sb, std::vector<int16_t>& ou
                 if (!plane) continue;
                 for (CMItemCount i = 0; i < numFrames; ++i) interleaved[static_cast<size_t>(i) * useCh + c] = plane[i];
             }
-            downmixAndResampleFloatTo16kMono(interleaved.data(), static_cast<size_t>(numFrames), useCh, rate, outMono);
+            resampler.processFloat(interleaved.data(), static_cast<size_t>(numFrames), useCh, rate, outMono);
         }
     } else if (!isFloat && asbd->mBitsPerChannel == 16 && !nonInterleaved &&
                abl->mNumberBuffers >= 1 && abl->mBuffers[0].mData) {
-        downmixAndResampleInt16To16kMono(static_cast<const int16_t*>(abl->mBuffers[0].mData),
-                                         static_cast<size_t>(numFrames), ch, rate, outMono);
+        resampler.processInt16(static_cast<const int16_t*>(abl->mBuffers[0].mData),
+                               static_cast<size_t>(numFrames), ch, rate, outMono);
     }
 
     if (blockBuf) CFRelease(blockBuf);
@@ -100,8 +102,8 @@ struct AudioCaptureEngine::Impl {
     std::atomic<bool> paused{ false };
     std::atomic<uint8_t> desiredSource{ static_cast<uint8_t>(AudioCaptureSource::System) };
     std::atomic<float> meterLevel{ 0.0f };
-    std::atomic<uint64_t> lastAudioMs{ 0 };
     std::atomic<uint64_t> sessionGen{ 0 };
+    std::shared_ptr<std::atomic<bool>> aliveFlag = std::make_shared<std::atomic<bool>>(true);
 
     dispatch_queue_t audioQueue = nullptr;
     dispatch_source_t heartbeatTimer = nullptr;
@@ -109,6 +111,13 @@ struct AudioCaptureEngine::Impl {
     SCStream* scStream = nil;
     HoverDictSysAudioOutput* scOutput = nil;
     AVAudioEngine* micEngine = nil;
+    id micConfigObserver = nil;
+
+    // Owned and mutated exclusively on serial `audioQueue`:
+    StreamingResampler16k sysResampler;
+    DualStreamAudioMixer16k mixer;
+    IdleSilencePacer16k silencePacer;
+    std::vector<int16_t> mixScratch;
 
     std::mutex cbMu;
     SamplesCallback onSamples;
@@ -119,6 +128,7 @@ struct AudioCaptureEngine::Impl {
     }
 
     ~Impl() {
+        if (aliveFlag) aliveFlag->store(false, std::memory_order_release);
         stop();
     }
 
@@ -137,7 +147,7 @@ struct AudioCaptureEngine::Impl {
             return;
         }
         if (updateTimestamp) {
-            lastAudioMs.store(platform::monotonicMs(), std::memory_order_release);
+            silencePacer.onRealSamples(platform::monotonicMs());
         }
         const float rawLvl = computePcm16MeterLevel(pcm, count);
         const float prev = meterLevel.load(std::memory_order_relaxed);
@@ -153,22 +163,55 @@ struct AudioCaptureEngine::Impl {
         if (cb) cb(pcm, count, smoothed);
     }
 
+    void onStreamPacketOnQueue(const int16_t* mono, size_t count, bool isMic) {
+        if (!mono || count == 0 || !running.load(std::memory_order_acquire) ||
+            paused.load(std::memory_order_acquire)) {
+            return;
+        }
+        const bool sysOn = (scStream != nil);
+        const bool micOn = (micEngine != nil);
+        if (sysOn && micOn) {
+            const uint64_t now = platform::monotonicMs();
+            if (isMic) mixer.pushMic(mono, count, now);
+            else       mixer.pushSystem(mono, count, now);
+            mixer.drainReady(now, true, true, mixScratch);
+            if (!mixScratch.empty()) {
+                deliverPcm(mixScratch.data(), mixScratch.size(), true);
+            }
+        } else {
+            deliverPcm(mono, count, true);
+        }
+    }
+
     void teardownStreamsSync() {
         if (heartbeatTimer) {
             dispatch_source_cancel(heartbeatTimer);
             heartbeatTimer = nullptr;
+        }
+        if (micConfigObserver) {
+            [[NSNotificationCenter defaultCenter] removeObserver:micConfigObserver];
+            micConfigObserver = nil;
+        }
+        if (scOutput) {
+            scOutput.onAudioSample = nil;
+            scOutput.onStreamStopped = nil;
         }
         if (scStream) {
             SCStream* oldStream = scStream;
             scStream = nil;
             scOutput = nil;
             [oldStream stopCaptureWithCompletionHandler:^(NSError* /*err*/) {}];
+        } else {
+            scOutput = nil;
         }
         if (micEngine) {
             [micEngine.inputNode removeTapOnBus:0];
             [micEngine stop];
             micEngine = nil;
         }
+        sysResampler.reset();
+        mixer.reset();
+        silencePacer.reset(0);
     }
 
     void startStreamsOnQueue(uint64_t gen) {
@@ -183,16 +226,23 @@ struct AudioCaptureEngine::Impl {
         const bool needSys = (src == AudioCaptureSource::System || src == AudioCaptureSource::Both);
         const bool needMic = (src == AudioCaptureSource::Microphone || src == AudioCaptureSource::Both);
 
-        lastAudioMs.store(platform::monotonicMs(), std::memory_order_release);
+        silencePacer.reset(platform::monotonicMs());
+        auto alive = aliveFlag;
+        Impl* rawSelf = this;
 
         if (needSys) {
             [SCShareableContent getShareableContentExcludingDesktopWindows:YES
                                                        onScreenWindowsOnly:NO
                                                          completionHandler:^(SCShareableContent* content, NSError* err) {
-                dispatch_async(audioQueue, ^{
-                    if (gen != sessionGen.load(std::memory_order_acquire) || !running.load() || paused.load()) return;
+                if (!alive || !alive->load(std::memory_order_acquire)) return;
+                dispatch_async(rawSelf->audioQueue, ^{
+                    if (!alive->load(std::memory_order_acquire)) return;
+                    if (gen != rawSelf->sessionGen.load(std::memory_order_acquire) ||
+                        !rawSelf->running.load() || rawSelf->paused.load()) {
+                        return;
+                    }
                     if (err || !content || content.displays.count == 0) {
-                        emitError(err ? std::string(err.localizedDescription.UTF8String) : "ScreenCaptureKit audio unavailable");
+                        rawSelf->emitError(err ? std::string(err.localizedDescription.UTF8String) : "ScreenCaptureKit audio unavailable");
                         return;
                     }
                     SCDisplay* primaryDisp = content.displays.firstObject;
@@ -216,27 +266,30 @@ struct AudioCaptureEngine::Impl {
 
                     HoverDictSysAudioOutput* outDelegate = [[HoverDictSysAudioOutput alloc] init];
                     outDelegate.onAudioSample = ^(CMSampleBufferRef sb) {
+                        if (!alive->load(std::memory_order_acquire)) return;
                         std::vector<int16_t> mono;
-                        extractSampleBufferTo16kMono(sb, mono);
-                        if (!mono.empty()) deliverPcm(mono.data(), mono.size(), true);
+                        extractSampleBufferTo16kMono(sb, rawSelf->sysResampler, mono);
+                        if (!mono.empty()) rawSelf->onStreamPacketOnQueue(mono.data(), mono.size(), /*isMic=*/false);
                     };
                     outDelegate.onStreamStopped = ^(NSError* stopErr) {
-                        if (stopErr && running.load()) {
-                            emitError(std::string(stopErr.localizedDescription.UTF8String));
+                        if (!alive->load(std::memory_order_acquire)) return;
+                        if (stopErr && rawSelf->running.load()) {
+                            rawSelf->emitError(std::string(stopErr.localizedDescription.UTF8String));
                         }
                     };
 
                     SCStream* stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:outDelegate];
                     NSError* addErr = nil;
-                    if (![stream addStreamOutput:outDelegate type:SCStreamOutputTypeAudio sampleHandlerQueue:audioQueue error:&addErr]) {
-                        emitError(addErr ? std::string(addErr.localizedDescription.UTF8String) : "Failed to attach SCStream audio output");
+                    if (![stream addStreamOutput:outDelegate type:SCStreamOutputTypeAudio sampleHandlerQueue:rawSelf->audioQueue error:&addErr]) {
+                        rawSelf->emitError(addErr ? std::string(addErr.localizedDescription.UTF8String) : "Failed to attach SCStream audio output");
                         return;
                     }
-                    scOutput = outDelegate;
-                    scStream = stream;
+                    rawSelf->scOutput = outDelegate;
+                    rawSelf->scStream = stream;
                     [stream startCaptureWithCompletionHandler:^(NSError* startErr) {
-                        if (startErr && running.load()) {
-                            emitError(std::string(startErr.localizedDescription.UTF8String));
+                        if (!alive->load(std::memory_order_acquire)) return;
+                        if (startErr && rawSelf->running.load()) {
+                            rawSelf->emitError(std::string(startErr.localizedDescription.UTF8String));
                         }
                     }];
                 });
@@ -248,17 +301,18 @@ struct AudioCaptureEngine::Impl {
             AVAudioInputNode* input = eng.inputNode;
             AVAudioFormat* hwFmt = [input outputFormatForBus:0];
             if (hwFmt && hwFmt.sampleRate > 0 && hwFmt.channelCount > 0) {
+                auto micRs = std::make_shared<StreamingResampler16k>();
                 [input installTapOnBus:0
                             bufferSize:1024
                                 format:hwFmt
                                  block:^(AVAudioPCMBuffer* buffer, AVAudioTime* /*when*/) {
-                    if (!buffer || buffer.frameLength == 0) return;
+                    if (!buffer || buffer.frameLength == 0 || !alive->load(std::memory_order_acquire)) return;
                     const uint32_t rate = static_cast<uint32_t>(std::lround(buffer.format.sampleRate));
                     const uint32_t ch = buffer.format.channelCount;
                     std::vector<int16_t> mono;
                     if (buffer.floatChannelData) {
                         if (buffer.format.interleaved) {
-                            downmixAndResampleFloatTo16kMono(buffer.floatChannelData[0], buffer.frameLength, ch, rate, mono);
+                            micRs->processFloat(buffer.floatChannelData[0], buffer.frameLength, ch, rate, mono);
                         } else {
                             const uint32_t useCh = std::min<uint32_t>(ch, 2u);
                             std::vector<float> ilv(static_cast<size_t>(buffer.frameLength) * useCh);
@@ -267,20 +321,34 @@ struct AudioCaptureEngine::Impl {
                                     ilv[static_cast<size_t>(i) * useCh + c] = buffer.floatChannelData[c][i];
                                 }
                             }
-                            downmixAndResampleFloatTo16kMono(ilv.data(), buffer.frameLength, useCh, rate, mono);
+                            micRs->processFloat(ilv.data(), buffer.frameLength, useCh, rate, mono);
                         }
                     } else if (buffer.int16ChannelData && buffer.format.interleaved) {
-                        downmixAndResampleInt16To16kMono(buffer.int16ChannelData[0], buffer.frameLength, ch, rate, mono);
+                        micRs->processInt16(buffer.int16ChannelData[0], buffer.frameLength, ch, rate, mono);
                     }
                     if (!mono.empty()) {
-                        dispatch_async(audioQueue, ^{
-                            deliverPcm(mono.data(), mono.size(), true);
+                        dispatch_async(rawSelf->audioQueue, ^{
+                            if (!alive->load(std::memory_order_acquire)) return;
+                            rawSelf->onStreamPacketOnQueue(mono.data(), mono.size(), /*isMic=*/true);
                         });
                     }
                 }];
                 NSError* micErr = nil;
                 if ([eng startAndReturnError:&micErr]) {
                     micEngine = eng;
+                    micConfigObserver = [[NSNotificationCenter defaultCenter]
+                        addObserverForName:AVAudioEngineConfigurationChangeNotification
+                                    object:eng
+                                     queue:nil
+                                usingBlock:^(NSNotification* /*note*/) {
+                                    if (!alive->load(std::memory_order_acquire)) return;
+                                    if (rawSelf->running.load(std::memory_order_acquire) &&
+                                        !rawSelf->paused.load(std::memory_order_acquire) &&
+                                        gen == rawSelf->sessionGen.load(std::memory_order_acquire)) {
+                                        logInfo("macOS AVAudioEngine configuration changed — rebinding audio capture");
+                                        rawSelf->rebindAsync();
+                                    }
+                                }];
                 } else if (micErr) {
                     [input removeTapOnBus:0];
                     emitError(std::string(micErr.localizedDescription.UTF8String));
@@ -290,18 +358,25 @@ struct AudioCaptureEngine::Impl {
             }
         }
 
-        // Idle silence heartbeat so pausing Safari/IINA video immediately flushes trailing speech
+        // Exact 1.0x wall-clock idle silence heartbeat (plus Both-mode tail flush when loopback pauses)
         heartbeatTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, audioQueue);
         dispatch_source_set_timer(heartbeatTimer,
                                   dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_MSEC),
                                   20 * NSEC_PER_MSEC,
                                   5 * NSEC_PER_MSEC);
         dispatch_source_set_event_handler(heartbeatTimer, ^{
-            if (!running.load() || paused.load()) return;
+            if (!alive->load(std::memory_order_acquire) || !rawSelf->running.load() || rawSelf->paused.load()) return;
             const uint64_t now = platform::monotonicMs();
-            if (now - lastAudioMs.load(std::memory_order_acquire) >= 34ULL) {
-                static const std::vector<int16_t> kZero(kHeartbeatSamples20Ms, 0);
-                deliverPcm(kZero.data(), kZero.size(), false);
+            if (rawSelf->scStream != nil && rawSelf->micEngine != nil) {
+                rawSelf->mixer.drainReady(now, true, true, rawSelf->mixScratch);
+                if (!rawSelf->mixScratch.empty()) {
+                    rawSelf->deliverPcm(rawSelf->mixScratch.data(), rawSelf->mixScratch.size(), true);
+                    return;
+                }
+            }
+            if (size_t silN = rawSelf->silencePacer.pollSilenceSamples(now); silN > 0) {
+                static const std::vector<int16_t> kZero(kMaxSilenceChunkSamples, 0);
+                rawSelf->deliverPcm(kZero.data(), std::min(silN, kZero.size()), false);
             }
         });
         dispatch_resume(heartbeatTimer);

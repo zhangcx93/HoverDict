@@ -84,6 +84,31 @@ void SettingsWindow::startHardwareProbe() {
     });
 }
 
+void SettingsWindow::startStorageScan(bool scanModels, bool scanDictSizes) {
+    auto mb = mailbox_;
+    if (!mb || (!scanModels && !scanDictSizes)) return;
+    ModelManager* mgr = scanModels ? modelMgr_ : nullptr;
+    std::vector<std::string> pathsSnap;
+    if (scanDictSizes) {
+        pathsSnap = dictPaths();
+    }
+    asyncTasks_.spawn([mb, mgr, scanModels, scanDictSizes, pathsSnap = std::move(pathsSnap)]() {
+        AsyncMsg m;
+        m.type = AsyncMsg::Type::StorageScan;
+        m.ok = true;
+        if (scanModels && mgr) {
+            m.modelScan = settings_ui::scanModelsOnWorker(mgr, false);
+            m.hasModelScan = true;
+        }
+        if (scanDictSizes && !pathsSnap.empty() && !mb->isCancelled()) {
+            m.dictSizes = settings_ui::statDictFileSizesOnWorker(pathsSnap);
+            m.hasDictSizes = true;
+        }
+        if (mb->isCancelled()) return;
+        mb->post(std::move(m));
+    });
+}
+
 void SettingsWindow::triggerExternalAutoDetect() {
     saveExternalEditsToConfig();
     std::string curEp = trimAscii(workingCfg_.ai.externalEndpoint);
@@ -218,6 +243,48 @@ void SettingsWindow::drainAsyncMailbox() {
     bool needLayout = false;
     for (auto& m : batch) {
         switch (m.type) {
+            case AsyncMsg::Type::StorageScan:
+                if (m.hasModelScan) {
+                    installedModels_ = std::move(m.modelScan.models);
+                    totalStorageBytes_ = m.modelScan.totalStorageBytes;
+                    if (!userPickedBuiltinModel_) {
+                        selectedVisionId_ = modelMgr_ ? modelMgr_->matchActiveVisionId(workingCfg_, installedModels_)
+                                                      : workingCfg_.ai.activeVisionModelId;
+                        selectedTranslateId_ = modelMgr_ ? modelMgr_->matchActiveTranslateId(workingCfg_, installedModels_)
+                                                         : workingCfg_.ai.activeTranslateModelId;
+                        if (!selectedSpeechId_.empty()) {
+                            const auto* sm = findInstalledById(selectedSpeechId_);
+                            if (!sm || sm->role != ModelRole::SpeechRecognition) selectedSpeechId_.clear();
+                        }
+                        if (selectedVisionId_.empty()) {
+                            for (const auto& inst : installedModels_) {
+                                if (inst.hasVision()) { selectedVisionId_ = inst.id; break; }
+                            }
+                        }
+                    } else {
+                        if (!selectedVisionId_.empty() && !findInstalledById(selectedVisionId_)) selectedVisionId_.clear();
+                        if (!selectedTranslateId_.empty() && !findInstalledById(selectedTranslateId_)) selectedTranslateId_.clear();
+                        if (!selectedSpeechId_.empty() && !findInstalledById(selectedSpeechId_)) selectedSpeechId_.clear();
+                        if (selectedVisionId_.empty()) {
+                            for (const auto& inst : installedModels_) {
+                                if (inst.hasVision()) { selectedVisionId_ = inst.id; break; }
+                            }
+                        }
+                    }
+                    if (activeProvider_ == AiProvider::BuiltinLocal) applyBuiltinSelectionToWorkingConfig();
+                    invalidateDirtyCache();
+                    if (activeTab_ == Tab::AiSetup) needLayout = true;
+                }
+                if (m.hasDictSizes) {
+                    for (auto& d : dicts_) {
+                        std::string norm = d.path;
+                        std::replace(norm.begin(), norm.end(), '\\', '/');
+                        auto it = m.dictSizes.find(toLowerAscii(norm));
+                        if (it != m.dictSizes.end()) d.sizeBytes = it->second;
+                    }
+                }
+                break;
+
             case AsyncMsg::Type::HwProbe:
                 hwInv_ = std::move(m.hwInv);
                 break;
@@ -231,6 +298,7 @@ void SettingsWindow::drainAsyncMailbox() {
                     if (!m.suggestedModel.empty()) ui::setEditTextUtf8(edExtModel_, m.suggestedModel);
                     suppressEditChange_ = prev;
                     saveExternalEditsToConfig();
+                    invalidateDirtyCache();
                     needLayout = true;
                 }
                 externalStatusText_ = utf8ToWide(m.text);
@@ -269,6 +337,7 @@ void SettingsWindow::drainAsyncMailbox() {
                         footerNotice_ = trFmtW(uiLang_, StrId::SetFooterDownloadFailedFmt, utf8ToWide(dlSnap_.error));
                         footerNoticeKind_ = 3;
                     }
+                    invalidateDirtyCache();
                     needLayout = true;
                 }
                 break;
@@ -289,6 +358,7 @@ void SettingsWindow::drainAsyncMailbox() {
                         footerNotice_ = utf8ToWide(dictDlSnap_.error);
                         footerNoticeKind_ = 3;
                     }
+                    invalidateDirtyCache();
                     needLayout = true;
                 }
                 break;
@@ -313,6 +383,7 @@ void SettingsWindow::drainAsyncMailbox() {
         computeLayout();
         positionNativeEdits();
     }
+    asyncTasks_.reapFinished();
     if (!batch.empty() && hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
 }
 

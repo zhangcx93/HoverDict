@@ -83,7 +83,11 @@ bool checkStructuralAnchorIntact(const WordHighlightAnchor& anchor, const RectI&
     return true;
 }
 
-bool captureWindowPatchPrintWindow(HWND targetRootHwnd, const RectI& sampleRect, CapturedImage& outPatch) {
+namespace {
+
+bool captureWindowPatchPrintWindowImpl(HWND targetRootHwnd, const RectI& sampleRect,
+                                       CapturedImage& outPatch, ui::DibBuffer& dib,
+                                       bool allowOversizeDib) {
     if (!targetRootHwnd || !IsWindow(targetRootHwnd) || sampleRect.empty()) return false;
     RECT wr{};
     if (!GetWindowRect(targetRootHwnd, &wr)) return false;
@@ -94,9 +98,9 @@ bool captureWindowPatchPrintWindow(HWND targetRootHwnd, const RectI& sampleRect,
     int cr = std::min<int>(wr.right, sampleRect.right), cb = std::min<int>(wr.bottom, sampleRect.bottom);
     if (cr <= cl || cb <= ct) return false;
 
-    ui::DibBuffer dib;
-    if (!dib.ensure(ww, wh)) return false;
+    if (!dib.ensure(ww, wh, allowOversizeDib)) return false;
 
+    const size_t srcStride = dib.strideBytes();
     int cw = cr - cl, ch = cb - ct, ox = cl - wr.left, oy = ct - wr.top;
     auto extractPatch = [&]() -> bool {
         outPatch.width = cw; outPatch.height = ch; outPatch.screenX = cl; outPatch.screenY = ct;
@@ -104,7 +108,7 @@ bool captureWindowPatchPrintWindow(HWND targetRootHwnd, const RectI& sampleRect,
         const auto* src = static_cast<const uint8_t*>(dib.bits());
         bool allBlack = true;
         for (int y = 0; y < ch; ++y) {
-            const uint8_t* sRow = src + (static_cast<size_t>(oy + y) * ww + ox) * 4;
+            const uint8_t* sRow = src + static_cast<size_t>(oy + y) * srcStride + static_cast<size_t>(ox) * 4;
             uint8_t* dRow = outPatch.bgra.data() + static_cast<size_t>(y) * cw * 4;
             std::memcpy(dRow, sRow, static_cast<size_t>(cw) * 4);
             for (int x = 0; x < cw; ++x) {
@@ -118,11 +122,18 @@ bool captureWindowPatchPrintWindow(HWND targetRootHwnd, const RectI& sampleRect,
     BOOL prOk = PrintWindow(targetRootHwnd, dib.dc(), PW_RENDERFULLCONTENT);
     if (prOk && extractPatch()) return true;
 
-    std::memset(dib.bits(), 0, static_cast<size_t>(ww) * wh * 4);
+    std::memset(dib.bits(), 0, srcStride * static_cast<size_t>(wh));
     prOk = PrintWindow(targetRootHwnd, dib.dc(), 0);
     if (!prOk) return false;
     extractPatch();
     return true;
+}
+
+} // namespace
+
+bool captureWindowPatchPrintWindow(HWND targetRootHwnd, const RectI& sampleRect, CapturedImage& outPatch) {
+    ui::DibBuffer dib;
+    return captureWindowPatchPrintWindowImpl(targetRootHwnd, sampleRect, outPatch, dib, false);
 }
 
 void WordContentWatcher::startThread(HWND notifyHwnd, ScreenCapture* capture,
@@ -161,6 +172,7 @@ void WordContentWatcher::stopSession() {
 
 void WordContentWatcher::workerLoop() {
     ui::DibBuffer scratch;
+    ui::DibBuffer printScratch;
     uint64_t lastSessionId = 0;
     int consecutiveMisses = 0;
     bool useDxgi = false;
@@ -171,6 +183,7 @@ void WordContentWatcher::workerLoop() {
             std::unique_lock<std::mutex> lk(mu_);
             if (!job_.active) {
                 scratch.release();
+                printScratch.release();
                 cv_.wait(lk, [this]() { return shutdown_.load(std::memory_order_acquire) || job_.active; });
                 if (shutdown_.load(std::memory_order_acquire)) break;
             } else {
@@ -235,7 +248,8 @@ void WordContentWatcher::workerLoop() {
             DWORD_PTR pingRes = 0;
             CapturedImage pwPatch;
             if (SendMessageTimeoutW(job.targetRootHwnd, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, 60, &pingRes) &&
-                captureWindowPatchPrintWindow(job.targetRootHwnd, job.refSig.sampleRect, pwPatch) && pwPatch.valid()) {
+                captureWindowPatchPrintWindowImpl(job.targetRootHwnd, job.refSig.sampleRect, pwPatch, printScratch, true) &&
+                pwPatch.valid()) {
                 curSig = extractWordContentSignature(pwPatch.bgra.data(), pwPatch.width, pwPatch.height,
                                                      pwPatch.screenX, pwPatch.screenY, job.refSig.sampleRect);
                 haveSample = curSig.valid;
@@ -260,6 +274,7 @@ void WordContentWatcher::workerLoop() {
         }
     }
     scratch.release();
+    printScratch.release();
 }
 
 } // namespace hoverdict

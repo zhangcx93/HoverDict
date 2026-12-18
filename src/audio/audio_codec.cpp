@@ -155,6 +155,114 @@ void StreamingResampler16k::processInt16(const int16_t* interleaved,
     processFloat(tmp.data(), frameCount, channels, srcRate, appendOutMono16k);
 }
 
+void StreamingResampler16k::processSilence(size_t frameCount,
+                                           uint32_t srcRate,
+                                           std::vector<int16_t>& appendOutMono16k) {
+    if (frameCount == 0 || srcRate == 0) return;
+    if (srcRate == kCaptionSampleRate) {
+        appendOutMono16k.insert(appendOutMono16k.end(), frameCount, 0);
+        prevMono = 0.0f;
+        hasPrev = true;
+        srcPhase = 0.0;
+        return;
+    }
+    static constexpr float kZeroBlock[256]{};
+    size_t rem = frameCount;
+    while (rem > 0) {
+        const size_t chunk = std::min<size_t>(rem, 256);
+        processFloat(kZeroBlock, chunk, 1, srcRate, appendOutMono16k);
+        rem -= chunk;
+    }
+}
+
+size_t IdleSilencePacer16k::pollSilenceSamples(uint64_t nowMs, uint64_t idleThresholdMs) {
+    if (lastSampleClockMs == 0) {
+        lastSampleClockMs = nowMs;
+        return 0;
+    }
+    if (nowMs <= lastSampleClockMs || (nowMs - lastSampleClockMs) < idleThresholdMs) {
+        return 0;
+    }
+    uint64_t elapsedMs = nowMs - lastSampleClockMs;
+    if (elapsedMs > 80ULL) {
+        lastSampleClockMs = nowMs - 80ULL;
+        elapsedMs = 80ULL;
+    }
+    const size_t samples = static_cast<size_t>((elapsedMs * kCaptionSampleRate) / 1000ULL);
+    if (samples == 0) return 0;
+    const uint64_t emittedMs = (static_cast<uint64_t>(samples) * 1000ULL) / kCaptionSampleRate;
+    lastSampleClockMs += emittedMs;
+    return samples;
+}
+
+void DualStreamAudioMixer16k::pushSystem(const int16_t* samples, size_t count, uint64_t nowMs) {
+    if (!samples || count == 0) return;
+    sysFifo.insert(sysFifo.end(), samples, samples + count);
+    lastSysPushMs = nowMs;
+}
+
+void DualStreamAudioMixer16k::pushMic(const int16_t* samples, size_t count, uint64_t nowMs) {
+    if (!samples || count == 0) return;
+    micFifo.insert(micFifo.end(), samples, samples + count);
+    lastMicPushMs = nowMs;
+}
+
+void DualStreamAudioMixer16k::drainReady(uint64_t nowMs, bool sysActive, bool micActive,
+                                         std::vector<int16_t>& outMixed) {
+    outMixed.clear();
+    if (!sysActive && !micActive) {
+        reset();
+        return;
+    }
+    if (!micActive) {
+        outMixed.swap(sysFifo);
+        sysFifo.clear();
+        micFifo.clear();
+        return;
+    }
+    if (!sysActive) {
+        outMixed.swap(micFifo);
+        micFifo.clear();
+        sysFifo.clear();
+        return;
+    }
+
+    constexpr uint64_t kIdlePadAfterMs = 32ULL;
+    constexpr size_t kInitialIdlePadSamples = (kCaptionSampleRate * 30) / 1000; // 480 samples (30ms)
+    constexpr size_t kMaxDriftSamples = (kCaptionSampleRate * 80) / 1000;       // 1280 samples (80ms)
+    constexpr size_t kTargetDriftSamples = (kCaptionSampleRate * 40) / 1000;    // 640 samples (40ms)
+
+    const bool sysIdle = (lastSysPushMs == 0)
+        ? (micFifo.size() >= kInitialIdlePadSamples)
+        : (nowMs >= lastSysPushMs && (nowMs - lastSysPushMs) >= kIdlePadAfterMs);
+    const bool micIdle = (lastMicPushMs == 0)
+        ? (sysFifo.size() >= kInitialIdlePadSamples)
+        : (nowMs >= lastMicPushMs && (nowMs - lastMicPushMs) >= kIdlePadAfterMs);
+
+    if (sysIdle && sysFifo.size() < micFifo.size()) {
+        sysFifo.resize(micFifo.size(), 0);
+    }
+    if (micIdle && micFifo.size() < sysFifo.size()) {
+        micFifo.resize(sysFifo.size(), 0);
+    }
+
+    const size_t common = std::min(sysFifo.size(), micFifo.size());
+    if (common > 0) {
+        mixPcm16MonoStreams(sysFifo.data(), common, micFifo.data(), common, outMixed);
+        sysFifo.erase(sysFifo.begin(), sysFifo.begin() + static_cast<std::ptrdiff_t>(common));
+        micFifo.erase(micFifo.begin(), micFifo.begin() + static_cast<std::ptrdiff_t>(common));
+    }
+
+    if (sysFifo.size() > kMaxDriftSamples) {
+        sysFifo.erase(sysFifo.begin(),
+                      sysFifo.begin() + static_cast<std::ptrdiff_t>(sysFifo.size() - kTargetDriftSamples));
+    }
+    if (micFifo.size() > kMaxDriftSamples) {
+        micFifo.erase(micFifo.begin(),
+                      micFifo.begin() + static_cast<std::ptrdiff_t>(micFifo.size() - kTargetDriftSamples));
+    }
+}
+
 void downmixAndResampleFloatTo16kMono(const float* interleaved,
                                       size_t frameCount,
                                       uint32_t channels,

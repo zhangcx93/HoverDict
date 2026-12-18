@@ -39,9 +39,10 @@ struct VadChunkConfig {
 struct SpeechAudioChunk {
     std::vector<int16_t> pcm16Mono;
     uint32_t sampleRate = kCaptionSampleRate;
-    bool isContinuation = false;     // True when this chunk continues mid-utterance from an overlap cut
-    bool endedWithFullPause = false; // True when followed by >= 480ms sentence-ending silence
+    bool isContinuation = false;        // True when continuing an incomplete utterance across a pause or valley cut
+    bool endedWithFullPause = false;    // True when followed by >= 440ms sentence-ending silence
     float avgRms = 0.0f;
+    size_t leadingOverlapSamples = 0;   // Exact duplicated pre-cut samples carried from a mid-speech valley cut
 };
 
 // Pure C++17 deterministic two-tier Voice Activity Detector + Responsive Phrase Chunker.
@@ -87,6 +88,7 @@ private:
     bool inSpeech_ = false;
     bool nextIsContinuation_ = false;
     bool fastLeadInReady_ = true;
+    size_t nextLeadingOverlapSamples_ = 0;
     size_t idleSilenceFrames_ = 150;
     size_t consecutiveVoice_ = 0;
     size_t consecutiveSilence_ = 0;

@@ -21,6 +21,9 @@ public:
 
     bool captureAroundCursor(int cursorX, int cursorY, CapturedImage& outImg) override;
     bool captureRegion(const RectI& regionRect, CapturedImage& outImg) override;
+    bool captureSceneExcludingOverlays(const RectI& monitorRect,
+                                       CapturedImage& outImg,
+                                       bool maskCaptionOverlay = true) override;
     void invalidate() override;
 
     // Non-blocking DXGI Desktop Duplication check for a tiny screen patch (used by
@@ -40,7 +43,9 @@ private:
     bool captureBitBlt(const RectI& roi, CapturedImage& outImg);
     bool captureWindowFallback(int cursorX, int cursorY, const RectI& roi, CapturedImage& outImg);
     bool captureMonitorRoi(HMONITOR hMon, int focusX, int focusY,
-                           const RectI* explicitRegion, CapturedImage& outImg);
+                           const RectI* explicitRegion, CapturedImage& outImg,
+                           bool allowWindowFallback = true,
+                           bool populateCursorContext = true);
 
     std::mutex mu_;
     std::atomic<uint64_t> invalidGen_{ 0 };

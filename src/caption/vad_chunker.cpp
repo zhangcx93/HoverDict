@@ -21,6 +21,7 @@ void VadClauseChunker::reset() {
     inSpeech_ = false;
     nextIsContinuation_ = false;
     fastLeadInReady_ = true;
+    nextLeadingOverlapSamples_ = 0;
     idleSilenceFrames_ = 150;
     consecutiveVoice_ = 0;
     consecutiveSilence_ = 0;
@@ -44,6 +45,9 @@ bool VadClauseChunker::classifyFrameVoice(const int16_t* frame, size_t n, float&
     }
     outRms = static_cast<float>(std::sqrt(rawSq / static_cast<double>(n)));
     if (peak < 180 || outRms < 0.0032f) {
+        hpPrevIn_ = 0.0f;
+        hpPrevOut_ = 0.0f;
+        lpPrevOut_ = 0.0f;
         noiseFloorRms_ = std::max(0.0016f, noiseFloorRms_ * 0.992f + outRms * 0.008f);
         return false;
     }
@@ -110,6 +114,7 @@ void VadClauseChunker::emitBufferedRange(size_t frameCountToEmit,
         : 0.0f;
 
     // Require >= 260ms of genuinely audible voiced speech (meanVoicedRms >= 0.0055)
+    bool emitted = false;
     if (voicedInSlice >= cfg_.minActiveVoiceFrames && meanVoicedRms >= 0.0055f && onChunk) {
         size_t trimmedEnd = nFrames;
         while (trimmedEnd > cfg_.minActiveVoiceFrames + 7 && !activeFrames_[trimmedEnd - 1].isVoice) {
@@ -126,6 +131,7 @@ void VadClauseChunker::emitBufferedRange(size_t frameCountToEmit,
         chunk.isContinuation = nextIsContinuation_;
         chunk.endedWithFullPause = endedFullPause;
         chunk.avgRms = meanVoicedRms;
+        chunk.leadingOverlapSamples = nextLeadingOverlapSamples_;
         chunk.pcm16Mono.reserve(trimmedEnd * cfg_.frameSamples);
         for (size_t i = 0; i < trimmedEnd; ++i) {
             chunk.pcm16Mono.insert(chunk.pcm16Mono.end(),
@@ -134,12 +140,14 @@ void VadClauseChunker::emitBufferedRange(size_t frameCountToEmit,
         }
         normalizeSpeechPcm16Chunk(chunk.pcm16Mono);
         onChunk(std::move(chunk));
+        emitted = true;
         fastLeadInReady_ = endedFullPause;
         idleSilenceFrames_ = 0;
     }
 
-    if (overlapKeepFrames > 0 && nFrames <= activeFrames_.size()) {
+    if (overlapKeepFrames > 0 && nFrames <= activeFrames_.size() && emitted) {
         const size_t keepStart = (nFrames > overlapKeepFrames) ? (nFrames - overlapKeepFrames) : 0;
+        const size_t keptOverlapFrames = nFrames - keepStart;
         std::vector<FrameMeta> remaining(activeFrames_.begin() + static_cast<std::ptrdiff_t>(keepStart),
                                          activeFrames_.end());
         activeFrames_ = std::move(remaining);
@@ -150,6 +158,19 @@ void VadClauseChunker::emitBufferedRange(size_t frameCountToEmit,
         }
         inSpeech_ = !activeFrames_.empty();
         nextIsContinuation_ = nextContinuation;
+        nextLeadingOverlapSamples_ = keptOverlapFrames * cfg_.frameSamples;
+    } else if (overlapKeepFrames > 0 && nFrames < activeFrames_.size()) {
+        // Rejected low-energy noise slice: drop only the rejected prefix without carrying fake overlap
+        std::vector<FrameMeta> remaining(activeFrames_.begin() + static_cast<std::ptrdiff_t>(nFrames),
+                                         activeFrames_.end());
+        activeFrames_ = std::move(remaining);
+        activeVoiceCount_ = 0;
+        consecutiveSilence_ = 0;
+        for (const auto& fm : activeFrames_) {
+            if (fm.isVoice) ++activeVoiceCount_;
+        }
+        inSpeech_ = !activeFrames_.empty();
+        nextLeadingOverlapSamples_ = 0;
     } else {
         preRoll_.clear();
         const size_t seedStart = (activeFrames_.size() > 4) ? (activeFrames_.size() - 4) : 0;
@@ -161,7 +182,12 @@ void VadClauseChunker::emitBufferedRange(size_t frameCountToEmit,
         consecutiveVoice_ = 0;
         consecutiveSilence_ = 0;
         inSpeech_ = false;
-        nextIsContinuation_ = nextContinuation;
+        nextLeadingOverlapSamples_ = 0;
+        if (emitted) {
+            nextIsContinuation_ = nextContinuation;
+        } else if (!nextContinuation) {
+            nextIsContinuation_ = false;
+        }
     }
 }
 
@@ -180,6 +206,7 @@ void VadClauseChunker::processSingleFrame(const int16_t* frame, const ChunkEmitF
             if (idleSilenceFrames_ >= 90) { // >= 1.8s silence -> re-arm fast first-phrase lead-in
                 fastLeadInReady_ = true;
                 nextIsContinuation_ = false;
+                nextLeadingOverlapSamples_ = 0;
             }
         }
         preRoll_.push_back(std::move(meta));
@@ -226,6 +253,7 @@ void VadClauseChunker::processSingleFrame(const int16_t* frame, const ChunkEmitF
             consecutiveSilence_ = 0;
             inSpeech_ = false;
             nextIsContinuation_ = false;
+            nextLeadingOverlapSamples_ = 0;
         }
         return;
     }
@@ -255,11 +283,17 @@ void VadClauseChunker::processSingleFrame(const int16_t* frame, const ChunkEmitF
             return;
         }
         if (total >= cfg_.hardMaxFrames) {
-            const size_t searchBegin = std::min(cfg_.softMaxFrames - 10, total - 8);
-            const size_t searchEnd   = total - 4;
+            if (total < 6) {
+                emitBufferedRange(total, cfg_.overlapFrames, /*nextContinuation=*/true, /*endedFullPause=*/false, onChunk);
+                return;
+            }
+            const size_t softBack = (cfg_.softMaxFrames > 10) ? (cfg_.softMaxFrames - 10) : 1;
+            const size_t totalBack = (total > 8) ? (total - 8) : 1;
+            const size_t searchBegin = std::max<size_t>(1, std::min(softBack, totalBack));
+            const size_t searchEnd   = std::max(searchBegin, total - 4);
             size_t bestCut = total - 2;
             float lowestWindowRms = 1e9f;
-            for (size_t i = searchBegin; i <= searchEnd; ++i) {
+            for (size_t i = searchBegin; i <= searchEnd && i + 1 < total; ++i) {
                 const float wRms = activeFrames_[i - 1].rms + activeFrames_[i].rms + activeFrames_[i + 1].rms;
                 if (wRms < lowestWindowRms) {
                     lowestWindowRms = wRms;

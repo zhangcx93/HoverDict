@@ -46,5 +46,13 @@ private:
 void drawGearGlyph(ID2D1Factory* factory, ID2D1RenderTarget* rt, const RectF& btnRect,
                    bool hovered, bool windowActive, const UiPalette& pal);
 
+// Reusable titlebar CC glyph + active live dot painter shared between MainWindow and CaptionWindow.
+void drawLiveCaptionTitleGlyph(ID2D1RenderTarget* rt,
+                               ID2D1Factory* factory,
+                               const RectF& btnRect,
+                               bool liveActive,
+                               bool hovered,
+                               const UiPalette& pal);
+
 } // namespace ui
 } // namespace hoverdict

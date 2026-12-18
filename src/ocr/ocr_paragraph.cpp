@@ -66,20 +66,33 @@ bool isAbbreviationEndingAt(const std::string& s, size_t dotPos) {
     return kAbbrevs.count(tok) > 0;
 }
 
+bool isClosingQuoteOrBracketCp(uint32_t cp, uint32_t* outMatchingOpen = nullptr) {
+    uint32_t open = 0;
+    switch (cp) {
+        case '"': case '\'': case 0x00BB: case 0x201D: case 0x2019:
+            if (outMatchingOpen) *outMatchingOpen = 0;
+            return true;
+        case ')':    open = '('; break;
+        case ']':    open = '['; break;
+        case 0xFF09: open = 0xFF08; break; // （ ）
+        case 0x3011: open = 0x3010; break; // 【 】
+        case 0x300D: open = 0x300C; break; // 「 」
+        case 0x300F: open = 0x300E; break; // 『 』
+        case 0x300B: open = 0x300A; break; // 《 》
+        case 0x3009: open = 0x3008; break; // 〈 〉
+        case 0x3015: open = 0x3014; break; // 〔 〕
+        default: return false;
+    }
+    if (outMatchingOpen) *outMatchingOpen = open;
+    return true;
+}
+
 size_t skipClosingQuotesAndBrackets(const std::string& s, size_t pos) {
     while (pos < s.size()) {
-        char c = s[pos];
-        if (c == ')' || c == ']' || c == '"' || c == '\'') {
-            ++pos;
-            continue;
-        }
-        if (pos + 3 <= s.size() &&
-            (s.compare(pos, 3, "\xE2\x80\x9D") == 0 || s.compare(pos, 3, "\xE2\x80\x99") == 0 ||
-             s.compare(pos, 3, "\xEF\xBC\x89") == 0 || s.compare(pos, 3, "\xE3\x80\x91") == 0)) {
-            pos += 3;
-            continue;
-        }
-        break;
+        size_t next = pos;
+        uint32_t cp = decodeUtf8Codepoint(s, next);
+        if (!isClosingQuoteOrBracketCp(cp)) break;
+        pos = next;
     }
     return pos;
 }
@@ -550,14 +563,7 @@ void extractParagraphAndSentence(const std::vector<OcrLineBox>& lines,
                                  int bestLine, int bestWord, int cjkSpanStart, int cjkSpanEnd,
                                  bool groupedCjk, int cursorX, int cursorY,
                                  const WordExistsFn& isKnownWord, OcrHit& hit) {
-    std::vector<int> order(lines.size());
-    for (size_t i = 0; i < lines.size(); ++i) order[i] = static_cast<int>(i);
-    std::sort(order.begin(), order.end(), [&](int a, int b) {
-        int cyA = (lines[a].screenRect.top + lines[a].screenRect.bottom) / 2;
-        int cyB = (lines[b].screenRect.top + lines[b].screenRect.bottom) / 2;
-        int minH = std::max(8, std::min(lines[a].screenRect.height(), lines[b].screenRect.height()));
-        return (std::abs(cyA - cyB) > minH / 2) ? (cyA < cyB) : (lines[a].screenRect.left < lines[b].screenRect.left);
-    });
+    std::vector<int> order = sortOcrLineIndicesByReadingOrder(lines);
 
     int bestPos = 0;
     for (int i = 0; i < static_cast<int>(order.size()); ++i) if (order[i] == bestLine) { bestPos = i; break; }
@@ -761,7 +767,9 @@ void extractParagraphAndSentence(const std::vector<OcrLineBox>& lines,
             if (li == bestLine) {
                 if (groupedCjk) {
                     if (wi == cjkSpanStart) targetStart = tokStart;
-                    if (wi == cjkSpanEnd && targetStart != std::string::npos) targetLen = paragraph.size() - targetStart;
+                    if (wi == cjkSpanEnd && targetStart != std::string::npos) {
+                        setTargetSpan(targetStart, paragraph.substr(targetStart));
+                    }
                 } else if (wi == bestWord) {
                     setTargetSpan(tokStart, emitTok);
                 }
@@ -793,28 +801,23 @@ void extractParagraphAndSentence(const std::vector<OcrLineBox>& lines,
         if (tlen > 0) {
             sentEnd = i + tlen;
             while (sentEnd < paragraph.size()) {
-                if (paragraph[sentEnd] == '"' || paragraph[sentEnd] == '\'') {
-                    ++sentEnd;
+                size_t nextPos = sentEnd;
+                uint32_t openCp = 0;
+                uint32_t closeCp = decodeUtf8Codepoint(paragraph, nextPos);
+                if (!isClosingQuoteOrBracketCp(closeCp, &openCp)) break;
+                if (openCp == 0) {
+                    sentEnd = nextPos;
                     continue;
                 }
-                if (sentEnd + 3 <= paragraph.size() &&
-                    (paragraph.compare(sentEnd, 3, "\xE2\x80\x9D") == 0 ||
-                     paragraph.compare(sentEnd, 3, "\xE2\x80\x99") == 0)) {
-                    sentEnd += 3;
-                    continue;
+                int openCount = 0;
+                for (size_t k = sentStart; k < sentEnd; ) {
+                    uint32_t kcp = decodeUtf8Codepoint(paragraph, k);
+                    if (kcp == openCp) ++openCount;
+                    else if (kcp == closeCp && openCount > 0) --openCount;
                 }
-                if (paragraph[sentEnd] == ')' || paragraph[sentEnd] == ']') {
-                    const char openCh = (paragraph[sentEnd] == ')') ? '(' : '[';
-                    const char closeCh = paragraph[sentEnd];
-                    int openCount = 0;
-                    for (size_t k = sentStart; k < sentEnd; ++k) {
-                        if (paragraph[k] == openCh) ++openCount;
-                        else if (paragraph[k] == closeCh && openCount > 0) --openCount;
-                    }
-                    if (openCount > 0) {
-                        ++sentEnd;
-                        continue;
-                    }
+                if (openCount > 0) {
+                    sentEnd = nextPos;
+                    continue;
                 }
                 break;
             }
@@ -864,14 +867,14 @@ void extractParagraphAndSentence(const std::vector<OcrLineBox>& lines,
         while (newStart < targetStart && (static_cast<unsigned char>(paragraph[newStart]) & 0xC0) == 0x80) ++newStart;
         if (newStart > sentStart) {
             size_t sp = paragraph.find(' ', newStart);
-            if (sp != std::string::npos && sp < targetStart) newStart = sp + 1;
+            if (sp != std::string::npos && sp < targetStart && (sp - newStart) <= 24) newStart = sp + 1;
         }
         size_t newEnd = std::min(sentEnd, newStart + kMaxSentenceChars);
         while (newEnd > targetStart + targetLen && newEnd < paragraph.size() &&
                (static_cast<unsigned char>(paragraph[newEnd]) & 0xC0) == 0x80) --newEnd;
         if (newEnd < sentEnd) {
             size_t sp = paragraph.rfind(' ', newEnd);
-            if (sp != std::string::npos && sp > targetStart + targetLen) newEnd = sp;
+            if (sp != std::string::npos && sp > targetStart + targetLen && (newEnd - sp) <= 24) newEnd = sp;
         }
         sentStart = newStart; sentEnd = newEnd;
     }
@@ -886,14 +889,14 @@ void extractParagraphAndSentence(const std::vector<OcrLineBox>& lines,
             while (pStart < targetStart && (static_cast<unsigned char>(paragraph[pStart]) & 0xC0) == 0x80) ++pStart;
             if (pStart > 0) {
                 size_t sp = paragraph.find(' ', pStart);
-                if (sp != std::string::npos && sp < targetStart) pStart = sp + 1;
+                if (sp != std::string::npos && sp < targetStart && (sp - pStart) <= 24) pStart = sp + 1;
             }
             pEnd = std::min(paragraph.size(), pStart + kMaxParaCtx);
             while (pEnd > targetStart + targetLen && pEnd < paragraph.size() &&
                    (static_cast<unsigned char>(paragraph[pEnd]) & 0xC0) == 0x80) --pEnd;
             if (pEnd < paragraph.size()) {
                 size_t sp = paragraph.rfind(' ', pEnd);
-                if (sp != std::string::npos && sp > targetStart + targetLen) pEnd = sp;
+                if (sp != std::string::npos && sp > targetStart + targetLen && (pEnd - sp) <= 24) pEnd = sp;
             }
         }
         bool dummyBrk = false;

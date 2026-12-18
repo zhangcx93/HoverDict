@@ -1,5 +1,6 @@
 #include "app/app_services.h"
 #include "audio/tts_engine.h"
+#include "caption/caption_orchestrator.h"
 #include "capture/win/screen_capture_win.h"
 #include "common/config.h"
 #include "common/fs_utils.h"
@@ -112,6 +113,7 @@ public:
             };
             ccbs.onToggleTransparent = [this](bool transparent) {
                 cfg_.captionTransparent = transparent;
+                if (services_.caption().isActive()) services_.caption().updateConfig(cfg_);
                 persistConfigAsync();
             };
             ccbs.onChangeFontSize = [this](int fontPt) {
@@ -123,6 +125,7 @@ public:
                 cfg_.captionPosY = yPx;
                 cfg_.captionWidth = wDip;
                 cfg_.captionHeight = hDip;
+                if (services_.caption().isActive()) services_.caption().updateConfig(cfg_);
                 persistConfigAsync();
             };
             ccbs.queryLiveMeter = [this]() { return services_.caption().currentMeterLevel(); };
@@ -141,7 +144,10 @@ public:
             hotkeys_.updatePopupState(vis, card, word, isNewShow, pinned, requireEnterBeforeAutoLeave);
             historyUiGate_.setPopupVisible(vis);
             if (vis && isNewShow && captionWnd_.isVisible()) ensureOverlaysAboveCaption();
-            if (!vis) flushPendingHistoryUiIfReady();
+            if (!vis) {
+                services_.lookup().notifyPopupHidden();
+                flushPendingHistoryUiIfReady();
+            }
         });
         wordHighlight_.setHiddenCallback([this]() {
             flushPendingHistoryUiIfReady();
@@ -286,13 +292,14 @@ public:
 private:
     void postUiEvent(UiEvent ev) {
         if (shuttingDown_.load(std::memory_order_acquire)) return;
-        bool needPost = true;
+        bool needPost = false;
         {
             std::lock_guard<std::mutex> lock(uiQueueMu_);
+            needPost = uiQueue_.empty();
             if (ev.kind == UiEvent::Kind::CaptionUpdated &&
                 !uiQueue_.empty() &&
                 uiQueue_.back().kind == UiEvent::Kind::CaptionUpdated) {
-                needPost = false; // Coalesce redundant CaptionUpdated wakeups
+                // Coalesce adjacent CaptionUpdated wakeups in place
             } else {
                 uiQueue_.push_back(std::move(ev));
             }
@@ -323,13 +330,24 @@ private:
             popup_.setSpeaking(gen, speaking);
             mainWnd_.setSpeaking(gen, speaking);
         };
-        cbs.onCaptionUpdated = [this]() {
+        auto applyCaptionSnap = [this]() {
             if (captionWnd_.isVisible()) {
                 captionWnd_.applySnapshot(services_.caption().snapshot());
             }
         };
+        bool sawCaptionUpdate = false;
         for (auto& ev : batch) {
+            if (ev.kind == UiEvent::Kind::CaptionUpdated) {
+                sawCaptionUpdate = true;
+                continue;
+            }
             services_.dispatchUiEvent(std::move(ev), cfg_, cbs);
+        }
+        if (sawCaptionUpdate) {
+            cbs.onCaptionUpdated = applyCaptionSnap;
+            UiEvent capEv;
+            capEv.kind = UiEvent::Kind::CaptionUpdated;
+            services_.dispatchUiEvent(std::move(capEv), cfg_, cbs);
         }
     }
 
@@ -406,11 +424,11 @@ private:
         shuttingDown_.store(true, std::memory_order_release);
 
         hotkeys_.stop();
-        services_.shutdownCore(!isQaMode_);
-        tts_.stop();
         onboarding_.close();
         settings_.close();
         settings_.waitForBackgroundTasks();
+        services_.shutdownCore(!isQaMode_);
+        tts_.stop();
         mainWnd_.destroy();
         captionWnd_.destroy();
         regionOverlay_.destroy();
@@ -457,7 +475,12 @@ private:
                                            (newCfg.targetLanguage != cfg_.targetLanguage) ||
                                            (newCfg.sourceLanguages != cfg_.sourceLanguages) ||
                                            (newCfg.captionSource != cfg_.captionSource) ||
-                                           (newCfg.captionDisplayMode != cfg_.captionDisplayMode);
+                                           (newCfg.captionDisplayMode != cfg_.captionDisplayMode) ||
+                                           (newCfg.captionTransparent != cfg_.captionTransparent) ||
+                                           (newCfg.captionPosX != cfg_.captionPosX) ||
+                                           (newCfg.captionPosY != cfg_.captionPosY) ||
+                                           (newCfg.captionWidth != cfg_.captionWidth) ||
+                                           (newCfg.captionHeight != cfg_.captionHeight);
         const bool startupChanged = (newCfg.launchAtStartup != cfg_.launchAtStartup);
         const bool historyChanged = (newCfg.historyEnabled != cfg_.historyEnabled);
         cfg_ = newCfg;
@@ -476,18 +499,16 @@ private:
         }
         mainWnd_.updateConfig(cfg_, services_.totalLoadedEntries());
 
-        AppConfig cfgToSave = cfg_;
-        std::wstring cfgPath = configPath_;
-        bool shouldSyncStartup = startupChanged && !isQaMode_;
-        services_.bgWorker().submit([cfgPath, cfgToSave, shouldSyncStartup](const std::atomic<bool>&) {
-            saveConfig(cfgPath, cfgToSave);
-            if (shouldSyncStartup) {
+        if (!isQaMode_) services_.saveConfigAsync(configPath_, cfg_);
+        if (startupChanged && !isQaMode_) {
+            const bool launchAtStartup = cfg_.launchAtStartup;
+            services_.bgWorker().submit([launchAtStartup](const std::atomic<bool>&) {
                 std::string err;
-                if (!syncStartupRegistration(cfgToSave.launchAtStartup, true, &err)) {
+                if (!syncStartupRegistration(launchAtStartup, true, &err)) {
                     logWarn("Failed to update Windows startup registration: " + err);
                 }
-            }
-        });
+            });
+        }
         if (dictsChanged) services_.enqueueBgDictLoad(cfg_.dictionaries, false, cfg_.ttsAccent);
         if (aiChanged) startManagedAiOrProbe();
     }
@@ -519,11 +540,7 @@ private:
 
     void persistConfigAsync() {
         if (isQaMode_) return;
-        AppConfig cfgToSave = cfg_;
-        std::wstring cfgPath = configPath_;
-        services_.bgWorker().submit([cfgPath, cfgToSave](const std::atomic<bool>&) {
-            saveConfig(cfgPath, cfgToSave);
-        });
+        services_.saveConfigAsync(configPath_, cfg_);
     }
 
     void ensureOverlaysAboveCaption() {
@@ -599,6 +616,10 @@ private:
 
             case WM_POWERBROADCAST:
                 if (wParam == PBT_APMSUSPEND) {
+                    if (services_.caption().isActive() && !services_.caption().isPaused()) {
+                        services_.caption().setPaused(true, cfg_);
+                        if (captionWnd_.isVisible()) captionWnd_.applySnapshot(services_.caption().snapshot());
+                    }
                     services_.lookup().cancelActive();
                     services_.cancelMainAi();
                     popup_.hide();
@@ -625,6 +646,10 @@ private:
                 if (wParam == WTS_SESSION_UNLOCK || wParam == WTS_CONSOLE_CONNECT || wParam == WTS_REMOTE_CONNECT) {
                     resetDisplayAndHooks("Session unlock/connect detected; resetting DXGI capture, popup, and hooks");
                 } else if (wParam == WTS_SESSION_LOCK) {
+                    if (services_.caption().isActive() && !services_.caption().isPaused()) {
+                        services_.caption().setPaused(true, cfg_);
+                        if (captionWnd_.isVisible()) captionWnd_.applySnapshot(services_.caption().snapshot());
+                    }
                     services_.lookup().cancelActive();
                     popup_.hide();
                     wordHighlight_.hideImmediate();

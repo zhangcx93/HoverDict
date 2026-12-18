@@ -51,6 +51,11 @@ struct QaAppContext {
     std::function<void()> shutdown;
 };
 
+namespace qa {
+class Reporter;
+void runLiveCaptionQa(QaAppContext& ctx, Reporter& rep, const std::wstring& outDir);
+} // namespace qa
+
 int runQaSuite(QaAppContext& ctx, const std::wstring& outDir);
 
 } // namespace hoverdict

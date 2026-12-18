@@ -150,6 +150,64 @@ inline double pointToRectDistSq(int px, int py, const RectI& r) {
     return static_cast<double>(dx) * dx + static_cast<double>(dy) * dy;
 }
 
+// Strict-weak-ordered two-stage reading-order sort (top-to-bottom rows, left-to-right within each row).
+// Avoids non-transitive cyclic `(abs(cyA - cyB) <= tol ? leftA < leftB : cyA < cyB)` comparators.
+inline std::vector<int> sortOcrLineIndicesByReadingOrder(const std::vector<OcrLineBox>& lines) {
+    const int n = static_cast<int>(lines.size());
+    std::vector<int> order(n);
+    for (int i = 0; i < n; ++i) order[i] = i;
+    if (n <= 1) return order;
+
+    std::sort(order.begin(), order.end(), [&](int a, int b) {
+        const RectI& ra = lines[a].screenRect;
+        const RectI& rb = lines[b].screenRect;
+        const int cyA = (ra.top + ra.bottom) / 2;
+        const int cyB = (rb.top + rb.bottom) / 2;
+        if (cyA != cyB) return cyA < cyB;
+        if (ra.left != rb.left) return ra.left < rb.left;
+        return a < b;
+    });
+
+    size_t rowStart = 0;
+    while (rowStart < order.size()) {
+        const RectI& anchorR = lines[order[rowStart]].screenRect;
+        const int anchorCy = (anchorR.top + anchorR.bottom) / 2;
+        const int anchorH = std::max(8, anchorR.height());
+        size_t rowEnd = rowStart + 1;
+        while (rowEnd < order.size()) {
+            const RectI& curR = lines[order[rowEnd]].screenRect;
+            const int curCy = (curR.top + curR.bottom) / 2;
+            const int minH = std::min(anchorH, std::max(8, curR.height()));
+            if ((curCy - anchorCy) > minH / 2) break;
+            ++rowEnd;
+        }
+        if (rowEnd - rowStart > 1) {
+            std::sort(order.begin() + static_cast<std::ptrdiff_t>(rowStart),
+                      order.begin() + static_cast<std::ptrdiff_t>(rowEnd),
+                      [&](int a, int b) {
+                const RectI& ra = lines[a].screenRect;
+                const RectI& rb = lines[b].screenRect;
+                if (ra.left != rb.left) return ra.left < rb.left;
+                const int cyA = (ra.top + ra.bottom) / 2;
+                const int cyB = (rb.top + rb.bottom) / 2;
+                if (cyA != cyB) return cyA < cyB;
+                return a < b;
+            });
+        }
+        rowStart = rowEnd;
+    }
+    return order;
+}
+
+inline void sortOcrLinesByReadingOrder(std::vector<OcrLineBox>& lines) {
+    if (lines.size() <= 1) return;
+    std::vector<int> order = sortOcrLineIndicesByReadingOrder(lines);
+    std::vector<OcrLineBox> sorted;
+    sorted.reserve(lines.size());
+    for (int idx : order) sorted.push_back(std::move(lines[idx]));
+    lines = std::move(sorted);
+}
+
 struct SubTokenSpan {
     std::string text;
     size_t byteStart = 0, byteEnd = 0;

@@ -17,6 +17,26 @@ bool isLocalConnectionReset(bool isLocal, const HttpResponse& resp) {
     return isLocal && resp.statusCode == 0 && resp.error.find("connection reset") != std::string::npos;
 }
 
+size_t trailingIncompleteUtf8Bytes(const std::string& s) {
+    if (s.empty()) return 0;
+    size_t cont = 0;
+    while (cont < 3 && cont < s.size()) {
+        const unsigned char b = static_cast<unsigned char>(s[s.size() - 1 - cont]);
+        if ((b & 0xC0u) == 0x80u) ++cont;
+        else break;
+    }
+    if (cont == s.size() || cont >= 3) return 0;
+    const unsigned char lead = static_cast<unsigned char>(s[s.size() - 1 - cont]);
+    size_t expectedLen = 1;
+    if (lead < 0x80u) expectedLen = 1;
+    else if ((lead & 0xE0u) == 0xC0u && lead >= 0xC2u) expectedLen = 2;
+    else if ((lead & 0xF0u) == 0xE0u) expectedLen = 3;
+    else if ((lead & 0xF8u) == 0xF0u && lead <= 0xF4u) expectedLen = 4;
+    else return 0;
+    const size_t haveLen = cont + 1;
+    return (haveLen < expectedLen) ? haveLen : 0;
+}
+
 bool parseChatResponse(CloudConnectorKind kind,
                        const std::string& body,
                        std::string& outText,
@@ -241,7 +261,7 @@ ChatCallResponse executeChatCompletion(const ChatCallRequest& req) {
         if (ctx.kind == CloudConnectorKind::GeminiNative) {
             return buildGeminiNativePayload(req, ctx.caps.omitReasoningEffort, ctx.caps.omitMediaResolution,
                                             ctx.caps.omitJsonSchema, minOutputTokens,
-                                            ctx.caps.geminiPreferLowThinking).dump();
+                                            ctx.caps.geminiPreferLowThinking || req.preferLowThinking).dump();
         }
         if (ctx.kind == CloudConnectorKind::OllamaNative) {
             const bool sendThink = ctx.shouldSendOllamaThink(req.model, forceOllamaThinkOff);
@@ -249,15 +269,20 @@ ChatCallResponse executeChatCompletion(const ChatCallRequest& req) {
             return buildOllamaNativePayload(req, false, sendThink, thinkLvl,
                                             ctx.caps.omitJsonSchema, ctx.caps.omitResponseFormat, minOutputTokens).dump();
         }
+        const char* effOaiReasoning = forceOaiReasoning;
+        if (!effOaiReasoning && req.preferLowThinking &&
+            chooseDefaultReasoningEffort(req.endpoint, req.model) == "minimal") {
+            effOaiReasoning = "low";
+        }
         return buildOpenAiCompatiblePayload(req, ctx.kind, ctx.caps.omitReasoningEffort, ctx.caps.omitJsonSchema,
-                                            ctx.caps.omitResponseFormat, forceOaiReasoning, minOutputTokens).dump();
+                                            ctx.caps.omitResponseFormat, effOaiReasoning, minOutputTokens).dump();
     };
 
     const bool canRetryTransient = (!ctx.isLocal || req.allowLocalTransientRetry);
     const int totalBudgetMs = std::max(1000, req.timeoutMs);
     const uint64_t overallDeadline = platform::monotonicMs() + static_cast<uint64_t>(totalBudgetMs);
     const bool hasAud = (req.audioBytes && !req.audioBytes->empty());
-    const bool canHedge = canRetryTransient && totalBudgetMs >= 3500;
+    const bool canHedge = req.allowHedge && canRetryTransient && totalBudgetMs >= 3500;
 
     std::string bodyStr = buildBody();
     HttpResponse resp;
@@ -417,6 +442,11 @@ void ThinkTagStreamFilter::feed(const std::string& in, const std::function<void(
         }
     }
 
+    if (!utf8Carry_.empty()) {
+        out.insert(0, utf8Carry_);
+        utf8Carry_.clear();
+    }
+
     if (skipLeadingWs_ && !out.empty()) {
         size_t firstNonWs = 0;
         while (firstNonWs < out.size() &&
@@ -428,17 +458,24 @@ void ThinkTagStreamFilter::feed(const std::string& in, const std::function<void(
         if (!out.empty()) skipLeadingWs_ = false;
     }
 
+    if (const size_t hold = trailingIncompleteUtf8Bytes(out); hold > 0) {
+        utf8Carry_.assign(out.data() + (out.size() - hold), hold);
+        out.erase(out.size() - hold);
+    }
+
     if (!out.empty() && emit) emit(out);
 }
 
 void ThinkTagStreamFilter::flush(const std::function<void(const std::string&)>& emit) {
+    std::string tail = std::move(utf8Carry_);
+    utf8Carry_.clear();
     if (!inThink_ && !pending_.empty()) {
+        tail += pending_;
+    }
+    pending_.clear();
+    if (!tail.empty()) {
         skipLeadingWs_ = false;
-        std::string tail = std::move(pending_);
-        pending_.clear();
         if (emit) emit(tail);
-    } else {
-        pending_.clear();
     }
 }
 
@@ -601,7 +638,8 @@ ChatCallResponse executeChatCompletionStream(const ChatCallRequest& req,
     auto buildBody = [&]() -> std::string {
         if (ctx.kind == CloudConnectorKind::GeminiNative) {
             return buildGeminiNativePayload(req, ctx.caps.omitReasoningEffort, ctx.caps.omitMediaResolution,
-                                            ctx.caps.omitJsonSchema, minOutputTokens, ctx.caps.geminiPreferLowThinking).dump();
+                                            ctx.caps.omitJsonSchema, minOutputTokens,
+                                            ctx.caps.geminiPreferLowThinking || req.preferLowThinking).dump();
         }
         if (ctx.kind == CloudConnectorKind::OllamaNative) {
             const bool sendThink = ctx.shouldSendOllamaThink(req.model);
@@ -661,7 +699,7 @@ ChatCallResponse executeChatCompletionStream(const ChatCallRequest& req,
 
     const bool canRetryTransient = (!ctx.isLocal || req.allowLocalTransientRetry);
     const bool hasAud = (req.audioBytes && !req.audioBytes->empty());
-    const bool canHedge = canRetryTransient && budgetMs >= 3500;
+    const bool canHedge = req.allowHedge && canRetryTransient && budgetMs >= 3500;
 
     if (canHedge) {
         HedgeCallParams hp{

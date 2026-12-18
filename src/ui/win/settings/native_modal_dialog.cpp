@@ -188,7 +188,7 @@ void NativeModalDialogBase::paintToDC(HDC dc) {
     GetClientRect(hwnd_, &rc);
     int wPx = rc.right - rc.left;
     int hPx = rc.bottom - rc.top;
-    if (wPx <= 0 || hPx <= 0 || !surface_.beginDraw(wPx, hPx, dpiScale_)) return;
+    if (wPx <= 0 || hPx <= 0 || !surface_.beginDraw(wPx, hPx, dpiScale_, false, nullptr, true)) return;
 
     const auto pal = ui::getPalette(dark_);
     surface_.rt()->Clear(pal.canvasBg);

@@ -24,7 +24,9 @@
 #endif
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -307,6 +309,60 @@ void testNonBlockingUiSourceInvariants() {
 
     checkRules(uiWinFiles, winUiRules, std::size(winUiRules), "Win32 UI non-blocking");
 
+    // Ban hardcoded <50ms SetTimer(..., <literal_ms>, ...) animation framerate caps in src/ui/win/
+    // (all animation/drag pacers must use VsyncFramePacer with 1000 / refreshHz() fallback).
+    for (const auto& path : uiWinFiles) {
+        std::ifstream f(path, std::ios::binary);
+        if (!f.good()) continue;
+        std::string code = stripCppComments(std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>()));
+        std::string baseName = pathToUtf8(path.filename());
+        size_t pos = 0;
+        while ((pos = code.find("SetTimer(", pos)) != std::string::npos) {
+            pos += 9;
+            int depth = 1, commaIdx = 0;
+            std::string thirdArg;
+            for (size_t i = pos; i < code.size() && depth > 0; ++i) {
+                char c = code[i];
+                if (c == '(') ++depth;
+                else if (c == ')') --depth;
+                else if (c == ',' && depth == 1) ++commaIdx;
+                else if (depth == 1 && commaIdx == 2) thirdArg.push_back(c);
+            }
+            std::string trimmed = trimAscii(thirdArg);
+            if (!trimmed.empty() && std::isdigit(static_cast<unsigned char>(trimmed[0]))) {
+                long msVal = std::strtol(trimmed.c_str(), nullptr, 10);
+                if (msVal > 0 && msVal < 50) {
+                    std::cerr << "[FAIL] Win32 UI native-Hz invariant violated in " << baseName
+                              << ": hardcoded SetTimer interval " << msVal
+                              << "ms (<50ms animation cap; use VsyncFramePacer + 1000 / refreshHz() fallback)\n";
+                    ++gFailures;
+                }
+            }
+        }
+    }
+
+    // Ban hardcoded 60Hz NSTimer / 16.6ms animation framerate caps in src/ui/macos/
+    // (all macOS UI animations must use macui::MacDisplayFramePacer).
+    std::vector<std::filesystem::path> macUiFiles;
+    collectSourceFilesRecursive(srcRoot / "ui" / "macos", macUiFiles, false, false, /*includeObjCpp=*/true);
+    EXPECT_TRUE(macUiFiles.size() >= 8);
+    const Rule macUiRules[] = {
+        { "1.0 / 60.0",   nullptr, "Hardcoded 60Hz NSTimer caps are forbidden in src/ui/macos/; use macui::MacDisplayFramePacer" },
+        { "1.0/60.0",     nullptr, "Hardcoded 60Hz NSTimer caps are forbidden in src/ui/macos/; use macui::MacDisplayFramePacer" },
+        { "1.0f / 60.0f", nullptr, "Hardcoded 60Hz timer caps are forbidden in src/ui/macos/; use macui::MacDisplayFramePacer" },
+        { "0.016",        nullptr, "Hardcoded ~16.6ms (60Hz) timer intervals are forbidden in src/ui/macos/; use macui::MacDisplayFramePacer" },
+    };
+    checkRules(macUiFiles, macUiRules, std::size(macUiRules), "macOS UI native-Hz");
+
+    std::vector<std::filesystem::path> nonMacUiFiles;
+    collectSourceFilesRecursive(srcRoot / "ui", nonMacUiFiles, /*skipPlatformSubdirs=*/false, /*skipMacosDir=*/true);
+    EXPECT_TRUE(nonMacUiFiles.size() >= 18);
+    const Rule uiDiskRules[] = {
+        { "scanInstalledModels(", "settings_widgets.cpp", "Model directory scans must run off the UI thread via settings_ui::scanModelsOnWorker" },
+        { "findInstalledPath(",   nullptr,                "Synchronous dictionary path probes are forbidden in src/ui/; use single-pass worker discovery" },
+    };
+    checkRules(nonMacUiFiles, uiDiskRules, std::size(uiDiskRules), "UI zero-sync-disk-scan");
+
     std::vector<std::filesystem::path> allUiFiles;
     collectSourceFilesRecursive(srcRoot / "ui", allUiFiles, false, false, true);
     EXPECT_TRUE(allUiFiles.size() >= 20);
@@ -456,6 +512,27 @@ void testStructuralCodebaseInvariants() {
     for (const auto& key : declaredKeys) {
         if (usedKeys.find(key) == usedKeys.end()) {
             std::cerr << "[FAIL] Dead i18n key in src/common/i18n_en.inc (0 callers): StrId::" << key << "\n";
+            ++gFailures;
+        }
+    }
+
+    // 3. Module encapsulation: ai/ai_internal.h is strictly private to src/ai/ (must not leak into other src/ modules).
+    std::vector<std::filesystem::path> allSrcFiles;
+    collectSourceFilesRecursive(srcRoot, allSrcFiles, false, false, /*includeObjCpp=*/true);
+    const std::filesystem::path aiDirNorm = (srcRoot / "ai").lexically_normal();
+    const std::string aiPrefix = toLowerAscii(pathToUtf8(aiDirNorm));
+    for (const auto& path : allSrcFiles) {
+        std::string normStr = toLowerAscii(pathToUtf8(path.lexically_normal()));
+        bool inAiDir = (normStr.size() > aiPrefix.size() &&
+                        normStr.compare(0, aiPrefix.size(), aiPrefix) == 0 &&
+                        (normStr[aiPrefix.size()] == '/' || normStr[aiPrefix.size()] == '\\'));
+        if (inAiDir) continue;
+        std::ifstream f(path, std::ios::binary);
+        if (!f.good()) continue;
+        std::string code = stripCppComments(std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>()));
+        if (code.find("ai/ai_internal.h") != std::string::npos || code.find("ai\\ai_internal.h") != std::string::npos) {
+            std::cerr << "[FAIL] Module encapsulation violated in " << pathToUtf8(path)
+                      << ": forbidden include of private header 'ai/ai_internal.h' outside src/ai/\n";
             ++gFailures;
         }
     }
@@ -1445,7 +1522,10 @@ void testLlmFallbackWordLocatorAndHighlightUpdate() {
         if (msgWnd) {
             platform::win32::VsyncFramePacer pacer;
             EXPECT_TRUE(pacer.start(msgWnd, kTestVsyncMsg));
+            pacer.updateTargetMonitor(msgWnd);
+            EXPECT_TRUE(pacer.refreshHz() >= 30 && pacer.refreshHz() <= 500);
             pacer.updateTargetMonitorAt({ 0, 0 });
+            EXPECT_TRUE(pacer.refreshHz() >= 30 && pacer.refreshHz() <= 500);
             EXPECT_TRUE(!pacer.isActive());
 
             // Single-frame request while inactive delivers exactly one coalesced VBlank tick
@@ -1463,6 +1543,45 @@ void testLlmFallbackWordLocatorAndHighlightUpdate() {
                 if (singleTicks == 0) Sleep(2);
             }
             EXPECT_EQ(singleTicks, 1);
+
+            // Single-frame request arriving while a previous tick is still in-flight (unacknowledged)
+            // across a VBlank boundary must be preserved and delivered once acknowledgeTick() fires.
+            pacer.requestSingleFrame();
+            bool gotFirstInFlight = false;
+            const uint64_t tIn0 = GetTickCount64();
+            while (GetTickCount64() - tIn0 < 500ULL && !gotFirstInFlight) {
+                MSG m{};
+                while (PeekMessageW(&m, msgWnd, 0, 0, PM_REMOVE)) {
+                    if (m.message == kTestVsyncMsg) {
+                        gotFirstInFlight = true; // Intentionally delay acknowledgeTick()!
+                    }
+                }
+                if (!gotFirstInFlight) Sleep(2);
+            }
+            EXPECT_TRUE(gotFirstInFlight);
+
+            pacer.requestSingleFrame();
+            Sleep(30); // Span >1 VBlank while tickQueued is still true
+            pacer.acknowledgeTick();
+
+            int followUpTicks = 0;
+            const uint64_t tIn1 = GetTickCount64();
+            while (GetTickCount64() - tIn1 < 500ULL && followUpTicks == 0) {
+                MSG m{};
+                while (PeekMessageW(&m, msgWnd, 0, 0, PM_REMOVE)) {
+                    if (m.message == kTestVsyncMsg) {
+                        pacer.acknowledgeTick();
+                        ++followUpTicks;
+                    }
+                }
+                if (followUpTicks == 0) Sleep(2);
+            }
+            EXPECT_EQ(followUpTicks, 1);
+
+            EXPECT_TRUE(platform::win32::isHoverDictOverlayClass(L"HoverDict_LiveCaptionWnd"));
+            EXPECT_TRUE(platform::win32::isHoverDictOverlayClass(L"HoverDict_RegionBoxWnd"));
+            EXPECT_TRUE(platform::win32::isHoverDictOverlayClass(L"HoverDict_SnipHintWnd"));
+            EXPECT_TRUE(platform::win32::isHoverDictOverlayClass(L"HoverDict_SnipVeilWnd"));
 
             // Continuous active pacing delivers sequential VBlank ticks cleanly
             pacer.setActive(true);

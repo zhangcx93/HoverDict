@@ -301,10 +301,7 @@ std::vector<OcrLineBox> runVisionLines(const CapturedImage& img, const OcrPickup
         }
     }
 
-    std::sort(lines.begin(), lines.end(), [](const OcrLineBox& a, const OcrLineBox& b) {
-        if (std::abs(a.screenRect.top - b.screenRect.top) > 6) return a.screenRect.top < b.screenRect.top;
-        return a.screenRect.left < b.screenRect.left;
-    });
+    ocr_detail::sortOcrLinesByReadingOrder(lines);
     return lines;
 }
 

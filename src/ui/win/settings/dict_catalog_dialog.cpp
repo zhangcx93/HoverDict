@@ -81,10 +81,10 @@ bool DictCatalogDialog::show(HINSTANCE hInst,
     catalogLoading_ = true;
     liveCatalogLoaded_ = false;
     dlSnap_ = downloader_ ? downloader_->downloadState() : DictDownloadSnapshot{};
+    mailbox_ = std::make_shared<settings_ui::AsyncMailbox<AsyncMsg>>(WM_APP_MODAL_DIALOG_ASYNC);
     refreshInstalledSpecs();
     rebuildFilteredList();
 
-    mailbox_ = std::make_shared<settings_ui::AsyncMailbox<AsyncMsg>>(WM_APP_MODAL_DIALOG_ASYNC);
     std::wstring dlgTitle = trW(uiLang, StrId::DlgDictTitle);
     bool ok = createModalWindow(hInst, owner, L"HoverDict_DictCatalogDlg", dlgTitle.c_str(),
                                 716.0f, 598.0f, dark, uiLang, std::move(onClosed));
@@ -94,7 +94,7 @@ bool DictCatalogDialog::show(HINSTANCE hInst,
             if (dictObsToken_ != 0) downloader_->removeProgressObserver(dictObsToken_);
             auto mb = mailbox_;
             dictObsToken_ = downloader_->addProgressObserver([mb](const DictDownloadSnapshot& snap) {
-                AsyncMsg m{ AsyncMsg::Type::DownloadUpdate, snap.ok, {}, snap };
+                AsyncMsg m{ AsyncMsg::Type::DownloadUpdate, snap.ok, {}, {}, snap };
                 mb->postCoalesced(std::move(m), [&](const AsyncMsg& prev) {
                     return prev.type == AsyncMsg::Type::DownloadUpdate && prev.dlSnap.active && snap.active;
                 });
@@ -108,12 +108,19 @@ bool DictCatalogDialog::show(HINSTANCE hInst,
 void DictCatalogDialog::startLiveCatalogFetch() {
     auto mb = mailbox_;
     if (!mb) return;
-    asyncTasks_.spawn([mb]() {
+    DictDownloader* dl = downloader_;
+    std::vector<std::string> existingSnap = existingDicts_;
+    asyncTasks_.spawn([mb, dl, existingSnap = std::move(existingSnap)]() {
         std::vector<OfficialDictSpec> merged;
         std::string err;
         bool ok = fetchLiveFreeDictCatalog(merged, err, mb->cancelFlag());
         if (mb->isCancelled()) return;
-        mb->post({ AsyncMsg::Type::CatalogLoaded, ok, std::move(merged), {} });
+        std::unordered_set<std::string> instIds;
+        if (!merged.empty()) {
+            instIds = settings_ui::scanInstalledDictsOnWorker(dl, merged, existingSnap).installedSpecIds;
+        }
+        if (mb->isCancelled()) return;
+        mb->post({ AsyncMsg::Type::CatalogLoaded, ok, std::move(merged), std::move(instIds), {} });
     });
 }
 
@@ -127,17 +134,26 @@ void DictCatalogDialog::refreshInstalledSpecs() {
         normExisting.push_back(std::move(dn));
     }
     for (const auto& spec : fullCatalog_) {
-        bool inst = (downloader_ && !downloader_->findInstalledPath(spec).empty());
-        if (!inst) {
-            std::string hintLow = toLowerAscii(spec.installedHintRelPath);
-            if (!hintLow.empty()) {
-                for (const auto& dn : normExisting) {
-                    if (dn.find(hintLow) != std::string::npos) { inst = true; break; }
+        std::string hintLow = toLowerAscii(spec.installedHintRelPath);
+        if (!hintLow.empty()) {
+            for (const auto& dn : normExisting) {
+                if (dn.find(hintLow) != std::string::npos) {
+                    installedSpecIds_.insert(spec.id);
+                    break;
                 }
             }
         }
-        if (inst) installedSpecIds_.insert(spec.id);
     }
+    auto mb = mailbox_;
+    if (!mb || !downloader_) return;
+    DictDownloader* dl = downloader_;
+    std::vector<OfficialDictSpec> catSnap = fullCatalog_;
+    std::vector<std::string> existingSnap = existingDicts_;
+    asyncTasks_.spawn([mb, dl, catSnap = std::move(catSnap), existingSnap = std::move(existingSnap)]() {
+        auto res = settings_ui::scanInstalledDictsOnWorker(dl, catSnap, existingSnap);
+        if (mb->isCancelled()) return;
+        mb->post({ AsyncMsg::Type::InstalledSpecsScanned, true, {}, std::move(res.installedSpecIds), {} });
+    });
 }
 
 bool DictCatalogDialog::isSpecInstalled(const OfficialDictSpec& spec) const {
@@ -513,9 +529,12 @@ void DictCatalogDialog::onAsyncWake() {
             if (!m.catalog.empty()) {
                 fullCatalog_ = std::move(m.catalog);
                 liveCatalogLoaded_ = m.ok;
-                refreshInstalledSpecs();
+                installedSpecIds_ = std::move(m.installedIds);
                 rebuildFilteredList();
             }
+            needLayout = true;
+        } else if (m.type == AsyncMsg::Type::InstalledSpecsScanned) {
+            for (const auto& id : m.installedIds) installedSpecIds_.insert(id);
             needLayout = true;
         } else if (m.type == AsyncMsg::Type::DownloadUpdate) {
             bool wasActive = dlSnap_.active;
@@ -542,6 +561,7 @@ void DictCatalogDialog::onAsyncWake() {
         onComputeLayout();
         onPositionEdits();
     }
+    asyncTasks_.reapFinished();
     if (!batch.empty() && hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
 }
 

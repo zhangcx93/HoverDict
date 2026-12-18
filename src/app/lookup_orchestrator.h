@@ -50,6 +50,7 @@ public:
     void onHoldTriggeredAt(int cursorX, int cursorY);
     void startParagraphTranslate(const RectI& regionRect);
     void onPopupDismissed(bool isEscape);
+    void notifyPopupHidden();
 
     void handleOfflineReady(std::unique_ptr<OfflinePayload> off);
     void handleLookupMissed(uint64_t reqId, bool captureFailed);

@@ -93,3 +93,5 @@ void testLookupHistoryAndFullExpandModel();
 void testSmartCloudPipelineAndTts();
 void testLiveCaptionPipelineAndLayout();
 void testRealtimeStreamingCaptionPipeline();
+void testCaptionContextWarmupAndVisualAccumulation();
+void testCaptionUiPresentationAndAnimation();

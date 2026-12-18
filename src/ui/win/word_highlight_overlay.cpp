@@ -49,12 +49,15 @@ bool WordHighlightOverlay::create(HINSTANCE hInst, ScreenCapture* capture) {
         logWarn("WordHighlightOverlay: WDA_EXCLUDEFROMCAPTURE unavailable; using structural watch fallback");
     }
 
+    vsyncReady_ = vsyncPacer_.start(hwnd_, WM_APP_HIGHLIGHT_VSYNC);
     watcher_.startThread(hwnd_, capture, WM_APP_HIGHLIGHT_CONTENT_LOST, WM_APP_HIGHLIGHT_SAMPLE_LOCAL);
     return true;
 }
 
 void WordHighlightOverlay::destroy() {
     stopAnimTimer();
+    vsyncPacer_.shutdown();
+    vsyncReady_ = false;
     stopWatchTimer();
     watcher_.shutdown();
     renderer_.releaseAll();
@@ -91,6 +94,7 @@ void WordHighlightOverlay::showWord(uint64_t requestId, const RectI& wordRect, u
     renderer_.rebuildGeometries(spec_);
     if (!renderer_.ensureReady(spec_.surfaceWidthPx, spec_.surfaceHeightPx)) return;
 
+    vsyncPacer_.updateTargetMonitorAt({ spec_.surfaceLeftPx, spec_.surfaceTopPx });
     SetWindowPos(hwnd_, HWND_TOPMOST, spec_.surfaceLeftPx, spec_.surfaceTopPx,
                  spec_.surfaceWidthPx, spec_.surfaceHeightPx, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     renderFrame();
@@ -177,10 +181,25 @@ bool WordHighlightOverlay::saveCompositeOnImagePng(const std::wstring& path, con
 }
 
 void WordHighlightOverlay::startAnimTimer() {
-    if (!animTimerRunning_ && hwnd_) { SetTimer(hwnd_, kAnimTimerId, 8, nullptr); animTimerRunning_ = true; }
+    if (!animTimerRunning_ && hwnd_) {
+        if (vsyncReady_) {
+            vsyncPacer_.setActive(true);
+        } else {
+            const UINT fbMs = static_cast<UINT>(std::max(1, 1000 / std::max(30, vsyncPacer_.refreshHz())));
+            SetTimer(hwnd_, kAnimTimerId, fbMs, nullptr);
+        }
+        animTimerRunning_ = true;
+    }
 }
 void WordHighlightOverlay::stopAnimTimer() {
-    if (animTimerRunning_ && hwnd_) { KillTimer(hwnd_, kAnimTimerId); animTimerRunning_ = false; }
+    if (animTimerRunning_ && hwnd_) {
+        if (vsyncReady_) {
+            vsyncPacer_.setActive(false);
+        } else {
+            KillTimer(hwnd_, kAnimTimerId);
+        }
+        animTimerRunning_ = false;
+    }
 }
 void WordHighlightOverlay::startWatchTimer() {
     if (!watchTimerRunning_ && hwnd_) { SetTimer(hwnd_, kWatchTimerId, 75, nullptr); watchTimerRunning_ = true; }
@@ -277,6 +296,10 @@ LRESULT WordHighlightOverlay::handleMessage(UINT msg, WPARAM wParam, LPARAM lPar
             if (wParam == kAnimTimerId)  { tickAnimation(); return 0; }
             if (wParam == kWatchTimerId) { tickStructuralWatch(); return 0; }
             break;
+        case WM_APP_HIGHLIGHT_VSYNC:
+            vsyncPacer_.acknowledgeTick();
+            tickAnimation();
+            return 0;
         case WM_APP_HIGHLIGHT_CONTENT_LOST: onContentLost(static_cast<uint64_t>(wParam)); return 0;
         case WM_APP_HIGHLIGHT_SAMPLE_LOCAL: sampleSameProcessFallbackOnUiThread(static_cast<uint64_t>(wParam)); return 0;
         default: break;

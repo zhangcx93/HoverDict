@@ -13,7 +13,11 @@ namespace win32 {
 inline bool isHoverDictOverlayClass(const wchar_t* cls) {
     return cls && (wcscmp(cls, L"HoverDict_PopupCardWnd") == 0 ||
                    wcscmp(cls, L"HoverDict_WordHighlightWnd") == 0 ||
-                   wcscmp(cls, L"HoverDict_ControllerWnd") == 0);
+                   wcscmp(cls, L"HoverDict_ControllerWnd") == 0 ||
+                   wcscmp(cls, L"HoverDict_LiveCaptionWnd") == 0 ||
+                   wcscmp(cls, L"HoverDict_RegionBoxWnd") == 0 ||
+                   wcscmp(cls, L"HoverDict_SnipHintWnd") == 0 ||
+                   wcscmp(cls, L"HoverDict_SnipVeilWnd") == 0);
 }
 
 inline bool isHoverDictOverlayWindow(HWND hwnd) {
@@ -41,6 +45,49 @@ inline bool isDesktopOrTaskbarClass(const wchar_t* cls) {
                    wcscmp(cls, L"Shell_TrayWnd") == 0 || wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0 ||
                    wcscmp(cls, L"NotifyIconOverflowWindow") == 0 ||
                    wcscmp(cls, L"TopLevelWindowForOverflowXamlIsland") == 0);
+}
+
+// Returns true when a system or third-party screenshot/snip overlay currently owns the foreground
+// so HoverDict never fights it for topmost Z-order or captures its dimmed freeze-frame veil.
+inline bool isSystemScreenshotForeground() {
+    HWND fg = GetForegroundWindow();
+    if (!fg) return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(fg, &pid);
+    if (pid == 0 || pid == GetCurrentProcessId()) return false;
+
+    struct CachedFgProbe {
+        HWND hwnd = nullptr;
+        DWORD pid = 0;
+        bool matched = false;
+    };
+    thread_local CachedFgProbe sCache{};
+    if (sCache.hwnd == fg && sCache.pid == pid) return sCache.matched;
+
+    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!hProc) {
+        sCache = { fg, pid, false };
+        return false;
+    }
+    wchar_t pathBuf[MAX_PATH * 2]{};
+    DWORD len = static_cast<DWORD>(std::size(pathBuf));
+    bool matched = false;
+    if (QueryFullProcessImageNameW(hProc, 0, pathBuf, &len) && len > 0) {
+        const wchar_t* base = pathBuf;
+        for (DWORD i = 0; i < len; ++i) {
+            if (pathBuf[i] == L'\\' || pathBuf[i] == L'/') base = pathBuf + i + 1;
+        }
+        static constexpr const wchar_t* kSnipTools[] = {
+            L"ScreenClippingHost.exe", L"SnippingTool.exe", L"Snipaste.exe",
+            L"PixPin.exe", L"ShareX.exe", L"Flameshot.exe", L"Greenshot.exe"
+        };
+        for (const wchar_t* name : kSnipTools) {
+            if (_wcsicmp(base, name) == 0) { matched = true; break; }
+        }
+    }
+    CloseHandle(hProc);
+    sCache = { fg, pid, matched };
+    return matched;
 }
 
 inline HWND findWindowBelowHoverDict(HWND startRoot, POINT pt,
@@ -124,11 +171,16 @@ public:
     bool isActive() const;
     void requestSingleFrame();
     void acknowledgeTick();
+    void updateTargetMonitor(HWND hwnd);
     void updateTargetMonitorAt(POINT ptScreen);
+    int refreshHz() const { return cachedHz_; }
 
 private:
+    void applyTargetMonitor(HMONITOR hMon);
+
     struct State;
     State* state_ = nullptr;
+    int cachedHz_ = 60;
 };
 
 } // namespace win32

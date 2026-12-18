@@ -12,6 +12,7 @@
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
+#import <QuartzCore/QuartzCore.h>
 
 #include <algorithm>
 #include <cmath>
@@ -45,6 +46,7 @@ struct TextBoxLayout {
     NSLayoutManager* layoutManager = nil;
     NSTextContainer* container = nil;
     NSString* nsText = nil;
+    NSColor* currentColor = nil;
     std::string utf8Text;
     CGSize size = CGSizeZero;
     CGFloat fontSize = 13.2;
@@ -54,6 +56,7 @@ struct TextBoxLayout {
         layoutManager = nil;
         container = nil;
         nsText = nil;
+        currentColor = nil;
         utf8Text.clear();
         size = CGSizeZero;
     }
@@ -79,6 +82,7 @@ struct TextBoxLayout {
             NSParagraphStyleAttributeName : ps
         };
         storage = [[NSTextStorage alloc] initWithString:nsText attributes:attrs];
+        currentColor = color;
         layoutManager = [[NSLayoutManager alloc] init];
         container = [[NSTextContainer alloc] initWithContainerSize:NSMakeSize(std::max<CGFloat>(20.0, maxWidth),
                                                                               singleLineTruncate ? (font.pointSize * 1.8) : 100000.0)];
@@ -107,11 +111,15 @@ struct TextBoxLayout {
         size = NSMakeSize(std::ceil(used.size.width), std::ceil(used.size.height));
     }
 
-    void drawAt(NSPoint pt, NSColor* colorOverride = nil) const {
+    void setColor(NSColor* col) {
+        if (!valid() || !col) return;
+        if (currentColor && [currentColor isEqual:col]) return;
+        [storage addAttribute:NSForegroundColorAttributeName value:col range:NSMakeRange(0, storage.length)];
+        currentColor = col;
+    }
+
+    void drawAt(NSPoint pt) const {
         if (!valid()) return;
-        if (colorOverride) {
-            [storage addAttribute:NSForegroundColorAttributeName value:colorOverride range:NSMakeRange(0, storage.length)];
-        }
         NSRange gr = [layoutManager glyphRangeForTextContainer:container];
         [layoutManager drawGlyphsForGlyphRange:gr atPoint:pt];
     }
@@ -259,7 +267,7 @@ struct MacPopupPresenter::Impl {
     HoverDictPopupBodyView* bodyView = nil;
     HoverDictPopupShimmerView* shimmerView = nil;
     HoverDictPopupScrollObserver* scrollObserver = nil;
-    NSTimer* animTimer = nil;
+    macui::MacDisplayFramePacer animPacer;
 
     MacPopupPresenter::SpeakCallback onSpeak;
     MacPopupPresenter::StopSpeakCallback onStopSpeak;
@@ -311,13 +319,14 @@ struct MacPopupPresenter::Impl {
     CGFloat currentCardH = 140.0;
     CGFloat animStartH = 140.0;
     CGFloat animTargetH = 140.0;
-    uint64_t animStartMs = 0;
+    CFTimeInterval animStartSec = 0.0;
     bool heightAnimating = false;
+    bool streamingHeightLerp = false;
     float aiRevealProgress = 1.0f;
-    uint64_t aiRevealStartMs = 0;
+    CFTimeInterval aiRevealStartSec = 0.0;
     float shimmerPhase = 0.0f;
     float speakPulse = 0.0f;
-    uint64_t lastTickMs = 0;
+    CFTimeInterval lastTickSec = 0.0;
 
     // Sticky header + native scrollable body metrics
     CGFloat stickyHeaderH = 56.0;
@@ -557,18 +566,17 @@ struct MacPopupPresenter::Impl {
     }
 
     void ensureAnimTimer() {
-        const bool needTimer = visible && (heightAnimating || aiPending || aiRevealProgress < 0.999f ||
-                                           speaker.speaking || copiedToastActive);
-        if (needTimer && !animTimer) {
-            lastTickMs = platform::monotonicMs();
-            Impl* self = this;
-            animTimer = [NSTimer scheduledTimerWithTimeInterval:(1.0 / 60.0) repeats:YES block:^(NSTimer* /*t*/) {
-                self->onAnimTick();
-            }];
-            [[NSRunLoop mainRunLoop] addTimer:animTimer forMode:NSRunLoopCommonModes];
-        } else if (!needTimer && animTimer) {
-            [animTimer invalidate];
-            animTimer = nil;
+        const bool needTimer = visible && (heightAnimating || streamingHeightLerp || aiPending ||
+                                           aiRevealProgress < 0.999f || speaker.speaking || copiedToastActive);
+        if (needTimer) {
+            if (!animPacer.isRunning()) {
+                lastTickSec = CACurrentMediaTime();
+                animPacer.start(panel, [this]() { onAnimTick(); });
+            } else {
+                animPacer.updateWindow(panel);
+            }
+        } else if (animPacer.isRunning()) {
+            animPacer.stop();
         }
     }
 
@@ -577,9 +585,10 @@ struct MacPopupPresenter::Impl {
             ensureAnimTimer();
             return;
         }
-        const uint64_t now = platform::monotonicMs();
-        const float dt = std::clamp(static_cast<float>(now - lastTickMs) / 1000.0f, 0.001f, 0.1f);
-        lastTickMs = now;
+        const CFTimeInterval nowSec = CACurrentMediaTime();
+        const uint64_t nowMs = platform::monotonicMs();
+        const float dt = std::clamp(static_cast<float>(nowSec - lastTickSec), 0.0005f, 0.1f);
+        lastTickSec = nowSec;
 
         bool headerChanged = false;
         bool bodyChanged = false;
@@ -594,17 +603,28 @@ struct MacPopupPresenter::Impl {
             headerChanged = true;
             bodyChanged = true;
         }
-        if (copiedToastActive && now >= copiedToastUntilMs) {
+        if (copiedToastActive && nowMs >= copiedToastUntilMs) {
             copiedToastActive = false;
             headerChanged = true;
         }
         if (aiRevealProgress < 1.0f) {
-            float t = static_cast<float>(now - aiRevealStartMs) / 220.0f;
+            float t = static_cast<float>((nowSec - aiRevealStartSec) / 0.220);
             aiRevealProgress = std::clamp(t, 0.0f, 1.0f);
             bodyChanged = true;
         }
-        if (heightAnimating) {
-            float t = static_cast<float>(now - animStartMs) / static_cast<float>(kAnimDurationSec * 1000.0);
+        if (streamingHeightLerp) {
+            if (std::fabs(animTargetH - currentCardH) > 0.45) {
+                currentCardH += (animTargetH - currentCardH) * static_cast<CGFloat>(1.0f - std::exp(-18.0f * dt));
+            } else {
+                currentCardH = animTargetH;
+                streamingHeightLerp = false;
+            }
+            applyPanelFrame(currentCardH, true);
+            notifyState(false, paragraphMode);
+            headerChanged = true;
+            bodyChanged = true;
+        } else if (heightAnimating) {
+            float t = static_cast<float>((nowSec - animStartSec) / kAnimDurationSec);
             float e = easeOutCubic(t);
             currentCardH = animStartH + (animTargetH - animStartH) * e;
             if (t >= 1.0f) {
@@ -629,6 +649,7 @@ struct MacPopupPresenter::Impl {
     void transitionHeightTo(CGFloat targetH, bool animate) {
         targetH = std::max<CGFloat>(static_cast<CGFloat>(lastCfg.popupMinHeight),
                                     std::min<CGFloat>(targetH, static_cast<CGFloat>(placement.maxExpandHeightDip)));
+        streamingHeightLerp = false;
         if (!animate || std::fabs(targetH - currentCardH) < 1.5) {
             heightAnimating = false;
             currentCardH = targetH;
@@ -638,7 +659,7 @@ struct MacPopupPresenter::Impl {
         }
         animStartH = currentCardH;
         animTargetH = targetH;
-        animStartMs = platform::monotonicMs();
+        animStartSec = CACurrentMediaTime();
         heightAnimating = true;
         ensureAnimTimer();
     }
@@ -1109,7 +1130,20 @@ struct MacPopupPresenter::Impl {
             }
         }
         stickyHeaderH = y + std::max<CGFloat>(22.0, layParaTitle.size.height) + 8.0;
+        updateParagraphBodyLayout();
+    }
 
+    void updateParagraphBodyLayout() {
+        if (!layParaTitle.valid()) {
+            buildParagraphLayouts();
+            return;
+        }
+        const ui::ThemePalette pal = ui::getThemePalette(dark);
+        layParaBody.clear();
+        layParaStatus.clear();
+        paraBoxRect = CGRectZero;
+
+        const CGFloat contentW = std::max<CGFloat>(160.0, placement.cardWidthDip - kPadX * 2.0);
         constexpr CGFloat kBoxPadX = 12.0;
         constexpr CGFloat kBoxPadY = 10.0;
         const CGFloat boxTop = 2.0;
@@ -1201,7 +1235,8 @@ struct MacPopupPresenter::Impl {
                 NSColor* hwCol = visionFallbackPending
                     ? macui::toNsColor(pal.textSecondary)
                     : (hoverHeadword ? macui::toNsColor(pal.accent) : macui::toNsColor(pal.textPrimary));
-                layHeadword.drawAt(NSMakePoint(kPadX, kPadTop), hwCol);
+                layHeadword.setColor(hwCol);
+                layHeadword.drawAt(NSMakePoint(kPadX, kPadTop));
             }
             if (layLemma.valid() && !CGRectIsEmpty(lemmaChipRect)) {
                 const ui::RgbaColor chipBg = lemmaChipIsTypo
@@ -1354,10 +1389,11 @@ struct MacPopupPresenter::Impl {
             CGFloat slideY = 4.0 * (1.0 - eased);
             CGContextSaveGState(ctx);
             CGContextTranslateCTM(ctx, 0.0, slideY);
+            CGContextSetAlpha(ctx, eased);
 
             ui::RgbaColor softSep = dark
-                ? ui::RgbaColor{ 1.0f, 1.0f, 1.0f, 0.10f * eased }
-                : ui::RgbaColor{ 0.0f, 0.0f, 0.0f, 0.07f * eased };
+                ? ui::RgbaColor{ 1.0f, 1.0f, 1.0f, 0.10f }
+                : ui::RgbaColor{ 0.0f, 0.0f, 0.0f, 0.07f };
             CGContextSetRGBStrokeColor(ctx, softSep.r, softSep.g, softSep.b, softSep.a);
             CGContextSetLineWidth(ctx, 0.5);
             CGContextMoveToPoint(ctx, kPadX, onlineStartBodyY);
@@ -1365,46 +1401,45 @@ struct MacPopupPresenter::Impl {
             CGContextStrokePath(ctx);
 
             if (layAiHeader.valid()) {
-                layAiHeader.drawAt(NSMakePoint(kPadX, aiHeaderBodyY), macui::toNsColor(pal.accentText, eased));
+                layAiHeader.drawAt(NSMakePoint(kPadX, aiHeaderBodyY));
             }
             if (layAiProvider.valid()) {
                 layAiProvider.drawAt(NSMakePoint(cardW - kPadX - layAiProvider.size.width,
-                                                 aiHeaderMidBodyY - layAiProvider.size.height * 0.5),
-                                     macui::toNsColor(pal.textMuted, eased));
+                                                 aiHeaderMidBodyY - layAiProvider.size.height * 0.5));
             }
             if (layContextMeaning.valid()) {
-                layContextMeaning.drawAt(NSMakePoint(kPadX, contextMeaningBodyY), macui::toNsColor(pal.textPrimary, eased));
+                layContextMeaning.drawAt(NSMakePoint(kPadX, contextMeaningBodyY));
             }
             if (!CGRectIsEmpty(sentenceBoxRect)) {
                 ui::RgbaColor glassInsetBg = dark
                     ? ui::RgbaColor{ 1.0f, 1.0f, 1.0f, 0.065f }
                     : ui::RgbaColor{ 0.0f, 0.0f, 0.0f, 0.038f };
-                macui::fillRoundedRect(ctx, sentenceBoxRect, kInsetRadius, glassInsetBg, eased);
+                macui::fillRoundedRect(ctx, sentenceBoxRect, kInsetRadius, glassInsetBg, 1.0f);
 
                 const CGFloat tx = kPadX + 12.0;
                 if (laySentSrc.valid()) {
                     bool srcCjk = isCjkDominantUtf8(laySentSrc.utf8Text);
-                    laySentSrc.drawHighlights(ctx, NSMakePoint(tx, sentSrcBodyY), srcHlRanges, pal.hlBg, pal.hlUnderline, srcCjk, eased);
+                    laySentSrc.drawHighlights(ctx, NSMakePoint(tx, sentSrcBodyY), srcHlRanges, pal.hlBg, pal.hlUnderline, srcCjk, 1.0f);
                     if (hoveredAlignIdx >= 0 && hoveredAlignIdx < static_cast<int>(alignRanges.size())) {
                         laySentSrc.drawHighlights(ctx, NSMakePoint(tx, sentSrcBodyY),
                                                   alignRanges[static_cast<size_t>(hoveredAlignIdx)].srcRanges,
-                                                  pal.hlHoverBg, pal.hlHoverUnderline, srcCjk, eased);
+                                                  pal.hlHoverBg, pal.hlHoverUnderline, srcCjk, 1.0f);
                     }
-                    laySentSrc.drawAt(NSMakePoint(tx, sentSrcBodyY), macui::toNsColor(pal.textPrimary, eased));
+                    laySentSrc.drawAt(NSMakePoint(tx, sentSrcBodyY));
                 }
                 if (laySentTr.valid()) {
                     bool trCjk = isCjkDominantUtf8(laySentTr.utf8Text);
-                    laySentTr.drawHighlights(ctx, NSMakePoint(tx, sentTrBodyY), trHlRanges, pal.hlBg, pal.hlUnderline, trCjk, eased);
+                    laySentTr.drawHighlights(ctx, NSMakePoint(tx, sentTrBodyY), trHlRanges, pal.hlBg, pal.hlUnderline, trCjk, 1.0f);
                     if (hoveredAlignIdx >= 0 && hoveredAlignIdx < static_cast<int>(alignRanges.size())) {
                         laySentTr.drawHighlights(ctx, NSMakePoint(tx, sentTrBodyY),
                                                  alignRanges[static_cast<size_t>(hoveredAlignIdx)].trRanges,
-                                                 pal.hlHoverBg, pal.hlHoverUnderline, trCjk, eased);
+                                                 pal.hlHoverBg, pal.hlHoverUnderline, trCjk, 1.0f);
                     }
-                    laySentTr.drawAt(NSMakePoint(tx, sentTrBodyY), macui::toNsColor(pal.textSecondary, eased));
+                    laySentTr.drawAt(NSMakePoint(tx, sentTrBodyY));
                 }
                 if (!CGRectIsEmpty(sentenceSpeakerRect)) {
                     macui::drawSpeakerIcon(ctx, sentenceSpeakerRect, hoverSentenceSpeaker,
-                                           speaker.isSentencePulsing(), speakPulse, pal, eased);
+                                           speaker.isSentencePulsing(), speakPulse, pal, 1.0f);
                 }
             }
             CGContextRestoreGState(ctx);
@@ -1583,8 +1618,11 @@ struct MacPopupPresenter::Impl {
             buildOfflineLayouts();
             buildOnlineLayouts();
             resetScrollToTop();
-            auto tr = decideOnlineTransition(placement, static_cast<float>(currentCardH), static_cast<float>(totalContentH));
-            transitionHeightTo(tr.targetHeightDip, true);
+            CGFloat desiredH = std::clamp<CGFloat>(totalContentH,
+                                                   static_cast<CGFloat>(lastCfg.popupMinHeight),
+                                                   static_cast<CGFloat>(placement.maxExpandHeightDip));
+            syncSubviewFrames(placement.cardWidthDip, currentCardH, false);
+            transitionHeightTo(desiredH, true);
             redrawAll();
             return;
         }
@@ -1819,6 +1857,7 @@ void MacPopupPresenter::showOffline(uint64_t requestId, const DictEntry& entry, 
             static_cast<float>(cfg.popupMaxHeight), static_cast<float>(impl_->totalContentH));
 
         impl_->heightAnimating = false;
+        impl_->streamingHeightLerp = false;
         impl_->currentCardH = impl_->placement.initialHeightDip;
         impl_->syncGlassAppearance();
         impl_->applyPanelFrame(impl_->currentCardH, /*preserveScroll=*/false);
@@ -1871,6 +1910,7 @@ void MacPopupPresenter::showVisionFallbackPending(uint64_t requestId, const Capt
             static_cast<float>(cfg.popupMaxHeight), static_cast<float>(impl_->totalContentH));
 
         impl_->heightAnimating = false;
+        impl_->streamingHeightLerp = false;
         impl_->currentCardH = impl_->placement.initialHeightDip;
         impl_->syncGlassAppearance();
         impl_->applyPanelFrame(impl_->currentCardH, /*preserveScroll=*/false);
@@ -1886,27 +1926,84 @@ void MacPopupPresenter::applyAiResult(uint64_t requestId, const AiExplainResult&
     if (requestId != impl_->activeReqId || !impl_->visible || impl_->paragraphMode) return;
     @autoreleasepool {
         const bool upgradingFromPartial = (impl_->hasAi && impl_->ai.ok && impl_->ai.isPartial);
+        const bool wasVisionFallback = impl_->visionFallbackPending;
+        const std::string prevHw = impl_->displayedHeadword();
+
         impl_->aiPending = ai.ok && ai.isPartial;
         impl_->visionFallbackPending = false;
         impl_->aiErrorText.clear();
-        if (correctedDict) {
-            impl_->dict = *correctedDict;
-            impl_->viewingLemma = false;
-            impl_->expandedBlocks.clear();
-        }
         impl_->ai = ai;
         impl_->hasAi = ai.ok;
-        if (!upgradingFromPartial) {
-            impl_->aiRevealProgress = 0.0f;
-            impl_->aiRevealStartMs = platform::monotonicMs();
+
+        bool dictChanged = wasVisionFallback || !ai.ok;
+        if (ai.ok) {
+            if (correctedDict) {
+                impl_->dict = *correctedDict;
+                applyAiDictionaryGaps(impl_->dict, ai, impl_->targetLang, impl_->onLookup);
+                const bool hwChanged = !prevHw.empty() && toLowerUtf8(impl_->displayedHeadword()) != toLowerUtf8(prevHw);
+                if (!ai.word.empty() && (hwChanged || wasVisionFallback)) impl_->ocrHit.word = ai.word;
+                impl_->preLemmaDict = {};
+                impl_->viewingLemma = false;
+                impl_->expandedBlocks.clear();
+                dictChanged = true;
+                if (hwChanged || wasVisionFallback) impl_->resetScrollToTop();
+            } else {
+                if (!ai.word.empty() && !impl_->hasOfflineContent) {
+                    if (impl_->displayedHeadword() != ai.word) {
+                        if (impl_->onLookup) {
+                            DictEntry resolved = impl_->onLookup(ai.word);
+                            if (!resolved.found) resolved.headword = resolved.queriedWord = ai.word;
+                            impl_->dict = std::move(resolved);
+                        } else {
+                            impl_->dict.headword = impl_->dict.queriedWord = ai.word;
+                        }
+                        impl_->ocrHit.word = ai.word;
+                        dictChanged = true;
+                    }
+                }
+                if (applyAiDictionaryGaps(impl_->dict, ai, impl_->targetLang, impl_->onLookup)) {
+                    dictChanged = true;
+                }
+                if (dictChanged) {
+                    impl_->preLemmaDict = {};
+                    impl_->viewingLemma = false;
+                    impl_->expandedBlocks.clear();
+                }
+            }
         }
 
-        impl_->buildOfflineLayouts();
+        if (!upgradingFromPartial && ai.ok) {
+            impl_->aiRevealProgress = 0.0f;
+            impl_->aiRevealStartSec = CACurrentMediaTime();
+        }
+
+        if (dictChanged) impl_->buildOfflineLayouts();
         impl_->buildOnlineLayouts();
         impl_->syncSubviewFrames(impl_->placement.cardWidthDip, impl_->currentCardH, true);
+
         auto tr = decideOnlineTransition(impl_->placement, static_cast<float>(impl_->currentCardH),
                                          static_cast<float>(impl_->totalContentH));
-        impl_->transitionHeightTo(tr.targetHeightDip, true);
+        if (dictChanged && !tr.shouldAnimateExpand) {
+            CGFloat desiredH = std::clamp<CGFloat>(impl_->totalContentH,
+                                                   static_cast<CGFloat>(impl_->lastCfg.popupMinHeight),
+                                                   static_cast<CGFloat>(impl_->placement.maxExpandHeightDip));
+            if (std::fabs(desiredH - impl_->currentCardH) > 0.5) {
+                tr.shouldAnimateExpand = true;
+                tr.targetHeightDip = static_cast<float>(desiredH);
+            }
+        }
+
+        if (upgradingFromPartial) {
+            if (tr.shouldAnimateExpand || impl_->streamingHeightLerp) {
+                impl_->animTargetH = std::clamp<CGFloat>(tr.targetHeightDip,
+                                                         static_cast<CGFloat>(impl_->lastCfg.popupMinHeight),
+                                                         static_cast<CGFloat>(impl_->placement.maxExpandHeightDip));
+                impl_->heightAnimating = false;
+                impl_->streamingHeightLerp = (std::fabs(impl_->animTargetH - impl_->currentCardH) > 0.45);
+            }
+        } else {
+            impl_->transitionHeightTo(tr.targetHeightDip, tr.shouldAnimateExpand);
+        }
         impl_->ensureAnimTimer();
         impl_->redrawAll();
     }
@@ -1949,9 +2046,10 @@ void MacPopupPresenter::finishAiPending(uint64_t requestId, bool hideIfBlank, co
         impl_->buildOfflineLayouts();
         impl_->buildOnlineLayouts();
         impl_->syncSubviewFrames(impl_->placement.cardWidthDip, impl_->currentCardH, true);
-        auto tr = decideOnlineTransition(impl_->placement, static_cast<float>(impl_->currentCardH),
-                                         static_cast<float>(impl_->totalContentH));
-        impl_->transitionHeightTo(tr.targetHeightDip, true);
+        CGFloat desiredH = std::clamp<CGFloat>(impl_->totalContentH,
+                                               static_cast<CGFloat>(impl_->lastCfg.popupMinHeight),
+                                               static_cast<CGFloat>(impl_->placement.maxExpandHeightDip));
+        impl_->transitionHeightTo(desiredH, true);
         impl_->ensureAnimTimer();
         impl_->redrawAll();
     }
@@ -1995,6 +2093,7 @@ void MacPopupPresenter::showParagraphPending(uint64_t requestId, const RectI& re
             static_cast<float>(cfg.popupMaxHeight), static_cast<float>(impl_->totalContentH));
 
         impl_->heightAnimating = false;
+        impl_->streamingHeightLerp = false;
         impl_->currentCardH = impl_->placement.initialHeightDip;
         impl_->syncGlassAppearance();
         impl_->applyPanelFrame(impl_->currentCardH, /*preserveScroll=*/false);
@@ -2009,16 +2108,25 @@ void MacPopupPresenter::showParagraphPending(uint64_t requestId, const RectI& re
 void MacPopupPresenter::appendParagraphStreamChunk(uint64_t requestId, const std::string& deltaUtf8) {
     if (requestId != impl_->activeReqId || !impl_->visible || !impl_->paragraphMode || deltaUtf8.empty()) return;
     @autoreleasepool {
+        const bool wasEmpty = impl_->paraText.empty();
         impl_->paraText += deltaUtf8;
-        impl_->buildParagraphLayouts();
-        auto tr = decideOnlineTransition(impl_->placement, static_cast<float>(impl_->currentCardH),
-                                         static_cast<float>(impl_->totalContentH));
-        if (tr.targetHeightDip > impl_->currentCardH + 0.5) {
-            impl_->transitionHeightTo(tr.targetHeightDip, false);
+        if (wasEmpty) {
+            impl_->buildParagraphLayouts();
         } else {
-            impl_->syncSubviewFrames(impl_->placement.cardWidthDip, impl_->currentCardH, true);
+            impl_->updateParagraphBodyLayout();
         }
-        impl_->redrawAll();
+        CGFloat desiredH = std::clamp<CGFloat>(impl_->totalContentH,
+                                               static_cast<CGFloat>(impl_->lastCfg.popupMinHeight),
+                                               static_cast<CGFloat>(impl_->placement.maxExpandHeightDip));
+        impl_->syncSubviewFrames(impl_->placement.cardWidthDip, impl_->currentCardH, true);
+        if (std::fabs(desiredH - impl_->currentCardH) > 0.45) {
+            impl_->animTargetH = desiredH;
+            impl_->heightAnimating = false;
+            impl_->streamingHeightLerp = true;
+        }
+        impl_->ensureAnimTimer();
+        if (wasEmpty) impl_->redrawAll();
+        else if (impl_->bodyView) [impl_->bodyView setNeedsDisplay:YES];
     }
 }
 
@@ -2033,9 +2141,10 @@ void MacPopupPresenter::finishParagraphStream(uint64_t requestId, bool ok,
         impl_->paraStatusText = errorMessage;
         impl_->buildParagraphLayouts();
         impl_->syncSubviewFrames(impl_->placement.cardWidthDip, impl_->currentCardH, true);
-        auto tr = decideOnlineTransition(impl_->placement, static_cast<float>(impl_->currentCardH),
-                                         static_cast<float>(impl_->totalContentH));
-        impl_->transitionHeightTo(tr.targetHeightDip, true);
+        CGFloat desiredH = std::clamp<CGFloat>(impl_->totalContentH,
+                                               static_cast<CGFloat>(impl_->lastCfg.popupMinHeight),
+                                               static_cast<CGFloat>(impl_->placement.maxExpandHeightDip));
+        impl_->transitionHeightTo(desiredH, true);
         impl_->ensureAnimTimer();
         impl_->redrawAll();
     }
@@ -2055,12 +2164,10 @@ void MacPopupPresenter::hide() {
         impl_->pinned = false;
         impl_->aiPending = false;
         impl_->heightAnimating = false;
+        impl_->streamingHeightLerp = false;
         impl_->speaker.reset();
         impl_->clearHover();
-        if (impl_->animTimer) {
-            [impl_->animTimer invalidate];
-            impl_->animTimer = nil;
-        }
+        impl_->animPacer.stop();
         if (impl_->panel) [impl_->panel orderOut:nil];
     }
     impl_->notifyState(false, false);

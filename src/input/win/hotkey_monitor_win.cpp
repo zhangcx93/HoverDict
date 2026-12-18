@@ -371,6 +371,8 @@ struct HotkeyMonitor::Impl {
                 self->state.cancelPendingHold(self->makeOps());
                 self->state.resetKeys();
                 self->touchpadInput.reset();
+                self->swallowedF22Down.store(false, std::memory_order_release);
+                self->swallowedTouchpadMidDown.store(false, std::memory_order_release);
                 if (!self->syncHooksOnHookThread(true)) logWarn("Hook reinstall partially failed after resume/unlock");
                 return 0;
             }

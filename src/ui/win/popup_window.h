@@ -128,6 +128,7 @@ private:
     void buildOnlineLayouts();
     void buildAiErrorLayout();
     void buildParagraphLayouts();
+    void updateParagraphBodyLayout();
     void renderParagraphContent(ID2D1RenderTarget* rt, IDWriteFactory* dw, const ui::UiPalette& pal,
                                 float pad, float cardTop, float cardW, float cardH,
                                 ID2D1Brush* textPrimaryBr, ID2D1Brush* textMutedBr,
@@ -231,7 +232,9 @@ private:
     double paraRevealBudget_ = 0.0;
     RectF paraCopyBtn_{};
     float paraHeaderMidY_ = 0.0f, paraBoxTopY_ = 0.0f, paraBoxH_ = 0.0f, paraBodyY_ = 0.0f, paraStatusY_ = 0.0f;
-    Microsoft::WRL::ComPtr<IDWriteTextLayout> layParaTitle_, layParaProvider_, layParaCopy_, layParaBody_, layParaStatus_;
+    bool hasParaCaret_ = false;
+    float paraCaretX_ = 0.0f, paraCaretY_ = 0.0f;
+    Microsoft::WRL::ComPtr<IDWriteTextLayout> layParaTitle_, layParaProvider_, layParaCopy_, layParaCopied_, layParaBody_, layParaStatus_;
 };
 
 } // namespace hoverdict

@@ -125,12 +125,7 @@ std::string readEditOr(HWND edit, const std::string& fallback) {
 
 void SettingsWindow::refreshInstalledModels() {
     if (!modelMgr_) return;
-    installedModels_ = modelMgr_->scanInstalledModels();
-    totalStorageBytes_ = modelMgr_->totalManagedStorageBytes(installedModels_);
-
-    if (!selectedVisionId_.empty() && !findInstalledById(selectedVisionId_)) selectedVisionId_.clear();
-    if (!selectedTranslateId_.empty() && !findInstalledById(selectedTranslateId_)) selectedTranslateId_.clear();
-    if (!selectedSpeechId_.empty() && !findInstalledById(selectedSpeechId_)) selectedSpeechId_.clear();
+    startStorageScan(true, false);
 }
 
 const InstalledModel* SettingsWindow::findInstalledById(const std::string& id) const {
@@ -151,8 +146,10 @@ bool SettingsWindow::addDictionaryPath(const std::string& rawPath) {
         std::replace(dn.begin(), dn.end(), '\\', '/');
         if (toLowerAscii(dn) == normLow) return false;
     }
-    dicts_.push_back({ norm, getFileSize64W(resolvePathW(norm)) });
+    dicts_.push_back({ norm, 0 });
     if (selectedDictIdx_ < 0) selectedDictIdx_ = 0;
+    invalidateDirtyCache();
+    startStorageScan(false, true);
     return true;
 }
 
@@ -167,7 +164,9 @@ void SettingsWindow::populateFromConfig(const AppConfig& cfg) {
     bool prevSuppress = suppressEditChange_;
     suppressEditChange_ = true;
 
-    refreshInstalledModels();
+    installedModels_.clear();
+    totalStorageBytes_ = 0;
+    userPickedBuiltinModel_ = false;
     touchpadCaps_ = platform::detectTouchpadCapabilities();
     trackpadLookupGesture_ = cfg.trackpadLookupGesture;
 
@@ -201,7 +200,7 @@ void SettingsWindow::populateFromConfig(const AppConfig& cfg) {
     sourceLanguages_ = normSourceLangs(cfg.sourceLanguages);
     dicts_.clear();
     dicts_.reserve(cfg.dictionaries.size());
-    for (const auto& p : cfg.dictionaries) dicts_.push_back({ p, getFileSize64W(resolvePathW(p)) });
+    for (const auto& p : cfg.dictionaries) dicts_.push_back({ p, 0 });
     selectedDictIdx_ = dicts_.empty() ? -1 : 0;
 
     activeProvider_ = cfg.ai.effectiveProvider();
@@ -209,22 +208,15 @@ void SettingsWindow::populateFromConfig(const AppConfig& cfg) {
     cloudVisionOn_ = cfg.ai.cloudVisionEnabled;
     cloudFastPipeline_ = cfg.ai.cloudFastPipeline;
 
-    selectedVisionId_ = modelMgr_ ? modelMgr_->matchActiveVisionId(cfg, installedModels_) : cfg.ai.activeVisionModelId;
-    selectedTranslateId_ = modelMgr_ ? modelMgr_->matchActiveTranslateId(cfg, installedModels_) : cfg.ai.activeTranslateModelId;
+    selectedVisionId_ = cfg.ai.activeVisionModelId;
+    selectedTranslateId_ = cfg.ai.activeTranslateModelId;
     selectedSpeechId_ = cfg.ai.activeSpeechModelId;
-    if (!selectedSpeechId_.empty()) {
-        const auto* sm = findInstalledById(selectedSpeechId_);
-        if (!sm || sm->role != ModelRole::SpeechRecognition) selectedSpeechId_.clear();
-    }
-    if (selectedVisionId_.empty()) {
-        for (const auto& m : installedModels_) {
-            if (m.hasVision()) { selectedVisionId_ = m.id; break; }
-        }
-    }
 
     syncExternalEditsFromConfig();
     syncCloudEditsFromConfig();
     suppressEditChange_ = prevSuppress;
+    invalidateDirtyCache();
+    startStorageScan(modelMgr_ != nullptr, !dicts_.empty());
 }
 
 void SettingsWindow::syncExternalEditsFromConfig() {
@@ -407,18 +399,36 @@ std::string SettingsWindow::describePipelineUtf8(const AppConfig& cfg, bool isDr
 }
 
 std::string SettingsWindow::currentSelectedPipelineUtf8() const {
-    return describePipelineUtf8(buildDraftConfig(), true);
+    return wideToUtf8(selectedPipelineSummaryW());
 }
 
-bool SettingsWindow::hasPendingAiChanges() const {
-    if (activeProvider_ != savedCfg_.ai.effectiveProvider()) return true;
+void SettingsWindow::ensureDirtyCache() const {
+    if (dirtyCacheValid_) return;
     AppConfig draft = buildDraftConfig();
+    cachedHasPendingAiChanges_ = computeHasPendingAiChanges(draft);
+    cachedHasPendingChanges_ = computeHasPendingChanges(draft, cachedHasPendingAiChanges_);
+    cachedSelectedPipelineW_ = utf8ToWide(describePipelineUtf8(draft, true));
+    cachedSavedPipelineW_ = utf8ToWide(describePipelineUtf8(savedCfg_, false));
+    dirtyCacheValid_ = true;
+}
+
+bool SettingsWindow::computeHasPendingAiChanges(const AppConfig& draft) const {
+    if (activeProvider_ != savedCfg_.ai.effectiveProvider()) return true;
     if (activeProvider_ == AiProvider::BuiltinLocal) {
         if (deletedActiveModel_) return true;
-        std::string savedVid = modelMgr_ ? modelMgr_->matchActiveVisionId(savedCfg_, installedModels_) : savedCfg_.ai.activeVisionModelId;
-        std::string savedTid = modelMgr_ ? modelMgr_->matchActiveTranslateId(savedCfg_, installedModels_) : savedCfg_.ai.activeTranslateModelId;
+        std::string savedVid = (!installedModels_.empty() && modelMgr_)
+            ? modelMgr_->matchActiveVisionId(savedCfg_, installedModels_)
+            : savedCfg_.ai.activeVisionModelId;
+        std::string savedTid = (!installedModels_.empty() && modelMgr_)
+            ? modelMgr_->matchActiveTranslateId(savedCfg_, installedModels_)
+            : savedCfg_.ai.activeTranslateModelId;
+        std::string savedSid = savedCfg_.ai.activeSpeechModelId;
+        if (!installedModels_.empty() && !savedSid.empty()) {
+            const auto* sm = findInstalledById(savedSid);
+            if (!sm || sm->role != ModelRole::SpeechRecognition) savedSid.clear();
+        }
         return selectedVisionId_ != savedVid || selectedTranslateId_ != savedTid ||
-               selectedSpeechId_ != savedCfg_.ai.activeSpeechModelId;
+               selectedSpeechId_ != savedSid;
     }
     if (activeProvider_ == AiProvider::ExternalLocal) {
         return externalProfileDiffers(draft.ai, savedCfg_.ai) ||
@@ -431,9 +441,8 @@ bool SettingsWindow::hasPendingAiChanges() const {
     return false;
 }
 
-bool SettingsWindow::hasPendingChanges() const {
-    if (hasPendingAiChanges()) return true;
-    AppConfig d = buildDraftConfig();
+bool SettingsWindow::computeHasPendingChanges(const AppConfig& d, bool pendingAi) const {
+    if (pendingAi) return true;
     if (normOrDefault(d.ai.hfMirrorUrl, "https://huggingface.co") != normOrDefault(savedCfg_.ai.hfMirrorUrl, "https://huggingface.co") ||
         externalProfileDiffers(d.ai, savedCfg_.ai) ||
         cloudProfileDiffers(d.ai, savedCfg_.ai) ||
@@ -442,6 +451,11 @@ bool SettingsWindow::hasPendingChanges() const {
         return true;
     }
 
+    std::string savedSid = savedCfg_.ai.activeSpeechModelId;
+    if (!installedModels_.empty() && !savedSid.empty()) {
+        const auto* sm = findInstalledById(savedSid);
+        if (!sm || sm->role != ModelRole::SpeechRecognition) savedSid.clear();
+    }
     int savedThemeIdx = (savedCfg_.theme == "dark") ? 1 : (savedCfg_.theme == "light" ? 2 : 0);
     int savedAccentIdx = (toLowerAscii(savedCfg_.ttsAccent) == "uk") ? 1 : 0;
     int savedTtsProvIdx = (toLowerAscii(savedCfg_.ttsProvider) == "cloud") ? 1 : 0;
@@ -450,7 +464,7 @@ bool SettingsWindow::hasPendingChanges() const {
            paraDragIdx_ != findParaDragIdx(savedCfg_.paragraphDragVks) ||
            paraShortcutIdx_ != findParaShortcutIdx(savedCfg_.paragraphShortcutVks) ||
            captionShortcutIdx_ != findCaptionShortcutIdx(savedCfg_.captionShortcutVks) ||
-           selectedSpeechId_ != savedCfg_.ai.activeSpeechModelId ||
+           selectedSpeechId_ != savedSid ||
            d.holdMs != clampHoldMs(savedCfg_.holdMs) ||
            launchAtStartup_ != savedCfg_.launchAtStartup ||
            startMinimized_ != savedCfg_.startMinimized ||
@@ -470,6 +484,16 @@ bool SettingsWindow::hasPendingChanges() const {
            autoRead_ != savedCfg_.autoReadOnHover ||
            autoDismiss_ != savedCfg_.autoDismissOnLeave ||
            d.dictionaries != savedCfg_.dictionaries;
+}
+
+bool SettingsWindow::hasPendingAiChanges() const {
+    ensureDirtyCache();
+    return cachedHasPendingAiChanges_;
+}
+
+bool SettingsWindow::hasPendingChanges() const {
+    ensureDirtyCache();
+    return cachedHasPendingChanges_;
 }
 
 } // namespace hoverdict

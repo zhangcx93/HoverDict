@@ -44,6 +44,40 @@ struct StreamingResampler16k {
                       uint32_t channels,
                       uint32_t srcRate,
                       std::vector<int16_t>& appendOutMono16k);
+
+    void processSilence(size_t frameCount,
+                        uint32_t srcRate,
+                        std::vector<int16_t>& appendOutMono16k);
+};
+
+// Wall-clock-accurate 1.0x real-time idle silence pacer for loopback/stream pauses.
+struct IdleSilencePacer16k {
+    uint64_t lastSampleClockMs = 0;
+
+    void reset(uint64_t nowMs = 0) { lastSampleClockMs = nowMs; }
+    void onRealSamples(uint64_t nowMs) { lastSampleClockMs = nowMs; }
+    size_t pollSilenceSamples(uint64_t nowMs, uint64_t idleThresholdMs = 28ULL);
+};
+
+// Stateful dual-stream 16 kHz mono FIFO mixer for AudioCaptureSource::Both (System + Microphone):
+// aligns independent endpoint packet sizes/cadences without mid-speech zero holes or 2x time-stretching,
+// zero-pads whichever stream pauses >32ms (e.g. silent WASAPI loopback while mic speaks), and bounds clock drift.
+struct DualStreamAudioMixer16k {
+    std::vector<int16_t> sysFifo;
+    std::vector<int16_t> micFifo;
+    uint64_t lastSysPushMs = 0;
+    uint64_t lastMicPushMs = 0;
+
+    void reset() {
+        sysFifo.clear();
+        micFifo.clear();
+        lastSysPushMs = 0;
+        lastMicPushMs = 0;
+    }
+
+    void pushSystem(const int16_t* samples, size_t count, uint64_t nowMs);
+    void pushMic(const int16_t* samples, size_t count, uint64_t nowMs);
+    void drainReady(uint64_t nowMs, bool sysActive, bool micActive, std::vector<int16_t>& outMixed);
 };
 
 // Computes normalized [0.0, 1.0] perceptual audio meter level from 16-bit PCM mono samples.

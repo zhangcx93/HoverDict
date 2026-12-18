@@ -61,7 +61,7 @@ private:
     std::string activeMmprojPath_;
     std::string activeAlias_;
     int port_ = kDefaultSpeechPort;
-    std::atomic<bool> abortFlag_{ false };
+    std::atomic<uint64_t> abortEpoch_{ 0 };
 };
 
 } // namespace hoverdict

@@ -193,6 +193,7 @@ bool WordHighlightRenderer::saveCompositeOnImagePng(const std::wstring& path, co
     if (!dib.valid() || !bgImg.valid()) return false;
 
     const int w = dib.width(), h = dib.height();
+    const size_t hlStride = dib.strideBytes();
     const auto* hlSrc = static_cast<const uint8_t*>(dib.bits());
     const float sc = std::max(0.0f, std::min(1.0f, alpha));
     std::vector<uint8_t> out(static_cast<size_t>(w) * h * 4);
@@ -201,12 +202,13 @@ bool WordHighlightRenderer::saveCompositeOnImagePng(const std::wstring& path, co
         for (int x = 0; x < w; ++x) {
             int cx = std::max(0, std::min(bgImg.width - 1, (spec.surfaceLeftPx + x) - bgImg.screenX));
             const size_t bgIdx = (static_cast<size_t>(cy) * bgImg.width + cx) * 4;
-            const size_t hlIdx = (static_cast<size_t>(y) * w + x) * 4;
-            float invA = 1.0f - (hlSrc[hlIdx + 3] / 255.0f) * sc;
-            out[hlIdx + 0] = static_cast<uint8_t>(std::min(255.0f, hlSrc[hlIdx + 0] * sc + bgImg.bgra[bgIdx + 0] * invA));
-            out[hlIdx + 1] = static_cast<uint8_t>(std::min(255.0f, hlSrc[hlIdx + 1] * sc + bgImg.bgra[bgIdx + 1] * invA));
-            out[hlIdx + 2] = static_cast<uint8_t>(std::min(255.0f, hlSrc[hlIdx + 2] * sc + bgImg.bgra[bgIdx + 2] * invA));
-            out[hlIdx + 3] = 255;
+            const size_t srcIdx = static_cast<size_t>(y) * hlStride + static_cast<size_t>(x) * 4;
+            const size_t dstIdx = (static_cast<size_t>(y) * w + x) * 4;
+            float invA = 1.0f - (hlSrc[srcIdx + 3] / 255.0f) * sc;
+            out[dstIdx + 0] = static_cast<uint8_t>(std::min(255.0f, hlSrc[srcIdx + 0] * sc + bgImg.bgra[bgIdx + 0] * invA));
+            out[dstIdx + 1] = static_cast<uint8_t>(std::min(255.0f, hlSrc[srcIdx + 1] * sc + bgImg.bgra[bgIdx + 1] * invA));
+            out[dstIdx + 2] = static_cast<uint8_t>(std::min(255.0f, hlSrc[srcIdx + 2] * sc + bgImg.bgra[bgIdx + 2] * invA));
+            out[dstIdx + 3] = 255;
         }
     }
     return ui::saveBgraPng(path, out.data(), w, h);

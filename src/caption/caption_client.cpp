@@ -1,6 +1,6 @@
 #include "caption/caption_client.h"
 #include "caption/caption_translator.h"
-#include "ai/ai_internal.h"
+#include "ai/ai_chat_transport.h"
 #include "ai/http_client.h"
 #include "ai/local_runtime.h"
 #include "ai/model_manager.h"
@@ -18,39 +18,64 @@ namespace {
 
 using namespace ai_detail;
 
-std::string buildSinglePassAudioSystemPrompt(const std::string& targetLang, CaptionDisplayMode mode) {
+std::string buildSinglePassAudioSystemPrompt(const std::string& targetLang,
+                                             CaptionDisplayMode mode,
+                                             const std::string& sceneContextBlock) {
+    std::string prompt;
     if (mode == CaptionDisplayMode::OriginalOnly) {
-        return "You are a strict real-time live speech transcription engine.\n"
-               "CRITICAL RULE 1: Listen ONLY to the attached audio clip. If the audio does NOT contain clearly intelligible spoken human words (for example: silence, background music, instrumental audio, game/UI sound effects, breathing, coughing, or unintelligible noise), you MUST output ONLY `O: [SILENCE]` and NOTHING ELSE. NEVER invent, guess, or continue text.\n"
-               "2. When [Active incomplete sentence] is provided and the audio continues that sentence, output the combined sentence (fixing any misheard word at the join boundary if clarified by the new audio, and omitting 1-2 duplicated overlap words).\n"
-               "3. Otherwise transcribe ONLY the words spoken in this audio clip in their original language with natural punctuation.\n"
-               "Output strictly one line (plain text only, no Markdown or LaTeX; use Unicode symbols like \xCF\x80, \xC3\x97, \xC2\xB2):\n"
-               "O: <spoken words, or [SILENCE]>";
+        prompt = "You are a strict real-time live speech transcription engine.\n"
+                 "CRITICAL RULE 1: Listen ONLY to the attached audio clip. If the audio does NOT contain clearly intelligible spoken human words (for example: silence, background music, instrumental audio, game/UI sound effects, breathing, coughing, or unintelligible noise), you MUST output ONLY `O: [SILENCE]` and NOTHING ELSE. NEVER invent, guess, or continue text.\n"
+                 "2. When [Active incomplete sentence] is provided and the audio continues that sentence, output the combined sentence (fixing any misheard word at the join boundary if clarified by the new audio, and omitting 1-2 duplicated overlap words).\n"
+                 "3. Otherwise transcribe ONLY the words spoken in this audio clip in their original language with natural punctuation, using <scene> only to disambiguate proper nouns/jargon actually heard in the audio.\n"
+                 "Output strictly one line (plain text only, no Markdown or LaTeX; use Unicode symbols like \xCF\x80, \xC3\x97, \xC2\xB2):\n"
+                 "O: <spoken words, or [SILENCE]>";
+    } else {
+        const std::string dest = targetLang.empty() ? "Simplified Chinese" : targetLang;
+        prompt = "You are a strict real-time live speech transcription and simultaneous translation engine.\n"
+                 "CRITICAL RULE 1: Listen ONLY to the attached audio clip. If the audio does NOT contain clearly intelligible spoken human words (for example: silence, background music, instrumental audio, game/UI sound effects, breathing, coughing, or unintelligible noise), you MUST output ONLY `O: [SILENCE]` and NOTHING ELSE. NEVER invent, guess, or continue text.\n"
+                 "2. When [Active incomplete sentence] is provided and the audio continues that sentence, output the combined sentence (fixing any misheard word at the join boundary if clarified by the new audio, and omitting 1-2 duplicated overlap words) and translate the combined sentence naturally.\n"
+                 "3. Otherwise transcribe ONLY the words spoken in this audio clip in their original language with natural punctuation, using <scene> only to disambiguate proper nouns/jargon actually heard in the audio.\n"
+                 "4. Translate any foreign-language speech accurately and naturally into " + dest +
+                 ", keeping domain terminology consistent with <scene>. If the speech is ALREADY completely in " + dest +
+                 ", output `T: [SAME]` (NEVER translate " + dest + " into English or another language). "
+                 "If it mixes " + dest + " with another language, translate ONLY the foreign parts into " + dest +
+                 " and keep the " + dest + " parts natural.\n"
+                 "Output strictly in this compact 2-line format (plain text only, no JSON, no Markdown, no LaTeX — use Unicode symbols like \xCF\x80, \xC3\x97, \xC2\xB2):\n"
+                 "O: <spoken words>\n"
+                 "T: <accurate, natural " + dest + " translation, or [SAME]>";
     }
-    const std::string dest = targetLang.empty() ? "Simplified Chinese" : targetLang;
-    return "You are a strict real-time live speech transcription and simultaneous translation engine.\n"
-           "CRITICAL RULE 1: Listen ONLY to the attached audio clip. If the audio does NOT contain clearly intelligible spoken human words (for example: silence, background music, instrumental audio, game/UI sound effects, breathing, coughing, or unintelligible noise), you MUST output ONLY `O: [SILENCE]` and NOTHING ELSE. NEVER invent, guess, or continue text.\n"
-           "2. When [Active incomplete sentence] is provided and the audio continues that sentence, output the combined sentence (fixing any misheard word at the join boundary if clarified by the new audio, and omitting 1-2 duplicated overlap words) and translate the combined sentence naturally.\n"
-           "3. Otherwise transcribe ONLY the words spoken in this audio clip in their original language with natural punctuation.\n"
-           "4. Translate any foreign-language speech accurately and naturally into " + dest +
-           ". If the speech is ALREADY completely in " + dest +
-           ", output `T: [SAME]` (NEVER translate " + dest + " into English or another language). "
-           "If it mixes " + dest + " with another language, translate ONLY the foreign parts into " + dest +
-           " and keep the " + dest + " parts natural.\n"
-           "Output strictly in this compact 2-line format (plain text only, no JSON, no Markdown, no LaTeX — use Unicode symbols like \xCF\x80, \xC3\x97, \xC2\xB2):\n"
-           "O: <spoken words>\n"
-           "T: <accurate, natural " + dest + " translation, or [SAME]>";
+    if (!sceneContextBlock.empty()) {
+        prompt += "\n" + sceneContextBlock;
+    }
+    return prompt;
 }
 
-std::string buildStage2PolishTranslateSystemPrompt(const std::string& targetLang) {
+std::string buildStage2PolishTranslateSystemPrompt(const std::string& targetLang,
+                                                   const std::string& sceneContextBlock) {
     const std::string dest = targetLang.empty() ? "Simplified Chinese" : targetLang;
-    return "You refine a live ASR speech transcript and translate foreign speech into " + dest + ".\n"
-           "1. Fix only obvious ASR homophones, casing, and punctuation in [Live Speech] while staying strictly faithful to what was spoken (never invent unstated words).\n"
-           "2. If the speech is ALREADY completely in " + dest + ", output `T: [SAME]` (NEVER translate " + dest +
-           " into English or another language). If it mixes " + dest + " with another language, translate ONLY the foreign parts into " + dest + ".\n"
-           "3. Output strictly compact line-tagged plain text (no Markdown, no LaTeX, no commentary — use Unicode symbols like \xCF\x80, \xC3\x97, \xC2\xB2):\n"
-           "O: <cleaned original speech>\n"
-           "T: <accurate, natural " + dest + " translation, or [SAME]>";
+    std::string prompt =
+        "You refine a live ASR speech transcript and translate foreign speech into " + dest + ".\n"
+        "1. Fix only obvious ASR homophones, casing, and punctuation in [Live Speech] using <scene> and prior context while staying strictly faithful to what was spoken (never invent unstated words).\n"
+        "2. If the speech is ALREADY completely in " + dest + ", output `T: [SAME]` (NEVER translate " + dest +
+        " into English or another language). If it mixes " + dest + " with another language, translate ONLY the foreign parts into " + dest + ".\n"
+        "3. Output strictly compact line-tagged plain text (no Markdown, no LaTeX, no commentary — use Unicode symbols like \xCF\x80, \xC3\x97, \xC2\xB2):\n"
+        "O: <cleaned original speech>\n"
+        "T: <accurate, natural " + dest + " translation, or [SAME]>";
+    if (!sceneContextBlock.empty()) {
+        prompt += "\n" + sceneContextBlock;
+    }
+    return prompt;
+}
+
+std::string mergeAsrPromptHints(const std::string& asrContextHint,
+                                const std::string& asrContinuationPrompt,
+                                size_t maxBytes = 240) {
+    const std::string hint = trimAscii(asrContextHint);
+    const std::string cont = trimAscii(asrContinuationPrompt);
+    if (hint.empty()) return truncateUtf8Bytes(cont, maxBytes);
+    if (cont.empty()) return truncateUtf8Bytes(hint, maxBytes);
+    const std::string joined = hint + ". " + cont;
+    return truncateUtf8Bytes(joined, maxBytes);
 }
 
 bool executeOpenAiAudioTranscriptionsMultipart(const std::string& chatOrBaseEndpoint,
@@ -98,11 +123,22 @@ bool executeOpenAiAudioTranscriptionsMultipart(const std::string& chatOrBaseEndp
     }
 
     JsonValue j;
-    if (JsonValue::parse(resp.body, j) && j.isObject() && j.get("text").isString()) {
-        outTranscript = sanitizeCaptionTranscript(j.get("text").asString());
-        return true;
+    if (JsonValue::parse(resp.body, j) && j.isObject()) {
+        if (j.get("text").isString()) {
+            outTranscript = sanitizeCaptionTranscript(j.get("text").asString());
+            return true;
+        }
+        outError = extractApiErrorMessage(resp.statusCode, resp.body);
+        return false;
     }
-    outTranscript = sanitizeCaptionTranscript(resp.body);
+    const std::string trimmedBody = trimAscii(resp.body);
+    const std::string lowHead = toLowerAscii(trimmedBody.substr(0, std::min<size_t>(32, trimmedBody.size())));
+    if (lowHead.rfind("<!doctype", 0) == 0 || lowHead.rfind("<html", 0) == 0 ||
+        (!trimmedBody.empty() && trimmedBody.front() == '{')) {
+        outError = "Unexpected non-JSON transcription response";
+        return false;
+    }
+    outTranscript = sanitizeCaptionTranscript(trimmedBody);
     return true;
 }
 
@@ -140,12 +176,20 @@ ResolvedCaptionRoute resolveCaptionRoute(const AppConfig& cfg,
         if (kind == CloudConnectorKind::GeminiNative) {
             r.kind = CaptionRouteKind::RealtimeGeminiLive;
             r.providerBadge = "Gemini Live";
-            // Auto-route official Gemini live translation to gemini-3.5-flash-lite (~25-40% faster TTFB
-            // and ~3-4x lower token cost) when user hasn't pinned a custom translate model, with automatic
-            // 1-shot fallback to the user's configured model if unavailable.
+            // Two-tier Gemini Live translation when user hasn't pinned a custom translate model:
+            // - Fast primary Flash models (e.g. gemini-3.6-flash): use gemini-3.5-flash-lite for ultra-fast
+            //   speculative interim previews and the user's smarter primary Flash model for finalized lines
+            //   so domain slang & unlisted ASR homophones resolve accurately on first mention!
+            // - Slow Pro/reasoning models (e.g. gemini-4-pro): route to gemini-3.5-flash-lite for snappy latency.
             if (cfg.ai.cloudTranslateModel.empty() && lowMd.find("flash-lite") == std::string::npos) {
-                r.translateModel = "gemini-3.5-flash-lite";
-                r.translateFallbackModel = md;
+                if (isSlowerCloudReasoningModel(md)) {
+                    r.translateModel = "gemini-3.5-flash-lite";
+                    r.translateFallbackModel = md;
+                } else {
+                    r.translateModel = md;
+                    r.translateInterimModel = "gemini-3.5-flash-lite";
+                    r.translateFallbackModel = "gemini-3.5-flash-lite";
+                }
             } else if (!cfg.ai.cloudTranslateModel.empty() && r.translateModel != md) {
                 r.translateFallbackModel = md;
             }
@@ -175,24 +219,31 @@ ResolvedCaptionRoute resolveCaptionRoute(const AppConfig& cfg,
     }
 
     if (prov == AiProvider::BuiltinLocal || prov == AiProvider::ExternalLocal) {
-        const std::string primEp = cfg.ai.effectivePrimaryEndpoint();
-        const std::string primMd = cfg.ai.effectivePrimaryModel();
-        const std::string primKey = cfg.ai.effectivePrimaryApiKey();
+        const std::string primEp = trimAscii(cfg.ai.effectivePrimaryEndpoint());
+        const std::string primMd = trimAscii(cfg.ai.effectivePrimaryModel());
+        const std::string primKey = trimAscii(cfg.ai.effectivePrimaryApiKey());
         const bool isSplit = cfg.ai.effectiveIsSplit();
+        const bool builtinPrimaryReady = (prov != AiProvider::BuiltinLocal) ||
+                                         !trimAscii(cfg.ai.managedLlama.modelPath).empty();
+        const bool builtinTransReady = (prov != AiProvider::BuiltinLocal) ||
+                                       (isSplit ? !trimAscii(cfg.ai.managedLlama.translateModelPath).empty()
+                                                : builtinPrimaryReady);
 
         if (hasLocalSpeech) {
             r.kind = CaptionRouteKind::TwoStageLocalSpeech;
             r.localSpeechModel = std::move(speechModel);
-            r.translateEndpoint = isSplit ? cfg.ai.effectiveTranslateEndpoint() : primEp;
-            r.translateModel = isSplit ? cfg.ai.effectiveTranslateModel() : primMd;
-            r.translateApiKey = isSplit ? cfg.ai.effectiveTranslateApiKey() : primKey;
-            r.translateIsDedicatedMt = (!cfg.ai.translateModel.empty() && cfg.ai.translateIsDedicatedMt) ||
-                                       isDedicatedMtModelName(r.translateModel);
+            if (builtinTransReady) {
+                r.translateEndpoint = isSplit ? trimAscii(cfg.ai.effectiveTranslateEndpoint()) : primEp;
+                r.translateModel = isSplit ? trimAscii(cfg.ai.effectiveTranslateModel()) : primMd;
+                r.translateApiKey = isSplit ? trimAscii(cfg.ai.effectiveTranslateApiKey()) : primKey;
+                r.translateIsDedicatedMt = (!cfg.ai.translateModel.empty() && cfg.ai.translateIsDedicatedMt) ||
+                                           isDedicatedMtModelName(r.translateModel);
+            }
             r.providerBadge = r.localSpeechModel.displayName;
             return r;
         }
 
-        if (!primEp.empty() && !primMd.empty() && isAudioCapableOmniModelName(primMd)) {
+        if (builtinPrimaryReady && !primEp.empty() && !primMd.empty() && isAudioCapableOmniModelName(primMd)) {
             r.kind = CaptionRouteKind::SinglePassLocalOmni;
             r.primaryEndpoint = primEp;
             r.primaryModel = primMd;
@@ -227,7 +278,9 @@ CaptionTurnOutcome executeCaptionChunk(
     const std::atomic<bool>* cancelFlag,
     const std::string& activeSentenceDraft,
     const std::string& activeTranslationDraft,
-    bool skipStage2Translation) {
+    bool skipStage2Translation,
+    const std::string& sceneContextBlock,
+    const std::string& asrContextHint) {
 
     CaptionTurnOutcome outcome;
     if (audioChunk.pcm16Mono.empty() || route.kind == CaptionRouteKind::Unconfigured) {
@@ -285,7 +338,7 @@ CaptionTurnOutcome executeCaptionChunk(
         req.endpoint = route.primaryEndpoint;
         req.model = route.primaryModel;
         req.apiKey = route.primaryApiKey;
-        req.systemPrompt = buildSinglePassAudioSystemPrompt(cfg.targetLanguage, displayMode);
+        req.systemPrompt = buildSinglePassAudioSystemPrompt(cfg.targetLanguage, displayMode, sceneContextBlock);
         if (!rollingContextBlock.empty()) {
             req.userText += rollingContextBlock;
         }
@@ -365,6 +418,8 @@ CaptionTurnOutcome executeCaptionChunk(
     // -------------------------------------------------------------------------
     std::string rawSlice;
 
+    const std::string mergedAsrPrompt = mergeAsrPromptHints(asrContextHint, asrContinuationPrompt, 240);
+
     if (route.kind == CaptionRouteKind::TwoStageOpenAiCloud ||
         route.kind == CaptionRouteKind::RealtimeOpenAi) {
         EncodedAudioChunk enc;
@@ -372,7 +427,7 @@ CaptionTurnOutcome executeCaptionChunk(
                                    audioChunk.sampleRate, /*allowAac=*/false, enc);
         if (!executeOpenAiAudioTranscriptionsMultipart(
                 route.primaryEndpoint, "gpt-4o-mini-transcribe", route.primaryApiKey,
-                enc, asrContinuationPrompt, timeoutMs, cancelFlag, rawSlice, outcome.errorMessage)) {
+                enc, mergedAsrPrompt, timeoutMs, cancelFlag, rawSlice, outcome.errorMessage)) {
             return outcome;
         }
     } else if (route.kind == CaptionRouteKind::TwoStageLocalSpeech) {
@@ -398,6 +453,10 @@ CaptionTurnOutcome executeCaptionChunk(
         ChatCallRequest asrReq;
         asrReq.endpoint = speechEp;
         asrReq.model = speechAlias;
+        const std::string cleanAsrHint = trimAscii(truncateUtf8Bytes(trimAscii(asrContextHint), 200));
+        if (!cleanAsrHint.empty()) {
+            asrReq.systemPrompt = cleanAsrHint;
+        }
         asrReq.audioBytes = &wav.bytes;
         asrReq.audioMimeType = "audio/wav";
         asrReq.audioFormatTag = "wav";
@@ -422,7 +481,7 @@ CaptionTurnOutcome executeCaptionChunk(
 
         if (!asrResp.ok) {
             if (!executeOpenAiAudioTranscriptionsMultipart(
-                    speechEp, speechAlias, "", wav, asrContinuationPrompt,
+                    speechEp, speechAlias, "", wav, mergedAsrPrompt,
                     timeoutMs, cancelFlag, rawSlice, outcome.errorMessage)) {
                 if (outcome.errorMessage.empty()) outcome.errorMessage = asrResp.error;
                 return outcome;
@@ -491,7 +550,7 @@ CaptionTurnOutcome executeCaptionChunk(
         chatReq.userText = "Translate the following spoken subtitle into natural " + targetLang +
                            " (if already completely in " + targetLang + ", output [SAME]):\n" + combinedOriginal;
     } else {
-        chatReq.systemPrompt = buildStage2PolishTranslateSystemPrompt(targetLang);
+        chatReq.systemPrompt = buildStage2PolishTranslateSystemPrompt(targetLang, sceneContextBlock);
         if (!rollingContextBlock.empty()) {
             chatReq.userText += rollingContextBlock;
         }

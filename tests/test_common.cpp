@@ -2,6 +2,7 @@
 
 #include "ai/ai_client.h"
 #include "ai/runtime_downloader.h"
+#include "app/app_services.h"
 #include "common/config.h"
 #include "common/fs_utils.h"
 #include "common/i18n.h"
@@ -49,6 +50,68 @@ void testJson() {
     utf8SpanToUtf16Span(mixed, 10, 4, s16, l16); // 🚀 is 4 UTF-8 bytes -> 2 UTF-16 code units
     EXPECT_EQ(s16, 6u);
     EXPECT_EQ(l16, 2u);
+
+    // Hardened UTF-8 invariants: reject overlongs, UTF-16 surrogates, and >U+10FFFF with exact UTF-16 span parity
+    {
+        const std::string badSeqs[] = {
+            std::string("\xC0\x80", 2),             // 2-byte overlong NUL
+            std::string("\xE0\x80\x80", 3),         // 3-byte overlong NUL
+            std::string("\xED\xA0\x80", 3),         // CESU-8 high surrogate U+D800
+            std::string("\xF0\x80\x80\x80", 4),     // 4-byte overlong
+            std::string("\xF5\x80\x80\x80", 4),     // > U+10FFFF out-of-range
+            std::string("A\xF5\x80\x80\x80Z", 6)    // embedded > U+10FFFF between ASCII
+        };
+        for (const auto& bad : badSeqs) {
+            size_t p = 0;
+            uint32_t firstCp = decodeUtf8Codepoint(bad, p);
+            if (bad[0] != 'A') EXPECT_EQ(firstCp, 0xFFFDu);
+            auto u16Bytes = utf8ToUtf16LeBytes(bad);
+            uint32_t st16 = 0, len16 = 0;
+            utf8SpanToUtf16Span(bad, 0, bad.size(), st16, len16);
+            EXPECT_EQ(st16, 0u);
+            EXPECT_EQ(u16Bytes.size(), static_cast<size_t>(len16) * 2u);
+            if constexpr (sizeof(wchar_t) == 2) {
+                EXPECT_EQ(utf8ToWide(bad).size(), static_cast<size_t>(len16));
+            }
+        }
+
+        // Unpaired UTF-16 surrogates sanitize to U+FFFD instead of emitting illegal CESU-8
+        const uint8_t unpairedLe[] = { 0x00, 0xD8, 'X', 0x00 };
+        EXPECT_EQ(utf16LeToUtf8(unpairedLe, sizeof(unpairedLe)), std::string("\xEF\xBF\xBDX"));
+        if constexpr (sizeof(wchar_t) == 2) {
+            std::wstring unpairedW;
+            unpairedW.push_back(static_cast<wchar_t>(0xD800));
+            unpairedW.push_back(L'Y');
+            EXPECT_EQ(wideToUtf8(unpairedW), std::string("\xEF\xBF\xBDY"));
+        }
+
+        // collapseSpacesUtf8 never slices multi-byte UTF-8 sequences mid-codepoint
+        const std::string cjkEmoji = "Hi   \xE6\xB5\x8B\xE8\xAF\x95 \xF0\x9F\x9A\x80"; // "Hi   测试 🚀"
+        EXPECT_EQ(collapseSpacesUtf8(cjkEmoji, true, 4), std::string("Hi"));
+        EXPECT_EQ(collapseSpacesUtf8(cjkEmoji, true, 5), std::string("Hi"));
+        EXPECT_EQ(collapseSpacesUtf8(cjkEmoji, true, 6), std::string("Hi \xE6\xB5\x8B"));
+        EXPECT_EQ(collapseSpacesUtf8(cjkEmoji, true, 11), std::string("Hi \xE6\xB5\x8B\xE8\xAF\x95"));
+        EXPECT_EQ(collapseSpacesUtf8(cjkEmoji, true, 14), std::string("Hi \xE6\xB5\x8B\xE8\xAF\x95 \xF0\x9F\x9A\x80"));
+
+        // Polish/Czech/German/Cyrillic uppercase <-> lowercase parity
+        EXPECT_TRUE(isUnicodeUpperCp(0x0141));  // Ł
+        EXPECT_TRUE(!isUnicodeUpperCp(0x0142)); // ł
+        EXPECT_TRUE(isUnicodeUpperCp(0x0179));  // Ź
+        EXPECT_TRUE(!isUnicodeUpperCp(0x017A)); // ź
+        EXPECT_TRUE(isUnicodeUpperCp(0x017B));  // Ż
+        EXPECT_TRUE(!isUnicodeUpperCp(0x017C)); // ż
+        EXPECT_TRUE(isUnicodeUpperCp(0x017D));  // Ž
+        EXPECT_TRUE(!isUnicodeUpperCp(0x017E)); // ž
+        EXPECT_TRUE(isUnicodeUpperCp(0x1E9E));  // ẞ
+        EXPECT_EQ(toLowerUtf8("\xC5\x81\xC3\xB3" "d\xC5\xBA \xC5\xBB\xC3\xB3\xC5\x82w"),
+                  std::string("\xC5\x82\xC3\xB3" "d\xC5\xBA \xC5\xBC\xC3\xB3\xC5\x82w"));
+
+        // asciiStartsWithIgnoreCase
+        EXPECT_TRUE(asciiStartsWithIgnoreCase("TOPIC: Quantum Mechanics", "topic:"));
+        EXPECT_TRUE(asciiStartsWithIgnoreCase("GLOSSARY: a=b", "GLOSSARY:"));
+        EXPECT_TRUE(!asciiStartsWithIgnoreCase("TOP", "topic:"));
+        EXPECT_TRUE(!asciiStartsWithIgnoreCase("ASR_HINT:", "ASR:"));
+    }
 
     // Cross-platform macOS modifier aliases
     EXPECT_EQ(keyNameToVk("cmd"), KeyCode::Super);
@@ -227,6 +290,38 @@ void testMultilingualConfigRoundTrip() {
 
     removeFileIfExistsW(cfgPath);
     removeFileIfExistsW(legacyPath);
+
+    // Coalesced AppServices::saveConfigAsync flushes the final config on stopWorkers() without evicting bgWorker_ tasks
+    {
+        std::wstring asyncCfgPath = tmpDir + L"hoverdict_test_coalesced_cfg.json";
+        removeFileIfExistsW(asyncCfgPath);
+        AppServices svc;
+        svc.startWorkers();
+        std::atomic<int> bgTasksRan{ 0 };
+        for (int k = 0; k < 4; ++k) {
+            svc.bgWorker().submit([&bgTasksRan](const std::atomic<bool>&) {
+                platform::sleepMs(8);
+                bgTasksRan.fetch_add(1, std::memory_order_acq_rel);
+            });
+        }
+        for (int i = 1; i <= 45; ++i) {
+            AppConfig c;
+            c.captionPosX = 100 + i * 5;
+            c.captionFontSize = 14 + (i % 10);
+            svc.saveConfigAsync(asyncCfgPath, c);
+        }
+        const uint64_t bgDeadline = platform::monotonicMs() + 2000ULL;
+        while (bgTasksRan.load(std::memory_order_acquire) < 4 && platform::monotonicMs() < bgDeadline) {
+            platform::sleepMs(5);
+        }
+        svc.stopWorkers();
+        EXPECT_EQ(bgTasksRan.load(std::memory_order_acquire), 4);
+        AppConfig persisted;
+        EXPECT_TRUE(loadConfig(asyncCfgPath, persisted));
+        EXPECT_EQ(persisted.captionPosX, 100 + 45 * 5);
+        EXPECT_EQ(persisted.captionFontSize, 14 + (45 % 10));
+        removeFileIfExistsW(asyncCfgPath);
+    }
 }
 
 void testStartupConfigAndRegistry() {

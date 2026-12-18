@@ -44,9 +44,10 @@ private:
     };
 
     struct AsyncMsg {
-        enum class Type { CatalogLoaded, DownloadUpdate } type = Type::CatalogLoaded;
+        enum class Type { CatalogLoaded, DownloadUpdate, InstalledSpecsScanned } type = Type::CatalogLoaded;
         bool ok = false;
         std::vector<OfficialDictSpec> catalog;
+        std::unordered_set<std::string> installedIds;
         DictDownloadSnapshot dlSnap;
     };
 

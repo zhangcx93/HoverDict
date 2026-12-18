@@ -2,6 +2,8 @@
 
 #include "app/lookup_history.h"
 #include "common/types.h"
+#include "platform/display.h"
+#include "platform/win/win32_window_utils.h"
 #include "ui/win/d2d_surface.h"
 #include "ui/win/d2d_widgets.h"
 #include "ui/win/dict_card_primitives.h"
@@ -13,6 +15,8 @@
 #include <dwrite.h>
 #include <wrl/client.h>
 
+#include <array>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -74,6 +78,10 @@ private:
     static constexpr float kRailH = 40.0f;
     static constexpr float kStatusBarH = 28.0f;
     static constexpr float kPadX = ui::kSpace2XL;
+    static constexpr UINT_PTR kTimerCopiedToast = 7101;
+    static constexpr UINT_PTR kTimerPillDeleteReveal = 7102;
+    static constexpr UINT kPillDeleteRevealDelayMs = 260;
+    static constexpr UINT WM_APP_MAIN_VSYNC = WM_APP + 46;
 
     enum MainCtrl : int {
         CtrlNone = 0,
@@ -111,10 +119,19 @@ private:
         std::string speakText;
         bool hasAi = false;
         bool hasTranslation = false;
+        Microsoft::WRL::ComPtr<IDWriteTextLayout> ctxLay;
+        float ctxHeightDip = 0.0f;
         ui::BilingualSentenceBlock sentBlock;
         float boxX = 0.0f;
         float boxY = 0.0f;
         RectF speakerRect{};
+    };
+
+    struct CachedTooltipSlot {
+        UINT_PTR id = 0;
+        bool added = false;
+        RECT rectPx{};
+        std::wstring text;
     };
 
     static LRESULT CALLBACK editSubProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
@@ -142,6 +159,14 @@ private:
     bool isPointInHistoryRail(float x, float y) const;
     void hitTest(float x, float y, int& outCtrl, int& outPillIdx, bool& outPillDel, int& outEncSpkIdx) const;
     void refreshHoverAtCursor(bool forceRepaint = false);
+    void startAnimPacer();
+    void stopAnimPacer();
+    void tickAnimation();
+
+    // Implemented in main_window_rail.cpp
+    void handleRailMouseDown(float x, float y);
+    bool handleRailMouseMove(float x);
+    void handleRailMouseUp(bool& outWasDragging, uint64_t& outDownPillId, bool& outDownPillDel);
 
     void onSearchTextChanged();
     void onSubmitQuery();
@@ -153,7 +178,13 @@ private:
     void showPillContextMenu(uint64_t itemId, int screenX, int screenY);
     void rebuildContentLayouts();
 
-    // Implemented in main_window_render.cpp
+    // Implemented in main_window_render.cpp / main_window_rail.cpp
+    static void drawCenteredText(ID2D1RenderTarget* rt, IDWriteFactory* dw, const std::wstring& s,
+                                 IDWriteTextFormat* fmt, float fontSize, const RectF& r, ID2D1Brush* br,
+                                 DWRITE_TEXT_ALIGNMENT hAlign = DWRITE_TEXT_ALIGNMENT_CENTER,
+                                 bool ellipsisTrim = false);
+    static void drawRoundedBox(ID2D1RenderTarget* rt, const RectF& r, float rad,
+                               ID2D1Brush* fill, ID2D1Brush* border = nullptr, float sw = 1.0f);
     void renderToDC(HDC targetDc);
     void drawHistoryRail(ID2D1RenderTarget* rt, const ui::UiPalette& pal, const ui::UiBrushes& br,
                          UiLang uiLang, float topY, float W);
@@ -215,9 +246,16 @@ private:
 
     // Detail vertical scroll + history pill rail horizontal scroll / drag-slide
     float scrollY_ = 0.0f;
+    float targetScrollY_ = 0.0f;
     float maxScrollY_ = 0.0f;
     float historyScrollX_ = 0.0f;
+    float targetHistoryScrollX_ = 0.0f;
     float historyMaxScrollX_ = 0.0f;
+    float speakPulse_ = 0.0f;
+    platform::win32::VsyncFramePacer vsyncPacer_;
+    bool vsyncReady_ = false;
+    bool animRunning_ = false;
+    std::chrono::steady_clock::time_point lastAnimTick_{};
     bool railPointerDown_ = false;
     bool railDragging_ = false;
     uint64_t railDownPillId_ = 0;
@@ -256,6 +294,30 @@ private:
     ui::DictSenseBlock senseBlock_;
     ui::BilingualSentenceBlock sentenceBlock_;
     std::vector<WordEncounterLayout> wordEncounters_;
+    std::array<CachedTooltipSlot, 4> cachedTips_{};
+    float lastContentLayoutW_ = 0.0f;
+
+    // Cached result-card DirectWrite layouts rebuilt only when displayed data or width changes
+    Microsoft::WRL::ComPtr<IDWriteTextLayout> layHeadword_;
+    Microsoft::WRL::ComPtr<IDWriteTextLayout> layTags_;
+    Microsoft::WRL::ComPtr<IDWriteTextLayout> layTypoChip_;
+    Microsoft::WRL::ComPtr<IDWriteTextLayout> layLemmaChip_;
+    Microsoft::WRL::ComPtr<IDWriteTextLayout> layPhonetic_;
+    Microsoft::WRL::ComPtr<IDWriteTextLayout> layMissingHint_;
+    Microsoft::WRL::ComPtr<IDWriteTextLayout> laySentenceQuery_;
+    Microsoft::WRL::ComPtr<IDWriteTextLayout> laySentenceNote_;
+    std::wstring typoChipText_;
+    std::wstring lemmaChipText_;
+    float headwordWidthDip_ = 0.0f;
+    float headwordHeightDip_ = 30.0f;
+    float headwordOptMidDip_ = 13.0f;
+    float rightTagsReserveDip_ = 0.0f;
+    float typoChipWidthDip_ = 0.0f;
+    float lemmaChipWidthDip_ = 0.0f;
+    float phoneticWidthDip_ = 0.0f;
+    float phoneticOptMidDip_ = 10.0f;
+    float sentenceQueryHeightDip_ = 22.0f;
+    float sentenceNoteHeightDip_ = 20.0f;
 };
 
 } // namespace hoverdict

@@ -6,6 +6,7 @@
 #include "dict/dict_downloader.h"
 #include "ui/win/d2d_widgets.h"
 #include "ui/win/settings/dict_catalog_dialog.h"
+#include "ui/win/settings/settings_widgets.h"
 #include "ui/win/tray_icon.h"
 #include "ui/win/window_chrome.h"
 
@@ -14,6 +15,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace hoverdict {
@@ -55,6 +57,15 @@ private:
         bool inViewport = false;
     };
 
+    struct AsyncMsg {
+        enum class Type { DictProgress, ModelProgress, StorageScan } type = Type::DictProgress;
+        DictDownloadSnapshot dictSnap;
+        DownloadStateSnapshot modelSnap;
+        std::vector<InstalledModel> models;
+        std::unordered_set<std::string> installedDictIds;
+        std::vector<std::string> discoveredDictPaths;
+    };
+
     LRESULT handleMessage(UINT msg, WPARAM wParam, LPARAM lParam);
     const HitRegion* findHit(float x, float y, bool forClick) const;
     bool isHov(HitKind k, int idx = -1, const std::string& id = "") const;
@@ -66,7 +77,8 @@ private:
     void addDictPathUnique(const std::string& storedPath);
     bool isDictConfiguredOrInstalled(const OfficialDictSpec& spec) const;
     bool isModelInstalled(const std::string& modelId) const;
-    void refreshInstalledModels();
+    void refreshInstalledAssetsAsync();
+    void drainAsyncMailbox();
     void handleClick(const HitRegion& hit);
     void openDictCatalogDialog();
     void rebindDictDownloaderObserver();
@@ -110,12 +122,16 @@ private:
     ModelManager* modelManager_ = nullptr;
     uint64_t dictObsToken_ = 0;
     uint64_t modelObsToken_ = 0;
+    std::shared_ptr<settings_ui::AsyncMailbox<AsyncMsg>> mailbox_;
+    settings_ui::JoinableTaskGroup asyncTasks_;
     std::unique_ptr<DictCatalogDialog> dictDlg_;
     CompleteCallback onComplete_;
     bool completedFired_ = false;
     bool openSettingsAfter_ = false;
 
     std::vector<InstalledModel> installedModels_;
+    std::unordered_set<std::string> installedDictIds_;
+    std::vector<std::string> discoveredDictPaths_;
     DictDownloadSnapshot dictDlSnap_;
     DownloadStateSnapshot modelDlSnap_;
 

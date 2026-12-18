@@ -286,6 +286,64 @@ CaptionControlHit hitTestCaptionControls(const CaptionChromeLayout& chrome,
     return CaptionControlHit::None;
 }
 
+CaptionDragKind hitTestCaptionResizeGripDip(float xDip,
+                                            float yDip,
+                                            float widthDip,
+                                            float heightDip,
+                                            bool locked) {
+    if (locked || widthDip <= 0.0f || heightDip <= 0.0f) return CaptionDragKind::None;
+    const float g = kCaptionResizeGripDip;
+    const float c = 13.0f;
+
+    const bool l = (xDip >= 0.0f && xDip < g), r = (xDip <= widthDip && xDip > widthDip - g);
+    const bool t = (yDip >= 0.0f && yDip < g), b = (yDip <= heightDip && yDip > heightDip - g);
+    const bool cl = (xDip >= 0.0f && xDip < c), cr = (xDip <= widthDip && xDip > widthDip - c);
+    const bool ct = (yDip >= 0.0f && yDip < c), cb = (yDip <= heightDip && yDip > heightDip - c);
+
+    if ((l && ct) || (t && cl)) return CaptionDragKind::ResizeTL;
+    if ((r && ct) || (t && cr)) return CaptionDragKind::ResizeTR;
+    if ((l && cb) || (b && cl)) return CaptionDragKind::ResizeBL;
+    if ((r && cb) || (b && cr)) return CaptionDragKind::ResizeBR;
+    if (l) return CaptionDragKind::ResizeL;
+    if (r) return CaptionDragKind::ResizeR;
+    if (t) return CaptionDragKind::ResizeT;
+    if (b) return CaptionDragKind::ResizeB;
+    return CaptionDragKind::None;
+}
+
+RectI computeCaptionDraggedRect(CaptionDragKind kind,
+                                const RectI& startRectPx,
+                                int dxPx,
+                                int dyPx,
+                                float dpiScale) {
+    RectI r = startRectPx;
+    if (kind == CaptionDragKind::None) return r;
+    if (kind == CaptionDragKind::MoveWindow) {
+        r.left += dxPx; r.right += dxPx;
+        r.top  += dyPx; r.bottom += dyPx;
+        return r;
+    }
+    const float sc = std::max(1.0f, dpiScale);
+    const int minW = static_cast<int>(std::lround(kCaptionMinWidthDip * sc));
+    const int maxW = static_cast<int>(std::lround(kCaptionMaxWidthDip * sc));
+    const int minH = static_cast<int>(std::lround(kCaptionMinHeightDip * sc));
+    const int maxH = static_cast<int>(std::lround(kCaptionMaxHeightDip * sc));
+
+    if (kind == CaptionDragKind::ResizeL || kind == CaptionDragKind::ResizeTL || kind == CaptionDragKind::ResizeBL) {
+        r.left = std::clamp(r.left + dxPx, r.right - maxW, r.right - minW);
+    }
+    if (kind == CaptionDragKind::ResizeR || kind == CaptionDragKind::ResizeTR || kind == CaptionDragKind::ResizeBR) {
+        r.right = std::clamp(r.right + dxPx, r.left + minW, r.left + maxW);
+    }
+    if (kind == CaptionDragKind::ResizeT || kind == CaptionDragKind::ResizeTL || kind == CaptionDragKind::ResizeTR) {
+        r.top = std::clamp(r.top + dyPx, r.bottom - maxH, r.bottom - minH);
+    }
+    if (kind == CaptionDragKind::ResizeB || kind == CaptionDragKind::ResizeBL || kind == CaptionDragKind::ResizeBR) {
+        r.bottom = std::clamp(r.bottom + dyPx, r.top + minH, r.top + maxH);
+    }
+    return r;
+}
+
 CaptionTransStyle resolveCaptionTransStyle(const std::string& fontColorKey,
                                            const std::string& bgStyleKey) {
     CaptionTransStyle st;
@@ -315,6 +373,37 @@ CaptionTransStyle resolveCaptionTransStyle(const std::string& fontColorKey,
         st.lineStripAlpha = 0.0f;
     }
     return st;
+}
+
+CaptionSegmentDisplayLines resolveCaptionSegmentDisplayLines(
+    CaptionDisplayMode mode,
+    const CaptionSegment& seg,
+    const std::string& animatedOriginal,
+    const std::string& animatedTranslation) {
+    CaptionSegmentDisplayLines out;
+    const bool wantOrig = (mode == CaptionDisplayMode::OriginalOnly ||
+                           mode == CaptionDisplayMode::Bilingual);
+    const bool wantTrans = (mode == CaptionDisplayMode::TranslationOnly ||
+                            mode == CaptionDisplayMode::Bilingual);
+
+    if (wantOrig) {
+        out.originalText = trimAscii(animatedOriginal);
+    }
+    if (wantTrans) {
+        out.translationText = trimAscii(animatedTranslation);
+        if (mode == CaptionDisplayMode::TranslationOnly &&
+            out.translationText.empty() &&
+            seg.sameLanguage &&
+            !animatedOriginal.empty()) {
+            out.translationText = trimAscii(animatedOriginal);
+        }
+    }
+
+    out.origIsPrimary = (mode == CaptionDisplayMode::OriginalOnly) ||
+                        (mode == CaptionDisplayMode::Bilingual &&
+                         out.translationText.empty() &&
+                         seg.sameLanguage);
+    return out;
 }
 
 std::u16string utf8ToUtf16WithOffsets(const std::string& utf8,
