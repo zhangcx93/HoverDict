@@ -409,7 +409,7 @@ public:
                              if (AXIsProcessTrusted()) startHotkeyTapIfPossible();
                              mainWnd_.refreshPermissionsBanner();
                              mainWnd_.showAndFocus();
-                             if (openSettingsAfter) openSettings();
+                             if (openSettingsAfter) openSettings(isAiEffectivelyConfigured(updated) ? -1 : 2);
                          },
                          [this]() {
                              if (AXIsProcessTrusted()) startHotkeyTapIfPossible();

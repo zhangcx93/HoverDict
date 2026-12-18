@@ -173,6 +173,12 @@ void SettingsWindow::triggerProviderTestConnection() {
         externalStatusKind_ = 1;
     } else {
         target = 2;
+        if (cloudApiMode_ != CloudApiMode::Custom && trimAscii(preview.ai.cloudApiKey).empty()) {
+            cloudStatusText_ = trW(uiLang_, StrId::SetStatusNeedApiKey);
+            cloudStatusKind_ = 3;
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return;
+        }
         cloudStatusText_ = trW(uiLang_, StrId::SetStatusTestingCloud);
         cloudStatusKind_ = 1;
     }

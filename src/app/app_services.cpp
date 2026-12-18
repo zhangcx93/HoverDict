@@ -53,6 +53,12 @@ AiStatusLabel formatLocalizedAiStatus(const AppConfig& cfg) {
         return { trUtf8(lang, StrId::MainAiStatusNotConfigured), false };
     }
     if (prov == AiProvider::CloudApi) {
+        if (cfg.ai.cloudApiMode == "gemini") {
+            return { trUtf8(lang, StrId::SetCloudModeGemini), true };
+        }
+        if (cfg.ai.cloudApiMode == "openai") {
+            return { trUtf8(lang, StrId::SetCloudModeOpenAi), true };
+        }
         return { "Cloud \xC2\xB7 " + cfg.ai.cloudModel, true };
     }
     if (prov == AiProvider::ExternalLocal) {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ai/local_runtime.h"
+#include "common/config.h"
 #include "common/i18n.h"
 #include "common/key_codes.h"
 #include "common/types.h"
@@ -54,6 +55,7 @@ enum ActionKind : int {
     ACT_EXT_AUTO_DETECT,
     ACT_EXT_TEST,
     ACT_TOGGLE_EXT_VISION,
+    ACT_CLOUD_MODE_SEG,
     ACT_CLOUD_PRESET,
     ACT_CLOUD_TEST,
     ACT_TOGGLE_CLOUD_VISION,
@@ -180,12 +182,16 @@ inline const std::vector<EndpointPreset>& externalPresets() {
 }
 
 inline const std::vector<EndpointPreset>& cloudPresets() {
-    static const std::vector<EndpointPreset> kPresets = {
-        { L"OpenAI",     "https://api.openai.com/v1/chat/completions",             "gpt-4o-mini",                 false, "",                 "" },
-        { L"Gemini",     "https://generativelanguage.googleapis.com/v1beta",       "gemini-3.5-flash-lite",       true,  "gemini-3.6-flash", "gemini-decision-2" },
-        { L"DeepSeek",   "https://api.deepseek.com/v1/chat/completions",           "deepseek-chat",               false, "",                 "" },
-        { L"OpenRouter", "https://openrouter.ai/api/v1/chat/completions",          "google/gemini-3.5-flash-lite", false, "",                "" }
-    };
+    static const std::vector<EndpointPreset> kPresets = []() {
+        const auto& oai = officialCloudApiSpec(CloudApiMode::OpenAiOfficial);
+        const auto& gem = officialCloudApiSpec(CloudApiMode::GeminiOfficial);
+        return std::vector<EndpointPreset>{
+            { L"OpenAI",     oai.endpoint, oai.primaryModel, oai.fastPipeline, oai.translateModel, oai.decisionModel },
+            { L"Gemini",     gem.endpoint, gem.primaryModel, gem.fastPipeline, gem.translateModel, gem.decisionModel },
+            { L"DeepSeek",   "https://api.deepseek.com/v1/chat/completions",  "deepseek-chat",               false, "", "" },
+            { L"OpenRouter", "https://openrouter.ai/api/v1/chat/completions", "google/gemini-3.5-flash-lite", false, "", "" }
+        };
+    }();
     return kPresets;
 }
 

@@ -90,22 +90,32 @@ float SettingsWindow::layoutAiSetupTab(const LayoutMetrics& m, float y) {
             ui::HStack actRow(body.take(ui::kControlH, 10.0f), ui::kSpaceMD);
             addTarget(ACT_EXT_TEST, actRow.takeLeft(measureBtnW(StrId::SetBtnTestConn, 118.0f, 16.0f), ui::kControlH), false);
         } else if (activeProvider_ == AiProvider::CloudApi) {
-            ui::HStack presetRow(body.take(30.0f), ui::kSpaceSM);
-            const auto& cp = cloudPresets();
-            for (int i = 0; i < static_cast<int>(cp.size()); ++i) {
-                addTarget(ACT_CLOUD_PRESET, presetRow.takeLeft(measureBtnW(cp[i].label, 84.0f, 14.0f), 30.0f), false, i);
-            }
-            aiLay_.fCloudEndpoint = ui::makeLabeledField(body.take(fieldH), kInputH);
-            auto r2 = ui::splitWeighted(body.take(fieldH), { 0.48f, 0.52f }, 14.0f);
-            aiLay_.fCloudModel  = ui::makeLabeledField(r2[0], kInputH);
-            aiLay_.fCloudApiKey = ui::makeLabeledField(r2[1], kInputH);
+            aiLay_.cloudServiceLbl = body.take(16.0f);
+            auto modeSeg = ui::layoutSegmented(body.take(ui::kButtonLgH, 5.0f), 3);
+            for (int i = 0; i < 3; ++i) addTarget(ACT_CLOUD_MODE_SEG, modeSeg.items[i], false, i);
 
-            addTarget(ACT_TOGGLE_CLOUD_VISION, body.take(28.0f, ui::kSpaceSM), false);
-            addTarget(ACT_TOGGLE_CLOUD_FAST, body.take(40.0f, 6.0f), false);
-            if (cloudFastPipeline_) {
-                auto r3 = ui::splitWeighted(body.take(fieldH), { 0.50f, 0.50f }, 14.0f);
-                aiLay_.fCloudTransModel    = ui::makeLabeledField(r3[0], kInputH);
-                aiLay_.fCloudDecisionModel = ui::makeLabeledField(r3[1], kInputH);
+            if (cloudApiMode_ != CloudApiMode::Custom) {
+                aiLay_.fCloudApiKey = ui::makeLabeledField(body.take(fieldH), kInputH);
+                aiLay_.cloudOfficialCard = body.take(62.0f, ui::kSpaceSM);
+                addTarget(ACT_TOGGLE_CLOUD_VISION, body.take(28.0f, ui::kSpaceSM), false);
+            } else {
+                ui::HStack presetRow(body.take(30.0f), ui::kSpaceSM);
+                const auto& cp = cloudPresets();
+                for (int i = 0; i < static_cast<int>(cp.size()); ++i) {
+                    addTarget(ACT_CLOUD_PRESET, presetRow.takeLeft(measureBtnW(cp[i].label, 84.0f, 14.0f), 30.0f), false, i);
+                }
+                aiLay_.fCloudEndpoint = ui::makeLabeledField(body.take(fieldH), kInputH);
+                auto r2 = ui::splitWeighted(body.take(fieldH), { 0.48f, 0.52f }, 14.0f);
+                aiLay_.fCloudModel  = ui::makeLabeledField(r2[0], kInputH);
+                aiLay_.fCloudApiKey = ui::makeLabeledField(r2[1], kInputH);
+
+                addTarget(ACT_TOGGLE_CLOUD_VISION, body.take(28.0f, ui::kSpaceSM), false);
+                addTarget(ACT_TOGGLE_CLOUD_FAST, body.take(40.0f, 6.0f), false);
+                if (cloudFastPipeline_) {
+                    auto r3 = ui::splitWeighted(body.take(fieldH), { 0.50f, 0.50f }, 14.0f);
+                    aiLay_.fCloudTransModel    = ui::makeLabeledField(r3[0], kInputH);
+                    aiLay_.fCloudDecisionModel = ui::makeLabeledField(r3[1], kInputH);
+                }
             }
             ui::HStack actRow(body.take(ui::kControlH, ui::kSpaceSM), ui::kSpaceMD);
             addTarget(ACT_CLOUD_TEST, actRow.takeLeft(measureBtnW(StrId::SetBtnTestConn, 118.0f, 16.0f), ui::kControlH), false);
@@ -268,6 +278,13 @@ void SettingsWindow::renderAiSetupTab(const ui::UiPainter& p, const LayoutMetric
         p.drawLabeledInput(aiLay_.fExtApiKey, edExtApiKey_, trW(uiLang_, StrId::SetLblLocalApiKey));
     } else if (activeProvider_ == AiProvider::CloudApi) {
         p.drawSectionLabel(aiLay_.cfgSecHdr, trW(uiLang_, StrId::SetSecCloudCfg));
+        p.drawVCentered(trW(uiLang_, StrId::SetLblCloudService), ui::text::fieldLabel(), aiLay_.cloudServiceLbl, p.br.sec.Get());
+        p.drawSegmented(collectSegments(ACT_CLOUD_MODE_SEG, 3), static_cast<int>(cloudApiMode_), {
+            trW(uiLang_, StrId::SetCloudModeGemini),
+            trW(uiLang_, StrId::SetCloudModeOpenAi),
+            trW(uiLang_, StrId::SetCloudModeCustom)
+        });
+
         const auto& cp = cloudPresets();
         for (const auto& t : targets_) {
             if (t.kind == ACT_CLOUD_PRESET && t.index >= 0 && t.index < static_cast<int>(cp.size())) {
@@ -285,12 +302,29 @@ void SettingsWindow::renderAiSetupTab(const ui::UiPainter& p, const LayoutMetric
                                 hasSt ? noticeBrush(p, cloudStatusKind_) : p.br.muted.Get());
             }
         }
-        p.drawLabeledInput(aiLay_.fCloudEndpoint, edCloudEndpoint_, trW(uiLang_, StrId::SetLblCloudEp));
-        p.drawLabeledInput(aiLay_.fCloudModel, edCloudModel_, trW(uiLang_, StrId::SetLblModelName));
-        p.drawLabeledInput(aiLay_.fCloudApiKey, edCloudApiKey_, trW(uiLang_, StrId::SetLblApiKey));
-        if (cloudFastPipeline_) {
-            p.drawLabeledInput(aiLay_.fCloudTransModel, edCloudTransModel_, trW(uiLang_, StrId::SetLblCloudTransModel));
-            p.drawLabeledInput(aiLay_.fCloudDecisionModel, edCloudDecisionModel_, trW(uiLang_, StrId::SetLblCloudDecisionModel));
+
+        if (cloudApiMode_ != CloudApiMode::Custom) {
+            const bool isGem = (cloudApiMode_ == CloudApiMode::GeminiOfficial);
+            p.drawLabeledInput(aiLay_.fCloudApiKey, edCloudApiKey_,
+                               trW(uiLang_, isGem ? StrId::SetLblGeminiApiKey : StrId::SetLblOpenAiApiKey));
+            p.drawBox(aiLay_.cloudOfficialCard, ui::kRadiusInset, p.br.inset.Get(), p.br.insetBorder.Get());
+            RectF inner = ui::insetRect(aiLay_.cloudOfficialCard, 14.0f, 10.0f);
+            p.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(inner.left + 4.0f, inner.top + 9.0f), 3.75f, 3.75f),
+                              p.br.success.Get());
+            RectF titleR{ inner.left + 14.0f, inner.top, inner.right, inner.top + 18.0f };
+            RectF descR{ inner.left + 14.0f, inner.top + 20.0f, inner.right, inner.bottom };
+            p.drawVCentered(trW(uiLang_, isGem ? StrId::SetCloudOfficialGeminiTitle : StrId::SetCloudOfficialOpenAiTitle),
+                            ui::text::caption(true), titleR, p.br.primary.Get());
+            p.drawText(trW(uiLang_, isGem ? StrId::SetCloudOfficialGeminiDesc : StrId::SetCloudOfficialOpenAiDesc),
+                       ui::text::captionWrap(), descR, p.br.muted.Get());
+        } else {
+            p.drawLabeledInput(aiLay_.fCloudEndpoint, edCloudEndpoint_, trW(uiLang_, StrId::SetLblCloudEp));
+            p.drawLabeledInput(aiLay_.fCloudModel, edCloudModel_, trW(uiLang_, StrId::SetLblModelName));
+            p.drawLabeledInput(aiLay_.fCloudApiKey, edCloudApiKey_, trW(uiLang_, StrId::SetLblApiKey));
+            if (cloudFastPipeline_) {
+                p.drawLabeledInput(aiLay_.fCloudTransModel, edCloudTransModel_, trW(uiLang_, StrId::SetLblCloudTransModel));
+                p.drawLabeledInput(aiLay_.fCloudDecisionModel, edCloudDecisionModel_, trW(uiLang_, StrId::SetLblCloudDecisionModel));
+            }
         }
     } else {
         p.drawSectionLabel(aiLay_.cfgSecHdr, trW(uiLang_, StrId::SetSecOfflineMode));
@@ -326,6 +360,34 @@ bool SettingsWindow::handleAiSetupAction(const ClickTarget& ct) {
                 !(ct.kind == ACT_TOGGLE_EXT_VISION ? extVisionOn_ : cloudVisionOn_);
             footerNotice_.clear();
             InvalidateRect(hwnd_, nullptr, FALSE);
+            return true;
+
+        case ACT_CLOUD_MODE_SEG:
+            if (ct.index >= 0 && ct.index <= 2) {
+                CloudApiMode nextMode = static_cast<CloudApiMode>(ct.index);
+                if (nextMode != cloudApiMode_) {
+                    saveCloudEditsToConfig();
+                    cloudApiMode_ = nextMode;
+                    if (cloudApiMode_ != CloudApiMode::Custom) {
+                        applyOfficialCloudApiMode(workingCfg_.ai, cloudApiMode_);
+                    } else {
+                        workingCfg_.ai.cloudApiMode = "custom";
+                        if (hasSavedCustomCloudDraft_) {
+                            workingCfg_.ai.cloudEndpoint = customCloudEp_;
+                            workingCfg_.ai.cloudModel = customCloudModel_;
+                            workingCfg_.ai.cloudFastPipeline = customCloudFast_;
+                            workingCfg_.ai.cloudTranslateModel = customCloudTransModel_;
+                            workingCfg_.ai.cloudDecisionModel = customCloudDecisionModel_;
+                        }
+                    }
+                    cloudFastPipeline_ = workingCfg_.ai.cloudFastPipeline;
+                    syncCloudEditsFromConfig();
+                    cloudStatusText_.clear();
+                    cloudStatusKind_ = 0;
+                    footerNotice_.clear();
+                    relayoutAndRepaint();
+                }
+            }
             return true;
 
         case ACT_TOGGLE_CLOUD_FAST:

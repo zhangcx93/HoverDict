@@ -1,4 +1,6 @@
 #include "ui/win/onboarding_window.h"
+#include "ai/ai_client.h"
+#include "ai/ai_decision.h"
 #include "platform/platform.h"
 #include "platform/win/win32_window_utils.h"
 #include "common/config.h"
@@ -20,6 +22,7 @@ namespace {
 
 constexpr wchar_t kOnbClassName[] = L"HoverDict_OnboardingWnd";
 constexpr UINT WM_APP_ONB_ASYNC = WM_APP + 141;
+constexpr int kOnbCloudKeyEditId = 4301;
 constexpr float kTitleBarH = ui::kTitleBarH;
 constexpr float kStepperH = 52.0f;
 constexpr float kFooterH = ui::kFooterH;
@@ -59,6 +62,14 @@ bool OnboardingWindow::show(HINSTANCE hInst, const AppConfig& currentCfg,
     step_ = 0;
     scrollY_ = 0.0f;
     statusNotice_.clear();
+    cloudTestStatus_.clear();
+    cloudTestStatusKind_ = 0;
+    cloudKeyFieldRect_ = {};
+    {
+        CloudApiMode inferred = inferCloudApiMode(workingCfg_.ai);
+        cloudOfficialMode_ = (inferred == CloudApiMode::OpenAiOfficial)
+            ? CloudApiMode::OpenAiOfficial : CloudApiMode::GeminiOfficial;
+    }
     installedModels_.clear();
     installedDictIds_.clear();
     discoveredDictPaths_.clear();
@@ -89,7 +100,7 @@ bool OnboardingWindow::show(HINSTANCE hInst, const AppConfig& currentCfg,
 
     std::wstring title = trW(uiLang_, StrId::OnbWindowTitle);
     hwnd_ = CreateWindowExW(0, kOnbClassName, title.c_str(),
-                            WS_OVERLAPPEDWINDOW & ~(WS_MAXIMIZEBOX | WS_THICKFRAME),
+                            (WS_OVERLAPPEDWINDOW & ~(WS_MAXIMIZEBOX | WS_THICKFRAME)) | WS_CLIPCHILDREN,
                             pos.x, pos.y, outer.cx, outer.cy, nullptr, nullptr, hInst_, this);
     if (!hwnd_) return false;
 
@@ -136,6 +147,8 @@ void OnboardingWindow::close() {
     asyncTasks_.reapFinished();
     if (hwnd_ && IsWindow(hwnd_)) DestroyWindow(hwnd_);
     hwnd_ = nullptr;
+    edCloudKey_ = nullptr;
+    editHost_.resetResources();
     appIcons_.reset();
     surf_.release();
 }
@@ -193,7 +206,126 @@ void OnboardingWindow::setStep(int step) {
     step_ = std::max(0, std::min(3, step));
     scrollY_ = 0.0f;
     targetDropOpen_ = false;
+    if (step_ != 2) cloudKeyFieldRect_ = {};
+    positionNativeEdits();
     if (hwnd_ && IsWindow(hwnd_)) { InvalidateRect(hwnd_, nullptr, FALSE); UpdateWindow(hwnd_); }
+}
+
+void OnboardingWindow::createCloudKeyEdit() {
+    edCloudKey_ = editHost_.createEdit(kOnbCloudKeyEditId, ES_PASSWORD, L"");
+    updateCloudKeyCue();
+    if (edCloudKey_ && workingCfg_.ai.effectiveProvider() == AiProvider::CloudApi &&
+        inferCloudApiMode(workingCfg_.ai) == cloudOfficialMode_ &&
+        !workingCfg_.ai.cloudApiKey.empty()) {
+        suppressKeyChange_ = true;
+        ui::setEditTextUtf8(edCloudKey_, workingCfg_.ai.cloudApiKey);
+        suppressKeyChange_ = false;
+    }
+}
+
+void OnboardingWindow::updateCloudKeyCue() {
+    if (!edCloudKey_) return;
+    editHost_.setCue(edCloudKey_, trW(uiLang_, cloudOfficialMode_ == CloudApiMode::GeminiOfficial
+                                                   ? StrId::OnbCloudKeyCueGemini
+                                                   : StrId::OnbCloudKeyCueOpenAi));
+}
+
+void OnboardingWindow::positionNativeEdits() {
+    if (!hwnd_ || !edCloudKey_) return;
+    editHost_.ensureFont(dpiScale_, uiLang_);
+    const float bodyTop = kTitleBarH + kStepperH;
+    const float bodyBottom = clientH_ - kFooterH;
+    const bool showKey = (step_ == 2 && !cloudKeyFieldRect_.empty());
+    RectF docRect{};
+    if (showKey) {
+        docRect = { cloudKeyFieldRect_.left, bodyTop + cloudKeyFieldRect_.top,
+                    cloudKeyFieldRect_.right, bodyTop + cloudKeyFieldRect_.bottom };
+    }
+    editHost_.beginBatch();
+    editHost_.place(edCloudKey_, docRect, dpiScale_, showKey, true, 10.0f,
+                    scrollY_, bodyTop + 2.0f, bodyBottom - 2.0f);
+    editHost_.endBatch();
+}
+
+void OnboardingWindow::applyOfficialCloudKeyFromEdit() {
+    if (!edCloudKey_) return;
+    const std::string key = trimAscii(ui::getEditTextUtf8(edCloudKey_));
+    cloudTestStatus_.clear();
+    cloudTestStatusKind_ = 0;
+    if (!key.empty()) {
+        workingCfg_.ai.enabled = true;
+        workingCfg_.ai.provider = aiProviderToString(AiProvider::CloudApi);
+        workingCfg_.ai.mode = "openai_api";
+        workingCfg_.ai.cloudApiKey = key;
+        workingCfg_.ai.cloudVisionEnabled = true;
+        workingCfg_.ai.managedLlama.autoStart = false;
+        workingCfg_.ai.managedLlama.translateAutoStart = false;
+        applyOfficialCloudApiMode(workingCfg_.ai, cloudOfficialMode_);
+        openSettingsAfter_ = false;
+        statusNotice_ = trW(uiLang_, cloudOfficialMode_ == CloudApiMode::GeminiOfficial
+                                         ? StrId::OnbCloudGeminiReady
+                                         : StrId::OnbCloudOpenAiReady);
+    } else {
+        workingCfg_.ai.cloudApiKey.clear();
+        if (workingCfg_.ai.effectiveProvider() == AiProvider::CloudApi &&
+            workingCfg_.ai.isExplicitOfficialCloudMode()) {
+            workingCfg_.ai.provider = aiProviderToString(AiProvider::BuiltinLocal);
+            workingCfg_.ai.mode = "local_vlm";
+        }
+        statusNotice_.clear();
+    }
+}
+
+void OnboardingWindow::triggerOfficialCloudTest() {
+    const std::string key = edCloudKey_ ? trimAscii(ui::getEditTextUtf8(edCloudKey_)) : std::string{};
+    if (key.empty()) {
+        cloudTestStatus_ = trW(uiLang_, StrId::SetStatusNeedApiKey);
+        cloudTestStatusKind_ = 3;
+        if (edCloudKey_ && IsWindowVisible(edCloudKey_)) SetFocus(edCloudKey_);
+        return;
+    }
+    applyOfficialCloudKeyFromEdit();
+    cloudTestStatus_ = trW(uiLang_, StrId::SetStatusTestingCloud);
+    cloudTestStatusKind_ = 1;
+
+    auto mb = mailbox_;
+    if (!mb) return;
+    const auto& spec = officialCloudApiSpec(cloudOfficialMode_);
+    const std::string ep = spec.endpoint;
+    const std::string md = spec.primaryModel;
+    const std::string trMd = spec.fastPipeline ? std::string(spec.translateModel) : std::string{};
+    const std::string decMd = spec.fastPipeline ? std::string(spec.decisionModel) : std::string{};
+    const uint64_t reqGen = ++cloudTestGen_;
+
+    asyncTasks_.spawn([mb, reqGen, ep, md, key, trMd, decMd]() {
+        std::string msgStr;
+        bool ok = AiClient::testConnection(ep, md, key, msgStr, mb->cancelFlag(), 15000);
+        if (ok && !trMd.empty() && trMd != md && !mb->isCancelled()) {
+            std::string trMsg;
+            if (!AiClient::testConnection(ep, trMd, key, trMsg, mb->cancelFlag(), 15000)) {
+                ok = false;
+                msgStr = "Primary OK, translator " + trMsg;
+            } else {
+                msgStr += " \xC2\xB7 Translate OK";
+            }
+        }
+        if (ok && !decMd.empty() && !mb->isCancelled()) {
+            std::string decMsg;
+            if (!testDecisionConnection(ep, decMd, key, decMsg, mb->cancelFlag(), 10000)) {
+                ok = false;
+                msgStr = "Primary OK, decision " + decMsg;
+            } else {
+                msgStr += " \xC2\xB7 Decision OK";
+            }
+        }
+        if (mb->isCancelled()) return;
+        AsyncMsg m;
+        m.type = AsyncMsg::Type::CloudTest;
+        m.ok = ok;
+        m.reqGen = reqGen;
+        m.text = std::move(msgStr);
+        mb->post(std::move(m));
+    });
 }
 
 void OnboardingWindow::refreshInstalledAssetsAsync() {
@@ -242,6 +374,11 @@ void OnboardingWindow::drainAsyncMailbox() {
             modelDlSnap_ = std::move(m.modelSnap);
             if (modelDlSnap_.finished && modelDlSnap_.ok) {
                 refreshInstalledAssetsAsync();
+            }
+        } else if (m.type == AsyncMsg::Type::CloudTest) {
+            if (m.reqGen == cloudTestGen_) {
+                cloudTestStatus_ = utf8ToWide(m.text);
+                cloudTestStatusKind_ = m.ok ? 2 : 3;
             }
         }
     }
@@ -344,7 +481,17 @@ bool OnboardingWindow::saveSnapshotPng(const std::wstring& path) {
     ui::DibBuffer dib;
     if (!dib.ensure(w, h)) return false;
 
-    render(dib.dc());
+    render(dib.dc(), true);
+    if (edCloudKey_ && IsWindowVisible(edCloudKey_)) {
+        RECT er{};
+        GetWindowRect(edCloudKey_, &er);
+        MapWindowPoints(HWND_DESKTOP, hwnd_, reinterpret_cast<POINT*>(&er), 2);
+        POINT oldOrg{};
+        OffsetViewportOrgEx(dib.dc(), er.left, er.top, &oldOrg);
+        SendMessageW(edCloudKey_, WM_PRINT, reinterpret_cast<WPARAM>(dib.dc()),
+                     PRF_CLIENT | PRF_ERASEBKGND);
+        SetViewportOrgEx(dib.dc(), oldOrg.x, oldOrg.y, nullptr);
+    }
 
     const auto* src = static_cast<const uint8_t*>(dib.bits());
     const size_t srcStride = dib.strideBytes();
@@ -374,7 +521,12 @@ void OnboardingWindow::handleClick(const HitRegion& hit) {
     if (hit.kind != HitKind::TargetLangPicker && hit.kind != HitKind::TargetLangItem) targetDropOpen_ = false;
     switch (hit.kind) {
         case HitKind::StepPill:
-            if (hit.index >= 0 && hit.index <= 3) { step_ = hit.index; scrollY_ = 0.0f; }
+            if (hit.index >= 0 && hit.index <= 3) {
+                step_ = hit.index;
+                scrollY_ = 0.0f;
+                if (step_ != 2) cloudKeyFieldRect_ = {};
+                positionNativeEdits();
+            }
             break;
         case HitKind::SourceLangChip: toggleSourceLang(hit.id); break;
         case HitKind::TargetLangPicker: targetDropOpen_ = !targetDropOpen_; targetDropHover_ = -1; break;
@@ -401,10 +553,22 @@ void OnboardingWindow::handleClick(const HitRegion& hit) {
             }
             break;
         }
+        case HitKind::CloudModeGemini:
+        case HitKind::CloudModeOpenAi:
+            cloudOfficialMode_ = (hit.kind == HitKind::CloudModeGemini)
+                ? CloudApiMode::GeminiOfficial : CloudApiMode::OpenAiOfficial;
+            updateCloudKeyCue();
+            applyOfficialCloudKeyFromEdit();
+            if (edCloudKey_ && IsWindowVisible(edCloudKey_)) SetFocus(edCloudKey_);
+            break;
+        case HitKind::CloudTestBtn:
+            triggerOfficialCloudTest();
+            break;
         case HitKind::ModelDownloadBtn:
             if (modelManager_) {
                 if (const auto* spec = findOfficialModelById(hit.id)) {
                     statusNotice_.clear();
+                    openSettingsAfter_ = false;
                     workingCfg_.ai.provider = aiProviderToString(AiProvider::BuiltinLocal);
                     workingCfg_.ai.enabled = true;
                     modelManager_->startDownloadOfficial(*spec, workingCfg_.ai.hfMirrorUrl, workingCfg_.ai.hfToken);
@@ -424,10 +588,14 @@ void OnboardingWindow::handleClick(const HitRegion& hit) {
             openSettingsAfter_ = false;
             statusNotice_ = trW(uiLang_, StrId::OnbStep3UseOfflineOnly);
             break;
-        case HitKind::BackBtn: if (step_ > 0) { --step_; scrollY_ = 0.0f; } break;
-        case HitKind::SkipBtn: if (step_ < 3) { ++step_; scrollY_ = 0.0f; } break;
+        case HitKind::BackBtn:
+            if (step_ > 0) { --step_; scrollY_ = 0.0f; if (step_ != 2) cloudKeyFieldRect_ = {}; positionNativeEdits(); }
+            break;
+        case HitKind::SkipBtn:
+            if (step_ < 3) { ++step_; scrollY_ = 0.0f; if (step_ != 2) cloudKeyFieldRect_ = {}; positionNativeEdits(); }
+            break;
         case HitKind::NextOrFinishBtn:
-            if (step_ < 3) { ++step_; scrollY_ = 0.0f; }
+            if (step_ < 3) { ++step_; scrollY_ = 0.0f; if (step_ != 2) cloudKeyFieldRect_ = {}; positionNativeEdits(); }
             else { finishWizard(openSettingsAfter_); return; }
             break;
         default: break;
@@ -444,8 +612,23 @@ LRESULT OnboardingWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) 
         case WM_CREATE:
             dpiScale_ = ui::queryWindowDpiScale(hwnd_);
             chrome_.attach(hwnd_);
+            editHost_.attach(hwnd_, hInst_, {
+                [this](HWND) { triggerOfficialCloudTest(); if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE); },
+                [this]() { finishWizard(false); },
+                [this]() { if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE); }
+            });
+            editHost_.updateTheme(dark_);
+            createCloudKeyEdit();
             syncMetricsFromWindow();
             return 0;
+        case WM_COMMAND:
+            if (HIWORD(wParam) == EN_CHANGE && LOWORD(wParam) == kOnbCloudKeyEditId && !suppressKeyChange_) {
+                applyOfficialCloudKeyFromEdit();
+                InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+            return 0;
+        case WM_CTLCOLOREDIT:
+            return editHost_.handleCtlColor(reinterpret_cast<HDC>(wParam), reinterpret_cast<HWND>(lParam), dark_);
         case WM_APP_ONB_ASYNC:
             drainAsyncMailbox();
             return 0;
@@ -453,21 +636,22 @@ LRESULT OnboardingWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) 
         case WM_PAINT: {
             PAINTSTRUCT ps{};
             HDC dc = BeginPaint(hwnd_, &ps);
-            render(dc);
+            render(dc, false);
             EndPaint(hwnd_, &ps);
             return 0;
         }
         case WM_PRINTCLIENT:
-            render(reinterpret_cast<HDC>(wParam));
+            render(reinterpret_cast<HDC>(wParam), true);
             return 0;
         case WM_DPICHANGED:
             targetDropOpen_ = false;
             ui::applyDpiChanged(hwnd_, wParam, lParam, dpiScale_, inDpiChange_,
-                                [this]() { syncMetricsFromWindow(); });
+                                [this]() { syncMetricsFromWindow(); positionNativeEdits(); });
             InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
         case WM_SIZE:
             syncMetricsFromWindow();
+            positionNativeEdits();
             InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
         case WM_MOUSEWHEEL:
@@ -478,6 +662,7 @@ LRESULT OnboardingWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) 
                 float next = std::clamp(scrollY_ - stepDip, 0.0f, maxScrollY_);
                 if (std::fabs(next - scrollY_) > 0.2f) {
                     scrollY_ = next;
+                    positionNativeEdits();
                     InvalidateRect(hwnd_, nullptr, FALSE);
                 }
             }
@@ -515,13 +700,17 @@ LRESULT OnboardingWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) 
             }
             return 0;
         case WM_LBUTTONUP: {
-            if (const HitRegion* hit = findHit(static_cast<float>(GET_X_LPARAM(lParam)) / dpiScale_,
-                                               static_cast<float>(GET_Y_LPARAM(lParam)) / dpiScale_, true)) {
+            const float mx = static_cast<float>(GET_X_LPARAM(lParam)) / dpiScale_;
+            const float my = static_cast<float>(GET_Y_LPARAM(lParam)) / dpiScale_;
+            if (const HitRegion* hit = findHit(mx, my, true)) {
                 HitRegion picked = *hit;
                 handleClick(picked);
             } else if (targetDropOpen_) {
                 targetDropOpen_ = false;
                 InvalidateRect(hwnd_, nullptr, FALSE);
+            } else if (step_ == 2 && !cloudKeyFieldRect_.empty()) {
+                const float docY = my - (kTitleBarH + kStepperH) + scrollY_;
+                editHost_.focusAt({ { cloudKeyFieldRect_, edCloudKey_ } }, mx, docY);
             }
             return 0;
         }
@@ -543,6 +732,9 @@ LRESULT OnboardingWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) 
                 modelObsToken_ = 0;
             }
             if (mailbox_) { mailbox_->cancel(); mailbox_.reset(); }
+            editHost_.destroyEdits();
+            edCloudKey_ = nullptr;
+            editHost_.resetResources();
             hwnd_ = nullptr;
             return 0;
         default: break;

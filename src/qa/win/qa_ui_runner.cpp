@@ -247,6 +247,14 @@ void runOnboardingAndSettingsQa(QaAppContext& ctx, qa::Reporter& rep, const std:
         ctx.settings.selectTab(2); qa::pumpMessages(180);
         rep.check("Settings window (Dark, AI Setup) capture",
                   ctx.settings.isOpen() && qa::saveHwndToPng(ctx.settings.hwnd(), outDir + L"\\qa_16_settings_dark.png"));
+        ctx.settings.selectProviderForQa(2); qa::pumpMessages(100);
+        ctx.settings.selectCloudModeForQa(0); qa::pumpMessages(100);
+        (void)qa::saveHwndToPng(ctx.settings.hwnd(), outDir + L"\\qa_16b_settings_cloud_gemini_dark.png");
+        ctx.settings.selectCloudModeForQa(1); qa::pumpMessages(100);
+        (void)qa::saveHwndToPng(ctx.settings.hwnd(), outDir + L"\\qa_16c_settings_cloud_openai_dark.png");
+        ctx.settings.selectCloudModeForQa(2); qa::pumpMessages(100);
+        (void)qa::saveHwndToPng(ctx.settings.hwnd(), outDir + L"\\qa_16d_settings_cloud_custom_dark.png");
+        ctx.settings.selectProviderForQa(0); qa::pumpMessages(80);
         ctx.settings.openModelLibraryModalForQa(true); qa::pumpMessages(160);
         rep.check("Settings window (Dark, Model Library Popup) capture",
                   ctx.settings.isOpen() && ctx.settings.modelLibraryDialogHwnd() != nullptr &&

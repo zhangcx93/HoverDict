@@ -315,6 +315,13 @@ bool loadConfig(const std::wstring& path, AppConfig& cfg) {
             dst.managedLlama.accelDevice = trimAscii(dst.managedLlama.accelDevice);
         }
 
+        if (ai.has("cloud_api_mode")) {
+            readEnum(ai, "cloud_api_mode", dst.cloudApiMode, { "gemini", "openai", "custom" });
+            if (dst.isExplicitOfficialCloudMode()) {
+                applyOfficialCloudApiMode(dst, inferCloudApiMode(dst));
+            }
+        }
+
         if (ai.has("provider")) {
             std::string p = toLowerAscii(trimAscii(ai.get("provider").asString()));
             if (p == "openai_api") p = "cloud_api";
@@ -368,6 +375,9 @@ bool saveConfig(const std::wstring& path, const AppConfig& cfg) {
     JsonValue ai = JsonValue::object();
     visitAiScalarFields(cfg.ai, ConfigSaver{ ai });
     ai["provider"] = aiProviderToString(cfg.ai.effectiveProvider());
+    if (!cfg.ai.cloudApiMode.empty()) {
+        ai["cloud_api_mode"] = cloudApiModeToString(inferCloudApiMode(cfg.ai));
+    }
     ai["external_vision_enabled"] = cfg.ai.externalVisionEnabled;
 
     JsonValue ml = JsonValue::object();
@@ -376,6 +386,77 @@ bool saveConfig(const std::wstring& path, const AppConfig& cfg) {
     root["ai"] = std::move(ai);
 
     return writeJsonFileW(path, root, 2);
+}
+
+const OfficialCloudApiSpec& officialCloudApiSpec(CloudApiMode mode) {
+    static constexpr OfficialCloudApiSpec kGemini{
+        CloudApiMode::GeminiOfficial,
+        "gemini",
+        "https://generativelanguage.googleapis.com/v1beta",
+        "gemini-3.5-flash-lite",
+        true,
+        "gemini-3.6-flash",
+        "gemini-decision-2",
+        "AIza..."
+    };
+    static constexpr OfficialCloudApiSpec kOpenAi{
+        CloudApiMode::OpenAiOfficial,
+        "openai",
+        "https://api.openai.com/v1/chat/completions",
+        "gpt-4o-mini",
+        false,
+        "",
+        "",
+        "sk-..."
+    };
+    return (mode == CloudApiMode::GeminiOfficial) ? kGemini : kOpenAi;
+}
+
+CloudApiMode inferCloudApiMode(const AiConfig& ai) {
+    const std::string explicitMode = toLowerAscii(trimAscii(ai.cloudApiMode));
+    if (explicitMode == "gemini") return CloudApiMode::GeminiOfficial;
+    if (explicitMode == "openai") return CloudApiMode::OpenAiOfficial;
+    if (explicitMode == "custom") return CloudApiMode::Custom;
+
+    std::string ep = toLowerAscii(trimAscii(ai.cloudEndpoint));
+    while (ep.size() > 1 && ep.back() == '/') ep.pop_back();
+    const std::string md = toLowerAscii(trimAscii(ai.cloudModel));
+    const std::string tr = toLowerAscii(trimAscii(ai.cloudTranslateModel));
+    const std::string dc = toLowerAscii(trimAscii(ai.cloudDecisionModel));
+
+    const auto& gem = officialCloudApiSpec(CloudApiMode::GeminiOfficial);
+    if ((ep == "https://generativelanguage.googleapis.com/v1beta" ||
+         ep == "https://generativelanguage.googleapis.com") &&
+        (md.empty() || md == gem.primaryModel) &&
+        (tr.empty() || tr == gem.translateModel) &&
+        (dc.empty() || dc == gem.decisionModel)) {
+        return CloudApiMode::GeminiOfficial;
+    }
+
+    const auto& oai = officialCloudApiSpec(CloudApiMode::OpenAiOfficial);
+    if ((ep == "https://api.openai.com/v1/chat/completions" ||
+         ep == "https://api.openai.com/v1" ||
+         ep == "https://api.openai.com") &&
+        (md.empty() || md == oai.primaryModel) &&
+        !ai.cloudFastPipeline && tr.empty() && dc.empty()) {
+        return CloudApiMode::OpenAiOfficial;
+    }
+
+    return CloudApiMode::Custom;
+}
+
+void applyOfficialCloudApiMode(AiConfig& ai, CloudApiMode mode) {
+    if (mode == CloudApiMode::Custom) {
+        ai.cloudApiMode = "custom";
+        return;
+    }
+    const auto& s = officialCloudApiSpec(mode);
+    ai.cloudApiMode = s.modeKey;
+    ai.cloudEndpoint = s.endpoint;
+    ai.cloudModel = s.primaryModel;
+    ai.cloudFastPipeline = s.fastPipeline;
+    ai.cloudTranslateModel = s.translateModel;
+    ai.cloudDecisionModel = s.decisionModel;
 }
 
 void applyFreshInstallTouchpadDefaults(AppConfig& cfg, const platform::TouchpadCapabilities& tp) {

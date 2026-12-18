@@ -328,8 +328,10 @@ void SettingsWindow::positionNativeEdits() {
 
     bool extVis = (activeTab_ == Tab::AiSetup && activeProvider_ == AiProvider::ExternalLocal);
     bool cloudVis = (activeTab_ == Tab::AiSetup && activeProvider_ == AiProvider::CloudApi);
-    bool cloudFastVis = cloudVis && cloudFastPipeline_;
+    bool cloudCustomVis = cloudVis && (cloudApiMode_ == CloudApiMode::Custom);
+    bool cloudFastVis = cloudCustomVis && cloudFastPipeline_;
     bool ttsCloudVis = (activeTab_ == Tab::Languages && ttsProviderIdx_ == 1);
+    bool ttsCloudModelVis = ttsCloudVis && !isOfficialCloudTtsAuto();
 
     editHost_.beginBatch();
     placeDoc(edHoldMs_,             genLay_.fHoldMs.control,              activeTab_ == Tab::General, 32.0f);
@@ -338,12 +340,12 @@ void SettingsWindow::positionNativeEdits() {
     placeDoc(edExtTransEp_,         aiLay_.fExtTransEp.control,           extVis);
     placeDoc(edExtTransModel_,      aiLay_.fExtTransModel.control,        extVis);
     placeDoc(edExtApiKey_,          aiLay_.fExtApiKey.control,            extVis);
-    placeDoc(edCloudEndpoint_,      aiLay_.fCloudEndpoint.control,        cloudVis);
-    placeDoc(edCloudModel_,         aiLay_.fCloudModel.control,           cloudVis);
+    placeDoc(edCloudEndpoint_,      aiLay_.fCloudEndpoint.control,        cloudCustomVis);
+    placeDoc(edCloudModel_,         aiLay_.fCloudModel.control,           cloudCustomVis);
     placeDoc(edCloudApiKey_,        aiLay_.fCloudApiKey.control,          cloudVis);
     placeDoc(edCloudTransModel_,    aiLay_.fCloudTransModel.control,      cloudFastVis);
     placeDoc(edCloudDecisionModel_, aiLay_.fCloudDecisionModel.control,   cloudFastVis);
-    placeDoc(edTtsCloudModel_,      langLay_.fTtsCloudModel.control,      ttsCloudVis);
+    placeDoc(edTtsCloudModel_,      langLay_.fTtsCloudModel.control,      ttsCloudModelVis);
     placeDoc(edTtsCloudVoice_,      langLay_.fTtsCloudVoice.control,      ttsCloudVis);
     editHost_.endBatch();
 }

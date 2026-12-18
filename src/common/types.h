@@ -232,6 +232,12 @@ enum class AiProvider {
     Off = 3             // "off"            — Offline dictionaries only (AI disabled)
 };
 
+enum class CloudApiMode {
+    GeminiOfficial = 0, // "gemini" — Official Google Gemini API (key-only; auto-managed official models)
+    OpenAiOfficial = 1, // "openai" — Official OpenAI API (key-only; auto-managed official models)
+    Custom = 2          // "custom" — Custom / third-party API endpoint & manual model names
+};
+
 inline std::string aiProviderToString(AiProvider p) {
     switch (p) {
         case AiProvider::BuiltinLocal:  return "builtin_local";
@@ -240,6 +246,15 @@ inline std::string aiProviderToString(AiProvider p) {
         case AiProvider::Off:           return "off";
     }
     return "builtin_local";
+}
+
+inline std::string cloudApiModeToString(CloudApiMode m) {
+    switch (m) {
+        case CloudApiMode::GeminiOfficial: return "gemini";
+        case CloudApiMode::OpenAiOfficial: return "openai";
+        case CloudApiMode::Custom:         return "custom";
+    }
+    return "custom";
 }
 
 struct ManagedLlamaConfig {
@@ -318,6 +333,9 @@ struct AiConfig {
     bool externalVisionEnabled = true;
 
     // Cloud / Custom OpenAI-compatible API profile (used when provider == "cloud_api")
+    // Cloud API mode: "gemini" (official Gemini key-only), "openai" (official OpenAI key-only),
+    // "custom" (manual endpoint & model names), or "" (auto-inferred from endpoint/models for legacy configs).
+    std::string cloudApiMode;
     std::string cloudEndpoint = "https://api.openai.com/v1/chat/completions";
     std::string cloudModel = "gpt-4o-mini";
     std::string cloudApiKey;
@@ -417,6 +435,10 @@ struct AiConfig {
         return (p == AiProvider::BuiltinLocal) ? translateApiKey : std::string{};
     }
 
+    bool isExplicitOfficialCloudMode() const {
+        return cloudApiMode == "gemini" || cloudApiMode == "openai";
+    }
+
     bool operator==(const AiConfig& o) const {
         auto tie = [](const AiConfig& c) {
             return std::tie(c.enabled, c.provider, c.mode, c.visionEnabled,
@@ -426,7 +448,7 @@ struct AiConfig {
                             c.externalEndpoint, c.externalModel, c.externalApiKey,
                             c.externalTranslateEndpoint, c.externalTranslateModel, c.externalTranslateApiKey,
                             c.externalVisionEnabled,
-                            c.cloudEndpoint, c.cloudModel, c.cloudApiKey, c.cloudVisionEnabled,
+                            c.cloudApiMode, c.cloudEndpoint, c.cloudModel, c.cloudApiKey, c.cloudVisionEnabled,
                             c.cloudFastPipeline, c.cloudTranslateModel, c.cloudDecisionModel,
                             c.hfMirrorUrl, c.hfToken, c.timeoutMs, c.managedLlama);
         };

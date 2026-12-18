@@ -7,6 +7,21 @@
 
 namespace hoverdict {
 
+struct OfficialCloudApiSpec {
+    CloudApiMode mode = CloudApiMode::GeminiOfficial;
+    const char* modeKey = "gemini";
+    const char* endpoint = "";
+    const char* primaryModel = "";
+    bool fastPipeline = false;
+    const char* translateModel = "";
+    const char* decisionModel = "";
+    const char* keyPlaceholder = "";
+};
+
+const OfficialCloudApiSpec& officialCloudApiSpec(CloudApiMode mode);
+CloudApiMode inferCloudApiMode(const AiConfig& ai);
+void applyOfficialCloudApiMode(AiConfig& ai, CloudApiMode mode);
+
 std::string vkToKeyName(int vk);
 int keyNameToVk(const std::string& name);
 std::string formatShortcut(const std::vector<int>& vks);

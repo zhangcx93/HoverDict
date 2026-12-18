@@ -274,9 +274,13 @@ float SettingsWindow::layoutLanguagesTab(const LayoutMetrics& m, float y) {
             for (int i = 0; i < 2; ++i) addTarget(ACT_TTS_PROVIDER_SEG, seg.items[i], false, i);
         }
         if (ttsProviderIdx_ == 1) {
-            auto cols = ui::splitWeighted(body.take(ui::labeledFieldHeight(kInputH)), { 0.65f, 0.35f }, 14.0f);
-            langLay_.fTtsCloudModel = ui::makeLabeledField(cols[0], kInputH);
-            langLay_.fTtsCloudVoice = ui::makeLabeledField(cols[1], kInputH);
+            if (isOfficialCloudTtsAuto()) {
+                langLay_.fTtsCloudVoice = ui::makeLabeledField(body.take(ui::labeledFieldHeight(kInputH)), kInputH);
+            } else {
+                auto cols = ui::splitWeighted(body.take(ui::labeledFieldHeight(kInputH)), { 0.65f, 0.35f }, 14.0f);
+                langLay_.fTtsCloudModel = ui::makeLabeledField(cols[0], kInputH);
+                langLay_.fTtsCloudVoice = ui::makeLabeledField(cols[1], kInputH);
+            }
             float hintH = (body.width() >= 540.0f) ? 20.0f : 34.0f;
             langLay_.ttsCloudHint = body.take(hintH, 4.0f);
         }
@@ -323,7 +327,9 @@ void SettingsWindow::renderLanguagesTab(const ui::UiPainter& p, const LayoutMetr
     p.drawSegmented(collectSegments(ACT_TTS_PROVIDER_SEG, 2), ttsProviderIdx_,
                     { trW(uiLang_, StrId::SetTtsEngineSystem), trW(uiLang_, StrId::SetTtsEngineCloud) });
     if (ttsProviderIdx_ == 1) {
-        p.drawLabeledInput(langLay_.fTtsCloudModel, edTtsCloudModel_, trW(uiLang_, StrId::SetLblTtsCloudModel));
+        if (!isOfficialCloudTtsAuto()) {
+            p.drawLabeledInput(langLay_.fTtsCloudModel, edTtsCloudModel_, trW(uiLang_, StrId::SetLblTtsCloudModel));
+        }
         p.drawLabeledInput(langLay_.fTtsCloudVoice, edTtsCloudVoice_, trW(uiLang_, StrId::SetLblTtsCloudVoice));
         p.drawText(trW(uiLang_, StrId::SetTtsCloudHint), ui::text::captionWrap(), langLay_.ttsCloudHint, p.br.muted.Get());
     }

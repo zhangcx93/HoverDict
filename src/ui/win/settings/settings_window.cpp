@@ -88,6 +88,12 @@ void SettingsWindow::selectProviderForQa(int providerIndex) {
     }
 }
 
+void SettingsWindow::selectCloudModeForQa(int modeIndex) {
+    if (modeIndex >= 0 && modeIndex <= 2) {
+        handleClickTarget({ ACT_CLOUD_MODE_SEG, modeIndex });
+    }
+}
+
 void SettingsWindow::openModelLibraryModalForQa(bool open) {
     if (open) openModelLibraryDialog();
     else if (modelLibDlg_) {
@@ -272,6 +278,20 @@ void SettingsWindow::updateEditCueBanners() {
     editHost_.setCue(edCloudTransModel_,    trW(uiLang_, StrId::CueCloudTransModel));
     editHost_.setCue(edCloudDecisionModel_, trW(uiLang_, StrId::CueCloudDecisionModel));
     editHost_.setCue(edTtsCloudModel_,      trW(uiLang_, StrId::CueTtsCloudModel));
+    updateCloudApiKeyCue();
+}
+
+void SettingsWindow::updateCloudApiKeyCue() {
+    if (cloudApiMode_ == CloudApiMode::GeminiOfficial) {
+        editHost_.setCue(edCloudApiKey_, L"AIza...");
+        editHost_.setCue(edTtsCloudVoice_, L"Kore");
+    } else if (cloudApiMode_ == CloudApiMode::OpenAiOfficial) {
+        editHost_.setCue(edCloudApiKey_, L"sk-...");
+        editHost_.setCue(edTtsCloudVoice_, L"coral");
+    } else {
+        editHost_.setCue(edCloudApiKey_, L"sk-...");
+        editHost_.setCue(edTtsCloudVoice_, L"Kore");
+    }
 }
 
 void SettingsWindow::destroyEditControls() {
@@ -436,6 +456,7 @@ void SettingsWindow::handleClickTarget(const ClickTarget& ct) {
             closeDropdown();
             AppConfig updated = buildFinalConfig();
             savedCfg_ = workingCfg_ = updated;
+            if (cloudApiMode_ != CloudApiMode::Custom) hasSavedCustomCloudDraft_ = false;
             deletedActiveModel_ = false;
             userPickedBuiltinModel_ = false;
             if (edHoldMs_) {

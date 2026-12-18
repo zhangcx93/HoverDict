@@ -109,9 +109,13 @@ bool externalProfileDiffers(const AiConfig& a, const AiConfig& b) {
 }
 
 bool cloudProfileDiffers(const AiConfig& a, const AiConfig& b) {
+    const CloudApiMode ma = inferCloudApiMode(a);
+    const CloudApiMode mb = inferCloudApiMode(b);
+    if (ma != mb) return true;
+    if (trimAscii(a.cloudApiKey) != trimAscii(b.cloudApiKey)) return true;
+    if (ma != CloudApiMode::Custom) return false;
     return trimAscii(a.cloudEndpoint) != trimAscii(b.cloudEndpoint) ||
            trimAscii(a.cloudModel) != trimAscii(b.cloudModel) ||
-           trimAscii(a.cloudApiKey) != trimAscii(b.cloudApiKey) ||
            a.cloudFastPipeline != b.cloudFastPipeline ||
            trimAscii(a.cloudTranslateModel) != trimAscii(b.cloudTranslateModel) ||
            trimAscii(a.cloudDecisionModel) != trimAscii(b.cloudDecisionModel);
@@ -204,6 +208,21 @@ void SettingsWindow::populateFromConfig(const AppConfig& cfg) {
     selectedDictIdx_ = dicts_.empty() ? -1 : 0;
 
     activeProvider_ = cfg.ai.effectiveProvider();
+    cloudApiMode_ = inferCloudApiMode(cfg.ai);
+    hasSavedCustomCloudDraft_ = (cloudApiMode_ == CloudApiMode::Custom);
+    if (hasSavedCustomCloudDraft_) {
+        customCloudEp_ = cfg.ai.cloudEndpoint;
+        customCloudModel_ = cfg.ai.cloudModel;
+        customCloudFast_ = cfg.ai.cloudFastPipeline;
+        customCloudTransModel_ = cfg.ai.cloudTranslateModel;
+        customCloudDecisionModel_ = cfg.ai.cloudDecisionModel;
+    } else {
+        customCloudEp_.clear();
+        customCloudModel_.clear();
+        customCloudTransModel_.clear();
+        customCloudDecisionModel_.clear();
+        customCloudFast_ = false;
+    }
     extVisionOn_ = cfg.ai.externalVisionEnabled;
     cloudVisionOn_ = cfg.ai.cloudVisionEnabled;
     cloudFastPipeline_ = cfg.ai.cloudFastPipeline;
@@ -246,16 +265,29 @@ void SettingsWindow::syncCloudEditsFromConfig() {
     ui::setEditTextUtf8(edCloudApiKey_, workingCfg_.ai.cloudApiKey);
     ui::setEditTextUtf8(edCloudTransModel_, workingCfg_.ai.cloudTranslateModel);
     ui::setEditTextUtf8(edCloudDecisionModel_, workingCfg_.ai.cloudDecisionModel);
+    updateCloudApiKeyCue();
     suppressEditChange_ = prev;
 }
 
 void SettingsWindow::saveCloudEditsToConfig() {
+    workingCfg_.ai.cloudApiKey = ui::getEditTextUtf8(edCloudApiKey_);
+    if (cloudApiMode_ != CloudApiMode::Custom) {
+        applyOfficialCloudApiMode(workingCfg_.ai, cloudApiMode_);
+        cloudFastPipeline_ = workingCfg_.ai.cloudFastPipeline;
+        return;
+    }
+    workingCfg_.ai.cloudApiMode = "custom";
     workingCfg_.ai.cloudEndpoint = ui::getEditTextUtf8(edCloudEndpoint_);
     workingCfg_.ai.cloudModel = ui::getEditTextUtf8(edCloudModel_);
-    workingCfg_.ai.cloudApiKey = ui::getEditTextUtf8(edCloudApiKey_);
     workingCfg_.ai.cloudFastPipeline = cloudFastPipeline_;
     workingCfg_.ai.cloudTranslateModel = ui::getEditTextUtf8(edCloudTransModel_);
     workingCfg_.ai.cloudDecisionModel = ui::getEditTextUtf8(edCloudDecisionModel_);
+    hasSavedCustomCloudDraft_ = true;
+    customCloudEp_ = workingCfg_.ai.cloudEndpoint;
+    customCloudModel_ = workingCfg_.ai.cloudModel;
+    customCloudFast_ = workingCfg_.ai.cloudFastPipeline;
+    customCloudTransModel_ = workingCfg_.ai.cloudTranslateModel;
+    customCloudDecisionModel_ = workingCfg_.ai.cloudDecisionModel;
 }
 
 void SettingsWindow::applyBuiltinSelectionToWorkingConfig() {
@@ -270,12 +302,17 @@ AppConfig SettingsWindow::buildDraftConfig() const {
     cfg.ai.externalTranslateEndpoint = readEditOr(edExtTransEp_,    cfg.ai.externalTranslateEndpoint);
     cfg.ai.externalTranslateModel    = readEditOr(edExtTransModel_, cfg.ai.externalTranslateModel);
     cfg.ai.externalApiKey            = readEditOr(edExtApiKey_,     cfg.ai.externalApiKey);
-    cfg.ai.cloudEndpoint             = readEditOr(edCloudEndpoint_, cfg.ai.cloudEndpoint);
-    cfg.ai.cloudModel                = readEditOr(edCloudModel_,    cfg.ai.cloudModel);
-    cfg.ai.cloudApiKey               = readEditOr(edCloudApiKey_,   cfg.ai.cloudApiKey);
-    cfg.ai.cloudFastPipeline         = cloudFastPipeline_;
-    cfg.ai.cloudTranslateModel       = readEditOr(edCloudTransModel_,    cfg.ai.cloudTranslateModel);
-    cfg.ai.cloudDecisionModel        = readEditOr(edCloudDecisionModel_, cfg.ai.cloudDecisionModel);
+    cfg.ai.cloudApiKey = readEditOr(edCloudApiKey_, cfg.ai.cloudApiKey);
+    if (cloudApiMode_ != CloudApiMode::Custom) {
+        applyOfficialCloudApiMode(cfg.ai, cloudApiMode_);
+    } else {
+        cfg.ai.cloudApiMode         = "custom";
+        cfg.ai.cloudEndpoint        = readEditOr(edCloudEndpoint_,      cfg.ai.cloudEndpoint);
+        cfg.ai.cloudModel           = readEditOr(edCloudModel_,         cfg.ai.cloudModel);
+        cfg.ai.cloudFastPipeline    = cloudFastPipeline_;
+        cfg.ai.cloudTranslateModel  = readEditOr(edCloudTransModel_,    cfg.ai.cloudTranslateModel);
+        cfg.ai.cloudDecisionModel   = readEditOr(edCloudDecisionModel_, cfg.ai.cloudDecisionModel);
+    }
     cfg.ai.externalVisionEnabled     = extVisionOn_;
     cfg.ai.cloudVisionEnabled        = cloudVisionOn_;
 
@@ -359,6 +396,15 @@ std::string SettingsWindow::describePipelineUtf8(const AppConfig& cfg, bool isDr
     const AiProvider p = cfg.ai.effectiveProvider();
     if (p == AiProvider::Off) return trUtf8(uiLang_, StrId::SetPipeOffline);
     if (p == AiProvider::CloudApi) {
+        const CloudApiMode cm = inferCloudApiMode(cfg.ai);
+        if (cm == CloudApiMode::GeminiOfficial || cm == CloudApiMode::OpenAiOfficial) {
+            std::string lbl = trUtf8(uiLang_, cm == CloudApiMode::GeminiOfficial
+                ? StrId::SetCloudModeGemini : StrId::SetCloudModeOpenAi);
+            if (trimAscii(cfg.ai.cloudApiKey).empty()) {
+                lbl += " \xC2\xB7 " + std::string(trUtf8(uiLang_, StrId::SetPipeKeyNeeded));
+            }
+            return lbl;
+        }
         std::string m = cfg.ai.cloudModel.empty() ? std::string(trUtf8(uiLang_, StrId::SetPipeNotConfigured)) : cfg.ai.cloudModel;
         if (cfg.ai.cloudFastPipeline) {
             if (!cfg.ai.cloudTranslateModel.empty() && cfg.ai.cloudTranslateModel != cfg.ai.cloudModel) {

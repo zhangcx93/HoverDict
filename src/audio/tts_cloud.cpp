@@ -195,7 +195,10 @@ TtsCloudConfig TtsCloudConfig::fromAppConfig(const AppConfig& cfg) {
     if (out.apiKey.empty()) out.apiKey = trimAscii(cfg.ai.cloudApiKey);
 
     const CloudConnectorKind kind = detectCloudConnector(out.endpoint);
-    out.model = trimAscii(cfg.ttsCloudModel);
+    const bool officialCloud = (cfg.ai.effectiveProvider() == AiProvider::CloudApi &&
+                                cfg.ai.isExplicitOfficialCloudMode() &&
+                                trimAscii(cfg.ttsCloudEndpoint).empty());
+    out.model = officialCloud ? std::string{} : trimAscii(cfg.ttsCloudModel);
     if (out.model.empty()) {
         out.model = (kind == CloudConnectorKind::GeminiNative)
             ? "gemini-3.8-flash-lite-tts"
@@ -203,6 +206,9 @@ TtsCloudConfig TtsCloudConfig::fromAppConfig(const AppConfig& cfg) {
     }
 
     out.voice = trimAscii(cfg.ttsCloudVoice);
+    if (kind == CloudConnectorKind::OpenAiNative && asciiCaseInsensitiveEquals(out.voice, "kore")) {
+        out.voice.clear();
+    }
     if (out.voice.empty()) {
         out.voice = (kind == CloudConnectorKind::GeminiNative) ? "Kore" : "coral";
     }

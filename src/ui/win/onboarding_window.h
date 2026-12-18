@@ -45,6 +45,7 @@ private:
     enum class HitKind {
         None = 0, StepPill, SourceLangChip, TargetLangPicker, TargetLangItem,
         DictDownloadBtn, DictCancelBtn, DictImportBtn, DictBrowseAllBtn,
+        CloudModeGemini, CloudModeOpenAi, CloudTestBtn,
         ModelDownloadBtn, ModelCancelBtn, ModelAltCloudBtn, ModelAltOfflineBtn,
         BackBtn, SkipBtn, NextOrFinishBtn
     };
@@ -58,7 +59,10 @@ private:
     };
 
     struct AsyncMsg {
-        enum class Type { DictProgress, ModelProgress, StorageScan } type = Type::DictProgress;
+        enum class Type { DictProgress, ModelProgress, StorageScan, CloudTest } type = Type::DictProgress;
+        bool ok = false;
+        uint64_t reqGen = 0;
+        std::string text;
         DictDownloadSnapshot dictSnap;
         DownloadStateSnapshot modelSnap;
         std::vector<InstalledModel> models;
@@ -72,6 +76,11 @@ private:
 
     void syncMetricsFromWindow();
     void updateScrollBounds();
+    void createCloudKeyEdit();
+    void updateCloudKeyCue();
+    void positionNativeEdits();
+    void applyOfficialCloudKeyFromEdit();
+    void triggerOfficialCloudTest();
     void toggleSourceLang(const std::string& code);
     bool isSourceLangSelected(const std::string& code) const;
     void addDictPathUnique(const std::string& storedPath);
@@ -85,7 +94,7 @@ private:
     void finishWizard(bool openSettingsAfter);
 
     // Implemented in onboarding_steps.cpp
-    void render(HDC targetDc = nullptr);
+    void render(HDC targetDc = nullptr, bool isOffscreenCapture = false);
     void drawDownloadBanner(ui::VStack& page, const ui::UiPainter& p,
                             bool active, bool finished, bool ok,
                             const std::string& stageText, uint64_t downloaded, uint64_t total,
@@ -111,12 +120,21 @@ private:
 
     ui::D2DSurface surf_;
     ui::CustomWindowChrome chrome_{ ui::kTitleBarH };
+    settings_ui::NativeEditHost editHost_;
+    HWND edCloudKey_ = nullptr;
 
     AppConfig workingCfg_;
     UiLang uiLang_ = UiLang::En;
     bool dark_ = true;
     bool hasTouchpad_ = false;
     int step_ = 0;
+
+    CloudApiMode cloudOfficialMode_ = CloudApiMode::GeminiOfficial;
+    bool suppressKeyChange_ = false;
+    RectF cloudKeyFieldRect_{};
+    std::wstring cloudTestStatus_;
+    int cloudTestStatusKind_ = 0;
+    uint64_t cloudTestGen_ = 0;
 
     DictDownloader* dictDownloader_ = nullptr;
     ModelManager* modelManager_ = nullptr;

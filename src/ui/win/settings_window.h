@@ -62,6 +62,7 @@ public:
     // For QA automation / navigation
     void selectTab(int tabIndex);
     void selectProviderForQa(int providerIndex);
+    void selectCloudModeForQa(int modeIndex);
     void openModelLibraryModalForQa(bool open);
     void selectModelLibrarySubTabForQa(int subTab);
     void openDictCatalogModalForQa(bool open);
@@ -123,6 +124,7 @@ private:
     struct AiLayout {
         RectF effectiveBanner{}, providerCard{}, provSecHdr{}, providerTiles[4]{};
         RectF configCard{}, cfgSecHdr{}, modelLibBox{}, modelLibBtn{}, autoRuntimeLine{}, offlineDesc{};
+        RectF cloudServiceLbl{}, cloudOfficialCard{};
         ui::LabeledField fVisionPicker{}, fTranslatePicker{}, fSpeechPicker{};
         ui::LabeledField fExtEndpoint{}, fExtModel{}, fExtTransEp{}, fExtTransModel{}, fExtApiKey{};
         ui::LabeledField fCloudEndpoint{}, fCloudModel{}, fCloudApiKey{};
@@ -158,6 +160,7 @@ private:
     void updateThemeVisuals();
     void createEditControls();
     void updateEditCueBanners();
+    void updateCloudApiKeyCue();
     void destroyEditControls();
     void relayoutAndRepaint();
     void openModelLibraryDialog();
@@ -230,6 +233,9 @@ private:
     bool computeHasPendingChanges(const AppConfig& draft, bool pendingAi) const;
     const std::wstring& savedPipelineSummaryW() const { ensureDirtyCache(); return cachedSavedPipelineW_; }
     const std::wstring& selectedPipelineSummaryW() const { ensureDirtyCache(); return cachedSelectedPipelineW_; }
+    bool isOfficialCloudTtsAuto() const {
+        return activeProvider_ == AiProvider::CloudApi && cloudApiMode_ != CloudApiMode::Custom;
+    }
 
     // Background async operations (settings_async.cpp)
     void rebindModelManagerObserver();
@@ -281,6 +287,10 @@ private:
     HardwareAccelInventory hwInv_;
 
     AiProvider activeProvider_ = AiProvider::BuiltinLocal;
+    CloudApiMode cloudApiMode_ = CloudApiMode::OpenAiOfficial;
+    bool hasSavedCustomCloudDraft_ = false;
+    std::string customCloudEp_, customCloudModel_, customCloudTransModel_, customCloudDecisionModel_;
+    bool customCloudFast_ = false;
     std::string selectedVisionId_, selectedTranslateId_, selectedSpeechId_;
     bool extVisionOn_ = true;
     bool cloudVisionOn_ = true;

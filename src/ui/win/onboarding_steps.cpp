@@ -186,6 +186,60 @@ void OnboardingWindow::renderStepModels(ui::VStack& page, const ui::UiPainter& p
     std::wstring sub3 = trW(uiLang_, StrId::OnbStep3Sub);
     p.drawText(sub3, ui::text::captionWrap(), page.take(std::max(18.0f, p.measureTextH(sub3, ui::text::captionWrap(), contentW)), 4.0f), p.br.sec.Get());
 
+    // Quick Official Cloud API card (Gemini / OpenAI — paste key only, zero model/endpoint typing!)
+    {
+        const bool isGem = (cloudOfficialMode_ == CloudApiMode::GeminiOfficial);
+        const bool cloudReady = (workingCfg_.ai.effectiveProvider() == AiProvider::CloudApi &&
+                                 inferCloudApiMode(workingCfg_.ai) == cloudOfficialMode_ &&
+                                 !trimAscii(workingCfg_.ai.cloudApiKey).empty());
+        const std::wstring hintTxt = !cloudTestStatus_.empty()
+            ? cloudTestStatus_
+            : trW(uiLang_, isGem ? StrId::SetCloudOfficialGeminiDesc : StrId::SetCloudOfficialOpenAiDesc);
+
+        ui::CardBuilder card(page, 16.0f, 12.0f, 8.0f, 12.0f);
+        auto& body = card.body();
+        RectF hdrR = body.take(22.0f);
+        RectF segTrack = body.take(32.0f, 8.0f);
+        auto seg = ui::layoutSegmented(segTrack, 2);
+
+        ui::HStack keyRow(body.take(ui::kInputH, 8.0f), 10.0f);
+        RectF testBtnR = keyRow.takeRight(p.measureButtonW(trW(uiLang_, StrId::SetBtnTestConn), 112.0f, 14.0f), ui::kInputH);
+        cloudKeyFieldRect_ = keyRow.takeRemaining(ui::kInputH);
+
+        float hintH = std::max(16.0f, p.measureTextH(hintTxt, ui::text::captionWrap(), body.width()));
+        RectF hintR = body.take(hintH, 6.0f);
+
+        p.drawCard(card.finish(), cloudReady);
+
+        // Header + ACTIVE pill when configured
+        if (cloudReady) {
+            std::wstring badge = std::wstring(L"\x2713 ") + trW(uiLang_, StrId::Active);
+            float bw = p.measureBadgeW(badge);
+            p.drawPillCenteredY(hdrR.right - bw, (hdrR.top + hdrR.bottom) * 0.5f, badge,
+                                p.br.successSoft.Get(), p.br.successBd.Get(), p.br.success.Get());
+            hdrR.right = std::max(hdrR.left, hdrR.right - bw - 8.0f);
+        }
+        p.drawVCentered(trW(uiLang_, StrId::OnbCloudCardTitle), ui::text::body(true), hdrR, p.br.primary.Get());
+
+        // 2-way Official Service Segmented Control: Gemini (Official) | OpenAI (Official)
+        p.drawSegmented(
+            { { seg.items[0], isHov(HitKind::CloudModeGemini) },
+              { seg.items[1], isHov(HitKind::CloudModeOpenAi) } },
+            isGem ? 0 : 1,
+            { trW(uiLang_, StrId::SetCloudModeGemini), trW(uiLang_, StrId::SetCloudModeOpenAi) });
+        hits_.push_back({ seg.items[0], HitKind::CloudModeGemini, -1, "", false });
+        hits_.push_back({ seg.items[1], HitKind::CloudModeOpenAi, -1, "", false });
+
+        // API Key Input Frame + Test Connection Button
+        p.drawInputFrame(cloudKeyFieldRect_, edCloudKey_);
+        p.drawSecondaryBtn(testBtnR, trW(uiLang_, StrId::SetBtnTestConn), isHov(HitKind::CloudTestBtn));
+        hits_.push_back({ testBtnR, HitKind::CloudTestBtn, -1, "", false });
+
+        ID2D1Brush* hintBr = !cloudTestStatus_.empty()
+            ? settings_ui::noticeBrush(p, cloudTestStatusKind_) : p.br.muted.Get();
+        p.drawText(hintTxt, ui::text::captionWrap(), hintR, hintBr);
+    }
+
     drawDownloadBanner(page, p, modelDlSnap_.active, modelDlSnap_.finished, modelDlSnap_.ok,
                        modelDlSnap_.stageText, modelDlSnap_.downloadedBytes, modelDlSnap_.totalBytes,
                        modelDlSnap_.bytesPerSec, 0.08f, HitKind::ModelCancelBtn);
@@ -262,15 +316,27 @@ void OnboardingWindow::renderStepReady(ui::VStack& page, const ui::UiPainter& p)
 
     RectF sumCard = page.take(46.0f, 12.0f);
     p.drawCard(sumCard);
+    std::wstring aiSum;
+    const AiProvider effProv = workingCfg_.ai.effectiveProvider();
+    if (effProv == AiProvider::CloudApi) {
+        const CloudApiMode cm = inferCloudApiMode(workingCfg_.ai);
+        aiSum = trW(uiLang_, cm == CloudApiMode::GeminiOfficial ? StrId::SetCloudModeGemini
+                           : (cm == CloudApiMode::OpenAiOfficial ? StrId::SetCloudModeOpenAi
+                                                                 : StrId::SetProvCloudTitle));
+    } else if (effProv == AiProvider::Off) {
+        aiSum = trW(uiLang_, StrId::SetProvOffTitle);
+    } else {
+        aiSum = std::to_wstring(installedModels_.size()) + L" " +
+            trW(uiLang_, installedModels_.size() == 1 ? StrId::SetModelSingular : StrId::SetModelPlural);
+    }
     std::wstring summary = formatSourceLanguagesSummary(workingCfg_.sourceLanguages) + L"  \x2192  " +
         utf8ToWide(workingCfg_.targetLanguage) + L"  \x00B7  " +
         std::to_wstring(workingCfg_.dictionaries.size()) + L" " + trW(uiLang_, StrId::SetTabDictionaries) +
-        L"  \x00B7  " + std::to_wstring(installedModels_.size()) + L" " +
-        trW(uiLang_, installedModels_.size() == 1 ? StrId::SetModelSingular : StrId::SetModelPlural);
+        L"  \x00B7  " + aiSum;
     p.drawVCentered(summary, ui::text::caption(), ui::insetRect(sumCard, 16.0f, 0.0f), p.br.muted.Get());
 }
 
-void OnboardingWindow::render(HDC targetDc) {
+void OnboardingWindow::render(HDC targetDc, bool isOffscreenCapture) {
     if (!hwnd_) return;
     RECT rc{};
     GetClientRect(hwnd_, &rc);
@@ -327,6 +393,7 @@ void OnboardingWindow::render(HDC targetDc) {
     rt->SetTransform(D2D1::Matrix3x2F::Translation(0.0f, bodyTop - scrollY_));
 
     ui::VStack page(kPadX, 18.0f, contentW, 12.0f);
+    cloudKeyFieldRect_ = {};
     if (step_ == 0) renderStepLanguages(page, p, contentW, bodyTop, bodyBottom);
     else if (step_ == 1) renderStepDicts(page, p, contentW);
     else if (step_ == 2) renderStepModels(page, p, contentW);
@@ -334,6 +401,7 @@ void OnboardingWindow::render(HDC targetDc) {
 
     docHeight_ = page.bottom() + 18.0f;
     updateScrollBounds();
+    if (!isOffscreenCapture) positionNativeEdits();
     rt->SetTransform(D2D1::Matrix3x2F::Identity());
     rt->PopAxisAlignedClip();
     p.drawScrollbar({ 0.0f, bodyTop, clientW_, bodyBottom }, scrollY_, maxScrollY_, docHeight_);

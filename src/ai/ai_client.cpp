@@ -212,9 +212,7 @@ bool shouldAttachVisionForCloudLookup(const OcrHit& hit,
         if (!hasCodeDelim && hasDigit && hasMixedCase) return true;
     }
     if (looksLikeGarbledOcrText(hit.sentence) ||
-        looksLikeKanaStrippedJapaneseCjk(hit.sentence) ||
-        (!hit.paragraphContext.empty() &&
-         (looksLikeGarbledOcrText(hit.paragraphContext) || looksLikeKanaStrippedJapaneseCjk(hit.paragraphContext))) ||
+        (!hit.paragraphContext.empty() && looksLikeGarbledOcrText(hit.paragraphContext)) ||
         hasSuspiciousOcrSentenceBoundary(hit)) return true;
     if (ctx.surfaceKind == "fullscreen" || ctx.surfaceKind == "desktop" || ctx.surfaceKind == "taskbar") {
         return true;
@@ -777,6 +775,9 @@ bool isAiEffectivelyConfigured(const AppConfig& cfg) {
         case AiProvider::ExternalLocal:
             return !trimAscii(cfg.ai.externalEndpoint).empty() && !trimAscii(cfg.ai.externalModel).empty();
         case AiProvider::CloudApi:
+            if (cfg.ai.isExplicitOfficialCloudMode() && trimAscii(cfg.ai.cloudApiKey).empty()) {
+                return false;
+            }
             return !trimAscii(cfg.ai.cloudEndpoint).empty() && !trimAscii(cfg.ai.cloudModel).empty();
     }
     return false;

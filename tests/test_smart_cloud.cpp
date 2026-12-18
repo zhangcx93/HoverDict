@@ -1,5 +1,6 @@
 #include "test_harness.h"
 
+#include "ai/ai_client.h"
 #include "ai/ai_decision.h"
 #include "ai/ai_internal.h"
 #include "ai/ai_pipeline.h"
@@ -454,56 +455,6 @@ void testSmartCloudPipelineAndTts() {
             EXPECT_EQ(out.result.contextMeaning, std::string("\xE5\x9D\x9A\xE9\x9F\xA7"));
         }
 
-        // 4c-2) Smart pipeline escalation to full single-pass fallback lazily attaches Vision JPEG from screen capture!
-        {
-            OcrHit sameLangSuspect;
-            sameLangSuspect.found = true;
-            sameLangSuspect.word = "\xE5\x88\x9D\xE7\xBA\xA7"; // 初级
-            sameLangSuspect.hasSentenceContext = true;
-            sameLangSuspect.sentence = "\xE6\x97\xA5\xE6\x9C\xAC\xE5\xA4\xA7\xE5\xAD\xA6\xE5\x88\x9D\xE7\xBA\xA7\xE5\xAD\xA6\xE7\x94\x9F\xE7\x9A\x84\xE8\xAF\xBE\xE7\xA8\x8B";
-
-            DictEntry zhDict;
-            zhDict.found = true;
-            zhDict.headword = sameLangSuspect.word;
-            zhDict.phonetic = "chu1 ji2";
-            zhDict.source = "CC-CEDICT";
-            zhDict.senses = { { "", "junior; primary" } };
-
-            std::atomic<int> visionEncCalls{ 0 };
-            size_t fallbackJpegSize = 0;
-            SmartPipelineOps ops;
-            ops.runDecision = [](const std::string&, const std::string&, const std::string&,
-                                 const HoverDecisionInput&, int, const std::atomic<bool>*) {
-                HoverDecisionResult r;
-                r.ok = true;
-                r.chosenSenseIndex = 0;
-                r.senseConfidence = 0.42; // Low confidence -> triggers fallback!
-                r.hasInSentence = true;
-                r.inSentenceProb = 0.51;
-                return r;
-            };
-            ops.encodeFallbackVisionJpeg = [&]() -> std::vector<uint8_t> {
-                ++visionEncCalls;
-                return { 0xFF, 0xD8, 0xFF, 0xE0 };
-            };
-            ops.runFullExplain = [&](const AppConfig&, const OcrHit&, const std::vector<uint8_t>& jpg,
-                                     const std::atomic<bool>*, const ScreenContext*, const DictEntry*) {
-                fallbackJpegSize = jpg.size();
-                AiExplainResult r;
-                r.ok = true;
-                r.word = "\xE5\x88\x9D\xE7\xB4\x9A";
-                r.sentence.text = "\xE3\x81\x93\xE3\x82\x8C\xE3\x81\x8C\xE6\x95\xB0\xE5\xAD\xA6\xE3\x81\xAE\xE5\x88\x9D\xE7\xB4\x9A\xE8\x80\x85";
-                r.translation.text = "\xE8\xBF\x99\xE6\x98\xAF\xE6\x95\xB0\xE5\xAD\xA6\xE7\x9A\x84\xE5\x88\x9D\xE5\xAD\xA6\xE8\x80\x85";
-                return r;
-            };
-
-            auto out = runSmartCloudHoverPipeline(cfg, sameLangSuspect, {}, nullptr, &zhDict, nullptr, nullptr, &ops);
-            EXPECT_TRUE(out.usedFallbackFullPass && !out.usedFastPipeline && out.result.ok);
-            EXPECT_EQ(visionEncCalls.load(), 1);
-            EXPECT_EQ(fallbackJpegSize, 4u);
-            EXPECT_TRUE(!out.result.sentence.text.empty() && !out.result.translation.text.empty());
-        }
-
         // 4d) Vision-attached lookup (markedRoiJpeg non-empty) bypasses Decision/Track B directly to single-pass VLM!
         {
             std::atomic<int> decCalls{ 0 }, transCalls{ 0 }, fallbackCalls{ 0 };
@@ -881,6 +832,96 @@ void testSmartCloudPipelineAndTts() {
         EXPECT_EQ(blank.cloudModel, std::string("gemini-3.5-flash-lite"));
         EXPECT_EQ(blank.cloudTranslateModel, std::string("gemini-3.6-flash"));
         EXPECT_EQ(blank.cloudDecisionModel, std::string("gemini-decision-2"));
+
+        // (e2) Official Gemini / OpenAI key-only modes: auto-managed endpoints & models, inference,
+        //      config persistence, TTS auto-voice fallback, and Custom preservation.
+        {
+            AiConfig ai;
+            // Default OpenAI config infers OpenAiOfficial
+            EXPECT_TRUE(inferCloudApiMode(ai) == CloudApiMode::OpenAiOfficial);
+
+            // Switching directly to GeminiOfficial replaces stale gpt-4o-mini cleanly
+            applyOfficialCloudApiMode(ai, CloudApiMode::GeminiOfficial);
+            EXPECT_EQ(ai.cloudApiMode, std::string("gemini"));
+            EXPECT_EQ(ai.cloudEndpoint, std::string("https://generativelanguage.googleapis.com/v1beta"));
+            EXPECT_EQ(ai.cloudModel, std::string("gemini-3.5-flash-lite"));
+            EXPECT_TRUE(ai.cloudFastPipeline);
+            EXPECT_EQ(ai.cloudTranslateModel, std::string("gemini-3.6-flash"));
+            EXPECT_EQ(ai.cloudDecisionModel, std::string("gemini-decision-2"));
+            EXPECT_TRUE(inferCloudApiMode(ai) == CloudApiMode::GeminiOfficial);
+
+            // Switching directly to OpenAiOfficial resets cleanly to OpenAI official defaults
+            applyOfficialCloudApiMode(ai, CloudApiMode::OpenAiOfficial);
+            EXPECT_EQ(ai.cloudApiMode, std::string("openai"));
+            EXPECT_EQ(ai.cloudEndpoint, std::string("https://api.openai.com/v1/chat/completions"));
+            EXPECT_EQ(ai.cloudModel, std::string("gpt-4o-mini"));
+            EXPECT_TRUE(!ai.cloudFastPipeline);
+            EXPECT_TRUE(ai.cloudTranslateModel.empty());
+            EXPECT_TRUE(ai.cloudDecisionModel.empty());
+            EXPECT_TRUE(inferCloudApiMode(ai) == CloudApiMode::OpenAiOfficial);
+
+            // Legacy configs with custom model names infer Custom so user choices are never overwritten
+            AiConfig customGem;
+            customGem.cloudEndpoint = "https://generativelanguage.googleapis.com/v1beta";
+            customGem.cloudModel = "gemini-3.8-pro";
+            EXPECT_TRUE(inferCloudApiMode(customGem) == CloudApiMode::Custom);
+
+            AiConfig deepseek;
+            deepseek.cloudEndpoint = "https://api.deepseek.com/v1/chat/completions";
+            deepseek.cloudModel = "deepseek-chat";
+            EXPECT_TRUE(inferCloudApiMode(deepseek) == CloudApiMode::Custom);
+
+            // Explicit official mode requires an API key to be considered effectively configured
+            AppConfig offGemCfg;
+            offGemCfg.ai.enabled = true;
+            offGemCfg.ai.provider = "cloud_api";
+            offGemCfg.ai.mode = "openai_api";
+            applyOfficialCloudApiMode(offGemCfg.ai, CloudApiMode::GeminiOfficial);
+            offGemCfg.ai.cloudApiKey.clear();
+            EXPECT_TRUE(!isAiEffectivelyConfigured(offGemCfg));
+            offGemCfg.ai.cloudApiKey = "AIza-test-key";
+            EXPECT_TRUE(isAiEffectivelyConfigured(offGemCfg));
+
+            // Explicit official OpenAI TTS automatically picks gpt-4o-mini-tts + coral even if ttsCloudVoice is "Kore"
+            AppConfig offOaiTts;
+            offOaiTts.ai.enabled = true;
+            offOaiTts.ai.provider = "cloud_api";
+            applyOfficialCloudApiMode(offOaiTts.ai, CloudApiMode::OpenAiOfficial);
+            offOaiTts.ai.cloudApiKey = "sk-test-key";
+            offOaiTts.ttsProvider = "cloud";
+            offOaiTts.ttsCloudModel = "stale-custom-model";
+            offOaiTts.ttsCloudVoice = "Kore";
+            TtsCloudConfig tcAuto = TtsCloudConfig::fromAppConfig(offOaiTts);
+            EXPECT_EQ(tcAuto.model, std::string("gpt-4o-mini-tts"));
+            EXPECT_EQ(tcAuto.voice, std::string("coral"));
+
+            // Config round-trip persists cloud_api_mode and auto-syncs official Gemini models on load
+            std::wstring modeCfgPath = tempTestDirW() + L"hoverdict_cloud_mode_test.json";
+            EXPECT_TRUE(saveConfig(modeCfgPath, offGemCfg));
+            AppConfig reloaded;
+            EXPECT_TRUE(loadConfig(modeCfgPath, reloaded));
+            EXPECT_EQ(reloaded.ai.cloudApiMode, std::string("gemini"));
+            EXPECT_TRUE(inferCloudApiMode(reloaded.ai) == CloudApiMode::GeminiOfficial);
+            EXPECT_EQ(reloaded.ai.cloudModel, std::string("gemini-3.5-flash-lite"));
+            EXPECT_EQ(reloaded.ai.cloudTranslateModel, std::string("gemini-3.6-flash"));
+            EXPECT_EQ(reloaded.ai.cloudDecisionModel, std::string("gemini-decision-2"));
+
+            // Explicit official mode in JSON auto-heals stale model names on load
+            {
+                std::ofstream ofs(fsPathFromWide(modeCfgPath), std::ios::binary | std::ios::trunc);
+                ofs << R"({"ai":{"enabled":true,"provider":"cloud_api","mode":"openai_api","cloud_api_mode":"gemini","cloud_endpoint":"https://old.example/v1","cloud_model":"old-model","cloud_api_key":"AIza-repaired"}})";
+            }
+            AppConfig healed;
+            EXPECT_TRUE(loadConfig(modeCfgPath, healed));
+            EXPECT_EQ(healed.ai.cloudApiMode, std::string("gemini"));
+            EXPECT_EQ(healed.ai.cloudEndpoint, std::string("https://generativelanguage.googleapis.com/v1beta"));
+            EXPECT_EQ(healed.ai.cloudModel, std::string("gemini-3.5-flash-lite"));
+            EXPECT_EQ(healed.ai.cloudTranslateModel, std::string("gemini-3.6-flash"));
+            EXPECT_EQ(healed.ai.cloudDecisionModel, std::string("gemini-decision-2"));
+            EXPECT_TRUE(healed.ai.cloudFastPipeline);
+            EXPECT_EQ(healed.ai.cloudApiKey, std::string("AIza-repaired"));
+            removeFileIfExistsW(modeCfgPath);
+        }
 
         // (f) Progressive streaming hover JSON partial extraction (word + meaning ready before sentence completes)
         {

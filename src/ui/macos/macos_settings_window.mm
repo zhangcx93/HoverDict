@@ -63,6 +63,7 @@
 - (void)onTestConnection:(id)sender;
 - (void)onAutoDetectExternal:(id)sender;
 - (void)onExternalPreset:(id)sender;
+- (void)onCloudModeChanged:(id)sender;
 - (void)onCloudPreset:(id)sender;
 - (void)onOpenModelsFolder:(id)sender;
 - (void)onAddLocalGguf:(id)sender;
@@ -264,6 +265,9 @@ struct MacSettingsWindow::Impl {
 
     AppConfig draft{};
     AppConfig lastApplied{};
+    bool hasSavedCustomCloud = false;
+    std::string savedCustomEp, savedCustomModel, savedCustomTransModel, savedCustomDecisionModel;
+    bool savedCustomFast = false;
     ModelManager* modelMgr = nullptr;
     DictDownloader* dictDl = nullptr;
     UpdateManager* updateMgr = nullptr;
@@ -430,13 +434,31 @@ struct MacSettingsWindow::Impl {
                 draft.ai.mode = draft.ai.effectiveIsSplit() ? "local_split" : "local_vlm";
             }
 
-            if (cloudEndpointTf) draft.ai.cloudEndpoint = trimAscii(macui::utf8FromNs(cloudEndpointTf.stringValue));
-            if (cloudModelTf) draft.ai.cloudModel = trimAscii(macui::utf8FromNs(cloudModelTf.stringValue));
-            if (cloudKeyTf) draft.ai.cloudApiKey = trimAscii(macui::utf8FromNs(cloudKeyTf.stringValue));
-            if (cloudVisionSw) draft.ai.cloudVisionEnabled = (cloudVisionSw.state == NSControlStateValueOn);
-            if (cloudFastSw) draft.ai.cloudFastPipeline = (cloudFastSw.state == NSControlStateValueOn);
-            if (cloudTransModelTf) draft.ai.cloudTranslateModel = trimAscii(macui::utf8FromNs(cloudTransModelTf.stringValue));
-            if (cloudDecisionModelTf) draft.ai.cloudDecisionModel = trimAscii(macui::utf8FromNs(cloudDecisionModelTf.stringValue));
+            if (draft.ai.effectiveProvider() == AiProvider::CloudApi) {
+                if (cloudKeyTf) draft.ai.cloudApiKey = trimAscii(macui::utf8FromNs(cloudKeyTf.stringValue));
+                if (cloudVisionSw) draft.ai.cloudVisionEnabled = (cloudVisionSw.state == NSControlStateValueOn);
+                const CloudApiMode cm = inferCloudApiMode(draft.ai);
+                if (cm != CloudApiMode::Custom) {
+                    if (!draft.ai.cloudApiMode.empty() || !draft.ai.cloudApiKey.empty()) {
+                        applyOfficialCloudApiMode(draft.ai, cm);
+                    }
+                } else {
+                    if (cloudEndpointTf) draft.ai.cloudEndpoint = trimAscii(macui::utf8FromNs(cloudEndpointTf.stringValue));
+                    if (cloudModelTf) draft.ai.cloudModel = trimAscii(macui::utf8FromNs(cloudModelTf.stringValue));
+                    if (cloudFastSw) draft.ai.cloudFastPipeline = (cloudFastSw.state == NSControlStateValueOn);
+                    if (cloudTransModelTf) draft.ai.cloudTranslateModel = trimAscii(macui::utf8FromNs(cloudTransModelTf.stringValue));
+                    if (cloudDecisionModelTf) draft.ai.cloudDecisionModel = trimAscii(macui::utf8FromNs(cloudDecisionModelTf.stringValue));
+                    if (cloudEndpointTf || cloudModelTf) {
+                        draft.ai.cloudApiMode = "custom";
+                        hasSavedCustomCloud = true;
+                        savedCustomEp = draft.ai.cloudEndpoint;
+                        savedCustomModel = draft.ai.cloudModel;
+                        savedCustomFast = draft.ai.cloudFastPipeline;
+                        savedCustomTransModel = draft.ai.cloudTranslateModel;
+                        savedCustomDecisionModel = draft.ai.cloudDecisionModel;
+                    }
+                }
+            }
         } else if (activeTab == 3) {
             if (useSystemDictSw) draft.useSystemDictionary = (useSystemDictSw.state == NSControlStateValueOn);
         } else if (activeTab == 4) {
@@ -1274,10 +1296,15 @@ struct MacSettingsWindow::Impl {
         addControlRow(ttsCard, trUtf8(lang, StrId::SetLblTtsEngine),
                       cloudTtsOn ? trUtf8(lang, StrId::SetTtsCloudHint) : "", engSeg, true);
         if (cloudTtsOn) {
-            ttsCloudModelTf = addFullWidthInputRow(ttsCard, trUtf8(lang, StrId::SetLblTtsCloudModel),
-                                                   draft.ttsCloudModel, trUtf8(lang, StrId::CueTtsCloudModel), false, true);
+            const CloudApiMode cm = inferCloudApiMode(draft.ai);
+            const bool officialAuto = (draft.ai.effectiveProvider() == AiProvider::CloudApi && cm != CloudApiMode::Custom);
+            if (!officialAuto) {
+                ttsCloudModelTf = addFullWidthInputRow(ttsCard, trUtf8(lang, StrId::SetLblTtsCloudModel),
+                                                       draft.ttsCloudModel, trUtf8(lang, StrId::CueTtsCloudModel), false, true);
+            }
+            const char* voicePh = (officialAuto && cm == CloudApiMode::OpenAiOfficial) ? "coral" : "Kore";
             ttsCloudVoiceTf = addFullWidthInputRow(ttsCard, trUtf8(lang, StrId::SetLblTtsCloudVoice),
-                                                   draft.ttsCloudVoice, "Kore", false, true);
+                                                   draft.ttsCloudVoice, voicePh, false, true);
         }
     }
 
@@ -1487,35 +1514,98 @@ struct MacSettingsWindow::Impl {
             extVisionSw     = addSwitchRow(cfgCard, trUtf8(lang, StrId::DlgAdvToggleVision), "", draft.ai.externalVisionEnabled, true);
         } else if (prov == AiProvider::CloudApi) {
             NSStackView* cfgCard = beginSection(stack, trUtf8(lang, StrId::SetSecCloudCfg));
+            const CloudApiMode cm = inferCloudApiMode(draft.ai);
 
-            NSStackView* bar = [[NSStackView alloc] init];
-            bar.orientation = NSUserInterfaceLayoutOrientationHorizontal;
-            bar.alignment = NSLayoutAttributeCenterY;
-            bar.spacing = 8.0;
-            bar.edgeInsets = NSEdgeInsetsMake(10, 14, 10, 14);
-            const auto& presets = settings_ui::cloudPresets();
-            for (size_t i = 0; i < presets.size(); ++i) {
-                NSButton* b = [NSButton buttonWithTitle:macui::nsFromUtf8(wideToUtf8(presets[i].label))
-                                                 target:delegate action:@selector(onCloudPreset:)];
-                b.tag = static_cast<NSInteger>(i);
-                macui::styleGlassButton(b, true);
-                [bar addView:b inGravity:NSStackViewGravityLeading];
-            }
-            NSButton* testBtn = [NSButton buttonWithTitle:macui::nsFromUtf8(trUtf8(lang, StrId::SetBtnTestConn))
-                                                   target:delegate action:@selector(onTestConnection:)];
-            macui::styleGlassButton(testBtn, true);
-            [bar addView:testBtn inGravity:NSStackViewGravityTrailing];
-            appendCardRowView(cfgCard, macui::makeGlassContainer(8.0, bar), false);
-            appendAiTestStatusRow(cfgCard, 4.0);
+            NSSegmentedControl* modeSeg = [NSSegmentedControl segmentedControlWithLabels:@[
+                macui::nsFromUtf8(trUtf8(lang, StrId::SetCloudModeGemini)),
+                macui::nsFromUtf8(trUtf8(lang, StrId::SetCloudModeOpenAi)),
+                macui::nsFromUtf8(trUtf8(lang, StrId::SetCloudModeCustom))
+            ] trackingMode:NSSegmentSwitchTrackingSelectOne target:delegate action:@selector(onCloudModeChanged:)];
+            modeSeg.selectedSegment = static_cast<NSInteger>(cm);
+            addControlRow(cfgCard, trUtf8(lang, StrId::SetLblCloudService), "", modeSeg, false);
 
-            cloudEndpointTf = addFullWidthInputRow(cfgCard, trUtf8(lang, StrId::SetLblCloudEp), draft.ai.cloudEndpoint, "https://api.openai.com/v1/chat/completions", false, true);
-            cloudModelTf    = addFullWidthInputRow(cfgCard, trUtf8(lang, StrId::SetLblModelName), draft.ai.cloudModel, "gpt-4o-mini", false, true);
-            cloudKeyTf      = (NSSecureTextField*)addFullWidthInputRow(cfgCard, trUtf8(lang, StrId::SetLblApiKey), draft.ai.cloudApiKey, "sk-...", true, true);
-            cloudVisionSw   = addSwitchRow(cfgCard, trUtf8(lang, StrId::DlgAdvToggleVision), "", draft.ai.cloudVisionEnabled, true);
-            cloudFastSw     = addSwitchRow(cfgCard, trUtf8(lang, StrId::SetToggleCloudFastTitle), trUtf8(lang, StrId::SetToggleCloudFastSub), draft.ai.cloudFastPipeline, true);
-            if (draft.ai.cloudFastPipeline) {
-                cloudTransModelTf    = addFullWidthInputRow(cfgCard, trUtf8(lang, StrId::SetLblCloudTransModel), draft.ai.cloudTranslateModel, trUtf8(lang, StrId::CueCloudTransModel), false, true);
-                cloudDecisionModelTf = addFullWidthInputRow(cfgCard, trUtf8(lang, StrId::SetLblCloudDecisionModel), draft.ai.cloudDecisionModel, trUtf8(lang, StrId::CueCloudDecisionModel), false, true);
+            if (cm != CloudApiMode::Custom) {
+                const bool isGem = (cm == CloudApiMode::GeminiOfficial);
+                cloudKeyTf = (NSSecureTextField*)addFullWidthInputRow(
+                    cfgCard,
+                    trUtf8(lang, isGem ? StrId::SetLblGeminiApiKey : StrId::SetLblOpenAiApiKey),
+                    draft.ai.cloudApiKey, isGem ? "AIza..." : "sk-...", true, true);
+
+                NSStackView* infoRow = [[NSStackView alloc] init];
+                infoRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+                infoRow.alignment = NSLayoutAttributeCenterY;
+                infoRow.spacing = 10.0;
+                infoRow.edgeInsets = NSEdgeInsetsMake(10, 14, 10, 14);
+                [infoRow addArrangedSubview:macui::makeSymbolBadge(@"checkmark.seal.fill", [NSColor systemGreenColor], 24.0)];
+
+                NSStackView* infoCol = [[NSStackView alloc] init];
+                infoCol.orientation = NSUserInterfaceLayoutOrientationVertical;
+                infoCol.alignment = NSLayoutAttributeLeading;
+                infoCol.spacing = 2.0;
+                [infoCol setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+                NSTextField* itTitle = [NSTextField labelWithString:macui::nsFromUtf8(
+                    trUtf8(lang, isGem ? StrId::SetCloudOfficialGeminiTitle : StrId::SetCloudOfficialOpenAiTitle))];
+                itTitle.font = macui::uiFont(12.5, NSFontWeightSemibold);
+                itTitle.textColor = [NSColor labelColor];
+                [infoCol addArrangedSubview:itTitle];
+                NSTextField* itDesc = [NSTextField wrappingLabelWithString:macui::nsFromUtf8(
+                    trUtf8(lang, isGem ? StrId::SetCloudOfficialGeminiDesc : StrId::SetCloudOfficialOpenAiDesc))];
+                itDesc.font = macui::uiFont(11.5, NSFontWeightRegular);
+                itDesc.textColor = [NSColor secondaryLabelColor];
+                [itDesc setContentCompressionResistancePriority:250 forOrientation:NSLayoutConstraintOrientationHorizontal];
+                [infoCol addArrangedSubview:itDesc];
+                [infoRow addArrangedSubview:infoCol];
+                appendCardRowView(cfgCard, infoRow, true);
+
+                cloudVisionSw = addSwitchRow(cfgCard, trUtf8(lang, StrId::DlgAdvToggleVision), "", draft.ai.cloudVisionEnabled, true);
+
+                NSStackView* testRow = [[NSStackView alloc] init];
+                testRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+                testRow.alignment = NSLayoutAttributeCenterY;
+                testRow.spacing = 10.0;
+                testRow.edgeInsets = NSEdgeInsetsMake(10, 14, 10, 14);
+                NSTextField* stopLbl = [NSTextField wrappingLabelWithString:macui::nsFromUtf8(trUtf8(lang, StrId::SetCloudStopNote))];
+                stopLbl.font = macui::uiFont(11.5, NSFontWeightRegular);
+                stopLbl.textColor = [NSColor secondaryLabelColor];
+                [stopLbl setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+                [stopLbl setContentCompressionResistancePriority:250 forOrientation:NSLayoutConstraintOrientationHorizontal];
+                NSButton* testBtn = [NSButton buttonWithTitle:macui::nsFromUtf8(trUtf8(lang, StrId::SetBtnTestConn))
+                                                       target:delegate action:@selector(onTestConnection:)];
+                macui::styleGlassButton(testBtn, true);
+                [testRow addView:stopLbl inGravity:NSStackViewGravityLeading];
+                [testRow addView:testBtn inGravity:NSStackViewGravityTrailing];
+                appendCardRowView(cfgCard, testRow, true);
+                appendAiTestStatusRow(cfgCard, 0.0);
+            } else {
+                NSStackView* bar = [[NSStackView alloc] init];
+                bar.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+                bar.alignment = NSLayoutAttributeCenterY;
+                bar.spacing = 8.0;
+                bar.edgeInsets = NSEdgeInsetsMake(10, 14, 10, 14);
+                const auto& presets = settings_ui::cloudPresets();
+                for (size_t i = 0; i < presets.size(); ++i) {
+                    NSButton* b = [NSButton buttonWithTitle:macui::nsFromUtf8(wideToUtf8(presets[i].label))
+                                                     target:delegate action:@selector(onCloudPreset:)];
+                    b.tag = static_cast<NSInteger>(i);
+                    macui::styleGlassButton(b, true);
+                    [bar addView:b inGravity:NSStackViewGravityLeading];
+                }
+                NSButton* testBtn = [NSButton buttonWithTitle:macui::nsFromUtf8(trUtf8(lang, StrId::SetBtnTestConn))
+                                                       target:delegate action:@selector(onTestConnection:)];
+                macui::styleGlassButton(testBtn, true);
+                [bar addView:testBtn inGravity:NSStackViewGravityTrailing];
+                appendCardRowView(cfgCard, macui::makeGlassContainer(8.0, bar), true);
+                appendAiTestStatusRow(cfgCard, 4.0);
+
+                cloudEndpointTf = addFullWidthInputRow(cfgCard, trUtf8(lang, StrId::SetLblCloudEp), draft.ai.cloudEndpoint, "https://api.openai.com/v1/chat/completions", false, true);
+                cloudModelTf    = addFullWidthInputRow(cfgCard, trUtf8(lang, StrId::SetLblModelName), draft.ai.cloudModel, "gpt-4o-mini", false, true);
+                cloudKeyTf      = (NSSecureTextField*)addFullWidthInputRow(cfgCard, trUtf8(lang, StrId::SetLblApiKey), draft.ai.cloudApiKey, "sk-...", true, true);
+                cloudVisionSw   = addSwitchRow(cfgCard, trUtf8(lang, StrId::DlgAdvToggleVision), "", draft.ai.cloudVisionEnabled, true);
+                cloudFastSw     = addSwitchRow(cfgCard, trUtf8(lang, StrId::SetToggleCloudFastTitle), trUtf8(lang, StrId::SetToggleCloudFastSub), draft.ai.cloudFastPipeline, true);
+                if (draft.ai.cloudFastPipeline) {
+                    cloudTransModelTf    = addFullWidthInputRow(cfgCard, trUtf8(lang, StrId::SetLblCloudTransModel), draft.ai.cloudTranslateModel, trUtf8(lang, StrId::CueCloudTransModel), false, true);
+                    cloudDecisionModelTf = addFullWidthInputRow(cfgCard, trUtf8(lang, StrId::SetLblCloudDecisionModel), draft.ai.cloudDecisionModel, trUtf8(lang, StrId::CueCloudDecisionModel), false, true);
+                }
             }
         } else {
             NSStackView* offCard = beginSection(stack, trUtf8(lang, StrId::SetSecOfflineMode));
@@ -2403,6 +2493,9 @@ struct MacSettingsWindow::Impl {
         self.owner->draft.ai.mode = "openai_api";
         self.owner->draft.ai.managedLlama.autoStart = false;
         self.owner->draft.ai.managedLlama.translateAutoStart = false;
+        if (self.owner->draft.ai.cloudApiMode.empty()) {
+            hoverdict::applyOfficialCloudApiMode(self.owner->draft.ai, hoverdict::inferCloudApiMode(self.owner->draft.ai));
+        }
     } else if (p == hoverdict::AiProvider::ExternalLocal) {
         self.owner->draft.ai.managedLlama.autoStart = false;
         self.owner->draft.ai.managedLlama.translateAutoStart = false;
@@ -2463,6 +2556,14 @@ struct MacSettingsWindow::Impl {
     std::string ep = cfg.ai.effectivePrimaryEndpoint();
     std::string md = cfg.ai.effectivePrimaryModel();
     std::string key = cfg.ai.effectivePrimaryApiKey();
+    if (cfg.ai.effectiveProvider() == hoverdict::AiProvider::CloudApi &&
+        hoverdict::inferCloudApiMode(cfg.ai) != hoverdict::CloudApiMode::Custom &&
+        hoverdict::trimAscii(key).empty()) {
+        self.owner->setAiTestStatus(
+            hoverdict::MacSettingsWindow::Impl::AiTestState::Error,
+            hoverdict::trUtf8(lang, hoverdict::StrId::SetStatusNeedApiKey));
+        return;
+    }
     bool testCloudFast = (cfg.ai.effectiveProvider() == hoverdict::AiProvider::CloudApi && cfg.ai.cloudFastPipeline);
     std::string cloudTrMd = testCloudFast ? hoverdict::trimAscii(cfg.ai.cloudTranslateModel) : std::string{};
     std::string cloudDecMd = testCloudFast ? hoverdict::trimAscii(cfg.ai.cloudDecisionModel) : std::string{};
@@ -2546,6 +2647,28 @@ struct MacSettingsWindow::Impl {
         self.owner->applyDraftIfChanged();
         self.owner->rebuildActiveTab(false);
     }
+}
+
+- (void)onCloudModeChanged:(id)sender {
+    if (!self.owner || ![sender isKindOfClass:[NSSegmentedControl class]]) return;
+    NSInteger seg = [(NSSegmentedControl*)sender selectedSegment];
+    if (seg < 0 || seg > 2) return;
+    hoverdict::CloudApiMode nextMode = static_cast<hoverdict::CloudApiMode>(seg);
+    self.owner->captureCurrentTabInputs();
+    if (nextMode != hoverdict::CloudApiMode::Custom) {
+        hoverdict::applyOfficialCloudApiMode(self.owner->draft.ai, nextMode);
+    } else {
+        self.owner->draft.ai.cloudApiMode = "custom";
+        if (self.owner->hasSavedCustomCloud) {
+            self.owner->draft.ai.cloudEndpoint = self.owner->savedCustomEp;
+            self.owner->draft.ai.cloudModel = self.owner->savedCustomModel;
+            self.owner->draft.ai.cloudFastPipeline = self.owner->savedCustomFast;
+            self.owner->draft.ai.cloudTranslateModel = self.owner->savedCustomTransModel;
+            self.owner->draft.ai.cloudDecisionModel = self.owner->savedCustomDecisionModel;
+        }
+    }
+    self.owner->applyDraftIfChanged();
+    self.owner->rebuildActiveTab(false);
 }
 
 - (void)onCloudPreset:(id)sender {
@@ -3175,6 +3298,14 @@ void MacSettingsWindow::show(const AppConfig& currentCfg,
     @autoreleasepool {
         impl_->draft = currentCfg;
         impl_->lastApplied = currentCfg;
+        impl_->hasSavedCustomCloud = (inferCloudApiMode(currentCfg.ai) == CloudApiMode::Custom);
+        if (impl_->hasSavedCustomCloud) {
+            impl_->savedCustomEp = currentCfg.ai.cloudEndpoint;
+            impl_->savedCustomModel = currentCfg.ai.cloudModel;
+            impl_->savedCustomFast = currentCfg.ai.cloudFastPipeline;
+            impl_->savedCustomTransModel = currentCfg.ai.cloudTranslateModel;
+            impl_->savedCustomDecisionModel = currentCfg.ai.cloudDecisionModel;
+        }
         impl_->modelMgr = modelMgr;
         impl_->dictDl = dictDownloader;
         impl_->updateMgr = updateMgr;

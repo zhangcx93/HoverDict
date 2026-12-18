@@ -401,7 +401,7 @@ private:
                          [this](const AppConfig& updatedCfg, bool openSettingsAfter) {
                              applyNewConfig(updatedCfg);
                              mainWnd_.showAndFocus();
-                             if (openSettingsAfter) openSettings();
+                             if (openSettingsAfter) openSettings(2);
                          });
     }
 
