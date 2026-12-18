@@ -69,7 +69,7 @@ public:
 private:
     void wireFallbackCallbacks();
     void ctrlWorkerLoop();
-    uint64_t signalCtrlWorker();
+    uint64_t signalCtrlWorker(bool spawnIfNeeded = true);
     void notifyUpdated();
 
     void configureTranslationPoolLocked();

@@ -23,6 +23,12 @@ bool isLoopbackHostUtf8(const std::string& host) {
     return low == "localhost" || low == "127.0.0.1" || low == "::1" || low == "[::1]" || low == "0.0.0.0";
 }
 
+std::string nsStrUtf8(NSString* s, const char* fallback = "") {
+    if (!s) return fallback ? std::string(fallback) : std::string{};
+    const char* p = [s UTF8String];
+    return p ? std::string(p) : (fallback ? std::string(fallback) : std::string{});
+}
+
 struct MacWsShared {
     std::mutex mu;
     std::condition_variable openCv;
@@ -141,7 +147,7 @@ didOpenWithProtocol:(NSString*)protocol {
     if (!_shared) return;
     _shared->open.store(false, std::memory_order_release);
     std::string errMsg = (error && error.localizedDescription)
-        ? std::string([error.localizedDescription UTF8String])
+        ? hoverdict::platform::nsStrUtf8(error.localizedDescription, "WebSocket disconnected")
         : "WebSocket disconnected";
     int httpStatus = 0;
     if (task && task.response && [task.response isKindOfClass:[NSHTTPURLResponse class]]) {
@@ -171,7 +177,45 @@ didOpenWithProtocol:(NSString*)protocol {
 namespace hoverdict {
 namespace platform {
 
+namespace {
+
+void armMacWsReceive(NSURLSessionWebSocketTask* activeTask, std::shared_ptr<MacWsShared> st) {
+    if (!activeTask || !st || st->closing.load(std::memory_order_acquire)) return;
+    __weak NSURLSessionWebSocketTask* weakTask = activeTask;
+    [activeTask receiveMessageWithCompletionHandler:^(NSURLSessionWebSocketMessage* message, NSError* error) {
+        if (!st || st->closing.load(std::memory_order_acquire)) return;
+        if (error) {
+            st->open.store(false, std::memory_order_release);
+            st->notifyError(nsStrUtf8(error.localizedDescription, "WebSocket receive failed"));
+            return;
+        }
+        if (message) {
+            if (message.type == NSURLSessionWebSocketMessageTypeString && message.string) {
+                NSData* utf8Data = [message.string dataUsingEncoding:NSUTF8StringEncoding];
+                if (utf8Data) {
+                    if (utf8Data.bytes && utf8Data.length > 0) {
+                        st->notifyText(std::string(static_cast<const char*>(utf8Data.bytes), utf8Data.length));
+                    } else {
+                        st->notifyText(std::string{});
+                    }
+                }
+            } else if (message.type == NSURLSessionWebSocketMessageTypeData && message.data) {
+                if (message.data.bytes && message.data.length > 0) {
+                    st->notifyBinary(static_cast<const uint8_t*>(message.data.bytes), message.data.length);
+                }
+            }
+        }
+        NSURLSessionWebSocketTask* strongTask = weakTask;
+        if (strongTask && !st->closing.load(std::memory_order_acquire) && st->open.load(std::memory_order_acquire)) {
+            armMacWsReceive(strongTask, st);
+        }
+    }];
+}
+
+} // namespace
+
 struct WebSocketClient::Impl {
+    std::mutex stateMu;
     std::mutex sendMu;
     std::shared_ptr<MacWsShared> shared;
     NSURLSession* session = nil;
@@ -179,36 +223,6 @@ struct WebSocketClient::Impl {
     HoverDictWsDelegate* delegate = nil;
 
     ~Impl() { close(); }
-
-    void armReceive(NSURLSessionWebSocketTask* activeTask, std::shared_ptr<MacWsShared> st) {
-        if (!activeTask || !st || st->closing.load(std::memory_order_acquire)) return;
-        __weak NSURLSessionWebSocketTask* weakTask = activeTask;
-        [activeTask receiveMessageWithCompletionHandler:^(NSURLSessionWebSocketMessage* message, NSError* error) {
-            if (!st || st->closing.load(std::memory_order_acquire)) return;
-            if (error) {
-                st->open.store(false, std::memory_order_release);
-                std::string errMsg = error.localizedDescription
-                    ? std::string([error.localizedDescription UTF8String])
-                    : "WebSocket receive failed";
-                st->notifyError(errMsg);
-                return;
-            }
-            if (message) {
-                if (message.type == NSURLSessionWebSocketMessageTypeString && message.string) {
-                    NSData* utf8Data = [message.string dataUsingEncoding:NSUTF8StringEncoding];
-                    if (utf8Data) {
-                        st->notifyText(std::string(static_cast<const char*>(utf8Data.bytes), utf8Data.length));
-                    }
-                } else if (message.type == NSURLSessionWebSocketMessageTypeData && message.data) {
-                    st->notifyBinary(static_cast<const uint8_t*>(message.data.bytes), message.data.length);
-                }
-            }
-            NSURLSessionWebSocketTask* strongTask = weakTask;
-            if (strongTask && !st->closing.load(std::memory_order_acquire) && st->open.load(std::memory_order_acquire)) {
-                armReceive(strongTask, st);
-            }
-        }];
-    }
 
     bool connect(const WebSocketConnectOptions& opts,
                  WebSocketCallbacks cbs,
@@ -229,7 +243,7 @@ struct WebSocketClient::Impl {
                 return false;
             }
 
-            const std::string hostStr([u.host UTF8String]);
+            const std::string hostStr = nsStrUtf8(u.host);
             const bool isLocal = isLoopbackHostUtf8(hostStr);
             const int timeoutMs = std::clamp(opts.connectTimeoutMs, 1500, 30000);
 
@@ -264,10 +278,13 @@ struct WebSocketClient::Impl {
             NSURLSessionWebSocketTask* wsTask = [sess webSocketTaskWithRequest:req];
             wsTask.maximumMessageSize = 4 * 1024 * 1024;
 
-            shared = st;
-            session = sess;
-            task = wsTask;
-            delegate = del;
+            {
+                std::lock_guard<std::mutex> lk(stateMu);
+                shared = st;
+                session = sess;
+                task = wsTask;
+                delegate = del;
+            }
 
             [wsTask resume];
 
@@ -297,7 +314,7 @@ struct WebSocketClient::Impl {
                 return false;
             }
 
-            armReceive(wsTask, st);
+            armMacWsReceive(wsTask, st);
             return true;
         }
     }
@@ -305,8 +322,13 @@ struct WebSocketClient::Impl {
     bool sendMessage(NSURLSessionWebSocketMessage* msg, std::string& outError) {
         outError.clear();
         std::lock_guard<std::mutex> slk(sendMu);
-        auto st = shared;
-        NSURLSessionWebSocketTask* activeTask = task;
+        std::shared_ptr<MacWsShared> st;
+        NSURLSessionWebSocketTask* activeTask = nil;
+        {
+            std::lock_guard<std::mutex> lk(stateMu);
+            st = shared;
+            activeTask = task;
+        }
         if (!st || !activeTask || !st->open.load(std::memory_order_acquire) ||
             st->closing.load(std::memory_order_acquire)) {
             outError = "WebSocket closed";
@@ -324,10 +346,8 @@ struct WebSocketClient::Impl {
         [activeTask sendMessage:msg completionHandler:^(NSError* error) {
             {
                 std::lock_guard<std::mutex> lk(sw->mu);
-                if (error && error.localizedDescription) {
-                    sw->err = std::string([error.localizedDescription UTF8String]);
-                } else if (error) {
-                    sw->err = "WebSocket send failed";
+                if (error) {
+                    sw->err = nsStrUtf8(error.localizedDescription, "WebSocket send failed");
                 }
                 sw->done = true;
             }
@@ -355,25 +375,38 @@ struct WebSocketClient::Impl {
     }
 
     void close() {
-        auto st = shared;
+        std::shared_ptr<MacWsShared> st;
+        NSURLSessionWebSocketTask* oldTask = nil;
+        NSURLSession* oldSess = nil;
+        {
+            std::lock_guard<std::mutex> lk(stateMu);
+            st = std::move(shared);
+            oldTask = task;
+            oldSess = session;
+            task = nil;
+            session = nil;
+            delegate = nil;
+        }
         if (st) {
             st->closing.store(true, std::memory_order_release);
             st->open.store(false, std::memory_order_release);
             st->openCv.notify_all();
         }
-        NSURLSessionWebSocketTask* oldTask = task;
-        NSURLSession* oldSess = session;
-        task = nil;
-        session = nil;
-        delegate = nil;
-        shared.reset();
-
         if (oldTask) {
             [oldTask cancelWithCloseCode:NSURLSessionWebSocketCloseCodeNormalClosure reason:nil];
         }
         if (oldSess) {
             [oldSess invalidateAndCancel];
         }
+    }
+
+    bool isOpen() {
+        std::shared_ptr<MacWsShared> st;
+        {
+            std::lock_guard<std::mutex> lk(stateMu);
+            st = shared;
+        }
+        return st && st->open.load(std::memory_order_acquire);
     }
 };
 
@@ -412,7 +445,7 @@ void WebSocketClient::close() {
 }
 
 bool WebSocketClient::isOpen() const {
-    return impl_ && impl_->shared && impl_->shared->open.load(std::memory_order_acquire);
+    return impl_ && impl_->isOpen();
 }
 
 } // namespace platform

@@ -125,7 +125,7 @@ bool tryEncodeNativeCompressedAudio(const int16_t* samples,
 
         const size_t frameBytes = pktDesc.mDataByteSize > 0 ? pktDesc.mDataByteSize : outAbl.mBuffers[0].mDataByteSize;
         const size_t startOff = pktDesc.mStartOffset > 0 ? static_cast<size_t>(pktDesc.mStartOffset) : 0;
-        if (startOff + frameBytes <= pktBuf.size() && frameBytes > 0 && frameBytes < 8192) {
+        if (startOff + frameBytes <= pktBuf.size() && frameBytes > 0 && frameBytes <= 8184) {
             appendAdtsHeader(adtsStream, frameBytes, sampleRate);
             adtsStream.insert(adtsStream.end(), pktBuf.data() + startOff, pktBuf.data() + startOff + frameBytes);
         }

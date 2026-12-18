@@ -1543,7 +1543,9 @@ void testRealtimeStreamingCaptionPipeline() {
             pcv.wait_for(lk, std::chrono::seconds(4), [&]() { return seenPrompts.size() >= 1; });
         }
         EXPECT_EQ(seenPrompts.size(), static_cast<size_t>(1));
-        EXPECT_EQ(seenPrompts[0], std::string("Overwatch, MAX"));
+        if (!seenPrompts.empty()) {
+            EXPECT_EQ(seenPrompts[0], std::string("Overwatch, MAX"));
+        }
 
         // Wait briefly for connected_ flag to publish, then push updated glossary prompt mid-session!
         for (int i = 0; i < 40 && !rt.isConnected(); ++i) platform::sleepMs(10);
@@ -1558,7 +1560,9 @@ void testRealtimeStreamingCaptionPipeline() {
 
         EXPECT_EQ(connCount.load(), 1); // Zero reconnects!
         EXPECT_EQ(seenPrompts.size(), static_cast<size_t>(2));
-        EXPECT_EQ(seenPrompts[1], std::string("Overwatch, Roadhog, Ban, Coach"));
+        if (seenPrompts.size() >= 2) {
+            EXPECT_EQ(seenPrompts[1], std::string("Overwatch, Roadhog, Ban, Coach"));
+        }
     }
 
     // 18) World-script translation eligibility (Thai, Hindi, Hebrew, mixed) + strict model-unavailable

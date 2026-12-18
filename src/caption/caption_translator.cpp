@@ -341,7 +341,10 @@ bool isUntranslatedCaptionEcho(const std::string& originalText,
     return false;
 }
 
-CaptionTranslationPool::CaptionTranslationPool() {
+CaptionTranslationPool::CaptionTranslationPool() = default;
+
+void CaptionTranslationPool::ensureWorkersStartedLocked() {
+    if (exit_ || !workers_.empty()) return;
     workers_.reserve(kPoolThreads);
     for (size_t i = 0; i < kPoolThreads; ++i) {
         workers_.emplace_back([this]() { workerMain(); });
@@ -500,6 +503,9 @@ void CaptionTranslationPool::submit(CaptionTranslateJob job) {
 
             pending_.push_back(QueuedEntry{ std::move(job), rev });
             notifyWorker = true;
+        }
+        if (notifyWorker) {
+            ensureWorkersStartedLocked();
         }
     }
 

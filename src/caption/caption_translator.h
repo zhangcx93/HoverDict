@@ -120,6 +120,7 @@ private:
         std::string translation;
     };
 
+    void ensureWorkersStartedLocked();
     void workerMain();
     bool popNextJob(QueuedEntry& outEntry,
                     std::shared_ptr<std::atomic<bool>>& outCancel,

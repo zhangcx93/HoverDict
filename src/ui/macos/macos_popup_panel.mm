@@ -433,6 +433,29 @@ struct MacPopupPresenter::Impl {
         }
     }
 
+    void releaseCachedLayouts() {
+        dictBlockLayouts.clear();
+        layHeadword.clear();
+        layPhonetic.clear();
+        layLemma.clear();
+        layTags.clear();
+        layParaTitle.clear();
+        layParaProvider.clear();
+        layEmptyHint.clear();
+        layAiHeader.clear();
+        layAiProvider.clear();
+        layContextMeaning.clear();
+        laySentSrc.clear();
+        laySentTr.clear();
+        layAiLoading.clear();
+        layAiError.clear();
+        layParaBody.clear();
+        layParaStatus.clear();
+        srcHlRanges.clear();
+        trHlRanges.clear();
+        alignRanges.clear();
+    }
+
     void redrawAll() {
         if (headerView) [headerView setNeedsDisplay:YES];
         if (bodyView) [bodyView setNeedsDisplay:YES];
@@ -1101,7 +1124,6 @@ struct MacPopupPresenter::Impl {
         paraCopyBtnRect = pinBtnRect = paraBoxRect = CGRectZero;
 
         const CGFloat cardW = placement.cardWidthDip;
-        const CGFloat contentW = std::max<CGFloat>(160.0, cardW - kPadX * 2.0);
         CGFloat y = kPadTop - 2.0;
 
         layParaTitle.build(trUtf8(uiLang, StrId::PopupParagraphTitle),
@@ -2169,6 +2191,7 @@ void MacPopupPresenter::hide() {
         impl_->clearHover();
         impl_->animPacer.stop();
         if (impl_->panel) [impl_->panel orderOut:nil];
+        impl_->releaseCachedLayouts();
     }
     impl_->notifyState(false, false);
 }

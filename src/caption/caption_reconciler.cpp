@@ -32,7 +32,7 @@ bool isKnownSilenceHallucination(const std::string& trimmed, bool isTranslation)
         "thank you for watching.", "thank you for watching!", "thank you for watching",
         "thanks for watching.", "thanks for watching!", "thanks for watching",
         "please subscribe.", "like and subscribe.", "subtitles by the amara.org community",
-        "\xE5\xAD\x97\xE5\xB9\x95\xE7\x94\xB1""amara.org\xE7\xA4\xBE\xE5\x8C\xBA\xE6\x8F\x90\xE4\xBE\x9B",
+        ("\xE5\xAD\x97\xE5\xB9\x95\xE7\x94\xB1" "amara.org\xE7\xA4\xBE\xE5\x8C\xBA\xE6\x8F\x90\xE4\xBE\x9B"),
         "\xE8\xAF\xB7\xE4\xB8\x8D\xE5\x90\x9D\xE7\x82\xB9\xE8\xB5\x9E \xE8\xAE\xA2\xE9\x98\x85 \xE8\xBD\xAC\xE5\x8F\x91 \xE6\x89\x93\xE8\xB5\x8F\xE6\x94\xAF\xE6\x8C\x81\xE6\x98\x8E\xE9\x95\x9C\xE4\xB8\x8E\xE7\x82\xB9\xE7\x82\xB9\xE6\xA0\x8F\xE7\x9B\xAE",
         "\xE8\xB0\xA2\xE8\xB0\xA2\xE8\xA7\x82\xE7\x9C\x8B", "\xE8\xB0\xA2\xE8\xB0\xA2\xE8\xA7\x82\xE7\x9C\x8B\xE3\x80\x82",
         "\xE6\x84\x9F\xE8\xB0\xA2\xE6\x94\xB6\xE7\x9C\x8B", "\xE6\x84\x9F\xE8\xB0\xA2\xE6\x94\xB6\xE7\x9C\x8B\xE3\x80\x82",
@@ -499,7 +499,7 @@ std::vector<CaptionSegment> splitLongCaptionClauseIfNeeded(const CaptionSegment&
     auto exceedsBudget = [&](const std::string& s) -> bool {
         if (s.empty()) return false;
         const ScriptCounts sc = countScriptsUtf8(s);
-        const bool cjkHeavy = (sc.cjk + sc.kana + sc.hangul) * 2 >= std::max<size_t>(1, sc.latin);
+        const bool cjkHeavy = static_cast<size_t>(sc.cjk + sc.kana + sc.hangul) * 2 >= std::max<size_t>(1, static_cast<size_t>(sc.latin));
         return cjkHeavy ? (countUtf8Codepoints(s) > maxCjkCodepoints) : (s.size() > maxLatinChars);
     };
 

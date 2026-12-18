@@ -207,6 +207,14 @@ struct HotkeyMonitor::Impl {
     id globalPressureMonitor = nil;
     id localPressureMonitor = nil;
 
+    // Trackpad gesture/QuickLook/Force Touch CGEventTap MUST run on CFRunLoopGetMain()
+    // because unpacking CGEventType 29 (NSEventTypeGesture) via +[NSEvent eventWithCGEvent:]
+    // enters HIToolbox/TSM which asserts dispatch_assert_queue(main_queue) on macOS 15/26+.
+    std::shared_ptr<std::atomic<bool>> gestureTapAlive;
+    CFMachPortRef gestureTap = nullptr;
+    CFRunLoopSourceRef gestureTapSource = nullptr;
+    bool gestureTapInstalled = false;
+
     bool isForceClickStationary(PointI curPt) const {
         if (!leftBtnDown.load(std::memory_order_acquire)) return true;
         const int64_t dx = static_cast<int64_t>(curPt.x) - leftDownX.load(std::memory_order_relaxed);
@@ -327,6 +335,192 @@ struct HotkeyMonitor::Impl {
         } else {
             dispatch_async(dispatch_get_main_queue(), cleanupBlock);
         }
+    }
+
+    void installGestureTap() {
+        const auto tpCaps = platform::detectTouchpadCapabilities();
+        const bool want = running.load(std::memory_order_acquire) &&
+                          appEnabled.load(std::memory_order_acquire) &&
+                          trackpadGestureMode.load(std::memory_order_acquire) != 0 &&
+                          tpCaps.hasTouchpad &&
+                          AXIsProcessTrusted();
+        if (!want) {
+            removeGestureTap();
+            return;
+        }
+        if (gestureTapInstalled) {
+            auto alive = gestureTapAlive;
+            Impl* rawSelf = this;
+            auto enableBlock = ^{
+                if (!alive || !alive->load(std::memory_order_acquire)) return;
+                if (rawSelf->gestureTap) {
+                    const bool en = rawSelf->appEnabled.load(std::memory_order_acquire) &&
+                                    rawSelf->trackpadGestureMode.load(std::memory_order_acquire) != 0;
+                    CGEventTapEnable(rawSelf->gestureTap, en);
+                }
+            };
+            if ([NSThread isMainThread]) enableBlock();
+            else dispatch_async(dispatch_get_main_queue(), enableBlock);
+            return;
+        }
+        removeGestureTap();
+        gestureTapInstalled = true;
+        auto alive = std::make_shared<std::atomic<bool>>(true);
+        gestureTapAlive = alive;
+        Impl* rawSelf = this;
+
+        auto setupBlock = ^{
+            if (!alive->load(std::memory_order_acquire)) return;
+            CGEventMask gMask =
+                CGEventMaskBit(static_cast<CGEventType>(NSEventTypeGesture)) |
+                CGEventMaskBit(static_cast<CGEventType>(NSEventTypeQuickLook)) |
+                CGEventMaskBit(static_cast<CGEventType>(NSEventTypePressure));
+            CFMachPortRef gTap = CGEventTapCreate(
+                kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault,
+                gMask, Impl::gestureTapCallback, rawSelf);
+            if (!gTap) {
+                logWarn("Failed to create main-thread macOS trackpad gesture CGEventTap");
+                rawSelf->gestureTapInstalled = false;
+                return;
+            }
+            CFRunLoopSourceRef gSrc = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, gTap, 0);
+            if (!gSrc) {
+                CFMachPortInvalidate(gTap);
+                CFRelease(gTap);
+                rawSelf->gestureTapInstalled = false;
+                return;
+            }
+            CFRunLoopAddSource(CFRunLoopGetMain(), gSrc, kCFRunLoopCommonModes);
+            const bool en = rawSelf->appEnabled.load(std::memory_order_acquire) &&
+                            rawSelf->trackpadGestureMode.load(std::memory_order_acquire) != 0;
+            CGEventTapEnable(gTap, en);
+            rawSelf->gestureTap = gTap;
+            rawSelf->gestureTapSource = gSrc;
+        };
+
+        if ([NSThread isMainThread]) {
+            setupBlock();
+        } else {
+            dispatch_async(dispatch_get_main_queue(), setupBlock);
+        }
+    }
+
+    void removeGestureTap() {
+        const bool hadTap = gestureTapInstalled || gestureTap != nullptr || gestureTapSource != nullptr;
+        gestureTapInstalled = false;
+        if (gestureTapAlive) {
+            gestureTapAlive->store(false, std::memory_order_release);
+            gestureTapAlive.reset();
+        }
+        if (!hadTap) return;
+        Impl* rawSelf = this;
+        auto cleanupBlock = ^{
+            if (rawSelf->gestureTap) {
+                CGEventTapEnable(rawSelf->gestureTap, false);
+                if (rawSelf->gestureTapSource) {
+                    CFRunLoopRemoveSource(CFRunLoopGetMain(), rawSelf->gestureTapSource, kCFRunLoopCommonModes);
+                    CFRelease(rawSelf->gestureTapSource);
+                    rawSelf->gestureTapSource = nullptr;
+                }
+                CFMachPortInvalidate(rawSelf->gestureTap);
+                CFRelease(rawSelf->gestureTap);
+                rawSelf->gestureTap = nullptr;
+            } else if (rawSelf->gestureTapSource) {
+                CFRunLoopRemoveSource(CFRunLoopGetMain(), rawSelf->gestureTapSource, kCFRunLoopCommonModes);
+                CFRelease(rawSelf->gestureTapSource);
+                rawSelf->gestureTapSource = nullptr;
+            }
+        };
+        if ([NSThread isMainThread]) {
+            cleanupBlock();
+        } else {
+            dispatch_sync(dispatch_get_main_queue(), cleanupBlock);
+        }
+    }
+
+    static CGEventRef gestureTapCallback(CGEventTapProxy /*proxy*/, CGEventType type, CGEventRef event, void* refcon) {
+        auto* self = static_cast<Impl*>(refcon);
+        if (!self) return event;
+        if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+            if (self->gestureTap &&
+                self->appEnabled.load(std::memory_order_acquire) &&
+                self->trackpadGestureMode.load(std::memory_order_acquire) != 0) {
+                CGEventTapEnable(self->gestureTap, true);
+            }
+            return event;
+        }
+        if (!self->appEnabled.load(std::memory_order_acquire)) {
+            return event;
+        }
+        const int mode = self->trackpadGestureMode.load(std::memory_order_acquire);
+        if (mode == 0) {
+            return event;
+        }
+
+        const uint64_t rawType = static_cast<uint64_t>(type);
+        if (rawType == static_cast<uint64_t>(NSEventTypeQuickLook)) {
+            const uint64_t now = platform::monotonicMs();
+            if (mode == 1) {
+                self->tryEmitTrackpadLookup("QuickLook", currentCursorQuartzPoint(event), 260ULL);
+                return nullptr;
+            }
+            if (mode == 2 && (self->forceClickFiredThisPress.load(std::memory_order_acquire) ||
+                              (now - self->lastForceTriggerMs.load(std::memory_order_acquire) <= 220ULL))) {
+                return nullptr;
+            }
+            return event;
+        }
+
+        // Unpack CGEventType 29 (NSEventTypeGesture) / Pressure strictly on the main thread
+        // so HIToolbox/TSM's main-queue assertion never fires.
+        if (![NSThread isMainThread]) {
+            return event;
+        }
+
+        @autoreleasepool {
+            NSEvent* nsEv = [NSEvent eventWithCGEvent:event];
+            const NSEventType nsType = nsEv ? nsEv.type : static_cast<NSEventType>(rawType);
+
+            if (nsType == NSEventTypeQuickLook) {
+                const uint64_t now = platform::monotonicMs();
+                if (mode == 1) {
+                    self->tryEmitTrackpadLookup("QuickLook", currentCursorQuartzPoint(event), 260ULL);
+                    // Suppress macOS built-in Dictionary/Look Up popover so HoverDict replaces it cleanly
+                    return nullptr;
+                }
+                if (mode == 2 && (self->forceClickFiredThisPress.load(std::memory_order_acquire) ||
+                                  (now - self->lastForceTriggerMs.load(std::memory_order_acquire) <= 220ULL))) {
+                    return nullptr;
+                }
+                return event;
+            }
+
+            if (nsType == NSEventTypePressure) {
+                const int stage = nsEv ? static_cast<int>(nsEv.stage) : 0;
+                const int prevStage = self->lastPressureStage.exchange(stage, std::memory_order_acq_rel);
+                if (stage >= 2) {
+                    const CGEventFlags mods = CGEventGetFlags(event) &
+                        (kCGEventFlagMaskCommand | kCGEventFlagMaskAlternate | kCGEventFlagMaskControl);
+                    PointI curPt = currentCursorQuartzPoint(event);
+                    const bool stationary = self->isForceClickStationary(curPt);
+                    if (mods == 0 && stationary) {
+                        if (prevStage < 2 && !self->forceClickFiredThisPress.load(std::memory_order_acquire)) {
+                            self->forceClickFiredThisPress.store(true, std::memory_order_release);
+                            self->lastForceTriggerMs.store(platform::monotonicMs(), std::memory_order_release);
+                            self->tryEmitTrackpadLookup("Force Touch", curPt, 280ULL);
+                        }
+                        if (self->forceClickFiredThisPress.load(std::memory_order_acquire)) {
+                            // Suppress Stage-2 Force Click QuickLook preview while keeping Stage-1 normal clicks intact
+                            return nullptr;
+                        }
+                    }
+                } else if (stage == 0) {
+                    self->forceClickFiredThisPress.store(false, std::memory_order_release);
+                }
+                return event;
+            }
+        }
+        return event;
     }
 
     PopupSnapshotStore popupStore;
@@ -488,63 +682,6 @@ struct HotkeyMonitor::Impl {
             return event;
         }
 
-        // Native Mac trackpad Three-Finger Tap QuickLook & Force Touch interception.
-        // On macOS Quartz, both QuickLook (33) and Force Touch Pressure (34) travel through CGEventTap
-        // inside CGEventType 29 (NSEventTypeGesture), unpacked via +[NSEvent eventWithCGEvent:].
-        const uint64_t rawType = static_cast<uint64_t>(type);
-        if (rawType == static_cast<uint64_t>(NSEventTypeGesture) ||
-            rawType == static_cast<uint64_t>(NSEventTypeQuickLook) ||
-            rawType == static_cast<uint64_t>(NSEventTypePressure)) {
-            const int mode = self->trackpadGestureMode.load(std::memory_order_acquire);
-            if (mode == 0) {
-                return event;
-            }
-            @autoreleasepool {
-                NSEvent* nsEv = [NSEvent eventWithCGEvent:event];
-                const NSEventType nsType = nsEv ? nsEv.type : static_cast<NSEventType>(rawType);
-
-                if (nsType == NSEventTypeQuickLook) {
-                    const uint64_t now = platform::monotonicMs();
-                    if (mode == 1) {
-                        self->tryEmitTrackpadLookup("QuickLook", currentCursorQuartzPoint(event), 260ULL);
-                        // Suppress macOS built-in Dictionary/Look Up popover so HoverDict replaces it cleanly
-                        return nullptr;
-                    }
-                    if (mode == 2 && (self->forceClickFiredThisPress.load(std::memory_order_acquire) ||
-                                      (now - self->lastForceTriggerMs.load(std::memory_order_acquire) <= 220ULL))) {
-                        return nullptr;
-                    }
-                    return event;
-                }
-
-                if (nsType == NSEventTypePressure) {
-                    const int stage = nsEv ? static_cast<int>(nsEv.stage) : 0;
-                    const int prevStage = self->lastPressureStage.exchange(stage, std::memory_order_acq_rel);
-                    if (stage >= 2) {
-                        const CGEventFlags mods = CGEventGetFlags(event) &
-                            (kCGEventFlagMaskCommand | kCGEventFlagMaskAlternate | kCGEventFlagMaskControl);
-                        PointI curPt = currentCursorQuartzPoint(event);
-                        const bool stationary = self->isForceClickStationary(curPt);
-                        if (mods == 0 && stationary) {
-                            if (prevStage < 2 && !self->forceClickFiredThisPress.load(std::memory_order_acquire)) {
-                                self->forceClickFiredThisPress.store(true, std::memory_order_release);
-                                self->lastForceTriggerMs.store(platform::monotonicMs(), std::memory_order_release);
-                                self->tryEmitTrackpadLookup("Force Touch", curPt, 280ULL);
-                            }
-                            if (self->forceClickFiredThisPress.load(std::memory_order_acquire)) {
-                                // Suppress Stage-2 Force Click QuickLook preview while keeping Stage-1 normal clicks intact
-                                return nullptr;
-                            }
-                        }
-                    } else if (stage == 0) {
-                        self->forceClickFiredThisPress.store(false, std::memory_order_release);
-                    }
-                    return event;
-                }
-            }
-            return event;
-        }
-
         if (type == kCGEventKeyDown || type == kCGEventKeyUp || type == kCGEventFlagsChanged) {
             CGKeyCode kc = static_cast<CGKeyCode>(CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode));
             int vk = translateMacKeyCode(kc);
@@ -635,11 +772,11 @@ bool HotkeyMonitor::start(EventCallback onEvent, const AppConfig& cfg) {
 
     std::atomic<bool> ready{ false };
     std::atomic<bool> ok{ false };
-    impl_->tapThread = std::thread([this, &ready, &ok, wantGestureTap, initiallyEnabled]() {
+    impl_->tapThread = std::thread([this, &ready, &ok, initiallyEnabled]() {
         @autoreleasepool {
-            // Primary active tap handles ONLY low-frequency discrete events (keys, mouse clicks,
-            // and optional trackpad gestures). High-frequency mouse move/drag events live on a
-            // separate listen-only tap that stays DISABLED on standby for ~0% idle CPU.
+            // Primary active tap on a dedicated background RunLoop handles ONLY pure CoreGraphics
+            // discrete keyboard & mouse click events (never touches AppKit/HIToolbox).
+            // Trackpad gesture/QuickLook/Force Touch interception runs on a separate main-thread tap.
             CGEventMask mask =
                 CGEventMaskBit(kCGEventKeyDown) |
                 CGEventMaskBit(kCGEventKeyUp) |
@@ -650,11 +787,6 @@ bool HotkeyMonitor::start(EventCallback onEvent, const AppConfig& cfg) {
                 CGEventMaskBit(kCGEventRightMouseUp) |
                 CGEventMaskBit(kCGEventOtherMouseDown) |
                 CGEventMaskBit(kCGEventOtherMouseUp);
-            if (wantGestureTap) {
-                mask |= CGEventMaskBit(static_cast<CGEventType>(NSEventTypeGesture)) |
-                        CGEventMaskBit(static_cast<CGEventType>(NSEventTypeQuickLook)) |
-                        CGEventMaskBit(static_cast<CGEventType>(NSEventTypePressure));
-            }
 
             CFMachPortRef tap = CGEventTapCreate(
                 kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault,
@@ -731,6 +863,7 @@ bool HotkeyMonitor::start(EventCallback onEvent, const AppConfig& cfg) {
         if (impl_->tapThread.joinable()) impl_->tapThread.join();
         return false;
     }
+    impl_->installGestureTap();
     impl_->installPressureMonitors();
     return true;
 }
@@ -738,6 +871,7 @@ bool HotkeyMonitor::start(EventCallback onEvent, const AppConfig& cfg) {
 void HotkeyMonitor::stop() {
     if (!impl_) return;
     impl_->removePressureMonitors();
+    impl_->removeGestureTap();
     {
         std::lock_guard<std::mutex> lk(impl_->mu);
         if (impl_->runLoop) CFRunLoopStop(impl_->runLoop);
@@ -751,21 +885,19 @@ void HotkeyMonitor::updateConfig(const AppConfig& cfg) {
     const auto tpCaps = platform::detectTouchpadCapabilities();
     const int newGestureMode = parseTrackpadGestureMode(cfg.trackpadLookupGesture);
     const bool wantGestureTap = tpCaps.hasTouchpad && (newGestureMode != 0);
-    const bool needMaskRebuild = impl_->running.load(std::memory_order_acquire) &&
-                                 (wantGestureTap != impl_->hasGestureTapMask);
+    impl_->hasGestureTapMask = wantGestureTap;
 
     impl_->appEnabled.store(cfg.enabled, std::memory_order_release);
     impl_->trackpadGestureMode.store(newGestureMode, std::memory_order_release);
 
-    if (needMaskRebuild && impl_->onEvent && AXIsProcessTrusted()) {
-        EventCallback cb = impl_->onEvent;
-        start(std::move(cb), cfg);
-        return;
-    }
-
     if (impl_->running.load(std::memory_order_acquire)) {
-        if (cfg.enabled && wantGestureTap) impl_->installPressureMonitors();
-        else impl_->removePressureMonitors();
+        if (cfg.enabled && wantGestureTap) {
+            impl_->installGestureTap();
+            impl_->installPressureMonitors();
+        } else {
+            impl_->removeGestureTap();
+            impl_->removePressureMonitors();
+        }
     }
 
     HookConfig next = HotkeyStateMachine::buildHookConfig(cfg);
@@ -802,10 +934,17 @@ void HotkeyMonitor::resetKeyState() {
 
 bool HotkeyMonitor::isHealthy() const {
     if (!impl_ || !impl_->running.load(std::memory_order_acquire)) return false;
-    std::lock_guard<std::mutex> lk(impl_->mu);
-    if (!impl_->eventTap) return false;
-    if (!impl_->appEnabled.load(std::memory_order_acquire)) return true;
-    return CGEventTapIsEnabled(impl_->eventTap);
+    {
+        std::lock_guard<std::mutex> lk(impl_->mu);
+        if (!impl_->eventTap) return false;
+        if (!impl_->appEnabled.load(std::memory_order_acquire)) return true;
+        if (!CGEventTapIsEnabled(impl_->eventTap)) return false;
+    }
+    if ([NSThread isMainThread] && impl_->gestureTap &&
+        impl_->trackpadGestureMode.load(std::memory_order_acquire) != 0) {
+        if (!CGEventTapIsEnabled(impl_->gestureTap)) return false;
+    }
+    return true;
 }
 
 void HotkeyMonitor::resetAndReinstall() {
@@ -826,6 +965,12 @@ void HotkeyMonitor::resetAndReinstall() {
         AppConfig cfg = impl_->lastConfig;
         logInfo("Reinstalling macOS CGEventTap");
         start(std::move(cb), cfg);
+    } else if (impl_->running.load(std::memory_order_acquire)) {
+        if (wantEnabled && impl_->hasGestureTapMask) {
+            impl_->installGestureTap();
+        } else {
+            impl_->removeGestureTap();
+        }
     }
 }
 

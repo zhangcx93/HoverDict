@@ -234,20 +234,20 @@ void AppServices::startWorkers() {
             ev.ai = std::move(payload);
             emitUiEvent(std::move(ev));
         }
-    });
+    }, /*comMta=*/false, /*lazy=*/true);
     historySaveWorker_.start([](HistorySaveJob& job, const std::atomic<bool>&) {
         if (job.path.empty()) return;
         JsonValue snap = LookupHistoryStore::serializeItemsToJson(job.items);
         LookupHistoryStore::saveJsonSnapshotAtomic(job.path, snap);
-    });
+    }, /*comMta=*/false, /*lazy=*/true);
     configSaveWorker_.start([](ConfigSaveJob& job, const std::atomic<bool>&) {
         if (!job.pathW.empty()) saveConfig(job.pathW, job.cfg);
         else if (!job.pathUtf8.empty()) saveConfigUtf8(job.pathUtf8, job.cfg);
-    });
+    }, /*comMta=*/false, /*lazy=*/true);
     bgWorker_.start();
     runtimeWorker_.start([](BoundedTaskWorker::Task& task, const std::atomic<bool>& stop) {
         if (task) task(stop);
-    });
+    }, /*comMta=*/false, /*lazy=*/true);
 }
 
 void AppServices::stopWorkers() {

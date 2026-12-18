@@ -1,3 +1,4 @@
+#include "ai/ai_client.h"
 #include "app/app_services.h"
 #include "audio/tts_engine.h"
 #include "caption/caption_orchestrator.h"
@@ -636,6 +637,7 @@ private:
 
         if (dictsChanged) services_.enqueueBgDictLoad(cfg_.dictionaries, cfg_.useSystemDictionary, cfg_.ttsAccent);
         if (aiChanged) startManagedAiOrProbe();
+        ocr_.warmupAsync(cfg_.sourceLanguages);
         if (startupChanged) {
             bool enable = cfg_.launchAtStartup;
             services_.bgWorker().submit([enable](const std::atomic<bool>&) {

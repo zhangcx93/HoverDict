@@ -241,7 +241,10 @@ bool CaptionFallbackPipeline::coalesceQueuedAudioChunk(SpeechAudioChunk& tail,
     return true;
 }
 
-CaptionFallbackPipeline::CaptionFallbackPipeline() {
+CaptionFallbackPipeline::CaptionFallbackPipeline() = default;
+
+void CaptionFallbackPipeline::ensureWorkersStartedLocked() {
+    if (workerExit_ || workers_[0].joinable()) return;
     workers_[0] = std::thread([this]() { workerLoop(0); });
     workers_[1] = std::thread([this]() { workerLoop(1); });
 }
@@ -284,6 +287,7 @@ void CaptionFallbackPipeline::enqueueChunk(SpeechAudioChunk&& chunk) {
     {
         std::lock_guard<std::mutex> lk(queueMu_);
         if (workerExit_) return;
+        ensureWorkersStartedLocked();
         if (!chunkQueue_.empty()) {
             if (coalesceQueuedAudioChunk(chunkQueue_.back(), std::move(chunk), kMaxCoalescedSamples)) {
                 queueCv_.notify_one();
@@ -318,6 +322,7 @@ void CaptionFallbackPipeline::requestWarmup(uint64_t gen) {
     {
         std::lock_guard<std::mutex> lk(queueMu_);
         if (workerExit_) return;
+        ensureWorkersStartedLocked();
         warmupPending_ = true;
         warmupReqGen_ = gen;
     }
@@ -345,7 +350,9 @@ void CaptionFallbackPipeline::requestStopAndUnload(uint64_t newGen) {
         unloadReqGen_ = newGen;
         chunkQueue_.clear();
         warmupPending_ = false;
-        unloadSpeechRequested_ = true;
+        if (workers_[0].joinable() || speechRuntime_.isRunning()) {
+            unloadSpeechRequested_ = true;
+        }
     }
     queueCv_.notify_all();
 }

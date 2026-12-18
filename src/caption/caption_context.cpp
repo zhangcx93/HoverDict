@@ -568,7 +568,6 @@ void buildCaptionContextReasonerPrompts(const std::string& targetLang,
 
 CaptionContextAccumulator::CaptionContextAccumulator() {
     cancelFlag_ = std::make_shared<std::atomic<bool>>(false);
-    worker_ = std::thread([this]() { workerLoop(); });
 }
 
 CaptionContextAccumulator::~CaptionContextAccumulator() {
@@ -617,6 +616,7 @@ void CaptionContextAccumulator::startSession(uint64_t sessionGen, const AppConfi
         paused_ = false;
         pausedAtMs_ = lastSpeechMs_ = totalFinalizedSegments_ = segmentsAtLastRefresh_ = 0;
         resetWarmupTrackingLocked(now, true, true, true);
+        if (!exit_ && !worker_.joinable()) worker_ = std::thread([this]() { workerLoop(); });
     }
     cv_.notify_one();
 }

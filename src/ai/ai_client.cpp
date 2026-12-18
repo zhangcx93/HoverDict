@@ -212,7 +212,9 @@ bool shouldAttachVisionForCloudLookup(const OcrHit& hit,
         if (!hasCodeDelim && hasDigit && hasMixedCase) return true;
     }
     if (looksLikeGarbledOcrText(hit.sentence) ||
-        (!hit.paragraphContext.empty() && looksLikeGarbledOcrText(hit.paragraphContext)) ||
+        looksLikeKanaStrippedJapaneseCjk(hit.sentence) ||
+        (!hit.paragraphContext.empty() &&
+         (looksLikeGarbledOcrText(hit.paragraphContext) || looksLikeKanaStrippedJapaneseCjk(hit.paragraphContext))) ||
         hasSuspiciousOcrSentenceBoundary(hit)) return true;
     if (ctx.surfaceKind == "fullscreen" || ctx.surfaceKind == "desktop" || ctx.surfaceKind == "taskbar") {
         return true;

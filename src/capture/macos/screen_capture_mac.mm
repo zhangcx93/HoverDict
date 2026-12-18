@@ -92,15 +92,66 @@ bool copyCgImageToBgra(CGImageRef cgImg, std::vector<uint8_t>& outBgra, int& out
 
     outW = static_cast<int>(w);
     outH = static_cast<int>(h);
-    outBgra.assign(w * h * 4, 0);
+    const size_t dstStride = w * 4;
 
-    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-    if (!cs) return false;
+    // Fast path: ScreenCaptureKit with kCVPixelFormatType_32BGRA already yields 32-bit
+    // little-endian BGRA pixels. Copying directly from CGDataProvider avoids a ~6MB zero-fill
+    // and avoids CPU Display-P3 -> DeviceRGB ColorSync conversion on Retina displays.
+    const size_t bpp = CGImageGetBitsPerPixel(cgImg);
+    const size_t bpc = CGImageGetBitsPerComponent(cgImg);
+    const CGBitmapInfo bi = CGImageGetBitmapInfo(cgImg);
+    const CGBitmapInfo byteOrder = bi & kCGBitmapByteOrderMask;
+    const CGImageAlphaInfo alphaInfo = static_cast<CGImageAlphaInfo>(bi & kCGBitmapAlphaInfoMask);
+    const bool isNativeBgra32 =
+        (bpp == 32) && (bpc == 8) &&
+        ((bi & kCGBitmapFloatComponents) == 0) &&
+        (byteOrder == kCGBitmapByteOrder32Little) &&
+        (alphaInfo == kCGImageAlphaPremultipliedFirst ||
+         alphaInfo == kCGImageAlphaFirst ||
+         alphaInfo == kCGImageAlphaNoneSkipFirst);
+
+    if (isNativeBgra32) {
+        if (CGDataProviderRef provider = CGImageGetDataProvider(cgImg)) {
+            if (CFDataRef data = CGDataProviderCopyData(provider)) {
+                const size_t srcStride = CGImageGetBytesPerRow(cgImg);
+                const size_t dataLen = static_cast<size_t>(CFDataGetLength(data));
+                const uint8_t* src = CFDataGetBytePtr(data);
+                if (src && srcStride >= dstStride && dataLen >= (h - 1) * srcStride + dstStride) {
+                    outBgra.resize(dstStride * h);
+                    if (srcStride == dstStride) {
+                        std::memcpy(outBgra.data(), src, dstStride * h);
+                    } else {
+                        for (size_t y = 0; y < h; ++y) {
+                            std::memcpy(outBgra.data() + y * dstStride, src + y * srcStride, dstStride);
+                        }
+                    }
+                    CFRelease(data);
+                    return true;
+                }
+                CFRelease(data);
+            }
+        }
+    }
+
+    // Fallback: draw into the image's own RGB color space first (avoiding Display-P3 conversion)
+    // using kCGBlendModeCopy (no redundant zero-fill); fall back to DeviceRGB for exotic/HDR spaces.
+    outBgra.resize(dstStride * h);
     CGBitmapInfo info = kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst;
-    CGContextRef ctx = CGBitmapContextCreate(outBgra.data(), w, h, 8, w * 4, cs, info);
-    CGColorSpaceRelease(cs);
+    CGContextRef ctx = nullptr;
+    CGColorSpaceRef srcCs = CGImageGetColorSpace(cgImg);
+    if (srcCs && CGColorSpaceGetModel(srcCs) == kCGColorSpaceModelRGB &&
+        CGColorSpaceGetNumberOfComponents(srcCs) == 3) {
+        ctx = CGBitmapContextCreate(outBgra.data(), w, h, 8, dstStride, srcCs, info);
+    }
+    if (!ctx) {
+        CGColorSpaceRef devCs = CGColorSpaceCreateDeviceRGB();
+        if (!devCs) return false;
+        ctx = CGBitmapContextCreate(outBgra.data(), w, h, 8, dstStride, devCs, info);
+        CGColorSpaceRelease(devCs);
+    }
     if (!ctx) return false;
 
+    CGContextSetBlendMode(ctx, kCGBlendModeCopy);
     CGContextDrawImage(ctx, CGRectMake(0, 0, static_cast<CGFloat>(w), static_cast<CGFloat>(h)), cgImg);
     CGContextRelease(ctx);
     return true;
@@ -209,11 +260,11 @@ struct MacScreenCapture::Impl {
         return fn ? fn() : std::vector<uint32_t>{};
     }
 
-    SCShareableContent* acquireShareableContent(bool forceRefresh) {
+    SCShareableContent* acquireShareableContent(bool forceRefresh, uint64_t maxAgeMs = 10000) {
         const uint64_t now = platform::monotonicMs();
         {
             std::lock_guard<std::mutex> lk(mu);
-            if (!forceRefresh && cachedContent && (now - cachedAtMs) < 1200) {
+            if (!forceRefresh && cachedContent && (now - cachedAtMs) < maxAgeMs) {
                 return cachedContent;
             }
         }
@@ -272,8 +323,28 @@ struct MacScreenCapture::Impl {
                 return false;
             }
 
-            SCShareableContent* content = acquireShareableContent(false);
+            // Hover captures reuse cached SCShareableContent for up to 10s (avoiding 40-80ms IPC per hover);
+            // scene captures for Live Caption context refresh within 1.2s so window switches stay accurate.
+            const uint64_t cacheTtlMs = populateSceneTopWindow ? 1200 : 10000;
+            SCShareableContent* content = acquireShareableContent(false, cacheTtlMs);
             if (!content || content.displays.count == 0) return false;
+
+            // If a newly created HoverDict overlay window isn't in the cached window list yet, refresh once.
+            if (!overlayWinIds.empty() && !populateSceneTopWindow) {
+                bool missingOverlay = false;
+                for (uint32_t oid : overlayWinIds) {
+                    if (oid == 0) continue;
+                    bool found = false;
+                    for (SCWindow* w in content.windows) {
+                        if (static_cast<uint32_t>(w.windowID) == oid) { found = true; break; }
+                    }
+                    if (!found) { missingOverlay = true; break; }
+                }
+                if (missingOverlay) {
+                    SCShareableContent* fresh = acquireShareableContent(true, cacheTtlMs);
+                    if (fresh && fresh.displays.count > 0) content = fresh;
+                }
+            }
 
             const int cx = (roi.left + roi.right) / 2;
             const int cy = (roi.top + roi.bottom) / 2;
@@ -361,14 +432,18 @@ struct MacScreenCapture::Impl {
                         if (win.owningApplication) {
                             outImg.foregroundHwnd = static_cast<uintptr_t>(win.owningApplication.processID);
                             NSString* appName = win.owningApplication.applicationName;
-                            if (appName && appName.length > 0) {
-                                outImg.context.processName = std::string([appName UTF8String]);
+                            const char* appUtf8 = (appName && appName.length > 0) ? [appName UTF8String] : nullptr;
+                            if (appUtf8) {
+                                outImg.context.processName = std::string(appUtf8);
                             }
                         }
                         if (win.title && win.title.length > 0) {
-                            std::string rawTitle([win.title UTF8String]);
-                            for (char& ch : rawTitle) if (ch == '\r' || ch == '\n' || ch == '\t') ch = ' ';
-                            outImg.context.windowTitle = trimAscii(truncateUtf8Bytes(trimAscii(rawTitle), 120));
+                            const char* titleUtf8 = [win.title UTF8String];
+                            if (titleUtf8) {
+                                std::string rawTitle(titleUtf8);
+                                for (char& ch : rawTitle) if (ch == '\r' || ch == '\n' || ch == '\t') ch = ' ';
+                                outImg.context.windowTitle = trimAscii(truncateUtf8Bytes(trimAscii(rawTitle), 120));
+                            }
                         }
                         outImg.context.targetWindowRect = wr;
                         const bool coversMon =
@@ -596,9 +671,15 @@ bool MacScreenCapture::querySceneWindowContextExcludingOverlays(const RectI& mon
                 };
                 if (wr.width() < 120 || wr.height() < 80) continue;
                 NSString* owner = info[(__bridge NSString*)kCGWindowOwnerName];
-                if (owner && owner.length > 0) outCtx.processName = std::string([owner UTF8String]);
+                if (owner && owner.length > 0) {
+                    const char* utf8 = [owner UTF8String];
+                    if (utf8) outCtx.processName = std::string(utf8);
+                }
                 NSString* title = info[(__bridge NSString*)kCGWindowName];
-                if (title && title.length > 0) outCtx.windowTitle = std::string([title UTF8String]);
+                if (title && title.length > 0) {
+                    const char* utf8 = [title UTF8String];
+                    if (utf8) outCtx.windowTitle = std::string(utf8);
+                }
                 outCtx.targetWindowRect = wr;
                 const bool coversMonitor =
                     wr.left <= monitorRect.left + 4 && wr.top <= monitorRect.top + 4 &&

@@ -132,39 +132,53 @@ RectI tightenWordRectToInk(const CapturedImage& img, const RectI& wordRect, int 
     return tightened;
 }
 
-CGImageRef createCgImageFromBgra(const CapturedImage& img) {
-    if (!img.valid()) return nullptr;
+CGImageRef createCgImageFromBgraBand(const CapturedImage& img, int rowStart, int rowCount) {
+    if (!img.valid() || rowStart < 0 || rowCount <= 0 || rowStart + rowCount > img.height) return nullptr;
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
     if (!cs) return nullptr;
-    CGDataProviderRef provider = CGDataProviderCreateWithData(
-        nullptr, img.bgra.data(), img.bgra.size(), nullptr);
+    const size_t stride = static_cast<size_t>(img.width) * 4;
+    const uint8_t* base = img.bgra.data() + static_cast<size_t>(rowStart) * stride;
+    const size_t byteLen = static_cast<size_t>(rowCount) * stride;
+    CGDataProviderRef provider = CGDataProviderCreateWithData(nullptr, base, byteLen, nullptr);
     if (!provider) {
         CGColorSpaceRelease(cs);
         return nullptr;
     }
     CGBitmapInfo info = kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst;
     CGImageRef cg = CGImageCreate(
-        static_cast<size_t>(img.width), static_cast<size_t>(img.height),
-        8, 32, static_cast<size_t>(img.width) * 4, cs, info, provider,
+        static_cast<size_t>(img.width), static_cast<size_t>(rowCount),
+        8, 32, stride, cs, info, provider,
         nullptr, false, kCGRenderingIntentDefault);
     CGDataProviderRelease(provider);
     CGColorSpaceRelease(cs);
     return cg;
 }
 
-RectI visionNormBoxToScreenRect(CGRect norm, const CapturedImage& img) {
+RectI visionNormBoxToScreenRect(CGRect norm, int originScreenX, int originScreenY, double roiW, double roiH) {
     // Vision bounding boxes are normalized [0,1] with bottom-left origin.
-    // Convert directly into global screen points using img.pixelScale (2.0 on Retina -> width/2 points).
-    const double pxScale = std::max(1.0, static_cast<double>(img.pixelScale));
-    const double roiW = static_cast<double>(img.width) / pxScale;
-    const double roiH = static_cast<double>(img.height) / pxScale;
-    int l = img.screenX + static_cast<int>(std::floor(norm.origin.x * roiW));
-    int r = img.screenX + static_cast<int>(std::ceil((norm.origin.x + norm.size.width) * roiW));
+    int l = originScreenX + static_cast<int>(std::floor(norm.origin.x * roiW));
+    int r = originScreenX + static_cast<int>(std::ceil((norm.origin.x + norm.size.width) * roiW));
     double topNorm = 1.0 - (norm.origin.y + norm.size.height);
     double botNorm = 1.0 - norm.origin.y;
-    int t = img.screenY + static_cast<int>(std::floor(topNorm * roiH));
-    int b = img.screenY + static_cast<int>(std::ceil(botNorm * roiH));
+    int t = originScreenY + static_cast<int>(std::floor(topNorm * roiH));
+    int b = originScreenY + static_cast<int>(std::ceil(botNorm * roiH));
     return { l, t, std::max(l + 1, r), std::max(t + 1, b) };
+}
+
+bool areLanguagesFastOcrSupported(const std::vector<std::string>& sourceLanguages) {
+    // Apple Vision's VNRequestTextRecognitionLevelFast natively supports these 6 Latin languages
+    // (~80ms on Intel Macs / ~15ms on Apple Silicon vs 1.5-5.1s for Accurate on Intel).
+    if (sourceLanguages.empty()) return true;
+    for (const auto& code : sourceLanguages) {
+        const std::string low = toLowerAscii(trimAscii(code));
+        if (low.empty()) continue;
+        if (low != "en" && low != "fr" && low != "de" && low != "es" && low != "it" && low != "pt" &&
+            low.rfind("en-", 0) != 0 && low.rfind("fr-", 0) != 0 && low.rfind("de-", 0) != 0 &&
+            low.rfind("es-", 0) != 0 && low.rfind("it-", 0) != 0 && low.rfind("pt-", 0) != 0) {
+            return false;
+        }
+    }
+    return true;
 }
 
 bool isCjkOrKanaUnit(unichar u) {
@@ -213,31 +227,80 @@ NSArray<NSString*>* buildRecognitionLanguages(const OcrPickupOptions& opts) {
     return langs;
 }
 
-std::vector<OcrLineBox> runVisionLines(const CapturedImage& img, const OcrPickupOptions& opts) {
+std::vector<OcrLineBox> runVisionLines(const CapturedImage& img,
+                                       const OcrPickupOptions& opts,
+                                       bool useFastLevel,
+                                       int bandHalfHeightPt) {
     std::vector<OcrLineBox> lines;
     if (!img.valid()) return lines;
+    if (opts.cancelFlag && opts.cancelFlag->load(std::memory_order_acquire)) return lines;
+
+    const double pxScale = std::max(1.0, static_cast<double>(img.pixelScale));
+    int rowStart = 0;
+    int rowCount = img.height;
+    int bandScreenY = img.screenY;
+
+    if (bandHalfHeightPt > 0) {
+        const int cursorRelY = static_cast<int>(std::lround((img.cursorY - img.screenY) * pxScale));
+        const int halfPx = static_cast<int>(std::lround(bandHalfHeightPt * pxScale));
+        const int desiredH = std::min(img.height, std::max(64, halfPx * 2));
+        rowStart = std::clamp(cursorRelY - desiredH / 2, 0, std::max(0, img.height - desiredH));
+        rowCount = std::min(desiredH, img.height - rowStart);
+        bandScreenY = img.screenY + static_cast<int>(std::lround(static_cast<double>(rowStart) / pxScale));
+    }
+    const double roiW = static_cast<double>(img.width) / pxScale;
+    const double roiH = static_cast<double>(rowCount) / pxScale;
 
     @autoreleasepool {
-        CGImageRef cgImg = createCgImageFromBgra(img);
+        CGImageRef cgImg = createCgImageFromBgraBand(img, rowStart, rowCount);
         if (!cgImg) return lines;
 
         VNRecognizeTextRequest* req = [[VNRecognizeTextRequest alloc] init];
-        req.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
+        req.recognitionLevel = useFastLevel
+            ? VNRequestTextRecognitionLevelFast
+            : VNRequestTextRecognitionLevelAccurate;
         req.usesLanguageCorrection = YES;
-        req.minimumTextHeight = 0.014f;
+        // Scale minimumTextHeight relative to the cropped band height so small 9-10pt UI text stays detectable.
+        req.minimumTextHeight = std::clamp(static_cast<float>(7.0 / std::max(60.0, roiH)), 0.012f, 0.05f);
         NSArray<NSString*>* langs = buildRecognitionLanguages(opts);
         req.recognitionLanguages = langs;
         if (@available(macOS 13.0, *)) {
-            // Only enable full automatic language detection when user prioritized 3+ languages
-            // or left sourceLanguages empty; keeps 1-2 language setups faster and avoids foreign hallucinations.
-            req.automaticallyDetectsLanguage = (opts.sourceLanguages.empty() || opts.sourceLanguages.size() >= 3);
+            req.automaticallyDetectsLanguage = !useFastLevel &&
+                                               (opts.sourceLanguages.empty() || opts.sourceLanguages.size() >= 3);
+        }
+
+        // Cancel in-flight Vision requests immediately if the user moves/re-triggers so a slow OCR
+        // never blocks subsequent hovers on the lookup worker thread.
+        dispatch_source_t cancelWatcher = nullptr;
+        if (opts.cancelFlag) {
+            const std::atomic<bool>* cFlag = opts.cancelFlag;
+            __weak VNRecognizeTextRequest* weakReq = req;
+            cancelWatcher = dispatch_source_create(
+                DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0));
+            dispatch_source_set_timer(cancelWatcher,
+                                      dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_MSEC),
+                                      20 * NSEC_PER_MSEC,
+                                      5 * NSEC_PER_MSEC);
+            dispatch_source_set_event_handler(cancelWatcher, ^{
+                if (cFlag->load(std::memory_order_acquire)) {
+                    VNRecognizeTextRequest* strongReq = weakReq;
+                    if (strongReq) [strongReq cancel];
+                }
+            });
+            dispatch_resume(cancelWatcher);
         }
 
         VNImageRequestHandler* handler = [[VNImageRequestHandler alloc] initWithCGImage:cgImg options:@{}];
         NSError* err = nil;
         BOOL ok = [handler performRequests:@[req] error:&err];
+        if (cancelWatcher) {
+            dispatch_source_cancel(cancelWatcher);
+            cancelWatcher = nullptr;
+        }
         CGImageRelease(cgImg);
-        if (!ok || !req.results) return lines;
+        if (!ok || !req.results || (opts.cancelFlag && opts.cancelFlag->load(std::memory_order_acquire))) {
+            return lines;
+        }
 
         NSCharacterSet* ws = [NSCharacterSet whitespaceAndNewlineCharacterSet];
         for (VNRecognizedTextObservation* obs in req.results) {
@@ -248,7 +311,7 @@ std::vector<OcrLineBox> runVisionLines(const CapturedImage& img, const OcrPickup
             const char* lineUtf8 = [cand.string UTF8String];
             if (!lineUtf8) continue;
             line.text = std::string(lineUtf8);
-            line.screenRect = visionNormBoxToScreenRect(obs.boundingBox, img);
+            line.screenRect = visionNormBoxToScreenRect(obs.boundingBox, img.screenX, bandScreenY, roiW, roiH);
 
             // Split line into word-level boxes (and per-character boxes for CJK/Kana runs so
             // sentence_extractor can perform exact compound grouping & tight word highlight boxes).
@@ -271,7 +334,9 @@ std::vector<OcrLineBox> runVisionLines(const CapturedImage& img, const OcrPickup
                     if (u8 && u8[0] != '\0') {
                         OcrWordBox wb;
                         wb.text = std::string(u8);
-                        wb.screenRect = charObs ? visionNormBoxToScreenRect(charObs.boundingBox, img) : line.screenRect;
+                        wb.screenRect = charObs
+                            ? visionNormBoxToScreenRect(charObs.boundingBox, img.screenX, bandScreenY, roiW, roiH)
+                            : line.screenRect;
                         line.words.push_back(std::move(wb));
                     }
                 } else {
@@ -292,7 +357,9 @@ std::vector<OcrLineBox> runVisionLines(const CapturedImage& img, const OcrPickup
                     if (u8 && u8[0] != '\0') {
                         OcrWordBox wb;
                         wb.text = std::string(u8);
-                        wb.screenRect = wordObs ? visionNormBoxToScreenRect(wordObs.boundingBox, img) : line.screenRect;
+                        wb.screenRect = wordObs
+                            ? visionNormBoxToScreenRect(wordObs.boundingBox, img.screenX, bandScreenY, roiW, roiH)
+                            : line.screenRect;
                         line.words.push_back(std::move(wb));
                     }
                 }
@@ -305,12 +372,15 @@ std::vector<OcrLineBox> runVisionLines(const CapturedImage& img, const OcrPickup
     return lines;
 }
 
-std::atomic<bool> gVisionWarmupStarted{ false };
+std::atomic<bool> gFastVisionWarmed{ false };
+std::atomic<bool> gAccurateVisionWarmed{ false };
 
 } // namespace
 
 void VisionOcrEngine::warmupAsync(const std::vector<std::string>& sourceLanguages) {
-    if (gVisionWarmupStarted.exchange(true, std::memory_order_acq_rel)) return;
+    const bool useFast = areLanguagesFastOcrSupported(sourceLanguages);
+    auto& flag = useFast ? gFastVisionWarmed : gAccurateVisionWarmed;
+    if (flag.exchange(true, std::memory_order_acq_rel)) return;
     OcrPickupOptions opts;
     opts.sourceLanguages = sourceLanguages;
 
@@ -351,7 +421,9 @@ void VisionOcrEngine::warmupAsync(const std::vector<std::string>& sourceLanguage
             if (!img) return;
 
             VNRecognizeTextRequest* req = [[VNRecognizeTextRequest alloc] init];
-            req.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
+            req.recognitionLevel = useFast
+                ? VNRequestTextRecognitionLevelFast
+                : VNRequestTextRecognitionLevelAccurate;
             req.usesLanguageCorrection = YES;
             req.recognitionLanguages = buildRecognitionLanguages(opts);
             VNImageRequestHandler* handler = [[VNImageRequestHandler alloc] initWithCGImage:img options:@{}];
@@ -360,7 +432,8 @@ void VisionOcrEngine::warmupAsync(const std::vector<std::string>& sourceLanguage
             CGImageRelease(img);
 
             double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-            logInfo("Apple Vision OCR warmed up in " + std::to_string(static_cast<int>(std::lround(ms))) + "ms");
+            logInfo(std::string("Apple Vision OCR (") + (useFast ? "fast" : "accurate") +
+                    ") warmed up in " + std::to_string(static_cast<int>(std::lround(ms))) + "ms");
         }
     });
 }
@@ -370,7 +443,7 @@ OcrHit VisionOcrEngine::recognizeAtCursor(const CapturedImage& img,
                                           const OcrPickupOptions& opts) {
     auto t0 = std::chrono::steady_clock::now();
 
-    // Tier-0: Native macOS Accessibility fast-path (<5ms, exact text & bounds in Safari/Chrome/Notes/HoverDict).
+    // Tier-0: Native macOS Accessibility fast-path (<5-30ms, exact text & bounds in Safari/Notes/HoverDict).
     OcrHit axHit = tryAxWordPickupAtPoint(img.cursorX, img.cursorY, isKnownWord, opts);
     if (axHit.found) {
         if (img.valid()) {
@@ -382,9 +455,21 @@ OcrHit VisionOcrEngine::recognizeAtCursor(const CapturedImage& img,
 
     if (opts.cancelFlag && opts.cancelFlag->load(std::memory_order_acquire)) return OcrHit{};
 
-    // Tier-1: Pre-warmed Apple Vision OCR + Retina pixel ink-tightening.
-    std::vector<OcrLineBox> lines = runVisionLines(img, opts);
+    // Tier-1: Focused cursor-band Apple Vision OCR + Retina pixel ink-tightening.
+    // On Latin source setups, VNRequestTextRecognitionLevelFast on a ±105pt (~7-line) band runs in
+    // ~80ms on Intel Macs (~15ms on Apple Silicon) instead of 1.5-5.1s on the full 1680x880 capture.
+    const bool preferFast = areLanguagesFastOcrSupported(opts.sourceLanguages);
+    const int primaryBandHalfPt = preferFast ? 105 : 90;
+    std::vector<OcrLineBox> lines = runVisionLines(img, opts, preferFast, primaryBandHalfPt);
     OcrHit hit = extractHoveredWordAndSentence(lines, img.cursorX, img.cursorY, img.dpi, isKnownWord, opts);
+
+    // If Fast missed (e.g. non-Latin glyph, tiny stylized font, or unusual contrast), retry a tight
+    // ±65pt band with Accurate unless cancelled.
+    if (!hit.found && preferFast && !(opts.cancelFlag && opts.cancelFlag->load(std::memory_order_acquire))) {
+        std::vector<OcrLineBox> accLines = runVisionLines(img, opts, /*useFastLevel=*/false, /*bandHalfHeightPt=*/65);
+        hit = extractHoveredWordAndSentence(accLines, img.cursorX, img.cursorY, img.dpi, isKnownWord, opts);
+    }
+
     if (hit.found && img.valid()) {
         hit.wordRect = tightenWordRectToInk(img, hit.wordRect, img.cursorX, img.cursorY);
     }
@@ -394,7 +479,11 @@ OcrHit VisionOcrEngine::recognizeAtCursor(const CapturedImage& img,
 
 std::string VisionOcrEngine::recognizeRegionText(const CapturedImage& img,
                                                  const OcrPickupOptions& opts) {
-    std::vector<OcrLineBox> lines = runVisionLines(img, opts);
+    const bool preferFast = areLanguagesFastOcrSupported(opts.sourceLanguages);
+    std::vector<OcrLineBox> lines = runVisionLines(img, opts, preferFast, /*bandHalfHeightPt=*/0);
+    if (lines.empty() && preferFast && !(opts.cancelFlag && opts.cancelFlag->load(std::memory_order_acquire))) {
+        lines = runVisionLines(img, opts, /*useFastLevel=*/false, /*bandHalfHeightPt=*/0);
+    }
     std::string out;
     for (const auto& l : lines) {
         std::string t = trimAscii(l.text);

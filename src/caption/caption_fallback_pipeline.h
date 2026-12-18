@@ -149,6 +149,7 @@ public:
                                          size_t maxCoalescedSamples = kMaxCoalescedSamples);
 
 private:
+    void ensureWorkersStartedLocked();
     void workerLoop(size_t workerIdx);
     Callbacks copyCallbacks() const;
 

@@ -55,6 +55,143 @@ void drawMacThreeBarMeter(CGContextRef ctx,
     }
 }
 
+ui::RgbaColor lerpRgba(const ui::RgbaColor& a, const ui::RgbaColor& b, float t) {
+    const float u = std::clamp(t, 0.0f, 1.0f);
+    return {
+        a.r + (b.r - a.r) * u,
+        a.g + (b.g - a.g) * u,
+        a.b + (b.b - a.b) * u,
+        a.a + (b.a - a.a) * u
+    };
+}
+
+void drawMacPausePlayIcon(CGContextRef ctx, float cx, float cy, bool paused,
+                          const ui::RgbaColor& col, float alphaMul = 1.0f) {
+    if (!paused) {
+        macui::fillRoundedRect(ctx, CGRectMake(cx - 3.9, cy - 4.5, 2.6, 9.0), 0.9, col, alphaMul);
+        macui::fillRoundedRect(ctx, CGRectMake(cx + 1.3, cy - 4.5, 2.6, 9.0), 0.9, col, alphaMul);
+        return;
+    }
+    CGContextSaveGState(ctx);
+    CGContextSetRGBFillColor(ctx, col.r, col.g, col.b, std::clamp(col.a * alphaMul, 0.0f, 1.0f));
+    CGContextBeginPath(ctx);
+    CGContextMoveToPoint(ctx, cx - 3.0, cy - 4.6);
+    CGContextAddLineToPoint(ctx, cx + 4.4, cy);
+    CGContextAddLineToPoint(ctx, cx - 3.0, cy + 4.6);
+    CGContextClosePath(ctx);
+    CGContextFillPath(ctx);
+    CGContextRestoreGState(ctx);
+}
+
+void drawMacSpeakerIcon(CGContextRef ctx, float cx, float cy,
+                        const ui::RgbaColor& col, float alphaMul = 1.0f) {
+    const float a = std::clamp(col.a * alphaMul, 0.0f, 1.0f);
+    CGContextSaveGState(ctx);
+    CGContextSetRGBFillColor(ctx, col.r, col.g, col.b, a);
+    CGContextBeginPath(ctx);
+    CGContextMoveToPoint(ctx, cx - 4.8, cy - 1.9);
+    CGContextAddLineToPoint(ctx, cx - 2.4, cy - 1.9);
+    CGContextAddLineToPoint(ctx, cx + 0.3, cy - 4.4);
+    CGContextAddLineToPoint(ctx, cx + 0.3, cy + 4.4);
+    CGContextAddLineToPoint(ctx, cx - 2.4, cy + 1.9);
+    CGContextAddLineToPoint(ctx, cx - 4.8, cy + 1.9);
+    CGContextClosePath(ctx);
+    CGContextFillPath(ctx);
+
+    CGContextSetRGBStrokeColor(ctx, col.r, col.g, col.b, a);
+    CGContextSetLineWidth(ctx, 1.2);
+    CGContextSetLineCap(ctx, kCGLineCapRound);
+    CGContextBeginPath(ctx);
+    CGContextAddArc(ctx, cx + 0.5, cy, 2.6, -0.78, 0.78, 0);
+    CGContextStrokePath(ctx);
+    CGContextBeginPath(ctx);
+    CGContextAddArc(ctx, cx + 0.5, cy, 4.7, -0.82, 0.82, 0);
+    CGContextStrokePath(ctx);
+    CGContextRestoreGState(ctx);
+}
+
+void drawMacMicIcon(CGContextRef ctx, float cx, float cy,
+                    const ui::RgbaColor& col, float alphaMul = 1.0f) {
+    const float a = std::clamp(col.a * alphaMul, 0.0f, 1.0f);
+    macui::fillRoundedRect(ctx, CGRectMake(cx - 2.0, cy - 5.0, 4.0, 5.6), 2.0, col, alphaMul);
+    CGContextSaveGState(ctx);
+    CGContextSetRGBStrokeColor(ctx, col.r, col.g, col.b, a);
+    CGContextSetLineWidth(ctx, 1.2);
+    CGContextSetLineCap(ctx, kCGLineCapRound);
+    // U-shaped cradle beneath the mic capsule (in flipped Y-down coords: angle 0 -> pi sweeps downward)
+    CGContextBeginPath(ctx);
+    CGContextAddArc(ctx, cx, cy - 0.6, 3.6, 0.0, M_PI, 0);
+    CGContextStrokePath(ctx);
+    // Stem + base
+    CGContextBeginPath(ctx);
+    CGContextMoveToPoint(ctx, cx, cy + 3.0);
+    CGContextAddLineToPoint(ctx, cx, cy + 4.9);
+    CGContextMoveToPoint(ctx, cx - 2.3, cy + 4.9);
+    CGContextAddLineToPoint(ctx, cx + 2.3, cy + 4.9);
+    CGContextStrokePath(ctx);
+    CGContextRestoreGState(ctx);
+}
+
+void drawMacTransparentToggleIcon(CGContextRef ctx, float cx, float cy, bool transparentActive,
+                                  const ui::RgbaColor& col, float alphaMul = 1.0f) {
+    const float a = std::clamp(col.a * alphaMul, 0.0f, 1.0f);
+    const float l = cx - 5.2f, r = cx + 5.2f, t = cy - 4.3f, b = cy + 4.3f;
+    if (transparentActive) {
+        const float k = 2.6f;
+        CGContextSaveGState(ctx);
+        CGContextSetRGBStrokeColor(ctx, col.r, col.g, col.b, a);
+        CGContextSetLineWidth(ctx, 1.25);
+        CGContextSetLineCap(ctx, kCGLineCapRound);
+        CGContextSetLineJoin(ctx, kCGLineJoinRound);
+        CGContextBeginPath(ctx);
+        CGContextMoveToPoint(ctx, l, t + k); CGContextAddLineToPoint(ctx, l, t); CGContextAddLineToPoint(ctx, l + k, t);
+        CGContextMoveToPoint(ctx, r - k, t); CGContextAddLineToPoint(ctx, r, t); CGContextAddLineToPoint(ctx, r, t + k);
+        CGContextMoveToPoint(ctx, l, b - k); CGContextAddLineToPoint(ctx, l, b); CGContextAddLineToPoint(ctx, l + k, b);
+        CGContextMoveToPoint(ctx, r - k, b); CGContextAddLineToPoint(ctx, r, b); CGContextAddLineToPoint(ctx, r, b - k);
+        CGContextStrokePath(ctx);
+        CGContextRestoreGState(ctx);
+    } else {
+        macui::strokeRoundedRect(ctx, CGRectMake(l, t, r - l, b - t), 1.8, 1.2, col, alphaMul);
+    }
+    macui::fillRoundedRect(ctx, CGRectMake(cx - 3.3, cy - 0.6, 6.6, 1.5), 0.7, col, alphaMul);
+    macui::fillRoundedRect(ctx, CGRectMake(cx - 2.2, cy + 1.6, 4.4, 1.3), 0.65, col, alphaMul);
+}
+
+void drawMacLockPadlockIcon(CGContextRef ctx, float cx, float cy, bool locked,
+                            const ui::RgbaColor& col, float alphaMul = 1.0f) {
+    const float a = std::clamp(col.a * alphaMul, 0.0f, 1.0f);
+    macui::strokeRoundedRect(ctx, CGRectMake(cx - 4.2, cy - 0.6, 8.4, 5.8), 1.4, 1.25, col, alphaMul);
+    const float l = cx - 2.6f, r = cx + 2.6f, t = cy - 4.6f;
+    CGContextSaveGState(ctx);
+    CGContextSetRGBStrokeColor(ctx, col.r, col.g, col.b, a);
+    CGContextSetLineWidth(ctx, 1.25);
+    CGContextSetLineCap(ctx, kCGLineCapRound);
+    CGContextSetLineJoin(ctx, kCGLineJoinRound);
+    CGContextBeginPath(ctx);
+    CGContextMoveToPoint(ctx, l, cy - 0.6);
+    CGContextAddLineToPoint(ctx, l, t + 1.8);
+    CGContextAddArc(ctx, cx, t + 1.8, 2.6, M_PI, 0.0, 0);
+    CGContextAddLineToPoint(ctx, r, locked ? (cy - 0.6) : (cy - 2.3));
+    CGContextStrokePath(ctx);
+    CGContextRestoreGState(ctx);
+}
+
+void drawMacCloseIcon(CGContextRef ctx, float cx, float cy,
+                      const ui::RgbaColor& col, float alphaMul = 1.0f) {
+    const float a = std::clamp(col.a * alphaMul, 0.0f, 1.0f);
+    CGContextSaveGState(ctx);
+    CGContextSetRGBStrokeColor(ctx, col.r, col.g, col.b, a);
+    CGContextSetLineWidth(ctx, 1.35);
+    CGContextSetLineCap(ctx, kCGLineCapRound);
+    CGContextBeginPath(ctx);
+    CGContextMoveToPoint(ctx, cx - 3.6, cy - 3.6);
+    CGContextAddLineToPoint(ctx, cx + 3.6, cy + 3.6);
+    CGContextMoveToPoint(ctx, cx + 3.6, cy - 3.6);
+    CGContextAddLineToPoint(ctx, cx - 3.6, cy + 3.6);
+    CGContextStrokePath(ctx);
+    CGContextRestoreGState(ctx);
+}
+
 struct MacCaptionLineLayout {
     uint64_t segmentId = 0;
     bool isTranslation = false;
@@ -196,18 +333,28 @@ struct MacCaptionPanel::Impl {
         [panel.contentView addSubview:contentView];
     }
 
-    void queryScreenBoundsAtCursor(RectI& outWork, RectI& outMon) const {
-        NSPoint mouseLoc = [NSEvent mouseLocation];
+    void queryScreenBoundsForSavedOrCursor(int savedX, int savedY, RectI& outWork, RectI& outMon) const {
+        const CGFloat pH = macui::primaryDisplayHeightPts();
+        NSPoint targetPt = [NSEvent mouseLocation];
+        if (savedX != std::numeric_limits<int>::min() && savedY != std::numeric_limits<int>::min()) {
+            // Saved coordinates are in Quartz top-down global points; convert to AppKit bottom-up.
+            targetPt = NSMakePoint(static_cast<CGFloat>(savedX) + 16.0, pH - (static_cast<CGFloat>(savedY) + 16.0));
+        }
         NSScreen* target = nil;
         for (NSScreen* sc in [NSScreen screens]) {
-            if (NSPointInRect(mouseLoc, sc.frame)) { target = sc; break; }
+            if (NSPointInRect(targetPt, sc.frame)) { target = sc; break; }
+        }
+        if (!target) {
+            NSPoint mouseLoc = [NSEvent mouseLocation];
+            for (NSScreen* sc in [NSScreen screens]) {
+                if (NSPointInRect(mouseLoc, sc.frame)) { target = sc; break; }
+            }
         }
         if (!target) target = [NSScreen mainScreen] ?: ([NSScreen screens].firstObject);
         if (!target) {
             outWork = outMon = { 0, 0, 1440, 900 };
             return;
         }
-        const CGFloat pH = macui::primaryDisplayHeightPts();
         NSRect mf = target.frame;
         NSRect vf = target.visibleFrame;
         outMon = {
@@ -232,7 +379,11 @@ struct MacCaptionPanel::Impl {
 
     void syncPanelBackdropProperties() {
         const float glassHover = state.locked ? 0.0f : std::clamp(state.glassMix, 0.0f, 1.0f);
-        if (glassView) glassView.alphaValue = std::max(state.backdropMix, 0.72f * glassHover);
+        const float glassAlpha = std::max(state.backdropMix, 0.72f * glassHover);
+        if (glassView) {
+            glassView.alphaValue = glassAlpha;
+            glassView.hidden = (glassAlpha <= 0.005f) ? YES : NO;
+        }
         if (panel) panel.hasShadow = (state.backdropMix > 0.15f || glassHover > 0.15f) ? YES : NO;
     }
 
@@ -598,6 +749,7 @@ struct MacCaptionPanel::Impl {
                 const bool nextTrans = !state.transparentMode;
                 state.setTransparent(nextTrans);
                 ensureAnimTimer();
+                syncMeterTimer();
                 [contentView setNeedsDisplay:YES];
                 if (cbs.onToggleTransparent) cbs.onToggleTransparent(nextTrans);
                 break;
@@ -611,6 +763,7 @@ struct MacCaptionPanel::Impl {
                 state.displayedSnapshot.paused = nextP;
                 state.liveSnapshot.paused = nextP;
                 if (nextP) state.liveMeterSmoothed = 0.0f;
+                syncMeterTimer();
                 repaintImmediate();
                 if (cbs.onTogglePause) cbs.onTogglePause(nextP);
                 break;
@@ -668,7 +821,7 @@ struct MacCaptionPanel::Impl {
         lockHoverTimer = nil;
         if (state.locked && visible) {
             Impl* raw = this;
-            lockHoverTimer = [NSTimer scheduledTimerWithTimeInterval:0.055 repeats:YES block:^(NSTimer*) {
+            lockHoverTimer = [NSTimer timerWithTimeInterval:0.09 repeats:YES block:^(NSTimer*) {
                 if (!raw->visible || !raw->state.locked || !raw->panel) return;
                 PointI q = macui::appKitPointToQuartz([NSEvent mouseLocation]);
                 float lx = static_cast<float>(q.x - raw->winLeftPts);
@@ -691,17 +844,36 @@ struct MacCaptionPanel::Impl {
                     [raw->contentView setNeedsDisplay:YES];
                 }
             }];
+            lockHoverTimer.tolerance = 0.025;
+            [[NSRunLoop mainRunLoop] addTimer:lockHoverTimer forMode:NSRunLoopCommonModes];
         }
         rebuildLayouts(false, false);
         syncPanelBackdropProperties();
         ensureAnimTimer();
+        syncMeterTimer();
         [contentView setNeedsDisplay:YES];
     }
 
-    void ensureMeterTimer() {
-        if (meterTimer || !visible) return;
+    bool needsIdleMeterTimer() const {
+        if (!visible) return false;
+        if (state.toolbarHoldUntilMs != 0) return true;
+        const bool liveUnpaused = state.isSessionLiveUnpaused();
+        if (state.textAnim.hasPendingCursorHold(liveUnpaused)) return true;
+        if (state.displayedSnapshot.active && state.isMeterVisible()) return true;
+        return false;
+    }
+
+    void syncMeterTimer() {
+        if (!needsIdleMeterTimer()) {
+            if (meterTimer) {
+                [meterTimer invalidate];
+                meterTimer = nil;
+            }
+            return;
+        }
+        if (meterTimer) return;
         Impl* raw = this;
-        meterTimer = [NSTimer scheduledTimerWithTimeInterval:0.08 repeats:YES block:^(NSTimer*) {
+        meterTimer = [NSTimer timerWithTimeInterval:0.08 repeats:YES block:^(NSTimer*) {
             if (!raw->visible) {
                 [raw->meterTimer invalidate];
                 raw->meterTimer = nil;
@@ -711,6 +883,7 @@ struct MacCaptionPanel::Impl {
             if (raw->state.toolbarHoldUntilMs != 0 && nowMs >= raw->state.toolbarHoldUntilMs) {
                 raw->state.toolbarHoldUntilMs = 0;
                 if (!raw->state.mouseInside) raw->ensureAnimTimer();
+                raw->syncMeterTimer();
                 return;
             }
             // Never wake repaints for an audio meter that is hidden (Locked or unhovered Transparent mode).
@@ -724,14 +897,19 @@ struct MacCaptionPanel::Impl {
                     return;
                 }
             }
-            if (!raw->state.isMeterVisible()) return;
-            const float rawMeter = (raw->state.displayedSnapshot.active && raw->cbs.queryLiveMeter)
+            if (!raw->state.displayedSnapshot.active || !raw->state.isMeterVisible()) {
+                raw->syncMeterTimer();
+                return;
+            }
+            const float rawMeter = raw->cbs.queryLiveMeter
                 ? raw->cbs.queryLiveMeter()
                 : 0.0f;
             if (raw->state.stepIdleMeter(0.08f, rawMeter)) {
                 [raw->contentView setNeedsDisplay:YES];
             }
         }];
+        meterTimer.tolerance = 0.025;
+        [[NSRunLoop mainRunLoop] addTimer:meterTimer forMode:NSRunLoopCommonModes];
     }
 
     void tickAnimation() {
@@ -788,6 +966,7 @@ struct MacCaptionPanel::Impl {
         }
         if (!keep) {
             animPacer.stop();
+            syncMeterTimer();
         }
     }
 
@@ -823,6 +1002,7 @@ struct MacCaptionPanel::Impl {
     if (!_owner) return;
     _owner->state.mouseInside = true;
     _owner->ensureAnimTimer();
+    _owner->syncMeterTimer();
 }
 
 - (void)mouseExited:(NSEvent*)event {
@@ -832,7 +1012,61 @@ struct MacCaptionPanel::Impl {
     _owner->state.toolbarHoldUntilMs = 0;
     _owner->hoveredControl = hoverdict::ui::CaptionControlHit::None;
     _owner->hoverResize = hoverdict::MacDragKind::None;
+    [[NSCursor arrowCursor] set];
     _owner->ensureAnimTimer();
+    _owner->syncMeterTimer();
+}
+
+- (void)applyCursorForControl:(hoverdict::ui::CaptionControlHit)ctrl resize:(hoverdict::MacDragKind)rsz {
+    if (ctrl != hoverdict::ui::CaptionControlHit::None) {
+        [[NSCursor pointingHandCursor] set];
+        return;
+    }
+    switch (rsz) {
+        case hoverdict::MacDragKind::ResizeL:
+        case hoverdict::MacDragKind::ResizeR:
+            [[NSCursor resizeLeftRightCursor] set];
+            return;
+        case hoverdict::MacDragKind::ResizeT:
+        case hoverdict::MacDragKind::ResizeB:
+            [[NSCursor resizeUpDownCursor] set];
+            return;
+        case hoverdict::MacDragKind::ResizeTL:
+            if (@available(macOS 15.0, *)) {
+                [[NSCursor frameResizeCursorFromPosition:NSCursorFrameResizePositionTopLeft
+                                            inDirections:NSCursorFrameResizeDirectionsAll] set];
+            } else {
+                [[NSCursor crosshairCursor] set];
+            }
+            return;
+        case hoverdict::MacDragKind::ResizeTR:
+            if (@available(macOS 15.0, *)) {
+                [[NSCursor frameResizeCursorFromPosition:NSCursorFrameResizePositionTopRight
+                                            inDirections:NSCursorFrameResizeDirectionsAll] set];
+            } else {
+                [[NSCursor crosshairCursor] set];
+            }
+            return;
+        case hoverdict::MacDragKind::ResizeBL:
+            if (@available(macOS 15.0, *)) {
+                [[NSCursor frameResizeCursorFromPosition:NSCursorFrameResizePositionBottomLeft
+                                            inDirections:NSCursorFrameResizeDirectionsAll] set];
+            } else {
+                [[NSCursor crosshairCursor] set];
+            }
+            return;
+        case hoverdict::MacDragKind::ResizeBR:
+            if (@available(macOS 15.0, *)) {
+                [[NSCursor frameResizeCursorFromPosition:NSCursorFrameResizePositionBottomRight
+                                            inDirections:NSCursorFrameResizeDirectionsAll] set];
+            } else {
+                [[NSCursor crosshairCursor] set];
+            }
+            return;
+        default:
+            [[NSCursor arrowCursor] set];
+            return;
+    }
 }
 
 - (void)mouseMoved:(NSEvent*)event {
@@ -845,6 +1079,7 @@ struct MacCaptionPanel::Impl {
     auto rsz = (ctrl == hoverdict::ui::CaptionControlHit::None)
         ? _owner->hitTestResizeDip(static_cast<float>(pt.x), static_cast<float>(pt.y))
         : hoverdict::MacDragKind::None;
+    [self applyCursorForControl:ctrl resize:rsz];
     if (ctrl != _owner->hoveredControl || rsz != _owner->hoverResize) {
         _owner->hoveredControl = ctrl;
         _owner->hoverResize = rsz;
@@ -978,19 +1213,59 @@ struct MacCaptionPanel::Impl {
 
     auto toCg = [](const hoverdict::RectF& r) { return CGRectMake(r.left, r.top, r.width(), r.height()); };
     NSFont* tbFont = hoverdict::macui::uiFont(11.5, NSFontWeightMedium);
-    auto drawCenteredText = [&](const hoverdict::RectF& r, const std::string& s, NSColor* col) {
+    auto drawPillText = [&](const hoverdict::RectF& r, const std::string& s, NSColor* col, CGFloat leftInset = 0.0) {
         if (s.empty()) return;
         NSString* ns = hoverdict::macui::nsFromUtf8(s);
         NSDictionary* attrs = @{ NSFontAttributeName : tbFont, NSForegroundColorAttributeName : col };
         NSSize sz = [ns sizeWithAttributes:attrs];
-        [ns drawAtPoint:NSMakePoint(r.left + (r.width() - sz.width) * 0.5, r.top + (r.height() - sz.height) * 0.5)
-         withAttributes:attrs];
+        const CGFloat x = (leftInset > 0.0)
+            ? (r.left + leftInset)
+            : (r.left + (r.width() - sz.width) * 0.5);
+        const CGFloat y = (r.top - 0.5) + ((r.height() + 0.5) - sz.height) * 0.5;
+        const bool needClip = (x < r.left + 1.0) || (x + sz.width > r.right - 1.0);
+        if (needClip) {
+            CGContextSaveGState(ctx);
+            CGContextClipToRect(ctx, CGRectMake(r.left + 1.0, r.top, std::max<CGFloat>(0.0, r.width() - 2.0), r.height()));
+        }
+        [ns drawAtPoint:NSMakePoint(x, y) withAttributes:attrs];
+        if (needClip) {
+            CGContextRestoreGState(ctx);
+        }
     };
 
     const bool paused = _owner->state.displayedSnapshot.paused;
     const hoverdict::ui::RgbaColor liveCol = paused
         ? pal.warning
         : hoverdict::ui::RgbaColor{ 0.95f, 0.30f, 0.32f, 1.0f };
+    const float unhoveredBase = _owner->state.locked
+        ? (0.85f * (1.0f - std::clamp(_owner->state.unlockReveal, 0.0f, 1.0f)))
+        : std::max(0.0f, 1.0f - _owner->state.toolbarReveal * 1.35f);
+    const float unhoveredAlpha = paused ? unhoveredBase : (unhoveredBase * bm);
+
+    if (unhoveredAlpha > 0.02f) {
+        if (paused) {
+            const float pw = 18.0f + _owner->measure.pausedTextW + 8.0f;
+            const hoverdict::RectF pr{ 12.0f, 7.0f, 12.0f + pw, 25.0f };
+            const hoverdict::ui::RgbaColor pBg = (transMix > 0.3f)
+                ? hoverdict::ui::RgbaColor{ 0.07f, 0.09f, 0.13f, 0.88f }
+                : pal.warning.withAlpha(0.16f);
+            hoverdict::macui::fillRoundedRect(ctx, toCg(pr), 5.0, pBg, unhoveredAlpha);
+            hoverdict::macui::strokeRoundedRect(ctx, toCg(pr), 5.0, 0.95, pal.warning,
+                                                (transMix > 0.3f ? 0.82f : 0.56f) * unhoveredAlpha);
+            const hoverdict::ui::RgbaColor pFg = (transMix > 0.3f)
+                ? hoverdict::ui::RgbaColor{ 1.0f, 0.82f, 0.32f, 1.0f }
+                : pal.warning;
+            const float pFgA = std::min(1.0f, 0.96f * (transMix > 0.3f ? 1.0f : unhoveredAlpha));
+            hoverdict::macui::fillRoundedRect(ctx, CGRectMake(pr.left + 5.7, (pr.top + pr.bottom) * 0.5 - 2.8, 5.6, 5.6),
+                                              2.8, pFg, pFgA);
+            drawPillText(pr, _owner->labels.pausedBadge, hoverdict::macui::toNsColor(pFg, pFgA), 16.0);
+        } else {
+            hoverdict::macui::fillRoundedRect(ctx, CGRectMake(12.8, 10.3, 10.4, 10.4), 5.2, liveCol, 0.22f * unhoveredAlpha);
+            hoverdict::macui::fillRoundedRect(ctx, CGRectMake(14.9, 12.4, 6.2, 6.2), 3.1, liveCol, 0.90f * unhoveredAlpha);
+            hoverdict::drawMacThreeBarMeter(ctx, 26.0f, 15.5f, _owner->state.liveMeterSmoothed, false,
+                                            pal.accentText, pal.textMuted, 0.78f * unhoveredAlpha);
+        }
+    }
 
     if (_owner->state.locked) {
         if (_owner->state.unlockReveal > 0.01f) {
@@ -1006,13 +1281,17 @@ struct MacCaptionPanel::Impl {
             const hoverdict::ui::RgbaColor fgCol = darkPill
                 ? hoverdict::ui::RgbaColor{ 1.0f, 1.0f, 1.0f, 1.0f }
                 : pal.textPrimary;
-            hoverdict::macui::fillRoundedRect(ctx, toCg(_owner->chrome.unlockPillDip), 6.0, bgCol, ua);
-            hoverdict::macui::strokeRoundedRect(ctx, toCg(_owner->chrome.unlockPillDip), 6.0, 1.0, bdCol, ua);
-            drawCenteredText(_owner->chrome.unlockPillDip, _owner->labels.unlockTip, hoverdict::macui::toNsColor(fgCol, ua));
+            const auto& ur = _owner->chrome.unlockPillDip;
+            hoverdict::macui::fillRoundedRect(ctx, toCg(ur), 6.0, bgCol, ua);
+            hoverdict::macui::strokeRoundedRect(ctx, toCg(ur), 6.0, 1.0, bdCol, ua);
+            hoverdict::drawMacLockPadlockIcon(ctx, ur.left + 12.0f, (ur.top + ur.bottom) * 0.5f, true, fgCol, ua);
+            drawPillText({ ur.left + 21.0f, ur.top, ur.right - 6.0f, ur.bottom },
+                         _owner->labels.unlockTip, hoverdict::macui::toNsColor(fgCol, ua), 1.0);
         }
     } else if (_owner->state.toolbarReveal > 0.02f) {
         const float ta = _owner->state.toolbarReveal;
         const float glassHover = paneGlass * transMix;
+        const auto darkPal = hoverdict::ui::getThemePalette(true);
         if (glassHover > 0.02f) {
             hoverdict::macui::strokeRoundedRect(ctx, CGRectInset(self.bounds, 0.5, 0.5), 12.5, 1.4,
                 hoverdict::ui::RgbaColor{ 0.05f, 0.09f, 0.16f, 0.28f }, glassHover);
@@ -1033,57 +1312,130 @@ struct MacCaptionPanel::Impl {
             drawGlassCap(_owner->chrome.sourceSystemDip.left - 4.5,
                          std::min<CGFloat>(self.bounds.size.width - 4.0, _owner->chrome.closeBtnDip.right + 4.5));
         }
-        auto drawBtn = [&](const hoverdict::RectF& r, hoverdict::ui::CaptionControlHit id, const std::string& lbl, bool active = false, bool warn = false) {
-            bool hov = (_owner->hoveredControl == id);
-            auto bg = warn ? pal.warning : (active ? pal.segActiveBg : (hov ? pal.controlHover : pal.controlBg));
-            float bgAlpha = warn ? (0.24f * ta) : ta;
-            auto bd = warn ? pal.warning : (active ? pal.segActiveBorder : pal.surfaceBorder);
-            hoverdict::macui::fillRoundedRect(ctx, toCg(r), 6.0, bg, bgAlpha);
-            hoverdict::macui::strokeRoundedRect(ctx, toCg(r), 6.0, 0.85, bd, ta);
-            if (!lbl.empty()) {
-                auto fg = warn ? pal.warning : ((active || hov) ? pal.textPrimary : pal.textSecondary);
-                drawCenteredText(r, lbl, hoverdict::macui::toNsColor(fg, ta));
+
+        const float gm = glassHover;
+        auto mixUi = [&](const hoverdict::ui::RgbaColor& cardC, float cardA, const hoverdict::ui::RgbaColor& glassC) {
+            return hoverdict::lerpRgba(cardC.withAlpha(cardA * ta), glassC.withAlpha(glassC.a * ta), gm);
+        };
+        const auto cPillBg   = mixUi(pal.controlBg, 0.88f, { 1.0f, 1.0f, 1.0f, 0.09f });
+        const auto cPillHov  = mixUi(pal.controlHover, 0.98f, { 1.0f, 1.0f, 1.0f, 0.20f });
+        const auto cPillBd   = mixUi(pal.surfaceBorder, 0.92f, { 1.0f, 1.0f, 1.0f, 0.18f });
+        const auto cPriFg    = mixUi(pal.textPrimary, 1.0f, { 1.0f, 1.0f, 1.0f, 1.0f });
+        const auto cSecFg    = mixUi(pal.textSecondary, 0.86f, { 0.88f, 0.93f, 0.99f, 0.86f });
+        const auto cAccBg    = mixUi(pal.segActiveBg, 0.98f, { 0.22f, 0.74f, 0.97f, 0.30f });
+        const auto cAccBd    = mixUi(pal.segActiveBorder, 0.96f, { 0.49f, 0.84f, 1.0f, 0.72f });
+        const auto cAccFg    = mixUi(pal.accentText, 1.0f, { 0.55f, 0.88f, 1.0f, 1.0f });
+        const auto cWarnBg   = mixUi(pal.warning, 0.22f, darkPal.warning.withAlpha(0.28f));
+        const auto cWarnBd   = mixUi(pal.warning, 0.62f, darkPal.warning.withAlpha(0.78f));
+        const auto cWarnFg   = mixUi(pal.warning, 1.0f, { 1.0f, 0.84f, 0.34f, 1.0f });
+        const auto cMeterAct = mixUi(pal.accentText, 1.0f, { 0.49f, 0.84f, 1.0f, 1.0f });
+        const auto cMeterDim = mixUi(pal.textMuted, 0.42f, { 1.0f, 1.0f, 1.0f, 0.36f });
+
+        auto drawBtnShell = [&](const hoverdict::RectF& r, hoverdict::ui::CaptionControlHit id,
+                                bool accentActive = false, bool warnActive = false) {
+            const bool hov = (_owner->hoveredControl == id);
+            if (warnActive) {
+                hoverdict::macui::fillRoundedRect(ctx, toCg(r), 6.0, hov ? cPillHov : cWarnBg);
+                hoverdict::macui::strokeRoundedRect(ctx, toCg(r), 6.0, 0.9, cWarnBd);
+            } else if (accentActive) {
+                hoverdict::macui::fillRoundedRect(ctx, toCg(r), 6.0, cAccBg);
+                hoverdict::macui::strokeRoundedRect(ctx, toCg(r), 6.0, 0.9, cAccBd);
+            } else {
+                hoverdict::macui::fillRoundedRect(ctx, toCg(r), 6.0, hov ? cPillHov : cPillBg);
+                hoverdict::macui::strokeRoundedRect(ctx, toCg(r), 6.0, 0.8, cPillBd);
             }
         };
+
         const float midY = (_owner->chrome.pauseBtnDip.top + _owner->chrome.pauseBtnDip.bottom) * 0.5f;
-        drawBtn(_owner->chrome.pauseBtnDip, hoverdict::ui::CaptionControlHit::LivePauseToggle,
-                paused ? "\xE2\x96\xB6" : "\xE2\x9D\x9A\xE2\x9D\x9A", false, paused);
+        drawBtnShell(_owner->chrome.pauseBtnDip, hoverdict::ui::CaptionControlHit::LivePauseToggle, false, paused);
+        hoverdict::drawMacPausePlayIcon(ctx, (_owner->chrome.pauseBtnDip.left + _owner->chrome.pauseBtnDip.right) * 0.5f,
+                                        midY, paused, paused ? cWarnFg : cPriFg);
+
         hoverdict::drawMacThreeBarMeter(ctx, _owner->chrome.meterSlotDip.left + 2.0f, midY,
-                                        _owner->state.liveMeterSmoothed, paused,
-                                        pal.accentText, pal.textMuted, ta);
+                                        _owner->state.liveMeterSmoothed, paused, cMeterAct, cMeterDim, 1.0f);
 
         const bool sysOn = (_owner->state.displayedSnapshot.source == hoverdict::AudioCaptureSource::System ||
                             _owner->state.displayedSnapshot.source == hoverdict::AudioCaptureSource::Both);
         const bool micOn = (_owner->state.displayedSnapshot.source == hoverdict::AudioCaptureSource::Microphone ||
                             _owner->state.displayedSnapshot.source == hoverdict::AudioCaptureSource::Both);
-        drawBtn(_owner->chrome.sourceSystemDip, hoverdict::ui::CaptionControlHit::SourceSystemToggle,
-                _owner->chrome.compactSourceIcons ? "S" : _owner->labels.sourceSystem, sysOn);
-        drawBtn(_owner->chrome.sourceMicDip, hoverdict::ui::CaptionControlHit::SourceMicToggle,
-                _owner->chrome.compactSourceIcons ? "M" : _owner->labels.sourceMic, micOn);
 
-        hoverdict::macui::fillRoundedRect(ctx, toCg(_owner->chrome.modeTrackDip), 6.0, pal.controlBg, ta);
-        auto drawMode = [&](const hoverdict::RectF& r, hoverdict::CaptionDisplayMode m, hoverdict::ui::CaptionControlHit id, const std::string& lbl) {
-            bool act = (_owner->state.displayedSnapshot.displayMode == m);
-            if (act || _owner->hoveredControl == id) {
-                hoverdict::macui::fillRoundedRect(ctx, toCg(r), 4.6, act ? pal.segActiveBg : pal.controlHover, ta);
+        drawBtnShell(_owner->chrome.sourceSystemDip, hoverdict::ui::CaptionControlHit::SourceSystemToggle, sysOn);
+        if (_owner->chrome.compactSourceIcons) {
+            hoverdict::drawMacSpeakerIcon(ctx, (_owner->chrome.sourceSystemDip.left + _owner->chrome.sourceSystemDip.right) * 0.5f,
+                                          midY, sysOn ? cAccFg : cSecFg);
+        } else {
+            hoverdict::drawMacSpeakerIcon(ctx, _owner->chrome.sourceSystemDip.left + 11.5f, midY, sysOn ? cAccFg : cSecFg);
+            drawPillText(_owner->chrome.sourceSystemDip, _owner->labels.sourceSystem,
+                         hoverdict::macui::toNsColor(sysOn ? cPriFg : cSecFg), 20.0);
+        }
+
+        drawBtnShell(_owner->chrome.sourceMicDip, hoverdict::ui::CaptionControlHit::SourceMicToggle, micOn);
+        if (_owner->chrome.compactSourceIcons) {
+            hoverdict::drawMacMicIcon(ctx, (_owner->chrome.sourceMicDip.left + _owner->chrome.sourceMicDip.right) * 0.5f,
+                                      midY, micOn ? cAccFg : cSecFg);
+        } else {
+            hoverdict::drawMacMicIcon(ctx, _owner->chrome.sourceMicDip.left + 11.0f, midY, micOn ? cAccFg : cSecFg);
+            drawPillText(_owner->chrome.sourceMicDip, _owner->labels.sourceMic,
+                         hoverdict::macui::toNsColor(micOn ? cPriFg : cSecFg), 19.5);
+        }
+
+        hoverdict::macui::fillRoundedRect(ctx, toCg(_owner->chrome.modeTrackDip), 6.0, cPillBg);
+        hoverdict::macui::strokeRoundedRect(ctx, toCg(_owner->chrome.modeTrackDip), 6.0, 0.8, cPillBd);
+        auto drawMode = [&](const hoverdict::RectF& r, hoverdict::CaptionDisplayMode m,
+                            hoverdict::ui::CaptionControlHit id, const std::string& lbl) {
+            const bool act = (_owner->state.displayedSnapshot.displayMode == m);
+            const bool hov = (_owner->hoveredControl == id);
+            if (act || hov) {
+                hoverdict::macui::fillRoundedRect(ctx, toCg(r), 4.6, act ? cAccBg : cPillHov);
+                if (act) hoverdict::macui::strokeRoundedRect(ctx, toCg(r), 4.6, 0.8, cAccBd);
             }
-            drawCenteredText(r, lbl, hoverdict::macui::toNsColor(act ? pal.textPrimary : pal.textSecondary, ta));
+            drawPillText(r, lbl, hoverdict::macui::toNsColor(act ? cPriFg : cSecFg));
         };
         drawMode(_owner->chrome.modeOrigDip, hoverdict::CaptionDisplayMode::OriginalOnly, hoverdict::ui::CaptionControlHit::ModeOrig, _owner->labels.modeOrig);
         drawMode(_owner->chrome.modeTransDip, hoverdict::CaptionDisplayMode::TranslationOnly, hoverdict::ui::CaptionControlHit::ModeTrans, _owner->labels.modeTrans);
         drawMode(_owner->chrome.modeBilingualDip, hoverdict::CaptionDisplayMode::Bilingual, hoverdict::ui::CaptionControlHit::ModeBilingual, _owner->labels.modeBilingual);
 
-        drawBtn(_owner->chrome.transparentBtnDip, hoverdict::ui::CaptionControlHit::TransparentToggle,
-                _owner->state.transparentMode ? "\xE2\x8C\x9C\xE2\x8C\x9D" : "\xE2\x96\xA2", _owner->state.transparentMode);
-        drawBtn(_owner->chrome.lockBtnDip, hoverdict::ui::CaptionControlHit::LockToggle, "L");
-        drawBtn(_owner->chrome.closeBtnDip, hoverdict::ui::CaptionControlHit::CloseButton, "\xC3\x97");
-    } else if (bm > 0.05f || paused) {
-        const float dotAlpha = 0.85f * (paused ? 1.0f : bm);
-        hoverdict::macui::fillRoundedRect(ctx, CGRectMake(15.0, 12.5, 6.2, 6.2), 3.1, liveCol, dotAlpha);
-        if (!paused && bm > 0.05f) {
-            hoverdict::drawMacThreeBarMeter(ctx, 26.0f, 15.6f, _owner->state.liveMeterSmoothed, false,
-                                            pal.accentText, pal.textMuted, 0.78f * bm);
+        drawBtnShell(_owner->chrome.transparentBtnDip, hoverdict::ui::CaptionControlHit::TransparentToggle, _owner->state.transparentMode);
+        hoverdict::drawMacTransparentToggleIcon(
+            ctx, (_owner->chrome.transparentBtnDip.left + _owner->chrome.transparentBtnDip.right) * 0.5f,
+            midY, _owner->state.transparentMode,
+            _owner->state.transparentMode ? cAccFg
+                : ((_owner->hoveredControl == hoverdict::ui::CaptionControlHit::TransparentToggle) ? cPriFg : cSecFg));
+
+        drawBtnShell(_owner->chrome.lockBtnDip, hoverdict::ui::CaptionControlHit::LockToggle);
+        hoverdict::drawMacLockPadlockIcon(
+            ctx, (_owner->chrome.lockBtnDip.left + _owner->chrome.lockBtnDip.right) * 0.5f, midY, false,
+            (_owner->hoveredControl == hoverdict::ui::CaptionControlHit::LockToggle) ? cPriFg : cSecFg);
+
+        const bool closeHov = (_owner->hoveredControl == hoverdict::ui::CaptionControlHit::CloseButton);
+        if (closeHov) {
+            hoverdict::macui::fillRoundedRect(ctx, toCg(_owner->chrome.closeBtnDip), 6.0, pal.dangerSoft, ta);
         }
+        hoverdict::drawMacCloseIcon(
+            ctx, (_owner->chrome.closeBtnDip.left + _owner->chrome.closeBtnDip.right) * 0.5f, midY,
+            closeHov ? pal.danger.withAlpha(ta) : cSecFg);
+
+        // Subtle bottom-right resize grip when unlocked & hovered
+        const CGFloat wDip = self.bounds.size.width;
+        const CGFloat hDip = self.bounds.size.height;
+        CGContextSaveGState(ctx);
+        CGContextSetLineCap(ctx, kCGLineCapRound);
+        if (gm > 0.02f) {
+            CGContextSetRGBStrokeColor(ctx, 0.0, 0.0, 0.0, 0.34 * gm * ta);
+            CGContextSetLineWidth(ctx, 1.8);
+            CGContextBeginPath(ctx);
+            CGContextMoveToPoint(ctx, wDip - 11.0, hDip - 3.5); CGContextAddLineToPoint(ctx, wDip - 3.5, hDip - 11.0);
+            CGContextMoveToPoint(ctx, wDip - 7.5, hDip - 3.5);  CGContextAddLineToPoint(ctx, wDip - 3.5, hDip - 7.5);
+            CGContextStrokePath(ctx);
+        }
+        const auto gripCol = mixUi(pal.textMuted, 0.38f, { 1.0f, 1.0f, 1.0f, 0.65f });
+        CGContextSetRGBStrokeColor(ctx, gripCol.r, gripCol.g, gripCol.b, gripCol.a);
+        CGContextSetLineWidth(ctx, 1.0);
+        CGContextBeginPath(ctx);
+        CGContextMoveToPoint(ctx, wDip - 11.0, hDip - 4.5); CGContextAddLineToPoint(ctx, wDip - 4.5, hDip - 11.0);
+        CGContextMoveToPoint(ctx, wDip - 7.5, hDip - 4.5);  CGContextAddLineToPoint(ctx, wDip - 4.5, hDip - 7.5);
+        CGContextStrokePath(ctx);
+        CGContextRestoreGState(ctx);
     }
 
     const auto& vp = _owner->chrome.bodyViewportDip;
@@ -1208,7 +1560,7 @@ struct MacCaptionPanel::Impl {
 
     if (!_owner->chrome.jumpLivePillDip.empty() && !_owner->state.locked) {
         hoverdict::macui::fillRoundedRect(ctx, toCg(_owner->chrome.jumpLivePillDip), 11.0, pal.accent, 0.96f);
-        drawCenteredText(_owner->chrome.jumpLivePillDip, _owner->labels.jumpLive, [NSColor whiteColor]);
+        drawPillText(_owner->chrome.jumpLivePillDip, _owner->labels.jumpLive, [NSColor whiteColor]);
     }
 }
 
@@ -1220,6 +1572,10 @@ MacCaptionPanel::MacCaptionPanel() : impl_(std::make_unique<Impl>()) {}
 
 MacCaptionPanel::~MacCaptionPanel() {
     hide();
+    if (impl_->contentView) {
+        impl_->contentView.owner = nullptr;
+        impl_->contentView = nil;
+    }
     if (impl_->panel) {
         [impl_->panel close];
         impl_->panel = nil;
@@ -1241,7 +1597,7 @@ void MacCaptionPanel::show(const AppConfig& cfg, const CaptionViewSnapshot& init
         macui::applyWindowAppearanceForTheme(impl_->panel, cfg.theme);
 
         RectI workR{}, monR{};
-        impl_->queryScreenBoundsAtCursor(workR, monR);
+        impl_->queryScreenBoundsForSavedOrCursor(cfg.captionPosX, cfg.captionPosY, workR, monR);
         RectI placed = ui::computeCaptionWindowPlacement(
             cfg.captionPosX, cfg.captionPosY, cfg.captionWidth, cfg.captionHeight,
             1.0f, workR, monR);
@@ -1252,6 +1608,9 @@ void MacCaptionPanel::show(const AppConfig& cfg, const CaptionViewSnapshot& init
 
         impl_->state.resetForShow(initialSnap, cfg.captionTransparent, platform::monotonicMs(), 2200ULL);
         impl_->state.fadeAlpha = 1.0f;
+        impl_->hoveredControl = impl_->pressedControl = ui::CaptionControlHit::None;
+        impl_->hoverResize = impl_->activeDrag = MacDragKind::None;
+        if (impl_->panel) impl_->panel.ignoresMouseEvents = NO;
         impl_->syncPanelBackdropProperties();
 
         impl_->applyPanelQuartzRect();
@@ -1260,7 +1619,7 @@ void MacCaptionPanel::show(const AppConfig& cfg, const CaptionViewSnapshot& init
         [impl_->panel orderFrontRegardless];
         impl_->animPacer.updateWindow(impl_->panel);
         [impl_->contentView setNeedsDisplay:YES];
-        impl_->ensureMeterTimer();
+        impl_->syncMeterTimer();
         impl_->ensureAnimTimer();
     }
 }
@@ -1275,7 +1634,16 @@ void MacCaptionPanel::hide() {
         impl_->meterTimer = nil;
         [impl_->lockHoverTimer invalidate];
         impl_->lockHoverTimer = nil;
-        if (impl_->panel) [impl_->panel orderOut:nil];
+        impl_->hoveredControl = impl_->pressedControl = ui::CaptionControlHit::None;
+        impl_->hoverResize = impl_->activeDrag = MacDragKind::None;
+        impl_->renderedLines.clear();
+        impl_->visualBlocks.clear();
+        impl_->lineLayoutCache.clear();
+        if (impl_->glassView) impl_->glassView.hidden = YES;
+        if (impl_->panel) {
+            impl_->panel.ignoresMouseEvents = NO;
+            [impl_->panel orderOut:nil];
+        }
     }
 }
 
@@ -1300,6 +1668,7 @@ void MacCaptionPanel::applyConfig(const AppConfig& cfg) {
         if (impl_->visible) {
             impl_->layoutDirty = true;
             if (transChanged || layoutChanged) impl_->ensureAnimTimer();
+            impl_->syncMeterTimer();
             [impl_->contentView setNeedsDisplay:YES];
         }
     }
@@ -1320,6 +1689,7 @@ void MacCaptionPanel::applySnapshot(const CaptionViewSnapshot& snap) {
             } else if (immediateVisual) {
                 [impl_->contentView setNeedsDisplay:YES];
             }
+            impl_->syncMeterTimer();
         }
     }
 }
@@ -1333,6 +1703,7 @@ void MacCaptionPanel::setHoverLookupFreeze(bool frozen) {
             if (impl_->visible) {
                 impl_->layoutDirty = true;
                 impl_->ensureAnimTimer();
+                impl_->syncMeterTimer();
                 [impl_->contentView setNeedsDisplay:YES];
             }
         }

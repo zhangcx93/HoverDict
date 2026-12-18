@@ -291,13 +291,29 @@ struct MacSettingsWindow::Impl {
     std::string hfLastStatus;
     std::vector<MarketSearchHit> hfHits;
     MarketRepoInspect hfInspect;
+    uint64_t aiTestGen = 0;
     std::shared_ptr<std::atomic<bool>> aliveToken = std::make_shared<std::atomic<bool>>(true);
 
     ~Impl() {
         aliveToken->store(false, std::memory_order_release);
+        ++aiTestGen;
         if (updateMgr) updateMgr->setObserver(nullptr);
-        if (modelLibWindow) [modelLibWindow orderOut:nil];
-        if (window) [window orderOut:nil];
+        if (sidebarTable) {
+            sidebarTable.delegate = nil;
+            sidebarTable.dataSource = nil;
+        }
+        if (modelLibWindow) {
+            modelLibWindow.delegate = nil;
+            [modelLibWindow orderOut:nil];
+        }
+        if (window) {
+            window.delegate = nil;
+            [window orderOut:nil];
+        }
+        if (delegate) {
+            delegate.owner = nullptr;
+            delegate = nil;
+        }
     }
 
     UiLang currentLang() const {
@@ -1138,7 +1154,7 @@ struct MacSettingsWindow::Impl {
         ] trackingMode:NSSegmentSwitchTrackingSelectOne target:delegate action:@selector(onCapTransFontChanged:)];
         const std::string cfLow = toLowerAscii(trimAscii(draft.captionTransFontColor));
         capFontSeg.selectedSegment = (cfLow == "yellow") ? 1 : ((cfLow == "cyan") ? 2 : ((cfLow == "green") ? 3 : 0));
-        addControlRow(appHistCard, trUtf8(lang, StrId::SetLblCapTransFont), "", capFontSeg, false);
+        addControlRow(appHistCard, trUtf8(lang, StrId::SetLblCapTransFont), "", capFontSeg, true);
 
         NSSegmentedControl* capBgSeg = [NSSegmentedControl segmentedControlWithLabels:@[
             macui::nsFromUtf8(trUtf8(lang, StrId::CapBgOutline)),
@@ -1147,7 +1163,7 @@ struct MacSettingsWindow::Impl {
         ] trackingMode:NSSegmentSwitchTrackingSelectOne target:delegate action:@selector(onCapTransBgChanged:)];
         const std::string cbLow = toLowerAscii(trimAscii(draft.captionTransBgStyle));
         capBgSeg.selectedSegment = (cbLow == "pill") ? 1 : ((cbLow == "shadow") ? 2 : 0);
-        addControlRow(appHistCard, trUtf8(lang, StrId::SetLblCapTransBg), "", capBgSeg, false);
+        addControlRow(appHistCard, trUtf8(lang, StrId::SetLblCapTransBg), "", capBgSeg, true);
 
         historyEnabledSw = addSwitchRow(appHistCard,
                                         trUtf8(lang, StrId::SetToggleHistoryTitle),
@@ -2454,6 +2470,7 @@ struct MacSettingsWindow::Impl {
 - (void)windowWillClose:(NSNotification*)notification {
     if (!self.owner) return;
     if (notification.object == self.owner->window) {
+        ++self.owner->aiTestGen;
         [self.owner->window makeFirstResponder:nil];
         self.owner->captureCurrentTabInputs();
         self.owner->applyDraftIfChanged();
@@ -2482,6 +2499,7 @@ struct MacSettingsWindow::Impl {
     if (seg < 0 || seg > 3) return;
     hoverdict::AiProvider p = static_cast<hoverdict::AiProvider>(seg);
     if (p == self.owner->draft.ai.effectiveProvider()) return;
+    ++self.owner->aiTestGen;
     self.owner->captureCurrentTabInputs();
     self.owner->draft.ai.provider = hoverdict::aiProviderToString(p);
     self.owner->draft.ai.enabled = (p != hoverdict::AiProvider::Off);
@@ -2571,6 +2589,7 @@ struct MacSettingsWindow::Impl {
         hoverdict::MacSettingsWindow::Impl::AiTestState::Testing,
         hoverdict::trUtf8(lang, hoverdict::StrId::SetStatusTestingCloud));
 
+    const uint64_t reqGen = ++self.owner->aiTestGen;
     auto token = self.owner->aliveToken;
     auto* owner = self.owner;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -2595,7 +2614,7 @@ struct MacSettingsWindow::Impl {
             }
         }
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (!token->load(std::memory_order_acquire)) return;
+            if (!token->load(std::memory_order_acquire) || owner->aiTestGen != reqGen) return;
             owner->setAiTestStatus(
                 ok ? hoverdict::MacSettingsWindow::Impl::AiTestState::Success
                    : hoverdict::MacSettingsWindow::Impl::AiTestState::Error,
@@ -2611,12 +2630,13 @@ struct MacSettingsWindow::Impl {
     self.owner->setAiTestStatus(
         hoverdict::MacSettingsWindow::Impl::AiTestState::Testing,
         hoverdict::trUtf8(lang, hoverdict::StrId::SetStatusScanningExt));
+    const uint64_t reqGen = ++self.owner->aiTestGen;
     auto token = self.owner->aliveToken;
     auto* owner = self.owner;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         auto det = hoverdict::LocalRuntimeManager::probeExternalServers();
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (!token->load(std::memory_order_acquire)) return;
+            if (!token->load(std::memory_order_acquire) || owner->aiTestGen != reqGen) return;
             hoverdict::UiLang l = owner->currentLang();
             if (det.found) {
                 owner->draft.ai.externalEndpoint = det.endpoint;
@@ -2642,6 +2662,7 @@ struct MacSettingsWindow::Impl {
     size_t idx = static_cast<size_t>([(NSButton*)sender tag]);
     const auto& pre = hoverdict::settings_ui::externalPresets();
     if (idx < pre.size()) {
+        ++self.owner->aiTestGen;
         self.owner->captureCurrentTabInputs();
         hoverdict::settings_ui::applyExternalPreset(self.owner->draft.ai, pre[idx]);
         self.owner->applyDraftIfChanged();
@@ -2653,6 +2674,7 @@ struct MacSettingsWindow::Impl {
     if (!self.owner || ![sender isKindOfClass:[NSSegmentedControl class]]) return;
     NSInteger seg = [(NSSegmentedControl*)sender selectedSegment];
     if (seg < 0 || seg > 2) return;
+    ++self.owner->aiTestGen;
     hoverdict::CloudApiMode nextMode = static_cast<hoverdict::CloudApiMode>(seg);
     self.owner->captureCurrentTabInputs();
     if (nextMode != hoverdict::CloudApiMode::Custom) {
@@ -2676,6 +2698,7 @@ struct MacSettingsWindow::Impl {
     size_t idx = static_cast<size_t>([(NSButton*)sender tag]);
     const auto& pre = hoverdict::settings_ui::cloudPresets();
     if (idx < pre.size()) {
+        ++self.owner->aiTestGen;
         self.owner->captureCurrentTabInputs();
         hoverdict::settings_ui::applyCloudPreset(self.owner->draft.ai, pre[idx]);
         self.owner->applyDraftIfChanged();
@@ -2814,6 +2837,11 @@ struct MacSettingsWindow::Impl {
             hoverdict::UiLang curLang = owner->currentLang();
             if (ok) {
                 owner->refreshInstalledModels();
+                bool clearedSpeech = false;
+                if (m.id == owner->draft.ai.activeSpeechModelId) {
+                    owner->draft.ai.activeSpeechModelId.clear();
+                    clearedSpeech = true;
+                }
                 if (affectedActive && owner->draft.ai.effectiveProvider() == hoverdict::AiProvider::BuiltinLocal) {
                     const hoverdict::InstalledModel* nextV = nullptr;
                     const hoverdict::InstalledModel* nextT = nullptr;
@@ -2827,6 +2855,8 @@ struct MacSettingsWindow::Impl {
                         }
                     }
                     hoverdict::ModelManager::applyLocalModelSelection(owner->draft, nextV, nextT);
+                    owner->applyDraftIfChanged(true);
+                } else if (clearedSpeech) {
                     owner->applyDraftIfChanged(true);
                 }
                 owner->setModelLibStatus(delFiles

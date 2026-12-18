@@ -24,7 +24,6 @@ bool routeSupportsTranslation(CaptionDisplayMode mode, bool routeResolved, const
 CaptionOrchestrator::CaptionOrchestrator() {
     sessionCancel_ = std::make_shared<std::atomic<bool>>(false);
     wireFallbackCallbacks();
-    ctrlWorker_ = std::thread([this]() { ctrlWorkerLoop(); });
 }
 
 CaptionOrchestrator::~CaptionOrchestrator() {
@@ -207,9 +206,16 @@ void CaptionOrchestrator::configureTranslationPoolLocked() {
     translationPool_.configure(cfgSnap_, std::move(tcbs));
 }
 
-uint64_t CaptionOrchestrator::signalCtrlWorker() {
+uint64_t CaptionOrchestrator::signalCtrlWorker(bool spawnIfNeeded) {
     uint64_t seq = 0;
-    { std::lock_guard<std::mutex> clk(ctrlMu_); seq = ++ctrlReqSeq_; }
+    {
+        std::lock_guard<std::mutex> clk(ctrlMu_);
+        if (!ctrlWorker_.joinable()) {
+            if (!spawnIfNeeded || ctrlExit_) return ctrlAckSeq_;
+            ctrlWorker_ = std::thread([this]() { ctrlWorkerLoop(); });
+        }
+        seq = ++ctrlReqSeq_;
+    }
     ctrlCv_.notify_one();
     return seq;
 }
@@ -380,13 +386,13 @@ void CaptionOrchestrator::stopAsync() {
         warmingUp_ = false;
     }
     fallbackPipeline_.requestStopAndUnload(newGen);
-    signalCtrlWorker();
+    signalCtrlWorker(false);
     if (wasActive) notifyUpdated();
 }
 
 void CaptionOrchestrator::shutdownBlocking() {
     stopAsync();
-    const uint64_t targetSeq = signalCtrlWorker();
+    const uint64_t targetSeq = signalCtrlWorker(false);
     { std::unique_lock<std::mutex> clk(ctrlMu_); ctrlDoneCv_.wait(clk, [&]() { return ctrlAckSeq_ >= targetSeq; }); }
     capture_.stop();
     realtimeSession_.stop();

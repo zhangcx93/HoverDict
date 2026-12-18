@@ -102,8 +102,17 @@ struct MacOnboardingWindow::Impl {
 
     ~Impl() {
         aliveToken->store(false, std::memory_order_release);
+        ++cloudTestGen;
         stopPermTimer();
-        if (window) [window orderOut:nil];
+        if (cloudKeyTf) cloudKeyTf.delegate = nil;
+        if (window) {
+            window.delegate = nil;
+            [window orderOut:nil];
+        }
+        if (delegate) {
+            delegate.owner = nullptr;
+            delegate = nil;
+        }
     }
 
     void persistDraftProgress() {
@@ -122,10 +131,12 @@ struct MacOnboardingWindow::Impl {
         stopPermTimer();
         lastScreenGranted = MacScreenCapture::hasScreenCapturePermission();
         lastAxGranted = AXIsProcessTrusted() == true;
+        if (lastScreenGranted && lastAxGranted) return;
         Impl* self = this;
         permTimer = [NSTimer scheduledTimerWithTimeInterval:0.75 repeats:YES block:^(NSTimer* /*t*/) {
             self->pollPermissions();
         }];
+        permTimer.tolerance = 0.25;
     }
 
     void pollPermissions() {
@@ -138,6 +149,7 @@ struct MacOnboardingWindow::Impl {
             onPermissionsGranted();
         }
         if (step == 1) updatePermLabels();
+        if (sc && ax) stopPermTimer();
     }
 
     void updatePermLabels() {
@@ -174,7 +186,7 @@ struct MacOnboardingWindow::Impl {
         delegate = [[HoverDictOnboardingDelegate alloc] init];
         delegate.owner = this;
 
-        NSRect frame = NSMakeRect(0, 0, 680, 610);
+        NSRect frame = NSMakeRect(0, 0, 680, 650);
         window = [[HoverDictStandardWindow alloc] initWithContentRect:frame
                                                             styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
                                                                        NSWindowStyleMaskFullSizeContentView)
@@ -332,6 +344,8 @@ struct MacOnboardingWindow::Impl {
     }
 
     void clearStepView() {
+        ++cloudTestGen;
+        if (cloudKeyTf) cloudKeyTf.delegate = nil;
         screenStatusLbl = nil;
         axStatusLbl = nil;
         permSummaryLbl = nil;
@@ -678,10 +692,11 @@ struct MacOnboardingWindow::Impl {
         [aiDesc setContentCompressionResistancePriority:250 forOrientation:NSLayoutConstraintOrientationHorizontal];
         pinCardChild(aiCard, aiDesc);
 
-        aiStatusLbl = [NSTextField labelWithString:macui::nsFromUtf8(
+        aiStatusLbl = [NSTextField wrappingLabelWithString:macui::nsFromUtf8(
             trFmtUtf8(lang, StrId::OnbMacStep3ModeFmt, localizedAiModeLabel(lang, draftCfg)))];
         aiStatusLbl.font = macui::uiFont(12.0, NSFontWeightMedium);
         aiStatusLbl.textColor = [NSColor controlAccentColor];
+        [aiStatusLbl setContentCompressionResistancePriority:250 forOrientation:NSLayoutConstraintOrientationHorizontal];
         pinCardChild(aiCard, aiStatusLbl);
 
         NSStackView* aiBtns = [[NSStackView alloc] init];
@@ -936,6 +951,7 @@ struct MacOnboardingWindow::Impl {
 - (void)onDownloadModel:(id)sender {
     (void)sender;
     if (!self.owner || !self.owner->modelMgr) return;
+    ++self.owner->cloudTestGen;
     const auto* spec = hoverdict::findOfficialModelById("qwen3-vl-4b");
     if (!spec && !hoverdict::getOfficialModelCatalog().empty()) spec = &hoverdict::getOfficialModelCatalog()[0];
     if (!spec) return;
@@ -976,6 +992,7 @@ struct MacOnboardingWindow::Impl {
 - (void)onAutoDetectOllama:(id)sender {
     (void)sender;
     if (!self.owner) return;
+    const uint64_t reqGen = ++self.owner->cloudTestGen;
     auto token = self.owner->aliveToken;
     auto* owner = self.owner;
     hoverdict::UiLang lang = hoverdict::resolveUiLanguage(owner->draftCfg.uiLanguage);
@@ -986,7 +1003,7 @@ struct MacOnboardingWindow::Impl {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         auto det = hoverdict::LocalRuntimeManager::probeExternalServers();
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (!token->load(std::memory_order_acquire) || !owner->aiStatusLbl) return;
+            if (!token->load(std::memory_order_acquire) || owner->cloudTestGen != reqGen || !owner->aiStatusLbl) return;
             hoverdict::UiLang l = hoverdict::resolveUiLanguage(owner->draftCfg.uiLanguage);
             if (det.found) {
                 owner->draftCfg.ai.enabled = true;
@@ -1009,9 +1026,12 @@ struct MacOnboardingWindow::Impl {
 - (void)onChooseOfflineOnly:(id)sender {
     (void)sender;
     if (!self.owner) return;
+    ++self.owner->cloudTestGen;
     self.owner->draftCfg.ai.enabled = false;
     self.owner->draftCfg.ai.provider = "off";
     self.owner->draftCfg.ai.mode = "off";
+    self.owner->draftCfg.ai.managedLlama.autoStart = false;
+    self.owner->draftCfg.ai.managedLlama.translateAutoStart = false;
     self.owner->persistDraftProgress();
     if (self.owner->aiStatusLbl) {
         hoverdict::UiLang lang = hoverdict::resolveUiLanguage(self.owner->draftCfg.uiLanguage);
@@ -1023,6 +1043,7 @@ struct MacOnboardingWindow::Impl {
 
 - (void)onCloudOfficialModeChanged:(id)sender {
     if (!self.owner || ![sender isKindOfClass:[NSSegmentedControl class]]) return;
+    ++self.owner->cloudTestGen;
     NSInteger seg = [(NSSegmentedControl*)sender selectedSegment];
     self.owner->cloudOfficialMode = (seg == 1)
         ? hoverdict::CloudApiMode::OpenAiOfficial : hoverdict::CloudApiMode::GeminiOfficial;
@@ -1033,6 +1054,8 @@ struct MacOnboardingWindow::Impl {
         self.owner->draftCfg.ai.enabled = true;
         self.owner->draftCfg.ai.provider = "cloud_api";
         self.owner->draftCfg.ai.mode = "openai_api";
+        self.owner->draftCfg.ai.managedLlama.autoStart = false;
+        self.owner->draftCfg.ai.managedLlama.translateAutoStart = false;
         self.owner->draftCfg.ai.cloudApiKey = key;
         self.owner->draftCfg.ai.cloudVisionEnabled = true;
         hoverdict::applyOfficialCloudApiMode(self.owner->draftCfg.ai, self.owner->cloudOfficialMode);
@@ -1046,12 +1069,15 @@ struct MacOnboardingWindow::Impl {
 
 - (void)controlTextDidChange:(NSNotification*)notification {
     if (!self.owner || !self.owner->cloudKeyTf || notification.object != self.owner->cloudKeyTf) return;
+    ++self.owner->cloudTestGen;
     std::string key = hoverdict::trimAscii(hoverdict::macui::utf8FromNs(self.owner->cloudKeyTf.stringValue));
     hoverdict::UiLang lang = hoverdict::resolveUiLanguage(self.owner->draftCfg.uiLanguage);
     if (!key.empty()) {
         self.owner->draftCfg.ai.enabled = true;
         self.owner->draftCfg.ai.provider = "cloud_api";
         self.owner->draftCfg.ai.mode = "openai_api";
+        self.owner->draftCfg.ai.managedLlama.autoStart = false;
+        self.owner->draftCfg.ai.managedLlama.translateAutoStart = false;
         self.owner->draftCfg.ai.cloudApiKey = key;
         self.owner->draftCfg.ai.cloudVisionEnabled = true;
         hoverdict::applyOfficialCloudApiMode(self.owner->draftCfg.ai, self.owner->cloudOfficialMode);
@@ -1101,6 +1127,8 @@ struct MacOnboardingWindow::Impl {
     self.owner->draftCfg.ai.enabled = true;
     self.owner->draftCfg.ai.provider = "cloud_api";
     self.owner->draftCfg.ai.mode = "openai_api";
+    self.owner->draftCfg.ai.managedLlama.autoStart = false;
+    self.owner->draftCfg.ai.managedLlama.translateAutoStart = false;
     self.owner->draftCfg.ai.cloudApiKey = key;
     self.owner->draftCfg.ai.cloudVisionEnabled = true;
     hoverdict::applyOfficialCloudApiMode(self.owner->draftCfg.ai, self.owner->cloudOfficialMode);
