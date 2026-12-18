@@ -133,11 +133,12 @@ void TrayIcon::destroy() {
     if (icon_) { DestroyIcon(icon_); icon_ = nullptr; }
 }
 
-void TrayIcon::updateTooltip(const AppConfig& cfg) {
+void TrayIcon::updateTooltip(const AppConfig& cfg, bool captionActive) {
     if (!added_) return;
     UiLang lang = resolveUiLanguage(cfg.uiLanguage);
     std::wstring wtip = L"HoverDict (" + utf8ToWide(formatShortcut(cfg.shortcutVks)) +
                         L" " + std::to_wstring(cfg.holdMs) + L"ms)";
+    if (captionActive) wtip += L" " + trW(lang, StrId::TrayLiveTag);
     if (!cfg.enabled) wtip += L" " + trW(lang, StrId::TrayPausedTag);
 
     NOTIFYICONDATAW nid = makeBaseNid(owner_, NIF_TIP);
@@ -145,7 +146,7 @@ void TrayIcon::updateTooltip(const AppConfig& cfg) {
     Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
 
-void TrayIcon::showContextMenu(const AppConfig& cfg) {
+void TrayIcon::showContextMenu(const AppConfig& cfg, bool captionActive) {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
     UiLang lang = resolveUiLanguage(cfg.uiLanguage);
@@ -160,6 +161,14 @@ void TrayIcon::showContextMenu(const AppConfig& cfg) {
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
     // Group 2: Functions / Actions
+    std::wstring captionLabel = captionActive
+        ? trW(lang, StrId::TrayLiveCaptionStop)
+        : (cfg.captionShortcutVks.empty()
+            ? trW(lang, StrId::TrayLiveCaption)
+            : trFmtW(lang, StrId::TrayLiveCaptionFmt, utf8ToWide(formatShortcut(cfg.captionShortcutVks))));
+    AppendMenuW(menu, MF_STRING | (captionActive ? MF_CHECKED : MF_UNCHECKED),
+                IDM_TRAY_LIVE_CAPTION, captionLabel.c_str());
+
     std::wstring regionLabel = cfg.paragraphShortcutVks.empty()
         ? trW(lang, StrId::TrayTranslateRegion)
         : trFmtW(lang, StrId::TrayTranslateRegionFmt, utf8ToWide(formatShortcut(cfg.paragraphShortcutVks)));

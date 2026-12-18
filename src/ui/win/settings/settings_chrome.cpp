@@ -71,6 +71,7 @@ void SettingsWindow::openDropdown(DropdownKind kind, const RectF& anchorDocRect)
             trW(uiLang_, StrId::SetDropSameAsVisionSub), selectedTranslateId_.empty() });
         for (int pass = 0; pass < 2; ++pass) {
             for (const auto& m : installedModels_) {
+                if (m.role == ModelRole::SpeechRecognition) continue;
                 bool isTransOnly = (m.role == ModelRole::TranslatorOnly);
                 if ((pass == 0 && !isTransOnly) || (pass == 1 && isTransOnly) || m.id == selectedVisionId_) continue;
                 StrId tagId = m.isDedicatedMt ? StrId::SetDropDedicatedMtSplit
@@ -79,6 +80,15 @@ void SettingsWindow::openDropdown(DropdownKind kind, const RectF& anchorDocRect)
                     utf8ToWide(formatBytesHuman(m.totalBytes)) + L" \x00B7 " + trW(uiLang_, tagId),
                     m.id == selectedTranslateId_ });
             }
+        }
+    } else if (kind == DropdownKind::SpeechModel) {
+        items.push_back({ "", trW(uiLang_, StrId::SetPickerAutoSpeech),
+            trW(uiLang_, StrId::SetDownloadFromLibHint), selectedSpeechId_.empty() });
+        for (const auto& m : installedModels_) {
+            if (m.role != ModelRole::SpeechRecognition) continue;
+            items.push_back({ m.id, utf8ToWide(m.displayName),
+                utf8ToWide(formatBytesHuman(m.totalBytes)) + L" \x00B7 " + trW(uiLang_, StrId::SetRoleSpeech),
+                m.id == selectedSpeechId_ });
         }
     } else if (kind == DropdownKind::TouchpadGesture) {
         const auto curMode = parseTouchpadLookupMode(trackpadLookupGesture_);
@@ -121,6 +131,12 @@ void SettingsWindow::openDropdown(DropdownKind kind, const RectF& anchorDocRect)
             std::wstring lbl = presets[i].label ? std::wstring(presets[i].label) : trW(uiLang_, StrId::SetParaTriggerOff);
             items.push_back({ std::to_string(i), lbl, L"", i == paraShortcutIdx_ });
         }
+    } else if (kind == DropdownKind::CaptionShortcut) {
+        const auto& presets = captionShortcutPresets();
+        for (int i = 0; i < static_cast<int>(presets.size()); ++i) {
+            std::wstring lbl = presets[i].label ? std::wstring(presets[i].label) : trW(uiLang_, StrId::SetParaTriggerOff);
+            items.push_back({ std::to_string(i), lbl, L"", i == captionShortcutIdx_ });
+        }
     } else if (kind == DropdownKind::TargetLang) {
         const auto& langs = targetLanguagePresets();
         for (int i = 0; i < static_cast<int>(langs.size()); ++i) {
@@ -136,6 +152,7 @@ void SettingsWindow::openDropdown(DropdownKind kind, const RectF& anchorDocRect)
     }
 
     bool tall = (kind == DropdownKind::VisionModel || kind == DropdownKind::TranslateModel ||
+                 kind == DropdownKind::SpeechModel ||
                  kind == DropdownKind::ParaDrag || kind == DropdownKind::TouchpadGesture);
     RectF anchorWin{ anchorDocRect.left, anchorDocRect.top - scrollY_, anchorDocRect.right, anchorDocRect.bottom - scrollY_ };
     dropdown_.open(tag, std::move(items), anchorWin,
@@ -176,6 +193,10 @@ void SettingsWindow::handleDropdownPick(int idx) {
         selectedTranslateId_ = it.id;
         applyBuiltinSelectionToWorkingConfig();
         footerNotice_.clear();
+    } else if (kind == DropdownKind::SpeechModel) {
+        selectedSpeechId_ = it.id;
+        workingCfg_.ai.activeSpeechModelId = selectedSpeechId_;
+        footerNotice_.clear();
     } else if (kind == DropdownKind::TouchpadGesture) {
         if (!it.id.empty()) {
             trackpadLookupGesture_ = it.id;
@@ -187,6 +208,8 @@ void SettingsWindow::handleDropdownPick(int idx) {
         pickPresetIdx(paraDragIdx_, paraDragPresets().size());
     } else if (kind == DropdownKind::ParaShortcut) {
         pickPresetIdx(paraShortcutIdx_, paraShortcutPresets().size());
+    } else if (kind == DropdownKind::CaptionShortcut) {
+        pickPresetIdx(captionShortcutIdx_, captionShortcutPresets().size());
     } else if (kind == DropdownKind::TargetLang) {
         pickPresetIdx(targetLangIdx_, targetLanguagePresets().size());
     } else if (kind == DropdownKind::UiLang) {

@@ -1,4 +1,5 @@
 #include "ui/win/main_window.h"
+#include "ui/win/caption_window.h"
 #include "input/touchpad_gesture.h"
 #include "ai/ai_client.h"
 #include "common/config.h"
@@ -140,6 +141,12 @@ void MainWindow::updateSearchEditFontAndLayout() {
         rightEdge = snipBtnRect_.left;
     } else {
         snipBtnRect_ = {};
+    }
+    if (cbs_.onToggleLiveCaption) {
+        captionBtnRect_ = { rightEdge - 34.0f, btnTop, rightEdge - 4.0f, btnTop + 28.0f };
+        rightEdge = captionBtnRect_.left;
+    } else {
+        captionBtnRect_ = {};
     }
 
     float hoverPillW = std::max(80.0f, ui::measureTextWidth(surf_.dwrite(), dictFmt_.badge.Get(), formatHoverPillText(), 300.0f) + 32.0f);
@@ -296,6 +303,10 @@ void MainWindow::renderToDC(HDC targetDc) {
                          { hoverPillRect_.left + 21.0f, hoverPillRect_.top, hoverPillRect_.right - 9.0f, hoverPillRect_.bottom },
                          winActive ? br.sec.Get() : br.muted.Get(), DWRITE_TEXT_ALIGNMENT_LEADING);
 
+        if (!captionBtnRect_.empty()) {
+            ui::drawLiveCaptionTitleGlyph(rt, surf_.factory(), captionBtnRect_,
+                                          liveCaptionActive_, hoveredCtrl_ == CtrlLiveCaptionTop, pal);
+        }
         if (!snipBtnRect_.empty()) {
             drawSnipTitleGlyph(rt, snipBtnRect_, hoveredCtrl_ == CtrlSnipTop, winActive, br);
         }

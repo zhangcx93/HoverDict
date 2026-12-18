@@ -11,6 +11,7 @@
 #include "ocr/macos/vision_ocr.h"
 #include "platform/display.h"
 #include "platform/platform.h"
+#include "ui/macos/macos_caption_panel.h"
 #include "ui/macos/macos_main_window.h"
 #include "ui/macos/macos_onboarding_window.h"
 #include "ui/macos/macos_presenters.h"
@@ -153,6 +154,38 @@ public:
         regionOverlay_.setCommitCallback([this](const RectI& r) {
             services_.lookup().startParagraphTranslate(r);
         });
+        {
+            MacCaptionPanel::Callbacks ccbs;
+            ccbs.onCloseRequested = [this]() { stopLiveCaption(); };
+            ccbs.onTogglePause = [this](bool paused) { services_.caption().setPaused(paused, cfg_); };
+            ccbs.onChangeSource = [this](AudioCaptureSource src) {
+                cfg_.captionSource = audioCaptureSourceToString(src);
+                services_.caption().setSource(src, cfg_);
+                persistConfigAsync();
+            };
+            ccbs.onChangeDisplayMode = [this](CaptionDisplayMode mode) {
+                cfg_.captionDisplayMode = captionDisplayModeToString(mode);
+                services_.caption().setDisplayMode(mode, cfg_);
+                persistConfigAsync();
+            };
+            ccbs.onToggleTransparent = [this](bool transparent) {
+                cfg_.captionTransparent = transparent;
+                persistConfigAsync();
+            };
+            ccbs.onChangeFontSize = [this](int fontPt) {
+                cfg_.captionFontSize = fontPt;
+                persistConfigAsync();
+            };
+            ccbs.onGeometryChanged = [this](int xPts, int yPts, int wPts, int hPts) {
+                cfg_.captionPosX = xPts;
+                cfg_.captionPosY = yPts;
+                cfg_.captionWidth = wPts;
+                cfg_.captionHeight = hPts;
+                persistConfigAsync();
+            };
+            ccbs.queryLiveMeter = [this]() { return services_.caption().currentMeterLevel(); };
+            captionPanel_.setCallbacks(std::move(ccbs));
+        }
 
         // Load persisted word-picking & search history with cached LLM explanations (only when enabled)
         services_.setHistoryEnabled(cfg_.historyEnabled);
@@ -168,6 +201,7 @@ public:
         mcbs.onOpenOnboarding = [this]() { openOnboarding(); };
         mcbs.onToggleHoverEnabled = [this]() { toggleEnabled(); };
         mcbs.onStartSnip = [this]() { startSnipMode(); };
+        mcbs.onToggleLiveCaption = [this]() { toggleLiveCaption(); };
         mcbs.onRecordManualSearch = [this](uint64_t reqId, const std::string& q, bool isSent, const DictEntry* dict) {
             return services_.recordManualSearch(reqId, q, isSent, dict, cfg_.targetLanguage);
         };
@@ -182,7 +216,14 @@ public:
         services_.attachOrchestrator(
             &capture_, &ocr_, &popup_, &wordHighlight_, &cfg_,
             [this](UiEvent ev) { postUiEvent(std::move(ev)); },
-            [this](uint64_t id, bool scrollToStart) { notifyMainHistoryUpdated(id, scrollToStart); });
+            [this](uint64_t id, bool scrollToStart) { notifyMainHistoryUpdated(id, scrollToStart); },
+            [this](int cx, int cy, OcrHit& outHit) {
+                return captionPanel_.tryResolveWordAtScreenPoint(
+                    cx, cy,
+                    [this](const std::string& w) { return services_.dictMgr().containsWord(w); },
+                    outHit);
+            },
+            [this](bool frozen) { captionPanel_.setHoverLookupFreeze(frozen); });
         services_.startWorkers();
 
         tts_.updateConfig(cfg_.ttsAccent, cfg_.ttsVoiceHint);
@@ -278,6 +319,25 @@ public:
         cfg_.autoReadOnHover = !cfg_.autoReadOnHover;
         applyNewConfig(cfg_);
     }
+    void toggleLiveCaption() {
+        if (captionPanel_.isVisible()) stopLiveCaption();
+        else startLiveCaption();
+    }
+    void startLiveCaption() {
+        if (captionPanel_.isVisible()) return;
+        services_.caption().start(cfg_);
+        captionPanel_.show(cfg_, services_.caption().snapshot());
+        mainWnd_.setLiveCaptionActive(true);
+        if (onMenuRefresh_) onMenuRefresh_();
+    }
+    void stopLiveCaption() {
+        if (!captionPanel_.isVisible() && !services_.caption().isActive()) return;
+        captionPanel_.hide();
+        services_.caption().stopAsync();
+        mainWnd_.setLiveCaptionActive(false);
+        if (onMenuRefresh_) onMenuRefresh_();
+    }
+    bool isLiveCaptionActive() const { return captionPanel_.isVisible(); }
 
     void toggleStatusMenu(NSStatusBarButton* anchorButton) {
         const UiLang lang = resolveUiLanguage(cfg_.uiLanguage);
@@ -296,6 +356,16 @@ public:
         entries.push_back(MacStatusMenuEntry::separator());
 
         // Group 2: Functions / Actions
+        const bool capActive = captionPanel_.isVisible();
+        std::string capTitle = capActive
+            ? std::string(trUtf8(lang, StrId::TrayLiveCaptionStop))
+            : std::string(trUtf8(lang, StrId::TrayLiveCaption));
+        std::string capKey = cfg_.captionShortcutVks.empty()
+            ? std::string()
+            : macui::formatMacShortcut(cfg_.captionShortcutVks);
+        entries.push_back({ false, std::move(capTitle), std::move(capKey), capActive, capActive,
+                            [this]() { toggleLiveCaption(); } });
+
         std::string snipTitle = cfg_.paragraphShortcutVks.empty()
             ? std::string(trUtf8(lang, StrId::TrayTranslateRegion))
             : trFmtUtf8(lang, StrId::TrayTranslateRegionFmt,
@@ -369,7 +439,10 @@ public:
                 activeModels->update(c);
             },
             [this, activeModels](const InstalledModel& m) {
-                if (activeModels->matches(m)) services_.localRuntime().stopManagedLlama();
+                if (activeModels->matches(m)) {
+                    services_.caption().shutdownBlocking();
+                    services_.localRuntime().stopManagedLlama();
+                }
             },
             &services_.dictDownloader(),
             [this]() { openOnboarding(); },
@@ -469,6 +542,7 @@ public:
         onboarding_.close();
         settings_.close();
         mainWnd_.close();
+        captionPanel_.hide();
         regionOverlay_.hideImmediate();
         wordHighlight_.hideImmediate();
         statusMenu_.hide();
@@ -518,6 +592,11 @@ private:
                                   (cfg_.ttsAccent != next.ttsAccent);
         const bool aiChanged = (cfg_.ai != next.ai);
         const bool langChanged = (cfg_.uiLanguage != next.uiLanguage);
+        const bool captionBackendChanged = aiChanged || langChanged ||
+                                           (cfg_.targetLanguage != next.targetLanguage) ||
+                                           (cfg_.sourceLanguages != next.sourceLanguages) ||
+                                           (cfg_.captionSource != next.captionSource) ||
+                                           (cfg_.captionDisplayMode != next.captionDisplayMode);
         const bool startupChanged = (cfg_.launchAtStartup != next.launchAtStartup);
         const bool historyChanged = (cfg_.historyEnabled != next.historyEnabled);
         cfg_ = next;
@@ -541,6 +620,8 @@ private:
         }
         mainWnd_.updateConfig(cfg_, services_.totalLoadedEntries(),
                               services_.dictMgr().hasSystemDictionary() || cfg_.useSystemDictionary);
+        captionPanel_.applyConfig(cfg_);
+        if (captionBackendChanged && services_.caption().isActive()) services_.caption().updateConfig(cfg_);
         if (onMenuRefresh_) onMenuRefresh_();
 
         if (dictsChanged) services_.enqueueBgDictLoad(cfg_.dictionaries, cfg_.useSystemDictionary, cfg_.ttsAccent);
@@ -566,6 +647,7 @@ private:
         };
         cbs.onRegionCancel = [this]() { regionOverlay_.hideImmediate(); };
         cbs.onSnipStart = [this]() { startSnipMode(); };
+        cbs.onCaptionToggle = [this]() { toggleLiveCaption(); };
         services_.dispatchHookEvent(ev, cfg_, cbs);
         refreshOverlayWindowNumbersOnMain();
     }
@@ -586,6 +668,11 @@ private:
         cbs.onTtsState = [this](uint64_t gen, bool speaking) {
             popup_.onTtsStateChanged(gen, speaking);
             mainWnd_.onTtsStateChanged(gen, speaking);
+        };
+        cbs.onCaptionUpdated = [this]() {
+            if (captionPanel_.isVisible()) {
+                captionPanel_.applySnapshot(services_.caption().snapshot());
+            }
         };
         services_.dispatchUiEvent(std::move(ev), cfg_, cbs);
         refreshOverlayWindowNumbersOnMain();
@@ -642,6 +729,14 @@ private:
         }
     }
 
+    void persistConfigAsync() {
+        AppConfig cfgSnap = cfg_;
+        std::string pathSnap = configPath_;
+        services_.bgWorker().submit([pathSnap, cfgSnap](const std::atomic<bool>&) {
+            saveConfigUtf8(pathSnap, cfgSnap);
+        });
+    }
+
     std::vector<uint32_t> refreshOverlayWindowNumbersOnMain() {
         std::vector<uint32_t> ids;
         if (uint32_t p = popup_.windowNumber()) ids.push_back(p);
@@ -669,6 +764,7 @@ private:
     MacPopupPresenter popup_;
     MacWordHighlightPresenter wordHighlight_;
     MacRegionSelectionOverlay regionOverlay_;
+    MacCaptionPanel captionPanel_;
     MacMainWindow mainWnd_;
     MacSettingsWindow settings_;
     MacOnboardingWindow onboarding_;

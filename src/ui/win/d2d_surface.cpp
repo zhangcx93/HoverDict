@@ -106,10 +106,23 @@ const CachedIconImage* getCachedAppIconFrame(int targetPx) {
 // DibBuffer
 // =============================================================================
 
-bool DibBuffer::ensure(int wPx, int hPx) {
+bool DibBuffer::ensure(int wPx, int hPx, bool allowOversize) {
     if (wPx <= 0 || hPx <= 0) return false;
-    if (dc_ && bmp_ && bits_ && w_ == wPx && h_ == hPx) return true;
+    if (dc_ && bmp_ && bits_) {
+        if (allowOversize) {
+            if (wPx <= capW_ && hPx <= capH_) {
+                w_ = wPx;
+                h_ = hPx;
+                return true;
+            }
+        } else if (w_ == wPx && h_ == hPx && capW_ == wPx && capH_ == hPx) {
+            return true;
+        }
+    }
     release();
+
+    const int allocW = allowOversize ? std::max(wPx, ((wPx + 255) / 256) * 256) : wPx;
+    const int allocH = allowOversize ? std::max(hPx, ((hPx + 191) / 192) * 192) : hPx;
 
     HDC sdc = GetDC(nullptr);
     if (!sdc) return false;
@@ -119,8 +132,8 @@ bool DibBuffer::ensure(int wPx, int hPx) {
 
     BITMAPINFO bmi{};
     bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bmi.bmiHeader.biWidth = wPx;
-    bmi.bmiHeader.biHeight = -hPx;
+    bmi.bmiHeader.biWidth = allocW;
+    bmi.bmiHeader.biHeight = -allocH;
     bmi.bmiHeader.biPlanes = 1;
     bmi.bmiHeader.biBitCount = 32;
     bmi.bmiHeader.biCompression = BI_RGB;
@@ -130,6 +143,8 @@ bool DibBuffer::ensure(int wPx, int hPx) {
     oldBmp_ = SelectObject(dc_, bmp_);
     w_ = wPx;
     h_ = hPx;
+    capW_ = allocW;
+    capH_ = allocH;
     return true;
 }
 
@@ -143,6 +158,8 @@ void DibBuffer::release() {
     bits_ = nullptr;
     w_ = 0;
     h_ = 0;
+    capW_ = 0;
+    capH_ = 0;
 }
 
 // =============================================================================
@@ -228,11 +245,12 @@ bool D2DSurface::setUiLanguage(UiLang uiLang) {
 }
 
 bool D2DSurface::beginDraw(int wPx, int hPx, float dpiScale,
-                           bool layeredGrayscale, IDWriteRenderingParams* textParams) {
+                           bool layeredGrayscale, IDWriteRenderingParams* textParams,
+                           bool allowOversizeDib) {
     if (!rt_) {
         if (fullFormats_ ? !init() : !ensureRenderTarget()) return false;
     }
-    if (!dib_.ensure(wPx, hPx)) return false;
+    if (!dib_.ensure(wPx, hPx, allowOversizeDib)) return false;
     RECT bindRc{ 0, 0, wPx, hPx };
     if (FAILED(rt_->BindDC(dib_.dc(), &bindRc))) return false;
     rt_->SetDpi(96.0f * dpiScale, 96.0f * dpiScale);
@@ -430,19 +448,25 @@ bool savePremulDibSnapshotPng(const DibBuffer& dib, const std::wstring& path,
     const int h = (cropH < 0) ? (dib.height() - top) : std::min(dib.height() - top, cropH);
     if (h <= 0) return false;
 
-    const auto* src = static_cast<const uint8_t*>(dib.bits()) + static_cast<size_t>(top) * w * 4;
+    const auto* base = static_cast<const uint8_t*>(dib.bits());
+    const size_t srcStride = dib.strideBytes();
     std::vector<uint8_t> bgra(static_cast<size_t>(w) * h * 4);
     const float sc = std::max(0.0f, std::min(1.0f, alphaScale));
     const uint8_t bgR = static_cast<uint8_t>((backdropRgb >> 16) & 0xFF);
     const uint8_t bgG = static_cast<uint8_t>((backdropRgb >> 8) & 0xFF);
     const uint8_t bgB = static_cast<uint8_t>(backdropRgb & 0xFF);
 
-    for (size_t i = 0; i < bgra.size(); i += 4) {
-        float invA = 1.0f - (src[i + 3] / 255.0f) * sc;
-        bgra[i + 0] = static_cast<uint8_t>(std::min(255.0f, src[i + 0] * sc + bgB * invA));
-        bgra[i + 1] = static_cast<uint8_t>(std::min(255.0f, src[i + 1] * sc + bgG * invA));
-        bgra[i + 2] = static_cast<uint8_t>(std::min(255.0f, src[i + 2] * sc + bgR * invA));
-        bgra[i + 3] = 255;
+    for (int y = 0; y < h; ++y) {
+        const uint8_t* srcRow = base + static_cast<size_t>(top + y) * srcStride;
+        uint8_t* dstRow = bgra.data() + static_cast<size_t>(y) * w * 4;
+        for (int x = 0; x < w; ++x) {
+            const size_t si = static_cast<size_t>(x) * 4;
+            const float invA = 1.0f - (srcRow[si + 3] / 255.0f) * sc;
+            dstRow[si + 0] = static_cast<uint8_t>(std::min(255.0f, srcRow[si + 0] * sc + bgB * invA));
+            dstRow[si + 1] = static_cast<uint8_t>(std::min(255.0f, srcRow[si + 1] * sc + bgG * invA));
+            dstRow[si + 2] = static_cast<uint8_t>(std::min(255.0f, srcRow[si + 2] * sc + bgR * invA));
+            dstRow[si + 3] = 255;
+        }
     }
     return saveBgraPng(path, bgra.data(), w, h);
 }

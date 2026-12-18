@@ -19,13 +19,15 @@ void ActiveModelsGuard::update(const AppConfig& cfg) {
     transPath_ = toLowerAscii(cfg.ai.managedLlama.translateModelPath);
     visId_ = cfg.ai.activeVisionModelId;
     transId_ = cfg.ai.activeTranslateModelId;
+    speechId_ = cfg.ai.activeSpeechModelId;
 }
 
 bool ActiveModelsGuard::matches(const InstalledModel& model) const {
     std::lock_guard<std::mutex> lock(mu_);
     const std::string mpLow = toLowerAscii(model.modelPath);
     return (!mpLow.empty() && (mpLow == primPath_ || mpLow == transPath_)) ||
-           (!model.id.empty() && (model.id == visId_ || model.id == transId_));
+           (!model.id.empty() && (model.id == visId_ || model.id == transId_ || model.id == speechId_)) ||
+           model.role == ModelRole::SpeechRecognition;
 }
 
 namespace {
@@ -83,7 +85,11 @@ bool autoBindInstalledLocalModelIfNeeded(AppConfig& cfg, ModelManager& modelMgr)
             break;
         }
     }
-    if (!chosen && !installed.empty()) chosen = &installed[0];
+    if (!chosen) {
+        for (const auto& m : installed) {
+            if (m.role != ModelRole::SpeechRecognition) { chosen = &m; break; }
+        }
+    }
     if (!chosen) return false;
 
     ModelManager::applyLocalModelSelection(cfg, chosen, nullptr);
@@ -92,6 +98,7 @@ bool autoBindInstalledLocalModelIfNeeded(AppConfig& cfg, ModelManager& modelMgr)
 }
 
 AppServices::~AppServices() {
+    caption_.shutdownBlocking();
     stopWorkers();
     localRuntime_.stopManagedLlama();
 }
@@ -106,9 +113,24 @@ void AppServices::attachOrchestrator(IScreenCapture* capture,
                                      IWordHighlightPresenter* wordHighlight,
                                      AppConfig* cfg,
                                      UiEventSink postUiEvent,
-                                     HistoryUpdatedFn onHistoryUpdated) {
+                                     HistoryUpdatedFn onHistoryUpdated,
+                                     std::function<bool(int, int, OcrHit&)> resolveDirectHit,
+                                     std::function<void(bool)> onCaptionHoverFreeze) {
     postUiEvent_ = std::move(postUiEvent);
     onHistoryUpdated_ = std::move(onHistoryUpdated);
+
+    caption_.attach(
+        &modelMgr_,
+        [this](const AppConfig& cfgSnap, const std::atomic<bool>* cancelFlag,
+               std::shared_ptr<void>& outGuard, std::string& outError) {
+            return prepareLocalAiForRequest(cfgSnap, cancelFlag, outGuard, outError);
+        },
+        [this]() {
+            if (shuttingDown_.load(std::memory_order_acquire)) return;
+            UiEvent ev;
+            ev.kind = UiEvent::Kind::CaptionUpdated;
+            emitUiEvent(std::move(ev));
+        });
 
     lookup_.attach({
         capture, ocr, &cjkGlyphMatcher_, &dictMgr_, popup, wordHighlight, cfg,
@@ -140,7 +162,9 @@ void AppServices::attachOrchestrator(IScreenCapture* capture,
         [this](const AppConfig& cfgSnap, const std::atomic<bool>* cancelFlag,
                std::shared_ptr<void>& outGuard, std::string& outError) {
             return prepareLocalAiForRequest(cfgSnap, cancelFlag, outGuard, outError);
-        }
+        },
+        std::move(resolveDirectHit),
+        std::move(onCaptionHoverFreeze)
     });
 }
 
@@ -228,6 +252,7 @@ void AppServices::stopWorkers() {
 }
 
 void AppServices::shutdownCore(bool persistHistory) {
+    caption_.shutdownBlocking();
     updateMgr_.cancelActive();
     dictDownloader_.cancelDownload();
     localRuntime_.requestStop();
@@ -564,6 +589,9 @@ void AppServices::dispatchUiEvent(UiEvent ev, const AppConfig& cfg, const UiDisp
         case UiEvent::Kind::TtsState:
             if (cbs.onTtsState) cbs.onTtsState(ev.requestId, ev.flag);
             break;
+        case UiEvent::Kind::CaptionUpdated:
+            if (cbs.onCaptionUpdated) cbs.onCaptionUpdated();
+            break;
     }
 }
 
@@ -595,6 +623,9 @@ void AppServices::dispatchHookEvent(const HookEvent& ev, const AppConfig& cfg, c
             break;
         case HookEventKind::SnipStart:
             if (cbs.onSnipStart) cbs.onSnipStart();
+            break;
+        case HookEventKind::CaptionToggle:
+            if (cbs.onCaptionToggle) cbs.onCaptionToggle();
             break;
     }
 }

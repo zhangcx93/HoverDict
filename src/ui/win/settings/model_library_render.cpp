@@ -97,9 +97,9 @@ void ModelLibraryDialog::onComputeLayout() {
             rInstalledCard_ = card.finish();
         } else if (subTab_ == 1) {
             RectF hdrSlot = page.take(36.0f, ui::kSpaceMD);
-            const float filterW = 290.0f;
+            const float filterW = 368.0f;
             RectF segR;
-            if (hdrSlot.width() >= 500.0f) {
+            if (hdrSlot.width() >= 560.0f) {
                 ui::HStack hdr(hdrSlot, ui::kSpaceMD);
                 segR = hdr.takeRight(filterW, ui::kControlH, ui::VAlign::Center);
                 rCatalogHdrRow_ = hdr.takeRemaining();
@@ -110,8 +110,8 @@ void ModelLibraryDialog::onComputeLayout() {
             }
             rCatalogFilterSeg_ = segR;
             if (emitTargets) {
-                auto seg = ui::layoutSegmented(segR, 3);
-                for (int i = 0; i < 3; ++i) addBodyTarget(MLACT_CATALOG_FILTER, seg.items[i], i);
+                auto seg = ui::layoutSegmented(segR, 4);
+                for (int i = 0; i < 4; ++i) addBodyTarget(MLACT_CATALOG_FILTER, seg.items[i], i);
             }
 
             const auto& catalog = getOfficialModelCatalog();
@@ -119,6 +119,7 @@ void ModelLibraryDialog::onComputeLayout() {
             for (int i = 0; i < static_cast<int>(catalog.size()); ++i) {
                 if (catalogFilter_ == 1 && catalog[i].role != ModelRole::VisionAndTranslate) continue;
                 if (catalogFilter_ == 2 && catalog[i].role != ModelRole::TranslatorOnly) continue;
+                if (catalogFilter_ == 3 && catalog[i].role != ModelRole::SpeechRecognition) continue;
                 visibleIdx.push_back(i);
             }
 
@@ -311,7 +312,10 @@ void ModelLibraryDialog::onRender(const ui::UiPainter& p) {
                         bx += p.drawPillCenteredY(bx, line1Mid, txt, bg, bd, fg) + 6.0f;
                     }
                 };
-                tryPill(trW(uiLang_, inst.hasVision() ? StrId::SetLibRoleVlm : StrId::SetLibRoleTranslator),
+                const StrId instRoleId = (inst.role == ModelRole::SpeechRecognition)
+                    ? StrId::SetRoleSpeech
+                    : (inst.hasVision() ? StrId::SetLibRoleVlm : StrId::SetLibRoleTranslator);
+                tryPill(trW(uiLang_, instRoleId),
                         inst.hasVision() ? p.br.ctrl.Get() : p.br.lemmaBg.Get(),
                         inst.hasVision() ? p.br.border.Get() : p.br.lemmaBd.Get(),
                         inst.hasVision() ? p.br.sec.Get() : p.br.lemmaTxt.Get());
@@ -341,13 +345,14 @@ void ModelLibraryDialog::onRender(const ui::UiPainter& p) {
         p.drawSectionLabel(catHdr.line1, trW(uiLang_, StrId::SetSecOfficialCatalog));
         p.drawVCentered(trW(uiLang_, StrId::SetOfficialCatalogSub), ui::text::caption(), catHdr.line2, p.br.muted.Get());
         if (!rCatalogFilterSeg_.empty()) {
-            auto seg = ui::layoutSegmented(rCatalogFilterSeg_, 3);
-            std::vector<ui::SegmentItem> filterSegs(3);
-            for (int i = 0; i < 3; ++i) {
+            auto seg = ui::layoutSegmented(rCatalogFilterSeg_, 4);
+            std::vector<ui::SegmentItem> filterSegs(4);
+            for (int i = 0; i < 4; ++i) {
                 filterSegs[static_cast<size_t>(i)] = { seg.items[i], isTargetHovered(MLACT_CATALOG_FILTER, i) };
             }
             p.drawSegmented(filterSegs, catalogFilter_,
-                            { trW(uiLang_, StrId::SetFilterAll), trW(uiLang_, StrId::SetFilterVision), trW(uiLang_, StrId::SetFilterTranslators) });
+                            { trW(uiLang_, StrId::SetFilterAll), trW(uiLang_, StrId::SetFilterVision),
+                              trW(uiLang_, StrId::SetFilterTranslators), trW(uiLang_, StrId::SetRoleSpeech) });
         }
 
         const auto& catalog = getOfficialModelCatalog();
@@ -362,7 +367,10 @@ void ModelLibraryDialog::onRender(const ui::UiPainter& p) {
 
             RectF rTitle = cs.take(22.0f);
             float titleMid = (rTitle.top + rTitle.bottom) * 0.5f;
-            std::wstring roleLbl = trW(uiLang_, spec.role == ModelRole::TranslatorOnly ? StrId::SetLibRoleTranslator : StrId::SetLibRoleVlm);
+            const StrId specRoleId = (spec.role == ModelRole::SpeechRecognition)
+                ? StrId::SetRoleSpeech
+                : (spec.role == ModelRole::TranslatorOnly ? StrId::SetLibRoleTranslator : StrId::SetLibRoleVlm);
+            std::wstring roleLbl = trW(uiLang_, specRoleId);
             float px = rTitle.right - p.measureBadgeW(roleLbl);
             p.drawPillCenteredY(px, titleMid, roleLbl,
                                 spec.role == ModelRole::TranslatorOnly ? p.br.lemmaBg.Get() : p.br.ctrl.Get(),

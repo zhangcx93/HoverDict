@@ -28,13 +28,14 @@ using HttpDownloadProgressFn = std::function<void(uint64_t downloadedBytes, uint
 using HttpStreamChunkFn = std::function<bool(const char* data, size_t len)>; // return false to abort stream
 
 // Native HTTP POST (JSON) & GET helpers (WinHTTP on Windows; NSURLSession on macOS).
-// Reuses persistent keep-alive / HTTP/2 sessions and checks `cancelFlag` cooperatively.
+// Reuses persistent keep-alive / HTTP/2 sessions unless `isolatedConnection` is true (used by hedged retries).
 HttpResponse httpPostJson(const std::string& url,
                           const std::string& jsonBody,
                           const std::string& bearerToken,
                           int timeoutMs,
                           const std::atomic<bool>* cancelFlag = nullptr,
-                          const std::string& extraHeadersUtf8 = "");
+                          const std::string& extraHeadersUtf8 = "",
+                          bool isolatedConnection = false);
 
 // Streaming POST helper for Server-Sent Events (SSE) LLM output.
 // On HTTP 2xx, invokes `onChunk` incrementally as bytes arrive; on non-2xx, collects `resp.body` for error/downgrade handling.
@@ -44,7 +45,8 @@ HttpResponse httpPostJsonStream(const std::string& url,
                                 int timeoutMs,
                                 HttpStreamChunkFn onChunk,
                                 const std::atomic<bool>* cancelFlag = nullptr,
-                                const std::string& extraHeadersUtf8 = "");
+                                const std::string& extraHeadersUtf8 = "",
+                                bool isolatedConnection = false);
 
 HttpResponse httpGet(const std::string& url,
                      const std::string& bearerToken,

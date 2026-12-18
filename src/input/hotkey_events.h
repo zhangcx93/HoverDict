@@ -17,7 +17,8 @@ enum class HookEventKind : uint8_t {
     RegionUpdate,
     RegionCommit,
     RegionCancel,
-    SnipStart
+    SnipStart,
+    CaptionToggle
 };
 
 enum class DismissReason : uint32_t {
@@ -77,6 +78,9 @@ struct HookConfig {
     uint8_t paraDragModCount = 0;
     uint8_t paraShortcutVks[8]{};   // Instant keyboard snip trigger (e.g. Ctrl+Shift+Q)
     uint8_t paraShortcutCount = 0;
+
+    uint8_t captionShortcutVks[8]{}; // Instant Live Caption toggle trigger (e.g. Ctrl+Shift+F7)
+    uint8_t captionShortcutCount = 0;
 };
 
 struct PopupSnapshot {

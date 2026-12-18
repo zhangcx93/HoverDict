@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ai/ai_client.h"
+#include "ai/http_client.h"
 #include "common/json_lite.h"
 #include "common/types.h"
 
@@ -103,6 +104,9 @@ struct ChatCallRequest {
     AiJsonSchemaKind schema = AiJsonSchemaKind::HoverExplain;
     const char* imageDetail = nullptr;
     bool allowLocalTransientRetry = false;
+    const std::vector<uint8_t>* audioBytes = nullptr;
+    const char* audioMimeType = nullptr;
+    const char* audioFormatTag = nullptr;
 };
 
 struct ChatCallResponse {
@@ -157,6 +161,7 @@ std::string normalizeOpenAiChatUrl(const std::string& endpoint);
 std::string buildOllamaNativeUrl(const std::string& endpoint);
 void registerConfirmedOllamaEndpoint(const std::string& endpoint);
 void resetEndpointCapCacheForTests();
+void resetAdaptiveHedgeStateForTests();
 
 std::string makeEndpointCapKey(const std::string& endpoint, const std::string& model);
 EndpointCapFlags getEndpointCapFlags(const std::string& key);
@@ -260,6 +265,35 @@ private:
     std::string finishReason_;
     ThinkTagStreamFilter thinkFilter_;
 };
+
+struct HedgeCallParams {
+    std::string targetUrl;
+    std::string bodyStr;
+    std::string bearerTok;
+    std::string extraHdrs;
+    std::string capKey;
+    bool isLocal = false;
+    bool hasImage = false;
+    bool hasAudio = false;
+    bool isSlowReasoning = false;
+    uint64_t overallDeadline = 0;
+    const std::atomic<bool>* cancelFlag = nullptr;
+};
+
+struct HedgedStreamResult {
+    HttpResponse resp;
+    std::string accumulated;
+    std::string usageSummary;
+    std::string streamErr;
+    std::string finishReason;
+    bool truncated = false;
+    bool emittedAny = false;
+};
+
+HttpResponse runHedgedPostRequest(const HedgeCallParams& params);
+HedgedStreamResult runHedgedStreamRequest(const HedgeCallParams& params,
+                                          CloudConnectorKind kind,
+                                          const std::function<void(const std::string&)>& onDelta);
 
 ChatCallResponse executeChatCompletionStream(const ChatCallRequest& req,
                                              const std::function<void(const std::string&)>& onDelta);

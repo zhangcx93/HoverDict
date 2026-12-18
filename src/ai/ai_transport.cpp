@@ -17,24 +17,6 @@ bool isLocalConnectionReset(bool isLocal, const HttpResponse& resp) {
     return isLocal && resp.statusCode == 0 && resp.error.find("connection reset") != std::string::npos;
 }
 
-bool isTransientFailure(const HttpResponse& resp, const std::atomic<bool>* cancelFlag) {
-    if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) return false;
-    if (resp.error == "Cancelled") return false;
-    if (resp.statusCode == 0) return true;
-    return resp.statusCode == 429 || resp.statusCode == 500 ||
-           resp.statusCode == 502 || resp.statusCode == 503 || resp.statusCode == 504;
-}
-
-bool sleepInterruptibleMs(int ms, const std::atomic<bool>* cancelFlag) {
-    const uint64_t endTick = platform::monotonicMs() + static_cast<uint64_t>(std::max(0, ms));
-    while (platform::monotonicMs() < endTick) {
-        if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) return false;
-        uint64_t rem = endTick - platform::monotonicMs();
-        platform::sleepMs(static_cast<uint32_t>(std::min<uint64_t>(20, rem)));
-    }
-    return !(cancelFlag && cancelFlag->load(std::memory_order_relaxed));
-}
-
 bool parseChatResponse(CloudConnectorKind kind,
                        const std::string& body,
                        std::string& outText,
@@ -76,6 +58,10 @@ struct ConnectorCallContext {
         capKey = makeEndpointCapKey(normEp, req.model);
         caps = getEndpointCapFlags(capKey);
 
+        if (kind == CloudConnectorKind::OllamaNative && req.audioBytes && !req.audioBytes->empty()) {
+            // Ollama /api/chat lacks input_audio; route multimodal audio calls via /v1/chat/completions.
+            kind = CloudConnectorKind::GenericOpenAi;
+        }
         if (kind == CloudConnectorKind::OllamaNative && !caps.fallbackToOpenAi && !caps.ollamaShowProbed) {
             probeOllamaModelCapabilities(normEp, req.model, req.apiKey, req.cancelFlag);
             caps = getEndpointCapFlags(capKey);
@@ -270,21 +256,29 @@ ChatCallResponse executeChatCompletion(const ChatCallRequest& req) {
     const bool canRetryTransient = (!ctx.isLocal || req.allowLocalTransientRetry);
     const int totalBudgetMs = std::max(1000, req.timeoutMs);
     const uint64_t overallDeadline = platform::monotonicMs() + static_cast<uint64_t>(totalBudgetMs);
-    const int maxAttempts = (canRetryTransient && totalBudgetMs >= 3500) ? 2 : 1;
+    const bool hasAud = (req.audioBytes && !req.audioBytes->empty());
+    const bool canHedge = canRetryTransient && totalBudgetMs >= 3500;
 
     std::string bodyStr = buildBody();
     HttpResponse resp;
     bool retriedLocalReset = false;
     bool retriedThinkingBudget = false;
 
-    for (int attempt = 0; attempt < maxAttempts; ++attempt) {
+    for (int pass = 0; pass < 2; ++pass) {
         uint64_t now = platform::monotonicMs();
         if (now >= overallDeadline) { resp.error = "Timed out"; resp.statusCode = 0; break; }
         int remMs = static_cast<int>(overallDeadline - now);
-        int attemptTimeoutMs = (!retriedThinkingBudget && attempt + 1 < maxAttempts && remMs >= 5000)
-            ? std::min(remMs - 2200, std::max(2500, (totalBudgetMs * 55) / 100)) : remMs;
 
-        resp = httpPostJson(ctx.targetUrl, bodyStr, ctx.bearerTok, attemptTimeoutMs, req.cancelFlag, ctx.extraHdrs);
+        if (pass == 0 && canHedge && !retriedThinkingBudget) {
+            HedgeCallParams hp{
+                ctx.targetUrl, bodyStr, ctx.bearerTok, ctx.extraHdrs, ctx.capKey,
+                ctx.isLocal, ctx.hasImg, hasAud, isSlowerCloudReasoningModel(req.model),
+                overallDeadline, req.cancelFlag
+            };
+            resp = runHedgedPostRequest(hp);
+        } else {
+            resp = httpPostJson(ctx.targetUrl, bodyStr, ctx.bearerTok, remMs, req.cancelFlag, ctx.extraHdrs);
+        }
 
         // Retry once immediately when a pooled loopback keep-alive socket was closed by Ollama/local server.
         if (!retriedLocalReset && isLocalConnectionReset(ctx.isLocal, resp) &&
@@ -348,7 +342,6 @@ ChatCallResponse executeChatCompletion(const ChatCallRequest& req) {
                         minOutputTokens = std::max(req.maxTokens * 2, 4096);
                     }
                     bodyStr = buildBody();
-                    --attempt;
                     continue;
                 }
             }
@@ -356,23 +349,6 @@ ChatCallResponse executeChatCompletion(const ChatCallRequest& req) {
             out.truncated = truncated;
             out.finishReason = std::move(finishReason);
             return out;
-        }
-
-        if (attempt + 1 < maxAttempts && isTransientFailure(resp, req.cancelFlag)) {
-            uint64_t nowAfter = platform::monotonicMs();
-            if (nowAfter + 2500 < overallDeadline) {
-                logInfo("AI transient failure (" +
-                        (resp.statusCode > 0 ? ("HTTP " + std::to_string(resp.statusCode)) : resp.error) +
-                        "); retrying once...");
-                // Back off briefly for server overload (429/5xx); reconnect immediately after a dead socket.
-                const int backoffMs = (resp.statusCode > 0) ? 280 : 0;
-                if (backoffMs > 0 && !sleepInterruptibleMs(backoffMs, req.cancelFlag)) {
-                    resp.error = "Cancelled";
-                    resp.statusCode = 0;
-                    break;
-                }
-                continue;
-            }
         }
         break;
     }
@@ -525,7 +501,8 @@ void SseDeltaExtractor::processLine(const std::string& rawLine,
             int imgTok = 0;
             if (um.get("promptTokensDetails").isArray()) {
                 for (const auto& d : um.get("promptTokensDetails").asArray()) {
-                    if (d.isObject() && d.get("modality").asString() == "IMAGE") {
+                    if (d.isObject() &&
+                        (d.get("modality").asString() == "IMAGE" || d.get("modality").asString() == "AUDIO")) {
                         imgTok += d.get("tokenCount").asInt(0);
                     }
                 }
@@ -683,28 +660,28 @@ ChatCallResponse executeChatCompletionStream(const ChatCallRequest& req,
     };
 
     const bool canRetryTransient = (!ctx.isLocal || req.allowLocalTransientRetry);
-    const int attempt1TimeoutMs = (canRetryTransient && budgetMs >= 5000)
-        ? std::min(budgetMs - 2200, std::max(2500, (budgetMs * 55) / 100))
-        : budgetMs;
-    runOnce(attempt1TimeoutMs);
+    const bool hasAud = (req.audioBytes && !req.audioBytes->empty());
+    const bool canHedge = canRetryTransient && budgetMs >= 3500;
 
-    if (!emittedAny && isLocalConnectionReset(ctx.isLocal, resp) &&
-        !(req.cancelFlag && req.cancelFlag->load(std::memory_order_relaxed))) {
-        if (int rem = remainingBudgetMs(); rem >= 800) runOnce(rem);
-    }
-
-    if (!emittedAny && canRetryTransient && !resp.ok() && isTransientFailure(resp, req.cancelFlag)) {
-        if (remainingBudgetMs() >= 2000) {
-            logInfo("AI stream transient failure (" +
-                    (resp.statusCode > 0 ? ("HTTP " + std::to_string(resp.statusCode)) : resp.error) +
-                    "); retrying once...");
-            const int backoffMs = (resp.statusCode > 0) ? 280 : 0;
-            if (backoffMs == 0 || sleepInterruptibleMs(backoffMs, req.cancelFlag)) {
-                if (int rem = remainingBudgetMs(); rem >= 1500) runOnce(rem);
-            } else {
-                resp.error = "Cancelled";
-                resp.statusCode = 0;
-            }
+    if (canHedge) {
+        HedgeCallParams hp{
+            ctx.targetUrl, bodyStr, ctx.bearerTok, ctx.extraHdrs, ctx.capKey,
+            ctx.isLocal, ctx.hasImg, hasAud, isSlowerCloudReasoningModel(req.model),
+            overallDeadline, req.cancelFlag
+        };
+        HedgedStreamResult hr = runHedgedStreamRequest(hp, ctx.kind, onDelta);
+        resp = std::move(hr.resp);
+        accumulated = std::move(hr.accumulated);
+        usageSummary = std::move(hr.usageSummary);
+        streamErr = std::move(hr.streamErr);
+        finishReason = std::move(hr.finishReason);
+        truncated = hr.truncated;
+        emittedAny = hr.emittedAny;
+    } else {
+        runOnce(budgetMs);
+        if (!emittedAny && isLocalConnectionReset(ctx.isLocal, resp) &&
+            !(req.cancelFlag && req.cancelFlag->load(std::memory_order_relaxed))) {
+            if (int rem = remainingBudgetMs(); rem >= 800) runOnce(rem);
         }
     }
 

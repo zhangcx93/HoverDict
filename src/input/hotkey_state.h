@@ -45,6 +45,8 @@ private:
     bool matchesTargetExact() const;
     bool isParaShortcutVk(int vk) const;
     bool matchesParaShortcutExact() const;
+    bool isCaptionShortcutVk(int vk) const;
+    bool matchesCaptionShortcutExact() const;
     bool paraDragModifiersDown(const HotkeyOps& ops) const;
     void clearModSideMask(int canonicalVk);
     void cancelPrefetch(const HotkeyOps& ops);
@@ -78,9 +80,11 @@ private:
     uint32_t regionDragDpi_ = 96;
     int64_t regionDragMaxDiagSq_ = 0;
 
-    // Keyboard snip shortcut state
+    // Keyboard snip & Live Caption shortcut state
     bool paraShortcutFired_ = false;
     int swallowedParaKeyVk_ = 0;
+    bool captionShortcutFired_ = false;
+    int swallowedCaptionKeyVk_ = 0;
 };
 
 } // namespace hoverdict

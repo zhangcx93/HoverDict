@@ -5,6 +5,7 @@
 #include "app/app_types.h"
 #include "app/lookup_history.h"
 #include "app/lookup_orchestrator.h"
+#include "caption/caption_orchestrator.h"
 #include "common/latest_worker.h"
 #include "common/types.h"
 #include "common/updater.h"
@@ -36,6 +37,7 @@ private:
     std::string transPath_;
     std::string visId_;
     std::string transId_;
+    std::string speechId_;
 };
 
 // Defers Main Window history pill-rail updates while the hover popup is open (or while the
@@ -98,6 +100,7 @@ public:
         std::function<void(const std::string& text, bool ready)> onAiStatus;
         std::function<void(size_t dictCount, bool hasSystemDict)> onDictsLoaded;
         std::function<void(uint64_t gen, bool speaking)> onTtsState;
+        std::function<void()> onCaptionUpdated;
     };
 
     struct HookDispatchCallbacks {
@@ -106,6 +109,7 @@ public:
         std::function<void(const RectI& rect)> onRegionCommit;
         std::function<void()> onRegionCancel;
         std::function<void()> onSnipStart;
+        std::function<void()> onCaptionToggle;
     };
 
     using HistoryUpdatedFn = std::function<void(uint64_t itemId, bool scrollToStart)>;
@@ -123,7 +127,9 @@ public:
                             IWordHighlightPresenter* wordHighlight,
                             AppConfig* cfg,
                             UiEventSink postUiEvent,
-                            HistoryUpdatedFn onHistoryUpdated);
+                            HistoryUpdatedFn onHistoryUpdated,
+                            std::function<bool(int, int, OcrHit&)> resolveDirectHit = {},
+                            std::function<void(bool)> onCaptionHoverFreeze = {});
 
     void startWorkers();
     void stopWorkers();
@@ -183,6 +189,8 @@ public:
     const LocalRuntimeManager& localRuntime() const { return localRuntime_; }
     LookupHistoryStore& history() { return history_; }
     LookupOrchestrator& lookup() { return lookup_; }
+    CaptionOrchestrator& caption() { return caption_; }
+    const CaptionOrchestrator& caption() const { return caption_; }
     BoundedTaskWorker& bgWorker() { return bgWorker_; }
 
 private:
@@ -211,6 +219,7 @@ private:
     LocalRuntimeManager localRuntime_;
     LookupHistoryStore history_;
     LookupOrchestrator lookup_;
+    CaptionOrchestrator caption_;
 
     struct HistorySaveJob {
         std::string path;

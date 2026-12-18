@@ -13,6 +13,7 @@
 #include "platform/process.h"
 #include "qa/win/qa_runner.h"
 #include "ui/theme_tokens.h"
+#include "ui/win/caption_window.h"
 #include "ui/win/d2d_widgets.h"
 #include "ui/win/main_window.h"
 #include "ui/win/onboarding_window.h"
@@ -95,6 +96,41 @@ public:
         if (!regionOverlay_.create(hInst_)) {
             logWarn("Failed to create RegionSelectionOverlay; continuing without region overlay");
         }
+        {
+            CaptionWindow::Callbacks ccbs;
+            ccbs.onCloseRequested = [this]() { stopLiveCaption(); };
+            ccbs.onTogglePause = [this](bool paused) { services_.caption().setPaused(paused, cfg_); };
+            ccbs.onChangeSource = [this](AudioCaptureSource src) {
+                cfg_.captionSource = audioCaptureSourceToString(src);
+                services_.caption().setSource(src, cfg_);
+                persistConfigAsync();
+            };
+            ccbs.onChangeDisplayMode = [this](CaptionDisplayMode mode) {
+                cfg_.captionDisplayMode = captionDisplayModeToString(mode);
+                services_.caption().setDisplayMode(mode, cfg_);
+                persistConfigAsync();
+            };
+            ccbs.onToggleTransparent = [this](bool transparent) {
+                cfg_.captionTransparent = transparent;
+                persistConfigAsync();
+            };
+            ccbs.onChangeFontSize = [this](int fontPt) {
+                cfg_.captionFontSize = fontPt;
+                persistConfigAsync();
+            };
+            ccbs.onGeometryChanged = [this](int xPx, int yPx, int wDip, int hDip) {
+                cfg_.captionPosX = xPx;
+                cfg_.captionPosY = yPx;
+                cfg_.captionWidth = wDip;
+                cfg_.captionHeight = hDip;
+                persistConfigAsync();
+            };
+            ccbs.queryLiveMeter = [this]() { return services_.caption().currentMeterLevel(); };
+            ccbs.onEnsureOverlaysAbove = [this](HWND) { ensureOverlaysAboveCaption(); };
+            if (!captionWnd_.create(hInst_, std::move(ccbs))) {
+                logWarn("Failed to create CaptionWindow; continuing without Live Caption overlay");
+            }
+        }
         regionOverlay_.setSnipCommitCallback([this](const RectI& r) { triggerParagraphRegion(r); });
         popup_.setSpeakCallback([this](const std::string& t) { return tts_.speakAsync(t); });
         popup_.setStopSpeakCallback([this]() { tts_.cancelPlayback(); });
@@ -104,6 +140,7 @@ public:
                                        bool isNewShow, bool pinned, bool requireEnterBeforeAutoLeave) {
             hotkeys_.updatePopupState(vis, card, word, isNewShow, pinned, requireEnterBeforeAutoLeave);
             historyUiGate_.setPopupVisible(vis);
+            if (vis && isNewShow && captionWnd_.isVisible()) ensureOverlaysAboveCaption();
             if (!vis) flushPendingHistoryUiIfReady();
         });
         wordHighlight_.setHiddenCallback([this]() {
@@ -124,6 +161,7 @@ public:
         mcbs.onOpenOnboarding = [this]() { openOnboarding(); };
         mcbs.onToggleHoverEnabled = [this]() { cfg_.enabled = !cfg_.enabled; applyNewConfig(cfg_); };
         mcbs.onStartSnip = [this]() { startRegionSnipMode(); };
+        mcbs.onToggleLiveCaption = [this]() { toggleLiveCaption(); };
         mcbs.onRecordManualSearch = [this](uint64_t reqId, const std::string& q, bool isSent, const DictEntry* dict) {
             return services_.recordManualSearch(reqId, q, isSent, dict, cfg_.targetLanguage);
         };
@@ -138,7 +176,14 @@ public:
         services_.attachOrchestrator(
             &capture_, &ocr_, &popup_, &wordHighlight_, &cfg_,
             [this](UiEvent ev) { postUiEvent(std::move(ev)); },
-            [this](uint64_t id, bool scrollToStart) { notifyMainHistoryUpdated(id, scrollToStart); });
+            [this](uint64_t id, bool scrollToStart) { notifyMainHistoryUpdated(id, scrollToStart); },
+            [this](int cx, int cy, OcrHit& outHit) {
+                return captionWnd_.tryResolveWordAtScreenPoint(
+                    cx, cy,
+                    [this](const std::string& w) { return services_.dictMgr().containsWord(w); },
+                    outHit);
+            },
+            [this](bool frozen) { captionWnd_.setHoverLookupFreeze(frozen); });
         services_.startWorkers();
 
         tts_.updateConfig(cfg_.ttsAccent, cfg_.ttsVoiceHint);
@@ -231,6 +276,7 @@ public:
             hInst_, ctrlHwnd_.load(std::memory_order_acquire), cfg_, initElapsedMs_,
             capture_, ocr_, services_.cjkGlyphMatcher(), services_.dictMgr(), popup_, wordHighlight_, mainWnd_, hotkeys_,
             settings_, onboarding_, services_.localRuntime(), services_.modelMgr(), services_.dictDownloader(), services_.lookup(),
+            services_.caption(), captionWnd_,
             [this]() { return services_.totalLoadedEntries(); },
             [this]() { shutdown(); }
         };
@@ -240,11 +286,20 @@ public:
 private:
     void postUiEvent(UiEvent ev) {
         if (shuttingDown_.load(std::memory_order_acquire)) return;
+        bool needPost = true;
         {
             std::lock_guard<std::mutex> lock(uiQueueMu_);
-            uiQueue_.push_back(std::move(ev));
+            if (ev.kind == UiEvent::Kind::CaptionUpdated &&
+                !uiQueue_.empty() &&
+                uiQueue_.back().kind == UiEvent::Kind::CaptionUpdated) {
+                needPost = false; // Coalesce redundant CaptionUpdated wakeups
+            } else {
+                uiQueue_.push_back(std::move(ev));
+            }
         }
-        if (HWND h = ctrlHwnd_.load(std::memory_order_acquire)) PostMessageW(h, WM_APP_DRAIN_UI, 0, 0);
+        if (needPost) {
+            if (HWND h = ctrlHwnd_.load(std::memory_order_acquire)) PostMessageW(h, WM_APP_DRAIN_UI, 0, 0);
+        }
     }
 
     void drainUiEvents() {
@@ -268,6 +323,11 @@ private:
             popup_.setSpeaking(gen, speaking);
             mainWnd_.setSpeaking(gen, speaking);
         };
+        cbs.onCaptionUpdated = [this]() {
+            if (captionWnd_.isVisible()) {
+                captionWnd_.applySnapshot(services_.caption().snapshot());
+            }
+        };
         for (auto& ev : batch) {
             services_.dispatchUiEvent(std::move(ev), cfg_, cbs);
         }
@@ -288,6 +348,7 @@ private:
         cbs.onRegionCommit = [this](const RectI& rect) { triggerParagraphRegion(rect); };
         cbs.onRegionCancel = [this]() { regionOverlay_.hideImmediate(); };
         cbs.onSnipStart = [this]() { startRegionSnipMode(); };
+        cbs.onCaptionToggle = [this]() { toggleLiveCaption(); };
         for (const auto& ev : batch) {
             services_.dispatchHookEvent(ev, cfg_, cbs);
         }
@@ -317,7 +378,10 @@ private:
             hInst_, owner, cfg_, &services_.modelMgr(),
             [this, activeModels](const AppConfig& c) { applyNewConfig(c); activeModels->update(c); },
             [this, activeModels](const InstalledModel& m) {
-                if (activeModels->matches(m)) services_.localRuntime().stopManagedLlama();
+                if (activeModels->matches(m)) {
+                    services_.caption().shutdownBlocking();
+                    services_.localRuntime().stopManagedLlama();
+                }
             },
             &services_.dictDownloader(),
             [this]() { openOnboarding(); },
@@ -348,6 +412,7 @@ private:
         settings_.close();
         settings_.waitForBackgroundTasks();
         mainWnd_.destroy();
+        captionWnd_.destroy();
         regionOverlay_.destroy();
         wordHighlight_.destroy();
         popup_.destroy();
@@ -388,6 +453,11 @@ private:
                                   (newCfg.ttsAccent != cfg_.ttsAccent);
         const bool aiChanged = (newCfg.ai != cfg_.ai);
         const bool langChanged = (newCfg.uiLanguage != cfg_.uiLanguage);
+        const bool captionBackendChanged = aiChanged || langChanged ||
+                                           (newCfg.targetLanguage != cfg_.targetLanguage) ||
+                                           (newCfg.sourceLanguages != cfg_.sourceLanguages) ||
+                                           (newCfg.captionSource != cfg_.captionSource) ||
+                                           (newCfg.captionDisplayMode != cfg_.captionDisplayMode);
         const bool startupChanged = (newCfg.launchAtStartup != cfg_.launchAtStartup);
         const bool historyChanged = (newCfg.historyEnabled != cfg_.historyEnabled);
         cfg_ = newCfg;
@@ -397,7 +467,9 @@ private:
         if (!cfg_.highlightPickedWord) wordHighlight_.hideImmediate();
         tts_.updateConfig(cfg_.ttsAccent, cfg_.ttsVoiceHint);
         tts_.updateCloudConfig(TtsCloudConfig::fromAppConfig(cfg_));
-        tray_.updateTooltip(cfg_);
+        tray_.updateTooltip(cfg_, captionWnd_.isVisible());
+        captionWnd_.applyConfig(cfg_);
+        if (captionBackendChanged && services_.caption().isActive()) services_.caption().updateConfig(cfg_);
         if (langChanged || aiChanged) {
             auto st = aiChanged ? formatLocalizedAiStatus(cfg_) : services_.formatCurrentAiStatus(cfg_);
             mainWnd_.setAiServerStatus(st.text, st.ready);
@@ -426,6 +498,7 @@ private:
         popup_.handleDisplayOrDpiChange();
         wordHighlight_.handleDisplayOrDpiChange();
         regionOverlay_.handleDisplayOrDpiChange();
+        captionWnd_.handleDisplayOrDpiChange();
         hotkeys_.resetAndReinstall();
         services_.tryRecoverUnexpectedLlamaDeath(cfg_, [this](const std::string& text, bool ready) {
             mainWnd_.setAiServerStatus(text, ready);
@@ -444,6 +517,51 @@ private:
         regionOverlay_.startSnipMode(resolveUiLanguage(cfg_.uiLanguage), ui::resolveDarkTheme(cfg_.theme));
     }
 
+    void persistConfigAsync() {
+        if (isQaMode_) return;
+        AppConfig cfgToSave = cfg_;
+        std::wstring cfgPath = configPath_;
+        services_.bgWorker().submit([cfgPath, cfgToSave](const std::atomic<bool>&) {
+            saveConfig(cfgPath, cfgToSave);
+        });
+    }
+
+    void ensureOverlaysAboveCaption() {
+        if (wordHighlight_.isVisible() && wordHighlight_.hwnd()) {
+            SetWindowPos(wordHighlight_.hwnd(), HWND_TOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
+        }
+        if (popup_.isVisible() && popup_.hwnd()) {
+            SetWindowPos(popup_.hwnd(), HWND_TOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
+        }
+    }
+
+    void syncLiveCaptionIndicators() {
+        const bool active = captionWnd_.isVisible();
+        mainWnd_.setLiveCaptionActive(active);
+        tray_.updateTooltip(cfg_, active);
+    }
+
+    void startLiveCaption() {
+        if (captionWnd_.isVisible()) return;
+        services_.caption().start(cfg_);
+        captionWnd_.show(cfg_, services_.caption().snapshot());
+        syncLiveCaptionIndicators();
+    }
+
+    void stopLiveCaption() {
+        if (!captionWnd_.isVisible() && !services_.caption().isActive()) return;
+        captionWnd_.hide();
+        services_.caption().stopAsync();
+        syncLiveCaptionIndicators();
+    }
+
+    void toggleLiveCaption() {
+        if (captionWnd_.isVisible()) stopLiveCaption();
+        else startLiveCaption();
+    }
+
     static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         HoverDictApp* self = nullptr;
         if (msg == WM_NCCREATE) {
@@ -459,7 +577,7 @@ private:
     LRESULT handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         if (wmTaskbarCreated_ != 0 && msg == wmTaskbarCreated_) {
             tray_.readdAfterExplorerRestart();
-            tray_.updateTooltip(cfg_);
+            tray_.updateTooltip(cfg_, captionWnd_.isVisible());
             return 0;
         }
 
@@ -470,6 +588,7 @@ private:
                 popup_.handleDisplayOrDpiChange();
                 wordHighlight_.handleDisplayOrDpiChange();
                 regionOverlay_.handleDisplayOrDpiChange();
+                captionWnd_.handleDisplayOrDpiChange();
                 mainWnd_.handleDisplayOrThemeChange();
                 return 0;
 
@@ -532,15 +651,16 @@ private:
             case WM_APP_DRAIN_HOOKS:   drainHookEvents(); return 0;
 
             case WM_APP_TRAY:
-                if (lParam == WM_RBUTTONUP || lParam == WM_CONTEXTMENU) tray_.showContextMenu(cfg_);
+                if (lParam == WM_RBUTTONUP || lParam == WM_CONTEXTMENU) tray_.showContextMenu(cfg_, captionWnd_.isVisible());
                 else if (lParam == WM_LBUTTONUP || lParam == WM_LBUTTONDBLCLK) mainWnd_.showAndFocus();
                 return 0;
 
             case WM_COMMAND:
                 switch (LOWORD(wParam)) {
-                    case IDM_TRAY_OPEN_MAIN:       mainWnd_.showAndFocus(); break;
-                    case IDM_TRAY_TOGGLE_ENABLED:  cfg_.enabled = !cfg_.enabled; applyNewConfig(cfg_); break;
-                    case IDM_TRAY_TOGGLE_AUTOREAD: cfg_.autoReadOnHover = !cfg_.autoReadOnHover; applyNewConfig(cfg_); break;
+                    case IDM_TRAY_OPEN_MAIN:        mainWnd_.showAndFocus(); break;
+                    case IDM_TRAY_TOGGLE_ENABLED:   cfg_.enabled = !cfg_.enabled; applyNewConfig(cfg_); break;
+                    case IDM_TRAY_TOGGLE_AUTOREAD:  cfg_.autoReadOnHover = !cfg_.autoReadOnHover; applyNewConfig(cfg_); break;
+                    case IDM_TRAY_LIVE_CAPTION:     toggleLiveCaption(); break;
                     case IDM_TRAY_TRANSLATE_REGION: startRegionSnipMode(); break;
                     case IDM_TRAY_IMPORT_DICT: {
                         HWND owner = mainWnd_.isVisible() ? mainWnd_.hwnd() : ctrlHwnd_.load(std::memory_order_acquire);
@@ -592,6 +712,7 @@ private:
     PopupWindow popup_;
     WordHighlightOverlay wordHighlight_;
     RegionSelectionOverlay regionOverlay_;
+    CaptionWindow captionWnd_;
     MainWindow mainWnd_;
     HotkeyMonitor hotkeys_;
     TrayIcon tray_;

@@ -90,6 +90,16 @@ void visitAppScalarFields(Cfg& c, const F& f) {
     f.field("launch_at_startup", c.launchAtStartup);
     f.field("start_minimized", c.startMinimized);
     f.field("auto_check_updates", c.autoCheckUpdates);
+    f.enumField("caption_source", c.captionSource, { "system", "mic", "both" });
+    f.enumField("caption_display_mode", c.captionDisplayMode, { "orig", "trans", "bilingual" });
+    f.field("caption_font_size", c.captionFontSize, 13, 34);
+    f.field("caption_pos_x", c.captionPosX, -100000, 100000);
+    f.field("caption_pos_y", c.captionPosY, -100000, 100000);
+    f.field("caption_width", c.captionWidth, 360, 1600);
+    f.field("caption_height", c.captionHeight, 84, 680);
+    f.field("caption_transparent", c.captionTransparent);
+    f.enumField("caption_trans_font_color", c.captionTransFontColor, { "white", "yellow", "cyan", "green" });
+    f.enumField("caption_trans_bg_style", c.captionTransBgStyle, { "outline", "pill", "shadow" });
 }
 
 template <typename Ai, typename F>
@@ -99,6 +109,7 @@ void visitAiScalarFields(Ai& a, const F& f) {
     f.field("vision_enabled", a.visionEnabled);
     f.field("active_vision_model_id", a.activeVisionModelId);
     f.field("active_translate_model_id", a.activeTranslateModelId);
+    f.field("active_speech_model_id", a.activeSpeechModelId);
     f.field("translate_is_dedicated_mt", a.translateIsDedicatedMt);
     f.field("endpoint", a.endpoint);
     f.field("model", a.model);
@@ -263,6 +274,7 @@ bool loadConfig(const std::wstring& path, AppConfig& cfg) {
     readVkArray(root, "shortcut", cfg.shortcutVks, false);
     readVkArray(root, "paragraph_drag_trigger", cfg.paragraphDragVks, true);
     readVkArray(root, "paragraph_shortcut", cfg.paragraphShortcutVks, true);
+    readVkArray(root, "caption_shortcut", cfg.captionShortcutVks, true);
 
     // Legacy config.json without onboarding_completed -> don't interrupt existing users
     cfg.onboardingCompleted = root.get("onboarding_completed").asBool(true);
@@ -340,6 +352,7 @@ bool saveConfig(const std::wstring& path, const AppConfig& cfg) {
     root["shortcut"] = makeVkArray(cfg.shortcutVks);
     root["paragraph_drag_trigger"] = makeVkArray(cfg.paragraphDragVks);
     root["paragraph_shortcut"] = makeVkArray(cfg.paragraphShortcutVks);
+    root["caption_shortcut"] = makeVkArray(cfg.captionShortcutVks);
     root["onboarding_completed"] = cfg.onboardingCompleted;
     root["onboarding_step"] = cfg.onboardingCompleted ? 0 : std::clamp(cfg.onboardingStep, 0, 3);
     root["history_enabled"] = cfg.historyEnabled;

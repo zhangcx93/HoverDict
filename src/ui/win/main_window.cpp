@@ -24,6 +24,7 @@ constexpr int IDC_MAIN_SEARCH_EDIT = 5001;
 constexpr UINT_PTR kTipIdSettings = 1;
 constexpr UINT_PTR kTipIdHoverPill = 2;
 constexpr UINT_PTR kTipIdSnipTop = 3;
+constexpr UINT_PTR kTipIdLiveCaptionTop = 4;
 constexpr UINT kCtxCmdRemove = 6101;
 constexpr UINT kCtxCmdClear = 6102;
 constexpr UINT_PTR kTimerCopiedToast = 7101;
@@ -78,6 +79,10 @@ void MainWindow::updateTooltips() {
     upsertTooltipRect(kTipIdSettings, settingsBtnRect_, trW(uiLang, StrId::Settings).c_str());
     if (!snipBtnRect_.empty()) {
         upsertTooltipRect(kTipIdSnipTop, snipBtnRect_, trW(uiLang, StrId::MainSnipRegion).c_str());
+    }
+    if (!captionBtnRect_.empty()) {
+        upsertTooltipRect(kTipIdLiveCaptionTop, captionBtnRect_,
+                          trW(uiLang, liveCaptionActive_ ? StrId::MainLiveCaptionActive : StrId::MainLiveCaption).c_str());
     }
     upsertTooltipRect(kTipIdHoverPill, hoverPillRect_,
                       trW(uiLang, cfg_.enabled ? StrId::MainTipHoverActive : StrId::MainTipHoverPaused).c_str());
@@ -299,6 +304,13 @@ void MainWindow::updateConfig(const AppConfig& cfg, size_t totalDictEntries) {
 void MainWindow::setAiServerStatus(const std::string& statusText, bool ready) {
     aiStatusText_ = statusText;
     aiReady_ = ready;
+    if (hwnd_ && IsWindowVisible(hwnd_)) InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void MainWindow::setLiveCaptionActive(bool active) {
+    if (liveCaptionActive_ == active) return;
+    liveCaptionActive_ = active;
+    updateTooltips();
     if (hwnd_ && IsWindowVisible(hwnd_)) InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
@@ -552,8 +564,9 @@ void MainWindow::hitTest(float x, float y, int& outCtrl, int& outPillIdx, bool& 
         { &clearBtnRect_,      CtrlClearSearch, !searchText_.empty() },
         { &translateBtnRect_,  CtrlSubmit,      true },
         { &hoverPillRect_,     CtrlHoverPill,   true },
-        { &settingsBtnRect_,   CtrlSettings,    true },
-        { &snipBtnRect_,       CtrlSnipTop,     !snipBtnRect_.empty() },
+        { &settingsBtnRect_,   CtrlSettings,        true },
+        { &snipBtnRect_,       CtrlSnipTop,         !snipBtnRect_.empty() },
+        { &captionBtnRect_,    CtrlLiveCaptionTop,  !captionBtnRect_.empty() },
     };
     for (const auto& h : headerHits) {
         if (h.enabled && h.rect->contains(x, y)) { outCtrl = h.ctrl; return; }
@@ -677,8 +690,10 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         if (chrome_.handleMessage(hwnd_, msg, wParam, lParam, dpiScale_,
                                   [this](float x, float y) {
-                                      return hoverPillRect_.contains(x, y) || settingsBtnRect_.contains(x, y) ||
-                                             (!snipBtnRect_.empty() && snipBtnRect_.contains(x, y));
+                                      int ctrl = CtrlNone, pill = -1, encSpk = -1;
+                                      bool pillDel = false;
+                                      hitTest(x, y, ctrl, pill, pillDel, encSpk);
+                                      return ctrl != CtrlNone;
                                   },
                                   chromeRes)) {
             return chromeRes;
@@ -909,6 +924,7 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             else if (ctrl == CtrlHoverPill) { if (cbs_.onToggleHoverEnabled) cbs_.onToggleHoverEnabled(); }
             else if (ctrl == CtrlSettings) { if (cbs_.onOpenSettings) cbs_.onOpenSettings(); }
             else if (ctrl == CtrlSnipTop) { if (cbs_.onStartSnip) cbs_.onStartSnip(); }
+            else if (ctrl == CtrlLiveCaptionTop) { if (cbs_.onToggleLiveCaption) cbs_.onToggleLiveCaption(); }
             else if (ctrl == CtrlSetupGuide) { if (cbs_.onOpenOnboarding) cbs_.onOpenOnboarding(); }
             else if (ctrl == CtrlGenerateAi) requestOnDemandAi();
             else if (ctrl == CtrlWordSpeaker && cbs_.onSpeak) {

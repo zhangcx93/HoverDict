@@ -23,6 +23,7 @@
 #include <vector>
 
 static NSToolbarItemIdentifier const kTbHoverToggle = @"hoverdict.tb.hover";
+static NSToolbarItemIdentifier const kTbLiveCaption = @"hoverdict.tb.livecaption";
 static NSToolbarItemIdentifier const kTbSnip        = @"hoverdict.tb.snip";
 static NSToolbarItemIdentifier const kTbSettings    = @"hoverdict.tb.settings";
 
@@ -1252,6 +1253,7 @@ struct MacHistoryPillEntry {
 @property (nonatomic, assign) hoverdict::MacMainWindow::Impl* owner;
 - (void)onLookupAction:(id)sender;
 - (void)onHoverToggleAction:(id)sender;
+- (void)onLiveCaptionAction:(id)sender;
 - (void)onSnipAction:(id)sender;
 - (void)onSettingsAction:(id)sender;
 - (void)onOnboardingAction:(id)sender;
@@ -1270,8 +1272,10 @@ struct MacMainWindow::Impl {
     // Unified Liquid Glass toolbar items
     NSToolbar* toolbar = nil;
     NSToolbarItem* hoverToggleItem = nil;
+    NSToolbarItem* liveCaptionItem = nil;
     NSToolbarItem* snipItem = nil;
     NSToolbarItem* settingsItem = nil;
+    bool liveCaptionActive = false;
 
     // Permissions / setup banner
     NSBox* bannerBox = nil;
@@ -1650,6 +1654,12 @@ struct MacMainWindow::Impl {
             hoverToggleItem.toolTip = macui::nsFromUtf8(hoverTip);
             hoverToggleItem.image = macui::symbolImage(cfg.enabled ? @"cursorarrow.rays" : @"pause.circle",
                                                        macui::nsFromUtf8(hoverShort));
+        }
+        if (liveCaptionItem) {
+            NSString* t = macui::nsFromUtf8(trUtf8(lang, liveCaptionActive ? StrId::MainLiveCaptionActive : StrId::MainLiveCaption));
+            liveCaptionItem.label = t;
+            liveCaptionItem.toolTip = t;
+            liveCaptionItem.image = macui::symbolImage(liveCaptionActive ? @"captions.bubble.fill" : @"captions.bubble", t);
         }
         if (snipItem) {
             NSString* t = macui::nsFromUtf8(trUtf8(lang, StrId::MainSnipRegion));
@@ -2545,6 +2555,11 @@ struct MacMainWindow::Impl {
     if (self.owner && self.owner->cbs.onToggleHoverEnabled) self.owner->cbs.onToggleHoverEnabled();
 }
 
+- (void)onLiveCaptionAction:(id)sender {
+    (void)sender;
+    if (self.owner && self.owner->cbs.onToggleLiveCaption) self.owner->cbs.onToggleLiveCaption();
+}
+
 - (void)onSnipAction:(id)sender {
     (void)sender;
     if (self.owner && self.owner->cbs.onStartSnip) self.owner->cbs.onStartSnip();
@@ -2604,7 +2619,7 @@ struct MacMainWindow::Impl {
 
 - (NSArray<NSToolbarItemIdentifier>*)toolbarDefaultItemIdentifiers:(NSToolbar*)toolbar {
     (void)toolbar;
-    return @[ NSToolbarFlexibleSpaceItemIdentifier, kTbHoverToggle, kTbSnip, kTbSettings ];
+    return @[ NSToolbarFlexibleSpaceItemIdentifier, kTbHoverToggle, kTbLiveCaption, kTbSnip, kTbSettings ];
 }
 
 - (NSArray<NSToolbarItemIdentifier>*)toolbarAllowedItemIdentifiers:(NSToolbar*)toolbar {
@@ -2623,6 +2638,15 @@ willBeInsertedIntoToolbar:(BOOL)flag {
         item.action = @selector(onHoverToggleAction:);
         item.image = hoverdict::macui::symbolImage(@"cursorarrow.rays");
         self.owner->hoverToggleItem = item;
+        return item;
+    }
+    if ([itemIdentifier isEqualToString:kTbLiveCaption]) {
+        NSToolbarItem* item = [[NSToolbarItem alloc] initWithItemIdentifier:itemIdentifier];
+        item.bordered = YES;
+        item.target = self;
+        item.action = @selector(onLiveCaptionAction:);
+        item.image = hoverdict::macui::symbolImage(@"captions.bubble");
+        self.owner->liveCaptionItem = item;
         return item;
     }
     if ([itemIdentifier isEqualToString:kTbSnip]) {
@@ -2797,6 +2821,14 @@ void MacMainWindow::onTtsStateChanged(uint64_t gen, bool speaking) {
         @autoreleasepool {
             if (impl_->window) impl_->syncSpeakerVisuals();
         }
+    }
+}
+
+void MacMainWindow::setLiveCaptionActive(bool active) {
+    if (impl_->liveCaptionActive == active) return;
+    impl_->liveCaptionActive = active;
+    @autoreleasepool {
+        if (impl_->window) impl_->refreshUiLabels();
     }
 }
 

@@ -57,7 +57,8 @@ bool containsAnySubstr(const std::string& s, const char* const* keys, size_t n) 
     return false;
 }
 
-double defaultTemperatureForSchema(AiJsonSchemaKind schema) {
+double defaultTemperatureForSchema(AiJsonSchemaKind schema, bool hasAudio = false) {
+    if (hasAudio) return 0.05;
     if (schema == AiJsonSchemaKind::None) return 0.3;
     return (schema == AiJsonSchemaKind::WordAlign) ? 0.0 : 0.1;
 }
@@ -668,7 +669,17 @@ JsonValue buildGeminiNativePayload(const ChatCallRequest& req,
     }
 
     JsonValue userParts = JsonValue::array();
-    { JsonValue tp = JsonValue::object(); tp["text"] = req.userText; userParts.push_back(std::move(tp)); }
+    const bool hasAud = (req.audioBytes && !req.audioBytes->empty());
+    if (hasAud) {
+        JsonValue id = JsonValue::object();
+        id["mimeType"] = (req.audioMimeType && req.audioMimeType[0] != '\0') ? req.audioMimeType : "audio/wav";
+        id["data"] = base64Encode(req.audioBytes->data(), req.audioBytes->size());
+        JsonValue ap = JsonValue::object(); ap["inlineData"] = std::move(id);
+        userParts.push_back(std::move(ap));
+    }
+    if (!req.userText.empty() || !hasAud) {
+        JsonValue tp = JsonValue::object(); tp["text"] = req.userText; userParts.push_back(std::move(tp));
+    }
     const bool hasImg = (req.jpegImage && !req.jpegImage->empty());
     if (hasImg) {
         JsonValue id = JsonValue::object();
@@ -684,7 +695,7 @@ JsonValue buildGeminiNativePayload(const ChatCallRequest& req,
     payload["contents"] = std::move(contents);
 
     JsonValue genCfg = JsonValue::object();
-    genCfg["temperature"] = defaultTemperatureForSchema(req.schema);
+    genCfg["temperature"] = defaultTemperatureForSchema(req.schema, hasAud);
 
     if (req.schema != AiJsonSchemaKind::None) {
         genCfg["responseMimeType"] = "application/json";
@@ -699,30 +710,24 @@ JsonValue buildGeminiNativePayload(const ChatCallRequest& req,
         std::string lowMd = toLowerAscii(trimAscii(req.model));
         if (lowMd.rfind("models/", 0) == 0) lowMd = lowMd.substr(7);
         if (lowMd.find("gemini-2.5-pro") != std::string::npos) {
-            JsonValue tc = JsonValue::object();
-            tc["thinkingBudget"] = 128;
+            JsonValue tc = JsonValue::object(); tc["thinkingBudget"] = 128;
             genCfg["thinkingConfig"] = std::move(tc);
             thinkingActive = true;
         } else if (lowMd.find("gemini-2.5-") != std::string::npos) {
-            JsonValue tc = JsonValue::object();
-            tc["thinkingBudget"] = 0;
+            JsonValue tc = JsonValue::object(); tc["thinkingBudget"] = 0;
             genCfg["thinkingConfig"] = std::move(tc);
         } else if (lowMd.find("gemini-3") != std::string::npos ||
                    lowMd.find("gemini-4") != std::string::npos ||
                    lowMd.find("gemini-flash") != std::string::npos ||
                    lowMd.find("gemini-omni") != std::string::npos) {
-            const bool isBudgetZeroFlash = !preferLowThinking &&
-                lowMd.find("-pro") == std::string::npos &&
-                (lowMd.find("gemini-3.7") != std::string::npos ||
-                 lowMd.find("gemini-3.8") != std::string::npos ||
+            const bool isBudgetZeroFlash = !preferLowThinking && lowMd.find("-pro") == std::string::npos &&
+                (lowMd.find("gemini-3.7") != std::string::npos || lowMd.find("gemini-3.8") != std::string::npos ||
                  lowMd.find("gemini-flash-latest") != std::string::npos);
-            const bool needsLow = preferLowThinking ||
-                lowMd.find("gemini-4") != std::string::npos ||
-                lowMd.find("-pro") != std::string::npos;
+            const bool needsLow = preferLowThinking || lowMd.find("gemini-4") != std::string::npos ||
+                                  lowMd.find("-pro") != std::string::npos;
             JsonValue tc = JsonValue::object();
             if (isBudgetZeroFlash) {
-                // Gemini 3.7/3.8 Flash reject MINIMAL (HTTP 400) while LOW can burn 300+ hidden thought tokens.
-                // thinkingBudget=0 disables thinking cleanly; 4xx auto-downgrades to LOW if a variant rejects it.
+                // Gemini 3.7/3.8 Flash reject MINIMAL (HTTP 400); thinkingBudget=0 disables thinking cleanly.
                 tc["thinkingBudget"] = 0;
             } else {
                 tc["thinkingLevel"] = needsLow ? "LOW" : "MINIMAL";
@@ -768,6 +773,7 @@ JsonValue buildOpenAiCompatiblePayload(const ChatCallRequest& req,
 
     const bool isOaiNonMinimalReasoning = isOaiReasoning &&
         !(lowMd.rfind("gpt-5", 0) == 0 || lowMd.find("/gpt-5") != std::string::npos);
+    const bool attachAud = (!isDeepSeek && req.audioBytes && !req.audioBytes->empty());
     if (isOaiReasoning) {
         // OpenAI GPT-5 / o-series expect max_completion_tokens (includes hidden reasoning tokens) and default temperature.
         payload["max_completion_tokens"] = isOaiNonMinimalReasoning
@@ -775,7 +781,7 @@ JsonValue buildOpenAiCompatiblePayload(const ChatCallRequest& req,
     } else if (isDeepSeekReasoner) {
         payload["max_tokens"] = std::max(effMaxTok, 1024);
     } else {
-        payload["temperature"] = defaultTemperatureForSchema(req.schema);
+        payload["temperature"] = defaultTemperatureForSchema(req.schema, attachAud);
         payload["max_tokens"] = effMaxTok;
     }
 
@@ -803,22 +809,28 @@ JsonValue buildOpenAiCompatiblePayload(const ChatCallRequest& req,
     JsonValue messages = JsonValue::array();
     if (!req.systemPrompt.empty()) messages.push_back(makeChatMessage("system", JsonValue(req.systemPrompt)));
 
-    // DeepSeek chat/reasoner endpoints are text-only and reject image_url parts with HTTP 400.
+    // DeepSeek chat/reasoner endpoints are text-only and reject image_url / input_audio parts with HTTP 400.
     const bool attachImg = (!isDeepSeek && req.jpegImage && !req.jpegImage->empty());
-    if (attachImg) {
+    if (attachImg || attachAud) {
         JsonValue parts = JsonValue::array();
-        JsonValue textPart = JsonValue::object();
-        textPart["type"] = "text";
-        textPart["text"] = req.userText;
-        parts.push_back(std::move(textPart));
-
-        JsonValue imgUrl = JsonValue::object();
-        imgUrl["url"] = "data:image/jpeg;base64," + base64Encode(req.jpegImage->data(), req.jpegImage->size());
-        if (req.imageDetail && req.imageDetail[0] != '\0') imgUrl["detail"] = req.imageDetail;
-        JsonValue imgPart = JsonValue::object();
-        imgPart["type"] = "image_url";
-        imgPart["image_url"] = std::move(imgUrl);
-        parts.push_back(std::move(imgPart));
+        if (attachAud) {
+            JsonValue audObj = JsonValue::object();
+            audObj["data"] = base64Encode(req.audioBytes->data(), req.audioBytes->size());
+            audObj["format"] = (req.audioFormatTag && req.audioFormatTag[0] != '\0') ? req.audioFormatTag : "wav";
+            JsonValue audPart = JsonValue::object(); audPart["type"] = "input_audio"; audPart["input_audio"] = std::move(audObj);
+            parts.push_back(std::move(audPart));
+        }
+        if (!req.userText.empty() || !attachAud) {
+            JsonValue textPart = JsonValue::object(); textPart["type"] = "text"; textPart["text"] = req.userText;
+            parts.push_back(std::move(textPart));
+        }
+        if (attachImg) {
+            JsonValue imgUrl = JsonValue::object();
+            imgUrl["url"] = "data:image/jpeg;base64," + base64Encode(req.jpegImage->data(), req.jpegImage->size());
+            if (req.imageDetail && req.imageDetail[0] != '\0') imgUrl["detail"] = req.imageDetail;
+            JsonValue imgPart = JsonValue::object(); imgPart["type"] = "image_url"; imgPart["image_url"] = std::move(imgUrl);
+            parts.push_back(std::move(imgPart));
+        }
         messages.push_back(makeChatMessage("user", std::move(parts)));
     } else {
         messages.push_back(makeChatMessage("user", JsonValue(req.userText)));
@@ -827,22 +839,12 @@ JsonValue buildOpenAiCompatiblePayload(const ChatCallRequest& req,
     return payload;
 }
 
-JsonValue buildOllamaNativePayload(const ChatCallRequest& req,
-                                   bool stream,
-                                   bool includeThink,
-                                   const char* thinkLevel,
-                                   bool omitJsonSchema,
-                                   bool omitResponseFormat,
-                                   int minNumPredict) {
+JsonValue buildOllamaNativePayload(const ChatCallRequest& req, bool stream, bool includeThink, const char* thinkLevel,
+                                   bool omitJsonSchema, bool omitResponseFormat, int minNumPredict) {
     JsonValue payload = JsonValue::object();
     payload["model"] = req.model;
     payload["stream"] = stream;
-
-    if (includeThink) {
-        if (thinkLevel && thinkLevel[0] != '\0') payload["think"] = thinkLevel;
-        else payload["think"] = false;
-    }
-
+    if (includeThink) payload["think"] = (thinkLevel && thinkLevel[0] != '\0') ? JsonValue(thinkLevel) : JsonValue(false);
     if (!stream && req.schema != AiJsonSchemaKind::None && !omitResponseFormat) {
         if (!omitJsonSchema && req.schema != AiJsonSchemaKind::GenericJson) {
             JsonValue schemaObj = buildStructuredSchema(req.schema, false);
@@ -851,7 +853,6 @@ JsonValue buildOllamaNativePayload(const ChatCallRequest& req,
             payload["format"] = "json";
         }
     }
-
     JsonValue opts = JsonValue::object();
     opts["temperature"] = defaultTemperatureForSchema(req.schema);
     opts["num_predict"] = std::max(req.maxTokens, minNumPredict);
@@ -861,8 +862,7 @@ JsonValue buildOllamaNativePayload(const ChatCallRequest& req,
     if (!req.systemPrompt.empty()) messages.push_back(makeChatMessage("system", JsonValue(req.systemPrompt)));
     JsonValue userMsg = makeChatMessage("user", JsonValue(req.userText));
     if (req.jpegImage && !req.jpegImage->empty()) {
-        JsonValue imgs = JsonValue::array();
-        imgs.push_back(base64Encode(req.jpegImage->data(), req.jpegImage->size()));
+        JsonValue imgs = JsonValue::array(); imgs.push_back(base64Encode(req.jpegImage->data(), req.jpegImage->size()));
         userMsg["images"] = std::move(imgs);
     }
     messages.push_back(std::move(userMsg));

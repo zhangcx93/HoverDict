@@ -91,3 +91,5 @@ void testTouchpadGestureAndCapabilities();
 void testStreamingSseAndThinkFilter();
 void testLookupHistoryAndFullExpandModel();
 void testSmartCloudPipelineAndTts();
+void testLiveCaptionPipelineAndLayout();
+void testRealtimeStreamingCaptionPipeline();

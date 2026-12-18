@@ -67,7 +67,8 @@ class LoopbackMockServer {
 public:
     using Handler = std::function<MockHttpResponse(const MockHttpRequest&)>;
 
-    explicit LoopbackMockServer(bool ipv6 = false) : ipv6_(ipv6) {}
+    explicit LoopbackMockServer(bool ipv6 = false, bool concurrent = false)
+        : ipv6_(ipv6), concurrent_(concurrent) {}
     ~LoopbackMockServer() { stop(); }
 
     bool start(Handler h) {
@@ -125,6 +126,10 @@ public:
             listenSock_ = kInvalidSocket;
         }
         if (thread_.joinable()) thread_.join();
+        for (auto& ct : clientThreads_) {
+            if (ct.joinable()) ct.join();
+        }
+        clientThreads_.clear();
     }
 
     int port() const { return port_; }
@@ -238,10 +243,11 @@ private:
                 oss << "HTTP/1.1 " << resp.status << " " << reason << "\r\n"
                     << "Content-Type: " << resp.contentType << "\r\n"
                     << "Content-Length: " << resp.body.size() << "\r\n"
-                    << "Connection: keep-alive\r\n\r\n"
+                    << "Connection: " << (concurrent_ ? "close" : "keep-alive") << "\r\n\r\n"
                     << resp.body;
                 std::string raw = oss.str();
                 if (!sendAll(cli, raw.data(), raw.size())) break;
+                if (concurrent_) break;
             }
         }
         closeTestSocket(cli);
@@ -263,22 +269,29 @@ private:
             if (r <= 0) continue;
             TestSocket cli = accept(listenSock_, nullptr, nullptr);
             if (cli == kInvalidSocket) break;
-            handleClient(cli);
+            if (concurrent_) {
+                clientThreads_.emplace_back([this, cli]() { handleClient(cli); });
+            } else {
+                handleClient(cli);
+            }
         }
     }
 
     bool ipv6_ = false;
+    bool concurrent_ = false;
     TestSocket listenSock_ = kInvalidSocket;
     int port_ = 0;
     std::atomic<bool> running_{ false };
     Handler handler_;
     std::thread thread_;
+    std::vector<std::thread> clientThreads_;
 };
 
 } // namespace
 
 void testOllamaLocalEndToEnd() {
     resetEndpointCapCacheForTests();
+    resetAdaptiveHedgeStateForTests();
     httpResetConnectionPool();
 
     // =========================================================================
@@ -1056,10 +1069,11 @@ void testOllamaLocalEndToEnd() {
         EXPECT_TRUE(getEndpointCapFlags(capKey).geminiPreferLowThinking);
         gemSrv.stop();
 
-        // 6c) Streaming Attempt-1 55% TTFB split leaves budget for Attempt 2 to recover from a hung node
+        // 6c) Streaming adaptive TTFB hedge recovers concurrently from a hung node without waiting for full timeout
         {
+            resetAdaptiveHedgeStateForTests();
             std::atomic<int> streamHits{ 0 };
-            LoopbackMockServer ttfbSrv(false);
+            LoopbackMockServer ttfbSrv(false, /*concurrent=*/true);
             bool startedTtfb = ttfbSrv.start([&](const MockHttpRequest& req) -> MockHttpResponse {
                 if (req.path == "/v1/chat/completions") {
                     int n = ++streamHits;
@@ -1067,10 +1081,12 @@ void testOllamaLocalEndToEnd() {
                     r.status = 200;
                     r.contentType = "text/event-stream";
                     if (n == 1) {
-                        r.delayBeforeHeadersMs = 3100; // Exceeds 55% of 5000ms (2750ms)
+                        r.delayBeforeHeadersMs = 3100; // Stalls well past adaptive hedge threshold (~1500ms)
                     }
                     r.streamChunks = {
-                        "data: {\"choices\":[{\"delta\":{\"content\":\"Recovered after TTFB stall\"}}]}\n\n",
+                        n == 1
+                            ? "data: {\"choices\":[{\"delta\":{\"content\":\"Stalled primary\"}}]}\n\n"
+                            : "data: {\"choices\":[{\"delta\":{\"content\":\"Recovered after TTFB stall\"}}]}\n\n",
                         "data: [DONE]\n\n"
                     };
                     return r;
@@ -1087,10 +1103,13 @@ void testOllamaLocalEndToEnd() {
             sreq.schema = AiJsonSchemaKind::None;
             sreq.allowLocalTransientRetry = true;
             std::string acc;
+            const uint64_t t0 = platform::monotonicMs();
             ChatCallResponse sres = executeChatCompletionStream(sreq, [&](const std::string& d) { acc += d; });
+            const uint64_t dt = platform::monotonicMs() - t0;
             EXPECT_TRUE(sres.ok);
             EXPECT_EQ(streamHits.load(), 2);
             EXPECT_EQ(acc, std::string("Recovered after TTFB stall"));
+            EXPECT_TRUE(dt < 2600);
             ttfbSrv.stop();
         }
 
@@ -1231,8 +1250,88 @@ void testOllamaLocalEndToEnd() {
             ttsSrv.stop();
             resetCloudTtsCapCacheForTests();
         }
+
+        // 6g) Adaptive Hedged TTFB: slow primary wins without false-kill, non-streaming hedge wins, 4xx never hedges
+        {
+            resetAdaptiveHedgeStateForTests();
+            std::atomic<int> raceHits{ 0 };
+            LoopbackMockServer raceSrv(false, /*concurrent=*/true);
+            bool startedRace = raceSrv.start([&](const MockHttpRequest& req) -> MockHttpResponse {
+                if (req.path == "/v1/chat/completions") {
+                    int n = ++raceHits;
+                    MockHttpResponse r;
+                    r.status = 200;
+                    if (req.body.find("\"stream\":true") != std::string::npos) {
+                        r.contentType = "text/event-stream";
+                        // Attempt 1 finishes shortly after hedge threshold (~1500ms); Attempt 2 is slower.
+                        r.delayBeforeHeadersMs = (n == 1) ? 1750 : 2500;
+                        r.streamChunks = {
+                            n == 1
+                                ? "data: {\"choices\":[{\"delta\":{\"content\":\"Primary finished first\"}}]}\n\n"
+                                : "data: {\"choices\":[{\"delta\":{\"content\":\"Slower hedge\"}}]}\n\n",
+                            "data: [DONE]\n\n"
+                        };
+                    } else if (req.body.find("non-stream-stall") != std::string::npos) {
+                        r.contentType = "application/json";
+                        r.delayBeforeHeadersMs = (n == 1) ? 3200 : 0;
+                        r.body = (n == 1)
+                            ? R"({"choices":[{"message":{"content":"primary-late"}}]})"
+                            : R"({"choices":[{"message":{"content":"hedge-fast"}}]})";
+                    } else {
+                        r.status = 400;
+                        r.contentType = "application/json";
+                        r.body = R"({"error":{"message":"API key not valid"}})";
+                    }
+                    return r;
+                }
+                return { 404, "text/plain", "not found" };
+            });
+            EXPECT_TRUE(startedRace);
+
+            // 6g-1) Slow-but-healthy primary completes after hedge launches -> primary wins, zero duplicate deltas
+            ChatCallRequest r1;
+            r1.endpoint = raceSrv.baseUrl() + "/v1/chat/completions";
+            r1.model = "cloud-fast";
+            r1.userText = "slow-primary";
+            r1.timeoutMs = 5000;
+            r1.schema = AiJsonSchemaKind::None;
+            r1.allowLocalTransientRetry = true;
+            std::string acc1;
+            const uint64_t t1 = platform::monotonicMs();
+            ChatCallResponse res1 = executeChatCompletionStream(r1, [&](const std::string& d) { acc1 += d; });
+            const uint64_t dt1 = platform::monotonicMs() - t1;
+            EXPECT_TRUE(res1.ok);
+            EXPECT_EQ(raceHits.load(), 2);
+            EXPECT_EQ(acc1, std::string("Primary finished first"));
+            EXPECT_TRUE(dt1 < 2700);
+
+            // 6g-2) Non-streaming POST hedge beats stalled primary
+            resetAdaptiveHedgeStateForTests();
+            raceHits.store(0);
+            ChatCallRequest r2 = r1;
+            r2.userText = "non-stream-stall";
+            const uint64_t t2 = platform::monotonicMs();
+            ChatCallResponse res2 = executeChatCompletion(r2);
+            const uint64_t dt2 = platform::monotonicMs() - t2;
+            EXPECT_TRUE(res2.ok);
+            EXPECT_EQ(raceHits.load(), 2);
+            EXPECT_EQ(res2.assistantText, std::string("hedge-fast"));
+            EXPECT_TRUE(dt2 < 2700);
+
+            // 6g-3) Immediate HTTP 400 auth error fails fast with zero hedge
+            resetAdaptiveHedgeStateForTests();
+            raceHits.store(0);
+            ChatCallRequest r3 = r1;
+            r3.userText = "bad-auth";
+            ChatCallResponse res3 = executeChatCompletion(r3);
+            EXPECT_TRUE(!res3.ok);
+            EXPECT_EQ(raceHits.load(), 1);
+
+            raceSrv.stop();
+        }
     }
 
     resetEndpointCapCacheForTests();
+    resetAdaptiveHedgeStateForTests();
     httpResetConnectionPool();
 }

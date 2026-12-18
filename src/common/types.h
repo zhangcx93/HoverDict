@@ -294,6 +294,7 @@ struct AiConfig {
     // Selected built-in local model IDs (empty translate ID = use vision model for both)
     std::string activeVisionModelId;
     std::string activeTranslateModelId;
+    std::string activeSpeechModelId;
     bool translateIsDedicatedMt = false;
 
     // Built-in / legacy primary endpoint (OpenAI-compatible /v1/chat/completions)
@@ -419,7 +420,7 @@ struct AiConfig {
     bool operator==(const AiConfig& o) const {
         auto tie = [](const AiConfig& c) {
             return std::tie(c.enabled, c.provider, c.mode, c.visionEnabled,
-                            c.activeVisionModelId, c.activeTranslateModelId, c.translateIsDedicatedMt,
+                            c.activeVisionModelId, c.activeTranslateModelId, c.activeSpeechModelId, c.translateIsDedicatedMt,
                             c.endpoint, c.model, c.apiKey,
                             c.translateEndpoint, c.translateModel, c.translateApiKey,
                             c.externalEndpoint, c.externalModel, c.externalApiKey,
@@ -459,6 +460,19 @@ struct AppConfig {
     // Keyboard snip shortcut (tap immediately with 0ms hold delay to enter crosshair box-select mode).
     // Default: Ctrl + Shift + Q. Empty = disabled.
     std::vector<int> paragraphShortcutVks = { 0x11, 0x10, 'Q' };
+
+    // Live Caption floating bar settings & toggle shortcut (default: Ctrl + Shift + F7; empty = disabled)
+    std::vector<int> captionShortcutVks = { 0x11, 0x10, 0x76 };
+    std::string captionSource = "system";       // "system", "mic", "both"
+    std::string captionDisplayMode = "bilingual"; // "orig", "trans", "bilingual"
+    int captionFontSize = 17;                   // Primary caption font size in DIPs (13..34)
+    int captionPosX = -100000;                  // -100000 = auto bottom-center on monitor
+    int captionPosY = -100000;
+    int captionWidth = 680;                     // Outer width in DIPs (360..1600)
+    int captionHeight = 156;                    // Outer height in DIPs (84..680)
+    bool captionTransparent = false;            // Fully transparent native-subtitle overlay mode
+    std::string captionTransFontColor = "white"; // "white", "yellow", "cyan", "green"
+    std::string captionTransBgStyle = "outline"; // "outline", "pill", "shadow"
 
     // Theme: "auto", "dark", "light"
     std::string theme = "auto";
@@ -526,6 +540,9 @@ struct AppConfig {
         auto tie = [](const AppConfig& c) {
             return std::tie(c.enabled, c.shortcutVks, c.holdMs, c.prefetchMode,
                             c.paragraphTranslateEnabled, c.paragraphDragVks, c.paragraphShortcutVks,
+                            c.captionShortcutVks, c.captionSource, c.captionDisplayMode,
+                            c.captionFontSize, c.captionPosX, c.captionPosY, c.captionWidth, c.captionHeight,
+                            c.captionTransparent, c.captionTransFontColor, c.captionTransBgStyle,
                             c.theme, c.popupWidth, c.popupMinHeight, c.popupMaxHeight,
                             c.autoDismissOnLeave, c.highlightPickedWord,
                             c.autoReadOnHover, c.ttsAccent, c.ttsVoiceHint,

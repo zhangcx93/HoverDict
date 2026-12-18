@@ -429,11 +429,11 @@ public:
     }
 
     bool openIsolated(const ParsedUrl& u, const wchar_t* verb, int resolveMs, int connectMs,
-                      int sendMs, int recvMs, std::string& outErr) {
+                      int sendMs, int recvMs, std::string& outErr, bool enableDecomp = false) {
         if (!state_.stepEvent || !state_.closedEvent) { outErr = "Event creation failed"; return false; }
         bool isLocal = isLoopbackHost(u.host);
         ProxySpec remoteProxy = isLocal ? ProxySpec{} : resolveRemoteProxySpec();
-        HINTERNET hSess = openWinHttpSession(isLocal, remoteProxy, true, false);
+        HINTERNET hSess = openWinHttpSession(isLocal, remoteProxy, !isLocal, enableDecomp);
         if (!hSess) { outErr = "WinHttpOpen failed"; return false; }
         auto sess = std::make_shared<PooledSession>(hSess);
         HINTERNET hConn = WinHttpConnect(hSess, u.host.c_str(), u.port, 0);
@@ -662,7 +662,8 @@ HttpResponse executeRequest(const wchar_t* verb, const std::string& url, const s
                             const std::string& bearerToken, int timeoutMs,
                             HttpStreamChunkFn onChunk, bool streamMode,
                             const std::atomic<bool>* cancelFlag,
-                            const std::string& extraHeadersUtf8 = "") {
+                            const std::string& extraHeadersUtf8 = "",
+                            bool isolatedConnection = false) {
     HttpResponse resp;
     if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) { resp.error = "Cancelled"; return resp; }
     ParsedUrl u = crackUrl(url);
@@ -671,7 +672,8 @@ HttpResponse executeRequest(const wchar_t* verb, const std::string& url, const s
     std::wstring headers = streamMode
         ? L"Accept: text/event-stream, application/json\r\n"
         : L"Accept: application/json\r\n";
-    if (body) headers += L"Content-Type: application/json; charset=utf-8\r\n";
+    const bool customContentType = toLowerAscii(extraHeadersUtf8).find("content-type:") != std::string::npos;
+    if (body && !customContentType) headers += L"Content-Type: application/json; charset=utf-8\r\n";
     if (!bearerToken.empty()) headers += L"Authorization: Bearer " + utf8ToWide(bearerToken) + L"\r\n";
     if (!extraHeadersUtf8.empty()) {
         std::wstring ex = utf8ToWide(extraHeadersUtf8);
@@ -689,8 +691,12 @@ HttpResponse executeRequest(const wchar_t* verb, const std::string& url, const s
 
     std::vector<char> chunk(streamMode ? 4096u : 8192u); // Declared BEFORE req so it outlives HANDLE_CLOSING
     AsyncWinHttpRequest req;
-    if (!req.openPooled(u, verb, std::min(effTimeout, 4000), std::min(effTimeout, 5000),
-                        transportBudgetMs, recvBudgetMs, resp.error)) {
+    const bool opened = isolatedConnection
+        ? req.openIsolated(u, verb, std::min(effTimeout, 4000), std::min(effTimeout, 5000),
+                           transportBudgetMs, recvBudgetMs, resp.error, /*enableDecomp=*/true)
+        : req.openPooled(u, verb, std::min(effTimeout, 4000), std::min(effTimeout, 5000),
+                         transportBudgetMs, recvBudgetMs, resp.error);
+    if (!opened) {
         return resp;
     }
 
@@ -699,6 +705,7 @@ HttpResponse executeRequest(const wchar_t* verb, const std::string& url, const s
     const uint64_t hdrDeadline = now0 + static_cast<uint64_t>(effTimeout);
     const uint64_t hardDeadline = now0 + maxTotalStreamMs;
     auto evictConnection = [&]() {
+        if (isolatedConnection) return;
         req.expireConnection();
         WinHttpPool::instance().invalidate(isLocal, u.host, u.port);
     };
@@ -751,16 +758,20 @@ void httpResetConnectionPool() {
 HttpResponse httpPostJson(const std::string& url, const std::string& jsonBody,
                           const std::string& bearerToken, int timeoutMs,
                           const std::atomic<bool>* cancelFlag,
-                          const std::string& extraHeadersUtf8) {
-    return executeRequest(L"POST", url, &jsonBody, bearerToken, timeoutMs, nullptr, false, cancelFlag, extraHeadersUtf8);
+                          const std::string& extraHeadersUtf8,
+                          bool isolatedConnection) {
+    return executeRequest(L"POST", url, &jsonBody, bearerToken, timeoutMs, nullptr, false, cancelFlag,
+                          extraHeadersUtf8, isolatedConnection);
 }
 
 HttpResponse httpPostJsonStream(const std::string& url, const std::string& jsonBody,
                                 const std::string& bearerToken, int timeoutMs,
                                 HttpStreamChunkFn onChunk,
                                 const std::atomic<bool>* cancelFlag,
-                                const std::string& extraHeadersUtf8) {
-    return executeRequest(L"POST", url, &jsonBody, bearerToken, timeoutMs, std::move(onChunk), true, cancelFlag, extraHeadersUtf8);
+                                const std::string& extraHeadersUtf8,
+                                bool isolatedConnection) {
+    return executeRequest(L"POST", url, &jsonBody, bearerToken, timeoutMs, std::move(onChunk), true, cancelFlag,
+                          extraHeadersUtf8, isolatedConnection);
 }
 
 HttpResponse httpGet(const std::string& url, const std::string& bearerToken,

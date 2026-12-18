@@ -24,7 +24,7 @@ public:
     DibBuffer(const DibBuffer&) = delete;
     DibBuffer& operator=(const DibBuffer&) = delete;
 
-    bool ensure(int wPx, int hPx);
+    bool ensure(int wPx, int hPx, bool allowOversize = false);
     void release();
 
     HDC dc() const { return dc_; }
@@ -32,6 +32,9 @@ public:
     void* bits() const { return bits_; }
     int width() const { return w_; }
     int height() const { return h_; }
+    int capacityWidth() const { return capW_; }
+    int capacityHeight() const { return capH_; }
+    size_t strideBytes() const { return static_cast<size_t>(capW_) * 4; }
     bool valid() const { return dc_ != nullptr && bmp_ != nullptr && bits_ != nullptr && w_ > 0 && h_ > 0; }
 
 private:
@@ -41,6 +44,8 @@ private:
     void* bits_ = nullptr;
     int w_ = 0;
     int h_ = 0;
+    int capW_ = 0;
+    int capH_ = 0;
 };
 
 // Shared DirectWrite typography cache indexed by (TextRole, TextWeight).
@@ -71,11 +76,12 @@ public:
     bool initMinimal(bool needDWrite = false);
     bool ensureRenderTarget();
     bool setUiLanguage(UiLang uiLang);
-    bool ensureBackBuffer(int wPx, int hPx) { return dib_.ensure(wPx, hPx); }
+    bool ensureBackBuffer(int wPx, int hPx, bool allowOversize = false) { return dib_.ensure(wPx, hPx, allowOversize); }
 
     bool beginDraw(int wPx, int hPx, float dpiScale,
                    bool layeredGrayscale = false,
-                   IDWriteRenderingParams* textParams = nullptr);
+                   IDWriteRenderingParams* textParams = nullptr,
+                   bool allowOversizeDib = false);
     bool endDrawAndBlit(HDC targetDc, int wPx, int hPx);
     bool endDrawToLayeredWindow(HWND hwnd, POINT ptDst, BYTE constAlpha);
 

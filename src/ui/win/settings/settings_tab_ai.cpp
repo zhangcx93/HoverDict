@@ -51,6 +51,8 @@ float SettingsWindow::layoutAiSetupTab(const LayoutMetrics& m, float y) {
             }
             addTarget(ACT_OPEN_VISION_DROP, aiLay_.fVisionPicker.control, false);
             addTarget(ACT_OPEN_TRANS_DROP, aiLay_.fTranslatePicker.control, false);
+            aiLay_.fSpeechPicker = ui::makeLabeledField(body.take(pickerFieldH), ui::kPickerTallH);
+            addTarget(ACT_OPEN_SPEECH_DROP, aiLay_.fSpeechPicker.control, false);
 
             // Model Library inset launcher row
             aiLay_.modelLibBox = body.take(62.0f);
@@ -194,6 +196,22 @@ void SettingsWindow::renderAiSetupTab(const ui::UiPainter& p, const LayoutMetric
         p.drawLabeledPicker(aiLay_.fTranslatePicker, trW(uiLang_, StrId::SetLblTranslateModel), tTitle, tSub,
                             isDropdownOpen(DropdownKind::TranslateModel), isTargetHovered(ACT_OPEN_TRANS_DROP));
 
+        const InstalledModel* sm = findInstalledById(selectedSpeechId_);
+        if (!sm) {
+            for (const auto& m : installedModels_) {
+                if (m.role == ModelRole::SpeechRecognition && (!sm || m.totalBytes > sm->totalBytes)) sm = &m;
+            }
+        }
+        std::wstring sTitle = sm
+            ? (selectedSpeechId_.empty() ? (trW(uiLang_, StrId::Auto) + L" (" + utf8ToWide(sm->displayName) + L")")
+                                         : utf8ToWide(sm->displayName))
+            : trW(uiLang_, StrId::SetPickerNoSpeech);
+        std::wstring sSub = sm
+            ? (utf8ToWide(formatBytesHuman(sm->totalBytes)) + L" \x00B7 " + trW(uiLang_, StrId::SetRoleSpeech))
+            : (trW(uiLang_, StrId::SetTabModelLibrary) + L" \x00B7 Qwen3-ASR 1.7B / 0.6B");
+        p.drawLabeledPicker(aiLay_.fSpeechPicker, trW(uiLang_, StrId::SetLblSpeechPicker), sTitle, sSub,
+                            isDropdownOpen(DropdownKind::SpeechModel), isTargetHovered(ACT_OPEN_SPEECH_DROP));
+
         // Model Library popup launcher row
         p.drawBox(aiLay_.modelLibBox, ui::kRadiusInset, p.br.inset.Get(), p.br.insetBorder.Get());
         {
@@ -300,6 +318,7 @@ bool SettingsWindow::handleAiSetupAction(const ClickTarget& ct) {
 
         case ACT_OPEN_VISION_DROP: openDropdown(DropdownKind::VisionModel, aiLay_.fVisionPicker.control); return true;
         case ACT_OPEN_TRANS_DROP:  openDropdown(DropdownKind::TranslateModel, aiLay_.fTranslatePicker.control); return true;
+        case ACT_OPEN_SPEECH_DROP: openDropdown(DropdownKind::SpeechModel, aiLay_.fSpeechPicker.control); return true;
 
         case ACT_TOGGLE_EXT_VISION:
         case ACT_TOGGLE_CLOUD_VISION:

@@ -47,6 +47,7 @@ enum ActionKind : int {
     ACT_SELECT_PROVIDER,
     ACT_OPEN_VISION_DROP,
     ACT_OPEN_TRANS_DROP,
+    ACT_OPEN_SPEECH_DROP,
     ACT_OPEN_MODEL_LIBRARY,
     ACT_BUILTIN_TEST,
     ACT_EXT_PRESET,
@@ -62,10 +63,13 @@ enum ActionKind : int {
     ACT_TOGGLE_PARA_ENABLED,
     ACT_PARA_DRAG_DROP,
     ACT_PARA_SHORTCUT_DROP,
+    ACT_CAPTION_SHORTCUT_DROP,
     ACT_UI_LANG_DROP,
     ACT_SOURCE_LANG_CHIP,
     ACT_TARGET_LANG_DROP,
     ACT_THEME_SEG,
+    ACT_CAP_TRANS_FONT_SEG,
+    ACT_CAP_TRANS_BG_SEG,
     ACT_TTS_ACCENT_SEG,
     ACT_TTS_PROVIDER_SEG,
     ACT_TOGGLE_HISTORY,
@@ -143,6 +147,17 @@ inline const std::vector<ShortcutPreset>& paraShortcutPresets() {
         { L"F8",               { KeyCode::F8 } },
         { L"F9",               { KeyCode::F9 } },
         { nullptr,             {} }
+    };
+    return kPresets;
+}
+
+inline const std::vector<ShortcutPreset>& captionShortcutPresets() {
+    static const std::vector<ShortcutPreset> kPresets = {
+        { L"Ctrl + Shift + F7", { KeyCode::Control, KeyCode::Shift, KeyCode::F7 } },
+        { L"Ctrl + Shift + F8", { KeyCode::Control, KeyCode::Shift, KeyCode::F8 } },
+        { L"Ctrl + Shift + F9", { KeyCode::Control, KeyCode::Shift, KeyCode::F9 } },
+        { L"Alt + Shift + F7",  { KeyCode::Alt, KeyCode::Shift, KeyCode::F7 } },
+        { nullptr,              {} }
     };
     return kPresets;
 }

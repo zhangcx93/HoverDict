@@ -481,6 +481,25 @@ public:
         return { sess, del };
     }
 
+    static Handle createIsolated(bool isLocal) {
+        HoverDictPoolDelegate* del = [[HoverDictPoolDelegate alloc] init];
+        NSURLSessionConfiguration* cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+        cfg.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+        cfg.URLCache = nil;
+        cfg.HTTPCookieStorage = nil;
+        cfg.HTTPMaximumConnectionsPerHost = 2;
+        cfg.timeoutIntervalForRequest = 60.0;
+        cfg.timeoutIntervalForResource = 300.0;
+        if (isLocal) {
+            cfg.connectionProxyDictionary = @{};
+        }
+        NSOperationQueue* q = [[NSOperationQueue alloc] init];
+        q.name = @"com.hoverdict.http.isolated";
+        q.maxConcurrentOperationCount = 1;
+        NSURLSession* sess = [NSURLSession sessionWithConfiguration:cfg delegate:del delegateQueue:q];
+        return { sess, del };
+    }
+
     void reset() {
         shouldRewriteMacLocalhostToV4(0, /*invalidateOnly=*/true);
         NSURLSession* oldLocal = nil;
@@ -514,7 +533,8 @@ HttpResponse executeRequest(const std::string& method,
                             HttpStreamChunkFn onChunk,
                             bool streamMode,
                             const std::atomic<bool>* cancelFlag,
-                            const std::string& extraHeadersUtf8) {
+                            const std::string& extraHeadersUtf8,
+                            bool isolatedConnection = false) {
     HttpResponse resp;
     if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) {
         resp.error = "Cancelled";
@@ -538,7 +558,9 @@ HttpResponse executeRequest(const std::string& method,
         ctx->cancelFlag = cancelFlag;
         ctx->lastActivityMs = platform::monotonicMs();
 
-        auto handle = MacHttpSessionPool::instance().acquire(isLocal);
+        auto handle = isolatedConnection
+            ? MacHttpSessionPool::createIsolated(isLocal)
+            : MacHttpSessionPool::instance().acquire(isLocal);
         NSURLSessionDataTask* task = [handle.session dataTaskWithRequest:req];
         [handle.delegate registerContext:ctx forTaskId:task.taskIdentifier];
         [task resume];
@@ -598,7 +620,9 @@ HttpResponse executeRequest(const std::string& method,
             if (needAbortTask) [task cancel];
         }
         [handle.delegate unregisterTaskId:task.taskIdentifier];
-        if (timedOutOrNetErr) {
+        if (isolatedConnection) {
+            [handle.session invalidateAndCancel];
+        } else if (timedOutOrNetErr) {
             if (isLocal && resolvedPort > 0) {
                 shouldRewriteMacLocalhostToV4(resolvedPort, /*invalidateOnly=*/true);
             }
@@ -616,8 +640,10 @@ HttpResponse httpPostJson(const std::string& url,
                           const std::string& bearerToken,
                           int timeoutMs,
                           const std::atomic<bool>* cancelFlag,
-                          const std::string& extraHeadersUtf8) {
-    return executeRequest("POST", url, &jsonBody, bearerToken, timeoutMs, nullptr, false, cancelFlag, extraHeadersUtf8);
+                          const std::string& extraHeadersUtf8,
+                          bool isolatedConnection) {
+    return executeRequest("POST", url, &jsonBody, bearerToken, timeoutMs, nullptr, false, cancelFlag,
+                          extraHeadersUtf8, isolatedConnection);
 }
 
 HttpResponse httpPostJsonStream(const std::string& url,
@@ -626,8 +652,10 @@ HttpResponse httpPostJsonStream(const std::string& url,
                                 int timeoutMs,
                                 HttpStreamChunkFn onChunk,
                                 const std::atomic<bool>* cancelFlag,
-                                const std::string& extraHeadersUtf8) {
-    return executeRequest("POST", url, &jsonBody, bearerToken, timeoutMs, std::move(onChunk), true, cancelFlag, extraHeadersUtf8);
+                                const std::string& extraHeadersUtf8,
+                                bool isolatedConnection) {
+    return executeRequest("POST", url, &jsonBody, bearerToken, timeoutMs, std::move(onChunk), true, cancelFlag,
+                          extraHeadersUtf8, isolatedConnection);
 }
 
 HttpResponse httpGet(const std::string& url,

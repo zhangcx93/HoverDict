@@ -32,6 +32,7 @@ namespace KeyCode {
     constexpr int Super       = 0x5B; // Windows Left Win / macOS Left Command (⌘)
     constexpr int RSuper      = 0x5C; // Windows Right Win / macOS Right Command
     constexpr int F1          = 0x70;
+    constexpr int F7          = 0x76;
     constexpr int F8          = 0x77;
     constexpr int F9          = 0x78;
     constexpr int F12         = 0x7B;

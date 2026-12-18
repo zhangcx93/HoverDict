@@ -31,6 +31,7 @@ public:
         std::function<void()> onOpenOnboarding;
         std::function<void()> onToggleHoverEnabled;
         std::function<void()> onStartSnip;
+        std::function<void()> onToggleLiveCaption;
         std::function<uint64_t(uint64_t reqId, const std::string& query, bool isSentence, const DictEntry* dict)> onRecordManualSearch;
         std::function<void(uint64_t reqId, uint64_t itemId)> onBindManualAiToItem;
         std::function<void(uint64_t id)> onDeleteHistory;
@@ -61,6 +62,9 @@ public:
     const std::string& displayedTypoOriginal() const { return dict_.typoOriginal; }
     void onHistoryUpdated(uint64_t affectedId, bool scrollRailToStart);
     void setSpeaking(uint64_t gen, bool speaking);
+    void setLiveCaptionActive(bool active);
+    bool isLiveCaptionActive() const { return liveCaptionActive_; }
+    RectF captionButtonRectDip() const { return captionBtnRect_; }
     void handleDisplayOrThemeChange();
     void setQueryAndTrigger(const std::string& query, bool runAi);
 
@@ -83,6 +87,7 @@ private:
         CtrlLemmaChip,
         CtrlSetupGuide,
         CtrlSnipTop,
+        CtrlLiveCaptionTop,
         CtrlGenerateAi,
         CtrlEncounterSpeaker
     };
@@ -223,7 +228,8 @@ private:
     float lastMouseY_ = -1.0f;
 
     RectF searchBoxRect_{}, clearBtnRect_{}, translateBtnRect_{};
-    RectF hoverPillRect_{}, snipBtnRect_{}, settingsBtnRect_{};
+    RectF hoverPillRect_{}, snipBtnRect_{}, captionBtnRect_{}, settingsBtnRect_{};
+    bool liveCaptionActive_ = false;
     RectF setupGuideBtnRect_{};
     RectF lemmaChipRect_{}, wordSpeakerRect_{}, copyResultRect_{}, sentSpeakerRect_{}, generateAiBtnRect_{};
     std::vector<PillSnapshot> pillSnapshots_;

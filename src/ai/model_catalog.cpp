@@ -100,6 +100,13 @@ bool isDedicatedMtModelName(const std::string& nameOrRepo) {
     return false;
 }
 
+bool isSpeechModelName(const std::string& nameOrRepo) {
+    std::string low = toLowerAscii(nameOrRepo);
+    static constexpr const char* kAsrKeys[] = { "qwen3-asr", "qwen2-audio", "whisper", "sensevoice", "-asr-" };
+    for (const char* k : kAsrKeys) if (low.find(k) != std::string::npos) return true;
+    return low.size() >= 4 && low.compare(low.size() - 4, 4, "-asr") == 0;
+}
+
 void parseMarketInput(const std::string& rawInput, std::string& outRepoOrQuery, std::string& outQuantHint) {
     outRepoOrQuery.clear();
     outQuantHint.clear();
@@ -178,7 +185,19 @@ const std::vector<OfficialModelSpec>& getOfficialModelCatalog() {
         { "qwen3.8-27b-q4_k_m", "Qwen3.8 27B", "qwen3.8-27b", R::VisionAndTranslate, false, false,
           "Max Bilingual", "24 GB VRAM", "unsloth/Qwen3.8-27B-GGUF",
           "Qwen3.8-27B-UD-Q4_K_M.gguf", "mmproj-F16.gguf", (15797ULL + 885ULL) * kMB, 18.5f, 5, 3,
-          "Frontier dense 27B EN<->ZH precision & dense-document OCR for 24 GB GPUs." }
+          "Frontier dense 27B EN<->ZH precision & dense-document OCR for 24 GB GPUs." },
+        { "qwen3-asr-1.7b-q8_0", "Qwen3-ASR 1.7B", "qwen3-asr-1.7b", R::SpeechRecognition, false, true,
+          "Best Speech", "2-3 GB VRAM (On-Demand)", "ggml-org/Qwen3-ASR-1.7B-GGUF",
+          "Qwen3-ASR-1.7B-Q8_0.gguf", "mmproj-Qwen3-ASR-1.7B-Q8_0.gguf", (2065ULL + 339ULL) * kMB, 2.6f, 5, 5,
+          "SOTA 30-language & 22-dialect Live Caption speech model; lazy-loaded on demand and unloaded to 0 MB when closed." },
+        { "qwen3-asr-0.6b-q8_0", "Qwen3-ASR 0.6B", "qwen3-asr-0.6b", R::SpeechRecognition, false, false,
+          "Light Speech", "1 GB VRAM / CPU (On-Demand)", "ggml-org/Qwen3-ASR-0.6B-GGUF",
+          "Qwen3-ASR-0.6B-Q8_0.gguf", "mmproj-Qwen3-ASR-0.6B-Q8_0.gguf", (768ULL + 205ULL) * kMB, 1.1f, 4, 5,
+          "Featherweight <1 GB Live Caption speech model for fast real-time subtitles on laptops and CPUs." },
+        { "gemma-4-e2b-q4_0", "Gemma 4 E2B (Vision+Audio)", "gemma-4-e2b", R::VisionAndTranslate, false, false,
+          "Omni Light", "4 GB VRAM", "ggml-org/gemma-4-E2B-it-GGUF",
+          "gemma-4-E2B-it-Q4_0.gguf", "mmproj-gemma-4-E2B-it-Q8_0.gguf", (2710ULL + 532ULL) * kMB, 3.6f, 4, 5,
+          "All-in-one Vision OCR + Audio Live Caption + 140-language translator in a single 3.2 GB model." }
     };
     return kCatalog;
 }

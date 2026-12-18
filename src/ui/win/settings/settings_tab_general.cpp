@@ -44,10 +44,12 @@ float SettingsWindow::layoutGeneralTab(const LayoutMetrics& m, float y) {
         addTarget(ACT_TOGGLE_PARA_ENABLED, card.body().take(40.0f), false);
 
         auto cols = ui::splitColumns(card.body().take(ui::labeledFieldHeight(kInputH)), 2, ui::kSpaceLG);
-        genLay_.fParaDrag     = ui::makeLabeledField(cols[0], kInputH);
-        genLay_.fParaShortcut = ui::makeLabeledField(cols[1], kInputH);
-        addTarget(ACT_PARA_DRAG_DROP,     genLay_.fParaDrag.control, false);
-        addTarget(ACT_PARA_SHORTCUT_DROP, genLay_.fParaShortcut.control, false);
+        genLay_.fParaDrag        = ui::makeLabeledField(cols[0], kInputH);
+        genLay_.fParaShortcut    = ui::makeLabeledField(cols[1], kInputH);
+        genLay_.fCaptionShortcut = ui::makeLabeledField(card.body().take(ui::labeledFieldHeight(kInputH)), kInputH);
+        addTarget(ACT_PARA_DRAG_DROP,        genLay_.fParaDrag.control, false);
+        addTarget(ACT_PARA_SHORTCUT_DROP,    genLay_.fParaShortcut.control, false);
+        addTarget(ACT_CAPTION_SHORTCUT_DROP, genLay_.fCaptionShortcut.control, false);
 
         float noteH = (card.body().width() >= 560.0f) ? 20.0f : 36.0f;
         genLay_.paraNote = card.body().take(noteH, 4.0f);
@@ -59,13 +61,27 @@ float SettingsWindow::layoutGeneralTab(const LayoutMetrics& m, float y) {
         ui::CardBuilder card(page, kCardPadX, kCardPadY, ui::kSpaceLG);
         genLay_.secAppear = card.addSectionHeader();
         auto& body = card.body();
-        const float ctrlW = std::min(280.0f, body.width() * 0.54f);
+        const float ctrlW = std::min(316.0f, body.width() * 0.56f);
         {
             ui::HStack h(body.take(ui::kButtonLgH), ui::kSpaceMD);
             RectF segR = h.takeRight(ctrlW, ui::kButtonLgH, ui::VAlign::Center);
             genLay_.themeRow = h.takeRemaining();
             auto seg = ui::layoutSegmented(segR, 3);
             for (int i = 0; i < 3; ++i) addTarget(ACT_THEME_SEG, seg.items[i], false, i);
+        }
+        {
+            ui::HStack h(body.take(ui::kButtonLgH), ui::kSpaceMD);
+            RectF segR = h.takeRight(ctrlW, ui::kButtonLgH, ui::VAlign::Center);
+            genLay_.capTransFontRow = h.takeRemaining();
+            auto seg = ui::layoutSegmented(segR, 4);
+            for (int i = 0; i < 4; ++i) addTarget(ACT_CAP_TRANS_FONT_SEG, seg.items[i], false, i);
+        }
+        {
+            ui::HStack h(body.take(ui::kButtonLgH), ui::kSpaceMD);
+            RectF segR = h.takeRight(ctrlW, ui::kButtonLgH, ui::VAlign::Center);
+            genLay_.capTransBgRow = h.takeRemaining();
+            auto seg = ui::layoutSegmented(segR, 3);
+            for (int i = 0; i < 3; ++i) addTarget(ACT_CAP_TRANS_BG_SEG, seg.items[i], false, i);
         }
         addTarget(ACT_TOGGLE_HISTORY, body.take(44.0f), false);
         genLay_.cardAppear = card.finish();
@@ -132,6 +148,15 @@ void SettingsWindow::renderGeneralTab(const ui::UiPainter& p, const LayoutMetric
         p.drawLabeledPicker(genLay_.fParaShortcut, trW(uiLang_, StrId::SetLblParaShortcut), curParaShort, L"",
                             isDropdownOpen(DropdownKind::ParaShortcut), isTargetHovered(ACT_PARA_SHORTCUT_DROP));
 
+        const auto& capPresets = captionShortcutPresets();
+        std::wstring curCapShort = trW(uiLang_, StrId::SetParaTriggerOff);
+        if (captionShortcutIdx_ >= 0 && captionShortcutIdx_ < static_cast<int>(capPresets.size()) &&
+            capPresets[captionShortcutIdx_].label) {
+            curCapShort = capPresets[captionShortcutIdx_].label;
+        }
+        p.drawLabeledPicker(genLay_.fCaptionShortcut, trW(uiLang_, StrId::SetLblCaptionShortcut), curCapShort, L"",
+                            isDropdownOpen(DropdownKind::CaptionShortcut), isTargetHovered(ACT_CAPTION_SHORTCUT_DROP));
+
         p.drawText(trW(uiLang_, StrId::SetParaTriggerNote), ui::text::captionWrap(),
                    genLay_.paraNote, p.br.muted.Get());
     }
@@ -142,6 +167,13 @@ void SettingsWindow::renderGeneralTab(const ui::UiPainter& p, const LayoutMetric
     p.drawVCentered(trW(uiLang_, StrId::SetLblTheme), ui::text::body(), genLay_.themeRow, p.br.primary.Get());
     p.drawSegmented(collectSegments(ACT_THEME_SEG, 3), themeIdx_,
                     { trW(uiLang_, StrId::Auto), trW(uiLang_, StrId::Dark), trW(uiLang_, StrId::Light) });
+    p.drawVCentered(trW(uiLang_, StrId::SetLblCapTransFont), ui::text::body(), genLay_.capTransFontRow, p.br.primary.Get());
+    p.drawSegmented(collectSegments(ACT_CAP_TRANS_FONT_SEG, 4), capTransFontIdx_,
+                    { trW(uiLang_, StrId::CapColorWhite), trW(uiLang_, StrId::CapColorYellow),
+                      trW(uiLang_, StrId::CapColorCyan),  trW(uiLang_, StrId::CapColorGreen) });
+    p.drawVCentered(trW(uiLang_, StrId::SetLblCapTransBg), ui::text::body(), genLay_.capTransBgRow, p.br.primary.Get());
+    p.drawSegmented(collectSegments(ACT_CAP_TRANS_BG_SEG, 3), capTransBgIdx_,
+                    { trW(uiLang_, StrId::CapBgOutline), trW(uiLang_, StrId::CapBgStrip), trW(uiLang_, StrId::CapBgShadow) });
 
     // Card 4: Startup
     p.drawCard(genLay_.cardStartup);
@@ -438,8 +470,9 @@ bool SettingsWindow::handleGeneralLangOrDictAction(const ClickTarget& ct) {
     switch (ct.kind) {
         case ACT_TOUCHPAD_GESTURE_DROP: openDropdown(DropdownKind::TouchpadGesture, genLay_.fTouchpadGesture.control); return true;
         case ACT_SHORTCUT_DROP:         openDropdown(DropdownKind::Shortcut, genLay_.fShortcut.control); return true;
-        case ACT_PARA_DRAG_DROP:     openDropdown(DropdownKind::ParaDrag, genLay_.fParaDrag.control); return true;
-        case ACT_PARA_SHORTCUT_DROP: openDropdown(DropdownKind::ParaShortcut, genLay_.fParaShortcut.control); return true;
+        case ACT_PARA_DRAG_DROP:        openDropdown(DropdownKind::ParaDrag, genLay_.fParaDrag.control); return true;
+        case ACT_PARA_SHORTCUT_DROP:    openDropdown(DropdownKind::ParaShortcut, genLay_.fParaShortcut.control); return true;
+        case ACT_CAPTION_SHORTCUT_DROP: openDropdown(DropdownKind::CaptionShortcut, genLay_.fCaptionShortcut.control); return true;
         case ACT_UI_LANG_DROP:       openDropdown(DropdownKind::UiLang, langLay_.uiLangBtn); return true;
         case ACT_TARGET_LANG_DROP:   openDropdown(DropdownKind::TargetLang, langLay_.targetLangBtn); return true;
         case ACT_SOURCE_LANG_CHIP:
@@ -460,6 +493,20 @@ bool SettingsWindow::handleGeneralLangOrDictAction(const ClickTarget& ct) {
                 themeIdx_ = ct.index;
                 footerNotice_.clear();
                 updateThemeVisuals();
+            }
+            return true;
+        case ACT_CAP_TRANS_FONT_SEG:
+            if (ct.index >= 0 && ct.index <= 3 && ct.index != capTransFontIdx_) {
+                capTransFontIdx_ = ct.index;
+                footerNotice_.clear();
+                InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+            return true;
+        case ACT_CAP_TRANS_BG_SEG:
+            if (ct.index >= 0 && ct.index <= 2 && ct.index != capTransBgIdx_) {
+                capTransBgIdx_ = ct.index;
+                footerNotice_.clear();
+                InvalidateRect(hwnd_, nullptr, FALSE);
             }
             return true;
         case ACT_TTS_ACCENT_SEG:

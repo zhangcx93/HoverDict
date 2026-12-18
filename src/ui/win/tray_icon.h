@@ -13,6 +13,7 @@ enum TrayCmd : UINT {
     IDM_TRAY_TOGGLE_ENABLED = 3001,
     IDM_TRAY_TOGGLE_AUTOREAD,
     IDM_TRAY_TRANSLATE_REGION,
+    IDM_TRAY_LIVE_CAPTION,
     IDM_TRAY_IMPORT_DICT,
     IDM_TRAY_SETUP_GUIDE,
     IDM_TRAY_SETTINGS,
@@ -58,8 +59,8 @@ public:
     void readdAfterExplorerRestart();
     void updateThemeIcon();
     void destroy();
-    void updateTooltip(const AppConfig& cfg);
-    void showContextMenu(const AppConfig& cfg);
+    void updateTooltip(const AppConfig& cfg, bool captionActive = false);
+    void showContextMenu(const AppConfig& cfg, bool captionActive = false);
 
 private:
     HWND owner_ = nullptr;

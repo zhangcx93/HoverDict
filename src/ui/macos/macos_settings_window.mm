@@ -57,6 +57,7 @@
 - (void)onSelectProvider:(id)sender;
 - (void)onVisionModelChanged:(id)sender;
 - (void)onTransModelChanged:(id)sender;
+- (void)onSpeechModelChanged:(id)sender;
 - (void)onOpenModelLibrary:(id)sender;
 - (void)onCloseModelLibrary:(id)sender;
 - (void)onTestConnection:(id)sender;
@@ -78,7 +79,10 @@
 - (void)onShortcutChanged:(id)sender;
 - (void)onParaDragChanged:(id)sender;
 - (void)onParaShortcutChanged:(id)sender;
+- (void)onCaptionShortcutChanged:(id)sender;
 - (void)onThemeChanged:(id)sender;
+- (void)onCapTransFontChanged:(id)sender;
+- (void)onCapTransBgChanged:(id)sender;
 - (void)onUiLangChanged:(id)sender;
 - (void)onTargetLangChanged:(id)sender;
 - (void)onSourceLangToggle:(id)sender;
@@ -156,6 +160,17 @@ const std::vector<MacShortcutPreset>& macSnipPresets() {
     return kPresets;
 }
 
+const std::vector<MacShortcutPreset>& macCaptionPresets() {
+    static const std::vector<MacShortcutPreset> kPresets = {
+        { "Ctrl + Shift + F7",   { KeyCode::Control, KeyCode::Shift, KeyCode::F7 } },
+        { "Ctrl + Shift + F8",   { KeyCode::Control, KeyCode::Shift, KeyCode::F8 } },
+        { "Ctrl + Shift + F9",   { KeyCode::Control, KeyCode::Shift, KeyCode::F9 } },
+        { "Option + Shift + F7", { KeyCode::Alt, KeyCode::Shift, KeyCode::F7 } },
+        { "",                    {} }
+    };
+    return kPresets;
+}
+
 std::string basenameFromPath(const std::string& p) {
     size_t pos = p.find_last_of("/\\");
     return (pos == std::string::npos) ? p : p.substr(pos + 1);
@@ -209,6 +224,7 @@ struct MacSettingsWindow::Impl {
     // Tab 2: AI Setup
     NSPopUpButton* visionModelPop = nil;
     NSPopUpButton* transModelPop = nil;
+    NSPopUpButton* speechModelPop = nil;
     NSTextField* hwSummaryLbl = nil;
     NSStackView* aiTestStatusRow = nil;
     NSImageView* aiTestStatusIcon = nil;
@@ -265,6 +281,7 @@ struct MacSettingsWindow::Impl {
     std::vector<InstalledModel> installedModels;
     std::vector<InstalledModel> visionModels;
     std::vector<InstalledModel> transModels;
+    std::vector<InstalledModel> speechModels;
     HardwareAccelInventory hwInv;
     std::string hfQueryDraft;
     std::string hfLastStatus;
@@ -322,7 +339,7 @@ struct MacSettingsWindow::Impl {
         launchStartupSw = startMinimizedSw = nil;
         autoReadSw = nil;
         ttsCloudModelTf = ttsCloudVoiceTf = nil;
-        visionModelPop = transModelPop = nil;
+        visionModelPop = transModelPop = speechModelPop = nil;
         hwSummaryLbl = aiTestStatusLbl = nil;
         aiTestStatusRow = nil;
         aiTestStatusIcon = nil;
@@ -359,7 +376,7 @@ struct MacSettingsWindow::Impl {
             }
         }
         if (!chosen && !visionModels.empty()) chosen = &visionModels[0];
-        if (!chosen && !installedModels.empty()) chosen = &installedModels[0];
+        if (!chosen && !transModels.empty()) chosen = &transModels[0];
         if (!chosen) return;
         ModelManager::applyLocalModelSelection(draft, chosen, nullptr);
         if (applyImmediately) {
@@ -449,9 +466,14 @@ struct MacSettingsWindow::Impl {
         installedModels.clear();
         visionModels.clear();
         transModels.clear();
+        speechModels.clear();
         if (modelMgr) {
             installedModels = modelMgr->scanInstalledModels();
             for (const auto& m : installedModels) {
+                if (m.role == ModelRole::SpeechRecognition) {
+                    speechModels.push_back(m);
+                    continue;
+                }
                 if (m.role == ModelRole::VisionAndTranslate || m.hasVision()) visionModels.push_back(m);
                 transModels.push_back(m);
             }
@@ -1055,6 +1077,26 @@ struct MacSettingsWindow::Impl {
         psPop.action = @selector(onParaShortcutChanged:);
         addControlRow(paraCard, trUtf8(lang, StrId::SetLblParaShortcut), "", psPop, true);
 
+        NSPopUpButton* csPop = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+        [csPop.widthAnchor constraintEqualToConstant:210.0].active = YES;
+        const auto& csPre = macCaptionPresets();
+        int selCs = -1;
+        for (size_t i = 0; i < csPre.size(); ++i) {
+            std::string title = (csPre[i].label[0] == '\0')
+                ? std::string(trUtf8(lang, StrId::SetParaTriggerOff))
+                : std::string(csPre[i].label);
+            [csPop addItemWithTitle:macui::nsFromUtf8(title)];
+            if (draft.captionShortcutVks == csPre[i].vks) selCs = static_cast<int>(i);
+        }
+        if (selCs < 0) {
+            [csPop addItemWithTitle:macui::nsFromUtf8(macui::formatMacShortcut(draft.captionShortcutVks))];
+            selCs = static_cast<int>(csPre.size());
+        }
+        [csPop selectItemAtIndex:selCs];
+        csPop.target = delegate;
+        csPop.action = @selector(onCaptionShortcutChanged:);
+        addControlRow(paraCard, trUtf8(lang, StrId::SetLblCaptionShortcut), "", csPop, true);
+
         // Section 3: Appearance & History
         NSStackView* appHistCard = beginSection(stack, trUtf8(lang, StrId::SetSecAppearanceHistory));
 
@@ -1065,6 +1107,25 @@ struct MacSettingsWindow::Impl {
         ] trackingMode:NSSegmentSwitchTrackingSelectOne target:delegate action:@selector(onThemeChanged:)];
         thSeg.selectedSegment = (draft.theme == "dark") ? 1 : ((draft.theme == "light") ? 2 : 0);
         addControlRow(appHistCard, trUtf8(lang, StrId::SetLblTheme), "", thSeg, false);
+
+        NSSegmentedControl* capFontSeg = [NSSegmentedControl segmentedControlWithLabels:@[
+            macui::nsFromUtf8(trUtf8(lang, StrId::CapColorWhite)),
+            macui::nsFromUtf8(trUtf8(lang, StrId::CapColorYellow)),
+            macui::nsFromUtf8(trUtf8(lang, StrId::CapColorCyan)),
+            macui::nsFromUtf8(trUtf8(lang, StrId::CapColorGreen))
+        ] trackingMode:NSSegmentSwitchTrackingSelectOne target:delegate action:@selector(onCapTransFontChanged:)];
+        const std::string cfLow = toLowerAscii(trimAscii(draft.captionTransFontColor));
+        capFontSeg.selectedSegment = (cfLow == "yellow") ? 1 : ((cfLow == "cyan") ? 2 : ((cfLow == "green") ? 3 : 0));
+        addControlRow(appHistCard, trUtf8(lang, StrId::SetLblCapTransFont), "", capFontSeg, false);
+
+        NSSegmentedControl* capBgSeg = [NSSegmentedControl segmentedControlWithLabels:@[
+            macui::nsFromUtf8(trUtf8(lang, StrId::CapBgOutline)),
+            macui::nsFromUtf8(trUtf8(lang, StrId::CapBgStrip)),
+            macui::nsFromUtf8(trUtf8(lang, StrId::CapBgShadow))
+        ] trackingMode:NSSegmentSwitchTrackingSelectOne target:delegate action:@selector(onCapTransBgChanged:)];
+        const std::string cbLow = toLowerAscii(trimAscii(draft.captionTransBgStyle));
+        capBgSeg.selectedSegment = (cbLow == "pill") ? 1 : ((cbLow == "shadow") ? 2 : 0);
+        addControlRow(appHistCard, trUtf8(lang, StrId::SetLblCapTransBg), "", capBgSeg, false);
 
         historyEnabledSw = addSwitchRow(appHistCard,
                                         trUtf8(lang, StrId::SetToggleHistoryTitle),
@@ -1332,6 +1393,25 @@ struct MacSettingsWindow::Impl {
             transModelPop.target = delegate;
             transModelPop.action = @selector(onTransModelChanged:);
             addControlRow(cfgCard, trUtf8(lang, StrId::SetLblTranslateModel), trUtf8(lang, StrId::SetSingleModelSub), transModelPop, true);
+
+            speechModelPop = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+            [speechModelPop.widthAnchor constraintEqualToConstant:280.0].active = YES;
+            if (speechModels.empty()) {
+                [speechModelPop addItemWithTitle:macui::nsFromUtf8(trUtf8(lang, StrId::SetPickerNoSpeech))];
+                speechModelPop.enabled = NO;
+            } else {
+                [speechModelPop addItemWithTitle:macui::nsFromUtf8(trUtf8(lang, StrId::SetPickerAutoSpeech))];
+                int selSp = 0;
+                for (size_t i = 0; i < speechModels.size(); ++i) {
+                    std::string item = speechModels[i].displayName + " (" + formatBytesHuman(speechModels[i].totalBytes) + ")";
+                    [speechModelPop addItemWithTitle:macui::nsFromUtf8(item)];
+                    if (speechModels[i].id == draft.ai.activeSpeechModelId) selSp = static_cast<int>(i) + 1;
+                }
+                [speechModelPop selectItemAtIndex:selSp];
+                speechModelPop.target = delegate;
+                speechModelPop.action = @selector(onSpeechModelChanged:);
+            }
+            addControlRow(cfgCard, trUtf8(lang, StrId::SetLblSpeechPicker), "", speechModelPop, true);
 
             // Model Library popup launcher row (directly under Built-in Local)
             std::string libSub;
@@ -2067,7 +2147,9 @@ struct MacSettingsWindow::Impl {
             } else {
                 for (size_t i = 0; i < installedModels.size(); ++i) {
                     const auto& m = installedModels[i];
-                    const char* roleLbl = trUtf8(lang, m.hasVision() ? StrId::SetLibRoleVlm : StrId::SetLibRoleTranslator);
+                    const char* roleLbl = trUtf8(lang,
+                        m.role == ModelRole::SpeechRecognition ? StrId::SetRoleSpeech
+                            : (m.hasVision() ? StrId::SetLibRoleVlm : StrId::SetLibRoleTranslator));
                     std::string sub = formatBytesHuman(m.totalBytes) + " · " + roleLbl;
                     if (m.id == activeVid) {
                         sub += std::string(" · ") + trUtf8(lang, activeTid.empty() ? StrId::SetLibInUseActive : StrId::SetLibInUseVision);
@@ -2086,7 +2168,8 @@ struct MacSettingsWindow::Impl {
             NSSegmentedControl* filtSeg = [NSSegmentedControl segmentedControlWithLabels:@[
                 macui::nsFromUtf8(trUtf8(lang, StrId::SetFilterAll)),
                 macui::nsFromUtf8(trUtf8(lang, StrId::SetFilterVision)),
-                macui::nsFromUtf8(trUtf8(lang, StrId::SetFilterTranslators))
+                macui::nsFromUtf8(trUtf8(lang, StrId::SetFilterTranslators)),
+                macui::nsFromUtf8(trUtf8(lang, StrId::SetRoleSpeech))
             ] trackingMode:NSSegmentSwitchTrackingSelectOne target:delegate action:@selector(onCatalogFilterChanged:)];
             filtSeg.selectedSegment = catalogFilter;
             [stack addArrangedSubview:filtSeg];
@@ -2098,6 +2181,7 @@ struct MacSettingsWindow::Impl {
                 const auto& sp = catalog[i];
                 if (catalogFilter == 1 && sp.role != ModelRole::VisionAndTranslate) continue;
                 if (catalogFilter == 2 && sp.role != ModelRole::TranslatorOnly) continue;
+                if (catalogFilter == 3 && sp.role != ModelRole::SpeechRecognition) continue;
                 bool isInstalled = false;
                 for (const auto& im : installedModels) {
                     if (im.id == sp.id) { isInstalled = true; break; }
@@ -2732,7 +2816,9 @@ struct MacSettingsWindow::Impl {
         expBytes += mm.sizeBytes;
     }
     const bool isMt = self.owner->hfInspect.suggestedDedicatedMt;
-    const auto role = mmproj.empty() ? hoverdict::ModelRole::TranslatorOnly : hoverdict::ModelRole::VisionAndTranslate;
+    const auto role = hoverdict::isSpeechModelName(self.owner->hfInspect.repoId + " " + mf.filename)
+        ? hoverdict::ModelRole::SpeechRecognition
+        : (mmproj.empty() ? hoverdict::ModelRole::TranslatorOnly : hoverdict::ModelRole::VisionAndTranslate);
 
     auto token = self.owner->aliveToken;
     auto* owner = self.owner;
@@ -2803,6 +2889,27 @@ struct MacSettingsWindow::Impl {
     }
 }
 
+- (void)onCaptionShortcutChanged:(id)sender {
+    if (!self.owner || ![sender isKindOfClass:[NSPopUpButton class]]) return;
+    NSInteger idx = [(NSPopUpButton*)sender indexOfSelectedItem];
+    const auto& pre = hoverdict::macCaptionPresets();
+    if (idx >= 0 && static_cast<size_t>(idx) < pre.size()) {
+        self.owner->draft.captionShortcutVks = pre[static_cast<size_t>(idx)].vks;
+        self.owner->applyDraftIfChanged();
+    }
+}
+
+- (void)onSpeechModelChanged:(id)sender {
+    if (!self.owner || ![sender isKindOfClass:[NSPopUpButton class]]) return;
+    NSInteger idx = [(NSPopUpButton*)sender indexOfSelectedItem];
+    if (idx <= 0) {
+        self.owner->draft.ai.activeSpeechModelId.clear();
+    } else if (static_cast<size_t>(idx - 1) < self.owner->speechModels.size()) {
+        self.owner->draft.ai.activeSpeechModelId = self.owner->speechModels[static_cast<size_t>(idx - 1)].id;
+    }
+    self.owner->applyDraftIfChanged();
+}
+
 - (void)onThemeChanged:(id)sender {
     if (!self.owner || ![sender isKindOfClass:[NSSegmentedControl class]]) return;
     NSInteger seg = [(NSSegmentedControl*)sender selectedSegment];
@@ -2811,6 +2918,20 @@ struct MacSettingsWindow::Impl {
     if (self.owner->modelLibWindow) {
         hoverdict::macui::applyWindowAppearanceForTheme(self.owner->modelLibWindow, self.owner->draft.theme);
     }
+    self.owner->applyDraftIfChanged();
+}
+
+- (void)onCapTransFontChanged:(id)sender {
+    if (!self.owner || ![sender isKindOfClass:[NSSegmentedControl class]]) return;
+    NSInteger seg = [(NSSegmentedControl*)sender selectedSegment];
+    self.owner->draft.captionTransFontColor = (seg == 1) ? "yellow" : ((seg == 2) ? "cyan" : ((seg == 3) ? "green" : "white"));
+    self.owner->applyDraftIfChanged();
+}
+
+- (void)onCapTransBgChanged:(id)sender {
+    if (!self.owner || ![sender isKindOfClass:[NSSegmentedControl class]]) return;
+    NSInteger seg = [(NSSegmentedControl*)sender selectedSegment];
+    self.owner->draft.captionTransBgStyle = (seg == 1) ? "pill" : ((seg == 2) ? "shadow" : "outline");
     self.owner->applyDraftIfChanged();
 }
 

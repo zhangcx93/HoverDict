@@ -76,7 +76,8 @@ private:
     enum class Tab { General = 0, Languages = 1, AiSetup = 2, Dictionaries = 3, About = 4 };
     enum class DropdownKind {
         None = 0, VisionModel = 1, TranslateModel = 2, Shortcut = 3,
-        TargetLang = 4, UiLang = 5, ParaDrag = 6, ParaShortcut = 7, TouchpadGesture = 8
+        TargetLang = 4, UiLang = 5, ParaDrag = 6, ParaShortcut = 7, TouchpadGesture = 8,
+        SpeechModel = 9, CaptionShortcut = 10
     };
 
     struct ClickTarget {
@@ -118,7 +119,7 @@ private:
     struct AiLayout {
         RectF effectiveBanner{}, providerCard{}, provSecHdr{}, providerTiles[4]{};
         RectF configCard{}, cfgSecHdr{}, modelLibBox{}, modelLibBtn{}, autoRuntimeLine{}, offlineDesc{};
-        ui::LabeledField fVisionPicker{}, fTranslatePicker{};
+        ui::LabeledField fVisionPicker{}, fTranslatePicker{}, fSpeechPicker{};
         ui::LabeledField fExtEndpoint{}, fExtModel{}, fExtTransEp{}, fExtTransModel{}, fExtApiKey{};
         ui::LabeledField fCloudEndpoint{}, fCloudModel{}, fCloudApiKey{};
         ui::LabeledField fCloudTransModel{}, fCloudDecisionModel{};
@@ -126,9 +127,9 @@ private:
 
     struct GeneralLayout {
         RectF card1{}, sec1{}, cardPara{}, secPara{}, paraNote{};
-        RectF cardAppear{}, secAppear{}, themeRow{};
+        RectF cardAppear{}, secAppear{}, themeRow{}, capTransFontRow{}, capTransBgRow{};
         RectF cardStartup{}, secStartup{}, setupGuideBtn{};
-        ui::LabeledField fTouchpadGesture{}, fShortcut{}, fHoldMs{}, fParaDrag{}, fParaShortcut{};
+        ui::LabeledField fTouchpadGesture{}, fShortcut{}, fHoldMs{}, fParaDrag{}, fParaShortcut{}, fCaptionShortcut{};
     };
 
     struct LanguagesLayout {
@@ -269,7 +270,7 @@ private:
     HardwareAccelInventory hwInv_;
 
     AiProvider activeProvider_ = AiProvider::BuiltinLocal;
-    std::string selectedVisionId_, selectedTranslateId_;
+    std::string selectedVisionId_, selectedTranslateId_, selectedSpeechId_;
     bool extVisionOn_ = true;
     bool cloudVisionOn_ = true;
     bool cloudFastPipeline_ = false;
@@ -277,8 +278,9 @@ private:
     std::wstring builtinStatusText_, externalStatusText_, cloudStatusText_;
     int builtinStatusKind_ = 0, externalStatusKind_ = 0, cloudStatusKind_ = 0;
 
-    int shortcutIdx_ = 0, paraDragIdx_ = 0, paraShortcutIdx_ = 0;
-    int themeIdx_ = 0, uiLangIdx_ = 0, targetLangIdx_ = 0, ttsAccentIdx_ = 0, ttsProviderIdx_ = 0;
+    int shortcutIdx_ = 0, paraDragIdx_ = 0, paraShortcutIdx_ = 0, captionShortcutIdx_ = 0;
+    int themeIdx_ = 0, capTransFontIdx_ = 0, capTransBgIdx_ = 0;
+    int uiLangIdx_ = 0, targetLangIdx_ = 0, ttsAccentIdx_ = 0, ttsProviderIdx_ = 0;
     platform::TouchpadCapabilities touchpadCaps_{};
     std::string trackpadLookupGesture_ = "quicklook";
     std::vector<std::string> sourceLanguages_;

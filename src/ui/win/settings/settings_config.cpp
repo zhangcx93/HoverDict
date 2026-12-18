@@ -45,6 +45,12 @@ int findParaShortcutIdx(const std::vector<int>& vks) {
                          vks.empty() ? static_cast<int>(presets.size()) - 1 : 0);
 }
 
+int findCaptionShortcutIdx(const std::vector<int>& vks) {
+    const auto& presets = captionShortcutPresets();
+    return findPresetIdx(presets, [&](const auto& p) { return p.vks == vks; },
+                         vks.empty() ? static_cast<int>(presets.size()) - 1 : 0);
+}
+
 int findUiLangIdx(const std::string& code) {
     std::string low = toLowerAscii(code);
     return findPresetIdx(uiLanguagePresets(), [&](const auto& p) { return toLowerAscii(p.code) == low; });
@@ -53,6 +59,34 @@ int findUiLangIdx(const std::string& code) {
 int findTargetLangIdx(const std::string& val) {
     std::string low = toLowerAscii(val);
     return findPresetIdx(targetLanguagePresets(), [&](const auto& p) { return toLowerAscii(p.value) == low; });
+}
+
+int findCapTransFontIdx(const std::string& val) {
+    const std::string lo = toLowerAscii(trimAscii(val));
+    if (lo == "yellow") return 1;
+    if (lo == "cyan")   return 2;
+    if (lo == "green")  return 3;
+    return 0;
+}
+
+const char* capTransFontKeyForIdx(int idx) {
+    if (idx == 1) return "yellow";
+    if (idx == 2) return "cyan";
+    if (idx == 3) return "green";
+    return "white";
+}
+
+int findCapTransBgIdx(const std::string& val) {
+    const std::string lo = toLowerAscii(trimAscii(val));
+    if (lo == "pill")   return 1;
+    if (lo == "shadow") return 2;
+    return 0;
+}
+
+const char* capTransBgKeyForIdx(int idx) {
+    if (idx == 1) return "pill";
+    if (idx == 2) return "shadow";
+    return "outline";
 }
 
 std::vector<std::string> normSourceLangs(const std::vector<std::string>& raw) {
@@ -96,6 +130,7 @@ void SettingsWindow::refreshInstalledModels() {
 
     if (!selectedVisionId_.empty() && !findInstalledById(selectedVisionId_)) selectedVisionId_.clear();
     if (!selectedTranslateId_.empty() && !findInstalledById(selectedTranslateId_)) selectedTranslateId_.clear();
+    if (!selectedSpeechId_.empty() && !findInstalledById(selectedSpeechId_)) selectedSpeechId_.clear();
 }
 
 const InstalledModel* SettingsWindow::findInstalledById(const std::string& id) const {
@@ -140,6 +175,7 @@ void SettingsWindow::populateFromConfig(const AppConfig& cfg) {
     paraEnabled_ = cfg.paragraphTranslateEnabled;
     paraDragIdx_ = findParaDragIdx(cfg.paragraphDragVks);
     paraShortcutIdx_ = findParaShortcutIdx(cfg.paragraphShortcutVks);
+    captionShortcutIdx_ = findCaptionShortcutIdx(cfg.captionShortcutVks);
     ui::setEditTextUtf8(edHoldMs_, std::to_string(cfg.holdMs));
     launchAtStartup_ = cfg.launchAtStartup;
     startMinimized_ = cfg.startMinimized;
@@ -147,6 +183,8 @@ void SettingsWindow::populateFromConfig(const AppConfig& cfg) {
     highlightWord_ = cfg.highlightPickedWord;
     autoCheckUpdates_ = cfg.autoCheckUpdates;
     themeIdx_ = (cfg.theme == "dark") ? 1 : (cfg.theme == "light" ? 2 : 0);
+    capTransFontIdx_ = findCapTransFontIdx(cfg.captionTransFontColor);
+    capTransBgIdx_ = findCapTransBgIdx(cfg.captionTransBgStyle);
     autoRead_ = cfg.autoReadOnHover;
     autoDismiss_ = cfg.autoDismissOnLeave;
     ttsAccentIdx_ = (toLowerAscii(cfg.ttsAccent) == "uk") ? 1 : 0;
@@ -173,6 +211,11 @@ void SettingsWindow::populateFromConfig(const AppConfig& cfg) {
 
     selectedVisionId_ = modelMgr_ ? modelMgr_->matchActiveVisionId(cfg, installedModels_) : cfg.ai.activeVisionModelId;
     selectedTranslateId_ = modelMgr_ ? modelMgr_->matchActiveTranslateId(cfg, installedModels_) : cfg.ai.activeTranslateModelId;
+    selectedSpeechId_ = cfg.ai.activeSpeechModelId;
+    if (!selectedSpeechId_.empty()) {
+        const auto* sm = findInstalledById(selectedSpeechId_);
+        if (!sm || sm->role != ModelRole::SpeechRecognition) selectedSpeechId_.clear();
+    }
     if (selectedVisionId_.empty()) {
         for (const auto& m : installedModels_) {
             if (m.hasVision()) { selectedVisionId_ = m.id; break; }
@@ -256,11 +299,17 @@ AppConfig SettingsWindow::buildDraftConfig() const {
     if (paraShortcutIdx_ >= 0 && paraShortcutIdx_ < static_cast<int>(paraShortPresets.size())) {
         cfg.paragraphShortcutVks = paraShortPresets[paraShortcutIdx_].vks;
     }
+    const auto& capShortPresets = captionShortcutPresets();
+    if (captionShortcutIdx_ >= 0 && captionShortcutIdx_ < static_cast<int>(capShortPresets.size())) {
+        cfg.captionShortcutVks = capShortPresets[captionShortcutIdx_].vks;
+    }
 
     int rawHold = edHoldMs_ ? std::atoi(ui::getEditTextUtf8(edHoldMs_).c_str()) : savedCfg_.holdMs;
     cfg.holdMs = clampHoldMs(rawHold);
 
     cfg.theme = (themeIdx_ == 1) ? "dark" : (themeIdx_ == 2 ? "light" : "auto");
+    cfg.captionTransFontColor = capTransFontKeyForIdx(capTransFontIdx_);
+    cfg.captionTransBgStyle = capTransBgKeyForIdx(capTransBgIdx_);
 
     const auto& uiLangs = uiLanguagePresets();
     if (uiLangIdx_ >= 0 && uiLangIdx_ < static_cast<int>(uiLangs.size())) cfg.uiLanguage = uiLangs[uiLangIdx_].code;
@@ -284,6 +333,7 @@ AppConfig SettingsWindow::buildDraftConfig() const {
     cfg.dictionaries = dictPaths();
 
     cfg.ai.provider = aiProviderToString(activeProvider_);
+    cfg.ai.activeSpeechModelId = selectedSpeechId_;
 
     if (activeProvider_ == AiProvider::Off) {
         cfg.ai.enabled = false;
@@ -367,7 +417,8 @@ bool SettingsWindow::hasPendingAiChanges() const {
         if (deletedActiveModel_) return true;
         std::string savedVid = modelMgr_ ? modelMgr_->matchActiveVisionId(savedCfg_, installedModels_) : savedCfg_.ai.activeVisionModelId;
         std::string savedTid = modelMgr_ ? modelMgr_->matchActiveTranslateId(savedCfg_, installedModels_) : savedCfg_.ai.activeTranslateModelId;
-        return selectedVisionId_ != savedVid || selectedTranslateId_ != savedTid;
+        return selectedVisionId_ != savedVid || selectedTranslateId_ != savedTid ||
+               selectedSpeechId_ != savedCfg_.ai.activeSpeechModelId;
     }
     if (activeProvider_ == AiProvider::ExternalLocal) {
         return externalProfileDiffers(draft.ai, savedCfg_.ai) ||
@@ -398,6 +449,8 @@ bool SettingsWindow::hasPendingChanges() const {
            paraEnabled_ != savedCfg_.paragraphTranslateEnabled ||
            paraDragIdx_ != findParaDragIdx(savedCfg_.paragraphDragVks) ||
            paraShortcutIdx_ != findParaShortcutIdx(savedCfg_.paragraphShortcutVks) ||
+           captionShortcutIdx_ != findCaptionShortcutIdx(savedCfg_.captionShortcutVks) ||
+           selectedSpeechId_ != savedCfg_.ai.activeSpeechModelId ||
            d.holdMs != clampHoldMs(savedCfg_.holdMs) ||
            launchAtStartup_ != savedCfg_.launchAtStartup ||
            startMinimized_ != savedCfg_.startMinimized ||
@@ -405,6 +458,8 @@ bool SettingsWindow::hasPendingChanges() const {
            highlightWord_ != savedCfg_.highlightPickedWord ||
            trackpadLookupGesture_ != savedCfg_.trackpadLookupGesture ||
            themeIdx_ != savedThemeIdx ||
+           capTransFontIdx_ != findCapTransFontIdx(savedCfg_.captionTransFontColor) ||
+           capTransBgIdx_ != findCapTransBgIdx(savedCfg_.captionTransBgStyle) ||
            uiLangIdx_ != findUiLangIdx(savedCfg_.uiLanguage) ||
            targetLangIdx_ != findTargetLangIdx(savedCfg_.targetLanguage) ||
            d.sourceLanguages != normSourceLangs(savedCfg_.sourceLanguages) ||

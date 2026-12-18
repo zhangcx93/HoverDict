@@ -316,11 +316,13 @@ void SettingsWindow::onModelsChangedFromLibrary(const std::string& deletedModelI
         std::string prevTid = modelMgr_ ? modelMgr_->matchActiveTranslateId(savedCfg_, installedModels_) : savedCfg_.ai.activeTranslateModelId;
         if (deletedModelId == prevVid || deletedModelId == prevTid ||
             deletedModelId == savedCfg_.ai.activeVisionModelId ||
-            deletedModelId == savedCfg_.ai.activeTranslateModelId) {
+            deletedModelId == savedCfg_.ai.activeTranslateModelId ||
+            deletedModelId == savedCfg_.ai.activeSpeechModelId) {
             deletedActiveModel_ = true;
         }
         if (selectedVisionId_ == deletedModelId) selectedVisionId_.clear();
         if (selectedTranslateId_ == deletedModelId) selectedTranslateId_.clear();
+        if (selectedSpeechId_ == deletedModelId) selectedSpeechId_.clear();
     }
     refreshInstalledModels();
     if (selectedVisionId_.empty()) {

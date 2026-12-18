@@ -158,11 +158,23 @@ set(HOVERDICT_CORE_SHARED_SOURCES
     src/ai/ai_prompts.cpp
     src/ai/ai_protocol.cpp
     src/ai/ai_connectors.cpp
+    src/ai/ai_hedge.cpp
     src/ai/ai_transport.cpp
     src/ai/ai_decision.cpp
     src/ai/ai_pipeline.cpp
     src/ai/ai_client.cpp
+    src/audio/audio_codec.cpp
     src/audio/tts_cloud.cpp
+    src/caption/vad_chunker.cpp
+    src/caption/caption_text_format.cpp
+    src/caption/caption_reconciler.cpp
+    src/caption/caption_reconciler_stream.cpp
+    src/caption/speech_runtime.cpp
+    src/caption/realtime_protocol.cpp
+    src/caption/realtime_caption_session.cpp
+    src/caption/caption_translator.cpp
+    src/caption/caption_client.cpp
+    src/caption/caption_orchestrator.cpp
     src/ai/hardware_probe.cpp
     src/ai/local_runtime.cpp
     src/ai/runtime_downloader.cpp
@@ -173,6 +185,8 @@ set(HOVERDICT_CORE_SHARED_SOURCES
     src/app/lookup_orchestrator.cpp
     src/app/app_services.cpp
     src/ui/dict_view_model.cpp
+    src/ui/caption_animator.cpp
+    src/ui/caption_layout.cpp
     src/ui/popup_layout.cpp
     src/ui/word_highlight_core.cpp
     src/ui/word_locator_hints.cpp
@@ -185,11 +199,14 @@ if(WIN32)
         src/platform/win/mapped_file_win.cpp
         src/platform/win/process_win.cpp
         src/platform/win/net_win.cpp
+        src/platform/win/websocket_win.cpp
         src/platform/win/image_codec_win.cpp
         src/platform/win/glyph_rasterizer_win.cpp
         src/platform/win/startup_win.cpp
         src/platform/win/display_win.cpp
         src/ai/win/http_client_win.cpp
+        src/audio/win/audio_capture_win.cpp
+        src/audio/win/audio_encoder_win.cpp
         src/input/win/touchpad_input_win.cpp
         src/input/win/hotkey_monitor_win.cpp
     )
@@ -199,12 +216,15 @@ elseif(APPLE)
         src/platform/macos/mapped_file_mac.cpp
         src/platform/macos/process_mac.cpp
         src/platform/macos/net_mac.cpp
+        src/platform/macos/websocket_mac.mm
         src/platform/macos/image_codec_mac.mm
         src/platform/macos/glyph_rasterizer_mac.mm
         src/platform/macos/startup_mac.mm
         src/platform/macos/display_mac.mm
         src/dict/macos/system_dict_mac.mm
         src/ai/macos/http_client_mac.mm
+        src/audio/macos/audio_capture_mac.mm
+        src/audio/macos/audio_encoder_mac.mm
         src/input/macos/hotkey_monitor_mac.mm
     )
 else()
@@ -242,18 +262,25 @@ if(WIN32)
 elseif(APPLE)
     set_source_files_properties(
         src/platform/macos/platform_mac.mm
+        src/platform/macos/websocket_mac.mm
         src/platform/macos/image_codec_mac.mm
         src/platform/macos/glyph_rasterizer_mac.mm
         src/platform/macos/startup_mac.mm
         src/platform/macos/display_mac.mm
         src/dict/macos/system_dict_mac.mm
         src/ai/macos/http_client_mac.mm
+        src/audio/macos/audio_capture_mac.mm
+        src/audio/macos/audio_encoder_mac.mm
         src/input/macos/hotkey_monitor_mac.mm
         PROPERTIES COMPILE_OPTIONS "-fobjc-arc"
     )
     target_link_libraries(hoverdict_core PUBLIC
         "-framework Foundation"
         "-framework AppKit"
+        "-framework AudioToolbox"
+        "-framework AVFoundation"
+        "-framework CoreMedia"
+        "-framework ScreenCaptureKit"
         "-framework CoreServices"
         "-framework CoreGraphics"
         "-framework CoreText"
@@ -287,6 +314,9 @@ if(HOVERDICT_BUILD_APP)
             src/ui/win/window_chrome.cpp
             src/ui/win/popup_window.cpp
             src/ui/win/popup_render.cpp
+            src/ui/win/caption_window.cpp
+            src/ui/win/caption_glass.cpp
+            src/ui/win/caption_render.cpp
             src/ui/win/word_highlight_watcher.cpp
             src/ui/win/word_highlight_renderer.cpp
             src/ui/win/word_highlight_overlay.cpp
@@ -373,6 +403,7 @@ if(HOVERDICT_BUILD_APP)
             src/ocr/macos/vision_ocr.mm
             src/audio/macos/tts_engine_mac.mm
             src/ui/macos/macos_popup_panel.mm
+            src/ui/macos/macos_caption_panel.mm
             src/ui/macos/macos_word_highlight.mm
             src/ui/macos/macos_region_overlay.mm
             src/ui/macos/macos_main_window.mm
@@ -390,6 +421,7 @@ if(HOVERDICT_BUILD_APP)
             src/ocr/macos/vision_ocr.mm
             src/audio/macos/tts_engine_mac.mm
             src/ui/macos/macos_popup_panel.mm
+            src/ui/macos/macos_caption_panel.mm
             src/ui/macos/macos_word_highlight.mm
             src/ui/macos/macos_region_overlay.mm
             src/ui/macos/macos_main_window.mm
@@ -468,6 +500,8 @@ if(HOVERDICT_BUILD_TESTS AND BUILD_TESTING)
         tests/test_input_audio.cpp
         tests/test_ui_core.cpp
         tests/test_word_locator.cpp
+        tests/test_caption.cpp
+        tests/test_caption_realtime.cpp
     )
     target_link_libraries(hoverdict_tests PRIVATE hoverdict_core)
     if(WIN32)

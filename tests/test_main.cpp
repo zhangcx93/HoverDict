@@ -60,6 +60,8 @@ int main() {
     testScientificIdentifiersAndSentencePreservation();
     testLookupHistoryAndFullExpandModel();
     testSmartCloudPipelineAndTts();
+    testLiveCaptionPipelineAndLayout();
+    testRealtimeStreamingCaptionPipeline();
 
     if (gFailures == 0) {
         std::cout << "ALL HOVERDICT CORE TESTS PASSED!\n";

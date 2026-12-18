@@ -36,6 +36,8 @@ public:
         std::function<bool()> isLocalAiStandby;
         std::function<bool(const AppConfig& cfg, const std::atomic<bool>* cancelFlag,
                            std::shared_ptr<void>& outGuard, std::string& outError)> prepareLocalAi;
+        std::function<bool(int cursorX, int cursorY, OcrHit& outHit)> resolveDirectHit;
+        std::function<void(bool frozen)> onCaptionHoverFreeze;
     };
 
     void attach(Deps deps) { deps_ = std::move(deps); }
@@ -97,8 +99,11 @@ private:
         AppConfig cfgSnap;
         std::shared_ptr<std::atomic<bool>> cancelFlag;
         std::shared_ptr<AiGate> aiGate; // Non-null for CloudApi prefetch: waits for hold confirm before calling API
+        bool hasDirectHit = false;
+        OcrHit directHit{};
     };
 
+    void setCaptionHoverFrozen(bool frozen);
     void resetPrefetchState(bool armed);
     void releaseActiveAiGate();
     uint64_t submitJob(bool isParagraphRegion, int cursorX, int cursorY, const RectI& regionRect, bool deferCloudAi);
@@ -132,6 +137,7 @@ private:
     bool bufferedAiDone_ = false;
     bool bufferedAiDoneHideIfBlank_ = false;
     std::string bufferedAiDoneError_;
+    bool captionHoverFrozen_ = false;
 };
 
 } // namespace hoverdict

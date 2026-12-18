@@ -145,6 +145,15 @@ HookConfig HotkeyStateMachine::buildHookConfig(const AppConfig& cfg) {
         }
         if (!dup && hc.paraShortcutCount < 8) hc.paraShortcutVks[hc.paraShortcutCount++] = static_cast<uint8_t>(c);
     }
+    for (int vk : cfg.captionShortcutVks) {
+        int c = canonicalVk(vk);
+        if (c <= 0 || c >= 256) continue;
+        bool dup = false;
+        for (uint8_t i = 0; i < hc.captionShortcutCount; ++i) {
+            if (hc.captionShortcutVks[i] == static_cast<uint8_t>(c)) { dup = true; break; }
+        }
+        if (!dup && hc.captionShortcutCount < 8) hc.captionShortcutVks[hc.captionShortcutCount++] = static_cast<uint8_t>(c);
+    }
     return hc;
 }
 
@@ -197,6 +206,8 @@ void HotkeyStateMachine::resetKeys() {
     contaminated_ = false;
     paraShortcutFired_ = false;
     swallowedParaKeyVk_ = 0;
+    captionShortcutFired_ = false;
+    swallowedCaptionKeyVk_ = 0;
 }
 
 void HotkeyStateMachine::cancelActiveRegionDrag(const HotkeyOps& ops) {
@@ -265,6 +276,23 @@ bool HotkeyStateMachine::matchesParaShortcutExact() const {
     if (pressedCount_ != static_cast<int>(activeCfg_.paraShortcutCount)) return false;
     for (uint8_t i = 0; i < activeCfg_.paraShortcutCount; ++i) {
         if (pressedDownAt_[activeCfg_.paraShortcutVks[i]] == 0) return false;
+    }
+    return true;
+}
+
+bool HotkeyStateMachine::isCaptionShortcutVk(int vk) const {
+    if (vk <= 0 || vk >= 256) return false;
+    for (uint8_t i = 0; i < activeCfg_.captionShortcutCount; ++i) {
+        if (activeCfg_.captionShortcutVks[i] == static_cast<uint8_t>(vk)) return true;
+    }
+    return false;
+}
+
+bool HotkeyStateMachine::matchesCaptionShortcutExact() const {
+    if (!activeCfg_.enabled || activeCfg_.captionShortcutCount == 0) return false;
+    if (pressedCount_ != static_cast<int>(activeCfg_.captionShortcutCount)) return false;
+    for (uint8_t i = 0; i < activeCfg_.captionShortcutCount; ++i) {
+        if (pressedDownAt_[activeCfg_.captionShortcutVks[i]] == 0) return false;
     }
     return true;
 }
@@ -422,7 +450,7 @@ void HotkeyStateMachine::onHoldTimer(const HotkeyOps& ops) {
 bool HotkeyStateMachine::handleKey(const KeyEvent& ev, const HotkeyOps& ops) {
     const int rawVk = ev.keyCode;
     const int vk = canonicalVk(rawVk);
-    if (vk <= 0 || vk >= 256 || (!isTargetVk(vk) && !isParaShortcutVk(vk) && isIgnorableAuxVk(vk))) return false;
+    if (vk <= 0 || vk >= 256 || (!isTargetVk(vk) && !isParaShortcutVk(vk) && !isCaptionShortcutVk(vk) && isIgnorableAuxVk(vk))) return false;
 
     if (ev.isDown) {
         if (vk == KeyCode::Escape) {
@@ -468,6 +496,19 @@ bool HotkeyStateMachine::handleKey(const KeyEvent& ev, const HotkeyOps& ops) {
             return swallowKey;
         }
 
+        // Instant Live Caption toggle shortcut (0ms delay, e.g. Ctrl+Shift+F7)
+        if (matchesCaptionShortcutExact()) {
+            const bool swallowKey = (modifierGroupIndex(vk) < 0);
+            if (!captionShortcutFired_) {
+                captionShortcutFired_ = true;
+                contaminated_ = true;
+                cancelPendingHold(ops);
+                if (swallowKey) swallowedCaptionKeyVk_ = vk;
+                emitSimpleEvent(ops, HookEventKind::CaptionToggle);
+            }
+            return swallowKey;
+        }
+
         evaluateHoldState(vk, ops);
     } else {
         bool stillDownOtherSide = false;
@@ -493,7 +534,14 @@ bool HotkeyStateMachine::handleKey(const KeyEvent& ev, const HotkeyOps& ops) {
                 swallowUp = true;
             }
         }
-        if (pressedCount_ == 0) { firedThisHold_ = false; contaminated_ = false; paraShortcutFired_ = false; }
+        if (!stillDownOtherSide && isCaptionShortcutVk(vk)) {
+            captionShortcutFired_ = false;
+            if (swallowedCaptionKeyVk_ == vk) {
+                swallowedCaptionKeyVk_ = 0;
+                swallowUp = true;
+            }
+        }
+        if (pressedCount_ == 0) { firedThisHold_ = false; contaminated_ = false; paraShortcutFired_ = false; captionShortcutFired_ = false; }
         else if (!stillDownOtherSide && isTargetVk(vk)) firedThisHold_ = false;
         evaluateHoldState(0, ops);
         if (swallowUp) return true;

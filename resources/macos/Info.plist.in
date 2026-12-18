@@ -47,6 +47,8 @@
     <key>NSAccessibilityUsageDescription</key>
     <string>HoverDict uses Accessibility/Input Monitoring to detect your hold-to-lookup shortcut without stealing focus.</string>
     <key>NSScreenCaptureUsageDescription</key>
-    <string>HoverDict captures a small region around your cursor when you trigger a lookup to run local OCR and optional AI translation.</string>
+    <string>HoverDict captures a small region around your cursor when you trigger a lookup to run local OCR and optional AI translation, and captures system audio when Live Caption is active.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>HoverDict uses the microphone only when you switch Live Caption to Microphone or System + Mic mode.</string>
 </dict>
 </plist>

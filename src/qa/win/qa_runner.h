@@ -3,6 +3,7 @@
 #include "ai/local_runtime.h"
 #include "ai/model_manager.h"
 #include "app/lookup_orchestrator.h"
+#include "caption/caption_orchestrator.h"
 #include "capture/win/screen_capture_win.h"
 #include "common/types.h"
 #include "dict/dict_downloader.h"
@@ -10,6 +11,7 @@
 #include "input/hotkey_monitor.h"
 #include "ocr/cjk_glyph_matcher.h"
 #include "ocr/win/winrt_ocr.h"
+#include "ui/win/caption_window.h"
 #include "ui/win/main_window.h"
 #include "ui/win/onboarding_window.h"
 #include "ui/win/popup_window.h"
@@ -42,6 +44,8 @@ struct QaAppContext {
     ModelManager& modelMgr;
     DictDownloader& dictDownloader;
     LookupOrchestrator& lookup;
+    CaptionOrchestrator& caption;
+    CaptionWindow& captionWnd;
 
     std::function<size_t()> totalLoadedEntries;
     std::function<void()> shutdown;

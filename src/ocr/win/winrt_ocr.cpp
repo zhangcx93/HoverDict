@@ -351,6 +351,7 @@ struct WinrtOcrEngine::Impl {
     struct PassDiagnostics {
         bool sawBoxAtCursor = false;
         bool sawGarbledNearCursor = false;
+        bool sawAnyLines = false;
     };
 
     static bool hasWordBoxAtCursor(const std::vector<OcrLineBox>& lines,
@@ -407,6 +408,7 @@ struct WinrtOcrEngine::Impl {
 
             std::vector<OcrLineBox> primaryLines;
             hit = runEngineOnBitmap(engines[order[0]], bmp, img, subRect, scaleFactor, isKnownWord, opts, &primaryLines);
+            if (!primaryLines.empty()) diag.sawAnyLines = true;
             const bool primarySawGarbled = hasGarbledLineNearCursor(primaryLines, img.cursorX, img.cursorY, img.dpi);
             if (primarySawGarbled) diag.sawGarbledNearCursor = true;
             if (hasWordBoxAtCursor(primaryLines, img.cursorX, img.cursorY, img.dpi)) diag.sawBoxAtCursor = true;
@@ -427,6 +429,7 @@ struct WinrtOcrEngine::Impl {
 
                 std::vector<OcrLineBox> nextLines;
                 OcrHit nextHit = runEngineOnBitmap(engines[order[k]], bmp, img, subRect, scaleFactor, isKnownWord, opts, &nextLines);
+                if (!nextLines.empty()) diag.sawAnyLines = true;
                 if (hasGarbledLineNearCursor(nextLines, img.cursorX, img.cursorY, img.dpi)) diag.sawGarbledNearCursor = true;
                 if (hasWordBoxAtCursor(nextLines, img.cursorX, img.cursorY, img.dpi)) diag.sawBoxAtCursor = true;
 
@@ -544,9 +547,11 @@ OcrHit WinrtOcrEngine::recognizeAtCursor(const CapturedImage& img,
         const Impl::CursorLocalStats localStats = Impl::estimateCursorLocalStats(img);
         // Only retry with inverted contrast on dark backgrounds when OCR failed due to low contrast
         // or missed boxes — NOT when crisp high-contrast glyphs were already segmented at the cursor
-        // and explicitly rejected as garbled/unsupported script (e.g. Arabic/Hebrew/Hindi).
+        // (or cleanly segmented elsewhere on the same dark page) and rejected as unsupported script
+        // (e.g. Korean/Arabic/Hebrew/Hindi without an installed OCR pack).
         const bool rejectedHighContrastScript =
-            (pass1Diag.sawBoxAtCursor || pass1Diag.sawGarbledNearCursor) && localStats.contrast >= 110;
+            ((pass1Diag.sawBoxAtCursor || pass1Diag.sawGarbledNearCursor) && localStats.contrast >= 110) ||
+            (pass1Diag.sawAnyLines && localStats.contrast >= 140);
         if (localStats.avgLum < 145.0 && !rejectedHighContrastScript) {
             OcrHit retry = impl_->runPass(img, subRect, scale, true, isKnownWord, opts, order);
             if (retry.found) {

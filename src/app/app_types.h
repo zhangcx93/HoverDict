@@ -69,7 +69,8 @@ struct UiEvent {
         MainAiResult,
         AiStatus,
         DictsLoaded,
-        TtsState
+        TtsState,
+        CaptionUpdated
     } kind = Kind::AiDone;
 
     uint64_t requestId = 0;

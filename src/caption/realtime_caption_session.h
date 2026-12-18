@@ -1,0 +1,207 @@
+#pragma once
+
+#include "audio/audio_codec.h"
+#include "platform/websocket.h"
+
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+namespace hoverdict {
+
+enum class RealtimeStreamKind : uint8_t {
+    None = 0,
+    GeminiLiveTranscribe,
+    OpenAiRealtimeTranscribe
+};
+
+struct RealtimeSessionConfig {
+    RealtimeStreamKind kind = RealtimeStreamKind::None;
+    std::string endpoint; // User's configured HTTP/HTTPS endpoint (e.g. https://generativelanguage.googleapis.com/v1beta)
+    std::string apiKey;
+    // Optional explicit model override (empty = latest provider default: gemini-transcribe-live-1 / gpt-live-transcribe)
+    std::string modelOverride;
+};
+
+struct RealtimeCaptionCallbacks {
+    // Low-latency live partial text updated while speaker is actively talking (~100-350ms).
+    std::function<void(const std::string& interimText)> onInterimTranscript;
+    // Finalized, auto-corrected, punctuated segment committed by server ASR.
+    std::function<void(const std::string& finalText)> onFinalTranscript;
+    // Status updates (connecting / reconnecting / active model).
+    std::function<void(const std::string& statusText, bool isError)> onStatus;
+    // Fired when a WebSocket connection closes/rolls over/sleeps so the reconciler seals any open turn cleanly.
+    std::function<void()> onSessionBoundary;
+    // Fired if WebSocket streaming is unavailable on this endpoint/key so orchestrator can fall back to pipelined REST.
+    std::function<void(const std::string& reason)> onFatalFallbackToRest;
+};
+
+// Pure protocol helpers (exposed for deterministic unit tests & mock WebSocket verification).
+struct GeminiLiveServerEvent {
+    bool isSetupComplete = false;
+    bool isGoAway = false;
+    bool turnComplete = false;
+    bool interrupted = false;
+    bool inputFinished = false;
+    bool hasModelOutput = false;
+    std::string interimText;
+    std::string finalText;
+    std::string resumptionHandle;
+    bool resumptionValid = false;
+    std::string goAwayTimeLeft;
+};
+
+struct OpenAiRealtimeServerEvent {
+    std::string type;
+    std::string itemId;
+    std::string delta;
+    std::string transcript;
+    std::string errorMessage;
+    std::string errorCode;
+};
+
+std::string buildGeminiLiveWsUrl(const std::string& endpoint, const std::string& apiKey);
+std::string buildOpenAiRealtimeWsUrl(const std::string& endpoint);
+
+std::string buildGeminiLiveSetupJson(const std::string& modelName,
+                                     bool isDedicatedTranscribe,
+                                     bool minimalSetup,
+                                     const std::string& resumptionHandle = {});
+std::string buildGeminiLiveAudioChunkJson(const int16_t* pcm16Mono16k, size_t sampleCount);
+std::string buildGeminiLiveAudioStreamEndJson();
+bool parseGeminiLiveServerMessage(const std::string& jsonText, GeminiLiveServerEvent& out);
+
+std::string buildOpenAiRealtimeSetupJson(const std::string& modelName, bool useServerVad);
+std::string buildOpenAiRealtimeAudioAppendJson(const int16_t* pcm16Mono24k, size_t sampleCount);
+std::string buildOpenAiRealtimeAudioCommitJson();
+bool parseOpenAiRealtimeServerMessage(const std::string& jsonText, OpenAiRealtimeServerEvent& out);
+
+// Stateful causal 16 kHz -> 24 kHz mono PCM16 upsampler (exact 3:2 ratio for OpenAI Realtime API).
+struct Upsampler16kTo24k {
+    int16_t prevSample = 0;
+    int16_t pendingOdd = 0;
+    bool hasPrev = false;
+    bool hasPendingOdd = false;
+
+    void reset() {
+        prevSample = 0;
+        pendingOdd = 0;
+        hasPrev = false;
+        hasPendingOdd = false;
+    }
+
+    void process(const int16_t* in16k, size_t count, std::vector<int16_t>& out24k);
+};
+
+// Full-duplex real-time WebSocket ASR streamer for Gemini Live (gemini-transcribe-live-1) and
+// OpenAI Realtime (gpt-live-transcribe / gpt-4o-mini-transcribe).
+// Streams 100ms raw PCM16 chunks continuously with zero audio-thread blocking, handles automatic
+// model negotiation, idle connection sleep, and seamless 8.5-min / GoAway session rollover.
+class RealtimeCaptionSession {
+public:
+    RealtimeCaptionSession();
+    ~RealtimeCaptionSession();
+
+    RealtimeCaptionSession(const RealtimeCaptionSession&) = delete;
+    RealtimeCaptionSession& operator=(const RealtimeCaptionSession&) = delete;
+
+    void start(const RealtimeSessionConfig& cfg, RealtimeCaptionCallbacks cbs);
+    void stop();
+
+    // Non-blocking PCM16 16kHz mono audio feeder (called from WASAPI / ScreenCaptureKit thread).
+    void pushPcm16(const int16_t* samples, size_t count);
+
+    // Flushes trailing active utterance (e.g. when switching audio source or ending a clip).
+    void flushActiveSpeech();
+
+    // Suspends or resumes streaming cleanly: pausing closes the active WebSocket, clears stale
+    // audio queues & resumption handles, and sleeps at 0% CPU; resuming opens a fresh low-latency socket.
+    void setPaused(bool paused);
+
+    bool isRunning() const { return running_.load(std::memory_order_acquire); }
+    bool isConnected() const { return connected_.load(std::memory_order_acquire); }
+    bool isHearingSpeech() const { return hearingSpeech_.load(std::memory_order_acquire); }
+    std::string activeModelName() const;
+
+private:
+    struct OutboundItem {
+        enum class Kind : uint8_t { AudioPcm16k, FlushEnd };
+        Kind kind = Kind::AudioPcm16k;
+        std::vector<int16_t> pcm;
+    };
+
+    void runLoop();
+    bool connectAndSetup(platform::WebSocketClient& ws,
+                         int setupTier,
+                         const std::string& resumptionHandle,
+                         std::string& outModelName,
+                         bool& outIsDedicatedTranscribe,
+                         bool& outUseManualCommit,
+                         std::string& outError,
+                         bool& outPermanentModelReject);
+    void handleIncomingJson(const std::string& jsonText,
+                            bool isDedicatedTranscribe);
+    void flushFallbackAccumIfNeeded(bool force);
+
+    static constexpr size_t kChunkSamples100Ms = (kCaptionSampleRate * 100) / 1000; // 1600 samples = 100 ms
+    static constexpr size_t kPreRollChunks = 3;                                     // 300 ms pre-roll
+    static constexpr size_t kMaxQueuedChunks = 24;                                  // 2.4 s max backpressure cap
+
+    RealtimeSessionConfig cfg_;
+    RealtimeCaptionCallbacks cbs_;
+
+    std::atomic<bool> running_{ false };
+    std::atomic<bool> stopRequested_{ false };
+    std::atomic<bool> paused_{ false };
+    std::atomic<bool> connected_{ false };
+    std::atomic<bool> hearingSpeech_{ false };
+
+    mutable std::mutex metaMu_;
+    std::string activeModelName_;
+
+    // Audio ingress gate state (protected by audioMu_)
+    std::mutex audioMu_;
+    std::vector<int16_t> chunkAccum_;
+    std::deque<std::vector<int16_t>> preRoll_;
+    bool streamAwake_ = false;
+    uint32_t silentChunksSinceVoice_ = 0;
+    uint32_t activeChunksSinceCommit_ = 0;
+    uint32_t voiceStreakChunks_ = 0;
+    float noiseFloorRms_ = 0.0020f;
+
+    // Outbound send queue (protected by queueMu_)
+    std::mutex queueMu_;
+    std::condition_variable queueCv_;
+    std::deque<OutboundItem> sendQueue_;
+    bool wakeRequested_ = false;
+    uint64_t lastAudioEnqueueMs_ = 0;
+
+    // Live socket session state (protected by wsEventMu_)
+    std::mutex wsEventMu_;
+    std::condition_variable wsEventCv_;
+    bool setupComplete_ = false;
+    bool peerClosed_ = false;
+    uint16_t peerCloseCode_ = 0;
+    std::string peerCloseReason_;
+    std::string peerError_;
+    bool goAwayReceived_ = false;
+    std::string resumptionHandle_;
+
+    // Parser accumulation state (protected by parseMu_)
+    std::mutex parseMu_;
+    std::string fallbackAccum_;
+    uint64_t fallbackLastUpdateMs_ = 0;
+    std::unordered_map<std::string, std::string> openaiItemDeltas_;
+    std::string lastEmittedInterim_;
+
+    std::thread worker_;
+};
+
+} // namespace hoverdict

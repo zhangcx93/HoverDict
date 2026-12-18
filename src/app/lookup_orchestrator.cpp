@@ -78,6 +78,7 @@ void LookupOrchestrator::start() {
 }
 
 void LookupOrchestrator::stop() {
+    setCaptionHoverFrozen(false);
     cancelActive();
     worker_.stop();
 }
@@ -95,6 +96,12 @@ void LookupOrchestrator::releaseActiveAiGate() {
         gate = activeAiGate_;
     }
     if (gate) gate->release();
+}
+
+void LookupOrchestrator::setCaptionHoverFrozen(bool frozen) {
+    if (captionHoverFrozen_ == frozen) return;
+    captionHoverFrozen_ = frozen;
+    if (deps_.onCaptionHoverFreeze) deps_.onCaptionHoverFreeze(frozen);
 }
 
 void LookupOrchestrator::resetPrefetchState(bool armed) {
@@ -126,8 +133,16 @@ uint64_t LookupOrchestrator::submitJob(bool isParagraphRegion, int cursorX, int 
         activeCancel_ = cancelFlag;
         activeAiGate_ = aiGate;
     }
+    bool hasDirectHit = false;
+    OcrHit directHit;
+    if (!isParagraphRegion && deps_.resolveDirectHit) {
+        hasDirectHit = deps_.resolveDirectHit(cursorX, cursorY, directHit) && directHit.found;
+    }
+    setCaptionHoverFrozen(hasDirectHit);
+
     worker_.submit(LookupJob{ reqId, isParagraphRegion, cursorX, cursorY, regionRect,
-                              *deps_.cfg, std::move(cancelFlag), std::move(aiGate) });
+                              *deps_.cfg, std::move(cancelFlag), std::move(aiGate),
+                              hasDirectHit, std::move(directHit) });
     return reqId;
 }
 
@@ -206,6 +221,7 @@ void LookupOrchestrator::cancelPrefetch() {
     ++currentReqId_;
     cancelActive();
     deps_.wordHighlight->cancelUnarmed(cancelledReq);
+    setCaptionHoverFrozen(false);
     resetPrefetchState(false);
 }
 
@@ -289,6 +305,7 @@ void LookupOrchestrator::onPopupDismissed(bool isEscape) {
         deps_.wordHighlight->onPopupDismissed(isEscape);
         ++currentReqId_;
         cancelActive();
+        setCaptionHoverFrozen(false);
         resetPrefetchState(false);
     }
 }
@@ -441,12 +458,17 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
     if (cancelFlag->load(std::memory_order_acquire)) return;
     const auto tCapDone = std::chrono::steady_clock::now();
 
-    OcrPickupOptions ocrOpts;
-    ocrOpts.sourceLanguages = cfgSnap.sourceLanguages;
-    ocrOpts.cancelFlag = cancelFlag.get();
-    OcrHit hit = deps_.ocr->recognizeAtCursor(img, [this](const std::string& w) {
-        return deps_.dictMgr->containsWord(w);
-    }, ocrOpts);
+    OcrHit hit;
+    if (job.hasDirectHit) {
+        hit = job.directHit;
+    } else {
+        OcrPickupOptions ocrOpts;
+        ocrOpts.sourceLanguages = cfgSnap.sourceLanguages;
+        ocrOpts.cancelFlag = cancelFlag.get();
+        hit = deps_.ocr->recognizeAtCursor(img, [this](const std::string& w) {
+            return deps_.dictMgr->containsWord(w);
+        }, ocrOpts);
+    }
     if (cancelFlag->load(std::memory_order_acquire)) return;
     const auto tOcrDone = std::chrono::steady_clock::now();
 
@@ -617,8 +639,12 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
         off->ocrHit.lineWords.clear();
         if (!hit.wordRect.empty()) {
             off->wordBackdrop = analyzeWordBackdrop(img, hit.wordRect);
-            off->wordSignature = extractWordContentSignature(img, hit.wordRect);
-            off->wordAnchor = platform::captureWordHighlightAnchor(img, hit.wordRect);
+            if (job.hasDirectHit) {
+                off->wordAnchor.enableContentWatch = false;
+            } else {
+                off->wordSignature = extractWordContentSignature(img, hit.wordRect);
+                off->wordAnchor = platform::captureWordHighlightAnchor(img, hit.wordRect);
+            }
         }
         off->capInfo = img.cloneMetadata();
         off->aiPending = aiEnabled;
@@ -631,7 +657,8 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
     if (!aiEnabled || cancelFlag->load(std::memory_order_acquire)) return;
 
     const bool isCloud = isCloudProvider;
-    const bool needVisionCheck = shouldAttachVisionForCloudLookup(hit, initialDict.found, img.context);
+    const bool needVisionCheck = !job.hasDirectHit &&
+        shouldAttachVisionForCloudLookup(hit, initialDict.found, img.context);
     const bool attachVision = needVisionCheck &&
         probeVisionCapability(cfgSnap, aiEnabled, cancelFlag.get());
     if (cancelFlag->load(std::memory_order_acquire)) return;

@@ -21,6 +21,7 @@ public:
         std::function<void()> onOpenOnboarding;
         std::function<void()> onToggleHoverEnabled;
         std::function<void()> onStartSnip;
+        std::function<void()> onToggleLiveCaption;
         std::function<uint64_t(uint64_t reqId, const std::string& query, bool isSentence, const DictEntry* dict)> onRecordManualSearch;
         std::function<void(uint64_t reqId, uint64_t itemId)> onBindManualAiToItem;
         std::function<void(uint64_t id)> onDeleteHistory;
@@ -43,6 +44,7 @@ public:
                        const DictEntry* correctedDict = nullptr, uint64_t resolvedHistoryId = 0);
     void onHistoryUpdated(uint64_t affectedId, bool scrollRailToStart);
     void onTtsStateChanged(uint64_t gen, bool speaking);
+    void setLiveCaptionActive(bool active);
     void refreshPermissionsBanner();
 
     struct Impl;

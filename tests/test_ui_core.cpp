@@ -336,7 +336,7 @@ void testCrossPlatformSourceInvariants() {
     std::filesystem::path srcRoot = fsPathFromUtf8("src");
 #endif
     const char* sharedDirs[] = {
-        "common", "dict", "ocr", "ai", "input", "capture", "audio", "app", "ui", "platform"
+        "common", "dict", "ocr", "ai", "input", "capture", "audio", "caption", "app", "ui", "platform"
     };
     std::vector<std::filesystem::path> sharedFiles;
     for (const char* d : sharedDirs) {
