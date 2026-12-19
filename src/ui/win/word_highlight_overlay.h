@@ -53,6 +53,7 @@ public:
     bool isExcludedFromCapture() const { return excludedFromCapture_; }
     bool wasContentLost() const { return contentLost_; }
     float currentAlpha() const { return alpha_; }
+    RectI activeWordRectForQa() const { return wordRect_; }
     uint64_t activeRequestId() const override { return activeReqId_; }
     HWND hwnd() const { return hwnd_; }
     void finishAnimationsNow();

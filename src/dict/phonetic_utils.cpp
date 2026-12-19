@@ -368,6 +368,104 @@ bool hasPinyinUniqueToneMark(const std::string& s) {
     return false;
 }
 
+bool looksLikeChinesePinyinForNonChineseWord(const std::string& word, const std::string& phonetic) {
+    const std::string s = trimAscii(phonetic);
+    if (s.empty() || hasKanaOrHangul(s) || hasIpaSpecificChars(s)) return false;
+
+    bool sawNonOuToneMark = false;
+    bool sawOuMacron = false;
+    std::vector<std::string> baseSyls;
+    std::string cur;
+    auto flushSyl = [&]() {
+        if (!cur.empty()) {
+            baseSyls.push_back(std::move(cur));
+            cur.clear();
+        }
+    };
+
+    for (size_t pos = 0; pos < s.size(); ) {
+        const uint32_t cp = decodeUtf8Codepoint(s, pos);
+        if (cp == ' ' || cp == '\'' || cp == '-') {
+            flushSyl();
+            continue;
+        }
+        if (cp == 0x0300 || cp == 0x0301 || cp == 0x030C) { sawNonOuToneMark = true; continue; }
+        if (cp == 0x0304) { sawOuMacron = true; continue; }
+        const uint32_t lo = toLowerCodepoint(cp);
+        if (lo >= 'a' && lo <= 'z') {
+            cur.push_back(static_cast<char>(lo));
+            continue;
+        }
+        if (lo == 0x014D || lo == 0x016B) { // ō ū (shared with Japanese Hepburn Romaji)
+            sawOuMacron = true;
+            cur.push_back(lo == 0x014D ? 'o' : 'u');
+        } else if (lo == 0x0101 || lo == 0x00E1 || lo == 0x01CE || lo == 0x00E0) {
+            sawNonOuToneMark = true; cur.push_back('a');
+        } else if (lo == 0x0113 || lo == 0x00E9 || lo == 0x011B || lo == 0x00E8) {
+            sawNonOuToneMark = true; cur.push_back('e');
+        } else if (lo == 0x012B || lo == 0x00ED || lo == 0x01D0 || lo == 0x00EC) {
+            sawNonOuToneMark = true; cur.push_back('i');
+        } else if (lo == 0x00F3 || lo == 0x01D2 || lo == 0x00F2) {
+            sawNonOuToneMark = true; cur.push_back('o');
+        } else if (lo == 0x00FA || lo == 0x01D4 || lo == 0x00F9) {
+            sawNonOuToneMark = true; cur.push_back('u');
+        } else if (lo == 0x00FC || (lo >= 0x01D5 && lo <= 0x01DC)) {
+            sawNonOuToneMark = true; cur += "\xC3\xBC";
+        } else if (lo == 0x0144 || lo == 0x0148 || lo == 0x01F9) {
+            sawNonOuToneMark = true; cur.push_back('n');
+        } else if (lo == 0x1E3F) {
+            sawNonOuToneMark = true; cur.push_back('m');
+        } else {
+            return false;
+        }
+    }
+    flushSyl();
+    if (baseSyls.empty() || (!sawNonOuToneMark && !sawOuMacron)) return false;
+
+    auto canSegmentPinyinBase = [](const std::string& tok) -> bool {
+        if (tok.empty()) return false;
+        if (isValidPinyinSyllableBase(tok)) return true;
+        if (tok.size() > 36) return false;
+        std::vector<uint8_t> dp(tok.size() + 1, 0);
+        dp[0] = 1;
+        for (size_t i = 0; i < tok.size(); ++i) {
+            if (!dp[i]) continue;
+            for (size_t len = 1; len <= 7 && i + len <= tok.size(); ++len) {
+                if (isValidPinyinSyllableBase(tok.substr(i, len))) {
+                    dp[i + len] = 1;
+                }
+            }
+        }
+        return dp[tok.size()] != 0;
+    };
+
+    for (const auto& syl : baseSyls) {
+        if (!canSegmentPinyinBase(syl)) return false;
+    }
+    if (sawNonOuToneMark) return true;
+    const size_t wordCps = countUtf8Codepoints(trimAscii(word));
+    return (baseSyls.size() >= 2 && baseSyls.size() == wordCps);
+}
+
+bool isCrossScriptInvalidLemma(const std::string& word, const std::string& lemma) {
+    if (word.empty() || lemma.empty()) return false;
+    const ScriptCounts wSc = countScriptsUtf8(word);
+    const ScriptCounts lSc = countScriptsUtf8(lemma);
+    if (wSc.total() == 0 || lSc.total() == 0) return true;
+    if ((wSc.cjk + wSc.kana) > 0 && wSc.latin == 0) return (lSc.cjk + lSc.kana) == 0 || lSc.latin > 0;
+    if (wSc.hangul > 0 && wSc.latin == 0) return lSc.hangul == 0 || lSc.latin > 0;
+    if (wSc.cyrillic > 0 && wSc.latin == 0) return lSc.cyrillic == 0 || lSc.latin > 0;
+    if (wSc.arabic > 0 && wSc.latin == 0) return lSc.arabic == 0 || lSc.latin > 0;
+    if (wSc.hebrew > 0 && wSc.latin == 0) return lSc.hebrew == 0 || lSc.latin > 0;
+    if (wSc.greek > 0 && wSc.latin == 0) return lSc.greek == 0 || lSc.latin > 0;
+    if (wSc.indic > 0 && wSc.latin == 0) return lSc.indic == 0 || lSc.latin > 0;
+    if (wSc.unspacedBrahmic > 0 && wSc.latin == 0) return lSc.unspacedBrahmic == 0 || lSc.latin > 0;
+    if (wSc.latin > 0 && (wSc.cjk + wSc.kana + wSc.hangul + wSc.cyrillic + wSc.arabic) == 0) {
+        return lSc.latin == 0 || (lSc.cjk + lSc.kana + lSc.hangul + lSc.cyrillic + lSc.arabic) > 0;
+    }
+    return false;
+}
+
 bool isPureInflectionStubEntry(const DictEntry& entry) {
     if (entry.senses.empty()) return true;
     if (entry.senses.size() != 1) return false;
@@ -603,6 +701,30 @@ std::string normalizePhoneticForWord(const std::string& word, const std::string&
 
     if (isMissingOrStubPhonetic(s, word)) return {};
 
+    // Reject raw-word / hyphenated spelling echoes lacking IPA symbols across all scripts
+    // (e.g. Hangul "작업파일" echoed as phonetic, or "çocuk-lar-ın" on "çocukların").
+    if (!zhWord && !hasIpaSpecificChars(s)) {
+        const std::string hw = trimAscii(word);
+        if (!hw.empty()) {
+            auto flattenEcho = [](const std::string& v) {
+                std::string flat;
+                for (size_t pos = 0; pos < v.size(); ) {
+                    const size_t b0 = pos;
+                    const uint32_t cp = decodeUtf8Codepoint(v, pos);
+                    if (cp == '-' || cp == '.' || cp == ' ' || cp == '\'' || cp == 0x00B7) continue;
+                    flat.append(v, b0, pos - b0);
+                }
+                return flat;
+            };
+            const bool trMode = hasTurkishSpecificChars(hw) || hasTurkishSpecificChars(s);
+            const std::string flatS = toLowerUtf8(flattenEcho(s), trMode);
+            const std::string flatHw = toLowerUtf8(flattenEcho(hw), trMode);
+            if (!flatS.empty() && flatS == flatHw) {
+                return {};
+            }
+        }
+    }
+
     // Normalize ECDICT IPA quirks only for non-Chinese phonetic transcriptions
     if (!zhWord) {
         s = normalizeIpaQuirks(s);
@@ -651,21 +773,39 @@ bool isChineseHeadwordDictSource(const std::string& source, const std::string& p
 
 bool stripMismatchedChineseDictForContext(DictEntry& dict,
                                           const std::string& contextSentence,
-                                          const std::string& aiPhonetic) {
+                                          const std::string& aiPhonetic,
+                                          const std::string& aiSourceLang) {
     if (!dict.found) return false;
     const ScriptCounts ctxSc = countScriptsUtf8(contextSentence);
-    const bool isJaOrKo = (ctxSc.kana > 0 || ctxSc.hangul > 0 || hasKanaOrHangul(aiPhonetic));
-    if (!isJaOrKo) return false;
+    const std::string lowLang = toLowerAscii(trimAscii(aiSourceLang));
+    const bool langIsJaOrKo = (lowLang == "ja" || lowLang.rfind("ja-", 0) == 0 ||
+                               lowLang == "ko" || lowLang.rfind("ko-", 0) == 0);
+    const bool isJaOrKo = (ctxSc.kana > 0 || ctxSc.hangul > 0 || hasKanaOrHangul(aiPhonetic) || langIsJaOrKo);
+    const bool langIsNonEn = !lowLang.empty() && lowLang != "en" && lowLang.rfind("en-", 0) != 0;
+
+    // Language-neutral proclitic fallback (e.g. "L'intelligence", "d'aujourd'hui", "qu'une" resolved via lemma):
+    // exact English entries like "o'clock" have empty lemma and normal contractions like "don't" have apostrophe >= 3.
+    const size_t apos = dict.queriedWord.find('\'');
+    const bool procliticLemmaFallback = !dict.lemma.empty() && apos >= 1 && apos <= 2 && dict.queriedWord.size() >= 4;
 
     const std::string hw = !dict.headword.empty() ? dict.headword : dict.queriedWord;
-    if (countScriptsUtf8(hw).latin > 0) return false;
+    const bool hwHasLatin = countScriptsUtf8(hw).latin > 0;
+    const bool stripZhDict = isJaOrKo && !hwHasLatin;
+    const bool stripEnDict = hwHasLatin && (langIsNonEn || (lowLang.empty() && procliticLemmaFallback));
+    if (!stripZhDict && !stripEnDict) return false;
+
+    auto shouldStrip = [&](const std::string& src, const std::string& ph, const std::string& hwLang) {
+        if (stripZhDict && (hwLang == "zh" || isChineseHeadwordDictSource(src, ph))) return true;
+        if (stripEnDict && (hwLang == "en" || toLowerAscii(trimAscii(src)).find("ecdict") != std::string::npos)) return true;
+        return false;
+    };
 
     bool strippedAny = false;
     if (!dict.dictBlocks.empty()) {
         std::vector<DictSourceBlock> kept;
         kept.reserve(dict.dictBlocks.size());
         for (auto& blk : dict.dictBlocks) {
-            if (isChineseHeadwordDictSource(blk.source, blk.phonetic)) strippedAny = true;
+            if (shouldStrip(blk.source, blk.phonetic, blk.headwordLang)) strippedAny = true;
             else kept.push_back(std::move(blk));
         }
         if (!kept.empty()) {
@@ -673,6 +813,7 @@ bool stripMismatchedChineseDictForContext(DictEntry& dict,
             dict.dictBlocks = std::move(kept);
             const auto& top = dict.dictBlocks.front();
             dict.source = top.source;
+            dict.headwordLang = top.headwordLang;
             if (!top.headword.empty()) dict.headword = top.headword;
             dict.phonetic = top.phonetic;
             dict.tags = top.tags;
@@ -683,10 +824,10 @@ bool stripMismatchedChineseDictForContext(DictEntry& dict,
         }
     }
 
-    if (strippedAny || isChineseHeadwordDictSource(dict.source, dict.phonetic)) {
+    if (strippedAny || shouldStrip(dict.source, dict.phonetic, dict.headwordLang)) {
         const std::string qw = !dict.queriedWord.empty() ? dict.queriedWord : hw;
         dict = DictEntry{};
-        dict.headword = hw;
+        dict.headword = qw;
         dict.queriedWord = qw;
         return true;
     }
@@ -709,7 +850,9 @@ bool applyAiDictionaryGaps(DictEntry& dict,
 
     const bool trMode = hasTurkishSpecificChars(headword) || hasTurkishSpecificChars(ai.lemma);
     std::string cleanLemma = sanitizeAiWord(ai.lemma);
-    if (!cleanLemma.empty() && toLowerUtf8(cleanLemma, trMode) == toLowerUtf8(headword, trMode)) {
+    if (!cleanLemma.empty() &&
+        (isCrossScriptInvalidLemma(headword, cleanLemma) ||
+         toLowerUtf8(cleanLemma, trMode) == toLowerUtf8(headword, trMode))) {
         cleanLemma.clear();
     }
 

@@ -88,6 +88,10 @@ std::vector<std::string> buildManagedLlamaArgs(const ManagedLlamaLaunchParams& p
     add("--alias", params.alias);
     args.push_back("--no-ui");
     add("--parallel", "1");
+    add("--cache-ram", std::to_string(std::max(0, params.cacheRamMiB)));
+    if (params.ctxCheckpoints >= 0) {
+        add("--ctx-checkpoints", std::to_string(params.ctxCheckpoints));
+    }
     add("--flash-attn", accel.flashAttnArg);
     add("--reasoning", "off");
     return args;

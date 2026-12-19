@@ -38,19 +38,38 @@ void testAsyncHttpInstantCancel() {
 
 void testModelCatalogAndManager() {
     const auto& cat = getOfficialModelCatalog();
-    EXPECT_TRUE(cat.size() >= 8);
-    int vlmCount = 0, mtCount = 0;
+    EXPECT_TRUE(cat.size() >= 11);
+    int vlmCount = 0, mtCount = 0, speechCount = 0, ttsCount = 0;
     for (const auto& s : cat) {
         EXPECT_TRUE(!s.id.empty() && !s.displayName.empty() && s.hfRepo.find('/') != std::string::npos);
-        EXPECT_TRUE(!s.ggufFile.empty() && s.approxStorageBytes > 500ULL * 1024ULL * 1024ULL && s.estVramGb > 0.5f);
-        if (s.role == ModelRole::VisionAndTranslate) { EXPECT_TRUE(!s.mmprojFile.empty()); ++vlmCount; }
-        else ++mtCount;
+        EXPECT_TRUE(!s.ggufFile.empty());
+        if (s.role == ModelRole::VisionAndTranslate) {
+            EXPECT_TRUE(!s.mmprojFile.empty() && s.approxStorageBytes > 500ULL * 1024ULL * 1024ULL && s.estVramGb > 0.5f);
+            ++vlmCount;
+        } else if (s.role == ModelRole::TranslatorOnly) {
+            EXPECT_TRUE(s.approxStorageBytes > 500ULL * 1024ULL * 1024ULL && s.estVramGb > 0.5f);
+            ++mtCount;
+        } else if (s.role == ModelRole::SpeechRecognition) {
+            EXPECT_TRUE(s.approxStorageBytes > 500ULL * 1024ULL * 1024ULL && s.estVramGb > 0.5f);
+            ++speechCount;
+        } else if (s.role == ModelRole::TextToSpeech) {
+            EXPECT_TRUE(s.approxStorageBytes >= 20ULL * 1024ULL * 1024ULL && s.estVramGb >= 0.0f);
+            ++ttsCount;
+        }
     }
-    EXPECT_TRUE(vlmCount >= 4 && mtCount >= 3);
+    EXPECT_TRUE(vlmCount >= 4 && mtCount >= 3 && speechCount >= 2 && ttsCount >= 3);
     EXPECT_TRUE(findOfficialModelById("qwen3.5-9b-q4_k_m") != nullptr);
     EXPECT_TRUE(findOfficialModelById("hy-mt3-7b-q4_k_m") != nullptr);
+    EXPECT_TRUE(findOfficialModelById("kokoro-82m") != nullptr);
+    EXPECT_TRUE(findOfficialModelById("lfm3-audio-2b-q4_k_m") != nullptr);
+    EXPECT_TRUE(findOfficialModelById("tiny-voca-4.5m") != nullptr);
     EXPECT_TRUE(isDedicatedMtModelName("Hy-MT3-7B-Q4_K_M"));
     EXPECT_TRUE(!isDedicatedMtModelName("Qwen3.5-9B-Q4_K_M"));
+    EXPECT_TRUE(isTtsModelName("ggml-org/Kokoro-82M-GGUF"));
+    EXPECT_TRUE(isTtsModelName("LiquidAI/LFM3-Audio-2B-GGUF"));
+    EXPECT_TRUE(isTtsModelName("tiny-voca-Q8_0.gguf"));
+    EXPECT_TRUE(!isTtsModelName("Qwen3.5-9B-Q4_K_M.gguf"));
+    EXPECT_TRUE(!isTtsModelName("Qwen3-ASR-1.7B-Q8_0.gguf"));
 
     std::string repo, qh;
     parseMarketInput("https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/tree/main", repo, qh);
@@ -106,28 +125,60 @@ void testModelCatalogAndManager() {
         mf << R"({"id":"hy-mt3-7b-q4_k_m","display_name":"Hy-MT3 7B","alias":"hy-mt3-7b","role":"translator","is_dedicated_mt":true,"source":"official","model_file":"Hy-MT3-7B-Q4_K_M.gguf","mmproj_file":""})";
     }
 
+    std::wstring ttsDir = pathToWide(fsPathFromWide(testDir) / "kokoro-82m");
+    ensureDirRecursiveW(ttsDir);
+    writeDummy(pathToWide(fsPathFromWide(ttsDir) / "Kokoro-82M-F16.gguf"), 3072);
+    {
+        std::ofstream mf(fsPathFromWide(ttsDir) / "model.json", std::ios::binary | std::ios::trunc);
+        mf << R"({"id":"kokoro-82m","display_name":"Kokoro 82M","alias":"kokoro-82m","role":"tts","is_dedicated_mt":false,"source":"official","model_file":"Kokoro-82M-F16.gguf","mmproj_file":""})";
+    }
+
     std::wstring extFile = tmpDir + L"hoverdict_ext_custom.gguf";
     writeDummy(extFile, 2048);
 
     ModelManager mgr(testDir);
     auto list = mgr.scanInstalledModels();
-    EXPECT_EQ(list.size(), static_cast<size_t>(2));
-    EXPECT_EQ(mgr.totalManagedStorageBytes(list), static_cast<uint64_t>(4096 + 1024 + 8192));
+    EXPECT_EQ(list.size(), static_cast<size_t>(3));
+    EXPECT_EQ(mgr.totalManagedStorageBytes(list), static_cast<uint64_t>(4096 + 1024 + 8192 + 3072));
 
     std::string manId, err;
     EXPECT_TRUE(mgr.addManualModel("My Custom MT", wideToUtf8(extFile), "", ModelRole::TranslatorOnly, true, manId, err));
     list = mgr.scanInstalledModels();
-    EXPECT_EQ(list.size(), static_cast<size_t>(3));
+    EXPECT_EQ(list.size(), static_cast<size_t>(4));
 
-    const InstalledModel *vm = nullptr, *tm = nullptr;
+    const InstalledModel *vm = nullptr, *tm = nullptr, *ttsM = nullptr;
     for (const auto& m : list) {
         if (m.id == "qwen3-vl-4b") vm = &m;
         if (m.id == "hy-mt3-7b-q4_k_m") tm = &m;
+        if (m.id == "kokoro-82m") ttsM = &m;
     }
     EXPECT_TRUE(vm != nullptr && vm->hasVision() && tm != nullptr && tm->isDedicatedMt);
+    EXPECT_TRUE(ttsM != nullptr && ttsM->role == ModelRole::TextToSpeech && !ttsM->hasVision());
+
+    // Auto-bind must never select a TTS model as the primary vision/translation model
+    {
+        std::wstring ttsOnlyDir = tmpDir + L"hoverdict_tts_only_autobind_test";
+        ensureDirRecursiveW(ttsOnlyDir);
+        std::wstring sub = pathToWide(fsPathFromWide(ttsOnlyDir) / "kokoro-82m");
+        ensureDirRecursiveW(sub);
+        writeDummy(pathToWide(fsPathFromWide(sub) / "Kokoro-82M-F16.gguf"), 1024);
+        {
+            std::ofstream mf(fsPathFromWide(sub) / "model.json", std::ios::binary | std::ios::trunc);
+            mf << R"({"id":"kokoro-82m","display_name":"Kokoro 82M","alias":"kokoro-82m","role":"tts","is_dedicated_mt":false,"source":"official","model_file":"Kokoro-82M-F16.gguf","mmproj_file":""})";
+        }
+        ModelManager ttsOnlyMgr(ttsOnlyDir);
+        AppConfig onlyTtsCfg;
+        onlyTtsCfg.ai.provider = "builtin_local";
+        onlyTtsCfg.ai.enabled = true;
+        EXPECT_TRUE(!autoBindInstalledLocalModelIfNeeded(onlyTtsCfg, ttsOnlyMgr));
+        EXPECT_TRUE(onlyTtsCfg.ai.activeVisionModelId.empty());
+        std::error_code ec;
+        std::filesystem::remove_all(fsPathFromWide(ttsOnlyDir), ec);
+    }
 
     AppConfig cfg;
     ModelManager::applyLocalModelSelection(cfg, vm, tm);
+    cfg.ai.activeTtsModelId = "kokoro-82m";
     EXPECT_EQ(cfg.ai.mode, std::string("local_split"));
     EXPECT_TRUE(cfg.ai.managedLlama.autoStart && cfg.ai.managedLlama.translateAutoStart && cfg.ai.translateIsDedicatedMt);
     EXPECT_EQ(cfg.ai.managedLlama.port, 18080);
@@ -140,12 +191,15 @@ void testModelCatalogAndManager() {
     EXPECT_EQ(loaded.ai.mode, std::string("local_split"));
     EXPECT_EQ(loaded.ai.activeVisionModelId, std::string("qwen3-vl-4b"));
     EXPECT_EQ(loaded.ai.activeTranslateModelId, std::string("hy-mt3-7b-q4_k_m"));
+    EXPECT_EQ(loaded.ai.activeTtsModelId, std::string("kokoro-82m"));
     EXPECT_TRUE(loaded.ai.translateIsDedicatedMt && loaded.ai.managedLlama == cfg.ai.managedLlama);
     removeFileIfExistsW(cfgPath);
 
     uint64_t freed = 0;
     EXPECT_TRUE(mgr.deleteModel("hy-mt3-7b-q4_k_m", true, &freed, err));
     EXPECT_EQ(freed, static_cast<uint64_t>(8192));
+    EXPECT_TRUE(mgr.deleteModel("kokoro-82m", true, &freed, err));
+    EXPECT_EQ(freed, static_cast<uint64_t>(3072));
     EXPECT_TRUE(mgr.deleteModel(manId, false, &freed, err));
     EXPECT_TRUE(fileExistsW(extFile));
     EXPECT_TRUE(mgr.deleteModel("qwen3-vl-4b", true, &freed, err));
@@ -427,12 +481,23 @@ void testNonBlockingRuntimeHelpers() {
         auto winArgs = buildManagedLlamaArgs(p, accel, /*forceSingleCpuThread=*/false);
         EXPECT_TRUE(hasPair(winArgs, "--poll", "0"));
         EXPECT_TRUE(hasPair(winArgs, "--threads-http", "2"));
+        EXPECT_TRUE(hasPair(winArgs, "--cache-ram", "0"));
+        EXPECT_TRUE(hasPair(winArgs, "--ctx-checkpoints", "4"));
         EXPECT_TRUE(hasPair(winArgs, "--mmproj", "/models/mmproj.gguf"));
         EXPECT_TRUE(hasPair(winArgs, "--device", "Vulkan0"));
         EXPECT_TRUE(hasPair(winArgs, "-ngl", "99"));
         EXPECT_TRUE(!hasFlag(winArgs, "-t"));
         EXPECT_TRUE(!hasFlag(winArgs, "-tb"));
         EXPECT_TRUE(!hasFlag(winArgs, "--sleep-idle-seconds"));
+
+        ManagedLlamaLaunchParams speechP = p;
+        speechP.ctxSize = 2048;
+        speechP.cacheRamMiB = 0;
+        speechP.ctxCheckpoints = 0;
+        auto speechArgs = buildManagedLlamaArgs(speechP, accel, /*forceSingleCpuThread=*/false);
+        EXPECT_TRUE(hasPair(speechArgs, "-c", "2048"));
+        EXPECT_TRUE(hasPair(speechArgs, "--cache-ram", "0"));
+        EXPECT_TRUE(hasPair(speechArgs, "--ctx-checkpoints", "0"));
 
         p.cpuThreads = 6;
         auto winThreaded = buildManagedLlamaArgs(p, accel, /*forceSingleCpuThread=*/false);
@@ -767,8 +832,9 @@ void testCloudApiOptimizations() {
         const auto& gc = pText.get("generationConfig");
         EXPECT_EQ(gc.get("responseMimeType").asString(), std::string("application/json"));
         EXPECT_EQ(gc.get("responseSchema").get("type").asString(), std::string("OBJECT"));
-        EXPECT_EQ(gc.get("responseSchema").get("propertyOrdering").asArray().size(), static_cast<size_t>(11));
-        EXPECT_TRUE(gc.get("responseSchema").get("properties").has("typo_of") &&
+        EXPECT_EQ(gc.get("responseSchema").get("propertyOrdering").asArray().size(), static_cast<size_t>(12));
+        EXPECT_TRUE(gc.get("responseSchema").get("properties").has("lang") &&
+                    gc.get("responseSchema").get("properties").has("typo_of") &&
                     gc.get("responseSchema").get("properties").has("phonetic") &&
                     gc.get("responseSchema").get("properties").has("lemma") &&
                     gc.get("responseSchema").get("properties").has("dict_def") &&

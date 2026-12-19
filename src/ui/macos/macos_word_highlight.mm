@@ -16,54 +16,6 @@
 namespace hoverdict {
 namespace {
 
-// Tightens the shared NaturalStrokeSpec proportions for crisp Retina macOS rendering
-// so the organic chisel-tip highlighter hugs the exact picked word without spilling over
-// neighboring words or adjacent lines.
-void tightenStrokeSpecForMac(NaturalStrokeSpec& spec) {
-    if (!spec.valid) return;
-    const float wl = spec.wordLocalDip.left;
-    const float wt = spec.wordLocalDip.top;
-    const float wr = spec.wordLocalDip.right;
-    const float wb = spec.wordLocalDip.bottom;
-    const float wordHDip = std::max(8.0f, wb - wt);
-
-    const float padLeftDip   = std::clamp(wordHDip * 0.14f, 1.8f, 3.8f);
-    const float padRightDip  = std::clamp(wordHDip * 0.14f, 1.8f, 3.8f);
-    const float padTopDip    = std::clamp(wordHDip * 0.05f, 0.8f, 1.8f);
-    const float padBottomDip = std::clamp(wordHDip * 0.06f, 1.0f, 2.2f);
-    const float slantDip     = std::clamp(wordHDip * 0.09f, 1.0f, 2.2f);
-    const float waveAmp      = std::clamp(wordHDip * 0.028f, 0.25f, 0.65f);
-
-    const float bodyL = wl - padLeftDip;
-    const float bodyR = wr + padRightDip;
-    const float bodyT = wt - padTopDip;
-    const float bodyB = wb + padBottomDip;
-    const float bodyW = std::max(6.0f, bodyR - bodyL);
-    const float halfSlant = slantDip * 0.5f;
-
-    spec.topStart = { bodyL + halfSlant, bodyT };
-    spec.topEnd   = { bodyR + halfSlant, bodyT };
-    spec.botEnd   = { bodyR - halfSlant, bodyB };
-    spec.botStart = { bodyL - halfSlant, bodyB };
-
-    spec.topCtrl1 = { spec.topStart.x + bodyW * 0.33f, bodyT - waveAmp * 0.35f };
-    spec.topCtrl2 = { spec.topStart.x + bodyW * 0.67f, bodyT - waveAmp * 0.15f };
-    spec.botCtrl1 = { spec.botEnd.x   - bodyW * 0.33f, bodyB + waveAmp * 0.30f };
-    spec.botCtrl2 = { spec.botEnd.x   - bodyW * 0.67f, bodyB + waveAmp * 0.20f };
-
-    const float ulInset = std::min(1.6f, bodyW * 0.05f);
-    const float ulY = wb + padBottomDip * 0.55f + 0.3f;
-    const float ulArch = std::clamp(wordHDip * 0.022f, 0.2f, 0.55f);
-    spec.underlineStart = { bodyL - halfSlant * 0.25f + ulInset, ulY + ulArch * 0.2f };
-    spec.underlineEnd   = { bodyR - halfSlant * 0.25f - ulInset, ulY - ulArch * 0.1f };
-    spec.underlineCtrl1 = { spec.underlineStart.x + (spec.underlineEnd.x - spec.underlineStart.x) * 0.33f, ulY + ulArch * 0.5f };
-    spec.underlineCtrl2 = { spec.underlineStart.x + (spec.underlineEnd.x - spec.underlineStart.x) * 0.67f, ulY + ulArch * 0.35f };
-    spec.underlineThicknessDip = std::clamp(wordHDip * 0.075f, 1.25f, 2.0f);
-
-    spec.inkLeftDip  = std::max(0.0f, spec.botStart.x - 1.5f);
-    spec.inkRightDip = std::min(spec.surfaceWidthDip, spec.topEnd.x + 1.5f);
-}
-
 CGMutablePathRef createOrganicBodyPath(const NaturalStrokeSpec& spec, float expandDip) {
     CGMutablePathRef path = CGPathCreateMutable();
     const float ex = expandDip, ey = expandDip * 0.78f;
@@ -407,7 +359,9 @@ void MacWordHighlightPresenter::showWord(uint64_t requestId,
             hideImmediate();
             return;
         }
-        tightenStrokeSpecForMac(spec);
+        const bool sameRequestUpdate = (requestId != 0 && impl_->visible &&
+                                        impl_->activeReqId == requestId &&
+                                        impl_->phase != Impl::Phase::FadingOut);
         impl_->ensureWindow();
         impl_->releasePaths();
         impl_->spec = spec;
@@ -417,13 +371,15 @@ void MacWordHighlightPresenter::showWord(uint64_t requestId,
         impl_->underlinePath = createTaperedUnderlinePath(spec);
 
         impl_->activeReqId = requestId;
-        impl_->armed = armed;
+        impl_->armed = sameRequestUpdate ? (impl_->armed || armed) : armed;
         impl_->visible = true;
-        impl_->phase = Impl::Phase::FadingIn;
-        impl_->sweepProgress = 0.05f;
-        impl_->alpha = 0.20f;
-        impl_->animDurationMs = std::clamp(fadeInMs, 60.0f, 320.0f);
-        impl_->animStartSec = CACurrentMediaTime();
+        if (!sameRequestUpdate) {
+            impl_->phase = Impl::Phase::FadingIn;
+            impl_->sweepProgress = 0.05f;
+            impl_->alpha = 0.20f;
+            impl_->animDurationMs = std::clamp(fadeInMs, 60.0f, 320.0f);
+            impl_->animStartSec = CACurrentMediaTime();
+        }
 
         RectI surfRect{ spec.surfaceLeftPx, spec.surfaceTopPx,
                         spec.surfaceLeftPx + spec.surfaceWidthPx,
@@ -435,7 +391,7 @@ void MacWordHighlightPresenter::showWord(uint64_t requestId,
         impl_->window.alphaValue = impl_->alpha;
         [impl_->window orderFrontRegardless];
         [impl_->view setNeedsDisplay:YES];
-        impl_->ensureTimer();
+        if (impl_->phase == Impl::Phase::FadingIn) impl_->ensureTimer();
     }
 }
 

@@ -69,6 +69,7 @@ void ModelLibraryDialog::onComputeLayout() {
         const bool savedBuiltin = (savedCfg_.ai.effectiveProvider() == AiProvider::BuiltinLocal);
         const std::string savedVid = modelMgr_ ? modelMgr_->matchActiveVisionId(savedCfg_, installedModels_) : savedCfg_.ai.activeVisionModelId;
         const std::string savedTid = modelMgr_ ? modelMgr_->matchActiveTranslateId(savedCfg_, installedModels_) : savedCfg_.ai.activeTranslateModelId;
+        const std::string savedTtsId = savedCfg_.ai.activeTtsModelId;
 
         if (subTab_ == 0) {
             ui::CardBuilder card(page, 18.0f, 16.0f, ui::kSpaceMD);
@@ -89,29 +90,21 @@ void ModelLibraryDialog::onComputeLayout() {
                         installedRows_.push_back({
                             i, rowR, delBtn,
                             savedBuiltin && savedVid == inst.id,
-                            savedBuiltin && !savedTid.empty() && savedTid == inst.id
+                            savedBuiltin && !savedTid.empty() && savedTid == inst.id,
+                            savedBuiltin && !savedTtsId.empty() && savedTtsId == inst.id
                         });
                     }
                 }
             }
             rInstalledCard_ = card.finish();
         } else if (subTab_ == 1) {
-            RectF hdrSlot = page.take(36.0f, ui::kSpaceMD);
-            const float filterW = 368.0f;
-            RectF segR;
-            if (hdrSlot.width() >= 560.0f) {
-                ui::HStack hdr(hdrSlot, ui::kSpaceMD);
-                segR = hdr.takeRight(filterW, ui::kControlH, ui::VAlign::Center);
-                rCatalogHdrRow_ = hdr.takeRemaining();
-            } else {
-                rCatalogHdrRow_ = hdrSlot;
-                RectF r = page.take(ui::kControlH, ui::kSpaceSM);
-                segR = { r.left, r.top, r.left + std::min(filterW, r.width()), r.bottom };
-            }
+            rCatalogHdrRow_ = page.take(36.0f, ui::kSpaceMD);
+            RectF filterRow = page.take(ui::kControlH, ui::kSpaceSM);
+            RectF segR = filterRow;
             rCatalogFilterSeg_ = segR;
             if (emitTargets) {
-                auto seg = ui::layoutSegmented(segR, 4);
-                for (int i = 0; i < 4; ++i) addBodyTarget(MLACT_CATALOG_FILTER, seg.items[i], i);
+                auto seg = ui::layoutSegmented(segR, 5);
+                for (int i = 0; i < 5; ++i) addBodyTarget(MLACT_CATALOG_FILTER, seg.items[i], i);
             }
 
             const auto& catalog = getOfficialModelCatalog();
@@ -120,6 +113,7 @@ void ModelLibraryDialog::onComputeLayout() {
                 if (catalogFilter_ == 1 && catalog[i].role != ModelRole::VisionAndTranslate) continue;
                 if (catalogFilter_ == 2 && catalog[i].role != ModelRole::TranslatorOnly) continue;
                 if (catalogFilter_ == 3 && catalog[i].role != ModelRole::SpeechRecognition) continue;
+                if (catalogFilter_ == 4 && catalog[i].role != ModelRole::TextToSpeech) continue;
                 visibleIdx.push_back(i);
             }
 
@@ -140,6 +134,7 @@ void ModelLibraryDialog::onComputeLayout() {
                         inst != nullptr, dlSnap_.active && dlSnap_.modelId == spec.id,
                         savedBuiltin && savedVid == spec.id,
                         savedBuiltin && !savedTid.empty() && savedTid == spec.id,
+                        savedBuiltin && !savedTtsId.empty() && savedTtsId == spec.id,
                         inst ? inst->totalBytes : 0
                     };
 
@@ -288,7 +283,7 @@ void ModelLibraryDialog::onRender(const ui::UiPainter& p) {
             for (const auto& rl : installedRows_) {
                 if (rl.rowRect.bottom < rBodyView_.top || rl.rowRect.top > rBodyView_.bottom) continue;
                 const auto& inst = installedModels_[rl.installedIdx];
-                bool inUse = rl.isInUseVision || rl.isInUseTranslate;
+                bool inUse = rl.isInUseVision || rl.isInUseTranslate || rl.isInUseTts;
                 p.drawBox(rl.rowRect, ui::kRadiusInset,
                           inUse ? p.br.accentSoft.Get() : p.br.inset.Get(),
                           inUse ? p.br.accentBd.Get() : p.br.insetBorder.Get());
@@ -312,19 +307,26 @@ void ModelLibraryDialog::onRender(const ui::UiPainter& p) {
                         bx += p.drawPillCenteredY(bx, line1Mid, txt, bg, bd, fg) + 6.0f;
                     }
                 };
-                const StrId instRoleId = (inst.role == ModelRole::SpeechRecognition)
-                    ? StrId::SetRoleSpeech
-                    : (inst.hasVision() ? StrId::SetLibRoleVlm : StrId::SetLibRoleTranslator);
+                const StrId instRoleId = (inst.role == ModelRole::TextToSpeech)
+                    ? StrId::SetRoleTts
+                    : ((inst.role == ModelRole::SpeechRecognition)
+                        ? StrId::SetRoleSpeech
+                        : (inst.hasVision() ? StrId::SetLibRoleVlm : StrId::SetLibRoleTranslator));
+                const bool warmRolePill = (inst.role == ModelRole::TranslatorOnly);
                 tryPill(trW(uiLang_, instRoleId),
-                        inst.hasVision() ? p.br.ctrl.Get() : p.br.lemmaBg.Get(),
-                        inst.hasVision() ? p.br.border.Get() : p.br.lemmaBd.Get(),
-                        inst.hasVision() ? p.br.sec.Get() : p.br.lemmaTxt.Get());
+                        warmRolePill ? p.br.lemmaBg.Get() : p.br.ctrl.Get(),
+                        warmRolePill ? p.br.lemmaBd.Get() : p.br.border.Get(),
+                        warmRolePill ? p.br.lemmaTxt.Get() : p.br.sec.Get());
                 if (rl.isInUseVision) {
                     tryPill(trW(uiLang_, savedTid.empty() ? StrId::SetLibInUseActive : StrId::SetLibInUseVision),
                             p.br.successSoft.Get(), p.br.successBd.Get(), p.br.success.Get());
                 }
                 if (rl.isInUseTranslate) {
                     tryPill(trW(uiLang_, StrId::SetLibInUseTranslator),
+                            p.br.successSoft.Get(), p.br.successBd.Get(), p.br.success.Get());
+                }
+                if (rl.isInUseTts) {
+                    tryPill(trW(uiLang_, StrId::SetLibInUseTts),
                             p.br.successSoft.Get(), p.br.successBd.Get(), p.br.success.Get());
                 }
 
@@ -345,21 +347,22 @@ void ModelLibraryDialog::onRender(const ui::UiPainter& p) {
         p.drawSectionLabel(catHdr.line1, trW(uiLang_, StrId::SetSecOfficialCatalog));
         p.drawVCentered(trW(uiLang_, StrId::SetOfficialCatalogSub), ui::text::caption(), catHdr.line2, p.br.muted.Get());
         if (!rCatalogFilterSeg_.empty()) {
-            auto seg = ui::layoutSegmented(rCatalogFilterSeg_, 4);
-            std::vector<ui::SegmentItem> filterSegs(4);
-            for (int i = 0; i < 4; ++i) {
+            auto seg = ui::layoutSegmented(rCatalogFilterSeg_, 5);
+            std::vector<ui::SegmentItem> filterSegs(5);
+            for (int i = 0; i < 5; ++i) {
                 filterSegs[static_cast<size_t>(i)] = { seg.items[i], isTargetHovered(MLACT_CATALOG_FILTER, i) };
             }
             p.drawSegmented(filterSegs, catalogFilter_,
                             { trW(uiLang_, StrId::SetFilterAll), trW(uiLang_, StrId::SetFilterVision),
-                              trW(uiLang_, StrId::SetFilterTranslators), trW(uiLang_, StrId::SetRoleSpeech) });
+                              trW(uiLang_, StrId::SetFilterTranslators), trW(uiLang_, StrId::SetRoleSpeech),
+                              trW(uiLang_, StrId::SetRoleTts) });
         }
 
         const auto& catalog = getOfficialModelCatalog();
         for (const auto& cl : catalogCards_) {
             if (cl.cardRect.bottom < rBodyView_.top || cl.cardRect.top > rBodyView_.bottom) continue;
             const auto& spec = catalog[cl.catalogIdx];
-            bool inUse = cl.isInUseVision || cl.isInUseTranslate;
+            bool inUse = cl.isInUseVision || cl.isInUseTranslate || cl.isInUseTts;
             p.drawCard(cl.cardRect, inUse);
 
             RectF inner = ui::insetRect(cl.cardRect, 16.0f, 14.0f);
@@ -367,9 +370,11 @@ void ModelLibraryDialog::onRender(const ui::UiPainter& p) {
 
             RectF rTitle = cs.take(22.0f);
             float titleMid = (rTitle.top + rTitle.bottom) * 0.5f;
-            const StrId specRoleId = (spec.role == ModelRole::SpeechRecognition)
-                ? StrId::SetRoleSpeech
-                : (spec.role == ModelRole::TranslatorOnly ? StrId::SetLibRoleTranslator : StrId::SetLibRoleVlm);
+            const StrId specRoleId = (spec.role == ModelRole::TextToSpeech)
+                ? StrId::SetRoleTts
+                : ((spec.role == ModelRole::SpeechRecognition)
+                    ? StrId::SetRoleSpeech
+                    : (spec.role == ModelRole::TranslatorOnly ? StrId::SetLibRoleTranslator : StrId::SetLibRoleVlm));
             std::wstring roleLbl = trW(uiLang_, specRoleId);
             float px = rTitle.right - p.measureBadgeW(roleLbl);
             p.drawPillCenteredY(px, titleMid, roleLbl,
@@ -418,7 +423,9 @@ void ModelLibraryDialog::onRender(const ui::UiPainter& p) {
                 p.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(footRow.left + 4.0f, footMid), 3.5f, 3.5f), p.br.success.Get());
                 std::wstring statusBadge = cl.isInUseVision
                     ? trW(uiLang_, savedTid.empty() ? StrId::SetLibInUseActive : StrId::SetLibInUseVision)
-                    : trW(uiLang_, cl.isInUseTranslate ? StrId::SetLibInUseMt : StrId::SetDictInstalledBadge);
+                    : (cl.isInUseTranslate
+                        ? trW(uiLang_, StrId::SetLibInUseMt)
+                        : trW(uiLang_, cl.isInUseTts ? StrId::SetLibInUseTts : StrId::SetDictInstalledBadge));
                 float bw = p.measureBadgeW(statusBadge);
                 p.drawVCentered(trFmtW(uiLang_, StrId::SetLibOnDiskFmt, utf8ToWide(formatBytesHuman(cl.installedBytes))),
                                 ui::text::caption(), { footRow.left + 13.0f, footRow.top, footRow.right - bw - 10.0f, footRow.bottom }, p.br.muted.Get());

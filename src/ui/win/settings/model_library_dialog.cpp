@@ -291,9 +291,12 @@ void ModelLibraryDialog::startMarketDownload() {
         mmFile = marketInspect_.mmprojFiles[mi].filename;
         total += marketInspect_.mmprojFiles[mi].sizeBytes;
     }
-    ModelRole role = isSpeechModelName(marketInspect_.repoId + " " + mf.filename)
-        ? ModelRole::SpeechRecognition
-        : (mmFile.empty() ? ModelRole::TranslatorOnly : ModelRole::VisionAndTranslate);
+    const std::string roleHint = marketInspect_.repoId + " " + mf.filename;
+    ModelRole role = isTtsModelName(roleHint)
+        ? ModelRole::TextToSpeech
+        : (isSpeechModelName(roleHint)
+            ? ModelRole::SpeechRecognition
+            : (mmFile.empty() ? ModelRole::TranslatorOnly : ModelRole::VisionAndTranslate));
     if (modelMgr_->startDownloadCustom(marketInspect_.repoId, "", mf.filename, mmFile, total,
                                        role, marketInspect_.suggestedDedicatedMt, hfMirrorUrl_, hfToken_)) {
         dlSnap_ = modelMgr_->downloadState();
@@ -337,7 +340,7 @@ void ModelLibraryDialog::onClickTarget(const ClickTarget& ct) {
             }
             break;
         case MLACT_CATALOG_FILTER:
-            if (ct.index >= 0 && ct.index <= 3 && ct.index != catalogFilter_) {
+            if (ct.index >= 0 && ct.index <= 4 && ct.index != catalogFilter_) {
                 catalogFilter_ = ct.index;
                 scrollY_ = 0.0f;
                 relayoutAndRepaint();

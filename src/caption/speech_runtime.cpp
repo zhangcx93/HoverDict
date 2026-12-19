@@ -173,7 +173,9 @@ bool SpeechRuntimeRunner::ensureReady(const AppConfig& cfg,
     launchParams.mmprojPath = resolvedMmproj;
     launchParams.alias = alias;
     launchParams.port = chosenPort;
-    launchParams.ctxSize = 1536; // Compact context keeps KV VRAM tiny for fast short-clause ASR
+    launchParams.ctxSize = 2048;       // ~3.8x headroom for 11.5s rolling audio + system context with compact KV VRAM
+    launchParams.cacheRamMiB = 0;      // Never archive unique rolling WAV decodes into host RAM
+    launchParams.ctxCheckpoints = 0;   // Pure Transformer ASR needs zero recurrent checkpoints
     launchParams.cpuThreads = mlCfg.cpuThreads;
 
     platform::ProcessLaunchOptions opts;

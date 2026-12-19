@@ -1,4 +1,5 @@
 #include "audio/tts_cloud.h"
+#include "audio/tts_lang.h"
 #include "ai/ai_chat_transport.h"
 #include "ai/http_client.h"
 #include "common/fs_utils.h"
@@ -185,8 +186,19 @@ void resetCloudTtsCapCacheForTests() {
 
 TtsCloudConfig TtsCloudConfig::fromAppConfig(const AppConfig& cfg) {
     TtsCloudConfig out;
-    out.enabled = (toLowerAscii(trimAscii(cfg.ttsProvider)) == "cloud");
     out.accent = (toLowerAscii(trimAscii(cfg.ttsAccent)) == "uk") ? "uk" : "us";
+
+    // Strict provider isolation: Cloud Neural TTS is ONLY allowed when Cloud API is the active
+    // AI provider. When Built-in Local, External Local, or Offline Only is selected, never read
+    // cloud endpoints/keys or make any cloud API requests.
+    if (cfg.ai.effectiveProvider() != AiProvider::CloudApi) {
+        return out;
+    }
+
+    out.enabled = (toLowerAscii(trimAscii(cfg.ttsProvider)) == "cloud");
+    if (!out.enabled) {
+        return out;
+    }
 
     out.endpoint = trimAscii(cfg.ttsCloudEndpoint);
     if (out.endpoint.empty()) out.endpoint = trimAscii(cfg.ai.cloudEndpoint);
@@ -195,8 +207,7 @@ TtsCloudConfig TtsCloudConfig::fromAppConfig(const AppConfig& cfg) {
     if (out.apiKey.empty()) out.apiKey = trimAscii(cfg.ai.cloudApiKey);
 
     const CloudConnectorKind kind = detectCloudConnector(out.endpoint);
-    const bool officialCloud = (cfg.ai.effectiveProvider() == AiProvider::CloudApi &&
-                                cfg.ai.isExplicitOfficialCloudMode() &&
+    const bool officialCloud = (cfg.ai.isExplicitOfficialCloudMode() &&
                                 trimAscii(cfg.ttsCloudEndpoint).empty());
     out.model = officialCloud ? std::string{} : trimAscii(cfg.ttsCloudModel);
     if (out.model.empty()) {
@@ -312,12 +323,7 @@ bool parseWavPcm16Mono(const std::vector<uint8_t>& wav,
     return foundFmt && foundData && outDataSize > 0;
 }
 
-std::string computeTtsCacheKey(const TtsCloudConfig& cfg, const std::string& text) {
-    std::string sig = toLowerAscii(trimAscii(cfg.endpoint)) + "|" +
-                      toLowerAscii(trimAscii(cfg.model)) + "|" +
-                      toLowerAscii(trimAscii(cfg.voice)) + "|" +
-                      toLowerAscii(trimAscii(cfg.accent)) + "|" +
-                      text;
+std::string computeTtsCacheKeyFromSignature(const std::string& sig) {
     uint64_t h1 = 14695981039346656037ULL;
     uint64_t h2 = 1099511628211ULL ^ 0x9E3779B97F4A7C15ULL;
     for (unsigned char c : sig) {
@@ -330,6 +336,21 @@ std::string computeTtsCacheKey(const TtsCloudConfig& cfg, const std::string& tex
                   static_cast<unsigned long long>(h1),
                   static_cast<unsigned long long>(h2));
     return std::string(buf);
+}
+
+std::string computeTtsCacheKey(const TtsCloudConfig& cfg,
+                               const std::string& text,
+                               const std::string& langHint) {
+    std::string sig = toLowerAscii(trimAscii(cfg.endpoint)) + "|" +
+                      toLowerAscii(trimAscii(cfg.model)) + "|" +
+                      toLowerAscii(trimAscii(cfg.voice)) + "|" +
+                      toLowerAscii(trimAscii(cfg.accent)) + "|" +
+                      text;
+    const TtsLanguageInfo resolved = resolveTtsLanguage(text, langHint, cfg.accent);
+    if (resolved.shortLang != "en") {
+        sig += "|lang=" + toLowerAscii(resolved.bcp47);
+    }
+    return computeTtsCacheKeyFromSignature(sig);
 }
 
 std::string defaultTtsCacheDirUtf8() {
@@ -412,19 +433,30 @@ std::string buildGeminiInteractionsTtsUrl(const std::string& endpoint) {
 
 std::string buildGeminiInteractionsTtsPayloadJson(const TtsCloudConfig& cfg,
                                                   const std::string& text,
-                                                  bool stream) {
+                                                  bool stream,
+                                                  const std::string& langHint) {
     std::string cleanModel = trimAscii(cfg.model);
     if (cleanModel.rfind("models/", 0) == 0) cleanModel = cleanModel.substr(7);
+
+    const TtsLanguageInfo resolved = resolveTtsLanguage(text, langHint, cfg.accent);
+    const bool hasExplicitNonEnHint = !normalizeLanguageHintTag(langHint).empty() && resolved.shortLang != "en";
 
     JsonValue textPart = JsonValue::object();
     textPart["type"] = "text";
     textPart["text"] = text;
-    if (isEnglishAccentApplicable(text)) {
+    if (resolved.shortLang == "en" && isEnglishAccentApplicable(text)) {
         JsonValue ann = JsonValue::object();
         ann["type"] = "speech_metadata";
         ann["style"] = (toLowerAscii(cfg.accent) == "uk")
             ? "clear British English pronunciation"
             : "clear American English pronunciation";
+        JsonValue anns = JsonValue::array();
+        anns.push_back(std::move(ann));
+        textPart["annotations"] = std::move(anns);
+    } else if (hasExplicitNonEnHint) {
+        JsonValue ann = JsonValue::object();
+        ann["type"] = "speech_metadata";
+        ann["style"] = "clear natural " + resolved.englishName + " (" + resolved.bcp47 + ") pronunciation";
         JsonValue anns = JsonValue::array();
         anns.push_back(std::move(ann));
         textPart["annotations"] = std::move(anns);
@@ -533,7 +565,8 @@ TtsStreamResult synthesizeCloudTtsStream(const TtsCloudConfig& cfg,
                                          const std::string& text,
                                          TtsPcmChunkCallback onPcmChunk,
                                          const std::atomic<bool>* cancelFlag,
-                                         const std::string& cacheDirOverrideUtf8) {
+                                         const std::string& cacheDirOverrideUtf8,
+                                         const std::string& langHint) {
     TtsStreamResult res;
     if (!cfg.isUsable() || trimAscii(text).empty()) {
         res.error = "Cloud TTS not configured";
@@ -547,7 +580,7 @@ TtsStreamResult synthesizeCloudTtsStream(const TtsCloudConfig& cfg,
 
     const uint64_t t0 = platform::monotonicMs();
     const std::string cacheDir = cacheDirOverrideUtf8.empty() ? defaultTtsCacheDirUtf8() : cacheDirOverrideUtf8;
-    const std::string cacheKey = computeTtsCacheKey(cfg, text);
+    const std::string cacheKey = computeTtsCacheKey(cfg, text, langHint);
 
     // 1. Instant 0ms disk cache hit!
     std::vector<uint8_t> cachedWav;
@@ -653,9 +686,9 @@ TtsStreamResult synthesizeCloudTtsStream(const TtsCloudConfig& cfg,
                                 buildGeminiGenerateContentTtsPayloadJson(cfg, text),
                                 remainingBudgetMs());
         } else {
-            // Primary: Gemini /v1beta/interactions streaming (supports speech_metadata accent control + ~600ms TTFA)
+            // Primary: Gemini /v1beta/interactions streaming (supports speech_metadata accent/language control + ~600ms TTFA)
             resp = runGeminiSse(buildGeminiInteractionsTtsUrl(cfg.endpoint),
-                                buildGeminiInteractionsTtsPayloadJson(cfg, text, true),
+                                buildGeminiInteractionsTtsPayloadJson(cfg, text, true, langHint),
                                 remainingBudgetMs());
 
             // Clean fallback for older Gemini TTS models if /v1beta/interactions returns a non-auth 400/404.
@@ -693,11 +726,18 @@ TtsStreamResult synthesizeCloudTtsStream(const TtsCloudConfig& cfg,
         }
     } else {
         // OpenAI-compatible POST /v1/audio/speech (streaming raw 24kHz 16-bit mono PCM)
+        const TtsLanguageInfo resolved = resolveTtsLanguage(text, langHint, cfg.accent);
+        const std::string lowMd = toLowerAscii(trimAscii(cfg.model));
         JsonValue payload = JsonValue::object();
         payload["model"] = cfg.model;
         payload["input"] = text;
         payload["voice"] = cfg.voice.empty() ? "coral" : cfg.voice;
         payload["response_format"] = "pcm";
+        if (!normalizeLanguageHintTag(langHint).empty() &&
+            (lowMd.find("gpt-4o") != std::string::npos || lowMd.find("mini-tts") != std::string::npos)) {
+            payload["instructions"] = "Pronounce clearly and naturally in " + resolved.englishName +
+                                      " (" + resolved.bcp47 + ").";
+        }
 
         std::vector<uint8_t> oddCarry;
         HttpResponse resp = httpPostJsonStream(

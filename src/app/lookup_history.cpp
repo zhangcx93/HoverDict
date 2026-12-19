@@ -66,6 +66,7 @@ JsonValue serializeAiResult(const AiExplainResult& ai) {
     JsonValue o = JsonValue::object();
     o["ok"] = ai.ok;
     if (!ai.word.empty()) o["word"] = ai.word;
+    if (!ai.sourceLang.empty()) o["sourceLang"] = ai.sourceLang;
     if (!ai.phonetic.empty()) o["phonetic"] = ai.phonetic;
     if (!ai.lemma.empty()) o["lemma"] = ai.lemma;
     if (!ai.dictDef.empty()) o["dictDef"] = ai.dictDef;
@@ -93,6 +94,7 @@ AiExplainResult deserializeAiResult(const JsonValue& o) {
     if (!o.isObject()) return ai;
     ai.ok = o.get("ok").asBool(false);
     ai.word = o.get("word").asString();
+    ai.sourceLang = o.get("sourceLang").asString();
     ai.phonetic = o.get("phonetic").asString();
     ai.lemma = o.get("lemma").asString();
     ai.dictDef = o.get("dictDef").asString();

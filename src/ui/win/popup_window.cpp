@@ -1,5 +1,7 @@
 #include "ui/win/popup_window.h"
 #include "ui/win/tray_icon.h"
+#include "ai/ai_client.h"
+#include "audio/tts_lang.h"
 #include "common/log.h"
 #include "common/utf8.h"
 #include "dict/phonetic_utils.h"
@@ -89,7 +91,8 @@ void PopupWindow::notifyStateChanged(bool isNewShow) {
                         wordRect_,
                         isNewShow,
                         visible_ && pinned_,
-                        visible_ && paragraphMode_);
+                        visible_ && paragraphMode_,
+                        visible_ && speaker_.isSentenceActive());
     }
 }
 
@@ -129,6 +132,7 @@ void PopupWindow::beginPresent(uint64_t requestId, const AppConfig& cfg, bool pa
     uiLang_ = resolveUiLanguage(cfg.uiLanguage);
     rebuildTextFormats(uiLang_);
     targetLang_ = cfg.targetLanguage.empty() ? "Simplified Chinese" : cfg.targetLanguage;
+    sourceLangs_ = cfg.sourceLanguages;
     dict_ = DictEntry{};
     preLemmaDict_ = DictEntry{};
     viewingLemma_ = false;
@@ -196,7 +200,12 @@ void PopupWindow::presentPopup(uint64_t requestId, const DictEntry& entry, const
         }
     }
 
+    capMonitorRect_ = capInfo.monitorRect;
+    capWorkRect_ = capInfo.workRect;
+    capIsFullscreen_ = capInfo.isFullscreenApp;
+    capDpi_ = capInfo.dpi;
     minHeightDip_ = static_cast<float>(cfg.popupMinHeight);
+    maxHeightDip_ = static_cast<float>(cfg.popupMaxHeight);
     placement_.cardWidthDip = static_cast<float>(cfg.popupWidth);
     placement_.dpiScale = std::max(1.0f, static_cast<float>(capInfo.dpi) / 96.0f);
     buildOfflineLayouts();
@@ -231,7 +240,12 @@ void PopupWindow::showParagraphPending(uint64_t requestId, const RectI& regionRe
         ? RectI{ capInfo.cursorX - 6, capInfo.cursorY - 10, capInfo.cursorX + 6, capInfo.cursorY + 10 }
         : regionRect;
 
+    capMonitorRect_ = capInfo.monitorRect;
+    capWorkRect_ = capInfo.workRect;
+    capIsFullscreen_ = capInfo.isFullscreenApp;
+    capDpi_ = capInfo.dpi;
     minHeightDip_ = static_cast<float>(cfg.popupMinHeight);
+    maxHeightDip_ = static_cast<float>(cfg.popupMaxHeight);
     placement_.cardWidthDip = static_cast<float>(cfg.popupWidth);
     placement_.dpiScale = std::max(1.0f, static_cast<float>(capInfo.dpi) / 96.0f);
     buildParagraphLayouts();
@@ -507,8 +521,15 @@ void PopupWindow::toggleDictBlockExpand(size_t blockIndex) {
 void PopupWindow::updateAiAlignments(uint64_t requestId, const std::vector<WordAlignment>& alignments) {
     if (!visible_ || paragraphMode_ || requestId != activeRequestId_ || !hasAi_ || !ai_.ok) return;
     ai_.alignments = alignments;
+    backfillTranslationHighlightFromAlignments(ai_.sentence, ai_.translation, ai_.alignments, &ai_.contextMeaning);
     sentenceHover_ = {};
     buildOnlineLayouts();
+    if (hwnd_) {
+        POINT pt{};
+        if (GetCursorPos(&pt) && ScreenToClient(hwnd_, &pt)) {
+            updateHoverStateAtClientPt(pt.x, pt.y, /*scheduleRepaint=*/false);
+        }
+    }
     renderFrame();
 }
 
@@ -516,6 +537,29 @@ void PopupWindow::updateAnchorWordRect(uint64_t requestId, const RectI& wordRect
     if (!visible_ || paragraphMode_ || requestId != activeRequestId_ || wordRect.empty()) return;
     wordRect_ = wordRect;
     ocrHit_.wordRect = wordRect;
+    if (!pinned_ && !capMonitorRect_.empty()) {
+        const RectI cardR = visibleCardScreenRect();
+        const bool overlaps = !cardR.empty() &&
+            wordRect.right > cardR.left - 2 && wordRect.left < cardR.right + 2 &&
+            wordRect.bottom > cardR.top - 2 && wordRect.top < cardR.bottom + 2;
+        if (overlaps) {
+            PopupPlacement nextPl = computePopupPlacement(
+                wordRect_, capMonitorRect_, capWorkRect_, capIsFullscreen_, capDpi_,
+                placement_.cardWidthDip, minHeightDip_, maxHeightDip_, currentCardH_);
+            if (nextPl.surfaceWidthPx > 0 && nextPl.surfaceHeightPx > 0) {
+                placement_ = nextPl;
+                currentCardH_ = std::min(currentCardH_, placement_.maxExpandHeightDip);
+                animTargetH_ = std::min(animTargetH_, placement_.maxExpandHeightDip);
+                maxScrollY_ = std::max(0.0f, totalContentH_ - currentCardH_);
+                scrollY_ = std::min(scrollY_, maxScrollY_);
+                targetScrollY_ = std::min(targetScrollY_, maxScrollY_);
+                if (surf_.ensureBackBuffer(placement_.surfaceWidthPx, placement_.surfaceHeightPx, true)) {
+                    vsyncPacer_.updateTargetMonitorAt({ placement_.cardLeftPx, placement_.cardTopPx });
+                    renderFrame();
+                }
+            }
+        }
+    }
     notifyStateChanged(false);
 }
 
@@ -537,24 +581,47 @@ void PopupWindow::finishAiPending(uint64_t requestId, bool hideIfBlank, const st
 }
 
 void PopupWindow::setSpeaking(uint64_t gen, bool speaking) {
+    const bool wasSentenceActive = speaker_.isSentenceActive();
     if (!speaker_.onTtsState(gen, speaking) || !visible_) return;
+    if (wasSentenceActive != speaker_.isSentenceActive()) notifyStateChanged(false);
     if (speaker_.speaking) startAnimTimer();
     renderFrame();
 }
 
+std::string PopupWindow::activeSourceLang() const {
+    if (hasAi_ && !ai_.sourceLang.empty()) return ai_.sourceLang;
+    const std::string hw = displayedHeadword();
+    const std::string& word = !hw.empty() ? hw : ocrHit_.word;
+    const std::string& sent = !ai_.sentence.text.empty() ? ai_.sentence.text : ocrHit_.sentence;
+    return inferContextualSourceLanguage(word, sent, dict_.phonetic, sourceLangs_);
+}
+
+uint64_t PopupWindow::dispatchSpeak(const std::string& text, const std::string& langHint) {
+    lastSpokenTextForQa_ = text;
+    lastSpokenLangForQa_ = langHint;
+    return onSpeak_ ? onSpeak_(text, langHint) : 0ULL;
+}
+
 void PopupWindow::speakWord() {
     if (!visible_ || !onSpeak_) return;
+    const bool wasSentenceActive = speaker_.isSentenceActive();
     std::string word = !dict_.headword.empty() ? dict_.headword
                      : (!dict_.queriedWord.empty() ? dict_.queriedWord : ocrHit_.word);
-    speaker_.clickWord(word, onSpeak_);
+    const std::string lang = activeSourceLang();
+    speaker_.clickWord(word, [this](const std::string& t, const std::string& l) { return dispatchSpeak(t, l); }, lang);
+    if (wasSentenceActive != speaker_.isSentenceActive()) notifyStateChanged(false);
     renderFrame();
 }
 
 void PopupWindow::toggleSentenceSpeak() {
     if (!visible_ || ai_.sentence.text.empty()) return;
+    const bool wasSentenceActive = speaker_.isSentenceActive();
+    const std::string lang = activeSourceLang();
     speaker_.clickSentence(ai_.sentence.text,
-        [this](const std::string& text) { return onSpeak_ ? onSpeak_(text) : 0ULL; },
-        [this]() { if (onStopSpeak_) onStopSpeak_(); });
+        [this](const std::string& t, const std::string& l) { return dispatchSpeak(t, l); },
+        [this]() { if (onStopSpeak_) onStopSpeak_(); },
+        lang);
+    if (wasSentenceActive != speaker_.isSentenceActive()) notifyStateChanged(false);
     renderFrame();
 }
 
@@ -687,7 +754,16 @@ std::string PopupWindow::clickSentenceWordForQa(size_t alignIdx, ui::SentenceSid
     auto hit = sentenceBlock_.hitTest(rx, ry);
     if (!hit.hasSpeakText()) return {};
     sentenceHover_ = hit;
-    if (onSpeak_) speaker_.clickInlineWord(hit.speakText, onSpeak_);
+    const std::string lang = (hit.side == ui::SentenceSide::Translation)
+        ? normalizeLanguageHintTag(targetLang_)
+        : activeSourceLang();
+    if (onSpeak_) {
+        speaker_.clickInlineWord(hit.speakText,
+            [this](const std::string& t, const std::string& l) { return dispatchSpeak(t, l); }, lang);
+    } else {
+        lastSpokenTextForQa_ = hit.speakText;
+        lastSpokenLangForQa_ = lang;
+    }
     renderFrame();
     return hit.speakText;
 }
@@ -913,7 +989,13 @@ LRESULT PopupWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             else if (hasAi_ && ai_.ok && sentenceBlock_.boxH > 4.0f && onSpeak_) {
                 auto hit = sentenceBlock_.hitTest(lx - 18.0f, ly - sentenceBoxY_);
                 if (hit.hasSpeakText()) {
-                    speaker_.clickInlineWord(hit.speakText, onSpeak_);
+                    const bool wasSentenceActive = speaker_.isSentenceActive();
+                    const std::string lang = (hit.side == ui::SentenceSide::Translation)
+                        ? normalizeLanguageHintTag(targetLang_)
+                        : activeSourceLang();
+                    speaker_.clickInlineWord(hit.speakText,
+                        [this](const std::string& t, const std::string& l) { return dispatchSpeak(t, l); }, lang);
+                    if (wasSentenceActive != speaker_.isSentenceActive()) notifyStateChanged(false);
                     renderFrame();
                 }
             }

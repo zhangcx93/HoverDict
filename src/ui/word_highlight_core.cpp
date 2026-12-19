@@ -1,7 +1,10 @@
 #include "ui/word_highlight_core.h"
+#include "common/utf8.h"
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
+#include <utility>
 #include <vector>
 
 namespace hoverdict {
@@ -335,6 +338,42 @@ WordContentMatchResult evaluateWordContentMatch(const WordContentSignature& ref,
         return res;
     }
 
+    // 3b) Upper-body glyph invariance for web link hover underlines / bottom-edge focus rings:
+    // A 1-2px underline at the bottom of a hovered link alters the bottom rows while leaving the
+    // upper 75% of the glyph strokes intact; scrolling or text replacement disrupts the upper body too.
+    if (ref.gridH >= 4 && res.stdRatio >= 0.45f) {
+        const size_t upperN = static_cast<size_t>(ref.gridW) * static_cast<size_t>((ref.gridH * 3) / 4);
+        if (upperN > 0 && upperN < n) {
+            double uSumA = 0.0, uSumB = 0.0;
+            for (size_t i = 0; i < upperN; ++i) {
+                uSumA += static_cast<double>(ref.lumGrid[i]);
+                uSumB += static_cast<double>(cur.lumGrid[i]);
+            }
+            const double uMeanA = uSumA / static_cast<double>(upperN);
+            const double uMeanB = uSumB / static_cast<double>(upperN);
+            double uDot = 0.0, uNormA = 0.0, uNormB = 0.0;
+            int uRefInk = 0, uCurInk = 0, uOverlap = 0;
+            for (size_t i = 0; i < upperN; ++i) {
+                const double a = static_cast<double>(ref.lumGrid[i]) - uMeanA;
+                const double b = static_cast<double>(cur.lumGrid[i]) - uMeanB;
+                uDot += a * b; uNormA += a * a; uNormB += b * b;
+                const bool rInk = wantCode ? (ref.inkMask[i] == wantCode) : (ref.inkMask[i] != 0);
+                const bool cInk = wantCode ? (cur.inkMask[i] == wantCode) : (cur.inkMask[i] != 0);
+                if (rInk) ++uRefInk;
+                if (cInk) ++uCurInk;
+                if (rInk && cInk && (wantCode || ref.inkMask[i] == cur.inkMask[i])) ++uOverlap;
+            }
+            const float uZncc = (uNormA > 1e-4 && uNormB > 1e-4)
+                ? static_cast<float>(uDot / std::sqrt(uNormA * uNormB)) : 0.0f;
+            const float uInkF1 = (uRefInk > 0 && uCurInk > 0)
+                ? (2.0f * static_cast<float>(uOverlap)) / static_cast<float>(uRefInk + uCurInk) : 0.0f;
+            if (uRefInk >= 6 && uInkF1 >= 0.80f && uZncc >= 0.58f) {
+                res.verdict = ContentMatchVerdict::Intact;
+                return res;
+            }
+        }
+    }
+
     // 4) Unmistakable content loss (scrolled, moved, different word, scene cut)
     if (res.zncc < 0.40f && res.inkF1 < 0.56f) {
         res.verdict = ContentMatchVerdict::Lost;
@@ -371,24 +410,25 @@ NaturalStrokeSpec buildNaturalStrokeSpec(const RectI& wordRect,
     const float wordHDip = static_cast<float>(wordRect.height()) / scale;
     if (wordWDip < 1.0f || wordHDip < 1.0f) return spec;
 
-    // Proportional marker padding (tight vertically so adjacent lines in dense PDFs never collide)
-    const float padLeftDip   = std::max(4.5f, std::min(12.0f, wordHDip * 0.22f));
-    const float padRightDip  = std::max(4.5f, std::min(12.0f, wordHDip * 0.22f));
-    const float padTopDip    = std::max(1.6f, std::min(5.0f,  wordHDip * 0.08f));
-    const float padBottomDip = std::max(2.0f, std::min(5.5f,  wordHDip * 0.10f));
+    // Crisp typography-hugging marker padding (unified across Windows & macOS so adjacent words
+    // across a single space and dense lines never suffer highlight overflow or collision)
+    const float padLeftDip   = std::max(1.6f, std::min(3.4f, wordHDip * 0.11f));
+    const float padRightDip  = std::max(1.6f, std::min(3.4f, wordHDip * 0.11f));
+    const float padTopDip    = std::max(0.8f, std::min(1.8f, wordHDip * 0.052f));
+    const float padBottomDip = std::max(0.95f, std::min(2.1f, wordHDip * 0.062f));
 
     // Chisel-tip slant (right-handed highlighter pen angle)
-    const float slantDip = std::max(2.0f, std::min(5.2f, wordHDip * 0.14f));
-    const float underlineThickDip = std::max(1.45f, std::min(2.6f, wordHDip * 0.082f));
+    const float slantDip = std::max(0.8f, std::min(1.8f, wordHDip * 0.07f));
+    const float underlineThickDip = std::max(1.25f, std::min(2.0f, wordHDip * 0.075f));
 
-    // Generous outer safety halo for soft feathered ink-bleed glow + organic curve swell
-    const float safeX = padLeftDip + slantDip + 6.0f;
-    const float safeTop = padTopDip + 5.0f;
-    const float safeBot = padBottomDip + underlineThickDip + 6.0f;
+    // Compact outer safety halo for feathered ink-bleed glow + organic curve swell
+    const float safeX = padLeftDip + slantDip + 3.5f;
+    const float safeTop = padTopDip + 3.5f;
+    const float safeBot = padBottomDip + underlineThickDip + 4.0f;
 
     int sLeft   = wordRect.left   - static_cast<int>(std::ceil(safeX * scale));
     int sTop    = wordRect.top    - static_cast<int>(std::ceil(safeTop * scale));
-    int sRight  = wordRect.right  + static_cast<int>(std::ceil((padRightDip + slantDip + 6.0f) * scale));
+    int sRight  = wordRect.right  + static_cast<int>(std::ceil((padRightDip + slantDip + 3.5f) * scale));
     int sBottom = wordRect.bottom + static_cast<int>(std::ceil(safeBot * scale));
 
     if (!monitorRect.empty()) {
@@ -420,7 +460,7 @@ NaturalStrokeSpec buildNaturalStrokeSpec(const RectI& wordRect,
 
     // Subtle deterministic hand-drawn micro-undulation (keeps stroke alive & natural, never wobbly)
     const uint32_t h = hashWordRect(wordRect);
-    const float waveAmp = std::max(0.45f, std::min(1.15f, wordHDip * 0.042f));
+    const float waveAmp = std::max(0.25f, std::min(0.65f, wordHDip * 0.028f));
     const float u0 = hashSignedUnit(h, 0)  * waveAmp;
     const float u1 = hashSignedUnit(h, 8)  * waveAmp;
     const float u2 = hashSignedUnit(h, 16) * waveAmp;
@@ -434,31 +474,31 @@ NaturalStrokeSpec buildNaturalStrokeSpec(const RectI& wordRect,
 
     // Chisel-tip silhouette: top edge shifted slightly right relative to bottom edge
     const float halfSlant = slantDip * 0.5f;
-    spec.topStart = { bodyL + halfSlant, bodyT + u0 * 0.35f };
-    spec.topEnd   = { bodyR + halfSlant, bodyT - u1 * 0.35f };
-    spec.botEnd   = { bodyR - halfSlant, bodyB + u2 * 0.35f };
-    spec.botStart = { bodyL - halfSlant, bodyB - u3 * 0.35f };
+    spec.topStart = { bodyL + halfSlant, bodyT + u0 * 0.30f };
+    spec.topEnd   = { bodyR + halfSlant, bodyT - u1 * 0.30f };
+    spec.botEnd   = { bodyR - halfSlant, bodyB + u2 * 0.30f };
+    spec.botStart = { bodyL - halfSlant, bodyB - u3 * 0.30f };
 
     // Smooth organic cubic Bézier curves across top and bottom edges
     spec.topCtrl1 = {
-        spec.topStart.x + bodyW * 0.32f,
-        bodyT - waveAmp * 0.45f + u1 * 0.55f
+        spec.topStart.x + bodyW * 0.33f,
+        bodyT - waveAmp * 0.35f + u1 * 0.45f
     };
     spec.topCtrl2 = {
-        spec.topStart.x + bodyW * 0.68f,
-        bodyT - waveAmp * 0.25f + u2 * 0.55f
+        spec.topStart.x + bodyW * 0.67f,
+        bodyT - waveAmp * 0.20f + u2 * 0.45f
     };
     spec.botCtrl1 = {
-        spec.botEnd.x - bodyW * 0.32f,
-        bodyB + waveAmp * 0.40f + u3 * 0.50f
+        spec.botEnd.x - bodyW * 0.33f,
+        bodyB + waveAmp * 0.30f + u3 * 0.40f
     };
     spec.botCtrl2 = {
-        spec.botEnd.x - bodyW * 0.68f,
-        bodyB + waveAmp * 0.30f + u0 * 0.50f
+        spec.botEnd.x - bodyW * 0.67f,
+        bodyB + waveAmp * 0.22f + u0 * 0.40f
     };
 
     // Softly rounded chisel-tip ends (quadratic control points bowed gently outward)
-    const float endBow = std::max(1.4f, std::min(3.4f, wordHDip * 0.11f));
+    const float endBow = std::max(0.65f, std::min(1.25f, wordHDip * 0.048f));
     spec.rightCtrl = {
         (spec.topEnd.x + spec.botEnd.x) * 0.5f + endBow,
         (spec.topEnd.y + spec.botEnd.y) * 0.5f
@@ -469,25 +509,472 @@ NaturalStrokeSpec buildNaturalStrokeSpec(const RectI& wordRect,
     };
 
     // Tapered hand-drawn accent stroke hugging right below the word baseline
-    const float ulInset = std::min(2.5f, bodyW * 0.06f);
-    const float ulY = wb + padBottomDip * 0.65f + 0.4f;
-    const float ulArch = std::max(0.35f, std::min(0.95f, wordHDip * 0.032f));
-    spec.underlineStart = { bodyL - halfSlant * 0.35f + ulInset, ulY + ulArch * 0.25f };
-    spec.underlineEnd   = { bodyR - halfSlant * 0.35f - ulInset, ulY - ulArch * 0.15f };
+    const float ulInset = std::min(1.6f, bodyW * 0.05f);
+    const float ulY = wb + padBottomDip * 0.55f + 0.3f;
+    const float ulArch = std::max(0.20f, std::min(0.55f, wordHDip * 0.022f));
+    spec.underlineStart = { bodyL - halfSlant * 0.25f + ulInset, ulY + ulArch * 0.20f };
+    spec.underlineEnd   = { bodyR - halfSlant * 0.25f - ulInset, ulY - ulArch * 0.10f };
     spec.underlineCtrl1 = {
         spec.underlineStart.x + (spec.underlineEnd.x - spec.underlineStart.x) * 0.33f,
-        ulY + ulArch * (0.45f + 0.35f * hashSignedUnit(h, 4))
+        ulY + ulArch * (0.45f + 0.30f * hashSignedUnit(h, 4))
     };
     spec.underlineCtrl2 = {
         spec.underlineStart.x + (spec.underlineEnd.x - spec.underlineStart.x) * 0.67f,
-        ulY + ulArch * (0.35f + 0.35f * hashSignedUnit(h, 12))
+        ulY + ulArch * (0.35f + 0.30f * hashSignedUnit(h, 12))
     };
     spec.underlineThicknessDip = underlineThickDip;
 
-    spec.inkLeftDip  = std::max(0.0f, spec.botStart.x - endBow - 2.0f);
-    spec.inkRightDip = std::min(spec.surfaceWidthDip, spec.topEnd.x + endBow + 2.0f);
+    spec.inkLeftDip  = std::max(0.0f, spec.botStart.x - endBow - 0.55f);
+    spec.inkRightDip = std::min(spec.surfaceWidthDip, spec.topEnd.x + endBow + 0.55f);
     spec.valid = true;
     return spec;
+}
+
+RectI refineOcrWordRectToInk(const CapturedImage& img, const OcrHit& hit) {
+    if (!img.valid() || hit.wordRect.empty() || hit.word.empty()) return hit.wordRect;
+
+    const float pxScale = std::max(1.0f, img.pixelScale);
+    auto toPxRect = [&](const RectI& sr) -> RectI {
+        int l = std::max(0, std::min(img.width - 1, static_cast<int>(std::floor((sr.left - img.screenX) * pxScale))));
+        int t = std::max(0, std::min(img.height - 1, static_cast<int>(std::floor((sr.top - img.screenY) * pxScale))));
+        int r = std::max(l + 1, std::min(img.width, static_cast<int>(std::ceil((sr.right - img.screenX) * pxScale))));
+        int b = std::max(t + 1, std::min(img.height, static_cast<int>(std::ceil((sr.bottom - img.screenY) * pxScale))));
+        return { l, t, r, b };
+    };
+    auto toScreenRect = [&](int lPx, int tPx, int rPx, int bPx) -> RectI {
+        return {
+            img.screenX + static_cast<int>(std::floor(static_cast<double>(lPx) / pxScale)),
+            img.screenY + static_cast<int>(std::floor(static_cast<double>(tPx) / pxScale)),
+            img.screenX + static_cast<int>(std::ceil(static_cast<double>(rPx) / pxScale)),
+            img.screenY + static_cast<int>(std::ceil(static_cast<double>(bPx) / pxScale))
+        };
+    };
+
+    // Detect if `hit.word` came from a sub-token slice inside a larger OCR word box (e.g. quotes, parens,
+    // brackets, CJK corner quotes 「現在地」, code calls mgr.gradient(loss), or mixed CJK+Latin boxes).
+    std::string parentText;
+    RectI parentScreenRect = hit.wordRect;
+    bool isSubToken = false;
+
+    const int hitMidX = (hit.wordRect.left + hit.wordRect.right) / 2;
+    const int hitMidY = (hit.wordRect.top + hit.wordRect.bottom) / 2;
+    for (const auto& wb : hit.lineWords) {
+        if (wb.screenRect.empty() || wb.text.empty()) continue;
+        if (wb.screenRect.contains(hitMidX, hitMidY, 2, 2) &&
+            wb.screenRect.left <= hit.wordRect.left + 2 &&
+            wb.screenRect.right >= hit.wordRect.right - 2) {
+            if (wb.text != hit.word) {
+                parentText = wb.text;
+                parentScreenRect = wb.screenRect;
+                isSubToken = true;
+            }
+            break;
+        }
+    }
+    if (!isSubToken && !hit.rawToken.empty() && hit.rawToken != hit.word) {
+        parentText = hit.rawToken;
+        isSubToken = true;
+    }
+
+    const RectI pPx = toPxRect(parentScreenRect);
+    if (pPx.width() < 3 || pPx.height() < 4) return hit.wordRect;
+
+    // Sample local background median RGB from a 2-3px ring immediately outside `pPx`
+    const int ring = std::max(2, static_cast<int>(std::lround(2.5f * pxScale)));
+    const int ox0 = std::max(0, pPx.left - ring);
+    const int oy0 = std::max(0, pPx.top - ring);
+    const int ox1 = std::min(img.width - 1, pPx.right + ring - 1);
+    const int oy1 = std::min(img.height - 1, pPx.bottom + ring - 1);
+    std::vector<uint8_t> rs, gs, bs;
+    rs.reserve(128); gs.reserve(128); bs.reserve(128);
+    auto pushBg = [&](int x, int y) {
+        const size_t idx = (static_cast<size_t>(y) * img.width + x) * 4;
+        bs.push_back(img.bgra[idx + 0]);
+        gs.push_back(img.bgra[idx + 1]);
+        rs.push_back(img.bgra[idx + 2]);
+    };
+    const int stepX = std::max(1, (ox1 - ox0) / 28);
+    const int stepY = std::max(1, (oy1 - oy0) / 12);
+    for (int x = ox0; x <= ox1; x += stepX) { pushBg(x, oy0); pushBg(x, oy1); }
+    for (int y = oy0 + stepY; y < oy1; y += stepY) { pushBg(ox0, y); pushBg(ox1, y); }
+    if (rs.empty()) return hit.wordRect;
+
+    const int bgR = computeMedianU8(rs);
+    const int bgG = computeMedianU8(gs);
+    const int bgB = computeMedianU8(bs);
+
+    const int pw = pPx.width();
+    const int ph = pPx.height();
+    int maxContrast = 0;
+    for (int y = pPx.top; y < pPx.bottom; ++y) {
+        const uint8_t* row = img.bgra.data() + static_cast<size_t>(y) * img.width * 4;
+        for (int x = pPx.left; x < pPx.right; ++x) {
+            const int c = std::abs(static_cast<int>(row[x * 4 + 0]) - bgB) +
+                          std::abs(static_cast<int>(row[x * 4 + 1]) - bgG) +
+                          std::abs(static_cast<int>(row[x * 4 + 2]) - bgR);
+            if (c > maxContrast) maxContrast = c;
+        }
+    }
+    if (maxContrast < 42) return hit.wordRect;
+    const int pixThr = std::max(34, std::min(110, (maxContrast * 28) / 100));
+
+    // Build horizontal column contrast profile and tight box vertical ink span across `pPx`
+    std::vector<int> colInk(static_cast<size_t>(pw), 0);
+    int rawInkT = ph, rawInkB = 0;
+    for (int y = pPx.top; y < pPx.bottom; ++y) {
+        const uint8_t* row = img.bgra.data() + static_cast<size_t>(y) * img.width * 4;
+        bool rowHasInk = false;
+        for (int x = pPx.left; x < pPx.right; ++x) {
+            const int c = std::abs(static_cast<int>(row[x * 4 + 0]) - bgB) +
+                          std::abs(static_cast<int>(row[x * 4 + 1]) - bgG) +
+                          std::abs(static_cast<int>(row[x * 4 + 2]) - bgR);
+            if (c >= pixThr) {
+                colInk[static_cast<size_t>(x - pPx.left)] += c;
+                rowHasInk = true;
+            }
+        }
+        if (rowHasInk) {
+            const int ry = y - pPx.top;
+            if (ry < rawInkT) rawInkT = ry;
+            if (ry + 1 > rawInkB) rawInkB = ry + 1;
+        }
+    }
+
+    int boxInkL = 0;
+    while (boxInkL < pw && colInk[static_cast<size_t>(boxInkL)] == 0) ++boxInkL;
+    int boxInkR = pw;
+    while (boxInkR > boxInkL && colInk[static_cast<size_t>(boxInkR - 1)] == 0) --boxInkR;
+    if (boxInkR <= boxInkL + 1 || rawInkB <= rawInkT) return hit.wordRect;
+
+    // Strip tiny outer neighbor-word bleed slivers ONLY when a bloated single-word OCR box clipped
+    // 1-3px into an adjacent word right at the outer box boundary (`boxInkL <= 1` or `boxInkR >= pw - 1`)
+    // across a genuine inter-word blank space gap (never mistaking an internal narrow letter like 'l').
+    if (!isSubToken) {
+        const int rawInkH = std::max(6, rawInkB - rawInkT);
+        const int minSpaceCols = std::max(3, static_cast<int>(std::lround(rawInkH * 0.22f)));
+        const int maxSliverCols = std::max(2, std::min(pw / 6, static_cast<int>(std::lround(4.0f * pxScale))));
+        if (boxInkL <= 1) {
+            int lEnd = boxInkL;
+            while (lEnd < boxInkR && colInk[static_cast<size_t>(lEnd)] > 0) ++lEnd;
+            if (lEnd - boxInkL <= maxSliverCols) {
+                int gapEnd = lEnd;
+                while (gapEnd < boxInkR && colInk[static_cast<size_t>(gapEnd)] == 0) ++gapEnd;
+                if (gapEnd - lEnd >= minSpaceCols && (boxInkR - gapEnd) > (lEnd - boxInkL) * 3) {
+                    boxInkL = gapEnd;
+                }
+            }
+        }
+        if (boxInkR >= pw - 1) {
+            int rStart = boxInkR;
+            while (rStart > boxInkL && colInk[static_cast<size_t>(rStart - 1)] > 0) --rStart;
+            if (boxInkR - rStart <= maxSliverCols) {
+                int gapStart = rStart;
+                while (gapStart > boxInkL && colInk[static_cast<size_t>(gapStart - 1)] == 0) --gapStart;
+                if (rStart - gapStart >= minSpaceCols && (gapStart - boxInkL) > (boxInkR - rStart) * 3) {
+                    boxInkR = gapStart;
+                }
+            }
+        }
+    }
+
+    int subL = boxInkL;
+    int subR = boxInkR;
+
+    if (isSubToken && !parentText.empty()) {
+        const std::string normParent = normalizeQuotesAndHyphens(parentText);
+        const std::string normWord = normalizeQuotesAndHyphens(hit.word);
+        const bool trMode = hasTurkishSpecificChars(normParent) || hasTurkishSpecificChars(normWord);
+
+        // Compute cumulative calibrated em-width along `normParent`
+        std::vector<float> byteToEm(normParent.size() + 1, 0.0f);
+        float accEm = 0.0f;
+        for (size_t pos = 0; pos < normParent.size(); ) {
+            size_t b0 = pos;
+            uint32_t cp = decodeUtf8Codepoint(normParent, pos);
+            float w = visualEmWidthOfCp(cp);
+            for (size_t k = b0; k < pos; ++k) byteToEm[k] = accEm;
+            accEm += w;
+            byteToEm[pos] = accEm;
+        }
+
+        if (accEm > 0.05f && !normWord.empty()) {
+            const RectI hitPx = toPxRect(hit.wordRect);
+            const float targetCenterRel = static_cast<float>((hitPx.left + hitPx.right) * 0.5 - pPx.left);
+            size_t bestPos = std::string::npos;
+            size_t matchLen = normWord.size();
+            float bestCenterDist = std::numeric_limits<float>::max();
+
+            auto considerMatches = [&](const std::string& hay, const std::string& needle) {
+                if (needle.empty() || hay.size() != normParent.size()) return;
+                size_t from = 0;
+                while ((from = hay.find(needle, from)) != std::string::npos) {
+                    const float e0 = byteToEm[from];
+                    const float e1 = byteToEm[std::min(normParent.size(), from + needle.size())];
+                    const float midPx = boxInkL + ((e0 + e1) * 0.5f / accEm) * (boxInkR - boxInkL);
+                    const float d = std::fabs(midPx - targetCenterRel);
+                    if (d < bestCenterDist) {
+                        bestCenterDist = d;
+                        bestPos = from;
+                        matchLen = needle.size();
+                    }
+                    from += 1;
+                }
+            };
+            considerMatches(normParent, normWord);
+            if (bestPos == std::string::npos) {
+                considerMatches(toLowerUtf8(normParent, trMode), toLowerUtf8(normWord, trMode));
+            }
+
+            if (bestPos != std::string::npos) {
+                const float e0 = byteToEm[bestPos];
+                const float e1 = byteToEm[std::min(normParent.size(), bestPos + matchLen)];
+                const int inkSpanW = boxInkR - boxInkL;
+                const int projL = boxInkL + static_cast<int>(std::lround((e0 / accEm) * inkSpanW));
+                const int projR = boxInkL + static_cast<int>(std::lround((e1 / accEm) * inkSpanW));
+                const bool touchesLeftEdge = (e0 <= 1e-4f);
+                const bool touchesRightEdge = (e1 >= accEm - 1e-4f);
+
+                int maxCol = 1;
+                for (int x = boxInkL; x < boxInkR; ++x) {
+                    if (colInk[static_cast<size_t>(x)] > maxCol) maxCol = colInk[static_cast<size_t>(x)];
+                }
+                const int radius = std::max(4, static_cast<int>(std::lround(ph * 0.45f)));
+                const int lowFloor = maxCol / 14;
+                const int projMid = (projL + projR) / 2;
+                auto findBestValley = [&](int projX, int minX, int maxX) -> int {
+                    int lo = std::max(minX, projX - radius);
+                    int hi = std::min(maxX, projX + radius);
+                    int bestX = std::max(minX, std::min(maxX, projX));
+                    float bestScore = std::numeric_limits<float>::max();
+                    for (int x = lo; x <= hi; ++x) {
+                        const int v = (x >= 0 && x < pw) ? colInk[static_cast<size_t>(x)] : 0;
+                        int runW = 0;
+                        if (v <= lowFloor) {
+                            int rl = x, rr = x;
+                            while (rl > lo && colInk[static_cast<size_t>(rl - 1)] <= lowFloor) --rl;
+                            while (rr + 1 <= hi && colInk[static_cast<size_t>(rr + 1)] <= lowFloor) ++rr;
+                            runW = rr - rl + 1;
+                        }
+                        const float normInk = static_cast<float>(v) / static_cast<float>(maxCol);
+                        const float distPen = 0.026f * static_cast<float>(std::abs(x - projX));
+                        // Prefer wider wrapper-to-word valleys over 1px intra-quote tick splits,
+                        // and gently prefer the valley side closer to the target word center.
+                        const float widthBonus = 0.065f * static_cast<float>(std::min(8, runW));
+                        const float centerDistPen = 0.004f * static_cast<float>(std::abs(x - projMid));
+                        const float score = normInk + distPen + centerDistPen - widthBonus;
+                        if (score < bestScore) {
+                            bestScore = score;
+                            bestX = x;
+                        }
+                    }
+                    return bestX;
+                };
+
+                int candL = touchesLeftEdge ? boxInkL : findBestValley(projL, boxInkL, std::max(boxInkL, projR - 2));
+                int candR = touchesRightEdge ? boxInkR : findBestValley(projR, std::min(boxInkR, candL + 2), boxInkR);
+
+                // Trim blank/fringe outer columns and strip disconnected 2D outer quote/comma/hyphen
+                // components that fail to span the word's measured [xTopY..baselineY] body band.
+                // Doing this in 2D (rather than 1D column projection) keeps monospace foot serifs (e.g.
+                // Consolas 'l' at y=baseline) completely separate from adjacent top curly quotes (y=ascender).
+                const int wSpan = candR - candL;
+                const int hSpan = rawInkB - rawInkT;
+                if (wSpan > 3 && hSpan >= 6) {
+                    const int coreThr = std::max(pixThr, (maxContrast * 38) / 100);
+                    std::vector<uint8_t> mask(static_cast<size_t>(wSpan * hSpan), 0);
+                    bool hasCore = false;
+                    for (int ry = 0; ry < hSpan; ++ry) {
+                        const uint8_t* row = img.bgra.data() + static_cast<size_t>(pPx.top + rawInkT + ry) * img.width * 4;
+                        for (int rx = 0; rx < wSpan; ++rx) {
+                            const int ax = pPx.left + candL + rx;
+                            const int c = std::abs(static_cast<int>(row[ax * 4 + 0]) - bgB) +
+                                          std::abs(static_cast<int>(row[ax * 4 + 1]) - bgG) +
+                                          std::abs(static_cast<int>(row[ax * 4 + 2]) - bgR);
+                            if (c >= coreThr) {
+                                mask[static_cast<size_t>(ry * wSpan + rx)] = 2;
+                                hasCore = true;
+                            } else if (c >= pixThr) {
+                                mask[static_cast<size_t>(ry * wSpan + rx)] = 1;
+                            }
+                        }
+                    }
+
+                    const uint8_t seedLevel = hasCore ? 2 : 1;
+                    struct Comp2D { int minX, maxX, minY, maxY; };
+                    std::vector<Comp2D> comps;
+                    std::vector<uint8_t> vis(mask.size(), 0);
+                    std::vector<int> q;
+                    q.reserve(128);
+                    for (int sy = 0; sy < hSpan; ++sy) {
+                        for (int sx = 0; sx < wSpan; ++sx) {
+                            const size_t sIdx = static_cast<size_t>(sy * wSpan + sx);
+                            if (vis[sIdx] || mask[sIdx] < seedLevel) continue;
+                            vis[sIdx] = 1;
+                            q.clear();
+                            q.push_back(static_cast<int>(sIdx));
+                            Comp2D comp{ sx, sx + 1, sy, sy + 1 };
+                            for (size_t qi = 0; qi < q.size(); ++qi) {
+                                const int cur = q[qi];
+                                const int cx = cur % wSpan;
+                                const int cy = cur / wSpan;
+                                comp.minX = std::min(comp.minX, cx);
+                                comp.maxX = std::max(comp.maxX, cx + 1);
+                                comp.minY = std::min(comp.minY, cy);
+                                comp.maxY = std::max(comp.maxY, cy + 1);
+                                for (int dy = -1; dy <= 1; ++dy) {
+                                    const int ny = cy + dy;
+                                    if (ny < 0 || ny >= hSpan) continue;
+                                    for (int dx = -1; dx <= 1; ++dx) {
+                                        const int nx = cx + dx;
+                                        if (nx < 0 || nx >= wSpan) continue;
+                                        const size_t nIdx = static_cast<size_t>(ny * wSpan + nx);
+                                        if (!vis[nIdx] && mask[nIdx] >= seedLevel) {
+                                            vis[nIdx] = 1;
+                                            q.push_back(static_cast<int>(nIdx));
+                                        }
+                                    }
+                                }
+                            }
+                            comps.push_back(comp);
+                        }
+                    }
+
+                    if (!comps.empty()) {
+                        int totalW = 0;
+                        for (const auto& c : comps) totalW += std::max(1, c.maxX - c.minX);
+
+                        auto weightedPercentile = [&](bool useMaxY, int pct) -> int {
+                            std::vector<std::pair<int, int>> vals;
+                            vals.reserve(comps.size());
+                            for (const auto& c : comps) {
+                                vals.push_back({ useMaxY ? c.maxY : c.minY, std::max(1, c.maxX - c.minX) });
+                            }
+                            std::sort(vals.begin(), vals.end(),
+                                      [](const auto& a, const auto& b) { return a.first < b.first; });
+                            const int target = (totalW * pct) / 100;
+                            int acc = 0;
+                            for (const auto& kv : vals) {
+                                acc += kv.second;
+                                if (acc >= target) return kv.first;
+                            }
+                            return vals.back().first;
+                        };
+
+                        const int xTopY = weightedPercentile(false, 65);
+                        const int baselineY = std::max(xTopY + 3, weightedPercentile(true, 50));
+                        const int xSpan = std::max(3, baselineY - xTopY);
+                        const int topQuoteMaxY = baselineY - std::max(2, (xSpan * 30) / 100);
+                        const int botPunctMinY = xTopY + std::max(2, (xSpan * 52) / 100);
+                        const int maxPunctW = std::max(4, (hSpan * 55) / 100);
+
+                        int allMinX = wSpan, allMaxX = 0;
+                        int anchMinX = wSpan, anchMaxX = 0;
+                        for (size_t i = 0; i < comps.size(); ++i) {
+                            const auto& c = comps[i];
+                            allMinX = std::min(allMinX, c.minX);
+                            allMaxX = std::max(allMaxX, c.maxX);
+                            const int cW = std::max(1, c.maxX - c.minX);
+                            int uMinY = c.minY;
+                            int uMaxY = c.maxY;
+                            for (size_t j = 0; j < comps.size(); ++j) {
+                                if (j == i) continue;
+                                const int oW = std::max(1, comps[j].maxX - comps[j].minX);
+                                const int ov = std::min(c.maxX, comps[j].maxX) - std::max(c.minX, comps[j].minX);
+                                if (ov > 0 && ov * 2 >= std::min(cW, oW)) {
+                                    uMinY = std::min(uMinY, comps[j].minY);
+                                    uMaxY = std::max(uMaxY, comps[j].maxY);
+                                }
+                            }
+                            const bool floatingPunct = (cW <= maxPunctW) &&
+                                                       (uMaxY <= topQuoteMaxY || uMinY >= botPunctMinY);
+                            if (!floatingPunct) {
+                                anchMinX = std::min(anchMinX, c.minX);
+                                anchMaxX = std::max(anchMaxX, c.maxX);
+                            }
+                        }
+
+                        if (anchMinX < anchMaxX) {
+                            // Restore 1px anti-aliased `pixThr` halo directly touching the anchored core edge
+                            if (seedLevel == 2 && anchMinX > 0) {
+                                bool haloL = false;
+                                for (int ry = 0; ry < hSpan && !haloL; ++ry) {
+                                    if (mask[static_cast<size_t>(ry * wSpan + anchMinX)] == 2) {
+                                        for (int dy = -1; dy <= 1; ++dy) {
+                                            const int ny = ry + dy;
+                                            if (ny >= 0 && ny < hSpan &&
+                                                mask[static_cast<size_t>(ny * wSpan + (anchMinX - 1))] >= 1) {
+                                                haloL = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                if (haloL) --anchMinX;
+                            }
+                            if (seedLevel == 2 && anchMaxX < wSpan) {
+                                bool haloR = false;
+                                for (int ry = 0; ry < hSpan && !haloR; ++ry) {
+                                    if (mask[static_cast<size_t>(ry * wSpan + (anchMaxX - 1))] == 2) {
+                                        for (int dy = -1; dy <= 1; ++dy) {
+                                            const int ny = ry + dy;
+                                            if (ny >= 0 && ny < hSpan &&
+                                                mask[static_cast<size_t>(ny * wSpan + anchMaxX)] >= 1) {
+                                                haloR = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                if (haloR) ++anchMaxX;
+                            }
+
+                            const int newL = candL + (touchesLeftEdge ? allMinX : anchMinX);
+                            const int newR = candL + (touchesRightEdge ? allMaxX : anchMaxX);
+                            if (newR > newL + 1) {
+                                candL = newL;
+                                candR = newR;
+                            }
+                        }
+                    }
+                }
+
+                const int projW = std::max(2, projR - projL);
+                const int candW = candR - candL;
+                if (candW >= (projW * 55) / 100 && candW <= (projW * 155) / 100 + 4) {
+                    subL = candL;
+                    subR = candR;
+                } else {
+                    subL = std::max(boxInkL, std::min(boxInkR - 1, projL));
+                    subR = std::max(subL + 1, std::min(boxInkR, projR));
+                }
+            }
+        }
+    }
+
+    // Tighten vertical top/bottom bounds strictly across the target word's horizontal ink span `[subL, subR)`
+    const int absL = pPx.left + subL;
+    const int absR = pPx.left + subR;
+    std::vector<int> rowHits(static_cast<size_t>(ph), 0);
+    for (int y = pPx.top; y < pPx.bottom; ++y) {
+        const uint8_t* row = img.bgra.data() + static_cast<size_t>(y) * img.width * 4;
+        int hits = 0;
+        for (int x = absL; x < absR; ++x) {
+            const int c = std::abs(static_cast<int>(row[x * 4 + 0]) - bgB) +
+                          std::abs(static_cast<int>(row[x * 4 + 1]) - bgG) +
+                          std::abs(static_cast<int>(row[x * 4 + 2]) - bgR);
+            if (c >= pixThr) ++hits;
+        }
+        rowHits[static_cast<size_t>(y - pPx.top)] = hits;
+    }
+
+    int subT = 0;
+    while (subT < ph && rowHits[static_cast<size_t>(subT)] == 0) ++subT;
+    int subB = ph;
+    while (subB > subT && rowHits[static_cast<size_t>(subB - 1)] == 0) --subB;
+    if (subB <= subT + 2) return hit.wordRect;
+
+    RectI refined = toScreenRect(absL, pPx.top + subT, absR, pPx.top + subB);
+    return refined.empty() ? hit.wordRect : refined;
 }
 
 } // namespace hoverdict

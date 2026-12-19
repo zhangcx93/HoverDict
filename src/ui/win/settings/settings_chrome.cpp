@@ -71,7 +71,7 @@ void SettingsWindow::openDropdown(DropdownKind kind, const RectF& anchorDocRect)
             trW(uiLang_, StrId::SetDropSameAsVisionSub), selectedTranslateId_.empty() });
         for (int pass = 0; pass < 2; ++pass) {
             for (const auto& m : installedModels_) {
-                if (m.role == ModelRole::SpeechRecognition) continue;
+                if (m.role == ModelRole::SpeechRecognition || m.role == ModelRole::TextToSpeech) continue;
                 bool isTransOnly = (m.role == ModelRole::TranslatorOnly);
                 if ((pass == 0 && !isTransOnly) || (pass == 1 && isTransOnly) || m.id == selectedVisionId_) continue;
                 StrId tagId = m.isDedicatedMt ? StrId::SetDropDedicatedMtSplit
@@ -89,6 +89,15 @@ void SettingsWindow::openDropdown(DropdownKind kind, const RectF& anchorDocRect)
             items.push_back({ m.id, utf8ToWide(m.displayName),
                 utf8ToWide(formatBytesHuman(m.totalBytes)) + L" \x00B7 " + trW(uiLang_, StrId::SetRoleSpeech),
                 m.id == selectedSpeechId_ });
+        }
+    } else if (kind == DropdownKind::TtsModel) {
+        items.push_back({ "", trW(uiLang_, StrId::SetPickerSystemTts),
+            trW(uiLang_, StrId::SetPickerSystemTtsSub), selectedTtsId_.empty() });
+        for (const auto& m : installedModels_) {
+            if (m.role != ModelRole::TextToSpeech) continue;
+            items.push_back({ m.id, utf8ToWide(m.displayName),
+                utf8ToWide(formatBytesHuman(m.totalBytes)) + L" \x00B7 " + trW(uiLang_, StrId::SetRoleTts),
+                m.id == selectedTtsId_ });
         }
     } else if (kind == DropdownKind::TouchpadGesture) {
         const auto curMode = parseTouchpadLookupMode(trackpadLookupGesture_);
@@ -152,7 +161,7 @@ void SettingsWindow::openDropdown(DropdownKind kind, const RectF& anchorDocRect)
     }
 
     bool tall = (kind == DropdownKind::VisionModel || kind == DropdownKind::TranslateModel ||
-                 kind == DropdownKind::SpeechModel ||
+                 kind == DropdownKind::SpeechModel || kind == DropdownKind::TtsModel ||
                  kind == DropdownKind::ParaDrag || kind == DropdownKind::TouchpadGesture);
     RectF anchorWin{ anchorDocRect.left, anchorDocRect.top - scrollY_, anchorDocRect.right, anchorDocRect.bottom - scrollY_ };
     dropdown_.open(tag, std::move(items), anchorWin,
@@ -199,6 +208,11 @@ void SettingsWindow::handleDropdownPick(int idx) {
         userPickedBuiltinModel_ = true;
         selectedSpeechId_ = it.id;
         workingCfg_.ai.activeSpeechModelId = selectedSpeechId_;
+        footerNotice_.clear();
+    } else if (kind == DropdownKind::TtsModel) {
+        userPickedBuiltinModel_ = true;
+        selectedTtsId_ = it.id;
+        workingCfg_.ai.activeTtsModelId = selectedTtsId_;
         footerNotice_.clear();
     } else if (kind == DropdownKind::TouchpadGesture) {
         if (!it.id.empty()) {
@@ -330,7 +344,7 @@ void SettingsWindow::positionNativeEdits() {
     bool cloudVis = (activeTab_ == Tab::AiSetup && activeProvider_ == AiProvider::CloudApi);
     bool cloudCustomVis = cloudVis && (cloudApiMode_ == CloudApiMode::Custom);
     bool cloudFastVis = cloudCustomVis && cloudFastPipeline_;
-    bool ttsCloudVis = (activeTab_ == Tab::Languages && ttsProviderIdx_ == 1);
+    bool ttsCloudVis = cloudVis && (ttsProviderIdx_ == 1);
     bool ttsCloudModelVis = ttsCloudVis && !isOfficialCloudTtsAuto();
 
     editHost_.beginBatch();
@@ -345,8 +359,8 @@ void SettingsWindow::positionNativeEdits() {
     placeDoc(edCloudApiKey_,        aiLay_.fCloudApiKey.control,          cloudVis);
     placeDoc(edCloudTransModel_,    aiLay_.fCloudTransModel.control,      cloudFastVis);
     placeDoc(edCloudDecisionModel_, aiLay_.fCloudDecisionModel.control,   cloudFastVis);
-    placeDoc(edTtsCloudModel_,      langLay_.fTtsCloudModel.control,      ttsCloudModelVis);
-    placeDoc(edTtsCloudVoice_,      langLay_.fTtsCloudVoice.control,      ttsCloudVis);
+    placeDoc(edTtsCloudModel_,      aiLay_.fTtsCloudModel.control,        ttsCloudModelVis);
+    placeDoc(edTtsCloudVoice_,      aiLay_.fTtsCloudVoice.control,        ttsCloudVis);
     editHost_.endBatch();
 }
 

@@ -678,6 +678,14 @@ void testWordHighlightCoreAndContentLoss() {
     EXPECT_TRUE(mDim.verdict == ContentMatchVerdict::Intact && mDim.zncc > 0.95f);
     auto mBg = evaluateWordContentMatch(refSig, extractWordContentSignature(makeSyntheticWordImg(160, 70, 50, 78, 92, 245, 248, 252, wordA, 45), wordScreen));
     EXPECT_EQ(mBg.verdict, ContentMatchVerdict::Intact);
+    // Web-link bottom hover underline alters bottom rows while keeping upper 75% glyph strokes intact -> stays Intact!
+    {
+        auto underlinedA = wordA;
+        underlinedA.push_back({ 20, 41, 120, 45 });
+        auto mUnderline = evaluateWordContentMatch(
+            refSig, extractWordContentSignature(makeSyntheticWordImg(160, 70, 20, 24, 34, 242, 245, 252, underlinedA), wordScreen));
+        EXPECT_EQ(mUnderline.verdict, ContentMatchVerdict::Intact);
+    }
 
     auto shift = [&](int dy) { auto v = wordA; for (auto& s : v) { s.top -= dy; s.bottom -= dy; } return v; };
     EXPECT_TRUE(evaluateWordContentMatch(refSig, extractWordContentSignature(makeSyntheticWordImg(160, 70, 20, 24, 34, 242, 245, 252, shift(7)), wordScreen)).verdict != ContentMatchVerdict::Intact);

@@ -78,7 +78,7 @@ private:
     enum class DropdownKind {
         None = 0, VisionModel = 1, TranslateModel = 2, Shortcut = 3,
         TargetLang = 4, UiLang = 5, ParaDrag = 6, ParaShortcut = 7, TouchpadGesture = 8,
-        SpeechModel = 9, CaptionShortcut = 10
+        SpeechModel = 9, CaptionShortcut = 10, TtsModel = 11
     };
 
     struct ClickTarget {
@@ -124,11 +124,12 @@ private:
     struct AiLayout {
         RectF effectiveBanner{}, providerCard{}, provSecHdr{}, providerTiles[4]{};
         RectF configCard{}, cfgSecHdr{}, modelLibBox{}, modelLibBtn{}, autoRuntimeLine{}, offlineDesc{};
-        RectF cloudServiceLbl{}, cloudOfficialCard{};
-        ui::LabeledField fVisionPicker{}, fTranslatePicker{}, fSpeechPicker{};
+        RectF cloudServiceLbl{}, cloudOfficialCard{}, ttsEngineRow{}, ttsCloudHint{};
+        ui::LabeledField fVisionPicker{}, fTranslatePicker{}, fSpeechPicker{}, fTtsPicker{};
         ui::LabeledField fExtEndpoint{}, fExtModel{}, fExtTransEp{}, fExtTransModel{}, fExtApiKey{};
         ui::LabeledField fCloudEndpoint{}, fCloudModel{}, fCloudApiKey{};
         ui::LabeledField fCloudTransModel{}, fCloudDecisionModel{};
+        ui::LabeledField fTtsCloudModel{}, fTtsCloudVoice{};
     };
 
     struct GeneralLayout {
@@ -141,8 +142,7 @@ private:
     struct LanguagesLayout {
         RectF cardDisplay{}, secDisplay{}, uiLangRow{}, uiLangBtn{}, targetLangRow{}, targetLangBtn{};
         RectF cardLookup{}, secLookup{}, sourceLangsHint{};
-        RectF cardTts{}, secTts{}, ttsAccentRow{}, ttsEngineRow{}, ttsCloudHint{};
-        ui::LabeledField fTtsCloudModel{}, fTtsCloudVoice{};
+        RectF cardTts{}, secTts{}, ttsAccentRow{}, ttsManagedHint{};
     };
 
     struct DictLayout {
@@ -224,6 +224,7 @@ private:
     AppConfig buildDraftConfig() const;
     AppConfig buildFinalConfig();
     const InstalledModel* findInstalledById(const std::string& id) const;
+    std::wstring describeActiveTtsEngineW() const;
     std::string describePipelineUtf8(const AppConfig& cfg, bool isDraft = false) const;
     std::string currentSelectedPipelineUtf8() const;
     bool hasPendingAiChanges() const;
@@ -291,7 +292,7 @@ private:
     bool hasSavedCustomCloudDraft_ = false;
     std::string customCloudEp_, customCloudModel_, customCloudTransModel_, customCloudDecisionModel_;
     bool customCloudFast_ = false;
-    std::string selectedVisionId_, selectedTranslateId_, selectedSpeechId_;
+    std::string selectedVisionId_, selectedTranslateId_, selectedSpeechId_, selectedTtsId_;
     bool extVisionOn_ = true;
     bool cloudVisionOn_ = true;
     bool cloudFastPipeline_ = false;

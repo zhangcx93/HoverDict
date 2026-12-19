@@ -33,7 +33,8 @@ public:
     bool isHealthy() const;
     void updatePopupState(bool visible, const RectI& cardRect, const RectI& anchorWordRect,
                           bool isNewShow = false, bool pinned = false,
-                          bool requireEnterBeforeAutoLeave = false);
+                          bool requireEnterBeforeAutoLeave = false,
+                          bool ttsHoldAutoLeave = false);
 
     uint64_t hookThreadId() const;
 
@@ -45,6 +46,8 @@ public:
         void (*postEvent)(void* ctx, const HookEvent& ev) = nullptr;
         void (*setHoldTimer)(void* ctx, uint32_t delayMs) = nullptr;
         void (*killHoldTimer)(void* ctx) = nullptr;
+        void (*setDismissTimer)(void* ctx, uint32_t delayMs) = nullptr;
+        void (*killDismissTimer)(void* ctx) = nullptr;
         uint32_t (*getDpiAtPoint)(void* ctx, PointI pt) = nullptr;
         void (*replayMouseClick)(void* ctx, int mouseVk) = nullptr;
         void* ctx = nullptr;
@@ -54,6 +57,7 @@ public:
     bool feedKeyForTest(const KeyEvent& ev);
     bool feedMouseForTest(const MouseEvent& ev);
     void fireHoldTimerForTest();
+    void fireDismissTimerForTest();
     void resetKeyStateForTest();
 
 private:

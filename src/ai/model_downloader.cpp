@@ -160,7 +160,9 @@ bool ModelManager::startDownloadInternal(const std::string& modelId,
                 manifest.id = modelId;
                 manifest.displayName = displayName;
                 manifest.alias = alias.empty() ? modelId : alias;
-                manifest.role = mmprojFile.empty() ? ModelRole::TranslatorOnly : role;
+                manifest.role = (role == ModelRole::SpeechRecognition || role == ModelRole::TextToSpeech)
+                    ? role
+                    : (mmprojFile.empty() ? ModelRole::TranslatorOnly : role);
                 manifest.isDedicatedMt = isDedicatedMt || isDedicatedMtModelName(displayName + " " + repoId);
                 manifest.source = source;
                 manifest.hfRepo = repoId;

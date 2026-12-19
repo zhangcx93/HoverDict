@@ -1,5 +1,7 @@
 #include "ui/macos/macos_presenters.h"
 #include "ui/macos/macos_ui_common.h"
+#include "ai/ai_client.h"
+#include "audio/tts_lang.h"
 #include "common/i18n.h"
 #include "common/utf8.h"
 #include "dict/phonetic_utils.h"
@@ -156,9 +158,14 @@ struct TextBoxLayout {
                                                 inTextContainer:container
                                                      usingBlock:^(NSRect rect, BOOL* /*stop*/) {
                 if (rect.size.width <= 0.5) return;
-                CGRect rBox = CGRectMake(origin.x + rect.origin.x - padX,
+                const CGFloat minX = origin.x - 1.5;
+                const CGFloat maxX = origin.x + container.size.width + 1.5;
+                const CGFloat left = std::max(minX, origin.x + rect.origin.x - padX);
+                const CGFloat right = std::min(maxX, origin.x + rect.origin.x + rect.size.width + padX);
+                if (right <= left + 1.0) return;
+                CGRect rBox = CGRectMake(left,
                                          origin.y + rect.origin.y + 0.5,
-                                         rect.size.width + padX * 2.0,
+                                         right - left,
                                          std::max<CGFloat>(rect.size.height - 1.0, 12.0));
                 macui::fillRoundedRect(ctx, rBox, ui::kRadiusHighlight, bgCol, alphaMul);
                 if (ulCol.a > 0.01f) {
@@ -226,7 +233,30 @@ struct ResolvedAlignmentRanges {
     std::vector<NSRange> srcRanges;
     std::vector<NSRange> trRanges;
     std::string srcSpeakText;
+    std::string tgtSpeakText;
 };
+
+static std::vector<NSRange> subtractNsRanges(const std::vector<NSRange>& base,
+                                             const std::vector<NSRange>& cut) {
+    if (base.empty() || cut.empty()) return base;
+    std::vector<NSRange> cur = base;
+    for (const NSRange& c : cut) {
+        if (c.length == 0) continue;
+        const NSUInteger c0 = c.location, c1 = NSMaxRange(c);
+        std::vector<NSRange> next;
+        for (const NSRange& b : cur) {
+            const NSUInteger b0 = b.location, b1 = NSMaxRange(b);
+            if (b1 <= c0 || b0 >= c1) {
+                next.push_back(b);
+            } else {
+                if (b0 < c0) next.push_back(NSMakeRange(b0, c0 - b0));
+                if (b1 > c1) next.push_back(NSMakeRange(c1, b1 - c1));
+            }
+        }
+        cur = std::move(next);
+    }
+    return cur;
+}
 
 } // namespace
 
@@ -308,6 +338,7 @@ struct MacPopupPresenter::Impl {
     RectI monitorRect{};
     RectI workRect{};
     bool isFullscreenApp = false;
+    uint32_t capDpi = 96;
 
     // Speaker & toast state
     SpeakerController speaker;
@@ -404,6 +435,13 @@ struct MacPopupPresenter::Impl {
         return ai.word;
     }
 
+    std::string activeSourceLang() const {
+        if (hasAi && !ai.sourceLang.empty()) return ai.sourceLang;
+        const std::string hw = displayedHeadword();
+        const std::string& sent = !ai.sentence.text.empty() ? ai.sentence.text : ocrHit.sentence;
+        return inferContextualSourceLanguage(hw, sent, dict.phonetic, lastCfg.sourceLanguages);
+    }
+
     CGFloat currentScrollY() const {
         if (!bodyScroll) return 0.0;
         return std::max<CGFloat>(0.0, bodyScroll.contentView.bounds.origin.y);
@@ -427,9 +465,10 @@ struct MacPopupPresenter::Impl {
     void notifyState(bool isNewShow, bool requireEnter = false) {
         if (!onState) return;
         if (!visible) {
-            onState(false, {}, {}, false, false, false);
+            onState(false, {}, {}, false, false, false, false);
         } else {
-            onState(true, currentCardScreenRect(), wordRect, isNewShow, pinned, requireEnter);
+            onState(true, currentCardScreenRect(), wordRect, isNewShow, pinned, requireEnter,
+                    speaker.isSentenceActive());
         }
     }
 
@@ -1106,6 +1145,12 @@ struct MacPopupPresenter::Impl {
                     rar.srcSpeakText = ai.sentence.text.substr(sp.start, std::min(sp.length, ai.sentence.text.size() - sp.start));
                 }
             }
+            if (!al.translationSpans.empty()) {
+                const auto& tp = al.translationSpans.front();
+                if (tp.start < ai.translation.text.size()) {
+                    rar.tgtSpeakText = ai.translation.text.substr(tp.start, std::min(tp.length, ai.translation.text.size() - tp.start));
+                }
+            }
             if (!rar.srcRanges.empty() || !rar.trRanges.empty()) {
                 alignRanges.push_back(std::move(rar));
             }
@@ -1439,10 +1484,14 @@ struct MacPopupPresenter::Impl {
                 macui::fillRoundedRect(ctx, sentenceBoxRect, kInsetRadius, glassInsetBg, 1.0f);
 
                 const CGFloat tx = kPadX + 12.0;
+                const bool hasHover = (hoveredAlignIdx >= 0 && hoveredAlignIdx < static_cast<int>(alignRanges.size()));
                 if (laySentSrc.valid()) {
                     bool srcCjk = isCjkDominantUtf8(laySentSrc.utf8Text);
-                    laySentSrc.drawHighlights(ctx, NSMakePoint(tx, sentSrcBodyY), srcHlRanges, pal.hlBg, pal.hlUnderline, srcCjk, 1.0f);
-                    if (hoveredAlignIdx >= 0 && hoveredAlignIdx < static_cast<int>(alignRanges.size())) {
+                    const auto baseSrc = hasHover
+                        ? subtractNsRanges(srcHlRanges, alignRanges[static_cast<size_t>(hoveredAlignIdx)].srcRanges)
+                        : srcHlRanges;
+                    laySentSrc.drawHighlights(ctx, NSMakePoint(tx, sentSrcBodyY), baseSrc, pal.hlBg, pal.hlUnderline, srcCjk, 1.0f);
+                    if (hasHover) {
                         laySentSrc.drawHighlights(ctx, NSMakePoint(tx, sentSrcBodyY),
                                                   alignRanges[static_cast<size_t>(hoveredAlignIdx)].srcRanges,
                                                   pal.hlHoverBg, pal.hlHoverUnderline, srcCjk, 1.0f);
@@ -1451,8 +1500,11 @@ struct MacPopupPresenter::Impl {
                 }
                 if (laySentTr.valid()) {
                     bool trCjk = isCjkDominantUtf8(laySentTr.utf8Text);
-                    laySentTr.drawHighlights(ctx, NSMakePoint(tx, sentTrBodyY), trHlRanges, pal.hlBg, pal.hlUnderline, trCjk, 1.0f);
-                    if (hoveredAlignIdx >= 0 && hoveredAlignIdx < static_cast<int>(alignRanges.size())) {
+                    const auto baseTr = hasHover
+                        ? subtractNsRanges(trHlRanges, alignRanges[static_cast<size_t>(hoveredAlignIdx)].trRanges)
+                        : trHlRanges;
+                    laySentTr.drawHighlights(ctx, NSMakePoint(tx, sentTrBodyY), baseTr, pal.hlBg, pal.hlUnderline, trCjk, 1.0f);
+                    if (hasHover) {
                         laySentTr.drawHighlights(ctx, NSMakePoint(tx, sentTrBodyY),
                                                  alignRanges[static_cast<size_t>(hoveredAlignIdx)].trRanges,
                                                  pal.hlHoverBg, pal.hlHoverUnderline, trCjk, 1.0f);
@@ -1650,7 +1702,9 @@ struct MacPopupPresenter::Impl {
         }
         if (!visionFallbackPending && CGRectContainsPoint(wordSpeakerRect, pt)) {
             if (onSpeak) {
-                speaker.clickWord(displayedHeadword(), onSpeak);
+                const bool wasSentenceActive = speaker.isSentenceActive();
+                speaker.clickWord(displayedHeadword(), onSpeak, activeSourceLang());
+                if (wasSentenceActive != speaker.isSentenceActive()) notifyState(false, paragraphMode);
                 ensureAnimTimer();
                 if (headerView) [headerView setNeedsDisplay:YES];
             }
@@ -1679,8 +1733,10 @@ struct MacPopupPresenter::Impl {
 
         if (CGRectContainsPoint(sentenceSpeakerRect, pt) && !ai.sentence.text.empty()) {
             if (onSpeak) {
+                const bool wasSentenceActive = speaker.isSentenceActive();
                 auto stopFn = [this]() { if (onStopSpeak) onStopSpeak(); };
-                speaker.clickSentence(ai.sentence.text, onSpeak, stopFn);
+                speaker.clickSentence(ai.sentence.text, onSpeak, stopFn, activeSourceLang());
+                if (wasSentenceActive != speaker.isSentenceActive()) notifyState(false, paragraphMode);
                 ensureAnimTimer();
                 if (bodyView) [bodyView setNeedsDisplay:YES];
             }
@@ -1688,9 +1744,16 @@ struct MacPopupPresenter::Impl {
         }
         int alIdx = findAlignmentAtBodyPoint(pt);
         if (alIdx >= 0 && alIdx < static_cast<int>(alignRanges.size()) && onSpeak) {
-            const std::string& w = alignRanges[static_cast<size_t>(alIdx)].srcSpeakText;
+            const CGFloat tx = kPadX + 12.0;
+            const bool hitTr = laySentTr.valid() &&
+                               laySentTr.hitTestCharIndex(pt, NSMakePoint(tx, sentTrBodyY)) >= 0;
+            const auto& ar = alignRanges[static_cast<size_t>(alIdx)];
+            const std::string& w = (hitTr && !ar.tgtSpeakText.empty()) ? ar.tgtSpeakText : ar.srcSpeakText;
+            const std::string lang = (hitTr && !ar.tgtSpeakText.empty()) ? lastCfg.targetLanguage : activeSourceLang();
             if (!w.empty()) {
-                speaker.clickInlineWord(w, onSpeak);
+                const bool wasSentenceActive = speaker.isSentenceActive();
+                speaker.clickInlineWord(w, onSpeak, lang);
+                if (wasSentenceActive != speaker.isSentenceActive()) notifyState(false, paragraphMode);
                 ensureAnimTimer();
                 if (bodyView) [bodyView setNeedsDisplay:YES];
             }
@@ -1826,7 +1889,11 @@ void MacPopupPresenter::setContainsCallback(ContainsCallback cb) { impl_->onCont
 void MacPopupPresenter::setStateCallback(StateCallback cb) { impl_->onState = std::move(cb); }
 
 void MacPopupPresenter::onTtsStateChanged(uint64_t generation, bool speaking) {
+    const bool wasSentenceActive = impl_->speaker.isSentenceActive();
     if (impl_->speaker.onTtsState(generation, speaking)) {
+        if (wasSentenceActive != impl_->speaker.isSentenceActive()) {
+            impl_->notifyState(false, impl_->paragraphMode);
+        }
         impl_->ensureAnimTimer();
         impl_->redrawAll();
     }
@@ -1864,6 +1931,7 @@ void MacPopupPresenter::showOffline(uint64_t requestId, const DictEntry& entry, 
         impl_->monitorRect = capInfo.monitorRect;
         impl_->workRect = capInfo.workRect;
         impl_->isFullscreenApp = capInfo.isFullscreenApp;
+        impl_->capDpi = capInfo.dpi;
         impl_->speaker.reset();
         impl_->clearHover();
 
@@ -1913,6 +1981,7 @@ void MacPopupPresenter::showVisionFallbackPending(uint64_t requestId, const Capt
         impl_->monitorRect = capInfo.monitorRect;
         impl_->workRect = capInfo.workRect;
         impl_->isFullscreenApp = capInfo.isFullscreenApp;
+        impl_->capDpi = capInfo.dpi;
         impl_->ai = {};
         impl_->aiErrorText.clear();
         impl_->hasAi = false;
@@ -2037,6 +2106,12 @@ void MacPopupPresenter::updateAiAlignments(uint64_t requestId, const std::vector
     }
     @autoreleasepool {
         impl_->ai.alignments = alignments;
+        const bool hadCtx = !impl_->ai.contextMeaning.empty();
+        if (backfillTranslationHighlightFromAlignments(impl_->ai.sentence, impl_->ai.translation,
+                                                       impl_->ai.alignments, &impl_->ai.contextMeaning)) {
+            impl_->trHlRanges = impl_->laySentTr.rangesFromUtf8Spans(impl_->ai.translation.highlights);
+        }
+        if (!hadCtx && !impl_->ai.contextMeaning.empty()) impl_->buildOnlineLayouts();
         impl_->rebuildAlignmentRanges();
         if (impl_->bodyView && impl_->panel) {
             NSPoint winPt = [impl_->panel mouseLocationOutsideOfEventStream];
@@ -2053,6 +2128,26 @@ void MacPopupPresenter::updateAnchorWordRect(uint64_t requestId, const RectI& wo
     if (requestId != impl_->activeReqId || !impl_->visible || impl_->paragraphMode || wordRect.empty()) return;
     impl_->wordRect = wordRect;
     impl_->ocrHit.wordRect = wordRect;
+    if (!impl_->pinned && !impl_->monitorRect.empty()) {
+        const RectI cardR = impl_->currentCardScreenRect();
+        const bool overlaps = !cardR.empty() &&
+            wordRect.right > cardR.left - 2 && wordRect.left < cardR.right + 2 &&
+            wordRect.bottom > cardR.top - 2 && wordRect.top < cardR.bottom + 2;
+        if (overlaps) {
+            @autoreleasepool {
+                impl_->placement = computePopupPlacement(
+                    impl_->wordRect, impl_->monitorRect, impl_->workRect, impl_->isFullscreenApp,
+                    impl_->capDpi, static_cast<float>(impl_->lastCfg.popupWidth),
+                    static_cast<float>(impl_->lastCfg.popupMinHeight),
+                    static_cast<float>(impl_->lastCfg.popupMaxHeight),
+                    static_cast<float>(impl_->currentCardH));
+                impl_->currentCardH = std::min<CGFloat>(impl_->currentCardH, impl_->placement.maxExpandHeightDip);
+                impl_->animTargetH = std::min<CGFloat>(impl_->animTargetH, impl_->placement.maxExpandHeightDip);
+                impl_->applyPanelFrame(impl_->currentCardH, /*preserveScroll=*/true);
+                impl_->redrawAll();
+            }
+        }
+    }
     impl_->notifyState(false, false);
 }
 
@@ -2174,7 +2269,11 @@ void MacPopupPresenter::finishParagraphStream(uint64_t requestId, bool ok,
 
 void MacPopupPresenter::speakWord() {
     if (impl_->onSpeak && !impl_->displayedHeadword().empty()) {
-        impl_->speaker.clickWord(impl_->displayedHeadword(), impl_->onSpeak);
+        const bool wasSentenceActive = impl_->speaker.isSentenceActive();
+        impl_->speaker.clickWord(impl_->displayedHeadword(), impl_->onSpeak, impl_->activeSourceLang());
+        if (wasSentenceActive != impl_->speaker.isSentenceActive()) {
+            impl_->notifyState(false, impl_->paragraphMode);
+        }
         impl_->ensureAnimTimer();
         if (impl_->headerView) [impl_->headerView setNeedsDisplay:YES];
     }

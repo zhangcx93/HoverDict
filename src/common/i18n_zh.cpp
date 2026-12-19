@@ -518,6 +518,12 @@ static constexpr ZhOverride kZhTable[] = {
     { StrId::OnbCloudKeyCueOpenAi, "粘贴您的 OpenAI API 密钥 (sk-...)", "貼上您的 OpenAI API 金鑰 (sk-...)" },
     { StrId::OnbCloudGeminiReady, "已启用 Gemini 官方 API", "已啟用 Gemini 官方 API" },
     { StrId::OnbCloudOpenAiReady, "已启用 OpenAI 官方 API", "已啟用 OpenAI 官方 API" },
+    { StrId::SetRoleTts, "朗读语音 (TTS)", "朗讀語音 (TTS)" },
+    { StrId::SetLblTtsPicker, "发音朗读模型（按需加载）", "發音朗讀模型（按需載入）" },
+    { StrId::SetPickerSystemTts, "系统自带语音（内置）", "系統內建語音" },
+    { StrId::SetPickerSystemTtsSub, "零额外内存占用（可在模型库下载本地语音模型）", "零額外記憶體佔用（可在模型庫下載本地語音模型）" },
+    { StrId::SetLibInUseTts, "使用中（朗读）", "使用中（朗讀）" },
+    { StrId::SetTtsManagedInAiHintFmt, "当前语音引擎（{0}）由「AI 设置」统一控制。", "目前語音引擎（{0}）由「AI 設定」統一控制。" },
 };
 
 const ZhOverride* zhTableData() { return kZhTable; }

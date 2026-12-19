@@ -676,8 +676,8 @@ RectI locateWordRectAtCursor(const CapturedImage& img,
         int intraGap = isConnectedBrahmic
             ? std::max(1, static_cast<int>(std::lround(fontEmPx * 0.075f)))
             : std::max(
-                static_cast<int>(std::lround((isHangul ? 3.0f : (isArabic ? 2.0f : 1.6f)) * effScale)),
-                static_cast<int>(std::lround(fontEmPx * (isHangul ? 0.36f : (isArabic ? 0.22f : 0.19f)))));
+                static_cast<int>(std::lround((isHangul ? 2.2f : (isArabic ? 2.0f : 1.6f)) * effScale)),
+                static_cast<int>(std::lround(fontEmPx * (isHangul ? 0.27f : (isArabic ? 0.22f : 0.19f)))));
         int detectedWordSpaceMin = isConnectedBrahmic
             ? std::max(static_cast<int>(std::lround(2.6f * effScale)),
                        static_cast<int>(std::lround(fontEmPx * 0.115f)))
@@ -699,7 +699,7 @@ RectI locateWordRectAtCursor(const CapturedImage& img,
                 const int baseGap = localGaps[localGaps.size() * 40 / 100];
                 const int minWordSpace = std::max({
                     static_cast<int>(std::lround(2.5f * effScale)),
-                    static_cast<int>(std::lround(fontEmPx * (isHangul ? 0.44f : (isConnectedBrahmic ? 0.115f : 0.23f)))),
+                    static_cast<int>(std::lround(fontEmPx * (isHangul ? 0.38f : (isConnectedBrahmic ? 0.115f : 0.23f)))),
                     baseGap + (isConnectedBrahmic ? 1 : 2)
                 });
                 const int maxIntraCap = isConnectedBrahmic
@@ -779,17 +779,27 @@ RectI locateWordRectAtCursor(const CapturedImage& img,
             bx0 = clusters[static_cast<size_t>(spanStart)].l;
             bx1 = clusters[static_cast<size_t>(spanEnd)].r;
         } else {
+            bool attachedLeftWord = false, attachedRightWord = false;
+            int attachedLeftHangulCps = 0, attachedRightHangulCps = 0;
+            checkAttachedContextNeighbors(hint, attachedLeftWord, attachedRightWord,
+                                          &attachedLeftHangulCps, &attachedRightHangulCps);
+            const bool hangulAttachedParticle = isHangul && (attachedLeftHangulCps > 0 || attachedRightHangulCps > 0);
+            const float mergeTargetW = hangulAttachedParticle
+                ? (expectedW + static_cast<float>(attachedLeftHangulCps + attachedRightHangulCps) * (1.09f * estPxPerEm))
+                : expectedW;
+
             // Width-aware cluster merge (no rigid 52% cliff): recovers outlier intra-word splits
-            // (e.g. wide kerning pair П-р or disconnected Arabic glyph) while strictly respecting word spaces.
+            // (e.g. wide kerning pair П-р, disconnected Arabic glyph, or full Hangul eojeol before particle slice)
+            // while strictly respecting word spaces.
             if (metrics.totalCps >= 2) {
                 const int mergeGapLimit = (detectedWordSpaceMin > 0)
                     ? (detectedWordSpaceMin - 1)
-                    : std::max(static_cast<int>(std::lround(3.5f * effScale)),
-                               static_cast<int>(std::lround(fontEmPx * (isHangul ? 0.46f : (isArabic ? 0.34f : 0.30f)))));
-                const float capW = expectedW * 1.32f;
+                    : std::max(static_cast<int>(std::lround(2.8f * effScale)),
+                               static_cast<int>(std::lround(fontEmPx * (isHangul ? 0.36f : (isArabic ? 0.34f : 0.30f)))));
+                const float capW = mergeTargetW * 1.32f;
                 for (;;) {
                     const int curSpanW = clusters[static_cast<size_t>(spanEnd)].r - clusters[static_cast<size_t>(spanStart)].l + 1;
-                    if (static_cast<float>(curSpanW) >= expectedW * 1.15f) break;
+                    if (static_cast<float>(curSpanW) >= mergeTargetW * 1.15f) break;
 
                     auto evalMerge = [&](bool mergeLeft, int& outGap, float& outNewErr) -> bool {
                         const int nIdx = mergeLeft ? (spanStart - 1) : (spanEnd + 1);
@@ -802,13 +812,14 @@ RectI locateWordRectAtCursor(const CapturedImage& img,
                             ? (clusters[static_cast<size_t>(spanEnd)].r - clusters[static_cast<size_t>(nIdx)].l + 1)
                             : (clusters[static_cast<size_t>(nIdx)].r - clusters[static_cast<size_t>(spanStart)].l + 1);
                         if (static_cast<float>(newW) > capW) return false;
-                        const float curErr = std::fabs(static_cast<float>(curSpanW) - expectedW);
-                        const float newErr = std::fabs(static_cast<float>(newW) - expectedW);
-                        if (static_cast<float>(curSpanW) >= expectedW * 0.62f) {
+                        const float curErr = std::fabs(static_cast<float>(curSpanW) - mergeTargetW);
+                        const float newErr = std::fabs(static_cast<float>(newW) - mergeTargetW);
+                        if (static_cast<float>(curSpanW) >= mergeTargetW * 0.62f) {
                             const int nW = clusters[static_cast<size_t>(nIdx)].r - clusters[static_cast<size_t>(nIdx)].l + 1;
                             const bool isStrayFrag = static_cast<float>(nW) <= fontEmPx * 1.15f;
-                            if (newErr > curErr + fontEmPx * 0.20f) return false;
-                            if (gap > intraGap + 1 && !isStrayFrag) return false;
+                            const bool hangulCloser = isHangul && (newErr + fontEmPx * 0.10f < curErr);
+                            if (newErr > curErr + fontEmPx * (isHangul ? 0.26f : 0.20f)) return false;
+                            if (gap > intraGap + 1 && !isStrayFrag && !hangulCloser) return false;
                         }
                         outGap = gap;
                         outNewErr = newErr;
@@ -827,34 +838,38 @@ RectI locateWordRectAtCursor(const CapturedImage& img,
             bx0 = clusters[static_cast<size_t>(spanStart)].l;
             bx1 = clusters[static_cast<size_t>(spanEnd)].r;
 
-            // Oversized cluster guard: splits fused tight-spaced words or unspaced CJK+Latin runs.
+            // Oversized cluster guard: splits fused tight-spaced words, unspaced CJK+Latin runs,
+            // or sentence-evidenced attached Hangul suffixes.
             const int clustW = bx1 - bx0 + 1;
-            if (static_cast<float>(clustW) > expectedW * 1.45f) {
+            const bool spaceBoundedCluster = (detectedWordSpaceMin > 0 &&
+                (spanStart == 0 || (clusters[static_cast<size_t>(spanStart)].l - clusters[static_cast<size_t>(spanStart - 1)].r - 1) >= detectedWordSpaceMin) &&
+                (spanEnd + 1 == static_cast<int>(clusters.size()) || (clusters[static_cast<size_t>(spanEnd + 1)].l - clusters[static_cast<size_t>(spanEnd)].r - 1) >= detectedWordSpaceMin));
+            const bool squareGlyphOversized = isHangul && !hangulAttachedParticle && metrics.hangulCps >= 2 &&
+                static_cast<float>(clustW) > expectedW * 1.30f;
+            if (static_cast<float>(clustW) > expectedW * (hangulAttachedParticle ? 1.15f : (squareGlyphOversized ? 1.30f : 1.45f))) {
                 std::vector<ColSpan> innerStrokes;
-                for (const auto& st : strokes) {
-                    if (st.l >= bx0 && st.r <= bx1) innerStrokes.push_back(st);
-                }
+                for (const auto& st : strokes) if (st.l >= bx0 && st.r <= bx1) innerStrokes.push_back(st);
                 std::vector<int> innerGaps;
-                for (size_t i = 1; i < innerStrokes.size(); ++i) {
-                    innerGaps.push_back(innerStrokes[i].l - innerStrokes[i - 1].r - 1);
-                }
+                for (size_t i = 1; i < innerStrokes.size(); ++i) innerGaps.push_back(innerStrokes[i].l - innerStrokes[i - 1].r - 1);
 
+                const bool singleHangulEojeolReadyForStemSlice =
+                    (hangulAttachedParticle && static_cast<float>(clustW) <= mergeTargetW * 1.24f) || squareGlyphOversized;
                 bool splitOk = false;
-                if (!innerGaps.empty()) {
+                if (!innerGaps.empty() && !singleHangulEojeolReadyForStemSlice) {
                     std::vector<int> sortedGaps = innerGaps;
                     const int medGap = computeMedianInt(sortedGaps);
                     const int maxGap = *std::max_element(innerGaps.begin(), innerGaps.end());
-                    const int minSplitGap = std::max(medGap + 2, static_cast<int>(std::lround(1.8f * effScale)));
+                    const int minSplitGap = isHangul
+                        ? std::max(medGap + 1, static_cast<int>(std::lround(fontEmPx * 0.22f)))
+                        : std::max(medGap + 2, static_cast<int>(std::lround(1.8f * effScale)));
                     if (maxGap >= minSplitGap) {
                         for (int thr = maxGap; thr >= minSplitGap; --thr) {
                             int segL = innerStrokes.front().l, segR = innerStrokes.front().r;
                             bool foundSeg = false;
                             size_t segStartIdx = 0;
                             for (size_t i = 0; i < innerStrokes.size(); ++i) {
-                                const bool breaksAfter = (i + 1 == innerStrokes.size()) || (innerGaps[i] >= thr);
-                                if (breaksAfter) {
-                                    const int sL = innerStrokes[segStartIdx].l;
-                                    const int sR = innerStrokes[i].r;
+                                if ((i + 1 == innerStrokes.size()) || (innerGaps[i] >= thr)) {
+                                    const int sL = innerStrokes[segStartIdx].l, sR = innerStrokes[i].r;
                                     if (clampedLcx >= sL - thr && clampedLcx <= sR + thr) {
                                         segL = sL; segR = sR; foundSeg = true; break;
                                     }
@@ -863,68 +878,61 @@ RectI locateWordRectAtCursor(const CapturedImage& img,
                             }
                             if (foundSeg) {
                                 const float sw = static_cast<float>(segR - segL + 1);
-                                if (sw >= expectedW * 0.50f && sw <= expectedW * 1.55f) {
-                                    bx0 = segL;
-                                    bx1 = segR;
-                                    splitOk = true;
-                                    break;
+                                if (sw >= expectedW * (isHangul ? 0.70f : 0.50f) && sw <= expectedW * (isHangul ? 1.24f : 1.55f)) {
+                                    bx0 = segL; bx1 = segR; splitOk = true; break;
                                 }
                             }
                         }
                     }
                 }
 
-                const bool cleanlySpaceBounded =
-                    (detectedWordSpaceMin > 0 &&
-                     (spanStart == 0 ||
-                      (clusters[static_cast<size_t>(spanStart)].l - clusters[static_cast<size_t>(spanStart - 1)].r - 1) >= detectedWordSpaceMin) &&
-                     (spanEnd + 1 == static_cast<int>(clusters.size()) ||
-                      (clusters[static_cast<size_t>(spanEnd + 1)].l - clusters[static_cast<size_t>(spanEnd)].r - 1) >= detectedWordSpaceMin)) ||
-                    (!metrics.hasTallOrDescenderGlyph && clusters.size() == 1);
-                const float blindSliceMult = cleanlySpaceBounded ? 2.30f : 1.62f;
-                if (!splitOk && static_cast<float>(clustW) > std::max(expectedW * blindSliceMult, fontEmPx * 2.6f)) {
+                const bool cleanlySpaceBounded = !hangulAttachedParticle && !squareGlyphOversized &&
+                    (spaceBoundedCluster || (!metrics.hasTallOrDescenderGlyph && clusters.size() == 1));
+                const float blindSliceMult = hangulAttachedParticle ? 1.15f : (squareGlyphOversized ? 1.30f : (cleanlySpaceBounded ? 2.30f : 1.62f));
+                const float minSlicePx = (hangulAttachedParticle || squareGlyphOversized) ? (fontEmPx * 1.8f) : (fontEmPx * 2.6f);
+                if (!splitOk && static_cast<float>(clustW) > std::max(expectedW * blindSliceMult, minSlicePx)) {
                     const int clustL = bx0, clustR = bx1;
-                    const int wantW = std::max(8, static_cast<int>(std::lround(expectedW)));
-                    int targetL = clampedLcx - wantW / 2;
-                    int targetR = targetL + wantW - 1;
-                    if (ocrGuide.hasHardLeft && !ocrGuide.hasHardRight) {
-                        targetL = clustL;
-                        targetR = std::min(clustR, targetL + wantW - 1);
-                    } else if (ocrGuide.hasHardRight && !ocrGuide.hasHardLeft) {
-                        targetR = clustR;
-                        targetL = std::max(clustL, targetR - wantW + 1);
+                    const int explicitAttachSyls = attachedLeftHangulCps + attachedRightHangulCps;
+                    const int totalEojeolSyls = (explicitAttachSyls > 0)
+                        ? (metrics.hangulCps + explicitAttachSyls) : metrics.hangulCps;
+                    const int wantW = (singleHangulEojeolReadyForStemSlice && metrics.hangulCps > 0 && totalEojeolSyls > metrics.hangulCps)
+                        ? std::max(8, (clustW * metrics.hangulCps + totalEojeolSyls / 2) / totalEojeolSyls)
+                        : std::max(8, static_cast<int>(std::lround(expectedW)));
+                    const bool lockLeftEdge = (ocrGuide.hasHardLeft && !ocrGuide.hasHardRight) ||
+                                              (isHangul && !attachedLeftWord && (attachedRightWord || squareGlyphOversized));
+                    const bool lockRightEdge = (ocrGuide.hasHardRight && !ocrGuide.hasHardLeft) ||
+                                               (isHangul && attachedLeftWord && !attachedRightWord);
+                    int targetL = clampedLcx - wantW / 2, targetR = targetL + wantW - 1;
+                    if (lockLeftEdge) {
+                        targetL = clustL; targetR = std::min(clustR, targetL + wantW - 1);
+                    } else if (lockRightEdge) {
+                        targetR = clustR; targetL = std::max(clustL, targetR - wantW + 1);
                     } else {
                         if (hasKnown && kL >= clustL && kR <= clustR && (kR - kL + 1) <= wantW) {
                             const int mid = (kL + kR) / 2;
-                            targetL = mid - wantW / 2;
-                            targetR = targetL + wantW - 1;
+                            targetL = mid - wantW / 2; targetR = targetL + wantW - 1;
                         }
                         if (targetL < clustL) { targetR += (clustL - targetL); targetL = clustL; }
                         if (targetR > clustR) { targetL -= (targetR - clustR); targetR = clustR; }
                         targetL = std::clamp(targetL, clustL, clustR);
                         targetR = std::clamp(targetR, targetL, clustR);
                     }
-                    const int snapRad = std::clamp(static_cast<int>(std::lround(fontEmPx * 0.55f)),
-                                                   4, std::max(6, wantW / 4));
-                    bx0 = (targetL <= clustL + 2) ? clustL
-                                                  : snapToColValley(colSum, colThresh, targetL, clustL, std::max(clustL, clampedLcx), snapRad);
-                    bx1 = (targetR >= clustR - 2) ? clustR
-                                                  : snapToColValley(colSum, colThresh, targetR, std::min(clustR, clampedLcx), clustR, snapRad);
+                    const int snapRad = std::clamp(static_cast<int>(std::lround(fontEmPx * 0.55f)), 4, std::max(6, wantW / 4));
+                    const int maxSnapL = lockRightEdge ? std::min(clustR, targetL + snapRad) : std::max(clustL, clampedLcx);
+                    const int minSnapR = lockLeftEdge ? std::max(clustL, targetR - snapRad) : std::min(clustR, clampedLcx);
+                    bx0 = (targetL <= clustL + 2) ? clustL : snapToColValley(colSum, colThresh, targetL, clustL, maxSnapL, snapRad);
+                    bx1 = (targetR >= clustR - 2) ? clustR : snapToColValley(colSum, colThresh, targetR, minSnapR, clustR, snapRad);
                     trimEdgeInk(colSum, colThresh * 0.5f, bx0, bx1);
                 }
             }
 
-            // Trim attached trailing baseline punctuation (e.g. '.' or ',' on "learning." / "України,")
-            // when the target word itself does not end with punctuation.
+            // Trim attached trailing baseline punctuation (e.g. '.' or ',' on "learning." / "України,").
             if (!isArabic && !word.empty() && word.back() != '.' && word.back() != ',' && word.back() != ';') {
                 std::vector<ColSpan> wordStrokes;
-                for (const auto& st : strokes) {
-                    if (st.l >= bx0 && st.r <= bx1) wordStrokes.push_back(st);
-                }
+                for (const auto& st : strokes) if (st.l >= bx0 && st.r <= bx1) wordStrokes.push_back(st);
                 if (wordStrokes.size() >= 2) {
                     const auto& tail = wordStrokes.back();
-                    const int tailW = tail.r - tail.l + 1;
-                    if (tailW <= std::max(3, static_cast<int>(std::lround(fontEmPx * 0.24f)))) {
+                    if ((tail.r - tail.l + 1) <= std::max(3, static_cast<int>(std::lround(fontEmPx * 0.24f)))) {
                         const int upperCutoff = lineTop + (lineH * 55) / 100;
                         bool hasUpperInk = false;
                         for (int y = lineTop; y < upperCutoff && !hasUpperInk; ++y) {
@@ -932,9 +940,7 @@ RectI locateWordRectAtCursor(const CapturedImage& img,
                                 if (mask[static_cast<size_t>(y) * w + x] > 0.25f) { hasUpperInk = true; break; }
                             }
                         }
-                        if (!hasUpperInk) {
-                            bx1 = wordStrokes[wordStrokes.size() - 2].r;
-                        }
+                        if (!hasUpperInk) bx1 = wordStrokes[wordStrokes.size() - 2].r;
                     }
                 }
             }

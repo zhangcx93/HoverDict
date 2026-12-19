@@ -5,35 +5,20 @@
 
 namespace hoverdict {
 
-VadClauseChunker::VadClauseChunker(VadChunkConfig cfg) : cfg_(cfg) {
-    if (cfg_.frameSamples < 80) cfg_.frameSamples = 320;
-    partialFrame_.reserve(cfg_.frameSamples);
+void VoiceBandFrameDetector::reset() {
+    hpPrevIn = 0.0f;
+    hpPrevOut = 0.0f;
+    lpPrevOut = 0.0f;
+    noiseFloorRms = 0.0014f;
 }
 
-void VadClauseChunker::reset() {
-    partialFrame_.clear();
-    preRoll_.clear();
-    activeFrames_.clear();
-    hpPrevIn_ = 0.0f;
-    hpPrevOut_ = 0.0f;
-    lpPrevOut_ = 0.0f;
-    noiseFloorRms_ = 0.0022f;
-    inSpeech_ = false;
-    nextIsContinuation_ = false;
-    fastLeadInReady_ = true;
-    nextLeadingOverlapSamples_ = 0;
-    idleSilenceFrames_ = 150;
-    consecutiveVoice_ = 0;
-    consecutiveSilence_ = 0;
-    activeVoiceCount_ = 0;
-}
-
-bool VadClauseChunker::classifyFrameVoice(const int16_t* frame, size_t n, float& outRms) {
+bool VoiceBandFrameDetector::classifyFrame(const int16_t* frame, size_t n, bool inSpeech, float& outRms) {
     outRms = 0.0f;
     if (!frame || n == 0) return false;
 
-    // Tier 1: Hard audible floor (-50 dBFS RMS / peak < 180). If a human listener at normal
-    // playback volume cannot hear speech, never wake VAD or send background hiss to an LLM.
+    // Tier 1: Hard audible floor (-53 dBFS RMS / peak < 120). Matches RealtimeCaptionSession
+    // sensitivity so calm/moderate-volume video playback is never clipped at session startup,
+    // while still ignoring digital silence and sub-audible noise floor hiss.
     int32_t peak = 0;
     double rawSq = 0.0;
     for (size_t i = 0; i < n; ++i) {
@@ -44,29 +29,30 @@ bool VadClauseChunker::classifyFrameVoice(const int16_t* frame, size_t n, float&
         rawSq += fn * fn;
     }
     outRms = static_cast<float>(std::sqrt(rawSq / static_cast<double>(n)));
-    if (peak < 180 || outRms < 0.0032f) {
-        hpPrevIn_ = 0.0f;
-        hpPrevOut_ = 0.0f;
-        lpPrevOut_ = 0.0f;
-        noiseFloorRms_ = std::max(0.0016f, noiseFloorRms_ * 0.992f + outRms * 0.008f);
+    if (peak < 120 || outRms < 0.0022f) {
+        hpPrevIn = 0.0f;
+        hpPrevOut = 0.0f;
+        lpPrevOut = 0.0f;
+        noiseFloorRms = std::max(0.0012f, noiseFloorRms * 0.992f + outRms * 0.008f);
         return false;
     }
 
-    // Tier 2: Human voice band (140 Hz - 3700 Hz @ 16 kHz) + Zero-Crossing Rate (ZCR).
-    // Rejects sub-bass hum/rumble (ZCR < 0.018) and broadband hiss/clicks (ZCR > 0.54).
-    constexpr float kHpAlpha = 0.942f;
+    // Tier 2: Human voice band (~98 Hz - 3700 Hz @ 16 kHz) + Zero-Crossing Rate (ZCR).
+    // Preserves deep bass/baritone fundamentals down to ~80 Hz (ZCR >= 0.0095) while still
+    // rejecting 50/60 Hz AC mains hum (ZCR 0.0063-0.0075) and broadband hiss/clicks (ZCR > 0.56).
+    constexpr float kHpAlpha = 0.963f;
     constexpr float kLpAlpha = 0.640f;
     double bandSq = 0.0;
     size_t zeroCrossings = 0;
-    float prevBand = lpPrevOut_;
+    float prevBand = lpPrevOut;
 
     for (size_t i = 0; i < n; ++i) {
         const float x = static_cast<float>(frame[i]) / 32768.0f;
-        const float hp = kHpAlpha * (hpPrevOut_ + x - hpPrevIn_);
-        hpPrevIn_ = x;
-        hpPrevOut_ = hp;
-        const float bp = lpPrevOut_ + kLpAlpha * (hp - lpPrevOut_);
-        lpPrevOut_ = bp;
+        const float hp = kHpAlpha * (hpPrevOut + x - hpPrevIn);
+        hpPrevIn = x;
+        hpPrevOut = hp;
+        const float bp = lpPrevOut + kLpAlpha * (hp - lpPrevOut);
+        lpPrevOut = bp;
 
         bandSq += static_cast<double>(bp) * static_cast<double>(bp);
         if ((bp >= 0.0f && prevBand < 0.0f) || (bp < 0.0f && prevBand >= 0.0f)) {
@@ -79,17 +65,41 @@ bool VadClauseChunker::classifyFrameVoice(const int16_t* frame, size_t n, float&
     const float bandRatio = bandRms / std::max(outRms, 1e-5f);
     const float zcr = static_cast<float>(zeroCrossings) / static_cast<float>(n);
 
-    const float dynThresh = std::clamp(noiseFloorRms_ * (inSpeech_ ? 2.10f : 2.90f), 0.0046f, 0.045f);
-    const bool isVoice = (bandRms >= dynThresh) && (bandRatio >= 0.35f) && (zcr >= 0.018f && zcr <= 0.54f);
+    const float dynThresh = std::clamp(noiseFloorRms * (inSpeech ? 1.85f : 2.35f), 0.0030f, 0.028f);
+    const bool isVoice = (bandRms >= dynThresh) && (bandRatio >= 0.28f) && (zcr >= 0.0095f && zcr <= 0.56f);
 
-    if (!isVoice && !inSpeech_) {
-        if (bandRms < noiseFloorRms_) {
-            noiseFloorRms_ = std::max(0.0016f, noiseFloorRms_ * 0.90f + bandRms * 0.10f);
+    if (!isVoice && !inSpeech) {
+        if (bandRms < noiseFloorRms) {
+            noiseFloorRms = std::max(0.0012f, noiseFloorRms * 0.90f + bandRms * 0.10f);
         } else {
-            noiseFloorRms_ = std::min(0.018f, noiseFloorRms_ * 0.995f + bandRms * 0.005f);
+            noiseFloorRms = std::min(0.012f, noiseFloorRms * 0.997f + bandRms * 0.003f);
         }
     }
     return isVoice;
+}
+
+VadClauseChunker::VadClauseChunker(VadChunkConfig cfg) : cfg_(cfg) {
+    if (cfg_.frameSamples < 80) cfg_.frameSamples = 320;
+    partialFrame_.reserve(cfg_.frameSamples);
+}
+
+void VadClauseChunker::reset() {
+    partialFrame_.clear();
+    preRoll_.clear();
+    activeFrames_.clear();
+    detector_.reset();
+    inSpeech_ = false;
+    nextIsContinuation_ = false;
+    fastLeadInReady_ = true;
+    nextLeadingOverlapSamples_ = 0;
+    idleSilenceFrames_ = 150;
+    consecutiveVoice_ = 0;
+    consecutiveSilence_ = 0;
+    activeVoiceCount_ = 0;
+}
+
+bool VadClauseChunker::classifyFrameVoice(const int16_t* frame, size_t n, float& outRms) {
+    return detector_.classifyFrame(frame, n, inSpeech_, outRms);
 }
 
 void VadClauseChunker::emitBufferedRange(size_t frameCountToEmit,
@@ -113,9 +123,9 @@ void VadClauseChunker::emitBufferedRange(size_t frameCountToEmit,
         ? static_cast<float>(voicedRmsSum / static_cast<double>(voicedInSlice))
         : 0.0f;
 
-    // Require >= 260ms of genuinely audible voiced speech (meanVoicedRms >= 0.0055)
+    // Require >= 260ms of genuinely audible voiced speech (meanVoicedRms >= 0.0032)
     bool emitted = false;
-    if (voicedInSlice >= cfg_.minActiveVoiceFrames && meanVoicedRms >= 0.0055f && onChunk) {
+    if (voicedInSlice >= cfg_.minActiveVoiceFrames && meanVoicedRms >= 0.0032f && onChunk) {
         size_t trimmedEnd = nFrames;
         while (trimmedEnd > cfg_.minActiveVoiceFrames + 7 && !activeFrames_[trimmedEnd - 1].isVoice) {
             bool allTailSilent = true;

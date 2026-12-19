@@ -12,9 +12,8 @@ namespace {
 using namespace ai_detail;
 
 double defaultTemperatureForSchema(AiJsonSchemaKind schema, bool hasAudio = false) {
-    if (hasAudio) return 0.05;
-    if (schema == AiJsonSchemaKind::None) return 0.3;
-    return (schema == AiJsonSchemaKind::WordAlign) ? 0.0 : 0.1;
+    if (hasAudio) return 0.0;
+    return (schema == AiJsonSchemaKind::None) ? 0.1 : 0.0;
 }
 
 enum class SchemaFieldType { String = 0, Boolean = 1, AlignmentArray = 2 };
@@ -23,15 +22,33 @@ struct SchemaSpec { const char* name; const SchemaFieldSpec* fields; size_t coun
 
 const SchemaSpec* getSchemaSpec(AiJsonSchemaKind kind) {
     static constexpr SchemaFieldSpec kHoverFields[] = {
-        { "word", SchemaFieldType::String }, { "typo_of", SchemaFieldType::String },
+        { "word", SchemaFieldType::String }, { "lang", SchemaFieldType::String },
+        { "typo_of", SchemaFieldType::String },
         { "phonetic", SchemaFieldType::String }, { "lemma", SchemaFieldType::String },
         { "dict_def", SchemaFieldType::String }, { "context_meaning", SchemaFieldType::String },
         { "in_sentence", SchemaFieldType::Boolean }, { "sentence", SchemaFieldType::String },
         { "translation", SchemaFieldType::String }, { "highlight_in_translation", SchemaFieldType::String },
         { "alignments", SchemaFieldType::AlignmentArray }
     };
+    static constexpr SchemaFieldSpec kHoverNoTypoFields[] = {
+        { "word", SchemaFieldType::String }, { "lang", SchemaFieldType::String },
+        { "phonetic", SchemaFieldType::String }, { "lemma", SchemaFieldType::String },
+        { "dict_def", SchemaFieldType::String }, { "context_meaning", SchemaFieldType::String },
+        { "in_sentence", SchemaFieldType::Boolean }, { "sentence", SchemaFieldType::String },
+        { "translation", SchemaFieldType::String }, { "highlight_in_translation", SchemaFieldType::String }
+    };
+    static constexpr SchemaFieldSpec kHoverLocalTypoFields[] = {
+        { "context_meaning", SchemaFieldType::String },
+        { "typo_of", SchemaFieldType::String }, { "word", SchemaFieldType::String },
+        { "lang", SchemaFieldType::String },
+        { "phonetic", SchemaFieldType::String }, { "lemma", SchemaFieldType::String },
+        { "dict_def", SchemaFieldType::String },
+        { "in_sentence", SchemaFieldType::Boolean }, { "sentence", SchemaFieldType::String },
+        { "translation", SchemaFieldType::String }, { "highlight_in_translation", SchemaFieldType::String }
+    };
     static constexpr SchemaFieldSpec kWordFields[] = {
-        { "word", SchemaFieldType::String }, { "typo_of", SchemaFieldType::String },
+        { "word", SchemaFieldType::String }, { "lang", SchemaFieldType::String },
+        { "typo_of", SchemaFieldType::String },
         { "phonetic", SchemaFieldType::String }, { "lemma", SchemaFieldType::String },
         { "dict_def", SchemaFieldType::String }, { "context_meaning", SchemaFieldType::String },
         { "sentence", SchemaFieldType::String }, { "translation", SchemaFieldType::String },
@@ -51,19 +68,23 @@ const SchemaSpec* getSchemaSpec(AiJsonSchemaKind kind) {
     static constexpr SchemaFieldSpec kAlignFields[] = { { "a", SchemaFieldType::AlignmentArray } };
     static constexpr SchemaFieldSpec kPingFields[]  = { { "ok", SchemaFieldType::Boolean } };
 
-    static constexpr SchemaSpec kHover{ "hover_explain", kHoverFields, 11 };
-    static constexpr SchemaSpec kHoverFast{ "hover_explain_fast", kHoverFields, 10 };
+    static constexpr SchemaSpec kHover{ "hover_explain", kHoverFields, 12 };
+    static constexpr SchemaSpec kHoverFast{ "hover_explain_fast", kHoverFields, 11 };
+    static constexpr SchemaSpec kHoverFastNoTypo{ "hover_explain_fast_notypo", kHoverNoTypoFields, std::size(kHoverNoTypoFields) };
+    static constexpr SchemaSpec kHoverLocalTypo{ "hover_explain_local_typo", kHoverLocalTypoFields, std::size(kHoverLocalTypoFields) };
     static constexpr SchemaSpec kFastHoverTrans{ "fast_hover_translate", kFastHoverTransFields, std::size(kFastHoverTransFields) };
-    static constexpr SchemaSpec kStage1{ "vision_stage1", kHoverFields, 8 };
+    static constexpr SchemaSpec kStage1{ "vision_stage1", kHoverFields, 9 };
     static constexpr SchemaSpec kWord{ "word_explain", kWordFields, std::size(kWordFields) };
     static constexpr SchemaSpec kSent{ "sentence_translate", kSentFields, std::size(kSentFields) };
     static constexpr SchemaSpec kAlign{ "word_align", kAlignFields, std::size(kAlignFields) };
     static constexpr SchemaSpec kPing{ "ping_reply", kPingFields, std::size(kPingFields) };
 
     switch (kind) {
-        case AiJsonSchemaKind::HoverExplain:       return &kHover;
-        case AiJsonSchemaKind::HoverExplainFast:   return &kHoverFast;
-        case AiJsonSchemaKind::FastHoverTranslate: return &kFastHoverTrans;
+        case AiJsonSchemaKind::HoverExplain:           return &kHover;
+        case AiJsonSchemaKind::HoverExplainFast:       return &kHoverFast;
+        case AiJsonSchemaKind::HoverExplainFastNoTypo: return &kHoverFastNoTypo;
+        case AiJsonSchemaKind::HoverExplainLocalTypo:  return &kHoverLocalTypo;
+        case AiJsonSchemaKind::FastHoverTranslate:     return &kFastHoverTrans;
         case AiJsonSchemaKind::VisionStage1:       return &kStage1;
         case AiJsonSchemaKind::WordExplain:        return &kWord;
         case AiJsonSchemaKind::SentenceTranslate:  return &kSent;

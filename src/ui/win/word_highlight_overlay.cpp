@@ -74,9 +74,12 @@ void WordHighlightOverlay::showWord(uint64_t requestId, const RectI& wordRect, u
     NaturalStrokeSpec nextSpec = buildNaturalStrokeSpec(wordRect, monitorRect, dpi);
     if (!nextSpec.valid) { hideImmediate(); return; }
 
+    const bool sameRequestUpdate = (requestId != 0 && activeReqId_ == requestId &&
+                                    phase_ != AnimPhase::Hidden && phase_ != AnimPhase::FadingOut);
+
     activeReqId_ = requestId;
     uint64_t sessionId = ++watchSessionId_;
-    armed_ = armed;
+    armed_ = sameRequestUpdate ? (armed_ || armed) : armed;
     contentLost_ = false;
     localFallbackMisses_ = 0;
     wordRect_ = wordRect;
@@ -85,11 +88,17 @@ void WordHighlightOverlay::showWord(uint64_t requestId, const RectI& wordRect, u
     anchor_ = anchor;
     spec_ = nextSpec;
 
-    fadeInDurationMs_ = std::max(50.0f, std::min(2000.0f, fadeInMs));
-    phase_ = AnimPhase::FadingIn;
-    phaseStart_ = std::chrono::steady_clock::now();
-    fadeStartAlpha_ = 0.0f;
-    alpha_ = sweepProgress_ = 0.04f;
+    if (sameRequestUpdate) {
+        if (phase_ == AnimPhase::PostDismissHold) phase_ = AnimPhase::Steady;
+        if (alpha_ < 0.04f) alpha_ = 0.04f;
+        if (sweepProgress_ < 0.04f) sweepProgress_ = 0.04f;
+    } else {
+        fadeInDurationMs_ = std::max(50.0f, std::min(2000.0f, fadeInMs));
+        phase_ = AnimPhase::FadingIn;
+        phaseStart_ = std::chrono::steady_clock::now();
+        fadeStartAlpha_ = 0.0f;
+        alpha_ = sweepProgress_ = 0.04f;
+    }
 
     renderer_.rebuildGeometries(spec_);
     if (!renderer_.ensureReady(spec_.surfaceWidthPx, spec_.surfaceHeightPx)) return;
@@ -98,7 +107,7 @@ void WordHighlightOverlay::showWord(uint64_t requestId, const RectI& wordRect, u
     SetWindowPos(hwnd_, HWND_TOPMOST, spec_.surfaceLeftPx, spec_.surfaceTopPx,
                  spec_.surfaceWidthPx, spec_.surfaceHeightPx, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     renderFrame();
-    startAnimTimer();
+    if (phase_ == AnimPhase::FadingIn) startAnimTimer();
 
     if (anchor_.enableContentWatch) {
         startWatchTimer();

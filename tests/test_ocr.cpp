@@ -290,6 +290,16 @@ void testSentenceExtraction() {
         cleanNumList.found = true; cleanNumList.word = "resilient"; cleanNumList.hasSentenceContext = true;
         cleanNumList.sentence = "1) She remained resilient (even after setbacks).";
         EXPECT_TRUE(!hasSuspiciousOcrSentenceBoundary(cleanNumList));
+
+        // Mixed-case vowelless OCR hallucination ("SJl") on an ungrounded non-Latin line defers even if
+        // an ALL-CAPS acronym ("SJL") matches case-insensitively in the offline dictionary.
+        std::vector<OcrLineBox> arHallucLines = {
+            { "SJl clalli", {
+                { "SJl", { 100, 100, 140, 120 } }, { "clalli", { 150, 100, 210, 120 } }
+            }, { 100, 100, 210, 120 } }
+        };
+        auto dictWithSjl = [](const std::string& w) { return toLowerAscii(w) == "sjl"; };
+        EXPECT_TRUE(!extractHoveredWordAndSentence(arHallucLines, 120, 110, 96, dictWithSjl).found);
     }
 
     // Regression: Parenthetical period + abbreviations ("In Physics (esp. in fluid mech.) we're trying...")
@@ -851,13 +861,22 @@ void testCjkGlyphMatcherAndLookAlikes() {
         std::cout << "[INFO] Skipping SimSun CJK serif look-alike test (font not installed on OS image).\n";
     }
 
-    // 4. Negative tests: solid blank patch & English word 'ubiquitous' must NOT produce false strong CJK match
+    // 4. Negative tests: solid blank patch, English word 'ubiquitous', and Korean Hangul ('트럼프', '지금')
+    //    must NOT produce false strong CJK Hanzi matches (e.g. Hangul '트'/'프' -> '旦')!
     if (cachedMatcher.isReady()) {
         CapturedImage eng = renderTestTextBitmap(
             240, 80, RGB(255, 255, 255), RGB(20, 20, 20), L"Segoe UI", 22, FW_NORMAL, L"ubiquitous", false, 96);
         eng.cursorX = 120; eng.cursorY = 40;
         CjkGlyphMatch engM = cachedMatcher.matchAtCursor(eng);
         EXPECT_TRUE(!engM.isStrong);
+
+        for (const wchar_t* koWord : { L"\xD2B8\xB7FC\xD504", L"\xC9C0\xAE08", L"\xCD9C\xAD6D\xAE08\xC9C0" }) {
+            CapturedImage koImg = renderTestTextBitmap(
+                220, 80, RGB(255, 255, 255), RGB(20, 20, 20), L"Malgun Gothic", 22, FW_NORMAL, koWord, false, 144);
+            koImg.cursorX = 110; koImg.cursorY = 40;
+            CjkGlyphMatch koM = cachedMatcher.matchAtCursor(koImg);
+            EXPECT_TRUE(!koM.isStrong);
+        }
     }
 #endif
     {

@@ -476,6 +476,12 @@ static constexpr StrOverride kTrTable[] = {
     { StrId::OnbCloudKeyCueOpenAi, "OpenAI API anahtarınızı yapıştırın (sk-...)" },
     { StrId::OnbCloudGeminiReady, "Resmi Gemini API hazır" },
     { StrId::OnbCloudOpenAiReady, "Resmi OpenAI API hazır" },
+    { StrId::SetRoleTts, "Seslendirme (TTS)" },
+    { StrId::SetLblTtsPicker, "Telaffuz Sesi (TTS, İsteğe Bağlı)" },
+    { StrId::SetPickerSystemTts, "Sistem Sesi (Yerleşik)" },
+    { StrId::SetPickerSystemTtsSub, "Anında sistem sesi · 0 ek RAM/VRAM (Model Kütüphanesi'nden yerel TTS indirilebilir)" },
+    { StrId::SetLibInUseTts, "Kullanımda (Ses)" },
+    { StrId::SetTtsManagedInAiHintFmt, "Ses motoru ({0}) Yapay Zeka Ayarları'ndan yönetilir." },
 };
 
 const StrOverride* trTableData() { return kTrTable; }

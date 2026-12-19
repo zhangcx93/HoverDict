@@ -12,4 +12,10 @@ namespace hoverdict {
 // `$\p`, `**`, or `` ` ``) are cleanly suppressed so raw markup never flickers mid-stream.
 std::string normalizeCaptionRichText(const std::string& raw, bool streamingPartial = false);
 
+// Deterministically applies high-confidence phonetic ASR-trap repairs recorded by the background
+// context reasoner in structured glossary format (`canonical(ASR:misheard)=translation`).
+// Respects strict ASCII word boundaries for Latin terms and leading-word boundaries for Hangul/CJK
+// so unrelated words are never corrupted. Returns `text` unchanged in O(1) when no `(ASR:...)` traps exist.
+std::string applyGlossaryAsrTrapRepairs(const std::string& text, const std::string& glossary);
+
 } // namespace hoverdict

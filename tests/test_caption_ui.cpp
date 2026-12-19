@@ -278,7 +278,31 @@ void testCaptionUiPresentationAndAnimation() {
             EXPECT_TRUE(std::max(st.backdropMix, st.glassMix) >= 0.99f);
         }
 
-        // Shared 8-way resize grip hit-test & DPI-scaled min/max drag rect clamping
+        // Shared 8-way resize grip hit-test, minimize/close button layout, & DPI-scaled min/max drag rect clamping
+        const auto labelsEn = ui::buildCaptionToolbarLabels(UiLang::En, false, AudioCaptureSource::System);
+        const auto measEn = ui::estimateCaptionToolbarMeasure(labelsEn);
+        for (float wDip : { ui::kCaptionDefaultWidthDip, ui::kCaptionMinWidthDip }) {
+            const auto ch = ui::computeCaptionChromeLayout(wDip, ui::kCaptionDefaultHeightDip, 17, false, false, measEn);
+            EXPECT_TRUE(!ch.minimizeBtnDip.empty() && !ch.closeBtnDip.empty());
+            EXPECT_TRUE(ch.minimizeBtnDip.right < ch.closeBtnDip.left);
+            EXPECT_TRUE((ch.closeBtnDip.left - ch.minimizeBtnDip.right) <= 6.0f);
+            EXPECT_TRUE(std::fabs(ch.minimizeBtnDip.top - ch.closeBtnDip.top) < 0.01f);
+            EXPECT_TRUE(std::fabs(ch.minimizeBtnDip.bottom - ch.closeBtnDip.bottom) < 0.01f);
+            EXPECT_TRUE(ch.meterSlotDip.right < ch.sourceSystemDip.left);
+            EXPECT_TRUE(ch.sourceSystemDip.right < ch.sourceMicDip.left);
+            EXPECT_TRUE(ch.sourceMicDip.right < ch.modeTrackDip.left);
+            EXPECT_TRUE(ch.modeTrackDip.right < ch.minimizeBtnDip.left);
+
+            const float minCx = (ch.minimizeBtnDip.left + ch.minimizeBtnDip.right) * 0.5f;
+            const float minCy = (ch.minimizeBtnDip.top + ch.minimizeBtnDip.bottom) * 0.5f;
+            const float clsCx = (ch.closeBtnDip.left + ch.closeBtnDip.right) * 0.5f;
+            const float clsCy = (ch.closeBtnDip.top + ch.closeBtnDip.bottom) * 0.5f;
+            EXPECT_TRUE(ui::hitTestCaptionControls(ch, minCx, minCy, false, true) == ui::CaptionControlHit::MinimizeButton);
+            EXPECT_TRUE(ui::hitTestCaptionControls(ch, clsCx, clsCy, false, true) == ui::CaptionControlHit::CloseButton);
+            EXPECT_TRUE(ui::hitTestCaptionControls(ch, minCx, minCy, false, false) == ui::CaptionControlHit::None);
+            EXPECT_TRUE(ui::hitTestCaptionControls(ch, minCx, minCy, true, true) == ui::CaptionControlHit::None);
+        }
+
         EXPECT_TRUE(ui::hitTestCaptionResizeGripDip(2.0f, 2.0f, 680.0f, 156.0f, false) == ui::CaptionDragKind::ResizeTL);
         EXPECT_TRUE(ui::hitTestCaptionResizeGripDip(678.0f, 154.0f, 680.0f, 156.0f, false) == ui::CaptionDragKind::ResizeBR);
         EXPECT_TRUE(ui::hitTestCaptionResizeGripDip(678.0f, 80.0f, 680.0f, 156.0f, false) == ui::CaptionDragKind::ResizeR);

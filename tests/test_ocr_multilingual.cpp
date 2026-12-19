@@ -420,4 +420,140 @@ void testScientificIdentifiersAndSentencePreservation() {
         EXPECT_TRUE(textLooksLikeSentenceContext(
             "\xC5\x81" "atwo zauwa\xC5\xBCy\xC4\x87 ma\xC5\x82y b\xC5\x82\xC4\x85" "d w kodzie", "zauwa\xC5\xBCy\xC4\x87", false));
     }
+
+    // Regression: Unified multilingual script taxonomy, Korean/Hebrew/Indic/Greek/Arabic pickup,
+    // multi-engine scoring, sentence boundaries, visual-width clamping, and script-aware sentence context.
+    {
+        // 1) Space-delimited Hangul must NEVER be classified as unspaced or Han-only Chinese
+        EXPECT_TRUE(!isUnspacedDominantUtf8("\xEC\xA7\x80\xEA\xB8\x88 \xEA\xB0\x80."));               // 지금 가.
+        EXPECT_TRUE(!isUnspacedDominantUtf8("\xED\x8A\xB8\xEB\x9F\xBC\xED\x94\x84 \xEB\x8C\x80\xED\x86\xB5\xEB\xA0\xB9")); // 트럼프 대통령
+        EXPECT_TRUE(isUnspacedDominantUtf8("\xE4\xBB\x8A\xE5\xA4\xA9\xE5\xA4\xA9\xE6\xB0\x94\xE5\xBE\x88\xE5\xA5\xBD\xE3\x80\x82"));
+        EXPECT_TRUE(isUnspacedDominantUtf8("\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E\xE3\x81\xAE\xE3\x83\x86\xE3\x82\xB9\xE3\x83\x88"));
+        EXPECT_TRUE(isHanDominantUtf8("\xE8\xBF\x99\xE4\xB8\xAA API \xE5\xBE\x88\xE7\xA8\xB3\xE5\xAE\x9A"));
+        EXPECT_TRUE(!isHanDominantUtf8("\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E\xE3\x81\xAE\xE3\x83\x86\xE3\x82\xB9\xE3\x83\x88"));
+        EXPECT_TRUE(!isHanDominantUtf8("\xED\x8A\xB8\xEB\x9F\xBC\xED\x94\x84 \xEB\x8C\x80\xED\x86\xB5\xEB\xA0\xB9"));
+
+        // 2) Non-ASCII punctuation stripping & world-script tokenization (Arabic, Devanagari, Hebrew, Greek)
+        EXPECT_EQ(cleanLookupToken("\xD8\xAD\xD8\xA7\xD9\x84\xD9\x83\xD8\x9F"), std::string("\xD8\xAD\xD8\xA7\xD9\x84\xD9\x83")); // حالك؟ -> حالك
+        EXPECT_EQ(cleanLookupToken("\xE0\xA4\xA8\xE0\xA4\xAE\xE0\xA4\xB8\xE0\xA5\x8D\xE0\xA4\xA4\xE0\xA5\x87\xE0\xA5\xA4"),
+                  std::string("\xE0\xA4\xA8\xE0\xA4\xAE\xE0\xA4\xB8\xE0\xA5\x8D\xE0\xA4\xA4\xE0\xA5\x87")); // नमस्ते। -> नमस्ते
+        EXPECT_EQ(cleanLookupToken("\xCE\xB8"), std::string("")); // Single Greek math variable θ still skipped
+        EXPECT_EQ(cleanLookupToken("\xCE\x95\xCE\xBB\xCE\xBB\xCE\xAC\xCE\xB4\xCE\xB1,"),
+                  std::string("\xCE\x95\xCE\xBB\xCE\xBB\xCE\xAC\xCE\xB4\xCE\xB1")); // Ελλάδα, -> Ελλάδα
+
+        // World scripts with combining marks / RTL pick up cleanly when enabled
+        OcrLineBox hiLine{ "", {
+            { "\xE0\xA4\xB5\xE0\xA4\xB9", { 20, 40, 60, 64 } },
+            { "\xE0\xA4\x98\xE0\xA4\xB0", { 68, 40, 108, 64 } },
+            { "\xE0\xA4\x97\xE0\xA4\xAF\xE0\xA4\xBE\xE0\xA5\xA4", { 116, 40, 176, 64 } }
+        }, { 20, 40, 176, 64 } }; // वह घर गया।
+        OcrHit hiHit = extractHoveredWordAndSentence({ hiLine }, 140, 52, 96, nullptr, OcrPickupOptions{ { "hi", "en" } });
+        EXPECT_TRUE(hiHit.found && hiHit.hasSentenceContext);
+        EXPECT_EQ(hiHit.word, std::string("\xE0\xA4\x97\xE0\xA4\xAF\xE0\xA4\xBE"));
+
+        OcrLineBox heLine{ "", {
+            { "\xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D", { 20, 40, 80, 64 } },
+            { "\xD7\xA2\xD7\x95\xD7\x9C\xD7\x9D!", { 88, 40, 150, 64 } }
+        }, { 20, 40, 150, 64 } }; // שלום עולם!
+        OcrHit heHit = extractHoveredWordAndSentence({ heLine }, 50, 52, 96, nullptr, OcrPickupOptions{ { "he" } });
+        EXPECT_TRUE(heHit.found && heHit.hasSentenceContext);
+        EXPECT_EQ(heHit.word, std::string("\xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D"));
+
+        // 3) Korean sentence boundaries: ". 2시간", ". go로", inline parenthetical "?", line-wrap Latin+Hangul, and long >340B sentences
+        OcrPickupOptions koOpts{ { "ko", "en" } };
+        std::vector<OcrLineBox> koSplitLines = {
+            { "", {
+                { "\xED\x9A\x8C\xEC\x9D\x98\xEA\xB0\x80", { 20, 40, 90, 62 } },     // 회의가
+                { "\xEB\x81\x9D\xEB\x82\xAC\xEB\x8B\xA4.", { 98, 40, 168, 62 } },   // 끝났다.
+                { "2\xEC\x8B\x9C\xEA\xB0\x84", { 176, 40, 232, 62 } },              // 2시간
+                { "\xED\x9B\x84\xEC\x97\x90", { 240, 40, 286, 62 } },               // 후에
+                { "\xEC\x8B\x9C\xEC\x9E\x91\xED\x95\x9C\xEB\x8B\xA4.", { 294, 40, 384, 62 } } // 시작한다.
+            }, { 20, 40, 384, 62 } }
+        };
+        OcrHit koNumHit = extractHoveredWordAndSentence(koSplitLines, 260, 51, 96, nullptr, koOpts);
+        EXPECT_TRUE(koNumHit.found && koNumHit.hasSentenceContext);
+        EXPECT_EQ(koNumHit.sentence, std::string("2\xEC\x8B\x9C\xEA\xB0\x84 \xED\x9B\x84\xEC\x97\x90 \xEC\x8B\x9C\xEC\x9E\x91\xED\x95\x9C\xEB\x8B\xA4."));
+
+        std::vector<OcrLineBox> koParenLines = {
+            { "", {
+                { "\xED\x8A\xB8\xEB\x9F\xBC\xED\x94\x84", { 20, 40, 92, 62 } }, // 트럼프
+                { "(\xEC\x98\x86\xEC\x97\x90", { 100, 40, 152, 62 } },          // (옆에
+                { "\xEC\x9E\x88\xEB\x8D\x98", { 160, 40, 206, 62 } },           // 있던
+                { "\"\xEC\x95\xBC,", { 214, 40, 248, 62 } },                    // "야,
+                { "\xEC\xA0\x80\xEA\xB2\x8C", { 256, 40, 300, 62 } },           // 저게
+                { "\xEB\xAD\x94", { 308, 40, 330, 62 } },                       // 뭔
+                { "\xEC\x86\x8C\xEB\xA6\xAC\xEB\x83\x90?\")", { 338, 40, 430, 62 } }, // 소리냐?")
+                { "\xEB\x9D\xBC\xEA\xB3\xA0", { 438, 40, 482, 62 } },           // 라고
+                { "\xEB\xA7\x90\xED\x96\x88\xEB\x8B\xA4.", { 490, 40, 560, 62 } } // 말했다.
+            }, { 20, 40, 560, 62 } }
+        };
+        OcrHit koParenHit = extractHoveredWordAndSentence(koParenLines, 56, 51, 96, nullptr, koOpts);
+        EXPECT_TRUE(koParenHit.found && koParenHit.hasSentenceContext);
+        EXPECT_EQ(koParenHit.word, std::string("\xED\x8A\xB8\xEB\x9F\xBC\xED\x94\x84"));
+        EXPECT_TRUE(koParenHit.sentence.find("\xEB\xA7\x90\xED\x96\x88\xEB\x8B\xA4.") != std::string::npos);
+
+        // Line-wrap between Latin & Hangul inserts a space while same-line particle attachment stays tight
+        std::vector<OcrLineBox> koWrapLines = {
+            { "", {
+                { "GPT", { 20, 40, 58, 62 } }, { "\xEC\x9D\x98", { 59, 40, 80, 62 } }, // GPT의 (tight gap=1)
+                { "\xEC\x83\x88", { 92, 40, 114, 62 } }, { "AI", { 126, 40, 150, 62 } }
+            }, { 20, 40, 150, 62 } },
+            { "", {
+                { "\xEA\xB8\xB0\xEC\x88\xA0\xEC\x9D\xB4", { 20, 68, 90, 90 } },       // 기술이
+                { "\xEB\xB0\x9C\xEC\xA0\x84\xED\x95\x9C\xEB\x8B\xA4.", { 98, 68, 190, 90 } } // 발전한다.
+            }, { 20, 68, 190, 90 } }
+        };
+        OcrHit koWrapHit = extractHoveredWordAndSentence(koWrapLines, 55, 79, 96, nullptr, koOpts);
+        EXPECT_TRUE(koWrapHit.found && koWrapHit.hasSentenceContext);
+        EXPECT_TRUE(koWrapHit.sentence.find("GPT\xEC\x9D\x98") != std::string::npos);
+        EXPECT_TRUE(koWrapHit.sentence.find("AI \xEA\xB8\xB0\xEC\x88\xA0\xEC\x9D\xB4") != std::string::npos);
+
+        // Long Korean sentence (>360 UTF-8 bytes but <280 visual width units) is NOT prematurely truncated
+        std::vector<OcrWordBox> longKoWords;
+        int lx = 20;
+        for (int i = 0; i < 20; ++i) {
+            std::string w = (i == 10) ? "\xEC\xA7\x80\xEA\xB8\x88" : "\xED\x95\x9C\xEA\xB5\xAD\xEC\x96\xB4\xEB\xAC\xB8\xEC\x9E\xA5\xEC\x9D\xB4"; // 한국어문장이 (6 syllables)
+            if (i == 19) w += ".";
+            longKoWords.push_back({ w, { lx, 40, lx + 80, 62 } });
+            lx += 88;
+        }
+        OcrHit longKoHit = extractHoveredWordAndSentence({ OcrLineBox{ "", longKoWords, { 20, 40, lx, 62 } } },
+                                                         longKoWords[10].screenRect.left + 20, 51, 96, nullptr, koOpts);
+        EXPECT_TRUE(longKoHit.found && longKoHit.hasSentenceContext);
+        EXPECT_TRUE(!longKoHit.sentenceTruncated);
+        EXPECT_TRUE(longKoHit.sentence.size() > 350);
+
+        // 4) Script-aware textLooksLikeSentenceContext for Korean/Arabic/English
+        EXPECT_TRUE(textLooksLikeSentenceContext("\xEC\xA7\x80\xEA\xB8\x88 \xEA\xB0\x80.", "\xEC\xA7\x80\xEA\xB8\x88", false));              // 지금 가.
+        EXPECT_TRUE(textLooksLikeSentenceContext("\xEC\x9D\xB4\xEA\xB1\xB0 \xEB\xB4\x90!", "\xEB\xB4\x90", false));                          // 이거 봐!
+        EXPECT_TRUE(textLooksLikeSentenceContext("\xEC\xA7\x80\xEA\xB8\x88 \xEA\xB0\x80\xEB\xA9\xB4...", "\xEC\xA7\x80\xEA\xB8\x88", false)); // 지금 가면...
+        EXPECT_TRUE(textLooksLikeSentenceContext("\xEC\x98\xA4\xEB\x8A\x98 \xEB\x82\xA0\xEC\x94\xA8\xEA\xB0\x80 \xEC\xA2\x8B\xEC\x95\x84\xEC\x9A\x94",
+                                                 "\xEB\x82\xA0\xEC\x94\xA8\xEA\xB0\x80", false)); // 오늘 날씨가 좋아요
+        EXPECT_TRUE(!textLooksLikeSentenceContext("\xED\x8C\x8C\xEC\x9D\xBC \xEC\x97\xB4\xEA\xB8\xB0", "\xEC\x97\xB4\xEA\xB8\xB0", false));   // 파일 열기 (2-word UI button)
+        EXPECT_TRUE(textLooksLikeSentenceContext("\xD9\x83\xD9\x8A\xD9\x81 \xD8\xAD\xD8\xA7\xD9\x84\xD9\x83\xD8\x9F",
+                                                 "\xD8\xAD\xD8\xA7\xD9\x84\xD9\x83", false)); // كيف حالك؟
+
+        // 5) Multi-engine chooseBetterOcrHit: clean 2-syllable Korean word beats en-US short noise & isolated stopword
+        auto enOnlyDict = [](const std::string& w) {
+            std::string lo = toLowerAscii(w);
+            return lo == "in" || lo == "ubiquitous";
+        };
+        OcrHit enNoise;
+        enNoise.found = true; enNoise.word = "ol"; enNoise.sentence = "ol"; enNoise.hasSentenceContext = false;
+        OcrHit koClean;
+        koClean.found = true; koClean.word = "\xEC\xA7\x80\xEA\xB8\x88"; // 지금 (2 codepoints!)
+        koClean.sentence = "\xEC\xA7\x80\xEA\xB8\x88 \xEC\x96\xB4\xEB\x94\x94 \xEA\xB0\x80\xEA\xB3\xA0 \xEC\x9E\x88\xEC\x96\xB4\xEC\x9A\x94?";
+        koClean.hasSentenceContext = true;
+        EXPECT_EQ(chooseBetterOcrHit(enNoise, koClean, enOnlyDict).word, koClean.word);
+
+        OcrHit enTinyStop;
+        enTinyStop.found = true; enTinyStop.word = "in"; enTinyStop.sentence = "in"; enTinyStop.hasSentenceContext = false;
+        EXPECT_EQ(chooseBetterOcrHit(enTinyStop, koClean, enOnlyDict).word, koClean.word);
+
+        OcrHit enReal;
+        enReal.found = true; enReal.word = "ubiquitous";
+        enReal.sentence = "Fiber networks are ubiquitous today.";
+        enReal.hasSentenceContext = true;
+        EXPECT_EQ(chooseBetterOcrHit(enReal, koClean, enOnlyDict).word, std::string("ubiquitous"));
+    }
 }

@@ -217,6 +217,9 @@ void testParagraphDragAndSnipHotkeys() {
         std::array<bool, 256> physDown{};
         PointI cursor{ 300, 300 };
         bool timerActive = false;
+        bool dismissTimerActive = false;
+        uint32_t lastDismissDelayMs = 0;
+        int dismissTimerSetCount = 0;
         std::vector<HookEvent> events;
         std::vector<int> replayedButtons;
 
@@ -241,6 +244,13 @@ void testParagraphDragAndSnipHotkeys() {
         };
         h.setHoldTimer = [](void* c, uint32_t) { static_cast<MockEnv*>(c)->timerActive = true; };
         h.killHoldTimer = [](void* c) { static_cast<MockEnv*>(c)->timerActive = false; };
+        h.setDismissTimer = [](void* c, uint32_t ms) {
+            auto* e = static_cast<MockEnv*>(c);
+            e->dismissTimerActive = true;
+            e->lastDismissDelayMs = ms;
+            ++e->dismissTimerSetCount;
+        };
+        h.killDismissTimer = [](void* c) { static_cast<MockEnv*>(c)->dismissTimerActive = false; };
         h.getDpiAtPoint = [](void* c, PointI) -> uint32_t { return static_cast<MockEnv*>(c)->dpi; };
         h.replayMouseClick = [](void* c, int vk) { static_cast<MockEnv*>(c)->replayedButtons.push_back(vk); };
         return h;
@@ -507,6 +517,132 @@ void testParagraphDragAndSnipHotkeys() {
         HookConfig hcBare = HotkeyStateMachine::buildHookConfig(bareLeftCfg);
         EXPECT_EQ(hcBare.paraDragBtnVk, static_cast<uint8_t>(0));
     }
+
+    // 11) Sentence TTS auto-leave hold + 1s grace delay + instant normal recovery when cursor returns
+    {
+        MockEnv env; auto hooks = makeHooks(env); AppConfig cfg; cfg.autoDismissOnLeave = true; HotkeyMonitor hm;
+        hm.attachTestHooks(&hooks, cfg);
+
+        const RectI cardRect{ 400, 200, 796, 460 };
+        const RectI wordRect{ 420, 170, 500, 192 };
+        const PointI insidePt{ 520, 300 };
+        const PointI outsidePt1{ 50, 50 };
+        const PointI outsidePt2{ 75, 65 };
+
+        // 11a) Cursor leaves while sentence TTS is active -> held open until TTS finishes + 1000ms delay
+        env.cursor = insidePt;
+        hm.updatePopupState(true, cardRect, wordRect, /*isNewShow=*/true, /*pinned=*/false,
+                            /*requireEnterBeforeAutoLeave=*/false, /*ttsHoldAutoLeave=*/false);
+        hm.updatePopupState(true, cardRect, wordRect, /*isNewShow=*/false, false, false, /*ttsHoldAutoLeave=*/true);
+
+        env.cursor = outsidePt1;
+        hm.feedMouseForTest(mouseMove(outsidePt1));
+        EXPECT_EQ(env.countKind(HookEventKind::Dismiss), 0);
+        EXPECT_TRUE(!env.dismissTimerActive);
+
+        // Moving around outside during TTS keeps popup visible
+        env.cursor = outsidePt2;
+        hm.feedMouseForTest(mouseMove(outsidePt2));
+        EXPECT_EQ(env.countKind(HookEventKind::Dismiss), 0);
+        EXPECT_TRUE(!env.dismissTimerActive);
+
+        // TTS finishes while cursor is still outside -> arms 1000ms grace timer
+        hm.updatePopupState(true, cardRect, wordRect, /*isNewShow=*/false, false, false, /*ttsHoldAutoLeave=*/false);
+        EXPECT_EQ(env.countKind(HookEventKind::Dismiss), 0);
+        EXPECT_TRUE(env.dismissTimerActive);
+        EXPECT_EQ(env.lastDismissDelayMs, HotkeyStateMachine::kTtsAutoLeaveDelayMs);
+
+        // Mouse nudge outside during the 1s delay must NOT dismiss early
+        env.cursor = outsidePt1;
+        hm.feedMouseForTest(mouseMove(outsidePt1));
+        EXPECT_EQ(env.countKind(HookEventKind::Dismiss), 0);
+        EXPECT_TRUE(env.dismissTimerActive);
+
+        // 1s timer fires while cursor is still outside -> dismisses cleanly
+        hm.fireDismissTimerForTest();
+        EXPECT_TRUE(!env.dismissTimerActive);
+        EXPECT_EQ(env.countKind(HookEventKind::Dismiss), 1);
+        EXPECT_EQ(env.events.back().dismissReason, DismissReason::AutoLeave);
+
+        // 11b) Cursor returns back inside DURING the 1s grace delay -> cancels timer and acts normally
+        env.clear();
+        env.cursor = insidePt;
+        hm.updatePopupState(true, cardRect, wordRect, /*isNewShow=*/true, false, false, true);
+        env.cursor = outsidePt1;
+        hm.feedMouseForTest(mouseMove(outsidePt1));
+        hm.updatePopupState(true, cardRect, wordRect, /*isNewShow=*/false, false, false, false);
+        EXPECT_TRUE(env.dismissTimerActive);
+
+        // User moves cursor back inside popup during 1s delay -> cancels timer
+        env.cursor = insidePt;
+        hm.feedMouseForTest(mouseMove(insidePt));
+        EXPECT_TRUE(!env.dismissTimerActive);
+        hm.fireDismissTimerForTest(); // Stale timer wakeup must be a no-op
+        EXPECT_EQ(env.countKind(HookEventKind::Dismiss), 0);
+
+        // Now acts completely normally: moving out again dismisses immediately
+        env.cursor = outsidePt1;
+        hm.feedMouseForTest(mouseMove(outsidePt1));
+        EXPECT_EQ(env.countKind(HookEventKind::Dismiss), 1);
+        EXPECT_EQ(env.events.back().dismissReason, DismissReason::AutoLeave);
+
+        // 11c) Cursor leaves during TTS, then returns inside BEFORE TTS finishes -> no timer when TTS ends
+        env.clear();
+        env.cursor = insidePt;
+        hm.updatePopupState(true, cardRect, wordRect, /*isNewShow=*/true, false, false, true);
+        env.cursor = outsidePt1;
+        hm.feedMouseForTest(mouseMove(outsidePt1));
+        env.cursor = insidePt;
+        hm.feedMouseForTest(mouseMove(insidePt));
+        hm.updatePopupState(true, cardRect, wordRect, /*isNewShow=*/false, false, false, false);
+        EXPECT_TRUE(!env.dismissTimerActive);
+        EXPECT_EQ(env.countKind(HookEventKind::Dismiss), 0);
+
+        // Moving out afterwards dismisses immediately as normal
+        env.cursor = outsidePt1;
+        hm.feedMouseForTest(mouseMove(outsidePt1));
+        EXPECT_EQ(env.countKind(HookEventKind::Dismiss), 1);
+
+        // 11d) Explicit Escape or ClickOutside still dismisses immediately even while sentence TTS is active
+        env.clear();
+        env.cursor = insidePt;
+        hm.updatePopupState(true, cardRect, wordRect, /*isNewShow=*/true, false, false, true);
+        env.cursor = outsidePt1;
+        hm.feedMouseForTest(mouseMove(outsidePt1));
+        hm.feedMouseForTest(mouseDown(MouseButton::Left, outsidePt1));
+        EXPECT_EQ(env.countKind(HookEventKind::Dismiss), 1);
+        EXPECT_EQ(env.events.back().dismissReason, DismissReason::ClickOutside);
+
+        hm.updatePopupState(true, cardRect, wordRect, /*isNewShow=*/true, false, false, true);
+        hm.feedKeyForTest(keyDown(KeyCode::Escape));
+        EXPECT_EQ(env.countKind(HookEventKind::Dismiss), 2);
+        EXPECT_EQ(env.events.back().dismissReason, DismissReason::Escape);
+
+        // 11e) Pinning popup during 1s grace delay cancels the timer
+        env.clear();
+        env.cursor = insidePt;
+        hm.updatePopupState(true, cardRect, wordRect, /*isNewShow=*/true, false, false, true);
+        env.cursor = outsidePt1;
+        hm.feedMouseForTest(mouseMove(outsidePt1));
+        hm.updatePopupState(true, cardRect, wordRect, /*isNewShow=*/false, false, false, false);
+        EXPECT_TRUE(env.dismissTimerActive);
+        hm.updatePopupState(true, cardRect, wordRect, /*isNewShow=*/false, /*pinned=*/true, false, false);
+        EXPECT_TRUE(!env.dismissTimerActive);
+        EXPECT_EQ(env.countKind(HookEventKind::Dismiss), 0);
+
+        // 11f) Replacing with a new popup during 1s grace delay cancels old timer
+        env.clear();
+        env.cursor = insidePt;
+        hm.updatePopupState(true, cardRect, wordRect, /*isNewShow=*/true, false, false, true);
+        env.cursor = outsidePt1;
+        hm.feedMouseForTest(mouseMove(outsidePt1));
+        hm.updatePopupState(true, cardRect, wordRect, /*isNewShow=*/false, false, false, false);
+        EXPECT_TRUE(env.dismissTimerActive);
+        hm.updatePopupState(true, cardRect, wordRect, /*isNewShow=*/true, false, false, false);
+        EXPECT_TRUE(!env.dismissTimerActive);
+        hm.fireDismissTimerForTest();
+        EXPECT_EQ(env.countKind(HookEventKind::Dismiss), 0);
+    }
 }
 
 void testSpeakerControllerBehavior() {
@@ -637,10 +773,19 @@ void testStandbyIdlePredicatesAndSnapshotStore() {
         EXPECT_TRUE(store.readLockFree(snap));
         EXPECT_TRUE(snap.visible && snap.pinned);
 
-        // Visible -> Hidden returns true and clears effective pinned state
-        EXPECT_TRUE(store.update(false, {}, {}, false, true, false));
+        // TTS auto-leave hold toggle returns true and clears cleanly on hide
+        EXPECT_TRUE(store.update(true, cardGrow, word1, false, false, false, true));
         EXPECT_TRUE(store.readLockFree(snap));
-        EXPECT_TRUE(!snap.visible && !snap.pinned);
+        EXPECT_TRUE(snap.visible && !snap.pinned && snap.ttsHoldAutoLeave);
+        EXPECT_TRUE(!store.update(true, cardGrow, word1, false, false, false, true));
+        EXPECT_TRUE(store.update(true, cardGrow, word1, false, false, false, false));
+        EXPECT_TRUE(store.readLockFree(snap));
+        EXPECT_TRUE(!snap.ttsHoldAutoLeave);
+
+        // Visible -> Hidden returns true and clears effective pinned & TTS hold state
+        EXPECT_TRUE(store.update(false, {}, {}, false, true, false, true));
+        EXPECT_TRUE(store.readLockFree(snap));
+        EXPECT_TRUE(!snap.visible && !snap.pinned && !snap.ttsHoldAutoLeave);
 
         // Redundant hide returns false
         EXPECT_TRUE(!store.update(false, {}, {}, false, false, false));

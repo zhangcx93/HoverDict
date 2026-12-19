@@ -5,6 +5,7 @@
 #include "common/log.h"
 #include "common/utf8.h"
 #include "dict/phonetic_utils.h"
+#include "ocr/selectable_text_picker.h"
 #include "platform/display.h"
 #include "platform/platform.h"
 
@@ -163,17 +164,12 @@ bool LookupOrchestrator::probeVisionCapability(const AppConfig& cfgSnap, bool ai
 void LookupOrchestrator::publishAiAndAlignments(
     uint64_t reqId, const AppConfig& cfgSnap, bool runPhase2Align,
     std::unique_ptr<AiPayload> aip, AiExplainResult&& aiRes,
-    const std::function<DictEntry(const std::string&)>& dictLookupFn,
+    const std::function<DictEntry(const std::string&)>& /*dictLookupFn*/,
     const std::atomic<bool>* cancelFlag) {
     const bool hasTrans = !aiRes.sentence.text.empty() && !aiRes.translation.text.empty();
-    const ScriptCounts sentSc = countScriptsUtf8(aiRes.sentence.text);
-    if (hasTrans && sentSc.kana == 0 && sentSc.hangul == 0) {
-        augmentWordAlignmentsWithDict(aiRes.sentence, aiRes.translation, dictLookupFn, aiRes.alignments);
-    }
     const bool shouldAlign = runPhase2Align && hasTrans;
     HighlightedText sentSnap = shouldAlign ? aiRes.sentence : HighlightedText{};
     HighlightedText transSnap = shouldAlign ? aiRes.translation : HighlightedText{};
-    std::vector<WordAlignment> dictSeedSnap = shouldAlign ? aiRes.alignments : std::vector<WordAlignment>{};
     aip->result = std::move(aiRes);
     UiEvent ev;
     ev.kind = UiEvent::Kind::AiResult;
@@ -182,8 +178,7 @@ void LookupOrchestrator::publishAiAndAlignments(
 
     if (shouldAlign && !(cancelFlag && cancelFlag->load(std::memory_order_acquire))) {
         std::vector<WordAlignment> refined;
-        if (AiClient::alignSentencePair(cfgSnap, sentSnap, transSnap, dictLookupFn, refined,
-                                        cancelFlag, &dictSeedSnap) &&
+        if (AiClient::alignSentencePair(cfgSnap, sentSnap, transSnap, refined, cancelFlag) &&
             !(cancelFlag && cancelFlag->load(std::memory_order_acquire)) && !refined.empty()) {
             UiEvent aev;
             aev.kind = UiEvent::Kind::AiAlignments;
@@ -523,8 +518,8 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
         }
 
         const bool isCloud = (cfgSnap.ai.effectiveProvider() == AiProvider::CloudApi);
-        const int cropMaxW = isCloud ? 800 : 720;
-        const int cropMaxH = isCloud ? 560 : 480;
+        const int cropMaxW = 960;
+        const int cropMaxH = isCloud ? 600 : 580;
         const int cropJpegQ = 85;
 
         // Prepare CJK stroke hint and 3-panel JPEG locally BEFORE waiting on the 200ms hold gate
@@ -563,14 +558,15 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
             if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) return;
             std::string cleanW = sanitizeAiWord(partial.word);
             if (cleanW.empty()) return;
-            if (cjkMatch.valid && cjkMatch.isStrong && cleanW.find(cjkMatch.topCharUtf8) == std::string::npos) return;
+            if (countScriptsUtf8(cleanW).cjk > 0 && cjkMatch.valid && cjkMatch.isStrong &&
+                cleanW.find(cjkMatch.topCharUtf8) == std::string::npos) return;
             partial.word = cleanW;
             auto aip = std::make_unique<AiPayload>();
             aip->requestId = reqId;
             aip->hasCorrectedDict = true;
             aip->headwordReplaced = true;
             aip->correctedDict = lookupOrPlaceholder(*deps_.dictMgr, cleanW);
-            stripMismatchedChineseDictForContext(aip->correctedDict, partial.sentence.text, partial.phonetic);
+            stripMismatchedChineseDictForContext(aip->correctedDict, partial.sentence.text, partial.phonetic, partial.sourceLang);
             applyAiDictionaryGaps(aip->correctedDict, partial, cfgSnap.targetLanguage, dictLookupFn);
             aip->result = std::move(partial);
             UiEvent ev;
@@ -601,18 +597,19 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
                 logInfo("AI vision spelling typo fix '" + typoRes.originalTypo + "' -> '" + cleanWord + "'");
             } else {
                 aip->correctedDict = lookupOrPlaceholder(*deps_.dictMgr, cleanWord);
-                stripMismatchedChineseDictForContext(aip->correctedDict, aiRes.sentence.text, aiRes.phonetic);
+                stripMismatchedChineseDictForContext(aip->correctedDict, aiRes.sentence.text, aiRes.phonetic, aiRes.sourceLang);
                 applyAiDictionaryGaps(aip->correctedDict, aiRes, cfgSnap.targetLanguage, dictLookupFn);
             }
+            const std::string& locateWord = !aiRes.typoOf.empty() ? aiRes.typoOf : cleanWord;
+            const bool locateWordHasCjk = countScriptsUtf8(locateWord).cjk > 0;
             WordLocateHint locHint;
-            if (cjkMatch.valid && !cjkMatch.glyphScreenRect.empty()) {
+            if (locateWordHasCjk && cjkMatch.valid && !cjkMatch.glyphScreenRect.empty()) {
                 locHint.knownCharRect = cjkMatch.glyphScreenRect;
-                if (cjkMatch.isStrong) {
+                if (cjkMatch.isStrong && locateWord.find(cjkMatch.topCharUtf8) != std::string::npos) {
                     locHint.anchoredSubChar = cjkMatch.topCharUtf8;
                     locHint.knownText = cjkMatch.topCharUtf8;
                 }
             }
-            const std::string& locateWord = !aiRes.typoOf.empty() ? aiRes.typoOf : cleanWord;
             attachSentenceContextToLocateHint(aiRes.sentence, locateWord, locHint);
             locHint.allowSyntheticFallback = true;
             populateAiWordHighlightUpdate(*aip, img, locateWordRectAtCursor(img, locateWord, locHint));
@@ -628,6 +625,7 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
         std::string sn = (hit.hasSentenceContext && !hit.sentence.empty()) ? truncateUtf8Bytes(hit.sentence, 160) : std::string{};
         for (char& ch : sn) if (ch == '\r' || ch == '\n') ch = ' ';
         logInfo("OCR hit '" + hit.word + "' in " + std::to_string(static_cast<int>(hit.elapsedMs)) + "ms" +
+                (hit.fromDirectText ? " [direct-text]" : "") +
                 (hit.hasSentenceContext ? (hasSuspiciousOcrSentenceBoundary(hit) ? " [sentence:vision-repair]" : " [sentence]") : " [ui/standalone]") +
                 (!img.context.windowTitle.empty() ? (" | win=\"" + img.context.windowTitle + "\"") : "") +
                 (!img.context.processName.empty() ? (" (" + img.context.processName + ")") : "") +
@@ -643,12 +641,17 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
             std::to_string(static_cast<int>(std::chrono::duration<double, std::milli>(tOcrDone - tCapDone).count())) + "ms dict=" +
             std::to_string(static_cast<int>(std::chrono::duration<double, std::milli>(tDictDone - tOcrDone).count())) + "ms]");
 
+    if (!job.hasDirectHit && !hit.fromDirectText && !hit.wordRect.empty()) {
+        hit.wordRect = refineOcrWordRectToInk(img, hit);
+    }
+
     {
         auto off = std::make_unique<OfflinePayload>();
         off->requestId = reqId;
         off->entry = std::move(entry);
         off->ocrHit = hit;
         off->ocrHit.lineWords.clear();
+        off->ocrHit.spatialLinesContext.clear();
         if (!hit.wordRect.empty()) {
             if (job.hasDirectHit) {
                 const bool lightCard = !cfgSnap.captionTransparent &&
@@ -695,8 +698,8 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
         const VlmCropMode cropMode = hit.hasSentenceContext ? VlmCropMode::ProseParagraph : VlmCropMode::VisualScene;
         const RectI* focusRect = (cropMode == VlmCropMode::ProseParagraph && !hit.paragraphRect.empty())
             ? &hit.paragraphRect : nullptr;
-        const int cropMaxW = isCloud ? 800 : 720;
-        const int cropMaxH = isCloud ? 560 : 480;
+        const int cropMaxW = 960;
+        const int cropMaxH = isCloud ? 600 : 580;
         const int cropJpegQ = 85;
         const int glyphH = !hit.wordRect.empty() ? hit.wordRect.height()
                                                  : (cjkMatch.valid ? cjkMatch.glyphScreenRect.height() : 0);
@@ -756,7 +759,7 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
             if (!partialRes.phonetic.empty() || !partialRes.dictDef.empty()) {
                 DictEntry partialDict = initialDict;
                 const bool stripped = stripMismatchedChineseDictForContext(
-                    partialDict, partialRes.sentence.text, partialRes.phonetic);
+                    partialDict, partialRes.sentence.text, partialRes.phonetic, partialRes.sourceLang);
                 if (applyAiDictionaryGaps(partialDict, partialRes, cfgSnap.targetLanguage, dictLookupFn) || stripped) {
                     partPayload->hasCorrectedDict = true;
                     partPayload->correctedDict = std::move(partialDict);
@@ -789,30 +792,15 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
     auto aip = std::make_unique<AiPayload>();
     aip->requestId = reqId;
 
-    TypoResolutionResult typoRes = resolveSpellingTypoCorrection(
-        hit.word, &initialDict, aiRes, cfgSnap.targetLanguage, dictLookupFn, false);
-    if (typoRes.applied) {
-        logInfo("AI spelling typo fix '" + typoRes.originalTypo + "' -> '" + typoRes.correctedWord + "'" +
-                (typoRes.correctedDict.found ? " (dict hit)" : ""));
-        aip->hasCorrectedDict = true;
-        aip->headwordReplaced = true;
-        aip->correctedDict = std::move(typoRes.correctedDict);
-    } else if (!typoRes.rejectedForInput &&
-               shouldReplaceOcrWordWithAiWord(hit.word, initialDict, aiRes.word, aiRes.sentence.text)) {
-        std::string corrected = sanitizeAiWord(aiRes.word);
-        aiRes.word = corrected;
-        DictEntry correctedEntry = lookupOrPlaceholder(*deps_.dictMgr, corrected);
-        stripMismatchedChineseDictForContext(correctedEntry, aiRes.sentence.text, aiRes.phonetic);
-        bool gapsFilled = applyAiDictionaryGaps(correctedEntry, aiRes, cfgSnap.targetLanguage, dictLookupFn);
-        logInfo("AI corrected word '" + hit.word + "' -> '" + corrected + "'" +
-                (correctedEntry.found ? " (dict hit" +
-                    (!correctedEntry.lemma.empty() ? (", lemma=" + correctedEntry.lemma) : "") + ")"
-                    : " (no dict entry)") +
-                (gapsFilled ? " + filled dict gaps" : ""));
-        aip->hasCorrectedDict = true;
-        aip->headwordReplaced = true;
-        aip->correctedDict = std::move(correctedEntry);
-        if (shouldRefineHighlightRectForCorrection(hit.word, corrected, hit.wordRect, hit.isProvisionalCjkChar)) {
+    auto tryRefineHighlightRect = [&](const std::string& screenWord) {
+        if (screenWord.empty() ||
+            !shouldRefineHighlightRectForCorrection(hit.word, screenWord, hit.wordRect, hit.isProvisionalCjkChar)) {
+            return;
+        }
+        RectI refinedRect = hit.fromDirectText
+            ? resolveDirectTextWordRect(hit.lineWords, screenWord, img.cursorX)
+            : RectI{};
+        if (refinedRect.empty()) {
             WordLocateHint locHint;
             if (!hit.wordRect.empty()) {
                 locHint.knownCharRect = hit.wordRect;
@@ -828,34 +816,72 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
                 locHint.anchoredSubChar = cjkMatch.topCharUtf8;
             }
             locHint.lineWords = hit.lineWords;
-            attachSentenceContextToLocateHint(aiRes.sentence, corrected, locHint);
+            attachSentenceContextToLocateHint(aiRes.sentence, screenWord, locHint);
             locHint.allowSyntheticFallback = hit.wordRect.empty();
-            RectI refinedRect = locateWordRectAtCursor(img, corrected, locHint);
-            if (!refinedRect.empty() &&
-                (hit.wordRect.empty() || std::abs(refinedRect.left - hit.wordRect.left) >= 3 ||
-                 std::abs(refinedRect.right - hit.wordRect.right) >= 3 ||
-                 std::abs(refinedRect.top - hit.wordRect.top) >= 3 ||
-                 std::abs(refinedRect.bottom - hit.wordRect.bottom) >= 3)) {
-                populateAiWordHighlightUpdate(*aip, img, refinedRect);
-            }
+            refinedRect = locateWordRectAtCursor(img, screenWord, locHint);
         }
+        if (!refinedRect.empty() &&
+            (hit.wordRect.empty() || std::abs(refinedRect.left - hit.wordRect.left) >= 3 ||
+             std::abs(refinedRect.right - hit.wordRect.right) >= 3 ||
+             std::abs(refinedRect.top - hit.wordRect.top) >= 3 ||
+             std::abs(refinedRect.bottom - hit.wordRect.bottom) >= 3)) {
+            populateAiWordHighlightUpdate(*aip, img, refinedRect);
+        }
+    };
+
+    TypoResolutionResult typoRes = resolveSpellingTypoCorrection(
+        hit.word, &initialDict, aiRes, cfgSnap.targetLanguage, dictLookupFn, false);
+    if (typoRes.applied) {
+        logInfo("AI spelling typo fix '" + typoRes.originalTypo + "' -> '" + typoRes.correctedWord + "'" +
+                (typoRes.correctedDict.found ? " (dict hit)" : ""));
+        aip->hasCorrectedDict = true;
+        aip->headwordReplaced = true;
+        aip->correctedDict = std::move(typoRes.correctedDict);
+        tryRefineHighlightRect(typoRes.originalTypo);
+    } else if (!typoRes.rejectedForInput &&
+               shouldReplaceOcrWordWithAiWord(hit.word, initialDict, aiRes.word, aiRes.sentence.text, hit.fromDirectText)) {
+        std::string corrected = sanitizeAiWord(aiRes.word);
+        aiRes.word = corrected;
+        DictEntry correctedEntry = lookupOrPlaceholder(*deps_.dictMgr, corrected);
+        stripMismatchedChineseDictForContext(correctedEntry, aiRes.sentence.text, aiRes.phonetic, aiRes.sourceLang);
+        bool gapsFilled = applyAiDictionaryGaps(correctedEntry, aiRes, cfgSnap.targetLanguage, dictLookupFn);
+        logInfo("AI corrected word '" + hit.word + "' -> '" + corrected + "'" +
+                (correctedEntry.found ? " (dict hit" +
+                    (!correctedEntry.lemma.empty() ? (", lemma=" + correctedEntry.lemma) : "") + ")"
+                    : " (no dict entry)") +
+                (gapsFilled ? " + filled dict gaps" : ""));
+        aip->hasCorrectedDict = true;
+        aip->headwordReplaced = true;
+        aip->correctedDict = std::move(correctedEntry);
+        tryRefineHighlightRect(corrected);
     } else {
         const bool trMode = hasTurkishSpecificChars(hit.word) || hasTurkishSpecificChars(aiRes.word);
-        const bool aiWordMatchesHit = aiRes.word.empty() ||
-            (toLowerUtf8(aiRes.word, trMode) == toLowerUtf8(hit.word, trMode));
+        const std::string lowHit = toLowerUtf8(hit.word, trMode);
+        const std::string lowAi = toLowerUtf8(aiRes.word, trMode);
+        const bool aiWordMatchesHit = aiRes.word.empty() || (lowAi == lowHit);
         if (!aiWordMatchesHit) {
-            // AI returned a different word (e.g. a lemma) that we intentionally rejected; keep OCR headword
-            // and do not apply the rejected word's phonetic/dict_def onto the kept surface word.
+            // AI returned a different word (either a lemma or an unrelated neighbor hijack) that we rejected;
+            // keep the hovered OCR headword and discard any fields belonging to the rejected word.
+            const bool sameWordFamily =
+                (!initialDict.lemma.empty() && toLowerUtf8(initialDict.lemma, trMode) == lowAi) ||
+                lowAi.find(lowHit) != std::string::npos || lowHit.find(lowAi) != std::string::npos;
             aiRes.word = hit.word;
             aiRes.phonetic.clear();
             aiRes.dictDef.clear();
+            if (!sameWordFamily) {
+                aiRes.contextMeaning.clear();
+                aiRes.translation.highlights.clear();
+                aiRes.alignments.clear();
+                aiRes.hasLlmAlignments = false;
+                runPhase2Align = true;
+            }
             if (!aiRes.sentence.text.empty()) {
                 auto reHl = highlightWordInSentence(aiRes.sentence.text, hit.word);
                 if (!reHl.highlights.empty()) aiRes.sentence = std::move(reHl);
             }
         } else {
             const bool strippedZhMismatch =
-                stripMismatchedChineseDictForContext(initialDict, aiRes.sentence.text, aiRes.phonetic);
+                stripMismatchedChineseDictForContext(initialDict, aiRes.sentence.text, aiRes.phonetic, aiRes.sourceLang);
             const bool filledGaps =
                 applyAiDictionaryGaps(initialDict, aiRes, cfgSnap.targetLanguage, dictLookupFn);
             if (strippedZhMismatch || filledGaps) {

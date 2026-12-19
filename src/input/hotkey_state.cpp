@@ -196,6 +196,8 @@ void HotkeyStateMachine::reset(const HookConfig& cfg, bool resetDismissGen) {
         lastDismissedGen_ = 0;
         enteredPopupGen_ = 0;
     }
+    lastTtsHoldGen_ = 0;
+    dismissTimerGen_ = 0;
 }
 
 void HotkeyStateMachine::resetKeys() {
@@ -327,6 +329,14 @@ void HotkeyStateMachine::cancelPendingHold(const HotkeyOps& ops) {
     cancelPrefetch(ops);
 }
 
+void HotkeyStateMachine::cancelDeferredAutoLeave(const HotkeyOps& ops) {
+    if (dismissTimerGen_ != 0) {
+        if (ops.killDismissTimer) ops.killDismissTimer(ops.ctx);
+        dismissTimerGen_ = 0;
+    }
+    lastTtsHoldGen_ = 0;
+}
+
 void HotkeyStateMachine::clearIfNonePressed(const HotkeyOps& ops) {
     if (pressedCount_ <= 0) {
         pressedCount_ = 0;
@@ -336,37 +346,137 @@ void HotkeyStateMachine::clearIfNonePressed(const HotkeyOps& ops) {
     }
 }
 
+bool HotkeyStateMachine::isCursorInsideAutoLeaveZone(const PopupSnapshot& snap, const PointI& pt) const {
+    if (snap.cardRect.empty()) return true;
+    constexpr int kGrace = 44;
+    if (snap.requireEnterBeforeAutoLeave) {
+        if (enteredPopupGen_ != snap.showGeneration) return true;
+        return snap.cardRect.contains(pt.x, pt.y, kGrace, kGrace);
+    }
+    RectI corridor{
+        std::min(snap.cardRect.left, snap.anchorWordRect.left) - kGrace,
+        std::min(snap.cardRect.top, snap.anchorWordRect.top) - kGrace,
+        std::max(snap.cardRect.right, snap.anchorWordRect.right) + kGrace,
+        std::max(snap.cardRect.bottom, snap.anchorWordRect.bottom) + kGrace
+    };
+    return corridor.contains(pt.x, pt.y);
+}
+
+void HotkeyStateMachine::onPopupStateChanged(const HotkeyOps& ops) {
+    PopupSnapshot snap;
+    if (!ops.readPopupSnapshot || !ops.readPopupSnapshot(ops.ctx, snap) ||
+        !snap.visible || snap.pinned || !activeCfg_.enabled || !activeCfg_.autoDismissOnLeave) {
+        cancelDeferredAutoLeave(ops);
+        return;
+    }
+    if (dismissTimerGen_ != 0 && dismissTimerGen_ != snap.showGeneration) {
+        if (ops.killDismissTimer) ops.killDismissTimer(ops.ctx);
+        dismissTimerGen_ = 0;
+    }
+    if (lastTtsHoldGen_ != 0 && lastTtsHoldGen_ != snap.showGeneration) {
+        lastTtsHoldGen_ = 0;
+    }
+
+    if (snap.ttsHoldAutoLeave) {
+        if (dismissTimerGen_ != 0) {
+            if (ops.killDismissTimer) ops.killDismissTimer(ops.ctx);
+            dismissTimerGen_ = 0;
+        }
+        lastTtsHoldGen_ = snap.showGeneration;
+        return;
+    }
+
+    // Sentence TTS just finished (or was stopped) for this visible popup:
+    // if the cursor is currently outside the popup/corridor, keep it up for 1 second before dismissing;
+    // if the cursor is already back inside, act completely normally with zero timer.
+    if (lastTtsHoldGen_ == snap.showGeneration) {
+        lastTtsHoldGen_ = 0;
+        if (!snap.cardRect.empty() && snap.showGeneration != lastDismissedGen_) {
+            const PointI cur = ops.getCursorPos ? ops.getCursorPos(ops.ctx) : PointI{};
+            if (!isCursorInsideAutoLeaveZone(snap, cur)) {
+                dismissTimerGen_ = snap.showGeneration;
+                if (ops.setDismissTimer) ops.setDismissTimer(ops.ctx, kTtsAutoLeaveDelayMs);
+            }
+        }
+    }
+}
+
+void HotkeyStateMachine::onDismissTimer(const HotkeyOps& ops) {
+    if (ops.killDismissTimer) ops.killDismissTimer(ops.ctx);
+    const uint64_t armedGen = dismissTimerGen_;
+    dismissTimerGen_ = 0;
+    if (armedGen == 0 || !activeCfg_.enabled || !activeCfg_.autoDismissOnLeave) return;
+
+    PopupSnapshot snap;
+    if (!ops.readPopupSnapshot || !ops.readPopupSnapshot(ops.ctx, snap) ||
+        !snap.visible || snap.showGeneration != armedGen ||
+        snap.showGeneration == lastDismissedGen_ || snap.pinned || snap.ttsHoldAutoLeave) {
+        return;
+    }
+    const PointI cur = ops.getCursorPos ? ops.getCursorPos(ops.ctx) : PointI{};
+    if (isCursorInsideAutoLeaveZone(snap, cur)) return;
+
+    lastDismissedGen_ = snap.showGeneration;
+    HookEvent ev{};
+    ev.kind = HookEventKind::Dismiss;
+    ev.dismissReason = DismissReason::AutoLeave;
+    emitEvent(ops, ev);
+}
+
 void HotkeyStateMachine::tryDismissPopup(DismissReason reason, const HotkeyOps& ops,
                                          const PointI* pt, bool autoLeave) {
     PopupSnapshot snap;
     if (!ops.readPopupSnapshot || !ops.readPopupSnapshot(ops.ctx, snap) ||
         !snap.visible || snap.showGeneration == lastDismissedGen_) {
+        if (!snap.visible) cancelDeferredAutoLeave(ops);
         return;
+    }
+    if (dismissTimerGen_ != 0 && dismissTimerGen_ != snap.showGeneration) {
+        if (ops.killDismissTimer) ops.killDismissTimer(ops.ctx);
+        dismissTimerGen_ = 0;
+    }
+    if (lastTtsHoldGen_ != 0 && lastTtsHoldGen_ != snap.showGeneration) {
+        lastTtsHoldGen_ = 0;
     }
     if (pt && !snap.cardRect.empty() && snap.cardRect.contains(pt->x, pt->y)) {
         enteredPopupGen_ = snap.showGeneration;
     }
     if (snap.pinned) {
+        cancelDeferredAutoLeave(ops);
         return;
     }
     if (autoLeave) {
         if (snap.cardRect.empty()) return;
-        constexpr int kGrace = 44;
-        if (snap.requireEnterBeforeAutoLeave) {
-            if (enteredPopupGen_ != snap.showGeneration) return;
-            if (pt && snap.cardRect.contains(pt->x, pt->y, kGrace, kGrace)) return;
-        } else {
-            RectI corridor{
-                std::min(snap.cardRect.left, snap.anchorWordRect.left) - kGrace,
-                std::min(snap.cardRect.top, snap.anchorWordRect.top) - kGrace,
-                std::max(snap.cardRect.right, snap.anchorWordRect.right) + kGrace,
-                std::max(snap.cardRect.bottom, snap.anchorWordRect.bottom) + kGrace
-            };
-            if (pt && corridor.contains(pt->x, pt->y)) return;
+        const bool inside = (!pt) || isCursorInsideAutoLeaveZone(snap, *pt);
+        if (inside) {
+            // Cursor is back inside popup/corridor -> cancel any pending post-TTS dismiss timer and act normally.
+            if (dismissTimerGen_ != 0) {
+                if (ops.killDismissTimer) ops.killDismissTimer(ops.ctx);
+                dismissTimerGen_ = 0;
+            }
+            return;
+        }
+        if (snap.ttsHoldAutoLeave) {
+            // Sentence TTS is still reading -> hold popup visible until it finishes (+1s grace delay).
+            if (dismissTimerGen_ != 0) {
+                if (ops.killDismissTimer) ops.killDismissTimer(ops.ctx);
+                dismissTimerGen_ = 0;
+            }
+            lastTtsHoldGen_ = snap.showGeneration;
+            return;
+        }
+        if (dismissTimerGen_ == snap.showGeneration) {
+            // 1-second post-TTS grace countdown is already running while cursor moves outside.
+            return;
         }
     } else if (pt && snap.cardRect.contains(pt->x, pt->y, 2, 2)) {
+        if (dismissTimerGen_ != 0) {
+            if (ops.killDismissTimer) ops.killDismissTimer(ops.ctx);
+            dismissTimerGen_ = 0;
+        }
         return;
     }
+    cancelDeferredAutoLeave(ops);
     lastDismissedGen_ = snap.showGeneration;
     HookEvent ev{};
     ev.kind = HookEventKind::Dismiss;
@@ -690,6 +800,10 @@ bool HotkeyStateMachine::handleMouse(const MouseEvent& ev, const HotkeyOps& ops)
         if (ops.readPopupSnapshot && ops.readPopupSnapshot(ops.ctx, snap) &&
             snap.visible && snap.cardRect.contains(pt.x, pt.y, 0, 0)) {
             enteredPopupGen_ = snap.showGeneration;
+            if (dismissTimerGen_ != 0) {
+                if (ops.killDismissTimer) ops.killDismissTimer(ops.ctx);
+                dismissTimerGen_ = 0;
+            }
             HookEvent whev{};
             whev.kind = HookEventKind::Wheel;
             whev.wheelDelta = ev.wheelDelta;

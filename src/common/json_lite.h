@@ -2,6 +2,7 @@
 
 #include "common/utf8.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -29,7 +30,10 @@ public:
     JsonValue(const char* s) : type_(Type::String), strVal_(s ? s : "") {}
     JsonValue(std::string s) : type_(Type::String), strVal_(std::move(s)) {}
     JsonValue(Array a) : type_(Type::Array), arrVal_(std::move(a)) {}
-    JsonValue(Object o) : type_(Type::Object), objVal_(std::move(o)) {}
+    JsonValue(Object o) : type_(Type::Object), objVal_(std::move(o)) {
+        keyOrder_.reserve(objVal_.size());
+        for (const auto& kv : objVal_) keyOrder_.push_back(kv.first);
+    }
 
     static JsonValue object() { return JsonValue(Object{}); }
     static JsonValue array()  { return JsonValue(Array{}); }
@@ -74,8 +78,13 @@ public:
     }
 
     JsonValue& operator[](const std::string& key) {
-        if (!isObject()) { type_ = Type::Object; objVal_.clear(); }
-        return objVal_[key];
+        if (!isObject()) { type_ = Type::Object; objVal_.clear(); keyOrder_.clear(); }
+        auto it = objVal_.find(key);
+        if (it == objVal_.end()) {
+            keyOrder_.push_back(key);
+            return objVal_[key];
+        }
+        return it->second;
     }
 
     void push_back(JsonValue v) {
@@ -116,6 +125,10 @@ private:
     std::string strVal_;
     Array arrVal_;
     Object objVal_;
+    std::vector<std::string> keyOrder_;
+
+    JsonValue(Object o, std::vector<std::string> order)
+        : type_(Type::Object), objVal_(std::move(o)), keyOrder_(std::move(order)) {}
 
     struct Parser {
         const std::string& s;
@@ -236,10 +249,11 @@ private:
             } else if (c == '{') {
                 ++pos;
                 Object obj;
+                std::vector<std::string> order;
                 skipWs();
                 if (pos < s.size() && s[pos] == '}') {
                     ++pos;
-                    out = JsonValue(std::move(obj));
+                    out = JsonValue(std::move(obj), std::move(order));
                     ok = true;
                 } else {
                     while (true) {
@@ -251,10 +265,11 @@ private:
                         ++pos;
                         JsonValue val;
                         if (!parseValue(val)) { ok = false; break; }
+                        if (obj.find(key) == obj.end()) order.push_back(key);
                         obj[std::move(key)] = std::move(val);
                         skipWs();
                         if (pos < s.size() && s[pos] == ',') { ++pos; continue; }
-                        if (pos < s.size() && s[pos] == '}') { ++pos; out = JsonValue(std::move(obj)); ok = true; break; }
+                        if (pos < s.size() && s[pos] == '}') { ++pos; out = JsonValue(std::move(obj), std::move(order)); ok = true; break; }
                         error = "Expected ',' or '}'";
                         ok = false;
                         break;
@@ -360,13 +375,24 @@ private:
             case Type::Object: {
                 out.push_back('{');
                 bool first = true;
-                for (const auto& kv : objVal_) {
+                auto emitPair = [&](const std::string& k, const JsonValue& v) {
                     if (!first) out.push_back(',');
                     first = false;
                     if (indent >= 0) nl(level + 1);
-                    dumpString(out, kv.first);
+                    dumpString(out, k);
                     out += (indent >= 0 ? ": " : ":");
-                    kv.second.dumpImpl(out, indent, level + 1);
+                    v.dumpImpl(out, indent, level + 1);
+                };
+                for (const auto& k : keyOrder_) {
+                    auto it = objVal_.find(k);
+                    if (it != objVal_.end()) emitPair(it->first, it->second);
+                }
+                if (keyOrder_.size() < objVal_.size()) {
+                    for (const auto& kv : objVal_) {
+                        if (std::find(keyOrder_.begin(), keyOrder_.end(), kv.first) == keyOrder_.end()) {
+                            emitPair(kv.first, kv.second);
+                        }
+                    }
                 }
                 if (!objVal_.empty() && indent >= 0) nl(level);
                 out.push_back('}');

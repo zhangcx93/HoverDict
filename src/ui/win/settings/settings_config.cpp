@@ -230,6 +230,7 @@ void SettingsWindow::populateFromConfig(const AppConfig& cfg) {
     selectedVisionId_ = cfg.ai.activeVisionModelId;
     selectedTranslateId_ = cfg.ai.activeTranslateModelId;
     selectedSpeechId_ = cfg.ai.activeSpeechModelId;
+    selectedTtsId_ = cfg.ai.activeTtsModelId;
 
     syncExternalEditsFromConfig();
     syncCloudEditsFromConfig();
@@ -363,6 +364,7 @@ AppConfig SettingsWindow::buildDraftConfig() const {
 
     cfg.ai.provider = aiProviderToString(activeProvider_);
     cfg.ai.activeSpeechModelId = selectedSpeechId_;
+    cfg.ai.activeTtsModelId = selectedTtsId_;
 
     if (activeProvider_ == AiProvider::Off) {
         cfg.ai.enabled = false;
@@ -390,6 +392,19 @@ AppConfig SettingsWindow::buildFinalConfig() {
     if (edExtEndpoint_) saveExternalEditsToConfig();
     if (edCloudEndpoint_) saveCloudEditsToConfig();
     return buildDraftConfig();
+}
+
+std::wstring SettingsWindow::describeActiveTtsEngineW() const {
+    if (activeProvider_ == AiProvider::CloudApi && ttsProviderIdx_ == 1) {
+        return trW(uiLang_, StrId::SetTtsEngineCloud);
+    }
+    if (activeProvider_ == AiProvider::BuiltinLocal && !selectedTtsId_.empty()) {
+        if (const auto* tm = findInstalledById(selectedTtsId_)) {
+            if (tm->role == ModelRole::TextToSpeech) return utf8ToWide(tm->displayName);
+        }
+        return utf8ToWide(selectedTtsId_);
+    }
+    return trW(uiLang_, StrId::SetTtsEngineSystem);
 }
 
 std::string SettingsWindow::describePipelineUtf8(const AppConfig& cfg, bool isDraft) const {
@@ -473,16 +488,25 @@ bool SettingsWindow::computeHasPendingAiChanges(const AppConfig& draft) const {
             const auto* sm = findInstalledById(savedSid);
             if (!sm || sm->role != ModelRole::SpeechRecognition) savedSid.clear();
         }
+        std::string savedTtsId = savedCfg_.ai.activeTtsModelId;
+        if (!installedModels_.empty() && !savedTtsId.empty()) {
+            const auto* tm = findInstalledById(savedTtsId);
+            if (!tm || tm->role != ModelRole::TextToSpeech) savedTtsId.clear();
+        }
         return selectedVisionId_ != savedVid || selectedTranslateId_ != savedTid ||
-               selectedSpeechId_ != savedSid;
+               selectedSpeechId_ != savedSid || selectedTtsId_ != savedTtsId;
     }
     if (activeProvider_ == AiProvider::ExternalLocal) {
         return externalProfileDiffers(draft.ai, savedCfg_.ai) ||
                extVisionOn_ != savedCfg_.ai.externalVisionEnabled;
     }
     if (activeProvider_ == AiProvider::CloudApi) {
+        int savedTtsProvIdx = (toLowerAscii(savedCfg_.ttsProvider) == "cloud") ? 1 : 0;
         return cloudProfileDiffers(draft.ai, savedCfg_.ai) ||
-               cloudVisionOn_ != savedCfg_.ai.cloudVisionEnabled;
+               cloudVisionOn_ != savedCfg_.ai.cloudVisionEnabled ||
+               ttsProviderIdx_ != savedTtsProvIdx ||
+               trimAscii(draft.ttsCloudModel) != trimAscii(savedCfg_.ttsCloudModel) ||
+               trimAscii(draft.ttsCloudVoice) != trimAscii(savedCfg_.ttsCloudVoice);
     }
     return false;
 }
@@ -502,6 +526,11 @@ bool SettingsWindow::computeHasPendingChanges(const AppConfig& d, bool pendingAi
         const auto* sm = findInstalledById(savedSid);
         if (!sm || sm->role != ModelRole::SpeechRecognition) savedSid.clear();
     }
+    std::string savedTtsId = savedCfg_.ai.activeTtsModelId;
+    if (!installedModels_.empty() && !savedTtsId.empty()) {
+        const auto* tm = findInstalledById(savedTtsId);
+        if (!tm || tm->role != ModelRole::TextToSpeech) savedTtsId.clear();
+    }
     int savedThemeIdx = (savedCfg_.theme == "dark") ? 1 : (savedCfg_.theme == "light" ? 2 : 0);
     int savedAccentIdx = (toLowerAscii(savedCfg_.ttsAccent) == "uk") ? 1 : 0;
     int savedTtsProvIdx = (toLowerAscii(savedCfg_.ttsProvider) == "cloud") ? 1 : 0;
@@ -511,6 +540,7 @@ bool SettingsWindow::computeHasPendingChanges(const AppConfig& d, bool pendingAi
            paraShortcutIdx_ != findParaShortcutIdx(savedCfg_.paragraphShortcutVks) ||
            captionShortcutIdx_ != findCaptionShortcutIdx(savedCfg_.captionShortcutVks) ||
            selectedSpeechId_ != savedSid ||
+           selectedTtsId_ != savedTtsId ||
            d.holdMs != clampHoldMs(savedCfg_.holdMs) ||
            launchAtStartup_ != savedCfg_.launchAtStartup ||
            startMinimized_ != savedCfg_.startMinimized ||

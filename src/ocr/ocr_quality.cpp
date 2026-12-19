@@ -8,16 +8,6 @@ namespace {
 
 using namespace ocr_detail;
 
-bool isRareMojibakeDiacritic(uint32_t cp) {
-    switch (cp) {
-        case 0x00C5: case 0x00E5: case 0x00C6: case 0x00E6:
-        case 0x00D8: case 0x00F8: case 0x00DF:
-        case 0x00D0: case 0x00F0: case 0x00DE: case 0x00FE:
-            return true;
-        default: return false;
-    }
-}
-
 bool tokenHasSevereMojibakeChars(const std::string& tok) {
     size_t pos = 0;
     while (pos < tok.size()) {
@@ -29,86 +19,20 @@ bool tokenHasSevereMojibakeChars(const std::string& tok) {
     return false;
 }
 
-// Standalone Kangxi/CJK radicals, strokes, and Bopomofo that never appear as lexical characters in
-// normal Chinese/Japanese/Korean prose, emitted when a Chinese OCR engine misreads uninstalled scripts (e.g. Kana).
-bool isNonWordCjkRadicalOrStrokeCp(uint32_t cp) {
-    if ((cp >= 0x2E80 && cp <= 0x2EFF) || // CJK Radicals Supplement
-        (cp >= 0x2F00 && cp <= 0x2FDF) || // Kangxi Radicals
-        (cp >= 0x2FF0 && cp <= 0x2FFF) || // Ideographic Description Characters
-        (cp >= 0x3100 && cp <= 0x312F) || // Bopomofo
-        (cp >= 0x31A0 && cp <= 0x31EF)) { // Bopomofo Extended + CJK Strokes
-        return true;
-    }
-    switch (cp) {
-        case 0x4E06: // 丆
-        case 0x4E28: // 丨
-        case 0x4E36: // 丶
-        case 0x4E3F: // 丿
-        case 0x4E47: // 乇 (archaic variant of 托; zh-Hans OCR misread of Japanese そ/う/も)
-        case 0x4E5A: // 乚
-        case 0x4E85: // 亅
-        case 0x51AB: // 冫
-        case 0x531A: // 匚
-        case 0x5338: // 匸
-        case 0x5369: // 卩
-        case 0x53B6: // 厶
-        case 0x5902: // 夂
-        case 0x5EF4: // 廴
-        case 0x5EFE: // 廾
-        case 0x5F50: // 彐
-        case 0x5F51: // 彑
-        case 0x5F61: // 彡
-        case 0x5F73: // 彳
-        case 0x5FC4: // 忄
-        case 0x624C: // 扌
-        case 0x6535: // 攵
-        case 0x6C35: // 氵
-        case 0x722B: // 爫
-        case 0x72AD: // 犭
-        case 0x7592: // 疒
-        case 0x7676: // 癶
-        case 0x793B: // 礻
-        case 0x7CF9: // 糹
-        case 0x7E9F: // 纟
-        case 0x7F52: // 罒
-        case 0x8002: // 耂
-        case 0x8080: // 肀
-        case 0x8278: // 艸
-        case 0x8279: // 艹
-        case 0x864D: // 虍
-        case 0x8864: // 衤
-        case 0x897E: // 襾
-        case 0x8A01: // 訁
-        case 0x8FB6: // 辶
-        case 0x91D2: // 釒
-        case 0x9485: // 钅
-        case 0x961D: // 阝
-        case 0x98E0: // 飠
-        case 0x9963: // 饣
-            return true;
-        default:
-            return false;
-    }
-}
-
-bool hasCrossScriptCjkOcrCorruption(const std::string& text) {
+// Genuine Unicode non-word blocks (standalone CJK/Kangxi radical blocks, Ideographic Description,
+// Bopomofo, CJK Strokes) and digit-less degree unit symbols emitted by mismatched OCR engines.
+bool hasNonWordUnicodeBlockOrUnitArtifact(const std::string& text) {
     uint32_t prevNonSpaceCp = 0;
     for (size_t pos = 0; pos < text.size(); ) {
         const uint32_t cp = decodeUtf8Codepoint(text, pos);
         if (cp <= 0x20 || cp == 0x3000) continue;
-        if (isNonWordCjkRadicalOrStrokeCp(cp)) return true;
-        // '匕' (Kangxi radical 21) is zh-Hans OCR's #1 hallucination for Japanese と/ヒ;
-        // in Chinese prose it virtually only occurs in 匕首 / 图穷匕见.
-        if (cp == 0x5315) {
-            size_t look = pos;
-            uint32_t nextCp = 0;
-            while (look < text.size()) {
-                uint32_t ncp = decodeUtf8Codepoint(text, look);
-                if (ncp > 0x20 && ncp != 0x3000) { nextCp = ncp; break; }
-            }
-            if (nextCp != 0x9996 && nextCp != 0x89C1 && nextCp != 0x898B) return true;
+        if ((cp >= 0x2E80 && cp <= 0x2EFF) || // CJK Radicals Supplement
+            (cp >= 0x2F00 && cp <= 0x2FDF) || // Kangxi Radicals
+            (cp >= 0x2FF0 && cp <= 0x2FFF) || // Ideographic Description Characters
+            (cp >= 0x3100 && cp <= 0x312F) || // Bopomofo
+            (cp >= 0x31A0 && cp <= 0x31EF)) { // Bopomofo Extended + CJK Strokes
+            return true;
         }
-        // '℃' / '℉' hallucinated from Kana/particles (e.g. "で" -> "℃") with no preceding digit
         if (cp == 0x2103 || cp == 0x2109) {
             const bool prevIsDigit = (prevNonSpaceCp >= '0' && prevNonSpaceCp <= '9') ||
                                      (prevNonSpaceCp >= 0xFF10 && prevNonSpaceCp <= 0xFF19);
@@ -119,72 +43,33 @@ bool hasCrossScriptCjkOcrCorruption(const std::string& text) {
     return false;
 }
 
-// Japanese-only Shinjitai / Kokuji codepoints that are neither standard Simplified Chinese nor Traditional Chinese.
-bool isJapaneseOnlyKanjiCp(uint32_t cp) {
-    switch (cp) {
-        case 0x4ECF: case 0x4EEE: case 0x4FA1: case 0x50CD: case 0x5150: case 0x5186: case 0x51E6: case 0x52B1:
-        case 0x52B4: case 0x52E7: case 0x5358: case 0x53B3: case 0x55B6: case 0x56E3: case 0x56F3: case 0x5727:
-        case 0x58F2: case 0x5909: case 0x5B9F: case 0x5BFE: case 0x5C02: case 0x5E30: case 0x5E81: case 0x5E83:
-        case 0x5FDC: case 0x6226: case 0x623B: case 0x6255: case 0x629C: case 0x629E: case 0x62E1: case 0x6319:
-        case 0x635C: case 0x63B2: case 0x63FA: case 0x6442: case 0x6483: case 0x6589: case 0x658E: case 0x663C:
-        case 0x66A6: case 0x6804: case 0x685C: case 0x691C: case 0x6A29: case 0x6B53: case 0x6B69: case 0x6B6F:
-        case 0x6B73: case 0x6B74: case 0x6C17: case 0x6CA2: case 0x6D5C: case 0x6D99: case 0x6E08: case 0x6E80:
-        case 0x6EDD: case 0x713C: case 0x7523: case 0x7573: case 0x767A: case 0x770C: case 0x7A42: case 0x7A4F:
-        case 0x7ADC: case 0x7C8B: case 0x7D4C: case 0x7D75: case 0x7D9A: case 0x7DCF: case 0x7DD1: case 0x7DD2:
-        case 0x7DF4: case 0x7E01: case 0x7E26: case 0x7E2E: case 0x7E4A: case 0x8074: case 0x8133: case 0x81D3:
-        case 0x8217: case 0x82B8: case 0x8535: case 0x85AC: case 0x86CD: case 0x885B: case 0x899A: case 0x89A7:
-        case 0x89B3: case 0x8A33: case 0x8A3C: case 0x8AAD: case 0x8B72: case 0x8C4A: case 0x8CDB: case 0x8FBA:
-        case 0x8FBC: case 0x9013: case 0x9045: case 0x9078: case 0x90F7: case 0x9154: case 0x91B8: case 0x91C8:
-        case 0x9244: case 0x9271: case 0x92AD: case 0x92F3: case 0x9332: case 0x95A2: case 0x95D8: case 0x9665:
-        case 0x967A: case 0x96A0: case 0x96D1: case 0x970A: case 0x97FF: case 0x983C: case 0x9854: case 0x9855:
-        case 0x985E: case 0x99C5: case 0x99C6: case 0x9A12: case 0x9A13: case 0x9AEA: case 0x9D8F: case 0x9ED2:
-        case 0x9ED9: case 0x9F62:
-            return true;
-        default: return false;
+bool hasLatinVowelUtf8(const std::string& s) {
+    for (size_t pos = 0; pos < s.size(); ) {
+        const uint32_t cp = decodeUtf8Codepoint(s, pos);
+        if (isLatinExtendedLetterCp(cp)) return true;
+        if (cp < 0x80) {
+            const char lc = static_cast<char>(std::tolower(static_cast<unsigned char>(cp)));
+            if (lc == 'a' || lc == 'e' || lc == 'i' || lc == 'o' || lc == 'u' || lc == 'y') return true;
+        }
     }
+    return false;
 }
 
-// High-frequency Simplified / Japanese-Shinjitai codepoints whose Traditional Chinese form differs.
-bool isNonTraditionalCjkCp(uint32_t cp) {
-    switch (cp) {
-        case 0x4E07: case 0x4E0E: case 0x4E2A: case 0x4E3A: case 0x4F53: case 0x515A: case 0x533A: case 0x533B:
-        case 0x53CC: case 0x53D1: case 0x53D8: case 0x53F7: case 0x56FD: case 0x56FE: case 0x58F0: case 0x5B66:
-        case 0x5B9D: case 0x5B9E: case 0x5BF9: case 0x5C5E: case 0x5E2F: case 0x5E7F: case 0x5F53: case 0x5F55:
-        case 0x603B: case 0x62C5: case 0x6570: case 0x65AD: case 0x65F6: case 0x673A: case 0x6742: case 0x6743:
-        case 0x6761: case 0x6765: case 0x68C0: case 0x6C14: case 0x6D4E: case 0x6EE1: case 0x706F: case 0x70B9:
-        case 0x72EC: case 0x72ED: case 0x732E: case 0x753B: case 0x7815: case 0x793C: case 0x79BB: case 0x7C7B:
-        case 0x7EA7: case 0x7EC3: case 0x7ECF: case 0x7EED: case 0x866B: case 0x89C2: case 0x89E6: case 0x8A89:
-        case 0x8BC1: case 0x8BD1: case 0x8BFB: case 0x8F9E: case 0x8FB9: case 0x8FD9: case 0x9009: case 0x94C1:
-        case 0x9669: case 0x968F: case 0x96BE: case 0x9898: case 0x9A8C: case 0x9EA6: case 0x5173: case 0x4E13:
-        case 0x5356:
-            return true;
-        default: return false;
+bool isStandaloneNoiseSymbolToken(const std::string& tok) {
+    if (tok.empty()) return false;
+    bool sawSym = false;
+    for (size_t pos = 0; pos < tok.size(); ) {
+        const uint32_t cp = decodeUtf8Codepoint(tok, pos);
+        if (isUnicodeLetterCp(cp) || (cp < 0x80 && isAsciiDigit(static_cast<char>(cp)))) return false;
+        if (cp == '$' || cp == '@' || cp == '#' || cp == '%' || cp == '&' || cp == '|' ||
+            cp == '~' || cp == '^' || cp == '\\' || cp == 0x00A3 || cp == 0x00A5 ||
+            cp == 0x20AC || cp == 0x00A7 || isNonAsciiMiscSymbol(cp)) {
+            sawSym = true;
+        } else {
+            return false;
+        }
     }
-}
-
-// High-frequency Traditional / Japanese Kanji codepoints whose Simplified Chinese form differs.
-bool isNonSimplifiedCjkCp(uint32_t cp) {
-    switch (cp) {
-        case 0x500B: case 0x5074: case 0x5099: case 0x512A: case 0x52D5: case 0x54E1: case 0x554F: case 0x5831:
-        case 0x5834: case 0x614B: case 0x6642: case 0x66F8: case 0x6771: case 0x696D: case 0x69CB: case 0x6A19:
-        case 0x6A5F: case 0x7121: case 0x73FE: case 0x7B46: case 0x7BC0: case 0x7BC4: case 0x7BC9: case 0x7C21:
-        case 0x7D00: case 0x7D04: case 0x7D0D: case 0x7D14: case 0x7D19: case 0x7D1A: case 0x7D30: case 0x7D42:
-        case 0x7D44: case 0x7D50: case 0x7D66: case 0x7D71: case 0x7DAD: case 0x7DB2: case 0x7DDA: case 0x7DE8:
-        case 0x7FA9: case 0x7FD2: case 0x8056: case 0x805E: case 0x8077: case 0x8208: case 0x8266: case 0x83EF:
-        case 0x8449: case 0x8853: case 0x88DC: case 0x88FD: case 0x8907: case 0x898B: case 0x898F: case 0x89AA:
-        case 0x8A08: case 0x8A18: case 0x8A2D: case 0x8A31: case 0x8A34: case 0x8A3A: case 0x8A55: case 0x8A5E:
-        case 0x8A66: case 0x8A69: case 0x8A71: case 0x8A73: case 0x8A8C: case 0x8A8D: case 0x8A98: case 0x8A9E:
-        case 0x8AA4: case 0x8AAC: case 0x8AB2: case 0x8ABF: case 0x8AC7: case 0x8ACB: case 0x8AD6: case 0x8AF8:
-        case 0x8B1B: case 0x8B1D: case 0x8B58: case 0x8B66: case 0x8B70: case 0x8B77: case 0x8CB4: case 0x8CB7:
-        case 0x8CBB: case 0x8CC7: case 0x8CDE: case 0x8CEA: case 0x8CAC: case 0x8ECA: case 0x9023: case 0x9032:
-        case 0x904B: case 0x904E: case 0x9054: case 0x9055: case 0x9060: case 0x9069: case 0x907A: case 0x9084:
-        case 0x9577: case 0x9580: case 0x958B: case 0x9593: case 0x9678: case 0x967D: case 0x968A: case 0x968E:
-        case 0x969B: case 0x96FB: case 0x9802: case 0x9805: case 0x9806: case 0x9810: case 0x9818: case 0x982D:
-        case 0x983B: case 0x984C: case 0x9858: case 0x9867: case 0x98A8: case 0x98DB: case 0x98EF: case 0x98F2:
-        case 0x990A: case 0x9928: case 0x99AC: case 0x9B5A: case 0x9BAE: case 0x9CE5: case 0x9CF4:
-            return true;
-        default: return false;
-    }
+    return sawSym;
 }
 
 struct OcrGarbleStats {
@@ -197,27 +82,56 @@ struct OcrGarbleStats {
     int cleanLongWords = 0;
     int singleAscii = 0;
     int nonWordSingleAscii = 0;
+    int noiseSymbols = 0;
 
     void feed(const std::string& tok) {
         ++totalToks;
         if (isMathOperatorToken(tok)) { ++mathOps; return; }
+        if (isStandaloneNoiseSymbolToken(tok)) { ++noiseSymbols; return; }
         if (isSubstantiveNonLookupToken(tok)) ++substantive;
-        if (looksLikeMojibakeToken(tok)) {
+
+        const std::string norm = normalizeQuotesAndHyphens(tok);
+        size_t l = 0, r = norm.size();
+        bool hadOuterHyphen = false;
+        while (l < r && (norm[l] == '-' || norm[l] == '\'' || norm[l] == '"' || norm[l] == '(' || norm[l] == '[')) {
+            if (norm[l] == '-') hadOuterHyphen = true;
+            ++l;
+        }
+        while (r > l && (norm[r - 1] == '-' || norm[r - 1] == '\'' || norm[r - 1] == '"' || norm[r - 1] == ')' ||
+                         norm[r - 1] == ']' || norm[r - 1] == ',' || norm[r - 1] == '.' || norm[r - 1] == ';' || norm[r - 1] == ':')) {
+            if (norm[r - 1] == '-') hadOuterHyphen = true;
+            --r;
+        }
+        const std::string core = (l < r) ? norm.substr(l, r - l) : std::string{};
+        const bool dashGluedSingleConsonant =
+            hadOuterHyphen && core.size() == 1 && isAsciiAlpha(core[0]) &&
+            core[0] != 'a' && core[0] != 'A' && core[0] != 'I';
+
+        if (looksLikeMojibakeToken(tok) || dashGluedSingleConsonant) {
             ++mojibake;
-            if (tokenHasSevereMojibakeChars(tok)) ++severeMojibake;
+            if (!dashGluedSingleConsonant && tokenHasSevereMojibakeChars(tok)) ++severeMojibake;
             else ++asciiMojibake;
-        } else if (isPureLatinWordToken(tok) && countUtf8Codepoints(tok) >= 4) {
+        } else if (isPureLatinWordToken(core) && countUtf8Codepoints(core) >= 4 && hasLatinVowelUtf8(core)) {
             ++cleanLongWords;
         }
-        if (tok.size() == 1 && isAsciiAlpha(tok[0])) {
+        if (core.size() == 1 && isAsciiAlpha(core[0])) {
             ++singleAscii;
-            if (tok[0] != 'a' && tok[0] != 'A' && tok[0] != 'I') ++nonWordSingleAscii;
+            if (core[0] != 'a' && core[0] != 'A' && core[0] != 'I') ++nonWordSingleAscii;
         }
     }
 
     bool isShatteredSingleLetters() const {
-        return totalToks >= 4 && mathOps == 0 &&
-               singleAscii * 100 >= totalToks * 60 && nonWordSingleAscii >= 3;
+        if (mathOps > 0) return false;
+        const int nonSymToks = std::max(1, totalToks - noiseSymbols);
+        if (totalToks >= 4 && nonWordSingleAscii >= 3 &&
+            singleAscii * 100 >= nonSymToks * 60) {
+            return true;
+        }
+        if (cleanLongWords == 0 && nonWordSingleAscii >= 2 &&
+            (nonWordSingleAscii + noiseSymbols) * 100 >= totalToks * 65) {
+            return true;
+        }
+        return false;
     }
 };
 
@@ -246,7 +160,7 @@ bool looksLikeMojibakeToken(const std::string& rawToken) {
 
     int asciiLetters = 0, asciiUpperCount = 0, asciiLowerCount = 0, upperRuns = 0;
     int curLowerRun = 0, maxLowerRun = 0, curUpperRun = 0, firstLowerRunAfterDigit = 0;
-    int digits = 0, lettersAfterLastDigit = 0, latinAccented = 0, rareAccented = 0;
+    int digits = 0, lettersAfterLastDigit = 0, latinAccented = 0;
     int nonAsciiMiscSymbols = 0, weirdInternalSymbols = 0, internalPunct = 0;
     int lowerToUpper = 0, upperRunToLowerAfterWeird = 0, consecutiveUpperAfterWeird = 0;
     bool inUpperRun = false, prevWasLower = false, sawWeirdSym = false;
@@ -298,7 +212,6 @@ bool looksLikeMojibakeToken(const std::string& rawToken) {
             trackingFirstLowerAfterDigit = false;
             ++latinAccented;
             if (digits > 0) ++lettersAfterLastDigit;
-            if (isRareMojibakeDiacritic(cp)) ++rareAccented;
             if (isUnicodeUpperCp(cp)) {
                 if (!inUpperRun) { ++upperRuns; inUpperRun = true; }
                 if (prevWasLower) ++lowerToUpper;
@@ -339,12 +252,10 @@ bool looksLikeMojibakeToken(const std::string& rawToken) {
         }
     }
 
-    if (rareAccented >= 2 && latinAccented >= 3) return true;
     if (latinAccented >= 1 && (digits >= 1 || weirdInternalSymbols >= 1 || nonAsciiMiscSymbols >= 1 || internalPunct >= 1)) return true;
     if (latinAccented >= 1 && lowerToUpper >= 1) return true;
     if (nonAsciiMiscSymbols >= 2 && (asciiLetters >= 1 || digits >= 1)) return true;
     if (weirdInternalSymbols >= 1 && upperRunToLowerAfterWeird >= 1) return true;
-    // Cross-script Cyrillic-as-Latin artifacts (e.g. "npe3'.ueHT", "BOJIOA'.IMMP", "YKpaiH1,1", "3eneHcbKMii")
     if (hasInteriorApostropheDot && !hasCodeBracket && (asciiLetters >= 2 || digits >= 1)) return true;
     if (hasCommaBetweenDigits && !hasCodeBracket && asciiUpperCount >= 1 && asciiLowerCount >= 1) return true;
     if (startsDigit && !hasCodeBracket && !hasHyphenOrUnderscore && asciiLetters >= 4 &&
@@ -352,6 +263,7 @@ bool looksLikeMojibakeToken(const std::string& rawToken) {
     if (digits == 0 && !hasCodeBracket && !hasHyphenOrUnderscore && !hasDot) {
         if (upperRuns >= 3 && asciiUpperCount > asciiLowerCount && maxLowerRun <= 3) return true;
         if (startsLower && lowerToUpper >= 2 && hasUpperRunToLower && maxLowerRun <= 3) return true;
+        if (!startsLower && upperRuns >= 2 && curUpperRun >= 2 && maxLowerRun == 1 && asciiLetters <= 5) return true;
     }
     if (hasInteriorDigit && !hasHyphenOrUnderscore && hasUpperAfterInteriorDigit && maxLowerRun < 4) {
         if (asciiLetters >= 3 && lowerToUpper >= 2) return true;
@@ -391,12 +303,15 @@ bool looksLikeMojibakeToken(const std::string& rawToken) {
 
 bool isGarbledOcrLine(const OcrLineBox& line) {
     if (line.words.empty()) return false;
-    if (hasCrossScriptCjkOcrCorruption(line.text)) return true;
+    if (!line.text.empty() && hasNonWordUnicodeBlockOrUnitArtifact(line.text)) return true;
+    std::string joinedWords;
     OcrGarbleStats st;
-    for (const auto& w : line.words) {
-        if (hasCrossScriptCjkOcrCorruption(w.text)) return true;
-        st.feed(w.text);
+    for (size_t i = 0; i < line.words.size(); ++i) {
+        if (i > 0) joinedWords.push_back(' ');
+        joinedWords += line.words[i].text;
+        st.feed(line.words[i].text);
     }
+    if (hasNonWordUnicodeBlockOrUnitArtifact(joinedWords)) return true;
     if (st.mojibake > 0) {
         if (st.substantive <= 2 || (st.mathOps == 0 && st.cleanLongWords == 0)) return true;
         if (st.mojibake >= 2 && st.mojibake * 100 >= st.substantive * 35) return true;
@@ -406,7 +321,7 @@ bool isGarbledOcrLine(const OcrLineBox& line) {
 
 bool looksLikeGarbledOcrText(const std::string& text) {
     if (text.empty()) return false;
-    if (hasCrossScriptCjkOcrCorruption(text)) return true;
+    if (hasNonWordUnicodeBlockOrUnitArtifact(text)) return true;
     OcrGarbleStats st;
     for (size_t i = 0; i < text.size(); ) {
         while (i < text.size() && static_cast<unsigned char>(text[i]) <= 0x20) ++i;
@@ -422,31 +337,34 @@ bool looksLikeGarbledOcrText(const std::string& text) {
     return st.isShatteredSingleLetters();
 }
 
-bool looksLikeKanaStrippedJapaneseCjk(const std::string& text) {
-    if (text.empty()) return false;
-    int cjk = 0, kana = 0, jpOnly = 0, nonTrad = 0, nonSimp = 0;
-    for (size_t pos = 0; pos < text.size(); ) {
-        const uint32_t cp = decodeUtf8Codepoint(text, pos);
-        if (isKanaCp(cp)) { ++kana; continue; }
-        if (isCjkIdeographCp(cp)) {
-            ++cjk;
-            if (isJapaneseOnlyKanjiCp(cp)) ++jpOnly;
-            else if (isNonTraditionalCjkCp(cp)) ++nonTrad;
-            else if (isNonSimplifiedCjkCp(cp)) ++nonSimp;
-        }
-    }
-    if (kana > 0 || cjk < 4) return false;
-    if (jpOnly >= 1) return true;
-    return nonTrad >= 1 && nonSimp >= 1 && (nonTrad + nonSimp >= 3);
-}
-
 namespace ocr_detail {
 
 bool isSuspectLatinHallucination(const std::string& w, const OcrLineBox& line,
                                  const WordExistsFn& isKnownWord) {
-    if (w.size() < 2 || w.size() > 24 || (isKnownWord && isKnownWord(w))) return false;
+    if (w.empty() || w.size() > 24) return false;
 
+    auto lineHasGroundedMultiLetterLatin = [&](size_t minLen) -> bool {
+        for (const auto& lw : line.words) {
+            std::string cl = cleanLookupToken(lw.text);
+            if (countUtf8Codepoints(cl) >= minLen && isPureLatinWordToken(cl) && hasLatinVowelUtf8(cl)) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    // Single non-word ASCII letters ("h", "Z", "b") match 770k-entry abbreviations yet are the #1
+    // Latin-OCR hallucination when hovering uninstalled non-Latin scripts on images.
+    if (w.size() == 1 && isAsciiAlpha(w[0]) && w[0] != 'a' && w[0] != 'A' && w[0] != 'I') {
+        return !lineHasGroundedMultiLetterLatin(3);
+    }
+
+    if (w.size() < 2) return false;
+
+    // 2..4 char tokens: detect mixed-case erratic uppercase tails / vowelless hallucinations (e.g. "SJl"
+    // from WinRT misreading Arabic strokes, which can match ALL-CAPS "SJL" in case-insensitive dicts).
     bool suspect = false;
+    bool vowellessMixedTail = false;
     if (w.size() <= 4) {
         bool allAsciiAlpha = true, hasVowel = false;
         int upCnt = 0, loCnt = 0, maxUpRun = 0, curUpRun = 0;
@@ -461,7 +379,23 @@ bool isSuspectLatinHallucination(const std::string& w, const OcrLineBox& line,
         bool erraticUpperTail = allAsciiAlpha && isAsciiUpper(w[0]) && isAsciiLower(w.back()) &&
                                 maxUpRun >= 2 && loCnt >= 1 && loCnt <= 2 && w.back() != 's' && !endsHz;
         bool vowellessMixed = allAsciiAlpha && w.size() <= 3 && upCnt >= 1 && loCnt >= 1 && !hasVowel;
+        vowellessMixedTail = erraticUpperTail && !hasVowel && w.size() >= 3;
         suspect = (erraticUpperTail || vowellessMixed);
+    }
+
+    if (!vowellessMixedTail && isKnownWord && isKnownWord(w)) return false;
+
+    bool allAsciiUpper = true;
+    for (char c : w) {
+        if (!isAsciiUpper(c)) { allAsciiUpper = false; break; }
+    }
+    if (!vowellessMixedTail && !allAsciiUpper && w.size() >= 3 && w.size() <= 5 &&
+        isPureLatinWordToken(w) && !hasLatinVowelUtf8(w)) {
+        return !lineHasGroundedMultiLetterLatin(4);
+    }
+
+    if (w.size() <= 4) {
+        // Already evaluated in `suspect` above
     } else if (w.find('-') != std::string::npos) {
         bool onlyAlphaAndHyphen = true, curSegHasUpper = false, anyUpperSeg = false, allSegsShort = true;
         int segCount = 0, curSegLen = 0;
@@ -492,7 +426,7 @@ bool isSuspectLatinHallucination(const std::string& w, const OcrLineBox& line,
 
     for (const auto& lw : line.words) {
         std::string cl = cleanLookupToken(lw.text);
-        if (cl.size() >= 4 && isPureLatinWordToken(cl) && (!isKnownWord || isKnownWord(cl))) {
+        if (cl.size() >= 4 && isPureLatinWordToken(cl) && hasLatinVowelUtf8(cl) && (!isKnownWord || isKnownWord(cl))) {
             return false;
         }
     }
@@ -506,22 +440,63 @@ OcrHit chooseBetterOcrHit(const OcrHit& primaryHit, const OcrHit& secondaryHit,
     if (!primaryHit.found) return secondaryHit;
     if (!secondaryHit.found) return primaryHit;
 
-    const bool pGarbSent = looksLikeGarbledOcrText(primaryHit.sentence);
-    const bool sGarbSent = looksLikeGarbledOcrText(secondaryHit.sentence);
+    auto isGarbledHit = [](const OcrHit& h) {
+        return looksLikeGarbledOcrText(h.sentence) || looksLikeMojibakeToken(h.word);
+    };
+    auto isNativeNonLatin = [](const ScriptCounts& sc) {
+        return sc.hangul > 0 || sc.cjk > 0 || sc.kana > 0 ||
+               sc.cyrillic > 0 || sc.arabic > 0 || sc.hebrew > 0 ||
+               sc.indic > 0 || sc.unspacedBrahmic > 0;
+    };
+
+    const bool pGarb = isGarbledHit(primaryHit);
+    const bool sGarb = isGarbledHit(secondaryHit);
     const bool pKnown = isKnownWord ? isKnownWord(primaryHit.word) : false;
     const bool sKnown = isKnownWord ? isKnownWord(secondaryHit.word) : false;
 
     if (toLowerUtf8(primaryHit.word) == toLowerUtf8(secondaryHit.word)) {
-        if (pGarbSent && !sGarbSent) return secondaryHit;
-        if (!sGarbSent && secondaryHit.sentence.size() > primaryHit.sentence.size() + 6) return secondaryHit;
+        if (pGarb && !sGarb) return secondaryHit;
+        if (!sGarb && secondaryHit.hasSentenceContext && !primaryHit.hasSentenceContext) return secondaryHit;
+        if (!sGarb && secondaryHit.sentence.size() > primaryHit.sentence.size() + 6) return secondaryHit;
         return primaryHit;
     }
-    if (!pKnown && sKnown && !sGarbSent) return secondaryHit;
-    if (!pKnown && !sKnown) {
-        if (pGarbSent && !sGarbSent) return secondaryHit;
-        if (countUtf8Codepoints(primaryHit.word) <= 2 &&
-            countUtf8Codepoints(secondaryHit.word) >= 3 && !sGarbSent) return secondaryHit;
+
+    if (pGarb && !sGarb) return secondaryHit;
+    if (!pGarb && sGarb) return primaryHit;
+
+    const ScriptCounts pSc = countScriptsUtf8(primaryHit.word);
+    const ScriptCounts sSc = countScriptsUtf8(secondaryHit.word);
+    const ScriptCounts pSentSc = countScriptsUtf8(primaryHit.sentence);
+    const ScriptCounts sSentSc = countScriptsUtf8(secondaryHit.sentence);
+    const size_t pCps = countUtf8Codepoints(primaryHit.word);
+    const size_t sCps = countUtf8Codepoints(secondaryHit.word);
+    const bool sNonLatin = isNativeNonLatin(sSc);
+
+    // If a Kana-blind CJK engine matched only Kanji with zero Kana in its sentence while a Kana-capable
+    // engine recovered Kana+Kanji prose, prefer the engine that captured the full script inventory.
+    if (pSc.cjk > 0 && pSentSc.kana == 0 && !sGarb && sSentSc.kana >= 2 &&
+        (sSc.cjk > 0 || sSc.kana > 0) && secondaryHit.hasSentenceContext) {
+        return secondaryHit;
     }
+
+    if (!pKnown && sKnown) return secondaryHit;
+    if (pKnown && !sKnown) {
+        if (pSc.latin > 0 && pSc.latin == pSc.total() && pCps <= 2 && !primaryHit.hasSentenceContext &&
+            sNonLatin && sCps >= 2 && secondaryHit.hasSentenceContext) {
+            return secondaryHit;
+        }
+        return primaryHit;
+    }
+
+    if (secondaryHit.hasSentenceContext && !primaryHit.hasSentenceContext &&
+        (sNonLatin || sCps >= 3)) {
+        return secondaryHit;
+    }
+    if (sNonLatin && sCps >= 2 && pSc.latin > 0 && pSc.latin == pSc.total() &&
+        (pCps <= 2 || (pCps <= 3 && !primaryHit.hasSentenceContext))) {
+        return secondaryHit;
+    }
+    if (pCps <= 2 && sCps >= 3) return secondaryHit;
     return primaryHit;
 }
 
@@ -532,8 +507,6 @@ bool hasSuspiciousOcrSentenceBoundary(const OcrHit& hit) {
     const std::string s = trimAscii(!hit.paragraphContext.empty() ? hit.paragraphContext : hit.sentence);
     if (s.empty()) return false;
 
-    // 1) Unbalanced parentheses or brackets across the captured OCR block (e.g. "... ratio ( o." or
-    //    "truncated / salvaged JSON) plus ..." when the opening/closing line was physically clipped)
     int paren = 0, square = 0, fullParen = 0, fullBracket = 0, cornerQuote = 0, dblCornerQuote = 0, bookTitle = 0;
     for (size_t pos = 0; pos < s.size(); ) {
         const size_t b0 = pos;
@@ -562,7 +535,6 @@ bool hasSuspiciousOcrSentenceBoundary(const OcrHit& hit) {
     if (paren != 0 || square != 0 || fullParen != 0 || fullBracket != 0 ||
         cornerQuote != 0 || dblCornerQuote != 0 || bookTitle != 0) return true;
 
-    // 2) Dangling leading or trailing operators/connectors on the captured block
     const char firstCh = s.front();
     if (firstCh == ')' || firstCh == ']' || firstCh == '}' || firstCh == ',' ||
         firstCh == ';' || firstCh == ':' || firstCh == '/') return true;
@@ -580,7 +552,6 @@ bool hasSuspiciousOcrSentenceBoundary(const OcrHit& hit) {
         return true;
     }
 
-    // 3) Dangling single-letter lowercase OCR fragment + '.' at end (e.g. "( o.", " l.")
     if (lastCh == '.' && s.size() >= 3 && isAsciiLower(s[s.size() - 2])) {
         char before = s[s.size() - 3];
         if (before == ' ' || before == '(' || before == '[') return true;

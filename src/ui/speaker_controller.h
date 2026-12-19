@@ -2,6 +2,8 @@
 
 #include <cstdint>
 #include <string>
+#include <type_traits>
+#include <utility>
 
 namespace hoverdict {
 
@@ -41,9 +43,18 @@ struct SpeakerController {
     }
 
     template <typename SpeakFn>
-    bool clickWord(const std::string& word, SpeakFn&& speakFn) {
+    static uint64_t invokeSpeak(SpeakFn&& speakFn, const std::string& text, const std::string& langHint) {
+        if constexpr (std::is_invocable_v<SpeakFn, const std::string&, const std::string&>) {
+            return speakFn(text, langHint);
+        } else {
+            return speakFn(text);
+        }
+    }
+
+    template <typename SpeakFn>
+    bool clickWord(const std::string& word, SpeakFn&& speakFn, const std::string& langHint = {}) {
         if (word.empty()) return false;
-        const uint64_t gen = speakFn(word);
+        const uint64_t gen = invokeSpeak(std::forward<SpeakFn>(speakFn), word, langHint);
         activeGen = gen;
         target = (gen != 0) ? SpeakTarget::Word : SpeakTarget::None;
         speaking = false;
@@ -51,9 +62,9 @@ struct SpeakerController {
     }
 
     template <typename SpeakFn>
-    bool clickInlineWord(const std::string& text, SpeakFn&& speakFn) {
+    bool clickInlineWord(const std::string& text, SpeakFn&& speakFn, const std::string& langHint = {}) {
         if (text.empty()) return false;
-        const uint64_t gen = speakFn(text);
+        const uint64_t gen = invokeSpeak(std::forward<SpeakFn>(speakFn), text, langHint);
         activeGen = gen;
         target = (gen != 0) ? SpeakTarget::InlineWord : SpeakTarget::None;
         speaking = false;
@@ -61,14 +72,15 @@ struct SpeakerController {
     }
 
     template <typename SpeakFn, typename StopFn>
-    bool clickSentence(const std::string& sentence, SpeakFn&& speakFn, StopFn&& stopFn) {
+    bool clickSentence(const std::string& sentence, SpeakFn&& speakFn, StopFn&& stopFn,
+                       const std::string& langHint = {}) {
         if (isSentenceActive()) {
             reset();
             stopFn();
             return false;
         }
         if (sentence.empty()) return false;
-        const uint64_t gen = speakFn(sentence);
+        const uint64_t gen = invokeSpeak(std::forward<SpeakFn>(speakFn), sentence, langHint);
         activeGen = gen;
         target = (gen != 0) ? SpeakTarget::Sentence : SpeakTarget::None;
         speaking = false;

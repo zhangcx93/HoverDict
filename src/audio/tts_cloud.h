@@ -12,7 +12,7 @@
 namespace hoverdict {
 
 struct TtsCloudConfig {
-    bool enabled = false;       // True when cfg.ttsProvider == "cloud"
+    bool enabled = false;       // True ONLY when cfg.ai.effectiveProvider() == CloudApi && cfg.ttsProvider == "cloud"
     std::string endpoint;       // Resolved endpoint (ttsCloudEndpoint or fallback to ai.cloudEndpoint)
     std::string model;          // Resolved model (e.g. "gemini-3.8-flash-lite-tts" or "gpt-4o-mini-tts")
     std::string apiKey;         // Resolved API key (ttsCloudApiKey or fallback to ai.cloudApiKey)
@@ -30,6 +30,7 @@ struct TtsStreamResult {
     bool ok = false;
     bool fromCache = false;
     bool cancelled = false;
+    bool unsupportedLanguage = false;
     uint32_t sampleRate = 24000;
     std::vector<uint8_t> fullPcm;
     std::string error;
@@ -48,7 +49,10 @@ bool parseWavPcm16Mono(const std::vector<uint8_t>& wav,
                        size_t& outDataOffset,
                        size_t& outDataSize);
 
-std::string computeTtsCacheKey(const TtsCloudConfig& cfg, const std::string& text);
+std::string computeTtsCacheKeyFromSignature(const std::string& signature);
+std::string computeTtsCacheKey(const TtsCloudConfig& cfg,
+                               const std::string& text,
+                               const std::string& langHint = {});
 std::string defaultTtsCacheDirUtf8();
 bool tryReadCachedTtsWav(const std::string& cacheDirUtf8,
                          const std::string& cacheKey,
@@ -60,7 +64,8 @@ bool writeCachedTtsWav(const std::string& cacheDirUtf8,
 std::string buildGeminiInteractionsTtsUrl(const std::string& endpoint);
 std::string buildGeminiInteractionsTtsPayloadJson(const TtsCloudConfig& cfg,
                                                   const std::string& text,
-                                                  bool stream);
+                                                  bool stream,
+                                                  const std::string& langHint = {});
 std::string buildOpenAiTtsUrl(const std::string& endpoint);
 bool extractGeminiTtsAudioFromSseLine(const std::string& rawLine,
                                       std::vector<uint8_t>& outAudioBytes,
@@ -73,7 +78,8 @@ TtsStreamResult synthesizeCloudTtsStream(const TtsCloudConfig& cfg,
                                          const std::string& text,
                                          TtsPcmChunkCallback onPcmChunk,
                                          const std::atomic<bool>* cancelFlag = nullptr,
-                                         const std::string& cacheDirOverrideUtf8 = "");
+                                         const std::string& cacheDirOverrideUtf8 = "",
+                                         const std::string& langHint = "");
 void resetCloudTtsCapCacheForTests();
 
 } // namespace hoverdict

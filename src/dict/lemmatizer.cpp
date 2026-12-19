@@ -89,16 +89,24 @@ std::vector<std::string> generateLemmaCandidates(const std::string& rawWord) {
     std::string wTr = toLowerUtf8(trimmed, true);
     if (!wTr.empty() && wTr != w) add(wTr);
 
-    // Contraction base strip
+    // Contraction / proclitic elision strip
     size_t apos = w.find('\'');
     if (apos != std::string::npos && apos > 0) {
+        const std::string left = w.substr(0, apos);
+        const std::string right = (apos + 1 < w.size()) ? w.substr(apos + 1) : std::string{};
         if (w == "won't") add("will");
         else if (w == "can't") add("can");
         else if (w == "shan't") add("shall");
         else if (w.size() > 3 && w.substr(w.size() - 3) == "n't") {
             add(w.substr(0, w.size() - 3));
-        } else {
-            add(w.substr(0, apos));
+        } else if (right == "s" || right == "m" || right == "re" || right == "ve" || right == "ll" || right == "d") {
+            // English enclitic contraction / possessive ("they're", "I've", "dog's")
+            if (left.size() >= 2 || left == "i") add(left);
+        } else if (left.size() <= 2 && right.size() >= 3) {
+            // Proclitic elision ("l'intelligence", "d'aujourd'hui", "qu'est") — keep content stem, never 1-char prefix
+            add(right);
+        } else if (left.size() >= 3) {
+            add(left);
         }
     }
 

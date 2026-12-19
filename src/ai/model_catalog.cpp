@@ -107,6 +107,17 @@ bool isSpeechModelName(const std::string& nameOrRepo) {
     return low.size() >= 4 && low.compare(low.size() - 4, 4, "-asr") == 0;
 }
 
+bool isTtsModelName(const std::string& nameOrRepo) {
+    std::string low = toLowerAscii(nameOrRepo);
+    static constexpr const char* kTtsKeys[] = {
+        "kokoro", "lfm3-audio", "lfm2-audio", "lfm-audio", "tiny-voca", "tinyvoca",
+        "qwen3-tts", "pocket-tts", "soprano-80m", "soprano-tts", "zonos", "chatterbox",
+        "reverb-tts", "orpheus-tts", "-tts-"
+    };
+    for (const char* k : kTtsKeys) if (low.find(k) != std::string::npos) return true;
+    return low.size() >= 4 && low.compare(low.size() - 4, 4, "-tts") == 0;
+}
+
 void parseMarketInput(const std::string& rawInput, std::string& outRepoOrQuery, std::string& outQuantHint) {
     outRepoOrQuery.clear();
     outQuantHint.clear();
@@ -197,7 +208,19 @@ const std::vector<OfficialModelSpec>& getOfficialModelCatalog() {
         { "gemma-4-e2b-q4_0", "Gemma 4 E2B (Vision+Audio)", "gemma-4-e2b", R::VisionAndTranslate, false, false,
           "Omni Light", "4 GB VRAM", "ggml-org/gemma-4-E2B-it-GGUF",
           "gemma-4-E2B-it-Q4_0.gguf", "mmproj-gemma-4-E2B-it-Q8_0.gguf", (2710ULL + 532ULL) * kMB, 3.6f, 4, 5,
-          "All-in-one Vision OCR + Audio Live Caption + 140-language translator in a single 3.2 GB model." }
+          "All-in-one Vision OCR + Audio Live Caption + 140-language translator in a single 3.2 GB model." },
+        { "kokoro-82m", "Kokoro 82M (EN)", "kokoro-82m", R::TextToSpeech, false, true,
+          "Best English", "~0.4 GB RAM/VRAM (On-Demand)", "ggml-org/Kokoro-82M-GGUF",
+          "Kokoro-82M-F32.gguf", "mmproj-Kokoro-82M-F16.gguf", (60ULL + 199ULL) * kMB, 0.4f, 5, 5,
+          "Studio-grade natural US/UK English voice (68ms GPU / 362ms CPU); lazy-loaded on demand & unloaded to 0 MB when idle. Non-English auto-falls back to OS voice." },
+        { "lfm3-audio-2b-q4_k_m", "LFM3-Audio 2B (19 Langs)", "lfm3-audio-2b", R::TextToSpeech, false, true,
+          "Best Multilingual", "~1.6 GB VRAM / 2 GB RAM (On-Demand)", "LiquidAI/LFM3-Audio-2B-GGUF",
+          "LFM3-Audio-2B-Q4_K_M.gguf", "mmproj-LFM3-Audio-2B-Q4_K_M.gguf", (1049ULL + 164ULL) * kMB, 1.6f, 5, 4,
+          "High-fidelity 19-language streaming neural voice (EN, ZH, JA, KO, FR, DE, ES, TR, AR & more; ~35ms GPU / ~155ms CPU TTFA); auto-unloads to 0 MB when idle." },
+        { "tiny-voca-4.5m", "Tiny-Voca 4.5M (CPU)", "tiny-voca", R::TextToSpeech, false, false,
+          "Ultra-Light", "~200 MB RAM · 0 VRAM CPU (On-Demand)", "ggml-org/tiny-voca-GGUF",
+          "tiny-voca-F32.gguf", "mmproj-tiny-voca-F32.gguf", 25ULL * kMB, 0.0f, 3, 5,
+          "Featherweight 25 MB pure-CPU English TTS (31ms latency, 0 MB VRAM) for low-spec laptops and instant offline pronunciation." }
     };
     return kCatalog;
 }

@@ -1,4 +1,5 @@
 #include "caption/caption_orchestrator.h"
+#include "caption/caption_text_format.h"
 #include "common/i18n.h"
 #include "common/log.h"
 #include "common/utf8.h"
@@ -24,6 +25,7 @@ bool routeSupportsTranslation(CaptionDisplayMode mode, bool routeResolved, const
 CaptionOrchestrator::CaptionOrchestrator() {
     sessionCancel_ = std::make_shared<std::atomic<bool>>(false);
     wireFallbackCallbacks();
+    wireLocalSpeechCallbacks();
 }
 
 CaptionOrchestrator::~CaptionOrchestrator() {
@@ -33,6 +35,7 @@ CaptionOrchestrator::~CaptionOrchestrator() {
     ctrlCv_.notify_all();
     if (ctrlWorker_.joinable()) ctrlWorker_.join();
     fallbackPipeline_.shutdownWorkers();
+    localSpeechStream_.shutdownWorker();
     contextAccumulator_.attach(nullptr, {}, {}, {}, {});
     translationPool_.configure(AppConfig{}, {});
     { std::lock_guard<std::mutex> nlk(notifyCbMu_); onUpdated_ = {}; }
@@ -100,20 +103,28 @@ void CaptionOrchestrator::wireFallbackCallbacks() {
             return;
         }
 
+        CaptionTurnOutcome repairedRes = res;
+        if (repairedRes.ok && !repairedRes.finalTurn.explicitlyEmpty && !repairedRes.finalTurn.original.empty()) {
+            const std::string glossary = contextAccumulator_.currentContext().glossary;
+            if (!glossary.empty()) {
+                repairedRes.finalTurn.original = applyGlossaryAsrTrapRepairs(repairedRes.finalTurn.original, glossary);
+            }
+        }
+
         std::vector<RealtimeSegmentAction> asyncTransActions;
         bool notifyContext = false;
         const auto src = static_cast<AudioCaptureSource>(source_.load(std::memory_order_acquire));
         {
             std::lock_guard<std::mutex> lk(stateMu_);
             warmingUp_ = false;
-            reconcileCompletedFallbackChunk(reconciler_, segId, isCont, extendingExisting, dispMode, route, res,
+            reconcileCompletedFallbackChunk(reconciler_, segId, isCont, extendingExisting, dispMode, route, repairedRes,
                                             platform::monotonicMs(), asyncTransActions, notifyContext);
-            if (res.ok && res.errorMessage.empty()) {
+            if (repairedRes.ok && repairedRes.errorMessage.empty()) {
                 isErrorStatus_ = false;
                 statusText_ = formatDefaultCaptionListeningStatus(cfg, src, paused_.load(std::memory_order_acquire));
-            } else if (!res.errorMessage.empty() && res.errorMessage != "Cancelled") {
+            } else if (!repairedRes.errorMessage.empty() && repairedRes.errorMessage != "Cancelled") {
                 isErrorStatus_ = true;
-                statusText_ = res.errorMessage;
+                statusText_ = repairedRes.errorMessage;
             }
         }
         if (notifyContext) contextAccumulator_.notifyFinalizedSegment(gen);
@@ -125,6 +136,37 @@ void CaptionOrchestrator::wireFallbackCallbacks() {
     fcbs.querySceneContext = [this]() { return contextAccumulator_.currentContext(); };
     fcbs.notifyUi = [this]() { notifyUpdated(); };
     fallbackPipeline_.setCallbacks(std::move(fcbs));
+}
+
+void CaptionOrchestrator::wireLocalSpeechCallbacks() {
+    LocalSpeechStream::Callbacks lcbs;
+    lcbs.onInterimTranscript = [this](uint64_t gen, const std::string& t) { handleRealtimeInterim(gen, t); };
+    lcbs.onFinalTranscript = [this](uint64_t gen, const std::string& t) { handleRealtimeFinal(gen, t); };
+    lcbs.onStatus = [this](uint64_t gen, bool warming, bool isErr, const std::string& st, bool resetListening) {
+        if (gen != sessionGen_.load(std::memory_order_acquire)) return;
+        const auto src = static_cast<AudioCaptureSource>(source_.load(std::memory_order_acquire));
+        const bool isP = paused_.load(std::memory_order_acquire);
+        {
+            std::lock_guard<std::mutex> lk(stateMu_);
+            warmingUp_ = warming;
+            isErrorStatus_ = isErr;
+            if (resetListening) {
+                statusText_ = formatDefaultCaptionListeningStatus(cfgSnap_, src, isP);
+            } else if (!st.empty()) {
+                statusText_ = st;
+            }
+        }
+        notifyUpdated();
+    };
+    lcbs.queryContext = [this](uint64_t gen, std::string& outAsrHint, std::string& outPriorTail) {
+        outAsrHint.clear();
+        outPriorTail.clear();
+        if (shuttingDown_.load(std::memory_order_acquire) || gen != sessionGen_.load(std::memory_order_acquire)) return;
+        outAsrHint = contextAccumulator_.currentContext().formatForAsrPrompt();
+        std::lock_guard<std::mutex> lk(stateMu_);
+        outPriorTail = reconciler_.buildAsrContinuationPrompt(160);
+    };
+    localSpeechStream_.setCallbacks(std::move(lcbs));
 }
 
 void CaptionOrchestrator::attach(ModelManager* modelMgr,
@@ -152,10 +194,13 @@ void CaptionOrchestrator::attach(ModelManager* modelMgr,
                    (translationPool_.hasActiveWork() || fallbackPipeline_.hasActiveWork());
         },
         [this](uint64_t sessGen, const CaptionSessionContext& ctx) {
-            if (!shuttingDown_.load(std::memory_order_acquire) &&
-                sessGen == sessionGen_.load(std::memory_order_acquire) &&
-                useRealtimeWs_.load(std::memory_order_acquire)) {
-                realtimeSession_.updatePromptHint(ctx.formatForAsrPrompt());
+            if (shuttingDown_.load(std::memory_order_acquire) ||
+                sessGen != sessionGen_.load(std::memory_order_acquire)) return;
+            const std::string asrHint = ctx.formatForAsrPrompt();
+            if (useRealtimeWs_.load(std::memory_order_acquire)) {
+                realtimeSession_.updatePromptHint(asrHint);
+            } else if (useLocalSpeech_.load(std::memory_order_acquire)) {
+                localSpeechStream_.updatePromptHint(asrHint);
             }
         });
 }
@@ -243,11 +288,17 @@ void CaptionOrchestrator::handleRealtimeInterim(uint64_t gen, const std::string&
         !active_.load(std::memory_order_acquire) ||
         paused_.load(std::memory_order_acquire)) return;
     const auto mode = static_cast<CaptionDisplayMode>(displayMode_.load(std::memory_order_acquire));
+    const std::string glossary = contextAccumulator_.currentContext().glossary;
+    const std::string repairedInterim = glossary.empty()
+        ? interimText
+        : applyGlossaryAsrTrapRepairs(interimText, glossary);
 
     AppConfig cfg;
     ResolvedCaptionRoute route;
     std::vector<RealtimeSegmentAction> actions;
     bool changed = false;
+    double committedRatio = 0.0;
+    const bool trackLocalCommit = useLocalSpeech_.load(std::memory_order_acquire);
     {
         std::lock_guard<std::mutex> lk(stateMu_);
         cfg = cfgSnap_;
@@ -255,7 +306,13 @@ void CaptionOrchestrator::handleRealtimeInterim(uint64_t gen, const std::string&
         warmingUp_ = false;
         isErrorStatus_ = false;
         changed = reconciler_.applyRealtimeInterim(
-            interimText, platform::monotonicMs(), routeSupportsTranslation(mode, routeResolved_, route), actions);
+            repairedInterim, platform::monotonicMs(), routeSupportsTranslation(mode, routeResolved_, route), actions);
+        if (trackLocalCommit) {
+            committedRatio = reconciler_.computeTurnCommittedRatio(repairedInterim);
+        }
+    }
+    if (trackLocalCommit) {
+        localSpeechStream_.reportCommittedPrefixRatio(gen, committedRatio);
     }
     if (!changed) return;
 
@@ -268,6 +325,10 @@ void CaptionOrchestrator::handleRealtimeFinal(uint64_t gen, const std::string& f
         !active_.load(std::memory_order_acquire) ||
         paused_.load(std::memory_order_acquire)) return;
     const auto mode = static_cast<CaptionDisplayMode>(displayMode_.load(std::memory_order_acquire));
+    const std::string glossary = contextAccumulator_.currentContext().glossary;
+    const std::string repairedFinal = glossary.empty()
+        ? finalText
+        : applyGlossaryAsrTrapRepairs(finalText, glossary);
 
     AppConfig cfg;
     ResolvedCaptionRoute route;
@@ -281,7 +342,7 @@ void CaptionOrchestrator::handleRealtimeFinal(uint64_t gen, const std::string& f
         const auto src = static_cast<AudioCaptureSource>(source_.load(std::memory_order_acquire));
         statusText_ = formatDefaultCaptionListeningStatus(cfg, src, paused_.load(std::memory_order_acquire));
         actions = reconciler_.commitRealtimeFinal(
-            finalText, platform::monotonicMs(), routeSupportsTranslation(mode, routeResolved_, route));
+            repairedFinal, platform::monotonicMs(), routeSupportsTranslation(mode, routeResolved_, route));
     }
     if (actions.empty()) return;
 
@@ -359,11 +420,13 @@ void CaptionOrchestrator::start(const AppConfig& cfg) {
     translationPool_.resetSession(newGen);
     contextAccumulator_.startSession(newGen, cfg, src);
     fallbackPipeline_.resetForNewSession(newGen);
+    localSpeechStream_.resetWindow();
 
     source_.store(static_cast<uint8_t>(src), std::memory_order_release);
     displayMode_.store(static_cast<uint8_t>(mode), std::memory_order_release);
     paused_.store(false, std::memory_order_release);
     useRealtimeWs_.store(false, std::memory_order_release);
+    useLocalSpeech_.store(false, std::memory_order_release);
     hearingSpeech_.store(false, std::memory_order_release);
     active_.store(true, std::memory_order_release);
     signalCtrlWorker();
@@ -374,6 +437,7 @@ void CaptionOrchestrator::stopAsync() {
     const bool wasActive = active_.exchange(false, std::memory_order_acq_rel);
     paused_.store(false, std::memory_order_release);
     useRealtimeWs_.store(false, std::memory_order_release);
+    useLocalSpeech_.store(false, std::memory_order_release);
     hearingSpeech_.store(false, std::memory_order_release);
     const uint64_t newGen = sessionGen_.fetch_add(1, std::memory_order_acq_rel) + 1;
     translationPool_.resetSession(newGen);
@@ -385,7 +449,8 @@ void CaptionOrchestrator::stopAsync() {
         specGate_.clear();
         warmingUp_ = false;
     }
-    fallbackPipeline_.requestStopAndUnload(newGen);
+    fallbackPipeline_.stopSession(newGen);
+    localSpeechStream_.requestStopAndUnload(newGen);
     signalCtrlWorker(false);
     if (wasActive) notifyUpdated();
 }
@@ -397,6 +462,7 @@ void CaptionOrchestrator::shutdownBlocking() {
     capture_.stop();
     realtimeSession_.stop();
     fallbackPipeline_.shutdownBlocking();
+    localSpeechStream_.shutdownBlocking();
 }
 
 void CaptionOrchestrator::setPaused(bool paused, const AppConfig& cfg) {
@@ -409,11 +475,16 @@ void CaptionOrchestrator::setPaused(bool paused, const AppConfig& cfg) {
         if (useRealtimeWs_.load(std::memory_order_acquire)) {
             realtimeSession_.setPaused(true);
             handleRealtimeSessionBoundary(sessionGen_.load(std::memory_order_acquire));
+        } else if (useLocalSpeech_.load(std::memory_order_acquire)) {
+            localSpeechStream_.setPaused(true);
+            handleRealtimeSessionBoundary(sessionGen_.load(std::memory_order_acquire));
         } else {
             fallbackPipeline_.flushVadToQueue();
         }
     } else if (useRealtimeWs_.load(std::memory_order_acquire)) {
         realtimeSession_.setPaused(false);
+    } else if (useLocalSpeech_.load(std::memory_order_acquire)) {
+        localSpeechStream_.setPaused(false);
     } else {
         fallbackPipeline_.resetVad();
     }
@@ -423,8 +494,13 @@ void CaptionOrchestrator::setPaused(bool paused, const AppConfig& cfg) {
     {
         std::lock_guard<std::mutex> lk(stateMu_);
         cfgSnap_ = cfg;
-        isErrorStatus_ = false;
-        statusText_ = formatDefaultCaptionListeningStatus(cfg, src, paused);
+        if (!paused && routeResolved_ && cachedRoute_.kind == CaptionRouteKind::Unconfigured) {
+            isErrorStatus_ = true;
+            statusText_ = std::string(trUtf8(resolveUiLanguage(cfg.uiLanguage), StrId::CapStatusNeedAiOrModel));
+        } else {
+            isErrorStatus_ = false;
+            statusText_ = formatDefaultCaptionListeningStatus(cfg, src, paused);
+        }
     }
     signalCtrlWorker();
     notifyUpdated();
@@ -436,6 +512,9 @@ void CaptionOrchestrator::setSource(AudioCaptureSource source, const AppConfig& 
     hearingSpeech_.store(false, std::memory_order_release);
     if (useRealtimeWs_.load(std::memory_order_acquire)) {
         realtimeSession_.flushActiveSpeech();
+        handleRealtimeSessionBoundary(sessionGen_.load(std::memory_order_acquire));
+    } else if (useLocalSpeech_.load(std::memory_order_acquire)) {
+        localSpeechStream_.flushActiveSpeech();
         handleRealtimeSessionBoundary(sessionGen_.load(std::memory_order_acquire));
     }
     fallbackPipeline_.resetVad();
@@ -552,7 +631,9 @@ CaptionViewSnapshot CaptionOrchestrator::snapshot() const {
     snap.active = active_.load(std::memory_order_acquire);
     snap.paused = paused_.load(std::memory_order_acquire);
     snap.hearingSpeech = snap.active && !snap.paused && hearingSpeech_.load(std::memory_order_acquire);
-    snap.transcribing = snap.active && (translationPool_.hasActiveWork() || fallbackPipeline_.hasActiveWork());
+    snap.transcribing = snap.active && (translationPool_.hasActiveWork() ||
+                                        localSpeechStream_.hasActiveWork() ||
+                                        fallbackPipeline_.hasActiveWork());
     snap.source = static_cast<AudioCaptureSource>(source_.load(std::memory_order_acquire));
     snap.displayMode = static_cast<CaptionDisplayMode>(displayMode_.load(std::memory_order_acquire));
     snap.meterLevel = (snap.active && !snap.paused) ? capture_.currentMeterLevel() : 0.0f;
@@ -601,11 +682,13 @@ void CaptionOrchestrator::ctrlWorkerLoop() {
             ModelManager* mgr = nullptr;
             bool needRoute = false, forcedFallback = false;
             ResolvedCaptionRoute route;
+            std::shared_ptr<std::atomic<bool>> cancelSnap;
             {
                 std::lock_guard<std::mutex> lk(stateMu_);
                 cfg = cfgSnap_; mgr = modelMgr_;
                 needRoute = !routeResolved_; forcedFallback = wsFallbackForced_;
                 route = cachedRoute_;
+                cancelSnap = sessionCancel_;
             }
 
             if (needRoute && mgr) {
@@ -613,8 +696,8 @@ void CaptionOrchestrator::ctrlWorkerLoop() {
                 if (forcedFallback) applyForcedRestCaptionFallback(route);
                 if (gen == sessionGen_.load(std::memory_order_acquire) &&
                     active_.load(std::memory_order_acquire)) {
-                    const bool needWarmup = (route.kind == CaptionRouteKind::TwoStageLocalSpeech &&
-                                             !fallbackPipeline_.isSpeechRuntimeRunning());
+                    const bool wantLocalSpeech = (route.kind == CaptionRouteKind::TwoStageLocalSpeech);
+                    const bool needWarmup = wantLocalSpeech && !localSpeechStream_.isSpeechRuntimeRunning();
                     {
                         std::lock_guard<std::mutex> lk(stateMu_);
                         cachedRoute_ = route;
@@ -634,9 +717,24 @@ void CaptionOrchestrator::ctrlWorkerLoop() {
                             statusText_ = formatDefaultCaptionListeningStatus(cfg, wantSource, wantPaused);
                         }
                     }
-                    if (needWarmup) fallbackPipeline_.requestWarmup(gen);
+                    if (wantLocalSpeech) {
+                        localSpeechStream_.configureSession(gen, cfg, route.localSpeechModel, cancelSnap, needWarmup);
+                        localSpeechStream_.updatePromptHint(contextAccumulator_.currentContext().formatForAsrPrompt());
+                        localSpeechStream_.setPaused(wantPaused);
+                        useLocalSpeech_.store(true, std::memory_order_release);
+                    } else if (useLocalSpeech_.exchange(false, std::memory_order_acq_rel)) {
+                        localSpeechStream_.requestStopAndUnload(gen);
+                    }
                     notifyUpdated();
                 }
+            } else if (route.kind == CaptionRouteKind::TwoStageLocalSpeech &&
+                       active_.load(std::memory_order_acquire) &&
+                       gen == sessionGen_.load(std::memory_order_acquire)) {
+                localSpeechStream_.configureSession(gen, cfg, route.localSpeechModel, cancelSnap, /*requestWarmup=*/false);
+                localSpeechStream_.setPaused(wantPaused);
+                useLocalSpeech_.store(true, std::memory_order_release);
+            } else if (useLocalSpeech_.exchange(false, std::memory_order_acq_rel)) {
+                localSpeechStream_.requestStopAndUnload(gen);
             }
 
             const bool wantRealtime = !forcedFallback && isRealtimeRouteKind(route.kind);
@@ -706,6 +804,11 @@ void CaptionOrchestrator::ctrlWorkerLoop() {
                             }
                             const bool accept = active_.load(std::memory_order_acquire) &&
                                                 !paused_.load(std::memory_order_acquire);
+                            if (useLocalSpeech_.load(std::memory_order_acquire)) {
+                                hearingSpeech_.store(localSpeechStream_.pushPcm16(pcm, count, accept),
+                                                     std::memory_order_release);
+                                return;
+                            }
                             hearingSpeech_.store(fallbackPipeline_.feedPcm16(pcm, count, accept),
                                                  std::memory_order_release);
                         },

@@ -1,27 +1,19 @@
 #include "ocr/ocr_internal.h"
 
+#include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <limits>
 #include <set>
+#include <string>
+#include <utility>
+#include <vector>
 
 namespace hoverdict {
 
 namespace {
 
 using namespace ocr_detail;
-
-std::string stripOuterForCompare(const std::string& s) {
-    std::vector<std::pair<size_t, size_t>> spans;
-    std::vector<uint32_t> cps;
-    for (size_t pos = 0; pos < s.size(); ) {
-        size_t b0 = pos;
-        cps.push_back(decodeUtf8Codepoint(s, pos));
-        spans.push_back({ b0, pos });
-    }
-    size_t l = 0, r = cps.size();
-    while (l < r && isOuterWrapperCodepoint(cps[l])) ++l;
-    while (r > l && isOuterWrapperCodepoint(cps[r - 1])) --r;
-    return (l >= r) ? std::string{} : s.substr(spans[l].first, spans[r - 1].second - spans[l].first);
-}
 
 bool isStandaloneHyphenToken(const std::string& tok) {
     size_t hlen = trailingLineBreakHyphenLen(tok);
@@ -37,284 +29,35 @@ bool stripTrailingLineBreakHyphen(const std::string& tok, std::string& outStem) 
     return true;
 }
 
-bool isAbbreviationEndingAt(const std::string& s, size_t dotPos) {
-    if (dotPos == 0 || dotPos >= s.size() || s[dotPos] != '.') return false;
-    if (dotPos + 1 < s.size() && isAsciiDigit(s[dotPos - 1]) && isAsciiDigit(s[dotPos + 1])) return true;
-    // Non-final dots of ".." / "..." never split; let the final dot reach continuation/bracket checks.
-    if (dotPos + 1 < s.size() && s[dotPos + 1] == '.') return true;
-    if (s[dotPos - 1] == '.') return false;
-
-    size_t start = dotPos;
-    while (start > 0 && (isAsciiAlpha(s[start - 1]) || s[start - 1] == '.')) --start;
-    std::string tok = toLowerAscii(s.substr(start, dotPos - start));
-    if (tok.empty()) return false;
-    if (tok.find('.') != std::string::npos) return true;
-    // Number + unit at sentence end (e.g. "1.5s.", "10m.", "2x.") is NEVER a single-letter initial!
-    if (start > 0 && isAsciiDigit(s[start - 1])) return false;
-    if (tok.size() == 1 && isAsciiUpper(s[start])) return true;
-
-    static const std::set<std::string> kAbbrevs = {
-        "mr", "mrs", "ms", "dr", "prof", "sr", "jr", "st", "vs", "etc",
-        "fig", "figs", "no", "vol", "pp", "al", "inc", "ltd", "corp", "co",
-        "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec",
-        "approx", "est", "dept", "govt", "min", "max", "sec", "tel", "ext", "eg", "ie",
-        "esp", "mech", "cf", "eq", "eqs", "ch", "chap", "ref", "refs", "ed", "eds",
-        "trans", "rev", "univ", "assn", "op", "cit", "viz", "ca", "fl",
-        "tech", "phys", "chem", "biol", "math", "stat", "proc", "intl", "natl",
-        "vb", "vd", "bkz", "yy"
-    };
-    return kAbbrevs.count(tok) > 0;
-}
-
-bool isClosingQuoteOrBracketCp(uint32_t cp, uint32_t* outMatchingOpen = nullptr) {
-    uint32_t open = 0;
-    switch (cp) {
-        case '"': case '\'': case 0x00BB: case 0x201D: case 0x2019:
-            if (outMatchingOpen) *outMatchingOpen = 0;
-            return true;
-        case ')':    open = '('; break;
-        case ']':    open = '['; break;
-        case 0xFF09: open = 0xFF08; break; // （ ）
-        case 0x3011: open = 0x3010; break; // 【 】
-        case 0x300D: open = 0x300C; break; // 「 」
-        case 0x300F: open = 0x300E; break; // 『 』
-        case 0x300B: open = 0x300A; break; // 《 》
-        case 0x3009: open = 0x3008; break; // 〈 〉
-        case 0x3015: open = 0x3014; break; // 〔 〕
-        default: return false;
-    }
-    if (outMatchingOpen) *outMatchingOpen = open;
-    return true;
-}
-
-size_t skipClosingQuotesAndBrackets(const std::string& s, size_t pos) {
-    while (pos < s.size()) {
-        size_t next = pos;
-        uint32_t cp = decodeUtf8Codepoint(s, next);
-        if (!isClosingQuoteOrBracketCp(cp)) break;
-        pos = next;
-    }
-    return pos;
-}
-
-bool isNonSentenceContinuationAfterDot(const std::string& s, size_t termEndPos, size_t punctPos) {
-    const size_t afterClose = skipClosingQuotesAndBrackets(s, termEndPos);
-    const bool hadClosingWrapper = (afterClose > termEndPos);
-    if (afterClose >= s.size() || s[afterClose] != ' ') return false;
-    size_t nextPos = afterClose + 1;
-    while (nextPos < s.size() && s[nextPos] == ' ') ++nextPos;
-    if (nextPos >= s.size()) return false;
-
-    const unsigned char nb = static_cast<unsigned char>(s[nextPos]);
-    // 1) Operators / punctuation / arrows (e.g. "o. →", "cr. /", "1.35. )") never start a new sentence
-    if (nb == '/' || nb == ',' || nb == ';' || nb == ':' || nb == ')' || nb == ']' ||
-        nb == '}' || nb == '=' || nb == '+' || nb == '|') return true;
-    if (nb == 0xE2 && nextPos + 2 < s.size() &&
-        static_cast<unsigned char>(s[nextPos + 1]) == 0x86 &&
-        static_cast<unsigned char>(s[nextPos + 2]) == 0x92) return true; // →
-
-    // Extract contiguous token immediately before '.'
-    size_t pStart = punctPos;
-    while (pStart > 0 && s[pStart - 1] == '.') --pStart;
-    const size_t tokEnd = pStart;
-    while (pStart > 0 && (isAsciiAlpha(s[pStart - 1]) || isAsciiDigit(s[pStart - 1]) ||
-                          s[pStart - 1] == '_' || s[pStart - 1] == '/' || s[pStart - 1] == '\\')) {
-        --pStart;
-    }
-    const std::string prevTok = s.substr(pStart, tokEnd - pStart);
-
-    // 2) Digit after ". " (e.g. OCR-misread decimal "o. 72", "l. 35", "0. 65", "v. 2"):
-    //    only allow a sentence boundary when preceded by a real multi-letter word (e.g. "failed. 3 checks").
-    if (!hadClosingWrapper && tokEnd == punctPos && isAsciiDigit(s[nextPos])) {
-        size_t prevAlpha = 0;
-        for (char ch : prevTok) if (isAsciiAlpha(ch)) ++prevAlpha;
-        return prevAlpha < 2;
-    }
-
-    if (!isAsciiLower(s[nextPos])) return false;
-
-    size_t nwEnd = nextPos;
-    while (nwEnd < s.size() && (isAsciiAlpha(s[nwEnd]) || isAsciiDigit(s[nwEnd]) || s[nwEnd] == '_')) ++nwEnd;
-    const std::string nextWord = s.substr(nextPos, nwEnd - nextPos);
-    if (nextWord.empty()) return false;
-
-    // 3) Known file extensions or TLDs after an OCR-split dot (e.g. "config. json", "ai_pipeline. cpp")
-    static const std::set<std::string> kSplitExts = {
-        "cpp", "hpp", "cc", "hh", "h", "c", "mm", "m", "py", "js", "ts", "tsx", "jsx",
-        "json", "xml", "yaml", "yml", "toml", "ini", "md", "txt", "log", "exe", "dll",
-        "so", "dylib", "png", "jpg", "jpeg", "wav", "pdf", "html", "css", "sh", "ps1",
-        "bat", "inc", "hdict", "gguf", "com", "org", "net", "io", "dev", "ai", "gov", "edu"
-    };
-    if (!hadClosingWrapper && tokEnd == punctPos && kSplitExts.count(nextWord) > 0) return true;
-
-    // 4) Code/member identifier before '.' followed by lowercase continuation (e.g. "cr. truncated", "aiRes. ok")
-    if (!hadClosingWrapper && tokEnd == punctPos && !prevTok.empty()) {
-        bool hasCodeCue = false;
-        for (size_t k = 0; k < prevTok.size(); ++k) {
-            char ch = prevTok[k];
-            if (ch == '_' || ch == '/' || ch == '\\') { hasCodeCue = true; break; }
-            if (k > 0 && isAsciiLower(prevTok[k - 1]) && isAsciiUpper(ch)) { hasCodeCue = true; break; }
-        }
-        if (hasCodeCue) return true;
-
-        if (prevTok.size() <= 2) {
-            std::string lo = toLowerAscii(prevTok);
-            static const std::set<std::string> kShortWords = {
-                "a", "i", "it", "up", "in", "on", "to", "so", "no", "me", "us", "go",
-                "do", "be", "he", "we", "by", "at", "or", "of", "as", "is", "am", "an", "my", "ok"
-            };
-            if (kShortWords.count(lo) == 0) return true;
-        }
-    }
-
-    // 5) Normally-capitalized Latin prose does not start a new sentence with a lowercase word
-    //    (including after an inline parenthetical like "In Physics (esp. in fluid mech.) we're trying...").
-    if (nextWord.size() >= 2 && isAsciiUpper(nextWord[1])) return false;
-    size_t clauseStart = afterClose;
-    int groupDepth = 0;
-    while (clauseStart > 0) {
-        char ch = s[clauseStart - 1];
-        if (ch == ')' || ch == ']') {
-            ++groupDepth;
-            --clauseStart;
-            continue;
-        }
-        if ((ch == '(' || ch == '[') && groupDepth > 0) {
-            --groupDepth;
-            --clauseStart;
-            continue;
-        }
-        if (groupDepth == 0) {
-            if (ch == '!' || ch == '?' || ch == '\n') break;
-            if (ch == '.' && clauseStart - 1 < punctPos &&
-                !(punctPos >= clauseStart && s[clauseStart] == '.') &&
-                !isAbbreviationEndingAt(s, clauseStart - 1)) {
-                size_t closeCheck = skipClosingQuotesAndBrackets(s, clauseStart);
-                if (closeCheck < punctPos && closeCheck < s.size() && s[closeCheck] == ' ') break;
-            }
-        }
-        --clauseStart;
-    }
-    for (size_t k = clauseStart; k < punctPos; ) {
-        uint32_t cp = decodeUtf8Codepoint(s, k);
-        if (isLatinLetterCp(cp)) return isUnicodeUpperCp(cp);
-    }
-    return false;
-}
-
-bool isInsideInlineBrackets(const std::string& s, size_t idx) {
-    if (idx >= s.size()) return false;
-    // Period directly before closing ')' / ']' (e.g. "(Second sentence.) Third.") is a valid boundary.
-    if (idx + 1 < s.size() && (s[idx + 1] == ')' || s[idx + 1] == ']')) return false;
-
-    std::vector<std::pair<uint32_t, size_t>> stack;
-    for (size_t pos = 0; pos < idx; ) {
-        size_t b0 = pos;
-        uint32_t cp = decodeUtf8Codepoint(s, pos);
-        if (cp == '(' || cp == '[' || cp == 0xFF08 || cp == 0x3010) {
-            stack.push_back({ cp, b0 });
-        } else if (!stack.empty()) {
-            uint32_t top = stack.back().first;
-            if ((cp == ')' && top == '(') || (cp == ']' && top == '[') ||
-                (cp == 0xFF09 && top == 0xFF08) || (cp == 0x3011 && top == 0x3010)) {
-                stack.pop_back();
-            }
-        }
-    }
-    if (stack.empty()) return false;
-
-    const uint32_t openCp = stack.back().first;
-    const uint32_t closeCp = (openCp == '(') ? ')' : (openCp == '[') ? ']' : (openCp == 0xFF08 ? 0xFF09u : 0x3011u);
-    const size_t openPos = stack.back().second;
-
-    // Inline parenthetical: preceded by non-terminal prose words (e.g. "retry (cr. truncated / salvaged JSON)").
-    size_t p = openPos;
-    while (p > 0 && (s[p - 1] == ' ' || s[p - 1] == '\t')) --p;
-    if (p == 0) return false;
-    char prev = s[p - 1];
-    if (prev == '.' || prev == '!' || prev == '?' || prev == '\n') return false;
-
-    // If a matching closer exists later, never cleave the parenthetical; even if OCR dropped/misread the closer,
-    // never terminate within 32 bytes of opening an inline '(' (e.g. "ratio ( o. 72 ...").
-    int depth = 1;
-    for (size_t pos = idx + 1; pos < s.size(); ) {
-        uint32_t cp = decodeUtf8Codepoint(s, pos);
-        if (cp == openCp) ++depth;
-        else if (cp == closeCp && --depth == 0) return true;
-    }
-    return (idx - openPos) <= 32;
-}
-
-size_t sentenceTerminatorLen(const std::string& s, size_t idx) {
-    if (idx >= s.size()) return 0;
-    unsigned char b0 = static_cast<unsigned char>(s[idx]);
-    if (b0 == 0xE3 && idx + 2 < s.size() &&
-        static_cast<unsigned char>(s[idx + 1]) == 0x80 &&
-        static_cast<unsigned char>(s[idx + 2]) == 0x82) return 3;
-    if (b0 == 0xEF && idx + 2 < s.size() && static_cast<unsigned char>(s[idx + 1]) == 0xBC) {
-        unsigned char b2 = static_cast<unsigned char>(s[idx + 2]);
-        if (b2 == 0x81 || b2 == 0x9F) return 3;
-    }
-    if (b0 == 0xE2 && idx + 2 < s.size() &&
-        static_cast<unsigned char>(s[idx + 1]) == 0x80 &&
-        static_cast<unsigned char>(s[idx + 2]) == 0xA6) { // … (Unicode ellipsis)
-        if (idx + 3 < s.size() && s[idx + 3] == '\xE2' && idx + 5 < s.size() &&
-            static_cast<unsigned char>(s[idx + 4]) == 0x80 &&
-            static_cast<unsigned char>(s[idx + 5]) == 0xA6) return 0;
-        if (idx + 3 < s.size()) {
-            unsigned char next = static_cast<unsigned char>(s[idx + 3]);
-            if (next != ' ' && next != '"' && next != '\'' && next != ')' &&
-                next != ']' && next != '\n' && next < 0x80) return 0;
-        }
-        if (isNonSentenceContinuationAfterDot(s, idx + 3, idx)) return 0;
-        if (isInsideInlineBrackets(s, idx)) return 0;
-        return 3;
-    }
-    if (b0 == 0xD8 && idx + 1 < s.size() && static_cast<unsigned char>(s[idx + 1]) == 0x9F) return 2;
-
-    char c = s[idx];
-    if (c == '!' || c == '?') {
-        if (idx + 1 >= s.size()) return 1;
-        unsigned char next = static_cast<unsigned char>(s[idx + 1]);
-        return (next == ' ' || next == '"' || next == '\'' || next == ')' || next == ']' || next >= 0x80) ? 1 : 0;
-    }
-    if (c == '.') {
-        if (isAbbreviationEndingAt(s, idx)) return 0;
-        if (idx + 1 < s.size()) {
-            unsigned char next = static_cast<unsigned char>(s[idx + 1]);
-            if (next != ' ' && next != '"' && next != '\'' && next != ')' &&
-                next != ']' && next != '\n' && next < 0x80) return 0;
-        }
-        if (isNonSentenceContinuationAfterDot(s, idx + 1, idx)) return 0;
-        if (isInsideInlineBrackets(s, idx)) return 0;
-        return 1;
-    }
-    return 0;
-}
-
 bool linesHorizontallyCompatible(const RectI& a, const RectI& b, int avgLineH) {
-    int overlapL = std::max(a.left, b.left), overlapR = std::min(a.right, b.right);
+    const int overlapL = std::max(a.left, b.left);
+    const int overlapR = std::min(a.right, b.right);
     if (overlapR > overlapL) {
-        int minW = std::max(1, std::min(a.width(), b.width()));
+        const int minW = std::max(1, std::min(a.width(), b.width()));
         if ((overlapR - overlapL) >= minW * 0.25 || std::abs(a.left - b.left) <= avgLineH * 3) return true;
+        const int cA = (a.left + a.right) / 2;
+        const int cB = (b.left + b.right) / 2;
+        return std::abs(cA - cB) <= std::max(a.width(), b.width()) / 2 + avgLineH;
     }
-    int cA = (a.left + a.right) / 2, cB = (b.left + b.right) / 2;
-    return std::abs(cA - cB) <= std::max(a.width(), b.width()) / 2 + avgLineH;
+    return (overlapL - overlapR) <= static_cast<int>(std::lround(avgLineH * 1.2));
 }
 
 bool shouldInsertSpaceBetween(const std::string& prevText, const std::string& nextText,
                               bool sameLine, const RectI* prevRect, const RectI* nextRect, int lineH) {
     if (prevText.empty() || nextText.empty()) return false;
     uint32_t prevCp = lastCodepoint(prevText), nextCp = firstCodepoint(nextText);
-    bool prevUnspaced = isCjkIdeographCp(prevCp) || isKanaCp(prevCp) || isUnspacedBrahmicCp(prevCp);
-    bool nextUnspaced = isCjkIdeographCp(nextCp) || isKanaCp(nextCp) || isUnspacedBrahmicCp(nextCp);
+    const bool prevUnspaced = isUnspacedScriptCp(prevCp);
+    const bool nextUnspaced = isUnspacedScriptCp(nextCp);
     if (isCjkOrFullwidthPunct(prevCp) || isCjkOrFullwidthPunct(nextCp)) return false;
     if (prevUnspaced && nextUnspaced) return false;
-    if ((prevUnspaced || isHangulCp(prevCp)) != (nextUnspaced || isHangulCp(nextCp))) {
+    if (prevUnspaced != nextUnspaced) {
         return sameLine && prevRect && nextRect &&
                (nextRect->left - prevRect->right) >= std::max(4, static_cast<int>(std::round(lineH * 0.26)));
     }
-    // Rejoin tightly touching OCR-split dotted identifiers/filenames (e.g. "(cr." + "truncated", "config." + "json")
+    if (isHangulCp(prevCp) != isHangulCp(nextCp)) {
+        if (!sameLine || !prevRect || !nextRect) return true;
+        return (nextRect->left - prevRect->right) >= std::max(4, static_cast<int>(std::round(lineH * 0.26)));
+    }
     if (sameLine && prevRect && nextRect && prevText.size() >= 2 && prevText.back() == '.') {
         const char beforeDot = prevText[prevText.size() - 2];
         const char nextFirst = nextText.front();
@@ -326,6 +69,36 @@ bool shouldInsertSpaceBetween(const std::string& prevText, const std::string& ne
         }
     }
     return true;
+}
+
+bool lineHasMathOrEastAsianGlyphs(const OcrLineBox& lb) {
+    for (const auto& w : lb.words) {
+        for (size_t pos = 0; pos < w.text.size(); ) {
+            uint32_t cp = decodeUtf8Codepoint(w.text, pos);
+            if (cp == '=' || cp == '+' || cp == '<' || cp == '>' || cp == '^' ||
+                (cp >= 0x2200 && cp <= 0x22FF) || isGreekCp(cp) || isEastAsianWideCp(cp)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool lineIsCompactXHeightOnly(const OcrLineBox& lb) {
+    bool hasLetter = false;
+    for (const auto& w : lb.words) {
+        for (size_t pos = 0; pos < w.text.size(); ) {
+            uint32_t cp = decodeUtf8Codepoint(w.text, pos);
+            if (isUnicodeLetterCp(cp)) hasLetter = true;
+            if (isEastAsianWideCp(cp) || isUnicodeUpperCp(cp) ||
+                (cp >= '0' && cp <= '9') || cp == '(' || cp == ')' || cp == '[' || cp == ']' ||
+                cp == 'b' || cp == 'd' || cp == 'f' || cp == 'h' || cp == 'k' || cp == 'l' || cp == 't' ||
+                cp == 'g' || cp == 'j' || cp == 'p' || cp == 'q' || cp == 'y') {
+                return false;
+            }
+        }
+    }
+    return hasLetter;
 }
 
 bool lineHasMathGlyphs(const OcrLineBox& lb) {
@@ -353,8 +126,16 @@ bool lineLooksLikeShortUiMenuItem(const OcrLineBox& lb) {
     std::string joined = joinLineWords(lb);
     if (joined.empty()) return false;
     if (isUnspacedDominantUtf8(joined)) {
-        if (countUtf8Codepoints(joined) > 5) return false;
-        for (size_t k = 0; k < joined.size(); ++k) if (sentenceTerminatorLen(joined, k) > 0) return false;
+        std::string compact;
+        for (const auto& w : lb.words) compact += w.text;
+        if (countUtf8Codepoints(compact) > 5) return false;
+        for (size_t k = 0; k < compact.size(); ++k) {
+            if (sentenceTerminatorLen(compact, k) > 0) return false;
+        }
+        for (size_t pos = 0; pos < compact.size(); ) {
+            uint32_t cp = decodeUtf8Codepoint(compact, pos);
+            if (cp == 0x3001 || cp == 0xFF0C) return false;
+        }
         return true;
     }
     if (joined.size() > 28 || trailingLineBreakHyphenLen(lb.words.back().text) > 0) return false;
@@ -364,8 +145,6 @@ bool lineLooksLikeShortUiMenuItem(const OcrLineBox& lb) {
            isUnicodeUpperCp(firstCodepoint(lb.words.back().text));
 }
 
-// Language-agnostic structural separator for non-prose counter/metadata rows
-// (e.g. numeric/icon counter bars "12 45 890 15K" or "@handle · 3h" middle-dot metadata bars).
 bool lineIsStructuralCounterOrTagBar(const OcrLineBox& lb) {
     if (lb.words.empty() || lineHasMathGlyphs(lb)) return false;
     int multiLetterWords = 0;
@@ -421,7 +200,6 @@ bool lineStartsWithListBullet(const OcrLineBox& lb) {
         fcp == 0x25CF || fcp == 0x2023 || fcp == 0x2043) {
         return true;
     }
-    // Numbered list marker: "1.", "2.", "1)", "(1)"
     if (lb.words.size() >= 2 && w0.size() >= 2 && w0.size() <= 4) {
         if (w0.front() == '(' && w0.back() == ')' && w0.size() >= 3) {
             bool allDig = true;
@@ -439,202 +217,200 @@ bool lineStartsWithListBullet(const OcrLineBox& lb) {
     return false;
 }
 
-} // namespace
+int lowerTertileInt(std::vector<int> v) {
+    if (v.empty()) return -1;
+    std::sort(v.begin(), v.end());
+    return v[(v.size() - 1) / 3];
+}
 
-bool textLooksLikeSentenceContext(const std::string& sentence, const std::string& word, bool checkOcrGarbled) {
-    std::string trimmed = trimAscii(sentence);
-    if (trimmed.empty() || (checkOcrGarbled && looksLikeGarbledOcrText(trimmed))) return false;
-
-    std::string cleanSent = stripOuterForCompare(trimmed);
-    std::string cleanWord = stripOuterForCompare(trimAscii(word));
-    if (cleanSent.empty()) return false;
-    if (!cleanWord.empty()) {
-        const bool trMode = hasTurkishSpecificChars(cleanSent) || hasTurkishSpecificChars(cleanWord);
-        if (toLowerUtf8(cleanSent, trMode) == toLowerUtf8(cleanWord, trMode)) return false;
-    }
-
-    bool hasCodeMathOp = false;
-    bool hasParenPair = (trimmed.find('(') != std::string::npos && trimmed.find(')') != std::string::npos);
-    for (size_t pos = 0; pos < trimmed.size(); ) {
-        uint32_t cp = decodeUtf8Codepoint(trimmed, pos);
-        if (cp == '=' || cp == ';' || isMathOperatorOrNotationCp(cp)) { hasCodeMathOp = true; break; }
-    }
-    if (hasCodeMathOp && (trimmed.size() >= 8 || hasParenPair)) return true;
-
-    auto countBaseWordCps = [](const std::string& str) {
-        size_t n = 0;
-        for (size_t p = 0; p < str.size(); ) {
-            uint32_t cp = decodeUtf8Codepoint(str, p);
-            if ((isUnicodeLetterCp(cp) && !isUnicodeCombiningMarkCp(cp)) ||
-                (cp < 0x80 && isAsciiDigit(static_cast<char>(cp)))) {
-                ++n;
+// Position-invariant paragraph clustering: partitions lines into symmetric mutual-column chains
+// and links adjacent lines by symmetric height, pitch, and vertical-gap invariants so hovering
+// ANY line or character inside a paragraph produces the exact same line cluster.
+std::vector<int> buildPositionInvariantParagraphCluster(const std::vector<OcrLineBox>& lines, int bestLine) {
+    const std::vector<int> fullOrder = sortOcrLineIndicesByReadingOrder(lines);
+    std::vector<int> order;
+    order.reserve(fullOrder.size());
+    int bestOrdIdx = -1;
+    for (int li : fullOrder) {
+        if (li != bestLine) {
+            if (lines[li].words.empty() || isGarbledOcrLine(lines[li]) || isFuriganaAnnotationLine(lines, li)) {
+                continue;
             }
+        } else if (isGarbledOcrLine(lines[li])) {
+            return { bestLine };
         }
-        return n;
-    };
-
-    if (isUnspacedDominantUtf8(cleanSent)) {
-        bool hasSentPunct = false;
-        for (size_t pos = 0; pos < trimmed.size(); ) {
-            uint32_t cp = decodeUtf8Codepoint(trimmed, pos);
-            if (cp == 0x3002 || cp == 0xFF01 || cp == 0xFF1F || cp == 0xFF0C || cp == 0xFF1B ||
-                cp == '.' || cp == '!' || cp == '?' || cp == ',') hasSentPunct = true;
-        }
-        const size_t sentCps = countBaseWordCps(cleanSent);
-        const size_t wordCps = countBaseWordCps(cleanWord);
-        if (hasSentPunct && sentCps >= 5) return true;
-        return sentCps >= 6 && sentCps >= wordCps + 3;
+        if (li == bestLine) bestOrdIdx = static_cast<int>(order.size());
+        order.push_back(li);
     }
+    if (bestOrdIdx < 0) return { bestLine };
 
-    std::vector<std::string> toks;
-    for (size_t i = 0; i < trimmed.size(); ) {
-        while (i < trimmed.size() && static_cast<unsigned char>(trimmed[i]) <= 0x20) ++i;
-        if (i >= trimmed.size()) break;
-        size_t s = i;
-        while (i < trimmed.size() && static_cast<unsigned char>(trimmed[i]) > 0x20) ++i;
-        toks.push_back(trimmed.substr(s, i - s));
-    }
-    if (toks.size() <= 1) return false;
+    const int m = static_cast<int>(order.size());
+    std::vector<int> nextInCol(static_cast<size_t>(m), -1);
+    std::vector<int> prevInCol(static_cast<size_t>(m), -1);
 
-    bool hasEndPunct = false;
-    bool hasEllipsisEnd = false;
-    size_t endIdx = trimmed.size();
-    while (endIdx > 0 && (trimmed[endIdx - 1] == '"' || trimmed[endIdx - 1] == '\'' ||
-                          trimmed[endIdx - 1] == ')' || trimmed[endIdx - 1] == ']')) --endIdx;
-    if (endIdx > 0) {
-        if (endIdx >= 2 && static_cast<unsigned char>(trimmed[endIdx - 2]) == 0xD8 &&
-            static_cast<unsigned char>(trimmed[endIdx - 1]) == 0x9F) {
-            hasEndPunct = true;
-        } else if (trimmed[endIdx - 1] == '!' || trimmed[endIdx - 1] == '?') {
-            hasEndPunct = true;
-        } else if (endIdx >= 3 &&
-                   static_cast<unsigned char>(trimmed[endIdx - 3]) == 0xE2 &&
-                   static_cast<unsigned char>(trimmed[endIdx - 2]) == 0x80 &&
-                   static_cast<unsigned char>(trimmed[endIdx - 1]) == 0xA6) {
-            hasEllipsisEnd = true;
-        } else if (trimmed[endIdx - 1] == '.') {
-            if (endIdx >= 2 && trimmed[endIdx - 2] == '.') hasEllipsisEnd = true;
-            else if (!isAbbreviationEndingAt(trimmed, endIdx - 1)) hasEndPunct = true;
+    for (int pi = 0; pi < m; ++pi) {
+        const RectI& ru = lines[order[static_cast<size_t>(pi)]].screenRect;
+        const int hu = std::max(10, ru.height());
+        for (int pj = pi + 1; pj < m; ++pj) {
+            const RectI& rv = lines[order[static_cast<size_t>(pj)]].screenRect;
+            const int refH = std::max(hu, std::max(10, rv.height()));
+            const int vgap = rv.top - ru.bottom;
+            if (vgap > refH * 3) break;
+            if (!linesHorizontallyCompatible(ru, rv, refH)) continue;
+            if (vgap < -static_cast<int>(refH * 0.30)) continue;
+            nextInCol[static_cast<size_t>(pi)] = pj;
+            break;
         }
     }
-
-    bool hasClausePunct = false;
-    for (size_t i = 0; i < trimmed.size(); ++i) {
-        if (trimmed[i] == ',' || trimmed[i] == ';' ||
-            (trimmed[i] == ':' && i + 1 < trimmed.size() && trimmed[i + 1] == ' ')) {
-            hasClausePunct = true;
+    for (int pj = m - 1; pj >= 0; --pj) {
+        const RectI& rv = lines[order[static_cast<size_t>(pj)]].screenRect;
+        const int hv = std::max(10, rv.height());
+        for (int pi = pj - 1; pi >= 0; --pi) {
+            const RectI& ru = lines[order[static_cast<size_t>(pi)]].screenRect;
+            const int refH = std::max(hv, std::max(10, ru.height()));
+            const int vgap = rv.top - ru.bottom;
+            if (vgap > refH * 3) break;
+            if (!linesHorizontallyCompatible(ru, rv, refH)) continue;
+            if (vgap < -static_cast<int>(refH * 0.30)) continue;
+            prevInCol[static_cast<size_t>(pj)] = pi;
             break;
         }
     }
 
-    int casedWords = 0, titleCaseWords = 0, lowerStartWords = 0;
-    for (const auto& t : toks) {
-        std::string cl = stripOuterForCompare(t);
-        if (cl.empty()) continue;
-        size_t p = 0;
-        uint32_t fcp = decodeUtf8Codepoint(cl, p);
-        if (isLatinLetterCp(fcp) || isCyrillicCp(fcp) || isGreekCp(fcp)) {
-            ++casedWords;
-            if (isUnicodeUpperCp(fcp)) {
-                bool hasLowerRest = false;
-                while (p < cl.size()) {
-                    uint32_t rcp = decodeUtf8Codepoint(cl, p);
-                    if ((isLatinLetterCp(rcp) || isCyrillicCp(rcp) || isGreekCp(rcp)) && !isUnicodeUpperCp(rcp)) {
-                        hasLowerRest = true;
-                        break;
-                    }
-                }
-                if (hasLowerRest) ++titleCaseWords;
-            } else {
-                ++lowerStartWords;
+    // Extract the maximal mutual column chain `{chain[0], ..., chain[k-1]}` containing `bestOrdIdx`
+    std::vector<int> chain{ bestOrdIdx };
+    for (int cur = bestOrdIdx; ;) {
+        const int prv = prevInCol[static_cast<size_t>(cur)];
+        if (prv < 0 || nextInCol[static_cast<size_t>(prv)] != cur) break;
+        chain.insert(chain.begin(), prv);
+        cur = prv;
+    }
+    for (int cur = bestOrdIdx; ;) {
+        const int nxt = nextInCol[static_cast<size_t>(cur)];
+        if (nxt < 0 || prevInCol[static_cast<size_t>(nxt)] != cur) break;
+        chain.push_back(nxt);
+        cur = nxt;
+    }
+
+    int bestChainPos = 0;
+    for (int ci = 0; ci < static_cast<int>(chain.size()); ++ci) {
+        if (chain[static_cast<size_t>(ci)] == bestOrdIdx) { bestChainPos = ci; break; }
+    }
+
+    auto pairHeightCompatible = [&](int u, int v, bool& outFlex) -> bool {
+        const int hu = std::max(8, lines[u].screenRect.height());
+        const int hv = std::max(8, lines[v].screenRect.height());
+        const int minH = std::min(hu, hv);
+        const int maxH = std::max(hu, hv);
+        outFlex = lineHasMathOrEastAsianGlyphs(lines[u]) || lineHasMathOrEastAsianGlyphs(lines[v]) ||
+                  lineIsCompactXHeightOnly(lines[u]) || lineIsCompactXHeightOnly(lines[v]);
+        return maxH <= static_cast<int>(std::lround(minH * (outFlex ? 2.35 : 1.62)));
+    };
+
+    std::vector<int> vgaps, pitches;
+    bool allShortMenu = true;
+    int nonCounterCount = 0;
+    for (size_t ci = 0; ci < chain.size(); ++ci) {
+        const int li = order[static_cast<size_t>(chain[ci])];
+        if (!lineIsStructuralCounterOrTagBar(lines[li])) {
+            ++nonCounterCount;
+            if (!lineLooksLikeShortUiMenuItem(lines[li])) allShortMenu = false;
+        }
+        if (ci + 1 < chain.size()) {
+            const int u = order[static_cast<size_t>(chain[ci])];
+            const int v = order[static_cast<size_t>(chain[ci + 1])];
+            if (lineIsStructuralCounterOrTagBar(lines[u]) || lineIsStructuralCounterOrTagBar(lines[v])) continue;
+            bool dummyFlex = false;
+            if (!pairHeightCompatible(u, v, dummyFlex)) continue;
+            const RectI& ru = lines[u].screenRect;
+            const RectI& rv = lines[v].screenRect;
+            const int refH = std::max({ 10, ru.height(), rv.height() });
+            const int vg = rv.top - ru.bottom;
+            if (vg >= 0 && vg <= static_cast<int>(std::lround(refH * 1.75))) {
+                vgaps.push_back(vg);
+                pitches.push_back(((rv.top + rv.bottom) - (ru.top + ru.bottom)) / 2);
             }
         }
     }
-    const bool isProseEllipsis = hasEllipsisEnd && casedWords > 0 && lowerStartWords >= 1;
-    if (toks.size() == 2) return hasEndPunct || (isProseEllipsis && toks[0].size() <= 4);
-    if (toks.size() == 3) return hasEndPunct || hasClausePunct || isProseEllipsis;
-    if (!hasEndPunct && !hasClausePunct && casedWords >= 4 && titleCaseWords == casedWords) return false;
-    return true;
+    if (allShortMenu && nonCounterCount >= 2) {
+        return { bestLine };
+    }
+
+    const int baseVgap = lowerTertileInt(vgaps);
+    const int basePitch = lowerTertileInt(pitches);
+
+    auto canLink = [&](int u, int v) -> bool {
+        if (lineIsStructuralCounterOrTagBar(lines[u]) || lineIsStructuralCounterOrTagBar(lines[v])) return false;
+        if (lineStartsWithListBullet(lines[v])) return false;
+
+        bool flex = false;
+        if (!pairHeightCompatible(u, v, flex)) return false;
+
+        const RectI& ru = lines[u].screenRect;
+        const RectI& rv = lines[v].screenRect;
+        const int hu = std::max(8, ru.height());
+        const int hv = std::max(8, rv.height());
+        const int refH = std::max(10, std::max(hu, hv));
+        const int vgap = rv.top - ru.bottom;
+        if (vgap > static_cast<int>(std::lround(refH * 1.75))) return false;
+        if (baseVgap >= 0) {
+            const bool vgapOk = vgap <= std::max(static_cast<int>(std::lround(refH * 0.52)),
+                                                 static_cast<int>(std::lround(baseVgap * 1.85)) + 4);
+            // Center-to-center pitch rescues mixed Kanji/Hiragana or CJK/x-height lines whose tight ink boxes
+            // vary in height (`hu != hv` or `flex` unspaced scripts) while sharing a uniform baseline pitch.
+            const int pitch = ((rv.top + rv.bottom) - (ru.top + ru.bottom)) / 2;
+            const bool hasInkHeightJitter = flex && (std::abs(hu - hv) >= 3 || isUnspacedDominantUtf8(joinLineWords(lines[u])));
+            const bool pitchOk = hasInkHeightJitter && (basePitch > 0) &&
+                                 (pitch <= static_cast<int>(std::lround(basePitch * 1.28)) + 3);
+            if (!vgapOk && !pitchOk) return false;
+        }
+        return true;
+    };
+
+    int cL = bestChainPos;
+    while (cL > 0 && (bestChainPos - cL) < 12) {
+        const int u = order[static_cast<size_t>(chain[static_cast<size_t>(cL - 1)])];
+        const int v = order[static_cast<size_t>(chain[static_cast<size_t>(cL)])];
+        if (!canLink(u, v)) break;
+        --cL;
+    }
+    int cR = bestChainPos;
+    while (cR + 1 < static_cast<int>(chain.size()) && (cR - bestChainPos) < 12) {
+        const int u = order[static_cast<size_t>(chain[static_cast<size_t>(cR)])];
+        const int v = order[static_cast<size_t>(chain[static_cast<size_t>(cR + 1)])];
+        if (!canLink(u, v)) break;
+        ++cR;
+    }
+
+    std::vector<int> cluster;
+    cluster.reserve(static_cast<size_t>(cR - cL + 1));
+    for (int ci = cL; ci <= cR; ++ci) {
+        cluster.push_back(order[static_cast<size_t>(chain[static_cast<size_t>(ci)])]);
+    }
+    return cluster;
 }
+
+} // namespace
 
 namespace ocr_detail {
 
 void extractParagraphAndSentence(const std::vector<OcrLineBox>& lines,
                                  int bestLine, int bestWord, int cjkSpanStart, int cjkSpanEnd,
-                                 bool groupedCjk, int cursorX, int cursorY,
+                                 bool groupedCjk, size_t targetByteHintInStartBox,
+                                 int cursorX, int cursorY,
                                  const WordExistsFn& isKnownWord, OcrHit& hit) {
-    std::vector<int> order = sortOcrLineIndicesByReadingOrder(lines);
-
-    int bestPos = 0;
-    for (int i = 0; i < static_cast<int>(order.size()); ++i) if (order[i] == bestLine) { bestPos = i; break; }
-
+    const std::vector<int> cluster = buildPositionInvariantParagraphCluster(lines, bestLine);
     const int baseH = std::max(10, lines[bestLine].screenRect.height());
+
     RectI paraBounds = lines[bestLine].screenRect;
-    std::vector<int> cluster{ bestLine };
-    const bool baseIsMath = lineHasMathGlyphs(lines[bestLine]);
-    const bool baseIsShortMenu = lineLooksLikeShortUiMenuItem(lines[bestLine]);
-    const bool baseStartsBullet = lineStartsWithListBullet(lines[bestLine]);
-
-    // Estimate the paragraph's tight intra-line spacing from the nearest compatible line directly
-    // above or below `bestLine` so a sudden paragraph/header/footer gap jump stops expansion cleanly.
-    int localLineGap = -1;
-    for (int dir : { -1, +1 }) {
-        for (int i = bestPos + dir; i >= 0 && i < static_cast<int>(order.size()); i += dir) {
-            int idx = order[i];
-            const RectI& r = lines[idx].screenRect;
-            int vgap = (dir < 0) ? (lines[bestLine].screenRect.top - r.bottom)
-                                 : (r.top - lines[bestLine].screenRect.bottom);
-            if (vgap < -static_cast<int>(baseH * 0.30)) continue;
-            if (vgap > static_cast<int>(baseH * 0.65)) break;
-            double ratio = static_cast<double>(std::max(8, r.height())) / baseH;
-            bool mathPair = baseIsMath || lineHasMathGlyphs(lines[idx]);
-            if (ratio < (mathPair ? 0.52 : 0.62) || ratio > (mathPair ? 1.90 : 1.48)) continue;
-            if (!linesHorizontallyCompatible(paraBounds, r, baseH)) continue;
-            if (isGarbledOcrLine(lines[idx]) || lineIsStructuralCounterOrTagBar(lines[idx])) break;
-            if (dir > 0 && lineStartsWithListBullet(lines[idx])) break;
-            if (dir < 0 && baseStartsBullet) break;
-            if (vgap >= 0 && (localLineGap < 0 || vgap < localLineGap)) localLineGap = vgap;
-            break;
-        }
+    for (int idx : cluster) {
+        const RectI& r = lines[idx].screenRect;
+        if (r.empty()) continue;
+        paraBounds.left = std::min(paraBounds.left, r.left);
+        paraBounds.top = std::min(paraBounds.top, r.top);
+        paraBounds.right = std::max(paraBounds.right, r.right);
+        paraBounds.bottom = std::max(paraBounds.bottom, r.bottom);
     }
-
-    auto expandDir = [&](int step, size_t maxCluster) {
-        if (step < 0 && baseStartsBullet) return;
-        RectI anchor = lines[bestLine].screenRect;
-        for (int i = bestPos + step; i >= 0 && i < static_cast<int>(order.size()); i += step) {
-            int idx = order[i];
-            const RectI& r = lines[idx].screenRect;
-            double ratio = static_cast<double>(std::max(8, r.height())) / baseH;
-            bool mathPair = baseIsMath || lineHasMathGlyphs(lines[idx]);
-            if (ratio < (mathPair ? 0.52 : 0.62) || ratio > (mathPair ? 1.90 : 1.48)) continue;
-
-            int vgap = (step < 0) ? (anchor.top - r.bottom) : (r.top - anchor.bottom);
-            const int maxVgap = static_cast<int>(baseH * (mathPair ? 1.25 : 1.05));
-            if (vgap > maxVgap) break;
-            if (vgap < -static_cast<int>(baseH * 0.30)) continue;
-            if (!linesHorizontallyCompatible(paraBounds, r, baseH)) continue;
-            if (!mathPair && localLineGap >= 0 &&
-                vgap > std::max(static_cast<int>(baseH * 0.72), localLineGap * 2 + 4)) {
-                break;
-            }
-            if (isGarbledOcrLine(lines[idx])) break;
-            if (lineIsStructuralCounterOrTagBar(lines[idx])) break;
-            if (baseIsShortMenu && vgap >= static_cast<int>(baseH * 0.35) && lineLooksLikeShortUiMenuItem(lines[idx])) break;
-
-            const bool curStartsBullet = lineStartsWithListBullet(lines[idx]);
-            if (step > 0 && curStartsBullet) break;
-
-            if (step < 0) { cluster.insert(cluster.begin(), idx); paraBounds.top = std::min(paraBounds.top, r.top); }
-            else          { cluster.push_back(idx);               paraBounds.bottom = std::max(paraBounds.bottom, r.bottom); }
-            paraBounds.left = std::min(paraBounds.left, r.left);
-            paraBounds.right = std::max(paraBounds.right, r.right);
-            anchor = r;
-            if (step < 0 && curStartsBullet) break;
-            if (cluster.size() >= maxCluster) break;
-        }
-    };
-    expandDir(-1, 10);
-    expandDir(+1, 14);
     hit.paragraphRect = paraBounds;
 
     struct LineJoin {
@@ -695,10 +471,27 @@ void extractParagraphAndSentence(const std::vector<OcrLineBox>& lines,
     struct LineBreakMark { size_t pos; bool replacesSpace; };
     std::vector<LineBreakMark> lineBreakMarks;
 
-    auto setTargetSpan = [&](size_t baseOff, const std::string& container) {
-        size_t sub = container.find(hit.word);
-        if (sub != std::string::npos) { targetStart = baseOff + sub; targetLen = hit.word.size(); }
-        else { targetStart = baseOff; targetLen = container.size(); }
+    auto setTargetSpanNearHint = [&](size_t baseOff, const std::string& container, size_t hintInContainer) {
+        if (!hit.word.empty()) {
+            size_t bestSub = std::string::npos;
+            size_t bestDist = std::numeric_limits<size_t>::max();
+            size_t pos = 0;
+            while ((pos = container.find(hit.word, pos)) != std::string::npos) {
+                const size_t d = (pos >= hintInContainer) ? (pos - hintInContainer) : (hintInContainer - pos);
+                if (d < bestDist) {
+                    bestDist = d;
+                    bestSub = pos;
+                }
+                pos += 1;
+            }
+            if (bestSub != std::string::npos) {
+                targetStart = baseOff + bestSub;
+                targetLen = hit.word.size();
+                return;
+            }
+        }
+        targetStart = baseOff;
+        targetLen = container.size();
     };
 
     for (size_t ci = 0; ci < cluster.size(); ++ci) {
@@ -712,21 +505,27 @@ void extractParagraphAndSentence(const std::vector<OcrLineBox>& lines,
         for (int wi = 0; wi < static_cast<int>(line.words.size()); ++wi) {
             if (nextJoins && wi == joins[ci + 1].standaloneHyphenIdx) continue;
             if (curJoinsFromPrev && wi == 0) {
+                const size_t rightPartOffset = paragraph.size() -
+                    (joinedTokStart != std::string::npos ? joinedTokStart : paragraph.size());
                 if (joins[ci].keepHyphen) paragraph.push_back('-');
                 paragraph += line.words[0].text;
                 lastEmittedText = line.words[0].text; lastEmittedRect = line.words[0].screenRect;
                 lastEmittedLine = li; lastWasDecimalDot = false;
-                if (li == bestLine && wi == bestWord) joinedContainsTarget = true;
+                const bool targetWasOnRight = (li == bestLine && wi == bestWord);
+                if (targetWasOnRight) joinedContainsTarget = true;
                 if (joinedContainsTarget && joinedTokStart != std::string::npos) {
                     std::string combinedRaw = paragraph.substr(joinedTokStart);
+                    const size_t hint = targetWasOnRight
+                        ? (rightPartOffset + (joins[ci].keepHyphen ? 1 : 0) + targetByteHintInStartBox)
+                        : targetByteHintInStartBox;
                     if (joins[ci].isMultiPartCompound && !hit.word.empty()) {
-                        setTargetSpan(joinedTokStart, combinedRaw);
+                        setTargetSpanNearHint(joinedTokStart, combinedRaw, hint);
                     } else {
                         std::string combinedClean = cleanLookupToken(combinedRaw);
                         if (!combinedClean.empty()) {
                             hit.rawToken = combinedRaw;
                             hit.word = combinedClean;
-                            setTargetSpan(joinedTokStart, combinedRaw);
+                            setTargetSpanNearHint(joinedTokStart, combinedRaw, 0);
                         }
                     }
                     joinedContainsTarget = false;
@@ -768,10 +567,10 @@ void extractParagraphAndSentence(const std::vector<OcrLineBox>& lines,
                 if (groupedCjk) {
                     if (wi == cjkSpanStart) targetStart = tokStart;
                     if (wi == cjkSpanEnd && targetStart != std::string::npos) {
-                        setTargetSpan(targetStart, paragraph.substr(targetStart));
+                        setTargetSpanNearHint(targetStart, paragraph.substr(targetStart), targetByteHintInStartBox);
                     }
                 } else if (wi == bestWord) {
-                    setTargetSpan(tokStart, emitTok);
+                    setTargetSpanNearHint(tokStart, emitTok, targetByteHintInStartBox);
                 }
             }
         }
@@ -782,48 +581,8 @@ void extractParagraphAndSentence(const std::vector<OcrLineBox>& lines,
         return;
     }
 
-    size_t sentStart = 0;
-    for (size_t i = targetStart; i > 0; --i) {
-        size_t idx = i - 1, tlen = sentenceTerminatorLen(paragraph, idx);
-        if (tlen > 0 && idx + tlen <= targetStart) {
-            size_t cand = skipClosingQuotesAndBrackets(paragraph, idx + tlen);
-            while (cand < targetStart && paragraph[cand] == ' ') {
-                ++cand;
-                cand = skipClosingQuotesAndBrackets(paragraph, cand);
-            }
-            sentStart = cand;
-            break;
-        }
-    }
-    size_t sentEnd = paragraph.size();
-    for (size_t i = targetStart + targetLen; i < paragraph.size(); ++i) {
-        size_t tlen = sentenceTerminatorLen(paragraph, i);
-        if (tlen > 0) {
-            sentEnd = i + tlen;
-            while (sentEnd < paragraph.size()) {
-                size_t nextPos = sentEnd;
-                uint32_t openCp = 0;
-                uint32_t closeCp = decodeUtf8Codepoint(paragraph, nextPos);
-                if (!isClosingQuoteOrBracketCp(closeCp, &openCp)) break;
-                if (openCp == 0) {
-                    sentEnd = nextPos;
-                    continue;
-                }
-                int openCount = 0;
-                for (size_t k = sentStart; k < sentEnd; ) {
-                    uint32_t kcp = decodeUtf8Codepoint(paragraph, k);
-                    if (kcp == openCp) ++openCount;
-                    else if (kcp == closeCp && openCount > 0) --openCount;
-                }
-                if (openCount > 0) {
-                    sentEnd = nextPos;
-                    continue;
-                }
-                break;
-            }
-            break;
-        }
-    }
+    size_t sentStart = 0, sentEnd = paragraph.size();
+    findSentenceSpanAroundTarget(paragraph, targetStart, targetLen, sentStart, sentEnd);
 
     // Strip a leading standalone list-bullet prefix (e.g. "• ", "- ", "* ") before `targetStart`
     if (sentStart < targetStart) {
@@ -859,46 +618,12 @@ void extractParagraphAndSentence(const std::vector<OcrLineBox>& lines,
         return withLines;
     };
 
-    hit.sentenceTruncated = false;
-    constexpr size_t kMaxSentenceChars = 340;
-    if (sentEnd - sentStart > kMaxSentenceChars) {
-        hit.sentenceTruncated = true;
-        size_t newStart = (targetStart > 140) ? std::max(sentStart, targetStart - 140) : sentStart;
-        while (newStart < targetStart && (static_cast<unsigned char>(paragraph[newStart]) & 0xC0) == 0x80) ++newStart;
-        if (newStart > sentStart) {
-            size_t sp = paragraph.find(' ', newStart);
-            if (sp != std::string::npos && sp < targetStart && (sp - newStart) <= 24) newStart = sp + 1;
-        }
-        size_t newEnd = std::min(sentEnd, newStart + kMaxSentenceChars);
-        while (newEnd > targetStart + targetLen && newEnd < paragraph.size() &&
-               (static_cast<unsigned char>(paragraph[newEnd]) & 0xC0) == 0x80) --newEnd;
-        if (newEnd < sentEnd) {
-            size_t sp = paragraph.rfind(' ', newEnd);
-            if (sp != std::string::npos && sp > targetStart + targetLen && (newEnd - sp) <= 24) newEnd = sp;
-        }
-        sentStart = newStart; sentEnd = newEnd;
-    }
-
+    hit.sentenceTruncated = clampParagraphSpanByVisualUnits(paragraph, targetStart, targetLen, sentStart, sentEnd, 280, 115);
     hit.sentence = paragraph.substr(sentStart, sentEnd - sentStart);
     hit.paragraphContext.clear();
     if (paragraph.size() > hit.sentence.size() || !lineBreakMarks.empty()) {
-        constexpr size_t kMaxParaCtx = 720;
         size_t pStart = 0, pEnd = paragraph.size();
-        if (paragraph.size() > kMaxParaCtx) {
-            pStart = (targetStart > 300) ? (targetStart - 300) : 0;
-            while (pStart < targetStart && (static_cast<unsigned char>(paragraph[pStart]) & 0xC0) == 0x80) ++pStart;
-            if (pStart > 0) {
-                size_t sp = paragraph.find(' ', pStart);
-                if (sp != std::string::npos && sp < targetStart && (sp - pStart) <= 24) pStart = sp + 1;
-            }
-            pEnd = std::min(paragraph.size(), pStart + kMaxParaCtx);
-            while (pEnd > targetStart + targetLen && pEnd < paragraph.size() &&
-                   (static_cast<unsigned char>(paragraph[pEnd]) & 0xC0) == 0x80) --pEnd;
-            if (pEnd < paragraph.size()) {
-                size_t sp = paragraph.rfind(' ', pEnd);
-                if (sp != std::string::npos && sp > targetStart + targetLen && (pEnd - sp) <= 24) pEnd = sp;
-            }
-        }
+        clampParagraphSpanByVisualUnits(paragraph, targetStart, targetLen, pStart, pEnd, 720, 300);
         bool dummyBrk = false;
         hit.paragraphContext = sliceWithLineBreaks(pStart, pEnd, dummyBrk);
     }
@@ -913,7 +638,121 @@ void extractParagraphAndSentence(const std::vector<OcrLineBox>& lines,
     hit.hasSentenceContext = textLooksLikeSentenceContext(
         !hit.paragraphContext.empty() ? hit.paragraphContext : hit.sentence, hit.word);
 
-    // Collect concise nearby UI/scene text clues outside the clustered paragraph
+    // Build uncensored spatial OCR evidence window around `bestLine` (independent of `cluster` thresholds)
+    // so the LLM sees wrapped lines across unusual gaps/indents/heights, speaker headers, and UI neighbors,
+    // and can authoritatively decide word boundaries, `in_sentence`, and complete sentence extraction.
+    hit.spatialLinesContext.clear();
+    {
+        const RectI& curR = lines[bestLine].screenRect;
+        const std::vector<int> fullOrder = sortOcrLineIndicesByReadingOrder(lines);
+        std::vector<int> candIndices;
+        candIndices.reserve(fullOrder.size());
+        int curPosInCand = -1;
+        for (int li : fullOrder) {
+            if (li != bestLine) {
+                if (lines[li].words.empty() || isGarbledOcrLine(lines[li]) ||
+                    isFuriganaAnnotationLine(lines, li)) {
+                    continue;
+                }
+                if (!curR.empty() && !lines[li].screenRect.empty()) {
+                    const RectI& r = lines[li].screenRect;
+                    if (r.bottom < curR.top - baseH * 5 || r.top > curR.bottom + baseH * 5) continue;
+                    const bool sameRow = (std::min(r.bottom, curR.bottom) > std::max(r.top, curR.top));
+                    const int maxHorizPad = sameRow ? (baseH * 7) : (baseH * 4);
+                    if (r.right < curR.left - maxHorizPad || r.left > curR.right + maxHorizPad) continue;
+                }
+            }
+            if (li == bestLine) curPosInCand = static_cast<int>(candIndices.size());
+            candIndices.push_back(li);
+        }
+
+        if (curPosInCand >= 0) {
+            const int winStart = std::max(0, curPosInCand - 4);
+            const int winEnd = std::min(static_cast<int>(candIndices.size()) - 1, curPosInCand + 4);
+            // Emit multi-line spatial layout tags when >= 2 lines exist in the neighborhood OR when
+            // local heuristics marked the single line as non-sentence (so the LLM still sees `[CUR]` to judge).
+            if (winEnd > winStart || !hit.hasSentenceContext) {
+            auto buildLineText = [&](int li, bool markTarget) -> std::string {
+                const auto& lb = lines[li];
+                const int lh = std::max(8, lb.screenRect.height());
+                std::string s;
+                size_t anchorByte = 0;
+                bool haveAnchor = false;
+                for (int wi = 0; wi < static_cast<int>(lb.words.size()); ++wi) {
+                    if (wi > 0 && shouldInsertSpaceBetween(lb.words[wi - 1].text, lb.words[wi].text, true,
+                                                           &lb.words[wi - 1].screenRect, &lb.words[wi].screenRect, lh)) {
+                        s.push_back(' ');
+                    }
+                    if (markTarget && !haveAnchor && wi == (groupedCjk ? cjkSpanStart : bestWord)) {
+                        anchorByte = s.size() + std::min(targetByteHintInStartBox, lb.words[wi].text.size());
+                        haveAnchor = true;
+                    }
+                    s += lb.words[wi].text;
+                }
+                if (markTarget && !hit.word.empty()) {
+                    size_t bestPos = std::string::npos;
+                    size_t bestDist = std::numeric_limits<size_t>::max();
+                    size_t p = 0;
+                    while ((p = s.find(hit.word, p)) != std::string::npos) {
+                        const size_t d = (p >= anchorByte) ? (p - anchorByte) : (anchorByte - p);
+                        if (d < bestDist) { bestDist = d; bestPos = p; }
+                        ++p;
+                    }
+                    if (bestPos != std::string::npos) {
+                        s.insert(bestPos + hit.word.size(), "]]");
+                        s.insert(bestPos, "[[");
+                    }
+                }
+                return trimAscii(s);
+            };
+
+            std::string spatial;
+            for (int idx = winStart; idx <= winEnd; ++idx) {
+                const int li = candIndices[static_cast<size_t>(idx)];
+                const std::string lineTxt = buildLineText(li, li == bestLine);
+                if (lineTxt.empty()) continue;
+                std::string tag;
+                if (li == bestLine) {
+                    tag = "[CUR] ";
+                } else if (!curR.empty() && !lines[li].screenRect.empty()) {
+                    const RectI& r = lines[li].screenRect;
+                    const bool isAbove = (idx < curPosInCand) && (r.bottom <= curR.bottom - baseH / 3);
+                    const bool isBelow = (idx > curPosInCand) && (r.top >= curR.top + baseH / 3);
+                    const int neighborLi = (idx < curPosInCand)
+                        ? candIndices[static_cast<size_t>(idx + 1)]
+                        : candIndices[static_cast<size_t>(idx - 1)];
+                    const RectI& nR = lines[neighborLi].screenRect;
+                    int rawGap = 0;
+                    if (isAbove) rawGap = std::max(0, nR.top - r.bottom);
+                    else if (isBelow) rawGap = std::max(0, r.top - nR.bottom);
+                    else rawGap = std::max(0, (r.left >= curR.right) ? (r.left - curR.right) : (curR.left - r.right));
+                    const int tenthsEm = std::clamp((rawGap * 10 + baseH / 2) / baseH, 0, 99);
+                    tag = "[";
+                    tag += isAbove ? "above" : (isBelow ? "below" : "same-row");
+                    tag += " gap=" + std::to_string(tenthsEm / 10) + "." + std::to_string(tenthsEm % 10) + "em";
+                    if (isAbove || isBelow) {
+                        const int colTol = static_cast<int>(std::round(baseH * 1.15));
+                        if (std::abs(r.left - curR.left) <= colTol) tag += ", same-col";
+                        else if (r.left > curR.left + colTol) tag += ", indented";
+                        else tag += ", outdented";
+                    }
+                    const double hRatio = static_cast<double>(std::max(1, r.height())) / static_cast<double>(baseH);
+                    if (hRatio <= 0.78) tag += ", small";
+                    else if (hRatio >= 1.25) tag += ", large";
+                    tag += "] ";
+                } else {
+                    tag = (idx < curPosInCand) ? "[above] " : "[below] ";
+                }
+                if (spatial.size() + tag.size() + lineTxt.size() > 960 && li != bestLine) continue;
+                if (!spatial.empty()) spatial.push_back('\n');
+                spatial += tag;
+                spatial += lineTxt;
+            }
+            hit.spatialLinesContext = std::move(spatial);
+            }
+        }
+    }
+
     std::set<int> clusterSet(cluster.begin(), cluster.end());
     std::set<std::string> seenLow{ toLowerUtf8(trimAscii(hit.word)) };
     size_t totalBytes = 0;
@@ -929,7 +768,10 @@ void extractParagraphAndSentence(const std::vector<OcrLineBox>& lines,
 
     std::vector<std::pair<double, int>> cands;
     for (int li = 0; li < static_cast<int>(lines.size()); ++li) {
-        if (clusterSet.count(li) > 0 || lines[li].words.empty() || isGarbledOcrLine(lines[li])) continue;
+        if (clusterSet.count(li) > 0 || lines[li].words.empty() ||
+            isGarbledOcrLine(lines[li]) || isFuriganaAnnotationLine(lines, li)) {
+            continue;
+        }
         cands.push_back({ pointToRectDistSq(cursorX, cursorY, lines[li].screenRect), li });
     }
     std::sort(cands.begin(), cands.end());

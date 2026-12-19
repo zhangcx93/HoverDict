@@ -41,6 +41,7 @@ const char* roleToManifestString(ModelRole role) {
     switch (role) {
         case ModelRole::TranslatorOnly:    return "translator";
         case ModelRole::SpeechRecognition: return "speech";
+        case ModelRole::TextToSpeech:      return "tts";
         case ModelRole::VisionAndTranslate:
         default:                           return "vlm";
     }
@@ -48,6 +49,7 @@ const char* roleToManifestString(ModelRole role) {
 
 ModelRole parseManifestRole(const std::string& rawRole, bool hasMmproj, const std::string& nameHint) {
     std::string low = toLowerAscii(trimAscii(rawRole));
+    if (low == "tts" || isTtsModelName(nameHint)) return ModelRole::TextToSpeech;
     if (low == "speech" || isSpeechModelName(nameHint)) return ModelRole::SpeechRecognition;
     if (low == "translator" || !hasMmproj) return ModelRole::TranslatorOnly;
     return ModelRole::VisionAndTranslate;
@@ -223,9 +225,11 @@ std::vector<InstalledModel> ModelManager::scanInstalledModels() const {
                         dm.id = sanitizeModelSlug(nameUtf8);
                         dm.displayName = nameUtf8;
                         dm.alias = dm.id;
-                        dm.role = isSpeechModelName(dm.displayName)
-                            ? ModelRole::SpeechRecognition
-                            : (mmG.empty() ? ModelRole::TranslatorOnly : ModelRole::VisionAndTranslate);
+                        dm.role = isTtsModelName(dm.displayName)
+                            ? ModelRole::TextToSpeech
+                            : (isSpeechModelName(dm.displayName)
+                                ? ModelRole::SpeechRecognition
+                                : (mmG.empty() ? ModelRole::TranslatorOnly : ModelRole::VisionAndTranslate));
                         dm.isDedicatedMt = isDedicatedMtModelName(dm.displayName);
                         dm.source = "bundled";
                         dm.modelPath = toStoredPathUtf8(mainG);
@@ -265,15 +269,20 @@ std::vector<InstalledModel> ModelManager::scanInstalledModels() const {
             std::string fname = extractFileName(wideToUtf8(mf));
             std::string low = toLowerAscii(fname);
             const bool isSpeech = isSpeechModelName(fname);
+            const bool isTts = isTtsModelName(fname);
             InstalledModel m;
             m.source = "bundled";
             m.modelPath = std::move(storedPath);
             m.modelBytes = getFileSize64W(mf);
 
-            if ((isSpeech || ai_detail::isLikelyVisionModelName(fname)) && !flatMmprojs.empty()) {
+            if ((isTts || isSpeech || ai_detail::isLikelyVisionModelName(fname)) && !flatMmprojs.empty()) {
                 std::wstring chosenMm = flatMmprojs[0];
                 for (const auto& mm : flatMmprojs) {
                     std::string mmLow = toLowerAscii(extractFileName(wideToUtf8(mm)));
+                    if (isTts && isTtsModelName(mmLow)) {
+                        chosenMm = mm;
+                        break;
+                    }
                     if (isSpeech && isSpeechModelName(mmLow)) {
                         chosenMm = mm;
                         break;
@@ -298,9 +307,11 @@ std::vector<InstalledModel> ModelManager::scanInstalledModels() const {
                 m.displayName = stripExtension(fname);
                 m.alias = m.id;
             }
-            m.role = isSpeech
-                ? ModelRole::SpeechRecognition
-                : (m.mmprojPath.empty() ? ModelRole::TranslatorOnly : ModelRole::VisionAndTranslate);
+            m.role = isTts
+                ? ModelRole::TextToSpeech
+                : (isSpeech
+                    ? ModelRole::SpeechRecognition
+                    : (m.mmprojPath.empty() ? ModelRole::TranslatorOnly : ModelRole::VisionAndTranslate));
             m.isDedicatedMt = isDedicatedMtModelName(m.displayName);
             m.totalBytes = m.modelBytes + m.mmprojBytes;
             if (!hasId(m.id)) result.push_back(std::move(m));
@@ -417,9 +428,11 @@ bool ModelManager::addManualModel(const std::string& displayName,
     m.id = id;
     m.displayName = name;
     m.alias = sanitizeModelSlug(name);
-    m.role = (role == ModelRole::SpeechRecognition || isSpeechModelName(name))
-        ? ModelRole::SpeechRecognition
-        : (mm.empty() ? ModelRole::TranslatorOnly : role);
+    m.role = (role == ModelRole::TextToSpeech || isTtsModelName(name))
+        ? ModelRole::TextToSpeech
+        : ((role == ModelRole::SpeechRecognition || isSpeechModelName(name))
+            ? ModelRole::SpeechRecognition
+            : (mm.empty() ? ModelRole::TranslatorOnly : role));
     m.isDedicatedMt = isDedicatedMt || isDedicatedMtModelName(name);
     m.source = "manual";
     m.modelPath = toStoredPathUtf8(mpW);
@@ -491,22 +504,6 @@ bool ModelManager::deleteModel(const std::string& modelId,
     }
     if (outBytesFreed) *outBytesFreed = freed;
     return true;
-}
-
-const char* roleToManifestString(ModelRole role) {
-    switch (role) {
-        case ModelRole::TranslatorOnly:    return "translator";
-        case ModelRole::SpeechRecognition: return "speech";
-        case ModelRole::VisionAndTranslate:
-        default:                           return "vlm";
-    }
-}
-
-ModelRole parseManifestRole(const std::string& rawRole, bool hasMmproj, const std::string& nameHint) {
-    std::string low = toLowerAscii(trimAscii(rawRole));
-    if (low == "speech" || isSpeechModelName(nameHint)) return ModelRole::SpeechRecognition;
-    if (low == "translator" || !hasMmproj) return ModelRole::TranslatorOnly;
-    return ModelRole::VisionAndTranslate;
 }
 
 } // namespace hoverdict

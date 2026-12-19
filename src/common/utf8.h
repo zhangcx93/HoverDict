@@ -274,14 +274,27 @@ inline bool isTurkishSpecialCp(uint32_t cp) {
 }
 
 inline bool isCjkIdeographCp(uint32_t cp) {
-    return (cp >= 0x4E00 && cp <= 0x9FFF) ||
+    return (cp >= 0x3005 && cp <= 0x3007) || cp == 0x303B || // 々 〆 〇 〻
+           (cp >= 0x4E00 && cp <= 0x9FFF) ||
            (cp >= 0x3400 && cp <= 0x4DBF) ||
            (cp >= 0xF900 && cp <= 0xFAFF) ||
-           (cp >= 0x20000 && cp <= 0x2A6DF);
+           (cp >= 0x20000 && cp <= 0x2EE5F) ||
+           (cp >= 0x2F800 && cp <= 0x2FA1F) ||
+           (cp >= 0x30000 && cp <= 0x323AF);
+}
+
+inline bool isHiraganaCp(uint32_t cp) {
+    return (cp >= 0x3040 && cp <= 0x309F) || (cp >= 0x1B001 && cp <= 0x1B11F);
+}
+
+inline bool isKatakanaCp(uint32_t cp) {
+    return (cp >= 0x30A1 && cp <= 0x30FF && cp != 0x30FB) ||
+           (cp >= 0x31F0 && cp <= 0x31FF) ||
+           (cp >= 0xFF66 && cp <= 0xFF9F) || cp == 0x1B000 || (cp >= 0x1B120 && cp <= 0x1B16F);
 }
 
 inline bool isKanaCp(uint32_t cp) {
-    return (cp >= 0x3040 && cp <= 0x30FF) || (cp >= 0x31F0 && cp <= 0x31FF);
+    return isHiraganaCp(cp) || isKatakanaCp(cp);
 }
 
 inline bool isHangulCp(uint32_t cp) {
@@ -295,6 +308,7 @@ inline bool isCyrillicCp(uint32_t cp) {
 }
 
 inline bool isArabicCp(uint32_t cp) {
+    if (cp == 0x060C || cp == 0x061B || cp == 0x061F || cp == 0x06D4) return false; // Arabic/Urdu punct
     return (cp >= 0x0600 && cp <= 0x06FF) ||
            (cp >= 0x0750 && cp <= 0x077F) ||
            (cp >= 0x08A0 && cp <= 0x08FF) ||
@@ -302,8 +316,26 @@ inline bool isArabicCp(uint32_t cp) {
            (cp >= 0xFE70 && cp <= 0xFEFF);
 }
 
+inline bool isHebrewCp(uint32_t cp) {
+    if (cp == 0x05BE || cp == 0x05C0 || cp == 0x05C3 || cp == 0x05F3 || cp == 0x05F4) return false;
+    return (cp >= 0x0590 && cp <= 0x05FF) || (cp >= 0xFB1D && cp <= 0xFB4F);
+}
+
+inline bool isSpacedIndicCp(uint32_t cp) {
+    if (cp == 0x0964 || cp == 0x0965) return false; // Devanagari danda / double danda
+    return (cp >= 0x0900 && cp <= 0x0DFF);          // Devanagari, Bengali, Gurmukhi, Gujarati, Oriya, Tamil, Telugu, Kannada, Malayalam, Sinhala
+}
+
 inline bool isGreekCp(uint32_t cp) {
     return (cp >= 0x0370 && cp <= 0x03FF) || (cp >= 0x1F00 && cp <= 0x1FFF);
+}
+
+inline bool isCasedScriptCp(uint32_t cp) {
+    return isLatinLetterCp(cp) || isCyrillicCp(cp) || isGreekCp(cp);
+}
+
+inline bool isEastAsianWideCp(uint32_t cp) {
+    return isCjkIdeographCp(cp) || isKanaCp(cp) || isHangulCp(cp);
 }
 
 // Universal non-spacing combining marks (Latin/Cyrillic/Greek diacritics, Hebrew/Arabic points,
@@ -333,7 +365,9 @@ inline bool isUnicodeCombiningMarkCp(uint32_t cp) {
            (cp >= 0x0F71 && cp <= 0x0F84) || (cp >= 0x0F8D && cp <= 0x0FBC) ||
            (cp >= 0x102D && cp <= 0x103A) || (cp >= 0x17B7 && cp <= 0x17D3) ||
            (cp >= 0x1AB0 && cp <= 0x1AFF) || (cp >= 0x1DC0 && cp <= 0x1DFF) ||
-           (cp >= 0x20D0 && cp <= 0x20FF) || (cp >= 0xFE20 && cp <= 0xFE2F);
+           (cp >= 0x20D0 && cp <= 0x20FF) || cp == 0x3099 || cp == 0x309A ||
+           (cp >= 0xFE00 && cp <= 0xFE0F) || (cp >= 0xFE20 && cp <= 0xFE2F) ||
+           (cp >= 0xE0100 && cp <= 0xE01EF);
 }
 
 // Brahmic/Tibetan scripts written continuously without inter-word ASCII spaces.
@@ -345,6 +379,11 @@ inline bool isUnspacedBrahmicCp(uint32_t cp) {
            (cp >= 0x1780 && cp <= 0x17FF) || (cp >= 0x19E0 && cp <= 0x19FF);   // Khmer
 }
 
+// Scripts written continuously without inter-word spaces (explicitly excludes space-delimited Hangul).
+inline bool isUnspacedScriptCp(uint32_t cp) {
+    return isCjkIdeographCp(cp) || isKanaCp(cp) || isUnspacedBrahmicCp(cp);
+}
+
 inline bool isUnspacedBrahmicCombiningCp(uint32_t cp) {
     return isUnicodeCombiningMarkCp(cp);
 }
@@ -352,15 +391,22 @@ inline bool isUnspacedBrahmicCombiningCp(uint32_t cp) {
 inline bool isUnicodePunctOrSymbolCp(uint32_t cp) {
     if (cp < 0x80) return !isAsciiLetterCp(cp) && !(cp >= '0' && cp <= '9');
     if (cp <= 0x00BF || cp == 0x00D7 || cp == 0x00F7) return true;
+    if (cp == 0x05BE || cp == 0x05C0 || cp == 0x05C3 || cp == 0x05F3 || cp == 0x05F4) return true; // Hebrew punct
+    if (cp == 0x060C || cp == 0x061B || cp == 0x061F || cp == 0x06D4) return true; // Arabic/Urdu punct
+    if (cp == 0x0964 || cp == 0x0965) return true; // Devanagari danda / double danda
     if (cp >= 0x2000 && cp <= 0x2BFF) return true; // General punct, spaces, currency, arrows, math, box, symbols, dingbats
     if (cp >= 0x2E00 && cp <= 0x2E7F) return true; // Supplemental punctuation
-    if (cp >= 0x3000 && cp <= 0x303F && !(cp >= 0x3005 && cp <= 0x3007)) return true; // CJK punct (keep 々〆〇)
+    if (cp >= 0x3000 && cp <= 0x303F && !(cp >= 0x3005 && cp <= 0x3007) && cp != 0x303B) return true; // CJK punct (keep 々〆〇〻)
+    if (cp == 0x30A0 || cp == 0x30FB) return true; // ゠ double hyphen, ・ Katakana middle dot
     if (cp == 0xFEFF || (cp >= 0xFE30 && cp <= 0xFE6F)) return true;
     if ((cp >= 0xFF01 && cp <= 0xFF0F) || (cp >= 0xFF1A && cp <= 0xFF20) ||
         (cp >= 0xFF3B && cp <= 0xFF40) || (cp >= 0xFF5B && cp <= 0xFF65) ||
         (cp >= 0xFFE0 && cp <= 0xFFEE)) return true;
     if ((cp >= 0xD800 && cp <= 0xDFFF) || (cp >= 0xFDD0 && cp <= 0xFDEF) ||
-        cp >= 0xFFFD || (cp >= 0x1F000 && cp <= 0x1FFFF)) return true; // Surrogates, replacement, emoji/pictographs
+        (cp >= 0xFFFD && cp <= 0xFFFF) || ((cp & 0xFFFFu) >= 0xFFFEu)) return true;
+    if ((cp >= 0x1D000 && cp <= 0x1D3FF) || (cp >= 0x1D7CE && cp <= 0x1D7FF) ||
+        (cp >= 0x1F000 && cp <= 0x1FFFF) || (cp >= 0xE0000 && cp <= 0xE00FF) ||
+        (cp >= 0xF0000 && cp <= 0x10FFFF)) return true;
     return false;
 }
 
@@ -433,10 +479,14 @@ struct ScriptCounts {
     int cyrillic = 0;
     int arabic = 0;
     int greek = 0;
+    int hebrew = 0;
+    int indic = 0;
     int unspacedBrahmic = 0;
     int otherAlpha = 0;
     int cjkAll() const { return cjk + kana + hangul; }
-    int nonCjk() const { return latin + cyrillic + arabic + greek + unspacedBrahmic + otherAlpha; }
+    int unspaced() const { return cjk + kana + unspacedBrahmic; }
+    int spaced() const { return latin + hangul + cyrillic + arabic + greek + hebrew + indic + otherAlpha; }
+    int nonCjk() const { return latin + cyrillic + arabic + greek + hebrew + indic + unspacedBrahmic + otherAlpha; }
     int total() const { return cjkAll() + nonCjk(); }
 };
 
@@ -452,7 +502,11 @@ inline ScriptCounts countScriptsUtf8(const std::string& s) {
         else if (isCyrillicCp(cp)) ++sc.cyrillic;
         else if (isArabicCp(cp)) ++sc.arabic;
         else if (isGreekCp(cp)) ++sc.greek;
-        else if (isUnspacedBrahmicCp(cp)) {
+        else if (isHebrewCp(cp)) {
+            if (!isUnicodeCombiningMarkCp(cp)) ++sc.hebrew;
+        } else if (isSpacedIndicCp(cp)) {
+            if (!isUnicodeCombiningMarkCp(cp)) ++sc.indic;
+        } else if (isUnspacedBrahmicCp(cp)) {
             if (!isUnicodeCombiningMarkCp(cp)) ++sc.unspacedBrahmic;
         } else if (isUnicodeLetterCp(cp) && !isUnicodeCombiningMarkCp(cp)) {
             ++sc.otherAlpha;
@@ -461,17 +515,25 @@ inline ScriptCounts countScriptsUtf8(const std::string& s) {
     return sc;
 }
 
+// East-Asian wide-script dominance (Hanzi/Kanji + Kana + Hangul); used for typography & glyph-width layout.
 inline bool isCjkDominantUtf8(const std::string& s) {
     ScriptCounts sc = countScriptsUtf8(s);
     int cjk = sc.cjkAll();
     return cjk > 0 && cjk * 2 >= sc.nonCjk();
 }
 
+// Han-only (Chinese) dominance: excludes Japanese (Kana) and Korean (Hangul).
+inline bool isHanDominantUtf8(const std::string& s) {
+    ScriptCounts sc = countScriptsUtf8(s);
+    const int nonHan = sc.total() - sc.cjk;
+    return sc.cjk > 0 && sc.kana == 0 && sc.hangul == 0 && sc.cjk * 2 >= nonHan;
+}
+
+// Unspaced-script dominance (Chinese/Japanese/Thai/Lao/Khmer/Myanmar/Tibetan — explicitly excludes spaced Hangul).
 inline bool isUnspacedDominantUtf8(const std::string& s) {
     ScriptCounts sc = countScriptsUtf8(s);
-    int unspaced = sc.cjkAll() + sc.unspacedBrahmic;
-    int spaced = sc.latin + sc.cyrillic + sc.arabic + sc.greek + sc.otherAlpha;
-    return unspaced > 0 && unspaced * 2 >= spaced;
+    const int unspaced = sc.unspaced();
+    return unspaced > 0 && unspaced * 2 >= sc.spaced();
 }
 
 inline size_t countUtf8Codepoints(const std::string& s) {
@@ -505,6 +567,53 @@ inline std::string normalizeQuotesAndHyphens(const std::string& s) {
         }
     }
     return out;
+}
+
+// Shared calibrated proportional glyph visual width (in em units) across OCR sub-token slicing and pixel word locating.
+inline float visualEmWidthOfCp(uint32_t cp) {
+    if (isUnicodeCombiningMarkCp(cp) || cp == 0x00AD) return 0.0f;
+    if (cp <= 0x20 || cp == 0x00A0 || cp == 0x3000) return (cp == 0x3000) ? 1.00f : 0.38f;
+    // CJK half-blank brackets / corner quotes have ~0.52em ink inside trimmed OCR word boxes
+    if (cp == 0x3008 || cp == 0x3009 || cp == 0x300A || cp == 0x300B ||
+        cp == 0x300C || cp == 0x300D || cp == 0x300E || cp == 0x300F ||
+        cp == 0x3010 || cp == 0x3011 || cp == 0x3014 || cp == 0x3015 ||
+        cp == 0xFF08 || cp == 0xFF09 || cp == 0xFF3B || cp == 0xFF3D) {
+        return 0.52f;
+    }
+    if (isCjkIdeographCp(cp) || isKanaCp(cp) || (cp >= 0x3001 && cp <= 0x303F) || (cp >= 0xFF01 && cp <= 0xFF60)) {
+        return 1.00f;
+    }
+    if (isHangulCp(cp)) return 0.94f;
+    if (cp == 'i' || cp == 'l' || cp == 'I' || cp == '1' || cp == 'j' || cp == 't' ||
+        cp == 'f' || cp == 'r' || cp == '\'' || cp == '"' || cp == '.' || cp == ',' ||
+        cp == ':' || cp == ';' || cp == '!' || cp == '|' || cp == '(' || cp == ')' ||
+        cp == '[' || cp == ']' || cp == '{' || cp == '}' || cp == '/' || cp == '\\' ||
+        cp == '-' || cp == 0x2018 || cp == 0x2019 || cp == 0x201C || cp == 0x201D ||
+        cp == 0x00AB || cp == 0x00BB ||
+        (cp >= 0x00EC && cp <= 0x00EF) || cp == 0x0130 || cp == 0x0131 || cp == 0x0142 ||
+        cp == 0x0456 || cp == 0x0457 || cp == 0x0406 || cp == 0x0407 || cp == 0x0458 || cp == 0x0408 ||
+        cp == 0x03B9 || cp == 0x03AF || cp == 0x03CA || cp == 0x0390 || cp == 0x0399 ||
+        cp == 0x05D9 || cp == 0x05D5 || cp == 0x05DF) {
+        return 0.34f;
+    }
+    if (cp == 'm' || cp == 'w' || cp == 'M' || cp == 'W' || cp == '@' || cp == '%' ||
+        cp == 0x0416 || cp == 0x0436 || cp == 0x041C || cp == 0x043C ||
+        cp == 0x0424 || cp == 0x0444 || cp == 0x0428 || cp == 0x0448 ||
+        cp == 0x0429 || cp == 0x0449 || cp == 0x042B || cp == 0x044B ||
+        cp == 0x042E || cp == 0x044E ||
+        cp == 0x03A9 || cp == 0x03C9 || cp == 0x03CE || cp == 0x03A8 || cp == 0x03C8) {
+        return 0.82f;
+    }
+    if (isArabicCp(cp)) return 0.40f;
+    if ((cp >= 0x093B && cp <= 0x0940) || (cp >= 0x0949 && cp <= 0x094C) || cp == 0x094E || cp == 0x094F ||
+        (cp >= 0x09BE && cp <= 0x09C0) || (cp >= 0x09C7 && cp <= 0x09CC) || cp == 0x09D7 ||
+        (cp >= 0x0A3E && cp <= 0x0A40) || (cp >= 0x0ABE && cp <= 0x0AC0) || (cp >= 0x0AC9 && cp <= 0x0ACC)) {
+        return 0.24f; // Indic spacing vowel signs
+    }
+    if (cp >= 0x0900 && cp <= 0x0A7F) return 0.48f; // Connected top-bar Brahmic
+    if (isUnspacedBrahmicCp(cp)) return 0.44f;
+    if (isUnicodeUpperCp(cp)) return 0.66f;
+    return 0.56f;
 }
 
 inline bool isLatinLanguageCode(const std::string& low) {

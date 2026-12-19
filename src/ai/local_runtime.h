@@ -100,6 +100,12 @@ struct ManagedLlamaLaunchParams {
     int port = 18080;
     int ctxSize = 4096;
     int cpuThreads = 0;
+    // Disable llama-server's default 8 GiB host-RAM evicted-slot prompt archive (single-slot `--parallel 1`
+    // retains full in-slot VRAM KV prefix reuse via `--cache-prompt` with zero host RAM growth).
+    int cacheRamMiB = 0;
+    // Bound per-slot recurrent/SWA checkpoints (llama-server defaults to 32): 4 preserves instant
+    // system-prompt prefix reuse on hybrid models (Qwen3.5) with 8x lower memory; 0 for pure ASR.
+    int ctxCheckpoints = 4;
 };
 
 // Cross-platform CLI argument builder for managed llama-server (includes --poll 0 and

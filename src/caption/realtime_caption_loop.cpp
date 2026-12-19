@@ -194,6 +194,10 @@ void RealtimeCaptionSession::runLoop() {
         (cfg_.freshRolloverHardAudioMs > 0) ? cfg_.freshRolloverHardAudioMs : 125000ULL);
     const uint64_t stallWatchdogMs = (cfg_.stallWatchdogMs > 0) ? cfg_.stallWatchdogMs : 10000ULL;
     const uint64_t stallPokeMs = std::max<uint64_t>(200ULL, (stallWatchdogMs * 2ULL) / 3ULL);
+    const uint64_t vocabRefreshMinAgeMs = (cfg_.vocabRefreshMinAgeMs > 0) ? cfg_.vocabRefreshMinAgeMs : 25000ULL;
+    const uint64_t vocabInitialDelayMs = (cfg_.vocabRefreshMinAgeMs > 0)
+        ? std::min<uint64_t>(cfg_.vocabRefreshMinAgeMs, 1500ULL)
+        : 1500ULL;
 
     int preferredTier = 0;
     bool everEstablished = false;
@@ -206,6 +210,8 @@ void RealtimeCaptionSession::runLoop() {
         std::unique_ptr<platform::WebSocketClient> ws;
         std::shared_ptr<WsConnState> connState;
         std::string modelName;
+        std::string appliedPromptHint;
+        uint64_t appliedPromptSeq = 0;
         bool isDedicated = true;
         bool useManualCommit = false;
         uint64_t readyAtMs = 0;
@@ -228,6 +234,8 @@ void RealtimeCaptionSession::runLoop() {
             }
             if (ws) { ws->close(); ws.reset(); }
             connState.reset();
+            appliedPromptHint.clear();
+            appliedPromptSeq = 0;
             started = false;
             ok = false;
             readyAtMs = 0;
@@ -276,6 +284,12 @@ void RealtimeCaptionSession::runLoop() {
         {
             std::lock_guard<std::mutex> clk(connMu_);
             savedHandle = savedResumptionHandle_;
+        }
+        uint64_t activePromptSeq = promptHintSeq_.load(std::memory_order_acquire);
+        std::string activePromptHint;
+        {
+            std::lock_guard<std::mutex> mlk(metaMu_);
+            activePromptHint = promptHint_;
         }
 
         bool allTiersPermRejected = true;
@@ -409,6 +423,11 @@ void RealtimeCaptionSession::runLoop() {
                 standbyConn_ = standby.connState;
             }
             const int tierSnap = preferredTier;
+            standby.appliedPromptSeq = promptHintSeq_.load(std::memory_order_acquire);
+            {
+                std::lock_guard<std::mutex> mlk(metaMu_);
+                standby.appliedPromptHint = promptHint_;
+            }
             standby.thr = std::thread([this, &standby, tierSnap]() {
                 std::string err;
                 bool perm = false;
@@ -467,8 +486,12 @@ void RealtimeCaptionSession::runLoop() {
             activeWs = std::move(standby.ws);
             activeState = std::move(standby.connState);
             modelName = standby.modelName;
+            activePromptHint = standby.appliedPromptHint;
+            activePromptSeq = standby.appliedPromptSeq;
             isDedicatedTranscribe = standby.isDedicated;
             useManualCommit = standby.useManualCommit;
+            standby.appliedPromptHint.clear();
+            standby.appliedPromptSeq = 0;
             standby.started = false;
             standby.ok = false;
             standby.readyAtMs = 0;
@@ -558,37 +581,61 @@ void RealtimeCaptionSession::runLoop() {
             }
 
             // Seamless pre-warmed fresh socket rotation for `gemini-transcribe-live-1`:
-            // rotates cleanly onto a fresh socket before the empirically observed ~144s server-side
-            // audio-offset degradation window (2-3s interim stalls + transient CoT interim glitches),
-            // draining the in-flight turn on the old socket while new audio buffers for the standby socket.
+            // 1) Rotates cleanly onto a fresh socket before the empirically observed ~144s server-side
+            //    audio-offset degradation window.
+            // 2) Also pre-warms cleanly when `CaptionContextAccumulator` discovers a new non-empty
+            //    domain `customVocabulary` (e.g. initial visual/speech warmup or tab switch), swapping ONLY
+            //    at a natural pause so live utterances are never interrupted.
             if (!needReconnect && cfg_.kind == RealtimeStreamKind::GeminiLiveTranscribe &&
-                isDedicatedTranscribe && totalAudioSentMs >= softFreshRolloverMs) {
-                if (!standby.started && now >= nextStandbyRetryMs) {
-                    startStandbyPrewarm();
-                } else if (standby.started && standby.finished.load(std::memory_order_acquire)) {
-                    standby.wakeOnce.store(false, std::memory_order_release);
-                    if (standby.ok) {
-                        const bool cleanSpot = !hasUncommittedAudio || !hearingSpeech_.load(std::memory_order_acquire);
-                        const bool mustCutover = (totalAudioSentMs >= hardFreshRolloverMs) ||
-                                                 (standby.readyAtMs > 0 && now >= standby.readyAtMs + 25000ULL);
-                        if (cleanSpot || mustCutover) {
-                            if (promoteReadyStandby(/*flushOldBeforeSwap=*/true, "fresh-window")) {
-                                continue;
-                            }
-                            nextStandbyRetryMs = now + 6000ULL;
-                        }
-                    } else {
-                        standby.reset(connMu_, standbyConn_);
-                        nextStandbyRetryMs = now + 8000ULL;
+                isDedicatedTranscribe) {
+                const bool needAudioRollover = (totalAudioSentMs >= softFreshRolloverMs);
+                bool needVocabRefresh = false;
+                if (!needAudioRollover && promptHintSeq_.load(std::memory_order_acquire) != activePromptSeq) {
+                    std::string latestHint;
+                    {
+                        std::lock_guard<std::mutex> mlk(metaMu_);
+                        latestHint = promptHint_;
+                    }
+                    if (!latestHint.empty() && latestHint != activePromptHint) {
+                        const uint64_t ageMs = (now >= sessionStartMs) ? (now - sessionStartMs) : 0;
+                        const bool firstVocabDiscovery = activePromptHint.empty() && (ageMs >= vocabInitialDelayMs);
+                        const bool cooledDownUpdate = !activePromptHint.empty() && (ageMs >= vocabRefreshMinAgeMs);
+                        needVocabRefresh = firstVocabDiscovery || cooledDownUpdate;
                     }
                 }
-                const bool standbyDoneFailed = standby.finished.load(std::memory_order_acquire) && !standby.ok;
-                if (totalAudioSentMs >= hardFreshRolloverMs &&
-                    (!standby.started || standbyDoneFailed || totalAudioSentMs >= hardFreshRolloverMs + 6000ULL)) {
-                    logInfo("RealtimeCaption: proactive fresh rollover at streamed-audio ceiling");
-                    needReconnect = true;
-                    plannedRolloverOrSleep = true;
-                    clearHandleOnExit = true;
+
+                if (needAudioRollover || needVocabRefresh) {
+                    if (!standby.started && now >= nextStandbyRetryMs) {
+                        startStandbyPrewarm();
+                    } else if (standby.started && standby.finished.load(std::memory_order_acquire)) {
+                        standby.wakeOnce.store(false, std::memory_order_release);
+                        if (standby.ok) {
+                            const bool cleanSpot = !hasUncommittedAudio || !hearingSpeech_.load(std::memory_order_acquire);
+                            const bool mustCutover = needAudioRollover &&
+                                ((totalAudioSentMs >= hardFreshRolloverMs) ||
+                                 (standby.readyAtMs > 0 && now >= standby.readyAtMs + 25000ULL));
+                            if (cleanSpot || mustCutover) {
+                                if (promoteReadyStandby(/*flushOldBeforeSwap=*/needAudioRollover,
+                                                        needAudioRollover ? "fresh-window" : "vocab-refresh")) {
+                                    continue;
+                                }
+                                nextStandbyRetryMs = now + 6000ULL;
+                            }
+                        } else {
+                            standby.reset(connMu_, standbyConn_);
+                            nextStandbyRetryMs = now + 8000ULL;
+                        }
+                    }
+                }
+                if (needAudioRollover) {
+                    const bool standbyDoneFailed = standby.finished.load(std::memory_order_acquire) && !standby.ok;
+                    if (totalAudioSentMs >= hardFreshRolloverMs &&
+                        (!standby.started || standbyDoneFailed || totalAudioSentMs >= hardFreshRolloverMs + 6000ULL)) {
+                        logInfo("RealtimeCaption: proactive fresh rollover at streamed-audio ceiling");
+                        needReconnect = true;
+                        plannedRolloverOrSleep = true;
+                        clearHandleOnExit = true;
+                    }
                 }
             }
 

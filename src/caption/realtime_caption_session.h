@@ -35,6 +35,7 @@ struct RealtimeSessionConfig {
     uint64_t freshRolloverSoftAudioMs = 0; // Default 95,000 ms total streamed audio before pre-warming fresh socket
     uint64_t freshRolloverHardAudioMs = 0; // Default 125,000 ms hard total streamed audio ceiling before cutover
     uint64_t stallWatchdogMs = 0;          // Default 10,000 ms continuous audible speech with zero server transcripts
+    uint64_t vocabRefreshMinAgeMs = 0;     // Default 25,000 ms cooldown between Gemini customVocabulary pre-warm refreshes
 };
 
 struct RealtimeCaptionCallbacks {
@@ -199,6 +200,7 @@ private:
     std::atomic<bool> useManualCommit_{ false };
     std::atomic<uint64_t> serverFinalSeq_{ 0 };
     std::atomic<uint64_t> lastServerRxMs_{ 0 };
+    std::atomic<uint64_t> promptHintSeq_{ 0 };
 
     mutable std::mutex metaMu_;
     std::string activeModelName_;

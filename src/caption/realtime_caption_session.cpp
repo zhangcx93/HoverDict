@@ -69,6 +69,7 @@ void RealtimeCaptionSession::start(const RealtimeSessionConfig& cfg, RealtimeCap
         activeModelName_.clear();
         promptHint_ = trimAscii(truncateUtf8Bytes(trimAscii(cfg_.initialPromptHint), 220));
     }
+    promptHintSeq_.store(0, std::memory_order_release);
     {
         std::lock_guard<std::mutex> alk(audioMu_);
         chunkAccum_.clear();
@@ -358,7 +359,9 @@ void RealtimeCaptionSession::updatePromptHint(const std::string& promptHint) {
             changed = true;
         }
     }
-    if (!changed || !running_.load(std::memory_order_acquire) ||
+    if (!changed) return;
+    promptHintSeq_.fetch_add(1, std::memory_order_acq_rel);
+    if (!running_.load(std::memory_order_acquire) ||
         stopRequested_.load(std::memory_order_acquire) ||
         paused_.load(std::memory_order_acquire)) {
         return;
@@ -375,6 +378,11 @@ void RealtimeCaptionSession::updatePromptHint(const std::string& promptHint) {
             up.promptHint = clean;
             sendQueue_.push_back(std::move(up));
         }
+        queueCv_.notify_one();
+    } else if (cfg_.kind == RealtimeStreamKind::GeminiLiveTranscribe &&
+               connected_.load(std::memory_order_acquire)) {
+        // Wake the active Gemini Live loop so it can pre-warm a fresh socket with updated `customVocabulary`
+        // and swap seamlessly at the next clean speech pause (zero audio drop).
         queueCv_.notify_one();
     }
 }

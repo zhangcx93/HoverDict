@@ -14,7 +14,8 @@ namespace hoverdict {
 enum class ModelRole {
     VisionAndTranslate = 0, // Multimodal VLM (detection + translation, or Vision stage in Split)
     TranslatorOnly = 1,     // Text-only translator / LLM (Translator stage in Split mode)
-    SpeechRecognition = 2   // On-demand speech-to-text ASR model for Live Caption (e.g. Qwen3-ASR)
+    SpeechRecognition = 2,  // On-demand speech-to-text ASR model for Live Caption (e.g. Qwen3-ASR)
+    TextToSpeech = 3        // On-demand local neural TTS voice model (e.g. Kokoro-82M, LFM3-Audio, Tiny-Voca)
 };
 
 struct OfficialModelSpec {
@@ -97,6 +98,7 @@ std::string formatBytesHuman(uint64_t bytes);
 std::string sanitizeModelSlug(const std::string& raw);
 bool isDedicatedMtModelName(const std::string& nameOrRepo);
 bool isSpeechModelName(const std::string& nameOrRepo);
+bool isTtsModelName(const std::string& nameOrRepo);
 
 // Parse a Hugging Face URL / repo ID / optional ":quant" hint.
 void parseMarketInput(const std::string& rawInput, std::string& outRepoOrQuery, std::string& outQuantHint);

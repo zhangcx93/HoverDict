@@ -18,17 +18,17 @@ ComPtr<ID2D1PathGeometry> buildOrganicBodyPath(ID2D1Factory* factory, const Natu
     if (!factory || FAILED(factory->CreatePathGeometry(&geo)) || FAILED(geo->Open(&sink))) return nullptr;
 
     auto pt = [](float x, float y) { return D2D1::Point2F(x, y); };
-    const float ex = expandDip, ey = expandDip * 0.82f;
+    const float ex = expandDip, ey = expandDip * 0.78f;
     const float hDip = std::max(8.0f, spec.botStart.y - spec.topStart.y);
     const float wDip = std::max(8.0f, spec.topEnd.x - spec.topStart.x);
-    const float cX = std::min(wDip * 0.22f, std::max(3.2f, hDip * 0.22f));
-    const float cY = std::min(hDip * 0.34f, std::max(2.6f, hDip * 0.26f));
+    const float cX = std::min(wDip * 0.20f, std::max(2.2f, hDip * 0.18f));
+    const float cY = std::min(hDip * 0.32f, std::max(2.0f, hDip * 0.24f));
 
-    const float tlX = spec.topStart.x - ex * 0.50f, tlY = spec.topStart.y - ey;
-    const float trX = spec.topEnd.x   + ex * 0.50f, trY = spec.topEnd.y   - ey;
-    const float brX = spec.botEnd.x   + ex * 0.50f, brY = spec.botEnd.y   + ey;
-    const float blX = spec.botStart.x - ex * 0.50f, blY = spec.botStart.y + ey;
-    const float endPull = std::max(1.2f, std::min(3.2f, hDip * 0.12f)) + ex * 0.55f;
+    const float tlX = spec.topStart.x - ex * 0.45f, tlY = spec.topStart.y - ey;
+    const float trX = spec.topEnd.x   + ex * 0.45f, trY = spec.topEnd.y   - ey;
+    const float brX = spec.botEnd.x   + ex * 0.45f, brY = spec.botEnd.y   + ey;
+    const float blX = spec.botStart.x - ex * 0.45f, blY = spec.botStart.y + ey;
+    const float endPull = std::max(0.5f, std::min(1.2f, hDip * 0.06f)) + ex * 0.35f;
 
     sink->SetFillMode(D2D1_FILL_MODE_WINDING);
     sink->BeginFigure(pt(tlX + cX, tlY), D2D1_FIGURE_BEGIN_FILLED);
@@ -111,7 +111,7 @@ void WordHighlightRenderer::rebuildGeometries(const NaturalStrokeSpec& spec) {
     underlineRibbonGeo_.Reset();
     if (!surf_.factory() || !spec.valid) return;
     strokeBodyGeo_ = buildOrganicBodyPath(surf_.factory(), spec, 0.0f);
-    strokeOuterGeo_ = buildOrganicBodyPath(surf_.factory(), spec, 1.75f);
+    strokeOuterGeo_ = buildOrganicBodyPath(surf_.factory(), spec, 0.75f);
     underlineRibbonGeo_ = buildTaperedUnderlinePath(surf_.factory(), spec);
 }
 

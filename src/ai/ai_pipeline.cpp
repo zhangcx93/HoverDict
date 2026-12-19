@@ -1,6 +1,7 @@
 #include "ai/ai_pipeline.h"
 #include "ai/ai_client.h"
 #include "ai/ai_internal.h"
+#include "audio/tts_lang.h"
 #include "common/i18n.h"
 #include "common/log.h"
 #include "common/utf8.h"
@@ -40,9 +41,9 @@ std::string shortProviderTag(const std::string& endpoint, const std::string& mod
 
 bool hasCleanFastPathSentence(const OcrHit& hit) {
     if (!hit.hasSentenceContext || hit.sentence.empty()) return false;
-    if (looksLikeGarbledOcrText(hit.sentence) || looksLikeKanaStrippedJapaneseCjk(hit.sentence)) return false;
-    if (!hit.paragraphContext.empty() &&
-        (looksLikeGarbledOcrText(hit.paragraphContext) || looksLikeKanaStrippedJapaneseCjk(hit.paragraphContext))) {
+    if (hit.fromDirectText) return !hasSuspiciousOcrSentenceBoundary(hit);
+    if (looksLikeGarbledOcrText(hit.sentence)) return false;
+    if (!hit.paragraphContext.empty() && looksLikeGarbledOcrText(hit.paragraphContext)) {
         return false;
     }
     if (hasSuspiciousOcrSentenceBoundary(hit)) return false;
@@ -148,7 +149,7 @@ bool hasProsePunctuation(const std::string& s, size_t wordCount, int unspacedCps
         if (c == '?' || c == '!') return true;
         if (c == '.') {
             const bool prevDigit = (i > 0 && s[i - 1] >= '0' && s[i - 1] <= '9');
-            const bool nextDigit = (i + 1 < s.size() && s[i + 1] >= '0' && s[i + 1] >= '9');
+            const bool nextDigit = (i + 1 < s.size() && s[i + 1] >= '0' && s[i + 1] <= '9');
             if (prevDigit && nextDigit) continue;
             if (i + 1 == s.size()) return true;
             char nx = s[i + 1];
@@ -215,7 +216,14 @@ bool shouldUseSmartCloudHoverPipeline(const AppConfig& cfg,
     if (hasVisionImage) return false;
     if (!ocrHit.found || ocrHit.word.empty()) return false;
     if (ocrHit.isProvisionalCjkChar || ocrHit.ocrContradictedByGlyphMatch) return false;
-    if (looksLikeMojibakeToken(ocrHit.word) || looksLikeMojibakeToken(ocrHit.rawToken)) return false;
+    if (!ocrHit.fromDirectText) {
+        if (ocrHit.hasUninstalledRequestedScript) return false;
+        if (looksLikeMojibakeToken(ocrHit.word) || looksLikeMojibakeToken(ocrHit.rawToken) ||
+            isDigitCorruptedOcrToken(ocrHit.rawToken, ocrHit.word)) return false;
+        if (ocrHit.lineSubstantiveWords >= 3 && ocrHit.lineKnownWords * 5 < ocrHit.lineSubstantiveWords * 3) {
+            return false;
+        }
+    }
     if (!hasCleanFastPathSentence(ocrHit)) return false;
     if (!initialDict || !initialDict->found || isPureInflectionStubEntry(*initialDict)) return false;
     if (isMissingOrStubPhonetic(initialDict->phonetic, initialDict->headword)) return false;
@@ -256,7 +264,7 @@ bool shouldGateOutDecisionTrack(const OcrHit& ocrHit,
     if (sc.total() <= 0) return false;
 
     const size_t wordCount = countWordTokens(s);
-    const int unspacedCps = sc.cjkAll() + sc.unspacedBrahmic;
+    const int unspacedCps = sc.unspaced();
     if (unspacedCps < 10 && wordCount < 5) return false;
     if (!hasProsePunctuation(s, wordCount, unspacedCps)) return false;
     if (unspacedCps < 10 && isAllTitleCaseTokens(s)) return false;
@@ -475,13 +483,18 @@ LeanTranslateResult runLeanHoverSentenceTranslate(
         }
         HighlightedText parsedCheck = parseHighlightMarkers(transMarked);
         const bool hasHl = !parsedCheck.highlights.empty() || !hlTrans.empty();
-        if (looksLikeIncompleteSentenceTranslation(effectiveSrcPlain, parsedCheck.text, hasHl)) {
+        const bool hasSourceLeak = translationHasUntranslatedSourceLeak(effectiveSrcPlain, parsedCheck.text, tgt);
+        if (hasSourceLeak || looksLikeIncompleteSentenceTranslation(effectiveSrcPlain, parsedCheck.text, hasHl)) {
             if (tryIdx == 0 && prepareRetryBudget()) {
-                logInfo("Smart pipeline Track B output looked incomplete; retrying once");
+                logInfo(std::string("Smart pipeline Track B output ") +
+                        (hasSourceLeak ? "leaked untranslated source script" : "looked incomplete") +
+                        "; retrying once");
                 continue;
             }
-            out.truncated = true;
-            out.error = "Translation appears incomplete relative to source sentence";
+            out.truncated = !hasSourceLeak;
+            out.error = hasSourceLeak
+                ? "Translation leaked untranslated source-language script/clauses"
+                : "Translation appears incomplete relative to source sentence";
             return out;
         }
 
@@ -591,7 +604,8 @@ SmartHoverOutcome runSmartCloudHoverPipeline(
         return runFullFallback("no extractable offline senses", nullptr);
     }
 
-    const bool alreadySameLangLocal = sentenceMatchesTargetLanguage(ocrHit.sentence, targetLang);
+    const bool alreadySameLangLocal = sentenceMatchesTargetLanguage(ocrHit.sentence, targetLang) &&
+        !(ocrHit.fromDirectText && ocrHit.spatialLinesContext.find('\n') != std::string::npos);
     const bool launchTrackB = !alreadySameLangLocal && !translateModel.empty();
     outcome.gatedOutDecision = !decisionModel.empty() && launchTrackB &&
                                shouldGateOutDecisionTrack(ocrHit, targetLang, alreadySameLangLocal);
@@ -778,6 +792,8 @@ SmartHoverOutcome runSmartCloudHoverPipeline(
                         outcome.needsPhase2Align = false;
                         outcome.result.ok = true;
                         outcome.result.word = ocrHit.word;
+            outcome.result.sourceLang = inferContextualSourceLanguage(
+                ocrHit.word, ocrHit.sentence, initialDict ? initialDict->phonetic : std::string{}, cfg.sourceLanguages);
                         outcome.result.contextMeaning =
                             formatChosenSenseMeaning(senses[static_cast<size_t>(decSnap.chosenSenseIndex)]);
                         outcome.result.providerLabel = shortProviderTag(endpoint, decisionModel);
@@ -800,6 +816,8 @@ SmartHoverOutcome runSmartCloudHoverPipeline(
                         outcome.result.contextMeaning =
                             formatChosenSenseMeaning(senses[static_cast<size_t>(decSnap.chosenSenseIndex)]);
                         outcome.result.sentence = fallbackSrcHl;
+                        outcome.result.sourceLang = inferContextualSourceLanguage(
+                            ocrHit.word, ocrHit.sentence, initialDict ? initialDict->phonetic : std::string{}, cfg.sourceLanguages);
                         outcome.result.providerLabel = shortProviderTag(endpoint, decisionModel);
                         outcome.result.elapsedMs = static_cast<double>(platform::monotonicMs() - tStart);
                         finishedEarly = true;
@@ -912,6 +930,8 @@ SmartHoverOutcome runSmartCloudHoverPipeline(
             outcome.result.ok = true;
             outcome.result.isPartial = false;
             outcome.result.word = ocrHit.word;
+            outcome.result.sourceLang = inferContextualSourceLanguage(
+                ocrHit.word, ocrHit.sentence, initialDict ? initialDict->phonetic : std::string{}, cfg.sourceLanguages);
             outcome.result.contextMeaning = !transSnap.contextMeaning.empty()
                 ? std::move(transSnap.contextMeaning)
                 : buildCompactContextMeaningFromTrans(transSnap, {}, senses, decSnap);
@@ -943,6 +963,8 @@ SmartHoverOutcome runSmartCloudHoverPipeline(
         outcome.result.ok = true;
         outcome.result.isPartial = false;
         outcome.result.word = ocrHit.word;
+        outcome.result.sourceLang = inferContextualSourceLanguage(
+            ocrHit.word, finalSrcHl.text, initialDict ? initialDict->phonetic : std::string{}, cfg.sourceLanguages);
         outcome.result.contextMeaning = std::move(ctxMean);
         outcome.result.sentence = std::move(finalSrcHl);
         outcome.result.translation = std::move(trHl);

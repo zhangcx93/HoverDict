@@ -33,9 +33,8 @@ std::string wrapWordWithBrackets(const std::string& sentence,
                                  double preferredRelPos = -1.0);
 
 // Highlight reconciliation & alignment helpers (highlight_reconcile.cpp / word_alignment.cpp)
-std::string stripTrailingCjkModifier(const std::string& s);
 std::string stripLeadingPosPrefix(std::string s, bool knownPosOnly = false);
-std::string buildCompactNormalizedKey(const std::string& s, bool stripCjkMod = true);
+std::string buildCompactNormalizedKey(const std::string& s, bool stripMod = false);
 bool isBareSingleWordEcho(const std::string& plainSent, const std::string& targetWord);
 void reconcileTranslationHighlight(HighlightedText& trans,
                                    const std::string& hlField,
@@ -52,8 +51,6 @@ bool isWholeSentenceBloated(const std::string& fullText, const TextSpan& sp);
 bool isSpanClaimed(const std::vector<uint8_t>& claimed, const TextSpan& sp);
 void markSpanClaimed(std::vector<uint8_t>& claimed, const TextSpan& sp);
 bool gapIsOnlySpace(const std::string& text, size_t aEnd, size_t bStart);
-bool isEnglishDictSkipStopword(const std::string& low);
-bool isCjkSingleParticle(const std::string& s);
 void sortAlignmentsBySourceStart(std::vector<WordAlignment>& alignments);
 std::vector<WordAlignment> mergeAlignmentLists(const std::string& sentenceText,
                                                const std::string& translationText,
@@ -211,13 +208,22 @@ std::string buildPromptExamplesForHover(const std::string& targetLang, bool incl
 std::string buildPromptExampleJson(const std::string& targetLang);
 std::string buildLocalHoverSystemPrompt(const std::string& targetLang,
                                         bool hasImage,
-                                        const std::string& sourceHintLine);
+                                        const std::string& sourceHintLine,
+                                        bool enableTypoCheck = false,
+                                        bool showPhoneticInExample = false);
+bool isLowercaseMatchedOnlyByAllCapsAcronym(const std::string& surfaceWord,
+                                            const DictEntry& dict);
+bool isDigitCorruptedOcrToken(const std::string& rawToken, const std::string& cleanWord);
+bool shouldEnableTypoPrompt(const DictEntry* initialDict, const std::string& word,
+                            const std::string& rawToken = "",
+                            const std::string& sentenceContext = "");
 std::string buildSentenceCleanupPromptRule(bool hasImage);
 std::string buildAlignmentPromptRule(bool withInSentence);
 std::string buildDictGapPromptRule(const std::string& targetLang);
 std::string formatDictGapHintForPrompt(const DictEntry* initialDict, const std::string& word,
                                        bool ocrLowConfidence = false,
-                                       bool isStandaloneSearch = false);
+                                       bool isStandaloneSearch = false,
+                                       const std::string& rawToken = "");
 std::string sanitizeAiDictDef(const std::string& rawDef);
 std::string buildMarkedOcrExcerptBlock(const OcrHit& ocrHit, double ocrRelPos);
 std::string buildSourceHintLine(const AppConfig& cfg);
@@ -225,7 +231,8 @@ std::string buildVisionUserPrompt(const std::string& lead,
                                   const std::string& visionScreenContextBlock,
                                   const OcrHit& ocrHit,
                                   bool ocrHasSafeSentence,
-                                  const std::string& dictGapHint);
+                                  const std::string& dictGapHint,
+                                  bool includeOcrTextHints = true);
 std::string buildVisionStage1SystemPrompt(const std::string& targetLang,
                                           const std::string& sourceHintLine,
                                           const std::string& dictGapRule);
@@ -265,5 +272,6 @@ void buildParagraphPrompts(bool asVision,
 bool inputLooksLikeSentence(const std::string& trimmed);
 std::string pickAlternateTargetForSameLangInput(const AppConfig& cfg, const std::string& targetLang);
 bool inputProbablyMatchesTargetLang(const std::string& text, const std::string& targetLang);
+bool textLeaksSourceScriptInsteadOfTarget(const std::string& text, const std::string& targetLang);
 
 } // namespace hoverdict::ai_detail

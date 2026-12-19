@@ -1,6 +1,8 @@
 #pragma once
 
 #include "audio/tts_cloud.h"
+#include "audio/tts_lang.h"
+#include "audio/tts_local.h"
 #include "common/types.h"
 #include <atomic>
 #include <condition_variable>
@@ -26,9 +28,14 @@ public:
 
     void updateConfig(const std::string& accent, const std::string& voiceHint);
     void updateCloudConfig(const TtsCloudConfig& cloudCfg);
-    // Queues `text` for async synthesis/playback and returns its monotonic generation ID
-    // (0 if `text` is empty or the engine is not running).
-    uint64_t speakAsync(const std::string& text);
+    void updateLocalConfig(const TtsLocalConfig& localCfg);
+    void checkLocalIdleUnload(uint64_t nowMs,
+                              uint64_t idleTimeoutMs = LocalTtsRuntime::kDefaultIdleUnloadMs);
+    void unloadLocalRuntimeAsync();
+    void unloadLocalRuntimeBlocking();
+    // Queues `text` (with optional contextual/LLM `langHint`, e.g. "ja", "ko", "fr", "de", "zh-CN")
+    // for async synthesis/playback and returns its monotonic generation ID (0 if empty or not running).
+    uint64_t speakAsync(const std::string& text, const std::string& langHint = {});
     void cancelPlayback();
 
 private:
@@ -38,10 +45,16 @@ private:
     std::mutex mu_;
     std::condition_variable cv_;
     std::string pendingText_;
+    std::string pendingLangHint_;
     uint64_t pendingGen_ = 0;
     std::string accent_ = "us";
     std::string voiceHint_;
     TtsCloudConfig cloudCfg_;
+    TtsLocalConfig localCfg_;
+    std::shared_ptr<LocalTtsRuntime> localRuntime_;
+    bool unloadLocalRequested_ = false;
+    uint64_t idleUnloadCheckNowMs_ = 0;
+    uint64_t idleUnloadTimeoutMs_ = LocalTtsRuntime::kDefaultIdleUnloadMs;
     std::shared_ptr<std::atomic<bool>> activeCancel_;
     bool running_ = false;
     std::thread worker_;

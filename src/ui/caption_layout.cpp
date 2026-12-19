@@ -1,6 +1,7 @@
 #include "ui/caption_layout.h"
 
 #include "common/utf8.h"
+#include "ocr/sentence_extractor.h"
 
 #include <algorithm>
 #include <cmath>
@@ -181,17 +182,18 @@ CaptionChromeLayout computeCaptionChromeLayout(float widthDip,
     L.pauseBtnDip       = { L.transparentBtnDip.right + 6.0f, pillTop, L.transparentBtnDip.right + 6.0f + 26.0f, pillBot };
     L.meterSlotDip      = { L.pauseBtnDip.right + 5.0f, pillTop, L.pauseBtnDip.right + 5.0f + 16.0f, pillBot };
 
-    // Right cluster (audio sources grouped with display mode + close):
-    // [🔊 System]  [🎙 Mic]   [Subtitle | Trans | Bilingual]   [×]
+    // Right cluster (audio sources grouped with display mode + minimize + close):
+    // [🔊 System]  [🎙 Mic]   [Subtitle | Trans | Bilingual]   [—] [×]
     const float closeRight = widthDip - 10.0f;
-    L.closeBtnDip = { closeRight - 22.0f, pillTop, closeRight, pillBot };
+    L.closeBtnDip    = { closeRight - 22.0f, pillTop, closeRight, pillBot };
+    L.minimizeBtnDip = { L.closeBtnDip.left - 2.0f - 22.0f, pillTop, L.closeBtnDip.left - 2.0f, pillBot };
 
     const float segPadX = 8.0f;
     const float segW0 = measure.modeOrigW + segPadX * 2.0f;
     const float segW1 = measure.modeTransW + segPadX * 2.0f;
     const float segW2 = measure.modeBilingualW + segPadX * 2.0f;
     const float fullTrackW = segW0 + segW1 + segW2 + 4.0f;
-    const float trackRight = L.closeBtnDip.left - 6.0f;
+    const float trackRight = L.minimizeBtnDip.left - 6.0f;
 
     const float leftClusterEnd = L.meterSlotDip.right + 8.0f;
     const float fullSysW = 24.0f + measure.sourceSystemW;
@@ -275,6 +277,7 @@ CaptionControlHit hitTestCaptionControls(const CaptionChromeLayout& chrome,
     if (!toolbarVisible) return CaptionControlHit::None;
 
     if (chrome.closeBtnDip.contains(xDip, yDip))         return CaptionControlHit::CloseButton;
+    if (chrome.minimizeBtnDip.contains(xDip, yDip))      return CaptionControlHit::MinimizeButton;
     if (chrome.lockBtnDip.contains(xDip, yDip))          return CaptionControlHit::LockToggle;
     if (chrome.transparentBtnDip.contains(xDip, yDip))   return CaptionControlHit::TransparentToggle;
     if (chrome.modeOrigDip.contains(xDip, yDip))         return CaptionControlHit::ModeOrig;
@@ -449,104 +452,78 @@ CaptionWordHitSpan extractCaptionWordAtUtf16(const std::string& sentenceUtf8,
 
     uint32_t cur = hitPos16;
     uint32_t curUnits = 1;
-    const uint32_t cp = decodeU16At(utf16, utf16Len, cur, curUnits);
-    if (!isWordCoreCodepoint(cp)) return out;
+    uint32_t cp = decodeU16At(utf16, utf16Len, cur, curUnits);
+    // If cursor landed directly on a combining mark (e.g. Devanagari/Thai vowel/tone mark or NFD accent),
+    // step back to its base codepoint so script classification sees the true base character.
+    while (isUnicodeCombiningMarkCp(cp) && cur > 0) {
+        uint32_t prev = cur - 1, u = 1;
+        uint32_t pcp = decodeU16At(utf16, utf16Len, prev, u);
+        if (!isWordCoreCodepoint(pcp)) break;
+        cur = prev;
+        curUnits = u;
+        cp = pcp;
+    }
+    if (!isWordCoreCodepoint(cp) || isUnicodeCombiningMarkCp(cp)) return out;
 
     uint32_t start16 = cur;
     uint32_t end16   = cur + curUnits;
-    bool singleCjk   = false;
+    while (end16 < utf16Len) {
+        uint32_t nxt = end16, u = 1;
+        if (!isUnicodeCombiningMarkCp(decodeU16At(utf16, utf16Len, nxt, u))) break;
+        end16 = nxt + u;
+    }
+    bool singleCjk = false;
 
-    if (isCjkIdeographCp(cp)) {
-        // Attempt fast dictionary longest-compound match (2..6 CJK/Kana codepoints covering `cur`)
-        bool matchedCompound = false;
-        if (dictContains) {
-            struct CpLoc { uint32_t u16Start; uint32_t u16End; };
-            std::vector<CpLoc> run;
-            run.reserve(12);
+    auto scriptBucketOf = [](uint32_t c) -> int {
+        if (isLatinLetterCp(c)) return 1;
+        if (isCyrillicCp(c)) return 2;
+        if (isArabicCp(c)) return 3;
+        if (isGreekCp(c)) return 4;
+        if (isHebrewCp(c)) return 5;
+        if (isSpacedIndicCp(c)) return 6;
+        if (isUnspacedBrahmicCp(c)) return 7;
+        if (c >= '0' && c <= '9') return 8;
+        if (isUnicodeLetterCp(c) && !isCjkIdeographCp(c) && !isKanaCp(c) && !isHangulCp(c)) return 9;
+        return 0;
+    };
 
-            // Walk backward up to 5 CJK/Kana codepoints
-            std::vector<CpLoc> before;
-            uint32_t p = cur;
-            while (p > 0 && before.size() < 5) {
-                uint32_t prev = p - 1, u = 1;
-                uint32_t pcp = decodeU16At(utf16, utf16Len, prev, u);
-                if (!isCjkIdeographCp(pcp) && !isKanaCp(pcp)) break;
-                before.push_back({ prev, prev + u });
-                p = prev;
+    if (isCjkIdeographCp(cp) || isKanaCp(cp) || cp == 0x30FC) {
+        const bool lineHasKana = (countScriptsUtf8(sentenceUtf8).kana > 0);
+        const size_t targetByte = (start16 < utf16ToUtf8Byte.size()) ? utf16ToUtf8Byte[start16] : sentenceUtf8.size();
+        UnspacedCursorSpan uSpan;
+        if (targetByte < sentenceUtf8.size() &&
+            resolveUnspacedCursorSpan(sentenceUtf8, targetByte, lineHasKana, dictContains, uSpan) &&
+            uSpan.endByte > uSpan.startByte) {
+            auto itS = std::lower_bound(utf16ToUtf8Byte.begin(), utf16ToUtf8Byte.end(), uSpan.startByte);
+            auto itE = std::lower_bound(utf16ToUtf8Byte.begin(), utf16ToUtf8Byte.end(), uSpan.endByte);
+            if (itS != utf16ToUtf8Byte.end() && itE != utf16ToUtf8Byte.end() && itE > itS) {
+                start16 = static_cast<uint32_t>(itS - utf16ToUtf8Byte.begin());
+                end16 = static_cast<uint32_t>(itE - utf16ToUtf8Byte.begin());
+                singleCjk = uSpan.isProvisionalSingleChar;
             }
-            for (auto it = before.rbegin(); it != before.rend(); ++it) run.push_back(*it);
-            const size_t hitIdx = run.size();
-            run.push_back({ cur, cur + curUnits });
-
-            // Walk forward up to 5 CJK/Kana codepoints
-            uint32_t f = cur + curUnits;
-            size_t fwdCount = 0;
-            while (f < utf16Len && fwdCount < 5) {
-                uint32_t next = f, u = 1;
-                uint32_t ncp = decodeU16At(utf16, utf16Len, next, u);
-                if (!isCjkIdeographCp(ncp) && !isKanaCp(ncp)) break;
-                run.push_back({ next, next + u });
-                f = next + u;
-                ++fwdCount;
-            }
-
-            size_t bestLen = 1;
-            uint32_t bestS = start16, bestE = end16;
-            for (size_t len = std::min<size_t>(6, run.size()); len >= 2; --len) {
-                const size_t minI = (hitIdx + 1 >= len) ? (hitIdx + 1 - len) : 0;
-                const size_t maxI = std::min(hitIdx, run.size() - len);
-                for (size_t i = minI; i <= maxI; ++i) {
-                    const uint32_t candS16 = run[i].u16Start;
-                    const uint32_t candE16 = run[i + len - 1].u16End;
-                    const size_t b0 = utf16ToUtf8Byte[candS16];
-                    const size_t b1 = utf16ToUtf8Byte[candE16];
-                    if (b1 > b0 && b1 <= sentenceUtf8.size()) {
-                        std::string cand = sentenceUtf8.substr(b0, b1 - b0);
-                        if (dictContains(cand)) {
-                            bestLen = len;
-                            bestS = candS16;
-                            bestE = candE16;
-                            matchedCompound = true;
-                            break;
-                        }
-                    }
-                }
-                if (matchedCompound) break;
-            }
-            if (matchedCompound && bestLen >= 2) {
-                start16 = bestS;
-                end16 = bestE;
-            }
-        }
-        if (!matchedCompound) {
-            singleCjk = true;
-        }
-    } else if (isKanaCp(cp)) {
-        while (start16 > 0) {
-            uint32_t p = start16 - 1, u = 1;
-            if (!isKanaCp(decodeU16At(utf16, utf16Len, p, u))) break;
-            start16 = p;
-        }
-        while (end16 < utf16Len) {
-            uint32_t p = end16, u = 1;
-            if (!isKanaCp(decodeU16At(utf16, utf16Len, p, u))) break;
-            end16 = p + u;
+        } else {
+            singleCjk = isCjkIdeographCp(cp);
         }
     } else if (isHangulCp(cp)) {
         while (start16 > 0) {
             uint32_t p = start16 - 1, u = 1;
-            if (!isHangulCp(decodeU16At(utf16, utf16Len, p, u))) break;
+            uint32_t pcp = decodeU16At(utf16, utf16Len, p, u);
+            if (!isHangulCp(pcp) && !isUnicodeCombiningMarkCp(pcp)) break;
             start16 = p;
         }
         while (end16 < utf16Len) {
             uint32_t p = end16, u = 1;
-            if (!isHangulCp(decodeU16At(utf16, utf16Len, p, u))) break;
+            uint32_t ncp = decodeU16At(utf16, utf16Len, p, u);
+            if (!isHangulCp(ncp) && !isUnicodeCombiningMarkCp(ncp)) break;
             end16 = p + u;
         }
     } else {
-        auto isTokenBody = [](uint32_t c) {
-            return (isWordCoreCodepoint(c) && !isCjkIdeographCp(c) && !isKanaCp(c) && !isHangulCp(c)) ||
-                   isInternalWordJoiner(c);
+        const int baseBucket = scriptBucketOf(cp);
+        if (baseBucket == 0) return out;
+        auto isTokenBody = [baseBucket, &scriptBucketOf](uint32_t c) {
+            if (isUnicodeCombiningMarkCp(c)) return true;
+            if (baseBucket == 1 && (isInternalWordJoiner(c) || (c >= '0' && c <= '9'))) return c != '_';
+            return scriptBucketOf(c) == baseBucket;
         };
         while (start16 > 0) {
             uint32_t p = start16 - 1, u = 1;
@@ -558,7 +535,6 @@ CaptionWordHitSpan extractCaptionWordAtUtf16(const std::string& sentenceUtf8,
             if (!isTokenBody(decodeU16At(utf16, utf16Len, p, u))) break;
             end16 = p + u;
         }
-        // Trim leading/trailing joiners (-, ', _)
         while (start16 < end16) {
             uint32_t p = start16, u = 1;
             if (!isInternalWordJoiner(decodeU16At(utf16, utf16Len, p, u))) break;
@@ -568,6 +544,16 @@ CaptionWordHitSpan extractCaptionWordAtUtf16(const std::string& sentenceUtf8,
             uint32_t p = end16 - 1, u = 1;
             if (!isInternalWordJoiner(decodeU16At(utf16, utf16Len, p, u))) break;
             end16 = p;
+        }
+        // Strip trailing English possessive 's
+        if (baseBucket == 1 && end16 > start16 + 2) {
+            uint32_t pLast = end16 - 1, uL = 1;
+            uint32_t lastC = decodeU16At(utf16, utf16Len, pLast, uL);
+            if ((lastC == 's' || lastC == 'S') && pLast > start16) {
+                uint32_t pAp = pLast - 1, uA = 1;
+                uint32_t apC = decodeU16At(utf16, utf16Len, pAp, uA);
+                if (apC == '\'' || apC == 0x2019) end16 = pAp;
+            }
         }
     }
 

@@ -45,14 +45,19 @@ float SettingsWindow::layoutAiSetupTab(const LayoutMetrics& m, float y) {
                 auto cols = ui::splitColumns(body.take(pickerFieldH), 2, ui::kSpaceLG);
                 aiLay_.fVisionPicker    = ui::makeLabeledField(cols[0], ui::kPickerTallH);
                 aiLay_.fTranslatePicker = ui::makeLabeledField(cols[1], ui::kPickerTallH);
+                auto cols2 = ui::splitColumns(body.take(pickerFieldH), 2, ui::kSpaceLG);
+                aiLay_.fSpeechPicker    = ui::makeLabeledField(cols2[0], ui::kPickerTallH);
+                aiLay_.fTtsPicker       = ui::makeLabeledField(cols2[1], ui::kPickerTallH);
             } else {
                 aiLay_.fVisionPicker    = ui::makeLabeledField(body.take(pickerFieldH), ui::kPickerTallH);
                 aiLay_.fTranslatePicker = ui::makeLabeledField(body.take(pickerFieldH), ui::kPickerTallH);
+                aiLay_.fSpeechPicker    = ui::makeLabeledField(body.take(pickerFieldH), ui::kPickerTallH);
+                aiLay_.fTtsPicker       = ui::makeLabeledField(body.take(pickerFieldH), ui::kPickerTallH);
             }
             addTarget(ACT_OPEN_VISION_DROP, aiLay_.fVisionPicker.control, false);
             addTarget(ACT_OPEN_TRANS_DROP, aiLay_.fTranslatePicker.control, false);
-            aiLay_.fSpeechPicker = ui::makeLabeledField(body.take(pickerFieldH), ui::kPickerTallH);
             addTarget(ACT_OPEN_SPEECH_DROP, aiLay_.fSpeechPicker.control, false);
+            addTarget(ACT_OPEN_TTS_DROP, aiLay_.fTtsPicker.control, false);
 
             // Model Library inset launcher row
             aiLay_.modelLibBox = body.take(62.0f);
@@ -116,6 +121,24 @@ float SettingsWindow::layoutAiSetupTab(const LayoutMetrics& m, float y) {
                     aiLay_.fCloudTransModel    = ui::makeLabeledField(r3[0], kInputH);
                     aiLay_.fCloudDecisionModel = ui::makeLabeledField(r3[1], kInputH);
                 }
+            }
+            {
+                ui::HStack h(body.take(ui::kButtonLgH, ui::kSpaceSM), ui::kSpaceMD);
+                RectF segR = h.takeRight(248.0f, ui::kButtonLgH, ui::VAlign::Center);
+                aiLay_.ttsEngineRow = h.takeRemaining();
+                auto seg = ui::layoutSegmented(segR, 2);
+                for (int i = 0; i < 2; ++i) addTarget(ACT_TTS_PROVIDER_SEG, seg.items[i], false, i);
+            }
+            if (ttsProviderIdx_ == 1) {
+                if (isOfficialCloudTtsAuto()) {
+                    aiLay_.fTtsCloudVoice = ui::makeLabeledField(body.take(fieldH, 6.0f), kInputH);
+                } else {
+                    auto cols = ui::splitWeighted(body.take(fieldH, 6.0f), { 0.62f, 0.38f }, 14.0f);
+                    aiLay_.fTtsCloudModel = ui::makeLabeledField(cols[0], kInputH);
+                    aiLay_.fTtsCloudVoice = ui::makeLabeledField(cols[1], kInputH);
+                }
+                float hintH = (body.width() >= 540.0f) ? 18.0f : 32.0f;
+                aiLay_.ttsCloudHint = body.take(hintH, 4.0f);
             }
             ui::HStack actRow(body.take(ui::kControlH, ui::kSpaceSM), ui::kSpaceMD);
             addTarget(ACT_CLOUD_TEST, actRow.takeLeft(measureBtnW(StrId::SetBtnTestConn, 118.0f, 16.0f), ui::kControlH), false);
@@ -222,6 +245,15 @@ void SettingsWindow::renderAiSetupTab(const ui::UiPainter& p, const LayoutMetric
         p.drawLabeledPicker(aiLay_.fSpeechPicker, trW(uiLang_, StrId::SetLblSpeechPicker), sTitle, sSub,
                             isDropdownOpen(DropdownKind::SpeechModel), isTargetHovered(ACT_OPEN_SPEECH_DROP));
 
+        const InstalledModel* ttsm = findInstalledById(selectedTtsId_);
+        if (ttsm && ttsm->role != ModelRole::TextToSpeech) ttsm = nullptr;
+        std::wstring ttsTitle = ttsm ? utf8ToWide(ttsm->displayName) : trW(uiLang_, StrId::SetPickerSystemTts);
+        std::wstring ttsSub = ttsm
+            ? (utf8ToWide(formatBytesHuman(ttsm->totalBytes)) + L" \x00B7 " + trW(uiLang_, StrId::SetRoleTts))
+            : trW(uiLang_, StrId::SetPickerSystemTtsSub);
+        p.drawLabeledPicker(aiLay_.fTtsPicker, trW(uiLang_, StrId::SetLblTtsPicker), ttsTitle, ttsSub,
+                            isDropdownOpen(DropdownKind::TtsModel), isTargetHovered(ACT_OPEN_TTS_DROP));
+
         // Model Library popup launcher row
         p.drawBox(aiLay_.modelLibBox, ui::kRadiusInset, p.br.inset.Get(), p.br.insetBorder.Get());
         {
@@ -326,6 +358,16 @@ void SettingsWindow::renderAiSetupTab(const ui::UiPainter& p, const LayoutMetric
                 p.drawLabeledInput(aiLay_.fCloudDecisionModel, edCloudDecisionModel_, trW(uiLang_, StrId::SetLblCloudDecisionModel));
             }
         }
+        p.drawVCentered(trW(uiLang_, StrId::SetLblTtsEngine), ui::text::body(), aiLay_.ttsEngineRow, p.br.primary.Get());
+        p.drawSegmented(collectSegments(ACT_TTS_PROVIDER_SEG, 2), ttsProviderIdx_,
+                        { trW(uiLang_, StrId::SetTtsEngineSystem), trW(uiLang_, StrId::SetTtsEngineCloud) });
+        if (ttsProviderIdx_ == 1) {
+            if (!isOfficialCloudTtsAuto()) {
+                p.drawLabeledInput(aiLay_.fTtsCloudModel, edTtsCloudModel_, trW(uiLang_, StrId::SetLblTtsCloudModel));
+            }
+            p.drawLabeledInput(aiLay_.fTtsCloudVoice, edTtsCloudVoice_, trW(uiLang_, StrId::SetLblTtsCloudVoice));
+            p.drawText(trW(uiLang_, StrId::SetTtsCloudHint), ui::text::captionWrap(), aiLay_.ttsCloudHint, p.br.muted.Get());
+        }
     } else {
         p.drawSectionLabel(aiLay_.cfgSecHdr, trW(uiLang_, StrId::SetSecOfflineMode));
         p.drawText(trW(uiLang_, StrId::SetOfflineModeDesc), ui::text::captionWrap(), aiLay_.offlineDesc, p.br.muted.Get());
@@ -353,6 +395,15 @@ bool SettingsWindow::handleAiSetupAction(const ClickTarget& ct) {
         case ACT_OPEN_VISION_DROP: openDropdown(DropdownKind::VisionModel, aiLay_.fVisionPicker.control); return true;
         case ACT_OPEN_TRANS_DROP:  openDropdown(DropdownKind::TranslateModel, aiLay_.fTranslatePicker.control); return true;
         case ACT_OPEN_SPEECH_DROP: openDropdown(DropdownKind::SpeechModel, aiLay_.fSpeechPicker.control); return true;
+        case ACT_OPEN_TTS_DROP:    openDropdown(DropdownKind::TtsModel, aiLay_.fTtsPicker.control); return true;
+
+        case ACT_TTS_PROVIDER_SEG:
+            if ((ct.index == 0 || ct.index == 1) && ct.index != ttsProviderIdx_) {
+                ttsProviderIdx_ = ct.index;
+                footerNotice_.clear();
+                relayoutAndRepaint();
+            }
+            return true;
 
         case ACT_TOGGLE_EXT_VISION:
         case ACT_TOGGLE_CLOUD_VISION:

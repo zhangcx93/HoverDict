@@ -38,6 +38,7 @@ private:
     std::string visId_;
     std::string transId_;
     std::string speechId_;
+    std::string ttsId_;
 };
 
 // Defers Main Window history pill-rail updates while the hover popup is open (or while the

@@ -224,5 +224,11 @@ RectI locateWordRectAtCursor(const CapturedImage& img,
                              const std::string& word,
                              const WordLocateHint& hint = {});
 
+// Refines an offline OCR `hit.wordRect` directly against `img` foreground glyph ink:
+// - Tightens bloated raw OCR boxes (vertical line-height padding / horizontal side-bearings) to real glyph ink.
+// - Snaps sub-token slices (e.g. words inside quotes/brackets/code/mixed CJK+Latin boxes) to true pixel glyph boundaries.
+RectI refineOcrWordRectToInk(const CapturedImage& img,
+                             const OcrHit& hit);
+
 } // namespace hoverdict
 

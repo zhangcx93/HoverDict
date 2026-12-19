@@ -11,6 +11,7 @@
 #include "common/utf8.h"
 #include "input/hotkey_monitor.h"
 #include "ocr/win/winrt_ocr.h"
+#include "platform/platform.h"
 #include "platform/process.h"
 #include "qa/win/qa_runner.h"
 #include "ui/theme_tokens.h"
@@ -135,13 +136,15 @@ public:
             }
         }
         regionOverlay_.setSnipCommitCallback([this](const RectI& r) { triggerParagraphRegion(r); });
-        popup_.setSpeakCallback([this](const std::string& t) { return tts_.speakAsync(t); });
+        popup_.setSpeakCallback([this](const std::string& t, const std::string& lang) { return tts_.speakAsync(t, lang); });
         popup_.setStopSpeakCallback([this]() { tts_.cancelPlayback(); });
         popup_.setLookupCallback([this](const std::string& w) { return services_.dictMgr().lookup(w); });
         popup_.setContainsCallback([this](const std::string& w) { return services_.dictMgr().containsWord(w); });
         popup_.setStateCallback([this](bool vis, const RectI& card, const RectI& word,
-                                       bool isNewShow, bool pinned, bool requireEnterBeforeAutoLeave) {
-            hotkeys_.updatePopupState(vis, card, word, isNewShow, pinned, requireEnterBeforeAutoLeave);
+                                       bool isNewShow, bool pinned, bool requireEnterBeforeAutoLeave,
+                                       bool ttsHoldAutoLeave) {
+            hotkeys_.updatePopupState(vis, card, word, isNewShow, pinned,
+                                      requireEnterBeforeAutoLeave, ttsHoldAutoLeave);
             historyUiGate_.setPopupVisible(vis);
             if (vis && isNewShow && captionWnd_.isVisible()) ensureOverlaysAboveCaption();
             if (!vis) {
@@ -161,7 +164,7 @@ public:
         MainWindow::Callbacks mcbs;
         mcbs.onOfflineLookup = [this](const std::string& w) { return services_.dictMgr().lookup(w); };
         mcbs.onAiQuery = [this](uint64_t reqId, const std::string& q) { services_.enqueueMainAiQuery(reqId, q, cfg_); };
-        mcbs.onSpeak = [this](const std::string& t) { return tts_.speakAsync(t); };
+        mcbs.onSpeak = [this](const std::string& t, const std::string& lang) { return tts_.speakAsync(t, lang); };
         mcbs.onStopSpeak = [this]() { tts_.cancelPlayback(); };
         mcbs.onOpenSettings = [this]() { openSettings(); };
         mcbs.onOpenOnboarding = [this]() { openOnboarding(); };
@@ -187,13 +190,13 @@ public:
                 return captionWnd_.tryResolveWordAtScreenPoint(
                     cx, cy,
                     [this](const std::string& w) { return services_.dictMgr().containsWord(w); },
-                    outHit);
+                    outHit,
+                    /*checkWindowOcclusion=*/true);
             },
             [this](bool frozen) { captionWnd_.setHoverLookupFreeze(frozen); });
         services_.startWorkers();
 
-        tts_.updateConfig(cfg_.ttsAccent, cfg_.ttsVoiceHint);
-        tts_.updateCloudConfig(TtsCloudConfig::fromAppConfig(cfg_));
+        syncTtsFromConfig();
         tts_.start([this](uint64_t gen, bool speaking) {
             UiEvent ev;
             ev.kind = UiEvent::Kind::TtsState;
@@ -414,6 +417,7 @@ private:
             [this, activeModels](const AppConfig& c) { applyNewConfig(c); activeModels->update(c); },
             [this, activeModels](const InstalledModel& m) {
                 if (activeModels->matches(m)) {
+                    tts_.unloadLocalRuntimeBlocking();
                     services_.caption().shutdownBlocking();
                     services_.localRuntime().stopManagedLlama();
                 }
@@ -483,6 +487,29 @@ private:
         }
     }
 
+    void syncTtsFromConfig() {
+        tts_.updateConfig(cfg_.ttsAccent, cfg_.ttsVoiceHint);
+        tts_.updateCloudConfig(TtsCloudConfig::fromAppConfig(cfg_));
+        const uint64_t gen = ttsCfgGen_.fetch_add(1, std::memory_order_acq_rel) + 1;
+        if (cfg_.ai.effectiveProvider() != AiProvider::BuiltinLocal ||
+            trimAscii(cfg_.ai.activeTtsModelId).empty()) {
+            tts_.updateLocalConfig(TtsLocalConfig{});
+            return;
+        }
+        AppConfig cfgSnap = cfg_;
+        services_.bgWorker().submit([this, cfgSnap, gen](const std::atomic<bool>& stop) {
+            if (stop.load(std::memory_order_acquire) ||
+                gen != ttsCfgGen_.load(std::memory_order_acquire)) {
+                return;
+            }
+            TtsLocalConfig localCfg = TtsLocalConfig::fromAppConfig(cfgSnap, services_.modelMgr());
+            if (!stop.load(std::memory_order_acquire) &&
+                gen == ttsCfgGen_.load(std::memory_order_acquire)) {
+                tts_.updateLocalConfig(localCfg);
+            }
+        });
+    }
+
     void applyNewConfig(const AppConfig& newCfg) {
         const bool dictsChanged = (newCfg.dictionaries != cfg_.dictionaries) ||
                                   (newCfg.ttsAccent != cfg_.ttsAccent);
@@ -505,8 +532,7 @@ private:
 
         hotkeys_.updateConfig(cfg_);
         if (!cfg_.highlightPickedWord) wordHighlight_.hideImmediate();
-        tts_.updateConfig(cfg_.ttsAccent, cfg_.ttsVoiceHint);
-        tts_.updateCloudConfig(TtsCloudConfig::fromAppConfig(cfg_));
+        syncTtsFromConfig();
         tray_.updateTooltip(cfg_, captionWnd_.isVisible());
         captionWnd_.applyConfig(cfg_);
         if (captionBackendChanged && services_.caption().isActive()) services_.caption().updateConfig(cfg_);
@@ -578,7 +604,10 @@ private:
     }
 
     void startLiveCaption() {
-        if (captionWnd_.isVisible()) return;
+        if (captionWnd_.isVisible()) {
+            if (captionWnd_.isMinimized()) captionWnd_.restore();
+            return;
+        }
         services_.caption().start(cfg_);
         captionWnd_.show(cfg_, services_.caption().snapshot());
         syncLiveCaptionIndicators();
@@ -592,8 +621,12 @@ private:
     }
 
     void toggleLiveCaption() {
-        if (captionWnd_.isVisible()) stopLiveCaption();
-        else startLiveCaption();
+        if (captionWnd_.isVisible()) {
+            if (captionWnd_.isMinimized()) captionWnd_.restore();
+            else stopLiveCaption();
+        } else {
+            startLiveCaption();
+        }
     }
 
     static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -643,6 +676,7 @@ private:
                     wordHighlight_.hideImmediate();
                     regionOverlay_.hideImmediate();
                     hotkeys_.resetKeyState();
+                    tts_.unloadLocalRuntimeAsync();
                     services_.suspendManagedLlamaForStandby(cfg_, [this](const std::string& text, bool ready) {
                         mainWnd_.setAiServerStatus(text, ready);
                     });
@@ -656,6 +690,7 @@ private:
                     services_.checkIdleManagedLlamaUnload(cfg_, [this](const std::string& text, bool ready) {
                         mainWnd_.setAiServerStatus(text, ready);
                     });
+                    tts_.checkLocalIdleUnload(platform::monotonicMs());
                     if (!wordHighlight_.isVisible()) {
                         capture_.releaseIdleDuplicator(30000ULL);
                     }
@@ -705,7 +740,10 @@ private:
                     case IDM_TRAY_OPEN_MAIN:        mainWnd_.showAndFocus(); break;
                     case IDM_TRAY_TOGGLE_ENABLED:   cfg_.enabled = !cfg_.enabled; applyNewConfig(cfg_); break;
                     case IDM_TRAY_TOGGLE_AUTOREAD:  cfg_.autoReadOnHover = !cfg_.autoReadOnHover; applyNewConfig(cfg_); break;
-                    case IDM_TRAY_LIVE_CAPTION:     toggleLiveCaption(); break;
+                    case IDM_TRAY_LIVE_CAPTION:
+                        if (captionWnd_.isVisible()) stopLiveCaption();
+                        else startLiveCaption();
+                        break;
                     case IDM_TRAY_TRANSLATE_REGION: startRegionSnipMode(); break;
                     case IDM_TRAY_IMPORT_DICT: {
                         HWND owner = mainWnd_.isVisible() ? mainWnd_.hwnd() : ctrlHwnd_.load(std::memory_order_acquire);
@@ -770,6 +808,7 @@ private:
     std::mutex hookQueueMu_;
     std::deque<HookEvent> hookQueue_;
     std::atomic<bool> shuttingDown_{ false };
+    std::atomic<uint64_t> ttsCfgGen_{ 0 };
 };
 
 } // namespace

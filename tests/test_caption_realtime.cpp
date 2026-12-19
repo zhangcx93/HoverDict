@@ -5,6 +5,7 @@
 #include "caption/caption_reconciler.h"
 #include "caption/caption_text_format.h"
 #include "caption/caption_translator.h"
+#include "caption/local_speech_stream.h"
 #include "caption/realtime_caption_session.h"
 #include "ui/caption_animator.h"
 #include "ui/caption_layout.h"
@@ -2358,5 +2359,291 @@ void testRealtimeStreamingCaptionPipeline() {
         EXPECT_TRUE(done && finalOk);
         EXPECT_TRUE(!leakedPartial);
         EXPECT_EQ(finalTr, std::string(""));
+    }
+
+    // 27) LocalSpeechStream end-to-end against loopback mock llama-server:
+    //     verifies greedy temperature=0, system hotword+prior context injection, audio-only user turn,
+    //     growing-window in-place auto-correction, LA-2 sentence peeling, and zero forced mid-sentence breaks!
+    {
+        ensureTestWinsockInit();
+        WsTestSock lsock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        EXPECT_TRUE(lsock != kWsInvalidSock);
+        int opt = 1;
+        setsockopt(lsock, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&opt), sizeof(opt));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        EXPECT_TRUE(bind(lsock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+        EXPECT_TRUE(listen(lsock, 16) == 0);
+        sockaddr_in bound{};
+#ifdef _WIN32
+        int blen = sizeof(bound);
+#else
+        socklen_t blen = sizeof(bound);
+#endif
+        getsockname(lsock, reinterpret_cast<sockaddr*>(&bound), &blen);
+        const int mockPort = ntohs(bound.sin_port);
+
+        std::atomic<bool> stopSrv{ false };
+        std::mutex reqMu;
+        std::vector<std::string> capturedSystems;
+        std::vector<double> capturedTemps;
+        std::vector<size_t> capturedUserParts;
+        std::atomic<int> callNum{ 0 };
+
+        std::thread srvThr([&]() {
+            while (!stopSrv.load(std::memory_order_acquire)) {
+                fd_set rfds;
+                FD_ZERO(&rfds);
+                FD_SET(lsock, &rfds);
+                timeval tv{ 0, 30000 };
+                if (select(static_cast<int>(lsock) + 1, &rfds, nullptr, nullptr, &tv) <= 0) continue;
+                WsTestSock cli = accept(lsock, nullptr, nullptr);
+                if (cli == kWsInvalidSock) continue;
+
+                std::string raw;
+                char buf[4096];
+                size_t hdrEnd = std::string::npos;
+                size_t contentLen = 0;
+                while (raw.size() < 4 * 1024 * 1024) {
+                    int r = recv(cli, buf, sizeof(buf), 0);
+                    if (r <= 0) break;
+                    raw.append(buf, static_cast<size_t>(r));
+                    if (hdrEnd == std::string::npos) {
+                        hdrEnd = raw.find("\r\n\r\n");
+                        if (hdrEnd != std::string::npos) {
+                            const std::string low = toLowerAscii(raw.substr(0, hdrEnd));
+                            const size_t cl = low.find("content-length:");
+                            if (cl != std::string::npos) {
+                                contentLen = static_cast<size_t>(std::strtoull(low.c_str() + cl + 15, nullptr, 10));
+                            }
+                        }
+                    }
+                    if (hdrEnd != std::string::npos && raw.size() >= hdrEnd + 4 + contentLen) break;
+                }
+                const std::string body = (hdrEnd != std::string::npos) ? raw.substr(hdrEnd + 4) : std::string{};
+                JsonValue j;
+                if (JsonValue::parse(body, j) && j.isObject()) {
+                    std::string sys;
+                    size_t uParts = 0;
+                    if (j.get("messages").isArray()) {
+                        for (const auto& m : j.get("messages").asArray()) {
+                            if (m.get("role").asString() == "system") sys = m.get("content").asString();
+                            if (m.get("role").asString() == "user" && m.get("content").isArray()) {
+                                uParts = m.get("content").asArray().size();
+                            }
+                        }
+                    }
+                    std::lock_guard<std::mutex> lk(reqMu);
+                    capturedSystems.push_back(sys);
+                    capturedTemps.push_back(j.get("temperature").asDouble(-1.0));
+                    capturedUserParts.push_back(uParts);
+                }
+
+                const int n = ++callNum;
+                std::string reply;
+                if (n == 1) {
+                    // Early partial mishearing ("new role")
+                    reply = "language English<asr_text>We built a new role";
+                } else if (n == 2) {
+                    // Growing window auto-corrects "new role" -> "neural network." and starts Sentence 2!
+                    reply = "language English\nWe built a neural network. Now let's";
+                } else {
+                    // Confirms Sentence 1 (LA-2 peel!) and finishes Sentence 2 cleanly!
+                    reply = "language English\nWe built a neural network. Now let's test speed.";
+                }
+
+                JsonValue delta = JsonValue::object();
+                delta["content"] = reply;
+                JsonValue ch = JsonValue::object();
+                ch["index"] = 0;
+                ch["delta"] = std::move(delta);
+                JsonValue choices = JsonValue::array();
+                choices.push_back(std::move(ch));
+                JsonValue chunk = JsonValue::object();
+                chunk["choices"] = std::move(choices);
+                const std::string sse = "data: " + chunk.dump() + "\n\ndata: [DONE]\n\n";
+                const std::string resp =
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n"
+                    "Content-Length: " + std::to_string(sse.size()) + "\r\n\r\n" + sse;
+                sendAllBytes(cli, resp.data(), resp.size());
+                closeWsTestSock(cli);
+            }
+        });
+
+        std::mutex recMu;
+        std::condition_variable recCv;
+        CaptionReconciler rec;
+        int interimCount = 0;
+        int finalCount = 0;
+
+        LocalSpeechStream stream;
+        LocalSpeechWindowConfig wcfg;
+        wcfg.leadInMinFrames = 24;
+        wcfg.redecodeStepFrames = 24;
+        wcfg.endPauseSilenceFrames = 30; // 600ms in test
+        stream.setEndpointOverrideForTests(
+            "http://127.0.0.1:" + std::to_string(mockPort) + "/v1/chat/completions", "qwen3-asr-test", wcfg);
+
+        LocalSpeechStream::Callbacks scbs;
+        scbs.onInterimTranscript = [&](uint64_t, const std::string& text) {
+            std::lock_guard<std::mutex> lk(recMu);
+            std::vector<RealtimeSegmentAction> acts;
+            rec.applyRealtimeInterim(text, platform::monotonicMs(), false, acts);
+            ++interimCount;
+            recCv.notify_all();
+        };
+        scbs.onFinalTranscript = [&](uint64_t, const std::string& text) {
+            std::lock_guard<std::mutex> lk(recMu);
+            rec.commitRealtimeFinal(text, platform::monotonicMs(), false);
+            ++finalCount;
+            recCv.notify_all();
+        };
+        scbs.queryContext = [&](uint64_t, std::string& outHint, std::string& outPrior) {
+            outHint = "HoverDict, Qwen3-ASR";
+            outPrior = "Welcome back everyone.";
+        };
+        stream.setCallbacks(std::move(scbs));
+
+        AppConfig lcfg;
+        InstalledModel lm;
+        lm.id = "qwen3-asr-test";
+        auto cancel = std::make_shared<std::atomic<bool>>(false);
+        stream.configureSession(1, lcfg, lm, cancel, /*requestWarmup=*/false);
+
+        auto sp600 = makeTestSpeechPcm16(600);
+        // Step 1: 600ms speech -> triggers pass 1 ("We built a new role")
+        stream.pushPcm16(sp600.data(), sp600.size(), true);
+        {
+            std::unique_lock<std::mutex> lk(recMu);
+            recCv.wait_for(lk, std::chrono::seconds(4), [&]() { return interimCount >= 1; });
+        }
+        EXPECT_EQ(rec.segments().size(), static_cast<size_t>(1));
+        EXPECT_EQ(rec.segments()[0].original, std::string("We built a new role"));
+
+        // Step 2: 600ms more speech -> triggers pass 2 (auto-corrects "new role" -> "neural network." in place!)
+        stream.pushPcm16(sp600.data(), sp600.size(), true);
+        {
+            std::unique_lock<std::mutex> lk(recMu);
+            recCv.wait_for(lk, std::chrono::seconds(4), [&]() { return interimCount >= 2; });
+        }
+        EXPECT_EQ(rec.segments().size(), static_cast<size_t>(1));
+        EXPECT_EQ(rec.segments()[0].original, std::string("We built a neural network. Now let's"));
+
+        // Step 3: 600ms more speech -> triggers pass 3 (LA-2 peels S1 immutably and starts S2 below!)
+        stream.pushPcm16(sp600.data(), sp600.size(), true);
+        {
+            std::unique_lock<std::mutex> lk(recMu);
+            recCv.wait_for(lk, std::chrono::seconds(4), [&]() { return interimCount >= 3; });
+        }
+        EXPECT_EQ(rec.segments().size(), static_cast<size_t>(2));
+        EXPECT_EQ(rec.segments()[0].original, std::string("We built a neural network."));
+        EXPECT_EQ(rec.segments()[1].original, std::string("Now let's test speed."));
+
+        // Step 4: 700ms pause -> commits cleanly with zero extra rows!
+        std::vector<int16_t> sil700((kCaptionSampleRate * 700) / 1000, 0);
+        stream.pushPcm16(sil700.data(), sil700.size(), true);
+        {
+            std::unique_lock<std::mutex> lk(recMu);
+            recCv.wait_for(lk, std::chrono::seconds(4), [&]() { return finalCount >= 1; });
+        }
+
+        stream.shutdownBlocking();
+        stream.shutdownWorker();
+        stopSrv.store(true, std::memory_order_release);
+        closeWsTestSock(lsock);
+        if (srvThr.joinable()) srvThr.join();
+
+        EXPECT_EQ(rec.segments().size(), static_cast<size_t>(2));
+        EXPECT_EQ(rec.segments()[0].original, std::string("We built a neural network."));
+        EXPECT_EQ(rec.segments()[1].original, std::string("Now let's test speed."));
+        {
+            std::lock_guard<std::mutex> lk(reqMu);
+            EXPECT_TRUE(capturedSystems.size() >= 3);
+            EXPECT_TRUE(capturedSystems[0].find("HoverDict, Qwen3-ASR") != std::string::npos);
+            EXPECT_TRUE(capturedSystems[0].find("Welcome back everyone.") != std::string::npos);
+            EXPECT_EQ(capturedTemps[0], 0.0);
+            EXPECT_EQ(capturedUserParts[0], static_cast<size_t>(1)); // Audio-only user turn!
+        }
+    }
+
+    // 28) Gemini Live dynamic `updatePromptHint`: pre-warms a fresh socket with newly discovered
+    //     `customVocabulary` and swaps seamlessly at a clean pause without waiting 95 seconds!
+    {
+        std::mutex vmu;
+        std::condition_variable vcv;
+        std::vector<size_t> setupVocabCounts;
+        std::string postSwapTranscript;
+
+        LoopbackMockWsServer vocabSrv;
+        EXPECT_TRUE(vocabSrv.start([&](const LoopbackMockWsServer::ClientConn& cc) {
+            uint8_t op = 0;
+            std::string msg;
+            if (!cc.recvMsg(op, msg)) return;
+            size_t vocabCnt = 0;
+            JsonValue setup;
+            if (JsonValue::parse(msg, setup) && setup.has("setup")) {
+                const auto& cv = setup.get("setup").get("inputAudioTranscription").get("customVocabulary");
+                if (cv.isArray()) vocabCnt = cv.asArray().size();
+            }
+            {
+                std::lock_guard<std::mutex> lk(vmu);
+                setupVocabCounts.push_back(vocabCnt);
+            }
+            vcv.notify_all();
+            cc.sendText("{\"setupComplete\":{}}");
+            while (cc.recvMsg(op, msg)) {
+                if (op == 0x8) break;
+                JsonValue j;
+                if (JsonValue::parse(msg, j) && j.get("realtimeInput").get("audio").isObject()) {
+                    if (vocabCnt >= 3) {
+                        cc.sendText("{\"serverContent\":{\"inputTranscription\":{\"text\":\"Roadhog swapped cleanly.\"}}}");
+                    }
+                }
+            }
+        }));
+
+        RealtimeCaptionSession vrt;
+        RealtimeSessionConfig vcfg;
+        vcfg.kind = RealtimeStreamKind::GeminiLiveTranscribe;
+        vcfg.endpoint = "http://127.0.0.1:" + std::to_string(vocabSrv.port()) + "/v1beta";
+        vcfg.apiKey = "test-key";
+        vcfg.vocabRefreshMinAgeMs = 80;
+
+        RealtimeCaptionCallbacks vcbs;
+        vcbs.onFinalTranscript = [&](const std::string& t) {
+            std::lock_guard<std::mutex> lk(vmu);
+            postSwapTranscript = t;
+            vcv.notify_all();
+        };
+
+        vrt.start(vcfg, std::move(vcbs));
+        for (int i = 0; i < 80 && !vrt.isConnected(); ++i) platform::sleepMs(15);
+        EXPECT_TRUE(vrt.isConnected());
+        platform::sleepMs(100);
+
+        // Background context accumulator discovers domain vocabulary -> triggers pre-warmed vocab-refresh!
+        vrt.updatePromptHint("Overwatch, Roadhog, Tracer");
+        {
+            std::unique_lock<std::mutex> lk(vmu);
+            vcv.wait_for(lk, std::chrono::seconds(4), [&]() { return setupVocabCounts.size() >= 2; });
+        }
+        platform::sleepMs(80);
+        auto spVocab = makeTestSpeechPcm16(200);
+        vrt.pushPcm16(spVocab.data(), spVocab.size());
+        {
+            std::unique_lock<std::mutex> lk(vmu);
+            vcv.wait_for(lk, std::chrono::seconds(4), [&]() { return !postSwapTranscript.empty(); });
+        }
+        vrt.stop();
+        vocabSrv.stop();
+
+        EXPECT_TRUE(setupVocabCounts.size() >= 2);
+        if (setupVocabCounts.size() >= 2) {
+            EXPECT_EQ(setupVocabCounts[0], static_cast<size_t>(0));
+            EXPECT_EQ(setupVocabCounts[1], static_cast<size_t>(3));
+        }
+        EXPECT_EQ(postSwapTranscript, std::string("Roadhog swapped cleanly."));
     }
 }

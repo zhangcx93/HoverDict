@@ -46,6 +46,135 @@ bool interimUtteranceSharesContext(const std::string& oldNorm, const std::string
     return false;
 }
 
+bool hasSentencePunctAt(const std::string& text, size_t bytePos) {
+    if (bytePos >= text.size()) return false;
+    size_t next = bytePos;
+    const uint32_t cp = decodeUtf8Codepoint(text, next);
+    return cp == '.' || cp == '?' || cp == '!' || cp == ',' || cp == ';' ||
+           cp == 0x3002u || cp == 0xFF1Fu || cp == 0xFF01u || cp == 0xFF0Cu || cp == 0xFF1Bu;
+}
+
+// Handles both clean slides (0 leaked tokens) and 1..6 leaked trailing shard tokens from the last
+// committed anchor right before the open active tail (e.g. "Cases. So, so the claim...").
+bool tryAlignSlideOntoActiveTail(const std::string& incoming,
+                                 const std::string& activeTailOrig,
+                                 const std::vector<std::string>* lastAnchorToks,
+                                 std::string& outAligned) {
+    outAligned.clear();
+    const std::string curNorm = normalizeCaptionCompareKey(activeTailOrig);
+    const std::string incNorm = normalizeCaptionCompareKey(incoming);
+    if (curNorm.size() < 6u || incNorm.size() < 6u) return false;
+
+    const size_t checkLen = std::min<size_t>({ curNorm.size(), incNorm.size(), 12u });
+    if (checkLen >= 6u && curNorm.compare(0, checkLen, incNorm, 0, checkLen) == 0) {
+        outAligned = incoming;
+        return true;
+    }
+
+    const auto tailToks = extractCaptionMatchTokens(activeTailOrig);
+    const auto incToks = extractCaptionMatchTokens(incoming);
+    if (tailToks.size() < 2u || incToks.size() < 3u) return false;
+
+    const bool cjk = isCjkDominantUtf8(activeTailOrig);
+    const size_t needToks = std::min<size_t>(tailToks.size(), cjk ? 4u : 3u);
+    const size_t maxLeadShard = std::min<size_t>(6u, incToks.size() - needToks);
+
+    for (size_t startTi = 1; startTi <= maxLeadShard; ++startTi) {
+        bool shardPlausible = false;
+        if (lastAnchorToks && !lastAnchorToks->empty()) {
+            const std::string& ancLast = lastAnchorToks->back();
+            const std::string& shardLast = incToks[startTi - 1].norm;
+            if (shardLast == ancLast || areCaptionWordsFuzzyEchoEqual(shardLast, ancLast)) {
+                shardPlausible = true;
+            }
+        }
+        if (!shardPlausible && startTi <= 3u && hasSentencePunctAt(incoming, incToks[startTi - 1].endByte)) {
+            shardPlausible = true;
+        }
+        if (!shardPlausible) continue;
+
+        size_t matchedToks = 0;
+        size_t matchedBytes = 0;
+        while (matchedToks < tailToks.size() && startTi + matchedToks < incToks.size()) {
+            const std::string& a = tailToks[matchedToks].norm;
+            const std::string& b = incToks[startTi + matchedToks].norm;
+            if (a == b || areCaptionWordsFuzzyEchoEqual(a, b)) {
+                matchedBytes += a.size();
+                ++matchedToks;
+            } else {
+                break;
+            }
+        }
+        const size_t minBytes = (tailToks.size() == 2u) ? 7u : 8u;
+        if (matchedToks >= needToks && matchedBytes >= minBytes) {
+            outAligned = trimAscii(incoming.substr(incToks[startTi].startByte));
+            return !outAligned.empty();
+        }
+    }
+    return false;
+}
+
+enum class ClippedTailRelation : uint8_t {
+    None = 0,
+    ContainedSuffix,
+    ExtendedContinuation
+};
+
+// Detects when an audio rolling window slid past the start of `activeOrig`, producing either a pure
+// trailing substring of `activeOrig` (must be suppressed, never re-emitted!) or a trailing suffix
+// followed by new continuation words (seamlessly stitched onto `activeOrig`).
+ClippedTailRelation detectClippedActiveTailRelation(const std::string& activeOrig,
+                                                    const std::string& incoming,
+                                                    std::string& outStitched) {
+    outStitched.clear();
+    const std::string actNorm = normalizeCaptionCompareKey(activeOrig);
+    const std::string incNorm = normalizeCaptionCompareKey(incoming);
+    if (actNorm.size() < 10u || incNorm.size() < 6u) return ClippedTailRelation::None;
+
+    if (incNorm.size() + 3u < actNorm.size()) {
+        const size_t pos = actNorm.find(incNorm);
+        if (pos != std::string::npos && pos > 0 &&
+            (incNorm.size() >= 10u || pos + incNorm.size() + 8u >= actNorm.size())) {
+            return ClippedTailRelation::ContainedSuffix;
+        }
+    }
+
+    const auto actToks = extractCaptionMatchTokens(activeOrig);
+    const auto incToks = extractCaptionMatchTokens(incoming);
+    const bool cjk = isCjkDominantUtf8(activeOrig);
+    const size_t minOvToks = cjk ? 4u : 2u;
+    if (actToks.size() < minOvToks + 2u || incToks.size() <= minOvToks) return ClippedTailRelation::None;
+
+    for (size_t startA = 1; startA + minOvToks <= actToks.size(); ++startA) {
+        size_t ai = startA;
+        size_t ti = 0;
+        size_t matchedBytes = 0;
+        while (ai < actToks.size() && ti < incToks.size()) {
+            if (actToks[ai].norm == incToks[ti].norm ||
+                areCaptionWordsFuzzyEchoEqual(actToks[ai].norm, incToks[ti].norm)) {
+                matchedBytes += actToks[ai].norm.size();
+                ++ai;
+                ++ti;
+            } else {
+                break;
+            }
+        }
+        if (ai == actToks.size() && ti >= minOvToks && ti < incToks.size() && matchedBytes >= 8u) {
+            outStitched = joinOverlapDedupedTranscript(activeOrig, incoming);
+            if (!outStitched.empty()) return ClippedTailRelation::ExtendedContinuation;
+        }
+    }
+    return ClippedTailRelation::None;
+}
+
+bool isTrailingSuffixOfText(const std::string& candidate, const std::string& reference) {
+    const std::string candNorm = normalizeCaptionCompareKey(candidate);
+    const std::string refNorm = normalizeCaptionCompareKey(reference);
+    if (candNorm.size() < 8u || candNorm.size() >= refNorm.size()) return false;
+    const size_t pos = refNorm.find(candNorm);
+    return pos != std::string::npos && pos > 0 && (pos + candNorm.size() + 6u >= refNorm.size());
+}
+
 } // namespace
 
 std::string CaptionReconciler::findPriorSentenceContext(uint64_t excludeSegId) const {
@@ -63,11 +192,15 @@ std::string CaptionReconciler::findPriorSentenceContext(uint64_t excludeSegId) c
 
 std::string CaptionReconciler::buildPriorDialogueContext(uint64_t excludeSegId,
                                                          size_t maxTurns,
-                                                         size_t maxBytes) const {
+                                                         size_t maxBytes,
+                                                         uint64_t nowMs,
+                                                         uint64_t maxAgeMs,
+                                                         bool includeTranslations) const {
     if (segments_.empty() || maxTurns == 0 || maxBytes == 0) return {};
     bool passedExcluded = (excludeSegId == 0);
     std::vector<std::string> lines;
     size_t usedBytes = 0;
+    uint64_t prevTurnTs = nowMs;
 
     for (auto it = segments_.rbegin(); it != segments_.rend() && lines.size() < maxTurns; ++it) {
         if (!passedExcluded) {
@@ -76,8 +209,14 @@ std::string CaptionReconciler::buildPriorDialogueContext(uint64_t excludeSegId,
         }
         if (it->id == activeTailSegId_ || it->original.empty()) continue;
 
+        if (nowMs > 0 && maxAgeMs > 0 && it->updatedAtMs > 0) {
+            if (nowMs >= it->updatedAtMs && (nowMs - it->updatedAtMs) > maxAgeMs) break;
+            if (prevTurnTs >= it->updatedAtMs && (prevTurnTs - it->updatedAtMs) > maxAgeMs) break;
+            prevTurnTs = it->updatedAtMs;
+        }
+
         std::string line = "- " + it->original;
-        if (!it->translation.empty() && !it->sameLanguage) {
+        if (includeTranslations && !it->translation.empty() && !it->sameLanguage) {
             line += " => " + it->translation;
         }
         if (usedBytes + line.size() + 1 > maxBytes) {
@@ -153,18 +292,65 @@ bool CaptionReconciler::applyRealtimeInterim(const std::string& rawInterim,
         for (const auto& a : committedTurnAnchors_) anchorPtrs.push_back(&a.tokens);
 
         if (!stripCommittedTurnAnchors(echoStripped, anchorPtrs, remaining)) {
-            // Server silently reset its cumulative turn buffer without emitting FINAL:
-            // seal the prior turn cleanly so earlier rows are never overwritten or duplicated.
-            auto sealed = sealOpenRealtimeTurn(nowMs, expectTranslation);
-            for (auto& act : sealed) outActions.push_back(std::move(act));
-            if (!sealed.empty()) changed = true;
-            turnPrevFinal_ = findPriorSentenceContext(0);
-            echoStripped = stripPreviousTurnTailEcho(cleanFull, turnPrevFinal_);
-            if (echoStripped.empty()) return changed;
-            remaining = echoStripped;
+            // Check whether a sliding window dropped earlier committed anchors right before our open
+            // `activeTailSegId_` (possibly leaving a 1..6 token leaked shard like "Cases."), or even
+            // slid past the front of `activeTailSegId_` itself.
+            bool handledSlide = false;
+            if (activeTailSegId_ != 0) {
+                if (const CaptionSegment* curTail = findById(activeTailSegId_)) {
+                    std::string aligned;
+                    const std::vector<std::string>* lastAnc =
+                        committedTurnAnchors_.empty() ? nullptr : &committedTurnAnchors_.back().tokens;
+                    if (tryAlignSlideOntoActiveTail(echoStripped, curTail->original, lastAnc, aligned)) {
+                        committedTurnAnchors_.clear();
+                        remaining = std::move(aligned);
+                        handledSlide = true;
+                    } else {
+                        std::string stitched;
+                        const auto rel = detectClippedActiveTailRelation(curTail->original, echoStripped, stitched);
+                        if (rel == ClippedTailRelation::ContainedSuffix) {
+                            return changed;
+                        }
+                        if (rel == ClippedTailRelation::ExtendedContinuation) {
+                            committedTurnAnchors_.clear();
+                            remaining = std::move(stitched);
+                            handledSlide = true;
+                        }
+                    }
+                }
+            }
+            if (!handledSlide) {
+                // Server silently reset its cumulative turn buffer without emitting FINAL:
+                // seal the prior turn cleanly so earlier rows are never overwritten or duplicated.
+                auto sealed = sealOpenRealtimeTurn(nowMs, expectTranslation);
+                for (auto& act : sealed) outActions.push_back(std::move(act));
+                if (!sealed.empty()) changed = true;
+                turnPrevFinal_ = findPriorSentenceContext(0);
+                echoStripped = stripPreviousTurnTailEcho(cleanFull, turnPrevFinal_);
+                if (echoStripped.empty()) return changed;
+                remaining = echoStripped;
+            }
         } else if (remaining.empty()) {
             return false;
         }
+    } else if (activeTailSegId_ != 0) {
+        // Even with 0 committed anchors (single long sentence), guard against a rolling slide clipping
+        // the front of `activeTailSegId_` (returning only its trailing suffix or suffix+continuation).
+        if (const CaptionSegment* curTail = findById(activeTailSegId_)) {
+            std::string stitched;
+            const auto rel = detectClippedActiveTailRelation(curTail->original, remaining, stitched);
+            if (rel == ClippedTailRelation::ContainedSuffix) {
+                return changed;
+            }
+            if (rel == ClippedTailRelation::ExtendedContinuation) {
+                remaining = std::move(stitched);
+            }
+        }
+    }
+
+    if (committedTurnAnchors_.empty() && activeTailSegId_ == 0 && !segments_.empty() &&
+        isTrailingSuffixOfText(remaining, segments_.back().original)) {
+        return changed;
     }
 
     auto sentences = splitCaptionSentences(remaining);
@@ -291,6 +477,10 @@ bool CaptionReconciler::applyRealtimeInterim(const std::string& rawInterim,
             (activeTailStableHits_ >= 2u) ||
             (nowMs >= activeTailCreatedMs_ && (nowMs - activeTailCreatedMs_) >= 700ULL);
 
+        if (oldNormLen >= 16 && newNormLen >= 8 && newNormLen + 4 < oldNormLen &&
+            oldNorm.find(newNorm) != std::string::npos) {
+            return changed;
+        }
         if (oldNormLen >= 16 && newNormLen * 2 < oldNormLen) {
             if (sharesOldUtterance) {
                 return changed;
@@ -355,19 +545,62 @@ std::vector<RealtimeSegmentAction> CaptionReconciler::commitRealtimeFinal(const 
     const std::string cleanFull = sanitizeCaptionTranscript(rawFinal);
 
     std::string remaining = cleanFull;
+    bool keepActiveTailIntactOnFinal = false;
     if (!committedTurnAnchors_.empty()) {
         std::vector<const std::vector<std::string>*> anchorPtrs;
         anchorPtrs.reserve(committedTurnAnchors_.size());
         for (const auto& a : committedTurnAnchors_) anchorPtrs.push_back(&a.tokens);
 
         if (!stripCommittedTurnAnchors(cleanFull, anchorPtrs, remaining)) {
-            auto sealed = sealOpenRealtimeTurn(nowMs, expectTranslation);
-            for (auto& act : sealed) actions.push_back(std::move(act));
-            remaining = cleanFull;
+            bool handledSlide = false;
+            if (activeTailSegId_ != 0) {
+                if (const CaptionSegment* curTail = findById(activeTailSegId_)) {
+                    std::string aligned;
+                    const std::vector<std::string>* lastAnc = &committedTurnAnchors_.back().tokens;
+                    if (tryAlignSlideOntoActiveTail(cleanFull, curTail->original, lastAnc, aligned)) {
+                        committedTurnAnchors_.clear();
+                        remaining = std::move(aligned);
+                        handledSlide = true;
+                    } else {
+                        std::string stitched;
+                        const auto rel = detectClippedActiveTailRelation(curTail->original, cleanFull, stitched);
+                        if (rel == ClippedTailRelation::ContainedSuffix) {
+                            keepActiveTailIntactOnFinal = true;
+                            remaining.clear();
+                            handledSlide = true;
+                        } else if (rel == ClippedTailRelation::ExtendedContinuation) {
+                            committedTurnAnchors_.clear();
+                            remaining = std::move(stitched);
+                            handledSlide = true;
+                        }
+                    }
+                }
+            }
+            if (!handledSlide) {
+                auto sealed = sealOpenRealtimeTurn(nowMs, expectTranslation);
+                for (auto& act : sealed) actions.push_back(std::move(act));
+                remaining = cleanFull;
+            }
+        }
+    } else if (activeTailSegId_ != 0 && !remaining.empty()) {
+        if (const CaptionSegment* curTail = findById(activeTailSegId_)) {
+            std::string stitched;
+            const auto rel = detectClippedActiveTailRelation(curTail->original, remaining, stitched);
+            if (rel == ClippedTailRelation::ContainedSuffix) {
+                keepActiveTailIntactOnFinal = true;
+                remaining.clear();
+            } else if (rel == ClippedTailRelation::ExtendedContinuation) {
+                remaining = std::move(stitched);
+            }
         }
     }
 
-    auto sentences = splitCaptionSentences(remaining);
+    if (!keepActiveTailIntactOnFinal && committedTurnAnchors_.empty() && activeTailSegId_ == 0 &&
+        !segments_.empty() && isTrailingSuffixOfText(remaining, segments_.back().original)) {
+        remaining.clear();
+    }
+
+    auto sentences = keepActiveTailIntactOnFinal ? std::vector<std::string>{} : splitCaptionSentences(remaining);
     peelRunOnCaptionClauses(sentences, /*hardMaxOnly=*/true, /*maxPeels=*/4);
 
     if (committedTurnAnchors_.empty() && activeTailSegId_ == 0 && !segments_.empty()) {
@@ -562,6 +795,26 @@ std::vector<RealtimeSegmentAction> CaptionReconciler::collectUntranslatedRecent(
     }
     std::reverse(out.begin(), out.end());
     return out;
+}
+
+double CaptionReconciler::computeTurnCommittedRatio(const std::string& rawInterim) const {
+    if (committedTurnAnchors_.empty()) return 0.0;
+    const std::string cleanFull = sanitizeCaptionTranscript(rawInterim, /*streamingPartial=*/true);
+    const std::string echoStripped = stripPreviousTurnTailEcho(cleanFull, turnPrevFinal_);
+    const size_t fullNorm = normalizeCaptionCompareKey(echoStripped).size();
+    if (fullNorm < 8u) return 0.0;
+
+    size_t tailNorm = 0;
+    if (activeTailSegId_ != 0) {
+        for (auto it = segments_.rbegin(); it != segments_.rend(); ++it) {
+            if (it->id == activeTailSegId_) {
+                tailNorm = normalizeCaptionCompareKey(it->original).size();
+                break;
+            }
+        }
+    }
+    if (fullNorm <= tailNorm) return 0.0;
+    return std::clamp(static_cast<double>(fullNorm - tailNorm) / static_cast<double>(fullNorm), 0.0, 0.90);
 }
 
 } // namespace hoverdict

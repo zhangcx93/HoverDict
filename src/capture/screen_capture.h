@@ -87,6 +87,11 @@ public:
     // Called on display topology / HDR / resolution / DPI changes to tear down stale capture resources.
     virtual void invalidate() = 0;
 
+    // Computes the top-panel VLM context crop in `img` pixel coordinates for `cropMode`.
+    static RectI computeVlmContextCropRect(const CapturedImage& img,
+                                           const RectI* focusScreenRect = nullptr,
+                                           VlmCropMode cropMode = VlmCropMode::ProseParagraph);
+
     // Shared cross-platform VLM image encoders (pixel crop + bicubic zoom strip + cursor marker + OS JPEG codec).
     static bool encodeRoiWithCursorMarkerJpeg(const CapturedImage& img,
                                               std::vector<uint8_t>& outJpeg,

@@ -35,6 +35,8 @@ public:
     void setCallbacks(Callbacks cbs);
     void show(const AppConfig& cfg, const CaptionViewSnapshot& initialSnap);
     void hide();
+    void minimize();
+    void restore();
     void applyConfig(const AppConfig& cfg);
     void applySnapshot(const CaptionViewSnapshot& snap);
 
@@ -42,11 +44,13 @@ public:
     void setClickThroughLocked(bool locked);
     bool isClickThroughLocked() const;
     bool isVisible() const;
+    bool isMinimized() const;
 
     bool tryResolveWordAtScreenPoint(int screenX,
                                      int screenY,
                                      const DictContainsFn& dictContains,
-                                     OcrHit& outHit) const;
+                                     OcrHit& outHit,
+                                     bool checkWindowOcclusion = false) const;
 
     struct Impl;
 private:

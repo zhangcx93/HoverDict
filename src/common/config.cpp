@@ -110,6 +110,7 @@ void visitAiScalarFields(Ai& a, const F& f) {
     f.field("active_vision_model_id", a.activeVisionModelId);
     f.field("active_translate_model_id", a.activeTranslateModelId);
     f.field("active_speech_model_id", a.activeSpeechModelId);
+    f.field("active_tts_model_id", a.activeTtsModelId);
     f.field("translate_is_dedicated_mt", a.translateIsDedicatedMt);
     f.field("endpoint", a.endpoint);
     f.field("model", a.model);

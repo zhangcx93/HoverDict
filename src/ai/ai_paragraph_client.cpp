@@ -178,10 +178,8 @@ AiExplainResult AiClient::explainOrTranslateText(const AppConfig& cfg,
 bool AiClient::alignSentencePair(const AppConfig& cfg,
                                  const HighlightedText& sentence,
                                  const HighlightedText& translation,
-                                 const std::function<DictEntry(const std::string&)>& dictLookup,
                                  std::vector<WordAlignment>& outAlignments,
-                                 const std::atomic<bool>* cancelFlag,
-                                 const std::vector<WordAlignment>* precomputedDictAlignments) {
+                                 const std::atomic<bool>* cancelFlag) {
     outAlignments.clear();
     if (sentence.text.empty() || translation.text.empty()) return false;
     if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) return false;
@@ -214,19 +212,8 @@ bool AiClient::alignSentencePair(const AppConfig& cfg,
     if (!arrVal) return false;
 
     auto rawPairs = parseRawAlignmentPairs(*arrVal);
-    // Contextual LLM pairs are primary (preserving full compounds & repeated words); offline dict fills unclaimed gaps.
-    std::vector<WordAlignment> llmResolved = resolveWordAlignments(sentence, translation, rawPairs);
-    const ScriptCounts alignSc = countScriptsUtf8(sentence.text);
-    const bool allowDictGapFill = (alignSc.kana == 0 && alignSc.hangul == 0);
-    if (allowDictGapFill && precomputedDictAlignments && !precomputedDictAlignments->empty()) {
-        outAlignments = mergeAlignmentLists(sentence.text, translation.text, std::move(llmResolved), *precomputedDictAlignments);
-    } else if (allowDictGapFill && dictLookup) {
-        std::vector<WordAlignment> dictGap = resolveWordAlignments(sentence, translation, {});
-        augmentWordAlignmentsWithDict(sentence, translation, dictLookup, dictGap);
-        outAlignments = mergeAlignmentLists(sentence.text, translation.text, std::move(llmResolved), dictGap);
-    } else {
-        outAlignments = std::move(llmResolved);
-    }
+    // Focused Phase-2 LLM alignment runs on the finalized (S, T) pair across all languages uniformly.
+    outAlignments = resolveWordAlignments(sentence, translation, rawPairs, /*preferPhase1Highlight=*/false);
     logInfo("AI alignment refined in " + std::to_string(static_cast<int>(elapsedMsSince(t0))) +
             "ms (" + model + ", align=" + std::to_string(outAlignments.size()) + "/" + std::to_string(rawPairs.size()) +
             (alignRes.usageSummary.empty() ? "" : (", " + alignRes.usageSummary)) + ")");

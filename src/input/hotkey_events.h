@@ -90,18 +90,22 @@ struct PopupSnapshot {
     RectI anchorWordRect{};
     bool pinned = false;
     bool requireEnterBeforeAutoLeave = false;
+    bool ttsHoldAutoLeave = false;
 };
 
 // Lock-free seqlock store shared by macOS and Windows HotkeyMonitor implementations
 // so the high-priority input hook thread reads popup geometry without blocking the UI thread.
 class PopupSnapshotStore {
 public:
-    // Updates the snapshot from the UI thread. Returns true if visibility or pin state changed.
+    // Updates the snapshot from the UI thread. Returns true if visibility, pin, TTS-hold, or show generation changed.
     bool update(bool visible, const RectI& cardRect, const RectI& anchorWordRect,
-                bool isNewShow, bool pinned, bool requireEnterBeforeAutoLeave) {
+                bool isNewShow, bool pinned, bool requireEnterBeforeAutoLeave,
+                bool ttsHoldAutoLeave = false) {
         const bool prevVisible = snap_.visible;
         const bool prevPinned = snap_.pinned;
+        const bool prevTtsHold = snap_.ttsHoldAutoLeave;
         const bool effPinned = visible && pinned;
+        const bool effTtsHold = visible && ttsHoldAutoLeave;
         uint64_t nextGen = genCounter_;
         if (visible && (!prevVisible || isNewShow)) nextGen = ++genCounter_;
 
@@ -109,10 +113,11 @@ public:
         seq_.store(seq + 1, std::memory_order_release);
         std::atomic_thread_fence(std::memory_order_release);
         snap_ = { visible, nextGen, cardRect, anchorWordRect,
-                  effPinned, visible && requireEnterBeforeAutoLeave };
+                  effPinned, visible && requireEnterBeforeAutoLeave, effTtsHold };
         std::atomic_thread_fence(std::memory_order_release);
         seq_.store(seq + 2, std::memory_order_release);
-        return (visible != prevVisible) || (effPinned != prevPinned);
+        return (visible != prevVisible) || (effPinned != prevPinned) ||
+               (effTtsHold != prevTtsHold) || (visible && isNewShow);
     }
 
     bool readLockFree(PopupSnapshot& out) const {
@@ -143,6 +148,8 @@ struct HotkeyOps {
     void (*postEvent)(void* ctx, const HookEvent& ev) = nullptr;
     void (*setHoldTimer)(void* ctx, uint32_t delayMs) = nullptr;
     void (*killHoldTimer)(void* ctx) = nullptr;
+    void (*setDismissTimer)(void* ctx, uint32_t delayMs) = nullptr;
+    void (*killDismissTimer)(void* ctx) = nullptr;
     bool (*readPopupSnapshot)(void* ctx, PopupSnapshot& out) = nullptr;
     uint32_t (*getDpiAtPoint)(void* ctx, PointI pt) = nullptr;
     void (*replayMouseClick)(void* ctx, int mouseVk) = nullptr;

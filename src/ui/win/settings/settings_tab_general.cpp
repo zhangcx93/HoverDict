@@ -266,24 +266,7 @@ float SettingsWindow::layoutLanguagesTab(const LayoutMetrics& m, float y) {
             auto seg = ui::layoutSegmented(segR, 2);
             for (int i = 0; i < 2; ++i) addTarget(ACT_TTS_ACCENT_SEG, seg.items[i], false, i);
         }
-        {
-            ui::HStack h(body.take(ui::kButtonLgH), ui::kSpaceMD);
-            RectF segR = h.takeRight(260.0f, ui::kButtonLgH, ui::VAlign::Center);
-            langLay_.ttsEngineRow = h.takeRemaining();
-            auto seg = ui::layoutSegmented(segR, 2);
-            for (int i = 0; i < 2; ++i) addTarget(ACT_TTS_PROVIDER_SEG, seg.items[i], false, i);
-        }
-        if (ttsProviderIdx_ == 1) {
-            if (isOfficialCloudTtsAuto()) {
-                langLay_.fTtsCloudVoice = ui::makeLabeledField(body.take(ui::labeledFieldHeight(kInputH)), kInputH);
-            } else {
-                auto cols = ui::splitWeighted(body.take(ui::labeledFieldHeight(kInputH)), { 0.65f, 0.35f }, 14.0f);
-                langLay_.fTtsCloudModel = ui::makeLabeledField(cols[0], kInputH);
-                langLay_.fTtsCloudVoice = ui::makeLabeledField(cols[1], kInputH);
-            }
-            float hintH = (body.width() >= 540.0f) ? 20.0f : 34.0f;
-            langLay_.ttsCloudHint = body.take(hintH, 4.0f);
-        }
+        langLay_.ttsManagedHint = body.take(18.0f, 4.0f);
         langLay_.cardTts = card.finish();
     }
 
@@ -323,16 +306,8 @@ void SettingsWindow::renderLanguagesTab(const ui::UiPainter& p, const LayoutMetr
     p.drawVCentered(trW(uiLang_, StrId::SetLblVoiceAccent), ui::text::body(), langLay_.ttsAccentRow, p.br.primary.Get());
     p.drawSegmented(collectSegments(ACT_TTS_ACCENT_SEG, 2), ttsAccentIdx_,
                     { trW(uiLang_, StrId::SetAccentUs), trW(uiLang_, StrId::SetAccentUk) });
-    p.drawVCentered(trW(uiLang_, StrId::SetLblTtsEngine), ui::text::body(), langLay_.ttsEngineRow, p.br.primary.Get());
-    p.drawSegmented(collectSegments(ACT_TTS_PROVIDER_SEG, 2), ttsProviderIdx_,
-                    { trW(uiLang_, StrId::SetTtsEngineSystem), trW(uiLang_, StrId::SetTtsEngineCloud) });
-    if (ttsProviderIdx_ == 1) {
-        if (!isOfficialCloudTtsAuto()) {
-            p.drawLabeledInput(langLay_.fTtsCloudModel, edTtsCloudModel_, trW(uiLang_, StrId::SetLblTtsCloudModel));
-        }
-        p.drawLabeledInput(langLay_.fTtsCloudVoice, edTtsCloudVoice_, trW(uiLang_, StrId::SetLblTtsCloudVoice));
-        p.drawText(trW(uiLang_, StrId::SetTtsCloudHint), ui::text::captionWrap(), langLay_.ttsCloudHint, p.br.muted.Get());
-    }
+    p.drawVCentered(trFmtW(uiLang_, StrId::SetTtsManagedInAiHintFmt, describeActiveTtsEngineW()),
+                    ui::text::caption(), langLay_.ttsManagedHint, p.br.muted.Get());
 
     // Chips & TTS toggle
     const auto& sources = sourceLanguagePresets();
@@ -520,13 +495,6 @@ bool SettingsWindow::handleGeneralLangOrDictAction(const ClickTarget& ct) {
                 ttsAccentIdx_ = ct.index;
                 footerNotice_.clear();
                 InvalidateRect(hwnd_, nullptr, FALSE);
-            }
-            return true;
-        case ACT_TTS_PROVIDER_SEG:
-            if ((ct.index == 0 || ct.index == 1) && ct.index != ttsProviderIdx_) {
-                ttsProviderIdx_ = ct.index;
-                footerNotice_.clear();
-                relayoutAndRepaint();
             }
             return true;
         case ACT_TOGGLE_PARA_ENABLED:    return flipBool(paraEnabled_);

@@ -22,12 +22,13 @@ namespace hoverdict {
 
 class PopupWindow final : public IPopupPresenter {
 public:
-    using SpeakCallback = std::function<uint64_t(const std::string& text)>;
+    using SpeakCallback = std::function<uint64_t(const std::string& text, const std::string& langHint)>;
     using StopSpeakCallback = std::function<void()>;
     using LookupCallback = std::function<DictEntry(const std::string& word)>;
     using ContainsCallback = std::function<bool(const std::string& word)>;
     using StateCallback = std::function<void(bool visible, const RectI& cardRect, const RectI& wordRect,
-                                             bool isNewShow, bool pinned, bool requireEnterBeforeAutoLeave)>;
+                                             bool isNewShow, bool pinned, bool requireEnterBeforeAutoLeave,
+                                             bool ttsHoldAutoLeave)>;
 
     PopupWindow();
     ~PopupWindow() override;
@@ -90,8 +91,15 @@ public:
     bool setSentenceHoverAlignmentForQa(size_t alignIdx, ui::SentenceSide side);
     void clearSentenceHoverForQa();
     std::string clickSentenceWordForQa(size_t alignIdx, ui::SentenceSide side);
+    std::string activeSourceLang() const;
+    const std::string& lastSpokenTextForQa() const { return lastSpokenTextForQa_; }
+    const std::string& lastSpokenLangForQa() const { return lastSpokenLangForQa_; }
     bool hasOfflineContent() const { return hasOfflineContent_; }
     bool isVisionFallbackPending() const { return visionFallbackPending_; }
+    bool isAiPendingForQa() const { return aiPending_; }
+    const AiExplainResult& displayedAiResultForQa() const { return ai_; }
+    const DictEntry& displayedDictEntryForQa() const { return dict_; }
+    const std::string& displayedAiErrorForQa() const { return aiErrorText_; }
     bool isStreamingParagraph() const { return paragraphMode_ && (aiPending_ || paraDisplayedUtf8_.size() < paraReceivedUtf8_.size()); }
     const std::string& displayedParagraphText() const { return paraDisplayedUtf8_; }
     bool saveCardSnapshotPng(const std::wstring& path, uint32_t backdropRgb = 0x262B36) const;
@@ -121,6 +129,7 @@ private:
     bool isActivelyScrolling() const;
     void updateHoverStateAtClientPt(int clientX, int clientY, bool scheduleRepaint);
     float cardTopLocalDip() const;
+    uint64_t dispatchSpeak(const std::string& text, const std::string& langHint);
 
     // Implemented in popup_render.cpp
     void buildOfflineLayouts();
@@ -143,6 +152,9 @@ private:
     bool dark_ = true;
     UiLang uiLang_ = UiLang::En;
     std::string targetLang_ = "Simplified Chinese";
+    std::vector<std::string> sourceLangs_;
+    std::string lastSpokenTextForQa_;
+    std::string lastSpokenLangForQa_;
     uint64_t activeRequestId_ = 0;
     SpeakCallback onSpeak_;
     StopSpeakCallback onStopSpeak_;
@@ -161,6 +173,10 @@ private:
     bool aiPending_ = false;
     bool visionFallbackPending_ = false;
     RectI wordRect_{};
+    RectI capMonitorRect_{}, capWorkRect_{};
+    bool capIsFullscreen_ = false;
+    uint32_t capDpi_ = 96;
+    float maxHeightDip_ = 520.0f;
     PopupPlacement placement_{};
 
     float minHeightDip_ = 96.0f;

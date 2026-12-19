@@ -148,12 +148,28 @@ bool CaptionWindow::advanceStreamReveal(float dt) {
 bool CaptionWindow::tryResolveWordAtScreenPoint(int screenX,
                                                 int screenY,
                                                 const DictContainsFn& dictContains,
-                                                OcrHit& outHit) const {
+                                                OcrHit& outHit,
+                                                bool checkWindowOcclusion) const {
     outHit = OcrHit{};
-    if (!visible_ || renderedLines_.empty()) return false;
+    if (!visible_ || minimized_ || renderedLines_.empty()) return false;
     if (screenX < winLeftPx_ || screenX >= winLeftPx_ + winWPx_ ||
         screenY < winTopPx_  || screenY >= winTopPx_ + winHPx_) {
         return false;
+    }
+    if (checkWindowOcclusion && !shouldKeepTopmost() && hwnd_) {
+        const POINT pt{ screenX, screenY };
+        for (HWND above = GetWindow(hwnd_, GW_HWNDPREV); above != nullptr; above = GetWindow(above, GW_HWNDPREV)) {
+            if (!IsWindowVisible(above) || IsIconic(above)) continue;
+            RECT roughWr{};
+            if (!GetWindowRect(above, &roughWr) || !PtInRect(&roughWr, pt)) continue;
+            if (platform::win32::isHoverDictOverlayWindow(above) || platform::win32::isWindowCloaked(above)) continue;
+            const LONG_PTR ex = GetWindowLongPtrW(above, GWL_EXSTYLE);
+            if ((ex & WS_EX_TRANSPARENT) && (ex & WS_EX_LAYERED)) continue;
+            RECT wr{};
+            if (platform::win32::queryExtendedWindowRect(above, wr) && PtInRect(&wr, pt)) {
+                return false;
+            }
+        }
     }
 
     const float sc = std::max(1.0f, dpiScale_);
@@ -569,8 +585,10 @@ void CaptionWindow::applyConfig(const AppConfig& cfg) {
     uiLang_ = newLang;
     fontSizePt_ = newFontPt;
     transStyle_ = newTransStyle;
+    if (transChanged) syncTopmostPolicy();
 
     if (layoutChanged) {
+        updateWindowTitle();
         lineLayoutCache_.clear();
         lineBitmapCache_.clear();
         for (auto& slot : activeLineSurfs_) slot.reset();
@@ -579,16 +597,20 @@ void CaptionWindow::applyConfig(const AppConfig& cfg) {
         rebuildCaptionTextFormats();
         if (visible_) {
             layoutDirty_ = true;
-            startAnimTimer();
-            requestVsyncRepaint();
+            if (!minimized_) {
+                startAnimTimer();
+                requestVsyncRepaint();
+            }
         }
     } else if (visible_ && (transChanged || styleChanged)) {
         if (styleChanged) {
             lineBitmapCache_.clear();
             for (auto& slot : activeLineSurfs_) slot.reset();
         }
-        if (transChanged) startAnimTimer();
-        requestVsyncRepaint();
+        if (!minimized_) {
+            if (transChanged) startAnimTimer();
+            requestVsyncRepaint();
+        }
     }
 }
 
@@ -640,8 +662,8 @@ void CaptionWindow::applyDisplayOrDpiChange(UINT explicitDpi, const RECT* sugges
         winHPx_    = clamped.height();
     }
 
-    if (visible_) {
-        SetWindowPos(hwnd_, HWND_TOPMOST, winLeftPx_, winTopPx_, winWPx_, winHPx_,
+    if (visible_ && !minimized_) {
+        SetWindowPos(hwnd_, nullptr, winLeftPx_, winTopPx_, winWPx_, winHPx_,
                      SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSENDCHANGING);
         if (vsyncReady_) {
             vsyncPacer_.updateTargetMonitorAt({ winLeftPx_ + winWPx_ / 2, winTopPx_ + winHPx_ / 2 });
@@ -649,6 +671,8 @@ void CaptionWindow::applyDisplayOrDpiChange(UINT explicitDpi, const RECT* sugges
         rebuildChromeAndTextLayouts(/*viewportOnly=*/isActivelyResizing(),
                                     /*snapScrollImmediate=*/state_.pinnedToLive);
         renderFrame();
+    } else if (visible_) {
+        layoutDirty_ = true;
     }
 }
 

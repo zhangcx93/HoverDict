@@ -158,7 +158,7 @@ private:
 
 } // namespace
 
-TtsEngine::TtsEngine() = default;
+TtsEngine::TtsEngine() : localRuntime_(std::make_shared<LocalTtsRuntime>()) {}
 TtsEngine::~TtsEngine() { stop(); }
 
 void TtsEngine::start(StateCallback onStateChanged) {
@@ -173,14 +173,20 @@ void TtsEngine::start(StateCallback onStateChanged) {
 void TtsEngine::stop() {
     {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!running_ && !worker_.joinable()) return;
-        running_ = false;
-        pendingText_.clear();
-        ++pendingGen_;
-        if (activeCancel_) activeCancel_->store(true, std::memory_order_release);
+        if (localRuntime_) localRuntime_->requestAbort();
+        if (!running_ && !worker_.joinable()) {
+            // Still ensure any managed local TTS process is torn down
+        } else {
+            running_ = false;
+            pendingText_.clear();
+            pendingLangHint_.clear();
+            ++pendingGen_;
+            if (activeCancel_) activeCancel_->store(true, std::memory_order_release);
+        }
     }
     cv_.notify_all();
     if (worker_.joinable()) worker_.join();
+    if (localRuntime_) localRuntime_->stopImmediate();
 }
 
 void TtsEngine::updateConfig(const std::string& accent, const std::string& voiceHint) {
@@ -194,13 +200,61 @@ void TtsEngine::updateCloudConfig(const TtsCloudConfig& cloudCfg) {
     cloudCfg_ = cloudCfg;
 }
 
-uint64_t TtsEngine::speakAsync(const std::string& text) {
+void TtsEngine::updateLocalConfig(const TtsLocalConfig& localCfg) {
+    bool needUnload = false;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        const bool targetChanged = !localCfg_.sameRuntimeTarget(localCfg);
+        localCfg_ = localCfg;
+        if (targetChanged && localRuntime_ && localRuntime_->isRunning()) {
+            localRuntime_->requestAbort();
+            unloadLocalRequested_ = true;
+            needUnload = true;
+        }
+    }
+    if (needUnload) cv_.notify_one();
+}
+
+void TtsEngine::checkLocalIdleUnload(uint64_t nowMs, uint64_t idleTimeoutMs) {
+    if (!localRuntime_ || !localRuntime_->isRunning()) return;
+    bool notify = false;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (running_ && worker_.joinable()) {
+            idleUnloadCheckNowMs_ = nowMs;
+            idleUnloadTimeoutMs_ = idleTimeoutMs;
+            notify = true;
+        }
+    }
+    if (notify) cv_.notify_one();
+}
+
+void TtsEngine::unloadLocalRuntimeAsync() {
+    if (!localRuntime_ || !localRuntime_->isRunning()) return;
+    bool notify = false;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        localRuntime_->requestAbort();
+        if (running_ && worker_.joinable()) {
+            unloadLocalRequested_ = true;
+            notify = true;
+        }
+    }
+    if (notify) cv_.notify_one();
+}
+
+void TtsEngine::unloadLocalRuntimeBlocking() {
+    if (localRuntime_) localRuntime_->stopImmediate();
+}
+
+uint64_t TtsEngine::speakAsync(const std::string& text, const std::string& langHint) {
     if (text.empty()) return 0;
     uint64_t gen = 0;
     {
         std::lock_guard<std::mutex> lock(mu_);
         if (!running_) return 0;
         pendingText_ = text;
+        pendingLangHint_ = langHint;
         gen = ++pendingGen_;
         if (activeCancel_) activeCancel_->store(true, std::memory_order_release);
         activeCancel_ = std::make_shared<std::atomic<bool>>(false);
@@ -218,6 +272,7 @@ void TtsEngine::cancelPlayback() {
         std::lock_guard<std::mutex> lock(mu_);
         if (!running_ || !worker_.joinable()) return;
         pendingText_.clear();
+        pendingLangHint_.clear();
         ++pendingGen_;
         if (activeCancel_) activeCancel_->store(true, std::memory_order_release);
     }
@@ -245,24 +300,12 @@ void TtsEngine::workerLoop() {
         }
     };
 
-    auto detectTtsLangPrefix = [](const std::string& text) -> std::wstring {
-        const ScriptCounts sc = countScriptsUtf8(text);
-        if (sc.kana > 0) return L"ja";
-        if (sc.hangul > 0) return L"ko";
-        if (sc.cjk > 0 && sc.cjk * 2 >= sc.latin) return L"zh";
-        if (sc.arabic > 0 && sc.arabic >= sc.latin) return L"ar";
-        if (sc.cyrillic > 0 && sc.cyrillic >= sc.latin) return L"ru";
-        if (sc.greek > 0 && sc.greek >= sc.latin) return L"el";
-        return hasTurkishSpecificChars(text) ? L"tr" : L"en";
-    };
-
-    auto selectVoice = [&](const std::string& accent, const std::string& hint, const std::wstring& langPrefix) {
+    auto selectVoice = [&](const std::string& hint,
+                           const std::wstring& targetBcp47,
+                           const std::wstring& langPrefix) {
         if (!synth || !voices) return;
         try {
             const bool isEn = (langPrefix == L"en");
-            std::wstring targetLang = isEn
-                ? ((toLowerAscii(accent) == "uk") ? L"en-GB" : L"en-US")
-                : langPrefix;
             std::wstring hintW = isEn ? utf8ToWide(toLowerAscii(hint)) : L"";
             VoiceInformation best{ nullptr };
             VoiceInformation exactMatch{ nullptr };
@@ -272,7 +315,8 @@ void TtsEngine::workerLoop() {
             for (const auto& v : voices) {
                 std::wstring lang = v.Language().c_str();
                 std::wstring name = v.DisplayName().c_str();
-                if (!hintW.empty()) {
+                if (!hintW.empty() && lang.size() >= langPrefix.size() &&
+                    _wcsnicmp(lang.c_str(), langPrefix.c_str(), langPrefix.size()) == 0) {
                     std::wstring lowName = utf8ToWide(toLowerAscii(wideToUtf8(name)));
                     if (lowName.find(hintW) != std::wstring::npos) {
                         best = v;
@@ -283,13 +327,14 @@ void TtsEngine::workerLoop() {
                     for (const wchar_t* n : names) if (name.find(n) != std::wstring::npos) return true;
                     return false;
                 };
-                if (_wcsicmp(lang.c_str(), targetLang.c_str()) == 0) {
-                    if (!exactMatch || hasAny({ L"Aria", L"Jenny", L"Zira", L"Yaoyao", L"Xiaoxiao" })) {
+                if (_wcsicmp(lang.c_str(), targetBcp47.c_str()) == 0) {
+                    if (!exactMatch || hasAny({ L"Aria", L"Jenny", L"Zira", L"Yaoyao", L"Xiaoxiao",
+                                                L"Hanhan", L"Haruka", L"Nanami", L"Ayumi", L"Heami", L"SunHi" })) {
                         exactMatch = v;
                     }
                 } else if (lang.size() >= langPrefix.size() &&
                            _wcsnicmp(lang.c_str(), langPrefix.c_str(), langPrefix.size()) == 0) {
-                    if (!prefixMatch || hasAny({ L"Yaoyao", L"Huihui" })) prefixMatch = v;
+                    if (!prefixMatch || hasAny({ L"Yaoyao", L"Huihui", L"Haruka", L"Heami" })) prefixMatch = v;
                 }
                 if (lang.size() >= 2 && _wcsnicmp(lang.c_str(), L"en", 2) == 0 && !anyEn) {
                     anyEn = v;
@@ -304,25 +349,51 @@ void TtsEngine::workerLoop() {
 
     uint64_t lastGen = 0;
     std::string lastAccent, lastHint;
-    std::wstring lastLangPrefix;
+    std::wstring lastTargetBcp47;
 
     while (true) {
-        std::string text;
+        std::string text, langHint;
         std::string accent, hint;
         TtsCloudConfig cloudSnap;
+        TtsLocalConfig localSnap;
         std::shared_ptr<std::atomic<bool>> cancelSnap;
+        bool doUnloadLocal = false;
+        uint64_t idleCheckNowMs = 0;
+        uint64_t idleCheckTimeoutMs = LocalTtsRuntime::kDefaultIdleUnloadMs;
+        bool hasSpeakEvent = false;
         {
             std::unique_lock<std::mutex> lock(mu_);
-            cv_.wait(lock, [&]() { return !running_ || pendingGen_ != lastGen; });
+            cv_.wait(lock, [&]() {
+                return !running_ || pendingGen_ != lastGen ||
+                       unloadLocalRequested_ || idleUnloadCheckNowMs_ != 0;
+            });
             if (!running_) break;
-            lastGen = pendingGen_;
-            text = std::move(pendingText_);
-            pendingText_.clear();
-            accent = accent_;
-            hint = voiceHint_;
-            cloudSnap = cloudCfg_;
-            cancelSnap = activeCancel_;
+            doUnloadLocal = unloadLocalRequested_;
+            unloadLocalRequested_ = false;
+            idleCheckNowMs = idleUnloadCheckNowMs_;
+            idleCheckTimeoutMs = idleUnloadTimeoutMs_;
+            idleUnloadCheckNowMs_ = 0;
+            if (pendingGen_ != lastGen) {
+                hasSpeakEvent = true;
+                lastGen = pendingGen_;
+                text = std::move(pendingText_);
+                langHint = std::move(pendingLangHint_);
+                pendingText_.clear();
+                pendingLangHint_.clear();
+                accent = accent_;
+                hint = voiceHint_;
+                cloudSnap = cloudCfg_;
+                localSnap = localCfg_;
+                cancelSnap = activeCancel_;
+            }
         }
+
+        if (doUnloadLocal && localRuntime_) {
+            localRuntime_->stopImmediate();
+        } else if (idleCheckNowMs != 0 && localRuntime_) {
+            localRuntime_->unloadIfIdle(idleCheckNowMs, idleCheckTimeoutMs);
+        }
+        if (!hasSpeakEvent) continue;
 
         if (text.empty()) {
             PlaySoundW(nullptr, nullptr, 0);
@@ -335,8 +406,9 @@ void TtsEngine::workerLoop() {
             return !running_ || pendingGen_ != lastGen;
         };
 
-        // 1. Try Cloud Neural TTS (streaming raw PCM w/ ~600ms TTFA + 0ms disk cache) when enabled
-        if (cloudSnap.isUsable()) {
+        auto streamPcmPlayback = [&](const std::function<TtsStreamResult(TtsPcmChunkCallback)>& synthFn,
+                                     const char* kindLabel,
+                                     const std::string& modelLabel) -> bool {
             WaveOutPcmStreamer streamer;
             bool signaledSpeaking = false;
             auto onChunk = [&](const uint8_t* pcm, size_t len, uint32_t sr) -> bool {
@@ -349,20 +421,49 @@ void TtsEngine::workerLoop() {
                 return true;
             };
 
-            TtsStreamResult cloudRes = synthesizeCloudTtsStream(cloudSnap, text, onChunk, cancelSnap.get());
-            if (cloudRes.ok && !isSuperseded()) {
+            TtsStreamResult res = synthFn(onChunk);
+            if (res.ok && !isSuperseded()) {
                 streamer.drainOrAbort(isSuperseded);
-                if (signaledSpeaking && onState_) onState_(lastGen, false);
-                logInfo(std::string("Cloud TTS OK (") + cloudSnap.model +
-                        (cloudRes.fromCache ? ", cache 0ms)" :
-                            (", TTFA=" + std::to_string(static_cast<int>(cloudRes.ttfaMs)) +
-                             "ms total=" + std::to_string(static_cast<int>(cloudRes.totalMs)) + "ms)")));
-                continue;
+                if (onState_) onState_(lastGen, false);
+                logInfo(std::string(kindLabel) + " OK (" + modelLabel +
+                        (res.fromCache ? ", cache 0ms)" :
+                            (", TTFA=" + std::to_string(static_cast<int>(res.ttfaMs)) +
+                             "ms total=" + std::to_string(static_cast<int>(res.totalMs)) + "ms)")));
+                return true;
             }
             streamer.abortImmediate();
+            if (isSuperseded() || res.cancelled) {
+                if (onState_) onState_(lastGen, false);
+                return true;
+            }
             if (signaledSpeaking && onState_) onState_(lastGen, false);
-            if (isSuperseded() || cloudRes.cancelled) continue;
-            logWarn("Cloud TTS failed (" + cloudRes.error + "); falling back to Windows TTS");
+            if (res.unsupportedLanguage) {
+                logInfo(std::string(kindLabel) + " (" + modelLabel +
+                        ") skipped unsupported script; using Windows TTS");
+            } else {
+                logWarn(std::string(kindLabel) + " failed (" + res.error + "); falling back to Windows TTS");
+            }
+            return false;
+        };
+
+        // 1. Cloud Neural TTS (strictly when Cloud API provider + Cloud Neural TTS enabled)
+        if (cloudSnap.isUsable()) {
+            if (streamPcmPlayback(
+                    [&](TtsPcmChunkCallback cb) {
+                        return synthesizeCloudTtsStream(cloudSnap, text, std::move(cb), cancelSnap.get(), "", langHint);
+                    },
+                    "Cloud TTS", cloudSnap.model)) {
+                continue;
+            }
+        } else if (localSnap.isUsable() && localRuntime_) {
+            // 2. Local Neural TTS (strictly when Built-in Local provider + local TTS model selected)
+            if (streamPcmPlayback(
+                    [&](TtsPcmChunkCallback cb) {
+                        return localRuntime_->synthesizeStream(localSnap, text, std::move(cb), cancelSnap.get(), "", langHint);
+                    },
+                    "Local TTS", localSnap.displayName)) {
+                continue;
+            }
         }
 
         // 2. Local WinRT SpeechSynthesizer (primary when System TTS selected, automatic fallback if Cloud TTS fails)
@@ -371,12 +472,14 @@ void TtsEngine::workerLoop() {
             continue;
         }
 
-        std::wstring langPrefix = detectTtsLangPrefix(text);
-        if (accent != lastAccent || hint != lastHint || langPrefix != lastLangPrefix) {
-            selectVoice(accent, hint, langPrefix);
+        const TtsLanguageInfo resolvedLang = resolveTtsLanguage(text, langHint, accent);
+        const std::wstring targetBcp47 = utf8ToWide(resolvedLang.bcp47);
+        const std::wstring langPrefix = utf8ToWide(resolvedLang.langPrefix);
+        if (accent != lastAccent || hint != lastHint || targetBcp47 != lastTargetBcp47) {
+            selectVoice(hint, targetBcp47, langPrefix);
             lastAccent = accent;
             lastHint = hint;
-            lastLangPrefix = langPrefix;
+            lastTargetBcp47 = targetBcp47;
         }
 
         try {

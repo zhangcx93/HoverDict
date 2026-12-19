@@ -64,7 +64,8 @@ public:
     bool shouldSubmit(uint64_t segId,
                       const std::string& text,
                       CaptionDisplayMode mode,
-                      uint64_t nowMs);
+                      uint64_t nowMs,
+                      bool isLocalEndpoint = false);
 
     void erase(uint64_t segId) { stateBySeg_.erase(segId); }
     void clear() { stateBySeg_.clear(); }
@@ -83,13 +84,15 @@ private:
     std::unordered_map<uint64_t, SegState> stateBySeg_;
 };
 
-// Decoupled VAD + coalescing audio chunk queue + on-demand SpeechRuntimeRunner + dual REST/local worker pool.
+// Decoupled VAD + coalescing audio chunk queue + dual REST / local-omni worker pool.
 // Tracks active per-worker segment ownership so concurrent cloud REST workers never collide on the same `segId`,
-// and provides deterministic `shutdownBlocking()` drain before local GGUF model deletion or app exit.
+// maintains a latency-adaptive growing audio window for SinglePassLocalOmni (Gemma 4 E2B/E4B, Voxtral, Qwen-Omni)
+// for in-place auto-correction, and provides deterministic `shutdownBlocking()` drain on app exit.
 class CaptionFallbackPipeline {
 public:
     static constexpr size_t kMaxQueuedChunks = 2;
     static constexpr size_t kMaxCoalescedSamples = (kCaptionSampleRate * 24) / 10; // 2.4s cap
+    static constexpr size_t kMaxLocalOmniWindowSamples = kCaptionSampleRate * 7;   // 7.0s growing window for local omni
 
     using PrepareLocalLlmFn = std::function<bool(const AppConfig& cfg,
                                                  const std::atomic<bool>* cancelFlag,
@@ -134,14 +137,12 @@ public:
     void flushVadToQueue();
 
     void setLocalOnly(bool localOnly) { localOnly_.store(localOnly, std::memory_order_release); }
-    void requestWarmup(uint64_t gen);
     void resetForNewSession(uint64_t newGen);
-    void requestStopAndUnload(uint64_t newGen);
+    void stopSession(uint64_t newGen);
 
     void shutdownBlocking();
     void shutdownWorkers();
 
-    bool isSpeechRuntimeRunning() const { return speechRuntime_.isRunning(); }
     bool hasActiveWork() const;
 
     static bool coalesceQueuedAudioChunk(SpeechAudioChunk& tail,
@@ -164,18 +165,18 @@ private:
     std::condition_variable idleCv_;
     std::deque<SpeechAudioChunk> chunkQueue_;
     uint64_t activeQueueGen_ = 0;
-    uint64_t unloadReqGen_ = 0;
-    uint64_t warmupReqGen_ = 0;
-    bool unloadSpeechRequested_ = false;
-    bool warmupPending_ = false;
     bool workerExit_ = false;
     size_t busyWorkers_ = 0;
     uint64_t workerOwnedSegId_[2]{ 0, 0 };
 
+    // Growing active-utterance PCM window for SinglePassLocalOmni (Gemma 4 E2B/E4B, etc.)
+    uint64_t omniAccumSegId_ = 0;
+    std::vector<int16_t> omniAccumPcm_;
+    double omniEmaDecodeMs_ = 0.0;
+
     std::atomic<int> inFlightChunks_{ 0 };
     std::atomic<bool> localOnly_{ true };
 
-    SpeechRuntimeRunner speechRuntime_;
     std::thread workers_[2];
 };
 

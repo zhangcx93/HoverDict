@@ -70,8 +70,9 @@ CaptionSessionContext mergeCaptionContextTurn(const CaptionSessionContext& prevC
                                               bool hasScreenshot,
                                               bool windowSwitched);
 
-// Formats active app/window metadata (ignoring HoverDict itself and desktop shell noise) into a
-// compact 1-line hint, and detects material app/video/tab title switches.
+// Formats active app/window metadata (ignoring HoverDict itself, desktop shell, and OS utilities)
+// into a compact 1-line hint, and detects material app/video/tab title switches.
+bool isCaptionIgnoredWindowContext(const ScreenContext& screenCtx);
 std::string formatCaptionWindowContextLine(const ScreenContext& screenCtx);
 bool hasCaptionWindowTopicSwitched(const ScreenContext& prevCtx, const ScreenContext& curCtx);
 

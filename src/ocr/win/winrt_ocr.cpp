@@ -1,4 +1,5 @@
 #include "ocr/win/winrt_ocr.h"
+#include "ocr/win/uia_word_picker.h"
 #include "ocr/ocr_internal.h"
 #include "ocr/sentence_extractor.h"
 #include "common/i18n.h"
@@ -97,12 +98,12 @@ struct WinrtOcrEngine::Impl {
     }
 
     // Builds an ordered list of installed engine indices matching `opts.sourceLanguages`.
-    // Caps at 3 engines to preserve ultra-low lookup latency.
+    // Caps at 4 engines so users reading e.g. EN+ZH+JA+KO can use all installed packs (clean hits short-circuit on engine 0).
     static std::vector<size_t> selectEngineOrderFor(const std::vector<CachedEngine>& engList,
                                                     const OcrPickupOptions& opts) {
         std::vector<size_t> order;
         auto addIdx = [&](size_t idx) {
-            if (std::find(order.begin(), order.end(), idx) == order.end() && order.size() < 3) {
+            if (std::find(order.begin(), order.end(), idx) == order.end() && order.size() < 5) {
                 order.push_back(idx);
             }
         };
@@ -121,12 +122,10 @@ struct WinrtOcrEngine::Impl {
         };
 
         bool wantsLatin = false;
-        bool wantsCjk = false;
         for (const auto& raw : opts.sourceLanguages) {
             std::string code = normalizeSourceLanguageCode(raw);
             if (code.empty()) continue;
             if (isLatinLanguageCode(code)) wantsLatin = true;
-            if (isCjkLanguageCode(code)) wantsCjk = true;
             int idx = findBestForCode(code);
             if (idx >= 0) {
                 addIdx(static_cast<size_t>(idx));
@@ -149,15 +148,33 @@ struct WinrtOcrEngine::Impl {
             }
         }
 
-        if (!wantsCjk) {
-            int zhIdx = findBestForCode("zh");
-            if (zhIdx >= 0) addIdx(static_cast<size_t>(zhIdx));
+        // Fill remaining fallback slots with any other installed non-Latin recognizer packs
+        // (clean primary hits short-circuit immediately without running fallback engines).
+        for (size_t i = 0; i < engList.size(); ++i) {
+            if (!engList[i].isLatin) addIdx(i);
         }
 
         if (order.empty() && !engList.empty()) {
             order.push_back(0);
         }
         return order;
+    }
+
+    static bool hasMissingRequestedNonLatinEngine(const std::vector<CachedEngine>& engList,
+                                                  const OcrPickupOptions& opts) {
+        for (const auto& raw : opts.sourceLanguages) {
+            const std::string code = normalizeSourceLanguageCode(raw);
+            if (code.empty() || isLatinLanguageCode(code)) continue;
+            bool matched = false;
+            for (const auto& e : engList) {
+                if (tagScoreForSourceCode(e.lowerTag, code) > 0) {
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) return true;
+        }
+        return false;
     }
 
     template <typename T>
@@ -383,9 +400,7 @@ struct WinrtOcrEngine::Impl {
             OcrResult res = ce.engine.RecognizeAsync(bmp).get();
             std::vector<OcrLineBox> lines = extractLines(
                 res, img.screenX + subRect.left, img.screenY + subRect.top, scaleX, scaleY);
-            if (ce.isCjk) {
-                mergeTightSplitAsciiWords(lines, isKnownWord);
-            }
+            mergeTightSplitAsciiWords(lines, isKnownWord);
             hit = extractHoveredWordAndSentence(lines, img.cursorX, img.cursorY, img.dpi, isKnownWord, opts);
             if (outLines) *outLines = std::move(lines);
         } catch (const hresult_error& e) {
@@ -456,9 +471,11 @@ struct WinrtOcrEngine::Impl {
             ScopeClose<SoftwareBitmap> bmpGuard{ bmp };
 
             std::vector<OcrLineBox> primaryLines;
-            hit = runEngineOnBitmap(engList[order[0]], bmp, img, subRect, sx, sy, isKnownWord, opts, &primaryLines);
+            size_t activeEngIdx = order[0];
+            hit = runEngineOnBitmap(engList[activeEngIdx], bmp, img, subRect, sx, sy, isKnownWord, opts, &primaryLines);
             if (!primaryLines.empty()) diag.sawAnyLines = true;
             const bool primarySawGarbled = hasGarbledLineNearCursor(primaryLines, img.cursorX, img.cursorY, img.dpi);
+            bool activeSawGarbled = primarySawGarbled;
             if (primarySawGarbled) diag.sawGarbledNearCursor = true;
             if (hasWordBoxAtCursor(primaryLines, img.cursorX, img.cursorY, img.dpi)) diag.sawBoxAtCursor = true;
 
@@ -466,10 +483,38 @@ struct WinrtOcrEngine::Impl {
                 if (opts.cancelFlag && opts.cancelFlag->load(std::memory_order_acquire)) break;
                 bool needNext = !hit.found;
                 if (!needNext) {
+                    const bool knownActive = isKnownWord ? isKnownWord(hit.word) : false;
+                    const size_t wordCps = countUtf8Codepoints(hit.word);
+                    const auto& activeEng = engList[activeEngIdx];
+                    const auto& nextEng = engList[order[k]];
+                    const bool nextIsJa = (nextEng.lowerTag == "ja" || nextEng.lowerTag.rfind("ja-", 0) == 0);
+                    const bool activeIsJa = (activeEng.lowerTag == "ja" || activeEng.lowerTag.rfind("ja-", 0) == 0);
+                    const ScriptCounts sentSc = countScriptsUtf8(hit.sentence);
+
                     if (looksLikeGarbledOcrText(hit.sentence)) {
                         needNext = true;
-                    } else if (isKnownWord && !isKnownWord(hit.word)) {
-                        if (hit.word.size() <= 2 || primarySawGarbled) {
+                    } else if (activeSawGarbled) {
+                        needNext = true;
+                    } else if (!hit.hasSentenceContext && activeEng.isLatin && nextEng.isCjk) {
+                        // Embedded English token inside a Japanese/Chinese sentence (e.g. "Python" in
+                        // "最新のPythonライブラリ..."): Latin OCR sees isolated "Python" with no sentence;
+                        // let CJK/JA OCR recover the full surrounding sentence!
+                        needNext = true;
+                    } else if (!activeIsJa && nextIsJa && sentSc.cjk > 0 && sentSc.kana == 0) {
+                        // Chinese OCR on a Kanji word inside a Japanese line strips/mangles Kana even when
+                        // the hovered Kanji happens to exist in CC-CEDICT; let `ja` OCR verify Kana context.
+                        needNext = true;
+                    } else if (wordCps <= 3 && activeEng.isLatin && nextEng.isCjk && !hit.lineWords.empty()) {
+                        // A tiny 1-3 char ASCII hit ("in", "on", "AI") whose own visual line has no >=4-letter
+                        // clean Latin prose word may sit inside or misread a CJK/Japanese line — verify with CJK/JA!
+                        bool lineHasLongLatin = false;
+                        for (const auto& lw : hit.lineWords) {
+                            std::string cl = cleanLookupToken(lw.text);
+                            if (cl.size() >= 4 && ocr_detail::isPureLatinWordToken(cl)) { lineHasLongLatin = true; break; }
+                        }
+                        if (!lineHasLongLatin) needNext = true;
+                    } else if (isKnownWord && !knownActive) {
+                        if (wordCps <= 3 || (!hit.hasSentenceContext && activeEng.isLatin)) {
                             needNext = true;
                         }
                     }
@@ -479,7 +524,8 @@ struct WinrtOcrEngine::Impl {
                 std::vector<OcrLineBox> nextLines;
                 OcrHit nextHit = runEngineOnBitmap(engList[order[k]], bmp, img, subRect, sx, sy, isKnownWord, opts, &nextLines);
                 if (!nextLines.empty()) diag.sawAnyLines = true;
-                if (hasGarbledLineNearCursor(nextLines, img.cursorX, img.cursorY, img.dpi)) diag.sawGarbledNearCursor = true;
+                const bool nextSawGarbled = hasGarbledLineNearCursor(nextLines, img.cursorX, img.cursorY, img.dpi);
+                if (nextSawGarbled) diag.sawGarbledNearCursor = true;
                 if (hasWordBoxAtCursor(nextLines, img.cursorX, img.cursorY, img.dpi)) diag.sawBoxAtCursor = true;
 
                 if (!hit.found && nextHit.found &&
@@ -489,7 +535,14 @@ struct WinrtOcrEngine::Impl {
                     nextHit = OcrHit{};
                 }
 
+                const std::string prevWord = hit.word;
+                const std::string prevSent = hit.sentence;
+                const bool wasFound = hit.found;
                 hit = chooseBetterOcrHit(hit, nextHit, isKnownWord);
+                if (nextHit.found && (!wasFound || hit.word != prevWord || hit.sentence != prevSent)) {
+                    activeEngIdx = order[k];
+                    activeSawGarbled = nextSawGarbled;
+                }
             }
         } catch (const hresult_error& e) {
             logWarn("WinRT OCR pass exception: " + wideToUtf8(std::wstring(e.message().c_str())));
@@ -551,6 +604,17 @@ OcrHit WinrtOcrEngine::recognizeAtCursor(const CapturedImage& img,
     OcrHit hit;
     if (!img.valid()) return hit;
 
+    // Tier-0: Zero-mistake Windows UI Automation / Win32 Edit selectable-text pickup (<2-15ms).
+    if (img.targetRootHwnd != 0) {
+        OcrHit uiaHit = tryUiaWordPickupAtPoint(
+            img.cursorX, img.cursorY, img.dpi, isKnownWord, opts, img.targetRootHwnd);
+        if (uiaHit.found) {
+            uiaHit.elapsedMs = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t0).count();
+            return uiaHit;
+        }
+    }
+
     std::vector<Impl::CachedEngine> engSnap;
     int maxDim = 4096;
     {
@@ -609,6 +673,7 @@ OcrHit WinrtOcrEngine::recognizeAtCursor(const CapturedImage& img,
         }
     }
 
+    hit.hasUninstalledRequestedScript = Impl::hasMissingRequestedNonLatinEngine(engSnap, opts);
     auto t1 = std::chrono::steady_clock::now();
     hit.elapsedMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
     return hit;
@@ -657,8 +722,8 @@ std::string WinrtOcrEngine::recognizeRegionText(const CapturedImage& img,
                            static_cast<unsigned char>(lt[0]) >= 'a' && static_cast<unsigned char>(lt[0]) <= 'z') {
                     out.pop_back(); // Rejoin hyphenated line break
                 } else {
-                    const bool cjkJoin = isCjkDominantUtf8(lt) && isCjkDominantUtf8(out);
-                    if (!cjkJoin) out.push_back(' ');
+                    const bool unspacedJoin = isUnspacedDominantUtf8(lt) && isUnspacedDominantUtf8(out);
+                    if (!unspacedJoin) out.push_back(' ');
                 }
             }
             out += lt;

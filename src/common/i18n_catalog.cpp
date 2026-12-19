@@ -36,6 +36,12 @@ constexpr ModelL10n kModelL10n[] = {
       "26B MoE with 4B active params: flagship vision & translation at 4B speed on RTX 3090/4090.", "26B MoE（4B 激活参数）：在 RTX 3090/4090 上以 4B 速度提供旗舰级视觉与翻译。", "4B aktif parametreli 26B MoE: RTX 3090/4090'da 4B hızıyla amiral düzeyinde kalite." },
     { "hy-mt3-30b-a3b-q4_k_m", "Flagship MT", "旗舰专译", "Amiral MT",
       "Flagship 30B MoE dedicated translator (3B active) for near-instant studio-grade fluency.", "旗舰 30B MoE 专用翻译模型（3B 激活），近乎即时的专业级流畅译文。", "30B MoE (3B aktif) amiral gemisi çeviri modeli ile anında stüdyo kalitesi." },
+    { "kokoro-82m", "Best English", "英语首选", "En İyi İngilizce",
+      "Studio-grade natural US/UK English voice (68ms GPU / 362ms CPU); lazy-loaded on demand & unloaded to 0 MB when idle. Non-English auto-falls back to OS voice.", "高拟真美式/英式英语本地朗读（GPU 68ms / CPU 362ms），按需加载且空闲自动释放至 0 MB；非英语自动回退系统语音。", "Stüdyo kalitesinde ABD/BK İngilizce yerel ses (68ms GPU / 362ms CPU); isteğe bağlı yüklenir ve boştayken 0 MB'a iner." },
+    { "lfm3-audio-2b-q4_k_m", "Best Multilingual", "多语旗舰", "En İyi Çok Dilli",
+      "High-fidelity 19-language streaming neural voice (EN, ZH, JA, KO, FR, DE, ES, TR, AR & more; ~35ms GPU / ~155ms CPU TTFA); auto-unloads to 0 MB when idle.", "高保真 19 语种流式本地语音（中/英/日/韩/法/德/西/土/阿等，首音延迟 GPU ~35ms / CPU ~155ms），空闲自动释放至 0 MB。", "19 dilli akışlı yerel yapay zeka sesi (EN, ZH, JA, KO, FR, DE, ES, TR, AR vb.; ~35ms GPU / ~155ms CPU ilk ses); boştayken 0 MB." },
+    { "tiny-voca-4.5m", "Ultra-Light", "超轻 CPU", "Ultra Hafif",
+      "Featherweight 25 MB pure-CPU English TTS (31ms latency, 0 MB VRAM) for low-spec laptops and instant offline pronunciation.", "仅 25 MB 纯 CPU 极速英语朗读（31ms 延迟，0 显存占用），适合轻薄本与低配置设备即时离线发音。", "Yalnızca 25 MB saf CPU İngilizce TTS (31ms gecikme, 0 MB VRAM); düşük donanımlı cihazlar için anında çevrimdışı telaffuz." },
 };
 
 struct DictLangRow { const char* code; const char* en; const char* zh; const char* tr; };

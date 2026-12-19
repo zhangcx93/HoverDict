@@ -41,8 +41,21 @@ struct SpeechAudioChunk {
     uint32_t sampleRate = kCaptionSampleRate;
     bool isContinuation = false;        // True when continuing an incomplete utterance across a pause or valley cut
     bool endedWithFullPause = false;    // True when followed by >= 440ms sentence-ending silence
+    bool isFullUtteranceWindow = false; // True when `pcm16Mono` contains the full accumulated utterance so far
     float avgRms = 0.0f;
     size_t leadingOverlapSamples = 0;   // Exact duplicated pre-cut samples carried from a mid-speech valley cut
+};
+
+// Shared two-tier deterministic voice-band + ZCR + adaptive noise-floor frame classifier.
+// Rejects silence, sub-audible hiss, 50/60 Hz hum, and broadband clicks in <0.05 ms per 20 ms frame.
+struct VoiceBandFrameDetector {
+    float hpPrevIn = 0.0f;
+    float hpPrevOut = 0.0f;
+    float lpPrevOut = 0.0f;
+    float noiseFloorRms = 0.0014f;
+
+    void reset();
+    bool classifyFrame(const int16_t* frame, size_t n, bool inSpeech, float& outRms);
 };
 
 // Pure C++17 deterministic two-tier Voice Activity Detector + Responsive Phrase Chunker.
@@ -58,7 +71,7 @@ public:
     void flush(const ChunkEmitFn& onChunk);
 
     bool isInSpeech() const { return inSpeech_; }
-    float noiseFloorRms() const { return noiseFloorRms_; }
+    float noiseFloorRms() const { return detector_.noiseFloorRms; }
 
 private:
     struct FrameMeta {
@@ -80,11 +93,7 @@ private:
     std::deque<FrameMeta> preRoll_;
     std::vector<FrameMeta> activeFrames_;
 
-    float hpPrevIn_ = 0.0f;
-    float hpPrevOut_ = 0.0f;
-    float lpPrevOut_ = 0.0f;
-
-    float noiseFloorRms_ = 0.0022f;
+    VoiceBandFrameDetector detector_;
     bool inSpeech_ = false;
     bool nextIsContinuation_ = false;
     bool fastLeadInReady_ = true;

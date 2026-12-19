@@ -5,6 +5,7 @@
 #include <cctype>
 #include <cstdint>
 #include <cstring>
+#include <vector>
 
 namespace hoverdict {
 
@@ -763,6 +764,210 @@ std::string normalizeCaptionRichText(const std::string& raw, bool streamingParti
     std::string s = replaceLatexDelimitersAndBareCommands(raw, streamingPartial);
     s = stripMarkdownFormatting(s, streamingPartial);
     return s;
+}
+
+namespace {
+
+struct AsrTrapPair {
+    std::string misheard;
+    std::string misheardLow;
+    std::string canonical;
+    bool asciiLatin = false;
+    bool startsWithHangul = false;
+};
+
+bool isAsciiWordChar(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_';
+}
+
+uint32_t decodePrevUtf8Codepoint(const std::string& s, size_t pos) {
+    if (pos == 0 || pos > s.size()) return 0;
+    size_t start = pos - 1;
+    while (start > 0 && (static_cast<unsigned char>(s[start]) & 0xC0u) == 0x80u) {
+        --start;
+    }
+    size_t cur = start;
+    return decodeUtf8Codepoint(s, cur);
+}
+
+std::vector<AsrTrapPair> parseGlossaryAsrTraps(const std::string& glossary) {
+    std::vector<AsrTrapPair> pairs;
+    for (size_t pos = 0; pos < glossary.size(); ) {
+        size_t sep = glossary.find(';', pos);
+        if (sep == std::string::npos) sep = glossary.size();
+        const std::string item = trimAscii(glossary.substr(pos, sep - pos));
+        pos = sep + 1;
+        if (item.empty()) continue;
+
+        const size_t eq = item.find('=');
+        const std::string lhs = (eq == std::string::npos) ? item : trimAscii(item.substr(0, eq));
+        if (lhs.empty()) continue;
+
+        size_t openPos = lhs.find('(');
+        size_t openLen = 1;
+        const size_t fwOpen = lhs.find("\xEF\xBC\x88"); // （
+        if (fwOpen != std::string::npos && (openPos == std::string::npos || fwOpen < openPos)) {
+            openPos = fwOpen;
+            openLen = 3;
+        }
+        if (openPos == std::string::npos) continue;
+
+        size_t closePos = lhs.find(')', openPos + openLen);
+        const size_t fwClose = lhs.find("\xEF\xBC\x89", openPos + openLen); // ）
+        if (fwClose != std::string::npos && (closePos == std::string::npos || fwClose < closePos)) {
+            closePos = fwClose;
+        }
+        if (closePos == std::string::npos || closePos <= openPos + openLen) continue;
+
+        const std::string canonical = trimAscii(lhs.substr(0, openPos));
+        std::string inside = trimAscii(lhs.substr(openPos + openLen, closePos - (openPos + openLen)));
+        if (canonical.empty() || inside.size() < 5) continue;
+
+        size_t prefixLen = 0;
+        if (asciiStartsWithIgnoreCase(inside, "asr:")) {
+            prefixLen = 4;
+        } else if (inside.size() >= 6 && asciiStartsWithIgnoreCase(inside, "asr") &&
+                   inside.compare(3, 3, "\xEF\xBC\x9A") == 0) {
+            prefixLen = 6;
+        } else {
+            continue;
+        }
+        std::string variantsRaw = trimAscii(inside.substr(prefixLen));
+        if (variantsRaw.empty()) continue;
+
+        // Normalize variant delimiters (/, |, comma, CJK commas) to '/'
+        std::string normVars;
+        normVars.reserve(variantsRaw.size());
+        for (size_t i = 0; i < variantsRaw.size(); ) {
+            if (variantsRaw[i] == ',' || variantsRaw[i] == '|') {
+                normVars.push_back('/');
+                ++i;
+            } else if (i + 3 <= variantsRaw.size() &&
+                       (variantsRaw.compare(i, 3, "\xEF\xBC\x8C") == 0 ||
+                        variantsRaw.compare(i, 3, "\xE3\x80\x81") == 0)) {
+                normVars.push_back('/');
+                i += 3;
+            } else {
+                normVars.push_back(variantsRaw[i++]);
+            }
+        }
+
+        for (size_t vp = 0; vp < normVars.size(); ) {
+            size_t vs = normVars.find('/', vp);
+            if (vs == std::string::npos) vs = normVars.size();
+            const std::string mis = trimAscii(normVars.substr(vp, vs - vp));
+            vp = vs + 1;
+            if (mis.empty()) continue;
+
+            bool allAscii = true;
+            bool hasAsciiLetter = false;
+            for (unsigned char c : mis) {
+                if (c >= 0x80u) { allAscii = false; break; }
+                if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) hasAsciiLetter = true;
+            }
+
+            if (allAscii) {
+                if (!hasAsciiLetter || mis.size() < 3) continue;
+                const std::string misLow = toLowerAscii(mis);
+                if (misLow == toLowerAscii(canonical)) continue;
+                pairs.push_back(AsrTrapPair{ mis, misLow, canonical, true, false });
+            } else {
+                if (countUtf8Codepoints(mis) < 2) continue;
+                if (toLowerUtf8(mis) == toLowerUtf8(canonical)) continue;
+                size_t p0 = 0;
+                const uint32_t firstCp = decodeUtf8Codepoint(mis, p0);
+                pairs.push_back(AsrTrapPair{ mis, {}, canonical, false, isHangulCp(firstCp) });
+            }
+        }
+    }
+
+    std::sort(pairs.begin(), pairs.end(), [](const AsrTrapPair& a, const AsrTrapPair& b) {
+        return a.misheard.size() > b.misheard.size();
+    });
+    return pairs;
+}
+
+} // namespace
+
+std::string applyGlossaryAsrTrapRepairs(const std::string& text, const std::string& glossary) {
+    if (text.empty() || glossary.size() < 7) return text;
+    const std::string gLow = toLowerAscii(glossary);
+    if (gLow.find("asr:") == std::string::npos && gLow.find("asr\xEF\xBC\x9A") == std::string::npos) {
+        return text;
+    }
+
+    const auto pairs = parseGlossaryAsrTraps(glossary);
+    if (pairs.empty()) return text;
+
+    std::string out = text;
+    for (const auto& p : pairs) {
+        if (p.asciiLatin) {
+            std::string low = toLowerAscii(out);
+            std::string rebuilt;
+            size_t cursor = 0;
+            bool replacedAny = false;
+            while (cursor < out.size()) {
+                const size_t hit = low.find(p.misheardLow, cursor);
+                if (hit == std::string::npos) break;
+                const size_t end = hit + p.misheardLow.size();
+                const bool leftOk = (hit == 0) || !isAsciiWordChar(out[hit - 1]);
+                const bool rightOk = (end >= out.size()) || !isAsciiWordChar(out[end]);
+                if (leftOk && rightOk) {
+                    if (!replacedAny) {
+                        rebuilt.reserve(out.size() + 16);
+                        replacedAny = true;
+                    }
+                    rebuilt.append(out, cursor, hit - cursor);
+                    std::string rep = p.canonical;
+                    if (!rep.empty() && rep[0] >= 'a' && rep[0] <= 'z' &&
+                        out[hit] >= 'A' && out[hit] <= 'Z') {
+                        rep[0] = static_cast<char>(rep[0] - 'a' + 'A');
+                    }
+                    rebuilt += rep;
+                    cursor = end;
+                } else {
+                    if (replacedAny) rebuilt.append(out, cursor, hit + 1 - cursor);
+                    cursor = hit + 1;
+                }
+            }
+            if (replacedAny) {
+                rebuilt.append(out, cursor, out.size() - cursor);
+                out = std::move(rebuilt);
+            }
+        } else {
+            std::string rebuilt;
+            size_t cursor = 0;
+            bool replacedAny = false;
+            while (cursor < out.size()) {
+                const size_t hit = out.find(p.misheard, cursor);
+                if (hit == std::string::npos) break;
+                const size_t end = hit + p.misheard.size();
+                bool boundaryOk = true;
+                if (p.startsWithHangul && hit > 0) {
+                    const uint32_t prevCp = decodePrevUtf8Codepoint(out, hit);
+                    if (isHangulCp(prevCp)) boundaryOk = false;
+                }
+                if (boundaryOk) {
+                    if (!replacedAny) {
+                        rebuilt.reserve(out.size() + 16);
+                        replacedAny = true;
+                    }
+                    rebuilt.append(out, cursor, hit - cursor);
+                    rebuilt += p.canonical;
+                    cursor = end;
+                } else {
+                    if (replacedAny) rebuilt.append(out, cursor, hit + 1 - cursor);
+                    cursor = hit + 1;
+                }
+            }
+            if (replacedAny) {
+                rebuilt.append(out, cursor, out.size() - cursor);
+                out = std::move(rebuilt);
+            }
+        }
+    }
+    return out;
 }
 
 } // namespace hoverdict

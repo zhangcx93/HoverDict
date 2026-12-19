@@ -765,8 +765,13 @@ CjkGlyphMatch CjkGlyphMatcher::matchAtCursor(const CapturedImage& img,
         img.screenX + static_cast<int>(std::ceil(static_cast<double>(x0 + bx1 + 1) / pxScale)),
         img.screenY + static_cast<int>(std::ceil(static_cast<double>(y0 + by1 + 1) / pxScale))
     };
-    out.isStrong = (out.topScore >= 0.75f &&
-                    out.margin >= 0.035f &&
+    // When local OCR found no CJK bounding box and the glyph is plain unoutlined UI text,
+    // require uniform high geometric similarity + margin across all characters (no per-char list).
+    const bool unanchoredPlain = !out.outlinedText && knownCharScreenRect == nullptr;
+    const float minScore = unanchoredPlain ? 0.85f : 0.75f;
+    const float minMargin = unanchoredPlain ? 0.090f : 0.035f;
+    out.isStrong = (out.topScore >= minScore &&
+                    out.margin >= minMargin &&
                     out.aspectRatio >= 0.65f && out.aspectRatio <= 1.25f);
     return out;
 }
@@ -839,7 +844,7 @@ std::string CjkGlyphMatcher::formatVisualHint(const CjkGlyphMatch& match, const 
         }
     }
     out += highConf
-        ? "). Use this exact character (or compound containing it) instead of substituting a more common look-alike."
+        ? "). If this character is part of a multi-character word/compound on screen, extract the FULL word/compound containing it (never substitute a more common look-alike)."
         : ").";
     return out;
 }

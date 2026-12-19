@@ -11,6 +11,8 @@ namespace hoverdict {
 // and popup-dismiss state machine shared identically between Windows and macOS.
 class HotkeyStateMachine {
 public:
+    static constexpr uint32_t kTtsAutoLeaveDelayMs = 1000;
+
     static int canonicalVk(int vk);
     static HookConfig buildHookConfig(const AppConfig& cfg);
 
@@ -23,12 +25,15 @@ public:
     void reset(const HookConfig& cfg, bool resetDismissGen = false);
     void resetKeys();
     void cancelPendingHold(const HotkeyOps& ops);
+    void cancelDeferredAutoLeave(const HotkeyOps& ops);
     void cancelActiveRegionDrag(const HotkeyOps& ops);
 
     // Returns true if the platform hook should swallow this input event.
     bool handleKey(const KeyEvent& ev, const HotkeyOps& ops);
     bool handleMouse(const MouseEvent& ev, const HotkeyOps& ops);
     void onHoldTimer(const HotkeyOps& ops);
+    void onDismissTimer(const HotkeyOps& ops);
+    void onPopupStateChanged(const HotkeyOps& ops);
 
     // Cross-platform standby efficiency predicates shared by macOS and Windows hooks:
     // allow disabling high-frequency mouse-move taps / mouse hooks when idle or paused.
@@ -51,6 +56,7 @@ private:
     void clearModSideMask(int canonicalVk);
     void cancelPrefetch(const HotkeyOps& ops);
     void clearIfNonePressed(const HotkeyOps& ops);
+    bool isCursorInsideAutoLeaveZone(const PopupSnapshot& snap, const PointI& pt) const;
     void tryDismissPopup(DismissReason reason, const HotkeyOps& ops, const PointI* outsidePt = nullptr, bool autoLeave = false);
     void pruneStaleKeys(uint64_t now, int skipVk, const HotkeyOps& ops);
     void evaluateHoldState(int justPressedVk, const HotkeyOps& ops);
@@ -68,6 +74,8 @@ private:
     PointI holdStartCursor_{};
     uint64_t lastDismissedGen_ = 0;
     uint64_t enteredPopupGen_ = 0;
+    uint64_t lastTtsHoldGen_ = 0;
+    uint64_t dismissTimerGen_ = 0;
 
     // Region drag state (Mouse5 / Mouse4 / Middle / Alt+RightDrag)
     bool regionDragActive_ = false;

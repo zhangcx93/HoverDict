@@ -1,5 +1,5 @@
 #include "ocr/macos/ax_word_picker.h"
-#include "ocr/ocr_internal.h"
+#include "ocr/selectable_text_picker.h"
 #include "common/utf8.h"
 
 #import <ApplicationServices/ApplicationServices.h>
@@ -13,8 +13,6 @@
 
 namespace hoverdict {
 namespace {
-
-using namespace ocr_detail;
 
 bool axCopyRangeForPosition(AXUIElementRef elem, CGPoint pt, CFRange& outRange) {
     AXValueRef ptVal = AXValueCreate(static_cast<AXValueType>(kAXValueCGPointType), &pt);
@@ -110,10 +108,12 @@ struct Utf16Char {
     NSUInteger utf16Len = 1;
 };
 
-std::vector<Utf16Char> decodeNsString(NSString* s) {
+std::vector<Utf16Char> decodeNsString(NSString* s, std::vector<uint32_t>& outCps) {
     std::vector<Utf16Char> out;
     NSUInteger n = s.length;
     out.reserve(n);
+    outCps.clear();
+    outCps.reserve(n);
     NSUInteger i = 0;
     while (i < n) {
         unichar u0 = [s characterAtIndex:i];
@@ -127,33 +127,10 @@ std::vector<Utf16Char> decodeNsString(NSString* s) {
             }
         }
         out.push_back({ cp, i, len });
+        outCps.push_back(cp);
         i += len;
     }
     return out;
-}
-
-bool isWordJoiner(uint32_t cp) {
-    return cp == '\'' || cp == 0x2019 || cp == '-';
-}
-
-bool isSentenceStopCp(uint32_t cp) {
-    return cp == '.' || cp == '!' || cp == '?' ||
-           cp == '\n' || cp == '\r' ||
-           cp == 0x3002 || cp == 0xFF01 || cp == 0xFF1F || // 。！？
-           cp == ';' || cp == 0xFF1B;
-}
-
-bool isWhitespaceCp(uint32_t cp) {
-    return cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == 0x00A0 || cp == 0x3000;
-}
-
-std::string sliceUtf8(NSString* s, const std::vector<Utf16Char>& chars, size_t a, size_t b) {
-    if (a >= b || b > chars.size()) return {};
-    NSUInteger start = chars[a].utf16Pos;
-    NSUInteger end = chars[b - 1].utf16Pos + chars[b - 1].utf16Len;
-    NSString* sub = [s substringWithRange:NSMakeRange(start, end - start)];
-    const char* u8 = sub ? [sub UTF8String] : nullptr;
-    return u8 ? std::string(u8) : std::string{};
 }
 
 } // namespace
@@ -178,6 +155,18 @@ OcrHit tryAxWordPickupAtPoint(int cursorX,
         if (err != kAXErrorSuccess || !elem) return hit;
 
         AXUIElementSetMessagingTimeout(elem, 0.08f);
+
+        // Skip explicit AXImage roles so Vision OCR + VLM handle embedded images
+        CFTypeRef roleRef = nullptr;
+        if (AXUIElementCopyAttributeValue(elem, kAXRoleAttribute, &roleRef) == kAXErrorSuccess && roleRef) {
+            bool isImg = (CFGetTypeID(roleRef) == CFStringGetTypeID()) &&
+                         CFEqual(static_cast<CFStringRef>(roleRef), kAXImageRole);
+            CFRelease(roleRef);
+            if (isImg) {
+                CFRelease(elem);
+                return hit;
+            }
+        }
 
         CFRange hitRange{ 0, 0 };
         CGPoint qPt = CGPointMake(static_cast<CGFloat>(cursorX), static_cast<CGFloat>(cursorY));
@@ -211,7 +200,8 @@ OcrHit tryAxWordPickupAtPoint(int cursorX,
             return hit;
         }
 
-        auto chars = decodeNsString(windowStr);
+        std::vector<uint32_t> cps;
+        auto chars = decodeNsString(windowStr, cps);
         if (chars.empty()) {
             CFRelease(elem);
             return hit;
@@ -219,7 +209,7 @@ OcrHit tryAxWordPickupAtPoint(int cursorX,
 
         const NSUInteger targetLocalUtf16 = static_cast<NSUInteger>(
             std::max<CFIndex>(0, hitRange.location - winStart));
-        size_t idx = chars.size();
+        size_t idx = chars.size() - 1;
         for (size_t i = 0; i < chars.size(); ++i) {
             if (targetLocalUtf16 >= chars[i].utf16Pos &&
                 targetLocalUtf16 < chars[i].utf16Pos + chars[i].utf16Len) {
@@ -227,221 +217,26 @@ OcrHit tryAxWordPickupAtPoint(int cursorX,
                 break;
             }
         }
-        if (idx >= chars.size()) {
-            idx = chars.size() - 1;
-        }
 
-        const ScriptPrefs prefs = ScriptPrefs::fromOptions(opts);
-        auto charScript = [&](size_t i) -> TokenScript {
-            return (i < chars.size()) ? scriptOfCodepoint(chars[i].cp) : TokenScript::None;
+        auto queryBounds = [&](size_t cpStart, size_t cpEnd, RectI& outRect) -> bool {
+            outRect = {};
+            if (cpStart >= cpEnd || cpEnd > chars.size()) return false;
+            const NSUInteger u0 = chars[cpStart].utf16Pos;
+            const NSUInteger u1 = chars[cpEnd - 1].utf16Pos + chars[cpEnd - 1].utf16Len;
+            CFRange absRng = CFRangeMake(winStart + static_cast<CFIndex>(u0), static_cast<CFIndex>(u1 - u0));
+            CGRect cg = CGRectZero;
+            if (!axCopyBoundsForRange(elem, absRng, cg) || cg.size.width <= 0.5 || cg.size.height <= 0.5) {
+                return false;
+            }
+            outRect = cgRectToRectI(cg);
+            return !outRect.empty();
         };
 
-        // If cursor hit right after the last character of a word (whitespace/punctuation), try idx - 1.
-        if (charScript(idx) == TokenScript::None && idx > 0 && charScript(idx - 1) != TokenScript::None) {
-            --idx;
-        }
-        TokenScript sc = charScript(idx);
-        if (sc == TokenScript::None || !prefs.accepts(sc)) {
-            CFRelease(elem);
-            return hit;
-        }
-
-        size_t wStart = idx;
-        size_t wEnd = idx + 1;
-        bool provisionalCjk = false;
-
-        if (sc == TokenScript::Cjk) {
-            size_t runL = idx;
-            size_t runR = idx + 1;
-            while (runL > 0 && (idx - runL) < 5 && charScript(runL - 1) == TokenScript::Cjk) --runL;
-            while (runR < chars.size() && (runR - idx) < 5 && charScript(runR) == TokenScript::Cjk) ++runR;
-
-            bool matchedCompound = false;
-            if (isKnownWord) {
-                for (size_t len = 4; len >= 2 && !matchedCompound; --len) {
-                    size_t sMin = (idx + 1 > len) ? std::max(runL, idx + 1 - len) : runL;
-                    size_t sMax = (runR >= len) ? std::min(idx, runR - len) : runL;
-                    for (size_t s = sMin; s <= sMax && s + len <= runR; ++s) {
-                        std::string cand = sliceUtf8(windowStr, chars, s, s + len);
-                        if (isKnownWord(cand)) {
-                            wStart = s;
-                            wEnd = s + len;
-                            matchedCompound = true;
-                            break;
-                        }
-                    }
-                }
-            }
-            if (!matchedCompound) {
-                size_t runLen = runR - runL;
-                if (runLen >= 2 && runLen <= 3) {
-                    wStart = runL;
-                    wEnd = runR;
-                } else {
-                    wStart = idx;
-                    wEnd = idx + 1;
-                    provisionalCjk = true;
-                }
-            }
-        } else {
-            auto sameWordScript = [&](TokenScript s2) -> bool {
-                if (s2 == sc) return true;
-                if ((sc == TokenScript::Kana || sc == TokenScript::Cjk) &&
-                    (s2 == TokenScript::Kana || s2 == TokenScript::Cjk)) return true;
-                return false;
-            };
-            while (wStart > 0) {
-                if (sameWordScript(charScript(wStart - 1))) {
-                    --wStart;
-                } else if (sc == TokenScript::Latin && isWordJoiner(chars[wStart - 1].cp) &&
-                           wStart >= 2 && charScript(wStart - 2) == TokenScript::Latin) {
-                    wStart -= 2;
-                } else {
-                    break;
-                }
-            }
-            while (wEnd < chars.size()) {
-                if (sameWordScript(charScript(wEnd))) {
-                    ++wEnd;
-                } else if (sc == TokenScript::Latin && isWordJoiner(chars[wEnd].cp) &&
-                           wEnd + 1 < chars.size() && charScript(wEnd + 1) == TokenScript::Latin) {
-                    wEnd += 2;
-                } else {
-                    break;
-                }
-            }
-        }
-
-        // Trim any stray joiners at word ends
-        while (wStart < wEnd && isWordJoiner(chars[wStart].cp)) ++wStart;
-        while (wEnd > wStart && isWordJoiner(chars[wEnd - 1].cp)) --wEnd;
-        if (wStart >= wEnd) {
-            CFRelease(elem);
-            return hit;
-        }
-
-        std::string word = sliceUtf8(windowStr, chars, wStart, wEnd);
-        if (word.empty() || word.size() > 80) {
-            CFRelease(elem);
-            return hit;
-        }
-
-        // Query exact screen bounds for the picked word and strictly verify cursor containment!
-        NSUInteger wordUtf16Start = chars[wStart].utf16Pos;
-        NSUInteger wordUtf16End = chars[wEnd - 1].utf16Pos + chars[wEnd - 1].utf16Len;
-        CFRange absWordRange = CFRangeMake(winStart + static_cast<CFIndex>(wordUtf16Start),
-                                           static_cast<CFIndex>(wordUtf16End - wordUtf16Start));
-        CGRect cgBounds = CGRectZero;
-        if (!axCopyBoundsForRange(elem, absWordRange, cgBounds)) {
-            CFRelease(elem);
-            return hit;
-        }
-        if (cgBounds.size.width < 4.0 || cgBounds.size.width > 420.0 ||
-            cgBounds.size.height < 8.0 || cgBounds.size.height > 92.0) {
-            CFRelease(elem);
-            return hit;
-        }
-
-        RectI wordRect = cgRectToRectI(cgBounds);
-        // Reject stale/misaligned AX bounds (e.g. virtualized/custom canvas views) so Vision handles them accurately.
-        if (!wordRect.contains(cursorX, cursorY, 6, 5)) {
-            CFRelease(elem);
-            return hit;
-        }
-
-        // Extract clean containing sentence around [wStart, wEnd)
-        size_t sStart = wStart;
-        while (sStart > 0 && (wStart - sStart) < 180) {
-            uint32_t cp = chars[sStart - 1].cp;
-            if (isSentenceStopCp(cp)) {
-                // Skip decimal points like 3.14
-                if (cp == '.' && sStart >= 2 &&
-                    chars[sStart - 2].cp >= '0' && chars[sStart - 2].cp <= '9' &&
-                    chars[sStart].cp >= '0' && chars[sStart].cp <= '9') {
-                    --sStart;
-                    continue;
-                }
-                break;
-            }
-            --sStart;
-        }
-        while (sStart < wStart && isWhitespaceCp(chars[sStart].cp)) ++sStart;
-
-        size_t sEnd = wEnd;
-        while (sEnd < chars.size() && (sEnd - wEnd) < 200) {
-            uint32_t cp = chars[sEnd].cp;
-            if (cp == '\n' || cp == '\r') break;
-            ++sEnd;
-            if (isSentenceStopCp(cp)) {
-                if (cp == '.' && sEnd < chars.size() &&
-                    chars[sEnd].cp >= '0' && chars[sEnd].cp <= '9') {
-                    continue;
-                }
-                break;
-            }
-        }
-        while (sEnd > wEnd && isWhitespaceCp(chars[sEnd - 1].cp)) --sEnd;
-
-        std::string prefix = sliceUtf8(windowStr, chars, sStart, wStart);
-        std::string suffix = sliceUtf8(windowStr, chars, wEnd, sEnd);
-        std::string sentence = prefix + word + suffix;
-
-        // Compute line/paragraph rect if supported, else expand cleanly around wordRect.
-        RectI paraRect = wordRect;
-        {
-            CFTypeRef lineNumRef = nullptr;
-            CFIndex charIdx = absWordRange.location;
-            CFNumberRef idxNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberCFIndexType, &charIdx);
-            if (idxNum) {
-                if (AXUIElementCopyParameterizedAttributeValue(elem, kAXLineForIndexParameterizedAttribute,
-                                                               idxNum, &lineNumRef) == kAXErrorSuccess && lineNumRef) {
-                    CFTypeRef lineRngRef = nullptr;
-                    if (AXUIElementCopyParameterizedAttributeValue(elem, kAXRangeForLineParameterizedAttribute,
-                                                                   lineNumRef, &lineRngRef) == kAXErrorSuccess && lineRngRef) {
-                        CFRange lineRange{ 0, 0 };
-                        if (CFGetTypeID(lineRngRef) == AXValueGetTypeID() &&
-                            AXValueGetType(static_cast<AXValueRef>(lineRngRef)) == kAXValueCFRangeType &&
-                            AXValueGetValue(static_cast<AXValueRef>(lineRngRef),
-                                            static_cast<AXValueType>(kAXValueCFRangeType), &lineRange) &&
-                            lineRange.length > 0) {
-                            CGRect lineCg = CGRectZero;
-                            if (axCopyBoundsForRange(elem, lineRange, lineCg) &&
-                                lineCg.size.width > 0 && lineCg.size.height > 0 &&
-                                lineCg.size.width < 2000 && lineCg.size.height < 400) {
-                                paraRect = cgRectToRectI(lineCg);
-                            }
-                        }
-                        CFRelease(lineRngRef);
-                    }
-                    CFRelease(lineNumRef);
-                }
-                CFRelease(idxNum);
-            }
-        }
+        hit = resolveSelectableTextHit(cps, idx, cursorX, cursorY, 96, isKnownWord, opts, queryBounds);
         CFRelease(elem);
-
-        // Determine if this is a real multi-word sentence/clause
-        int spaceWords = 0;
-        bool inSp = true;
-        for (char c : sentence) {
-            bool sp = (c == ' ' || c == '\t');
-            if (!sp && inSp) ++spaceWords;
-            inSp = sp;
+        if (hit.found) {
+            hit.elapsedMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         }
-        const bool hasContext = (sentence.size() > word.size() + 4) &&
-                                (spaceWords >= 3 || (sc == TokenScript::Cjk && (sEnd - sStart) >= 6));
-
-        hit.found = true;
-        hit.word = word;
-        hit.rawToken = word;
-        hit.wordRect = wordRect;
-        hit.paragraphRect = paraRect;
-        hit.sentence = sentence;
-        hit.wordOffsetInSentence = prefix.size();
-        hit.wordLenInSentence = word.size();
-        hit.isProvisionalCjkChar = provisionalCjk;
-        hit.hasSentenceContext = hasContext;
-        hit.elapsedMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         return hit;
     }
 }

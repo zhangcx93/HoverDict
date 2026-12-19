@@ -27,10 +27,6 @@ bool looksLikeMojibakeToken(const std::string& rawToken);
 // Returns true if an OCR text snippet / sentence shows mojibake or shattered single-letter noise.
 bool looksLikeGarbledOcrText(const std::string& text);
 
-// Returns true if a kana-free CJK OCR snippet exhibits Japanese Shinjitai / mixed Simplified+Traditional
-// kanji signatures indicating Japanese text misread by a Chinese-only OCR pack (needs Vision).
-bool looksLikeKanaStrippedJapaneseCjk(const std::string& text);
-
 // Returns true if an OCR line looks garbled or shattered by a mismatched OCR language model.
 bool isGarbledOcrLine(const OcrLineBox& line);
 
@@ -61,6 +57,32 @@ bool textLooksLikeSentenceContext(const std::string& sentence,
 // (unbalanced parentheses/brackets, mid-sentence front/tail chop, dangling OCR fragment like "( o.",
 // or max-length clamp) so Vision / full paragraph cleanup should recover the true complete sentence.
 bool hasSuspiciousOcrSentenceBoundary(const OcrHit& hit);
+
+// Extracts the full sentence enclosing `[targetStart, targetStart + targetLen)` from `paragraph`
+// using HoverDict's multilingual sentence-boundary rules (abbreviations, single-letter initials vs designators,
+// inline brackets/parentheses, curly quotes/guillemets/CJK brackets, and visual-width clamping).
+void extractSentenceAroundSpan(const std::string& paragraph,
+                               size_t targetStart,
+                               size_t targetLen,
+                               std::string& outSentence,
+                               size_t& outOffsetInSentence,
+                               bool* outTruncated = nullptr);
+
+struct UnspacedCursorSpan {
+    size_t startByte = 0;
+    size_t endByte = 0;
+    size_t startCpIdx = 0;
+    size_t endCpIdx = 0;
+    bool isProvisionalSingleChar = false;
+};
+
+// Resolves the initial CJK / Kana span at `cursorByte` using only Katakana script boundaries and
+// optional offline-dictionary longest-match (no hardcoded character/grammar tables; LLM handles unindexed compounds).
+bool resolveUnspacedCursorSpan(const std::string& utf8,
+                               size_t cursorByte,
+                               bool contextHasKana,
+                               const WordExistsFn& isKnownWord,
+                               UnspacedCursorSpan& outSpan);
 
 // Given OCR lines in physical screen coordinates and cursor location (cursorX, cursorY),
 // pinpoints the hovered word (supporting prioritized multi-language scripts, CJK compound grouping,

@@ -182,7 +182,8 @@ bool areLanguagesFastOcrSupported(const std::vector<std::string>& sourceLanguage
 }
 
 bool isCjkOrKanaUnit(unichar u) {
-    return (u >= 0x3400 && u <= 0x9FFF) ||
+    return (u >= 0x3005 && u <= 0x3007) || u == 0x303B ||
+           (u >= 0x3400 && u <= 0x9FFF) ||
            (u >= 0xF900 && u <= 0xFAFF) ||
            (u >= 0x3040 && u <= 0x30FF);
 }

@@ -1,4 +1,5 @@
 #include "caption/caption_fallback_pipeline.h"
+#include "ai/ai_chat_transport.h"
 #include "common/i18n.h"
 #include "common/utf8.h"
 #include "platform/platform.h"
@@ -73,10 +74,20 @@ void reconcileCompletedFallbackChunk(CaptionReconciler& reconciler,
                                 !route.translateEndpoint.empty() &&
                                 !route.translateModel.empty();
     if (needAsyncTrans) {
+        std::string existingTrans;
+        if (extendingExisting) {
+            for (auto it = reconciler.segments().rbegin(); it != reconciler.segments().rend(); ++it) {
+                if (it->id == segId) {
+                    existingTrans = it->translation;
+                    break;
+                }
+            }
+        }
         reconciler.upsertSegmentOriginalDraft(segId, isCont, res.finalTurn.original,
                                               /*stillStreaming=*/true, nowMs);
         outAsyncTransActions.push_back(RealtimeSegmentAction{
-            segId, res.finalTurn.original, reconciler.buildPriorDialogueContext(segId), {}, true
+            segId, res.finalTurn.original, reconciler.buildPriorDialogueContext(segId),
+            std::move(existingTrans), true
         });
     } else {
         reconciler.finalizeSegment(segId, res.finalTurn, nowMs,
@@ -119,12 +130,15 @@ bool CaptionSpeculativeGate::endsWithClauseBoundaryPunct(const std::string& s) {
 bool CaptionSpeculativeGate::shouldSubmit(uint64_t segId,
                                           const std::string& text,
                                           CaptionDisplayMode mode,
-                                          uint64_t nowMs) {
+                                          uint64_t nowMs,
+                                          bool isLocalEndpoint) {
     const bool cjk = isCjkDominantUtf8(text);
     const bool transOnly = (mode == CaptionDisplayMode::TranslationOnly);
     const size_t units = countSpeechUnits(text);
-    const size_t minStart = cjk ? (transOnly ? 6u : 8u) : (transOnly ? 3u : 4u);
-    const size_t minStep  = cjk ? 11u : 7u;
+    const size_t minStart = isLocalEndpoint
+        ? (cjk ? (transOnly ? 8u : 10u) : (transOnly ? 4u : 5u))
+        : (cjk ? (transOnly ? 6u : 8u) : (transOnly ? 3u : 4u));
+    const size_t minStep  = isLocalEndpoint ? (cjk ? 14u : 9u) : (cjk ? 11u : 7u);
     if (units < minStart) return false;
 
     auto& st = stateBySeg_[segId];
@@ -133,7 +147,9 @@ bool CaptionSpeculativeGate::shouldSubmit(uint64_t segId,
     const bool firstForSeg = (st.lastSubmitMs == 0);
     const bool grewEnough = (units >= st.lastUnits + minStep);
     const bool hitClausePunct = endsWithClauseBoundaryPunct(text) && (units >= st.lastUnits + (cjk ? 5u : 4u));
-    const uint64_t timerGapMs = transOnly ? 950ULL : 1350ULL;
+    const uint64_t timerGapMs = isLocalEndpoint
+        ? (transOnly ? 1300ULL : 1750ULL)
+        : (transOnly ? 950ULL : 1350ULL);
     const bool timerElapsed = (nowMs >= st.lastSubmitMs + timerGapMs) && (units >= st.lastUnits + (cjk ? 5u : 4u));
 
     if (!firstForSeg && !grewEnough && !hitClausePunct && !timerElapsed) {
@@ -183,6 +199,7 @@ bool dispatchCaptionTranslationActions(uint64_t gen,
     }
 
     const CaptionTranslateTarget target = buildCaptionTranslateTarget(cfg, route);
+    const bool isLocalTransEndpoint = ai_detail::isLocalEndpointUrl(target.endpoint);
     const std::string effTargetLang = target.targetLanguage.empty() ? "Simplified Chinese" : target.targetLanguage;
     const std::string sceneBlock = contextAccumulator.currentContext().formatForTranslationSystemPrompt();
     const uint64_t nowMs = platform::monotonicMs();
@@ -200,19 +217,35 @@ bool dispatchCaptionTranslationActions(uint64_t gen,
             clearedPureTarget = true;
             continue;
         }
+        // Build adaptive rolling dialogue context tuned per route:
+        // - Online cloud: optimize token usage & latency (compact 2-turn orig-only interim, 3-turn bilingual final)
+        // - Offline local: optimize quality within bounded VRAM (2-turn interim, richer 5-turn bilingual final)
+        const size_t ctxMaxTurns = isLocalTransEndpoint ? (act.isFinal ? 5u : 2u) : (act.isFinal ? 3u : 2u);
+        const size_t ctxMaxBytes = isLocalTransEndpoint ? (act.isFinal ? 580u : 220u) : (act.isFinal ? 320u : 160u);
+        const uint64_t ctxMaxAgeMs = isLocalTransEndpoint ? (act.isFinal ? 45000ULL : 35000ULL)
+                                                          : (act.isFinal ? 30000ULL : 25000ULL);
+        const bool ctxIncludeTrans = isLocalTransEndpoint || act.isFinal;
+
+        std::string rollingCtx;
         {
             std::lock_guard<std::mutex> lk(stateMu);
             if (!act.isFinal) {
-                if (!specGate.shouldSubmit(act.segId, act.original, mode, nowMs)) continue;
+                if (!specGate.shouldSubmit(act.segId, act.original, mode, nowMs, isLocalTransEndpoint)) continue;
             } else {
                 specGate.erase(act.segId);
+            }
+            if (!reconciler.segments().empty()) {
+                rollingCtx = reconciler.buildPriorDialogueContext(
+                    act.segId, ctxMaxTurns, ctxMaxBytes, nowMs, ctxMaxAgeMs, ctxIncludeTrans);
+            } else {
+                rollingCtx = act.priorContext;
             }
         }
         CaptionTranslateJob job;
         job.segId = act.segId;
         job.sessionGen = gen;
         job.originalText = act.original;
-        job.priorContextSentence = act.priorContext;
+        job.priorContextSentence = std::move(rollingCtx);
         job.sceneContextBlock = sceneBlock;
         job.existingTranslationDraft = act.existingTranslation;
         job.isFinal = act.isFinal;
@@ -303,8 +336,13 @@ void CaptionFallbackPipeline::enqueueChunk(SpeechAudioChunk&& chunk) {
 }
 
 void CaptionFallbackPipeline::resetVad() {
-    std::lock_guard<std::mutex> vlk(vadMu_);
-    vad_.reset();
+    {
+        std::lock_guard<std::mutex> vlk(vadMu_);
+        vad_.reset();
+    }
+    std::lock_guard<std::mutex> qlk(queueMu_);
+    omniAccumSegId_ = 0;
+    omniAccumPcm_.clear();
 }
 
 void CaptionFallbackPipeline::flushVadToQueue() {
@@ -318,69 +356,51 @@ void CaptionFallbackPipeline::flushVadToQueue() {
     }
 }
 
-void CaptionFallbackPipeline::requestWarmup(uint64_t gen) {
-    {
-        std::lock_guard<std::mutex> lk(queueMu_);
-        if (workerExit_) return;
-        ensureWorkersStartedLocked();
-        warmupPending_ = true;
-        warmupReqGen_ = gen;
-    }
-    queueCv_.notify_one();
-}
-
 void CaptionFallbackPipeline::resetForNewSession(uint64_t newGen) {
     resetVad();
     {
         std::lock_guard<std::mutex> lk(queueMu_);
         activeQueueGen_ = newGen;
         chunkQueue_.clear();
-        unloadSpeechRequested_ = false;
-        warmupPending_ = false;
+        omniAccumSegId_ = 0;
+        omniAccumPcm_.clear();
     }
     queueCv_.notify_all();
 }
 
-void CaptionFallbackPipeline::requestStopAndUnload(uint64_t newGen) {
-    speechRuntime_.requestAbort();
+void CaptionFallbackPipeline::stopSession(uint64_t newGen) {
     resetVad();
     {
         std::lock_guard<std::mutex> lk(queueMu_);
         activeQueueGen_ = newGen;
-        unloadReqGen_ = newGen;
         chunkQueue_.clear();
-        warmupPending_ = false;
-        if (workers_[0].joinable() || speechRuntime_.isRunning()) {
-            unloadSpeechRequested_ = true;
-        }
+        omniAccumSegId_ = 0;
+        omniAccumPcm_.clear();
     }
     queueCv_.notify_all();
 }
 
 void CaptionFallbackPipeline::shutdownBlocking() {
-    speechRuntime_.requestAbort();
     resetVad();
     {
         std::unique_lock<std::mutex> lk(queueMu_);
         chunkQueue_.clear();
-        warmupPending_ = false;
-        unloadSpeechRequested_ = false;
+        omniAccumSegId_ = 0;
+        omniAccumPcm_.clear();
         queueCv_.notify_all();
         idleCv_.wait(lk, [&]() {
-            return busyWorkers_ == 0 && chunkQueue_.empty() && !warmupPending_ && !unloadSpeechRequested_;
+            return busyWorkers_ == 0 && chunkQueue_.empty();
         });
     }
-    speechRuntime_.stopImmediate();
 }
 
 void CaptionFallbackPipeline::shutdownWorkers() {
-    speechRuntime_.requestAbort();
     {
         std::lock_guard<std::mutex> lk(queueMu_);
         workerExit_ = true;
         chunkQueue_.clear();
-        warmupPending_ = false;
-        unloadSpeechRequested_ = false;
+        omniAccumSegId_ = 0;
+        omniAccumPcm_.clear();
     }
     queueCv_.notify_all();
     for (auto& w : workers_) {
@@ -399,31 +419,18 @@ void CaptionFallbackPipeline::workerLoop(size_t workerIdx) {
     while (true) {
         SpeechAudioChunk chunk;
         bool hasChunk = false;
-        bool doUnload = false;
-        bool doWarmup = false;
-        uint64_t unloadGen = 0;
-        uint64_t warmupGen = 0;
 
         {
             std::unique_lock<std::mutex> qlk(queueMu_);
             queueCv_.wait(qlk, [&]() {
                 if (workerExit_) return true;
-                if (workerIdx == 0 && (unloadSpeechRequested_ || warmupPending_)) return true;
                 if (chunkQueue_.empty()) return false;
                 if (workerIdx > 0 && localOnly_.load(std::memory_order_acquire)) return false;
                 return true;
             });
             if (workerExit_) break;
 
-            if (workerIdx == 0 && unloadSpeechRequested_) {
-                unloadSpeechRequested_ = false;
-                unloadGen = unloadReqGen_;
-                doUnload = true;
-            } else if (workerIdx == 0 && warmupPending_) {
-                warmupPending_ = false;
-                warmupGen = warmupReqGen_;
-                doWarmup = true;
-            } else if (!chunkQueue_.empty()) {
+            if (!chunkQueue_.empty()) {
                 chunk = std::move(chunkQueue_.front());
                 chunkQueue_.pop_front();
                 hasChunk = true;
@@ -442,24 +449,11 @@ void CaptionFallbackPipeline::workerLoop(size_t workerIdx) {
                     std::lock_guard<std::mutex> lk(self->queueMu_);
                     self->workerOwnedSegId_[idx] = 0;
                     if (self->busyWorkers_ > 0) --self->busyWorkers_;
-                    notifyIdle = (self->busyWorkers_ == 0 && self->chunkQueue_.empty() &&
-                                  !self->warmupPending_ && !self->unloadSpeechRequested_);
+                    notifyIdle = (self->busyWorkers_ == 0 && self->chunkQueue_.empty());
                 }
                 if (notifyIdle) self->idleCv_.notify_all();
             }
         } busyGuard{ this, workerIdx };
-
-        if (doUnload) {
-            bool stillUnload = false;
-            {
-                std::lock_guard<std::mutex> lk(queueMu_);
-                stillUnload = (activeQueueGen_ == unloadGen);
-            }
-            if (stillUnload) {
-                speechRuntime_.stopImmediate();
-            }
-            continue;
-        }
 
         const Callbacks cbs = copyCallbacks();
         if (!cbs.querySession) continue;
@@ -474,23 +468,6 @@ void CaptionFallbackPipeline::workerLoop(size_t workerIdx) {
             sess.route = resolveCaptionRoute(sess.cfg, *sess.modelMgr);
             sess.routeResolved = true;
             if (cbs.cacheResolvedRoute) cbs.cacheResolvedRoute(sess.gen, sess.route);
-        }
-
-        if (doWarmup) {
-            if (warmupGen == sess.gen && sess.route.kind == CaptionRouteKind::TwoStageLocalSpeech) {
-                std::string ep, alias, err;
-                const bool ok = speechRuntime_.ensureReady(
-                    sess.cfg, sess.route.localSpeechModel, sess.cancelFlag.get(),
-                    [&](const std::string& st) {
-                        if (cbs.onStatus) cbs.onStatus(sess.gen, /*warming=*/true, /*isErr=*/false, st, false);
-                    }, ep, alias, err);
-                if (cbs.onStatus) {
-                    if (ok) cbs.onStatus(sess.gen, /*warming=*/false, /*isErr=*/false, {}, /*resetListening=*/true);
-                    else if (err != "Cancelled") cbs.onStatus(sess.gen, /*warming=*/false, /*isErr=*/true, err, false);
-                    else cbs.onStatus(sess.gen, /*warming=*/false, /*isErr=*/false, {}, false);
-                }
-            }
-            continue;
         }
 
         if (!hasChunk) continue;
@@ -509,15 +486,43 @@ void CaptionFallbackPipeline::workerLoop(size_t workerIdx) {
         PreparedCaptionTurn prep;
         if (!cbs.withReconciler ||
             !cbs.withReconciler(sess.gen, false, [&](CaptionReconciler& rec) {
-                prep = rec.prepareTurnContext(chunk.isContinuation, platform::monotonicMs(), !peerHasInFlightSeg);
+                // Allow extending a tail whose `streaming` flag is set only because Stage-2 async translation
+                // is still in flight whenever no peer ASR worker owns an in-flight segment.
+                prep = rec.prepareTurnContext(chunk.isContinuation, platform::monotonicMs(),
+                                              /*allowExtendTail=*/!peerHasInFlightSeg,
+                                              /*allowExtendStreamingTail=*/!peerHasInFlightSeg);
             })) {
             continue;
         }
         const uint64_t segId = prep.targetSegmentId;
         const bool extendingExisting = prep.extendingExistingSegment;
+        SpeechAudioChunk effectiveChunk = std::move(chunk);
         {
             std::lock_guard<std::mutex> lk(queueMu_);
             workerOwnedSegId_[workerIdx] = segId;
+            if (sess.route.kind == CaptionRouteKind::SinglePassLocalOmni) {
+                if (!extendingExisting || omniAccumSegId_ != segId) {
+                    omniAccumSegId_ = segId;
+                    omniAccumPcm_ = effectiveChunk.pcm16Mono;
+                } else if (omniEmaDecodeMs_ <= 1800.0 && !omniAccumPcm_.empty()) {
+                    const size_t strip = (effectiveChunk.leadingOverlapSamples > 0 &&
+                                          effectiveChunk.pcm16Mono.size() > effectiveChunk.leadingOverlapSamples)
+                        ? effectiveChunk.leadingOverlapSamples : 0;
+                    const size_t addN = effectiveChunk.pcm16Mono.size() - strip;
+                    if (omniAccumPcm_.size() + addN <= kMaxLocalOmniWindowSamples) {
+                        omniAccumPcm_.insert(omniAccumPcm_.end(),
+                                             effectiveChunk.pcm16Mono.begin() + static_cast<std::ptrdiff_t>(strip),
+                                             effectiveChunk.pcm16Mono.end());
+                        effectiveChunk.pcm16Mono = omniAccumPcm_;
+                        normalizeSpeechPcm16Chunk(effectiveChunk.pcm16Mono);
+                        effectiveChunk.leadingOverlapSamples = 0;
+                        effectiveChunk.isFullUtteranceWindow = true;
+                    } else {
+                        omniAccumSegId_ = 0;
+                        omniAccumPcm_.clear();
+                    }
+                }
+            }
         }
 
         inFlightChunks_.fetch_add(1, std::memory_order_acq_rel);
@@ -531,7 +536,8 @@ void CaptionFallbackPipeline::workerLoop(size_t workerIdx) {
                                           sess.route.kind == CaptionRouteKind::TwoStageOpenAiCloud);
         uint64_t lastUiEmitMs = 0;
         bool emittedFirstVisible = false;
-        const bool isCont = chunk.isContinuation;
+        const bool isCont = effectiveChunk.isContinuation;
+        const bool endedFullPause = effectiveChunk.endedWithFullPause;
 
         CaptionTurnCallbacks turnCbs;
         turnCbs.onStatus = [&](const std::string& st) {
@@ -567,12 +573,23 @@ void CaptionFallbackPipeline::workerLoop(size_t workerIdx) {
         };
 
         const CaptionSessionContext ctxSnap = cbs.querySceneContext ? cbs.querySceneContext() : CaptionSessionContext{};
+        const uint64_t tExec0 = platform::monotonicMs();
         CaptionTurnOutcome res = executeCaptionChunk(
-            sess.cfg, sess.route, chunk, dispMode, prep.rollingContextBlock, prep.asrContinuationPrompt,
-            &speechRuntime_, sess.prepareLocalLlm, turnCbs, sess.cancelFlag.get(),
+            sess.cfg, sess.route, effectiveChunk, dispMode, prep.rollingContextBlock, prep.asrContinuationPrompt,
+            nullptr, sess.prepareLocalLlm, turnCbs, sess.cancelFlag.get(),
             prep.activeOriginalPrefix, prep.activeTranslationPrefix,
             /*skipStage2Translation=*/isTwoStageDecoupled,
             ctxSnap.formatForTranslationSystemPrompt(), ctxSnap.formatForAsrPrompt());
+
+        if (sess.route.kind == CaptionRouteKind::SinglePassLocalOmni) {
+            const double dMs = static_cast<double>(platform::monotonicMs() - tExec0);
+            std::lock_guard<std::mutex> lk(queueMu_);
+            omniEmaDecodeMs_ = (omniEmaDecodeMs_ <= 1.0) ? dMs : (omniEmaDecodeMs_ * 0.65 + dMs * 0.35);
+            if (endedFullPause && omniAccumSegId_ == segId) {
+                omniAccumSegId_ = 0;
+                omniAccumPcm_.clear();
+            }
+        }
 
         if (sess.cancelFlag->load(std::memory_order_acquire)) {
             if (!extendingExisting && cbs.withReconciler) {

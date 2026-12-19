@@ -8,6 +8,7 @@
 #include "caption/caption_reconciler.h"
 #include "caption/caption_translator.h"
 #include "caption/caption_types.h"
+#include "caption/local_speech_stream.h"
 #include "caption/realtime_caption_session.h"
 #include "capture/screen_capture.h"
 #include "common/types.h"
@@ -25,9 +26,10 @@
 namespace hoverdict {
 
 // Non-blocking cross-platform Live Caption coordinator shared by Windows and macOS.
-// Primary path (Gemini Live / OpenAI Realtime): full-duplex WebSocket PCM streaming (100ms chunks)
-// with millisecond interim captions + decoupled concurrent HTTP/2 SSE translation pool.
-// Fallback & offline path (Qwen3-ASR / Gemma 4 / OpenRouter): CaptionFallbackPipeline + decoupled async translation.
+// Streaming paths:
+//  - Gemini Live / OpenAI Realtime: full-duplex WebSocket PCM streaming + concurrent async SSE translation
+//  - Local Speech (Qwen3-ASR 0.6B/1.7B): rolling growing-window local re-decoding + concurrent async translation
+// Fallback & Omni path (Gemma 4 E2B/E4B / OpenRouter / REST fallback): CaptionFallbackPipeline.
 class CaptionOrchestrator {
 public:
     using PrepareLocalLlmFn = std::function<bool(const AppConfig& cfg,
@@ -68,6 +70,7 @@ public:
 
 private:
     void wireFallbackCallbacks();
+    void wireLocalSpeechCallbacks();
     void ctrlWorkerLoop();
     uint64_t signalCtrlWorker(bool spawnIfNeeded = true);
     void notifyUpdated();
@@ -114,6 +117,7 @@ private:
     std::atomic<bool> active_{ false };
     std::atomic<bool> paused_{ false };
     std::atomic<bool> useRealtimeWs_{ false };
+    std::atomic<bool> useLocalSpeech_{ false };
     std::atomic<bool> hearingSpeech_{ false };
     std::atomic<uint8_t> source_{ static_cast<uint8_t>(AudioCaptureSource::System) };
     std::atomic<uint8_t> displayMode_{ static_cast<uint8_t>(CaptionDisplayMode::Bilingual) };
@@ -123,6 +127,7 @@ private:
     // Thread-owning sub-engines (destroyed first in reverse declaration order).
     CaptionTranslationPool translationPool_;
     CaptionContextAccumulator contextAccumulator_;
+    LocalSpeechStream localSpeechStream_;
     CaptionFallbackPipeline fallbackPipeline_;
     RealtimeCaptionSession realtimeSession_;
     AudioCaptureEngine capture_;

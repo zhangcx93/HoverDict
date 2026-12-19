@@ -74,6 +74,12 @@ int snapToColValley(const std::vector<float>& colSum,
 
 void trimEdgeInk(const std::vector<float>& colSum, float thr, int& bx0, int& bx1);
 
+void checkAttachedContextNeighbors(const WordLocateHint& hint,
+                                   bool& outAttachedLeftWord,
+                                   bool& outAttachedRightWord,
+                                   int* outAttachedLeftHangulCps = nullptr,
+                                   int* outAttachedRightHangulCps = nullptr);
+
 OcrLineGuidance analyzeOcrLineHints(const std::string& word,
                                     const WordLocateHint& hint,
                                     int cursorX,

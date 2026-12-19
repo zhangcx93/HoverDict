@@ -176,6 +176,20 @@ void drawMacLockPadlockIcon(CGContextRef ctx, float cx, float cy, bool locked,
     CGContextRestoreGState(ctx);
 }
 
+void drawMacMinimizeIcon(CGContextRef ctx, float cx, float cy,
+                         const ui::RgbaColor& col, float alphaMul = 1.0f) {
+    const float a = std::clamp(col.a * alphaMul, 0.0f, 1.0f);
+    CGContextSaveGState(ctx);
+    CGContextSetRGBStrokeColor(ctx, col.r, col.g, col.b, a);
+    CGContextSetLineWidth(ctx, 1.35);
+    CGContextSetLineCap(ctx, kCGLineCapRound);
+    CGContextBeginPath(ctx);
+    CGContextMoveToPoint(ctx, cx - 4.2, cy);
+    CGContextAddLineToPoint(ctx, cx + 4.2, cy);
+    CGContextStrokePath(ctx);
+    CGContextRestoreGState(ctx);
+}
+
 void drawMacCloseIcon(CGContextRef ctx, float cx, float cy,
                       const ui::RgbaColor& col, float alphaMul = 1.0f) {
     const float a = std::clamp(col.a * alphaMul, 0.0f, 1.0f);
@@ -240,12 +254,12 @@ using MacDragKind = ui::CaptionDragKind;
 
 } // namespace hoverdict
 
-@interface HoverDictCaptionPanelWindow : NSPanel
+@interface HoverDictCaptionPanelWindow : NSWindow
+@property(nonatomic, assign) hoverdict::MacCaptionPanel::Impl* captionOwner;
 @end
 
-@implementation HoverDictCaptionPanelWindow
-- (BOOL)canBecomeKeyWindow { return NO; }
-- (BOOL)canBecomeMainWindow { return NO; }
+@interface HoverDictCaptionWindowDelegate : NSObject <NSWindowDelegate>
+@property(nonatomic, assign) hoverdict::MacCaptionPanel::Impl* owner;
 @end
 
 @interface HoverDictCaptionContentView : NSView
@@ -257,6 +271,7 @@ namespace hoverdict {
 struct MacCaptionPanel::Impl {
     Callbacks cbs;
     HoverDictCaptionPanelWindow* panel = nil;
+    HoverDictCaptionWindowDelegate* windowDelegate = nil;
     NSView* glassView = nil;
     HoverDictCaptionContentView* contentView = nil;
     NSTrackingArea* trackingArea = nil;
@@ -265,6 +280,7 @@ struct MacCaptionPanel::Impl {
     NSTimer* lockHoverTimer = nil;
 
     bool visible = false;
+    bool minimized = false;
     bool dark = true;
     std::string theme = "dark";
     UiLang uiLang = UiLang::En;
@@ -302,26 +318,53 @@ struct MacCaptionPanel::Impl {
         return activeDrag != MacDragKind::None && activeDrag != MacDragKind::MoveWindow;
     }
 
+    bool shouldKeepTopmost() const {
+        return state.locked || state.transparentMode;
+    }
+
+    void updateWindowTitle() {
+        if (!panel) return;
+        std::string titleUtf8 = "HoverDict \xE2\x80\x94 " + std::string(trUtf8(uiLang, StrId::MainLiveCaption));
+        panel.title = macui::nsFromUtf8(titleUtf8);
+        if (visible) {
+            [NSApp changeWindowsItem:panel title:panel.title filename:NO];
+        }
+    }
+
+    void syncTopmostPolicy() {
+        if (!panel) return;
+        if (shouldKeepTopmost()) {
+            panel.level = NSStatusWindowLevel + 1;
+            panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
+                                       NSWindowCollectionBehaviorFullScreenAuxiliary;
+        } else {
+            panel.level = NSNormalWindowLevel;
+            panel.collectionBehavior = NSWindowCollectionBehaviorDefault;
+        }
+    }
+
     void ensurePanelCreated() {
         if (panel) return;
+        windowDelegate = [[HoverDictCaptionWindowDelegate alloc] init];
+        windowDelegate.owner = this;
+
         NSRect initRect = NSMakeRect(120, 120, winWPts, winHPts);
         panel = [[HoverDictCaptionPanelWindow alloc]
             initWithContentRect:initRect
-                      styleMask:(NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel)
+                      styleMask:(NSWindowStyleMaskBorderless | NSWindowStyleMaskMiniaturizable)
                         backing:NSBackingStoreBuffered
                           defer:NO];
+        panel.captionOwner = this;
+        panel.delegate = windowDelegate;
+        panel.releasedWhenClosed = NO;
+        panel.excludedFromWindowsMenu = NO;
         panel.opaque = NO;
         panel.backgroundColor = [NSColor clearColor];
         panel.hasShadow = YES;
         panel.hidesOnDeactivate = NO;
-        panel.floatingPanel = YES;
-        panel.becomesKeyOnlyIfNeeded = YES;
-        panel.level = NSStatusWindowLevel + 1;
         panel.sharingType = NSWindowSharingReadOnly;
-        panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
-                                   NSWindowCollectionBehaviorFullScreenAuxiliary |
-                                   NSWindowCollectionBehaviorStationary |
-                                   NSWindowCollectionBehaviorIgnoresCycle;
+        updateWindowTitle();
+        syncTopmostPolicy();
 
         glassView = macui::makeGlassSurface(panel.contentView.bounds, 13.0, false, nil, NSVisualEffectMaterialHUDWindow);
         glassView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
@@ -741,6 +784,9 @@ struct MacCaptionPanel::Impl {
             [contentView setNeedsDisplay:YES];
         };
         switch (ctrl) {
+            case ui::CaptionControlHit::MinimizeButton:
+                if (panel && visible && !minimized) [panel miniaturize:nil];
+                break;
             case ui::CaptionControlHit::CloseButton:
                 if (cbs.onCloseRequested) cbs.onCloseRequested();
                 break;
@@ -748,6 +794,7 @@ struct MacCaptionPanel::Impl {
                 state.toolbarHoldUntilMs = 0;
                 const bool nextTrans = !state.transparentMode;
                 state.setTransparent(nextTrans);
+                syncTopmostPolicy();
                 ensureAnimTimer();
                 syncMeterTimer();
                 [contentView setNeedsDisplay:YES];
@@ -817,9 +864,10 @@ struct MacCaptionPanel::Impl {
         hoveredControl = pressedControl = ui::CaptionControlHit::None;
         hoverResize = MacDragKind::None;
         if (panel) panel.ignoresMouseEvents = state.locked ? YES : NO;
+        syncTopmostPolicy();
         [lockHoverTimer invalidate];
         lockHoverTimer = nil;
-        if (state.locked && visible) {
+        if (state.locked && visible && !minimized) {
             Impl* raw = this;
             lockHoverTimer = [NSTimer timerWithTimeInterval:0.09 repeats:YES block:^(NSTimer*) {
                 if (!raw->visible || !raw->state.locked || !raw->panel) return;
@@ -855,7 +903,7 @@ struct MacCaptionPanel::Impl {
     }
 
     bool needsIdleMeterTimer() const {
-        if (!visible) return false;
+        if (!visible || minimized) return false;
         if (state.toolbarHoldUntilMs != 0) return true;
         const bool liveUnpaused = state.isSessionLiveUnpaused();
         if (state.textAnim.hasPendingCursorHold(liveUnpaused)) return true;
@@ -913,7 +961,7 @@ struct MacCaptionPanel::Impl {
     }
 
     void tickAnimation() {
-        if (!visible) {
+        if (!visible || minimized) {
             animPacer.stop();
             return;
         }
@@ -971,14 +1019,95 @@ struct MacCaptionPanel::Impl {
     }
 
     void ensureAnimTimer() {
-        if (!visible || animPacer.isRunning()) return;
+        if (!visible || minimized || animPacer.isRunning()) return;
         lastAnimTick = std::chrono::steady_clock::now();
         Impl* raw = this;
         animPacer.start(panel, [raw]() { raw->tickAnimation(); });
     }
+
+    void handleMinimizedStateChanged(bool nowMinimized) {
+        if (!visible || minimized == nowMinimized) return;
+        minimized = nowMinimized;
+
+        if (nowMinimized) {
+            activeDrag = hoverResize = MacDragKind::None;
+            dragMoved = false;
+            hoveredControl = pressedControl = ui::CaptionControlHit::None;
+            state.mouseInside = false;
+            state.toolbarHoldUntilMs = 0;
+            state.toolbarReveal = 0.0f;
+            state.unlockZoneHovered = state.unlockPillHovered = false;
+            state.unlockReveal = 0.0f;
+
+            animPacer.stop();
+            [meterTimer invalidate];
+            meterTimer = nil;
+            [lockHoverTimer invalidate];
+            lockHoverTimer = nil;
+
+            state.displayedSnapshot.paused = state.liveSnapshot.paused = true;
+            state.liveMeterSmoothed = 0.0f;
+            if (cbs.onTogglePause) cbs.onTogglePause(true);
+            return;
+        }
+
+        state.displayedSnapshot.paused = state.liveSnapshot.paused = false;
+        if (cbs.onTogglePause) cbs.onTogglePause(false);
+
+        syncTopmostPolicy();
+        applyPanelQuartzRect(true);
+        if (state.locked) {
+            bool prev = state.locked;
+            state.locked = false;
+            setLocked(prev);
+        }
+        rebuildLayouts(false, state.pinnedToLive);
+        [contentView setNeedsDisplay:YES];
+        syncMeterTimer();
+        ensureAnimTimer();
+    }
 };
 
 } // namespace hoverdict
+
+@implementation HoverDictCaptionPanelWindow
+- (BOOL)canBecomeKeyWindow { return !self.ignoresMouseEvents; }
+- (BOOL)canBecomeMainWindow { return !self.ignoresMouseEvents; }
+- (void)performMiniaturize:(id)sender {
+    (void)sender;
+    if (!self.isMiniaturized) [self miniaturize:nil];
+}
+- (void)performClose:(id)sender {
+    (void)sender;
+    if (_captionOwner && _captionOwner->cbs.onCloseRequested) {
+        _captionOwner->cbs.onCloseRequested();
+    }
+}
+- (BOOL)validateMenuItem:(NSMenuItem*)menuItem {
+    SEL act = menuItem.action;
+    if (act == @selector(performMiniaturize:)) return !self.isMiniaturized;
+    if (act == @selector(performClose:)) return YES;
+    return [super validateMenuItem:menuItem];
+}
+@end
+
+@implementation HoverDictCaptionWindowDelegate
+- (void)windowDidMiniaturize:(NSNotification*)notification {
+    (void)notification;
+    if (_owner) _owner->handleMinimizedStateChanged(true);
+}
+- (void)windowDidDeminiaturize:(NSNotification*)notification {
+    (void)notification;
+    if (_owner) _owner->handleMinimizedStateChanged(false);
+}
+- (BOOL)windowShouldClose:(NSWindow*)sender {
+    (void)sender;
+    if (_owner && _owner->cbs.onCloseRequested) {
+        _owner->cbs.onCloseRequested();
+    }
+    return NO;
+}
+@end
 
 @implementation HoverDictCaptionContentView
 
@@ -1407,6 +1536,14 @@ struct MacCaptionPanel::Impl {
             ctx, (_owner->chrome.lockBtnDip.left + _owner->chrome.lockBtnDip.right) * 0.5f, midY, false,
             (_owner->hoveredControl == hoverdict::ui::CaptionControlHit::LockToggle) ? cPriFg : cSecFg);
 
+        const bool minHov = (_owner->hoveredControl == hoverdict::ui::CaptionControlHit::MinimizeButton);
+        if (minHov) {
+            hoverdict::macui::fillRoundedRect(ctx, toCg(_owner->chrome.minimizeBtnDip), 6.0, cPillHov);
+        }
+        hoverdict::drawMacMinimizeIcon(
+            ctx, (_owner->chrome.minimizeBtnDip.left + _owner->chrome.minimizeBtnDip.right) * 0.5f, midY,
+            minHov ? cPriFg : cSecFg);
+
         const bool closeHov = (_owner->hoveredControl == hoverdict::ui::CaptionControlHit::CloseButton);
         if (closeHov) {
             hoverdict::macui::fillRoundedRect(ctx, toCg(_owner->chrome.closeBtnDip), 6.0, pal.dangerSoft, ta);
@@ -1576,7 +1713,13 @@ MacCaptionPanel::~MacCaptionPanel() {
         impl_->contentView.owner = nullptr;
         impl_->contentView = nil;
     }
+    if (impl_->windowDelegate) {
+        impl_->windowDelegate.owner = nullptr;
+        impl_->windowDelegate = nil;
+    }
     if (impl_->panel) {
+        impl_->panel.captionOwner = nullptr;
+        impl_->panel.delegate = nil;
         [impl_->panel close];
         impl_->panel = nil;
     }
@@ -1608,15 +1751,26 @@ void MacCaptionPanel::show(const AppConfig& cfg, const CaptionViewSnapshot& init
 
         impl_->state.resetForShow(initialSnap, cfg.captionTransparent, platform::monotonicMs(), 2200ULL);
         impl_->state.fadeAlpha = 1.0f;
+        impl_->minimized = false;
         impl_->hoveredControl = impl_->pressedControl = ui::CaptionControlHit::None;
         impl_->hoverResize = impl_->activeDrag = MacDragKind::None;
-        if (impl_->panel) impl_->panel.ignoresMouseEvents = NO;
+        if (impl_->panel) {
+            impl_->panel.ignoresMouseEvents = NO;
+            if (impl_->panel.isMiniaturized) [impl_->panel deminiaturize:nil];
+        }
+        impl_->updateWindowTitle();
+        impl_->syncTopmostPolicy();
         impl_->syncPanelBackdropProperties();
 
         impl_->applyPanelQuartzRect();
         impl_->rebuildLayouts(/*viewportOnly=*/false, /*snapScrollImmediate=*/true);
         impl_->visible = true;
-        [impl_->panel orderFrontRegardless];
+        if (impl_->shouldKeepTopmost()) {
+            [impl_->panel orderFrontRegardless];
+        } else {
+            [impl_->panel makeKeyAndOrderFront:nil];
+        }
+        [NSApp addWindowsItem:impl_->panel title:impl_->panel.title filename:NO];
         impl_->animPacer.updateWindow(impl_->panel);
         [impl_->contentView setNeedsDisplay:YES];
         impl_->syncMeterTimer();
@@ -1627,6 +1781,7 @@ void MacCaptionPanel::show(const AppConfig& cfg, const CaptionViewSnapshot& init
 void MacCaptionPanel::hide() {
     @autoreleasepool {
         impl_->visible = false;
+        impl_->minimized = false;
         impl_->state.resetForHide();
         impl_->layoutDirty = false;
         impl_->animPacer.stop();
@@ -1642,8 +1797,31 @@ void MacCaptionPanel::hide() {
         if (impl_->glassView) impl_->glassView.hidden = YES;
         if (impl_->panel) {
             impl_->panel.ignoresMouseEvents = NO;
+            if (impl_->panel.isMiniaturized) [impl_->panel deminiaturize:nil];
+            [NSApp removeWindowsItem:impl_->panel];
             [impl_->panel orderOut:nil];
         }
+    }
+}
+
+void MacCaptionPanel::minimize() {
+    @autoreleasepool {
+        if (impl_->panel && impl_->visible && !impl_->minimized) {
+            [impl_->panel miniaturize:nil];
+        }
+    }
+}
+
+void MacCaptionPanel::restore() {
+    @autoreleasepool {
+        if (!impl_->panel || !impl_->visible) return;
+        if (impl_->panel.isMiniaturized) {
+            [impl_->panel deminiaturize:nil];
+        } else if (impl_->minimized) {
+            impl_->handleMinimizedStateChanged(false);
+        }
+        [impl_->panel makeKeyAndOrderFront:nil];
+        [NSApp activateIgnoringOtherApps:YES];
     }
 }
 
@@ -1663,13 +1841,17 @@ void MacCaptionPanel::applyConfig(const AppConfig& cfg) {
         if (layoutChanged) {
             impl_->toolbarMeasureValid = false;
             impl_->lineLayoutCache.clear();
+            impl_->updateWindowTitle();
         }
+        if (transChanged) impl_->syncTopmostPolicy();
         if (impl_->panel) macui::applyWindowAppearanceForTheme(impl_->panel, cfg.theme);
-        if (impl_->visible) {
+        if (impl_->visible && !impl_->minimized) {
             impl_->layoutDirty = true;
             if (transChanged || layoutChanged) impl_->ensureAnimTimer();
             impl_->syncMeterTimer();
             [impl_->contentView setNeedsDisplay:YES];
+        } else if (impl_->visible) {
+            impl_->layoutDirty = true;
         }
     }
 }
@@ -1681,7 +1863,7 @@ void MacCaptionPanel::applySnapshot(const CaptionViewSnapshot& snap) {
             return;
         }
         impl_->capturePendingTransferOrigins();
-        if (impl_->visible) {
+        if (impl_->visible && !impl_->minimized) {
             if (immediateVisual) impl_->layoutDirty = true;
             const bool liveUnpaused = impl_->state.isSessionLiveUnpaused();
             if (impl_->state.textAnim.needsContinuousVSync(liveUnpaused) || impl_->state.isScrollMoving()) {
@@ -1690,6 +1872,8 @@ void MacCaptionPanel::applySnapshot(const CaptionViewSnapshot& snap) {
                 [impl_->contentView setNeedsDisplay:YES];
             }
             impl_->syncMeterTimer();
+        } else if (impl_->visible && immediateVisual) {
+            impl_->layoutDirty = true;
         }
     }
 }
@@ -1700,11 +1884,13 @@ void MacCaptionPanel::setHoverLookupFreeze(bool frozen) {
         if (!impl_->state.setHoverFreeze(frozen, thawed)) return;
         if (thawed) {
             impl_->capturePendingTransferOrigins();
-            if (impl_->visible) {
+            if (impl_->visible && !impl_->minimized) {
                 impl_->layoutDirty = true;
                 impl_->ensureAnimTimer();
                 impl_->syncMeterTimer();
                 [impl_->contentView setNeedsDisplay:YES];
+            } else if (impl_->visible) {
+                impl_->layoutDirty = true;
             }
         }
     }
@@ -1718,16 +1904,61 @@ void MacCaptionPanel::setClickThroughLocked(bool locked) {
 
 bool MacCaptionPanel::isClickThroughLocked() const { return impl_->state.locked; }
 bool MacCaptionPanel::isVisible() const { return impl_->visible; }
+bool MacCaptionPanel::isMinimized() const { return impl_->minimized; }
 
 bool MacCaptionPanel::tryResolveWordAtScreenPoint(int screenX,
                                                   int screenY,
                                                   const DictContainsFn& dictContains,
-                                                  OcrHit& outHit) const {
+                                                  OcrHit& outHit,
+                                                  bool checkWindowOcclusion) const {
     outHit = OcrHit{};
-    if (!impl_->visible) return false;
+    if (!impl_->visible || impl_->minimized) return false;
     if (screenX < impl_->winLeftPts || screenX >= impl_->winLeftPts + impl_->winWPts ||
         screenY < impl_->winTopPts  || screenY >= impl_->winTopPts + impl_->winHPts) {
         return false;
+    }
+    if (checkWindowOcclusion && !impl_->shouldKeepTopmost() && impl_->panel && impl_->panel.windowNumber > 0) {
+        const int selfPid = [[NSProcessInfo processInfo] processIdentifier];
+        CFArrayRef aboveList = CGWindowListCopyWindowInfo(
+            kCGWindowListOptionOnScreenAboveWindow | kCGWindowListExcludeDesktopElements,
+            static_cast<CGWindowID>(impl_->panel.windowNumber));
+        if (aboveList) {
+            bool occluded = false;
+            const CFIndex cnt = CFArrayGetCount(aboveList);
+            for (CFIndex i = 0; i < cnt; ++i) {
+                auto info = static_cast<CFDictionaryRef>(CFArrayGetValueAtIndex(aboveList, i));
+                if (!info) continue;
+                int layer = 0;
+                if (auto lNum = static_cast<CFNumberRef>(CFDictionaryGetValue(info, kCGWindowLayer))) {
+                    CFNumberGetValue(lNum, kCFNumberIntType, &layer);
+                }
+                if (layer < 0 || layer > 25) continue;
+                int ownerPid = 0;
+                if (auto pNum = static_cast<CFNumberRef>(CFDictionaryGetValue(info, kCGWindowOwnerPID))) {
+                    CFNumberGetValue(pNum, kCFNumberIntType, &ownerPid);
+                }
+                if (ownerPid == selfPid) {
+                    // Popup / word-highlight overlays sit above NSNormalWindowLevel; only another app window
+                    // or another normal-level HoverDict window occludes the caption body.
+                    if (layer != 0) continue;
+                }
+                double alpha = 1.0;
+                if (auto aNum = static_cast<CFNumberRef>(CFDictionaryGetValue(info, kCGWindowAlpha))) {
+                    CFNumberGetValue(aNum, kCFNumberDoubleType, &alpha);
+                }
+                if (alpha < 0.05) continue;
+                if (auto bDict = static_cast<CFDictionaryRef>(CFDictionaryGetValue(info, kCGWindowBounds))) {
+                    CGRect b{};
+                    if (CGRectMakeWithDictionaryRepresentation(bDict, &b) &&
+                        CGRectContainsPoint(b, CGPointMake(screenX, screenY))) {
+                        occluded = true;
+                        break;
+                    }
+                }
+            }
+            CFRelease(aboveList);
+            if (occluded) return false;
+        }
     }
 
     const float xDip = static_cast<float>(screenX - impl_->winLeftPts);

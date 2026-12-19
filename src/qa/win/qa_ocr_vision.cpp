@@ -413,8 +413,8 @@ void runVisualContextAndPaperChecks(QaAppContext& ctx, Reporter& rep, const std:
         auto [ix, iy] = sciWnd.measureWordCenter(3, L"(n = 12 sessions) were only injected with iGluSnFR3 and were ", L"included");
 
         CapturedImage sImg, incImg; OcrHit sHit, incHit; AiExplainResult sAi, dummyAi;
-        runCaptureOcrAi(ctx, gx, gy, { "en", "zh" }, "Simplified Chinese", healthy, sImg, sHit, sAi);
         runCaptureOcrAi(ctx, ix, iy, { "en", "zh" }, "Simplified Chinese", false, incImg, incHit, dummyAi);
+        runCaptureOcrAi(ctx, gx, gy, { "en", "zh" }, "Simplified Chinese", healthy, sImg, sHit, sAi);
 
         bool ocrGluOk = sHit.found && sHit.word == "iGluSnFR3" && sHit.hasSentenceContext &&
                         sHit.sentence.find("Two mice") != std::string::npos && sHit.sentence.find("analyses") != std::string::npos;
@@ -496,10 +496,9 @@ void runVisualContextAndPaperChecks(QaAppContext& ctx, Reporter& rep, const std:
     {
         for (int wait = 0; wait < 80 && !ctx.cjkGlyphMatcher.isReady(); ++wait) pumpMessages(100);
         SetWindowTextW(ctxWnd, L"\x201C\x4E1C\x5317\x5492\x8BED\x201D\x5230\x5E95\x662F\x5565\xFF1F_bilibili - Google Chrome");
+        SetWindowPos(ctxWnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         SetWindowLongPtrW(ctxWnd, GWLP_USERDATA, static_cast<LONG_PTR>(MockSceneKind::OutlinedCjkVideo));
-        InvalidateRect(ctxWnd, nullptr, TRUE);
-        UpdateWindow(ctxWnd);
-        pumpMessages(140);
+        InvalidateRect(ctxWnd, nullptr, TRUE); UpdateWindow(ctxWnd); pumpMessages(200);
 
         CapturedImage nieImg, haoImg;
         OcrHit nieHit, haoHit;
@@ -563,6 +562,14 @@ void runVisualContextAndPaperChecks(QaAppContext& ctx, Reporter& rep, const std:
 
         const std::vector<uint8_t> noImg;
         AiExplainResult cleanAi = AiClient::explainAndTranslate(c, noisyHit, noImg, nullptr, &xCtx, &confDict);
+        if (cleanAi.ok && !cleanAi.hasLlmAlignments && !cleanAi.sentence.text.empty() && !cleanAi.translation.text.empty()) {
+            std::vector<WordAlignment> refinedAlign;
+            if (AiClient::alignSentencePair(c, cleanAi.sentence, cleanAi.translation, refinedAlign,
+                                            nullptr) && !refinedAlign.empty()) {
+                cleanAi.alignments = std::move(refinedAlign);
+                backfillTranslationHighlightFromAlignments(cleanAi.sentence, cleanAi.translation, cleanAi.alignments);
+            }
+        }
         const std::string& cs = cleanAi.sentence.text;
         const std::string& ct = cleanAi.translation.text;
         const bool trimmedNoise =
@@ -737,6 +744,26 @@ void runVisualContextAndPaperChecks(QaAppContext& ctx, Reporter& rep, const std:
                   " align=" + std::to_string(typoAi.alignments.size()));
     }
 
+    // (10) Korean VisionFallback with local VLM: valid Korean word + full sentence + translation, ZERO false typo!
+    if (healthy) {
+        TextWindow koWnd;
+        TextWindowSpec ks{ 180, 160, 820, 200, 40, 48, 40, 40, RGB(248, 250, 252), RGB(22, 24, 28), 24, L"Malgun Gothic", L"Korean News - Chrome" };
+        koWnd.create(ctx.hInst, ks,
+            L"\xD2B8\xB7FC\xD504 \xB300\xD1B5\xB839\xC740 \xC624\xB298 \xAE30\xC790\xD68C\xACAC\xC5D0\xC11C \xC9C0\xAE08 \xC0C1\xD669\xC744 \xC124\xBA85\xD588\xB2E4.");
+        auto [kx, ky] = koWnd.measureWordCenter(0, L"", L"\xD2B8\xB7FC\xD504");
+        CapturedImage koImg; OcrHit koHit; AiExplainResult koAi;
+        runCaptureOcrAi(ctx, kx, ky, { "en", "ja", "zh" }, "Simplified Chinese", true, koImg, koHit, koAi, true);
+        const bool noFalseTypo = koAi.typoOf.empty() &&
+            koAi.contextMeaning.find("\xE6\x8B\xBC\xE5\x86\x99\xE9\x94\x99\xE8\xAF\xAF") == std::string::npos &&
+            toLowerAscii(koAi.contextMeaning).find("typo") == std::string::npos;
+        const bool wordOk = koAi.word.find("\xED\x8A\xB8\xEB\x9F\xBC\xED\x94\x84") != std::string::npos ||
+                            countScriptsUtf8(koAi.word).hangul >= 2;
+        rep.check("Korean VisionFallback sentence pickup + zero false typo ('\xED\x8A\xB8\xEB\x9F\xBC\xED\x94\x84')",
+                  koAi.ok && wordOk && noFalseTypo && koAi.hasSentence() && !koAi.translation.text.empty(),
+                  "word='" + koAi.word + "' typoOf='" + koAi.typoOf + "' ctx='" + koAi.contextMeaning +
+                  "' sent='" + koAi.sentence.text + "' tr='" + koAi.translation.text + "'");
+    }
+
     DestroyWindow(ctxWnd);
     pumpMessages(50);
 }
@@ -781,6 +808,14 @@ LiveSamples runOcrAndVisionQa(QaAppContext& ctx, Reporter& rep, const std::wstri
 
         if (healthy && jpgOk) {
             AiExplainResult liveAi = AiClient::explainAndTranslate(ctx.cfg, liveOcr, roiJpeg, nullptr, &liveImg.context);
+            if (liveAi.ok && !liveAi.hasLlmAlignments && !liveAi.sentence.text.empty() && !liveAi.translation.text.empty()) {
+                std::vector<WordAlignment> refinedAlign;
+                if (AiClient::alignSentencePair(ctx.cfg, liveAi.sentence, liveAi.translation, refinedAlign,
+                                                nullptr) && !refinedAlign.empty()) {
+                    liveAi.alignments = std::move(refinedAlign);
+                    backfillTranslationHighlightFromAlignments(liveAi.sentence, liveAi.translation, liveAi.alignments);
+                }
+            }
             samples.ai = liveAi;
             std::string alignPreview;
             for (size_t aiIdx = 0; aiIdx < liveAi.alignments.size(); ++aiIdx) {

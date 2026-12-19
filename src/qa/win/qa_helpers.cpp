@@ -5,6 +5,7 @@
 #include "common/utf8.h"
 #include "ui/win/d2d_surface.h"
 
+#include <dwmapi.h>
 #include <psapi.h>
 #include <algorithm>
 #include <cstring>
@@ -92,9 +93,11 @@ TextWindow::~TextWindow() {
 
 void TextWindow::destroy() {
     if (hwnd_) {
+        ShowWindow(hwnd_, SW_HIDE);
+        DwmFlush();
         DestroyWindow(hwnd_);
         hwnd_ = nullptr;
-        pumpMessages(50);
+        pumpMessages(80);
     }
 }
 
@@ -119,8 +122,12 @@ bool TextWindow::create(HINSTANCE hInst, const TextWindowSpec& spec, const std::
                             spec_.x, spec_.y, spec_.w, spec_.h,
                             nullptr, nullptr, hInst, this);
     if (!hwnd_) return false;
+    BOOL noTrans = TRUE;
+    DwmSetWindowAttribute(hwnd_, DWMWA_TRANSITIONS_FORCEDISABLED, &noTrans, sizeof(noTrans));
+    SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     UpdateWindow(hwnd_);
-    pumpMessages(140);
+    DwmFlush();
+    pumpMessages(150);
     return true;
 }
 

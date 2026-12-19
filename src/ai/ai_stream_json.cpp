@@ -1,4 +1,5 @@
 #include "ai/ai_internal.h"
+#include "audio/tts_lang.h"
 #include "common/utf8.h"
 #include "dict/phonetic_utils.h"
 
@@ -367,6 +368,7 @@ bool tryExtractPartialStreamingHoverJson(const std::string& accumulatedJson,
     outPartial.ok = true;
     outPartial.isPartial = true;
     outPartial.word = word;
+    outPartial.sourceLang = normalizeLanguageHintTag(obj.get("lang").asString());
     outPartial.phonetic = normalizePhoneticForWord(word, obj.get("phonetic").asString());
     outPartial.lemma = sanitizeAiWord(obj.get("lemma").asString());
     if (!outPartial.lemma.empty()) {

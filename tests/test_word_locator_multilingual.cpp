@@ -276,9 +276,9 @@ void testMultilingualOcrMojibakeAndHighlightOffsets() {
         OcrPickupOptions opts{ { "en", "zh" } };
         EXPECT_TRUE(!extractHoveredWordAndSentence({ zelLine }, 515, 110, 96, ecdictMock, opts).found);
         EXPECT_TRUE(!extractHoveredWordAndSentence({ zelLine }, 410, 110, 96, ecdictMock, opts).found);
-        // Hovering valid English names on the same line still works!
-        // Note: line has >= 2 mojibake tokens ("BonoAhMVIP" + "3eneHcbKMii") so isGarbledOcrLine may mark the whole line;
-        // verify clean English line without mojibake still picks Volodymyr cleanly.
+        // Hovering valid English names on the same mixed/partially-garbled line picks them up cleanly!
+        EXPECT_EQ(extractHoveredWordAndSentence({ zelLine }, 155, 110, 96, ecdictMock, opts).word, std::string("Volodymyr"));
+        EXPECT_EQ(extractHoveredWordAndSentence({ zelLine }, 270, 110, 96, ecdictMock, opts).word, std::string("Zelenskyy"));
         OcrLineBox cleanEnLine{
             "Volodymyr Zelenskyy / President of Ukraine",
             {
@@ -349,30 +349,33 @@ void testMultilingualOcrMojibakeAndHighlightOffsets() {
         const std::string jpByZhExact =
             "ShOW translation @\xE5\xB0\x9A\xE9\xA1\x8C" "a + b + c = 10 \xE6\x99\x82" "abc \xE6\x9C\x80\xE5\xA4\xA7\xE6\xB1\x82"
             "\xE4\xB9\x99\xE6\x9C\xBA\xE6\x95\xB0\xE5\xAD\xA6\xE5\x88\x9D\xE7\xB4\x9A\xE8\x80\x85\xE5\x8C\x95\xE4\xB8\xAD\xE7\xB4\x9A\xE8\x80\x85\xE5\x88\x86\xE4\xB9\x87";
-        EXPECT_TRUE(looksLikeGarbledOcrText(jpByZhExact));
-        EXPECT_TRUE(looksLikeKanaStrippedJapaneseCjk(jpByZhExact));
-        // Even without '匕'/'乇' radicals, mixed Shinjitai+Traditional kanji without kana triggers Vision!
         const std::string jpNoRad =
             "\xE4\xB9\x99\xE6\x9C\xBA\xE6\x95\xB0\xE5\xAD\xA6\xE5\x88\x9D\xE7\xB4\x9A\xE8\x80\x85\xE4\xB8\xAD\xE7\xB4\x9A\xE8\x80\x85\xE5\x88\x86"; // 乙机数学初級者中級者分
         const std::string jpShinjitaiOnly =
             "\xE6\x97\xA5\xE6\x9C\xAC\xE7\xB5\x8C\xE6\xB8\x88\xE6\x88\x90\xE9\x95\xB7\xE8\xAD\xB0\xE8\xAB\x96"; // 日本経済成長議論
-        EXPECT_TRUE(looksLikeKanaStrippedJapaneseCjk(jpNoRad));
-        EXPECT_TRUE(looksLikeKanaStrippedJapaneseCjk(jpShinjitaiOnly));
 
-        OcrHit jpAsZhHit;
-        jpAsZhHit.found = true;
-        jpAsZhHit.word = "\xE5\x88\x9D\xE7\xB4\x9A"; // 初級 (matches CC-CEDICT!)
-        jpAsZhHit.rawToken = jpAsZhHit.word;
-        jpAsZhHit.hasSentenceContext = true;
-        jpAsZhHit.sentence = jpNoRad;
-        EXPECT_TRUE(shouldAttachVisionForCloudLookup(jpAsZhHit, /*offlineDictFound=*/true, ScreenContext{}));
+        auto makeCjkHit = [](const std::string& w, const std::string& sent, bool direct = false) {
+            OcrHit h;
+            h.found = true;
+            h.fromDirectText = direct;
+            h.word = w;
+            h.rawToken = w;
+            h.hasSentenceContext = true;
+            h.sentence = sent;
+            return h;
+        };
+        EXPECT_TRUE(shouldAttachVisionForCloudLookup(makeCjkHit("\xE5\x88\x9D\xE7\xB4\x9A", jpByZhExact), true, ScreenContext{}));
+        EXPECT_TRUE(shouldAttachVisionForCloudLookup(makeCjkHit("\xE5\x88\x9D\xE7\xB4\x9A", jpNoRad), true, ScreenContext{}));
+        EXPECT_TRUE(shouldAttachVisionForCloudLookup(makeCjkHit("\xE6\x97\xA5\xE6\x9C\xAC", jpShinjitaiOnly), true, ScreenContext{}));
+        // Exact OS selectable text never wastes Vision when sentence context is already present
+        EXPECT_TRUE(!shouldAttachVisionForCloudLookup(makeCjkHit("\xE5\x88\x9D\xE7\xB4\x9A", jpNoRad, true), true, ScreenContext{}));
 
         // Zero false positives on valid Simplified Chinese, valid Traditional Chinese, valid Japanese WITH kana, and 匕首/图穷匕见!
         EXPECT_TRUE(!looksLikeGarbledOcrText("\xE4\xBB\x96\xE6\x8B\xBF\xE7\x9D\x80\xE4\xB8\x80\xE6\x8A\x8A\xE5\x8C\x95\xE9\xA6\x96\xE3\x80\x82")); // 他拿着一把匕首。
         EXPECT_TRUE(!looksLikeGarbledOcrText("\xE5\x9B\xBE\xE7\xA9\xB7\xE5\x8C\x95\xE8\xA7\x81\xE6\x98\xAF\xE6\x88\x90\xE8\xAF\xAD\xE3\x80\x82")); // 图穷匕见是成语。
-        EXPECT_TRUE(!looksLikeKanaStrippedJapaneseCjk("\xE6\xB7\xB1\xE5\xBA\xA6\xE5\xAD\xA6\xE4\xB9\xA0\xE4\xB8\xAD\xE7\x9A\x84\xE7\xA5\x9E\xE7\xBB\x8F\xE7\xBD\x91\xE7\xBB\x9C\xE5\xBB\xBA\xE6\xA8\xA1\xE5\xA4\xA7\xE5\xB9\x85\xE6\x8F\x90\xE5\x8D\x87\xE4\xBA\x86\xE7\xBF\xBB\xE8\xAF\x91\xE8\xB4\xA8\xE9\x87\x8F\xE3\x80\x82")); // Pure Simplified Chinese
-        EXPECT_TRUE(!looksLikeKanaStrippedJapaneseCjk("\xE6\xB7\xB1\xE5\xBA\xA6\xE5\xAD\xB8\xE7\xBF\x92\xE4\xB8\xAD\xE7\x9A\x84\xE7\xA5\x9E\xE7\xB6\x93\xE7\xB6\xB2\xE8\xB7\xAF\xE5\xBB\xBA\xE6\xA8\xA1\xE5\xA4\xA7\xE5\xB9\x85\xE6\x8F\x90\xE5\x8D\x87\xE4\xBA\x86\xE7\xBF\xBB\xE8\xAD\xAF\xE5\x93\x81\xE8\xB3\xAA\xE3\x80\x82")); // Pure Traditional Chinese
-        EXPECT_TRUE(!looksLikeKanaStrippedJapaneseCjk("\xE3\x81\x93\xE3\x82\x8C\xE3\x81\x8C\xE6\x95\xB0\xE5\xAD\xA6\xE3\x81\xAE\xE5\x88\x9D\xE7\xB4\x9A\xE8\x80\x85\xE3\x81\xA8\xE4\xB8\xAD\xE7\xB4\x9A\xE8\x80\x85\xE3\x82\x92\xE5\x88\x86\xE3\x81\x91\xE3\x81\x9D\xE3\x81\x86")); // Clean Japanese WITH kana
+        EXPECT_TRUE(!shouldAttachVisionForCloudLookup(makeCjkHit("\xE7\xA5\x9E\xE7\xBB\x8F\xE7\xBD\x91\xE7\xBB\x9C", "\xE6\xB7\xB1\xE5\xBA\xA6\xE5\xAD\xA6\xE4\xB9\xA0\xE4\xB8\xAD\xE7\x9A\x84\xE7\xA5\x9E\xE7\xBB\x8F\xE7\xBD\x91\xE7\xBB\x9C\xE5\xBB\xBA\xE6\xA8\xA1\xE5\xA4\xA7\xE5\xB9\x85\xE6\x8F\x90\xE5\x8D\x87\xE4\xBA\x86\xE7\xBF\xBB\xE8\xAF\x91\xE8\xB4\xA8\xE9\x87\x8F\xE3\x80\x82"), true, ScreenContext{})); // Pure Simplified Chinese
+        EXPECT_TRUE(!shouldAttachVisionForCloudLookup(makeCjkHit("\xE7\xA5\x9E\xE7\xB6\x93\xE7\xB6\xB2\xE8\xB7\xAF", "\xE6\xB7\xB1\xE5\xBA\xA6\xE5\xAD\xB8\xE7\xBF\x92\xE4\xB8\xAD\xE7\x9A\x84\xE7\xA5\x9E\xE7\xB6\x93\xE7\xB6\xB2\xE8\xB7\xAF\xE5\xBB\xBA\xE6\xA8\xA1\xE5\xA4\xA7\xE5\xB9\x85\xE6\x8F\x90\xE5\x8D\x87\xE4\xBA\x86\xE7\xBF\xBB\xE8\xAD\xAF\xE5\x93\x81\xE8\xB3\xAA\xE3\x80\x82"), true, ScreenContext{})); // Pure Traditional Chinese
+        EXPECT_TRUE(!shouldAttachVisionForCloudLookup(makeCjkHit("\xE5\x88\x9D\xE7\xB4\x9A", "\xE3\x81\x93\xE3\x82\x8C\xE3\x81\x8C\xE6\x95\xB0\xE5\xAD\xA6\xE3\x81\xAE\xE5\x88\x9D\xE7\xB4\x9A\xE8\x80\x85\xE3\x81\xA8\xE4\xB8\xAD\xE7\xB4\x9A\xE8\x80\x85\xE3\x82\x92\xE5\x88\x86\xE3\x81\x91\xE3\x81\x9D\xE3\x81\x86"), true, ScreenContext{})); // Clean Japanese WITH kana
     }
 
     // =========================================================================

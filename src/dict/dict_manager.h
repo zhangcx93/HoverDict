@@ -37,6 +37,7 @@ private:
     struct DictSlot {
         std::string format;
         std::string path;
+        std::string headwordLang;
         std::unique_ptr<IDictReader> reader;
     };
 

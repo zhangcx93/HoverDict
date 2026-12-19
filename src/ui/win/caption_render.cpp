@@ -21,7 +21,7 @@ D2D1_COLOR_F lerpColorF(const D2D1_COLOR_F& a, const D2D1_COLOR_F& b, float t) {
 } // namespace
 
 void CaptionWindow::renderFrame(bool isRetry) {
-    if (!hwnd_ || winWPx_ <= 0 || winHPx_ <= 0) return;
+    if (!hwnd_ || minimized_ || winWPx_ <= 0 || winHPx_ <= 0) return;
     singleFramePending_ = false;
 
     const auto frameT0 = std::chrono::steady_clock::now();
@@ -281,6 +281,19 @@ void CaptionWindow::renderFrame(bool isRetry) {
         drawBtnShell(chrome_.lockBtnDip, ui::CaptionControlHit::LockToggle);
         ui::drawLockPadlockIcon(rt, (chrome_.lockBtnDip.left + chrome_.lockBtnDip.right) * 0.5f, midY, false,
                                 brushA((hoveredControl_ == ui::CaptionControlHit::LockToggle) ? cPriFg : cSecFg));
+
+        const bool minHov = (hoveredControl_ == ui::CaptionControlHit::MinimizeButton);
+        if (minHov) {
+            rt->FillRoundedRectangle(
+                D2D1::RoundedRect(D2D1::RectF(chrome_.minimizeBtnDip.left, chrome_.minimizeBtnDip.top,
+                                              chrome_.minimizeBtnDip.right, chrome_.minimizeBtnDip.bottom),
+                                  ui::kRadiusControl, ui::kRadiusControl),
+                brushA(cPillHov));
+        }
+        ID2D1Brush* minFg = brushA(minHov ? cPriFg : cSecFg);
+        const float minMidX = (chrome_.minimizeBtnDip.left + chrome_.minimizeBtnDip.right) * 0.5f;
+        const float minY = (std::floor(midY * sc) + 0.5f) / sc;
+        rt->DrawLine(D2D1::Point2F(minMidX - 4.2f, minY), D2D1::Point2F(minMidX + 4.2f, minY), minFg, 1.35f);
 
         const bool closeHov = (hoveredControl_ == ui::CaptionControlHit::CloseButton);
         if (closeHov) {

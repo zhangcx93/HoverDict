@@ -27,7 +27,12 @@ inline uint32_t lastCodepoint(const std::string& s) {
 }
 
 inline bool isCjkOrFullwidthPunct(uint32_t cp) {
-    return (cp >= 0x3000 && cp <= 0x303F) || (cp >= 0xFF00 && cp <= 0xFFEF);
+    if ((cp >= 0x3005 && cp <= 0x3007) || cp == 0x303B) return false; // 々 〆 〇 〻
+    if (cp >= 0x3000 && cp <= 0x303F) return true;
+    if (cp == 0x30A0 || cp == 0x30FB) return true; // ゠ ・
+    return (cp >= 0xFF01 && cp <= 0xFF0F) || (cp >= 0xFF1A && cp <= 0xFF20) ||
+           (cp >= 0xFF3B && cp <= 0xFF40) || (cp >= 0xFF5B && cp <= 0xFF65) ||
+           (cp >= 0xFFE0 && cp <= 0xFFEE);
 }
 
 inline bool isMathOperatorOrNotationCp(uint32_t cp) {
@@ -39,6 +44,10 @@ inline bool isMathOperatorOrNotationCp(uint32_t cp) {
 }
 
 inline bool isNonAsciiMiscSymbol(uint32_t cp) {
+    if (cp == 0x00A1 || cp == 0x00BF || cp == 0x00AB || cp == 0x00BB ||
+        cp == 0x00B0 || cp == 0x00A7 || cp == 0x00B6) {
+        return false;
+    }
     return !isMathOperatorOrNotationCp(cp) &&
            ((cp >= 0x00A1 && cp <= 0x00BF) || (cp >= 0x2300 && cp <= 0x27BF));
 }
@@ -49,9 +58,13 @@ inline bool isOuterWrapperCodepoint(uint32_t cp) {
         case '.': case ',': case ';': case ':': case '!': case '?':
         case '"': case '\'': case '(': case ')': case '[': case ']':
         case '-': case 0x00AD:
+        case 0x00A1: case 0x00BF:
         case 0x2010: case 0x2011: case 0x2012: case 0x2013: case 0x2014:
         case 0x2018: case 0x2019: case 0x201C: case 0x201D:
         case 0x00AB: case 0x00BB:
+        case 0x05BE: case 0x05C0: case 0x05C3: case 0x05F3: case 0x05F4:
+        case 0x060C: case 0x061B: case 0x061F: case 0x06D4:
+        case 0x0964: case 0x0965:
             return true;
         default: return isCjkOrFullwidthPunct(cp);
     }
@@ -80,7 +93,7 @@ inline bool isMathOperatorToken(const std::string& tok) {
 }
 
 enum class TokenScript : uint8_t {
-    None = 0, Latin, Cjk, Kana, Hangul, Cyrillic, Arabic, Greek
+    None = 0, Latin, Cjk, Kana, Hangul, Cyrillic, Arabic, Greek, Hebrew, Indic, UnspacedBrahmic, OtherLetter
 };
 
 inline TokenScript scriptOfCodepoint(uint32_t cp) {
@@ -91,11 +104,17 @@ inline TokenScript scriptOfCodepoint(uint32_t cp) {
     if (isCyrillicCp(cp)) return TokenScript::Cyrillic;
     if (isArabicCp(cp)) return TokenScript::Arabic;
     if (isGreekCp(cp)) return TokenScript::Greek;
+    if (isHebrewCp(cp)) return TokenScript::Hebrew;
+    if (isSpacedIndicCp(cp)) return TokenScript::Indic;
+    if (isUnspacedBrahmicCp(cp)) return TokenScript::UnspacedBrahmic;
+    if (isUnicodeLetterCp(cp) && !isUnicodeCombiningMarkCp(cp)) return TokenScript::OtherLetter;
     return TokenScript::None;
 }
 
 struct ScriptPrefs {
-    bool any = false, latin = false, cjk = false, kana = false, hangul = false, cyrillic = false, arabic = false;
+    bool any = false, latin = false, cjk = false, kana = false, hangul = false;
+    bool cyrillic = false, arabic = false, greek = false, hebrew = false;
+    bool indic = false, unspacedBrahmic = false, otherLetter = false;
     static ScriptPrefs fromOptions(const OcrPickupOptions& opts);
     bool accepts(TokenScript sc) const;
 };
@@ -222,7 +241,25 @@ struct BoxPickResult {
     std::string word;
     RectI wordRect{};
     TokenScript script = TokenScript::None;
+    size_t byteStart = 0;
+    size_t byteEnd = 0;
 };
+
+bool isClosingQuoteOrBracketCp(uint32_t cp, uint32_t* outMatchingOpen = nullptr);
+size_t skipClosingQuotesAndBrackets(const std::string& s, size_t pos);
+size_t sentenceTerminatorLen(const std::string& s, size_t idx);
+void findSentenceSpanAroundTarget(const std::string& paragraph,
+                                  size_t targetStart,
+                                  size_t targetLen,
+                                  size_t& outSentStart,
+                                  size_t& outSentEnd);
+bool clampParagraphSpanByVisualUnits(const std::string& paragraph,
+                                     size_t targetStart,
+                                     size_t targetLen,
+                                     size_t& ioStart,
+                                     size_t& ioEnd,
+                                     size_t maxUnits,
+                                     size_t leadUnits);
 
 std::vector<SubTokenSpan> splitBoxSubTokens(const std::string& rawText,
                                             const RectI& boxRect,
@@ -231,13 +268,14 @@ BoxPickResult pickTokenInWordBox(const OcrWordBox& w, int cursorX,
                                  const ScriptPrefs& prefs, const WordExistsFn& isKnownWord);
 bool isSuspectLatinHallucination(const std::string& word, const OcrLineBox& line,
                                  const WordExistsFn& isKnownWord);
+bool isFuriganaAnnotationLine(const std::vector<OcrLineBox>& lines, int idx);
 void coalesceSameRowLineFragments(const std::vector<OcrLineBox>& rawLines,
                                   int& ioBestLine, int& ioBestWord,
-                                  int& ioCjkSpanStart, int& ioCjkSpanEnd,
                                   std::vector<OcrLineBox>& outLines);
 void extractParagraphAndSentence(const std::vector<OcrLineBox>& lines,
                                  int bestLine, int bestWord, int cjkSpanStart, int cjkSpanEnd,
-                                 bool groupedCjk, int cursorX, int cursorY,
+                                 bool groupedCjk, size_t targetByteHintInStartBox,
+                                 int cursorX, int cursorY,
                                  const WordExistsFn& isKnownWord, OcrHit& hit);
 
 } // namespace hoverdict::ocr_detail

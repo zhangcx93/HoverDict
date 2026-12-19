@@ -1,5 +1,6 @@
 #include "ui/win/main_window.h"
 #include "ai/ai_client.h"
+#include "audio/tts_lang.h"
 #include "common/config.h"
 #include "common/i18n.h"
 #include "common/utf8.h"
@@ -304,6 +305,7 @@ void MainWindow::rebuildContentLayouts() {
             el.hasAi = true;
             el.providerLabel = ce.ai.providerLabel;
             el.contextMeaning = ce.ai.contextMeaning;
+            el.sourceLang = ce.ai.sourceLang;
             el.hasTranslation = !ce.ai.translation.text.empty();
             if (!el.contextMeaning.empty()) {
                 std::wstring cw = utf8ToWide(el.contextMeaning);
@@ -323,6 +325,9 @@ void MainWindow::rebuildContentLayouts() {
                                dictFmt_.sentEn.Get(), dictFmt_.def.Get(),
                                kFontSentEn, 21.5f, kLineBody, innerW, 24.0f, 10.0f, 4.0f, {});
             el.speakText = ce.sourceSentence;
+        }
+        if (el.sourceLang.empty() && !el.speakText.empty()) {
+            el.sourceLang = inferContextualSourceLanguage(hwUtf8, el.speakText, dict_.phonetic, cfg_.sourceLanguages);
         }
         if (!el.contextMeaning.empty() || el.sentBlock.boxH > 4.0f) {
             wordEncounters_.push_back(std::move(el));

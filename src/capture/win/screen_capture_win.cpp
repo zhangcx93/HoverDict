@@ -636,9 +636,11 @@ void findTopSceneWindowOnMonitor(const RectI& monitorRect,
 
         if (isSelf) {
             if (outMaskRects) {
-                // In transparent subtitle mode, leave the caption overlay unmasked so the live video pixels
-                // behind the outlined text remain 100% visible to the context reasoner.
-                if (!maskCaptionOverlay && wcscmp(cls, L"HoverDict_LiveCaptionWnd") == 0) continue;
+                // Only mask HoverDict overlays that sit ABOVE outTopHwnd in Z-order; in transparent subtitle mode,
+                // leave the caption overlay unmasked so live video pixels behind outlined text remain visible.
+                if (wcscmp(cls, L"HoverDict_LiveCaptionWnd") == 0 && (!maskCaptionOverlay || outTopHwnd != nullptr)) {
+                    continue;
+                }
                 outMaskRects->push_back(r);
             }
             continue;

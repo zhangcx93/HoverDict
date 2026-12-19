@@ -17,12 +17,13 @@ namespace hoverdict {
 // - Smooth mouse-wheel scrolling + fade cues + shimmer loading bar
 class MacPopupPresenter final : public IPopupPresenter {
 public:
-    using SpeakCallback = std::function<uint64_t(const std::string&)>;
+    using SpeakCallback = std::function<uint64_t(const std::string&, const std::string&)>;
     using StopSpeakCallback = std::function<void()>;
     using LookupCallback = std::function<DictEntry(const std::string&)>;
     using ContainsCallback = std::function<bool(const std::string&)>;
     using StateCallback = std::function<void(bool visible, const RectI& cardRect, const RectI& wordRect,
-                                             bool isNewShow, bool pinned, bool requireEnterBeforeAutoLeave)>;
+                                             bool isNewShow, bool pinned, bool requireEnterBeforeAutoLeave,
+                                             bool ttsHoldAutoLeave)>;
 
     MacPopupPresenter();
     ~MacPopupPresenter() override;

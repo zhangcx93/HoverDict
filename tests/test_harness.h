@@ -96,3 +96,4 @@ void testLiveCaptionPipelineAndLayout();
 void testRealtimeStreamingCaptionPipeline();
 void testCaptionContextWarmupAndVisualAccumulation();
 void testCaptionUiPresentationAndAnimation();
+void testEndToEndMultilingualUserJourneys();

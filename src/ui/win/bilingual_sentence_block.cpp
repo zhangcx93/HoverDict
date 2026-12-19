@@ -70,16 +70,60 @@ HighlightRange16 extractFallbackTokenRange16(const std::wstring& wide, uint32_t 
     if (wide.empty() || pos16 >= wide.size()) return {};
     uint32_t cur = pos16, cpLen = 1;
     uint32_t cp = decodeUtf16CodepointAt(wide, cur, cpLen);
-    if (!isWordCoreCp(cp)) return {};
+    while (isUnicodeCombiningMarkCp(cp) && cur > 0) {
+        uint32_t prev = cur - 1, pl = 1;
+        uint32_t pcp = decodeUtf16CodepointAt(wide, prev, pl);
+        if (!isWordCoreCp(pcp)) break;
+        cur = prev;
+        cpLen = pl;
+        cp = pcp;
+    }
+    if (!isWordCoreCp(cp) || isUnicodeCombiningMarkCp(cp)) return {};
 
-    if (isCjkIdeographCp(cp)) return { cur, cpLen };
-    if (isKanaCp(cp)) return expandUtf16TokenWhile(wide, cur, cpLen, isKanaCp);
-    if (isHangulCp(cp)) return expandUtf16TokenWhile(wide, cur, cpLen, isHangulCp);
-
-    auto isLatinTokCp = [](uint32_t c) {
-        return (isWordCoreCp(c) && !isCjkIdeographCp(c) && !isKanaCp(c) && !isHangulCp(c)) || isWordJoinerCp(c);
+    auto absorbCombiningTail = [&](uint32_t s, uint32_t e) -> HighlightRange16 {
+        while (e < wide.size()) {
+            uint32_t p = e, pl = 1;
+            if (!isUnicodeCombiningMarkCp(decodeUtf16CodepointAt(wide, p, pl))) break;
+            e = p + pl;
+        }
+        return { s, e - s };
     };
-    HighlightRange16 r = expandUtf16TokenWhile(wide, cur, cpLen, isLatinTokCp);
+
+    if (isCjkIdeographCp(cp) || isKanaCp(cp) || cp == 0x30FC) {
+        if (isKatakanaCp(cp) || cp == 0x30FC) {
+            return expandUtf16TokenWhile(wide, cur, cpLen, [](uint32_t c) {
+                return isKatakanaCp(c) || c == 0x30FC || isUnicodeCombiningMarkCp(c);
+            });
+        }
+        return absorbCombiningTail(cur, cur + cpLen);
+    }
+    if (isHangulCp(cp)) {
+        return expandUtf16TokenWhile(wide, cur, cpLen, [](uint32_t c) {
+            return isHangulCp(c) || isUnicodeCombiningMarkCp(c);
+        });
+    }
+
+    auto scriptBucket = [](uint32_t c) -> int {
+        if (isLatinLetterCp(c)) return 1;
+        if (isCyrillicCp(c)) return 2;
+        if (isArabicCp(c)) return 3;
+        if (isGreekCp(c)) return 4;
+        if (isHebrewCp(c)) return 5;
+        if (isSpacedIndicCp(c)) return 6;
+        if (isUnspacedBrahmicCp(c)) return 7;
+        if (c >= '0' && c <= '9') return 8;
+        if (isUnicodeLetterCp(c) && !isCjkIdeographCp(c) && !isKanaCp(c) && !isHangulCp(c)) return 9;
+        return 0;
+    };
+    const int bucket = scriptBucket(cp);
+    if (bucket == 0) return {};
+
+    auto isSameTokCp = [bucket, &scriptBucket](uint32_t c) {
+        if (isUnicodeCombiningMarkCp(c)) return true;
+        if (bucket == 1 && (isWordJoinerCp(c) || (c >= '0' && c <= '9'))) return true;
+        return scriptBucket(c) == bucket;
+    };
+    HighlightRange16 r = expandUtf16TokenWhile(wide, cur, cpLen, isSameTokCp);
     uint32_t s = r.start, e = r.start + r.length;
     while (s < e) {
         uint32_t p = s, pl = 1;

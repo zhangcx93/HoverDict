@@ -15,7 +15,7 @@ public:
     struct Callbacks {
         std::function<DictEntry(const std::string&)> onOfflineLookup;
         std::function<void(uint64_t reqId, const std::string& query)> onAiQuery;
-        std::function<uint64_t(const std::string&)> onSpeak;
+        std::function<uint64_t(const std::string&, const std::string&)> onSpeak;
         std::function<void()> onStopSpeak;
         std::function<void()> onOpenSettings;
         std::function<void()> onOpenOnboarding;

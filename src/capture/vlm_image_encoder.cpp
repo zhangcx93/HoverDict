@@ -248,23 +248,14 @@ bool encodeBgraBufferToJpeg(const std::vector<uint8_t>& buf, int dstW, int dstH,
 
 } // namespace
 
-bool IScreenCapture::encodeRoiWithCursorMarkerJpeg(const CapturedImage& img,
-                                                  std::vector<uint8_t>& outJpeg,
-                                                  int maxWidth,
-                                                  int jpegQuality,
-                                                  const RectI* focusScreenRect,
-                                                  VlmCropMode cropMode,
-                                                  int maxHeight,
-                                                  int cursorWordHeightPx) {
-    if (!img.valid()) return false;
-
+RectI IScreenCapture::computeVlmContextCropRect(const CapturedImage& img,
+                                                const RectI* focusScreenRect,
+                                                VlmCropMode cropMode) {
+    if (img.width <= 0 || img.height <= 0) return {};
     const float pxScale = std::max(1.0f, img.pixelScale);
     const float dpiScale = std::max(1.0f, static_cast<float>(img.dpi) / 96.0f) * pxScale;
     const int cursorImgX = static_cast<int>(std::lround((img.cursorX - img.screenX) * pxScale));
     const int cursorImgY = static_cast<int>(std::lround((img.cursorY - img.screenY) * pxScale));
-    const int scaledWordHeightPx = (cursorWordHeightPx > 0)
-        ? static_cast<int>(std::lround(cursorWordHeightPx * pxScale))
-        : 0;
 
     RectI crop{ 0, 0, img.width, img.height };
     if (cropMode == VlmCropMode::ProseParagraph && focusScreenRect && !focusScreenRect->empty()) {
@@ -299,13 +290,35 @@ bool IScreenCapture::encodeRoiWithCursorMarkerJpeg(const CapturedImage& img,
                 bounds = wr;
             }
         }
-        const float halfWDips = (cropMode == VlmCropMode::VisionFallback) ? 480.0f : 640.0f;
-        const float halfHDips = (cropMode == VlmCropMode::VisionFallback) ? 260.0f : 360.0f;
+        const float halfWDips = (cropMode == VlmCropMode::VisionFallback) ? 560.0f : 640.0f;
+        const float halfHDips = (cropMode == VlmCropMode::VisionFallback) ? 240.0f : 360.0f;
         crop = clampAndRebalanceRect(cursorImgX, cursorImgY,
                                      static_cast<int>(std::round(halfWDips * dpiScale)),
                                      static_cast<int>(std::round(halfHDips * dpiScale)),
                                      bounds);
     }
+    return crop;
+}
+
+bool IScreenCapture::encodeRoiWithCursorMarkerJpeg(const CapturedImage& img,
+                                                  std::vector<uint8_t>& outJpeg,
+                                                  int maxWidth,
+                                                  int jpegQuality,
+                                                  const RectI* focusScreenRect,
+                                                  VlmCropMode cropMode,
+                                                  int maxHeight,
+                                                  int cursorWordHeightPx) {
+    if (!img.valid()) return false;
+
+    const float pxScale = std::max(1.0f, img.pixelScale);
+    const float dpiScale = std::max(1.0f, static_cast<float>(img.dpi) / 96.0f) * pxScale;
+    const int cursorImgX = static_cast<int>(std::lround((img.cursorX - img.screenX) * pxScale));
+    const int cursorImgY = static_cast<int>(std::lround((img.cursorY - img.screenY) * pxScale));
+    const int scaledWordHeightPx = (cursorWordHeightPx > 0)
+        ? static_cast<int>(std::lround(cursorWordHeightPx * pxScale))
+        : 0;
+
+    const RectI crop = computeVlmContextCropRect(img, focusScreenRect, cropMode);
 
     const bool allowZoomStrip = (maxWidth <= 0 || maxWidth >= 240) &&
                                 (maxHeight <= 0 || maxHeight >= 260) &&
@@ -351,13 +364,19 @@ bool IScreenCapture::encodeRoiWithCursorMarkerJpeg(const CapturedImage& img,
         }
 
         const int stripTopY = mainH + sepH;
-        const bool useFocusBox = (mainW >= stripH + sepH + 200);
-        const int focusW = useFocusBox ? stripH : 0;
+        const int smallCutoff = static_cast<int>(std::round(24.0f * dpiScale));
+        const bool isLargeGlyph = (scaledWordHeightPx > smallCutoff);
+        const int desiredWideFocusW = static_cast<int>(std::lround(stripH * 1.45));
+        const bool useWideFocus = !isLargeGlyph && (mainW >= desiredWideFocusW + sepH + 240);
+        const bool useFocusBox = useWideFocus || (mainW >= stripH + sepH + 200);
+        const int focusW = useWideFocus ? desiredWideFocusW : (useFocusBox ? stripH : 0);
         const int lineW = useFocusBox ? (mainW - focusW - sepH) : mainW;
 
         // Bottom-left panel: UNOCCLUDED magnified close-up strip of the cursor line.
         // Marked strictly by top/bottom border arrows (no ring painted over glyph strokes!).
-        const double zoomLine = std::clamp(2.3 / static_cast<double>(dpiScale), 1.45, 2.6);
+        // ~1.85x zoom at 96 DPI spans ~390 DIPs horizontally (~24 CJK chars) + ~85 DIPs vertically,
+        // keeping full wrapped lines (e.g. 11-char Japanese clauses + next line) unclipped inside the strip.
+        const double zoomLine = std::clamp(1.85 / static_cast<double>(dpiScale), 1.25, 2.1);
         const int srcStripW = std::clamp(static_cast<int>(std::round(static_cast<double>(lineW) / zoomLine)), 32, img.width);
         const int srcStripH = std::clamp(static_cast<int>(std::round(static_cast<double>(stripH) / zoomLine)), 16, img.height);
         const int sL = std::clamp(cursorImgX - srcStripW / 2, 0, std::max(0, img.width - srcStripW));
@@ -379,32 +398,38 @@ bool IScreenCapture::encodeRoiWithCursorMarkerJpeg(const CapturedImage& img,
                 }
             }
 
-            // Bottom-right panel: UNOCCLUDED square close-up centered directly on the hovered character/word,
-            // adaptively sized so both small 12-16px UI text and large 50-75px stylized video glyphs render cleanly.
+            // Bottom-right panel: UNOCCLUDED square close-up centered directly on the hovered character/word.
+            // Keep >=2.5x zoom (58 DIPs) on tiny <=16px or unknown-height glyphs so 12-14px CJK inner strokes
+            // ('闻' vs '闫') stay razor-sharp, while widening 17-24px prose boxes (~74-86 DIPs) for 4-char words.
             int desiredSrcBox = static_cast<int>(std::round(58.0f * dpiScale));
             if (scaledWordHeightPx > 0) {
-                const int smallCutoff = static_cast<int>(std::round(24.0f * dpiScale));
-                if (scaledWordHeightPx <= smallCutoff) {
-                    desiredSrcBox = std::clamp(static_cast<int>(std::round(scaledWordHeightPx * 3.4)),
+                const int tinyCutoff = static_cast<int>(std::round(16.0f * dpiScale));
+                if (scaledWordHeightPx <= tinyCutoff) {
+                    desiredSrcBox = std::clamp(static_cast<int>(std::round(scaledWordHeightPx * 3.5)),
                                                static_cast<int>(std::round(40.0f * dpiScale)),
-                                               static_cast<int>(std::round(68.0f * dpiScale)));
+                                               static_cast<int>(std::round(60.0f * dpiScale)));
+                } else if (scaledWordHeightPx <= smallCutoff) {
+                    desiredSrcBox = std::clamp(static_cast<int>(std::round(scaledWordHeightPx * 3.2)),
+                                               static_cast<int>(std::round(58.0f * dpiScale)),
+                                               static_cast<int>(std::round(74.0f * dpiScale)));
                 } else {
                     desiredSrcBox = std::clamp(static_cast<int>(std::round(scaledWordHeightPx * 1.75)),
                                                static_cast<int>(std::round(58.0f * dpiScale)),
                                                static_cast<int>(std::round(132.0f * dpiScale)));
                 }
             }
-            const int maxSquare = std::max(24, std::min(img.width, img.height));
-            const int srcBox = std::clamp(desiredSrcBox, 24, maxSquare);
-            const int fL = std::clamp(cursorImgX - srcBox / 2, 0, std::max(0, img.width - srcBox));
-            const int fT = std::clamp(cursorImgY - srcBox / 2, 0, std::max(0, img.height - srcBox));
-            const RectI focusSrc{ fL, fT, fL + srcBox, fT + srcBox };
+            const int srcBoxH = std::clamp(desiredSrcBox, 24, std::max(24, img.height));
+            const double focusAspect = (stripH > 0) ? (static_cast<double>(focusW) / static_cast<double>(stripH)) : 1.0;
+            const int srcBoxW = std::clamp(static_cast<int>(std::lround(srcBoxH * focusAspect)), 24, std::max(24, img.width));
+            const int fL = std::clamp(cursorImgX - srcBoxW / 2, 0, std::max(0, img.width - srcBoxW));
+            const int fT = std::clamp(cursorImgY - srcBoxH / 2, 0, std::max(0, img.height - srcBoxH));
+            const RectI focusSrc{ fL, fT, fL + srcBoxW, fT + srcBoxH };
 
             const int focusX = lineW + sepH;
             resampleCropCatmullRomInto(img, focusSrc, buf, mainW, focusX, stripTopY, focusW, stripH);
 
-            const double fScaleX = static_cast<double>(focusW) / srcBox;
-            const double fScaleY = static_cast<double>(stripH) / srcBox;
+            const double fScaleX = static_cast<double>(focusW) / srcBoxW;
+            const double fScaleY = static_cast<double>(stripH) / srcBoxH;
             const int fCx = focusX + static_cast<int>(std::round((cursorImgX - fL + 0.5) * fScaleX - 0.5));
             const int fCy = stripTopY + static_cast<int>(std::round((cursorImgY - fT + 0.5) * fScaleY - 0.5));
             drawFocusBoxFrame(buf, mainW, focusX, stripTopY, focusW, stripH, fCx, fCy);

@@ -137,11 +137,16 @@ struct OcrHit {
     std::string sentence;        // Extracted containing sentence (or local line text when not in a sentence)
     std::string sentenceLines;   // Optional \n-separated line-preserving draft when sentence spans >= 2 OCR lines
     std::string paragraphContext; // Full clustered paragraph around `sentence` when wider than `sentence` (for LLM boundary recovery)
+    std::string spatialLinesContext; // Nearby OCR lines in reading order with layout cues & [CUR] [[word]] marker for LLM semantic judgment
     size_t wordOffsetInSentence = std::string::npos;
     size_t wordLenInSentence = 0;
-    bool isProvisionalCjkChar = false; // Single CJK char awaiting VLM compound expansion
+    bool isProvisionalCjkChar = false; // Single CJK char awaiting LLM/VLM compound expansion
+    bool fromDirectText = false;       // True when picked directly from OS selectable text (UIA/AX/Edit), not pixel OCR
     bool hasSentenceContext = false;   // True when hovered word sits inside a real sentence/clause/statement
     bool sentenceTruncated = false;    // True when extracted sentence hit max-length clamp mid-sentence
+    bool hasUninstalledRequestedScript = false; // True when requested non-Latin source script lacks an installed local OCR pack
+    int lineSubstantiveWords = 0;      // Count of substantive word/segment units on the hovered OCR line
+    int lineKnownWords = 0;            // Count of offline-dictionary-recognized multi-char words on the hovered OCR line
     std::vector<OcrWordBox> lineWords; // OCR word boxes from the hovered line (for LLM highlight refinement)
     std::vector<std::string> nearbyUiTexts; // Concise nearby OCR labels outside hovered paragraph
     std::string visualGlyphHint;       // Optional high-confidence local pixel-stroke CJK match hint
@@ -162,6 +167,7 @@ struct DictRichSection {
 
 struct DictSourceBlock {
     std::string source;              // Real dictionary name (e.g. "牛津英汉汉英词典", "Oxford Dictionary of English", "ECDICT Core")
+    std::string headwordLang;        // Headword language inferred at load time ("en", "zh", or "" if multilingual/unspecified)
     std::string headword;            // Headword in this dictionary (may differ, e.g. "Apple Inc." or lemma)
     std::string phonetic;            // Phonetic / Pinyin from this dictionary
     std::string tags;                // Optional exam / frequency tags from this dictionary
@@ -182,10 +188,12 @@ struct DictEntry {
     std::string phonetic;       // IPA, tone-marked Pinyin, or reading (e.g. "ɪˈfemərəl" / "shén jīng")
     std::string tags;           // e.g. "CET6 · GRE"
     std::string source;         // Primary dictionary name (e.g. "牛津英汉汉英词典", "ECDICT Core")
+    std::string headwordLang;   // Primary dictionary headword language ("en", "zh", or "")
     std::vector<DictSense> senses;   // Primary concise definitions (used for AI context & compact fallback)
     std::vector<DictSense> enSenses; // Optional English definitions (used when translate-to is non-Chinese)
     std::string rawFallback;    // Fallback raw text for unstructured StarDict/MDX
     std::vector<DictSourceBlock> dictBlocks; // All matched dictionaries in priority order with complete content
+    std::vector<std::string> spellingSuggestions; // Top close offline-dictionary neighbors when lookup missed (evidence for LLM typo judgment)
 };
 
 struct TextSpan {
@@ -206,6 +214,7 @@ struct WordAlignment {
 struct AiExplainResult {
     bool ok = false;
     std::string word;                   // Confirmed / VLM-corrected / typo-corrected word
+    std::string sourceLang;             // LLM-detected / context-inferred language code of source word/sentence (e.g. "ja", "ko", "zh-CN", "fr")
     std::string typoOf;                 // Original misspelled surface token when confirmed as a spelling typo
     std::string phonetic;               // LLM-filled pronunciation (tone-marked Pinyin / IPA / Kana+IPA)
     std::string lemma;                  // LLM-filled base/dictionary form when `word` is inflected
@@ -306,10 +315,12 @@ struct AiConfig {
     std::string mode = "local_vlm";
     bool visionEnabled = true;
 
-    // Selected built-in local model IDs (empty translate ID = use vision model for both)
+    // Selected built-in local model IDs (empty translate ID = use vision model for both;
+    // empty TTS ID = OS built-in System voice)
     std::string activeVisionModelId;
     std::string activeTranslateModelId;
     std::string activeSpeechModelId;
+    std::string activeTtsModelId;
     bool translateIsDedicatedMt = false;
 
     // Built-in / legacy primary endpoint (OpenAI-compatible /v1/chat/completions)
@@ -442,7 +453,8 @@ struct AiConfig {
     bool operator==(const AiConfig& o) const {
         auto tie = [](const AiConfig& c) {
             return std::tie(c.enabled, c.provider, c.mode, c.visionEnabled,
-                            c.activeVisionModelId, c.activeTranslateModelId, c.activeSpeechModelId, c.translateIsDedicatedMt,
+                            c.activeVisionModelId, c.activeTranslateModelId, c.activeSpeechModelId,
+                            c.activeTtsModelId, c.translateIsDedicatedMt,
                             c.endpoint, c.model, c.apiKey,
                             c.translateEndpoint, c.translateModel, c.translateApiKey,
                             c.externalEndpoint, c.externalModel, c.externalApiKey,
@@ -511,7 +523,8 @@ struct AppConfig {
     // "us" or "uk"
     std::string ttsAccent = "us";
     std::string ttsVoiceHint;
-    // Voice engine: "system" (OS built-in WinRT/AVSpeech) or "cloud" (Cloud Neural TTS w/ disk cache & OS fallback)
+    // Cloud API voice engine (only active when ai.effectiveProvider() == CloudApi):
+    // "system" (OS built-in WinRT/AVSpeech) or "cloud" (Cloud Neural TTS w/ disk cache & OS fallback)
     std::string ttsProvider = "system";
     // Optional Cloud TTS overrides (empty endpoint/apiKey inherit from ai.cloudEndpoint / ai.cloudApiKey;
     // empty model auto-selects provider default such as "gemini-3.8-flash-lite-tts" or "gpt-4o-mini-tts")

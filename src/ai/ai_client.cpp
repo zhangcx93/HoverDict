@@ -1,7 +1,9 @@
 #include "ai/ai_client.h"
 #include "ai/ai_internal.h"
+#include "ai/ai_pipeline.h"
 #include "ai/local_runtime.h"
 #include "ai/model_manager.h"
+#include "audio/tts_lang.h"
 #include "common/i18n.h"
 #include "common/json_lite.h"
 #include "common/log.h"
@@ -194,10 +196,51 @@ bool shouldAttachVisionForCloudLookup(const OcrHit& hit,
                                       bool offlineDictFound,
                                       const ScreenContext& ctx) {
     if (!hit.found || hit.word.empty()) return true;
+    if (ctx.surfaceKind == "fullscreen" || ctx.surfaceKind == "desktop" || ctx.surfaceKind == "taskbar") {
+        return true;
+    }
+    if (hit.fromDirectText) {
+        return !hit.hasSentenceContext || hit.sentence.empty();
+    }
     if (hit.isProvisionalCjkChar) return true;
     if (!offlineDictFound) return true;
     if (!hit.hasSentenceContext || hit.sentence.empty()) return true;
-    if (looksLikeMojibakeToken(hit.word) || looksLikeMojibakeToken(hit.rawToken)) return true;
+    if (looksLikeMojibakeToken(hit.word) || looksLikeMojibakeToken(hit.rawToken) ||
+        ai_detail::isDigitCorruptedOcrToken(hit.rawToken, hit.word)) return true;
+
+    const size_t wordCps = countUtf8Codepoints(hit.word);
+    if (wordCps == 1 && hit.word != "a" && hit.word != "A" && hit.word != "I") return true;
+    if (hit.word.size() <= 3 && !hit.lineWords.empty()) {
+        bool allAsciiWord = true;
+        for (unsigned char c : hit.word) {
+            if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))) { allAsciiWord = false; break; }
+        }
+        if (allAsciiWord) {
+            bool lineHasGroundedLatin = false;
+            for (const auto& lw : hit.lineWords) {
+                int alphaLen = 0;
+                bool hasVowel = false, nonLatin = false;
+                for (size_t pos = 0; pos < lw.text.size(); ) {
+                    const uint32_t cp = decodeUtf8Codepoint(lw.text, pos);
+                    if (isLatinLetterCp(cp)) {
+                        ++alphaLen;
+                        if (cp >= 0x80) hasVowel = true;
+                        else {
+                            const char lc = static_cast<char>(cp | 0x20);
+                            if (lc == 'a' || lc == 'e' || lc == 'i' || lc == 'o' || lc == 'u' || lc == 'y') hasVowel = true;
+                        }
+                    } else if (isUnicodeLetterCp(cp) || (cp >= '0' && cp <= '9')) {
+                        nonLatin = true;
+                    }
+                }
+                if (!nonLatin && alphaLen >= 4 && hasVowel && !looksLikeMojibakeToken(lw.text)) {
+                    lineHasGroundedLatin = true;
+                    break;
+                }
+            }
+            if (!lineHasGroundedLatin) return true;
+        }
+    }
     // Guard against OCR slicing a short accidental dictionary fragment (e.g. "ene" out of "3eneHcbKMii")
     // from a digit-glued or suspicious non-code raw token.
     if (!hit.rawToken.empty() && hit.rawToken != hit.word && hit.word.size() * 2 <= hit.rawToken.size()) {
@@ -212,12 +255,45 @@ bool shouldAttachVisionForCloudLookup(const OcrHit& hit,
         if (!hasCodeDelim && hasDigit && hasMixedCase) return true;
     }
     if (looksLikeGarbledOcrText(hit.sentence) ||
-        looksLikeKanaStrippedJapaneseCjk(hit.sentence) ||
-        (!hit.paragraphContext.empty() &&
-         (looksLikeGarbledOcrText(hit.paragraphContext) || looksLikeKanaStrippedJapaneseCjk(hit.paragraphContext))) ||
+        (!hit.paragraphContext.empty() && looksLikeGarbledOcrText(hit.paragraphContext)) ||
         hasSuspiciousOcrSentenceBoundary(hit)) return true;
-    if (ctx.surfaceKind == "fullscreen" || ctx.surfaceKind == "desktop" || ctx.surfaceKind == "taskbar") {
+
+    // Language-agnostic statistical grounding check: if the hovered image line has low dictionary
+    // word coverage (e.g. non-English diacritic loss or cross-script OCR misreads), attach Vision.
+    if (hit.lineSubstantiveWords >= 3 && hit.lineKnownWords * 5 < hit.lineSubstantiveWords * 3) {
         return true;
+    }
+    const ScriptCounts sentSc = countScriptsUtf8(hit.sentence);
+    if (sentSc.cjk >= 4 && sentSc.kana == 0) {
+        static constexpr const char* kCjkPunct[] = {
+            "\xE3\x80\x82", "\xEF\xBC\x8C", "\xEF\xBC\x9F", "\xEF\xBC\x81",
+            "\xEF\xBC\x9B", "\xEF\xBC\x9A", "\xE3\x80\x81"
+        };
+        bool hasCjkPunct = false;
+        for (const char* p : kCjkPunct) {
+            if (hit.sentence.find(p) != std::string::npos) { hasCjkPunct = true; break; }
+        }
+        if (!hasCjkPunct && (hit.lineSubstantiveWords == 0 || hit.lineKnownWords < hit.lineSubstantiveWords)) {
+            return true;
+        }
+    }
+    if (hit.hasUninstalledRequestedScript) {
+        bool confidentInstalledProse = false;
+        if (sentSc.kana >= 2 || sentSc.hangul >= 2) {
+            confidentInstalledProse = true;
+        } else if (sentSc.cjk >= 10 && wordCps >= 2 &&
+                   hit.lineSubstantiveWords >= 4 &&
+                   hit.lineKnownWords * 5 >= hit.lineSubstantiveWords * 4) {
+            confidentInstalledProse = true;
+        } else if (sentSc.cjk == 0 && !hit.lineWords.empty()) {
+            int groundedLatinWords = 0;
+            for (const auto& lw : hit.lineWords) {
+                std::string cl = cleanLookupToken(lw.text);
+                if (countUtf8Codepoints(cl) >= 4 && !looksLikeMojibakeToken(lw.text)) ++groundedLatinWords;
+            }
+            confidentInstalledProse = (groundedLatinWords >= 3);
+        }
+        if (!confidentInstalledProse) return true;
     }
     return false;
 }
@@ -247,7 +323,8 @@ void attachCjkPixelGlyphHint(const CjkGlyphMatcher* matcher,
     const bool checkFallback = !hit.found;
     const bool checkProvisionalCjk = hit.found && (hit.isProvisionalCjkChar || isSingleCjkIdeographUtf8(hit.word));
     const bool checkVisualToken = hit.found && !hit.hasSentenceContext &&
-        (isCjkDominantUtf8(hit.word) || (dictLookup && !dictLookup(hit.word).found && hit.word.size() <= 6));
+        (isHanDominantUtf8(hit.word) || (dictLookup && !dictLookup(hit.word).found && hit.word.size() <= 6 &&
+         countScriptsUtf8(hit.word).hangul == 0 && countScriptsUtf8(hit.word).kana == 0));
     if (!checkFallback && !checkProvisionalCjk && !checkVisualToken) return;
 
     const RectI* knownBox = (checkProvisionalCjk && !hit.wordRect.empty()) ? &hit.wordRect : nullptr;
@@ -260,8 +337,16 @@ void attachCjkPixelGlyphHint(const CjkGlyphMatcher* matcher,
     }
     if (!outMatch.valid || !outMatch.isStrong) return;
 
+    bool hasJaOrKoSource = (countScriptsUtf8(hit.sentence).kana > 0 || countScriptsUtf8(hit.sentence).hangul > 0);
+    for (const auto& raw : cfg.sourceLanguages) {
+        const std::string code = normalizeSourceLanguageCode(raw);
+        if (code == "ja" || code == "ko") { hasJaOrKoSource = true; break; }
+    }
     DictEntry matchDict = dictLookup ? dictLookup(outMatch.topCharUtf8) : DictEntry{};
-    hit.visualGlyphHint = CjkGlyphMatcher::formatVisualHint(outMatch, matchDict.found ? &matchDict : nullptr);
+    const bool suppressZhDictHint = hasJaOrKoSource && !outMatch.outlinedText && matchDict.found &&
+                                    isChineseHeadwordDictSource(matchDict.source, matchDict.phonetic);
+    hit.visualGlyphHint = CjkGlyphMatcher::formatVisualHint(
+        outMatch, (matchDict.found && !suppressZhDictHint) ? &matchDict : nullptr);
 
     if (!checkFallback && !hit.word.empty() && outMatch.topCharUtf8 != hit.word) {
         const float ocrScore = isSingleCjkIdeographUtf8(hit.word) ? matcher->scoreCandidate(outMatch, hit.word) : -1.0f;
@@ -393,14 +478,42 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
     const std::string hoverExamples = buildPromptExamplesForHover(targetLang, includeInlineAlign);
     const std::string exampleJson = buildPromptExampleJson(targetLang);
     const std::string dictGapRule = buildDictGapPromptRule(targetLang);
-    const bool ocrSentGarbled = looksLikeGarbledOcrText(ocrHit.sentence) ||
-                                (!ocrHit.paragraphContext.empty() && looksLikeGarbledOcrText(ocrHit.paragraphContext));
-    const bool ocrLowConfidence = ocrHit.isProvisionalCjkChar || ocrHit.ocrContradictedByGlyphMatch ||
-                                  (initialDict && !initialDict->found) ||
-                                  looksLikeMojibakeToken(ocrHit.word) || ocrSentGarbled;
+    const bool ocrSentGarbled = !ocrHit.fromDirectText &&
+                                (looksLikeGarbledOcrText(ocrHit.sentence) ||
+                                 (!ocrHit.paragraphContext.empty() && looksLikeGarbledOcrText(ocrHit.paragraphContext)));
+    const bool ocrLowConfidence = ocrHit.isProvisionalCjkChar ||
+                                  (!ocrHit.fromDirectText &&
+                                   (ocrHit.ocrContradictedByGlyphMatch || (initialDict && !initialDict->found) ||
+                                    looksLikeMojibakeToken(ocrHit.word) || ocrSentGarbled));
     const DictEntry* promptDict = ocrHit.ocrContradictedByGlyphMatch ? nullptr : initialDict;
     const std::string promptDictWord = ocrHit.ocrContradictedByGlyphMatch ? std::string{} : ocrHit.word;
-    const std::string dictGapHint = formatDictGapHintForPrompt(promptDict, promptDictWord, ocrLowConfidence);
+    const std::string promptRawToken = ocrHit.ocrContradictedByGlyphMatch ? std::string{} : ocrHit.rawToken;
+    const std::vector<uint8_t>* imgPtr =
+        ep.resolveEffectiveVision(!markedRoiJpeg.empty(), cancelFlag) ? &markedRoiJpeg : nullptr;
+    const bool ocrLineLowGrounding = !ocrHit.fromDirectText &&
+        ocrHit.lineSubstantiveWords >= 3 && ocrHit.lineKnownWords * 5 < ocrHit.lineSubstantiveWords * 3;
+    const bool visionOcrGrounded = !ocrHit.word.empty() && !ocrLowConfidence && !ocrLineLowGrounding &&
+        promptDict && promptDict->found &&
+        !isDigitCorruptedOcrToken(ocrHit.rawToken, ocrHit.word);
+    // Keep Fast OCR text hints visible to the VLM on clean, well-grounded lines even when the hovered word itself
+    // is out-of-dictionary (e.g. "gguf", "iGluSnFR3", proper nouns, or technical terms) so the VLM stays anchored
+    // on the cursor word instead of drifting to a nearby familiar dictionary word.
+    const bool includeVisionOcrHint = visionOcrGrounded ||
+        (!ocrHit.word.empty() && !ocrHit.isProvisionalCjkChar && !ocrHit.ocrContradictedByGlyphMatch &&
+         !looksLikeMojibakeToken(ocrHit.word) && !ocrSentGarbled && !ocrLineLowGrounding &&
+         !isDigitCorruptedOcrToken(ocrHit.rawToken, ocrHit.word) &&
+         (ocrHit.fromDirectText || ocrHit.lineKnownWords >= 2));
+    const DictEntry* effectivePromptDict = (imgPtr && !visionOcrGrounded) ? nullptr : promptDict;
+    const std::string effectivePromptWord = (imgPtr && !includeVisionOcrHint) ? std::string{} : promptDictWord;
+    const std::string effectivePromptRaw = (imgPtr && !includeVisionOcrHint) ? std::string{} : promptRawToken;
+    const bool enableTypoCheck = shouldEnableTypoPrompt(
+        effectivePromptDict, effectivePromptWord, effectivePromptRaw,
+        !ocrHit.sentence.empty() ? ocrHit.sentence : ocrHit.paragraphContext);
+    const bool dictHasPhonetic = effectivePromptDict && effectivePromptDict->found &&
+        !isMissingOrStubPhonetic(effectivePromptDict->phonetic,
+                                 !effectivePromptWord.empty() ? effectivePromptWord : effectivePromptDict->headword);
+    const std::string dictGapHint = formatDictGapHintForPrompt(
+        effectivePromptDict, effectivePromptWord, ocrLowConfidence, false, effectivePromptRaw);
     const std::string sourceHintLine = buildSourceHintLine(cfg);
     const std::string screenContextBlock = formatScreenContextForPrompt(screenCtx, ocrHit.nearbyUiTexts);
     // For Vision prompts, avoid echoing the unverified cursor line as ground-truth "Nearby visible UI/screen text"
@@ -417,9 +530,9 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
     const std::string visionScreenContextBlock = formatScreenContextForPrompt(screenCtx, visionNearbyTexts);
     const bool ocrHasSafeSentence =
         ocrHit.hasSentenceContext && !ocrHit.sentence.empty() && !ocrSentGarbled;
+    const bool ocrHasCleanEvidence =
+        !ocrSentGarbled && (!ocrHit.spatialLinesContext.empty() || !ocrHit.paragraphContext.empty() || !ocrHit.sentence.empty());
     const double ocrRelPos = computeOcrWordRelPos(ocrHit);
-    const std::vector<uint8_t>* imgPtr =
-        ep.resolveEffectiveVision(!markedRoiJpeg.empty(), cancelFlag) ? &markedRoiJpeg : nullptr;
 
     const int totalBudgetMs = std::max(2000, cfg.ai.timeoutMs);
     auto remainingBudgetMs = [&]() {
@@ -433,7 +546,7 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
         // ---- TWO-STAGE LOCAL PIPELINE ----
         OcrHit refined = ocrHit;
         if (!ocrHasSafeSentence) refined.sentence.clear();
-        std::string stage1ContextMeaning, stage1Phonetic, stage1Lemma, stage1DictDef, stage1TypoOf, stage1Err;
+        std::string stage1ContextMeaning, stage1Phonetic, stage1Lemma, stage1DictDef, stage1TypoOf, stage1Lang, stage1Err;
         bool stage1InSentence = ocrHasSafeSentence;
         bool stage1Succeeded = false;
 
@@ -441,7 +554,7 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
             const std::string visionSys = buildVisionStage1SystemPrompt(targetLang, sourceHintLine, dictGapRule);
             const std::string visionUser = buildVisionUserPrompt(
                 "Inspect the bottom-right red-framed close-up and bottom-left magnified strip FIRST for exact characters, AND use the top panel for full UI/game/chat/video/document context. Return the exact hovered word, its pronunciation & any missing dictionary fields, a scene-accurate " + targetLang + " contextual meaning, and (only if inside a real sentence) the cleaned complete sentence.",
-                visionScreenContextBlock, ocrHit, ocrHasSafeSentence, dictGapHint);
+                visionScreenContextBlock, ocrHit, ocrHasSafeSentence, dictGapHint, includeVisionOcrHint);
 
             ChatCallResponse s1Res = executeChatCompletion({
                 ep.primaryEp, ep.primaryModel, ep.primaryKey, visionSys, visionUser,
@@ -460,8 +573,20 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
                     stage1ContextMeaning = trimAscii(vo.get("context_meaning").asString());
                     if (!w.empty()) refined.word = w;
                     else if (hasW && trimAscii(rawW).empty() && ocrHit.word.empty()) refined.word.clear();
+                    if (vo.get("lang").isString()) {
+                        stage1Lang = normalizeLanguageHintTag(vo.get("lang").asString());
+                    }
                     if (vo.get("typo_of").isString()) {
                         stage1TypoOf = sanitizeAiWord(vo.get("typo_of").asString());
+                        if (!stage1TypoOf.empty() && !refined.word.empty()) {
+                            const ScriptCounts wSc = countScriptsUtf8(refined.word);
+                            const ScriptCounts tSc = countScriptsUtf8(stage1TypoOf);
+                            const bool sameScript =
+                                (wSc.latin > 0 && tSc.latin > 0 && wSc.total() == wSc.latin && tSc.total() == tSc.latin) ||
+                                (wSc.cyrillic > 0 && tSc.cyrillic > 0) || (wSc.arabic > 0 && tSc.arabic > 0) ||
+                                (wSc.hangul > 0 && tSc.hangul > 0) || ((wSc.cjk + wSc.kana) > 0 && (tSc.cjk + tSc.kana) > 0);
+                            if (!sameScript) stage1TypoOf.clear();
+                        }
                     }
 
                     if (vo.get("phonetic").isString()) {
@@ -513,7 +638,12 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
         if (!hasRealSentence && stage1Succeeded && !stage1ContextMeaning.empty()) {
             res.ok = true;
             res.word = refined.word;
-            res.typoOf = (initialDict && initialDict->found) ? std::string{} : stage1TypoOf;
+            res.sourceLang = !stage1Lang.empty()
+                ? stage1Lang
+                : inferContextualSourceLanguage(refined.word, ocrHit.sentence, stage1Phonetic, cfg.sourceLanguages);
+            const bool keepTypo = !(initialDict && initialDict->found &&
+                                    !isLowercaseMatchedOnlyByAllCapsAcronym(ocrHit.word, *initialDict));
+            res.typoOf = keepTypo ? stage1TypoOf : std::string{};
             res.phonetic = stage1Phonetic;
             res.lemma = stage1Lemma;
             res.dictDef = stage1DictDef;
@@ -527,6 +657,7 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
         const bool useDedicatedMt = ep.isDedicatedMtTranslate(cfg, ep.transModel);
         const std::string splitLabel = formatProviderLabel(ep.sourceTag + " Split · " + ep.transModel, ep.sourceTag + " Split");
         auto fillStage1Gaps = [&]() {
+            if (res.sourceLang.empty() && !stage1Lang.empty()) res.sourceLang = stage1Lang;
             if (res.typoOf.empty() && !stage1TypoOf.empty()) res.typoOf = stage1TypoOf;
             if (res.contextMeaning.empty() && !stage1ContextMeaning.empty()) res.contextMeaning = stage1ContextMeaning;
             if (res.phonetic.empty() && !stage1Phonetic.empty()) res.phonetic = stage1Phonetic;
@@ -648,23 +779,51 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
             std::string sysPrompt, userPrompt;
             if (useImg) {
                 sysPrompt = !ep.isCloud
-                    ? buildLocalHoverSystemPrompt(targetLang, true, sourceHintLine)
+                    ? buildLocalHoverSystemPrompt(targetLang, true, sourceHintLine, enableTypoCheck, true)
                     : buildCloudHoverSystemPrompt(targetLang, true, sourceHintLine, dictGapRule, hoverExamples, includeInlineAlign);
                 const std::string lead = !ep.isCloud
                     ? ("Read the red-framed close-up and magnified strip FIRST, use top panel for scene context, and reply in " + targetLang + ".")
                     : ("Read the bottom-right red-framed close-up and bottom-left magnified strip FIRST, use the top panel for full scene context, and reply with JSON in " + targetLang + ".");
-                userPrompt = buildVisionUserPrompt(lead, visionScreenContextBlock, ocrHit, ocrHasSafeSentence, dictGapHint);
+                userPrompt = buildVisionUserPrompt(lead, visionScreenContextBlock, ocrHit, ocrHasSafeSentence,
+                                                   dictGapHint, includeVisionOcrHint);
             } else {
                 sysPrompt = !ep.isCloud
-                    ? buildLocalHoverSystemPrompt(targetLang, false, sourceHintLine)
+                    ? buildLocalHoverSystemPrompt(targetLang, false, sourceHintLine, enableTypoCheck, !dictHasPhonetic || ocrLowConfidence)
                     : buildCloudHoverSystemPrompt(targetLang, false, sourceHintLine, dictGapRule, hoverExamples, includeInlineAlign);
-                userPrompt = "Target word: " + ocrHit.word;
-                if (ocrHasSafeSentence) {
+                if (enableTypoCheck && promptDict && !promptDict->spellingSuggestions.empty()) {
+                    std::string sugs;
+                    for (size_t i = 0; i < promptDict->spellingSuggestions.size(); ++i) {
+                        if (i > 0) sugs += ", ";
+                        sugs += "\"" + promptDict->spellingSuggestions[i] + "\"";
+                    }
+                    userPrompt = "Hovered surface token: \"" + ocrHit.word +
+                                 "\" (not in offline dictionary; orthographically close dictionary word(s): " + sugs + ")";
+                } else if (enableTypoCheck) {
+                    userPrompt = "Hovered surface token: \"" + ocrHit.word + "\" (not in offline dictionary)";
+                } else {
+                    const ScriptCounts wSc = countScriptsUtf8(ocrHit.word);
+                    if (ocrHit.isProvisionalCjkChar || (wSc.unspaced() + wSc.hangul) > 0) {
+                        userPrompt = "Provisional hovered span: \"" + ocrHit.word +
+                                     "\" (set `word` to the clean lexical headword/compound around `[[...]]`, detaching grammatical particles/clitics without deleting them from `sentence`)";
+                    } else {
+                        userPrompt = "Target word: " + ocrHit.word;
+                    }
+                }
+                if (ocrHasCleanEvidence) {
                     const std::string markedBlock = buildMarkedOcrExcerptBlock(ocrHit, ocrRelPos);
-                    const bool hasLineBreaks = (markedBlock.find('\n') != std::string::npos);
-                    userPrompt += hasLineBreaks
-                        ? "\nOCR excerpt (rough capture with screen line breaks; trim any attached headings, author/@handle/timestamp metadata, UI banners/buttons/counts, or adjacent unrelated sentences/lines to isolate ONLY the single true sentence):\n"
-                        : "\nOCR excerpt (rough capture; trim any attached headings, author/@handle/timestamp metadata, UI banners/buttons/counts, or unrelated fragments to isolate ONLY the single true sentence):\n";
+                    const bool hasSpatialTags = (markedBlock.find("[CUR] ") != std::string::npos);
+                    const bool hasMultiLine = (markedBlock.find('\n') != std::string::npos);
+                    if (ocrHit.fromDirectText) {
+                        userPrompt += hasMultiLine
+                            ? "\nExact multi-line text around cursor (join ALL wrapped continuation lines of the single sentence containing `[[...]]` through its grammatical end; strip headers, @handles, timestamps, UI/translation links, and leading chat speaker handles):\n"
+                            : "\nExact selectable text excerpt (strip any attached headers, @handles, timestamps, UI chrome, or unrelated fragments to isolate ONLY the single true sentence):\n";
+                    } else if (ocrHasSafeSentence) {
+                        userPrompt += hasSpatialTags
+                            ? "\nSpatial OCR lines around cursor (`[CUR]` marks hovered line and `[[...]]` marks hovered word; join wrapped continuation lines of the `[CUR]` sentence and discard headings, @handles, timestamps, UI links/counts, and speaker handles):\n"
+                            : "\nMulti-line OCR excerpt (isolate ONLY the single grammatically complete sentence containing `[[...]]`, discarding headings, @handles, timestamps, UI links/counts, and unrelated fragments):\n";
+                    } else {
+                        userPrompt += "\nSpatial OCR lines around cursor (short or unpunctuated capture — judge from `[CUR]`, layout tags, and Screen context whether this is a real sentence/utterance -> `in_sentence=true`, or a standalone UI control/heading -> `in_sentence=false`):\n";
+                    }
                     userPrompt += markedBlock;
                 } else {
                     userPrompt += "\nContext type: Standalone UI label / menu / icon / heading (not in a sentence — set in_sentence=false and leave sentence/translation empty).";
@@ -677,8 +836,11 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
             const bool needMediumDetail = ocrHit.word.empty() || ocrLowConfidence || smallGlyphBox ||
                                           !ocrHit.visualGlyphHint.empty();
             const char* imgDetail = (ep.isCloud && useImg && !needMediumDetail) ? "low" : nullptr;
-            const AiJsonSchemaKind hoverSchema = (ep.isCloud && includeInlineAlign)
-                ? AiJsonSchemaKind::HoverExplain : AiJsonSchemaKind::HoverExplainFast;
+            const AiJsonSchemaKind hoverSchema = ep.isCloud
+                ? (includeInlineAlign ? AiJsonSchemaKind::HoverExplain : AiJsonSchemaKind::HoverExplainFast)
+                : (enableTypoCheck
+                    ? (useImg ? AiJsonSchemaKind::HoverExplainFast : AiJsonSchemaKind::HoverExplainLocalTypo)
+                    : AiJsonSchemaKind::HoverExplainFastNoTypo);
             const std::string provLabel = formatProviderLabel(
                 ep.sourceTag + " · " + ep.primaryModel,
                 ep.isCloud ? ep.sourceTag : (useImg ? (ep.sourceTag + " VLM") : ep.sourceTag));
@@ -721,11 +883,88 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
     }
 
     if (res.ok) {
-        if (initialDict && initialDict->found) res.typoOf.clear();
+        if (res.sourceLang.empty()) {
+            res.sourceLang = inferContextualSourceLanguage(
+                res.word, !res.sentence.text.empty() ? res.sentence.text : ocrHit.sentence,
+                res.phonetic, cfg.sourceLanguages);
+        }
+        if (initialDict && initialDict->found &&
+            !isLowercaseMatchedOnlyByAllCapsAcronym(ocrHit.word, *initialDict)) {
+            res.typoOf.clear();
+        }
+        if (!res.dictDef.empty() && textLeaksSourceScriptInsteadOfTarget(res.dictDef, targetLang)) {
+            res.dictDef.clear();
+        }
+        if (!res.contextMeaning.empty() && textLeaksSourceScriptInsteadOfTarget(res.contextMeaning, targetLang)) {
+            res.contextMeaning.clear();
+            backfillTranslationHighlightFromAlignments(res.sentence, res.translation, res.alignments, &res.contextMeaning);
+        }
         if (!res.sentence.text.empty() &&
             sentenceMatchesTargetLanguage(res.sentence.text, targetLang, res.translation.text)) {
             res.translation = HighlightedText{};
             res.alignments.clear();
+            res.hasLlmAlignments = false;
+        } else if (!res.sentence.text.empty()) {
+            // If a model echoed untranslated source text or leaked code-switched source script/grammar into `translation`,
+            // clear the polluted translation so the focused text-only MT pass below produces a pure translation.
+            if (!res.translation.text.empty() &&
+                (translationHasUntranslatedSourceLeak(res.sentence.text, res.translation.text, targetLang) ||
+                 looksLikeIncompleteSentenceTranslation(res.sentence.text, res.translation.text, !res.translation.highlights.empty()))) {
+                logInfo("Detected leaked or incomplete source translation; running clean MT recovery pass");
+                res.translation = HighlightedText{};
+                res.alignments.clear();
+                res.hasLlmAlignments = false;
+            }
+            if (res.translation.text.empty() &&
+                !(cancelFlag && cancelFlag->load(std::memory_order_acquire)) &&
+                elapsedMsSince(t0) + 1200.0 < totalBudgetMs) {
+                const std::string& hlWord = !res.typoOf.empty() ? res.typoOf : res.word;
+                const double srcRel = computeHighlightRelPos(res.sentence, ocrRelPos);
+                const std::string markedSrc = wrapWordWithBrackets(res.sentence.text, hlWord, srcRel);
+                const std::string& trEp  = ep.hasSplitTranslator() ? ep.transEp    : ep.primaryEp;
+                const std::string& trMd  = ep.hasSplitTranslator() ? ep.transModel : ep.primaryModel;
+                const std::string& trKey = ep.hasSplitTranslator() ? ep.transKey   : ep.primaryKey;
+                const bool dedMt = ep.isDedicatedMtTranslate(cfg, trMd);
+                const std::string recSys = dedMt ? std::string{} :
+                    ("You are a precise multilingual translator. Output ONLY the complete, natural " + targetLang +
+                     " translation — translate EVERY common word, clause, verb, and grammatical particle 100% into " + targetLang +
+                     " with ZERO untranslated source grammar or stray foreign words.");
+
+                auto tryRecoverMt = [&](const std::string& promptBody) -> bool {
+                    ChatCallResponse recRes = executeChatCompletion({
+                        trEp, trMd, trKey, recSys, promptBody, nullptr, 1024,
+                        remainingBudgetMs(), cancelFlag, AiJsonSchemaKind::None, nullptr
+                    });
+                    if (!recRes.ok) return false;
+                    std::string cleanTr = stripThinkBlocks(recRes.assistantText);
+                    if (cleanTr.size() >= 2 && cleanTr.front() == '"' && cleanTr.back() == '"') {
+                        cleanTr = trimAscii(cleanTr.substr(1, cleanTr.size() - 2));
+                    }
+                    if (cleanTr.empty()) return false;
+                    HighlightedText candTr = parseHighlightMarkers(cleanTr);
+                    if (candTr.text.empty() ||
+                        sentenceMatchesTargetLanguage(res.sentence.text, targetLang, candTr.text) ||
+                        translationHasUntranslatedSourceLeak(res.sentence.text, candTr.text, targetLang)) {
+                        return false;
+                    }
+                    res.translation = std::move(candTr);
+                    reconcileTranslationHighlight(res.translation, "", res.contextMeaning, res.word, srcRel);
+                    res.alignments = resolveWordAlignments(res.sentence, res.translation, {});
+                    res.hasLlmAlignments = false;
+                    logInfo("Recovered clean sentence translation via fast text pass");
+                    return true;
+                };
+
+                if (!tryRecoverMt(buildDedicatedMtSentencePrompt(targetLang, markedSrc)) &&
+                    !(cancelFlag && cancelFlag->load(std::memory_order_acquire)) &&
+                    elapsedMsSince(t0) + 1200.0 < totalBudgetMs) {
+                    const std::string plainPrompt =
+                        "Translate the following sentence 100% into natural " + targetLang +
+                        " (zero untranslated source words or stray foreign words; output ONLY the translation):\n\n" +
+                        res.sentence.text;
+                    (void)tryRecoverMt(plainPrompt);
+                }
+            }
         }
     }
 

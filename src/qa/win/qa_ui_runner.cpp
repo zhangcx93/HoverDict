@@ -1,5 +1,7 @@
 #include "qa/win/qa_helpers.h"
 #include "ai/ai_client.h"
+#include "audio/tts_lang.h"
+#include "ui/word_highlight_core.h"
 #include "ui/win/window_chrome.h"
 
 #include <dwmapi.h>
@@ -696,6 +698,122 @@ int runQaSuite(QaAppContext& ctx, const std::wstring& outDir) {
                   " srcClick='" + clickedSrc + "' trClick='" + clickedTr + "'");
         rep.check("Word popup pin button & dismiss lock",
                   wordPinBtnValid && wordPinnedStayedOpen && wordPinnedSnap && wordDismissedAfterUnpin);
+    }
+
+    // 3c-2) Live End-to-End Cross-Seam Twitter/X QA:
+    //       (A) Korean 4-char noun stem inside 6-char eojeol ("기자회견" in "기자회견에서") -> exact 4-char VLM pickup,
+    //           4-syllable pixel highlight without particle overflow, bilingual correspondence & "ko-KR" TTS routing.
+    //       (B) Japanese pure-Kanji word ("警戒" in "こういう一見すると...警戒されるようで") -> pre-AI & post-AI
+    //           contextual TTS language routing ("ja-JP", never Chinese!) + bilingual source("ja")/translation("zh-CN") click-to-speak.
+    if (healthy) {
+        {
+            qa::TextWindow ko4Wnd;
+            qa::TextWindowSpec ks{ 180, 160, 860, 190, 40, 46, 40, 40, RGB(248, 250, 252), RGB(22, 24, 28), 21, L"Malgun Gothic", L"X / Twitter - Chrome" };
+            const std::wstring koLine =
+                L"\xD2B8\xB7FC\xD504 \xB300\xD1B5\xB839\xC740 \xC624\xB298 \xAE30\xC790\xD68C\xACAC\xC5D0\xC11C \xC9C0\xAE08 \xC0C1\xD669\xC744 \xC124\xBA85\xD588\xB2E4.";
+            ko4Wnd.create(ctx.hInst, ks, koLine);
+            const std::wstring koPrefix = L"\xD2B8\xB7FC\xD504 \xB300\xD1B5\xB839\xC740 \xC624\xB298 ";
+            auto cSyl0 = ko4Wnd.measureWordCenter(0, koPrefix, L"\xAE30");
+            auto cSyl1 = ko4Wnd.measureWordCenter(0, koPrefix + L"\xAE30", L"\xC790");
+            auto cSyl3 = ko4Wnd.measureWordCenter(0, koPrefix + L"\xAE30\xC790\xD68C", L"\xACAC");
+            auto cPart = ko4Wnd.measureWordCenter(0, koPrefix + L"\xAE30\xC790\xD68C\xACAC", L"\xC5D0");
+
+            CapturedImage koImg; OcrHit koHit; AiExplainResult koAi;
+            qa::runCaptureOcrAi(ctx, cSyl1.first, cSyl1.second, { "en", "ja", "zh", "ko" },
+                                "Simplified Chinese", true, koImg, koHit, koAi, /*forceFallbackCrop=*/true);
+            AppConfig koCfg = ctx.cfg;
+            koCfg.sourceLanguages = { "en", "ja", "zh", "ko" };
+            koCfg.targetLanguage = "Simplified Chinese";
+            if (koAi.ok && !koAi.hasLlmAlignments && !koAi.sentence.text.empty() && !koAi.translation.text.empty()) {
+                std::vector<WordAlignment> refinedAlign;
+                if (AiClient::alignSentencePair(koCfg, koAi.sentence, koAi.translation,
+                                                refinedAlign, nullptr) && !refinedAlign.empty()) {
+                    koAi.alignments = std::move(refinedAlign);
+                    backfillTranslationHighlightFromAlignments(koAi.sentence, koAi.translation, koAi.alignments);
+                }
+            }
+
+            WordLocateHint locHint;
+            locHint.allowSyntheticFallback = false;
+            attachSentenceContextToLocateHint(koAi.sentence, koAi.word, locHint);
+            const RectI hlRect = locateWordRectAtCursor(koImg, koAi.word, locHint);
+
+            const bool exact4CharWord = (koAi.word == "\xEA\xB8\xB0\xEC\x9E\x90\xED\x9A\x8C\xEA\xB2\xAC"); // 기자회견
+            const bool coversAll4Syls = !hlRect.empty() &&
+                                        hlRect.left < cSyl0.first && hlRect.right > cSyl3.first &&
+                                        hlRect.right < cPart.first;
+            DictEntry koDe;
+            koDe.headword = koDe.queriedWord = koAi.word;
+            ctx.popup.showOffline(9021, koDe, koHit, koImg, koCfg, true);
+            ctx.popup.applyAiResult(9021, koAi);
+            ctx.popup.finishAnimationsNow();
+            ctx.popup.speakWord();
+            const std::string koSpokenLang = ctx.popup.lastSpokenLangForQa();
+            const std::string koBcp47 = resolveTtsLanguage(ctx.popup.lastSpokenTextForQa(), koSpokenLang).bcp47;
+            const size_t koAlignCnt = ctx.popup.sentenceAlignmentCount();
+            ctx.popup.saveCardSnapshotPng(outDir + L"\\qa_49_korean_4char_seam.png", 0x181C26);
+            ctx.popup.hide();
+
+            rep.check("Live Korean 4-char VLM pickup, 4-syllable pixel highlight & correspondence ('\xEA\xB8\xB0\xEC\x9E\x90\xED\x9A\x8C\xEA\xB2\xAC')",
+                      koAi.ok && exact4CharWord && coversAll4Syls && koBcp47 == "ko-KR" && koAlignCnt >= 3,
+                      "word='" + koAi.word + "' lang='" + koAi.sourceLang + "' tts='" + koBcp47 +
+                      "' hl=[" + std::to_string(hlRect.left) + ".." + std::to_string(hlRect.right) +
+                      "] syl0=" + std::to_string(cSyl0.first) + " syl3=" + std::to_string(cSyl3.first) +
+                      " part=" + std::to_string(cPart.first) + " aligns=" + std::to_string(koAlignCnt));
+        }
+
+        {
+            qa::TextWindow jaWnd;
+            qa::TextWindowSpec js{ 180, 160, 920, 190, 40, 46, 40, 40, RGB(252, 253, 255), RGB(18, 22, 28), 21, L"Yu Gothic UI", L"X / Twitter - Chrome" };
+            const std::wstring jaPre =
+                L"\x3053\x3046\x3044\x3046\x4E00\x898B\x3059\x308B\x3068\x3059\x3050\x306B\x7F8E\x4EBA\x3068\x308F\x304B\x308B\x306E\x306F\x660E\x3089\x304B\x306B\x7F60\x3060\x3068\x308F\x304B\x308B\x306E\x3067";
+            const std::wstring jaWord = L"\x8B66\x6212"; // 警戒 (pure Kanji!)
+            const std::wstring jaPost = L"\x3055\x308C\x308B\x3088\x3046\x3067";
+            jaWnd.create(ctx.hInst, js, jaPre + jaWord + jaPost);
+            auto [jx, jy] = jaWnd.measureWordCenter(0, jaPre, jaWord);
+
+            CapturedImage jaImg; OcrHit jaHit; AiExplainResult jaAi;
+            qa::runCaptureOcrAi(ctx, jx, jy, { "en", "ja", "zh" }, "Simplified Chinese", true, jaImg, jaHit, jaAi);
+
+            DictEntry jaDe = ctx.dictMgr.lookup("\xE8\xAD\xA6\xE6\x88\x92");
+            if (!jaDe.found) { jaDe.found = true; jaDe.headword = "\xE8\xAD\xA6\xE6\x88\x92"; }
+            AppConfig jaCfg = ctx.cfg;
+            jaCfg.sourceLanguages = { "en", "ja", "zh" };
+            jaCfg.targetLanguage = "Simplified Chinese";
+
+            // Pre-AI check: even before AI finishes, clicking word speaker on pure-Kanji "警戒" in a Japanese line MUST route "ja-JP"!
+            OcrHit preHit = jaHit;
+            if (preHit.word.empty()) preHit.word = "\xE8\xAD\xA6\xE6\x88\x92";
+            if (preHit.sentence.empty()) preHit.sentence = jaAi.sentence.text;
+            ctx.popup.showOffline(9022, jaDe, preHit, jaImg, jaCfg, true);
+            ctx.popup.speakWord();
+            const std::string preAiBcp47 = resolveTtsLanguage(ctx.popup.lastSpokenTextForQa(), ctx.popup.lastSpokenLangForQa()).bcp47;
+
+            // Post-AI check: headword speaker + source-side inline word -> "ja-JP", translation-side inline word -> "zh-CN"!
+            ctx.popup.applyAiResult(9022, jaAi);
+            ctx.popup.finishAnimationsNow();
+            ctx.popup.speakWord();
+            const std::string postAiBcp47 = resolveTtsLanguage(ctx.popup.lastSpokenTextForQa(), ctx.popup.lastSpokenLangForQa()).bcp47;
+
+            std::string inlineSrcBcp47, inlineTrBcp47;
+            if (ctx.popup.sentenceAlignmentCount() > 0) {
+                ctx.popup.clickSentenceWordForQa(0, ui::SentenceSide::Source);
+                inlineSrcBcp47 = resolveTtsLanguage(ctx.popup.lastSpokenTextForQa(), ctx.popup.lastSpokenLangForQa()).bcp47;
+                ctx.popup.clickSentenceWordForQa(0, ui::SentenceSide::Translation);
+                inlineTrBcp47 = resolveTtsLanguage(ctx.popup.lastSpokenTextForQa(), ctx.popup.lastSpokenLangForQa()).bcp47;
+            }
+            ctx.popup.hide();
+            qa::pumpMessages(60);
+
+            rep.check("Live pure-Kanji Japanese ('\xE8\xAD\xA6\xE6\x88\x92') contextual TTS routing ('ja-JP', never Chinese)",
+                      jaAi.ok && jaAi.sourceLang == "ja" &&
+                      preAiBcp47 == "ja-JP" && postAiBcp47 == "ja-JP" &&
+                      (inlineSrcBcp47.empty() || inlineSrcBcp47 == "ja-JP") &&
+                      (inlineTrBcp47.empty() || inlineTrBcp47 == "zh-CN"),
+                      "aiWord='" + jaAi.word + "' aiLang='" + jaAi.sourceLang +
+                      "' preTts='" + preAiBcp47 + "' postTts='" + postAiBcp47 +
+                      "' srcInline='" + inlineSrcBcp47 + "' trInline='" + inlineTrBcp47 + "'");
+        }
     }
 
     // 3d) Live Caption Floating Overlay, Toolbar Controls, Transparent Glass & 60-Seg Drag/Resize QA

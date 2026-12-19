@@ -55,9 +55,20 @@ void DictManager::loadFromPaths(const std::vector<std::string>& paths,
                                 bool includeSystemDict,
                                 const std::string& accent) {
     auto next = std::make_shared<SlotList>();
+    auto inferHeadwordLang = [](const IDictReader& r) -> std::string {
+        const bool hasEn = r.containsExact("the") && r.containsExact("hello");
+        const bool hasZh = r.containsExact("\xE7\x9A\x84") && r.containsExact("\xE4\xB8\xAD\xE5\x9B\xBD");
+        if (hasEn && !hasZh) return "en";
+        if (hasZh && !hasEn) return "zh";
+        return {};
+    };
     auto tryLoad = [&](auto reader, const char* fmt, const std::string& p, const std::wstring& wp) {
-        if (reader->open(wp)) next->push_back({ fmt, p, std::move(reader) });
-        else logWarn(std::string("Could not open ") + fmt + ": " + p);
+        if (reader->open(wp)) {
+            std::string lang = inferHeadwordLang(*reader);
+            next->push_back({ fmt, p, std::move(lang), std::move(reader) });
+        } else {
+            logWarn(std::string("Could not open ") + fmt + ": " + p);
+        }
     };
     auto logSystemDicts = []() {
         auto names = listActiveSystemDictionaryNames();
@@ -78,7 +89,7 @@ void DictManager::loadFromPaths(const std::vector<std::string>& paths,
             if (!hasExplicitSystem && isSystemDictAvailable()) {
                 if (auto sys = createSystemDictReader(accent)) {
                     logSystemDicts();
-                    next->push_back({ "System", p, std::move(sys) });
+                    next->push_back({ "System", p, "", std::move(sys) });
                     hasExplicitSystem = true;
                 }
             }
@@ -95,7 +106,7 @@ void DictManager::loadFromPaths(const std::vector<std::string>& paths,
             // Place macOS System Dictionary (all active OS dictionaries) at front so definitions
             // stay rich and multilingual, while still combining with bundled dictionaries like ECDICT.
             logSystemDicts();
-            next->insert(next->begin(), { "System", kMacSystemDictToken, std::move(sys) });
+            next->insert(next->begin(), { "System", kMacSystemDictToken, "", std::move(sys) });
         }
     }
 
@@ -126,6 +137,7 @@ bool DictManager::lookupExactAcrossDicts(const SlotList& slots, const std::strin
         } else {
             DictSourceBlock blk;
             blk.source = src.source;
+            blk.headwordLang = src.headwordLang;
             blk.headword = src.headword;
             blk.phonetic = src.phonetic;
             blk.tags = src.tags;
@@ -143,6 +155,14 @@ bool DictManager::lookupExactAcrossDicts(const SlotList& slots, const std::strin
         if (!slots[i].reader->lookupAllExact(lowerKey, hits) || hits.empty()) continue;
 
         for (auto& h : hits) {
+            if (h.headwordLang.empty() && !slots[i].headwordLang.empty()) {
+                h.headwordLang = slots[i].headwordLang;
+            }
+            for (auto& blk : h.dictBlocks) {
+                if (blk.headwordLang.empty() && !slots[i].headwordLang.empty()) {
+                    blk.headwordLang = slots[i].headwordLang;
+                }
+            }
             if (!anyFound) {
                 std::vector<DictSourceBlock> initialBlocks = std::move(h.dictBlocks);
                 out = std::move(h);
@@ -273,17 +293,149 @@ DictEntry DictManager::lookup(const std::string& rawWord) const {
     };
 
     DictEntry hit;
-    if (tryCandidates(candidates, rawWord, hit)) return hit;
+    const bool matched = tryCandidates(candidates, rawWord, hit);
 
-    const std::string& exactLower = candidates[0];
-    size_t dash = exactLower.find('-');
-    if (dash != std::string::npos && dash > 1) {
-        std::string noDash;
-        for (char c : exactLower) if (c != '-') noDash.push_back(c);
-        if (tryCandidates(generateLemmaCandidates(noDash), noDash, hit)) return hit;
+    if (!matched) {
+        const std::string& exactLower = candidates[0];
+        size_t dash = exactLower.find('-');
+        if (dash != std::string::npos && dash > 1) {
+            std::string noDash;
+            for (char c : exactLower) if (c != '-') noDash.push_back(c);
+            if (tryCandidates(generateLemmaCandidates(noDash), noDash, hit)) return hit;
+        }
     }
 
-    return result;
+    // Fast (<0.3ms) in-memory orthographic neighbor retrieval for LLM contextual typo disambiguation
+    // when an alphabetic Latin word missed all dictionaries (or only collided with an ALL-CAPS acronym like "TEH").
+    auto isAllCapsAcronymHw = [](const std::string& hw) {
+        if (hw.size() < 3) return false;
+        int up = 0;
+        for (unsigned char c : hw) {
+            if (c >= 0x80 || (c >= 'a' && c <= 'z')) return false;
+            if (c >= 'A' && c <= 'Z') ++up;
+        }
+        return up >= 3;
+    };
+    bool plainAlphaNoCamel = (trimmed.size() >= 3 && trimmed.size() <= 15);
+    bool hasLower = false;
+    for (size_t i = 0; i < trimmed.size() && plainAlphaNoCamel; ++i) {
+        const unsigned char c = static_cast<unsigned char>(trimmed[i]);
+        if (c >= 'a' && c <= 'z') hasLower = true;
+        else if (c >= 'A' && c <= 'Z') { if (i > 0 && hasLower) plainAlphaNoCamel = false; }
+        else plainAlphaNoCamel = false;
+    }
+    const bool needSuggestions = plainAlphaNoCamel && hasLower && !slots->empty() &&
+                                 (!matched || isAllCapsAcronymHw(hit.headword));
+    if (needSuggestions) {
+        const std::string w = toLowerAscii(trimmed);
+        auto hasLocalExact = [&](const std::string& key) -> bool {
+            for (const auto& s : *slots) {
+                if (s.format != "System" && s.reader && s.reader->containsExact(key)) return true;
+            }
+            return false;
+        };
+        std::unordered_map<std::string, int> candDist;
+        auto probe = [&](const std::string& cand, int d) {
+            if (cand.size() < 3 || cand == w) return;
+            auto it = candDist.find(cand);
+            if (it != candDist.end()) {
+                if (d < it->second) it->second = d;
+                return;
+            }
+            if (hasLocalExact(cand)) candDist.emplace(cand, d);
+        };
+
+        std::vector<std::string> dels, swaps;
+        dels.reserve(w.size());
+        swaps.reserve(w.size());
+        for (size_t i = 0; i < w.size(); ++i) {
+            std::string d = w.substr(0, i) + w.substr(i + 1);
+            probe(d, 1);
+            dels.push_back(std::move(d));
+        }
+        for (size_t i = 0; i + 1 < w.size(); ++i) {
+            if (w[i] == w[i + 1]) continue;
+            std::string t = w;
+            std::swap(t[i], t[i + 1]);
+            probe(t, 1);
+            swaps.push_back(std::move(t));
+        }
+        for (size_t i = 0; i < w.size(); ++i) {
+            std::string sub = w;
+            for (char ch = 'a'; ch <= 'z'; ++ch) {
+                if (ch == w[i]) continue;
+                sub[i] = ch;
+                probe(sub, 1);
+            }
+        }
+        for (size_t i = 0; i <= w.size(); ++i) {
+            std::string ins = w.substr(0, i) + "a" + w.substr(i);
+            for (char ch = 'a'; ch <= 'z'; ++ch) {
+                ins[i] = ch;
+                probe(ins, 1);
+            }
+        }
+
+        if (w.size() >= 4 && w.size() <= 14) {
+            auto expandOneStep = [&](const std::string& base) {
+                for (size_t i = 0; i <= base.size(); ++i) {
+                    std::string ins = base.substr(0, i) + "a" + base.substr(i);
+                    for (char ch = 'a'; ch <= 'z'; ++ch) {
+                        ins[i] = ch;
+                        probe(ins, 2);
+                    }
+                }
+                for (size_t i = 0; i < base.size(); ++i) {
+                    std::string sub = base;
+                    for (char ch = 'a'; ch <= 'z'; ++ch) {
+                        if (ch == base[i]) continue;
+                        sub[i] = ch;
+                        probe(sub, 2);
+                    }
+                    if (base.size() >= 4) probe(base.substr(0, i) + base.substr(i + 1), 2);
+                }
+                for (size_t i = 0; i + 1 < base.size(); ++i) {
+                    if (base[i] == base[i + 1]) continue;
+                    std::string t = base;
+                    std::swap(t[i], t[i + 1]);
+                    probe(t, 2);
+                }
+            };
+            for (const auto& d : dels) expandOneStep(d);
+            for (const auto& t : swaps) expandOneStep(t);
+        }
+
+        std::string sortedW = w;
+        std::sort(sortedW.begin(), sortedW.end());
+        struct ScoredSug { int score; std::string word; };
+        std::vector<ScoredSug> scored;
+        scored.reserve(candDist.size());
+        for (const auto& [cand, d] : candDist) {
+            DictEntry ce;
+            if (!lookupExactAcrossDicts(*slots, cand, ce) || !ce.found || isPureInflectionStubEntry(ce)) continue;
+            if (isAllCapsAcronymHw(ce.headword)) continue;
+            int sc = (d == 1) ? 100 : 55;
+            if (!ce.tags.empty()) sc += 45;
+            if (!ce.phonetic.empty()) sc += 20;
+            if (!cand.empty() && cand[0] == w[0]) sc += 15;
+            if (cand.size() == w.size()) {
+                sc += 10;
+                std::string sortedC = cand;
+                std::sort(sortedC.begin(), sortedC.end());
+                if (sortedC == sortedW) sc += 35;
+            }
+            scored.push_back({ sc, cand });
+        }
+        std::sort(scored.begin(), scored.end(), [](const ScoredSug& a, const ScoredSug& b) {
+            return (a.score != b.score) ? (a.score > b.score) : (a.word < b.word);
+        });
+        std::vector<std::string>& dstSug = matched ? hit.spellingSuggestions : result.spellingSuggestions;
+        for (size_t i = 0; i < std::min<size_t>(3, scored.size()); ++i) {
+            dstSug.push_back(std::move(scored[i].word));
+        }
+    }
+
+    return matched ? hit : result;
 }
 
 std::vector<DictManager::LoadedDictInfo> DictManager::loadedInfo() const {

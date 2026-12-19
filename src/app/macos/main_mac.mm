@@ -140,13 +140,14 @@ public:
         });
 
         // Wire presenters & overlays
-        popup_.setSpeakCallback([this](const std::string& text) { return tts_.speakAsync(text); });
+        popup_.setSpeakCallback([this](const std::string& text, const std::string& lang) { return tts_.speakAsync(text, lang); });
         popup_.setStopSpeakCallback([this]() { tts_.cancelPlayback(); });
         popup_.setLookupCallback([this](const std::string& w) { return services_.dictMgr().lookup(w); });
         popup_.setContainsCallback([this](const std::string& w) { return services_.dictMgr().containsWord(w); });
         popup_.setStateCallback([this](bool vis, const RectI& card, const RectI& word,
-                                       bool isNewShow, bool pinned, bool requireEnter) {
-            hotkeys_.updatePopupState(vis, card, word, isNewShow, pinned, requireEnter);
+                                       bool isNewShow, bool pinned, bool requireEnter,
+                                       bool ttsHoldAutoLeave) {
+            hotkeys_.updatePopupState(vis, card, word, isNewShow, pinned, requireEnter, ttsHoldAutoLeave);
             historyUiGate_.setPopupVisible(vis);
             if (!vis) {
                 services_.lookup().notifyPopupHidden();
@@ -202,7 +203,7 @@ public:
         MacMainWindow::Callbacks mcbs;
         mcbs.onOfflineLookup = [this](const std::string& w) { return services_.dictMgr().lookup(w); };
         mcbs.onAiQuery = [this](uint64_t reqId, const std::string& q) { services_.enqueueMainAiQuery(reqId, q, cfg_); };
-        mcbs.onSpeak = [this](const std::string& t) { return tts_.speakAsync(t); };
+        mcbs.onSpeak = [this](const std::string& t, const std::string& lang) { return tts_.speakAsync(t, lang); };
         mcbs.onStopSpeak = [this]() { tts_.cancelPlayback(); };
         mcbs.onOpenSettings = [this]() { openSettings(); };
         mcbs.onOpenOnboarding = [this]() { openOnboarding(); };
@@ -228,13 +229,13 @@ public:
                 return captionPanel_.tryResolveWordAtScreenPoint(
                     cx, cy,
                     [this](const std::string& w) { return services_.dictMgr().containsWord(w); },
-                    outHit);
+                    outHit,
+                    /*checkWindowOcclusion=*/true);
             },
             [this](bool frozen) { captionPanel_.setHoverLookupFreeze(frozen); });
         services_.startWorkers();
 
-        tts_.updateConfig(cfg_.ttsAccent, cfg_.ttsVoiceHint);
-        tts_.updateCloudConfig(TtsCloudConfig::fromAppConfig(cfg_));
+        syncTtsFromConfig();
         tts_.start([this](uint64_t gen, bool speaking) {
             UiEvent ev;
             ev.kind = UiEvent::Kind::TtsState;
@@ -303,6 +304,13 @@ public:
     std::string configPath() const { return configPath_; }
     bool isHotkeysStarted() const { return hotkeysStarted_; }
 
+    void onDockReopen(bool hasVisibleWindows) {
+        if (!hasVisibleWindows && captionPanel_.isVisible() && captionPanel_.isMinimized() && !mainWnd_.isVisible()) {
+            captionPanel_.restore();
+            return;
+        }
+        openMainWindow();
+    }
     void openMainWindow() {
         if (onboarding_.isVisible()) {
             openOnboarding();
@@ -327,11 +335,18 @@ public:
         applyNewConfig(cfg_);
     }
     void toggleLiveCaption() {
-        if (captionPanel_.isVisible()) stopLiveCaption();
-        else startLiveCaption();
+        if (captionPanel_.isVisible()) {
+            if (captionPanel_.isMinimized()) captionPanel_.restore();
+            else stopLiveCaption();
+        } else {
+            startLiveCaption();
+        }
     }
     void startLiveCaption() {
-        if (captionPanel_.isVisible()) return;
+        if (captionPanel_.isVisible()) {
+            if (captionPanel_.isMinimized()) captionPanel_.restore();
+            return;
+        }
         services_.caption().start(cfg_);
         captionPanel_.show(cfg_, services_.caption().snapshot());
         refreshOverlayWindowNumbersOnMain();
@@ -373,7 +388,10 @@ public:
             ? std::string()
             : macui::formatMacShortcut(cfg_.captionShortcutVks);
         entries.push_back({ false, std::move(capTitle), std::move(capKey), capActive, capActive,
-                            [this]() { toggleLiveCaption(); } });
+                            [this]() {
+                                if (captionPanel_.isVisible()) stopLiveCaption();
+                                else startLiveCaption();
+                            } });
 
         std::string snipTitle = cfg_.paragraphShortcutVks.empty()
             ? std::string(trUtf8(lang, StrId::TrayTranslateRegion))
@@ -443,6 +461,7 @@ public:
             },
             [this, activeModels](const InstalledModel& m) {
                 if (activeModels->matches(m)) {
+                    tts_.unloadLocalRuntimeBlocking();
                     services_.caption().shutdownBlocking();
                     services_.localRuntime().stopManagedLlama();
                 }
@@ -477,6 +496,7 @@ public:
         statusMenu_.hide();
         popup_.hide();
         hotkeys_.resetKeyState();
+        tts_.unloadLocalRuntimeAsync();
         services_.suspendManagedLlamaForStandby(cfg_, [this](const std::string& text, bool ready) {
             cancelLlamaExitWatchers();
             mainWnd_.setAiServerStatus(text, ready);
@@ -528,6 +548,7 @@ public:
             cancelLlamaExitWatchers();
             mainWnd_.setAiServerStatus(text, ready);
         });
+        tts_.checkLocalIdleUnload(platform::monotonicMs());
         handleManagedLlamaCrashIfNeeded();
     }
 
@@ -598,6 +619,29 @@ private:
             });
     }
 
+    void syncTtsFromConfig() {
+        tts_.updateConfig(cfg_.ttsAccent, cfg_.ttsVoiceHint);
+        tts_.updateCloudConfig(TtsCloudConfig::fromAppConfig(cfg_));
+        const uint64_t gen = ttsCfgGen_.fetch_add(1, std::memory_order_acq_rel) + 1;
+        if (cfg_.ai.effectiveProvider() != AiProvider::BuiltinLocal ||
+            trimAscii(cfg_.ai.activeTtsModelId).empty()) {
+            tts_.updateLocalConfig(TtsLocalConfig{});
+            return;
+        }
+        AppConfig cfgSnap = cfg_;
+        services_.bgWorker().submit([this, cfgSnap, gen](const std::atomic<bool>& stop) {
+            if (stop.load(std::memory_order_acquire) ||
+                gen != ttsCfgGen_.load(std::memory_order_acquire)) {
+                return;
+            }
+            TtsLocalConfig localCfg = TtsLocalConfig::fromAppConfig(cfgSnap, services_.modelMgr());
+            if (!stop.load(std::memory_order_acquire) &&
+                gen == ttsCfgGen_.load(std::memory_order_acquire)) {
+                tts_.updateLocalConfig(localCfg);
+            }
+        });
+    }
+
     void applyNewConfig(const AppConfig& next) {
         const bool dictsChanged = (cfg_.dictionaries != next.dictionaries) ||
                                   (cfg_.useSystemDictionary != next.useSystemDictionary) ||
@@ -622,8 +666,7 @@ private:
         if (historyChanged) services_.setHistoryEnabled(cfg_.historyEnabled);
 
         hotkeys_.updateConfig(cfg_);
-        tts_.updateConfig(cfg_.ttsAccent, cfg_.ttsVoiceHint);
-        tts_.updateCloudConfig(TtsCloudConfig::fromAppConfig(cfg_));
+        syncTtsFromConfig();
         if (!cfg_.highlightPickedWord) wordHighlight_.hideImmediate();
         if (langChanged || aiChanged) {
             auto st = aiChanged ? formatLocalizedAiStatus(cfg_) : services_.formatCurrentAiStatus(cfg_);
@@ -787,6 +830,7 @@ private:
     bool hotkeysStarted_ = false;
     std::atomic<bool> shutdownDone_{ false };
     std::atomic<bool> captionUpdateQueued_{ false };
+    std::atomic<uint64_t> ttsCfgGen_{ 0 };
     dispatch_source_t primaryExitWatch_ = nil;
     dispatch_source_t translateExitWatch_ = nil;
 
@@ -1086,8 +1130,8 @@ static NSImage* buildMenuBarTemplateIcon() {
 }
 
 - (BOOL)applicationShouldHandleReopen:(NSApplication*)sender hasVisibleWindows:(BOOL)flag {
-    (void)sender; (void)flag;
-    if (self.controller) self.controller->openMainWindow();
+    (void)sender;
+    if (self.controller) self.controller->onDockReopen(flag == YES);
     return YES;
 }
 

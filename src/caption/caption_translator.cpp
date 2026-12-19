@@ -206,7 +206,7 @@ bool captionTextAlreadyPureTargetLang(const std::string& text, const std::string
     const ScriptCounts sc = countScriptsUtf8(trimmed);
     if (sc.total() == 0) return true; // Pure numbers / punctuation only -> nothing to translate
 
-    const int otherScripts = sc.unspacedBrahmic + sc.otherAlpha;
+    const int otherScripts = sc.hebrew + sc.indic + sc.unspacedBrahmic + sc.otherAlpha;
     const std::string low = toLowerAscii(targetLang.empty() ? "Simplified Chinese" : targetLang);
     const LatinWordStats lat = analyzeLatinWordsUtf8(trimmed);
 
@@ -255,7 +255,7 @@ bool captionTextCanPlausiblyBeTargetLang(const std::string& text, const std::str
     const ScriptCounts sc = countScriptsUtf8(trimmed);
     if (sc.total() == 0) return true;
 
-    const int otherScripts = sc.unspacedBrahmic + sc.otherAlpha;
+    const int otherScripts = sc.hebrew + sc.indic + sc.unspacedBrahmic + sc.otherAlpha;
     const std::string low = toLowerAscii(targetLang.empty() ? "Simplified Chinese" : targetLang);
     const bool isZhTarget = (low.find("chinese") != std::string::npos ||
                              low.find("zh") != std::string::npos ||
@@ -305,7 +305,7 @@ bool isUntranslatedCaptionEcho(const std::string& originalText,
     const ScriptCounts tSc = countScriptsUtf8(trans);
     if (tSc.total() == 0) return false; // Pure numbers / punctuation (e.g. "0.907") are valid in any language
 
-    const int tOther = tSc.unspacedBrahmic + tSc.otherAlpha;
+    const int tOther = tSc.hebrew + tSc.indic + tSc.unspacedBrahmic + tSc.otherAlpha;
     const std::string low = toLowerAscii(targetLang.empty() ? "Simplified Chinese" : targetLang);
     const bool isZh = (low.find("chinese") != std::string::npos ||
                        low.find("zh") != std::string::npos ||
@@ -422,6 +422,16 @@ void CaptionTranslationPool::submit(CaptionTranslateJob job) {
         // Never let a late speculative draft overwrite or supersede an already finalized segment!
         if (!job.isFinal && latestFinalRevBySeg_.find(job.segId) != latestFinalRevBySeg_.end()) {
             return;
+        }
+
+        // On single-slot local GPUs, skip speculative drafts whenever >= 2 finalized sentences are
+        // already queued so limited VRAM/compute prioritizes finalized lines with zero backlog.
+        if (!job.isFinal && ai_detail::isLocalEndpointUrl(job.target.endpoint)) {
+            size_t queuedFinals = 0;
+            for (const auto& q : pending_) {
+                if (q.job.isFinal) ++queuedFinals;
+            }
+            if (queuedFinals >= 2u) return;
         }
 
         const std::string wantModel = resolveEffectiveModelLocked(job.target.endpoint, rawWantModel);
@@ -706,21 +716,36 @@ void CaptionTranslationPool::workerMain() {
         req.endpoint = entry.job.target.endpoint;
         req.model = activeModel;
         req.apiKey = entry.job.target.apiKey;
-        req.maxTokens = 140;
+        req.maxTokens = 220;
         req.timeoutMs = isLocal ? 9000 : 7500;
         req.cancelFlag = cancel.get();
         req.schema = ai_detail::AiJsonSchemaKind::None;
         req.allowLocalTransientRetry = isLocal;
+        req.allowHedge = !isLocal;
 
         auto configureRequestBody = [&](bool includeDraft, bool permitSame) {
             req.systemPrompt.clear();
             req.userText.clear();
             if (entry.job.target.isDedicatedMt) {
-                req.userText = permitSame
-                    ? ("Translate the following spoken subtitle into natural " + destLang +
-                       " (if already completely in " + destLang + ", output [SAME]; keep any " + destLang +
+                const std::string lowMt = toLowerAscii(activeModel);
+                const bool barePromptOnly = (lowMt.find("translategemma") != std::string::npos);
+                if (!barePromptOnly) {
+                    if (!entry.job.sceneContextBlock.empty()) {
+                        req.userText += entry.job.sceneContextBlock + "\n";
+                    }
+                    if (!entry.job.priorContextSentence.empty()) {
+                        req.userText += "<ctx>\n" + neutralizeCaptionPromptTags(entry.job.priorContextSentence) + "\n</ctx>\n";
+                    }
+                }
+                const bool hasRefCtx = !req.userText.empty();
+                req.userText += permitSame
+                    ? ("Translate ONLY the following spoken subtitle into natural " + destLang +
+                       (hasRefCtx ? " (use <scene>/<ctx> for terminology and pronouns only; never repeat them; " : " (") +
+                       "if already completely in " + destLang + ", output [SAME]; keep any " + destLang +
                        " words as-is):\n" + entry.job.originalText)
-                    : ("Translate the following spoken subtitle into natural " + destLang + ":\n" + entry.job.originalText);
+                    : ("Translate ONLY the following spoken subtitle into natural " + destLang +
+                       (hasRefCtx ? " (use <scene>/<ctx> for terminology and pronouns only; never repeat them)" : "") +
+                       ":\n" + entry.job.originalText);
             } else {
                 req.systemPrompt = buildFastCaptionTranslateSystemPrompt(
                     destLang, permitSame, entry.job.sceneContextBlock);

@@ -26,6 +26,8 @@ enum class AiJsonSchemaKind {
     GenericJson,
     HoverExplain,
     HoverExplainFast,
+    HoverExplainFastNoTypo,
+    HoverExplainLocalTypo,
     FastHoverTranslate,
     VisionStage1,
     WordExplain,

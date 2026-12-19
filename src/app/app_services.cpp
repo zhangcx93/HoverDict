@@ -20,14 +20,17 @@ void ActiveModelsGuard::update(const AppConfig& cfg) {
     visId_ = cfg.ai.activeVisionModelId;
     transId_ = cfg.ai.activeTranslateModelId;
     speechId_ = cfg.ai.activeSpeechModelId;
+    ttsId_ = cfg.ai.activeTtsModelId;
 }
 
 bool ActiveModelsGuard::matches(const InstalledModel& model) const {
     std::lock_guard<std::mutex> lock(mu_);
     const std::string mpLow = toLowerAscii(model.modelPath);
     return (!mpLow.empty() && (mpLow == primPath_ || mpLow == transPath_)) ||
-           (!model.id.empty() && (model.id == visId_ || model.id == transId_ || model.id == speechId_)) ||
-           model.role == ModelRole::SpeechRecognition;
+           (!model.id.empty() && (model.id == visId_ || model.id == transId_ ||
+                                  model.id == speechId_ || model.id == ttsId_)) ||
+           model.role == ModelRole::SpeechRecognition ||
+           model.role == ModelRole::TextToSpeech;
 }
 
 namespace {
@@ -93,7 +96,10 @@ bool autoBindInstalledLocalModelIfNeeded(AppConfig& cfg, ModelManager& modelMgr)
     }
     if (!chosen) {
         for (const auto& m : installed) {
-            if (m.role != ModelRole::SpeechRecognition) { chosen = &m; break; }
+            if (m.role != ModelRole::SpeechRecognition && m.role != ModelRole::TextToSpeech) {
+                chosen = &m;
+                break;
+            }
         }
     }
     if (!chosen) return false;
@@ -208,10 +214,6 @@ void AppServices::startWorkers() {
             if (typoRes.applied) {
                 logInfo("Main UI spelling typo fix '" + typoRes.originalTypo + "' -> '" + typoRes.correctedWord + "'");
             }
-        }
-        if (res.ok && res.hasSentence()) {
-            augmentWordAlignmentsWithDict(res.sentence, res.translation,
-                [this](const std::string& w) { return dictMgr_.lookup(w); }, res.alignments);
         }
         if ((!job.cancelFlag || !job.cancelFlag->load(std::memory_order_acquire)) &&
             !stop.load(std::memory_order_acquire)) {

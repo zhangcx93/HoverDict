@@ -57,6 +57,13 @@ void testLemmatizer() {
     EXPECT_TRUE(contains(generateLemmaCandidates("happiest"), "happy"));
     EXPECT_TRUE(contains(generateLemmaCandidates("better"), "good"));
     EXPECT_TRUE(contains(generateLemmaCandidates("don't"), "do"));
+    EXPECT_TRUE(contains(generateLemmaCandidates("teacher's"), "teacher"));
+    // Proclitic elisions (French/Italian/etc.): resolve right stem, never 1-letter left proclitic ("l" / "d")
+    const auto frElision = generateLemmaCandidates("L'intelligence");
+    EXPECT_TRUE(contains(frElision, "intelligence"));
+    EXPECT_TRUE(!contains(frElision, "l"));
+    const auto frDe = generateLemmaCandidates("d'aujourd'hui");
+    EXPECT_TRUE(!contains(frDe, "d"));
 }
 
 void testStarDictAndMdxRoundTrip() {

@@ -81,13 +81,13 @@ private:
     struct InstalledRowLayout {
         int installedIdx = 0;
         RectF rowRect{}, deleteBtnRect{};
-        bool isInUseVision = false, isInUseTranslate = false;
+        bool isInUseVision = false, isInUseTranslate = false, isInUseTts = false;
     };
 
     struct CatalogCardLayout {
         int catalogIdx = 0;
         RectF cardRect{}, actionBtnRect{}, progressBarRect{};
-        bool isInstalled = false, isDownloading = false, isInUseVision = false, isInUseTranslate = false;
+        bool isInstalled = false, isDownloading = false, isInUseVision = false, isInUseTranslate = false, isInUseTts = false;
         uint64_t installedBytes = 0;
     };
 
@@ -133,7 +133,7 @@ private:
     std::unique_ptr<ConfirmDeleteDialog> deleteDlg_;
 
     int subTab_ = 0; // 0 = Installed, 1 = Official Catalog, 2 = Hugging Face
-    int catalogFilter_ = 0; // 0 = All, 1 = Vision, 2 = Translators
+    int catalogFilter_ = 0; // 0 = All, 1 = Vision, 2 = Translators, 3 = Speech, 4 = Voice (TTS)
 
     std::vector<InstalledModel> installedModels_;
     uint64_t totalStorageBytes_ = 0;

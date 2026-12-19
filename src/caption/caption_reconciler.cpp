@@ -191,6 +191,14 @@ std::string sanitizeCaptionTranscript(std::string raw, bool streamingPartial, bo
     }
     raw = trimAscii(raw);
 
+    // Qwen3-ASR native `<asr_text>` separator (in case llama.cpp chat template emits it verbatim)
+    if (!isTranslation) {
+        const size_t asrTag = raw.find("<asr_text>");
+        if (asrTag != std::string::npos) {
+            raw = trimAscii(raw.substr(asrTag + 10));
+        }
+    }
+
     if (!isTranslation && asciiStartsWithIgnoreCase(raw, "language ") && raw.size() > 9 &&
         raw[9] >= 'A' && raw[9] <= 'Z') {
         size_t j = 10;
@@ -261,11 +269,18 @@ std::string joinOverlapDedupedTranscript(const std::string& existingPrefix, cons
             if (match) { overlapWords = k; break; }
         }
         std::string joined = a;
-        // Strip trailing ellipsis or dangling comma when seamlessly continuing mid-sentence
+        // Strip trailing ellipsis or premature mid-sentence period when seamlessly continuing mid-sentence
         while (joined.size() >= 3 && joined.compare(joined.size() - 3, 3, "...") == 0) {
             joined.erase(joined.size() - 3);
         }
         joined = trimAscii(joined);
+        if (!joined.empty() && joined.back() == '.' &&
+            (joined.size() < 2 || joined[joined.size() - 2] != '.') &&
+            overlapWords < wb.size() && !wb[overlapWords].empty() &&
+            wb[overlapWords][0] >= 'a' && wb[overlapWords][0] <= 'z') {
+            joined.pop_back();
+            joined = trimAscii(joined);
+        }
         for (size_t j = overlapWords; j < wb.size(); ++j) {
             if (!joined.empty()) joined.push_back(' ');
             joined += wb[j];
@@ -594,7 +609,8 @@ uint64_t CaptionReconciler::beginSegment(bool isContinuation, uint64_t nowMs) {
 
 PreparedCaptionTurn CaptionReconciler::prepareTurnContext(bool chunkIsContinuation,
                                                           uint64_t nowMs,
-                                                          bool allowExtendTail) {
+                                                          bool allowExtendTail,
+                                                          bool allowExtendStreamingTail) {
     PreparedCaptionTurn prep;
 
     // Clear rolling prompt memory if silent >= 8s so switching videos/topics never bleeds stale context
@@ -602,13 +618,13 @@ PreparedCaptionTurn CaptionReconciler::prepareTurnContext(bool chunkIsContinuati
 
     if (allowExtendTail && !segments_.empty() && contextFresh) {
         const CaptionSegment& tail = segments_.back();
-        // Never attach to `tail` if another worker is actively streaming into `tail` or already allocated a newer pending segId!
+        // Never attach to `tail` if another ASR worker is actively writing to `tail` or already allocated a newer segId.
         const bool noNewerAllocated = (tail.id + 1 == nextId_);
-        if (noNewerAllocated && !tail.streaming) {
+        if (noNewerAllocated && (!tail.streaming || allowExtendStreamingTail)) {
             const uint64_t gapMs = (nowMs >= tail.updatedAtMs) ? (nowMs - tail.updatedAtMs) : 0;
             const bool cjk = isCjkDominantUtf8(tail.original);
             const size_t curUnits = cjk ? countUtf8Codepoints(tail.original) : tail.original.size();
-            const size_t maxGrowUnits = cjk ? 40 : 102;
+            const size_t maxGrowUnits = cjk ? 46 : 124;
             const bool sentenceOpen = !tail.original.empty() && !endsWithSentenceTerminalPunct(tail.original);
 
             if (gapMs <= 4200ULL && curUnits < maxGrowUnits && (sentenceOpen || chunkIsContinuation)) {

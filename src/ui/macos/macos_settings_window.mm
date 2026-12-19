@@ -58,6 +58,7 @@
 - (void)onVisionModelChanged:(id)sender;
 - (void)onTransModelChanged:(id)sender;
 - (void)onSpeechModelChanged:(id)sender;
+- (void)onTtsModelChanged:(id)sender;
 - (void)onOpenModelLibrary:(id)sender;
 - (void)onCloseModelLibrary:(id)sender;
 - (void)onTestConnection:(id)sender;
@@ -219,13 +220,14 @@ struct MacSettingsWindow::Impl {
 
     // Tab 1: Languages
     NSSwitch* autoReadSw = nil;
-    NSTextField* ttsCloudModelTf = nil;
-    NSTextField* ttsCloudVoiceTf = nil;
 
     // Tab 2: AI Setup
     NSPopUpButton* visionModelPop = nil;
     NSPopUpButton* transModelPop = nil;
     NSPopUpButton* speechModelPop = nil;
+    NSPopUpButton* ttsModelPop = nil;
+    NSTextField* ttsCloudModelTf = nil;
+    NSTextField* ttsCloudVoiceTf = nil;
     NSTextField* hwSummaryLbl = nil;
     NSStackView* aiTestStatusRow = nil;
     NSImageView* aiTestStatusIcon = nil;
@@ -279,13 +281,14 @@ struct MacSettingsWindow::Impl {
 
     int activeTab = 0;       // 0=General, 1=Languages, 2=AI Setup, 3=Offline Dictionaries, 4=About
     int libSubtab = 0;       // 0=Installed, 1=Official Catalog, 2=Hugging Face
-    int catalogFilter = 0;   // 0=All, 1=Vision, 2=Translators
+    int catalogFilter = 0;   // 0=All, 1=Vision, 2=Translators, 3=Speech, 4=Voice (TTS)
     UiLang lastSidebarLang = UiLang::En;
     bool sidebarLangInitialized = false;
     std::vector<InstalledModel> installedModels;
     std::vector<InstalledModel> visionModels;
     std::vector<InstalledModel> transModels;
     std::vector<InstalledModel> speechModels;
+    std::vector<InstalledModel> ttsModels;
     HardwareAccelInventory hwInv;
     std::string hfQueryDraft;
     std::string hfLastStatus;
@@ -359,7 +362,7 @@ struct MacSettingsWindow::Impl {
         launchStartupSw = startMinimizedSw = nil;
         autoReadSw = nil;
         ttsCloudModelTf = ttsCloudVoiceTf = nil;
-        visionModelPop = transModelPop = speechModelPop = nil;
+        visionModelPop = transModelPop = speechModelPop = ttsModelPop = nil;
         hwSummaryLbl = aiTestStatusLbl = nil;
         aiTestStatusRow = nil;
         aiTestStatusIcon = nil;
@@ -423,8 +426,6 @@ struct MacSettingsWindow::Impl {
             if (startMinimizedSw) draft.startMinimized = (startMinimizedSw.state == NSControlStateValueOn);
         } else if (activeTab == 1) {
             if (autoReadSw) draft.autoReadOnHover = (autoReadSw.state == NSControlStateValueOn);
-            if (ttsCloudModelTf) draft.ttsCloudModel = trimAscii(macui::utf8FromNs(ttsCloudModelTf.stringValue));
-            if (ttsCloudVoiceTf) draft.ttsCloudVoice = trimAscii(macui::utf8FromNs(ttsCloudVoiceTf.stringValue));
         } else if (activeTab == 2) {
             if (draft.ai.effectiveProvider() == AiProvider::BuiltinLocal && visionModelPop && visionModelPop.enabled) {
                 NSInteger idx = visionModelPop.indexOfSelectedItem;
@@ -453,6 +454,8 @@ struct MacSettingsWindow::Impl {
             if (draft.ai.effectiveProvider() == AiProvider::CloudApi) {
                 if (cloudKeyTf) draft.ai.cloudApiKey = trimAscii(macui::utf8FromNs(cloudKeyTf.stringValue));
                 if (cloudVisionSw) draft.ai.cloudVisionEnabled = (cloudVisionSw.state == NSControlStateValueOn);
+                if (ttsCloudModelTf) draft.ttsCloudModel = trimAscii(macui::utf8FromNs(ttsCloudModelTf.stringValue));
+                if (ttsCloudVoiceTf) draft.ttsCloudVoice = trimAscii(macui::utf8FromNs(ttsCloudVoiceTf.stringValue));
                 const CloudApiMode cm = inferCloudApiMode(draft.ai);
                 if (cm != CloudApiMode::Custom) {
                     if (!draft.ai.cloudApiMode.empty() || !draft.ai.cloudApiKey.empty()) {
@@ -505,11 +508,16 @@ struct MacSettingsWindow::Impl {
         visionModels.clear();
         transModels.clear();
         speechModels.clear();
+        ttsModels.clear();
         if (modelMgr) {
             installedModels = modelMgr->scanInstalledModels();
             for (const auto& m : installedModels) {
                 if (m.role == ModelRole::SpeechRecognition) {
                     speechModels.push_back(m);
+                    continue;
+                }
+                if (m.role == ModelRole::TextToSpeech) {
+                    ttsModels.push_back(m);
                     continue;
                 }
                 if (m.role == ModelRole::VisionAndTranslate || m.hasVision()) visionModels.push_back(m);
@@ -1303,25 +1311,20 @@ struct MacSettingsWindow::Impl {
         accSeg.selectedSegment = (toLowerAscii(draft.ttsAccent) == "uk") ? 1 : 0;
         addControlRow(ttsCard, trUtf8(lang, StrId::SetLblVoiceAccent), "", accSeg, true);
 
-        const bool cloudTtsOn = (toLowerAscii(draft.ttsProvider) == "cloud");
-        NSSegmentedControl* engSeg = [NSSegmentedControl segmentedControlWithLabels:@[
-            macui::nsFromUtf8(trUtf8(lang, StrId::SetTtsEngineSystem)),
-            macui::nsFromUtf8(trUtf8(lang, StrId::SetTtsEngineCloud))
-        ] trackingMode:NSSegmentSwitchTrackingSelectOne target:delegate action:@selector(onTtsProviderChanged:)];
-        engSeg.selectedSegment = cloudTtsOn ? 1 : 0;
-        addControlRow(ttsCard, trUtf8(lang, StrId::SetLblTtsEngine),
-                      cloudTtsOn ? trUtf8(lang, StrId::SetTtsCloudHint) : "", engSeg, true);
-        if (cloudTtsOn) {
-            const CloudApiMode cm = inferCloudApiMode(draft.ai);
-            const bool officialAuto = (draft.ai.effectiveProvider() == AiProvider::CloudApi && cm != CloudApiMode::Custom);
-            if (!officialAuto) {
-                ttsCloudModelTf = addFullWidthInputRow(ttsCard, trUtf8(lang, StrId::SetLblTtsCloudModel),
-                                                       draft.ttsCloudModel, trUtf8(lang, StrId::CueTtsCloudModel), false, true);
+        const AiProvider activeProv = draft.ai.effectiveProvider();
+        std::string activeTtsLabel = trUtf8(lang, StrId::SetTtsEngineSystem);
+        if (activeProv == AiProvider::BuiltinLocal && !draft.ai.activeTtsModelId.empty()) {
+            for (const auto& tm : ttsModels) {
+                if (tm.id == draft.ai.activeTtsModelId) {
+                    activeTtsLabel = tm.displayName;
+                    break;
+                }
             }
-            const char* voicePh = (officialAuto && cm == CloudApiMode::OpenAiOfficial) ? "coral" : "Kore";
-            ttsCloudVoiceTf = addFullWidthInputRow(ttsCard, trUtf8(lang, StrId::SetLblTtsCloudVoice),
-                                                   draft.ttsCloudVoice, voicePh, false, true);
+        } else if (activeProv == AiProvider::CloudApi && toLowerAscii(draft.ttsProvider) == "cloud") {
+            activeTtsLabel = trUtf8(lang, StrId::SetTtsEngineCloud);
         }
+        addControlRow(ttsCard, trUtf8(lang, StrId::SetLblTtsEngine),
+                      trFmtUtf8(lang, StrId::SetTtsManagedInAiHintFmt, activeTtsLabel), nil, true);
     }
 
     // -----------------------------------------------------------------------
@@ -1456,6 +1459,21 @@ struct MacSettingsWindow::Impl {
             }
             addControlRow(cfgCard, trUtf8(lang, StrId::SetLblSpeechPicker), "", speechModelPop, true);
 
+            ttsModelPop = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+            [ttsModelPop.widthAnchor constraintEqualToConstant:280.0].active = YES;
+            [ttsModelPop addItemWithTitle:macui::nsFromUtf8(trUtf8(lang, StrId::SetPickerSystemTts))];
+            int selTts = 0;
+            for (size_t i = 0; i < ttsModels.size(); ++i) {
+                std::string item = ttsModels[i].displayName + " (" + formatBytesHuman(ttsModels[i].totalBytes) + ")";
+                [ttsModelPop addItemWithTitle:macui::nsFromUtf8(item)];
+                if (ttsModels[i].id == draft.ai.activeTtsModelId) selTts = static_cast<int>(i) + 1;
+            }
+            [ttsModelPop selectItemAtIndex:selTts];
+            ttsModelPop.target = delegate;
+            ttsModelPop.action = @selector(onTtsModelChanged:);
+            addControlRow(cfgCard, trUtf8(lang, StrId::SetLblTtsPicker),
+                          trUtf8(lang, StrId::SetPickerSystemTtsSub), ttsModelPop, true);
+
             // Model Library popup launcher row (directly under Built-in Local)
             std::string libSub;
             if (installedModels.empty()) {
@@ -1540,6 +1558,26 @@ struct MacSettingsWindow::Impl {
             modeSeg.selectedSegment = static_cast<NSInteger>(cm);
             addControlRow(cfgCard, trUtf8(lang, StrId::SetLblCloudService), "", modeSeg, false);
 
+            auto appendCloudTtsRows = [&](NSStackView* targetCard, bool officialAuto) {
+                const bool cloudTtsOn = (toLowerAscii(draft.ttsProvider) == "cloud");
+                NSSegmentedControl* engSeg = [NSSegmentedControl segmentedControlWithLabels:@[
+                    macui::nsFromUtf8(trUtf8(lang, StrId::SetTtsEngineSystem)),
+                    macui::nsFromUtf8(trUtf8(lang, StrId::SetTtsEngineCloud))
+                ] trackingMode:NSSegmentSwitchTrackingSelectOne target:delegate action:@selector(onTtsProviderChanged:)];
+                engSeg.selectedSegment = cloudTtsOn ? 1 : 0;
+                addControlRow(targetCard, trUtf8(lang, StrId::SetLblTtsEngine),
+                              cloudTtsOn ? trUtf8(lang, StrId::SetTtsCloudHint) : "", engSeg, true);
+                if (cloudTtsOn) {
+                    if (!officialAuto) {
+                        ttsCloudModelTf = addFullWidthInputRow(targetCard, trUtf8(lang, StrId::SetLblTtsCloudModel),
+                                                               draft.ttsCloudModel, trUtf8(lang, StrId::CueTtsCloudModel), false, true);
+                    }
+                    const char* voicePh = (officialAuto && cm == CloudApiMode::OpenAiOfficial) ? "coral" : "Kore";
+                    ttsCloudVoiceTf = addFullWidthInputRow(targetCard, trUtf8(lang, StrId::SetLblTtsCloudVoice),
+                                                           draft.ttsCloudVoice, voicePh, false, true);
+                }
+            };
+
             if (cm != CloudApiMode::Custom) {
                 const bool isGem = (cm == CloudApiMode::GeminiOfficial);
                 cloudKeyTf = (NSSecureTextField*)addFullWidthInputRow(
@@ -1574,6 +1612,7 @@ struct MacSettingsWindow::Impl {
                 appendCardRowView(cfgCard, infoRow, true);
 
                 cloudVisionSw = addSwitchRow(cfgCard, trUtf8(lang, StrId::DlgAdvToggleVision), "", draft.ai.cloudVisionEnabled, true);
+                appendCloudTtsRows(cfgCard, true);
 
                 NSStackView* testRow = [[NSStackView alloc] init];
                 testRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
@@ -1622,6 +1661,7 @@ struct MacSettingsWindow::Impl {
                     cloudTransModelTf    = addFullWidthInputRow(cfgCard, trUtf8(lang, StrId::SetLblCloudTransModel), draft.ai.cloudTranslateModel, trUtf8(lang, StrId::CueCloudTransModel), false, true);
                     cloudDecisionModelTf = addFullWidthInputRow(cfgCard, trUtf8(lang, StrId::SetLblCloudDecisionModel), draft.ai.cloudDecisionModel, trUtf8(lang, StrId::CueCloudDecisionModel), false, true);
                 }
+                appendCloudTtsRows(cfgCard, false);
             }
         } else {
             NSStackView* offCard = beginSection(stack, trUtf8(lang, StrId::SetSecOfflineMode));
@@ -2232,8 +2272,10 @@ struct MacSettingsWindow::Impl {
             }
         }
 
+        const bool isBuiltin = (draft.ai.effectiveProvider() == AiProvider::BuiltinLocal);
         const std::string activeVid = modelMgr ? modelMgr->matchActiveVisionId(draft, installedModels) : draft.ai.activeVisionModelId;
         const std::string activeTid = modelMgr ? modelMgr->matchActiveTranslateId(draft, installedModels) : draft.ai.activeTranslateModelId;
+        const std::string activeTtsId = draft.ai.activeTtsModelId;
 
         if (libSubtab == 0) {
             NSStackView* card = beginSection(stack, trUtf8(lang, StrId::SetSecInstalledModels));
@@ -2254,13 +2296,16 @@ struct MacSettingsWindow::Impl {
                 for (size_t i = 0; i < installedModels.size(); ++i) {
                     const auto& m = installedModels[i];
                     const char* roleLbl = trUtf8(lang,
-                        m.role == ModelRole::SpeechRecognition ? StrId::SetRoleSpeech
-                            : (m.hasVision() ? StrId::SetLibRoleVlm : StrId::SetLibRoleTranslator));
+                        m.role == ModelRole::TextToSpeech ? StrId::SetRoleTts
+                            : (m.role == ModelRole::SpeechRecognition ? StrId::SetRoleSpeech
+                                : (m.hasVision() ? StrId::SetLibRoleVlm : StrId::SetLibRoleTranslator)));
                     std::string sub = formatBytesHuman(m.totalBytes) + " · " + roleLbl;
-                    if (m.id == activeVid) {
+                    if (isBuiltin && m.id == activeVid) {
                         sub += std::string(" · ") + trUtf8(lang, activeTid.empty() ? StrId::SetLibInUseActive : StrId::SetLibInUseVision);
-                    } else if (!activeTid.empty() && m.id == activeTid) {
+                    } else if (isBuiltin && !activeTid.empty() && m.id == activeTid) {
                         sub += std::string(" · ") + trUtf8(lang, StrId::SetLibInUseTranslator);
+                    } else if (isBuiltin && !activeTtsId.empty() && m.id == activeTtsId) {
+                        sub += std::string(" · ") + trUtf8(lang, StrId::SetLibInUseTts);
                     }
                     NSButton* delBtn = [NSButton buttonWithTitle:macui::nsFromUtf8(trUtf8(lang, StrId::Delete))
                                                           target:delegate action:@selector(onDeleteInstalledModel:)];
@@ -2275,7 +2320,8 @@ struct MacSettingsWindow::Impl {
                 macui::nsFromUtf8(trUtf8(lang, StrId::SetFilterAll)),
                 macui::nsFromUtf8(trUtf8(lang, StrId::SetFilterVision)),
                 macui::nsFromUtf8(trUtf8(lang, StrId::SetFilterTranslators)),
-                macui::nsFromUtf8(trUtf8(lang, StrId::SetRoleSpeech))
+                macui::nsFromUtf8(trUtf8(lang, StrId::SetRoleSpeech)),
+                macui::nsFromUtf8(trUtf8(lang, StrId::SetRoleTts))
             ] trackingMode:NSSegmentSwitchTrackingSelectOne target:delegate action:@selector(onCatalogFilterChanged:)];
             filtSeg.selectedSegment = catalogFilter;
             [stack addArrangedSubview:filtSeg];
@@ -2288,6 +2334,7 @@ struct MacSettingsWindow::Impl {
                 if (catalogFilter == 1 && sp.role != ModelRole::VisionAndTranslate) continue;
                 if (catalogFilter == 2 && sp.role != ModelRole::TranslatorOnly) continue;
                 if (catalogFilter == 3 && sp.role != ModelRole::SpeechRecognition) continue;
+                if (catalogFilter == 4 && sp.role != ModelRole::TextToSpeech) continue;
                 bool isInstalled = false;
                 for (const auto& im : installedModels) {
                     if (im.id == sp.id) { isInstalled = true; break; }
@@ -2725,7 +2772,12 @@ struct MacSettingsWindow::Impl {
     if ([panel runModal] == NSModalResponseOK && panel.URL) {
         std::string path = hoverdict::macui::utf8FromNs(panel.URL.path);
         std::string outId, outErr;
-        if (self.owner->modelMgr->addManualModel("", path, "", hoverdict::ModelRole::VisionAndTranslate, false, outId, outErr)) {
+        const auto autoRole = hoverdict::isTtsModelName(path)
+            ? hoverdict::ModelRole::TextToSpeech
+            : (hoverdict::isSpeechModelName(path)
+                ? hoverdict::ModelRole::SpeechRecognition
+                : hoverdict::ModelRole::VisionAndTranslate);
+        if (self.owner->modelMgr->addManualModel("", path, "", autoRole, false, outId, outErr)) {
             self.owner->autoBindInstalledLocalModel(outId, true);
             self.owner->setModelLibStatus(hoverdict::trUtf8(lang, hoverdict::StrId::SetFooterAddedManual));
             self.owner->rebuildModelLibraryContent();
@@ -2837,10 +2889,14 @@ struct MacSettingsWindow::Impl {
             hoverdict::UiLang curLang = owner->currentLang();
             if (ok) {
                 owner->refreshInstalledModels();
-                bool clearedSpeech = false;
+                bool clearedAuxiliary = false;
                 if (m.id == owner->draft.ai.activeSpeechModelId) {
                     owner->draft.ai.activeSpeechModelId.clear();
-                    clearedSpeech = true;
+                    clearedAuxiliary = true;
+                }
+                if (m.id == owner->draft.ai.activeTtsModelId) {
+                    owner->draft.ai.activeTtsModelId.clear();
+                    clearedAuxiliary = true;
                 }
                 if (affectedActive && owner->draft.ai.effectiveProvider() == hoverdict::AiProvider::BuiltinLocal) {
                     const hoverdict::InstalledModel* nextV = nullptr;
@@ -2856,7 +2912,7 @@ struct MacSettingsWindow::Impl {
                     }
                     hoverdict::ModelManager::applyLocalModelSelection(owner->draft, nextV, nextT);
                     owner->applyDraftIfChanged(true);
-                } else if (clearedSpeech) {
+                } else if (clearedAuxiliary) {
                     owner->applyDraftIfChanged(true);
                 }
                 owner->setModelLibStatus(delFiles
@@ -2969,9 +3025,12 @@ struct MacSettingsWindow::Impl {
         expBytes += mm.sizeBytes;
     }
     const bool isMt = self.owner->hfInspect.suggestedDedicatedMt;
-    const auto role = hoverdict::isSpeechModelName(self.owner->hfInspect.repoId + " " + mf.filename)
-        ? hoverdict::ModelRole::SpeechRecognition
-        : (mmproj.empty() ? hoverdict::ModelRole::TranslatorOnly : hoverdict::ModelRole::VisionAndTranslate);
+    const std::string roleHint = self.owner->hfInspect.repoId + " " + mf.filename;
+    const auto role = hoverdict::isTtsModelName(roleHint)
+        ? hoverdict::ModelRole::TextToSpeech
+        : (hoverdict::isSpeechModelName(roleHint)
+            ? hoverdict::ModelRole::SpeechRecognition
+            : (mmproj.empty() ? hoverdict::ModelRole::TranslatorOnly : hoverdict::ModelRole::VisionAndTranslate));
 
     auto token = self.owner->aliveToken;
     auto* owner = self.owner;
@@ -3063,6 +3122,17 @@ struct MacSettingsWindow::Impl {
     self.owner->applyDraftIfChanged();
 }
 
+- (void)onTtsModelChanged:(id)sender {
+    if (!self.owner || ![sender isKindOfClass:[NSPopUpButton class]]) return;
+    NSInteger idx = [(NSPopUpButton*)sender indexOfSelectedItem];
+    if (idx <= 0) {
+        self.owner->draft.ai.activeTtsModelId.clear();
+    } else if (static_cast<size_t>(idx - 1) < self.owner->ttsModels.size()) {
+        self.owner->draft.ai.activeTtsModelId = self.owner->ttsModels[static_cast<size_t>(idx - 1)].id;
+    }
+    self.owner->applyDraftIfChanged();
+}
+
 - (void)onThemeChanged:(id)sender {
     if (!self.owner || ![sender isKindOfClass:[NSSegmentedControl class]]) return;
     NSInteger seg = [(NSSegmentedControl*)sender selectedSegment];
@@ -3139,6 +3209,7 @@ struct MacSettingsWindow::Impl {
 
 - (void)onTtsProviderChanged:(id)sender {
     if (!self.owner || ![sender isKindOfClass:[NSSegmentedControl class]]) return;
+    self.owner->captureCurrentTabInputs();
     self.owner->draft.ttsProvider = ([(NSSegmentedControl*)sender selectedSegment] == 1) ? "cloud" : "system";
     self.owner->applyDraftIfChanged();
     self.owner->rebuildActiveTab(false);

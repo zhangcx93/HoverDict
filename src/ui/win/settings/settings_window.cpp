@@ -340,12 +340,14 @@ void SettingsWindow::onModelsChangedFromLibrary(const std::string& deletedModelI
         if (deletedModelId == prevVid || deletedModelId == prevTid ||
             deletedModelId == savedCfg_.ai.activeVisionModelId ||
             deletedModelId == savedCfg_.ai.activeTranslateModelId ||
-            deletedModelId == savedCfg_.ai.activeSpeechModelId) {
+            deletedModelId == savedCfg_.ai.activeSpeechModelId ||
+            deletedModelId == savedCfg_.ai.activeTtsModelId) {
             deletedActiveModel_ = true;
         }
         if (selectedVisionId_ == deletedModelId) selectedVisionId_.clear();
         if (selectedTranslateId_ == deletedModelId) selectedTranslateId_.clear();
         if (selectedSpeechId_ == deletedModelId) selectedSpeechId_.clear();
+        if (selectedTtsId_ == deletedModelId) selectedTtsId_.clear();
     }
     refreshInstalledModels();
     if (selectedVisionId_.empty()) {
@@ -673,8 +675,8 @@ LRESULT SettingsWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 { aiLay_.fCloudApiKey.control, edCloudApiKey_ },
                 { aiLay_.fCloudTransModel.control, edCloudTransModel_ },
                 { aiLay_.fCloudDecisionModel.control, edCloudDecisionModel_ },
-                { langLay_.fTtsCloudModel.control, edTtsCloudModel_ },
-                { langLay_.fTtsCloudVoice.control, edTtsCloudVoice_ }
+                { aiLay_.fTtsCloudModel.control, edTtsCloudModel_ },
+                { aiLay_.fTtsCloudVoice.control, edTtsCloudVoice_ }
             }, x, ys);
             return 0;
         }

@@ -6,6 +6,7 @@
 #include "ai/local_runtime.h"
 #include "ai/model_manager.h"
 #include "audio/tts_cloud.h"
+#include "audio/tts_local.h"
 #include "common/config.h"
 #include "common/fs_utils.h"
 #include "common/json_lite.h"
@@ -33,6 +34,7 @@ using SockLenT = socklen_t;
 
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <functional>
@@ -1328,6 +1330,287 @@ void testOllamaLocalEndToEnd() {
             EXPECT_EQ(raceHits.load(), 1);
 
             raceSrv.stop();
+        }
+
+        // 6h) Local TTS /tts PCM16 streaming, odd-byte alignment, WAV header stripping, 0ms disk cache & cancel
+        {
+            std::atomic<int> ttsHits{ 0 };
+            std::string pcmA(2400, '\0');
+            for (size_t i = 0; i < pcmA.size(); ++i) {
+                pcmA[i] = static_cast<char>((i * 37) & 0xFF);
+            }
+            std::string pcmB(1200, '\0');
+            for (size_t i = 0; i < pcmB.size(); ++i) {
+                pcmB[i] = static_cast<char>((i * 19 + 5) & 0xFF);
+            }
+            // Minimal 44-byte RIFF/WAVE header around pcmB
+            std::string wavB;
+            wavB.resize(44 + pcmB.size(), '\0');
+            std::memcpy(wavB.data(), "RIFF", 4);
+            uint32_t riffSz = static_cast<uint32_t>(36 + pcmB.size());
+            std::memcpy(wavB.data() + 4, &riffSz, 4);
+            std::memcpy(wavB.data() + 8, "WAVEfmt ", 8);
+            uint32_t fmtSz = 16; uint16_t fmtTag = 1, ch = 1, align = 2, bps = 16;
+            uint32_t sr = 24000, byteRate = 48000;
+            std::memcpy(wavB.data() + 16, &fmtSz, 4);
+            std::memcpy(wavB.data() + 20, &fmtTag, 2);
+            std::memcpy(wavB.data() + 22, &ch, 2);
+            std::memcpy(wavB.data() + 24, &sr, 4);
+            std::memcpy(wavB.data() + 28, &byteRate, 4);
+            std::memcpy(wavB.data() + 32, &align, 2);
+            std::memcpy(wavB.data() + 34, &bps, 2);
+            std::memcpy(wavB.data() + 36, "data", 4);
+            uint32_t dataSz = static_cast<uint32_t>(pcmB.size());
+            std::memcpy(wavB.data() + 40, &dataSz, 4);
+            std::memcpy(wavB.data() + 44, pcmB.data(), pcmB.size());
+
+            LoopbackMockServer localTtsSrv;
+            bool startedLocalTts = localTtsSrv.start([&](const MockHttpRequest& req) -> MockHttpResponse {
+                if (req.path == "/tts") {
+                    ++ttsHits;
+                    MockHttpResponse r;
+                    r.status = 200;
+                    if (req.body.find("\"wavwrap\"") != std::string::npos) {
+                        r.contentType = "audio/wav";
+                        // Split right inside the 44-byte WAV header and PCM body
+                        r.streamChunks = { wavB.substr(0, 17), wavB.substr(17, 40), wavB.substr(57) };
+                        return r;
+                    }
+                    r.contentType = "audio/pcm;rate=24000;encoding=signed-int;bits=16";
+                    // Deliberate odd-byte chunk split (513 + 700 + rest) to test 16-bit alignment carry buffer
+                    r.streamChunks = { pcmA.substr(0, 513), pcmA.substr(513, 700), pcmA.substr(1213) };
+                    return r;
+                }
+                return { 404, "text/plain", "not found" };
+            });
+            EXPECT_TRUE(startedLocalTts);
+
+            std::string cacheDir = pathToUtf8(fsPathFromWide(tempTestDirW()) / "hoverdict_local_tts_cache_test");
+            std::error_code ec;
+            std::filesystem::remove_all(fsPathFromUtf8(cacheDir), ec);
+
+            TtsLocalConfig lcfg;
+            lcfg.enabled = true;
+            lcfg.modelId = "kokoro-82m";
+            lcfg.displayName = "Kokoro 82M";
+            lcfg.modelPath = "dummy_kokoro.gguf";
+            lcfg.accent = "us";
+            lcfg.serverExe = "C:\\nonexistent\\llama-server.exe";
+            const std::string ttsEndpoint = localTtsSrv.baseUrl() + "/tts";
+            const LocalTtsRequestPlan planA = planLocalTtsRequest(lcfg, "homeostasis");
+
+            // 1) Raw PCM16 streaming with odd-byte split -> exact reassembly + WAV cached
+            std::string receivedA;
+            bool allEvenChunks = true;
+            uint32_t receivedSrA = 0;
+            TtsStreamResult ra1 = streamLocalTtsFromEndpoint(
+                ttsEndpoint, lcfg, planA, "homeostasis",
+                [&](const uint8_t* d, size_t n, uint32_t sr) -> bool {
+                    if ((n & 1u) != 0) allEvenChunks = false;
+                    receivedSrA = sr;
+                    receivedA.append(reinterpret_cast<const char*>(d), n);
+                    return true;
+                },
+                nullptr, cacheDir);
+            EXPECT_TRUE(ra1.ok && !ra1.fromCache && allEvenChunks && receivedSrA == 24000);
+            EXPECT_EQ(ttsHits.load(), 1);
+            EXPECT_EQ(receivedA, pcmA);
+
+            // 2) Second call serves from 0ms disk cache with ZERO HTTP hits!
+            std::string receivedA2;
+            TtsStreamResult ra2 = streamLocalTtsFromEndpoint(
+                ttsEndpoint, lcfg, planA, "homeostasis",
+                [&](const uint8_t* d, size_t n, uint32_t) -> bool {
+                    receivedA2.append(reinterpret_cast<const char*>(d), n);
+                    return true;
+                },
+                nullptr, cacheDir);
+            EXPECT_TRUE(ra2.ok && ra2.fromCache);
+            EXPECT_EQ(ttsHits.load(), 1);
+            EXPECT_EQ(receivedA2, pcmA);
+
+            // 3) LocalTtsRuntime serves cached audio BEFORE attempting to spawn llama-server (0 RAM, 0 process!)
+            LocalTtsRuntime rt;
+            std::string receivedA3;
+            TtsStreamResult ra3 = rt.synthesizeStream(
+                lcfg, "homeostasis",
+                [&](const uint8_t* d, size_t n, uint32_t) -> bool {
+                    receivedA3.append(reinterpret_cast<const char*>(d), n);
+                    return true;
+                },
+                nullptr, cacheDir);
+            EXPECT_TRUE(ra3.ok && ra3.fromCache && !rt.isRunning());
+            EXPECT_EQ(receivedA3, pcmA);
+
+            // 4) Unsupported language short-circuits BEFORE spawning llama-server
+            TtsStreamResult rZh = rt.synthesizeStream(lcfg, "\xE4\xBD\xA0\xE5\xA5\xBD", nullptr, nullptr, cacheDir);
+            EXPECT_TRUE(!rZh.ok && rZh.unsupportedLanguage && !rt.isRunning());
+
+            // 5) WAV-wrapped /tts response strips header cleanly and caches valid PCM16
+            std::string receivedB;
+            const LocalTtsRequestPlan planB = planLocalTtsRequest(lcfg, "wavwrap");
+            TtsStreamResult rb1 = streamLocalTtsFromEndpoint(
+                ttsEndpoint, lcfg, planB, "wavwrap",
+                [&](const uint8_t* d, size_t n, uint32_t) -> bool {
+                    receivedB.append(reinterpret_cast<const char*>(d), n);
+                    return true;
+                },
+                nullptr, cacheDir);
+            EXPECT_TRUE(rb1.ok && !rb1.fromCache);
+            EXPECT_EQ(ttsHits.load(), 2);
+            EXPECT_EQ(receivedB, pcmB);
+
+            // 6) Pre-cancelled flag aborts immediately with 0 HTTP hits
+            std::atomic<bool> preCancel{ true };
+            const LocalTtsRequestPlan planC = planLocalTtsRequest(lcfg, "uncached_word");
+            TtsStreamResult rCan = streamLocalTtsFromEndpoint(
+                ttsEndpoint, lcfg, planC, "uncached_word", nullptr, &preCancel, cacheDir);
+            EXPECT_TRUE(!rCan.ok && rCan.cancelled);
+            EXPECT_EQ(ttsHits.load(), 2);
+
+            std::filesystem::remove_all(fsPathFromUtf8(cacheDir), ec);
+            localTtsSrv.stop();
+        }
+
+        // 6i) Optional live end-to-end verification of production LocalTtsRuntime with real GGUF models
+        //     (run via HOVERDICT_LIVE_LOCAL_TTS_DIR=<dir containing kokoro_gguf/ lfm3/ tiny_voca/>)
+        std::string liveDirStr;
+#ifdef _WIN32
+        {
+            char* buf = nullptr;
+            size_t len = 0;
+            if (_dupenv_s(&buf, &len, "HOVERDICT_LIVE_LOCAL_TTS_DIR") == 0 && buf) {
+                liveDirStr = buf;
+                std::free(buf);
+            }
+        }
+#else
+        if (const char* envVal = std::getenv("HOVERDICT_LIVE_LOCAL_TTS_DIR")) {
+            liveDirStr = envVal;
+        }
+#endif
+        if (!liveDirStr.empty()) {
+            std::filesystem::path root = fsPathFromUtf8(liveDirStr);
+            std::string serverExe = pathToUtf8(std::filesystem::current_path() / "release" / "runtime" / "llama-server.exe");
+            if (!fileExistsUtf8(serverExe)) {
+                serverExe = pathToUtf8(std::filesystem::current_path() / "runtime" / "llama-server.exe");
+            }
+            EXPECT_TRUE(fileExistsUtf8(serverExe));
+
+            std::string liveCache = pathToUtf8(fsPathFromWide(tempTestDirW()) / "hoverdict_live_local_tts_cache");
+            std::error_code ec;
+            std::filesystem::remove_all(fsPathFromUtf8(liveCache), ec);
+
+            struct LiveModelCase {
+                const char* id;
+                std::filesystem::path relModel;
+                std::filesystem::path relMmproj;
+                const char* word1;
+                const char* word2;
+                const char* sent;
+                const char* zhText;
+                bool expectZhSupported;
+            };
+            const LiveModelCase cases[] = {
+                { "kokoro-82m",
+                  root / "kokoro_gguf" / "Kokoro-82M-F32.gguf",
+                  root / "kokoro_gguf" / "mmproj-Kokoro-82M-F16.gguf",
+                  "hello", "homeostasis", "The quick brown fox jumps over the lazy dog.",
+                  "\xE4\xBA\xBA\xE5\xB7\xA5\xE6\x99\xBA\xE8\x83\xBD", false },
+                { "tiny-voca-4.5m",
+                  root / "tiny_voca" / "tiny-voca-F32.gguf",
+                  root / "tiny_voca" / "mmproj-tiny-voca-F32.gguf",
+                  "hello", "homeostasis", "The quick brown fox jumps over the lazy dog.",
+                  "\xE4\xBA\xBA\xE5\xB7\xA5\xE6\x99\xBA\xE8\x83\xBD", false },
+                { "lfm3-audio-2b-q4_k_m",
+                  root / "lfm3" / "LFM3-Audio-2B-Q4_K_M.gguf",
+                  root / "lfm3" / "mmproj-LFM3-Audio-2B-Q4_K_M.gguf",
+                  "hello", "homeostasis", "The quick brown fox jumps over the lazy dog.",
+                  "\xE4\xBA\xBA\xE5\xB7\xA5\xE6\x99\xBA\xE8\x83\xBD", true },
+            };
+
+            LocalTtsRuntime rt;
+            int liveRan = 0;
+            for (const auto& mc : cases) {
+                std::string mPath = pathToUtf8(mc.relModel);
+                std::string mmPath = pathToUtf8(mc.relMmproj);
+                if (!fileExistsUtf8(mPath) || !fileExistsUtf8(mmPath)) continue;
+                ++liveRan;
+
+                TtsLocalConfig lcfg;
+                lcfg.enabled = true;
+                lcfg.modelId = mc.id;
+                lcfg.displayName = mc.id;
+                lcfg.alias = mc.id;
+                lcfg.modelPath = mPath;
+                lcfg.mmprojPath = mmPath;
+                lcfg.accent = "us";
+                lcfg.serverExe = serverExe;
+                applyIdealManagedLlamaDefaults(lcfg.llamaCfg);
+                EXPECT_TRUE(!rt.isRunning()); // Lazy: 0 RAM before first speak!
+
+                auto runTimed = [&](const char* txt, double& outTtfaMs, double& outTotalMs, size_t& outBytes) {
+                    outTtfaMs = -1.0;
+                    outBytes = 0;
+                    auto t0 = std::chrono::steady_clock::now();
+                    TtsStreamResult res = rt.synthesizeStream(
+                        lcfg, txt,
+                        [&](const uint8_t*, size_t n, uint32_t) -> bool {
+                            if (outTtfaMs < 0.0 && n > 0) {
+                                outTtfaMs = std::chrono::duration<double, std::milli>(
+                                    std::chrono::steady_clock::now() - t0).count();
+                            }
+                            outBytes += n;
+                            return true;
+                        },
+                        nullptr, liveCache);
+                    outTotalMs = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t0).count();
+                    return res;
+                };
+
+                double ttfaCold = 0, totCold = 0, ttfaWarm = 0, totWarm = 0, ttfaSent = 0, totSent = 0, ttfaCache = 0, totCache = 0;
+                size_t bCold = 0, bWarm = 0, bSent = 0, bCache = 0;
+                auto rCold  = runTimed(mc.word1, ttfaCold, totCold, bCold);
+                auto rWarm  = runTimed(mc.word2, ttfaWarm, totWarm, bWarm);
+                auto rSent  = runTimed(mc.sent,  ttfaSent, totSent, bSent);
+                auto rCache = runTimed(mc.word2, ttfaCache, totCache, bCache);
+
+                double ttfaZh = 0, totZh = 0; size_t bZh = 0;
+                auto rZh = runTimed(mc.zhText, ttfaZh, totZh, bZh);
+
+                std::cout << "[LIVE LOCAL TTS] " << mc.id
+                          << " pid=" << rt.processId()
+                          << " cold(ttfa=" << static_cast<int>(ttfaCold) << "ms tot=" << static_cast<int>(totCold) << "ms bytes=" << bCold << ")"
+                          << " warm(ttfa=" << static_cast<int>(ttfaWarm) << "ms tot=" << static_cast<int>(totWarm) << "ms bytes=" << bWarm << ")"
+                          << " sent(ttfa=" << static_cast<int>(ttfaSent) << "ms tot=" << static_cast<int>(totSent) << "ms bytes=" << bSent << ")"
+                          << " cache(tot=" << totCache << "ms fromCache=" << rCache.fromCache << ")"
+                          << " zh(ok=" << rZh.ok << " unsup=" << rZh.unsupportedLanguage << " tot=" << static_cast<int>(totZh) << "ms bytes=" << bZh << ")"
+                          << (rCold.ok ? "" : (" coldErr=" + rCold.error)) << "\n";
+
+                EXPECT_TRUE(rCold.ok && bCold > 4000);
+                EXPECT_TRUE(rWarm.ok && bWarm > 4000);
+                EXPECT_TRUE(rSent.ok && bSent > 20000);
+                EXPECT_TRUE(rCache.ok && rCache.fromCache && bCache == bWarm && totCache < 25.0);
+                if (mc.expectZhSupported) {
+                    EXPECT_TRUE(rZh.ok && bZh > 4000);
+                } else {
+                    EXPECT_TRUE(!rZh.ok && rZh.unsupportedLanguage);
+                }
+                EXPECT_TRUE(rt.isRunning());
+
+                // Verify immediate idle auto-unload frees llama-server cleanly back to 0 RAM / 0 child processes
+                EXPECT_TRUE(rt.unloadIfIdle(platform::monotonicMs() + 1000, 10));
+                EXPECT_TRUE(!rt.isRunning());
+
+                // Verify cached audio still plays in <25ms with ZERO server relaunch!
+                double ttfaNoSrv = 0, totNoSrv = 0; size_t bNoSrv = 0;
+                auto rNoSrv = runTimed(mc.word1, ttfaNoSrv, totNoSrv, bNoSrv);
+                EXPECT_TRUE(rNoSrv.ok && rNoSrv.fromCache && !rt.isRunning() && bNoSrv == bCold);
+            }
+            EXPECT_EQ(liveRan, 3);
+            rt.stopImmediate();
+            std::filesystem::remove_all(fsPathFromUtf8(liveCache), ec);
         }
     }
 

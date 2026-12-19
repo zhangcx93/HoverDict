@@ -10,6 +10,7 @@
 #include "ui/win/caption_glass.h"
 #include "ui/win/d2d_surface.h"
 #include "ui/win/d2d_widgets.h"
+#include "ui/win/tray_icon.h"
 #include "ui/win/window_chrome.h"
 
 #include <windows.h>
@@ -55,6 +56,8 @@ public:
 
     void show(const AppConfig& cfg, const CaptionViewSnapshot& initialSnap);
     void hide();
+    void minimize();
+    void restore();
     void applyConfig(const AppConfig& cfg);
     void applySnapshot(const CaptionViewSnapshot& snap);
 
@@ -75,9 +78,13 @@ public:
     bool tryResolveWordAtScreenPoint(int screenX,
                                      int screenY,
                                      const DictContainsFn& dictContains,
-                                     OcrHit& outHit) const;
+                                     OcrHit& outHit,
+                                     bool checkWindowOcclusion = false) const;
 
     bool isVisible() const { return visible_; }
+    bool isMinimized() const { return minimized_; }
+    bool shouldKeepTopmost() const { return state_.locked || state_.transparentMode; }
+    bool isTopmostApplied() const;
     bool isAnimTimerRunning() const { return animTimerRunning_; }
     HWND hwnd() const { return hwnd_; }
     RectI windowScreenRect() const {
@@ -240,6 +247,10 @@ private:
     void tickLockUnlockHover();
     void tickMeterWakeCheck();
 
+    void updateWindowTitle();
+    void syncTopmostPolicy(bool raiseNormalToTop = false);
+    void syncMinimizedFromOsState();
+    void handleMinimizedStateChanged(bool nowMinimized);
     void installForegroundTopmostHook();
     void uninstallForegroundTopmostHook();
 
@@ -252,7 +263,9 @@ private:
 
     HWND hwnd_ = nullptr;
     Callbacks cbs_;
+    AppIconHandles appIcons_;
     bool visible_ = false;
+    bool minimized_ = false;
     bool dark_ = true;
     UiLang uiLang_ = UiLang::En;
     int fontSizePt_ = ui::kCaptionDefaultFontSizePt;

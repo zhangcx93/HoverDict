@@ -1,6 +1,7 @@
 #include "ui/macos/macos_main_window.h"
 #include "ui/macos/macos_ui_common.h"
 #include "ai/ai_client.h"
+#include "audio/tts_lang.h"
 #include "capture/macos/screen_capture_mac.h"
 #include "common/i18n.h"
 #include "common/utf8.h"
@@ -886,7 +887,7 @@ struct MacHistoryPillEntry {
 @property (nonatomic, assign) BOOL showCopyAction;
 @property (nonatomic, assign) BOOL copiedFeedback;
 @property (nonatomic, copy) void (^onSpeakSentence)(void);
-@property (nonatomic, copy) void (^onSpeakWord)(const std::string& word);
+@property (nonatomic, copy) void (^onSpeakWord)(const std::string& word, bool isTranslation);
 @property (nonatomic, copy) void (^onCopy)(void);
 - (void)configureWithSentence:(const hoverdict::HighlightedText&)src
                   translation:(const hoverdict::HighlightedText&)tr
@@ -915,6 +916,7 @@ struct MacHistoryPillEntry {
     int _hoverFallbackSide;
     NSRange _hoverFallbackRange;
     std::string _hoverSpeakText;
+    BOOL _hoverSpeakIsTranslation;
     NSTrackingArea* _trackArea;
 }
 
@@ -944,6 +946,7 @@ struct MacHistoryPillEntry {
     _hoverFallbackSide = 0;
     _hoverFallbackRange = NSMakeRange(NSNotFound, 0);
     _hoverSpeakText.clear();
+    _hoverSpeakIsTranslation = NO;
     [self rebuildLayoutForWidth:(self.bounds.size.width > 40.0 ? self.bounds.size.width : 640.0)];
     [self invalidateIntrinsicContentSize];
     [self setNeedsDisplay:YES];
@@ -1056,6 +1059,7 @@ struct MacHistoryPillEntry {
     int nextFbSide = 0;
     NSRange nextFbRange = NSMakeRange(NSNotFound, 0);
     std::string nextSpeak;
+    BOOL nextIsTr = NO;
 
     if (!nextSpk && !nextCopy) {
         constexpr CGFloat kPadX = 14.0;
@@ -1082,6 +1086,7 @@ struct MacHistoryPillEntry {
                 nextAlign = bestIdx;
                 nextSpeak = (side == 1) ? _alignRanges[static_cast<size_t>(bestIdx)].srcSpeakText
                                         : _alignRanges[static_cast<size_t>(bestIdx)].trSpeakText;
+                nextIsTr = (side == 2) ? YES : NO;
                 return true;
             }
             std::string tok = hoverdict::extractTokenAroundIndex(lay.nsText, idx);
@@ -1093,6 +1098,7 @@ struct MacHistoryPillEntry {
                                                                       std::min<NSUInteger>(lay.nsText.length - (uIdx > 24 ? uIdx - 24 : 0), 48))];
                 nextFbRange = found;
                 nextSpeak = std::move(tok);
+                nextIsTr = (side == 2) ? YES : NO;
                 return true;
             }
             return false;
@@ -1110,6 +1116,7 @@ struct MacHistoryPillEntry {
         _hoverFallbackSide = nextFbSide;
         _hoverFallbackRange = nextFbRange;
         _hoverSpeakText = std::move(nextSpeak);
+        _hoverSpeakIsTranslation = nextIsTr;
         if (_hoverSpeaker || _hoverCopy || _hoverAlignIdx >= 0 || _hoverFallbackSide != 0) {
             [[NSCursor pointingHandCursor] set];
         } else {
@@ -1132,6 +1139,7 @@ struct MacHistoryPillEntry {
         _hoverFallbackSide = 0;
         _hoverFallbackRange = NSMakeRange(NSNotFound, 0);
         _hoverSpeakText.clear();
+        _hoverSpeakIsTranslation = NO;
         [[NSCursor arrowCursor] set];
         [self setNeedsDisplay:YES];
     }
@@ -1145,7 +1153,7 @@ struct MacHistoryPillEntry {
     } else if (_hoverCopy && self.onCopy) {
         self.onCopy();
     } else if (!_hoverSpeakText.empty() && self.onSpeakWord) {
-        self.onSpeakWord(_hoverSpeakText);
+        self.onSpeakWord(_hoverSpeakText, _hoverSpeakIsTranslation ? true : false);
     }
 }
 
@@ -1331,6 +1339,16 @@ struct MacMainWindow::Impl {
     bool copiedFeedback = false;
     uint64_t copiedFeedbackToken = 0;
     SpeakerController speaker;
+
+    std::string activeSourceLang() const {
+        if (hasAi && !currentAi.sourceLang.empty()) return currentAi.sourceLang;
+        for (const auto& ce : currentContexts) {
+            if (ce.hasAi && !ce.ai.sourceLang.empty()) return ce.ai.sourceLang;
+        }
+        const std::string w = !currentDict.headword.empty() ? currentDict.headword : currentQuery;
+        const std::string& sent = !currentAi.sentence.text.empty() ? currentAi.sentence.text : currentQuery;
+        return inferContextualSourceLanguage(w, sent, currentDict.phonetic, cfg.sourceLanguages);
+    }
 
     void applyThemeAppearance() {
         if (!window) return;
@@ -2175,7 +2193,7 @@ struct MacMainWindow::Impl {
                                 addFullWidth(ctxLbl);
                             }
                             if (ce.ai.hasSentence()) {
-                                addSentenceView(ce.ai.sentence, ce.ai.translation, ce.ai.alignments, dark, false);
+                                addSentenceView(ce.ai.sentence, ce.ai.translation, ce.ai.alignments, dark, false, ce.ai.sourceLang);
                             }
                         } else if (!ce.sourceSentence.empty()) {
                             HighlightedText srcOnly = highlightWordInSentence(ce.sourceSentence, hw);
@@ -2259,7 +2277,7 @@ struct MacMainWindow::Impl {
                 addFullWidth(loadRow);
             } else if (hasAi && currentAi.ok) {
                 HighlightedText srcHt = currentAi.sentence.text.empty() ? HighlightedText{ currentQuery, {} } : currentAi.sentence;
-                addSentenceView(srcHt, currentAi.translation, currentAi.alignments, dark, true);
+                addSentenceView(srcHt, currentAi.translation, currentAi.alignments, dark, true, currentAi.sourceLang);
 
                 if (!currentAi.contextMeaning.empty()) {
                     NSTextField* noteLbl = [NSTextField wrappingLabelWithString:macui::nsFromUtf8(
@@ -2297,24 +2315,29 @@ struct MacMainWindow::Impl {
                          const HighlightedText& tr,
                          const std::vector<WordAlignment>& alignments,
                          bool dark,
-                         bool includeCopyIcon) {
+                         bool includeCopyIcon,
+                         const std::string& srcLangHint = {}) {
         HoverDictMainSentenceView* sv = [[HoverDictMainSentenceView alloc] initWithFrame:NSMakeRect(0, 0, 640, 64)];
         sv.showCopyAction = includeCopyIcon ? YES : NO;
         sv.copiedFeedback = copiedFeedback ? YES : NO;
         sv.sentencePulsing = speaker.isSentencePulsing() ? YES : NO;
         [sv configureWithSentence:src translation:tr alignments:alignments dark:dark];
         std::string speakSentText = src.text;
+        std::string sentSrcLang = !srcLangHint.empty()
+            ? srcLangHint
+            : inferContextualSourceLanguage(currentQuery, src.text, currentDict.phonetic, cfg.sourceLanguages);
+        std::string trLang = normalizeLanguageHintTag(cfg.targetLanguage);
         __weak HoverDictMainSentenceView* weakSv = sv;
         sv.onSpeakSentence = ^{
             if (!cbs.onSpeak || speakSentText.empty()) return;
             speakingSentenceView = weakSv;
             auto stopFn = [this]() { if (cbs.onStopSpeak) cbs.onStopSpeak(); };
-            speaker.clickSentence(speakSentText, cbs.onSpeak, stopFn);
+            speaker.clickSentence(speakSentText, cbs.onSpeak, stopFn, sentSrcLang);
             syncSpeakerVisuals();
         };
-        sv.onSpeakWord = ^(const std::string& w) {
+        sv.onSpeakWord = ^(const std::string& w, bool isTranslation) {
             if (!cbs.onSpeak || w.empty()) return;
-            speaker.clickInlineWord(w, cbs.onSpeak);
+            speaker.clickInlineWord(w, cbs.onSpeak, isTranslation ? trLang : sentSrcLang);
             syncSpeakerVisuals();
         };
         sv.onCopy = ^{
@@ -2574,7 +2597,7 @@ struct MacMainWindow::Impl {
     (void)sender;
     if (!self.owner || !self.owner->cbs.onSpeak) return;
     std::string w = !self.owner->currentDict.headword.empty() ? self.owner->currentDict.headword : self.owner->currentQuery;
-    self.owner->speaker.clickWord(w, self.owner->cbs.onSpeak);
+    self.owner->speaker.clickWord(w, self.owner->cbs.onSpeak, self.owner->activeSourceLang());
     self.owner->syncSpeakerVisuals();
 }
 

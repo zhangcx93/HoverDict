@@ -117,6 +117,7 @@ void drawEditorialHighlightsStyled(ID2D1RenderTarget* rt, IDWriteTextLayout* lay
     if (!bgBr || !ulBr) return;
 
     const float padX = isCjk ? 1.0f : 1.6f;
+    const float maxRight = originX + layout->GetMaxWidth() + 1.5f;
     for (const auto& r : ranges) {
         if (r.length == 0) continue;
         UINT32 count = 0;
@@ -131,7 +132,8 @@ void drawEditorialHighlightsStyled(ID2D1RenderTarget* rt, IDWriteTextLayout* lay
             float top = baseline - fontSize * (isCjk ? 0.90f : 0.84f);
             float bot = baseline + fontSize * 0.28f;
             float left = std::max(originX - 1.5f, m.left - padX);
-            float right = m.left + m.width + padX;
+            float right = std::min(maxRight, m.left + m.width + padX);
+            if (right <= left + 1.0f) continue;
 
             rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(left, top, right, bot), kRadiusHighlight, kRadiusHighlight), bgBr.Get());
             float ulInset = std::min(2.0f, (right - left) * 0.12f);

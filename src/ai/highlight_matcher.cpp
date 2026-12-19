@@ -23,8 +23,7 @@ bool matchSuffixAt(const std::string& s, size_t endPos, const char* tok, size_t&
 }
 
 bool isNonCjkWordLetter(uint32_t cp) {
-    return isUnicodeLetterCp(cp) && !isCjkIdeographCp(cp) && !isKanaCp(cp) &&
-           !isHangulCp(cp) && !isUnspacedBrahmicCp(cp);
+    return isUnicodeLetterCp(cp) && !isUnspacedScriptCp(cp);
 }
 
 bool isUnicodeWordCharBefore(const std::string& s, size_t bytePos) {
@@ -396,9 +395,11 @@ std::vector<TextSpan> findAllFlexibleSpans(const std::string& haystack,
         }
         if (!spans.empty()) return spans;
 
-        // Pass 5: Unicode prefix fallback (Turkish agglutination / English over-stemming / reverse prefix)
+        // Pass 5: Language-agnostic Unicode prefix stem fallback (agglutinative suffixes/particles & inflections)
         const size_t needleCps = countUtf8Codepoints(normNeedle);
-        if (needleCps >= 3) {
+        const ScriptCounts needleSc = countScriptsUtf8(normNeedle);
+        const bool isWideSpacedStem = (needleCps >= 2 && needleSc.hangul == static_cast<int>(needleCps));
+        if (needleCps >= 3 || isWideSpacedStem) {
             auto pref = findMappedSpans(haystack, normNeedle, false, false);
             for (const auto& sp : pref) {
                 if (sp.start == 0 || !isUnicodeWordCharBefore(haystack, sp.start)) {
@@ -411,11 +412,11 @@ std::vector<TextSpan> findAllFlexibleSpans(const std::string& haystack,
             }
             if (!spans.empty()) return spans;
 
-            // Reverse prefix fallback: needle is a slightly inflected/longer form of a word in haystack
-            // (e.g. needle="algoritmaları" vs haystack="algoritma").
-            if (needleCps >= 5) {
+            // Reverse prefix fallback: needle is a slightly inflected/suffixed form of a word in haystack
+            if (needleCps >= 5 || (isWideSpacedStem && needleCps >= 3)) {
                 const bool trMode = hasTurkishSpecificChars(haystack) || hasTurkishSpecificChars(normNeedle);
                 std::string lowNorm = toLowerUtf8(normNeedle, trMode);
+                const size_t minTokCps = isWideSpacedStem ? 2 : 4;
                 for (size_t pos = 0; pos < haystack.size(); ) {
                     size_t tokS = pos;
                     uint32_t cp = decodeUtf8Codepoint(haystack, pos);
@@ -429,13 +430,15 @@ std::vector<TextSpan> findAllFlexibleSpans(const std::string& haystack,
                     size_t tokE = pos;
                     std::string tok = haystack.substr(tokS, tokE - tokS);
                     const size_t tokCps = countUtf8Codepoints(tok);
-                    if (tokCps >= 4 && tokCps < needleCps && tokCps * 100 >= needleCps * 65) {
+                    if (tokCps >= minTokCps && tokCps < needleCps &&
+                        (tokCps * 100 >= needleCps * 65 || (isWideSpacedStem && needleCps - tokCps <= 2))) {
                         std::string lowTok = toLowerUtf8(tok, trMode);
                         if (lowNorm.size() > lowTok.size() && lowNorm.compare(0, lowTok.size(), lowTok) == 0) {
                             spans.push_back({ tokS, tokE - tokS });
                         }
                     }
                 }
+                if (!spans.empty()) return spans;
             }
         }
     } else if (!isCjk) {
@@ -501,9 +504,29 @@ HighlightedText parseHighlightMarkers(const std::string& markedText) {
                 size_t skip = 0;
                 while (skip < inner.size() && inner[skip] == ' ') ++skip;
                 if (skip > 0) inner.erase(0, skip);
+                if (res.text.size() >= 2 && !inner.empty()) {
+                    size_t tPrev = res.text.size() - 2;
+                    while (tPrev > 0 && (static_cast<unsigned char>(res.text[tPrev]) & 0xC0) == 0x80) --tPrev;
+                    const uint32_t pCp = decodeUtf8Codepoint(res.text, tPrev);
+                    size_t tIn = 0;
+                    const uint32_t iCp = decodeUtf8Codepoint(inner, tIn);
+                    if (isUnspacedScriptCp(pCp) && isUnspacedScriptCp(iCp)) {
+                        res.text.pop_back();
+                    }
+                }
             }
             if (afterClose < markedText.size() && markedText[afterClose] == ' ') {
                 while (!inner.empty() && inner.back() == ' ') inner.pop_back();
+                if (!inner.empty() && afterClose + 1 < markedText.size() && markedText[afterClose + 1] != ' ') {
+                    size_t tIn = inner.size() - 1;
+                    while (tIn > 0 && (static_cast<unsigned char>(inner[tIn]) & 0xC0) == 0x80) --tIn;
+                    const uint32_t iCp = decodeUtf8Codepoint(inner, tIn);
+                    size_t tNext = afterClose + 1;
+                    const uint32_t sCp = decodeUtf8Codepoint(markedText, tNext);
+                    if (isUnspacedScriptCp(iCp) && isUnspacedScriptCp(sCp)) {
+                        ++afterClose;
+                    }
+                }
             }
 
             size_t spanStart = res.text.size();
@@ -560,8 +583,11 @@ HighlightedText highlightWordInSentence(const std::string& sentence,
         return res;
     }
 
-    // Pass 3: Unicode prefix fallback (Turkish agglutination / English over-stemming)
-    if (countUtf8Codepoints(cleanW) >= 3) {
+    // Pass 3: Language-agnostic Unicode prefix stem fallback
+    const size_t cleanCps = countUtf8Codepoints(cleanW);
+    const ScriptCounts cleanSc = countScriptsUtf8(cleanW);
+    const bool isWideSpacedStem = (cleanCps >= 2 && cleanSc.hangul == static_cast<int>(cleanCps));
+    if (cleanCps >= 3 || isWideSpacedStem) {
         size_t pS = 0, pL = 0;
         if (ai_detail::findWordSpanUnicode(sentence, cleanW, false, pS, pL, preferredRelPos) &&
             (pS == 0 || !isUnicodeWordCharBefore(sentence, pS))) {
@@ -572,6 +598,7 @@ HighlightedText highlightWordInSentence(const std::string& sentence,
                 }
             }
             res.highlights.push_back({ pS, end - pS });
+            return res;
         }
     }
     return res;
@@ -602,61 +629,12 @@ std::string sanitizeAiWord(const std::string& rawWord) {
     return hasWordChar ? s : std::string{};
 }
 
-bool shouldReplaceOcrWordWithAiWord(const std::string& ocrWord,
-                                    const DictEntry& initialDict,
-                                    const std::string& aiWord,
-                                    const std::string& aiSentence) {
-    std::string cleanAi = sanitizeAiWord(aiWord);
-    if (cleanAi.empty()) return false;
-
-    std::string cleanOcr = trimAscii(ocrWord);
-    if (cleanOcr.empty()) return true;
-    if (ai_detail::isSingleCjkIdeographUtf8(cleanOcr) && cleanAi != cleanOcr && cleanAi.find(cleanOcr) != std::string::npos) {
-        return true;
-    }
-
-    const bool trMode = hasTurkishSpecificChars(cleanAi) || hasTurkishSpecificChars(cleanOcr);
-    std::string lowAi = toLowerUtf8(cleanAi, trMode);
-    std::string lowOcr = toLowerUtf8(cleanOcr, trMode);
-    if (lowAi == lowOcr) return !initialDict.found && cleanAi != cleanOcr;
-
-    // Never allow AI to "correct" an OCR word into a garbled mojibake string (e.g. "ene" -> "eneHcbKMii").
-    if (looksLikeMojibakeToken(cleanAi)) return false;
-
-    if (initialDict.found) {
-        if (!initialDict.lemma.empty() && toLowerUtf8(initialDict.lemma, trMode) == lowAi) return false;
-        if (ai_detail::isLemmaOfToken(lowAi, cleanOcr)) return false;
-        if (!aiSentence.empty() &&
-            ai_detail::containsWholeWordUnicode(aiSentence, cleanOcr) &&
-            !ai_detail::containsWholeWordUnicode(aiSentence, cleanAi)) {
-            return false;
-        }
-    }
-    return true;
-}
-
 namespace {
-
-bool looksLikeCodeOrSpecialToken(const std::string& s) {
-    bool hasLower = false;
-    bool hasInternalUpper = false;
-    size_t cpIdx = 0;
-    for (size_t pos = 0; pos < s.size(); ++cpIdx) {
-        uint32_t cp = decodeUtf8Codepoint(s, pos);
-        if ((cp >= '0' && cp <= '9') || cp == '_' || cp == '/' || cp == '\\' || cp == '@') return true;
-        if (cp >= 'a' && cp <= 'z') hasLower = true;
-        if (cpIdx > 0 && cp >= 'A' && cp <= 'Z') hasInternalUpper = true;
-    }
-    // Reject mixed-case identifiers like "iGluSnFR3" or "CortexNet", while allowing "Juestic" or "JUESTIC"
-    return hasLower && hasInternalUpper;
-}
 
 std::vector<uint32_t> decodeLowerCodepoints(const std::string& s, bool trMode) {
     std::string low = toLowerUtf8(s, trMode);
     std::vector<uint32_t> out;
-    for (size_t pos = 0; pos < low.size(); ) {
-        out.push_back(decodeUtf8Codepoint(low, pos));
-    }
+    for (size_t pos = 0; pos < low.size(); ) out.push_back(decodeUtf8Codepoint(low, pos));
     return out;
 }
 
@@ -683,45 +661,114 @@ size_t damerauLevenshteinDistance(const std::vector<uint32_t>& a, const std::vec
 
 } // namespace
 
-bool isValidSpellingTypoCorrection(const std::string& ocrWord,
-                                   const DictEntry& initialDict,
-                                   const std::string& typoOf,
-                                   const std::string& correctedWord,
-                                   const DictEntry& correctedDict) {
-    // Hard precondition 1: picked word must NOT exist in any offline dictionary
-    if (initialDict.found) return false;
-    // Hard precondition 2: corrected word MUST resolve to a real dictionary entry
-    if (!correctedDict.found) return false;
+bool shouldReplaceOcrWordWithAiWord(const std::string& ocrWord,
+                                    const DictEntry& initialDict,
+                                    const std::string& aiWord,
+                                    const std::string& aiSentence,
+                                    bool fromDirectText) {
+    std::string cleanAi = sanitizeAiWord(aiWord);
+    if (cleanAi.empty()) return false;
 
-    const std::string cleanTypo = sanitizeAiWord(typoOf);
-    const std::string cleanCorr = sanitizeAiWord(correctedWord);
-    if (cleanTypo.empty() || cleanCorr.empty()) return false;
-    if (looksLikeCodeOrSpecialToken(cleanTypo)) return false;
+    std::string cleanOcr = trimAscii(ocrWord);
+    if (cleanOcr.empty()) return true;
 
-    const bool trMode = hasTurkishSpecificChars(cleanTypo) || hasTurkishSpecificChars(cleanCorr) ||
-                        hasTurkishSpecificChars(ocrWord);
-    const std::string lowTypo = toLowerUtf8(cleanTypo, trMode);
-    const std::string lowCorr = toLowerUtf8(cleanCorr, trMode);
-    if (lowTypo == lowCorr) return false;
+    const bool trMode = hasTurkishSpecificChars(cleanAi) || hasTurkishSpecificChars(cleanOcr);
+    std::string lowAi = toLowerUtf8(cleanAi, trMode);
+    std::string lowOcr = toLowerUtf8(cleanOcr, trMode);
+    if (lowAi == lowOcr) {
+        if (initialDict.found || cleanAi == cleanOcr) return false;
+        // Preserve valid native capitalization (e.g. German nouns "Weihnachtsmarkt", proper nouns);
+        // only replace casing when OCR had garbled internal case (e.g. "protenIx" -> "Protenix")
+        // or AI restored capitalization on an all-lowercase token.
+        auto isCleanTitleCase = [](const std::string& s) {
+            bool firstUpper = false, anyLaterUpper = false;
+            size_t idx = 0;
+            for (size_t pos = 0; pos < s.size(); ++idx) {
+                uint32_t cp = decodeUtf8Codepoint(s, pos);
+                if (idx == 0) firstUpper = isUnicodeUpperCp(cp);
+                else if (isUnicodeUpperCp(cp)) anyLaterUpper = true;
+            }
+            return firstUpper && !anyLaterUpper && idx >= 2;
+        };
+        if (isCleanTitleCase(cleanOcr) && cleanAi == lowAi) return false;
+        return true;
+    }
 
-    // When OCR captured a word, `typoOf` must correspond to that picked surface word
-    const std::string cleanOcr = trimAscii(ocrWord);
-    if (!cleanOcr.empty() && toLowerUtf8(cleanOcr, trMode) != lowTypo) return false;
+    // Never allow AI to "correct" an OCR word into a garbled mojibake string (e.g. "ene" -> "eneHcbKMii").
+    if (looksLikeMojibakeToken(cleanAi)) return false;
 
-    // Tight edit-distance bound to guarantee a genuine spelling mistake rather than an unrelated substitution
-    const auto cpsA = decodeLowerCodepoints(cleanTypo, trMode);
-    const auto cpsB = decodeLowerCodepoints(cleanCorr, trMode);
-    const size_t minLen = std::min(cpsA.size(), cpsB.size());
-    const size_t maxLen = std::max(cpsA.size(), cpsB.size());
-    if (minLen < 3 || maxLen > 32) return false;
+    // Script-agnostic expansion of unspaced/provisional spans (e.g. CJK/Japanese/Thai compounds)
+    // or detachment of grammatical affixes/clitics when offline dict missed the raw token.
+    if (ai_detail::tokenHasUnspacedScript(cleanOcr) && cleanAi.find(cleanOcr) != std::string::npos) {
+        return true;
+    }
 
-    const size_t dist = damerauLevenshteinDistance(cpsA, cpsB);
-    const size_t maxDist = std::max<size_t>(1, (maxLen + 1) / 3);
-    if (dist == 0 || dist > maxDist || dist * 2 > maxLen) return false;
+    const bool relatedByContainment =
+        (lowAi.find(lowOcr) != std::string::npos || lowOcr.find(lowAi) != std::string::npos);
+    const bool unspacedProvisional =
+        ai_detail::tokenHasUnspacedScript(cleanOcr) && countUtf8Codepoints(cleanOcr) <= 2;
+
+    if (initialDict.found) {
+        if (!initialDict.lemma.empty() && toLowerUtf8(initialDict.lemma, trMode) == lowAi) return false;
+        if (ai_detail::isLemmaOfToken(lowAi, cleanOcr)) return false;
+        if (!aiSentence.empty() &&
+            ai_detail::containsWholeWordUnicode(aiSentence, cleanOcr) &&
+            !ai_detail::containsWholeWordUnicode(aiSentence, cleanAi)) {
+            return false;
+        }
+    }
+
+    // Guard against neighbor-word hijacking (e.g. hovering out-of-dictionary "gguf" / "iGluSnFR3" and VLM
+    // drifting to nearby "humming" / "injected"):
+    // 1) DirectText provides exact DOM/accessibility characters, so never swap to an unrelated word.
+    // 2) Even on pixel OCR, when the AI's own `aiSentence` confirms `cleanOcr` literally exists on screen
+    //    and `cleanAi` is another word in the sentence or orthographically distant (edit distance > 2), reject.
+    if (!relatedByContainment && !unspacedProvisional) {
+        if (fromDirectText) return false;
+        if (!aiSentence.empty() && ai_detail::containsWholeWordUnicode(aiSentence, cleanOcr)) {
+            if (ai_detail::containsWholeWordUnicode(aiSentence, cleanAi)) return false;
+            if (damerauLevenshteinDistance(decodeLowerCodepoints(cleanOcr, trMode),
+                                           decodeLowerCodepoints(cleanAi, trMode)) > 2) {
+                return false;
+            }
+        }
+    }
     return true;
 }
 
+namespace ai_detail {
+
+bool isLowercaseMatchedOnlyByAllCapsAcronym(const std::string& surfaceWord,
+                                            const DictEntry& dict) {
+    if (!dict.found || dict.headword.size() < 3 || surfaceWord.empty()) return false;
+    int hwAlpha = 0;
+    for (unsigned char c : dict.headword) {
+        if (c >= 0x80 || (c >= 'a' && c <= 'z')) return false;
+        if (c >= 'A' && c <= 'Z') ++hwAlpha;
+        else if (c != '.' && c != '-') return false;
+    }
+    if (hwAlpha < 3) return false;
+    for (unsigned char c : surfaceWord) {
+        if (c >= 'a' && c <= 'z') return true;
+    }
+    return false;
+}
+
+} // namespace ai_detail
+
 namespace {
+
+bool looksLikeCodeOrSpecialToken(const std::string& s) {
+    bool hasLower = false, hasInternalUpper = false;
+    size_t cpIdx = 0;
+    for (size_t pos = 0; pos < s.size(); ++cpIdx) {
+        uint32_t cp = decodeUtf8Codepoint(s, pos);
+        if ((cp >= '0' && cp <= '9') || cp == '_' || cp == '/' || cp == '\\' || cp == '@') return true;
+        if (cp >= 'a' && cp <= 'z') hasLower = true;
+        if (cpIdx > 0 && cp >= 'A' && cp <= 'Z') hasInternalUpper = true;
+    }
+    return hasLower && hasInternalUpper;
+}
 
 std::string matchInitialAsciiCase(const std::string& sample, const std::string& replacement) {
     if (sample.empty() || replacement.empty()) return replacement;
@@ -753,6 +800,46 @@ bool replaceWholeWordOccurrences(std::string& text, const std::string& fromWord,
 
 } // namespace
 
+bool isValidSpellingTypoCorrection(const std::string& ocrWord,
+                                   const DictEntry& initialDict,
+                                   const std::string& typoOf,
+                                   const std::string& correctedWord,
+                                   const DictEntry& correctedDict) {
+    const std::string cleanTypo = sanitizeAiWord(typoOf);
+    const std::string cleanCorr = sanitizeAiWord(correctedWord);
+    if (cleanTypo.empty() || cleanCorr.empty()) return false;
+    const std::string surface = !trimAscii(ocrWord).empty() ? trimAscii(ocrWord) : cleanTypo;
+    if (initialDict.found && !ai_detail::isLowercaseMatchedOnlyByAllCapsAcronym(surface, initialDict)) return false;
+    if (!correctedDict.found || looksLikeCodeOrSpecialToken(cleanTypo)) return false;
+
+    const bool trMode = hasTurkishSpecificChars(cleanTypo) || hasTurkishSpecificChars(cleanCorr) ||
+                        hasTurkishSpecificChars(ocrWord);
+    const std::string lowTypo = toLowerUtf8(cleanTypo, trMode);
+    const std::string lowCorr = toLowerUtf8(cleanCorr, trMode);
+    if (lowTypo == lowCorr) return false;
+
+    auto hasNonAsciiLatin = [](const std::string& s) {
+        for (size_t pos = 0; pos < s.size(); ) {
+            if (isLatinExtendedLetterCp(decodeUtf8Codepoint(s, pos))) return true;
+        }
+        return false;
+    };
+    if (hasNonAsciiLatin(cleanTypo) && !hasNonAsciiLatin(cleanCorr)) return false;
+
+    const std::string cleanOcr = trimAscii(ocrWord);
+    if (!cleanOcr.empty() && toLowerUtf8(cleanOcr, trMode) != lowTypo) return false;
+
+    const auto cpsA = decodeLowerCodepoints(cleanTypo, trMode);
+    const auto cpsB = decodeLowerCodepoints(cleanCorr, trMode);
+    const size_t minLen = std::min(cpsA.size(), cpsB.size());
+    const size_t maxLen = std::max(cpsA.size(), cpsB.size());
+    if (minLen < 3 || maxLen > 32 || (maxLen - minLen) > 2) return false;
+
+    const size_t dist = damerauLevenshteinDistance(cpsA, cpsB);
+    const size_t maxDist = std::max<size_t>(1, (maxLen + 1) / 3);
+    return dist >= 1 && dist <= maxDist && dist * 2 <= maxLen;
+}
+
 TypoResolutionResult resolveSpellingTypoCorrection(
     const std::string& inputWord,
     const DictEntry* initialDict,
@@ -766,18 +853,43 @@ TypoResolutionResult resolveSpellingTypoCorrection(
     const std::string cleanTypo = sanitizeAiWord(ioAi.typoOf);
     const std::string cleanCorr = sanitizeAiWord(ioAi.word);
     DictEntry origDict;
-    if (initialDict) {
-        origDict = *initialDict;
-    } else if (!cleanTypo.empty() && dictLookup) {
-        origDict = dictLookup(cleanTypo);
-    }
+    if (initialDict) origDict = *initialDict;
+    else if (!cleanTypo.empty() && dictLookup) origDict = dictLookup(cleanTypo);
 
     DictEntry corrDict = (!cleanCorr.empty() && dictLookup) ? dictLookup(cleanCorr) : DictEntry{};
-    if (!isValidSpellingTypoCorrection(inputWord, origDict, cleanTypo, cleanCorr, corrDict)) {
+    const bool trMode = hasTurkishSpecificChars(cleanTypo) || hasTurkishSpecificChars(cleanCorr) ||
+                        hasTurkishSpecificChars(inputWord);
+    const std::string lowLang = toLowerAscii(trimAscii(ioAi.sourceLang));
+    // Only reject English-only dict matches when the LLM explicitly identified another Latin-script
+    // language (e.g. French/Spanish/Turkish/German); allow English loanword typos inside CJK/JA/KO/AR/RU text!
+    const bool otherLatinLang =
+        (lowLang == "fr" || lowLang == "de" || lowLang == "es" || lowLang == "it" ||
+         lowLang == "pt" || lowLang == "tr" || lowLang == "nl" || lowLang == "pl" || lowLang == "vi");
+    const std::string lowDictSrc = toLowerAscii(corrDict.source);
+    const bool englishOnlyDictMatch = otherLatinLang &&
+        (lowDictSrc.empty() || lowDictSrc.find("ecdict") != std::string::npos || lowDictSrc.find("english") != std::string::npos);
+
+    const bool validTypo = !englishOnlyDictMatch &&
+        isValidSpellingTypoCorrection(inputWord, origDict, cleanTypo, cleanCorr, corrDict);
+    if (!validTypo) {
         const std::string cleanInput = trimAscii(inputWord);
-        if (!cleanInput.empty() && !cleanTypo.empty()) {
-            const bool trMode = hasTurkishSpecificChars(cleanInput) || hasTurkishSpecificChars(cleanTypo);
-            if (toLowerUtf8(cleanTypo, trMode) == toLowerUtf8(cleanInput, trMode)) {
+        if (!cleanInput.empty() && !cleanTypo.empty() &&
+            toLowerUtf8(cleanTypo, trMode) == toLowerUtf8(cleanInput, trMode)) {
+            auto hasLatinExtended = [](const std::string& s) {
+                for (size_t pos = 0; pos < s.size(); ) {
+                    if (isLatinExtendedLetterCp(decodeUtf8Codepoint(s, pos))) return true;
+                }
+                return false;
+            };
+            const std::string loIn = toLowerUtf8(cleanInput, trMode);
+            const std::string loCo = toLowerUtf8(cleanCorr, trMode);
+            const bool isOcrWordRepair = !rewriteGeneratedSentence && !origDict.found &&
+                !cleanCorr.empty() && !looksLikeMojibakeToken(cleanCorr) &&
+                ((hasLatinExtended(cleanCorr) && !hasLatinExtended(cleanInput)) ||
+                 (loIn.size() >= 3 && loCo.size() > loIn.size() && loCo.compare(0, loIn.size(), loIn) == 0) ||
+                 (!ioAi.sentence.text.empty() && ai_detail::containsWholeWordUnicode(ioAi.sentence.text, cleanCorr) &&
+                  !ai_detail::containsWholeWordUnicode(ioAi.sentence.text, cleanInput)));
+            if (!isOcrWordRepair) {
                 out.rejectedForInput = true;
                 ioAi.word = cleanInput;
             }
@@ -791,8 +903,6 @@ TypoResolutionResult resolveSpellingTypoCorrection(
     ioAi.typoOf = cleanTypo;
     corrDict.typoOriginal = cleanTypo;
 
-    // For AI-generated example sentences (Main UI word search), ensure the misspelled token
-    // never survives inside the example sentence as if it were a valid spelling.
     if (rewriteGeneratedSentence && !ioAi.sentence.text.empty()) {
         std::vector<std::pair<std::string, std::string>> oldPairs;
         if (!ioAi.alignments.empty() && !ioAi.translation.text.empty()) {

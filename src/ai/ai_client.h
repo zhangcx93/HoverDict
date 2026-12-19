@@ -24,15 +24,16 @@ HighlightedText highlightWordInSentence(const std::string& sentence,
 std::vector<WordAlignment> resolveWordAlignments(
     const HighlightedText& sentence,
     const HighlightedText& translation,
-    const std::vector<std::pair<std::string, std::string>>& rawPairs);
+    const std::vector<std::pair<std::string, std::string>>& rawPairs,
+    bool preferPhase1Highlight = true);
 
-// Enriches resolved word alignments with deterministic (<1ms) offline bilingual dictionary matching
-// for unclaimed source words and 2-word compounds whose glosses appear in unclaimed spans of `translation`.
-void augmentWordAlignmentsWithDict(
+// When `translation.highlights` is empty (e.g. Phase-1 omitted translation [[...]] markers),
+// backfills it from the resolved alignment covering `sentence.highlights[0]`. Returns true if filled.
+bool backfillTranslationHighlightFromAlignments(
     const HighlightedText& sentence,
-    const HighlightedText& translation,
-    const std::function<DictEntry(const std::string&)>& dictLookup,
-    std::vector<WordAlignment>& alignments);
+    HighlightedText& translation,
+    const std::vector<WordAlignment>& alignments,
+    std::string* ioContextMeaning = nullptr);
 
 // Strips <think>...</think> and ```json ... ``` fences and extracts the outermost JSON object string.
 std::string extractJsonFromLlmOutput(const std::string& llmText);
@@ -45,7 +46,8 @@ std::string sanitizeAiWord(const std::string& rawWord);
 bool shouldReplaceOcrWordWithAiWord(const std::string& ocrWord,
                                     const DictEntry& initialDict,
                                     const std::string& aiWord,
-                                    const std::string& aiSentence = "");
+                                    const std::string& aiSentence = "",
+                                    bool fromDirectText = false);
 
 // Strict guard for LLM-flagged spelling typos (e.g. "Juestic" -> "justice", "homeostacis" -> "homeostasis").
 // Only returns true when the input token is missing from all offline dictionaries, the corrected word
@@ -81,6 +83,13 @@ TypoResolutionResult resolveSpellingTypoCorrection(
 bool sentenceMatchesTargetLanguage(const std::string& sentence,
                                    const std::string& targetLang,
                                    const std::string& translation = "");
+
+// Returns true when `translationPlain` is untranslated or partially code-switched with leaked source-language
+// script/grammar (e.g. Japanese kana like "猫が「兽医来了，是注射」だと察した。" or Korean Hangul inside a Chinese
+// translation, CJK characters inside an English translation, or untranslated source prose).
+bool translationHasUntranslatedSourceLeak(const std::string& sourcePlain,
+                                          const std::string& translationPlain,
+                                          const std::string& targetLang);
 
 // Returns false for known text-only cloud endpoints (such as api.deepseek.com) so vision crops
 // are skipped cleanly instead of triggering HTTP 400 image rejections.
@@ -161,15 +170,13 @@ public:
                                                   const std::atomic<bool>* cancelFlag = nullptr,
                                                   const DictEntry* initialDict = nullptr);
 
-    // Phase-2 focused text-only word alignment pass (temperature=0, no image) for local models,
-    // merging model pairs through outlier guards + offline dictionary verification.
+    // Phase-2 focused text-only bidirectional word alignment pass (temperature=0, no image),
+    // universal across all language pairs.
     static bool alignSentencePair(const AppConfig& cfg,
                                   const HighlightedText& sentence,
                                   const HighlightedText& translation,
-                                  const std::function<DictEntry(const std::string&)>& dictLookup,
                                   std::vector<WordAlignment>& outAlignments,
-                                  const std::atomic<bool>* cancelFlag = nullptr,
-                                  const std::vector<WordAlignment>* precomputedDictAlignments = nullptr);
+                                  const std::atomic<bool>* cancelFlag = nullptr);
 
     // Quick connection test for Settings dialog (cooperatively cancellable).
     static bool testConnection(const std::string& endpoint,

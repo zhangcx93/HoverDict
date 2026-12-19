@@ -39,18 +39,8 @@ bool isUnspacedCjkWideCp(uint32_t cp) {
     return isCjkIdeographCp(cp) || isKanaCp(cp) || (cp >= 0xFF01 && cp <= 0xFF60);
 }
 
-bool isHebrewCp(uint32_t cp) {
-    return cp >= 0x0590 && cp <= 0x05FF;
-}
-
 bool isConnectedTopBarBrahmicCp(uint32_t cp) {
     return (cp >= 0x0900 && cp <= 0x0A7F); // Devanagari, Bengali, Gurmukhi (shirorekha/matra bar)
-}
-
-bool isIndicSpacingVowelSignCp(uint32_t cp) {
-    return (cp >= 0x093B && cp <= 0x0940) || (cp >= 0x0949 && cp <= 0x094C) || cp == 0x094E || cp == 0x094F ||
-           (cp >= 0x09BE && cp <= 0x09C0) || (cp >= 0x09C7 && cp <= 0x09CC) || cp == 0x09D7 ||
-           (cp >= 0x0A3E && cp <= 0x0A40) || (cp >= 0x0ABE && cp <= 0x0AC0) || (cp >= 0x0AC9 && cp <= 0x0ACC);
 }
 
 bool isTallOrDescenderCp(uint32_t cp) {
@@ -125,33 +115,7 @@ ScriptBucket dominantWordScriptBucket(const std::string& s) {
 }
 
 float emWidthOfCodepoint(uint32_t cp) {
-    if (isUnicodeCombiningMarkCp(cp) || isUnspacedBrahmicCombiningCp(cp)) return 0.0f;
-    if (isWhitespaceCp(cp)) return 0.38f;
-    if (isUnspacedCjkWideCp(cp) || (cp >= 0x3001 && cp <= 0x303F)) return 1.00f;
-    if (isHangulCp(cp)) return 0.94f;
-    if (cp == 'i' || cp == 'l' || cp == 'I' || cp == '1' || cp == 'j' || cp == 't' ||
-        cp == 'f' || cp == 'r' || cp == '\'' || cp == '.' || cp == ',' || cp == ':' ||
-        cp == ';' || cp == '!' || cp == '|' ||
-        (cp >= 0x00EC && cp <= 0x00EF) || cp == 0x0130 || cp == 0x0131 || cp == 0x0142 ||
-        cp == 0x0456 || cp == 0x0457 || cp == 0x0406 || cp == 0x0407 || cp == 0x0458 || cp == 0x0408 || // і ї І Ї ј Ј
-        cp == 0x03B9 || cp == 0x03AF || cp == 0x03CA || cp == 0x0390 || cp == 0x0399 || // ι ί ϊ ΐ Ι
-        cp == 0x05D9 || cp == 0x05D5 || cp == 0x05DF) { // י ו ן
-        return 0.34f;
-    }
-    if (cp == 'm' || cp == 'w' || cp == 'M' || cp == 'W' || cp == '@' || cp == '%' ||
-        cp == 0x0416 || cp == 0x0436 || cp == 0x041C || cp == 0x043C || // Ж ж М м
-        cp == 0x0424 || cp == 0x0444 || cp == 0x0428 || cp == 0x0448 || // Ф ф Ш ш
-        cp == 0x0429 || cp == 0x0449 || cp == 0x042B || cp == 0x044B || // Щ щ Ы ы
-        cp == 0x042E || cp == 0x044E || // Ю ю
-        cp == 0x03A9 || cp == 0x03C9 || cp == 0x03CE || cp == 0x03A8 || cp == 0x03C8) { // Ω ω ώ Ψ ψ
-        return 0.82f;
-    }
-    if (isArabicCp(cp)) return 0.40f;
-    if (isIndicSpacingVowelSignCp(cp)) return 0.24f;
-    if (isConnectedTopBarBrahmicCp(cp)) return 0.48f;
-    if (isUnspacedBrahmicCp(cp)) return 0.44f;
-    if (isUnicodeUpperCp(cp)) return 0.66f;
-    return 0.56f;
+    return visualEmWidthOfCp(cp);
 }
 
 std::u32string foldCompactMatchKey(const std::string& s, bool turkishMode) {
@@ -249,6 +213,7 @@ WordVisualMetrics measureWordVisualMetrics(const std::string& word) {
     WordVisualMetrics m;
     const bool trMode = hasTurkishSpecificChars(word);
     bool prevWasSpace = true;
+    bool prevWasHangul = false;
     size_t pos = 0;
     while (pos < word.size()) {
         uint32_t cp = decodeUtf8Codepoint(word, pos);
@@ -267,6 +232,7 @@ WordVisualMetrics measureWordVisualMetrics(const std::string& word) {
                 m.glyphs.push_back({ ' ', ' ', true, false, s0, m.visualEmWidth });
                 prevWasSpace = true;
             }
+            prevWasHangul = false;
             continue;
         }
         prevWasSpace = false;
@@ -274,12 +240,15 @@ WordVisualMetrics measureWordVisualMetrics(const std::string& word) {
         if (isCombining) continue;
         ++m.totalCps;
         const bool cjk = isUnspacedCjkWideCp(cp);
+        const bool hangul = !cjk && isHangulCp(cp);
         if (cjk) ++m.cjkCps;
-        else if (isHangulCp(cp)) ++m.hangulCps;
+        else if (hangul) ++m.hangulCps;
         else if (isArabicCp(cp)) ++m.arabicCps;
         else if (isUnspacedBrahmicCp(cp)) ++m.unspacedBrahmicCps;
         else if (isConnectedTopBarBrahmicCp(cp)) ++m.connectedBrahmicCps;
         if (isTallOrDescenderCp(cp)) m.hasTallOrDescenderGlyph = true;
+        if (prevWasHangul && hangul) m.visualEmWidth += 0.18f;
+        prevWasHangul = hangul;
         const float w = emWidthOfCodepoint(cp);
         const float s0 = m.visualEmWidth;
         m.visualEmWidth += w;
@@ -340,12 +309,12 @@ int snapToColValley(const std::vector<float>& colSum,
         int valleyW = 0;
         if (v <= valleyThresh) {
             int vl = x, vr = x;
-            while (vl > minX && colSum[static_cast<size_t>(vl - 1)] <= valleyThresh && (x - vl) < 4) --vl;
-            while (vr < maxX && colSum[static_cast<size_t>(vr + 1)] <= valleyThresh && (vr - x) < 4) ++vr;
-            valleyW = std::min(6, vr - vl + 1);
+            while (vl > minX && colSum[static_cast<size_t>(vl - 1)] <= valleyThresh && (x - vl) < 5) --vl;
+            while (vr < maxX && colSum[static_cast<size_t>(vr + 1)] <= valleyThresh && (vr - x) < 5) ++vr;
+            valleyW = std::min(7, vr - vl + 1);
         }
         const float distPen = static_cast<float>(std::abs(x - targetX)) * 0.08f;
-        const float gapBonus = (valleyW >= 2) ? (static_cast<float>(valleyW - 1) * 0.14f) : 0.0f;
+        const float gapBonus = (valleyW >= 2) ? (static_cast<float>(valleyW - 1) * 0.22f) : 0.0f;
         const float sc = v + distPen - gapBonus;
         if (sc < bestScore) {
             bestScore = sc;
@@ -800,6 +769,42 @@ AnchorProjection computeAnchorProjection(const WordVisualMetrics& wordMetrics,
     return proj;
 }
 
+void checkAttachedContextNeighbors(const WordLocateHint& hint,
+                                   bool& outAttachedLeftWord,
+                                   bool& outAttachedRightWord,
+                                   int* outAttachedLeftHangulCps,
+                                   int* outAttachedRightHangulCps) {
+    outAttachedLeftWord = false;
+    outAttachedRightWord = false;
+    int leftHangul = 0, rightHangul = 0;
+    if (!hint.leftContext.empty()) {
+        uint32_t lastCp = 0;
+        for (size_t pos = 0; pos < hint.leftContext.size(); ) {
+            const uint32_t cp = decodeUtf8Codepoint(hint.leftContext, pos);
+            if (isUnicodeCombiningMarkCp(cp) || isUnspacedBrahmicCombiningCp(cp)) continue;
+            lastCp = cp;
+            if (isHangulCp(cp)) ++leftHangul;
+            else leftHangul = 0;
+        }
+        outAttachedLeftWord = isMatchableWordCp(lastCp);
+    }
+    if (!hint.rightContext.empty()) {
+        size_t pos = 0;
+        const uint32_t firstCp = decodeUtf8Codepoint(hint.rightContext, pos);
+        outAttachedRightWord = isMatchableWordCp(firstCp);
+        if (isHangulCp(firstCp)) {
+            rightHangul = 1;
+            while (pos < hint.rightContext.size() && rightHangul < 6) {
+                const uint32_t cp = decodeUtf8Codepoint(hint.rightContext, pos);
+                if (isHangulCp(cp)) ++rightHangul;
+                else break;
+            }
+        }
+    }
+    if (outAttachedLeftHangulCps) *outAttachedLeftHangulCps = std::min(6, leftHangul);
+    if (outAttachedRightHangulCps) *outAttachedRightHangulCps = std::min(6, rightHangul);
+}
+
 } // namespace locator_detail
 
 float estimateWordVisualEmWidth(const std::string& word) {
@@ -854,6 +859,8 @@ void attachSentenceContextToLocateHint(const HighlightedText& sentence,
     if (sentence.text.empty() || sentence.highlights.empty()) return;
     const auto& sp = sentence.highlights[0];
     if (sp.start >= sentence.text.size() || sp.start + sp.length > sentence.text.size()) return;
+    size_t ctxStart = sp.start;
+    size_t ctxEnd = sp.start + sp.length;
     if (!targetWord.empty()) {
         const std::string hl = sentence.text.substr(sp.start, sp.length);
         const bool trMode = hasTurkishSpecificChars(hl) || hasTurkishSpecificChars(targetWord);
@@ -863,9 +870,16 @@ void attachSentenceContextToLocateHint(const HighlightedText& sentence,
             kHl.find(kW) == std::u32string::npos && kW.find(kHl) == std::u32string::npos) {
             return;
         }
+        if (hl.size() > targetWord.size()) {
+            const size_t subPos = hl.find(targetWord);
+            if (subPos != std::string::npos) {
+                ctxStart = sp.start + subPos;
+                ctxEnd = ctxStart + targetWord.size();
+            }
+        }
     }
-    hint.leftContext = sentence.text.substr(0, sp.start);
-    hint.rightContext = sentence.text.substr(sp.start + sp.length);
+    hint.leftContext = sentence.text.substr(0, ctxStart);
+    hint.rightContext = sentence.text.substr(ctxEnd);
 }
 
 } // namespace hoverdict

@@ -5,14 +5,28 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
-#include <unordered_set>
 
 namespace hoverdict::ai_detail {
+
+namespace {
+
+bool hasLetterOrDigitUtf8(const std::string& s) {
+    for (size_t pos = 0; pos < s.size(); ) {
+        const uint32_t cp = decodeUtf8Codepoint(s, pos);
+        if (isUnicodeLetterCp(cp) || isCjkIdeographCp(cp) || isKanaCp(cp) ||
+            isHangulCp(cp) || isUnspacedBrahmicCp(cp) || (cp >= '0' && cp <= '9')) {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
 
 std::string cleanAlignmentPiece(const std::string& raw) {
     if (raw.empty()) return {};
     std::string s = trimHighlightText(parseHighlightMarkers(raw).text);
-    if (s.empty() || countMeaningfulCps(s) == 0) return {};
+    if (s.empty() || countMeaningfulCps(s) == 0 || !hasLetterOrDigitUtf8(s)) return {};
     return s;
 }
 
@@ -22,17 +36,17 @@ bool isWholeSentenceBloated(const std::string& fullText, const TextSpan& sp) {
     const std::string sub = fullText.substr(sp.start, clampedLen);
     const size_t fullCps = countMeaningfulCps(fullText);
     const size_t subCps = countMeaningfulCps(sub);
-    if (subCps == 0) return true;
+    if (subCps == 0 || !hasLetterOrDigitUtf8(sub)) return true;
     if (tokenHasUnspacedScript(fullText)) {
         if (subCps <= 3) return false;
         if (fullCps >= 8 && subCps * 100 >= fullCps * 85) return true;
-        if (fullCps >= 4 && subCps >= fullCps) return true;
+        if (fullCps >= 5 && subCps >= fullCps) return true;
     } else {
         const size_t subWords = countWordTokens(sub);
         if (subWords <= 1) return false;
         const size_t fullWords = countWordTokens(fullText);
         if (fullWords >= 4 && subCps * 100 >= fullCps * 85) return true;
-        if (fullWords >= 2 && subCps >= fullCps) return true;
+        if (fullWords >= 3 && subCps >= fullCps) return true;
     }
     return false;
 }
@@ -59,33 +73,6 @@ bool gapIsOnlySpace(const std::string& text, size_t aEnd, size_t bStart) {
         if (cp != ' ' && cp != '\t' && cp != 0x00A0 && cp != 0x3000) return false;
     }
     return true;
-}
-
-bool isEnglishDictSkipStopword(const std::string& low) {
-    static const std::unordered_set<std::string> kStop = {
-        "a", "an", "the", "of", "in", "on", "at", "to", "for", "by", "with", "from", "as",
-        "is", "am", "are", "was", "were", "be", "been", "being", "it", "its", "this", "that",
-        "these", "those", "and", "or", "but", "if", "so", "than", "then", "into", "onto",
-        "off", "up", "out", "about", "has", "have", "had", "do", "does", "did",
-        "will", "would", "can", "could", "may", "might", "shall", "should", "must"
-    };
-    return kStop.find(low) != kStop.end();
-}
-
-bool isCjkSingleParticle(const std::string& s) {
-    static const std::unordered_set<std::string> kParticles = {
-        "\xE7\x9A\x84", "\xE5\x9C\xB0", "\xE5\xBE\x97", // 的 地 得
-        "\xE4\xBA\x86", "\xE7\x9D\x80", "\xE8\xBF\x87", // 了 着 过
-        "\xE9\x82\xA3", "\xE8\xBF\x99", "\xE5\x85\xB6", // 那 这 其
-        "\xE5\x90\x97", "\xE5\x91\xA2", "\xE5\x90\xA7", // 吗 呢 吧
-        "\xE5\x9C\xA8", "\xE4\xB8\x8E", "\xE5\x92\x8C", // 在 与 和
-        "\xE6\x98\xAF", "\xE4\xB9\x8B", "\xE8\x80\x8C", // 是 之 而
-        "\xE4\xBB\xA5", "\xE4\xB8\xBA", "\xE4\xBA\x8E", // 以 为 于
-        "\xE6\x8A\x8A", "\xE8\xA2\xAB", "\xE5\xB0\x86", // 把 被 将
-        "\xE4\xB8\xAD", "\xE4\xB8\x8A", "\xE4\xB8\x8B", // 中 上 下
-        "\xE4\xB8\x80", "\xE4\xB8\xAA", "\xE4\xBB\xAC"  // 一 个 们
-    };
-    return kParticles.find(s) != kParticles.end();
 }
 
 void sortAlignmentsBySourceStart(std::vector<WordAlignment>& alignments) {
@@ -126,7 +113,7 @@ std::vector<WordAlignment> mergeAlignmentLists(const std::string& sentenceText,
 
 namespace {
 
-// Splits discontinuous ellipsis pieces such as "在...中", "从……到", "both ... and", "not~at all".
+// Splits discontinuous ellipsis pieces such as "both ... and", "ne ... pas", "在...中", "not~at all".
 std::vector<std::string> splitEllipsisParts(const std::string& piece) {
     std::vector<std::string> parts;
     if (piece.empty()) return parts;
@@ -147,7 +134,7 @@ std::vector<std::string> splitEllipsisParts(const std::string& piece) {
             continue;
         }
         const uint32_t cp = decodeUtf8Codepoint(piece, pos);
-        if (cp == 0x2026) { // …
+        if (cp == 0x2026) {
             while (pos < piece.size()) {
                 size_t probe = pos;
                 if (decodeUtf8Codepoint(piece, probe) != 0x2026) break;
@@ -164,13 +151,13 @@ std::vector<std::string> splitEllipsisParts(const std::string& piece) {
     return parts;
 }
 
-// Maps CJK Traditional/Simplified variants onto exact UTF-8 byte spans in `haystack`.
-std::vector<TextSpan> findSimplifiedNormalizedCjkSpans(const std::string& haystack,
-                                                       const std::string& needle) {
+// Unicode-script equivalence fallback for Traditional/Simplified Han variants.
+std::vector<TextSpan> findHanVariantNormalizedSpans(const std::string& haystack,
+                                                    const std::string& needle) {
     std::vector<TextSpan> out;
     if (haystack.empty() || needle.empty()) return out;
 
-    auto mapCpToSimp = [](uint32_t cp) -> char32_t {
+    auto mapCp = [](uint32_t cp) -> char32_t {
         if (cp >= 0x3400 && cp <= 0x9FFF) {
             return static_cast<char32_t>(platform::toSimplifiedChineseCodepoint(cp));
         }
@@ -180,7 +167,7 @@ std::vector<TextSpan> findSimplifiedNormalizedCjkSpans(const std::string& haysta
     std::u32string normNeedle;
     for (size_t pos = 0; pos < needle.size(); ) {
         uint32_t cp = decodeUtf8Codepoint(needle, pos);
-        if (!isFlexibleSeparatorCp(cp)) normNeedle.push_back(mapCpToSimp(cp));
+        if (!isFlexibleSeparatorCp(cp)) normNeedle.push_back(mapCp(cp));
     }
     if (normNeedle.empty()) return out;
 
@@ -193,7 +180,7 @@ std::vector<TextSpan> findSimplifiedNormalizedCjkSpans(const std::string& haysta
         const size_t b0 = pos;
         uint32_t cp = decodeUtf8Codepoint(haystack, pos);
         if (isFlexibleSeparatorCp(cp)) continue;
-        normHay.push_back(mapCpToSimp(cp));
+        normHay.push_back(mapCp(cp));
         origStarts.push_back(b0);
         origEnds.push_back(pos);
     }
@@ -208,67 +195,32 @@ std::vector<TextSpan> findSimplifiedNormalizedCjkSpans(const std::string& haysta
     return out;
 }
 
-std::vector<TextSpan> findCjkTargetCandidatesWithFallback(const std::string& transText,
-                                                          const std::string& cleanT) {
+// Universal script-agnostic candidate finder: exact/flexible Unicode match first, then Han variant
+// normalization when Han characters are present, and minimal 1-char boundary trim on unspaced spans.
+std::vector<TextSpan> findTargetCandidatesUniversal(const std::string& transText,
+                                                    const std::string& cleanT) {
     auto cands = findAllFlexibleSpans(transText, cleanT);
-    if (!cands.empty() || !tokenHasCjkOrKana(cleanT)) return cands;
-
-    cands = findSimplifiedNormalizedCjkSpans(transText, cleanT);
     if (!cands.empty()) return cands;
 
-    std::string modStripped = stripTrailingCjkModifier(cleanT);
-    if (modStripped != cleanT) {
-        cands = findAllFlexibleSpans(transText, modStripped);
+    if (tokenHasCjkOrKana(cleanT)) {
+        cands = findHanVariantNormalizedSpans(transText, cleanT);
         if (!cands.empty()) return cands;
-    }
 
-    auto countCjkOrLetters = [](const std::string& s) -> size_t {
-        size_t n = 0, pos = 0;
-        while (pos < s.size()) {
-            uint32_t cp = decodeUtf8Codepoint(s, pos);
-            if (isCjkIdeographCp(cp) || isKanaCp(cp) || isUnicodeLetterCp(cp)) ++n;
-        }
-        return n;
-    };
-
-    static constexpr const char* kTrailSoft[] = {
-        "\xE7\x9A\x84", "\xE5\x9C\xB0", "\xE5\xBE\x97",
-        "\xE4\xBA\x86", "\xE7\x9D\x80", "\xE8\xBF\x87", "\xE4\xBB\xAC"
-    };
-    static constexpr const char* kTrailLoc[] = {
-        "\xE4\xB8\xAD", "\xE4\xB8\x8A", "\xE4\xB8\x8B", "\xE9\x87\x8C", "\xE5\x86\x85"
-    };
-    static constexpr const char* kLeadSoft[] = {
-        "\xE7\x9A\x84", "\xE4\xBA\x86", "\xE5\x9C\xB0", "\xE5\xBE\x97", "\xE5\x9C\xA8", "\xE4\xBA\x8E"
-    };
-
-    std::string cur = cleanT;
-    for (const char* suf : kTrailSoft) {
-        if (cur.size() > 3 && cur.compare(cur.size() - 3, 3, suf) == 0) {
-            std::string stem = cur.substr(0, cur.size() - 3);
-            if (countCjkOrLetters(stem) >= 1) {
-                cands = findAllFlexibleSpans(transText, stem);
-                if (!cands.empty()) return cands;
-                cur = std::move(stem);
-                break;
-            }
-        }
-    }
-    for (const char* suf : kTrailLoc) {
-        if (cleanT.size() >= 9 && cleanT.compare(cleanT.size() - 3, 3, suf) == 0) {
-            std::string stem = cleanT.substr(0, cleanT.size() - 3);
-            if (countCjkOrLetters(stem) >= 2) {
-                cands = findAllFlexibleSpans(transText, stem);
+        // If LLM included 1 extra trailing/leading unspaced character not matching verbatim, try trimming 1 cp
+        const size_t nCps = countUtf8Codepoints(cleanT);
+        if (nCps >= 2) {
+            size_t lastStart = cleanT.size() - 1;
+            while (lastStart > 0 && (static_cast<unsigned char>(cleanT[lastStart]) & 0xC0) == 0x80) --lastStart;
+            if (lastStart > 0) {
+                cands = findAllFlexibleSpans(transText, cleanT.substr(0, lastStart));
                 if (!cands.empty()) return cands;
             }
         }
-    }
-    for (const char* pref : kLeadSoft) {
-        if (cur.size() > 3 && cur.compare(0, 3, pref) == 0) {
-            std::string stem = cur.substr(3);
-            const size_t minRem = (std::strcmp(pref, "\xE5\x9C\xA8") == 0 || std::strcmp(pref, "\xE4\xBA\x8E") == 0) ? 2 : 1;
-            if (countCjkOrLetters(stem) >= minRem) {
-                cands = findAllFlexibleSpans(transText, stem);
+        if (nCps >= 3) {
+            size_t firstEnd = 0;
+            (void)decodeUtf8Codepoint(cleanT, firstEnd);
+            if (firstEnd < cleanT.size()) {
+                cands = findAllFlexibleSpans(transText, cleanT.substr(firstEnd));
                 if (!cands.empty()) return cands;
             }
         }
@@ -289,8 +241,11 @@ std::vector<TextSpan> subtractClaimedBytesUtf8(const std::string& text,
         if (runStart == std::string::npos || runEnd <= runStart) return;
         size_t ts = runStart, te = runEnd;
         trimHighlightSpanBounds(text, ts, te);
-        if (te > ts && countMeaningfulCps(text.substr(ts, te - ts)) >= 1) {
-            out.push_back({ ts, te - ts });
+        if (te > ts) {
+            const std::string sub = text.substr(ts, te - ts);
+            if (countMeaningfulCps(sub) >= 1 && hasLetterOrDigitUtf8(sub)) {
+                out.push_back({ ts, te - ts });
+            }
         }
         runStart = std::string::npos;
     };
@@ -321,9 +276,9 @@ bool trySplitDiscontinuousInText(const std::string& haystack,
 
     auto findOrderedPairGap = [&](const std::string& left, const std::string& right,
                                   size_t maxGapBytes, size_t& outBestGap) -> bool {
-        auto lSpans = findCjkTargetCandidatesWithFallback(haystack, left);
+        auto lSpans = findTargetCandidatesUniversal(haystack, left);
         if (lSpans.empty()) return false;
-        auto rSpans = findCjkTargetCandidatesWithFallback(haystack, right);
+        auto rSpans = findTargetCandidatesUniversal(haystack, right);
         if (rSpans.empty()) return false;
         bool found = false;
         size_t bestGap = static_cast<size_t>(-1);
@@ -339,7 +294,7 @@ bool trySplitDiscontinuousInText(const std::string& haystack,
         return found;
     };
 
-    if (tokenHasCjkOrKana(piece)) {
+    if (tokenHasUnspacedScript(piece)) {
         std::vector<size_t> cpBounds{ 0 };
         for (size_t pos = 0; pos < piece.size(); ) {
             (void)decodeUtf8Codepoint(piece, pos);
@@ -433,22 +388,30 @@ void normalizeAndCoalesceSpans(const std::string& text, std::vector<TextSpan>& s
     spans = std::move(merged);
 }
 
+// Language-agnostic ratio guard: rejects mapping a single word to a whole clause or bundling an entire
+// multi-word clause onto a tiny fragment, without hardcoding any language's articles or particles.
 bool isAlignmentPairOutlier(const std::string& cleanS,
                             const std::string& cleanT,
                             size_t sentLen,
                             size_t trLen) {
-    const size_t sWords = countWordTokens(cleanS);
-    const size_t tCps = countMeaningfulCps(cleanT);
-    const bool tHasCjk = tokenHasUnspacedScript(cleanT);
+    if (!hasLetterOrDigitUtf8(cleanS) || !hasLetterOrDigitUtf8(cleanT)) return true;
 
-    if (sWords == 1 && !tokenHasUnspacedScript(cleanS)) {
-        std::string lowS = toLowerAscii(cleanS);
-        if ((lowS == "a" || lowS == "an" || lowS == "the") && tHasCjk && tCps >= 3) return true;
-        if (lowS.size() >= 5 && !isEnglishDictSkipStopword(lowS) && tHasCjk && tCps == 1 && isCjkSingleParticle(cleanT)) return true;
-        if (tHasCjk && tCps >= 8 && trLen >= 24 && cleanT.size() * 10 >= trLen * 3) return true;
-        if (!tHasCjk && countWordTokens(cleanT) >= 5 && trLen >= 24 && cleanT.size() * 10 >= trLen * 3) return true;
+    const size_t sWords = countWordTokens(cleanS);
+    const size_t tWords = countWordTokens(cleanT);
+    const size_t sCps = countMeaningfulCps(cleanS);
+    const size_t tCps = countMeaningfulCps(cleanT);
+    const bool sUnspaced = tokenHasUnspacedScript(cleanS);
+    const bool tUnspaced = tokenHasUnspacedScript(cleanT);
+
+    if (sWords == 1 && !sUnspaced) {
+        if (tUnspaced && tCps >= 9 && trLen >= 28 && cleanT.size() * 10 >= trLen * 35 / 10) return true;
+        if (!tUnspaced && tWords >= 6 && trLen >= 28 && cleanT.size() * 10 >= trLen * 35 / 10) return true;
     }
-    return sWords >= 5 && sentLen >= 32 && cleanS.size() * 10 >= sentLen * 4 && !tHasCjk;
+    // Reject giant multi-word clause chunks regardless of whether the target script uses spaces.
+    if (!sUnspaced && sWords >= 4 && sentLen >= 24) return true;
+    if (sUnspaced && sCps >= 10 && sentLen >= 48 && cleanS.size() * 10 >= sentLen * 4) return true;
+    if (!tUnspaced && tWords >= 5 && trLen >= 36 && cleanT.size() * 10 >= trLen * 4) return true;
+    return false;
 }
 
 } // namespace
@@ -456,52 +419,89 @@ bool isAlignmentPairOutlier(const std::string& cleanS,
 
 namespace hoverdict {
 
+bool backfillTranslationHighlightFromAlignments(
+    const HighlightedText& sentence,
+    HighlightedText& translation,
+    const std::vector<WordAlignment>& alignments,
+    std::string* ioContextMeaning) {
+    bool filledHl = false;
+    if (!sentence.text.empty() && !translation.text.empty() &&
+        !sentence.highlights.empty() && translation.highlights.empty() && !alignments.empty()) {
+        const TextSpan& selSrc = sentence.highlights[0];
+        if (selSrc.length > 0) {
+            int bestIdx = -1;
+            size_t bestOv = 0;
+            size_t bestSpanLen = static_cast<size_t>(-1);
+            for (size_t i = 0; i < alignments.size(); ++i) {
+                if (alignments[i].translationSpans.empty()) continue;
+                for (const auto& sp : alignments[i].sourceSpans) {
+                    const size_t ov = ai_detail::spanOverlapBytes(sp, selSrc);
+                    if (ov > 0 && (ov > bestOv || (ov == bestOv && sp.length < bestSpanLen))) {
+                        bestOv = ov;
+                        bestSpanLen = sp.length;
+                        bestIdx = static_cast<int>(i);
+                    }
+                }
+            }
+            if (bestIdx >= 0) {
+                translation.highlights = alignments[static_cast<size_t>(bestIdx)].translationSpans;
+                filledHl = !translation.highlights.empty();
+            }
+        }
+    }
+    if (ioContextMeaning && ioContextMeaning->empty() && !translation.highlights.empty()) {
+        const auto& sp = translation.highlights[0];
+        if (sp.start + sp.length <= translation.text.size()) {
+            *ioContextMeaning = trimAscii(translation.text.substr(sp.start, sp.length));
+        }
+    }
+    return filledHl;
+}
+
 std::vector<WordAlignment> resolveWordAlignments(
     const HighlightedText& sentence,
     const HighlightedText& translation,
-    const std::vector<std::pair<std::string, std::string>>& rawPairs) {
+    const std::vector<std::pair<std::string, std::string>>& rawPairs,
+    bool preferPhase1Highlight) {
     using namespace ai_detail;
     std::vector<WordAlignment> out;
     if (sentence.text.empty() || translation.text.empty()) return out;
 
-    // 0) Pre-clean & expand discontinuous ellipsis pairs
-    auto splitSideParts = [](const std::string& haystack, const std::string& piece, bool useCjkFallback) {
-        std::vector<std::string> parts{ piece };
-        const bool found = useCjkFallback
-            ? !findCjkTargetCandidatesWithFallback(haystack, piece).empty()
-            : !findAllFlexibleSpans(haystack, piece).empty();
-        if (!found) {
-            auto sp = splitEllipsisParts(piece);
-            if (sp.size() >= 2) parts = std::move(sp);
-            else {
-                std::vector<std::string> disc;
-                if (trySplitDiscontinuousInText(haystack, piece, disc)) parts = std::move(disc);
-            }
-        }
-        return parts;
+    // 0) Expand discontinuous ellipsis tokens ("both...and", "在...中", etc.) into separate sub-pairs
+    struct ExpandedPair {
+        std::string s;
+        std::string t;
+        int originGroup = -1;
     };
-
-    std::vector<std::pair<std::string, std::string>> expandedPairs;
+    std::vector<ExpandedPair> expandedPairs;
     expandedPairs.reserve(rawPairs.size() + 4);
+    int nextOriginGroup = 0;
     for (const auto& kv : rawPairs) {
-        std::string cleanS = cleanAlignmentPiece(kv.first);
-        std::string cleanT = cleanAlignmentPiece(kv.second);
-        if (cleanS.empty() || cleanT.empty()) continue;
+        auto sParts = splitEllipsisParts(kv.first);
+        auto tParts = splitEllipsisParts(kv.second);
+        if (sParts.empty() || tParts.empty()) continue;
 
-        auto sParts = splitSideParts(sentence.text, cleanS, false);
-        auto tParts = splitSideParts(translation.text, cleanT, true);
+        if (tParts.size() == 1 && findTargetCandidatesUniversal(translation.text, tParts[0]).empty()) {
+            std::vector<std::string> splitT;
+            if (trySplitDiscontinuousInText(translation.text, tParts[0], splitT)) tParts = std::move(splitT);
+        }
+        if (sParts.size() == 1 && findAllFlexibleSpans(sentence.text, sParts[0]).empty()) {
+            std::vector<std::string> splitS;
+            if (trySplitDiscontinuousInText(sentence.text, sParts[0], splitS)) sParts = std::move(splitS);
+        }
 
+        const int grp = nextOriginGroup++;
         if (sParts.size() == 1 && tParts.size() == 1) {
-            expandedPairs.emplace_back(std::move(sParts[0]), std::move(tParts[0]));
+            expandedPairs.push_back({ std::move(sParts[0]), std::move(tParts[0]), grp });
         } else if (sParts.size() == tParts.size()) {
-            for (size_t k = 0; k < sParts.size(); ++k) expandedPairs.emplace_back(sParts[k], tParts[k]);
+            for (size_t k = 0; k < sParts.size(); ++k) expandedPairs.push_back({ sParts[k], tParts[k], grp });
         } else if (sParts.size() == 1) {
-            for (const auto& tp : tParts) expandedPairs.emplace_back(sParts[0], tp);
+            for (const auto& tp : tParts) expandedPairs.push_back({ sParts[0], tp, grp });
         } else if (tParts.size() == 1) {
-            for (const auto& sp : sParts) expandedPairs.emplace_back(sp, tParts[0]);
+            for (const auto& sp : sParts) expandedPairs.push_back({ sp, tParts[0], grp });
         } else {
-            for (const auto& tp : tParts) expandedPairs.emplace_back(sParts[0], tp);
-            for (size_t k = 1; k < sParts.size(); ++k) expandedPairs.emplace_back(sParts[k], tParts[0]);
+            for (const auto& tp : tParts) expandedPairs.push_back({ sParts[0], tp, grp });
+            for (size_t k = 1; k < sParts.size(); ++k) expandedPairs.push_back({ sParts[k], tParts[0], grp });
         }
     }
 
@@ -511,6 +511,7 @@ std::vector<WordAlignment> resolveWordAlignments(
         std::vector<TextSpan> tgtCands;
         bool hasTgt = false;
         std::vector<TextSpan> tgtSpans;
+        int originGroup = -1;
     };
 
     // 1) Resolve source spans monotonically left-to-right
@@ -521,8 +522,8 @@ std::vector<WordAlignment> resolveWordAlignments(
     size_t srcCursor = 0;
 
     for (const auto& kv : expandedPairs) {
-        const std::string& cleanS = kv.first;
-        const std::string& cleanT = kv.second;
+        const std::string& cleanS = kv.s;
+        const std::string& cleanT = kv.t;
         if (isAlignmentPairOutlier(cleanS, cleanT, sentence.text.size(), translation.text.size())) continue;
 
         auto allSrc = findAllFlexibleSpans(sentence.text, cleanS);
@@ -575,7 +576,7 @@ std::vector<WordAlignment> resolveWordAlignments(
         }
         if (!foundSrc) continue;
 
-        auto tgtCands = findCjkTargetCandidatesWithFallback(translation.text, cleanT);
+        auto tgtCands = findTargetCandidatesUniversal(translation.text, cleanT);
         std::vector<TextSpan> validTgt;
         validTgt.reserve(tgtCands.size());
         for (const auto& sp : tgtCands) {
@@ -583,7 +584,7 @@ std::vector<WordAlignment> resolveWordAlignments(
         }
         if (validTgt.empty()) continue;
 
-        items.push_back({ chosenSrc, cleanT, std::move(validTgt), false, {} });
+        items.push_back({ chosenSrc, cleanT, std::move(validTgt), false, {}, kv.originGroup });
     }
 
     std::stable_sort(items.begin(), items.end(), [](const ProvisionalItem& a, const ProvisionalItem& b) {
@@ -624,7 +625,7 @@ std::vector<WordAlignment> resolveWordAlignments(
                     break;
                 }
             }
-            if (!locked && ov * 2 >= selSrc.length &&
+            if (!locked && preferPhase1Highlight && ov * 2 >= selSrc.length &&
                 std::abs(static_cast<int>(items[i].srcSpan.length) - static_cast<int>(selSrc.length)) <= 3 &&
                 !isSpanClaimed(tgtClaimed, selTgt)) {
                 lockTarget(i, selTgt);
@@ -709,11 +710,37 @@ std::vector<WordAlignment> resolveWordAlignments(
         }
     }
 
-    // 3) Build output alignments, merging pairs sharing identical source or target span
+    // 3) Build output alignments:
+    //    - Always merge pairs sharing the identical source span (e.g. 1-to-2 split target frames like "amidst" -> "在"..."中").
+    //    - Merge pairs sharing the identical target span ONLY when they came from the same expanded discontinuous source pair
+    //      (e.g. "was|discovered" -> "被发现了") OR when their source spans are immediately adjacent and stay concise
+    //      (e.g. "She" + "remained" -> "kaldı"), never gluing distant unrelated words across the sentence.
     auto addUniqueSpan = [](std::vector<TextSpan>& vec, const TextSpan& sp) {
         for (const auto& existing : vec) if (spansEqual(existing, sp)) return;
         vec.push_back(sp);
     };
+    auto canMergeAdjacentSrc = [&](const std::vector<TextSpan>& existing, const TextSpan& cand) -> bool {
+        bool touches = false;
+        size_t minS = cand.start, maxE = cand.start + cand.length;
+        for (const auto& sp : existing) {
+            minS = std::min(minS, sp.start);
+            maxE = std::max(maxE, sp.start + sp.length);
+            const size_t spEnd = sp.start + sp.length;
+            const size_t cEnd = cand.start + cand.length;
+            if ((cand.start >= spEnd && gapIsOnlySpace(sentence.text, spEnd, cand.start)) ||
+                (sp.start >= cEnd && gapIsOnlySpace(sentence.text, cEnd, sp.start)) ||
+                spanOverlapBytes(sp, cand) > 0) {
+                touches = true;
+            }
+        }
+        if (!touches || maxE <= minS || maxE > sentence.text.size()) return false;
+        const std::string combined = sentence.text.substr(minS, maxE - minS);
+        return tokenHasUnspacedScript(combined)
+            ? (countMeaningfulCps(combined) <= 6)
+            : (countWordTokens(combined) <= 3);
+    };
+    std::vector<int> outOriginGroup;
+    outOriginGroup.reserve(items.size());
     for (const auto& it : items) {
         if (!it.hasTgt || it.tgtSpans.empty()) continue;
         int mergeIdx = -1;
@@ -725,13 +752,17 @@ std::vector<WordAlignment> resolveWordAlignments(
                     if (spansEqual(sp, it.tgtSpans[0])) { sharesTgt = true; break; }
                 }
             }
-            if (sharesSrc || sharesTgt) { mergeIdx = static_cast<int>(k); break; }
+            const bool allowedTgtMerge = sharesTgt &&
+                ((it.originGroup >= 0 && outOriginGroup[k] == it.originGroup) ||
+                 canMergeAdjacentSrc(out[k].sourceSpans, it.srcSpan));
+            if (sharesSrc || allowedTgtMerge) { mergeIdx = static_cast<int>(k); break; }
         }
         if (mergeIdx >= 0) {
             addUniqueSpan(out[mergeIdx].sourceSpans, it.srcSpan);
             for (const auto& tsp : it.tgtSpans) addUniqueSpan(out[mergeIdx].translationSpans, tsp);
         } else {
             out.push_back(WordAlignment{ { it.srcSpan }, it.tgtSpans });
+            outOriginGroup.push_back(it.originGroup);
         }
     }
 
@@ -740,7 +771,7 @@ std::vector<WordAlignment> resolveWordAlignments(
         normalizeAndCoalesceSpans(translation.text, a.translationSpans);
     }
 
-    // 3.5) Deterministic gap recovery for preserved verbatim tokens (numbers, acronyms, code IDs, proper nouns)
+    // 3.5) Deterministic recovery for preserved verbatim tokens (numbers, acronyms, code IDs, @handles, #tags)
     {
         std::vector<uint8_t> finalSrcClaimed(sentence.text.size(), 0);
         std::vector<uint8_t> finalTgtClaimed(translation.text.size(), 0);
@@ -794,131 +825,9 @@ std::vector<WordAlignment> resolveWordAlignments(
             markSpanClaimed(finalTgtClaimed, validUnclaimed[bestIdx]);
             out.push_back(WordAlignment{ { srcSp }, { validUnclaimed[bestIdx] } });
         }
-
-        // 3.6) Deterministic gap recovery for unclaimed spatial/temporal prepositions adjacent to
-        //      their already-aligned CJK object (e.g. "during [the] Edo period" <-> "在[江户时期]").
-        if (!isCjkDominantUtf8(sentence.text) && tokenHasCjkOrKana(translation.text) && !out.empty()) {
-            struct PrepRule {
-                const char* prep;
-                const char* prefixes[5];
-                const char* suffixes[5];
-            };
-            static constexpr PrepRule kPrepRules[] = {
-                { "during",     { "\xE5\x9C\xA8", "\xE4\xBA\x8E", nullptr, nullptr, nullptr },
-                                { "\xE6\x9C\x9F\xE9\x97\xB4", "\xE4\xB9\x8B\xE4\xB8\xAD", "\xE4\xB8\xAD", "\xE9\x87\x8C", nullptr } },
-                { "in",         { "\xE5\x9C\xA8", "\xE4\xBA\x8E", nullptr, nullptr, nullptr },
-                                { "\xE4\xB9\x8B\xE4\xB8\xAD", "\xE4\xB8\xAD", "\xE5\x86\x85", "\xE9\x87\x8C", "\xE6\x9C\x9F\xE9\x97\xB4" } },
-                { "within",     { "\xE5\x9C\xA8", "\xE4\xBA\x8E", nullptr, nullptr, nullptr },
-                                { "\xE4\xB9\x8B\xE5\x86\x85", "\xE5\x86\x85", "\xE4\xB8\xAD", nullptr, nullptr } },
-                { "at",         { "\xE5\x9C\xA8", "\xE4\xBA\x8E", nullptr, nullptr, nullptr },
-                                { "\xE5\xA4\x84", "\xE6\x97\xB6", nullptr, nullptr, nullptr } },
-                { "on",         { "\xE5\x9C\xA8", "\xE4\xBA\x8E", nullptr, nullptr, nullptr },
-                                { "\xE4\xB9\x8B\xE4\xB8\x8A", "\xE4\xB8\x8A", nullptr, nullptr, nullptr } },
-                { "across",     { "\xE9\x81\x8D\xE5\xB8\x83", "\xE6\xA8\xAA\xE8\xB7\xA8", "\xE8\xB7\xA8\xE8\xB6\x8A", "\xE6\xB6\xB5\xE7\x9B\x96", "\xE5\x9C\xA8" },
-                                { "\xE5\x90\x84\xE5\x9C\xB0", "\xE5\x85\xA8\xE5\xA2\x83", nullptr, nullptr, nullptr } },
-                { "throughout", { "\xE8\xB4\xAF\xE7\xA9\xBF", "\xE9\x81\x8D\xE5\xB8\x83", "\xE5\x9C\xA8", nullptr, nullptr },
-                                { "\xE5\x90\x84\xE5\x9C\xB0", "\xE6\x9C\x9F\xE9\x97\xB4", "\xE4\xB8\xAD", nullptr, nullptr } },
-                { "among",      { "\xE5\x9C\xA8", nullptr, nullptr, nullptr, nullptr },
-                                { "\xE4\xB9\x8B\xE4\xB8\xAD", "\xE4\xB8\xAD", "\xE4\xB9\x8B\xE9\x97\xB4", nullptr, nullptr } },
-                { "between",    { "\xE5\x9C\xA8", nullptr, nullptr, nullptr, nullptr },
-                                { "\xE4\xB9\x8B\xE9\x97\xB4", "\xE9\x97\xB4", nullptr, nullptr, nullptr } },
-                { "before",     { "\xE5\x9C\xA8", nullptr, nullptr, nullptr, nullptr },
-                                { "\xE4\xB9\x8B\xE5\x89\x8D", "\xE5\x89\x8D", nullptr, nullptr, nullptr } },
-                { "after",      { "\xE5\x9C\xA8", nullptr, nullptr, nullptr, nullptr },
-                                { "\xE4\xB9\x8B\xE5\x90\x8E", "\xE5\x90\x8E", nullptr, nullptr, nullptr } },
-                { "under",      { "\xE5\x9C\xA8", nullptr, nullptr, nullptr, nullptr },
-                                { "\xE4\xB9\x8B\xE4\xB8\x8B", "\xE4\xB8\x8B", nullptr, nullptr, nullptr } },
-            };
-            auto findPrepRule = [&](const std::string& low) -> const PrepRule* {
-                for (const auto& r : kPrepRules) if (low == r.prep) return &r;
-                return nullptr;
-            };
-
-            struct SrcTok { TextSpan sp; std::string low; };
-            std::vector<SrcTok> toks;
-            for (size_t i = 0; i < sentence.text.size(); ) {
-                unsigned char c = static_cast<unsigned char>(sentence.text[i]);
-                if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))) { ++i; continue; }
-                size_t s = i;
-                while (i < sentence.text.size() &&
-                       ((sentence.text[i] >= 'A' && sentence.text[i] <= 'Z') ||
-                        (sentence.text[i] >= 'a' && sentence.text[i] <= 'z') ||
-                        sentence.text[i] == '-' || sentence.text[i] == '\'')) ++i;
-                toks.push_back({ { s, i - s }, toLowerAscii(sentence.text.substr(s, i - s)) });
-            }
-
-            auto hasClauseBreakBetween = [&](size_t aEnd, size_t bStart) {
-                for (size_t k = aEnd; k < bStart && k < sentence.text.size(); ++k) {
-                    char ch = sentence.text[k];
-                    if (ch == ',' || ch == '.' || ch == ';' || ch == ':' || ch == '!' || ch == '?') return true;
-                }
-                return false;
-            };
-
-            for (size_t ti = 0; ti < toks.size(); ++ti) {
-                if (isSpanClaimed(finalSrcClaimed, toks[ti].sp)) continue;
-                const PrepRule* rule = findPrepRule(toks[ti].low);
-                if (!rule) continue;
-
-                // Collect target byte range of the preposition's immediate object noun phrase (next 1-3 tokens)
-                size_t objMin = translation.text.size(), objMax = 0;
-                int objMatched = 0;
-                for (size_t nj = ti + 1; nj < toks.size() && nj <= ti + 4 && objMatched < 3; ++nj) {
-                    if (hasClauseBreakBetween(toks[nj - 1].sp.start + toks[nj - 1].sp.length, toks[nj].sp.start)) break;
-                    if (toks[nj].low == "the" || toks[nj].low == "a" || toks[nj].low == "an") continue;
-                    bool foundObj = false;
-                    for (const auto& a : out) {
-                        bool srcHit = false;
-                        for (const auto& ssp : a.sourceSpans) {
-                            if (spanOverlapBytes(ssp, toks[nj].sp) * 2 >= toks[nj].sp.length) { srcHit = true; break; }
-                        }
-                        if (!srcHit) continue;
-                        for (const auto& tsp : a.translationSpans) {
-                            if (tsp.start + tsp.length <= translation.text.size()) {
-                                objMin = std::min(objMin, tsp.start);
-                                objMax = std::max(objMax, tsp.start + tsp.length);
-                                foundObj = true;
-                            }
-                        }
-                    }
-                    if (foundObj) ++objMatched;
-                    else if (objMatched > 0) break;
-                }
-                if (objMatched == 0 || objMin >= objMax) continue;
-
-                std::vector<TextSpan> matchedMarkers;
-                for (const char* pfx : rule->prefixes) {
-                    if (!pfx) break;
-                    size_t plen = std::strlen(pfx);
-                    if (objMin >= plen && translation.text.compare(objMin - plen, plen, pfx) == 0) {
-                        TextSpan sp{ objMin - plen, plen };
-                        if (!isSpanClaimed(finalTgtClaimed, sp)) {
-                            matchedMarkers.push_back(sp);
-                            break;
-                        }
-                    }
-                }
-                for (const char* sfx : rule->suffixes) {
-                    if (!sfx) break;
-                    size_t slen = std::strlen(sfx);
-                    if (objMax + slen <= translation.text.size() && translation.text.compare(objMax, slen, sfx) == 0) {
-                        TextSpan sp{ objMax, slen };
-                        if (!isSpanClaimed(finalTgtClaimed, sp)) {
-                            matchedMarkers.push_back(sp);
-                            break;
-                        }
-                    }
-                }
-                if (!matchedMarkers.empty()) {
-                    markSpanClaimed(finalSrcClaimed, toks[ti].sp);
-                    for (const auto& msp : matchedMarkers) markSpanClaimed(finalTgtClaimed, msp);
-                    out.push_back(WordAlignment{ { toks[ti].sp }, std::move(matchedMarkers) });
-                }
-            }
-        }
     }
 
-    // 4) Guarantee default selected word is present and consistent with reconciled highlights
+    // 4) Ensure default selected word has an alignment entry
     if (hasSelectedPair) {
         int coveredIdx = -1;
         size_t bestOv = 0;
@@ -930,7 +839,7 @@ std::vector<WordAlignment> resolveWordAlignments(
         }
         if (coveredIdx < 0) {
             out.push_back(WordAlignment{ sentence.highlights, translation.highlights });
-        } else {
+        } else if (preferPhase1Highlight) {
             auto& entry = out[coveredIdx];
             bool tgtOverlaps = false;
             for (const auto& sp : entry.translationSpans) {

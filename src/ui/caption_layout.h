@@ -72,6 +72,7 @@ struct CaptionChromeLayout {
     RectF modeBilingualDip{};
     RectF transparentBtnDip{}; // Toggle fully transparent native-subtitle overlay mode
     RectF lockBtnDip{};
+    RectF minimizeBtnDip{};
     RectF closeBtnDip{};
     RectF unlockPillDip{};       // Compact top-right pill active when Click-Through Lock is ON
     RectF unlockRevealZoneDip{}; // Generous top-right hover zone that reveals unlockPillDip
@@ -90,6 +91,7 @@ enum class CaptionControlHit : uint8_t {
     ModeBilingual,
     TransparentToggle,
     LockToggle,
+    MinimizeButton,
     CloseButton,
     JumpLivePill
 };

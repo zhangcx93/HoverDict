@@ -6,28 +6,11 @@
 
 namespace hoverdict::ai_detail {
 
-std::string stripTrailingCjkModifier(const std::string& s) {
-    if (s.size() < 9) return s;
-    static constexpr const char* kSuffixes[] = { "\xE7\x9A\x84", "\xE5\x9C\xB0", "\xE5\xBE\x97" };
-    for (const char* suf : kSuffixes) {
-        if (s.compare(s.size() - 3, 3, suf) == 0) {
-            std::string stem = s.substr(0, s.size() - 3);
-            size_t pos = 0, cjk = 0;
-            while (pos < stem.size()) {
-                uint32_t cp = decodeUtf8Codepoint(stem, pos);
-                if (isCjkIdeographCp(cp) || isKanaCp(cp) || isUnicodeLetterCp(cp)) ++cjk;
-            }
-            if (cjk >= 2) return stem;
-        }
-    }
-    return s;
-}
-
 std::string stripLeadingPosPrefix(std::string s, bool knownPosOnly) {
     s = trimAscii(s);
     if (knownPosOnly) {
         static constexpr const char* kPos[] = {
-            "n.", "v.", "vt.", "vi.", "adj.", "adv.", "prep.", "conj.", "pron.", "a.", "num.", "int."
+            "n.", "v.", "vt.", "vi.", "adj.", "adv.", "prep.", "conj.", "pron.", "a.", "num.", "int.", "phr."
         };
         std::string low = toLowerAscii(s);
         for (const char* p : kPos) {
@@ -72,11 +55,16 @@ std::string stripLeadingPosPrefix(std::string s, bool knownPosOnly) {
 
 namespace {
 
+bool tokenHasEastAsianSyllabicScript(const std::string& s) {
+    return tokenHasCjkOrKana(s) || countScriptsUtf8(s).hangul > 0;
+}
+
+// Extracts concise candidate glosses from `contextMeaning` before any explanatory parenthetical note,
+// using script-agnostic delimiter splitting and compact length bounds (zero language-specific word lists).
 std::vector<std::string> extractPrimaryGlosses(const std::string& contextMeaning) {
-    std::vector<std::string> exacts, stems;
+    std::vector<std::string> exacts, trimmedVariants;
     if (contextMeaning.empty()) return exacts;
 
-    // Truncate before explanatory parenthetical notes '(' / '（' / '—'
     size_t headEnd = contextMeaning.size();
     for (size_t pos = 0; pos < contextMeaning.size(); ) {
         const size_t b0 = pos;
@@ -89,21 +77,12 @@ std::vector<std::string> extractPrimaryGlosses(const std::string& contextMeaning
     std::string head = trimAscii(contextMeaning.substr(0, headEnd));
     if (head.empty()) return exacts;
 
-    auto isCommonStopWord = [](const std::string& low) -> bool {
-        static constexpr const char* kStop[] = {
-            "the", "and", "for", "with", "from", "that", "this", "are", "was", "were",
-            "has", "have", "had", "not", "into", "onto", "over", "under", "can", "will"
-        };
-        for (const char* sw : kStop) if (low == sw) return true;
-        return false;
-    };
-
     std::vector<std::string> seenKeys;
-    auto addGloss = [&](std::string tok, bool isStem) {
+    auto addGloss = [&](std::string tok, bool isVariant) {
         tok = trimHighlightText(stripLeadingPosPrefix(tok, /*knownPosOnly=*/true));
         if (tok.empty()) return;
 
-        if (tokenHasCjkOrKana(tok)) {
+        if (tokenHasEastAsianSyllabicScript(tok)) {
             size_t cps = countMeaningfulCps(tok);
             if (cps < 2 || cps > 12) return;
         } else {
@@ -111,13 +90,13 @@ std::vector<std::string> extractPrimaryGlosses(const std::string& contextMeaning
             if (wcnt == 0 || wcnt > 4) return;
             size_t letters = 0, p = 0;
             while (p < tok.size()) if (isUnicodeLetterCp(decodeUtf8Codepoint(tok, p))) ++letters;
-            if (letters < 3 || (wcnt == 1 && isCommonStopWord(toLowerAscii(tok)))) return;
+            if (letters < 3) return;
         }
 
         std::string key = buildCompactNormalizedKey(tok, false);
         if (key.empty() || std::find(seenKeys.begin(), seenKeys.end(), key) != seenKeys.end()) return;
         seenKeys.push_back(std::move(key));
-        (isStem ? stems : exacts).push_back(std::move(tok));
+        (isVariant ? trimmedVariants : exacts).push_back(std::move(tok));
     };
 
     std::string cur;
@@ -127,10 +106,13 @@ std::vector<std::string> extractPrimaryGlosses(const std::string& contextMeaning
         cur.clear();
         if (piece.empty()) return;
         addGloss(piece, false);
-        if (tokenHasCjkOrKana(piece)) {
-            std::string base = stripLeadingPosPrefix(piece, /*knownPosOnly=*/true);
-            std::string stripped = stripTrailingCjkModifier(base);
-            if (stripped != base) addGloss(stripped, true);
+        // For unspaced scripts, also allow a 1-character shorter stem variant so an adjective/adverb gloss
+        // still matches a bare stem inside the translation without hardcoding per-language modifier chars.
+        std::string base = trimHighlightText(stripLeadingPosPrefix(piece, /*knownPosOnly=*/true));
+        if (tokenHasCjkOrKana(base) && countUtf8Codepoints(base) >= 3) {
+            size_t lastCpStart = base.size() - 1;
+            while (lastCpStart > 0 && (static_cast<unsigned char>(base[lastCpStart]) & 0xC0) == 0x80) --lastCpStart;
+            if (lastCpStart > 0) addGloss(base.substr(0, lastCpStart), true);
         }
     };
 
@@ -146,35 +128,37 @@ std::vector<std::string> extractPrimaryGlosses(const std::string& contextMeaning
     }
     flushCur();
 
-    exacts.insert(exacts.end(), std::make_move_iterator(stems.begin()), std::make_move_iterator(stems.end()));
+    exacts.insert(exacts.end(), std::make_move_iterator(trimmedVariants.begin()),
+                  std::make_move_iterator(trimmedVariants.end()));
     return exacts;
 }
 
 bool isHighlightSupportedByGlosses(const std::string& hlText,
                                    const std::vector<std::string>& primaryGlosses,
                                    const std::string& sourceWord) {
-    std::string hlKey = buildCompactNormalizedKey(hlText, true);
+    std::string hlKey = buildCompactNormalizedKey(hlText, false);
     if (hlKey.empty()) return false;
 
     if (!sourceWord.empty()) {
-        std::string swKey = buildCompactNormalizedKey(sourceWord, true);
+        std::string swKey = buildCompactNormalizedKey(sourceWord, false);
         if (!swKey.empty() && (hlKey == swKey || isLemmaOfToken(swKey, hlKey) || isLemmaOfToken(hlKey, swKey))) {
             return true;
         }
     }
 
-    const bool hlIsCjk = tokenHasCjkOrKana(hlKey);
+    const bool hlIsUnspaced = tokenHasCjkOrKana(hlKey);
     const size_t hlCps = countMeaningfulCps(hlKey);
 
     for (const auto& g : primaryGlosses) {
-        std::string gKey = buildCompactNormalizedKey(g, true);
+        std::string gKey = buildCompactNormalizedKey(g, false);
         if (gKey.empty()) continue;
         if (hlKey == gKey) return true;
 
-        if (hlIsCjk && tokenHasCjkOrKana(gKey)) {
+        if (hlIsUnspaced && tokenHasCjkOrKana(gKey)) {
             if (hlCps >= 2 && (gKey.find(hlKey) != std::string::npos || hlKey.find(gKey) != std::string::npos)) {
                 return true;
             }
+            // Shared 2+ ideograph overlap handles slight morphological or modifier variation
             std::vector<uint32_t> hlChars, counted;
             for (size_t p = 0; p < hlKey.size(); ) {
                 uint32_t cp = decodeUtf8Codepoint(hlKey, p);
@@ -189,8 +173,9 @@ bool isHighlightSupportedByGlosses(const std::string& hlText,
                     if (counted.size() >= 2) return true;
                 }
             }
-        } else if (!hlIsCjk && !tokenHasCjkOrKana(gKey)) {
-            if (hlCps >= 3 && (gKey.find(hlKey) != std::string::npos || hlKey.find(gKey) != std::string::npos)) {
+        } else if (!hlIsUnspaced && !tokenHasCjkOrKana(gKey)) {
+            const size_t minSubCps = (countScriptsUtf8(hlKey).hangul > 0) ? 2 : 3;
+            if (hlCps >= minSubCps && (gKey.find(hlKey) != std::string::npos || hlKey.find(gKey) != std::string::npos)) {
                 return true;
             }
             if (isLemmaOfToken(gKey, hlKey) || isLemmaOfToken(hlKey, gKey)) return true;
@@ -201,25 +186,24 @@ bool isHighlightSupportedByGlosses(const std::string& hlText,
 
 } // namespace
 
-std::string buildCompactNormalizedKey(const std::string& s, bool stripCjkMod) {
+std::string buildCompactNormalizedKey(const std::string& s, bool /*stripMod*/) {
     std::string trimmed = trimHighlightText(trimAscii(s));
     if (trimmed.empty()) return {};
 
     const bool trMode = hasTurkishSpecificChars(trimmed);
-    const bool isCjk = tokenHasCjkOrKana(trimmed);
+    const bool isUnspaced = tokenHasCjkOrKana(trimmed);
     std::string out;
     out.reserve(trimmed.size());
     size_t pos = 0;
     while (pos < trimmed.size()) {
         uint32_t cp = decodeUtf8Codepoint(trimmed, pos);
         if (isFlexibleSeparatorCp(cp)) {
-            if (!isCjk && !out.empty() && out.back() != ' ') out.push_back(' ');
+            if (!isUnspaced && !out.empty() && out.back() != ' ') out.push_back(' ');
             continue;
         }
         encodeUtf8Codepoint(toLowerCodepoint(cp, trMode), out);
     }
     while (!out.empty() && out.back() == ' ') out.pop_back();
-    if (stripCjkMod && isCjk) out = stripTrailingCjkModifier(out);
     return out;
 }
 
@@ -251,7 +235,7 @@ void reconcileTranslationHighlight(HighlightedText& trans,
     bool hasSrcWordSpan = false;
     TextSpan srcWordSpan{};
     if (!sourceWord.empty()) {
-        const size_t minCps = tokenHasCjkOrKana(sourceWord) ? 2 : 3;
+        const size_t minCps = tokenHasEastAsianSyllabicScript(sourceWord) ? 2 : 3;
         if (countMeaningfulCps(sourceWord) >= minCps) {
             hasSrcWordSpan = findFlexibleSpanInText(trans.text, sourceWord, srcRelPos, srcWordSpan);
         }

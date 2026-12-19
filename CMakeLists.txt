@@ -147,14 +147,15 @@ set(HOVERDICT_CORE_SHARED_SOURCES
     src/input/touchpad_gesture.cpp
     src/ocr/ocr_tokenizer.cpp
     src/ocr/ocr_quality.cpp
+    src/ocr/ocr_sentence_boundary.cpp
     src/ocr/ocr_paragraph.cpp
     src/ocr/sentence_extractor.cpp
+    src/ocr/selectable_text_picker.cpp
     src/ocr/cjk_glyph_matcher.cpp
     src/capture/vlm_image_encoder.cpp
     src/ai/highlight_matcher.cpp
     src/ai/highlight_reconcile.cpp
     src/ai/word_alignment.cpp
-    src/ai/dict_alignment.cpp
     src/ai/ai_prompts.cpp
     src/ai/ai_protocol.cpp
     src/ai/ai_stream_json.cpp
@@ -167,17 +168,21 @@ set(HOVERDICT_CORE_SHARED_SOURCES
     src/ai/ai_client.cpp
     src/ai/ai_paragraph_client.cpp
     src/audio/audio_codec.cpp
+    src/audio/tts_lang.cpp
     src/audio/tts_cloud.cpp
+    src/audio/tts_local.cpp
     src/caption/vad_chunker.cpp
     src/caption/caption_text_format.cpp
     src/caption/caption_stream_align.cpp
     src/caption/caption_reconciler.cpp
     src/caption/caption_reconciler_stream.cpp
     src/caption/speech_runtime.cpp
+    src/caption/local_speech_stream.cpp
     src/caption/realtime_protocol.cpp
     src/caption/realtime_caption_session.cpp
     src/caption/realtime_caption_loop.cpp
     src/caption/caption_context.cpp
+    src/caption/caption_context_format.cpp
     src/caption/caption_translator.cpp
     src/caption/caption_client.cpp
     src/caption/caption_fallback_pipeline.cpp
@@ -216,6 +221,7 @@ if(WIN32)
         src/audio/win/audio_encoder_win.cpp
         src/input/win/touchpad_input_win.cpp
         src/input/win/hotkey_monitor_win.cpp
+        src/ocr/win/uia_word_picker.cpp
     )
 elseif(APPLE)
     set(HOVERDICT_CORE_PLATFORM_SOURCES
@@ -259,6 +265,8 @@ if(WIN32)
         hid
         iphlpapi
         ole32
+        oleacc
+        oleaut32
         setupapi
         shell32
         shlwapi
@@ -515,10 +523,29 @@ if(HOVERDICT_BUILD_TESTS AND BUILD_TESTING)
         tests/test_caption_realtime.cpp
         tests/test_caption_context.cpp
         tests/test_caption_ui.cpp
+        tests/test_e2e_user_journey.cpp
+        $<$<BOOL:${WIN32}>:src/ocr/win/winrt_ocr.cpp>
     )
     target_link_libraries(hoverdict_tests PRIVATE hoverdict_core)
     if(WIN32)
-        target_link_libraries(hoverdict_tests PRIVATE ws2_32)
+        target_link_libraries(hoverdict_tests PRIVATE ws2_32 runtimeobject)
+        if(MSVC)
+            if(DEFINED CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION AND NOT CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION STREQUAL "")
+                set(_TEST_WINSDK_VER "${CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION}")
+            elseif(DEFINED ENV{WindowsSDKVersion})
+                string(REGEX REPLACE "\\\\$" "" _TEST_WINSDK_VER "$ENV{WindowsSDKVersion}")
+            else()
+                set(_TEST_WINSDK_VER "10.0.22621.0")
+            endif()
+            set(_TEST_CPPWINRT_DIR "C:/Program Files (x86)/Windows Kits/10/Include/${_TEST_WINSDK_VER}/cppwinrt")
+            if(EXISTS "${_TEST_CPPWINRT_DIR}")
+                target_include_directories(hoverdict_tests PRIVATE "${_TEST_CPPWINRT_DIR}")
+            endif()
+            set_source_files_properties(src/ocr/win/winrt_ocr.cpp PROPERTIES
+                COMPILE_OPTIONS "/bigobj"
+                COMPILE_DEFINITIONS "_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS"
+            )
+        endif()
     endif()
     target_compile_definitions(hoverdict_tests PRIVATE
         HOVERDICT_SOURCE_DIR="${CMAKE_SOURCE_DIR}"

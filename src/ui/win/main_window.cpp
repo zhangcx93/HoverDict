@@ -2,6 +2,7 @@
 #include "platform/platform.h"
 #include "platform/win/win32_window_utils.h"
 #include "ai/ai_client.h"
+#include "audio/tts_lang.h"
 #include "common/config.h"
 #include "common/i18n.h"
 #include "common/utf8.h"
@@ -97,10 +98,21 @@ void MainWindow::populateWordDict(bool applyAiGaps) {
     }
 }
 
-void MainWindow::speakSentenceText(const std::string& text) {
+std::string MainWindow::activeSourceLang() const {
+    if (hasAi_ && !ai_.sourceLang.empty()) return ai_.sourceLang;
+    if (!wordEncounters_.empty() && !wordEncounters_.front().sourceLang.empty()) {
+        return wordEncounters_.front().sourceLang;
+    }
+    const std::string hw = displayedHeadword();
+    const std::string& sent = !ai_.sentence.text.empty() ? ai_.sentence.text : currentQuery_;
+    return inferContextualSourceLanguage(hw, sent, dict_.phonetic, cfg_.sourceLanguages);
+}
+
+void MainWindow::speakSentenceText(const std::string& text, const std::string& langHint) {
     speaker_.clickSentence(text,
-        [this](const std::string& t) { return cbs_.onSpeak ? cbs_.onSpeak(t) : 0ULL; },
-        [this]() { if (cbs_.onStopSpeak) cbs_.onStopSpeak(); });
+        [this](const std::string& t, const std::string& l) { return cbs_.onSpeak ? cbs_.onSpeak(t, l) : 0ULL; },
+        [this]() { if (cbs_.onStopSpeak) cbs_.onStopSpeak(); },
+        langHint);
     if (speaker_.speaking) startAnimPacer();
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
@@ -755,15 +767,17 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             else if (ctrl == CtrlGenerateAi) requestOnDemandAi();
             else if (ctrl == CtrlWordSpeaker && cbs_.onSpeak) {
                 activeEncounterSpeakerIdx_ = -1;
-                speaker_.clickWord((dict_.found && !dict_.headword.empty()) ? dict_.headword : currentQuery_, cbs_.onSpeak);
+                speaker_.clickWord((dict_.found && !dict_.headword.empty()) ? dict_.headword : currentQuery_,
+                                   cbs_.onSpeak, activeSourceLang());
                 if (speaker_.speaking) startAnimPacer();
                 InvalidateRect(hwnd_, nullptr, FALSE);
             } else if (ctrl == CtrlSentSpeaker) {
                 activeEncounterSpeakerIdx_ = -1;
-                speakSentenceText(!ai_.sentence.text.empty() ? ai_.sentence.text : currentQuery_);
+                speakSentenceText(!ai_.sentence.text.empty() ? ai_.sentence.text : currentQuery_, activeSourceLang());
             } else if (ctrl == CtrlEncounterSpeaker && encSpk >= 0 && encSpk < static_cast<int>(wordEncounters_.size())) {
                 activeEncounterSpeakerIdx_ = encSpk;
-                speakSentenceText(wordEncounters_[static_cast<size_t>(encSpk)].speakText);
+                const auto& enc = wordEncounters_[static_cast<size_t>(encSpk)];
+                speakSentenceText(enc.speakText, !enc.sourceLang.empty() ? enc.sourceLang : activeSourceLang());
             } else if (ctrl == CtrlCopyResult && hasDisplay_) {
                 std::string text = LookupHistoryStore::formatPlainTextForCopy(
                     currentQuery_, displayIsSentence_, dict_, hasAi_ ? &ai_ : nullptr, cfg_.targetLanguage);
@@ -792,17 +806,25 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             } else if (hasDisplay_ && y > currentBodyTopY() && y < clientH_ - kStatusBarH && cbs_.onSpeak) {
                 const float ys = y + scrollY_;
                 ui::SentenceWordHover hit{};
+                std::string encSrcLang = activeSourceLang();
                 if (displayIsSentence_ && hasAi_ && ai_.ok && sentenceBlock_.boxH > 4.0f) {
                     hit = sentenceBlock_.hitTest(x - sentenceBoxX_, ys - sentenceBoxY_);
                 } else if (!displayIsSentence_) {
                     for (const auto& enc : wordEncounters_) {
                         if (enc.sentBlock.boxH <= 4.0f) continue;
                         auto h = enc.sentBlock.hitTest(x - enc.boxX, ys - enc.boxY);
-                        if (h.active()) { hit = std::move(h); break; }
+                        if (h.active()) {
+                            hit = std::move(h);
+                            if (!enc.sourceLang.empty()) encSrcLang = enc.sourceLang;
+                            break;
+                        }
                     }
                 }
                 if (hit.hasSpeakText()) {
-                    speaker_.clickInlineWord(hit.speakText, cbs_.onSpeak);
+                    const std::string lang = (hit.side == ui::SentenceSide::Translation)
+                        ? normalizeLanguageHintTag(cfg_.targetLanguage)
+                        : encSrcLang;
+                    speaker_.clickInlineWord(hit.speakText, cbs_.onSpeak, lang);
                     if (speaker_.speaking) startAnimPacer();
                     InvalidateRect(hwnd_, nullptr, FALSE);
                 }

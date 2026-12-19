@@ -83,9 +83,12 @@ public:
 
     // Decides whether the next audio slice should extend & auto-correct the current incomplete tail sentence
     // in place (only when no newer segment ID was allocated and `allowExtendTail` is true) or start a new row.
+    // When `allowExtendStreamingTail` is true, permits extending a tail whose `streaming` flag is set only
+    // because asynchronous Stage-2 translation is still in flight (with no peer ASR worker owning it).
     PreparedCaptionTurn prepareTurnContext(bool chunkIsContinuation,
                                            uint64_t nowMs,
-                                           bool allowExtendTail = true);
+                                           bool allowExtendTail = true,
+                                           bool allowExtendStreamingTail = false);
 
     bool upsertStreamingSegment(uint64_t segId,
                                 bool isContinuation,
@@ -150,14 +153,23 @@ public:
     // Returns recent segments lacking translation (skipping confirmed `sameLanguage` segments).
     std::vector<RealtimeSegmentAction> collectUntranslatedRecent(size_t maxCount = 4) const;
 
+    // Estimates the fraction [0.0, 0.9] of `rawInterim` that has already been committed as immutable
+    // leading rows in the current streaming turn (used by local rolling ASR for commit-aware trimming).
+    double computeTurnCommittedRatio(const std::string& rawInterim) const;
+
     std::string buildRollingContextBlock(size_t maxTurns = 2,
                                          size_t maxBytes = 220,
                                          uint64_t excludeSegId = 0) const;
 
-    // Builds compact multi-turn bilingual dialogue context (`orig => trans`) preceding `excludeSegId`.
+    // Builds a bounded, freshness-gated rolling dialogue context (`orig => trans` or `orig`-only)
+    // preceding `excludeSegId`. When `nowMs > 0 && maxAgeMs > 0`, expires stale turns older than
+    // `maxAgeMs` and stops walking across pause/topic gaps > `maxAgeMs`.
     std::string buildPriorDialogueContext(uint64_t excludeSegId = 0,
                                           size_t maxTurns = 4,
-                                          size_t maxBytes = 420) const;
+                                          size_t maxBytes = 420,
+                                          uint64_t nowMs = 0,
+                                          uint64_t maxAgeMs = 0,
+                                          bool includeTranslations = true) const;
 
     // Builds a chronological recent raw-ASR transcript block for the background context/glossary accumulator.
     std::string buildContextReasonerTranscript(size_t maxTurns = 10,

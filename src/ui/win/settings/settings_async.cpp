@@ -262,6 +262,10 @@ void SettingsWindow::drainAsyncMailbox() {
                             const auto* sm = findInstalledById(selectedSpeechId_);
                             if (!sm || sm->role != ModelRole::SpeechRecognition) selectedSpeechId_.clear();
                         }
+                        if (!selectedTtsId_.empty()) {
+                            const auto* tm = findInstalledById(selectedTtsId_);
+                            if (!tm || tm->role != ModelRole::TextToSpeech) selectedTtsId_.clear();
+                        }
                         if (selectedVisionId_.empty()) {
                             for (const auto& inst : installedModels_) {
                                 if (inst.hasVision()) { selectedVisionId_ = inst.id; break; }
@@ -271,6 +275,7 @@ void SettingsWindow::drainAsyncMailbox() {
                         if (!selectedVisionId_.empty() && !findInstalledById(selectedVisionId_)) selectedVisionId_.clear();
                         if (!selectedTranslateId_.empty() && !findInstalledById(selectedTranslateId_)) selectedTranslateId_.clear();
                         if (!selectedSpeechId_.empty() && !findInstalledById(selectedSpeechId_)) selectedSpeechId_.clear();
+                        if (!selectedTtsId_.empty() && !findInstalledById(selectedTtsId_)) selectedTtsId_.clear();
                         if (selectedVisionId_.empty()) {
                             for (const auto& inst : installedModels_) {
                                 if (inst.hasVision()) { selectedVisionId_ = inst.id; break; }

@@ -29,7 +29,7 @@ public:
     struct Callbacks {
         std::function<DictEntry(const std::string& word)> onOfflineLookup;
         std::function<void(uint64_t reqId, const std::string& query)> onAiQuery;
-        std::function<uint64_t(const std::string& text)> onSpeak;
+        std::function<uint64_t(const std::string& text, const std::string& langHint)> onSpeak;
         std::function<void()> onStopSpeak;
         std::function<void()> onOpenSettings;
         std::function<void()> onOpenOnboarding;
@@ -117,6 +117,7 @@ private:
         std::string providerLabel;
         std::string contextMeaning;
         std::string speakText;
+        std::string sourceLang;
         bool hasAi = false;
         bool hasTranslation = false;
         Microsoft::WRL::ComPtr<IDWriteTextLayout> ctxLay;
@@ -150,7 +151,8 @@ private:
     void clearHoverState();
     void populateWordDict(bool applyAiGaps);
     void scrollHistoryRailBy(float delta);
-    void speakSentenceText(const std::string& text);
+    void speakSentenceText(const std::string& text, const std::string& langHint);
+    std::string activeSourceLang() const;
     void beginManualQuery(const std::string& q, int64_t timestampMs);
     void syncHistoryPills();
     void syncPillDeleteRevealTimer(int nextPillIdx);

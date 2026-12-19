@@ -67,10 +67,11 @@ void AddManualModelDialog::onComputeLayout() {
     fModelPath_  = layoutBrowseField(MAN_BROWSE_MODEL);
     fMmprojPath_ = layoutBrowseField(MAN_BROWSE_MMPROJ);
 
-    auto seg = ui::layoutSegmented(page.take(ui::kButtonLgH, 16.0f), 3);
+    auto seg = ui::layoutSegmented(page.take(ui::kButtonLgH, 16.0f), 4);
     addTarget(MAN_ROLE_SEG, seg.items[0], 0);
     addTarget(MAN_ROLE_SEG, seg.items[1], 1);
     addTarget(MAN_ROLE_SEG, seg.items[2], 2);
+    addTarget(MAN_ROLE_SEG, seg.items[3], 3);
     addTarget(MAN_TOGGLE_MT, page.take(28.0f, 14.0f));
 
     ui::HStack foot({ mx, clientH_ - kModalDlgFooterH, clientW_ - mx, clientH_ }, 10.0f);
@@ -89,8 +90,9 @@ void AddManualModelDialog::onRender(const ui::UiPainter& p) {
     p.drawLabeledInput(fName_, edName_, trW(uiLang_, StrId::DlgManualLblName));
     p.drawLabeledInput(fModelPath_, edModelPath_, trW(uiLang_, StrId::DlgManualLblModelFile));
     p.drawLabeledInput(fMmprojPath_, edMmprojPath_, trW(uiLang_, StrId::DlgManualLblMmproj));
-    p.drawSegmented(collectSegments(MAN_ROLE_SEG, 3), roleIdx_,
-                    { trW(uiLang_, StrId::DlgManualRoleVlm), trW(uiLang_, StrId::DlgManualRoleTrans), trW(uiLang_, StrId::SetRoleSpeech) });
+    p.drawSegmented(collectSegments(MAN_ROLE_SEG, 4), roleIdx_,
+                    { trW(uiLang_, StrId::DlgManualRoleVlm), trW(uiLang_, StrId::DlgManualRoleTrans),
+                      trW(uiLang_, StrId::SetRoleSpeech), trW(uiLang_, StrId::SetRoleTts) });
 
     float footTop = clientH_ - kModalDlgFooterH;
     if (!errorText_.empty()) {
@@ -117,9 +119,11 @@ void AddManualModelDialog::submit() {
     std::string name = ui::getEditTextUtf8(edName_);
     std::string mp = ui::getEditTextUtf8(edModelPath_);
     std::string mm = ui::getEditTextUtf8(edMmprojPath_);
-    ModelRole role = (roleIdx_ == 2)
-        ? ModelRole::SpeechRecognition
-        : ((roleIdx_ == 1 || mm.empty()) ? ModelRole::TranslatorOnly : ModelRole::VisionAndTranslate);
+    ModelRole role = (roleIdx_ == 3)
+        ? ModelRole::TextToSpeech
+        : ((roleIdx_ == 2)
+            ? ModelRole::SpeechRecognition
+            : ((roleIdx_ == 1 || mm.empty()) ? ModelRole::TranslatorOnly : ModelRole::VisionAndTranslate));
 
     std::string err;
     if (onSubmit_ && !onSubmit_(name, mp, mm, role, dedicatedMt_, err)) {
@@ -143,7 +147,11 @@ void AddManualModelDialog::onClickTarget(const ClickTarget& ct) {
                     size_t dot = fn.find_last_of('.');
                     if (dot != std::string::npos) fn.resize(dot);
                     ui::setEditTextUtf8(edName_, fn);
-                    if (isSpeechModelName(fn)) {
+                    if (isTtsModelName(fn)) {
+                        roleIdx_ = 3;
+                        dedicatedMt_ = false;
+                        InvalidateRect(hwnd_, nullptr, FALSE);
+                    } else if (isSpeechModelName(fn)) {
                         roleIdx_ = 2;
                         dedicatedMt_ = false;
                         InvalidateRect(hwnd_, nullptr, FALSE);
@@ -167,7 +175,7 @@ void AddManualModelDialog::onClickTarget(const ClickTarget& ct) {
             break;
         }
         case MAN_ROLE_SEG:
-            roleIdx_ = std::clamp(ct.index, 0, 2);
+            roleIdx_ = std::clamp(ct.index, 0, 3);
             InvalidateRect(hwnd_, nullptr, FALSE);
             break;
         case MAN_TOGGLE_MT:

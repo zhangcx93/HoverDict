@@ -11,11 +11,7 @@ namespace ocr_detail {
 namespace {
 
 double visualWeightOfCp(uint32_t cp) {
-    if (isCjkIdeographCp(cp) || isKanaCp(cp) || isHangulCp(cp) || isCjkOrFullwidthPunct(cp)) return 2.0;
-    if (cp == 'i' || cp == 'l' || cp == 'I' || cp == '.' || cp == ',' || cp == ':' ||
-        cp == ';' || cp == '\'' || cp == '!' || cp == '|') return 0.55;
-    if (cp == 'm' || cp == 'w' || cp == 'M' || cp == 'W') return 1.35;
-    return 1.0;
+    return static_cast<double>(visualEmWidthOfCp(cp));
 }
 
 } // namespace
@@ -25,28 +21,49 @@ ScriptPrefs ScriptPrefs::fromOptions(const OcrPickupOptions& opts) {
     if (opts.sourceLanguages.empty()) { p.any = true; return p; }
     for (const auto& raw : opts.sourceLanguages) {
         std::string code = normalizeSourceLanguageCode(raw);
+        if (code.empty()) {
+            std::string low = toLowerAscii(trimAscii(raw));
+            size_t dash = low.find_first_of("-_");
+            code = (dash != std::string::npos) ? low.substr(0, dash) : low;
+        }
+        if (code.empty()) continue;
         if (isLatinLanguageCode(code)) p.latin = true;
         else if (code == "zh") p.cjk = true;
         else if (code == "ja") { p.cjk = true; p.kana = true; }
         else if (code == "ko") p.hangul = true;
-        else if (code == "ru") p.cyrillic = true;
-        else if (code == "ar") p.arabic = true;
+        else if (code == "ru" || code == "uk" || code == "bg" || code == "sr" || code == "be" || code == "kk") p.cyrillic = true;
+        else if (code == "ar" || code == "fa" || code == "ur") p.arabic = true;
+        else if (code == "el" || code == "greek") p.greek = true;
+        else if (code == "he" || code == "iw" || code == "hebrew") p.hebrew = true;
+        else if (code == "hi" || code == "bn" || code == "ta" || code == "te" ||
+                 code == "mr" || code == "gu" || code == "kn" || code == "ml" ||
+                 code == "pa" || code == "si" || code == "ne" || code == "hindi") p.indic = true;
+        else if (code == "th" || code == "lo" || code == "km" || code == "my" || code == "bo" || code == "thai") p.unspacedBrahmic = true;
+        else p.otherLetter = true;
     }
-    if (!p.latin && !p.cjk && !p.kana && !p.hangul && !p.cyrillic && !p.arabic) p.latin = true;
+    if (!p.latin && !p.cjk && !p.kana && !p.hangul && !p.cyrillic && !p.arabic &&
+        !p.greek && !p.hebrew && !p.indic && !p.unspacedBrahmic && !p.otherLetter) {
+        p.latin = true;
+    }
     return p;
 }
 
 bool ScriptPrefs::accepts(TokenScript sc) const {
-    if (sc == TokenScript::None || sc == TokenScript::Greek) return false;
+    if (sc == TokenScript::None) return false;
     if (any) return true;
     switch (sc) {
-        case TokenScript::Latin:    return latin;
-        case TokenScript::Cjk:      return cjk;
-        case TokenScript::Kana:     return kana;
-        case TokenScript::Hangul:   return hangul;
-        case TokenScript::Cyrillic: return cyrillic;
-        case TokenScript::Arabic:   return arabic;
-        default:                    return false;
+        case TokenScript::Latin:           return latin;
+        case TokenScript::Cjk:             return cjk;
+        case TokenScript::Kana:            return kana;
+        case TokenScript::Hangul:          return hangul;
+        case TokenScript::Cyrillic:        return cyrillic;
+        case TokenScript::Arabic:          return arabic;
+        case TokenScript::Greek:           return greek;
+        case TokenScript::Hebrew:          return hebrew;
+        case TokenScript::Indic:           return indic;
+        case TokenScript::UnspacedBrahmic: return unspacedBrahmic;
+        case TokenScript::OtherLetter:     return otherLetter;
+        default:                           return false;
     }
 }
 
@@ -115,9 +132,14 @@ std::vector<SubTokenSpan> splitBoxSubTokens(const std::string& rawText,
         if (sIdx >= eIdx) return;
 
         std::string seg = norm.substr(cps[sIdx].byteStart, cps[eIdx - 1].byteEnd - cps[sIdx].byteStart);
-        if (eIdx - sIdx == 1 && (boxHasDigitOrWeird || cps.size() > 2)) {
+        if (eIdx - sIdx == 1) {
             uint32_t c0 = cps[sIdx].cp;
-            if (!(cps.size() == 1 && (c0 == 'a' || c0 == 'A' || c0 == 'I'))) return;
+            const bool adjacentHyphen = (sIdx > 0 && cps[sIdx - 1].cp == '-') ||
+                                        (eIdx < cps.size() && cps[eIdx].cp == '-');
+            if (adjacentHyphen) return;
+            if (boxHasDigitOrWeird || cps.size() > 2) {
+                if (!(cps.size() == 1 && (c0 == 'a' || c0 == 'A' || c0 == 'I'))) return;
+            }
         }
 
         int hyphenCount = 0;
@@ -179,40 +201,46 @@ std::vector<SubTokenSpan> splitBoxSubTokens(const std::string& rawText,
         if (sc == TokenScript::None) { ++i; continue; }
         if (sc == TokenScript::Latin) {
             size_t start = i++;
-            while (i < cps.size() && (isLatinLetterCp(cps[i].cp) || cps[i].cp == '\'' || cps[i].cp == '-')) ++i;
+            while (i < cps.size() && (isLatinLetterCp(cps[i].cp) || isUnicodeCombiningMarkCp(cps[i].cp) ||
+                                      cps[i].cp == '\'' || cps[i].cp == '-')) ++i;
             if (i < cps.size() && cps[i].cp < 0x80 && isAsciiDigit(static_cast<char>(cps[i].cp))) {
-                if (i - start < 3) {
-                    while (i < cps.size() && cps[i].cp < 0x80 && isAsciiDigit(static_cast<char>(cps[i].cp))) ++i;
+                const bool endsWithSep = (cps[i - 1].cp == '-' || cps[i - 1].cp == '\'');
+                size_t dEnd = i;
+                while (dEnd < cps.size() && cps[dEnd].cp < 0x80 && isAsciiDigit(static_cast<char>(cps[dEnd].cp))) ++dEnd;
+                size_t vEnd = dEnd;
+                while (vEnd < cps.size() &&
+                       ((isLatinLetterCp(cps[vEnd].cp) && !isUnicodeUpperCp(cps[vEnd].cp)) ||
+                        isUnicodeCombiningMarkCp(cps[vEnd].cp))) {
+                    ++vEnd;
+                }
+                const bool endsCleanly = (vEnd == cps.size()) ||
+                    (!isLatinLetterCp(cps[vEnd].cp) && !(cps[vEnd].cp < 0x80 && isAsciiDigit(static_cast<char>(cps[vEnd].cp))));
+
+                if (!endsWithSep && (dEnd - i) >= 1 && (dEnd - i) <= 2 && vEnd > dEnd && endsCleanly) {
+                    // Preserve contiguous word with interior digit + lowercase tail (e.g. "promoci6n", "v1beta", "jRGECO1a", "GCaMP6s")
+                    i = vEnd;
+                } else if (i - start < 3) {
+                    i = dEnd;
                     continue;
-                }
-                bool endsWithSep = (cps[i - 1].cp == '-' || cps[i - 1].cp == '\'');
-                int upperCount = 0;
-                bool hasNonInitialUpper = false;
-                for (size_t k = start; k < i; ++k) {
-                    if (cps[k].cp < 0x80 && isAsciiUpper(static_cast<char>(cps[k].cp))) {
-                        ++upperCount;
-                        if (k > start) hasNonInitialUpper = true;
+                } else if (!endsWithSep && (dEnd - i) >= 1 && (dEnd - i) <= 2 && vEnd == dEnd && endsCleanly) {
+                    int upperCount = 0;
+                    bool hasNonInitialUpper = false;
+                    for (size_t k = start; k < i; ++k) {
+                        if (cps[k].cp < 0x80 && isAsciiUpper(static_cast<char>(cps[k].cp))) {
+                            ++upperCount;
+                            if (k > start) hasNonInitialUpper = true;
+                        }
                     }
-                }
-                bool keepVersionSuffix = false;
-                if (!endsWithSep && upperCount >= 1) {
-                    if (upperCount >= 2 || hasNonInitialUpper) {
-                        keepVersionSuffix = true;
-                    } else {
-                        std::string baseRun = norm.substr(cps[start].byteStart, cps[i - 1].byteEnd - cps[start].byteStart);
-                        if (!isKnownWord || !isKnownWord(baseRun)) keepVersionSuffix = true;
+                    bool keepVersionSuffix = false;
+                    if (upperCount >= 1) {
+                        if (upperCount >= 2 || hasNonInitialUpper) {
+                            keepVersionSuffix = true;
+                        } else {
+                            std::string baseRun = norm.substr(cps[start].byteStart, cps[i - 1].byteEnd - cps[start].byteStart);
+                            if (!isKnownWord || !isKnownWord(baseRun)) keepVersionSuffix = true;
+                        }
                     }
-                }
-                if (keepVersionSuffix) {
-                    size_t dEnd = i;
-                    while (dEnd < cps.size() && cps[dEnd].cp < 0x80 && isAsciiDigit(static_cast<char>(cps[dEnd].cp))) ++dEnd;
-                    if (dEnd - i >= 1 && dEnd - i <= 2) {
-                        size_t vEnd = dEnd;
-                        while (vEnd < cps.size() && cps[vEnd].cp < 0x80 && isAsciiLower(static_cast<char>(cps[vEnd].cp))) ++vEnd;
-                        bool endsCleanly = (vEnd == cps.size()) ||
-                            (!isLatinLetterCp(cps[vEnd].cp) && !(cps[vEnd].cp < 0x80 && isAsciiDigit(static_cast<char>(cps[vEnd].cp))));
-                        if (vEnd - dEnd <= 2 && endsCleanly) i = vEnd;
-                    }
+                    if (keepVersionSuffix) i = dEnd;
                 }
             }
             const bool precededByDigit = (start > 0 && cps[start - 1].cp < 0x80 &&
@@ -220,14 +248,25 @@ std::vector<SubTokenSpan> splitBoxSubTokens(const std::string& rawText,
             emitLatinRun(start, i, precededByDigit);
         } else {
             size_t start = i++;
+            size_t baseCount = 1;
+            const bool startIsKatakana = (sc == TokenScript::Kana) && isKatakanaCp(cps[start].cp);
             while (i < cps.size()) {
-                TokenScript nsc = scriptOfCodepoint(cps[i].cp);
-                bool compat = (nsc == sc) ||
-                              ((sc == TokenScript::Cjk || sc == TokenScript::Kana) &&
-                               (nsc == TokenScript::Cjk || nsc == TokenScript::Kana));
-                if (!compat) break;
+                if (isUnicodeCombiningMarkCp(cps[i].cp)) { ++i; continue; }
+                const uint32_t nextCp = cps[i].cp;
+                // Katakana/Hiragana prolonged sound mark 'ー' attaches to whichever Kana run it is inside
+                if (sc == TokenScript::Kana && nextCp == 0x30FC) {
+                    ++baseCount;
+                    ++i;
+                    continue;
+                }
+                TokenScript nsc = scriptOfCodepoint(nextCp);
+                if (nsc != sc) break;
+                if (sc == TokenScript::Kana && (isKatakanaCp(nextCp) != startIsKatakana)) break;
+                ++baseCount;
                 ++i;
             }
+            // Single Greek letters (e.g. θ, α, Σ in math equations) are notation, not lexical Greek words.
+            if (sc == TokenScript::Greek && baseCount < 2) continue;
             pushSpan(start, i, sc);
         }
     }
@@ -250,6 +289,8 @@ BoxPickResult pickTokenInWordBox(const OcrWordBox& w, int cursorX,
             out.wordRect = (!s.estRect.empty() && s.estRect.width() < w.screenRect.width())
                 ? s.estRect : w.screenRect;
             out.script = s.script;
+            out.byteStart = s.byteStart;
+            out.byteEnd = s.byteEnd;
         } else {
             out.substantiveNonPrioritized = true;
         }
@@ -265,7 +306,12 @@ BoxPickResult pickTokenInWordBox(const OcrWordBox& w, int cursorX,
     if (bestIdx < 0) return out;
     const auto& chosen = subs[bestIdx];
     if (prefs.accepts(chosen.script)) {
-        out.found = true; out.word = chosen.text; out.wordRect = chosen.estRect; out.script = chosen.script;
+        out.found = true;
+        out.word = chosen.text;
+        out.wordRect = chosen.estRect;
+        out.script = chosen.script;
+        out.byteStart = chosen.byteStart;
+        out.byteEnd = chosen.byteEnd;
     } else {
         out.substantiveNonPrioritized = true;
     }
@@ -344,7 +390,7 @@ std::string cleanLookupToken(const std::string& rawToken) {
     using namespace ocr_detail;
     if (rawToken.empty() || looksLikeMojibakeToken(rawToken)) return {};
     for (const auto& s : splitBoxSubTokens(rawToken, RectI{}, nullptr)) {
-        if (s.script != TokenScript::None && s.script != TokenScript::Greek && !s.text.empty()) {
+        if (s.script != TokenScript::None && !s.text.empty()) {
             return s.text;
         }
     }

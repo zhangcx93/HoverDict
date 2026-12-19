@@ -48,12 +48,17 @@ void runLiveCaptionQa(QaAppContext& ctx, Reporter& rep, const std::wstring& outD
     const double capOpenMs = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - tCapOpen0).count();
 
+    const LONG_PTR style = GetWindowLongPtrW(ctx.captionWnd.hwnd(), GWL_STYLE);
     const LONG_PTR exStyle = GetWindowLongPtrW(ctx.captionWnd.hwnd(), GWL_EXSTYLE);
-    const bool topmostNoActivate =
+    const bool normalAppWindowPolicy =
         ctx.captionWnd.isVisible() &&
-        ((exStyle & WS_EX_TOPMOST) != 0) &&
-        ((exStyle & WS_EX_NOACTIVATE) != 0) &&
-        ((exStyle & WS_EX_LAYERED) != 0);
+        !ctx.captionWnd.isTopmostApplied() &&
+        ((exStyle & WS_EX_TOPMOST) == 0) &&
+        ((exStyle & WS_EX_APPWINDOW) != 0) &&
+        ((exStyle & WS_EX_TOOLWINDOW) == 0) &&
+        ((exStyle & WS_EX_LAYERED) != 0) &&
+        ((style & WS_MINIMIZEBOX) != 0) &&
+        ((style & WS_SYSMENU) != 0);
 
     // End-to-end Win32 message click test on MainWindow [CC] button (WM_NCHITTEST + WM_LBUTTONDOWN/UP):
     // verifies [CC] starts AND stops Live Caption without being swallowed as HTCAPTION!
@@ -166,7 +171,8 @@ void runLiveCaptionQa(QaAppContext& ctx, Reporter& rep, const std::wstring& outD
         }
     }
     const bool transOnOk = clickCapDip(ctx.captionWnd.chromeLayoutDip().transparentBtnDip) &&
-                           ctx.captionWnd.isTransparentMode();
+                           ctx.captionWnd.isTransparentMode() &&
+                           ctx.captionWnd.isTopmostApplied();
     // Capture frosted-glass Transparent HOVER overlay (floating glass control capsules, zero gray box over text!)
     ctx.captionWnd.finishAnimationsNow();
     (void)ctx.captionWnd.saveSnapshotPng(outDir + L"\\qa_43g_live_caption_transparent_hover_glass_white.png", 0xFFFFFF);
@@ -188,9 +194,10 @@ void runLiveCaptionQa(QaAppContext& ctx, Reporter& rep, const std::wstring& outD
         (void)ctx.captionWnd.saveSnapshotPng(outDir + L"\\qa_43e_live_caption_transparent_strip_white.png", 0xFFFFFF);
         capStrip.captionTransBgStyle = "outline"; ctx.captionWnd.applyConfig(capStrip); ctx.captionWnd.finishAnimationsNow();
     }
-    // Hover & click Transparent toggle back OFF cleanly
+    // Hover & click Transparent toggle back OFF cleanly -> returns to normal non-topmost window
     const bool transOffOk = clickCapDip(ctx.captionWnd.chromeLayoutDip().transparentBtnDip) &&
-                            !ctx.captionWnd.isTransparentMode();
+                            !ctx.captionWnd.isTransparentMode() &&
+                            !ctx.captionWnd.isTopmostApplied();
 
     // Anti-freeze stress test: rapid Transparent toggle + 60-seg live drag-move & edge resize!
     double maxTransToggleMs = 0.0, avgMove60Ms = 0.0, avgResize60Ms = 0.0;
@@ -259,15 +266,64 @@ void runLiveCaptionQa(QaAppContext& ctx, Reporter& rep, const std::wstring& outD
 
     const bool lockClickOk = clickCapDip(ctx.captionWnd.chromeLayoutDip().lockBtnDip) &&
                              ctx.captionWnd.isClickThroughLocked() &&
+                             ctx.captionWnd.isTopmostApplied() &&
                              ((GetWindowLongPtrW(ctx.captionWnd.hwnd(), GWL_EXSTYLE) & WS_EX_TRANSPARENT) != 0);
     ctx.captionWnd.setClickThroughLocked(false);
-    const bool unlockCleared = (GetWindowLongPtrW(ctx.captionWnd.hwnd(), GWL_EXSTYLE) & WS_EX_TRANSPARENT) == 0;
+    const bool unlockCleared = ((GetWindowLongPtrW(ctx.captionWnd.hwnd(), GWL_EXSTYLE) & WS_EX_TRANSPARENT) == 0) &&
+                               !ctx.captionWnd.isTopmostApplied();
+
+    // Real Minimize button click -> pauses dictation; Restore / call to top -> resumes dictation
+    // while preserving Normal (non-topmost) vs Transparent (always-on-top) Z-order policy!
+    ctx.caption.start(capDark);
+    const bool minNormClicked = clickCapDip(ctx.captionWnd.chromeLayoutDip().minimizeBtnDip);
+    OcrHit whileMinHit{};
+    const bool minNormPausedOk =
+        minNormClicked &&
+        (IsIconic(ctx.captionWnd.hwnd()) != FALSE) &&
+        ctx.captionWnd.isMinimized() &&
+        ctx.captionWnd.isPaused() &&
+        ctx.caption.isPaused() &&
+        !ctx.captionWnd.tryResolveWordAtScreenPoint(midWordX, midWordY, {}, whileMinHit);
+    ShowWindow(ctx.captionWnd.hwnd(), SW_RESTORE);
+    ctx.captionWnd.finishAnimationsNow();
+    const bool restoreNormResumedOk =
+        (IsIconic(ctx.captionWnd.hwnd()) == FALSE) &&
+        !ctx.captionWnd.isMinimized() &&
+        !ctx.captionWnd.isPaused() &&
+        !ctx.caption.isPaused() &&
+        !ctx.captionWnd.isTopmostApplied();
+
+    ctx.captionWnd.setTransparentMode(true);
+    ctx.captionWnd.finishAnimationsNow();
+    const bool minTransPausedOk =
+        ctx.captionWnd.isTopmostApplied() &&
+        clickCapDip(ctx.captionWnd.chromeLayoutDip().minimizeBtnDip) &&
+        ctx.captionWnd.isMinimized() &&
+        ctx.caption.isPaused();
+    // Clicking MainWindow [CC] while minimized calls the caption window back to the top and resumes
+    SendMessageW(ctx.mainWnd.hwnd(), WM_MOUSEMOVE, 0, mainCcLp);
+    SendMessageW(ctx.mainWnd.hwnd(), WM_LBUTTONDOWN, MK_LBUTTON, mainCcLp);
+    SendMessageW(ctx.mainWnd.hwnd(), WM_LBUTTONUP, 0, mainCcLp);
+    ctx.captionWnd.finishAnimationsNow();
+    const bool restoreTransTopmostResumedOk =
+        ctx.captionWnd.isVisible() &&
+        !ctx.captionWnd.isMinimized() &&
+        !ctx.captionWnd.isPaused() &&
+        !ctx.caption.isPaused() &&
+        ctx.captionWnd.isTopmostApplied();
+    ctx.captionWnd.setTransparentMode(false);
+    ctx.captionWnd.finishAnimationsNow();
+    const bool minimizePauseResumeOk = minNormPausedOk && restoreNormResumedOk &&
+                                       minTransPausedOk && restoreTransTopmostResumedOk &&
+                                       !ctx.captionWnd.isTopmostApplied();
+
     const bool closeClickOk = clickCapDip(ctx.captionWnd.chromeLayoutDip().closeBtnDip) &&
                               !ctx.captionWnd.isVisible();
+    ctx.caption.stopAsync();
     const bool allToolbarClicksOk = pauseClickOk && srcClickOk && modeClickOk &&
                                     transOnOk && samePosInTransparent && snapTransWhiteOk &&
                                     snapTransDarkOk && transOffOk && transStressNoFreeze &&
-                                    lockClickOk && unlockCleared && closeClickOk;
+                                    lockClickOk && unlockCleared && minimizePauseResumeOk && closeClickOk;
 
     // Tall Multi-Row Transcript Feed mode (Light theme) + Bottom-Anchored Initial Generation check!
     AppConfig capLight = capDark;
@@ -340,6 +396,7 @@ void runLiveCaptionQa(QaAppContext& ctx, Reporter& rep, const std::wstring& outD
     ctx.captionWnd.show(capRestart, snap3);
     ctx.captionWnd.finishAnimationsNow();
     const bool restartUnlockedOk = !ctx.captionWnd.isClickThroughLocked() &&
+        ctx.captionWnd.isTopmostApplied() &&
         ((GetWindowLongPtrW(ctx.captionWnd.hwnd(), GWL_EXSTYLE) & WS_EX_TRANSPARENT) == 0);
     const bool restartClickOk = clickCapDip(ctx.captionWnd.chromeLayoutDip().pauseBtnDip) &&
                                 ctx.captionWnd.isPaused() &&
@@ -439,7 +496,7 @@ void runLiveCaptionQa(QaAppContext& ctx, Reporter& rep, const std::wstring& outD
     }
 
     rep.check("Live Caption floating overlay & real Win32 button clicks (Main CC + toolbar controls)",
-              topmostNoActivate && capOpenMs < 120.0 && mainCcBtnValid && allToolbarClicksOk &&
+              normalAppWindowPolicy && capOpenMs < 120.0 && mainCcBtnValid && allToolbarClicksOk &&
               snap2SlotOk && tallModeActive && bottomAnchoredSingleOk && transOnlyNoOrigFlash && snapTallLightOk &&
               restartUnlockedOk && restartClickOk && transStreamEventDrivenOk && regionDarkOk && regionLightOk && d2dOversizeDpiOk,
               "open=" + std::to_string(static_cast<int>(capOpenMs)) + "ms transToggle60Seg=" +
@@ -452,6 +509,7 @@ void runLiveCaptionQa(QaAppContext& ctx, Reporter& rep, const std::wstring& outD
               std::to_string(bottomAnchoredSingleOk ? 1 : 0) + " transOnlyClean=" +
               std::to_string(transOnlyNoOrigFlash ? 1 : 0) + " mainCC=" +
               std::to_string(mainCcBtnValid ? 1 : 0) + " toolbar=" + std::to_string(allToolbarClicksOk ? 1 : 0) +
+              " minPauseResume=" + std::to_string(minimizePauseResumeOk ? 1 : 0) +
               " restart=" + std::to_string((restartUnlockedOk && restartClickOk) ? 1 : 0) +
               " transEventDriven=" + std::to_string(transStreamEventDrivenOk ? 1 : 0) +
               " regionBox=" + std::to_string((regionDarkOk && regionLightOk && d2dOversizeDpiOk) ? 1 : 0));

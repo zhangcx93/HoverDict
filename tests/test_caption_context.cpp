@@ -979,4 +979,107 @@ void testCaptionContextWarmupAndVisualAccumulation() {
         EXPECT_EQ(static_cast<int>(uninstRoute.kind), static_cast<int>(CaptionRouteKind::Unconfigured));
         EXPECT_TRUE(uninstRoute.translateEndpoint.empty());
     }
+
+    // 12) Dedicated local MT models (Hy-MT3 vs TranslateGemma): Hy-MT3 receives bounded rolling `<ctx>` +
+    //     prefix-cached `<scene>` glossary for offline quality, while TranslateGemma stays bare minimal!
+    {
+        LoopbackContextMockServer mtSrv;
+        EXPECT_TRUE(mtSrv.start([](size_t, const CapturedHttpRequest&) -> std::string {
+            return "\xE5\xB7\xB2\xE7\xBF\xBB\xE8\xAF\x91\xE3\x80\x82";
+        }, /*streamSse=*/true));
+
+        CaptionTranslationPool mtPool;
+        std::mutex mtMu;
+        std::condition_variable mtCv;
+        int doneCount = 0;
+        CaptionTranslateCallbacks mtCbs;
+        mtCbs.onFinished = [&](uint64_t, uint64_t, bool ok, const std::string&, bool, const std::string&) {
+            if (!ok) return;
+            std::lock_guard<std::mutex> lk(mtMu);
+            ++doneCount;
+            mtCv.notify_all();
+        };
+        AppConfig mtCfg;
+        mtPool.configure(mtCfg, std::move(mtCbs));
+        mtPool.resetSession(1);
+
+        CaptionTranslateJob hyJob;
+        hyJob.segId = 1;
+        hyJob.sessionGen = 1;
+        hyJob.originalText = "He used the ultimate right on time.";
+        hyJob.priorContextSentence = "- Roadhog hooked the support. => \xE8\xB7\xAF\xE9\x9C\xB8\xE9\x92\xA9\xE4\xB8\xAD\xE4\xBA\x86\xE8\xBE\x85\xE5\x8A\xA9\xE3\x80\x82";
+        hyJob.sceneContextBlock = "<scene>\nTopic: Overwatch 2\nGlossary: Roadhog=\xE8\xB7\xAF\xE9\x9C\xB8\n</scene>";
+        hyJob.isFinal = true;
+        hyJob.target.endpoint = "http://127.0.0.1:" + std::to_string(mtSrv.port()) + "/v1/chat/completions";
+        hyJob.target.model = "hy-mt3-7b";
+        hyJob.target.isDedicatedMt = true;
+        hyJob.target.targetLanguage = "Simplified Chinese";
+        mtPool.submit(std::move(hyJob));
+
+        CaptionTranslateJob tgJob;
+        tgJob.segId = 2;
+        tgJob.sessionGen = 1;
+        tgJob.originalText = "He used the ultimate right on time.";
+        tgJob.priorContextSentence = "- Prior line => \xE4\xB8\x8A\xE4\xB8\x80\xE5\x8F\xA5";
+        tgJob.sceneContextBlock = "<scene>\nTopic: Overwatch 2\n</scene>";
+        tgJob.isFinal = true;
+        tgJob.target.endpoint = "http://127.0.0.1:" + std::to_string(mtSrv.port()) + "/v1/chat/completions";
+        tgJob.target.model = "translategemma-4b";
+        tgJob.target.isDedicatedMt = true;
+        tgJob.target.targetLanguage = "Simplified Chinese";
+        mtPool.submit(std::move(tgJob));
+
+        {
+            std::unique_lock<std::mutex> lk(mtMu);
+            mtCv.wait_for(lk, std::chrono::seconds(4), [&]() { return doneCount >= 2; });
+        }
+        EXPECT_EQ(doneCount, 2);
+        auto reqs = mtSrv.recordedRequests();
+        EXPECT_EQ(reqs.size(), static_cast<size_t>(2));
+        if (reqs.size() == 2) {
+            const auto& hyReq = (reqs[0].model == "hy-mt3-7b") ? reqs[0] : reqs[1];
+            const auto& tgReq = (reqs[0].model == "translategemma-4b") ? reqs[0] : reqs[1];
+            EXPECT_TRUE(hyReq.userText.find("<scene>") != std::string::npos);
+            EXPECT_TRUE(hyReq.userText.find("<ctx>") != std::string::npos);
+            EXPECT_TRUE(tgReq.userText.find("<scene>") == std::string::npos);
+            EXPECT_TRUE(tgReq.userText.find("<ctx>") == std::string::npos);
+        }
+        mtSrv.stop();
+    }
+
+    // 13) Small-VLM glossary hygiene (strip bogus phonetic parens & identity ASR:same traps),
+    //     OS utility window ignoring (Task Manager / Snipping Tool), and stem-aware topic continuity!
+    {
+        CaptionSessionContext cleaned;
+        const std::string noisySmallVlm =
+            "TOPIC: Michael Levin on Evolution, AI, and Platonic Space\n"
+            "GLOSSARY: selection(\xE8\xB5\x9B\xE9\x9A\x86)=\xE8\x87\xAA\xE7\x84\xB6\xE9\x80\x89\xE6\x8B\xA9; "
+            "Platonic Space(ASR:Platonic Space)=\xE6\x9F\x8F\xE6\x8B\x89\xE5\x9B\xBE\xE7\xA9\xBA\xE9\x97\xB4; "
+            "MAX(ASR:MAX)=MAX; "
+            "ingression(ASR:regression)=\xE8\xBF\x9B\xE5\x85\xA5\n"
+            "ASR: Michael Levin, Platonic Space, ingression";
+        EXPECT_TRUE(parseCaptionContextReply(noisySmallVlm, cleaned));
+        EXPECT_TRUE(cleaned.glossary.find("\xE8\xB5\x9B\xE9\x9A\x86") == std::string::npos); // (赛隆) stripped!
+        EXPECT_TRUE(cleaned.glossary.find("selection=\xE8\x87\xAA\xE7\x84\xB6\xE9\x80\x89\xE6\x8B\xA9") != std::string::npos);
+        EXPECT_TRUE(cleaned.glossary.find("ASR:Platonic Space") == std::string::npos);
+        EXPECT_TRUE(cleaned.glossary.find("Platonic Space=\xE6\x9F\x8F\xE6\x8B\x89\xE5\x9B\xBE\xE7\xA9\xBA\xE9\x97\xB4") != std::string::npos);
+        EXPECT_TRUE(cleaned.glossary.find("MAX") == std::string::npos);
+        EXPECT_TRUE(cleaned.glossary.find("ingression(ASR:regression)=\xE8\xBF\x9B\xE5\x85\xA5") != std::string::npos);
+
+        const ScreenContext ytWin{ "window", "Michael Levin on Evolution - YouTube - Google Chrome", "chrome.exe", {} };
+        const ScreenContext taskMgrWin{ "window", "Task Manager", "Taskmgr.exe", {} };
+        const ScreenContext snipWin{ "window", "Snipping Tool", "SnippingTool.exe", {} };
+        EXPECT_TRUE(isCaptionIgnoredWindowContext(taskMgrWin));
+        EXPECT_TRUE(isCaptionIgnoredWindowContext(snipWin));
+        EXPECT_TRUE(formatCaptionWindowContextLine(taskMgrWin).empty());
+        EXPECT_TRUE(!hasCaptionWindowTopicSwitched(ytWin, taskMgrWin));
+        EXPECT_TRUE(!hasCaptionWindowTopicSwitched(ytWin, snipWin));
+
+        // Stem-aware topic continuity: "Evolution" -> "evolutionary" preserves prior glossary!
+        CaptionSessionContext evolved;
+        evolved.topic = "English lecture on evolutionary biology";
+        const CaptionSessionContext keptCtx =
+            mergeCaptionContextTurn(cleaned, evolved, /*hasScreenshot=*/false, /*windowSwitched=*/false);
+        EXPECT_TRUE(keptCtx.glossary.find("Platonic Space") != std::string::npos);
+    }
 }

@@ -5,6 +5,7 @@
 #include "ai/ai_internal.h"
 #include "ai/ai_pipeline.h"
 #include "audio/tts_cloud.h"
+#include "audio/tts_local.h"
 #include "common/config.h"
 #include "common/json_lite.h"
 #include "dict/phonetic_utils.h"
@@ -94,6 +95,117 @@ void testSmartCloudPipelineAndTts() {
         TtsCloudConfig tcOai = TtsCloudConfig::fromAppConfig(c2);
         EXPECT_EQ(tcOai.model, std::string("gpt-4o-mini-tts"));
         EXPECT_EQ(tcOai.voice, std::string("coral"));
+
+        // Strict Local/Off isolation: Cloud TTS MUST be completely disabled whenever active AI provider != CloudApi,
+        // even if ttsProvider=="cloud" and explicit Cloud/TTS endpoints & API keys remain saved in config.
+        c2.ttsProvider = "cloud";
+        c2.ttsCloudEndpoint = "https://custom.tts.example/v1";
+        c2.ttsCloudApiKey = "tts-secret-override";
+        for (const char* nonCloudProv : { "builtin_local", "external_local", "off" }) {
+            AppConfig iso = c2;
+            iso.ai.provider = nonCloudProv;
+            iso.ai.enabled = (std::string(nonCloudProv) != "off");
+            TtsCloudConfig blocked = TtsCloudConfig::fromAppConfig(iso);
+            EXPECT_TRUE(!blocked.enabled);
+            EXPECT_TRUE(!blocked.isUsable());
+            EXPECT_TRUE(blocked.endpoint.empty());
+            EXPECT_TRUE(blocked.apiKey.empty());
+            EXPECT_TRUE(blocked.model.empty());
+        }
+
+        // Local TTS config gating + family detection + multilingual routing plan
+        {
+            std::wstring fakeGguf = tempTestDirW() + L"hoverdict_fake_kokoro.gguf";
+            {
+                std::ofstream f(fsPathFromWide(fakeGguf), std::ios::binary | std::ios::trunc);
+                f << "GGUF";
+            }
+            InstalledModel kokoro;
+            kokoro.id = "kokoro-82m";
+            kokoro.displayName = "Kokoro 82M";
+            kokoro.role = ModelRole::TextToSpeech;
+            kokoro.modelPath = wideToUtf8(fakeGguf);
+
+            AppConfig locCfg = c2;
+            locCfg.ai.provider = "builtin_local";
+            locCfg.ai.enabled = true;
+            locCfg.ai.activeTtsModelId = "kokoro-82m";
+
+            TtsLocalConfig lOk = TtsLocalConfig::fromAppConfig(locCfg, { kokoro });
+            EXPECT_TRUE(lOk.isUsable());
+            EXPECT_EQ(detectLocalTtsFamily(lOk.modelId), LocalTtsFamily::Kokoro);
+
+            // Disabled in non-BuiltinLocal modes or when activeTtsModelId is empty/missing
+            AppConfig cloudMode = locCfg; cloudMode.ai.provider = "cloud_api";
+            EXPECT_TRUE(!TtsLocalConfig::fromAppConfig(cloudMode, { kokoro }).isUsable());
+            AppConfig extMode = locCfg; extMode.ai.provider = "external_local";
+            EXPECT_TRUE(!TtsLocalConfig::fromAppConfig(extMode, { kokoro }).isUsable());
+            AppConfig offMode = locCfg; offMode.ai.provider = "off"; offMode.ai.enabled = false;
+            EXPECT_TRUE(!TtsLocalConfig::fromAppConfig(offMode, { kokoro }).isUsable());
+            AppConfig sysTtsMode = locCfg; sysTtsMode.ai.activeTtsModelId.clear();
+            EXPECT_TRUE(!TtsLocalConfig::fromAppConfig(sysTtsMode, { kokoro }).isUsable());
+
+            // Kokoro routing: US -> af_heart/en-us, UK -> bf_emma/en-gb, Chinese -> unsupported (OS fallback)
+            TtsLocalConfig kokUs = lOk; kokUs.accent = "us";
+            TtsLocalConfig kokUk = lOk; kokUk.accent = "uk";
+            auto pKokUs = planLocalTtsRequest(kokUs, "homeostasis");
+            EXPECT_TRUE(pKokUs.supported && pKokUs.family == LocalTtsFamily::Kokoro && !pKokUs.forceCpuOnly &&
+                        pKokUs.voice == "af_heart" && pKokUs.lang == "en-us");
+            auto pKokUk = planLocalTtsRequest(kokUk, "schedule");
+            EXPECT_TRUE(pKokUk.supported && pKokUk.voice == "bf_emma" && pKokUk.lang == "en-gb");
+            auto pKokZh = planLocalTtsRequest(kokUs, "\xE4\xBD\xA0\xE5\xA5\xBD");
+            EXPECT_TRUE(!pKokZh.supported);
+
+            // Tiny-Voca routing: pure CPU (0 VRAM), EN-US F2, non-EN -> unsupported
+            InstalledModel tinyM = kokoro;
+            tinyM.id = "tiny-voca-4.5m";
+            tinyM.displayName = "Tiny-Voca 4.5M";
+            tinyM.modelPath = "models/tiny-voca-Q8_0.gguf";
+            locCfg.ai.activeTtsModelId = "tiny-voca-4.5m";
+            TtsLocalConfig lTiny = TtsLocalConfig::fromAppConfig(locCfg, { tinyM });
+            EXPECT_TRUE(lTiny.isUsable());
+            lTiny.accent = "uk";
+            auto pTinyEn = planLocalTtsRequest(lTiny, "algorithm");
+            EXPECT_TRUE(pTinyEn.supported && pTinyEn.family == LocalTtsFamily::TinyVoca && pTinyEn.forceCpuOnly &&
+                        pTinyEn.voice == "F2" && pTinyEn.lang == "en-us");
+            EXPECT_TRUE(!planLocalTtsRequest(lTiny, "\xE4\xBD\xA0\xE5\xA5\xBD").supported);
+
+            // LFM3-Audio routing: 19 languages supported, Cyrillic -> OS fallback
+            EXPECT_EQ(detectLocalTtsFamily("lfm3-audio-2b-q4_k_m"), LocalTtsFamily::LfmAudio);
+            TtsLocalConfig lfmUs = lOk;
+            lfmUs.modelId = "lfm3-audio-2b-q4_k_m";
+            lfmUs.displayName = "LFM3 Audio 2B";
+            lfmUs.modelPath = "models/LFM3-Audio-2B-Q4_K_M.gguf";
+            lfmUs.accent = "us";
+            TtsLocalConfig lfmUk = lfmUs; lfmUk.accent = "uk";
+            auto pLfmUs = planLocalTtsRequest(lfmUs, "ephemeral");
+            EXPECT_TRUE(pLfmUs.supported && pLfmUs.family == LocalTtsFamily::LfmAudio &&
+                        pLfmUs.voice == "female" && pLfmUs.lang == "en");
+            auto pLfmUk = planLocalTtsRequest(lfmUk, "ephemeral");
+            EXPECT_TRUE(pLfmUk.supported && pLfmUk.lang == "en-gb");
+            auto pLfmZh = planLocalTtsRequest(lfmUs, "\xE4\xBA\xBA\xE5\xB7\xA5\xE6\x99\xBA\xE8\x83\xBD");
+            EXPECT_TRUE(pLfmZh.supported && pLfmZh.lang == "zh");
+            auto pLfmJa = planLocalTtsRequest(lfmUs, "\xE3\x81\x93\xE3\x82\x93\xE3\x81\xAB\xE3\x81\xA1\xE3\x81\xAF");
+            EXPECT_TRUE(pLfmJa.supported && pLfmJa.lang == "ja");
+            auto pLfmKo = planLocalTtsRequest(lfmUs, "\xEC\x95\x88\xEB\x85\x95\xED\x95\x98\xEC\x84\xB8\xEC\x9A\x94");
+            EXPECT_TRUE(pLfmKo.supported && pLfmKo.lang == "ko");
+            auto pLfmTr = planLocalTtsRequest(lfmUs, "\xC4\xB0stanbul g\xC3\xBCzel");
+            EXPECT_TRUE(pLfmTr.supported && pLfmTr.lang == "tr");
+            auto pLfmRu = planLocalTtsRequest(lfmUs, "\xD0\x9F\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82");
+            EXPECT_TRUE(!pLfmRu.supported);
+
+            // Payload builder JSON validity
+            std::string body = buildLocalTtsPayloadJson(pKokUs, "hello");
+            JsonValue pj;
+            EXPECT_TRUE(JsonValue::parse(body, pj));
+            EXPECT_EQ(pj.get("input").asString(), std::string("hello"));
+            EXPECT_EQ(pj.get("response_format").asString(), std::string("pcm16"));
+            EXPECT_TRUE(pj.get("stream").asBool(false));
+            EXPECT_EQ(pj.get("voice").asString(), std::string("af_heart"));
+            EXPECT_EQ(pj.get("lang").asString(), std::string("en-us"));
+
+            removeFileIfExistsW(fakeGguf);
+        }
 
         removeFileIfExistsW(cfgPath);
     }
@@ -821,12 +933,12 @@ void testSmartCloudPipelineAndTts() {
         EXPECT_TRUE(shouldAttachVisionForCloudLookup(brokenSentHit, true, normalWinCtx));
         EXPECT_TRUE(!shouldAttachVisionForCloudLookup(cleanHit, true, normalWinCtx));
 
-        // (c) Deterministic spatial/temporal preposition recovery ("during" -> "在")
+        // (c) Universal discontinuous/split frame alignment resolution from LLM pairs (no language-specific tables)
         HighlightedText sent;
         sent.text = "Confucianism deeply shaped Japanese political institutions across major cities during the Edo period.";
         HighlightedText tr;
         tr.text = "\xE5\x84\x92\xE5\xAE\xB6\xE6\x80\x9D\xE6\x83\xB3\xE5\x9C\xA8\xE6\xB1\x9F\xE6\x88\xB7\xE6\x97\xB6\xE6\x9C\x9F\xE6\xB7\xB1\xE5\x88\xBB\xE5\xA1\x91\xE9\x80\xA0\xE4\xBA\x86\xE5\x90\x84\xE5\xA4\xA7\xE5\x9F\x8E\xE5\xB8\x82\xE7\x9A\x84\xE6\x97\xA5\xE6\x9C\xAC\xE6\x94\xBF\xE6\xB2\xBB\xE4\xBD\x93\xE5\x88\xB6\xE3\x80\x82";
-        std::vector<std::pair<std::string, std::string>> llmNoPrep = {
+        std::vector<std::pair<std::string, std::string>> llmWithPrep = {
             { "Confucianism", "\xE5\x84\x92\xE5\xAE\xB6\xE6\x80\x9D\xE6\x83\xB3" },
             { "deeply", "\xE6\xB7\xB1\xE5\x88\xBB" },
             { "shaped", "\xE5\xA1\x91\xE9\x80\xA0\xE4\xBA\x86" },
@@ -835,25 +947,25 @@ void testSmartCloudPipelineAndTts() {
             { "institutions", "\xE4\xBD\x93\xE5\x88\xB6" },
             { "major", "\xE5\x90\x84\xE5\xA4\xA7" },
             { "cities", "\xE5\x9F\x8E\xE5\xB8\x82" },
-            { "the", "\xE7\x9A\x84" },
+            { "during", "\xE5\x9C\xA8" },
             { "Edo", "\xE6\xB1\x9F\xE6\x88\xB7" },
             { "period", "\xE6\x97\xB6\xE6\x9C\x9F" }
         };
-        auto resolved = resolveWordAlignments(sent, tr, llmNoPrep);
-        bool recoveredDuring = false;
+        auto resolved = resolveWordAlignments(sent, tr, llmWithPrep);
+        bool alignedDuring = false;
         for (const auto& a : resolved) {
             if (a.sourceSpans.size() == 1 && a.translationSpans.size() == 1) {
                 std::string s = sent.text.substr(a.sourceSpans[0].start, a.sourceSpans[0].length);
                 std::string t = tr.text.substr(a.translationSpans[0].start, a.translationSpans[0].length);
-                if (s == "during" && t == "\xE5\x9C\xA8") recoveredDuring = true;
+                if (s == "during" && t == "\xE5\x9C\xA8") alignedDuring = true;
             }
         }
-        EXPECT_TRUE(recoveredDuring);
+        EXPECT_TRUE(alignedDuring);
 
         // (d) Live-chat speaker nickname stripping rule included in both Vision and Text prompts,
         //     and deferred-alignment fast prompt omits inline alignments cleanly.
-        EXPECT_TRUE(ai_detail::buildSentenceCleanupPromptRule(true).find("CHAT / LIVE-STREAM SPEAKER STRIPPING") != std::string::npos);
-        EXPECT_TRUE(ai_detail::buildSentenceCleanupPromptRule(false).find("CHAT / LIVE-STREAM SPEAKER STRIPPING") != std::string::npos);
+        EXPECT_TRUE(ai_detail::buildSentenceCleanupPromptRule(true).find("speaker handles") != std::string::npos);
+        EXPECT_TRUE(ai_detail::buildSentenceCleanupPromptRule(false).find("speaker handles") != std::string::npos);
         std::string fastEx = ai_detail::buildPromptExamplesForHover("Simplified Chinese", false);
         std::string fastVisSys = ai_detail::buildCloudHoverSystemPrompt(
             "Simplified Chinese", true, "hint", "dictRule", fastEx, false);
@@ -1467,9 +1579,8 @@ void testSmartCloudPipelineAndTts() {
                 "\xE3\x80\x8C[[\xE7\x8F\xBE\xE5\x9C\xA8\xE5\x9C\xB0]]\xE3\x80\x8D\xE3\x82\x92\xE8\x8B\xB1\xE8\xAA\x9E\xE3\x81\xAB\xE8\xA8\xB3\xE3\x81\x99\xE3\x81\xA8\xE3\x80\x8CYou are here\xE3\x80\x8D\xE3\x81\xA8\xE8\xA6\x8B\xE3\x81\x8B\xE3\x81\x91\xE3\x82\x8B\xE3\x80\x8C\xE7\x8F\xBE\xE5\x9C\xA8\xE5\x9C\xB0\xE3\x80\x8D\xE8\xA1\xA8\xE7\xA4\xBA\xE3\x81\xAF\xE8\x8B\xB1\xE5\x8D\x98\xE8\xAA\x9E\xE4\xB8\x80\xE3\x81\xA4\xE3\x81\xA7\xE3\x81\xAF\xE7\x84\xA1\xE3\x81\x8B\xE3\x81\xA3\xE3\x81\x9F\xE3\x81\xA8\xE6\x80\x9D\xE3\x81\x84\xE3\x81\xBE\xE3\x81\x99\xE3\x80\x82");
             HighlightedText genTr = parseHighlightMarkers(
                 "\xE5\xB0\x86\xE2\x80\x9C[[\xE5\xBD\x93\xE5\x89\x8D\xE4\xBD\x8D\xE7\xBD\xAE]]\xE2\x80\x9D\xE7\xBF\xBB\xE8\xAF\x91\xE6\x88\x90\xE8\x8B\xB1\xE6\x96\x87\xE6\x97\xB6\xE5\xB8\xB8\xE7\x9C\x8B\xE5\x88\xB0\xE7\x9A\x84\xE2\x80\x9CYou are here\xE2\x80\x9D\xE6\xA0\x87\xE8\xAF\x86\xEF\xBC\x8C\xE6\x88\x91\xE6\x83\xB3\xE5\xB9\xB6\xE4\xB8\x8D\xE6\x98\xAF\xE5\x8D\x95\xE4\xB8\xAA\xE8\x8B\xB1\xE6\x96\x87\xE5\x8D\x95\xE8\xAF\x8D\xE3\x80\x82");
-            std::vector<WordAlignment> seedAlign = resolveWordAlignments(genSent, genTr, {});
             std::vector<WordAlignment> refinedAlign;
-            EXPECT_TRUE(AiClient::alignSentencePair(liveCfg, genSent, genTr, nullptr, refinedAlign, nullptr, &seedAlign));
+            EXPECT_TRUE(AiClient::alignSentencePair(liveCfg, genSent, genTr, refinedAlign, nullptr));
             std::cout << "[LIVE] Japanese Phase-2 align ('現在地' x2): pairs=" << refinedAlign.size() << "\n";
             EXPECT_TRUE(refinedAlign.size() >= 6);
         }

@@ -23,13 +23,16 @@ std::string convertInlineBracketedPinyin(const std::string& text);
 // or an incomplete suffix stub (e.g. ECDICT "-tiv" for a non-suffix headword).
 bool isMissingOrStubPhonetic(const std::string& phonetic, const std::string& headword = "");
 bool hasPinyinUniqueToneMark(const std::string& s);
+bool looksLikeChinesePinyinForNonChineseWord(const std::string& word, const std::string& phonetic);
+bool isCrossScriptInvalidLemma(const std::string& word, const std::string& lemma);
 bool isPureInflectionStubEntry(const DictEntry& entry);
 bool isChineseHeadwordDictSource(const std::string& source, const std::string& phonetic = "");
-// Strips Chinese-only dictionary matches (e.g. CC-CEDICT Pinyin entries) when surrounding context or AI reading
-// is Japanese (Kana) or Korean (Hangul), preserving any installed Japanese/Korean dictionary blocks.
+// Strips Chinese-only dictionary matches (e.g. CC-CEDICT Pinyin entries) when surrounding context, AI reading,
+// or AI-detected source language is Japanese or Korean, preserving any installed Japanese/Korean dictionary blocks.
 bool stripMismatchedChineseDictForContext(DictEntry& dict,
                                           const std::string& contextSentence,
-                                          const std::string& aiPhonetic = "");
+                                          const std::string& aiPhonetic = "",
+                                          const std::string& aiSourceLang = "");
 
 // Normalizes a raw phonetic string (from offline dictionary or LLM) for storage in DictEntry::phonetic:
 // - Rejects missing/stub/garbage/multiline/overlong values.

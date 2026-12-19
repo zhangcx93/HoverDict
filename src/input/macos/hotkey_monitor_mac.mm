@@ -192,6 +192,7 @@ struct HotkeyMonitor::Impl {
     CFMachPortRef moveTap = nullptr;
     bool moveTapEnabled = false;
     CFRunLoopTimerRef holdTimer = nullptr;
+    CFRunLoopTimerRef dismissTimer = nullptr;
     std::mutex mu;
 
     std::atomic<int> lastPressureStage{ 0 };
@@ -564,6 +565,31 @@ struct HotkeyMonitor::Impl {
         if (holdTimer) CFRunLoopAddTimer(runLoop, holdTimer, kCFRunLoopCommonModes);
     }
 
+    static void dismissTimerCallback(CFRunLoopTimerRef /*timer*/, void* info) {
+        auto* self = static_cast<Impl*>(info);
+        if (self) {
+            self->state.onDismissTimer(self->makeOps());
+            self->syncMoveTapEnabledOnTapThread();
+        }
+    }
+
+    void cancelDismissTimerOnTapThread() {
+        if (dismissTimer) {
+            CFRunLoopTimerInvalidate(dismissTimer);
+            CFRelease(dismissTimer);
+            dismissTimer = nullptr;
+        }
+    }
+
+    void scheduleDismissTimerOnTapThread(uint32_t delayMs) {
+        cancelDismissTimerOnTapThread();
+        if (!runLoop) return;
+        CFRunLoopTimerContext ctx{ 0, this, nullptr, nullptr, nullptr };
+        CFAbsoluteTime fireAt = CFAbsoluteTimeGetCurrent() + static_cast<double>(delayMs) / 1000.0;
+        dismissTimer = CFRunLoopTimerCreate(kCFAllocatorDefault, fireAt, 0, 0, 0, dismissTimerCallback, &ctx);
+        if (dismissTimer) CFRunLoopAddTimer(runLoop, dismissTimer, kCFRunLoopCommonModes);
+    }
+
     HotkeyOps makeOps() {
         return HotkeyOps{
             [](void* ctx) -> uint64_t {
@@ -595,6 +621,16 @@ struct HotkeyMonitor::Impl {
                 auto* s = static_cast<Impl*>(ctx);
                 if (s->testHooks && s->testHooks->killHoldTimer) { s->testHooks->killHoldTimer(s->testHooks->ctx); return; }
                 s->cancelHoldTimerOnTapThread();
+            },
+            [](void* ctx, uint32_t delayMs) {
+                auto* s = static_cast<Impl*>(ctx);
+                if (s->testHooks && s->testHooks->setDismissTimer) { s->testHooks->setDismissTimer(s->testHooks->ctx, delayMs); return; }
+                s->scheduleDismissTimerOnTapThread(delayMs);
+            },
+            [](void* ctx) {
+                auto* s = static_cast<Impl*>(ctx);
+                if (s->testHooks && s->testHooks->killDismissTimer) { s->testHooks->killDismissTimer(s->testHooks->ctx); return; }
+                s->cancelDismissTimerOnTapThread();
             },
             [](void* ctx, PopupSnapshot& out) -> bool {
                 return static_cast<Impl*>(ctx)->popupStore.readLockFree(out);
@@ -835,6 +871,7 @@ bool HotkeyMonitor::start(EventCallback onEvent, const AppConfig& cfg) {
             CFRunLoopRun();
 
             impl_->cancelHoldTimerOnTapThread();
+            impl_->cancelDismissTimerOnTapThread();
             CGEventTapEnable(tap, false);
             CFRunLoopRemoveSource(rl, src, kCFRunLoopCommonModes);
             CFRelease(src);
@@ -908,6 +945,7 @@ void HotkeyMonitor::updateConfig(const AppConfig& cfg) {
             auto ops = impl_->makeOps();
             impl_->state.cancelActiveRegionDrag(ops);
             impl_->state.cancelPendingHold(ops);
+            impl_->state.cancelDeferredAutoLeave(ops);
             impl_->state.reset(next, false);
             if (impl_->eventTap) CGEventTapEnable(impl_->eventTap, enableTap);
             impl_->syncMoveTapEnabledOnTapThread();
@@ -975,12 +1013,19 @@ void HotkeyMonitor::resetAndReinstall() {
 }
 
 void HotkeyMonitor::updatePopupState(bool visible, const RectI& cardRect, const RectI& anchorWordRect,
-                                     bool isNewShow, bool pinned, bool requireEnterBeforeAutoLeave) {
-    // Only wake tap thread when visibility/pin changes (not on height animation frames).
-    if (impl_->popupStore.update(visible, cardRect, anchorWordRect, isNewShow, pinned, requireEnterBeforeAutoLeave)) {
+                                     bool isNewShow, bool pinned, bool requireEnterBeforeAutoLeave,
+                                     bool ttsHoldAutoLeave) {
+    // Only wake tap thread when visibility/pin/TTS-hold/generation changes (not on height animation frames).
+    if (impl_->popupStore.update(visible, cardRect, anchorWordRect, isNewShow, pinned,
+                                 requireEnterBeforeAutoLeave, ttsHoldAutoLeave)) {
+        if (impl_->testHooks) {
+            impl_->state.onPopupStateChanged(impl_->makeOps());
+            return;
+        }
         std::lock_guard<std::mutex> lk(impl_->mu);
         if (impl_->runLoop) {
             CFRunLoopPerformBlock(impl_->runLoop, kCFRunLoopCommonModes, ^{
+                impl_->state.onPopupStateChanged(impl_->makeOps());
                 impl_->syncMoveTapEnabledOnTapThread();
             });
             CFRunLoopWakeUp(impl_->runLoop);
@@ -1009,10 +1054,15 @@ void HotkeyMonitor::fireHoldTimerForTest() {
     impl_->state.onHoldTimer(impl_->makeOps());
 }
 
+void HotkeyMonitor::fireDismissTimerForTest() {
+    impl_->state.onDismissTimer(impl_->makeOps());
+}
+
 void HotkeyMonitor::resetKeyStateForTest() {
     auto ops = impl_->makeOps();
     impl_->state.cancelActiveRegionDrag(ops);
     impl_->state.cancelPendingHold(ops);
+    impl_->state.cancelDeferredAutoLeave(ops);
     impl_->state.resetKeys();
 }
 

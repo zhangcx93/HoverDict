@@ -466,6 +466,12 @@ std::vector<std::string> splitCaptionSentences(const std::string& text) {
             }
             if (i >= t.size() || t[i] == ' ' || t[i] == '\t' || t[i] == '\n') {
                 isSplit = true;
+            } else {
+                size_t peek = i;
+                const uint32_t nextCp = decodeUtf8Codepoint(t, peek);
+                if (isCjkIdeographCp(nextCp) || isKanaCp(nextCp) || isHangulCp(nextCp)) {
+                    isSplit = true;
+                }
             }
         } else if (cp == 0x3002u || cp == 0xFF1Fu || cp == 0xFF01u) { // 。？！
             while (i < t.size()) {
@@ -596,6 +602,67 @@ bool stripCommittedTurnAnchors(const std::string& text,
             matchSingleAnchorTokens(textToks, 0, onlyAnchor, dummyEnd, &matched);
             if (matched >= 2 && matched * 4 >= M) {
                 bestEndTi = estimateRewrittenAnchorEndTi(text, textToks, 0, M);
+                matchedThroughLast = true;
+            }
+        }
+    }
+
+    if (!matchedThroughLast) {
+        // Fallback 3: audio sliding window (Gemini Live or local rolling Qwen3-ASR) clipped the front
+        // of `lastAnchor`, leaving a high-confidence trailing suffix of `lastAnchor` at `textToks[0]`.
+        const auto& lastAnchor = *anchorList.back();
+        const size_t M = lastAnchor.size();
+        if (M >= 4 && textToks.size() >= 2) {
+            auto isSingleCjkOrHangulTok = [](const std::string& norm) {
+                if (norm.empty()) return false;
+                size_t p = 0;
+                const uint32_t cp = decodeUtf8Codepoint(norm, p);
+                return p == norm.size() && (isCjkIdeographCp(cp) || isKanaCp(cp) || isHangulCp(cp));
+            };
+            size_t cjkToks = 0;
+            for (const auto& t : lastAnchor) {
+                if (isSingleCjkOrHangulTok(t)) ++cjkToks;
+            }
+            const bool cjkAnchor = (cjkToks * 2 >= M);
+            const size_t minSuffixToks = cjkAnchor ? 4u : 2u;
+
+            size_t bestSufEnd = 0;
+            size_t bestSufScore = 0;
+            for (size_t startA = 1; startA + minSuffixToks <= M; ++startA) {
+                const size_t S = M - startA;
+                size_t ai = startA;
+                size_t ti = 0;
+                size_t exact = 0;
+                size_t fuzzy = 0;
+                size_t matchedCps = 0;
+                while (ai < M && ti < textToks.size()) {
+                    if (textToks[ti].norm == lastAnchor[ai]) {
+                        ++exact;
+                        matchedCps += countUtf8Codepoints(textToks[ti].norm);
+                        ++ai;
+                        ++ti;
+                    } else if (fuzzy == 0 && areCaptionWordsFuzzyEchoEqual(textToks[ti].norm, lastAnchor[ai])) {
+                        ++fuzzy;
+                        matchedCps += countUtf8Codepoints(textToks[ti].norm);
+                        ++ai;
+                        ++ti;
+                    } else {
+                        break;
+                    }
+                }
+                if (ai != M || ti == 0) continue; // Must consume cleanly to the very end of `lastAnchor`
+                const bool endedWithPunct = hasClauseOrSentencePunctAfter(text, textToks[ti - 1].endByte);
+                const bool confident = cjkAnchor
+                    ? (exact >= 4u)
+                    : ((exact >= 3u && matchedCps >= 10u) ||
+                       (exact >= 2u && fuzzy == 0 && matchedCps >= 10u && endedWithPunct));
+                if (confident && matchedCps > bestSufScore) {
+                    bestSufScore = matchedCps;
+                    bestSufEnd = ti;
+                }
+            }
+            if (bestSufEnd > 0) {
+                bestEndTi = bestSufEnd;
                 matchedThroughLast = true;
             }
         }

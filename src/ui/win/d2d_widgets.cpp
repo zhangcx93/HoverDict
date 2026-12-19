@@ -52,6 +52,7 @@ std::string browseForDictionaryFile(HWND owner, UiLang lang) {
 }
 
 std::wstring formatVramEst(float gb) {
+    if (gb <= 0.01f) return L"0 VRAM (CPU)";
     wchar_t buf[32]{};
     swprintf_s(buf, L"~%.1f GB VRAM", gb);
     return buf;

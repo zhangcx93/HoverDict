@@ -102,6 +102,7 @@ bool translateWinMouseMsg(WPARAM wParam, POINT pt, DWORD mouseData, MouseEvent& 
 
 struct HotkeyMonitor::Impl {
     static constexpr UINT_PTR kHoldTimerId = 2001;
+    static constexpr UINT_PTR kDismissTimerId = 2002;
     static constexpr UINT WM_HOOK_APPLY_CONFIG        = WM_APP + 1;
     static constexpr UINT WM_HOOK_SHUTDOWN            = WM_APP + 2;
     static constexpr UINT WM_HOOK_RESET_KEYS          = WM_APP + 3;
@@ -190,6 +191,16 @@ struct HotkeyMonitor::Impl {
                 auto* s = static_cast<Impl*>(ctx);
                 if (s->testHooks && s->testHooks->killHoldTimer) { s->testHooks->killHoldTimer(s->testHooks->ctx); return; }
                 if (HWND hw = s->hookHwnd.load(std::memory_order_relaxed)) KillTimer(hw, kHoldTimerId);
+            },
+            [](void* ctx, uint32_t delayMs) {
+                auto* s = static_cast<Impl*>(ctx);
+                if (s->testHooks && s->testHooks->setDismissTimer) { s->testHooks->setDismissTimer(s->testHooks->ctx, delayMs); return; }
+                if (HWND hw = s->hookHwnd.load(std::memory_order_relaxed)) SetTimer(hw, kDismissTimerId, static_cast<UINT>(delayMs), nullptr);
+            },
+            [](void* ctx) {
+                auto* s = static_cast<Impl*>(ctx);
+                if (s->testHooks && s->testHooks->killDismissTimer) { s->testHooks->killDismissTimer(s->testHooks->ctx); return; }
+                if (HWND hw = s->hookHwnd.load(std::memory_order_relaxed)) KillTimer(hw, kDismissTimerId);
             },
             [](void* ctx, PopupSnapshot& out) -> bool {
                 return static_cast<Impl*>(ctx)->popupStore.readLockFree(out);
@@ -297,6 +308,7 @@ struct HotkeyMonitor::Impl {
 
         state.cancelActiveRegionDrag(makeOps());
         state.cancelPendingHold(makeOps());
+        state.cancelDeferredAutoLeave(makeOps());
         uninstallHooks();
         Impl* expected = this;
         sInstance.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
@@ -347,11 +359,17 @@ struct HotkeyMonitor::Impl {
                 self->syncHooksOnHookThread(false);
                 return 0;
             }
+            if (msg == WM_TIMER && wParam == kDismissTimerId) {
+                self->state.onDismissTimer(self->makeOps());
+                self->syncHooksOnHookThread(false);
+                return 0;
+            }
             if (msg == WM_HOOK_APPLY_CONFIG) {
                 HookConfig next{};
                 { std::lock_guard<std::mutex> lock(self->cfgMu); next = self->pendingCfg; }
                 self->state.cancelActiveRegionDrag(self->makeOps());
                 self->state.cancelPendingHold(self->makeOps());
+                self->state.cancelDeferredAutoLeave(self->makeOps());
                 self->state.reset(next, false);
                 self->syncHooksOnHookThread(false);
                 return 0;
@@ -378,6 +396,7 @@ struct HotkeyMonitor::Impl {
             }
             if (msg == WM_HOOK_SYNC_HOOKS) {
                 self->syncHooksPending.store(false, std::memory_order_release);
+                self->state.onPopupStateChanged(self->makeOps());
                 self->syncHooksOnHookThread(false);
                 return 0;
             }
@@ -552,10 +571,16 @@ bool HotkeyMonitor::isHealthy() const {
 }
 
 void HotkeyMonitor::updatePopupState(bool visible, const RectI& cardRect, const RectI& anchorWordRect,
-                                     bool isNewShow, bool pinned, bool requireEnterBeforeAutoLeave) {
-    // Only wake hook thread when visibility/pin changes (not on height animation frames).
-    if (impl_->popupStore.update(visible, cardRect, anchorWordRect, isNewShow, pinned, requireEnterBeforeAutoLeave)) {
-        impl_->requestSyncHooks();
+                                     bool isNewShow, bool pinned, bool requireEnterBeforeAutoLeave,
+                                     bool ttsHoldAutoLeave) {
+    // Only wake hook thread when visibility/pin/TTS-hold/generation changes (not on height animation frames).
+    if (impl_->popupStore.update(visible, cardRect, anchorWordRect, isNewShow, pinned,
+                                 requireEnterBeforeAutoLeave, ttsHoldAutoLeave)) {
+        if (impl_->testHooks) {
+            impl_->state.onPopupStateChanged(impl_->makeOps());
+        } else {
+            impl_->requestSyncHooks();
+        }
     }
 }
 
@@ -580,10 +605,15 @@ void HotkeyMonitor::fireHoldTimerForTest() {
     impl_->state.onHoldTimer(impl_->makeOps());
 }
 
+void HotkeyMonitor::fireDismissTimerForTest() {
+    impl_->state.onDismissTimer(impl_->makeOps());
+}
+
 void HotkeyMonitor::resetKeyStateForTest() {
     auto ops = impl_->makeOps();
     impl_->state.cancelActiveRegionDrag(ops);
     impl_->state.cancelPendingHold(ops);
+    impl_->state.cancelDeferredAutoLeave(ops);
     impl_->state.resetKeys();
 }
 

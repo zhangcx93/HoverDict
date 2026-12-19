@@ -858,49 +858,256 @@ void testBidirectionalWordAlignments() {
         HighlightedText tr = parseHighlightMarkers(
             "\xE6\xA8\xB1\xE8\x8A\xB1\xE9\x82\xA3\xE8\xBD\xAC\xE7\x9E\xAC\xE5\x8D\xB3\xE9\x80\x9D\xE7\x9A\x84\xE7\xBE\x8E\xEF\xBC\x8C\xE5\x9C\xA8\xE6\x98\xA5\xE6\x97\xA5\xE6\x97\xA0\xE5\xA4\x84\xE4\xB8\x8D\xE5\x9C\xA8\xE7\x9A\x84\xE5\x96\xA7\xE5\x9A\xA3\xE4\xB8\xAD\xE6\x98\xBE\xE5\xBE\x97\xE6\xA0\xBC\xE5\xA4\x96[[\xE5\x9D\x9A\xE9\x9F\xA7]]\xE3\x80\x82");
 
-        // Bogus 4B outlier pairs must be rejected while valid pairs survive
+        // Bogus punctuation-only & whole-clause outlier pairs must be rejected across all scripts while valid pairs survive
         std::vector<std::pair<std::string, std::string>> noisyPairs = {
-            { "The", "\xE6\xA8\xB1\xE8\x8A\xB1\xE9\x82\xA3" },                     // article -> 3-char CJK noun phrase (reject)
-            { "blossoms", "\xE9\x82\xA3" },                                        // long noun -> lone particle 那 (reject)
-            { "feels", "\xE5\x9C\xA8\xE6\x98\xA5\xE6\x97\xA5\xE6\x97\xA0\xE5\xA4\x84\xE4\xB8\x8D\xE5\x9C\xA8\xE7\x9A\x84\xE5\x96\xA7\xE5\x9A\xA3\xE4\xB8\xAD" }, // 1 word -> 11-char clause (reject)
+            { "Did", "\xEF\xBC\x9F" },                                             // word -> punctuation ？ (reject)
+            { "bustle", "\xEF\xBC\x8C" },                                          // word -> comma ， (reject)
+            { "\xEF\xBC\x81", "\xEF\xBC\x81" },                                    // punctuation -> punctuation (reject)
+            { "feels", "\xE5\x9C\xA8\xE6\x98\xA5\xE6\x97\xA5\xE6\x97\xA0\xE5\xA4\x84\xE4\xB8\x8D\xE5\x9C\xA8\xE7\x9A\x84\xE5\x96\xA7\xE5\x9A\xA3\xE4\xB8\xAD" }, // 1 word -> whole clause (reject)
+            { "cherry blossoms", "\xE6\xA8\xB1\xE8\x8A\xB1" },                     // valid compound (keep)
             { "resilient", "\xE5\x9D\x9A\xE9\x9F\xA7" }                            // valid anchor (keep)
         };
         auto cleaned = resolveWordAlignments(sent, tr, noisyPairs);
-        EXPECT_EQ(cleaned.size(), static_cast<size_t>(1));
-        EXPECT_EQ(sliceSpans(sent.text, cleaned[0].sourceSpans), std::string("resilient"));
-        EXPECT_EQ(sliceSpans(tr.text, cleaned[0].translationSpans), std::string("\xE5\x9D\x9A\xE9\x9F\xA7"));
+        EXPECT_EQ(cleaned.size(), static_cast<size_t>(2));
+        EXPECT_EQ(sliceSpans(sent.text, cleaned[0].sourceSpans), std::string("cherry blossoms"));
+        EXPECT_EQ(sliceSpans(tr.text, cleaned[0].translationSpans), std::string("\xE6\xA8\xB1\xE8\x8A\xB1"));
+        EXPECT_EQ(sliceSpans(sent.text, cleaned[1].sourceSpans), std::string("resilient"));
+        EXPECT_EQ(sliceSpans(tr.text, cleaned[1].translationSpans), std::string("\xE5\x9D\x9A\xE9\x9F\xA7"));
 
-        // Deterministic offline-dictionary aligner enriches unclaimed compounds & content words in <1ms
-        auto mockDict = [](const std::string& w) -> DictEntry {
-            DictEntry e;
-            std::string low = toLowerAscii(w);
-            if (low == "cherry blossom") { e.found = true; e.senses.push_back({ "n.", "\xE6\xA8\xB1\xE8\x8A\xB1", "" }); }
-            else if (low == "ephemeral") { e.found = true; e.senses.push_back({ "adj.", "\xE7\x9F\xAD\xE6\x9A\x82\xE7\x9A\x84\xEF\xBC\x9B\xE8\xBD\xAC\xE7\x9E\xAC\xE5\x8D\xB3\xE9\x80\x9D\xE7\x9A\x84", "" }); }
-            else if (low == "beauty")    { e.found = true; e.senses.push_back({ "n.", "\xE7\xBE\x8E\xEF\xBC\x9B\xE7\xBE\x8E\xE4\xB8\xBD", "" }); }
-            else if (low == "feels")     { e.found = true; e.senses.push_back({ "v.", "\xE6\x84\x9F\xE8\xA7\x89\xEF\xBC\x9B\xE6\x98\xBE\xE5\xBE\x97", "" }); }
-            else if (low == "remarkably"){ e.found = true; e.senses.push_back({ "adv.", "\xE6\xA0\xBC\xE5\xA4\x96\xEF\xBC\x9B\xE6\x98\xBE\xE8\x91\x97\xE5\x9C\xB0", "" }); }
-            else if (low == "ubiquitous"){ e.found = true; e.senses.push_back({ "adj.", "\xE6\x97\xA0\xE5\xA4\x84\xE4\xB8\x8D\xE5\x9C\xA8\xE7\x9A\x84", "" }); }
-            else if (low == "bustle")    { e.found = true; e.senses.push_back({ "n.", "\xE5\x96\xA7\xE5\x9A\xA3\xEF\xBC\x9B\xE5\xBF\x99\xE7\xA2\x8C", "" }); }
-            return e;
-        };
-        augmentWordAlignmentsWithDict(sent, tr, mockDict, cleaned);
-        EXPECT_TRUE(cleaned.size() >= 7);
+        // Missing Phase-1 translation highlight (e.g. Arabic RTL) backfills cleanly from Phase-2 alignment
+        HighlightedText arSent = parseHighlightMarkers(
+            "\xD9\x8A\xD8\xB9\xD8\xAA\xD9\x85\xD8\xAF \xD8\xA7\xD9\x84\xD8\xB0\xD9\x83\xD8\xA7\xD8\xA1 [[\xD8\xA7\xD9\x84\xD8\xA7\xD8\xB5\xD8\xB7\xD9\x86\xD8\xA7\xD8\xB9\xD9\x8A]] \xD8\xB9\xD9\x84\xD9\x89 \xD9\x86\xD9\x85\xD8\xA7\xD8\xB0\xD8\xAC.");
+        HighlightedText arTr{ "\xE4\xBA\xBA\xE5\xB7\xA5\xE6\x99\xBA\xE8\x83\xBD\xE4\xBE\x9D\xE8\xB5\x96\xE4\xBA\x8E\xE6\xA8\xA1\xE5\x9E\x8B\xE3\x80\x82", {} };
+        auto arAligns = resolveWordAlignments(arSent, arTr, {
+            { "\xD8\xA7\xD9\x84\xD8\xB0\xD9\x83\xD8\xA7\xD8\xA1", "\xE6\x99\xBA\xE8\x83\xBD" },
+            { "\xD8\xA7\xD9\x84\xD8\xA7\xD8\xB5\xD8\xB7\xD9\x86\xD8\xA7\xD8\xB9\xD9\x8A", "\xE4\xBA\xBA\xE5\xB7\xA5" },
+            { "\xD9\x86\xD9\x85\xD8\xA7\xD8\xB0\xD8\xAC", "\xE6\xA8\xA1\xE5\x9E\x8B" }
+        }, /*preferPhase1Highlight=*/false);
+        EXPECT_TRUE(backfillTranslationHighlightFromAlignments(arSent, arTr, arAligns));
+        EXPECT_EQ(extractFirstHl(arTr), std::string("\xE4\xBA\xBA\xE5\xB7\xA5"));
+    }
 
-        auto hasPair = [&](const std::string& wantS, const std::string& wantT) {
-            for (const auto& a : cleaned) {
-                if (sliceSpans(sent.text, a.sourceSpans) == wantS &&
-                    sliceSpans(tr.text, a.translationSpans) == wantT) {
-                    return true;
-                }
+    // 8) Local VLM typo-prompt gating, Korean/Japanese target-language separation, & 2-syllable Korean highlighting
+    {
+        DictEntry missDict; missDict.found = false;
+        DictEntry foundDict; foundDict.found = true; foundDict.headword = "justice";
+
+        // Vision Fallback (nullptr) and non-Latin / code tokens must NEVER prime local models with spelling-typo rules
+        EXPECT_TRUE(!ai_detail::shouldEnableTypoPrompt(nullptr, ""));
+        EXPECT_TRUE(!ai_detail::shouldEnableTypoPrompt(&missDict, "\xED\x8A\xB8\xEB\x9F\xBC\xED\x94\x84")); // 트럼프
+        EXPECT_TRUE(!ai_detail::shouldEnableTypoPrompt(&missDict, "\xEC\xA7\x80\xEA\xB8\x88"));             // 지금
+        EXPECT_TRUE(!ai_detail::shouldEnableTypoPrompt(&missDict, "\xD8\xA7\xD9\x84\xD8\xB0\xD9\x83\xD8\xA7\xD8\xA1")); // الذكاء
+        EXPECT_TRUE(!ai_detail::shouldEnableTypoPrompt(&missDict, "iGluSnFR3"));
+        EXPECT_TRUE(!ai_detail::shouldEnableTypoPrompt(&foundDict, "justice"));
+
+        // Unknown plain Latin tokens (e.g. Juestic, homeostacis) DO enable typo checking
+        EXPECT_TRUE(ai_detail::shouldEnableTypoPrompt(&missDict, "Juestic"));
+        EXPECT_TRUE(ai_detail::shouldEnableTypoPrompt(&missDict, "homeostacis"));
+
+        const std::string vfHint = ai_detail::formatDictGapHintForPrompt(nullptr, "");
+        EXPECT_TRUE(vfHint.find("typo") == std::string::npos);
+        const std::string koHint = ai_detail::formatDictGapHintForPrompt(&missDict, "\xED\x8A\xB8\xEB\x9F\xBC\xED\x94\x84");
+        EXPECT_TRUE(koHint.find("typo") == std::string::npos);
+        const std::string latinTypoHint = ai_detail::formatDictGapHintForPrompt(&missDict, "Juestic");
+        EXPECT_TRUE(latinTypoHint.find("typo_of") != std::string::npos);
+
+        const std::string noTypoSys = ai_detail::buildLocalHoverSystemPrompt("Simplified Chinese", true, "", false, true);
+        EXPECT_TRUE(noTypoSys.find("typo_of") == std::string::npos);
+        EXPECT_TRUE(noTypoSys.find("r\xC9\xAA\xCB\x88z\xC9\xAAli\xC9\x99nt") != std::string::npos);
+        const std::string withTypoSys = ai_detail::buildLocalHoverSystemPrompt("Simplified Chinese", false, "", true, false);
+        EXPECT_TRUE(withTypoSys.find("typo_of") != std::string::npos);
+
+        // Parsing JSON without `typo_of` key (HoverExplainFastNoTypo) succeeds cleanly
+        AiExplainResult noTypoRes;
+        EXPECT_TRUE(parseAiExplainJson(
+            R"({"word":"트럼프","phonetic":"tʰɯɾʌmpʰɯ","lemma":"","dict_def":"n. 特朗普","context_meaning":"特朗普（美国前总统）","in_sentence":true,"sentence":"[[트럼프]]는 기자회견에서 말했다.","translation":"[[特朗普]]在记者会上说道。","highlight_in_translation":"特朗普"})",
+            OcrHit{}, noTypoRes));
+        EXPECT_TRUE(noTypoRes.ok && noTypoRes.typoOf.empty() && noTypoRes.hasSentence());
+        EXPECT_EQ(noTypoRes.word, std::string("\xED\x8A\xB8\xEB\x9F\xBC\xED\x94\x84"));
+        EXPECT_EQ(extractFirstHl(noTypoRes.translation), std::string("\xE7\x89\xB9\xE6\x9C\x97\xE6\x99\xAE"));
+
+        // Korean and Japanese must NOT match Simplified Chinese in inputProbablyMatchesTargetLang,
+        // and a single 6-syllable Korean word must NOT be misclassified as a sentence!
+        EXPECT_TRUE(!ai_detail::inputProbablyMatchesTargetLang("\xED\x8A\xB8\xEB\x9F\xBC\xED\x94\x84 \xEB\x8C\x80\xED\x86\xB5\xEB\xA0\xB9", "Simplified Chinese"));
+        EXPECT_TRUE(!ai_detail::inputProbablyMatchesTargetLang("\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E\xE3\x81\xAE\xE3\x83\x86\xE3\x82\xB9\xE3\x83\x88", "Simplified Chinese"));
+        EXPECT_TRUE(ai_detail::inputProbablyMatchesTargetLang("\xE7\xA5\x9E\xE7\xBB\x8F\xE7\xBD\x91\xE7\xBB\x9C\xE6\xA8\xA1\xE5\x9E\x8B", "Simplified Chinese"));
+        EXPECT_TRUE(ai_detail::inputProbablyMatchesTargetLang("\xED\x8A\xB8\xEB\x9F\xBC\xED\x94\x84 \xEB\x8C\x80\xED\x86\xB5\xEB\xA0\xB9", "Korean"));
+        EXPECT_TRUE(!ai_detail::inputLooksLikeSentence("\xEC\xBB\xA4\xEB\xAE\xA4\xEB\x8B\x88\xEC\xBC\x80\xEC\x9D\xB4\xEC\x85\x98")); // 커뮤니케이션
+        EXPECT_TRUE(ai_detail::inputLooksLikeSentence("\xED\x8A\xB8\xEB\x9F\xBC\xED\x94\x84 \xEB\x8C\x80\xED\x86\xB5\xEB\xA0\xB9"));
+
+        // 2-syllable Korean stem matches particle-attached eojeol in sentence highlighting
+        auto koStem1 = highlightWordInSentence("\xEC\xA7\x80\xEA\xB8\x88\xEC\x9D\x80 \xEC\xA1\xB0\xEA\xB8\x88 \xEB\xB0\x94\xEB\xB9\xA0\xEC\x9A\x94.", "\xEC\xA7\x80\xEA\xB8\x88");
+        EXPECT_EQ(extractFirstHl(koStem1), std::string("\xEC\xA7\x80\xEA\xB8\x88\xEC\x9D\x80")); // 지금은
+        auto koStem2 = highlightWordInSentence("\xED\x95\x9C\xEA\xB5\xAD\xEC\x97\x90\xEC\x84\x9C \xEA\xB0\x80\xEC\x9E\xA5 \xEC\x9D\xB8\xEA\xB8\xB0 \xEC\x9E\x88\xEB\x8A\x94 \xEC\x9D\x8C\xEC\x8B\x9D\xEC\x9D\xB4\xEB\x8B\xA4.", "\xED\x95\x9C\xEA\xB5\xAD");
+        EXPECT_EQ(extractFirstHl(koStem2), std::string("\xED\x95\x9C\xEA\xB5\xAD\xEC\x97\x90\xEC\x84\x9C")); // 한국에서
+
+        // 9) Vision OCR diacritic/truncation correction (e.g. Spanish "promoci6n" -> OCR "promoci" -> VLM "promoción")
+        //    must NOT enable typo_of on digit-corrupted rawTokens AND must NOT revert `ai.word` when VLM sets typo_of
+        //    for an unindexed foreign language!
+        EXPECT_TRUE(!ai_detail::shouldEnableTypoPrompt(&missDict, "promoci", "promoci6n"));
+        EXPECT_TRUE(ai_detail::shouldEnableTypoPrompt(&missDict, "Juestic", "Juestic!"));
+        auto noSpanishDict = [](const std::string&) { return DictEntry{}; };
+
+        AiExplainResult esAi;
+        esAi.ok = true;
+        esAi.word = "promoci\xC3\xB3n";
+        esAi.typoOf = "promoci";
+        esAi.sentence = parseHighlightMarkers("Soy yo ahora mismo hablando del equipo de [[promoci\xC3\xB3n]] de Dune Parte Tres.");
+        TypoResolutionResult esRes = resolveSpellingTypoCorrection(
+            "promoci", &missDict, esAi, "Simplified Chinese", noSpanishDict, false);
+        EXPECT_TRUE(!esRes.applied && !esRes.rejectedForInput);
+        EXPECT_TRUE(esAi.typoOf.empty());
+        EXPECT_EQ(esAi.word, std::string("promoci\xC3\xB3n")); // Preserved for headword + highlight refinement!
+        EXPECT_TRUE(shouldReplaceOcrWordWithAiWord("promoci", missDict, esAi.word, esAi.sentence.text));
+
+        // Standalone Turkish diacritic recovery without sentence also preserves corrected headword
+        AiExplainResult trBtnAi;
+        trBtnAi.ok = true;
+        trBtnAi.word = "\xC3\xA7\xC3\xB6z\xC3\xBCmleme";
+        trBtnAi.typoOf = "cozumleme";
+        TypoResolutionResult trBtnRes = resolveSpellingTypoCorrection(
+            "cozumleme", &missDict, trBtnAi, "English", noSpanishDict, false);
+        EXPECT_TRUE(!trBtnRes.applied && !trBtnRes.rejectedForInput);
+        EXPECT_EQ(trBtnAi.word, std::string("\xC3\xA7\xC3\xB6z\xC3\xBCmleme"));
+
+        // Bogus typo on a real found word or manual search still rejects & reverts cleanly
+        AiExplainResult bogusAi;
+        bogusAi.ok = true;
+        bogusAi.word = "static";
+        bogusAi.typoOf = "justice";
+        TypoResolutionResult bogusRes = resolveSpellingTypoCorrection(
+            "justice", &foundDict, bogusAi, "Simplified Chinese", noSpanishDict, false);
+        EXPECT_TRUE(!bogusRes.applied && bogusRes.rejectedForInput);
+        EXPECT_EQ(bogusAi.word, std::string("justice"));
+
+        // English spelling typo inside a non-Latin (Chinese) sentence is allowed when English dict matches
+        auto enDict = [](const std::string& w) {
+            DictEntry d;
+            if (w == "Justice" || w == "justice") {
+                d.found = true; d.headword = "justice"; d.senses.push_back({"n.", "正义", ""});
             }
-            return false;
+            return d;
         };
-        EXPECT_TRUE(hasPair("cherry blossoms", "\xE6\xA8\xB1\xE8\x8A\xB1"));
-        EXPECT_TRUE(hasPair("ephemeral", "\xE8\xBD\xAC\xE7\x9E\xAC\xE5\x8D\xB3\xE9\x80\x9D\xE7\x9A\x84"));
-        EXPECT_TRUE(hasPair("beauty", "\xE7\xBE\x8E"));
-        EXPECT_TRUE(hasPair("feels", "\xE6\x98\xBE\xE5\xBE\x97"));
-        EXPECT_TRUE(hasPair("remarkably", "\xE6\xA0\xBC\xE5\xA4\x96"));
-        EXPECT_TRUE(hasPair("ubiquitous", "\xE6\x97\xA0\xE5\xA4\x84\xE4\xB8\x8D\xE5\x9C\xA8\xE7\x9A\x84"));
-        EXPECT_TRUE(hasPair("bustle", "\xE5\x96\xA7\xE5\x9A\xA3"));
+        AiExplainResult zhEnTypo;
+        zhEnTypo.ok = true;
+        zhEnTypo.sourceLang = "zh";
+        zhEnTypo.word = "Justice";
+        zhEnTypo.typoOf = "Juestic";
+        zhEnTypo.sentence = parseHighlightMarkers("\xE8\xAF\xB7\xE8\xAE\xB0\xE4\xBD\x8F[[Juestic]]\xE6\xB0\xB8\xE8\xBF\x9C\xE5\xAD\x98\xE5\x9C\xA8\xE3\x80\x82");
+        TypoResolutionResult zhEnTypoRes = resolveSpellingTypoCorrection(
+            "Juestic", &missDict, zhEnTypo, "Simplified Chinese", enDict, false);
+        EXPECT_TRUE(zhEnTypoRes.applied);
+        EXPECT_EQ(zhEnTypoRes.correctedWord, std::string("justice"));
+
+        // Case-only degradation is rejected (e.g. German noun capitalization preserved)
+        EXPECT_TRUE(!shouldReplaceOcrWordWithAiWord(
+            "Weihnachtsmarkt", missDict, "weihnachtsmarkt", "Der Weihnachtsmarkt ist heute offen."));
+
+        // Raw-word phonetic echo without IPA is stripped across scripts
+        EXPECT_EQ(formatPhoneticForDisplay("작업파일", "작업파일"), std::string(""));
+        EXPECT_EQ(formatPhoneticForDisplay("AI", "AI"), std::string(""));
+
+        // DirectText verbatim affix restoration + raw-word phonetic strip + lowercase POS normalization
+        OcrHit koDirHit;
+        koDirHit.found = true;
+        koDirHit.fromDirectText = true;
+        koDirHit.word = "작업파일을";
+        koDirHit.sentence = "오늘 작업파일을 보냈어요.";
+        AiExplainResult koParseRes;
+        EXPECT_TRUE(parseAiExplainJson(
+            R"({"word":"작업파일","lang":"ko","phonetic":"작업파일","lemma":"","dict_def":"N. 工作文件","context_meaning":"工作文件","in_sentence":true,"sentence":"오늘 [[작업파일]] 보냈어요.","translation":"今天发了[[工作文件]]。","highlight_in_translation":"工作文件"})",
+            koDirHit, koParseRes));
+        EXPECT_EQ(koParseRes.sentence.text, std::string("오늘 작업파일을 보냈어요."));
+        EXPECT_EQ(koParseRes.phonetic, std::string(""));
+        EXPECT_EQ(koParseRes.dictDef, std::string("n. 工作文件"));
+
+        // Source-script leakage in dict_def / context_meaning is caught for any non-Latin target language
+        EXPECT_TRUE(ai_detail::textLeaksSourceScriptInsteadOfTarget("n. ปัญญาประดิษฐ์", "Simplified Chinese"));
+        EXPECT_TRUE(ai_detail::textLeaksSourceScriptInsteadOfTarget("adj. искусственный", "Simplified Chinese"));
+        EXPECT_TRUE(ai_detail::textLeaksSourceScriptInsteadOfTarget("n. 작업 파일", "Simplified Chinese"));
+        EXPECT_TRUE(!ai_detail::textLeaksSourceScriptInsteadOfTarget("n. 工作文件", "Simplified Chinese"));
+
+        // Language-tagged English dictionary entry is stripped for proclitic lemma fallbacks & non-English sourceLang
+        DictEntry frEnCollision;
+        frEnCollision.found = true;
+        frEnCollision.source = "TestDict";
+        frEnCollision.headwordLang = "en";
+        frEnCollision.headword = "L'intelligence";
+        frEnCollision.queriedWord = "L'intelligence";
+        frEnCollision.lemma = "intelligence";
+        frEnCollision.phonetic = "inˈtelidʒəns";
+        frEnCollision.senses.push_back({ "n.", "智力", "" });
+        EXPECT_TRUE(stripMismatchedChineseDictForContext(
+            frEnCollision, "L'intelligence artificielle transforme le monde.", "", ""));
+        EXPECT_TRUE(!frEnCollision.found);
+        EXPECT_EQ(frEnCollision.headword, std::string("L'intelligence"));
+
+        // Non-English Latin sentences do not prompt English spelling-typo suggestions on valid foreign cognates
+        EXPECT_TRUE(!ai_detail::shouldEnableTypoPrompt(
+            &missDict, "espectacular", "espectacular",
+            "Acabamos de lanzarlo hoy y la respuesta de la comunidad ha sido espectacular."));
+        EXPECT_TRUE(ai_detail::shouldEnableTypoPrompt(
+            &missDict, "recieve", "recieve",
+            "Did anyone else recieve the firmware update notification this morning?"));
+        EXPECT_TRUE(ai_detail::shouldEnableTypoPrompt(
+            &missDict, "Juestic", "Juestic!",
+            "\xE5\xA4\xA7\xE5\xAE\xB6\xE9\x83\xBD\xE5\x9C\xA8\xE8\xAF\x84\xE8\xAE\xBA\xE5\x8C\xBA\xE5\xA4\xA7\xE5\x96\x8A Juestic\xEF\xBC\x81"));
+
+        // Out-of-dictionary neighbor-word hijacks must be rejected on both pixel OCR and DirectText
+        EXPECT_TRUE(!shouldReplaceOcrWordWithAiWord(
+            "gguf", missDict, "humming",
+            "The speed gap between humming and gguf kernels is closed!", false));
+        EXPECT_TRUE(!shouldReplaceOcrWordWithAiWord(
+            "gguf", missDict, "humming",
+            "The speed gap between humming and gguf kernels is closed!", true));
+        EXPECT_TRUE(!shouldReplaceOcrWordWithAiWord(
+            "iGluSnFR3", missDict, "injected",
+            "Two mice (n = 12 sessions) were only injected with iGluSnFR3 and were included in some analyses.", false));
+        // DirectText particle detachment and real pixel-OCR error repairs still succeed
+        EXPECT_TRUE(shouldReplaceOcrWordWithAiWord(
+            "작업파일을", missDict, "작업파일", "오늘 작업파일을 보냈어요.", true));
+        EXPECT_TRUE(shouldReplaceOcrWordWithAiWord(
+            "algoritmalarl", missDict, "algoritmalar\xC4\xB1",
+            "Modern yapay zeka algoritmalar\xC4\xB1 karma\xC5\x9F\xC4\xB1k metinleri h\xC4\xB1zla \xC3\xA7\xC3\xB6z\xC3\xBCmleyebilir.", false));
+
+        // Multi-word source clause chunks must be rejected even for CJK/unspaced targets,
+        // and distant non-adjacent source words sharing a target span must never glue together.
+        HighlightedText tearSrc{
+            "A company that learned by tearing books apart has now torn out a page from what it was going to pass on.", {}
+        };
+        HighlightedText tearTr{
+            "一家靠拆解书籍学习的公司，如今却从它原本要传承下去的内容里撕掉了一页。", {}
+        };
+        auto tearAligns = resolveWordAlignments(tearSrc, tearTr, {
+            { "company", "公司" },
+            { "that learned by tearing books apart", "靠拆解书籍学习的" }, // 6-word clause -> reject!
+            { "torn out", "撕掉了" },
+            { "from what it was going to pass on", "从它原本要传承下去的内容里" }, // 8-word clause -> reject!
+            { "pass on", "传承下去" }
+        });
+        EXPECT_EQ(tearAligns.size(), static_cast<size_t>(3));
+
+        HighlightedText ptSrc{
+            "Melhor parte dessa cena \xC3\xA9 que n\xC3\xA3o \xC3\xA9 refer\xC3\xAAncia a quadrinho nenhum, \xC3\xA9 totalmente autoral do Sam Raimi.", {}
+        };
+        HighlightedText ptTr{
+            "这一幕最精彩的地方在于它没有任何漫画参考，完全是山姆·雷米的原创。", {}
+        };
+        auto ptAligns = resolveWordAlignments(ptSrc, ptTr, {
+            { "quadrinho", "原创" },
+            { "autoral", "原创" }
+        });
+        for (const auto& a : ptAligns) {
+            EXPECT_EQ(a.sourceSpans.size(), static_cast<size_t>(1)); // Never glue distant "quadrinho" + "autoral"!
+        }
+
+        HighlightedText koSrc{ "자기 식구에게 주는 약이 다른 의사.", {} };
+        HighlightedText koTr{ "给自家人的药区别对待的医生。", {} };
+        auto koAdjAligns = resolveWordAlignments(koSrc, koTr, {
+            { "자기", "自家人" },
+            { "식구", "自家人" }
+        });
+        EXPECT_EQ(koAdjAligns.size(), static_cast<size_t>(1));
+        EXPECT_EQ(sliceSpans(koSrc.text, koAdjAligns[0].sourceSpans), std::string("자기 식구에게"));
     }
 }
