@@ -2,6 +2,7 @@
 #include "audio/tts_lang.h"
 #include "common/i18n.h"
 #include "common/json_lite.h"
+#include "common/log.h"
 #include "common/utf8.h"
 #include "dict/phonetic_utils.h"
 #include "ocr/sentence_extractor.h"
@@ -850,6 +851,21 @@ LlmJsonParseStatus parseAiExplainJsonDetailed(const std::string& rawLlm,
                     }
                 }
             }
+        }
+
+        if (!out.sentence.text.empty() &&
+            !isSentenceGroundedToHoveredLine(ocrHit, out.sentence, sentenceTargetWord)) {
+            logInfo("LLM sentence drifted off hovered line for '" + ocrHit.word + "'; " +
+                    (ocrHit.hasSentenceContext ? "reverting to local sentence" : "suppressing stray sentence"));
+            if (ocrHit.hasSentenceContext && !ocrHit.sentence.empty() &&
+                (ocrHit.fromDirectText || !looksLikeGarbledOcrText(ocrHit.sentence))) {
+                out.sentence = highlightWordInSentence(ocrHit.sentence, ocrHit.word, computeOcrWordRelPos(ocrHit));
+            } else {
+                out.sentence = HighlightedText{};
+            }
+            trans.clear();
+            hlTrans.clear();
+            rawAlignPairs.clear();
         }
     }
 

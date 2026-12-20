@@ -87,10 +87,10 @@ std::string formatExample1Json(const PromptExampleRow& r, bool withInSentence,
 }
 
 std::string formatStandaloneExampleJson(const char* word, const char* phonetic, const char* meaning,
-                                        bool includeAlign = true) {
+                                        bool includeAlign = true, bool includeTypoOf = true) {
     const char* exLang = (std::strcmp(word, "Oyna") == 0 || std::strcmp(word, "Oynat") == 0) ? "tr" : "en";
     return std::string("{\"word\":\"") + word + "\",\"lang\":\"" + exLang +
-           "\",\"typo_of\":\"\",\"phonetic\":\"" + phonetic +
+           (includeTypoOf ? "\",\"typo_of\":\"\",\"phonetic\":\"" : "\",\"phonetic\":\"") + phonetic +
            "\",\"lemma\":\"\",\"dict_def\":\"\",\"context_meaning\":\"" + meaning +
            "\",\"in_sentence\":false,\"sentence\":\"\",\"translation\":\"\",\"highlight_in_translation\":\"\"" +
            (includeAlign ? ",\"alignments\":[]" : "") + "}";
@@ -139,7 +139,7 @@ std::string formatScreenContextForPrompt(const ScreenContext* screenCtx,
         }
         if (!joined.empty()) {
             if (!out.empty()) out += "\n";
-            out += "Nearby visible UI/screen text: " + joined;
+            out += "Background screen text (for context_meaning ONLY — NOT part of the hovered sentence): " + joined;
         }
     }
     return out;
@@ -267,6 +267,13 @@ std::string buildLocalHoverSystemPrompt(const std::string& targetLang,
            "\"sentence\":\"She remained [[resilient]] despite the setback.\","
            "\"translation\":\"<natural " + targetLang + " translation with [[target phrase ONLY]], or empty if already in " + targetLang + ">\",\"highlight_in_translation\":\"<target phrase>\"}");
 
+    std::string exStandalone = r
+        ? formatStandaloneExampleJson(r->ex2Word, showPhoneticInExample ? r->ex2Phonetic : "", r->ex2Meaning,
+                                      /*includeAlign=*/false, enableTypoCheck)
+        : (std::string("{\"word\":\"Play\",\"lang\":\"en\"") + (enableTypoCheck ? ",\"typo_of\":\"\"" : "") +
+           ",\"phonetic\":\"\",\"lemma\":\"\",\"dict_def\":\"\",\"context_meaning\":\"<domain-specific meaning in " +
+           targetLang + ">\",\"in_sentence\":false,\"sentence\":\"\",\"translation\":\"\",\"highlight_in_translation\":\"\"}");
+
     if (!hasImage && enableTypoCheck) {
         const bool zhTarget = isChineseTargetLanguage(targetLang);
         return "You are a fast, precise multilingual hover dictionary. "
@@ -275,10 +282,10 @@ std::string buildLocalHoverSystemPrompt(const std::string& targetLang,
                "1) context_meaning: ultra-concise 1-line " + targetLang + " meaning of the hovered token in THIS exact scene/sentence (no filler).\n"
                "2) typo_of, word & lang: This token is missing from the offline dictionary. Based on your `context_meaning`, if it is a spelling typo, misspelling, or phonetic distortion of an orthographically close standard dictionary word (even if capitalized when shouted or at a clause start inside CJK/chat), set `typo_of` to the screen's misspelled token and set `word` to that corrected standard lowercase spelling; ONLY if it is genuinely a distinct proper noun, person/brand/project name, or foreign term, set `typo_of`=\"\" and keep `word` as-is. Set `lang` to the 2-letter ISO language code of `word` in context (e.g. \"en\", \"fr\", \"de\", \"es\", \"tr\").\n"
                "3) phonetic, lemma, dict_def: fill `phonetic` (Unicode tone-marked Pinyin for Chinese, standard IPA otherwise), `lemma` (base word ONLY if inflected, else \"\"), and 1 concise POS+meaning `dict_def` in " + targetLang + " for your final `word`.\n"
-               "4) If the word is inside a real sentence: set in_sentence=true; `sentence` MUST keep the EXACT ORIGINAL source-language sentence verbatim (NEVER translate `sentence`), trimming unrelated headings/UI noise and any leading chat/live-stream speaker nickname, username, badge, or timestamp (even when on the same line with NO colon, unless the hovered word itself is in the nickname), and wrapping ONLY the screen's hovered surface token in [[...]]. "
+               "4) If the word at `[[...]]` on `[CUR]` is inside a real sentence: set in_sentence=true; `sentence` MUST come STRICTLY from the `[CUR]` block (NEVER borrow a sentence from Background screen text or unrelated blocks even if the same word appears there) and keep the EXACT ORIGINAL source-language sentence verbatim (NEVER translate `sentence`), trimming unrelated headings/UI noise and any leading chat/live-stream speaker nickname, username, badge, or timestamp (even when on the same line with NO colon, unless the hovered word itself is in the nickname), and wrapping ONLY the screen's hovered surface token in [[...]]. "
                "If `sentence` is already in " + targetLang + ", leave `translation`=\"\" and `highlight_in_translation`=\"\". "
                "Otherwise `translation` MUST be a complete, natural, non-empty " + targetLang + " translation of `sentence` (NEVER leave `translation` empty!) wrapping ONLY the target word's counterpart in [[...]], and `highlight_in_translation` is that exact translated substring without brackets.\n"
-               "5) If standalone UI button/menu/tab/icon/heading (NOT a sentence): set in_sentence=false, sentence=\"\", translation=\"\", highlight_in_translation=\"\".\n"
+               "5) If standalone UI button/menu/tab/icon/heading/banner (NOT a sentence): set in_sentence=false, sentence=\"\", translation=\"\", highlight_in_translation=\"\".\n"
                "Example 1 (real proper noun / project / name -> `typo_of`=\"\", keep `word`): "
                "{\"context_meaning\":\"" + std::string(zhTarget ? "\xE7\xA7\x91\xE6\x8A\x80\xE9\xA1\xB9\xE7\x9B\xAE/\xE5\x93\x81\xE7\x89\x8C\xE5\x90\x8D\xE7\xA7\xB0" : "project or brand name") + "\","
                "\"typo_of\":\"\",\"word\":\"NovaTech\",\"lang\":\"en\",\"phonetic\":\"\",\"lemma\":\"\",\"dict_def\":\"\","
@@ -318,24 +325,28 @@ std::string buildLocalHoverSystemPrompt(const std::string& targetLang,
             "Rules:\n"
             "1) word: Exact lexical headword or natural compound at `[[...]]` in its native script and capitalization (expand partial unspaced spans to the full lexical compound; detach attached grammatical particles or elided proclitics when dictionaries index the stem; repair obvious OCR character/diacritic errors in context; NEVER downgrade capitalized nouns/proper nouns to lowercase or claim a valid word is a typo).\n";
     }
+    const std::string sentScopeRule = hasImage
+        ? "Use the wider top panel and Background screen text ONLY to understand `context_meaning`. Decide `in_sentence` and extract `sentence` STRICTLY from the visual text block physically at the red ring / bottom-left magnified strip — NEVER borrow a sentence from elsewhere in the top panel or Background screen text even if the same word appears there. "
+        : "Extract `sentence` STRICTLY from the `[CUR]` line containing `[[...]]` and its true wrapped continuation lines — use Background screen text ONLY for `context_meaning`, and NEVER borrow a sentence from another block or paragraph even if the same word appears there. ";
     p += "2) lang, phonetic, lemma, dict_def: Set `lang` to the true 2-letter ISO-639-1 code of `word` in THIS sentence (e.g. \"tr\", \"fr\", \"de\", \"es\", \"ko\", \"th\", \"ru\", \"ar\", \"ja\" — NEVER default non-English Latin languages to \"en\"). "
          "Leave phonetic, lemma, and dict_def as \"\" ONLY if the offline dictionary already covers your exact final `word`; otherwise fill genuine `phonetic` (Unicode tone-marked Pinyin for Chinese, Hiragana/IPA for Japanese, standard IPA of `lang` without slashes for all others — NEVER echo raw spelling or use English IPA for non-English words), `lemma` (base form in the SAME script ONLY if inflected, else \"\"), and 1 concise lowercase-POS `dict_def` (`n.`, `v.`, `adj.`, `adv.`) whose definition is translated STRICTLY into " + targetLang + " (NEVER write the definition in the source language or repeat `word`).\n"
          "3) context_meaning: Ultra-concise 1-line meaning of `word` translated STRICTLY into " + targetLang + " grounded in THIS exact scene/sentence (NEVER write `context_meaning` in the source language).\n"
-         "4) sentence & translation: If inside a real sentence, set in_sentence=true. Keep ONLY that single complete source sentence VERBATIM in its original language — join ALL wrapped and unpunctuated continuation lines through its grammatical end, strip unrelated headings, social-media author/@handle/time headers, engagement stats, UI/translation links, and leading chat speaker handles (even with no colon), and wrap ONLY the hovered surface span in `[[...]]` WITHOUT deleting any attached particles/suffixes and WITHOUT adding spaces outside `[[...]]` (use `[[...]]`, never `[...]`). "
+         "4) sentence & translation: " + sentScopeRule + "If the hovered text itself is inside a real sentence, set in_sentence=true. Keep ONLY that single complete source sentence VERBATIM in its original language — join ALL wrapped and unpunctuated continuation lines through its grammatical end, strip unrelated headings, social-media author/@handle/time headers, engagement stats, UI/translation links, and leading chat speaker handles (even with no colon), and wrap ONLY the hovered surface span in `[[...]]` WITHOUT deleting any attached particles/suffixes and WITHOUT adding spaces outside `[[...]]` (use `[[...]]`, never `[...]`). "
          "If `sentence` is already in " + targetLang + ", leave `translation`=\"\" and `highlight_in_translation`=\"\". "
          "Otherwise `translation` MUST be a 100% complete, natural " + targetLang + " translation with ZERO untranslated source words/grammar and ZERO stray English words (keep proper nouns/code/math verbatim), wrapping ONLY the exact counterpart of the hovered word (matching `context_meaning`) in `[[...]]`, and copy it without brackets to `highlight_in_translation`.\n"
-         "5) If standalone UI button/menu/tab/icon/heading (NOT a sentence): set in_sentence=false, sentence=\"\", translation=\"\", highlight_in_translation=\"\".\n"
-         "Example: " + ex;
+         "5) If the hovered text at the cursor is a standalone graphic/banner, logo, title/heading, UI button, menu item, tab, or icon (NOT a sentence): set in_sentence=false, sentence=\"\", translation=\"\", highlight_in_translation=\"\".\n"
+         "Ex1 (sentence): " + ex + "\n"
+         "Ex2 (standalone): " + exStandalone;
     return p;
 }
 
 std::string buildSentenceCleanupPromptRule(bool hasImage) {
     if (hasImage) {
-        return "Sentence boundary cleanup: isolate ONLY the single complete source sentence or spoken chat message containing `[[word]]` into `sentence`, joining wrapped continuation lines through their grammatical end while discarding adjacent headings, author/@handle/timestamp headers, engagement stats, UI/translation links, and leading chat/stream speaker handles/badges/timestamps (identified by visual styling or grammar, even with no colon) unless the cursor is on that handle. Keep all original words and attached particles verbatim without injecting extra spaces outside `[[...]]`.";
+        return "Sentence boundary & cursor anchoring: use the wider top panel and Background screen text ONLY for `context_meaning`, and decide `in_sentence`/`sentence` STRICTLY from the visual text block physically at the red ring / bottom-left magnified strip (NEVER borrow a sentence from elsewhere on screen even if the same word repeats there). Isolate ONLY the single complete source sentence or spoken chat message containing that hovered `[[word]]` into `sentence`, joining wrapped continuation lines through their grammatical end while discarding adjacent headings, author/@handle/timestamp headers, engagement stats, UI/translation links, and leading chat/stream speaker handles/badges/timestamps (identified by visual styling or grammar, even with no colon) unless the cursor is on that handle. Keep all original words and attached particles verbatim without injecting extra spaces outside `[[...]]`.";
     }
-    return "Sentence boundary & spatial cleanup: nearby lines around `[CUR]` (with `[[...]]` at the cursor) carry layout cues (`[above/below/same-row gap=...em, same-col/indented/outdented, small/large]`). "
-           "Join wrapped continuation lines of the single sentence containing `[[...]]` through its grammatical end while discarding headers, `@handles`, timestamps, engagement counts, UI/translation links, ruby/gloss lines (`small`), unrelated sentences, and leading chat/stream speaker handles (even with no colon) unless the cursor is on that handle. "
-           "Judge whether `word` sits inside a real sentence/clause/spoken utterance (`in_sentence`: true) or a standalone UI control/heading/tag (`in_sentence`: false). Keep all original words and attached particles verbatim without deleting particles or injecting extra spaces outside `[[...]]`.";
+    return "Sentence boundary & spatial anchoring: nearby lines around `[CUR]` (with `[[...]]` at the cursor) carry layout cues (`[above/below/same-row gap=...em, same-col/indented/outdented, small/large]`). "
+           "Use Background screen text ONLY for `context_meaning`; extract `sentence` STRICTLY from the `[CUR]` line containing `[[...]]` and its true wrapped continuation lines through its grammatical end (NEVER jump to another sentence/block even if the same word repeats there), discarding headers, `@handles`, timestamps, engagement counts, UI/translation links, ruby/gloss lines (`small`), unrelated sentences, and leading chat/stream speaker handles (even with no colon) unless the cursor is on that handle. "
+           "Judge whether `word` at `[CUR]` sits inside a real sentence/clause/spoken utterance (`in_sentence`: true) or a standalone graphic/banner, UI control, heading, or tag (`in_sentence`: false). Keep all original words and attached particles verbatim without deleting particles or injecting extra spaces outside `[[...]]`.";
 }
 
 std::string buildAlignmentPromptRule(bool withInSentence) {
@@ -496,23 +507,32 @@ std::string buildVisionUserPrompt(const std::string& lead,
         }
         if (ocrHasSafeSentence) {
             if (!ocrHit.spatialLinesContext.empty() && !looksLikeGarbledOcrText(ocrHit.spatialLinesContext)) {
-                const std::string plainSpatial = parseHighlightMarkers(ocrHit.spatialLinesContext).text;
-                out += "\nSpatial OCR neighborhood (rough hint — verify directly against screenshot pixels and isolate ONLY the true sentence):\n" +
-                       plainSpatial;
+                out += "\nSpatial OCR neighborhood around cursor (`[CUR]`/`[[...]]` mark the cursor occurrence — verify against the red ring & bottom-left strip and isolate ONLY that sentence):\n" +
+                       ocrHit.spatialLinesContext;
             } else if (hasSuspiciousOcrSentenceBoundary(ocrHit)) {
                 if (!ocrHit.paragraphContext.empty()) {
-                    out += "\nRough OCR paragraph excerpt (local sentence boundary looked incomplete — isolate the FULL complete sentence containing the hovered word directly from the screenshot pixels):\n" + ocrHit.paragraphContext;
+                    out += "\nRough OCR paragraph excerpt (local sentence boundary looked incomplete — isolate the FULL complete sentence containing the hovered word directly from the red ring / bottom-left strip):\n" + ocrHit.paragraphContext;
                 } else {
-                    out += "\nNote: local OCR truncated the sentence boundary — read the FULL complete sentence containing the hovered word directly from the screenshot pixels.";
+                    out += "\nNote: local OCR truncated the sentence boundary — read the FULL complete sentence containing the hovered word directly from the red ring / bottom-left strip.";
                 }
             } else {
                 const std::string& draftSrc = !ocrHit.paragraphContext.empty()
                     ? ocrHit.paragraphContext
                     : (!ocrHit.sentenceLines.empty() ? ocrHit.sentenceLines : ocrHit.sentence);
-                out += "\nRough OCR draft excerpt (may include attached headings, metadata, UI chrome, or adjacent lines — trim to ONLY the real sentence):\n" + draftSrc;
+                out += "\nRough OCR draft excerpt at cursor (may include attached headings, metadata, UI chrome, or adjacent lines — trim to ONLY the real sentence at the cursor):\n" + draftSrc;
             }
         } else if (ocrHit.fromDirectText && ocrHit.sentence.empty()) {
             out += "\nAccessibility context: Standalone UI button/control label (NOT inside a sentence — set in_sentence=false and leave sentence/translation empty; NEVER invent an example sentence).";
+        } else {
+            const bool hasCleanSpatial = !ocrHit.spatialLinesContext.empty() && !looksLikeGarbledOcrText(ocrHit.spatialLinesContext);
+            const bool hasCleanLine = !ocrHit.sentence.empty() && !looksLikeGarbledOcrText(ocrHit.sentence);
+            if (hasCleanSpatial || hasCleanLine) {
+                const std::string cursorBlock = hasCleanSpatial
+                    ? ocrHit.spatialLinesContext
+                    : ("[CUR] " + wrapWordWithBrackets(ocrHit.sentence, ocrHit.word, computeOcrWordRelPos(ocrHit)));
+                out += "\nCursor line OCR (local OCR saw a short/standalone label at the cursor — set in_sentence=true ONLY if the pixels physically at the red ring / bottom-left strip form a real sentence; NEVER borrow a sentence from elsewhere in the top panel or Background screen text):\n" +
+                       cursorBlock;
+            }
         }
     }
     out += "\n" + dictGapHint;
@@ -584,7 +604,7 @@ std::string buildCloudHoverSystemPrompt(const std::string& targetLang,
             "1) " + kVisionWordReadRule + "\n"
             "2) Set `lang` to the 2-letter ISO language code of `word` in context (e.g. \"ja\" even for pure-Kanji Japanese, \"zh\", \"ko\", \"en\", \"fr\", \"de\", \"es\", \"tr\"). " + dictGapRule + " " + kHoverTypoFieldRule + "\n"
             "3) Give a concise 1-line `context_meaning` in " + targetLang + " grounded in EVERYTHING you can understand from the visual scene, icons, layout, surrounding controls, and Screen/App metadata — put the exact domain-specific equivalent for THIS scene first (never give generic dictionary lists when the game/app/web/desktop context clearly determines the exact meaning).\n"
-            "4) Decide whether the hovered word is genuinely inside a complete prose sentence, dialogue/chat line, tooltip sentence, or code/math statement (`in_sentence`: true — note: technical terms, acronyms, and gene/protein/vector/code identifiers appearing inside a prose sentence STILL have `in_sentence`: true), OR is an isolated UI element — such as a button, menu item, tab, navigation label, desktop icon, app/game title, HUD stat label, or standalone heading (`in_sentence`: false).\n"
+            "4) Decide whether the hovered word physically at the red ring / bottom-left strip is genuinely inside a complete prose sentence, dialogue/chat line, tooltip sentence, or code/math statement (`in_sentence`: true — note: technical terms, acronyms, and gene/protein/vector/code identifiers appearing inside a prose sentence STILL have `in_sentence`: true), OR is an isolated graphic/banner, logo, button, menu item, tab, navigation label, desktop icon, app/game title, HUD stat label, or standalone heading (`in_sentence`: false — NEVER borrow a sentence from elsewhere in the top panel or Background screen text).\n"
             "5) ONLY when `in_sentence` is true: " + buildSentenceCleanupPromptRule(true) + " Wrap the exact hovered surface word occurrence in [[...]] inside `sentence`. If `sentence` is already in " + targetLang + ", keep `sentence` as-is and leave `translation`=\"\", `highlight_in_translation`=\"\"" + alignSuffix + ". Otherwise translate ONLY that cleaned sentence naturally into " + targetLang + " with ZERO untranslated common words (preserve proper nouns, math formulas, code identifiers, or technical acronyms). Inside `translation`, wrap ONLY the exact translated phrase corresponding to [[word]] (consistent with your `context_meaning`) inside [[...]] — NEVER highlight an adjacent modifier, verb, or noun even when word order reverses between languages — and copy that exact translated substring (without brackets) into `highlight_in_translation`." + alignRule + "\n"
             "6) When `in_sentence` is false (word is NOT inside a sentence): you MUST set `\"in_sentence\":false`, `\"sentence\":\"\"`, `\"translation\":\"\"`, `\"highlight_in_translation\":\"\"`" + (includeAlignments ? ", `\"alignments\":[]`" : "") + ". NEVER force a single word, short button label, or adjacent menu items into a fake sentence, and NEVER invent an example sentence that is not on screen.\n" +
             hoverExamples + "\n"
@@ -594,7 +614,7 @@ std::string buildCloudHoverSystemPrompt(const std::string& targetLang,
            "The input may be in any language, mixed languages, or contain inline math formulas or code identifiers. "
            "Set `lang` to the 2-letter ISO language code of `word` in context (e.g. \"ja\" even for pure-Kanji Japanese, \"zh\", \"ko\", \"en\", \"fr\", \"de\", \"es\", \"tr\"). " +
            dictGapRule + " "
-           "Use the Screen context (window title, process, desktop/fullscreen state), Nearby visible UI/screen text, and any OCR excerpt to give a concise 1-line `context_meaning` in " + targetLang + " with the exact domain-specific meaning for THIS context first. " +
+           "Use the Screen context (window title, process, desktop/fullscreen state), Background screen text, and any OCR excerpt to give a concise 1-line `context_meaning` in " + targetLang + " with the exact domain-specific meaning for THIS context first. " +
            buildSentenceCleanupPromptRule(false) + " "
            "When `in_sentence` is true, wrap the exact hovered surface word in [[...]] inside the cleaned `sentence`. If `sentence` is already in " + targetLang + ", keep `sentence` as-is and leave `translation`=\"\", `highlight_in_translation`=\"\"" + alignSuffix + ". Otherwise translate ONLY that cleaned sentence into natural, idiomatic " + targetLang + " with ZERO untranslated common words (preserve proper nouns, math formulas, code identifiers, or technical acronyms), wrap ONLY the exact translated phrase for [[word]] (consistent with your `context_meaning`) in [[...]] inside `translation` (never highlight a neighboring word even when word order reverses), and copy it into `highlight_in_translation`." + alignRule + " " +
            kHoverTypoFieldRule + " "
@@ -608,7 +628,7 @@ std::string buildStandaloneContextSystemPrompt(const std::string& targetLang,
                                                const std::string& hoverExamples) {
     return "You are a concise, ultra-accurate multilingual contextual dictionary. "
            "The user hovered over a standalone UI label, button, menu item, icon, or heading (NOT inside a sentence). "
-           "Use the Screen context (window title, app process, desktop/fullscreen state) and Nearby visible UI/screen text to infer the exact domain-specific meaning of the hovered word right here in " + targetLang + ". " +
+           "Use the Screen context (window title, app process, desktop/fullscreen state) and Background screen text to infer the exact domain-specific meaning of the hovered word right here in " + targetLang + ". " +
            dictGapRule + " " + kHoverTypoFieldRule + " "
            "Do NOT invent or force a sentence or sentence translation: keep `in_sentence` false, `sentence`/`translation`/`highlight_in_translation` empty, and `alignments` as []. Set `lang` to the 2-letter ISO language code of `word` in context.\n" +
            hoverExamples + "\n"

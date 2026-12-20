@@ -852,10 +852,11 @@ SmartHoverOutcome runSmartCloudHoverPipeline(
             partial.word = ocrHit.word;
             partial.contextMeaning = streamSnap.contextMeaning;
             if (!(streamSnap.hasInSentence && !streamSnap.inSentence)) {
-                if (!streamSnap.cleanedSentence.text.empty()) {
+                if (!streamSnap.cleanedSentence.text.empty() &&
+                    isSentenceGroundedToHoveredLine(ocrHit, streamSnap.cleanedSentence, ocrHit.word)) {
                     partial.sentence = streamSnap.cleanedSentence;
                     partial.translation = streamSnap.partialTranslation;
-                } else if (!streamSnap.partialTranslation.text.empty()) {
+                } else if (streamSnap.cleanedSentence.text.empty() && !streamSnap.partialTranslation.text.empty()) {
                     partial.sentence = fallbackSrcHl;
                     partial.translation = streamSnap.partialTranslation;
                 }
@@ -948,6 +949,10 @@ SmartHoverOutcome runSmartCloudHoverPipeline(
             ? buildCleanedSentenceHighlight(transSnap.sentenceMarked, ocrHit.word, ocrRelPos)
             : fallbackSrcHl;
         if (finalSrcHl.text.empty()) finalSrcHl = fallbackSrcHl;
+        if (!transSnap.sentenceMarked.empty() &&
+            !isSentenceGroundedToHoveredLine(ocrHit, finalSrcHl, ocrHit.word)) {
+            return runFullFallback("lean translate sentence drifted off hovered line", fallbackBackup);
+        }
 
         HighlightedText trHl = !transSnap.translationMarked.empty()
             ? parseHighlightMarkers(transSnap.translationMarked)

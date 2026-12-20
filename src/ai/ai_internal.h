@@ -36,6 +36,9 @@ std::string wrapWordWithBrackets(const std::string& sentence,
 std::string stripLeadingPosPrefix(std::string s, bool knownPosOnly = false);
 std::string buildCompactNormalizedKey(const std::string& s, bool stripMod = false);
 bool isBareSingleWordEcho(const std::string& plainSent, const std::string& targetWord);
+bool isSentenceGroundedToHoveredLine(const OcrHit& ocrHit,
+                                     const HighlightedText& candidateSentence,
+                                     const std::string& targetWord);
 void reconcileTranslationHighlight(HighlightedText& trans,
                                    const std::string& hlField,
                                    const std::string& contextMeaning,

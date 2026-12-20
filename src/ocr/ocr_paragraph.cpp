@@ -667,8 +667,34 @@ void extractParagraphAndSentence(const std::vector<OcrLineBox>& lines,
         }
 
         if (curPosInCand >= 0) {
-            const int winStart = std::max(0, curPosInCand - 4);
-            const int winEnd = std::min(static_cast<int>(candIndices.size()) - 1, curPosInCand + 4);
+            auto crossesVisualBlockBreak = [&](int nearIdx, int farIdx, bool walkingUp) -> bool {
+                const RectI& rNear = lines[candIndices[static_cast<size_t>(nearIdx)]].screenRect;
+                const RectI& rFar = lines[candIndices[static_cast<size_t>(farIdx)]].screenRect;
+                if (rNear.empty() || rFar.empty()) return false;
+                const bool sameRow = (std::min(rNear.bottom, rFar.bottom) > std::max(rNear.top, rFar.top));
+                if (sameRow) return false;
+                const int vgap = walkingUp ? (rNear.top - rFar.bottom) : (rFar.top - rNear.bottom);
+                if (vgap <= 0) return false;
+                const int hNear = std::max(8, rNear.height());
+                const int hFar = std::max(8, rFar.height());
+                const int minH = std::min(hNear, hFar);
+                const int maxH = std::max(hNear, hFar);
+                // Stop across large blank/container gaps or sharp font-size jumps (> 2.5x with a real gap)
+                // so a display graphic/banner/heading never drags distant body paragraphs into `[CUR]`.
+                if (vgap > std::max(minH * 4, maxH * 2)) return true;
+                if (maxH * 2 > minH * 5 && vgap > (minH * 3) / 2) return true;
+                return false;
+            };
+            int winStart = curPosInCand;
+            while (winStart > 0 && (curPosInCand - winStart) < 4) {
+                if (crossesVisualBlockBreak(winStart, winStart - 1, /*walkingUp=*/true)) break;
+                --winStart;
+            }
+            int winEnd = curPosInCand;
+            while (winEnd + 1 < static_cast<int>(candIndices.size()) && (winEnd - curPosInCand) < 4) {
+                if (crossesVisualBlockBreak(winEnd, winEnd + 1, /*walkingUp=*/false)) break;
+                ++winEnd;
+            }
             // Emit multi-line spatial layout tags when >= 2 lines exist in the neighborhood OR when
             // local heuristics marked the single line as non-sentence (so the LLM still sees `[CUR]` to judge).
             if (winEnd > winStart || !hit.hasSentenceContext) {

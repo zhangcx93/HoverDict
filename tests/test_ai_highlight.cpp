@@ -725,7 +725,12 @@ void testBidirectionalWordAlignments() {
             "\"highlight_in_translation\":\"\xE5\xAD\x97\xE5\xBD\xA2\","
             "\"alignments\":[{\"s\":\"glyph\",\"t\":\"\xE5\xAD\x97\xE5\xBD\xA2\",},],}\n```";
         AiExplainResult resMessy;
-        EXPECT_TRUE(parseAiExplainJsonDetailed(messyNonSchema, glyphHit, resMessy) == LlmJsonParseStatus::Ok);
+        OcrHit messyHit;
+        messyHit.found = true;
+        messyHit.word = "glyph";
+        messyHit.sentence = "Check C:\\users\\dev\\src\\ocr\\glyph.cpp with \\alpha.";
+        messyHit.hasSentenceContext = true;
+        EXPECT_TRUE(parseAiExplainJsonDetailed(messyNonSchema, messyHit, resMessy) == LlmJsonParseStatus::Ok);
         EXPECT_TRUE(resMessy.sentence.text.find("C:\\users\\dev\\src\\ocr\\glyph.cpp") != std::string::npos);
         EXPECT_TRUE(resMessy.sentence.text.find("\\alpha") != std::string::npos);
         EXPECT_EQ(extractFirstHl(resMessy.translation), std::string("\xE5\xAD\x97\xE5\xBD\xA2"));
@@ -1109,5 +1114,142 @@ void testBidirectionalWordAlignments() {
         });
         EXPECT_EQ(koAdjAligns.size(), static_cast<size_t>(1));
         EXPECT_EQ(sliceSpans(koSrc.text, koAdjAligns[0].sourceSpans), std::string("자기 식구에게"));
+
+        // 10) Cursor-location sentence grounding & scene-vs-cursor scope separation:
+        //     Hovering a standalone banner ("Gemini Silicon") beneath a tweet containing "Silicon"
+        //     must NOT pull distant tweet prose into spatialLinesContext or accept a drifted LLM sentence.
+        {
+            std::vector<OcrLineBox> tweetAndBanner = {
+                { "so yeah, Helium didn't even last a day before the Silicon hype started. At",
+                  { { "so", { 100, 505, 122, 523 } }, { "yeah,", { 128, 505, 175, 523 } },
+                    { "Helium", { 182, 505, 240, 523 } }, { "didn't", { 246, 505, 294, 523 } },
+                    { "even", { 300, 505, 340, 523 } }, { "last", { 346, 505, 378, 523 } },
+                    { "a", { 384, 505, 396, 523 } }, { "day", { 402, 505, 434, 523 } },
+                    { "before", { 440, 505, 495, 523 } }, { "the", { 501, 505, 530, 523 } },
+                    { "Silicon", { 536, 505, 595, 523 } }, { "hype", { 601, 505, 642, 523 } },
+                    { "started.", { 648, 505, 712, 523 } }, { "At", { 718, 505, 738, 523 } } },
+                  { 100, 505, 738, 523 } },
+                { "this rate, Google will finish the entire periodic table before OpenAI even",
+                  { { "this", { 100, 535, 134, 553 } }, { "rate,", { 140, 535, 180, 553 } },
+                    { "Google", { 186, 535, 246, 553 } } },
+                  { 100, 535, 730, 553 } },
+                { "gives GPT-5 a release date.",
+                  { { "gives", { 100, 565, 145, 583 } }, { "GPT-5", { 152, 565, 206, 583 } },
+                    { "a", { 212, 565, 224, 583 } }, { "release", { 230, 565, 292, 583 } },
+                    { "date.", { 298, 565, 342, 583 } } },
+                  { 100, 565, 342, 583 } },
+                { "Gemini Silicon",
+                  { { "Gemini", { 340, 795, 560, 855 } }, { "Silicon", { 590, 795, 810, 855 } } },
+                  { 340, 795, 810, 855 } }
+            };
+            OcrHit bannerHit = extractHoveredWordAndSentence(tweetAndBanner, 650, 825, 144);
+            EXPECT_TRUE(bannerHit.found && !bannerHit.hasSentenceContext);
+            EXPECT_EQ(bannerHit.word, std::string("Silicon"));
+            EXPECT_EQ(bannerHit.sentence, std::string("Gemini Silicon"));
+            EXPECT_TRUE(bannerHit.spatialLinesContext.find("[CUR] Gemini [[Silicon]]") != std::string::npos);
+            EXPECT_TRUE(bannerHit.spatialLinesContext.find("so yeah") == std::string::npos);
+            EXPECT_TRUE(bannerHit.spatialLinesContext.find("GPT-5") == std::string::npos);
+
+            // Vision user prompt anchors the cursor line even when `!ocrHasSafeSentence`, and labels
+            // nearby text strictly as Background screen text for context_meaning only.
+            ScreenContext sc;
+            sc.surfaceKind = "window";
+            sc.windowTitle = "X";
+            sc.processName = "chrome.exe";
+            const std::string bgMeta = formatScreenContextForPrompt(&sc, bannerHit.nearbyUiTexts);
+            EXPECT_TRUE(bgMeta.find("Background screen text") != std::string::npos);
+            const std::string visPrompt = ai_detail::buildVisionUserPrompt(
+                "Lead", bgMeta, bannerHit, /*ocrHasSafeSentence=*/false, "dict hint", /*includeOcrTextHints=*/true);
+            EXPECT_TRUE(visPrompt.find("[CUR] Gemini [[Silicon]]") != std::string::npos);
+            EXPECT_TRUE(visPrompt.find("Cursor line OCR") != std::string::npos);
+
+            // Local hover system prompt includes a negative standalone example without leaking `typo_of`.
+            const std::string locVisNoTypo = ai_detail::buildLocalHoverSystemPrompt("Simplified Chinese", true, "", false, true);
+            EXPECT_TRUE(locVisNoTypo.find("\"in_sentence\":false") != std::string::npos);
+            EXPECT_TRUE(locVisNoTypo.find("typo_of") == std::string::npos);
+
+            // Drifted LLM sentence from tweet above is suppressed while keeping word & context_meaning
+            AiExplainResult driftBannerRes;
+            EXPECT_TRUE(parseAiExplainJson(
+                R"({"word":"Silicon","lang":"en","phonetic":"","lemma":"","dict_def":"","context_meaning":"硅（此处指硅基芯片或硅元素）","in_sentence":true,"sentence":"so yeah, Helium didn't even last a day before the [[Silicon]] hype started.","translation":"所以，氦在[[硅]]热潮开始前甚至都没撑过一天。","highlight_in_translation":"硅"})",
+                bannerHit, driftBannerRes));
+            EXPECT_TRUE(driftBannerRes.ok && !driftBannerRes.hasSentence());
+            EXPECT_TRUE(driftBannerRes.sentence.text.empty() && driftBannerRes.translation.text.empty());
+            EXPECT_EQ(driftBannerRes.contextMeaning, std::string("\xE7\xA1\x85\xEF\xBC\x88\xE6\xAD\xA4\xE5\xA4\x84\xE6\x8C\x87\xE7\xA1\x85\xE5\x9F\xBA\xE8\x8A\xAF\xE7\x89\x87\xE6\x88\x96\xE7\xA1\x85\xE5\x85\x83\xE7\xB4\xA0\xEF\xBC\x89"));
+
+            // Even if "Gemini" also appears far away in a drifted sentence, local window grounding rejects it
+            AiExplainResult distantGeminiDrift;
+            EXPECT_TRUE(parseAiExplainJson(
+                R"({"word":"Silicon","lang":"en","phonetic":"","lemma":"","dict_def":"","context_meaning":"硅","in_sentence":true,"sentence":"Gemini barely had 24 hours before the [[Silicon]] hype started.","translation":"Gemini 在[[硅]]热潮开始前只撑了24小时。","highlight_in_translation":"硅"})",
+                bannerHit, distantGeminiDrift));
+            EXPECT_TRUE(distantGeminiDrift.ok && !distantGeminiDrift.hasSentence());
+
+            // Legitimate sentence actually containing "Gemini Silicon" right around the hovered word passes
+            AiExplainResult validBannerSent;
+            EXPECT_TRUE(parseAiExplainJson(
+                R"({"word":"Silicon","lang":"en","phonetic":"","lemma":"","dict_def":"","context_meaning":"硅","in_sentence":true,"sentence":"The new Gemini [[Silicon]] model launched today.","translation":"全新的 Gemini [[Silicon]] 模型今天发布了。","highlight_in_translation":"Silicon"})",
+                bannerHit, validBannerSent));
+            EXPECT_TRUE(validBannerSent.ok && validBannerSent.hasSentence());
+
+            // Prose hit drifting to a different sentence sharing a non-adjacent word ("Helium") reverts to local sentence
+            // and clears the mismatched translation so AiClient's MT recovery pass translates the true sentence.
+            OcrHit bulletHit;
+            bulletHit.found = true;
+            bulletHit.word = "Silicon";
+            bulletHit.hasSentenceContext = true;
+            bulletHit.sentence = "Google literally just shipped Helium yesterday, but \"Silicon\" is already spotted in the upcoming element sequence.";
+            bulletHit.wordOffsetInSentence = bulletHit.sentence.find("Silicon");
+            bulletHit.wordLenInSentence = 7;
+            bulletHit.lineWords = {
+                { "Google", { 100, 160, 155, 178 } }, { "literally", { 160, 160, 225, 178 } },
+                { "just", { 230, 160, 265, 178 } }, { "shipped", { 270, 160, 335, 178 } },
+                { "Helium", { 340, 160, 398, 178 } }, { "yesterday,", { 404, 160, 488, 178 } },
+                { "but", { 494, 160, 524, 178 } }, { "\"Silicon\"", { 530, 160, 602, 178 } },
+                { "is", { 608, 160, 624, 178 } }, { "already", { 630, 160, 692, 178 } }
+            };
+            bulletHit.wordRect = { 536, 160, 596, 178 };
+            bulletHit.spatialLinesContext = "[CUR] Google literally just shipped Helium yesterday, but \"[[Silicon]]\" is already";
+
+            // Vision prompt preserves `[CUR]` and `[[...]]` markers on prose hits
+            const std::string proseVisPrompt = ai_detail::buildVisionUserPrompt(
+                "Lead", "", bulletHit, /*ocrHasSafeSentence=*/true, "dict hint", /*includeOcrTextHints=*/true);
+            EXPECT_TRUE(proseVisPrompt.find("[[Silicon]]") != std::string::npos);
+
+            AiExplainResult driftedProseRes;
+            EXPECT_TRUE(parseAiExplainJson(
+                R"({"word":"Silicon","lang":"en","phonetic":"","lemma":"","dict_def":"","context_meaning":"硅","in_sentence":true,"sentence":"so yeah, Helium didn't even last a day before the [[Silicon]] hype started.","translation":"所以，氦在[[硅]]热潮开始前甚至都没撑过一天。","highlight_in_translation":"硅"})",
+                bulletHit, driftedProseRes));
+            EXPECT_TRUE(driftedProseRes.ok && driftedProseRes.hasSentence());
+            EXPECT_EQ(driftedProseRes.sentence.text, bulletHit.sentence);
+            EXPECT_TRUE(driftedProseRes.translation.text.empty());
+
+            // Unspaced CJK banner drift is also caught cleanly
+            OcrHit cjkBanner;
+            cjkBanner.found = true;
+            cjkBanner.word = "\xE7\xA1\x85"; // 硅
+            cjkBanner.sentence = "\xE8\xB0\xB7\xE6\xAD\x8C\xE7\xA1\x85"; // 谷歌硅
+            cjkBanner.wordOffsetInSentence = 6;
+            cjkBanner.wordLenInSentence = 3;
+            cjkBanner.hasSentenceContext = false;
+            AiExplainResult cjkDriftRes;
+            EXPECT_TRUE(parseAiExplainJson(
+                R"({"word":"硅","lang":"zh","phonetic":"","lemma":"","dict_def":"","context_meaning":"silicon","in_sentence":true,"sentence":"所以[[硅]]热潮开始前甚至都没撑过一天。","translation":"So before the [[silicon]] hype even started.","highlight_in_translation":"silicon"})",
+                cjkBanner, cjkDriftRes));
+            EXPECT_TRUE(cjkDriftRes.ok && !cjkDriftRes.hasSentence());
+
+            // Mixed-script chat line stripping a leading nickname still passes grounding
+            OcrHit chatJa;
+            chatJa.found = true;
+            chatJa.word = "\xE5\x8C\xBB\xE8\x80\x85"; // 医者
+            chatJa.sentence = "User123 \xE3\x81\x8A\xE5\x8C\xBB\xE8\x80\x85\xE3\x81\x95\xE3\x82\x93\xE3\x81\x8C\xE5\x85\xA5\xE3\x81\xA3\xE3\x81\xA6\xE3\x81\x8D\xE3\x81\xA6";
+            chatJa.wordOffsetInSentence = chatJa.sentence.find(chatJa.word);
+            chatJa.wordLenInSentence = chatJa.word.size();
+            chatJa.hasSentenceContext = true;
+            AiExplainResult chatJaRes;
+            EXPECT_TRUE(parseAiExplainJson(
+                R"({"word":"お医者","lang":"ja","phonetic":"おいしゃ","lemma":"","dict_def":"","context_meaning":"兽医","in_sentence":true,"sentence":"お[[医者]]さんが入ってきて注射だと察した猫","translation":"察觉到[[兽医]]进来了要打针的猫","highlight_in_translation":"兽医"})",
+                chatJa, chatJaRes));
+            EXPECT_TRUE(chatJaRes.ok && chatJaRes.hasSentence());
+        }
     }
 }

@@ -606,7 +606,10 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
                     bool hasInSent = vo.has("in_sentence") && vo.get("in_sentence").isBool();
                     std::string plainS = trimAscii(parseHighlightMarkers(s).text);
                     bool modelInSent = hasInSent ? vo.get("in_sentence").asBool(true) : !plainS.empty();
-                    if (!modelInSent || plainS.empty() || isBareSingleWordEcho(plainS, refined.word)) {
+                    const HighlightedText s1Cand = (s.find("[[") != std::string::npos)
+                        ? parseHighlightMarkers(s) : highlightWordInSentence(plainS, refined.word);
+                    if (!modelInSent || plainS.empty() || isBareSingleWordEcho(plainS, refined.word) ||
+                        !isSentenceGroundedToHoveredLine(ocrHit, s1Cand, refined.word)) {
                         stage1InSentence = false;
                         refined.sentence.clear();
                     } else {
