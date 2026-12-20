@@ -44,6 +44,7 @@ public:
     void toggle(NSStatusBarButton* anchorButton,
                 std::vector<MacStatusMenuEntry> entries,
                 const std::string& themePref);
+    void setHiddenCallback(std::function<void()> cb);
     void hide();
     bool isVisible() const;
     uint32_t windowNumber() const;

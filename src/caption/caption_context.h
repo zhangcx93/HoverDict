@@ -13,6 +13,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace hoverdict {
 
@@ -24,23 +25,32 @@ std::string neutralizeCaptionPromptTags(std::string s);
 // Never rewrites historical transcript rows; strictly improves future dictation and translation
 // with zero added hot-path latency.
 struct CaptionSessionContext {
-    std::string topic;     // 1 concise specific line (e.g. game/show/subject/speakers)
-    std::string glossary;  // Semicolon-separated domain jargon & ASR homophone mappings in targetLanguage
-    std::string asrHints;  // Comma-separated canonical proper nouns/jargon in spoken language for ASR biasing
+    std::string topic;                      // 1 concise specific line (e.g. game/show/subject/speakers)
+    std::string glossary;                   // Semicolon-separated domain jargon & ASR homophone mappings in targetLanguage
+    std::string asrHints;                   // Comma-separated canonical proper nouns/jargon in spoken language for ASR biasing
+    std::vector<std::string> languageCodes; // Normalized BCP-47 spoken language hints for cloud ASR (e.g. cmn-Hans-CN, en-US)
     uint64_t revision = 0;
     uint64_t updatedAtMs = 0;
 
     bool empty() const {
-        return topic.empty() && glossary.empty() && asrHints.empty();
+        return topic.empty() && glossary.empty() && asrHints.empty() && languageCodes.empty();
     }
 
     // Formats a stable, prefix-cache-friendly `<scene>` block appended to translation system prompts.
     std::string formatForTranslationSystemPrompt() const;
 
-    // Formats a compact canonical spoken-language vocabulary prompt for ASR decoders (<= 220 bytes).
-    // Never emits meta-language `topic` prose, preventing Whisper/GPT-Transcribe language-flipping.
-    std::string formatForAsrPrompt() const;
+    // Formats canonical spoken-language vocabulary terms (merging `asrHints` + canonical LHS `glossary` keys)
+    // snapped strictly to whole-term boundaries. Default caps (12 items / 220 bytes) fit Whisper/OpenAI/local
+    // prompt windows; never emits meta-language `topic` prose or target-language translations.
+    std::string formatForAsrPrompt(size_t maxItems = 12, size_t maxBytes = 220) const;
+
+    // Richer vocabulary pack for cloud ASR backends supporting large customVocabulary lists (e.g. Gemini Live).
+    std::string formatForCloudVocabulary() const { return formatForAsrPrompt(64, 1600); }
 };
+
+// Normalizes comma/semicolon-separated spoken language hints into deduplicated Google/BCP-47 codes
+// (e.g. `zh`/`zh-CN` -> `cmn-Hans-CN`, `zh-TW` -> `cmn-Hant-TW`, `en` -> `en-US`; `auto` -> empty).
+std::vector<std::string> parseSpeechLanguageCodes(const std::string& raw);
 
 // Tiny 16x9 Rec.601 contrast-aware luminance signature used to reject blank/DRM frames while
 // preserving dark-mode lectures/terminals/3Blue1Brown diagrams and skipping redundant static uploads.

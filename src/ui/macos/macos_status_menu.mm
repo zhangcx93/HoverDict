@@ -290,6 +290,7 @@ struct MacStatusMenuPanel::Impl {
     NSRect lastAnchorRect = NSZeroRect;
     CGFloat lastAnchorX = 0.0;
     bool visible = false;
+    std::function<void()> onHidden;
 
     void removeMonitors() {
         if (globalMonitor) {
@@ -343,6 +344,7 @@ struct MacStatusMenuPanel::Impl {
     }
 
     void hidePanel() {
+        const bool wasVisible = visible;
         removeMonitors();
         if (anchorButton) {
             anchorButton.highlighted = NO;
@@ -353,6 +355,7 @@ struct MacStatusMenuPanel::Impl {
         }
         visible = false;
         lastCloseMs = platform::monotonicMs();
+        if (wasVisible && onHidden) onHidden();
     }
 
     void installMonitors() {
@@ -512,6 +515,10 @@ void MacStatusMenuPanel::toggle(NSStatusBarButton* anchorButton,
     }
 }
 
+void MacStatusMenuPanel::setHiddenCallback(std::function<void()> cb) {
+    if (impl_) impl_->onHidden = std::move(cb);
+}
+
 void MacStatusMenuPanel::hide() {
     @autoreleasepool {
         if (impl_) impl_->hidePanel();
@@ -523,7 +530,7 @@ bool MacStatusMenuPanel::isVisible() const {
 }
 
 uint32_t MacStatusMenuPanel::windowNumber() const {
-    if (!impl_ || !impl_->panel) return 0;
+    if (!impl_ || !impl_->visible || !impl_->panel || !impl_->panel.isVisible) return 0;
     NSInteger wn = impl_->panel.windowNumber;
     return wn > 0 ? static_cast<uint32_t>(wn) : 0;
 }

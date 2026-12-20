@@ -837,6 +837,7 @@ private:
     std::deque<UiEvent> events_;
 };
 
+#ifdef _WIN32
 struct E2eExpectation {
     std::string label;
     std::string expectedHeadword;
@@ -932,6 +933,7 @@ void assertFullUserExperience(E2eUserSession& s, int cursorX, int cursorY, const
         EXPECT_TRUE(!translationHasUntranslatedSourceLeak(sent, latest.contexts.front().ai.translation.text, s.cfg.targetLanguage));
     }
 }
+#endif // _WIN32
 
 void testSelectableTextResolverCrossPlatform() {
     auto runPick = [](const std::string& doc, const std::string& targetSub, size_t subCharOffset,
@@ -1036,6 +1038,55 @@ void testSelectableTextResolverCrossPlatform() {
     EXPECT_TRUE(hTh.found && hTh.fromDirectText && !hTh.word.empty());
     RectI rThCompound = resolveDirectTextWordRect(hTh.lineWords, "ปัญญาประดิษฐ์", hTh.wordRect.left + 5);
     EXPECT_TRUE(!rThCompound.empty() && rThCompound.width() >= 100);
+
+    // Outward row-bounded scan & cancelFlag short-circuit (avoids wasted AX/UIA IPCs on wrapped rows)
+    {
+        const std::string softWrapped = "第一行测试文字内容非常长第二行中第三行尾巴文字内容很长";
+        std::vector<uint32_t> cps;
+        for (size_t pos = 0; pos < softWrapped.size(); ) cps.push_back(decodeUtf8Codepoint(softWrapped, pos));
+        // Soft-wrap without '\n': [0..11) on row 0 (y=100), [11..15) on row 1 (y=130), [15..end) on row 2 (y=160)
+        std::vector<RectI> rects(cps.size());
+        for (size_t i = 0; i < cps.size(); ++i) {
+            int row = (i < 11) ? 0 : ((i < 15) ? 1 : 2);
+            int col = (row == 0) ? static_cast<int>(i) : ((row == 1) ? static_cast<int>(i - 11) : static_cast<int>(i - 15));
+            rects[i] = { 100 + col * 20, 100 + row * 30, 120 + col * 20, 122 + row * 30 };
+        }
+        size_t queries = 0;
+        std::atomic<bool> cancelFlag{ false };
+        OcrPickupOptions opts{ { "zh" }, &cancelFlag };
+        const size_t targetIdx = 13; // '行' on row 1
+        OcrHit hWrap = resolveSelectableTextHit(
+            cps, targetIdx, (rects[targetIdx].left + rects[targetIdx].right) / 2,
+            (rects[targetIdx].top + rects[targetIdx].bottom) / 2, 96,
+            [](const std::string&) { return false; }, opts,
+            [&](size_t s, size_t e, RectI& out) -> bool {
+                ++queries;
+                if (s >= e || e > rects.size()) return false;
+                out = rects[s];
+                for (size_t k = s + 1; k < e; ++k) {
+                    out.left = std::min(out.left, rects[k].left);
+                    out.top = std::min(out.top, rects[k].top);
+                    out.right = std::max(out.right, rects[k].right);
+                    out.bottom = std::max(out.bottom, rects[k].bottom);
+                }
+                return true;
+            });
+        EXPECT_TRUE(hWrap.found);
+        EXPECT_EQ(hWrap.lineWords.size(), static_cast<size_t>(4)); // Only row 1 ('第','二','行','中')
+        // Must stop immediately upon seeing row 0 & row 2 instead of querying all +/-10 off-row chars
+        EXPECT_TRUE(queries <= 8);
+
+        // Pre-cancelled lookup performs 0 bounds queries
+        queries = 0;
+        cancelFlag.store(true, std::memory_order_release);
+        OcrHit hCancel = resolveSelectableTextHit(
+            cps, targetIdx, (rects[targetIdx].left + rects[targetIdx].right) / 2,
+            (rects[targetIdx].top + rects[targetIdx].bottom) / 2, 96,
+            [](const std::string&) { return false; }, opts,
+            [&](size_t, size_t, RectI&) -> bool { ++queries; return true; });
+        EXPECT_TRUE(!hCancel.found);
+        EXPECT_EQ(queries, static_cast<size_t>(0));
+    }
 }
 
 #ifdef _WIN32

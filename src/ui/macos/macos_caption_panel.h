@@ -22,6 +22,7 @@ public:
         std::function<void(int fontSizePt)> onChangeFontSize;
         std::function<void(int xPts, int yPts, int widthPts, int heightPts)> onGeometryChanged;
         std::function<float()> queryLiveMeter;
+        std::function<void()> onVisibilityChanged;
     };
 
     using DictContainsFn = std::function<bool(const std::string& word)>;
@@ -37,6 +38,7 @@ public:
     void hide();
     void minimize();
     void restore();
+    void bringToFront();
     void applyConfig(const AppConfig& cfg);
     void applySnapshot(const CaptionViewSnapshot& snap);
 
@@ -45,6 +47,7 @@ public:
     bool isClickThroughLocked() const;
     bool isVisible() const;
     bool isMinimized() const;
+    uint32_t windowNumber() const;
 
     bool tryResolveWordAtScreenPoint(int screenX,
                                      int screenY,

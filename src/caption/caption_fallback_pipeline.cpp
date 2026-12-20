@@ -208,6 +208,9 @@ bool dispatchCaptionTranslationActions(uint64_t gen,
     for (const auto& act : actions) {
         if (act.segId == 0 || trimAscii(act.original).empty()) continue;
         if (captionTextAlreadyPureTargetLang(act.original, effTargetLang)) {
+            // Cancel any queued or in-flight speculative translation jobs for this segment immediately
+            // so a late draft from an earlier interim wording can never overwrite the same-language row.
+            translationPool.cancelSegment(gen, act.segId, act.isFinal);
             {
                 std::lock_guard<std::mutex> lk(stateMu);
                 specGate.erase(act.segId);

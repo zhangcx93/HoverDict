@@ -139,6 +139,7 @@ public:
 
     void markSegmentTranslationDone(uint64_t segId);
     void clearSegmentTranslationAndFinish(uint64_t segId);
+    std::string segmentOriginal(uint64_t segId) const;
 
     // Seals any open streaming turn (e.g. on WebSocket rollover/reconnect/source switch/fallback) so future turns
     // never overwrite earlier rows; returns any unfinalized non-empty tail needing final translation.

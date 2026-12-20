@@ -50,8 +50,15 @@ std::string nsErrorUtf8(NSError* err, const char* fallback) {
     return fallback ? std::string(fallback) : std::string("Unknown audio error");
 }
 
+struct SampleExtractScratch {
+    std::vector<uint8_t> ablStorage;
+    std::vector<float> interleavedFloat;
+    std::vector<int16_t> interleavedInt16;
+};
+
 void extractSampleBufferTo16kMono(CMSampleBufferRef sb,
                                   StreamingResampler16k& resampler,
+                                  SampleExtractScratch& scratch,
                                   std::vector<int16_t>& outMono) {
     outMono.clear();
     CMFormatDescriptionRef fmtDesc = CMSampleBufferGetFormatDescription(sb);
@@ -68,8 +75,8 @@ void extractSampleBufferTo16kMono(CMSampleBufferRef sb,
         return;
     }
 
-    std::vector<uint8_t> ablStorage(ablSize);
-    auto* abl = reinterpret_cast<AudioBufferList*>(ablStorage.data());
+    if (scratch.ablStorage.size() < ablSize) scratch.ablStorage.resize(ablSize);
+    auto* abl = reinterpret_cast<AudioBufferList*>(scratch.ablStorage.data());
     CMBlockBufferRef blockBuf = nullptr;
     if (CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
             sb, nullptr, abl, ablSize, nullptr, nullptr,
@@ -88,13 +95,14 @@ void extractSampleBufferTo16kMono(CMSampleBufferRef sb,
                                    static_cast<size_t>(numFrames), ch, rate, outMono);
         } else if (nonInterleaved && abl->mNumberBuffers >= 1) {
             const uint32_t useCh = std::min<uint32_t>(abl->mNumberBuffers, 2u);
-            std::vector<float> interleaved(static_cast<size_t>(numFrames) * useCh, 0.0f);
+            const size_t total = static_cast<size_t>(numFrames) * useCh;
+            scratch.interleavedFloat.assign(total, 0.0f);
             for (uint32_t c = 0; c < useCh; ++c) {
                 const auto* plane = static_cast<const float*>(abl->mBuffers[c].mData);
                 if (!plane) continue;
-                for (CMItemCount i = 0; i < numFrames; ++i) interleaved[static_cast<size_t>(i) * useCh + c] = plane[i];
+                for (CMItemCount i = 0; i < numFrames; ++i) scratch.interleavedFloat[static_cast<size_t>(i) * useCh + c] = plane[i];
             }
-            resampler.processFloat(interleaved.data(), static_cast<size_t>(numFrames), useCh, rate, outMono);
+            resampler.processFloat(scratch.interleavedFloat.data(), static_cast<size_t>(numFrames), useCh, rate, outMono);
         }
     } else if (!isFloat && asbd->mBitsPerChannel == 16 && abl->mNumberBuffers >= 1) {
         if (!nonInterleaved && abl->mBuffers[0].mData) {
@@ -102,13 +110,14 @@ void extractSampleBufferTo16kMono(CMSampleBufferRef sb,
                                    static_cast<size_t>(numFrames), ch, rate, outMono);
         } else if (nonInterleaved) {
             const uint32_t useCh = std::min<uint32_t>(abl->mNumberBuffers, 2u);
-            std::vector<int16_t> interleaved(static_cast<size_t>(numFrames) * useCh, 0);
+            const size_t total = static_cast<size_t>(numFrames) * useCh;
+            scratch.interleavedInt16.assign(total, 0);
             for (uint32_t c = 0; c < useCh; ++c) {
                 const auto* plane = static_cast<const int16_t*>(abl->mBuffers[c].mData);
                 if (!plane) continue;
-                for (CMItemCount i = 0; i < numFrames; ++i) interleaved[static_cast<size_t>(i) * useCh + c] = plane[i];
+                for (CMItemCount i = 0; i < numFrames; ++i) scratch.interleavedInt16[static_cast<size_t>(i) * useCh + c] = plane[i];
             }
-            resampler.processInt16(interleaved.data(), static_cast<size_t>(numFrames), useCh, rate, outMono);
+            resampler.processInt16(scratch.interleavedInt16.data(), static_cast<size_t>(numFrames), useCh, rate, outMono);
         }
     }
 
@@ -135,6 +144,8 @@ struct AudioCaptureCore : std::enable_shared_from_this<AudioCaptureCore> {
 
     // Owned and mutated exclusively on serial `audioQueue`:
     StreamingResampler16k sysResampler;
+    SampleExtractScratch sysExtractScratch;
+    std::vector<int16_t> sysMonoScratch;
     DualStreamAudioMixer16k mixer;
     IdleSilencePacer16k silencePacer;
     std::vector<int16_t> mixScratch;
@@ -270,15 +281,13 @@ struct AudioCaptureCore : std::enable_shared_from_this<AudioCaptureCore> {
                         return;
                     }
                     SCDisplay* primaryDisp = content.displays.firstObject;
-                    NSMutableArray<SCRunningApplication*>* excludedApps = [NSMutableArray array];
-                    const pid_t selfPid = getpid();
-                    for (SCRunningApplication* app in content.applications) {
-                        if (app.processID == selfPid) [excludedApps addObject:app];
-                    }
-
+                    // IMPORTANT: Keep an empty visual exclusion filter (`excludingWindows:@[]`) for
+                    // audio-only capture! `cfg.excludesCurrentProcessAudio = YES` already excludes our
+                    // own audio cleanly inside coreaudiod, whereas passing `excludingApplications` into
+                    // `SCContentFilter` disables WindowServer's direct scanout fast path and forces a
+                    // full-screen per-window exclusion composite pass at video framerate (+30%+ WindowServer CPU).
                     SCContentFilter* filter = [[SCContentFilter alloc] initWithDisplay:primaryDisp
-                                                                 excludingApplications:excludedApps
-                                                                      exceptingWindows:@[]];
+                                                                      excludingWindows:@[]];
                     SCStreamConfiguration* cfg = [[SCStreamConfiguration alloc] init];
                     cfg.capturesAudio = YES;
                     cfg.excludesCurrentProcessAudio = YES;
@@ -286,15 +295,18 @@ struct AudioCaptureCore : std::enable_shared_from_this<AudioCaptureCore> {
                     cfg.channelCount = 1;
                     cfg.width = 2;
                     cfg.height = 2;
-                    cfg.minimumFrameInterval = CMTimeMake(1, 1);
+                    cfg.showsCursor = NO;
+                    cfg.queueDepth = 1;
+                    cfg.minimumFrameInterval = CMTimeMake(60, 1);
 
                     HoverDictSysAudioOutput* outDelegate = [[HoverDictSysAudioOutput alloc] init];
                     outDelegate.onAudioSample = ^(CMSampleBufferRef sb) {
                         auto cur = weakSelf.lock();
                         if (!cur || !cur->alive.load(std::memory_order_acquire)) return;
-                        std::vector<int16_t> mono;
-                        extractSampleBufferTo16kMono(sb, cur->sysResampler, mono);
-                        if (!mono.empty()) cur->onStreamPacketOnQueue(mono.data(), mono.size(), /*isMic=*/false);
+                        extractSampleBufferTo16kMono(sb, cur->sysResampler, cur->sysExtractScratch, cur->sysMonoScratch);
+                        if (!cur->sysMonoScratch.empty()) {
+                            cur->onStreamPacketOnQueue(cur->sysMonoScratch.data(), cur->sysMonoScratch.size(), /*isMic=*/false);
+                        }
                     };
                     outDelegate.onStreamStopped = ^(NSError* stopErr) {
                         auto cur = weakSelf.lock();
@@ -329,6 +341,7 @@ struct AudioCaptureCore : std::enable_shared_from_this<AudioCaptureCore> {
             AVAudioFormat* hwFmt = [input outputFormatForBus:0];
             if (hwFmt && hwFmt.sampleRate > 0 && hwFmt.channelCount > 0) {
                 auto micRs = std::make_shared<StreamingResampler16k>();
+                auto micScratch = std::make_shared<SampleExtractScratch>();
                 bool tapInstalled = false;
                 @try {
                     [input installTapOnBus:0
@@ -340,39 +353,39 @@ struct AudioCaptureCore : std::enable_shared_from_this<AudioCaptureCore> {
                         if (!cur || !cur->alive.load(std::memory_order_acquire)) return;
                         const uint32_t rate = static_cast<uint32_t>(std::lround(buffer.format.sampleRate));
                         const uint32_t ch = buffer.format.channelCount;
-                        std::vector<int16_t> mono;
+                        auto mono = std::make_shared<std::vector<int16_t>>();
                         if (buffer.floatChannelData) {
                             if (buffer.format.interleaved) {
-                                micRs->processFloat(buffer.floatChannelData[0], buffer.frameLength, ch, rate, mono);
+                                micRs->processFloat(buffer.floatChannelData[0], buffer.frameLength, ch, rate, *mono);
                             } else {
                                 const uint32_t useCh = std::min<uint32_t>(ch, 2u);
-                                std::vector<float> ilv(static_cast<size_t>(buffer.frameLength) * useCh);
+                                micScratch->interleavedFloat.resize(static_cast<size_t>(buffer.frameLength) * useCh);
                                 for (uint32_t c = 0; c < useCh; ++c) {
                                     for (AVAudioFrameCount i = 0; i < buffer.frameLength; ++i) {
-                                        ilv[static_cast<size_t>(i) * useCh + c] = buffer.floatChannelData[c][i];
+                                        micScratch->interleavedFloat[static_cast<size_t>(i) * useCh + c] = buffer.floatChannelData[c][i];
                                     }
                                 }
-                                micRs->processFloat(ilv.data(), buffer.frameLength, useCh, rate, mono);
+                                micRs->processFloat(micScratch->interleavedFloat.data(), buffer.frameLength, useCh, rate, *mono);
                             }
                         } else if (buffer.int16ChannelData) {
                             if (buffer.format.interleaved) {
-                                micRs->processInt16(buffer.int16ChannelData[0], buffer.frameLength, ch, rate, mono);
+                                micRs->processInt16(buffer.int16ChannelData[0], buffer.frameLength, ch, rate, *mono);
                             } else {
                                 const uint32_t useCh = std::min<uint32_t>(ch, 2u);
-                                std::vector<int16_t> ilv(static_cast<size_t>(buffer.frameLength) * useCh);
+                                micScratch->interleavedInt16.resize(static_cast<size_t>(buffer.frameLength) * useCh);
                                 for (uint32_t c = 0; c < useCh; ++c) {
                                     for (AVAudioFrameCount i = 0; i < buffer.frameLength; ++i) {
-                                        ilv[static_cast<size_t>(i) * useCh + c] = buffer.int16ChannelData[c][i];
+                                        micScratch->interleavedInt16[static_cast<size_t>(i) * useCh + c] = buffer.int16ChannelData[c][i];
                                     }
                                 }
-                                micRs->processInt16(ilv.data(), buffer.frameLength, useCh, rate, mono);
+                                micRs->processInt16(micScratch->interleavedInt16.data(), buffer.frameLength, useCh, rate, *mono);
                             }
                         }
-                        if (!mono.empty()) {
+                        if (!mono->empty()) {
                             dispatch_async(q, ^{
                                 auto s = weakSelf.lock();
                                 if (!s || !s->alive.load(std::memory_order_acquire)) return;
-                                s->onStreamPacketOnQueue(mono.data(), mono.size(), /*isMic=*/true);
+                                s->onStreamPacketOnQueue(mono->data(), mono->size(), /*isMic=*/true);
                             });
                         }
                     }];
@@ -413,9 +426,9 @@ struct AudioCaptureCore : std::enable_shared_from_this<AudioCaptureCore> {
         // Exact 1.0x wall-clock idle silence heartbeat (plus Both-mode tail flush when loopback pauses)
         heartbeatTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
         dispatch_source_set_timer(heartbeatTimer,
-                                  dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_MSEC),
-                                  20 * NSEC_PER_MSEC,
-                                  5 * NSEC_PER_MSEC);
+                                  dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC),
+                                  50 * NSEC_PER_MSEC,
+                                  15 * NSEC_PER_MSEC);
         dispatch_source_set_event_handler(heartbeatTimer, ^{
             auto s = weakSelf.lock();
             if (!s || !s->alive.load(std::memory_order_acquire) ||

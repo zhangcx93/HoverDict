@@ -468,7 +468,7 @@ void CaptionWindow::renderFrame(bool isRetry) {
         };
 
         auto drawLine = [&](int lineIdx, float fillAlpha, float primaryToneMix,
-                            float caretAlpha, const D2D1_COLOR_F& caretCol) {
+                            float caretAlpha, const D2D1_COLOR_F& caretCol, size_t caretUtf8Byte) {
             if (lineIdx < 0) return;
             const auto& rl = renderedLines_[static_cast<size_t>(lineIdx)];
             if (!rl.layout) return;
@@ -677,12 +677,26 @@ void CaptionWindow::renderFrame(bool isRetry) {
             }
 
             if (caretAlpha > 0.02f && rl.text && !rl.text->u16.empty()) {
-                const UINT32 lastIdx = static_cast<UINT32>(rl.text->u16.size() - 1);
+                UINT32 hitIdx = static_cast<UINT32>(rl.text->u16.size() - 1);
+                BOOL isTrailing = TRUE;
+                float xPad = 2.2f;
+                if (caretUtf8Byte != std::string::npos) {
+                    const size_t relByte = (caretUtf8Byte > rl.leadingTrimBytes)
+                        ? (caretUtf8Byte - rl.leadingTrimBytes) : 0;
+                    if (relByte < rl.text->utf8.size() && !rl.text->u16ToU8.empty()) {
+                        const auto it = std::lower_bound(rl.text->u16ToU8.begin(), rl.text->u16ToU8.end(), relByte);
+                        if (it != rl.text->u16ToU8.end()) {
+                            hitIdx = static_cast<UINT32>(it - rl.text->u16ToU8.begin());
+                            isTrailing = FALSE;
+                            xPad = 0.0f;
+                        }
+                    }
+                }
                 FLOAT hx = 0.0f, hy = 0.0f;
                 DWRITE_HIT_TEST_METRICS hm{};
-                if (SUCCEEDED(rl.layout->HitTestTextPosition(lastIdx, TRUE, &hx, &hy, &hm))) {
+                if (SUCCEEDED(rl.layout->HitTestTextPosition(hitIdx, isTrailing, &hx, &hy, &hm))) {
                     const float cAlpha = std::clamp(caretAlpha, 0.0f, 1.0f);
-                    const float cx = std::min(lx + hx + 2.2f, vp.right - 3.6f);
+                    const float cx = std::clamp(lx + hx + xPad, vp.left, vp.right - 3.6f);
                     const float caretH = std::max(13.0f, hm.height * 0.76f);
                     const float cyTop = ly + hy + std::max(1.0f, (hm.height - caretH) * 0.5f);
                     if (transMix > 0.05f) {
@@ -718,15 +732,18 @@ void CaptionWindow::renderFrame(bool isRetry) {
             const float fillAlpha = cardSlotAlpha + (1.0f - cardSlotAlpha) * transMix;
             const bool singleLineSeg = (blk.origLineIdx < 0 || blk.transLineIdx < 0);
             const float origCaretA = (blk.origLineIdx >= 0 && blk.segmentId == srcCur.segId) ? srcCur.alpha : 0.0f;
+            const size_t origCaretByte = (origCaretA > 0.02f) ? srcCur.caretUtf8Byte : std::string::npos;
             float transCaretA = (blk.transLineIdx >= 0 && blk.segmentId == trCur.segId) ? trCur.alpha : 0.0f;
+            size_t transCaretByte = (transCaretA > 0.02f) ? trCur.caretUtf8Byte : std::string::npos;
             D2D1_COLOR_F effTrCol = trCol;
             if (transCaretA <= 0.02f && blk.origLineIdx < 0 && blk.transLineIdx >= 0 &&
                 blk.segmentId == srcCur.segId && srcCur.alpha > 0.02f) {
                 transCaretA = srcCur.alpha;
                 effTrCol = srcCol;
+                transCaretByte = srcCur.caretUtf8Byte;
             }
-            drawLine(blk.origLineIdx, fillAlpha, singleLineSeg ? focus : 0.0f, origCaretA, srcCol);
-            drawLine(blk.transLineIdx, fillAlpha, focus, transCaretA, effTrCol);
+            drawLine(blk.origLineIdx, fillAlpha, singleLineSeg ? focus : 0.0f, origCaretA, srcCol, origCaretByte);
+            drawLine(blk.transLineIdx, fillAlpha, focus, transCaretA, effTrCol, transCaretByte);
         }
 
         if (lineBitmapCache_.size() > 24) {

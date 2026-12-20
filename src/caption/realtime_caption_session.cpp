@@ -27,6 +27,38 @@ bool endsWithTerminalSentencePunct(const std::string& s) {
     return false;
 }
 
+std::string sanitizeSessionPromptHint(const std::string& raw, RealtimeStreamKind kind) {
+    const size_t maxBytes = (kind == RealtimeStreamKind::GeminiLiveTranscribe) ? 1800u : 220u;
+    std::string clean = trimAscii(raw);
+    if (clean.size() <= maxBytes) return clean;
+    clean = trimAscii(truncateUtf8Bytes(clean, maxBytes));
+    // Snap back to the last complete delimiter so a Chinese/multi-byte term is never chopped mid-word.
+    const size_t lastComma = clean.rfind(',');
+    const size_t lastSemi = clean.rfind(';');
+    size_t cut = std::string::npos;
+    if (lastComma != std::string::npos) cut = lastComma;
+    if (lastSemi != std::string::npos && (cut == std::string::npos || lastSemi > cut)) cut = lastSemi;
+    if (cut != std::string::npos && cut >= 4u) {
+        clean = trimAscii(clean.substr(0, cut));
+    }
+    return clean;
+}
+
+std::vector<std::string> normalizeSessionLanguageCodes(const std::vector<std::string>& raw) {
+    std::vector<std::string> out;
+    for (const auto& s : raw) {
+        if (out.size() >= 3u) break;
+        const std::string t = trimAscii(s);
+        if (t.size() < 2u || t.size() > 16u) continue;
+        bool dup = false;
+        for (const auto& existing : out) {
+            if (toLowerAscii(existing) == toLowerAscii(t)) { dup = true; break; }
+        }
+        if (!dup) out.push_back(t);
+    }
+    return out;
+}
+
 } // namespace
 
 RealtimeCaptionSession::RealtimeCaptionSession() = default;
@@ -56,6 +88,7 @@ void RealtimeCaptionSession::start(const RealtimeSessionConfig& cfg, RealtimeCap
     paused_.store(false, std::memory_order_release);
     connected_.store(false, std::memory_order_release);
     hearingSpeech_.store(false, std::memory_order_release);
+    silentAudioChunks_.store(99u, std::memory_order_release);
     serverFinalSeq_.store(0, std::memory_order_release);
     lastServerRxMs_.store(platform::monotonicMs(), std::memory_order_release);
 
@@ -67,7 +100,8 @@ void RealtimeCaptionSession::start(const RealtimeSessionConfig& cfg, RealtimeCap
     {
         std::lock_guard<std::mutex> lk(metaMu_);
         activeModelName_.clear();
-        promptHint_ = trimAscii(truncateUtf8Bytes(trimAscii(cfg_.initialPromptHint), 220));
+        promptHint_ = sanitizeSessionPromptHint(cfg_.initialPromptHint, cfg_.kind);
+        languageCodes_ = normalizeSessionLanguageCodes(cfg_.initialLanguageCodes);
     }
     promptHintSeq_.store(0, std::memory_order_release);
     {
@@ -78,7 +112,7 @@ void RealtimeCaptionSession::start(const RealtimeSessionConfig& cfg, RealtimeCap
         streamAwake_ = false;
         silentChunksSinceVoice_ = 0;
         activeChunksSinceCommit_ = 0;
-        noiseFloorRms_ = 0.0020f;
+        noiseFloorRms_ = 0.0015f;
     }
     {
         std::lock_guard<std::mutex> qlk(queueMu_);
@@ -103,6 +137,7 @@ void RealtimeCaptionSession::stop() {
     running_.store(false, std::memory_order_release);
     connected_.store(false, std::memory_order_release);
     hearingSpeech_.store(false, std::memory_order_release);
+    silentAudioChunks_.store(99u, std::memory_order_release);
 
     std::shared_ptr<WsConnState> ac, sc;
     {
@@ -136,6 +171,7 @@ void RealtimeCaptionSession::pushPcm16(const int16_t* samples, size_t count) {
 
     std::vector<OutboundItem> toPush;
     bool nowHearing = false;
+    uint32_t curSilentChunks = 99u;
     const bool isGemini = (cfg_.kind == RealtimeStreamKind::GeminiLiveTranscribe);
     const bool oaiManual = (cfg_.kind == RealtimeStreamKind::OpenAiRealtimeTranscribe) &&
                            useManualCommit_.load(std::memory_order_acquire);
@@ -159,19 +195,19 @@ void RealtimeCaptionSession::pushPcm16(const int16_t* samples, size_t count) {
                 sumSq += f * f;
             }
             const float rms = static_cast<float>(std::sqrt(sumSq / static_cast<double>(chunk.size())));
-            const float thresh = std::clamp(noiseFloorRms_ * (streamAwake_ ? 1.75f : 2.15f), 0.0022f, 0.030f);
-            const bool audible = (peak >= 140 && rms >= thresh);
+            const float thresh = std::clamp(noiseFloorRms_ * (streamAwake_ ? 1.65f : 2.0f), 0.0018f, 0.016f);
+            const bool audible = (peak >= 90 && rms >= thresh);
 
             if (!audible && !streamAwake_) {
-                noiseFloorRms_ = std::clamp(noiseFloorRms_ * 0.94f + rms * 0.06f, 0.0012f, 0.014f);
+                noiseFloorRms_ = std::clamp(noiseFloorRms_ * 0.94f + rms * 0.06f, 0.0008f, 0.008f);
             } else if (streamAwake_ && rms < noiseFloorRms_ * 1.15f) {
-                noiseFloorRms_ = std::clamp(noiseFloorRms_ * 0.96f + rms * 0.04f, 0.0012f, 0.014f);
+                noiseFloorRms_ = std::clamp(noiseFloorRms_ * 0.96f + rms * 0.04f, 0.0008f, 0.008f);
             }
 
             if (audible) {
                 silentChunksSinceVoice_ = 0;
                 if (!streamAwake_) {
-                    // Wake immediately on first clearly audible 100ms frame (prepending 300ms pre-roll).
+                    // Wake immediately on first audible 100ms frame (prepending 500ms pre-roll).
                     streamAwake_ = true;
                     activeChunksSinceCommit_ = 0;
                     for (auto& pr : preRoll_) {
@@ -217,9 +253,10 @@ void RealtimeCaptionSession::pushPcm16(const int16_t* samples, size_t count) {
                         preRoll_.push_back(std::move(chunk));
                     }
                 } else {
-                    // Server-VAD streams: Gemini default VAD finalizes at ~800ms silence, so 1.8s gives >2.2x
-                    // natural pause headroom before sending official `audioStreamEnd: true` and idling cleanly.
-                    const uint32_t maxTrailSilent = isGemini ? 18u : 24u;
+                    // Server-VAD streams: Gemini default VAD finalizes naturally at ~800ms silence; keeping
+                    // 3.5s quiet room tone before sending `audioStreamEnd: true` preserves acoustic/VAD
+                    // continuity across natural Chinese thinking pauses without premature stream resets.
+                    const uint32_t maxTrailSilent = isGemini ? 35u : 24u;
                     if (silentChunksSinceVoice_ <= maxTrailSilent) {
                         OutboundItem it;
                         it.kind = OutboundItem::Kind::AudioPcm16k;
@@ -242,9 +279,11 @@ void RealtimeCaptionSession::pushPcm16(const int16_t* samples, size_t count) {
             }
         }
         nowHearing = streamAwake_ && (silentChunksSinceVoice_ <= 3);
+        curSilentChunks = streamAwake_ ? silentChunksSinceVoice_ : 99u;
     }
 
     hearingSpeech_.store(nowHearing, std::memory_order_release);
+    silentAudioChunks_.store(curSilentChunks, std::memory_order_release);
 
     if (!toPush.empty()) {
         std::lock_guard<std::mutex> qlk(queueMu_);
@@ -271,6 +310,7 @@ void RealtimeCaptionSession::setPaused(bool paused) {
     if (prev == paused) return;
     if (paused) {
         hearingSpeech_.store(false, std::memory_order_release);
+        silentAudioChunks_.store(99u, std::memory_order_release);
         {
             std::lock_guard<std::mutex> alk(audioMu_);
             chunkAccum_.clear();
@@ -330,6 +370,7 @@ void RealtimeCaptionSession::flushActiveSpeech() {
         preRoll_.clear();
     }
     hearingSpeech_.store(false, std::memory_order_release);
+    silentAudioChunks_.store(99u, std::memory_order_release);
     if (!hadAwake) return;
 
     {
@@ -350,16 +391,32 @@ void RealtimeCaptionSession::flushActiveSpeech() {
 }
 
 void RealtimeCaptionSession::updatePromptHint(const std::string& promptHint) {
-    const std::string clean = trimAscii(truncateUtf8Bytes(trimAscii(promptHint), 220));
-    bool changed = false;
+    std::vector<std::string> keepLangs;
+    {
+        std::lock_guard<std::mutex> lk(metaMu_);
+        keepLangs = languageCodes_;
+    }
+    updateSessionContext(promptHint, keepLangs);
+}
+
+void RealtimeCaptionSession::updateSessionContext(const std::string& promptHint,
+                                                  const std::vector<std::string>& languageCodes) {
+    const std::string clean = sanitizeSessionPromptHint(promptHint, cfg_.kind);
+    const std::vector<std::string> cleanLangs = normalizeSessionLanguageCodes(languageCodes);
+    bool promptChanged = false;
+    bool langChanged = false;
     {
         std::lock_guard<std::mutex> lk(metaMu_);
         if (promptHint_ != clean) {
             promptHint_ = clean;
-            changed = true;
+            promptChanged = true;
+        }
+        if (languageCodes_ != cleanLangs) {
+            languageCodes_ = cleanLangs;
+            langChanged = true;
         }
     }
-    if (!changed) return;
+    if (!promptChanged && !langChanged) return;
     promptHintSeq_.fetch_add(1, std::memory_order_acq_rel);
     if (!running_.load(std::memory_order_acquire) ||
         stopRequested_.load(std::memory_order_acquire) ||
@@ -367,6 +424,7 @@ void RealtimeCaptionSession::updatePromptHint(const std::string& promptHint) {
         return;
     }
     if (cfg_.kind == RealtimeStreamKind::OpenAiRealtimeTranscribe &&
+        promptChanged &&
         connected_.load(std::memory_order_acquire)) {
         {
             std::lock_guard<std::mutex> qlk(queueMu_);
@@ -381,8 +439,8 @@ void RealtimeCaptionSession::updatePromptHint(const std::string& promptHint) {
         queueCv_.notify_one();
     } else if (cfg_.kind == RealtimeStreamKind::GeminiLiveTranscribe &&
                connected_.load(std::memory_order_acquire)) {
-        // Wake the active Gemini Live loop so it can pre-warm a fresh socket with updated `customVocabulary`
-        // and swap seamlessly at the next clean speech pause (zero audio drop).
+        // Wake the active Gemini Live loop so it can pre-warm a fresh socket with updated
+        // `languageCodes` / `customVocabulary` and swap seamlessly at the next clean speech pause.
         queueCv_.notify_one();
     }
 }

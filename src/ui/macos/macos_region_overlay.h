@@ -21,6 +21,7 @@ public:
     ~MacRegionSelectionOverlay();
 
     void setCommitCallback(CommitCallback cb);
+    void setHiddenCallback(std::function<void()> cb);
     void updateDragRect(const RectI& screenRect, bool dark);
     void startSnipMode(UiLang lang, bool dark);
     void hideImmediate();

@@ -31,9 +31,11 @@ OcrHit resolveSelectableTextHit(const std::vector<uint32_t>& cps,
                                 const WordExistsFn& isKnownWord,
                                 const OcrPickupOptions& opts,
                                 const QueryCpSpanBoundsFn& queryBounds) {
-    (void)opts;
     OcrHit hit;
-    if (cps.empty() || !queryBounds) return hit;
+    auto isCancelled = [&]() -> bool {
+        return opts.cancelFlag && opts.cancelFlag->load(std::memory_order_acquire);
+    };
+    if (cps.empty() || !queryBounds || isCancelled()) return hit;
 
     const float scale = std::max(1.0f, static_cast<float>(dpi) / 96.0f);
     const int padX = std::max(4, static_cast<int>(std::lround(6.0f * scale)));
@@ -207,37 +209,81 @@ OcrHit resolveSelectableTextHit(const std::vector<uint32_t>& cps,
          sc == TokenScript::Hangul || sc == TokenScript::UnspacedBrahmic);
     if (populateCharBoxes) {
         const int maxNeighbors = (sc == TokenScript::UnspacedBrahmic) ? 16 : 10;
-        size_t nbStart = wStart;
-        for (int back = 0; back < maxNeighbors && nbStart > 0; ++back) {
-            if (cps[nbStart - 1] == '\n' || cps[nbStart - 1] == '\r') break;
-            --nbStart;
-            while (nbStart > 0 && isUnicodeCombiningMarkCp(cps[nbStart])) --nbStart;
-        }
-        size_t nbEnd = wEnd;
-        for (int fwd = 0; fwd < maxNeighbors && nbEnd < cps.size(); ++fwd) {
-            if (cps[nbEnd] == '\n' || cps[nbEnd] == '\r') break;
-            ++nbEnd;
-            while (nbEnd < cps.size() && isUnicodeCombiningMarkCp(cps[nbEnd])) ++nbEnd;
-        }
         const int rowTolY = std::max(6, wordRect.height() * 3 / 4);
         const int wordMidY = (wordRect.top + wordRect.bottom) / 2;
-        for (size_t c = nbStart; c < nbEnd; ) {
-            size_t cNext = c + 1;
-            while (cNext < nbEnd && isUnicodeCombiningMarkCp(cps[cNext])) ++cNext;
-            if (cpToByte[cNext] > cpToByte[c]) {
-                std::string chUtf8 = fullUtf8.substr(cpToByte[c], cpToByte[cNext] - cpToByte[c]);
-                if (!trimAscii(chUtf8).empty()) {
-                    RectI chRect{};
-                    if (queryBounds(c, cNext, chRect) && !chRect.empty()) {
-                        const int chMidY = (chRect.top + chRect.bottom) / 2;
-                        if (std::abs(chMidY - wordMidY) <= rowTolY) {
-                            hit.lineWords.push_back({ std::move(chUtf8), chRect });
+
+        // Collect graphemes inside `[wStart, wEnd)` first (reusing `wordRect` when single-grapheme).
+        std::vector<OcrWordBox> midBoxes;
+        {
+            size_t firstNext = wStart + 1;
+            while (firstNext < wEnd && isUnicodeCombiningMarkCp(cps[firstNext])) ++firstNext;
+            if (firstNext == wEnd) {
+                midBoxes.push_back({ word, wordRect });
+            } else {
+                for (size_t c = wStart; c < wEnd && !isCancelled(); ) {
+                    size_t cNext = c + 1;
+                    while (cNext < wEnd && isUnicodeCombiningMarkCp(cps[cNext])) ++cNext;
+                    if (cpToByte[cNext] > cpToByte[c]) {
+                        std::string chUtf8 = fullUtf8.substr(cpToByte[c], cpToByte[cNext] - cpToByte[c]);
+                        if (!trimAscii(chUtf8).empty()) {
+                            RectI chRect{};
+                            if (queryBounds(c, cNext, chRect) && !chRect.empty()) {
+                                const int chMidY = (chRect.top + chRect.bottom) / 2;
+                                if (std::abs(chMidY - wordMidY) <= rowTolY) {
+                                    midBoxes.push_back({ std::move(chUtf8), chRect });
+                                }
+                            }
                         }
                     }
+                    c = cNext;
                 }
             }
-            c = cNext;
         }
+
+        // Walk outward from `[wStart, wEnd)` and stop on the first wrapped row transition so we
+        // never burn synchronous OS AX/UIA IPC calls on characters from adjacent wrapped lines.
+        std::vector<OcrWordBox> leftBoxes;
+        size_t posL = wStart;
+        for (int back = 0; back < maxNeighbors && posL > 0 && !isCancelled(); ++back) {
+            if (cps[posL - 1] == '\n' || cps[posL - 1] == '\r') break;
+            const size_t cEnd = posL;
+            size_t cStart = posL - 1;
+            while (cStart > 0 && isUnicodeCombiningMarkCp(cps[cStart])) --cStart;
+            posL = cStart;
+            if (cpToByte[cEnd] <= cpToByte[cStart]) continue;
+            std::string chUtf8 = fullUtf8.substr(cpToByte[cStart], cpToByte[cEnd] - cpToByte[cStart]);
+            if (trimAscii(chUtf8).empty()) continue;
+            RectI chRect{};
+            if (!queryBounds(cStart, cEnd, chRect) || chRect.empty()) break;
+            const int chMidY = (chRect.top + chRect.bottom) / 2;
+            if (std::abs(chMidY - wordMidY) > rowTolY) break;
+            leftBoxes.push_back({ std::move(chUtf8), chRect });
+        }
+
+        std::vector<OcrWordBox> rightBoxes;
+        size_t posR = wEnd;
+        for (int fwd = 0; fwd < maxNeighbors && posR < cps.size() && !isCancelled(); ++fwd) {
+            if (cps[posR] == '\n' || cps[posR] == '\r') break;
+            const size_t cStart = posR;
+            size_t cEnd = posR + 1;
+            while (cEnd < cps.size() && isUnicodeCombiningMarkCp(cps[cEnd])) ++cEnd;
+            posR = cEnd;
+            if (cpToByte[cEnd] <= cpToByte[cStart]) continue;
+            std::string chUtf8 = fullUtf8.substr(cpToByte[cStart], cpToByte[cEnd] - cpToByte[cStart]);
+            if (trimAscii(chUtf8).empty()) continue;
+            RectI chRect{};
+            if (!queryBounds(cStart, cEnd, chRect) || chRect.empty()) break;
+            const int chMidY = (chRect.top + chRect.bottom) / 2;
+            if (std::abs(chMidY - wordMidY) > rowTolY) break;
+            rightBoxes.push_back({ std::move(chUtf8), chRect });
+        }
+
+        hit.lineWords.reserve(leftBoxes.size() + midBoxes.size() + rightBoxes.size());
+        for (size_t i = leftBoxes.size(); i > 0; --i) {
+            hit.lineWords.push_back(std::move(leftBoxes[i - 1]));
+        }
+        for (auto& b : midBoxes) hit.lineWords.push_back(std::move(b));
+        for (auto& b : rightBoxes) hit.lineWords.push_back(std::move(b));
     } else {
         // Populate up to 2 neighboring spaced words on each side on the same visual row, AND split
         // elided/hyphenated tokens (e.g. `L'intelligence`, `non-interactive`) into exact sub-parts so
@@ -291,21 +337,25 @@ OcrHit resolveSelectableTextHit(const std::vector<uint32_t>& cps,
 
         const int rowTolY = std::max(6, wordRect.height() * 3 / 4);
         const int wordMidY = (wordRect.top + wordRect.bottom) / 2;
-        auto pushSpanBox = [&](size_t s, size_t e) -> bool {
-            if (s >= e || cpToByte[e] <= cpToByte[s]) return false;
+        auto pushSpanBoxInto = [&](std::vector<OcrWordBox>& dst, size_t s, size_t e) -> bool {
+            if (isCancelled() || s >= e || cpToByte[e] <= cpToByte[s]) return false;
             std::string wTxt = trimAscii(fullUtf8.substr(cpToByte[s], cpToByte[e] - cpToByte[s]));
             if (wTxt.empty()) return false;
             RectI r{};
             if (queryBounds(s, e, r) && !r.empty()) {
                 if (std::abs(((r.top + r.bottom) / 2) - wordMidY) <= rowTolY) {
-                    hit.lineWords.push_back({ std::move(wTxt), r });
+                    dst.push_back({ std::move(wTxt), r });
                     return true;
                 }
             }
             return false;
         };
-        for (size_t i = leftSpans.size(); i > 0; --i) {
-            pushSpanBox(leftSpans[i - 1].s, leftSpans[i - 1].e);
+        std::vector<OcrWordBox> leftWordBoxes;
+        for (size_t i = 0; i < leftSpans.size() && !isCancelled(); ++i) {
+            if (!pushSpanBoxInto(leftWordBoxes, leftSpans[i].s, leftSpans[i].e)) break;
+        }
+        for (size_t i = leftWordBoxes.size(); i > 0; --i) {
+            hit.lineWords.push_back(std::move(leftWordBoxes[i - 1]));
         }
         bool hasJoiner = false;
         for (size_t k = wStart; k < wEnd; ++k) {
@@ -314,10 +364,10 @@ OcrHit resolveSelectableTextHit(const std::vector<uint32_t>& cps,
         if (hasJoiner) {
             size_t segStart = wStart;
             size_t pushedParts = 0;
-            for (size_t k = wStart; k <= wEnd; ++k) {
+            for (size_t k = wStart; k <= wEnd && !isCancelled(); ++k) {
                 if (k == wEnd || isSelectableWordJoiner(cps[k])) {
-                    if (k > segStart && pushSpanBox(segStart, k)) ++pushedParts;
-                    if (k < wEnd && pushSpanBox(k, k + 1)) ++pushedParts;
+                    if (k > segStart && pushSpanBoxInto(hit.lineWords, segStart, k)) ++pushedParts;
+                    if (k < wEnd && pushSpanBoxInto(hit.lineWords, k, k + 1)) ++pushedParts;
                     segStart = k + 1;
                 }
             }
@@ -326,7 +376,7 @@ OcrHit resolveSelectableTextHit(const std::vector<uint32_t>& cps,
             hit.lineWords.push_back({ word, wordRect });
         }
         for (const auto& sp : rightSpans) {
-            pushSpanBox(sp.s, sp.e);
+            if (isCancelled() || !pushSpanBoxInto(hit.lineWords, sp.s, sp.e)) break;
         }
     }
 

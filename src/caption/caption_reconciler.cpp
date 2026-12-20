@@ -179,6 +179,55 @@ size_t findBestClauseSplitByte(const std::string& text) {
     return (i > 0 && i < text.size()) ? i : std::string::npos;
 }
 
+bool isCjkUnspacedScriptCp(uint32_t cp) {
+    return isCjkIdeographCp(cp) || isKanaCp(cp) || cp == 0x30FCu;
+}
+
+bool isCjkFullwidthPunctCp(uint32_t cp) {
+    return (cp >= 0x3001u && cp <= 0x301Fu) ||
+           (cp >= 0xFF01u && cp <= 0xFF0Fu) ||
+           (cp >= 0xFF1Au && cp <= 0xFF20u) ||
+           (cp >= 0xFF3Bu && cp <= 0xFF40u) ||
+           (cp >= 0xFF5Bu && cp <= 0xFF65u);
+}
+
+// Removes spurious BPE/ASR spaces inside Chinese/Japanese text (e.g. "在 亡灵节", "来看 一看",
+// "墨西哥 的墓园", "墓园 。") while preserving spaces in Latin/Korean scripts and around embedded
+// Latin words/numbers (e.g. "管理员 Adrian", "这个 API 在 GitHub 上很火。").
+std::string stripSpuriousCjkSpaces(const std::string& s) {
+    if (s.find(' ') == std::string::npos && s.find("\xE3\x80\x80") == std::string::npos) return s;
+    std::string out;
+    out.reserve(s.size());
+    uint32_t prevCp = 0;
+    size_t i = 0;
+    while (i < s.size()) {
+        size_t next = i;
+        const uint32_t cp = decodeUtf8Codepoint(s, next);
+        if (cp == ' ' || cp == 0x3000u) {
+            size_t j = next;
+            uint32_t afterCp = 0;
+            while (j < s.size()) {
+                size_t probe = j;
+                const uint32_t c = decodeUtf8Codepoint(s, probe);
+                if (c != ' ' && c != 0x3000u) { afterCp = c; break; }
+                j = probe;
+            }
+            const bool dropSpace =
+                (prevCp == 0 || afterCp == 0) ||
+                (isCjkUnspacedScriptCp(prevCp) && isCjkUnspacedScriptCp(afterCp)) ||
+                isCjkFullwidthPunctCp(prevCp) ||
+                isCjkFullwidthPunctCp(afterCp);
+            if (!dropSpace) out.push_back(' ');
+            i = j;
+            continue;
+        }
+        out.append(s, i, next - i);
+        prevCp = cp;
+        i = next;
+    }
+    return out;
+}
+
 } // namespace
 
 std::string sanitizeCaptionTranscript(std::string raw, bool streamingPartial, bool isTranslation) {
@@ -233,6 +282,7 @@ std::string sanitizeCaptionTranscript(std::string raw, bool streamingPartial, bo
         }
     }
     clean = normalizeCaptionRichText(trimAscii(clean), streamingPartial);
+    clean = stripSpuriousCjkSpaces(clean);
     if (isKnownSilenceHallucination(clean, isTranslation)) return {};
     return clean;
 }

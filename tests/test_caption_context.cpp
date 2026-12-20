@@ -5,6 +5,7 @@
 #include "caption/caption_client.h"
 #include "caption/caption_context.h"
 #include "caption/caption_reconciler.h"
+#include "caption/caption_text_format.h"
 #include "caption/caption_translator.h"
 #include "caption/realtime_caption_session.h"
 #include "capture/screen_capture.h"
@@ -1069,11 +1070,17 @@ void testCaptionContextWarmupAndVisualAccumulation() {
         const ScreenContext ytWin{ "window", "Michael Levin on Evolution - YouTube - Google Chrome", "chrome.exe", {} };
         const ScreenContext taskMgrWin{ "window", "Task Manager", "Taskmgr.exe", {} };
         const ScreenContext snipWin{ "window", "Snipping Tool", "SnippingTool.exe", {} };
+        const ScreenContext macCtrlWin{ "window", "Control Center", "Control Center", {} };
+        const ScreenContext macDockWin{ "window", "Dock", "Dock", {} };
         EXPECT_TRUE(isCaptionIgnoredWindowContext(taskMgrWin));
         EXPECT_TRUE(isCaptionIgnoredWindowContext(snipWin));
+        EXPECT_TRUE(isCaptionIgnoredWindowContext(macCtrlWin));
+        EXPECT_TRUE(isCaptionIgnoredWindowContext(macDockWin));
         EXPECT_TRUE(formatCaptionWindowContextLine(taskMgrWin).empty());
         EXPECT_TRUE(!hasCaptionWindowTopicSwitched(ytWin, taskMgrWin));
         EXPECT_TRUE(!hasCaptionWindowTopicSwitched(ytWin, snipWin));
+        EXPECT_TRUE(!hasCaptionWindowTopicSwitched(ytWin, macCtrlWin));
+        EXPECT_TRUE(!hasCaptionWindowTopicSwitched(ytWin, macDockWin));
 
         // Stem-aware topic continuity: "Evolution" -> "evolutionary" preserves prior glossary!
         CaptionSessionContext evolved;
@@ -1081,5 +1088,135 @@ void testCaptionContextWarmupAndVisualAccumulation() {
         const CaptionSessionContext keptCtx =
             mergeCaptionContextTurn(cleaned, evolved, /*hasScreenshot=*/false, /*windowSwitched=*/false);
         EXPECT_TRUE(keptCtx.glossary.find("Platonic Space") != std::string::npos);
+    }
+
+    // 14) Chinese dictation context implantation: `LANG:` BCP-47 normalization, same-language Chinese
+    //     `(ASR:...)` homophone traps, rich cloud customVocabulary (> 220 bytes, merged with glossary),
+    //     same-topic screenshot LRU preservation, and Official Gemini smart-model reasoner upgrade!
+    {
+        CaptionSessionContext zhCtx;
+        const std::string zhReply =
+            "LANG: zh-CN, en\n"
+            "TOPIC: \xE4\xB8\xAD\xE6\x96\x87 AI \xE6\x9E\xB6\xE6\x9E\x84\xE5\x88\x86\xE4\xBA\xAB\xEF\xBC\x88HoverDict \xE5\xAE\x9E\xE6\x97\xB6\xE5\xAD\x97\xE5\xB9\x95\xEF\xBC\x89\n"
+            "GLOSSARY: \xE5\xA4\xA7\xE6\xA8\xA1\xE5\x9E\x8B(ASR:\xE5\xA4\xA7\xE7\xA3\xA8\xE5\x9E\x8B)=\xE5\xA4\xA7\xE6\xA8\xA1\xE5\x9E\x8B; "
+            "\xE6\x99\xBA\xE8\xB0\xB1(ASR:\xE8\xB4\xA8\xE6\x9C\xB4)=\xE6\x99\xBA\xE8\xB0\xB1; "
+            "\xE9\x80\x9A\xE4\xB9\x89\xE5\x8D\x83\xE9\x97\xAE(ASR:\xE9\x80\x9A\xE4\xB8\x80\xE5\x8D\x83\xE4\xB8\x87)=\xE9\x80\x9A\xE4\xB9\x89\xE5\x8D\x83\xE9\x97\xAE\n"
+            "ASR: HoverDict, DeepSeek, Kubernetes, \xE6\xB7\xB1\xE5\xBA\xA6\xE6\xB1\x82\xE7\xB4\xA2, \xE5\xAE\x9E\xE6\x97\xB6\xE8\xAF\xAD\xE9\x9F\xB3\xE8\xAF\x86\xE5\x88\xAB, "
+            "\xE4\xB8\x8A\xE4\xB8\x8B\xE6\x96\x87\xE7\xAA\x97\xE5\x8F\xA3, \xE9\x9F\xB3\xE7\xB4\xA0\xE5\xAF\xB9\xE9\xBD\x90, \xE5\x90\x8C\xE9\x9F\xB3\xE8\xAF\x8D\xE7\xBA\xA0\xE9\x94\x99, "
+            "\xE5\xB1\x8F\xE5\xB9\x95\xE6\x8D\x95\xE8\x8E\xB7, \xE5\xA4\x9A\xE6\xA8\xA1\xE6\x80\x81\xE7\x90\x86\xE8\xA7\xA3, \xE5\x90\x91\xE9\x87\x8F\xE6\x95\xB0\xE6\x8D\xAE\xE5\xBA\x93, "
+            "\xE6\xA3\x80\xE7\xB4\xA2\xE5\xA2\x9E\xE5\xBC\xBA\xE7\x94\x9F\xE6\x88\x90, \xE6\xB3\xA8\xE6\x84\x8F\xE5\x8A\x9B\xE6\x9C\xBA\xE5\x88\xB6, \xE9\x87\x8F\xE5\x8C\x96\xE5\x8E\x8B\xE7\xBC\xA9, "
+            "\xE5\xBE\xAE\xE8\xB0\x83\xE6\x8E\xA8\xE7\x90\x86, \xE6\x9C\xAC\xE5\x9C\xB0\xE9\x83\xA8\xE7\xBD\xB2, \xE4\xBD\x8E\xE5\xBB\xB6\xE8\xBF\x9F\xE6\xB5\x81\xE5\xBC\x8F";
+        EXPECT_TRUE(parseCaptionContextReply(zhReply, zhCtx));
+        EXPECT_EQ(zhCtx.languageCodes.size(), static_cast<size_t>(2));
+        if (zhCtx.languageCodes.size() == 2) {
+            EXPECT_EQ(zhCtx.languageCodes[0], std::string("cmn-Hans-CN"));
+            EXPECT_EQ(zhCtx.languageCodes[1], std::string("en-US"));
+        }
+        EXPECT_TRUE(zhCtx.glossary.find("\xE5\xA4\xA7\xE6\xA8\xA1\xE5\x9E\x8B(ASR:\xE5\xA4\xA7\xE7\xA3\xA8\xE5\x9E\x8B)=\xE5\xA4\xA7\xE6\xA8\xA1\xE5\x9E\x8B") != std::string::npos);
+        EXPECT_EQ(applyGlossaryAsrTrapRepairs(
+                      "\xE6\x88\x91\xE4\xBB\xAC\xE7\x94\xA8\xE8\xB4\xA8\xE6\x9C\xB4\xE5\x92\x8C\xE5\xA4\xA7\xE7\xA3\xA8\xE5\x9E\x8B\xE5\x81\x9A\xE6\xB5\x8B\xE8\xAF\x95\xE3\x80\x82",
+                      zhCtx.glossary),
+                  std::string("\xE6\x88\x91\xE4\xBB\xAC\xE7\x94\xA8\xE6\x99\xBA\xE8\xB0\xB1\xE5\x92\x8C\xE5\xA4\xA7\xE6\xA8\xA1\xE5\x9E\x8B\xE5\x81\x9A\xE6\xB5\x8B\xE8\xAF\x95\xE3\x80\x82"));
+
+        // Compact OpenAI/Whisper prompt stays <= 220 bytes; Cloud vocabulary preserves > 220 bytes AND merges glossary keys!
+        const std::string compactPrompt = zhCtx.formatForAsrPrompt();
+        const std::string cloudVocab = zhCtx.formatForCloudVocabulary();
+        EXPECT_TRUE(compactPrompt.size() <= 220u);
+        EXPECT_TRUE(cloudVocab.size() > 220u);
+        EXPECT_TRUE(cloudVocab.find("\xE4\xBD\x8E\xE5\xBB\xB6\xE8\xBF\x9F\xE6\xB5\x81\xE5\xBC\x8F") != std::string::npos);
+        EXPECT_TRUE(cloudVocab.find("\xE6\x99\xBA\xE8\xB0\xB1") != std::string::npos); // Merged from glossary!
+
+        // Same-topic screenshot refresh MUST LRU-merge instead of wiping earlier verified terms!
+        CaptionSessionContext slide2;
+        slide2.topic = "\xE4\xB8\xAD\xE6\x96\x87 AI \xE6\x9E\xB6\xE6\x9E\x84\xE5\x88\x86\xE4\xBA\xAB\xEF\xBC\x88\xE6\x80\xA7\xE8\x83\xBD\xE4\xBC\x98\xE5\x8C\x96\xEF\xBC\x89";
+        slide2.glossary = "\xE7\xAB\xAF\xE4\xBE\xA7\xE6\x8E\xA8\xE7\x90\x86(ASR:\xE6\xAE\xB5\xE4\xBE\xA7\xE6\x8E\xA8\xE7\x90\x86)=\xE7\xAB\xAF\xE4\xBE\xA7\xE6\x8E\xA8\xE7\x90\x86";
+        slide2.asrHints = "Metal, CoreText";
+        const CaptionSessionContext mergedZh =
+            mergeCaptionContextTurn(zhCtx, slide2, /*hasScreenshot=*/true, /*windowSwitched=*/false);
+        EXPECT_TRUE(mergedZh.glossary.find("\xE7\xAB\xAF\xE4\xBE\xA7\xE6\x8E\xA8\xE7\x90\x86") != std::string::npos);
+        EXPECT_TRUE(mergedZh.glossary.find("\xE6\x99\xBA\xE8\xB0\xB1") != std::string::npos);
+        EXPECT_TRUE(mergedZh.asrHints.find("Metal") != std::string::npos);
+        EXPECT_TRUE(mergedZh.asrHints.find("DeepSeek") != std::string::npos);
+        EXPECT_EQ(mergedZh.languageCodes.size(), static_cast<size_t>(2));
+
+        // Hybrid Official Gemini config (`flash-lite` primary + `gemini-3.6-flash` translateModel):
+        // background context reasoner automatically upgrades to the smarter non-lite Flash model!
+        LoopbackContextMockServer smartSrv;
+        EXPECT_TRUE(smartSrv.start([](size_t, const CapturedHttpRequest&) -> std::string {
+            return "LANG: cmn-Hans-CN, en-US\n"
+                   "TOPIC: Chinese AI lecture\n"
+                   "GLOSSARY: none\n"
+                   "ASR: HoverDict, \xE5\xA4\xA7\xE6\xA8\xA1\xE5\x9E\x8B";
+        }));
+        StubContextCapture smartCap;
+        smartCap.setFrame(makeSyntheticFrame(320, 180, 60, 120, 180, true));
+        std::mutex smu;
+        std::condition_variable scv;
+        bool smartGot = false;
+        CaptionContextAccumulator sacc;
+        CaptionContextPolicy spol;
+        spol.startupWarmupDelayMs = 15ULL;
+        sacc.setPolicyForTests(spol);
+        sacc.setCaptureRectProviderForTests([]() { return RectI{ 0, 0, 320, 180 }; });
+        sacc.attach(&smartCap, nullptr, []() { return std::string{}; }, []() { return false; },
+                    [&](uint64_t, const CaptionSessionContext&) {
+                        std::lock_guard<std::mutex> lk(smu);
+                        smartGot = true;
+                        scv.notify_all();
+                    });
+        AppConfig scfg;
+        scfg.ai.enabled = true;
+        scfg.ai.provider = "cloud_api";
+        scfg.ai.cloudEndpoint = "http://127.0.0.1:" + std::to_string(smartSrv.port()) + "/v1/chat/completions";
+        scfg.ai.cloudModel = "gemini-3.5-flash-lite";
+        scfg.ai.cloudTranslateModel = "gemini-3.6-flash";
+        scfg.ai.cloudVisionEnabled = true;
+        sacc.startSession(1, scfg, AudioCaptureSource::System);
+        {
+            std::unique_lock<std::mutex> lk(smu);
+            scv.wait_for(lk, std::chrono::seconds(4), [&]() { return smartGot; });
+        }
+        sacc.stopSession(2);
+        const auto sreqs = smartSrv.recordedRequests();
+        smartSrv.stop();
+        EXPECT_TRUE(smartGot && !sreqs.empty());
+        if (!sreqs.empty()) {
+            EXPECT_EQ(sreqs[0].model, std::string("gemini-3.6-flash"));
+        }
+    }
+
+    // 15) Target-language ASR trap hygiene: `Nüwa(ASR:女娲)=女娲`, `azteca(ASR:阿兹特克)=阿兹特克`, and
+    //     target-script variants like `azteca(ASR:阿兹台克)=阿兹特克` MUST NEVER be accepted as ASR traps
+    //     or reverse-translate valid Chinese speech into foreign words, while legitimate traps remain intact!
+    {
+        CaptionSessionContext parsed;
+        const std::string reply =
+            "TOPIC: Chinese/Spanish Bilibili documentary about Day of the Dead\n"
+            "GLOSSARY: azteca(ASR:\xE9\x98\xBF\xE5\x85\xB9\xE7\x89\xB9\xE5\x85\x8B/\xE9\x98\xBF\xE5\x85\xB9\xE5\x8F\xB0\xE5\x85\x8B)=\xE9\x98\xBF\xE5\x85\xB9\xE7\x89\xB9\xE5\x85\x8B; "
+            "N\xC3\xBCwa(ASR:\xE5\xA5\xB3\xE5\xA8\xB2)=\xE5\xA5\xB3\xE5\xA8\xB2; "
+            "\xE5\xA4\xA7\xE6\xA8\xA1\xE5\x9E\x8B(ASR:\xE5\xA4\xA7\xE7\xA3\xA8\xE5\x9E\x8B)=\xE5\xA4\xA7\xE6\xA8\xA1\xE5\x9E\x8B; "
+            "MAX(ASR:\xEB\xA7\xA5\xEC\x8A\xA4)=MAX; "
+            "\xED\x98\xB8\xEA\xB7\xB8(ASR:\xED\x98\xB8\xEA\xB5\xAC)=\xE8\xB7\xAF\xE9\x9C\xB8\n"
+            "ASR: azteca, N\xC3\xBCwa, \xE9\x98\xBF\xE5\x85\xB9\xE7\x89\xB9\xE5\x85\x8B, \xE5\xA5\xB3\xE5\xA8\xB2";
+        EXPECT_TRUE(parseCaptionContextReply(reply, parsed));
+        EXPECT_TRUE(parsed.glossary.find("azteca=\xE9\x98\xBF\xE5\x85\xB9\xE7\x89\xB9\xE5\x85\x8B") != std::string::npos);
+        EXPECT_TRUE(parsed.glossary.find("N\xC3\xBCwa=\xE5\xA5\xB3\xE5\xA8\xB2") != std::string::npos);
+        EXPECT_TRUE(parsed.glossary.find("ASR:\xE5\xA5\xB3\xE5\xA8\xB2") == std::string::npos);
+        EXPECT_TRUE(parsed.glossary.find("ASR:\xE9\x98\xBF\xE5\x85\xB9") == std::string::npos);
+        // Legitimate same-language Chinese & cross-script Korean traps MUST survive!
+        EXPECT_TRUE(parsed.glossary.find("\xE5\xA4\xA7\xE6\xA8\xA1\xE5\x9E\x8B(ASR:\xE5\xA4\xA7\xE7\xA3\xA8\xE5\x9E\x8B)=\xE5\xA4\xA7\xE6\xA8\xA1\xE5\x9E\x8B") != std::string::npos);
+        EXPECT_TRUE(parsed.glossary.find("MAX(ASR:\xEB\xA7\xA5\xEC\x8A\xA4)=MAX") != std::string::npos);
+        EXPECT_TRUE(parsed.glossary.find("\xED\x98\xB8\xEA\xB7\xB8(ASR:\xED\x98\xB8\xEA\xB5\xAC)=\xE8\xB7\xAF\xE9\x9C\xB8") != std::string::npos);
+
+        // Defense-in-depth in applyGlossaryAsrTrapRepairs even on raw unparsed glossary strings
+        const std::string rawPoison =
+            "azteca(ASR:\xE9\x98\xBF\xE5\x85\xB9\xE7\x89\xB9\xE5\x85\x8B)=\xE9\x98\xBF\xE5\x85\xB9\xE7\x89\xB9\xE5\x85\x8B; "
+            "N\xC3\xBCwa(ASR:\xE5\xA5\xB3\xE5\xA8\xB2)=\xE5\xA5\xB3\xE5\xA8\xB2; "
+            "\xE5\xA4\xA7\xE6\xA8\xA1\xE5\x9E\x8B(ASR:\xE5\xA4\xA7\xE7\xA3\xA8\xE5\x9E\x8B)=\xE5\xA4\xA7\xE6\xA8\xA1\xE5\x9E\x8B";
+        const std::string zhSentence =
+            "\xE8\xBF\x99\xE5\xB0\xB1\xE6\x98\xAF\xE9\x98\xBF\xE5\x85\xB9\xE7\x89\xB9\xE5\x85\x8B\xE5\x92\x8C\xE5\xA5\xB3\xE5\xA8\xB2\xE7\x9A\x84\xE6\x95\x85\xE4\xBA\x8B\xEF\xBC\x8C\xE5\xA4\xA7\xE7\xA3\xA8\xE5\x9E\x8B\xE5\xBE\x88\xE5\xBC\xBA\xE3\x80\x82";
+        const std::string repaired = applyGlossaryAsrTrapRepairs(zhSentence, rawPoison);
+        EXPECT_EQ(repaired,
+                  std::string("\xE8\xBF\x99\xE5\xB0\xB1\xE6\x98\xAF\xE9\x98\xBF\xE5\x85\xB9\xE7\x89\xB9\xE5\x85\x8B\xE5\x92\x8C\xE5\xA5\xB3\xE5\xA8\xB2\xE7\x9A\x84\xE6\x95\x85\xE4\xBA\x8B\xEF\xBC\x8C\xE5\xA4\xA7\xE6\xA8\xA1\xE5\x9E\x8B\xE5\xBE\x88\xE5\xBC\xBA\xE3\x80\x82"));
     }
 }

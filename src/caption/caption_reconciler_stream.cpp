@@ -15,6 +15,11 @@ bool isUnspacedCjkJoinBoundary(const std::string& left, const std::string& right
     }
     size_t rPos = 0;
     const uint32_t firstRightCp = decodeUtf8Codepoint(right, rPos);
+    const bool rightFullwidthPunct =
+        (firstRightCp >= 0x3001u && firstRightCp <= 0x301Fu) ||
+        (firstRightCp >= 0xFF01u && firstRightCp <= 0xFF0Fu) ||
+        (firstRightCp >= 0xFF1Au && firstRightCp <= 0xFF20u);
+    if (rightFullwidthPunct) return true;
     const bool rightCjk = isCjkIdeographCp(firstRightCp) || isKanaCp(firstRightCp);
     const bool leftCjkOrFullwidthPunct =
         isCjkIdeographCp(lastCp) || isKanaCp(lastCp) ||
@@ -37,13 +42,74 @@ std::string joinCaptionClauses(const std::vector<std::string>& clauses, size_t s
     return out;
 }
 
+size_t countCommonLeadingCodepoints(const std::string& a, const std::string& b, size_t maxCheck) {
+    size_t ia = 0, ib = 0, count = 0;
+    while (count < maxCheck && ia < a.size() && ib < b.size()) {
+        if (decodeUtf8Codepoint(a, ia) != decodeUtf8Codepoint(b, ib)) break;
+        ++count;
+    }
+    return count;
+}
+
 bool interimUtteranceSharesContext(const std::string& oldNorm, const std::string& newNorm) {
     if (oldNorm.empty() || newNorm.empty()) return false;
-    const size_t prefCheck = std::min<size_t>({ 4u, oldNorm.size(), newNorm.size() });
-    if (prefCheck >= 2u && oldNorm.compare(0, prefCheck, newNorm, 0, prefCheck) == 0) return true;
-    if (newNorm.size() >= 4u && oldNorm.find(newNorm) != std::string::npos) return true;
-    if (oldNorm.size() >= 4u && newNorm.find(oldNorm) != std::string::npos) return true;
+    const bool cjk = isCjkDominantUtf8(oldNorm) || isCjkDominantUtf8(newNorm);
+    const size_t oldCps = countUtf8Codepoints(oldNorm);
+    const size_t newCps = countUtf8Codepoints(newNorm);
+    const size_t prefNeed = std::min<size_t>({ cjk ? 2u : 4u, oldCps, newCps });
+    if (prefNeed >= 2u && countCommonLeadingCodepoints(oldNorm, newNorm, prefNeed) >= prefNeed) {
+        return true;
+    }
+    const size_t minSubCps = cjk ? 3u : 5u;
+    if (newCps >= minSubCps && oldNorm.find(newNorm) != std::string::npos) return true;
+    if (oldCps >= minSubCps && newNorm.find(oldNorm) != std::string::npos) return true;
     return false;
+}
+
+bool startsWithCleanActiveTailOpening(const std::string& incoming,
+                                      const std::string& activeTailOrig,
+                                      const std::vector<std::string>& firstAnchorToks) {
+    const std::string curNorm = normalizeCaptionCompareKey(activeTailOrig);
+    const std::string incNorm = normalizeCaptionCompareKey(incoming);
+    const bool cjk = isCjkDominantUtf8(activeTailOrig);
+    const size_t curCps = countUtf8Codepoints(curNorm);
+    const size_t incCps = countUtf8Codepoints(incNorm);
+    const size_t needCps = std::min<size_t>({ curCps, incCps, cjk ? 5u : 10u });
+    if (needCps < (cjk ? 4u : 7u)) return false;
+    if (countCommonLeadingCodepoints(curNorm, incNorm, needCps) < needCps) return false;
+    // Only treat as a clean valley slide when `incoming` does NOT also begin with the first anchor
+    // (avoiding confusion when both S1 and S2 start with the same opening phrase).
+    if (!firstAnchorToks.empty()) {
+        std::string ancNorm;
+        for (const auto& t : firstAnchorToks) ancNorm += t;
+        const size_t ancNeed = std::min<size_t>({ countUtf8Codepoints(ancNorm), incCps, cjk ? 4u : 8u });
+        if (ancNeed >= (cjk ? 3u : 6u) && countCommonLeadingCodepoints(ancNorm, incNorm, ancNeed) >= ancNeed) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool isRecentDuplicateSegment(const std::deque<CaptionSegment>& segments,
+                              const std::string& sentence,
+                              const std::string& nCur,
+                              uint64_t nowMs) {
+    if (segments.empty() || nCur.empty()) return false;
+    const bool cjk = isCjkDominantUtf8(sentence);
+    const size_t cps = countUtf8Codepoints(nCur);
+    const bool longReplay = cjk ? (cps >= 6u) : (cps >= 14u);
+    if (longReplay) {
+        size_t checked = 0;
+        for (auto it = segments.rbegin(); it != segments.rend() && checked < 6u; ++it, ++checked) {
+            if (normalizeCaptionCompareKey(it->original) == nCur) return true;
+        }
+        return false;
+    }
+    // Short conversational utterances (e.g. "真的吗？", "对。", "Sí.", "Okay.") naturally recur across
+    // dialogue turns; suppress ONLY an immediate back-to-back double-fire within 3 seconds.
+    const auto& last = segments.back();
+    if (normalizeCaptionCompareKey(last.original) != nCur) return false;
+    return nowMs > 0 && last.updatedAtMs > 0 && nowMs >= last.updatedAtMs && (nowMs - last.updatedAtMs) <= 3000ULL;
 }
 
 bool hasSentencePunctAt(const std::string& text, size_t bytePos) {
@@ -129,19 +195,23 @@ ClippedTailRelation detectClippedActiveTailRelation(const std::string& activeOri
     outStitched.clear();
     const std::string actNorm = normalizeCaptionCompareKey(activeOrig);
     const std::string incNorm = normalizeCaptionCompareKey(incoming);
-    if (actNorm.size() < 10u || incNorm.size() < 6u) return ClippedTailRelation::None;
+    const bool cjk = isCjkDominantUtf8(activeOrig);
+    const size_t actCps = countUtf8Codepoints(actNorm);
+    const size_t incCps = countUtf8Codepoints(incNorm);
+    if (actCps < (cjk ? 8u : 10u) || incCps < (cjk ? 5u : 6u)) return ClippedTailRelation::None;
 
-    if (incNorm.size() + 3u < actNorm.size()) {
+    if (incCps + 2u < actCps) {
         const size_t pos = actNorm.find(incNorm);
-        if (pos != std::string::npos && pos > 0 &&
-            (incNorm.size() >= 10u || pos + incNorm.size() + 8u >= actNorm.size())) {
-            return ClippedTailRelation::ContainedSuffix;
+        if (pos != std::string::npos && pos > 0) {
+            const size_t tailGapCps = countUtf8Codepoints(actNorm.substr(pos + incNorm.size()));
+            if (incCps >= (cjk ? 7u : 10u) || tailGapCps <= (cjk ? 2u : 8u)) {
+                return ClippedTailRelation::ContainedSuffix;
+            }
         }
     }
 
     const auto actToks = extractCaptionMatchTokens(activeOrig);
     const auto incToks = extractCaptionMatchTokens(incoming);
-    const bool cjk = isCjkDominantUtf8(activeOrig);
     const size_t minOvToks = cjk ? 4u : 2u;
     if (actToks.size() < minOvToks + 2u || incToks.size() <= minOvToks) return ClippedTailRelation::None;
 
@@ -170,9 +240,14 @@ ClippedTailRelation detectClippedActiveTailRelation(const std::string& activeOri
 bool isTrailingSuffixOfText(const std::string& candidate, const std::string& reference) {
     const std::string candNorm = normalizeCaptionCompareKey(candidate);
     const std::string refNorm = normalizeCaptionCompareKey(reference);
-    if (candNorm.size() < 8u || candNorm.size() >= refNorm.size()) return false;
+    const bool cjk = isCjkDominantUtf8(candidate) || isCjkDominantUtf8(reference);
+    const size_t candCps = countUtf8Codepoints(candNorm);
+    const size_t refCps = countUtf8Codepoints(refNorm);
+    if (candCps < (cjk ? 6u : 8u) || candCps >= refCps) return false;
     const size_t pos = refNorm.find(candNorm);
-    return pos != std::string::npos && pos > 0 && (pos + candNorm.size() + 6u >= refNorm.size());
+    if (pos == std::string::npos || pos == 0) return false;
+    const size_t tailGapCps = countUtf8Codepoints(refNorm.substr(pos + candNorm.size()));
+    return tailGapCps <= (cjk ? 2u : 6u);
 }
 
 } // namespace
@@ -287,27 +362,32 @@ bool CaptionReconciler::applyRealtimeInterim(const std::string& rawInterim,
     // 1) Advance word-stream cursor past all already-committed immutable sentences/clauses in this turn
     std::string remaining = echoStripped;
     if (!committedTurnAnchors_.empty()) {
-        std::vector<const std::vector<std::string>*> anchorPtrs;
-        anchorPtrs.reserve(committedTurnAnchors_.size());
-        for (const auto& a : committedTurnAnchors_) anchorPtrs.push_back(&a.tokens);
+        const CaptionSegment* curTailPre = (activeTailSegId_ != 0) ? findById(activeTailSegId_) : nullptr;
+        if (curTailPre && startsWithCleanActiveTailOpening(
+                echoStripped, curTailPre->original, committedTurnAnchors_.front().tokens)) {
+            committedTurnAnchors_.clear();
+            remaining = echoStripped;
+        } else {
+            std::vector<const std::vector<std::string>*> anchorPtrs;
+            anchorPtrs.reserve(committedTurnAnchors_.size());
+            for (const auto& a : committedTurnAnchors_) anchorPtrs.push_back(&a.tokens);
 
-        if (!stripCommittedTurnAnchors(echoStripped, anchorPtrs, remaining)) {
-            // Check whether a sliding window dropped earlier committed anchors right before our open
-            // `activeTailSegId_` (possibly leaving a 1..6 token leaked shard like "Cases."), or even
-            // slid past the front of `activeTailSegId_` itself.
-            bool handledSlide = false;
-            if (activeTailSegId_ != 0) {
-                if (const CaptionSegment* curTail = findById(activeTailSegId_)) {
+            if (!stripCommittedTurnAnchors(echoStripped, anchorPtrs, remaining)) {
+                // Check whether a sliding window dropped earlier committed anchors right before our open
+                // `activeTailSegId_` (possibly leaving a 1..6 token leaked shard like "Cases."), or even
+                // slid past the front of `activeTailSegId_` itself.
+                bool handledSlide = false;
+                if (curTailPre) {
                     std::string aligned;
                     const std::vector<std::string>* lastAnc =
                         committedTurnAnchors_.empty() ? nullptr : &committedTurnAnchors_.back().tokens;
-                    if (tryAlignSlideOntoActiveTail(echoStripped, curTail->original, lastAnc, aligned)) {
+                    if (tryAlignSlideOntoActiveTail(echoStripped, curTailPre->original, lastAnc, aligned)) {
                         committedTurnAnchors_.clear();
                         remaining = std::move(aligned);
                         handledSlide = true;
                     } else {
                         std::string stitched;
-                        const auto rel = detectClippedActiveTailRelation(curTail->original, echoStripped, stitched);
+                        const auto rel = detectClippedActiveTailRelation(curTailPre->original, echoStripped, stitched);
                         if (rel == ClippedTailRelation::ContainedSuffix) {
                             return changed;
                         }
@@ -318,20 +398,20 @@ bool CaptionReconciler::applyRealtimeInterim(const std::string& rawInterim,
                         }
                     }
                 }
+                if (!handledSlide) {
+                    // Server silently reset its cumulative turn buffer without emitting FINAL:
+                    // seal the prior turn cleanly so earlier rows are never overwritten or duplicated.
+                    auto sealed = sealOpenRealtimeTurn(nowMs, expectTranslation);
+                    for (auto& act : sealed) outActions.push_back(std::move(act));
+                    if (!sealed.empty()) changed = true;
+                    turnPrevFinal_ = findPriorSentenceContext(0);
+                    echoStripped = stripPreviousTurnTailEcho(cleanFull, turnPrevFinal_);
+                    if (echoStripped.empty()) return changed;
+                    remaining = echoStripped;
+                }
+            } else if (remaining.empty()) {
+                return false;
             }
-            if (!handledSlide) {
-                // Server silently reset its cumulative turn buffer without emitting FINAL:
-                // seal the prior turn cleanly so earlier rows are never overwritten or duplicated.
-                auto sealed = sealOpenRealtimeTurn(nowMs, expectTranslation);
-                for (auto& act : sealed) outActions.push_back(std::move(act));
-                if (!sealed.empty()) changed = true;
-                turnPrevFinal_ = findPriorSentenceContext(0);
-                echoStripped = stripPreviousTurnTailEcho(cleanFull, turnPrevFinal_);
-                if (echoStripped.empty()) return changed;
-                remaining = echoStripped;
-            }
-        } else if (remaining.empty()) {
-            return false;
         }
     } else if (activeTailSegId_ != 0) {
         // Even with 0 committed anchors (single long sentence), guard against a rolling slide clipping
@@ -361,12 +441,7 @@ bool CaptionReconciler::applyRealtimeInterim(const std::string& rawInterim,
         while (!sentences.empty()) {
             const std::string nCur = normalizeCaptionCompareKey(sentences.front());
             if (nCur.empty()) { sentences.erase(sentences.begin()); continue; }
-            bool dup = false;
-            size_t checked = 0;
-            for (auto it = segments_.rbegin(); it != segments_.rend() && checked < 6; ++it, ++checked) {
-                if (normalizeCaptionCompareKey(it->original) == nCur) { dup = true; break; }
-            }
-            if (!dup) break;
+            if (!isRecentDuplicateSegment(segments_, sentences.front(), nCur, nowMs)) break;
             sentences.erase(sentences.begin());
         }
         if (sentences.empty()) return changed;
@@ -470,18 +545,22 @@ bool CaptionReconciler::applyRealtimeInterim(const std::string& rawInterim,
         // and genuine brand-new disjoint utterances after a silent server turn rollover.
         const std::string oldNorm = normalizeCaptionCompareKey(active->original);
         const std::string newNorm = normalizeCaptionCompareKey(activeTail);
-        const size_t oldNormLen = oldNorm.size();
-        const size_t newNormLen = newNorm.size();
-        const bool sharesOldUtterance = (newNormLen == 0) || interimUtteranceSharesContext(oldNorm, newNorm);
+        const bool cjkTail = isCjkDominantUtf8(active->original);
+        const size_t oldCps = countUtf8Codepoints(oldNorm);
+        const size_t newCps = countUtf8Codepoints(newNorm);
+        const bool sharesOldUtterance = (newCps == 0) || interimUtteranceSharesContext(oldNorm, newNorm);
         const bool oldTailConfirmedStable =
             (activeTailStableHits_ >= 2u) ||
             (nowMs >= activeTailCreatedMs_ && (nowMs - activeTailCreatedMs_) >= 700ULL);
 
-        if (oldNormLen >= 16 && newNormLen >= 8 && newNormLen + 4 < oldNormLen &&
+        const size_t minOldCps = cjkTail ? 10u : 16u;
+        const size_t minNewCps = cjkTail ? 5u : 8u;
+        const size_t shrinkMargin = cjkTail ? 2u : 4u;
+        if (oldCps >= minOldCps && newCps >= minNewCps && newCps + shrinkMargin < oldCps &&
             oldNorm.find(newNorm) != std::string::npos) {
             return changed;
         }
-        if (oldNormLen >= 16 && newNormLen * 2 < oldNormLen) {
+        if (oldCps >= minOldCps && newCps * 2u < oldCps) {
             if (sharesOldUtterance) {
                 return changed;
             }
@@ -517,9 +596,9 @@ bool CaptionReconciler::applyRealtimeInterim(const std::string& rawInterim,
         if (sharesOldUtterance) {
             ++activeTailStableHits_;
         } else {
-            if (!oldTailConfirmedStable) {
-                active->translation.clear();
-            }
+            // Disjoint replacement utterance: drop stale translation immediately so a prior draft
+            // from an unrelated wording/language cannot remain visible or anchor `<draft>`.
+            active->translation.clear();
             activeTailCreatedMs_ = nowMs;
             activeTailStableHits_ = 1;
         }
@@ -547,23 +626,28 @@ std::vector<RealtimeSegmentAction> CaptionReconciler::commitRealtimeFinal(const 
     std::string remaining = cleanFull;
     bool keepActiveTailIntactOnFinal = false;
     if (!committedTurnAnchors_.empty()) {
-        std::vector<const std::vector<std::string>*> anchorPtrs;
-        anchorPtrs.reserve(committedTurnAnchors_.size());
-        for (const auto& a : committedTurnAnchors_) anchorPtrs.push_back(&a.tokens);
+        const CaptionSegment* curTailPre = (activeTailSegId_ != 0) ? findById(activeTailSegId_) : nullptr;
+        if (curTailPre && startsWithCleanActiveTailOpening(
+                cleanFull, curTailPre->original, committedTurnAnchors_.front().tokens)) {
+            committedTurnAnchors_.clear();
+            remaining = cleanFull;
+        } else {
+            std::vector<const std::vector<std::string>*> anchorPtrs;
+            anchorPtrs.reserve(committedTurnAnchors_.size());
+            for (const auto& a : committedTurnAnchors_) anchorPtrs.push_back(&a.tokens);
 
-        if (!stripCommittedTurnAnchors(cleanFull, anchorPtrs, remaining)) {
-            bool handledSlide = false;
-            if (activeTailSegId_ != 0) {
-                if (const CaptionSegment* curTail = findById(activeTailSegId_)) {
+            if (!stripCommittedTurnAnchors(cleanFull, anchorPtrs, remaining)) {
+                bool handledSlide = false;
+                if (curTailPre) {
                     std::string aligned;
                     const std::vector<std::string>* lastAnc = &committedTurnAnchors_.back().tokens;
-                    if (tryAlignSlideOntoActiveTail(cleanFull, curTail->original, lastAnc, aligned)) {
+                    if (tryAlignSlideOntoActiveTail(cleanFull, curTailPre->original, lastAnc, aligned)) {
                         committedTurnAnchors_.clear();
                         remaining = std::move(aligned);
                         handledSlide = true;
                     } else {
                         std::string stitched;
-                        const auto rel = detectClippedActiveTailRelation(curTail->original, cleanFull, stitched);
+                        const auto rel = detectClippedActiveTailRelation(curTailPre->original, cleanFull, stitched);
                         if (rel == ClippedTailRelation::ContainedSuffix) {
                             keepActiveTailIntactOnFinal = true;
                             remaining.clear();
@@ -575,11 +659,11 @@ std::vector<RealtimeSegmentAction> CaptionReconciler::commitRealtimeFinal(const 
                         }
                     }
                 }
-            }
-            if (!handledSlide) {
-                auto sealed = sealOpenRealtimeTurn(nowMs, expectTranslation);
-                for (auto& act : sealed) actions.push_back(std::move(act));
-                remaining = cleanFull;
+                if (!handledSlide) {
+                    auto sealed = sealOpenRealtimeTurn(nowMs, expectTranslation);
+                    for (auto& act : sealed) actions.push_back(std::move(act));
+                    remaining = cleanFull;
+                }
             }
         }
     } else if (activeTailSegId_ != 0 && !remaining.empty()) {
@@ -607,12 +691,7 @@ std::vector<RealtimeSegmentAction> CaptionReconciler::commitRealtimeFinal(const 
         while (!sentences.empty()) {
             const std::string nCur = normalizeCaptionCompareKey(sentences.front());
             if (nCur.empty()) { sentences.erase(sentences.begin()); continue; }
-            bool dup = false;
-            size_t checked = 0;
-            for (auto it = segments_.rbegin(); it != segments_.rend() && checked < 6; ++it, ++checked) {
-                if (normalizeCaptionCompareKey(it->original) == nCur) { dup = true; break; }
-            }
-            if (!dup) break;
+            if (!isRecentDuplicateSegment(segments_, sentences.front(), nCur, nowMs)) break;
             sentences.erase(sentences.begin());
         }
     }
@@ -649,11 +728,20 @@ std::vector<RealtimeSegmentAction> CaptionReconciler::commitRealtimeFinal(const 
         std::string prevTrans;
         if (k == 0 && activeTailSegId_ != 0) {
             if (CaptionSegment* cur = findById(activeTailSegId_)) {
+                const std::string prevNorm = normalizeCaptionCompareKey(cur->original);
+                const std::string nextNorm = normalizeCaptionCompareKey(s);
+                const bool keepsOpening = interimUtteranceSharesContext(prevNorm, nextNorm);
+                const bool peeledShorter = (sentences.size() > 1u) || (nextNorm.size() + 4u < prevNorm.size());
                 cur->original = s;
                 cur->streaming = expectTranslation;
                 cur->updatedAtMs = nowMs;
                 segId = cur->id;
-                prevTrans = cur->translation;
+                if (keepsOpening && !peeledShorter) {
+                    prevTrans = cur->translation;
+                } else if (!keepsOpening) {
+                    cur->translation.clear();
+                }
+                if (expectTranslation && cur->translation.empty()) cur->sameLanguage = false;
             }
             activeTailSegId_ = 0;
         }
@@ -745,6 +833,12 @@ bool CaptionReconciler::updateSegmentTranslation(uint64_t segId,
     CaptionSegment* seg = findById(segId);
     if (!seg || translationText.empty()) return false;
 
+    // Never allow a late speculative (!isFinalTranslation) job to reopen an already-finalized
+    // segment or overwrite a segment already resolved as `sameLanguage`.
+    if (!isFinalTranslation && (seg->sameLanguage || (segId != activeTailSegId_ && !seg->streaming))) {
+        return false;
+    }
+
     if (!isFinalTranslation && !seg->translation.empty()) {
         const std::string nOld = normalizeCaptionCompareKey(seg->translation);
         const std::string nNew = normalizeCaptionCompareKey(translationText);
@@ -782,6 +876,13 @@ void CaptionReconciler::clearSegmentTranslationAndFinish(uint64_t segId) {
     if (segId != activeTailSegId_) {
         seg->streaming = false;
     }
+}
+
+std::string CaptionReconciler::segmentOriginal(uint64_t segId) const {
+    for (auto it = segments_.rbegin(); it != segments_.rend(); ++it) {
+        if (it->id == segId) return it->original;
+    }
+    return {};
 }
 
 std::vector<RealtimeSegmentAction> CaptionReconciler::collectUntranslatedRecent(size_t maxCount) const {

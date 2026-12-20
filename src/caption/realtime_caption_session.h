@@ -31,6 +31,8 @@ struct RealtimeSessionConfig {
     std::string modelOverride;
     // Optional canonical vocabulary bias prompt for ASR backends that support it
     std::string initialPromptHint;
+    // Optional BCP-47 spoken language hints for cloud live ASR (empty = automatic language detection)
+    std::vector<std::string> initialLanguageCodes;
     // Optional session-hygiene overrides (0 = production defaults; overridden in deterministic unit tests).
     uint64_t freshRolloverSoftAudioMs = 0; // Default 95,000 ms total streamed audio before pre-warming fresh socket
     uint64_t freshRolloverHardAudioMs = 0; // Default 125,000 ms hard total streamed audio ceiling before cutover
@@ -82,7 +84,8 @@ std::string buildGeminiLiveSetupJson(const std::string& modelName,
                                      bool isDedicatedTranscribe,
                                      bool minimalSetup,
                                      const std::string& resumptionHandle = {},
-                                     const std::string& promptHint = {});
+                                     const std::string& promptHint = {},
+                                     const std::vector<std::string>& languageCodes = {});
 std::string buildGeminiLiveAudioChunkJson(const int16_t* pcm16Mono16k, size_t sampleCount);
 std::string buildGeminiLiveAudioStreamEndJson();
 bool parseGeminiLiveServerMessage(const std::string& jsonText, GeminiLiveServerEvent& out);
@@ -134,8 +137,12 @@ public:
     void flushActiveSpeech();
 
     // Updates ASR vocabulary bias prompt mid-session (sends in-band session.update on OpenAI Realtime
-    // without disconnecting; cached for next reconnect/rollover on Gemini Live).
+    // without disconnecting; pre-warms a clean standby socket on Gemini Live while preserving language hints).
     void updatePromptHint(const std::string& promptHint);
+
+    // Updates both ASR vocabulary bias and BCP-47 spoken language hints atomically mid-session.
+    void updateSessionContext(const std::string& promptHint,
+                              const std::vector<std::string>& languageCodes);
 
     // Suspends or resumes streaming cleanly: pausing closes the active WebSocket, clears stale
     // audio queues & resumption handles, and sleeps at 0% CPU; resuming opens a fresh low-latency socket.
@@ -186,8 +193,8 @@ private:
     void resetPerConnectionParserState();
 
     static constexpr size_t kChunkSamples100Ms = (kCaptionSampleRate * 100) / 1000; // 1600 samples = 100 ms
-    static constexpr size_t kPreRollChunks = 3;                                     // 300 ms pre-roll
-    static constexpr size_t kMaxQueuedChunks = 24;                                  // 2.4 s max backpressure cap
+    static constexpr size_t kPreRollChunks = 5;                                     // 500 ms pre-roll protects soft onsets
+    static constexpr size_t kMaxQueuedChunks = 50;                                  // 5.0 s buffer covers 2s rollover drains cleanly
 
     RealtimeSessionConfig cfg_;
     RealtimeCaptionCallbacks cbs_;
@@ -197,6 +204,7 @@ private:
     std::atomic<bool> paused_{ false };
     std::atomic<bool> connected_{ false };
     std::atomic<bool> hearingSpeech_{ false };
+    std::atomic<uint32_t> silentAudioChunks_{ 99 };
     std::atomic<bool> useManualCommit_{ false };
     std::atomic<uint64_t> serverFinalSeq_{ 0 };
     std::atomic<uint64_t> lastServerRxMs_{ 0 };
@@ -205,6 +213,7 @@ private:
     mutable std::mutex metaMu_;
     std::string activeModelName_;
     std::string promptHint_;
+    std::vector<std::string> languageCodes_;
 
     // Audio ingress gate state (protected by audioMu_)
     std::mutex audioMu_;
@@ -213,7 +222,7 @@ private:
     bool streamAwake_ = false;
     uint32_t silentChunksSinceVoice_ = 0;
     uint32_t activeChunksSinceCommit_ = 0;
-    float noiseFloorRms_ = 0.0020f;
+    float noiseFloorRms_ = 0.0015f;
 
     // Outbound send queue (protected by queueMu_)
     std::mutex queueMu_;

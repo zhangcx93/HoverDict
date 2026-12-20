@@ -1,11 +1,18 @@
 #include "audio/tts_engine.h"
 #include "common/log.h"
 #include "common/utf8.h"
+#include "platform/platform.h"
 
 #import <AVFoundation/AVFoundation.h>
+#import <AudioToolbox/AudioToolbox.h>
 #import <Foundation/Foundation.h>
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstring>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -22,6 +29,128 @@
 namespace hoverdict {
 namespace {
 
+// Lightweight AudioToolbox streaming PCM16 mono player (runs strictly on MacTtsRuntime's
+// serial streamQueue). Begins playback on the very first decoded PCM chunk and aborts in <10ms.
+class AudioQueuePcmStreamer {
+public:
+    ~AudioQueuePcmStreamer() { close(true); }
+
+    bool pushChunk(const uint8_t* data, size_t len, uint32_t sampleRate) {
+        const size_t alignedLen = len & ~size_t(1);
+        if (!data || alignedLen < 2) return true;
+        if (!queue_ && !open(sampleRate)) return false;
+
+        constexpr size_t kMaxBufBytes = 32768;
+        size_t offset = 0;
+        while (offset < alignedLen) {
+            const size_t slice = std::min(kMaxBufBytes, alignedLen - offset);
+            AudioQueueBufferRef buf = nullptr;
+            if (AudioQueueAllocateBuffer(queue_, static_cast<UInt32>(slice), &buf) != noErr || !buf) {
+                return false;
+            }
+            std::memcpy(buf->mAudioData, data + offset, slice);
+            buf->mAudioDataByteSize = static_cast<UInt32>(slice);
+
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                ++inFlight_;
+            }
+            if (AudioQueueEnqueueBuffer(queue_, buf, 0, nullptr) != noErr) {
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    if (inFlight_ > 0) --inFlight_;
+                }
+                AudioQueueFreeBuffer(queue_, buf);
+                return false;
+            }
+            if (!started_) {
+                if (AudioQueueStart(queue_, nullptr) != noErr) {
+                    close(true);
+                    return false;
+                }
+                started_ = true;
+            }
+            offset += slice;
+        }
+        return true;
+    }
+
+    void drainOrAbort(const std::function<bool()>& isCancelled) {
+        if (!queue_) return;
+        std::unique_lock<std::mutex> lk(mu_);
+        while (inFlight_ > 0) {
+            if (isCancelled && isCancelled()) {
+                lk.unlock();
+                close(true);
+                return;
+            }
+            cv_.wait_for(lk, std::chrono::milliseconds(20));
+        }
+        lk.unlock();
+        close(false);
+    }
+
+    void notifyCancel() {
+        cv_.notify_all();
+    }
+
+    void abortImmediate() { close(true); }
+
+private:
+    static void outputCallback(void* userData, AudioQueueRef q, AudioQueueBufferRef buf) {
+        auto* self = static_cast<AudioQueuePcmStreamer*>(userData);
+        if (!self) return;
+        if (!self->disposing_.load(std::memory_order_acquire)) {
+            AudioQueueFreeBuffer(q, buf);
+        }
+        {
+            std::lock_guard<std::mutex> lk(self->mu_);
+            if (self->inFlight_ > 0) --self->inFlight_;
+        }
+        self->cv_.notify_all();
+    }
+
+    bool open(uint32_t sampleRate) {
+        if (sampleRate < 8000u || sampleRate > 96000u) sampleRate = 24000u;
+        AudioStreamBasicDescription fmt{};
+        fmt.mSampleRate = static_cast<Float64>(sampleRate);
+        fmt.mFormatID = kAudioFormatLinearPCM;
+        fmt.mFormatFlags = kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked;
+        fmt.mBytesPerPacket = 2;
+        fmt.mFramesPerPacket = 1;
+        fmt.mBytesPerFrame = 2;
+        fmt.mChannelsPerFrame = 1;
+        fmt.mBitsPerChannel = 16;
+
+        disposing_.store(false, std::memory_order_release);
+        AudioQueueRef q = nullptr;
+        if (AudioQueueNewOutput(&fmt, outputCallback, this, nullptr, nullptr, 0, &q) != noErr || !q) {
+            return false;
+        }
+        queue_ = q;
+        return true;
+    }
+
+    void close(bool immediate) {
+        AudioQueueRef q = queue_;
+        queue_ = nullptr;
+        started_ = false;
+        if (!q) return;
+        disposing_.store(true, std::memory_order_release);
+        AudioQueueStop(q, immediate ? true : false);
+        AudioQueueDispose(q, true);
+        std::lock_guard<std::mutex> lk(mu_);
+        inFlight_ = 0;
+    }
+
+    AudioQueueRef queue_ = nullptr;
+    bool started_ = false;
+    std::atomic<bool> disposing_{ false };
+    std::mutex mu_;
+    std::condition_variable cv_;
+    size_t inFlight_ = 0;
+};
+
 struct MacTtsRuntime {
     std::mutex cbMu;
     TtsEngine::StateCallback onState;
@@ -29,11 +158,14 @@ struct MacTtsRuntime {
     std::atomic<uint64_t> latestGen{ 0 };
     std::mutex cancelMu;
     std::shared_ptr<std::atomic<bool>> activeCloudCancel;
+    std::weak_ptr<AudioQueuePcmStreamer> activeStreamer;
+    dispatch_queue_t streamQueue = nil;
     // Accessed strictly on main queue:
     AVSpeechSynthesizer* synth = nil;
-    AVAudioPlayer* cloudPlayer = nil;
-    uint64_t cloudPlayerGen = 0;
     id delegate = nil;
+    NSArray<AVSpeechSynthesisVoice*>* cachedVoices = nil;
+    uint64_t voicesCachedAtMs = 0;
+    NSMutableDictionary<NSString*, AVSpeechSynthesisVoice*>* voiceCache = nil;
 };
 
 std::mutex& registryMu() {
@@ -70,82 +202,84 @@ bool isNoveltyOrRoboticVoice(NSString* name, NSString* identifier) {
     return [kNovelty containsObject:name];
 }
 
-NSString* detectLanguageTagForText(const std::string& text, const std::string& accent) {
-    int cjk = 0, kana = 0, hangul = 0, cyrillic = 0, arabic = 0, latin = 0;
-    for (size_t pos = 0; pos < text.size(); ) {
-        uint32_t cp = decodeUtf8Codepoint(text, pos);
-        if ((cp >= 0x3040 && cp <= 0x30FF) || (cp >= 0x31F0 && cp <= 0x31FF)) ++kana;
-        else if ((cp >= 0xAC00 && cp <= 0xD7AF) || (cp >= 0x1100 && cp <= 0x11FF)) ++hangul;
-        else if ((cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0x3400 && cp <= 0x4DBF)) ++cjk;
-        else if (cp >= 0x0400 && cp <= 0x04FF) ++cyrillic;
-        else if (cp >= 0x0600 && cp <= 0x06FF) ++arabic;
-        else if ((cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z') || (cp >= 0x00C0 && cp <= 0x024F)) ++latin;
+// Main-queue cached voice selector: avoids repeated [AVSpeechSynthesisVoice speechVoices]
+// XPC enumeration on the UI thread while refreshing automatically every 60s.
+AVSpeechSynthesisVoice* selectBestMacVoiceCached(MacTtsRuntime& rt,
+                                                 NSString* langTag,
+                                                 const std::string& voiceHint) {
+    constexpr uint64_t kVoiceListTtlMs = 60000ULL;
+    const uint64_t nowMs = platform::monotonicMs();
+    if (!rt.cachedVoices || nowMs < rt.voicesCachedAtMs || (nowMs - rt.voicesCachedAtMs) >= kVoiceListTtlMs) {
+        rt.cachedVoices = [AVSpeechSynthesisVoice speechVoices];
+        rt.voicesCachedAtMs = nowMs;
+        if (rt.voiceCache) [rt.voiceCache removeAllObjects];
     }
-    if (kana > 0) return @"ja-JP";
-    if (hangul > 0 && hangul >= latin) return @"ko-KR";
-    if (cjk > 0 && cjk * 2 >= latin) return @"zh-CN";
-    if (cyrillic > 0 && cyrillic >= latin) return @"ru-RU";
-    if (arabic > 0 && arabic >= latin) return @"ar-SA";
-    if (hasTurkishSpecificChars(text)) return @"tr-TR";
-    return (toLowerAscii(accent) == "uk") ? @"en-GB" : @"en-US";
-}
+    if (!rt.voiceCache) {
+        rt.voiceCache = [NSMutableDictionary dictionary];
+    }
 
-AVSpeechSynthesisVoice* selectBestMacVoice(NSString* langTag, const std::string& voiceHint) {
-    NSArray<AVSpeechSynthesisVoice*>* voices = [AVSpeechSynthesisVoice speechVoices];
+    NSString* hintNs = voiceHint.empty() ? @"" : ([NSString stringWithUTF8String:voiceHint.c_str()] ?: @"");
+    NSString* cacheKey = [NSString stringWithFormat:@"%@|%@", langTag ?: @"", hintNs];
+    if (AVSpeechSynthesisVoice* cached = rt.voiceCache[cacheKey]) {
+        return cached;
+    }
+
+    NSArray<AVSpeechSynthesisVoice*>* voices = rt.cachedVoices;
     NSString* langPrefix = [[langTag componentsSeparatedByString:@"-"] firstObject];
-    if (!voiceHint.empty()) {
-        NSString* hintNs = [NSString stringWithUTF8String:voiceHint.c_str()];
-        if (hintNs && hintNs.length > 0) {
-            for (AVSpeechSynthesisVoice* v in voices) {
-                if (v.language && langPrefix &&
-                    ![[v.language lowercaseString] hasPrefix:[langPrefix lowercaseString]]) {
-                    continue;
-                }
-                if ((v.name && [v.name rangeOfString:hintNs options:NSCaseInsensitiveSearch].location != NSNotFound) ||
-                    (v.identifier && [v.identifier rangeOfString:hintNs options:NSCaseInsensitiveSearch].location != NSNotFound)) {
-                    return v;
-                }
+    AVSpeechSynthesisVoice* chosen = nil;
+    if (hintNs.length > 0) {
+        for (AVSpeechSynthesisVoice* v in voices) {
+            if (v.language && langPrefix &&
+                ![[v.language lowercaseString] hasPrefix:[langPrefix lowercaseString]]) {
+                continue;
+            }
+            if ((v.name && [v.name rangeOfString:hintNs options:NSCaseInsensitiveSearch].location != NSNotFound) ||
+                (v.identifier && [v.identifier rangeOfString:hintNs options:NSCaseInsensitiveSearch].location != NSNotFound)) {
+                chosen = v;
+                break;
             }
         }
     }
-    AVSpeechSynthesisVoice* best = nil;
-    int bestScore = -1;
 
-    for (AVSpeechSynthesisVoice* v in voices) {
-        if (!v.language) continue;
-        bool exactLang = ([v.language caseInsensitiveCompare:langTag] == NSOrderedSame);
-        bool prefixMatch = (langPrefix && [[v.language lowercaseString] hasPrefix:[langPrefix lowercaseString]]);
-        if (!exactLang && !prefixMatch) continue;
-        if (isNoveltyOrRoboticVoice(v.name, v.identifier)) continue;
+    if (!chosen) {
+        int bestScore = -1;
+        for (AVSpeechSynthesisVoice* v in voices) {
+            if (!v.language) continue;
+            bool exactLang = ([v.language caseInsensitiveCompare:langTag] == NSOrderedSame);
+            bool prefixMatch = (langPrefix && [[v.language lowercaseString] hasPrefix:[langPrefix lowercaseString]]);
+            if (!exactLang && !prefixMatch) continue;
+            if (isNoveltyOrRoboticVoice(v.name, v.identifier)) continue;
 
-        int score = exactLang ? 100 : 40;
-        if (@available(macOS 13.0, *)) {
-            if (v.quality == AVSpeechSynthesisVoiceQualityPremium) score += 60;
-            else if (v.quality == AVSpeechSynthesisVoiceQualityEnhanced) score += 35;
-        } else {
-            if (v.quality == AVSpeechSynthesisVoiceQualityEnhanced) score += 35;
-        }
-        // Prefer natural mainstream Apple voices as tie-breakers
-        if (v.name) {
-            if ([langTag isEqualToString:@"en-US"] &&
-                ([v.name isEqualToString:@"Samantha"] || [v.name isEqualToString:@"Ava"] || [v.name isEqualToString:@"Zoe"])) {
-                score += 12;
-            } else if ([langTag isEqualToString:@"en-GB"] &&
-                       ([v.name isEqualToString:@"Daniel"] || [v.name isEqualToString:@"Serena"] || [v.name isEqualToString:@"Stephanie"])) {
-                score += 12;
-            } else if ([langTag isEqualToString:@"zh-CN"] &&
-                       ([v.name isEqualToString:@"Tingting"] || [v.name isEqualToString:@"Lili"])) {
-                score += 12;
+            int score = exactLang ? 100 : 40;
+            if (@available(macOS 13.0, *)) {
+                if (v.quality == AVSpeechSynthesisVoiceQualityPremium) score += 60;
+                else if (v.quality == AVSpeechSynthesisVoiceQualityEnhanced) score += 35;
+            } else {
+                if (v.quality == AVSpeechSynthesisVoiceQualityEnhanced) score += 35;
             }
-        }
-        if (score > bestScore) {
-            bestScore = score;
-            best = v;
+            // Prefer natural mainstream Apple voices as tie-breakers
+            if (v.name) {
+                if ([langTag isEqualToString:@"en-US"] &&
+                    ([v.name isEqualToString:@"Samantha"] || [v.name isEqualToString:@"Ava"] || [v.name isEqualToString:@"Zoe"])) {
+                    score += 12;
+                } else if ([langTag isEqualToString:@"en-GB"] &&
+                           ([v.name isEqualToString:@"Daniel"] || [v.name isEqualToString:@"Serena"] || [v.name isEqualToString:@"Stephanie"])) {
+                    score += 12;
+                } else if ([langTag isEqualToString:@"zh-CN"] &&
+                           ([v.name isEqualToString:@"Tingting"] || [v.name isEqualToString:@"Lili"])) {
+                    score += 12;
+                }
+            }
+            if (score > bestScore) {
+                bestScore = score;
+                chosen = v;
+            }
         }
     }
 
-    if (best) return best;
-    return [AVSpeechSynthesisVoice voiceWithLanguage:langTag];
+    if (!chosen) chosen = [AVSpeechSynthesisVoice voiceWithLanguage:langTag];
+    if (chosen) rt.voiceCache[cacheKey] = chosen;
+    return chosen;
 }
 
 void emitState(const std::shared_ptr<MacTtsRuntime>& rt, uint64_t gen, bool speaking) {
@@ -158,10 +292,15 @@ void emitState(const std::shared_ptr<MacTtsRuntime>& rt, uint64_t gen, bool spea
     if (cb) cb(gen, speaking);
 }
 
+void cancelActiveStreamLocked(const std::shared_ptr<MacTtsRuntime>& rt) {
+    if (rt->activeCloudCancel) rt->activeCloudCancel->store(true, std::memory_order_release);
+    if (auto sp = rt->activeStreamer.lock()) sp->notifyCancel();
+}
+
 } // namespace
 } // namespace hoverdict
 
-@interface HoverDictSpeechDelegate : NSObject <AVSpeechSynthesizerDelegate, AVAudioPlayerDelegate> {
+@interface HoverDictSpeechDelegate : NSObject <AVSpeechSynthesizerDelegate> {
     std::weak_ptr<hoverdict::MacTtsRuntime> _runtime;
 }
 - (instancetype)initWithRuntime:(std::shared_ptr<hoverdict::MacTtsRuntime>)rt;
@@ -210,18 +349,6 @@ void emitState(const std::shared_ptr<MacTtsRuntime>& rt, uint64_t gen, bool spea
     }
 }
 
-- (void)audioPlayerDidFinishPlaying:(AVAudioPlayer*)player successfully:(BOOL)flag {
-    (void)flag;
-    if (auto rt = _runtime.lock()) {
-        if (rt->cloudPlayer == player) {
-            uint64_t gen = rt->cloudPlayerGen;
-            rt->cloudPlayer = nil;
-            rt->cloudPlayerGen = 0;
-            hoverdict::emitState(rt, gen, false);
-        }
-    }
-}
-
 @end
 
 namespace hoverdict {
@@ -233,6 +360,9 @@ void TtsEngine::start(StateCallback onStateChanged) {
     stop();
     auto rt = std::make_shared<MacTtsRuntime>();
     rt->onState = std::move(onStateChanged);
+    dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
+        DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
+    rt->streamQueue = dispatch_queue_create("com.hoverdict.tts.stream", attr);
     {
         std::lock_guard<std::mutex> lock(mu_);
         onState_ = rt->onState;
@@ -251,7 +381,6 @@ void TtsEngine::stop() {
     {
         std::lock_guard<std::mutex> lock(mu_);
         running_ = false;
-        pendingText_.clear();
         onState_ = nullptr;
     }
     {
@@ -269,19 +398,13 @@ void TtsEngine::stop() {
         rt->alive.store(false, std::memory_order_release);
         {
             std::lock_guard<std::mutex> lk(rt->cancelMu);
-            if (rt->activeCloudCancel) rt->activeCloudCancel->store(true, std::memory_order_release);
+            cancelActiveStreamLocked(rt);
         }
         {
             std::lock_guard<std::mutex> lk(rt->cbMu);
             rt->onState = nullptr;
         }
         auto cleanup = ^{
-            if (rt->cloudPlayer) {
-                [rt->cloudPlayer stop];
-                rt->cloudPlayer.delegate = nil;
-                rt->cloudPlayer = nil;
-                rt->cloudPlayerGen = 0;
-            }
             if (rt->synth) {
                 if (rt->synth.isSpeaking || rt->synth.isPaused) {
                     [rt->synth stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
@@ -290,6 +413,8 @@ void TtsEngine::stop() {
                 rt->synth = nil;
             }
             rt->delegate = nil;
+            rt->cachedVoices = nil;
+            rt->voiceCache = nil;
         };
         if ([NSThread isMainThread]) cleanup();
         else dispatch_async(dispatch_get_main_queue(), cleanup);
@@ -373,7 +498,7 @@ uint64_t TtsEngine::speakAsync(const std::string& text, const std::string& langH
     auto cloudCancel = std::make_shared<std::atomic<bool>>(false);
     {
         std::lock_guard<std::mutex> lk(rt->cancelMu);
-        if (rt->activeCloudCancel) rt->activeCloudCancel->store(true, std::memory_order_release);
+        cancelActiveStreamLocked(rt);
         rt->activeCloudCancel = cloudCancel;
     }
 
@@ -388,12 +513,6 @@ uint64_t TtsEngine::speakAsync(const std::string& text, const std::string& langH
             }
 
             @autoreleasepool {
-                if (rt->cloudPlayer) {
-                    [rt->cloudPlayer stop];
-                    rt->cloudPlayer.delegate = nil;
-                    rt->cloudPlayer = nil;
-                    rt->cloudPlayerGen = 0;
-                }
                 if (!rt->synth) {
                     rt->synth = [[AVSpeechSynthesizer alloc] init];
                     if (!rt->delegate) {
@@ -419,9 +538,8 @@ uint64_t TtsEngine::speakAsync(const std::string& text, const std::string& langH
                 utt.rate = AVSpeechUtteranceDefaultSpeechRate;
                 utt.volume = 1.0f;
                 const TtsLanguageInfo resolved = resolveTtsLanguage(textCopy, langHintCopy, accent);
-                NSString* langTag = [NSString stringWithUTF8String:resolved.bcp47.c_str()];
-                if (!langTag) langTag = detectLanguageTagForText(textCopy, accent);
-                AVSpeechSynthesisVoice* voice = selectBestMacVoice(langTag, voiceHint);
+                NSString* langTag = [NSString stringWithUTF8String:resolved.bcp47.c_str()] ?: @"en-US";
+                AVSpeechSynthesisVoice* voice = selectBestMacVoiceCached(*rt, langTag, voiceHint);
                 if (voice) utt.voice = voice;
 
                 [rt->synth speakUtterance:utt];
@@ -429,101 +547,88 @@ uint64_t TtsEngine::speakAsync(const std::string& text, const std::string& langH
         });
     };
 
-    auto playWavOnMain = [rt, gen, speakSystemOnMain](std::vector<uint8_t> wav) {
-        auto wavPtr = std::make_shared<std::vector<uint8_t>>(std::move(wav));
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (!rt->alive.load(std::memory_order_acquire)) return;
-            if (rt->latestGen.load(std::memory_order_acquire) != gen) {
+    auto runStreamingPlayback = [rt, gen, cloudCancel, speakSystemOnMain](
+        std::function<TtsStreamResult(TtsPcmChunkCallback)> synthFn,
+        const char* kindLabel,
+        std::string modelLabel) {
+        dispatch_async(rt->streamQueue, ^{
+            auto isSuperseded = [&]() -> bool {
+                return !rt->alive.load(std::memory_order_acquire) ||
+                       rt->latestGen.load(std::memory_order_acquire) != gen ||
+                       cloudCancel->load(std::memory_order_acquire);
+            };
+            if (isSuperseded()) {
                 emitState(rt, gen, false);
                 return;
             }
-            @autoreleasepool {
-                if (rt->synth && (rt->synth.isSpeaking || rt->synth.isPaused)) {
-                    [rt->synth stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
-                }
-                if (rt->cloudPlayer) {
-                    [rt->cloudPlayer stop];
-                    rt->cloudPlayer.delegate = nil;
-                    rt->cloudPlayer = nil;
-                }
-                if (!rt->delegate) {
-                    rt->delegate = [[HoverDictSpeechDelegate alloc] initWithRuntime:rt];
-                }
-                NSData* data = [NSData dataWithBytes:wavPtr->data() length:wavPtr->size()];
-                NSError* err = nil;
-                AVAudioPlayer* player = [[AVAudioPlayer alloc] initWithData:data error:&err];
-                if (player && !err) {
-                    player.delegate = rt->delegate;
-                    rt->cloudPlayer = player;
-                    rt->cloudPlayerGen = gen;
-                    emitState(rt, gen, true);
-                    if (![player play]) {
-                        rt->cloudPlayer = nil;
-                        rt->cloudPlayerGen = 0;
-                        emitState(rt, gen, false);
-                        speakSystemOnMain();
-                    }
-                } else {
-                    speakSystemOnMain();
-                }
+
+            auto streamer = std::make_shared<AudioQueuePcmStreamer>();
+            {
+                std::lock_guard<std::mutex> lk(rt->cancelMu);
+                rt->activeStreamer = streamer;
             }
+
+            bool signaledSpeaking = false;
+            auto onChunk = [&](const uint8_t* pcm, size_t len, uint32_t sr) -> bool {
+                if (isSuperseded()) return false;
+                if (!signaledSpeaking) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        if (rt->synth && (rt->synth.isSpeaking || rt->synth.isPaused)) {
+                            [rt->synth stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
+                        }
+                    });
+                }
+                if (!streamer->pushChunk(pcm, len, sr)) return false;
+                if (!signaledSpeaking) {
+                    signaledSpeaking = true;
+                    emitState(rt, gen, true);
+                }
+                return true;
+            };
+
+            TtsStreamResult res = synthFn(onChunk);
+            if (res.ok && !isSuperseded()) {
+                streamer->drainOrAbort(isSuperseded);
+                emitState(rt, gen, false);
+                logInfo(std::string(kindLabel) + " OK (" + modelLabel +
+                        (res.fromCache ? ", cache 0ms)" :
+                            (", TTFA=" + std::to_string(static_cast<int>(res.ttfaMs)) +
+                             "ms total=" + std::to_string(static_cast<int>(res.totalMs)) + "ms)")));
+                return;
+            }
+
+            streamer->abortImmediate();
+            if (isSuperseded() || res.cancelled) {
+                emitState(rt, gen, false);
+                return;
+            }
+            if (signaledSpeaking) emitState(rt, gen, false);
+            if (res.unsupportedLanguage) {
+                logInfo(std::string(kindLabel) + " (" + modelLabel +
+                        ") skipped unsupported script; using AVSpeechSynthesizer");
+            } else {
+                logWarn(std::string(kindLabel) + " failed on macOS (" + res.error +
+                        "); falling back to AVSpeechSynthesizer");
+            }
+            speakSystemOnMain();
         });
     };
 
     if (cloudSnap.isUsable()) {
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            if (!rt->alive.load(std::memory_order_acquire)) return;
-            if (rt->latestGen.load(std::memory_order_acquire) != gen) {
-                emitState(rt, gen, false);
-                return;
-            }
-
-            TtsStreamResult res = synthesizeCloudTtsStream(cloudSnap, textCopy, nullptr, cloudCancel.get(), "", langHintCopy);
-            if (!rt->alive.load(std::memory_order_acquire)) return;
-            if (rt->latestGen.load(std::memory_order_acquire) != gen || res.cancelled) {
-                emitState(rt, gen, false);
-                return;
-            }
-
-            if (res.ok && !res.fullPcm.empty()) {
-                playWavOnMain(buildWavFromPcm16Mono(res.fullPcm.data(), res.fullPcm.size(), res.sampleRate));
-                return;
-            }
-            logWarn("Cloud TTS failed on macOS (" + res.error + "); falling back to AVSpeechSynthesizer");
-            speakSystemOnMain();
-        });
+        runStreamingPlayback(
+            [cloudSnap, textCopy, cloudCancel, langHintCopy](TtsPcmChunkCallback cb) {
+                return synthesizeCloudTtsStream(cloudSnap, textCopy, std::move(cb), cloudCancel.get(), "", langHintCopy);
+            },
+            "Cloud TTS", cloudSnap.model);
         return gen;
     }
 
     if (localSnap.isUsable() && localRt) {
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            if (!rt->alive.load(std::memory_order_acquire)) return;
-            if (rt->latestGen.load(std::memory_order_acquire) != gen) {
-                emitState(rt, gen, false);
-                return;
-            }
-
-            TtsStreamResult res = localRt->synthesizeStream(localSnap, textCopy, nullptr, cloudCancel.get(), "", langHintCopy);
-            if (!rt->alive.load(std::memory_order_acquire)) return;
-            if (rt->latestGen.load(std::memory_order_acquire) != gen || res.cancelled) {
-                emitState(rt, gen, false);
-                return;
-            }
-
-            if (res.ok && !res.fullPcm.empty()) {
-                logInfo(std::string("Local TTS OK (") + localSnap.displayName +
-                        (res.fromCache ? ", cache 0ms)" :
-                            (", total=" + std::to_string(static_cast<int>(res.totalMs)) + "ms)")));
-                playWavOnMain(buildWavFromPcm16Mono(res.fullPcm.data(), res.fullPcm.size(), res.sampleRate));
-                return;
-            }
-            if (res.unsupportedLanguage) {
-                logInfo("Local TTS (" + localSnap.displayName + ") skipped unsupported script; using AVSpeechSynthesizer");
-            } else {
-                logWarn("Local TTS failed on macOS (" + res.error + "); falling back to AVSpeechSynthesizer");
-            }
-            speakSystemOnMain();
-        });
+        runStreamingPlayback(
+            [localRt, localSnap, textCopy, cloudCancel, langHintCopy](TtsPcmChunkCallback cb) {
+                return localRt->synthesizeStream(localSnap, textCopy, std::move(cb), cloudCancel.get(), "", langHintCopy);
+            },
+            "Local TTS", localSnap.displayName);
         return gen;
     }
 
@@ -535,7 +640,6 @@ void TtsEngine::cancelPlayback() {
     uint64_t gen = 0;
     {
         std::lock_guard<std::mutex> lock(mu_);
-        pendingText_.clear();
         gen = ++pendingGen_;
     }
     auto rt = lookupRuntime(this);
@@ -543,18 +647,10 @@ void TtsEngine::cancelPlayback() {
     rt->latestGen.store(gen, std::memory_order_release);
     {
         std::lock_guard<std::mutex> lk(rt->cancelMu);
-        if (rt->activeCloudCancel) rt->activeCloudCancel->store(true, std::memory_order_release);
+        cancelActiveStreamLocked(rt);
     }
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!rt->alive.load(std::memory_order_acquire)) return;
-        if (rt->cloudPlayer) {
-            uint64_t pGen = rt->cloudPlayerGen;
-            [rt->cloudPlayer stop];
-            rt->cloudPlayer.delegate = nil;
-            rt->cloudPlayer = nil;
-            rt->cloudPlayerGen = 0;
-            emitState(rt, pGen, false);
-        }
         if (rt->synth && (rt->synth.isSpeaking || rt->synth.isPaused)) {
             [rt->synth stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
         }
@@ -562,7 +658,8 @@ void TtsEngine::cancelPlayback() {
 }
 
 void TtsEngine::workerLoop() {
-    // Unused on macOS: AVSpeechSynthesizer executes on the main RunLoop queue.
+    // Unused on macOS: AVSpeechSynthesizer executes on the main RunLoop queue,
+    // and Cloud/Local PCM streaming executes on MacTtsRuntime's serial GCD queue.
 }
 
 } // namespace hoverdict

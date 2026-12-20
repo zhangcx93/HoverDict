@@ -43,21 +43,23 @@ private:
 
     StateCallback onState_;
     std::mutex mu_;
-    std::condition_variable cv_;
-    std::string pendingText_;
-    std::string pendingLangHint_;
     uint64_t pendingGen_ = 0;
     std::string accent_ = "us";
     std::string voiceHint_;
     TtsCloudConfig cloudCfg_;
     TtsLocalConfig localCfg_;
     std::shared_ptr<LocalTtsRuntime> localRuntime_;
+    bool running_ = false;
+#ifndef __APPLE__
+    std::condition_variable cv_;
+    std::string pendingText_;
+    std::string pendingLangHint_;
     bool unloadLocalRequested_ = false;
     uint64_t idleUnloadCheckNowMs_ = 0;
     uint64_t idleUnloadTimeoutMs_ = LocalTtsRuntime::kDefaultIdleUnloadMs;
     std::shared_ptr<std::atomic<bool>> activeCancel_;
-    bool running_ = false;
     std::thread worker_;
+#endif
 };
 
 } // namespace hoverdict

@@ -712,9 +712,10 @@ void CaptionWindow::tickAnimation() {
     if (state_.stepChromeAndMeter(dt, nowMs, sampleMeter, rawMeter, chromeMoving, visualDirty)) keepRunning = true;
 
     const bool liveUnpaused = state_.isSessionLiveUnpaused();
-    const bool textChanged = state_.textAnim.tick(dt, liveUnpaused, &visualDirty);
+    const bool focusDim = !state_.transparentMode && !chrome_.tallFeedMode;
+    const bool textChanged = state_.textAnim.tick(dt, liveUnpaused, &visualDirty, focusDim);
     if (textChanged) layoutDirty_ = visualDirty = true;
-    if (state_.textAnim.needsContinuousVSync(liveUnpaused)) keepRunning = true;
+    if (state_.textAnim.needsContinuousVSync(liveUnpaused, focusDim)) keepRunning = true;
 
     if (layoutDirty_ || pendingResizeLayout_) {
         const bool wasResize = pendingResizeLayout_;

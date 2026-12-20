@@ -3,6 +3,7 @@
 #include "ai/ai_chat_transport.h"
 #include "audio/audio_codec.h"
 #include "caption/caption_reconciler.h"
+#include "caption/caption_stream_align.h"
 #include "caption/caption_text_format.h"
 #include "caption/caption_translator.h"
 #include "caption/local_speech_stream.h"
@@ -2645,5 +2646,392 @@ void testRealtimeStreamingCaptionPipeline() {
             EXPECT_EQ(setupVocabCounts[1], static_cast<size_t>(3));
         }
         EXPECT_EQ(postSwapTranscript, std::string("Roadhog swapped cleanly."));
+    }
+
+    // 29) Gemini Live Chinese `languageCodes` + expanded `customVocabulary` (> 220 bytes UTF-8)
+    //     + zero-drop `audioStreamEnd` drain during mid-utterance context-refresh standby swap!
+    {
+        const std::string richZhVocab =
+            "HoverDict, DeepSeek, \xE6\x99\xBA\xE8\xB0\xB1, \xE5\xA4\xA7\xE6\xA8\xA1\xE5\x9E\x8B, "
+            "\xE9\x80\x9A\xE4\xB9\x89\xE5\x8D\x83\xE9\x97\xAE, \xE5\xAE\x9E\xE6\x97\xB6\xE8\xAF\xAD\xE9\x9F\xB3\xE8\xAF\x86\xE5\x88\xAB, "
+            "\xE4\xB8\x8A\xE4\xB8\x8B\xE6\x96\x87\xE7\xAA\x97\xE5\x8F\xA3, \xE9\x9F\xB3\xE7\xB4\xA0\xE5\xAF\xB9\xE9\xBD\x90, "
+            "\xE5\x90\x8C\xE9\x9F\xB3\xE8\xAF\x8D\xE7\xBA\xA0\xE9\x94\x99, \xE5\xA4\x9A\xE6\xA8\xA1\xE6\x80\x81\xE7\x90\x86\xE8\xA7\xA3, "
+            "\xE5\x90\x91\xE9\x87\x8F\xE6\x95\xB0\xE6\x8D\xAE\xE5\xBA\x93, \xE6\xA3\x80\xE7\xB4\xA2\xE5\xA2\x9E\xE5\xBC\xBA\xE7\x94\x9F\xE6\x88\x90, "
+            "\xE6\xB3\xA8\xE6\x84\x8F\xE5\x8A\x9B\xE6\x9C\xBA\xE5\x88\xB6, \xE9\x87\x8F\xE5\x8C\x96\xE5\x8E\x8B\xE7\xBC\xA9, "
+            "\xE5\xBE\xAE\xE8\xB0\x83\xE6\x8E\xA8\xE7\x90\x86, \xE6\x9C\xAC\xE5\x9C\xB0\xE9\x83\xA8\xE7\xBD\xB2, "
+            "\xE4\xBD\x8E\xE5\xBB\xB6\xE8\xBF\x9F\xE6\xB5\x81\xE5\xBC\x8F, \xE7\xAB\xAF\xE4\xBE\xA7\xE6\x8E\xA8\xE7\x90\x86, "
+            "\xE6\x96\x87\xE6\x9C\xAC\xE5\x88\x86\xE8\xAF\x8D, \xE7\x9F\xA5\xE8\xAF\x86\xE5\x9B\xBE\xE8\xB0\xB1";
+        EXPECT_TRUE(richZhVocab.size() > 260u);
+
+        JsonValue zhSetup, zhMinSetup;
+        EXPECT_TRUE(JsonValue::parse(
+            buildGeminiLiveSetupJson("gemini-transcribe-live-1", true, false, "",
+                                     richZhVocab, { "cmn-Hans-CN", "en-US" }), zhSetup));
+        const auto& iat = zhSetup.get("setup").get("inputAudioTranscription");
+        EXPECT_EQ(iat.get("languageCodes").asArray().size(), static_cast<size_t>(2));
+        EXPECT_EQ(iat.get("languageCodes").asArray()[0].asString(), std::string("cmn-Hans-CN"));
+        EXPECT_EQ(iat.get("languageCodes").asArray()[1].asString(), std::string("en-US"));
+        EXPECT_EQ(iat.get("customVocabulary").asArray().size(), static_cast<size_t>(20));
+        EXPECT_EQ(iat.get("customVocabulary").asArray().back().asString(), std::string("\xE7\x9F\xA5\xE8\xAF\x86\xE5\x9B\xBE\xE8\xB0\xB1"));
+
+        // Minimal Tier 1 fallback cleanly resets languageCodes to [] and omits customVocabulary
+        EXPECT_TRUE(JsonValue::parse(
+            buildGeminiLiveSetupJson("gemini-transcribe-live-1", true, true, "",
+                                     richZhVocab, { "cmn-Hans-CN", "en-US" }), zhMinSetup));
+        EXPECT_EQ(zhMinSetup.get("setup").get("inputAudioTranscription").get("languageCodes").asArray().size(),
+                  static_cast<size_t>(0));
+        EXPECT_TRUE(!zhMinSetup.get("setup").get("inputAudioTranscription").has("customVocabulary"));
+
+        // End-to-end standby context-refresh: active speech on Conn 1 gets drained via `audioStreamEnd`
+        // (zero dropped utterance!) while Conn 2 receives full `languageCodes` + > 220-byte Chinese vocabulary!
+        std::mutex cmu;
+        std::condition_variable ccv;
+        std::atomic<int> connCount{ 0 };
+        std::atomic<bool> conn1Drained{ false };
+        std::vector<std::string> conn2Langs;
+        size_t conn2VocabCount = 0;
+        std::vector<std::string> gotFinals;
+
+        LoopbackMockWsServer ctxSrv;
+        EXPECT_TRUE(ctxSrv.start([&](const LoopbackMockWsServer::ClientConn& cc) {
+            const int cid = ++connCount;
+            uint8_t op = 0;
+            std::string msg;
+            if (!cc.recvMsg(op, msg)) return;
+            JsonValue setup;
+            if (cid == 2 && JsonValue::parse(msg, setup) && setup.has("setup")) {
+                const auto& siat = setup.get("setup").get("inputAudioTranscription");
+                std::lock_guard<std::mutex> lk(cmu);
+                if (siat.get("languageCodes").isArray()) {
+                    for (const auto& lc : siat.get("languageCodes").asArray()) {
+                        conn2Langs.push_back(lc.asString());
+                    }
+                }
+                if (siat.get("customVocabulary").isArray()) {
+                    conn2VocabCount = siat.get("customVocabulary").asArray().size();
+                }
+                ccv.notify_all();
+            }
+            cc.sendText("{\"setupComplete\":{}}");
+            while (cc.recvMsg(op, msg)) {
+                if (op == 0x8) break;
+                JsonValue j;
+                if (!JsonValue::parse(msg, j)) continue;
+                if (cid == 1 && j.get("realtimeInput").get("audioStreamEnd").asBool(false)) {
+                    conn1Drained.store(true, std::memory_order_release);
+                    cc.sendText("{\"serverContent\":{\"inputTranscription\":{\"text\":\"\xE5\x88\x87\xE6\x8D\xA2\xE5\x89\x8D\xE5\xAE\x8C\xE6\x95\xB4\xE4\xBF\x9D\xE7\x95\x99\xE3\x80\x82\"}}}");
+                } else if (cid == 2 && j.get("realtimeInput").get("audio").isObject()) {
+                    cc.sendText("{\"serverContent\":{\"inputTranscription\":{\"text\":\"\xE5\x88\x87\xE6\x8D\xA2\xE5\x90\x8E\xE5\xB8\xA6\xE4\xB8\x8A\xE4\xB8\x8B\xE6\x96\x87\xE8\xAF\x86\xE5\x88\xAB\xE3\x80\x82\"}}}");
+                }
+            }
+        }));
+
+        RealtimeCaptionSession crt;
+        RealtimeSessionConfig ccfg;
+        ccfg.kind = RealtimeStreamKind::GeminiLiveTranscribe;
+        ccfg.endpoint = "http://127.0.0.1:" + std::to_string(ctxSrv.port()) + "/v1beta";
+        ccfg.apiKey = "test-key";
+        ccfg.vocabRefreshMinAgeMs = 80;
+
+        RealtimeCaptionCallbacks ccbs;
+        ccbs.onFinalTranscript = [&](const std::string& t) {
+            std::lock_guard<std::mutex> lk(cmu);
+            gotFinals.push_back(t);
+            ccv.notify_all();
+        };
+
+        crt.start(ccfg, std::move(ccbs));
+        for (int i = 0; i < 80 && !crt.isConnected(); ++i) platform::sleepMs(15);
+        EXPECT_TRUE(crt.isConnected());
+
+        // Stream active speech on Conn 1 (uncommitted!), then brief 400ms pause so !hearingSpeech while hasUncommittedAudio==true
+        auto spZh = makeTestSpeechPcm16(300);
+        crt.pushPcm16(spZh.data(), spZh.size());
+        std::vector<int16_t> silPause((kCaptionSampleRate * 500) / 1000, 0);
+        crt.pushPcm16(silPause.data(), silPause.size());
+        platform::sleepMs(120);
+
+        // Implant Chinese languageCodes + >220-byte customVocabulary -> triggers context-refresh swap!
+        crt.updateSessionContext(richZhVocab, { "cmn-Hans-CN", "en-US" });
+        {
+            std::unique_lock<std::mutex> lk(cmu);
+            ccv.wait_for(lk, std::chrono::seconds(4), [&]() { return connCount.load() >= 2 && gotFinals.size() >= 1; });
+        }
+        platform::sleepMs(80);
+        crt.pushPcm16(spZh.data(), spZh.size());
+        {
+            std::unique_lock<std::mutex> lk(cmu);
+            ccv.wait_for(lk, std::chrono::seconds(4), [&]() { return gotFinals.size() >= 2; });
+        }
+        crt.stop();
+        ctxSrv.stop();
+
+        EXPECT_TRUE(conn1Drained.load());
+        EXPECT_EQ(conn2Langs.size(), static_cast<size_t>(2));
+        if (conn2Langs.size() == 2) {
+            EXPECT_EQ(conn2Langs[0], std::string("cmn-Hans-CN"));
+            EXPECT_EQ(conn2Langs[1], std::string("en-US"));
+        }
+        EXPECT_EQ(conn2VocabCount, static_cast<size_t>(20));
+        EXPECT_TRUE(gotFinals.size() >= 2);
+        if (gotFinals.size() >= 2) {
+            EXPECT_EQ(gotFinals[0], std::string("\xE5\x88\x87\xE6\x8D\xA2\xE5\x89\x8D\xE5\xAE\x8C\xE6\x95\xB4\xE4\xBF\x9D\xE7\x95\x99\xE3\x80\x82"));
+            EXPECT_EQ(gotFinals[1], std::string("\xE5\x88\x87\xE6\x8D\xA2\xE5\x90\x8E\xE5\xB8\xA6\xE4\xB8\x8A\xE4\xB8\x8B\xE6\x96\x87\xE8\xAF\x86\xE5\x88\xAB\xE3\x80\x82"));
+        }
+    }
+
+    // 30) Flow-control race guard + CJK BPE space normalization:
+    //     a) Cancelling an in-flight speculative translation when a segment resolves to pure target language
+    //        prevents the late draft from overwriting the `sameLanguage` row or reopening `streaming`.
+    //     b) `CaptionReconciler::updateSegmentTranslation` rejects stale `!isFinal` updates on finalized /
+    //        `sameLanguage` segments and clears stale translations on disjoint utterance replacement.
+    //     c) `sanitizeCaptionTranscript` strips spurious BPE spaces inside Chinese/Japanese text while
+    //        preserving Latin, Korean Hangul, and CJK-Latin boundaries.
+    {
+        // 30a) Spurious CJK space stripping
+        EXPECT_EQ(sanitizeCaptionTranscript(
+                      "\xE4\xB8\x8A\xE5\x8E\xBB\xEF\xBC\x8C\xE6\x89\x80\xE4\xBB\xA5\xE5\x9C\xA8 "
+                      "\xE4\xBA\xA1\xE7\x81\xB5\xE8\x8A\x82\xE5\xBC\x80\xE5\xA7\x8B\xE4\xB9\x8B\xE5\x89\x8D"
+                      "\xE6\x88\x91\xE4\xBB\xAC\xE5\x85\x88\xE6\x9D\xA5\xE7\x9C\x8B \xE4\xB8\x80\xE7\x9C\x8B \xEF\xBC\x8C"),
+                  std::string(
+                      "\xE4\xB8\x8A\xE5\x8E\xBB\xEF\xBC\x8C\xE6\x89\x80\xE4\xBB\xA5\xE5\x9C\xA8"
+                      "\xE4\xBA\xA1\xE7\x81\xB5\xE8\x8A\x82\xE5\xBC\x80\xE5\xA7\x8B\xE4\xB9\x8B\xE5\x89\x8D"
+                      "\xE6\x88\x91\xE4\xBB\xAC\xE5\x85\x88\xE6\x9D\xA5\xE7\x9C\x8B\xE4\xB8\x80\xE7\x9C\x8B\xEF\xBC\x8C"));
+        EXPECT_EQ(sanitizeCaptionTranscript(
+                      "\xE5\xA2\xA8\xE8\xA5\xBF\xE5\x93\xA5 \xE7\x9A\x84\xE5\xA2\x93\xE5\x9B\xAD\xE5\x92\x8C"
+                      "\xE4\xB8\xAD\xE5\x9B\xBD\xE7\x9A\x84\xE5\xA2\x93\xE5\x9B\xAD \xE3\x80\x82"),
+                  std::string(
+                      "\xE5\xA2\xA8\xE8\xA5\xBF\xE5\x93\xA5\xE7\x9A\x84\xE5\xA2\x93\xE5\x9B\xAD\xE5\x92\x8C"
+                      "\xE4\xB8\xAD\xE5\x9B\xBD\xE7\x9A\x84\xE5\xA2\x93\xE5\x9B\xAD\xE3\x80\x82"));
+        // Embedded Latin and Korean Hangul spaces MUST stay intact!
+        EXPECT_EQ(sanitizeCaptionTranscript(
+                      "\xE7\xAE\xA1\xE7\x90\x86\xE5\x91\x98 Adrian\xEF\xBC\x8C \xE8\xBF\x99\xE4\xB8\xAA API \xE5\x9C\xA8 GitHub \xE4\xB8\x8A\xE5\xBE\x88\xE7\x81\xAB\xE3\x80\x82"),
+                  std::string(
+                      "\xE7\xAE\xA1\xE7\x90\x86\xE5\x91\x98 Adrian\xEF\xBC\x8C\xE8\xBF\x99\xE4\xB8\xAA API \xE5\x9C\xA8 GitHub \xE4\xB8\x8A\xE5\xBE\x88\xE7\x81\xAB\xE3\x80\x82"));
+        EXPECT_EQ(sanitizeCaptionTranscript("\xEC\xA0\x9C\xEA\xB0\x80 \xED\x98\xB8\xEA\xB7\xB8 \xEB\xB0\xB4 \xED\x95\xA0\xEA\xB2\x8C\xEC\x9A\x94."),
+                  std::string("\xEC\xA0\x9C\xEA\xB0\x80 \xED\x98\xB8\xEA\xB7\xB8 \xEB\xB0\xB4 \xED\x95\xA0\xEA\xB2\x8C\xEC\x9A\x94."));
+
+        // 30b) Reconciler rejects late speculative translation on finalized / sameLanguage segment
+        //      and drops stale translation when final replaces a disjoint interim utterance!
+        CaptionReconciler raceRec;
+        std::vector<RealtimeSegmentAction> raceActs;
+        EXPECT_TRUE(raceRec.applyRealtimeInterim("Podemos ver siete cruces aqui", 1000, true, raceActs));
+        const uint64_t rSegId = raceRec.segments().back().id;
+        EXPECT_TRUE(raceRec.updateSegmentTranslation(
+            rSegId, "\xE6\x88\x91\xE4\xBB\xAC\xE5\x8F\xAF\xE4\xBB\xA5\xE7\x9C\x8B\xE5\x88\xB0\xE4\xB8\x83\xE4\xB8\xAA\xE5\x8D\x81\xE5\xAD\x97\xE6\x9E\xB6\xE3\x80\x82", false, 1100));
+        auto finActs = raceRec.commitRealtimeFinal(
+            "\xE6\x88\x91\xE4\xBB\xAC\xE5\x8F\xAF\xE4\xBB\xA5\xE8\xAF\xB4\xE6\x9C\x89\xE4\xB8\x83\xE4\xB8\xAA\xE5\x8D\x81\xE5\xAD\x97\xE3\x80\x82", 1200, true);
+        EXPECT_EQ(finActs.size(), static_cast<size_t>(1));
+        EXPECT_TRUE(finActs[0].existingTranslation.empty()); // Disjoint final MUST NOT carry stale Spanish translation!
+        EXPECT_TRUE(raceRec.segments().back().translation.empty());
+        raceRec.clearSegmentTranslationAndFinish(rSegId);
+        EXPECT_TRUE(raceRec.segments().back().sameLanguage);
+        EXPECT_TRUE(!raceRec.segments().back().streaming);
+        // Late speculative translation callback arriving afterward MUST be rejected!
+        EXPECT_TRUE(!raceRec.updateSegmentTranslation(
+            rSegId, "\xE8\xBF\x9F\xE5\x88\xB0\xE7\x9A\x84\xE6\x97\xA7\xE8\xAF\x91\xE6\x96\x87", false, 1300));
+        EXPECT_TRUE(raceRec.segments().back().translation.empty());
+        EXPECT_TRUE(raceRec.segments().back().sameLanguage);
+        EXPECT_TRUE(!raceRec.segments().back().streaming);
+
+        // 30c) End-to-end CaptionTranslationPool::cancelSegment kills an in-flight slow speculative job
+        //      so zero late onPartial / onFinished callbacks land after pure-target cancellation!
+        LoopbackMockTranslateServer slowCancelSrv;
+        EXPECT_TRUE(slowCancelSrv.start(/*delayMs=*/220));
+        CaptionTranslationPool cpool;
+        std::atomic<int> leakedCallbacks{ 0 };
+        CaptionTranslateCallbacks ccbs;
+        ccbs.onPartial = [&](uint64_t, uint64_t, const std::string&, bool) {
+            leakedCallbacks.fetch_add(1, std::memory_order_acq_rel);
+        };
+        ccbs.onFinished = [&](uint64_t, uint64_t, bool, const std::string&, bool, const std::string&) {
+            leakedCallbacks.fetch_add(1, std::memory_order_acq_rel);
+        };
+        AppConfig ccfg;
+        cpool.configure(ccfg, std::move(ccbs));
+        cpool.resetSession(1);
+
+        CaptionTranslateTarget ctgt;
+        ctgt.endpoint = "http://127.0.0.1:" + std::to_string(slowCancelSrv.port()) + "/v1/chat/completions";
+        ctgt.model = "mock-slow";
+        ctgt.targetLanguage = "Simplified Chinese";
+
+        cpool.submit(CaptionTranslateJob{ 10, 1, "Podemos ver siete cruces", "", "", /*isFinal=*/false, ctgt });
+        platform::sleepMs(40); // Let worker pick up job and enter HTTP wait
+        cpool.cancelSegment(1, 10, /*markFinal=*/true);
+        platform::sleepMs(320); // Wait past mock server's 220ms delay
+        slowCancelSrv.stop();
+        EXPECT_EQ(leakedCallbacks.load(std::memory_order_acquire), 0);
+    }
+
+    // 31) Zero-drop CJK alignment & reconciler invariants + slow-RTT rollover drain + no minor-vocab socket churn:
+    //     a) Single-anchor Fallback 2 MUST NOT eat a brand-new Chinese sentence sharing 2-3 common chars,
+    //        and a Chinese valley slide dropping S1 preserves active tail S2 cleanly in place.
+    //     b) Short repeated Chinese utterances & 3-5 char suffixes MUST NOT be silently deleted.
+    //     c) Codepoint-aware `interimUtteranceSharesContext` NEVER collides on shared UTF-8 lead bytes (`0xE4`)
+    //        between unrelated Chinese openings ("我们..." vs "我今...").
+    //     d) Multi-sentence `commitRealtimeFinal` splitting an open active tail MUST NOT pass combined 2-sentence
+    //        translation as `<draft>` to Sentence 1.
+    //     e) Slow-RTT (1,050ms) `audioStreamEnd` drain during Gemini rollover STILL delivers the old utterance
+    //        with zero loss, and minor +1 word vocab tweaks do NOT churn sockets mid-video.
+    {
+        // 31a) Fallback 2 must not chew a brand-new Chinese sentence sharing "的墓园"
+        const auto zhAnc = extractCaptionAnchorTokenNorms(
+            "\xE5\xA2\xA8\xE8\xA5\xBF\xE5\x93\xA5\xE7\x9A\x84\xE5\xA2\x93\xE5\x9B\xAD\xE5\xBE\x88\xE7\x89\xB9\xE5\x88\xAB\xE3\x80\x82");
+        std::vector<const std::vector<std::string>*> zhAncList{ &zhAnc };
+        std::string zhRem;
+        const std::string brandNewZh =
+            "\xE4\xB8\xAD\xE5\x9B\xBD\xE7\x9A\x84\xE5\xA2\x93\xE5\x9B\xAD\xE5\x85\xB6\xE5\xAE\x9E\xE5\xAE\x8C\xE5\x85\xA8\xE4\xB8\x8D\xE4\xB8\x80\xE6\xA0\xB7\xE3\x80\x82";
+        EXPECT_TRUE(!stripCommittedTurnAnchors(brandNewZh, zhAncList, zhRem));
+
+        // Chinese valley slide onto open active tail S2 preserves S2 in place (never eaten by anchor fallback!)
+        CaptionReconciler zhSlide;
+        std::vector<RealtimeSegmentAction> zActs;
+        EXPECT_TRUE(zhSlide.applyRealtimeInterim(
+            "\xE6\x88\x91\xE4\xBB\xAC\xE6\x9D\xA5\xE7\x9C\x8B\xE7\x9C\x8B\xE5\xA2\xA8\xE8\xA5\xBF\xE5\x93\xA5\xE7\x9A\x84\xE5\xA2\x93\xE5\x9B\xAD\xE3\x80\x82"
+            "\xE6\x88\x91\xE4\xBB\xAC\xE7\x8E\xB0\xE5\x9C\xA8\xE8\xB5\xB0\xE8\xBF\x9B\xE5\x8E\xBB\xE7\x9C\x8B\xE7\x9C\x8B",
+            1000, false, zActs));
+        EXPECT_TRUE(zhSlide.applyRealtimeInterim(
+            "\xE6\x88\x91\xE4\xBB\xAC\xE6\x9D\xA5\xE7\x9C\x8B\xE7\x9C\x8B\xE5\xA2\xA8\xE8\xA5\xBF\xE5\x93\xA5\xE7\x9A\x84\xE5\xA2\x93\xE5\x9B\xAD\xE3\x80\x82"
+            "\xE6\x88\x91\xE4\xBB\xAC\xE7\x8E\xB0\xE5\x9C\xA8\xE8\xB5\xB0\xE8\xBF\x9B\xE5\x8E\xBB\xE7\x9C\x8B\xE7\x9C\x8B\xE9\x87\x8C\xE9\x9D\xA2",
+            1200, false, zActs));
+        EXPECT_EQ(zhSlide.segments().size(), static_cast<size_t>(2));
+        const uint64_t zhTailId = zhSlide.segments()[1].id;
+        EXPECT_TRUE(zhSlide.applyRealtimeInterim(
+            "\xE6\x88\x91\xE4\xBB\xAC\xE7\x8E\xB0\xE5\x9C\xA8\xE8\xB5\xB0\xE8\xBF\x9B\xE5\x8E\xBB\xE7\x9C\x8B\xE7\x9C\x8B\xE9\x87\x8C\xE9\x9D\xA2\xE6\x9C\x89\xE4\xBB\x80\xE4\xB9\x88",
+            1500, false, zActs));
+        EXPECT_EQ(zhSlide.segments().size(), static_cast<size_t>(2));
+        EXPECT_EQ(zhSlide.segments()[1].id, zhTailId);
+        EXPECT_EQ(zhSlide.segments()[1].original,
+                  std::string("\xE6\x88\x91\xE4\xBB\xAC\xE7\x8E\xB0\xE5\x9C\xA8\xE8\xB5\xB0\xE8\xBF\x9B\xE5\x8E\xBB\xE7\x9C\x8B\xE7\x9C\x8B\xE9\x87\x8C\xE9\x9D\xA2\xE6\x9C\x89\xE4\xBB\x80\xE4\xB9\x88"));
+
+        // 31b) Short Chinese phrases & repeated short reactions MUST NOT be silently deleted!
+        CaptionReconciler shortZh;
+        auto a1 = shortZh.commitRealtimeFinal(
+            "\xE5\xA2\xA8\xE8\xA5\xBF\xE5\x93\xA5\xE7\x9A\x84\xE5\xA2\x93\xE5\x9B\xAD\xE5\x92\x8C\xE4\xB8\xAD\xE5\x9B\xBD\xE7\x9A\x84\xE5\xA2\x93\xE5\x9B\xAD\xE3\x80\x82",
+            1000, false);
+        EXPECT_EQ(a1.size(), static_cast<size_t>(1));
+        // 5-char trailing phrase "中国的墓园。" (15 bytes!) MUST NOT be dropped by isTrailingSuffixOfText
+        auto a2 = shortZh.commitRealtimeFinal("\xE4\xB8\xAD\xE5\x9B\xBD\xE7\x9A\x84\xE5\xA2\x93\xE5\x9B\xAD\xE3\x80\x82", 2000, false);
+        EXPECT_EQ(a2.size(), static_cast<size_t>(1));
+        // Natural repeated short reaction "真的吗？" after an intervening turn MUST NOT be dropped!
+        auto a3 = shortZh.commitRealtimeFinal("\xE7\x9C\x9F\xE7\x9A\x84\xE5\x90\x97\xEF\xBC\x9F", 3000, false);
+        auto a4 = shortZh.commitRealtimeFinal("\xE8\xBF\x99\xE9\x87\x8C\xE6\xAF\x8F\xE5\xB9\xB4\xE9\x83\xBD\xE5\xBE\x88\xE7\x83\xAD\xE9\x97\xB9\xE3\x80\x82", 4000, false);
+        auto a5 = shortZh.commitRealtimeFinal("\xE7\x9C\x9F\xE7\x9A\x84\xE5\x90\x97\xEF\xBC\x9F", 5000, false);
+        EXPECT_EQ(a3.size(), static_cast<size_t>(1));
+        EXPECT_EQ(a4.size(), static_cast<size_t>(1));
+        EXPECT_EQ(a5.size(), static_cast<size_t>(1));
+        EXPECT_EQ(shortZh.segments().size(), static_cast<size_t>(5));
+
+        // 31c) UTF-8 lead-byte collision guard ("我们..." [E6 88 91 E4 BB AC] vs "我今..." [E6 88 91 E4 BB 8A]):
+        //      silent turn reset to shorter unrelated utterance starting with "我今" seals old row & starts new row!
+        CaptionReconciler cpRec;
+        std::vector<RealtimeSegmentAction> cpActs;
+        EXPECT_TRUE(cpRec.applyRealtimeInterim(
+            "\xE6\x88\x91\xE4\xBB\xAC\xE6\x9D\xA5\xE7\x9C\x8B\xE7\x9C\x8B\xE5\xA2\xA8\xE8\xA5\xBF\xE5\x93\xA5\xE7\x9A\x84\xE5\xA2\x93\xE5\x9B\xAD\xE9\x9D\x9E\xE5\xB8\xB8\xE5\xA3\xAE\xE8\xA7\x82",
+            1000, false, cpActs));
+        EXPECT_TRUE(cpRec.applyRealtimeInterim(
+            "\xE6\x88\x91\xE4\xBB\xAC\xE6\x9D\xA5\xE7\x9C\x8B\xE7\x9C\x8B\xE5\xA2\xA8\xE8\xA5\xBF\xE5\x93\xA5\xE7\x9A\x84\xE5\xA2\x93\xE5\x9B\xAD\xE9\x9D\x9E\xE5\xB8\xB8\xE5\xA3\xAE\xE8\xA7\x82\xE5\x95\x8A",
+            1300, false, cpActs));
+        EXPECT_TRUE(cpRec.applyRealtimeInterim("\xE6\x88\x91\xE4\xBB\x8A\xE5\xA4\xA9\xE5\x8E\xBB\xE4\xBA\x86", 2100, false, cpActs));
+        EXPECT_EQ(cpRec.segments().size(), static_cast<size_t>(2));
+        EXPECT_EQ(cpRec.segments()[1].original, std::string("\xE6\x88\x91\xE4\xBB\x8A\xE5\xA4\xA9\xE5\x8E\xBB\xE4\xBA\x86"));
+
+        // 31d) Multi-sentence commitRealtimeFinal splitting open active tail must NOT leak 2-sentence `<draft>` into S1
+        CaptionReconciler draftRec;
+        std::vector<RealtimeSegmentAction> dActs;
+        EXPECT_TRUE(draftRec.applyRealtimeInterim("First sentence here. Second part begins", 1000, true, dActs));
+        const uint64_t dSegId = draftRec.segments()[0].id;
+        EXPECT_TRUE(draftRec.updateSegmentTranslation(dSegId, "ZH_S1_AND_S2_COMBINED", false, 1100));
+        auto dFin = draftRec.commitRealtimeFinal("First sentence here. Second part begins now.", 1400, true);
+        EXPECT_EQ(dFin.size(), static_cast<size_t>(2));
+        if (dFin.size() == 2) {
+            EXPECT_TRUE(dFin[0].existingTranslation.empty());
+            EXPECT_TRUE(dFin[1].existingTranslation.empty());
+        }
+
+        // 31e) Slow-RTT (1,050ms > old 800ms timeout!) `audioStreamEnd` drain during rollover preserves the old
+        //      utterance with ZERO drop, AND a minor +1 word vocab tweak does NOT churn sockets mid-video!
+        std::mutex smu;
+        std::condition_variable scv;
+        std::atomic<int> slowConnCount{ 0 };
+        std::vector<std::string> slowFinals;
+
+        LoopbackMockWsServer slowDrainSrv;
+        EXPECT_TRUE(slowDrainSrv.start([&](const LoopbackMockWsServer::ClientConn& cc) {
+            const int cid = ++slowConnCount;
+            uint8_t op = 0;
+            std::string msg;
+            if (!cc.recvMsg(op, msg)) return;
+            cc.sendText("{\"setupComplete\":{}}");
+            bool sentAudioEndReply = false;
+            while (cc.recvMsg(op, msg)) {
+                if (op == 0x8) break;
+                JsonValue j;
+                if (!JsonValue::parse(msg, j)) continue;
+                if (cid == 1 && j.get("realtimeInput").get("audioStreamEnd").asBool(false) && !sentAudioEndReply) {
+                    sentAudioEndReply = true;
+                    // Simulate slow 1,050ms network RTT (would have been dropped under old 800ms cap!)
+                    platform::sleepMs(1050);
+                    cc.sendText("{\"serverContent\":{\"inputTranscription\":{\"text\":\"Slow RTT final survived.\"}}}");
+                } else if (cid >= 2 && j.get("realtimeInput").get("audio").isObject()) {
+                    cc.sendText("{\"serverContent\":{\"inputTranscription\":{\"text\":\"Post slow drain speech.\"}}}");
+                }
+            }
+        }));
+
+        RealtimeCaptionSession slowRt;
+        RealtimeSessionConfig slowCfg;
+        slowCfg.kind = RealtimeStreamKind::GeminiLiveTranscribe;
+        slowCfg.endpoint = "http://127.0.0.1:" + std::to_string(slowDrainSrv.port()) + "/v1beta";
+        slowCfg.apiKey = "test-key";
+        slowCfg.freshRolloverSoftAudioMs = 300;
+        slowCfg.freshRolloverHardAudioMs = 2000;
+        slowCfg.vocabRefreshMinAgeMs = 80;
+
+        RealtimeCaptionCallbacks slowCbs;
+        slowCbs.onFinalTranscript = [&](const std::string& t) {
+            std::lock_guard<std::mutex> lk(smu);
+            slowFinals.push_back(t);
+            scv.notify_all();
+        };
+
+        slowRt.start(slowCfg, std::move(slowCbs));
+        for (int i = 0; i < 80 && !slowRt.isConnected(); ++i) platform::sleepMs(15);
+        EXPECT_TRUE(slowRt.isConnected());
+
+        auto spSlow = makeTestSpeechPcm16(400);
+        slowRt.pushPcm16(spSlow.data(), spSlow.size());
+        for (int i = 0; i < 120 && slowConnCount.load() < 2; ++i) platform::sleepMs(20);
+        std::vector<int16_t> gapSlow((kCaptionSampleRate * 400) / 1000, 0);
+        slowRt.pushPcm16(gapSlow.data(), gapSlow.size());
+        {
+            std::unique_lock<std::mutex> lk(smu);
+            scv.wait_for(lk, std::chrono::seconds(5), [&]() { return slowFinals.size() >= 1; });
+        }
+        auto spSlow2 = makeTestSpeechPcm16(200);
+        slowRt.pushPcm16(spSlow2.data(), spSlow2.size());
+        {
+            std::unique_lock<std::mutex> lk(smu);
+            scv.wait_for(lk, std::chrono::seconds(4), [&]() { return slowFinals.size() >= 2; });
+        }
+        // Now on Conn 2, apply initial vocab (triggers 1 discovery swap -> Conn 3), then add ONLY 1 word
+        // ("Arturo") -> MUST NOT trigger a 4th socket swap for a tiny incremental vocab tweak!
+        slowRt.updatePromptHint("Day of the Dead, Tren Maya, panteon, ofrenda, difunto, velar");
+        for (int i = 0; i < 100 && slowConnCount.load() < 3; ++i) platform::sleepMs(20);
+        EXPECT_EQ(slowConnCount.load(), 3);
+        platform::sleepMs(120);
+        slowRt.updatePromptHint("Day of the Dead, Tren Maya, panteon, ofrenda, difunto, velar, Arturo");
+        platform::sleepMs(260);
+        EXPECT_EQ(slowConnCount.load(), 3); // Zero churn for +1 incremental word!
+
+        slowRt.stop();
+        slowDrainSrv.stop();
+
+        EXPECT_TRUE(slowFinals.size() >= 2);
+        if (slowFinals.size() >= 2) {
+            EXPECT_EQ(slowFinals[0], std::string("Slow RTT final survived."));
+            EXPECT_EQ(slowFinals[1], std::string("Post slow drain speech."));
+        }
     }
 }

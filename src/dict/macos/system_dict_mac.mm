@@ -1,12 +1,16 @@
 #include "dict/system_dict.h"
 #include "common/utf8.h"
+#include "platform/platform.h"
 
 #import <CoreServices/CoreServices.h>
 #import <Foundation/Foundation.h>
 
+#include <algorithm>
 #include <dlfcn.h>
+#include <list>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace hoverdict {
@@ -63,51 +67,94 @@ std::string resolveDictDisplayName(const DcsApi& api, DCSDictionaryRef dict) {
     return "macOS Dictionary";
 }
 
+bool isPureAsciiLatinKey(const std::string& s) {
+    bool hasAlpha = false;
+    for (unsigned char c : s) {
+        if (c >= 0x80) return false;
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) hasAlpha = true;
+    }
+    return hasAlpha;
+}
+
+bool isPureCjkIdeographKey(const std::string& s) {
+    bool hasCjk = false;
+    for (size_t pos = 0; pos < s.size(); ) {
+        const uint32_t cp = decodeUtf8Codepoint(s, pos);
+        if ((cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0x3400 && cp <= 0x4DBF) ||
+            (cp >= 0xF900 && cp <= 0xFAFF) || (cp >= 0x20000 && cp <= 0x2FA1F)) {
+            hasCjk = true;
+        } else {
+            return false;
+        }
+    }
+    return hasCjk;
+}
+
+bool dcsHasProbeWord(DCSDictionaryRef dict, NSString* probe) {
+    if (!dict || !probe || probe.length == 0) return false;
+    CFRange range = CFRangeMake(0, static_cast<CFIndex>(probe.length));
+    CFStringRef defRef = DCSCopyTextDefinition(dict, (__bridge CFStringRef)probe, range);
+    if (!defRef) return false;
+    const bool nonEmpty = CFStringGetLength(defRef) > 0;
+    CFRelease(defRef);
+    return nonEmpty;
+}
+
 class MacSystemDictReader final : public IDictReader {
 public:
     explicit MacSystemDictReader(std::string accent)
         : name_("macOS Dictionary"), accent_(std::move(accent)) {}
+
+    ~MacSystemDictReader() override {
+        std::lock_guard<std::mutex> lock(dcsMutex());
+        if (activeArray_) {
+            CFRelease(activeArray_);
+            activeArray_ = nullptr;
+        }
+        activeDicts_.clear();
+    }
 
     const std::string& name() const override { return name_; }
     size_t entryCount() const override { return 0; } // Dynamic OS dictionary collection
 
     bool lookupAllExact(const std::string& lowerKey, std::vector<DictEntry>& outEntries) const override {
         if (lowerKey.empty()) return false;
-        @autoreleasepool {
-            NSString* nsWord = [NSString stringWithUTF8String:lowerKey.c_str()];
-            if (!nsWord || nsWord.length == 0) return false;
-            CFRange range = CFRangeMake(0, static_cast<CFIndex>(nsWord.length));
-            const DcsApi& api = dcsApi();
+        const uint64_t nowMs = platform::monotonicMs();
+        const bool pureAscii = isPureAsciiLatinKey(lowerKey);
+        const bool pureCjk = !pureAscii && isPureCjkIdeographKey(lowerKey);
 
+        @autoreleasepool {
             std::vector<std::pair<std::string, std::string>> rawHits;
             {
                 std::lock_guard<std::mutex> lock(dcsMutex());
-                bool enumerated = false;
-                if (api.copyActive) {
-                    CFArrayRef active = api.copyActive(nullptr);
-                    if (active) {
-                        const CFIndex count = CFArrayGetCount(active);
-                        if (count > 0) enumerated = true;
-                        for (CFIndex i = 0; i < count; ++i) {
-                            auto dict = static_cast<DCSDictionaryRef>(CFArrayGetValueAtIndex(active, i));
-                            if (!dict) continue;
-                            // Skip network-only sources (e.g. Wikipedia) so offline lookup stays instant.
-                            if (api.isNetwork && api.isNetwork(dict)) continue;
+                refreshActiveLocked(nowMs);
 
-                            CFStringRef defRef = DCSCopyTextDefinition(dict, (__bridge CFStringRef)nsWord, range);
-                            if (!defRef) continue;
-                            NSString* nsDef = (__bridge_transfer NSString*)defRef;
-                            const char* utf8 = nsDef.UTF8String;
-                            if (utf8 && *utf8) {
-                                rawHits.emplace_back(resolveDictDisplayName(api, dict), std::string(utf8));
-                            }
-                        }
-                        CFRelease(active);
-                    }
+                auto cacheIt = lookupMap_.find(lowerKey);
+                if (cacheIt != lookupMap_.end()) {
+                    lookupLru_.splice(lookupLru_.begin(), lookupLru_, cacheIt->second);
+                    const auto& cached = cacheIt->second->second;
+                    if (cached.empty()) return false;
+                    outEntries.insert(outEntries.end(), cached.begin(), cached.end());
+                    return true;
                 }
 
-                // Graceful fallback to public single-call API if active dictionary enumeration was unavailable
-                if (!enumerated) {
+                NSString* nsWord = [NSString stringWithUTF8String:lowerKey.c_str()];
+                if (!nsWord || nsWord.length == 0) return false;
+                CFRange range = CFRangeMake(0, static_cast<CFIndex>(nsWord.length));
+
+                if (!activeDicts_.empty()) {
+                    for (const auto& d : activeDicts_) {
+                        if (shouldSkipDictForQuery(d, pureAscii, pureCjk)) continue;
+                        CFStringRef defRef = DCSCopyTextDefinition(d.dict, (__bridge CFStringRef)nsWord, range);
+                        if (!defRef) continue;
+                        NSString* nsDef = (__bridge_transfer NSString*)defRef;
+                        const char* utf8 = nsDef.UTF8String;
+                        if (utf8 && *utf8) {
+                            rawHits.emplace_back(d.displayName, std::string(utf8));
+                        }
+                    }
+                } else {
+                    // Graceful fallback to public single-call API if active dictionary enumeration was unavailable
                     CFStringRef defRef = DCSCopyTextDefinition(nullptr, (__bridge CFStringRef)nsWord, range);
                     if (defRef) {
                         NSString* nsDef = (__bridge_transfer NSString*)defRef;
@@ -119,55 +166,70 @@ public:
                 }
             }
 
-            size_t added = 0;
+            std::vector<DictEntry> parsedHits;
+            parsedHits.reserve(rawHits.size());
             for (const auto& [dictName, rawText] : rawHits) {
                 DictEntry parsed;
                 if (parseMacSystemDictDefinition(lowerKey, rawText, accent_, parsed, dictName)) {
-                    outEntries.push_back(std::move(parsed));
-                    ++added;
+                    parsedHits.push_back(std::move(parsed));
                 }
             }
-            return added > 0;
+
+            {
+                std::lock_guard<std::mutex> lock(dcsMutex());
+                putContainsCacheLocked(lowerKey, !parsedHits.empty());
+                putLookupCacheLocked(lowerKey, parsedHits);
+            }
+
+            if (parsedHits.empty()) return false;
+            outEntries.insert(outEntries.end(),
+                              std::make_move_iterator(parsedHits.begin()),
+                              std::make_move_iterator(parsedHits.end()));
+            return true;
         }
     }
 
     bool containsExact(const std::string& lowerKey) const override {
         if (lowerKey.empty()) return false;
+        const uint64_t nowMs = platform::monotonicMs();
+        const bool pureAscii = isPureAsciiLatinKey(lowerKey);
+        const bool pureCjk = !pureAscii && isPureCjkIdeographKey(lowerKey);
+
         @autoreleasepool {
+            std::lock_guard<std::mutex> lock(dcsMutex());
+            refreshActiveLocked(nowMs);
+
+            auto cit = containsCache_.find(lowerKey);
+            if (cit != containsCache_.end()) return cit->second;
+
             NSString* nsWord = [NSString stringWithUTF8String:lowerKey.c_str()];
             if (!nsWord || nsWord.length == 0) return false;
             CFRange range = CFRangeMake(0, static_cast<CFIndex>(nsWord.length));
-            const DcsApi& api = dcsApi();
-            std::lock_guard<std::mutex> lock(dcsMutex());
-            if (api.copyActive) {
-                CFArrayRef active = api.copyActive(nullptr);
-                if (active) {
-                    const CFIndex count = CFArrayGetCount(active);
-                    for (CFIndex i = 0; i < count; ++i) {
-                        auto dict = static_cast<DCSDictionaryRef>(CFArrayGetValueAtIndex(active, i));
-                        if (!dict || (api.isNetwork && api.isNetwork(dict))) continue;
-                        CFStringRef defRef = DCSCopyTextDefinition(dict, (__bridge CFStringRef)nsWord, range);
-                        if (defRef) {
-                            Boolean nonEmpty = CFStringGetLength(defRef) > 0;
-                            CFRelease(defRef);
-                            if (nonEmpty) {
-                                CFRelease(active);
-                                return true;
-                            }
+
+            bool found = false;
+            if (!activeDicts_.empty()) {
+                for (const auto& d : activeDicts_) {
+                    if (shouldSkipDictForQuery(d, pureAscii, pureCjk)) continue;
+                    CFStringRef defRef = DCSCopyTextDefinition(d.dict, (__bridge CFStringRef)nsWord, range);
+                    if (defRef) {
+                        const bool nonEmpty = CFStringGetLength(defRef) > 0;
+                        CFRelease(defRef);
+                        if (nonEmpty) {
+                            found = true;
+                            break;
                         }
                     }
-                    if (count > 0) {
-                        CFRelease(active);
-                        return false;
-                    }
-                    CFRelease(active);
+                }
+            } else {
+                CFStringRef defRef = DCSCopyTextDefinition(nullptr, (__bridge CFStringRef)nsWord, range);
+                if (defRef) {
+                    found = CFStringGetLength(defRef) > 0;
+                    CFRelease(defRef);
                 }
             }
-            CFStringRef defRef = DCSCopyTextDefinition(nullptr, (__bridge CFStringRef)nsWord, range);
-            if (!defRef) return false;
-            Boolean nonEmpty = CFStringGetLength(defRef) > 0;
-            CFRelease(defRef);
-            return nonEmpty;
+
+            putContainsCacheLocked(lowerKey, found);
+            return found;
         }
     }
 
@@ -184,8 +246,103 @@ public:
     }
 
 private:
+    static constexpr uint64_t kActiveDictTtlMs = 30000ULL;
+    static constexpr size_t kMaxContainsCacheEntries = 2048;
+    static constexpr size_t kMaxLookupCacheEntries = 128;
+
+    struct CachedActiveDict {
+        DCSDictionaryRef dict = nullptr;
+        std::string displayName;
+        bool hasLatin = false;
+        bool hasCjk = false;
+    };
+
+    static bool shouldSkipDictForQuery(const CachedActiveDict& d, bool pureAscii, bool pureCjk) {
+        if (pureAscii && d.hasCjk && !d.hasLatin) return true;
+        if (pureCjk && d.hasLatin && !d.hasCjk) return true;
+        return false;
+    }
+
+    void refreshActiveLocked(uint64_t nowMs) const {
+        if (activeChecked_ && nowMs >= activeLoadedAtMs_ && (nowMs - activeLoadedAtMs_) < kActiveDictTtlMs) {
+            return;
+        }
+        activeChecked_ = true;
+        activeLoadedAtMs_ = nowMs;
+
+        const DcsApi& api = dcsApi();
+        CFArrayRef freshArr = api.copyActive ? api.copyActive(nullptr) : nullptr;
+        std::vector<CachedActiveDict> freshDicts;
+        std::string sig;
+        if (freshArr) {
+            const CFIndex count = CFArrayGetCount(freshArr);
+            freshDicts.reserve(static_cast<size_t>(std::max<CFIndex>(0, count)));
+            for (CFIndex i = 0; i < count; ++i) {
+                auto dict = static_cast<DCSDictionaryRef>(CFArrayGetValueAtIndex(freshArr, i));
+                if (!dict) continue;
+                // Skip network-only sources (e.g. Wikipedia) so offline lookup stays instant.
+                if (api.isNetwork && api.isNetwork(dict)) continue;
+
+                CachedActiveDict item;
+                item.dict = dict;
+                item.displayName = resolveDictDisplayName(api, dict);
+                // Classify each OS dictionary once per refresh so English lookups skip pure-CJK
+                // dictionaries and CJK lookups skip pure-Latin dictionaries (100% lossless).
+                item.hasLatin = dcsHasProbeWord(dict, @"hello") || dcsHasProbeWord(dict, @"the");
+                item.hasCjk = dcsHasProbeWord(dict, @"中国") || dcsHasProbeWord(dict, @"的");
+                sig += item.displayName;
+                sig.push_back('\n');
+                freshDicts.push_back(std::move(item));
+            }
+        }
+
+        if (activeArray_) {
+            CFRelease(activeArray_);
+            activeArray_ = nullptr;
+        }
+        activeArray_ = freshArr;
+        activeDicts_ = std::move(freshDicts);
+
+        if (sig != activeSignature_) {
+            activeSignature_ = std::move(sig);
+            containsCache_.clear();
+            lookupMap_.clear();
+            lookupLru_.clear();
+        }
+    }
+
+    void putContainsCacheLocked(const std::string& key, bool found) const {
+        if (containsCache_.size() >= kMaxContainsCacheEntries) {
+            containsCache_.clear();
+        }
+        containsCache_[key] = found;
+    }
+
+    void putLookupCacheLocked(const std::string& key, const std::vector<DictEntry>& entries) const {
+        auto it = lookupMap_.find(key);
+        if (it != lookupMap_.end()) {
+            it->second->second = entries;
+            lookupLru_.splice(lookupLru_.begin(), lookupLru_, it->second);
+            return;
+        }
+        while (lookupLru_.size() >= kMaxLookupCacheEntries) {
+            lookupMap_.erase(lookupLru_.back().first);
+            lookupLru_.pop_back();
+        }
+        lookupLru_.emplace_front(key, entries);
+        lookupMap_[key] = lookupLru_.begin();
+    }
+
     std::string name_;
     std::string accent_;
+    mutable CFArrayRef activeArray_ = nullptr;
+    mutable std::vector<CachedActiveDict> activeDicts_;
+    mutable std::string activeSignature_;
+    mutable uint64_t activeLoadedAtMs_ = 0;
+    mutable bool activeChecked_ = false;
+    mutable std::unordered_map<std::string, bool> containsCache_;
+    mutable std::list<std::pair<std::string, std::vector<DictEntry>>> lookupLru_;
+    mutable std::unordered_map<std::string, std::list<std::pair<std::string, std::vector<DictEntry>>>::iterator> lookupMap_;
 };
 
 } // namespace

@@ -76,6 +76,7 @@ private:
     void notifyUpdated();
 
     void configureTranslationPoolLocked();
+    void pushRealtimeContext(const CaptionSessionContext& ctx);
     void submitTranslationActions(uint64_t gen,
                                   const AppConfig& cfg,
                                   const ResolvedCaptionRoute& route,

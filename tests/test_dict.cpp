@@ -845,11 +845,28 @@ void testDictDownloaderBuilders() {
             EXPECT_TRUE(!liveHit.senses.empty());
             EXPECT_TRUE(!liveHit.dictBlocks.empty());
             EXPECT_TRUE(!liveHit.dictBlocks[0].fullSections.empty());
+            // Cached repeat lookup and containsWord must match identically
+            DictEntry cachedHit = dmSys.lookup("ephemeral");
+            EXPECT_TRUE(cachedHit.found && cachedHit.dictBlocks.size() == liveHit.dictBlocks.size());
+            EXPECT_TRUE(dmSys.containsWord("ephemeral"));
             auto activeNames = listActiveSystemDictionaryNames();
             if (activeNames.size() >= 2) {
                 DictEntry multiLive = dmSys.lookup("apple");
                 EXPECT_TRUE(multiLive.found);
                 EXPECT_TRUE(multiLive.dictBlocks.size() >= 2);
+            }
+            // Verify CJK lookup still succeeds when a Chinese OS dictionary is active
+            bool hasZhDict = false;
+            for (const auto& n : activeNames) {
+                if (n.find("\xE6\xB1\x89") != std::string::npos || n.find("\xE4\xB8\xAD") != std::string::npos) {
+                    hasZhDict = true;
+                    break;
+                }
+            }
+            if (hasZhDict) {
+                DictEntry zhHit = dmSys.lookup("\xE4\xB8\xAD\xE5\x9B\xBD");
+                EXPECT_TRUE(zhHit.found && !zhHit.dictBlocks.empty());
+                EXPECT_TRUE(dmSys.containsWord("\xE4\xB8\xAD\xE5\x9B\xBD"));
             }
         } else if (std::getenv("CI") == nullptr) {
             EXPECT_TRUE(liveHit.found);

@@ -802,6 +802,7 @@ std::vector<AsrTrapPair> parseGlossaryAsrTraps(const std::string& glossary) {
 
         const size_t eq = item.find('=');
         const std::string lhs = (eq == std::string::npos) ? item : trimAscii(item.substr(0, eq));
+        const std::string rhs = (eq == std::string::npos || eq + 1 >= item.size()) ? std::string{} : trimAscii(item.substr(eq + 1));
         if (lhs.empty()) continue;
 
         size_t openPos = lhs.find('(');
@@ -871,10 +872,25 @@ std::vector<AsrTrapPair> parseGlossaryAsrTraps(const std::string& glossary) {
                 if (!hasAsciiLetter || mis.size() < 3) continue;
                 const std::string misLow = toLowerAscii(mis);
                 if (misLow == toLowerAscii(canonical)) continue;
+                if (!rhs.empty() && misLow == toLowerAscii(rhs)) continue;
                 pairs.push_back(AsrTrapPair{ mis, misLow, canonical, true, false });
             } else {
                 if (countUtf8Codepoints(mis) < 2) continue;
-                if (toLowerUtf8(mis) == toLowerUtf8(canonical)) continue;
+                const std::string misLowU = toLowerUtf8(mis);
+                if (misLowU == toLowerUtf8(canonical)) continue;
+                if (!rhs.empty()) {
+                    if (misLowU == toLowerUtf8(rhs)) continue;
+                    const ScriptCounts rSc = countScriptsUtf8(rhs);
+                    const ScriptCounts cSc = countScriptsUtf8(canonical);
+                    const ScriptCounts mSc = countScriptsUtf8(mis);
+                    if ((rSc.cjk > 0 && cSc.cjk == 0 && mSc.cjk > 0) ||
+                        (rSc.kana > 0 && cSc.kana == 0 && mSc.kana > 0) ||
+                        (rSc.hangul > 0 && cSc.hangul == 0 && mSc.hangul > 0) ||
+                        (rSc.cyrillic > 0 && cSc.cyrillic == 0 && mSc.cyrillic > 0) ||
+                        (rSc.arabic > 0 && cSc.arabic == 0 && mSc.arabic > 0)) {
+                        continue;
+                    }
+                }
                 size_t p0 = 0;
                 const uint32_t firstCp = decodeUtf8Codepoint(mis, p0);
                 pairs.push_back(AsrTrapPair{ mis, {}, canonical, false, isHangulCp(firstCp) });

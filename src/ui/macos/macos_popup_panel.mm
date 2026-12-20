@@ -2300,7 +2300,7 @@ bool MacPopupPresenter::isPinned() const {
 }
 
 uint32_t MacPopupPresenter::windowNumber() const {
-    if (!impl_ || !impl_->panel) return 0;
+    if (!impl_ || !impl_->visible || !impl_->panel || !impl_->panel.isVisible) return 0;
     NSInteger num = impl_->panel.windowNumber;
     return (num > 0) ? static_cast<uint32_t>(num) : 0;
 }

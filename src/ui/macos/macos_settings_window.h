@@ -31,6 +31,9 @@ public:
               int initialTab = -1);
 
     void close();
+    bool isVisible() const;
+    bool isMinimized() const;
+    void bringToFront();
 
     struct Impl;
 private:

@@ -86,8 +86,10 @@ struct MacRegionSelectionOverlay::Impl {
     RectI dragRect{};
     id localKeyMonitor = nil;
     id globalKeyMonitor = nil;
+    std::function<void()> onHidden;
 
     ~Impl() {
+        onHidden = nullptr;
         hideAll();
     }
 
@@ -155,8 +157,10 @@ struct MacRegionSelectionOverlay::Impl {
     }
 
     void hideAll() {
+        const bool wasVisible = snipActive || !veilWindows.empty() || (boxWindow && boxWindow.isVisible);
         stopSnipMode();
         if (boxWindow) [boxWindow orderOut:nil];
+        if (wasVisible && onHidden) onHidden();
     }
 
     void handleSnipMouseDown(NSPoint screenAppKitPt) {
@@ -390,6 +394,10 @@ void MacRegionSelectionOverlay::startSnipMode(UiLang lang, bool dark) {
     }
 }
 
+void MacRegionSelectionOverlay::setHiddenCallback(std::function<void()> cb) {
+    if (impl_) impl_->onHidden = std::move(cb);
+}
+
 void MacRegionSelectionOverlay::hideImmediate() {
     @autoreleasepool {
         if (impl_) impl_->hideAll();
@@ -403,11 +411,11 @@ bool MacRegionSelectionOverlay::isSnipActive() const {
 std::vector<uint32_t> MacRegionSelectionOverlay::windowNumbers() const {
     std::vector<uint32_t> ids;
     if (!impl_) return ids;
-    if (impl_->boxWindow && impl_->boxWindow.windowNumber > 0) {
+    if (impl_->boxWindow && impl_->boxWindow.isVisible && impl_->boxWindow.windowNumber > 0) {
         ids.push_back(static_cast<uint32_t>(impl_->boxWindow.windowNumber));
     }
     for (HoverDictSnipVeilWindow* w : impl_->veilWindows) {
-        if (w && w.windowNumber > 0) ids.push_back(static_cast<uint32_t>(w.windowNumber));
+        if (w && w.isVisible && w.windowNumber > 0) ids.push_back(static_cast<uint32_t>(w.windowNumber));
     }
     return ids;
 }

@@ -12,17 +12,96 @@ namespace hoverdict {
 
 namespace {
 
-constexpr size_t kMaxTopicBytes     = 160;
-constexpr size_t kMaxGlossaryBytes  = 420;
-constexpr size_t kMaxAsrHintBytes   = 200;
-constexpr size_t kMaxAsrPromptBytes = 220;
-constexpr size_t kMaxGlossaryItems  = 12;
-constexpr size_t kMaxAsrHintItems   = 12;
+constexpr size_t kMaxTopicBytes     = 180;
+constexpr size_t kMaxGlossaryBytes  = 760;
+constexpr size_t kMaxAsrHintBytes   = 1280;
+constexpr size_t kMaxGlossaryItems  = 20;
+constexpr size_t kMaxAsrHintItems   = 48;
+constexpr size_t kMaxLanguageCodes  = 3;
 
 bool isPlaceholderContextValue(const std::string& raw) {
     const std::string lo = toLowerAscii(trimAscii(raw));
     return lo.empty() || lo == "none" || lo == "n/a" || lo == "na" || lo == "null" ||
            lo == "unknown" || lo == "-" || lo == "[]" || lo == "(none)" || lo == "none.";
+}
+
+std::string normalizeSingleSpeechLangCode(const std::string& rawTok) {
+    std::string lo = toLowerAscii(trimAscii(rawTok));
+    for (char& c : lo) {
+        if (c == '_') c = '-';
+    }
+    if (lo.empty() || lo == "auto" || lo == "mixed" || lo == "multilingual" || isPlaceholderContextValue(lo)) {
+        return {};
+    }
+    if (lo == "zh" || lo == "zh-cn" || lo == "zh-hans" || lo == "zh-hans-cn" || lo == "zh-sg" ||
+        lo == "cmn" || lo == "cmn-hans" || lo == "cmn-hans-cn" || lo == "mandarin" ||
+        lo == "chinese" || lo == "simplified chinese" || lo == "zh-hans-sg" ||
+        rawTok == "\xE4\xB8\xAD\xE6\x96\x87" || rawTok == "\xE6\x99\xAE\xE9\x80\x9A\xE8\xAF\x9D" ||
+        rawTok == "\xE7\xAE\x80\xE4\xBD\x93\xE4\xB8\xAD\xE6\x96\x87") {
+        return "cmn-Hans-CN";
+    }
+    if (lo == "zh-tw" || lo == "zh-hant" || lo == "zh-hant-tw" || lo == "cmn-hant" ||
+        lo == "cmn-hant-tw" || lo == "traditional chinese" ||
+        rawTok == "\xE7\xB9\x81\xE4\xBD\x93\xE4\xB8\xAD\xE6\x96\x87" ||
+        rawTok == "\xE7\xB9\x81\xE9\xAB\x94\xE4\xB8\xAD\xE6\x96\x87") {
+        return "cmn-Hant-TW";
+    }
+    if (lo == "zh-hk" || lo == "yue" || lo == "yue-hk" || lo == "yue-hant-hk" || lo == "cantonese" ||
+        rawTok == "\xE7\xB2\xA4\xE8\xAF\xAD" || rawTok == "\xE7\xB2\xB5\xE8\xAA\x9E") {
+        return "yue-Hant-HK";
+    }
+    if (lo == "en" || lo == "en-us" || lo == "english") return "en-US";
+    if (lo == "en-gb") return "en-GB";
+    if (lo == "ja" || lo == "ja-jp" || lo == "japanese") return "ja-JP";
+    if (lo == "ko" || lo == "ko-kr" || lo == "korean") return "ko-KR";
+    if (lo == "es" || lo == "es-es" || lo == "spanish") return "es-ES";
+    if (lo == "fr" || lo == "fr-fr" || lo == "french") return "fr-FR";
+    if (lo == "de" || lo == "de-de" || lo == "german") return "de-DE";
+    if (lo == "ru" || lo == "ru-ru" || lo == "russian") return "ru-RU";
+    if (lo == "ar" || lo == "ar-xa" || lo == "arabic") return "ar-XA";
+    if (lo == "pt" || lo == "pt-br" || lo == "portuguese") return "pt-BR";
+    if (lo == "it" || lo == "it-it" || lo == "italian") return "it-IT";
+    if (lo == "tr" || lo == "tr-tr" || lo == "turkish") return "tr-TR";
+    if (lo == "vi" || lo == "vi-vn" || lo == "vietnamese") return "vi-VN";
+    if (lo == "th" || lo == "th-th" || lo == "thai") return "th-TH";
+    if (lo == "id" || lo == "id-id" || lo == "indonesian") return "id-ID";
+    if (lo == "hi" || lo == "hi-in" || lo == "hindi") return "hi-IN";
+
+    // Accept well-formed BCP-47 tags like `en-AU`, `es-MX`, `pt-PT`, `fr-CA`
+    const size_t dash = lo.find('-');
+    if (dash >= 2 && dash <= 3 && lo.size() <= 16) {
+        std::vector<std::string> parts;
+        for (size_t p = 0; p < lo.size(); ) {
+            size_t d = lo.find('-', p);
+            if (d == std::string::npos) d = lo.size();
+            parts.push_back(lo.substr(p, d - p));
+            p = d + 1;
+        }
+        if (parts.size() >= 2 && parts.size() <= 3) {
+            bool valid = true;
+            for (const auto& pt : parts) {
+                if (pt.size() < 2 || pt.size() > 8) { valid = false; break; }
+                for (unsigned char c : pt) {
+                    if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))) { valid = false; break; }
+                }
+            }
+            if (valid) {
+                if (parts.size() == 2) {
+                    std::string reg = parts[1];
+                    for (char& c : reg) if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+                    return parts[0] + "-" + reg;
+                }
+                std::string script = parts[1];
+                if (!script.empty() && script[0] >= 'a' && script[0] <= 'z') {
+                    script[0] = static_cast<char>(script[0] - 'a' + 'A');
+                }
+                std::string reg = parts[2];
+                for (char& c : reg) if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+                return parts[0] + "-" + script + "-" + reg;
+            }
+        }
+    }
+    return {};
 }
 
 std::string normalizeTermDedupKey(const std::string& s) {
@@ -105,10 +184,26 @@ std::string extractCanonicalLhsTerm(const std::string& lhs, bool* outHasParen = 
     return trimAscii(lhs.substr(0, parenPos));
 }
 
+bool hasNonLatinTargetScriptConflict(const std::string& canonical,
+                                     const std::string& rhs,
+                                     const std::string& variant) {
+    const ScriptCounts rSc = countScriptsUtf8(rhs);
+    const ScriptCounts cSc = countScriptsUtf8(canonical);
+    const ScriptCounts vSc = countScriptsUtf8(variant);
+    if (rSc.cjk > 0 && cSc.cjk == 0 && vSc.cjk > 0) return true;
+    if (rSc.kana > 0 && cSc.kana == 0 && vSc.kana > 0) return true;
+    if (rSc.hangul > 0 && cSc.hangul == 0 && vSc.hangul > 0) return true;
+    if (rSc.cyrillic > 0 && cSc.cyrillic == 0 && vSc.cyrillic > 0) return true;
+    if (rSc.arabic > 0 && cSc.arabic == 0 && vSc.arabic > 0) return true;
+    return false;
+}
+
 // Validates and cleans any parenthetical on the LHS of a glossary entry:
-// - Keeps ONLY genuine `canonical(ASR:different_misheard)` traps (stripping identity `ASR:same` traps).
+// - Keeps ONLY genuine `canonical(ASR:different_misheard)` traps (stripping identity `ASR:same` traps
+//   and bogus target-language translation traps like `Nüwa(ASR:女娲)=女娲` or `azteca(ASR:阿兹特克)=阿兹特克`).
 // - Strips bogus non-ASR phonetic/translation parens emitted by small local VLMs (e.g. `selection(赛隆)`).
 bool sanitizeGlossaryLhs(const std::string& rawLhs,
+                         const std::string& rhs,
                          const std::string& rhsKey,
                          std::string& outCanonical,
                          std::string& outKey,
@@ -189,7 +284,8 @@ bool sanitizeGlossaryLhs(const std::string& rawLhs,
         if (v.empty() || isPlaceholderContextValue(v)) continue;
         const std::string vKey = normalizeTermDedupKey(v);
         if (vKey.empty() || vKey == outKey) continue; // Strip useless identity traps like `natural(ASR:natural)`
-        if (!rhsKey.empty() && vKey == rhsKey && vKey == outKey) continue;
+        if (!rhsKey.empty() && vKey == rhsKey) continue; // NEVER treat the target translation as an ASR trap (`Nüwa(ASR:女娲)=女娲`)
+        if (!rhs.empty() && hasNonLatinTargetScriptConflict(outCanonical, rhs, v)) continue;
         if (seenVars.insert(vKey).second) cleanVariants.push_back(v);
     }
 
@@ -229,7 +325,7 @@ std::vector<GlossaryEntry> parseGlossaryEntries(const std::string& raw) {
 
         std::string canonical, key, cleanLhs;
         bool hasValidAsrTrap = false;
-        if (!sanitizeGlossaryLhs(lhs, rhsKey, canonical, key, cleanLhs, hasValidAsrTrap)) continue;
+        if (!sanitizeGlossaryLhs(lhs, rhs, rhsKey, canonical, key, cleanLhs, hasValidAsrTrap)) continue;
         // Drop trivial X=X identity mappings unless LHS records a genuine `(ASR:different_misheard)` trap
         if (!hasValidAsrTrap && key == rhsKey) continue;
         if (!seen.insert(key).second) continue;
@@ -421,20 +517,62 @@ std::string CaptionSessionContext::formatForTranslationSystemPrompt() const {
     return out;
 }
 
-std::string CaptionSessionContext::formatForAsrPrompt() const {
+std::vector<std::string> parseSpeechLanguageCodes(const std::string& raw) {
+    std::vector<std::string> out;
+    if (raw.empty()) return out;
+    std::string norm;
+    norm.reserve(raw.size());
+    for (size_t i = 0; i < raw.size(); ) {
+        if (raw[i] == ';' || raw[i] == '/' || raw[i] == '|' || raw[i] == '+') {
+            norm.push_back(',');
+            ++i;
+        } else if (i + 3 <= raw.size() &&
+                   (raw.compare(i, 3, "\xEF\xBC\x8C") == 0 ||
+                    raw.compare(i, 3, "\xE3\x80\x81") == 0 ||
+                    raw.compare(i, 3, "\xEF\xBC\x9B") == 0)) {
+            norm.push_back(',');
+            i += 3;
+        } else {
+            norm.push_back(raw[i++]);
+        }
+    }
+    std::unordered_set<std::string> seen;
+    for (size_t pos = 0; pos < norm.size() && out.size() < kMaxLanguageCodes; ) {
+        size_t sep = norm.find(',', pos);
+        if (sep == std::string::npos) sep = norm.size();
+        const std::string tok = cleanSingleLineFragment(norm.substr(pos, sep - pos));
+        pos = sep + 1;
+        const std::string code = normalizeSingleSpeechLangCode(tok);
+        if (!code.empty() && seen.insert(toLowerAscii(code)).second) {
+            out.push_back(code);
+        }
+    }
+    return out;
+}
+
+std::string CaptionSessionContext::formatForAsrPrompt(size_t maxItems, size_t maxBytes) const {
+    std::vector<std::string> merged;
+    std::unordered_set<std::string> seen;
+    auto pushUnique = [&](const std::string& term) {
+        const std::string key = normalizeTermDedupKey(term);
+        if (!key.empty() && seen.insert(key).second) {
+            merged.push_back(term);
+        }
+    };
     if (!asrHints.empty()) {
-        return packAsrHintItems(parseAsrHintItems(asrHints), kMaxAsrHintItems, kMaxAsrPromptBytes);
+        for (const auto& t : parseAsrHintItems(asrHints)) pushUnique(t);
     }
     if (!glossary.empty()) {
-        const auto gEntries = parseGlossaryEntries(glossary);
-        std::vector<std::string> fallbackTerms;
-        fallbackTerms.reserve(gEntries.size());
-        for (const auto& ge : gEntries) {
-            if (!ge.canonical.empty()) fallbackTerms.push_back(ge.canonical);
+        for (const auto& ge : parseGlossaryEntries(glossary)) {
+            if (!ge.canonical.empty() && ge.canonical.size() <= 48 &&
+                countScriptsUtf8(ge.canonical).total() > 0 &&
+                !(ge.canonical.size() == 1 && static_cast<unsigned char>(ge.canonical[0]) < 0x80u)) {
+                pushUnique(ge.canonical);
+            }
         }
-        return packAsrHintItems(fallbackTerms, kMaxAsrHintItems, kMaxAsrPromptBytes);
     }
-    return {}; // Never emit meta-language `topic` prose into ASR decoder prompts
+    if (merged.empty()) return {}; // Never emit meta-language `topic` prose into ASR decoder prompts
+    return packAsrHintItems(merged, maxItems, maxBytes);
 }
 
 CaptionFrameLumaSig computeFrameLumaSignature(const CapturedImage& img) {
@@ -496,9 +634,9 @@ bool parseCaptionContextReply(const std::string& rawReply, CaptionSessionContext
     cleaned = trimAscii(cleaned);
     if (cleaned.empty()) return false;
 
-    enum class Field { None, Topic, Glossary, Asr };
+    enum class Field { None, Lang, Topic, Glossary, Asr };
     Field cur = Field::None;
-    std::string rawTopic, rawGlossary, rawAsr;
+    std::string rawLang, rawTopic, rawGlossary, rawAsr;
 
     for (size_t pos = 0; pos < cleaned.size(); ) {
         size_t eol = cleaned.find('\n', pos);
@@ -517,31 +655,34 @@ bool parseCaptionContextReply(const std::string& rawReply, CaptionSessionContext
         }
         tagCheck = trimAscii(tagCheck);
 
-        if (asciiStartsWithIgnoreCase(tagCheck, "TOPIC:"))         { cur = Field::Topic;    rawTopic = trimAscii(tagCheck.substr(6)); }
+        if (asciiStartsWithIgnoreCase(tagCheck, "LANG:"))          { cur = Field::Lang;     rawLang = trimAscii(tagCheck.substr(5)); }
+        else if (asciiStartsWithIgnoreCase(tagCheck, "TOPIC:"))    { cur = Field::Topic;    rawTopic = trimAscii(tagCheck.substr(6)); }
         else if (asciiStartsWithIgnoreCase(tagCheck, "GLOSSARY:")) { cur = Field::Glossary; rawGlossary = trimAscii(tagCheck.substr(9)); }
         else if (asciiStartsWithIgnoreCase(tagCheck, "ASR:"))      { cur = Field::Asr;      rawAsr = trimAscii(tagCheck.substr(4)); }
+        else if (cur == Field::Lang)     { if (!rawLang.empty()) rawLang += ", "; rawLang += tagCheck; }
         else if (cur == Field::Topic)    { if (!rawTopic.empty()) rawTopic.push_back(' '); rawTopic += tagCheck; }
         else if (cur == Field::Glossary) { if (!rawGlossary.empty()) rawGlossary += "; "; rawGlossary += tagCheck; }
         else if (cur == Field::Asr)      { if (!rawAsr.empty()) rawAsr += ", "; rawAsr += tagCheck; }
     }
 
+    outCtx.languageCodes = parseSpeechLanguageCodes(rawLang);
     outCtx.topic = sanitizeTopicLine(std::move(rawTopic), kMaxTopicBytes);
     outCtx.glossary = packGlossaryEntries(parseGlossaryEntries(rawGlossary), kMaxGlossaryItems, kMaxGlossaryBytes);
     outCtx.asrHints = packAsrHintItems(parseAsrHintItems(rawAsr), kMaxAsrHintItems, kMaxAsrHintBytes);
-    return !outCtx.topic.empty() || !outCtx.glossary.empty() || !outCtx.asrHints.empty();
+    return !outCtx.topic.empty() || !outCtx.glossary.empty() || !outCtx.asrHints.empty() || !outCtx.languageCodes.empty();
 }
 
 CaptionSessionContext mergeCaptionContextTurn(const CaptionSessionContext& prevCtx,
                                               const CaptionSessionContext& incoming,
-                                              bool hasScreenshot,
+                                              bool /*hasScreenshot*/,
                                               bool windowSwitched) {
     if (prevCtx.empty() || windowSwitched || didTopicSwitchDomain(prevCtx.topic, incoming.topic)) {
         return incoming;
     }
-    if (hasScreenshot && !incoming.glossary.empty() && !incoming.asrHints.empty()) return incoming;
 
     CaptionSessionContext merged;
     merged.topic = !incoming.topic.empty() ? incoming.topic : prevCtx.topic;
+    merged.languageCodes = !incoming.languageCodes.empty() ? incoming.languageCodes : prevCtx.languageCodes;
 
     auto curG = parseGlossaryEntries(incoming.glossary);
     const auto oldG = parseGlossaryEntries(prevCtx.glossary);
@@ -576,7 +717,9 @@ bool isCaptionIgnoredWindowContext(const ScreenContext& sc) {
         "taskmgr.exe", "perfmon.exe", "resmon.exe", "procexp.exe", "procexp64.exe",
         "snippingtool.exe", "screenclippinghost.exe", "searchhost.exe", "searchapp.exe",
         "shellexperiencehost.exe", "startmenuexperiencehost.exe", "lockapp.exe", "textinputhost.exe",
-        "activity monitor", "screenshot", "screencaptureui", "spotlight", "controlcenter", "notificationcenter"
+        "activity monitor", "screenshot", "screencaptureui", "spotlight",
+        "controlcenter", "control center", "notificationcenter",
+        "dock", "windowmanager", "wallpaper", "systemuiserver", "window server"
     };
     for (const char* u : kIgnoredUtilityProcs) {
         if (lowProc == u) return true;
@@ -626,21 +769,26 @@ void buildCaptionContextReasonerPrompts(const std::string& targetLang,
         "browser suffixes (\"- YouTube\", \"- Chrome\"), HoverDict overlays, and OS utilities. If <recent_speech> clearly "
         "continues <prior_context> while the foreground window is an unrelated app (notes, editor, chat, monitor), KEEP "
         "<prior_context>'s topic & glossary instead of replacing it with the unrelated foreground app.\n"
-        "- Use the SPOKEN / ON-SCREEN LANGUAGE for glossary keys (e.g. Korean terms when UI/chat/speech is Korean). "
+        "- Use the SPOKEN / ON-SCREEN LANGUAGE for glossary keys (e.g. Chinese or Korean terms when UI/chat/speech is in that language). "
         "Include ONLY domain-specific jargon, proper nouns, speaker/character/entity names, acronyms, and technical terms "
         "mapped to natural " + dest + " as `term=natural_" + dest + "`. Skip ordinary everyday words (e.g. natural, result, "
-        "action, assumption, properties) and identity mappings (X=X), and NEVER invent phonetic/translation parentheses like "
+        "action, assumption, properties) and bare identity mappings (X=X) WITHOUT an ASR trap, and NEVER invent phonetic/translation parentheses like "
         "`word(音译)` or `word(ASR:word)`.\n"
         "- Audit <recent_speech> for genuine ASR phonetic homophone errors: add `(ASR:wrong_word)` ONLY when a DIFFERENT "
         "misheard word actually appeared in <recent_speech> and clearly matches a REAL verified term from this subject/screen "
-        "(e.g. `Roadhog(ASR:road hug)=路霸`). Never invent fake names for garbled syllables — omit uncertain words.\n"
+        "(e.g. `Roadhog(ASR:road hug)=路霸`, or for same-language Chinese dictation: `大模型(ASR:大磨型)=大模型`). "
+        "NEVER put the " + dest + " translation inside `(ASR:...)` (e.g. NEVER write `azteca(ASR:阿兹特克)=阿兹特克` or "
+        "`Nüwa(ASR:女娲)=女娲`), and never invent fake names for garbled syllables — omit uncertain words.\n"
+        "- Populate ASR richly with high-value domain vocabulary visible on screen or heard in speech (proper nouns, "
+        "speaker/brand/product names, technical terminology, domain phrases, and mixed-language acronyms in exact spoken spelling/script) "
+        "so cloud live ASR receives strong vocabulary biasing.\n"
         "- Accumulate useful context across turns. If the media/speech clearly switched to a completely different video or "
-        "topic, REPLACE the stale topic and glossary cleanly.\n"
+        "topic, REPLACE the stale topic, glossary, and ASR hints cleanly.\n"
         "- Output STRICTLY these 3 compact plain-text lines (no Markdown, no commentary):\n"
-        "TOPIC: <1 concise specific line with language, exact game/show/subject, and visible speaker/player>\n"
-        "GLOSSARY: <up to 10 semicolon-separated domain/name mappings like term=natural_" + dest +
-        " or term(ASR:different_misheard)=natural_" + dest + "; or none>\n"
-        "ASR: <up to 10 comma-separated proper nouns, names, or domain jargon in the spoken language; or none>";
+        "TOPIC: <1 concise specific line with language(s), exact game/show/subject, and visible speaker/player>\n"
+        "GLOSSARY: <up to 16 semicolon-separated domain/name mappings like term=natural_" + dest +
+        " or term(ASR:different_misheard)=natural_" + dest + " (same-language homophone traps like correct(ASR:wrong)=correct allowed); or none>\n"
+        "ASR: <up to 32 comma-separated proper nouns, names, domain jargon, phrases, or mixed-language terms in their spoken spelling/script; or none>";
 
     outUserText.clear();
     if (!windowContextLine.empty()) {
@@ -659,9 +807,9 @@ void buildCaptionContextReasonerPrompts(const std::string& targetLang,
     if (hasScreenshot && recentDialogueBlock.empty()) {
         outUserText += "Analyze the attached screenshot and <window_context> (title, speaker/player names, chat/HUD/slides) to initialize TOPIC, GLOSSARY, and ASR hints right away for upcoming live captions.";
     } else if (hasScreenshot) {
-        outUserText += "Update the accumulated context & glossary using the attached screenshot and raw ASR speech.";
+        outUserText += "Update the accumulated context, glossary, and ASR hints using the attached screenshot and raw ASR speech.";
     } else {
-        outUserText += "Audit the raw ASR speech for domain jargon & phonetic homophone errors, and update the accumulated context & glossary.";
+        outUserText += "Audit the raw ASR speech for domain jargon and phonetic homophone errors, and update TOPIC, GLOSSARY, and ASR hints.";
     }
 }
 

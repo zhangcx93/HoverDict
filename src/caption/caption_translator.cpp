@@ -8,6 +8,7 @@
 #include "platform/platform.h"
 
 #include <algorithm>
+#include <cstring>
 #include <utility>
 
 namespace hoverdict {
@@ -20,17 +21,17 @@ std::string buildFastCaptionTranslateSystemPrompt(const std::string& destLang,
     std::string prompt;
     if (!allowSameSentinel) {
         prompt = "Live subtitle translator to " + destLang + ".\n"
-                 "- Translate ONLY <text>; NEVER repeat <ctx> or <scene>.\n"
-                 "- <text> comes from live ASR and may mishear a well-known term in <scene>'s domain or <ctx> (e.g. a real hero/character, skill, jargon, or everyday word used in an obvious context like a ban/pick target) as a similar-sounding word. Repair such a mishearing using its official/idiomatic " + destLang + " name ONLY when you are HIGHLY CONFIDENT of the exact real term; if an unfamiliar or garbled word/name has no certain match, NEVER invent or force an unrelated meaning or fictional name — keep it neutral or simply render/preserve it naturally.\n"
+                 "- Translate ONLY the exact words inside <text>; NEVER repeat <ctx> or <scene>, and NEVER finish, extrapolate, or pull unstated words/facts from <ctx> or <scene> when <text> is an incomplete fragment.\n"
+                 "- <text> comes from live ASR and may mishear a well-known term in <scene>'s domain or <ctx> as a phonetically similar word. Repair such a mishearing using its official/idiomatic " + destLang + " name ONLY when the spoken word is clearly a phonetic near-match and you are HIGHLY CONFIDENT of the exact real term; NEVER replace an ordinary sensible word or invent an unrelated/fictional name.\n"
                  "- Keep terminology consistent with <scene> and <ctx>.\n"
-                 "- Even if <text> is a short or incomplete spoken fragment, ALWAYS translate it into " + destLang + "; NEVER copy or echo the source language.\n"
+                 "- Even if <text> is a short or incomplete spoken fragment, ALWAYS translate its exact words into " + destLang + "; NEVER copy or echo the source language.\n"
                  "- If <draft> is given, preserve its opening wording when accurate, but freely revise it if the full sentence or <scene>/<ctx> reveals a mishearing or better domain term.\n"
                  "- Plain text only: NEVER use LaTeX ($...$, \\pi) or Markdown (**...**); use Unicode symbols (\xCF\x80, \xC3\x97, \xC2\xB2).\n"
                  "- Output ONLY the natural " + destLang + " translation of <text>.";
     } else {
         prompt = "Live subtitle translator to " + destLang + ".\n"
-                 "- Translate ONLY <text>; NEVER repeat <ctx> or <scene>.\n"
-                 "- <text> comes from live ASR and may mishear a well-known term in <scene>'s domain or <ctx> (e.g. a real hero/character, skill, jargon, or everyday word used in an obvious context like a ban/pick target) as a similar-sounding word. Repair such a mishearing using its official/idiomatic " + destLang + " name ONLY when you are HIGHLY CONFIDENT of the exact real term; if an unfamiliar or garbled word/name has no certain match, NEVER invent or force an unrelated meaning or fictional name — keep it neutral or simply render/preserve it naturally.\n"
+                 "- Translate ONLY the exact words inside <text>; NEVER repeat <ctx> or <scene>, and NEVER finish, extrapolate, or pull unstated words/facts from <ctx> or <scene> when <text> is an incomplete fragment.\n"
+                 "- <text> comes from live ASR and may mishear a well-known term in <scene>'s domain or <ctx> as a phonetically similar word. Repair such a mishearing using its official/idiomatic " + destLang + " name ONLY when the spoken word is clearly a phonetic near-match and you are HIGHLY CONFIDENT of the exact real term; NEVER replace an ordinary sensible word or invent an unrelated/fictional name.\n"
                  "- Keep terminology consistent with <scene> and <ctx>.\n"
                  "- If <draft> is given, preserve its opening wording when accurate, but freely revise it if the full sentence or <scene>/<ctx> reveals a mishearing or better domain term.\n"
                  "- Output ONLY [SAME] if <text> ITSELF is already completely " + destLang +
@@ -87,8 +88,31 @@ bool mightStillBeSameSentinelPrefix(const std::string& raw) {
     return lo.size() <= 6 && std::string(kFull).compare(0, lo.size(), lo) == 0;
 }
 
+void stripXmlBlock(std::string& s, const char* openTag, const char* closeTag) {
+    const size_t openLen = std::strlen(openTag);
+    const size_t closeLen = std::strlen(closeTag);
+    while (true) {
+        const std::string lo = toLowerAscii(s);
+        const size_t p = lo.find(openTag);
+        if (p == std::string::npos) break;
+        const size_t q = lo.find(closeTag, p + openLen);
+        if (q != std::string::npos) {
+            s.erase(p, (q + closeLen) - p);
+        } else {
+            // If an unclosed context wrapper leaked mid-stream, strip only the tag token itself
+            s.erase(p, openLen);
+        }
+    }
+}
+
 std::string cleanTranslatedCaptionOutput(std::string raw, bool streamingPartial = false) {
     raw = ai_detail::stripThinkBlocks(std::move(raw));
+    if (isSameLanguageCaptionSentinel(raw)) return {};
+    // Strip any leaked prompt context blocks before unwrapping <text>...</text>.
+    stripXmlBlock(raw, "<scene>", "</scene>");
+    stripXmlBlock(raw, "<ctx>", "</ctx>");
+    stripXmlBlock(raw, "<draft>", "</draft>");
+    raw = trimAscii(raw);
     if (isSameLanguageCaptionSentinel(raw)) return {};
     if (raw.rfind("<text>", 0) == 0) raw = trimAscii(raw.substr(6));
     if (raw.size() >= 7 && raw.compare(raw.size() - 7, 7, "</text>") == 0) {
@@ -388,9 +412,33 @@ void CaptionTranslationPool::resetSession(uint64_t newSessionGen) {
         pending_.clear();
         latestRevBySeg_.clear();
         latestFinalRevBySeg_.clear();
+        latestAppliedRevBySeg_.clear();
         completedBySeg_.clear();
         for (auto& slot : inFlight_) {
             if (slot.cancel) slot.cancel->store(true, std::memory_order_release);
+        }
+    }
+    cv_.notify_all();
+}
+
+void CaptionTranslationPool::cancelSegment(uint64_t sessionGen, uint64_t segId, bool markFinal) {
+    if (segId == 0) return;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (exit_ || sessionGen != activeSessionGen_) return;
+        const uint64_t rev = ++latestRevBySeg_[segId];
+        latestAppliedRevBySeg_[segId] = rev;
+        if (markFinal) {
+            latestFinalRevBySeg_[segId] = rev;
+        }
+        completedBySeg_.erase(segId);
+        pending_.erase(std::remove_if(pending_.begin(), pending_.end(), [&](const QueuedEntry& e) {
+            return e.job.segId == segId;
+        }), pending_.end());
+        for (auto& slot : inFlight_) {
+            if (slot.segId == segId && slot.cancel) {
+                slot.cancel->store(true, std::memory_order_release);
+            }
         }
     }
     cv_.notify_all();
@@ -466,6 +514,10 @@ void CaptionTranslationPool::submit(CaptionTranslateJob job) {
             }
             for (auto it = latestFinalRevBySeg_.begin(); it != latestFinalRevBySeg_.end(); ) {
                 if (it->first < minKeep) it = latestFinalRevBySeg_.erase(it);
+                else ++it;
+            }
+            for (auto it = latestAppliedRevBySeg_.begin(); it != latestAppliedRevBySeg_.end(); ) {
+                if (it->first < minKeep) it = latestAppliedRevBySeg_.erase(it);
                 else ++it;
             }
             for (auto it = completedBySeg_.begin(); it != completedBySeg_.end(); ) {
@@ -634,6 +686,8 @@ void CaptionTranslationPool::workerMain() {
             if (exit_ || entry.job.sessionGen != activeSessionGen_) return false;
             auto fit = latestFinalRevBySeg_.find(entry.job.segId);
             if (fit != latestFinalRevBySeg_.end() && fit->second > entry.revision) return false;
+            auto ait = latestAppliedRevBySeg_.find(entry.job.segId);
+            if (ait != latestAppliedRevBySeg_.end() && ait->second > entry.revision) return false;
             if (entry.job.isFinal || promotedFinal->load(std::memory_order_acquire)) {
                 auto it = latestRevBySeg_.find(entry.job.segId);
                 return it != latestRevBySeg_.end() && it->second == entry.revision;
@@ -655,7 +709,9 @@ void CaptionTranslationPool::workerMain() {
                            !exit_ && (entry.job.sessionGen == activeSessionGen_);
                 if (cur) {
                     auto fit = latestFinalRevBySeg_.find(entry.job.segId);
-                    if (fit != latestFinalRevBySeg_.end() && fit->second > entry.revision) {
+                    auto ait = latestAppliedRevBySeg_.find(entry.job.segId);
+                    if ((fit != latestFinalRevBySeg_.end() && fit->second > entry.revision) ||
+                        (ait != latestAppliedRevBySeg_.end() && ait->second > entry.revision)) {
                         cur = false;
                     } else if (outEffFinal) {
                         auto it = latestRevBySeg_.find(entry.job.segId);
@@ -663,8 +719,12 @@ void CaptionTranslationPool::workerMain() {
                     }
                 }
                 outStillCurrent = cur;
-                if (cacheableOk && !normKey.empty() && entry.job.sessionGen == activeSessionGen_) {
-                    completedBySeg_[entry.job.segId] = CompletedSegCache{ normKey, targetLang, activeModel, cacheTrans };
+                if (cur && entry.job.sessionGen == activeSessionGen_) {
+                    auto& applied = latestAppliedRevBySeg_[entry.job.segId];
+                    if (entry.revision > applied) applied = entry.revision;
+                    if (cacheableOk && !normKey.empty()) {
+                        completedBySeg_[entry.job.segId] = CompletedSegCache{ normKey, targetLang, activeModel, cacheTrans };
+                    }
                 }
                 for (auto it = inFlight_.begin(); it != inFlight_.end(); ++it) {
                     if (it->cancel == cancel) {

@@ -91,6 +91,10 @@ public:
     // Non-blocking submit: coalesces pending updates & cancels stale in-flight speculative jobs for `job.segId`.
     void submit(CaptionTranslateJob job);
 
+    // Cancels all queued and in-flight jobs for a single segment (e.g. when the segment's finalized text
+    // resolves as pure target language so an earlier speculative translation cannot land late and overwrite it).
+    void cancelSegment(uint64_t sessionGen, uint64_t segId, bool markFinal);
+
     // Cancels all in-flight and pending jobs immediately (non-blocking) for a new session or display-mode switch.
     void resetSession(uint64_t newSessionGen);
 
@@ -139,6 +143,7 @@ private:
     std::deque<QueuedEntry> pending_;
     std::unordered_map<uint64_t, uint64_t> latestRevBySeg_;
     std::unordered_map<uint64_t, uint64_t> latestFinalRevBySeg_;
+    std::unordered_map<uint64_t, uint64_t> latestAppliedRevBySeg_;
     std::unordered_map<uint64_t, CompletedSegCache> completedBySeg_;
     std::unordered_map<std::string, std::string> activeModelFallback_;
     std::vector<InFlightSlot> inFlight_;

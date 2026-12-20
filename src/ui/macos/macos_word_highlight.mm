@@ -439,7 +439,7 @@ uint64_t MacWordHighlightPresenter::activeRequestId() const {
 }
 
 uint32_t MacWordHighlightPresenter::windowNumber() const {
-    if (!impl_ || !impl_->window) return 0;
+    if (!impl_ || !impl_->visible || !impl_->window || !impl_->window.isVisible) return 0;
     NSInteger num = impl_->window.windowNumber;
     return (num > 0) ? static_cast<uint32_t>(num) : 0;
 }

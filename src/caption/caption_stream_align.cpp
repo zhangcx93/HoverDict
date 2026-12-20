@@ -116,6 +116,28 @@ bool hasClauseOrSentencePunctAfter(const std::string& text, size_t bytePos) {
            cp == 0xFF1Au || cp == 0xFF1Fu || cp == 0xFF01u || cp == 0x2014u || cp == 0x2013u;
 }
 
+bool hasTerminalSentencePunctAfter(const std::string& text, size_t bytePos) {
+    if (bytePos >= text.size()) return false;
+    size_t next = bytePos;
+    const uint32_t cp = decodeUtf8Codepoint(text, next);
+    return cp == '.' || cp == '!' || cp == '?' ||
+           cp == 0x3002u || cp == 0xFF1Fu || cp == 0xFF01u;
+}
+
+bool isAnchorCjkDominant(const std::vector<std::string>& anchor) {
+    if (anchor.empty()) return false;
+    size_t cjkToks = 0;
+    for (const auto& norm : anchor) {
+        if (norm.empty()) continue;
+        size_t p = 0;
+        const uint32_t cp = decodeUtf8Codepoint(norm, p);
+        if (p == norm.size() && (isCjkIdeographCp(cp) || isKanaCp(cp) || isHangulCp(cp))) {
+            ++cjkToks;
+        }
+    }
+    return cjkToks * 2u >= anchor.size();
+}
+
 bool matchSingleAnchorTokens(const std::vector<CaptionMatchToken>& textToks,
                              size_t startTi,
                              const std::vector<std::string>& anchorNorms,
@@ -429,7 +451,11 @@ std::string stripPreviousTurnTailEcho(const std::string& interim, const std::str
                 while (p + k < prevCjk.size() && k < curCjk.size() && prevCjk[p + k] == curCjk[k].first) {
                     ++k;
                 }
-                if (k >= 4 && (p + k + 2 >= prevCjk.size()) && k > bestLen) {
+                const bool confidentCjkEcho =
+                    (k >= 6u && (p + k + 2u >= prevCjk.size())) ||
+                    (k >= 4u && (p + k == prevCjk.size()) &&
+                     hasTerminalSentencePunctAfter(interim, curCjk[k - 1].second));
+                if (confidentCjkEcho && k > bestLen) {
                     bestLen = k;
                     bestCut = curCjk[k - 1].second;
                 }
@@ -594,13 +620,19 @@ bool stripCommittedTurnAnchors(const std::string& text,
     }
 
     if (!matchedThroughLast && anchorList.size() == 1) {
-        // Fallback 2: single committed anchor heavily revised in-place while turn continues (>= 25% overlap)
+        // Fallback 2: single committed anchor heavily revised in-place while turn continues past it.
+        // Require `textToks.size() > M` and script-appropriate overlap so a brand-new Chinese sentence
+        // sharing 2-3 common characters (e.g. 我/们/的/是) with a prior anchor is NEVER eaten.
         const auto& onlyAnchor = *anchorList[0];
         const size_t M = onlyAnchor.size();
-        if (M >= 4 && textToks.size() >= M) {
+        const bool cjkAnchor = isAnchorCjkDominant(onlyAnchor);
+        if (M >= 4u && textToks.size() > M) {
             size_t dummyEnd = 0, matched = 0;
             matchSingleAnchorTokens(textToks, 0, onlyAnchor, dummyEnd, &matched);
-            if (matched >= 2 && matched * 4 >= M) {
+            const bool enoughOverlap = cjkAnchor
+                ? (matched >= 4u && matched * 20u >= M * 9u)
+                : (matched >= 3u && matched * 10u >= M * 4u);
+            if (enoughOverlap) {
                 bestEndTi = estimateRewrittenAnchorEndTi(text, textToks, 0, M);
                 matchedThroughLast = true;
             }
@@ -613,23 +645,12 @@ bool stripCommittedTurnAnchors(const std::string& text,
         const auto& lastAnchor = *anchorList.back();
         const size_t M = lastAnchor.size();
         if (M >= 4 && textToks.size() >= 2) {
-            auto isSingleCjkOrHangulTok = [](const std::string& norm) {
-                if (norm.empty()) return false;
-                size_t p = 0;
-                const uint32_t cp = decodeUtf8Codepoint(norm, p);
-                return p == norm.size() && (isCjkIdeographCp(cp) || isKanaCp(cp) || isHangulCp(cp));
-            };
-            size_t cjkToks = 0;
-            for (const auto& t : lastAnchor) {
-                if (isSingleCjkOrHangulTok(t)) ++cjkToks;
-            }
-            const bool cjkAnchor = (cjkToks * 2 >= M);
+            const bool cjkAnchor = isAnchorCjkDominant(lastAnchor);
             const size_t minSuffixToks = cjkAnchor ? 4u : 2u;
 
             size_t bestSufEnd = 0;
             size_t bestSufScore = 0;
             for (size_t startA = 1; startA + minSuffixToks <= M; ++startA) {
-                const size_t S = M - startA;
                 size_t ai = startA;
                 size_t ti = 0;
                 size_t exact = 0;

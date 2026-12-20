@@ -27,7 +27,28 @@ bool isUsableContextReasonerConfig(const AppConfig& cfg,
     outEp = trimAscii(cfg.ai.effectivePrimaryEndpoint());
     outModel = trimAscii(cfg.ai.effectivePrimaryModel());
     outKey = trimAscii(cfg.ai.effectivePrimaryApiKey());
-    return !outEp.empty() && !outModel.empty() && !isDedicatedMtModelName(outModel);
+    if (outEp.empty() || outModel.empty() || isDedicatedMtModelName(outModel)) return false;
+
+    // In hybrid cloud configs (e.g. Official Gemini where primary is `gemini-3.5-flash-lite`
+    // and translateModel is `gemini-3.6-flash`), run the low-frequency background context reasoner
+    // on the smarter non-lite multimodal model for higher screen OCR, language detection, and
+    // homophone-audit accuracy without losing vision support.
+    if (prov != AiProvider::BuiltinLocal &&
+        toLowerAscii(outModel).find("lite") != std::string::npos) {
+        const std::string trModel = trimAscii(cfg.ai.effectiveTranslateModel());
+        const std::string trEp = trimAscii(cfg.ai.effectiveTranslateEndpoint());
+        const std::string trKey = trimAscii(cfg.ai.effectiveTranslateApiKey());
+        const std::string effTrEp = trEp.empty() ? outEp : trEp;
+        const bool visionPreserved = !endpointModelSupportsVision(outEp, outModel) ||
+                                     endpointModelSupportsVision(effTrEp, trModel);
+        if (!trModel.empty() && !isDedicatedMtModelName(trModel) &&
+            toLowerAscii(trModel).find("lite") == std::string::npos &&
+            effTrEp == outEp && visionPreserved) {
+            outModel = trModel;
+            if (!trKey.empty()) outKey = trKey;
+        }
+    }
+    return true;
 }
 
 } // namespace
@@ -147,6 +168,7 @@ void CaptionContextAccumulator::updateConfig(const AppConfig& cfg) {
             (prev.ai.effectiveProvider() != cfg.ai.effectiveProvider()) ||
             (trimAscii(prev.ai.effectivePrimaryEndpoint()) != trimAscii(cfg.ai.effectivePrimaryEndpoint())) ||
             (trimAscii(prev.ai.effectivePrimaryModel()) != trimAscii(cfg.ai.effectivePrimaryModel())) ||
+            (trimAscii(prev.ai.effectiveTranslateModel()) != trimAscii(cfg.ai.effectiveTranslateModel())) ||
             (trimAscii(prev.ai.effectivePrimaryApiKey()) != trimAscii(cfg.ai.effectivePrimaryApiKey())) ||
             (prev.ai.managedLlama.modelPath != cfg.ai.managedLlama.modelPath);
         const bool visionToggledOn = (!prev.ai.effectiveVisionEnabled() && cfg.ai.effectiveVisionEnabled());
@@ -412,10 +434,10 @@ void CaptionContextAccumulator::workerLoop() {
 
         if (deferProbeJpeg) {
             const uint64_t nowProbe = platform::monotonicMs();
-            const bool localCrossAppCooldown =
-                crossAppSwitch && isLocal && pol.windowSwitchProbeMs >= 1000ULL &&
-                lastRefreshSnap > 0 && nowProbe < lastRefreshSnap + 15000ULL;
-            if (!windowSwitched || localCrossAppCooldown) {
+            const bool crossAppCooldown =
+                crossAppSwitch && pol.windowSwitchProbeMs >= 1000ULL &&
+                lastRefreshSnap > 0 && nowProbe < lastRefreshSnap + 35000ULL;
+            if (!windowSwitched || crossAppCooldown) {
                 std::lock_guard<std::mutex> lk(mu_);
                 if (gen == sessionGen_) {
                     lastWindowProbeMs_ = nowProbe;
@@ -444,7 +466,7 @@ void CaptionContextAccumulator::workerLoop() {
 
         ai_detail::ChatCallRequest req;
         req.endpoint = ep; req.model = model; req.apiKey = apiKey;
-        req.maxTokens = isLocal ? 260 : 512; req.timeoutMs = 12000;
+        req.maxTokens = isLocal ? 260 : 640; req.timeoutMs = 12000;
         req.cancelFlag = cancel.get(); req.schema = ai_detail::AiJsonSchemaKind::None;
         req.allowLocalTransientRetry = false; req.preferLowThinking = !isLocal;
         req.allowHedge = false;
@@ -467,7 +489,7 @@ void CaptionContextAccumulator::workerLoop() {
             std::lock_guard<std::mutex> lk(mu_);
             if (!active_ || paused_ || gen != sessionGen_) continue;
 
-            if (reason == RefreshReason::VisualWarmup) visualWarmupAttempted_ = true;
+            if (reason == RefreshReason::VisualWarmup || hasScreenshot) visualWarmupAttempted_ = true;
             lastWindowProbeMs_ = nowDone;
 
             if (parsedOk) {
@@ -492,9 +514,15 @@ void CaptionContextAccumulator::workerLoop() {
                                 : (reason == RefreshReason::SpeechWarmup)      ? "speech-warmup"
                                 : (reason == RefreshReason::DeepWarmup)        ? "deep-warmup"
                                 : (reason == RefreshReason::WindowSwitchProbe) ? "window-switch" : "periodic";
+                std::string langLog;
+                for (size_t li = 0; li < merged.languageCodes.size(); ++li) {
+                    if (li > 0) langLog += ",";
+                    langLog += merged.languageCodes[li];
+                }
                 logInfo(std::string("LiveCaption [Context ") + tag + (hasScreenshot ? " +img" : " text") +
                         " rev=" + std::to_string(merged.revision) + "] " + std::to_string(elapsedMs) + "ms" +
                         (resp.usageSummary.empty() ? "" : (" (" + resp.usageSummary + ")")) +
+                        (langLog.empty() ? "" : (" lang=[" + langLog + "]")) +
                         " topic=\"" + merged.topic + "\"" +
                         (merged.glossary.empty() ? "" : (" glossary=\"" + merged.glossary + "\"")));
             } else {

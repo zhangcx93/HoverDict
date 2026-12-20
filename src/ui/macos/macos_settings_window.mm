@@ -3445,4 +3445,26 @@ void MacSettingsWindow::close() {
     }
 }
 
+bool MacSettingsWindow::isVisible() const {
+    return impl_ && ((impl_->window && impl_->window.isVisible) ||
+                     (impl_->modelLibWindow && impl_->modelLibWindow.isVisible));
+}
+
+bool MacSettingsWindow::isMinimized() const {
+    return impl_ && ((impl_->window && impl_->window.isMiniaturized) ||
+                     (impl_->modelLibWindow && impl_->modelLibWindow.isMiniaturized));
+}
+
+void MacSettingsWindow::bringToFront() {
+    @autoreleasepool {
+        if (!impl_) return;
+        if (impl_->modelLibWindow && (impl_->modelLibWindow.isVisible || impl_->modelLibWindow.isMiniaturized)) {
+            macui::presentStandardWindow(impl_->modelLibWindow);
+        }
+        if (impl_->window && (impl_->window.isVisible || impl_->window.isMiniaturized)) {
+            macui::presentStandardWindow(impl_->window);
+        }
+    }
+}
+
 } // namespace hoverdict

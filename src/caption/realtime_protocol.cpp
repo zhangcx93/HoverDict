@@ -69,18 +69,41 @@ std::vector<std::string> parseGeminiCustomVocabulary(const std::string& promptHi
     }
 
     std::unordered_set<std::string> seen;
-    for (size_t pos = 0; pos < norm.size() && terms.size() < 64u; ) {
+    for (size_t pos = 0; pos < norm.size() && terms.size() < 80u; ) {
         size_t sep = norm.find(',', pos);
         if (sep == std::string::npos) sep = norm.size();
         std::string term = trimAscii(norm.substr(pos, sep - pos));
         pos = sep + 1;
-        if (term.empty() || term.size() > 48u) continue;
+        if (term.empty() || term.size() > 64u) continue;
         const std::string key = toLowerAscii(term);
         if (seen.insert(key).second) {
             terms.push_back(std::move(term));
         }
     }
     return terms;
+}
+
+std::vector<std::string> sanitizeGeminiLanguageCodes(const std::vector<std::string>& rawCodes) {
+    std::vector<std::string> out;
+    std::unordered_set<std::string> seen;
+    for (const auto& raw : rawCodes) {
+        if (out.size() >= 3u) break;
+        std::string code = trimAscii(raw);
+        if (code.size() < 2u || code.size() > 16u) continue;
+        bool valid = true;
+        for (unsigned char c : code) {
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '-')) {
+                valid = false;
+                break;
+            }
+        }
+        if (!valid) continue;
+        if (seen.insert(toLowerAscii(code)).second) {
+            out.push_back(std::move(code));
+        }
+    }
+    return out;
 }
 
 } // namespace
@@ -104,7 +127,8 @@ std::string buildGeminiLiveSetupJson(const std::string& modelName,
                                      bool isDedicatedTranscribe,
                                      bool minimalSetup,
                                      const std::string& resumptionHandle,
-                                     const std::string& promptHint) {
+                                     const std::string& promptHint,
+                                     const std::vector<std::string>& languageCodes) {
     JsonValue setup = JsonValue::object();
     setup["model"] = normalizeGeminiModelPath(modelName);
 
@@ -116,12 +140,15 @@ std::string buildGeminiLiveSetupJson(const std::string& modelName,
 
     if (isDedicatedTranscribe) {
         // Follow Google's official `live-transcribe` WebSocket setup verbatim:
-        // automatic language detection (`languageCodes: []`), optional `customVocabulary`,
-        // and Google's default Automatic VAD (~800 ms) without aggressive sensitivity/silence overrides
-        // or unsupported Live Agent fields (`sessionResumption` / `contextWindowCompression`).
+        // BCP-47 `languageCodes` hints when confirmed by scene/speech context (or `[]` for 88-language
+        // auto-LID / Tier 1 minimal fallback), optional `customVocabulary`, and Google's default
+        // Automatic VAD without unsupported Live Agent fields (`sessionResumption` / `contextWindowCompression`).
         JsonValue iat = JsonValue::object();
-        iat["languageCodes"] = JsonValue::array();
+        JsonValue langArr = JsonValue::array();
         if (!minimalSetup) {
+            for (const auto& code : sanitizeGeminiLanguageCodes(languageCodes)) {
+                langArr.push_back(code);
+            }
             const auto vocab = parseGeminiCustomVocabulary(promptHint);
             if (!vocab.empty()) {
                 JsonValue arr = JsonValue::array();
@@ -129,12 +156,22 @@ std::string buildGeminiLiveSetupJson(const std::string& modelName,
                 iat["customVocabulary"] = std::move(arr);
             }
         }
+        iat["languageCodes"] = std::move(langArr);
         setup["inputAudioTranscription"] = std::move(iat);
     } else {
         setup["inputAudioTranscription"] = JsonValue::object();
 
         std::string sysTxt = "You are a silent passive speech transcriber. Listen silently and never speak or reply.";
-        const std::string cleanHint = trimAscii(truncateUtf8Bytes(trimAscii(promptHint), 200));
+        const auto cleanLangs = sanitizeGeminiLanguageCodes(languageCodes);
+        if (!cleanLangs.empty()) {
+            sysTxt += " Primary spoken language hints: ";
+            for (size_t i = 0; i < cleanLangs.size(); ++i) {
+                if (i > 0) sysTxt += ", ";
+                sysTxt += cleanLangs[i];
+            }
+            sysTxt += ".";
+        }
+        const std::string cleanHint = trimAscii(truncateUtf8Bytes(trimAscii(promptHint), 480));
         if (!cleanHint.empty()) {
             sysTxt += " Domain vocabulary (use only when actually heard in audio): " + cleanHint;
         }

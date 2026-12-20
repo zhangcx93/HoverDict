@@ -5,10 +5,40 @@
 
 #include <algorithm>
 #include <chrono>
+#include <unordered_set>
 
 namespace hoverdict {
 
 namespace {
+
+// Returns true when an updated cloud ASR vocabulary represents a genuine topic switch or substantial
+// expansion worth an early standby rollover, rather than a minor +1..3 word incremental tweak that
+// can wait cleanly for the natural 95s fresh-window rotation without mid-video socket churn.
+bool isMajorVocabularyShift(const std::string& oldHint, const std::string& newHint) {
+    if (oldHint.empty()) return !newHint.empty();
+    if (newHint.empty() || newHint == oldHint) return false;
+    if (newHint.size() >= oldHint.size() + 160u) return true;
+
+    auto extractTerms = [](const std::string& raw) {
+        std::unordered_set<std::string> out;
+        for (size_t pos = 0; pos < raw.size(); ) {
+            size_t sep = raw.find(',', pos);
+            if (sep == std::string::npos) sep = raw.size();
+            const std::string tok = toLowerAscii(trimAscii(raw.substr(pos, sep - pos)));
+            if (!tok.empty()) out.insert(tok);
+            pos = sep + 1;
+        }
+        return out;
+    };
+    const auto oldTerms = extractTerms(oldHint);
+    const auto newTerms = extractTerms(newHint);
+    if (oldTerms.empty()) return !newTerms.empty();
+    size_t overlap = 0;
+    for (const auto& t : oldTerms) {
+        if (newTerms.find(t) != newTerms.end()) ++overlap;
+    }
+    return overlap * 2u < oldTerms.size(); // < 50% of prior terms remain -> topic/domain shifted
+}
 
 bool isAuthOrBillingFatalError(const std::string& msg) {
     const std::string low = toLowerAscii(msg);
@@ -47,9 +77,11 @@ bool RealtimeCaptionSession::connectAndSetup(platform::WebSocketClient& ws,
     wsOpts.connectTimeoutMs = 7000;
 
     std::string curPromptHint;
+    std::vector<std::string> curLanguageCodes;
     {
         std::lock_guard<std::mutex> mlk(metaMu_);
         curPromptHint = promptHint_;
+        curLanguageCodes = languageCodes_;
     }
 
     std::string setupJson;
@@ -79,7 +111,7 @@ bool RealtimeCaptionSession::connectAndSetup(platform::WebSocketClient& ws,
             minimalSetup = true;
         }
         setupJson = buildGeminiLiveSetupJson(outModelName, outIsDedicatedTranscribe, minimalSetup,
-                                             resumptionHandle, curPromptHint);
+                                             resumptionHandle, curPromptHint, curLanguageCodes);
     } else {
         wsOpts.url = buildOpenAiRealtimeWsUrl(cfg_.endpoint);
         if (!trimAscii(cfg_.apiKey).empty()) {
@@ -194,10 +226,14 @@ void RealtimeCaptionSession::runLoop() {
         (cfg_.freshRolloverHardAudioMs > 0) ? cfg_.freshRolloverHardAudioMs : 125000ULL);
     const uint64_t stallWatchdogMs = (cfg_.stallWatchdogMs > 0) ? cfg_.stallWatchdogMs : 10000ULL;
     const uint64_t stallPokeMs = std::max<uint64_t>(200ULL, (stallWatchdogMs * 2ULL) / 3ULL);
-    const uint64_t vocabRefreshMinAgeMs = (cfg_.vocabRefreshMinAgeMs > 0) ? cfg_.vocabRefreshMinAgeMs : 25000ULL;
+    const uint64_t vocabRefreshMinAgeMs = (cfg_.vocabRefreshMinAgeMs > 0) ? cfg_.vocabRefreshMinAgeMs : 45000ULL;
+    const uint32_t ctxSwapMinSilentChunks = (cfg_.vocabRefreshMinAgeMs > 0 && cfg_.vocabRefreshMinAgeMs < 5000ULL) ? 4u : 8u;
     const uint64_t vocabInitialDelayMs = (cfg_.vocabRefreshMinAgeMs > 0)
-        ? std::min<uint64_t>(cfg_.vocabRefreshMinAgeMs, 1500ULL)
-        : 1500ULL;
+        ? std::min<uint64_t>(cfg_.vocabRefreshMinAgeMs, 400ULL)
+        : 400ULL;
+    const uint64_t langSwitchMinAgeMs = (cfg_.vocabRefreshMinAgeMs > 0)
+        ? std::min<uint64_t>(cfg_.vocabRefreshMinAgeMs, 4000ULL)
+        : 4000ULL;
 
     int preferredTier = 0;
     bool everEstablished = false;
@@ -211,7 +247,9 @@ void RealtimeCaptionSession::runLoop() {
         std::shared_ptr<WsConnState> connState;
         std::string modelName;
         std::string appliedPromptHint;
+        std::vector<std::string> appliedLanguageCodes;
         uint64_t appliedPromptSeq = 0;
+        int appliedTier = 0;
         bool isDedicated = true;
         bool useManualCommit = false;
         uint64_t readyAtMs = 0;
@@ -235,7 +273,9 @@ void RealtimeCaptionSession::runLoop() {
             if (ws) { ws->close(); ws.reset(); }
             connState.reset();
             appliedPromptHint.clear();
+            appliedLanguageCodes.clear();
             appliedPromptSeq = 0;
+            appliedTier = 0;
             started = false;
             ok = false;
             readyAtMs = 0;
@@ -287,9 +327,11 @@ void RealtimeCaptionSession::runLoop() {
         }
         uint64_t activePromptSeq = promptHintSeq_.load(std::memory_order_acquire);
         std::string activePromptHint;
+        std::vector<std::string> activeLanguageCodes;
         {
             std::lock_guard<std::mutex> mlk(metaMu_);
             activePromptHint = promptHint_;
+            activeLanguageCodes = languageCodes_;
         }
 
         bool allTiersPermRejected = true;
@@ -423,17 +465,40 @@ void RealtimeCaptionSession::runLoop() {
                 standbyConn_ = standby.connState;
             }
             const int tierSnap = preferredTier;
+            standby.appliedTier = tierSnap;
             standby.appliedPromptSeq = promptHintSeq_.load(std::memory_order_acquire);
             {
                 std::lock_guard<std::mutex> mlk(metaMu_);
                 standby.appliedPromptHint = promptHint_;
+                standby.appliedLanguageCodes = languageCodes_;
             }
             standby.thr = std::thread([this, &standby, tierSnap]() {
                 std::string err;
                 bool perm = false;
-                const bool ok = connectAndSetup(*standby.ws, standby.connState, tierSnap, /*resumptionHandle=*/{},
-                                                standby.modelName, standby.isDedicated, standby.useManualCommit,
-                                                err, perm);
+                bool ok = connectAndSetup(*standby.ws, standby.connState, tierSnap, /*resumptionHandle=*/{},
+                                          standby.modelName, standby.isDedicated, standby.useManualCommit,
+                                          err, perm);
+                if (!ok) {
+                    logWarn("RealtimeCaption: standby prewarm tier " + std::to_string(tierSnap) +
+                            " failed: " + err);
+                    if (perm && tierSnap == 0 && cfg_.kind == RealtimeStreamKind::GeminiLiveTranscribe &&
+                        !stopRequested_.load(std::memory_order_acquire) &&
+                        !paused_.load(std::memory_order_acquire)) {
+                        std::string err2;
+                        bool perm2 = false;
+                        ok = connectAndSetup(*standby.ws, standby.connState, /*setupTier=*/1, /*resumptionHandle=*/{},
+                                             standby.modelName, standby.isDedicated, standby.useManualCommit,
+                                             err2, perm2);
+                        if (ok) {
+                            standby.appliedTier = 1;
+                            standby.appliedPromptHint.clear();
+                            standby.appliedLanguageCodes.clear();
+                            logInfo("RealtimeCaption: standby fell back cleanly to tier 1 minimal setup");
+                        } else {
+                            logWarn("RealtimeCaption: standby fallback tier 1 failed: " + err2);
+                        }
+                    }
+                }
                 standby.ok = ok;
                 if (ok) standby.readyAtMs = platform::monotonicMs();
                 standby.finished.store(true, std::memory_order_release);
@@ -456,12 +521,12 @@ void RealtimeCaptionSession::runLoop() {
             }
 
             // Drain any in-flight utterance cleanly with `audioStreamEnd: true` before closing old socket;
-            // incoming audio continues buffering safely in `sendQueue_` for the already-open fresh socket.
+            // incoming audio continues buffering safely in `sendQueue_` (5.0s cap) for the already-open fresh socket.
             if (flushOldBeforeSwap && hasUncommittedAudio && cfg_.kind == RealtimeStreamKind::GeminiLiveTranscribe) {
                 const uint64_t preSeq = serverFinalSeq_.load(std::memory_order_acquire);
                 std::string flushErr;
                 if (activeWs->sendText(buildGeminiLiveAudioStreamEndJson(), flushErr)) {
-                    const uint64_t waitEnd = platform::monotonicMs() + 800ULL;
+                    const uint64_t waitEnd = platform::monotonicMs() + 2000ULL;
                     while (!stopRequested_.load(std::memory_order_acquire) &&
                            !paused_.load(std::memory_order_acquire) &&
                            !activeState->wakeLoop.load(std::memory_order_acquire) &&
@@ -486,12 +551,16 @@ void RealtimeCaptionSession::runLoop() {
             activeWs = std::move(standby.ws);
             activeState = std::move(standby.connState);
             modelName = standby.modelName;
+            preferredTier = standby.appliedTier;
             activePromptHint = standby.appliedPromptHint;
+            activeLanguageCodes = standby.appliedLanguageCodes;
             activePromptSeq = standby.appliedPromptSeq;
             isDedicatedTranscribe = standby.isDedicated;
             useManualCommit = standby.useManualCommit;
             standby.appliedPromptHint.clear();
+            standby.appliedLanguageCodes.clear();
             standby.appliedPromptSeq = 0;
+            standby.appliedTier = 0;
             standby.started = false;
             standby.ok = false;
             standby.readyAtMs = 0;
@@ -521,8 +590,15 @@ void RealtimeCaptionSession::runLoop() {
             hasUncommittedAudio = false;
             stallPokeSent = false;
             nextStandbyRetryMs = 0;
+            std::string langLog;
+            for (size_t li = 0; li < activeLanguageCodes.size(); ++li) {
+                if (li > 0) langLog += ",";
+                langLog += activeLanguageCodes[li];
+            }
             logInfo("RealtimeCaption: seamless fresh rollover [" + modelName + "] (" + reasonTag +
-                    ", streamedAudio=" + std::to_string(oldAudioSec) + "s)");
+                    ", streamedAudio=" + std::to_string(oldAudioSec) + "s" +
+                    (langLog.empty() ? "" : (", lang=[" + langLog + "]")) +
+                    (activePromptHint.empty() ? "" : (", vocabBytes=" + std::to_string(activePromptHint.size()))) + ")");
             return true;
         };
 
@@ -589,43 +665,69 @@ void RealtimeCaptionSession::runLoop() {
             if (!needReconnect && cfg_.kind == RealtimeStreamKind::GeminiLiveTranscribe &&
                 isDedicatedTranscribe) {
                 const bool needAudioRollover = (totalAudioSentMs >= softFreshRolloverMs);
-                bool needVocabRefresh = false;
-                if (!needAudioRollover && promptHintSeq_.load(std::memory_order_acquire) != activePromptSeq) {
+                bool needContextRefresh = false;
+                if (!needAudioRollover && preferredTier == 0 &&
+                    promptHintSeq_.load(std::memory_order_acquire) != activePromptSeq) {
                     std::string latestHint;
+                    std::vector<std::string> latestLangs;
                     {
                         std::lock_guard<std::mutex> mlk(metaMu_);
                         latestHint = promptHint_;
+                        latestLangs = languageCodes_;
                     }
-                    if (!latestHint.empty() && latestHint != activePromptHint) {
+                    const bool hintDiff = !latestHint.empty() && latestHint != activePromptHint;
+                    const bool langDiff = (latestLangs != activeLanguageCodes);
+                    if (hintDiff || langDiff) {
                         const uint64_t ageMs = (now >= sessionStartMs) ? (now - sessionStartMs) : 0;
-                        const bool firstVocabDiscovery = activePromptHint.empty() && (ageMs >= vocabInitialDelayMs);
-                        const bool cooledDownUpdate = !activePromptHint.empty() && (ageMs >= vocabRefreshMinAgeMs);
-                        needVocabRefresh = firstVocabDiscovery || cooledDownUpdate;
+                        const bool firstVocabDiscovery = hintDiff && activePromptHint.empty();
+                        const bool firstLangDiscovery = langDiff && activeLanguageCodes.empty() && !latestLangs.empty();
+                        const bool initialReady = (firstVocabDiscovery || firstLangDiscovery) &&
+                                                  (ageMs >= vocabInitialDelayMs);
+                        const bool langChangedReady = langDiff && (ageMs >= langSwitchMinAgeMs);
+                        const bool vocabCooledDown = hintDiff && !activePromptHint.empty() &&
+                                                     (ageMs >= vocabRefreshMinAgeMs) &&
+                                                     isMajorVocabularyShift(activePromptHint, latestHint);
+                        needContextRefresh = initialReady || langChangedReady || vocabCooledDown;
                     }
                 }
 
-                if (needAudioRollover || needVocabRefresh) {
+                if (needAudioRollover || needContextRefresh) {
                     if (!standby.started && now >= nextStandbyRetryMs) {
                         startStandbyPrewarm();
                     } else if (standby.started && standby.finished.load(std::memory_order_acquire)) {
                         standby.wakeOnce.store(false, std::memory_order_release);
                         if (standby.ok) {
-                            const bool cleanSpot = !hasUncommittedAudio || !hearingSpeech_.load(std::memory_order_acquire);
-                            const bool mustCutover = needAudioRollover &&
-                                ((totalAudioSentMs >= hardFreshRolloverMs) ||
-                                 (standby.readyAtMs > 0 && now >= standby.readyAtMs + 25000ULL));
-                            if (cleanSpot || mustCutover) {
-                                if (promoteReadyStandby(/*flushOldBeforeSwap=*/needAudioRollover,
-                                                        needAudioRollover ? "fresh-window" : "vocab-refresh")) {
-                                    continue;
+                            const bool staleContextStandby = !needAudioRollover &&
+                                standby.readyAtMs > 0 && (now >= standby.readyAtMs + 25000ULL);
+                            if (staleContextStandby) {
+                                standby.reset(connMu_, standbyConn_);
+                                nextStandbyRetryMs = now + 8000ULL;
+                            } else {
+                                const bool audioQuiet = !hearingSpeech_.load(std::memory_order_acquire);
+                                const bool cleanSpot = needAudioRollover
+                                    ? (!hasUncommittedAudio || audioQuiet)
+                                    : (!hasUncommittedAudio ||
+                                       (audioQuiet && silentAudioChunks_.load(std::memory_order_acquire) >= ctxSwapMinSilentChunks));
+                                const bool mustCutover = needAudioRollover &&
+                                    ((totalAudioSentMs >= hardFreshRolloverMs) ||
+                                     (standby.readyAtMs > 0 && now >= standby.readyAtMs + 25000ULL));
+                                if (cleanSpot || mustCutover) {
+                                    // Always drain any uncommitted in-flight utterance via `audioStreamEnd`
+                                    // before closing the old socket (no-op when `hasUncommittedAudio` is false).
+                                    if (promoteReadyStandby(/*flushOldBeforeSwap=*/true,
+                                                            needAudioRollover ? "fresh-window" : "context-refresh")) {
+                                        continue;
+                                    }
+                                    nextStandbyRetryMs = now + 6000ULL;
                                 }
-                                nextStandbyRetryMs = now + 6000ULL;
                             }
                         } else {
                             standby.reset(connMu_, standbyConn_);
                             nextStandbyRetryMs = now + 8000ULL;
                         }
                     }
+                } else if (standby.started && standby.finished.load(std::memory_order_acquire)) {
+                    standby.reset(connMu_, standbyConn_);
                 }
                 if (needAudioRollover) {
                     const bool standbyDoneFailed = standby.finished.load(std::memory_order_acquire) && !standby.ok;
@@ -672,7 +774,10 @@ void RealtimeCaptionSession::runLoop() {
             {
                 std::unique_lock<std::mutex> qlk(queueMu_);
                 if (sendQueue_.empty()) {
-                    queueCv_.wait_for(qlk, std::chrono::milliseconds(40), [&]() {
+                    const int waitMs = (!hearingSpeech_.load(std::memory_order_acquire) && isDedicatedTranscribe)
+                        ? 200
+                        : 40;
+                    queueCv_.wait_for(qlk, std::chrono::milliseconds(waitMs), [&]() {
                         return stopRequested_.load(std::memory_order_acquire) ||
                                paused_.load(std::memory_order_acquire) ||
                                !sendQueue_.empty() ||

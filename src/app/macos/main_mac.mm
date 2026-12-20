@@ -153,11 +153,25 @@ public:
                 services_.lookup().notifyPopupHidden();
                 flushPendingHistoryUiIfReady();
             }
+            if (isNewShow || vis != popupVisible_) {
+                popupVisible_ = vis;
+                refreshOverlayWindowNumbersOnMain();
+            }
         });
         wordHighlight_.setHiddenCallback([this]() {
+            refreshOverlayWindowNumbersOnMain();
             flushPendingHistoryUiIfReady();
         });
+        statusMenu_.setHiddenCallback([this]() {
+            refreshOverlayWindowNumbersOnMain();
+        });
+        regionOverlay_.setHiddenCallback([this]() {
+            regionBoxVisible_ = false;
+            refreshOverlayWindowNumbersOnMain();
+        });
         regionOverlay_.setCommitCallback([this](const RectI& r) {
+            regionBoxVisible_ = false;
+            refreshOverlayWindowNumbersOnMain();
             services_.lookup().startParagraphTranslate(r);
         });
         {
@@ -192,6 +206,7 @@ public:
                 persistConfigAsync();
             };
             ccbs.queryLiveMeter = [this]() { return services_.caption().currentMeterLevel(); };
+            ccbs.onVisibilityChanged = [this]() { refreshOverlayWindowNumbersOnMain(); };
             captionPanel_.setCallbacks(std::move(ccbs));
         }
 
@@ -304,12 +319,34 @@ public:
     std::string configPath() const { return configPath_; }
     bool isHotkeysStarted() const { return hotkeysStarted_; }
 
-    void onDockReopen(bool hasVisibleWindows) {
-        if (!hasVisibleWindows && captionPanel_.isVisible() && captionPanel_.isMinimized() && !mainWnd_.isVisible()) {
+    bool onDockReopen(bool hasVisibleWindows) {
+        if (onboarding_.isVisible()) {
+            openOnboarding();
+            return false;
+        }
+        // Live Caption & Settings are independent normal windows: if any window is already
+        // on screen, bring it forward without ever reopening a closed Main Window.
+        const bool mainOnScreen = mainWnd_.isVisible() && !mainWnd_.isMinimized();
+        const bool settingsOnScreen = settings_.isVisible() && !settings_.isMinimized();
+        const bool captionOnScreen = captionPanel_.isVisible() && !captionPanel_.isMinimized();
+        if (mainOnScreen || settingsOnScreen || captionOnScreen || hasVisibleWindows) {
+            if (!mainOnScreen && !settingsOnScreen && captionOnScreen) {
+                captionPanel_.bringToFront();
+            }
+            return false;
+        }
+        // No window is currently on screen; restore an existing minimized window
+        // independently rather than reopening a closed Main Window.
+        if (captionPanel_.isVisible() && captionPanel_.isMinimized()) {
             captionPanel_.restore();
-            return;
+            return false;
+        }
+        if (settings_.isMinimized()) {
+            settings_.bringToFront();
+            return false;
         }
         openMainWindow();
+        return false;
     }
     void openMainWindow() {
         if (onboarding_.isVisible()) {
@@ -695,7 +732,14 @@ private:
     void handleHookEvent(const HookEvent& ev) {
         AppServices::HookDispatchCallbacks cbs;
         cbs.onWheel = [this](int delta) { popup_.handleScrollWheelDelta(delta); };
-        cbs.onRegionUpdate = [this](const RectI& rect, bool isDark) { regionOverlay_.updateDragRect(rect, isDark); };
+        cbs.onRegionUpdate = [this](const RectI& rect, bool isDark) {
+            regionOverlay_.updateDragRect(rect, isDark);
+            const bool nowVisible = !rect.empty();
+            if (nowVisible != regionBoxVisible_) {
+                regionBoxVisible_ = nowVisible;
+                refreshOverlayWindowNumbersOnMain();
+            }
+        };
         cbs.onRegionCommit = [this](const RectI& rect) {
             regionOverlay_.hideImmediate();
             services_.lookup().startParagraphTranslate(rect);
@@ -704,7 +748,6 @@ private:
         cbs.onSnipStart = [this]() { startSnipMode(); };
         cbs.onCaptionToggle = [this]() { toggleLiveCaption(); };
         services_.dispatchHookEvent(ev, cfg_, cbs);
-        refreshOverlayWindowNumbersOnMain();
     }
 
     void handleUiEvent(UiEvent ev) {
@@ -735,6 +778,7 @@ private:
         };
         services_.dispatchUiEvent(std::move(ev), cfg_, cbs);
         if (kind == UiEvent::Kind::OfflineReady ||
+            kind == UiEvent::Kind::AiResult ||
             kind == UiEvent::Kind::AiDone ||
             kind == UiEvent::Kind::ParagraphStarted ||
             kind == UiEvent::Kind::ParagraphDone) {
@@ -803,18 +847,8 @@ private:
         if (uint32_t h = wordHighlight_.windowNumber()) ids.push_back(h);
         if (uint32_t m = statusMenu_.windowNumber()) ids.push_back(m);
         for (uint32_t r : regionOverlay_.windowNumbers()) ids.push_back(r);
-        uint32_t capWid = 0;
-        if (captionPanel_.isVisible()) {
-            if (Class capCls = NSClassFromString(@"HoverDictCaptionPanelWindow")) {
-                for (NSWindow* w in [NSApp windows]) {
-                    if ([w isKindOfClass:capCls] && w.windowNumber > 0) {
-                        capWid = static_cast<uint32_t>(w.windowNumber);
-                        ids.push_back(capWid);
-                        break;
-                    }
-                }
-            }
-        }
+        uint32_t capWid = captionPanel_.windowNumber();
+        if (capWid != 0) ids.push_back(capWid);
         capture_.setCaptionWindowNumber(capWid);
         std::lock_guard<std::mutex> lk(overlayWinIdsMu_);
         cachedOverlayWinIds_ = ids;
@@ -828,6 +862,8 @@ private:
     HistoryUiSyncGate historyUiGate_;
     MenuRefreshFn onMenuRefresh_;
     bool hotkeysStarted_ = false;
+    bool popupVisible_ = false;
+    bool regionBoxVisible_ = false;
     std::atomic<bool> shutdownDone_{ false };
     std::atomic<bool> captionUpdateQueued_{ false };
     std::atomic<uint64_t> ttsCfgGen_{ 0 };
@@ -1131,7 +1167,9 @@ static NSImage* buildMenuBarTemplateIcon() {
 
 - (BOOL)applicationShouldHandleReopen:(NSApplication*)sender hasVisibleWindows:(BOOL)flag {
     (void)sender;
-    if (self.controller) self.controller->onDockReopen(flag == YES);
+    if (self.controller) {
+        return self.controller->onDockReopen(flag == YES) ? YES : NO;
+    }
     return YES;
 }
 

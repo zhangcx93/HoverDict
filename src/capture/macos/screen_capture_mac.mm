@@ -241,6 +241,7 @@ struct MacScreenCapture::Impl {
     std::mutex mu;
     SCShareableContent* cachedContent = nil;
     uint64_t cachedAtMs = 0;
+    std::vector<uint32_t> absentOverlayIds;
     std::atomic<uint64_t> lastPermWarnMs{ 0 };
     std::atomic<uint32_t> captionWindowId{ 0 };
     OverlayWindowIdsProvider overlayIdsProvider;
@@ -298,6 +299,7 @@ struct MacScreenCapture::Impl {
         std::lock_guard<std::mutex> lk(mu);
         cachedContent = fetched;
         cachedAtMs = platform::monotonicMs();
+        absentOverlayIds.clear();
         return cachedContent;
     }
 
@@ -305,14 +307,14 @@ struct MacScreenCapture::Impl {
         std::lock_guard<std::mutex> lk(mu);
         cachedContent = nil;
         cachedAtMs = 0;
+        absentOverlayIds.clear();
     }
 
     bool captureRectScreenCaptureKit(const RectI& roi, uint32_t targetDisplayId, float backingScale,
                                      const std::vector<uint32_t>& overlayWinIds, CapturedImage& outImg,
                                      bool excludeAllSelfNormalWindows = false,
                                      bool excludeCaptionOverlay = true,
-                                     int maxOutW = 0, int maxOutH = 0,
-                                     bool populateSceneTopWindow = false) {
+                                     int maxOutW = 0, int maxOutH = 0) {
         if (roi.empty()) return false;
         @autoreleasepool {
             if (!CGPreflightScreenCaptureAccess()) {
@@ -323,26 +325,48 @@ struct MacScreenCapture::Impl {
                 return false;
             }
 
-            // Hover captures reuse cached SCShareableContent for up to 10s (avoiding 40-80ms IPC per hover);
-            // scene captures for Live Caption context refresh within 1.2s so window switches stay accurate.
-            const uint64_t cacheTtlMs = populateSceneTopWindow ? 1200 : 10000;
+            // Reuse cached SCShareableContent for up to 10s (avoiding 40-80ms IPC per capture);
+            // live window metadata is queried directly via CGWindowListCopyWindowInfo.
+            constexpr uint64_t cacheTtlMs = 10000;
             SCShareableContent* content = acquireShareableContent(false, cacheTtlMs);
             if (!content || content.displays.count == 0) return false;
 
-            // If a newly created HoverDict overlay window isn't in the cached window list yet, refresh once.
-            if (!overlayWinIds.empty() && !populateSceneTopWindow) {
+            // If a newly shown HoverDict overlay window isn't in the cached window list yet, refresh once.
+            // Record any ID still absent after a fresh on-screen query so an async hide race never
+            // defeats the 10s cache on subsequent hovers.
+            if (!overlayWinIds.empty()) {
                 bool missingOverlay = false;
-                for (uint32_t oid : overlayWinIds) {
-                    if (oid == 0) continue;
-                    bool found = false;
-                    for (SCWindow* w in content.windows) {
-                        if (static_cast<uint32_t>(w.windowID) == oid) { found = true; break; }
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    for (uint32_t oid : overlayWinIds) {
+                        if (oid == 0) continue;
+                        if (std::find(absentOverlayIds.begin(), absentOverlayIds.end(), oid) != absentOverlayIds.end()) {
+                            continue;
+                        }
+                        bool found = false;
+                        for (SCWindow* w in content.windows) {
+                            if (static_cast<uint32_t>(w.windowID) == oid) { found = true; break; }
+                        }
+                        if (!found) { missingOverlay = true; break; }
                     }
-                    if (!found) { missingOverlay = true; break; }
                 }
                 if (missingOverlay) {
                     SCShareableContent* fresh = acquireShareableContent(true, cacheTtlMs);
-                    if (fresh && fresh.displays.count > 0) content = fresh;
+                    if (fresh && fresh.displays.count > 0) {
+                        content = fresh;
+                        std::lock_guard<std::mutex> lk(mu);
+                        for (uint32_t oid : overlayWinIds) {
+                            if (oid == 0) continue;
+                            bool found = false;
+                            for (SCWindow* w in content.windows) {
+                                if (static_cast<uint32_t>(w.windowID) == oid) { found = true; break; }
+                            }
+                            if (!found &&
+                                std::find(absentOverlayIds.begin(), absentOverlayIds.end(), oid) == absentOverlayIds.end()) {
+                                absentOverlayIds.push_back(oid);
+                            }
+                        }
+                    }
                 }
             }
 
@@ -398,7 +422,6 @@ struct MacScreenCapture::Impl {
             const pid_t selfPid = getpid();
             const uint32_t capWid = captionWindowId.load(std::memory_order_acquire);
             NSMutableArray<SCWindow*>* excludedWindows = [NSMutableArray array];
-            bool foundTopSceneWin = false;
             for (SCWindow* win in content.windows) {
                 const uint32_t wid = static_cast<uint32_t>(win.windowID);
                 const bool isSelfApp = (win.owningApplication && win.owningApplication.processID == selfPid);
@@ -419,44 +442,6 @@ struct MacScreenCapture::Impl {
                     [excludedWindows addObject:win];
                     continue;
                 }
-                if (populateSceneTopWindow && !foundTopSceneWin && !isSelfApp && win.isOnScreen && win.windowLayer == 0) {
-                    CGRect wf = win.frame;
-                    RectI wr{
-                        std::max(clamped.left, static_cast<int>(std::lround(wf.origin.x))),
-                        std::max(clamped.top, static_cast<int>(std::lround(wf.origin.y))),
-                        std::min(clamped.right, static_cast<int>(std::lround(wf.origin.x + wf.size.width))),
-                        std::min(clamped.bottom, static_cast<int>(std::lround(wf.origin.y + wf.size.height)))
-                    };
-                    if (wr.width() >= 120 && wr.height() >= 80) {
-                        outImg.targetRootHwnd = static_cast<uintptr_t>(wid);
-                        if (win.owningApplication) {
-                            outImg.foregroundHwnd = static_cast<uintptr_t>(win.owningApplication.processID);
-                            NSString* appName = win.owningApplication.applicationName;
-                            const char* appUtf8 = (appName && appName.length > 0) ? [appName UTF8String] : nullptr;
-                            if (appUtf8) {
-                                outImg.context.processName = std::string(appUtf8);
-                            }
-                        }
-                        if (win.title && win.title.length > 0) {
-                            const char* titleUtf8 = [win.title UTF8String];
-                            if (titleUtf8) {
-                                std::string rawTitle(titleUtf8);
-                                for (char& ch : rawTitle) if (ch == '\r' || ch == '\n' || ch == '\t') ch = ' ';
-                                outImg.context.windowTitle = trimAscii(truncateUtf8Bytes(trimAscii(rawTitle), 120));
-                            }
-                        }
-                        outImg.context.targetWindowRect = wr;
-                        const bool coversMon =
-                            wr.left <= clamped.left + 4 && wr.top <= clamped.top + 4 &&
-                            wr.right >= clamped.right - 4 && wr.bottom >= clamped.bottom - 4;
-                        outImg.isFullscreenApp = coversMon;
-                        outImg.context.surfaceKind = coversMon ? "fullscreen" : "window";
-                        foundTopSceneWin = true;
-                    }
-                }
-            }
-            if (populateSceneTopWindow && !foundTopSceneWin) {
-                outImg.context.surfaceKind = "desktop";
             }
 
             SCContentFilter* filter = [[SCContentFilter alloc] initWithDisplay:targetDisplay
@@ -671,15 +656,34 @@ bool MacScreenCapture::querySceneWindowContextExcludingOverlays(const RectI& mon
                 };
                 if (wr.width() < 120 || wr.height() < 80) continue;
                 NSString* owner = info[(__bridge NSString*)kCGWindowOwnerName];
+                std::string ownerStr;
                 if (owner && owner.length > 0) {
                     const char* utf8 = [owner UTF8String];
-                    if (utf8) outCtx.processName = std::string(utf8);
+                    if (utf8) ownerStr = trimAscii(std::string(utf8));
+                }
+                const std::string lowOwner = toLowerAscii(ownerStr);
+                if (lowOwner == "dock" || lowOwner == "windowmanager" || lowOwner == "wallpaper" ||
+                    lowOwner == "control center" || lowOwner == "controlcenter" ||
+                    lowOwner == "notificationcenter" || lowOwner == "systemuiserver" ||
+                    lowOwner == "spotlight" || lowOwner == "window server" ||
+                    lowOwner == "cursoruiviewservice" || lowOwner == "screencaptureui" ||
+                    lowOwner == "activity monitor" || lowOwner == "loginwindow" ||
+                    lowOwner == "autofill") {
+                    continue;
                 }
                 NSString* title = info[(__bridge NSString*)kCGWindowName];
+                std::string titleStr;
                 if (title && title.length > 0) {
                     const char* utf8 = [title UTF8String];
-                    if (utf8) outCtx.windowTitle = std::string(utf8);
+                    if (utf8) {
+                        std::string rawTitle(utf8);
+                        for (char& ch : rawTitle) if (ch == '\r' || ch == '\n' || ch == '\t') ch = ' ';
+                        titleStr = trimAscii(truncateUtf8Bytes(trimAscii(rawTitle), 120));
+                    }
                 }
+                if (ownerStr.empty() && titleStr.empty()) continue;
+                outCtx.processName = std::move(ownerStr);
+                outCtx.windowTitle = std::move(titleStr);
                 outCtx.targetWindowRect = wr;
                 const bool coversMonitor =
                     wr.left <= monitorRect.left + 4 && wr.top <= monitorRect.top + 4 &&
@@ -710,6 +714,11 @@ bool MacScreenCapture::captureSceneExcludingOverlays(const RectI& monitorRect,
     outImg.screenX = monitorRect.left;
     outImg.screenY = monitorRect.top;
 
+    // Use the exact same live CGWindowList window-context query as WindowSwitchProbe so
+    // probe vs full-scene capture never disagree on window ordering or title normalization.
+    querySceneWindowContextExcludingOverlays(monitorRect, outImg.context);
+    outImg.isFullscreenApp = (outImg.context.surfaceKind == "fullscreen");
+
     auto overlayIds = impl_->queryOverlayWindowIds();
     const int maxW = (monitorRect.width() >= monitorRect.height()) ? 1920 : 1080;
     const int maxH = (monitorRect.width() >= monitorRect.height()) ? 1080 : 1920;
@@ -717,8 +726,7 @@ bool MacScreenCapture::captureSceneExcludingOverlays(const RectI& monitorRect,
         monitorRect, disp.displayId, disp.backingScale, overlayIds, outImg,
         /*excludeAllSelfNormalWindows=*/true,
         /*excludeCaptionOverlay=*/maskCaptionOverlay,
-        maxW, maxH,
-        /*populateSceneTopWindow=*/true);
+        maxW, maxH);
 }
 
 void MacScreenCapture::invalidate() {

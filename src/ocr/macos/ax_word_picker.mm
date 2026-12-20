@@ -140,7 +140,10 @@ OcrHit tryAxWordPickupAtPoint(int cursorX,
                               const WordExistsFn& isKnownWord,
                               const OcrPickupOptions& opts) {
     OcrHit hit;
-    if (!AXIsProcessTrusted()) return hit;
+    auto isCancelled = [&]() -> bool {
+        return opts.cancelFlag && opts.cancelFlag->load(std::memory_order_acquire);
+    };
+    if (!AXIsProcessTrusted() || isCancelled()) return hit;
 
     auto t0 = std::chrono::steady_clock::now();
     @autoreleasepool {
@@ -153,6 +156,10 @@ OcrHit tryAxWordPickupAtPoint(int cursorX,
             sysWide, static_cast<float>(cursorX), static_cast<float>(cursorY), &elem);
         CFRelease(sysWide);
         if (err != kAXErrorSuccess || !elem) return hit;
+        if (isCancelled()) {
+            CFRelease(elem);
+            return hit;
+        }
 
         AXUIElementSetMessagingTimeout(elem, 0.08f);
 
@@ -218,9 +225,18 @@ OcrHit tryAxWordPickupAtPoint(int cursorX,
             }
         }
 
+        size_t boundQueryCount = 0;
         auto queryBounds = [&](size_t cpStart, size_t cpEnd, RectI& outRect) -> bool {
             outRect = {};
-            if (cpStart >= cpEnd || cpEnd > chars.size()) return false;
+            if (isCancelled() || cpStart >= cpEnd || cpEnd > chars.size()) return false;
+            // Always allow the initial disambiguation + primary wordRect queries; cap optional
+            // neighbor-box AX IPCs to 35ms total so sluggish Chromium/Electron hosts never stall hovers.
+            if (boundQueryCount >= 3) {
+                const double elapsedMs = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - t0).count();
+                if (elapsedMs > 35.0) return false;
+            }
+            ++boundQueryCount;
             const NSUInteger u0 = chars[cpStart].utf16Pos;
             const NSUInteger u1 = chars[cpEnd - 1].utf16Pos + chars[cpEnd - 1].utf16Len;
             CFRange absRng = CFRangeMake(winStart + static_cast<CFIndex>(u0), static_cast<CFIndex>(u1 - u0));
@@ -234,6 +250,7 @@ OcrHit tryAxWordPickupAtPoint(int cursorX,
 
         hit = resolveSelectableTextHit(cps, idx, cursorX, cursorY, 96, isKnownWord, opts, queryBounds);
         CFRelease(elem);
+        if (isCancelled()) return OcrHit{};
         if (hit.found) {
             hit.elapsedMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         }

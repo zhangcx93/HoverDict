@@ -196,13 +196,29 @@ void CaptionOrchestrator::attach(ModelManager* modelMgr,
         [this](uint64_t sessGen, const CaptionSessionContext& ctx) {
             if (shuttingDown_.load(std::memory_order_acquire) ||
                 sessGen != sessionGen_.load(std::memory_order_acquire)) return;
-            const std::string asrHint = ctx.formatForAsrPrompt();
-            if (useRealtimeWs_.load(std::memory_order_acquire)) {
-                realtimeSession_.updatePromptHint(asrHint);
-            } else if (useLocalSpeech_.load(std::memory_order_acquire)) {
-                localSpeechStream_.updatePromptHint(asrHint);
+            pushRealtimeContext(ctx);
+            if (useLocalSpeech_.load(std::memory_order_acquire)) {
+                localSpeechStream_.updatePromptHint(ctx.formatForAsrPrompt());
             }
         });
+}
+
+void CaptionOrchestrator::pushRealtimeContext(const CaptionSessionContext& ctx) {
+    bool isGemini = false;
+    {
+        std::lock_guard<std::mutex> lk(stateMu_);
+        isGemini = (cachedRoute_.kind == CaptionRouteKind::RealtimeGeminiLive);
+    }
+    if (!useRealtimeWs_.load(std::memory_order_acquire)) return;
+    // Always keep `languageCodes: []` (automatic 88-language detection & code-switching) on Gemini Live:
+    // locking `languageCodes` to a guessed subset causes Gemini Live to cross-lingually translate any
+    // non-listed language (e.g. a Spanish speaker in a Chinese vlog) into the locked language!
+    // Guide hearing accuracy across ALL languages cleanly via rich `customVocabulary` instead.
+    if (isGemini) {
+        realtimeSession_.updateSessionContext(ctx.formatForCloudVocabulary(), {});
+    } else {
+        realtimeSession_.updateSessionContext(ctx.formatForAsrPrompt(), {});
+    }
 }
 
 void CaptionOrchestrator::configureTranslationPoolLocked() {
@@ -216,8 +232,13 @@ void CaptionOrchestrator::configureTranslationPoolLocked() {
         {
             std::lock_guard<std::mutex> lk(stateMu_);
             warmingUp_ = false;
-            changed = reconciler_.updateSegmentTranslation(segId, partialTrans, /*isFinalTranslation=*/false,
-                                                           platform::monotonicMs());
+            const std::string curOrig = reconciler_.segmentOriginal(segId);
+            if (!curOrig.empty() && captionTextAlreadyPureTargetLang(curOrig, cfgSnap_.targetLanguage)) {
+                reconciler_.clearSegmentTranslationAndFinish(segId);
+            } else {
+                changed = reconciler_.updateSegmentTranslation(segId, partialTrans, /*isFinalTranslation=*/false,
+                                                               platform::monotonicMs());
+            }
         }
         if (changed) notifyUpdated();
     };
@@ -230,7 +251,11 @@ void CaptionOrchestrator::configureTranslationPoolLocked() {
         {
             std::lock_guard<std::mutex> lk(stateMu_);
             warmingUp_ = false;
-            if (ok && !finalTrans.empty()) {
+            const std::string curOrig = reconciler_.segmentOriginal(segId);
+            if (!curOrig.empty() && captionTextAlreadyPureTargetLang(curOrig, cfgSnap_.targetLanguage)) {
+                reconciler_.clearSegmentTranslationAndFinish(segId);
+                changed = true;
+            } else if (ok && !finalTrans.empty()) {
                 changed = reconciler_.updateSegmentTranslation(segId, finalTrans, /*isFinalTranslation=*/isFinalJob,
                                                                platform::monotonicMs());
             } else if (ok) {
@@ -325,10 +350,10 @@ void CaptionOrchestrator::handleRealtimeFinal(uint64_t gen, const std::string& f
         !active_.load(std::memory_order_acquire) ||
         paused_.load(std::memory_order_acquire)) return;
     const auto mode = static_cast<CaptionDisplayMode>(displayMode_.load(std::memory_order_acquire));
-    const std::string glossary = contextAccumulator_.currentContext().glossary;
-    const std::string repairedFinal = glossary.empty()
+    const CaptionSessionContext ctxSnap = contextAccumulator_.currentContext();
+    const std::string repairedFinal = ctxSnap.glossary.empty()
         ? finalText
-        : applyGlossaryAsrTrapRepairs(finalText, glossary);
+        : applyGlossaryAsrTrapRepairs(finalText, ctxSnap.glossary);
 
     AppConfig cfg;
     ResolvedCaptionRoute route;
@@ -512,6 +537,7 @@ void CaptionOrchestrator::setSource(AudioCaptureSource source, const AppConfig& 
     hearingSpeech_.store(false, std::memory_order_release);
     if (useRealtimeWs_.load(std::memory_order_acquire)) {
         realtimeSession_.flushActiveSpeech();
+        pushRealtimeContext(CaptionSessionContext{});
         handleRealtimeSessionBoundary(sessionGen_.load(std::memory_order_acquire));
     } else if (useLocalSpeech_.load(std::memory_order_acquire)) {
         localSpeechStream_.flushActiveSpeech();
@@ -621,8 +647,15 @@ void CaptionOrchestrator::updateConfig(const AppConfig& cfg) {
 }
 
 void CaptionOrchestrator::clearTranscript() {
-    { std::lock_guard<std::mutex> lk(stateMu_); reconciler_.clear(); specGate_.clear(); }
+    {
+        std::lock_guard<std::mutex> lk(stateMu_);
+        reconciler_.clear();
+        specGate_.clear();
+    }
     contextAccumulator_.clearContext();
+    if (useRealtimeWs_.load(std::memory_order_acquire)) {
+        realtimeSession_.updateSessionContext({}, {});
+    }
     notifyUpdated();
 }
 
@@ -750,13 +783,18 @@ void CaptionOrchestrator::ctrlWorkerLoop() {
                         realtimeSession_.stop();
                         rtRunning = false;
                     }
+                    const CaptionSessionContext initCtx = contextAccumulator_.currentContext();
                     RealtimeSessionConfig rcfg;
                     rcfg.kind = (route.kind == CaptionRouteKind::RealtimeGeminiLive)
                         ? RealtimeStreamKind::GeminiLiveTranscribe
                         : RealtimeStreamKind::OpenAiRealtimeTranscribe;
                     rcfg.endpoint = route.primaryEndpoint;
                     rcfg.apiKey = route.primaryApiKey;
-                    rcfg.initialPromptHint = contextAccumulator_.currentContext().formatForAsrPrompt();
+                    if (rcfg.kind == RealtimeStreamKind::GeminiLiveTranscribe) {
+                        rcfg.initialPromptHint = initCtx.formatForCloudVocabulary();
+                    } else {
+                        rcfg.initialPromptHint = initCtx.formatForAsrPrompt();
+                    }
 
                     RealtimeCaptionCallbacks rcbs;
                     rcbs.onInterimTranscript = [this, gen](const std::string& t) { handleRealtimeInterim(gen, t); };

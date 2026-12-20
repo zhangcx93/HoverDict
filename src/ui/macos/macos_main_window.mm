@@ -2718,10 +2718,10 @@ void MacMainWindow::init(const AppConfig& cfg, size_t totalDictEntries, const Lo
 
 void MacMainWindow::showAndFocus() {
     @autoreleasepool {
-        const bool wasVisible = (impl_->window != nil && impl_->window.isVisible);
+        const bool wasOpen = (impl_->window != nil && (impl_->window.isVisible || impl_->window.isMiniaturized));
         impl_->ensureWindow();
         impl_->refreshUiLabels();
-        if (!wasVisible) {
+        if (!wasOpen) {
             if (impl_->searchField) impl_->searchField.stringValue = @"";
             impl_->clearDisplayState();
             impl_->rebuildHistoryRail(true);
@@ -2742,6 +2742,10 @@ void MacMainWindow::close() {
 
 bool MacMainWindow::isVisible() const {
     return impl_ && impl_->window && impl_->window.isVisible;
+}
+
+bool MacMainWindow::isMinimized() const {
+    return impl_ && impl_->window && impl_->window.isMiniaturized;
 }
 
 bool MacMainWindow::isHistoryRailVisible() const {

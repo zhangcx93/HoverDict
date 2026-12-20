@@ -36,6 +36,7 @@ public:
     void showAndFocus();
     void close();
     bool isVisible() const;
+    bool isMinimized() const;
     bool isHistoryRailVisible() const;
 
     void updateConfig(const AppConfig& cfg, size_t totalDictEntries, bool hasSystemDict = false);

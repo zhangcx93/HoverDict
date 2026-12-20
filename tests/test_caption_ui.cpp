@@ -414,4 +414,111 @@ void testCaptionUiPresentationAndAnimation() {
         ps.resetForHide();
         EXPECT_TRUE(!ps.locked);
     }
+
+    // 7) Minimal-diff in-place auto-correction: only differing spans are erased/inserted,
+    //    never wiping unchanged text after the edit (including simultaneous tail streaming),
+    //    and `caretUtf8Byte` tracks the exact in-place edit point!
+    {
+        // 7a) Chinese 1-char mid-sentence fix ("他门今天下午三点要开会" -> "他们今天下午三点要开会")
+        ui::CaptionTextAnimator::LineState zhMid;
+        zhMid.shown  = "\xE4\xBB\x96\xE9\x97\xA8\xE4\xBB\x8A\xE5\xA4\xA9\xE4\xB8\x8B\xE5\x8D\x88\xE4\xB8\x89\xE7\x82\xB9\xE8\xA6\x81\xE5\xBC\x80\xE4\xBC\x9A";
+        zhMid.target = "\xE4\xBB\x96\xE4\xBB\xAC\xE4\xBB\x8A\xE5\xA4\xA9\xE4\xB8\x8B\xE5\x8D\x88\xE4\xB8\x89\xE7\x82\xB9\xE8\xA6\x81\xE5\xBC\x80\xE4\xBC\x9A";
+        const std::string zhTail = "\xE4\xBB\x8A\xE5\xA4\xA9\xE4\xB8\x8B\xE5\x8D\x88\xE4\xB8\x89\xE7\x82\xB9\xE8\xA6\x81\xE5\xBC\x80\xE4\xBC\x9A";
+        bool sawInPlaceCaret = false;
+        bool sawOnlyWrongCharRemoved = false;
+        for (int f = 0; f < 120 && zhMid.shown != zhMid.target; ++f) {
+            ui::CaptionTextAnimator::advanceLine(zhMid, 1.0f / 60.0f, false);
+            // Unchanged suffix after "门" must NEVER disappear on any animation frame!
+            EXPECT_TRUE(zhMid.shown.find(zhTail) != std::string::npos);
+            if (zhMid.shown == std::string("\xE4\xBB\x96") + zhTail) sawOnlyWrongCharRemoved = true;
+            if (zhMid.caretUtf8Byte != std::string::npos && zhMid.caretUtf8Byte <= 6u) sawInPlaceCaret = true;
+        }
+        EXPECT_EQ(zhMid.shown, zhMid.target);
+        EXPECT_TRUE(sawOnlyWrongCharRemoved);
+        EXPECT_TRUE(sawInPlaceCaret);
+        EXPECT_EQ(zhMid.caretUtf8Byte, std::string::npos);
+
+        // 7b) Simultaneous Chinese mid-sentence fix + tail append ("他门今天下午三点要开" -> "他们今天下午三点要开会讨论")
+        ui::CaptionTextAnimator::LineState zhSimul;
+        zhSimul.shown  = "\xE4\xBB\x96\xE9\x97\xA8\xE4\xBB\x8A\xE5\xA4\xA9\xE4\xB8\x8B\xE5\x8D\x88\xE4\xB8\x89\xE7\x82\xB9\xE8\xA6\x81\xE5\xBC\x80";
+        zhSimul.target = "\xE4\xBB\x96\xE4\xBB\xAC\xE4\xBB\x8A\xE5\xA4\xA9\xE4\xB8\x8B\xE5\x8D\x88\xE4\xB8\x89\xE7\x82\xB9\xE8\xA6\x81\xE5\xBC\x80\xE4\xBC\x9A\xE8\xAE\xA8\xE8\xAE\xBA";
+        const std::string zhAnchor = "\xE4\xBB\x8A\xE5\xA4\xA9\xE4\xB8\x8B\xE5\x8D\x88\xE4\xB8\x89\xE7\x82\xB9\xE8\xA6\x81\xE5\xBC\x80";
+        for (int f = 0; f < 160 && zhSimul.shown != zhSimul.target; ++f) {
+            ui::CaptionTextAnimator::advanceLine(zhSimul, 1.0f / 60.0f, false);
+            EXPECT_TRUE(zhSimul.shown.find(zhAnchor) != std::string::npos);
+        }
+        EXPECT_EQ(zhSimul.shown, zhSimul.target);
+        EXPECT_EQ(zhSimul.caretUtf8Byte, std::string::npos);
+
+        // 7c) Pure mid-line Chinese punctuation insertion: ZERO characters erased!
+        ui::CaptionTextAnimator::LineState zhIns;
+        zhIns.shown  = "\xE6\x88\x91\xE4\xBB\x8A\xE5\xA4\xA9\xE5\x8E\xBB\xE5\x8C\x97\xE4\xBA\xAC\xE5\xBC\x80\xE4\xBC\x9A";
+        zhIns.target = "\xE6\x88\x91\xE4\xBB\x8A\xE5\xA4\xA9\xE5\x8E\xBB\xE5\x8C\x97\xE4\xBA\xAC\xEF\xBC\x8C\xE5\xBC\x80\xE4\xBC\x9A";
+        bool sawEraseOnPureInsert = false;
+        for (int f = 0; f < 80 && zhIns.shown != zhIns.target; ++f) {
+            ui::CaptionTextAnimator::advanceLine(zhIns, 1.0f / 60.0f, false);
+            if (zhIns.erasing) sawEraseOnPureInsert = true;
+            EXPECT_TRUE(zhIns.shown.find("\xE5\xBC\x80\xE4\xBC\x9A") != std::string::npos);
+        }
+        EXPECT_TRUE(!sawEraseOnPureInsert);
+        EXPECT_EQ(zhIns.shown, zhIns.target);
+
+        // 7d) Multiple disjoint Chinese edits keep unchanged middle & tail intact on every frame
+        ui::CaptionTextAnimator::LineState zhMulti;
+        zhMulti.shown  = "\xE6\x88\x91\xE9\x97\xA8\xE4\xBB\x8A\xE5\xA4\xA9\xE5\x8E\xBB\xE4\xB8\x8A\xE5\xAE\xB3\xE5\xBC\x80\xE4\xBC\x9A";
+        zhMulti.target = "\xE6\x88\x91\xE4\xBB\xAC\xE4\xBB\x8A\xE5\xA4\xA9\xE5\x8E\xBB\xE4\xB8\x8A\xE6\xB5\xB7\xE5\xBC\x80\xE4\xBC\x9A";
+        for (int f = 0; f < 160 && zhMulti.shown != zhMulti.target; ++f) {
+            ui::CaptionTextAnimator::advanceLine(zhMulti, 1.0f / 60.0f, false);
+            EXPECT_TRUE(zhMulti.shown.find("\xE4\xBB\x8A\xE5\xA4\xA9\xE5\x8E\xBB\xE4\xB8\x8A") != std::string::npos);
+            EXPECT_TRUE(zhMulti.shown.find("\xE5\xBC\x80\xE4\xBC\x9A") != std::string::npos);
+        }
+        EXPECT_EQ(zhMulti.shown, zhMulti.target);
+
+        // 7e) English mid-sentence word correction + tail streaming keeps " for speech" intact on every frame!
+        ui::CaptionTextAnimator::LineState enSimul;
+        enSimul.shown  = "We built a new role for speech";
+        enSimul.target = "We built a neural network for speech recognition";
+        for (int f = 0; f < 180 && enSimul.shown != enSimul.target; ++f) {
+            ui::CaptionTextAnimator::advanceLine(enSimul, 1.0f / 60.0f, false);
+            EXPECT_TRUE(enSimul.shown.find(" for speech") != std::string::npos);
+        }
+        EXPECT_EQ(enSimul.shown, enSimul.target);
+
+        // 7f) FocusCursorState exposes mid-line caret byte during active correction and resets to npos afterward
+        ui::CaptionTextAnimator animCaret;
+        std::vector<CaptionSegment> cSegs{ CaptionSegment{ 1, zhMid.target, "", true, false, 100 } };
+        cSegs[0].original = "\xE4\xBB\x96\xE9\x97\xA8\xE4\xBB\x8A\xE5\xA4\xA9\xE4\xB8\x8B\xE5\x8D\x88\xE4\xB8\x89\xE7\x82\xB9\xE8\xA6\x81\xE5\xBC\x80\xE4\xBC\x9A";
+        animCaret.syncFromSegments(cSegs, /*snapImmediate=*/true);
+        cSegs[0].original = zhMid.target;
+        animCaret.syncFromSegments(cSegs, /*snapImmediate=*/false);
+        bool cursorTrackedMidLine = false;
+        for (int f = 0; f < 120; ++f) {
+            animCaret.tick(1.0f / 60.0f, true);
+            if (animCaret.sourceCursor().correcting &&
+                animCaret.sourceCursor().caretUtf8Byte != std::string::npos &&
+                animCaret.sourceCursor().caretUtf8Byte < zhMid.target.size()) {
+                cursorTrackedMidLine = true;
+            }
+            if (animCaret.displayedOriginal(cSegs[0]) == zhMid.target) break;
+        }
+        EXPECT_TRUE(cursorTrackedMidLine);
+        EXPECT_EQ(animCaret.sourceCursor().caretUtf8Byte, std::string::npos);
+
+        // 7g) When focus dimming is inactive (tallFeedMode / transparent mode), appending a new tail
+        //     segment must NOT report hasActiveVisualTransition(false) or dirty frames via invisible focus decay!
+        ui::CaptionTextAnimator noFocusAnim;
+        std::vector<CaptionSegment> nfSegs{ CaptionSegment{ 1, "First sentence.", "", false, false, 100 } };
+        noFocusAnim.syncFromSegments(nfSegs, /*snapImmediate=*/true);
+        nfSegs.push_back(CaptionSegment{ 2, "Second sentence.", "", false, false, 200 });
+        noFocusAnim.syncFromSegments(nfSegs, /*snapImmediate=*/false);
+        // When focusDimEnabled=true (compact non-transparent mode), focus transition IS active
+        EXPECT_TRUE(noFocusAnim.hasActiveVisualTransition(/*focusDimEnabled=*/true));
+        // When focusDimEnabled=false (tallFeedMode or transparent mode), focus transition MUST NOT spin 60Hz VSync!
+        EXPECT_TRUE(!noFocusAnim.hasActiveVisualTransition(/*focusDimEnabled=*/false));
+        for (int f = 0; f < 80; ++f) noFocusAnim.tick(1.0f / 30.0f, true, nullptr, /*focusDimEnabled=*/false);
+        bool afterSnapDirty = false;
+        noFocusAnim.tick(1.0f / 30.0f, true, &afterSnapDirty, /*focusDimEnabled=*/false);
+        EXPECT_TRUE(!afterSnapDirty);
+        EXPECT_TRUE(!noFocusAnim.needsContinuousVSync(true, /*focusDimEnabled=*/false));
+    }
 }

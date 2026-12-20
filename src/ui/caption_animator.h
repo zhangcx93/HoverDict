@@ -21,6 +21,7 @@ public:
         std::string target;
         double budget = 0.0;
         float pauseTimerSec = 0.0f;
+        size_t caretUtf8Byte = std::string::npos; // `npos` = end of line; byte offset in `shown` during mid-line edit
         bool erasing = false;
         bool retyping = false;
         bool targetDone = false;
@@ -70,6 +71,7 @@ public:
         float pulse = 0.0f;
         float holdTimerSec = 0.0f;
         float lastDirtyAlpha = -1.0f;
+        size_t caretUtf8Byte = std::string::npos;
         bool activelyStreaming = false;
         bool correcting = false;
     };
@@ -82,17 +84,19 @@ public:
     bool syncFromSegments(const std::vector<CaptionSegment>& segments, bool snapImmediate);
 
     // Advances all active segment animations, focus transitions & carry transfers by `dtSec`.
+    // Pass `focusDimEnabled = false` when focus dimming is inactive (e.g. tallFeedMode or transparent mode)
+    // so invisible focus decay never triggers redundant VSync frames.
     // Returns true if any displayed string changed (requiring a text-layout rebuild), and sets
     // `*outVisualDirty = true` whenever any glyph, focus fade, carry glide, or visible cursor changed.
-    bool tick(float dtSec, bool sessionLiveUnpaused, bool* outVisualDirty = nullptr);
+    bool tick(float dtSec, bool sessionLiveUnpaused, bool* outVisualDirty = nullptr, bool focusDimEnabled = true);
 
     // Returns true if animation loop should keep running (text typing/erasing, carry glide, focus fade, or cursor).
-    bool hasActiveMotion(bool sessionLiveUnpaused) const;
+    bool hasActiveMotion(bool sessionLiveUnpaused, bool focusDimEnabled = true) const;
 
     // Returns true only when continuous VSync frames are actively needed right now (typing/erasing,
     // carry glide, focus fade, or caret alpha fade). Returns false while a live caret is resting
     // steadily at alpha=1.0 so the VSync pacer sleeps at 0 Hz between events.
-    bool needsContinuousVSync(bool sessionLiveUnpaused) const;
+    bool needsContinuousVSync(bool sessionLiveUnpaused, bool focusDimEnabled = true) const;
 
     // Returns true when speech has finished and a visible caret is waiting out its hold timer
     // before fading out (allows the host window to arm a single one-shot timer instead of polling).
@@ -101,8 +105,8 @@ public:
     // Immediately expires idle cursor hold timers (called by the host window's one-shot timer).
     void expireCursorHolds();
 
-    // Returns true if high-framerate visual motion (carry transfer or focus dimming fade) is in flight.
-    bool hasActiveVisualTransition() const;
+    // Returns true if high-framerate visual motion (carry transfer or visible focus dimming fade) is in flight.
+    bool hasActiveVisualTransition(bool focusDimEnabled = true) const;
 
     // Returns true if any segment is actively typing or erasing characters right now.
     bool hasActiveTyping() const;

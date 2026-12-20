@@ -198,6 +198,7 @@ set(HOVERDICT_CORE_SHARED_SOURCES
     src/app/app_services.cpp
     src/ui/dict_view_model.cpp
     src/ui/caption_animator.cpp
+    src/ui/caption_presentation.cpp
     src/ui/caption_layout.cpp
     src/ui/popup_layout.cpp
     src/ui/word_highlight_core.cpp
