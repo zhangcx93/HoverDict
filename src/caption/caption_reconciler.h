@@ -205,6 +205,7 @@ private:
     // Minimal open-turn state (owned explicitly by adapter `turnId`)
     uint64_t openTurnId_ = 0;
     uint64_t syntheticTurnSeq_ = 0;
+    bool openTurnHasNativeTranslation_ = false;
     std::vector<uint64_t> openTurnSegIds_;
     std::vector<bool> openTurnSegFinalized_;
 };

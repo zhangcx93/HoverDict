@@ -106,6 +106,29 @@ std::vector<std::string> sanitizeGeminiLanguageCodes(const std::vector<std::stri
     return out;
 }
 
+std::string stripGeminiControlTokens(const std::string& raw) {
+    if (raw.find('[') == std::string::npos) return raw;
+    std::string out;
+    out.reserve(raw.size());
+    size_t i = 0;
+    while (i < raw.size()) {
+        if (raw[i] == '[') {
+            size_t j = i + 1;
+            while (j < raw.size() && j - (i + 1) < 28 &&
+                   ((raw[j] >= 'a' && raw[j] <= 'z') || (raw[j] >= 'A' && raw[j] <= 'Z') ||
+                    (raw[j] >= '0' && raw[j] <= '9') || raw[j] == '-' || raw[j] == '_')) {
+                ++j;
+            }
+            if (j > i + 2 && j < raw.size() && raw[j] == '>') {
+                i = j + 1;
+                continue;
+            }
+        }
+        out.push_back(raw[i++]);
+    }
+    return out;
+}
+
 } // namespace
 
 std::string buildGeminiLiveWsUrl(const std::string& endpoint, const std::string& apiKey) {
@@ -121,6 +144,60 @@ std::string buildGeminiLiveWsUrl(const std::string& endpoint, const std::string&
 std::string buildOpenAiRealtimeWsUrl(const std::string& endpoint) {
     const std::string wsOrigin = httpOriginToWsOrigin(endpoint, "https://api.openai.com");
     return wsOrigin + "/v1/realtime?intent=transcription";
+}
+
+std::string mapTargetLanguageToBcp47(const std::string& targetLang) {
+    const std::string raw = trimAscii(targetLang);
+    if (raw.empty()) return "zh-CN";
+    const std::string lo = toLowerAscii(raw);
+
+    if (lo.find("traditional chinese") != std::string::npos || lo == "zh-hant" || lo == "zh-tw" || lo == "zh-hk" ||
+        raw.find("\xE7\xB9\x81\xE4\xBD\x93") != std::string::npos || raw.find("\xE7\xB9\x81\xE9\xAB\x94") != std::string::npos) {
+        return "zh-TW";
+    }
+    if (lo.find("simplified chinese") != std::string::npos || lo.find("chinese") != std::string::npos ||
+        lo == "zh" || lo == "zh-hans" || lo == "zh-cn" ||
+        raw.find("\xE4\xB8\xAD\xE6\x96\x87") != std::string::npos) {
+        return "zh-CN";
+    }
+    struct LangMap { const char* key; const char* bcp47; };
+    static constexpr LangMap kMap[] = {
+        { "english", "en" }, { "japanese", "ja" }, { "korean", "ko" }, { "spanish", "es" },
+        { "french", "fr" }, { "german", "de" }, { "russian", "ru" }, { "arabic", "ar" },
+        { "portuguese", "pt" }, { "italian", "it" }, { "turkish", "tr" }, { "vietnamese", "vi" },
+        { "thai", "th" }, { "hindi", "hi" }, { "indonesian", "id" }, { "malay", "ms" },
+        { "dutch", "nl" }, { "polish", "pl" }, { "ukrainian", "uk" }, { "hebrew", "he" },
+        { "swedish", "sv" }, { "greek", "el" }, { "czech", "cs" }, { "romanian", "ro" },
+        { "hungarian", "hu" }, { "finnish", "fi" }, { "danish", "da" }, { "norwegian", "nb" },
+        { "filipino", "fil" }, { "tagalog", "fil" }, { "bengali", "bn" }, { "urdu", "ur" }
+    };
+    for (const auto& m : kMap) {
+        if (lo.find(m.key) != std::string::npos) return m.bcp47;
+    }
+    static constexpr LangMap kEndonyms[] = {
+        { "\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E", "ja" },                 // 日本語
+        { "\xED\x95\x9C\xEA\xB5\xAD\xEC\x96\xB4", "ko" },                 // 한국어
+        { "espa\xC3\xB1ol", "es" }, { "fran\xC3\xA7" "ais", "fr" },       // español / français
+        { "deutsch", "de" }, { "\xD1\x80\xD1\x83\xD1\x81\xD1\x81\xD0\xBA\xD0\xB8\xD0\xB9", "ru" },
+        { "\xD8\xA7\xD9\x84\xD8\xB9\xD8\xB1\xD8\xA8\xD9\x8A\xD8\xA9", "ar" }, // العربية
+        { "portugu\xC3\xAAs", "pt" }, { "italiano", "it" }, { "t\xC3\xBCrk\xC3\xA7" "e", "tr" },
+        { "ti\xE1\xBA\xBFng vi\xE1\xBB\x87t", "vi" }, { "\xE0\xB9\x84\xE0\xB8\x97\xE0\xB8\xA2", "th" },
+        { "\xE0\xA4\xB9\xE0\xA4\xBF\xE0\xA4\xA8\xE0\xA5\x8D\xE0\xA4\xA6\xE0\xA5\x80", "hi" }
+    };
+    for (const auto& m : kEndonyms) {
+        if (lo.find(m.key) != std::string::npos || raw.find(m.key) != std::string::npos) return m.bcp47;
+    }
+    // Accept direct clean BCP-47 tags like "en", "ja", "pt-BR", "fr-CA"
+    if (raw.size() >= 2u && raw.size() <= 10u) {
+        bool ok = true;
+        for (char c : raw) {
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-')) { ok = false; break; }
+        }
+        if (ok && (raw.size() == 2u || raw.size() == 3u || raw.find('-') != std::string::npos)) {
+            return raw;
+        }
+    }
+    return {};
 }
 
 std::string buildGeminiLiveSetupJson(const std::string& modelName,
@@ -139,10 +216,10 @@ std::string buildGeminiLiveSetupJson(const std::string& modelName,
     setup["generationConfig"] = std::move(genCfg);
 
     if (isDedicatedTranscribe) {
-        // Follow Google's official `live-transcribe` WebSocket setup verbatim:
-        // BCP-47 `languageCodes` hints when confirmed by scene/speech context (or `[]` for 88-language
-        // auto-LID / Tier 1 minimal fallback), optional `customVocabulary`, and Google's default
-        // Automatic VAD without unsupported Live Agent fields (`sessionResumption` / `contextWindowCompression`).
+        // Follow Google's official `live-transcribe` WebSocket setup:
+        // BCP-47 `languageCodes`, optional `customVocabulary`, and Google's native server-side
+        // `automaticActivityDetection` (`silenceDurationMs: 500`, `END_SENSITIVITY_HIGH`) so Google's
+        // neural VAD finalizes turns cleanly on natural pauses instead of holding 30s+ turns open.
         JsonValue iat = JsonValue::object();
         JsonValue langArr = JsonValue::array();
         if (!minimalSetup) {
@@ -155,6 +232,17 @@ std::string buildGeminiLiveSetupJson(const std::string& modelName,
                 for (const auto& t : vocab) arr.push_back(t);
                 iat["customVocabulary"] = std::move(arr);
             }
+
+            JsonValue aad = JsonValue::object();
+            aad["disabled"] = false;
+            aad["startOfSpeechSensitivity"] = "START_SENSITIVITY_HIGH";
+            aad["endOfSpeechSensitivity"] = "END_SENSITIVITY_HIGH";
+            aad["prefixPaddingMs"] = 200;
+            aad["silenceDurationMs"] = 500;
+
+            JsonValue rtCfg = JsonValue::object();
+            rtCfg["automaticActivityDetection"] = std::move(aad);
+            setup["realtimeInputConfig"] = std::move(rtCfg);
         }
         iat["languageCodes"] = std::move(langArr);
         setup["inputAudioTranscription"] = std::move(iat);
@@ -216,6 +304,73 @@ std::string buildGeminiLiveSetupJson(const std::string& modelName,
     return root.dump();
 }
 
+std::string buildGeminiLiveTranslateSetupJson(const std::string& modelName,
+                                              const std::string& targetLanguageCode,
+                                              bool minimalSetup,
+                                              const std::string& resumptionHandle,
+                                              const std::string& promptHint,
+                                              const std::string& glossaryHint) {
+    JsonValue setup = JsonValue::object();
+    setup["model"] = normalizeGeminiModelPath(modelName.empty() ? "gemini-4-live-translate" : modelName);
+
+    JsonValue genCfg = JsonValue::object();
+    JsonValue modalities = JsonValue::array();
+    modalities.push_back("AUDIO");
+    genCfg["responseModalities"] = std::move(modalities);
+
+    JsonValue transCfg = JsonValue::object();
+    transCfg["targetLanguageCode"] = targetLanguageCode.empty() ? "zh-CN" : targetLanguageCode;
+    transCfg["echoTargetLanguage"] = false;
+    genCfg["translationConfig"] = std::move(transCfg);
+    setup["generationConfig"] = std::move(genCfg);
+
+    JsonValue iat = JsonValue::object();
+    if (!minimalSetup) {
+        const auto vocab = parseGeminiCustomVocabulary(promptHint);
+        if (!vocab.empty()) {
+            JsonValue arr = JsonValue::array();
+            for (const auto& t : vocab) arr.push_back(t);
+            iat["customVocabulary"] = std::move(arr);
+        }
+    }
+    setup["inputAudioTranscription"] = std::move(iat);
+    setup["outputAudioTranscription"] = JsonValue::object();
+
+    if (!minimalSetup) {
+        const std::string cleanGloss = trimAscii(truncateUtf8Bytes(trimAscii(glossaryHint), 960));
+        if (!cleanGloss.empty()) {
+            const bool alreadyStructured =
+                cleanGloss.rfind("Context:", 0) == 0 || cleanGloss.rfind("Glossary", 0) == 0;
+            JsonValue sysPart = JsonValue::object();
+            sysPart["text"] = alreadyStructured
+                ? cleanGloss
+                : ("Domain glossary (use matching official translations when heard): " + cleanGloss);
+            JsonValue sysParts = JsonValue::array();
+            sysParts.push_back(std::move(sysPart));
+            JsonValue sysInst = JsonValue::object();
+            sysInst["parts"] = std::move(sysParts);
+            setup["systemInstruction"] = std::move(sysInst);
+        }
+        JsonValue resump = JsonValue::object();
+        if (!resumptionHandle.empty()) {
+            resump["handle"] = resumptionHandle;
+        }
+        setup["sessionResumption"] = std::move(resump);
+
+        JsonValue comp = JsonValue::object();
+        comp["slidingWindow"] = JsonValue::object();
+        setup["contextWindowCompression"] = std::move(comp);
+    } else if (!resumptionHandle.empty()) {
+        JsonValue resump = JsonValue::object();
+        resump["handle"] = resumptionHandle;
+        setup["sessionResumption"] = std::move(resump);
+    }
+
+    JsonValue root = JsonValue::object();
+    root["setup"] = std::move(setup);
+    return root.dump();
+}
+
 std::string buildGeminiLiveAudioChunkJson(const int16_t* pcm16Mono16k, size_t sampleCount) {
     const uint8_t* raw = reinterpret_cast<const uint8_t*>(pcm16Mono16k);
     const size_t rawBytes = sampleCount * sizeof(int16_t);
@@ -238,6 +393,19 @@ std::string buildGeminiLiveAudioStreamEndJson() {
 
 bool parseGeminiLiveServerMessage(const std::string& jsonText, GeminiLiveServerEvent& out) {
     out = GeminiLiveServerEvent{};
+    // Zero-allocation fast path for 24kHz PCM audio-only `modelTurn` frames from `gemini-4-live-translate`
+    // (~99% of wire bytes, ~16KB base64 JSON per frame, empirically never mixed with transcripts).
+    if (jsonText.find("\"modelTurn\"") != std::string::npos &&
+        jsonText.find("Transcription\"") == std::string::npos &&
+        jsonText.find("\"setupComplete\"") == std::string::npos &&
+        jsonText.find("\"goAway\"") == std::string::npos &&
+        jsonText.find("\"sessionResumptionUpdate\"") == std::string::npos &&
+        jsonText.find("\"turnComplete\"") == std::string::npos &&
+        jsonText.find("\"interrupted\"") == std::string::npos) {
+        out.hasModelOutput = true;
+        return true;
+    }
+
     JsonValue root;
     if (!JsonValue::parse(jsonText, root) || !root.isObject()) return false;
 
@@ -265,8 +433,16 @@ bool parseGeminiLiveServerMessage(const std::string& jsonText, GeminiLiveServerE
         }
         if (sc.has("inputTranscription") && sc.get("inputTranscription").isObject()) {
             const auto& it = sc.get("inputTranscription");
-            out.finalText = it.get("text").asString();
+            out.hasInputTransObj = true;
+            out.finalText = stripGeminiControlTokens(it.get("text").asString());
+            out.inputLanguageCode = it.get("languageCode").asString();
             out.inputFinished = it.get("finished").asBool(false);
+        }
+        if (sc.has("outputTranscription") && sc.get("outputTranscription").isObject()) {
+            const auto& ot = sc.get("outputTranscription");
+            out.hasOutputTransObj = true;
+            out.outputTransText = stripGeminiControlTokens(ot.get("text").asString());
+            out.outputLanguageCode = ot.get("languageCode").asString();
         }
     }
     return true;

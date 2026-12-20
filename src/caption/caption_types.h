@@ -52,6 +52,8 @@ struct CaptionTurnUpdate {
     std::string stablePrefix;
     std::string fullText;
     bool isFinal = false;
+    bool hasNativeTranslation = false;
+    std::string nativeTranslation; // Populated directly by native simultaneous-translate adapters (e.g. gemini-4-live-translate)
 };
 
 struct CaptionViewSnapshot {

@@ -503,7 +503,7 @@ void testRealtimeStreamingCaptionPipeline() {
         EXPECT_EQ(gSetup.get("setup").get("generationConfig").get("responseModalities").asArray()[0].asString(), std::string("TEXT"));
         EXPECT_TRUE(gSetup.get("setup").get("inputAudioTranscription").get("languageCodes").isArray());
         EXPECT_EQ(gSetup.get("setup").get("inputAudioTranscription").get("customVocabulary").asArray().size(), static_cast<size_t>(2));
-        EXPECT_TRUE(!gSetup.get("setup").has("realtimeInputConfig"));
+        EXPECT_EQ(gSetup.get("setup").get("realtimeInputConfig").get("automaticActivityDetection").get("silenceDurationMs").asInt(), 500);
         EXPECT_TRUE(!gSetup.get("setup").has("sessionResumption"));
         EXPECT_TRUE(!gSetup.get("setup").has("contextWindowCompression"));
 
@@ -2126,15 +2126,17 @@ void testRealtimeStreamingCaptionPipeline() {
             EXPECT_EQ(vocab[1].asString(), std::string("Ruliad"));
             EXPECT_EQ(vocab[2].asString(), std::string("Cellular Automata"));
         }
-        EXPECT_TRUE(!sDed.has("realtimeInputConfig"));
+        EXPECT_EQ(sDed.get("realtimeInputConfig").get("automaticActivityDetection").get("silenceDurationMs").asInt(), 500);
+        EXPECT_EQ(sDed.get("realtimeInputConfig").get("automaticActivityDetection").get("endOfSpeechSensitivity").asString(), std::string("END_SENSITIVITY_HIGH"));
         EXPECT_TRUE(!sDed.has("sessionResumption"));
         EXPECT_TRUE(!sDed.has("contextWindowCompression"));
         EXPECT_TRUE(!sDed.has("systemInstruction"));
 
-        // Minimal Tier 1 fallback omits customVocabulary while keeping official languageCodes: []
+        // Minimal Tier 1 fallback omits customVocabulary & realtimeInputConfig while keeping official languageCodes: []
         EXPECT_TRUE(JsonValue::parse(
             buildGeminiLiveSetupJson("gemini-transcribe-live-1", true, true, "", "Wolfram, Ruliad"), gDedMin));
         EXPECT_TRUE(!gDedMin.get("setup").get("inputAudioTranscription").has("customVocabulary"));
+        EXPECT_TRUE(!gDedMin.get("setup").has("realtimeInputConfig"));
         EXPECT_TRUE(gDedMin.get("setup").get("inputAudioTranscription").get("languageCodes").isArray());
 
         // Native-audio fallback retains slidingWindow compression, sessionResumption, and 600ms VAD
@@ -3188,10 +3190,11 @@ void testRealtimeStreamingCaptionPipeline() {
                 "\xE8\xBF\x99\xE5\xAE\xB6\xE9\x93\xB6\xE8\xA1\x8C\xE5\xBD\x93\xE6\x97\xB6\xE5\xB7\xB2\xE7\xBB\x8F\xE5\x85\xB3\xE9\x97\xA8\xE4\xBA\x86";
             EXPECT_TRUE(conciseRec.updateSegmentTranslation(segId, verboseDraft, /*isFinal=*/false, 1100, /*allowShorter=*/true));
 
-            // Utterance grows & shifts sense -> visible translation stays on screen, action carries NO poisoning `<draft>`!
+            // Utterance grows -> passes existing `<draft>` for smooth continuity while keeping visible text steady,
+            // and mid-SSE sense-shift partial ramp-up still holds until the completed concise translation arrives!
             EXPECT_TRUE(conciseRec.applyRealtimeInterim("The bank was closed to boats", 1400, true, cActs));
             EXPECT_EQ(cActs.size(), static_cast<size_t>(1));
-            EXPECT_TRUE(cActs[0].existingTranslation.empty());
+            EXPECT_EQ(cActs[0].existingTranslation, verboseDraft);
             EXPECT_EQ(conciseRec.segments()[0].translation, verboseDraft);
 
             // Mid-SSE 2-char partial ramp-up ("河岸") holds `verboseDraft` steady, then completed concise 8-char
@@ -4767,6 +4770,211 @@ void testRealtimeStreamingCaptionPipeline() {
             EXPECT_EQ(rec.segments()[0].original, std::string("First speaker finishes cleanly."));
             EXPECT_EQ(rec.segments()[1].original, std::string("Second speaker starts overlapping smoothly."));
             EXPECT_TRUE(!rec.segments()[0].streaming && !rec.segments()[1].streaming);
+        }
+    }
+
+    // 37) Gemini Live Translate (`gemini-4-live-translate`) native simultaneous adapter,
+    //     Gemini Transcribe native AAD VAD setup, and `<draft>` continuity preservation in `applyTurnUpdate`
+    {
+        // A) BCP-47 target language mapper (English, Chinese, endonyms, BCP-47) & setup payloads
+        EXPECT_EQ(mapTargetLanguageToBcp47("Simplified Chinese"), std::string("zh-CN"));
+        EXPECT_EQ(mapTargetLanguageToBcp47("Traditional Chinese"), std::string("zh-TW"));
+        EXPECT_EQ(mapTargetLanguageToBcp47("Japanese"), std::string("ja"));
+        EXPECT_EQ(mapTargetLanguageToBcp47("\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E"), std::string("ja"));
+        EXPECT_EQ(mapTargetLanguageToBcp47("\xED\x95\x9C\xEA\xB5\xAD\xEC\x96\xB4"), std::string("ko"));
+        EXPECT_EQ(mapTargetLanguageToBcp47("Espa\xC3\xB1ol"), std::string("es"));
+        EXPECT_EQ(mapTargetLanguageToBcp47("T\xC3\xBCrk\xC3\xA7" "e"), std::string("tr"));
+        EXPECT_EQ(mapTargetLanguageToBcp47("English"), std::string("en"));
+        EXPECT_EQ(mapTargetLanguageToBcp47("pt-BR"), std::string("pt-BR"));
+        EXPECT_TRUE(mapTargetLanguageToBcp47("Elvish Klingon Dialect").empty());
+
+        const std::string trSetup = buildGeminiLiveSetupJson(
+            "gemini-transcribe-live-1", /*isDedicatedTranscribe=*/true, /*minimalSetup=*/false,
+            {}, "Sergniaz, Abyss", {});
+        EXPECT_TRUE(trSetup.find("automaticActivityDetection") != std::string::npos);
+        EXPECT_TRUE(trSetup.find("END_SENSITIVITY_HIGH") != std::string::npos);
+        EXPECT_TRUE(trSetup.find("500") != std::string::npos);
+
+        const std::string ltSetup = buildGeminiLiveTranslateSetupJson(
+            "gemini-4-live-translate", "zh-CN", /*minimalSetup=*/false,
+            "resump-handle-9", "Sergniaz, Abyss",
+            "Context: Genshin cutscene. Glossary (use these exact translations when heard): Sergniaz=\xE7\x91\x9F\xE6\xA0\xBC\xE5\xB0\xBC\xE4\xBA\x9A\xE5\x85\xB9");
+        EXPECT_TRUE(ltSetup.find("models/gemini-4-live-translate") != std::string::npos);
+        EXPECT_TRUE(ltSetup.find("\"AUDIO\"") != std::string::npos);
+        EXPECT_TRUE(ltSetup.find("\"targetLanguageCode\":\"zh-CN\"") != std::string::npos);
+        EXPECT_TRUE(ltSetup.find("\"echoTargetLanguage\":false") != std::string::npos);
+        EXPECT_TRUE(ltSetup.find("outputAudioTranscription") != std::string::npos);
+        EXPECT_TRUE(ltSetup.find("systemInstruction") != std::string::npos);
+        EXPECT_TRUE(ltSetup.find("Context: Genshin cutscene.") != std::string::npos);
+        EXPECT_TRUE(ltSetup.find("Domain glossary") == std::string::npos); // structured context not double-prefixed
+        EXPECT_TRUE(ltSetup.find("resump-handle-9") != std::string::npos);
+        EXPECT_TRUE(ltSetup.find("contextWindowCompression") != std::string::npos);
+        EXPECT_TRUE(ltSetup.find("slidingWindow") != std::string::npos);
+
+        // Zero-allocation fast-path skip for 24kHz audio-only `modelTurn` frames
+        {
+            GeminiLiveServerEvent audioEv;
+            const std::string bigAudioFrame =
+                "{\"serverContent\":{\"modelTurn\":{\"parts\":[{\"inlineData\":{\"mimeType\":\"audio/pcm;rate=24000\",\"data\":\"" +
+                std::string(16000, 'A') + "\"}}]}}}";
+            EXPECT_TRUE(parseGeminiLiveServerMessage(bigAudioFrame, audioEv));
+            EXPECT_TRUE(audioEv.hasModelOutput && !audioEv.hasInputTransObj && !audioEv.hasOutputTransObj &&
+                        audioEv.finalText.empty() && audioEv.outputTransText.empty());
+        }
+
+        // Sealing an open native-translation turn (Pause / Source-switch) MUST emit ZERO external REST actions!
+        {
+            CaptionReconciler natRec;
+            std::vector<RealtimeSegmentAction> nActs;
+            CaptionTurnUpdate liveNat;
+            liveNat.turnId = 42;
+            liveNat.fullText = "As you think,";
+            liveNat.isFinal = false;
+            liveNat.hasNativeTranslation = true;
+            liveNat.nativeTranslation = "\xE6\xAD\xA3\xE5\xA6\x82\xE4\xBD\xA0\xE6\x89\x80\xE6\x83\xB3\xEF\xBC\x8C";
+            natRec.applyTurnUpdate(liveNat, 1000, true, nActs);
+            EXPECT_EQ(nActs.size(), static_cast<size_t>(0));
+            const auto sealedNat = natRec.sealOpenRealtimeTurn(1200, true);
+            EXPECT_EQ(sealedNat.size(), static_cast<size_t>(0));
+            EXPECT_EQ(natRec.segments().size(), static_cast<size_t>(1));
+            if (natRec.segments().size() == 1) {
+                EXPECT_TRUE(!natRec.segments()[0].streaming);
+                EXPECT_EQ(natRec.segments()[0].translation, liveNat.nativeTranslation);
+            }
+        }
+
+        // B) `<draft>` continuity bug fix in `CaptionReconciler::applyTurnUpdate` for 2-stage adapters
+        {
+            CaptionReconciler draftRec;
+            std::vector<RealtimeSegmentAction> dActs;
+            draftRec.applyTurnUpdate(CaptionTurnUpdate{ 1, "", "As you think, from the moment", false }, 1000, true, dActs);
+            EXPECT_EQ(draftRec.segments().size(), static_cast<size_t>(1));
+            const uint64_t sid = draftRec.segments()[0].id;
+            EXPECT_TRUE(draftRec.updateSegmentTranslation(
+                sid, "\xE6\xAD\xA3\xE5\xA6\x82\xE4\xBD\xA0\xE6\x89\x80\xE6\x83\xB3\xEF\xBC\x8C\xE4\xBB\x8E\xE9\x82\xA3\xE4\xB8\x80\xE5\x88\xBB\xE8\xB5\xB7",
+                false, 1100));
+            draftRec.applyTurnUpdate(
+                CaptionTurnUpdate{ 1, "As you think,", "As you think, from the moment Sergniaz raised the banner.", true },
+                1400, true, dActs);
+            EXPECT_EQ(dActs.size(), static_cast<size_t>(1));
+            if (!dActs.empty()) {
+                EXPECT_EQ(dActs[0].existingTranslation,
+                          std::string("\xE6\xAD\xA3\xE5\xA6\x82\xE4\xBD\xA0\xE6\x89\x80\xE6\x83\xB3\xEF\xBC\x8C\xE4\xBB\x8E\xE9\x82\xA3\xE4\xB8\x80\xE5\x88\xBB\xE8\xB5\xB7"));
+            }
+        }
+
+        // C) Real loopback WebSocket test of `GeminiLiveTranslate`:
+        //    - Streams append-only English `inputTranscription` + Chinese `outputTranscription`
+        //    - Strips internal `[catch-up>` pacing tokens cleanly
+        //    - Synchronizes a 2-to-1 fused sentence ("Wait. Look." -> "等等，看。") with ZERO off-by-1 drift
+        //    - Streams same-language Chinese (`zh-Hans`, no outputTranscription) -> marks `sameLanguage`
+        //    - Produces ZERO external REST translation actions!
+        {
+            GeminiLiveServerEvent ctrlEv;
+            EXPECT_TRUE(parseGeminiLiveServerMessage(
+                "{\"serverContent\":{\"inputTranscription\":{\"text\":\" never stopped [catch-up>\",\"languageCode\":\"en\"}}}",
+                ctrlEv));
+            EXPECT_EQ(trimAscii(ctrlEv.finalText), std::string("never stopped"));
+        }
+        LoopbackMockWsServer ltSrv;
+        std::string observedSetup;
+        std::mutex srvMu;
+        EXPECT_TRUE(ltSrv.start([&](const LoopbackMockWsServer::ClientConn& cc) {
+            uint8_t op = 0;
+            std::string msg;
+            if (!cc.recvMsg(op, msg)) return;
+            {
+                std::lock_guard<std::mutex> lk(srvMu);
+                observedSetup = msg;
+            }
+            cc.sendText("{\"setupComplete\":{}}");
+            bool sent = false;
+            while (cc.recvMsg(op, msg)) {
+                if (op != 1) continue;
+                if (!sent && msg.find("realtimeInput") != std::string::npos) {
+                    sent = true;
+                    cc.sendText("{\"serverContent\":{\"inputTranscription\":{\"text\":\"You think?\",\"languageCode\":\"en\"}}}");
+                    platform::sleepMs(20);
+                    cc.sendText("{\"serverContent\":{\"outputTranscription\":{\"text\":\"\xE4\xBD\xA0\xE8\xA7\x89\xE5\xBE\x97\xE5\x91\xA2\xEF\xBC\x9F\",\"languageCode\":\"zh-CN\"}}}");
+                    platform::sleepMs(25);
+                    cc.sendText("{\"serverContent\":{\"inputTranscription\":{\"text\":\" As you think,\",\"languageCode\":\"en\"}}}");
+                    platform::sleepMs(20);
+                    cc.sendText("{\"serverContent\":{\"outputTranscription\":{\"text\":\"\xE6\xAD\xA3\xE5\xA6\x82\xE4\xBD\xA0\xE6\x89\x80\xE6\x83\xB3\xEF\xBC\x8C\",\"languageCode\":\"zh-CN\"}}}");
+                    platform::sleepMs(20);
+                    cc.sendText("{\"serverContent\":{\"inputTranscription\":{\"text\":\" protect the world. [catch-up>\",\"languageCode\":\"en\"}}}");
+                    platform::sleepMs(20);
+                    cc.sendText("{\"serverContent\":{\"outputTranscription\":{\"text\":\"\xE4\xBF\x9D\xE6\x8A\xA4\xE4\xB8\x96\xE7\x95\x8C\xE3\x80\x82\",\"languageCode\":\"zh-CN\"}}}");
+                    platform::sleepMs(25);
+                    // Orphan late `outputTranscription` when `liveTransInAccum_` is empty MUST be ignored (zero pollution!)
+                    cc.sendText("{\"serverContent\":{\"outputTranscription\":{\"text\":\"\xE5\xAD\xA4\xE7\xAB\x8B\xE5\xB0\xBE\xE5\xB7\xB4\xE3\x80\x82\",\"languageCode\":\"zh-CN\"}}}");
+                    platform::sleepMs(20);
+                    // 2-to-1 fused sentence ("Wait. Look." -> "等等，看。") must commit cleanly without shifting subsequent rows!
+                    cc.sendText("{\"serverContent\":{\"inputTranscription\":{\"text\":\"Wait. Look.\",\"languageCode\":\"en\"}}}");
+                    platform::sleepMs(20);
+                    cc.sendText("{\"serverContent\":{\"outputTranscription\":{\"text\":\"\xE7\xAD\x89\xE7\xAD\x89\xEF\xBC\x8C\xE7\x9C\x8B\xE3\x80\x82\",\"languageCode\":\"zh-CN\"}}}");
+                    platform::sleepMs(25);
+                    // Same-language Chinese sentence (echoTargetLanguage=false -> no outputTranscription!)
+                    cc.sendText("{\"serverContent\":{\"inputTranscription\":{\"text\":\"\xE4\xBB\x8A\xE5\xA4\xA9\xE5\xA4\xA9\xE6\xB0\x94\xE4\xB8\x8D\xE9\x94\x99\xE3\x80\x82\",\"languageCode\":\"zh-Hans\"}}}");
+                }
+            }
+        }));
+
+        std::mutex mu;
+        std::condition_variable cv;
+        CaptionReconciler ltRec;
+        size_t externalTransActions = 0;
+
+        RealtimeCaptionSession rt;
+        RealtimeSessionConfig rcfg;
+        rcfg.kind = RealtimeStreamKind::GeminiLiveTranslate;
+        rcfg.endpoint = "http://127.0.0.1:" + std::to_string(ltSrv.port());
+        rcfg.apiKey = "test-key";
+        rcfg.targetLanguageCode = "zh-CN";
+        rcfg.initialGlossaryHint = "Sergniaz=\xE7\x91\x9F\xE6\xA0\xBC\xE5\xB0\xBC\xE4\xBA\x9A\xE5\x85\xB9";
+
+        RealtimeCaptionCallbacks rcbs;
+        rcbs.onTurnUpdate = [&](const CaptionTurnUpdate& upd) {
+            std::lock_guard<std::mutex> lk(mu);
+            std::vector<RealtimeSegmentAction> acts;
+            ltRec.applyTurnUpdate(upd, platform::monotonicMs(), /*expectTranslation=*/true, acts);
+            externalTransActions += acts.size();
+            cv.notify_all();
+        };
+
+        rt.start(rcfg, std::move(rcbs));
+        for (int i = 0; i < 80 && !rt.isConnected(); ++i) platform::sleepMs(15);
+        EXPECT_TRUE(rt.isConnected());
+
+        auto sp200 = makeTestSpeechPcm16(200);
+        rt.pushPcm16(sp200.data(), sp200.size());
+        {
+            std::unique_lock<std::mutex> lk(mu);
+            cv.wait_for(lk, std::chrono::seconds(4), [&]() {
+                return ltRec.segments().size() >= 4 && !ltRec.segments().back().streaming;
+            });
+        }
+        rt.stop();
+        ltSrv.stop();
+
+        EXPECT_TRUE(observedSetup.find("models/gemini-4-live-translate") != std::string::npos);
+        EXPECT_EQ(externalTransActions, static_cast<size_t>(0)); // Zero external REST translation jobs!
+        EXPECT_EQ(ltRec.segments().size(), static_cast<size_t>(4));
+        if (ltRec.segments().size() == 4) {
+            EXPECT_EQ(ltRec.segments()[0].original, std::string("You think?"));
+            EXPECT_EQ(ltRec.segments()[0].translation, std::string("\xE4\xBD\xA0\xE8\xA7\x89\xE5\xBE\x97\xE5\x91\xA2\xEF\xBC\x9F"));
+            EXPECT_TRUE(!ltRec.segments()[0].streaming && !ltRec.segments()[0].sameLanguage);
+
+            EXPECT_EQ(ltRec.segments()[1].original, std::string("As you think, protect the world."));
+            EXPECT_EQ(ltRec.segments()[1].translation, std::string("\xE6\xAD\xA3\xE5\xA6\x82\xE4\xBD\xA0\xE6\x89\x80\xE6\x83\xB3\xEF\xBC\x8C\xE4\xBF\x9D\xE6\x8A\xA4\xE4\xB8\x96\xE7\x95\x8C\xE3\x80\x82"));
+            EXPECT_TRUE(!ltRec.segments()[1].streaming && !ltRec.segments()[1].sameLanguage);
+
+            EXPECT_EQ(ltRec.segments()[2].original, std::string("Wait. Look."));
+            EXPECT_EQ(ltRec.segments()[2].translation, std::string("\xE7\xAD\x89\xE7\xAD\x89\xEF\xBC\x8C\xE7\x9C\x8B\xE3\x80\x82"));
+            EXPECT_TRUE(!ltRec.segments()[2].streaming && !ltRec.segments()[2].sameLanguage);
+
+            EXPECT_EQ(ltRec.segments()[3].original, std::string("\xE4\xBB\x8A\xE5\xA4\xA9\xE5\xA4\xA9\xE6\xB0\x94\xE4\xB8\x8D\xE9\x94\x99\xE3\x80\x82"));
+            EXPECT_TRUE(ltRec.segments()[3].translation.empty());
+            EXPECT_TRUE(!ltRec.segments()[3].streaming && ltRec.segments()[3].sameLanguage);
         }
     }
 }

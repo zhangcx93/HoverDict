@@ -20,6 +20,18 @@ bool routeSupportsTranslation(CaptionDisplayMode mode, bool routeResolved, const
     return !routeResolved || (!route.translateEndpoint.empty() && !route.translateModel.empty());
 }
 
+std::string buildLiveTranslateContextInstruction(const CaptionSessionContext& ctx) {
+    std::string out;
+    if (!ctx.topic.empty()) {
+        out += "Context: " + ctx.topic + ".";
+    }
+    if (!ctx.glossary.empty()) {
+        if (!out.empty()) out += " ";
+        out += "Glossary (use these exact translations when heard): " + ctx.glossary;
+    }
+    return out;
+}
+
 } // namespace
 
 CaptionOrchestrator::CaptionOrchestrator() {
@@ -214,7 +226,8 @@ void CaptionOrchestrator::pushRealtimeContext(const CaptionSessionContext& ctx) 
     // non-listed language (e.g. a Spanish speaker in a Chinese vlog) into the locked language!
     // Guide hearing accuracy across ALL languages cleanly via rich `customVocabulary` instead.
     if (isGemini) {
-        realtimeSession_.updateSessionContext(ctx.formatForCloudVocabulary(), {});
+        realtimeSession_.updateSessionContext(
+            ctx.formatForCloudVocabulary(), {}, buildLiveTranslateContextInstruction(ctx));
     } else {
         realtimeSession_.updateSessionContext(ctx.formatForAsrPrompt(), {});
     }
@@ -354,6 +367,9 @@ void CaptionOrchestrator::handleTurnUpdate(uint64_t gen, const CaptionTurnUpdate
     if (!stateMutated) return;
 
     notifyUpdated();
+    if (update.hasNativeTranslation && update.isFinal) {
+        contextAccumulator_.notifyFinalizedSegment(gen);
+    }
     if (!actions.empty()) {
         submitTranslationActions(gen, cfg, route, mode, actions);
     }
@@ -577,6 +593,10 @@ void CaptionOrchestrator::setDisplayMode(CaptionDisplayMode mode, const AppConfi
     } else if (!backfill.empty()) {
         submitTranslationActions(gen, cfgSnap, routeSnap, mode, backfill);
     }
+    if (isAct && routeSnap.kind == CaptionRouteKind::RealtimeGeminiLive &&
+        (prev == CaptionDisplayMode::OriginalOnly) != (mode == CaptionDisplayMode::OriginalOnly)) {
+        signalCtrlWorker();
+    }
     notifyUpdated();
 }
 
@@ -645,7 +665,7 @@ void CaptionOrchestrator::updateConfig(const AppConfig& cfg) {
     if (isAct && targetLangChanged && !setDisplayModeWillBackfill && !backfill.empty() && routeReadySnap) {
         submitTranslationActions(gen, cfg, routeSnap, wantMode, backfill);
     }
-    if (isAct && aiChanged) {
+    if (isAct && (aiChanged || (targetLangChanged && routeSnap.kind == CaptionRouteKind::RealtimeGeminiLive))) {
         signalCtrlWorker();
     }
     if ((aiChanged || targetLangChanged || srcLangsChanged || uiLangChanged) && !srcChanged && !modeChanged) {
@@ -790,8 +810,24 @@ void CaptionOrchestrator::ctrlWorkerLoop() {
             }
 
             const bool wantRealtime = !forcedFallback && isRealtimeRouteKind(route.kind);
+            const auto curDispMode = static_cast<CaptionDisplayMode>(displayMode_.load(std::memory_order_acquire));
+            const std::string targetBcp47 = (wantRealtime && route.kind == CaptionRouteKind::RealtimeGeminiLive &&
+                                             curDispMode != CaptionDisplayMode::OriginalOnly)
+                ? mapTargetLanguageToBcp47(cfg.targetLanguage)
+                : std::string{};
+            const bool wantGeminiLiveTranslate = (wantRealtime && route.kind == CaptionRouteKind::RealtimeGeminiLive &&
+                                                  curDispMode != CaptionDisplayMode::OriginalOnly &&
+                                                  !targetBcp47.empty());
+            const RealtimeStreamKind wantRtKind = !wantRealtime
+                ? RealtimeStreamKind::None
+                : (wantGeminiLiveTranslate
+                       ? RealtimeStreamKind::GeminiLiveTranslate
+                       : (route.kind == CaptionRouteKind::RealtimeGeminiLive
+                              ? RealtimeStreamKind::GeminiLiveTranscribe
+                              : RealtimeStreamKind::OpenAiRealtimeTranscribe));
             const std::string wantRtSig = wantRealtime
-                ? (std::to_string(static_cast<int>(route.kind)) + "|" + route.primaryEndpoint + "|" + route.primaryApiKey)
+                ? (std::to_string(static_cast<int>(wantRtKind)) + "|" + targetBcp47 + "|" +
+                   route.primaryEndpoint + "|" + route.primaryApiKey)
                 : std::string{};
 
             if (wantRealtime && active_.load(std::memory_order_acquire) &&
@@ -801,15 +837,18 @@ void CaptionOrchestrator::ctrlWorkerLoop() {
                         useRealtimeWs_.store(false, std::memory_order_release);
                         realtimeSession_.stop();
                         rtRunning = false;
+                        handleRealtimeSessionBoundary(gen);
                     }
                     const CaptionSessionContext initCtx = contextAccumulator_.currentContext();
                     RealtimeSessionConfig rcfg;
-                    rcfg.kind = (route.kind == CaptionRouteKind::RealtimeGeminiLive)
-                        ? RealtimeStreamKind::GeminiLiveTranscribe
-                        : RealtimeStreamKind::OpenAiRealtimeTranscribe;
+                    rcfg.kind = wantRtKind;
                     rcfg.endpoint = route.primaryEndpoint;
                     rcfg.apiKey = route.primaryApiKey;
-                    if (rcfg.kind == RealtimeStreamKind::GeminiLiveTranscribe) {
+                    if (rcfg.kind == RealtimeStreamKind::GeminiLiveTranslate) {
+                        rcfg.targetLanguageCode = targetBcp47;
+                        rcfg.initialPromptHint = initCtx.formatForCloudVocabulary();
+                        rcfg.initialGlossaryHint = buildLiveTranslateContextInstruction(initCtx);
+                    } else if (rcfg.kind == RealtimeStreamKind::GeminiLiveTranscribe) {
                         rcfg.initialPromptHint = initCtx.formatForCloudVocabulary();
                     } else {
                         rcfg.initialPromptHint = initCtx.formatForAsrPrompt();

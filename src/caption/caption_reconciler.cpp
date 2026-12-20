@@ -668,6 +668,7 @@ void CaptionReconciler::clear() {
     lastActivityMs_ = 0;
     openTurnId_ = 0;
     syntheticTurnSeq_ = 0;
+    openTurnHasNativeTranslation_ = false;
     openTurnSegIds_.clear();
     openTurnSegFinalized_.clear();
 }

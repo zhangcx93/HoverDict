@@ -21,19 +21,35 @@ namespace hoverdict {
 enum class RealtimeStreamKind : uint8_t {
     None = 0,
     GeminiLiveTranscribe,
+    GeminiLiveTranslate,
     OpenAiRealtimeTranscribe
 };
+
+enum class GeminiLiveWireMode : uint8_t {
+    DedicatedTranscribe = 0,
+    NativeAudioFallback = 1,
+    LiveTranslate = 2
+};
+
+inline bool isGeminiRealtimeKind(RealtimeStreamKind k) {
+    return k == RealtimeStreamKind::GeminiLiveTranscribe ||
+           k == RealtimeStreamKind::GeminiLiveTranslate;
+}
 
 struct RealtimeSessionConfig {
     RealtimeStreamKind kind = RealtimeStreamKind::None;
     std::string endpoint; // User's configured HTTP/HTTPS endpoint (e.g. https://generativelanguage.googleapis.com/v1beta)
     std::string apiKey;
-    // Optional explicit model override (empty = latest provider default: gemini-transcribe-live-1 / gpt-live-transcribe)
+    // Optional explicit model override (empty = latest provider default: gemini-transcribe-live-1 / gemini-4-live-translate / gpt-live-transcribe)
     std::string modelOverride;
     // Optional canonical vocabulary bias prompt for ASR backends that support it
     std::string initialPromptHint;
     // Optional BCP-47 spoken language hints for cloud live ASR (empty = automatic language detection)
     std::vector<std::string> initialLanguageCodes;
+    // Target BCP-47 language code for native simultaneous translation (e.g. "zh-CN", "ja", "en")
+    std::string targetLanguageCode;
+    // Optional domain glossary hint (`Term=译名; ...`) injected into `gemini-4-live-translate` systemInstruction
+    std::string initialGlossaryHint;
     // Optional session-hygiene overrides (0 = production defaults; overridden in deterministic unit tests).
     uint64_t freshRolloverSoftAudioMs = 0; // Default 95,000 ms total streamed audio before pre-warming fresh socket
     uint64_t freshRolloverHardAudioMs = 0; // Default 125,000 ms hard total streamed audio ceiling before cutover
@@ -63,8 +79,13 @@ struct GeminiLiveServerEvent {
     bool interrupted = false;
     bool inputFinished = false;
     bool hasModelOutput = false;
+    bool hasInputTransObj = false;
+    bool hasOutputTransObj = false;
     std::string interimText;
     std::string finalText;
+    std::string inputLanguageCode;
+    std::string outputTransText;
+    std::string outputLanguageCode;
     std::string resumptionHandle;
     bool resumptionValid = false;
     std::string goAwayTimeLeft;
@@ -82,12 +103,22 @@ struct OpenAiRealtimeServerEvent {
 std::string buildGeminiLiveWsUrl(const std::string& endpoint, const std::string& apiKey);
 std::string buildOpenAiRealtimeWsUrl(const std::string& endpoint);
 
+// Maps HoverDict display target language names (e.g. "Simplified Chinese", "Japanese") or BCP-47 tags
+// to Google's `translationConfig.targetLanguageCode` BCP-47 string (empty if unrecognized custom language).
+std::string mapTargetLanguageToBcp47(const std::string& targetLang);
+
 std::string buildGeminiLiveSetupJson(const std::string& modelName,
                                      bool isDedicatedTranscribe,
                                      bool minimalSetup,
                                      const std::string& resumptionHandle = {},
                                      const std::string& promptHint = {},
                                      const std::vector<std::string>& languageCodes = {});
+std::string buildGeminiLiveTranslateSetupJson(const std::string& modelName,
+                                              const std::string& targetLanguageCode,
+                                              bool minimalSetup,
+                                              const std::string& resumptionHandle = {},
+                                              const std::string& promptHint = {},
+                                              const std::string& glossaryHint = {});
 std::string buildGeminiLiveAudioChunkJson(const int16_t* pcm16Mono16k, size_t sampleCount);
 std::string buildGeminiLiveAudioStreamEndJson();
 bool parseGeminiLiveServerMessage(const std::string& jsonText, GeminiLiveServerEvent& out);
@@ -142,9 +173,10 @@ public:
     // without disconnecting; pre-warms a clean standby socket on Gemini Live while preserving language hints).
     void updatePromptHint(const std::string& promptHint);
 
-    // Updates both ASR vocabulary bias and BCP-47 spoken language hints atomically mid-session.
+    // Updates both ASR vocabulary bias, BCP-47 spoken language hints, and optional glossary hint mid-session.
     void updateSessionContext(const std::string& promptHint,
-                              const std::vector<std::string>& languageCodes);
+                              const std::vector<std::string>& languageCodes,
+                              const std::string& glossaryHint = {});
 
     // Suspends or resumes streaming cleanly: pausing closes the active WebSocket, clears stale
     // audio queues & resumption handles, and sleeps at 0% CPU; resuming opens a fresh low-latency socket.
@@ -184,14 +216,15 @@ private:
                          int setupTier,
                          const std::string& resumptionHandle,
                          std::string& outModelName,
-                         bool& outIsDedicatedTranscribe,
+                         GeminiLiveWireMode& outWireMode,
                          bool& outUseManualCommit,
                          std::string& outError,
                          bool& outPermanentModelReject);
     void handleIncomingJson(const std::shared_ptr<WsConnState>& connState,
                             const std::string& jsonText,
-                            bool isDedicatedTranscribe);
+                            GeminiLiveWireMode wireMode);
     void flushFallbackAccumIfNeeded(bool force);
+    void flushLiveTranslateAccumIfNeeded(bool force);
     void resetPerConnectionParserState();
     void emitTurnUpdate(const CaptionTurnUpdate& update);
 
@@ -216,6 +249,7 @@ private:
     mutable std::mutex metaMu_;
     std::string activeModelName_;
     std::string promptHint_;
+    std::string glossaryHint_;
     std::vector<std::string> languageCodes_;
 
     // Audio ingress gate state (protected by audioMu_)
@@ -253,6 +287,12 @@ private:
     std::string activeOpenAiItemId_;
     std::string lastEmittedInterim_;
     bool hadInterimInOpenTurn_ = false;
+    // Append-only simultaneous translate accumulators for `gemini-4-live-translate`
+    std::string liveTransInAccum_;
+    std::string liveTransOutAccum_;
+    std::string liveTransLastInLang_;
+    uint64_t liveTransTurnId_ = 0;
+    uint64_t liveTransLastUpdateMs_ = 0;
 
     std::thread worker_;
 };

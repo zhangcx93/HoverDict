@@ -60,13 +60,13 @@ bool RealtimeCaptionSession::connectAndSetup(platform::WebSocketClient& ws,
                                              int setupTier,
                                              const std::string& resumptionHandle,
                                              std::string& outModelName,
-                                             bool& outIsDedicatedTranscribe,
+                                             GeminiLiveWireMode& outWireMode,
                                              bool& outUseManualCommit,
                                              std::string& outError,
                                              bool& outPermanentModelReject) {
     outError.clear();
     outPermanentModelReject = false;
-    outIsDedicatedTranscribe = true;
+    outWireMode = GeminiLiveWireMode::DedicatedTranscribe;
     outUseManualCommit = false;
     if (!connState) {
         outError = "Internal connection state unavailable";
@@ -77,41 +77,69 @@ bool RealtimeCaptionSession::connectAndSetup(platform::WebSocketClient& ws,
     wsOpts.connectTimeoutMs = 7000;
 
     std::string curPromptHint;
+    std::string curGlossaryHint;
     std::vector<std::string> curLanguageCodes;
     {
         std::lock_guard<std::mutex> mlk(metaMu_);
         curPromptHint = promptHint_;
+        curGlossaryHint = glossaryHint_;
         curLanguageCodes = languageCodes_;
     }
 
     std::string setupJson;
-    if (cfg_.kind == RealtimeStreamKind::GeminiLiveTranscribe) {
+    if (cfg_.kind == RealtimeStreamKind::GeminiLiveTranslate) {
+        wsOpts.url = buildGeminiLiveWsUrl(cfg_.endpoint, cfg_.apiKey);
+        const bool customOverride = !trimAscii(cfg_.modelOverride).empty();
+        if (setupTier == 0 || setupTier == 1) {
+            outModelName = customOverride ? trimAscii(cfg_.modelOverride) : "gemini-4-live-translate";
+            outWireMode = GeminiLiveWireMode::LiveTranslate;
+            setupJson = buildGeminiLiveTranslateSetupJson(
+                outModelName, cfg_.targetLanguageCode, /*minimalSetup=*/(setupTier == 1),
+                resumptionHandle, curPromptHint, curGlossaryHint);
+        } else if (setupTier == 2 || setupTier == 3) {
+            // Seamless automatic fallback to dedicated 2-stage transcribe if live-translate is rejected
+            outModelName = "gemini-transcribe-live-1";
+            outWireMode = GeminiLiveWireMode::DedicatedTranscribe;
+            setupJson = buildGeminiLiveSetupJson(
+                outModelName, /*isDedicatedTranscribe=*/true, /*minimalSetup=*/(setupTier == 3),
+                resumptionHandle, curPromptHint, curLanguageCodes);
+        } else {
+            outModelName = "gemini-2.5-flash-native-audio-preview-12-2025";
+            outWireMode = GeminiLiveWireMode::NativeAudioFallback;
+            setupJson = buildGeminiLiveSetupJson(
+                outModelName, /*isDedicatedTranscribe=*/false, /*minimalSetup=*/true,
+                resumptionHandle, curPromptHint, curLanguageCodes);
+        }
+    } else if (cfg_.kind == RealtimeStreamKind::GeminiLiveTranscribe) {
         wsOpts.url = buildGeminiLiveWsUrl(cfg_.endpoint, cfg_.apiKey);
         const bool customOverride = !trimAscii(cfg_.modelOverride).empty();
         bool minimalSetup = false;
         if (setupTier == 0) {
             outModelName = customOverride ? trimAscii(cfg_.modelOverride) : "gemini-transcribe-live-1";
-            outIsDedicatedTranscribe = (toLowerAscii(outModelName).find("transcribe") != std::string::npos);
+            outWireMode = (toLowerAscii(outModelName).find("transcribe") != std::string::npos)
+                ? GeminiLiveWireMode::DedicatedTranscribe : GeminiLiveWireMode::NativeAudioFallback;
             minimalSetup = false;
         } else if (setupTier == 1) {
             outModelName = customOverride ? trimAscii(cfg_.modelOverride) : "gemini-transcribe-live-1";
-            outIsDedicatedTranscribe = (toLowerAscii(outModelName).find("transcribe") != std::string::npos);
+            outWireMode = (toLowerAscii(outModelName).find("transcribe") != std::string::npos)
+                ? GeminiLiveWireMode::DedicatedTranscribe : GeminiLiveWireMode::NativeAudioFallback;
             minimalSetup = true;
         } else if (setupTier == 2) {
             outModelName = "gemini-3.5-transcribe-live";
-            outIsDedicatedTranscribe = true;
+            outWireMode = GeminiLiveWireMode::DedicatedTranscribe;
             minimalSetup = true;
         } else if (setupTier == 3) {
             outModelName = "gemini-2.5-flash-native-audio-preview-12-2025";
-            outIsDedicatedTranscribe = false;
+            outWireMode = GeminiLiveWireMode::NativeAudioFallback;
             minimalSetup = false;
         } else {
             outModelName = "gemini-2.5-flash-native-audio-preview-12-2025";
-            outIsDedicatedTranscribe = false;
+            outWireMode = GeminiLiveWireMode::NativeAudioFallback;
             minimalSetup = true;
         }
-        setupJson = buildGeminiLiveSetupJson(outModelName, outIsDedicatedTranscribe, minimalSetup,
-                                             resumptionHandle, curPromptHint, curLanguageCodes);
+        setupJson = buildGeminiLiveSetupJson(outModelName,
+                                             outWireMode == GeminiLiveWireMode::DedicatedTranscribe,
+                                             minimalSetup, resumptionHandle, curPromptHint, curLanguageCodes);
     } else {
         wsOpts.url = buildOpenAiRealtimeWsUrl(cfg_.endpoint);
         if (!trimAscii(cfg_.apiKey).empty()) {
@@ -139,15 +167,15 @@ bool RealtimeCaptionSession::connectAndSetup(platform::WebSocketClient& ws,
         connState->wakeLoop.store(false, std::memory_order_release);
     }
 
-    const bool dedicatedFlag = outIsDedicatedTranscribe;
+    const GeminiLiveWireMode wireModeFlag = outWireMode;
     platform::WebSocketCallbacks wsCbs;
-    wsCbs.onTextMessage = [this, connState, dedicatedFlag](const std::string& txt) {
-        handleIncomingJson(connState, txt, dedicatedFlag);
+    wsCbs.onTextMessage = [this, connState, wireModeFlag](const std::string& txt) {
+        handleIncomingJson(connState, txt, wireModeFlag);
     };
-    wsCbs.onBinaryMessage = [this, connState, dedicatedFlag](const uint8_t* data, size_t len) {
+    wsCbs.onBinaryMessage = [this, connState, wireModeFlag](const uint8_t* data, size_t len) {
         if (!data || len == 0) return;
         std::string utf8(reinterpret_cast<const char*>(data), len);
-        handleIncomingJson(connState, utf8, dedicatedFlag);
+        handleIncomingJson(connState, utf8, wireModeFlag);
     };
     wsCbs.onClosed = [this, connState](uint16_t code, const std::string& reason) {
         {
@@ -220,7 +248,7 @@ bool RealtimeCaptionSession::connectAndSetup(platform::WebSocketClient& ws,
 }
 
 void RealtimeCaptionSession::runLoop() {
-    const int maxTiers = (cfg_.kind == RealtimeStreamKind::GeminiLiveTranscribe) ? 5 : 2;
+    const int maxTiers = isGeminiRealtimeKind(cfg_.kind) ? 5 : 2;
     const uint64_t softFreshRolloverMs = (cfg_.freshRolloverSoftAudioMs > 0) ? cfg_.freshRolloverSoftAudioMs : 95000ULL;
     const uint64_t hardFreshRolloverMs = std::max(softFreshRolloverMs + 400ULL,
         (cfg_.freshRolloverHardAudioMs > 0) ? cfg_.freshRolloverHardAudioMs : 125000ULL);
@@ -247,10 +275,11 @@ void RealtimeCaptionSession::runLoop() {
         std::shared_ptr<WsConnState> connState;
         std::string modelName;
         std::string appliedPromptHint;
+        std::string appliedGlossaryHint;
         std::vector<std::string> appliedLanguageCodes;
         uint64_t appliedPromptSeq = 0;
         int appliedTier = 0;
-        bool isDedicated = true;
+        GeminiLiveWireMode wireMode = GeminiLiveWireMode::DedicatedTranscribe;
         bool useManualCommit = false;
         uint64_t readyAtMs = 0;
         bool started = false;
@@ -273,6 +302,7 @@ void RealtimeCaptionSession::runLoop() {
             if (ws) { ws->close(); ws.reset(); }
             connState.reset();
             appliedPromptHint.clear();
+            appliedGlossaryHint.clear();
             appliedLanguageCodes.clear();
             appliedPromptSeq = 0;
             appliedTier = 0;
@@ -344,7 +374,7 @@ void RealtimeCaptionSession::runLoop() {
         }
 
         std::string modelName;
-        bool isDedicatedTranscribe = true;
+        GeminiLiveWireMode wireMode = GeminiLiveWireMode::DedicatedTranscribe;
         bool useManualCommit = false;
         std::string connectErr;
         bool connectedOk = false;
@@ -357,10 +387,12 @@ void RealtimeCaptionSession::runLoop() {
         }
         uint64_t activePromptSeq = promptHintSeq_.load(std::memory_order_acquire);
         std::string activePromptHint;
+        std::string activeGlossaryHint;
         std::vector<std::string> activeLanguageCodes;
         {
             std::lock_guard<std::mutex> mlk(metaMu_);
             activePromptHint = promptHint_;
+            activeGlossaryHint = glossaryHint_;
             activeLanguageCodes = languageCodes_;
         }
 
@@ -372,7 +404,7 @@ void RealtimeCaptionSession::runLoop() {
             std::string useHandle = (tier == preferredTier) ? savedHandle : std::string{};
             if (!useHandle.empty()) {
                 if (connectAndSetup(*activeWs, activeState, tier, useHandle, modelName,
-                                    isDedicatedTranscribe, useManualCommit, connectErr, permReject)) {
+                                    wireMode, useManualCommit, connectErr, permReject)) {
                     preferredTier = tier;
                     connectedOk = true;
                     everEstablished = true;
@@ -397,7 +429,7 @@ void RealtimeCaptionSession::runLoop() {
                 permReject = false;
             }
             if (connectAndSetup(*activeWs, activeState, tier, {}, modelName,
-                                isDedicatedTranscribe, useManualCommit, connectErr, permReject)) {
+                                wireMode, useManualCommit, connectErr, permReject)) {
                 preferredTier = tier;
                 connectedOk = true;
                 everEstablished = true;
@@ -500,28 +532,30 @@ void RealtimeCaptionSession::runLoop() {
             {
                 std::lock_guard<std::mutex> mlk(metaMu_);
                 standby.appliedPromptHint = promptHint_;
+                standby.appliedGlossaryHint = glossaryHint_;
                 standby.appliedLanguageCodes = languageCodes_;
             }
             standby.thr = std::thread([this, &standby, tierSnap]() {
                 std::string err;
                 bool perm = false;
                 bool ok = connectAndSetup(*standby.ws, standby.connState, tierSnap, /*resumptionHandle=*/{},
-                                          standby.modelName, standby.isDedicated, standby.useManualCommit,
+                                          standby.modelName, standby.wireMode, standby.useManualCommit,
                                           err, perm);
                 if (!ok) {
                     logWarn("RealtimeCaption: standby prewarm tier " + std::to_string(tierSnap) +
                             " failed: " + err);
-                    if (perm && tierSnap == 0 && cfg_.kind == RealtimeStreamKind::GeminiLiveTranscribe &&
+                    if (perm && tierSnap == 0 && isGeminiRealtimeKind(cfg_.kind) &&
                         !stopRequested_.load(std::memory_order_acquire) &&
                         !paused_.load(std::memory_order_acquire)) {
                         std::string err2;
                         bool perm2 = false;
                         ok = connectAndSetup(*standby.ws, standby.connState, /*setupTier=*/1, /*resumptionHandle=*/{},
-                                             standby.modelName, standby.isDedicated, standby.useManualCommit,
+                                             standby.modelName, standby.wireMode, standby.useManualCommit,
                                              err2, perm2);
                         if (ok) {
                             standby.appliedTier = 1;
                             standby.appliedPromptHint.clear();
+                            standby.appliedGlossaryHint.clear();
                             standby.appliedLanguageCodes.clear();
                             logInfo("RealtimeCaption: standby fell back cleanly to tier 1 minimal setup");
                         } else {
@@ -552,24 +586,33 @@ void RealtimeCaptionSession::runLoop() {
 
             // Drain any in-flight utterance cleanly with `audioStreamEnd: true` before closing old socket;
             // incoming audio continues buffering safely in `sendQueue_` (5.0s cap) for the already-open fresh socket.
-            if (flushOldBeforeSwap && hasUncommittedAudio && cfg_.kind == RealtimeStreamKind::GeminiLiveTranscribe) {
+            if (flushOldBeforeSwap && hasUncommittedAudio && isGeminiRealtimeKind(cfg_.kind)) {
                 const uint64_t preSeq = serverFinalSeq_.load(std::memory_order_acquire);
+                const uint64_t preRx = lastServerRxMs_.load(std::memory_order_acquire);
                 std::string flushErr;
                 if (activeWs->sendText(buildGeminiLiveAudioStreamEndJson(), flushErr)) {
-                    const uint64_t waitEnd = platform::monotonicMs() + 2000ULL;
+                    const uint64_t maxWait = (wireMode == GeminiLiveWireMode::LiveTranslate) ? 900ULL : 2000ULL;
+                    const uint64_t waitEnd = platform::monotonicMs() + maxWait;
                     while (!stopRequested_.load(std::memory_order_acquire) &&
                            !paused_.load(std::memory_order_acquire) &&
                            !activeState->wakeLoop.load(std::memory_order_acquire) &&
                            serverFinalSeq_.load(std::memory_order_acquire) == preSeq &&
                            platform::monotonicMs() < waitEnd) {
+                        if (wireMode == GeminiLiveWireMode::LiveTranslate) {
+                            const uint64_t curRxNow = lastServerRxMs_.load(std::memory_order_acquire);
+                            if (curRxNow > preRx && platform::monotonicMs() >= curRxNow + 300ULL) {
+                                break;
+                            }
+                        }
                         platform::sleepMs(20);
                     }
                 }
             }
 
             activeState->routingActive.store(false, std::memory_order_release);
-            if (!isDedicatedTranscribe && !paused_.load(std::memory_order_acquire)) {
-                flushFallbackAccumIfNeeded(/*force=*/true);
+            if (!paused_.load(std::memory_order_acquire)) {
+                if (wireMode == GeminiLiveWireMode::NativeAudioFallback) flushFallbackAccumIfNeeded(/*force=*/true);
+                else if (wireMode == GeminiLiveWireMode::LiveTranslate) flushLiveTranslateAccumIfNeeded(/*force=*/true);
             }
             activeWs->close();
             if (cbs_.onSessionBoundary && !stopRequested_.load(std::memory_order_acquire) &&
@@ -583,11 +626,13 @@ void RealtimeCaptionSession::runLoop() {
             modelName = standby.modelName;
             preferredTier = standby.appliedTier;
             activePromptHint = standby.appliedPromptHint;
+            activeGlossaryHint = standby.appliedGlossaryHint;
             activeLanguageCodes = standby.appliedLanguageCodes;
             activePromptSeq = standby.appliedPromptSeq;
-            isDedicatedTranscribe = standby.isDedicated;
+            wireMode = standby.wireMode;
             useManualCommit = standby.useManualCommit;
             standby.appliedPromptHint.clear();
+            standby.appliedGlossaryHint.clear();
             standby.appliedLanguageCodes.clear();
             standby.appliedPromptSeq = 0;
             standby.appliedTier = 0;
@@ -667,7 +712,7 @@ void RealtimeCaptionSession::runLoop() {
             // Transport stall watchdog: if continuous audible speech yields zero transcripts for >= stallWatchdogMs,
             // nudge once with `audioStreamEnd: true`, then rotate cleanly to a fresh connection.
             if (!needReconnect && activeAudioSinceServerRxMs >= stallPokeMs && !stallPokeSent &&
-                cfg_.kind == RealtimeStreamKind::GeminiLiveTranscribe) {
+                isGeminiRealtimeKind(cfg_.kind)) {
                 std::string pokeErr;
                 if (activeWs->sendText(buildGeminiLiveAudioStreamEndJson(), pokeErr)) {
                     stallPokeSent = true;
@@ -686,37 +731,45 @@ void RealtimeCaptionSession::runLoop() {
                 clearHandleOnExit = true;
             }
 
-            // Seamless pre-warmed fresh socket rotation for `gemini-transcribe-live-1`:
-            // 1) Rotates cleanly onto a fresh socket before the empirically observed ~144s server-side
-            //    audio-offset degradation window.
-            // 2) Also pre-warms cleanly when `CaptionContextAccumulator` discovers a new non-empty
-            //    domain `customVocabulary` (e.g. initial visual/speech warmup or tab switch), swapping ONLY
-            //    at a natural pause so live utterances are never interrupted.
-            if (!needReconnect && cfg_.kind == RealtimeStreamKind::GeminiLiveTranscribe &&
-                isDedicatedTranscribe) {
-                const bool needAudioRollover = (totalAudioSentMs >= softFreshRolloverMs);
+            // Seamless pre-warmed fresh socket rotation:
+            // 1) For `gemini-transcribe-live-1` ONLY: rotates cleanly onto a fresh socket before the
+            //    empirically observed ~144s server-side `audioOffset` degradation window (`gemini-4-live-translate`
+            //    supports 60-minute continuous streaming natively and does NOT need 95s churn).
+            // 2) For both `DedicatedTranscribe` and `LiveTranslate`: pre-warms cleanly when
+            //    `CaptionContextAccumulator` discovers a new topic/glossary/`customVocabulary`, swapping
+            //    ONLY at a natural pause so live utterances are never interrupted.
+            if (!needReconnect && isGeminiRealtimeKind(cfg_.kind) &&
+                wireMode != GeminiLiveWireMode::NativeAudioFallback) {
+                const bool needAudioRollover =
+                    (wireMode == GeminiLiveWireMode::DedicatedTranscribe) && (totalAudioSentMs >= softFreshRolloverMs);
                 bool needContextRefresh = false;
                 if (!needAudioRollover && preferredTier == 0 &&
                     promptHintSeq_.load(std::memory_order_acquire) != activePromptSeq) {
                     std::string latestHint;
+                    std::string latestGlossary;
                     std::vector<std::string> latestLangs;
                     {
                         std::lock_guard<std::mutex> mlk(metaMu_);
                         latestHint = promptHint_;
+                        latestGlossary = glossaryHint_;
                         latestLangs = languageCodes_;
                     }
                     const bool hintDiff = !latestHint.empty() && latestHint != activePromptHint;
+                    const bool glossDiff = (wireMode == GeminiLiveWireMode::LiveTranslate) &&
+                                           !latestGlossary.empty() && latestGlossary != activeGlossaryHint;
                     const bool langDiff = (latestLangs != activeLanguageCodes);
-                    if (hintDiff || langDiff) {
+                    if (hintDiff || glossDiff || langDiff) {
                         const uint64_t ageMs = (now >= sessionStartMs) ? (now - sessionStartMs) : 0;
-                        const bool firstVocabDiscovery = hintDiff && activePromptHint.empty();
+                        const bool firstVocabDiscovery = (hintDiff && activePromptHint.empty()) ||
+                                                         (glossDiff && activeGlossaryHint.empty());
                         const bool firstLangDiscovery = langDiff && activeLanguageCodes.empty() && !latestLangs.empty();
                         const bool initialReady = (firstVocabDiscovery || firstLangDiscovery) &&
                                                   (ageMs >= vocabInitialDelayMs);
                         const bool langChangedReady = langDiff && (ageMs >= langSwitchMinAgeMs);
-                        const bool vocabCooledDown = hintDiff && !activePromptHint.empty() &&
-                                                     (ageMs >= vocabRefreshMinAgeMs) &&
-                                                     isMajorVocabularyShift(activePromptHint, latestHint);
+                        const bool vocabCooledDown = ((hintDiff && !activePromptHint.empty() &&
+                                                       isMajorVocabularyShift(activePromptHint, latestHint)) ||
+                                                      (glossDiff && !activeGlossaryHint.empty())) &&
+                                                     (ageMs >= vocabRefreshMinAgeMs);
                         needContextRefresh = initialReady || langChangedReady || vocabCooledDown;
                     }
                 }
@@ -771,12 +824,18 @@ void RealtimeCaptionSession::runLoop() {
                 }
             }
 
-            // Proactive 8.5-minute wall-clock rollover ceiling before Gemini's 10-minute connection cap
+            // Proactive wall-clock rollover ceiling:
+            // - `gemini-4-live-translate` supports 60m continuous streaming (GoAway at ~57m) -> 50m/54m ceiling.
+            // - `gemini-transcribe-live-1` / native-audio -> 8.5m/9.25m ceiling before 10m connection cap.
+            const uint64_t softWallRolloverMs =
+                (wireMode == GeminiLiveWireMode::LiveTranslate) ? 3000000ULL : 510000ULL;
+            const uint64_t hardWallRolloverMs =
+                (wireMode == GeminiLiveWireMode::LiveTranslate) ? 3240000ULL : 555000ULL;
             if (!needReconnect &&
-                cfg_.kind == RealtimeStreamKind::GeminiLiveTranscribe &&
-                now - sessionStartMs >= 510000ULL &&
-                (!hearingSpeech_.load(std::memory_order_acquire) || now - sessionStartMs >= 555000ULL)) {
-                logInfo("RealtimeCaption: proactive 8.5m session rollover");
+                isGeminiRealtimeKind(cfg_.kind) &&
+                now - sessionStartMs >= softWallRolloverMs &&
+                (!hearingSpeech_.load(std::memory_order_acquire) || now - sessionStartMs >= hardWallRolloverMs)) {
+                logInfo("RealtimeCaption: proactive session wall-clock rollover");
                 needReconnect = true;
                 plannedRolloverOrSleep = true;
                 clearHandleOnExit = true;
@@ -793,8 +852,10 @@ void RealtimeCaptionSession::runLoop() {
                 }
             }
 
-            if (!isDedicatedTranscribe) {
+            if (wireMode == GeminiLiveWireMode::NativeAudioFallback) {
                 flushFallbackAccumIfNeeded(/*force=*/false);
+            } else if (wireMode == GeminiLiveWireMode::LiveTranslate) {
+                flushLiveTranslateAccumIfNeeded(/*force=*/false);
             }
 
             if (needReconnect || needIdleSleep) break;
@@ -804,7 +865,8 @@ void RealtimeCaptionSession::runLoop() {
             {
                 std::unique_lock<std::mutex> qlk(queueMu_);
                 if (sendQueue_.empty()) {
-                    const int waitMs = (!hearingSpeech_.load(std::memory_order_acquire) && isDedicatedTranscribe)
+                    const int waitMs = (!hearingSpeech_.load(std::memory_order_acquire) &&
+                                        wireMode == GeminiLiveWireMode::DedicatedTranscribe)
                         ? 200
                         : 40;
                     queueCv_.wait_for(qlk, std::chrono::milliseconds(waitMs), [&]() {
@@ -826,7 +888,7 @@ void RealtimeCaptionSession::runLoop() {
             std::string frameJson;
             if (item.kind == OutboundItem::Kind::AudioPcm16k) {
                 if (item.pcm.empty()) continue;
-                if (cfg_.kind == RealtimeStreamKind::GeminiLiveTranscribe) {
+                if (isGeminiRealtimeKind(cfg_.kind)) {
                     frameJson = buildGeminiLiveAudioChunkJson(item.pcm.data(), item.pcm.size());
                 } else {
                     up24k.process(item.pcm.data(), item.pcm.size(), pcm24kBuf);
@@ -840,7 +902,7 @@ void RealtimeCaptionSession::runLoop() {
                     continue;
                 }
             } else {
-                if (cfg_.kind == RealtimeStreamKind::GeminiLiveTranscribe) {
+                if (isGeminiRealtimeKind(cfg_.kind)) {
                     frameJson = buildGeminiLiveAudioStreamEndJson();
                 } else {
                     up24k.flushTail(pcm24kBuf);
@@ -880,7 +942,13 @@ void RealtimeCaptionSession::runLoop() {
         standby.reset(connMu_, standbyConn_);
         activeState->routingActive.store(false, std::memory_order_release);
         const bool isPaused = paused_.load(std::memory_order_acquire);
-        if (!isPaused && !clearHandleOnExit) flushFallbackAccumIfNeeded(/*force=*/true);
+        if (!isPaused) {
+            if (wireMode == GeminiLiveWireMode::LiveTranslate) {
+                flushLiveTranslateAccumIfNeeded(/*force=*/true);
+            } else if (!clearHandleOnExit && wireMode == GeminiLiveWireMode::NativeAudioFallback) {
+                flushFallbackAccumIfNeeded(/*force=*/true);
+            }
+        }
         connected_.store(false, std::memory_order_release);
         activeWs->close();
         {

@@ -22,7 +22,7 @@ std::string buildFastCaptionTranslateSystemPrompt(const std::string& destLang,
     // Keep `draftRule` and `sameRule` unconditional so the `system` prompt stays 100% byte-identical
     // across `live` (no `<draft>`) and `final` (with `<draft>`) requests, keeping local LLM KV-cache hot!
     static constexpr const char* kDraftRule =
-        "- If <draft> is given, preserve its opening wording when accurate, but freely revise it if the full sentence or <scene>/<ctx> reveals a mishearing or better domain term.\n";
+        "- If <draft> is given, it is ALREADY visible on screen to the reader: for <text status=\"live\">, keep <draft>'s opening wording verbatim and smoothly append only the translation of the newly spoken words (revise earlier words ONLY if the spoken source words themselves changed meaning); for <text status=\"final\">, keep the opening consistent unless the completed sentence or <scene>/<ctx> reveals an actual mishearing or broken phrasing.\n";
     const std::string draftRule(kDraftRule);
     const std::string statusRule =
         "- <text status=\"live\"> is an unfinished mid-sentence spoken fragment: translate ONLY the words spoken so far without inventing closures or adding a trailing period (unless <text> itself ends with . ? ! \xE3\x80\x82 \xEF\xBC\x9F \xEF\xBC\x81). <text status=\"final\"> is a finalized utterance: translate cleanly with natural punctuation.\n";
