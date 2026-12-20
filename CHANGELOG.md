@@ -3,6 +3,13 @@
 All notable changes to HoverDict are documented here.
 This file is automatically synchronized from `changelogs/releases.json` (which powers the in-app 13-language What's New view).
 
+## v1.4.0 (2026-12-20)
+
+- Upgraded Gemini Live Caption bilingual and translation-only modes to native Gemini Live Translate (gemini-4-live-translate) over a single 60-minute WebSocket: simultaneous append-only transcription and translation (~180–380 ms lag, zero repeated translation rewrites), native same-language skipping, rich topic + glossary system instructions, zero-allocation audio-frame fast-path, session resumption & context compression, and automatic fallback to gemini-transcribe-live-1 with native 500 ms neural VAD
+- Redesigned the Live Caption streaming engine around canonical turn-level adapters and pure model-driven line breaking with anchored minimal-diff LCS in-place editing, live <draft> continuity for 2-stage translators, native monotonic prefix prefill for local Qwen3-ASR, and single-thread full-GPU offload cutting local ASR CPU usage by 34x while accelerating inference by 18%
+- Upgraded multilingual hover lookup and word alignment with a Win32 UIA selectable text picker, LLM-driven cross-script semantic word alignment, out-of-dictionary neighbor-word hijack protection, separated scene vs. cursor sentence scope with post-LLM cursor-line grounding, and refined contextual TTS language routing
+- Improved macOS WindowServer and Live Caption rendering efficiency (-31% WindowServer CPU over video by removing SCStream visual filtering, retained CoreAnimation layers on MacCaptionPanel, removal of redundant dynamic shadows and Card-mode behind-window blur) alongside macOS TTS, system dictionary, screen capture, and Accessibility cancellation hardening
+
 ## v1.3.0 (2026-12-19)
 
 - Added real-time streaming Live Caption & bilingual subtitles on Windows and macOS with dual-stream system + microphone audio capture, low-latency WebSocket ASR (Gemini Live with zero-drop pre-warmed session rotation & Local-Agreement stability confirmation, OpenAI Realtime, and Deepgram), visual/dialogue context sensing, backspace-retype auto-correction, LaTeX/Markdown normalization, frosted liquid-glass hover overlay, direct hover word lookup inside captions, click-through lock, Retina vector toolbar icons, and VSync-paced drag/resize
