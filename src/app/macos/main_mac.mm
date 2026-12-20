@@ -552,9 +552,9 @@ public:
         handleManagedLlamaCrashIfNeeded();
     }
 
-    void onWorkspaceAppOrSpaceChanged() {
+    void onWorkspaceAppOrSpaceChanged(bool invalidateCapture) {
         statusMenu_.hide();
-        capture_.invalidate();
+        if (invalidateCapture) capture_.invalidate();
         hotkeys_.resetKeyState();
     }
 
@@ -1011,11 +1011,11 @@ static NSImage* buildMenuBarTemplateIcon() {
                      name:NSWorkspaceDidWakeNotification
                    object:nil];
     [wsCenter addObserver:self
-                 selector:@selector(onWorkspaceAppOrSpaceChanged:)
+                 selector:@selector(onWorkspaceAppActivated:)
                      name:NSWorkspaceDidActivateApplicationNotification
                    object:nil];
     [wsCenter addObserver:self
-                 selector:@selector(onWorkspaceAppOrSpaceChanged:)
+                 selector:@selector(onWorkspaceSpaceChanged:)
                      name:NSWorkspaceActiveSpaceDidChangeNotification
                    object:nil];
     [[NSNotificationCenter defaultCenter]
@@ -1183,9 +1183,15 @@ static NSImage* buildMenuBarTemplateIcon() {
     if (self.controller) self.controller->onDisplayOrWakeChanged();
 }
 
-- (void)onWorkspaceAppOrSpaceChanged:(NSNotification*)notification {
+- (void)onWorkspaceAppActivated:(NSNotification*)notification {
+    NSRunningApplication* app = notification.userInfo[NSWorkspaceApplicationKey];
+    const bool isSelf = (app != nil && app.processIdentifier == getpid());
+    if (self.controller) self.controller->onWorkspaceAppOrSpaceChanged(isSelf);
+}
+
+- (void)onWorkspaceSpaceChanged:(NSNotification*)notification {
     (void)notification;
-    if (self.controller) self.controller->onWorkspaceAppOrSpaceChanged();
+    if (self.controller) self.controller->onWorkspaceAppOrSpaceChanged(true);
 }
 
 - (void)onStatusItemClicked:(id)sender {

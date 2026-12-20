@@ -54,7 +54,7 @@ struct ChatCallRequest {
     const char* audioFormatTag = nullptr;
     bool preferLowThinking = false;
     bool allowHedge = true;
-    std::string assistantPrefix; // Optional native assistant prefill (e.g. Qwen3-ASR `language <Lang><asr_text><prefix>`)
+    std::string assistantPrefix = {}; // Optional native assistant prefill (e.g. Qwen3-ASR `language <Lang><asr_text><prefix>`)
     bool includeEmptySystemPrompt = false; // Emit `{"role":"system","content":""}` even when `systemPrompt` is empty
 };
 

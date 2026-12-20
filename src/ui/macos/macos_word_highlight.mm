@@ -207,10 +207,12 @@ struct MacWordHighlightPresenter::Impl {
         }
         const float elapsedMs = static_cast<float>((CACurrentMediaTime() - animStartSec) * 1000.0);
         float t = std::clamp(elapsedMs / std::max(16.0f, animDurationMs), 0.0f, 1.0f);
+        bool needsRedraw = false;
         if (phase == Phase::FadingIn) {
             float e = easeOutCubic(t);
             sweepProgress = e;
             alpha = std::min(1.0f, 0.15f + 0.85f * e);
+            needsRedraw = true;
             if (t >= 1.0f) {
                 sweepProgress = 1.0f;
                 alpha = 1.0f;
@@ -225,7 +227,7 @@ struct MacWordHighlightPresenter::Impl {
             }
         }
         if (window) window.alphaValue = alpha;
-        if (view) [view setNeedsDisplay:YES];
+        if (needsRedraw && view) [view setNeedsDisplay:YES];
         ensureTimer();
     }
 
@@ -262,7 +264,8 @@ struct MacWordHighlightPresenter::Impl {
         }
 
         // 2) Chisel-tip highlighter body with horizontal & vertical ink density gradients
-        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        static CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        if (!cs) { CGContextRestoreGState(ctx); return; }
         {
             CGContextSaveGState(ctx);
             CGContextAddPath(ctx, bodyPath);
@@ -315,7 +318,6 @@ struct MacWordHighlightPresenter::Impl {
             CGContextRestoreGState(ctx);
         }
 
-        CGColorSpaceRelease(cs);
         CGContextRestoreGState(ctx);
     }
 };

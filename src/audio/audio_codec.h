@@ -24,6 +24,8 @@ struct StreamingResampler16k {
     uint32_t filterRate = 0;
     float b0 = 1.0f, b1 = 0.0f, b2 = 0.0f, a1 = 0.0f, a2 = 0.0f;
     float z1 = 0.0f, z2 = 0.0f;
+    std::vector<float> monoScratch;
+    std::vector<float> int16Scratch;
 
     void reset() {
         srcPhase = 0.0;
@@ -31,6 +33,8 @@ struct StreamingResampler16k {
         hasPrev = false;
         filterRate = 0;
         z1 = z2 = 0.0f;
+        monoScratch.clear();
+        int16Scratch.clear();
     }
 
     void processFloat(const float* interleaved,

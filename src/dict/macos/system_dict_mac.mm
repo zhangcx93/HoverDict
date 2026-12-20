@@ -100,10 +100,27 @@ bool dcsHasProbeWord(DCSDictionaryRef dict, NSString* probe) {
     return nonEmpty;
 }
 
+struct DictScriptClass {
+    bool hasLatin = false;
+    bool hasCjk = false;
+};
+
+std::unordered_map<std::string, DictScriptClass>& dictScriptClassCache() {
+    static std::unordered_map<std::string, DictScriptClass> cache;
+    return cache;
+}
+
 class MacSystemDictReader final : public IDictReader {
 public:
     explicit MacSystemDictReader(std::string accent)
-        : name_("macOS Dictionary"), accent_(std::move(accent)) {}
+        : name_("macOS Dictionary"), accent_(std::move(accent)) {
+        // Pre-warm active OS dictionary enumeration & script classification off the lookup
+        // hot path (DictManager::loadFromPaths runs on the background dict-loading worker).
+        @autoreleasepool {
+            std::lock_guard<std::mutex> lock(dcsMutex());
+            refreshActiveLocked(platform::monotonicMs());
+        }
+    }
 
     ~MacSystemDictReader() override {
         std::lock_guard<std::mutex> lock(dcsMutex());
@@ -286,10 +303,19 @@ private:
                 CachedActiveDict item;
                 item.dict = dict;
                 item.displayName = resolveDictDisplayName(api, dict);
-                // Classify each OS dictionary once per refresh so English lookups skip pure-CJK
-                // dictionaries and CJK lookups skip pure-Latin dictionaries (100% lossless).
-                item.hasLatin = dcsHasProbeWord(dict, @"hello") || dcsHasProbeWord(dict, @"the");
-                item.hasCjk = dcsHasProbeWord(dict, @"中国") || dcsHasProbeWord(dict, @"的");
+                // Classify each OS dictionary once per process (cached by display name) so English
+                // lookups skip pure-CJK dictionaries and CJK lookups skip pure-Latin dictionaries
+                // without re-running synchronous DCS probes on every 30s TTL refresh.
+                auto& clsCache = dictScriptClassCache();
+                auto clsIt = clsCache.find(item.displayName);
+                if (clsIt != clsCache.end()) {
+                    item.hasLatin = clsIt->second.hasLatin;
+                    item.hasCjk = clsIt->second.hasCjk;
+                } else {
+                    item.hasLatin = dcsHasProbeWord(dict, @"hello") || dcsHasProbeWord(dict, @"the");
+                    item.hasCjk = dcsHasProbeWord(dict, @"中国") || dcsHasProbeWord(dict, @"的");
+                    clsCache[item.displayName] = { item.hasLatin, item.hasCjk };
+                }
                 sig += item.displayName;
                 sig.push_back('\n');
                 freshDicts.push_back(std::move(item));

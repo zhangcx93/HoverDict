@@ -225,11 +225,12 @@ void RealtimeCaptionSession::pushPcm16(const int16_t* samples, size_t count) {
         std::lock_guard<std::mutex> alk(audioMu_);
         chunkAccum_.insert(chunkAccum_.end(), samples, samples + count);
 
-        while (chunkAccum_.size() >= kChunkSamples100Ms) {
-            std::vector<int16_t> chunk(chunkAccum_.begin(),
-                                       chunkAccum_.begin() + static_cast<std::ptrdiff_t>(kChunkSamples100Ms));
-            chunkAccum_.erase(chunkAccum_.begin(),
-                              chunkAccum_.begin() + static_cast<std::ptrdiff_t>(kChunkSamples100Ms));
+        size_t consumed = 0;
+        while (chunkAccum_.size() - consumed >= kChunkSamples100Ms) {
+            std::vector<int16_t> chunk(
+                chunkAccum_.begin() + static_cast<std::ptrdiff_t>(consumed),
+                chunkAccum_.begin() + static_cast<std::ptrdiff_t>(consumed + kChunkSamples100Ms));
+            consumed += kChunkSamples100Ms;
 
             int32_t peak = 0;
             double sumSq = 0.0;
@@ -293,17 +294,22 @@ void RealtimeCaptionSession::pushPcm16(const int16_t* samples, size_t count) {
                     // - Multi-word utterances: 600ms silence avoids chopping 300-400ms mid-sentence comma pauses.
                     // - Long monologues: require >= 300ms breath pause after 11s (>= 200ms after 17.5s, >= 100ms
                     //   after 22s) so 100ms stop-consonant closures (/p/, /t/, /k/) NEVER slice words in half.
+                    const uint32_t fullPauseChunks = (activeChunksSinceCommit_ <= 12u) ? 4u : 6u;
+                    const bool saveForPreRoll = (silentChunksSinceVoice_ >= fullPauseChunks);
                     OutboundItem it;
                     it.kind = OutboundItem::Kind::AudioPcm16k;
-                    it.pcm = chunk;
+                    if (saveForPreRoll) {
+                        it.pcm = chunk;
+                    } else {
+                        it.pcm = std::move(chunk);
+                    }
                     it.isAudible = false;
                     toPush.push_back(std::move(it));
-                    const uint32_t fullPauseChunks = (activeChunksSinceCommit_ <= 12u) ? 4u : 6u;
                     const bool monologueBreathCommit =
                         (activeChunksSinceCommit_ >= 110u && silentChunksSinceVoice_ >= 3u) ||
                         (activeChunksSinceCommit_ >= 175u && silentChunksSinceVoice_ >= 2u) ||
                         (activeChunksSinceCommit_ >= 220u && silentChunksSinceVoice_ >= 1u);
-                    if (silentChunksSinceVoice_ >= fullPauseChunks) {
+                    if (saveForPreRoll) {
                         if (activeChunksSinceCommit_ >= 1) {
                             OutboundItem fl;
                             fl.kind = OutboundItem::Kind::FlushEnd;
@@ -343,6 +349,14 @@ void RealtimeCaptionSession::pushPcm16(const int16_t* samples, size_t count) {
             } else {
                 preRoll_.push_back(std::move(chunk));
                 while (preRoll_.size() > kPreRollChunks) preRoll_.pop_front();
+            }
+        }
+        if (consumed > 0) {
+            if (consumed >= chunkAccum_.size()) {
+                chunkAccum_.clear();
+            } else {
+                chunkAccum_.erase(chunkAccum_.begin(),
+                                  chunkAccum_.begin() + static_cast<std::ptrdiff_t>(consumed));
             }
         }
         nowHearing = streamAwake_ && (silentChunksSinceVoice_ <= 3);

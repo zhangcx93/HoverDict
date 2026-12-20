@@ -134,23 +134,19 @@ RectI tightenWordRectToInk(const CapturedImage& img, const RectI& wordRect, int 
 
 CGImageRef createCgImageFromBgraBand(const CapturedImage& img, int rowStart, int rowCount) {
     if (!img.valid() || rowStart < 0 || rowCount <= 0 || rowStart + rowCount > img.height) return nullptr;
-    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    static CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
     if (!cs) return nullptr;
     const size_t stride = static_cast<size_t>(img.width) * 4;
     const uint8_t* base = img.bgra.data() + static_cast<size_t>(rowStart) * stride;
     const size_t byteLen = static_cast<size_t>(rowCount) * stride;
     CGDataProviderRef provider = CGDataProviderCreateWithData(nullptr, base, byteLen, nullptr);
-    if (!provider) {
-        CGColorSpaceRelease(cs);
-        return nullptr;
-    }
+    if (!provider) return nullptr;
     CGBitmapInfo info = kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst;
     CGImageRef cg = CGImageCreate(
         static_cast<size_t>(img.width), static_cast<size_t>(rowCount),
         8, 32, stride, cs, info, provider,
         nullptr, false, kCGRenderingIntentDefault);
     CGDataProviderRelease(provider);
-    CGColorSpaceRelease(cs);
     return cg;
 }
 
@@ -231,7 +227,8 @@ NSArray<NSString*>* buildRecognitionLanguages(const OcrPickupOptions& opts) {
 std::vector<OcrLineBox> runVisionLines(const CapturedImage& img,
                                        const OcrPickupOptions& opts,
                                        bool useFastLevel,
-                                       int bandHalfHeightPt) {
+                                       int bandHalfHeightPt,
+                                       bool extractWordBoxes = true) {
     std::vector<OcrLineBox> lines;
     if (!img.valid()) return lines;
     if (opts.cancelFlag && opts.cancelFlag->load(std::memory_order_acquire)) return lines;
@@ -313,6 +310,11 @@ std::vector<OcrLineBox> runVisionLines(const CapturedImage& img,
             if (!lineUtf8) continue;
             line.text = std::string(lineUtf8);
             line.screenRect = visionNormBoxToScreenRect(obs.boundingBox, img.screenX, bandScreenY, roiW, roiH);
+
+            if (!extractWordBoxes) {
+                if (!trimAscii(line.text).empty()) lines.push_back(std::move(line));
+                continue;
+            }
 
             // Split line into word-level boxes (and per-character boxes for CJK/Kana runs so
             // sentence_extractor can perform exact compound grouping & tight word highlight boxes).
@@ -481,9 +483,11 @@ OcrHit VisionOcrEngine::recognizeAtCursor(const CapturedImage& img,
 std::string VisionOcrEngine::recognizeRegionText(const CapturedImage& img,
                                                  const OcrPickupOptions& opts) {
     const bool preferFast = areLanguagesFastOcrSupported(opts.sourceLanguages);
-    std::vector<OcrLineBox> lines = runVisionLines(img, opts, preferFast, /*bandHalfHeightPt=*/0);
+    std::vector<OcrLineBox> lines = runVisionLines(img, opts, preferFast, /*bandHalfHeightPt=*/0,
+                                                   /*extractWordBoxes=*/false);
     if (lines.empty() && preferFast && !(opts.cancelFlag && opts.cancelFlag->load(std::memory_order_acquire))) {
-        lines = runVisionLines(img, opts, /*useFastLevel=*/false, /*bandHalfHeightPt=*/0);
+        lines = runVisionLines(img, opts, /*useFastLevel=*/false, /*bandHalfHeightPt=*/0,
+                               /*extractWordBoxes=*/false);
     }
     std::string out;
     for (const auto& l : lines) {

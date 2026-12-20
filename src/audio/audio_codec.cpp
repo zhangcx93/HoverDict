@@ -98,7 +98,8 @@ void StreamingResampler16k::processFloat(const float* interleaved,
         filterRate = srcRate;
     }
 
-    std::vector<float> mono(frameCount);
+    monoScratch.resize(frameCount);
+    float* mono = monoScratch.data();
     for (size_t i = 0; i < frameCount; ++i) {
         float x = downmixFrameToMono(interleaved + i * channels, channels);
         if (srcRate > kCaptionSampleRate) {
@@ -150,11 +151,13 @@ void StreamingResampler16k::processInt16(const int16_t* interleaved,
         srcPhase = 0.0;
         return;
     }
-    std::vector<float> tmp(frameCount * channels);
-    for (size_t i = 0; i < frameCount * channels; ++i) {
+    const size_t total = frameCount * channels;
+    int16Scratch.resize(total);
+    float* tmp = int16Scratch.data();
+    for (size_t i = 0; i < total; ++i) {
         tmp[i] = static_cast<float>(interleaved[i]) / 32768.0f;
     }
-    processFloat(tmp.data(), frameCount, channels, srcRate, appendOutMono16k);
+    processFloat(tmp, frameCount, channels, srcRate, appendOutMono16k);
 }
 
 void StreamingResampler16k::processSilence(size_t frameCount,

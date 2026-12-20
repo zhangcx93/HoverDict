@@ -219,26 +219,21 @@ std::string buildGeminiLiveSetupJson(const std::string& modelName,
 std::string buildGeminiLiveAudioChunkJson(const int16_t* pcm16Mono16k, size_t sampleCount) {
     const uint8_t* raw = reinterpret_cast<const uint8_t*>(pcm16Mono16k);
     const size_t rawBytes = sampleCount * sizeof(int16_t);
-    std::string b64 = base64Encode(raw, rawBytes);
-
-    JsonValue audio = JsonValue::object();
-    audio["mimeType"] = "audio/pcm;rate=16000";
-    audio["data"] = std::move(b64);
-
-    JsonValue rtIn = JsonValue::object();
-    rtIn["audio"] = std::move(audio);
-
-    JsonValue root = JsonValue::object();
-    root["realtimeInput"] = std::move(rtIn);
-    return root.dump();
+    const std::string b64 = base64Encode(raw, rawBytes);
+    // Direct framing avoids 3 JsonValue map allocations and redundant escaping of RFC 4648 base64
+    // (10Hz hot path; byte-for-byte identical to JsonValue::dump() insertion order).
+    static constexpr const char kPrefix[] = "{\"realtimeInput\":{\"audio\":{\"mimeType\":\"audio/pcm;rate=16000\",\"data\":\"";
+    static constexpr const char kSuffix[] = "\"}}}";
+    std::string out;
+    out.reserve(sizeof(kPrefix) - 1 + b64.size() + sizeof(kSuffix) - 1);
+    out.append(kPrefix, sizeof(kPrefix) - 1);
+    out.append(b64);
+    out.append(kSuffix, sizeof(kSuffix) - 1);
+    return out;
 }
 
 std::string buildGeminiLiveAudioStreamEndJson() {
-    JsonValue rtIn = JsonValue::object();
-    rtIn["audioStreamEnd"] = true;
-    JsonValue root = JsonValue::object();
-    root["realtimeInput"] = std::move(rtIn);
-    return root.dump();
+    return "{\"realtimeInput\":{\"audioStreamEnd\":true}}";
 }
 
 bool parseGeminiLiveServerMessage(const std::string& jsonText, GeminiLiveServerEvent& out) {
@@ -321,16 +316,19 @@ std::string buildOpenAiRealtimeSetupJson(const std::string& modelName,
 std::string buildOpenAiRealtimeAudioAppendJson(const int16_t* pcm16Mono24k, size_t sampleCount) {
     const uint8_t* raw = reinterpret_cast<const uint8_t*>(pcm16Mono24k);
     const size_t rawBytes = sampleCount * sizeof(int16_t);
-    JsonValue root = JsonValue::object();
-    root["type"] = "input_audio_buffer.append";
-    root["audio"] = base64Encode(raw, rawBytes);
-    return root.dump();
+    const std::string b64 = base64Encode(raw, rawBytes);
+    static constexpr const char kPrefix[] = "{\"type\":\"input_audio_buffer.append\",\"audio\":\"";
+    static constexpr const char kSuffix[] = "\"}";
+    std::string out;
+    out.reserve(sizeof(kPrefix) - 1 + b64.size() + sizeof(kSuffix) - 1);
+    out.append(kPrefix, sizeof(kPrefix) - 1);
+    out.append(b64);
+    out.append(kSuffix, sizeof(kSuffix) - 1);
+    return out;
 }
 
 std::string buildOpenAiRealtimeAudioCommitJson() {
-    JsonValue root = JsonValue::object();
-    root["type"] = "input_audio_buffer.commit";
-    return root.dump();
+    return "{\"type\":\"input_audio_buffer.commit\"}";
 }
 
 bool parseOpenAiRealtimeServerMessage(const std::string& jsonText, OpenAiRealtimeServerEvent& out) {

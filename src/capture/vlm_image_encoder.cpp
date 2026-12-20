@@ -25,24 +25,49 @@ void resampleCropBgraInto(const CapturedImage& img, const RectI& crop,
 
     const double scaleX = static_cast<double>(dstW) / cropW;
     const double scaleY = static_cast<double>(dstH) / cropH;
+    struct BilinearXTap {
+        size_t off0;
+        size_t off1;
+        double w0;
+        double w1;
+    };
+    std::vector<BilinearXTap> xTaps(static_cast<size_t>(dstW));
+    for (int x = 0; x < dstW; ++x) {
+        const double sx = static_cast<double>(crop.left) + (x + 0.5) / scaleX - 0.5;
+        const int x0 = std::clamp(static_cast<int>(std::floor(sx)), crop.left, crop.right - 1);
+        const int x1 = std::min(crop.right - 1, x0 + 1);
+        const double fx = std::clamp(sx - x0, 0.0, 1.0);
+        xTaps[static_cast<size_t>(x)] = {
+            static_cast<size_t>(x0) * 4,
+            static_cast<size_t>(x1) * 4,
+            1.0 - fx,
+            fx
+        };
+    }
+
+    const size_t srcStride = static_cast<size_t>(img.width) * 4;
     for (int y = 0; y < dstH; ++y) {
-        double sy = static_cast<double>(crop.top) + (y + 0.5) / scaleY - 0.5;
-        int y0 = std::clamp(static_cast<int>(std::floor(sy)), crop.top, crop.bottom - 1);
-        int y1 = std::min(crop.bottom - 1, y0 + 1);
-        double fy = std::clamp(sy - y0, 0.0, 1.0);
+        const double sy = static_cast<double>(crop.top) + (y + 0.5) / scaleY - 0.5;
+        const int y0 = std::clamp(static_cast<int>(std::floor(sy)), crop.top, crop.bottom - 1);
+        const int y1 = std::min(crop.bottom - 1, y0 + 1);
+        const double fy = std::clamp(sy - y0, 0.0, 1.0);
+        const double fy0 = 1.0 - fy;
+        const uint8_t* sRow0 = img.bgra.data() + static_cast<size_t>(y0) * srcStride;
+        const uint8_t* sRow1 = img.bgra.data() + static_cast<size_t>(y1) * srcStride;
+        uint8_t* dRow = buf.data() + (static_cast<size_t>(dstY + y) * canvasW + dstX) * 4;
         for (int x = 0; x < dstW; ++x) {
-            double sx = static_cast<double>(crop.left) + (x + 0.5) / scaleX - 0.5;
-            int x0 = std::clamp(static_cast<int>(std::floor(sx)), crop.left, crop.right - 1);
-            int x1 = std::min(crop.right - 1, x0 + 1);
-            double fx = std::clamp(sx - x0, 0.0, 1.0);
-            const uint8_t* p00 = &img.bgra[(static_cast<size_t>(y0) * img.width + x0) * 4];
-            const uint8_t* p10 = &img.bgra[(static_cast<size_t>(y0) * img.width + x1) * 4];
-            const uint8_t* p01 = &img.bgra[(static_cast<size_t>(y1) * img.width + x0) * 4];
-            const uint8_t* p11 = &img.bgra[(static_cast<size_t>(y1) * img.width + x1) * 4];
-            uint8_t* dst = &buf[(static_cast<size_t>(dstY + y) * canvasW + (dstX + x)) * 4];
+            const auto& t = xTaps[static_cast<size_t>(x)];
+            const uint8_t* p00 = sRow0 + t.off0;
+            const uint8_t* p10 = sRow0 + t.off1;
+            const uint8_t* p01 = sRow1 + t.off0;
+            const uint8_t* p11 = sRow1 + t.off1;
+            const double w00 = t.w0 * fy0;
+            const double w10 = t.w1 * fy0;
+            const double w01 = t.w0 * fy;
+            const double w11 = t.w1 * fy;
+            uint8_t* dst = dRow + static_cast<size_t>(x) * 4;
             for (int c = 0; c < 3; ++c) {
-                double v = (1 - fx) * (1 - fy) * p00[c] + fx * (1 - fy) * p10[c] +
-                           (1 - fx) * fy * p01[c] + fx * fy * p11[c];
+                const double v = w00 * p00[c] + w10 * p10[c] + w01 * p01[c] + w11 * p11[c];
                 dst[c] = static_cast<uint8_t>(std::clamp(v, 0.0, 255.0));
             }
             dst[3] = 255;
@@ -73,7 +98,11 @@ void resampleCropCatmullRomInto(const CapturedImage& img, const RectI& crop,
     const double scaleX = static_cast<double>(dstW) / cropW;
     const double scaleY = static_cast<double>(dstH) / cropH;
 
-    std::vector<float> tmp(static_cast<size_t>(dstW) * cropH * 3);
+    struct CubicXTap {
+        size_t off[4];
+        double w[4];
+    };
+    std::vector<CubicXTap> xTaps(static_cast<size_t>(dstW));
     for (int x = 0; x < dstW; ++x) {
         const double sx = (x + 0.5) / scaleX - 0.5;
         const int ix0 = static_cast<int>(std::floor(sx)) - 1;
@@ -84,22 +113,31 @@ void resampleCropCatmullRomInto(const CapturedImage& img, const RectI& crop,
             wsum += ws[k];
         }
         const double invW = (wsum > 1e-9) ? (1.0 / wsum) : 1.0;
-        int cxs[4];
+        auto& tap = xTaps[static_cast<size_t>(x)];
         for (int k = 0; k < 4; ++k) {
-            cxs[k] = std::clamp(crop.left + std::clamp(ix0 + k, 0, cropW - 1), 0, img.width - 1);
-            ws[k] *= invW;
+            const int cx = std::clamp(crop.left + std::clamp(ix0 + k, 0, cropW - 1), 0, img.width - 1);
+            tap.off[k] = static_cast<size_t>(cx) * 4;
+            tap.w[k] = ws[k] * invW;
         }
-        for (int y = 0; y < cropH; ++y) {
-            const int sy = std::clamp(crop.top + y, 0, img.height - 1);
-            const uint8_t* row = img.bgra.data() + static_cast<size_t>(sy) * img.width * 4;
+    }
+
+    std::vector<float> tmp(static_cast<size_t>(dstW) * cropH * 3);
+    const size_t srcStride = static_cast<size_t>(img.width) * 4;
+    for (int y = 0; y < cropH; ++y) {
+        const int sy = std::clamp(crop.top + y, 0, img.height - 1);
+        const uint8_t* row = img.bgra.data() + static_cast<size_t>(sy) * srcStride;
+        float* tRow = tmp.data() + static_cast<size_t>(y) * dstW * 3;
+        for (int x = 0; x < dstW; ++x) {
+            const auto& tap = xTaps[static_cast<size_t>(x)];
             double c0 = 0.0, c1 = 0.0, c2 = 0.0;
             for (int k = 0; k < 4; ++k) {
-                const uint8_t* p = row + static_cast<size_t>(cxs[k]) * 4;
-                c0 += p[0] * ws[k];
-                c1 += p[1] * ws[k];
-                c2 += p[2] * ws[k];
+                const uint8_t* p = row + tap.off[k];
+                const double wk = tap.w[k];
+                c0 += p[0] * wk;
+                c1 += p[1] * wk;
+                c2 += p[2] * wk;
             }
-            float* tp = &tmp[(static_cast<size_t>(y) * dstW + x) * 3];
+            float* tp = tRow + static_cast<size_t>(x) * 3;
             tp[0] = static_cast<float>(c0);
             tp[1] = static_cast<float>(c1);
             tp[2] = static_cast<float>(c2);
@@ -116,19 +154,22 @@ void resampleCropCatmullRomInto(const CapturedImage& img, const RectI& crop,
             wsum += ws[k];
         }
         const double invW = (wsum > 1e-9) ? (1.0 / wsum) : 1.0;
-        int cys[4];
+        const float* tRows[4];
         for (int k = 0; k < 4; ++k) {
-            cys[k] = std::clamp(iy0 + k, 0, cropH - 1);
+            const int cy = std::clamp(iy0 + k, 0, cropH - 1);
+            tRows[k] = tmp.data() + static_cast<size_t>(cy) * dstW * 3;
             ws[k] *= invW;
         }
         uint8_t* dRow = buf.data() + (static_cast<size_t>(dstY + y) * canvasW + dstX) * 4;
         for (int x = 0; x < dstW; ++x) {
+            const size_t xOff = static_cast<size_t>(x) * 3;
             double c0 = 0.0, c1 = 0.0, c2 = 0.0;
             for (int k = 0; k < 4; ++k) {
-                const float* tp = &tmp[(static_cast<size_t>(cys[k]) * dstW + x) * 3];
-                c0 += tp[0] * ws[k];
-                c1 += tp[1] * ws[k];
-                c2 += tp[2] * ws[k];
+                const float* tp = tRows[k] + xOff;
+                const double wk = ws[k];
+                c0 += tp[0] * wk;
+                c1 += tp[1] * wk;
+                c2 += tp[2] * wk;
             }
             dRow[x * 4 + 0] = static_cast<uint8_t>(std::clamp(std::round(c0), 0.0, 255.0));
             dRow[x * 4 + 1] = static_cast<uint8_t>(std::clamp(std::round(c1), 0.0, 255.0));

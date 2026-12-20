@@ -1,10 +1,12 @@
 #include "platform/display.h"
+#include "platform/platform.h"
 
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <mutex>
 #include <unordered_map>
@@ -58,8 +60,18 @@ std::unordered_map<uint32_t, RectI>& workRectCache() {
     return cache;
 }
 
-void refreshWorkRectCacheOnMainThread() {
+std::atomic<uint64_t>& workRectCacheRefreshedAtMs() {
+    static std::atomic<uint64_t> ts{ 0 };
+    return ts;
+}
+
+void refreshWorkRectCacheOnMainThread(bool force = true) {
     if (![NSThread isMainThread]) return;
+    const uint64_t now = monotonicMs();
+    if (!force) {
+        const uint64_t last = workRectCacheRefreshedAtMs().load(std::memory_order_acquire);
+        if (last != 0 && now >= last && (now - last) < 2000ULL) return;
+    }
     @autoreleasepool {
         NSArray<NSScreen*>* screens = [NSScreen screens];
         if (screens.count == 0) return;
@@ -73,8 +85,11 @@ void refreshWorkRectCacheOnMainThread() {
             uint32_t did = static_cast<uint32_t>([num unsignedIntValue]);
             next[did] = cocoaRectToTopLeft(scr.visibleFrame, primaryH);
         }
-        std::lock_guard<std::mutex> lk(workRectCacheMutex());
-        workRectCache() = std::move(next);
+        {
+            std::lock_guard<std::mutex> lk(workRectCacheMutex());
+            workRectCache() = std::move(next);
+        }
+        workRectCacheRefreshedAtMs().store(now, std::memory_order_release);
     }
 }
 
@@ -112,7 +127,7 @@ uint32_t getDpiAtPoint(PointI /*pt*/) {
 }
 
 void refreshDisplayCache() {
-    refreshWorkRectCacheOnMainThread();
+    refreshWorkRectCacheOnMainThread(/*force=*/true);
 }
 
 CursorDisplayInfo getDisplayInfoAtPoint(PointI pt) {
@@ -120,7 +135,7 @@ CursorDisplayInfo getDisplayInfoAtPoint(PointI pt) {
     info.cursor = pt;
     info.dpi = 96u;
 
-    refreshWorkRectCacheOnMainThread();
+    refreshWorkRectCacheOnMainThread(/*force=*/false);
 
     CGDirectDisplayID did = findDisplayAtPoint(pt);
     info.displayId = static_cast<uint32_t>(did);

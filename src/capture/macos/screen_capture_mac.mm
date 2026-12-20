@@ -325,9 +325,10 @@ struct MacScreenCapture::Impl {
                 return false;
             }
 
-            // Reuse cached SCShareableContent for up to 10s (avoiding 40-80ms IPC per capture);
-            // live window metadata is queried directly via CGWindowListCopyWindowInfo.
-            constexpr uint64_t cacheTtlMs = 10000;
+            // Reuse cached SCShareableContent for up to 60s (avoiding 40-80ms IPC per capture);
+            // live window metadata is queried directly via CGWindowListCopyWindowInfo, and cache is
+            // proactively invalidated on missing overlay IDs, Space/display/wake changes, or self-activation.
+            constexpr uint64_t cacheTtlMs = 60000;
             SCShareableContent* content = acquireShareableContent(false, cacheTtlMs);
             if (!content || content.displays.count == 0) return false;
 

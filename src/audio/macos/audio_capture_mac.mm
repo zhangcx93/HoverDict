@@ -96,11 +96,27 @@ void extractSampleBufferTo16kMono(CMSampleBufferRef sb,
         } else if (nonInterleaved && abl->mNumberBuffers >= 1) {
             const uint32_t useCh = std::min<uint32_t>(abl->mNumberBuffers, 2u);
             const size_t total = static_cast<size_t>(numFrames) * useCh;
-            scratch.interleavedFloat.assign(total, 0.0f);
-            for (uint32_t c = 0; c < useCh; ++c) {
-                const auto* plane = static_cast<const float*>(abl->mBuffers[c].mData);
-                if (!plane) continue;
-                for (CMItemCount i = 0; i < numFrames; ++i) scratch.interleavedFloat[static_cast<size_t>(i) * useCh + c] = plane[i];
+            if (useCh == 2u && abl->mBuffers[0].mData && abl->mBuffers[1].mData) {
+                scratch.interleavedFloat.resize(total);
+                const auto* p0 = static_cast<const float*>(abl->mBuffers[0].mData);
+                const auto* p1 = static_cast<const float*>(abl->mBuffers[1].mData);
+                float* dst = scratch.interleavedFloat.data();
+                for (CMItemCount i = 0; i < numFrames; ++i) {
+                    dst[static_cast<size_t>(i) * 2] = p0[i];
+                    dst[static_cast<size_t>(i) * 2 + 1] = p1[i];
+                }
+            } else if (useCh == 1u && abl->mBuffers[0].mData) {
+                resampler.processFloat(static_cast<const float*>(abl->mBuffers[0].mData),
+                                       static_cast<size_t>(numFrames), 1u, rate, outMono);
+                if (blockBuf) CFRelease(blockBuf);
+                return;
+            } else {
+                scratch.interleavedFloat.assign(total, 0.0f);
+                for (uint32_t c = 0; c < useCh; ++c) {
+                    const auto* plane = static_cast<const float*>(abl->mBuffers[c].mData);
+                    if (!plane) continue;
+                    for (CMItemCount i = 0; i < numFrames; ++i) scratch.interleavedFloat[static_cast<size_t>(i) * useCh + c] = plane[i];
+                }
             }
             resampler.processFloat(scratch.interleavedFloat.data(), static_cast<size_t>(numFrames), useCh, rate, outMono);
         }
@@ -111,11 +127,27 @@ void extractSampleBufferTo16kMono(CMSampleBufferRef sb,
         } else if (nonInterleaved) {
             const uint32_t useCh = std::min<uint32_t>(abl->mNumberBuffers, 2u);
             const size_t total = static_cast<size_t>(numFrames) * useCh;
-            scratch.interleavedInt16.assign(total, 0);
-            for (uint32_t c = 0; c < useCh; ++c) {
-                const auto* plane = static_cast<const int16_t*>(abl->mBuffers[c].mData);
-                if (!plane) continue;
-                for (CMItemCount i = 0; i < numFrames; ++i) scratch.interleavedInt16[static_cast<size_t>(i) * useCh + c] = plane[i];
+            if (useCh == 2u && abl->mBuffers[0].mData && abl->mBuffers[1].mData) {
+                scratch.interleavedInt16.resize(total);
+                const auto* p0 = static_cast<const int16_t*>(abl->mBuffers[0].mData);
+                const auto* p1 = static_cast<const int16_t*>(abl->mBuffers[1].mData);
+                int16_t* dst = scratch.interleavedInt16.data();
+                for (CMItemCount i = 0; i < numFrames; ++i) {
+                    dst[static_cast<size_t>(i) * 2] = p0[i];
+                    dst[static_cast<size_t>(i) * 2 + 1] = p1[i];
+                }
+            } else if (useCh == 1u && abl->mBuffers[0].mData) {
+                resampler.processInt16(static_cast<const int16_t*>(abl->mBuffers[0].mData),
+                                       static_cast<size_t>(numFrames), 1u, rate, outMono);
+                if (blockBuf) CFRelease(blockBuf);
+                return;
+            } else {
+                scratch.interleavedInt16.assign(total, 0);
+                for (uint32_t c = 0; c < useCh; ++c) {
+                    const auto* plane = static_cast<const int16_t*>(abl->mBuffers[c].mData);
+                    if (!plane) continue;
+                    for (CMItemCount i = 0; i < numFrames; ++i) scratch.interleavedInt16[static_cast<size_t>(i) * useCh + c] = plane[i];
+                }
             }
             resampler.processInt16(scratch.interleavedInt16.data(), static_cast<size_t>(numFrames), useCh, rate, outMono);
         }

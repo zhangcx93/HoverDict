@@ -464,6 +464,7 @@ struct MacCaptionPanel::Impl {
     CaretLayerCache transCaretCache;
     std::string lastStatusText;
     bool lastStatusError = false;
+    int lastStatusStyleKey = -1;
     int lastBackdropStyleKey = -1;
     uint64_t lastToolbarSig = 0;
     uint64_t lastUnhoveredSig = 0;
@@ -780,6 +781,16 @@ struct MacCaptionPanel::Impl {
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
 
+        auto setFrameIfChanged = [](CALayer* lyr, CGRect f) {
+            if (lyr && !CGRectEqualToRect(lyr.frame, f)) lyr.frame = f;
+        };
+        auto setHiddenIfChanged = [](CALayer* lyr, BOOL h) {
+            if (lyr && lyr.hidden != h) lyr.hidden = h;
+        };
+        auto setOpacityIfChanged = [](CALayer* lyr, float op) {
+            if (lyr && std::fabs(lyr.opacity - op) > 0.003f) lyr.opacity = op;
+        };
+
         // 1) Solid Card backdrop (crisp contrast border replaces WindowServer dynamic alpha shadow)
         const int bgStyleKey = dark ? 1 : 0;
         if (lastBackdropStyleKey != bgStyleKey) {
@@ -791,43 +802,44 @@ struct MacCaptionPanel::Impl {
                                 : ui::RgbaColor{ 0.06f, 0.10f, 0.18f, 0.19f });
             lastBackdropStyleKey = bgStyleKey;
         }
-        if (!CGRectEqualToRect(cardBackdropLayer.frame, bounds)) cardBackdropLayer.frame = bounds;
+        setFrameIfChanged(cardBackdropLayer, bounds);
         const BOOL cardHidden = (bm <= 0.01f) ? YES : NO;
-        if (cardBackdropLayer.hidden != cardHidden) cardBackdropLayer.hidden = cardHidden;
-        if (!cardHidden && std::fabs(cardBackdropLayer.opacity - bm) > 0.003f) cardBackdropLayer.opacity = bm;
+        setHiddenIfChanged(cardBackdropLayer, cardHidden);
+        if (!cardHidden) setOpacityIfChanged(cardBackdropLayer, bm);
 
         // 2) Hover Frosted-Glass chrome
-        glassChromeLayer.frame = bounds;
-        glassChromeLayer.hidden = (paneGlass <= 0.01f) ? YES : NO;
-        if (paneGlass > 0.01f) {
-            glassChromeLayer.opacity = paneGlass;
-            glassTintLayer.frame = bounds;
-            glassTopCrownLayer.frame = CGRectMake(1.0, 1.0, std::max<CGFloat>(0.0, w - 2.0),
-                                                  std::max<CGFloat>(0.0, std::min<CGFloat>(h - 2.0, 34.0)));
-            glassOuterRingLayer.frame = CGRectInset(bounds, 0.5, 0.5);
-            glassInnerRingLayer.frame = CGRectInset(bounds, 1.2, 1.2);
+        setFrameIfChanged(glassChromeLayer, bounds);
+        const BOOL glassHidden = (paneGlass <= 0.01f) ? YES : NO;
+        setHiddenIfChanged(glassChromeLayer, glassHidden);
+        if (!glassHidden) {
+            setOpacityIfChanged(glassChromeLayer, paneGlass);
+            setFrameIfChanged(glassTintLayer, bounds);
+            setFrameIfChanged(glassTopCrownLayer, CGRectMake(1.0, 1.0, std::max<CGFloat>(0.0, w - 2.0),
+                                                             std::max<CGFloat>(0.0, std::min<CGFloat>(h - 2.0, 34.0))));
+            setFrameIfChanged(glassOuterRingLayer, CGRectInset(bounds, 0.5, 0.5));
+            setFrameIfChanged(glassInnerRingLayer, CGRectInset(bounds, 1.2, 1.2));
 
             const bool showCaps = (!state.locked && state.transparentMode && ta > 0.02f);
-            glassLeftCapLayer.hidden = !showCaps;
-            glassRightCapLayer.hidden = !showCaps;
+            setHiddenIfChanged(glassLeftCapLayer, !showCaps);
+            setHiddenIfChanged(glassRightCapLayer, !showCaps);
             if (showCaps) {
                 const CGFloat lx0 = std::max<CGFloat>(4.0, chrome.lockBtnDip.left - 4.5);
                 const CGFloat lx1 = chrome.meterSlotDip.right + 4.5;
-                glassLeftCapLayer.frame = CGRectMake(lx0, 3.0, std::max<CGFloat>(16.0, lx1 - lx0), 28.0);
+                setFrameIfChanged(glassLeftCapLayer, CGRectMake(lx0, 3.0, std::max<CGFloat>(16.0, lx1 - lx0), 28.0));
                 const CGFloat rx0 = chrome.sourceSystemDip.left - 4.5;
                 const CGFloat rx1 = std::min<CGFloat>(w - 4.0, chrome.closeBtnDip.right + 4.5);
-                glassRightCapLayer.frame = CGRectMake(rx0, 3.0, std::max<CGFloat>(16.0, rx1 - rx0), 28.0);
-                glassLeftCapLayer.opacity = ta;
-                glassRightCapLayer.opacity = ta;
+                setFrameIfChanged(glassRightCapLayer, CGRectMake(rx0, 3.0, std::max<CGFloat>(16.0, rx1 - rx0), 28.0));
+                setOpacityIfChanged(glassLeftCapLayer, ta);
+                setOpacityIfChanged(glassRightCapLayer, ta);
             }
         }
 
         // 3) Unhovered indicator (live dot + meter OR paused badge)
         const CGFloat uhW = paused ? std::max<CGFloat>(80.0, 44.0 + measure.pausedTextW) : 52.0;
-        unhoveredLayer.frame = CGRectMake(0.0, 0.0, uhW, 30.0);
-        unhoveredLayer.hidden = (unhoveredAlpha <= 0.02f) ? YES : NO;
-        unhoveredLayer.opacity = unhoveredAlpha;
+        setFrameIfChanged(unhoveredLayer, CGRectMake(0.0, 0.0, uhW, 30.0));
+        setHiddenIfChanged(unhoveredLayer, (unhoveredAlpha <= 0.02f) ? YES : NO);
         if (unhoveredAlpha > 0.02f) {
+            setOpacityIfChanged(unhoveredLayer, unhoveredAlpha);
             const uint64_t sig = (static_cast<uint64_t>(scaleBucket) << 16u) |
                                  (static_cast<uint64_t>(uiLang) << 8u) |
                                  (paused ? 1ULL : 0ULL) |
@@ -842,10 +854,10 @@ struct MacCaptionPanel::Impl {
 
         // 4) Unlock pill (Locked click-through mode)
         const auto& ur = chrome.unlockPillDip;
-        unlockPillLayer.frame = CGRectMake(ur.left, ur.top, std::max<CGFloat>(0.0, ur.width()), std::max<CGFloat>(0.0, ur.height()));
-        unlockPillLayer.hidden = (!state.locked || ua <= 0.01f) ? YES : NO;
-        unlockPillLayer.opacity = ua;
+        setFrameIfChanged(unlockPillLayer, CGRectMake(ur.left, ur.top, std::max<CGFloat>(0.0, ur.width()), std::max<CGFloat>(0.0, ur.height())));
+        setHiddenIfChanged(unlockPillLayer, (!state.locked || ua <= 0.01f) ? YES : NO);
         if (state.locked && ua > 0.01f) {
+            setOpacityIfChanged(unlockPillLayer, ua);
             const uint64_t sig = (static_cast<uint64_t>(scaleBucket) << 16u) |
                                  (static_cast<uint64_t>(uiLang) << 8u) |
                                  (state.unlockPillHovered ? 1ULL : 0ULL) |
@@ -860,10 +872,10 @@ struct MacCaptionPanel::Impl {
 
         // 5) Micro-toolbar (drawn once per state change; opacity fades on GPU)
         const CGFloat tbH = std::max<CGFloat>(34.0, chrome.bodyViewportDip.top);
-        toolbarLayer.frame = CGRectMake(0.0, 0.0, w, tbH);
-        toolbarLayer.hidden = (state.locked || ta <= 0.02f) ? YES : NO;
-        toolbarLayer.opacity = ta;
+        setFrameIfChanged(toolbarLayer, CGRectMake(0.0, 0.0, w, tbH));
+        setHiddenIfChanged(toolbarLayer, (state.locked || ta <= 0.02f) ? YES : NO);
         if (!state.locked && ta > 0.02f) {
+            setOpacityIfChanged(toolbarLayer, ta);
             const uint64_t sig = (static_cast<uint64_t>(winWPts & 0xFFFF) << 32u) |
                                  (static_cast<uint64_t>(scaleBucket & 0x3FF) << 22u) |
                                  (static_cast<uint64_t>(uiLang) << 16u) |
@@ -883,10 +895,10 @@ struct MacCaptionPanel::Impl {
 
         // 6) Jump-to-Live pill
         const bool showJump = !chrome.jumpLivePillDip.empty() && !state.locked;
-        jumpLiveLayer.hidden = !showJump;
+        setHiddenIfChanged(jumpLiveLayer, !showJump);
         if (showJump) {
             const auto& jr = chrome.jumpLivePillDip;
-            jumpLiveLayer.frame = CGRectMake(jr.left, jr.top, jr.width(), jr.height());
+            setFrameIfChanged(jumpLiveLayer, CGRectMake(jr.left, jr.top, jr.width(), jr.height()));
             const uint64_t sig = (static_cast<uint64_t>(scaleBucket) << 16u) |
                                  (static_cast<uint64_t>(uiLang) << 8u) |
                                  (static_cast<uint64_t>(std::lround(jr.width())) << 1u) |
@@ -900,10 +912,10 @@ struct MacCaptionPanel::Impl {
 
         // 7) Bottom-right resize grip
         const bool showGrip = (!state.locked && ta > 0.02f);
-        resizeGripLayer.hidden = !showGrip;
+        setHiddenIfChanged(resizeGripLayer, !showGrip);
         if (showGrip) {
-            resizeGripLayer.frame = CGRectMake(w - 14.0, h - 14.0, 14.0, 14.0);
-            resizeGripLayer.opacity = ta;
+            setFrameIfChanged(resizeGripLayer, CGRectMake(w - 14.0, h - 14.0, 14.0, 14.0));
+            setOpacityIfChanged(resizeGripLayer, ta);
             const uint64_t sig = (static_cast<uint64_t>(scaleBucket) << 8u) |
                                  (dark ? 1ULL : 0ULL) |
                                  (state.transparentMode ? 2ULL : 0ULL);
@@ -1033,24 +1045,32 @@ struct MacCaptionPanel::Impl {
                     statusTextLayer.font = (__bridge CFTypeRef)macui::uiFont(13.5, NSFontWeightRegular);
                     statusTextLayer.fontSize = 13.5;
                 }
-                CGColorRef fg = createCgColor(
-                    state.displayedSnapshot.isErrorStatus ? statusPal.warning : statusPal.textSecondary, 0.82f);
-                statusTextLayer.foregroundColor = fg;
-                if (fg) CGColorRelease(fg);
-                statusTextLayer.contentsScale = scale;
+                const int statusStyleKey = (state.displayedSnapshot.isErrorStatus ? 1 : 0) |
+                                           (transStyleActive ? 2 : 0) |
+                                           (dark ? 4 : 0) |
+                                           (scaleBucket << 4);
+                if (statusStyleKey != lastStatusStyleKey) {
+                    lastStatusStyleKey = statusStyleKey;
+                    CGColorRef fg = createCgColor(
+                        state.displayedSnapshot.isErrorStatus ? statusPal.warning : statusPal.textSecondary, 0.82f);
+                    statusTextLayer.foregroundColor = fg;
+                    if (fg) CGColorRelease(fg);
+                    statusTextLayer.contentsScale = scale;
+                }
                 const CGFloat stH = 20.0;
-                statusTextLayer.frame = CGRectMake(vp.left - clipCg.origin.x,
-                                                   std::max<CGFloat>(0.0, clipCg.size.height - stH - 4.0),
-                                                   std::max<CGFloat>(40.0, vp.width()), stH);
-                statusTextLayer.hidden = NO;
-            } else {
+                const CGRect stFrame = CGRectMake(vp.left - clipCg.origin.x,
+                                                  std::max<CGFloat>(0.0, clipCg.size.height - stH - 4.0),
+                                                  std::max<CGFloat>(40.0, vp.width()), stH);
+                if (!CGRectEqualToRect(statusTextLayer.frame, stFrame)) statusTextLayer.frame = stFrame;
+                if (statusTextLayer.hidden) statusTextLayer.hidden = NO;
+            } else if (!statusTextLayer.hidden) {
                 statusTextLayer.hidden = YES;
             }
             [CATransaction commit];
             return;
         }
 
-        statusTextLayer.hidden = YES;
+        if (!statusTextLayer.hidden) statusTextLayer.hidden = YES;
         const uint64_t syncGen = ++lineLayerSyncGen;
         const auto& srcCur = state.textAnim.sourceCursor();
         const auto& trCur = state.textAnim.translationCursor();

@@ -357,6 +357,7 @@ struct MacPopupPresenter::Impl {
     CFTimeInterval aiRevealStartSec = 0.0;
     float shimmerPhase = 0.0f;
     float speakPulse = 0.0f;
+    float lastHeaderScrollHairlineAlpha = 0.0f;
     CFTimeInterval lastTickSec = 0.0;
 
     // Sticky header + native scrollable body metrics
@@ -447,10 +448,23 @@ struct MacPopupPresenter::Impl {
         return std::max<CGFloat>(0.0, bodyScroll.contentView.bounds.origin.y);
     }
 
+    float computeHeaderScrollHairlineAlpha() const {
+        const CGFloat sy = currentScrollY();
+        return (sy > 1.5) ? static_cast<float>(std::min<CGFloat>(1.0, (sy - 1.5) / 14.0)) : 0.0f;
+    }
+
+    void syncHeaderScrollHairline() {
+        const float nextAlpha = computeHeaderScrollHairlineAlpha();
+        if (std::fabs(nextAlpha - lastHeaderScrollHairlineAlpha) > 0.002f && headerView) {
+            [headerView setNeedsDisplay:YES];
+        }
+    }
+
     void resetScrollToTop() {
         if (!bodyScroll) return;
         [bodyScroll.contentView scrollToPoint:NSZeroPoint];
         [bodyScroll reflectScrolledClipView:bodyScroll.contentView];
+        syncHeaderScrollHairline();
     }
 
     RectI currentCardScreenRect() const {
@@ -655,15 +669,16 @@ struct MacPopupPresenter::Impl {
         bool headerChanged = false;
         bool bodyChanged = false;
         bool shimmerChanged = false;
+        bool pulseWordSpeakerOnly = false;
+        bool pulseSentenceSpeakerOnly = false;
         if (aiPending) {
             shimmerPhase = std::fmod(shimmerPhase + dt * 1.15f, 1.0f);
-            bodyChanged = true;
             shimmerChanged = true;
         }
         if (speaker.speaking) {
             speakPulse = std::fmod(speakPulse + dt * 1.45f, 1.0f);
-            headerChanged = true;
-            bodyChanged = true;
+            if (speaker.isWordPulsing()) pulseWordSpeakerOnly = true;
+            if (speaker.isSentencePulsing()) pulseSentenceSpeakerOnly = true;
         }
         if (copiedToastActive && nowMs >= copiedToastUntilMs) {
             copiedToastActive = false;
@@ -699,8 +714,43 @@ struct MacPopupPresenter::Impl {
             bodyChanged = true;
         }
 
-        if (headerChanged && headerView) [headerView setNeedsDisplay:YES];
-        if (bodyChanged && bodyView) [bodyView setNeedsDisplay:YES];
+        if (headerView) {
+            if (headerChanged) {
+                [headerView setNeedsDisplay:YES];
+            } else if (pulseWordSpeakerOnly && !paragraphMode && !visionFallbackPending &&
+                       !CGRectIsEmpty(wordSpeakerRect)) {
+                [headerView setNeedsDisplayInRect:NSInsetRect(NSRectFromCGRect(wordSpeakerRect), -3.0, -3.0)];
+            }
+        }
+        if (bodyView) {
+            if (bodyChanged) {
+                [bodyView setNeedsDisplay:YES];
+            } else {
+                // Only invalidate the tiny pulsing status dot / streaming caret / speaker icon rect
+                // rather than rasterizing all dictionary NSLayoutManager blocks at 60-120Hz.
+                if (aiPending) {
+                    if (paragraphMode) {
+                        const CGFloat tx = kPadX + 12.0;
+                        if (layParaBody.valid()) {
+                            const NSPoint caret = layParaBody.endCaretPosition(NSMakePoint(tx, paraBodyY));
+                            [bodyView setNeedsDisplayInRect:NSMakeRect(caret.x - 3.0, caret.y - 3.0, 9.0, 21.0)];
+                        }
+                        if (layParaStatus.valid()) {
+                            [bodyView setNeedsDisplayInRect:NSMakeRect(tx - 2.0, paraStatusY + 8.5 - 5.4, 10.8, 10.8)];
+                        }
+                    } else if (!hasAi || !ai.ok) {
+                        if (!hasOfflineContent && layEmptyHint.valid()) {
+                            [bodyView setNeedsDisplayInRect:NSMakeRect(kPadX - 2.0, emptyHintBodyY + 9.0 - 5.6, 11.2, 11.2)];
+                        } else if (hasOfflineContent && layAiLoading.valid()) {
+                            [bodyView setNeedsDisplayInRect:NSMakeRect(kPadX - 2.0, aiLoadingBodyY + 7.5 - 5.2, 10.4, 10.4)];
+                        }
+                    }
+                }
+                if (pulseSentenceSpeakerOnly && !paragraphMode && !CGRectIsEmpty(sentenceSpeakerRect)) {
+                    [bodyView setNeedsDisplayInRect:NSInsetRect(NSRectFromCGRect(sentenceSpeakerRect), -3.0, -3.0)];
+                }
+            }
+        }
         if (shimmerView) {
             shimmerView.hidden = !aiPending;
             if (shimmerChanged) [shimmerView setNeedsDisplay:YES];
@@ -1339,9 +1389,9 @@ struct MacPopupPresenter::Impl {
         }
 
         // Subtle translucent glass hairline ONLY while body content is scrolled beneath the sticky header
-        CGFloat sy = currentScrollY();
-        if (sy > 1.5) {
-            float alpha = static_cast<float>(std::min<CGFloat>(1.0, (sy - 1.5) / 14.0));
+        const float alpha = computeHeaderScrollHairlineAlpha();
+        lastHeaderScrollHairlineAlpha = alpha;
+        if (alpha > 0.0f) {
             ui::RgbaColor sheen = dark
                 ? ui::RgbaColor{ 1.0f, 1.0f, 1.0f, 0.12f * alpha }
                 : ui::RgbaColor{ 0.0f, 0.0f, 0.0f, 0.08f * alpha };
@@ -1542,7 +1592,7 @@ struct MacPopupPresenter::Impl {
         const CGFloat w = bounds.size.width;
         const CGFloat barW = w * 0.36;
         const CGFloat x0 = -barW + static_cast<CGFloat>(shimmerPhase) * (w + barW);
-        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        static CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
         if (!cs) return;
         const CGFloat comps[12] = {
             pal.accent.r, pal.accent.g, pal.accent.b, 0.0,
@@ -1558,7 +1608,6 @@ struct MacPopupPresenter::Impl {
             CGContextRestoreGState(ctx);
             CGGradientRelease(grad);
         }
-        CGColorSpaceRelease(cs);
     }
 
     // -----------------------------------------------------------------------
@@ -1768,7 +1817,7 @@ struct MacPopupPresenter::Impl {
         CGFloat next = std::clamp<CGFloat>(currentScrollY() - deltaPts, 0.0, maxY);
         [bodyScroll.contentView scrollToPoint:NSMakePoint(0.0, next)];
         [bodyScroll reflectScrolledClipView:bodyScroll.contentView];
-        if (headerView) [headerView setNeedsDisplay:YES];
+        syncHeaderScrollHairline();
     }
 };
 
@@ -1778,8 +1827,8 @@ struct MacPopupPresenter::Impl {
 - (void)onScrollBoundsChanged:(NSNotification*)note {
     (void)note;
     auto* impl = static_cast<hoverdict::MacPopupPresenter::Impl*>(self.ownerImpl);
-    if (impl && impl->headerView) {
-        [impl->headerView setNeedsDisplay:YES];
+    if (impl) {
+        impl->syncHeaderScrollHairline();
     }
 }
 @end

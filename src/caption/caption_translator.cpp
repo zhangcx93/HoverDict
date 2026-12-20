@@ -101,6 +101,7 @@ bool mightStillBeSameSentinelPrefix(const std::string& raw) {
 }
 
 void stripXmlBlock(std::string& s, const char* openTag, const char* closeTag) {
+    if (s.find('<') == std::string::npos) return;
     const size_t openLen = std::strlen(openTag);
     const size_t closeLen = std::strlen(closeTag);
     while (true) {
@@ -154,10 +155,9 @@ std::string cleanTranslatedCaptionOutput(std::string raw, bool streamingPartial 
     if (isSameLanguageCaptionSentinel(raw)) return {};
     raw = normalizeCaptionRichText(raw, streamingPartial);
     raw = sanitizeCaptionTranscript(std::move(raw), streamingPartial, /*isTranslation=*/true);
-    const std::string low = toLowerAscii(raw);
-    if (low.rfind("t:", 0) == 0) {
+    if (asciiStartsWithIgnoreCase(raw, "t:")) {
         raw = trimAscii(raw.substr(2));
-    } else if (low.rfind("translation:", 0) == 0) {
+    } else if (asciiStartsWithIgnoreCase(raw, "translation:")) {
         raw = trimAscii(raw.substr(12));
     }
     if (raw.size() >= 2 &&
