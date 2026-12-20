@@ -740,7 +740,7 @@ void CaptionWindow::renderFrame(bool isRetry) {
                 blk.segmentId == srcCur.segId && srcCur.alpha > 0.02f) {
                 transCaretA = srcCur.alpha;
                 effTrCol = srcCol;
-                transCaretByte = srcCur.caretUtf8Byte;
+                transCaretByte = std::string::npos;
             }
             drawLine(blk.origLineIdx, fillAlpha, singleLineSeg ? focus : 0.0f, origCaretA, srcCol, origCaretByte);
             drawLine(blk.transLineIdx, fillAlpha, focus, transCaretA, effTrCol, transCaretByte);

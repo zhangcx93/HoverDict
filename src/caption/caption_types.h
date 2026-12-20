@@ -43,6 +43,17 @@ struct CaptionSegment {
     bool empty() const { return original.empty() && translation.empty(); }
 };
 
+// Canonical turn-level update emitted by every distinct speech model adapter
+// (Local Qwen3-ASR, Gemini Live, OpenAI Realtime).
+// The adapter explicitly owns `turnId` and `isFinal`; `stablePrefix` marks any leading text
+// natively guaranteed immutable by the model (e.g. Qwen3-ASR assistant-prefilled prefix).
+struct CaptionTurnUpdate {
+    uint64_t turnId = 0;
+    std::string stablePrefix;
+    std::string fullText;
+    bool isFinal = false;
+};
+
 struct CaptionViewSnapshot {
     bool active = false;
     bool paused = false;

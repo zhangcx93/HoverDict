@@ -1,6 +1,7 @@
 #pragma once
 
 #include "audio/audio_codec.h"
+#include "caption/caption_types.h"
 #include "platform/websocket.h"
 
 #include <atomic>
@@ -41,9 +42,10 @@ struct RealtimeSessionConfig {
 };
 
 struct RealtimeCaptionCallbacks {
-    // Low-latency live partial text updated while speaker is actively talking (~100-450ms).
+    // Primary canonical turn-level callback carrying explicit adapter-owned `turnId` & `isFinal`.
+    std::function<void(const CaptionTurnUpdate& update)> onTurnUpdate;
+    // Optional legacy callbacks invoked alongside `onTurnUpdate` when registered.
     std::function<void(const std::string& interimText)> onInterimTranscript;
-    // Finalized, auto-corrected, punctuated segment committed by server ASR.
     std::function<void(const std::string& finalText)> onFinalTranscript;
     // Status updates (connecting / reconnecting / active model).
     std::function<void(const std::string& statusText, bool isError)> onStatus;
@@ -191,6 +193,7 @@ private:
                             bool isDedicatedTranscribe);
     void flushFallbackAccumIfNeeded(bool force);
     void resetPerConnectionParserState();
+    void emitTurnUpdate(const CaptionTurnUpdate& update);
 
     static constexpr size_t kChunkSamples100Ms = (kCaptionSampleRate * 100) / 1000; // 1600 samples = 100 ms
     static constexpr size_t kPreRollChunks = 5;                                     // 500 ms pre-roll protects soft onsets
@@ -223,6 +226,7 @@ private:
     uint32_t silentChunksSinceVoice_ = 0;
     uint32_t activeChunksSinceCommit_ = 0;
     float noiseFloorRms_ = 0.0015f;
+    float prevAudibleRms_ = 0.0f;
 
     // Outbound send queue (protected by queueMu_)
     std::mutex queueMu_;
@@ -237,12 +241,18 @@ private:
     std::shared_ptr<WsConnState> standbyConn_;
     std::string savedResumptionHandle_;
 
-    // Parser accumulation state (protected by parseMu_)
+    // Parser accumulation & explicit adapter turn-ID state (protected by parseMu_)
     std::mutex parseMu_;
+    uint64_t nextTurnId_ = 0; // Strictly monotonic across reconnects & rollovers
+    uint64_t geminiTurnId_ = 0;
     std::string fallbackAccum_;
     uint64_t fallbackLastUpdateMs_ = 0;
     std::unordered_map<std::string, std::string> openaiItemDeltas_;
+    std::unordered_map<std::string, uint64_t> openaiItemTurnIds_;
+    std::deque<std::string> openaiItemOrder_;
+    std::string activeOpenAiItemId_;
     std::string lastEmittedInterim_;
+    bool hadInterimInOpenTurn_ = false;
 
     std::thread worker_;
 };

@@ -769,26 +769,42 @@ std::string normalizeCaptionRichText(const std::string& raw, bool streamingParti
 namespace {
 
 struct AsrTrapPair {
-    std::string misheard;
-    std::string misheardLow;
+    std::vector<uint32_t> misheardLowCps;
     std::string canonical;
-    bool asciiLatin = false;
-    bool startsWithHangul = false;
+    size_t rawByteLen = 0;
+    bool checkLeftBoundary = false;
+    bool checkRightBoundary = false;
 };
 
-bool isAsciiWordChar(char c) {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-           (c >= '0' && c <= '9') || c == '_';
+struct Utf8CpSpan {
+    uint32_t rawCp = 0;
+    uint32_t lowCp = 0;
+    size_t startByte = 0;
+    size_t endByte = 0;
+};
+
+bool isSpacedWordCodepoint(uint32_t cp) {
+    if ((cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z') ||
+        (cp >= '0' && cp <= '9') || cp == '_') {
+        return true;
+    }
+    return cp >= 0x0080u && isUnicodeLetterCp(cp) && !isUnspacedScriptCp(cp) && !isHangulCp(cp);
 }
 
-uint32_t decodePrevUtf8Codepoint(const std::string& s, size_t pos) {
-    if (pos == 0 || pos > s.size()) return 0;
-    size_t start = pos - 1;
-    while (start > 0 && (static_cast<unsigned char>(s[start]) & 0xC0u) == 0x80u) {
-        --start;
+bool isLeftWordBoundaryCodepoint(uint32_t cp) {
+    return isSpacedWordCodepoint(cp) || isHangulCp(cp);
+}
+
+std::vector<Utf8CpSpan> decodeCaseFoldedSpans(const std::string& s) {
+    std::vector<Utf8CpSpan> out;
+    out.reserve(s.size());
+    size_t i = 0;
+    while (i < s.size()) {
+        const size_t start = i;
+        const uint32_t cp = decodeUtf8Codepoint(s, i);
+        out.push_back(Utf8CpSpan{ cp, toLowerCodepoint(cp), start, i });
     }
-    size_t cur = start;
-    return decodeUtf8Codepoint(s, cur);
+    return out;
 }
 
 std::vector<AsrTrapPair> parseGlossaryAsrTraps(const std::string& glossary) {
@@ -862,44 +878,49 @@ std::vector<AsrTrapPair> parseGlossaryAsrTraps(const std::string& glossary) {
             if (mis.empty()) continue;
 
             bool allAscii = true;
-            bool hasAsciiLetter = false;
-            for (unsigned char c : mis) {
-                if (c >= 0x80u) { allAscii = false; break; }
-                if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) hasAsciiLetter = true;
+            bool hasLetter = false;
+            std::vector<uint32_t> lowCps;
+            for (size_t mi = 0; mi < mis.size(); ) {
+                const uint32_t cp = decodeUtf8Codepoint(mis, mi);
+                if (cp >= 0x80u) allAscii = false;
+                if (isUnicodeLetterCp(cp)) hasLetter = true;
+                lowCps.push_back(toLowerCodepoint(cp));
+            }
+            if (!hasLetter || lowCps.size() < (allAscii ? 3u : 2u)) continue;
+
+            const std::string misLowU = toLowerUtf8(mis);
+            if (misLowU == toLowerUtf8(canonical)) continue;
+            if (!rhs.empty()) {
+                if (misLowU == toLowerUtf8(rhs)) continue;
+                const ScriptCounts rSc = countScriptsUtf8(rhs);
+                const ScriptCounts cSc = countScriptsUtf8(canonical);
+                const ScriptCounts mSc = countScriptsUtf8(mis);
+                if ((rSc.cjk > 0 && cSc.cjk == 0 && mSc.cjk > 0) ||
+                    (rSc.kana > 0 && cSc.kana == 0 && mSc.kana > 0) ||
+                    (rSc.hangul > 0 && cSc.hangul == 0 && mSc.hangul > 0) ||
+                    (rSc.cyrillic > 0 && cSc.cyrillic == 0 && mSc.cyrillic > 0) ||
+                    (rSc.arabic > 0 && cSc.arabic == 0 && mSc.arabic > 0)) {
+                    continue;
+                }
             }
 
-            if (allAscii) {
-                if (!hasAsciiLetter || mis.size() < 3) continue;
-                const std::string misLow = toLowerAscii(mis);
-                if (misLow == toLowerAscii(canonical)) continue;
-                if (!rhs.empty() && misLow == toLowerAscii(rhs)) continue;
-                pairs.push_back(AsrTrapPair{ mis, misLow, canonical, true, false });
-            } else {
-                if (countUtf8Codepoints(mis) < 2) continue;
-                const std::string misLowU = toLowerUtf8(mis);
-                if (misLowU == toLowerUtf8(canonical)) continue;
-                if (!rhs.empty()) {
-                    if (misLowU == toLowerUtf8(rhs)) continue;
-                    const ScriptCounts rSc = countScriptsUtf8(rhs);
-                    const ScriptCounts cSc = countScriptsUtf8(canonical);
-                    const ScriptCounts mSc = countScriptsUtf8(mis);
-                    if ((rSc.cjk > 0 && cSc.cjk == 0 && mSc.cjk > 0) ||
-                        (rSc.kana > 0 && cSc.kana == 0 && mSc.kana > 0) ||
-                        (rSc.hangul > 0 && cSc.hangul == 0 && mSc.hangul > 0) ||
-                        (rSc.cyrillic > 0 && cSc.cyrillic == 0 && mSc.cyrillic > 0) ||
-                        (rSc.arabic > 0 && cSc.arabic == 0 && mSc.arabic > 0)) {
-                        continue;
-                    }
-                }
-                size_t p0 = 0;
-                const uint32_t firstCp = decodeUtf8Codepoint(mis, p0);
-                pairs.push_back(AsrTrapPair{ mis, {}, canonical, false, isHangulCp(firstCp) });
-            }
+            const uint32_t firstCp = lowCps.front();
+            const uint32_t lastCp = lowCps.back();
+            pairs.push_back(AsrTrapPair{
+                std::move(lowCps),
+                canonical,
+                mis.size(),
+                isLeftWordBoundaryCodepoint(firstCp),
+                isSpacedWordCodepoint(lastCp)
+            });
         }
     }
 
     std::sort(pairs.begin(), pairs.end(), [](const AsrTrapPair& a, const AsrTrapPair& b) {
-        return a.misheard.size() > b.misheard.size();
+        if (a.misheardLowCps.size() != b.misheardLowCps.size()) {
+            return a.misheardLowCps.size() > b.misheardLowCps.size();
+        }
+        return a.rawByteLen > b.rawByteLen;
     });
     return pairs;
 }
@@ -918,69 +939,54 @@ std::string applyGlossaryAsrTrapRepairs(const std::string& text, const std::stri
 
     std::string out = text;
     for (const auto& p : pairs) {
-        if (p.asciiLatin) {
-            std::string low = toLowerAscii(out);
-            std::string rebuilt;
-            size_t cursor = 0;
-            bool replacedAny = false;
-            while (cursor < out.size()) {
-                const size_t hit = low.find(p.misheardLow, cursor);
-                if (hit == std::string::npos) break;
-                const size_t end = hit + p.misheardLow.size();
-                const bool leftOk = (hit == 0) || !isAsciiWordChar(out[hit - 1]);
-                const bool rightOk = (end >= out.size()) || !isAsciiWordChar(out[end]);
-                if (leftOk && rightOk) {
-                    if (!replacedAny) {
-                        rebuilt.reserve(out.size() + 16);
-                        replacedAny = true;
-                    }
-                    rebuilt.append(out, cursor, hit - cursor);
-                    std::string rep = p.canonical;
-                    if (!rep.empty() && rep[0] >= 'a' && rep[0] <= 'z' &&
-                        out[hit] >= 'A' && out[hit] <= 'Z') {
-                        rep[0] = static_cast<char>(rep[0] - 'a' + 'A');
-                    }
-                    rebuilt += rep;
-                    cursor = end;
-                } else {
-                    if (replacedAny) rebuilt.append(out, cursor, hit + 1 - cursor);
-                    cursor = hit + 1;
+        const size_t K = p.misheardLowCps.size();
+        if (K == 0) continue;
+        const auto spans = decodeCaseFoldedSpans(out);
+        if (spans.size() < K) continue;
+
+        std::string rebuilt;
+        size_t copyByteCursor = 0;
+        bool replacedAny = false;
+        size_t idx = 0;
+        while (idx + K <= spans.size()) {
+            bool matched = true;
+            for (size_t k = 0; k < K; ++k) {
+                if (spans[idx + k].lowCp != p.misheardLowCps[k]) {
+                    matched = false;
+                    break;
                 }
             }
-            if (replacedAny) {
-                rebuilt.append(out, cursor, out.size() - cursor);
-                out = std::move(rebuilt);
+            if (!matched) {
+                ++idx;
+                continue;
             }
-        } else {
-            std::string rebuilt;
-            size_t cursor = 0;
-            bool replacedAny = false;
-            while (cursor < out.size()) {
-                const size_t hit = out.find(p.misheard, cursor);
-                if (hit == std::string::npos) break;
-                const size_t end = hit + p.misheard.size();
-                bool boundaryOk = true;
-                if (p.startsWithHangul && hit > 0) {
-                    const uint32_t prevCp = decodePrevUtf8Codepoint(out, hit);
-                    if (isHangulCp(prevCp)) boundaryOk = false;
-                }
-                if (boundaryOk) {
-                    if (!replacedAny) {
-                        rebuilt.reserve(out.size() + 16);
-                        replacedAny = true;
-                    }
-                    rebuilt.append(out, cursor, hit - cursor);
-                    rebuilt += p.canonical;
-                    cursor = end;
-                } else {
-                    if (replacedAny) rebuilt.append(out, cursor, hit + 1 - cursor);
-                    cursor = hit + 1;
-                }
+            const bool leftOk = !p.checkLeftBoundary || idx == 0 ||
+                                !isLeftWordBoundaryCodepoint(spans[idx - 1].rawCp);
+            const bool rightOk = !p.checkRightBoundary || (idx + K >= spans.size()) ||
+                                 !isSpacedWordCodepoint(spans[idx + K].rawCp);
+            if (!leftOk || !rightOk) {
+                ++idx;
+                continue;
             }
-            if (replacedAny) {
-                rebuilt.append(out, cursor, out.size() - cursor);
-                out = std::move(rebuilt);
+
+            const size_t hitStart = spans[idx].startByte;
+            const size_t hitEnd = spans[idx + K - 1].endByte;
+            if (!replacedAny) {
+                rebuilt.reserve(out.size() + 16);
+                replacedAny = true;
             }
+            rebuilt.append(out, copyByteCursor, hitStart - copyByteCursor);
+            std::string rep = p.canonical;
+            if (!rep.empty() && rep[0] >= 'a' && rep[0] <= 'z' && isUnicodeUpperCp(spans[idx].rawCp)) {
+                rep[0] = static_cast<char>(rep[0] - 'a' + 'A');
+            }
+            rebuilt += rep;
+            copyByteCursor = hitEnd;
+            idx += K;
+        }
+        if (replacedAny) {
+            rebuilt.append(out, copyByteCursor, out.size() - copyByteCursor);
+            out = std::move(rebuilt);
         }
     }
     return out;

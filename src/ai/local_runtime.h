@@ -106,6 +106,8 @@ struct ManagedLlamaLaunchParams {
     // Bound per-slot recurrent/SWA checkpoints (llama-server defaults to 32): 4 preserves instant
     // system-prompt prefix reuse on hybrid models (Qwen3.5) with 8x lower memory; 0 for pure ASR.
     int ctxCheckpoints = 4;
+    // Optional explicit batch thread cap (`-tb`). When 0, `-tb` is omitted (unless `forceSingleCpuThread` is true).
+    int cpuBatchThreads = 0;
 };
 
 // Cross-platform CLI argument builder for managed llama-server (includes --poll 0 and

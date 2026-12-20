@@ -1259,7 +1259,7 @@ struct MacCaptionPanel::Impl {
                 blk.segmentId == srcCur.segId && srcCur.alpha > 0.02f) {
                 transA = srcCur.alpha;
                 effTrCol = srcCol;
-                transCaretByte = srcCur.caretUtf8Byte;
+                transCaretByte = std::string::npos;
             }
             syncLineLayer(blk.origLineIdx, origA, srcCol, origCaretByte, true);
             syncLineLayer(blk.transLineIdx, transA, effTrCol, transCaretByte, false);

@@ -315,7 +315,9 @@ JsonValue buildOpenAiCompatiblePayload(const ChatCallRequest& req,
     }
 
     JsonValue messages = JsonValue::array();
-    if (!req.systemPrompt.empty()) messages.push_back(makeChatMessage("system", JsonValue(req.systemPrompt)));
+    if (!req.systemPrompt.empty() || req.includeEmptySystemPrompt) {
+        messages.push_back(makeChatMessage("system", JsonValue(req.systemPrompt)));
+    }
 
     // DeepSeek chat/reasoner endpoints are text-only and reject image_url / input_audio parts with HTTP 400.
     const bool attachImg = (!isDeepSeek && req.jpegImage && !req.jpegImage->empty());
@@ -343,6 +345,9 @@ JsonValue buildOpenAiCompatiblePayload(const ChatCallRequest& req,
     } else {
         messages.push_back(makeChatMessage("user", JsonValue(req.userText)));
     }
+    if (!req.assistantPrefix.empty()) {
+        messages.push_back(makeChatMessage("assistant", JsonValue(req.assistantPrefix)));
+    }
     payload["messages"] = std::move(messages);
     return payload;
 }
@@ -367,7 +372,9 @@ JsonValue buildOllamaNativePayload(const ChatCallRequest& req, bool stream, bool
     payload["options"] = std::move(opts);
 
     JsonValue messages = JsonValue::array();
-    if (!req.systemPrompt.empty()) messages.push_back(makeChatMessage("system", JsonValue(req.systemPrompt)));
+    if (!req.systemPrompt.empty() || req.includeEmptySystemPrompt) {
+        messages.push_back(makeChatMessage("system", JsonValue(req.systemPrompt)));
+    }
     JsonValue userMsg = makeChatMessage("user", JsonValue(req.userText));
     if (req.jpegImage && !req.jpegImage->empty()) {
         JsonValue imgs = JsonValue::array(); imgs.push_back(base64Encode(req.jpegImage->data(), req.jpegImage->size()));

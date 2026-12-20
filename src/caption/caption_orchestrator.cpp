@@ -140,8 +140,7 @@ void CaptionOrchestrator::wireFallbackCallbacks() {
 
 void CaptionOrchestrator::wireLocalSpeechCallbacks() {
     LocalSpeechStream::Callbacks lcbs;
-    lcbs.onInterimTranscript = [this](uint64_t gen, const std::string& t) { handleRealtimeInterim(gen, t); };
-    lcbs.onFinalTranscript = [this](uint64_t gen, const std::string& t) { handleRealtimeFinal(gen, t); };
+    lcbs.onTurnUpdate = [this](uint64_t gen, const CaptionTurnUpdate& upd) { handleTurnUpdate(gen, upd); };
     lcbs.onStatus = [this](uint64_t gen, bool warming, bool isErr, const std::string& st, bool resetListening) {
         if (gen != sessionGen_.load(std::memory_order_acquire)) return;
         const auto src = static_cast<AudioCaptureSource>(source_.load(std::memory_order_acquire));
@@ -164,7 +163,7 @@ void CaptionOrchestrator::wireLocalSpeechCallbacks() {
         if (shuttingDown_.load(std::memory_order_acquire) || gen != sessionGen_.load(std::memory_order_acquire)) return;
         outAsrHint = contextAccumulator_.currentContext().formatForAsrPrompt();
         std::lock_guard<std::mutex> lk(stateMu_);
-        outPriorTail = reconciler_.buildAsrContinuationPrompt(160);
+        outPriorTail = reconciler_.buildAsrContinuationPrompt(160, 0, platform::monotonicMs());
     };
     localSpeechStream_.setCallbacks(std::move(lcbs));
 }
@@ -222,34 +221,47 @@ void CaptionOrchestrator::pushRealtimeContext(const CaptionSessionContext& ctx) 
 }
 
 void CaptionOrchestrator::configureTranslationPoolLocked() {
+    const uint64_t cbEpoch = ++translationEpoch_;
     CaptionTranslateCallbacks tcbs;
     tcbs.prepareLocalLlm = prepareLocalLlm_;
-    tcbs.onPartial = [this](uint64_t sessGen, uint64_t segId, const std::string& partialTrans, bool /*isFinalJob*/) {
+    tcbs.onPartial = [this, cbEpoch](uint64_t sessGen, uint64_t segId, const std::string& partialTrans, bool isFinalJob) {
         if (shuttingDown_.load(std::memory_order_acquire) ||
             sessGen != sessionGen_.load(std::memory_order_acquire) ||
-            !active_.load(std::memory_order_acquire)) return;
+            !active_.load(std::memory_order_acquire) ||
+            static_cast<CaptionDisplayMode>(displayMode_.load(std::memory_order_acquire)) ==
+                CaptionDisplayMode::OriginalOnly) {
+            return;
+        }
         bool changed = false;
         {
             std::lock_guard<std::mutex> lk(stateMu_);
+            if (cbEpoch != translationEpoch_) return;
             warmingUp_ = false;
             const std::string curOrig = reconciler_.segmentOriginal(segId);
             if (!curOrig.empty() && captionTextAlreadyPureTargetLang(curOrig, cfgSnap_.targetLanguage)) {
                 reconciler_.clearSegmentTranslationAndFinish(segId);
             } else {
-                changed = reconciler_.updateSegmentTranslation(segId, partialTrans, /*isFinalTranslation=*/false,
-                                                               platform::monotonicMs());
+                changed = reconciler_.updateSegmentTranslation(segId, partialTrans, /*isFinalTranslation=*/isFinalJob,
+                                                               platform::monotonicMs(),
+                                                               /*allowShorterReplacement=*/false,
+                                                               /*isStreamingPartial=*/true);
             }
         }
         if (changed) notifyUpdated();
     };
-    tcbs.onFinished = [this](uint64_t sessGen, uint64_t segId, bool ok, const std::string& finalTrans,
-                             bool isFinalJob, const std::string& err) {
+    tcbs.onFinished = [this, cbEpoch](uint64_t sessGen, uint64_t segId, bool ok, const std::string& finalTrans,
+                                      bool isFinalJob, const std::string& err) {
         if (shuttingDown_.load(std::memory_order_acquire) ||
             sessGen != sessionGen_.load(std::memory_order_acquire) ||
-            !active_.load(std::memory_order_acquire)) return;
+            !active_.load(std::memory_order_acquire) ||
+            static_cast<CaptionDisplayMode>(displayMode_.load(std::memory_order_acquire)) ==
+                CaptionDisplayMode::OriginalOnly) {
+            return;
+        }
         bool changed = false;
         {
             std::lock_guard<std::mutex> lk(stateMu_);
+            if (cbEpoch != translationEpoch_) return;
             warmingUp_ = false;
             const std::string curOrig = reconciler_.segmentOriginal(segId);
             if (!curOrig.empty() && captionTextAlreadyPureTargetLang(curOrig, cfgSnap_.targetLanguage)) {
@@ -257,7 +269,8 @@ void CaptionOrchestrator::configureTranslationPoolLocked() {
                 changed = true;
             } else if (ok && !finalTrans.empty()) {
                 changed = reconciler_.updateSegmentTranslation(segId, finalTrans, /*isFinalTranslation=*/isFinalJob,
-                                                               platform::monotonicMs());
+                                                               platform::monotonicMs(),
+                                                               /*allowShorterReplacement=*/true);
             } else if (ok) {
                 reconciler_.clearSegmentTranslationAndFinish(segId);
                 changed = true;
@@ -308,71 +321,42 @@ void CaptionOrchestrator::submitTranslationActions(uint64_t gen,
     }
 }
 
-void CaptionOrchestrator::handleRealtimeInterim(uint64_t gen, const std::string& interimText) {
+void CaptionOrchestrator::handleTurnUpdate(uint64_t gen, const CaptionTurnUpdate& update) {
     if (gen != sessionGen_.load(std::memory_order_acquire) ||
         !active_.load(std::memory_order_acquire) ||
         paused_.load(std::memory_order_acquire)) return;
     const auto mode = static_cast<CaptionDisplayMode>(displayMode_.load(std::memory_order_acquire));
     const std::string glossary = contextAccumulator_.currentContext().glossary;
-    const std::string repairedInterim = glossary.empty()
-        ? interimText
-        : applyGlossaryAsrTrapRepairs(interimText, glossary);
 
     AppConfig cfg;
     ResolvedCaptionRoute route;
     std::vector<RealtimeSegmentAction> actions;
-    bool changed = false;
-    double committedRatio = 0.0;
-    const bool trackLocalCommit = useLocalSpeech_.load(std::memory_order_acquire);
+    bool stateMutated = false;
     {
         std::lock_guard<std::mutex> lk(stateMu_);
         cfg = cfgSnap_;
         route = cachedRoute_;
         warmingUp_ = false;
         isErrorStatus_ = false;
-        changed = reconciler_.applyRealtimeInterim(
-            repairedInterim, platform::monotonicMs(), routeSupportsTranslation(mode, routeResolved_, route), actions);
-        if (trackLocalCommit) {
-            committedRatio = reconciler_.computeTurnCommittedRatio(repairedInterim);
+        if (update.isFinal) {
+            const auto src = static_cast<AudioCaptureSource>(source_.load(std::memory_order_acquire));
+            statusText_ = formatDefaultCaptionListeningStatus(cfg, src, paused_.load(std::memory_order_acquire));
         }
+        const size_t prevSegs = reconciler_.segments().size();
+        const bool prevTailStreaming = !reconciler_.segments().empty() && reconciler_.segments().back().streaming;
+        const bool changed = reconciler_.applyTurnUpdate(
+            update, platform::monotonicMs(), routeSupportsTranslation(mode, routeResolved_, route),
+            actions, glossary);
+        const bool curTailStreaming = !reconciler_.segments().empty() && reconciler_.segments().back().streaming;
+        stateMutated = changed || !actions.empty() || reconciler_.segments().size() != prevSegs ||
+                       prevTailStreaming != curTailStreaming;
     }
-    if (trackLocalCommit) {
-        localSpeechStream_.reportCommittedPrefixRatio(gen, committedRatio);
-    }
-    if (!changed) return;
+    if (!stateMutated) return;
 
     notifyUpdated();
-    submitTranslationActions(gen, cfg, route, mode, actions);
-}
-
-void CaptionOrchestrator::handleRealtimeFinal(uint64_t gen, const std::string& finalText) {
-    if (gen != sessionGen_.load(std::memory_order_acquire) ||
-        !active_.load(std::memory_order_acquire) ||
-        paused_.load(std::memory_order_acquire)) return;
-    const auto mode = static_cast<CaptionDisplayMode>(displayMode_.load(std::memory_order_acquire));
-    const CaptionSessionContext ctxSnap = contextAccumulator_.currentContext();
-    const std::string repairedFinal = ctxSnap.glossary.empty()
-        ? finalText
-        : applyGlossaryAsrTrapRepairs(finalText, ctxSnap.glossary);
-
-    AppConfig cfg;
-    ResolvedCaptionRoute route;
-    std::vector<RealtimeSegmentAction> actions;
-    {
-        std::lock_guard<std::mutex> lk(stateMu_);
-        cfg = cfgSnap_;
-        route = cachedRoute_;
-        warmingUp_ = false;
-        isErrorStatus_ = false;
-        const auto src = static_cast<AudioCaptureSource>(source_.load(std::memory_order_acquire));
-        statusText_ = formatDefaultCaptionListeningStatus(cfg, src, paused_.load(std::memory_order_acquire));
-        actions = reconciler_.commitRealtimeFinal(
-            repairedFinal, platform::monotonicMs(), routeSupportsTranslation(mode, routeResolved_, route));
+    if (!actions.empty()) {
+        submitTranslationActions(gen, cfg, route, mode, actions);
     }
-    if (actions.empty()) return;
-
-    notifyUpdated();
-    submitTranslationActions(gen, cfg, route, mode, actions);
 }
 
 void CaptionOrchestrator::handleRealtimeSessionBoundary(uint64_t gen) {
@@ -435,6 +419,7 @@ void CaptionOrchestrator::start(const AppConfig& cfg) {
         cfgSnap_ = cfg;
         routeResolved_ = false;
         wsFallbackForced_ = false;
+        pendingBackfillOnRouteResolve_ = false;
         reconciler_.sealSessionForStop(platform::monotonicMs());
         specGate_.clear();
         isErrorStatus_ = false;
@@ -470,6 +455,8 @@ void CaptionOrchestrator::stopAsync() {
     {
         std::lock_guard<std::mutex> lk(stateMu_);
         if (sessionCancel_) sessionCancel_->store(true, std::memory_order_release);
+        ++translationEpoch_;
+        pendingBackfillOnRouteResolve_ = false;
         reconciler_.sealSessionForStop(platform::monotonicMs());
         specGate_.clear();
         warmingUp_ = false;
@@ -565,16 +552,24 @@ void CaptionOrchestrator::setDisplayMode(CaptionDisplayMode mode, const AppConfi
     std::vector<RealtimeSegmentAction> backfill;
     AppConfig cfgSnap;
     ResolvedCaptionRoute routeSnap;
+    bool canSubmitNow = false;
     {
         std::lock_guard<std::mutex> lk(stateMu_);
         cfgSnap_ = cfg;
         cfgSnap = cfgSnap_;
         routeSnap = cachedRoute_;
+        canSubmitNow = routeResolved_;
         if (mode == CaptionDisplayMode::OriginalOnly) {
+            ++translationEpoch_;
+            pendingBackfillOnRouteResolve_ = false;
             specGate_.clear();
             reconciler_.finishNonActiveStreamingSegments();
         } else if (prev == CaptionDisplayMode::OriginalOnly && isAct) {
-            backfill = reconciler_.collectUntranslatedRecent(4);
+            backfill = reconciler_.collectUntranslatedRecent(6);
+            if (!backfill.empty() && !canSubmitNow) {
+                pendingBackfillOnRouteResolve_ = true;
+                backfill.clear();
+            }
         }
     }
     if (mode == CaptionDisplayMode::OriginalOnly) {
@@ -598,6 +593,8 @@ void CaptionOrchestrator::updateConfig(const AppConfig& cfg) {
     bool targetLangChanged = false;
     bool srcLangsChanged = false;
     bool uiLangChanged = false;
+    bool routeReadySnap = false;
+    const bool setDisplayModeWillBackfill = modeChanged && (curMode == CaptionDisplayMode::OriginalOnly);
     std::vector<RealtimeSegmentAction> backfill;
     ResolvedCaptionRoute routeSnap;
     {
@@ -620,9 +617,19 @@ void CaptionOrchestrator::updateConfig(const AppConfig& cfg) {
             statusText_ = formatDefaultCaptionListeningStatus(cfg, wantSrc, paused_.load(std::memory_order_acquire));
         }
         routeSnap = cachedRoute_;
-        if (isAct && targetLangChanged && !modeChanged && wantMode != CaptionDisplayMode::OriginalOnly) {
+        routeReadySnap = routeResolved_;
+        if (targetLangChanged) {
             specGate_.clear();
-            backfill = reconciler_.collectUntranslatedRecent(4);
+            const bool backfillHere = isAct && !setDisplayModeWillBackfill &&
+                                      (wantMode != CaptionDisplayMode::OriginalOnly);
+            const bool canStreamTrans = backfillHere && routeReadySnap &&
+                                        routeSupportsTranslation(wantMode, true, routeSnap);
+            backfill = reconciler_.prepareTargetLanguageRetranslate(
+                backfillHere ? 6u : 0u, /*markStreaming=*/canStreamTrans);
+            if (backfillHere && !routeReadySnap) {
+                pendingBackfillOnRouteResolve_ = true;
+                backfill.clear();
+            }
         }
     }
 
@@ -635,7 +642,7 @@ void CaptionOrchestrator::updateConfig(const AppConfig& cfg) {
     if (srcChanged) setSource(wantSrc, cfg);
     if (modeChanged) setDisplayMode(wantMode, cfg);
 
-    if (isAct && targetLangChanged && !modeChanged && !backfill.empty() && !aiChanged) {
+    if (isAct && targetLangChanged && !setDisplayModeWillBackfill && !backfill.empty() && routeReadySnap) {
         submitTranslationActions(gen, cfg, routeSnap, wantMode, backfill);
     }
     if (isAct && aiChanged) {
@@ -649,6 +656,7 @@ void CaptionOrchestrator::updateConfig(const AppConfig& cfg) {
 void CaptionOrchestrator::clearTranscript() {
     {
         std::lock_guard<std::mutex> lk(stateMu_);
+        pendingBackfillOnRouteResolve_ = false;
         reconciler_.clear();
         specGate_.clear();
     }
@@ -731,6 +739,8 @@ void CaptionOrchestrator::ctrlWorkerLoop() {
                     active_.load(std::memory_order_acquire)) {
                     const bool wantLocalSpeech = (route.kind == CaptionRouteKind::TwoStageLocalSpeech);
                     const bool needWarmup = wantLocalSpeech && !localSpeechStream_.isSpeechRuntimeRunning();
+                    const auto curDispMode = static_cast<CaptionDisplayMode>(displayMode_.load(std::memory_order_acquire));
+                    std::vector<RealtimeSegmentAction> deferredBackfill;
                     {
                         std::lock_guard<std::mutex> lk(stateMu_);
                         cachedRoute_ = route;
@@ -749,6 +759,12 @@ void CaptionOrchestrator::ctrlWorkerLoop() {
                         } else {
                             statusText_ = formatDefaultCaptionListeningStatus(cfg, wantSource, wantPaused);
                         }
+                        if (pendingBackfillOnRouteResolve_) {
+                            pendingBackfillOnRouteResolve_ = false;
+                            if (curDispMode != CaptionDisplayMode::OriginalOnly) {
+                                deferredBackfill = reconciler_.collectUntranslatedRecent(6);
+                            }
+                        }
                     }
                     if (wantLocalSpeech) {
                         localSpeechStream_.configureSession(gen, cfg, route.localSpeechModel, cancelSnap, needWarmup);
@@ -757,6 +773,9 @@ void CaptionOrchestrator::ctrlWorkerLoop() {
                         useLocalSpeech_.store(true, std::memory_order_release);
                     } else if (useLocalSpeech_.exchange(false, std::memory_order_acq_rel)) {
                         localSpeechStream_.requestStopAndUnload(gen);
+                    }
+                    if (!deferredBackfill.empty()) {
+                        submitTranslationActions(gen, cfg, route, curDispMode, deferredBackfill);
                     }
                     notifyUpdated();
                 }
@@ -797,8 +816,7 @@ void CaptionOrchestrator::ctrlWorkerLoop() {
                     }
 
                     RealtimeCaptionCallbacks rcbs;
-                    rcbs.onInterimTranscript = [this, gen](const std::string& t) { handleRealtimeInterim(gen, t); };
-                    rcbs.onFinalTranscript   = [this, gen](const std::string& t) { handleRealtimeFinal(gen, t); };
+                    rcbs.onTurnUpdate = [this, gen](const CaptionTurnUpdate& upd) { handleTurnUpdate(gen, upd); };
                     rcbs.onStatus = [this, gen](const std::string& st, bool isErr) {
                         if (gen != sessionGen_.load(std::memory_order_acquire)) return;
                         {

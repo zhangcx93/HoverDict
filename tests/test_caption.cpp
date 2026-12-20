@@ -294,17 +294,31 @@ void testLiveCaptionPipelineAndLayout() {
             "This is a massive twenty five word hallucinated paragraph generated from less than one second of quiet background audio noise.",
             "", 0.90));
 
-        // Very long run-on clause splits cleanly into <= 2 balanced display couplets
+        // Pure model-driven line breaks: explicit `\n` splits paired O:/T: lines cleanly;
+        // long single-line clauses are NEVER chopped heuristically on commas or character counts!
         CaptionSegment runOn;
         runOn.id = 99;
         runOn.original = "When official subtitles are completely missing on a fast live stream or technical keynote, "
-                         "real-time clause chunking keeps every passing line readable without flooding the screen.";
+                         "real-time captions stay whole without midpoint comma chopping.";
         runOn.translation = "\xE5\xBD\x93\xE7\x9B\xB4\xE6\x92\xAD\xE6\x88\x96\xE6\x8A\x80\xE6\x9C\xAF\xE6\xBC\x94\xE8\xAE\xB2\xE5\xAE\x8C\xE5\x85\xA8\xE7\xBC\xBA\xE5\xB0\x91\xE5\xAE\x98\xE6\x96\xB9\xE5\xAD\x97\xE5\xB9\x95\xE6\x97\xB6\xEF\xBC\x8C"
-                            "\xE5\xAE\x9E\xE6\x97\xB6\xE6\x84\x8F\xE7\xBE\xA4\xE5\x88\x87\xE5\x88\x86\xE8\x83\xBD\xE8\xAE\xA9\xE6\xAF\x8F\xE4\xB8\x80\xE8\xA1\x8C\xE5\xAD\x97\xE5\xB9\x95\xE9\x83\xBD\xE6\xB8\x85\xE6\x99\xB0\xE6\x98\x93\xE8\xAF\xBB\xE3\x80\x82";
-        auto couplets = splitLongCaptionClauseIfNeeded(runOn, 105, 42);
-        EXPECT_EQ(couplets.size(), static_cast<size_t>(2));
-        EXPECT_TRUE(!couplets[0].original.empty() && !couplets[1].original.empty());
-        EXPECT_TRUE(!couplets[0].translation.empty() && !couplets[1].translation.empty());
+                            "\xE5\xAE\x9E\xE6\x97\xB6\xE5\xAD\x97\xE5\xB9\x95\xE4\xBF\x9D\xE6\x8C\x81\xE5\xAE\x8C\xE6\x95\xB4\xE4\xB8\x8D\xE4\xBC\x9A\xE5\x9C\xA8\xE9\x80\x97\xE5\x8F\xB7\xE5\xA4\x84\xE8\xA2\xAB\xE5\xBC\xBA\xE5\x88\xB6\xE5\x88\x87\xE6\x96\xAD\xE3\x80\x82";
+        auto wholeParts = splitModelNewlineSegments(runOn);
+        EXPECT_EQ(wholeParts.size(), static_cast<size_t>(1));
+
+        auto pMulti = parseCaptionProtocolText(
+            "O: First subtitle line from Omni\nSecond subtitle line from Omni\n"
+            "T: \xE7\xAC\xAC\xE4\xB8\x80\xE8\xA1\x8C\xE5\xAD\x97\xE5\xB9\x95\n\xE7\xAC\xAC\xE4\xBA\x8C\xE8\xA1\x8C\xE5\xAD\x97\xE5\xB9\x95",
+            CaptionDisplayMode::Bilingual);
+        CaptionReconciler multiRec;
+        uint64_t msId = multiRec.beginSegment(false, 5000);
+        multiRec.finalizeSegment(msId, pMulti, 5100, false, /*allowPostHocSplit=*/true);
+        EXPECT_EQ(multiRec.segments().size(), static_cast<size_t>(2));
+        if (multiRec.segments().size() == 2) {
+            EXPECT_EQ(multiRec.segments()[0].original, std::string("First subtitle line from Omni"));
+            EXPECT_EQ(multiRec.segments()[0].translation, std::string("\xE7\xAC\xAC\xE4\xB8\x80\xE8\xA1\x8C\xE5\xAD\x97\xE5\xB9\x95"));
+            EXPECT_EQ(multiRec.segments()[1].original, std::string("Second subtitle line from Omni"));
+            EXPECT_EQ(multiRec.segments()[1].translation, std::string("\xE7\xAC\xAC\xE4\xBA\x8C\xE8\xA1\x8C\xE5\xAD\x97\xE5\xB9\x95"));
+        }
     }
 
     // 4) CaptionClient Route Resolution & SpeechRecognition Model Catalog / Auto-Bind Protection
@@ -593,7 +607,7 @@ void testLiveCaptionPipelineAndLayout() {
         removeFileIfExistsW(cfgPath);
     }
 
-    // 6) Stream Alignment, Multilingual Case-Folding, Smart Quotes, Korean Peeling & Monologue Rewrite Safety
+    // 6) Stream Alignment, Multilingual Case-Folding, Smart Quotes, Extreme Run-On Split & In-Place Rewrite Safety
     {
         // A) Accented Latin / Cyrillic / Greek case-folding & 2-letter Cyrillic non-fuzzy-collision
         EXPECT_EQ(normalizeCaptionCompareKey("\xC3\x8D""bamos \xC3\x89""tait \xC3\x9C""ber \xD0\xAD\xD1\x82\xD0\xBE"),
@@ -618,24 +632,21 @@ void testLiveCaptionPipelineAndLayout() {
             EXPECT_EQ(smartSents[3], std::string("\xE7\xBB\xA7\xE7\xBB\xAD\xE6\xB5\x8B\xE8\xAF\x95"));
         }
 
-        // C) Heavy ASR rewrite of last committed clause in a multi-sentence monologue NEVER re-duplicates earlier rows
+        // C) Heavy ASR rewrite of an open-turn sentence reconciles 1-to-1 in-place with ZERO duplicate rows
         CaptionReconciler rewriteRec;
         std::vector<RealtimeSegmentAction> rwActs;
         EXPECT_TRUE(rewriteRec.applyRealtimeInterim(
             "The architecture handles ten thousand requests per second. "
             "And we built it for the team. Now latency", 1000, true, rwActs));
-        // Second consecutive interim confirms leading S1 & S2 via LA-2 before committing immutable anchors
-        EXPECT_TRUE(rewriteRec.applyRealtimeInterim(
-            "The architecture handles ten thousand requests per second. "
-            "And we built it for the team. Now latency stays", 1150, true, rwActs));
         EXPECT_EQ(rewriteRec.segments().size(), static_cast<size_t>(3));
         const uint64_t rId0 = rewriteRec.segments()[0].id;
         const uint64_t rId1 = rewriteRec.segments()[1].id;
         const uint64_t rId2 = rewriteRec.segments()[2].id;
-        rewriteRec.updateSegmentTranslation(rId0, "ZH_S1", true, 1180);
-        rewriteRec.updateSegmentTranslation(rId1, "ZH_S2", true, 1190);
+        rewriteRec.updateSegmentTranslation(rId0, "ZH_S1", false, 1180, true);
+        rewriteRec.updateSegmentTranslation(rId1, "ZH_S2", false, 1190, true);
 
-        // Sentence 2 is heavily rewritten (>60% words changed) while Sentence 3 extends: 0 duplicate rows!
+        // Sentence 2 is heavily rewritten (>60% words changed) while Sentence 3 extends:
+        // 0 duplicate rows, S1 untouched (0 actions), S2 mutates in-place & drops stale disjoint translation!
         EXPECT_TRUE(rewriteRec.applyRealtimeInterim(
             "The architecture handles ten thousand requests per second. "
             "But they designed those modules around users. Now latency stays ultra low", 1300, true, rwActs));
@@ -644,39 +655,55 @@ void testLiveCaptionPipelineAndLayout() {
         EXPECT_EQ(rewriteRec.segments()[1].id, rId1);
         EXPECT_EQ(rewriteRec.segments()[2].id, rId2);
         EXPECT_EQ(rewriteRec.segments()[0].translation, std::string("ZH_S1"));
-        EXPECT_EQ(rewriteRec.segments()[1].translation, std::string("ZH_S2"));
+        EXPECT_EQ(rewriteRec.segments()[1].original, std::string("But they designed those modules around users."));
+        EXPECT_TRUE(rewriteRec.segments()[1].translation.empty());
         EXPECT_EQ(rewriteRec.segments()[2].original, std::string("Now latency stays ultra low"));
+        bool touchedS1 = false;
+        for (const auto& a : rwActs) {
+            if (a.segId == rId0) touchedS1 = true;
+        }
+        EXPECT_TRUE(!touchedS1);
 
-        // Middle-anchor rewrite resyncs cleanly onto Sentence 3 without duplicating anything (2 frames confirm S3)
+        // Expanding to a 4th sentence appends cleanly with zero duplication
         EXPECT_TRUE(rewriteRec.applyRealtimeInterim(
             "The architecture handles ten thousand requests per second. "
-            "Completely rewritten middle clause words here. Now latency stays ultra low. Fourth", 1600, true, rwActs));
-        EXPECT_TRUE(rewriteRec.applyRealtimeInterim(
-            "The architecture handles ten thousand requests per second. "
-            "Completely rewritten middle clause words here. Now latency stays ultra low. Fourth begins", 1750, true, rwActs));
+            "Completely rewritten middle clause words here. Now latency stays ultra low. Fourth begins",
+            1600, true, rwActs));
         EXPECT_EQ(rewriteRec.segments().size(), static_cast<size_t>(4));
+        EXPECT_EQ(rewriteRec.segments()[0].id, rId0);
+        EXPECT_EQ(rewriteRec.segments()[2].id, rId2);
         EXPECT_EQ(rewriteRec.segments()[2].original, std::string("Now latency stays ultra low."));
         EXPECT_EQ(rewriteRec.segments()[3].original, std::string("Fourth begins"));
 
-        // D) Korean space-delimited eojeol clause peeling never slices a Korean word mid-eojeol
-        const std::string koRunOn =
-            "\xEC\x98\xA4\xEB\x8A\x98 \xEC\x9A\xB0\xEB\xA6\xAC\xEA\xB0\x80 \xEC\x8B\xA4\xEC\x8B\x9C\xEA\xB0\x84 "
-            "\xEC\x9E\x90\xEB\xA7\x89 \xEC\x8B\x9C\xEC\x8A\xA4\xED\x85\x9C\xEC\x9D\x98 \xEB\xB0\x98\xEC\x9D\x91 "
-            "\xEC\x86\x8D\xEB\x8F\x84\xEC\x99\x80 \xEB\xB2\x88\xEC\x97\xAD \xED\x92\x88\xEC\xA7\x88\xEC\x9D\x84 "
-            "\xED\x95\xA8\xEA\xBB\x98 \xEC\xA0\x90\xEA\xB2\x80\xED\x95\x98\xEA\xB3\xA0 \xEC\x9E\x88\xEC\x8A\xB5\xEB\x8B\x88\xEB\x8B\xA4";
-        std::string koHead, koRest;
-        EXPECT_TRUE(tryPeelLongRunOnClause(koRunOn, koHead, koRest));
-        // Joining `koHead + " " + koRest` must reproduce `koRunOn` verbatim (proving split occurred at a space!)
-        EXPECT_EQ(koHead + " " + koRest, koRunOn);
+        // D) splitCaptionSentences splits strictly on explicit model `\n` line breaks & terminal punctuation
+        //    (never chops unpunctuated run-on sentences mid-clause on commas or word counts!)
+        {
+            auto nlSents = splitCaptionSentences("First line without period\nSecond line without period\nThird.");
+            EXPECT_EQ(nlSents.size(), static_cast<size_t>(3));
+            if (nlSents.size() == 3) {
+                EXPECT_EQ(nlSents[0], std::string("First line without period"));
+                EXPECT_EQ(nlSents[1], std::string("Second line without period"));
+                EXPECT_EQ(nlSents[2], std::string("Third."));
+            }
 
-        // E) Oversized unpunctuated final commit peels into >= 2 readable segments
-        CaptionReconciler finalPeelRec;
-        auto fpActs = finalPeelRec.commitRealtimeFinal(
-            "When a speaker delivers a very fast continuous thirty word explanation without any terminal period "
-            "at all because the microphone stayed open across multiple connected clauses in real time",
-            2000, true);
-        EXPECT_TRUE(fpActs.size() >= 2);
-        EXPECT_EQ(finalPeelRec.segments().size(), fpActs.size());
+            const std::string longCommaClause =
+                "When a fast speaker explains complex distributed systems across multiple data centers "
+                "without pausing for a single terminal period, the subtitle overlay wraps naturally "
+                "instead of heuristically chopping mid-sentence at commas";
+            auto keptWhole = splitCaptionSentences(longCommaClause);
+            EXPECT_EQ(keptWhole.size(), static_cast<size_t>(1));
+            if (keptWhole.size() == 1) EXPECT_EQ(keptWhole[0], longCommaClause);
+        }
+
+        // E) Turn updates honor model-emitted `\n` line breaks directly while keeping single-sentence turns whole
+        CaptionReconciler nlTurnRec;
+        std::vector<RealtimeSegmentAction> nlActs;
+        nlTurnRec.applyTurnUpdate(CaptionTurnUpdate{ 1, "", "Clause one\nClause two", true }, 2000, true, nlActs);
+        EXPECT_EQ(nlTurnRec.segments().size(), static_cast<size_t>(2));
+        if (nlTurnRec.segments().size() == 2) {
+            EXPECT_EQ(nlTurnRec.segments()[0].original, std::string("Clause one"));
+            EXPECT_EQ(nlTurnRec.segments()[1].original, std::string("Clause two"));
+        }
 
         // F) Session stop sealing prevents next session from matching old anchors or overwriting last row,
         //    and collectUntranslatedRecent skips confirmed sameLanguage rows
@@ -857,8 +884,8 @@ void testLiveCaptionPipelineAndLayout() {
         EXPECT_TRUE(!blockedStreamPrep.extendingExistingSegment);
     }
 
-    // 9) Local growing-window ASR (LocalSpeechAudioWindow), <asr_text> sanitization, glossary ASR-trap
-    //    repairs, sliding-window suffix anchor matching, and mixed Latin/CJK sentence splitting
+    // 9) Local growing-window ASR (LocalSpeechAudioWindow 20s/26s monologue window & valley cut),
+    //    Qwen3-ASR native prefix-rollback & language-header parsing, glossary repairs, and cross-turn echo hygiene
     {
         // A) Qwen3-ASR `<asr_text>` tag & system context builder + echo rejection
         EXPECT_EQ(sanitizeCaptionTranscript("language English<asr_text>Hello world!"), std::string("Hello world!"));
@@ -894,40 +921,66 @@ void testLiveCaptionPipelineAndLayout() {
         EXPECT_EQ(joinOverlapDedupedTranscript("I think that.", "we should deploy now"),
                   std::string("I think that we should deploy now"));
 
-        // D) Sliding-window clipped `lastAnchor` tail-suffix alignment (Fallback 3: English + CJK)
+        // D) computeQwenAsrStablePrefix & parseQwenAsrLanguageHeader:
+        //    English 5-word rollback (<=6 words returns empty), CJK 8-char rollback without splitting
+        //    embedded ASCII tokens like `GPT-4o`, and native language/silence/<asr_text> header parsing
         {
-            const auto ancEn = extractCaptionAnchorTokenNorms("We tested the new streaming caption pipeline yesterday.");
-            std::vector<const std::vector<std::string>*> ancList{ &ancEn };
-            std::string remEn;
-            EXPECT_TRUE(stripCommittedTurnAnchors(
-                "streaming caption pipeline yesterday. Now let's verify latency", ancList, remEn));
-            EXPECT_EQ(remEn, std::string("Now let's verify latency"));
+            // English: <= 6 words returns empty (no premature prefix lock)
+            EXPECT_TRUE(computeQwenAsrStablePrefix("Hello world").empty());
+            EXPECT_TRUE(computeQwenAsrStablePrefix("We have never stopped trying now").empty());
+            // 7+ words rolls back trailing 5 words cleanly while keeping settled earlier punctuation intact
+            EXPECT_EQ(computeQwenAsrStablePrefix("We have never stopped considering this right"),
+                      std::string("We have"));
+            EXPECT_EQ(computeQwenAsrStablePrefix("First sentence done. Now we are testing five trailing words"),
+                      std::string("First sentence done. Now we"));
 
-            const auto ancZh = extractCaptionAnchorTokenNorms(
-                "\xE4\xBB\x8A\xE5\xA4\xA9\xE6\x88\x91\xE4\xBB\xAC\xE6\xB5\x8B\xE8\xAF\x95\xE6\x9C\xAC\xE5\x9C\xB0\xE5\xAE\x9E\xE6\x97\xB6\xE5\xAD\x97\xE5\xB9\x95\xE3\x80\x82");
-            std::vector<const std::vector<std::string>*> zhList{ &ancZh };
-            std::string remZh;
-            EXPECT_TRUE(stripCommittedTurnAnchors(
-                "\xE6\x9C\xAC\xE5\x9C\xB0\xE5\xAE\x9E\xE6\x97\xB6\xE5\xAD\x97\xE5\xB9\x95\xE3\x80\x82\xE6\x95\x88\xE6\x9E\x9C\xE5\xBE\x88\xE5\xA5\xBD",
-                zhList, remZh));
-            EXPECT_EQ(remZh, std::string("\xE6\x95\x88\xE6\x9E\x9C\xE5\xBE\x88\xE5\xA5\xBD"));
+            // CJK: <= 10 non-space codepoints returns empty; 16 chars rolls back 8 trailing chars
+            EXPECT_TRUE(computeQwenAsrStablePrefix(
+                "\xE4\xBB\x8A\xE5\xA4\xA9\xE6\x88\x91\xE4\xBB\xAC\xE6\xB5\x8B\xE8\xAF\x95\xE5\xAE\x9E\xE6\x97\xB6\xE5\xAD\x97\xE5\xB9\x95").empty());
+            EXPECT_EQ(computeQwenAsrStablePrefix(
+                          "\xE4\xBB\x8A\xE5\xA4\xA9\xE6\x88\x91\xE4\xBB\xAC\xE4\xB8\x80\xE8\xB5\xB7\xE6\xB5\x8B\xE8\xAF\x95"
+                          "\xE6\x9C\xAC\xE5\x9C\xB0\xE5\xAE\x9E\xE6\x97\xB6\xE8\xAF\xAD\xE9\x9F\xB3\xE5\xAD\x97\xE5\xB9\x95"),
+                      std::string("\xE4\xBB\x8A\xE5\xA4\xA9\xE6\x88\x91\xE4\xBB\xAC\xE4\xB8\x80\xE8\xB5\xB7\xE6\xB5\x8B\xE8\xAF\x95"));
+            // CJK rollback landing mid-token inside `GPT-4o` backs off cleanly before `GPT-4o` (never slices it!)
+            EXPECT_EQ(computeQwenAsrStablePrefix(
+                          "\xE6\x88\x91\xE4\xBB\xAC\xE4\xBB\x8A\xE5\xA4\xA9\xE6\xB5\x8B\xE8\xAF\x95 GPT-4o "
+                          "\xE5\x9C\xA8\xE6\x9C\xAC\xE5\x9C\xB0\xE8\xBF\x90\xE8\xA1\x8C"),
+                      std::string("\xE6\x88\x91\xE4\xBB\xAC\xE4\xBB\x8A\xE5\xA4\xA9\xE6\xB5\x8B\xE8\xAF\x95"));
+            // Once `GPT-4o` is safely past the 8-char rollback margin, it stays intact inside the stable prefix
+            EXPECT_EQ(computeQwenAsrStablePrefix(
+                          "\xE6\x88\x91\xE4\xBB\xAC\xE4\xBB\x8A\xE5\xA4\xA9\xE6\xB5\x8B\xE8\xAF\x95 GPT-4o "
+                          "\xE5\x9C\xA8\xE6\x9C\xAC\xE5\x9C\xB0\xE8\xBF\x90\xE8\xA1\x8C\xE7\x9A\x84\xE6\x95\x88\xE6\x9E\x9C\xE9\x9D\x9E\xE5\xB8\xB8\xE5\x87\xBA\xE8\x89\xB2"),
+                      std::string("\xE6\x88\x91\xE4\xBB\xAC\xE4\xBB\x8A\xE5\xA4\xA9\xE6\xB5\x8B\xE8\xAF\x95 GPT-4o "
+                                  "\xE5\x9C\xA8\xE6\x9C\xAC\xE5\x9C\xB0\xE8\xBF\x90"));
 
-            // Clean valley slide drops committed S1 completely right before open active tail S2 ->
-            // S2 continues in place on the SAME segment ID with ZERO duplication or forced line break!
-            CaptionReconciler slideRec;
-            std::vector<RealtimeSegmentAction> sActs;
-            slideRec.applyRealtimeInterim("First sentence finished. Second sentence is in progress", 1000, false, sActs);
-            slideRec.applyRealtimeInterim("First sentence finished. Second sentence is in progress now", 1500, false, sActs);
-            EXPECT_EQ(slideRec.segments().size(), static_cast<size_t>(2));
-            const uint64_t tailIdBeforeSlide = slideRec.segments()[1].id;
-            slideRec.applyRealtimeInterim("Second sentence is in progress now and keeps flowing", 2100, false, sActs);
-            EXPECT_EQ(slideRec.segments().size(), static_cast<size_t>(2));
-            EXPECT_EQ(slideRec.segments()[1].id, tailIdBeforeSlide);
-            EXPECT_EQ(slideRec.segments()[1].original, std::string("Second sentence is in progress now and keeps flowing"));
+            // parseQwenAsrLanguageHeader: reasoning_content, `language None` silence, and raw `<asr_text>` fallback
+            std::string langHdr;
+            bool isSil = false;
+            EXPECT_TRUE(parseQwenAsrLanguageHeader("language English", "Hello world.", langHdr, isSil));
+            EXPECT_EQ(langHdr, std::string("language English"));
+            EXPECT_TRUE(!isSil);
+
+            EXPECT_TRUE(parseQwenAsrLanguageHeader("language Chinese\n", "\xE5\xA4\xA7\xE5\xAE\xB6\xE5\xA5\xBD", langHdr, isSil));
+            EXPECT_EQ(langHdr, std::string("language Chinese"));
+            EXPECT_TRUE(!isSil);
+
+            EXPECT_TRUE(parseQwenAsrLanguageHeader("language None", "", langHdr, isSil));
+            EXPECT_TRUE(langHdr.empty() && isSil);
+
+            EXPECT_TRUE(parseQwenAsrLanguageHeader("", "language Japanese<asr_text>\xE3\x81\x93\xE3\x82\x93\xE3\x81\xAB\xE3\x81\xA1\xE3\x81\xAF", langHdr, isSil));
+            EXPECT_EQ(langHdr, std::string("language Japanese"));
+            EXPECT_TRUE(!isSil);
+
+            EXPECT_TRUE(parseQwenAsrLanguageHeader("", "language None<asr_text>", langHdr, isSil));
+            EXPECT_TRUE(langHdr.empty() && isSil);
+
+            EXPECT_TRUE(!parseQwenAsrLanguageHeader("", "Plain transcript without language header.", langHdr, isSil));
+            EXPECT_TRUE(langHdr.empty() && !isSil);
         }
 
         // E) LocalSpeechAudioWindow: growing re-decode snapshots, 450ms breath stays in SAME utterance,
-        //    800ms pause triggers zero-cost final reuse, monologue energy-valley slide, and latency adaptation!
+        //    800ms pause triggers zero-cost final reuse, 12s intact utterance (zero blind mid-cut!),
+        //    20s/26s monologue low-energy valley cut with ~80ms guard (zero 5s overlap), and latency adaptation!
         {
             LocalSpeechAudioWindow win;
             LocalAsrDecodeTask task;
@@ -962,7 +1015,7 @@ void testLiveCaptionPipelineAndLayout() {
             win.recordInterimResult(task.utteranceId, task.totalVoicedAtSnap, task.trailingSilenceFrames,
                                     "Complete auto-corrected sentence.");
 
-            // Remaining 700ms silence reaches 800ms end-of-utterance pause -> zero-cost reuse FINAL!
+            // Remaining 700ms silence reaches 700ms+ end-of-utterance pause -> zero-cost reuse FINAL!
             std::vector<int16_t> sil700((kCaptionSampleRate * 700) / 1000, 0);
             win.feedPcm16(sil700.data(), sil700.size());
             EXPECT_TRUE(!win.isInUtterance());
@@ -970,23 +1023,97 @@ void testLiveCaptionPipelineAndLayout() {
             EXPECT_TRUE(task.isFinal && task.reuseCachedTranscript);
             EXPECT_EQ(task.cachedFinalTranscript, std::string("Complete auto-corrected sentence."));
 
-            // Monologue energy-valley sliding window keeps bounded active frame count while preserving tail overlap
-            win.reset();
+            // 12s continuous utterance stays intact as ONE utteranceId (zero blind mid-utterance cut!)
+            LocalSpeechAudioWindow win12;
+            LocalAsrDecodeTask t12;
             auto sp1000 = makeSineSpeechPcm16(1000, 0.30f);
-            for (int sec = 0; sec < 15; ++sec) {
-                win.feedPcm16(sp1000.data(), sp1000.size());
-                while (win.tryPopNextTask(task)) {}
+            uint64_t utt12 = 0;
+            bool sawMidFinal12 = false;
+            for (int sec = 0; sec < 12; ++sec) {
+                win12.feedPcm16(sp1000.data(), sp1000.size());
+                while (win12.tryPopNextTask(t12)) {
+                    if (t12.isFinal) sawMidFinal12 = true;
+                    if (utt12 == 0) utt12 = t12.utteranceId;
+                    else EXPECT_EQ(t12.utteranceId, utt12);
+                }
             }
-            EXPECT_TRUE(win.isInUtterance());
-            EXPECT_TRUE(win.activeFrameCount() < 575u && win.activeFrameCount() >= 180u);
+            EXPECT_TRUE(!sawMidFinal12 && utt12 > 0);
+            EXPECT_TRUE(win12.isInUtterance());
+            EXPECT_EQ(win12.activeFrameCount(), static_cast<size_t>(600));
+            std::vector<int16_t> endSil800((kCaptionSampleRate * 800) / 1000, 0);
+            win12.feedPcm16(endSil800.data(), endSil800.size());
+            EXPECT_TRUE(!win12.isInUtterance());
+            EXPECT_TRUE(win12.tryPopNextTask(t12));
+            EXPECT_TRUE(t12.isFinal && t12.utteranceId == utt12);
+            EXPECT_TRUE(t12.pcm16Mono.size() >= (kCaptionSampleRate * 11500) / 1000);
 
-            // Latency adaptation slows cadence & trims ceiling on slow CPUs, restores fast cadence on fast GPUs
+            // 20s soft breath-pause cut: cuts cleanly at 20.2s pause, emits isFinal for utt=1,
+            // opens utt=2 with ~80ms guard (zero 5s overlap!)
+            LocalSpeechAudioWindow win20;
+            LocalAsrDecodeTask t20;
+            auto sp20200 = makeSineSpeechPcm16(20200, 0.30f);
+            std::vector<int16_t> breath200((kCaptionSampleRate * 200) / 1000, 0);
+            auto cont600 = makeSineSpeechPcm16(600, 0.30f);
+            win20.feedPcm16(sp20200.data(), sp20200.size());
+            while (win20.tryPopNextTask(t20)) {
+                EXPECT_TRUE(!t20.isFinal && t20.utteranceId == 1);
+            }
+            win20.feedPcm16(breath200.data(), breath200.size());
+            win20.feedPcm16(cont600.data(), cont600.size());
+            bool saw20Final = false, saw20NextUtt = false;
+            while (win20.tryPopNextTask(t20)) {
+                if (t20.isFinal && t20.utteranceId == 1) saw20Final = true;
+                if (!t20.isFinal && t20.utteranceId == 2) saw20NextUtt = true;
+            }
+            EXPECT_TRUE(saw20Final && saw20NextUtt);
+            EXPECT_TRUE(win20.isInUtterance() && win20.activeFrameCount() <= 55u);
+
+            // 27s non-stop monologue with a 120ms low-energy valley (< 180ms soft pause) crosses 26s hard ceiling:
+            // cuts cleanly at the valley, emits isFinal=true for utt=1, opens utt=2 with only ~80ms guard!
+            LocalSpeechAudioWindow win27;
+            LocalAsrDecodeTask t27;
+            auto sp25600 = makeSineSpeechPcm16(25600, 0.30f);
+            win27.feedPcm16(sp25600.data(), sp25600.size());
+            uint64_t utt27 = 0;
+            bool sawEarlyFinal27 = false;
+            while (win27.tryPopNextTask(t27)) {
+                if (t27.isFinal) sawEarlyFinal27 = true;
+                if (utt27 == 0) utt27 = t27.utteranceId;
+            }
+            EXPECT_TRUE(!sawEarlyFinal27 && utt27 == 1 && win27.activeFrameCount() == 1280u);
+
+            std::vector<int16_t> valley120((kCaptionSampleRate * 120) / 1000, 0);
+            auto sp1280 = makeSineSpeechPcm16(1280, 0.30f);
+            win27.feedPcm16(valley120.data(), valley120.size());
+            win27.feedPcm16(sp1280.data(), sp1280.size());
+
+            bool sawUtt1Final = false;
+            size_t utt1FinalSamples = 0;
+            bool sawUtt2Interim = false;
+            uint64_t utt2Id = 0;
+            while (win27.tryPopNextTask(t27)) {
+                if (t27.isFinal && t27.utteranceId == utt27) {
+                    sawUtt1Final = true;
+                    utt1FinalSamples = t27.pcm16Mono.size();
+                } else if (!t27.isFinal && t27.utteranceId > utt27) {
+                    sawUtt2Interim = true;
+                    utt2Id = t27.utteranceId;
+                }
+            }
+            EXPECT_TRUE(sawUtt1Final);
+            EXPECT_TRUE(utt1FinalSamples >= (kCaptionSampleRate * 25000) / 1000);
+            EXPECT_TRUE(sawUtt2Interim && utt2Id == utt27 + 1);
+            // Only ~80ms guard + 1.28s post-valley continuation (zero 5s overlap!)
+            EXPECT_TRUE(win27.isInUtterance() && win27.activeFrameCount() <= 80u);
+
+            // Latency adaptation slows cadence & trims ceiling on slow CPUs, restores 20s ceiling on fast GPUs
+            win.reset();
             win.adaptToDecodeLatencyMs(1800);
             win.adaptToDecodeLatencyMs(1800);
-            EXPECT_TRUE(win.effectiveStepFrames() >= 60u && win.effectiveSoftSlideFrames() <= 300u);
+            EXPECT_TRUE(win.effectiveStepFrames() >= 60u && win.effectiveSoftSlideFrames() <= 500u);
             for (int k = 0; k < 10; ++k) win.adaptToDecodeLatencyMs(150);
             EXPECT_EQ(win.effectiveStepFrames(), static_cast<size_t>(28));
-            EXPECT_EQ(win.effectiveSoftSlideFrames(), static_cast<size_t>(450));
+            EXPECT_EQ(win.effectiveSoftSlideFrames(), static_cast<size_t>(1000));
         }
 
         // F) Freshness-gated rolling translation context: expires stale pre-pause turns, stops across topic gaps,
@@ -1022,60 +1149,31 @@ void testLiveCaptionPipelineAndLayout() {
             EXPECT_TRUE(localFinalCtx.find("Old video") == std::string::npos);
         }
 
-        // G) Streaming reconciler immunity to leaked 1-word post-slide shards ("Cases.") and
-        //    clipped trailing-suffix interims/finals ("Are primarily driven by selection. That is.")
+        // G) Language-agnostic exact whole-row reconnect replay guard (zero heuristic suffix chewing)
         {
-            CaptionReconciler shardRec;
+            CaptionReconciler echoRec;
             std::vector<RealtimeSegmentAction> acts;
-            shardRec.applyRealtimeInterim(
-                "First of all, just in the purely biological cases. So, so the claim that the properties of natural",
-                1000, false, acts);
-            shardRec.applyRealtimeInterim(
-                "First of all, just in the purely biological cases. So, so the claim that the properties of natural",
-                1500, false, acts);
-            EXPECT_EQ(shardRec.segments().size(), static_cast<size_t>(2));
-            const uint64_t claimSegId = shardRec.segments()[1].id;
-            const double ratio = shardRec.computeTurnCommittedRatio(
-                "First of all, just in the purely biological cases. So, so the claim that the properties of natural");
-            EXPECT_TRUE(ratio > 0.35 && ratio < 0.70);
+            EXPECT_TRUE(echoRec.applyTurnUpdate(
+                CaptionTurnUpdate{ 1, "We optimized the pipeline for real-time audio.",
+                                   "We optimized the pipeline for real-time audio.", true },
+                1000, false, acts));
+            EXPECT_EQ(echoRec.segments().size(), static_cast<size_t>(1));
 
-            // Rolling window slid right before "cases." -> leaks 1-word shard "Cases." ahead of open tail!
-            shardRec.applyRealtimeInterim(
-                "Cases. So, so the claim that the properties of natural things are primarily driven by selection\xE2\x80\x94that is.",
-                2100, false, acts);
-            EXPECT_EQ(shardRec.segments().size(), static_cast<size_t>(2));
-            EXPECT_EQ(shardRec.segments()[1].id, claimSegId);
-            EXPECT_EQ(shardRec.segments()[1].original,
-                      std::string("So, so the claim that the properties of natural things are primarily driven by selection\xE2\x80\x94that is."));
+            // Turn 2 replaying Turn 1 verbatim on a reconnect is suppressed cleanly
+            EXPECT_TRUE(!echoRec.applyTurnUpdate(
+                CaptionTurnUpdate{ 2, "", "We optimized the pipeline for real-time audio.", true },
+                1400, false, acts));
+            EXPECT_EQ(echoRec.segments().size(), static_cast<size_t>(1));
 
-            // Clipped suffix interim & FINAL must NEVER overwrite or re-emit trailing fragments!
-            shardRec.applyRealtimeInterim("Are primarily driven by selection. That is.", 2600, false, acts);
-            EXPECT_EQ(shardRec.segments().size(), static_cast<size_t>(2));
-            EXPECT_EQ(shardRec.segments()[1].original,
-                      std::string("So, so the claim that the properties of natural things are primarily driven by selection\xE2\x80\x94that is."));
-
-            auto finActs = shardRec.commitRealtimeFinal("Are primarily driven by selection. That is.", 3200, false);
-            EXPECT_EQ(shardRec.segments().size(), static_cast<size_t>(2));
-            EXPECT_EQ(finActs.size(), static_cast<size_t>(1));
-            EXPECT_EQ(shardRec.segments()[1].id, claimSegId);
-            EXPECT_EQ(shardRec.segments()[1].original,
-                      std::string("So, so the claim that the properties of natural things are primarily driven by selection\xE2\x80\x94that is."));
-
-            // Clipped suffix followed by NEW words seamlessly stitches onto the open active tail!
-            CaptionReconciler stitchRec;
-            std::vector<RealtimeSegmentAction> stActs;
-            stitchRec.applyRealtimeInterim(
-                "So the claim that the properties of natural things are primarily driven by",
-                1000, false, stActs);
-            stitchRec.applyRealtimeInterim(
-                "are primarily driven by selection and evolution.",
-                1600, false, stActs);
-            EXPECT_EQ(stitchRec.segments().size(), static_cast<size_t>(1));
-            EXPECT_EQ(stitchRec.segments()[0].original,
-                      std::string("So the claim that the properties of natural things are primarily driven by selection and evolution."));
+            // Turn 3 containing replayed Turn 1 + new sentence keeps only the new sentence
+            EXPECT_TRUE(echoRec.applyTurnUpdate(
+                CaptionTurnUpdate{ 3, "", "We optimized the pipeline for real-time audio. And now latency stays low.", true },
+                1800, false, acts));
+            EXPECT_EQ(echoRec.segments().size(), static_cast<size_t>(2));
+            EXPECT_EQ(echoRec.segments()[1].original, std::string("And now latency stays low."));
         }
 
-        // H) Quiet baritone startup detection, pause-safe non-chopping finalization, and commit-aware trimming
+        // H) Quiet baritone startup detection
         {
             LocalSpeechAudioWindow quietWin;
             // Quiet calm baritone voice (~110 Hz fundamental + 220/330 Hz harmonics at low amplitude 0.012)
@@ -1092,35 +1190,644 @@ void testLiveCaptionPipelineAndLayout() {
             EXPECT_TRUE(quietWin.isInUtterance());
             EXPECT_TRUE(quietWin.tryPopNextTask(qTask));
             EXPECT_TRUE(!qTask.isFinal && !qTask.pcm16Mono.empty());
+        }
+    }
 
-            // 9.2s single utterance followed by natural 750ms end pause MUST finalize intact (zero mid-pause chop!)
-            LocalSpeechAudioWindow pauseWin;
-            auto sp9200 = makeSineSpeechPcm16(9200, 0.25f);
-            pauseWin.feedPcm16(sp9200.data(), sp9200.size());
-            while (pauseWin.tryPopNextTask(qTask)) {}
-            const size_t framesBeforePause = pauseWin.activeFrameCount();
-            EXPECT_TRUE(framesBeforePause >= 450u);
-            std::vector<int16_t> endPause750((kCaptionSampleRate * 750) / 1000, 0);
-            pauseWin.feedPcm16(endPause750.data(), endPause750.size());
-            EXPECT_TRUE(!pauseWin.isInUtterance());
-            EXPECT_TRUE(pauseWin.tryPopNextTask(qTask));
-            EXPECT_TRUE(qTask.isFinal && qTask.pcm16Mono.size() >= (kCaptionSampleRate * 8500) / 1000);
+    // 10) Unified Turn Reconciliation (`CaptionReconciler::applyTurnUpdate`), Exact Screenshot Regression,
+    //     Native `stablePrefix` Locking, Speculative Gate, Self-Echo-Free Local ASR Prompt,
+    //     Lossless Valley Cut, and Unicode Glossary Word Boundaries
+    {
+        // A) Exact screenshot regression (`CaptionReconciler::applyTurnUpdate`):
+        //    heavy mid-turn ASR rewrite + slot consolidation preserves segment ID in-place with least focus reset,
+        //    discards surplus draft slot with `cancelOnly=true`, and produces ZERO duplicate segments!
+        {
+            CaptionReconciler rec;
+            std::vector<RealtimeSegmentAction> acts;
+            constexpr uint64_t kTurnId = 42;
+            const std::string finalRevised =
+                "As you think, from the moment Sergniaz raised the banner of rebellion, "
+                "we have never stopped considering how to protect the world that comes after from the abyss.";
 
-            // Commit-aware trimming trims cleanly behind committed prefix without losing uncommitted active tail
-            LocalSpeechAudioWindow commitWin;
-            auto sp7600 = makeSineSpeechPcm16(7600, 0.25f);
-            commitWin.feedPcm16(sp7600.data(), sp7600.size());
-            LocalAsrDecodeTask cSnap;
-            EXPECT_TRUE(commitWin.tryPopNextTask(cSnap));
-            commitWin.recordCommittedPrefixRatio(cSnap.utteranceId, cSnap.totalFramesAtSnap,
-                                                 cSnap.windowFramesAtSnap, 0.55);
-            std::vector<int16_t> gap100((kCaptionSampleRate * 100) / 1000, 0);
-            auto sp300 = makeSineSpeechPcm16(300, 0.25f);
-            commitWin.feedPcm16(gap100.data(), gap100.size());
-            commitWin.feedPcm16(sp300.data(), sp300.size());
-            EXPECT_TRUE(commitWin.isInUtterance());
-            // Trimmed roughly ~160 frames from 7.6s -> ~4.5s..5.5s (retaining 100% of uncommitted 45% tail + ~0.9s overlap)
-            EXPECT_TRUE(commitWin.activeFrameCount() < 320u && commitWin.activeFrameCount() >= 180u);
+            // Frame 1: early mishearing opens slot 0
+            EXPECT_TRUE(rec.applyTurnUpdate(
+                CaptionTurnUpdate{ kTurnId, "", "You think?", false }, 1000, true, acts));
+            EXPECT_EQ(rec.segments().size(), static_cast<size_t>(1));
+            const uint64_t id0 = rec.segments()[0].id;
+            rec.updateSegmentTranslation(id0, "DRAFT_YOU_THINK", false, 1100, true);
+
+            // Frame 2: speculative 2-sentence hypothesis mutates slot 0 in-place & opens slot 1
+            EXPECT_TRUE(rec.applyTurnUpdate(
+                CaptionTurnUpdate{
+                    kTurnId, "",
+                    "Tell her. It the we have never stopped considering how to protect the world that.",
+                    false },
+                1500, true, acts));
+            EXPECT_EQ(rec.segments().size(), static_cast<size_t>(2));
+            EXPECT_EQ(rec.segments()[0].id, id0);
+            EXPECT_EQ(rec.segments()[0].original, std::string("Tell her."));
+            EXPECT_TRUE(rec.segments()[0].translation.empty()); // Disjoint rewrite cleared stale draft!
+            const uint64_t id1 = rec.segments()[1].id;
+            rec.updateSegmentTranslation(id0, "DRAFT_TELL_HER", false, 1600, true);
+            rec.updateSegmentTranslation(id1, "DRAFT_PROTECT_WORLD", false, 1620, true);
+
+            // Frame 3: slot 0 unchanged (0 actions!), slot 1 extends in-place preserving its draft translation
+            EXPECT_TRUE(rec.applyTurnUpdate(
+                CaptionTurnUpdate{
+                    kTurnId, "",
+                    "Tell her. It the we have never stopped considering how to protect the world that comes after.",
+                    false },
+                2000, true, acts));
+            EXPECT_EQ(rec.segments().size(), static_cast<size_t>(2));
+            EXPECT_EQ(acts.size(), static_cast<size_t>(1));
+            if (acts.size() == 1) {
+                EXPECT_EQ(acts[0].segId, id1);
+                EXPECT_TRUE(!acts[0].isFinal && !acts[0].cancelOnly);
+            }
+            EXPECT_EQ(rec.segments()[0].translation, std::string("DRAFT_TELL_HER"));
+            EXPECT_EQ(rec.segments()[1].translation, std::string("DRAFT_PROTECT_WORLD"));
+
+            // Frame 4: full self-correction consolidates 2 slots -> 1 in-place on `id0`, drops `id1` with `cancelOnly=true`!
+            EXPECT_TRUE(rec.applyTurnUpdate(
+                CaptionTurnUpdate{ kTurnId, "", finalRevised, false }, 2600, true, acts));
+            EXPECT_EQ(rec.segments().size(), static_cast<size_t>(1));
+            EXPECT_EQ(rec.segments()[0].id, id0);
+            EXPECT_EQ(rec.segments()[0].original, finalRevised);
+            EXPECT_TRUE(rec.segments()[0].translation.empty()); // Disjoint rewrite from "Tell her." cleared stale draft
+            bool updatedId0 = false, cancelledId1 = false;
+            for (const auto& a : acts) {
+                if (a.segId == id0 && !a.isFinal && !a.cancelOnly) updatedId0 = true;
+                if (a.segId == id1 && a.cancelOnly) cancelledId1 = true;
+            }
+            EXPECT_TRUE(updatedId0 && cancelledId1);
+
+            // Frame 5: authoritative `isFinal=true` locks `id0` cleanly with ZERO duplicate rows
+            EXPECT_TRUE(rec.applyTurnUpdate(
+                CaptionTurnUpdate{ kTurnId, finalRevised, finalRevised, true }, 3100, true, acts));
+            EXPECT_EQ(rec.segments().size(), static_cast<size_t>(1));
+            EXPECT_EQ(rec.segments()[0].id, id0);
+            EXPECT_EQ(rec.segments()[0].original, finalRevised);
+            EXPECT_EQ(acts.size(), static_cast<size_t>(1));
+            if (acts.size() == 1) {
+                EXPECT_EQ(acts[0].segId, id0);
+                EXPECT_TRUE(acts[0].isFinal && !acts[0].cancelOnly);
+            }
+
+            // Subsequent new turn opens cleanly below `id0` without disturbing it
+            EXPECT_TRUE(rec.applyTurnUpdate(
+                CaptionTurnUpdate{ kTurnId + 1, "", "Next turn begins cleanly.", true }, 3600, true, acts));
+            EXPECT_EQ(rec.segments().size(), static_cast<size_t>(2));
+            EXPECT_EQ(rec.segments()[0].id, id0);
+            EXPECT_EQ(rec.segments()[0].original, finalRevised);
+        }
+
+        // B) Multi-sentence turn + `stablePrefix` native locking, 0-action idempotency,
+        //    speculative period retraction (`M < K`), and automatic turn-ID rollover sealing
+        {
+            CaptionReconciler lockRec;
+            std::vector<RealtimeSegmentAction> acts;
+
+            // Frame 1: no stablePrefix yet -> both sentences remain open mutable drafts
+            EXPECT_TRUE(lockRec.applyTurnUpdate(
+                CaptionTurnUpdate{ 10, "", "The local model starts quickly. Then it streams tokens", false },
+                1000, true, acts));
+            EXPECT_EQ(lockRec.segments().size(), static_cast<size_t>(2));
+            const uint64_t s0 = lockRec.segments()[0].id;
+            const uint64_t s1 = lockRec.segments()[1].id;
+            EXPECT_EQ(acts.size(), static_cast<size_t>(2));
+            if (acts.size() == 2) {
+                EXPECT_TRUE(!acts[0].isFinal && acts[0].forceSpeculative);
+                EXPECT_TRUE(!acts[1].isFinal && !acts[1].forceSpeculative);
+            }
+
+            // Frame 2: `stablePrefix` covers sentence 0 -> `s0` emits `isFinal=true` ONCE while `s1` updates in-place
+            EXPECT_TRUE(lockRec.applyTurnUpdate(
+                CaptionTurnUpdate{
+                    10,
+                    "The local model starts quickly. Then it",
+                    "The local model starts quickly. Then it streams tokens smoothly without",
+                    false },
+                1500, true, acts));
+            EXPECT_EQ(acts.size(), static_cast<size_t>(2));
+            if (acts.size() == 2) {
+                EXPECT_TRUE(acts[0].segId == s0 && acts[0].isFinal && !acts[0].cancelOnly);
+                EXPECT_TRUE(acts[1].segId == s1 && !acts[1].isFinal && !acts[1].cancelOnly);
+            }
+            EXPECT_TRUE(lockRec.updateSegmentTranslation(s0, "ZH_S0", true, 1600));
+            EXPECT_TRUE(!lockRec.segments()[0].streaming);
+
+            // Frame 3: `s0` already locked -> emits 0 actions; ONLY `s1` updates in-place!
+            const CaptionTurnUpdate frame3{
+                10,
+                "The local model starts quickly. Then it streams",
+                "The local model starts quickly. Then it streams tokens smoothly without stalling.",
+                false
+            };
+            EXPECT_TRUE(lockRec.applyTurnUpdate(frame3, 2000, true, acts));
+            EXPECT_EQ(acts.size(), static_cast<size_t>(1));
+            if (acts.size() == 1) {
+                EXPECT_TRUE(acts[0].segId == s1 && !acts[0].isFinal);
+            }
+            EXPECT_EQ(lockRec.segments()[0].translation, std::string("ZH_S0"));
+            EXPECT_TRUE(!lockRec.segments()[0].streaming);
+
+            // Frame 4: identical update emits 0 actions (no-op)
+            EXPECT_TRUE(!lockRec.applyTurnUpdate(frame3, 2200, true, acts));
+            EXPECT_TRUE(acts.empty());
+
+            // Frame 5a/5b: speculative period creates 3rd slot `s2`, then retracts consolidating `M=2 < K=3` cleanly!
+            EXPECT_TRUE(lockRec.applyTurnUpdate(
+                CaptionTurnUpdate{
+                    10,
+                    "The local model starts quickly. Then it streams",
+                    "The local model starts quickly. Then it streams tokens smoothly. Without stalling now",
+                    false },
+                2500, true, acts));
+            EXPECT_EQ(lockRec.segments().size(), static_cast<size_t>(3));
+            const uint64_t s2 = lockRec.segments()[2].id;
+
+            EXPECT_TRUE(lockRec.applyTurnUpdate(
+                CaptionTurnUpdate{
+                    10,
+                    "The local model starts quickly. Then it streams",
+                    "The local model starts quickly. Then it streams tokens smoothly without stalling now.",
+                    false },
+                2900, true, acts));
+            EXPECT_EQ(lockRec.segments().size(), static_cast<size_t>(2));
+            EXPECT_EQ(lockRec.segments()[0].id, s0);
+            EXPECT_EQ(lockRec.segments()[0].translation, std::string("ZH_S0"));
+            EXPECT_EQ(lockRec.segments()[1].id, s1);
+            EXPECT_EQ(lockRec.segments()[1].original,
+                      std::string("Then it streams tokens smoothly without stalling now."));
+            bool s0Reemitted = false, s1Updated = false, s2Cancelled = false;
+            for (const auto& a : acts) {
+                if (a.segId == s0) s0Reemitted = true;
+                if (a.segId == s1 && !a.isFinal && !a.cancelOnly) s1Updated = true;
+                if (a.segId == s2 && a.cancelOnly) s2Cancelled = true;
+            }
+            EXPECT_TRUE(!s0Reemitted && s1Updated && s2Cancelled);
+
+            // Frame 6: `isFinal=true` finalizes ONLY unfinalized `s1` (`s0` NEVER double-finalizes!)
+            const std::string turn10Done =
+                "The local model starts quickly. Then it streams tokens smoothly without stalling now.";
+            EXPECT_TRUE(lockRec.applyTurnUpdate(
+                CaptionTurnUpdate{ 10, turn10Done, turn10Done, true }, 3300, true, acts));
+            EXPECT_EQ(acts.size(), static_cast<size_t>(1));
+            if (acts.size() == 1) {
+                EXPECT_TRUE(acts[0].segId == s1 && acts[0].isFinal && !acts[0].cancelOnly);
+            }
+
+            // Explicit turn rollover: arriving `turnId=12` while `turnId=11` is still open seals `11` first!
+            EXPECT_TRUE(lockRec.applyTurnUpdate(
+                CaptionTurnUpdate{ 11, "", "Open turn eleven", false }, 4000, true, acts));
+            const uint64_t s11 = lockRec.segments().back().id;
+            EXPECT_TRUE(lockRec.applyTurnUpdate(
+                CaptionTurnUpdate{ 12, "", "Brand new turn twelve", false }, 4500, true, acts));
+            bool sealed11 = false, opened12 = false;
+            for (const auto& a : acts) {
+                if (a.segId == s11 && a.isFinal && !a.cancelOnly) sealed11 = true;
+                if (a.segId != s11 && !a.isFinal && !a.cancelOnly) opened12 = true;
+            }
+            EXPECT_TRUE(sealed11 && opened12);
+
+            // CJK 1-frame speculative period retraction consolidates immediately with `cancelOnly` on dropped slot
+            CaptionReconciler cjkRetract;
+            cjkRetract.applyRealtimeInterim("\xE5\xA5\xBD\xE7\x9A\x84\xE3\x80\x82\xE5\x9B\xA0\xE4\xB8\xBA", 1000, true, acts);
+            EXPECT_EQ(cjkRetract.segments().size(), static_cast<size_t>(2));
+            const uint64_t cjkDropId = cjkRetract.segments()[1].id;
+            cjkRetract.applyRealtimeInterim("\xE5\xA5\xBD\xE7\x9A\x84\xE5\x9B\xA0\xE4\xB8\xBA\xE8\xBF\x99", 1300, true, acts);
+            EXPECT_EQ(cjkRetract.segments().size(), static_cast<size_t>(1));
+            bool sawCjkCancel = false;
+            for (const auto& a : acts) {
+                if (a.segId == cjkDropId && a.cancelOnly) sawCjkCancel = true;
+            }
+            EXPECT_TRUE(sawCjkCancel);
+        }
+
+        // C) Normal sentences with "that"/"and", mixed CJK+English spaces, or <=10 Korean words NEVER false-peel
+        {
+            CaptionReconciler noPeelEn;
+            std::vector<RealtimeSegmentAction> acts;
+            const std::string en17 =
+                "I think that the first trial of dictation and translation should stay on one clean line";
+            noPeelEn.applyRealtimeInterim(en17, 1000, false, acts);
+            noPeelEn.applyRealtimeInterim(en17 + " always", 1300, false, acts);
+            EXPECT_EQ(noPeelEn.segments().size(), static_cast<size_t>(1));
+
+            CaptionReconciler noPeelZhEn;
+            const std::string zhEn =
+                "\xE4\xBB\x8A\xE5\xA4\xA9\xE6\x88\x91\xE4\xBB\xAC\xE5\x9C\xA8 GitHub \xE4\xB8\x8A"
+                "\xE6\xB5\x8B\xE8\xAF\x95\xE5\x85\xA8\xE6\x96\xB0\xE7\x9A\x84\xE5\xAE\x9E\xE6\x97\xB6"
+                "\xE5\xAD\x97\xE5\xB9\x95\xE5\x92\x8C\xE7\xBF\xBB\xE8\xAF\x91\xE7\xB3\xBB\xE7\xBB\x9F";
+            noPeelZhEn.applyRealtimeInterim(zhEn, 1000, false, acts);
+            noPeelZhEn.applyRealtimeInterim(zhEn + "\xE5\x90\xA7", 1300, false, acts);
+            EXPECT_EQ(noPeelZhEn.segments().size(), static_cast<size_t>(1));
+
+            CaptionReconciler noPeelKoShort;
+            const std::string ko9 =
+                "\xEC\x98\xA4\xEB\x8A\x98 \xEC\x9A\xB0\xEB\xA6\xAC\xEB\x8A\x94 \xEC\x83\x88\xEB\xA1\x9C\xEC\x9A\xB4 "
+                "\xEC\x9E\x90\xEB\xA7\x89 \xEB\xB2\x88\xEC\x97\xAD \xEC\x8B\x9C\xEC\x8A\xA4\xED\x85\x9C\xEC\x9D\x84 "
+                "\xED\x95\xA8\xEA\xBB\x98 \xED\x85\x8C\xEC\x8A\xA4\xED\x8A\xB8\xED\x95\x98\xEA\xB3\xA0 \xEC\x9E\x88\xEC\x8A\xB5\xEB\x8B\x88\xEB\x8B\xA4";
+            noPeelKoShort.applyRealtimeInterim(ko9, 1000, false, acts);
+            noPeelKoShort.applyRealtimeInterim(ko9, 1300, false, acts);
+            EXPECT_EQ(noPeelKoShort.segments().size(), static_cast<size_t>(1));
+        }
+
+        // D) CaptionSpeculativeGate triggers immediately on ASR prefix auto-correction & settled 2-word pause
+        {
+            CaptionSpeculativeGate fixGate;
+            EXPECT_TRUE(fixGate.shouldSubmit(7, "We need two figs", CaptionDisplayMode::Bilingual, 1000));
+            // Same word count (4 words), but ASR corrected "two figs" -> "to fix" after 280ms -> MUST re-trigger!
+            EXPECT_TRUE(fixGate.shouldSubmit(7, "We need to fix", CaptionDisplayMode::Bilingual, 1280));
+            // Only +2 words added ("the bug"), blocked immediately at +100ms, but triggered cleanly after 900ms pause!
+            EXPECT_TRUE(!fixGate.shouldSubmit(7, "We need to fix the bug", CaptionDisplayMode::Bilingual, 1380));
+            EXPECT_TRUE(fixGate.shouldSubmit(7, "We need to fix the bug", CaptionDisplayMode::Bilingual, 2200));
+        }
+
+        // E) buildAsrContinuationPrompt excludes ALL rows of the currently open turn (zero self-echo!)
+        {
+            CaptionReconciler promptRec;
+            promptRec.commitRealtimeFinal("Prior finalized utterance.", 1000, false);
+            std::vector<RealtimeSegmentAction> pActs;
+            promptRec.applyRealtimeInterim("Current window first sentence. Current window tail", 2000, false, pActs);
+            promptRec.applyRealtimeInterim("Current window first sentence. Current window tail grows", 2400, false, pActs);
+            EXPECT_EQ(promptRec.segments().size(), static_cast<size_t>(3));
+            const std::string contPrompt = promptRec.buildAsrContinuationPrompt(180);
+            EXPECT_EQ(contPrompt, std::string("Prior finalized utterance."));
+            EXPECT_TRUE(contPrompt.find("Current window") == std::string::npos);
+        }
+
+        // F) LocalSpeechAudioWindow hard-cap valley cut ALWAYS emits a finalized task for `[0 .. bestCut]`
+        //    and advances `utteranceId` cleanly with ~80ms guard (zero silent audio loss!)
+        {
+            LocalSpeechWindowConfig hcfg;
+            hcfg.softSlideFrames = 140;
+            hcfg.hardSlideFrames = 180;
+            hcfg.keepAfterSlideFrames = 4;
+            LocalSpeechAudioWindow hwin(hcfg);
+            LocalAsrDecodeTask htask;
+
+            // Feed 1.2s -> pop interim snapshot (sets lastSnapUttId_ == utteranceId_!)
+            auto sp1200 = makeSineSpeechPcm16(1200, 0.30f);
+            hwin.feedPcm16(sp1200.data(), sp1200.size());
+            EXPECT_TRUE(hwin.tryPopNextTask(htask));
+            EXPECT_TRUE(!htask.isFinal);
+            const uint64_t initialUttId = htask.utteranceId;
+
+            // Continue non-stop past hardSlideFrames (180 frames = 3.6s):
+            // emits `isFinal == true` slice for `initialUttId` and opens `initialUttId + 1`!
+            auto sp3200 = makeSineSpeechPcm16(3200, 0.30f);
+            hwin.feedPcm16(sp3200.data(), sp3200.size());
+            bool sawHardCapFinal = false;
+            uint64_t postSlideInterimUttId = initialUttId;
+            while (hwin.tryPopNextTask(htask)) {
+                if (htask.isFinal && htask.utteranceId == initialUttId && !htask.pcm16Mono.empty()) {
+                    sawHardCapFinal = true;
+                } else if (!htask.isFinal) {
+                    postSlideInterimUttId = htask.utteranceId;
+                }
+            }
+            EXPECT_TRUE(sawHardCapFinal);
+            EXPECT_TRUE(postSlideInterimUttId > initialUttId);
+        }
+
+        // G) Unicode alphabetic word-boundary safety & rejected-prefix preservation in applyGlossaryAsrTrapRepairs
+        {
+            const std::string uniGlossary =
+                "Summary(ASR:sum)=Summary; \xC3\x89tat(ASR:\xC3\xA9tape)=State; "
+                "\xD0\x9C\xD0\xB8\xD1\x80(ASR:\xD0\xBC\xD1\x8B\xD1\x80)=World";
+            // ASCII trap "sum" must NOT match inside accented "r\xC3\xA9sum\xC3\xA9", and rejecting the first hit
+            // must preserve the full prefix when a later standalone "sum" IS repaired!
+            EXPECT_EQ(applyGlossaryAsrTrapRepairs("r\xC3\xA9sum\xC3\xA9 and sum", uniGlossary),
+                      std::string("r\xC3\xA9sum\xC3\xA9 and Summary"));
+            // Non-ASCII accented/Cyrillic traps repair standalone words (including sentence-initial uppercase!)
+            // without corrupting longer words
+            EXPECT_EQ(applyGlossaryAsrTrapRepairs("r\xC3\xA9tape vs l'\xC3\xA9tape. \xC3\x89tape suivante", uniGlossary),
+                      std::string("r\xC3\xA9tape vs l'\xC3\x89tat. \xC3\x89tat suivante"));
+            EXPECT_EQ(applyGlossaryAsrTrapRepairs("\xD0\xBA\xD1\x83\xD0\xBC\xD1\x8B\xD1\x80 vs \xD0\xBC\xD1\x8B\xD1\x80. \xD0\x9C\xD1\x8B\xD1\x80!", uniGlossary),
+                      std::string("\xD0\xBA\xD1\x83\xD0\xBC\xD1\x8B\xD1\x80 vs \xD0\x9C\xD0\xB8\xD1\x80. \xD0\x9C\xD0\xB8\xD1\x80!"));
+        }
+
+        // H) Adversarial Regressions:
+        //    - Short Trial 1 self-correction in-place replacement (never double-stitches)
+        //    - commitRealtimeFinal pre-roll echo stripping & retracted 1-word speculative breath tail cleanup
+        //    - LocalSpeechAudioWindow 26s tail-valley hard cut & stale pre-cut interim suppression + in-flight upgrade
+        //    - Unspaced Brahmic (Thai) grapheme tokenization + shrinking-retraction speculative gate
+        {
+            // H1) Short Trial 1 mishearing ("The roof is the truth") auto-corrected on Trial 2 replaces cleanly in-place
+            CaptionReconciler selfCorrRec;
+            std::vector<RealtimeSegmentAction> scActs;
+            selfCorrRec.applyRealtimeInterim("The roof is the truth", 1000, true, scActs);
+            selfCorrRec.applyRealtimeInterim("The truth is that rolling windows need exact alignment", 1300, true, scActs);
+            EXPECT_EQ(selfCorrRec.segments().size(), static_cast<size_t>(1));
+            EXPECT_EQ(selfCorrRec.segments()[0].original,
+                      std::string("The truth is that rolling windows need exact alignment"));
+
+            // H2) Exact whole-row WebSocket reconnect replay dedup + retracted tail cleanup
+            CaptionReconciler echoFinRec;
+            echoFinRec.commitRealtimeFinal("We optimized the pipeline for real-time audio.", 1000, true);
+            EXPECT_EQ(echoFinRec.segments().size(), static_cast<size_t>(1));
+            std::vector<RealtimeSegmentAction> efActs;
+            echoFinRec.applyRealtimeInterim(
+                "We optimized the pipeline for real-time audio. And now translation latency is super low",
+                1500, true, efActs);
+            EXPECT_EQ(echoFinRec.segments().size(), static_cast<size_t>(2));
+            const uint64_t turn2SegId = echoFinRec.segments()[1].id;
+            EXPECT_EQ(echoFinRec.segments()[1].original, std::string("And now translation latency is super low"));
+            auto efFin = echoFinRec.commitRealtimeFinal("And now translation latency is super low.", 1900, true);
+            EXPECT_EQ(echoFinRec.segments().size(), static_cast<size_t>(2));
+            EXPECT_EQ(efFin.size(), static_cast<size_t>(1));
+            EXPECT_EQ(echoFinRec.segments()[1].id, turn2SegId);
+            EXPECT_EQ(echoFinRec.segments()[1].original, std::string("And now translation latency is super low."));
+
+            // Retracted 1-word speculative breath tail ("Uh") is discarded on FINAL
+            CaptionReconciler retractRec;
+            retractRec.applyRealtimeInterim("Hello everyone. Um", 1000, true, efActs);
+            retractRec.applyRealtimeInterim("Hello everyone. Uh", 1300, true, efActs);
+            EXPECT_EQ(retractRec.segments().size(), static_cast<size_t>(2));
+            retractRec.commitRealtimeFinal("Hello everyone.", 1600, true);
+            EXPECT_EQ(retractRec.segments().size(), static_cast<size_t>(1));
+            EXPECT_EQ(retractRec.segments()[0].original, std::string("Hello everyone."));
+
+            // H3) LocalSpeechAudioWindow 26s hard-cap cuts near the recent tail (within trailing 3s!),
+            //     suppresses superseded pre-cut interims, and upgrades natural-pause finals from in-flight interims!
+            LocalSpeechAudioWindow tailWin;
+            auto sp26500 = makeSineSpeechPcm16(26500, 0.30f);
+            tailWin.feedPcm16(sp26500.data(), sp26500.size());
+            // While utt=1's hard-cap final is still pending, stale pre-cut interims extending past the cut
+            // must be rejected (both with and without totalFramesAtSnap) and must NOT overwrite the pending final!
+            EXPECT_TRUE(!tailWin.recordInterimResult(1, 1310, 0, "Stale post-cut interim", 1320));
+            EXPECT_TRUE(!tailWin.recordInterimResult(1, 1310, 0, "Stale no-total-frames", 0));
+            LocalAsrDecodeTask hardTask;
+            EXPECT_TRUE(tailWin.tryPopNextTask(hardTask));
+            EXPECT_TRUE(hardTask.isFinal && !hardTask.reuseCachedTranscript);
+            // Must commit >= 23.0s of the 26.0s window (never rewind 5s+!)
+            EXPECT_TRUE(hardTask.pcm16Mono.size() >= (kCaptionSampleRate * 23000) / 1000);
+
+            // Natural-pause in-flight interim upgrade: pause finalizes while interim with full voiced frames finishes
+            LocalSpeechAudioWindow upgWin;
+            auto sp900 = makeSineSpeechPcm16(900, 0.30f);
+            std::vector<int16_t> sil160((kCaptionSampleRate * 160) / 1000, 0);
+            upgWin.feedPcm16(sp900.data(), sp900.size());
+            upgWin.feedPcm16(sil160.data(), sil160.size());
+            LocalAsrDecodeTask inFlightInterim;
+            EXPECT_TRUE(upgWin.tryPopNextTask(inFlightInterim) && !inFlightInterim.isFinal);
+            // Pause completes BEFORE `recordInterimResult` arrives from worker thread!
+            std::vector<int16_t> sil700((kCaptionSampleRate * 700) / 1000, 0);
+            upgWin.feedPcm16(sil700.data(), sil700.size());
+            EXPECT_TRUE(!upgWin.isInUtterance());
+            EXPECT_TRUE(upgWin.recordInterimResult(inFlightInterim.utteranceId, inFlightInterim.totalVoicedAtSnap,
+                                                   inFlightInterim.trailingSilenceFrames, "Zero-cost upgraded final."));
+            LocalAsrDecodeTask upgradedFinal;
+            EXPECT_TRUE(upgWin.tryPopNextTask(upgradedFinal));
+            EXPECT_TRUE(upgradedFinal.isFinal && upgradedFinal.reuseCachedTranscript);
+            EXPECT_EQ(upgradedFinal.cachedFinalTranscript, std::string("Zero-cost upgraded final."));
+
+            // H4) Unspaced Thai grapheme tokenization (combining marks stay attached to base consonant) +
+            //     CaptionSpeculativeGate re-triggers when ASR retracts/deletes a hallucinated tail word!
+            const auto thaiToks = extractCaptionMatchTokens("\xE0\xB8\x99\xE0\xB9\x89\xE0\xB8\xB3\xE0\xB9\x83\xE0\xB8\xAA");
+            EXPECT_TRUE(thaiToks.size() >= 3u);
+
+            CaptionSpeculativeGate retractGate;
+            EXPECT_TRUE(retractGate.shouldSubmit(99, "We need to fix that bug", CaptionDisplayMode::Bilingual, 1000));
+            EXPECT_TRUE(retractGate.shouldSubmit(99, "We need to fix", CaptionDisplayMode::Bilingual, 1250));
+        }
+    }
+
+    // 11) Round 2 Deep Regressions:
+    //     - UTF-8 codepoint-safe `reconcileExtendedSentenceTurn` (no CJK/English shared-opening delta overwrites)
+    //     - Normal 24-word unpunctuated sentences never prematurely peel on interim or final commit
+    //     - `LocalSpeechAudioWindow` 0ms cached-interim reuse on soft-slide monologue valley cut
+    //     - `buildAsrContinuationPrompt` 12s freshness gate + open-turn exclusion (zero self-echo)
+    //     - `updateSegmentTranslation` backfill `onPartial` streaming + `prepareTargetLanguageRetranslate`
+    //     - Short 1-3 token `prevOrig` delta-continuation safety & cross-utterance chunk coalescing guard
+    {
+        // A) reconcileExtendedSentenceTurn: CJK & English shared-opening delta chunks MUST overlap-append
+        //    instead of colliding on a <= 10-byte UTF-8 prefix and erasing `prevOrig`!
+        {
+            const std::string zhPrev =
+                "\xE4\xBB\x8A\xE5\xA4\xA9\xE6\x88\x91\xE4\xBB\xAC\xE6\x9D\xA5\xE7\x9C\x8B\xE7\x9C\x8B"
+                "\xE5\xA2\xA8\xE8\xA5\xBF\xE5\x93\xA5\xE7\x9A\x84\xE5\xA2\x93\xE5\x9B\xAD";
+            const std::string zhDelta =
+                "\xE4\xBB\x8A\xE5\xA4\xA9\xE6\x88\x91\xE4\xBB\xAC\xE8\xBF\x98\xE5\x8E\xBB\xE4\xBA\x86"
+                "\xE5\xB8\x82\xE4\xB8\xAD\xE5\xBF\x83\xE7\x9A\x84\xE5\xB9\xBF\xE5\x9C\xBA\xE3\x80\x82";
+            ParsedCaptionTurn zhInc{ "", zhDelta, "\xE8\xAF\x91\xE6\x96\x87", true, false };
+            auto zhMerged = reconcileExtendedSentenceTurn(zhPrev, "\xE6\x97\xA7\xE8\xAF\x91\xE6\x96\x87", zhInc, true);
+            EXPECT_EQ(zhMerged.original, zhPrev + zhDelta);
+
+            // Single-CJK-char (3-byte) lead match ("我们..." vs "我也...") must also append, never erase!
+            const std::string zhPrev1 = "\xE6\x88\x91\xE4\xBB\xAC\xE4\xBB\x8A\xE5\xA4\xA9\xE5\x9C\xA8\xE6\xB5\x8B\xE8\xAF\x95\xE5\xAD\x97\xE5\xB9\x95";
+            const std::string zhDelta1 = "\xE6\x88\x91\xE4\xB9\x9F\xE8\xA7\x89\xE5\xBE\x97\xE6\x95\x88\xE6\x9E\x9C\xE5\xBE\x88\xE5\xA5\xBD\xE3\x80\x82";
+            auto zhMerged1 = reconcileExtendedSentenceTurn(zhPrev1, "", ParsedCaptionTurn{ "", zhDelta1, "", true, false }, true);
+            EXPECT_EQ(zhMerged1.original, zhPrev1 + zhDelta1);
+
+            // English long delta sharing 4-word opening ("I think that the...", > 10 bytes!) must append, never erase!
+            const std::string enPrev = "I think that the first trial of dictation";
+            const std::string enDelta = "I think that the second part works even better.";
+            auto enMerged = reconcileExtendedSentenceTurn(enPrev, "DRAFT_1", ParsedCaptionTurn{ "", enDelta, "FINAL_T", true, false }, true);
+            EXPECT_EQ(enMerged.original, enPrev + " " + enDelta);
+
+            // Genuine combined-sentence auto-correction ("In modern crowd comp" -> "In modern cloud computing...") replaces cleanly!
+            auto enAutoCorr = reconcileExtendedSentenceTurn(
+                "In modern crowd comp", "DRAFT_1",
+                ParsedCaptionTurn{ "", "In modern cloud computing, high-speed fiber networks.", "FINAL_T", true, false }, true);
+            EXPECT_EQ(enAutoCorr.original, std::string("In modern cloud computing, high-speed fiber networks."));
+        }
+
+        // B) Normal 20-25 word unpunctuated sentences NEVER split mid-phrase on interim or final commit
+        {
+            CaptionReconciler normal24;
+            std::vector<RealtimeSegmentAction> acts;
+            const std::string sent24 =
+                "We noticed that the first trial of live dictation and translation is often much better "
+                "when rolling windows keep the full sentence together today";
+            normal24.applyRealtimeInterim(sent24, 1000, true, acts);
+            normal24.applyRealtimeInterim(sent24, 1300, true, acts);
+            EXPECT_EQ(normal24.segments().size(), static_cast<size_t>(1));
+            auto finActs = normal24.commitRealtimeFinal(sent24 + ".", 1700, true);
+            EXPECT_EQ(finActs.size(), static_cast<size_t>(1));
+            EXPECT_EQ(normal24.segments().size(), static_cast<size_t>(1));
+        }
+
+        // C) LocalSpeechAudioWindow: zero-cost 0ms valley-cut cached-interim reuse when `hasCachedInterim_`
+        //    already decoded all voiced frames before the 20s soft-slide breath pause!
+        {
+            LocalSpeechAudioWindow zeroValleyWin;
+            auto sp20200 = makeSineSpeechPcm16(20200, 0.28f);
+            std::vector<int16_t> pause200((kCaptionSampleRate * 200) / 1000, 0);
+            zeroValleyWin.feedPcm16(sp20200.data(), sp20200.size());
+            zeroValleyWin.feedPcm16(pause200.data(), pause200.size());
+            LocalAsrDecodeTask preCutInterim;
+            EXPECT_TRUE(zeroValleyWin.tryPopNextTask(preCutInterim) && !preCutInterim.isFinal);
+            EXPECT_TRUE(zeroValleyWin.recordInterimResult(
+                preCutInterim.utteranceId, preCutInterim.totalVoicedAtSnap, preCutInterim.trailingSilenceFrames,
+                "Twenty point two seconds already decoded cleanly.", preCutInterim.totalFramesAtSnap));
+
+            // Speaker resumes after the 200ms breath pause (>= 20s softSlideFrames) -> `[0 .. bestCut]`
+            // has ZERO new voiced frames, so valley cut reuses `cachedInterimText_` with 0 WAV bytes!
+            auto sp400 = makeSineSpeechPcm16(400, 0.28f);
+            zeroValleyWin.feedPcm16(sp400.data(), sp400.size());
+            LocalAsrDecodeTask zeroValleyFinal;
+            EXPECT_TRUE(zeroValleyWin.tryPopNextTask(zeroValleyFinal));
+            EXPECT_TRUE(zeroValleyFinal.isFinal && zeroValleyFinal.reuseCachedTranscript);
+            EXPECT_TRUE(zeroValleyFinal.pcm16Mono.empty());
+            EXPECT_EQ(zeroValleyFinal.cachedFinalTranscript,
+                      std::string("Twenty point two seconds already decoded cleanly."));
+        }
+
+        // D) buildAsrContinuationPrompt: 12s freshness expiry + open-turn self-echo exclusion
+        {
+            CaptionReconciler asrPromptRec;
+            asrPromptRec.commitRealtimeFinal("Stale sentence from twenty seconds ago.", 1000, false);
+            // At nowMs = 21000 (20s later > 12s maxAgeMs), stale sentence MUST be expired!
+            EXPECT_TRUE(asrPromptRec.buildAsrContinuationPrompt(180, 0, 21000).empty());
+
+            // Fresh pre-turn finalized utterance at t = 22000, followed by open multi-sentence turn at t = 24000
+            asrPromptRec.commitRealtimeFinal("Fresh pre-turn intro.", 22000, false);
+            std::vector<RealtimeSegmentAction> pActs;
+            asrPromptRec.applyTurnUpdate(
+                CaptionTurnUpdate{
+                    7,
+                    "Turn sentence one.",
+                    "Turn sentence one. Turn sentence two. Active tail words",
+                    false },
+                24000, false, pActs);
+            // Must return ONLY prior finalized turn and exclude ALL rows belonging to open turn 7!
+            EXPECT_EQ(asrPromptRec.buildAsrContinuationPrompt(180, 0, 24500),
+                      std::string("Fresh pre-turn intro."));
+            // Tight custom maxAgeMs = 1000ms expires t = 22000 at nowMs = 24500
+            EXPECT_TRUE(asrPromptRec.buildAsrContinuationPrompt(180, 0, 24500, 1000ULL).empty());
+        }
+
+        // E) updateSegmentTranslation backfill partial streaming + final-job draft hold + target-language switch backfill
+        {
+            CaptionReconciler bfRec;
+            auto s1 = bfRec.commitRealtimeFinal("\xE4\xBB\x8A\xE5\xA4\xA9\xE5\xA4\xA9\xE6\xB0\x94\xE5\xBE\x88\xE5\xA5\xBD\xE3\x80\x82", 1000, true);
+            bfRec.clearSegmentTranslationAndFinish(s1[0].segId); // sameLanguage == true under Chinese!
+            auto s2 = bfRec.commitRealtimeFinal("Hello world.", 2000, false); // finalized in OriginalOnly (!streaming, empty trans)
+
+            // Finalized backfill segment (`!streaming && translation.empty()`) MUST display streaming partials live
+            // AND remain `streaming == true` until `onFinished` (`isStreamingPartial = false`)!
+            EXPECT_TRUE(!bfRec.segments()[1].streaming);
+            EXPECT_TRUE(bfRec.updateSegmentTranslation(
+                s2[0].segId, "\xE4\xBD\xA0\xE5\xA5\xBD", /*isFinalTranslation=*/true, 2100,
+                /*allowShorterReplacement=*/false, /*isStreamingPartial=*/true));
+            EXPECT_EQ(bfRec.segments()[1].translation, std::string("\xE4\xBD\xA0\xE5\xA5\xBD"));
+            EXPECT_TRUE(bfRec.segments()[1].streaming);
+
+            // While `s2` already has non-empty translation ("你好"), a divergent final-job partial ("世界")
+            // MUST hold "你好" steady and keep `streaming == true` until `onFinished` applies atomically!
+            EXPECT_TRUE(!bfRec.updateSegmentTranslation(
+                s2[0].segId, "\xE4\xB8\x96\xE7\x95\x8C", /*isFinalTranslation=*/true, 2150,
+                /*allowShorterReplacement=*/false, /*isStreamingPartial=*/true));
+            EXPECT_EQ(bfRec.segments()[1].translation, std::string("\xE4\xBD\xA0\xE5\xA5\xBD"));
+            EXPECT_TRUE(bfRec.segments()[1].streaming);
+
+            EXPECT_TRUE(bfRec.updateSegmentTranslation(
+                s2[0].segId, "\xE4\xB8\x96\xE7\x95\x8C\xE4\xBD\xA0\xE5\xA5\xBD\xE3\x80\x82", /*isFinalTranslation=*/true, 2200,
+                /*allowShorterReplacement=*/true, /*isStreamingPartial=*/false));
+            EXPECT_EQ(bfRec.segments()[1].translation, std::string("\xE4\xB8\x96\xE7\x95\x8C\xE4\xBD\xA0\xE5\xA5\xBD\xE3\x80\x82"));
+            EXPECT_TRUE(!bfRec.segments()[1].streaming);
+
+            // Switching targetLanguage (e.g. Chinese -> Japanese) MUST re-queue BOTH old `sameLanguage == true`
+            // rows (`s1`) AND already-translated rows (`s2`), while purging old Chinese `=> 世界你好。` from `<ctx>`!
+            auto reActs = bfRec.prepareTargetLanguageRetranslate(6, /*markStreaming=*/true);
+            EXPECT_EQ(reActs.size(), static_cast<size_t>(2));
+            if (reActs.size() == 2) {
+                EXPECT_EQ(reActs[0].segId, s1[0].segId);
+                EXPECT_EQ(reActs[1].segId, s2[0].segId);
+                EXPECT_TRUE(reActs[1].priorContext.find("=>") == std::string::npos);
+            }
+            EXPECT_TRUE(!bfRec.segments()[0].sameLanguage && bfRec.segments()[0].translation.empty());
+            EXPECT_TRUE(bfRec.segments()[1].translation.empty() && bfRec.segments()[1].streaming);
+        }
+
+        // F) Short 1-3 token `prevOrig` delta-continuation safety (1-char CJK, 2-char CJK character skip,
+        //    and short spaced-word space-stripped prefix collisions like "In a" + "in all cases")
+        {
+            // 1-char CJK active prefix ("在") + disjoint delta ("亡灵节的时候") must NEVER erase "在"!
+            const auto cjk1 = reconcileExtendedSentenceTurn(
+                "\xE5\x9C\xA8", "", ParsedCaptionTurn{ "", "\xE4\xBA\xA1\xE7\x81\xB5\xE8\x8A\x82\xE7\x9A\x84\xE6\x97\xB6\xE5\x80\x99", "", true, false }, true);
+            EXPECT_EQ(cjk1.original, std::string("\xE5\x9C\xA8\xE4\xBA\xA1\xE7\x81\xB5\xE8\x8A\x82\xE7\x9A\x84\xE6\x97\xB6\xE5\x80\x99"));
+
+            // 2-char CJK active prefix ("我们") + delta starting with same 1st char ("我觉得效果很好。") must append!
+            const auto cjk2a = reconcileExtendedSentenceTurn(
+                "\xE6\x88\x91\xE4\xBB\xAC", "",
+                ParsedCaptionTurn{ "", "\xE6\x88\x91\xE8\xA7\x89\xE5\xBE\x97\xE6\x95\x88\xE6\x9E\x9C\xE5\xBE\x88\xE5\xA5\xBD\xE3\x80\x82", "", true, false }, true);
+            EXPECT_EQ(cjk2a.original, std::string("\xE6\x88\x91\xE4\xBB\xAC\xE6\x88\x91\xE8\xA7\x89\xE5\xBE\x97\xE6\x95\x88\xE6\x9E\x9C\xE5\xBE\x88\xE5\xA5\xBD\xE3\x80\x82"));
+
+            // 2-char CJK ("今天") + delta ("今年冬天很冷。") where 2nd char "天" appears later in "冬天" must append!
+            const auto cjk2b = reconcileExtendedSentenceTurn(
+                "\xE4\xBB\x8A\xE5\xA4\xA9", "",
+                ParsedCaptionTurn{ "", "\xE4\xBB\x8A\xE5\xB9\xB4\xE5\x86\xAC\xE5\xA4\xA9\xE5\xBE\x88\xE5\x86\xB7\xE3\x80\x82", "", true, false }, true);
+            EXPECT_EQ(cjk2b.original, std::string("\xE4\xBB\x8A\xE5\xA4\xA9\xE4\xBB\x8A\xE5\xB9\xB4\xE5\x86\xAC\xE5\xA4\xA9\xE5\xBE\x88\xE5\x86\xB7\xE3\x80\x82"));
+
+            // 3-char CJK ("今天在") + delta ("今天看在眼里。") must append, never skip "看"!
+            const auto cjk3 = reconcileExtendedSentenceTurn(
+                "\xE4\xBB\x8A\xE5\xA4\xA9\xE5\x9C\xA8", "",
+                ParsedCaptionTurn{ "", "\xE4\xBB\x8A\xE5\xA4\xA9\xE7\x9C\x8B\xE5\x9C\xA8\xE7\x9C\xBC\xE9\x87\x8C\xE3\x80\x82", "", true, false }, true);
+            EXPECT_EQ(cjk3.original, std::string("\xE4\xBB\x8A\xE5\xA4\xA9\xE5\x9C\xA8\xE4\xBB\x8A\xE5\xA4\xA9\xE7\x9C\x8B\xE5\x9C\xA8\xE7\x9C\xBC\xE9\x87\x8C\xE3\x80\x82"));
+
+            // Short English space-stripped prefix collisions ("In a" vs "in all cases", "In the" vs "in this part")
+            EXPECT_EQ(joinOverlapDedupedTranscript("In a", "in all cases"), std::string("In a in all cases"));
+            const auto enShort1 = reconcileExtendedSentenceTurn(
+                "In a", "", ParsedCaptionTurn{ "", "in all cases", "", true, false }, true);
+            EXPECT_EQ(enShort1.original, std::string("In a in all cases"));
+            const auto enShort2 = reconcileExtendedSentenceTurn(
+                "In the", "", ParsedCaptionTurn{ "", "in this second part", "", true, false }, true);
+            EXPECT_EQ(enShort2.original, std::string("In the in this second part"));
+        }
+
+        // G) Cross-utterance chunk coalescing guard: never merge a brand-new utterance onto a pause-ended one
+        {
+            SpeechAudioChunk u1Done;
+            u1Done.pcm16Mono = makeSineSpeechPcm16(900, 0.25f);
+            u1Done.isContinuation = true;
+            u1Done.endedWithFullPause = true;
+            SpeechAudioChunk u2New;
+            u2New.pcm16Mono = makeSineSpeechPcm16(900, 0.25f);
+            u2New.isContinuation = false;
+            u2New.endedWithFullPause = false;
+            EXPECT_TRUE(!CaptionFallbackPipeline::coalesceQueuedAudioChunk(u1Done, std::move(u2New)));
+        }
+
+        // H) Pure model-driven line breaks (`\n`) + LocalSpeechAudioWindow micro-pause non-double-fire
+        {
+            // Model-emitted `\n` breaks create separate rows without language-specific text heuristics
+            CaptionReconciler rec;
+            std::vector<RealtimeSegmentAction> acts;
+            const std::string line1 =
+                "\xE6\x88\x91\xE8\xAF\xB4\xE4\xBD\xA0\xE5\x91\x8A\xE8\xAF\x89\xE6\x88\x91\xE8\xBF\x99\xE6\x98\xAF\xE4\xBB\x80\xE4\xB9\x88\xE5\x9C\xB0\xE6\x96\xB9\xEF\xBC\x9F";
+            const std::string line2 =
+                "\xE4\xBB\x96\xE5\xBD\x93\xE7\x84\xB6\xE4\xBB\x96\xE4\xBC\x9A\xE9\x97\xAE\xE6\x88\x91\xEF\xBC\x8C"
+                "\xE5\xBE\x88\xE6\x98\x8E\xE6\x98\xBE\xE8\xBF\x99\xE6\x98\xAF\xE5\x9C\xA8\xE9\xA3\x9E\xE6\x9C\xBA\xE7\xAB\x99\xE6\x8B\x8D\xE7\x9A\x84\xE7\x85\xA7\xE7\x89\x87\xEF\xBC\x8C";
+            rec.applyTurnUpdate(CaptionTurnUpdate{ 6, line1 + "\n" + line2, line1 + "\n" + line2, true }, 1000, false, acts);
+            EXPECT_EQ(rec.segments().size(), static_cast<size_t>(2));
+            EXPECT_EQ(rec.segments()[0].original, line1);
+            EXPECT_EQ(rec.segments()[1].original, line2);
+            // Exact whole-row reconnect replay is cleanly suppressed
+            rec.applyTurnUpdate(CaptionTurnUpdate{ 7, line2, line2, true }, 1500, false, acts);
+            EXPECT_EQ(rec.segments().size(), static_cast<size_t>(2));
+
+            // LocalSpeechAudioWindow micro-pause must NOT double-fire 80 ms after a snapshot,
+            // and must fire at most ONCE per trailing-silence settle pause!
+            LocalSpeechAudioWindow mpWin;
+            auto sp700 = makeSineSpeechPcm16(700, 0.30f);
+            mpWin.feedPcm16(sp700.data(), sp700.size());
+            LocalAsrDecodeTask t1;
+            EXPECT_TRUE(mpWin.tryPopNextTask(t1) && !t1.isFinal);
+            // 80 ms silence (< 120 ms tail settle) must NOT double-fire!
+            std::vector<int16_t> sil80((kCaptionSampleRate * 80) / 1000, 0);
+            mpWin.feedPcm16(sil80.data(), sil80.size());
+            EXPECT_TRUE(!mpWin.hasPendingWork());
+            // Another 60 ms silence (total 140 ms >= 120 ms) triggers exactly ONE tail-settle snap!
+            std::vector<int16_t> sil60((kCaptionSampleRate * 60) / 1000, 0);
+            mpWin.feedPcm16(sil60.data(), sil60.size());
+            LocalAsrDecodeTask t2;
+            EXPECT_TRUE(mpWin.tryPopNextTask(t2) && !t2.isFinal);
+            // Staying silent another 40 ms (or 20 ms voice blip + 40 ms silence) must NOT re-fire immediately!
+            std::vector<int16_t> sil40((kCaptionSampleRate * 40) / 1000, 0);
+            mpWin.feedPcm16(sil40.data(), sil40.size());
+            EXPECT_TRUE(!mpWin.hasPendingWork());
         }
     }
 }

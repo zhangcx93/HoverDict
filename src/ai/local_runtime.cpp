@@ -76,13 +76,15 @@ std::vector<std::string> buildManagedLlamaArgs(const ManagedLlamaLaunchParams& p
         const std::string tStr = std::to_string(params.cpuThreads > 0 ? params.cpuThreads : 1);
         add("-t", tStr);
         add("-tb", tStr);
-    } else if (params.cpuThreads > 0) {
-        add("-t", std::to_string(params.cpuThreads));
+    } else {
+        if (params.cpuThreads > 0) add("-t", std::to_string(params.cpuThreads));
+        if (params.cpuBatchThreads > 0) add("-tb", std::to_string(params.cpuBatchThreads));
     }
 
-    // Cross-platform standby efficiency: disable worker busy spin-polling (--poll 0) and cap
-    // HTTP listener threads (--threads-http 2) so idle llama-server holds ~0% CPU while staying warm.
+    // Cross-platform standby & batch efficiency: disable worker busy spin-polling (--poll 0, --poll-batch 0)
+    // and cap HTTP listener threads (--threads-http 2) so llama-server holds ~0% idle CPU while staying warm.
     add("--poll", "0");
+    add("--poll-batch", "0");
     add("--threads-http", "2");
     add("-c", std::to_string(params.ctxSize > 0 ? params.ctxSize : 4096));
     add("--alias", params.alias);

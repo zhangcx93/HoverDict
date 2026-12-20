@@ -173,10 +173,24 @@ bool SpeechRuntimeRunner::ensureReady(const AppConfig& cfg,
     launchParams.mmprojPath = resolvedMmproj;
     launchParams.alias = alias;
     launchParams.port = chosenPort;
-    launchParams.ctxSize = 2048;       // ~3.8x headroom for 11.5s rolling audio + system context with compact KV VRAM
+    launchParams.ctxSize = 3072;       // Generous headroom for 26s rolling audio + native assistant prefill
     launchParams.cacheRamMiB = 0;      // Never archive unique rolling WAV decodes into host RAM
     launchParams.ctxCheckpoints = 0;   // Pure Transformer ASR needs zero recurrent checkpoints
-    launchParams.cpuThreads = mlCfg.cpuThreads;
+    // When full GPU offload is active (all LLM layers + audio mmproj on GPU), llama-server's default
+    // all-core CPU threadpool (e.g. 20 threads) thrashes barrier syncs on every rolling audio decode,
+    // burning 6-9 CPU cores while actually slowing down Vulkan/GPU latency. Running `-t 1 -tb 1`
+    // eliminates CPU thread contention (~34x lower CPU usage and ~18% faster ASR latency) while CPU-only
+    // fallback preserves full multi-core auto threading.
+    const bool fullGpuOffload = accel.effectiveGpuLayers > 0 && accel.deviceArg != "none" &&
+                                !accel.disableMmprojOffload && !accel.disableOpOffload;
+    if (mlCfg.cpuThreads > 0) {
+        launchParams.cpuThreads = mlCfg.cpuThreads;
+    } else if (fullGpuOffload) {
+        launchParams.cpuThreads = 1;
+        launchParams.cpuBatchThreads = 1;
+    } else {
+        launchParams.cpuThreads = 0;
+    }
 
     platform::ProcessLaunchOptions opts;
     opts.exePathUtf8 = resolvedExe;

@@ -479,7 +479,8 @@ void ThinkTagStreamFilter::flush(const std::function<void(const std::string&)>& 
     }
 }
 
-SseDeltaExtractor::SseDeltaExtractor(CloudConnectorKind kind) : kind_(kind) {}
+SseDeltaExtractor::SseDeltaExtractor(CloudConnectorKind kind, bool preserveLeadingWs)
+    : kind_(kind), thinkFilter_(preserveLeadingWs) {}
 
 void SseDeltaExtractor::processLine(const std::string& rawLine,
                                     const std::function<void(const std::string&)>& onText) {
@@ -589,9 +590,18 @@ void SseDeltaExtractor::processLine(const std::string& rawLine,
         finishReason_ = finish;
         if (finish == "length") truncated_ = true;
     }
-    std::string delta = ch0.get("delta").isObject()
-        ? ch0.get("delta").get("content").asString()
-        : (ch0.get("message").isObject() ? ch0.get("message").get("content").asString() : std::string{});
+    std::string delta;
+    std::string reasDelta;
+    if (ch0.get("delta").isObject()) {
+        const auto& d = ch0.get("delta");
+        delta = d.get("content").asString();
+        reasDelta = d.get("reasoning_content").asString();
+    } else if (ch0.get("message").isObject()) {
+        const auto& m = ch0.get("message");
+        delta = m.get("content").asString();
+        reasDelta = m.get("reasoning_content").asString();
+    }
+    if (!reasDelta.empty()) reasoningText_ += reasDelta;
     if (!delta.empty()) thinkFilter_.feed(delta, onText);
 }
 
@@ -619,6 +629,15 @@ void SseDeltaExtractor::finish(const std::function<void(const std::string&)>& on
         lineBuf_.clear();
     }
     if (!sawSseData_ && !rawFallback_.empty()) {
+        JsonValue fbRoot;
+        if (kind_ != CloudConnectorKind::GeminiNative && kind_ != CloudConnectorKind::OllamaNative &&
+            JsonValue::parse(rawFallback_, fbRoot) && fbRoot.isObject()) {
+            const auto& chs = fbRoot.get("choices");
+            if (chs.isArray() && !chs.asArray().empty()) {
+                const std::string rc = chs.asArray()[0].get("message").get("reasoning_content").asString();
+                if (!rc.empty()) reasoningText_ = rc;
+            }
+        }
         std::string fullText, usage, err;
         if (parseChatResponse(kind_, rawFallback_, fullText, usage, err)) {
             if (!usage.empty()) usageSummary_ = usage;
@@ -665,16 +684,17 @@ ChatCallResponse executeChatCompletionStream(const ChatCallRequest& req,
     std::string bodyStr = buildBody();
     bool emittedAny = false;
     bool truncated = false;
-    std::string accumulated, usageSummary, streamErr, finishReason;
+    std::string accumulated, reasoningText, usageSummary, streamErr, finishReason;
     HttpResponse resp;
 
     auto runOnce = [&](int callTimeoutMs) {
         accumulated.clear();
+        reasoningText.clear();
         streamErr.clear();
         finishReason.clear();
         truncated = false;
         emittedAny = false;
-        SseDeltaExtractor extractor(ctx.kind);
+        SseDeltaExtractor extractor(ctx.kind, /*preserveLeadingWs=*/!req.assistantPrefix.empty());
         auto emitChunk = [&](const std::string& delta) {
             if (delta.empty()) return;
             emittedAny = true;
@@ -691,6 +711,7 @@ ChatCallResponse executeChatCompletionStream(const ChatCallRequest& req,
         if (resp.ok()) {
             extractor.finish(emitChunk);
             usageSummary = extractor.usageSummary();
+            reasoningText = extractor.reasoningText();
             streamErr = extractor.streamError();
             finishReason = extractor.finishReason();
             truncated = extractor.truncated();
@@ -777,6 +798,7 @@ ChatCallResponse executeChatCompletionStream(const ChatCallRequest& req,
         if (emittedAny && resp.error.empty()) {
             out.ok = true;
             out.assistantText = std::move(accumulated);
+            out.reasoningText = std::move(reasoningText);
             out.usageSummary = std::move(usageSummary);
             out.truncated = truncated;
             out.finishReason = std::move(finishReason);
@@ -784,6 +806,7 @@ ChatCallResponse executeChatCompletionStream(const ChatCallRequest& req,
         }
         if (!emittedAny) ctx.handleVisionRejection(resp, {}, out);
         out.assistantText = std::move(accumulated);
+        out.reasoningText = std::move(reasoningText);
         out.error = !resp.error.empty() ? resp.error : extractApiErrorMessage(resp.statusCode, resp.body);
         return out;
     }
@@ -797,6 +820,7 @@ ChatCallResponse executeChatCompletionStream(const ChatCallRequest& req,
 
     out.ok = true;
     out.assistantText = std::move(accumulated);
+    out.reasoningText = std::move(reasoningText);
     out.usageSummary = std::move(usageSummary);
     out.truncated = truncated;
     out.finishReason = std::move(finishReason);

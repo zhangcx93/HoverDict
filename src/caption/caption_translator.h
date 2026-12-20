@@ -104,6 +104,7 @@ private:
     struct QueuedEntry {
         CaptionTranslateJob job;
         uint64_t revision = 0;
+        uint64_t epoch = 0;
     };
 
     struct InFlightSlot {
@@ -138,6 +139,7 @@ private:
     AppConfig cfgSnap_;
     CaptionTranslateCallbacks cbs_;
     uint64_t activeSessionGen_ = 0;
+    uint64_t poolEpoch_ = 1;
     bool exit_ = false;
 
     std::deque<QueuedEntry> pending_;

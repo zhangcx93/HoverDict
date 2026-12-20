@@ -54,6 +54,8 @@ struct ChatCallRequest {
     const char* audioFormatTag = nullptr;
     bool preferLowThinking = false;
     bool allowHedge = true;
+    std::string assistantPrefix; // Optional native assistant prefill (e.g. Qwen3-ASR `language <Lang><asr_text><prefix>`)
+    bool includeEmptySystemPrompt = false; // Emit `{"role":"system","content":""}` even when `systemPrompt` is empty
 };
 
 struct ChatCallResponse {
@@ -64,6 +66,7 @@ struct ChatCallResponse {
     std::string assistantText;
     std::string error;
     std::string usageSummary;
+    std::string reasoningText;
 };
 
 struct ParsedEndpointUrl {
@@ -109,6 +112,7 @@ ChatCallResponse executeChatCompletionStream(const ChatCallRequest& req,
 // safe across arbitrary streaming chunk boundaries.
 class ThinkTagStreamFilter {
 public:
+    explicit ThinkTagStreamFilter(bool preserveLeadingWs = false) : skipLeadingWs_(!preserveLeadingWs) {}
     void feed(const std::string& in, const std::function<void(const std::string&)>& emit);
     void flush(const std::function<void(const std::string&)>& emit);
 
@@ -122,13 +126,14 @@ private:
 // Incremental SSE / NDJSON text-delta extractor for OpenAI-compatible, Gemini Native & Ollama Native streams.
 class SseDeltaExtractor {
 public:
-    explicit SseDeltaExtractor(CloudConnectorKind kind);
+    explicit SseDeltaExtractor(CloudConnectorKind kind, bool preserveLeadingWs = false);
     void feed(const char* data, size_t len, const std::function<void(const std::string&)>& onText);
     void finish(const std::function<void(const std::string&)>& onText);
     bool sawAnySseLine() const { return sawSseData_; }
     const std::string& usageSummary() const { return usageSummary_; }
     const std::string& streamError() const { return streamError_; }
     const std::string& finishReason() const { return finishReason_; }
+    const std::string& reasoningText() const { return reasoningText_; }
     bool truncated() const { return truncated_; }
 
 private:
@@ -143,6 +148,7 @@ private:
     std::string usageSummary_;
     std::string streamError_;
     std::string finishReason_;
+    std::string reasoningText_;
     ThinkTagStreamFilter thinkFilter_;
 };
 

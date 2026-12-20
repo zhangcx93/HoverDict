@@ -291,6 +291,36 @@ void RealtimeCaptionSession::runLoop() {
         }
     };
 
+    auto stripStalePostTurnSilenceOnPromotion = [&]() {
+        bool hasQueuedAudible = false;
+        {
+            std::lock_guard<std::mutex> qlk(queueMu_);
+            while (!sendQueue_.empty()) {
+                const auto& front = sendQueue_.front();
+                if (front.kind == OutboundItem::Kind::FlushEnd ||
+                    (front.kind == OutboundItem::Kind::AudioPcm16k && !front.isAudible)) {
+                    sendQueue_.pop_front();
+                } else {
+                    break;
+                }
+            }
+            for (const auto& it : sendQueue_) {
+                if (it.kind == OutboundItem::Kind::AudioPcm16k && it.isAudible) {
+                    hasQueuedAudible = true;
+                    break;
+                }
+            }
+        }
+        if (!hasQueuedAudible) {
+            std::lock_guard<std::mutex> alk(audioMu_);
+            if (streamAwake_ && silentChunksSinceVoice_ >= 3u) {
+                streamAwake_ = false;
+                silentChunksSinceVoice_ = 0;
+                activeChunksSinceCommit_ = 0;
+            }
+        }
+    };
+
     while (!stopRequested_.load(std::memory_order_acquire)) {
         {
             std::unique_lock<std::mutex> qlk(queueMu_);
@@ -577,7 +607,7 @@ void RealtimeCaptionSession::runLoop() {
                 activeModelName_ = modelName;
             }
             resetPerConnectionParserState();
-            stripLeadingFlushEnd();
+            stripStalePostTurnSilenceOnPromotion();
             activeState->routingActive.store(true, std::memory_order_release);
 
             const uint64_t nowSwap = platform::monotonicMs();

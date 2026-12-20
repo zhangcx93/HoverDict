@@ -82,8 +82,7 @@ private:
                                   const ResolvedCaptionRoute& route,
                                   CaptionDisplayMode mode,
                                   const std::vector<RealtimeSegmentAction>& actions);
-    void handleRealtimeInterim(uint64_t gen, const std::string& interimText);
-    void handleRealtimeFinal(uint64_t gen, const std::string& finalText);
+    void handleTurnUpdate(uint64_t gen, const CaptionTurnUpdate& update);
     void handleRealtimeSessionBoundary(uint64_t gen);
     void handleRealtimeFallbackToRest(uint64_t gen, const std::string& reason);
 
@@ -98,8 +97,10 @@ private:
     mutable std::mutex stateMu_;
     AppConfig cfgSnap_;
     ResolvedCaptionRoute cachedRoute_;
+    uint64_t translationEpoch_ = 1;
     bool routeResolved_ = false;
     bool wsFallbackForced_ = false;
+    bool pendingBackfillOnRouteResolve_ = false;
     CaptionReconciler reconciler_;
     CaptionSpeculativeGate specGate_;
     std::string statusText_;

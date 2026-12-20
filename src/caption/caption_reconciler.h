@@ -1,5 +1,6 @@
 #pragma once
 
+#include "caption/caption_stream_align.h"
 #include "caption/caption_types.h"
 #include "common/utf8.h"
 
@@ -34,17 +35,17 @@ struct RealtimeSegmentAction {
     std::string priorContext;
     std::string existingTranslation;
     bool isFinal = false;
+    bool cancelOnly = false;
+    bool forceSpeculative = false;
 };
-
-// Splits a multi-sentence spoken transcript cleanly at sentence-ending punctuation
-// while preserving decimal numbers, ellipses, smart quotes, and common abbreviations (Dr., U.S., e.g.).
-std::vector<std::string> splitCaptionSentences(const std::string& text);
 
 // Cleans raw ASR / Audio-LLM transcript or translation output: strips <think>...</think>,
 // Qwen3-ASR "language <Name>" preamble, rich-text LaTeX/Markdown, and non-speech hallucination markers.
+// When `preserveNewlines` is true, explicit model-emitted `\n` line breaks are preserved cleanly.
 std::string sanitizeCaptionTranscript(std::string raw,
                                       bool streamingPartial = false,
-                                      bool isTranslation = false);
+                                      bool isTranslation = false,
+                                      bool preserveNewlines = false);
 
 // Joins `existingPrefix` and `newSlice` while deduplicating 1-5 overlapping boundary words/characters.
 std::string joinOverlapDedupedTranscript(const std::string& existingPrefix, const std::string& newSlice);
@@ -66,12 +67,11 @@ ParsedCaptionTurn parseCaptionProtocolText(const std::string& rawAcc,
                                            CaptionDisplayMode mode,
                                            bool streamingPartial = false);
 
-// Splits an overly long run-on spoken clause into <= 2 balanced display-sized clause couplets.
-std::vector<CaptionSegment> splitLongCaptionClauseIfNeeded(const CaptionSegment& seg,
-                                                           size_t maxLatinChars = 118,
-                                                           size_t maxCjkCodepoints = 48);
+// Splits a finalized segment ONLY on explicit model-emitted `\n` line breaks (pairing `O:` and `T:`
+// lines 1-to-1 when counts match). Never chops text heuristically on commas or character counts.
+std::vector<CaptionSegment> splitModelNewlineSegments(const CaptionSegment& seg);
 
-// Thread-compatible stateful transcript ring buffer & progressive sentence-flow builder.
+// Thread-compatible stateful transcript ring buffer & turn-based least-focus-reset reconciler.
 class CaptionReconciler {
 public:
     static constexpr size_t kMaxSegments = 200;
@@ -81,10 +81,8 @@ public:
     uint64_t beginSegment(bool isContinuation, uint64_t nowMs);
     uint64_t allocatePendingSegmentId() { return nextId_++; }
 
-    // Decides whether the next audio slice should extend & auto-correct the current incomplete tail sentence
-    // in place (only when no newer segment ID was allocated and `allowExtendTail` is true) or start a new row.
-    // When `allowExtendStreamingTail` is true, permits extending a tail whose `streaming` flag is set only
-    // because asynchronous Stage-2 translation is still in flight (with no peer ASR worker owning it).
+    // Decides whether the next audio slice (REST / local Omni fallback) should extend the tail
+    // in place or start a new row.
     PreparedCaptionTurn prepareTurnContext(bool chunkIsContinuation,
                                            uint64_t nowMs,
                                            bool allowExtendTail = true,
@@ -119,52 +117,61 @@ public:
 
     void discardSegment(uint64_t segId);
 
-    // Real-time streaming WebSocket ingestion API (millisecond interim updates + sentence-peeling + final commit).
+    // Unified turn-based streaming ingestion API used by ALL speech model adapters
+    // (Local Qwen3-ASR, Gemini Live, OpenAI Realtime). Reconciles the open turn's segment
+    // slots in-place with least focus reset — never freezes drafts to duplicate-replay the turn.
+    bool applyTurnUpdate(const CaptionTurnUpdate& update,
+                         uint64_t nowMs,
+                         bool expectTranslation,
+                         std::vector<RealtimeSegmentAction>& outActions,
+                         const std::string& glossary = {});
+
+    // Convenience wrappers for single-turn callers & tests (delegate directly to `applyTurnUpdate`).
     bool applyRealtimeInterim(const std::string& rawInterim,
                               uint64_t nowMs,
                               bool expectTranslation,
-                              std::vector<RealtimeSegmentAction>& outActions);
+                              std::vector<RealtimeSegmentAction>& outActions,
+                              const std::string& glossary = {});
 
-    // Commits finalized streaming ASR text, reusing the active interim segment ID for zero visual jump
-    // and splitting multi-sentence or overly long run-on commits into individual display segments.
     std::vector<RealtimeSegmentAction> commitRealtimeFinal(const std::string& rawFinal,
                                                            uint64_t nowMs,
-                                                           bool expectTranslation);
+                                                           bool expectTranslation,
+                                                           const std::string& glossary = {});
 
     // Updates translation for any segment ID asynchronously (works even while newer sentences stream below it).
     bool updateSegmentTranslation(uint64_t segId,
                                   const std::string& translationText,
                                   bool isFinalTranslation,
-                                  uint64_t nowMs);
+                                  uint64_t nowMs,
+                                  bool allowShorterReplacement = false,
+                                  bool isStreamingPartial = false);
 
     void markSegmentTranslationDone(uint64_t segId);
     void clearSegmentTranslationAndFinish(uint64_t segId);
     std::string segmentOriginal(uint64_t segId) const;
 
-    // Seals any open streaming turn (e.g. on WebSocket rollover/reconnect/source switch/fallback) so future turns
-    // never overwrite earlier rows; returns any unfinalized non-empty tail needing final translation.
+    // Seals any open streaming turn (e.g. on WebSocket rollover/reconnect/source switch/fallback)
+    // and returns final translation actions for any unfinalized rows in that turn.
     std::vector<RealtimeSegmentAction> sealOpenRealtimeTurn(uint64_t nowMs, bool expectTranslation);
 
     // Seals open turn state AND clears all dangling `streaming` flags across segments when Live Caption stops.
     void sealSessionForStop(uint64_t nowMs);
 
-    // Clears `streaming` on all finalized non-activeTail segments (e.g. when switching Bilingual -> OriginalOnly).
+    // Clears `streaming` on all finalized non-open-turn segments (e.g. when switching Bilingual -> OriginalOnly).
     void finishNonActiveStreamingSegments();
 
     // Returns recent segments lacking translation (skipping confirmed `sameLanguage` segments).
     std::vector<RealtimeSegmentAction> collectUntranslatedRecent(size_t maxCount = 4) const;
 
-    // Estimates the fraction [0.0, 0.9] of `rawInterim` that has already been committed as immutable
-    // leading rows in the current streaming turn (used by local rolling ASR for commit-aware trimming).
-    double computeTurnCommittedRatio(const std::string& rawInterim) const;
+    // Clears stale old-language translations & `sameLanguage` flags across segments when `targetLanguage`
+    // changes mid-session and returns up to `maxCount` recent segments to re-translate.
+    std::vector<RealtimeSegmentAction> prepareTargetLanguageRetranslate(size_t maxCount = 6,
+                                                                        bool markStreaming = true);
 
     std::string buildRollingContextBlock(size_t maxTurns = 2,
                                          size_t maxBytes = 220,
                                          uint64_t excludeSegId = 0) const;
 
-    // Builds a bounded, freshness-gated rolling dialogue context (`orig => trans` or `orig`-only)
-    // preceding `excludeSegId`. When `nowMs > 0 && maxAgeMs > 0`, expires stale turns older than
-    // `maxAgeMs` and stops walking across pause/topic gaps > `maxAgeMs`.
     std::string buildPriorDialogueContext(uint64_t excludeSegId = 0,
                                           size_t maxTurns = 4,
                                           size_t maxBytes = 420,
@@ -172,42 +179,34 @@ public:
                                           uint64_t maxAgeMs = 0,
                                           bool includeTranslations = true) const;
 
-    // Builds a chronological recent raw-ASR transcript block for the background context/glossary accumulator.
     std::string buildContextReasonerTranscript(size_t maxTurns = 10,
                                                size_t maxBytes = 1000) const;
 
-    std::string buildAsrContinuationPrompt(size_t maxBytes = 180) const;
+    std::string buildAsrContinuationPrompt(size_t maxBytes = 180,
+                                           uint64_t excludeSegId = 0,
+                                           uint64_t nowMs = 0,
+                                           uint64_t maxAgeMs = 12000ULL) const;
 
     const std::deque<CaptionSegment>& segments() const { return segments_; }
     bool empty() const { return segments_.empty(); }
     uint64_t lastActivityMs() const { return lastActivityMs_; }
 
 private:
-    struct CommittedTurnAnchor {
-        uint64_t segId = 0;
-        std::vector<std::string> tokens;
-    };
-
-    struct PendingInterimLead {
-        std::string normKey;
-        uint32_t seenCount = 0;
-    };
-
     CaptionSegment* findById(uint64_t segId);
     CaptionSegment* insertSegmentOrdered(CaptionSegment&& seg);
-    std::string findPriorSentenceContext(uint64_t excludeSegId) const;
+    bool isOpenTurnUnfinalizedSegment(uint64_t segId) const;
+    bool isOpenTurnSegment(uint64_t segId) const;
     void trimToLimit();
 
     std::deque<CaptionSegment> segments_;
     uint64_t nextId_ = 1;
     uint64_t lastActivityMs_ = 0;
-    std::vector<CommittedTurnAnchor> committedTurnAnchors_;
-    std::vector<PendingInterimLead> pendingInterimLeads_;
-    uint64_t activeTailSegId_ = 0;
-    uint64_t activeTailCreatedMs_ = 0;
-    uint32_t activeTailStableHits_ = 0;
-    std::string turnPrevFinal_;
-    std::string lastRawInterim_;
+
+    // Minimal open-turn state (owned explicitly by adapter `turnId`)
+    uint64_t openTurnId_ = 0;
+    uint64_t syntheticTurnSeq_ = 0;
+    std::vector<uint64_t> openTurnSegIds_;
+    std::vector<bool> openTurnSegFinalized_;
 };
 
 } // namespace hoverdict

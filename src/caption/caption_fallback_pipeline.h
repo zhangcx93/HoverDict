@@ -65,7 +65,8 @@ public:
                       const std::string& text,
                       CaptionDisplayMode mode,
                       uint64_t nowMs,
-                      bool isLocalEndpoint = false);
+                      bool isLocalEndpoint = false,
+                      bool forceImmediate = false);
 
     void erase(uint64_t segId) { stateBySeg_.erase(segId); }
     void clear() { stateBySeg_.clear(); }
@@ -79,6 +80,7 @@ private:
         size_t lastUnits = 0;
         uint64_t lastSubmitMs = 0;
         std::string lastText;
+        std::string lastNormText;
     };
 
     std::unordered_map<uint64_t, SegState> stateBySeg_;
@@ -90,9 +92,9 @@ private:
 // for in-place auto-correction, and provides deterministic `shutdownBlocking()` drain on app exit.
 class CaptionFallbackPipeline {
 public:
-    static constexpr size_t kMaxQueuedChunks = 2;
+    static constexpr size_t kMaxQueuedChunks = 4;
     static constexpr size_t kMaxCoalescedSamples = (kCaptionSampleRate * 24) / 10; // 2.4s cap
-    static constexpr size_t kMaxLocalOmniWindowSamples = kCaptionSampleRate * 7;   // 7.0s growing window for local omni
+    static constexpr size_t kMaxLocalOmniWindowSamples = kCaptionSampleRate * 14;  // 14.0s growing window for local omni
 
     using PrepareLocalLlmFn = std::function<bool(const AppConfig& cfg,
                                                  const std::atomic<bool>* cancelFlag,
@@ -151,6 +153,7 @@ public:
 
 private:
     void ensureWorkersStartedLocked();
+    bool peerOwnsLatestTurnLocked(size_t selfIdx) const;
     void workerLoop(size_t workerIdx);
     Callbacks copyCallbacks() const;
 
@@ -168,6 +171,8 @@ private:
     bool workerExit_ = false;
     size_t busyWorkers_ = 0;
     uint64_t workerOwnedSegId_[2]{ 0, 0 };
+    bool workerPreparingTurn_[2]{ false, false };
+    uint64_t latestAllocatedSegId_ = 0;
 
     // Growing active-utterance PCM window for SinglePassLocalOmni (Gemma 4 E2B/E4B, etc.)
     uint64_t omniAccumSegId_ = 0;

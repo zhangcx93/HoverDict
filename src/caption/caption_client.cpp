@@ -1,4 +1,5 @@
 #include "caption/caption_client.h"
+#include "caption/caption_stream_align.h"
 #include "caption/caption_translator.h"
 #include "caption/local_speech_stream.h"
 #include "ai/ai_chat_transport.h"
@@ -21,27 +22,36 @@ using namespace ai_detail;
 
 std::string buildSinglePassAudioSystemPrompt(const std::string& targetLang,
                                              CaptionDisplayMode mode,
-                                             const std::string& sceneContextBlock) {
+                                             const std::string& sceneContextBlock,
+                                             bool continuingIncompleteSentence) {
+    const std::string silenceRule =
+        "CRITICAL RULE 1: Check the attached audio clip first. If the attached audio clip does NOT contain clearly intelligible spoken human words (for example: silence, background music, instrumental audio, game/UI sound effects, breathing, coughing, or unintelligible noise), you MUST output ONLY `O: [SILENCE]` and NOTHING ELSE" +
+        std::string(continuingIncompleteSentence ? " (do NOT repeat [Active incomplete sentence] on silent audio).\n" : ". NEVER invent, guess, or continue text.\n");
+    const std::string origRule = continuingIncompleteSentence
+        ? "2. When the attached audio clip DOES contain speech, it is the immediate continuation slice (~0.16s leading overlap) of [Active incomplete sentence]. Output `O:` as the updated combined sentence ([Active incomplete sentence] + the newly spoken words in the clip, omitting 1-2 duplicated overlap words at the seam and auto-correcting any boundary-split word or earlier homophone clarified by the new audio or <scene>). Do NOT force a trailing period if the sentence is still unfinished.\n"
+        : "2. Transcribe ONLY the words actually spoken in the attached audio clip in their original language with natural punctuation, using <scene> only to disambiguate proper nouns/jargon heard in the audio. If the speaker trails off mid-clause without a natural sentence stop, do NOT force a trailing period.\n";
+
     std::string prompt;
     if (mode == CaptionDisplayMode::OriginalOnly) {
-        prompt = "You are a strict real-time live speech transcription engine.\n"
-                 "CRITICAL RULE 1: Listen ONLY to the attached audio clip. If the audio does NOT contain clearly intelligible spoken human words (for example: silence, background music, instrumental audio, game/UI sound effects, breathing, coughing, or unintelligible noise), you MUST output ONLY `O: [SILENCE]` and NOTHING ELSE. NEVER invent, guess, or continue text.\n"
-                 "2. When [Active incomplete sentence] is provided and the audio continues or replays that sentence, output the updated combined sentence (auto-correcting any earlier misheard word, homophone, or boundary-split word clarified by the audio or <scene>, and omitting 1-2 duplicated overlap words).\n"
-                 "3. Otherwise transcribe ONLY the words spoken in this audio clip in their original language with natural punctuation, using <scene> only to disambiguate proper nouns/jargon actually heard in the audio. If the speaker trails off mid-clause without a natural sentence stop, do NOT force a trailing period.\n"
-                 "Output strictly one line (plain text only, no Markdown or LaTeX; use Unicode symbols like \xCF\x80, \xC3\x97, \xC2\xB2):\n"
+        prompt = "You are a strict real-time live speech transcription engine.\n" +
+                 silenceRule +
+                 origRule +
+                 "3. If the clip contains multiple distinct sentences or natural subtitle breaks, place each subtitle line on its own line inside `O:`.\n"
+                 "Output strictly in plain text (no Markdown or LaTeX; use Unicode symbols like \xCF\x80, \xC3\x97, \xC2\xB2):\n"
                  "O: <spoken words, or [SILENCE]>";
     } else {
         const std::string dest = targetLang.empty() ? "Simplified Chinese" : targetLang;
-        prompt = "You are a strict real-time live speech transcription and simultaneous translation engine.\n"
-                 "CRITICAL RULE 1: Listen ONLY to the attached audio clip. If the audio does NOT contain clearly intelligible spoken human words (for example: silence, background music, instrumental audio, game/UI sound effects, breathing, coughing, or unintelligible noise), you MUST output ONLY `O: [SILENCE]` and NOTHING ELSE. NEVER invent, guess, or continue text.\n"
-                 "2. When [Active incomplete sentence] is provided and the audio continues or replays that sentence, output the updated combined sentence (auto-correcting any earlier misheard word, homophone, or boundary-split word clarified by the audio or <scene>, and omitting 1-2 duplicated overlap words) and translate the combined sentence naturally.\n"
-                 "3. Otherwise transcribe ONLY the words spoken in this audio clip in their original language with natural punctuation, using <scene> only to disambiguate proper nouns/jargon actually heard in the audio. If the speaker trails off mid-clause without a natural sentence stop, do NOT force a trailing period.\n"
-                 "4. Translate any foreign-language speech accurately and naturally into " + dest +
-                 ", keeping domain terminology consistent with <scene>. If the speech is ALREADY completely in " + dest +
+        const char* transSpan = continuingIncompleteSentence ? "that complete combined sentence `O:`" : "the spoken speech";
+        prompt = "You are a strict real-time live speech transcription and simultaneous translation engine.\n" +
+                 silenceRule +
+                 origRule +
+                 "3. Translate " + transSpan + " accurately and naturally into " + dest +
+                 ", keeping domain terminology consistent with <scene>. If `O:` is ALREADY completely in " + dest +
                  ", output `T: [SAME]` (NEVER translate " + dest + " into English or another language). "
                  "If it mixes " + dest + " with another language, translate ONLY the foreign parts into " + dest +
                  " and keep the " + dest + " parts natural.\n"
-                 "Output strictly in this compact 2-line format (plain text only, no JSON, no Markdown, no LaTeX — use Unicode symbols like \xCF\x80, \xC3\x97, \xC2\xB2):\n"
+                 "4. If the clip contains multiple distinct sentences or natural subtitle breaks, place each subtitle line on its own line inside `O:`, and put the corresponding translated lines in the exact same line count and order inside `T:`.\n"
+                 "Output strictly in this compact tagged format (plain text only, no JSON, no Markdown, no LaTeX — use Unicode symbols like \xCF\x80, \xC3\x97, \xC2\xB2):\n"
                  "O: <spoken words>\n"
                  "T: <accurate, natural " + dest + " translation, or [SAME]>";
     }
@@ -335,21 +345,20 @@ CaptionTurnOutcome executeCaptionChunk(
                                        audioChunk.sampleRate, /*allowAac=*/isGeminiNative, enc);
         }
 
+        const bool continuingIncomplete = extendingActive && !audioChunk.isFullUtteranceWindow;
         ChatCallRequest req;
         req.endpoint = route.primaryEndpoint;
         req.model = route.primaryModel;
         req.apiKey = route.primaryApiKey;
-        req.systemPrompt = buildSinglePassAudioSystemPrompt(cfg.targetLanguage, displayMode, sceneContextBlock);
+        req.systemPrompt = buildSinglePassAudioSystemPrompt(
+            cfg.targetLanguage, displayMode, sceneContextBlock, continuingIncomplete);
         if (!rollingContextBlock.empty()) {
             req.userText += rollingContextBlock;
         }
-        if (extendingActive) {
+        if (continuingIncomplete) {
             req.userText += "[Active incomplete sentence]\n" + activeSentenceDraft + "\n";
-            if (audioChunk.isFullUtteranceWindow) {
-                req.userText += "[Attached audio: complete growing utterance so far — output O: [SILENCE] if no clear speech; otherwise transcribe the entire spoken utterance accurately (auto-correcting any earlier misheard word in the draft) + full translation]";
-            } else {
-                req.userText += "[Attached audio: next speech slice (~0.16s leading overlap) — output O: [SILENCE] if no clear speech; otherwise output the updated combined sentence + full translation]";
-            }
+            req.userText += "[Attached audio: next speech slice (~0.16s leading overlap) — output O: [SILENCE] if no clear speech; otherwise output the updated combined sentence" +
+                            std::string(displayMode == CaptionDisplayMode::OriginalOnly ? "]" : " + full translation]");
         } else {
             req.userText += "[Attached audio — output O: [SILENCE] if no clear speech; otherwise transcribe ONLY words spoken in this clip]";
         }
@@ -364,6 +373,26 @@ CaptionTurnOutcome executeCaptionChunk(
         req.allowHedge = !isLocalEndpointUrl(req.endpoint);
 
         const std::string& durationPriorPrefix = audioChunk.isFullUtteranceWindow ? std::string{} : activeSentenceDraft;
+        auto reconcileWindowPartial = [&](ParsedCaptionTurn pt, bool isDone) -> ParsedCaptionTurn {
+            if (!extendingActive || pt.explicitlyEmpty) return pt;
+            if (!audioChunk.isFullUtteranceWindow) {
+                return reconcileExtendedSentenceTurn(activeSentenceDraft, activeTranslationDraft, pt, isDone);
+            }
+            if (!isDone) {
+                if (countUtf8Codepoints(normalizeCaptionCompareKey(pt.original)) <
+                    countUtf8Codepoints(normalizeCaptionCompareKey(activeSentenceDraft))) {
+                    pt.original = activeSentenceDraft;
+                }
+                const std::string nPrevT = normalizeCaptionCompareKey(activeTranslationDraft);
+                const std::string nIncT = normalizeCaptionCompareKey(pt.translation);
+                const bool extendsT = !nPrevT.empty() && nIncT.size() > nPrevT.size() &&
+                                      nIncT.compare(0, nPrevT.size(), nPrevT) == 0;
+                if (!activeTranslationDraft.empty() && !extendsT) {
+                    pt.translation = activeTranslationDraft;
+                }
+            }
+            return pt;
+        };
         std::string acc;
         ChatCallResponse resp = executeChatCompletionStream(req, [&](const std::string& delta) {
             acc += delta;
@@ -371,15 +400,20 @@ CaptionTurnOutcome executeCaptionChunk(
                 ParsedCaptionTurn pt = parseCaptionProtocolText(acc, displayMode, /*streamingPartial=*/true);
                 if (!pt.explicitlyEmpty && !pt.original.empty() &&
                     !isPlausibleSpeechForAudioDuration(
-                        extendingActive ? reconcileExtendedSentenceTurn(activeSentenceDraft, activeTranslationDraft, pt, false).original
-                                        : pt.original,
+                        reconcileWindowPartial(pt, false).original,
                         durationPriorPrefix, clipSec)) {
                     return; // Suppress runaway hallucination burst during streaming
                 }
-                if (isSameLanguageCaptionSentinel(pt.translation)) pt.translation.clear();
-                if (extendingActive) {
-                    pt = reconcileExtendedSentenceTurn(activeSentenceDraft, activeTranslationDraft, pt, false);
+                auto isStreamingSamePrefix = [](const std::string& raw) -> bool {
+                    const std::string t = trimAscii(raw);
+                    if (t.empty() || t.front() != '[' || t.size() > 6u) return false;
+                    const std::string lo = toLowerAscii(t);
+                    return std::strncmp("[same]", lo.c_str(), lo.size()) == 0;
+                };
+                if (isSameLanguageCaptionSentinel(pt.translation) || isStreamingSamePrefix(pt.translation)) {
+                    pt.translation.clear();
                 }
+                pt = reconcileWindowPartial(std::move(pt), false);
                 cbs.onStreamingUpdate(pt);
             }
         });
@@ -397,9 +431,7 @@ CaptionTurnOutcome executeCaptionChunk(
         ParsedCaptionTurn finalPt = parseCaptionProtocolText(acc.empty() ? resp.assistantText : acc, displayMode);
         if (isSameLanguageCaptionSentinel(finalPt.translation)) finalPt.translation.clear();
         if (!finalPt.explicitlyEmpty && !finalPt.original.empty()) {
-            const std::string checkOrig = extendingActive
-                ? reconcileExtendedSentenceTurn(activeSentenceDraft, activeTranslationDraft, finalPt, true).original
-                : finalPt.original;
+            const std::string checkOrig = reconcileWindowPartial(finalPt, true).original;
             if (!isPlausibleSpeechForAudioDuration(checkOrig, durationPriorPrefix, clipSec)) {
                 logInfo("LiveCaption [" + route.providerBadge + "] suppressed implausible speech burst on " + clipDur + " clip");
                 finalPt = ParsedCaptionTurn{};
@@ -407,7 +439,7 @@ CaptionTurnOutcome executeCaptionChunk(
             }
         }
         if (extendingActive && !finalPt.explicitlyEmpty) {
-            finalPt = reconcileExtendedSentenceTurn(activeSentenceDraft, activeTranslationDraft, finalPt, true);
+            finalPt = reconcileWindowPartial(std::move(finalPt), true);
         }
 
         outcome.ok = true;
@@ -576,9 +608,14 @@ CaptionTurnOutcome executeCaptionChunk(
         stage2Acc += delta;
         if (cbs.onStreamingUpdate) {
             ParsedCaptionTurn pt = route.translateIsDedicatedMt
-                ? ParsedCaptionTurn{ "", combinedOriginal, sanitizeCaptionTranscript(stage2Acc), true, false }
-                : parseCaptionProtocolText(stage2Acc, displayMode);
-            if (isSameLanguageCaptionSentinel(pt.translation)) pt.translation.clear();
+                ? ParsedCaptionTurn{ "", combinedOriginal,
+                                     sanitizeCaptionTranscript(stage2Acc, /*streamingPartial=*/true, /*isTranslation=*/true),
+                                     true, false }
+                : parseCaptionProtocolText(stage2Acc, displayMode, /*streamingPartial=*/true);
+            const std::string trTrim = trimAscii(pt.translation);
+            const bool samePrefix = !trTrim.empty() && trTrim.front() == '[' && trTrim.size() <= 6u &&
+                                    std::strncmp("[same]", toLowerAscii(trTrim).c_str(), trTrim.size()) == 0;
+            if (isSameLanguageCaptionSentinel(pt.translation) || samePrefix) pt.translation.clear();
             if (pt.original.empty()) pt.original = combinedOriginal;
             if (extendingActive) {
                 pt = reconcileExtendedSentenceTurn(combinedOriginal, activeTranslationDraft, pt, false);

@@ -2,6 +2,7 @@
 
 #include "ai/model_manager.h"
 #include "audio/audio_codec.h"
+#include "caption/caption_types.h"
 #include "caption/speech_runtime.h"
 #include "caption/vad_chunker.h"
 #include "common/types.h"
@@ -32,6 +33,20 @@ bool isLocalAsrSystemPromptEcho(const std::string& rawTranscript,
                                 const std::string& asrContextHint,
                                 const std::string& systemContext);
 
+// Official Qwen3-ASR streaming rollback helper: rolls back the trailing `unfixedWords` (spaced
+// scripts) or `unfixedCjkChars` (unspaced CJK/Kana/Hangul) so the stable leading prefix can be
+// passed verbatim as native assistant prefill (`language <Lang><asr_text><prefix>`).
+std::string computeQwenAsrStablePrefix(const std::string& text,
+                                       size_t unfixedWords = 5,
+                                       size_t unfixedCjkChars = 8);
+
+// Extracts Qwen3-ASR's native `language <Name>` header (from llama-server `reasoning_content` or
+// raw `<asr_text>` output) and flags `language None` non-speech silence cleanly.
+bool parseQwenAsrLanguageHeader(const std::string& reasoningText,
+                                const std::string& rawContent,
+                                std::string& outLangHeader,
+                                bool& outIsSilence);
+
 struct LocalSpeechWindowConfig {
     size_t frameSamples = (kCaptionSampleRate * 20) / 1000; // 20 ms = 320 samples @ 16 kHz
     size_t preRollFrames = 14;               // 280 ms onset pre-roll (prevents clipping soft opening syllables)
@@ -39,11 +54,11 @@ struct LocalSpeechWindowConfig {
     size_t minActiveVoiceFrames = 8;         // 160 ms minimum voiced speech
     size_t endPauseSilenceFrames = 35;       // 700 ms natural end-of-utterance pause
     size_t leadInMinFrames = 28;             // 560 ms fast first interim decode
-    size_t redecodeStepFrames = 28;          // 560 ms baseline re-decode cadence (self-adapts to inference time)
-    size_t softSlideFrames = 450;            // 9.0 s soft rolling-window cap on non-stop monologues
-    size_t hardSlideFrames = 575;            // 11.5 s hard rolling-window ceiling
-    size_t keepAfterSlideFrames = 250;       // 5.0 s trailing audio retained across hard energy-valley slide
-    size_t slideMicroPauseFrames = 9;        // 180 ms micro-pause preferred for soft slide
+    size_t redecodeStepFrames = 28;          // 560 ms baseline re-decode cadence (adapts to decode latency)
+    size_t softSlideFrames = 1000;           // 20.0 s soft cap for non-stop monologues (cuts ONLY on breath pause)
+    size_t hardSlideFrames = 1300;           // 26.0 s hard ceiling for non-stop monologues
+    size_t keepAfterSlideFrames = 4;         // 80 ms tiny onset guard after valley cut (zero multi-second replay!)
+    size_t slideMicroPauseFrames = 9;        // 180 ms breath micro-pause preferred for soft monologue cut
     size_t tailSilenceKeepFrames = 7;        // 140 ms trailing silence pad for crisp final consonants
     size_t minTrailSilenceForReuse = 6;      // 120 ms trailing silence already in interim -> 0 ms final reuse
     size_t maxPendingFinals = 6;             // Retains opening utterances spoken during cold-start model load
@@ -61,9 +76,9 @@ struct LocalAsrDecodeTask {
     std::string cachedFinalTranscript;
 };
 
-// Pure C++17 deterministic growing-window audio buffer + voice-band VAD + energy-valley sliding trimmer.
-// Enables local ASR models (e.g. Qwen3-ASR 0.6B/1.7B) to re-decode accumulating utterances in place for
-// real-time auto-correction and natural punctuation-only line breaks, with zero-cost silent finalization.
+// Pure C++17 deterministic growing-window audio buffer + voice-band VAD + monologue valley cutter.
+// Holds each natural utterance as ONE continuous `utteranceId` (up to 20-26s) so Qwen3-ASR's native
+// assistant-prefix streaming keeps earlier words immutable with zero blind mid-sentence slicing.
 class LocalSpeechAudioWindow {
 public:
     explicit LocalSpeechAudioWindow(LocalSpeechWindowConfig cfg = {});
@@ -77,20 +92,14 @@ public:
     bool tryPopNextTask(LocalAsrDecodeTask& outTask);
 
     // Records a completed interim transcript so if the speaker finishes cleanly without further voice,
-    // the 800 ms pause commits immediately with 0 ms latency and 0 redundant GPU compute.
-    void recordInterimResult(uint64_t utteranceId,
+    // the 700 ms pause commits immediately with 0 ms latency and 0 redundant GPU compute.
+    bool recordInterimResult(uint64_t utteranceId,
                              uint64_t voicedFramesAtSnap,
                              size_t trailingSilenceAtSnap,
-                             const std::string& transcript);
+                             const std::string& transcript,
+                             uint64_t totalFramesAtSnap = 0);
 
-    // Records how much of a decoded interim snapshot was already committed as immutable leading sentences,
-    // enabling commit-aware sliding that trims strictly behind committed boundaries without chopping open tails.
-    void recordCommittedPrefixRatio(uint64_t utteranceId,
-                                    uint64_t snapTotalFrames,
-                                    size_t snapWindowFrames,
-                                    double ratio);
-
-    // Dynamically adapts re-decode cadence and rolling window ceiling to actual local GPU/CPU speed.
+    // Dynamically adapts re-decode cadence and monologue ceiling to actual local GPU/CPU speed.
     void adaptToDecodeLatencyMs(uint64_t decodeMs);
 
     bool isInUtterance() const { return inUtterance_; }
@@ -109,7 +118,7 @@ private:
 
     void processSingleFrame(const int16_t* frame);
     void finalizeActiveUtterance();
-    void slideActiveWindow(bool hardCap);
+    void cutActiveWindowAtValley();
     void buildNormalizedPcm(size_t frameCount, std::vector<int16_t>& outPcm) const;
     float computeMeanVoicedRms(size_t frameCount, size_t& outVoicedCount) const;
     size_t trimExcessTrailingSilence(size_t frameCount) const;
@@ -137,29 +146,25 @@ private:
 
     bool hasCachedInterim_ = false;
     uint64_t cachedInterimUttId_ = 0;
+    uint64_t cachedInterimTotalFrames_ = 0;
     uint64_t cachedInterimVoiced_ = 0;
     size_t cachedInterimTrailSil_ = 0;
     std::string cachedInterimText_;
 
-    uint64_t committedRatioUttId_ = 0;
-    uint64_t committedRatioSnapTotalFrames_ = 0;
-    size_t committedRatioSnapWindowFrames_ = 0;
-    double committedRatio_ = 0.0;
-
     double emaDecodeMs_ = 0.0;
     size_t effectiveStepFrames_ = 28;
-    size_t effectiveSoftSlideFrames_ = 450;
-    size_t effectiveHardSlideFrames_ = 575;
-    size_t effectiveKeepAfterSlideFrames_ = 250;
+    size_t effectiveSoftSlideFrames_ = 1000;
+    size_t effectiveHardSlideFrames_ = 1300;
 };
 
-// Dedicated on-demand local speech streaming engine for `CaptionRouteKind::TwoStageLocalSpeech`
-// (e.g. Qwen3-ASR 0.6B / 1.7B on port 18082). Feeds growing-window auto-corrected transcripts
-// directly into the same streaming reconciler (`onInterimTranscript` / `onFinalTranscript`) used
-// by Gemini Live and OpenAI Realtime, while preserving lazy load + immediate 0 MB VRAM unload.
+// Dedicated native local speech adapter for `CaptionRouteKind::TwoStageLocalSpeech`
+// (Qwen3-ASR 0.6B / 1.7B on port 18082). Utilizes Qwen3-ASR's native assistant-prefix rollback
+// streaming (`language <Lang><asr_text><stable_prefix>`) and frozen per-turn system context,
+// emitting explicit `CaptionTurnUpdate` events with monotonic `turnId` and `stablePrefix`.
 class LocalSpeechStream {
 public:
     struct Callbacks {
+        std::function<void(uint64_t gen, const CaptionTurnUpdate& update)> onTurnUpdate;
         std::function<void(uint64_t gen, const std::string& interimText)> onInterimTranscript;
         std::function<void(uint64_t gen, const std::string& finalText)> onFinalTranscript;
         std::function<void(uint64_t gen, bool warming, bool isErr, const std::string& statusText, bool resetListening)> onStatus;
@@ -187,7 +192,6 @@ public:
 
     bool pushPcm16(const int16_t* samples, size_t count, bool acceptAudio);
     void updatePromptHint(const std::string& hint);
-    void reportCommittedPrefixRatio(uint64_t gen, double ratio);
     void setPaused(bool paused);
     void flushActiveSpeech();
     void resetWindow();
@@ -227,9 +231,6 @@ private:
     bool unloadRequested_ = false;
     bool workerExit_ = false;
     bool workerBusy_ = false;
-    uint64_t lastDeliveredUttId_ = 0;
-    uint64_t lastDeliveredSnapTotalFrames_ = 0;
-    size_t lastDeliveredSnapWindowFrames_ = 0;
 
     std::atomic<bool> decoding_{ false };
     SpeechRuntimeRunner speechRuntime_;
@@ -237,4 +238,3 @@ private:
 };
 
 } // namespace hoverdict
-

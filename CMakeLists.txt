@@ -176,7 +176,9 @@ set(HOVERDICT_CORE_SHARED_SOURCES
     src/caption/caption_stream_align.cpp
     src/caption/caption_reconciler.cpp
     src/caption/caption_reconciler_stream.cpp
+    src/caption/caption_reconciler_trans.cpp
     src/caption/speech_runtime.cpp
+    src/caption/local_speech_window.cpp
     src/caption/local_speech_stream.cpp
     src/caption/realtime_protocol.cpp
     src/caption/realtime_caption_session.cpp

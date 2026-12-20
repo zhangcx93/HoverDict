@@ -480,6 +480,7 @@ void testNonBlockingRuntimeHelpers() {
 
         auto winArgs = buildManagedLlamaArgs(p, accel, /*forceSingleCpuThread=*/false);
         EXPECT_TRUE(hasPair(winArgs, "--poll", "0"));
+        EXPECT_TRUE(hasPair(winArgs, "--poll-batch", "0"));
         EXPECT_TRUE(hasPair(winArgs, "--threads-http", "2"));
         EXPECT_TRUE(hasPair(winArgs, "--cache-ram", "0"));
         EXPECT_TRUE(hasPair(winArgs, "--ctx-checkpoints", "4"));
@@ -491,13 +492,18 @@ void testNonBlockingRuntimeHelpers() {
         EXPECT_TRUE(!hasFlag(winArgs, "--sleep-idle-seconds"));
 
         ManagedLlamaLaunchParams speechP = p;
-        speechP.ctxSize = 2048;
+        speechP.ctxSize = 3072;
         speechP.cacheRamMiB = 0;
         speechP.ctxCheckpoints = 0;
+        speechP.cpuThreads = 1;
+        speechP.cpuBatchThreads = 1;
         auto speechArgs = buildManagedLlamaArgs(speechP, accel, /*forceSingleCpuThread=*/false);
-        EXPECT_TRUE(hasPair(speechArgs, "-c", "2048"));
+        EXPECT_TRUE(hasPair(speechArgs, "-c", "3072"));
         EXPECT_TRUE(hasPair(speechArgs, "--cache-ram", "0"));
         EXPECT_TRUE(hasPair(speechArgs, "--ctx-checkpoints", "0"));
+        EXPECT_TRUE(hasPair(speechArgs, "-t", "1"));
+        EXPECT_TRUE(hasPair(speechArgs, "-tb", "1"));
+        EXPECT_TRUE(hasPair(speechArgs, "--poll-batch", "0"));
 
         p.cpuThreads = 6;
         auto winThreaded = buildManagedLlamaArgs(p, accel, /*forceSingleCpuThread=*/false);
