@@ -113,6 +113,9 @@ bool cloudProfileDiffers(const AiConfig& a, const AiConfig& b) {
     const CloudApiMode mb = inferCloudApiMode(b);
     if (ma != mb) return true;
     if (trimAscii(a.cloudApiKey) != trimAscii(b.cloudApiKey)) return true;
+    if (ma == CloudApiMode::GeminiOfficial) {
+        return toLowerAscii(trimAscii(a.cloudTranslateModel)) != toLowerAscii(trimAscii(b.cloudTranslateModel));
+    }
     if (ma != CloudApiMode::Custom) return false;
     return trimAscii(a.cloudEndpoint) != trimAscii(b.cloudEndpoint) ||
            trimAscii(a.cloudModel) != trimAscii(b.cloudModel) ||
@@ -209,6 +212,7 @@ void SettingsWindow::populateFromConfig(const AppConfig& cfg) {
 
     activeProvider_ = cfg.ai.effectiveProvider();
     cloudApiMode_ = inferCloudApiMode(cfg.ai);
+    geminiTransIdx_ = findOfficialGeminiTranslateOptionIdx(cfg);
     hasSavedCustomCloudDraft_ = (cloudApiMode_ == CloudApiMode::Custom);
     if (hasSavedCustomCloudDraft_) {
         customCloudEp_ = cfg.ai.cloudEndpoint;
@@ -274,6 +278,9 @@ void SettingsWindow::saveCloudEditsToConfig() {
     workingCfg_.ai.cloudApiKey = ui::getEditTextUtf8(edCloudApiKey_);
     if (cloudApiMode_ != CloudApiMode::Custom) {
         applyOfficialCloudApiMode(workingCfg_.ai, cloudApiMode_);
+        if (cloudApiMode_ == CloudApiMode::GeminiOfficial) {
+            applyOfficialGeminiTranslateOption(workingCfg_, geminiTransIdx_);
+        }
         cloudFastPipeline_ = workingCfg_.ai.cloudFastPipeline;
         return;
     }
@@ -306,6 +313,9 @@ AppConfig SettingsWindow::buildDraftConfig() const {
     cfg.ai.cloudApiKey = readEditOr(edCloudApiKey_, cfg.ai.cloudApiKey);
     if (cloudApiMode_ != CloudApiMode::Custom) {
         applyOfficialCloudApiMode(cfg.ai, cloudApiMode_);
+        if (cloudApiMode_ == CloudApiMode::GeminiOfficial) {
+            applyOfficialGeminiTranslateOption(cfg, geminiTransIdx_);
+        }
     } else {
         cfg.ai.cloudApiMode         = "custom";
         cfg.ai.cloudEndpoint        = readEditOr(edCloudEndpoint_,      cfg.ai.cloudEndpoint);
@@ -415,6 +425,11 @@ std::string SettingsWindow::describePipelineUtf8(const AppConfig& cfg, bool isDr
         if (cm == CloudApiMode::GeminiOfficial || cm == CloudApiMode::OpenAiOfficial) {
             std::string lbl = trUtf8(uiLang_, cm == CloudApiMode::GeminiOfficial
                 ? StrId::SetCloudModeGemini : StrId::SetCloudModeOpenAi);
+            if (cm == CloudApiMode::GeminiOfficial) {
+                const auto& gOpts = officialGeminiTranslateOptions();
+                const int gi = findOfficialGeminiTranslateOptionIdx(cfg);
+                lbl += " \xC2\xB7 " + std::string(gOpts[static_cast<size_t>(gi)].displayName);
+            }
             if (trimAscii(cfg.ai.cloudApiKey).empty()) {
                 lbl += " \xC2\xB7 " + std::string(trUtf8(uiLang_, StrId::SetPipeKeyNeeded));
             }
@@ -503,6 +518,7 @@ bool SettingsWindow::computeHasPendingAiChanges(const AppConfig& draft) const {
     if (activeProvider_ == AiProvider::CloudApi) {
         int savedTtsProvIdx = (toLowerAscii(savedCfg_.ttsProvider) == "cloud") ? 1 : 0;
         return cloudProfileDiffers(draft.ai, savedCfg_.ai) ||
+               draft.captionUseLiveTranslate != savedCfg_.captionUseLiveTranslate ||
                cloudVisionOn_ != savedCfg_.ai.cloudVisionEnabled ||
                ttsProviderIdx_ != savedTtsProvIdx ||
                trimAscii(draft.ttsCloudModel) != trimAscii(savedCfg_.ttsCloudModel) ||

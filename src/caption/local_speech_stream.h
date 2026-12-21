@@ -47,12 +47,16 @@ bool parseQwenAsrLanguageHeader(const std::string& reasoningText,
                                 std::string& outLangHeader,
                                 bool& outIsSilence);
 
+// Maps Qwen3-ASR's native `language <Name>` metadata tag (e.g. `"language Chinese"`, `"language English"`)
+// to its BCP-47 language code (`"zh"`, `"en"`, `"ja"`, etc.) for API-native same-language detection.
+std::string mapQwenAsrLanguageHeaderToBcp47(const std::string& langHeader);
+
 struct LocalSpeechWindowConfig {
     size_t frameSamples = (kCaptionSampleRate * 20) / 1000; // 20 ms = 320 samples @ 16 kHz
     size_t preRollFrames = 14;               // 280 ms onset pre-roll (prevents clipping soft opening syllables)
     size_t onsetSpeechFrames = 3;            // 60 ms consecutive voice to open utterance
     size_t minActiveVoiceFrames = 8;         // 160 ms minimum voiced speech
-    size_t endPauseSilenceFrames = 35;       // 700 ms natural end-of-utterance pause
+    size_t endPauseSilenceFrames = 90;       // 1800 ms true turn-end pause (absorbs 0.7-1.5s thinking pauses so Stage-2 breaks by meaning!)
     size_t leadInMinFrames = 28;             // 560 ms fast first interim decode
     size_t redecodeStepFrames = 28;          // 560 ms baseline re-decode cadence (adapts to decode latency)
     size_t softSlideFrames = 1000;           // 20.0 s soft cap for non-stop monologues (cuts ONLY on breath pause)
@@ -74,6 +78,7 @@ struct LocalAsrDecodeTask {
     bool isFinal = false;
     bool reuseCachedTranscript = false;
     std::string cachedFinalTranscript;
+    std::string cachedFinalLangHeader;
 };
 
 // Pure C++17 deterministic growing-window audio buffer + voice-band VAD + monologue valley cutter.
@@ -97,7 +102,8 @@ public:
                              uint64_t voicedFramesAtSnap,
                              size_t trailingSilenceAtSnap,
                              const std::string& transcript,
-                             uint64_t totalFramesAtSnap = 0);
+                             uint64_t totalFramesAtSnap = 0,
+                             const std::string& langHeader = {});
 
     // Dynamically adapts re-decode cadence and monologue ceiling to actual local GPU/CPU speed.
     void adaptToDecodeLatencyMs(uint64_t decodeMs);
@@ -118,7 +124,7 @@ private:
 
     void processSingleFrame(const int16_t* frame);
     void finalizeActiveUtterance();
-    void cutActiveWindowAtValley();
+    void cutActiveWindowAtValley(bool triggeredByBreathPause);
     void buildNormalizedPcm(size_t frameCount, std::vector<int16_t>& outPcm) const;
     float computeMeanVoicedRms(size_t frameCount, size_t& outVoicedCount) const;
     size_t trimExcessTrailingSilence(size_t frameCount) const;
@@ -150,6 +156,7 @@ private:
     uint64_t cachedInterimVoiced_ = 0;
     size_t cachedInterimTrailSil_ = 0;
     std::string cachedInterimText_;
+    std::string cachedInterimLangHeader_;
 
     double emaDecodeMs_ = 0.0;
     size_t effectiveStepFrames_ = 28;

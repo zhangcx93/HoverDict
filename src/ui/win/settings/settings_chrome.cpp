@@ -99,6 +99,14 @@ void SettingsWindow::openDropdown(DropdownKind kind, const RectF& anchorDocRect)
                 utf8ToWide(formatBytesHuman(m.totalBytes)) + L" \x00B7 " + trW(uiLang_, StrId::SetRoleTts),
                 m.id == selectedTtsId_ });
         }
+    } else if (kind == DropdownKind::GeminiTransModel) {
+        const auto& gOpts = officialGeminiTranslateOptions();
+        for (int i = 0; i < static_cast<int>(gOpts.size()); ++i) {
+            items.push_back({ std::to_string(i),
+                              utf8ToWide(gOpts[static_cast<size_t>(i)].displayName),
+                              trW(uiLang_, geminiTranslateOptionSubId(i)),
+                              i == geminiTransIdx_ });
+        }
     } else if (kind == DropdownKind::TouchpadGesture) {
         const auto curMode = parseTouchpadLookupMode(trackpadLookupGesture_);
         items.push_back({
@@ -162,6 +170,7 @@ void SettingsWindow::openDropdown(DropdownKind kind, const RectF& anchorDocRect)
 
     bool tall = (kind == DropdownKind::VisionModel || kind == DropdownKind::TranslateModel ||
                  kind == DropdownKind::SpeechModel || kind == DropdownKind::TtsModel ||
+                 kind == DropdownKind::GeminiTransModel ||
                  kind == DropdownKind::ParaDrag || kind == DropdownKind::TouchpadGesture);
     RectF anchorWin{ anchorDocRect.left, anchorDocRect.top - scrollY_, anchorDocRect.right, anchorDocRect.bottom - scrollY_ };
     dropdown_.open(tag, std::move(items), anchorWin,
@@ -214,6 +223,14 @@ void SettingsWindow::handleDropdownPick(int idx) {
         selectedTtsId_ = it.id;
         workingCfg_.ai.activeTtsModelId = selectedTtsId_;
         footerNotice_.clear();
+    } else if (kind == DropdownKind::GeminiTransModel) {
+        int picked = std::atoi(it.id.c_str());
+        const auto& gOpts = officialGeminiTranslateOptions();
+        if (picked >= 0 && picked < static_cast<int>(gOpts.size())) {
+            geminiTransIdx_ = picked;
+            applyOfficialGeminiTranslateOption(workingCfg_, picked);
+            footerNotice_.clear();
+        }
     } else if (kind == DropdownKind::TouchpadGesture) {
         if (!it.id.empty()) {
             trackpadLookupGesture_ = it.id;

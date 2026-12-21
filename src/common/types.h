@@ -507,6 +507,7 @@ struct AppConfig {
     bool captionTransparent = false;            // Fully transparent native-subtitle overlay mode
     std::string captionTransFontColor = "white"; // "white", "yellow", "cyan", "green"
     std::string captionTransBgStyle = "outline"; // "outline", "pill", "shadow"
+    bool captionUseLiveTranslate = false;        // Gemini Live: false = 2-stage transcribe + translator (default); true = gemini-4-live-translate
 
     // Theme: "auto", "dark", "light"
     std::string theme = "auto";
@@ -578,6 +579,7 @@ struct AppConfig {
                             c.captionShortcutVks, c.captionSource, c.captionDisplayMode,
                             c.captionFontSize, c.captionPosX, c.captionPosY, c.captionWidth, c.captionHeight,
                             c.captionTransparent, c.captionTransFontColor, c.captionTransBgStyle,
+                            c.captionUseLiveTranslate,
                             c.theme, c.popupWidth, c.popupMinHeight, c.popupMaxHeight,
                             c.autoDismissOnLeave, c.highlightPickedWord,
                             c.autoReadOnHover, c.ttsAccent, c.ttsVoiceHint,

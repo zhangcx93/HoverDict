@@ -520,5 +520,48 @@ void testCaptionUiPresentationAndAnimation() {
         noFocusAnim.tick(1.0f / 30.0f, true, &afterSnapDirty, /*focusDimEnabled=*/false);
         EXPECT_TRUE(!afterSnapDirty);
         EXPECT_TRUE(!noFocusAnim.needsContinuousVSync(true, /*focusDimEnabled=*/false));
+
+        // 7h) Split-carry snaps frozen parent translation cleanly (zero backwards Chinese deletion animation!)
+        //     and large multi-clause translation rewrites snap immediately instead of playing slow deletion sweeps.
+        ui::CaptionTextAnimator splitAnim;
+        std::vector<CaptionSegment> preSplit{
+            CaptionSegment{
+                1,
+                "First complete sentence. Second sentence already streaming",
+                "\xE7\xAC\xAC\xE4\xB8\x80\xE5\x8F\xA5\xE5\xAE\x8C\xE6\x95\xB4\xE7\x9A\x84\xE8\xAF\x9D\xE3\x80\x82"
+                "\xE7\xAC\xAC\xE4\xBA\x8C\xE5\x8F\xA5\xE8\xAF\x9D\xE5\xB7\xB2\xE7\xBB\x8F\xE5\xBC\x80\xE5\xA7\x8B\xE6\xB5\x81\xE5\xBC\x8F\xE8\xBE\x93\xE5\x87\xBA\xE4\xBA\x86",
+                true, false, 100
+            }
+        };
+        splitAnim.syncFromSegments(preSplit, /*snapImmediate=*/true);
+
+        std::vector<CaptionSegment> postSplit{
+            CaptionSegment{
+                1,
+                "First complete sentence.",
+                "\xE7\xAC\xAC\xE4\xB8\x80\xE5\x8F\xA5\xE5\xAE\x8C\xE6\x95\xB4\xE7\x9A\x84\xE8\xAF\x9D\xE3\x80\x82",
+                false, false, 200
+            },
+            CaptionSegment{
+                2,
+                "Second sentence already streaming",
+                "\xE7\xAC\xAC\xE4\xBA\x8C\xE5\x8F\xA5\xE8\xAF\x9D\xE5\xB7\xB2\xE7\xBB\x8F\xE5\xBC\x80\xE5\xA7\x8B",
+                true, false, 200
+            }
+        };
+        splitAnim.syncFromSegments(postSplit, /*snapImmediate=*/false);
+        EXPECT_EQ(splitAnim.displayedTranslation(postSplit[0]), postSplit[0].translation);
+        EXPECT_TRUE(!splitAnim.isSegmentCorrecting(1, /*isTranslation=*/true));
+        EXPECT_TRUE(!splitAnim.isSegmentCorrecting(1, /*isTranslation=*/false));
+
+        // Large CJK translation rewrite (>10 chars erased) snaps immediately on tick 1 with zero backspace sweep
+        ui::CaptionTextAnimator::LineState bigTrans;
+        bigTrans.shown =
+            "\xE6\x8C\x89\xE7\x90\x86\xE8\xAF\xB4\xE5\xBA\x94\xE8\xAF\xA5\xE6\x98\xAF\xE5\x8A\xA3\xE5\x8A\xBF\xE7\x8C\xAA\xE6\x8C\x89\xE4\xBA\x86\xE6\x9D\xA0\xE6\x9D\x86\xE8\x80\x8C\xE4\xBC\x98\xE5\x8A\xBF\xE7\x8C\xAA\xE6\x8B\xBF\xE5\x88\xB0\xE4\xBA\x86\xE9\xA3\x9F\xE7\x89\xA9";
+        bigTrans.target =
+            "\xE6\x8C\x89\xE7\x90\x86\xE8\xAF\xB4\xE5\xBA\x94\xE8\xAF\xA5\xE6\x98\xAF\xE5\x8A\xA3\xE5\x8A\xBF\xE7\x8C\xAA\xE3\x80\x82";
+        EXPECT_TRUE(ui::CaptionTextAnimator::advanceLine(bigTrans, 1.0f / 60.0f, /*isTranslation=*/true));
+        EXPECT_EQ(bigTrans.shown, bigTrans.target);
+        EXPECT_TRUE(!bigTrans.erasing && !bigTrans.retyping);
     }
 }

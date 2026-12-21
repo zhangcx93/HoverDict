@@ -57,6 +57,7 @@ enum ActionKind : int {
     ACT_EXT_TEST,
     ACT_TOGGLE_EXT_VISION,
     ACT_CLOUD_MODE_SEG,
+    ACT_OPEN_GEMINI_TRANS_DROP,
     ACT_CLOUD_PRESET,
     ACT_CLOUD_TEST,
     ACT_TOGGLE_CLOUD_VISION,
@@ -98,6 +99,15 @@ enum ActionKind : int {
     ACT_SAVE,
     ACT_CANCEL
 };
+
+inline StrId geminiTranslateOptionSubId(int idx) {
+    switch (idx) {
+        case 1:  return StrId::SetGemTrans38Sub;
+        case 2:  return StrId::SetGemTrans35LiteSub;
+        case 3:  return StrId::SetGemTransLive4Sub;
+        default: return StrId::SetGemTrans36Sub;
+    }
+}
 
 struct ShortcutPreset {
     const wchar_t* label;

@@ -65,6 +65,7 @@
 - (void)onAutoDetectExternal:(id)sender;
 - (void)onExternalPreset:(id)sender;
 - (void)onCloudModeChanged:(id)sender;
+- (void)onGeminiTransModelChanged:(id)sender;
 - (void)onCloudPreset:(id)sender;
 - (void)onOpenModelsFolder:(id)sender;
 - (void)onAddLocalGguf:(id)sender;
@@ -226,6 +227,7 @@ struct MacSettingsWindow::Impl {
     NSPopUpButton* transModelPop = nil;
     NSPopUpButton* speechModelPop = nil;
     NSPopUpButton* ttsModelPop = nil;
+    NSPopUpButton* geminiTransModelPop = nil;
     NSTextField* ttsCloudModelTf = nil;
     NSTextField* ttsCloudVoiceTf = nil;
     NSTextField* hwSummaryLbl = nil;
@@ -362,7 +364,7 @@ struct MacSettingsWindow::Impl {
         launchStartupSw = startMinimizedSw = nil;
         autoReadSw = nil;
         ttsCloudModelTf = ttsCloudVoiceTf = nil;
-        visionModelPop = transModelPop = speechModelPop = ttsModelPop = nil;
+        visionModelPop = transModelPop = speechModelPop = ttsModelPop = geminiTransModelPop = nil;
         hwSummaryLbl = aiTestStatusLbl = nil;
         aiTestStatusRow = nil;
         aiTestStatusIcon = nil;
@@ -1585,6 +1587,22 @@ struct MacSettingsWindow::Impl {
                     trUtf8(lang, isGem ? StrId::SetLblGeminiApiKey : StrId::SetLblOpenAiApiKey),
                     draft.ai.cloudApiKey, isGem ? "AIza..." : "sk-...", true, true);
 
+                if (isGem) {
+                    const auto& gOpts = officialGeminiTranslateOptions();
+                    const int gi = findOfficialGeminiTranslateOptionIdx(draft);
+                    geminiTransModelPop = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+                    [geminiTransModelPop.widthAnchor constraintEqualToConstant:260.0].active = YES;
+                    for (const auto& opt : gOpts) {
+                        [geminiTransModelPop addItemWithTitle:macui::nsFromUtf8(opt.displayName)];
+                    }
+                    [geminiTransModelPop selectItemAtIndex:gi];
+                    geminiTransModelPop.target = delegate;
+                    geminiTransModelPop.action = @selector(onGeminiTransModelChanged:);
+                    addControlRow(cfgCard, trUtf8(lang, StrId::SetLblGeminiTransModel),
+                                  trUtf8(lang, settings_ui::geminiTranslateOptionSubId(gi)),
+                                  geminiTransModelPop, true);
+                }
+
                 NSStackView* infoRow = [[NSStackView alloc] init];
                 infoRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
                 infoRow.alignment = NSLayoutAttributeCenterY;
@@ -2736,6 +2754,17 @@ struct MacSettingsWindow::Impl {
             self.owner->draft.ai.cloudDecisionModel = self.owner->savedCustomDecisionModel;
         }
     }
+    self.owner->applyDraftIfChanged();
+    self.owner->rebuildActiveTab(false);
+}
+
+- (void)onGeminiTransModelChanged:(id)sender {
+    if (!self.owner || ![sender isKindOfClass:[NSPopUpButton class]]) return;
+    NSInteger idx = [(NSPopUpButton*)sender indexOfSelectedItem];
+    if (idx < 0) return;
+    ++self.owner->aiTestGen;
+    self.owner->captureCurrentTabInputs();
+    hoverdict::applyOfficialGeminiTranslateOption(self.owner->draft, static_cast<int>(idx));
     self.owner->applyDraftIfChanged();
     self.owner->rebuildActiveTab(false);
 }

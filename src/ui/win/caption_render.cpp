@@ -371,11 +371,11 @@ void CaptionWindow::renderFrame(bool isRetry) {
             runY += blk.heightDip + ui::kCaptionSegmentBlockGapDip;
         }
 
-        const D2D1_COLOR_F transTextCol = D2D1::ColorF(
+        const D2D1_COLOR_F cardPri = dark_ ? D2D1::ColorF(0.98f, 0.99f, 1.0f, 1.0f) : cardPal.textPrimary;
+        const D2D1_COLOR_F cardSec = dark_ ? D2D1::ColorF(0.84f, 0.88f, 0.94f, 1.0f) : cardPal.textSecondary;
+        const D2D1_COLOR_F transCol = D2D1::ColorF(
             transStyle_.textColor.r, transStyle_.textColor.g, transStyle_.textColor.b, 1.0f);
         const bool heavyResizeSpike = fastResizing && (lastResizeRenderCostMs_ > 8.5f);
-        const D2D1_COLOR_F priToneCol = dark_ ? D2D1::ColorF(0.98f, 0.99f, 1.0f, 1.0f) : cardPal.textPrimary;
-        const D2D1_COLOR_F secToneCol = dark_ ? D2D1::ColorF(0.84f, 0.88f, 0.94f, 1.0f) : cardPal.textSecondary;
         const uint64_t curBitmapGen = ++bitmapRenderGen_;
         const bool scrollMoving = state_.isScrollMoving();
         const D2D1_PIXEL_FORMAT premulPf =
@@ -495,23 +495,22 @@ void CaptionWindow::renderFrame(bool isRetry) {
             const float cardSlotAlpha = (bm > 0.01f)
                 ? std::clamp((fillAlpha - transMix) / std::max(0.01f, bm), 0.0f, 1.0f)
                 : 1.0f;
-            const D2D1_COLOR_F cardCol = lerpColorF(secToneCol, priToneCol, primaryToneMix);
+            const D2D1_COLOR_F cardCol = lerpColorF(cardSec, cardPri, primaryToneMix);
             const bool pureTrans = (transMix >= 0.99f);
             const bool pureCard = (bm >= 0.99f) && (primaryToneMix <= 0.01f || primaryToneMix >= 0.99f);
             bool drawnViaBitmap = false;
 
             if (!fastResizing && (pureTrans || pureCard) && rl.layoutVersion != 0) {
                 const uint64_t lineKey = (rl.segmentId << 1u) | (rl.isTranslation ? 1u : 0u);
+                const D2D1_COLOR_F bakedFg = pureTrans ? transCol : cardCol;
                 uint32_t styleKey = (pureTrans ? 1u : 0u) | (dark_ ? 2u : 0u);
                 if (pureTrans) {
                     if (transStyle_.drawOutline) styleKey |= 4u;
                     if (transStyle_.drawShadow) styleKey |= 8u;
                     if (transStyle_.lineStripAlpha > 0.01f) styleKey |= 32u;
-                    const uint32_t rgb24 =
-                        (static_cast<uint32_t>(transStyle_.textColor.r8()) << 16u) |
-                        (static_cast<uint32_t>(transStyle_.textColor.g8()) << 8u) |
-                        static_cast<uint32_t>(transStyle_.textColor.b8());
-                    styleKey |= (rgb24 << 8u);
+                    styleKey |= (static_cast<uint32_t>(std::lround(transStyle_.textColor.r * 255.0f)) << 8u) |
+                                (static_cast<uint32_t>(std::lround(transStyle_.textColor.g * 255.0f)) << 16u) |
+                                (static_cast<uint32_t>(std::lround(transStyle_.textColor.b * 255.0f)) << 24u);
                 } else if (primaryToneMix >= 0.5f) {
                     styleKey |= 16u;
                 }
@@ -579,7 +578,7 @@ void CaptionWindow::renderFrame(bool isRetry) {
                     }
 
                     if (activeSlot.rt && activeSlot.fgBr && activeSlot.shBr) {
-                        activeSlot.fgBr->SetColor(pureTrans ? transTextCol : cardCol);
+                        activeSlot.fgBr->SetColor(bakedFg);
                         if (bakeLineIntoTarget(activeSlot.rt.Get(), activeSlot.fgBr.Get(), activeSlot.shBr.Get(),
                                                rl, pureTrans, padDip, pxW, pxH, exactDipW, exactDipH) &&
                             SUCCEEDED(activeSlot.rt->GetBitmap(&activeSlot.bitmap)) && activeSlot.bitmap) {
@@ -616,7 +615,7 @@ void CaptionWindow::renderFrame(bool isRetry) {
                             compRt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
                             if (textRenderParams_) compRt->SetTextRenderingParams(textRenderParams_.Get());
                             Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> fgBr, shBr;
-                            compRt->CreateSolidColorBrush(pureTrans ? transTextCol : cardCol, &fgBr);
+                            compRt->CreateSolidColorBrush(bakedFg, &fgBr);
                             compRt->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 1.0f), &shBr);
                             if (fgBr &&
                                 bakeLineIntoTarget(compRt.Get(), fgBr.Get(), shBr.Get(),
@@ -673,7 +672,7 @@ void CaptionWindow::renderFrame(bool isRetry) {
                 }
 
                 rt->DrawTextLayout(D2D1::Point2F(lx, ly), rl.layout.Get(),
-                                   brushA(ui::withAlpha(lerpColorF(cardCol, transTextCol, transMix), fillAlpha)));
+                                   brushA(ui::withAlpha(lerpColorF(cardCol, transCol, transMix), fillAlpha)));
             }
 
             if (caretAlpha > 0.02f && rl.text && !rl.text->u16.empty()) {

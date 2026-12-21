@@ -358,86 +358,13 @@ ParsedCaptionTurn reconcileExtendedSentenceTurn(const std::string& prevOrig,
             }
             return count;
         };
-        const bool cjk = isCjkDominantUtf8(prevOrig) || isCjkDominantUtf8(incoming.original);
         const size_t prevCps = countUtf8Codepoints(normPrev);
         const size_t incCps = countUtf8Codepoints(normInc);
         const size_t commonLeadCps = countCommonLeadCps(normPrev, normInc, prevCps);
-        const size_t seamSlackCps = (prevCps >= (cjk ? 6u : 12u))
-            ? (cjk ? 1u : std::min<size_t>(4u, prevCps / 5u))
-            : 0u;
-
-        auto representsCombinedSentence = [&]() -> bool {
-            if (prevCps >= (cjk ? 5u : 10u) &&
-                commonLeadCps + seamSlackCps >= prevCps && incCps + seamSlackCps >= prevCps) {
-                return true;
-            }
-            const auto prevToks = extractCaptionMatchTokens(prevOrig);
-            const auto incToks = extractCaptionMatchTokens(incoming.original);
-            if (prevToks.empty() || incToks.empty() || incToks.size() + 1u < prevToks.size()) return false;
-
-            if (prevToks.size() == 1u) {
-                const auto& p0 = prevToks[0].norm;
-                const auto& i0 = incToks[0].norm;
-                return p0 == i0 ||
-                       (!cjk && countUtf8Codepoints(p0) >= 4u && i0.size() > p0.size() &&
-                        i0.compare(0, p0.size(), p0) == 0);
-            }
-            if (prevToks.size() == 2u) {
-                if (incToks.size() < 2u) return false;
-                const bool m0 = (prevToks[0].norm == incToks[0].norm ||
-                                 areCaptionWordsFuzzyEchoEqual(prevToks[0].norm, incToks[0].norm));
-                const auto& p1 = prevToks[1].norm;
-                const auto& i1 = incToks[1].norm;
-                const bool stem1 = !cjk && countUtf8Codepoints(p1) >= 3u &&
-                                   i1.size() >= p1.size() && i1.compare(0, p1.size(), p1) == 0;
-                return m0 && (p1 == i1 || areCaptionWordsFuzzyEchoEqual(p1, i1) || stem1);
-            }
-
-            const size_t probeSpan = (prevToks.size() == 3u) ? (cjk ? 1u : 2u) : 3u;
-            const size_t scanLim = std::min(incToks.size(), prevToks.size() + probeSpan);
-            size_t matchedPrev = 0;
-            bool matchedLast = false;
-            bool matchedRecentTail = false;
-            size_t curIi = 0;
-            for (size_t pi = 0; pi < prevToks.size() && curIi < scanLim; ++pi) {
-                const std::string& pt = prevToks[pi].norm;
-                const bool isLastPrev = (pi + 1u == prevToks.size());
-                const size_t maxProbe = std::min(scanLim, curIi + probeSpan);
-                for (size_t ii = curIi; ii < maxProbe; ++ii) {
-                    const std::string& it = incToks[ii].norm;
-                    const bool stemMatch = isLastPrev && !cjk && countUtf8Codepoints(pt) >= 3u &&
-                                           it.size() >= pt.size() && it.compare(0, pt.size(), pt) == 0;
-                    if (pt == it || areCaptionWordsFuzzyEchoEqual(pt, it) || stemMatch) {
-                        ++matchedPrev;
-                        if (isLastPrev) matchedLast = true;
-                        if (pi + 2u >= prevToks.size()) matchedRecentTail = true;
-                        curIi = ii + 1u;
-                        break;
-                    }
-                }
-            }
-            if (!matchedRecentTail) return false;
-            if (prevToks.size() == 3u) {
-                const bool leadOk = (prevToks[0].norm == incToks[0].norm ||
-                                     areCaptionWordsFuzzyEchoEqual(prevToks[0].norm, incToks[0].norm));
-                return leadOk && matchedLast && (cjk ? (matchedPrev == 3u) : (matchedPrev >= 2u));
-            }
-            return matchedPrev * 4u >= prevToks.size() * 3u;
-        };
 
         if (!isFinal && incCps <= prevCps && commonLeadCps == incCps) {
-            // Streaming tokens are traversing the exact opening prefix of prevOrig -> hold steady
-            out.original = prevOrig;
-        } else if (!isFinal && incCps < prevCps &&
-                   commonLeadCps >= (cjk ? 3u : 6u) && commonLeadCps * 4u >= incCps * 3u) {
-            // Streaming through a slightly auto-corrected prefix of the combined sentence -> hold steady
-            out.original = prevOrig;
-        } else if (representsCombinedSentence()) {
-            out.original = (!isFinal && incCps < prevCps) ? prevOrig : incoming.original;
-        } else if (!isFinal && incCps < (cjk ? 2u : 3u)) {
             out.original = prevOrig;
         } else {
-            // Delta-only continuation slice (including slices sharing 1-4 opening words/chars with prevOrig)
             out.original = joinOverlapDedupedTranscript(prevOrig, incoming.original);
         }
     }
@@ -669,8 +596,15 @@ void CaptionReconciler::clear() {
     openTurnId_ = 0;
     syntheticTurnSeq_ = 0;
     openTurnHasNativeTranslation_ = false;
+    openTurnRawText_.clear();
+    openTurnMergedPrefix_.clear();
+    openTurnMergedFromPrev_ = false;
+    openTurnCommittedNormCps_ = 0;
+    openTurnCommittedAnchor_.clear();
     openTurnSegIds_.clear();
     openTurnSegFinalized_.clear();
+    lastLlmSplitTailSegId_ = 0;
+    lastMergedIntoSegId_ = 0;
 }
 
 CaptionSegment* CaptionReconciler::findById(uint64_t segId) {

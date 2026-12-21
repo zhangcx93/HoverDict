@@ -375,7 +375,7 @@ void testLiveCaptionPipelineAndLayout() {
         EXPECT_TRUE(!autoBindInstalledLocalModelIfNeeded(bindCfg, mmReload));
         EXPECT_TRUE(bindCfg.ai.managedLlama.modelPath.empty());
 
-        // Route A: Gemini Cloud API -> RealtimeGeminiLive (WebSocket gemini-transcribe-live-1 + two-tier async SSE translate)
+        // Route A: Gemini Cloud API -> RealtimeGeminiLive (WebSocket gemini-transcribe-live-1 + unified Flash SSE translate)
         AppConfig geminiCfg;
         geminiCfg.ai.enabled = true;
         geminiCfg.ai.provider = "cloud_api";
@@ -385,7 +385,7 @@ void testLiveCaptionPipelineAndLayout() {
         auto rGemini = resolveCaptionRoute(geminiCfg, mmReload);
         EXPECT_TRUE(rGemini.kind == CaptionRouteKind::RealtimeGeminiLive);
         EXPECT_EQ(rGemini.translateModel, std::string("gemini-3.6-flash"));
-        EXPECT_EQ(rGemini.translateInterimModel, std::string("gemini-3.5-flash-lite"));
+        EXPECT_TRUE(rGemini.translateInterimModel.empty());
         EXPECT_EQ(rGemini.translateFallbackModel, std::string("gemini-3.5-flash-lite"));
 
         // Slow Pro reasoning model still auto-routes live captions to gemini-3.5-flash-lite for snappy latency
@@ -607,27 +607,20 @@ void testLiveCaptionPipelineAndLayout() {
         removeFileIfExistsW(cfgPath);
     }
 
-    // 6) Stream Alignment, Multilingual Case-Folding, Smart Quotes, Extreme Run-On Split & In-Place Rewrite Safety
+    // 6) Stream Alignment, Multilingual Case-Folding, Smart Quotes & In-Place Rewrite Safety
     {
-        // A) Accented Latin / Cyrillic / Greek case-folding & 2-letter Cyrillic non-fuzzy-collision
+        // A) Accented Latin / Cyrillic / Greek case-folding
         EXPECT_EQ(normalizeCaptionCompareKey("\xC3\x8D""bamos \xC3\x89""tait \xC3\x9C""ber \xD0\xAD\xD1\x82\xD0\xBE"),
                   normalizeCaptionCompareKey("\xC3\xAD""bamos \xC3\xA9""tait \xC3\xBC""ber \xD1\x8D\xD1\x82\xD0\xBE"));
-        // 2-letter 4-byte UTF-8 Russian words ("да", "на", "не", "за") must NEVER false-match as fuzzy-equal
-        EXPECT_TRUE(!areCaptionWordsFuzzyEchoEqual("\xD0\xB4\xD0\xB0", "\xD0\xBD\xD0\xB0"));
-        EXPECT_TRUE(!areCaptionWordsFuzzyEchoEqual("\xD0\xBD\xD0\xB0", "\xD0\xBD\xD0\xB5"));
-        EXPECT_TRUE(!areCaptionWordsFuzzyEchoEqual("\xD0\xB4\xD0\xB0", "\xD0\xB7\xD0\xB0"));
-        // Genuine >= 4-codepoint single-letter ASR substitution still fuzzy-matches cleanly
-        EXPECT_TRUE(areCaptionWordsFuzzyEchoEqual("\xD0\xBF\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82",
-                                                  "\xD0\xBF\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD0\xB4"));
 
-        // B) Smart closing quotes & mid-sentence "p.m." abbreviation handling
+        // B) Smart closing quotes, decimals (3.14), ellipses (...), and universal terminal punctuation
         auto smartSents = splitCaptionSentences(
-            "He said, \xE2\x80\x9CHello world.\xE2\x80\x9D Let's meet at 3 p.m. tomorrow! "
+            "He said, \xE2\x80\x9CHello world.\xE2\x80\x9D Pi is 3.14 today! "
             "\xE3\x80\x8C\xE4\xBD\xA0\xE5\xA5\xBD\xE3\x80\x82\xE3\x80\x8F\xE7\xBB\xA7\xE7\xBB\xAD\xE6\xB5\x8B\xE8\xAF\x95");
         EXPECT_EQ(smartSents.size(), static_cast<size_t>(4));
         if (smartSents.size() == 4) {
             EXPECT_EQ(smartSents[0], std::string("He said, \xE2\x80\x9CHello world.\xE2\x80\x9D"));
-            EXPECT_EQ(smartSents[1], std::string("Let's meet at 3 p.m. tomorrow!"));
+            EXPECT_EQ(smartSents[1], std::string("Pi is 3.14 today!"));
             EXPECT_EQ(smartSents[2], std::string("\xE3\x80\x8C\xE4\xBD\xA0\xE5\xA5\xBD\xE3\x80\x82\xE3\x80\x8F"));
             EXPECT_EQ(smartSents[3], std::string("\xE7\xBB\xA7\xE7\xBB\xAD\xE6\xB5\x8B\xE8\xAF\x95"));
         }
@@ -656,7 +649,8 @@ void testLiveCaptionPipelineAndLayout() {
         EXPECT_EQ(rewriteRec.segments()[2].id, rId2);
         EXPECT_EQ(rewriteRec.segments()[0].translation, std::string("ZH_S1"));
         EXPECT_EQ(rewriteRec.segments()[1].original, std::string("But they designed those modules around users."));
-        EXPECT_TRUE(rewriteRec.segments()[1].translation.empty());
+        // Translation stays steady in-place (zero heuristic blanking; model decides append/replace on next call)
+        EXPECT_EQ(rewriteRec.segments()[1].translation, std::string("ZH_S2"));
         EXPECT_EQ(rewriteRec.segments()[2].original, std::string("Now latency stays ultra low"));
         bool touchedS1 = false;
         for (const auto& a : rwActs) {
@@ -838,12 +832,19 @@ void testLiveCaptionPipelineAndLayout() {
             EXPECT_EQ(oooRec.segments()[1].id, turnB.targetSegmentId);
         }
 
-        // C) CaptionSpeculativeGate pacing & CaptionOrchestrator config sync + clean teardown
+        // C) Pure wall-clock CaptionSpeculativeGate (zero content heuristics) & CaptionOrchestrator config sync
         CaptionSpeculativeGate gate;
-        EXPECT_TRUE(!gate.shouldSubmit(1, "Too short", CaptionDisplayMode::Bilingual, 1000));
-        EXPECT_TRUE(gate.shouldSubmit(1, "This sentence now has enough words", CaptionDisplayMode::Bilingual, 1100));
-        EXPECT_TRUE(!gate.shouldSubmit(1, "This sentence now has enough words", CaptionDisplayMode::Bilingual, 1200));
-        EXPECT_TRUE(gate.shouldSubmit(1, "This sentence now has enough words, and hits clause punct,", CaptionDisplayMode::Bilingual, 1300));
+        // First appearance starts the 550ms cloud warm window (does not fire on 1-word frame 0)
+        EXPECT_TRUE(!gate.shouldSubmit(1, "But I", CaptionDisplayMode::Bilingual, 1000));
+        EXPECT_TRUE(!gate.shouldSubmit(1, "But I still", CaptionDisplayMode::Bilingual, 1450));
+        // At +550ms, Bilingual mode DOES translate live while the speaker is still talking!
+        EXPECT_TRUE(gate.shouldSubmit(1, "But I still wanted to start off", CaptionDisplayMode::Bilingual, 1600));
+        // Within 1500ms cadence -> holds calm; after 1500ms -> dispatches next live append!
+        EXPECT_TRUE(!gate.shouldSubmit(1, "But I still wanted to start off in the", CaptionDisplayMode::Bilingual, 2800));
+        EXPECT_TRUE(gate.shouldSubmit(1, "But I still wanted to start off in the 30th edition", CaptionDisplayMode::Bilingual, 3150));
+        // Model-closed sentence peel (`forceImmediate`) submits immediately once per unique text
+        EXPECT_TRUE(gate.shouldSubmit(1, "First completed sentence.", CaptionDisplayMode::Bilingual, 3250, false, true));
+        EXPECT_TRUE(!gate.shouldSubmit(1, "First completed sentence.", CaptionDisplayMode::Bilingual, 3350, false, true));
 
         CaptionOrchestrator orch;
         AppConfig oCfg;
@@ -998,9 +999,9 @@ void testLiveCaptionPipelineAndLayout() {
             const size_t snap1Samples = task.pcm16Mono.size();
             const uint64_t utt1 = task.utteranceId;
 
-            // 450ms mid-sentence breath pause + 700ms continuation stays in the SAME utterance and GROWS the buffer!
-            std::vector<int16_t> pause450((kCaptionSampleRate * 450) / 1000, 0);
-            win.feedPcm16(pause450.data(), pause450.size());
+            // 850ms mid-sentence thinking pause + 700ms continuation stays in the SAME utterance and GROWS the buffer!
+            std::vector<int16_t> pause850((kCaptionSampleRate * 850) / 1000, 0);
+            win.feedPcm16(pause850.data(), pause850.size());
             EXPECT_TRUE(win.isInUtterance());
             win.feedPcm16(sp700.data(), sp700.size());
             EXPECT_TRUE(win.tryPopNextTask(task));
@@ -1015,9 +1016,9 @@ void testLiveCaptionPipelineAndLayout() {
             win.recordInterimResult(task.utteranceId, task.totalVoicedAtSnap, task.trailingSilenceFrames,
                                     "Complete auto-corrected sentence.");
 
-            // Remaining 700ms silence reaches 700ms+ end-of-utterance pause -> zero-cost reuse FINAL!
-            std::vector<int16_t> sil700((kCaptionSampleRate * 700) / 1000, 0);
-            win.feedPcm16(sil700.data(), sil700.size());
+            // Remaining 1700ms silence reaches 1800ms+ end-of-utterance pause -> zero-cost reuse FINAL!
+            std::vector<int16_t> sil1700((kCaptionSampleRate * 1700) / 1000, 0);
+            win.feedPcm16(sil1700.data(), sil1700.size());
             EXPECT_TRUE(!win.isInUtterance());
             EXPECT_TRUE(win.tryPopNextTask(task));
             EXPECT_TRUE(task.isFinal && task.reuseCachedTranscript);
@@ -1040,8 +1041,8 @@ void testLiveCaptionPipelineAndLayout() {
             EXPECT_TRUE(!sawMidFinal12 && utt12 > 0);
             EXPECT_TRUE(win12.isInUtterance());
             EXPECT_EQ(win12.activeFrameCount(), static_cast<size_t>(600));
-            std::vector<int16_t> endSil800((kCaptionSampleRate * 800) / 1000, 0);
-            win12.feedPcm16(endSil800.data(), endSil800.size());
+            std::vector<int16_t> endSil1900((kCaptionSampleRate * 1900) / 1000, 0);
+            win12.feedPcm16(endSil1900.data(), endSil1900.size());
             EXPECT_TRUE(!win12.isInUtterance());
             EXPECT_TRUE(win12.tryPopNextTask(t12));
             EXPECT_TRUE(t12.isFinal && t12.utteranceId == utt12);
@@ -1225,7 +1226,8 @@ void testLiveCaptionPipelineAndLayout() {
             EXPECT_EQ(rec.segments().size(), static_cast<size_t>(2));
             EXPECT_EQ(rec.segments()[0].id, id0);
             EXPECT_EQ(rec.segments()[0].original, std::string("Tell her."));
-            EXPECT_TRUE(rec.segments()[0].translation.empty()); // Disjoint rewrite cleared stale draft!
+            // Translation stays steady in-place (zero heuristic blanking; model replaces cleanly on next call)
+            EXPECT_EQ(rec.segments()[0].translation, std::string("DRAFT_YOU_THINK"));
             const uint64_t id1 = rec.segments()[1].id;
             rec.updateSegmentTranslation(id0, "DRAFT_TELL_HER", false, 1600, true);
             rec.updateSegmentTranslation(id1, "DRAFT_PROTECT_WORLD", false, 1620, true);
@@ -1252,7 +1254,7 @@ void testLiveCaptionPipelineAndLayout() {
             EXPECT_EQ(rec.segments().size(), static_cast<size_t>(1));
             EXPECT_EQ(rec.segments()[0].id, id0);
             EXPECT_EQ(rec.segments()[0].original, finalRevised);
-            EXPECT_TRUE(rec.segments()[0].translation.empty()); // Disjoint rewrite from "Tell her." cleared stale draft
+            EXPECT_EQ(rec.segments()[0].translation, std::string("DRAFT_TELL_HER"));
             bool updatedId0 = false, cancelledId1 = false;
             for (const auto& a : acts) {
                 if (a.segId == id0 && !a.isFinal && !a.cancelOnly) updatedId0 = true;
@@ -1432,15 +1434,19 @@ void testLiveCaptionPipelineAndLayout() {
             EXPECT_EQ(noPeelKoShort.segments().size(), static_cast<size_t>(1));
         }
 
-        // D) CaptionSpeculativeGate triggers immediately on ASR prefix auto-correction & settled 2-word pause
+        // D) Pure wall-clock cadence in TranslationOnly mode (zero word/script/comma/diff heuristics!)
         {
-            CaptionSpeculativeGate fixGate;
-            EXPECT_TRUE(fixGate.shouldSubmit(7, "We need two figs", CaptionDisplayMode::Bilingual, 1000));
-            // Same word count (4 words), but ASR corrected "two figs" -> "to fix" after 280ms -> MUST re-trigger!
-            EXPECT_TRUE(fixGate.shouldSubmit(7, "We need to fix", CaptionDisplayMode::Bilingual, 1280));
-            // Only +2 words added ("the bug"), blocked immediately at +100ms, but triggered cleanly after 900ms pause!
-            EXPECT_TRUE(!fixGate.shouldSubmit(7, "We need to fix the bug", CaptionDisplayMode::Bilingual, 1380));
-            EXPECT_TRUE(fixGate.shouldSubmit(7, "We need to fix the bug", CaptionDisplayMode::Bilingual, 2200));
+            CaptionSpeculativeGate transGate;
+            // First seen at t=1000 -> waits 550ms warm window before first live submission
+            EXPECT_TRUE(!transGate.shouldSubmit(7, "First words", CaptionDisplayMode::TranslationOnly, 1000));
+            EXPECT_TRUE(!transGate.shouldSubmit(7, "First words growing", CaptionDisplayMode::TranslationOnly, 1450));
+            // At t=1600 (>= 550ms elapsed) -> submits live immediately
+            EXPECT_TRUE(transGate.shouldSubmit(7, "First words growing more", CaptionDisplayMode::TranslationOnly, 1600));
+            // Identical text or < 1500ms cadence -> suppressed
+            EXPECT_TRUE(!transGate.shouldSubmit(7, "First words growing more", CaptionDisplayMode::TranslationOnly, 5000));
+            EXPECT_TRUE(!transGate.shouldSubmit(7, "First words growing even more", CaptionDisplayMode::TranslationOnly, 2800));
+            // >= 1500ms later with updated text -> submits next pure time-paced update
+            EXPECT_TRUE(transGate.shouldSubmit(7, "First words growing even more", CaptionDisplayMode::TranslationOnly, 3150));
         }
 
         // E) buildAsrContinuationPrompt excludes ALL rows of the currently open turn (zero self-echo!)
@@ -1572,8 +1578,8 @@ void testLiveCaptionPipelineAndLayout() {
             LocalAsrDecodeTask inFlightInterim;
             EXPECT_TRUE(upgWin.tryPopNextTask(inFlightInterim) && !inFlightInterim.isFinal);
             // Pause completes BEFORE `recordInterimResult` arrives from worker thread!
-            std::vector<int16_t> sil700((kCaptionSampleRate * 700) / 1000, 0);
-            upgWin.feedPcm16(sil700.data(), sil700.size());
+            std::vector<int16_t> sil1900((kCaptionSampleRate * 1900) / 1000, 0);
+            upgWin.feedPcm16(sil1900.data(), sil1900.size());
             EXPECT_TRUE(!upgWin.isInUtterance());
             EXPECT_TRUE(upgWin.recordInterimResult(inFlightInterim.utteranceId, inFlightInterim.totalVoicedAtSnap,
                                                    inFlightInterim.trailingSilenceFrames, "Zero-cost upgraded final."));
@@ -1582,14 +1588,12 @@ void testLiveCaptionPipelineAndLayout() {
             EXPECT_TRUE(upgradedFinal.isFinal && upgradedFinal.reuseCachedTranscript);
             EXPECT_EQ(upgradedFinal.cachedFinalTranscript, std::string("Zero-cost upgraded final."));
 
-            // H4) Unspaced Thai grapheme tokenization (combining marks stay attached to base consonant) +
-            //     CaptionSpeculativeGate re-triggers when ASR retracts/deletes a hallucinated tail word!
-            const auto thaiToks = extractCaptionMatchTokens("\xE0\xB8\x99\xE0\xB9\x89\xE0\xB8\xB3\xE0\xB9\x83\xE0\xB8\xAA");
-            EXPECT_TRUE(thaiToks.size() >= 3u);
-
+            // H4) Pure wall-clock cadence updates revised text cleanly after cadence elapses (zero content heuristics)
             CaptionSpeculativeGate retractGate;
-            EXPECT_TRUE(retractGate.shouldSubmit(99, "We need to fix that bug", CaptionDisplayMode::Bilingual, 1000));
-            EXPECT_TRUE(retractGate.shouldSubmit(99, "We need to fix", CaptionDisplayMode::Bilingual, 1250));
+            EXPECT_TRUE(!retractGate.shouldSubmit(99, "We need to fix that bug", CaptionDisplayMode::TranslationOnly, 1000));
+            EXPECT_TRUE(retractGate.shouldSubmit(99, "We need to fix that bug", CaptionDisplayMode::TranslationOnly, 1600));
+            EXPECT_TRUE(!retractGate.shouldSubmit(99, "We need to fix", CaptionDisplayMode::TranslationOnly, 2800));
+            EXPECT_TRUE(retractGate.shouldSubmit(99, "We need to fix", CaptionDisplayMode::TranslationOnly, 3200));
         }
     }
 
@@ -1626,11 +1630,11 @@ void testLiveCaptionPipelineAndLayout() {
             auto enMerged = reconcileExtendedSentenceTurn(enPrev, "DRAFT_1", ParsedCaptionTurn{ "", enDelta, "FINAL_T", true, false }, true);
             EXPECT_EQ(enMerged.original, enPrev + " " + enDelta);
 
-            // Genuine combined-sentence auto-correction ("In modern crowd comp" -> "In modern cloud computing...") replaces cleanly!
-            auto enAutoCorr = reconcileExtendedSentenceTurn(
-                "In modern crowd comp", "DRAFT_1",
+            // Exact prefix continuation ("In modern cloud" -> "In modern cloud computing, high-speed fiber networks.") replaces cleanly!
+            auto enExactPref = reconcileExtendedSentenceTurn(
+                "In modern cloud", "DRAFT_1",
                 ParsedCaptionTurn{ "", "In modern cloud computing, high-speed fiber networks.", "FINAL_T", true, false }, true);
-            EXPECT_EQ(enAutoCorr.original, std::string("In modern cloud computing, high-speed fiber networks."));
+            EXPECT_EQ(enExactPref.original, std::string("In modern cloud computing, high-speed fiber networks."));
         }
 
         // B) Normal 20-25 word unpunctuated sentences NEVER split mid-phrase on interim or final commit

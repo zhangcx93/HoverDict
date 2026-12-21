@@ -22,6 +22,18 @@ const OfficialCloudApiSpec& officialCloudApiSpec(CloudApiMode mode);
 CloudApiMode inferCloudApiMode(const AiConfig& ai);
 void applyOfficialCloudApiMode(AiConfig& ai, CloudApiMode mode);
 
+struct GeminiTranslateOption {
+    const char* id = "";           // "gemini-3.6-flash", "gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-4-live-translate"
+    const char* displayName = "";  // Human-readable name shown in Settings
+    const char* textModel = "";    // Text/Stage-2 model stored in ai.cloudTranslateModel
+    bool useLiveTranslate = false; // true = gemini-4-live-translate for Live Caption; false = 2-stage
+};
+
+const std::vector<GeminiTranslateOption>& officialGeminiTranslateOptions();
+bool isOfficialGeminiTranslateModel(const std::string& model);
+int findOfficialGeminiTranslateOptionIdx(const AppConfig& cfg);
+void applyOfficialGeminiTranslateOption(AppConfig& cfg, int idx);
+
 std::string vkToKeyName(int vk);
 int keyNameToVk(const std::string& name);
 std::string formatShortcut(const std::vector<int>& vks);

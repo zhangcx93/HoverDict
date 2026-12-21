@@ -21,10 +21,19 @@ bool isMajorVocabularyShift(const std::string& oldHint, const std::string& newHi
 
     auto extractTerms = [](const std::string& raw) {
         std::unordered_set<std::string> out;
-        for (size_t pos = 0; pos < raw.size(); ) {
-            size_t sep = raw.find(',', pos);
+        size_t startPos = 0;
+        const size_t glossPos = raw.find("Glossary");
+        if (glossPos != std::string::npos) {
+            const size_t colon = raw.find(':', glossPos);
+            if (colon != std::string::npos) startPos = colon + 1;
+        }
+        for (size_t pos = startPos; pos < raw.size(); ) {
+            size_t sep = raw.find_first_of(",;", pos);
             if (sep == std::string::npos) sep = raw.size();
-            const std::string tok = toLowerAscii(trimAscii(raw.substr(pos, sep - pos)));
+            std::string tok = trimAscii(raw.substr(pos, sep - pos));
+            const size_t eq = tok.find('=');
+            if (eq != std::string::npos) tok = trimAscii(tok.substr(0, eq));
+            tok = toLowerAscii(tok);
             if (!tok.empty()) out.insert(tok);
             pos = sep + 1;
         }
@@ -768,7 +777,8 @@ void RealtimeCaptionSession::runLoop() {
                         const bool langChangedReady = langDiff && (ageMs >= langSwitchMinAgeMs);
                         const bool vocabCooledDown = ((hintDiff && !activePromptHint.empty() &&
                                                        isMajorVocabularyShift(activePromptHint, latestHint)) ||
-                                                      (glossDiff && !activeGlossaryHint.empty())) &&
+                                                      (glossDiff && !activeGlossaryHint.empty() &&
+                                                       isMajorVocabularyShift(activeGlossaryHint, latestGlossary))) &&
                                                      (ageMs >= vocabRefreshMinAgeMs);
                         needContextRefresh = initialReady || langChangedReady || vocabCooledDown;
                     }
@@ -787,10 +797,12 @@ void RealtimeCaptionSession::runLoop() {
                                 nextStandbyRetryMs = now + 8000ULL;
                             } else {
                                 const bool audioQuiet = !hearingSpeech_.load(std::memory_order_acquire);
+                                const uint32_t quietChunks = silentAudioChunks_.load(std::memory_order_acquire);
+                                const bool turnOpen = hasActiveUnfinalizedTurn(wireMode);
                                 const bool cleanSpot = needAudioRollover
-                                    ? (!hasUncommittedAudio || audioQuiet)
-                                    : (!hasUncommittedAudio ||
-                                       (audioQuiet && silentAudioChunks_.load(std::memory_order_acquire) >= ctxSwapMinSilentChunks));
+                                    ? (!turnOpen && (!hasUncommittedAudio || audioQuiet))
+                                    : (!turnOpen && (!hasUncommittedAudio || (audioQuiet && quietChunks >= ctxSwapMinSilentChunks))) ||
+                                      (audioQuiet && quietChunks >= 30u);
                                 const bool mustCutover = needAudioRollover &&
                                     ((totalAudioSentMs >= hardFreshRolloverMs) ||
                                      (standby.readyAtMs > 0 && now >= standby.readyAtMs + 25000ULL));

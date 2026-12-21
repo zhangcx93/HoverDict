@@ -148,17 +148,17 @@ std::string buildOpenAiRealtimeWsUrl(const std::string& endpoint) {
 
 std::string mapTargetLanguageToBcp47(const std::string& targetLang) {
     const std::string raw = trimAscii(targetLang);
-    if (raw.empty()) return "zh-CN";
+    if (raw.empty()) return "zh-Hans";
     const std::string lo = toLowerAscii(raw);
 
     if (lo.find("traditional chinese") != std::string::npos || lo == "zh-hant" || lo == "zh-tw" || lo == "zh-hk" ||
         raw.find("\xE7\xB9\x81\xE4\xBD\x93") != std::string::npos || raw.find("\xE7\xB9\x81\xE9\xAB\x94") != std::string::npos) {
-        return "zh-TW";
+        return "zh-Hant";
     }
     if (lo.find("simplified chinese") != std::string::npos || lo.find("chinese") != std::string::npos ||
         lo == "zh" || lo == "zh-hans" || lo == "zh-cn" ||
         raw.find("\xE4\xB8\xAD\xE6\x96\x87") != std::string::npos) {
-        return "zh-CN";
+        return "zh-Hans";
     }
     struct LangMap { const char* key; const char* bcp47; };
     static constexpr LangMap kMap[] = {
@@ -217,9 +217,10 @@ std::string buildGeminiLiveSetupJson(const std::string& modelName,
 
     if (isDedicatedTranscribe) {
         // Follow Google's official `live-transcribe` WebSocket setup:
-        // BCP-47 `languageCodes`, optional `customVocabulary`, and Google's native server-side
-        // `automaticActivityDetection` (`silenceDurationMs: 500`, `END_SENSITIVITY_HIGH`) so Google's
-        // neural VAD finalizes turns cleanly on natural pauses instead of holding 30s+ turns open.
+        // BCP-47 `languageCodes`, optional `customVocabulary`, and a 1000ms server-side
+        // `automaticActivityDetection` (`silenceDurationMs: 1000`, `prefixPaddingMs: 150`, `END_SENSITIVITY_HIGH`)
+        // so thoughtful mid-sentence pauses (~0.6-0.95s) never chop incomplete clauses into orphan rows
+        // while Stage-2 Gemini semantically breaks completed thoughts into concise subtitle lines live.
         JsonValue iat = JsonValue::object();
         JsonValue langArr = JsonValue::array();
         if (!minimalSetup) {
@@ -237,8 +238,8 @@ std::string buildGeminiLiveSetupJson(const std::string& modelName,
             aad["disabled"] = false;
             aad["startOfSpeechSensitivity"] = "START_SENSITIVITY_HIGH";
             aad["endOfSpeechSensitivity"] = "END_SENSITIVITY_HIGH";
-            aad["prefixPaddingMs"] = 200;
-            aad["silenceDurationMs"] = 500;
+            aad["prefixPaddingMs"] = 150;
+            aad["silenceDurationMs"] = 1000;
 
             JsonValue rtCfg = JsonValue::object();
             rtCfg["automaticActivityDetection"] = std::move(aad);
@@ -319,7 +320,7 @@ std::string buildGeminiLiveTranslateSetupJson(const std::string& modelName,
     genCfg["responseModalities"] = std::move(modalities);
 
     JsonValue transCfg = JsonValue::object();
-    transCfg["targetLanguageCode"] = targetLanguageCode.empty() ? "zh-CN" : targetLanguageCode;
+    transCfg["targetLanguageCode"] = targetLanguageCode.empty() ? "zh-Hans" : targetLanguageCode;
     transCfg["echoTargetLanguage"] = false;
     genCfg["translationConfig"] = std::move(transCfg);
     setup["generationConfig"] = std::move(genCfg);
@@ -401,6 +402,8 @@ bool parseGeminiLiveServerMessage(const std::string& jsonText, GeminiLiveServerE
         jsonText.find("\"goAway\"") == std::string::npos &&
         jsonText.find("\"sessionResumptionUpdate\"") == std::string::npos &&
         jsonText.find("\"turnComplete\"") == std::string::npos &&
+        jsonText.find("\"generationComplete\"") == std::string::npos &&
+        jsonText.find("\"voiceActivity\"") == std::string::npos &&
         jsonText.find("\"interrupted\"") == std::string::npos) {
         out.hasModelOutput = true;
         return true;
@@ -421,15 +424,26 @@ bool parseGeminiLiveServerMessage(const std::string& jsonText, GeminiLiveServerE
         out.resumptionHandle = sru.get("newHandle").asString();
         out.resumptionValid = sru.get("resumable").asBool(!out.resumptionHandle.empty());
     }
+    if (root.has("voiceActivity") && root.get("voiceActivity").isObject()) {
+        const auto& va = root.get("voiceActivity");
+        const std::string vaType = !va.get("voiceActivityType").asString().empty()
+            ? va.get("voiceActivityType").asString()
+            : va.get("type").asString();
+        if (vaType == "ACTIVITY_END") out.voiceActivityEnd = true;
+    }
     if (root.has("serverContent") && root.get("serverContent").isObject()) {
         const auto& sc = root.get("serverContent");
         out.turnComplete = sc.get("turnComplete").asBool(false);
+        out.generationComplete = sc.get("generationComplete").asBool(false);
         out.interrupted = sc.get("interrupted").asBool(false);
         if (sc.has("modelTurn") && sc.get("modelTurn").isObject()) {
             out.hasModelOutput = true;
         }
         if (sc.has("interimInputTranscription") && sc.get("interimInputTranscription").isObject()) {
-            out.interimText = sc.get("interimInputTranscription").get("text").asString();
+            const auto& iit = sc.get("interimInputTranscription");
+            out.interimText = iit.get("text").asString();
+            const std::string ilc = iit.get("languageCode").asString();
+            if (!ilc.empty()) out.inputLanguageCode = ilc;
         }
         if (sc.has("inputTranscription") && sc.get("inputTranscription").isObject()) {
             const auto& it = sc.get("inputTranscription");
@@ -443,6 +457,7 @@ bool parseGeminiLiveServerMessage(const std::string& jsonText, GeminiLiveServerE
             out.hasOutputTransObj = true;
             out.outputTransText = stripGeminiControlTokens(ot.get("text").asString());
             out.outputLanguageCode = ot.get("languageCode").asString();
+            out.outputFinished = ot.get("finished").asBool(false);
         }
     }
     return true;

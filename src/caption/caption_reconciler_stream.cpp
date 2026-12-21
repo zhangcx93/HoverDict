@@ -1,6 +1,7 @@
 #include "caption/caption_reconciler.h"
 #include "caption/caption_stream_align.h"
 #include "caption/caption_text_format.h"
+#include "common/utf8.h"
 
 #include <algorithm>
 #include <unordered_set>
@@ -9,54 +10,12 @@ namespace hoverdict {
 
 namespace {
 
-bool segmentsShareWordingContext(const std::string& oldText, const std::string& newText) {
-    if (oldText.empty() || newText.empty()) return false;
-    const std::string oldNorm = normalizeCaptionCompareKey(oldText);
-    const std::string newNorm = normalizeCaptionCompareKey(newText);
-    if (oldNorm.empty() || newNorm.empty()) return false;
-
-    const bool cjk = isCjkDominantUtf8(oldText) || isCjkDominantUtf8(newText);
-    const size_t minSub = cjk ? 2u : 4u;
-    if (oldNorm.size() >= minSub && newNorm.find(oldNorm) != std::string::npos) return true;
-    if (newNorm.size() >= minSub && oldNorm.find(newNorm) != std::string::npos) return true;
-
-    const auto oldToks = extractCaptionMatchTokens(oldText);
-    const auto newToks = extractCaptionMatchTokens(newText);
-    if (oldToks.empty() || newToks.empty()) return false;
-
-    std::unordered_set<std::string> oldSet;
-    oldSet.reserve(oldToks.size());
-    for (const auto& t : oldToks) {
-        if (!t.norm.empty()) oldSet.insert(t.norm);
-    }
-    size_t shared = 0;
-    for (const auto& t : newToks) {
-        if (oldSet.find(t.norm) != oldSet.end()) ++shared;
-    }
-    const bool sameOpening = !oldToks.empty() && !newToks.empty() &&
-                             (oldToks[0].norm == newToks[0].norm ||
-                              areCaptionWordsFuzzyEchoEqual(oldToks[0].norm, newToks[0].norm));
-    if (sameOpening && shared >= 1u) return true;
-    return (shared >= 2u && shared * 2u >= oldToks.size());
-}
-
-// Language-agnostic exact duplicate guard for WebSocket reconnect replays on brand-new turns.
+// Exact immediate back-to-back reconnect replay guard (no content length thresholds).
 bool isExactRecentReconnectReplay(const std::deque<CaptionSegment>& segments,
                                   const std::string& candidate,
                                   uint64_t nowMs) {
     const std::string nCur = normalizeCaptionCompareKey(candidate);
     if (segments.empty() || nCur.empty()) return false;
-    const size_t cps = countUtf8Codepoints(nCur);
-    const bool longReplay = (cps >= 12u);
-    if (longReplay) {
-        size_t checked = 0;
-        for (auto it = segments.rbegin(); it != segments.rend() && checked < 6u; ++it, ++checked) {
-            if (normalizeCaptionCompareKey(it->original) == nCur) return true;
-        }
-        return false;
-    }
-    // Short replies ("Yes.", "Okay.", "真的吗？") naturally recur in conversation; suppress ONLY
-    // an immediate back-to-back verbatim replay within 2.5 seconds (e.g. reconnect boundary).
     const auto& last = segments.back();
     if (normalizeCaptionCompareKey(last.original) != nCur) return false;
     return nowMs > 0 && last.updatedAtMs > 0 && nowMs >= last.updatedAtMs && (nowMs - last.updatedAtMs) <= 2500ULL;
@@ -121,34 +80,30 @@ bool CaptionReconciler::applyTurnUpdate(const CaptionTurnUpdate& update,
     };
     const std::string effectiveText = applyGlossary(cleanFull);
 
-    // 2. Guard against 1-frame transient prefix truncation flicker on live interims:
-    //    if `!isFinal` and the entire new hypothesis is a strict prefix of what is already displayed
-    //    in this open turn (dropping >= 4 normalized codepoints without editing earlier words), hold steady.
-    if (!update.isFinal && !openTurnSegIds_.empty()) {
-        std::string curTurnNorm;
-        for (uint64_t sid : openTurnSegIds_) {
-            if (const CaptionSegment* s = findById(sid)) {
-                curTurnNorm += normalizeCaptionCompareKey(s->original);
-            }
+    // 2. Keep atomic server-VAD turns (`atomicTurnRow`, e.g. `gemini-transcribe-live-1`) and native
+    //    simultaneous-translation turns (`hasNativeTranslation`) strictly 1 live tail slot per turn:
+    //    Stage-2 Gemini itself decides semantic line breaks and freezes completed rows above the tail,
+    //    advancing `openTurnCommittedNormCps_` so speculative `.` <-> `,` revisions never desync rows!
+    std::vector<std::string> wantRows;
+    if (update.hasNativeTranslation) {
+        wantRows.push_back(effectiveText);
+    } else if (update.atomicTurnRow) {
+        openTurnRawText_ = effectiveText;
+        const std::string fullWithMerged = openTurnMergedPrefix_.empty()
+            ? openTurnRawText_
+            : (openTurnMergedPrefix_ + " " + openTurnRawText_);
+        std::string tailText = (openTurnCommittedNormCps_ > 0)
+            ? sliceUncommittedTurnTail(fullWithMerged, openTurnCommittedNormCps_, openTurnCommittedAnchor_)
+            : fullWithMerged;
+        if (hasCaptionSpokenToken(tailText)) {
+            wantRows.push_back(std::move(tailText));
         }
-        const std::string nextTurnNorm = normalizeCaptionCompareKey(effectiveText);
-        const size_t curCps = countUtf8Codepoints(curTurnNorm);
-        const size_t nextCps = countUtf8Codepoints(nextTurnNorm);
-        if (curCps >= 8u && nextCps + 4u <= curCps &&
-            !nextTurnNorm.empty() && curTurnNorm.compare(0, nextTurnNorm.size(), nextTurnNorm) == 0) {
-            return changed;
-        }
+    } else {
+        wantRows = splitCaptionSentences(effectiveText);
     }
 
-    // 3. Split turn strictly on explicit model signals (`\n` line breaks + sentence-ending punctuation).
-    //    For native simultaneous-translation updates (`hasNativeTranslation`), the adapter already
-    //    emits 1 synchronized `(original, nativeTranslation)` unit per turnId, so keep it unified 1-to-1.
-    std::vector<std::string> wantRows = update.hasNativeTranslation
-        ? std::vector<std::string>{ effectiveText }
-        : splitCaptionSentences(effectiveText);
-
     // Exact whole-row reconnect replay guard on brand-new turn open.
-    if (openTurnSegIds_.empty() && !segments_.empty()) {
+    if (openTurnSegIds_.empty() && openTurnCommittedNormCps_ == 0 && !segments_.empty()) {
         while (!wantRows.empty()) {
             if (!hasCaptionSpokenToken(wantRows.front()) ||
                 isExactRecentReconnectReplay(segments_, wantRows.front(), nowMs)) {
@@ -164,9 +119,13 @@ bool CaptionReconciler::applyTurnUpdate(const CaptionTurnUpdate& update,
             auto sealed = sealOpenRealtimeTurn(nowMs, expectTranslation);
             for (auto& act : sealed) outActions.push_back(std::move(act));
             if (!sealed.empty()) changed = true;
-        } else if (openTurnSegIds_.empty()) {
+        } else if (openTurnSegIds_.empty() && openTurnCommittedNormCps_ == 0) {
             openTurnId_ = 0;
             openTurnHasNativeTranslation_ = false;
+            openTurnRawText_.clear();
+            openTurnMergedPrefix_.clear();
+            openTurnMergedFromPrev_ = false;
+            openTurnCommittedAnchor_.clear();
         }
         return changed;
     }
@@ -228,6 +187,18 @@ bool CaptionReconciler::applyTurnUpdate(const CaptionTurnUpdate& update,
         }
 
         if (seg->original == targetText) {
+            if (expectTranslation && seg->sameLanguage && seg->translation.empty()) {
+                seg->sameLanguage = false;
+                seg->streaming = true;
+                seg->updatedAtMs = nowMs;
+                outActions.push_back(RealtimeSegmentAction{
+                    seg->id, seg->original, buildPriorDialogueContext(seg->id), {},
+                    rowLocked || openTurnSegFinalized_[i], false, !rowLocked
+                });
+                changed = true;
+                if (rowLocked) openTurnSegFinalized_[i] = true;
+                continue;
+            }
             if (rowLocked && !openTurnSegFinalized_[i]) {
                 openTurnSegFinalized_[i] = true;
                 seg->streaming = expectTranslation;
@@ -236,14 +207,20 @@ bool CaptionReconciler::applyTurnUpdate(const CaptionTurnUpdate& update,
                     seg->id, seg->original, buildPriorDialogueContext(seg->id), seg->translation, /*isFinal=*/true
                 });
                 changed = true;
+            } else if (!rowLocked && !openTurnSegFinalized_[i] &&
+                       (((i + 1u == oldK) && (newM > oldK)) || update.speakerPaused) && expectTranslation) {
+                // Either former tail got closed by a following sentence, or speaker paused acoustically
+                // after this settled tail: translate immediately without waiting for the long acoustic turn timeout.
+                outActions.push_back(RealtimeSegmentAction{
+                    seg->id, seg->original, buildPriorDialogueContext(seg->id), seg->translation,
+                    /*isFinal=*/false, /*cancelOnly=*/false, /*forceSpeculative=*/true
+                });
             }
             continue;
         }
 
-        // In-place update with least focus reset: drop old translation only if wording is disjoint.
-        if (!segmentsShareWordingContext(seg->original, targetText)) {
-            seg->translation.clear();
-        }
+        // Keep `seg->translation` steady in-place across updates — let the translator model itself
+        // decide whether to append or replace rather than blanking the reader's screen on a heuristic.
         seg->original = targetText;
         if (expectTranslation && seg->translation.empty()) seg->sameLanguage = false;
         seg->streaming = rowLocked ? expectTranslation : true;
@@ -256,7 +233,7 @@ bool CaptionReconciler::applyTurnUpdate(const CaptionTurnUpdate& update,
         const bool splitFromTail = (newM > oldK && i + 1u == oldK);
         const bool dispatchFinal = rowLocked || openTurnSegFinalized_[i];
         openTurnSegFinalized_[i] = dispatchFinal;
-        const bool forceSpec = !dispatchFinal && (i + 1u < newM);
+        const bool forceSpec = !dispatchFinal && ((i + 1u < newM) || update.speakerPaused);
         outActions.push_back(RealtimeSegmentAction{
             seg->id, targetText, buildPriorDialogueContext(seg->id),
             splitFromTail ? std::string{} : seg->translation,
@@ -291,7 +268,7 @@ bool CaptionReconciler::applyTurnUpdate(const CaptionTurnUpdate& update,
             openTurnSegIds_.push_back(newSegId);
             openTurnSegFinalized_.push_back(rowLocked);
             if (!update.hasNativeTranslation) {
-                const bool forceSpec = !rowLocked && (i + 1u < newM);
+                const bool forceSpec = !rowLocked && ((i + 1u < newM) || update.speakerPaused);
                 outActions.push_back(RealtimeSegmentAction{
                     newSegId, targetText, buildPriorDialogueContext(newSegId), {}, rowLocked, false, forceSpec
                 });
@@ -318,6 +295,11 @@ bool CaptionReconciler::applyTurnUpdate(const CaptionTurnUpdate& update,
     if (update.isFinal) {
         openTurnId_ = 0;
         openTurnHasNativeTranslation_ = false;
+        openTurnRawText_.clear();
+        openTurnMergedPrefix_.clear();
+        openTurnMergedFromPrev_ = false;
+        openTurnCommittedNormCps_ = 0;
+        openTurnCommittedAnchor_.clear();
         openTurnSegIds_.clear();
         openTurnSegFinalized_.clear();
     }
@@ -383,6 +365,11 @@ std::vector<RealtimeSegmentAction> CaptionReconciler::sealOpenRealtimeTurn(uint6
     }
     openTurnId_ = 0;
     openTurnHasNativeTranslation_ = false;
+    openTurnRawText_.clear();
+    openTurnMergedPrefix_.clear();
+    openTurnMergedFromPrev_ = false;
+    openTurnCommittedNormCps_ = 0;
+    openTurnCommittedAnchor_.clear();
     openTurnSegIds_.clear();
     openTurnSegFinalized_.clear();
     return actions;
@@ -404,11 +391,371 @@ void CaptionReconciler::sealSessionForStop(uint64_t nowMs) {
     }
     openTurnId_ = 0;
     openTurnHasNativeTranslation_ = false;
+    openTurnRawText_.clear();
+    openTurnMergedPrefix_.clear();
+    openTurnMergedFromPrev_ = false;
+    openTurnCommittedNormCps_ = 0;
+    openTurnCommittedAnchor_.clear();
     openTurnSegIds_.clear();
     openTurnSegFinalized_.clear();
     for (auto& s : segments_) {
         s.streaming = false;
     }
+}
+
+bool CaptionReconciler::queryMergePrevCandidate(uint64_t segId,
+                                                uint64_t nowMs,
+                                                uint64_t maxAgeMs,
+                                                uint64_t& outPrevSegId,
+                                                std::string& outPrevOriginal) const {
+    outPrevSegId = 0;
+    outPrevOriginal.clear();
+    if (segId == 0 || segments_.size() < 2u || segId == lastLlmSplitTailSegId_) return false;
+    if (isOpenTurnSegment(segId) && (openTurnCommittedNormCps_ > 0 || openTurnMergedFromPrev_)) return false;
+    for (size_t i = 1; i < segments_.size(); ++i) {
+        if (segments_[i].id != segId) continue;
+        const auto& prev = segments_[i - 1];
+        if (prev.streaming || prev.sameLanguage || prev.original.empty() || prev.id == lastMergedIntoSegId_) {
+            return false;
+        }
+        if (nowMs > 0 && maxAgeMs > 0 && prev.updatedAtMs > 0 &&
+            nowMs > prev.updatedAtMs && (nowMs - prev.updatedAtMs) > maxAgeMs) {
+            return false;
+        }
+        outPrevSegId = prev.id;
+        outPrevOriginal = prev.original;
+        return true;
+    }
+    return false;
+}
+
+bool CaptionReconciler::applyModelMergePrevAndLive(uint64_t segId,
+                                                   uint64_t prevSegId,
+                                                   const std::string& expectedPrevOrig,
+                                                   const std::string& sentSpeechOrig,
+                                                   const std::vector<CaptionCommittedLine>& mergedAndCommitted,
+                                                   const std::string& liveTrans,
+                                                   bool liveSameLang,
+                                                   bool isFinalJob,
+                                                   uint64_t nowMs,
+                                                   uint64_t& outNewLiveSegId,
+                                                   std::string& outNewLiveOrig,
+                                                   bool& outFoldedIntoPrev) {
+    outNewLiveSegId = 0;
+    outNewLiveOrig.clear();
+    outFoldedIntoPrev = false;
+    if (segId == 0 || prevSegId == 0 || mergedAndCommitted.empty()) return false;
+
+    auto segIt = segments_.end();
+    for (auto it = segments_.begin(); it != segments_.end(); ++it) {
+        if (it->id == segId) { segIt = it; break; }
+    }
+    if (segIt == segments_.end() || segIt == segments_.begin()) return false;
+    auto prevIt = std::prev(segIt);
+    if (prevIt->id != prevSegId) return false;
+
+    const std::string normPrev = normalizeCaptionCompareKey(prevIt->original);
+    if (normPrev.empty() || normPrev != normalizeCaptionCompareKey(expectedPrevOrig)) return false;
+
+    // Structural grounding guard: line 0 must begin with `<prev>` and extend beyond it, AND every
+    // committed line must actually ground inside `expectedPrevOrig + sentSpeechOrig` (blocks `<ctx>` echo!).
+    const std::string normL0 = normalizeCaptionCompareKey(mergedAndCommitted[0].orig);
+    const size_t checkLen = std::min<size_t>(normPrev.size(), 16u);
+    if (normL0.size() <= normPrev.size() || normL0.compare(0, checkLen, normPrev, 0, checkLen) != 0) {
+        return false;
+    }
+
+    const bool wasActiveOpenSlot = !openTurnSegIds_.empty() && openTurnSegIds_[0] == segId;
+    if (!isFinalJob && !wasActiveOpenSlot && !segIt->streaming) return false;
+
+    const std::string curSpeechRaw = wasActiveOpenSlot ? openTurnRawText_ : segIt->original;
+    const std::string combinedRaw = expectedPrevOrig + " " + curSpeechRaw;
+    const std::string sentCombined = expectedPrevOrig + " " + sentSpeechOrig;
+    if (!areCommittedLinesGroundedInSource(sentCombined, mergedAndCommitted)) {
+        return false;
+    }
+
+    auto clearOpenTurn = [&]() {
+        openTurnId_ = 0;
+        openTurnHasNativeTranslation_ = false;
+        openTurnRawText_.clear();
+        openTurnMergedPrefix_.clear();
+        openTurnMergedFromPrev_ = false;
+        openTurnCommittedNormCps_ = 0;
+        openTurnCommittedAnchor_.clear();
+        openTurnSegIds_.clear();
+        openTurnSegFinalized_.clear();
+    };
+
+    const size_t prevNormCps = countUtf8Codepoints(normPrev);
+    const std::vector<CaptionCommittedLine> onlyL0{ mergedAndCommitted[0] };
+    const std::string l0Anchor = buildCommittedTurnAnchor(onlyL0);
+    const size_t sentL0Cps = advanceCommittedTurnCursor(sentCombined, 0, onlyL0);
+    const std::string sentAfterL0 = sliceUncommittedTurnTail(sentCombined, sentL0Cps, l0Anchor);
+    const bool pureSingleMerge = (mergedAndCommitted.size() == 1u && liveTrans.empty() && !liveSameLang &&
+                                  !hasCaptionSpokenToken(sentAfterL0));
+
+    if (pureSingleMerge) {
+        const size_t liveL0Cps = advanceCommittedTurnCursor(combinedRaw, 0, onlyL0);
+        const std::string liveAfterL0 = sliceUncommittedTurnTail(combinedRaw, liveL0Cps, l0Anchor);
+        prevIt->original = (!isFinalJob && wasActiveOpenSlot && hasCaptionSpokenToken(liveAfterL0))
+            ? (mergedAndCommitted[0].orig + " " + liveAfterL0)
+            : mergedAndCommitted[0].orig;
+        prevIt->translation = mergedAndCommitted[0].trans;
+        prevIt->sameLanguage = mergedAndCommitted[0].trans.empty();
+        prevIt->streaming = (!isFinalJob && wasActiveOpenSlot);
+        prevIt->updatedAtMs = nowMs;
+        lastMergedIntoSegId_ = prevIt->id;
+        segments_.erase(segIt);
+        outFoldedIntoPrev = true;
+        if (wasActiveOpenSlot) {
+            if (isFinalJob) {
+                clearOpenTurn();
+            } else {
+                openTurnMergedPrefix_ = expectedPrevOrig;
+                openTurnMergedFromPrev_ = true;
+                openTurnSegIds_[0] = prevIt->id;
+                outNewLiveSegId = prevIt->id;
+                outNewLiveOrig = prevIt->original;
+            }
+        }
+        trimToLimit();
+        lastActivityMs_ = nowMs;
+        return true;
+    }
+
+    // Split-boundary reflow: freeze `mergedAndCommitted[0]` onto `prevIt` in-place, then reflow remaining lines on `segIt`.
+    prevIt->original = mergedAndCommitted[0].orig;
+    prevIt->translation = mergedAndCommitted[0].trans;
+    prevIt->sameLanguage = mergedAndCommitted[0].trans.empty();
+    prevIt->streaming = false;
+    prevIt->updatedAtMs = nowMs;
+    lastMergedIntoSegId_ = prevIt->id;
+
+    const size_t totalConsumedCps = advanceCommittedTurnCursor(combinedRaw, 0, mergedAndCommitted);
+    const size_t consumedSpeechCps = (totalConsumedCps > prevNormCps) ? (totalConsumedCps - prevNormCps) : 0u;
+    const std::string finalAnchor = buildCommittedTurnAnchor(mergedAndCommitted);
+    const std::string remTail = sliceUncommittedTurnTail(combinedRaw, totalConsumedCps, finalAnchor);
+
+    if (mergedAndCommitted.size() == 1u) {
+        if (hasCaptionSpokenToken(remTail)) {
+            segIt->original = remTail;
+            segIt->translation = liveSameLang ? std::string{} : liveTrans;
+            segIt->sameLanguage = liveSameLang || (isFinalJob && liveTrans.empty());
+            segIt->streaming = (!isFinalJob && wasActiveOpenSlot);
+            segIt->updatedAtMs = nowMs;
+            if (wasActiveOpenSlot) {
+                if (isFinalJob) {
+                    clearOpenTurn();
+                } else {
+                    openTurnCommittedNormCps_ = consumedSpeechCps;
+                    openTurnCommittedAnchor_ = finalAnchor;
+                    openTurnMergedFromPrev_ = true;
+                    outNewLiveSegId = segIt->id;
+                    outNewLiveOrig = remTail;
+                }
+            }
+        } else {
+            segments_.erase(segIt);
+            outFoldedIntoPrev = true;
+            if (wasActiveOpenSlot) clearOpenTurn();
+        }
+    } else {
+        segIt->original = mergedAndCommitted[1].orig;
+        segIt->translation = mergedAndCommitted[1].trans;
+        segIt->sameLanguage = mergedAndCommitted[1].trans.empty();
+        segIt->streaming = false;
+        segIt->updatedAtMs = nowMs;
+        auto insertPos = std::next(segIt);
+        for (size_t k = 2; k < mergedAndCommitted.size(); ++k) {
+            if (!hasCaptionSpokenToken(mergedAndCommitted[k].orig)) continue;
+            CaptionSegment frozen;
+            frozen.id = nextId_++;
+            frozen.original = mergedAndCommitted[k].orig;
+            frozen.translation = mergedAndCommitted[k].trans;
+            frozen.sameLanguage = mergedAndCommitted[k].trans.empty();
+            frozen.streaming = false;
+            frozen.updatedAtMs = nowMs;
+            insertPos = std::next(segments_.insert(insertPos, std::move(frozen)));
+        }
+        if (wasActiveOpenSlot) {
+            if (isFinalJob) {
+                if (hasCaptionSpokenToken(remTail)) {
+                    CaptionSegment tailSeg;
+                    tailSeg.id = nextId_++;
+                    tailSeg.original = remTail;
+                    tailSeg.translation = liveSameLang ? std::string{} : liveTrans;
+                    tailSeg.sameLanguage = liveSameLang || liveTrans.empty();
+                    tailSeg.streaming = false;
+                    tailSeg.updatedAtMs = nowMs;
+                    segments_.insert(insertPos, std::move(tailSeg));
+                }
+                clearOpenTurn();
+            } else {
+                openTurnCommittedNormCps_ = consumedSpeechCps;
+                openTurnCommittedAnchor_ = finalAnchor;
+                openTurnMergedFromPrev_ = true;
+                openTurnSegIds_.clear();
+                openTurnSegFinalized_.clear();
+                if (hasCaptionSpokenToken(remTail)) {
+                    CaptionSegment liveSeg;
+                    liveSeg.id = nextId_++;
+                    liveSeg.original = remTail;
+                    liveSeg.translation = liveSameLang ? std::string{} : liveTrans;
+                    liveSeg.sameLanguage = liveSameLang;
+                    liveSeg.streaming = true;
+                    liveSeg.updatedAtMs = nowMs;
+                    outNewLiveSegId = liveSeg.id;
+                    outNewLiveOrig = remTail;
+                    lastLlmSplitTailSegId_ = outNewLiveSegId;
+                    segments_.insert(insertPos, std::move(liveSeg));
+                    openTurnSegIds_.push_back(outNewLiveSegId);
+                    openTurnSegFinalized_.push_back(false);
+                }
+            }
+        } else if (isFinalJob && hasCaptionSpokenToken(remTail)) {
+            CaptionSegment tailSeg;
+            tailSeg.id = nextId_++;
+            tailSeg.original = remTail;
+            tailSeg.translation = liveSameLang ? std::string{} : liveTrans;
+            tailSeg.sameLanguage = liveSameLang || liveTrans.empty();
+            tailSeg.streaming = false;
+            tailSeg.updatedAtMs = nowMs;
+            segments_.insert(insertPos, std::move(tailSeg));
+        }
+    }
+
+    trimToLimit();
+    lastActivityMs_ = nowMs;
+    return true;
+}
+
+bool CaptionReconciler::applyModelCommittedSplitAndLive(uint64_t segId,
+                                                        const std::vector<CaptionCommittedLine>& completed,
+                                                        const std::string& liveTrans,
+                                                        bool liveSameLang,
+                                                        bool isFinalJob,
+                                                        uint64_t nowMs,
+                                                        uint64_t& outNewLiveSegId,
+                                                        std::string& outNewLiveOrig) {
+    outNewLiveSegId = 0;
+    outNewLiveOrig.clear();
+    if (completed.empty()) return false;
+
+    auto segIt = segments_.end();
+    for (auto it = segments_.begin(); it != segments_.end(); ++it) {
+        if (it->id == segId) { segIt = it; break; }
+    }
+    if (segIt == segments_.end()) return false;
+
+    const bool wasActiveOpenSlot = !openTurnSegIds_.empty() && openTurnSegIds_[0] == segId;
+    if (!isFinalJob && !wasActiveOpenSlot && !segIt->streaming) {
+        return false;
+    }
+    const std::string prevSegOrig = segIt->original;
+    const std::string fullWithMergedForCheck = wasActiveOpenSlot
+        ? (openTurnMergedPrefix_.empty() ? openTurnRawText_ : (openTurnMergedPrefix_ + " " + openTurnRawText_))
+        : prevSegOrig;
+    const std::string uncommittedCheckSrc = (wasActiveOpenSlot && openTurnCommittedNormCps_ > 0)
+        ? sliceUncommittedTurnTail(fullWithMergedForCheck, openTurnCommittedNormCps_, openTurnCommittedAnchor_)
+        : fullWithMergedForCheck;
+    if (!areCommittedLinesGroundedInSource(uncommittedCheckSrc, completed)) {
+        return false;
+    }
+    const std::string commitAnchor = buildCommittedTurnAnchor(completed);
+
+    // 1. Freeze `completed[0]` in-place on `segId` (same ID -> zero visual jump on screen!)
+    segIt->original = completed[0].orig;
+    segIt->translation = completed[0].trans;
+    segIt->sameLanguage = completed[0].trans.empty();
+    segIt->streaming = false;
+    segIt->updatedAtMs = nowMs;
+
+    // 2. Insert `completed[1..M-1]` cleanly right after `segId` as frozen finalized rows
+    auto insertPos = std::next(segIt);
+    for (size_t k = 1; k < completed.size(); ++k) {
+        if (!hasCaptionSpokenToken(completed[k].orig)) continue;
+        CaptionSegment frozen;
+        frozen.id = nextId_++;
+        frozen.original = completed[k].orig;
+        frozen.translation = completed[k].trans;
+        frozen.sameLanguage = completed[k].trans.empty();
+        frozen.streaming = false;
+        frozen.updatedAtMs = nowMs;
+        insertPos = std::next(segments_.insert(insertPos, std::move(frozen)));
+    }
+
+    // 3. Handle remaining tail after `completed`:
+    //    - Active open turn (live): advance turn cursor + anchor and open fresh live tail slot.
+    //    - Finalized job: if model left a final tail outside `completed`, preserve it cleanly as a finalized row!
+    if (wasActiveOpenSlot) {
+        const std::string fullWithMerged = openTurnMergedPrefix_.empty()
+            ? openTurnRawText_
+            : (openTurnMergedPrefix_ + " " + openTurnRawText_);
+        openTurnCommittedNormCps_ = advanceCommittedTurnCursor(
+            fullWithMerged, openTurnCommittedNormCps_, completed);
+        openTurnCommittedAnchor_ = commitAnchor;
+        if (isFinalJob) {
+            const std::string leftover = sliceUncommittedTurnTail(
+                fullWithMerged, openTurnCommittedNormCps_, openTurnCommittedAnchor_);
+            if (hasCaptionSpokenToken(leftover)) {
+                CaptionSegment tailSeg;
+                tailSeg.id = nextId_++;
+                tailSeg.original = leftover;
+                tailSeg.translation = liveSameLang ? std::string{} : liveTrans;
+                tailSeg.sameLanguage = liveSameLang || liveTrans.empty();
+                tailSeg.streaming = false;
+                tailSeg.updatedAtMs = nowMs;
+                segments_.insert(insertPos, std::move(tailSeg));
+            }
+            openTurnId_ = 0;
+            openTurnHasNativeTranslation_ = false;
+            openTurnRawText_.clear();
+            openTurnMergedPrefix_.clear();
+            openTurnMergedFromPrev_ = false;
+            openTurnCommittedNormCps_ = 0;
+            openTurnCommittedAnchor_.clear();
+            openTurnSegIds_.clear();
+            openTurnSegFinalized_.clear();
+        } else {
+            const std::string remTail = sliceUncommittedTurnTail(
+                fullWithMerged, openTurnCommittedNormCps_, openTurnCommittedAnchor_);
+            openTurnSegIds_.clear();
+            openTurnSegFinalized_.clear();
+            if (hasCaptionSpokenToken(remTail)) {
+                CaptionSegment liveSeg;
+                liveSeg.id = nextId_++;
+                liveSeg.original = remTail;
+                liveSeg.translation = liveSameLang ? std::string{} : liveTrans;
+                liveSeg.sameLanguage = liveSameLang;
+                liveSeg.streaming = true;
+                liveSeg.updatedAtMs = nowMs;
+                outNewLiveSegId = liveSeg.id;
+                outNewLiveOrig = remTail;
+                lastLlmSplitTailSegId_ = outNewLiveSegId;
+                segments_.insert(insertPos, std::move(liveSeg));
+                openTurnSegIds_.push_back(outNewLiveSegId);
+                openTurnSegFinalized_.push_back(false);
+            }
+        }
+    } else if (isFinalJob) {
+        const size_t consumed = advanceCommittedTurnCursor(prevSegOrig, 0, completed);
+        const std::string leftover = sliceUncommittedTurnTail(prevSegOrig, consumed, commitAnchor);
+        if (hasCaptionSpokenToken(leftover)) {
+            CaptionSegment tailSeg;
+            tailSeg.id = nextId_++;
+            tailSeg.original = leftover;
+            tailSeg.translation = liveSameLang ? std::string{} : liveTrans;
+            tailSeg.sameLanguage = liveSameLang || liveTrans.empty();
+            tailSeg.streaming = false;
+            tailSeg.updatedAtMs = nowMs;
+            segments_.insert(insertPos, std::move(tailSeg));
+        }
+    }
+
+    trimToLimit();
+    lastActivityMs_ = nowMs;
+    return true;
 }
 
 } // namespace hoverdict

@@ -76,8 +76,11 @@ struct GeminiLiveServerEvent {
     bool isSetupComplete = false;
     bool isGoAway = false;
     bool turnComplete = false;
+    bool generationComplete = false;
     bool interrupted = false;
     bool inputFinished = false;
+    bool outputFinished = false;
+    bool voiceActivityEnd = false;
     bool hasModelOutput = false;
     bool hasInputTransObj = false;
     bool hasOutputTransObj = false;
@@ -106,6 +109,10 @@ std::string buildOpenAiRealtimeWsUrl(const std::string& endpoint);
 // Maps HoverDict display target language names (e.g. "Simplified Chinese", "Japanese") or BCP-47 tags
 // to Google's `translationConfig.targetLanguageCode` BCP-47 string (empty if unrecognized custom language).
 std::string mapTargetLanguageToBcp47(const std::string& targetLang);
+
+// Returns true when an ASR-reported BCP-47 language code matches the target BCP-47 code
+// (handling `zh` / `cmn-Hans-CN` <-> `zh-Hans`, `zh-TW` / `zh-Hant` <-> `zh-Hant`).
+bool bcp47MatchesTargetLanguage(const std::string& inLang, const std::string& targetCode);
 
 std::string buildGeminiLiveSetupJson(const std::string& modelName,
                                      bool isDedicatedTranscribe,
@@ -225,6 +232,7 @@ private:
                             GeminiLiveWireMode wireMode);
     void flushFallbackAccumIfNeeded(bool force);
     void flushLiveTranslateAccumIfNeeded(bool force);
+    bool hasActiveUnfinalizedTurn(GeminiLiveWireMode wireMode);
     void resetPerConnectionParserState();
     void emitTurnUpdate(const CaptionTurnUpdate& update);
 

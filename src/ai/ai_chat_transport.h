@@ -33,7 +33,9 @@ enum class AiJsonSchemaKind {
     WordExplain,
     SentenceTranslate,
     WordAlign,
-    Ping
+    Ping,
+    CaptionLiveDelta,
+    CaptionLocalLines
 };
 
 struct ChatCallRequest {
@@ -56,6 +58,9 @@ struct ChatCallRequest {
     bool allowHedge = true;
     std::string assistantPrefix = {}; // Optional native assistant prefill (e.g. Qwen3-ASR `language <Lang><asr_text><prefix>`)
     bool includeEmptySystemPrompt = false; // Emit `{"role":"system","content":""}` even when `systemPrompt` is empty
+    // Optional native multi-turn prior conversation pairs (`{user, assistant}`) emitted before `userText`
+    // for zero-bleed dialogue context and automatic llama-server KV prompt-cache reuse.
+    std::vector<std::pair<std::string, std::string>> historyTurns = {};
 };
 
 struct ChatCallResponse {

@@ -101,6 +101,11 @@ float SettingsWindow::layoutAiSetupTab(const LayoutMetrics& m, float y) {
 
             if (cloudApiMode_ != CloudApiMode::Custom) {
                 aiLay_.fCloudApiKey = ui::makeLabeledField(body.take(fieldH), kInputH);
+                if (cloudApiMode_ == CloudApiMode::GeminiOfficial) {
+                    const float pickerFieldH = ui::labeledFieldHeight(ui::kPickerTallH);
+                    aiLay_.fGeminiTransPicker = ui::makeLabeledField(body.take(pickerFieldH, 6.0f), ui::kPickerTallH);
+                    addTarget(ACT_OPEN_GEMINI_TRANS_DROP, aiLay_.fGeminiTransPicker.control, false);
+                }
                 aiLay_.cloudOfficialCard = body.take(62.0f, ui::kSpaceSM);
                 addTarget(ACT_TOGGLE_CLOUD_VISION, body.take(28.0f, ui::kSpaceSM), false);
             } else {
@@ -339,6 +344,16 @@ void SettingsWindow::renderAiSetupTab(const ui::UiPainter& p, const LayoutMetric
             const bool isGem = (cloudApiMode_ == CloudApiMode::GeminiOfficial);
             p.drawLabeledInput(aiLay_.fCloudApiKey, edCloudApiKey_,
                                trW(uiLang_, isGem ? StrId::SetLblGeminiApiKey : StrId::SetLblOpenAiApiKey));
+            if (isGem) {
+                const auto& gOpts = officialGeminiTranslateOptions();
+                const int gi = (geminiTransIdx_ >= 0 && geminiTransIdx_ < static_cast<int>(gOpts.size()))
+                    ? geminiTransIdx_ : 0;
+                p.drawLabeledPicker(aiLay_.fGeminiTransPicker, trW(uiLang_, StrId::SetLblGeminiTransModel),
+                                    utf8ToWide(gOpts[static_cast<size_t>(gi)].displayName),
+                                    trW(uiLang_, geminiTranslateOptionSubId(gi)),
+                                    isDropdownOpen(DropdownKind::GeminiTransModel),
+                                    isTargetHovered(ACT_OPEN_GEMINI_TRANS_DROP));
+            }
             p.drawBox(aiLay_.cloudOfficialCard, ui::kRadiusInset, p.br.inset.Get(), p.br.insetBorder.Get());
             RectF inner = ui::insetRect(aiLay_.cloudOfficialCard, 14.0f, 10.0f);
             p.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(inner.left + 4.0f, inner.top + 9.0f), 3.75f, 3.75f),
@@ -396,6 +411,9 @@ bool SettingsWindow::handleAiSetupAction(const ClickTarget& ct) {
         case ACT_OPEN_TRANS_DROP:  openDropdown(DropdownKind::TranslateModel, aiLay_.fTranslatePicker.control); return true;
         case ACT_OPEN_SPEECH_DROP: openDropdown(DropdownKind::SpeechModel, aiLay_.fSpeechPicker.control); return true;
         case ACT_OPEN_TTS_DROP:    openDropdown(DropdownKind::TtsModel, aiLay_.fTtsPicker.control); return true;
+        case ACT_OPEN_GEMINI_TRANS_DROP:
+            openDropdown(DropdownKind::GeminiTransModel, aiLay_.fGeminiTransPicker.control);
+            return true;
 
         case ACT_TTS_PROVIDER_SEG:
             if ((ct.index == 0 || ct.index == 1) && ct.index != ttsProviderIdx_) {

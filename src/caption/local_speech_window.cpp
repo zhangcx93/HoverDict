@@ -145,6 +145,43 @@ bool parseQwenAsrLanguageHeader(const std::string& reasoningText,
     return false;
 }
 
+std::string mapQwenAsrLanguageHeaderToBcp47(const std::string& langHeader) {
+    std::string s = toLowerAscii(trimAscii(langHeader));
+    if (s.rfind("language ", 0) == 0) s = trimAscii(s.substr(9));
+    if (s.empty() || s == "none") return {};
+    if (s == "chinese" || s == "mandarin") return "zh";
+    if (s == "cantonese") return "yue";
+    if (s == "english") return "en";
+    if (s == "japanese") return "ja";
+    if (s == "korean") return "ko";
+    if (s == "french") return "fr";
+    if (s == "german") return "de";
+    if (s == "spanish") return "es";
+    if (s == "russian") return "ru";
+    if (s == "arabic") return "ar";
+    if (s == "portuguese") return "pt";
+    if (s == "italian") return "it";
+    if (s == "turkish") return "tr";
+    if (s == "vietnamese") return "vi";
+    if (s == "thai") return "th";
+    if (s == "indonesian") return "id";
+    if (s == "hindi") return "hi";
+    if (s == "malay") return "ms";
+    if (s == "dutch") return "nl";
+    if (s == "swedish") return "sv";
+    if (s == "danish") return "da";
+    if (s == "finnish") return "fi";
+    if (s == "polish") return "pl";
+    if (s == "czech") return "cs";
+    if (s == "filipino") return "fil";
+    if (s == "persian") return "fa";
+    if (s == "greek") return "el";
+    if (s == "romanian") return "ro";
+    if (s == "hungarian") return "hu";
+    if (s == "macedonian") return "mk";
+    return {};
+}
+
 LocalSpeechAudioWindow::LocalSpeechAudioWindow(LocalSpeechWindowConfig cfg) : cfg_(cfg) {
     if (cfg_.frameSamples < 80) cfg_.frameSamples = 320;
     if (cfg_.endPauseSilenceFrames < 10) cfg_.endPauseSilenceFrames = 35;
@@ -181,6 +218,7 @@ void LocalSpeechAudioWindow::reset() {
     cachedInterimVoiced_ = 0;
     cachedInterimTrailSil_ = 0;
     cachedInterimText_.clear();
+    cachedInterimLangHeader_.clear();
 }
 
 void LocalSpeechAudioWindow::adaptToDecodeLatencyMs(uint64_t decodeMs) {
@@ -275,6 +313,7 @@ void LocalSpeechAudioWindow::finalizeActiveUtterance() {
         if (canReuseZeroCost) {
             task.reuseCachedTranscript = true;
             task.cachedFinalTranscript = cachedInterimText_;
+            task.cachedFinalLangHeader = cachedInterimLangHeader_;
         } else {
             const size_t trimmedEnd = trimExcessTrailingSilence(activeFrames_.size());
             buildNormalizedPcm(trimmedEnd, task.pcm16Mono);
@@ -295,9 +334,10 @@ void LocalSpeechAudioWindow::finalizeActiveUtterance() {
     hasCachedInterim_ = false;
     cachedInterimTotalFrames_ = 0;
     cachedInterimText_.clear();
+    cachedInterimLangHeader_.clear();
 }
 
-void LocalSpeechAudioWindow::cutActiveWindowAtValley() {
+void LocalSpeechAudioWindow::cutActiveWindowAtValley(bool triggeredByBreathPause) {
     const size_t total = activeFrames_.size();
     if (total <= 60u) return;
 
@@ -321,35 +361,47 @@ void LocalSpeechAudioWindow::cutActiveWindowAtValley() {
         }
     }
 
-    // Search the trailing ~3.0 s (or up to 1/3 of buffer) for the cleanest acoustic breath valley.
-    const size_t searchSpan = std::min<size_t>(150u, total / 3u);
-    const size_t searchBegin = (total > searchSpan + 4u) ? (total - searchSpan) : 1u;
-    const size_t searchEnd = total - 4u;
-    size_t bestCut = searchEnd;
-    float bestScore = 1e9f;
-    const bool hasLiveSnap = (lastSnapUttId_ == utteranceId_ && lastSnapTotalFrames_ > 0);
-    for (size_t i = searchBegin; i <= searchEnd && i + 1 < total; ++i) {
-        float score = scorePauseValleyAt(i);
-        const size_t candCut = i + 1u;
-        const size_t framesAfterCand = (candCut <= total) ? (total - candCut) : 0u;
-        const uint64_t cumTotalAtCand =
-            (totalFramesInUtt_ >= framesAfterCand) ? (totalFramesInUtt_ - framesAfterCand) : candCut;
-        if (hasReusableInterim && candCut <= total) {
-            const size_t vAfter = voicedAfterIdx[candCut];
-            const uint64_t cumVoiced = (totalVoicedInUtt_ >= vAfter) ? (totalVoicedInUtt_ - vAfter) : 0;
-            if (cumVoiced == cachedInterimVoiced_ &&
-                (cachedInterimTrailSil_ >= 3u || !activeFrames_[candCut - 1u].isVoice)) {
-                score *= 0.35f;
+    size_t bestCut = total - 1u;
+    if (triggeredByBreathPause) {
+        // A clean acoustic breath pause (>= 180ms) literally just ended at `total - 2` right before
+        // this new voiced frame. Cutting right here guarantees ZERO rewind of already-displayed words!
+        bestCut = total - 1u;
+    } else {
+        // Hard-cap fallback: search the trailing ~3.0 s, clamped so we NEVER rewind already-displayed
+        // speech behind `lastSnapTotalFrames_` (eliminates mid-phrase orphan jumps across utterances).
+        const size_t searchSpan = std::min<size_t>(150u, total / 3u);
+        size_t searchBegin = (total > searchSpan + 4u) ? (total - searchSpan) : 1u;
+        const size_t searchEnd = total - 4u;
+        const bool hasLiveSnap = (lastSnapUttId_ == utteranceId_ && lastSnapTotalFrames_ > 0);
+        if (hasLiveSnap && totalFramesInUtt_ >= total) {
+            const uint64_t uttBaseFrame = totalFramesInUtt_ - total;
+            if (lastSnapTotalFrames_ > uttBaseFrame + 4u) {
+                const size_t snapRel = static_cast<size_t>(lastSnapTotalFrames_ - uttBaseFrame);
+                const size_t minNoRewind = (snapRel > 4u) ? (snapRel - 4u) : 1u;
+                if (minNoRewind <= searchEnd) {
+                    searchBegin = std::max(searchBegin, minNoRewind);
+                } else {
+                    searchBegin = searchEnd;
+                }
             }
         }
-        // Prefer cutting at or after the latest displayed live snapshot so already-displayed trailing
-        // words are not rewound into the next utterance unless no clean valley exists near the edge.
-        if (hasLiveSnap && cumTotalAtCand + 4u < lastSnapTotalFrames_) {
-            score *= 2.5f;
-        }
-        if (score < bestScore) {
-            bestScore = score;
-            bestCut = candCut;
+        bestCut = searchEnd;
+        float bestScore = 1e9f;
+        for (size_t i = searchBegin; i <= searchEnd && i + 1 < total; ++i) {
+            float score = scorePauseValleyAt(i);
+            const size_t candCut = i + 1u;
+            if (hasReusableInterim && candCut <= total) {
+                const size_t vAfter = voicedAfterIdx[candCut];
+                const uint64_t cumVoiced = (totalVoicedInUtt_ >= vAfter) ? (totalVoicedInUtt_ - vAfter) : 0;
+                if (cumVoiced == cachedInterimVoiced_ &&
+                    (cachedInterimTrailSil_ >= 3u || !activeFrames_[candCut - 1u].isVoice)) {
+                    score *= 0.35f;
+                }
+            }
+            if (score < bestScore) {
+                bestScore = score;
+                bestCut = candCut;
+            }
         }
     }
 
@@ -386,6 +438,7 @@ void LocalSpeechAudioWindow::cutActiveWindowAtValley() {
             if (canReuseCachedSlice) {
                 finalSlice.reuseCachedTranscript = true;
                 finalSlice.cachedFinalTranscript = cachedInterimText_;
+                finalSlice.cachedFinalLangHeader = cachedInterimLangHeader_;
             } else {
                 buildNormalizedPcm(bestCut, finalSlice.pcm16Mono);
             }
@@ -412,6 +465,7 @@ void LocalSpeechAudioWindow::cutActiveWindowAtValley() {
     hasCachedInterim_ = false;
     cachedInterimTotalFrames_ = 0;
     cachedInterimText_.clear();
+    cachedInterimLangHeader_.clear();
 }
 
 void LocalSpeechAudioWindow::processSingleFrame(const int16_t* frame) {
@@ -450,6 +504,7 @@ void LocalSpeechAudioWindow::processSingleFrame(const int16_t* frame) {
                 hasCachedInterim_ = false;
                 cachedInterimTotalFrames_ = 0;
                 cachedInterimText_.clear();
+                cachedInterimLangHeader_.clear();
             }
         } else {
             consecutiveVoice_ = 0;
@@ -477,10 +532,10 @@ void LocalSpeechAudioWindow::processSingleFrame(const int16_t* frame) {
     // Never slice mid-utterance unless a non-stop monologue reaches the ~20-26s ceiling!
     if (voice && activeFrames_.size() >= effectiveSoftSlideFrames_ &&
         pauseJustEndedFrames >= cfg_.slideMicroPauseFrames) {
-        cutActiveWindowAtValley();
+        cutActiveWindowAtValley(/*triggeredByBreathPause=*/true);
     } else if ((voice && activeFrames_.size() >= effectiveHardSlideFrames_) ||
                activeFrames_.size() >= effectiveHardSlideFrames_ + cfg_.endPauseSilenceFrames) {
-        cutActiveWindowAtValley();
+        cutActiveWindowAtValley(/*triggeredByBreathPause=*/false);
     }
 }
 
@@ -571,7 +626,8 @@ bool LocalSpeechAudioWindow::recordInterimResult(uint64_t utteranceId,
                                                  uint64_t voicedFramesAtSnap,
                                                  size_t trailingSilenceAtSnap,
                                                  const std::string& transcript,
-                                                 uint64_t totalFramesAtSnap) {
+                                                 uint64_t totalFramesAtSnap,
+                                                 const std::string& langHeader) {
     if (transcript.empty()) return false;
     if (inUtterance_ && utteranceId_ == utteranceId) {
         const bool outOfOrderOlder = (hasCachedInterim_ && cachedInterimUttId_ == utteranceId &&
@@ -583,6 +639,7 @@ bool LocalSpeechAudioWindow::recordInterimResult(uint64_t utteranceId,
             cachedInterimVoiced_ = voicedFramesAtSnap;
             cachedInterimTrailSil_ = trailingSilenceAtSnap;
             cachedInterimText_ = transcript;
+            if (!langHeader.empty()) cachedInterimLangHeader_ = langHeader;
         }
         return !outOfOrderOlder;
     }
@@ -602,6 +659,7 @@ bool LocalSpeechAudioWindow::recordInterimResult(uint64_t utteranceId,
         if (canUpgradeNaturalFinal || canUpgradeHardCapFinal) {
             pf.reuseCachedTranscript = true;
             pf.cachedFinalTranscript = transcript;
+            if (!langHeader.empty()) pf.cachedFinalLangHeader = langHeader;
             pf.pcm16Mono.clear();
         }
         return true;

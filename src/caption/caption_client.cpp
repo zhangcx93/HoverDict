@@ -187,10 +187,10 @@ ResolvedCaptionRoute resolveCaptionRoute(const AppConfig& cfg,
         if (kind == CloudConnectorKind::GeminiNative) {
             r.kind = CaptionRouteKind::RealtimeGeminiLive;
             r.providerBadge = "Gemini Live";
-            // Two-tier Gemini Live translation when user hasn't pinned a custom translate model:
-            // - Fast primary Flash models (e.g. gemini-3.6-flash): use gemini-3.5-flash-lite for ultra-fast
-            //   speculative interim previews and the user's smarter primary Flash model for finalized lines
-            //   so domain slang & unlisted ASR homophones resolve accurately on first mention!
+            // Unified single-tier Gemini translation so in-flight promotion & completed-cache dedup
+            // achieve near-100% hit rate and never force jarring lite->flash full-line rewrites on `isFinal`:
+            // - Fast Flash models (e.g. gemini-3.6-flash): use the same Flash model for both rare
+            //   long-monologue previews and finalized lines (with gemini-3.5-flash-lite as resilience fallback).
             // - Slow Pro/reasoning models (e.g. gemini-4-pro): route to gemini-3.5-flash-lite for snappy latency.
             if (cfg.ai.cloudTranslateModel.empty() && lowMd.find("flash-lite") == std::string::npos) {
                 if (isSlowerCloudReasoningModel(md)) {
@@ -198,7 +198,6 @@ ResolvedCaptionRoute resolveCaptionRoute(const AppConfig& cfg,
                     r.translateFallbackModel = md;
                 } else {
                     r.translateModel = md;
-                    r.translateInterimModel = "gemini-3.5-flash-lite";
                     r.translateFallbackModel = "gemini-3.5-flash-lite";
                 }
             } else if (!cfg.ai.cloudTranslateModel.empty() && r.translateModel != md) {

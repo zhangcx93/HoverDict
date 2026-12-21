@@ -395,10 +395,15 @@ bool CaptionTextAnimator::advanceLine(LineState& st, float dtSec, bool isTransla
     const bool inPlaceEdit = (hunk.oldEnd < st.shown.size());
 
     if (hunk.oldEnd > hunk.editStart) {
+        const bool cjk = isCjkDominantUtf8(st.shown);
         const size_t shownCps = countGraphemeClustersInRange(st.shown, 0, st.shown.size());
         const size_t eraseCps = countGraphemeClustersInRange(st.shown, hunk.editStart, hunk.oldEnd);
         const size_t preservedCps = countGraphemeClustersInRange(st.shown, 0, hunk.editStart) + hunk.preservedAfterCps;
-        if (shownCps >= 18 && eraseCps > 24 && preservedCps * 4 < shownCps) {
+        // Keep subtle tactile backspace+retype for small local word/typo fixes, but snap cleanly on
+        // large multi-clause rewrites or split shrinkages instead of playing jarring deletion sweeps.
+        const size_t maxCalmEraseCps = isTranslation ? (cjk ? 10u : 20u) : (cjk ? 14u : 28u);
+        if (eraseCps > maxCalmEraseCps ||
+            (shownCps >= 18 && eraseCps > 24 && preservedCps * 4 < shownCps)) {
             st.shown = st.target;
             st.budget = 0.0;
             st.pauseTimerSec = 0.0f;
@@ -412,7 +417,6 @@ bool CaptionTextAnimator::advanceLine(LineState& st, float dtSec, bool isTransla
         st.caretUtf8Byte = inPlaceEdit ? hunk.oldEnd : std::string::npos;
         if (dtSec <= 0.0f) return false;
 
-        const bool cjk = isCjkDominantUtf8(st.shown);
         const double eraseCpsPerSec = cjk
             ? std::clamp(22.0 + static_cast<double>(eraseCps) * 3.2, 22.0, 56.0)
             : std::clamp(36.0 + static_cast<double>(eraseCps) * 4.5, 36.0, 92.0);
@@ -573,6 +577,14 @@ bool CaptionTextAnimator::syncFromSegments(const std::vector<CaptionSegment>& se
             prevIt->second.orig.pauseTimerSec = 0.0f;
             prevIt->second.orig.budget = 0.0;
             prevIt->second.orig.caretUtf8Byte = std::string::npos;
+            // Snap the frozen parent row's translation cleanly on split-carry too so it never plays
+            // a jarring backwards deletion animation erasing the carried-off second half!
+            prevIt->second.trans.shown = prevSeg.translation;
+            prevIt->second.trans.target = prevSeg.translation;
+            prevIt->second.trans.erasing = prevIt->second.trans.retyping = false;
+            prevIt->second.trans.pauseTimerSec = 0.0f;
+            prevIt->second.trans.budget = 0.0;
+            prevIt->second.trans.caretUtf8Byte = std::string::npos;
 
             SegmentAnim nextSa;
             nextSa.isTail = (i + 2 == segments.size());
@@ -671,6 +683,23 @@ bool CaptionTextAnimator::syncFromSegments(const std::vector<CaptionSegment>& se
                 sa.trans.caretUtf8Byte = std::string::npos;
             } else {
                 if (isTail && sa.focus != 1.0f) { sa.focus = 1.0f; immediateVisualChanged = true; }
+                // Already-finalized rows above the live tail (e.g. parent of a multi-line split or
+                // final `merge_prev` reflow) must snap cleanly if they shrink instead of running a
+                // distracting deletion animation behind the user's current reading line.
+                auto snapSettledShrink = [&](LineState& line) {
+                    if (isTail || seg.streaming || line.shown.size() <= line.target.size()) return;
+                    const size_t cp = longestCommonCpPrefixBytes(line.shown, line.target);
+                    if (cp < line.shown.size()) {
+                        line.shown = line.target;
+                        line.erasing = line.retyping = false;
+                        line.pauseTimerSec = 0.0f;
+                        line.budget = 0.0;
+                        line.caretUtf8Byte = std::string::npos;
+                        immediateVisualChanged = true;
+                    }
+                };
+                snapSettledShrink(sa.orig);
+                snapSettledShrink(sa.trans);
                 if (sa.orig.shown.empty() && !sa.orig.target.empty() && advanceLine(sa.orig, 0.0f, false)) {
                     immediateVisualChanged = true;
                 }

@@ -482,6 +482,11 @@ static constexpr StrOverride kTrTable[] = {
     { StrId::SetPickerSystemTtsSub, "Anında sistem sesi · 0 ek RAM/VRAM (Model Kütüphanesi'nden yerel TTS indirilebilir)" },
     { StrId::SetLibInUseTts, "Kullanımda (Ses)" },
     { StrId::SetTtsManagedInAiHintFmt, "Ses motoru ({0}) Yapay Zeka Ayarları'ndan yönetilir." },
+    { StrId::SetLblGeminiTransModel, "Çeviri Modeli" },
+    { StrId::SetGemTrans36Sub, "Canlı Yazıya Dökme + 3.6 Flash · Dengeli kalite ve maliyet" },
+    { StrId::SetGemTrans38Sub, "Canlı Yazıya Dökme + 3.8 Flash · En yüksek Flash kalitesi" },
+    { StrId::SetGemTrans35LiteSub, "Canlı Yazıya Dökme + 3.5 Flash-Lite · En hızlı ve en düşük maliyet" },
+    { StrId::SetGemTransLive4Sub, "Doğrudan canlı ses çevirisi · En düşük gecikme (daha yüksek maliyet)" },
 };
 
 const StrOverride* trTableData() { return kTrTable; }

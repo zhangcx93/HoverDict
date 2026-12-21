@@ -100,6 +100,7 @@ void visitAppScalarFields(Cfg& c, const F& f) {
     f.field("caption_transparent", c.captionTransparent);
     f.enumField("caption_trans_font_color", c.captionTransFontColor, { "white", "yellow", "cyan", "green" });
     f.enumField("caption_trans_bg_style", c.captionTransBgStyle, { "outline", "pill", "shadow" });
+    f.field("caption_use_live_translate", c.captionUseLiveTranslate);
 }
 
 template <typename Ai, typename F>
@@ -413,6 +414,36 @@ const OfficialCloudApiSpec& officialCloudApiSpec(CloudApiMode mode) {
     return (mode == CloudApiMode::GeminiOfficial) ? kGemini : kOpenAi;
 }
 
+const std::vector<GeminiTranslateOption>& officialGeminiTranslateOptions() {
+    static const std::vector<GeminiTranslateOption> kOpts = {
+        { "gemini-3.6-flash",        "Gemini 3.6 Flash",        "gemini-3.6-flash",      false },
+        { "gemini-3.8-flash",        "Gemini 3.8 Flash",        "gemini-3.8-flash",      false },
+        { "gemini-3.5-flash-lite",   "Gemini 3.5 Flash-Lite",   "gemini-3.5-flash-lite", false },
+        { "gemini-4-live-translate", "Gemini 4 Live Translate", "gemini-3.6-flash",      true  }
+    };
+    return kOpts;
+}
+
+bool isOfficialGeminiTranslateModel(const std::string& model) {
+    const std::string lo = toLowerAscii(trimAscii(model));
+    return lo == "gemini-3.6-flash" || lo == "gemini-3.8-flash" || lo == "gemini-3.5-flash-lite";
+}
+
+int findOfficialGeminiTranslateOptionIdx(const AppConfig& cfg) {
+    if (cfg.captionUseLiveTranslate) return 3;
+    const std::string lo = toLowerAscii(trimAscii(cfg.ai.cloudTranslateModel));
+    if (lo == "gemini-3.8-flash") return 1;
+    if (lo == "gemini-3.5-flash-lite") return 2;
+    return 0;
+}
+
+void applyOfficialGeminiTranslateOption(AppConfig& cfg, int idx) {
+    const auto& opts = officialGeminiTranslateOptions();
+    if (idx < 0 || idx >= static_cast<int>(opts.size())) idx = 0;
+    cfg.ai.cloudTranslateModel = opts[static_cast<size_t>(idx)].textModel;
+    cfg.captionUseLiveTranslate = opts[static_cast<size_t>(idx)].useLiveTranslate;
+}
+
 CloudApiMode inferCloudApiMode(const AiConfig& ai) {
     const std::string explicitMode = toLowerAscii(trimAscii(ai.cloudApiMode));
     if (explicitMode == "gemini") return CloudApiMode::GeminiOfficial;
@@ -429,7 +460,7 @@ CloudApiMode inferCloudApiMode(const AiConfig& ai) {
     if ((ep == "https://generativelanguage.googleapis.com/v1beta" ||
          ep == "https://generativelanguage.googleapis.com") &&
         (md.empty() || md == gem.primaryModel) &&
-        (tr.empty() || tr == gem.translateModel) &&
+        (tr.empty() || tr == gem.translateModel || isOfficialGeminiTranslateModel(tr)) &&
         (dc.empty() || dc == gem.decisionModel)) {
         return CloudApiMode::GeminiOfficial;
     }
@@ -456,7 +487,11 @@ void applyOfficialCloudApiMode(AiConfig& ai, CloudApiMode mode) {
     ai.cloudEndpoint = s.endpoint;
     ai.cloudModel = s.primaryModel;
     ai.cloudFastPipeline = s.fastPipeline;
-    ai.cloudTranslateModel = s.translateModel;
+    if (mode == CloudApiMode::GeminiOfficial && isOfficialGeminiTranslateModel(ai.cloudTranslateModel)) {
+        ai.cloudTranslateModel = toLowerAscii(trimAscii(ai.cloudTranslateModel));
+    } else {
+        ai.cloudTranslateModel = s.translateModel;
+    }
     ai.cloudDecisionModel = s.decisionModel;
 }
 

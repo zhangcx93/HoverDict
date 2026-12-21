@@ -267,6 +267,8 @@ void LocalSpeechStream::workerLoop() {
     uint64_t streamUttId = 0;
     uint32_t uttDecodeCount = 0;
     std::string uttLangHeader;
+    std::string uttConfirmedLangHeader;
+    uint32_t uttLangStreak = 0;
     std::string uttLockedPrefix;
     uint64_t uttLockedAtFrames = 0;
     size_t uttLockedAtSamples = 0;
@@ -282,6 +284,8 @@ void LocalSpeechStream::workerLoop() {
         streamUttId = 0;
         uttDecodeCount = 0;
         uttLangHeader.clear();
+        uttConfirmedLangHeader.clear();
+        uttLangStreak = 0;
         uttLockedPrefix.clear();
         uttLockedAtFrames = 0;
         uttLockedAtSamples = 0;
@@ -427,6 +431,9 @@ void LocalSpeechStream::workerLoop() {
             upd.stablePrefix = task.cachedFinalTranscript;
             upd.fullText = task.cachedFinalTranscript;
             upd.isFinal = true;
+            upd.atomicTurnRow = true;
+            upd.detectedLanguageCode = mapQwenAsrLanguageHeaderToBcp47(
+                !task.cachedFinalLangHeader.empty() ? task.cachedFinalLangHeader : uttConfirmedLangHeader);
             emitTurn(upd);
             resetUttStreamState();
             continue;
@@ -463,7 +470,7 @@ void LocalSpeechStream::workerLoop() {
         // Prefer exact SSE BPE token rollback (`unfixed_token_num = 5` matching official Qwen3-ASR) so
         // multi-character CJK BPE tokens (e.g. "实时") are NEVER bisected mid-token (prevents stutters & 2x speedup).
         const bool isQwenAsrModel = toLowerAscii(speechAlias).find("qwen3-asr") != std::string::npos;
-        if (isQwenAsrModel && uttDecodeCount >= 2u && !uttLangHeader.empty() && !uttPrevRawText.empty()) {
+        if (isQwenAsrModel && uttDecodeCount >= 2u && !uttConfirmedLangHeader.empty() && !uttPrevRawText.empty()) {
             constexpr size_t kUnfixedBpeTokens = 5u;
             std::string cand;
             if (uttHadSseTokenChunks) {
@@ -534,8 +541,8 @@ void LocalSpeechStream::workerLoop() {
         // Qwen3-ASR's chat template expects `<|im_start|>system\n<|im_end|>` even when context is empty;
         // omitting the system turn puts silence out-of-distribution and disables native `language None` detection!
         asrReq.includeEmptySystemPrompt = isQwenAsrModel;
-        if (isQwenAsrModel && !uttLangHeader.empty() && !uttLockedPrefix.empty()) {
-            asrReq.assistantPrefix = uttLangHeader + "<asr_text>" + uttLockedPrefix;
+        if (isQwenAsrModel && !uttConfirmedLangHeader.empty() && !uttLockedPrefix.empty()) {
+            asrReq.assistantPrefix = uttConfirmedLangHeader + "<asr_text>" + uttLockedPrefix;
         }
         asrReq.audioBytes = &wav.bytes;
         asrReq.audioMimeType = "audio/wav";
@@ -568,8 +575,19 @@ void LocalSpeechStream::workerLoop() {
             const std::string rawBody = acc.empty() ? resp.assistantText : acc;
             std::string parsedLang;
             if (parseQwenAsrLanguageHeader(resp.reasoningText, rawBody, parsedLang, nativeSilence)) {
-                if (uttLangHeader.empty() && !parsedLang.empty()) {
-                    uttLangHeader = parsedLang;
+                // Always re-evaluate detected language on unprefilled cold-start decodes and require
+                // 2 consecutive identical detections before confirming, so a noisy 0.56s onset frame
+                // can never permanently lock a wrong language onto a 20s utterance.
+                if (asrReq.assistantPrefix.empty() && !parsedLang.empty()) {
+                    if (parsedLang == uttLangHeader) {
+                        ++uttLangStreak;
+                    } else {
+                        uttLangHeader = parsedLang;
+                        uttLangStreak = 1u;
+                    }
+                    if (uttLangStreak >= 2u) {
+                        uttConfirmedLangHeader = uttLangHeader;
+                    }
                 }
             }
             if (!(nativeSilence && uttLockedPrefix.empty())) {
@@ -597,6 +615,10 @@ void LocalSpeechStream::workerLoop() {
             continue;
         }
 
+        const std::string effLangForFinal = !uttConfirmedLangHeader.empty()
+            ? uttConfirmedLangHeader
+            : ((clipSec >= 1.2) ? uttLangHeader : std::string{});
+
         if (transcript.empty() ||
             isLocalAsrSystemPromptEcho(transcript, uttFrozenAsrHint, uttFrozenSysCtx) ||
             !isPlausibleSpeechForAudioDuration(transcript, {}, clipSec)) {
@@ -607,6 +629,8 @@ void LocalSpeechStream::workerLoop() {
                     upd.stablePrefix = uttPrevRawText;
                     upd.fullText = uttPrevRawText;
                     upd.isFinal = true;
+                    upd.atomicTurnRow = true;
+                    upd.detectedLanguageCode = mapQwenAsrLanguageHeaderToBcp47(effLangForFinal);
                     emitTurn(upd);
                 }
                 resetUttStreamState();
@@ -640,9 +664,12 @@ void LocalSpeechStream::workerLoop() {
 
         char durBuf[24];
         std::snprintf(durBuf, sizeof(durBuf), "%.2fs", clipSec);
+        const std::string logLangCode = mapQwenAsrLanguageHeaderToBcp47(
+            !uttConfirmedLangHeader.empty() ? uttConfirmedLangHeader : uttLangHeader);
         logInfo("LiveCaption [LocalSpeech " + speechAlias + "] " +
                 (task.isFinal ? "FINAL " : "live ") + "utt=" + std::to_string(task.utteranceId) +
                 " win=" + std::string(durBuf) +
+                (logLangCode.empty() ? "" : (" lang=" + logLangCode + (uttConfirmedLangHeader.empty() ? "?" : ""))) +
                 (uttLockedPrefix.empty() ? "" : (" prefill=" + std::to_string(uttLockedPrefix.size()) + "B")) +
                 " latency=" + std::to_string(elapsedMs) + "ms");
 
@@ -652,6 +679,8 @@ void LocalSpeechStream::workerLoop() {
             upd.stablePrefix = transcript;
             upd.fullText = transcript;
             upd.isFinal = true;
+            upd.atomicTurnRow = true;
+            upd.detectedLanguageCode = mapQwenAsrLanguageHeaderToBcp47(effLangForFinal);
             emitTurn(upd);
             resetUttStreamState();
         } else {
@@ -661,7 +690,7 @@ void LocalSpeechStream::workerLoop() {
                 if (activeGen_ == gen &&
                     window_.recordInterimResult(task.utteranceId, task.totalVoicedAtSnap,
                                                 task.trailingSilenceFrames, transcript,
-                                                task.totalFramesAtSnap)) {
+                                                task.totalFramesAtSnap, uttConfirmedLangHeader)) {
                     deliverInterim = true;
                 }
             }
@@ -671,6 +700,9 @@ void LocalSpeechStream::workerLoop() {
                 upd.stablePrefix = uttLockedPrefix;
                 upd.fullText = transcript;
                 upd.isFinal = false;
+                upd.atomicTurnRow = true;
+                upd.detectedLanguageCode = mapQwenAsrLanguageHeaderToBcp47(uttConfirmedLangHeader);
+                upd.speakerPaused = (task.trailingSilenceFrames >= 6u);
                 emitTurn(upd);
             }
         }

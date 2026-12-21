@@ -32,7 +32,13 @@ CaptionTranslateTarget buildCaptionTranslateTarget(const AppConfig& cfg, const R
     t.fallbackModel = route.translateFallbackModel;
     t.apiKey = route.translateApiKey;
     t.isDedicatedMt = route.translateIsDedicatedMt;
-    t.isBuiltinLocal = (cfg.ai.effectiveProvider() == AiProvider::BuiltinLocal);
+    const AiProvider prov = cfg.ai.effectiveProvider();
+    t.isBuiltinLocal = (prov == AiProvider::BuiltinLocal);
+    const bool isLocalProvider = (prov == AiProvider::BuiltinLocal || prov == AiProvider::ExternalLocal);
+    t.useLocalLinesSchema = isLocalProvider && !route.translateIsDedicatedMt &&
+                            ai_detail::isLocalEndpointUrl(route.translateEndpoint) &&
+                            (ai_detail::detectCloudConnector(route.translateEndpoint) !=
+                             ai_detail::CloudConnectorKind::OllamaNative);
     t.targetLanguage = cfg.targetLanguage;
     t.sourceLanguages = cfg.sourceLanguages;
     return t;
@@ -89,82 +95,36 @@ void reconcileCompletedFallbackChunk(CaptionReconciler& reconciler,
     }
 }
 
-size_t CaptionSpeculativeGate::countSpeechUnits(const std::string& text) {
-    if (text.empty()) return 0;
-    if (isCjkDominantUtf8(text)) {
-        size_t cps = 0, i = 0;
-        while (i < text.size()) {
-            if (decodeUtf8Codepoint(text, i) > 0x20u) ++cps;
-        }
-        return cps;
-    }
-    size_t words = 0;
-    bool inWord = false;
-    for (char c : text) {
-        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') inWord = false;
-        else if (!inWord) { inWord = true; ++words; }
-    }
-    return words;
-}
-
-bool CaptionSpeculativeGate::endsWithClauseBoundaryPunct(const std::string& s) {
-    const std::string t = trimAscii(s);
-    if (t.empty()) return false;
-    const char c = t.back();
-    if (c == ',' || c == ';' || c == ':' || c == '.' || c == '?' || c == '!') return true;
-    for (const char* p : { "\xEF\xBC\x8C", "\xE3\x80\x81", "\xEF\xBC\x9B", "\xE3\x80\x82", "\xEF\xBC\x9F", "\xEF\xBC\x81" }) {
-        const size_t n = std::strlen(p);
-        if (t.size() >= n && t.compare(t.size() - n, n, p) == 0) return true;
-    }
-    return false;
-}
-
 bool CaptionSpeculativeGate::shouldSubmit(uint64_t segId,
                                           const std::string& text,
                                           CaptionDisplayMode mode,
                                           uint64_t nowMs,
                                           bool isLocalEndpoint,
                                           bool forceImmediate) {
-    const bool cjk = isCjkDominantUtf8(text);
-    const bool transOnly = (mode == CaptionDisplayMode::TranslationOnly);
-    const size_t units = countSpeechUnits(text);
-    const size_t minStart = isLocalEndpoint
-        ? (cjk ? (transOnly ? 7u : 9u) : (transOnly ? 4u : 5u))
-        : (cjk ? (transOnly ? 5u : 7u) : (transOnly ? 3u : 4u));
-    const size_t minStep  = isLocalEndpoint ? (cjk ? 11u : 7u) : (cjk ? 8u : 5u);
-    if (!forceImmediate && units < minStart) return false;
-
+    if (text.empty()) return false;
     auto& st = stateBySeg_[segId];
-    if (!forceImmediate && st.lastText == text) return false;
+    if (st.lastText == text) return false;
 
-    const std::string normText = normalizeCaptionCompareKey(text);
-    if (normText.empty()) return false;
-
-    const bool firstForSeg = (st.lastSubmitMs == 0);
-    const bool isPureRightExtension =
-        !st.lastNormText.empty() && normText.size() >= st.lastNormText.size() &&
-        normText.compare(0, st.lastNormText.size(), st.lastNormText) == 0;
-    const bool revisedSubmittedPrefix =
-        !firstForSeg && !st.lastNormText.empty() && !isPureRightExtension &&
-        (nowMs >= st.lastSubmitMs + (isLocalEndpoint ? 250ULL : 120ULL));
-    const bool grewEnough = (units >= st.lastUnits + minStep);
-    const bool hitClausePunct =
-        endsWithClauseBoundaryPunct(text) && (units > st.lastUnits) &&
-        (nowMs >= st.lastSubmitMs + (isLocalEndpoint ? 320ULL : 160ULL));
-    const uint64_t timerGapMs = isLocalEndpoint
-        ? (transOnly ? 950ULL : 1200ULL)
-        : (transOnly ? 650ULL : 850ULL);
-    const bool timerElapsed =
-        (nowMs >= st.lastSubmitMs + timerGapMs) && (normText != st.lastNormText);
-
-    if (!forceImmediate && !firstForSeg && !revisedSubmittedPrefix && !grewEnough && !hitClausePunct && !timerElapsed) {
-        return false;
+    // Zero content-based judgement (no word counting, script branching, comma parsing, or token diffing):
+    // - `forceImmediate`: Stage-1 model already closed an earlier sentence inside a multi-sentence turn.
+    // - Live pacing (both Bilingual and TranslationOnly): pure wall-clock timing so translation streams
+    //   in real time while the speaker talks instead of stalling until a pause.
+    if (!forceImmediate) {
+        const uint64_t firstDelayMs = isLocalEndpoint ? 700ULL : 550ULL;
+        const uint64_t cadenceMs = isLocalEndpoint ? 1600ULL : 1500ULL;
+        if (st.firstSeenMs == 0) {
+            st.firstSeenMs = nowMs;
+            return false;
+        }
+        if (st.lastSubmitMs == 0) {
+            if (nowMs < st.firstSeenMs + firstDelayMs) return false;
+        } else if (nowMs < st.lastSubmitMs + cadenceMs) {
+            return false;
+        }
     }
 
-    st.lastUnits = units;
     st.lastSubmitMs = nowMs;
     st.lastText = text;
-    st.lastNormText = std::move(normText);
     if (stateBySeg_.size() > 64) {
         const uint64_t keepFrom = (segId > 32) ? (segId - 32) : 0;
         for (auto it = stateBySeg_.begin(); it != stateBySeg_.end(); ) {
@@ -215,6 +175,16 @@ bool dispatchCaptionTranslationActions(uint64_t gen,
 
     const CaptionTranslateTarget target = buildCaptionTranslateTarget(cfg, route);
     const bool isLocalTransEndpoint = ai_detail::isLocalEndpointUrl(target.endpoint);
+    const bool isGeminiLiveDelta = (ai_detail::detectCloudConnector(target.endpoint) == ai_detail::CloudConnectorKind::GeminiNative) &&
+                                   !target.isDedicatedMt;
+    const bool usesNativeSameLang = isGeminiLiveDelta || target.useLocalLinesSchema;
+    // Use native multi-turn `historyTurns` only for plain/dedicated-MT local models; `CaptionLocalLines`
+    // uses read-only `<ctx>` so a 1-line prior assistant JSON turn never biases 4B models into collapsing
+    // multi-sentence or Q&A speech into a single line.
+    const bool useNativeHistoryTurns = !target.useLocalLinesSchema &&
+                                       isLocalTransEndpoint &&
+                                       (cfg.ai.effectiveProvider() == AiProvider::BuiltinLocal ||
+                                        cfg.ai.effectiveProvider() == AiProvider::ExternalLocal);
     const std::string effTargetLang = target.targetLanguage.empty() ? "Simplified Chinese" : target.targetLanguage;
     const std::string sceneBlock = contextAccumulator.currentContext().formatForTranslationSystemPrompt();
     const uint64_t nowMs = platform::monotonicMs();
@@ -230,7 +200,7 @@ bool dispatchCaptionTranslationActions(uint64_t gen,
             continue;
         }
         if (act.segId == 0 || trimAscii(act.original).empty()) continue;
-        if (captionTextAlreadyPureTargetLang(act.original, effTargetLang)) {
+        if (!usesNativeSameLang && captionTextAlreadyPureTargetLang(act.original, effTargetLang)) {
             // Cancel any queued or in-flight speculative translation jobs for this segment immediately
             // so a late draft from an earlier interim wording can never overwrite the same-language row.
             translationPool.cancelSegment(gen, act.segId, act.isFinal);
@@ -244,15 +214,21 @@ bool dispatchCaptionTranslationActions(uint64_t gen,
             continue;
         }
         // Build adaptive rolling dialogue context tuned per route:
-        // - Online cloud: optimize token usage & latency (compact 2-turn orig-only interim, 3-turn bilingual final)
-        // - Offline local: optimize quality within bounded VRAM (2-turn interim, richer 5-turn bilingual final)
-        const size_t ctxMaxTurns = isLocalTransEndpoint ? (act.isFinal ? 5u : 2u) : (act.isFinal ? 3u : 2u);
-        const size_t ctxMaxBytes = isLocalTransEndpoint ? (act.isFinal ? 580u : 220u) : (act.isFinal ? 320u : 160u);
+        // - `CaptionLocalLines` (local 4B LLM): compact 2-line prior context (omitted when `<prev>` is supplied)
+        // - Online cloud: compact 2-turn orig-only interim, 3-turn bilingual final
+        // - Offline plain/MT: 2-turn interim, richer 5-turn bilingual final
+        const size_t ctxMaxTurns = target.useLocalLinesSchema ? 2u
+                                 : (isLocalTransEndpoint ? (act.isFinal ? 5u : 2u) : (act.isFinal ? 3u : 2u));
+        const size_t ctxMaxBytes = target.useLocalLinesSchema ? 220u
+                                 : (isLocalTransEndpoint ? (act.isFinal ? 580u : 220u) : (act.isFinal ? 320u : 160u));
         const uint64_t ctxMaxAgeMs = isLocalTransEndpoint ? (act.isFinal ? 45000ULL : 35000ULL)
                                                           : (act.isFinal ? 30000ULL : 25000ULL);
-        const bool ctxIncludeTrans = isLocalTransEndpoint || act.isFinal;
+        const bool ctxIncludeTrans = target.useLocalLinesSchema ? false : (isLocalTransEndpoint || act.isFinal);
 
         std::string rollingCtx;
+        std::vector<CaptionCommittedLine> priorPairs;
+        uint64_t prevMergeSegId = 0;
+        std::string prevMergeOriginal;
         {
             std::lock_guard<std::mutex> lk(stateMu);
             if (!act.isFinal) {
@@ -264,10 +240,25 @@ bool dispatchCaptionTranslationActions(uint64_t gen,
                 specGate.erase(act.segId);
             }
             if (!reconciler.segments().empty()) {
-                rollingCtx = reconciler.buildPriorDialogueContext(
-                    act.segId, ctxMaxTurns, ctxMaxBytes, nowMs, ctxMaxAgeMs, ctxIncludeTrans);
+                // Run LLM-driven mid-sentence pause merge (`<prev>`) ONLY on settled finalized turns:
+                // live partials are themselves unfinished fragments, which causes small local LLMs to
+                // falsely merge across complete sentence boundaries, reopen finished rows, and stall latency.
+                if (usesNativeSameLang && act.isFinal) {
+                    reconciler.queryMergePrevCandidate(act.segId, nowMs, 12000ULL, prevMergeSegId, prevMergeOriginal);
+                }
+                if (useNativeHistoryTurns) {
+                    priorPairs = reconciler.collectRecentFinalizedPairs(act.segId, 3u, nowMs, 45000ULL);
+                } else if (!target.useLocalLinesSchema) {
+                    // Omit `<ctx>` for local `CaptionLocalLines` (4B models readily confuse read-only `<ctx>`
+                    // with `<prev>` and echo prior rows into `lines[]`; `<scene>` already carries topic/glossary).
+                    const uint64_t ctxExcludeId = (prevMergeSegId != 0) ? prevMergeSegId : act.segId;
+                    rollingCtx = reconciler.buildPriorDialogueContext(
+                        ctxExcludeId, ctxMaxTurns, ctxMaxBytes, nowMs, ctxMaxAgeMs, ctxIncludeTrans);
+                }
             } else {
-                rollingCtx = act.priorContext;
+                if (!target.useLocalLinesSchema) {
+                    rollingCtx = act.priorContext;
+                }
             }
         }
         CaptionTranslateJob job;
@@ -275,10 +266,13 @@ bool dispatchCaptionTranslationActions(uint64_t gen,
         job.sessionGen = gen;
         job.originalText = act.original;
         job.priorContextSentence = std::move(rollingCtx);
+        job.priorDialoguePairs = std::move(priorPairs);
         job.sceneContextBlock = sceneBlock;
         job.existingTranslationDraft = act.existingTranslation;
         job.isFinal = act.isFinal;
         job.target = target;
+        job.prevMergeSegId = prevMergeSegId;
+        job.prevMergeOriginal = std::move(prevMergeOriginal);
         translationPool.submit(std::move(job));
     }
     return clearedPureTarget;

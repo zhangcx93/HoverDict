@@ -250,8 +250,10 @@ void CaptionOrchestrator::configureTranslationPoolLocked() {
             std::lock_guard<std::mutex> lk(stateMu_);
             if (cbEpoch != translationEpoch_) return;
             warmingUp_ = false;
+            const bool usesNativeSameLang = (cachedRoute_.kind == CaptionRouteKind::RealtimeGeminiLive ||
+                                             cachedRoute_.kind == CaptionRouteKind::TwoStageLocalSpeech);
             const std::string curOrig = reconciler_.segmentOriginal(segId);
-            if (!curOrig.empty() && captionTextAlreadyPureTargetLang(curOrig, cfgSnap_.targetLanguage)) {
+            if (!usesNativeSameLang && !curOrig.empty() && captionTextAlreadyPureTargetLang(curOrig, cfgSnap_.targetLanguage)) {
                 reconciler_.clearSegmentTranslationAndFinish(segId);
             } else {
                 changed = reconciler_.updateSegmentTranslation(segId, partialTrans, /*isFinalTranslation=*/isFinalJob,
@@ -276,8 +278,10 @@ void CaptionOrchestrator::configureTranslationPoolLocked() {
             std::lock_guard<std::mutex> lk(stateMu_);
             if (cbEpoch != translationEpoch_) return;
             warmingUp_ = false;
+            const bool usesNativeSameLang = (cachedRoute_.kind == CaptionRouteKind::RealtimeGeminiLive ||
+                                             cachedRoute_.kind == CaptionRouteKind::TwoStageLocalSpeech);
             const std::string curOrig = reconciler_.segmentOriginal(segId);
-            if (!curOrig.empty() && captionTextAlreadyPureTargetLang(curOrig, cfgSnap_.targetLanguage)) {
+            if (!usesNativeSameLang && !curOrig.empty() && captionTextAlreadyPureTargetLang(curOrig, cfgSnap_.targetLanguage)) {
                 reconciler_.clearSegmentTranslationAndFinish(segId);
                 changed = true;
             } else if (ok && !finalTrans.empty()) {
@@ -298,6 +302,62 @@ void CaptionOrchestrator::configureTranslationPoolLocked() {
         }
         if (isFinalJob) contextAccumulator_.notifyFinalizedSegment(sessGen);
         if (changed) notifyUpdated();
+    };
+    tcbs.onCommittedSplit = [this, cbEpoch](uint64_t sessGen, uint64_t segId,
+                                            uint64_t prevMergeSegId, const std::string& prevMergeOrig, bool mergePrev,
+                                            const std::vector<CaptionCommittedLine>& completed,
+                                            const std::string& sentFullOrig, const std::string& sentTailOrig,
+                                            const std::string& liveTrans,
+                                            bool liveSameLang, bool isFinalJob,
+                                            const std::string& targetLang, const std::string& model) {
+        if (shuttingDown_.load(std::memory_order_acquire) ||
+            sessGen != sessionGen_.load(std::memory_order_acquire) ||
+            !active_.load(std::memory_order_acquire) ||
+            static_cast<CaptionDisplayMode>(displayMode_.load(std::memory_order_acquire)) ==
+                CaptionDisplayMode::OriginalOnly) {
+            return;
+        }
+        bool changed = false;
+        bool foldedIntoPrev = false;
+        uint64_t newLiveId = 0;
+        std::string newLiveOrig;
+        {
+            std::lock_guard<std::mutex> lk(stateMu_);
+            if (cbEpoch != translationEpoch_) return;
+            warmingUp_ = false;
+            if (mergePrev && prevMergeSegId != 0) {
+                changed = reconciler_.applyModelMergePrevAndLive(
+                    segId, prevMergeSegId, prevMergeOrig, sentFullOrig, completed, liveTrans, liveSameLang,
+                    isFinalJob, platform::monotonicMs(), newLiveId, newLiveOrig, foldedIntoPrev);
+            }
+            if (!changed && !mergePrev) {
+                changed = reconciler_.applyModelCommittedSplitAndLive(
+                    segId, completed, liveTrans, liveSameLang, isFinalJob,
+                    platform::monotonicMs(), newLiveId, newLiveOrig);
+            }
+            if (!changed && isFinalJob) {
+                reconciler_.markSegmentTranslationDone(segId);
+                changed = true;
+            }
+            if (newLiveId != segId) specGate_.erase(segId);
+            if (foldedIntoPrev && prevMergeSegId != 0) specGate_.erase(prevMergeSegId);
+        }
+        if (changed) {
+            if (newLiveId != segId) {
+                translationPool_.cancelSegment(sessGen, segId, /*markFinal=*/true);
+            }
+            // Seed live tail delta cache with exact speech already translated so any words arriving
+            // during HTTP flight still update cleanly without duplicating or dropping text.
+            if (foldedIntoPrev && newLiveId != 0 && !completed.empty() && !completed[0].trans.empty()) {
+                translationPool_.cancelSegment(sessGen, newLiveId, /*markFinal=*/false);
+                translationPool_.seedSegmentCache(
+                    sessGen, newLiveId, prevMergeOrig + " " + sentFullOrig, targetLang, model, completed[0].trans);
+            } else if (newLiveId != 0 && !sentTailOrig.empty() && !liveTrans.empty() && !liveSameLang) {
+                translationPool_.seedSegmentCache(sessGen, newLiveId, sentTailOrig, targetLang, model, liveTrans);
+            }
+            contextAccumulator_.notifyFinalizedSegment(sessGen);
+            notifyUpdated();
+        }
     };
     translationPool_.configure(cfgSnap_, std::move(tcbs));
 }
@@ -344,7 +404,9 @@ void CaptionOrchestrator::handleTurnUpdate(uint64_t gen, const CaptionTurnUpdate
     AppConfig cfg;
     ResolvedCaptionRoute route;
     std::vector<RealtimeSegmentAction> actions;
+    std::vector<uint64_t> sameLangCancelIds;
     bool stateMutated = false;
+    bool apiNativeSameLang = false;
     {
         std::lock_guard<std::mutex> lk(stateMu_);
         cfg = cfgSnap_;
@@ -355,19 +417,44 @@ void CaptionOrchestrator::handleTurnUpdate(uint64_t gen, const CaptionTurnUpdate
             const auto src = static_cast<AudioCaptureSource>(source_.load(std::memory_order_acquire));
             statusText_ = formatDefaultCaptionListeningStatus(cfg, src, paused_.load(std::memory_order_acquire));
         }
+        const std::string targetBcp47 = mapTargetLanguageToBcp47(cfg.targetLanguage);
+        // Local LLM (`useLocalLinesSchema`) natively evaluates `"same_lang"` on the actual text of each turn
+        // (and tracks speaker roles + mid-utterance language switches), whereas Cloud Gemini Live and Dedicated MT
+        // rely on Stage-1's native BCP-47 `detectedLanguageCode` bypass.
+        const bool stage2HandlesSameLang =
+            routeResolved_ && buildCaptionTranslateTarget(cfg, route).useLocalLinesSchema;
+        apiNativeSameLang = !update.hasNativeTranslation &&
+                            !stage2HandlesSameLang &&
+                            !update.detectedLanguageCode.empty() && !targetBcp47.empty() &&
+                            bcp47MatchesTargetLanguage(update.detectedLanguageCode, targetBcp47);
         const size_t prevSegs = reconciler_.segments().size();
         const bool prevTailStreaming = !reconciler_.segments().empty() && reconciler_.segments().back().streaming;
         const bool changed = reconciler_.applyTurnUpdate(
-            update, platform::monotonicMs(), routeSupportsTranslation(mode, routeResolved_, route),
+            update, platform::monotonicMs(),
+            !apiNativeSameLang && routeSupportsTranslation(mode, routeResolved_, route),
             actions, glossary);
+        if (apiNativeSameLang) {
+            for (const auto& act : actions) {
+                if (act.segId != 0) {
+                    specGate_.erase(act.segId);
+                    reconciler_.clearSegmentTranslationAndFinish(act.segId);
+                    sameLangCancelIds.push_back(act.segId);
+                }
+            }
+            actions.clear();
+        }
         const bool curTailStreaming = !reconciler_.segments().empty() && reconciler_.segments().back().streaming;
-        stateMutated = changed || !actions.empty() || reconciler_.segments().size() != prevSegs ||
+        stateMutated = changed || !actions.empty() || !sameLangCancelIds.empty() ||
+                       reconciler_.segments().size() != prevSegs ||
                        prevTailStreaming != curTailStreaming;
     }
     if (!stateMutated) return;
 
+    for (uint64_t sid : sameLangCancelIds) {
+        translationPool_.cancelSegment(gen, sid, update.isFinal);
+    }
     notifyUpdated();
-    if (update.hasNativeTranslation && update.isFinal) {
+    if ((update.hasNativeTranslation || apiNativeSameLang) && update.isFinal) {
         contextAccumulator_.notifyFinalizedSegment(gen);
     }
     if (!actions.empty()) {
@@ -594,6 +681,7 @@ void CaptionOrchestrator::setDisplayMode(CaptionDisplayMode mode, const AppConfi
         submitTranslationActions(gen, cfgSnap, routeSnap, mode, backfill);
     }
     if (isAct && routeSnap.kind == CaptionRouteKind::RealtimeGeminiLive &&
+        cfgSnap.captionUseLiveTranslate &&
         (prev == CaptionDisplayMode::OriginalOnly) != (mode == CaptionDisplayMode::OriginalOnly)) {
         signalCtrlWorker();
     }
@@ -613,6 +701,7 @@ void CaptionOrchestrator::updateConfig(const AppConfig& cfg) {
     bool targetLangChanged = false;
     bool srcLangsChanged = false;
     bool uiLangChanged = false;
+    bool liveTranslateChanged = false;
     bool routeReadySnap = false;
     const bool setDisplayModeWillBackfill = modeChanged && (curMode == CaptionDisplayMode::OriginalOnly);
     std::vector<RealtimeSegmentAction> backfill;
@@ -623,6 +712,7 @@ void CaptionOrchestrator::updateConfig(const AppConfig& cfg) {
         targetLangChanged = (cfg.targetLanguage != cfgSnap_.targetLanguage);
         srcLangsChanged = (cfg.sourceLanguages != cfgSnap_.sourceLanguages);
         uiLangChanged = (cfg.uiLanguage != cfgSnap_.uiLanguage);
+        liveTranslateChanged = (cfg.captionUseLiveTranslate != cfgSnap_.captionUseLiveTranslate);
         cfgSnap_ = cfg;
 
         if (aiChanged) {
@@ -665,7 +755,9 @@ void CaptionOrchestrator::updateConfig(const AppConfig& cfg) {
     if (isAct && targetLangChanged && !setDisplayModeWillBackfill && !backfill.empty() && routeReadySnap) {
         submitTranslationActions(gen, cfg, routeSnap, wantMode, backfill);
     }
-    if (isAct && (aiChanged || (targetLangChanged && routeSnap.kind == CaptionRouteKind::RealtimeGeminiLive))) {
+    if (isAct && (aiChanged ||
+                  ((liveTranslateChanged || (targetLangChanged && cfg.captionUseLiveTranslate)) &&
+                   routeSnap.kind == CaptionRouteKind::RealtimeGeminiLive))) {
         signalCtrlWorker();
     }
     if ((aiChanged || targetLangChanged || srcLangsChanged || uiLangChanged) && !srcChanged && !modeChanged) {
@@ -816,6 +908,7 @@ void CaptionOrchestrator::ctrlWorkerLoop() {
                 ? mapTargetLanguageToBcp47(cfg.targetLanguage)
                 : std::string{};
             const bool wantGeminiLiveTranslate = (wantRealtime && route.kind == CaptionRouteKind::RealtimeGeminiLive &&
+                                                  cfg.captionUseLiveTranslate &&
                                                   curDispMode != CaptionDisplayMode::OriginalOnly &&
                                                   !targetBcp47.empty());
             const RealtimeStreamKind wantRtKind = !wantRealtime

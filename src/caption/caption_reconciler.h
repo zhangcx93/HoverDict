@@ -146,6 +146,42 @@ public:
                                   bool allowShorterReplacement = false,
                                   bool isStreamingPartial = false);
 
+    // Queries the immediately preceding finalized segment eligible for LLM-driven mid-sentence merge
+    // auto-correction (`<prev>`), returning true only when `segId` starts a fresh un-split acoustic turn
+    // and its predecessor is recent, finalized, non-same-language, and not already extended by a merge.
+    bool queryMergePrevCandidate(uint64_t segId,
+                                 uint64_t nowMs,
+                                 uint64_t maxAgeMs,
+                                 uint64_t& outPrevSegId,
+                                 std::string& outPrevOriginal) const;
+
+    // Applies LLM-decided merge of `segId`'s opening onto `prevSegId` (`merge_prev: true`) as an in-place
+    // auto-correction, folding `segId` into `prevSegId` on single-line merges or reflowing the boundary
+    // cleanly when additional lines follow.
+    bool applyModelMergePrevAndLive(uint64_t segId,
+                                    uint64_t prevSegId,
+                                    const std::string& expectedPrevOrig,
+                                    const std::string& sentSpeechOrig,
+                                    const std::vector<CaptionCommittedLine>& mergedAndCommitted,
+                                    const std::string& liveTrans,
+                                    bool liveSameLang,
+                                    bool isFinalJob,
+                                    uint64_t nowMs,
+                                    uint64_t& outNewLiveSegId,
+                                    std::string& outNewLiveOrig,
+                                    bool& outFoldedIntoPrev);
+
+    // Applies model-decided semantic line breaks (`completed` pairs) + remaining live tail translation
+    // for an atomic turn segment (`segId`), freezing completed rows in-place and advancing the turn cursor.
+    bool applyModelCommittedSplitAndLive(uint64_t segId,
+                                         const std::vector<CaptionCommittedLine>& completed,
+                                         const std::string& liveTrans,
+                                         bool liveSameLang,
+                                         bool isFinalJob,
+                                         uint64_t nowMs,
+                                         uint64_t& outNewLiveSegId,
+                                         std::string& outNewLiveOrig);
+
     void markSegmentTranslationDone(uint64_t segId);
     void clearSegmentTranslationAndFinish(uint64_t segId);
     std::string segmentOriginal(uint64_t segId) const;
@@ -179,6 +215,13 @@ public:
                                           uint64_t maxAgeMs = 0,
                                           bool includeTranslations = true) const;
 
+    // Collects up to `maxTurns` recent finalized bilingual `{orig, trans}` pairs prior to `excludeSegId`
+    // for native multi-turn chat history (`user`/`assistant` turns, zero `<ctx>` tag bleed + KV-cache reuse).
+    std::vector<CaptionCommittedLine> collectRecentFinalizedPairs(uint64_t excludeSegId = 0,
+                                                                  size_t maxTurns = 3,
+                                                                  uint64_t nowMs = 0,
+                                                                  uint64_t maxAgeMs = 45000ULL) const;
+
     std::string buildContextReasonerTranscript(size_t maxTurns = 10,
                                                size_t maxBytes = 1000) const;
 
@@ -206,8 +249,26 @@ private:
     uint64_t openTurnId_ = 0;
     uint64_t syntheticTurnSeq_ = 0;
     bool openTurnHasNativeTranslation_ = false;
+    std::string openTurnRawText_;
+    std::string openTurnMergedPrefix_;
+    bool openTurnMergedFromPrev_ = false;
+    size_t openTurnCommittedNormCps_ = 0;
+    std::string openTurnCommittedAnchor_;
     std::vector<uint64_t> openTurnSegIds_;
     std::vector<bool> openTurnSegFinalized_;
+    uint64_t lastLlmSplitTailSegId_ = 0;
+    uint64_t lastMergedIntoSegId_ = 0;
 };
+
+// Pure normalized alphanumeric cursor helpers for model-committed subtitle line advancement (zero punctuation heuristics).
+std::string buildCommittedTurnAnchor(const std::vector<CaptionCommittedLine>& newlyCommitted);
+std::string sliceUncommittedTurnTail(const std::string& fullText,
+                                     size_t committedNormCps,
+                                     const std::string& committedAnchor = {});
+size_t advanceCommittedTurnCursor(const std::string& fullText,
+                                  size_t prevCommittedNormCps,
+                                  const std::vector<CaptionCommittedLine>& newlyCommitted);
+bool areCommittedLinesGroundedInSource(const std::string& sourceText,
+                                       const std::vector<CaptionCommittedLine>& lines);
 
 } // namespace hoverdict

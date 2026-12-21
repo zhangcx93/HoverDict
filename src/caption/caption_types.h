@@ -47,6 +47,11 @@ struct CaptionSegment {
 // (Local Qwen3-ASR, Gemini Live, OpenAI Realtime).
 // The adapter explicitly owns `turnId` and `isFinal`; `stablePrefix` marks any leading text
 // natively guaranteed immutable by the model (e.g. Qwen3-ASR assistant-prefilled prefix).
+struct CaptionCommittedLine {
+    std::string orig;
+    std::string trans;
+};
+
 struct CaptionTurnUpdate {
     uint64_t turnId = 0;
     std::string stablePrefix;
@@ -54,6 +59,9 @@ struct CaptionTurnUpdate {
     bool isFinal = false;
     bool hasNativeTranslation = false;
     std::string nativeTranslation; // Populated directly by native simultaneous-translate adapters (e.g. gemini-4-live-translate)
+    bool atomicTurnRow = false;    // Keep 1 API turn = 1 subtitle row (never split speculative punctuation mid-turn)
+    std::string detectedLanguageCode; // Native BCP-47 language code reported by ASR API (e.g. "zh", "en")
+    bool speakerPaused = false;    // Pure acoustic VAD breath/clause pause -> translate settled tail immediately without severing turn
 };
 
 struct CaptionViewSnapshot {

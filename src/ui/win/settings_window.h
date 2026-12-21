@@ -78,7 +78,7 @@ private:
     enum class DropdownKind {
         None = 0, VisionModel = 1, TranslateModel = 2, Shortcut = 3,
         TargetLang = 4, UiLang = 5, ParaDrag = 6, ParaShortcut = 7, TouchpadGesture = 8,
-        SpeechModel = 9, CaptionShortcut = 10, TtsModel = 11
+        SpeechModel = 9, CaptionShortcut = 10, TtsModel = 11, GeminiTransModel = 12
     };
 
     struct ClickTarget {
@@ -127,7 +127,7 @@ private:
         RectF cloudServiceLbl{}, cloudOfficialCard{}, ttsEngineRow{}, ttsCloudHint{};
         ui::LabeledField fVisionPicker{}, fTranslatePicker{}, fSpeechPicker{}, fTtsPicker{};
         ui::LabeledField fExtEndpoint{}, fExtModel{}, fExtTransEp{}, fExtTransModel{}, fExtApiKey{};
-        ui::LabeledField fCloudEndpoint{}, fCloudModel{}, fCloudApiKey{};
+        ui::LabeledField fCloudEndpoint{}, fCloudModel{}, fCloudApiKey{}, fGeminiTransPicker{};
         ui::LabeledField fCloudTransModel{}, fCloudDecisionModel{};
         ui::LabeledField fTtsCloudModel{}, fTtsCloudVoice{};
     };
@@ -302,7 +302,7 @@ private:
 
     int shortcutIdx_ = 0, paraDragIdx_ = 0, paraShortcutIdx_ = 0, captionShortcutIdx_ = 0;
     int themeIdx_ = 0, capTransFontIdx_ = 0, capTransBgIdx_ = 0;
-    int uiLangIdx_ = 0, targetLangIdx_ = 0, ttsAccentIdx_ = 0, ttsProviderIdx_ = 0;
+    int uiLangIdx_ = 0, targetLangIdx_ = 0, ttsAccentIdx_ = 0, ttsProviderIdx_ = 0, geminiTransIdx_ = 0;
     platform::TouchpadCapabilities touchpadCaps_{};
     std::string trackpadLookupGesture_ = "quicklook";
     std::vector<std::string> sourceLanguages_;

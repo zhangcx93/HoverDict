@@ -13,10 +13,15 @@ using namespace ai_detail;
 
 double defaultTemperatureForSchema(AiJsonSchemaKind schema, bool hasAudio = false) {
     if (hasAudio) return 0.0;
-    return (schema == AiJsonSchemaKind::None) ? 0.1 : 0.0;
+    return (schema == AiJsonSchemaKind::None ||
+            schema == AiJsonSchemaKind::CaptionLiveDelta ||
+            schema == AiJsonSchemaKind::CaptionLocalLines) ? 0.1 : 0.0;
 }
 
-enum class SchemaFieldType { String = 0, Boolean = 1, AlignmentArray = 2 };
+enum class SchemaFieldType {
+    String = 0, Boolean = 1, AlignmentArray = 2, CaptionOpEnum = 3,
+    CaptionLinesArray = 4, CaptionLocalLinesArray = 5
+};
 struct SchemaFieldSpec { const char* name; SchemaFieldType type; };
 struct SchemaSpec { const char* name; const SchemaFieldSpec* fields; size_t count; };
 
@@ -67,6 +72,17 @@ const SchemaSpec* getSchemaSpec(AiJsonSchemaKind kind) {
     };
     static constexpr SchemaFieldSpec kAlignFields[] = { { "a", SchemaFieldType::AlignmentArray } };
     static constexpr SchemaFieldSpec kPingFields[]  = { { "ok", SchemaFieldType::Boolean } };
+    static constexpr SchemaFieldSpec kCaptionDeltaFields[] = {
+        { "merge_prev", SchemaFieldType::Boolean },
+        { "completed", SchemaFieldType::CaptionLinesArray },
+        { "live_op", SchemaFieldType::CaptionOpEnum },
+        { "live_t", SchemaFieldType::String }
+    };
+    static constexpr SchemaFieldSpec kCaptionLocalLinesFields[] = {
+        { "same_lang", SchemaFieldType::Boolean },
+        { "merge_prev", SchemaFieldType::Boolean },
+        { "lines", SchemaFieldType::CaptionLocalLinesArray }
+    };
 
     static constexpr SchemaSpec kHover{ "hover_explain", kHoverFields, 12 };
     static constexpr SchemaSpec kHoverFast{ "hover_explain_fast", kHoverFields, 11 };
@@ -78,6 +94,8 @@ const SchemaSpec* getSchemaSpec(AiJsonSchemaKind kind) {
     static constexpr SchemaSpec kSent{ "sentence_translate", kSentFields, std::size(kSentFields) };
     static constexpr SchemaSpec kAlign{ "word_align", kAlignFields, std::size(kAlignFields) };
     static constexpr SchemaSpec kPing{ "ping_reply", kPingFields, std::size(kPingFields) };
+    static constexpr SchemaSpec kCaptionDelta{ "caption_live_delta", kCaptionDeltaFields, std::size(kCaptionDeltaFields) };
+    static constexpr SchemaSpec kCaptionLocalLines{ "caption_local_lines", kCaptionLocalLinesFields, std::size(kCaptionLocalLinesFields) };
 
     switch (kind) {
         case AiJsonSchemaKind::HoverExplain:           return &kHover;
@@ -90,6 +108,8 @@ const SchemaSpec* getSchemaSpec(AiJsonSchemaKind kind) {
         case AiJsonSchemaKind::SentenceTranslate:  return &kSent;
         case AiJsonSchemaKind::WordAlign:          return &kAlign;
         case AiJsonSchemaKind::Ping:               return &kPing;
+        case AiJsonSchemaKind::CaptionLiveDelta:   return &kCaptionDelta;
+        case AiJsonSchemaKind::CaptionLocalLines:  return &kCaptionLocalLines;
         default: return nullptr;
     }
 }
@@ -114,6 +134,35 @@ JsonValue buildStructuredSchema(AiJsonSchemaKind kind, bool geminiDialect) {
         JsonValue f = JsonValue::object();
         if (spec->fields[i].type == SchemaFieldType::Boolean) {
             f["type"] = kBool;
+        } else if (spec->fields[i].type == SchemaFieldType::CaptionOpEnum) {
+            f["type"] = kStr;
+            JsonValue en = JsonValue::array();
+            en.push_back("append");
+            en.push_back("replace");
+            en.push_back("keep");
+            en.push_back("already_target_lang");
+            f["enum"] = std::move(en);
+        } else if (spec->fields[i].type == SchemaFieldType::CaptionLinesArray ||
+                   spec->fields[i].type == SchemaFieldType::CaptionLocalLinesArray) {
+            const bool requireNonEmpty =
+                (spec->fields[i].type == SchemaFieldType::CaptionLocalLinesArray) && !geminiDialect;
+            JsonValue itemProps = JsonValue::object();
+            JsonValue oProp = JsonValue::object(); oProp["type"] = kStr;
+            if (requireNonEmpty) oProp["minLength"] = 1;
+            JsonValue tProp = JsonValue::object(); tProp["type"] = kStr;
+            if (requireNonEmpty) tProp["minLength"] = 1;
+            itemProps["o"] = std::move(oProp);
+            itemProps["t"] = std::move(tProp);
+            JsonValue itemReq = JsonValue::array();
+            itemReq.push_back("o"); itemReq.push_back("t");
+            JsonValue itemSchema = JsonValue::object();
+            itemSchema["type"] = kObj;
+            if (!geminiDialect) itemSchema["additionalProperties"] = false;
+            itemSchema["properties"] = std::move(itemProps);
+            itemSchema["required"] = itemReq;
+            if (geminiDialect) itemSchema["propertyOrdering"] = std::move(itemReq);
+            f["type"] = kArr;
+            f["items"] = std::move(itemSchema);
         } else if (spec->fields[i].type == SchemaFieldType::AlignmentArray) {
             JsonValue itemProps = JsonValue::object();
             JsonValue sProp = JsonValue::object(); sProp["type"] = kStr; itemProps["s"] = std::move(sProp);
@@ -314,9 +363,19 @@ JsonValue buildOpenAiCompatiblePayload(const ChatCallRequest& req,
         }
     }
 
+    if (isLocalEndpointUrl(req.endpoint)) {
+        payload["cache_prompt"] = true;
+    }
+
     JsonValue messages = JsonValue::array();
     if (!req.systemPrompt.empty() || req.includeEmptySystemPrompt) {
         messages.push_back(makeChatMessage("system", JsonValue(req.systemPrompt)));
+    }
+    for (const auto& turn : req.historyTurns) {
+        if (!turn.first.empty() && !turn.second.empty()) {
+            messages.push_back(makeChatMessage("user", JsonValue(turn.first)));
+            messages.push_back(makeChatMessage("assistant", JsonValue(turn.second)));
+        }
     }
 
     // DeepSeek chat/reasoner endpoints are text-only and reject image_url / input_audio parts with HTTP 400.
@@ -374,6 +433,12 @@ JsonValue buildOllamaNativePayload(const ChatCallRequest& req, bool stream, bool
     JsonValue messages = JsonValue::array();
     if (!req.systemPrompt.empty() || req.includeEmptySystemPrompt) {
         messages.push_back(makeChatMessage("system", JsonValue(req.systemPrompt)));
+    }
+    for (const auto& turn : req.historyTurns) {
+        if (!turn.first.empty() && !turn.second.empty()) {
+            messages.push_back(makeChatMessage("user", JsonValue(turn.first)));
+            messages.push_back(makeChatMessage("assistant", JsonValue(turn.second)));
+        }
     }
     JsonValue userMsg = makeChatMessage("user", JsonValue(req.userText));
     if (req.jpegImage && !req.jpegImage->empty()) {

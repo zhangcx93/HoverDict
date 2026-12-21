@@ -1,45 +1,63 @@
 #include "caption/caption_stream_align.h"
+#include "caption/caption_translator.h"
 #include "common/utf8.h"
-
-#include <algorithm>
-#include <cstring>
 
 namespace hoverdict {
 
 namespace {
 
-bool isCommonAbbrevEndingAt(const std::string& s, size_t dotPos) {
-    if (dotPos == 0) return false;
-    if (dotPos + 1 < s.size() && s[dotPos - 1] >= '0' && s[dotPos - 1] <= '9' &&
-        s[dotPos + 1] >= '0' && s[dotPos + 1] <= '9') {
-        return true;
-    }
-    if ((dotPos >= 1 && s[dotPos - 1] == '.') || (dotPos + 1 < s.size() && s[dotPos + 1] == '.')) {
-        return true;
-    }
-    size_t start = dotPos;
-    while (start > 0 && ((s[start - 1] >= 'a' && s[start - 1] <= 'z') ||
-                         (s[start - 1] >= 'A' && s[start - 1] <= 'Z') || s[start - 1] == '.')) {
-        --start;
-    }
-    const std::string tok = toLowerAscii(s.substr(start, dotPos - start));
-    if (tok.size() == 1 && tok[0] >= 'a' && tok[0] <= 'z') return true;
-    static constexpr const char* kAbbrevs[] = {
-        "mr", "mrs", "ms", "dr", "prof", "sr", "jr", "st", "vs", "etc", "e.g", "i.e", "u.s", "u.k"
+struct LatinWordStats {
+    int totalWords = 0;
+    int nonAcronymWords = 0;
+    int diacriticWords = 0;
+};
+
+LatinWordStats analyzeLatinWordsUtf8(const std::string& text) {
+    LatinWordStats st;
+    size_t i = 0;
+    int len = 0;
+    bool allUpper = true;
+    bool hasDiacritic = false;
+    auto flush = [&]() {
+        if (len >= 2) {
+            ++st.totalWords;
+            if (hasDiacritic) ++st.diacriticWords;
+            if (!allUpper || hasDiacritic || len >= 6) {
+                ++st.nonAcronymWords;
+            }
+        }
+        len = 0;
+        allUpper = true;
+        hasDiacritic = false;
     };
-    for (const char* a : kAbbrevs) {
-        if (tok == a) return true;
-    }
-    if (tok == "a.m" || tok == "p.m") {
-        size_t next = dotPos + 1;
-        while (next < s.size() && (s[next] == ' ' || s[next] == '\t')) ++next;
-        if (next < s.size()) {
-            size_t peek = next;
-            const uint32_t ncp = decodeUtf8Codepoint(s, peek);
-            if (!isUnicodeUpperCp(ncp)) return true;
+    while (i < text.size()) {
+        const uint32_t cp = decodeUtf8Codepoint(text, i);
+        if ((cp >= 'A' && cp <= 'Z')) {
+            ++len;
+        } else if (cp >= 'a' && cp <= 'z') {
+            ++len;
+            allUpper = false;
+        } else if (cp >= 0x00C0u && cp <= 0x024Fu && isUnicodeLetterCp(cp)) {
+            ++len;
+            hasDiacritic = true;
+            allUpper = false;
+        } else {
+            flush();
         }
     }
-    return false;
+    flush();
+    return st;
+}
+
+bool isKnownLatinTargetLanguageName(const std::string& low) {
+    static constexpr const char* kLatinTargets[] = {
+        "english", "spanish", "french", "german", "portuguese", "italian",
+        "turkish", "dutch", "polish", "swedish", "vietnamese", "indonesian", "malay"
+    };
+    for (const char* name : kLatinTargets) {
+        if (low.find(name) != std::string::npos) return true;
+    }
+    return isLatinLanguageCode(low);
 }
 
 bool isClosingQuoteOrBracketCp(uint32_t cp) {
@@ -49,8 +67,17 @@ bool isClosingQuoteOrBracketCp(uint32_t cp) {
            cp == 0x3011u || cp == 0x300Bu;
 }
 
-bool isSingleCharTokenizedCp(uint32_t cp) {
-    return isUnspacedScriptCp(cp) || isHangulCp(cp);
+bool isNonSentenceDot(const std::string& s, size_t dotPos) {
+    if (dotPos > 0 && dotPos + 1 < s.size() &&
+        s[dotPos - 1] >= '0' && s[dotPos - 1] <= '9' &&
+        s[dotPos + 1] >= '0' && s[dotPos + 1] <= '9') {
+        return true;
+    }
+    if ((dotPos >= 1 && s[dotPos - 1] == '.') ||
+        (dotPos + 1 < s.size() && s[dotPos + 1] == '.')) {
+        return true;
+    }
+    return false;
 }
 
 } // namespace
@@ -76,85 +103,6 @@ bool hasCaptionSpokenToken(const std::string& s) {
     return !normalizeCaptionCompareKey(s).empty();
 }
 
-bool areCaptionWordsFuzzyEchoEqual(const std::string& a, const std::string& b) {
-    if (a == b) return true;
-    if (a.size() < 4 || b.size() < 4) return false;
-
-    uint32_t cpsA[40]{};
-    uint32_t cpsB[40]{};
-    size_t lenA = 0, lenB = 0;
-    for (size_t i = 0; i < a.size(); ) {
-        if (lenA >= 40) return false;
-        cpsA[lenA++] = decodeUtf8Codepoint(a, i);
-    }
-    for (size_t i = 0; i < b.size(); ) {
-        if (lenB >= 40) return false;
-        cpsB[lenB++] = decodeUtf8Codepoint(b, i);
-    }
-
-    if (lenA < 4 || lenB < 4 || cpsA[0] != cpsB[0]) return false;
-    const size_t minLen = std::min(lenA, lenB);
-    const size_t maxLen = std::max(lenA, lenB);
-    if (maxLen - minLen > 1) return false;
-
-    size_t pref = 0;
-    while (pref < minLen && cpsA[pref] == cpsB[pref]) ++pref;
-    size_t suff = 0;
-    while (suff < minLen - pref && cpsA[lenA - 1 - suff] == cpsB[lenB - 1 - suff]) ++suff;
-    return (maxLen - pref - suff) <= 1;
-}
-
-std::vector<CaptionMatchToken> extractCaptionMatchTokens(const std::string& s) {
-    std::vector<CaptionMatchToken> out;
-    size_t i = 0;
-    std::string cur;
-    size_t curStart = 0;
-    size_t curEnd = 0;
-    bool curSingleGrapheme = false;
-    auto flush = [&]() {
-        if (!cur.empty()) {
-            out.push_back(CaptionMatchToken{ std::move(cur), curStart, curEnd });
-            cur.clear();
-        }
-        curSingleGrapheme = false;
-    };
-    while (i < s.size()) {
-        const size_t cpStart = i;
-        const uint32_t cp = decodeUtf8Codepoint(s, i);
-        if (isUnicodeCombiningMarkCp(cp) && !cur.empty()) {
-            encodeUtf8Codepoint(cp, cur);
-            curEnd = i;
-        } else if (isSingleCharTokenizedCp(cp)) {
-            flush();
-            encodeUtf8Codepoint(cp, cur);
-            curStart = cpStart;
-            curEnd = i;
-            curSingleGrapheme = true;
-        } else if (cp >= 'A' && cp <= 'Z') {
-            if (curSingleGrapheme) flush();
-            if (cur.empty()) curStart = cpStart;
-            cur.push_back(static_cast<char>(cp - 'A' + 'a'));
-            curEnd = i;
-        } else if ((cp >= 'a' && cp <= 'z') || (cp >= '0' && cp <= '9')) {
-            if (curSingleGrapheme) flush();
-            if (cur.empty()) curStart = cpStart;
-            cur.push_back(static_cast<char>(cp));
-            curEnd = i;
-        } else if (cp == '\'' && !cur.empty() && !curSingleGrapheme) {
-            curEnd = i;
-        } else if (cp >= 0x0080u && isUnicodeLetterCp(cp)) {
-            if (curSingleGrapheme) flush();
-            if (cur.empty()) curStart = cpStart;
-            encodeUtf8Codepoint(toLowerCodepoint(cp), cur);
-            curEnd = i;
-        } else {
-            flush();
-        }
-    }
-    flush();
-    return out;
-}
-
 std::vector<std::string> splitCaptionSentences(const std::string& text) {
     const std::string t = trimAscii(text);
     if (t.empty()) return {};
@@ -170,7 +118,7 @@ std::vector<std::string> splitCaptionSentences(const std::string& text) {
             pieceEnd = charPos;
             isSplit = true;
         } else if (cp == '.' || cp == '?' || cp == '!') {
-            if (cp == '.' && isCommonAbbrevEndingAt(t, charPos)) continue;
+            if (cp == '.' && isNonSentenceDot(t, charPos)) continue;
             while (i < t.size()) {
                 size_t peek = i;
                 const uint32_t ncp = decodeUtf8Codepoint(t, peek);
@@ -215,6 +163,145 @@ std::vector<std::string> splitCaptionSentences(const std::string& text) {
         if (hasCaptionSpokenToken(tail)) out.push_back(std::move(tail));
     }
     return out;
+}
+
+bool captionTextAlreadyPureTargetLang(const std::string& text, const std::string& targetLang) {
+    const std::string trimmed = trimAscii(text);
+    if (trimmed.empty()) return true;
+
+    const ScriptCounts sc = countScriptsUtf8(trimmed);
+    if (sc.total() == 0) return true;
+
+    const int otherScripts = sc.hebrew + sc.indic + sc.unspacedBrahmic + sc.otherAlpha;
+    const std::string low = toLowerAscii(targetLang.empty() ? "Simplified Chinese" : targetLang);
+    const LatinWordStats lat = analyzeLatinWordsUtf8(trimmed);
+
+    const bool isZhTarget = (low.find("chinese") != std::string::npos ||
+                             low.find("zh") != std::string::npos ||
+                             low.find("\xE4\xB8\xAD\xE6\x96\x87") != std::string::npos);
+    if (isZhTarget) {
+        if (sc.cjk == 0) return false;
+        if (sc.kana > 0 || sc.hangul > 0 || sc.arabic > 0 || sc.cyrillic > 0 || sc.greek > 0 || otherScripts > 0) {
+            return false;
+        }
+        if (lat.diacriticWords > 0) return false;
+        if (lat.nonAcronymWords >= 2) return false;
+        if (lat.nonAcronymWords == 1 && sc.cjk < 3) return false;
+        if (sc.latin >= 12 && sc.cjk < sc.latin) return false;
+        return true;
+    }
+    if (low.find("japanese") != std::string::npos || low == "ja") {
+        if (sc.kana == 0) return false;
+        if (sc.hangul > 0 || sc.arabic > 0 || sc.cyrillic > 0 || sc.greek > 0 || otherScripts > 0) return false;
+        return lat.diacriticWords == 0 && lat.nonAcronymWords <= 1 && (sc.cjkAll() >= sc.latin);
+    }
+    if (low.find("korean") != std::string::npos || low == "ko") {
+        if (sc.hangul == 0) return false;
+        if (sc.kana > 0 || sc.cjk > 0 || sc.arabic > 0 || sc.cyrillic > 0 || sc.greek > 0 || otherScripts > 0) return false;
+        return lat.diacriticWords == 0 && lat.nonAcronymWords <= 1 && (sc.hangul >= sc.latin);
+    }
+    if (low.find("russian") != std::string::npos || low == "ru") {
+        if (sc.cyrillic == 0) return false;
+        if (sc.cjkAll() > 0 || sc.arabic > 0 || sc.greek > 0 || otherScripts > 0) return false;
+        return lat.diacriticWords == 0 && lat.nonAcronymWords <= 1 && (sc.cyrillic >= sc.latin);
+    }
+    if (low.find("arabic") != std::string::npos || low == "ar") {
+        if (sc.arabic == 0) return false;
+        if (sc.cjkAll() > 0 || sc.cyrillic > 0 || sc.greek > 0 || otherScripts > 0) return false;
+        return lat.diacriticWords == 0 && lat.nonAcronymWords <= 1 && (sc.arabic >= sc.latin);
+    }
+    return false;
+}
+
+bool captionTextCanPlausiblyBeTargetLang(const std::string& text, const std::string& targetLang) {
+    const std::string trimmed = trimAscii(text);
+    if (trimmed.empty()) return true;
+    const ScriptCounts sc = countScriptsUtf8(trimmed);
+    if (sc.total() == 0) return true;
+
+    const int otherScripts = sc.hebrew + sc.indic + sc.unspacedBrahmic + sc.otherAlpha;
+    const std::string low = toLowerAscii(targetLang.empty() ? "Simplified Chinese" : targetLang);
+    const bool isZhTarget = (low.find("chinese") != std::string::npos ||
+                             low.find("zh") != std::string::npos ||
+                             low.find("\xE4\xB8\xAD\xE6\x96\x87") != std::string::npos);
+    if (isZhTarget) {
+        if (sc.cjk == 0) return false;
+        if (sc.kana > 0 || sc.hangul > 0 || sc.cyrillic > 0 || sc.arabic > 0 || sc.greek > 0 || otherScripts > 0) {
+            return false;
+        }
+        return sc.cjk * 2 >= sc.latin;
+    }
+    if (low.find("japanese") != std::string::npos || low == "ja") {
+        return (sc.kana > 0 || sc.cjk > 0) && sc.hangul == 0 && sc.cyrillic == 0 && sc.arabic == 0 && otherScripts == 0;
+    }
+    if (low.find("korean") != std::string::npos || low == "ko") {
+        return sc.hangul > 0 && sc.kana == 0 && sc.cyrillic == 0 && sc.arabic == 0 && otherScripts == 0;
+    }
+    if (low.find("russian") != std::string::npos || low == "ru") {
+        return sc.cyrillic > 0 && sc.cjkAll() == 0 && sc.arabic == 0 && otherScripts == 0;
+    }
+    if (low.find("arabic") != std::string::npos || low == "ar") {
+        return sc.arabic > 0 && sc.cjkAll() == 0 && sc.cyrillic == 0 && otherScripts == 0;
+    }
+    if (low.find("greek") != std::string::npos || low == "el") {
+        return sc.greek > 0 && sc.cjkAll() == 0 && sc.cyrillic == 0 && sc.arabic == 0 && otherScripts == 0;
+    }
+    if (isKnownLatinTargetLanguageName(low)) {
+        return sc.latin > 0 && sc.cjkAll() == 0 && sc.cyrillic == 0 && sc.arabic == 0 && sc.greek == 0 && otherScripts == 0;
+    }
+    return otherScripts > 0 || sc.latin > 0;
+}
+
+bool isUntranslatedCaptionEcho(const std::string& originalText,
+                               const std::string& candidateTrans,
+                               const std::string& targetLang) {
+    const std::string orig = trimAscii(originalText);
+    const std::string trans = trimAscii(candidateTrans);
+    if (orig.empty() || trans.empty()) return false;
+    if (captionTextAlreadyPureTargetLang(orig, targetLang)) return false;
+
+    const std::string nOrig = normalizeCaptionCompareKey(orig);
+    const std::string nTrans = normalizeCaptionCompareKey(trans);
+    if (nOrig.size() >= 2 && nOrig == nTrans) return true;
+
+    const ScriptCounts oSc = countScriptsUtf8(orig);
+    const ScriptCounts tSc = countScriptsUtf8(trans);
+    if (tSc.total() == 0) return false;
+
+    const int tOther = tSc.hebrew + tSc.indic + tSc.unspacedBrahmic + tSc.otherAlpha;
+    const std::string low = toLowerAscii(targetLang.empty() ? "Simplified Chinese" : targetLang);
+    const bool isZh = (low.find("chinese") != std::string::npos ||
+                       low.find("zh") != std::string::npos ||
+                       low.find("\xE4\xB8\xAD\xE6\x96\x87") != std::string::npos);
+    if (isZh) {
+        if (tSc.cjk == 0 &&
+            (tSc.hangul > 0 || tSc.kana > 0 || tSc.cyrillic > 0 || tSc.arabic > 0 || tSc.greek > 0 || tOther > 0 ||
+             (tSc.latin >= 3 && oSc.latin >= 3))) {
+            return true;
+        }
+        if (tSc.hangul > 0 && tSc.hangul >= tSc.cjk) return true;
+        if (tSc.kana > 0 && tSc.kana >= tSc.cjk) return true;
+        if (tOther > 0 && tOther >= tSc.cjk) return true;
+        return false;
+    }
+    if (low.find("japanese") != std::string::npos || low == "ja") {
+        return (tSc.kana == 0 && tSc.cjk == 0) &&
+               (tSc.hangul > 0 || tSc.cyrillic > 0 || tSc.arabic > 0 || tOther > 0 || (tSc.latin >= 3 && oSc.latin >= 3));
+    }
+    if (low.find("korean") != std::string::npos || low == "ko") {
+        return tSc.hangul == 0 &&
+               (tSc.cjk > 0 || tSc.kana > 0 || tSc.cyrillic > 0 || tSc.arabic > 0 || tOther > 0 || (tSc.latin >= 3 && oSc.latin >= 3));
+    }
+    if (low.find("russian") != std::string::npos || low == "ru") {
+        return tSc.cyrillic == 0 && (tSc.cjkAll() > 0 || tSc.arabic > 0 || tOther > 0 || (tSc.latin >= 3 && oSc.latin >= 3));
+    }
+    if (low.find("arabic") != std::string::npos || low == "ar") {
+        return tSc.arabic == 0 && (tSc.cjkAll() > 0 || tSc.cyrillic > 0 || tOther > 0 || (tSc.latin >= 3 && oSc.latin >= 3));
+    }
+    if (isKnownLatinTargetLanguageName(low)) {
+        return tSc.latin == 0 && (tSc.cjkAll() > 0 || tSc.cyrillic > 0 || tSc.arabic > 0 || tSc.greek > 0 || tOther > 0);
+    }
+    return false;
 }
 
 } // namespace hoverdict

@@ -1218,6 +1218,11 @@ struct MacCaptionPanel::Impl {
                 const bool primary = (rl.isTranslation || c.singlePrimary);
                 const uint64_t styleSig = packLineStyleSignature(
                     dark, transStyleActive, primary, transStyle, scaleBucket);
+                const ui::RgbaColor resolvedFill = transStyleActive
+                    ? ui::RgbaColor{ transStyle.textColor.r, transStyle.textColor.g, transStyle.textColor.b, 1.0f }
+                    : (primary ? (dark ? ui::RgbaColor{ 0.98f, 0.99f, 1.0f, 1.0f } : cardPal.textPrimary)
+                               : (dark ? ui::RgbaColor{ 0.84f, 0.88f, 0.94f, 0.90f }
+                                       : cardPal.textSecondary.withAlpha(cardPal.textSecondary.a * 0.90f)));
                 const float localX = winX - static_cast<float>(clipCg.origin.x);
                 const float feedY = (winY - vp.top) + effScrollY;
                 const float rightPad = useStrip ? 14.0f : padX;
@@ -1235,9 +1240,7 @@ struct MacCaptionPanel::Impl {
                     lyr->_drawShadow = transStyle.drawShadow;
                     lyr->_padX = padX;
                     lyr->_padY = padY;
-                    lyr->_fillCol = transStyleActive
-                        ? ui::RgbaColor{ transStyle.textColor.r, transStyle.textColor.g, transStyle.textColor.b, 1.0f }
-                        : (primary ? cardPal.textPrimary : cardPal.textSecondary.withAlpha(cardPal.textSecondary.a * 0.90f));
+                    lyr->_fillCol = resolvedFill;
                     lyr.contentsScale = scale;
                     lyr.frame = targetFrame;
                     if (useStrip) {

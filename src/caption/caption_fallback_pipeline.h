@@ -58,7 +58,12 @@ bool dispatchCaptionTranslationActions(uint64_t gen,
                                        CaptionTranslationPool& translationPool,
                                        CaptionContextAccumulator& contextAccumulator);
 
-// Deterministic, unit-testable pacing gate for speculative (!isFinal) live translation requests.
+// Pure signal + wall-clock pacing gate for live (!isFinal) translation requests.
+// Uses zero content-based heuristics (no word/script/comma/diff guessing):
+// - First live translation fires after a short initial delay (`firstDelayMs`) so speech translates live
+//   while the speaker is still talking (never waiting for a pause).
+// - Subsequent live updates fire on a steady wall-clock cadence (`cadenceMs`) while the text changes.
+// - Model-closed earlier sentences inside a multi-sentence turn (`forceImmediate`) dispatch immediately.
 class CaptionSpeculativeGate {
 public:
     bool shouldSubmit(uint64_t segId,
@@ -72,15 +77,11 @@ public:
     void clear() { stateBySeg_.clear(); }
     size_t trackedCount() const { return stateBySeg_.size(); }
 
-    static size_t countSpeechUnits(const std::string& text);
-    static bool endsWithClauseBoundaryPunct(const std::string& s);
-
 private:
     struct SegState {
-        size_t lastUnits = 0;
+        uint64_t firstSeenMs = 0;
         uint64_t lastSubmitMs = 0;
         std::string lastText;
-        std::string lastNormText;
     };
 
     std::unordered_map<uint64_t, SegState> stateBySeg_;
