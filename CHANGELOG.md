@@ -3,6 +3,12 @@
 All notable changes to HoverDict are documented here.
 This file is automatically synchronized from `changelogs/releases.json` (which powers the in-app 13-language What's New view).
 
+## v1.5.1 (2026-12-21)
+
+- Upgraded Official Gemini default model to Gemini Helium (gemini-helium) across hover lookup, Vision, word alignment, and 2-stage Live Caption with automatic seamless migration from legacy 3.6/3.8 Flash configs, streamlining the Official Gemini Live Caption model selector to Gemini Helium, Gemini 3.5 Flash-Lite, and Gemini 4 Live Translate
+- Optimized Gemini Helium wire payloads and compact JSON protocols across hover context, Vision, and Live Caption (schema-free minimal thinking with zero hidden vision thinking leaks, MEDIA_RESOLUTION_LOW default for Vision, Korean/CJK compound stem retention, and compact single-line JSON keys), lowering token usage, cost, and latency while preserving stronger translation and ASR correction quality
+- Eliminated Live Caption freezes, dropped turns, and high live delay on bilingual/continuous speech: honored Gemini Live voiceActivity (ACTIVITY_START/ACTIVITY_END) turn boundaries with delayed/concatenated FINAL deduplication and music-pause stall-watchdog protection, upgraded turn-cursor slicing to unbounded anchor search with 4/3-CP suffix fallback and silent-reset recovery, enabled adaptive TTFB hedging and progressive SSE replace streaming on live cloud calls with snappier 300ms/1050ms cloud cadence, added speculative-cancel anti-starvation, fixed merge_prev to measure true inter-turn silence gaps (createdAtMs) with live cloud <prev> folding, and restored standard-tier context warmup
+
 ## v1.5.0 (2026-12-21)
 
 - Added a selectable Gemini Live Caption Translation Model option in Official Gemini Settings (Windows & macOS), letting you choose between Live Transcribe + Gemini 3.6 Flash (balanced quality at ~8x lower cost), 3.8 Flash (highest Flash quality), 3.5 Flash-Lite (fastest & lowest cost), or direct Gemini Live Translate (gemini-4-live-translate)
