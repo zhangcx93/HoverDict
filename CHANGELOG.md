@@ -3,6 +3,13 @@
 All notable changes to HoverDict are documented here.
 This file is automatically synchronized from `changelogs/releases.json` (which powers the in-app 13-language What's New view).
 
+## v1.5.0 (2026-12-21)
+
+- Added a selectable Gemini Live Caption Translation Model option in Official Gemini Settings (Windows & macOS), letting you choose between Live Transcribe + Gemini 3.6 Flash (balanced quality at ~8x lower cost), 3.8 Flash (highest Flash quality), 3.5 Flash-Lite (fastest & lowest cost), or direct Gemini Live Translate (gemini-4-live-translate)
+- Upgraded 2-stage Cloud Gemini Live Caption to structured CaptionLiveDelta JSON streaming (append/replace/keep/already_target_lang, semantic line-break commits, and finalized-turn mid-sentence pause merge) with native BCP-47 same-language skipping and anchor-tracked turn cursors for real-time translation with stable reading focus
+- Upgraded Local Offline Live Caption (Qwen3-ASR 1.7B + Qwen3.5-4B) to structured GBNF CaptionLocalLines JSON with pure model-driven semantic line breaking, native same-language detection, 2-decode language confirmation with BPE-token-safe monotonic assistant prefill, zero-rewind breath-pause window sliding, and finalized-turn merge_prev auto-correction
+- Removed content-based line-splitting heuristics in favor of pure model outputs guarded by strict head+tail source grounding and <prev> echo stripping, prioritized spoken domain terms in Context Reasoner glossaries, and upgraded CaptionTextAnimator split-carry translation snapping and large-rewrite snapping to eliminate jarring deletion sweeps
+
 ## v1.4.0 (2026-12-20)
 
 - Upgraded Gemini Live Caption bilingual and translation-only modes to native Gemini Live Translate (gemini-4-live-translate) over a single 60-minute WebSocket: simultaneous append-only transcription and translation (~180–380 ms lag, zero repeated translation rewrites), native same-language skipping, rich topic + glossary system instructions, zero-allocation audio-frame fast-path, session resumption & context compression, and automatic fallback to gemini-transcribe-live-1 with native 500 ms neural VAD

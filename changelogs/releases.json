@@ -2,6 +2,90 @@
   "schema_version": 1,
   "releases": [
     {
+      "version": "1.5.0",
+      "date": "2026-12-21",
+      "highlights": {
+        "en": [
+          "Added a selectable Gemini Live Caption Translation Model option in Official Gemini Settings (Windows & macOS), letting you choose between Live Transcribe + Gemini 3.6 Flash (balanced quality at ~8x lower cost), 3.8 Flash (highest Flash quality), 3.5 Flash-Lite (fastest & lowest cost), or direct Gemini Live Translate (gemini-4-live-translate)",
+          "Upgraded 2-stage Cloud Gemini Live Caption to structured CaptionLiveDelta JSON streaming (append/replace/keep/already_target_lang, semantic line-break commits, and finalized-turn mid-sentence pause merge) with native BCP-47 same-language skipping and anchor-tracked turn cursors for real-time translation with stable reading focus",
+          "Upgraded Local Offline Live Caption (Qwen3-ASR 1.7B + Qwen3.5-4B) to structured GBNF CaptionLocalLines JSON with pure model-driven semantic line breaking, native same-language detection, 2-decode language confirmation with BPE-token-safe monotonic assistant prefill, zero-rewind breath-pause window sliding, and finalized-turn merge_prev auto-correction",
+          "Removed content-based line-splitting heuristics in favor of pure model outputs guarded by strict head+tail source grounding and <prev> echo stripping, prioritized spoken domain terms in Context Reasoner glossaries, and upgraded CaptionTextAnimator split-carry translation snapping and large-rewrite snapping to eliminate jarring deletion sweeps"
+        ],
+        "zh-Hans": [
+          "官方 Gemini 设置新增实时字幕「翻译模型」选项（Windows 与 macOS 同步支持），可自由选择实时转录 + Gemini 3.6 Flash（画质均衡、成本直降约 8 倍）、3.8 Flash（最高 Flash 质量）、3.5 Flash-Lite（最快最低成本）或直连 Gemini Live Translate（gemini-4-live-translate）",
+          "二阶段云端 Gemini 实时字幕全面升级为结构化 CaptionLiveDelta JSON 流式协议（支持 append/replace/keep/already_target_lang、模型语义断行提交与完结回合停顿合并），结合原生 BCP-47 同语种跳过与锚定回合游标，实现低延迟实时翻译与稳态阅读焦点",
+          "离线本地实时字幕（Qwen3-ASR 1.7B + Qwen3.5-4B）升级为 GBNF 约束的 CaptionLocalLines 结构化输出，支持纯模型语义分句断行、原生同语种判定、双解码语种确认与 BPE 词元安全单调前缀预填、无回卷气息停顿滑窗，以及回合结束后的停顿断句自动合并（merge_prev）",
+          "彻底移除基于文本内容的硬编码切分算法，改用严格首尾原文锚定校验与 <prev> 回显剥离保障纯模型输出完整性，优化语境推理器优先提取口语领域术语，并改进 CaptionTextAnimator 分行译文瞬时衔接与大段改写静默切换，消除剧烈的回删动画"
+        ],
+        "zh-Hant": [
+          "官方 Gemini 設定新增即時字幕「翻譯模型」選項（Windows 與 macOS 同步支援），可自由選擇即時轉錄＋Gemini 3.6 Flash（品質均衡、成本降低約 8 倍）、3.8 Flash（最高 Flash 品質）、3.5 Flash-Lite（最快最低成本）或直連 Gemini Live Translate（gemini-4-live-translate）",
+          "二階段雲端 Gemini 即時字幕全面升級為結構化 CaptionLiveDelta JSON 串流協議（支援 append/replace/keep/already_target_lang、模型語意斷行提交與完結回合停頓合併），結合原生 BCP-47 同語種略過與錨定回合游標，兼顧低延遲即時翻譯與穩定閱讀焦點",
+          "離線本機即時字幕（Qwen3-ASR 1.7B＋Qwen3.5-4B）升級為 GBNF 約束的 CaptionLocalLines 結構化輸出，支援純模型語意分句斷行、原生同語種判定、雙解碼語種確認與 BPE 詞元安全單調前綴預填、無回捲氣息停頓滑窗，以及回合結束後的停頓斷句自動合併（merge_prev）",
+          "全面移除基於文字內容的硬編碼切分演算法，改採嚴格首尾原文錨定校驗與 <prev> 回顯剝離保障純模型輸出完整性，最佳化語境推理器優先擷取口語領域術語，並改進 CaptionTextAnimator 分行譯文即時銜接與大段改寫平順切換，消除劇烈的回刪動畫"
+        ],
+        "tr": [
+          "Resmi Gemini Ayarları'na (Windows ve macOS) seçilebilir Canlı Altyazı Çeviri Modeli seçeneği eklendi: Canlı Transkripsiyon + Gemini 3.6 Flash (~8 kat daha düşük maliyetle dengeli kalite), 3.8 Flash (en yüksek Flash kalitesi), 3.5 Flash-Lite (en hızlı ve en düşük maliyet) veya doğrudan Gemini Live Translate (gemini-4-live-translate) arasından seçim yapabilirsiniz",
+          "İki aşamalı Bulut Gemini Canlı Altyazı, yapılandırılmış CaptionLiveDelta JSON akışına (append/replace/keep/already_target_lang, anlamsal satır sonu kesinleştirme ve tamamlanan turda cümle ortası duraklama birleştirme), yerel BCP-47 aynı dil atlamaya ve kararlı okuma odağı için çapa takipli tur imleçlerine yükseltildi",
+          "Yerel Çevrimdışı Canlı Altyazı (Qwen3-ASR 1.7B + Qwen3.5-4B), saf model güdümlü anlamsal satır bölme, yerel aynı dil algılama, BPE belirteç güvenli tekdüze ön ek ön dolumlu 2-çözümleme dil doğrulaması, geri sarmasız nefes duraklaması pencere kaydırma ve tamamlanan tur merge_prev otomatik düzeltmesi ile yapılandırılmış GBNF CaptionLocalLines JSON'a yükseltildi",
+          "İçerik tabanlı satır bölme sezgisel algoritmaları kaldırılarak sıkı baş+son kaynak temellendirmesi ve <prev> yankı temizliğiyle korunan saf model çıktılarına geçildi; Bağlam Çıkarıcı sözlüklerinde konuşulan alan terimlerine öncelik verildi ve CaptionTextAnimator'daki bölünmüş çeviri anlık eşitlemesi ile büyük yeniden yazım geçişleri sayesinde sarsıcı geri silme animasyonları ortadan kaldırıldı"
+        ],
+        "ja": [
+          "公式 Gemini 設定（Windows / macOS）にライブ字幕の「翻訳モデル」選択を追加しました。ライブ文字起こし＋Gemini 3.6 Flash（品質と約 8 分の 1 の低コストを両立）、3.8 Flash（最高品質）、3.5 Flash-Lite（最速・最安）、または直接 Gemini Live Translate（gemini-4-live-translate）から選べます",
+          "2 段階クラウド Gemini ライブ字幕を構造化 CaptionLiveDelta JSON ストリーミング（append / replace / keep / already_target_lang、意味的改行コミット、確定ターン時の文途中ポーズ結合）へ刷新し、ネイティブ BCP-47 同一言語スキップとアンカー追従ターンカーソルでリアルタイム翻訳と安定した視線フォーカスを両立しました",
+          "ローカルオフラインライブ字幕（Qwen3-ASR 1.7B＋Qwen3.5-4B）を GBNF 制約の CaptionLocalLines 構造化出力へアップグレードし、純モデル駆動の意味的改行、ネイティブ同一言語判定、2 回デコード言語確定＋BPE トークン安全な単調プレフィックス事前充填、巻き戻しゼロの息継ぎスライディング、確定ターンでの merge_prev 自動補正に対応しました",
+          "テキスト内容依存の分割ヒューリスティックを廃止して厳密な先頭＋末尾ソース照合と <prev> エコー除去で純モデル出力を保護し、コンテキスト推論の用語集で発話中の専門用語を優先抽出するとともに、CaptionTextAnimator の分割時訳文スナップと大幅書き換えスナップにより激しいバックスペース削除アニメーションを解消しました"
+        ],
+        "ko": [
+          "공식 Gemini 설정(Windows 및 macOS)에 실시간 자막 '번역 모델' 선택 옵션을 추가해 실시간 전사 + Gemini 3.6 Flash(균형 잡힌 품질과 약 8배 낮은 비용), 3.8 Flash(최고 Flash 품질), 3.5 Flash-Lite(가장 빠르고 저렴), 또는 직접 Gemini Live Translate(gemini-4-live-translate) 중 원하는 방식을 고를 수 있습니다",
+          "2단계 클라우드 Gemini 실시간 자막을 구조화된 CaptionLiveDelta JSON 스트리밍(append/replace/keep/already_target_lang, 의미 단위 줄바꿈 확정, 완료 턴 문장 중간 멈춤 병합)과 네이티브 BCP-47 동일 언어 건너뛰기, 앵커 추적 턴 커서로 업그레이드해 실시간 번역과 안정적인 시선 초점을 모두 확보했습니다",
+          "로컬 오프라인 실시간 자막(Qwen3-ASR 1.7B + Qwen3.5-4B)을 GBNF 기반 CaptionLocalLines 구조화 JSON으로 고도화해 순수 모델 주도 의미 줄바꿈, 네이티브 동일 언어 감지, 2회 디코드 언어 확정 및 BPE 토큰 안전 단조 프리픽스 프리필, 되감기 없는 호흡 멈춤 윈도우 슬라이딩, 완료 턴 merge_prev 자동 보정을 지원합니다",
+          "텍스트 내용 기반 줄 분할 휴리스틱을 제거하고 엄격한 시작+끝 원문 그라운딩 검증과 <prev> 에코 제거로 순수 모델 출력을 보호했으며, 컨텍스트 추론기 용어집에서 실제 발화 전문 용어를 우선 추출하고 CaptionTextAnimator의 분할 번역 즉시 정렬 및 대규모 재작성 스냅으로 과격한 삭제 애니메이션을 없앴습니다"
+        ],
+        "es": [
+          "Se añadió un selector de Modelo de traducción para Subtítulos en vivo en la configuración oficial de Gemini (Windows y macOS), permitiendo elegir entre Transcripción en vivo + Gemini 3.6 Flash (calidad equilibrada a ~8× menor coste), 3.8 Flash (máxima calidad Flash), 3.5 Flash-Lite (más rápido y económico) o Gemini Live Translate directo (gemini-4-live-translate)",
+          "Se actualizó la pipeline en la nube de Gemini en 2 etapas a streaming JSON estructurado CaptionLiveDelta (append/replace/keep/already_target_lang, saltos de línea semánticos y fusión de pausas a mitad de frase al cerrar turno) con omisión nativa BCP-47 del mismo idioma y cursores anclados para traducir en tiempo real manteniendo un foco de lectura estable",
+          "Se actualizó Subtítulos en vivo local sin conexión (Qwen3-ASR 1.7B + Qwen3.5-4B) a JSON estructurado CaptionLocalLines con gramática GBNF, saltos de línea semánticos puramente guiados por el modelo, detección nativa del mismo idioma, confirmación de idioma en 2 decodificaciones con prellenado monótono seguro por tokens BPE, desplazamiento por pausas de respiración sin retroceso y autocorrección merge_prev al finalizar el turno",
+          "Se eliminaron las heurísticas de división basadas en el contenido en favor de salidas puras del modelo protegidas por anclaje estricto de inicio+fin y eliminación de ecos de <prev>, se priorizaron los términos técnicos hablados en el glosario contextual y se mejoró CaptionTextAnimator para ajustar limpiamente las traducciones al dividir o reescribir bloques largos sin barridos bruscos de borrado"
+        ],
+        "fr": [
+          "Ajout d'une option de sélection du Modèle de traduction pour les Sous-titres en direct dans les réglages officiels Gemini (Windows et macOS), permettant de choisir entre Transcription en direct + Gemini 3.6 Flash (qualité équilibrée pour un coût ~8× moindre), 3.8 Flash (meilleure qualité Flash), 3.5 Flash-Lite (plus rapide et économique) ou Gemini Live Translate direct (gemini-4-live-translate)",
+          "Mise à niveau des Sous-titres en direct Gemini Cloud en 2 étapes vers le flux JSON structuré CaptionLiveDelta (append/replace/keep/already_target_lang, coupures de ligne sémantiques et fusion des pauses en milieu de phrase en fin de tour) avec omission native BCP-47 de la même langue et curseurs ancrés pour une traduction temps réel au foyer de lecture stable",
+          "Mise à niveau des Sous-titres en direct hors ligne locaux (Qwen3-ASR 1.7B + Qwen3.5-4B) vers le JSON structuré CaptionLocalLines sous contrainte GBNF, avec retours à la ligne sémantiques purement pilotés par le modèle, détection native de la même langue, confirmation linguistique en 2 décodages avec pré-remplissage monotone respectant les jetons BPE, glissement de fenêtre sur pause respiratoire sans retour en arrière et autocorrection merge_prev en fin de tour",
+          "Suppression des heuristiques de découpage basées sur le contenu au profit des sorties brutes du modèle sécurisées par un ancrage strict début+fin et le filtrage des échos <prev>, priorisation des termes spécialisés parlés dans les glossaires contextuels et ajustement instantané des traductions lors des coupures et réécritures majeures dans CaptionTextAnimator afin d'éliminer les animations de suppression brusques"
+        ],
+        "de": [
+          "Auswählbares Übersetzungsmodell für Live-Untertitel in den offiziellen Gemini-Einstellungen (Windows & macOS) hinzugefügt: Wählen Sie zwischen Live-Transkription + Gemini 3.6 Flash (ausgewogene Qualität bei ~8× geringeren Kosten), 3.8 Flash (höchste Flash-Qualität), 3.5 Flash-Lite (am schnellsten & günstigsten) oder direktem Gemini Live Translate (gemini-4-live-translate)",
+          "Zweistufige Cloud-Gemini-Live-Untertitel auf strukturiertes CaptionLiveDelta-JSON-Streaming (append/replace/keep/already_target_lang, semantische Zeilenumbrüche und Pausen-Zusammenführung am Turn-Ende) mit nativem BCP-47-Überspringen derselben Sprache und verankerten Turn-Cursorn für Echtzeit-Übersetzung bei ruhigem Lesefokus umgestellt",
+          "Lokale Offline-Live-Untertitel (Qwen3-ASR 1.7B + Qwen3.5-4B) auf GBNF-strukturiertes CaptionLocalLines-JSON mit rein modellgesteuerten semantischen Zeilenumbrüchen, nativer Erkennung derselben Sprache, 2-Decode-Sprachbestätigung mit BPE-Token-sicherem monotonem Prefix-Prefill, rückspulfreiem Atempausen-Fensterwechsel und merge_prev-Autokorrektur am Turn-Ende aufgerüstet",
+          "Inhaltsbasierte Zeilenumbruch-Heuristiken entfernt und durch reine Modellausgaben mit strikter Anfang+Ende-Quellverankerung sowie <prev>-Echo-Bereinigung ersetzt, gesprochene Fachbegriffe in Kontext-Glossaren priorisiert und im CaptionTextAnimator das sofortige Einrasten von Übersetzungen bei Splits und größeren Neuformulierungen ergänzt, um heftige Rücklösch-Animationen zu vermeiden"
+        ],
+        "ru": [
+          "В официальных настройках Gemini (Windows и macOS) добавлен выбор модели перевода для «Живых субтитров»: можно выбрать Живую транскрипцию + Gemini 3.6 Flash (баланс качества и стоимости примерно в 8 раз ниже), 3.8 Flash (максимальное качество Flash), 3.5 Flash-Lite (самый быстрый и экономичный) или прямой Gemini Live Translate (gemini-4-live-translate)",
+          "Двухэтапные облачные Живые субтитры Gemini переведены на структурированный JSON-поток CaptionLiveDelta (append/replace/keep/already_target_lang, семантические переносы строк и склейка пауз в середине фразы по завершении реплики) с нативным пропуском того же языка по BCP-47 и якорными курсорами для перевода в реальном времени без скачков фокуса",
+          "Локальные офлайн Живые субтитры (Qwen3-ASR 1.7B + Qwen3.5-4B) обновлены до структурированного GBNF JSON CaptionLocalLines с чисто модельным семантическим разбиением строк, нативным определением того же языка, подтверждением языка за 2 декодирования с безопасным для BPE-токенов монотонным префикс-префиллом, скольжением окна по паузам дыхания без отката и автокоррекцией merge_prev в конце реплики",
+          "Удалены эвристики разбиения по содержимому текста в пользу чистых ответов модели со строгой проверкой привязки начала и конца к исходнику и очисткой эха <prev>; в глоссариях контекста приоритет отдан реально произносимым терминам, а в CaptionTextAnimator добавлена мгновенная синхронизация перевода при разбиении строк и крупных переписываниях для устранения резких анимаций удаления"
+        ],
+        "ar": [
+          "إضافة خيار لاختيار نموذج ترجمة الترجمة الفورية داخل إعدادات Gemini الرسمية (على Windows وmacOS)، مما يتيح التبديل بين النسخ الفوري + Gemini 3.6 Flash (جودة متوازنة بتكلفة أقل بنحو 8 أضعاف)، أو 3.8 Flash (أعلى جودة)، أو 3.5 Flash-Lite (الأسرع والأقل تكلفة)، أو Gemini Live Translate المباشر (gemini-4-live-translate)",
+          "ترقية مسار Gemini السحابي ثنائي المراحل إلى بث JSON منظم CaptionLiveDelta (أوامر append/replace/keep/already_target_lang، وتثبيت فواصل الأسطر الدلالية، ودمج التوقفات وسط الجملة عند اكتمال الدور) مع التخطي الأصلي لنفس اللغة عبر BCP-47 ومؤشرات الأدوار المثبتة لترجمة لحظية مع تركيز قراءة مستقر",
+          "ترقية الترجمة الفورية المحلية دون إنترنت (Qwen3-ASR 1.7B + Qwen3.5-4B) إلى مخرجات CaptionLocalLines JSON مقيدة بـ GBNF مع تقسيم أسطر دلالي يقوده النموذج حصراً، واكتشاف أصلي لنفس اللغة، وتأكيد اللغة عبر فكَّي تشفير مع ملء مسبق رتيب آمن لرموز BPE، وتمرير نافذة على وقفات التنفس دون تراجع، وتصحيح تلقائي merge_prev عند انتهاء الدور",
+          "إزالة خوارزميات تقسيم النص المعتمدة على المحتوى لصالح مخرجات النموذج الصافية المحمية بتحقق صارم للبداية والنهاية وتنقية تكرار <prev>، وإعطاء الأولوية لمصطلحات الحديث الفعلية في قواميس السياق، وتطوير CaptionTextAnimator لتثبيت الترجمة بسلاسة عند انقسام الأسطر أو إعادة الصياغة الكبيرة لإلغاء حركات المسح المزعجة"
+        ],
+        "pt": [
+          "Adicionada a opção de selecionar o Modelo de tradução das Legendas ao vivo nas configurações oficiais do Gemini (Windows e macOS), permitindo escolher entre Transcrição ao vivo + Gemini 3.6 Flash (qualidade equilibrada com custo ~8× menor), 3.8 Flash (maior qualidade Flash), 3.5 Flash-Lite (mais rápido e econômico) ou Gemini Live Translate direto (gemini-4-live-translate)",
+          "Pipeline em nuvem do Gemini em 2 etapas atualizada para streaming JSON estruturado CaptionLiveDelta (append/replace/keep/already_target_lang, quebras de linha semânticas e fusão de pausas no meio da frase ao finalizar turno) com omissão nativa BCP-47 do mesmo idioma e cursores ancorados para tradução em tempo real com foco de leitura estável",
+          "Legendas ao vivo locais offline (Qwen3-ASR 1.7B + Qwen3.5-4B) atualizadas para JSON estruturado CaptionLocalLines via GBNF com quebras de linha semânticas puramente guiadas pelo modelo, detecção nativa do mesmo idioma, confirmação de idioma em 2 decodificações com preenchimento monotônico seguro para tokens BPE, deslizamento de janela em pausas de respiração sem retrocesso e autocorreção merge_prev ao finalizar o turno",
+          "Removidas heurísticas de divisão baseadas em conteúdo em favor de saídas puras do modelo protegidas por ancoragem estrita de início+fim e remoção de eco de <prev>, priorizados os termos técnicos falados nos glossários de contexto e aprimorado o CaptionTextAnimator para ajustar instantaneamente a tradução em divisões e reescritas longas, eliminando animações bruscas de apagamento"
+        ],
+        "it": [
+          "Aggiunta nelle impostazioni ufficiali Gemini (Windows e macOS) la scelta del Modello di traduzione per i Sottotitoli live: Trascrizione live + Gemini 3.6 Flash (qualità bilanciata a costi ~8× inferiori), 3.8 Flash (massima qualità Flash), 3.5 Flash-Lite (più veloce ed economico) oppure Gemini Live Translate diretto (gemini-4-live-translate)",
+          "Aggiornata la pipeline cloud Gemini a 2 fasi allo streaming JSON strutturato CaptionLiveDelta (append/replace/keep/already_target_lang, interruzioni di riga semantiche e unione delle pause a metà frase a fine turno) con salto nativo BCP-47 della stessa lingua e cursori ancorati per traduzioni in tempo reale con focus di lettura stabile",
+          "Aggiornati i Sottotitoli live locali offline (Qwen3-ASR 1.7B + Qwen3.5-4B) al formato JSON strutturato CaptionLocalLines con grammatica GBNF, a capo semantici guidati esclusivamente dal modello, rilevamento nativo della stessa lingua, conferma linguistica a 2 decodifiche con precompilazione monotonica sicura per i token BPE, scorrimento della finestra sulle pause respiratorie senza riavvolgimenti e autocorrezione merge_prev a fine turno",
+          "Rimosse le euristiche di suddivisione basate sul contenuto a favore di output puri del modello protetti da ancoraggio rigoroso inizio+fine e rimozione degli echi di <prev>, data priorità ai termini specialistici pronunciati nei glossari contestuali e migliorato CaptionTextAnimator per allineare istantaneamente le traduzioni durante divisioni e riscritture ampie eliminando brusche animazioni di cancellazione"
+        ]
+      }
+    },
+    {
       "version": "1.4.0",
       "date": "2026-12-20",
       "highlights": {
