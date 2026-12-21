@@ -120,7 +120,8 @@ std::string buildGeminiLiveSetupJson(const std::string& modelName,
                                      bool minimalSetup,
                                      const std::string& resumptionHandle = {},
                                      const std::string& promptHint = {},
-                                     const std::vector<std::string>& languageCodes = {});
+                                     const std::vector<std::string>& languageCodes = {},
+                                     bool manualActivityDetection = false);
 std::string buildGeminiLiveTranslateSetupJson(const std::string& modelName,
                                               const std::string& targetLanguageCode,
                                               bool minimalSetup,
@@ -129,6 +130,8 @@ std::string buildGeminiLiveTranslateSetupJson(const std::string& modelName,
                                               const std::string& glossaryHint = {});
 std::string buildGeminiLiveAudioChunkJson(const int16_t* pcm16Mono16k, size_t sampleCount);
 std::string buildGeminiLiveAudioStreamEndJson();
+std::string buildGeminiLiveActivityStartJson();
+std::string buildGeminiLiveActivityEndJson();
 bool parseGeminiLiveServerMessage(const std::string& jsonText, GeminiLiveServerEvent& out);
 
 std::string buildOpenAiRealtimeSetupJson(const std::string& modelName,
@@ -223,6 +226,7 @@ private:
                          const std::shared_ptr<WsConnState>& connState,
                          int setupTier,
                          const std::string& resumptionHandle,
+                         bool manualActivityDetection,
                          std::string& outModelName,
                          GeminiLiveWireMode& outWireMode,
                          bool& outUseManualCommit,

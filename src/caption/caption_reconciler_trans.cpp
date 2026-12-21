@@ -252,25 +252,28 @@ bool areCommittedLinesGroundedInSource(const std::string& sourceText,
 
         size_t headPos = srcNorm.find(headAnchor, searchFromByte);
         size_t headOffsetCps = 0;
-        if (headPos == std::string::npos && lnCps >= 20u) {
+        if (headPos == std::string::npos && lnCps >= 16u) {
             // Allow a small 1-word ASR repair at the very start of the line via secondary head anchor.
-            const size_t altEnd = (lnCps > 20u) ? cpBytes[20u] : ln.size();
-            const std::string headAnchor2 = ln.substr(cpBytes[10u], altEnd - cpBytes[10u]);
-            headPos = srcNorm.find(headAnchor2, searchFromByte);
-            if (headPos != std::string::npos) headOffsetCps = 10u;
+            const size_t altStart = (lnCps >= 20u) ? 10u : (lnCps - 10u);
+            const size_t altEnd = std::min<size_t>(lnCps, altStart + 10u);
+            const size_t altEndByte = (altEnd < lnCps) ? cpBytes[altEnd] : ln.size();
+            headPos = srcNorm.find(ln.substr(cpBytes[altStart], altEndByte - cpBytes[altStart]), searchFromByte);
+            if (headPos != std::string::npos) headOffsetCps = altStart;
         }
 
         size_t tailPos = (headPos != std::string::npos) ? srcNorm.find(tailAnchor, headPos) : std::string::npos;
         size_t tailEndByte = (tailPos != std::string::npos) ? (tailPos + tailAnchor.size()) : std::string::npos;
         size_t tailExtraCps = 0;
-        if (tailPos == std::string::npos && headPos != std::string::npos && lnCps >= 20u) {
+        if (tailPos == std::string::npos && headPos != std::string::npos && lnCps >= 16u) {
             // Allow a small 1-word ASR repair at the very end of the line via secondary tail anchor.
-            const std::string tailAnchor2 = ln.substr(cpBytes[lnCps - 20u], cpBytes[lnCps - 10u] - cpBytes[lnCps - 20u]);
+            const size_t altEnd = (lnCps >= 20u) ? (lnCps - 10u) : 10u;
+            const size_t altStart = altEnd - 10u;
+            const std::string tailAnchor2 = ln.substr(cpBytes[altStart], cpBytes[altEnd] - cpBytes[altStart]);
             const size_t t2 = srcNorm.find(tailAnchor2, headPos);
             if (t2 != std::string::npos) {
                 tailPos = t2;
                 tailEndByte = t2 + tailAnchor2.size();
-                tailExtraCps = 10u;
+                tailExtraCps = lnCps - altEnd;
             }
         }
 
@@ -420,6 +423,37 @@ std::string CaptionReconciler::buildAsrContinuationPrompt(size_t maxBytes,
     return joined;
 }
 
+namespace {
+
+// Never chop off the right end mid-sentence (which creates a dangling fragment tempting LLMs
+// to complete `<ctx>`!): keep the clean UTF-8 tail ending naturally at the sentence end instead.
+std::string clipContextBulletTail(const std::string& line, size_t maxBytes) {
+    const std::string body = line.size() > 2u ? line.substr(2u) : line;
+    const size_t budget = (maxBytes > 2u) ? (maxBytes - 2u) : maxBytes;
+    if (body.size() <= budget) return truncateUtf8Bytes(line, maxBytes);
+    size_t start = body.size() - budget;
+    while (start < body.size() && (static_cast<unsigned char>(body[start]) & 0xC0u) == 0x80u) ++start;
+    if (start > 0 && start < body.size() && static_cast<unsigned char>(body[start]) < 0x80u && body[start] != ' ') {
+        const size_t sp = body.find(' ', start);
+        if (sp != std::string::npos && sp + 1u < body.size() && (body.size() - (sp + 1u)) >= 16u) start = sp + 1u;
+    }
+    return "- " + trimAscii(body.substr(start));
+}
+
+std::string joinReversedContextLines(std::vector<std::string>& lines, size_t usedBytes) {
+    if (lines.empty()) return {};
+    std::reverse(lines.begin(), lines.end());
+    std::string out;
+    out.reserve(usedBytes);
+    for (size_t i = 0; i < lines.size(); ++i) {
+        if (i > 0) out.push_back('\n');
+        out += lines[i];
+    }
+    return out;
+}
+
+} // namespace
+
 std::string CaptionReconciler::buildPriorDialogueContext(uint64_t excludeSegId,
                                                          size_t maxTurns,
                                                          size_t maxBytes,
@@ -448,37 +482,12 @@ std::string CaptionReconciler::buildPriorDialogueContext(uint64_t excludeSegId,
         }
         if (usedBytes + line.size() + 1 > maxBytes) {
             if (!lines.empty()) break;
-            // Never chop off the right end mid-sentence (which creates a dangling fragment tempting LLMs
-            // to complete `<ctx>`!): keep the clean UTF-8 tail ending naturally at the sentence end instead.
-            const std::string body = line.size() > 2u ? line.substr(2u) : line;
-            const size_t budget = (maxBytes > 2u) ? (maxBytes - 2u) : maxBytes;
-            if (body.size() > budget) {
-                size_t start = body.size() - budget;
-                while (start < body.size() && (static_cast<unsigned char>(body[start]) & 0xC0u) == 0x80u) ++start;
-                if (start > 0 && start < body.size() && static_cast<unsigned char>(body[start]) < 0x80u && body[start] != ' ') {
-                    const size_t sp = body.find(' ', start);
-                    if (sp != std::string::npos && sp + 1u < body.size() && (body.size() - (sp + 1u)) >= 16u) {
-                        start = sp + 1u;
-                    }
-                }
-                line = "- " + trimAscii(body.substr(start));
-            } else {
-                line = truncateUtf8Bytes(line, maxBytes);
-            }
+            line = clipContextBulletTail(line, maxBytes);
         }
         usedBytes += line.size() + 1;
         lines.push_back(std::move(line));
     }
-    if (lines.empty()) return {};
-    std::reverse(lines.begin(), lines.end());
-
-    std::string out;
-    out.reserve(usedBytes);
-    for (size_t i = 0; i < lines.size(); ++i) {
-        if (i > 0) out.push_back('\n');
-        out += lines[i];
-    }
-    return out;
+    return joinReversedContextLines(lines, usedBytes);
 }
 
 std::vector<CaptionCommittedLine> CaptionReconciler::collectRecentFinalizedPairs(uint64_t excludeSegId,
@@ -512,37 +521,12 @@ std::string CaptionReconciler::buildContextReasonerTranscript(size_t maxTurns,
         std::string line = "- " + it->original;
         if (usedBytes + line.size() + 1 > maxBytes) {
             if (!lines.empty()) break;
-            // Never chop off the right end mid-sentence (which creates a dangling fragment tempting LLMs
-            // to complete `<ctx>`!): keep the clean UTF-8 tail ending naturally at the sentence end instead.
-            const std::string body = line.size() > 2u ? line.substr(2u) : line;
-            const size_t budget = (maxBytes > 2u) ? (maxBytes - 2u) : maxBytes;
-            if (body.size() > budget) {
-                size_t start = body.size() - budget;
-                while (start < body.size() && (static_cast<unsigned char>(body[start]) & 0xC0u) == 0x80u) ++start;
-                if (start > 0 && start < body.size() && static_cast<unsigned char>(body[start]) < 0x80u && body[start] != ' ') {
-                    const size_t sp = body.find(' ', start);
-                    if (sp != std::string::npos && sp + 1u < body.size() && (body.size() - (sp + 1u)) >= 16u) {
-                        start = sp + 1u;
-                    }
-                }
-                line = "- " + trimAscii(body.substr(start));
-            } else {
-                line = truncateUtf8Bytes(line, maxBytes);
-            }
+            line = clipContextBulletTail(line, maxBytes);
         }
         usedBytes += line.size() + 1;
         lines.push_back(std::move(line));
     }
-    if (lines.empty()) return {};
-    std::reverse(lines.begin(), lines.end());
-
-    std::string out;
-    out.reserve(usedBytes);
-    for (size_t i = 0; i < lines.size(); ++i) {
-        if (i > 0) out.push_back('\n');
-        out += lines[i];
-    }
-    return out;
+    return joinReversedContextLines(lines, usedBytes);
 }
 
 namespace {
@@ -621,7 +605,7 @@ bool parseCaptionLiveDeltaJson(const std::string& raw,
         return sanitizeCaptionTranscript(a + " " + b, /*streamingPartial=*/false);
     };
 
-    std::vector<std::string> bareCompStrings;
+    std::vector<std::string> bareRawStrings;
     const JsonValue* compArr = (obj.has("completed") && obj.get("completed").isArray()) ? &obj.get("completed")
         : ((obj.has("c") && obj.get("c").isArray()) ? &obj.get("c") : nullptr);
     if (compArr) {
@@ -634,7 +618,7 @@ bool parseCaptionLiveDeltaJson(const std::string& raw,
                 o = sanitizeCaptionTranscript(item.asArray()[0].asString(), /*streamingPartial=*/false);
                 t = sanitizeCaptionTranscript(item.asArray()[1].asString(), /*streamingPartial=*/false, /*isTranslation=*/true);
             } else if (item.isString()) {
-                bareCompStrings.push_back(sanitizeCaptionTranscript(item.asString(), /*streamingPartial=*/false, /*isTranslation=*/true));
+                bareRawStrings.push_back(item.asString());
             }
             if (!o.empty()) {
                 out.completed.push_back(CaptionCommittedLine{ std::move(o), std::move(t) });
@@ -642,7 +626,34 @@ bool parseCaptionLiveDeltaJson(const std::string& raw,
         }
     }
 
-    if (!bareCompStrings.empty()) {
+    // Recover flattened `["o1","t1","o2","t2",...]` arrays (omitted inner brackets) whenever the
+    // even-indexed strings ground cleanly in `fallbackOrig` (or `<prev> + Current` when `p=1`).
+    if (out.completed.empty() && bareRawStrings.size() >= 2u && (bareRawStrings.size() % 2u == 0u)) {
+        std::vector<CaptionCommittedLine> pairs;
+        pairs.reserve(bareRawStrings.size() / 2u);
+        bool allOrigOk = true;
+        for (size_t i = 0; i < bareRawStrings.size(); i += 2u) {
+            std::string o = sanitizeCaptionTranscript(bareRawStrings[i], /*streamingPartial=*/false);
+            std::string t = sanitizeCaptionTranscript(bareRawStrings[i + 1u], /*streamingPartial=*/false, /*isTranslation=*/true);
+            if (o.empty()) { allOrigOk = false; break; }
+            pairs.push_back(CaptionCommittedLine{ std::move(o), std::move(t) });
+        }
+        const bool flatPairsGrounded = allOrigOk && (
+            areCommittedLinesGroundedInSource(fallbackOrig, pairs) ||
+            (out.mergePrev && !fallbackPrevOrig.empty() &&
+             areCommittedLinesGroundedInSource(joinPrevAndCur(fallbackPrevOrig, fallbackOrig), pairs)));
+        if (flatPairsGrounded) {
+            out.completed = std::move(pairs);
+            bareRawStrings.clear();
+        }
+    }
+
+    if (!bareRawStrings.empty()) {
+        std::vector<std::string> bareCompStrings;
+        bareCompStrings.reserve(bareRawStrings.size());
+        for (const auto& rawStr : bareRawStrings) {
+            bareCompStrings.push_back(sanitizeCaptionTranscript(rawStr, /*streamingPartial=*/false, /*isTranslation=*/true));
+        }
         auto joinTrans = [](const std::vector<std::string>& parts, const std::string& tail) {
             std::string acc;
             auto appendPart = [&](const std::string& p) {
@@ -677,14 +688,14 @@ bool parseCaptionLiveDeltaJson(const std::string& raw,
     if (out.mergePrev && !fallbackPrevOrig.empty()) {
         if (!out.completed.empty()) {
             // Compact Helium multi-line `p:1` emits `Current speech`'s span in `c[0][0]` without echoing `<prev>`:
-            // auto-prepend `<prev>` whenever `c[0].orig` begins with `Current speech` instead of `<prev>`.
+            // auto-prepend `<prev>` whenever `c[0].orig` grounds in `Current speech` instead of starting with `<prev>`.
             const std::string nPrev = normalizeCaptionCompareKey(fallbackPrevOrig);
-            const std::string nCur = normalizeCaptionCompareKey(fallbackOrig);
             const std::string nL0 = normalizeCaptionCompareKey(out.completed[0].orig);
             const size_t pLen = std::min<size_t>(nPrev.size(), 16u);
-            const size_t cLen = std::min<size_t>({ nCur.size(), nL0.size(), 12u });
-            const bool hasPrev = !nPrev.empty() && nL0.size() >= pLen && nL0.compare(0, pLen, nPrev, 0, pLen) == 0;
-            const bool hasCur = cLen > 0 && nL0.compare(0, cLen, nCur, 0, cLen) == 0;
+            const bool hasPrev = !nPrev.empty() && nL0.size() >= pLen &&
+                                 nL0.compare(0, pLen, nPrev, 0, pLen) == 0;
+            const bool hasCur = !fallbackOrig.empty() &&
+                                areCommittedLinesGroundedInSource(fallbackOrig, { out.completed[0] });
             if (!hasPrev && hasCur) out.completed[0].orig = joinPrevAndCur(fallbackPrevOrig, out.completed[0].orig);
         } else if (opNorm == "replace" && !cleanLiveText.empty() && !fallbackOrig.empty()) {
             // Live mid-sentence fold (`{"p":1,"op":"r","t":"..."}`): promote to single merged line so
@@ -698,11 +709,9 @@ bool parseCaptionLiveDeltaJson(const std::string& raw,
     out.liveOp = std::move(opNorm);
     if (out.liveOp != "append" && out.liveOp != "replace" && out.liveOp != "keep" && out.liveOp != "already_target_lang") {
         if (out.completed.empty()) {
-            if (obj.asObject().empty()) {
-                out.liveOp = "keep";
-                return true;
-            }
-            return false;
+            if (!obj.asObject().empty()) return false;
+            out.liveOp = "keep";
+            return true;
         }
         out.liveOp = "keep";
     }
@@ -710,38 +719,42 @@ bool parseCaptionLiveDeltaJson(const std::string& raw,
     return true;
 }
 
+namespace {
+
+size_t findJsonKeyValueStart(const std::string& raw, size_t start, const char* key) {
+    const size_t kp = raw.find(key, start);
+    if (kp == std::string::npos) return std::string::npos;
+    size_t p = raw.find(':', kp + std::strlen(key));
+    if (p == std::string::npos) return std::string::npos;
+    ++p;
+    while (p < raw.size() && (raw[p] == ' ' || raw[p] == '\t' || raw[p] == '\r' || raw[p] == '\n')) ++p;
+    return p;
+}
+
+} // namespace
+
 bool tryExtractCaptionLiveDeltaPartial(const std::string& raw, std::string& outOp, std::string& outText) {
     outOp.clear();
     outText.clear();
     // Hold SSE partials whenever `merge_prev`/`p` is active or `completed`/`c` is non-empty.
     auto checkNotActiveMerge = [&](const char* key) -> bool {
-        const size_t pos = raw.find(key);
-        if (pos == std::string::npos) return true;
-        size_t p = raw.find(':', pos + std::strlen(key));
-        if (p == std::string::npos) return false;
-        ++p;
-        while (p < raw.size() && (raw[p] == ' ' || raw[p] == '\t' || raw[p] == '\r' || raw[p] == '\n')) ++p;
-        return raw.compare(p, 5, "false") == 0 || (p < raw.size() && raw[p] == '0');
+        if (raw.find(key) == std::string::npos) return true;
+        const size_t p = findJsonKeyValueStart(raw, 0, key);
+        return p != std::string::npos && (raw.compare(p, 5, "false") == 0 || (p < raw.size() && raw[p] == '0'));
     };
     if (!checkNotActiveMerge("\"merge_prev\"") || !checkNotActiveMerge("\"p\"")) return false;
     auto checkEmptyArrayIfPresent = [&](const char* key) -> bool {
-        const size_t pos = raw.find(key);
-        if (pos == std::string::npos) return true;
-        const size_t lb = raw.find('[', pos + std::strlen(key));
-        if (lb == std::string::npos) return false;
-        size_t p = lb + 1;
+        if (raw.find(key) == std::string::npos) return true;
+        size_t p = findJsonKeyValueStart(raw, 0, key);
+        if (p == std::string::npos || p >= raw.size() || raw[p] != '[') return false;
+        ++p;
         while (p < raw.size() && (raw[p] == ' ' || raw[p] == '\t' || raw[p] == '\r' || raw[p] == '\n')) ++p;
         return p < raw.size() && raw[p] == ']';
     };
     if (!checkEmptyArrayIfPresent("\"completed\"") || !checkEmptyArrayIfPresent("\"c\"")) return false;
     auto findFieldQuote = [&](const char* key) -> size_t {
-        const size_t kp = raw.find(key);
-        if (kp == std::string::npos) return std::string::npos;
-        size_t p = raw.find(':', kp + std::strlen(key));
-        if (p == std::string::npos) return std::string::npos;
-        ++p;
-        while (p < raw.size() && (raw[p] == ' ' || raw[p] == '\t' || raw[p] == '\r' || raw[p] == '\n')) ++p;
-        return (p < raw.size() && raw[p] == '"') ? p : std::string::npos;
+        const size_t p = findJsonKeyValueStart(raw, 0, key);
+        return (p != std::string::npos && p < raw.size() && raw[p] == '"') ? p : std::string::npos;
     };
     size_t opQ = findFieldQuote("\"live_op\"");
     if (opQ == std::string::npos) opQ = findFieldQuote("\"op\"");
@@ -779,9 +792,7 @@ bool parseCaptionLocalLinesJson(const std::string& raw, CaptionLocalLinesParsed&
             if (!item.isObject()) continue;
             const std::string o = sanitizeCaptionTranscript(item.get("o").asString(), /*streamingPartial=*/false);
             const std::string t = sanitizeCaptionTranscript(item.get("t").asString(), /*streamingPartial=*/false, /*isTranslation=*/true);
-            if (!o.empty() && !t.empty()) {
-                out.lines.push_back(CaptionCommittedLine{ o, t });
-            }
+            if (!o.empty() && !t.empty()) out.lines.push_back(CaptionCommittedLine{ o, t });
         }
     }
     return out.sameLang || !out.lines.empty();
@@ -793,13 +804,9 @@ bool tryExtractCaptionLocalLinesPartial(const std::string& raw,
     outPartialTrans.clear();
     // Hold if `same_lang` or `merge_prev` is not explicitly `false` yet
     auto requireJsonFieldFalse = [&](const char* key) -> bool {
-        const size_t pos = raw.find(key);
-        if (pos == std::string::npos) return true;
-        size_t p = raw.find(':', pos + std::strlen(key));
-        if (p == std::string::npos) return false;
-        ++p;
-        while (p < raw.size() && (raw[p] == ' ' || raw[p] == '\t' || raw[p] == '\r' || raw[p] == '\n')) ++p;
-        return raw.compare(p, 5, "false") == 0;
+        if (raw.find(key) == std::string::npos) return true;
+        const size_t p = findJsonKeyValueStart(raw, 0, key);
+        return p != std::string::npos && raw.compare(p, 5, "false") == 0;
     };
     if (!requireJsonFieldFalse("\"same_lang\"") || !requireJsonFieldFalse("\"merge_prev\"")) return false;
     const size_t linesPos = raw.find("\"lines\"");
@@ -810,13 +817,8 @@ bool tryExtractCaptionLocalLinesPartial(const std::string& raw,
     if (obj1 == std::string::npos) return false;
 
     auto findKeyQuoteFrom = [&](size_t start, const char* key) -> size_t {
-        const size_t kp = raw.find(key, start);
-        if (kp == std::string::npos) return std::string::npos;
-        size_t p = raw.find(':', kp + std::strlen(key));
-        if (p == std::string::npos) return std::string::npos;
-        ++p;
-        while (p < raw.size() && (raw[p] == ' ' || raw[p] == '\t' || raw[p] == '\r' || raw[p] == '\n')) ++p;
-        return (p < raw.size() && raw[p] == '"') ? p : std::string::npos;
+        const size_t p = findJsonKeyValueStart(raw, start, key);
+        return (p != std::string::npos && p < raw.size() && raw[p] == '"') ? p : std::string::npos;
     };
 
     const size_t oQ = findKeyQuoteFrom(obj1 + 1, "\"o\"");
@@ -1012,8 +1014,8 @@ std::string buildGeminiLiveDeltaSystemPrompt(const std::string& destLang, const 
 
 std::string buildGeminiHeliumDeltaSystemPrompt(const std::string& destLang, const std::string& sceneContextBlock) {
     std::string prompt = "Live subtitle segmenter & translator to " + destLang + ". Output ONLY single-line minified JSON (no markdown, omit default/empty keys):\n"
-        "Keys: \"p\":1 (ONLY when <prev> was cut mid-clause AND Current speech completes it—translate <prev>+completing clause together; omit if false and NEVER repeat <prev>); "
-        "\"c\":[...] (completed subtitle lines: on status=live ALWAYS use [\"orig_span\",\"<translation>\"] with exact source span from Current speech—NEVER a bare string; on status=final use plain string \"<translation>\" ONLY when ONE line covers 100% of Current speech [or <prev>+Current if p=1], else [\"orig_span\",\"<translation>\"]; use \"\" as translation if already " + destLang + "); "
+        "Keys: \"p\":1 (ONLY when <prev> was cut mid-clause AND Current speech completes it; c[0]'s translation MUST cover ALL of <prev>+completing clause, never tail-only; omit if false and NEVER repeat <prev>); "
+        "\"c\":[...] (completed lines: on status=live ALWAYS 2D pairs [[\"orig_span\",\"<trans>\"],...] using Current speech spans; on status=final use [\"<trans>\"] ONLY when 1 line covers 100% of speech [or <prev>+Current if p=1], else 2D pairs [[\"o1\",\"<t1>\"],[\"o2\",\"<t2>\"]]\xE2\x80\x94never flat; use \"\" if already " + destLang + "); "
         "\"op\":\"a\"|\"r\"|\"k\"|\"s\" & \"t\":\"...\" (for status=live unfinished tail after c: \"a\"=append ONLY new " + destLang + " suffix after Already-on-screen when c is empty & no p; \"r\"=replace tail translation; \"k\"=keep Already-on-screen unchanged; \"s\"=tail already " + destLang + "; omit op/t ONLY on status=final).\n"
         "Rules: on status=live, commit any finished leading sentence or dialogue turn to c as soon as more speech follows (NEVER commit incomplete clauses, trailing particles, or comma fragments) so the live tail stays short and snappy, and prefer \"op\":\"a\" whenever cleanly extending Already-on-screen. On status=final, put ALL speech into c (if already " + destLang + ", output {\"op\":\"s\"}). Natural pure " + destLang + "; fix obvious ASR homophones using <scene>; never echo <ctx>/<scene>.";
     if (!sceneContextBlock.empty()) {

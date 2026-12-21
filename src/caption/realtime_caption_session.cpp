@@ -259,13 +259,19 @@ void RealtimeCaptionSession::pushPcm16(const int16_t* samples, size_t count) {
                 sumSq += f * f;
             }
             const float rms = static_cast<float>(std::sqrt(sumSq / static_cast<double>(chunk.size())));
-            const float thresh = std::clamp(noiseFloorRms_ * (streamAwake_ ? 1.65f : 2.0f), 0.0018f, 0.016f);
-            const bool audible = (peak >= 90 && rms >= thresh);
+            // Cloud server-VAD streams already run neural VAD and hear cleanly down to -64 dBFS: keep
+            // the client wake/sleep floor low so quiet or BGM-backed videos are never muted locally!
+            const float minThresh = oaiManual ? 0.0018f : 0.0007f;
+            const float maxThresh = oaiManual ? 0.016f  : 0.0038f;
+            const float maxFloor  = oaiManual ? 0.008f  : 0.0020f;
+            const int32_t minPeak = oaiManual ? 90      : 36;
+            const float thresh = std::clamp(noiseFloorRms_ * (streamAwake_ ? 1.65f : 2.0f), minThresh, maxThresh);
+            const bool audible = (peak >= minPeak && rms >= thresh);
 
             if (!audible && !streamAwake_) {
-                noiseFloorRms_ = std::clamp(noiseFloorRms_ * 0.94f + rms * 0.06f, 0.0008f, 0.008f);
+                noiseFloorRms_ = std::clamp(noiseFloorRms_ * 0.94f + rms * 0.06f, 0.0004f, maxFloor);
             } else if (streamAwake_ && rms < noiseFloorRms_ * 1.15f) {
-                noiseFloorRms_ = std::clamp(noiseFloorRms_ * 0.96f + rms * 0.04f, 0.0008f, 0.008f);
+                noiseFloorRms_ = std::clamp(noiseFloorRms_ * 0.96f + rms * 0.04f, 0.0004f, maxFloor);
             }
 
             if (audible) {

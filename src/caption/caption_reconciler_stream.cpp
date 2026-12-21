@@ -483,11 +483,25 @@ bool CaptionReconciler::applyModelMergePrevAndLive(uint64_t segId,
     const std::string normPrev = normalizeCaptionCompareKey(prevIt->original);
     if (normPrev.empty() || normPrev != normalizeCaptionCompareKey(expectedPrevOrig)) return false;
 
-    // Structural grounding guard: line 0 must begin with `<prev>` and extend beyond it, AND every
-    // committed line must actually ground inside `expectedPrevOrig + sentSpeechOrig` (blocks `<ctx>` echo!).
+    // Structural grounding guard: line 0 must begin with `<prev>` (allowing a 1-word filler trim when
+    // grounded in `sentCombined`) and extend beyond it, AND every committed line must ground inside
+    // `expectedPrevOrig + sentSpeechOrig` (blocking `<ctx>` echo), AND a tail-only translation must
+    // never overwrite a much longer existing `<prev>` translation!
     const std::string normL0 = normalizeCaptionCompareKey(mergedAndCommitted[0].orig);
     const size_t checkLen = std::min<size_t>(normPrev.size(), 16u);
-    if (normL0.size() <= normPrev.size() || normL0.compare(0, checkLen, normPrev, 0, checkLen) != 0) {
+    size_t headCut = std::min<size_t>(normL0.size(), 12u);
+    while (headCut > 0 && headCut < normL0.size() && (static_cast<unsigned char>(normL0[headCut]) & 0xC0u) == 0x80u) {
+        --headCut;
+    }
+    const bool startsAtPrev = normL0.size() >= checkLen && (
+        normL0.compare(0, checkLen, normPrev, 0, checkLen) == 0 ||
+        (normPrev.size() >= 20u && headCut >= 6u && normPrev.find(normL0.substr(0, headCut)) <= 12u));
+    if (normL0.size() <= normPrev.size() || !startsAtPrev) {
+        return false;
+    }
+    const size_t prevTransCps = countUtf8Codepoints(normalizeCaptionCompareKey(prevIt->translation));
+    const size_t newTransCps = countUtf8Codepoints(normalizeCaptionCompareKey(mergedAndCommitted[0].trans));
+    if (prevTransCps >= 16u && newTransCps > 0 && newTransCps * 2u < prevTransCps) {
         return false;
     }
 

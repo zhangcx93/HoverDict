@@ -329,22 +329,37 @@ void CaptionOrchestrator::configureTranslationPoolLocked() {
                 changed = reconciler_.applyModelMergePrevAndLive(
                     segId, prevMergeSegId, prevMergeOrig, sentFullOrig, completed, liveTrans, liveSameLang,
                     isFinalJob, platform::monotonicMs(), newLiveId, newLiveOrig, foldedIntoPrev);
+                if (!changed) {
+                    logWarn("LiveCaption [MergePrev] rejected seg=" + std::to_string(segId) +
+                            " -> prev=" + std::to_string(prevMergeSegId) +
+                            (isFinalJob ? " (final)" : " (live)"));
+                }
             }
             if (!changed && !mergePrev) {
                 changed = reconciler_.applyModelCommittedSplitAndLive(
                     segId, completed, liveTrans, liveSameLang, isFinalJob,
                     platform::monotonicMs(), newLiveId, newLiveOrig);
+                if (!changed) {
+                    logWarn("LiveCaption [Split] rejected seg=" + std::to_string(segId) +
+                            (isFinalJob ? " (final)" : " (live)"));
+                }
             }
             if (!changed && isFinalJob) {
                 reconciler_.markSegmentTranslationDone(segId);
                 changed = true;
             }
-            if (newLiveId != segId) specGate_.erase(segId);
+            if (newLiveId != segId || (changed && mergePrev && prevMergeSegId != 0 && !foldedIntoPrev)) {
+                specGate_.erase(segId);
+            }
             if (foldedIntoPrev && prevMergeSegId != 0) specGate_.erase(prevMergeSegId);
         }
         if (changed) {
             if (newLiveId != segId) {
                 translationPool_.cancelSegment(sessGen, segId, /*markFinal=*/true);
+            } else if (mergePrev && prevMergeSegId != 0 && !foldedIntoPrev) {
+                // Split-boundary reflow kept `segId` with shortened `remTail`: cancel any already-queued
+                // pre-merge speculative job carrying stale `<prev>` and pre-split speech.
+                translationPool_.cancelSegment(sessGen, segId, /*markFinal=*/false);
             }
             // Seed live tail delta cache with exact speech already translated so any words arriving
             // during HTTP flight still update cleanly without duplicating or dropping text.

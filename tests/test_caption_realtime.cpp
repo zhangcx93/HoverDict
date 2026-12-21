@@ -5962,9 +5962,9 @@ void testRealtimeStreamingCaptionPipeline() {
             // C4) Helium live-split bare-string cursor protection, empty `{}` keep handling,
             //     and speculative-cancel anti-starvation on disfluent ASR edits!
             {
-                // 1. Prompt explicitly forbids bare strings on `status=live`
+                // 1. Prompt explicitly enforces 2D nested pairs on `status=live`
                 const std::string hSys = buildGeminiHeliumDeltaSystemPrompt("Simplified Chinese", {});
-                EXPECT_TRUE(hSys.find("on status=live ALWAYS use [\"orig_span\",\"<translation>\"]") != std::string::npos);
+                EXPECT_TRUE(hSys.find("on status=live ALWAYS 2D pairs [[\"orig_span\",\"<trans>\"],...]") != std::string::npos);
 
                 // 2. Bare-string `"c"` alongside live tail `op="r","t":"..."` MUST NOT corrupt `completed` / turn cursor!
                 CaptionLiveDeltaParsed dBareLive;
@@ -6256,6 +6256,234 @@ void testRealtimeStreamingCaptionPipeline() {
                     EXPECT_TRUE(wRec.segments()[0].original.find("Hey guys") != std::string::npos);
                     EXPECT_TRUE(wRec.segments()[1].original.find("Overwatch 2") != std::string::npos);
                     EXPECT_EQ(wRec.segments()[2].original, std::string("It is an FPS team shooter."));
+                }
+            }
+
+            // Flattened `"c":["o1","t1","o2","t2"]` pair recovery & `merge_prev` resilience regressions
+            {
+                const std::string prev66 =
+                    "Uh it's been sort of a constant inspiration for me, going back to convolutional nets, "
+                    "which obviously are inspired by in 62.";
+                const std::string cur67 =
+                    "and Wiesel in '62. Um so, you know, how how do we get machines to kind of uh acquire "
+                    "common sense and learn uh mostly in sort of a self-supervised manner like uh like humans?";
+
+                // 1. Flattened 4-string array on final: MUST recover 2 separate [orig, trans] pairs with ZERO source text in `.trans`
+                CaptionLiveDeltaParsed flat4;
+                const std::string flat4Json =
+                    "{\"c\":[\"and Wiesel in '62.\",\"\xE4\xBB\xA5\xE5\x8F\x8A""1962\xE5\xB9\xB4\xE7\x9A\x84\xE5\xA8\x81\xE5\xA1\x9E\xE5\xB0\x94\xE7\x9A\x84\xE5\x90\xAF\xE5\x8F\x91\xE3\x80\x82\","
+                    "\"Um so, you know, how how do we get machines to kind of uh acquire common sense and learn uh mostly in sort of a self-supervised manner like uh like humans?\","
+                    "\"\xE5\x97\xAF\xEF\xBC\x8C\xE6\x89\x80\xE4\xBB\xA5\xEF\xBC\x8C\xE4\xBD\xA0\xE7\x9F\xA5\xE9\x81\x93\xEF\xBC\x8C\xE6\x88\x91\xE4\xBB\xAC\xE5\xA6\x82\xE4\xBD\x95\xE8\xAE\xA9\xE6\x9C\xBA\xE5\x99\xA8\xE8\x8E\xB7\xE5\xBE\x97\xE5\xB8\xB8\xE8\xAF\x86\xEF\xBC\x9F\"]}";
+                EXPECT_TRUE(parseCaptionLiveDeltaJson(flat4Json, flat4, cur67));
+                EXPECT_EQ(flat4.completed.size(), static_cast<size_t>(2));
+                if (flat4.completed.size() == 2) {
+                    EXPECT_EQ(flat4.completed[0].orig, std::string("and Wiesel in '62."));
+                    EXPECT_TRUE(flat4.completed[0].trans.find("Wiesel") == std::string::npos);
+                    EXPECT_EQ(flat4.completed[0].trans, std::string("\xE4\xBB\xA5\xE5\x8F\x8A""1962\xE5\xB9\xB4\xE7\x9A\x84\xE5\xA8\x81\xE5\xA1\x9E\xE5\xB0\x94\xE7\x9A\x84\xE5\x90\xAF\xE5\x8F\x91\xE3\x80\x82"));
+                    EXPECT_TRUE(flat4.completed[1].orig.find("like humans?") != std::string::npos);
+                    EXPECT_TRUE(flat4.completed[1].trans.find("humans") == std::string::npos);
+                }
+
+                // 2. Flattened 2-string pair on live with active tail: recovers 1 committed line + clean live replace tail
+                CaptionLiveDeltaParsed flatLive;
+                EXPECT_TRUE(parseCaptionLiveDeltaJson(
+                    "{\"c\":[\"and Wiesel in '62.\",\"\xE4\xBB\xA5\xE5\x8F\x8A""1962\xE5\xB9\xB4\xE7\x9A\x84\xE5\xA8\x81\xE5\xA1\x9E\xE5\xB0\x94\xE3\x80\x82\"],\"op\":\"r\",\"t\":\"\xE5\x97\xAF\xEF\xBC\x8C\xE6\x89\x80\xE4\xBB\xA5\"}",
+                    flatLive, "and Wiesel in '62. Um so"));
+                EXPECT_EQ(flatLive.completed.size(), static_cast<size_t>(1));
+                EXPECT_EQ(flatLive.liveOp, std::string("replace"));
+                EXPECT_EQ(flatLive.liveText, std::string("\xE5\x97\xAF\xEF\xBC\x8C\xE6\x89\x80\xE4\xBB\xA5"));
+                if (flatLive.completed.size() == 1) {
+                    EXPECT_EQ(flatLive.completed[0].orig, std::string("and Wiesel in '62."));
+                    EXPECT_TRUE(flatLive.completed[0].trans.find("Wiesel") == std::string::npos);
+                }
+
+                // 3. Flattened 4-string array with `p:1` auto-prepends `<prev>` onto line 0 cleanly
+                CaptionLiveDeltaParsed flatP;
+                EXPECT_TRUE(parseCaptionLiveDeltaJson(
+                    "{\"p\":1,\"c\":[\"and Wiesel in '62.\",\"FULL_MERGED_ZH\",\"Um so, how do we learn?\",\"Q_ZH\"]}",
+                    flatP, "and Wiesel in '62. Um so, how do we learn?", prev66));
+                EXPECT_TRUE(flatP.mergePrev);
+                EXPECT_EQ(flatP.completed.size(), static_cast<size_t>(2));
+                if (flatP.completed.size() == 2) {
+                    EXPECT_TRUE(flatP.completed[0].orig.find("Uh it's been") == 0);
+                    EXPECT_TRUE(flatP.completed[0].orig.find("and Wiesel in '62.") != std::string::npos);
+                    EXPECT_EQ(flatP.completed[0].trans, std::string("FULL_MERGED_ZH"));
+                }
+
+                // 4. Compact 1-string final `{"c":["<zh>"]}` still synthesizes 1 full committed line
+                CaptionLiveDeltaParsed bare1;
+                EXPECT_TRUE(parseCaptionLiveDeltaJson(
+                    "{\"c\":[\"\xE6\x88\x91\xE4\xBB\xAC\xE5\x8F\xAF\xE4\xBB\xA5\xE4\xBB\x8E\xE7\xA5\x9E\xE7\xBB\x8F\xE7\xA7\x91\xE5\xAD\xA6\xE4\xB8\xAD\xE8\x8E\xB7\xE5\xBE\x97\xE5\x90\xAF\xE5\x8F\x91\xE3\x80\x82\"]}",
+                    bare1, "We can take inspiration from neuroscience."));
+                EXPECT_EQ(bare1.completed.size(), static_cast<size_t>(1));
+                if (bare1.completed.size() == 1) {
+                    EXPECT_EQ(bare1.completed[0].orig, std::string("We can take inspiration from neuroscience."));
+                }
+
+                // 5. `p:1` with ASR-repaired leading word in `c[0][0]` (`Hubel and Wiesel in '62.`) still auto-prepends `<prev>`
+                CaptionLiveDeltaParsed repairedP;
+                EXPECT_TRUE(parseCaptionLiveDeltaJson(
+                    "{\"p\":1,\"c\":[[\"Hubel and Wiesel in '62.\",\"FULL_MERGED_ZH\"]],\"op\":\"r\",\"t\":\"TAIL_ZH\"}",
+                    repairedP, "and Wiesel in '62. Um so, you know", prev66));
+                EXPECT_EQ(repairedP.completed.size(), static_cast<size_t>(1));
+                if (repairedP.completed.size() == 1) {
+                    EXPECT_TRUE(repairedP.completed[0].orig.find("Uh it's been") == 0);
+                    EXPECT_TRUE(repairedP.completed[0].orig.find("Hubel and Wiesel") != std::string::npos);
+                }
+
+                // 6. Tail-only translation guard & leading filler trim tolerance in `applyModelMergePrevAndLive`
+                CaptionReconciler mpRec;
+                std::vector<RealtimeSegmentAction> mpActs;
+                mpRec.applyTurnUpdate(CaptionTurnUpdate{ 1, prev66, prev66, true, false, "", true }, 1000, true, mpActs);
+                const uint64_t pId = mpRec.segments().back().id;
+                const std::string prevTransFull =
+                    "\xE5\x97\xAF\xEF\xBC\x8C\xE8\xBF\x99\xE5\xAF\xB9\xE6\x88\x91\xE6\x9D\xA5\xE8\xAF\xB4\xE4\xB8\x80\xE7\x9B\xB4\xE6\x98\xAF\xE4\xB8\x80\xE7\xA7\x8D\xE6\x8C\x81\xE7\xBB\xAD\xE7\x9A\x84\xE7\x81\xB5\xE6\x84\x9F\xEF\xBC\x8C\xE5\x8F\xAF\xE4\xBB\xA5\xE8\xBF\xBD\xE6\xBA\xAF\xE5\x88\xB0\xE5\x8D\xB7\xE7\xA7\xAF\xE7\xBD\x91\xE7\xBB\x9C\xEF\xBC\x8C\xE5\xAE\x83\xE6\x98\xBE\xE7\x84\xB6\xE5\x8F\x97\xE5\x88\xB0\xE4\xBA\x86""1962\xE5\xB9\xB4\xE2\x80\xA6\xE2\x80\xA6\xE7\x9A\x84\xE5\x90\xAF\xE5\x8F\x91\xE3\x80\x82";
+                mpRec.updateSegmentTranslation(pId, prevTransFull, true, 1200);
+                mpRec.applyTurnUpdate(CaptionTurnUpdate{ 2, "", "and Wiesel in '62. Um so, you know", false, false, "", true }, 1800, true, mpActs);
+                const uint64_t cId = mpRec.segments().back().id;
+
+                uint64_t outNewId = 0; std::string outNewOrig; bool outFolded = false;
+                // Tail-only translation (<50% of prev's 39-CP translation) MUST be rejected so prev is never wiped!
+                EXPECT_TRUE(!mpRec.applyModelMergePrevAndLive(
+                    cId, pId, prev66, "and Wiesel in '62. Um so, you know",
+                    { { prev66.substr(0, prev66.size() - 1) + " and Wiesel in '62.",
+                        "\xE4\xBB\xA5\xE5\x8F\x8A""1962\xE5\xB9\xB4\xE7\x9A\x84\xE5\xA8\x81\xE5\xA1\x9E\xE5\xB0\x94\xE3\x80\x82" } },
+                    "\xE5\x97\xAF\xEF\xBC\x8C\xE6\x89\x80\xE4\xBB\xA5", false, false, 2000,
+                    outNewId, outNewOrig, outFolded));
+                EXPECT_EQ(mpRec.segments()[0].translation, prevTransFull);
+
+                // Full merged translation WITH leading filler `"Uh "` trimmed from `<prev>` MUST succeed cleanly!
+                const std::string trimmedMergedOrig =
+                    "It's been sort of a constant inspiration for me, going back to convolutional nets, "
+                    "which obviously are inspired by in 62 and Wiesel in '62.";
+                const std::string fullMergedTrans =
+                    "\xE5\x91\x83\xEF\xBC\x8C\xE8\xBF\x99\xE5\xAF\xB9\xE6\x88\x91\xE6\x9D\xA5\xE8\xAF\xB4\xE4\xB8\x80\xE7\x9B\xB4\xE6\x98\xAF\xE4\xB8\x80\xE7\xA7\x8D\xE6\x8C\x81\xE7\xBB\xAD\xE7\x9A\x84\xE7\x81\xB5\xE6\x84\x9F\xEF\xBC\x8C\xE5\x8F\xAF\xE4\xBB\xA5\xE8\xBF\xBD\xE6\xBA\xAF\xE5\x88\xB0\xE5\x8D\xB7\xE7\xA7\xAF\xE7\xBD\x91\xE7\xBB\x9C\xEF\xBC\x8C\xE5\xAE\x83\xE6\x98\xBE\xE7\x84\xB6\xE5\x8F\x97\xE5\x88\xB0\xE4\xBA\x86""1962\xE5\xB9\xB4\xE4\xBC\x91\xE4\xBC\xAF\xE5\xB0\x94\xE5\x92\x8C\xE5\xA8\x81\xE5\xA1\x9E\xE5\xB0\x94\xE7\x9A\x84\xE5\x90\xAF\xE5\x8F\x91\xE3\x80\x82";
+                EXPECT_TRUE(mpRec.applyModelMergePrevAndLive(
+                    cId, pId, prev66, "and Wiesel in '62. Um so, you know",
+                    { { trimmedMergedOrig, fullMergedTrans } },
+                    "\xE5\x97\xAF\xEF\xBC\x8C\xE6\x89\x80\xE4\xBB\xA5\xEF\xBC\x8C\xE4\xBD\xA0\xE7\x9F\xA5\xE9\x81\x93", false, false, 2200,
+                    outNewId, outNewOrig, outFolded));
+                EXPECT_TRUE(!outFolded);
+                EXPECT_EQ(outNewId, cId);
+                EXPECT_EQ(mpRec.segments()[0].original, trimmedMergedOrig);
+                EXPECT_EQ(mpRec.segments()[0].translation, fullMergedTrans);
+                EXPECT_EQ(mpRec.segments()[1].original, std::string("Um so, you know"));
+
+                // 7. Helium prompt specifies 2D nested pair syntax and full `<prev>+completing clause` requirement
+                const std::string hPrompt = buildGeminiHeliumDeltaSystemPrompt("Simplified Chinese", {});
+                EXPECT_TRUE(hPrompt.find("[[\"o1\",\"<t1>\"],[\"o2\",\"<t2>\"]]") != std::string::npos);
+                EXPECT_TRUE(hPrompt.find("never tail-only") != std::string::npos);
+            }
+
+            // C7) Noisy/BGM & quiet Chinese video resilience:
+            //     1. `buildGeminiLiveSetupJson(..., manualActivityDetection=true)` disables auto-VAD cleanly.
+            //     2. Post-`ACTIVITY_END` deaf auto-VAD (catches one short piece then ignores 2*stallWatchdogMs)
+            //        automatically fails over to manual-activity mode (`activityStart` / `activityEnd`).
+            //     3. Quiet low-volume speech (-45 dBFS) wakes `pushPcm16` cleanly on Gemini Live instead of being muted.
+            {
+                JsonValue manSetup;
+                EXPECT_TRUE(JsonValue::parse(
+                    buildGeminiLiveSetupJson("gemini-transcribe-live-1", true, false, "", "", {}, true), manSetup));
+                EXPECT_TRUE(manSetup.get("setup").get("realtimeInputConfig").get("automaticActivityDetection").get("disabled").asBool(false));
+                EXPECT_EQ(buildGeminiLiveActivityStartJson(), std::string("{\"realtimeInput\":{\"activityStart\":{}}}"));
+                EXPECT_EQ(buildGeminiLiveActivityEndJson(), std::string("{\"realtimeInput\":{\"activityEnd\":{}}}"));
+
+                std::atomic<int> mvConnIdx{ 0 };
+                std::atomic<bool> conn2DisabledAutoVad{ false };
+                std::atomic<bool> conn2SawActivityStart{ false };
+                std::atomic<bool> conn2SawActivityEnd{ false };
+                std::mutex mvMu;
+                std::condition_variable mvCv;
+                std::vector<std::string> mvFinals;
+
+                LoopbackMockWsServer mvSrv;
+                EXPECT_TRUE(mvSrv.start([&](const LoopbackMockWsServer::ClientConn& cc) {
+                    const int cid = ++mvConnIdx;
+                    uint8_t op = 0; std::string msg;
+                    if (!cc.recvMsg(op, msg)) return;
+                    JsonValue sj;
+                    if (JsonValue::parse(msg, sj) && cid >= 2) {
+                        if (sj.get("setup").get("realtimeInputConfig").get("automaticActivityDetection").get("disabled").asBool(false)) {
+                            conn2DisabledAutoVad.store(true, std::memory_order_release);
+                        }
+                    }
+                    cc.sendText("{\"setupComplete\":{}}");
+                    bool emittedFirst = false;
+                    bool emittedSecond = false;
+                    while (cc.recvMsg(op, msg)) {
+                        if (op == 0x8) break;
+                        JsonValue j;
+                        if (!JsonValue::parse(msg, j)) continue;
+                        const auto& rt = j.get("realtimeInput");
+                        if (cid == 1 && !emittedFirst && rt.get("audio").isObject()) {
+                            // Catch ONE tiny piece, end with ACTIVITY_END, then stay completely deaf!
+                            emittedFirst = true;
+                            cc.sendText("{\"serverContent\":{},\"voiceActivity\":{\"type\":\"ACTIVITY_START\"}}");
+                            cc.sendText("{\"serverContent\":{\"inputTranscription\":{\"text\":\"Small piece.\",\"languageCode\":\"zh\"}}}");
+                            cc.sendText("{\"serverContent\":{},\"voiceActivity\":{\"type\":\"ACTIVITY_END\"}}");
+                        } else if (cid >= 2) {
+                            if (rt.has("activityStart")) conn2SawActivityStart.store(true, std::memory_order_release);
+                            if (rt.has("activityEnd")) conn2SawActivityEnd.store(true, std::memory_order_release);
+                            if (!emittedSecond && rt.get("audio").isObject() && conn2SawActivityStart.load(std::memory_order_acquire)) {
+                                emittedSecond = true;
+                                cc.sendText("{\"serverContent\":{\"inputTranscription\":{\"text\":\"Recovered via manual VAD.\",\"languageCode\":\"zh\"}}}");
+                            }
+                        }
+                    }
+                }));
+
+                RealtimeCaptionSession mvRt;
+                RealtimeSessionConfig mvCfg;
+                mvCfg.kind = RealtimeStreamKind::GeminiLiveTranscribe;
+                mvCfg.endpoint = "http://127.0.0.1:" + std::to_string(mvSrv.port()) + "/v1beta";
+                mvCfg.apiKey = "test-key";
+                mvCfg.stallWatchdogMs = 500; // post-VAD quiet threshold = 2 * 500 = 1000ms
+                RealtimeCaptionCallbacks mvCbs;
+                mvCbs.onFinalTranscript = [&](const std::string& t) {
+                    std::lock_guard<std::mutex> lk(mvMu);
+                    mvFinals.push_back(t);
+                    mvCv.notify_all();
+                };
+                mvRt.start(mvCfg, std::move(mvCbs));
+                for (int i = 0; i < 80 && !mvRt.isConnected(); ++i) platform::sleepMs(15);
+                // First feed quiet -45 dBFS sine tone (rms ~ 0.005, peak ~ 230) to also verify low-volume wake!
+                auto makeQuietSpeech = [](int ms) {
+                    const size_t n = static_cast<size_t>((kCaptionSampleRate * ms) / 1000);
+                    std::vector<int16_t> out(n);
+                    for (size_t i = 0; i < n; ++i) {
+                        out[i] = static_cast<int16_t>(230.0 * std::sin(2.0 * 3.14159265 * 440.0 * static_cast<double>(i) / 16000.0));
+                    }
+                    return out;
+                };
+                auto q1 = makeQuietSpeech(300);
+                mvRt.pushPcm16(q1.data(), q1.size());
+                {
+                    std::unique_lock<std::mutex> lk(mvMu);
+                    mvCv.wait_for(lk, std::chrono::seconds(3), [&]() { return mvFinals.size() >= 1; });
+                }
+                // Now keep streaming 1400ms continuous quiet audio (> 2*500ms post-ACTIVITY_END deaf threshold!)
+                auto q2 = makeQuietSpeech(1400);
+                mvRt.pushPcm16(q2.data(), q2.size());
+                for (int i = 0; i < 150 && (mvConnIdx.load() < 2 || !mvRt.isConnected()); ++i) platform::sleepMs(20);
+                auto q3 = makeQuietSpeech(300);
+                mvRt.pushPcm16(q3.data(), q3.size());
+                {
+                    std::unique_lock<std::mutex> lk(mvMu);
+                    mvCv.wait_for(lk, std::chrono::seconds(4), [&]() { return mvFinals.size() >= 2; });
+                }
+                mvRt.flushActiveSpeech();
+                for (int i = 0; i < 50 && !conn2SawActivityEnd.load(std::memory_order_acquire); ++i) platform::sleepMs(20);
+                mvRt.stop();
+                mvSrv.stop();
+
+                EXPECT_TRUE(mvConnIdx.load() >= 2);
+                EXPECT_TRUE(conn2DisabledAutoVad.load());
+                EXPECT_TRUE(conn2SawActivityStart.load());
+                EXPECT_TRUE(conn2SawActivityEnd.load());
+                EXPECT_EQ(mvFinals.size(), static_cast<size_t>(2));
+                if (mvFinals.size() == 2) {
+                    EXPECT_EQ(mvFinals[0], std::string("Small piece."));
+                    EXPECT_EQ(mvFinals[1], std::string("Recovered via manual VAD."));
                 }
             }
         }

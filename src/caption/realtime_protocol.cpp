@@ -205,7 +205,8 @@ std::string buildGeminiLiveSetupJson(const std::string& modelName,
                                      bool minimalSetup,
                                      const std::string& resumptionHandle,
                                      const std::string& promptHint,
-                                     const std::vector<std::string>& languageCodes) {
+                                     const std::vector<std::string>& languageCodes,
+                                     bool manualActivityDetection) {
     JsonValue setup = JsonValue::object();
     setup["model"] = normalizeGeminiModelPath(modelName);
 
@@ -217,10 +218,10 @@ std::string buildGeminiLiveSetupJson(const std::string& modelName,
 
     if (isDedicatedTranscribe) {
         // Follow Google's official `live-transcribe` WebSocket setup:
-        // BCP-47 `languageCodes`, optional `customVocabulary`, and a 1000ms server-side
+        // BCP-47 `languageCodes`, optional `customVocabulary`, and either server-side
         // `automaticActivityDetection` (`silenceDurationMs: 1000`, `prefixPaddingMs: 150`, `END_SENSITIVITY_HIGH`)
-        // so thoughtful mid-sentence pauses (~0.6-0.95s) never chop incomplete clauses into orphan rows
-        // while Stage-2 Gemini semantically breaks completed thoughts into concise subtitle lines live.
+        // or manual activity signaling (`disabled: true` + `activityStart`/`activityEnd`) when noisy/BGM
+        // audio causes server auto-VAD to stay deaf while the ASR decoder itself still hears speech cleanly.
         JsonValue iat = JsonValue::object();
         JsonValue langArr = JsonValue::array();
         if (!minimalSetup) {
@@ -233,7 +234,14 @@ std::string buildGeminiLiveSetupJson(const std::string& modelName,
                 for (const auto& t : vocab) arr.push_back(t);
                 iat["customVocabulary"] = std::move(arr);
             }
-
+        }
+        if (manualActivityDetection) {
+            JsonValue aad = JsonValue::object();
+            aad["disabled"] = true;
+            JsonValue rtCfg = JsonValue::object();
+            rtCfg["automaticActivityDetection"] = std::move(aad);
+            setup["realtimeInputConfig"] = std::move(rtCfg);
+        } else if (!minimalSetup) {
             JsonValue aad = JsonValue::object();
             aad["disabled"] = false;
             aad["startOfSpeechSensitivity"] = "START_SENSITIVITY_HIGH";
@@ -390,6 +398,14 @@ std::string buildGeminiLiveAudioChunkJson(const int16_t* pcm16Mono16k, size_t sa
 
 std::string buildGeminiLiveAudioStreamEndJson() {
     return "{\"realtimeInput\":{\"audioStreamEnd\":true}}";
+}
+
+std::string buildGeminiLiveActivityStartJson() {
+    return "{\"realtimeInput\":{\"activityStart\":{}}}";
+}
+
+std::string buildGeminiLiveActivityEndJson() {
+    return "{\"realtimeInput\":{\"activityEnd\":{}}}";
 }
 
 bool parseGeminiLiveServerMessage(const std::string& jsonText, GeminiLiveServerEvent& out) {
