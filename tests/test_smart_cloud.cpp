@@ -242,7 +242,69 @@ void testSmartCloudPipelineAndTts() {
             EXPECT_TRUE(pLow.get("generationConfig").get("maxOutputTokens").asInt(0) >= 2048);
         }
 
-        for (const char* lowModel : { "gemini-4-hydrogen", "gemini-3.8-pro" }) {
+        for (const char* helModel : { "gemini-helium", "gemini-4-helium" }) {
+            req.model = helModel;
+            req.schema = ai_detail::AiJsonSchemaKind::FastHoverTranslate;
+            req.serviceTier = "flex";
+            JsonValue pHel = ai_detail::buildGeminiNativePayload(req, false, false, false, 0, false);
+            const auto& gHel = pHel.get("generationConfig");
+            EXPECT_EQ(gHel.get("thinkingConfig").get("thinkingLevel").asString(), std::string("MINIMAL"));
+            EXPECT_TRUE(!gHel.has("temperature"));       // Deprecated on Gemini 4 / Helium
+            EXPECT_TRUE(!gHel.has("responseSchema"));    // Avoids +310..405 server-injected input token tax
+            EXPECT_TRUE(!gHel.has("responseMimeType"));  // Avoids +67 mime token tax on text-only Helium calls
+            EXPECT_EQ(pHel.get("serviceTier").asString(), std::string("flex"));
+
+            // Vision on Helium: keeps application/json (no schema) to suppress hidden vision thinking tokens + LOW media res
+            std::vector<uint8_t> dummyImg{ 0xFF, 0xD8, 0xFF, 0xD9 };
+            req.jpegImage = &dummyImg;
+            req.schema = ai_detail::AiJsonSchemaKind::HoverExplainFast;
+            req.serviceTier = nullptr;
+            JsonValue pHelVis = ai_detail::buildGeminiNativePayload(req, false, false, false, 0, false);
+            const auto& gVis = pHelVis.get("generationConfig");
+            EXPECT_EQ(gVis.get("responseMimeType").asString(), std::string("application/json"));
+            EXPECT_TRUE(!gVis.has("responseSchema"));
+            EXPECT_EQ(gVis.get("mediaResolution").asString(), std::string("MEDIA_RESOLUTION_LOW"));
+            req.jpegImage = nullptr;
+            req.schema = ai_detail::AiJsonSchemaKind::None;
+
+            JsonValue pHelLow = ai_detail::buildGeminiNativePayload(req, false, false, false, 0, true);
+            EXPECT_EQ(pHelLow.get("generationConfig").get("thinkingConfig").get("thinkingLevel").asString(), std::string("LOW"));
+            EXPECT_TRUE(pHelLow.get("generationConfig").get("maxOutputTokens").asInt(0) >= 2048);
+        }
+
+        // Compact Helium Hover streaming & Vision JSON parsing
+        {
+            ai_detail::FastTranslateStreamState fst;
+            EXPECT_TRUE(ai_detail::tryExtractStreamingFastTranslateProgress(
+                R"({"m":"做空","t":"在债券收益率隔夜飙升后，对冲基金开始[[做空)", "short", fst));
+            EXPECT_EQ(fst.contextMeaning, std::string("做空"));
+            EXPECT_TRUE(!fst.partialTranslation.text.empty());
+            EXPECT_TRUE(!fst.partialTranslation.highlights.empty());
+
+            OcrHit visHit; visHit.found = true; visHit.word = "戌";
+            AiExplainResult visOut;
+            auto vst = ai_detail::parseAiExplainJsonDetailed(
+                R"({"w":"戍","l":"zh","p":"shù","d":"动 保卫","m":"防守","s":"边防士兵坚守[[戍]]楼。"})",
+                visHit, visOut);
+            EXPECT_TRUE(vst == ai_detail::LlmJsonParseStatus::Ok);
+            EXPECT_EQ(visOut.word, std::string("戍"));
+            EXPECT_EQ(visOut.sourceLang, std::string("zh-CN"));
+            EXPECT_EQ(visOut.phonetic, std::string("shù"));
+            EXPECT_EQ(visOut.contextMeaning, std::string("防守"));
+            EXPECT_TRUE(!visOut.sentence.text.empty() && visOut.translation.text.empty());
+
+            OcrHit uiHit; uiHit.found = true; uiHit.word = "Stash";
+            AiExplainResult uiOut;
+            auto ust = ai_detail::parseAiExplainJsonDetailed(
+                R"({"w":"Stash","l":"en","m":"暂存（Git 储藏更改）"})",
+                uiHit, uiOut);
+            EXPECT_TRUE(ust == ai_detail::LlmJsonParseStatus::Ok);
+            EXPECT_EQ(uiOut.word, std::string("Stash"));
+            EXPECT_EQ(uiOut.contextMeaning, std::string("暂存（Git 储藏更改）"));
+            EXPECT_TRUE(uiOut.sentence.text.empty() && uiOut.translation.text.empty());
+        }
+
+        for (const char* lowModel : { "gemini-4-hydrogen", "gemini-hydrogen", "gemini-4-neon", "gemini-3.8-pro" }) {
             req.model = lowModel;
             JsonValue pm = ai_detail::buildGeminiNativePayload(req, false, false, false, 0, false);
             EXPECT_EQ(pm.get("generationConfig").get("thinkingConfig").get("thinkingLevel").asString(), std::string("LOW"));
@@ -279,7 +341,10 @@ void testSmartCloudPipelineAndTts() {
         // Slower cloud reasoning model classification for Phase-2 alignment routing
         EXPECT_TRUE(ai_detail::isSlowerCloudReasoningModel("gemini-3.8-flash"));
         EXPECT_TRUE(ai_detail::isSlowerCloudReasoningModel("gemini-4-hydrogen"));
+        EXPECT_TRUE(ai_detail::isSlowerCloudReasoningModel("gemini-4-neon"));
         EXPECT_TRUE(ai_detail::isSlowerCloudReasoningModel("o3-mini"));
+        EXPECT_TRUE(!ai_detail::isSlowerCloudReasoningModel("gemini-helium"));
+        EXPECT_TRUE(!ai_detail::isSlowerCloudReasoningModel("gemini-4-helium"));
         EXPECT_TRUE(!ai_detail::isSlowerCloudReasoningModel("gemini-3.6-flash"));
         EXPECT_TRUE(!ai_detail::isSlowerCloudReasoningModel("gemini-3.5-flash-lite"));
         EXPECT_TRUE(!ai_detail::isSlowerCloudReasoningModel("gpt-4o-mini"));
@@ -992,7 +1057,7 @@ void testSmartCloudPipelineAndTts() {
         blank.cloudModel.clear();
         settings_ui::applyCloudPreset(blank, cPre[1]);
         EXPECT_EQ(blank.cloudModel, std::string("gemini-3.5-flash-lite"));
-        EXPECT_EQ(blank.cloudTranslateModel, std::string("gemini-3.6-flash"));
+        EXPECT_EQ(blank.cloudTranslateModel, std::string("gemini-helium"));
         EXPECT_EQ(blank.cloudDecisionModel, std::string("gemini-decision-2"));
 
         // (e2) Official Gemini / OpenAI key-only modes: auto-managed endpoints & models, inference,
@@ -1008,9 +1073,21 @@ void testSmartCloudPipelineAndTts() {
             EXPECT_EQ(ai.cloudEndpoint, std::string("https://generativelanguage.googleapis.com/v1beta"));
             EXPECT_EQ(ai.cloudModel, std::string("gemini-3.5-flash-lite"));
             EXPECT_TRUE(ai.cloudFastPipeline);
-            EXPECT_EQ(ai.cloudTranslateModel, std::string("gemini-3.6-flash"));
+            EXPECT_EQ(ai.cloudTranslateModel, std::string("gemini-helium"));
             EXPECT_EQ(ai.cloudDecisionModel, std::string("gemini-decision-2"));
             EXPECT_TRUE(inferCloudApiMode(ai) == CloudApiMode::GeminiOfficial);
+
+            // Legacy Official Gemini 3.6/3.8 configs still infer GeminiOfficial and auto-migrate to gemini-helium
+            for (const char* legacyTr : { "gemini-3.6-flash", "gemini-3.8-flash" }) {
+                AiConfig leg;
+                leg.cloudEndpoint = "https://generativelanguage.googleapis.com/v1beta";
+                leg.cloudModel = "gemini-3.5-flash-lite";
+                leg.cloudTranslateModel = legacyTr;
+                leg.cloudDecisionModel = "gemini-decision-2";
+                EXPECT_TRUE(inferCloudApiMode(leg) == CloudApiMode::GeminiOfficial);
+                applyOfficialCloudApiMode(leg, CloudApiMode::GeminiOfficial);
+                EXPECT_EQ(leg.cloudTranslateModel, std::string("gemini-helium"));
+            }
 
             // Switching directly to OpenAiOfficial resets cleanly to OpenAI official defaults
             applyOfficialCloudApiMode(ai, CloudApiMode::OpenAiOfficial);
@@ -1065,7 +1142,7 @@ void testSmartCloudPipelineAndTts() {
             EXPECT_EQ(reloaded.ai.cloudApiMode, std::string("gemini"));
             EXPECT_TRUE(inferCloudApiMode(reloaded.ai) == CloudApiMode::GeminiOfficial);
             EXPECT_EQ(reloaded.ai.cloudModel, std::string("gemini-3.5-flash-lite"));
-            EXPECT_EQ(reloaded.ai.cloudTranslateModel, std::string("gemini-3.6-flash"));
+            EXPECT_EQ(reloaded.ai.cloudTranslateModel, std::string("gemini-helium"));
             EXPECT_EQ(reloaded.ai.cloudDecisionModel, std::string("gemini-decision-2"));
 
             // Explicit official mode in JSON auto-heals stale model names on load
@@ -1078,7 +1155,7 @@ void testSmartCloudPipelineAndTts() {
             EXPECT_EQ(healed.ai.cloudApiMode, std::string("gemini"));
             EXPECT_EQ(healed.ai.cloudEndpoint, std::string("https://generativelanguage.googleapis.com/v1beta"));
             EXPECT_EQ(healed.ai.cloudModel, std::string("gemini-3.5-flash-lite"));
-            EXPECT_EQ(healed.ai.cloudTranslateModel, std::string("gemini-3.6-flash"));
+            EXPECT_EQ(healed.ai.cloudTranslateModel, std::string("gemini-helium"));
             EXPECT_EQ(healed.ai.cloudDecisionModel, std::string("gemini-decision-2"));
             EXPECT_TRUE(healed.ai.cloudFastPipeline);
             EXPECT_EQ(healed.ai.cloudApiKey, std::string("AIza-repaired"));
@@ -1274,9 +1351,9 @@ void testSmartCloudPipelineAndTts() {
         liveCfg.ai.provider = "cloud_api";
         liveCfg.ai.enabled = true;
         liveCfg.ai.cloudEndpoint = "https://generativelanguage.googleapis.com/v1beta";
-        liveCfg.ai.cloudModel = "gemini-3.6-flash";
+        liveCfg.ai.cloudModel = "gemini-3.5-flash-lite";
         liveCfg.ai.cloudFastPipeline = true;
-        liveCfg.ai.cloudTranslateModel = "gemini-3.6-flash";
+        liveCfg.ai.cloudTranslateModel = "gemini-helium";
         liveCfg.ai.cloudDecisionModel = "gemini-decision-2";
         liveCfg.targetLanguage = "Simplified Chinese";
 
@@ -1290,16 +1367,16 @@ void testSmartCloudPipelineAndTts() {
             EXPECT_TRUE(ok);
         }
 
-        // 6b) Gemini 3.8 thinkingBudget=0 probe + real 'shattered' Smart Pipeline end-to-end regression test
+        // 6b) Gemini Helium compact protocol probe + real 'shattered' Smart Pipeline end-to-end regression test
         {
             std::string msg;
-            bool ok = AiClient::testConnection(liveCfg.ai.cloudEndpoint, "gemini-3.8-flash",
+            bool ok = AiClient::testConnection(liveCfg.ai.cloudEndpoint, "gemini-helium",
                                                liveCfg.ai.cloudApiKey, msg, nullptr, 15000);
-            std::cout << "[LIVE] Gemini 3.8 probe (budget=0): ok=" << ok << " msg=" << msg << "\n";
+            std::cout << "[LIVE] Gemini Helium probe (MINIMAL, no schema): ok=" << ok << " msg=" << msg << "\n";
             EXPECT_TRUE(ok);
 
-            AppConfig cfg38 = liveCfg;
-            cfg38.ai.cloudTranslateModel = "gemini-3.8-flash";
+            AppConfig cfgHel = liveCfg;
+            cfgHel.ai.cloudTranslateModel = "gemini-helium";
             DictEntry shatDict;
             shatDict.found = true; shatDict.headword = "shattered"; shatDict.phonetic = "\xCB\x88\xCA\x83\xC3\xA6t\xC9\x99" "d";
             shatDict.senses.push_back({ "a.", "\xE6\x9E\x81\xE5\xBA\xA6\xE7\x96\xB2\xE5\x8A\xB3\xE7\x9A\x84", "exhausted" });
@@ -1309,8 +1386,8 @@ void testSmartCloudPipelineAndTts() {
             shatHit.sentence = "Readers who live in academic PDFs know the frustration: traditional text-layer and accessibility pickers constantly pull mojibake, broken ligatures, shattered characters, or mangled math tokens out of LaTeX papers and two-column layouts.";
             ScreenContext sctx;
             sctx.windowTitle = "zhangcx93/HoverDict - Google Chrome";
-            auto shatOut = runSmartCloudHoverPipeline(cfg38, shatHit, {}, &sctx, &shatDict, nullptr, nullptr);
-            std::cout << "[LIVE] Smart Multi-API ('shattered' on 3.8-flash): ok=" << shatOut.result.ok
+            auto shatOut = runSmartCloudHoverPipeline(cfgHel, shatHit, {}, &sctx, &shatDict, nullptr, nullptr);
+            std::cout << "[LIVE] Smart Multi-API ('shattered' on gemini-helium): ok=" << shatOut.result.ok
                       << " ms=" << static_cast<int>(shatOut.result.elapsedMs)
                       << " meaning='" << shatOut.result.contextMeaning
                       << "' tr='" << shatOut.result.translation.text

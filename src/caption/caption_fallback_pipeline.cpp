@@ -110,8 +110,8 @@ bool CaptionSpeculativeGate::shouldSubmit(uint64_t segId,
     // - Live pacing (both Bilingual and TranslationOnly): pure wall-clock timing so translation streams
     //   in real time while the speaker talks instead of stalling until a pause.
     if (!forceImmediate) {
-        const uint64_t firstDelayMs = isLocalEndpoint ? 700ULL : 550ULL;
-        const uint64_t cadenceMs = isLocalEndpoint ? 1600ULL : 1500ULL;
+        const uint64_t firstDelayMs = isLocalEndpoint ? 700ULL : 300ULL;
+        const uint64_t cadenceMs = isLocalEndpoint ? 1600ULL : 1050ULL;
         if (st.firstSeenMs == 0) {
             st.firstSeenMs = nowMs;
             return false;
@@ -240,10 +240,10 @@ bool dispatchCaptionTranslationActions(uint64_t gen,
                 specGate.erase(act.segId);
             }
             if (!reconciler.segments().empty()) {
-                // Run LLM-driven mid-sentence pause merge (`<prev>`) ONLY on settled finalized turns:
-                // live partials are themselves unfinished fragments, which causes small local LLMs to
-                // falsely merge across complete sentence boundaries, reopen finished rows, and stall latency.
-                if (usesNativeSameLang && act.isFinal) {
+                // Run LLM-driven mid-sentence pause merge (`<prev>`) on both live and final cloud Gemini turns
+                // (so dangling cut phrases merge immediately without waiting for long turns to finalize or split),
+                // while keeping small local 4B LLMs (`useLocalLinesSchema`) on finalized turns only.
+                if (isGeminiLiveDelta || (target.useLocalLinesSchema && act.isFinal)) {
                     reconciler.queryMergePrevCandidate(act.segId, nowMs, 12000ULL, prevMergeSegId, prevMergeOriginal);
                 }
                 if (useNativeHistoryTurns) {

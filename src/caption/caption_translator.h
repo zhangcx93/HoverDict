@@ -43,8 +43,11 @@ struct CaptionLiveDeltaParsed {
     std::string liveText;
 };
 
-// Parses Gemini `CaptionLiveDelta` structured output (`{"completed":[{"o","t"}],"live_op","live_t"}`).
-bool parseCaptionLiveDeltaJson(const std::string& raw, CaptionLiveDeltaParsed& out);
+// Parses Gemini `CaptionLiveDelta` structured output (standard or compact Helium keys).
+bool parseCaptionLiveDeltaJson(const std::string& raw,
+                               CaptionLiveDeltaParsed& out,
+                               const std::string& fallbackOrig = {},
+                               const std::string& fallbackPrevOrig = {});
 
 // Incremental partial extractor for streaming SSE chunks of `CaptionLiveDelta` JSON (when `completed` is empty).
 bool tryExtractCaptionLiveDeltaPartial(const std::string& raw, std::string& outOp, std::string& outText);
@@ -64,8 +67,9 @@ bool tryExtractCaptionLocalLinesPartial(const std::string& raw,
                                         const std::string& fullInputOrig,
                                         std::string& outPartialTrans);
 
-// Compact system prompts for Gemini `CaptionLiveDelta`, local `CaptionLocalLines`, and plain-text live translation.
+// Compact system prompts for Gemini `CaptionLiveDelta`, Helium compact delta, local `CaptionLocalLines`, and plain-text live translation.
 std::string buildGeminiLiveDeltaSystemPrompt(const std::string& destLang, const std::string& sceneContextBlock);
+std::string buildGeminiHeliumDeltaSystemPrompt(const std::string& destLang, const std::string& sceneContextBlock);
 std::string buildLocalCaptionLinesSystemPrompt(const std::string& destLang, const std::string& sceneContextBlock);
 std::string buildFastCaptionTranslateSystemPrompt(const std::string& destLang,
                                                   bool allowSameSentinel,
@@ -202,6 +206,7 @@ private:
     std::unordered_map<uint64_t, uint64_t> latestRevBySeg_;
     std::unordered_map<uint64_t, uint64_t> latestFinalRevBySeg_;
     std::unordered_map<uint64_t, uint64_t> latestAppliedRevBySeg_;
+    std::unordered_map<uint64_t, uint32_t> consecutiveSpecCancelsBySeg_;
     std::unordered_map<uint64_t, CompletedSegCache> completedBySeg_;
     std::unordered_map<std::string, std::string> activeModelFallback_;
     std::vector<InFlightSlot> inFlight_;

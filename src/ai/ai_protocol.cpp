@@ -592,24 +592,32 @@ LlmJsonParseStatus parseAiExplainJsonDetailed(const std::string& rawLlm,
         return LlmJsonParseStatus::InvalidJson;
     }
 
-    bool hasWordField = obj.has("word") && obj.get("word").isString();
-    std::string rawWord = hasWordField ? obj.get("word").asString() : ocrHit.word;
+    const bool isCompact = !obj.has("word") && !obj.has("context_meaning") && (obj.has("w") || obj.has("m"));
+    auto strField = [&](const char* fullK, const char* shortK) -> const JsonValue& {
+        return (isCompact && !obj.has(fullK)) ? obj.get(shortK) : obj.get(fullK);
+    };
+    const bool hasWordField = isCompact
+        ? (obj.has("w") && obj.get("w").isString())
+        : (obj.has("word") && obj.get("word").isString());
+    std::string rawWord = hasWordField ? strField("word", "w").asString() : ocrHit.word;
     std::string word = sanitizeAiWord(rawWord);
-    std::string rawLang = obj.get("lang").isString() ? trimAscii(obj.get("lang").asString()) : "";
-    std::string rawTypoOf = obj.get("typo_of").isString() ? obj.get("typo_of").asString() : "";
+    std::string rawLang = strField("lang", "l").isString() ? trimAscii(strField("lang", "l").asString()) : "";
+    std::string rawTypoOf = strField("typo_of", "y").isString() ? strField("typo_of", "y").asString() : "";
     std::string typoOf = sanitizeAiWord(rawTypoOf);
-    std::string rawPhonetic = obj.get("phonetic").isString() ? trimAscii(obj.get("phonetic").asString()) : "";
-    std::string rawLemma = obj.get("lemma").isString() ? trimAscii(obj.get("lemma").asString()) : "";
-    std::string rawDictDef = obj.get("dict_def").isString() ? obj.get("dict_def").asString() : "";
+    std::string rawPhonetic = strField("phonetic", "p").isString() ? trimAscii(strField("phonetic", "p").asString()) : "";
+    std::string rawLemma = strField("lemma", "b").isString() ? trimAscii(strField("lemma", "b").asString()) : "";
+    std::string rawDictDef = strField("dict_def", "d").isString() ? strField("dict_def", "d").asString() : "";
 
+    const bool hasSentField = isCompact ? obj.has("s") : obj.has("sentence");
+    std::string sent = hasSentField
+        ? (strField("sentence", "s").isString() ? collapseSentenceLineBreaks(trimAscii(strField("sentence", "s").asString())) : "")
+        : (isCompact ? std::string{} : collapseSentenceLineBreaks(trimAscii(ocrHit.sentence)));
     bool hasInSentenceField = obj.has("in_sentence") && obj.get("in_sentence").isBool();
-    bool inSentence = hasInSentenceField ? obj.get("in_sentence").asBool(true) : true;
-    std::string sent = obj.has("sentence")
-        ? (obj.get("sentence").isString() ? collapseSentenceLineBreaks(trimAscii(obj.get("sentence").asString())) : "")
-        : collapseSentenceLineBreaks(trimAscii(ocrHit.sentence));
-    std::string trans = collapseSentenceLineBreaks(trimAscii(obj.get("translation").asString()));
+    bool inSentence = hasInSentenceField ? obj.get("in_sentence").asBool(true) : (isCompact ? !sent.empty() : true);
+    if (isCompact && !hasInSentenceField) hasInSentenceField = true;
+    std::string trans = collapseSentenceLineBreaks(trimAscii(strField("translation", "t").asString()));
     std::string hlTrans = trimAscii(obj.get("highlight_in_translation").asString());
-    std::string ctx = trimAscii(obj.get("context_meaning").asString());
+    std::string ctx = trimAscii(strField("context_meaning", "m").asString());
 
     std::string cleanDictDef = sanitizeAiDictDef(rawDictDef);
 

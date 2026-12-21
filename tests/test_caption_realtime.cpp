@@ -4987,10 +4987,11 @@ void testRealtimeStreamingCaptionPipeline() {
     //     C) Zero-waste 2-stage Dawkins 6-sentence interview across ALL 3 Flash models (`3.6-flash`, `3.8-flash`, `3.5-flash-lite`):
     //        EXACTLY 6 HTTP calls for 6 sentences (1.00 calls/sentence, ZERO speculative waste, ZERO mid-sentence rewrites!)
     {
-        // A) All 4 Official Gemini translation model options: selection, preservation, routing & JSON persistence
+        // A) All 3 Official Gemini translation model options (`gemini-helium`, `gemini-3.5-flash-lite`,
+        //    `gemini-4-live-translate`): selection, preservation, routing & JSON persistence
         {
             const auto& opts = officialGeminiTranslateOptions();
-            EXPECT_EQ(opts.size(), static_cast<size_t>(4));
+            EXPECT_EQ(opts.size(), static_cast<size_t>(3));
 
             ModelManager emptyMm;
             for (int idx = 0; idx < static_cast<int>(opts.size()); ++idx) {
@@ -5025,6 +5026,42 @@ void testRealtimeStreamingCaptionPipeline() {
                 EXPECT_EQ(loaded.captionUseLiveTranslate, cfg.captionUseLiveTranslate);
                 std::error_code ec;
                 std::filesystem::remove(std::filesystem::u8path(tmpPath), ec);
+            }
+
+            // Compact Helium CaptionLiveDelta JSON parser + incremental SSE partial extractor
+            {
+                CaptionLiveDeltaParsed d;
+                EXPECT_TRUE(parseCaptionLiveDeltaJson(R"({"op":"a","t":"ARM处理器上的热点循环"})", d));
+                EXPECT_TRUE(!d.mergePrev && d.completed.empty() && d.liveOp == "append" && d.liveText == "ARM处理器上的热点循环");
+
+                EXPECT_TRUE(parseCaptionLiveDeltaJson(
+                    R"({"p":1,"c":["由于出现回归问题，我们决定将产品发布推迟到下周五。"]})",
+                    d, "product launch until next Friday.", "We decided to postpone the"));
+                EXPECT_TRUE(d.mergePrev && d.completed.size() == 1u && d.liveOp == "keep");
+                EXPECT_EQ(d.completed[0].orig, std::string("We decided to postpone the product launch until next Friday."));
+                EXPECT_EQ(d.completed[0].trans, std::string("由于出现回归问题，我们决定将产品发布推迟到下周五。"));
+
+                EXPECT_TRUE(parseCaptionLiveDeltaJson(
+                    R"({"c":["现在让我们切换到延迟基准测试。"]})",
+                    d, "Now let's switch over to the latency benchmarks.", "That concludes the first part."));
+                EXPECT_TRUE(!d.mergePrev && d.completed.size() == 1u);
+                EXPECT_EQ(d.completed[0].orig, std::string("Now let's switch over to the latency benchmarks."));
+
+                EXPECT_TRUE(parseCaptionLiveDeltaJson(
+                    R"({"c":[["Wait, did they ship it?","等等，他们发布了？"]],"op":"r","t":"对，昨天上线了"})",
+                    d, "Wait, did they ship it? Yeah, live yesterday"));
+                EXPECT_TRUE(!d.mergePrev && d.completed.size() == 1u && d.liveOp == "replace" && d.liveText == "对，昨天上线了");
+                EXPECT_EQ(d.completed[0].orig, std::string("Wait, did they ship it?"));
+
+                EXPECT_TRUE(parseCaptionLiveDeltaJson(R"({"op":"s"})", d, "好，看数据。"));
+                EXPECT_TRUE(d.completed.empty() && d.liveOp == "already_target_lang");
+
+                std::string pOp, pTxt;
+                EXPECT_TRUE(tryExtractCaptionLiveDeltaPartial(R"({"op":"a","t":"ARM处理)", pOp, pTxt));
+                EXPECT_EQ(pOp, std::string("append"));
+                EXPECT_EQ(pTxt, std::string("ARM处理"));
+                EXPECT_TRUE(!tryExtractCaptionLiveDeltaPartial(R"({"p":1,"c":["合并)", pOp, pTxt));
+                EXPECT_TRUE(!tryExtractCaptionLiveDeltaPartial(R"({"c":[["A","甲"]],"op":"r","t":"乙)", pOp, pTxt));
             }
         }
 
@@ -5848,9 +5885,9 @@ void testRealtimeStreamingCaptionPipeline() {
                 }
             }
 
-            // C3) Live streaming across all 3 selectable Flash models (`3.6-flash`, `3.8-flash`, `3.5-flash-lite`):
-            //     A 7.5s monologue translates LIVE during speech (before `isFinal`) AND completes all 6 sentences cleanly!
-            for (const char* trModel : { "gemini-3.6-flash", "gemini-3.8-flash", "gemini-3.5-flash-lite" }) {
+            // C3) Live streaming across both selectable 2-stage Gemini models (`gemini-helium`, `gemini-3.5-flash-lite`):
+            //     A 7.5s monologue translates LIVE during speech (before `isFinal`) AND completes all sentences cleanly!
+            for (const char* trModel : { "gemini-helium", "gemini-3.5-flash-lite" }) {
                 LoopbackMockTranslateServer mock2Stage;
                 EXPECT_TRUE(mock2Stage.start(/*perRequestDelayMs=*/10));
 
@@ -5920,6 +5957,306 @@ void testRealtimeStreamingCaptionPipeline() {
 
                 EXPECT_EQ(rec2.segments().size(), static_cast<size_t>(3));
                 EXPECT_TRUE(finalDoneCount.load() >= 3);
+            }
+
+            // C4) Helium live-split bare-string cursor protection, empty `{}` keep handling,
+            //     and speculative-cancel anti-starvation on disfluent ASR edits!
+            {
+                // 1. Prompt explicitly forbids bare strings on `status=live`
+                const std::string hSys = buildGeminiHeliumDeltaSystemPrompt("Simplified Chinese", {});
+                EXPECT_TRUE(hSys.find("on status=live ALWAYS use [\"orig_span\",\"<translation>\"]") != std::string::npos);
+
+                // 2. Bare-string `"c"` alongside live tail `op="r","t":"..."` MUST NOT corrupt `completed` / turn cursor!
+                CaptionLiveDeltaParsed dBareLive;
+                EXPECT_TRUE(parseCaptionLiveDeltaJson(
+                    "{\"c\":[\"\xE6\x89\x80\xE4\xBB\xA5\xE6\x88\x91\xE8\xA7\x89\xE5\xBE\x97\xE5\x8F\xAA\xE6\x98\xAF\xE5\x90\x8C\xE6\x97\xB6\xE8\xBF\x9B\xE8\xA1\x8C\xE7\x9A\x84\xE9\xA1\xB9\xE7\x9B\xAE\xE5\x8F\x98\xE5\xB0\x91\xE4\xBA\x86\xE3\x80\x82\"],"
+                    "\"op\":\"r\",\"t\":\"\xE6\x88\x91\xE4\xB8\x8D\xE8\xA7\x89\xE5\xBE\x97\xE5\xB7\xA5\xE4\xBD\x9C\xE6\xB5\x81\xE4\xBC\x9A\xE6\x9C\x89\xE5\xA4\xAA\xE5\xA4\xA7\xE5\x8F\x98\xE5\x8C\x96\xE3\x80\x82\"}",
+                    dBareLive,
+                    "so I think less things running in parallel. I don't think my workflow would change much."));
+                EXPECT_TRUE(dBareLive.completed.empty());
+                EXPECT_EQ(dBareLive.liveOp, std::string("replace"));
+                EXPECT_TRUE(dBareLive.liveText.find("\xE5\x8F\x98\xE5\xB0\x91\xE4\xBA\x86") != std::string::npos);
+                EXPECT_TRUE(dBareLive.liveText.find("\xE5\xB7\xA5\xE4\xBD\x9C\xE6\xB5\x81") != std::string::npos);
+
+                // 3. Multiple bare strings alongside live tail fold cleanly without dropping any sentence
+                CaptionLiveDeltaParsed dMultiBare;
+                EXPECT_TRUE(parseCaptionLiveDeltaJson(
+                    "{\"c\":[\"\xE7\xAC\xAC\xE4\xB8\x80\xE5\x8F\xA5\xE3\x80\x82\",\"\xE7\xAC\xAC\xE4\xBA\x8C\xE5\x8F\xA5\xE3\x80\x82\"],\"op\":\"r\",\"t\":\"\xE7\xAC\xAC\xE4\xB8\x89\xE5\x8F\xA5\"}",
+                    dMultiBare, "First. Second. Third"));
+                EXPECT_TRUE(dMultiBare.completed.empty());
+                EXPECT_EQ(dMultiBare.liveOp, std::string("replace"));
+                EXPECT_EQ(dMultiBare.liveText, std::string("\xE7\xAC\xAC\xE4\xB8\x80\xE5\x8F\xA5\xE3\x80\x82\xE7\xAC\xAC\xE4\xBA\x8C\xE5\x8F\xA5\xE3\x80\x82\xE7\xAC\xAC\xE4\xB8\x89\xE5\x8F\xA5"));
+
+                // 4. Single bare string on final (no live tail) STILL synthesizes `o = fallbackOrig` cleanly
+                CaptionLiveDeltaParsed dFinalBare;
+                EXPECT_TRUE(parseCaptionLiveDeltaJson(
+                    "{\"c\":[\"\xE7\xA1\xAE\xE5\xAE\x9E\xE5\xA6\x82\xE6\xAD\xA4\xE3\x80\x82\"]}",
+                    dFinalBare, "That's definitely true."));
+                EXPECT_EQ(dFinalBare.completed.size(), static_cast<size_t>(1));
+                if (!dFinalBare.completed.empty()) {
+                    EXPECT_EQ(dFinalBare.completed[0].orig, std::string("That's definitely true."));
+                    EXPECT_EQ(dFinalBare.completed[0].trans, std::string("\xE7\xA1\xAE\xE5\xAE\x9E\xE5\xA6\x82\xE6\xAD\xA4\xE3\x80\x82"));
+                }
+
+                // 5. Empty JSON object `{}` parses cleanly as `keep` instead of leaking raw `"{}"`
+                CaptionLiveDeltaParsed dEmptyObj;
+                EXPECT_TRUE(parseCaptionLiveDeltaJson("{}", dEmptyObj, "um"));
+                EXPECT_TRUE(dEmptyObj.completed.empty());
+                EXPECT_EQ(dEmptyObj.liveOp, std::string("keep"));
+                EXPECT_TRUE(dEmptyObj.liveText.empty());
+
+                // 6. Disfluent mid-turn ASR edits faster than HTTP latency MUST NOT starve live translation!
+                LoopbackMockTranslateServer disfluentSrv;
+                EXPECT_TRUE(disfluentSrv.start(/*perRequestDelayMs=*/150));
+                CaptionTranslationPool dpool;
+                std::mutex dmu;
+                std::condition_variable dcv;
+                std::vector<std::string> drafts;
+                CaptionTranslateCallbacks dcbs;
+                dcbs.onFinished = [&](uint64_t, uint64_t, bool ok, const std::string& tr, bool, const std::string&) {
+                    if (!ok) return;
+                    std::lock_guard<std::mutex> lk(dmu);
+                    drafts.push_back(tr);
+                    dcv.notify_all();
+                };
+                AppConfig dcfg;
+                dpool.configure(dcfg, std::move(dcbs));
+                dpool.resetSession(1);
+                CaptionTranslateTarget dtgt;
+                dtgt.endpoint = "http://127.0.0.1:" + std::to_string(disfluentSrv.port()) + "/v1/chat/completions";
+                dtgt.model = "mock-fast";
+                dtgt.targetLanguage = "Simplified Chinese";
+
+                // 3 rapid growing updates where ASR tweaks disfluencies ("the the" -> "the", "um" removed)
+                // spaced by 35ms (< 150ms HTTP latency) -> MUST complete >= 2 drafts (zero starvation!).
+                dpool.submit(CaptionTranslateJob{
+                    88, 1, "so I think the the really the only thing that would change", "", "", /*isFinal=*/false, dtgt
+                });
+                platform::sleepMs(35);
+                dpool.submit(CaptionTranslateJob{
+                    88, 1, "so I think the really the only thing that would change if I were to leave", "", "", /*isFinal=*/false, dtgt
+                });
+                platform::sleepMs(35);
+                dpool.submit(CaptionTranslateJob{
+                    88, 1, "so I think really the only thing that would change if I were to leave and become independent", "", "", /*isFinal=*/false, dtgt
+                });
+                {
+                    std::unique_lock<std::mutex> lk(dmu);
+                    dcv.wait_for(lk, std::chrono::seconds(3), [&]() { return drafts.size() >= 2u; });
+                }
+                EXPECT_TRUE(drafts.size() >= 2u);
+
+                // Even repeated non-overlapping rewrites spaced faster than HTTP latency cap
+                // speculative cancels to 1 so drafts STILL land instead of starving indefinitely!
+                drafts.clear();
+                dpool.submit(CaptionTranslateJob{ 89, 1, "alpha one two", "", "", /*isFinal=*/false, dtgt });
+                platform::sleepMs(50);
+                dpool.submit(CaptionTranslateJob{ 89, 1, "bravo three four", "", "", /*isFinal=*/false, dtgt });
+                platform::sleepMs(50);
+                dpool.submit(CaptionTranslateJob{ 89, 1, "charlie five six", "", "", /*isFinal=*/false, dtgt });
+                platform::sleepMs(50);
+                dpool.submit(CaptionTranslateJob{ 89, 1, "delta seven eight", "", "", /*isFinal=*/false, dtgt });
+                {
+                    std::unique_lock<std::mutex> lk(dmu);
+                    dcv.wait_for(lk, std::chrono::seconds(3), [&]() { return drafts.size() >= 2u; });
+                }
+                dpool.resetSession(2);
+                disfluentSrv.stop();
+                EXPECT_TRUE(drafts.size() >= 2u);
+            }
+
+            // C5) Mid-sentence cut `<prev>` ("He also received") + long 18s continuation turn + Helium `p:1` live fold
+            //     and multi-line `c[0][0]` auto-prepend!
+            {
+                // 1. Inter-turn pause gap vs long turn duration:
+                //    `prev` ("He also received") finished at t=1000, `cur` started at t=1500 (0.5s pause) and
+                //    streamed continuously until finalizing at t=19500 (18.5s after `prev`) -> MUST still qualify!
+                CaptionReconciler ageRec;
+                std::vector<RealtimeSegmentAction> aActs;
+                ageRec.applyTurnUpdate(CaptionTurnUpdate{ 1, "He also received", "He also received", true, false, "", true }, 1000, true, aActs);
+                const uint64_t pId = ageRec.segments()[0].id;
+                ageRec.updateSegmentTranslation(pId, "PREV_ZH", true, 1000, true);
+                ageRec.applyTurnUpdate(CaptionTurnUpdate{ 2, "", "an electrical engineering diploma", false, false, "", true }, 1500, true, aActs);
+                const uint64_t cId = ageRec.segments()[1].id;
+                ageRec.applyTurnUpdate(CaptionTurnUpdate{
+                    2,
+                    "an electrical engineering diploma from Esier in Paris in 1983, and joined AT&T Bell Laboratories in 1988.",
+                    "an electrical engineering diploma from Esier in Paris in 1983, and joined AT&T Bell Laboratories in 1988.",
+                    true, false, "", true
+                }, 19500, true, aActs);
+                uint64_t qPrevId = 0; std::string qPrevOrig;
+                EXPECT_TRUE(ageRec.queryMergePrevCandidate(cId, 19500, 12000ULL, qPrevId, qPrevOrig));
+                EXPECT_EQ(qPrevId, pId);
+                EXPECT_EQ(qPrevOrig, std::string("He also received"));
+
+                // Genuine 15s silent pause between turns MUST still be rejected (>12s gap)!
+                CaptionReconciler gapRec;
+                gapRec.applyTurnUpdate(CaptionTurnUpdate{ 1, "He also received", "He also received", true, false, "", true }, 1000, true, aActs);
+                gapRec.updateSegmentTranslation(gapRec.segments()[0].id, "PREV_ZH", true, 1000, true);
+                gapRec.applyTurnUpdate(CaptionTurnUpdate{ 2, "New topic after long silence.", "New topic after long silence.", true, false, "", true }, 16500, true, aActs);
+                EXPECT_TRUE(!gapRec.queryMergePrevCandidate(gapRec.segments()[1].id, 16500, 12000ULL, qPrevId, qPrevOrig));
+
+                // 2. Helium `p:1` live mid-sentence fold (`{"p":1,"op":"r","t":"..."}`) folds seamlessly in-place!
+                CaptionLiveDeltaParsed dLiveFold;
+                EXPECT_TRUE(parseCaptionLiveDeltaJson(
+                    "{\"p\":1,\"op\":\"r\",\"t\":\"\xE4\xBB\x96\xE8\xBF\x98\xE4\xBA\x8E""1983\xE5\xB9\xB4\xE8\x8E\xB7\xE5\xBE\x97\xE7\x94\xB5\xE6\xB0\x94\xE5\xB7\xA5\xE7\xA8\x8B\xE6\x96\x87\xE5\x87\xAD\"}",
+                    dLiveFold,
+                    "an electrical engineering diploma from Esier in Paris in 1983",
+                    "He also received"));
+                EXPECT_TRUE(dLiveFold.mergePrev);
+                EXPECT_EQ(dLiveFold.completed.size(), static_cast<size_t>(1));
+                EXPECT_EQ(dLiveFold.liveOp, std::string("keep"));
+                if (!dLiveFold.completed.empty()) {
+                    EXPECT_EQ(dLiveFold.completed[0].orig, std::string("He also received an electrical engineering diploma from Esier in Paris in 1983"));
+                }
+                CaptionReconciler foldRec;
+                foldRec.applyTurnUpdate(CaptionTurnUpdate{ 1, "He also received", "He also received", true, false, "", true }, 1000, true, aActs);
+                const uint64_t fpId = foldRec.segments()[0].id;
+                foldRec.updateSegmentTranslation(fpId, "PREV_ZH", true, 1000, true);
+                foldRec.applyTurnUpdate(CaptionTurnUpdate{ 2, "", "an electrical engineering diploma from Esier in Paris in 1983", false, false, "", true }, 1500, true, aActs);
+                const uint64_t fcId = foldRec.segments()[1].id;
+                uint64_t newLiveId = 0; std::string newLiveOrig; bool folded = false;
+                EXPECT_TRUE(foldRec.applyModelMergePrevAndLive(
+                    fcId, fpId, "He also received", "an electrical engineering diploma from Esier in Paris in 1983",
+                    dLiveFold.completed, dLiveFold.liveText, false, /*isFinalJob=*/false, 1800,
+                    newLiveId, newLiveOrig, folded));
+                EXPECT_TRUE(folded && newLiveId == fpId);
+                EXPECT_EQ(foldRec.segments().size(), static_cast<size_t>(1));
+                EXPECT_EQ(foldRec.segments()[0].original, std::string("He also received an electrical engineering diploma from Esier in Paris in 1983"));
+
+                // 3. Helium `p:1` multi-line split where `c[0][0]` carries only `Current speech`'s span auto-prepends `<prev>`!
+                CaptionLiveDeltaParsed dMultiMerge;
+                EXPECT_TRUE(parseCaptionLiveDeltaJson(
+                    "{\"p\":1,\"c\":[[\"Insects.\",\"\xE4\xBB\x96\xE8\x8A\xB1\xE4\xBA\x86\xE5\xA5\xBD\xE5\x87\xA0\xE5\xB9\xB4\xE7\xA0\x94\xE7\xA9\xB6\xE6\x98\x86\xE8\x99\xAB\xE3\x80\x82\"],[\"Did anyone help him?\",\"\xE6\x9C\x89\xE4\xBA\xBA\xE5\xB8\xAE\xE4\xBB\x96\xE5\x90\x97\xEF\xBC\x9F\"]]}",
+                    dMultiMerge,
+                    "Insects. Did anyone help him?",
+                    "He spent years studying."));
+                EXPECT_TRUE(dMultiMerge.mergePrev);
+                EXPECT_EQ(dMultiMerge.completed.size(), static_cast<size_t>(2));
+                if (dMultiMerge.completed.size() == 2) {
+                    EXPECT_EQ(dMultiMerge.completed[0].orig, std::string("He spent years studying Insects."));
+                    EXPECT_EQ(dMultiMerge.completed[1].orig, std::string("Did anyone help him?"));
+                }
+            }
+
+            // C6) `gemini-transcribe-live-1` ACTIVITY_END without FINAL, concatenated delayed FINAL,
+            //     disjoint stale FINAL, unbounded anchor slicing, and silent-reset turn recovery!
+            {
+                // 1. Parse both ACTIVITY_START and ACTIVITY_END
+                GeminiLiveServerEvent evS, evE;
+                EXPECT_TRUE(parseGeminiLiveServerMessage("{\"voiceActivity\":{\"type\":\"ACTIVITY_START\",\"audioOffset\":\"0.480s\"}}", evS));
+                EXPECT_TRUE(evS.voiceActivityStart && !evS.voiceActivityEnd);
+                EXPECT_TRUE(parseGeminiLiveServerMessage("{\"voiceActivity\":{\"type\":\"ACTIVITY_END\",\"audioOffset\":\"2.280s\"}}", evE));
+                EXPECT_TRUE(evE.voiceActivityEnd && !evE.voiceActivityStart);
+
+                // 2. Unbounded anchor search in `sliceUncommittedTurnTail` survives +60 CP prepends and -40 CP slides
+                const std::string anc = buildCommittedTurnAnchor({ { "What game do Japanese play in 2026?", "ZH" } });
+                const std::string prependedFinal =
+                    "Earlier delayed context prefix that shifts the cursor right by more than twenty four chars. "
+                    "What game do Japanese play in 2026? I went to Tokyo Game Show.";
+                EXPECT_EQ(sliceUncommittedTurnTail(prependedFinal, 30, anc), std::string("I went to Tokyo Game Show."));
+                const std::string slidWindow = "What game do Japanese play in 2026? Okay, let's get started.";
+                EXPECT_EQ(sliceUncommittedTurnTail(slidWindow, 140, anc), std::string("Okay, let's get started."));
+                // 4-CP tail-anchor fallback handles 1-char ASR revision inside the 16-CP anchor without orphan char bleed
+                const std::string jaAnc = buildCommittedTurnAnchor({ { "\xE4\xBB\x8A\xE3\x83\x97\xE3\x83\xAC\xE3\x82\xA4\xE3\x81\x97\xE3\x81\xA6\xE3\x82\x8B\xE3\x82\xB2\xE3\x83\xBC\xE3\x83\xA0\xE4\xBD\x95\xE3\x81\xBE\xE3\x81\x99\xE3\x81\x8B?", "ZH" } });
+                EXPECT_EQ(sliceUncommittedTurnTail(
+                              "\xE4\xBB\x8A\xE3\x83\x97\xE3\x83\xAC\xE3\x82\xA4\xE3\x81\x97\xE3\x81\xA6\xE3\x82\x8B\xE3\x82\xB2\xE3\x83\xBC\xE3\x83\xA0\xE3\x81\x82\xE3\x82\x8A\xE3\x81\xBE\xE3\x81\x99\xE3\x81\x8B? \xE4\xBB\x8A\xE3\x81\xAF\xE3\x82\xA2\xE3\x83\x8B\xE3\x83\xA1\xE7\x89\x88GTA\xE3\x81\xA7\xE3\x81\x99\xE3\x80\x82",
+                              14, jaAnc),
+                          std::string("\xE4\xBB\x8A\xE3\x81\xAF\xE3\x82\xA2\xE3\x83\x8B\xE3\x83\xA1\xE7\x89\x88GTA\xE3\x81\xA7\xE3\x81\x99\xE3\x80\x82"));
+
+                // 3. Defense-in-depth: silent ASR reset to shorter disjoint text seals stale turn instead of eating speech!
+                CaptionReconciler rstRec;
+                std::vector<RealtimeSegmentAction> rActs;
+                rstRec.applyTurnUpdate(CaptionTurnUpdate{
+                    1, "", "Hey guys, how you doing? Takashi. So today I am going to interview Japanese people. What game do Japanese play in 2026? Okay let's get started.",
+                    false, false, "", true
+                }, 1000, true, rActs);
+                uint64_t newLive = 0; std::string newOrig;
+                EXPECT_TRUE(rstRec.applyModelCommittedSplitAndLive(
+                    rstRec.segments()[0].id,
+                    { { "Hey guys, how you doing? Takashi. So today I am going to interview Japanese people. What game do Japanese play in 2026?", "EN_ZH" } },
+                    "TAIL_ZH", false, false, 1200, newLive, newOrig));
+                // Now server resets `fullText` to a short Japanese utterance under the SAME turnId=1!
+                rstRec.applyTurnUpdate(CaptionTurnUpdate{ 1, "", "Overwatch 2 FPS", false, false, "", true }, 1500, true, rActs);
+                EXPECT_TRUE(rstRec.segments().size() >= 3u);
+                EXPECT_EQ(rstRec.segments().back().original, std::string("Overwatch 2 FPS"));
+
+                // 4. End-to-end WebSocket replay of `REQjE9ICIRs` wire patterns:
+                //    - Turn 1: English interim (232 chars) ended by `ACTIVITY_END` with NO `FINAL` -> MUST finalize cleanly!
+                //    - Turn 2: Next Japanese interview (`Overwatch 2`) -> MUST NOT be black-holed!
+                //    - Turn 3: `ACTIVITY_END` with no `FINAL`, followed by Turn 4 whose `FINAL` concatenates Turn 3+4
+                //              with `Overwatch 2` -> `オーバーウォッチ 2` respelling -> MUST strip Turn 3 with ZERO duplication!
+                LoopbackMockWsServer reqWsSrv;
+                EXPECT_TRUE(reqWsSrv.start([](const LoopbackMockWsServer::ClientConn& cc) {
+                    uint8_t op = 0; std::string msg;
+                    if (!cc.recvMsg(op, msg)) return;
+                    cc.sendText("{\"setupComplete\":{}}");
+                    bool sent = false;
+                    while (cc.recvMsg(op, msg)) {
+                        if (op == 0x8) break;
+                        if (!sent && msg.find("\"audio\"") != std::string::npos) {
+                            sent = true;
+                            cc.sendText("{\"serverContent\":{},\"voiceActivity\":{\"type\":\"ACTIVITY_START\"}}");
+                            cc.sendText("{\"serverContent\":{\"interimInputTranscription\":{\"text\":\"Hey guys, how you doing? Takashi. Today I am interviewing Japanese people at Tokyo Game Show. Okay, let's get started.\"}}}");
+                            platform::sleepMs(25);
+                            // ACTIVITY_END with NO inputTranscription!
+                            cc.sendText("{\"serverContent\":{},\"voiceActivity\":{\"type\":\"ACTIVITY_END\"}}");
+                            platform::sleepMs(30);
+                            cc.sendText("{\"serverContent\":{},\"voiceActivity\":{\"type\":\"ACTIVITY_START\"}}");
+                            cc.sendText("{\"serverContent\":{\"interimInputTranscription\":{\"text\":\"Playing Overwatch 2 right now. What kind of game is it?\"}}}");
+                            platform::sleepMs(25);
+                            // Another ACTIVITY_END with NO inputTranscription!
+                            cc.sendText("{\"serverContent\":{},\"voiceActivity\":{\"type\":\"ACTIVITY_END\"}}");
+                            platform::sleepMs(30);
+                            cc.sendText("{\"serverContent\":{},\"voiceActivity\":{\"type\":\"ACTIVITY_START\"}}");
+                            cc.sendText("{\"serverContent\":{\"interimInputTranscription\":{\"text\":\"It is an FPS team shooter.\"}}}");
+                            platform::sleepMs(25);
+                            // Delayed concatenated FINAL containing Turn 2 (with minor respell) + Turn 3!
+                            cc.sendText("{\"serverContent\":{\"inputTranscription\":{\"text\":\"Playing Over watch 2 right now. What kind of game is it? It is an FPS team shooter.\",\"languageCode\":\"en\"}}}");
+                            cc.sendText("{\"serverContent\":{\"generationComplete\":true}}");
+                            cc.sendText("{\"serverContent\":{},\"voiceActivity\":{\"type\":\"ACTIVITY_END\"}}");
+                        }
+                    }
+                }));
+
+                std::mutex wmu;
+                std::condition_variable wcv;
+                std::vector<CaptionTurnUpdate> wUpdates;
+                CaptionReconciler wRec;
+                RealtimeCaptionSession wrt;
+                RealtimeSessionConfig wcfg;
+                wcfg.kind = RealtimeStreamKind::GeminiLiveTranscribe;
+                wcfg.endpoint = "http://127.0.0.1:" + std::to_string(reqWsSrv.port()) + "/v1beta";
+                wcfg.apiKey = "test-key";
+                RealtimeCaptionCallbacks wcbs;
+                wcbs.onTurnUpdate = [&](const CaptionTurnUpdate& u) {
+                    std::lock_guard<std::mutex> lk(wmu);
+                    std::vector<RealtimeSegmentAction> acts;
+                    wRec.applyTurnUpdate(u, platform::monotonicMs(), false, acts);
+                    wUpdates.push_back(u);
+                    wcv.notify_all();
+                };
+                wrt.start(wcfg, std::move(wcbs));
+                for (int i = 0; i < 80 && !wrt.isConnected(); ++i) platform::sleepMs(15);
+                auto pcmW = makeTestSpeechPcm16(300);
+                wrt.pushPcm16(pcmW.data(), pcmW.size());
+                {
+                    std::unique_lock<std::mutex> lk(wmu);
+                    wcv.wait_for(lk, std::chrono::seconds(4), [&]() {
+                        int finals = 0;
+                        for (const auto& u : wUpdates) if (u.isFinal) ++finals;
+                        return finals >= 3;
+                    });
+                }
+                wrt.stop();
+                reqWsSrv.stop();
+
+                EXPECT_EQ(wRec.segments().size(), static_cast<size_t>(3));
+                if (wRec.segments().size() == 3) {
+                    EXPECT_TRUE(wRec.segments()[0].original.find("Hey guys") != std::string::npos);
+                    EXPECT_TRUE(wRec.segments()[1].original.find("Overwatch 2") != std::string::npos);
+                    EXPECT_EQ(wRec.segments()[2].original, std::string("It is an FPS team shooter."));
+                }
             }
         }
     }

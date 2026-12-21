@@ -294,12 +294,20 @@ bool isOllamaMandatoryLowThinkModel(const std::string& model) {
     return toLowerAscii(trimAscii(model)).find("gpt-oss") != std::string::npos;
 }
 
+bool isGeminiHeliumModel(const std::string& model) {
+    return toLowerAscii(trimAscii(model)).find("helium") != std::string::npos;
+}
+
 bool isSlowerCloudReasoningModel(const std::string& model) {
     std::string low = toLowerAscii(trimAscii(model));
     if (low.empty()) return false;
+    if (isGeminiHeliumModel(low)) return false;
     return low.find("gemini-3.7") != std::string::npos ||
            low.find("gemini-3.8") != std::string::npos ||
            low.find("gemini-4") != std::string::npos ||
+           low.find("gemini-hydrogen") != std::string::npos ||
+           low.find("gemini-neon") != std::string::npos ||
+           low.find("gemini-carbon") != std::string::npos ||
            low.find("-pro") != std::string::npos ||
            isOpenAiReasoningModel(low) ||
            low.find("reasoner") != std::string::npos;
@@ -479,9 +487,13 @@ std::string chooseDefaultReasoningEffort(const std::string& endpoint, const std:
         lowMd.find("gemini-") != std::string::npos) {
         if (lowMd.find("gemini-2.5-pro") != std::string::npos) return "low";
         if (lowMd.find("gemini-2.5-") != std::string::npos) return "none";
+        if (lowMd.find("helium") != std::string::npos) return "minimal";
         if (lowMd.find("gemini-3.7") != std::string::npos ||
             lowMd.find("gemini-3.8") != std::string::npos ||
             lowMd.find("gemini-4") != std::string::npos ||
+            lowMd.find("gemini-hydrogen") != std::string::npos ||
+            lowMd.find("gemini-neon") != std::string::npos ||
+            lowMd.find("gemini-carbon") != std::string::npos ||
             lowMd.find("gemini-flash-latest") != std::string::npos ||
             lowMd.find("-pro") != std::string::npos) {
             return "low";

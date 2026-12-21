@@ -353,7 +353,7 @@ struct AiConfig {
     bool cloudVisionEnabled = true;
     // Generalized Cloud multi-API / smart parallel pipeline (optional; blank models reuse cloudModel)
     bool cloudFastPipeline = false;
-    std::string cloudTranslateModel;     // Optional fast translator (e.g. "gemini-3.6-flash"; empty = cloudModel)
+    std::string cloudTranslateModel;     // Optional fast translator (e.g. "gemini-helium"; empty = cloudModel)
     std::string cloudDecisionModel;      // Optional fast classifier/decision model (e.g. "gemini-decision-2")
 
     // Hugging Face model market download settings

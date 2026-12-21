@@ -944,7 +944,15 @@ void RealtimeCaptionSession::runLoop() {
                 const uint64_t chunkMs = std::max<uint64_t>(20ULL, (item.pcm.size() * 1000ULL) / kCaptionSampleRate);
                 totalAudioSentMs += chunkMs;
                 if (item.isAudible) {
-                    activeAudioSinceServerRxMs += chunkMs;
+                    // When server neural VAD is active and explicitly reports non-speech (post-ACTIVITY_END),
+                    // skip accumulating stall time during background music/applause so healthy sockets aren't reset.
+                    const bool serverQuietBetweenTurns =
+                        (wireMode == GeminiLiveWireMode::DedicatedTranscribe) &&
+                        sawServerVadEvent_.load(std::memory_order_acquire) &&
+                        !serverInActivity_.load(std::memory_order_acquire);
+                    if (!serverQuietBetweenTurns) {
+                        activeAudioSinceServerRxMs += chunkMs;
+                    }
                     hasUncommittedAudio = true;
                     lastAudibleFinalSeq = serverFinalSeq_.load(std::memory_order_acquire);
                 }

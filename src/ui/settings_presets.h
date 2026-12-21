@@ -102,10 +102,9 @@ enum ActionKind : int {
 
 inline StrId geminiTranslateOptionSubId(int idx) {
     switch (idx) {
-        case 1:  return StrId::SetGemTrans38Sub;
-        case 2:  return StrId::SetGemTrans35LiteSub;
-        case 3:  return StrId::SetGemTransLive4Sub;
-        default: return StrId::SetGemTrans36Sub;
+        case 1:  return StrId::SetGemTrans35LiteSub;
+        case 2:  return StrId::SetGemTransLive4Sub;
+        default: return StrId::SetGemTransHeliumSub;
     }
 }
 

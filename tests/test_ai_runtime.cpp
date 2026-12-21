@@ -748,6 +748,9 @@ void testCloudApiOptimizations() {
     const std::string gemEp = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions";
     EXPECT_EQ(chooseDefaultReasoningEffort(gemEp, "gemini-3.5-flash-lite"), std::string("minimal"));
     EXPECT_EQ(chooseDefaultReasoningEffort(gemEp, "gemini-3.6-flash"), std::string("minimal"));
+    EXPECT_EQ(chooseDefaultReasoningEffort(gemEp, "gemini-helium"), std::string("minimal"));
+    EXPECT_EQ(chooseDefaultReasoningEffort(gemEp, "gemini-4-helium"), std::string("minimal"));
+    EXPECT_EQ(chooseDefaultReasoningEffort(gemEp, "gemini-4-hydrogen"), std::string("low"));
     EXPECT_EQ(chooseDefaultReasoningEffort(gemEp, "gemini-2.5-flash"), std::string("none"));
     EXPECT_EQ(chooseDefaultReasoningEffort(gemEp, "gemini-2.5-pro"), std::string("low"));
     EXPECT_EQ(chooseDefaultReasoningEffort("https://openrouter.ai/api/v1/chat/completions", "google/gemini-3.5-flash-lite"),

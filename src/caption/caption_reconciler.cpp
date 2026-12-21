@@ -638,6 +638,7 @@ uint64_t CaptionReconciler::beginSegment(bool isContinuation, uint64_t nowMs) {
     seg.id = nextId_++;
     seg.streaming = true;
     seg.isContinuation = isContinuation;
+    seg.createdAtMs = nowMs;
     seg.updatedAtMs = nowMs;
     const uint64_t id = seg.id;
     insertSegmentOrdered(std::move(seg));
@@ -698,6 +699,7 @@ bool CaptionReconciler::upsertStreamingSegment(uint64_t segId,
         created.id = segId;
         created.streaming = true;
         created.isContinuation = isContinuation;
+        created.createdAtMs = nowMs;
         created.updatedAtMs = nowMs;
         insertSegmentOrdered(std::move(created));
     } else {
@@ -741,6 +743,7 @@ bool CaptionReconciler::upsertSegmentOriginalDraft(uint64_t segId,
         created.streaming = stillStreaming;
         created.isContinuation = isContinuation;
         created.original = clean;
+        created.createdAtMs = nowMs;
         created.updatedAtMs = nowMs;
         insertSegmentOrdered(std::move(created));
         lastActivityMs_ = nowMs;
@@ -820,8 +823,10 @@ void CaptionReconciler::finalizeSegment(uint64_t segId,
 
         auto parts = splitModelNewlineSegments(*it);
         if (parts.size() >= 2) {
+            const uint64_t origCreatedMs = it->createdAtMs ? it->createdAtMs : nowMs;
             parts[0].id = segId;
             parts[0].streaming = false;
+            parts[0].createdAtMs = origCreatedMs;
             parts[0].updatedAtMs = nowMs;
             *it = std::move(parts[0]);
 
@@ -829,6 +834,7 @@ void CaptionReconciler::finalizeSegment(uint64_t segId,
             for (size_t k = 1; k < parts.size(); ++k) {
                 parts[k].id = nextId_++;
                 parts[k].streaming = false;
+                parts[k].createdAtMs = nowMs;
                 parts[k].updatedAtMs = nowMs;
                 insertPos = std::next(segments_.insert(insertPos, std::move(parts[k])));
             }

@@ -39,6 +39,7 @@ struct CaptionSegment {
     bool isContinuation = false;
     uint64_t updatedAtMs = 0;
     bool sameLanguage = false; // True only when confirmed already in target language (no translation needed)
+    uint64_t createdAtMs = 0;  // Creation timestamp for measuring inter-turn pause gaps independent of turn duration
 
     bool empty() const { return original.empty() && translation.empty(); }
 };

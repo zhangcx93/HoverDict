@@ -244,7 +244,8 @@ std::string buildCloudHoverSystemPrompt(const std::string& targetLang,
                                         const std::string& sourceHintLine,
                                         const std::string& dictGapRule,
                                         const std::string& hoverExamples,
-                                        bool includeAlignments = true);
+                                        bool includeAlignments = true,
+                                        bool compactHelium = false);
 std::string buildStandaloneContextSystemPrompt(const std::string& targetLang,
                                                const std::string& dictGapRule,
                                                const std::string& hoverExamples);

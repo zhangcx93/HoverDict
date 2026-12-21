@@ -525,8 +525,7 @@ static constexpr ZhOverride kZhTable[] = {
     { StrId::SetLibInUseTts, "使用中（朗读）", "使用中（朗讀）" },
     { StrId::SetTtsManagedInAiHintFmt, "当前语音引擎（{0}）由「AI 设置」统一控制。", "目前語音引擎（{0}）由「AI 設定」統一控制。" },
     { StrId::SetLblGeminiTransModel, "翻译模型", "翻譯模型" },
-    { StrId::SetGemTrans36Sub, "实时转写 + 3.6 Flash · 质量与成本均衡", "即時轉寫 + 3.6 Flash · 品質與成本均衡" },
-    { StrId::SetGemTrans38Sub, "实时转写 + 3.8 Flash · 最新 Flash 翻译质量", "即時轉寫 + 3.8 Flash · 最新 Flash 翻譯品質" },
+    { StrId::SetGemTransHeliumSub, "实时转写 + Helium · 最佳翻译质量、高速且省流", "即時轉寫 + Helium · 最佳翻譯品質、高速且省費" },
     { StrId::SetGemTrans35LiteSub, "实时转写 + 3.5 Flash-Lite · 最快速度与最低成本", "即時轉寫 + 3.5 Flash-Lite · 最快速度與最低成本" },
     { StrId::SetGemTransLive4Sub, "原生实时语音同传 · 最低延迟（费用较高）", "原生即時語音同傳 · 最低延遲（費用較高）" },
 };

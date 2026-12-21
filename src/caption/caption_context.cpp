@@ -30,7 +30,7 @@ bool isUsableContextReasonerConfig(const AppConfig& cfg,
     if (outEp.empty() || outModel.empty() || isDedicatedMtModelName(outModel)) return false;
 
     // In hybrid cloud configs (e.g. Official Gemini where primary is `gemini-3.5-flash-lite`
-    // and translateModel is `gemini-3.6-flash`), run the low-frequency background context reasoner
+    // and translateModel is `gemini-helium`), run the low-frequency background context reasoner
     // on the smarter non-lite multimodal model for higher screen OCR, language detection, and
     // homophone-audit accuracy without losing vision support.
     if (prov != AiProvider::BuiltinLocal &&
@@ -464,13 +464,14 @@ void CaptionContextAccumulator::workerLoop() {
         }
         if (cancel->load(std::memory_order_acquire)) continue;
 
+        const bool isHeliumCtx = !isLocal && ai_detail::isGeminiHeliumModel(model);
         ai_detail::ChatCallRequest req;
         req.endpoint = ep; req.model = model; req.apiKey = apiKey;
         req.maxTokens = isLocal ? 260 : 640; req.timeoutMs = 12000;
         req.cancelFlag = cancel.get(); req.schema = ai_detail::AiJsonSchemaKind::None;
-        req.allowLocalTransientRetry = false; req.preferLowThinking = !isLocal;
+        req.allowLocalTransientRetry = false; req.preferLowThinking = !isLocal && !isHeliumCtx;
         req.allowHedge = false;
-        if (hasScreenshot) { req.jpegImage = &jpeg; req.imageDetail = isLocal ? "low" : "medium"; }
+        if (hasScreenshot) { req.jpegImage = &jpeg; req.imageDetail = (isLocal || isHeliumCtx) ? "low" : "medium"; }
         buildCaptionContextReasonerPrompts(cfg.targetLanguage, hardWipePrior ? CaptionSessionContext{} : prevCtx,
                                            recentDialogue, hasScreenshot, req.systemPrompt, req.userText, windowContextLine);
 

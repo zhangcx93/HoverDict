@@ -834,14 +834,14 @@ void testLiveCaptionPipelineAndLayout() {
 
         // C) Pure wall-clock CaptionSpeculativeGate (zero content heuristics) & CaptionOrchestrator config sync
         CaptionSpeculativeGate gate;
-        // First appearance starts the 550ms cloud warm window (does not fire on 1-word frame 0)
+        // First appearance starts the 300ms cloud warm window (does not fire on 1-word frame 0)
         EXPECT_TRUE(!gate.shouldSubmit(1, "But I", CaptionDisplayMode::Bilingual, 1000));
-        EXPECT_TRUE(!gate.shouldSubmit(1, "But I still", CaptionDisplayMode::Bilingual, 1450));
-        // At +550ms, Bilingual mode DOES translate live while the speaker is still talking!
-        EXPECT_TRUE(gate.shouldSubmit(1, "But I still wanted to start off", CaptionDisplayMode::Bilingual, 1600));
-        // Within 1500ms cadence -> holds calm; after 1500ms -> dispatches next live append!
-        EXPECT_TRUE(!gate.shouldSubmit(1, "But I still wanted to start off in the", CaptionDisplayMode::Bilingual, 2800));
-        EXPECT_TRUE(gate.shouldSubmit(1, "But I still wanted to start off in the 30th edition", CaptionDisplayMode::Bilingual, 3150));
+        EXPECT_TRUE(!gate.shouldSubmit(1, "But I still", CaptionDisplayMode::Bilingual, 1250));
+        // At +350ms, Bilingual mode DOES translate live while the speaker is still talking!
+        EXPECT_TRUE(gate.shouldSubmit(1, "But I still wanted to start off", CaptionDisplayMode::Bilingual, 1350));
+        // Within 1050ms cadence -> holds calm; after 1050ms -> dispatches next live append!
+        EXPECT_TRUE(!gate.shouldSubmit(1, "But I still wanted to start off in the", CaptionDisplayMode::Bilingual, 2200));
+        EXPECT_TRUE(gate.shouldSubmit(1, "But I still wanted to start off in the 30th edition", CaptionDisplayMode::Bilingual, 2450));
         // Model-closed sentence peel (`forceImmediate`) submits immediately once per unique text
         EXPECT_TRUE(gate.shouldSubmit(1, "First completed sentence.", CaptionDisplayMode::Bilingual, 3250, false, true));
         EXPECT_TRUE(!gate.shouldSubmit(1, "First completed sentence.", CaptionDisplayMode::Bilingual, 3350, false, true));
@@ -1437,16 +1437,16 @@ void testLiveCaptionPipelineAndLayout() {
         // D) Pure wall-clock cadence in TranslationOnly mode (zero word/script/comma/diff heuristics!)
         {
             CaptionSpeculativeGate transGate;
-            // First seen at t=1000 -> waits 550ms warm window before first live submission
+            // First seen at t=1000 -> waits 300ms warm window before first live submission
             EXPECT_TRUE(!transGate.shouldSubmit(7, "First words", CaptionDisplayMode::TranslationOnly, 1000));
-            EXPECT_TRUE(!transGate.shouldSubmit(7, "First words growing", CaptionDisplayMode::TranslationOnly, 1450));
-            // At t=1600 (>= 550ms elapsed) -> submits live immediately
-            EXPECT_TRUE(transGate.shouldSubmit(7, "First words growing more", CaptionDisplayMode::TranslationOnly, 1600));
-            // Identical text or < 1500ms cadence -> suppressed
+            EXPECT_TRUE(!transGate.shouldSubmit(7, "First words growing", CaptionDisplayMode::TranslationOnly, 1250));
+            // At t=1350 (>= 300ms elapsed) -> submits live immediately
+            EXPECT_TRUE(transGate.shouldSubmit(7, "First words growing more", CaptionDisplayMode::TranslationOnly, 1350));
+            // Identical text or < 1050ms cadence -> suppressed
             EXPECT_TRUE(!transGate.shouldSubmit(7, "First words growing more", CaptionDisplayMode::TranslationOnly, 5000));
-            EXPECT_TRUE(!transGate.shouldSubmit(7, "First words growing even more", CaptionDisplayMode::TranslationOnly, 2800));
-            // >= 1500ms later with updated text -> submits next pure time-paced update
-            EXPECT_TRUE(transGate.shouldSubmit(7, "First words growing even more", CaptionDisplayMode::TranslationOnly, 3150));
+            EXPECT_TRUE(!transGate.shouldSubmit(7, "First words growing even more", CaptionDisplayMode::TranslationOnly, 2200));
+            // >= 1050ms later with updated text -> submits next pure time-paced update
+            EXPECT_TRUE(transGate.shouldSubmit(7, "First words growing even more", CaptionDisplayMode::TranslationOnly, 2450));
         }
 
         // E) buildAsrContinuationPrompt excludes ALL rows of the currently open turn (zero self-echo!)
@@ -1591,9 +1591,9 @@ void testLiveCaptionPipelineAndLayout() {
             // H4) Pure wall-clock cadence updates revised text cleanly after cadence elapses (zero content heuristics)
             CaptionSpeculativeGate retractGate;
             EXPECT_TRUE(!retractGate.shouldSubmit(99, "We need to fix that bug", CaptionDisplayMode::TranslationOnly, 1000));
-            EXPECT_TRUE(retractGate.shouldSubmit(99, "We need to fix that bug", CaptionDisplayMode::TranslationOnly, 1600));
-            EXPECT_TRUE(!retractGate.shouldSubmit(99, "We need to fix", CaptionDisplayMode::TranslationOnly, 2800));
-            EXPECT_TRUE(retractGate.shouldSubmit(99, "We need to fix", CaptionDisplayMode::TranslationOnly, 3200));
+            EXPECT_TRUE(retractGate.shouldSubmit(99, "We need to fix that bug", CaptionDisplayMode::TranslationOnly, 1350));
+            EXPECT_TRUE(!retractGate.shouldSubmit(99, "We need to fix", CaptionDisplayMode::TranslationOnly, 2200));
+            EXPECT_TRUE(retractGate.shouldSubmit(99, "We need to fix", CaptionDisplayMode::TranslationOnly, 2450));
         }
     }
 

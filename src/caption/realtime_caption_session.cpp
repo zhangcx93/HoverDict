@@ -108,6 +108,8 @@ std::string RealtimeCaptionSession::activeModelName() const {
 }
 
 void RealtimeCaptionSession::resetPerConnectionParserState() {
+    sawServerVadEvent_.store(false, std::memory_order_release);
+    serverInActivity_.store(false, std::memory_order_release);
     std::lock_guard<std::mutex> plk(parseMu_);
     geminiTurnId_ = 0;
     fallbackAccum_.clear();
@@ -117,6 +119,8 @@ void RealtimeCaptionSession::resetPerConnectionParserState() {
     openaiItemOrder_.clear();
     activeOpenAiItemId_.clear();
     lastEmittedInterim_.clear();
+    lastActivitySealedNorm_.clear();
+    lastActivitySealedAnchor_.clear();
     hadInterimInOpenTurn_ = false;
     liveTransInAccum_.clear();
     liveTransOutAccum_.clear();
@@ -747,6 +751,11 @@ void RealtimeCaptionSession::handleIncomingJson(const std::shared_ptr<WsConnStat
         }
 
         const bool isDedicatedTranscribe = (wireMode == GeminiLiveWireMode::DedicatedTranscribe);
+        if (isDedicatedTranscribe && (ev.voiceActivityStart || ev.voiceActivityEnd)) {
+            sawServerVadEvent_.store(true, std::memory_order_release);
+            serverInActivity_.store(ev.voiceActivityStart && !ev.voiceActivityEnd, std::memory_order_release);
+            lastServerRxMs_.store(platform::monotonicMs(), std::memory_order_release);
+        }
 
         // Per Google's `live-transcribe` contract: if the same server frame already contains the
         // authoritative finalized `inputTranscription`, skip the superseded speculative interim.
@@ -757,51 +766,58 @@ void RealtimeCaptionSession::handleIncomingJson(const std::shared_ptr<WsConnStat
             {
                 std::lock_guard<std::mutex> plk(parseMu_);
                 if (!clean.empty() && clean != lastEmittedInterim_) {
-                    if (geminiTurnId_ == 0) {
-                        geminiTurnId_ = ++nextTurnId_;
-                    }
+                    if (geminiTurnId_ == 0) geminiTurnId_ = ++nextTurnId_;
                     curTurnId = geminiTurnId_;
                     lastEmittedInterim_ = clean;
                     hadInterimInOpenTurn_ = true;
                     emit = true;
                 }
             }
+            if (!clean.empty()) lastServerRxMs_.store(platform::monotonicMs(), std::memory_order_release);
             if (emit) {
-                lastServerRxMs_.store(platform::monotonicMs(), std::memory_order_release);
-                CaptionTurnUpdate upd;
-                upd.turnId = curTurnId;
-                upd.fullText = clean;
-                upd.isFinal = false;
-                upd.atomicTurnRow = isDedicatedTranscribe;
-                upd.detectedLanguageCode = ev.inputLanguageCode;
-                emitTurnUpdate(upd);
+                emitTurnUpdate(CaptionTurnUpdate{ curTurnId, {}, clean, false, false, {}, isDedicatedTranscribe, ev.inputLanguageCode });
             }
         }
 
         if (!ev.finalText.empty()) {
             if (isDedicatedTranscribe) {
-                const std::string clean = sanitizeCaptionTranscript(ev.finalText);
+                std::string clean = sanitizeCaptionTranscript(ev.finalText);
+                std::string prevInterim, prevSealedNorm, prevSealedAnchor;
                 bool sealOpenInterim = false;
                 uint64_t turnId = 0;
                 {
                     std::lock_guard<std::mutex> plk(parseMu_);
                     turnId = (geminiTurnId_ != 0) ? geminiTurnId_ : ++nextTurnId_;
                     geminiTurnId_ = 0;
-                    lastEmittedInterim_.clear();
+                    prevInterim = std::move(lastEmittedInterim_);
+                    prevSealedNorm = std::move(lastActivitySealedNorm_);
+                    prevSealedAnchor = std::move(lastActivitySealedAnchor_);
                     sealOpenInterim = hadInterimInOpenTurn_;
                     hadInterimInOpenTurn_ = false;
                 }
                 lastServerRxMs_.store(platform::monotonicMs(), std::memory_order_release);
                 serverFinalSeq_.fetch_add(1, std::memory_order_acq_rel);
+                if (!clean.empty() && !prevSealedNorm.empty() && !prevSealedAnchor.empty()) {
+                    const std::string cNorm = normalizeCaptionCompareKey(clean);
+                    const size_t headN = std::min<size_t>(prevSealedNorm.size(), 8u);
+                    const size_t sealedCps = countUtf8Codepoints(prevSealedNorm);
+                    if (headN > 0 && countUtf8Codepoints(cNorm) > sealedCps &&
+                        cNorm.compare(0, headN, prevSealedNorm, 0, headN) == 0 &&
+                        cNorm.find(prevSealedAnchor) != std::string::npos) {
+                        clean = sliceUncommittedTurnTail(clean, sealedCps, prevSealedAnchor);
+                    }
+                }
+                if (sealOpenInterim && !prevInterim.empty() && !clean.empty()) {
+                    const std::string pNorm = normalizeCaptionCompareKey(prevInterim);
+                    const std::string cNorm = normalizeCaptionCompareKey(clean);
+                    const size_t probe = std::min<size_t>(cNorm.size(), 8u);
+                    if (countUtf8Codepoints(pNorm) >= 20u && countUtf8Codepoints(cNorm) * 2u < countUtf8Codepoints(pNorm) &&
+                        probe > 0 && pNorm.find(cNorm.data(), 0, probe) == std::string::npos) {
+                        clean = prevInterim;
+                    }
+                }
                 if (!clean.empty() || sealOpenInterim) {
-                    CaptionTurnUpdate upd;
-                    upd.turnId = turnId;
-                    upd.stablePrefix = clean;
-                    upd.fullText = clean;
-                    upd.isFinal = true;
-                    upd.atomicTurnRow = true;
-                    upd.detectedLanguageCode = ev.inputLanguageCode;
-                    emitTurnUpdate(upd);
+                    emitTurnUpdate(CaptionTurnUpdate{ turnId, clean, clean, true, false, {}, true, ev.inputLanguageCode });
                 }
             } else {
                 std::string interimToEmit;
@@ -843,21 +859,26 @@ void RealtimeCaptionSession::handleIncomingJson(const std::shared_ptr<WsConnStat
                     emitTurnUpdate(CaptionTurnUpdate{ turnId, {}, interimToEmit, /*isFinal=*/false });
                 }
             }
-        } else if (isDedicatedTranscribe && (ev.turnComplete || ev.generationComplete || ev.inputFinished)) {
+        } else if (isDedicatedTranscribe && (ev.turnComplete || ev.generationComplete || ev.inputFinished || ev.voiceActivityEnd)) {
             bool sealOpenInterim = false;
+            std::string sealedText;
             uint64_t turnId = 0;
             {
                 std::lock_guard<std::mutex> plk(parseMu_);
                 turnId = geminiTurnId_;
                 geminiTurnId_ = 0;
-                lastEmittedInterim_.clear();
+                sealedText = std::move(lastEmittedInterim_);
                 sealOpenInterim = hadInterimInOpenTurn_;
                 hadInterimInOpenTurn_ = false;
+                if (ev.voiceActivityEnd && sealOpenInterim && !sealedText.empty()) {
+                    lastActivitySealedNorm_ = normalizeCaptionCompareKey(sealedText);
+                    lastActivitySealedAnchor_ = buildCommittedTurnAnchor({ CaptionCommittedLine{ sealedText, {} } });
+                }
             }
             lastServerRxMs_.store(platform::monotonicMs(), std::memory_order_release);
             serverFinalSeq_.fetch_add(1, std::memory_order_acq_rel);
             if (sealOpenInterim) {
-                emitTurnUpdate(CaptionTurnUpdate{ turnId, {}, {}, /*isFinal=*/true });
+                emitTurnUpdate(CaptionTurnUpdate{ turnId, sealedText, sealedText, true, false, {}, true, ev.inputLanguageCode });
             }
         } else if (!isDedicatedTranscribe && (ev.turnComplete || ev.hasModelOutput)) {
             flushFallbackAccumIfNeeded(/*force=*/true);

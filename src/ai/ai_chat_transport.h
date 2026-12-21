@@ -61,6 +61,7 @@ struct ChatCallRequest {
     // Optional native multi-turn prior conversation pairs (`{user, assistant}`) emitted before `userText`
     // for zero-bleed dialogue context and automatic llama-server KV prompt-cache reuse.
     std::vector<std::pair<std::string, std::string>> historyTurns = {};
+    const char* serviceTier = nullptr; // Optional Gemini serviceTier (e.g. "flex" for 50%-off background tasks)
 };
 
 struct ChatCallResponse {
@@ -97,6 +98,7 @@ void resetAdaptiveHedgeStateForTests();
 
 bool isLikelyThinkingModelName(const std::string& model);
 bool isOllamaMandatoryLowThinkModel(const std::string& model);
+bool isGeminiHeliumModel(const std::string& model);
 bool isSlowerCloudReasoningModel(const std::string& model);
 bool isVisionRejectionError(int statusCode, const std::string& responseBody);
 std::string sanitizeErrorSnippet(std::string s);

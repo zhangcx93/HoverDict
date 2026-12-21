@@ -429,7 +429,8 @@ bool parseGeminiLiveServerMessage(const std::string& jsonText, GeminiLiveServerE
         const std::string vaType = !va.get("voiceActivityType").asString().empty()
             ? va.get("voiceActivityType").asString()
             : va.get("type").asString();
-        if (vaType == "ACTIVITY_END") out.voiceActivityEnd = true;
+        if (vaType == "ACTIVITY_START") out.voiceActivityStart = true;
+        else if (vaType == "ACTIVITY_END") out.voiceActivityEnd = true;
     }
     if (root.has("serverContent") && root.get("serverContent").isObject()) {
         const auto& sc = root.get("serverContent");

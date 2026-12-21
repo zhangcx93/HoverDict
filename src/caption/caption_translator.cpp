@@ -56,6 +56,18 @@ bool mightStillBeSameSentinelPrefix(const std::string& raw) {
     return lo.size() <= 6 && std::string(kFull).compare(0, lo.size(), lo) == 0;
 }
 
+bool isMinorEditContinuation(const std::string& prevNorm, const std::string& nextNorm) {
+    if (prevNorm.empty() || nextNorm.size() <= prevNorm.size()) return false;
+    if (nextNorm.compare(0, prevNorm.size(), prevNorm) == 0) return true;
+    if (prevNorm.size() < 12u) return false;
+    size_t total = 0, matched = 0;
+    for (size_t i = 0; i + 4u <= prevNorm.size(); i += 4u) {
+        ++total;
+        if (nextNorm.find(prevNorm.data() + i, 0, 4u) != std::string::npos) ++matched;
+    }
+    return total > 0 && (matched * 100u >= total * 70u);
+}
+
 } // namespace
 
 CaptionTranslationPool::CaptionTranslationPool() = default;
@@ -102,6 +114,7 @@ void CaptionTranslationPool::configure(const AppConfig& cfg, CaptionTranslateCal
             latestRevBySeg_.clear();
             latestFinalRevBySeg_.clear();
             latestAppliedRevBySeg_.clear();
+            consecutiveSpecCancelsBySeg_.clear();
             completedBySeg_.clear();
             for (auto& slot : inFlight_) {
                 if (slot.cancel) slot.cancel->store(true, std::memory_order_release);
@@ -123,6 +136,7 @@ void CaptionTranslationPool::resetSession(uint64_t newSessionGen) {
         latestRevBySeg_.clear();
         latestFinalRevBySeg_.clear();
         latestAppliedRevBySeg_.clear();
+        consecutiveSpecCancelsBySeg_.clear();
         completedBySeg_.clear();
         for (auto& slot : inFlight_) {
             if (slot.cancel) slot.cancel->store(true, std::memory_order_release);
@@ -144,6 +158,7 @@ void CaptionTranslationPool::cancelSegment(uint64_t sessionGen, uint64_t segId, 
             latestFinalRevBySeg_.erase(segId);
         }
         completedBySeg_.erase(segId);
+        consecutiveSpecCancelsBySeg_.erase(segId);
         pending_.erase(std::remove_if(pending_.begin(), pending_.end(), [&](const QueuedEntry& e) {
             return e.job.segId == segId;
         }), pending_.end());
@@ -250,22 +265,32 @@ void CaptionTranslationPool::submit(CaptionTranslateJob job) {
                 if (it->first < minKeep) it = completedBySeg_.erase(it);
                 else ++it;
             }
+            for (auto it = consecutiveSpecCancelsBySeg_.begin(); it != consecutiveSpecCancelsBySeg_.end(); ) {
+                if (it->first < minKeep) it = consecutiveSpecCancelsBySeg_.erase(it);
+                else ++it;
+            }
         }
 
         for (auto& slot : inFlight_) {
-            if (slot.segId != job.segId || slot.revision >= rev || !slot.cancel) continue;
+            if (slot.segId != job.segId || slot.revision >= rev || !slot.cancel ||
+                slot.cancel->load(std::memory_order_acquire)) continue;
             if (job.isFinal) {
                 slot.cancel->store(true, std::memory_order_release);
             } else {
-                const bool extendsInFlightPrefix =
+                const bool sameTargetAndModel = (slot.targetLang == effTargetLang && slot.model == wantModel);
+                const bool keepRunning =
+                    sameTargetAndModel &&
                     !slot.origNormKey.empty() && normKey.size() >= slot.origNormKey.size() &&
-                    normKey.compare(0, slot.origNormKey.size(), slot.origNormKey) == 0 &&
-                    slot.targetLang == effTargetLang && slot.model == wantModel;
-                // Cancel stale speculative jobs immediately whenever ASR auto-corrected the in-flight prefix
-                // (or target/model changed), while keeping pure right-extensions running so live translation
-                // updates continuously instead of starving behind repeated pre-completion cancellations.
-                if (!extendsInFlightPrefix) {
+                    (normKey.compare(0, slot.origNormKey.size(), slot.origNormKey) == 0 ||
+                     isMinorEditContinuation(slot.origNormKey, normKey));
+                auto& cancelStreak = consecutiveSpecCancelsBySeg_[job.segId];
+                // Cancel stale speculative jobs on genuine prefix rewrites (or target/model change),
+                // while keeping growing continuations with minor ASR edits running and capping
+                // consecutive speculative cancels per segment to 1 without a completion so live
+                // translation updates can never starve behind continuous ASR disfluency churn.
+                if (!keepRunning && (!sameTargetAndModel || cancelStreak == 0u)) {
                     slot.cancel->store(true, std::memory_order_release);
+                    if (sameTargetAndModel) ++cancelStreak;
                 }
             }
         }
@@ -473,6 +498,7 @@ void CaptionTranslationPool::workerMain() {
                 if (cur && entry.job.sessionGen == activeSessionGen_) {
                     auto& applied = latestAppliedRevBySeg_[entry.job.segId];
                     if (entry.revision > applied) applied = entry.revision;
+                    consecutiveSpecCancelsBySeg_.erase(entry.job.segId);
                     if (cacheableOk && !normKey.empty()) {
                         completedBySeg_[entry.job.segId] = CompletedSegCache{
                             entry.job.originalText, normKey, targetLang, activeModel, cacheTrans
@@ -533,13 +559,13 @@ void CaptionTranslationPool::workerMain() {
         req.model = activeModel;
         req.apiKey = entry.job.target.apiKey;
         req.maxTokens = (isGeminiDelta || isLocalLines) ? 512 : 320;
-        req.timeoutMs = isLocal ? 9000 : 7500;
+        req.timeoutMs = isLocal ? 9000 : (entry.job.isFinal ? 7500 : 5500);
         req.cancelFlag = cancel.get();
         req.schema = isGeminiDelta ? ai_detail::AiJsonSchemaKind::CaptionLiveDelta
                    : (isLocalLines ? ai_detail::AiJsonSchemaKind::CaptionLocalLines
                                    : ai_detail::AiJsonSchemaKind::None);
         req.allowLocalTransientRetry = isLocal;
-        req.allowHedge = !isLocal && entry.job.isFinal;
+        req.allowHedge = !isLocal;
 
         auto configureRequestBody = [&](bool includeDraft, bool permitSame) {
             req.systemPrompt.clear();
@@ -547,7 +573,9 @@ void CaptionTranslationPool::workerMain() {
             req.historyTurns.clear();
             const bool effIsFinal = entry.job.isFinal || promotedFinal->load(std::memory_order_acquire);
             if (isGeminiDelta) {
-                req.systemPrompt = buildGeminiLiveDeltaSystemPrompt(destLang, entry.job.sceneContextBlock);
+                req.systemPrompt = ai_detail::isGeminiHeliumModel(activeModel)
+                    ? buildGeminiHeliumDeltaSystemPrompt(destLang, entry.job.sceneContextBlock)
+                    : buildGeminiLiveDeltaSystemPrompt(destLang, entry.job.sceneContextBlock);
                 if (!entry.job.priorContextSentence.empty()) {
                     req.userText += "<ctx>\n" + neutralizeCaptionPromptTags(entry.job.priorContextSentence) + "\n</ctx>\n";
                 }
@@ -645,7 +673,9 @@ void CaptionTranslationPool::workerMain() {
                                 lastEmitMs = now;
                                 const bool effFinal = entry.job.isFinal || promotedFinal->load(std::memory_order_acquire);
                                 cbs.onPartial(entry.job.sessionGen, entry.job.segId, prevTransForDelta + pTxt, effFinal);
-                            } else if (pOp == "replace" && prevTransForDelta.empty()) {
+                            } else if (pOp == "replace") {
+                                // `updateSegmentTranslation(..., isStreamingPartial=true)` already holds divergent
+                                // rewrites steady while streaming clean prefix extensions immediately!
                                 lastEmitMs = now;
                                 const bool effFinal = entry.job.isFinal || promotedFinal->load(std::memory_order_acquire);
                                 cbs.onPartial(entry.job.sessionGen, entry.job.segId, pTxt, effFinal);
@@ -722,7 +752,7 @@ void CaptionTranslationPool::workerMain() {
 
         if (isGeminiDelta && resp.ok) {
             CaptionLiveDeltaParsed delta;
-            if (parseCaptionLiveDeltaJson(rawResult, delta)) {
+            if (parseCaptionLiveDeltaJson(rawResult, delta, entry.job.originalText, entry.job.prevMergeOriginal)) {
                 if (!delta.completed.empty()) {
                     didMergePrev = delta.mergePrev && entry.job.prevMergeSegId != 0 && !entry.job.prevMergeOriginal.empty();
                     committedSplit = std::move(delta.completed);
@@ -876,8 +906,15 @@ void CaptionTranslationPool::workerMain() {
         if (isHoldNoop) {
             bool stillCurrent = false, effFinal = false;
             finalizeAndReleaseSlot(false, {}, stillCurrent, effFinal);
-            if (stillCurrent && effFinal && cbs.onFinished) {
-                cbs.onFinished(entry.job.sessionGen, entry.job.segId, true, prevTransForDelta, true, {});
+            if (stillCurrent) {
+                const uint64_t elapsedMs = platform::monotonicMs() - t0;
+                logInfo("LiveCaption [Translate " + activeModel + "] seg=" + std::to_string(entry.job.segId) +
+                        (effFinal ? " (final-hold)" : " (live-hold)") +
+                        " latency=" + std::to_string(elapsedMs) + "ms" +
+                        (resp.usageSummary.empty() ? "" : (" (" + resp.usageSummary + ")")));
+                if (effFinal && cbs.onFinished) {
+                    cbs.onFinished(entry.job.sessionGen, entry.job.segId, true, prevTransForDelta, true, {});
+                }
             }
             continue;
         }

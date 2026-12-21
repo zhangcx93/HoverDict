@@ -560,7 +560,21 @@ std::string buildCloudHoverSystemPrompt(const std::string& targetLang,
                                         const std::string& sourceHintLine,
                                         const std::string& dictGapRule,
                                         const std::string& hoverExamples,
-                                        bool includeAlignments) {
+                                        bool includeAlignments,
+                                        bool compactHelium) {
+    if (compactHelium && !includeAlignments) {
+        if (hasImage) {
+            return "Visual hover dictionary to " + targetLang + ". 3-panel image: top=context with red ring, "
+                   "bottom-left=magnified line with red arrows, bottom-right=red-framed close-up on exact hovered word/glyph.\n"
+                   "Trust close-up pixels over any wrong/truncated OCR hint; preserve diacritics; expand CJK/Korean compounds to the full dictionary noun/stem while detaching trailing grammatical particles (e.g. Korean 에서/은/는, Japanese particles). "
+                   "Set l to true ISO-639-1 code (\"ja\" for Japanese Kanji). " + sourceHintLine + "\n"
+                   "Output ONLY single-line minified JSON (no markdown, omit empty keys): "
+                   "{\"w\":\"<exact word>\",\"l\":\"<iso2>\",\"y\":\"<misspelled token ONLY if clear spelling typo & offline dict missing>\",\"p\":\"<tone Pinyin/Hiragana/IPA if dict missing>\",\"b\":\"<lemma if inflected>\",\"d\":\"<1-line " + targetLang + " POS+def ONLY if dict missing>\",\"m\":\"<concise " + targetLang + " sense here>\",\"s\":\"<complete sentence with [[w]] ONLY if in real sentence; omit for UI button/menu>\",\"t\":\"<natural " + targetLang + " translation with [[counterpart]]; omit if UI or already " + targetLang + ">\"}.";
+        }
+        return "Hover dictionary to " + targetLang + ". Determine exact word/compound at [[...]] on [CUR] (detach grammatical particles; repair OCR glitches; set l to true ISO-639-1 code).\n"
+               "Output ONLY single-line minified JSON (no markdown, omit empty keys): "
+               "{\"w\":\"<exact word>\",\"l\":\"<iso2>\",\"y\":\"<misspelled token ONLY if clear spelling typo & offline dict missing>\",\"p\":\"<tone Pinyin/Hiragana/IPA if dict missing>\",\"b\":\"<lemma if inflected>\",\"d\":\"<1-line " + targetLang + " POS+def ONLY if dict missing>\",\"m\":\"<concise " + targetLang + " sense here>\",\"s\":\"<cleaned single sentence with [[w]] ONLY if in real sentence; omit for UI button/menu>\",\"t\":\"<natural " + targetLang + " translation with [[counterpart]]; omit if UI or already " + targetLang + ">\"}.";
+    }
     const std::string alignSuffix = includeAlignments ? (", `alignments`=[]") : "";
     const std::string alignRule = includeAlignments ? (" " + buildAlignmentPromptRule(true)) : "";
     const std::string keyOrder = includeAlignments

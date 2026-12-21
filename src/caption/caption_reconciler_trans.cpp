@@ -84,43 +84,42 @@ std::string sliceUncommittedTurnTail(const std::string& fullText,
     bool matchedAnchor = false;
     if (!committedAnchor.empty()) {
         const std::string fullNorm = normalizeCaptionCompareKey(fullText);
-        const size_t anchorCps = countUtf8Codepoints(committedAnchor);
-        if (!fullNorm.empty() && anchorCps > 0) {
-            std::vector<size_t> cpBytes;
-            cpBytes.reserve(fullNorm.size());
-            for (size_t bi = 0; bi < fullNorm.size(); ) {
-                cpBytes.push_back(bi);
-                decodeUtf8Codepoint(fullNorm, bi);
-            }
-            const size_t maxDrift = 24u;
-            const size_t minStartCp = (committedNormCps > anchorCps + maxDrift)
-                ? (committedNormCps - anchorCps - maxDrift) : 0u;
-            size_t searchByte = (minStartCp < cpBytes.size()) ? cpBytes[minStartCp] : fullNorm.size();
-            size_t bestEndCps = 0;
-            size_t bestDist = static_cast<size_t>(-1);
+        if (!fullNorm.empty()) {
+            // Search the entire normalized text (not just +/-24 CPs) so server prefix slides or
+            // prepended delayed tokens on FINAL never miss the verbatim anchor and swallow speech.
+            size_t searchByte = 0, bestEndCps = 0, bestDist = static_cast<size_t>(-1);
             while (searchByte < fullNorm.size()) {
                 const size_t found = fullNorm.find(committedAnchor, searchByte);
                 if (found == std::string::npos) break;
-                const size_t endByte = found + committedAnchor.size();
-                size_t endCps = 0;
-                for (size_t bi = 0; bi < endByte && bi < fullNorm.size(); ) {
-                    decodeUtf8Codepoint(fullNorm, bi);
-                    ++endCps;
-                }
-                if (endCps > committedNormCps + maxDrift) break;
-                const size_t dist = (endCps >= committedNormCps)
-                    ? (endCps - committedNormCps) : (committedNormCps - endCps);
-                if (dist < bestDist) {
-                    bestDist = dist;
-                    bestEndCps = endCps;
-                }
+                const size_t endCps = countUtf8Codepoints(fullNorm.substr(0, found + committedAnchor.size()));
+                const size_t dist = (endCps >= committedNormCps) ? (endCps - committedNormCps) : (committedNormCps - endCps);
+                if (dist < bestDist) { bestDist = dist; bestEndCps = endCps; }
                 size_t nextB = found;
                 decodeUtf8Codepoint(fullNorm, nextB);
                 searchByte = nextB;
             }
-            if (bestDist <= maxDrift && bestEndCps > 0) {
+            if (bestEndCps > 0) {
                 targetCps = bestEndCps;
                 matchedAnchor = true;
+            } else {
+                // If an earlier word inside the 16-CP anchor was ASR-revised (e.g. +1 CP), retry with its
+                // final 4 CPs strictly within +/-8 CPs so an orphan trailing char never bleeds into the next line.
+                std::vector<size_t> aPos;
+                for (size_t bi = 0; bi < committedAnchor.size(); ) { aPos.push_back(bi); decodeUtf8Codepoint(committedAnchor, bi); }
+                for (size_t tc : { size_t{ 4u }, size_t{ 3u } }) {
+                    if (matchedAnchor || aPos.size() < tc + 2u) continue;
+                    const std::string shortTail = committedAnchor.substr(aPos[aPos.size() - tc]);
+                    size_t sb = 0, bEnd = 0, bDist = 9u;
+                    while (sb < fullNorm.size()) {
+                        const size_t f = fullNorm.find(shortTail, sb);
+                        if (f == std::string::npos) break;
+                        const size_t ec = countUtf8Codepoints(fullNorm.substr(0, f + shortTail.size()));
+                        const size_t d = (ec >= committedNormCps) ? (ec - committedNormCps) : (committedNormCps - ec);
+                        if (d < bDist) { bDist = d; bEnd = ec; }
+                        size_t nb = f; decodeUtf8Codepoint(fullNorm, nb); sb = nb;
+                    }
+                    if (bEnd > 0) { targetCps = bEnd; matchedAnchor = true; }
+                }
             }
         }
     }
@@ -583,7 +582,10 @@ bool decodePartialJsonStringValue(const std::string& s, size_t openQuote, std::s
 
 } // namespace
 
-bool parseCaptionLiveDeltaJson(const std::string& raw, CaptionLiveDeltaParsed& out) {
+bool parseCaptionLiveDeltaJson(const std::string& raw,
+                               CaptionLiveDeltaParsed& out,
+                               const std::string& fallbackOrig,
+                               const std::string& fallbackPrevOrig) {
     out = CaptionLiveDeltaParsed{};
     std::string s = trimAscii(ai_detail::stripThinkBlocks(raw));
     const size_t lb = s.find('{');
@@ -592,48 +594,146 @@ bool parseCaptionLiveDeltaJson(const std::string& raw, CaptionLiveDeltaParsed& o
     JsonValue obj;
     if (!JsonValue::parse(s.substr(lb, rb - lb + 1), obj) || !obj.isObject()) return false;
 
-    out.mergePrev = obj.get("merge_prev").asBool(false);
-    if (obj.has("completed") && obj.get("completed").isArray()) {
-        for (const auto& item : obj.get("completed").asArray()) {
-            if (!item.isObject()) continue;
-            const std::string o = sanitizeCaptionTranscript(item.get("o").asString(), /*streamingPartial=*/false);
-            const std::string t = sanitizeCaptionTranscript(item.get("t").asString(), /*streamingPartial=*/false, /*isTranslation=*/true);
+    const bool compactMerge = obj.has("p") &&
+        (obj.get("p").isBool() ? obj.get("p").asBool(false) : (obj.get("p").asInt(0) != 0));
+    out.mergePrev = obj.has("merge_prev") ? obj.get("merge_prev").asBool(false) : compactMerge;
+
+    const std::string opStr = obj.has("live_op") ? obj.get("live_op").asString() : obj.get("op").asString();
+    const std::string txtStr = obj.has("live_t") ? obj.get("live_t").asString()
+        : (obj.has("t") ? obj.get("t").asString() : obj.get("text").asString());
+    std::string opNorm = toLowerAscii(trimAscii(opStr));
+    if (opNorm == "a") opNorm = "append";
+    else if (opNorm == "r") opNorm = "replace";
+    else if (opNorm == "k") opNorm = "keep";
+    else if (opNorm == "s") opNorm = "already_target_lang";
+    const std::string cleanLiveText = sanitizeCaptionTranscript(txtStr, /*streamingPartial=*/false, /*isTranslation=*/true);
+    const bool hasLiveTail = (opNorm == "replace" || opNorm == "append") && !cleanLiveText.empty();
+
+    auto joinPrevAndCur = [](const std::string& prev, const std::string& cur) -> std::string {
+        std::string a = trimAscii(prev);
+        std::string b = trimAscii(cur);
+        if (a.empty()) return b;
+        if (b.empty()) return a;
+        if (a.back() == '.' && (a.size() < 2 || a[a.size() - 2] != '.')) {
+            a.pop_back();
+            a = trimAscii(a);
+        }
+        return sanitizeCaptionTranscript(a + " " + b, /*streamingPartial=*/false);
+    };
+
+    std::vector<std::string> bareCompStrings;
+    const JsonValue* compArr = (obj.has("completed") && obj.get("completed").isArray()) ? &obj.get("completed")
+        : ((obj.has("c") && obj.get("c").isArray()) ? &obj.get("c") : nullptr);
+    if (compArr) {
+        for (const auto& item : compArr->asArray()) {
+            std::string o, t;
+            if (item.isObject()) {
+                o = sanitizeCaptionTranscript(item.get("o").asString(), /*streamingPartial=*/false);
+                t = sanitizeCaptionTranscript(item.get("t").asString(), /*streamingPartial=*/false, /*isTranslation=*/true);
+            } else if (item.isArray() && item.asArray().size() >= 2u) {
+                o = sanitizeCaptionTranscript(item.asArray()[0].asString(), /*streamingPartial=*/false);
+                t = sanitizeCaptionTranscript(item.asArray()[1].asString(), /*streamingPartial=*/false, /*isTranslation=*/true);
+            } else if (item.isString()) {
+                bareCompStrings.push_back(sanitizeCaptionTranscript(item.asString(), /*streamingPartial=*/false, /*isTranslation=*/true));
+            }
             if (!o.empty()) {
-                out.completed.push_back(CaptionCommittedLine{ o, t });
+                out.completed.push_back(CaptionCommittedLine{ std::move(o), std::move(t) });
             }
         }
     }
-    const std::string opStr = obj.has("live_op") ? obj.get("live_op").asString() : obj.get("op").asString();
-    const std::string txtStr = obj.has("live_t") ? obj.get("live_t").asString() : obj.get("text").asString();
-    out.liveOp = toLowerAscii(trimAscii(opStr));
+
+    if (!bareCompStrings.empty()) {
+        auto joinTrans = [](const std::vector<std::string>& parts, const std::string& tail) {
+            std::string acc;
+            auto appendPart = [&](const std::string& p) {
+                if (p.empty()) return;
+                if (!acc.empty() && !isCjkDominantUtf8(p)) acc.push_back(' ');
+                acc += p;
+            };
+            for (const auto& p : parts) appendPart(p);
+            appendPart(tail);
+            return acc;
+        };
+        // Bare-string `"c":["<zh>"]` is ONLY valid for whole-utterance commits (no active live tail).
+        // If emitted alongside a live tail, never synthesize `o = fallbackOrig` (would corrupt cursor):
+        // fold bare string(s) + tail cleanly into a single safe `replace` update instead.
+        if (hasLiveTail || opNorm == "already_target_lang" || !out.completed.empty()) {
+            if (out.completed.empty()) {
+                out.mergePrev = false;
+                out.liveOp = "replace";
+                out.liveText = joinTrans(bareCompStrings, cleanLiveText);
+                return !out.liveText.empty();
+            }
+        } else {
+            const std::string synth = (out.mergePrev && !fallbackPrevOrig.empty())
+                ? joinPrevAndCur(fallbackPrevOrig, fallbackOrig)
+                : sanitizeCaptionTranscript(fallbackOrig, /*streamingPartial=*/false);
+            if (!synth.empty()) {
+                out.completed.push_back(CaptionCommittedLine{ synth, joinTrans(bareCompStrings, {}) });
+            }
+        }
+    }
+
+    if (out.mergePrev && !fallbackPrevOrig.empty()) {
+        if (!out.completed.empty()) {
+            // Compact Helium multi-line `p:1` emits `Current speech`'s span in `c[0][0]` without echoing `<prev>`:
+            // auto-prepend `<prev>` whenever `c[0].orig` begins with `Current speech` instead of `<prev>`.
+            const std::string nPrev = normalizeCaptionCompareKey(fallbackPrevOrig);
+            const std::string nCur = normalizeCaptionCompareKey(fallbackOrig);
+            const std::string nL0 = normalizeCaptionCompareKey(out.completed[0].orig);
+            const size_t pLen = std::min<size_t>(nPrev.size(), 16u);
+            const size_t cLen = std::min<size_t>({ nCur.size(), nL0.size(), 12u });
+            const bool hasPrev = !nPrev.empty() && nL0.size() >= pLen && nL0.compare(0, pLen, nPrev, 0, pLen) == 0;
+            const bool hasCur = cLen > 0 && nL0.compare(0, cLen, nCur, 0, cLen) == 0;
+            if (!hasPrev && hasCur) out.completed[0].orig = joinPrevAndCur(fallbackPrevOrig, out.completed[0].orig);
+        } else if (opNorm == "replace" && !cleanLiveText.empty() && !fallbackOrig.empty()) {
+            // Live mid-sentence fold (`{"p":1,"op":"r","t":"..."}`): promote to single merged line so
+            // `applyModelMergePrevAndLive` folds the live turn smoothly back onto `<prev>` in-place.
+            out.completed.push_back(CaptionCommittedLine{ joinPrevAndCur(fallbackPrevOrig, fallbackOrig), cleanLiveText });
+            out.liveOp = "keep";
+            return true;
+        }
+    }
+
+    out.liveOp = std::move(opNorm);
     if (out.liveOp != "append" && out.liveOp != "replace" && out.liveOp != "keep" && out.liveOp != "already_target_lang") {
-        if (out.completed.empty()) return false;
+        if (out.completed.empty()) {
+            if (obj.asObject().empty()) {
+                out.liveOp = "keep";
+                return true;
+            }
+            return false;
+        }
         out.liveOp = "keep";
     }
-    out.liveText = sanitizeCaptionTranscript(txtStr, /*streamingPartial=*/false, /*isTranslation=*/true);
+    out.liveText = cleanLiveText;
     return true;
 }
 
 bool tryExtractCaptionLiveDeltaPartial(const std::string& raw, std::string& outOp, std::string& outText) {
     outOp.clear();
     outText.clear();
-    // Hold SSE partials whenever `merge_prev` is not explicitly `false` or `completed` is non-empty.
-    const size_t mpPos = raw.find("\"merge_prev\"");
-    if (mpPos != std::string::npos) {
-        size_t p = raw.find(':', mpPos + 12);
+    // Hold SSE partials whenever `merge_prev`/`p` is active or `completed`/`c` is non-empty.
+    auto checkNotActiveMerge = [&](const char* key) -> bool {
+        const size_t pos = raw.find(key);
+        if (pos == std::string::npos) return true;
+        size_t p = raw.find(':', pos + std::strlen(key));
         if (p == std::string::npos) return false;
         ++p;
         while (p < raw.size() && (raw[p] == ' ' || raw[p] == '\t' || raw[p] == '\r' || raw[p] == '\n')) ++p;
-        if (raw.compare(p, 5, "false") != 0) return false;
-    }
-    const size_t compPos = raw.find("\"completed\"");
-    if (compPos != std::string::npos) {
-        const size_t lb = raw.find('[', compPos + 11);
+        return raw.compare(p, 5, "false") == 0 || (p < raw.size() && raw[p] == '0');
+    };
+    if (!checkNotActiveMerge("\"merge_prev\"") || !checkNotActiveMerge("\"p\"")) return false;
+    auto checkEmptyArrayIfPresent = [&](const char* key) -> bool {
+        const size_t pos = raw.find(key);
+        if (pos == std::string::npos) return true;
+        const size_t lb = raw.find('[', pos + std::strlen(key));
         if (lb == std::string::npos) return false;
         size_t p = lb + 1;
         while (p < raw.size() && (raw[p] == ' ' || raw[p] == '\t' || raw[p] == '\r' || raw[p] == '\n')) ++p;
-        if (p >= raw.size() || raw[p] != ']') return false;
-    }
+        return p < raw.size() && raw[p] == ']';
+    };
+    if (!checkEmptyArrayIfPresent("\"completed\"") || !checkEmptyArrayIfPresent("\"c\"")) return false;
     auto findFieldQuote = [&](const char* key) -> size_t {
         const size_t kp = raw.find(key);
         if (kp == std::string::npos) return std::string::npos;
@@ -649,8 +749,11 @@ bool tryExtractCaptionLiveDeltaPartial(const std::string& raw, std::string& outO
     bool opClosed = false;
     if (!decodePartialJsonStringValue(raw, opQ, outOp, opClosed) || !opClosed) return false;
     outOp = toLowerAscii(trimAscii(outOp));
+    if (outOp == "a") outOp = "append";
+    else if (outOp == "r") outOp = "replace";
     if (outOp != "append" && outOp != "replace") return false;
     size_t txtQ = findFieldQuote("\"live_t\"");
+    if (txtQ == std::string::npos) txtQ = findFieldQuote("\"t\"");
     if (txtQ == std::string::npos) txtQ = findFieldQuote("\"text\"");
     if (txtQ == std::string::npos) return false;
     bool txtClosed = false;
@@ -901,6 +1004,18 @@ std::string buildGeminiLiveDeltaSystemPrompt(const std::string& destLang, const 
         "     * \"replace\": full natural " + destLang + " translation of ONLY the remaining tail.\n"
         "     * \"already_target_lang\": ONLY if the remaining tail ITSELF is already written in " + destLang + "; set live_t=\"\".\n"
         "- NEVER repeat text from <ctx> or <scene>. Repair obvious ASR mishearings using <scene> when highly confident. Plain text only (no Markdown/LaTeX).";
+    if (!sceneContextBlock.empty()) {
+        prompt += "\n" + sceneContextBlock;
+    }
+    return prompt;
+}
+
+std::string buildGeminiHeliumDeltaSystemPrompt(const std::string& destLang, const std::string& sceneContextBlock) {
+    std::string prompt = "Live subtitle segmenter & translator to " + destLang + ". Output ONLY single-line minified JSON (no markdown, omit default/empty keys):\n"
+        "Keys: \"p\":1 (ONLY when <prev> was cut mid-clause AND Current speech completes it—translate <prev>+completing clause together; omit if false and NEVER repeat <prev>); "
+        "\"c\":[...] (completed subtitle lines: on status=live ALWAYS use [\"orig_span\",\"<translation>\"] with exact source span from Current speech—NEVER a bare string; on status=final use plain string \"<translation>\" ONLY when ONE line covers 100% of Current speech [or <prev>+Current if p=1], else [\"orig_span\",\"<translation>\"]; use \"\" as translation if already " + destLang + "); "
+        "\"op\":\"a\"|\"r\"|\"k\"|\"s\" & \"t\":\"...\" (for status=live unfinished tail after c: \"a\"=append ONLY new " + destLang + " suffix after Already-on-screen when c is empty & no p; \"r\"=replace tail translation; \"k\"=keep Already-on-screen unchanged; \"s\"=tail already " + destLang + "; omit op/t ONLY on status=final).\n"
+        "Rules: on status=live, commit any finished leading sentence or dialogue turn to c as soon as more speech follows (NEVER commit incomplete clauses, trailing particles, or comma fragments) so the live tail stays short and snappy, and prefer \"op\":\"a\" whenever cleanly extending Already-on-screen. On status=final, put ALL speech into c (if already " + destLang + ", output {\"op\":\"s\"}). Natural pure " + destLang + "; fix obvious ASR homophones using <scene>; never echo <ctx>/<scene>.";
     if (!sceneContextBlock.empty()) {
         prompt += "\n" + sceneContextBlock;
     }

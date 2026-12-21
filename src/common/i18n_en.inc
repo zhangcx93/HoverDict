@@ -521,7 +521,6 @@ HOVERDICT_STR(SetPickerSystemTtsSub, "Instant OS voice · 0 extra RAM/VRAM (down
 HOVERDICT_STR(SetLibInUseTts, "In Use (Voice)")
 HOVERDICT_STR(SetTtsManagedInAiHintFmt, "Voice engine ({0}) is configured in AI Setup.")
 HOVERDICT_STR(SetLblGeminiTransModel, "Translation Model")
-HOVERDICT_STR(SetGemTrans36Sub, "Live Transcribe + 3.6 Flash · Balanced quality & cost")
-HOVERDICT_STR(SetGemTrans38Sub, "Live Transcribe + 3.8 Flash · Highest Flash quality")
+HOVERDICT_STR(SetGemTransHeliumSub, "Live Transcribe + Helium · Best quality, fast & efficient")
 HOVERDICT_STR(SetGemTrans35LiteSub, "Live Transcribe + 3.5 Flash-Lite · Fastest & lowest cost")
 HOVERDICT_STR(SetGemTransLive4Sub, "Direct live speech-to-speech · Lowest latency (higher cost)")

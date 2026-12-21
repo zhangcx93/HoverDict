@@ -780,10 +780,11 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
         auto runSinglePass = [&](const std::vector<uint8_t>* useImg, bool& outVisRejected) -> bool {
             outVisRejected = false;
             std::string sysPrompt, userPrompt;
+            const bool compactHelium = ep.isCloud && isGeminiHeliumModel(ep.primaryModel);
             if (useImg) {
                 sysPrompt = !ep.isCloud
                     ? buildLocalHoverSystemPrompt(targetLang, true, sourceHintLine, enableTypoCheck, true)
-                    : buildCloudHoverSystemPrompt(targetLang, true, sourceHintLine, dictGapRule, hoverExamples, includeInlineAlign);
+                    : buildCloudHoverSystemPrompt(targetLang, true, sourceHintLine, dictGapRule, hoverExamples, includeInlineAlign, compactHelium);
                 const std::string lead = !ep.isCloud
                     ? ("Read the red-framed close-up and magnified strip FIRST, use top panel for scene context, and reply in " + targetLang + ".")
                     : ("Read the bottom-right red-framed close-up and bottom-left magnified strip FIRST, use the top panel for full scene context, and reply with JSON in " + targetLang + ".");
@@ -792,7 +793,7 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
             } else {
                 sysPrompt = !ep.isCloud
                     ? buildLocalHoverSystemPrompt(targetLang, false, sourceHintLine, enableTypoCheck, !dictHasPhonetic || ocrLowConfidence)
-                    : buildCloudHoverSystemPrompt(targetLang, false, sourceHintLine, dictGapRule, hoverExamples, includeInlineAlign);
+                    : buildCloudHoverSystemPrompt(targetLang, false, sourceHintLine, dictGapRule, hoverExamples, includeInlineAlign, compactHelium);
                 if (enableTypoCheck && promptDict && !promptDict->spellingSuggestions.empty()) {
                     std::string sugs;
                     for (size_t i = 0; i < promptDict->spellingSuggestions.size(); ++i) {

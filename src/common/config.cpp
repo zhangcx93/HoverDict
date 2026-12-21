@@ -397,7 +397,7 @@ const OfficialCloudApiSpec& officialCloudApiSpec(CloudApiMode mode) {
         "https://generativelanguage.googleapis.com/v1beta",
         "gemini-3.5-flash-lite",
         true,
-        "gemini-3.6-flash",
+        "gemini-helium",
         "gemini-decision-2",
         "AIza..."
     };
@@ -416,24 +416,22 @@ const OfficialCloudApiSpec& officialCloudApiSpec(CloudApiMode mode) {
 
 const std::vector<GeminiTranslateOption>& officialGeminiTranslateOptions() {
     static const std::vector<GeminiTranslateOption> kOpts = {
-        { "gemini-3.6-flash",        "Gemini 3.6 Flash",        "gemini-3.6-flash",      false },
-        { "gemini-3.8-flash",        "Gemini 3.8 Flash",        "gemini-3.8-flash",      false },
+        { "gemini-helium",           "Gemini Helium",           "gemini-helium",         false },
         { "gemini-3.5-flash-lite",   "Gemini 3.5 Flash-Lite",   "gemini-3.5-flash-lite", false },
-        { "gemini-4-live-translate", "Gemini 4 Live Translate", "gemini-3.6-flash",      true  }
+        { "gemini-4-live-translate", "Gemini 4 Live Translate", "gemini-helium",         true  }
     };
     return kOpts;
 }
 
 bool isOfficialGeminiTranslateModel(const std::string& model) {
     const std::string lo = toLowerAscii(trimAscii(model));
-    return lo == "gemini-3.6-flash" || lo == "gemini-3.8-flash" || lo == "gemini-3.5-flash-lite";
+    return lo == "gemini-helium" || lo == "gemini-3.5-flash-lite";
 }
 
 int findOfficialGeminiTranslateOptionIdx(const AppConfig& cfg) {
-    if (cfg.captionUseLiveTranslate) return 3;
+    if (cfg.captionUseLiveTranslate) return 2;
     const std::string lo = toLowerAscii(trimAscii(cfg.ai.cloudTranslateModel));
-    if (lo == "gemini-3.8-flash") return 1;
-    if (lo == "gemini-3.5-flash-lite") return 2;
+    if (lo == "gemini-3.5-flash-lite") return 1;
     return 0;
 }
 
@@ -457,10 +455,11 @@ CloudApiMode inferCloudApiMode(const AiConfig& ai) {
     const std::string dc = toLowerAscii(trimAscii(ai.cloudDecisionModel));
 
     const auto& gem = officialCloudApiSpec(CloudApiMode::GeminiOfficial);
+    const bool isLegacyOfficialGemTrans = (tr == "gemini-3.6-flash" || tr == "gemini-3.8-flash");
     if ((ep == "https://generativelanguage.googleapis.com/v1beta" ||
          ep == "https://generativelanguage.googleapis.com") &&
         (md.empty() || md == gem.primaryModel) &&
-        (tr.empty() || tr == gem.translateModel || isOfficialGeminiTranslateModel(tr)) &&
+        (tr.empty() || tr == gem.translateModel || isOfficialGeminiTranslateModel(tr) || isLegacyOfficialGemTrans) &&
         (dc.empty() || dc == gem.decisionModel)) {
         return CloudApiMode::GeminiOfficial;
     }

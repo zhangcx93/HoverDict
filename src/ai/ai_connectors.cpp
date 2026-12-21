@@ -251,21 +251,41 @@ JsonValue buildGeminiNativePayload(const ChatCallRequest& req,
     JsonValue contents = JsonValue::array(); contents.push_back(std::move(userContent));
     payload["contents"] = std::move(contents);
 
+    std::string lowMd = toLowerAscii(trimAscii(req.model));
+    if (lowMd.rfind("models/", 0) == 0) lowMd = lowMd.substr(7);
+    const bool isHelium = isGeminiHeliumModel(lowMd);
+    const bool isElementalNonMinimal =
+        lowMd.find("gemini-hydrogen") != std::string::npos ||
+        lowMd.find("gemini-neon") != std::string::npos ||
+        lowMd.find("gemini-carbon") != std::string::npos;
+    const bool isGemini4Family = isHelium || isElementalNonMinimal || (lowMd.find("gemini-4") != std::string::npos);
+
     JsonValue genCfg = JsonValue::object();
-    genCfg["temperature"] = defaultTemperatureForSchema(req.schema, hasAud);
+    // Gemini 4 / Helium deprecate custom sampling parameters (silently ignored on generateContent).
+    if (!isGemini4Family) {
+        genCfg["temperature"] = defaultTemperatureForSchema(req.schema, hasAud);
+    }
 
     if (req.schema != AiJsonSchemaKind::None) {
-        genCfg["responseMimeType"] = "application/json";
-        if (!omitSchema && req.schema != AiJsonSchemaKind::GenericJson) {
-            JsonValue schemaObj = buildStructuredSchema(req.schema, true);
-            if (schemaObj.isObject()) genCfg["responseSchema"] = std::move(schemaObj);
+        if (isHelium) {
+            // Gemini Helium injects +310..405 billable input tokens for `responseSchema` (plus pretty-printed
+            // whitespace output bloat) and +67 tokens for `responseMimeType`. On text calls, Helium obeys
+            // prompt-only minified JSON cleanly with th=0; on Vision/Audio calls, keeping `application/json`
+            // (without `responseSchema`) suppresses 140..500 hidden vision thinking tokens (13x ROI).
+            if (hasImg || hasAud) {
+                genCfg["responseMimeType"] = "application/json";
+            }
+        } else {
+            genCfg["responseMimeType"] = "application/json";
+            if (!omitSchema && req.schema != AiJsonSchemaKind::GenericJson) {
+                JsonValue schemaObj = buildStructuredSchema(req.schema, true);
+                if (schemaObj.isObject()) genCfg["responseSchema"] = std::move(schemaObj);
+            }
         }
     }
 
     bool thinkingActive = false;
     if (!omitThinking) {
-        std::string lowMd = toLowerAscii(trimAscii(req.model));
-        if (lowMd.rfind("models/", 0) == 0) lowMd = lowMd.substr(7);
         if (lowMd.find("gemini-2.5-pro") != std::string::npos) {
             JsonValue tc = JsonValue::object(); tc["thinkingBudget"] = 128;
             genCfg["thinkingConfig"] = std::move(tc);
@@ -274,13 +294,14 @@ JsonValue buildGeminiNativePayload(const ChatCallRequest& req,
             JsonValue tc = JsonValue::object(); tc["thinkingBudget"] = 0;
             genCfg["thinkingConfig"] = std::move(tc);
         } else if (lowMd.find("gemini-3") != std::string::npos ||
-                   lowMd.find("gemini-4") != std::string::npos ||
                    lowMd.find("gemini-flash") != std::string::npos ||
-                   lowMd.find("gemini-omni") != std::string::npos) {
+                   lowMd.find("gemini-omni") != std::string::npos ||
+                   isGemini4Family) {
             const bool isBudgetZeroFlash = !preferLowThinking && lowMd.find("-pro") == std::string::npos &&
                 (lowMd.find("gemini-3.7") != std::string::npos || lowMd.find("gemini-3.8") != std::string::npos ||
                  lowMd.find("gemini-flash-latest") != std::string::npos);
-            const bool needsLow = preferLowThinking || lowMd.find("gemini-4") != std::string::npos ||
+            const bool needsLow = preferLowThinking ||
+                                  (!isHelium && isGemini4Family) ||
                                   lowMd.find("-pro") != std::string::npos;
             JsonValue tc = JsonValue::object();
             if (isBudgetZeroFlash) {
@@ -304,11 +325,16 @@ JsonValue buildGeminiNativePayload(const ChatCallRequest& req,
     if (!omitMediaRes && hasImg) {
         const bool isLow  = (req.imageDetail && std::strcmp(req.imageDetail, "low") == 0);
         const bool isHigh = (req.imageDetail && std::strcmp(req.imageDetail, "high") == 0);
-        genCfg["mediaResolution"] = isLow ? "MEDIA_RESOLUTION_LOW"
-                                          : (isHigh ? "MEDIA_RESOLUTION_HIGH" : "MEDIA_RESOLUTION_MEDIUM");
+        // HoverDict's 3-panel screenshot already magnifies the hovered glyph 4x; Helium reads it
+        // cleanly at MEDIA_RESOLUTION_LOW (252 img tokens vs 540 at MEDIUM / 1075 if omitted).
+        genCfg["mediaResolution"] = isHigh ? "MEDIA_RESOLUTION_HIGH"
+                                           : ((isLow || isHelium) ? "MEDIA_RESOLUTION_LOW" : "MEDIA_RESOLUTION_MEDIUM");
     }
 
     payload["generationConfig"] = std::move(genCfg);
+    if (req.serviceTier && req.serviceTier[0] != '\0') {
+        payload["serviceTier"] = req.serviceTier;
+    }
     return payload;
 }
 

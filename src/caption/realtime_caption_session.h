@@ -80,6 +80,7 @@ struct GeminiLiveServerEvent {
     bool interrupted = false;
     bool inputFinished = false;
     bool outputFinished = false;
+    bool voiceActivityStart = false;
     bool voiceActivityEnd = false;
     bool hasModelOutput = false;
     bool hasInputTransObj = false;
@@ -253,6 +254,8 @@ private:
     std::atomic<uint64_t> serverFinalSeq_{ 0 };
     std::atomic<uint64_t> lastServerRxMs_{ 0 };
     std::atomic<uint64_t> promptHintSeq_{ 0 };
+    std::atomic<bool> sawServerVadEvent_{ false };
+    std::atomic<bool> serverInActivity_{ false };
 
     mutable std::mutex metaMu_;
     std::string activeModelName_;
@@ -294,6 +297,8 @@ private:
     std::deque<std::string> openaiItemOrder_;
     std::string activeOpenAiItemId_;
     std::string lastEmittedInterim_;
+    std::string lastActivitySealedNorm_;
+    std::string lastActivitySealedAnchor_;
     bool hadInterimInOpenTurn_ = false;
     // Append-only simultaneous translate accumulators for `gemini-4-live-translate`
     std::string liveTransInAccum_;

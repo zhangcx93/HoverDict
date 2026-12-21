@@ -88,6 +88,20 @@ bool CaptionReconciler::applyTurnUpdate(const CaptionTurnUpdate& update,
     if (update.hasNativeTranslation) {
         wantRows.push_back(effectiveText);
     } else if (update.atomicTurnRow) {
+        // Defense-in-depth: if an ASR server silently resets `fullText` to a brand-new shorter utterance
+        // that does NOT contain our committed anchor, seal the stale open turn instead of black-holing new speech!
+        if (openTurnCommittedNormCps_ > 0) {
+            const std::string probeNorm = normalizeCaptionCompareKey(
+                openTurnMergedPrefix_.empty() ? effectiveText : (openTurnMergedPrefix_ + " " + effectiveText));
+            const bool anchorMissing = openTurnCommittedAnchor_.empty() ||
+                                       (probeNorm.find(openTurnCommittedAnchor_) == std::string::npos);
+            if (anchorMissing && countUtf8Codepoints(probeNorm) + 8u < openTurnCommittedNormCps_) {
+                auto sealed = sealOpenRealtimeTurn(nowMs, expectTranslation);
+                for (auto& act : sealed) outActions.push_back(std::move(act));
+                if (!sealed.empty()) changed = true;
+                openTurnId_ = (update.turnId != 0) ? update.turnId : ++syntheticTurnSeq_;
+            }
+        }
         openTurnRawText_ = effectiveText;
         const std::string fullWithMerged = openTurnMergedPrefix_.empty()
             ? openTurnRawText_
@@ -260,6 +274,7 @@ bool CaptionReconciler::applyTurnUpdate(const CaptionTurnUpdate& update,
             } else {
                 created.streaming = rowLocked ? expectTranslation : true;
             }
+            created.createdAtMs = nowMs;
             created.updatedAtMs = nowMs;
             const uint64_t newSegId = created.id;
             segments_.push_back(std::move(created));
@@ -414,13 +429,24 @@ bool CaptionReconciler::queryMergePrevCandidate(uint64_t segId,
     if (isOpenTurnSegment(segId) && (openTurnCommittedNormCps_ > 0 || openTurnMergedFromPrev_)) return false;
     for (size_t i = 1; i < segments_.size(); ++i) {
         if (segments_[i].id != segId) continue;
+        const auto& cur = segments_[i];
         const auto& prev = segments_[i - 1];
         if (prev.streaming || prev.sameLanguage || prev.original.empty() || prev.id == lastMergedIntoSegId_) {
             return false;
         }
-        if (nowMs > 0 && maxAgeMs > 0 && prev.updatedAtMs > 0 &&
-            nowMs > prev.updatedAtMs && (nowMs - prev.updatedAtMs) > maxAgeMs) {
-            return false;
+        if (maxAgeMs > 0) {
+            // Measure inter-turn silence gap (when `cur` started vs when `prev` ended) so long
+            // 15-30s continuation sentences still merge onto a cut `<prev>`, while rejecting both
+            // genuine long pauses between turns and stale late backfills on an idle `cur`.
+            const uint64_t curStartMs = (cur.createdAtMs > 0) ? cur.createdAtMs : nowMs;
+            if (curStartMs > 0 && prev.updatedAtMs > 0 &&
+                curStartMs > prev.updatedAtMs && (curStartMs - prev.updatedAtMs) > maxAgeMs) {
+                return false;
+            }
+            if (nowMs > 0 && cur.updatedAtMs > 0 &&
+                nowMs > cur.updatedAtMs && (nowMs - cur.updatedAtMs) > maxAgeMs) {
+                return false;
+            }
         }
         outPrevSegId = prev.id;
         outPrevOriginal = prev.original;
@@ -575,6 +601,7 @@ bool CaptionReconciler::applyModelMergePrevAndLive(uint64_t segId,
             frozen.translation = mergedAndCommitted[k].trans;
             frozen.sameLanguage = mergedAndCommitted[k].trans.empty();
             frozen.streaming = false;
+            frozen.createdAtMs = nowMs;
             frozen.updatedAtMs = nowMs;
             insertPos = std::next(segments_.insert(insertPos, std::move(frozen)));
         }
@@ -587,6 +614,7 @@ bool CaptionReconciler::applyModelMergePrevAndLive(uint64_t segId,
                     tailSeg.translation = liveSameLang ? std::string{} : liveTrans;
                     tailSeg.sameLanguage = liveSameLang || liveTrans.empty();
                     tailSeg.streaming = false;
+                    tailSeg.createdAtMs = nowMs;
                     tailSeg.updatedAtMs = nowMs;
                     segments_.insert(insertPos, std::move(tailSeg));
                 }
@@ -604,6 +632,7 @@ bool CaptionReconciler::applyModelMergePrevAndLive(uint64_t segId,
                     liveSeg.translation = liveSameLang ? std::string{} : liveTrans;
                     liveSeg.sameLanguage = liveSameLang;
                     liveSeg.streaming = true;
+                    liveSeg.createdAtMs = nowMs;
                     liveSeg.updatedAtMs = nowMs;
                     outNewLiveSegId = liveSeg.id;
                     outNewLiveOrig = remTail;
@@ -620,6 +649,7 @@ bool CaptionReconciler::applyModelMergePrevAndLive(uint64_t segId,
             tailSeg.translation = liveSameLang ? std::string{} : liveTrans;
             tailSeg.sameLanguage = liveSameLang || liveTrans.empty();
             tailSeg.streaming = false;
+            tailSeg.createdAtMs = nowMs;
             tailSeg.updatedAtMs = nowMs;
             segments_.insert(insertPos, std::move(tailSeg));
         }
@@ -681,6 +711,7 @@ bool CaptionReconciler::applyModelCommittedSplitAndLive(uint64_t segId,
         frozen.translation = completed[k].trans;
         frozen.sameLanguage = completed[k].trans.empty();
         frozen.streaming = false;
+        frozen.createdAtMs = nowMs;
         frozen.updatedAtMs = nowMs;
         insertPos = std::next(segments_.insert(insertPos, std::move(frozen)));
     }
@@ -705,6 +736,7 @@ bool CaptionReconciler::applyModelCommittedSplitAndLive(uint64_t segId,
                 tailSeg.translation = liveSameLang ? std::string{} : liveTrans;
                 tailSeg.sameLanguage = liveSameLang || liveTrans.empty();
                 tailSeg.streaming = false;
+                tailSeg.createdAtMs = nowMs;
                 tailSeg.updatedAtMs = nowMs;
                 segments_.insert(insertPos, std::move(tailSeg));
             }
@@ -729,6 +761,7 @@ bool CaptionReconciler::applyModelCommittedSplitAndLive(uint64_t segId,
                 liveSeg.translation = liveSameLang ? std::string{} : liveTrans;
                 liveSeg.sameLanguage = liveSameLang;
                 liveSeg.streaming = true;
+                liveSeg.createdAtMs = nowMs;
                 liveSeg.updatedAtMs = nowMs;
                 outNewLiveSegId = liveSeg.id;
                 outNewLiveOrig = remTail;
@@ -748,6 +781,7 @@ bool CaptionReconciler::applyModelCommittedSplitAndLive(uint64_t segId,
             tailSeg.translation = liveSameLang ? std::string{} : liveTrans;
             tailSeg.sameLanguage = liveSameLang || liveTrans.empty();
             tailSeg.streaming = false;
+            tailSeg.createdAtMs = nowMs;
             tailSeg.updatedAtMs = nowMs;
             segments_.insert(insertPos, std::move(tailSeg));
         }

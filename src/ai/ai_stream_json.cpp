@@ -391,7 +391,7 @@ bool tryExtractStreamingFastTranslateProgress(const std::string& accumulatedJson
     int depth = 0;
     size_t lastCommaAtDepth1 = std::string::npos;
     size_t inSentCutPos = std::string::npos, sentCutPos = std::string::npos;
-    size_t transCutPos = std::string::npos, transKeyPos = std::string::npos;
+    size_t transCutPos = std::string::npos, transKeyPos = std::string::npos, transKeyLen = 0;
     for (size_t i = objStart; i < accumulatedJson.size(); ++i) {
         char c = accumulatedJson[i];
         if (inStr) {
@@ -404,11 +404,19 @@ bool tryExtractStreamingFastTranslateProgress(const std::string& accumulatedJson
             if (depth == 1 && lastCommaAtDepth1 != std::string::npos) {
                 if (inSentCutPos == std::string::npos && accumulatedJson.compare(i, 13, "\"in_sentence\"") == 0) {
                     inSentCutPos = lastCommaAtDepth1;
-                } else if (sentCutPos == std::string::npos && accumulatedJson.compare(i, 10, "\"sentence\"") == 0) {
+                } else if (sentCutPos == std::string::npos &&
+                           (accumulatedJson.compare(i, 10, "\"sentence\"") == 0 ||
+                            accumulatedJson.compare(i, 3, "\"s\"") == 0)) {
                     sentCutPos = lastCommaAtDepth1;
                 } else if (accumulatedJson.compare(i, 13, "\"translation\"") == 0) {
                     transCutPos = lastCommaAtDepth1;
                     transKeyPos = i;
+                    transKeyLen = 13;
+                    break;
+                } else if (accumulatedJson.compare(i, 3, "\"t\"") == 0) {
+                    transCutPos = lastCommaAtDepth1;
+                    transKeyPos = i;
+                    transKeyLen = 3;
                     break;
                 }
             }
@@ -426,7 +434,8 @@ bool tryExtractStreamingFastTranslateProgress(const std::string& accumulatedJson
     if (!JsonValue::parse(accumulatedJson.substr(objStart, cutPos - objStart) + "}", obj) || !obj.isObject()) {
         return false;
     }
-    std::string ctx = trimAscii(obj.get("context_meaning").asString());
+    const bool isCompact = !obj.has("context_meaning") && obj.has("m");
+    std::string ctx = trimAscii((isCompact ? obj.get("m") : obj.get("context_meaning")).asString());
     if (ctx.empty()) return false;
     outState.contextMeaning = std::move(ctx);
     if (obj.has("in_sentence") && obj.get("in_sentence").isBool()) {
@@ -435,8 +444,9 @@ bool tryExtractStreamingFastTranslateProgress(const std::string& accumulatedJson
     }
     if (transCutPos == std::string::npos) return true;
     if (!outState.hasInSentence || outState.inSentence) {
-        std::string rawSent = obj.get("sentence").isString()
-            ? collapseSentenceLineBreaks(trimAscii(obj.get("sentence").asString())) : std::string{};
+        const JsonValue& sVal = isCompact ? obj.get("s") : obj.get("sentence");
+        std::string rawSent = sVal.isString()
+            ? collapseSentenceLineBreaks(trimAscii(sVal.asString())) : std::string{};
         std::string plainSent = trimAscii(parseHighlightMarkers(rawSent).text);
         if (!plainSent.empty() && !isBareSingleWordEcho(plainSent, targetWord)) {
             outState.cleanedSentence = (rawSent.find("[[") != std::string::npos)
@@ -449,8 +459,8 @@ bool tryExtractStreamingFastTranslateProgress(const std::string& accumulatedJson
     }
     if (outState.hasInSentence && !outState.inSentence) return true;
 
-    // Decode any already-arrived characters of `"translation": "..."` safely across escape & UTF-8 boundaries.
-    size_t p = transKeyPos + 13;
+    // Decode any already-arrived characters of `"translation": "..."` / `"t": "..."` safely across escape & UTF-8 boundaries.
+    size_t p = transKeyPos + transKeyLen;
     skipJsonWs(accumulatedJson, p);
     if (p >= accumulatedJson.size() || accumulatedJson[p] != ':') return true;
     ++p;
