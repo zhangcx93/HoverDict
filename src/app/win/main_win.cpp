@@ -516,6 +516,7 @@ private:
         const bool aiChanged = (newCfg.ai != cfg_.ai);
         const bool langChanged = (newCfg.uiLanguage != cfg_.uiLanguage);
         const bool captionBackendChanged = aiChanged || langChanged ||
+                                           (newCfg.captionUseLiveTranslate != cfg_.captionUseLiveTranslate) ||
                                            (newCfg.targetLanguage != cfg_.targetLanguage) ||
                                            (newCfg.sourceLanguages != cfg_.sourceLanguages) ||
                                            (newCfg.captionSource != cfg_.captionSource) ||

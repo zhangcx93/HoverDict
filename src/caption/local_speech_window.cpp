@@ -77,7 +77,7 @@ std::string computeQwenAsrStablePrefix(const std::string& text,
     const std::string t = trimAscii(text);
     if (t.empty()) return {};
 
-    if (isCjkDominantUtf8(t)) {
+    if (isUnspacedCjkUtf8(t)) {
         std::vector<size_t> cpEnds;
         cpEnds.reserve(t.size() / 2u + 1u);
         size_t pos = 0;
@@ -214,7 +214,6 @@ void LocalSpeechAudioWindow::reset() {
     lastSnapTrailSilence_ = 0;
     hasCachedInterim_ = false;
     cachedInterimUttId_ = 0;
-    cachedInterimTotalFrames_ = 0;
     cachedInterimVoiced_ = 0;
     cachedInterimTrailSil_ = 0;
     cachedInterimText_.clear();
@@ -296,7 +295,9 @@ void LocalSpeechAudioWindow::finalizeActiveUtterance() {
 
     size_t voiced = 0;
     const float meanRms = computeMeanVoicedRms(activeFrames_.size(), voiced);
-    if (voiced >= cfg_.minActiveVoiceFrames && meanRms >= 0.0032f) {
+    const bool alreadyShownOrSnapped =
+        (hasCachedInterim_ && cachedInterimUttId_ == utteranceId_) || (lastSnapUttId_ == utteranceId_);
+    if (voiced >= cfg_.minActiveVoiceFrames && meanRms >= (alreadyShownOrSnapped ? 0.0015f : 0.0030f)) {
         const bool canReuseZeroCost =
             hasCachedInterim_ &&
             cachedInterimUttId_ == utteranceId_ &&
@@ -332,7 +333,6 @@ void LocalSpeechAudioWindow::finalizeActiveUtterance() {
     consecutiveSilence_ = 0;
     inUtterance_ = false;
     hasCachedInterim_ = false;
-    cachedInterimTotalFrames_ = 0;
     cachedInterimText_.clear();
     cachedInterimLangHeader_.clear();
 }
@@ -410,7 +410,8 @@ void LocalSpeechAudioWindow::cutActiveWindowAtValley(bool triggeredByBreathPause
     if (bestCut >= cfg_.minActiveVoiceFrames) {
         size_t prefVoiced = 0;
         const float prefRms = computeMeanVoicedRms(bestCut, prefVoiced);
-        if (prefVoiced >= cfg_.minActiveVoiceFrames && prefRms >= 0.0032f) {
+        const bool alreadyShownOrSnapped = hasReusableInterim || (lastSnapUttId_ == utteranceId_);
+        if (prefVoiced >= cfg_.minActiveVoiceFrames && prefRms >= (alreadyShownOrSnapped ? 0.0015f : 0.0030f)) {
             size_t voicedAfterCut = 0;
             if (!voicedAfterIdx.empty() && bestCut <= total) {
                 voicedAfterCut = voicedAfterIdx[bestCut];
@@ -463,7 +464,6 @@ void LocalSpeechAudioWindow::cutActiveWindowAtValley(bool triggeredByBreathPause
     lastSnapVoicedFrames_ = 0;
     lastSnapTrailSilence_ = 0;
     hasCachedInterim_ = false;
-    cachedInterimTotalFrames_ = 0;
     cachedInterimText_.clear();
     cachedInterimLangHeader_.clear();
 }
@@ -502,7 +502,6 @@ void LocalSpeechAudioWindow::processSingleFrame(const int16_t* frame) {
                 }
                 preRoll_.clear();
                 hasCachedInterim_ = false;
-                cachedInterimTotalFrames_ = 0;
                 cachedInterimText_.clear();
                 cachedInterimLangHeader_.clear();
             }
@@ -533,8 +532,7 @@ void LocalSpeechAudioWindow::processSingleFrame(const int16_t* frame) {
     if (voice && activeFrames_.size() >= effectiveSoftSlideFrames_ &&
         pauseJustEndedFrames >= cfg_.slideMicroPauseFrames) {
         cutActiveWindowAtValley(/*triggeredByBreathPause=*/true);
-    } else if ((voice && activeFrames_.size() >= effectiveHardSlideFrames_) ||
-               activeFrames_.size() >= effectiveHardSlideFrames_ + cfg_.endPauseSilenceFrames) {
+    } else if (voice && activeFrames_.size() >= effectiveHardSlideFrames_) {
         cutActiveWindowAtValley(/*triggeredByBreathPause=*/false);
     }
 }
@@ -604,7 +602,14 @@ bool LocalSpeechAudioWindow::tryPopNextTask(LocalAsrDecodeTask& outTask) {
 
     size_t voiced = 0;
     const float meanRms = computeMeanVoicedRms(activeFrames_.size(), voiced);
-    if (voiced < cfg_.minActiveVoiceFrames || meanRms < 0.0032f) return false;
+    if (voiced < cfg_.minActiveVoiceFrames || meanRms < 0.0030f) {
+        // Advance snapshot watermark so `hasPendingWork()` immediately returns false (prevents 100% CPU spin!).
+        lastSnapUttId_ = utteranceId_;
+        lastSnapTotalFrames_ = totalFramesInUtt_;
+        lastSnapVoicedFrames_ = totalVoicedInUtt_;
+        lastSnapTrailSilence_ = consecutiveSilence_;
+        return false;
+    }
 
     const size_t trimmedEnd = trimExcessTrailingSilence(activeFrames_.size());
     buildNormalizedPcm(trimmedEnd, outTask.pcm16Mono);
@@ -635,7 +640,6 @@ bool LocalSpeechAudioWindow::recordInterimResult(uint64_t utteranceId,
         if (!outOfOrderOlder) {
             hasCachedInterim_ = true;
             cachedInterimUttId_ = utteranceId;
-            cachedInterimTotalFrames_ = totalFramesAtSnap;
             cachedInterimVoiced_ = voicedFramesAtSnap;
             cachedInterimTrailSil_ = trailingSilenceAtSnap;
             cachedInterimText_ = transcript;

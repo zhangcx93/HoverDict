@@ -179,10 +179,6 @@ enum class LlmJsonParseStatus {
     InvalidJson     // Could not extract/parse usable JSON
 };
 
-bool parseLlmJsonObject(const std::string& rawLlm,
-                        JsonValue& outObj,
-                        std::string* outDiagError = nullptr,
-                        bool* outSalvaged = nullptr);
 LlmJsonParseStatus parseAiExplainJsonDetailed(const std::string& rawLlm,
                                               const OcrHit& ocrHit,
                                               AiExplainResult& out,

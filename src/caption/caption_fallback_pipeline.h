@@ -6,7 +6,6 @@
 #include "caption/caption_reconciler.h"
 #include "caption/caption_translator.h"
 #include "caption/caption_types.h"
-#include "caption/speech_runtime.h"
 #include "caption/vad_chunker.h"
 #include "common/types.h"
 
@@ -21,6 +20,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace hoverdict {
@@ -30,8 +30,6 @@ void applyForcedRestCaptionFallback(ResolvedCaptionRoute& route);
 CaptionTranslateTarget buildCaptionTranslateTarget(const AppConfig& cfg, const ResolvedCaptionRoute& route);
 std::string formatDefaultCaptionListeningStatus(const AppConfig& cfg, AudioCaptureSource src, bool isPaused);
 
-// Reconciles a completed fallback chunk (`executeCaptionChunk` outcome) into `reconciler` and emits
-// any decoupled Stage-2 async translation actions needed.
 void reconcileCompletedFallbackChunk(CaptionReconciler& reconciler,
                                      uint64_t segId,
                                      bool isCont,
@@ -41,12 +39,41 @@ void reconcileCompletedFallbackChunk(CaptionReconciler& reconciler,
                                      const CaptionTurnOutcome& res,
                                      uint64_t nowMs,
                                      std::vector<RealtimeSegmentAction>& outAsyncTransActions,
-                                     bool& outNotifyContext);
+                                     bool& outNotifyContext,
+                                     const std::string& glossary = {});
 
 class CaptionSpeculativeGate;
 
-// Filters, deduplicates pure-target-language lines, gates speculative interims, and dispatches
-// translation jobs to `translationPool` (returning true if visible segment state mutated synchronously).
+void processCommittedSplitCallback(uint64_t sessGen,
+                                   uint64_t segId,
+                                   uint64_t prevMergeSegId,
+                                   const std::string& prevMergeOrig,
+                                   bool mergePrev,
+                                   const std::vector<CaptionCommittedLine>& completed,
+                                   const std::string& sentFullOrig,
+                                   const std::string& sentTailOrig,
+                                   const std::string& liveTrans,
+                                   bool liveSameLang,
+                                   bool isFinalJob,
+                                   const std::string& targetLang,
+                                   const std::string& model,
+                                   uint64_t splitRev,
+                                   uint64_t expectedEpoch,
+                                   std::mutex& stateMu,
+                                   uint64_t& activeEpochRef,
+                                   bool& warmingUpRef,
+                                   const AppConfig& cfgRef,
+                                   const ResolvedCaptionRoute& routeRef,
+                                   CaptionReconciler& reconciler,
+                                   CaptionSpeculativeGate& specGate,
+                                   std::unordered_set<uint64_t>& mergeRetrySegIds,
+                                   CaptionTranslationPool& translationPool,
+                                   CaptionContextAccumulator& contextAccumulator,
+                                   AppConfig& outCfgSnap,
+                                   ResolvedCaptionRoute& outRouteSnap,
+                                   std::vector<RealtimeSegmentAction>& outCatchUpActions,
+                                   bool& outNotifyUi);
+
 bool dispatchCaptionTranslationActions(uint64_t gen,
                                        const AppConfig& cfg,
                                        const ResolvedCaptionRoute& route,
@@ -58,12 +85,7 @@ bool dispatchCaptionTranslationActions(uint64_t gen,
                                        CaptionTranslationPool& translationPool,
                                        CaptionContextAccumulator& contextAccumulator);
 
-// Pure signal + wall-clock pacing gate for live (!isFinal) translation requests.
-// Uses zero content-based heuristics (no word/script/comma/diff guessing):
-// - First live translation fires after a short initial delay (`firstDelayMs`) so speech translates live
-//   while the speaker is still talking (never waiting for a pause).
-// - Subsequent live updates fire on a steady wall-clock cadence (`cadenceMs`) while the text changes.
-// - Model-closed earlier sentences inside a multi-sentence turn (`forceImmediate`) dispatch immediately.
+// Pure signal + wall-clock pacing gate for live (!isFinal) translation requests (zero content heuristics).
 class CaptionSpeculativeGate {
 public:
     bool shouldSubmit(uint64_t segId,
@@ -88,9 +110,6 @@ private:
 };
 
 // Decoupled VAD + coalescing audio chunk queue + dual REST / local-omni worker pool.
-// Tracks active per-worker segment ownership so concurrent cloud REST workers never collide on the same `segId`,
-// maintains a latency-adaptive growing audio window for SinglePassLocalOmni (Gemma 4 E2B/E4B, Voxtral, Qwen-Omni)
-// for in-place auto-correction, and provides deterministic `shutdownBlocking()` drain on app exit.
 class CaptionFallbackPipeline {
 public:
     static constexpr size_t kMaxQueuedChunks = 4;
@@ -139,9 +158,8 @@ public:
     void resetVad();
     void flushVadToQueue();
 
-    void setLocalOnly(bool localOnly) { localOnly_.store(localOnly, std::memory_order_release); }
-    void resetForNewSession(uint64_t newGen);
-    void stopSession(uint64_t newGen);
+    void setLocalOnly(bool localOnly);
+    void resetSession(uint64_t newGen);
 
     void shutdownBlocking();
     void shutdownWorkers();
@@ -153,6 +171,11 @@ public:
                                          size_t maxCoalescedSamples = kMaxCoalescedSamples);
 
 private:
+    struct QueuedAudioChunk {
+        SpeechAudioChunk chunk;
+        uint64_t gen = 0;
+    };
+
     void ensureWorkersStartedLocked();
     bool peerOwnsLatestTurnLocked(size_t selfIdx) const;
     void workerLoop(size_t workerIdx);
@@ -167,7 +190,7 @@ private:
     mutable std::mutex queueMu_;
     std::condition_variable queueCv_;
     std::condition_variable idleCv_;
-    std::deque<SpeechAudioChunk> chunkQueue_;
+    std::deque<QueuedAudioChunk> chunkQueue_;
     uint64_t activeQueueGen_ = 0;
     bool workerExit_ = false;
     size_t busyWorkers_ = 0;
@@ -175,7 +198,6 @@ private:
     bool workerPreparingTurn_[2]{ false, false };
     uint64_t latestAllocatedSegId_ = 0;
 
-    // Growing active-utterance PCM window for SinglePassLocalOmni (Gemma 4 E2B/E4B, etc.)
     uint64_t omniAccumSegId_ = 0;
     std::vector<int16_t> omniAccumPcm_;
     double omniEmaDecodeMs_ = 0.0;

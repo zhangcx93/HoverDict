@@ -347,10 +347,8 @@ void CaptionWindow::renderFrame(bool isRetry) {
     } else {
         const float effScrollY = state_.effectiveScrollY(dpiScale_);
         const float baseY = vp.top - effScrollY;
-        float runY = ui::kCaptionFeedTopPadDip;
-        for (size_t bi = 0; bi < visualBlocks_.size(); ++bi) {
-            auto& blk = visualBlocks_[bi];
-            const float bTop = baseY + runY;
+        for (auto& blk : visualBlocks_) {
+            const float bTop = baseY + blk.feedTopDip;
             float cy = bTop;
             if (blk.origLineIdx >= 0) {
                 auto& rl = renderedLines_[static_cast<size_t>(blk.origLineIdx)];
@@ -365,10 +363,8 @@ void CaptionWindow::renderFrame(bool isRetry) {
                 const float h = rl.rectDip.height();
                 rl.rectDip.top = cy;
                 rl.rectDip.bottom = cy + h;
-                cy += h;
             }
             blk.topDip = bTop;
-            runY += blk.heightDip + ui::kCaptionSegmentBlockGapDip;
         }
 
         const D2D1_COLOR_F cardPri = dark_ ? D2D1::ColorF(0.98f, 0.99f, 1.0f, 1.0f) : cardPal.textPrimary;
@@ -468,20 +464,13 @@ void CaptionWindow::renderFrame(bool isRetry) {
         };
 
         auto drawLine = [&](int lineIdx, float fillAlpha, float primaryToneMix,
-                            float caretAlpha, const D2D1_COLOR_F& caretCol, size_t caretUtf8Byte) {
+                            float caretAlpha, const D2D1_COLOR_F& caretCol) {
             if (lineIdx < 0) return;
             const auto& rl = renderedLines_[static_cast<size_t>(lineIdx)];
             if (!rl.layout) return;
-            float lx = rl.rectDip.left;
-            float ly = rl.rectDip.top;
+            const float lx = rl.rectDip.left;
+            const float ly = rl.rectDip.top;
             const float lh = rl.rectDip.height();
-            bool hasGlide = false;
-            if (!rl.isTranslation) {
-                if (const auto* tr = state_.textAnim.findTransferForTarget(rl.segmentId)) {
-                    tr->resolveGlideOrigin(lx, ly, vp.right, effScrollY, rl.contentWidthDip, lx, ly);
-                    hasGlide = true;
-                }
-            }
             if (ly + lh <= vp.top + 1.5f || ly >= vp.bottom - 1.0f) return;
 
             if (transMix > 0.02f && transStyle_.lineStripAlpha > 0.01f) {
@@ -518,7 +507,7 @@ void CaptionWindow::renderFrame(bool isRetry) {
                 auto blitCachedBitmap = [&](ID2D1Bitmap* bmp, float wB, float hB, float padB, bool hasSubRect) {
                     const float drawX = lx - padB;
                     const float drawY = ly - padB;
-                    const bool pixelAligned = !scrollMoving && !hasGlide &&
+                    const bool pixelAligned = !scrollMoving &&
                         std::fabs(drawX * sc - std::round(drawX * sc)) < 0.06f &&
                         std::fabs(drawY * sc - std::round(drawY * sc)) < 0.06f;
                     const D2D1_RECT_F dstR = D2D1::RectF(drawX, drawY, drawX + wB, drawY + hB);
@@ -677,25 +666,12 @@ void CaptionWindow::renderFrame(bool isRetry) {
 
             if (caretAlpha > 0.02f && rl.text && !rl.text->u16.empty()) {
                 UINT32 hitIdx = static_cast<UINT32>(rl.text->u16.size() - 1);
-                BOOL isTrailing = TRUE;
-                float xPad = 2.2f;
-                if (caretUtf8Byte != std::string::npos) {
-                    const size_t relByte = (caretUtf8Byte > rl.leadingTrimBytes)
-                        ? (caretUtf8Byte - rl.leadingTrimBytes) : 0;
-                    if (relByte < rl.text->utf8.size() && !rl.text->u16ToU8.empty()) {
-                        const auto it = std::lower_bound(rl.text->u16ToU8.begin(), rl.text->u16ToU8.end(), relByte);
-                        if (it != rl.text->u16ToU8.end()) {
-                            hitIdx = static_cast<UINT32>(it - rl.text->u16ToU8.begin());
-                            isTrailing = FALSE;
-                            xPad = 0.0f;
-                        }
-                    }
-                }
+                if (hitIdx > 0 && rl.text->u16[hitIdx] >= 0xDC00u && rl.text->u16[hitIdx] <= 0xDFFFu) --hitIdx;
                 FLOAT hx = 0.0f, hy = 0.0f;
                 DWRITE_HIT_TEST_METRICS hm{};
-                if (SUCCEEDED(rl.layout->HitTestTextPosition(hitIdx, isTrailing, &hx, &hy, &hm))) {
+                if (SUCCEEDED(rl.layout->HitTestTextPosition(hitIdx, TRUE, &hx, &hy, &hm))) {
                     const float cAlpha = std::clamp(caretAlpha, 0.0f, 1.0f);
-                    const float cx = std::clamp(lx + hx + xPad, vp.left, vp.right - 3.6f);
+                    const float cx = std::clamp(lx + hx + 2.2f, vp.left, vp.right - 3.6f);
                     const float caretH = std::max(13.0f, hm.height * 0.76f);
                     const float cyTop = ly + hy + std::max(1.0f, (hm.height - caretH) * 0.5f);
                     if (transMix > 0.05f) {
@@ -715,14 +691,12 @@ void CaptionWindow::renderFrame(bool isRetry) {
 
         const auto& srcCur = state_.textAnim.sourceCursor();
         const auto& trCur = state_.textAnim.translationCursor();
-        const D2D1_COLOR_F srcCol = srcCur.correcting
-            ? D2D1::ColorF(1.0f, 0.76f, 0.24f, 1.0f)
-            : lerpColorF(dark_ ? D2D1::ColorF(0.22f, 0.74f, 0.97f, 1.0f) : D2D1::ColorF(0.01f, 0.52f, 0.78f, 1.0f),
-                         D2D1::ColorF(0.28f, 0.82f, 1.0f, 1.0f), transMix);
-        const D2D1_COLOR_F trCol = trCur.correcting
-            ? D2D1::ColorF(1.0f, 0.58f, 0.24f, 1.0f)
-            : lerpColorF(dark_ ? D2D1::ColorF(0.20f, 0.83f, 0.60f, 1.0f) : D2D1::ColorF(0.02f, 0.59f, 0.41f, 1.0f),
-                         D2D1::ColorF(0.24f, 0.90f, 0.66f, 1.0f), transMix);
+        const D2D1_COLOR_F srcCol = lerpColorF(
+            dark_ ? D2D1::ColorF(0.22f, 0.74f, 0.97f, 1.0f) : D2D1::ColorF(0.01f, 0.52f, 0.78f, 1.0f),
+            D2D1::ColorF(0.28f, 0.82f, 1.0f, 1.0f), transMix);
+        const D2D1_COLOR_F trCol = lerpColorF(
+            dark_ ? D2D1::ColorF(0.20f, 0.83f, 0.60f, 1.0f) : D2D1::ColorF(0.02f, 0.59f, 0.41f, 1.0f),
+            D2D1::ColorF(0.24f, 0.90f, 0.66f, 1.0f), transMix);
 
         for (size_t bi = 0; bi < visualBlocks_.size(); ++bi) {
             const auto& blk = visualBlocks_[bi];
@@ -731,18 +705,15 @@ void CaptionWindow::renderFrame(bool isRetry) {
             const float fillAlpha = cardSlotAlpha + (1.0f - cardSlotAlpha) * transMix;
             const bool singleLineSeg = (blk.origLineIdx < 0 || blk.transLineIdx < 0);
             const float origCaretA = (blk.origLineIdx >= 0 && blk.segmentId == srcCur.segId) ? srcCur.alpha : 0.0f;
-            const size_t origCaretByte = (origCaretA > 0.02f) ? srcCur.caretUtf8Byte : std::string::npos;
             float transCaretA = (blk.transLineIdx >= 0 && blk.segmentId == trCur.segId) ? trCur.alpha : 0.0f;
-            size_t transCaretByte = (transCaretA > 0.02f) ? trCur.caretUtf8Byte : std::string::npos;
             D2D1_COLOR_F effTrCol = trCol;
             if (transCaretA <= 0.02f && blk.origLineIdx < 0 && blk.transLineIdx >= 0 &&
                 blk.segmentId == srcCur.segId && srcCur.alpha > 0.02f) {
                 transCaretA = srcCur.alpha;
                 effTrCol = srcCol;
-                transCaretByte = std::string::npos;
             }
-            drawLine(blk.origLineIdx, fillAlpha, singleLineSeg ? focus : 0.0f, origCaretA, srcCol, origCaretByte);
-            drawLine(blk.transLineIdx, fillAlpha, focus, transCaretA, effTrCol, transCaretByte);
+            drawLine(blk.origLineIdx, fillAlpha, singleLineSeg ? focus : 0.0f, origCaretA, srcCol);
+            drawLine(blk.transLineIdx, fillAlpha, focus, transCaretA, effTrCol);
         }
 
         if (lineBitmapCache_.size() > 24) {

@@ -29,10 +29,6 @@ bool isUsableContextReasonerConfig(const AppConfig& cfg,
     outKey = trimAscii(cfg.ai.effectivePrimaryApiKey());
     if (outEp.empty() || outModel.empty() || isDedicatedMtModelName(outModel)) return false;
 
-    // In hybrid cloud configs (e.g. Official Gemini where primary is `gemini-3.5-flash-lite`
-    // and translateModel is `gemini-helium`), run the low-frequency background context reasoner
-    // on the smarter non-lite multimodal model for higher screen OCR, language detection, and
-    // homophone-audit accuracy without losing vision support.
     if (prov != AiProvider::BuiltinLocal &&
         toLowerAscii(outModel).find("lite") != std::string::npos) {
         const std::string trModel = trimAscii(cfg.ai.effectiveTranslateModel());
@@ -83,7 +79,7 @@ void CaptionContextAccumulator::resetWarmupTrackingLocked(uint64_t now, bool cle
                                                           bool clearWinCtx, bool resetRetries) {
     sessionStartedMs_ = now;
     lastRefreshMs_ = lastWindowProbeMs_ = 0;
-    visualWarmupAttempted_ = speechWarmupCompleted_ = deepWarmupCompleted_ = false;
+    visualWarmupAttempted_ = speechWarmupCompleted_ = false;
     lastSentFrameSig_ = CaptionFrameLumaSig{};
     if (clearCtx) ctx_ = CaptionSessionContext{};
     if (clearWinCtx) lastWindowCtx_ = ScreenContext{};
@@ -212,17 +208,22 @@ void CaptionContextAccumulator::clearContext() {
 void CaptionContextAccumulator::notifyFinalizedSegment(uint64_t sessionGen) {
     const uint64_t now = platform::monotonicMs();
     bool shouldWake = false;
+    bool notifyCleared = false;
+    ContextUpdatedFn onUpdated;
     {
         std::lock_guard<std::mutex> lk(mu_);
         if (!active_ || paused_ || sessionGen != sessionGen_) return;
         if (lastSpeechMs_ != 0 && now >= lastSpeechMs_ && (now - lastSpeechMs_) >= policy_.idleResetGapMs) {
+            const bool hadCtx = !ctx_.empty();
             resetWarmupTrackingLocked(now, true, true, false);
             segmentsAtLastRefresh_ = totalFinalizedSegments_;
+            if (hadCtx) { notifyCleared = true; onUpdated = onContextUpdated_; }
         }
         lastSpeechMs_ = now;
         ++totalFinalizedSegments_;
         shouldWake = true;
     }
+    if (notifyCleared && onUpdated) onUpdated(sessionGen, CaptionSessionContext{});
     if (shouldWake) cv_.notify_one();
 }
 
@@ -342,12 +343,6 @@ void CaptionContextAccumulator::workerLoop() {
                         if (now >= due) reason = RefreshReason::SpeechWarmup;
                         else waitMs = std::min(waitMs, due - now);
                     }
-                    if (reason == RefreshReason::None && speechWarmupCompleted_ && !deepWarmupCompleted_ &&
-                        totalFinalizedSegments_ >= policy_.deepWarmupMinSegments && newSegs >= 2) {
-                        const uint64_t due = lastRefreshMs_ + policy_.deepWarmupMinGapMs;
-                        if (now >= due) reason = RefreshReason::DeepWarmup;
-                        else waitMs = std::min(waitMs, due - now);
-                    }
                     if (reason == RefreshReason::None && speechWarmupCompleted_ &&
                         newSegs >= policy_.steadyMinNewSegments) {
                         const uint64_t due = lastRefreshMs_ +
@@ -426,9 +421,6 @@ void CaptionContextAccumulator::workerLoop() {
         const bool windowSwitched = hasCaptionWindowTopicSwitched(prevWinCtx, curWinCtx);
         const std::string prevProc = toLowerAscii(trimAscii(prevWinCtx.processName));
         const std::string curProc = toLowerAscii(trimAscii(curWinCtx.processName));
-        // Same-app media/tab title change (e.g. Chrome YouTube Video A -> Video B) is a high-confidence
-        // topic switch; cross-app Alt-Tab (e.g. Chrome -> IDE/chat while video keeps playing) must NOT
-        // blindly wipe prior context or churn local GPU on rapid focus changes.
         const bool crossAppSwitch = windowSwitched && !prevProc.empty() && !curProc.empty() && (prevProc != curProc);
         const bool hardWipePrior = windowSwitched && !crossAppSwitch;
 
@@ -446,8 +438,11 @@ void CaptionContextAccumulator::workerLoop() {
                 continue;
             }
             if (allowScreenshot) {
+                // Capture into a separate temp `capWinCtx` so a failed screenshot capture never wipes `curWinCtx` back to `prevWinCtx`!
+                ScreenContext capWinCtx;
                 hasScreenshot = captureSceneAndSignature(
-                    cfg, isLocal, /*encodeJpeg=*/true, pol, candidateSig, jpeg, curWinCtx, frameMad);
+                    cfg, isLocal, /*encodeJpeg=*/true, pol, candidateSig, jpeg, capWinCtx, frameMad);
+                if (!isCaptionIgnoredWindowContext(capWinCtx)) curWinCtx = std::move(capWinCtx);
             }
         }
 
@@ -465,15 +460,21 @@ void CaptionContextAccumulator::workerLoop() {
         if (cancel->load(std::memory_order_acquire)) continue;
 
         const bool isHeliumCtx = !isLocal && ai_detail::isGeminiHeliumModel(model);
+        // On Gemini Helium Vision calls, `AiJsonSchemaKind::GenericJson` emits `responseMimeType: "application/json"`
+        // (without `responseSchema`), suppressing 140-500 hidden vision thinking tokens!
+        const bool useHeliumJson = isHeliumCtx && hasScreenshot;
         ai_detail::ChatCallRequest req;
         req.endpoint = ep; req.model = model; req.apiKey = apiKey;
         req.maxTokens = isLocal ? 260 : 640; req.timeoutMs = 12000;
-        req.cancelFlag = cancel.get(); req.schema = ai_detail::AiJsonSchemaKind::None;
-        req.allowLocalTransientRetry = false; req.preferLowThinking = !isLocal && !isHeliumCtx;
+        req.cancelFlag = cancel.get();
+        req.schema = useHeliumJson ? ai_detail::AiJsonSchemaKind::GenericJson : ai_detail::AiJsonSchemaKind::None;
+        req.allowLocalTransientRetry = false;
+        req.preferLowThinking = !isLocal && !isHeliumCtx;
         req.allowHedge = false;
         if (hasScreenshot) { req.jpegImage = &jpeg; req.imageDetail = (isLocal || isHeliumCtx) ? "low" : "medium"; }
         buildCaptionContextReasonerPrompts(cfg.targetLanguage, hardWipePrior ? CaptionSessionContext{} : prevCtx,
-                                           recentDialogue, hasScreenshot, req.systemPrompt, req.userText, windowContextLine);
+                                           recentDialogue, hasScreenshot, req.systemPrompt, req.userText,
+                                           windowContextLine, useHeliumJson);
 
         const uint64_t t0 = platform::monotonicMs();
         ai_detail::ChatCallResponse resp = ai_detail::executeChatCompletion(req);
@@ -490,10 +491,9 @@ void CaptionContextAccumulator::workerLoop() {
             std::lock_guard<std::mutex> lk(mu_);
             if (!active_ || paused_ || gen != sessionGen_) continue;
 
-            if (reason == RefreshReason::VisualWarmup || hasScreenshot) visualWarmupAttempted_ = true;
             lastWindowProbeMs_ = nowDone;
-
             if (parsedOk) {
+                if (reason == RefreshReason::VisualWarmup || hasScreenshot) visualWarmupAttempted_ = true;
                 CaptionSessionContext merged = mergeCaptionContextTurn(ctx_, parsed, hasScreenshot, hardWipePrior);
                 merged.revision = ctx_.revision + 1;
                 merged.updatedAtMs = nowDone;
@@ -507,27 +507,20 @@ void CaptionContextAccumulator::workerLoop() {
                 if (hasScreenshot) lastSentFrameSig_ = candidateSig;
                 if (!isCaptionIgnoredWindowContext(curWinCtx)) lastWindowCtx_ = curWinCtx;
                 if (reason != RefreshReason::VisualWarmup) speechWarmupCompleted_ = true;
-                if (reason == RefreshReason::DeepWarmup || reason == RefreshReason::PeriodicRefresh ||
-                    reason == RefreshReason::WindowSwitchProbe) {
-                    deepWarmupCompleted_ = true;
-                }
                 const char* tag = (reason == RefreshReason::VisualWarmup)      ? "visual-warmup"
                                 : (reason == RefreshReason::SpeechWarmup)      ? "speech-warmup"
-                                : (reason == RefreshReason::DeepWarmup)        ? "deep-warmup"
                                 : (reason == RefreshReason::WindowSwitchProbe) ? "window-switch" : "periodic";
-                std::string langLog;
-                for (size_t li = 0; li < merged.languageCodes.size(); ++li) {
-                    if (li > 0) langLog += ",";
-                    langLog += merged.languageCodes[li];
-                }
                 logInfo(std::string("LiveCaption [Context ") + tag + (hasScreenshot ? " +img" : " text") +
                         " rev=" + std::to_string(merged.revision) + "] " + std::to_string(elapsedMs) + "ms" +
                         (resp.usageSummary.empty() ? "" : (" (" + resp.usageSummary + ")")) +
-                        (langLog.empty() ? "" : (" lang=[" + langLog + "]")) +
                         " topic=\"" + merged.topic + "\"" +
                         (merged.glossary.empty() ? "" : (" glossary=\"" + merged.glossary + "\"")));
             } else {
                 ++consecutiveFailures_;
+                // Only permanently skip startup visual warmup after repeated failures (retry transient 503/timeout!).
+                if (reason == RefreshReason::VisualWarmup && consecutiveFailures_ >= 3) {
+                    visualWarmupAttempted_ = true;
+                }
                 const uint64_t backoffMs = std::min<uint64_t>(
                     180000ULL, 15000ULL << std::min(consecutiveFailures_ - 1, 4));
                 retryNotBeforeMs_ = nowDone + backoffMs;

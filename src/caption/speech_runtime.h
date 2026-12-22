@@ -51,8 +51,7 @@ public:
     // Call from a background worker thread (or destructor on shutdown).
     void stopImmediate();
 
-    bool isRunning() const;
-    int activePort() const;
+    bool isRunning() const { return running_.load(std::memory_order_acquire); }
 
 private:
     mutable std::mutex mu_;
@@ -61,6 +60,7 @@ private:
     std::string activeMmprojPath_;
     std::string activeAlias_;
     int port_ = kDefaultSpeechPort;
+    std::atomic<bool> running_{ false };
     std::atomic<uint64_t> abortEpoch_{ 0 };
 };
 

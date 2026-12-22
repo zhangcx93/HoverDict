@@ -160,5 +160,9 @@ private:
 };
 
 std::string stripThinkBlocks(std::string s);
+bool parseLlmJsonObject(const std::string& rawLlm,
+                        JsonValue& outObj,
+                        std::string* outDiagError = nullptr,
+                        bool* outSalvaged = nullptr);
 
 } // namespace hoverdict::ai_detail

@@ -183,8 +183,7 @@ void testCaptionUiPresentationAndAnimation() {
         EXPECT_TRUE(std::fabs(st.targetScrollY) < 0.01f);
     }
 
-    // 4) Grapheme-cluster-safe UTF-8 reveal & backspace (combining marks, kana dakuten, ZWJ emoji)
-    //    + sub-step divergence jitter guard (`retyping` never latches before an actual erase)
+    // 4) Grapheme-cluster-safe UTF-8 reveal & calm single-frame in-place updates (combining marks, kana dakuten, ZWJ emoji)
     {
         // Decomposed 'e' + U+0301, Japanese 'か' + U+3099, and Woman Technologist ZWJ sequence
         const std::string richTarget =
@@ -197,47 +196,36 @@ void testCaptionUiPresentationAndAnimation() {
         }
         EXPECT_EQ(ls.shown, richTarget);
 
-        // Diverging accent (`Cafe` + acute -> `Cafe` + grave) erases the whole `e\xCC\x81` cluster atomically
+        // Diverging accent (`Cafe` + acute -> `Cafe` + grave) updates cleanly in-place without exposing naked `"Cafe"`
         ui::CaptionTextAnimator::LineState acc;
         acc.shown = "Cafe\xCC\x81";
         acc.target = "Cafe\xCC\x80";
-        bool sawNakedBaseE = false;
-        for (int f = 0; f < 120 && acc.shown != acc.target; ++f) {
-            ui::CaptionTextAnimator::advanceLine(acc, 1.0f / 120.0f, false);
-            if (acc.shown == "Cafe") sawNakedBaseE = true;
-        }
-        EXPECT_TRUE(!sawNakedBaseE);
+        EXPECT_TRUE(ui::CaptionTextAnimator::advanceLine(acc, 1.0f / 120.0f, false));
         EXPECT_EQ(acc.shown, std::string("Cafe\xCC\x80"));
 
-        // Sub-step jitter: target diverges for 0.5ms (`step == 0`, 0 chars erased) then extends cleanly
-        ui::CaptionTextAnimator::LineState jit;
-        jit.shown = "Streaming fast";
-        jit.target = "Streaming slow";
-        EXPECT_TRUE(!ui::CaptionTextAnimator::advanceLine(jit, 0.0005f, false));
-        EXPECT_TRUE(jit.erasing && !jit.retyping);
-        jit.target = "Streaming faster now";
-        ui::CaptionTextAnimator::advanceLine(jit, 1.0f / 60.0f, false);
-        EXPECT_TRUE(!jit.erasing && !jit.retyping);
+        // Spaced script reveals word-atomically (never wraps mid-word at right margin!)
+        ui::CaptionTextAnimator::LineState wordLine;
+        wordLine.target = "Streaming smoothly today";
+        EXPECT_TRUE(ui::CaptionTextAnimator::advanceLine(wordLine, 0.0f, false));
+        EXPECT_EQ(wordLine.shown, std::string("Streaming"));
+        wordLine.budget = 1.0;
+        EXPECT_TRUE(ui::CaptionTextAnimator::advanceLine(wordLine, 1.0f / 120.0f, false));
+        EXPECT_EQ(wordLine.shown, std::string("Streaming smoothly"));
     }
 
-    // 5) Feed-space `SplitCarryTransfer` tracking, smooth context-focus dimming, & dip-free glass morph
+    // 5) Bottom-edge wrap lag clamp, smooth context-focus dimming, hover-freeze & dip-free glass morph
     {
-        ui::CaptionTextAnimator::SplitCarryTransfer tr;
-        tr.originCaptured = true;
-        tr.hasFeedAnchor = true;
-        tr.fromX = 310.0f;
-        tr.fromViewportY = 82.0f;
-        tr.fromFeedY = 182.0f; // Captured when `scrollY == 100.0f`
-        tr.carriedWidthDip = 94.0f;
-        tr.progress = 0.35f;
-
-        float x1 = 0.0f, y1 = 0.0f, x2 = 0.0f, y2 = 0.0f;
-        // As `toSegId` streams additional words (`fallbackContentWidthDip` grows 94 -> 340 DIP),
-        // `outDrawX` must NOT jump backward mid-glide; and scrolling `100 -> 120` shifts originY by -20 DIP.
-        tr.resolveGlideOrigin(18.0f, 86.0f, 640.0f, /*currentScrollY=*/100.0f, 94.0f, x1, y1);
-        tr.resolveGlideOrigin(18.0f, 86.0f, 640.0f, /*currentScrollY=*/120.0f, 340.0f, x2, y2);
-        EXPECT_TRUE(std::fabs(x1 - x2) < 0.001f);
-        EXPECT_TRUE(y2 < y1 - 5.0f);
+        // Bottom-edge wrap lag clamp: when pinnedToLive grows by +30 DIP, scrollY immediately advances
+        // within 14 DIP of maxScrollY so the new bottom line is visible on Frame 0 while still gliding smoothly!
+        ui::CaptionPresentationState growSt;
+        std::vector<ui::CaptionFeedBlockMetric> b1{ { 1, 2.0f, 180.0f } };
+        growSt.reconcileFeedScroll(b1, 186.0f, 180.0f, growSt.captureScrollAnchor({}), true);
+        EXPECT_TRUE(std::fabs(growSt.scrollY - 6.0f) < 0.01f);
+        const auto ancBeforeWrap = growSt.captureScrollAnchor(b1);
+        std::vector<ui::CaptionFeedBlockMetric> b2{ { 1, 2.0f, 210.0f } };
+        growSt.reconcileFeedScroll(b2, 216.0f, 180.0f, ancBeforeWrap, false);
+        EXPECT_TRUE(growSt.targetScrollY - growSt.scrollY <= 14.01f);
+        EXPECT_TRUE(growSt.isScrollMoving());
 
         // Smooth context-focus dimming when segment 2 pushes segment 1 out of the primary slot
         ui::CaptionPresentationState st;
@@ -395,9 +383,9 @@ void testCaptionUiPresentationAndAnimation() {
         EXPECT_TRUE(!immExt); // Queued future typing without redundant immediate layout rebuild
         EXPECT_TRUE(ps.textAnim.needsContinuousVSync(true));
         bool firstTickDirty = false;
-        EXPECT_TRUE(ps.textAnim.tick(1.0f / 240.0f, true, &firstTickDirty)); // Immediate first-VBlank reveal!
+        EXPECT_TRUE(ps.textAnim.tick(1.0f / 240.0f, true, &firstTickDirty)); // Immediate word-atomic first-VBlank reveal!
         EXPECT_TRUE(firstTickDirty);
-        EXPECT_EQ(ps.textAnim.displayedOriginal(extSnap.segments[0]), std::string("Hello w"));
+        EXPECT_EQ(ps.textAnim.displayedOriginal(extSnap.segments[0]), std::string("Hello world"));
 
         // Idle audio meter: zero work when hidden in unhovered Transparent Mode, updates only on change in Normal Mode
         EXPECT_TRUE(!ps.isMeterVisible());
@@ -415,105 +403,90 @@ void testCaptionUiPresentationAndAnimation() {
         EXPECT_TRUE(!ps.locked);
     }
 
-    // 7) Minimal-diff in-place auto-correction: only differing spans are erased/inserted,
-    //    never wiping unchanged text after the edit (including simultaneous tail streaming),
-    //    and `caretUtf8Byte` tracks the exact in-place edit point!
+    // 7) Calm single-frame in-place updates (zero backspace jitter), split & merge_prev carry continuity,
+    //    display-mode-filtered animation (zero hidden-track VSync), and zero stuck green caret!
     {
-        // 7a) Chinese 1-char mid-sentence fix ("他门今天下午三点要开会" -> "他们今天下午三点要开会")
+        // 7a) Chinese 1-char mid-sentence fix updates cleanly in-place on Frame 1 (zero backspace jitter!)
         ui::CaptionTextAnimator::LineState zhMid;
         zhMid.shown  = "\xE4\xBB\x96\xE9\x97\xA8\xE4\xBB\x8A\xE5\xA4\xA9\xE4\xB8\x8B\xE5\x8D\x88\xE4\xB8\x89\xE7\x82\xB9\xE8\xA6\x81\xE5\xBC\x80\xE4\xBC\x9A";
         zhMid.target = "\xE4\xBB\x96\xE4\xBB\xAC\xE4\xBB\x8A\xE5\xA4\xA9\xE4\xB8\x8B\xE5\x8D\x88\xE4\xB8\x89\xE7\x82\xB9\xE8\xA6\x81\xE5\xBC\x80\xE4\xBC\x9A";
-        const std::string zhTail = "\xE4\xBB\x8A\xE5\xA4\xA9\xE4\xB8\x8B\xE5\x8D\x88\xE4\xB8\x89\xE7\x82\xB9\xE8\xA6\x81\xE5\xBC\x80\xE4\xBC\x9A";
-        bool sawInPlaceCaret = false;
-        bool sawOnlyWrongCharRemoved = false;
-        for (int f = 0; f < 120 && zhMid.shown != zhMid.target; ++f) {
-            ui::CaptionTextAnimator::advanceLine(zhMid, 1.0f / 60.0f, false);
-            // Unchanged suffix after "门" must NEVER disappear on any animation frame!
-            EXPECT_TRUE(zhMid.shown.find(zhTail) != std::string::npos);
-            if (zhMid.shown == std::string("\xE4\xBB\x96") + zhTail) sawOnlyWrongCharRemoved = true;
-            if (zhMid.caretUtf8Byte != std::string::npos && zhMid.caretUtf8Byte <= 6u) sawInPlaceCaret = true;
-        }
+        EXPECT_TRUE(ui::CaptionTextAnimator::advanceLine(zhMid, 1.0f / 60.0f, false));
         EXPECT_EQ(zhMid.shown, zhMid.target);
-        EXPECT_TRUE(sawOnlyWrongCharRemoved);
-        EXPECT_TRUE(sawInPlaceCaret);
-        EXPECT_EQ(zhMid.caretUtf8Byte, std::string::npos);
 
-        // 7b) Simultaneous Chinese mid-sentence fix + tail append ("他门今天下午三点要开" -> "他们今天下午三点要开会讨论")
+        // 7b) Simultaneous early fix + substantial tail append: replaces already-shown span in-place on Frame 1,
+        //     then reveals the newly appended tail smoothly without ever dropping the unchanged middle!
         ui::CaptionTextAnimator::LineState zhSimul;
         zhSimul.shown  = "\xE4\xBB\x96\xE9\x97\xA8\xE4\xBB\x8A\xE5\xA4\xA9\xE4\xB8\x8B\xE5\x8D\x88\xE4\xB8\x89\xE7\x82\xB9\xE8\xA6\x81\xE5\xBC\x80";
-        zhSimul.target = "\xE4\xBB\x96\xE4\xBB\xAC\xE4\xBB\x8A\xE5\xA4\xA9\xE4\xB8\x8B\xE5\x8D\x88\xE4\xB8\x89\xE7\x82\xB9\xE8\xA6\x81\xE5\xBC\x80\xE4\xBC\x9A\xE8\xAE\xA8\xE8\xAE\xBA";
+        zhSimul.target = "\xE4\xBB\x96\xE4\xBB\xAC\xE4\xBB\x8A\xE5\xA4\xA9\xE4\xB8\x8B\xE5\x8D\x88\xE4\xB8\x89\xE7\x82\xB9\xE8\xA6\x81\xE5\xBC\x80\xE4\xBC\x9A\xE8\xAE\xA8\xE8\xAE\xBA\xE9\xA1\xB9\xE7\x9B\xAE";
         const std::string zhAnchor = "\xE4\xBB\x8A\xE5\xA4\xA9\xE4\xB8\x8B\xE5\x8D\x88\xE4\xB8\x89\xE7\x82\xB9\xE8\xA6\x81\xE5\xBC\x80";
         for (int f = 0; f < 160 && zhSimul.shown != zhSimul.target; ++f) {
             ui::CaptionTextAnimator::advanceLine(zhSimul, 1.0f / 60.0f, false);
             EXPECT_TRUE(zhSimul.shown.find(zhAnchor) != std::string::npos);
         }
         EXPECT_EQ(zhSimul.shown, zhSimul.target);
-        EXPECT_EQ(zhSimul.caretUtf8Byte, std::string::npos);
 
-        // 7c) Pure mid-line Chinese punctuation insertion: ZERO characters erased!
-        ui::CaptionTextAnimator::LineState zhIns;
-        zhIns.shown  = "\xE6\x88\x91\xE4\xBB\x8A\xE5\xA4\xA9\xE5\x8E\xBB\xE5\x8C\x97\xE4\xBA\xAC\xE5\xBC\x80\xE4\xBC\x9A";
-        zhIns.target = "\xE6\x88\x91\xE4\xBB\x8A\xE5\xA4\xA9\xE5\x8E\xBB\xE5\x8C\x97\xE4\xBA\xAC\xEF\xBC\x8C\xE5\xBC\x80\xE4\xBC\x9A";
-        bool sawEraseOnPureInsert = false;
-        for (int f = 0; f < 80 && zhIns.shown != zhIns.target; ++f) {
-            ui::CaptionTextAnimator::advanceLine(zhIns, 1.0f / 60.0f, false);
-            if (zhIns.erasing) sawEraseOnPureInsert = true;
-            EXPECT_TRUE(zhIns.shown.find("\xE5\xBC\x80\xE4\xBC\x9A") != std::string::npos);
-        }
-        EXPECT_TRUE(!sawEraseOnPureInsert);
-        EXPECT_EQ(zhIns.shown, zhIns.target);
-
-        // 7d) Multiple disjoint Chinese edits keep unchanged middle & tail intact on every frame
-        ui::CaptionTextAnimator::LineState zhMulti;
-        zhMulti.shown  = "\xE6\x88\x91\xE9\x97\xA8\xE4\xBB\x8A\xE5\xA4\xA9\xE5\x8E\xBB\xE4\xB8\x8A\xE5\xAE\xB3\xE5\xBC\x80\xE4\xBC\x9A";
-        zhMulti.target = "\xE6\x88\x91\xE4\xBB\xAC\xE4\xBB\x8A\xE5\xA4\xA9\xE5\x8E\xBB\xE4\xB8\x8A\xE6\xB5\xB7\xE5\xBC\x80\xE4\xBC\x9A";
-        for (int f = 0; f < 160 && zhMulti.shown != zhMulti.target; ++f) {
-            ui::CaptionTextAnimator::advanceLine(zhMulti, 1.0f / 60.0f, false);
-            EXPECT_TRUE(zhMulti.shown.find("\xE4\xBB\x8A\xE5\xA4\xA9\xE5\x8E\xBB\xE4\xB8\x8A") != std::string::npos);
-            EXPECT_TRUE(zhMulti.shown.find("\xE5\xBC\x80\xE4\xBC\x9A") != std::string::npos);
-        }
-        EXPECT_EQ(zhMulti.shown, zhMulti.target);
-
-        // 7e) English mid-sentence word correction + tail streaming keeps " for speech" intact on every frame!
+        // 7c) English early word fix + tail streaming snaps edited prefix cleanly and reveals new words atomically
         ui::CaptionTextAnimator::LineState enSimul;
         enSimul.shown  = "We built a new role for speech";
-        enSimul.target = "We built a neural network for speech recognition";
-        for (int f = 0; f < 180 && enSimul.shown != enSimul.target; ++f) {
+        enSimul.target = "We built a neural network for speech recognition today";
+        EXPECT_TRUE(ui::CaptionTextAnimator::advanceLine(enSimul, 1.0f / 60.0f, false));
+        EXPECT_TRUE(enSimul.shown.find("neural network") != std::string::npos);
+        for (int f = 0; f < 60 && enSimul.shown != enSimul.target; ++f) {
             ui::CaptionTextAnimator::advanceLine(enSimul, 1.0f / 60.0f, false);
-            EXPECT_TRUE(enSimul.shown.find(" for speech") != std::string::npos);
         }
         EXPECT_EQ(enSimul.shown, enSimul.target);
 
-        // 7f) FocusCursorState exposes mid-line caret byte during active correction and resets to npos afterward
-        ui::CaptionTextAnimator animCaret;
-        std::vector<CaptionSegment> cSegs{ CaptionSegment{ 1, zhMid.target, "", true, false, 100 } };
-        cSegs[0].original = "\xE4\xBB\x96\xE9\x97\xA8\xE4\xBB\x8A\xE5\xA4\xA9\xE4\xB8\x8B\xE5\x8D\x88\xE4\xB8\x89\xE7\x82\xB9\xE8\xA6\x81\xE5\xBC\x80\xE4\xBC\x9A";
-        animCaret.syncFromSegments(cSegs, /*snapImmediate=*/true);
-        cSegs[0].original = zhMid.target;
-        animCaret.syncFromSegments(cSegs, /*snapImmediate=*/false);
-        bool cursorTrackedMidLine = false;
-        for (int f = 0; f < 120; ++f) {
-            animCaret.tick(1.0f / 60.0f, true);
-            if (animCaret.sourceCursor().correcting &&
-                animCaret.sourceCursor().caretUtf8Byte != std::string::npos &&
-                animCaret.sourceCursor().caretUtf8Byte < zhMid.target.size()) {
-                cursorTrackedMidLine = true;
-            }
-            if (animCaret.displayedOriginal(cSegs[0]) == zhMid.target) break;
-        }
-        EXPECT_TRUE(cursorTrackedMidLine);
-        EXPECT_EQ(animCaret.sourceCursor().caretUtf8Byte, std::string::npos);
+        // 7d) Display-mode-aware animation:
+        //     - TranslationOnly snaps hidden `orig` silently (0 VSync spin for hidden track!)
+        //     - TranslationOnly + sameLanguage animates `orig` & reports `isLineAnimating(id, true) == true`!
+        //     - OriginalOnly snaps hidden `trans` silently!
+        {
+            ui::CaptionTextAnimator modeAnim;
+            std::vector<CaptionSegment> foreignSegs{ CaptionSegment{ 1, "Hello everyone streaming fast", "", true, false, 100 } };
+            modeAnim.syncFromSegments(foreignSegs, false, CaptionDisplayMode::TranslationOnly);
+            EXPECT_EQ(modeAnim.displayedOriginal(foreignSegs[0]), foreignSegs[0].original);
+            EXPECT_TRUE(!modeAnim.hasActiveTyping());
+            EXPECT_EQ(modeAnim.sourceCursor().segId, static_cast<uint64_t>(0));
 
-        // 7g) When focus dimming is inactive (tallFeedMode / transparent mode), appending a new tail
+            CaptionSegment sameSeg;
+            sameSeg.id = 2;
+            sameSeg.original = "Hello everyone streaming fast";
+            sameSeg.streaming = true;
+            sameSeg.updatedAtMs = 200;
+            sameSeg.sameLanguage = true;
+            std::vector<CaptionSegment> sameSegs{ sameSeg };
+            modeAnim.syncFromSegments(sameSegs, false, CaptionDisplayMode::TranslationOnly);
+            EXPECT_TRUE(modeAnim.isLineAnimating(2, /*isTranslation=*/true));
+            EXPECT_EQ(modeAnim.sourceCursor().segId, static_cast<uint64_t>(2));
+
+            ui::CaptionTextAnimator origOnlyAnim;
+            std::vector<CaptionSegment> biSegs{ CaptionSegment{ 3, "Done.", "\xE5\xAE\x8C\xE6\x88\x90\xE4\xBA\x86\xE3\x80\x82", false, false, 300 } };
+            origOnlyAnim.syncFromSegments(biSegs, false, CaptionDisplayMode::OriginalOnly);
+            EXPECT_EQ(origOnlyAnim.displayedTranslation(biSegs[0]), biSegs[0].translation);
+            EXPECT_EQ(origOnlyAnim.translationCursor().segId, static_cast<uint64_t>(0));
+        }
+
+        // 7e) No stuck green `transCursor_` on previous finalized segment when a new live tail starts!
+        {
+            ui::CaptionTextAnimator curAnim;
+            std::vector<CaptionSegment> segs{
+                CaptionSegment{ 1, "First sentence.", "\xE7\xAC\xAC\xE4\xB8\x80\xE5\x8F\xA5\xE3\x80\x82", false, false, 100 },
+                CaptionSegment{ 2, "Second live tail", "", true, false, 200 }
+            };
+            curAnim.syncFromSegments(segs, /*snapImmediate=*/true, CaptionDisplayMode::Bilingual);
+            EXPECT_TRUE(curAnim.sourceCursor().alpha >= 0.99f);
+            EXPECT_EQ(curAnim.sourceCursor().segId, static_cast<uint64_t>(2));
+            EXPECT_TRUE(curAnim.translationCursor().alpha <= 0.01f); // Must NOT stay stuck on finalized seg 1!
+        }
+
+        // 7f) When focus dimming is inactive (tallFeedMode / transparent mode), appending a new tail
         //     segment must NOT report hasActiveVisualTransition(false) or dirty frames via invisible focus decay!
         ui::CaptionTextAnimator noFocusAnim;
         std::vector<CaptionSegment> nfSegs{ CaptionSegment{ 1, "First sentence.", "", false, false, 100 } };
         noFocusAnim.syncFromSegments(nfSegs, /*snapImmediate=*/true);
         nfSegs.push_back(CaptionSegment{ 2, "Second sentence.", "", false, false, 200 });
         noFocusAnim.syncFromSegments(nfSegs, /*snapImmediate=*/false);
-        // When focusDimEnabled=true (compact non-transparent mode), focus transition IS active
         EXPECT_TRUE(noFocusAnim.hasActiveVisualTransition(/*focusDimEnabled=*/true));
-        // When focusDimEnabled=false (tallFeedMode or transparent mode), focus transition MUST NOT spin 60Hz VSync!
         EXPECT_TRUE(!noFocusAnim.hasActiveVisualTransition(/*focusDimEnabled=*/false));
         for (int f = 0; f < 80; ++f) noFocusAnim.tick(1.0f / 30.0f, true, nullptr, /*focusDimEnabled=*/false);
         bool afterSnapDirty = false;
@@ -521,15 +494,14 @@ void testCaptionUiPresentationAndAnimation() {
         EXPECT_TRUE(!afterSnapDirty);
         EXPECT_TRUE(!noFocusAnim.needsContinuousVSync(true, /*focusDimEnabled=*/false));
 
-        // 7h) Split-carry snaps frozen parent translation cleanly (zero backwards Chinese deletion animation!)
-        //     and large multi-clause translation rewrites snap immediately instead of playing slow deletion sweeps.
+        // 7g) Split continuity (BOTH orig & trans) AND `merge_prev` fold continuity (zero re-type from char 0!)
         ui::CaptionTextAnimator splitAnim;
         std::vector<CaptionSegment> preSplit{
             CaptionSegment{
                 1,
                 "First complete sentence. Second sentence already streaming",
                 "\xE7\xAC\xAC\xE4\xB8\x80\xE5\x8F\xA5\xE5\xAE\x8C\xE6\x95\xB4\xE7\x9A\x84\xE8\xAF\x9D\xE3\x80\x82"
-                "\xE7\xAC\xAC\xE4\xBA\x8C\xE5\x8F\xA5\xE8\xAF\x9D\xE5\xB7\xB2\xE7\xBB\x8F\xE5\xBC\x80\xE5\xA7\x8B\xE6\xB5\x81\xE5\xBC\x8F\xE8\xBE\x93\xE5\x87\xBA\xE4\xBA\x86",
+                "\xE7\xAC\xAC\xE4\xBA\x8C\xE5\x8F\xA5\xE8\xAF\x9D\xE5\xB7\xB2\xE7\xBB\x8F\xE5\xBC\x80\xE5\xA7\x8B",
                 true, false, 100
             }
         };
@@ -544,24 +516,116 @@ void testCaptionUiPresentationAndAnimation() {
             },
             CaptionSegment{
                 2,
-                "Second sentence already streaming",
-                "\xE7\xAC\xAC\xE4\xBA\x8C\xE5\x8F\xA5\xE8\xAF\x9D\xE5\xB7\xB2\xE7\xBB\x8F\xE5\xBC\x80\xE5\xA7\x8B",
+                "Second sentence already streaming smoothly",
+                "\xE7\xAC\xAC\xE4\xBA\x8C\xE5\x8F\xA5\xE8\xAF\x9D\xE5\xB7\xB2\xE7\xBB\x8F\xE5\xBC\x80\xE5\xA7\x8B\xE6\xB5\x81\xE5\xBC\x8F\xE8\xBE\x93\xE5\x87\xBA",
                 true, false, 200
             }
         };
         splitAnim.syncFromSegments(postSplit, /*snapImmediate=*/false);
+        EXPECT_EQ(splitAnim.displayedOriginal(postSplit[0]), postSplit[0].original);
         EXPECT_EQ(splitAnim.displayedTranslation(postSplit[0]), postSplit[0].translation);
-        EXPECT_TRUE(!splitAnim.isSegmentCorrecting(1, /*isTranslation=*/true));
-        EXPECT_TRUE(!splitAnim.isSegmentCorrecting(1, /*isTranslation=*/false));
+        EXPECT_EQ(splitAnim.displayedOriginal(postSplit[1]), std::string("Second sentence already streaming"));
+        EXPECT_EQ(splitAnim.displayedTranslation(postSplit[1]),
+                  std::string("\xE7\xAC\xAC\xE4\xBA\x8C\xE5\x8F\xA5\xE8\xAF\x9D\xE5\xB7\xB2\xE7\xBB\x8F\xE5\xBC\x80\xE5\xA7\x8B"));
 
-        // Large CJK translation rewrite (>10 chars erased) snaps immediately on tick 1 with zero backspace sweep
-        ui::CaptionTextAnimator::LineState bigTrans;
-        bigTrans.shown =
-            "\xE6\x8C\x89\xE7\x90\x86\xE8\xAF\xB4\xE5\xBA\x94\xE8\xAF\xA5\xE6\x98\xAF\xE5\x8A\xA3\xE5\x8A\xBF\xE7\x8C\xAA\xE6\x8C\x89\xE4\xBA\x86\xE6\x9D\xA0\xE6\x9D\x86\xE8\x80\x8C\xE4\xBC\x98\xE5\x8A\xBF\xE7\x8C\xAA\xE6\x8B\xBF\xE5\x88\xB0\xE4\xBA\x86\xE9\xA3\x9F\xE7\x89\xA9";
-        bigTrans.target =
-            "\xE6\x8C\x89\xE7\x90\x86\xE8\xAF\xB4\xE5\xBA\x94\xE8\xAF\xA5\xE6\x98\xAF\xE5\x8A\xA3\xE5\x8A\xBF\xE7\x8C\xAA\xE3\x80\x82";
-        EXPECT_TRUE(ui::CaptionTextAnimator::advanceLine(bigTrans, 1.0f / 60.0f, /*isTranslation=*/true));
-        EXPECT_EQ(bigTrans.shown, bigTrans.target);
-        EXPECT_TRUE(!bigTrans.erasing && !bigTrans.retyping);
+        // `merge_prev` fold: seg 2 ("insects today") folds back into seg 1 ("He studied") ->
+        // seg 1 immediately carries "insects today" as already shown (zero re-typing from char 0!)
+        ui::CaptionTextAnimator mergeAnim;
+        std::vector<CaptionSegment> preMerge{
+            CaptionSegment{ 10, "He studied", "\xE4\xBB\x96\xE7\xA0\x94\xE7\xA9\xB6\xE4\xBA\x86", false, false, 100 },
+            CaptionSegment{ 11, "insects today", "\xE6\x98\x86\xE8\x99\xAB", true, false, 200 }
+        };
+        mergeAnim.syncFromSegments(preMerge, /*snapImmediate=*/true);
+        std::vector<CaptionSegment> postMerge{
+            CaptionSegment{ 10, "He studied insects today closely",
+                            "\xE4\xBB\x96\xE7\xA0\x94\xE7\xA9\xB6\xE4\xBA\x86\xE6\x98\x86\xE8\x99\xAB\xE5\xBE\x88\xE4\xB9\x85", true, false, 300 }
+        };
+        mergeAnim.syncFromSegments(postMerge, /*snapImmediate=*/false);
+        EXPECT_EQ(mergeAnim.displayedOriginal(postMerge[0]), std::string("He studied insects today"));
+        EXPECT_EQ(mergeAnim.displayedTranslation(postMerge[0]), std::string("\xE4\xBB\x96\xE7\xA0\x94\xE7\xA9\xB6\xE4\xBA\x86\xE6\x98\x86\xE8\x99\xAB"));
+
+        // 7h) 1 -> 3 multi-child split sequential peeling + smooth middle-row focus inheritance
+        {
+            ui::CaptionTextAnimator multiSplitAnim;
+            std::vector<CaptionSegment> pre3{
+                CaptionSegment{
+                    1,
+                    "First thought. Second thought. Third live tail",
+                    "\xE7\xAC\xAC\xE4\xB8\x80\xE5\x8F\xA5\xE3\x80\x82\xE7\xAC\xAC\xE4\xBA\x8C\xE5\x8F\xA5\xE3\x80\x82\xE7\xAC\xAC\xE4\xB8\x89\xE5\x8F\xA5\xE5\xBC\x80\xE5\xA7\x8B",
+                    true, false, 100
+                }
+            };
+            multiSplitAnim.syncFromSegments(pre3, /*snapImmediate=*/true);
+
+            std::vector<CaptionSegment> post3{
+                CaptionSegment{ 1, "First thought.", "\xE7\xAC\xAC\xE4\xB8\x80\xE5\x8F\xA5\xE3\x80\x82", false, false, 200 },
+                CaptionSegment{ 2, "Second thought.", "\xE7\xAC\xAC\xE4\xBA\x8C\xE5\x8F\xA5\xE3\x80\x82", false, false, 200 },
+                CaptionSegment{ 3, "Third live tail growing", "\xE7\xAC\xAC\xE4\xB8\x89\xE5\x8F\xA5\xE5\xBC\x80\xE5\xA7\x8B\xE5\xA2\x9E\xE9\x95\xBF", true, false, 200 }
+            };
+            multiSplitAnim.syncFromSegments(post3, /*snapImmediate=*/false);
+            EXPECT_EQ(multiSplitAnim.displayedOriginal(post3[1]), std::string("Second thought."));
+            EXPECT_TRUE(multiSplitAnim.segmentFocusFactor(2, /*isTail=*/false, /*tallFeedMode=*/false) >= 0.95f);
+            EXPECT_EQ(multiSplitAnim.displayedOriginal(post3[2]), std::string("Third live tail"));
+            EXPECT_EQ(multiSplitAnim.displayedTranslation(post3[2]),
+                      std::string("\xE7\xAC\xAC\xE4\xB8\x89\xE5\x8F\xA5\xE5\xBC\x80\xE5\xA7\x8B"));
+        }
+
+        // 7i) Period-smoothed & SOV-reordered `merge_prev` carry (zero reset to byte 0)
+        {
+            ui::CaptionTextAnimator sovMergeAnim;
+            std::vector<CaptionSegment> preSov{
+                CaptionSegment{ 20, "Because the cache.", "\xE3\x82\xAD\xE3\x83\xA3\xE3\x83\x83\xE3\x82\xB7\xE3\x83\xA5\xE3\x81\x8C\xE3\x80\x82", false, false, 100 },
+                CaptionSegment{ 21, "was cold today", "\xE5\x86\xB7\xE3\x81\x9F\xE3\x81\x8B\xE3\x81\xA3\xE3\x81\x9F\xE3\x81\xAE\xE3\x81\xA7", true, false, 200 }
+            };
+            sovMergeAnim.syncFromSegments(preSov, /*snapImmediate=*/true);
+            std::vector<CaptionSegment> postSov{
+                CaptionSegment{
+                    20,
+                    "Because the cache was cold today now",
+                    "\xE4\xBB\x8A\xE6\x97\xA5\xE3\x81\xAF\xE3\x82\xAD\xE3\x83\xA3\xE3\x83\x83\xE3\x82\xB7\xE3\x83\xA5\xE3\x81\x8C\xE5\x86\xB7\xE3\x81\x9F\xE3\x81\x8B\xE3\x81\xA3\xE3\x81\x9F\xE3\x81\xAE\xE3\x81\xA7\xE9\x81\x85\xE5\xBB\xB6",
+                    true, false, 300
+                }
+            };
+            sovMergeAnim.syncFromSegments(postSov, /*snapImmediate=*/false);
+            EXPECT_EQ(sovMergeAnim.displayedOriginal(postSov[0]), std::string("Because the cache was cold today"));
+            EXPECT_TRUE(sovMergeAnim.displayedTranslation(postSov[0]).size() >= preSov[0].translation.size());
+        }
+
+        // 7j) Incremental (`snapImmediate=false`) new tail segment immediately expires stale historical `transCursor_`
+        {
+            ui::CaptionTextAnimator staleCurAnim;
+            std::vector<CaptionSegment> s1{
+                CaptionSegment{ 1, "First sentence.", "\xE7\xAC\xAC\xE4\xB8\x80\xE5\x8F\xA5", true, false, 100 }
+            };
+            staleCurAnim.syncFromSegments(s1, /*snapImmediate=*/true);
+            s1[0].translation = "\xE7\xAC\xAC\xE4\xB8\x80\xE5\x8F\xA5\xE5\xAE\x8C\xE6\x88\x90\xE3\x80\x82";
+            s1[0].streaming = false;
+            staleCurAnim.syncFromSegments(s1, /*snapImmediate=*/false);
+            for (int f = 0; f < 10; ++f) staleCurAnim.tick(1.0f / 60.0f, true);
+            EXPECT_TRUE(staleCurAnim.translationCursor().alpha > 0.5f);
+            EXPECT_EQ(staleCurAnim.translationCursor().segId, static_cast<uint64_t>(1));
+
+            // Append new streaming Segment 2 incrementally -> Segment 1's hold timer must expire immediately!
+            s1.push_back(CaptionSegment{ 2, "Second utterance", "", true, false, 300 });
+            staleCurAnim.syncFromSegments(s1, /*snapImmediate=*/false);
+            staleCurAnim.tick(1.0f / 60.0f, true);
+            EXPECT_TRUE(staleCurAnim.translationCursor().alpha < 0.99f);
+        }
+
+        // 7k) Scroll anchor `idx - 1` fallback when pinned tail folds into predecessor (`merge_prev`)
+        {
+            ui::CaptionPresentationState pState;
+            pState.pinnedToLive = false;
+            pState.scrollY = 180.0f;
+            std::vector<ui::CaptionFeedBlockMetric> prevBlocks{
+                { 10, 0.0f, 80.0f },
+                { 11, 88.0f, 80.0f },
+                { 12, 176.0f, 70.0f }
+            };
+            const ui::CaptionScrollAnchor anc = pState.captureScrollAnchor(prevBlocks);
+            EXPECT_TRUE(anc.hadBlocks);
+            EXPECT_EQ(anc.primarySegId, static_cast<uint64_t>(12));
+            EXPECT_EQ(anc.fallbackSegId, static_cast<uint64_t>(11));
+        }
     }
 }

@@ -22,7 +22,7 @@ void CaptionPresentationState::resetForShow(const CaptionViewSnapshot& initialSn
     toolbarReveal = locked ? 0.0f : 1.0f;
     glassMix = (transparentMode && !locked) ? 1.0f : 0.0f;
     lastRenderedMeter = -1.0f;
-    textAnim.syncFromSegments(displayedSnapshot.segments, /*snapImmediate=*/true);
+    textAnim.syncFromSegments(displayedSnapshot.segments, /*snapImmediate=*/true, displayedSnapshot.displayMode);
 }
 
 void CaptionPresentationState::resetForHide() {
@@ -67,7 +67,8 @@ bool CaptionPresentationState::receiveSnapshot(const CaptionViewSnapshot& snap,
     }
     displayedSnapshot = snap;
     if (!chromeOrStructDiff && !segContentOrFlagDiff) return false;
-    const bool animImmediate = textAnim.syncFromSegments(displayedSnapshot.segments, /*snapImmediate=*/false);
+    const bool animImmediate = textAnim.syncFromSegments(
+        displayedSnapshot.segments, /*snapImmediate=*/false, displayedSnapshot.displayMode);
     if (outImmediateVisualChange) *outImmediateVisualChange = chromeOrStructDiff || animImmediate;
     return true;
 }
@@ -79,7 +80,7 @@ bool CaptionPresentationState::setHoverFreeze(bool frozen, bool& outThawedSnapsh
     if (!frozen && hasPendingFrozenSnapshot) {
         hasPendingFrozenSnapshot = false;
         displayedSnapshot = liveSnapshot;
-        textAnim.syncFromSegments(displayedSnapshot.segments, /*snapImmediate=*/false);
+        textAnim.syncFromSegments(displayedSnapshot.segments, /*snapImmediate=*/false, displayedSnapshot.displayMode);
         outThawedSnapshot = true;
     }
     return true;
@@ -178,6 +179,9 @@ CaptionScrollAnchor CaptionPresentationState::captureScrollAnchor(
     if (idx + 1 < prevBlocks.size()) {
         anchor.fallbackSegId = prevBlocks[idx + 1].segmentId;
         anchor.fallbackRelY = scrollY - prevBlocks[idx + 1].feedTopDip;
+    } else if (idx > 0) {
+        anchor.fallbackSegId = prevBlocks[idx - 1].segmentId;
+        anchor.fallbackRelY = scrollY - prevBlocks[idx - 1].feedTopDip;
     }
     return anchor;
 }
@@ -229,7 +233,12 @@ void CaptionPresentationState::reconcileFeedScroll(
     }
 
     if (pinnedToLive) {
+        // Clamp live growth lag so a newly wrapped bottom line & caret never spawn clipped
+        // off-screen below `vp.bottom`, while still preserving smooth upward/downward glides.
         scrollY = std::clamp(scrollY, lo, hi);
+        if (!snapImmediate && scrollY < maxScrollY - 6.0f) {
+            scrollY = maxScrollY - 6.0f;
+        }
         targetScrollY = maxScrollY;
     } else {
         targetScrollY = std::clamp(targetScrollY, minScrollY, maxScrollY);
@@ -269,7 +278,7 @@ void CaptionPresentationState::snapAllAnimations() {
     unlockReveal = (locked && (unlockZoneHovered || unlockPillHovered)) ? 1.0f : 0.0f;
     backdropMix = transparentMode ? 0.0f : 1.0f;
     glassMix = (transparentMode && !locked && mouseInside) ? 1.0f : 0.0f;
-    textAnim.syncFromSegments(displayedSnapshot.segments, /*snapImmediate=*/true);
+    textAnim.syncFromSegments(displayedSnapshot.segments, /*snapImmediate=*/true, displayedSnapshot.displayMode);
     if (pinnedToLive) targetScrollY = maxScrollY;
     scrollY = targetScrollY;
 }

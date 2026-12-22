@@ -17,23 +17,18 @@
 
 namespace hoverdict {
 
-// Returns true when `text` is ALREADY purely in the user's `targetLanguage` (with no foreign clauses
-// to translate, allowing short uppercase acronyms / numbers / occasional single loanword).
-// Returns false on mixed-language speech (e.g. Spanish + Chinese when target is Chinese) so foreign
-// parts are translated into `targetLanguage` while preserving the user's language intention.
+// Returns true when `text` is ALREADY purely in the user's `targetLanguage` (plain-text/MT fallback routes only).
 bool captionTextAlreadyPureTargetLang(const std::string& text, const std::string& targetLang);
 
-// Returns true only when `text` could plausibly already be completely in `targetLang`
-// (e.g., false for pure Latin text when target is Chinese, preventing false `[SAME]` wipes).
+// Returns true only when `text` could plausibly already be completely in `targetLang`.
 bool captionTextCanPlausiblyBeTargetLang(const std::string& text, const std::string& targetLang);
 
-// Detects when a translator mistakenly echoes foreign `originalText` in its source script
-// (e.g., Korean Hangul echoed when target is Chinese) instead of translating it.
+// Detects when a plain-text translator mistakenly echoes foreign `originalText` instead of translating it.
 bool isUntranslatedCaptionEcho(const std::string& originalText,
                                const std::string& candidateTrans,
                                const std::string& targetLang);
 
-// Returns true if translator output equals the `[SAME]` no-translation-needed sentinel.
+// Returns true if translator output equals an explicit `[SAME]` no-translation-needed sentinel.
 bool isSameLanguageCaptionSentinel(const std::string& raw);
 
 struct CaptionLiveDeltaParsed {
@@ -43,13 +38,16 @@ struct CaptionLiveDeltaParsed {
     std::string liveText;
 };
 
-// Parses Gemini `CaptionLiveDelta` structured output (standard or compact Helium keys).
+// Parses Gemini `CaptionLiveDelta` output: supports BOTH the ultra-compact Helium flat line-tagged protocol
+// (`P` / `O:` / `T:` / `A:` / `R:` / `K` / `S`) AND schema-enforced Gemini JSON.
 bool parseCaptionLiveDeltaJson(const std::string& raw,
                                CaptionLiveDeltaParsed& out,
                                const std::string& fallbackOrig = {},
-                               const std::string& fallbackPrevOrig = {});
+                               const std::string& fallbackPrevOrig = {},
+                               bool isFinal = true);
 
-// Incremental partial extractor for streaming SSE chunks of `CaptionLiveDelta` JSON (when `completed` is empty).
+// Incremental partial extractor for streaming SSE chunks of `CaptionLiveDelta` (Helium tagged lines
+// stream from token #2 on BOTH live `A:`/`R:` AND single-line finals `T:`; JSON uses proper top-level lexing).
 bool tryExtractCaptionLiveDeltaPartial(const std::string& raw, std::string& outOp, std::string& outText);
 
 struct CaptionLocalLinesParsed {
@@ -61,26 +59,23 @@ struct CaptionLocalLinesParsed {
 // Parses local GBNF `CaptionLocalLines` structured output (`{"same_lang":bool,"lines":[{"o","t"}]}`).
 bool parseCaptionLocalLinesJson(const std::string& raw, CaptionLocalLinesParsed& out);
 
-// Streams `lines[0].t` token-by-token when `same_lang` is false and `lines[0].o` covers `fullInputOrig`
-// (single-line update); holds partials cleanly when the model is splitting into >= 2 subtitle lines.
+// Streams `lines[0].t` token-by-token when `same_lang` is false and `lines[0].o` covers `fullInputOrig`.
 bool tryExtractCaptionLocalLinesPartial(const std::string& raw,
                                         const std::string& fullInputOrig,
                                         std::string& outPartialTrans);
 
-// Compact system prompts for Gemini `CaptionLiveDelta`, Helium compact delta, local `CaptionLocalLines`, and plain-text live translation.
+// Compact system prompts for Gemini `CaptionLiveDelta`, Helium flat line-tagged delta, local `CaptionLocalLines`, and plain-text live translation.
 std::string buildGeminiLiveDeltaSystemPrompt(const std::string& destLang, const std::string& sceneContextBlock);
 std::string buildGeminiHeliumDeltaSystemPrompt(const std::string& destLang, const std::string& sceneContextBlock);
 std::string buildLocalCaptionLinesSystemPrompt(const std::string& destLang, const std::string& sceneContextBlock);
 std::string buildFastCaptionTranslateSystemPrompt(const std::string& destLang,
                                                   bool allowSameSentinel,
-                                                  const std::string& sceneContextBlock,
-                                                  bool hasDraft);
+                                                  const std::string& sceneContextBlock);
 std::string cleanTranslatedCaptionOutput(std::string raw, bool streamingPartial = false);
 
 struct CaptionTranslateTarget {
     std::string endpoint;
     std::string model;
-    std::string interimModel;  // Optional fast model for speculative (!isFinal) live drafts
     std::string fallbackModel;
     std::string apiKey;
     bool isDedicatedMt = false;
@@ -98,7 +93,7 @@ struct CaptionTranslateJob {
     std::string existingTranslationDraft; // Existing visible draft so extensions preserve opening words smoothly
     bool isFinal = true;                  // Finalized sentences always have priority over speculative interim drafts
     CaptionTranslateTarget target;
-    std::string sceneContextBlock;        // Accumulated `<scene>` topic & glossary card (prefix-cached in system prompt)
+    std::string sceneContextBlock;        // Accumulated `<scene>` topic & glossary card
     std::vector<CaptionCommittedLine> priorDialoguePairs; // Native multi-turn `{orig, trans}` pairs for local chat history
     uint64_t prevMergeSegId = 0;          // Immediately preceding finalized row eligible for LLM-driven merge auto-correction
     std::string prevMergeOriginal;        // Exact text of `prevMergeSegId` at dispatch time
@@ -129,7 +124,7 @@ struct CaptionTranslateCallbacks {
 // Non-blocking concurrent streaming translation worker pool for Live Caption.
 // Completely decouples translation from Stage-1 ASR so slow sentences never stall incoming speech,
 // runs up to 5 concurrent HTTP/2 SSE translations on cloud endpoints (1 serialized slot on local GPUs),
-// prioritizes finalized sentences over speculative interim updates, and cancels stale in-flight jobs immediately.
+// prioritizes finalized sentences over speculative interim updates, and serializes monotonic callback delivery.
 class CaptionTranslationPool {
 public:
     static constexpr size_t kPoolThreads = 5;
@@ -145,17 +140,22 @@ public:
     // Non-blocking submit: coalesces pending updates & cancels stale in-flight speculative jobs for `job.segId`.
     void submit(CaptionTranslateJob job);
 
-    // Cancels all queued and in-flight jobs for a single segment (e.g. when the segment's finalized text
-    // resolves as pure target language so an earlier speculative translation cannot land late and overwrite it).
-    void cancelSegment(uint64_t sessionGen, uint64_t segId, bool markFinal);
+    // Cancels all queued and in-flight jobs for a single segment (optionally bounded by `maxRev`).
+    void cancelSegment(uint64_t sessionGen, uint64_t segId, bool markFinal, uint64_t maxRev = 0);
 
     // Cancels all in-flight and pending jobs immediately (non-blocking) for a new session or display-mode switch.
     void resetSession(uint64_t newSessionGen);
 
     // Seeds a freshly opened live tail segment's cache after `onCommittedSplit` advances the turn cursor.
+    // Pass `fromHeldMultiLine = true` when seeding a held single-row preview so a subsequent `FINAL`
+    // is NOT short-circuited into skipping multi-line semantic segmentation!
     void seedSegmentCache(uint64_t sessionGen, uint64_t segId, const std::string& origText,
                           const std::string& targetLang, const std::string& model,
-                          const std::string& translation);
+                          const std::string& translation, bool fromHeldMultiLine = false,
+                          uint64_t maxRev = 0);
+
+    // Returns the process-monotonic job revision currently firing a callback on this thread (0 outside callbacks).
+    uint64_t currentCallbackRevision() const;
 
     bool hasActiveWork() const;
 
@@ -170,6 +170,8 @@ private:
         uint64_t segId = 0;
         uint64_t revision = 0;
         bool isFinal = false;
+        bool isGeminiDelta = false;
+        uint64_t prevMergeSegId = 0;
         std::string origNormKey;
         std::string targetLang;
         std::string model;
@@ -183,6 +185,8 @@ private:
         std::string targetLang;
         std::string model;
         std::string translation;
+        uint64_t prevMergeSegId = 0;
+        bool fromHeldMultiLine = false;
     };
 
     void ensureWorkersStartedLocked();
@@ -194,12 +198,14 @@ private:
                                             const std::string& requestedModel) const;
 
     mutable std::mutex mu_;
+    std::mutex cbEmitMu_; // Lock order: cbEmitMu_ -> stateMu_ -> mu_ (serializes monotonic callbacks)
     std::condition_variable cv_;
 
     AppConfig cfgSnap_;
     CaptionTranslateCallbacks cbs_;
     uint64_t activeSessionGen_ = 0;
     uint64_t poolEpoch_ = 1;
+    uint64_t nextJobRev_ = 0; // Strictly process-monotonic across all segments, sessions, and map prunings
     bool exit_ = false;
 
     std::deque<QueuedEntry> pending_;

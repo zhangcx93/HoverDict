@@ -205,12 +205,16 @@ void testLiveCaptionPipelineAndLayout() {
 
     // 3) CaptionReconciler: R:/O:/T: streaming protocol, Qwen3-ASR & hallucination sanitization, revise_prev & long-clause split
     {
-        EXPECT_EQ(sanitizeCaptionTranscript("language English\nHello everyone, welcome back!"),
-                  std::string("Hello everyone, welcome back!"));
-        EXPECT_EQ(sanitizeCaptionTranscript("<think> analyzing audio </think>language Chinese\xE5\xA4\xA7\xE5\xAE\xB6\xE5\xA5\xBD"),
+        EXPECT_EQ(sanitizeCaptionTranscript("<think> analyzing audio </think>\xE5\xA4\xA7\xE5\xAE\xB6\xE5\xA5\xBD"),
                   std::string("\xE5\xA4\xA7\xE5\xAE\xB6\xE5\xA5\xBD"));
         EXPECT_TRUE(sanitizeCaptionTranscript("[Music]").empty());
-        EXPECT_TRUE(sanitizeCaptionTranscript("Thank you for watching!").empty());
+        EXPECT_TRUE(sanitizeCaptionTranscript("[silence]").empty());
+        EXPECT_TRUE(sanitizeCaptionTranscript("(applause)").empty());
+        // Genuine human speech MUST NOT be censored by phrase blacklists or ASR wire prefixes!
+        EXPECT_EQ(sanitizeCaptionTranscript("Thank you for watching!"), std::string("Thank you for watching!"));
+        EXPECT_EQ(sanitizeCaptionTranscript("None"), std::string("None"));
+        EXPECT_EQ(sanitizeCaptionTranscript("Language Python is super fast."),
+                  std::string("Language Python is super fast."));
 
         auto p1 = parseCaptionProtocolText("O: We need to optimize the latency.\nT: \xE6\x88\x91\xE4\xBB\xAC\xE9\x9C\x80\xE8\xA6\x81\xE4\xBC\x98\xE5\x8C\x96\xE5\xBB\xB6\xE8\xBF\x9F\xE3\x80\x82",
                                            CaptionDisplayMode::Bilingual);
@@ -223,13 +227,11 @@ void testLiveCaptionPipelineAndLayout() {
 
         CaptionReconciler rec;
         uint64_t s1 = rec.beginSegment(false, 1000);
-        rec.finalizeSegment(s1, parseCaptionProtocolText("O: Let's deploy to neural net\nT: \xE9\x83\xA8\xE7\xBD\xB2\xE5\x88\xB0\xE7\xA5\x9E\xE7\xBB\x8F\xE7\xBD\x91", CaptionDisplayMode::Bilingual), 1200);
+        rec.finalizeSegment(s1, parseCaptionProtocolText("O: Let's deploy to the neural network.\nT: \xE9\x83\xA8\xE7\xBD\xB2\xE5\x88\xB0\xE7\xA5\x9E\xE7\xBB\x8F\xE7\xBD\x91\xE7\xBB\x9C\xE3\x80\x82", CaptionDisplayMode::Bilingual), 1200);
         EXPECT_EQ(rec.segments().size(), static_cast<size_t>(1));
 
-        // Next turn uses R: to revise boundary truncation on previous segment in-place!
         uint64_t s2 = rec.beginSegment(true, 2000);
         auto p2 = parseCaptionProtocolText(
-            "R: Let's deploy to the neural network.\n"
             "O: And measure real-time throughput.\n"
             "T: \xE5\xB9\xB6\xE6\xB5\x8B\xE9\x87\x8F\xE5\xAE\x9E\xE6\x97\xB6\xE5\x90\x9E\xE5\x90\x90\xE9\x87\x8F\xE3\x80\x82",
             CaptionDisplayMode::Bilingual);
@@ -239,6 +241,15 @@ void testLiveCaptionPipelineAndLayout() {
         EXPECT_EQ(rec.segments()[0].original, std::string("Let's deploy to the neural network."));
         EXPECT_EQ(rec.segments()[1].original, std::string("And measure real-time throughput."));
         EXPECT_TRUE(rec.buildRollingContextBlock().find("neural network") != std::string::npos);
+
+        // Monotonic ID across clear(): IDs never reset to 1 so stale callbacks cannot overwrite new rows!
+        {
+            CaptionReconciler monoIdRec;
+            const uint64_t beforeId = monoIdRec.beginSegment(false, 1000);
+            monoIdRec.clear();
+            const uint64_t afterId = monoIdRec.beginSegment(false, 2000);
+            EXPECT_TRUE(afterId > beforeId);
+        }
 
         // Lazy pending segment allocation: [SILENCE] turn NEVER pushes or flickers an empty segment!
         const uint64_t sSilent = rec.allocatePendingSegmentId();
@@ -262,10 +273,10 @@ void testLiveCaptionPipelineAndLayout() {
         // In-place progressive sentence extension + auto-correction + physical speech-rate anti-hallucination
         EXPECT_EQ(joinOverlapDedupedTranscript("In modern cloud computing", "cloud computing high-speed fiber"),
                   std::string("In modern cloud computing high-speed fiber"));
-        ParsedCaptionTurn earlyPrefix{ "", "In modern", "", true, false };
+        ParsedCaptionTurn earlyPrefix{ "In modern", "", true, false };
         auto held = reconcileExtendedSentenceTurn("In modern cloud comp", "\xE5\x9C\xA8\xE7\x8E\xB0\xE4\xBB\xA3\xE4\xBA\x91", earlyPrefix, false);
         EXPECT_EQ(held.original, std::string("In modern cloud comp")); // Holds steady during prefix traversal!
-        ParsedCaptionTurn correctedExt{ "", "In modern cloud computing, high-speed fiber networks.",
+        ParsedCaptionTurn correctedExt{ "In modern cloud computing, high-speed fiber networks.",
                                         "\xE5\x9C\xA8\xE7\x8E\xB0\xE4\xBB\xA3\xE4\xBA\x91\xE8\xAE\xA1\xE7\xAE\x97\xE4\xB8\xAD\xEF\xBC\x8C\xE9\xAB\x98\xE9\x80\x9F\xE5\x85\x89\xE7\xBA\xA4\xE7\xBD\x91\xE7\xBB\x9C\xE3\x80\x82", true, false };
         auto extDone = reconcileExtendedSentenceTurn("In modern cloud comp", "\xE5\x9C\xA8\xE7\x8E\xB0\xE4\xBB\xA3\xE4\xBA\x91", correctedExt, true);
         EXPECT_EQ(extDone.original, std::string("In modern cloud computing, high-speed fiber networks."));
@@ -288,8 +299,12 @@ void testLiveCaptionPipelineAndLayout() {
         auto prepStale = flowRec.prepareTurnContext(false, 15000);
         EXPECT_TRUE(prepStale.rollingContextBlock.empty());
 
-        // Speech-rate plausibility guard rejects 25-word hallucination on a 0.9s noise clip
+        // Speech-rate plausibility guard uses codepoints (not UTF-8 bytes), preserving normal
+        // Cyrillic/Arabic/Thai speech while rejecting 25-word hallucinations on a 0.9s clip!
         EXPECT_TRUE(isPlausibleSpeechForAudioDuration("Hello everyone, welcome back.", "", 1.6));
+        EXPECT_TRUE(isPlausibleSpeechForAudioDuration(
+            "\xD0\x9F\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82 \xD0\xB2\xD1\x81\xD0\xB5\xD0\xBC, \xD1\x81\xD0\xB5\xD0\xB3\xD0\xBE\xD0\xB4\xD0\xBD\xD1\x8F \xD0\xBE\xD1\x82\xD0\xBB\xD0\xB8\xD1\x87\xD0\xBD\xD1\x8B\xD0\xB9 \xD0\xB4\xD0\xB5\xD0\xBD\xD1\x8C!",
+            "", 1.0));
         EXPECT_TRUE(!isPlausibleSpeechForAudioDuration(
             "This is a massive twenty five word hallucinated paragraph generated from less than one second of quiet background audio noise.",
             "", 0.90));
@@ -385,7 +400,6 @@ void testLiveCaptionPipelineAndLayout() {
         auto rGemini = resolveCaptionRoute(geminiCfg, mmReload);
         EXPECT_TRUE(rGemini.kind == CaptionRouteKind::RealtimeGeminiLive);
         EXPECT_EQ(rGemini.translateModel, std::string("gemini-3.6-flash"));
-        EXPECT_TRUE(rGemini.translateInterimModel.empty());
         EXPECT_EQ(rGemini.translateFallbackModel, std::string("gemini-3.5-flash-lite"));
 
         // Slow Pro reasoning model still auto-routes live captions to gemini-3.5-flash-lite for snappy latency
@@ -393,14 +407,12 @@ void testLiveCaptionPipelineAndLayout() {
         geminiProCfg.ai.cloudModel = "gemini-4-pro";
         auto rGeminiPro = resolveCaptionRoute(geminiProCfg, mmReload);
         EXPECT_EQ(rGeminiPro.translateModel, std::string("gemini-3.5-flash-lite"));
-        EXPECT_TRUE(rGeminiPro.translateInterimModel.empty());
         EXPECT_EQ(rGeminiPro.translateFallbackModel, std::string("gemini-4-pro"));
 
         // Explicit user override for cloudTranslateModel is respected with fallback to primary model
         geminiCfg.ai.cloudTranslateModel = "gemini-3.5-flash-lite";
         auto rGeminiCustom = resolveCaptionRoute(geminiCfg, mmReload);
         EXPECT_EQ(rGeminiCustom.translateModel, std::string("gemini-3.5-flash-lite"));
-        EXPECT_TRUE(rGeminiCustom.translateInterimModel.empty());
         EXPECT_EQ(rGeminiCustom.translateFallbackModel, std::string("gemini-3.6-flash"));
 
         // Route B: OpenAI Cloud API -> RealtimeOpenAi (WebSocket gpt-live-transcribe + async SSE translate)
@@ -721,22 +733,20 @@ void testLiveCaptionPipelineAndLayout() {
         }
     }
 
-    // 7) Rich-Text Currency/Pointer Safety, Streaming Protocol Partial Suppression & CJK Stutter Guard
+    // 7) Safe Inline Markdown Stripper (preserves currency, pointers, snake_case) & CJK Stutter Guard
     {
         EXPECT_EQ(normalizeCaptionRichText("Tickets are $5-$10 or $10/$20 today."),
                   std::string("Tickets are $5-$10 or $10/$20 today."));
-        EXPECT_EQ(normalizeCaptionRichText("Tickets are $5-$", /*streamingPartial=*/true),
-                  std::string("Tickets are $5-"));
-        EXPECT_EQ(normalizeCaptionRichText("Compute *ptr1 + deref*ptr2 and (*p) + (*q)"),
-                  std::string("Compute *ptr1 + deref*ptr2 and (*p) + (*q)"));
-        EXPECT_EQ(normalizeCaptionRichText("$e^\\pi + e^{2\\pi}$"),
-                  std::string("e^\xCF\x80 + e^(2\xCF\x80)"));
+        EXPECT_EQ(normalizeCaptionRichText("Compute *ptr1 + deref*ptr2 and foo__bar"),
+                  std::string("Compute *ptr1 + deref*ptr2 and foo__bar"));
+        EXPECT_EQ(normalizeCaptionRichText("**Bold**, `code`, ~~old~~, [docs](https://example.com)"),
+                  std::string("Bold, code, old, docs"));
 
-        // Streaming protocol parser suppresses incomplete LaTeX/Markdown while preserving parenthesized translations
-        auto partPt = parseCaptionProtocolText("O: Area $\\p\nT: (optional) **bol",
+        // Streaming protocol parser strips incomplete bold markers while preserving parenthesized translations
+        auto partPt = parseCaptionProtocolText("O: Area value\nT: (optional) **bol",
                                                CaptionDisplayMode::Bilingual,
                                                /*streamingPartial=*/true);
-        EXPECT_EQ(partPt.original, std::string("Area"));
+        EXPECT_EQ(partPt.original, std::string("Area value"));
         EXPECT_EQ(partPt.translation, std::string("(optional) bol"));
 
         auto parenDone = parseCaptionProtocolText("O: Optional parameter.\nT: (optional)",
@@ -832,19 +842,19 @@ void testLiveCaptionPipelineAndLayout() {
             EXPECT_EQ(oooRec.segments()[1].id, turnB.targetSegmentId);
         }
 
-        // C) Pure wall-clock CaptionSpeculativeGate (zero content heuristics) & CaptionOrchestrator config sync
+        // C) Pure wall-clock CaptionSpeculativeGate (200ms cloud first delay) & CaptionOrchestrator config sync
         CaptionSpeculativeGate gate;
-        // First appearance starts the 300ms cloud warm window (does not fire on 1-word frame 0)
+        // First appearance starts the 200ms cloud warm window (does not fire on 1-word frame 0)
         EXPECT_TRUE(!gate.shouldSubmit(1, "But I", CaptionDisplayMode::Bilingual, 1000));
-        EXPECT_TRUE(!gate.shouldSubmit(1, "But I still", CaptionDisplayMode::Bilingual, 1250));
-        // At +350ms, Bilingual mode DOES translate live while the speaker is still talking!
-        EXPECT_TRUE(gate.shouldSubmit(1, "But I still wanted to start off", CaptionDisplayMode::Bilingual, 1350));
+        EXPECT_TRUE(!gate.shouldSubmit(1, "But I still", CaptionDisplayMode::Bilingual, 1150));
+        // At +250ms, Bilingual mode DOES translate live while the speaker is still talking!
+        EXPECT_TRUE(gate.shouldSubmit(1, "But I still wanted to start off", CaptionDisplayMode::Bilingual, 1250));
         // Within 1050ms cadence -> holds calm; after 1050ms -> dispatches next live append!
-        EXPECT_TRUE(!gate.shouldSubmit(1, "But I still wanted to start off in the", CaptionDisplayMode::Bilingual, 2200));
-        EXPECT_TRUE(gate.shouldSubmit(1, "But I still wanted to start off in the 30th edition", CaptionDisplayMode::Bilingual, 2450));
-        // Model-closed sentence peel (`forceImmediate`) submits immediately once per unique text
-        EXPECT_TRUE(gate.shouldSubmit(1, "First completed sentence.", CaptionDisplayMode::Bilingual, 3250, false, true));
-        EXPECT_TRUE(!gate.shouldSubmit(1, "First completed sentence.", CaptionDisplayMode::Bilingual, 3350, false, true));
+        EXPECT_TRUE(!gate.shouldSubmit(1, "But I still wanted to start off in the", CaptionDisplayMode::Bilingual, 2100));
+        EXPECT_TRUE(gate.shouldSubmit(1, "But I still wanted to start off in the 30th edition", CaptionDisplayMode::Bilingual, 2350));
+        // Model-closed sentence peel (`forceImmediate`) submits immediately even on a brand-new segId!
+        EXPECT_TRUE(gate.shouldSubmit(2, "First completed sentence.", CaptionDisplayMode::Bilingual, 3250, false, true));
+        EXPECT_TRUE(!gate.shouldSubmit(2, "First completed sentence.", CaptionDisplayMode::Bilingual, 3350, false, true));
 
         CaptionOrchestrator orch;
         AppConfig oCfg;
@@ -854,6 +864,11 @@ void testLiveCaptionPipelineAndLayout() {
         auto snap = orch.snapshot();
         EXPECT_TRUE(snap.source == AudioCaptureSource::Microphone);
         EXPECT_TRUE(snap.displayMode == CaptionDisplayMode::TranslationOnly);
+        // Mode switch round-trip (OriginalOnly -> Bilingual) must stay responsive and clean
+        orch.setDisplayMode(CaptionDisplayMode::OriginalOnly, oCfg);
+        EXPECT_TRUE(orch.snapshot().displayMode == CaptionDisplayMode::OriginalOnly);
+        orch.setDisplayMode(CaptionDisplayMode::Bilingual, oCfg);
+        EXPECT_TRUE(orch.snapshot().displayMode == CaptionDisplayMode::Bilingual);
         orch.shutdownBlocking();
 
         // D) reconcileCompletedFallbackChunk: decoupled Stage-2 async translation handoff vs single-pass finalize
@@ -888,10 +903,7 @@ void testLiveCaptionPipelineAndLayout() {
     // 9) Local growing-window ASR (LocalSpeechAudioWindow 20s/26s monologue window & valley cut),
     //    Qwen3-ASR native prefix-rollback & language-header parsing, glossary repairs, and cross-turn echo hygiene
     {
-        // A) Qwen3-ASR `<asr_text>` tag & system context builder + echo rejection
-        EXPECT_EQ(sanitizeCaptionTranscript("language English<asr_text>Hello world!"), std::string("Hello world!"));
-        EXPECT_TRUE(sanitizeCaptionTranscript("language None<asr_text>").empty());
-
+        // A) Local ASR system context builder + echo rejection
         const std::string sysCtx = buildLocalAsrSystemContext("HoverDict, Qwen3-ASR", "We are testing live captions.");
         EXPECT_TRUE(sysCtx.find("HoverDict, Qwen3-ASR") != std::string::npos);
         EXPECT_TRUE(sysCtx.find("We are testing live captions.") != std::string::npos);
@@ -899,22 +911,11 @@ void testLiveCaptionPipelineAndLayout() {
         EXPECT_TRUE(isLocalAsrSystemPromptEcho("HoverDict, Qwen3-ASR", "HoverDict, Qwen3-ASR", sysCtx));
         EXPECT_TRUE(!isLocalAsrSystemPromptEcho("HoverDict works great today.", "HoverDict, Qwen3-ASR", sysCtx));
 
-        // B) Deterministic glossary `(ASR:misheard)` repair across Korean particles & Latin word boundaries
-        const std::string mixedGlossary =
-            "\xED\x98\xB8\xEA\xB7\xB8(ASR:\xED\x98\xB8\xEA\xB5\xAC)=\xE8\xB7\xAF\xE9\x9C\xB8; "
-            "CUDA(ASR:could a/kuda)=CUDA; hoverdict(ASR:hover deck)=HoverDict";
-        // Korean: repairs standalone "호구 밴" AND particle-suffixed "호구를" without touching "변호구"
-        const std::string koRepaired = applyGlossaryAsrTrapRepairs(
-            "\xED\x98\xB8\xEA\xB5\xAC \xEB\xB0\xB4 \xED\x95\x98\xEA\xB3\xA0 \xED\x98\xB8\xEA\xB5\xAC\xEB\xA5\xBC \xEB\xBD\x91\xEC\x9E\x90 \xEB\xB3\x80\xED\x98\xB8\xEA\xB5\xAC",
-            mixedGlossary);
-        EXPECT_EQ(koRepaired,
-                  std::string("\xED\x98\xB8\xEA\xB7\xB8 \xEB\xB0\xB4 \xED\x95\x98\xEA\xB3\xA0 \xED\x98\xB8\xEA\xB7\xB8\xEB\xA5\xBC \xEB\xBD\x91\xEC\x9E\x90 \xEB\xB3\x80\xED\x98\xB8\xEA\xB5\xAC"));
-        // Latin: word-boundary safe, preserves canonical "CUDA" and sentence-start cap "Hoverdict"
-        EXPECT_EQ(applyGlossaryAsrTrapRepairs("Could a kernel run faster on hover deck? Hover deck rocks!", mixedGlossary),
-                  std::string("CUDA kernel run faster on hoverdict? Hoverdict rocks!"));
-        // Unrelated substring inside a longer word must NEVER be corrupted
-        EXPECT_EQ(applyGlossaryAsrTrapRepairs("barracuda skuda", mixedGlossary),
-                  std::string("barracuda skuda"));
+        // B) Unspaced CJK vs spaced Korean Hangul join hygiene (Korean MUST keep inter-word space!)
+        EXPECT_TRUE(isUnspacedCjkUtf8("\xE4\xBB\x8A\xE5\xA4\xA9\xE5\xA4\xA9\xE6\xB0\x94\xE5\xBE\x88\xE5\xA5\xBD"));
+        EXPECT_TRUE(!isUnspacedCjkUtf8("\xEC\x98\xA4\xEB\x8A\x98 \xEB\x82\xA0\xEC\x94\xA8\xEA\xB0\x80 \xEC\xA2\x8B\xEC\x95\x84\xEC\x9A\x94"));
+        EXPECT_EQ(joinOverlapDedupedTranscript("\xEC\x98\xA4\xEB\x8A\x98", "\xEB\x82\xA0\xEC\x94\xA8\xEA\xB0\x80 \xEC\xA2\x8B\xEC\x95\x84\xEC\x9A\x94"),
+                  std::string("\xEC\x98\xA4\xEB\x8A\x98 \xEB\x82\xA0\xEC\x94\xA8\xEA\xB0\x80 \xEC\xA2\x8B\xEC\x95\x84\xEC\x9A\x94"));
 
         // C) Mixed Latin punctuation before CJK/Hangul & premature mid-sentence period strip
         auto mixSents = splitCaptionSentences("OK!\xEB\x8B\xA4\xEC\x9D\x8C\xEC\x9C\xBC\xEB\xA1\x9C \xEA\xB0\x91\xEC\x8B\x9C\xEB\x8B\xA4.");
@@ -1016,13 +1017,32 @@ void testLiveCaptionPipelineAndLayout() {
             win.recordInterimResult(task.utteranceId, task.totalVoicedAtSnap, task.trailingSilenceFrames,
                                     "Complete auto-corrected sentence.");
 
-            // Remaining 1700ms silence reaches 1800ms+ end-of-utterance pause -> zero-cost reuse FINAL!
-            std::vector<int16_t> sil1700((kCaptionSampleRate * 1700) / 1000, 0);
-            win.feedPcm16(sil1700.data(), sil1700.size());
+            // Remaining 1100ms silence reaches 1100ms+ end-of-utterance pause -> zero-cost reuse FINAL!
+            std::vector<int16_t> sil1100((kCaptionSampleRate * 1100) / 1000, 0);
+            win.feedPcm16(sil1100.data(), sil1100.size());
             EXPECT_TRUE(!win.isInUtterance());
             EXPECT_TRUE(win.tryPopNextTask(task));
             EXPECT_TRUE(task.isFinal && task.reuseCachedTranscript);
             EXPECT_EQ(task.cachedFinalTranscript, std::string("Complete auto-corrected sentence."));
+
+            // Low-RMS boundary [0.0030, 0.0032): `hasPendingWork()` and `tryPopNextTask()` MUST agree (no 100% CPU spin!)
+            {
+                LocalSpeechAudioWindow lowWin;
+                std::vector<int16_t> borderPcm((kCaptionSampleRate * 700) / 1000);
+                for (size_t i = 0; i < borderPcm.size(); ++i) {
+                    const float t = static_cast<float>(i) / static_cast<float>(kCaptionSampleRate);
+                    borderPcm[i] = static_cast<int16_t>(0.0044f * std::sin(2.0f * 3.14159265f * 300.0f * t) * 32767.0f);
+                }
+                lowWin.feedPcm16(borderPcm.data(), borderPcm.size());
+                for (int iter = 0; iter < 5 && lowWin.hasPendingWork(); ++iter) {
+                    LocalAsrDecodeTask bt;
+                    if (!lowWin.tryPopNextTask(bt)) {
+                        // After a rejected low-RMS pop, hasPendingWork() MUST become false (zero spin loop!)
+                        EXPECT_TRUE(!lowWin.hasPendingWork());
+                        break;
+                    }
+                }
+            }
 
             // 12s continuous utterance stays intact as ONE utteranceId (zero blind mid-utterance cut!)
             LocalSpeechAudioWindow win12;
@@ -1434,19 +1454,19 @@ void testLiveCaptionPipelineAndLayout() {
             EXPECT_EQ(noPeelKoShort.segments().size(), static_cast<size_t>(1));
         }
 
-        // D) Pure wall-clock cadence in TranslationOnly mode (zero word/script/comma/diff heuristics!)
+        // D) Pure wall-clock cadence in TranslationOnly mode (200ms cloud first delay, zero content heuristics!)
         {
             CaptionSpeculativeGate transGate;
-            // First seen at t=1000 -> waits 300ms warm window before first live submission
+            // First seen at t=1000 -> waits 200ms warm window before first live submission
             EXPECT_TRUE(!transGate.shouldSubmit(7, "First words", CaptionDisplayMode::TranslationOnly, 1000));
-            EXPECT_TRUE(!transGate.shouldSubmit(7, "First words growing", CaptionDisplayMode::TranslationOnly, 1250));
-            // At t=1350 (>= 300ms elapsed) -> submits live immediately
-            EXPECT_TRUE(transGate.shouldSubmit(7, "First words growing more", CaptionDisplayMode::TranslationOnly, 1350));
+            EXPECT_TRUE(!transGate.shouldSubmit(7, "First words growing", CaptionDisplayMode::TranslationOnly, 1150));
+            // At t=1250 (>= 200ms elapsed) -> submits live immediately
+            EXPECT_TRUE(transGate.shouldSubmit(7, "First words growing more", CaptionDisplayMode::TranslationOnly, 1250));
             // Identical text or < 1050ms cadence -> suppressed
             EXPECT_TRUE(!transGate.shouldSubmit(7, "First words growing more", CaptionDisplayMode::TranslationOnly, 5000));
-            EXPECT_TRUE(!transGate.shouldSubmit(7, "First words growing even more", CaptionDisplayMode::TranslationOnly, 2200));
+            EXPECT_TRUE(!transGate.shouldSubmit(7, "First words growing even more", CaptionDisplayMode::TranslationOnly, 2100));
             // >= 1050ms later with updated text -> submits next pure time-paced update
-            EXPECT_TRUE(transGate.shouldSubmit(7, "First words growing even more", CaptionDisplayMode::TranslationOnly, 2450));
+            EXPECT_TRUE(transGate.shouldSubmit(7, "First words growing even more", CaptionDisplayMode::TranslationOnly, 2350));
         }
 
         // E) buildAsrContinuationPrompt excludes ALL rows of the currently open turn (zero self-echo!)
@@ -1496,21 +1516,14 @@ void testLiveCaptionPipelineAndLayout() {
             EXPECT_TRUE(postSlideInterimUttId > initialUttId);
         }
 
-        // G) Unicode alphabetic word-boundary safety & rejected-prefix preservation in applyGlossaryAsrTrapRepairs
+        // G) Brand / proper-noun short tokens are NOT falsely flagged as untranslated echoes,
+        //    while bare `"Same"` English translation is NOT eaten as a `[SAME]` sentinel!
         {
-            const std::string uniGlossary =
-                "Summary(ASR:sum)=Summary; \xC3\x89tat(ASR:\xC3\xA9tape)=State; "
-                "\xD0\x9C\xD0\xB8\xD1\x80(ASR:\xD0\xBC\xD1\x8B\xD1\x80)=World";
-            // ASCII trap "sum" must NOT match inside accented "r\xC3\xA9sum\xC3\xA9", and rejecting the first hit
-            // must preserve the full prefix when a later standalone "sum" IS repaired!
-            EXPECT_EQ(applyGlossaryAsrTrapRepairs("r\xC3\xA9sum\xC3\xA9 and sum", uniGlossary),
-                      std::string("r\xC3\xA9sum\xC3\xA9 and Summary"));
-            // Non-ASCII accented/Cyrillic traps repair standalone words (including sentence-initial uppercase!)
-            // without corrupting longer words
-            EXPECT_EQ(applyGlossaryAsrTrapRepairs("r\xC3\xA9tape vs l'\xC3\xA9tape. \xC3\x89tape suivante", uniGlossary),
-                      std::string("r\xC3\xA9tape vs l'\xC3\x89tat. \xC3\x89tat suivante"));
-            EXPECT_EQ(applyGlossaryAsrTrapRepairs("\xD0\xBA\xD1\x83\xD0\xBC\xD1\x8B\xD1\x80 vs \xD0\xBC\xD1\x8B\xD1\x80. \xD0\x9C\xD1\x8B\xD1\x80!", uniGlossary),
-                      std::string("\xD0\xBA\xD1\x83\xD0\xBC\xD1\x8B\xD1\x80 vs \xD0\x9C\xD0\xB8\xD1\x80. \xD0\x9C\xD0\xB8\xD1\x80!"));
+            EXPECT_TRUE(!isUntranslatedCaptionEcho("YouTube", "YouTube", "Simplified Chinese"));
+            EXPECT_TRUE(!isUntranslatedCaptionEcho("ChatGPT", "ChatGPT", "Simplified Chinese"));
+            EXPECT_TRUE(!isUntranslatedCaptionEcho("Python 3.12", "Python 3.12", "Simplified Chinese"));
+            EXPECT_TRUE(!isSameLanguageCaptionSentinel("Same"));
+            EXPECT_TRUE(isSameLanguageCaptionSentinel("[SAME]"));
         }
 
         // H) Adversarial Regressions:
@@ -1614,26 +1627,26 @@ void testLiveCaptionPipelineAndLayout() {
             const std::string zhDelta =
                 "\xE4\xBB\x8A\xE5\xA4\xA9\xE6\x88\x91\xE4\xBB\xAC\xE8\xBF\x98\xE5\x8E\xBB\xE4\xBA\x86"
                 "\xE5\xB8\x82\xE4\xB8\xAD\xE5\xBF\x83\xE7\x9A\x84\xE5\xB9\xBF\xE5\x9C\xBA\xE3\x80\x82";
-            ParsedCaptionTurn zhInc{ "", zhDelta, "\xE8\xAF\x91\xE6\x96\x87", true, false };
+            ParsedCaptionTurn zhInc{ zhDelta, "\xE8\xAF\x91\xE6\x96\x87", true, false };
             auto zhMerged = reconcileExtendedSentenceTurn(zhPrev, "\xE6\x97\xA7\xE8\xAF\x91\xE6\x96\x87", zhInc, true);
             EXPECT_EQ(zhMerged.original, zhPrev + zhDelta);
 
             // Single-CJK-char (3-byte) lead match ("我们..." vs "我也...") must also append, never erase!
             const std::string zhPrev1 = "\xE6\x88\x91\xE4\xBB\xAC\xE4\xBB\x8A\xE5\xA4\xA9\xE5\x9C\xA8\xE6\xB5\x8B\xE8\xAF\x95\xE5\xAD\x97\xE5\xB9\x95";
             const std::string zhDelta1 = "\xE6\x88\x91\xE4\xB9\x9F\xE8\xA7\x89\xE5\xBE\x97\xE6\x95\x88\xE6\x9E\x9C\xE5\xBE\x88\xE5\xA5\xBD\xE3\x80\x82";
-            auto zhMerged1 = reconcileExtendedSentenceTurn(zhPrev1, "", ParsedCaptionTurn{ "", zhDelta1, "", true, false }, true);
+            auto zhMerged1 = reconcileExtendedSentenceTurn(zhPrev1, "", ParsedCaptionTurn{ zhDelta1, "", true, false }, true);
             EXPECT_EQ(zhMerged1.original, zhPrev1 + zhDelta1);
 
             // English long delta sharing 4-word opening ("I think that the...", > 10 bytes!) must append, never erase!
             const std::string enPrev = "I think that the first trial of dictation";
             const std::string enDelta = "I think that the second part works even better.";
-            auto enMerged = reconcileExtendedSentenceTurn(enPrev, "DRAFT_1", ParsedCaptionTurn{ "", enDelta, "FINAL_T", true, false }, true);
+            auto enMerged = reconcileExtendedSentenceTurn(enPrev, "DRAFT_1", ParsedCaptionTurn{ enDelta, "FINAL_T", true, false }, true);
             EXPECT_EQ(enMerged.original, enPrev + " " + enDelta);
 
             // Exact prefix continuation ("In modern cloud" -> "In modern cloud computing, high-speed fiber networks.") replaces cleanly!
             auto enExactPref = reconcileExtendedSentenceTurn(
                 "In modern cloud", "DRAFT_1",
-                ParsedCaptionTurn{ "", "In modern cloud computing, high-speed fiber networks.", "FINAL_T", true, false }, true);
+                ParsedCaptionTurn{ "In modern cloud computing, high-speed fiber networks.", "FINAL_T", true, false }, true);
             EXPECT_EQ(enExactPref.original, std::string("In modern cloud computing, high-speed fiber networks."));
         }
 
@@ -1750,34 +1763,34 @@ void testLiveCaptionPipelineAndLayout() {
         {
             // 1-char CJK active prefix ("在") + disjoint delta ("亡灵节的时候") must NEVER erase "在"!
             const auto cjk1 = reconcileExtendedSentenceTurn(
-                "\xE5\x9C\xA8", "", ParsedCaptionTurn{ "", "\xE4\xBA\xA1\xE7\x81\xB5\xE8\x8A\x82\xE7\x9A\x84\xE6\x97\xB6\xE5\x80\x99", "", true, false }, true);
+                "\xE5\x9C\xA8", "", ParsedCaptionTurn{ "\xE4\xBA\xA1\xE7\x81\xB5\xE8\x8A\x82\xE7\x9A\x84\xE6\x97\xB6\xE5\x80\x99", "", true, false }, true);
             EXPECT_EQ(cjk1.original, std::string("\xE5\x9C\xA8\xE4\xBA\xA1\xE7\x81\xB5\xE8\x8A\x82\xE7\x9A\x84\xE6\x97\xB6\xE5\x80\x99"));
 
             // 2-char CJK active prefix ("我们") + delta starting with same 1st char ("我觉得效果很好。") must append!
             const auto cjk2a = reconcileExtendedSentenceTurn(
                 "\xE6\x88\x91\xE4\xBB\xAC", "",
-                ParsedCaptionTurn{ "", "\xE6\x88\x91\xE8\xA7\x89\xE5\xBE\x97\xE6\x95\x88\xE6\x9E\x9C\xE5\xBE\x88\xE5\xA5\xBD\xE3\x80\x82", "", true, false }, true);
+                ParsedCaptionTurn{ "\xE6\x88\x91\xE8\xA7\x89\xE5\xBE\x97\xE6\x95\x88\xE6\x9E\x9C\xE5\xBE\x88\xE5\xA5\xBD\xE3\x80\x82", "", true, false }, true);
             EXPECT_EQ(cjk2a.original, std::string("\xE6\x88\x91\xE4\xBB\xAC\xE6\x88\x91\xE8\xA7\x89\xE5\xBE\x97\xE6\x95\x88\xE6\x9E\x9C\xE5\xBE\x88\xE5\xA5\xBD\xE3\x80\x82"));
 
             // 2-char CJK ("今天") + delta ("今年冬天很冷。") where 2nd char "天" appears later in "冬天" must append!
             const auto cjk2b = reconcileExtendedSentenceTurn(
                 "\xE4\xBB\x8A\xE5\xA4\xA9", "",
-                ParsedCaptionTurn{ "", "\xE4\xBB\x8A\xE5\xB9\xB4\xE5\x86\xAC\xE5\xA4\xA9\xE5\xBE\x88\xE5\x86\xB7\xE3\x80\x82", "", true, false }, true);
+                ParsedCaptionTurn{ "\xE4\xBB\x8A\xE5\xB9\xB4\xE5\x86\xAC\xE5\xA4\xA9\xE5\xBE\x88\xE5\x86\xB7\xE3\x80\x82", "", true, false }, true);
             EXPECT_EQ(cjk2b.original, std::string("\xE4\xBB\x8A\xE5\xA4\xA9\xE4\xBB\x8A\xE5\xB9\xB4\xE5\x86\xAC\xE5\xA4\xA9\xE5\xBE\x88\xE5\x86\xB7\xE3\x80\x82"));
 
             // 3-char CJK ("今天在") + delta ("今天看在眼里。") must append, never skip "看"!
             const auto cjk3 = reconcileExtendedSentenceTurn(
                 "\xE4\xBB\x8A\xE5\xA4\xA9\xE5\x9C\xA8", "",
-                ParsedCaptionTurn{ "", "\xE4\xBB\x8A\xE5\xA4\xA9\xE7\x9C\x8B\xE5\x9C\xA8\xE7\x9C\xBC\xE9\x87\x8C\xE3\x80\x82", "", true, false }, true);
+                ParsedCaptionTurn{ "\xE4\xBB\x8A\xE5\xA4\xA9\xE7\x9C\x8B\xE5\x9C\xA8\xE7\x9C\xBC\xE9\x87\x8C\xE3\x80\x82", "", true, false }, true);
             EXPECT_EQ(cjk3.original, std::string("\xE4\xBB\x8A\xE5\xA4\xA9\xE5\x9C\xA8\xE4\xBB\x8A\xE5\xA4\xA9\xE7\x9C\x8B\xE5\x9C\xA8\xE7\x9C\xBC\xE9\x87\x8C\xE3\x80\x82"));
 
             // Short English space-stripped prefix collisions ("In a" vs "in all cases", "In the" vs "in this part")
             EXPECT_EQ(joinOverlapDedupedTranscript("In a", "in all cases"), std::string("In a in all cases"));
             const auto enShort1 = reconcileExtendedSentenceTurn(
-                "In a", "", ParsedCaptionTurn{ "", "in all cases", "", true, false }, true);
+                "In a", "", ParsedCaptionTurn{ "in all cases", "", true, false }, true);
             EXPECT_EQ(enShort1.original, std::string("In a in all cases"));
             const auto enShort2 = reconcileExtendedSentenceTurn(
-                "In the", "", ParsedCaptionTurn{ "", "in this second part", "", true, false }, true);
+                "In the", "", ParsedCaptionTurn{ "in this second part", "", true, false }, true);
             EXPECT_EQ(enShort2.original, std::string("In the in this second part"));
         }
 

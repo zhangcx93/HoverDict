@@ -1,106 +1,116 @@
 #include "caption/realtime_caption_session.h"
 #include "caption/caption_reconciler.h"
 #include "caption/caption_stream_align.h"
+#include "caption/caption_translator.h"
 #include "common/log.h"
 #include "common/utf8.h"
 #include "platform/platform.h"
 
 #include <algorithm>
 #include <cmath>
-#include <unordered_set>
+#include <cstring>
 
 namespace hoverdict {
 
 namespace {
 
+std::string sanitizeSessionPromptHint(const std::string& raw, RealtimeStreamKind kind) {
+    const size_t maxBytes = isGeminiRealtimeKind(kind) ? 1800u : 600u;
+    std::string clean = trimAscii(raw);
+    if (clean.size() <= maxBytes) return clean;
+    clean = trimAscii(truncateUtf8Bytes(clean, maxBytes));
+    // Snap cleanly to last ASCII or CJK delimiter so multi-byte terms are never chopped mid-word.
+    size_t cut = std::string::npos;
+    for (const char* delim : { ",", ";", "\xEF\xBC\x8C", "\xE3\x80\x81", "\xEF\xBC\x9B" }) {
+        const size_t p = clean.rfind(delim);
+        if (p != std::string::npos && (cut == std::string::npos || p > cut)) cut = p;
+    }
+    if (cut != std::string::npos && cut >= 4u) clean = trimAscii(clean.substr(0, cut));
+    return clean;
+}
+
+void updateAtomicMax(std::atomic<uint64_t>& target, uint64_t val) {
+    uint64_t prev = target.load(std::memory_order_relaxed);
+    while (val > prev && !target.compare_exchange_weak(prev, val, std::memory_order_acq_rel)) {}
+}
+
+bool isExplicitAcousticTagOnly(const std::string& raw) {
+    const std::string low = toLowerAscii(trimAscii(raw));
+    if (low.empty()) return false;
+    static constexpr const char* kTags[] = {
+        "[silence]", "(silence)", "[music]", "(music)", "[applause]", "(applause)",
+        "[blank_audio]", "[inaudible]", "(inaudible)", "[noise]", "(noise)",
+        "(laughter)", "[laughter]", "(laughing)", "[laughing]"
+    };
+    for (const char* tag : kTags) {
+        if (low == tag) return true;
+    }
+    return false;
+}
+
 bool endsWithTerminalSentencePunct(const std::string& s) {
     std::string t = trimAscii(s);
-    while (!t.empty() && (t.back() == '"' || t.back() == '\'' || t.back() == ')')) {
-        t.pop_back();
+    while (!t.empty()) {
+        if (t.back() == '"' || t.back() == '\'' || t.back() == ')' || t.back() == ']') {
+            t.pop_back();
+            continue;
+        }
+        bool poppedCloser = false;
+        for (const char* q : { "\xE2\x80\x9D", "\xE2\x80\x99", "\xE3\x80\x8D", "\xE3\x80\x8F", "\xEF\xBC\x89", "\xE3\x80\x91", "\xE3\x80\x8B" }) {
+            const size_t n = std::strlen(q);
+            if (t.size() >= n && t.compare(t.size() - n, n, q) == 0) {
+                t.erase(t.size() - n);
+                poppedCloser = true;
+                break;
+            }
+        }
+        if (!poppedCloser) break;
     }
     if (t.empty()) return false;
-    const char c = t.back();
-    if (c == '.' || c == '?' || c == '!') return true;
-    static constexpr const char* kCjk[] = { "\xE3\x80\x82", "\xEF\xBC\x9F", "\xEF\xBC\x81" };
-    for (const char* p : kCjk) {
-        const size_t n = std::char_traits<char>::length(p);
+    if (t.back() == '?' || t.back() == '!') return true;
+    if (t.back() == '.' && (t.size() < 2 || t[t.size() - 2] != '.')) return true;
+    for (const char* p : { "\xE3\x80\x82", "\xEF\xBC\x9F", "\xEF\xBC\x81", "\xD8\x9F", "\xDB\x94", "\xE0\xA5\xA4" }) {
+        const size_t n = std::strlen(p);
         if (t.size() >= n && t.compare(t.size() - n, n, p) == 0) return true;
     }
     return false;
 }
 
-std::string sanitizeSessionPromptHint(const std::string& raw, RealtimeStreamKind kind) {
-    const size_t maxBytes = isGeminiRealtimeKind(kind) ? 1800u : 220u;
-    std::string clean = trimAscii(raw);
-    if (clean.size() <= maxBytes) return clean;
-    clean = trimAscii(truncateUtf8Bytes(clean, maxBytes));
-    // Snap back to the last complete delimiter so a Chinese/multi-byte term is never chopped mid-word.
-    const size_t lastComma = clean.rfind(',');
-    const size_t lastSemi = clean.rfind(';');
-    size_t cut = std::string::npos;
-    if (lastComma != std::string::npos) cut = lastComma;
-    if (lastSemi != std::string::npos && (cut == std::string::npos || lastSemi > cut)) cut = lastSemi;
-    if (cut != std::string::npos && cut >= 4u) {
-        clean = trimAscii(clean.substr(0, cut));
+bool isDisjointPostActivityUtterance(const std::string& prevInterim, const std::string& nextText) {
+    const std::string nPrev = normalizeCaptionCompareKey(prevInterim);
+    const std::string nNext = normalizeCaptionCompareKey(nextText);
+    if (nPrev.empty() || nNext.empty()) return false;
+    if (nNext.find(nPrev) != std::string::npos || nPrev.find(nNext) != std::string::npos) return false;
+    size_t iPrev = 0, iNext = 0, sharedHead = 0;
+    while (iPrev < nPrev.size() && iNext < nNext.size()) {
+        const uint32_t c1 = decodeUtf8Codepoint(nPrev, iPrev);
+        const uint32_t c2 = decodeUtf8Codepoint(nNext, iNext);
+        if (c1 != c2) break;
+        ++sharedHead;
     }
-    return clean;
+    return sharedHead < 3u;
 }
 
-std::vector<std::string> normalizeSessionLanguageCodes(const std::vector<std::string>& raw) {
-    std::vector<std::string> out;
-    for (const auto& s : raw) {
-        if (out.size() >= 3u) break;
-        const std::string t = trimAscii(s);
-        if (t.size() < 2u || t.size() > 16u) continue;
-        bool dup = false;
-        for (const auto& existing : out) {
-            if (toLowerAscii(existing) == toLowerAscii(t)) { dup = true; break; }
-        }
-        if (!dup) out.push_back(t);
+std::string filterRealtimeDetectedLang(const std::string& rawCode, const std::string& text) {
+    if (rawCode.empty() || text.empty()) return rawCode;
+    if (!captionTextCanPlausiblyBeTargetLang(text, rawCode)) return {};
+    if ((bcp47MatchesTargetLanguage(rawCode, "zh") || bcp47MatchesTargetLanguage(rawCode, "ko") ||
+         bcp47MatchesTargetLanguage(rawCode, "ru") || bcp47MatchesTargetLanguage(rawCode, "ar")) &&
+        !captionTextAlreadyPureTargetLang(text, rawCode)) {
+        return {};
     }
-    return out;
-}
-
-std::string joinRemainingSentences(const std::vector<std::string>& sents) {
-    std::string out;
-    for (const auto& s : sents) {
-        if (s.empty()) continue;
-        if (!out.empty() && !isCjkDominantUtf8(s)) out.push_back(' ');
-        out += s;
+    if (bcp47MatchesTargetLanguage(rawCode, "ja")) {
+        const ScriptCounts sc = countScriptsUtf8(text);
+        if (sc.latin >= 8 && sc.cjkAll() < sc.latin) return {};
     }
-    return out;
+    return rawCode;
 }
 
 } // namespace
 
-bool bcp47MatchesTargetLanguage(const std::string& inLang, const std::string& targetCode) {
-    const std::string a = toLowerAscii(trimAscii(inLang));
-    const std::string b = toLowerAscii(trimAscii(targetCode));
-    if (a.empty() || b.empty()) return false;
-    auto primarySubtag = [](const std::string& s) {
-        const size_t dash = s.find('-');
-        std::string p = (dash == std::string::npos) ? s : s.substr(0, dash);
-        if (p == "cmn") p = "zh";
-        return p;
-    };
-    const std::string pa = primarySubtag(a);
-    const std::string pb = primarySubtag(b);
-    if (pa != pb) return false;
-    if (pa == "zh") {
-        auto isTrad = [](const std::string& s) {
-            return s.find("hant") != std::string::npos || s.find("-tw") != std::string::npos ||
-                   s.find("-hk") != std::string::npos || s.find("-mo") != std::string::npos;
-        };
-        return isTrad(a) == isTrad(b);
-    }
-    return true;
-}
-
 RealtimeCaptionSession::RealtimeCaptionSession() = default;
 
-RealtimeCaptionSession::~RealtimeCaptionSession() {
-    stop();
-}
+RealtimeCaptionSession::~RealtimeCaptionSession() { stop(); }
 
 std::string RealtimeCaptionSession::activeModelName() const {
     std::lock_guard<std::mutex> lk(metaMu_);
@@ -110,30 +120,33 @@ std::string RealtimeCaptionSession::activeModelName() const {
 void RealtimeCaptionSession::resetPerConnectionParserState() {
     sawServerVadEvent_.store(false, std::memory_order_release);
     serverInActivity_.store(false, std::memory_order_release);
+    oaiServerInSpeech_.store(false, std::memory_order_release);
+    sessionPeakTokens_.store(0, std::memory_order_release);
+    openInterimEstTokens_.store(0, std::memory_order_release);
     std::lock_guard<std::mutex> plk(parseMu_);
     geminiTurnId_ = 0;
-    fallbackAccum_.clear();
-    fallbackLastUpdateMs_ = 0;
+    lastEmittedInterim_.clear();
+    lastInterimLangCode_.clear();
+    hadInterimInOpenTurn_ = false;
+    activityEndPendingMs_ = 0;
     openaiItemDeltas_.clear();
     openaiItemTurnIds_.clear();
+    openaiCompleted_.clear();
     openaiItemOrder_.clear();
     activeOpenAiItemId_.clear();
-    lastEmittedInterim_.clear();
-    lastActivitySealedNorm_.clear();
-    lastActivitySealedAnchor_.clear();
-    hadInterimInOpenTurn_ = false;
+    activeOpenAiItemRxMs_ = 0;
     liveTransInAccum_.clear();
     liveTransOutAccum_.clear();
     liveTransLastInLang_.clear();
     liveTransTurnId_ = 0;
     liveTransLastUpdateMs_ = 0;
+    liveTransLastInMs_ = 0;
+    liveTransInputFinished_ = false;
 }
 
-void RealtimeCaptionSession::emitTurnUpdate(const CaptionTurnUpdate& update) {
+void RealtimeCaptionSession::emitTurnUpdateLocked(const CaptionTurnUpdate& update) {
     if (stopRequested_.load(std::memory_order_acquire)) return;
-    if (cbs_.onTurnUpdate) {
-        cbs_.onTurnUpdate(update);
-    }
+    if (cbs_.onTurnUpdate) cbs_.onTurnUpdate(update);
     if (update.isFinal) {
         if (cbs_.onFinalTranscript) cbs_.onFinalTranscript(update.fullText);
     } else {
@@ -147,7 +160,9 @@ void RealtimeCaptionSession::start(const RealtimeSessionConfig& cfg, RealtimeCap
     cbs_ = std::move(cbs);
     stopRequested_.store(false, std::memory_order_release);
     paused_.store(false, std::memory_order_release);
+    connectCancel_.store(false, std::memory_order_release);
     connected_.store(false, std::memory_order_release);
+    manualVadActive_.store(false, std::memory_order_release);
     hearingSpeech_.store(false, std::memory_order_release);
     silentAudioChunks_.store(99u, std::memory_order_release);
     serverFinalSeq_.store(0, std::memory_order_release);
@@ -163,7 +178,7 @@ void RealtimeCaptionSession::start(const RealtimeSessionConfig& cfg, RealtimeCap
         activeModelName_.clear();
         promptHint_ = sanitizeSessionPromptHint(cfg_.initialPromptHint, cfg_.kind);
         glossaryHint_ = trimAscii(truncateUtf8Bytes(trimAscii(cfg_.initialGlossaryHint), 960));
-        languageCodes_ = normalizeSessionLanguageCodes(cfg_.initialLanguageCodes);
+        languageCodes_ = sanitizeGeminiLanguageCodes(cfg_.initialLanguageCodes);
     }
     promptHintSeq_.store(0, std::memory_order_release);
     {
@@ -176,12 +191,12 @@ void RealtimeCaptionSession::start(const RealtimeSessionConfig& cfg, RealtimeCap
         activeChunksSinceCommit_ = 0;
         noiseFloorRms_ = 0.0015f;
         prevAudibleRms_ = 0.0f;
+        smoothAudibleRms_ = 0.0f;
     }
     {
         std::lock_guard<std::mutex> qlk(queueMu_);
         sendQueue_.clear();
         wakeRequested_ = true;
-        lastAudioEnqueueMs_ = platform::monotonicMs();
     }
     resetPerConnectionParserState();
     {
@@ -197,8 +212,10 @@ void RealtimeCaptionSession::start(const RealtimeSessionConfig& cfg, RealtimeCap
 
 void RealtimeCaptionSession::stop() {
     stopRequested_.store(true, std::memory_order_release);
+    connectCancel_.store(true, std::memory_order_release);
     running_.store(false, std::memory_order_release);
     connected_.store(false, std::memory_order_release);
+    manualVadActive_.store(false, std::memory_order_release);
     hearingSpeech_.store(false, std::memory_order_release);
     silentAudioChunks_.store(99u, std::memory_order_release);
 
@@ -208,21 +225,11 @@ void RealtimeCaptionSession::stop() {
         ac = activeConn_;
         sc = standbyConn_;
     }
-    if (ac) {
-        ac->routingActive.store(false, std::memory_order_release);
-        ac->wakeLoop.store(true, std::memory_order_release);
-        ac->cv.notify_all();
-    }
-    if (sc) {
-        sc->routingActive.store(false, std::memory_order_release);
-        sc->wakeLoop.store(true, std::memory_order_release);
-        sc->cv.notify_all();
-    }
+    if (ac) { ac->routingActive.store(false, std::memory_order_release); ac->wakeLoop.store(true, std::memory_order_release); ac->cv.notify_all(); }
+    if (sc) { sc->routingActive.store(false, std::memory_order_release); sc->wakeLoop.store(true, std::memory_order_release); sc->cv.notify_all(); }
     queueCv_.notify_all();
-    if (worker_.joinable()) {
-        if (worker_.get_id() != std::this_thread::get_id()) {
-            worker_.join();
-        }
+    if (worker_.joinable() && worker_.get_id() != std::this_thread::get_id()) {
+        worker_.join();
     }
 }
 
@@ -238,6 +245,8 @@ void RealtimeCaptionSession::pushPcm16(const int16_t* samples, size_t count) {
     const bool isGemini = isGeminiRealtimeKind(cfg_.kind);
     const bool oaiManual = (cfg_.kind == RealtimeStreamKind::OpenAiRealtimeTranscribe) &&
                            useManualCommit_.load(std::memory_order_acquire);
+    const bool gemManual = isGemini && manualVadActive_.load(std::memory_order_acquire);
+    const bool manualFraming = oaiManual || gemManual;
 
     {
         std::lock_guard<std::mutex> alk(audioMu_);
@@ -259,115 +268,84 @@ void RealtimeCaptionSession::pushPcm16(const int16_t* samples, size_t count) {
                 sumSq += f * f;
             }
             const float rms = static_cast<float>(std::sqrt(sumSq / static_cast<double>(chunk.size())));
-            // Cloud server-VAD streams already run neural VAD and hear cleanly down to -64 dBFS: keep
-            // the client wake/sleep floor low so quiet or BGM-backed videos are never muted locally!
-            const float minThresh = oaiManual ? 0.0018f : 0.0007f;
-            const float maxThresh = oaiManual ? 0.016f  : 0.0038f;
-            const float maxFloor  = oaiManual ? 0.008f  : 0.0020f;
-            const int32_t minPeak = oaiManual ? 90      : 36;
+            const float minThresh = manualFraming ? 0.0018f : 0.0007f;
+            const float maxThresh = manualFraming ? 0.022f  : 0.0038f;
+            const float maxFloor  = manualFraming ? 0.013f  : 0.0020f;
+            const int32_t minPeak = manualFraming ? 90      : 36;
             const float thresh = std::clamp(noiseFloorRms_ * (streamAwake_ ? 1.65f : 2.0f), minThresh, maxThresh);
             const bool audible = (peak >= minPeak && rms >= thresh);
 
             if (!audible && !streamAwake_) {
-                noiseFloorRms_ = std::clamp(noiseFloorRms_ * 0.94f + rms * 0.06f, 0.0004f, maxFloor);
-            } else if (streamAwake_ && rms < noiseFloorRms_ * 1.15f) {
-                noiseFloorRms_ = std::clamp(noiseFloorRms_ * 0.96f + rms * 0.04f, 0.0004f, maxFloor);
+                const float a = (rms < noiseFloorRms_) ? 0.14f : 0.06f;
+                noiseFloorRms_ = std::clamp(noiseFloorRms_ * (1.0f - a) + rms * a, 0.0004f, maxFloor);
+            } else if (streamAwake_ && rms < maxFloor * 1.6f) {
+                // Slow upward BGM floor tracking so steady background music never freezes `noiseFloorRms_` at 0.0015f.
+                const float a = (rms < noiseFloorRms_) ? 0.12f : (manualFraming ? 0.022f : 0.008f);
+                noiseFloorRms_ = std::clamp(noiseFloorRms_ * (1.0f - a) + std::min(rms, maxFloor) * a, 0.0004f, maxFloor);
             }
 
             if (audible) {
                 silentChunksSinceVoice_ = 0;
                 if (!streamAwake_) {
-                    // Wake immediately on first audible 100ms frame (prepending 500ms pre-roll).
                     streamAwake_ = true;
                     activeChunksSinceCommit_ = 0;
                     for (auto& pr : preRoll_) {
-                        OutboundItem it;
-                        it.kind = OutboundItem::Kind::AudioPcm16k;
-                        it.pcm = std::move(pr);
-                        it.isAudible = true;
-                        toPush.push_back(std::move(it));
+                        toPush.push_back(OutboundItem{ OutboundItem::Kind::AudioPcm16k, std::move(pr), {}, true });
                     }
                     preRoll_.clear();
                 }
-                OutboundItem it;
-                it.kind = OutboundItem::Kind::AudioPcm16k;
-                it.pcm = std::move(chunk);
-                it.isAudible = true;
-                toPush.push_back(std::move(it));
+                toPush.push_back(OutboundItem{ OutboundItem::Kind::AudioPcm16k, std::move(chunk), {}, true });
                 ++activeChunksSinceCommit_;
 
-                // Never chop mid-word at 10.5s during active speech (`gpt-live-transcribe` already streams
-                // incremental `.delta` tokens live). Only apply an emergency active-audio safety ceiling at
-                // >= 24-28s (e.g. continuous speech over loud music) on a sharp energy dip or 28s hard cap.
+                const uint32_t softValley = gemManual ? 120u : 240u;
+                const uint32_t hardValley = gemManual ? 165u : 280u;
                 const bool energyValleySafetyCut =
-                    (activeChunksSinceCommit_ >= 240u && prevAudibleRms_ > 0.0f && rms < prevAudibleRms_ * 0.55f) ||
-                    (activeChunksSinceCommit_ >= 280u);
+                    (activeChunksSinceCommit_ >= softValley &&
+                     ((prevAudibleRms_ > 0.0f && rms < prevAudibleRms_ * 0.58f) ||
+                      (smoothAudibleRms_ > 0.0f && rms < smoothAudibleRms_ * 0.62f))) ||
+                    (activeChunksSinceCommit_ >= hardValley);
                 prevAudibleRms_ = rms;
-                if (oaiManual && energyValleySafetyCut) {
-                    OutboundItem fl;
-                    fl.kind = OutboundItem::Kind::FlushEnd;
-                    toPush.push_back(std::move(fl));
+                smoothAudibleRms_ = (smoothAudibleRms_ <= 0.0f) ? rms : (smoothAudibleRms_ * 0.82f + rms * 0.18f);
+                if (manualFraming && energyValleySafetyCut) {
+                    toPush.push_back(OutboundItem{ OutboundItem::Kind::FlushEnd, {}, {}, false });
                     activeChunksSinceCommit_ = 0;
                 }
             } else if (streamAwake_) {
                 ++silentChunksSinceVoice_;
                 prevAudibleRms_ = 0.0f;
-                if (oaiManual) {
-                    // OpenAI manual-commit (`turn_detection: null`):
-                    // - Short replies (<= 1.2s): 400ms silence commits snappily.
-                    // - Multi-word utterances: 600ms silence avoids chopping 300-400ms mid-sentence comma pauses.
-                    // - Long monologues: require >= 300ms breath pause after 11s (>= 200ms after 17.5s, >= 100ms
-                    //   after 22s) so 100ms stop-consonant closures (/p/, /t/, /k/) NEVER slice words in half.
+                smoothAudibleRms_ *= 0.85f;
+                if (manualFraming) {
                     const uint32_t fullPauseChunks = (activeChunksSinceCommit_ <= 12u) ? 4u : 6u;
                     const bool saveForPreRoll = (silentChunksSinceVoice_ >= fullPauseChunks);
                     OutboundItem it;
                     it.kind = OutboundItem::Kind::AudioPcm16k;
-                    if (saveForPreRoll) {
-                        it.pcm = chunk;
-                    } else {
-                        it.pcm = std::move(chunk);
-                    }
-                    it.isAudible = false;
+                    it.pcm = saveForPreRoll ? chunk : std::move(chunk);
                     toPush.push_back(std::move(it));
-                    const bool monologueBreathCommit =
-                        (activeChunksSinceCommit_ >= 110u && silentChunksSinceVoice_ >= 3u) ||
-                        (activeChunksSinceCommit_ >= 175u && silentChunksSinceVoice_ >= 2u) ||
-                        (activeChunksSinceCommit_ >= 220u && silentChunksSinceVoice_ >= 1u);
+                    const bool monologueBreathCommit = gemManual
+                        ? ((activeChunksSinceCommit_ >= 85u && silentChunksSinceVoice_ >= 3u) ||
+                           (activeChunksSinceCommit_ >= 125u && silentChunksSinceVoice_ >= 2u))
+                        : ((activeChunksSinceCommit_ >= 110u && silentChunksSinceVoice_ >= 3u) ||
+                           (activeChunksSinceCommit_ >= 175u && silentChunksSinceVoice_ >= 2u) ||
+                           (activeChunksSinceCommit_ >= 220u && silentChunksSinceVoice_ >= 1u));
                     if (saveForPreRoll) {
                         if (activeChunksSinceCommit_ >= 1) {
-                            OutboundItem fl;
-                            fl.kind = OutboundItem::Kind::FlushEnd;
-                            toPush.push_back(std::move(fl));
+                            toPush.push_back(OutboundItem{ OutboundItem::Kind::FlushEnd, {}, {}, false });
                             activeChunksSinceCommit_ = 0;
                         }
                         streamAwake_ = false;
                         preRoll_.clear();
                         preRoll_.push_back(std::move(chunk));
                     } else if (monologueBreathCommit) {
-                        OutboundItem fl;
-                        fl.kind = OutboundItem::Kind::FlushEnd;
-                        toPush.push_back(std::move(fl));
+                        toPush.push_back(OutboundItem{ OutboundItem::Kind::FlushEnd, {}, {}, false });
                         activeChunksSinceCommit_ = 0;
                     }
                 } else {
-                    // Server-VAD / continuous streams:
-                    // - `gemini-4-live-translate` is continuous-stream: send documented `audioStreamEnd: true`
-                    //   after 1.5s of real silence to flush the current utterance cleanly via API signal.
-                    // - `gemini-transcribe-live-1` finalizes turns via server VAD (500ms silence);
-                    //   keep 3.0s quiet room tone before closing the stream so acoustic continuity stays intact.
                     const uint32_t maxTrailSilent = (cfg_.kind == RealtimeStreamKind::GeminiLiveTranslate)
-                        ? 15u
-                        : (isGemini ? 30u : 24u);
+                        ? 22u : (isGemini ? 30u : 24u);
                     if (silentChunksSinceVoice_ <= maxTrailSilent) {
-                        OutboundItem it;
-                        it.kind = OutboundItem::Kind::AudioPcm16k;
-                        it.pcm = std::move(chunk);
-                        it.isAudible = false;
-                        toPush.push_back(std::move(it));
+                        toPush.push_back(OutboundItem{ OutboundItem::Kind::AudioPcm16k, std::move(chunk), {}, false });
                     } else {
-                        OutboundItem fl;
-                        fl.kind = OutboundItem::Kind::FlushEnd;
-                        toPush.push_back(std::move(fl));
+                        toPush.push_back(OutboundItem{ OutboundItem::Kind::FlushEnd, {}, {}, false });
                         streamAwake_ = false;
                         activeChunksSinceCommit_ = 0;
                         preRoll_.clear();
@@ -380,12 +358,8 @@ void RealtimeCaptionSession::pushPcm16(const int16_t* samples, size_t count) {
             }
         }
         if (consumed > 0) {
-            if (consumed >= chunkAccum_.size()) {
-                chunkAccum_.clear();
-            } else {
-                chunkAccum_.erase(chunkAccum_.begin(),
-                                  chunkAccum_.begin() + static_cast<std::ptrdiff_t>(consumed));
-            }
+            if (consumed >= chunkAccum_.size()) chunkAccum_.clear();
+            else chunkAccum_.erase(chunkAccum_.begin(), chunkAccum_.begin() + static_cast<std::ptrdiff_t>(consumed));
         }
         nowHearing = streamAwake_ && (silentChunksSinceVoice_ <= 3);
         curSilentChunks = streamAwake_ ? silentChunksSinceVoice_ : 99u;
@@ -398,26 +372,26 @@ void RealtimeCaptionSession::pushPcm16(const int16_t* samples, size_t count) {
         std::lock_guard<std::mutex> qlk(queueMu_);
         for (auto& item : toPush) {
             while (sendQueue_.size() >= kMaxQueuedChunks) {
-                if (sendQueue_.front().kind == OutboundItem::Kind::FlushEnd && sendQueue_.size() > 1) {
-                    sendQueue_.erase(sendQueue_.begin() + 1);
-                } else {
-                    sendQueue_.pop_front();
-                }
+                // Evict oldest audio chunk first, never evicting control frames (`FlushEnd` / `UpdatePrompt`).
+                auto victim = std::find_if(sendQueue_.begin(), sendQueue_.end(), [](const OutboundItem& q) {
+                    return q.kind == OutboundItem::Kind::AudioPcm16k;
+                });
+                if (victim != sendQueue_.end()) sendQueue_.erase(victim);
+                else sendQueue_.pop_front();
             }
             sendQueue_.push_back(std::move(item));
         }
-        lastAudioEnqueueMs_ = platform::monotonicMs();
         wakeRequested_ = true;
     }
-    if (!toPush.empty()) {
-        queueCv_.notify_one();
-    }
+    if (!toPush.empty()) queueCv_.notify_one();
 }
 
 void RealtimeCaptionSession::setPaused(bool paused) {
     const bool prev = paused_.exchange(paused, std::memory_order_acq_rel);
     if (prev == paused) return;
     if (paused) {
+        connectCancel_.store(true, std::memory_order_release);
+        manualVadActive_.store(false, std::memory_order_release);
         hearingSpeech_.store(false, std::memory_order_release);
         silentAudioChunks_.store(99u, std::memory_order_release);
         {
@@ -427,13 +401,14 @@ void RealtimeCaptionSession::setPaused(bool paused) {
             streamAwake_ = false;
             silentChunksSinceVoice_ = 0;
             activeChunksSinceCommit_ = 0;
+            prevAudibleRms_ = 0.0f;
+            smoothAudibleRms_ = 0.0f;
         }
         {
             std::lock_guard<std::mutex> qlk(queueMu_);
             sendQueue_.clear();
             wakeRequested_ = false;
         }
-        resetPerConnectionParserState();
         std::shared_ptr<WsConnState> ac, sc;
         {
             std::lock_guard<std::mutex> clk(connMu_);
@@ -441,22 +416,16 @@ void RealtimeCaptionSession::setPaused(bool paused) {
             ac = activeConn_;
             sc = standbyConn_;
         }
-        if (ac) {
-            ac->routingActive.store(false, std::memory_order_release);
-            ac->wakeLoop.store(true, std::memory_order_release);
-            ac->cv.notify_all();
-        }
-        if (sc) {
-            sc->routingActive.store(false, std::memory_order_release);
-            sc->wakeLoop.store(true, std::memory_order_release);
-            sc->cv.notify_all();
-        }
+        if (ac) { ac->routingActive.store(false, std::memory_order_release); ac->wakeLoop.store(true, std::memory_order_release); ac->cv.notify_all(); }
+        if (sc) { sc->routingActive.store(false, std::memory_order_release); sc->wakeLoop.store(true, std::memory_order_release); sc->cv.notify_all(); }
         queueCv_.notify_all();
     } else {
+        if (!stopRequested_.load(std::memory_order_acquire)) {
+            connectCancel_.store(false, std::memory_order_release);
+        }
         {
             std::lock_guard<std::mutex> qlk(queueMu_);
             wakeRequested_ = true;
-            lastAudioEnqueueMs_ = platform::monotonicMs();
         }
         queueCv_.notify_all();
     }
@@ -484,17 +453,8 @@ void RealtimeCaptionSession::flushActiveSpeech() {
 
     {
         std::lock_guard<std::mutex> qlk(queueMu_);
-        if (!tail.empty()) {
-            OutboundItem it;
-            it.kind = OutboundItem::Kind::AudioPcm16k;
-            it.pcm = std::move(tail);
-            it.isAudible = true;
-            sendQueue_.push_back(std::move(it));
-        }
-        OutboundItem fl;
-        fl.kind = OutboundItem::Kind::FlushEnd;
-        sendQueue_.push_back(std::move(fl));
-        lastAudioEnqueueMs_ = platform::monotonicMs();
+        if (!tail.empty()) sendQueue_.push_back(OutboundItem{ OutboundItem::Kind::AudioPcm16k, std::move(tail), {}, true });
+        sendQueue_.push_back(OutboundItem{ OutboundItem::Kind::FlushEnd, {}, {}, false });
     }
     queueCv_.notify_one();
 }
@@ -515,81 +475,125 @@ void RealtimeCaptionSession::updateSessionContext(const std::string& promptHint,
                                                   const std::string& glossaryHint) {
     const std::string clean = sanitizeSessionPromptHint(promptHint, cfg_.kind);
     const std::string cleanGlossary = trimAscii(truncateUtf8Bytes(trimAscii(glossaryHint), 960));
-    const std::vector<std::string> cleanLangs = normalizeSessionLanguageCodes(languageCodes);
-    bool promptChanged = false;
-    bool langChanged = false;
-    bool glossaryChanged = false;
+    const std::vector<std::string> cleanLangs = sanitizeGeminiLanguageCodes(languageCodes);
+    bool promptChanged = false, langChanged = false, glossaryChanged = false;
     {
         std::lock_guard<std::mutex> lk(metaMu_);
-        if (promptHint_ != clean) {
-            promptHint_ = clean;
-            promptChanged = true;
-        }
-        if (languageCodes_ != cleanLangs) {
-            languageCodes_ = cleanLangs;
-            langChanged = true;
-        }
-        if (glossaryHint_ != cleanGlossary) {
-            glossaryHint_ = cleanGlossary;
-            glossaryChanged = true;
-        }
+        if (promptHint_ != clean) { promptHint_ = clean; promptChanged = true; }
+        if (languageCodes_ != cleanLangs) { languageCodes_ = cleanLangs; langChanged = true; }
+        if (glossaryHint_ != cleanGlossary) { glossaryHint_ = cleanGlossary; glossaryChanged = true; }
     }
     if (!promptChanged && !langChanged && !glossaryChanged) return;
     promptHintSeq_.fetch_add(1, std::memory_order_acq_rel);
     if (!running_.load(std::memory_order_acquire) ||
         stopRequested_.load(std::memory_order_acquire) ||
-        paused_.load(std::memory_order_acquire)) {
-        return;
-    }
+        paused_.load(std::memory_order_acquire)) return;
+
     if (cfg_.kind == RealtimeStreamKind::OpenAiRealtimeTranscribe &&
-        promptChanged &&
-        connected_.load(std::memory_order_acquire)) {
+        promptChanged && connected_.load(std::memory_order_acquire)) {
         {
             std::lock_guard<std::mutex> qlk(queueMu_);
             sendQueue_.erase(std::remove_if(sendQueue_.begin(), sendQueue_.end(), [](const OutboundItem& it) {
                 return it.kind == OutboundItem::Kind::UpdatePrompt;
             }), sendQueue_.end());
-            OutboundItem up;
-            up.kind = OutboundItem::Kind::UpdatePrompt;
-            up.promptHint = clean;
-            sendQueue_.push_back(std::move(up));
+            sendQueue_.push_back(OutboundItem{ OutboundItem::Kind::UpdatePrompt, {}, clean, false });
         }
         queueCv_.notify_one();
-    } else if (isGeminiRealtimeKind(cfg_.kind) &&
-               connected_.load(std::memory_order_acquire)) {
-        // Wake the active Gemini Live loop so it can pre-warm a fresh socket with updated
-        // `languageCodes` / `customVocabulary` / glossary and swap seamlessly at the next clean speech pause.
+    } else if (isGeminiRealtimeKind(cfg_.kind) && connected_.load(std::memory_order_acquire)) {
         queueCv_.notify_one();
     }
+}
+
+void RealtimeCaptionSession::discardOpenTurn() {
+    openInterimEstTokens_.store(0, std::memory_order_release);
+    std::lock_guard<std::mutex> elk(emitMu_);
+    std::lock_guard<std::mutex> plk(parseMu_);
+    geminiTurnId_ = 0;
+    lastEmittedInterim_.clear();
+    lastInterimLangCode_.clear();
+    hadInterimInOpenTurn_ = false;
+    activityEndPendingMs_ = 0;
+    openaiItemDeltas_.clear();
+    openaiItemTurnIds_.clear();
+    openaiCompleted_.clear();
+    openaiItemOrder_.clear();
+    activeOpenAiItemId_.clear();
+    activeOpenAiItemRxMs_ = 0;
+    liveTransInAccum_.clear();
+    liveTransOutAccum_.clear();
+    liveTransLastInLang_.clear();
+    liveTransTurnId_ = 0;
+    liveTransLastUpdateMs_ = 0;
+    liveTransLastInMs_ = 0;
+    liveTransInputFinished_ = false;
+}
+
+std::vector<int16_t> RealtimeCaptionSession::drainPendingPcm16() {
+    std::vector<int16_t> out;
+    {
+        std::lock_guard<std::mutex> qlk(queueMu_);
+        for (auto& item : sendQueue_) {
+            if (item.kind == OutboundItem::Kind::AudioPcm16k && !item.pcm.empty()) {
+                out.insert(out.end(), item.pcm.begin(), item.pcm.end());
+            }
+        }
+        sendQueue_.clear();
+    }
+    {
+        std::lock_guard<std::mutex> alk(audioMu_);
+        for (auto& pr : preRoll_) {
+            out.insert(out.end(), pr.begin(), pr.end());
+        }
+        preRoll_.clear();
+        if (!chunkAccum_.empty()) {
+            out.insert(out.end(), chunkAccum_.begin(), chunkAccum_.end());
+            chunkAccum_.clear();
+        }
+        streamAwake_ = false;
+        silentChunksSinceVoice_ = 0;
+        activeChunksSinceCommit_ = 0;
+    }
+    return out;
 }
 
 bool RealtimeCaptionSession::hasActiveUnfinalizedTurn(GeminiLiveWireMode wireMode) {
     std::lock_guard<std::mutex> plk(parseMu_);
-    if (wireMode == GeminiLiveWireMode::LiveTranslate) {
-        return !liveTransInAccum_.empty();
-    }
-    if (wireMode == GeminiLiveWireMode::DedicatedTranscribe) {
-        return hadInterimInOpenTurn_;
-    }
-    return !fallbackAccum_.empty();
+    if (wireMode == GeminiLiveWireMode::LiveTranslate) return !liveTransInAccum_.empty();
+    return hadInterimInOpenTurn_;
 }
 
 void RealtimeCaptionSession::flushLiveTranslateAccumIfNeeded(bool force) {
+    std::lock_guard<std::mutex> elk(emitMu_);
     CaptionTurnUpdate flushUpd;
     bool hasFlush = false;
     {
         std::lock_guard<std::mutex> plk(parseMu_);
         if (liveTransInAccum_.empty()) return;
         const uint64_t now = platform::monotonicMs();
-        const bool idleElapsed = (liveTransLastUpdateMs_ > 0 && now >= liveTransLastUpdateMs_ + 2500ULL);
-        if (!force && !idleElapsed) return;
+        const std::string verifiedLang = filterRealtimeDetectedLang(liveTransLastInLang_, liveTransInAccum_);
+        const bool sameLang = !verifiedLang.empty() &&
+                              bcp47MatchesTargetLanguage(verifiedLang, cfg_.targetLanguageCode);
+        const bool convergedPauseBoundary =
+            (liveTransInAccum_.size() >= 110u || liveTransInputFinished_) &&
+            (liveTransLastInMs_ > 0 && now >= liveTransLastInMs_ + 650ULL) &&
+            (liveTransLastUpdateMs_ > 0 && now >= liveTransLastUpdateMs_ + 500ULL) &&
+            endsWithTerminalSentencePunct(liveTransInAccum_) &&
+            ((!liveTransOutAccum_.empty() && endsWithTerminalSentencePunct(liveTransOutAccum_)) ||
+             (sameLang && liveTransOutAccum_.empty()));
+        const uint64_t idleLimitMs = (liveTransInputFinished_ && (!liveTransOutAccum_.empty() || sameLang))
+            ? 1200ULL : 2500ULL;
+        const bool idleElapsed = (liveTransLastUpdateMs_ > 0 && now >= liveTransLastUpdateMs_ + idleLimitMs);
+        if (!force && !idleElapsed && !convergedPauseBoundary) return;
         const std::string cleanIn = sanitizeCaptionTranscript(liveTransInAccum_, /*streamingPartial=*/false);
         const std::string cleanOut = sanitizeCaptionTranscript(liveTransOutAccum_, /*streamingPartial=*/false, /*isTranslation=*/true);
+        const std::string cleanLang = filterRealtimeDetectedLang(liveTransLastInLang_, cleanIn);
         const uint64_t tid = (liveTransTurnId_ != 0) ? liveTransTurnId_ : ++nextTurnId_;
         liveTransTurnId_ = 0;
         liveTransInAccum_.clear();
         liveTransOutAccum_.clear();
         liveTransLastUpdateMs_ = 0;
+        liveTransLastInMs_ = 0;
+        liveTransInputFinished_ = false;
         if (!cleanIn.empty()) {
             flushUpd.turnId = tid;
             flushUpd.stablePrefix = cleanIn;
@@ -597,36 +601,78 @@ void RealtimeCaptionSession::flushLiveTranslateAccumIfNeeded(bool force) {
             flushUpd.isFinal = true;
             flushUpd.hasNativeTranslation = true;
             flushUpd.nativeTranslation = cleanOut;
+            flushUpd.detectedLanguageCode = cleanLang;
             hasFlush = true;
         }
     }
     if (hasFlush && !stopRequested_.load(std::memory_order_acquire)) {
         serverFinalSeq_.fetch_add(1, std::memory_order_acq_rel);
-        emitTurnUpdate(flushUpd);
+        emitTurnUpdateLocked(flushUpd);
     }
 }
 
-void RealtimeCaptionSession::flushFallbackAccumIfNeeded(bool force) {
-    std::string toCommit;
+void RealtimeCaptionSession::flushPendingActivityEndLocked(bool force) {
+    CaptionTurnUpdate sealUpd;
+    bool hasSeal = false;
+    {
+        std::lock_guard<std::mutex> plk(parseMu_);
+        if (activityEndPendingMs_ == 0 || !hadInterimInOpenTurn_) {
+            activityEndPendingMs_ = 0;
+            return;
+        }
+        const uint64_t now = platform::monotonicMs();
+        if (!force && now < activityEndPendingMs_ + 1200ULL) return;
+        const uint64_t tid = (geminiTurnId_ != 0) ? geminiTurnId_ : ++nextTurnId_;
+        const std::string text = sanitizeCaptionTranscript(std::move(lastEmittedInterim_), /*streamingPartial=*/false);
+        const std::string lang = filterRealtimeDetectedLang(std::move(lastInterimLangCode_), text);
+        geminiTurnId_ = 0;
+        lastEmittedInterim_.clear();
+        lastInterimLangCode_.clear();
+        hadInterimInOpenTurn_ = false;
+        activityEndPendingMs_ = 0;
+        if (!text.empty()) {
+            sealUpd = CaptionTurnUpdate{ tid, text, text, /*isFinal=*/true, false, {}, /*atomicTurnRow=*/true, lang };
+            hasSeal = true;
+        }
+    }
+    if (hasSeal && !stopRequested_.load(std::memory_order_acquire)) {
+        openInterimEstTokens_.store(0, std::memory_order_release);
+        serverFinalSeq_.fetch_add(1, std::memory_order_acq_rel);
+        emitTurnUpdateLocked(sealUpd);
+    }
+}
+
+// Deferred ACTIVITY_END watchdog: if `gemini-transcribe-live-1` emitted `ACTIVITY_END` and then
+// genuinely dropped the matching `inputTranscription` FINAL for >= 1200ms (or before next turn starts),
+// seal the open interim cleanly ONCE without ever fabricating premature duplicates!
+void RealtimeCaptionSession::flushPendingActivityEndIfNeeded(bool force) {
+    std::lock_guard<std::mutex> elk(emitMu_);
+    flushPendingActivityEndLocked(force);
+}
+
+void RealtimeCaptionSession::noteClientActivityBoundary(bool isStart) {
+    std::lock_guard<std::mutex> elk(emitMu_);
+    if (isStart) {
+        flushPendingActivityEndLocked(/*force=*/true);
+        return;
+    }
+    bool emitPauseHint = false;
+    std::string pausedText, lang;
     uint64_t turnId = 0;
     {
         std::lock_guard<std::mutex> plk(parseMu_);
-        if (fallbackAccum_.empty()) return;
-        const uint64_t now = platform::monotonicMs();
-        const bool idleElapsed = (fallbackLastUpdateMs_ > 0 && now >= fallbackLastUpdateMs_ + 750ULL);
-        const bool punctDone = endsWithTerminalSentencePunct(fallbackAccum_);
-        if (!force && !idleElapsed && !punctDone) return;
-        toCommit = sanitizeCaptionTranscript(std::move(fallbackAccum_));
-        turnId = (geminiTurnId_ != 0) ? geminiTurnId_ : ++nextTurnId_;
-        geminiTurnId_ = 0;
-        fallbackAccum_.clear();
-        fallbackLastUpdateMs_ = 0;
-        lastEmittedInterim_.clear();
-        hadInterimInOpenTurn_ = false;
+        if (hadInterimInOpenTurn_ && !lastEmittedInterim_.empty() && activityEndPendingMs_ == 0) {
+            activityEndPendingMs_ = platform::monotonicMs();
+            turnId = geminiTurnId_;
+            pausedText = lastEmittedInterim_;
+            lang = filterRealtimeDetectedLang(lastInterimLangCode_, pausedText);
+            emitPauseHint = true;
+        }
     }
-    if (!toCommit.empty() && !stopRequested_.load(std::memory_order_acquire)) {
-        serverFinalSeq_.fetch_add(1, std::memory_order_acq_rel);
-        emitTurnUpdate(CaptionTurnUpdate{ turnId, toCommit, toCommit, /*isFinal=*/true });
+    if (emitPauseHint && !stopRequested_.load(std::memory_order_acquire)) {
+        emitTurnUpdateLocked(CaptionTurnUpdate{
+            turnId, {}, pausedText, /*isFinal=*/false, false, {}, /*atomicTurnRow=*/true, lang, /*speakerPaused=*/true
+        });
     }
 }
 
@@ -639,7 +685,7 @@ void RealtimeCaptionSession::handleIncomingJson(const std::shared_ptr<WsConnStat
         GeminiLiveServerEvent ev;
         if (!parseGeminiLiveServerMessage(jsonText, ev)) return;
 
-        if (ev.isSetupComplete || ev.isGoAway || !ev.resumptionHandle.empty()) {
+        if (ev.isSetupComplete || ev.isGoAway || ev.hasResumptionUpdate) {
             {
                 std::lock_guard<std::mutex> wlk(connState->mu);
                 if (ev.isSetupComplete) connState->setupComplete = true;
@@ -647,8 +693,14 @@ void RealtimeCaptionSession::handleIncomingJson(const std::shared_ptr<WsConnStat
                     connState->goAwayReceived = true;
                     connState->wakeLoop.store(true, std::memory_order_release);
                 }
-                if (ev.resumptionValid && !ev.resumptionHandle.empty()) {
-                    connState->resumptionHandle = ev.resumptionHandle;
+                if (ev.hasResumptionUpdate) {
+                    if (ev.resumptionValid && !ev.resumptionHandle.empty()) {
+                        connState->resumptionHandle = ev.resumptionHandle;
+                        connState->resumptionCleared = false;
+                    } else if (!ev.resumptionValid) {
+                        connState->resumptionHandle.clear();
+                        connState->resumptionCleared = true;
+                    }
                 }
             }
             if (ev.isSetupComplete) connState->cv.notify_all();
@@ -660,386 +712,257 @@ void RealtimeCaptionSession::handleIncomingJson(const std::shared_ptr<WsConnStat
 
         if (!connState->routingActive.load(std::memory_order_acquire)) return;
 
-        // Native simultaneous interpreter mode (`models/gemini-4-live-translate`):
-        // Pure API-driven handling (zero content-based heuristics):
-        // - Streams append-only `inputTranscription` + `outputTranscription` directly.
-        // - Commits cleanly on explicit server turn/completion signals (`turnComplete`, `generationComplete`,
-        //   `outputFinished`) or pure 1-to-1 model sentence boundaries (preventing off-by-1 lag drift).
+        // 1. Native simultaneous interpreter mode (`models/gemini-4-live-translate`):
+        //    Wait for `outputTranscription` / `generationComplete` / `turnComplete` (never seal prematurely
+        //    on `ev.inputFinished` while translated output is still streaming!), and seal cleanly at
+        //    converged sentence-pause boundaries so continuous lectures never become mega-rows.
         if (wireMode == GeminiLiveWireMode::LiveTranslate) {
-            const bool apiTurnDone = ev.turnComplete || ev.generationComplete || ev.outputFinished;
-            if (ev.hasInputTransObj || ev.hasOutputTransObj || apiTurnDone) {
+            if (ev.hasModelOutput || ev.voiceActivityStart || ev.voiceActivityEnd) {
+                lastServerRxMs_.store(platform::monotonicMs(), std::memory_order_release);
+            }
+            if (ev.hasInputTransObj || ev.hasOutputTransObj || ev.turnComplete ||
+                ev.generationComplete || ev.outputFinished || ev.inputFinished) {
                 const uint64_t nowMs = platform::monotonicMs();
                 lastServerRxMs_.store(nowMs, std::memory_order_release);
-                if (!apiTurnDone && ev.finalText.empty() && ev.outputTransText.empty()) {
-                    std::lock_guard<std::mutex> plk(parseMu_);
-                    if (!ev.inputLanguageCode.empty()) liveTransLastInLang_ = ev.inputLanguageCode;
-                    if (!liveTransInAccum_.empty()) liveTransLastUpdateMs_ = nowMs;
-                    return;
-                }
-                std::vector<CaptionTurnUpdate> toEmit;
+                std::lock_guard<std::mutex> elk(emitMu_);
+                CaptionTurnUpdate upd;
+                bool emit = false;
                 {
                     std::lock_guard<std::mutex> plk(parseMu_);
                     if (!ev.inputLanguageCode.empty()) liveTransLastInLang_ = ev.inputLanguageCode;
-                    if (!ev.finalText.empty()) liveTransInAccum_ += ev.finalText;
-                    if (!ev.outputTransText.empty() && !liveTransInAccum_.empty()) {
-                        liveTransOutAccum_ += ev.outputTransText;
+                    bool addedInput = false;
+                    if (ev.hasInputTransObj) {
+                        if (!ev.finalText.empty() && !isExplicitAcousticTagOnly(ev.finalText) &&
+                            (!liveTransInAccum_.empty() || hasCaptionSpokenToken(ev.finalText))) {
+                            liveTransInAccum_ += ev.finalText;
+                            liveTransLastInMs_ = nowMs;
+                            addedInput = true;
+                        }
+                        if (!liveTransInAccum_.empty()) liveTransInputFinished_ = ev.inputFinished;
                     }
-                    if (!liveTransInAccum_.empty()) liveTransLastUpdateMs_ = nowMs;
+                    // Ignore orphan late `outputTranscription` when no input turn is open (prevents next-turn pollution).
+                    bool addedOutput = false;
+                    if (!ev.outputTransText.empty() && !liveTransInAccum_.empty() &&
+                        !isExplicitAcousticTagOnly(ev.outputTransText)) {
+                        liveTransOutAccum_ += ev.outputTransText;
+                        addedOutput = true;
+                    }
+                    if (!liveTransInAccum_.empty() && (addedInput || addedOutput)) {
+                        liveTransLastUpdateMs_ = nowMs;
+                    }
 
-                    const bool sameLang = bcp47MatchesTargetLanguage(liveTransLastInLang_, cfg_.targetLanguageCode);
-                    if (apiTurnDone && !liveTransInAccum_.empty() && (!liveTransOutAccum_.empty() || sameLang)) {
+                    const std::string verifiedLang = filterRealtimeDetectedLang(liveTransLastInLang_, liveTransInAccum_);
+                    const bool sameLang = !verifiedLang.empty() &&
+                                          bcp47MatchesTargetLanguage(verifiedLang, cfg_.targetLanguageCode);
+                    const bool outputDone = ev.turnComplete || ev.outputFinished ||
+                                            (ev.generationComplete && (!liveTransOutAccum_.empty() || sameLang));
+                    const bool sameLangDone = ev.inputFinished && sameLang && liveTransOutAccum_.empty();
+
+                    if ((outputDone || sameLangDone) && !liveTransInAccum_.empty()) {
                         const std::string cleanIn = sanitizeCaptionTranscript(liveTransInAccum_, /*streamingPartial=*/false);
                         const std::string cleanOut = sanitizeCaptionTranscript(liveTransOutAccum_, /*streamingPartial=*/false, /*isTranslation=*/true);
+                        const std::string cleanLang = filterRealtimeDetectedLang(liveTransLastInLang_, cleanIn);
                         const uint64_t tid = (liveTransTurnId_ != 0) ? liveTransTurnId_ : ++nextTurnId_;
                         liveTransTurnId_ = 0;
                         liveTransInAccum_.clear();
                         liveTransOutAccum_.clear();
                         liveTransLastUpdateMs_ = 0;
+                        liveTransLastInMs_ = 0;
+                        liveTransInputFinished_ = false;
                         if (!cleanIn.empty()) {
-                            CaptionTurnUpdate done;
-                            done.turnId = tid;
-                            done.stablePrefix = cleanIn;
-                            done.fullText = cleanIn;
-                            done.isFinal = true;
-                            done.hasNativeTranslation = true;
-                            done.nativeTranslation = cleanOut;
-                            toEmit.push_back(std::move(done));
+                            upd.turnId = tid;
+                            upd.stablePrefix = cleanIn;
+                            upd.fullText = cleanIn;
+                            upd.isFinal = true;
+                            upd.hasNativeTranslation = true;
+                            upd.nativeTranslation = cleanOut;
+                            upd.detectedLanguageCode = cleanLang;
+                            emit = true;
                         }
-                    } else if (!liveTransInAccum_.empty()) {
-                        std::vector<std::string> inSents = splitCaptionSentences(liveTransInAccum_);
-                        std::vector<std::string> outSents = splitCaptionSentences(liveTransOutAccum_);
-                        bool poppedAny = false;
-                        while (!inSents.empty() && endsWithTerminalSentencePunct(inSents.front())) {
-                            const bool pairReady = !outSents.empty() && endsWithTerminalSentencePunct(outSents.front());
-                            const bool sameLangReady = outSents.empty() && sameLang;
-                            if (!pairReady && !sameLangReady) break;
-
-                            const uint64_t tid = (liveTransTurnId_ != 0) ? liveTransTurnId_ : ++nextTurnId_;
-                            liveTransTurnId_ = 0;
-                            CaptionTurnUpdate done;
-                            done.turnId = tid;
-                            done.stablePrefix = inSents.front();
-                            done.fullText = inSents.front();
-                            done.isFinal = true;
-                            done.hasNativeTranslation = true;
-                            done.nativeTranslation = pairReady ? outSents.front() : std::string{};
-                            toEmit.push_back(std::move(done));
-
-                            inSents.erase(inSents.begin());
-                            if (pairReady) outSents.erase(outSents.begin());
-                            poppedAny = true;
+                    } else if (!liveTransInAccum_.empty() && (addedInput || addedOutput)) {
+                        const std::string liveIn = sanitizeCaptionTranscript(liveTransInAccum_, /*streamingPartial=*/true);
+                        const std::string liveOut = sanitizeCaptionTranscript(liveTransOutAccum_, /*streamingPartial=*/true, /*isTranslation=*/true);
+                        if (!liveIn.empty()) {
+                            if (liveTransTurnId_ == 0) liveTransTurnId_ = ++nextTurnId_;
+                            upd.turnId = liveTransTurnId_;
+                            upd.fullText = liveIn;
+                            upd.isFinal = false;
+                            upd.hasNativeTranslation = true;
+                            upd.nativeTranslation = liveOut;
+                            upd.detectedLanguageCode = filterRealtimeDetectedLang(liveTransLastInLang_, liveIn);
+                            emit = true;
                         }
-                        if (poppedAny) {
-                            liveTransInAccum_ = joinRemainingSentences(inSents);
-                            liveTransOutAccum_ = joinRemainingSentences(outSents);
-                        }
-                    }
-
-                    const std::string liveIn = sanitizeCaptionTranscript(liveTransInAccum_, /*streamingPartial=*/true);
-                    const std::string liveOut = sanitizeCaptionTranscript(liveTransOutAccum_, /*streamingPartial=*/true, /*isTranslation=*/true);
-                    if (!liveIn.empty()) {
-                        if (liveTransTurnId_ == 0) liveTransTurnId_ = ++nextTurnId_;
-                        CaptionTurnUpdate cur;
-                        cur.turnId = liveTransTurnId_;
-                        cur.fullText = liveIn;
-                        cur.isFinal = false;
-                        cur.hasNativeTranslation = true;
-                        cur.nativeTranslation = liveOut;
-                        toEmit.push_back(std::move(cur));
                     }
                 }
-                for (const auto& u : toEmit) {
-                    if (u.isFinal) serverFinalSeq_.fetch_add(1, std::memory_order_acq_rel);
-                    emitTurnUpdate(u);
+                if (emit) {
+                    if (upd.isFinal) serverFinalSeq_.fetch_add(1, std::memory_order_acq_rel);
+                    emitTurnUpdateLocked(upd);
                 }
             }
             return;
         }
 
-        const bool isDedicatedTranscribe = (wireMode == GeminiLiveWireMode::DedicatedTranscribe);
-        if (isDedicatedTranscribe && (ev.voiceActivityStart || ev.voiceActivityEnd)) {
+        // 2. Dedicated live transcription mode (`models/gemini-transcribe-live-1`):
+        //    Track cumulative peak `usageTotalTokens` cleanly (never double-counting quadratically!).
+        if (ev.usageTotalTokens > 0) {
+            updateAtomicMax(sessionPeakTokens_, static_cast<uint64_t>(ev.usageTotalTokens));
+        }
+        if (ev.voiceActivityStart || ev.voiceActivityEnd) {
             sawServerVadEvent_.store(true, std::memory_order_release);
             serverInActivity_.store(ev.voiceActivityStart && !ev.voiceActivityEnd, std::memory_order_release);
             lastServerRxMs_.store(platform::monotonicMs(), std::memory_order_release);
         }
 
-        // Per Google's `live-transcribe` contract: if the same server frame already contains the
-        // authoritative finalized `inputTranscription`, skip the superseded speculative interim.
-        if (!ev.interimText.empty() && !(isDedicatedTranscribe && !ev.finalText.empty())) {
+        // If a brand-new `ACTIVITY_START` arrives while any prior interim turn was still unfinalized,
+        // seal the old pending turn first so the new turn starts cleanly.
+        if (ev.voiceActivityStart) {
+            flushPendingActivityEndIfNeeded(/*force=*/true);
+        }
+
+        std::lock_guard<std::mutex> elk(emitMu_);
+
+        // Skip speculative interim if the same frame already carries authoritative finalized `inputTranscription`.
+        if (!ev.interimText.empty() && ev.finalText.empty()) {
             const std::string clean = sanitizeCaptionTranscript(ev.interimText, /*streamingPartial=*/true);
-            bool emit = false;
-            uint64_t curTurnId = 0;
+            const uint64_t nowMs = platform::monotonicMs();
+            bool needSealPrev = false;
             {
                 std::lock_guard<std::mutex> plk(parseMu_);
+                if (!clean.empty() && activityEndPendingMs_ != 0 && hadInterimInOpenTurn_ &&
+                    isDisjointPostActivityUtterance(lastEmittedInterim_, clean)) {
+                    needSealPrev = true;
+                }
+            }
+            if (needSealPrev) flushPendingActivityEndLocked(/*force=*/true);
+
+            bool emit = false;
+            uint64_t curTurnId = 0;
+            std::string effLang;
+            {
+                std::lock_guard<std::mutex> plk(parseMu_);
+                if (serverInActivity_.load(std::memory_order_acquire)) {
+                    activityEndPendingMs_ = 0;
+                } else if (activityEndPendingMs_ != 0 && !clean.empty()) {
+                    // Trailing post-ACTIVITY_END refinement of Turn 1: refresh timer rather than disarming!
+                    activityEndPendingMs_ = nowMs;
+                }
                 if (!clean.empty() && clean != lastEmittedInterim_) {
                     if (geminiTurnId_ == 0) geminiTurnId_ = ++nextTurnId_;
                     curTurnId = geminiTurnId_;
                     lastEmittedInterim_ = clean;
+                    if (!ev.inputLanguageCode.empty()) lastInterimLangCode_ = ev.inputLanguageCode;
+                    effLang = filterRealtimeDetectedLang(
+                        !ev.inputLanguageCode.empty() ? ev.inputLanguageCode : lastInterimLangCode_, clean);
                     hadInterimInOpenTurn_ = true;
                     emit = true;
                 }
             }
-            if (!clean.empty()) lastServerRxMs_.store(platform::monotonicMs(), std::memory_order_release);
+            if (!clean.empty()) {
+                lastServerRxMs_.store(nowMs, std::memory_order_release);
+                openInterimEstTokens_.store(estimateCaptionUtf8Tokens(clean), std::memory_order_release);
+            }
             if (emit) {
-                emitTurnUpdate(CaptionTurnUpdate{ curTurnId, {}, clean, false, false, {}, isDedicatedTranscribe, ev.inputLanguageCode });
+                emitTurnUpdateLocked(CaptionTurnUpdate{
+                    curTurnId, {}, clean, /*isFinal=*/false, false, {}, /*atomicTurnRow=*/true, effLang
+                });
             }
         }
 
         if (!ev.finalText.empty()) {
-            if (isDedicatedTranscribe) {
-                std::string clean = sanitizeCaptionTranscript(ev.finalText);
-                std::string prevInterim, prevSealedNorm, prevSealedAnchor;
-                bool sealOpenInterim = false;
-                uint64_t turnId = 0;
-                {
-                    std::lock_guard<std::mutex> plk(parseMu_);
-                    turnId = (geminiTurnId_ != 0) ? geminiTurnId_ : ++nextTurnId_;
-                    geminiTurnId_ = 0;
-                    prevInterim = std::move(lastEmittedInterim_);
-                    prevSealedNorm = std::move(lastActivitySealedNorm_);
-                    prevSealedAnchor = std::move(lastActivitySealedAnchor_);
-                    sealOpenInterim = hadInterimInOpenTurn_;
-                    hadInterimInOpenTurn_ = false;
-                }
-                lastServerRxMs_.store(platform::monotonicMs(), std::memory_order_release);
-                serverFinalSeq_.fetch_add(1, std::memory_order_acq_rel);
-                if (!clean.empty() && !prevSealedNorm.empty() && !prevSealedAnchor.empty()) {
-                    const std::string cNorm = normalizeCaptionCompareKey(clean);
-                    const size_t headN = std::min<size_t>(prevSealedNorm.size(), 8u);
-                    const size_t sealedCps = countUtf8Codepoints(prevSealedNorm);
-                    if (headN > 0 && countUtf8Codepoints(cNorm) > sealedCps &&
-                        cNorm.compare(0, headN, prevSealedNorm, 0, headN) == 0 &&
-                        cNorm.find(prevSealedAnchor) != std::string::npos) {
-                        clean = sliceUncommittedTurnTail(clean, sealedCps, prevSealedAnchor);
-                    }
-                }
-                if (sealOpenInterim && !prevInterim.empty() && !clean.empty()) {
-                    const std::string pNorm = normalizeCaptionCompareKey(prevInterim);
-                    const std::string cNorm = normalizeCaptionCompareKey(clean);
-                    const size_t probe = std::min<size_t>(cNorm.size(), 8u);
-                    if (countUtf8Codepoints(pNorm) >= 20u && countUtf8Codepoints(cNorm) * 2u < countUtf8Codepoints(pNorm) &&
-                        probe > 0 && pNorm.find(cNorm.data(), 0, probe) == std::string::npos) {
-                        clean = prevInterim;
-                    }
-                }
-                if (!clean.empty() || sealOpenInterim) {
-                    emitTurnUpdate(CaptionTurnUpdate{ turnId, clean, clean, true, false, {}, true, ev.inputLanguageCode });
-                }
-            } else {
-                std::string interimToEmit;
-                std::string finalToEmit;
-                uint64_t turnId = 0;
-                {
-                    std::lock_guard<std::mutex> plk(parseMu_);
-                    if (geminiTurnId_ == 0) geminiTurnId_ = ++nextTurnId_;
-                    turnId = geminiTurnId_;
-                    if (fallbackAccum_.empty()) {
-                        fallbackAccum_ = ev.finalText;
-                    } else if (ev.finalText.size() > fallbackAccum_.size() &&
-                               ev.finalText.compare(0, fallbackAccum_.size(), fallbackAccum_) == 0) {
-                        fallbackAccum_ = ev.finalText;
-                    } else {
-                        fallbackAccum_ += ev.finalText;
-                    }
-                    fallbackLastUpdateMs_ = platform::monotonicMs();
-                    const std::string clean = sanitizeCaptionTranscript(fallbackAccum_);
-                    if (ev.inputFinished || ev.turnComplete || endsWithTerminalSentencePunct(clean)) {
-                        finalToEmit = clean;
-                        geminiTurnId_ = 0;
-                        fallbackAccum_.clear();
-                        fallbackLastUpdateMs_ = 0;
-                        lastEmittedInterim_.clear();
-                        hadInterimInOpenTurn_ = false;
-                    } else if (!clean.empty() && clean != lastEmittedInterim_) {
-                        lastEmittedInterim_ = clean;
-                        hadInterimInOpenTurn_ = true;
-                        interimToEmit = clean;
-                    }
-                }
-                if (!finalToEmit.empty()) {
-                    lastServerRxMs_.store(platform::monotonicMs(), std::memory_order_release);
-                    serverFinalSeq_.fetch_add(1, std::memory_order_acq_rel);
-                    emitTurnUpdate(CaptionTurnUpdate{ turnId, finalToEmit, finalToEmit, /*isFinal=*/true });
-                } else if (!interimToEmit.empty()) {
-                    lastServerRxMs_.store(platform::monotonicMs(), std::memory_order_release);
-                    emitTurnUpdate(CaptionTurnUpdate{ turnId, {}, interimToEmit, /*isFinal=*/false });
+            const std::string clean = sanitizeCaptionTranscript(ev.finalText, /*streamingPartial=*/false);
+            const uint64_t nowMs = platform::monotonicMs();
+            bool needSealPrev = false;
+            {
+                std::lock_guard<std::mutex> plk(parseMu_);
+                if (!clean.empty() && activityEndPendingMs_ != 0 && hadInterimInOpenTurn_ &&
+                    nowMs >= activityEndPendingMs_ + 350ULL &&
+                    isDisjointPostActivityUtterance(lastEmittedInterim_, clean)) {
+                    needSealPrev = true;
                 }
             }
-        } else if (isDedicatedTranscribe && (ev.turnComplete || ev.generationComplete || ev.inputFinished || ev.voiceActivityEnd)) {
+            if (needSealPrev) flushPendingActivityEndLocked(/*force=*/true);
+
             bool sealOpenInterim = false;
-            std::string sealedText;
+            uint64_t turnId = 0;
+            std::string lang = ev.inputLanguageCode;
+            {
+                std::lock_guard<std::mutex> plk(parseMu_);
+                if (!clean.empty() || hadInterimInOpenTurn_) {
+                    turnId = (geminiTurnId_ != 0) ? geminiTurnId_ : ++nextTurnId_;
+                }
+                geminiTurnId_ = 0;
+                if (lang.empty()) lang = lastInterimLangCode_;
+                lastEmittedInterim_.clear();
+                lastInterimLangCode_.clear();
+                sealOpenInterim = hadInterimInOpenTurn_;
+                hadInterimInOpenTurn_ = false;
+                activityEndPendingMs_ = 0;
+            }
+            lang = filterRealtimeDetectedLang(lang, clean);
+            openInterimEstTokens_.store(0, std::memory_order_release);
+            lastServerRxMs_.store(nowMs, std::memory_order_release);
+            if (!clean.empty() || sealOpenInterim) {
+                serverFinalSeq_.fetch_add(1, std::memory_order_acq_rel);
+                emitTurnUpdateLocked(CaptionTurnUpdate{
+                    turnId, clean, clean, /*isFinal=*/true, false, {}, /*atomicTurnRow=*/true, lang
+                });
+            }
+        } else if (ev.turnComplete || ev.generationComplete || ev.inputFinished) {
+            // Explicit API turn completion without a text payload -> seal open interim cleanly.
+            bool sealOpenInterim = false;
+            std::string sealedText, lang = ev.inputLanguageCode;
             uint64_t turnId = 0;
             {
                 std::lock_guard<std::mutex> plk(parseMu_);
                 turnId = geminiTurnId_;
                 geminiTurnId_ = 0;
-                sealedText = std::move(lastEmittedInterim_);
+                sealedText = sanitizeCaptionTranscript(std::move(lastEmittedInterim_), /*streamingPartial=*/false);
+                if (lang.empty()) lang = lastInterimLangCode_;
+                lastInterimLangCode_.clear();
                 sealOpenInterim = hadInterimInOpenTurn_;
                 hadInterimInOpenTurn_ = false;
-                if (ev.voiceActivityEnd && sealOpenInterim && !sealedText.empty()) {
-                    lastActivitySealedNorm_ = normalizeCaptionCompareKey(sealedText);
-                    lastActivitySealedAnchor_ = buildCommittedTurnAnchor({ CaptionCommittedLine{ sealedText, {} } });
+                activityEndPendingMs_ = 0;
+            }
+            lang = filterRealtimeDetectedLang(lang, sealedText);
+            openInterimEstTokens_.store(0, std::memory_order_release);
+            lastServerRxMs_.store(platform::monotonicMs(), std::memory_order_release);
+            if (sealOpenInterim && !sealedText.empty()) {
+                serverFinalSeq_.fetch_add(1, std::memory_order_acq_rel);
+                emitTurnUpdateLocked(CaptionTurnUpdate{
+                    turnId, sealedText, sealedText, /*isFinal=*/true, false, {}, /*atomicTurnRow=*/true, lang
+                });
+            }
+        } else if (ev.voiceActivityEnd) {
+            // Do NOT prematurely fake-seal `isFinal=true` on `ACTIVITY_END` (that caused duplicate turns
+            // whenever authoritative `inputTranscription` FINAL arrived 100-300ms later!).
+            // Instead: arm the 1200ms deferred watchdog AND emit `speakerPaused=true` (`isFinal=false`) so
+            // Stage-2 translates the settled tail at 0ms extra delay without severing `turnId`!
+            bool emitPauseHint = false;
+            std::string pausedText, lang = ev.inputLanguageCode;
+            uint64_t turnId = 0;
+            {
+                std::lock_guard<std::mutex> plk(parseMu_);
+                if (hadInterimInOpenTurn_ && !lastEmittedInterim_.empty()) {
+                    activityEndPendingMs_ = platform::monotonicMs();
+                    turnId = geminiTurnId_;
+                    pausedText = lastEmittedInterim_;
+                    if (lang.empty()) lang = lastInterimLangCode_;
+                    emitPauseHint = true;
                 }
             }
-            lastServerRxMs_.store(platform::monotonicMs(), std::memory_order_release);
-            serverFinalSeq_.fetch_add(1, std::memory_order_acq_rel);
-            if (sealOpenInterim) {
-                emitTurnUpdate(CaptionTurnUpdate{ turnId, sealedText, sealedText, true, false, {}, true, ev.inputLanguageCode });
+            lang = filterRealtimeDetectedLang(lang, pausedText);
+            if (emitPauseHint) {
+                emitTurnUpdateLocked(CaptionTurnUpdate{
+                    turnId, {}, pausedText, /*isFinal=*/false, false, {}, /*atomicTurnRow=*/true, lang, /*speakerPaused=*/true
+                });
             }
-        } else if (!isDedicatedTranscribe && (ev.turnComplete || ev.hasModelOutput)) {
-            flushFallbackAccumIfNeeded(/*force=*/true);
         }
         return;
     }
 
+    // 3. OpenAI Realtime Transcription (`gpt-live-transcribe`, `gpt-4o-mini-transcribe`)
     if (cfg_.kind == RealtimeStreamKind::OpenAiRealtimeTranscribe) {
-        OpenAiRealtimeServerEvent ev;
-        if (!parseOpenAiRealtimeServerMessage(jsonText, ev)) return;
-
-        if (ev.type == "session.updated" || ev.type == "transcription_session.updated") {
-            {
-                std::lock_guard<std::mutex> wlk(connState->mu);
-                connState->setupComplete = true;
-            }
-            connState->cv.notify_all();
-            return;
-        }
-        if (ev.type == "error") {
-            const std::string detail = ev.errorMessage.empty() ? ev.errorCode : ev.errorMessage;
-            {
-                std::lock_guard<std::mutex> wlk(connState->mu);
-                if (!connState->setupComplete) {
-                    connState->peerError = detail;
-                    connState->peerClosed = true;
-                    connState->wakeLoop.store(true, std::memory_order_release);
-                    connState->cv.notify_all();
-                    return;
-                }
-            }
-            logWarn("RealtimeCaption [OpenAI]: server error: " + detail);
-            return;
-        }
-
-        if (!connState->routingActive.load(std::memory_order_acquire)) return;
-
-        if (ev.type == "conversation.item.input_audio_transcription.delta") {
-            if (ev.delta.empty()) return;
-            std::string rawAccum;
-            bool isActiveItem = false;
-            uint64_t itemTurnId = 0;
-            {
-                std::lock_guard<std::mutex> plk(parseMu_);
-                const bool isNewItem = (openaiItemDeltas_.find(ev.itemId) == openaiItemDeltas_.end());
-                if (isNewItem && !ev.itemId.empty()) {
-                    openaiItemOrder_.push_back(ev.itemId);
-                    if (openaiItemOrder_.size() > 32) {
-                        const std::string dropId = openaiItemOrder_.front();
-                        openaiItemOrder_.pop_front();
-                        openaiItemDeltas_.erase(dropId);
-                        openaiItemTurnIds_.erase(dropId);
-                        if (activeOpenAiItemId_ == dropId) {
-                            activeOpenAiItemId_ = openaiItemOrder_.empty() ? std::string{} : openaiItemOrder_.front();
-                        }
-                    }
-                }
-                auto tit = openaiItemTurnIds_.find(ev.itemId);
-                if (tit == openaiItemTurnIds_.end()) {
-                    itemTurnId = ++nextTurnId_;
-                    openaiItemTurnIds_[ev.itemId] = itemTurnId;
-                } else {
-                    itemTurnId = tit->second;
-                }
-                if (activeOpenAiItemId_.empty() && !ev.itemId.empty()) {
-                    activeOpenAiItemId_ = ev.itemId;
-                }
-                std::string& buf = openaiItemDeltas_[ev.itemId];
-                buf += ev.delta;
-                isActiveItem = ev.itemId.empty() || (ev.itemId == activeOpenAiItemId_);
-                if (isActiveItem) {
-                    rawAccum = buf;
-                }
-            }
-            if (!isActiveItem) {
-                lastServerRxMs_.store(platform::monotonicMs(), std::memory_order_release);
-                return;
-            }
-            std::string interim = sanitizeCaptionTranscript(rawAccum, /*streamingPartial=*/true);
-            {
-                std::lock_guard<std::mutex> plk(parseMu_);
-                if (!ev.itemId.empty() && ev.itemId != activeOpenAiItemId_) {
-                    interim.clear();
-                } else if (interim == lastEmittedInterim_) {
-                    interim.clear();
-                } else if (!interim.empty()) {
-                    lastEmittedInterim_ = interim;
-                    hadInterimInOpenTurn_ = true;
-                }
-            }
-            if (!interim.empty()) {
-                lastServerRxMs_.store(platform::monotonicMs(), std::memory_order_release);
-                emitTurnUpdate(CaptionTurnUpdate{ itemTurnId, {}, interim, /*isFinal=*/false });
-            }
-            return;
-        }
-        if (ev.type == "conversation.item.input_audio_transcription.completed") {
-            std::string raw;
-            std::string nextBufferedRaw;
-            uint64_t doneTurnId = 0;
-            uint64_t nextTurnId = 0;
-            bool sealOpenInterim = false;
-            {
-                std::lock_guard<std::mutex> plk(parseMu_);
-                auto tit = openaiItemTurnIds_.find(ev.itemId);
-                doneTurnId = (tit != openaiItemTurnIds_.end()) ? tit->second : ++nextTurnId_;
-                if (tit != openaiItemTurnIds_.end()) openaiItemTurnIds_.erase(tit);
-
-                auto it = openaiItemDeltas_.find(ev.itemId);
-                raw = !ev.transcript.empty() ? ev.transcript : (it != openaiItemDeltas_.end() ? it->second : std::string{});
-                if (it != openaiItemDeltas_.end()) openaiItemDeltas_.erase(it);
-                if (!ev.itemId.empty()) {
-                    openaiItemOrder_.erase(
-                        std::remove(openaiItemOrder_.begin(), openaiItemOrder_.end(), ev.itemId),
-                        openaiItemOrder_.end());
-                }
-                if (openaiItemDeltas_.size() > 32) {
-                    openaiItemDeltas_.clear();
-                    openaiItemTurnIds_.clear();
-                    openaiItemOrder_.clear();
-                }
-                if (ev.itemId.empty() || activeOpenAiItemId_ == ev.itemId || activeOpenAiItemId_.empty()) {
-                    activeOpenAiItemId_ = openaiItemOrder_.empty() ? std::string{} : openaiItemOrder_.front();
-                }
-                lastEmittedInterim_.clear();
-                sealOpenInterim = hadInterimInOpenTurn_;
-                hadInterimInOpenTurn_ = false;
-                if (!activeOpenAiItemId_.empty()) {
-                    auto nit = openaiItemDeltas_.find(activeOpenAiItemId_);
-                    if (nit != openaiItemDeltas_.end()) {
-                        nextBufferedRaw = nit->second;
-                        auto ntit = openaiItemTurnIds_.find(activeOpenAiItemId_);
-                        nextTurnId = (ntit != openaiItemTurnIds_.end()) ? ntit->second : ++nextTurnId_;
-                        openaiItemTurnIds_[activeOpenAiItemId_] = nextTurnId;
-                    }
-                }
-            }
-            const std::string finalStr = sanitizeCaptionTranscript(std::move(raw));
-            lastServerRxMs_.store(platform::monotonicMs(), std::memory_order_release);
-            serverFinalSeq_.fetch_add(1, std::memory_order_acq_rel);
-            if (!finalStr.empty() || sealOpenInterim) {
-                emitTurnUpdate(CaptionTurnUpdate{ doneTurnId, finalStr, finalStr, /*isFinal=*/true });
-            }
-            if (!nextBufferedRaw.empty()) {
-                std::string nextInterim = sanitizeCaptionTranscript(nextBufferedRaw, /*streamingPartial=*/true);
-                if (!nextInterim.empty()) {
-                    {
-                        std::lock_guard<std::mutex> plk(parseMu_);
-                        lastEmittedInterim_ = nextInterim;
-                        hadInterimInOpenTurn_ = true;
-                    }
-                    emitTurnUpdate(CaptionTurnUpdate{ nextTurnId, {}, nextInterim, /*isFinal=*/false });
-                }
-            }
-        }
+        handleOpenAiIncomingJson(connState, jsonText);
     }
 }
 

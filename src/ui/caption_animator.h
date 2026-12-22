@@ -12,22 +12,18 @@
 namespace hoverdict {
 namespace ui {
 
-// Pure OS-neutral VSync text reveal, continuous line-break carry-over, smooth context-focus
-// dimming, and grapheme-safe backspace-and-retype auto-correction animator for Live Caption.
+// Pure OS-neutral VSync text reveal, split/merge continuity, and smooth context-focus dimming
+// for Live Caption. Uses calm single-frame in-place updates (zero mid-line backspace jitter)
+// and word-atomic reveal for spaced scripts (zero right-edge mid-word wrap bounce).
 class CaptionTextAnimator {
 public:
     struct LineState {
         std::string shown;
         std::string target;
         double budget = 0.0;
-        float pauseTimerSec = 0.0f;
-        size_t caretUtf8Byte = std::string::npos; // `npos` = end of line; byte offset in `shown` during mid-line edit
-        bool erasing = false;
-        bool retyping = false;
         bool targetDone = false;
 
         bool isAnimating() const { return shown != target; }
-        bool isCorrecting() const { return erasing || (retyping && shown != target); }
     };
 
     struct SegmentAnim {
@@ -37,65 +33,39 @@ public:
         bool isTail = true;
     };
 
-    // Continuous visual transfer when a streaming line splits/peels its trailing words onto a new
-    // segment below: moves the already-displayed words smoothly from their old glyph position
-    // into the new line's start in feed-space with zero focus jump, scroll lag, or X-jitter.
-    struct SplitCarryTransfer {
-        uint64_t fromSegId = 0;
-        uint64_t toSegId = 0;
-        size_t fromSplitUtf8Byte = 0;
-        size_t carriedUtf8Bytes = 0;
-        float progress = 0.0f;        // 0.0 -> 1.0
-        float durationSec = 0.24f;
-        bool originCaptured = false;  // Filled once by renderer from previous frame's text layout
-        bool hasFeedAnchor = false;   // True when `fromFeedY` tracks scrolling feed coordinates
-        float fromX = 0.0f;
-        float fromViewportY = 0.0f;
-        float fromFeedY = 0.0f;       // `fromViewportY + captureScrollY`
-        float carriedWidthDip = 0.0f; // Fixed width of carried prefix at split time
-
-        void resolveGlideOrigin(float targetLeftX,
-                                float targetViewportY,
-                                float viewportRightX,
-                                float currentScrollY,
-                                float fallbackContentWidthDip,
-                                float& outDrawX,
-                                float& outDrawY) const;
-    };
-
     // Independent per-track focus cursor state (Source ASR cursor & Translation cursor have
-    // separate segment anchors, fade lifecycles, breathing phases, and auto-correction flags).
+    // separate segment anchors and smooth fade lifecycles).
     struct FocusCursorState {
         uint64_t segId = 0;
         float alpha = 0.0f;
-        float pulse = 0.0f;
         float holdTimerSec = 0.0f;
         float lastDirtyAlpha = -1.0f;
-        size_t caretUtf8Byte = std::string::npos;
         bool activelyStreaming = false;
-        bool correcting = false;
     };
 
     void clear();
 
     // Synchronizes animation targets from the latest snapshot.
-    // When `snapImmediate` is true (initial show / QA finishAnimationsNow), snaps all shown text to target.
-    // Returns true if displayed `shown` text, transfers, or visible cursor position changed immediately.
-    bool syncFromSegments(const std::vector<CaptionSegment>& segments, bool snapImmediate);
+    // When `snapImmediate` is true (initial show / mode switch / QA finishAnimationsNow), snaps all shown text.
+    // Hidden tracks for `displayMode` snap silently without burning VSync frames.
+    // Returns true if displayed `shown` text or visible cursor anchor changed immediately.
+    bool syncFromSegments(const std::vector<CaptionSegment>& segments,
+                          bool snapImmediate,
+                          CaptionDisplayMode displayMode = CaptionDisplayMode::Bilingual);
 
-    // Advances all active segment animations, focus transitions & carry transfers by `dtSec`.
+    // Advances all active segment animations, focus transitions, and cursors by `dtSec`.
     // Pass `focusDimEnabled = false` when focus dimming is inactive (e.g. tallFeedMode or transparent mode)
     // so invisible focus decay never triggers redundant VSync frames.
     // Returns true if any displayed string changed (requiring a text-layout rebuild), and sets
-    // `*outVisualDirty = true` whenever any glyph, focus fade, carry glide, or visible cursor changed.
+    // `*outVisualDirty = true` whenever any glyph, focus fade, or visible cursor changed.
     bool tick(float dtSec, bool sessionLiveUnpaused, bool* outVisualDirty = nullptr, bool focusDimEnabled = true);
 
-    // Returns true if animation loop should keep running (text typing/erasing, carry glide, focus fade, or cursor).
+    // Returns true if animation loop should keep running (text reveal, focus fade, or cursor).
     bool hasActiveMotion(bool sessionLiveUnpaused, bool focusDimEnabled = true) const;
 
-    // Returns true only when continuous VSync frames are actively needed right now (typing/erasing,
-    // carry glide, focus fade, or caret alpha fade). Returns false while a live caret is resting
-    // steadily at alpha=1.0 so the VSync pacer sleeps at 0 Hz between events.
+    // Returns true only when continuous VSync frames are actively needed right now (text reveal,
+    // focus fade, or caret alpha fade). Returns false while a live caret is resting steadily at
+    // alpha=1.0 so the VSync pacer sleeps at 0 Hz between events.
     bool needsContinuousVSync(bool sessionLiveUnpaused, bool focusDimEnabled = true) const;
 
     // Returns true when speech has finished and a visible caret is waiting out its hold timer
@@ -105,10 +75,10 @@ public:
     // Immediately expires idle cursor hold timers (called by the host window's one-shot timer).
     void expireCursorHolds();
 
-    // Returns true if high-framerate visual motion (carry transfer or visible focus dimming fade) is in flight.
+    // Returns true if high-framerate visual motion (visible focus dimming fade) is in flight.
     bool hasActiveVisualTransition(bool focusDimEnabled = true) const;
 
-    // Returns true if any segment is actively typing or erasing characters right now.
+    // Returns true if any segment is actively revealing text right now.
     bool hasActiveTyping() const;
 
     // Resolves currently displayed UTF-8 text for `seg.id` (falling back to `seg.original`/`seg.translation`).
@@ -118,15 +88,8 @@ public:
     // Returns smooth `[0.0, 1.0]` focus weight (`1.0` = active primary row, `0.0` = dimmed context row).
     float segmentFocusFactor(uint64_t segId, bool isTail, bool tallFeedMode) const;
 
-    // Returns true if `segId` is currently running a backspace-and-retype auto-correction animation.
-    bool isSegmentCorrecting(uint64_t segId, bool isTranslation) const;
-
-    // Returns true if `segId`'s original or translation text is actively typing/erasing right now.
+    // Returns true if `segId`'s displayed original or translation track is actively revealing right now.
     bool isLineAnimating(uint64_t segId, bool isTranslation) const;
-
-    std::vector<SplitCarryTransfer>& activeTransfers() { return transfers_; }
-    const std::vector<SplitCarryTransfer>& activeTransfers() const { return transfers_; }
-    const SplitCarryTransfer* findTransferForTarget(uint64_t toSegId) const;
 
     const FocusCursorState& sourceCursor() const { return origCursor_; }
     const FocusCursorState& translationCursor() const { return transCursor_; }
@@ -137,10 +100,16 @@ public:
 private:
     static constexpr size_t kMaxTrackedSegments = 10;
 
+    bool origTrackLive() const {
+        return latestTailStreaming_ && latestOrigSegId_ != 0 && latestOrigSegId_ == latestTailSegId_;
+    }
+    bool transTrackLive() const {
+        return latestTailStreaming_ && latestTransSegId_ != 0 && latestTransSegId_ == latestTailSegId_;
+    }
     void refreshCursorAnchors();
 
     std::unordered_map<uint64_t, SegmentAnim> anims_;
-    std::vector<SplitCarryTransfer> transfers_;
+    CaptionDisplayMode displayMode_ = CaptionDisplayMode::Bilingual;
     uint64_t latestTailSegId_ = 0;
     uint64_t latestOrigSegId_ = 0;
     uint64_t latestTransSegId_ = 0;
@@ -207,7 +176,7 @@ struct CaptionPresentationState {
 
     // Applies incoming snapshot unless held by `hoverFrozen` (returns true when `displayedSnapshot` updated).
     // When `outImmediateVisualChange` is non-null, sets it true only if pixels need an immediate layout/frame
-    // right now (false when only future typewriter targets or streaming hold flags were queued).
+    // right now (false when only future reveal targets or streaming hold flags were queued).
     bool receiveSnapshot(const CaptionViewSnapshot& snap, bool* outImmediateVisualChange = nullptr);
 
     // Toggles hover-lookup freeze; sets `outThawedSnapshot = true` when a deferred snapshot is flushed on thaw.

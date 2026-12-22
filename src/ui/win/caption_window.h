@@ -197,9 +197,8 @@ private:
     struct SegmentVisualBlock {
         uint64_t segmentId = 0;
         bool isTail = false;
-        bool streaming = false;
         float feedTopDip = 0.0f; // Immutable feed-space Y for exact zero-jump scroll anchoring
-        float topDip = 0.0f;     // Viewport-space Y updated during renderFrame()
+        float topDip = 0.0f;     // Viewport-space Y updated during layout & renderFrame()
         float heightDip = 0.0f;
         int origLineIdx = -1;
         int transLineIdx = -1;
@@ -233,10 +232,10 @@ private:
     void applyDisplayOrDpiChange(UINT explicitDpi, const RECT* suggestedRect);
     void reassertTopmostInternal(bool forceOverlaySync);
 
-    void syncStreamTargetFromSnapshot(bool snapImmediate);
-    void capturePendingTransferOrigins();
-    bool advanceStreamReveal(float dt);
-    bool isActivelyRevealingStream() const;
+    bool isFocusDimEnabled() const {
+        return !state_.transparentMode && !chrome_.tallFeedMode;
+    }
+    void syncMeterWakeTimer();
 
     DragKind hitTestResizeGripDip(float xDip, float yDip) const;
     LPCWSTR cursorForDragKind(DragKind kind) const;
@@ -285,6 +284,7 @@ private:
     bool layoutDirty_ = false;
     bool singleFramePending_ = false;
     bool caretFadeTimerArmed_ = false;
+    bool meterWakeTimerRunning_ = false;
     std::chrono::steady_clock::time_point showTime_;
 
     ui::CaptionControlHit hoveredControl_ = ui::CaptionControlHit::None;

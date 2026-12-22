@@ -3,6 +3,13 @@
 All notable changes to HoverDict are documented here.
 This file is automatically synchronized from `changelogs/releases.json` (which powers the in-app 13-language What's New view).
 
+## v1.5.2 (2026-12-22)
+
+- Upgraded Gemini Live session rotation to usageMetadata KV-token budgets with LA-2 progressive sentence confirmation and 0ms pause release, adaptive BGM manual-VAD noise-floor tracking and rollover persistence, deferred ACTIVITY_END cross-turn protection, dual input/output pause boundaries and live hot-reload for Gemini 4 Live Translate, strict FIFO ordering and <100ms commit padding for OpenAI Realtime, and codepoint-safe BPE overlap rollback for local Qwen3-ASR
+- Added native Gemini Helium tagged-line live protocol (P, O:, T:, A:, R:, K, S) with markdown/fullwidth tolerance and partial-tag leak suppression, forward-monotonic n-gram source grounding against duplicate splits, non-atomic live split previews, unspaced-CJK cursor slicing, mixed-language CaptionLocalLines preservation, code-switch-aware BCP-47 same-language verification, and per-turn (ASR:wrong) source glossary repair
+- Hardened translation pool concurrency and session routing with process-monotonic job revisions, maxRev-guarded post-split cancellation and cache seeding, native multi-turn dialogue historyTurns across cloud and local 4B translators, single-line final draft continuity, automatic schema rebuilds on model fallback, ordered WebSocket-to-REST PCM rescue, and clean open-turn reset on transcript clear
+- Polished Live Caption animation, scrolling, and hover word lookup on Windows and macOS: sequential 1-to-N multi-line split peeling, period-smoothed and SOV-reordered merge_prev text carry, scroll-anchor fallback when rows fold, strict text/scroll freeze during hover lookup, DirectWrite overhang and UTF-16 surrogate hit-testing on Windows, and VSync-paced MacDisplayFramePacer rendering with RTL CTLine hit-testing and ghost-free carets on macOS
+
 ## v1.5.1 (2026-12-21)
 
 - Upgraded Official Gemini default model to Gemini Helium (gemini-helium) across hover lookup, Vision, word alignment, and 2-stage Live Caption with automatic seamless migration from legacy 3.6/3.8 Flash configs, streamlining the Official Gemini Live Caption model selector to Gemini Helium, Gemini 3.5 Flash-Lite, and Gemini 4 Live Translate

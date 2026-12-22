@@ -1,7 +1,10 @@
 #include "caption/realtime_caption_session.h"
 #include "ai/ai_chat_transport.h"
+#include "caption/caption_reconciler.h"
 #include "common/json_lite.h"
+#include "common/log.h"
 #include "common/utf8.h"
+#include "platform/platform.h"
 
 #include <algorithm>
 #include <unordered_set>
@@ -31,11 +34,8 @@ std::string httpOriginToWsOrigin(const std::string& endpoint, const char* defaul
     const std::string norm = ai_detail::normalizeEndpointUrl(endpoint);
     std::string origin = ai_detail::parseEndpointUrl(norm).origin;
     if (origin.empty()) origin = defaultOrigin;
-    if (origin.rfind("https://", 0) == 0) {
-        origin.replace(0, 8, "wss://");
-    } else if (origin.rfind("http://", 0) == 0) {
-        origin.replace(0, 7, "ws://");
-    }
+    if (origin.rfind("https://", 0) == 0) origin.replace(0, 8, "wss://");
+    else if (origin.rfind("http://", 0) == 0) origin.replace(0, 7, "ws://");
     return origin;
 }
 
@@ -45,8 +45,6 @@ std::string normalizeGeminiModelPath(const std::string& modelName) {
     return "models/" + m;
 }
 
-// Parses comma/semicolon-separated domain terms for Gemini Live `inputAudioTranscription.customVocabulary`
-// (officially documented up to 1,000 terms; capped conservatively here to keep setup payload compact).
 std::vector<std::string> parseGeminiCustomVocabulary(const std::string& promptHint) {
     std::vector<std::string> terms;
     if (promptHint.empty()) return terms;
@@ -75,35 +73,9 @@ std::vector<std::string> parseGeminiCustomVocabulary(const std::string& promptHi
         std::string term = trimAscii(norm.substr(pos, sep - pos));
         pos = sep + 1;
         if (term.empty() || term.size() > 64u) continue;
-        const std::string key = toLowerAscii(term);
-        if (seen.insert(key).second) {
-            terms.push_back(std::move(term));
-        }
+        if (seen.insert(toLowerAscii(term)).second) terms.push_back(std::move(term));
     }
     return terms;
-}
-
-std::vector<std::string> sanitizeGeminiLanguageCodes(const std::vector<std::string>& rawCodes) {
-    std::vector<std::string> out;
-    std::unordered_set<std::string> seen;
-    for (const auto& raw : rawCodes) {
-        if (out.size() >= 3u) break;
-        std::string code = trimAscii(raw);
-        if (code.size() < 2u || code.size() > 16u) continue;
-        bool valid = true;
-        for (unsigned char c : code) {
-            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                  (c >= '0' && c <= '9') || c == '-')) {
-                valid = false;
-                break;
-            }
-        }
-        if (!valid) continue;
-        if (seen.insert(toLowerAscii(code)).second) {
-            out.push_back(std::move(code));
-        }
-    }
-    return out;
 }
 
 std::string stripGeminiControlTokens(const std::string& raw) {
@@ -131,13 +103,31 @@ std::string stripGeminiControlTokens(const std::string& raw) {
 
 } // namespace
 
+std::vector<std::string> sanitizeGeminiLanguageCodes(const std::vector<std::string>& rawCodes) {
+    std::vector<std::string> out;
+    std::unordered_set<std::string> seen;
+    for (const auto& raw : rawCodes) {
+        if (out.size() >= 3u) break;
+        std::string code = trimAscii(raw);
+        if (code.size() < 2u || code.size() > 16u) continue;
+        bool valid = true;
+        for (unsigned char c : code) {
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '-')) {
+                valid = false;
+                break;
+            }
+        }
+        if (valid && seen.insert(toLowerAscii(code)).second) out.push_back(std::move(code));
+    }
+    return out;
+}
+
 std::string buildGeminiLiveWsUrl(const std::string& endpoint, const std::string& apiKey) {
     const std::string wsOrigin = httpOriginToWsOrigin(endpoint, "https://generativelanguage.googleapis.com");
     std::string url = wsOrigin + "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
     const std::string key = trimAscii(apiKey);
-    if (!key.empty()) {
-        url += "?key=" + urlEncodeQueryValue(key);
-    }
+    if (!key.empty()) url += "?key=" + urlEncodeQueryValue(key);
     return url;
 }
 
@@ -151,7 +141,9 @@ std::string mapTargetLanguageToBcp47(const std::string& targetLang) {
     if (raw.empty()) return "zh-Hans";
     const std::string lo = toLowerAscii(raw);
 
-    if (lo.find("traditional chinese") != std::string::npos || lo == "zh-hant" || lo == "zh-tw" || lo == "zh-hk" ||
+    // Check Traditional Chinese variants (Taiwan / Hong Kong / Hant) BEFORE generic "chinese"!
+    if (lo.find("traditional") != std::string::npos || lo.find("taiwan") != std::string::npos ||
+        lo.find("hong kong") != std::string::npos || lo == "zh-hant" || lo == "zh-tw" || lo == "zh-hk" ||
         raw.find("\xE7\xB9\x81\xE4\xBD\x93") != std::string::npos || raw.find("\xE7\xB9\x81\xE9\xAB\x94") != std::string::npos) {
         return "zh-Hant";
     }
@@ -162,6 +154,7 @@ std::string mapTargetLanguageToBcp47(const std::string& targetLang) {
     }
     struct LangMap { const char* key; const char* bcp47; };
     static constexpr LangMap kMap[] = {
+        { "malayalam", "ml" }, // Must precede "malay"!
         { "english", "en" }, { "japanese", "ja" }, { "korean", "ko" }, { "spanish", "es" },
         { "french", "fr" }, { "german", "de" }, { "russian", "ru" }, { "arabic", "ar" },
         { "portuguese", "pt" }, { "italian", "it" }, { "turkish", "tr" }, { "vietnamese", "vi" },
@@ -175,11 +168,11 @@ std::string mapTargetLanguageToBcp47(const std::string& targetLang) {
         if (lo.find(m.key) != std::string::npos) return m.bcp47;
     }
     static constexpr LangMap kEndonyms[] = {
-        { "\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E", "ja" },                 // 日本語
-        { "\xED\x95\x9C\xEA\xB5\xAD\xEC\x96\xB4", "ko" },                 // 한국어
-        { "espa\xC3\xB1ol", "es" }, { "fran\xC3\xA7" "ais", "fr" },       // español / français
+        { "\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E", "ja" },
+        { "\xED\x95\x9C\xEA\xB5\xAD\xEC\x96\xB4", "ko" },
+        { "espa\xC3\xB1ol", "es" }, { "fran\xC3\xA7" "ais", "fr" },
         { "deutsch", "de" }, { "\xD1\x80\xD1\x83\xD1\x81\xD1\x81\xD0\xBA\xD0\xB8\xD0\xB9", "ru" },
-        { "\xD8\xA7\xD9\x84\xD8\xB9\xD8\xB1\xD8\xA8\xD9\x8A\xD8\xA9", "ar" }, // العربية
+        { "\xD8\xA7\xD9\x84\xD8\xB9\xD8\xB1\xD8\xA8\xD9\x8A\xD8\xA9", "ar" },
         { "portugu\xC3\xAAs", "pt" }, { "italiano", "it" }, { "t\xC3\xBCrk\xC3\xA7" "e", "tr" },
         { "ti\xE1\xBA\xBFng vi\xE1\xBB\x87t", "vi" }, { "\xE0\xB9\x84\xE0\xB8\x97\xE0\xB8\xA2", "th" },
         { "\xE0\xA4\xB9\xE0\xA4\xBF\xE0\xA4\xA8\xE0\xA5\x8D\xE0\xA4\xA6\xE0\xA5\x80", "hi" }
@@ -187,126 +180,97 @@ std::string mapTargetLanguageToBcp47(const std::string& targetLang) {
     for (const auto& m : kEndonyms) {
         if (lo.find(m.key) != std::string::npos || raw.find(m.key) != std::string::npos) return m.bcp47;
     }
-    // Accept direct clean BCP-47 tags like "en", "ja", "pt-BR", "fr-CA"
     if (raw.size() >= 2u && raw.size() <= 10u) {
         bool ok = true;
         for (char c : raw) {
             if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-')) { ok = false; break; }
         }
-        if (ok && (raw.size() == 2u || raw.size() == 3u || raw.find('-') != std::string::npos)) {
-            return raw;
-        }
+        if (ok && (raw.size() == 2u || raw.size() == 3u || raw.find('-') != std::string::npos)) return raw;
     }
     return {};
 }
 
+bool bcp47MatchesTargetLanguage(const std::string& inLang, const std::string& targetCode) {
+    const std::string a = toLowerAscii(trimAscii(inLang));
+    const std::string b = toLowerAscii(trimAscii(targetCode));
+    if (a.empty() || b.empty()) return false;
+    auto primarySubtag = [](const std::string& s) {
+        const size_t dash = s.find('-');
+        std::string p = (dash == std::string::npos) ? s : s.substr(0, dash);
+        if (p == "cmn") p = "zh";
+        return p;
+    };
+    const std::string pa = primarySubtag(a);
+    const std::string pb = primarySubtag(b);
+    if (pa != pb) return false;
+    if (pa == "zh") {
+        auto isTrad = [](const std::string& s) {
+            return s.find("hant") != std::string::npos || s.find("-tw") != std::string::npos ||
+                   s.find("-hk") != std::string::npos || s.find("-mo") != std::string::npos;
+        };
+        auto isSimp = [](const std::string& s) {
+            return s.find("hans") != std::string::npos || s.find("-cn") != std::string::npos ||
+                   s.find("-sg") != std::string::npos;
+        };
+        // If `inLang` is script-unspecified bare `"zh"` / `"cmn"`, match only when target isn't explicitly Opposite.
+        if (!isTrad(a) && !isSimp(a)) return !isTrad(b);
+        return isTrad(a) == isTrad(b);
+    }
+    return true;
+}
+
 std::string buildGeminiLiveSetupJson(const std::string& modelName,
-                                     bool isDedicatedTranscribe,
+                                     bool /*isDedicatedTranscribe*/,
                                      bool minimalSetup,
-                                     const std::string& resumptionHandle,
+                                     const std::string& /*resumptionHandle*/,
                                      const std::string& promptHint,
                                      const std::vector<std::string>& languageCodes,
                                      bool manualActivityDetection) {
     JsonValue setup = JsonValue::object();
-    setup["model"] = normalizeGeminiModelPath(modelName);
+    setup["model"] = normalizeGeminiModelPath(modelName.empty() ? "gemini-transcribe-live-1" : modelName);
 
     JsonValue genCfg = JsonValue::object();
     JsonValue modalities = JsonValue::array();
-    modalities.push_back(isDedicatedTranscribe ? "TEXT" : "AUDIO");
+    modalities.push_back("TEXT");
     genCfg["responseModalities"] = std::move(modalities);
     setup["generationConfig"] = std::move(genCfg);
 
-    if (isDedicatedTranscribe) {
-        // Follow Google's official `live-transcribe` WebSocket setup:
-        // BCP-47 `languageCodes`, optional `customVocabulary`, and either server-side
-        // `automaticActivityDetection` (`silenceDurationMs: 1000`, `prefixPaddingMs: 150`, `END_SENSITIVITY_HIGH`)
-        // or manual activity signaling (`disabled: true` + `activityStart`/`activityEnd`) when noisy/BGM
-        // audio causes server auto-VAD to stay deaf while the ASR decoder itself still hears speech cleanly.
-        JsonValue iat = JsonValue::object();
-        JsonValue langArr = JsonValue::array();
-        if (!minimalSetup) {
-            for (const auto& code : sanitizeGeminiLanguageCodes(languageCodes)) {
-                langArr.push_back(code);
-            }
-            const auto vocab = parseGeminiCustomVocabulary(promptHint);
-            if (!vocab.empty()) {
-                JsonValue arr = JsonValue::array();
-                for (const auto& t : vocab) arr.push_back(t);
-                iat["customVocabulary"] = std::move(arr);
-            }
-        }
-        if (manualActivityDetection) {
-            JsonValue aad = JsonValue::object();
-            aad["disabled"] = true;
-            JsonValue rtCfg = JsonValue::object();
-            rtCfg["automaticActivityDetection"] = std::move(aad);
-            setup["realtimeInputConfig"] = std::move(rtCfg);
-        } else if (!minimalSetup) {
-            JsonValue aad = JsonValue::object();
-            aad["disabled"] = false;
-            aad["startOfSpeechSensitivity"] = "START_SENSITIVITY_HIGH";
-            aad["endOfSpeechSensitivity"] = "END_SENSITIVITY_HIGH";
-            aad["prefixPaddingMs"] = 150;
-            aad["silenceDurationMs"] = 1000;
-
-            JsonValue rtCfg = JsonValue::object();
-            rtCfg["automaticActivityDetection"] = std::move(aad);
-            setup["realtimeInputConfig"] = std::move(rtCfg);
-        }
-        iat["languageCodes"] = std::move(langArr);
-        setup["inputAudioTranscription"] = std::move(iat);
-    } else {
-        setup["inputAudioTranscription"] = JsonValue::object();
-
-        std::string sysTxt = "You are a silent passive speech transcriber. Listen silently and never speak or reply.";
-        const auto cleanLangs = sanitizeGeminiLanguageCodes(languageCodes);
-        if (!cleanLangs.empty()) {
-            sysTxt += " Primary spoken language hints: ";
-            for (size_t i = 0; i < cleanLangs.size(); ++i) {
-                if (i > 0) sysTxt += ", ";
-                sysTxt += cleanLangs[i];
-            }
-            sysTxt += ".";
-        }
-        const std::string cleanHint = trimAscii(truncateUtf8Bytes(trimAscii(promptHint), 480));
-        if (!cleanHint.empty()) {
-            sysTxt += " Domain vocabulary (use only when actually heard in audio): " + cleanHint;
-        }
-        JsonValue sysPart = JsonValue::object();
-        sysPart["text"] = std::move(sysTxt);
-        JsonValue sysParts = JsonValue::array();
-        sysParts.push_back(std::move(sysPart));
-        JsonValue sysInst = JsonValue::object();
-        sysInst["parts"] = std::move(sysParts);
-        setup["systemInstruction"] = std::move(sysInst);
-
-        if (!minimalSetup) {
-            // Native-audio Live Agent models support official sliding-window compression,
-            // sessionResumption, and Google's recommended 500-800ms VAD silenceDurationMs.
-            JsonValue aad = JsonValue::object();
-            aad["disabled"] = false;
-            aad["prefixPaddingMs"] = 200;
-            aad["silenceDurationMs"] = 600;
-
-            JsonValue rtCfg = JsonValue::object();
-            rtCfg["automaticActivityDetection"] = std::move(aad);
-            setup["realtimeInputConfig"] = std::move(rtCfg);
-
-            JsonValue resump = JsonValue::object();
-            if (!resumptionHandle.empty()) {
-                resump["handle"] = resumptionHandle;
-            }
-            setup["sessionResumption"] = std::move(resump);
-
-            JsonValue comp = JsonValue::object();
-            comp["slidingWindow"] = JsonValue::object();
-            setup["contextWindowCompression"] = std::move(comp);
-        } else if (!resumptionHandle.empty()) {
-            JsonValue resump = JsonValue::object();
-            resump["handle"] = resumptionHandle;
-            setup["sessionResumption"] = std::move(resump);
+    // Official `gemini-transcribe-live-1` WebSocket setup:
+    // - `inputAudioTranscription`: BCP-47 `languageCodes` (empty = auto 88-lang detection) + `customVocabulary`.
+    // - `realtimeInputConfig.automaticActivityDetection`: `silenceDurationMs: 500`, `prefixPaddingMs: 120`,
+    //   `START_SENSITIVITY_HIGH`, `END_SENSITIVITY_LOW` for snappy turn finals without chopping brief hesitations
+    //   (mid-sentence pause splits are auto-corrected semantically by Stage-2 `merge_prev`).
+    // - Manual activity mode (`disabled: true`) used only during temporary BGM auto-VAD failover.
+    JsonValue iat = JsonValue::object();
+    JsonValue langArr = JsonValue::array();
+    if (!minimalSetup) {
+        for (const auto& code : sanitizeGeminiLanguageCodes(languageCodes)) langArr.push_back(code);
+        const auto vocab = parseGeminiCustomVocabulary(promptHint);
+        if (!vocab.empty()) {
+            JsonValue arr = JsonValue::array();
+            for (const auto& t : vocab) arr.push_back(t);
+            iat["customVocabulary"] = std::move(arr);
         }
     }
+    if (manualActivityDetection) {
+        JsonValue aad = JsonValue::object();
+        aad["disabled"] = true;
+        JsonValue rtCfg = JsonValue::object();
+        rtCfg["automaticActivityDetection"] = std::move(aad);
+        setup["realtimeInputConfig"] = std::move(rtCfg);
+    } else if (!minimalSetup) {
+        JsonValue aad = JsonValue::object();
+        aad["disabled"] = false;
+        aad["startOfSpeechSensitivity"] = "START_SENSITIVITY_HIGH";
+        aad["endOfSpeechSensitivity"] = "END_SENSITIVITY_LOW";
+        aad["prefixPaddingMs"] = 120;
+        aad["silenceDurationMs"] = 500;
+        JsonValue rtCfg = JsonValue::object();
+        rtCfg["automaticActivityDetection"] = std::move(aad);
+        setup["realtimeInputConfig"] = std::move(rtCfg);
+    }
+    iat["languageCodes"] = std::move(langArr);
+    setup["inputAudioTranscription"] = std::move(iat);
 
     JsonValue root = JsonValue::object();
     root["setup"] = std::move(setup);
@@ -348,12 +312,8 @@ std::string buildGeminiLiveTranslateSetupJson(const std::string& modelName,
     if (!minimalSetup) {
         const std::string cleanGloss = trimAscii(truncateUtf8Bytes(trimAscii(glossaryHint), 960));
         if (!cleanGloss.empty()) {
-            const bool alreadyStructured =
-                cleanGloss.rfind("Context:", 0) == 0 || cleanGloss.rfind("Glossary", 0) == 0;
             JsonValue sysPart = JsonValue::object();
-            sysPart["text"] = alreadyStructured
-                ? cleanGloss
-                : ("Domain glossary (use matching official translations when heard): " + cleanGloss);
+            sysPart["text"] = cleanGloss;
             JsonValue sysParts = JsonValue::array();
             sysParts.push_back(std::move(sysPart));
             JsonValue sysInst = JsonValue::object();
@@ -361,9 +321,7 @@ std::string buildGeminiLiveTranslateSetupJson(const std::string& modelName,
             setup["systemInstruction"] = std::move(sysInst);
         }
         JsonValue resump = JsonValue::object();
-        if (!resumptionHandle.empty()) {
-            resump["handle"] = resumptionHandle;
-        }
+        if (!resumptionHandle.empty()) resump["handle"] = resumptionHandle;
         setup["sessionResumption"] = std::move(resump);
 
         JsonValue comp = JsonValue::object();
@@ -382,10 +340,7 @@ std::string buildGeminiLiveTranslateSetupJson(const std::string& modelName,
 
 std::string buildGeminiLiveAudioChunkJson(const int16_t* pcm16Mono16k, size_t sampleCount) {
     const uint8_t* raw = reinterpret_cast<const uint8_t*>(pcm16Mono16k);
-    const size_t rawBytes = sampleCount * sizeof(int16_t);
-    const std::string b64 = base64Encode(raw, rawBytes);
-    // Direct framing avoids 3 JsonValue map allocations and redundant escaping of RFC 4648 base64
-    // (10Hz hot path; byte-for-byte identical to JsonValue::dump() insertion order).
+    const std::string b64 = base64Encode(raw, sampleCount * sizeof(int16_t));
     static constexpr const char kPrefix[] = "{\"realtimeInput\":{\"audio\":{\"mimeType\":\"audio/pcm;rate=16000\",\"data\":\"";
     static constexpr const char kSuffix[] = "\"}}}";
     std::string out;
@@ -396,31 +351,31 @@ std::string buildGeminiLiveAudioChunkJson(const int16_t* pcm16Mono16k, size_t sa
     return out;
 }
 
-std::string buildGeminiLiveAudioStreamEndJson() {
-    return "{\"realtimeInput\":{\"audioStreamEnd\":true}}";
-}
+std::string buildGeminiLiveAudioStreamEndJson() { return "{\"realtimeInput\":{\"audioStreamEnd\":true}}"; }
+std::string buildGeminiLiveActivityStartJson()  { return "{\"realtimeInput\":{\"activityStart\":{}}}"; }
+std::string buildGeminiLiveActivityEndJson()    { return "{\"realtimeInput\":{\"activityEnd\":{}}}"; }
 
-std::string buildGeminiLiveActivityStartJson() {
-    return "{\"realtimeInput\":{\"activityStart\":{}}}";
-}
-
-std::string buildGeminiLiveActivityEndJson() {
-    return "{\"realtimeInput\":{\"activityEnd\":{}}}";
+uint64_t estimateCaptionUtf8Tokens(const std::string& utf8) {
+    if (utf8.empty()) return 0;
+    uint64_t asciiBytes = 0, nonAsciiCps = 0;
+    for (size_t i = 0; i < utf8.size(); ) {
+        if (static_cast<unsigned char>(utf8[i]) < 0x80u) { ++asciiBytes; ++i; }
+        else { decodeUtf8Codepoint(utf8, i); ++nonAsciiCps; }
+    }
+    return ((asciiBytes + 3ULL) / 4ULL) + nonAsciiCps;
 }
 
 bool parseGeminiLiveServerMessage(const std::string& jsonText, GeminiLiveServerEvent& out) {
     out = GeminiLiveServerEvent{};
-    // Zero-allocation fast path for 24kHz PCM audio-only `modelTurn` frames from `gemini-4-live-translate`
-    // (~99% of wire bytes, ~16KB base64 JSON per frame, empirically never mixed with transcripts).
-    if (jsonText.find("\"modelTurn\"") != std::string::npos &&
+    // Fast path for 24kHz PCM audio-only `modelTurn` frames from `gemini-4-live-translate` (~16KB each).
+    if (jsonText.size() > 1024u && jsonText.find("\"modelTurn\"") != std::string::npos &&
         jsonText.find("Transcription\"") == std::string::npos &&
-        jsonText.find("\"setupComplete\"") == std::string::npos &&
-        jsonText.find("\"goAway\"") == std::string::npos &&
-        jsonText.find("\"sessionResumptionUpdate\"") == std::string::npos &&
         jsonText.find("\"turnComplete\"") == std::string::npos &&
         jsonText.find("\"generationComplete\"") == std::string::npos &&
+        jsonText.find("\"goAway\"") == std::string::npos &&
+        jsonText.find("\"sessionResumptionUpdate\"") == std::string::npos &&
         jsonText.find("\"voiceActivity\"") == std::string::npos &&
-        jsonText.find("\"interrupted\"") == std::string::npos) {
+        jsonText.find("\"usageMetadata\"") == std::string::npos) {
         out.hasModelOutput = true;
         return true;
     }
@@ -428,37 +383,43 @@ bool parseGeminiLiveServerMessage(const std::string& jsonText, GeminiLiveServerE
     JsonValue root;
     if (!JsonValue::parse(jsonText, root) || !root.isObject()) return false;
 
-    if (root.has("setupComplete")) {
-        out.isSetupComplete = true;
-    }
+    if (root.has("setupComplete")) out.isSetupComplete = true;
     if (root.has("goAway") && root.get("goAway").isObject()) {
         out.isGoAway = true;
         out.goAwayTimeLeft = root.get("goAway").get("timeLeft").asString();
     }
     if (root.has("sessionResumptionUpdate") && root.get("sessionResumptionUpdate").isObject()) {
         const auto& sru = root.get("sessionResumptionUpdate");
+        out.hasResumptionUpdate = true;
         out.resumptionHandle = sru.get("newHandle").asString();
         out.resumptionValid = sru.get("resumable").asBool(!out.resumptionHandle.empty());
     }
     if (root.has("voiceActivity") && root.get("voiceActivity").isObject()) {
         const auto& va = root.get("voiceActivity");
         const std::string vaType = !va.get("voiceActivityType").asString().empty()
-            ? va.get("voiceActivityType").asString()
-            : va.get("type").asString();
+            ? va.get("voiceActivityType").asString() : va.get("type").asString();
         if (vaType == "ACTIVITY_START") out.voiceActivityStart = true;
         else if (vaType == "ACTIVITY_END") out.voiceActivityEnd = true;
+    }
+    if (root.has("usageMetadata") && root.get("usageMetadata").isObject()) {
+        const auto& um = root.get("usageMetadata");
+        const int64_t pTok = um.get("promptTokenCount").asInt(0);
+        const int64_t rTok = um.has("responseTokenCount")
+            ? um.get("responseTokenCount").asInt(0) : um.get("candidatesTokenCount").asInt(0);
+        const int64_t tTok = um.get("totalTokenCount").asInt(0);
+        out.usagePromptTokens = static_cast<uint32_t>(std::max<int64_t>(0, pTok));
+        out.usageTotalTokens = (tTok > 0)
+            ? static_cast<uint32_t>(tTok)
+            : (out.usagePromptTokens + static_cast<uint32_t>(std::max<int64_t>(0, rTok)));
     }
     if (root.has("serverContent") && root.get("serverContent").isObject()) {
         const auto& sc = root.get("serverContent");
         out.turnComplete = sc.get("turnComplete").asBool(false);
         out.generationComplete = sc.get("generationComplete").asBool(false);
-        out.interrupted = sc.get("interrupted").asBool(false);
-        if (sc.has("modelTurn") && sc.get("modelTurn").isObject()) {
-            out.hasModelOutput = true;
-        }
+        if (sc.has("modelTurn") && sc.get("modelTurn").isObject()) out.hasModelOutput = true;
         if (sc.has("interimInputTranscription") && sc.get("interimInputTranscription").isObject()) {
             const auto& iit = sc.get("interimInputTranscription");
-            out.interimText = iit.get("text").asString();
+            out.interimText = stripGeminiControlTokens(iit.get("text").asString());
             const std::string ilc = iit.get("languageCode").asString();
             if (!ilc.empty()) out.inputLanguageCode = ilc;
         }
@@ -466,14 +427,14 @@ bool parseGeminiLiveServerMessage(const std::string& jsonText, GeminiLiveServerE
             const auto& it = sc.get("inputTranscription");
             out.hasInputTransObj = true;
             out.finalText = stripGeminiControlTokens(it.get("text").asString());
-            out.inputLanguageCode = it.get("languageCode").asString();
+            const std::string flc = it.get("languageCode").asString();
+            if (!flc.empty()) out.inputLanguageCode = flc;
             out.inputFinished = it.get("finished").asBool(false);
         }
         if (sc.has("outputTranscription") && sc.get("outputTranscription").isObject()) {
             const auto& ot = sc.get("outputTranscription");
             out.hasOutputTransObj = true;
             out.outputTransText = stripGeminiControlTokens(ot.get("text").asString());
-            out.outputLanguageCode = ot.get("languageCode").asString();
             out.outputFinished = ot.get("finished").asBool(false);
         }
     }
@@ -489,10 +450,8 @@ std::string buildOpenAiRealtimeSetupJson(const std::string& modelName,
 
     JsonValue trans = JsonValue::object();
     trans["model"] = modelName.empty() ? "gpt-live-transcribe" : modelName;
-    const std::string cleanHint = trimAscii(truncateUtf8Bytes(trimAscii(promptHint), 220));
-    if (!cleanHint.empty()) {
-        trans["prompt"] = cleanHint;
-    }
+    const std::string cleanHint = trimAscii(truncateUtf8Bytes(trimAscii(promptHint), 600));
+    if (!cleanHint.empty()) trans["prompt"] = cleanHint;
 
     JsonValue input = JsonValue::object();
     input["format"] = std::move(fmt);
@@ -502,7 +461,7 @@ std::string buildOpenAiRealtimeSetupJson(const std::string& modelName,
         vad["type"] = "server_vad";
         vad["threshold"] = 0.5;
         vad["prefix_padding_ms"] = 250;
-        vad["silence_duration_ms"] = 360;
+        vad["silence_duration_ms"] = 500;
         input["turn_detection"] = std::move(vad);
     } else {
         input["turn_detection"] = JsonValue(nullptr);
@@ -523,8 +482,7 @@ std::string buildOpenAiRealtimeSetupJson(const std::string& modelName,
 
 std::string buildOpenAiRealtimeAudioAppendJson(const int16_t* pcm16Mono24k, size_t sampleCount) {
     const uint8_t* raw = reinterpret_cast<const uint8_t*>(pcm16Mono24k);
-    const size_t rawBytes = sampleCount * sizeof(int16_t);
-    const std::string b64 = base64Encode(raw, rawBytes);
+    const std::string b64 = base64Encode(raw, sampleCount * sizeof(int16_t));
     static constexpr const char kPrefix[] = "{\"type\":\"input_audio_buffer.append\",\"audio\":\"";
     static constexpr const char kSuffix[] = "\"}";
     std::string out;
@@ -535,9 +493,7 @@ std::string buildOpenAiRealtimeAudioAppendJson(const int16_t* pcm16Mono24k, size
     return out;
 }
 
-std::string buildOpenAiRealtimeAudioCommitJson() {
-    return "{\"type\":\"input_audio_buffer.commit\"}";
-}
+std::string buildOpenAiRealtimeAudioCommitJson() { return "{\"type\":\"input_audio_buffer.commit\"}"; }
 
 bool parseOpenAiRealtimeServerMessage(const std::string& jsonText, OpenAiRealtimeServerEvent& out) {
     out = OpenAiRealtimeServerEvent{};
@@ -550,7 +506,8 @@ bool parseOpenAiRealtimeServerMessage(const std::string& jsonText, OpenAiRealtim
         out.delta = root.get("delta").asString();
     } else if (out.type == "conversation.item.input_audio_transcription.completed") {
         out.transcript = root.get("transcript").asString();
-    } else if (out.type == "error" && root.get("error").isObject()) {
+    } else if ((out.type == "error" || out.type == "conversation.item.input_audio_transcription.failed") &&
+               root.get("error").isObject()) {
         const auto& e = root.get("error");
         out.errorMessage = e.get("message").asString();
         out.errorCode = e.get("code").asString();
@@ -563,11 +520,7 @@ void Upsampler16kTo24k::process(const int16_t* in16k, size_t count, std::vector<
     if (!in16k || count == 0) return;
 
     auto emitPair = [&](int16_t s0, int16_t s1) {
-        if (!hasPrev) {
-            prevSample = s0;
-            hasPrev = true;
-        }
-        // Exact uniform 2/3-sample spacing at t = -1/3, +1/3, +1.0 (zero phase drift, 100% causal!)
+        if (!hasPrev) { prevSample = s0; hasPrev = true; }
         const int32_t y0 = (static_cast<int32_t>(prevSample) + 2 * static_cast<int32_t>(s0) + 1) / 3;
         const int32_t y1 = (2 * static_cast<int32_t>(s0) + static_cast<int32_t>(s1) + 1) / 3;
         out24k.push_back(static_cast<int16_t>(std::clamp<int32_t>(y0, -32768, 32767)));
@@ -578,19 +531,9 @@ void Upsampler16kTo24k::process(const int16_t* in16k, size_t count, std::vector<
 
     out24k.reserve(((count + (hasPendingOdd ? 1u : 0u)) / 2u) * 3u);
     size_t idx = 0;
-    if (hasPendingOdd) {
-        emitPair(pendingOdd, in16k[0]);
-        hasPendingOdd = false;
-        idx = 1;
-    }
-    while (idx + 1 < count) {
-        emitPair(in16k[idx], in16k[idx + 1]);
-        idx += 2;
-    }
-    if (idx < count) {
-        pendingOdd = in16k[idx];
-        hasPendingOdd = true;
-    }
+    if (hasPendingOdd) { emitPair(pendingOdd, in16k[0]); hasPendingOdd = false; idx = 1; }
+    while (idx + 1 < count) { emitPair(in16k[idx], in16k[idx + 1]); idx += 2; }
+    if (idx < count) { pendingOdd = in16k[idx]; hasPendingOdd = true; }
 }
 
 void Upsampler16kTo24k::flushTail(std::vector<int16_t>& out24k) {
@@ -601,6 +544,326 @@ void Upsampler16kTo24k::flushTail(std::vector<int16_t>& out24k) {
         process(pair, 2, out24k);
     }
     reset();
+}
+
+void RealtimeCaptionSession::flushOpenAiPendingItems(bool force) {
+    std::lock_guard<std::mutex> elk(emitMu_);
+    std::vector<CaptionTurnUpdate> toEmit;
+    uint32_t finalsCount = 0;
+    {
+        std::lock_guard<std::mutex> plk(parseMu_);
+        if (openaiCompleted_.empty() && (!force || !hadInterimInOpenTurn_)) return;
+        const uint64_t now = platform::monotonicMs();
+        if (!force && (activeOpenAiItemRxMs_ == 0 || now < activeOpenAiItemRxMs_ + 2500ULL)) return;
+
+        while (!openaiItemOrder_.empty()) {
+            const std::string headId = openaiItemOrder_.front();
+            auto cit = openaiCompleted_.find(headId);
+            if (cit != openaiCompleted_.end()) {
+                auto tit = openaiItemTurnIds_.find(headId);
+                const uint64_t tid = (tit != openaiItemTurnIds_.end()) ? tit->second : ++nextTurnId_;
+                if (tit != openaiItemTurnIds_.end()) openaiItemTurnIds_.erase(tit);
+                const std::string text = std::move(cit->second);
+                openaiCompleted_.erase(cit);
+                openaiItemDeltas_.erase(headId);
+                openaiItemOrder_.pop_front();
+                if (activeOpenAiItemId_ == headId) {
+                    lastEmittedInterim_.clear();
+                    hadInterimInOpenTurn_ = false;
+                }
+                if (!text.empty()) {
+                    toEmit.push_back(CaptionTurnUpdate{ tid, text, text, /*isFinal=*/true });
+                    ++finalsCount;
+                }
+            } else if (force || !openaiCompleted_.empty()) {
+                auto dit = openaiItemDeltas_.find(headId);
+                const std::string text = (dit != openaiItemDeltas_.end())
+                    ? sanitizeCaptionTranscript(dit->second, /*streamingPartial=*/false) : std::string{};
+                auto tit = openaiItemTurnIds_.find(headId);
+                const uint64_t tid = (tit != openaiItemTurnIds_.end()) ? tit->second : ++nextTurnId_;
+                if (tit != openaiItemTurnIds_.end()) openaiItemTurnIds_.erase(tit);
+                if (dit != openaiItemDeltas_.end()) openaiItemDeltas_.erase(dit);
+                openaiItemOrder_.pop_front();
+                lastEmittedInterim_.clear();
+                hadInterimInOpenTurn_ = false;
+                if (!text.empty()) {
+                    toEmit.push_back(CaptionTurnUpdate{ tid, text, text, /*isFinal=*/true });
+                    ++finalsCount;
+                }
+            } else {
+                break;
+            }
+        }
+        activeOpenAiItemId_ = openaiItemOrder_.empty() ? std::string{} : openaiItemOrder_.front();
+        activeOpenAiItemRxMs_ = activeOpenAiItemId_.empty() ? 0 : now;
+        if (!force && !activeOpenAiItemId_.empty()) {
+            auto nit = openaiItemDeltas_.find(activeOpenAiItemId_);
+            if (nit != openaiItemDeltas_.end()) {
+                const std::string nextInt = sanitizeCaptionTranscript(nit->second, /*streamingPartial=*/true);
+                if (!nextInt.empty()) {
+                    auto ntit = openaiItemTurnIds_.find(activeOpenAiItemId_);
+                    const uint64_t ntid = (ntit != openaiItemTurnIds_.end())
+                        ? ntit->second : (openaiItemTurnIds_[activeOpenAiItemId_] = ++nextTurnId_);
+                    lastEmittedInterim_ = nextInt;
+                    hadInterimInOpenTurn_ = true;
+                    toEmit.push_back(CaptionTurnUpdate{ ntid, {}, nextInt, /*isFinal=*/false });
+                }
+            }
+        }
+    }
+    if (finalsCount > 0) serverFinalSeq_.fetch_add(finalsCount, std::memory_order_acq_rel);
+    for (const auto& u : toEmit) emitTurnUpdateLocked(u);
+}
+
+void RealtimeCaptionSession::handleOpenAiIncomingJson(const std::shared_ptr<WsConnState>& connState,
+                                                      const std::string& jsonText) {
+    OpenAiRealtimeServerEvent ev;
+    if (!parseOpenAiRealtimeServerMessage(jsonText, ev)) return;
+
+    if (ev.type == "session.updated" || ev.type == "transcription_session.updated") {
+        { std::lock_guard<std::mutex> wlk(connState->mu); connState->setupComplete = true; }
+        connState->cv.notify_all();
+        return;
+    }
+    if (ev.type == "error") {
+        const std::string detail = ev.errorMessage.empty() ? ev.errorCode : ev.errorMessage;
+        {
+            std::lock_guard<std::mutex> wlk(connState->mu);
+            if (!connState->setupComplete) {
+                connState->peerError = detail;
+                connState->peerClosed = true;
+                connState->wakeLoop.store(true, std::memory_order_release);
+                connState->cv.notify_all();
+                return;
+            }
+        }
+        logWarn("RealtimeCaption [OpenAI]: server error: " + detail);
+        return;
+    }
+    if (!connState->routingActive.load(std::memory_order_acquire)) return;
+
+    const uint64_t nowMs = platform::monotonicMs();
+    if (ev.type == "input_audio_buffer.speech_started") {
+        oaiServerInSpeech_.store(true, std::memory_order_release);
+        lastServerRxMs_.store(nowMs, std::memory_order_release);
+        return;
+    }
+    if (ev.type == "input_audio_buffer.speech_stopped" ||
+        ev.type == "input_audio_buffer.committed") {
+        if (ev.type == "input_audio_buffer.committed") {
+            oaiServerInSpeech_.store(false, std::memory_order_release);
+            if (!ev.itemId.empty()) {
+                std::lock_guard<std::mutex> plk(parseMu_);
+                if (std::find(openaiItemOrder_.begin(), openaiItemOrder_.end(), ev.itemId) == openaiItemOrder_.end() &&
+                    openaiCompleted_.find(ev.itemId) == openaiCompleted_.end()) {
+                    openaiItemOrder_.push_back(ev.itemId);
+                    if (openaiItemTurnIds_.find(ev.itemId) == openaiItemTurnIds_.end()) {
+                        openaiItemTurnIds_[ev.itemId] = ++nextTurnId_;
+                    }
+                    if (activeOpenAiItemId_.empty()) {
+                        activeOpenAiItemId_ = ev.itemId;
+                        activeOpenAiItemRxMs_ = nowMs;
+                    }
+                }
+            }
+        }
+        lastServerRxMs_.store(nowMs, std::memory_order_release);
+        return;
+    }
+
+    std::lock_guard<std::mutex> elk(emitMu_);
+
+    auto drainReadyOpenAiLocked = [&](std::vector<CaptionTurnUpdate>& outVec, uint32_t& outFinals) {
+        while (!activeOpenAiItemId_.empty()) {
+            auto cit = openaiCompleted_.find(activeOpenAiItemId_);
+            if (cit == openaiCompleted_.end()) break;
+            const std::string doneId = activeOpenAiItemId_;
+            auto tit = openaiItemTurnIds_.find(doneId);
+            const uint64_t tid = (tit != openaiItemTurnIds_.end()) ? tit->second : ++nextTurnId_;
+            if (tit != openaiItemTurnIds_.end()) openaiItemTurnIds_.erase(tit);
+            const std::string txt = std::move(cit->second);
+            openaiCompleted_.erase(cit);
+            openaiItemDeltas_.erase(doneId);
+            openaiItemOrder_.erase(std::remove(openaiItemOrder_.begin(), openaiItemOrder_.end(), doneId),
+                                   openaiItemOrder_.end());
+            activeOpenAiItemId_ = openaiItemOrder_.empty() ? std::string{} : openaiItemOrder_.front();
+            lastEmittedInterim_.clear();
+            hadInterimInOpenTurn_ = false;
+            if (!txt.empty()) {
+                outVec.push_back(CaptionTurnUpdate{ tid, txt, txt, /*isFinal=*/true });
+                ++outFinals;
+            }
+        }
+        activeOpenAiItemRxMs_ = activeOpenAiItemId_.empty() ? 0 : nowMs;
+        if (!activeOpenAiItemId_.empty()) {
+            auto nit = openaiItemDeltas_.find(activeOpenAiItemId_);
+            if (nit != openaiItemDeltas_.end()) {
+                const std::string nextBuffered = sanitizeCaptionTranscript(nit->second, /*streamingPartial=*/true);
+                if (!nextBuffered.empty()) {
+                    auto ntit = openaiItemTurnIds_.find(activeOpenAiItemId_);
+                    const uint64_t nextTid = (ntit != openaiItemTurnIds_.end())
+                        ? ntit->second : (openaiItemTurnIds_[activeOpenAiItemId_] = ++nextTurnId_);
+                    lastEmittedInterim_ = nextBuffered;
+                    hadInterimInOpenTurn_ = true;
+                    outVec.push_back(CaptionTurnUpdate{ nextTid, {}, nextBuffered, /*isFinal=*/false });
+                }
+            }
+        }
+    };
+
+    if (ev.type == "conversation.item.input_audio_transcription.failed") {
+        logWarn("RealtimeCaption [OpenAI]: item transcription failed (" + ev.itemId + "): " +
+                (ev.errorMessage.empty() ? ev.errorCode : ev.errorMessage));
+        std::vector<CaptionTurnUpdate> toEmit;
+        uint32_t finalsCount = 0;
+        {
+            std::lock_guard<std::mutex> plk(parseMu_);
+            openaiItemDeltas_.erase(ev.itemId);
+            openaiItemTurnIds_.erase(ev.itemId);
+            openaiCompleted_.erase(ev.itemId);
+            if (!ev.itemId.empty()) {
+                openaiItemOrder_.erase(std::remove(openaiItemOrder_.begin(), openaiItemOrder_.end(), ev.itemId),
+                                       openaiItemOrder_.end());
+            }
+            if (activeOpenAiItemId_ == ev.itemId) {
+                activeOpenAiItemId_ = openaiItemOrder_.empty() ? std::string{} : openaiItemOrder_.front();
+                lastEmittedInterim_.clear();
+                hadInterimInOpenTurn_ = false;
+                drainReadyOpenAiLocked(toEmit, finalsCount);
+            }
+        }
+        if (finalsCount > 0) serverFinalSeq_.fetch_add(finalsCount, std::memory_order_acq_rel);
+        for (const auto& u : toEmit) emitTurnUpdateLocked(u);
+        return;
+    }
+
+    if (ev.type == "conversation.item.input_audio_transcription.delta") {
+        if (ev.delta.empty()) return;
+        std::string interim;
+        uint64_t itemTurnId = 0;
+        {
+            std::lock_guard<std::mutex> plk(parseMu_);
+            if (!ev.itemId.empty() &&
+                std::find(openaiItemOrder_.begin(), openaiItemOrder_.end(), ev.itemId) == openaiItemOrder_.end()) {
+                openaiItemOrder_.push_back(ev.itemId);
+                if (openaiItemOrder_.size() > 32) {
+                    const std::string dropId = openaiItemOrder_.front();
+                    openaiItemOrder_.pop_front();
+                    openaiItemDeltas_.erase(dropId);
+                    openaiItemTurnIds_.erase(dropId);
+                    openaiCompleted_.erase(dropId);
+                    if (activeOpenAiItemId_ == dropId) {
+                        activeOpenAiItemId_ = openaiItemOrder_.empty() ? std::string{} : openaiItemOrder_.front();
+                        activeOpenAiItemRxMs_ = activeOpenAiItemId_.empty() ? 0 : nowMs;
+                    }
+                }
+            }
+            auto tit = openaiItemTurnIds_.find(ev.itemId);
+            itemTurnId = (tit != openaiItemTurnIds_.end()) ? tit->second : (openaiItemTurnIds_[ev.itemId] = ++nextTurnId_);
+            if (activeOpenAiItemId_.empty() && !ev.itemId.empty()) {
+                activeOpenAiItemId_ = ev.itemId;
+                activeOpenAiItemRxMs_ = nowMs;
+            }
+            std::string& buf = openaiItemDeltas_[ev.itemId];
+            buf += ev.delta;
+            if (ev.itemId.empty() || ev.itemId == activeOpenAiItemId_) {
+                activeOpenAiItemRxMs_ = nowMs;
+                const std::string clean = sanitizeCaptionTranscript(buf, /*streamingPartial=*/true);
+                if (!clean.empty() && clean != lastEmittedInterim_) {
+                    lastEmittedInterim_ = clean;
+                    hadInterimInOpenTurn_ = true;
+                    interim = clean;
+                }
+            }
+        }
+        lastServerRxMs_.store(nowMs, std::memory_order_release);
+        if (!interim.empty()) {
+            emitTurnUpdateLocked(CaptionTurnUpdate{ itemTurnId, {}, interim, /*isFinal=*/false });
+        }
+        return;
+    }
+
+    if (ev.type == "conversation.item.input_audio_transcription.completed") {
+        std::vector<CaptionTurnUpdate> toEmit;
+        uint32_t finalsCount = 0;
+        {
+            std::lock_guard<std::mutex> plk(parseMu_);
+            auto it = openaiItemDeltas_.find(ev.itemId);
+            const std::string rawFinal = !ev.transcript.empty()
+                ? ev.transcript : (it != openaiItemDeltas_.end() ? it->second : std::string{});
+            const std::string finalStr = sanitizeCaptionTranscript(rawFinal, /*streamingPartial=*/false);
+
+            if (!ev.itemId.empty() && !activeOpenAiItemId_.empty() && ev.itemId != activeOpenAiItemId_ &&
+                (activeOpenAiItemRxMs_ == 0 || nowMs < activeOpenAiItemRxMs_ + 2500ULL)) {
+                if (std::find(openaiItemOrder_.begin(), openaiItemOrder_.end(), ev.itemId) == openaiItemOrder_.end()) {
+                    openaiItemOrder_.push_back(ev.itemId);
+                }
+                if (openaiItemTurnIds_.find(ev.itemId) == openaiItemTurnIds_.end()) {
+                    openaiItemTurnIds_[ev.itemId] = ++nextTurnId_;
+                }
+                openaiCompleted_[ev.itemId] = finalStr;
+                if (it != openaiItemDeltas_.end()) openaiItemDeltas_.erase(it);
+            } else if (!ev.itemId.empty() && !activeOpenAiItemId_.empty() && ev.itemId != activeOpenAiItemId_) {
+                // Stale head item hung >= 2500ms: evict head first, buffer `ev.itemId`, then drain FIFO
+                // so any earlier buffered item (`it2`) still emits before `ev.itemId` (`it3`)!
+                const std::string staleId = activeOpenAiItemId_;
+                auto sdit = openaiItemDeltas_.find(staleId);
+                const std::string staleTxt = (sdit != openaiItemDeltas_.end())
+                    ? sanitizeCaptionTranscript(sdit->second, /*streamingPartial=*/false) : std::string{};
+                auto stit = openaiItemTurnIds_.find(staleId);
+                const uint64_t stid = (stit != openaiItemTurnIds_.end()) ? stit->second : ++nextTurnId_;
+                if (stit != openaiItemTurnIds_.end()) openaiItemTurnIds_.erase(stit);
+                if (sdit != openaiItemDeltas_.end()) openaiItemDeltas_.erase(sdit);
+                openaiCompleted_.erase(staleId);
+                openaiItemOrder_.erase(std::remove(openaiItemOrder_.begin(), openaiItemOrder_.end(), staleId),
+                                       openaiItemOrder_.end());
+                if (!staleTxt.empty() || hadInterimInOpenTurn_) {
+                    toEmit.push_back(CaptionTurnUpdate{ stid, staleTxt, staleTxt, /*isFinal=*/true });
+                    ++finalsCount;
+                }
+                if (std::find(openaiItemOrder_.begin(), openaiItemOrder_.end(), ev.itemId) == openaiItemOrder_.end()) {
+                    openaiItemOrder_.push_back(ev.itemId);
+                }
+                if (openaiItemTurnIds_.find(ev.itemId) == openaiItemTurnIds_.end()) {
+                    openaiItemTurnIds_[ev.itemId] = ++nextTurnId_;
+                }
+                openaiCompleted_[ev.itemId] = finalStr;
+                if (it != openaiItemDeltas_.end()) openaiItemDeltas_.erase(it);
+                activeOpenAiItemId_ = openaiItemOrder_.empty() ? std::string{} : openaiItemOrder_.front();
+                activeOpenAiItemRxMs_ = nowMs;
+                lastEmittedInterim_.clear();
+                hadInterimInOpenTurn_ = false;
+                drainReadyOpenAiLocked(toEmit, finalsCount);
+            } else {
+                auto tit = openaiItemTurnIds_.find(ev.itemId);
+                const uint64_t doneTurnId = (tit != openaiItemTurnIds_.end()) ? tit->second : ++nextTurnId_;
+                if (tit != openaiItemTurnIds_.end()) openaiItemTurnIds_.erase(tit);
+                if (it != openaiItemDeltas_.end()) openaiItemDeltas_.erase(it);
+                if (!ev.itemId.empty()) {
+                    openaiItemOrder_.erase(std::remove(openaiItemOrder_.begin(), openaiItemOrder_.end(), ev.itemId),
+                                           openaiItemOrder_.end());
+                }
+                if (openaiItemDeltas_.size() > 32) {
+                    openaiItemDeltas_.clear();
+                    openaiItemTurnIds_.clear();
+                    openaiCompleted_.clear();
+                    openaiItemOrder_.clear();
+                }
+                const bool sealOpenInterim = (ev.itemId.empty() || activeOpenAiItemId_ == ev.itemId) && hadInterimInOpenTurn_;
+                activeOpenAiItemId_ = openaiItemOrder_.empty() ? std::string{} : openaiItemOrder_.front();
+                lastEmittedInterim_.clear();
+                hadInterimInOpenTurn_ = false;
+                if (!finalStr.empty() || sealOpenInterim) {
+                    toEmit.push_back(CaptionTurnUpdate{ doneTurnId, finalStr, finalStr, /*isFinal=*/true });
+                    ++finalsCount;
+                }
+                drainReadyOpenAiLocked(toEmit, finalsCount);
+            }
+        }
+        lastServerRxMs_.store(nowMs, std::memory_order_release);
+        if (finalsCount > 0) serverFinalSeq_.fetch_add(finalsCount, std::memory_order_acq_rel);
+        for (const auto& u : toEmit) emitTurnUpdateLocked(u);
+    }
 }
 
 } // namespace hoverdict

@@ -4,18 +4,15 @@
 
 namespace hoverdict {
 
-// Converts inline/display LaTeX math (e.g. $\pi r^2$, \frac{\pi}{\sqrt{12}}, x_i, 10^{-3})
-// and Markdown formatting (**bold**, *italic*, `code`, ~~strike~~, [label](url), # headings)
-// into clean plain Unicode subtitle text while safely preserving normal currency ($100, $5 to $10),
-// snake_case identifiers, Windows file paths, and spaced arithmetic (2 * 3).
-// When `streamingPartial` is true, incomplete trailing LaTeX/Markdown delimiters (e.g. trailing `$`,
-// `$\p`, `**`, or `` ` ``) are cleanly suppressed so raw markup never flickers mid-stream.
+// Strips lightweight inline Markdown formatting (**bold**, __bold__, `code`, ~~strike~~, [label](url))
+// into plain subtitle text while preserving normal currency ($100), shell/code variables ($foo),
+// file paths (\to\file), headings/numbers (# 1, > 50%), and math symbols (C* algebra).
+// When `streamingPartial` is true, unclosed trailing Markdown delimiters (`**`, `` ` ``, `~~`) are
+// cleanly suppressed so raw markup never flickers mid-stream.
 std::string normalizeCaptionRichText(const std::string& raw, bool streamingPartial = false);
 
-// Deterministically applies high-confidence phonetic ASR-trap repairs recorded by the background
-// context reasoner in structured glossary format (`canonical(ASR:misheard)=translation`).
-// Respects strict ASCII word boundaries for Latin terms and leading-word boundaries for Hangul/CJK
-// so unrelated words are never corrupted. Returns `text` unchanged in O(1) when no `(ASR:...)` traps exist.
+// Applies boundary-safe glossary `(ASR:wrong)` homophone repairs (`canonical(ASR:wrong1/wrong2)=trans`)
+// to source transcripts so OriginalOnly, native-same-lang, and single-line translations show clean terms.
 std::string applyGlossaryAsrTrapRepairs(const std::string& text, const std::string& glossary);
 
 } // namespace hoverdict

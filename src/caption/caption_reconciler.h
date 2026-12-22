@@ -13,11 +13,11 @@
 namespace hoverdict {
 
 struct ParsedCaptionTurn {
-    std::string revisePrevOrig;
     std::string original;
     std::string translation;
     bool sawStructuredTag = false;
-    bool explicitlyEmpty = false; // e.g. "[SILENCE]" / empty O: on non-speech noise
+    bool explicitSameLanguage = false; // True only when T: explicitly marked [SAME]/empty in translating mode
+    bool explicitlyEmpty = false;      // e.g. "[SILENCE]" / empty O: on non-speech noise
 };
 
 struct PreparedCaptionTurn {
@@ -37,10 +37,11 @@ struct RealtimeSegmentAction {
     bool isFinal = false;
     bool cancelOnly = false;
     bool forceSpeculative = false;
+    bool suppressMergePrev = false;
 };
 
 // Cleans raw ASR / Audio-LLM transcript or translation output: strips <think>...</think>,
-// Qwen3-ASR "language <Name>" preamble, rich-text LaTeX/Markdown, and non-speech hallucination markers.
+// basic Markdown formatting, spurious CJK BPE spaces, and explicit non-speech acoustic tags.
 // When `preserveNewlines` is true, explicit model-emitted `\n` line breaks are preserved cleanly.
 std::string sanitizeCaptionTranscript(std::string raw,
                                       bool streamingPartial = false,
@@ -57,12 +58,12 @@ ParsedCaptionTurn reconcileExtendedSentenceTurn(const std::string& prevOrig,
                                                 const ParsedCaptionTurn& incoming,
                                                 bool isFinal);
 
-// Rejects physically impossible speech rates and degenerate Latin/CJK repetition loops on short noise clips.
+// Rejects physically impossible speech rates and degenerate repetition loops on short noise clips.
 bool isPlausibleSpeechForAudioDuration(const std::string& candidateOrig,
                                        const std::string& priorPrefixOrig,
                                        double clipDurationSec);
 
-// Parses incremental or complete `R: / O: / T:` line-protocol output from streaming SSE deltas.
+// Parses incremental or complete `O: / T:` line-protocol output from streaming SSE deltas.
 ParsedCaptionTurn parseCaptionProtocolText(const std::string& rawAcc,
                                            CaptionDisplayMode mode,
                                            bool streamingPartial = false);
@@ -103,11 +104,6 @@ public:
                                     bool stillStreaming,
                                     uint64_t nowMs);
 
-    void setSegmentOriginalDraft(uint64_t segId,
-                                 const std::string& origDraft,
-                                 bool stillStreaming,
-                                 uint64_t nowMs);
-
     void finalizeSegment(uint64_t segId,
                          const ParsedCaptionTurn& finalParsed,
                          uint64_t nowMs,
@@ -130,13 +126,11 @@ public:
     bool applyRealtimeInterim(const std::string& rawInterim,
                               uint64_t nowMs,
                               bool expectTranslation,
-                              std::vector<RealtimeSegmentAction>& outActions,
-                              const std::string& glossary = {});
+                              std::vector<RealtimeSegmentAction>& outActions);
 
     std::vector<RealtimeSegmentAction> commitRealtimeFinal(const std::string& rawFinal,
                                                            uint64_t nowMs,
-                                                           bool expectTranslation,
-                                                           const std::string& glossary = {});
+                                                           bool expectTranslation);
 
     // Updates translation for any segment ID asynchronously (works even while newer sentences stream below it).
     bool updateSegmentTranslation(uint64_t segId,
@@ -144,11 +138,11 @@ public:
                                   bool isFinalTranslation,
                                   uint64_t nowMs,
                                   bool allowShorterReplacement = false,
-                                  bool isStreamingPartial = false);
+                                  bool isStreamingPartial = false,
+                                  uint64_t revision = 0);
 
-    // Queries the immediately preceding finalized segment eligible for LLM-driven mid-sentence merge
-    // auto-correction (`<prev>`), returning true only when `segId` starts a fresh un-split acoustic turn
-    // and its predecessor is recent, finalized, non-same-language, and not already extended by a merge.
+    // Queries the immediately preceding finalized ASR segment eligible for LLM-driven mid-sentence merge
+    // auto-correction (`<prev>`). Allows merging even while `prev`'s translation HTTP call is still in-flight.
     bool queryMergePrevCandidate(uint64_t segId,
                                  uint64_t nowMs,
                                  uint64_t maxAgeMs,
@@ -169,7 +163,8 @@ public:
                                     uint64_t nowMs,
                                     uint64_t& outNewLiveSegId,
                                     std::string& outNewLiveOrig,
-                                    bool& outFoldedIntoPrev);
+                                    bool& outFoldedIntoPrev,
+                                    std::string* outRejectReason = nullptr);
 
     // Applies model-decided semantic line breaks (`completed` pairs) + remaining live tail translation
     // for an atomic turn segment (`segId`), freezing completed rows in-place and advancing the turn cursor.
@@ -180,9 +175,11 @@ public:
                                          bool isFinalJob,
                                          uint64_t nowMs,
                                          uint64_t& outNewLiveSegId,
-                                         std::string& outNewLiveOrig);
+                                         std::string& outNewLiveOrig,
+                                         std::string* outRejectReason = nullptr);
 
     void markSegmentTranslationDone(uint64_t segId);
+    void markSegmentStreaming(uint64_t segId);
     void clearSegmentTranslationAndFinish(uint64_t segId);
     std::string segmentOriginal(uint64_t segId) const;
 
@@ -215,8 +212,8 @@ public:
                                           uint64_t maxAgeMs = 0,
                                           bool includeTranslations = true) const;
 
-    // Collects up to `maxTurns` recent finalized bilingual `{orig, trans}` pairs prior to `excludeSegId`
-    // for native multi-turn chat history (`user`/`assistant` turns, zero `<ctx>` tag bleed + KV-cache reuse).
+    // Collects up to `maxTurns` recent finalized bilingual `{orig, trans}` pairs chronologically prior to
+    // `excludeSegId` for native multi-turn chat history (`user`/`assistant` turns, zero `<ctx>` tag bleed).
     std::vector<CaptionCommittedLine> collectRecentFinalizedPairs(uint64_t excludeSegId = 0,
                                                                   size_t maxTurns = 3,
                                                                   uint64_t nowMs = 0,
@@ -239,25 +236,30 @@ private:
     CaptionSegment* insertSegmentOrdered(CaptionSegment&& seg);
     bool isOpenTurnUnfinalizedSegment(uint64_t segId) const;
     bool isOpenTurnSegment(uint64_t segId) const;
+    void resetOpenTurnState();
     void trimToLimit();
 
     std::deque<CaptionSegment> segments_;
-    uint64_t nextId_ = 1;
+    uint64_t nextId_ = 1; // Strictly monotonic across `clear()` to prevent cross-clear stale-ID overwrites
     uint64_t lastActivityMs_ = 0;
 
     // Minimal open-turn state (owned explicitly by adapter `turnId`)
     uint64_t openTurnId_ = 0;
     uint64_t syntheticTurnSeq_ = 0;
+    bool openTurnAtomic_ = false;
     bool openTurnHasNativeTranslation_ = false;
+    std::string openTurnGlossary_;
     std::string openTurnRawText_;
+    std::string openTurnPrevRawText_;
     std::string openTurnMergedPrefix_;
     bool openTurnMergedFromPrev_ = false;
     size_t openTurnCommittedNormCps_ = 0;
     std::string openTurnCommittedAnchor_;
     std::vector<uint64_t> openTurnSegIds_;
     std::vector<bool> openTurnSegFinalized_;
-    uint64_t lastLlmSplitTailSegId_ = 0;
-    uint64_t lastMergedIntoSegId_ = 0;
+    std::vector<CaptionCommittedLine> openTurnHeldSplit_;
+    std::string openTurnHeldLiveTrans_;
+    bool openTurnHeldLiveSameLang_ = false;
 };
 
 // Pure normalized alphanumeric cursor helpers for model-committed subtitle line advancement (zero punctuation heuristics).
@@ -270,5 +272,11 @@ size_t advanceCommittedTurnCursor(const std::string& fullText,
                                   const std::vector<CaptionCommittedLine>& newlyCommitted);
 bool areCommittedLinesGroundedInSource(const std::string& sourceText,
                                        const std::vector<CaptionCommittedLine>& lines);
+size_t countConfirmedLeadingLines(const std::string& prevUncommitted,
+                                  const std::vector<CaptionCommittedLine>& lines,
+                                  const std::string& currentTailAfterAll = {});
+
+// Checks whether `candidateLine` covers `prevOrig` at its opening (tolerant to minor contractions/stutter cleanup).
+bool doesLineCoverPrevPrefix(const std::string& prevOrig, const std::string& candidateLine);
 
 } // namespace hoverdict

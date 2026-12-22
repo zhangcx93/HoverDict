@@ -21,15 +21,12 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 namespace hoverdict {
 
 // Non-blocking cross-platform Live Caption coordinator shared by Windows and macOS.
-// Streaming paths:
-//  - Gemini Live / OpenAI Realtime: full-duplex WebSocket PCM streaming + concurrent async SSE translation
-//  - Local Speech (Qwen3-ASR 0.6B/1.7B): rolling growing-window local re-decoding + concurrent async translation
-// Fallback & Omni path (Gemma 4 E2B/E4B / OpenRouter / REST fallback): CaptionFallbackPipeline.
 class CaptionOrchestrator {
 public:
     using PrepareLocalLlmFn = std::function<bool(const AppConfig& cfg,
@@ -49,11 +46,8 @@ public:
                 SnapshotUpdatedFn onUpdated,
                 IScreenCapture* screenCapture = nullptr);
 
-    // Non-blocking UI control APIs (never join audio/network threads or scan disk on caller thread).
     void start(const AppConfig& cfg);
     void stopAsync();
-
-    // Synchronous full shutdown (used at app exit or on background worker before deleting a model).
     void shutdownBlocking();
 
     void setPaused(bool paused, const AppConfig& cfg);
@@ -69,8 +63,16 @@ public:
     CaptionViewSnapshot snapshot() const;
 
 private:
+    enum class ActiveAudioSink : uint8_t {
+        None = 0,
+        RealtimeWs,
+        LocalSpeech,
+        Fallback
+    };
+
     void wireFallbackCallbacks();
     void wireLocalSpeechCallbacks();
+    void applyStatusUpdate(uint64_t gen, bool warming, bool isErr, const std::string& st, bool resetListening);
     void ctrlWorkerLoop();
     uint64_t signalCtrlWorker(bool spawnIfNeeded = true);
     void notifyUpdated();
@@ -86,8 +88,7 @@ private:
     void handleRealtimeSessionBoundary(uint64_t gen);
     void handleRealtimeFallbackToRest(uint64_t gen, const std::string& reason);
 
-    // IMPORTANT: Shared state, mutexes, and atomics are declared BEFORE thread-owning sub-engines
-    // so C++ reverse member destruction destroys all background workers while state remains 100% alive.
+    // IMPORTANT: Shared state, mutexes, and atomics are declared BEFORE thread-owning sub-engines.
     ModelManager* modelMgr_ = nullptr;
     PrepareLocalLlmFn prepareLocalLlm_;
 
@@ -103,6 +104,7 @@ private:
     bool pendingBackfillOnRouteResolve_ = false;
     CaptionReconciler reconciler_;
     CaptionSpeculativeGate specGate_;
+    std::unordered_set<uint64_t> mergeRetrySegIds_;
     std::string statusText_;
     bool isErrorStatus_ = false;
     bool warmingUp_ = false;
@@ -118,8 +120,7 @@ private:
     std::atomic<bool> shuttingDown_{ false };
     std::atomic<bool> active_{ false };
     std::atomic<bool> paused_{ false };
-    std::atomic<bool> useRealtimeWs_{ false };
-    std::atomic<bool> useLocalSpeech_{ false };
+    std::atomic<uint8_t> audioSink_{ static_cast<uint8_t>(ActiveAudioSink::None) };
     std::atomic<bool> hearingSpeech_{ false };
     std::atomic<uint8_t> source_{ static_cast<uint8_t>(AudioCaptureSource::System) };
     std::atomic<uint8_t> displayMode_{ static_cast<uint8_t>(CaptionDisplayMode::Bilingual) };

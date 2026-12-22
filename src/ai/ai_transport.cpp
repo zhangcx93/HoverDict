@@ -188,7 +188,8 @@ struct ConnectorCallContext {
                 (lowBody.find("schema") != std::string::npos || lowBody.find("propertyordering") != std::string::npos)) {
                 return markExplicit([](EndpointCapFlags& f) { f.omitJsonSchema = true; });
             }
-            if (!caps.geminiPreferLowThinking && !caps.omitReasoningEffort) {
+            if (!caps.geminiPreferLowThinking && !caps.omitReasoningEffort &&
+                !isGeminiHeliumModel(req.model)) {
                 return markSpeculative([](EndpointCapFlags& f) { f.geminiPreferLowThinking = true; });
             }
             if (!caps.omitReasoningEffort) return markSpeculative([](EndpointCapFlags& f) { f.omitReasoningEffort = true; });

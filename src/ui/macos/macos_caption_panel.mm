@@ -16,6 +16,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <unordered_map>
 #include <vector>
@@ -377,7 +378,7 @@ struct MacCaptionPanel::Impl {
     HoverDictCaptionContentView* contentView = nil;
     NSTrackingArea* trackingArea = nil;
     macui::MacDisplayFramePacer animPacer;
-    NSTimer* typingTimer = nil;
+    NSTimer* caretFadeTimer = nil;
     NSTimer* meterTimer = nil;
     NSTimer* lockHoverTimer = nil;
 
@@ -731,7 +732,7 @@ struct MacCaptionPanel::Impl {
         const auto& vp = chrome.bodyViewportDip;
         const CGFloat x0 = std::max<CGFloat>(0.0, vp.left - 8.0);
         const CGFloat x1 = std::min<CGFloat>(static_cast<CGFloat>(winWPts), vp.right + 8.0);
-        return CGRectMake(x0, vp.top, std::max<CGFloat>(0.0, x1 - x0), std::max<CGFloat>(0.0, vp.height()));
+        return CGRectMake(x0, vp.top, std::max<CGFloat>(0.0, x1 - x0), std::max<CGFloat>(0.0, vp.height() + 2.0));
     }
 
     void syncPanelBackdropProperties() {
@@ -1009,7 +1010,7 @@ struct MacCaptionPanel::Impl {
         if (!bodyClipLayer || !feedLayer) return;
         const auto& vp = chrome.bodyViewportDip;
         const CGRect clipCg = bodyClipCgRect();
-        const float effScrollY = state.effectiveScrollY(2.0f);
+        const float effScrollY = state.effectiveScrollY(static_cast<float>(currentBackingScale()));
         const CGFloat scale = currentBackingScale();
         const int scaleBucket = static_cast<int>(std::lround(scale * 100.0));
         const bool transStyleActive = state.transparentMode;
@@ -1031,10 +1032,12 @@ struct MacCaptionPanel::Impl {
             for (auto& kv : lineLayers) {
                 if (kv.second && !kv.second.hidden) kv.second.hidden = YES;
             }
-            if (origCaretCache.visible) { origCaretLayer.hidden = YES; origCaretCache.visible = false; }
-            if (origCaretCache.haloVisible) { origCaretHaloLayer.hidden = YES; origCaretCache.haloVisible = false; }
-            if (transCaretCache.visible) { transCaretLayer.hidden = YES; transCaretCache.visible = false; }
-            if (transCaretCache.haloVisible) { transCaretHaloLayer.hidden = YES; transCaretCache.haloVisible = false; }
+            if (!origCaretLayer.hidden) origCaretLayer.hidden = YES;
+            if (!origCaretHaloLayer.hidden) origCaretHaloLayer.hidden = YES;
+            origCaretCache.visible = origCaretCache.haloVisible = false;
+            if (!transCaretLayer.hidden) transCaretLayer.hidden = YES;
+            if (!transCaretHaloLayer.hidden) transCaretHaloLayer.hidden = YES;
+            transCaretCache.visible = transCaretCache.haloVisible = false;
 
             const std::string& stTxt = state.displayedSnapshot.statusText;
             if (!stTxt.empty()) {
@@ -1074,16 +1077,12 @@ struct MacCaptionPanel::Impl {
         const uint64_t syncGen = ++lineLayerSyncGen;
         const auto& srcCur = state.textAnim.sourceCursor();
         const auto& trCur = state.textAnim.translationCursor();
-        const ui::RgbaColor srcCol = srcCur.correcting
-            ? ui::RgbaColor{ 1.0f, 0.76f, 0.24f, 1.0f }
-            : ((dark || transStyleActive)
-                   ? ui::RgbaColor{ 0.22f, 0.74f, 0.97f, 1.0f }
-                   : ui::RgbaColor{ 0.01f, 0.52f, 0.78f, 1.0f });
-        const ui::RgbaColor trCol = trCur.correcting
-            ? ui::RgbaColor{ 1.0f, 0.58f, 0.24f, 1.0f }
-            : ((dark || transStyleActive)
-                   ? ui::RgbaColor{ 0.20f, 0.83f, 0.60f, 1.0f }
-                   : ui::RgbaColor{ 0.02f, 0.59f, 0.41f, 1.0f });
+        const ui::RgbaColor srcCol = (dark || transStyleActive)
+            ? ui::RgbaColor{ 0.22f, 0.74f, 0.97f, 1.0f }
+            : ui::RgbaColor{ 0.01f, 0.52f, 0.78f, 1.0f };
+        const ui::RgbaColor trCol = (dark || transStyleActive)
+            ? ui::RgbaColor{ 0.20f, 0.83f, 0.60f, 1.0f }
+            : ui::RgbaColor{ 0.02f, 0.59f, 0.41f, 1.0f };
 
         bool placedOrigCaret = false;
         bool placedTransCaret = false;
@@ -1091,42 +1090,13 @@ struct MacCaptionPanel::Impl {
         auto placeCaret = [&](CALayer* pill, CALayer* halo, CaretLayerCache& cache,
                               float lineLocalX, float lineFeedY,
                               const MacCachedLineLayout& c,
-                              size_t leadingTrimBytes,
-                              size_t caretUtf8Byte,
                               float caretAlpha, const ui::RgbaColor& col) {
             if (!pill || !halo || caretAlpha <= 0.02f || !c.hasCaretAnchor) return false;
-            float anchorX = c.caretX;
-            float anchorTop = c.caretTop;
-            float anchorLineH = c.caretLineH;
-            float xPad = 2.2f;
-            if (caretUtf8Byte != std::string::npos && !c.lines.empty() && !c.u16ToU8.empty()) {
-                const size_t relByte = (caretUtf8Byte > leadingTrimBytes) ? (caretUtf8Byte - leadingTrimBytes) : 0;
-                if (relByte < c.utf8.size()) {
-                    const auto it = std::lower_bound(c.u16ToU8.begin(), c.u16ToU8.end(), relByte);
-                    if (it != c.u16ToU8.end()) {
-                        const CFIndex u16Idx = static_cast<CFIndex>(it - c.u16ToU8.begin());
-                        const MacCtLineMetric* hitLn = &c.lines.back();
-                        for (const auto& ln : c.lines) {
-                            const CFIndex loc = ln.strRange.location;
-                            const CFIndex end = loc + ln.strRange.length;
-                            if (u16Idx >= loc && u16Idx < end) { hitLn = &ln; break; }
-                            if (u16Idx == end) hitLn = &ln;
-                        }
-                        if (hitLn->line) {
-                            const CGFloat off = CTLineGetOffsetForStringIndex(hitLn->line, u16Idx, nullptr);
-                            anchorX = static_cast<float>(hitLn->originX + off);
-                            anchorTop = hitLn->topDip;
-                            anchorLineH = std::max(14.0f, hitLn->bottomDip - hitLn->topDip);
-                            xPad = 0.0f;
-                        }
-                    }
-                }
-            }
             const float ca = std::clamp(caretAlpha, 0.0f, 1.0f);
             const float maxX = static_cast<float>(vp.right - clipCg.origin.x) - 3.6f;
-            const float cx = std::clamp(lineLocalX + anchorX + xPad, 0.0f, maxX);
-            const float ch = std::max(13.0f, anchorLineH * 0.76f);
-            const float cyTop = lineFeedY + anchorTop + std::max(1.0f, (anchorLineH - ch) * 0.5f);
+            const float cx = std::clamp(lineLocalX + c.caretX + 2.2f, 0.0f, maxX);
+            const float ch = std::max(13.0f, c.caretLineH * 0.76f);
+            const float cyTop = lineFeedY + c.caretTop + std::max(1.0f, (c.caretLineH - ch) * 0.5f);
             const CGRect nextPillFrame = CGRectMake(cx, cyTop, 2.4, ch);
             const CGRect nextHaloFrame = CGRectMake(cx - 1.1, cyTop - 1.0, 4.6, ch + 2.0);
             const uint32_t colKey =
@@ -1185,20 +1155,15 @@ struct MacCaptionPanel::Impl {
             const float lineAlpha = transStyleActive ? 1.0f : cardSlotAlpha;
 
             auto syncLineLayer = [&](int lineIdx, float caretAlpha, const ui::RgbaColor& caretCol,
-                                     size_t caretUtf8Byte, bool isOrigCaretSlot) {
+                                     bool isOrigCaretSlot) {
                 if (lineIdx < 0) return;
                 const auto& rl = renderedLines[static_cast<size_t>(lineIdx)];
                 if (!rl.cached || rl.cached->lines.empty()) return;
                 const auto& c = *rl.cached;
 
-                float winX = rl.rectDip.left;
-                float winY = vp.top + rl.feedTopDip - effScrollY;
+                const float winX = rl.rectDip.left;
+                const float winY = vp.top + rl.feedTopDip - effScrollY;
                 const float lh = rl.rectDip.height();
-                if (!rl.isTranslation) {
-                    if (const auto* tr = state.textAnim.findTransferForTarget(rl.segmentId)) {
-                        tr->resolveGlideOrigin(winX, winY, vp.right, effScrollY, c.contentWidthDip, winX, winY);
-                    }
-                }
                 if (winY + lh <= vp.top - 4.0f || winY >= vp.bottom + 4.0f) return;
 
                 const uint64_t cacheKey = (rl.segmentId << 1u) | (rl.isTranslation ? 1u : 0u);
@@ -1252,7 +1217,9 @@ struct MacCaptionPanel::Impl {
                     }
                     [lyr setNeedsDisplay];
                 } else if (!CGRectEqualToRect(lyr.frame, targetFrame)) {
+                    const bool sizeChanged = !CGSizeEqualToSize(lyr.bounds.size, targetFrame.size);
                     lyr.frame = targetFrame;
+                    if (sizeChanged) [lyr setNeedsDisplay];
                 }
 
                 if (std::fabs(lyr.opacity - lineAlpha) > 0.002f) {
@@ -1263,38 +1230,35 @@ struct MacCaptionPanel::Impl {
                 if (caretAlpha > 0.02f) {
                     if (isOrigCaretSlot) {
                         placedOrigCaret = placeCaret(origCaretLayer, origCaretHaloLayer, origCaretCache,
-                                                     localX, feedY, c, rl.leadingTrimBytes, caretUtf8Byte,
-                                                     caretAlpha, caretCol);
+                                                     localX, feedY, c, caretAlpha, caretCol);
                     } else {
                         placedTransCaret = placeCaret(transCaretLayer, transCaretHaloLayer, transCaretCache,
-                                                      localX, feedY, c, rl.leadingTrimBytes, caretUtf8Byte,
-                                                      caretAlpha, caretCol);
+                                                      localX, feedY, c, caretAlpha, caretCol);
                     }
                 }
             };
 
             const float origA = (blk.origLineIdx >= 0 && blk.segmentId == srcCur.segId) ? srcCur.alpha : 0.0f;
-            const size_t origCaretByte = (origA > 0.02f) ? srcCur.caretUtf8Byte : std::string::npos;
             float transA = (blk.transLineIdx >= 0 && blk.segmentId == trCur.segId) ? trCur.alpha : 0.0f;
-            size_t transCaretByte = (transA > 0.02f) ? trCur.caretUtf8Byte : std::string::npos;
             ui::RgbaColor effTrCol = trCol;
             if (transA <= 0.02f && blk.origLineIdx < 0 && blk.transLineIdx >= 0 &&
                 blk.segmentId == srcCur.segId && srcCur.alpha > 0.02f) {
                 transA = srcCur.alpha;
                 effTrCol = srcCol;
-                transCaretByte = std::string::npos;
             }
-            syncLineLayer(blk.origLineIdx, origA, srcCol, origCaretByte, true);
-            syncLineLayer(blk.transLineIdx, transA, effTrCol, transCaretByte, false);
+            syncLineLayer(blk.origLineIdx, origA, srcCol, true);
+            syncLineLayer(blk.transLineIdx, transA, effTrCol, false);
         }
 
         if (!placedOrigCaret) {
-            if (origCaretCache.visible) { origCaretLayer.hidden = YES; origCaretCache.visible = false; }
-            if (origCaretCache.haloVisible) { origCaretHaloLayer.hidden = YES; origCaretCache.haloVisible = false; }
+            if (!origCaretLayer.hidden) origCaretLayer.hidden = YES;
+            if (!origCaretHaloLayer.hidden) origCaretHaloLayer.hidden = YES;
+            origCaretCache.visible = origCaretCache.haloVisible = false;
         }
         if (!placedTransCaret) {
-            if (transCaretCache.visible) { transCaretLayer.hidden = YES; transCaretCache.visible = false; }
-            if (transCaretCache.haloVisible) { transCaretHaloLayer.hidden = YES; transCaretCache.haloVisible = false; }
+            if (!transCaretLayer.hidden) transCaretLayer.hidden = YES;
+            if (!transCaretHaloLayer.hidden) transCaretHaloLayer.hidden = YES;
+            transCaretCache.visible = transCaretCache.haloVisible = false;
         }
 
         // Remove off-screen or evicted line layers so GPU layer count stays bounded (~6-10 layers).
@@ -1332,55 +1296,11 @@ struct MacCaptionPanel::Impl {
         return ctParagraphStyle;
     }
 
-    void capturePendingTransferOrigins() {
-        auto& transfers = state.textAnim.activeTransfers();
-        if (transfers.empty() || renderedLines.empty()) return;
-        const float curScrollY = state.effectiveScrollY(1.0f);
-
-        for (auto& tr : transfers) {
-            if (tr.originCaptured) continue;
-            for (const auto& rl : renderedLines) {
-                if (rl.segmentId != tr.fromSegId || rl.isTranslation || !rl.cached ||
-                    rl.cached->lines.empty() || rl.cached->u16.empty()) {
-                    continue;
-                }
-                const auto& c = *rl.cached;
-                const size_t adjSplitByte = (tr.fromSplitUtf8Byte > rl.leadingTrimBytes)
-                    ? (tr.fromSplitUtf8Byte - rl.leadingTrimBytes)
-                    : 0;
-                CFIndex splitIdx = static_cast<CFIndex>(c.u16.size());
-                for (size_t k = 0; k < c.u16.size() && k < c.u16ToU8.size(); ++k) {
-                    if (c.u16ToU8[k] >= adjSplitByte) {
-                        splitIdx = static_cast<CFIndex>(k);
-                        break;
-                    }
-                }
-                if (splitIdx < static_cast<CFIndex>(c.u16.size())) {
-                    for (const auto& lm : c.lines) {
-                        if (splitIdx >= lm.strRange.location &&
-                            splitIdx < lm.strRange.location + lm.strRange.length) {
-                            const CGFloat xOff = CTLineGetOffsetForStringIndex(lm.line, splitIdx, nullptr);
-                            const CGFloat carryW = std::max<CGFloat>(12.0, lm.width - xOff);
-                            const float curLineTop = chrome.bodyViewportDip.top + rl.feedTopDip - curScrollY;
-                            tr.fromX = rl.rectDip.left + static_cast<float>(lm.originX + xOff);
-                            tr.fromViewportY = curLineTop + lm.topDip;
-                            tr.fromFeedY = tr.fromViewportY + curScrollY;
-                            tr.hasFeedAnchor = true;
-                            tr.carriedWidthDip = static_cast<float>(carryW);
-                            tr.originCaptured = true;
-                            break;
-                        }
-                    }
-                }
-                break;
-            }
-        }
-    }
-
     void ensureLayoutsUpToDate() {
         if (!layoutDirty) return;
         layoutDirty = false;
         rebuildLayouts(isActivelyResizing(), false);
+        if (visible && !minimized) syncAllLayers();
     }
 
     void rebuildLayouts(bool viewportOnly = false, bool snapScrollImmediate = false) {
@@ -1615,6 +1535,7 @@ struct MacCaptionPanel::Impl {
                     if (segs[i].id == scrollAnchor.primarySegId) {
                         lo = (i > startIdx + 4) ? (i - 4) : startIdx;
                         hi = std::min(segs.size(), i + 14);
+                        if (hi - lo < 18) lo = (hi > startIdx + 18) ? (hi - 18) : startIdx;
                         break;
                     }
                 }
@@ -1629,7 +1550,7 @@ struct MacCaptionPanel::Impl {
             }
         }
 
-        const float totalFeedH = (y > ui::kCaptionFeedTopPadDip) ? (y - 5.0f) : 0.0f;
+        const float totalFeedH = (y > ui::kCaptionFeedTopPadDip) ? (y - 3.0f) : 0.0f;
         if (!viewportOnly && lineLayoutCache.size() > renderedLines.size() + 32) {
             for (auto it = lineLayoutCache.begin(); it != lineLayoutCache.end(); ) {
                 if (!it->second || it->second->usedGen != curGen) it = lineLayoutCache.erase(it);
@@ -1644,7 +1565,7 @@ struct MacCaptionPanel::Impl {
         }
         state.reconcileFeedScroll(newMetrics, totalFeedH, bodyH, scrollAnchor, snapScrollImmediate);
 
-        const float baseY = chrome.bodyViewportDip.top - state.effectiveScrollY(2.0f);
+        const float baseY = chrome.bodyViewportDip.top - state.effectiveScrollY(static_cast<float>(currentBackingScale()));
         for (auto& blk : visualBlocks) {
             float feedCy = blk.feedTopDip;
             if (blk.origLineIdx >= 0) {
@@ -1711,8 +1632,15 @@ struct MacCaptionPanel::Impl {
                 state.displayedSnapshot.paused = nextP;
                 state.liveSnapshot.paused = nextP;
                 if (nextP) state.liveMeterSmoothed = 0.0f;
+                cancelCaretFadeTimer();
                 syncMeterTimer();
                 syncImmediate();
+                const bool focusDim = !state.transparentMode && !chrome.tallFeedMode;
+                if (state.textAnim.needsContinuousVSync(state.isSessionLiveUnpaused(), focusDim)) {
+                    ensureAnimTimer();
+                } else {
+                    armCaretFadeTimerIfNeeded();
+                }
                 if (cbs.onTogglePause) cbs.onTogglePause(nextP);
                 break;
             }
@@ -1729,18 +1657,21 @@ struct MacCaptionPanel::Impl {
             case ui::CaptionControlHit::ModeOrig:
                 state.displayedSnapshot.displayMode = CaptionDisplayMode::OriginalOnly;
                 state.liveSnapshot.displayMode = CaptionDisplayMode::OriginalOnly;
+                state.textAnim.syncFromSegments(state.displayedSnapshot.segments, /*snapImmediate=*/true, CaptionDisplayMode::OriginalOnly);
                 syncImmediate();
                 if (cbs.onChangeDisplayMode) cbs.onChangeDisplayMode(CaptionDisplayMode::OriginalOnly);
                 break;
             case ui::CaptionControlHit::ModeTrans:
                 state.displayedSnapshot.displayMode = CaptionDisplayMode::TranslationOnly;
                 state.liveSnapshot.displayMode = CaptionDisplayMode::TranslationOnly;
+                state.textAnim.syncFromSegments(state.displayedSnapshot.segments, /*snapImmediate=*/true, CaptionDisplayMode::TranslationOnly);
                 syncImmediate();
                 if (cbs.onChangeDisplayMode) cbs.onChangeDisplayMode(CaptionDisplayMode::TranslationOnly);
                 break;
             case ui::CaptionControlHit::ModeBilingual:
                 state.displayedSnapshot.displayMode = CaptionDisplayMode::Bilingual;
                 state.liveSnapshot.displayMode = CaptionDisplayMode::Bilingual;
+                state.textAnim.syncFromSegments(state.displayedSnapshot.segments, /*snapImmediate=*/true, CaptionDisplayMode::Bilingual);
                 syncImmediate();
                 if (cbs.onChangeDisplayMode) cbs.onChangeDisplayMode(CaptionDisplayMode::Bilingual);
                 break;
@@ -1802,11 +1733,33 @@ struct MacCaptionPanel::Impl {
         syncMeterTimer();
     }
 
+    void cancelCaretFadeTimer() {
+        if (caretFadeTimer) {
+            [caretFadeTimer invalidate];
+            caretFadeTimer = nil;
+        }
+    }
+
+    void armCaretFadeTimerIfNeeded() {
+        if (!visible || minimized || caretFadeTimer || state.hoverFrozen) return;
+        if (!state.textAnim.hasPendingCursorHold(state.isSessionLiveUnpaused())) return;
+        Impl* raw = this;
+        caretFadeTimer = [NSTimer timerWithTimeInterval:1.60 repeats:NO block:^(NSTimer*) {
+            raw->caretFadeTimer = nil;
+            if (!raw->visible || raw->minimized || raw->state.hoverFrozen) return;
+            raw->state.textAnim.expireCursorHolds();
+            const bool focusDim = !raw->state.transparentMode && !raw->chrome.tallFeedMode;
+            if (raw->state.textAnim.needsContinuousVSync(raw->state.isSessionLiveUnpaused(), focusDim)) {
+                raw->ensureAnimTimer();
+            }
+        }];
+        caretFadeTimer.tolerance = 0.08;
+        [[NSRunLoop mainRunLoop] addTimer:caretFadeTimer forMode:NSRunLoopCommonModes];
+    }
+
     bool needsIdleMeterTimer() const {
         if (!visible || minimized) return false;
         if (state.toolbarHoldUntilMs != 0) return true;
-        const bool liveUnpaused = state.isSessionLiveUnpaused();
-        if (state.textAnim.hasPendingCursorHold(liveUnpaused)) return true;
         if (state.displayedSnapshot.active && state.isMeterVisible()) return true;
         return false;
     }
@@ -1830,20 +1783,11 @@ struct MacCaptionPanel::Impl {
             const uint64_t nowMs = platform::monotonicMs();
             if (raw->state.toolbarHoldUntilMs != 0 && nowMs >= raw->state.toolbarHoldUntilMs) {
                 raw->state.toolbarHoldUntilMs = 0;
-                if (!raw->state.mouseInside) raw->ensureAnimTimer(/*fullRate=*/true);
+                if (!raw->state.mouseInside) raw->ensureAnimTimer();
                 raw->syncMeterTimer();
                 return;
             }
-            if (raw->animPacer.isRunning() || raw->typingTimer) return;
-            const bool liveUnpaused = raw->state.isSessionLiveUnpaused();
-            const bool focusDim = !raw->state.transparentMode && !raw->chrome.tallFeedMode;
-            if (raw->state.textAnim.hasPendingCursorHold(liveUnpaused)) {
-                raw->state.textAnim.tick(0.16f, liveUnpaused, nullptr, focusDim);
-                if (raw->state.textAnim.needsContinuousVSync(liveUnpaused, focusDim)) {
-                    raw->ensureAnimTimer(/*fullRate=*/false);
-                    return;
-                }
-            }
+            if (raw->animPacer.isRunning()) return;
             if (!raw->state.displayedSnapshot.active || !raw->state.isMeterVisible()) {
                 raw->syncMeterTimer();
                 return;
@@ -1861,36 +1805,15 @@ struct MacCaptionPanel::Impl {
 
     void stopAnimTimer() {
         animPacer.stop();
-        if (typingTimer) {
-            [typingTimer invalidate];
-            typingTimer = nil;
-        }
     }
 
-    void ensureAnimTimer(bool fullRate = false) {
+    void ensureAnimTimer(bool /*fullRate*/ = true) {
         if (!visible || minimized) return;
-        if (fullRate) {
-            if (typingTimer) {
-                [typingTimer invalidate];
-                typingTimer = nil;
-            }
-            if (animPacer.isRunning()) return;
-            lastAnimTick = std::chrono::steady_clock::now();
-            Impl* raw = this;
-            animPacer.start(panel, [raw]() { raw->tickAnimation(); });
-            return;
-        }
-        if (animPacer.isRunning()) {
-            animPacer.stop();
-        }
-        if (typingTimer) return;
+        cancelCaretFadeTimer();
+        if (animPacer.isRunning()) return;
         lastAnimTick = std::chrono::steady_clock::now();
         Impl* raw = this;
-        typingTimer = [NSTimer timerWithTimeInterval:(1.0 / 18.0) repeats:YES block:^(NSTimer*) {
-            raw->tickAnimation();
-        }];
-        typingTimer.tolerance = 0.012;
-        [[NSRunLoop mainRunLoop] addTimer:typingTimer forMode:NSRunLoopCommonModes];
+        animPacer.start(panel, [raw]() { raw->tickAnimation(); });
     }
 
     void tickAnimation() {
@@ -1899,7 +1822,7 @@ struct MacCaptionPanel::Impl {
             return;
         }
         const auto now = std::chrono::steady_clock::now();
-        const float dt = std::clamp(std::chrono::duration<float>(now - lastAnimTick).count(), 0.0005f, 0.05f);
+        const float dt = std::clamp(std::chrono::duration<float>(now - lastAnimTick).count(), 0.0005f, 0.10f);
         lastAnimTick = now;
         const uint64_t nowMs = platform::monotonicMs();
 
@@ -1924,15 +1847,17 @@ struct MacCaptionPanel::Impl {
         bool bodyDirty = false;
         const bool liveUnpaused = state.isSessionLiveUnpaused();
         const bool focusDim = !state.transparentMode && !chrome.tallFeedMode;
-        bool textVisualDirty = false;
-        if (state.textAnim.tick(dt, liveUnpaused, &textVisualDirty, focusDim)) {
-            layoutDirty = true;
-            bodyDirty = true;
-        } else if (textVisualDirty) {
-            bodyDirty = true;
-        }
-        if (state.textAnim.needsContinuousVSync(liveUnpaused, focusDim)) {
-            keep = true;
+        if (!state.hoverFrozen) {
+            bool textVisualDirty = false;
+            if (state.textAnim.tick(dt, liveUnpaused, &textVisualDirty, focusDim)) {
+                layoutDirty = true;
+                bodyDirty = true;
+            } else if (textVisualDirty) {
+                bodyDirty = true;
+            }
+            if (state.textAnim.needsContinuousVSync(liveUnpaused, focusDim)) {
+                keep = true;
+            }
         }
 
         const bool prevJumpEmpty = chrome.jumpLivePillDip.empty();
@@ -1944,11 +1869,13 @@ struct MacCaptionPanel::Impl {
             }
         }
 
-        if (state.stepScroll(dt)) {
-            bodyDirty = true;
-        }
-        if (state.isScrollMoving()) {
-            keep = true;
+        if (!state.hoverFrozen) {
+            if (state.stepScroll(dt)) {
+                bodyDirty = true;
+            }
+            if (state.isScrollMoving()) {
+                keep = true;
+            }
         }
 
         if (chromeDirty || meterDirty || bodyDirty) {
@@ -1969,12 +1896,10 @@ struct MacCaptionPanel::Impl {
 
         if (!keep) {
             stopAnimTimer();
+            armCaretFadeTimerIfNeeded();
             syncMeterTimer();
         } else {
-            const bool wantFullRate = chromeMoving || isActivelyResizing() ||
-                                      (!state.pinnedToLive && state.isScrollMoving()) ||
-                                      state.textAnim.hasActiveVisualTransition(focusDim);
-            ensureAnimTimer(wantFullRate);
+            ensureAnimTimer();
         }
     }
 
@@ -1999,6 +1924,7 @@ struct MacCaptionPanel::Impl {
             state.unlockReveal = 0.0f;
 
             stopAnimTimer();
+            cancelCaretFadeTimer();
             [meterTimer invalidate];
             meterTimer = nil;
             [lockHoverTimer invalidate];
@@ -2389,36 +2315,44 @@ struct MacCaptionPanel::Impl {
             [[NSCursor resizeUpDownCursor] set];
             return;
         case hoverdict::MacDragKind::ResizeTL:
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
             if (@available(macOS 15.0, *)) {
                 [[NSCursor frameResizeCursorFromPosition:NSCursorFrameResizePositionTopLeft
                                             inDirections:NSCursorFrameResizeDirectionsAll] set];
-            } else {
-                [[NSCursor crosshairCursor] set];
+                return;
             }
+#endif
+            [[NSCursor crosshairCursor] set];
             return;
         case hoverdict::MacDragKind::ResizeTR:
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
             if (@available(macOS 15.0, *)) {
                 [[NSCursor frameResizeCursorFromPosition:NSCursorFrameResizePositionTopRight
                                             inDirections:NSCursorFrameResizeDirectionsAll] set];
-            } else {
-                [[NSCursor crosshairCursor] set];
+                return;
             }
+#endif
+            [[NSCursor crosshairCursor] set];
             return;
         case hoverdict::MacDragKind::ResizeBL:
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
             if (@available(macOS 15.0, *)) {
                 [[NSCursor frameResizeCursorFromPosition:NSCursorFrameResizePositionBottomLeft
                                             inDirections:NSCursorFrameResizeDirectionsAll] set];
-            } else {
-                [[NSCursor crosshairCursor] set];
+                return;
             }
+#endif
+            [[NSCursor crosshairCursor] set];
             return;
         case hoverdict::MacDragKind::ResizeBR:
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
             if (@available(macOS 15.0, *)) {
                 [[NSCursor frameResizeCursorFromPosition:NSCursorFrameResizePositionBottomRight
                                             inDirections:NSCursorFrameResizeDirectionsAll] set];
-            } else {
-                [[NSCursor crosshairCursor] set];
+                return;
             }
+#endif
+            [[NSCursor crosshairCursor] set];
             return;
         default:
             [[NSCursor arrowCursor] set];
@@ -2507,7 +2441,7 @@ struct MacCaptionPanel::Impl {
         _owner->activeDrag = hoverdict::MacDragKind::None;
         _owner->dragMoved = false;
         if (finishedDrag != hoverdict::MacDragKind::MoveWindow) {
-            _owner->rebuildLayouts(/*viewportOnly=*/false, /*snapScrollImmediate=*/_owner->state.pinnedToLive);
+            _owner->rebuildLayouts(/*viewportOnly=*/false, /*snapScrollImmediate=*/true);
             _owner->syncAllLayers();
         }
         _owner->animPacer.updateWindow(_owner->panel);
@@ -2641,6 +2575,7 @@ void MacCaptionPanel::hide() {
         impl_->state.resetForHide();
         impl_->layoutDirty = false;
         impl_->stopAnimTimer();
+        impl_->cancelCaretFadeTimer();
         [impl_->meterTimer invalidate];
         impl_->meterTimer = nil;
         [impl_->lockHoverTimer invalidate];
@@ -2758,19 +2693,20 @@ void MacCaptionPanel::applySnapshot(const CaptionViewSnapshot& snap) {
         if (!impl_->state.receiveSnapshot(snap, &immediateVisual)) {
             return;
         }
-        impl_->capturePendingTransferOrigins();
         if (impl_->visible && !impl_->minimized) {
+            impl_->cancelCaretFadeTimer();
             if (immediateVisual) impl_->layoutDirty = true;
             const bool liveUnpaused = impl_->state.isSessionLiveUnpaused();
             const bool focusDim = !impl_->state.transparentMode && !impl_->chrome.tallFeedMode;
             const bool needMotion = impl_->state.textAnim.needsContinuousVSync(liveUnpaused, focusDim) || impl_->state.isScrollMoving();
             if (needMotion) {
-                const bool fullRate = (!impl_->state.pinnedToLive && impl_->state.isScrollMoving()) ||
-                                      impl_->state.textAnim.hasActiveVisualTransition(focusDim);
-                impl_->ensureAnimTimer(fullRate);
-            } else if (immediateVisual) {
-                impl_->rebuildLayouts(false, false);
-                impl_->syncAllLayers();
+                impl_->ensureAnimTimer();
+            } else {
+                if (immediateVisual) {
+                    impl_->rebuildLayouts(false, false);
+                    impl_->syncAllLayers();
+                }
+                impl_->armCaretFadeTimerIfNeeded();
             }
             impl_->syncMeterTimer();
         } else if (impl_->visible && immediateVisual) {
@@ -2783,16 +2719,26 @@ void MacCaptionPanel::setHoverLookupFreeze(bool frozen) {
     @autoreleasepool {
         bool thawed = false;
         if (!impl_->state.setHoverFreeze(frozen, thawed)) return;
-        if (thawed) {
-            impl_->capturePendingTransferOrigins();
-            if (impl_->visible && !impl_->minimized) {
+        if (frozen) {
+            impl_->cancelCaretFadeTimer();
+            return;
+        }
+        if (impl_->visible && !impl_->minimized) {
+            impl_->cancelCaretFadeTimer();
+            if (thawed) {
                 impl_->rebuildLayouts(false, false);
                 impl_->syncAllLayers();
-                impl_->ensureAnimTimer(/*fullRate=*/false);
-                impl_->syncMeterTimer();
-            } else if (impl_->visible) {
-                impl_->layoutDirty = true;
             }
+            const bool liveUnpaused = impl_->state.isSessionLiveUnpaused();
+            const bool focusDim = !impl_->state.transparentMode && !impl_->chrome.tallFeedMode;
+            if (impl_->state.textAnim.needsContinuousVSync(liveUnpaused, focusDim) || impl_->state.isScrollMoving()) {
+                impl_->ensureAnimTimer();
+            } else {
+                impl_->armCaretFadeTimerIfNeeded();
+            }
+            impl_->syncMeterTimer();
+        } else if (impl_->visible && thawed) {
+            impl_->layoutDirty = true;
         }
     }
 }
@@ -2873,7 +2819,7 @@ bool MacCaptionPanel::tryResolveWordAtScreenPoint(int screenX,
         if (!impl_->chrome.jumpLivePillDip.empty() && impl_->chrome.jumpLivePillDip.contains(xDip, yDip)) return false;
         if (impl_->renderedLines.empty()) return false;
 
-        const float effScrollY = impl_->state.effectiveScrollY(2.0f);
+        const float effScrollY = impl_->state.effectiveScrollY(static_cast<float>(impl_->currentBackingScale()));
         const float baseY = impl_->chrome.bodyViewportDip.top - effScrollY;
 
         for (const auto& line : impl_->renderedLines) {
@@ -2906,7 +2852,8 @@ bool MacCaptionPanel::tryResolveWordAtScreenPoint(int screenX,
             if (idx >= lineEnd) idx = lineEnd - 1;
             if (idx > hitLm->strRange.location) {
                 const CGFloat caretAtIdx = CTLineGetOffsetForStringIndex(hitLm->line, idx, nullptr);
-                if (relX < caretAtIdx) --idx;
+                const CGFloat prevOff = CTLineGetOffsetForStringIndex(hitLm->line, idx - 1, nullptr);
+                if (relX >= std::min(prevOff, caretAtIdx) && relX < std::max(prevOff, caretAtIdx)) --idx;
             }
             if (idx < hitLm->strRange.location || idx >= static_cast<CFIndex>(c.u16.size())) continue;
 

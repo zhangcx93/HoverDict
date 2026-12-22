@@ -21,51 +21,40 @@
 
 namespace hoverdict {
 
-// Combines canonical ASR domain vocabulary hints and the recent finalized transcript tail into
-// a clean, meta-language-free `system` context string suitable for Qwen3-ASR.
 std::string buildLocalAsrSystemContext(const std::string& asrContextHint,
                                        const std::string& priorTranscriptTail,
                                        size_t maxBytes = 280);
 
-// Returns true if `rawTranscript` merely echoed the supplied `systemContext` (or `asrContextHint`)
-// verbatim instead of transcribing actual audio.
 bool isLocalAsrSystemPromptEcho(const std::string& rawTranscript,
                                 const std::string& asrContextHint,
                                 const std::string& systemContext);
 
-// Official Qwen3-ASR streaming rollback helper: rolls back the trailing `unfixedWords` (spaced
-// scripts) or `unfixedCjkChars` (unspaced CJK/Kana/Hangul) so the stable leading prefix can be
-// passed verbatim as native assistant prefill (`language <Lang><asr_text><prefix>`).
 std::string computeQwenAsrStablePrefix(const std::string& text,
                                        size_t unfixedWords = 5,
                                        size_t unfixedCjkChars = 8);
 
-// Extracts Qwen3-ASR's native `language <Name>` header (from llama-server `reasoning_content` or
-// raw `<asr_text>` output) and flags `language None` non-speech silence cleanly.
 bool parseQwenAsrLanguageHeader(const std::string& reasoningText,
                                 const std::string& rawContent,
                                 std::string& outLangHeader,
                                 bool& outIsSilence);
 
-// Maps Qwen3-ASR's native `language <Name>` metadata tag (e.g. `"language Chinese"`, `"language English"`)
-// to its BCP-47 language code (`"zh"`, `"en"`, `"ja"`, etc.) for API-native same-language detection.
 std::string mapQwenAsrLanguageHeaderToBcp47(const std::string& langHeader);
 
 struct LocalSpeechWindowConfig {
     size_t frameSamples = (kCaptionSampleRate * 20) / 1000; // 20 ms = 320 samples @ 16 kHz
-    size_t preRollFrames = 14;               // 280 ms onset pre-roll (prevents clipping soft opening syllables)
+    size_t preRollFrames = 14;               // 280 ms onset pre-roll
     size_t onsetSpeechFrames = 3;            // 60 ms consecutive voice to open utterance
     size_t minActiveVoiceFrames = 8;         // 160 ms minimum voiced speech
-    size_t endPauseSilenceFrames = 90;       // 1800 ms true turn-end pause (absorbs 0.7-1.5s thinking pauses so Stage-2 breaks by meaning!)
+    size_t endPauseSilenceFrames = 55;       // 1100 ms turn-end pause (absorbs 0.5-1.0s pauses; Stage-2 merge_prev handles longer mid-sentence pauses)
     size_t leadInMinFrames = 28;             // 560 ms fast first interim decode
     size_t redecodeStepFrames = 28;          // 560 ms baseline re-decode cadence (adapts to decode latency)
-    size_t softSlideFrames = 1000;           // 20.0 s soft cap for non-stop monologues (cuts ONLY on breath pause)
+    size_t softSlideFrames = 1000;           // 20.0 s soft cap for non-stop monologues
     size_t hardSlideFrames = 1300;           // 26.0 s hard ceiling for non-stop monologues
-    size_t keepAfterSlideFrames = 4;         // 80 ms tiny onset guard after valley cut (zero multi-second replay!)
+    size_t keepAfterSlideFrames = 4;         // 80 ms onset guard after valley cut
     size_t slideMicroPauseFrames = 9;        // 180 ms breath micro-pause preferred for soft monologue cut
-    size_t tailSilenceKeepFrames = 7;        // 140 ms trailing silence pad for crisp final consonants
+    size_t tailSilenceKeepFrames = 7;        // 140 ms trailing silence pad
     size_t minTrailSilenceForReuse = 6;      // 120 ms trailing silence already in interim -> 0 ms final reuse
-    size_t maxPendingFinals = 6;             // Retains opening utterances spoken during cold-start model load
+    size_t maxPendingFinals = 6;
 };
 
 struct LocalAsrDecodeTask {
@@ -81,9 +70,6 @@ struct LocalAsrDecodeTask {
     std::string cachedFinalLangHeader;
 };
 
-// Pure C++17 deterministic growing-window audio buffer + voice-band VAD + monologue valley cutter.
-// Holds each natural utterance as ONE continuous `utteranceId` (up to 20-26s) so Qwen3-ASR's native
-// assistant-prefix streaming keeps earlier words immutable with zero blind mid-sentence slicing.
 class LocalSpeechAudioWindow {
 public:
     explicit LocalSpeechAudioWindow(LocalSpeechWindowConfig cfg = {});
@@ -92,20 +78,13 @@ public:
     void feedPcm16(const int16_t* samples, size_t count);
     void flush();
 
-    // Pops highest-priority pending work: finalized utterances first, then a fresh growing-window
-    // interim snapshot of the active utterance if enough new audio has accumulated.
     bool tryPopNextTask(LocalAsrDecodeTask& outTask);
-
-    // Records a completed interim transcript so if the speaker finishes cleanly without further voice,
-    // the 700 ms pause commits immediately with 0 ms latency and 0 redundant GPU compute.
     bool recordInterimResult(uint64_t utteranceId,
                              uint64_t voicedFramesAtSnap,
                              size_t trailingSilenceAtSnap,
                              const std::string& transcript,
                              uint64_t totalFramesAtSnap = 0,
                              const std::string& langHeader = {});
-
-    // Dynamically adapts re-decode cadence and monologue ceiling to actual local GPU/CPU speed.
     void adaptToDecodeLatencyMs(uint64_t decodeMs);
 
     bool isInUtterance() const { return inUtterance_; }
@@ -152,7 +131,6 @@ private:
 
     bool hasCachedInterim_ = false;
     uint64_t cachedInterimUttId_ = 0;
-    uint64_t cachedInterimTotalFrames_ = 0;
     uint64_t cachedInterimVoiced_ = 0;
     size_t cachedInterimTrailSil_ = 0;
     std::string cachedInterimText_;
@@ -164,10 +142,6 @@ private:
     size_t effectiveHardSlideFrames_ = 1300;
 };
 
-// Dedicated native local speech adapter for `CaptionRouteKind::TwoStageLocalSpeech`
-// (Qwen3-ASR 0.6B / 1.7B on port 18082). Utilizes Qwen3-ASR's native assistant-prefix rollback
-// streaming (`language <Lang><asr_text><stable_prefix>`) and frozen per-turn system context,
-// emitting explicit `CaptionTurnUpdate` events with monotonic `turnId` and `stablePrefix`.
 class LocalSpeechStream {
 public:
     struct Callbacks {
@@ -192,13 +166,11 @@ public:
                           const std::shared_ptr<std::atomic<bool>>& cancelFlag,
                           bool requestWarmup);
 
-    // Optional loopback endpoint override for deterministic unit tests (bypasses llama-server spawn).
     void setEndpointOverrideForTests(const std::string& endpoint,
                                      const std::string& modelAlias,
                                      LocalSpeechWindowConfig winCfg = {});
 
     bool pushPcm16(const int16_t* samples, size_t count, bool acceptAudio);
-    void updatePromptHint(const std::string& hint);
     void setPaused(bool paused);
     void flushActiveSpeech();
     void resetWindow();
@@ -229,7 +201,6 @@ private:
     AppConfig cfgSnap_;
     InstalledModel speechModel_;
     std::shared_ptr<std::atomic<bool>> cancelFlag_;
-    std::string cachedPromptHint_;
     std::string testEndpointOverride_;
     std::string testModelOverride_;
     bool sessionReady_ = false;

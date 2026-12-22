@@ -399,13 +399,9 @@ void testCaptionContextWarmupAndVisualAccumulation() {
                   static_cast<size_t>(2));
         EXPECT_EQ(gemDed.get("setup").get("inputAudioTranscription").get("customVocabulary").asArray()[0].asString(),
                   std::string("Overwatch"));
-
-        // Non-dedicated native audio fallback includes domain vocabulary hint in systemInstruction
-        JsonValue gemFb;
-        EXPECT_TRUE(JsonValue::parse(
-            buildGeminiLiveSetupJson("gemini-2.5-flash-native-audio-preview-12-2025", false, true, "", "Overwatch, MAX"), gemFb));
-        const std::string sysTxt = gemFb.get("setup").get("systemInstruction").get("parts").asArray()[0].get("text").asString();
-        EXPECT_TRUE(sysTxt.find("Overwatch, MAX") != std::string::npos);
+        EXPECT_EQ(gemDed.get("setup").get("realtimeInputConfig").get("automaticActivityDetection").get("silenceDurationMs").asInt(), 500);
+        EXPECT_EQ(gemDed.get("setup").get("realtimeInputConfig").get("automaticActivityDetection").get("endOfSpeechSensitivity").asString(),
+                  std::string("END_SENSITIVITY_LOW"));
     }
 
     // 4) CaptionReconciler multi-turn bilingual dialogue context & context-reasoner transcript
@@ -478,8 +474,6 @@ void testCaptionContextWarmupAndVisualAccumulation() {
         fastPol.startupWarmupDelayMs = 20ULL;
         fastPol.speechWarmupMinGapMs = 30ULL;
         fastPol.speechWarmupMinSegments = 2;
-        fastPol.deepWarmupMinGapMs = 35ULL;
-        fastPol.deepWarmupMinSegments = 4;
         fastPol.steadyIntervalCloudMs = 40ULL;
         fastPol.steadyIntervalLocalMs = 40ULL;
         fastPol.steadyMinNewSegments = 2;
@@ -630,91 +624,37 @@ void testCaptionContextWarmupAndVisualAccumulation() {
         EXPECT_EQ(reqs.size(), static_cast<size_t>(1));
         EXPECT_TRUE(reqs[0].systemPrompt.find("<scene>") != std::string::npos);
         EXPECT_TRUE(reqs[0].systemPrompt.find("Overwatch 2") != std::string::npos);
-        EXPECT_TRUE(reqs[0].systemPrompt.find("HIGHLY CONFIDENT") != std::string::npos);
-        EXPECT_TRUE(reqs[0].systemPrompt.find("official/idiomatic") != std::string::npos);
+        EXPECT_TRUE(reqs[0].systemPrompt.find("homophone") != std::string::npos);
         EXPECT_TRUE(reqs[0].userText.find("<ctx>") != std::string::npos);
         EXPECT_TRUE(reqs[0].userText.find("=>") != std::string::npos);
         transSrv.stop();
     }
 
-    // 7) Hybrid two-tier translation: interim draft runs on fast `interimModel`, and FINAL upgrades cleanly
-    //    on smarter `model` (even with identical normalized text!) WITHOUT anchoring on the lite `<draft>`!
+    // 7) Helium Vision Context compact JSON (`{"topic","glossary","asr"}`) parsing & CJK 2-char bigram domain-switch
     {
-        LoopbackContextMockServer tierSrv;
-        EXPECT_TRUE(tierSrv.start([](size_t, const CapturedHttpRequest& req) -> std::string {
-            if (req.model == "mock-flash-lite") {
-                return "\xE6\x8A\x8A\xE4\xBB\x96\xE4\xBB\xAC\xE5\x85\xA8" "ban\xE4\xBA\x86\xE5\x90\xA7";
-            }
-            return "\xE6\x88\x91\xE5\x8E\xBB\xE5\xAF\xB9\xE9\x9D\xA2\xE6\x8A\x8A\xE8\xB7\xAF\xE9\x9C\xB8\xE7\xA6\x81\xE6\x8E\x89\xE5\x90\xA7\xE3\x80\x82";
-        }, /*streamSse=*/true));
+        CaptionSessionContext jsonCtx;
+        EXPECT_TRUE(parseCaptionContextReply(
+            R"({"topic":"PyTorch CUDA Kernel Optimization","glossary":"CUDA=CUDA; warp=\u7EBF\u7A0B\u675F","asr":"PyTorch, CUDA, Triton"})",
+            jsonCtx));
+        EXPECT_EQ(jsonCtx.topic, std::string("PyTorch CUDA Kernel Optimization"));
+        EXPECT_TRUE(jsonCtx.glossary.find("warp=") != std::string::npos);
+        EXPECT_TRUE(jsonCtx.asrHints.find("Triton") != std::string::npos);
 
-        CaptionTranslationPool hpool;
-        std::mutex hmu;
-        std::condition_variable hcv;
-        bool interimDone = false;
-        bool finalDone = false;
-        std::string interimTr, finalTr;
+        // CJK bigram domain-switch detection: same-domain Chinese slides keep glossary; switched Chinese topic replaces!
+        CaptionSessionContext zhSlideA;
+        zhSlideA.topic = "\xE6\xB7\xB1\xE5\xBA\xA6\xE5\xAD\xA6\xE4\xB9\xA0\xE6\x9E\xB6\xE6\x9E\x84\xE5\x88\x86\xE4\xBA\xAB"; // 深度学习架构分享
+        zhSlideA.glossary = "Transformer=\xE5\x8F\x98\xE6\x8D\xA2\xE5\x99\xA8";
+        CaptionSessionContext zhSlideB;
+        zhSlideB.topic = "\xE6\xB7\xB1\xE5\xBA\xA6\xE5\xAD\xA6\xE4\xB9\xA0\xE6\x80\xA7\xE8\x83\xBD\xE4\xBC\x98\xE5\x8C\x96"; // 深度学习性能优化
+        const CaptionSessionContext zhKept = mergeCaptionContextTurn(zhSlideA, zhSlideB, true, false);
+        EXPECT_TRUE(zhKept.glossary.find("Transformer") != std::string::npos);
 
-        CaptionTranslateCallbacks hcbs;
-        hcbs.onFinished = [&](uint64_t, uint64_t, bool ok, const std::string& tr, bool isFinal, const std::string&) {
-            if (!ok) return;
-            std::lock_guard<std::mutex> lk(hmu);
-            if (!isFinal) {
-                interimDone = true;
-                interimTr = tr;
-            } else {
-                finalDone = true;
-                finalTr = tr;
-            }
-            hcv.notify_all();
-        };
-        AppConfig hcfg;
-        hpool.configure(hcfg, std::move(hcbs));
-        hpool.resetSession(1);
-
-        CaptionTranslateTarget htgt;
-        htgt.endpoint = "http://127.0.0.1:" + std::to_string(tierSrv.port()) + "/v1/chat/completions";
-        htgt.model = "mock-flash-smart";
-        htgt.interimModel = "mock-flash-lite";
-        htgt.targetLanguage = "Simplified Chinese";
-
-        CaptionTranslateJob liveJob;
-        liveJob.segId = 9;
-        liveJob.sessionGen = 1;
-        liveJob.originalText = "\xEA\xB7\xB8\xEB\x83\xA5 \xEC\x83\x81\xEB\x8C\x80\xED\x8C\x80 \xEA\xB0\x80 \xEA\xB0\x80\xEC\xA7\x80\xEA\xB3\xA0 \xED\x98\xB8\xEA\xB5\xAC \xEB\xB0\xB4 \xED\x95\xA0\xEA\xB2\x8C\xEC\x9A\x94";
-        liveJob.isFinal = false;
-        liveJob.target = htgt;
-        hpool.submit(std::move(liveJob));
-        {
-            std::unique_lock<std::mutex> lk(hmu);
-            hcv.wait_for(lk, std::chrono::seconds(4), [&]() { return interimDone; });
-        }
-        EXPECT_TRUE(interimDone);
-        EXPECT_TRUE(interimTr.find("ban") != std::string::npos);
-
-        // Final arrives with same normalized wording + period AND passes the lite interim as existingTranslationDraft:
-        // MUST NOT reuse lite cache AND MUST NOT send `<draft>` to smart final model!
-        CaptionTranslateJob finalJob;
-        finalJob.segId = 9;
-        finalJob.sessionGen = 1;
-        finalJob.originalText = "\xEA\xB7\xB8\xEB\x83\xA5 \xEC\x83\x81\xEB\x8C\x80\xED\x8C\x80 \xEA\xB0\x80 \xEA\xB0\x80\xEC\xA7\x80\xEA\xB3\xA0 \xED\x98\xB8\xEA\xB5\xAC \xEB\xB0\xB4 \xED\x95\xA0\xEA\xB2\x8C\xEC\x9A\x94.";
-        finalJob.existingTranslationDraft = interimTr;
-        finalJob.isFinal = true;
-        finalJob.target = htgt;
-        hpool.submit(std::move(finalJob));
-        {
-            std::unique_lock<std::mutex> lk(hmu);
-            hcv.wait_for(lk, std::chrono::seconds(4), [&]() { return finalDone; });
-        }
-        EXPECT_TRUE(finalDone);
-        EXPECT_TRUE(finalTr.find("\xE8\xB7\xAF\xE9\x9C\xB8") != std::string::npos);
-
-        auto hreqs = tierSrv.recordedRequests();
-        EXPECT_EQ(hreqs.size(), static_cast<size_t>(2));
-        EXPECT_EQ(hreqs[0].model, std::string("mock-flash-lite"));
-        EXPECT_EQ(hreqs[1].model, std::string("mock-flash-smart"));
-        EXPECT_TRUE(hreqs[1].userText.find("<draft>") == std::string::npos);
-        tierSrv.stop();
+        CaptionSessionContext zhCooking;
+        zhCooking.topic = "\xE5\xB7\x9D\xE8\x8F\x9C\xE5\xAE\xB6\xE5\xB8\xB8\xE7\x83\xB9\xE9\xA5\xAA\xE6\x95\x99\xE7\xA8\x8B"; // 川菜家常烹饪教程
+        zhCooking.glossary = "\xE8\x8A\xB1\xE6\xA4\x92=Sichuan pepper";
+        const CaptionSessionContext zhSwitched = mergeCaptionContextTurn(zhSlideA, zhCooking, true, false);
+        EXPECT_TRUE(zhSwitched.glossary.find("Transformer") == std::string::npos);
+        EXPECT_TRUE(zhSwitched.glossary.find("\xE8\x8A\xB1\xE6\xA4\x92") != std::string::npos);
     }
 
     // 8) ASR prompt safety (`formatForAsrPrompt()`): NEVER leaks meta-language `topic` prose (prevents
@@ -868,7 +808,6 @@ void testCaptionContextWarmupAndVisualAccumulation() {
         wpol.startupWarmupDelayMs = 15ULL;
         wpol.speechWarmupMinGapMs = 20ULL;
         wpol.speechWarmupMinSegments = 1;
-        wpol.deepWarmupMinGapMs = 60000ULL;
         wpol.steadyIntervalCloudMs = 60000ULL; // 60s steady interval: only WindowSwitchProbe can fire fast!
         wpol.windowSwitchProbeMs = 30ULL;
         wacc.setPolicyForTests(wpol);
@@ -905,13 +844,13 @@ void testCaptionContextWarmupAndVisualAccumulation() {
         EXPECT_EQ(updates.size(), static_cast<size_t>(2));
         EXPECT_TRUE(wacc.currentContext().glossary.find("\xE8\xB7\xAF\xE9\x9C\xB8") != std::string::npos);
 
-        // Geometry / opacity / display-mode `configure()` update MUST preserve accumulated context!
+        // Geometry / opacity / display-mode `updateConfig()` update MUST preserve accumulated context!
         AppConfig uiOnlyCfg = wcfg;
         uiOnlyCfg.captionPosX = 240;
         uiOnlyCfg.captionPosY = 320;
         uiOnlyCfg.captionWidth = 780;
         uiOnlyCfg.captionTransparent = true;
-        wacc.configure(uiOnlyCfg);
+        wacc.updateConfig(uiOnlyCfg);
         EXPECT_EQ(wacc.currentContext().revision, 2ULL);
         EXPECT_TRUE(wacc.currentContext().glossary.find("\xE8\xB7\xAF\xE9\x9C\xB8") != std::string::npos);
 
@@ -1107,16 +1046,7 @@ void testCaptionContextWarmupAndVisualAccumulation() {
             "\xE6\xA3\x80\xE7\xB4\xA2\xE5\xA2\x9E\xE5\xBC\xBA\xE7\x94\x9F\xE6\x88\x90, \xE6\xB3\xA8\xE6\x84\x8F\xE5\x8A\x9B\xE6\x9C\xBA\xE5\x88\xB6, \xE9\x87\x8F\xE5\x8C\x96\xE5\x8E\x8B\xE7\xBC\xA9, "
             "\xE5\xBE\xAE\xE8\xB0\x83\xE6\x8E\xA8\xE7\x90\x86, \xE6\x9C\xAC\xE5\x9C\xB0\xE9\x83\xA8\xE7\xBD\xB2, \xE4\xBD\x8E\xE5\xBB\xB6\xE8\xBF\x9F\xE6\xB5\x81\xE5\xBC\x8F";
         EXPECT_TRUE(parseCaptionContextReply(zhReply, zhCtx));
-        EXPECT_EQ(zhCtx.languageCodes.size(), static_cast<size_t>(2));
-        if (zhCtx.languageCodes.size() == 2) {
-            EXPECT_EQ(zhCtx.languageCodes[0], std::string("cmn-Hans-CN"));
-            EXPECT_EQ(zhCtx.languageCodes[1], std::string("en-US"));
-        }
         EXPECT_TRUE(zhCtx.glossary.find("\xE5\xA4\xA7\xE6\xA8\xA1\xE5\x9E\x8B(ASR:\xE5\xA4\xA7\xE7\xA3\xA8\xE5\x9E\x8B)=\xE5\xA4\xA7\xE6\xA8\xA1\xE5\x9E\x8B") != std::string::npos);
-        EXPECT_EQ(applyGlossaryAsrTrapRepairs(
-                      "\xE6\x88\x91\xE4\xBB\xAC\xE7\x94\xA8\xE8\xB4\xA8\xE6\x9C\xB4\xE5\x92\x8C\xE5\xA4\xA7\xE7\xA3\xA8\xE5\x9E\x8B\xE5\x81\x9A\xE6\xB5\x8B\xE8\xAF\x95\xE3\x80\x82",
-                      zhCtx.glossary),
-                  std::string("\xE6\x88\x91\xE4\xBB\xAC\xE7\x94\xA8\xE6\x99\xBA\xE8\xB0\xB1\xE5\x92\x8C\xE5\xA4\xA7\xE6\xA8\xA1\xE5\x9E\x8B\xE5\x81\x9A\xE6\xB5\x8B\xE8\xAF\x95\xE3\x80\x82"));
 
         // Compact OpenAI/Whisper prompt stays <= 220 bytes; Cloud vocabulary preserves > 220 bytes AND merges glossary keys!
         const std::string compactPrompt = zhCtx.formatForAsrPrompt();
@@ -1137,7 +1067,6 @@ void testCaptionContextWarmupAndVisualAccumulation() {
         EXPECT_TRUE(mergedZh.glossary.find("\xE6\x99\xBA\xE8\xB0\xB1") != std::string::npos);
         EXPECT_TRUE(mergedZh.asrHints.find("Metal") != std::string::npos);
         EXPECT_TRUE(mergedZh.asrHints.find("DeepSeek") != std::string::npos);
-        EXPECT_EQ(mergedZh.languageCodes.size(), static_cast<size_t>(2));
 
         // Hybrid Official Gemini config (`flash-lite` primary + `gemini-3.6-flash` translateModel):
         // background context reasoner automatically upgrades to the smarter non-lite Flash model!
@@ -1207,16 +1136,5 @@ void testCaptionContextWarmupAndVisualAccumulation() {
         EXPECT_TRUE(parsed.glossary.find("\xE5\xA4\xA7\xE6\xA8\xA1\xE5\x9E\x8B(ASR:\xE5\xA4\xA7\xE7\xA3\xA8\xE5\x9E\x8B)=\xE5\xA4\xA7\xE6\xA8\xA1\xE5\x9E\x8B") != std::string::npos);
         EXPECT_TRUE(parsed.glossary.find("MAX(ASR:\xEB\xA7\xA5\xEC\x8A\xA4)=MAX") != std::string::npos);
         EXPECT_TRUE(parsed.glossary.find("\xED\x98\xB8\xEA\xB7\xB8(ASR:\xED\x98\xB8\xEA\xB5\xAC)=\xE8\xB7\xAF\xE9\x9C\xB8") != std::string::npos);
-
-        // Defense-in-depth in applyGlossaryAsrTrapRepairs even on raw unparsed glossary strings
-        const std::string rawPoison =
-            "azteca(ASR:\xE9\x98\xBF\xE5\x85\xB9\xE7\x89\xB9\xE5\x85\x8B)=\xE9\x98\xBF\xE5\x85\xB9\xE7\x89\xB9\xE5\x85\x8B; "
-            "N\xC3\xBCwa(ASR:\xE5\xA5\xB3\xE5\xA8\xB2)=\xE5\xA5\xB3\xE5\xA8\xB2; "
-            "\xE5\xA4\xA7\xE6\xA8\xA1\xE5\x9E\x8B(ASR:\xE5\xA4\xA7\xE7\xA3\xA8\xE5\x9E\x8B)=\xE5\xA4\xA7\xE6\xA8\xA1\xE5\x9E\x8B";
-        const std::string zhSentence =
-            "\xE8\xBF\x99\xE5\xB0\xB1\xE6\x98\xAF\xE9\x98\xBF\xE5\x85\xB9\xE7\x89\xB9\xE5\x85\x8B\xE5\x92\x8C\xE5\xA5\xB3\xE5\xA8\xB2\xE7\x9A\x84\xE6\x95\x85\xE4\xBA\x8B\xEF\xBC\x8C\xE5\xA4\xA7\xE7\xA3\xA8\xE5\x9E\x8B\xE5\xBE\x88\xE5\xBC\xBA\xE3\x80\x82";
-        const std::string repaired = applyGlossaryAsrTrapRepairs(zhSentence, rawPoison);
-        EXPECT_EQ(repaired,
-                  std::string("\xE8\xBF\x99\xE5\xB0\xB1\xE6\x98\xAF\xE9\x98\xBF\xE5\x85\xB9\xE7\x89\xB9\xE5\x85\x8B\xE5\x92\x8C\xE5\xA5\xB3\xE5\xA8\xB2\xE7\x9A\x84\xE6\x95\x85\xE4\xBA\x8B\xEF\xBC\x8C\xE5\xA4\xA7\xE6\xA8\xA1\xE5\x9E\x8B\xE5\xBE\x88\xE5\xBC\xBA\xE3\x80\x82"));
     }
 }

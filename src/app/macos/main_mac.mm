@@ -686,6 +686,7 @@ private:
         const bool aiChanged = (cfg_.ai != next.ai);
         const bool langChanged = (cfg_.uiLanguage != next.uiLanguage);
         const bool captionBackendChanged = aiChanged || langChanged ||
+                                           (cfg_.captionUseLiveTranslate != next.captionUseLiveTranslate) ||
                                            (cfg_.targetLanguage != next.targetLanguage) ||
                                            (cfg_.sourceLanguages != next.sourceLanguages) ||
                                            (cfg_.captionSource != next.captionSource) ||

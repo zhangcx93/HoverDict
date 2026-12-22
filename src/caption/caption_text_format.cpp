@@ -1,928 +1,129 @@
 #include "caption/caption_text_format.h"
+#include "caption/caption_translator.h"
 #include "common/utf8.h"
 
 #include <algorithm>
-#include <cctype>
-#include <cstdint>
-#include <cstring>
 #include <vector>
 
 namespace hoverdict {
 
 namespace {
 
-bool isAsciiAlpha(char c) {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+bool isAsciiAlnumCh(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
 }
 
-bool isAsciiDigit(char c) {
-    return (c >= '0' && c <= '9');
-}
-
-bool isAsciiAlnum(char c) {
-    return isAsciiAlpha(c) || isAsciiDigit(c);
-}
-
-bool lookupLatexSymbol(const std::string& cmd, uint32_t& outCp) {
-    struct Entry { const char* name; uint32_t cp; };
-    static constexpr Entry kTable[] = {
-        // Greek lowercase
-        { "alpha", 0x03B1u }, { "beta", 0x03B2u }, { "gamma", 0x03B3u }, { "delta", 0x03B4u },
-        { "epsilon", 0x03B5u }, { "varepsilon", 0x03B5u }, { "zeta", 0x03B6u }, { "eta", 0x03B7u },
-        { "theta", 0x03B8u }, { "vartheta", 0x03B8u }, { "iota", 0x03B9u }, { "kappa", 0x03BAu },
-        { "lambda", 0x03BBu }, { "mu", 0x03BCu }, { "nu", 0x03BDu }, { "xi", 0x03BEu },
-        { "pi", 0x03C0u }, { "varpi", 0x03C0u }, { "rho", 0x03C1u }, { "varrho", 0x03C1u },
-        { "sigma", 0x03C3u }, { "varsigma", 0x03C2u }, { "tau", 0x03C4u }, { "upsilon", 0x03C5u },
-        { "phi", 0x03C6u }, { "varphi", 0x03C6u }, { "chi", 0x03C7u }, { "psi", 0x03C8u },
-        { "omega", 0x03C9u },
-        // Greek uppercase
-        { "Gamma", 0x0393u }, { "Delta", 0x0394u }, { "Theta", 0x0398u }, { "Lambda", 0x039Bu },
-        { "Xi", 0x039Eu }, { "Pi", 0x03A0u }, { "Sigma", 0x03A3u }, { "Upsilon", 0x03A5u },
-        { "Phi", 0x03A6u }, { "Psi", 0x03A8u }, { "Omega", 0x03A9u },
-        // Operators, relations, arrows, calculus, sets
-        { "times", 0x00D7u }, { "div", 0x00F7u }, { "pm", 0x00B1u }, { "mp", 0x2213u },
-        { "cdot", 0x00B7u }, { "ast", 0x2217u }, { "star", 0x22C6u }, { "circ", 0x00B0u },
-        { "degree", 0x00B0u }, { "prime", 0x2032u },
-        { "le", 0x2264u }, { "leq", 0x2264u }, { "leqslant", 0x2264u },
-        { "ge", 0x2265u }, { "geq", 0x2265u }, { "geqslant", 0x2265u },
-        { "ne", 0x2260u }, { "neq", 0x2260u }, { "approx", 0x2248u }, { "equiv", 0x2261u },
-        { "sim", 0x223Cu }, { "simeq", 0x2243u }, { "cong", 0x2245u }, { "propto", 0x221Du },
-        { "ll", 0x226Au }, { "gg", 0x226Bu },
-        { "infty", 0x221Eu }, { "partial", 0x2202u }, { "nabla", 0x2207u },
-        { "sum", 0x2211u }, { "prod", 0x220Fu }, { "int", 0x222Bu }, { "oint", 0x222Eu },
-        { "to", 0x2192u }, { "rightarrow", 0x2192u }, { "longrightarrow", 0x2192u },
-        { "leftarrow", 0x2190u }, { "longleftarrow", 0x2190u }, { "leftrightarrow", 0x2194u },
-        { "Rightarrow", 0x21D2u }, { "implies", 0x21D2u }, { "Leftarrow", 0x21D0u },
-        { "Leftrightarrow", 0x21D4u }, { "iff", 0x21D4u }, { "mapsto", 0x21A6u },
-        { "in", 0x2208u }, { "notin", 0x2209u }, { "subset", 0x2282u }, { "subseteq", 0x2286u },
-        { "supset", 0x2283u }, { "supseteq", 0x2287u }, { "cup", 0x222Au }, { "cap", 0x2229u },
-        { "forall", 0x2200u }, { "exists", 0x2203u }, { "emptyset", 0x2205u }, { "varnothing", 0x2205u },
-        { "neg", 0x00ACu }, { "lnot", 0x00ACu }, { "land", 0x2227u }, { "lor", 0x2228u },
-        { "angle", 0x2220u }, { "perp", 0x22A5u }, { "parallel", 0x2225u }, { "triangle", 0x25B3u },
-        { "therefore", 0x2234u }, { "because", 0x2235u },
-        { "ldots", 0x2026u }, { "cdots", 0x2026u }, { "dots", 0x2026u }, { "vdots", 0x22EEu }
-    };
-    for (const auto& e : kTable) {
-        if (cmd == e.name) {
-            outCp = e.cp;
-            return true;
-        }
+bool hasMarkdownSyntax(const std::string& s) {
+    for (size_t i = 0; i < s.size(); ++i) {
+        const char c = s[i];
+        if (c == '`' || c == '[') return true;
+        if ((c == '*' || c == '_' || c == '~') && i + 1 < s.size() && s[i + 1] == c) return true;
     }
     return false;
 }
 
-bool isLatexFunctionWord(const std::string& cmd) {
-    static constexpr const char* kFuncs[] = {
-        "sin", "cos", "tan", "cot", "sec", "csc", "arcsin", "arccos", "arctan",
-        "sinh", "cosh", "tanh", "log", "ln", "exp", "lim", "sup", "inf",
-        "max", "min", "arg", "det", "gcd", "mod", "bmod", "pmod", "deg", "dim", "ker", "Pr"
-    };
-    for (const char* f : kFuncs) {
-        if (cmd == f) return true;
-    }
-    return false;
-}
-
-bool isLatexWrapperCommand(const std::string& cmd) {
-    static constexpr const char* kWrappers[] = {
-        "text", "textrm", "textbf", "textit", "mathrm", "mathbf", "mathit", "mathsf",
-        "mathtt", "mathcal", "mathbb", "mathfrak", "operatorname", "boldsymbol",
-        "overline", "underline", "hat", "widehat", "tilde", "widetilde", "vec", "bar", "dot", "ddot",
-        "boxed", "color"
-    };
-    for (const char* w : kWrappers) {
-        if (cmd == w) return true;
-    }
-    return false;
-}
-
-bool isLatexIgnoredSizer(const std::string& cmd) {
-    static constexpr const char* kSizers[] = {
-        "left", "right", "big", "Big", "bigg", "Bigg", "bigl", "bigr", "Bigl", "Bigr",
-        "displaystyle", "textstyle", "scriptstyle", "limits", "nolimits", "rm", "bf", "it"
-    };
-    for (const char* s : kSizers) {
-        if (cmd == s) return true;
-    }
-    return false;
-}
-
-bool superscriptCodepoint(char c, uint32_t& outCp) {
-    switch (c) {
-        case '0': outCp = 0x2070u; return true;
-        case '1': outCp = 0x00B9u; return true;
-        case '2': outCp = 0x00B2u; return true;
-        case '3': outCp = 0x00B3u; return true;
-        case '4': case '5': case '6': case '7': case '8': case '9':
-            outCp = 0x2070u + static_cast<uint32_t>(c - '0'); return true;
-        case '+': outCp = 0x207Au; return true;
-        case '-': outCp = 0x207Bu; return true;
-        case '=': outCp = 0x207Cu; return true;
-        case '(': outCp = 0x207Du; return true;
-        case ')': outCp = 0x207Eu; return true;
-        case 'i': outCp = 0x2071u; return true;
-        case 'n': outCp = 0x207Fu; return true;
-        case 'x': outCp = 0x02E3u; return true;
-        case 'y': outCp = 0x02B8u; return true;
-        case 'k': outCp = 0x1D4Fu; return true;
-        case 'm': outCp = 0x1D50u; return true;
-        case 't': outCp = 0x1D57u; return true;
-        case 'T': outCp = 0x1D40u; return true;
-        default: return false;
-    }
-}
-
-bool subscriptCodepoint(char c, uint32_t& outCp) {
-    if (c >= '0' && c <= '9') {
-        outCp = 0x2080u + static_cast<uint32_t>(c - '0');
-        return true;
-    }
-    switch (c) {
-        case '+': outCp = 0x208Au; return true;
-        case '-': outCp = 0x208Bu; return true;
-        case '=': outCp = 0x208Cu; return true;
-        case '(': outCp = 0x208Du; return true;
-        case ')': outCp = 0x208Eu; return true;
-        case 'a': outCp = 0x2090u; return true;
-        case 'e': outCp = 0x2091u; return true;
-        case 'o': outCp = 0x2092u; return true;
-        case 'x': outCp = 0x2093u; return true;
-        case 'h': outCp = 0x2095u; return true;
-        case 'k': outCp = 0x2096u; return true;
-        case 'l': outCp = 0x2097u; return true;
-        case 'm': outCp = 0x2098u; return true;
-        case 'n': outCp = 0x2099u; return true;
-        case 'p': outCp = 0x209Au; return true;
-        case 's': outCp = 0x209Bu; return true;
-        case 't': outCp = 0x209Cu; return true;
-        case 'i': outCp = 0x1D62u; return true;
-        case 'r': outCp = 0x1D63u; return true;
-        case 'u': outCp = 0x1D64u; return true;
-        case 'v': outCp = 0x1D65u; return true;
-        case 'j': outCp = 0x2C7Cu; return true;
-        default: return false;
-    }
-}
-
-bool extractBracedGroup(const std::string& s, size_t& pos, std::string& out) {
-    while (pos < s.size() && s[pos] == ' ') ++pos;
-    if (pos >= s.size()) return false;
-    if (s[pos] != '{') {
-        // Single-token fallback (e.g. \frac12 or ^2 or ^\circ)
-        if (s[pos] == '\\') {
-            size_t j = pos + 1;
-            while (j < s.size() && isAsciiAlpha(s[j])) ++j;
-            if (j == pos + 1 && j < s.size()) ++j;
-            out = s.substr(pos, j - pos);
-            pos = j;
-            return true;
-        }
-        size_t next = pos;
-        decodeUtf8Codepoint(s, next);
-        out = s.substr(pos, next - pos);
-        pos = next;
-        return true;
-    }
-    int depth = 0;
-    const size_t start = pos + 1;
-    size_t i = pos;
-    while (i < s.size()) {
-        if (s[i] == '\\' && i + 1 < s.size()) {
-            i += 2;
-            continue;
-        }
-        if (s[i] == '{') {
-            ++depth;
-        } else if (s[i] == '}') {
-            --depth;
-            if (depth == 0) {
-                out = s.substr(start, i - start);
-                pos = i + 1;
-                return true;
-            }
-        }
-        ++i;
-    }
-    // Unclosed brace (streaming partial): take remainder cleanly
-    out = s.substr(start);
-    pos = s.size();
-    return true;
-}
-
-bool needsParensInFraction(const std::string& s) {
-    if (s.size() <= 1) return false;
-    for (char c : s) {
-        if (c == '+' || c == '-' || c == ' ') return true;
-    }
-    return false;
-}
-
-std::string convertLatexMathInner(const std::string& inner, int depth = 0) {
-    if (inner.empty() || depth > 6) return inner;
+std::string stripSafeInlineMarkdown(const std::string& in, bool streamingPartial) {
     std::string out;
-    out.reserve(inner.size() + 16);
-
+    out.reserve(in.size());
     size_t i = 0;
-    while (i < inner.size()) {
-        const char c = inner[i];
-        if (c == '\\') {
-            if (i + 1 >= inner.size()) break;
-            const char nxt = inner[i + 1];
-            // Escaped punctuation & spacing commands
-            if (!isAsciiAlpha(nxt)) {
-                i += 2;
-                if (nxt == ',' || nxt == ';' || nxt == ':' || nxt == ' ') {
-                    if (!out.empty() && out.back() != ' ') out.push_back(' ');
-                } else if (nxt == '!') {
-                    // Negative thin space -> omit
-                } else if (nxt == '\\') {
-                    if (!out.empty() && out.back() != ' ') out.push_back(' ');
-                } else if (nxt == '{' || nxt == '}' || nxt == '%' || nxt == '$' ||
-                           nxt == '&' || nxt == '#' || nxt == '_' || nxt == '|') {
-                    out.push_back(nxt);
-                }
-                continue;
-            }
-            size_t j = i + 1;
-            while (j < inner.size() && isAsciiAlpha(inner[j])) ++j;
-            const std::string cmd = inner.substr(i + 1, j - (i + 1));
-            i = j;
-
-            if (cmd == "frac" || cmd == "dfrac" || cmd == "tfrac" || cmd == "cfrac") {
-                std::string numRaw, denRaw;
-                if (extractBracedGroup(inner, i, numRaw) && extractBracedGroup(inner, i, denRaw)) {
-                    std::string num = trimAscii(convertLatexMathInner(numRaw, depth + 1));
-                    std::string den = trimAscii(convertLatexMathInner(denRaw, depth + 1));
-                    if (!num.empty() && !den.empty()) {
-                        if (needsParensInFraction(num)) num = "(" + num + ")";
-                        if (needsParensInFraction(den)) den = "(" + den + ")";
-                        out += num + "/" + den;
-                    } else if (!num.empty()) {
-                        out += num;
-                    }
-                }
-                continue;
-            }
-            if (cmd == "sqrt") {
-                std::string rootIdx;
-                while (i < inner.size() && inner[i] == ' ') ++i;
-                if (i < inner.size() && inner[i] == '[') {
-                    const size_t closeB = inner.find(']', i + 1);
-                    if (closeB != std::string::npos) {
-                        rootIdx = trimAscii(convertLatexMathInner(inner.substr(i + 1, closeB - i - 1), depth + 1));
-                        i = closeB + 1;
-                    }
-                }
-                std::string bodyRaw;
-                if (extractBracedGroup(inner, i, bodyRaw)) {
-                    std::string body = trimAscii(convertLatexMathInner(bodyRaw, depth + 1));
-                    if (!body.empty()) {
-                        if (rootIdx == "3") {
-                            encodeUtf8Codepoint(0x221Bu, out); // ∛
-                        } else {
-                            if (!rootIdx.empty() && rootIdx != "2") {
-                                bool allSup = true;
-                                std::string sup;
-                                for (char rc : rootIdx) {
-                                    uint32_t scp = 0;
-                                    if (superscriptCodepoint(rc, scp)) encodeUtf8Codepoint(scp, sup);
-                                    else { allSup = false; break; }
-                                }
-                                out += allSup ? sup : (rootIdx + "th ");
-                            }
-                            encodeUtf8Codepoint(0x221Au, out); // √
-                        }
-                        if (needsParensInFraction(body)) out += "(" + body + ")";
-                        else out += body;
-                    }
-                }
-                continue;
-            }
-            if (cmd == "quad" || cmd == "qquad") {
-                if (!out.empty() && out.back() != ' ') out.push_back(' ');
-                continue;
-            }
-            if (isLatexIgnoredSizer(cmd)) {
-                continue;
-            }
-            if (isLatexWrapperCommand(cmd)) {
-                if (cmd == "color") {
-                    std::string discardColor;
-                    extractBracedGroup(inner, i, discardColor);
-                    continue;
-                }
-                std::string wrapped;
-                if (extractBracedGroup(inner, i, wrapped)) {
-                    out += convertLatexMathInner(wrapped, depth + 1);
-                }
-                continue;
-            }
-            uint32_t symCp = 0;
-            if (lookupLatexSymbol(cmd, symCp)) {
-                encodeUtf8Codepoint(symCp, out);
-                continue;
-            }
-            if (isLatexFunctionWord(cmd)) {
-                out += cmd;
-                continue;
-            }
-            // Unknown command: keep readable name without backslash
-            out += cmd;
-            continue;
-        }
-
-        if (c == '^' || c == '_') {
-            const bool isSup = (c == '^');
-            ++i;
-            std::string argRaw;
-            if (!extractBracedGroup(inner, i, argRaw)) continue;
-            const std::string arg = trimAscii(convertLatexMathInner(argRaw, depth + 1));
-            if (arg.empty()) continue;
-
-            // Special degree / prime superscripts already converted to ° / ′
-            if (isSup && (arg == "\xC2\xB0" || arg == "\xE2\x80\xB2")) {
-                out += arg;
-                continue;
-            }
-
-            bool allMapped = true;
-            std::string mapped;
-            for (char ac : arg) {
-                if (ac == ' ') continue;
-                uint32_t mcp = 0;
-                const bool ok = isSup ? superscriptCodepoint(ac, mcp) : subscriptCodepoint(ac, mcp);
-                if (!ok) { allMapped = false; break; }
-                encodeUtf8Codepoint(mcp, mapped);
-            }
-            if (allMapped && !mapped.empty()) {
-                out += mapped;
-            } else {
-                out.push_back(isSup ? '^' : '_');
-                if (countUtf8Codepoints(arg) > 1 && isSup) out += "(" + arg + ")";
-                else out += arg;
-            }
-            continue;
-        }
-
-        if (c == '{' || c == '}') {
-            ++i;
-            continue;
-        }
-
-        out.push_back(c);
-        ++i;
-    }
-
-    // Collapse redundant spaces inside converted math
-    std::string compact;
-    compact.reserve(out.size());
-    bool prevSp = false;
-    for (char ch : out) {
-        if (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r') {
-            if (!compact.empty() && !prevSp) {
-                compact.push_back(' ');
-                prevSp = true;
-            }
-        } else {
-            compact.push_back(ch);
-            prevSp = false;
-        }
-    }
-    return trimAscii(compact);
-}
-
-bool looksLikeInlineLatexMath(const std::string& inner) {
-    if (inner.empty() || inner.size() > 180) return false;
-    if (inner.front() == ' ' || inner.back() == ' ') return false;
-
-    // Protect normal currency spans like "$5 to $10", "$100,000 and $200"
-    if (isAsciiDigit(inner[0])) {
-        size_t p = 0;
-        while (p < inner.size() && (isAsciiDigit(inner[p]) || inner[p] == '.' || inner[p] == ',')) ++p;
-        if (p < inner.size() && inner[p] == ' ') {
-            size_t q = p + 1;
-            size_t wordLen = 0;
-            while (q < inner.size() && isAsciiAlpha(inner[q])) { ++q; ++wordLen; }
-            if (wordLen >= 2) return false;
-        }
-    }
-
-    bool hasLatexSyntax = false;
-    bool hasMathOp = false;
-    bool hasAlpha = false;
-    int consecutiveWords = 0;
-    int curWordLen = 0;
-    for (size_t i = 0; i < inner.size(); ++i) {
-        const char c = inner[i];
-        if (c == '\\' || c == '^' || c == '_' || c == '{' || c == '}') {
-            hasLatexSyntax = true;
-        } else if (c == '=' || c == '+' || c == '-' || c == '*' || c == '/' ||
-                   c == '<' || c == '>' || c == '|') {
-            hasMathOp = true;
-        }
-        if (isAsciiAlpha(c)) {
-            hasAlpha = true;
-            ++curWordLen;
-        } else {
-            if (curWordLen >= 3) ++consecutiveWords;
-            else if (c != ' ') consecutiveWords = 0;
-            curWordLen = 0;
-        }
-        if (!hasLatexSyntax && consecutiveWords >= 2) return false;
-    }
-    if (curWordLen >= 3) ++consecutiveWords;
-
-    if (hasLatexSyntax) return true;
-    if (hasMathOp && consecutiveWords <= 1) {
-        const char last = inner.back();
-        const bool danglingBinaryOp = (last == '+' || last == '-' || last == '*' || last == '/');
-        if (isAsciiDigit(inner[0]) && !hasAlpha && danglingBinaryOp) return false;
-        return true;
-    }
-    // Short single-variable or function call math: $x$, $r$, $f(x)$, $2x$, $n$
-    if (inner.size() <= 8 && consecutiveWords == 0 && hasAlpha) {
-        return true;
-    }
-    return false;
-}
-
-std::string replaceLatexDelimitersAndBareCommands(const std::string& input, bool streamingPartial) {
-    std::string out;
-    out.reserve(input.size());
-
-    size_t i = 0;
-    while (i < input.size()) {
-        // 1) Display math $$...$$
-        if (input[i] == '$' && i + 1 < input.size() && input[i + 1] == '$') {
-            const size_t close = input.find("$$", i + 2);
+    while (i < in.size()) {
+        // Inline code: `code`
+        if (in[i] == '`') {
+            const size_t close = in.find('`', i + 1);
             if (close != std::string::npos) {
-                out += convertLatexMathInner(input.substr(i + 2, close - (i + 2)));
-                i = close + 2;
+                out.append(in, i + 1, close - (i + 1));
+                i = close + 1;
                 continue;
             }
             if (streamingPartial) {
-                const std::string tail = input.substr(i + 2);
-                if (!tail.empty()) {
-                    // Trim incomplete trailing \cmd while streaming
-                    const size_t lastBs = tail.rfind('\\');
-                    if (lastBs != std::string::npos && lastBs + 1 < tail.size()) {
-                        bool onlyLetters = true;
-                        for (size_t k = lastBs + 1; k < tail.size(); ++k) {
-                            if (!isAsciiAlpha(tail[k])) { onlyLetters = false; break; }
-                        }
-                        if (onlyLetters) {
-                            out += convertLatexMathInner(tail.substr(0, lastBs));
-                            break;
-                        }
-                    }
-                    out += convertLatexMathInner(tail);
-                }
+                out.append(in, i + 1, in.size() - (i + 1));
                 break;
             }
         }
 
-        // 2) Inline \(...\) or display \[...\]
-        if (input[i] == '\\' && i + 1 < input.size() && (input[i + 1] == '(' || input[i + 1] == '[')) {
-            const char closeChar = (input[i + 1] == '(') ? ')' : ']';
-            const std::string closeTok = std::string("\\") + closeChar;
-            const size_t close = input.find(closeTok, i + 2);
-            if (close != std::string::npos) {
-                out += convertLatexMathInner(input.substr(i + 2, close - (i + 2)));
-                i = close + 2;
-                continue;
-            }
-            if (streamingPartial) {
-                const std::string tail = input.substr(i + 2);
-                if (!tail.empty()) out += convertLatexMathInner(tail);
-                break;
+        // Markdown link: [label](https://...)
+        if (in[i] == '[') {
+            const size_t rb = in.find(']', i + 1);
+            if (rb != std::string::npos && rb + 1 < in.size() && in[rb + 1] == '(') {
+                const size_t rp = in.find(')', rb + 2);
+                if (rp != std::string::npos) {
+                    const std::string url = in.substr(rb + 2, rp - (rb + 2));
+                    if (url.find("://") != std::string::npos || url.rfind("www.", 0) == 0 ||
+                        url.rfind("mailto:", 0) == 0) {
+                        out.append(in, i + 1, rb - (i + 1));
+                        i = rp + 1;
+                        continue;
+                    }
+                }
             }
         }
 
-        // 3) Inline $...$
-        if (input[i] == '$' && (i == 0 || input[i - 1] != '\\')) {
-            const size_t close = input.find('$', i + 1);
-            if (close != std::string::npos && close > i + 1) {
-                const bool secondCurrency =
-                    isAsciiDigit(input[i + 1]) &&
-                    (close + 1 < input.size() && isAsciiDigit(input[close + 1]));
-                const std::string inner = input.substr(i + 1, close - (i + 1));
-                if (!secondCurrency && looksLikeInlineLatexMath(inner)) {
-                    out += convertLatexMathInner(inner);
-                    i = close + 1;
+        // Doubled emphasis markers only: **bold**, __bold__, ~~strike~~
+        // (Avoids single `*` / `_` which corrupt snake_case identifiers and "C* algebra".)
+        if ((in[i] == '*' || in[i] == '_' || in[i] == '~') &&
+            i + 1 < in.size() && in[i + 1] == in[i]) {
+            const char d = in[i];
+            // Never strip `__` inside an identifier like `foo__bar`.
+            if (d == '_' && i > 0 && isAsciiAlnumCh(in[i - 1])) {
+                out.push_back(in[i++]);
+                continue;
+            }
+            size_t close = i + 2;
+            while (close + 1 < in.size()) {
+                if (in[close] == d && in[close + 1] == d) break;
+                ++close;
+            }
+            if (close + 1 < in.size() && in[close] == d && in[close + 1] == d) {
+                if (d != '_' || close + 2 >= in.size() || !isAsciiAlnumCh(in[close + 2])) {
+                    out.append(in, i + 2, close - (i + 2));
+                    i = close + 2;
                     continue;
                 }
             } else if (streamingPartial) {
-                // Dangling `$` or `$\pi...` at the very end of an in-progress SSE stream
-                const std::string tail = input.substr(i + 1);
-                if (tail.empty()) {
-                    // Hold bare trailing `$` so it doesn't flash right before `\pi` arrives
-                    break;
-                }
-                if (tail[0] == '\\' || tail.find('\\') != std::string::npos ||
-                    tail.find('^') != std::string::npos || tail.find('_') != std::string::npos) {
-                    // Check if tail ends with an incomplete \cmd (no space/delimiter after letters)
-                    const size_t lastBs = tail.rfind('\\');
-                    bool trailingIncompleteCmd = (lastBs != std::string::npos);
-                    if (trailingIncompleteCmd) {
-                        for (size_t k = lastBs + 1; k < tail.size(); ++k) {
-                            if (!isAsciiAlpha(tail[k])) { trailingIncompleteCmd = false; break; }
-                        }
-                    }
-                    if (trailingIncompleteCmd) {
-                        const std::string cmdSoFar = tail.substr(lastBs + 1);
-                        uint32_t dummy = 0;
-                        if (cmdSoFar.empty() || !lookupLatexSymbol(cmdSoFar, dummy)) {
-                            out += convertLatexMathInner(tail.substr(0, lastBs));
-                            break;
-                        }
-                    }
-                    out += convertLatexMathInner(tail);
-                    break;
-                }
+                out.append(in, i + 2, in.size() - (i + 2));
+                break;
             }
         }
 
-        // 4) Bare LaTeX math commands outside `$...$` (e.g. "\pi r^2" or "\approx 0.907")
-        //    Guard against Windows paths like "C:\Users\pi" by requiring non-alnum / non-colon before `\`.
-        if (input[i] == '\\' && i + 1 < input.size() && isAsciiAlpha(input[i + 1])) {
-            const bool pathLikeBefore = (i > 0 && (isAsciiAlnum(input[i - 1]) || input[i - 1] == ':' || input[i - 1] == '\\'));
-            if (!pathLikeBefore) {
-                size_t j = i + 1;
-                while (j < input.size() && isAsciiAlpha(input[j])) ++j;
-                const std::string cmd = input.substr(i + 1, j - (i + 1));
-                uint32_t symCp = 0;
-                if (lookupLatexSymbol(cmd, symCp)) {
-                    encodeUtf8Codepoint(symCp, out);
-                    i = j;
-                    continue;
-                }
-                if ((cmd == "frac" || cmd == "dfrac" || cmd == "sqrt") && j < input.size() &&
-                    (input[j] == '{' || input[j] == '[')) {
-                    size_t k = j;
-                    std::string tmp1, tmp2;
-                    if (cmd == "sqrt") {
-                        if (k < input.size() && input[k] == '[') {
-                            size_t cb = input.find(']', k + 1);
-                            if (cb != std::string::npos) k = cb + 1;
-                        }
-                        if (extractBracedGroup(input, k, tmp1)) {
-                            out += convertLatexMathInner(input.substr(i, k - i));
-                            i = k;
-                            continue;
-                        }
-                    } else if (extractBracedGroup(input, k, tmp1) && extractBracedGroup(input, k, tmp2)) {
-                        out += convertLatexMathInner(input.substr(i, k - i));
-                        i = k;
-                        continue;
-                    }
-                }
-            }
-        }
+        out.push_back(in[i++]);
+    }
 
-        out.push_back(input[i]);
-        ++i;
+    // Suppress dangling single half-marker at end of streaming partial (`*`, `~`) only if preceded by space.
+    if (streamingPartial && !out.empty() && (out.back() == '*' || out.back() == '~')) {
+        if (out.size() == 1 || out[out.size() - 2] == ' ') {
+            out.pop_back();
+        }
     }
     return out;
-}
-
-std::string stripMarkdownFormatting(const std::string& input, bool streamingPartial) {
-    std::string s = input;
-
-    // 1) Strip fenced code markers (```lang or ```)
-    for (size_t pos = 0; (pos = s.find("```", pos)) != std::string::npos; ) {
-        size_t end = pos + 3;
-        while (end < s.size() && isAsciiAlpha(s[end])) ++end;
-        s.erase(pos, end - pos);
-    }
-
-    // 2) Strip markdown links [label](https://...) -> label
-    {
-        std::string linked;
-        linked.reserve(s.size());
-        size_t i = 0;
-        while (i < s.size()) {
-            if (s[i] == '[') {
-                const size_t closeBr = s.find("](", i + 1);
-                if (closeBr != std::string::npos && closeBr > i + 1) {
-                    const size_t closePar = s.find(')', closeBr + 2);
-                    if (closePar != std::string::npos) {
-                        const std::string url = s.substr(closeBr + 2, closePar - (closeBr + 2));
-                        if (url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0 || url.rfind("www.", 0) == 0) {
-                            linked.append(s, i + 1, closeBr - (i + 1));
-                            i = closePar + 1;
-                            continue;
-                        }
-                    }
-                }
-            }
-            linked.push_back(s[i]);
-            ++i;
-        }
-        s.swap(linked);
-    }
-
-    // 3) Strip inline code `code` -> code
-    {
-        std::string out;
-        out.reserve(s.size());
-        size_t i = 0;
-        while (i < s.size()) {
-            if (s[i] == '`') {
-                const size_t close = s.find('`', i + 1);
-                if (close != std::string::npos) {
-                    out.append(s, i + 1, close - (i + 1));
-                    i = close + 1;
-                    continue;
-                }
-                if (streamingPartial) {
-                    ++i;
-                    continue;
-                }
-            }
-            out.push_back(s[i]);
-            ++i;
-        }
-        s.swap(out);
-    }
-
-    // 4) Strip **bold**, ~~strike~~, and word-boundary __bold__
-    auto stripDoubleDelim = [&](const char* tok, bool requireBoundary) {
-        std::string out;
-        out.reserve(s.size());
-        size_t i = 0;
-        while (i < s.size()) {
-            if (i + 1 < s.size() && s[i] == tok[0] && s[i + 1] == tok[1]) {
-                const bool leftOk = !requireBoundary || i == 0 || !isAsciiAlnum(s[i - 1]);
-                const size_t close = leftOk ? s.find(tok, i + 2) : std::string::npos;
-                if (close != std::string::npos && close > i + 2) {
-                    const bool rightOk = !requireBoundary || (close + 2 >= s.size()) || !isAsciiAlnum(s[close + 2]);
-                    if (rightOk) {
-                        out.append(s, i + 2, close - (i + 2));
-                        i = close + 2;
-                        continue;
-                    }
-                } else if (streamingPartial && leftOk && tok[0] != '_') {
-                    // Suppress dangling unclosed ** or ~~ while streaming
-                    i += 2;
-                    continue;
-                }
-            }
-            out.push_back(s[i]);
-            ++i;
-        }
-        s.swap(out);
-    };
-    stripDoubleDelim("**", false);
-    stripDoubleDelim("~~", false);
-    stripDoubleDelim("__", true);
-
-    // 5) Strip *italic* without touching arithmetic like "2 * 3"
-    {
-        std::string out;
-        out.reserve(s.size());
-        size_t i = 0;
-        while (i < s.size()) {
-            if (s[i] == '*' && i + 1 < s.size() && s[i + 1] != ' ' && s[i + 1] != '*' &&
-                (i == 0 || !isAsciiAlnum(s[i - 1]))) {
-                const size_t close = s.find('*', i + 1);
-                if (close != std::string::npos && close > i + 1 && s[close - 1] != ' ' &&
-                    (close + 1 >= s.size() || !isAsciiAlnum(s[close + 1]))) {
-                    out.append(s, i + 1, close - (i + 1));
-                    i = close + 1;
-                    continue;
-                }
-            }
-            out.push_back(s[i]);
-            ++i;
-        }
-        s.swap(out);
-    }
-
-    // 6) Strip leading Markdown heading ("# ", "## ") or blockquote ("> ") prefix
-    s = trimAscii(s);
-    if (!s.empty() && s[0] == '#') {
-        size_t h = 0;
-        while (h < s.size() && h < 6 && s[h] == '#') ++h;
-        if (h < s.size() && s[h] == ' ') {
-            s = trimAscii(s.substr(h + 1));
-        }
-    }
-    if (s.size() >= 2 && s[0] == '>' && s[1] == ' ') {
-        s = trimAscii(s.substr(2));
-    }
-
-    // Collapse double spaces
-    std::string finalOut;
-    finalOut.reserve(s.size());
-    bool prevSp = false;
-    for (char c : s) {
-        if (c == ' ') {
-            if (!finalOut.empty() && !prevSp) {
-                finalOut.push_back(' ');
-                prevSp = true;
-            }
-        } else {
-            finalOut.push_back(c);
-            prevSp = false;
-        }
-    }
-    return trimAscii(finalOut);
-}
-
-bool isAlreadyCleanPlainSubtitle(const std::string& raw) {
-    if (raw.empty()) return true;
-    const unsigned char first = static_cast<unsigned char>(raw.front());
-    const unsigned char last  = static_cast<unsigned char>(raw.back());
-    if (first <= 0x20u || last <= 0x20u || first == '#' || first == '>') return false;
-
-    bool prevSpace = false;
-    bool prevUnderscore = false;
-    for (unsigned char c : raw) {
-        if (c < 0x20u) return false;
-        if (c == '$' || c == '\\' || c == '*' || c == '`' || c == '~' || c == '[') return false;
-        if (c == ' ') {
-            if (prevSpace) return false;
-            prevSpace = true;
-            prevUnderscore = false;
-        } else if (c == '_') {
-            if (prevUnderscore) return false;
-            prevUnderscore = true;
-            prevSpace = false;
-        } else {
-            prevSpace = false;
-            prevUnderscore = false;
-        }
-    }
-    return true;
 }
 
 } // namespace
 
 std::string normalizeCaptionRichText(const std::string& raw, bool streamingPartial) {
     if (raw.empty()) return {};
-    if (isAlreadyCleanPlainSubtitle(raw)) return raw;
-    std::string s = replaceLatexDelimitersAndBareCommands(raw, streamingPartial);
-    s = stripMarkdownFormatting(s, streamingPartial);
-    return s;
+    if (!hasMarkdownSyntax(raw)) {
+        if (streamingPartial && !raw.empty() && (raw.back() == '*' || raw.back() == '~') &&
+            (raw.size() == 1 || raw[raw.size() - 2] == ' ')) {
+            return raw.substr(0, raw.size() - 1);
+        }
+        return raw;
+    }
+    return stripSafeInlineMarkdown(raw, streamingPartial);
 }
 
 namespace {
 
-struct AsrTrapPair {
-    std::vector<uint32_t> misheardLowCps;
+struct AsrTrapRule {
+    std::vector<uint32_t> misLowCps;
     std::string canonical;
-    size_t rawByteLen = 0;
-    bool checkLeftBoundary = false;
-    bool checkRightBoundary = false;
+    bool leftSpaced = false;
+    bool leftHangul = false;
+    bool rightSpaced = false;
 };
 
-struct Utf8CpSpan {
-    uint32_t rawCp = 0;
-    uint32_t lowCp = 0;
-    size_t startByte = 0;
-    size_t endByte = 0;
-};
-
-bool isSpacedWordCodepoint(uint32_t cp) {
-    if ((cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z') ||
-        (cp >= '0' && cp <= '9') || cp == '_') {
-        return true;
-    }
-    return cp >= 0x0080u && isUnicodeLetterCp(cp) && !isUnspacedScriptCp(cp) && !isHangulCp(cp);
-}
-
-bool isLeftWordBoundaryCodepoint(uint32_t cp) {
-    return isSpacedWordCodepoint(cp) || isHangulCp(cp);
-}
-
-std::vector<Utf8CpSpan> decodeCaseFoldedSpans(const std::string& s) {
-    std::vector<Utf8CpSpan> out;
-    out.reserve(s.size());
-    size_t i = 0;
-    while (i < s.size()) {
-        const size_t start = i;
-        const uint32_t cp = decodeUtf8Codepoint(s, i);
-        out.push_back(Utf8CpSpan{ cp, toLowerCodepoint(cp), start, i });
-    }
-    return out;
-}
-
-std::vector<AsrTrapPair> parseGlossaryAsrTraps(const std::string& glossary) {
-    std::vector<AsrTrapPair> pairs;
-    for (size_t pos = 0; pos < glossary.size(); ) {
-        size_t sep = glossary.find(';', pos);
-        if (sep == std::string::npos) sep = glossary.size();
-        const std::string item = trimAscii(glossary.substr(pos, sep - pos));
-        pos = sep + 1;
-        if (item.empty()) continue;
-
-        const size_t eq = item.find('=');
-        const std::string lhs = (eq == std::string::npos) ? item : trimAscii(item.substr(0, eq));
-        const std::string rhs = (eq == std::string::npos || eq + 1 >= item.size()) ? std::string{} : trimAscii(item.substr(eq + 1));
-        if (lhs.empty()) continue;
-
-        size_t openPos = lhs.find('(');
-        size_t openLen = 1;
-        const size_t fwOpen = lhs.find("\xEF\xBC\x88"); // （
-        if (fwOpen != std::string::npos && (openPos == std::string::npos || fwOpen < openPos)) {
-            openPos = fwOpen;
-            openLen = 3;
-        }
-        if (openPos == std::string::npos) continue;
-
-        size_t closePos = lhs.find(')', openPos + openLen);
-        const size_t fwClose = lhs.find("\xEF\xBC\x89", openPos + openLen); // ）
-        if (fwClose != std::string::npos && (closePos == std::string::npos || fwClose < closePos)) {
-            closePos = fwClose;
-        }
-        if (closePos == std::string::npos || closePos <= openPos + openLen) continue;
-
-        const std::string canonical = trimAscii(lhs.substr(0, openPos));
-        std::string inside = trimAscii(lhs.substr(openPos + openLen, closePos - (openPos + openLen)));
-        if (canonical.empty() || inside.size() < 5) continue;
-
-        size_t prefixLen = 0;
-        if (asciiStartsWithIgnoreCase(inside, "asr:")) {
-            prefixLen = 4;
-        } else if (inside.size() >= 6 && asciiStartsWithIgnoreCase(inside, "asr") &&
-                   inside.compare(3, 3, "\xEF\xBC\x9A") == 0) {
-            prefixLen = 6;
-        } else {
-            continue;
-        }
-        std::string variantsRaw = trimAscii(inside.substr(prefixLen));
-        if (variantsRaw.empty()) continue;
-
-        // Normalize variant delimiters (/, |, comma, CJK commas) to '/'
-        std::string normVars;
-        normVars.reserve(variantsRaw.size());
-        for (size_t i = 0; i < variantsRaw.size(); ) {
-            if (variantsRaw[i] == ',' || variantsRaw[i] == '|') {
-                normVars.push_back('/');
-                ++i;
-            } else if (i + 3 <= variantsRaw.size() &&
-                       (variantsRaw.compare(i, 3, "\xEF\xBC\x8C") == 0 ||
-                        variantsRaw.compare(i, 3, "\xE3\x80\x81") == 0)) {
-                normVars.push_back('/');
-                i += 3;
-            } else {
-                normVars.push_back(variantsRaw[i++]);
-            }
-        }
-
-        for (size_t vp = 0; vp < normVars.size(); ) {
-            size_t vs = normVars.find('/', vp);
-            if (vs == std::string::npos) vs = normVars.size();
-            const std::string mis = trimAscii(normVars.substr(vp, vs - vp));
-            vp = vs + 1;
-            if (mis.empty()) continue;
-
-            bool allAscii = true;
-            bool hasLetter = false;
-            std::vector<uint32_t> lowCps;
-            for (size_t mi = 0; mi < mis.size(); ) {
-                const uint32_t cp = decodeUtf8Codepoint(mis, mi);
-                if (cp >= 0x80u) allAscii = false;
-                if (isUnicodeLetterCp(cp)) hasLetter = true;
-                lowCps.push_back(toLowerCodepoint(cp));
-            }
-            if (!hasLetter || lowCps.size() < (allAscii ? 3u : 2u)) continue;
-
-            const std::string misLowU = toLowerUtf8(mis);
-            if (misLowU == toLowerUtf8(canonical)) continue;
-            if (!rhs.empty()) {
-                if (misLowU == toLowerUtf8(rhs)) continue;
-                const ScriptCounts rSc = countScriptsUtf8(rhs);
-                const ScriptCounts cSc = countScriptsUtf8(canonical);
-                const ScriptCounts mSc = countScriptsUtf8(mis);
-                if ((rSc.cjk > 0 && cSc.cjk == 0 && mSc.cjk > 0) ||
-                    (rSc.kana > 0 && cSc.kana == 0 && mSc.kana > 0) ||
-                    (rSc.hangul > 0 && cSc.hangul == 0 && mSc.hangul > 0) ||
-                    (rSc.cyrillic > 0 && cSc.cyrillic == 0 && mSc.cyrillic > 0) ||
-                    (rSc.arabic > 0 && cSc.arabic == 0 && mSc.arabic > 0)) {
-                    continue;
-                }
-            }
-
-            const uint32_t firstCp = lowCps.front();
-            const uint32_t lastCp = lowCps.back();
-            pairs.push_back(AsrTrapPair{
-                std::move(lowCps),
-                canonical,
-                mis.size(),
-                isLeftWordBoundaryCodepoint(firstCp),
-                isSpacedWordCodepoint(lastCp)
-            });
-        }
-    }
-
-    std::sort(pairs.begin(), pairs.end(), [](const AsrTrapPair& a, const AsrTrapPair& b) {
-        if (a.misheardLowCps.size() != b.misheardLowCps.size()) {
-            return a.misheardLowCps.size() > b.misheardLowCps.size();
-        }
-        return a.rawByteLen > b.rawByteLen;
-    });
-    return pairs;
+bool isSpacedWordCp(uint32_t cp) {
+    if ((cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z') || (cp >= '0' && cp <= '9') || cp == '_') return true;
+    return cp >= 0x80u && isUnicodeLetterCp(cp) && !isCjkIdeographCp(cp) && !isKanaCp(cp) && !isHangulCp(cp);
 }
 
 } // namespace
@@ -930,66 +131,167 @@ std::vector<AsrTrapPair> parseGlossaryAsrTraps(const std::string& glossary) {
 std::string applyGlossaryAsrTrapRepairs(const std::string& text, const std::string& glossary) {
     if (text.empty() || glossary.size() < 7) return text;
     const std::string gLow = toLowerAscii(glossary);
-    if (gLow.find("asr:") == std::string::npos && gLow.find("asr\xEF\xBC\x9A") == std::string::npos) {
-        return text;
-    }
+    if (gLow.find("asr:") == std::string::npos && gLow.find("asr\xEF\xBC\x9A") == std::string::npos) return text;
 
-    const auto pairs = parseGlossaryAsrTraps(glossary);
-    if (pairs.empty()) return text;
+    std::vector<AsrTrapRule> rules;
+    for (size_t pos = 0; pos < glossary.size(); ) {
+        size_t sep = glossary.find(';', pos);
+        if (sep == std::string::npos) sep = glossary.size();
+        const std::string item = trimAscii(glossary.substr(pos, sep - pos));
+        pos = sep + 1;
+        const size_t eq = item.find('=');
+        const std::string lhs = (eq == std::string::npos) ? item : trimAscii(item.substr(0, eq));
+        const std::string rhs = (eq == std::string::npos || eq + 1 >= item.size()) ? std::string{} : trimAscii(item.substr(eq + 1));
+        size_t op = lhs.find('('), opLen = 1;
+        if (const size_t fw = lhs.find("\xEF\xBC\x88"); fw != std::string::npos && (op == std::string::npos || fw < op)) {
+            op = fw; opLen = 3;
+        }
+        if (op == std::string::npos) continue;
+        size_t cl = lhs.find(')', op + opLen);
+        if (const size_t fw = lhs.find("\xEF\xBC\x89", op + opLen); fw != std::string::npos && (cl == std::string::npos || fw < cl)) {
+            cl = fw;
+        }
+        if (cl == std::string::npos || cl <= op + opLen) continue;
+        const std::string canon = trimAscii(lhs.substr(0, op));
+        const std::string inside = trimAscii(lhs.substr(op + opLen, cl - (op + opLen)));
+        const size_t pLen = asciiStartsWithIgnoreCase(inside, "asr:") ? 4u
+            : ((inside.size() >= 6u && asciiStartsWithIgnoreCase(inside, "asr") && inside.compare(3, 3, "\xEF\xBC\x9A") == 0) ? 6u : 0u);
+        if (canon.empty() || pLen == 0) continue;
+
+        std::string vars;
+        for (size_t i = pLen; i < inside.size(); ) {
+            if (inside[i] == ',' || inside[i] == '|') { vars.push_back('/'); ++i; }
+            else if (i + 3 <= inside.size() && (inside.compare(i, 3, "\xEF\xBC\x8C") == 0 || inside.compare(i, 3, "\xE3\x80\x81") == 0)) {
+                vars.push_back('/'); i += 3;
+            } else vars.push_back(inside[i++]);
+        }
+        const ScriptCounts rSc = countScriptsUtf8(rhs), cSc = countScriptsUtf8(canon);
+        const std::string canonLow = toLowerUtf8(canon), rhsLow = toLowerUtf8(rhs);
+        for (size_t vp = 0; vp < vars.size(); ) {
+            size_t vs = vars.find('/', vp);
+            if (vs == std::string::npos) vs = vars.size();
+            const std::string mis = trimAscii(vars.substr(vp, vs - vp));
+            vp = vs + 1;
+            bool allAsc = true, hasLet = false;
+            std::vector<uint32_t> cps;
+            for (size_t mi = 0; mi < mis.size(); ) {
+                const uint32_t cp = decodeUtf8Codepoint(mis, mi);
+                if (cp >= 0x80u) allAsc = false;
+                if (isUnicodeLetterCp(cp)) hasLet = true;
+                cps.push_back(toLowerCodepoint(cp));
+            }
+            if (!hasLet || cps.size() < (allAsc ? 3u : 2u)) continue;
+            const std::string mLow = toLowerUtf8(mis);
+            if (mLow == canonLow || (!rhsLow.empty() && mLow == rhsLow)) continue;
+            const ScriptCounts mSc = countScriptsUtf8(mis);
+            if (!rhs.empty() && ((rSc.cjk && !cSc.cjk && mSc.cjk) || (rSc.kana && !cSc.kana && mSc.kana) ||
+                (rSc.hangul && !cSc.hangul && mSc.hangul) || (rSc.cyrillic && !cSc.cyrillic && mSc.cyrillic) ||
+                (rSc.arabic && !cSc.arabic && mSc.arabic))) continue;
+            const bool leftSp = isSpacedWordCp(cps.front());
+            const bool leftHg = isHangulCp(cps.front());
+            const bool rightSp = isSpacedWordCp(cps.back());
+            rules.push_back(AsrTrapRule{ std::move(cps), canon, leftSp, leftHg, rightSp });
+        }
+    }
+    if (rules.empty()) return text;
+    std::sort(rules.begin(), rules.end(), [](const AsrTrapRule& a, const AsrTrapRule& b) {
+        return a.misLowCps.size() > b.misLowCps.size();
+    });
 
     std::string out = text;
-    for (const auto& p : pairs) {
-        const size_t K = p.misheardLowCps.size();
-        if (K == 0) continue;
-        const auto spans = decodeCaseFoldedSpans(out);
-        if (spans.size() < K) continue;
-
-        std::string rebuilt;
-        size_t copyByteCursor = 0;
-        bool replacedAny = false;
-        size_t idx = 0;
-        while (idx + K <= spans.size()) {
-            bool matched = true;
-            for (size_t k = 0; k < K; ++k) {
-                if (spans[idx + k].lowCp != p.misheardLowCps[k]) {
-                    matched = false;
-                    break;
-                }
-            }
-            if (!matched) {
-                ++idx;
-                continue;
-            }
-            const bool leftOk = !p.checkLeftBoundary || idx == 0 ||
-                                !isLeftWordBoundaryCodepoint(spans[idx - 1].rawCp);
-            const bool rightOk = !p.checkRightBoundary || (idx + K >= spans.size()) ||
-                                 !isSpacedWordCodepoint(spans[idx + K].rawCp);
-            if (!leftOk || !rightOk) {
-                ++idx;
-                continue;
-            }
-
-            const size_t hitStart = spans[idx].startByte;
-            const size_t hitEnd = spans[idx + K - 1].endByte;
-            if (!replacedAny) {
-                rebuilt.reserve(out.size() + 16);
-                replacedAny = true;
-            }
-            rebuilt.append(out, copyByteCursor, hitStart - copyByteCursor);
-            std::string rep = p.canonical;
-            if (!rep.empty() && rep[0] >= 'a' && rep[0] <= 'z' && isUnicodeUpperCp(spans[idx].rawCp)) {
+    struct Span { uint32_t raw, low; size_t b0, b1; };
+    for (const auto& r : rules) {
+        std::vector<Span> sp;
+        for (size_t i = 0; i < out.size(); ) {
+            const size_t b0 = i;
+            const uint32_t cp = decodeUtf8Codepoint(out, i);
+            sp.push_back(Span{ cp, toLowerCodepoint(cp), b0, i });
+        }
+        const size_t K = r.misLowCps.size();
+        if (sp.size() < K) continue;
+        std::string reb;
+        size_t curB = 0, idx = 0;
+        bool hitAny = false;
+        while (idx + K <= sp.size()) {
+            bool ok = true;
+            for (size_t k = 0; k < K; ++k) if (sp[idx + k].low != r.misLowCps[k]) { ok = false; break; }
+            const bool lOk = idx == 0 || ((!r.leftSpaced || !isSpacedWordCp(sp[idx - 1].raw)) &&
+                                          (!r.leftHangul || !isHangulCp(sp[idx - 1].raw)));
+            const bool rOk = (idx + K >= sp.size()) || !r.rightSpaced || !isSpacedWordCp(sp[idx + K].raw);
+            if (!ok || !lOk || !rOk) { ++idx; continue; }
+            if (!hitAny) { reb.reserve(out.size() + 16); hitAny = true; }
+            reb.append(out, curB, sp[idx].b0 - curB);
+            std::string rep = r.canonical;
+            if (!rep.empty() && rep[0] >= 'a' && rep[0] <= 'z' && sp[idx].raw >= 'A' && sp[idx].raw <= 'Z') {
                 rep[0] = static_cast<char>(rep[0] - 'a' + 'A');
             }
-            rebuilt += rep;
-            copyByteCursor = hitEnd;
+            reb += rep;
+            curB = sp[idx + K - 1].b1;
             idx += K;
         }
-        if (replacedAny) {
-            rebuilt.append(out, copyByteCursor, out.size() - copyByteCursor);
-            out = std::move(rebuilt);
-        }
+        if (hitAny) { reb.append(out, curB, out.size() - curB); out = std::move(reb); }
     }
     return out;
+}
+
+std::string buildLocalCaptionLinesSystemPrompt(const std::string& destLang, const std::string& sceneContextBlock) {
+    std::string prompt = "Live subtitle segmenter and translator into " + destLang + ".\n"
+        "Input: optional <prev> (preceding subtitle line, possibly cut mid-sentence by an audio pause) and <speech>.\n"
+        "Output JSON: {\"same_lang\": boolean, \"merge_prev\": boolean, \"lines\": [{\"o\": string, \"t\": string}, ...]}.\n"
+        "Rules:\n"
+        "1. If <speech> ITSELF is already completely in " + destLang + ": set \"same_lang\": true, \"merge_prev\": false, \"lines\": [].\n"
+        "2. Set \"merge_prev\": true ONLY when <prev> ends mid-clause AND <speech> directly completes that exact sentence (put combined <prev>+clause in lines[0].\"o\" and full translation in lines[0].\"t\"; later sentences in lines[1..]). Otherwise \"merge_prev\": false and NEVER repeat <prev>.\n"
+        "3. Split long speech/dialogue into concise readable subtitle lines (1-2 sentences or 1 complete thought per line; never split mid-clause). Keep \"o\" in source language; write natural pure " + destLang + " in \"t\". Fix obvious ASR homophones using <scene>. Plain text only (no Markdown/LaTeX).\n"
+        "Examples:\n"
+        "- <speech>First point. Let's check the data</speech> -> {\"same_lang\":false,\"merge_prev\":false,\"lines\":[{\"o\":\"First point.\",\"t\":\"<" + destLang + " 1>\"},{\"o\":\"Let's check the data\",\"t\":\"<" + destLang + " 2>\"}]}\n"
+        "- <prev>Because the cache</prev> + <speech>was cold, latency spiked.</speech> -> {\"same_lang\":false,\"merge_prev\":true,\"lines\":[{\"o\":\"Because the cache was cold, latency spiked.\",\"t\":\"<merged " + destLang + ">\"}]}";
+    if (!sceneContextBlock.empty()) prompt += "\n" + sceneContextBlock;
+    return prompt;
+}
+
+std::string buildGeminiLiveDeltaSystemPrompt(const std::string& destLang, const std::string& sceneContextBlock) {
+    std::string prompt = "Live simultaneous subtitle segmenter and translator to " + destLang + ".\n"
+        "Input: optional <ctx>, optional <prev> (immediately preceding line, possibly cut mid-sentence by an audio pause), and current speech (status: live or final).\n"
+        "1) \"merge_prev\": true ONLY when <prev> is incomplete/dangling AND Current speech directly completes that clause (put FULL merged <prev>+completing clause as completed[0] with FULL " + destLang + " translation). Otherwise false and NEVER repeat <prev>.\n"
+        "2) Break long speech & dialogue turns semantically (1-2 sentences or 1 complete thought/turn per line):\n"
+        "   - status=\"live\": move finished leading sentences/turns into \"completed\" ONLY when more speech already follows (never commit comma fragments); set live_op/live_t for the remaining unfinished tail (\"append\"=ONLY new suffix after Already-on-screen when completed is empty & !merge_prev; \"keep\"=unchanged; \"replace\"=full tail translation; \"already_target_lang\"=tail already " + destLang + ").\n"
+        "   - status=\"final\": put ALL remaining speech into \"completed\" and set live_op=\"keep\", live_t=\"\".\n"
+        "3) Natural pure " + destLang + " (t=\"\" ONLY if o itself is already " + destLang + "). If Already on screen is given and accurate, keep its opening wording. Fix obvious ASR homophones using <scene>; never echo <ctx>/<scene>. Plain text only.";
+    if (!sceneContextBlock.empty()) prompt += "\n" + sceneContextBlock;
+    return prompt;
+}
+
+std::string buildGeminiHeliumDeltaSystemPrompt(const std::string& destLang, const std::string& sceneContextBlock) {
+    std::string prompt = "Live subtitle segmenter & translator to " + destLang + ". Output ONLY tagged lines (no markdown, no JSON, no extra text):\n"
+        "Optional line 1: P (ONLY if <prev> was cut mid-clause AND Current speech directly completes that exact sentence; first O:/T: MUST cover ALL of <prev>+completing clause; omit P otherwise and NEVER repeat <prev>).\n"
+        "On status=live:\n"
+        "- No split: output ONE line: A:<exact new suffix to append after Already-on-screen> (preferred when extending cleanly), R:<full live translation>, K (keep Already-on-screen), or S (already " + destLang + ").\n"
+        "- Split (when a leading sentence/dialogue turn finished and more speech follows; never commit incomplete clauses/comma fragments): repeating O:<exact verbatim source> + T:<translation or S> pairs, then R:<remaining tail translation> (or S).\n"
+        "On status=final:\n"
+        "- Already " + destLang + ": S\n"
+        "- Single subtitle line (100% of speech, or <prev>+Current if P): T:<translation> (if Already on screen is given and accurate, keep its opening wording)\n"
+        "- Multiple natural subtitle lines (1-2 sentences or 1 complete thought/turn per line): repeating O:<exact verbatim source> + T:<translation or S> pairs (never mix bare T: with O:/T: pairs).\n"
+        "Keep O: verbatim (preserve stutters/wording); write pure natural " + destLang + " in T:/A:/R: fixing obvious ASR homophones using <scene>; never echo <ctx>/<scene>.";
+    if (!sceneContextBlock.empty()) prompt += "\n" + sceneContextBlock;
+    return prompt;
+}
+
+std::string buildFastCaptionTranslateSystemPrompt(const std::string& destLang,
+                                                  bool allowSameSentinel,
+                                                  const std::string& sceneContextBlock) {
+    std::string prompt = "Live subtitle translator to " + destLang + ".\n"
+        "- Translate ONLY <text> faithfully; never repeat or extrapolate from <ctx>/<scene>.\n"
+        "- status=\"live\": incomplete fragment, omit trailing period unless present. status=\"final\": natural punctuation.\n"
+        "- If <draft> is given: keep its opening verbatim and smoothly append new words; revise only if meaning changed.\n"
+        "- Fix obvious ASR homophones using <scene>/<ctx> when confident. Plain text only (no Markdown/LaTeX).";
+    if (!allowSameSentinel) {
+        prompt += "\n- Always translate into " + destLang + ". Output ONLY the translation.";
+    } else {
+        prompt += "\n- Output ONLY [SAME] if <text> itself is already completely " + destLang +
+                  "; for mixed speech translate foreign parts naturally. Output ONLY the translation or [SAME].";
+    }
+    if (!sceneContextBlock.empty()) prompt += "\n" + sceneContextBlock;
+    return prompt;
 }
 
 } // namespace hoverdict

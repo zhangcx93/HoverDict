@@ -17,43 +17,35 @@
 
 namespace hoverdict {
 
-// Neutralizes XML-style prompt delimiter tags (e.g. </scene>, </text>, </ctx>, </draft>) in untrusted
-// ASR/OCR/window/chat text while preserving normal math/code angle brackets (like `std::vector<int>` or `x < y`).
+// Neutralizes XML-style prompt delimiter tags (e.g. </scene>, <text status="final">, </prev>, </speech>)
+// in untrusted ASR/OCR/window/chat text while preserving normal math/code angle brackets (`std::vector<int>`, `x < y`).
 std::string neutralizeCaptionPromptTags(std::string s);
 
 // Accumulated forward-only context card for Live Caption ASR biasing & real-time translation.
 // Never rewrites historical transcript rows; strictly improves future dictation and translation
 // with zero added hot-path latency.
 struct CaptionSessionContext {
-    std::string topic;                      // 1 concise specific line (e.g. game/show/subject/speakers)
-    std::string glossary;                   // Semicolon-separated domain jargon & ASR homophone mappings in targetLanguage
-    std::string asrHints;                   // Comma-separated canonical proper nouns/jargon in spoken language for ASR biasing
-    std::vector<std::string> languageCodes; // Normalized BCP-47 spoken language hints for cloud ASR (e.g. cmn-Hans-CN, en-US)
+    std::string topic;    // 1 concise specific line (e.g. game/show/subject/speakers)
+    std::string glossary; // Semicolon-separated domain jargon & ASR homophone mappings in targetLanguage
+    std::string asrHints; // Comma-separated canonical proper nouns/jargon in spoken language for ASR biasing
     uint64_t revision = 0;
     uint64_t updatedAtMs = 0;
 
-    bool empty() const {
-        return topic.empty() && glossary.empty() && asrHints.empty() && languageCodes.empty();
-    }
+    bool empty() const { return topic.empty() && glossary.empty() && asrHints.empty(); }
 
-    // Formats a stable, prefix-cache-friendly `<scene>` block appended to translation system prompts.
+    // Formats a stable `<scene>` block appended to translation system prompts.
     std::string formatForTranslationSystemPrompt() const;
 
     // Formats canonical spoken-language vocabulary terms (merging `asrHints` + canonical LHS `glossary` keys)
-    // snapped strictly to whole-term boundaries. Default caps (12 items / 220 bytes) fit Whisper/OpenAI/local
-    // prompt windows; never emits meta-language `topic` prose or target-language translations.
+    // snapped strictly to whole-term boundaries.
     std::string formatForAsrPrompt(size_t maxItems = 12, size_t maxBytes = 220) const;
 
     // Richer vocabulary pack for cloud ASR backends supporting large customVocabulary lists (e.g. Gemini Live).
     std::string formatForCloudVocabulary() const { return formatForAsrPrompt(64, 1600); }
 };
 
-// Normalizes comma/semicolon-separated spoken language hints into deduplicated Google/BCP-47 codes
-// (e.g. `zh`/`zh-CN` -> `cmn-Hans-CN`, `zh-TW` -> `cmn-Hant-TW`, `en` -> `en-US`; `auto` -> empty).
-std::vector<std::string> parseSpeechLanguageCodes(const std::string& raw);
-
 // Tiny 16x9 Rec.601 contrast-aware luminance signature used to reject blank/DRM frames while
-// preserving dark-mode lectures/terminals/3Blue1Brown diagrams and skipping redundant static uploads.
+// preserving dark-mode lectures/terminals and skipping redundant static uploads.
 struct CaptionFrameLumaSig {
     static constexpr int kGridW = 16;
     static constexpr int kGridH = 9;
@@ -67,14 +59,12 @@ struct CaptionFrameLumaSig {
 CaptionFrameLumaSig computeFrameLumaSignature(const CapturedImage& img);
 float computeFrameLumaMad(const CaptionFrameLumaSig& a, const CaptionFrameLumaSig& b);
 
-// Parses `TOPIC:` / `GLOSSARY:` / `ASR:` tagged output from the background context reasoner.
-// Sanitizes markdown/think/delimiter tags, deduplicates & drops identity/placeholder items, and
-// enforces whole-entry byte caps without mid-term truncation.
+// Parses either JSON (`{"topic","glossary","asr"}` used on Helium Vision calls to suppress hidden
+// vision thinking tokens) OR `TOPIC:` / `GLOSSARY:` / `ASR:` tagged output from the context reasoner.
 bool parseCaptionContextReply(const std::string& rawReply, CaptionSessionContext& outCtx);
 
-// Merges a newly parsed context card with `prevCtx`. On static-screen text-only refreshes within
-// the same topic/window, preserves prior visual HUD glossary & ASR hints with LRU capping instead
-// of wiping them when casual dialogue temporarily yields `GLOSSARY: none` / `ASR: none`.
+// Merges a newly parsed context card with `prevCtx`. Preserves prior visual HUD glossary & ASR hints
+// with LRU capping within the same topic/window; replaces cleanly on window or domain switch.
 CaptionSessionContext mergeCaptionContextTurn(const CaptionSessionContext& prevCtx,
                                               const CaptionSessionContext& incoming,
                                               bool hasScreenshot,
@@ -87,20 +77,21 @@ std::string formatCaptionWindowContextLine(const ScreenContext& screenCtx);
 bool hasCaptionWindowTopicSwitched(const ScreenContext& prevCtx, const ScreenContext& curCtx);
 
 // Builds compact universal prompts for the background warmup & mid-session context reasoner.
+// Set `jsonOutput = true` on Gemini Helium Vision calls so `responseMimeType: "application/json"`
+// suppresses 140-500 hidden vision thinking tokens.
 void buildCaptionContextReasonerPrompts(const std::string& targetLang,
                                         const CaptionSessionContext& existingCtx,
                                         const std::string& recentDialogueBlock,
                                         bool hasScreenshot,
                                         std::string& outSystemPrompt,
                                         std::string& outUserText,
-                                        const std::string& windowContextLine = {});
+                                        const std::string& windowContextLine = {},
+                                        bool jsonOutput = false);
 
 struct CaptionContextPolicy {
     uint64_t startupWarmupDelayMs    = 450ULL;    // Stage 1: Hidden visual warmup shortly after Live Caption starts
-    uint64_t speechWarmupMinGapMs    = 6000ULL;   // Stage 2: Early speech consolidation after initial lines
-    size_t   speechWarmupMinSegments = 2;         // Finalized lines before Stage 2 triggers
-    uint64_t deepWarmupMinGapMs      = 14000ULL;  // Stage 3: Deep warmup once speaker moves past opening greetings
-    size_t   deepWarmupMinSegments   = 5;         // Total finalized lines before Stage 3 triggers
+    uint64_t speechWarmupMinGapMs    = 8000ULL;   // Stage 2: Speech + visual consolidation once speaker settles in
+    size_t   speechWarmupMinSegments = 4;         // Finalized lines before Stage 2 triggers (2-stage warmup saves 33% calls)
     uint64_t steadyIntervalCloudMs   = 45000ULL;  // Mid-session periodic visual/dialogue refresh (cloud)
     uint64_t steadyIntervalLocalMs   = 90000ULL;  // Conservative cadence on local single-GPU runtimes
     size_t   steadyMinNewSegments    = 2;         // Skip periodic refresh when silent/paused (0 idle cost)
@@ -118,9 +109,6 @@ struct CaptionContextPolicy {
 };
 
 // Asynchronous background "slow-brain" context accumulator for Live Caption.
-// Runs a hidden warmup pass on session start (visual screenshot when System/Both audio + vision enabled)
-// followed by early speech consolidation, fast window/tab-switch adaptation, and periodic refreshes.
-// Publishes lock-protected `CaptionSessionContext` snapshots read in O(1) by future ASR & translation jobs.
 class CaptionContextAccumulator {
 public:
     using PrepareLocalLlmFn = std::function<bool(const AppConfig& cfg,
@@ -148,7 +136,6 @@ public:
     void setPaused(bool paused);
     void setSource(AudioCaptureSource source);
     void updateConfig(const AppConfig& cfg);
-    void configure(const AppConfig& cfg) { updateConfig(cfg); }
     void clearContext();
     void notifyFinalizedSegment(uint64_t sessionGen);
 
@@ -163,7 +150,6 @@ private:
         None = 0,
         VisualWarmup,
         SpeechWarmup,
-        DeepWarmup,
         WindowSwitchProbe,
         PeriodicRefresh
     };
@@ -208,7 +194,6 @@ private:
     int consecutiveFailures_ = 0;
     bool visualWarmupAttempted_ = false;
     bool speechWarmupCompleted_ = false;
-    bool deepWarmupCompleted_ = false;
     uint64_t totalFinalizedSegments_ = 0;
     uint64_t segmentsAtLastRefresh_ = 0;
     CaptionFrameLumaSig lastSentFrameSig_{};

@@ -1,6 +1,7 @@
 #include "caption/caption_reconciler.h"
 #include "caption/caption_stream_align.h"
 #include "caption/caption_text_format.h"
+#include "caption/caption_translator.h"
 #include "ai/ai_chat_transport.h"
 
 #include <algorithm>
@@ -11,60 +12,22 @@ namespace hoverdict {
 
 namespace {
 
-bool isParenthesizedStageNoise(const std::string& low) {
-    static constexpr const char* kStagePrefixes[] = {
-        "(silence", "(music", "(applause", "(inaudible", "(noise", "(blank",
-        "(laughter", "(laughing", "(cough", "(sigh", "(cheer", "(speaking ", "(singing"
-    };
-    for (const char* p : kStagePrefixes) {
-        if (asciiStartsWithIgnoreCase(low, p)) return true;
-    }
-    return false;
-}
-
-bool isKnownSilenceHallucination(const std::string& trimmed, bool isTranslation) {
+// Rejects ONLY empty/punctuation-only strings and explicit ASR acoustic-event tags (e.g. [SILENCE], [MUSIC]).
+// Never blacklists real spoken phrases ("Thank you for watching", "None", "Null")!
+bool isPureAcousticNoiseOrEmpty(const std::string& trimmed, bool isTranslation) {
     if (trimmed.empty()) return true;
     const std::string low = toLowerAscii(trimmed);
-    static constexpr const char* kCommonHallucinations[] = {
-        "[silence]", "(silence)", "[music]", "(music)", "[applause]", "(applause)",
-        "[blank_audio]", "[inaudible]", "(inaudible)", "[noise]", "(noise)",
-        "...", "\xE2\x80\xA6", ".", "-",
-        "thank you for watching.", "thank you for watching!", "thank you for watching",
-        "thanks for watching.", "thanks for watching!", "thanks for watching",
-        "please subscribe.", "like and subscribe.", "subtitles by the amara.org community",
-        ("\xE5\xAD\x97\xE5\xB9\x95\xE7\x94\xB1" "amara.org\xE7\xA4\xBE\xE5\x8C\xBA\xE6\x8F\x90\xE4\xBE\x9B"),
-        "\xE8\xAF\xB7\xE4\xB8\x8D\xE5\x90\x9D\xE7\x82\xB9\xE8\xB5\x9E \xE8\xAE\xA2\xE9\x98\x85 \xE8\xBD\xAC\xE5\x8F\x91 \xE6\x89\x93\xE8\xB5\x8F\xE6\x94\xAF\xE6\x8C\x81\xE6\x98\x8E\xE9\x95\x9C\xE4\xB8\x8E\xE7\x82\xB9\xE7\x82\xB9\xE6\xA0\x8F\xE7\x9B\xAE",
-        "\xE8\xB0\xA2\xE8\xB0\xA2\xE8\xA7\x82\xE7\x9C\x8B", "\xE8\xB0\xA2\xE8\xB0\xA2\xE8\xA7\x82\xE7\x9C\x8B\xE3\x80\x82",
-        "\xE6\x84\x9F\xE8\xB0\xA2\xE6\x94\xB6\xE7\x9C\x8B", "\xE6\x84\x9F\xE8\xB0\xA2\xE6\x94\xB6\xE7\x9C\x8B\xE3\x80\x82",
-        "\xE3\x81\x94\xE8\xA6\x96\xE8\x81\xB4\xE3\x81\x82\xE3\x82\x8A\xE3\x81\x8C\xE3\x81\xA8\xE3\x81\x86\xE3\x81\x94\xE3\x81\x96\xE3\x81\x84\xE3\x81\xBE\xE3\x81\x97\xE3\x81\x9F",
-        "\xE3\x81\x94\xE8\xA6\x96\xE8\x81\xB4\xE3\x81\x82\xE3\x82\x8A\xE3\x81\x8C\xE3\x81\xA8\xE3\x81\x86\xE3\x81\x94\xE3\x81\x96\xE3\x81\x84\xE3\x81\xBE\xE3\x81\x97\xE3\x81\x9F\xE3\x80\x82",
-        "\xE3\x83\x81\xE3\x83\xA3\xE3\x83\xB3\xE3\x83\x8D\xE3\x83\xAB\xE7\x99\xBB\xE9\x8C\xB2\xE3\x81\x8A\xE9\xA1\x98\xE3\x81\x84\xE3\x81\x97\xE3\x81\xBE\xE3\x81\x99"
-    };
-    for (const char* k : kCommonHallucinations) {
-        if (low == k) return true;
-    }
-    if (!isTranslation && (low == "none" || low == "null")) {
-        return true;
-    }
-    if (low.find("amara.org") != std::string::npos ||
-        low.find("\xE6\x98\x8E\xE9\x95\x9C\xE4\xB8\x8E\xE7\x82\xB9\xE7\x82\xB9") != std::string::npos) {
-        return true;
-    }
-    if (!isTranslation && trimmed.size() <= 30) {
-        if (trimmed.front() == '[' && trimmed.back() == ']') return true;
-        if (trimmed.front() == '(' && trimmed.back() == ')' && isParenthesizedStageNoise(low)) return true;
-    }
-    bool hasAlnumOrCjk = false;
-    size_t i = 0;
-    while (i < trimmed.size()) {
-        uint32_t cp = decodeUtf8Codepoint(trimmed, i);
-        if ((cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z') || (cp >= '0' && cp <= '9') ||
-            (cp >= 0x0080u && isUnicodeLetterCp(cp))) {
-            hasAlnumOrCjk = true;
-            break;
+    if (!isTranslation) {
+        static constexpr const char* kAcousticTags[] = {
+            "[silence]", "(silence)", "[music]", "(music)", "[applause]", "(applause)",
+            "[blank_audio]", "[inaudible]", "(inaudible)", "[noise]", "(noise)",
+            "(laughter)", "[laughter]", "(laughing)", "[laughing]"
+        };
+        for (const char* tag : kAcousticTags) {
+            if (low == tag) return true;
         }
     }
-    return !hasAlnumOrCjk;
+    return !hasCaptionSpokenToken(trimmed);
 }
 
 bool endsWithSentenceTerminalPunct(const std::string& s) {
@@ -87,14 +50,13 @@ bool endsWithSentenceTerminalPunct(const std::string& s) {
     }
     if (t.empty()) return false;
     const char last = t.back();
-    if (last == '.' || last == '?' || last == '!') return true;
-    static constexpr const char* kCjkTerms[] = {
-        "\xE3\x80\x82", // 。
-        "\xEF\xBC\x9F", // ？
-        "\xEF\xBC\x81", // ！
-        "\xE2\x80\xA6"  // …
+    if (last == '?' || last == '!') return true;
+    if (last == '.' && (t.size() < 2 || t[t.size() - 2] != '.')) return true;
+    static constexpr const char* kTerms[] = {
+        "\xE3\x80\x82", "\xEF\xBC\x9F", "\xEF\xBC\x81", // 。 ？ ！
+        "\xD8\x9F", "\xDB\x94", "\xE0\xA5\xA4"          // ؟ ۔ ।
     };
-    for (const char* p : kCjkTerms) {
+    for (const char* p : kTerms) {
         const size_t n = std::strlen(p);
         if (t.size() >= n && t.compare(t.size() - n, n, p) == 0) return true;
     }
@@ -126,9 +88,8 @@ bool isCjkFullwidthPunctCp(uint32_t cp) {
            (cp >= 0xFF5Bu && cp <= 0xFF65u);
 }
 
-// Removes spurious BPE/ASR spaces inside Chinese/Japanese text (e.g. "在 亡灵节", "来看 一看",
-// "墨西哥 的墓园", "墓园 。") while preserving spaces in Latin/Korean scripts and around embedded
-// Latin words/numbers (e.g. "管理员 Adrian", "这个 API 在 GitHub 上很火。").
+// Removes spurious BPE/ASR spaces inside Chinese/Japanese text (e.g. "在 亡灵节", "墓园 。")
+// while preserving spaces in Latin/Korean scripts and around embedded spaced words.
 std::string stripSpuriousCjkSpaces(const std::string& s) {
     if (s.find(' ') == std::string::npos && s.find("\xE3\x80\x80") == std::string::npos) return s;
     std::string out;
@@ -150,8 +111,9 @@ std::string stripSpuriousCjkSpaces(const std::string& s) {
             const bool dropSpace =
                 (prevCp == 0 || afterCp == 0) ||
                 (isCjkUnspacedScriptCp(prevCp) && isCjkUnspacedScriptCp(afterCp)) ||
-                isCjkFullwidthPunctCp(prevCp) ||
-                isCjkFullwidthPunctCp(afterCp);
+                (isCjkUnspacedScriptCp(prevCp) && isCjkFullwidthPunctCp(afterCp)) ||
+                (isCjkFullwidthPunctCp(prevCp) && isCjkUnspacedScriptCp(afterCp)) ||
+                (isCjkFullwidthPunctCp(prevCp) && isCjkFullwidthPunctCp(afterCp));
             if (!dropSpace) out.push_back(' ');
             i = j;
             continue;
@@ -175,33 +137,6 @@ std::string sanitizeCaptionTranscript(std::string raw, bool streamingPartial, bo
     }
     raw = trimAscii(raw);
 
-    // Qwen3-ASR native `<asr_text>` separator (in case llama.cpp chat template emits it verbatim)
-    if (!isTranslation) {
-        const size_t asrTag = raw.find("<asr_text>");
-        if (asrTag != std::string::npos) {
-            raw = trimAscii(raw.substr(asrTag + 10));
-        }
-    }
-
-    if (!isTranslation && asciiStartsWithIgnoreCase(raw, "language ") && raw.size() > 9 &&
-        raw[9] >= 'A' && raw[9] <= 'Z') {
-        size_t j = 10;
-        while (j < raw.size() &&
-               ((raw[j] >= 'a' && raw[j] <= 'z') || (raw[j] >= 'A' && raw[j] <= 'Z') || raw[j] == '-')) {
-            ++j;
-        }
-        const size_t langLen = j - 9;
-        if (langLen >= 2 && langLen <= 20) {
-            if (j >= raw.size()) return {};
-            const unsigned char nextByte = static_cast<unsigned char>(raw[j]);
-            if (raw[j] == '\n' || raw[j] == '\r' || raw[j] == ' ' || raw[j] == '\t' ||
-                raw[j] == ':' || nextByte >= 0x80u) {
-                if (raw[j] == ':') ++j;
-                raw = trimAscii(raw.substr(j));
-            }
-        }
-    }
-
     auto sanitizeSingleLine = [&](const std::string& lineRaw) -> std::string {
         std::string clean;
         clean.reserve(lineRaw.size());
@@ -223,7 +158,7 @@ std::string sanitizeCaptionTranscript(std::string raw, bool streamingPartial, bo
 
     if (!preserveNewlines || (raw.find('\n') == std::string::npos && raw.find('\r') == std::string::npos)) {
         std::string clean = sanitizeSingleLine(raw);
-        if (isKnownSilenceHallucination(clean, isTranslation)) return {};
+        if (isPureAcousticNoiseOrEmpty(clean, isTranslation)) return {};
         return clean;
     }
 
@@ -235,11 +170,11 @@ std::string sanitizeCaptionTranscript(std::string raw, bool streamingPartial, bo
         if (eol == std::string::npos) eol = raw.size();
         std::string line = sanitizeSingleLine(raw.substr(pos, eol - pos));
         pos = eol + 1;
-        if (line.empty() || isKnownSilenceHallucination(line, isTranslation)) continue;
+        if (line.empty() || isPureAcousticNoiseOrEmpty(line, isTranslation)) continue;
         if (!multi.empty()) multi.push_back('\n');
         multi += line;
     }
-    if (isKnownSilenceHallucination(multi, isTranslation)) return {};
+    if (isPureAcousticNoiseOrEmpty(multi, isTranslation)) return {};
     return multi;
 }
 
@@ -253,9 +188,7 @@ std::string joinOverlapDedupedTranscript(const std::string& existingPrefix, cons
     const std::string normB = normalizeCaptionCompareKey(b);
     if (normB.empty()) return a;
     if (normA == normB) return (b.size() >= a.size()) ? b : a;
-    const bool cjkMode = isCjkDominantUtf8(a) || isCjkDominantUtf8(b);
-    // If `b` already starts with `a` (model returned full combined sentence), use `b` directly.
-    // For spaced scripts, require word-boundary alignment so "In a" ("ina") never matches "in all cases" ("inall...").
+    const bool cjkMode = isUnspacedCjkUtf8(a) || isUnspacedCjkUtf8(b);
     if (cjkMode && normB.size() > normA.size() && normB.compare(0, normA.size(), normA) == 0) {
         return b;
     }
@@ -294,7 +227,6 @@ std::string joinOverlapDedupedTranscript(const std::string& existingPrefix, cons
             if (match) { overlapWords = k; break; }
         }
         std::string joined = a;
-        // Strip trailing ellipsis or premature mid-sentence period when seamlessly continuing mid-sentence
         while (joined.size() >= 3 && joined.compare(joined.size() - 3, 3, "...") == 0) {
             joined.erase(joined.size() - 3);
         }
@@ -315,14 +247,11 @@ std::string joinOverlapDedupedTranscript(const std::string& existingPrefix, cons
 
     // Unspaced CJK suffix-prefix codepoint overlap (1..6 codepoints)
     std::vector<size_t> bOffsets;
-    {
-        size_t pos = 0;
-        while (pos < b.size()) {
-            bOffsets.push_back(pos);
-            decodeUtf8Codepoint(b, pos);
-        }
-        bOffsets.push_back(b.size());
+    for (size_t pos = 0; pos < b.size(); ) {
+        bOffsets.push_back(pos);
+        decodeUtf8Codepoint(b, pos);
     }
+    bOffsets.push_back(b.size());
     const size_t maxChars = std::min<size_t>(6, bOffsets.size() > 0 ? bOffsets.size() - 1 : 0);
     size_t skipBytesInB = 0;
     for (size_t k = maxChars; k >= 1; --k) {
@@ -340,8 +269,7 @@ ParsedCaptionTurn reconcileExtendedSentenceTurn(const std::string& prevOrig,
                                                 const std::string& prevTrans,
                                                 const ParsedCaptionTurn& incoming,
                                                 bool isFinal) {
-    if (incoming.explicitlyEmpty) return incoming;
-    if (prevOrig.empty()) return incoming;
+    if (incoming.explicitlyEmpty || prevOrig.empty()) return incoming;
 
     ParsedCaptionTurn out = incoming;
     const std::string normPrev = normalizeCaptionCompareKey(prevOrig);
@@ -350,18 +278,13 @@ ParsedCaptionTurn reconcileExtendedSentenceTurn(const std::string& prevOrig,
     if (incoming.original.empty()) {
         out.original = prevOrig;
     } else if (!normPrev.empty() && !normInc.empty()) {
-        auto countCommonLeadCps = [](const std::string& a, const std::string& b, size_t limit) -> size_t {
-            size_t ia = 0, ib = 0, count = 0;
-            while (count < limit && ia < a.size() && ib < b.size()) {
-                if (decodeUtf8Codepoint(a, ia) != decodeUtf8Codepoint(b, ib)) break;
-                ++count;
-            }
-            return count;
-        };
+        size_t ia = 0, ib = 0, commonLeadCps = 0;
         const size_t prevCps = countUtf8Codepoints(normPrev);
         const size_t incCps = countUtf8Codepoints(normInc);
-        const size_t commonLeadCps = countCommonLeadCps(normPrev, normInc, prevCps);
-
+        while (commonLeadCps < prevCps && ia < normPrev.size() && ib < normInc.size()) {
+            if (decodeUtf8Codepoint(normPrev, ia) != decodeUtf8Codepoint(normInc, ib)) break;
+            ++commonLeadCps;
+        }
         if (!isFinal && incCps <= prevCps && commonLeadCps == incCps) {
             out.original = prevOrig;
         } else {
@@ -369,7 +292,6 @@ ParsedCaptionTurn reconcileExtendedSentenceTurn(const std::string& prevOrig,
         }
     }
 
-    // Keep previous translation visible while `O:` is streaming or while a divergent `T:` partial ramps up
     if (incoming.translation.empty()) {
         out.translation = prevTrans;
     } else if (!isFinal && !prevTrans.empty()) {
@@ -392,50 +314,41 @@ bool isPlausibleSpeechForAudioDuration(const std::string& candidateOrig,
     const std::string normPrior = normalizeCaptionCompareKey(priorPrefixOrig);
     if (normCand.empty()) return false;
 
-    const size_t addedNormBytes = (normCand.size() > normPrior.size())
-        ? (normCand.size() - normPrior.size())
-        : 0;
-    if (addedNormBytes == 0 && !priorPrefixOrig.empty()) return true;
+    const size_t candCps = countUtf8Codepoints(normCand);
+    const size_t priorCps = countUtf8Codepoints(normPrior);
+    const size_t addedCps = (candCps > priorCps) ? (candCps - priorCps) : 0;
+    if (addedCps == 0 && !priorPrefixOrig.empty()) return true;
 
     const double sec = std::max(0.25, clipDurationSec);
-    const bool cjk = isCjkDominantUtf8(candidateOrig);
-    if (cjk) {
-        const size_t candCps = countUtf8Codepoints(normCand);
-        const size_t priorCps = countUtf8Codepoints(normPrior);
-        const size_t addedCps = (candCps > priorCps) ? (candCps - priorCps) : 0;
-        const size_t maxAllowedCps = static_cast<size_t>(sec * 15.0 + 7.0);
-        if (addedCps > maxAllowedCps) return false;
+    const bool cjk = isUnspacedCjkUtf8(candidateOrig);
+    // Measure codepoints (NOT UTF-8 bytes) so Cyrillic, Arabic, Indic, and Thai speech are never dropped!
+    const size_t maxAllowedCps = cjk
+        ? static_cast<size_t>(sec * 16.0 + 8.0)
+        : static_cast<size_t>(sec * 38.0 + 20.0);
+    if (addedCps > maxAllowedCps) return false;
 
-        // Detect unspaced CJK single-char ("啊啊啊啊啊啊啊啊") and 2-char ("谢谢谢谢谢谢谢谢") ASR stutter loops
-        if (candCps >= 8) {
-            std::vector<uint32_t> cps;
-            cps.reserve(candCps);
-            for (size_t pos = 0; pos < normCand.size(); ) {
-                cps.push_back(decodeUtf8Codepoint(normCand, pos));
-            }
-            size_t sameAdj = 0;
-            size_t sameStep2 = 0;
-            for (size_t i = 1; i < cps.size(); ++i) {
-                if (cps[i] == cps[i - 1]) ++sameAdj;
-                if (i >= 2 && cps[i] == cps[i - 2]) ++sameStep2;
-            }
-            if (sameAdj * 3 >= cps.size() * 2) return false;
-            if (cps.size() >= 10 && sameStep2 * 3 >= (cps.size() - 2) * 2) return false;
+    if (cjk && candCps >= 8) {
+        std::vector<uint32_t> cps;
+        cps.reserve(candCps);
+        for (size_t pos = 0; pos < normCand.size(); ) {
+            cps.push_back(decodeUtf8Codepoint(normCand, pos));
         }
-    } else {
-        // Fast human speech max ~6.5 words/sec (~34 normalized letters/sec) + margin
-        const size_t maxAllowedLetters = static_cast<size_t>(sec * 35.0 + 18.0);
-        if (addedNormBytes > maxAllowedLetters) return false;
+        size_t sameAdj = 0, sameStep2 = 0;
+        for (size_t i = 1; i < cps.size(); ++i) {
+            if (cps[i] == cps[i - 1]) ++sameAdj;
+            if (i >= 2 && cps[i] == cps[i - 2]) ++sameStep2;
+        }
+        if (sameAdj * 3 >= cps.size() * 2) return false;
+        if (cps.size() >= 10 && sameStep2 * 3 >= (cps.size() - 2) * 2) return false;
     }
 
-    // Detect degenerate single-word/phrase stutter loops ("la la la la la la")
     auto words = splitSpaceWords(toLowerUtf8(candidateOrig));
-    if (words.size() >= 6) {
+    if (words.size() >= 8) {
         size_t samePrev = 0;
         for (size_t i = 1; i < words.size(); ++i) {
             if (words[i] == words[i - 1]) ++samePrev;
         }
-        if (samePrev * 2 >= words.size()) return false;
+        if (samePrev * 3 >= words.size() * 2) return false;
     }
     return true;
 }
@@ -450,7 +363,7 @@ ParsedCaptionTurn parseCaptionProtocolText(const std::string& rawAcc,
     }
     if (trimAscii(cleaned).empty()) return out;
 
-    enum class Field { None, Revise, Orig, Trans };
+    enum class Field { None, Orig, Trans };
     Field curField = Field::None;
     bool sawOrigTag = false;
     bool sawTransTag = false;
@@ -465,11 +378,7 @@ ParsedCaptionTurn parseCaptionProtocolText(const std::string& rawAcc,
         pos = eol + 1;
         if (line.empty()) continue;
 
-        if (asciiStartsWithIgnoreCase(line, "R:")) {
-            out.sawStructuredTag = true;
-            curField = Field::Revise;
-            out.revisePrevOrig = trimAscii(line.substr(2));
-        } else if (asciiStartsWithIgnoreCase(line, "O:")) {
+        if (asciiStartsWithIgnoreCase(line, "O:")) {
             out.sawStructuredTag = true;
             sawOrigTag = true;
             curField = Field::Orig;
@@ -486,7 +395,10 @@ ParsedCaptionTurn parseCaptionProtocolText(const std::string& rawAcc,
             sawTransTag = true;
             curField = Field::Trans;
             std::string val = trimAscii(line.substr(2));
-            if (toLowerAscii(val) != "[silence]" && toLowerAscii(val) != "none") {
+            if (val == "S" || val == "s" || isSameLanguageCaptionSentinel(val)) {
+                out.explicitSameLanguage = true;
+                out.translation.clear();
+            } else if (toLowerAscii(val) != "[silence]" && toLowerAscii(val) != "none") {
                 out.translation = std::move(val);
             }
         } else if (toLowerAscii(line) == "[silence]") {
@@ -498,9 +410,6 @@ ParsedCaptionTurn parseCaptionProtocolText(const std::string& rawAcc,
             } else if (curField == Field::Trans) {
                 if (!out.translation.empty()) out.translation.push_back('\n');
                 out.translation += line;
-            } else if (curField == Field::Revise) {
-                if (!out.revisePrevOrig.empty()) out.revisePrevOrig.push_back(' ');
-                out.revisePrevOrig += line;
             }
         } else {
             if (!plainFallback.empty()) plainFallback.push_back('\n');
@@ -509,19 +418,17 @@ ParsedCaptionTurn parseCaptionProtocolText(const std::string& rawAcc,
     }
 
     if (!out.sawStructuredTag && !plainFallback.empty()) {
-        if (plainFallback == "O" || plainFallback == "T" || plainFallback == "R") {
-            return out;
-        }
-        if (mode == CaptionDisplayMode::OriginalOnly) {
-            out.original = std::move(plainFallback);
-        } else {
-            out.translation = std::move(plainFallback);
-        }
+        if (plainFallback == "O" || plainFallback == "T") return out;
+        if (mode == CaptionDisplayMode::OriginalOnly) out.original = std::move(plainFallback);
+        else out.translation = std::move(plainFallback);
     }
 
-    out.revisePrevOrig = sanitizeCaptionTranscript(std::move(out.revisePrevOrig), streamingPartial, /*isTranslation=*/false);
     out.original = sanitizeCaptionTranscript(std::move(out.original), streamingPartial, /*isTranslation=*/false, /*preserveNewlines=*/true);
     out.translation = sanitizeCaptionTranscript(std::move(out.translation), streamingPartial, /*isTranslation=*/true, /*preserveNewlines=*/true);
+    if (!streamingPartial && mode != CaptionDisplayMode::OriginalOnly &&
+        sawTransTag && !out.original.empty() && out.translation.empty()) {
+        out.explicitSameLanguage = true;
+    }
     if (out.original.empty() && out.translation.empty()) {
         if ((sawOrigTag && sawTransTag) || (sawOrigTag && rawOrigNonEmpty)) {
             out.explicitlyEmpty = true;
@@ -546,11 +453,8 @@ std::vector<CaptionSegment> splitModelNewlineSegments(const CaptionSegment& seg)
 
     const auto origLines = splitLines(seg.original);
     const auto transLines = splitLines(seg.translation);
-    if (origLines.size() <= 1u && transLines.size() <= 1u) {
-        return { seg };
-    }
+    if (origLines.size() <= 1u && transLines.size() <= 1u) return { seg };
 
-    // Pair O: and T: lines 1-to-1 when both match, or split single-track lines directly.
     std::vector<CaptionSegment> parts;
     if (!origLines.empty() && origLines.size() == transLines.size()) {
         parts.reserve(origLines.size());
@@ -591,20 +495,9 @@ std::vector<CaptionSegment> splitModelNewlineSegments(const CaptionSegment& seg)
 
 void CaptionReconciler::clear() {
     segments_.clear();
-    nextId_ = 1;
+    // Keep `nextId_` strictly monotonic across clears so stale in-flight callbacks can never reuse new IDs!
     lastActivityMs_ = 0;
-    openTurnId_ = 0;
-    syntheticTurnSeq_ = 0;
-    openTurnHasNativeTranslation_ = false;
-    openTurnRawText_.clear();
-    openTurnMergedPrefix_.clear();
-    openTurnMergedFromPrev_ = false;
-    openTurnCommittedNormCps_ = 0;
-    openTurnCommittedAnchor_.clear();
-    openTurnSegIds_.clear();
-    openTurnSegFinalized_.clear();
-    lastLlmSplitTailSegId_ = 0;
-    lastMergedIntoSegId_ = 0;
+    resetOpenTurnState();
 }
 
 CaptionSegment* CaptionReconciler::findById(uint64_t segId) {
@@ -651,18 +544,15 @@ PreparedCaptionTurn CaptionReconciler::prepareTurnContext(bool chunkIsContinuati
                                                           bool allowExtendTail,
                                                           bool allowExtendStreamingTail) {
     PreparedCaptionTurn prep;
-
-    // Clear rolling prompt memory if silent >= 8s so switching videos/topics never bleeds stale context
     const bool contextFresh = (lastActivityMs_ != 0 && nowMs >= lastActivityMs_ && (nowMs - lastActivityMs_) <= 8000ULL);
 
     if (allowExtendTail && !segments_.empty() && contextFresh) {
         const CaptionSegment& tail = segments_.back();
-        // Never attach to `tail` if another ASR worker is actively writing to `tail` or already allocated a newer segId.
         const bool noNewerAllocated = (tail.id + 1 == nextId_);
         if (noNewerAllocated && (!tail.streaming || allowExtendStreamingTail)) {
             const uint64_t gapMs = (nowMs >= tail.updatedAtMs) ? (nowMs - tail.updatedAtMs) : 0;
-            const bool cjk = isCjkDominantUtf8(tail.original);
-            const size_t curUnits = cjk ? countUtf8Codepoints(tail.original) : tail.original.size();
+            const bool cjk = isUnspacedCjkUtf8(tail.original);
+            const size_t curUnits = countUtf8Codepoints(tail.original);
             const size_t maxGrowUnits = cjk ? 46 : 124;
             const bool sentenceOpen = !tail.original.empty() && !endsWithSentenceTerminalPunct(tail.original);
 
@@ -712,15 +602,6 @@ bool CaptionReconciler::upsertStreamingSegment(uint64_t segId,
 void CaptionReconciler::updateStreamingSegment(uint64_t segId,
                                                const ParsedCaptionTurn& parsed,
                                                uint64_t nowMs) {
-    if (!parsed.revisePrevOrig.empty() && segments_.size() >= 2) {
-        for (size_t i = segments_.size(); i > 0; --i) {
-            if (segments_[i - 1].id == segId && i >= 2) {
-                segments_[i - 2].original = parsed.revisePrevOrig;
-                segments_[i - 2].updatedAtMs = nowMs;
-                break;
-            }
-        }
-    }
     CaptionSegment* seg = findById(segId);
     if (!seg) return;
     if (!parsed.original.empty()) seg->original = parsed.original;
@@ -756,18 +637,6 @@ bool CaptionReconciler::upsertSegmentOriginalDraft(uint64_t segId,
     return true;
 }
 
-void CaptionReconciler::setSegmentOriginalDraft(uint64_t segId,
-                                                const std::string& origDraft,
-                                                bool stillStreaming,
-                                                uint64_t nowMs) {
-    CaptionSegment* seg = findById(segId);
-    if (!seg) return;
-    seg->original = sanitizeCaptionTranscript(origDraft);
-    seg->streaming = stillStreaming;
-    seg->updatedAtMs = nowMs;
-    if (!seg->empty()) lastActivityMs_ = nowMs;
-}
-
 void CaptionReconciler::finalizeSegment(uint64_t segId,
                                         const ParsedCaptionTurn& finalParsed,
                                         uint64_t nowMs,
@@ -775,20 +644,19 @@ void CaptionReconciler::finalizeSegment(uint64_t segId,
                                         bool allowPostHocSplit,
                                         bool preserveExistingOnSilence) {
     if (finalParsed.explicitlyEmpty && preserveExistingOnSilence) {
-        if (CaptionSegment* existing = findById(segId)) {
-            existing->streaming = false;
-        }
+        if (CaptionSegment* existing = findById(segId)) existing->streaming = false;
         return;
     }
 
-    // Reject exact verbatim echo of the immediately preceding finalized segment
+    // Reject immediate back-to-back verbatim echo within 2.5s only (never suppress legitimately repeated speech minutes later).
     if (!preserveExistingOnSilence && !finalParsed.explicitlyEmpty &&
         !finalParsed.original.empty() && !segments_.empty()) {
         const CaptionSegment* prev = nullptr;
         for (auto it = segments_.rbegin(); it != segments_.rend(); ++it) {
             if (it->id != segId && !it->original.empty()) { prev = &(*it); break; }
         }
-        if (prev) {
+        if (prev && nowMs > 0 && prev->updatedAtMs > 0 && nowMs >= prev->updatedAtMs &&
+            (nowMs - prev->updatedAtMs) <= 2500ULL) {
             const std::string nPrev = normalizeCaptionCompareKey(prev->original);
             const std::string nCur  = normalizeCaptionCompareKey(finalParsed.original);
             if (!nCur.empty() && nCur == nPrev) {
@@ -807,14 +675,12 @@ void CaptionReconciler::finalizeSegment(uint64_t segId,
     for (auto it = segments_.begin(); it != segments_.end(); ++it) {
         if (it->id != segId) continue;
         it->streaming = false;
-        if (!it->original.empty() && it->translation.empty() && finalParsed.sawStructuredTag) {
+        if (!it->original.empty() && it->translation.empty() && finalParsed.explicitSameLanguage) {
             it->sameLanguage = true;
         }
         it->updatedAtMs = nowMs;
         if (finalParsed.explicitlyEmpty || it->empty()) {
-            if (!preserveExistingOnSilence || it->empty()) {
-                segments_.erase(it);
-            }
+            if (!preserveExistingOnSilence || it->empty()) segments_.erase(it);
             return;
         }
 
@@ -860,6 +726,95 @@ void CaptionReconciler::discardSegment(uint64_t segId) {
             return;
         }
     }
+}
+
+std::vector<RealtimeSegmentAction> CaptionReconciler::sealOpenRealtimeTurn(uint64_t nowMs,
+                                                                           bool expectTranslation) {
+    std::vector<RealtimeSegmentAction> actions;
+    for (size_t i = 0; i < openTurnSegIds_.size(); ++i) {
+        const uint64_t sid = openTurnSegIds_[i];
+        const bool alreadyFinal = (i < openTurnSegFinalized_.size()) && openTurnSegFinalized_[i];
+        CaptionSegment* seg = findById(sid);
+        if (!seg || !hasCaptionSpokenToken(seg->original)) {
+            if (seg) {
+                for (auto it = segments_.begin(); it != segments_.end(); ++it) {
+                    if (it->id == sid) { segments_.erase(it); break; }
+                }
+            }
+            actions.push_back(RealtimeSegmentAction{ sid, {}, {}, {}, true, /*cancelOnly=*/true });
+            continue;
+        }
+        if (!alreadyFinal) {
+            if (openTurnHasNativeTranslation_ && (!expectTranslation || !seg->translation.empty() || seg->sameLanguage)) {
+                seg->streaming = false;
+                if (seg->translation.empty()) seg->sameLanguage = true;
+                seg->updatedAtMs = nowMs;
+            } else {
+                seg->streaming = expectTranslation;
+                seg->updatedAtMs = nowMs;
+                actions.push_back(RealtimeSegmentAction{
+                    seg->id, seg->original, buildPriorDialogueContext(seg->id), seg->translation, /*isFinal=*/true
+                });
+            }
+        }
+    }
+    resetOpenTurnState();
+    return actions;
+}
+
+void CaptionReconciler::sealSessionForStop(uint64_t nowMs) {
+    for (uint64_t sid : openTurnSegIds_) {
+        CaptionSegment* seg = findById(sid);
+        if (!seg || !hasCaptionSpokenToken(seg->original)) {
+            if (seg) {
+                for (auto it = segments_.begin(); it != segments_.end(); ++it) {
+                    if (it->id == sid) { segments_.erase(it); break; }
+                }
+            }
+        } else {
+            seg->streaming = false;
+            seg->updatedAtMs = nowMs;
+        }
+    }
+    resetOpenTurnState();
+    for (auto& s : segments_) s.streaming = false;
+}
+
+bool CaptionReconciler::queryMergePrevCandidate(uint64_t segId,
+                                                uint64_t nowMs,
+                                                uint64_t maxAgeMs,
+                                                uint64_t& outPrevSegId,
+                                                std::string& outPrevOriginal) const {
+    outPrevSegId = 0;
+    outPrevOriginal.clear();
+    if (segId == 0 || segments_.size() < 2u) return false;
+    if (isOpenTurnSegment(segId) && (!openTurnAtomic_ || openTurnCommittedNormCps_ > 0 || openTurnMergedFromPrev_)) {
+        return false;
+    }
+    for (size_t i = 1; i < segments_.size(); ++i) {
+        if (segments_[i].id != segId) continue;
+        const auto& cur = segments_[i];
+        const auto& prev = segments_[i - 1];
+        if (cur.splitTail || prev.mergedFromPrev || prev.sameLanguage || prev.original.empty()) {
+            return false;
+        }
+        if (isOpenTurnSegment(prev.id)) return false;
+        if (maxAgeMs > 0) {
+            const uint64_t curStartMs = (cur.createdAtMs > 0) ? cur.createdAtMs : nowMs;
+            if (curStartMs > 0 && prev.updatedAtMs > 0 &&
+                curStartMs > prev.updatedAtMs && (curStartMs - prev.updatedAtMs) > maxAgeMs) {
+                return false;
+            }
+            if (nowMs > 0 && cur.updatedAtMs > 0 &&
+                nowMs > cur.updatedAtMs && (nowMs - cur.updatedAtMs) > maxAgeMs) {
+                return false;
+            }
+        }
+        outPrevSegId = prev.id;
+        outPrevOriginal = prev.original;
+        return true;
+    }
+    return false;
 }
 
 } // namespace hoverdict
