@@ -75,5 +75,14 @@ jobs:
             lipo -archs build/macos-release-arm64/HoverDict.app/Contents/MacOS/HoverDict
           else
             chmod +x build.sh
-            ./build.sh --config Release --test
+            set +e
+            ./build.sh --config Release --test 2>&1 | tee build_macos_x64.log
+            RC=${PIPESTATUS[0]}
+            set -e
+            if [[ "$RC" -ne 0 ]]; then
+              grep -E '\[FAIL\]|test\(s\) FAILED|SegFault|Abort|Timeout|Exception' build_macos_x64.log | head -n 20 | while IFS= read -r line; do
+                echo "::error::${line#1: }"
+              done
+              exit "$RC"
+            fi
           fi

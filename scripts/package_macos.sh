@@ -134,7 +134,19 @@ if [[ -n "$CMAKE_ARCH" ]]; then
     fi
 fi
 if [[ "$SKIP_TESTS" -eq 0 && "$CROSS_COMPILING" -eq 0 ]]; then
-    ctest --test-dir "$BUILD_DIR" --output-on-failure -V
+    CTEST_LOG="$BUILD_DIR/ctest_output.log"
+    set +e
+    ctest --test-dir "$BUILD_DIR" --output-on-failure -V 2>&1 | tee "$CTEST_LOG"
+    CTEST_RC=${PIPESTATUS[0]}
+    set -e
+    if [[ "$CTEST_RC" -ne 0 ]]; then
+        if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+            grep -E '\[FAIL\]|test\(s\) FAILED|SegFault|Abort|Timeout|Exception' "$CTEST_LOG" | head -n 20 | while IFS= read -r line; do
+                echo "::error::${line#1: }"
+            done
+        fi
+        exit "$CTEST_RC"
+    fi
 fi
 
 SRC_APP="$BUILD_DIR/HoverDict.app"

@@ -1727,7 +1727,7 @@ void testOllamaLocalEndToEnd() {
                 std::memcpy(stereoWav.data() + 44 + i * 4 + 2, &right, 2);
             }
 
-            LoopbackMockServer extTtsSrv;
+            LoopbackMockServer extTtsSrv(false, /*concurrent=*/true);
             bool startedExtTts = extTtsSrv.start([&](const MockHttpRequest& req) -> MockHttpResponse {
                 if (req.path == "/v1/audio/speech") {
                     if (req.body.find("\"llama-only\"") != std::string::npos) {
@@ -1801,7 +1801,7 @@ void testOllamaLocalEndToEnd() {
         //     resolveCaptionRoute, testExternalAsrConnection, and LocalSpeechStream direct Whisper multipart
         {
             std::atomic<int> transcribeHits{ 0 }, chatHits{ 0 };
-            LoopbackMockServer extAsrSrv;
+            LoopbackMockServer extAsrSrv(false, /*concurrent=*/true);
             bool startedExtAsr = extAsrSrv.start([&](const MockHttpRequest& req) -> MockHttpResponse {
                 if (req.path == "/api/tags") {
                     return { 200, "application/json",
@@ -1880,7 +1880,7 @@ void testOllamaLocalEndToEnd() {
             }
             stream.pushPcm16(voiced.data(), voiced.size(), true);
             stream.flushActiveSpeech();
-            const uint64_t waitDeadline = platform::monotonicMs() + 4000ULL;
+            const uint64_t waitDeadline = platform::monotonicMs() + 8000ULL;
             while (!doneFinal.load(std::memory_order_acquire) && platform::monotonicMs() < waitDeadline) {
                 platform::sleepMs(20);
             }

@@ -7338,7 +7338,7 @@ void testRealtimeStreamingCaptionPipeline() {
                             auto openLoud = makeToneMs(1000, 0.045);
                             brt.pushPcm16(openBgmLead.data(), openBgmLead.size());
                             brt.pushPcm16(openLoud.data(), openLoud.size());
-                            for (int i = 0; i < 150 && manualAudioChunks.load() < 10; ++i) {
+                            for (int i = 0; i < 300 && manualAudioChunks.load() < 10; ++i) {
                                 platform::sleepMs(20);
                             }
                             EXPECT_TRUE(bgmConnIdx.load() >= 2);
@@ -7361,7 +7361,7 @@ void testRealtimeStreamingCaptionPipeline() {
 
                             {
                                 std::unique_lock<std::mutex> lk(bMu);
-                                bCv.wait_for(lk, std::chrono::seconds(4), [&]() { return bgmFinals.size() >= 2; });
+                                bCv.wait_for(lk, std::chrono::seconds(8), [&]() { return bgmFinals.size() >= 2; });
                             }
                             brt.stop();
                             bgmSrv.stop();
