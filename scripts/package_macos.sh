@@ -7,6 +7,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 
 CONFIG="Release"
+TARGET_ARCH=""
 SIGN_IDENTITY="${HOVERDICT_MACOS_SIGN_IDENTITY:--}"
 SIGN_KEYCHAIN=""
 NOTARIZE_PROFILE=""
@@ -28,6 +29,7 @@ Usage:
 
 Options:
   --config <Release|Debug>       CMake build configuration (default: Release)
+  --arch <arm64|x64>             Target macOS architecture (default: host architecture; supports cross-compiling arm64/x64)
   --sign <identity>              codesign identity (default: $HOVERDICT_MACOS_SIGN_IDENTITY or "-"
                                  for ad-hoc signing; accepts a self-signed cert name/SHA-1 or
                                  "Developer ID Application: Name (TEAMID)")
@@ -55,6 +57,7 @@ EOF
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --config)           CONFIG="${2:-Release}"; shift 2 ;;
+        --arch)             TARGET_ARCH="${2:-}"; shift 2 ;;
         --sign)             SIGN_IDENTITY="${2:--}"; shift 2 ;;
         --keychain)         SIGN_KEYCHAIN="${2:-}"; shift 2 ;;
         --notarize-profile) NOTARIZE_PROFILE="${2:-}"; shift 2 ;;
@@ -72,21 +75,65 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-echo "=== 1. Building HoverDict ($CONFIG) ==="
+HOST_RAW_ARCH="$(uname -m)"
+if [[ "$HOST_RAW_ARCH" == "x86_64" ]]; then
+    HOST_ARCH="x64"
+else
+    HOST_ARCH="$HOST_RAW_ARCH"
+fi
+
+CMAKE_ARCH=""
+if [[ -z "$TARGET_ARCH" ]]; then
+    ARCH="$HOST_ARCH"
+elif [[ "$TARGET_ARCH" == "arm64" || "$TARGET_ARCH" == "aarch64" ]]; then
+    ARCH="arm64"
+    CMAKE_ARCH="arm64"
+elif [[ "$TARGET_ARCH" == "x64" || "$TARGET_ARCH" == "x86_64" ]]; then
+    ARCH="x64"
+    CMAKE_ARCH="x86_64"
+else
+    echo "ERROR: Unsupported --arch '$TARGET_ARCH' (expected arm64 or x64)" >&2
+    exit 1
+fi
+
+CROSS_COMPILING=0
+if [[ "$ARCH" != "$HOST_ARCH" ]]; then
+    CROSS_COMPILING=1
+fi
+
+echo "=== 1. Building HoverDict ($CONFIG, target=$ARCH, host=$HOST_ARCH) ==="
 LOWER_CFG="$(echo "$CONFIG" | tr '[:upper:]' '[:lower:]')"
-BUILD_DIR="$ROOT_DIR/build/macos-${LOWER_CFG}"
+BUILD_DIR="$ROOT_DIR/build/macos-${LOWER_CFG}-${ARCH}"
 GEN="Unix Makefiles"
 if command -v ninja >/dev/null 2>&1; then
     GEN="Ninja"
+fi
+BUILD_TESTS_FLAG="ON"
+if [[ "$SKIP_TESTS" -eq 1 || "$CROSS_COMPILING" -eq 1 ]]; then
+    BUILD_TESTS_FLAG="OFF"
+fi
+CMAKE_EXTRA_ARGS=()
+if [[ -n "$CMAKE_ARCH" ]]; then
+    CMAKE_EXTRA_ARGS+=(-DCMAKE_OSX_ARCHITECTURES="$CMAKE_ARCH")
 fi
 pkill -x HoverDict 2>/dev/null || true
 cmake -S "$ROOT_DIR" -B "$BUILD_DIR" -G "$GEN" \
     -DCMAKE_BUILD_TYPE="$CONFIG" \
     -DHOVERDICT_BUILD_APP=ON \
-    -DHOVERDICT_GITHUB_REPO="$GITHUB_REPO"
+    -DHOVERDICT_BUILD_TESTS="$BUILD_TESTS_FLAG" \
+    -DHOVERDICT_GITHUB_REPO="$GITHUB_REPO" \
+    "${CMAKE_EXTRA_ARGS[@]}"
 JOBS="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
 cmake --build "$BUILD_DIR" --parallel "$JOBS"
-if [[ "$SKIP_TESTS" -eq 0 ]]; then
+if [[ -n "$CMAKE_ARCH" ]]; then
+    BUILT_ARCHS="$(lipo -archs "$BUILD_DIR/HoverDict.app/Contents/MacOS/HoverDict")"
+    echo "Verified Mach-O architecture(s): $BUILT_ARCHS"
+    if [[ "$BUILT_ARCHS" != "$CMAKE_ARCH" ]]; then
+        echo "ERROR: Expected Mach-O arch '$CMAKE_ARCH', got '$BUILT_ARCHS'" >&2
+        exit 1
+    fi
+fi
+if [[ "$SKIP_TESTS" -eq 0 && "$CROSS_COMPILING" -eq 0 ]]; then
     ctest --test-dir "$BUILD_DIR" --output-on-failure -V
 fi
 
@@ -302,12 +349,6 @@ codesign --verify --deep --strict --verbose=2 "$STAGED_APP"
 codesign -d -r- "$STAGED_APP" 2>&1 || true
 echo "Code signing verified OK."
 
-RAW_ARCH="$(uname -m)"
-if [[ "$RAW_ARCH" == "x86_64" ]]; then
-    ARCH="x64"
-else
-    ARCH="$RAW_ARCH"
-fi
 VER="$(tr -d '\r\n' < "$ROOT_DIR/VERSION" 2>/dev/null || /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$STAGED_APP/Contents/Info.plist" 2>/dev/null || echo "1.0.0")"
 
 if [[ "$SKIP_UPDATE_TAR" -eq 0 ]]; then
