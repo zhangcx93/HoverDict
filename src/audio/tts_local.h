@@ -24,7 +24,7 @@ enum class LocalTtsFamily {
 };
 
 struct TtsLocalConfig {
-    bool enabled = false;        // True ONLY when cfg.ai.effectiveProvider() == BuiltinLocal and an installed TTS model is selected
+    bool enabled = false;        // True when BuiltinLocal (or ExternalLocal w/ externalTtsMode=="builtin") has an installed TTS model selected
     std::string modelId;
     std::string displayName;
     std::string alias;

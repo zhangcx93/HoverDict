@@ -421,9 +421,14 @@ bool tryUiaTextPatternPickup(UiaThreadContext& ctx,
         outHit.sentence.clear();
         outHit.sentenceLines.clear();
         outHit.paragraphContext.clear();
+        outHit.hoveredLine.clear();
         outHit.spatialLinesContext.clear();
         outHit.wordOffsetInSentence = std::string::npos;
         outHit.wordLenInSentence = 0;
+        outHit.wordOffsetInParagraph = std::string::npos;
+        outHit.wordLenInParagraph = 0;
+        outHit.wordOffsetInLine = std::string::npos;
+        outHit.wordLenInLine = 0;
     }
     return outHit.found;
 }

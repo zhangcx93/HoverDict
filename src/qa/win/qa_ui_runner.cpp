@@ -718,20 +718,14 @@ int runQaSuite(QaAppContext& ctx, const std::wstring& outDir) {
             auto cSyl3 = ko4Wnd.measureWordCenter(0, koPrefix + L"\xAE30\xC790\xD68C", L"\xACAC");
             auto cPart = ko4Wnd.measureWordCenter(0, koPrefix + L"\xAE30\xC790\xD68C\xACAC", L"\xC5D0");
 
-            CapturedImage koImg; OcrHit koHit; AiExplainResult koAi;
-            qa::runCaptureOcrAi(ctx, cSyl1.first, cSyl1.second, { "en", "ja", "zh", "ko" },
-                                "Simplified Chinese", true, koImg, koHit, koAi, /*forceFallbackCrop=*/true);
+            CapturedImage koImg;
+            HoverLookupOutcome koRes = qa::runHoverLookupForQa(
+                ctx, cSyl1.first, cSyl1.second, { "en", "ja", "zh", "ko" },
+                "Simplified Chinese", true, koImg);
+            const AiExplainResult& koAi = koRes.ai;
             AppConfig koCfg = ctx.cfg;
             koCfg.sourceLanguages = { "en", "ja", "zh", "ko" };
             koCfg.targetLanguage = "Simplified Chinese";
-            if (koAi.ok && !koAi.hasLlmAlignments && !koAi.sentence.text.empty() && !koAi.translation.text.empty()) {
-                std::vector<WordAlignment> refinedAlign;
-                if (AiClient::alignSentencePair(koCfg, koAi.sentence, koAi.translation,
-                                                refinedAlign, nullptr) && !refinedAlign.empty()) {
-                    koAi.alignments = std::move(refinedAlign);
-                    backfillTranslationHighlightFromAlignments(koAi.sentence, koAi.translation, koAi.alignments);
-                }
-            }
 
             WordLocateHint locHint;
             locHint.allowSyntheticFallback = false;
@@ -742,10 +736,9 @@ int runQaSuite(QaAppContext& ctx, const std::wstring& outDir) {
             const bool coversAll4Syls = !hlRect.empty() &&
                                         hlRect.left < cSyl0.first && hlRect.right > cSyl3.first &&
                                         hlRect.right < cPart.first;
-            DictEntry koDe;
-            koDe.headword = koDe.queriedWord = koAi.word;
-            ctx.popup.showOffline(9021, koDe, koHit, koImg, koCfg, true);
-            ctx.popup.applyAiResult(9021, koAi);
+            ctx.popup.showOffline(9021, koRes.hasCorrectedDict ? koRes.finalDict : koRes.initialDict,
+                                  koRes.hit, koImg, koCfg, true);
+            ctx.popup.applyAiResult(9021, koAi, koRes.hasCorrectedDict ? &koRes.finalDict : nullptr);
             ctx.popup.finishAnimationsNow();
             ctx.popup.speakWord();
             const std::string koSpokenLang = ctx.popup.lastSpokenLangForQa();
@@ -772,25 +765,27 @@ int runQaSuite(QaAppContext& ctx, const std::wstring& outDir) {
             jaWnd.create(ctx.hInst, js, jaPre + jaWord + jaPost);
             auto [jx, jy] = jaWnd.measureWordCenter(0, jaPre, jaWord);
 
-            CapturedImage jaImg; OcrHit jaHit; AiExplainResult jaAi;
-            qa::runCaptureOcrAi(ctx, jx, jy, { "en", "ja", "zh" }, "Simplified Chinese", true, jaImg, jaHit, jaAi);
+            CapturedImage jaImg;
+            HoverLookupOutcome jaRes = qa::runHoverLookupForQa(
+                ctx, jx, jy, { "en", "ja", "zh" }, "Simplified Chinese", true, jaImg);
+            const AiExplainResult& jaAi = jaRes.ai;
 
-            DictEntry jaDe = ctx.dictMgr.lookup("\xE8\xAD\xA6\xE6\x88\x92");
-            if (!jaDe.found) { jaDe.found = true; jaDe.headword = "\xE8\xAD\xA6\xE6\x88\x92"; }
             AppConfig jaCfg = ctx.cfg;
             jaCfg.sourceLanguages = { "en", "ja", "zh" };
             jaCfg.targetLanguage = "Simplified Chinese";
 
             // Pre-AI check: even before AI finishes, clicking word speaker on pure-Kanji "警戒" in a Japanese line MUST route "ja-JP"!
-            OcrHit preHit = jaHit;
+            OcrHit preHit = jaRes.hit;
             if (preHit.word.empty()) preHit.word = "\xE8\xAD\xA6\xE6\x88\x92";
             if (preHit.sentence.empty()) preHit.sentence = jaAi.sentence.text;
-            ctx.popup.showOffline(9022, jaDe, preHit, jaImg, jaCfg, true);
+            DictEntry preDe = jaRes.initialDict;
+            if (preDe.headword.empty()) { preDe.headword = preDe.queriedWord = "\xE8\xAD\xA6\xE6\x88\x92"; }
+            ctx.popup.showOffline(9022, preDe, preHit, jaImg, jaCfg, true);
             ctx.popup.speakWord();
             const std::string preAiBcp47 = resolveTtsLanguage(ctx.popup.lastSpokenTextForQa(), ctx.popup.lastSpokenLangForQa()).bcp47;
 
             // Post-AI check: headword speaker + source-side inline word -> "ja-JP", translation-side inline word -> "zh-CN"!
-            ctx.popup.applyAiResult(9022, jaAi);
+            ctx.popup.applyAiResult(9022, jaAi, jaRes.hasCorrectedDict ? &jaRes.finalDict : nullptr);
             ctx.popup.finishAnimationsNow();
             ctx.popup.speakWord();
             const std::string postAiBcp47 = resolveTtsLanguage(ctx.popup.lastSpokenTextForQa(), ctx.popup.lastSpokenLangForQa()).bcp47;

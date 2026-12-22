@@ -102,6 +102,10 @@ public:
             CaptionWindow::Callbacks ccbs;
             ccbs.onCloseRequested = [this]() { stopLiveCaption(); };
             ccbs.onTogglePause = [this](bool paused) { services_.caption().setPaused(paused, cfg_); };
+            ccbs.onClearTranscript = [this]() { services_.caption().clearTranscript(); };
+            ccbs.onRetryError = [this]() { services_.caption().retryAfterError(cfg_); };
+            ccbs.onOpenAiSettings = [this]() { openSettings(2); };
+            ccbs.onDismissError = [this]() { services_.caption().dismissError(); };
             ccbs.onChangeSource = [this](AudioCaptureSource src) {
                 cfg_.captionSource = audioCaptureSourceToString(src);
                 services_.caption().setSource(src, cfg_);
@@ -115,6 +119,10 @@ public:
             ccbs.onToggleTransparent = [this](bool transparent) {
                 cfg_.captionTransparent = transparent;
                 if (services_.caption().isActive()) services_.caption().updateConfig(cfg_);
+                persistConfigAsync();
+            };
+            ccbs.onToggleAlwaysOnTop = [this](bool alwaysOnTop) {
+                cfg_.captionAlwaysOnTop = alwaysOnTop;
                 persistConfigAsync();
             };
             ccbs.onChangeFontSize = [this](int fontPt) {
@@ -491,8 +499,11 @@ private:
         tts_.updateConfig(cfg_.ttsAccent, cfg_.ttsVoiceHint);
         tts_.updateCloudConfig(TtsCloudConfig::fromAppConfig(cfg_));
         const uint64_t gen = ttsCfgGen_.fetch_add(1, std::memory_order_acq_rel) + 1;
-        if (cfg_.ai.effectiveProvider() != AiProvider::BuiltinLocal ||
-            trimAscii(cfg_.ai.activeTtsModelId).empty()) {
+        const AiProvider prov = cfg_.ai.effectiveProvider();
+        const bool allowLocalTts = (prov == AiProvider::BuiltinLocal) ||
+                                   (prov == AiProvider::ExternalLocal &&
+                                    toLowerAscii(trimAscii(cfg_.ai.externalTtsMode)) == "builtin");
+        if (!allowLocalTts || trimAscii(cfg_.ai.activeTtsModelId).empty()) {
             tts_.updateLocalConfig(TtsLocalConfig{});
             return;
         }

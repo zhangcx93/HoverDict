@@ -866,4 +866,64 @@ void RealtimeCaptionSession::handleOpenAiIncomingJson(const std::shared_ptr<WsCo
     }
 }
 
+void RealtimeCaptionSession::discardOpenTurn() {
+    openInterimEstTokens_.store(0, std::memory_order_release);
+    openTurnLastTextChangeMs_.store(0, std::memory_order_release);
+    openTurnPunctState_.store(0, std::memory_order_release);
+    std::lock_guard<std::mutex> elk(emitMu_);
+    std::lock_guard<std::mutex> plk(parseMu_);
+    geminiTurnId_ = 0;
+    interimStableFrames_ = 0;
+    lastEmittedInterim_.clear();
+    lastInterimLangCode_.clear();
+    hadInterimInOpenTurn_ = false;
+    activityEndPendingMs_ = 0;
+    openaiItemDeltas_.clear();
+    openaiItemTurnIds_.clear();
+    openaiCompleted_.clear();
+    openaiItemOrder_.clear();
+    activeOpenAiItemId_.clear();
+    activeOpenAiItemRxMs_ = 0;
+    liveTransInAccum_.clear();
+    liveTransOutAccum_.clear();
+    liveTransLastInLang_.clear();
+    liveTransTurnId_ = 0;
+    liveTransLastUpdateMs_ = 0;
+    liveTransLastInMs_ = 0;
+    liveTransInputFinished_ = false;
+}
+
+std::vector<int16_t> RealtimeCaptionSession::drainPendingPcm16() {
+    std::vector<int16_t> out;
+    {
+        std::lock_guard<std::mutex> qlk(queueMu_);
+        for (auto& item : sendQueue_) {
+            if (item.kind == OutboundItem::Kind::AudioPcm16k && !item.pcm.empty()) {
+                out.insert(out.end(), item.pcm.begin(), item.pcm.end());
+            }
+        }
+        sendQueue_.clear();
+    }
+    {
+        std::lock_guard<std::mutex> alk(audioMu_);
+        for (auto& pr : preRoll_) out.insert(out.end(), pr.begin(), pr.end());
+        preRoll_.clear();
+        if (!chunkAccum_.empty()) {
+            out.insert(out.end(), chunkAccum_.begin(), chunkAccum_.end());
+            chunkAccum_.clear();
+        }
+        streamAwake_ = false;
+        silentChunksSinceVoice_ = activeChunksSinceCommit_ = bgmDipChunks_ = 0;
+        recentTurnTail_.clear();
+        speechLeveler_.reset();
+    }
+    return out;
+}
+
+bool RealtimeCaptionSession::hasActiveUnfinalizedTurn(GeminiLiveWireMode wireMode) {
+    std::lock_guard<std::mutex> plk(parseMu_);
+    if (wireMode == GeminiLiveWireMode::LiveTranslate) return !liveTransInAccum_.empty();
+    return hadInterimInOpenTurn_;
+}
+
 } // namespace hoverdict

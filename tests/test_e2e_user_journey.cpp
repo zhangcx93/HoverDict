@@ -1003,6 +1003,48 @@ void testSelectableTextResolverCrossPlatform() {
     RectI rOisha = resolveDirectTextWordRect(hJa.lineWords, "お医者", hJa.wordRect.left + 5);
     EXPECT_EQ(rOisha.width(), 60); // Exact 3 wide chars (3 * 20px)
 
+    // 1b. Long unpunctuated multi-line tweet with parenthetical Pinyin snaps clamped fallback sentence to line breaks
+    //     (never slicing an open '(' in half) and grounds the hovered line `もしかして熊猫太郎？` cleanly.
+    const std::string eastAsiaTweet =
+        "びゃくや.txt @Byakuya_txt · 5h\nShow translation\n"
+        "中国での東アジアの人の呼び方\n"
+        "女の日本人：樱花妹(yīng huā mèi,桜の女の子)\n"
+        "男の日本人：寿司郎(shòu sī láng,スシロー、寿司の男の子)\n"
+        "女の韓国人：泡菜妹(pào cài mèi,キムチの女の子)\n"
+        "男の韓国人：泡菜欧巴(pào cài ǒu bà,キムチのオッパ、キムチのイケメン)\n"
+        "女の中国人：熊猫妹(xióng māo mèi,パンダの女の子)\n"
+        "男の中国人←これ見たことない\n"
+        "もしかして熊猫太郎？";
+    OcrHit hMoshi = runPick(eastAsiaTweet, "もしかして", 0);
+    EXPECT_TRUE(hMoshi.found && hMoshi.fromDirectText);
+    EXPECT_EQ(hMoshi.word, std::string("も"));
+    EXPECT_TRUE(hMoshi.sentence.find("bà,キムチのオッパ") == std::string::npos);
+    EXPECT_TRUE(hMoshi.spatialLinesContext.find("\n[[も]]しかして熊猫太郎？") != std::string::npos);
+    AiExplainResult moshiE2e;
+    EXPECT_TRUE(parseAiExplainJson(
+        R"({"word":"もしかして","lang":"ja","phonetic":"moshikashite","lemma":"","dict_def":"adv. 莫非","context_meaning":"莫非，难道","in_sentence":true,"sentence":"[[もしかして]]熊猫太郎？","translation":"[[莫非]]是熊猫太郎？","highlight_in_translation":"莫非"})",
+        hMoshi, moshiE2e));
+    EXPECT_EQ(moshiE2e.sentence.text, std::string("もしかして熊猫太郎？"));
+    EXPECT_EQ(moshiE2e.translation.text, std::string("莫非是熊猫太郎？"));
+
+    // 1c. Document containing literal `[[nodiscard]]` / `[[WikiLink]]` above the hovered line never confuses
+    //     structured `OcrHit::hoveredLine` / `wordOffsetInParagraph` cursor grounding.
+    const std::string codeAndWikiDoc =
+        "[[nodiscard]] bool validateToken();\n"
+        "See [[ArchitectureGuide]] for details.\n"
+        "// Verify resilient retry behavior under packet loss.";
+    OcrHit hCodeComment = runPick(codeAndWikiDoc, "resilient", 0);
+    EXPECT_TRUE(hCodeComment.found && hCodeComment.fromDirectText);
+    EXPECT_EQ(hCodeComment.hoveredLine, std::string("// Verify resilient retry behavior under packet loss."));
+    EXPECT_EQ(hCodeComment.hoveredLine.substr(hCodeComment.wordOffsetInLine, hCodeComment.wordLenInLine),
+              std::string("resilient"));
+    AiExplainResult codeCommentAi;
+    EXPECT_TRUE(parseAiExplainJson(
+        R"({"word":"resilient","lang":"en","phonetic":"rɪˈzɪliənt","lemma":"","dict_def":"","context_meaning":"有容错弹性的","in_sentence":true,"sentence":"Verify [[resilient]] retry behavior under packet loss.","translation":"验证丢包情况下的[[弹性]]重试行为。","highlight_in_translation":"弹性"})",
+        hCodeComment, codeCommentAi));
+    EXPECT_EQ(codeCommentAi.sentence.text, std::string("Verify resilient retry behavior under packet loss."));
+    EXPECT_EQ(codeCommentAi.translation.text, std::string("验证丢包情况下的弹性重试行为。"));
+
     // 2. Margin / whitespace click outside glyph bounds is cleanly rejected
     OcrHit hMargin = runPick(jaDoc, "猫", 0, /*clickMargin=*/true);
     EXPECT_TRUE(!hMargin.found);
@@ -1447,6 +1489,36 @@ void testEndToEndMultilingualUserJourneys() {
     EXPECT_TRUE(!translationHasUntranslatedSourceLeak(
         "Two mice were only injected with iGluSnFR3 and were included in some analyses.",
         "仅对两只小鼠注射了 iGluSnFR3 并将其纳入部分分析。",
+        "Simplified Chinese"));
+    // Preserved Hanyu Pinyin / romanizations inside Japanese/CJK sentences and short CLI commands must NOT be flagged as leaks
+    EXPECT_TRUE(!translationHasUntranslatedSourceLeak(
+        "女の中国人：熊猫妹(xióng māo mèi,パンダの女の子)",
+        "中国女性：熊猫妹(xióng māo mèi，熊猫女孩)",
+        "Simplified Chinese"));
+    EXPECT_TRUE(!translationHasUntranslatedSourceLeak(
+        "樱花妹(yīng huā mèi, 桜っ子)",
+        "樱花妹(yīng huā mèi，樱花女孩)",
+        "Simplified Chinese"));
+    EXPECT_TRUE(!translationHasUntranslatedSourceLeak(
+        "Run npm install before building the project.",
+        "在构建项目之前运行 npm install。",
+        "Simplified Chinese"));
+    // Non-CJK scripts with parenthetical romanization, single accented loanwords, and quoted titles must NOT false-positive
+    EXPECT_TRUE(!translationHasUntranslatedSourceLeak(
+        "Москва (Moskva, столица)",
+        "莫斯科 (Moskva，首都)",
+        "Simplified Chinese"));
+    EXPECT_TRUE(!translationHasUntranslatedSourceLeak(
+        "We met at a quiet café near the station.",
+        "我们在车站附近一家安静的 café 见面。",
+        "Simplified Chinese"));
+    EXPECT_TRUE(!translationHasUntranslatedSourceLeak(
+        "Elle a envoyé son résumé hier.",
+        "She sent her résumé yesterday.",
+        "English"));
+    EXPECT_TRUE(!translationHasUntranslatedSourceLeak(
+        "The classic song \"la vie en rose\" remains iconic.",
+        "经典歌曲“la vie en rose”至今仍是标志性作品。",
         "Simplified Chinese"));
 
     // Spanish inverted ¿ / ¡ must never trigger mojibake or garbled-OCR rejection

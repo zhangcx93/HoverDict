@@ -19,6 +19,7 @@ void runLiveCaptionQa(QaAppContext& ctx, Reporter& rep, const std::wstring& outD
     capDark.captionPosX = -100000;
     capDark.captionPosY = -100000;
     capDark.captionTransparent = false;
+    capDark.captionAlwaysOnTop = false;
     capDark.captionTransFontColor = "white";
     capDark.captionTransBgStyle = "outline";
 
@@ -264,13 +265,54 @@ void runLiveCaptionQa(QaAppContext& ctx, Reporter& rep, const std::wstring& outD
     const bool transStressNoFreeze = (maxTransToggleMs < 40.0) && dragMoveWorked && dragResizeWorked &&
                                      (avgMove60Ms < 4.0) && (avgResize60Ms < 12.0);
 
-    const bool lockClickOk = clickCapDip(ctx.captionWnd.chromeLayoutDip().lockBtnDip) &&
+    // Normal Mode: Always on Top pin toggle (no click-through lock in Normal Mode!)
+    const bool normalPinOk =
+        !ctx.captionWnd.chromeLayoutDip().alwaysOnTopBtnDip.empty() &&
+        ctx.captionWnd.chromeLayoutDip().lockBtnDip.empty() &&
+        !ctx.captionWnd.isAlwaysOnTop() &&
+        !ctx.captionWnd.isTopmostApplied() &&
+        clickCapDip(ctx.captionWnd.chromeLayoutDip().alwaysOnTopBtnDip) &&
+        ctx.captionWnd.isAlwaysOnTop() &&
+        ctx.captionWnd.isTopmostApplied() &&
+        !ctx.captionWnd.isClickThroughLocked() &&
+        ((GetWindowLongPtrW(ctx.captionWnd.hwnd(), GWL_EXSTYLE) & WS_EX_TRANSPARENT) == 0);
+    // Attempting to click-through lock in Normal Mode must be ignored
+    ctx.captionWnd.setClickThroughLocked(true);
+    const bool normalRefusesLockOk = !ctx.captionWnd.isClickThroughLocked() &&
+                                     ((GetWindowLongPtrW(ctx.captionWnd.hwnd(), GWL_EXSTYLE) & WS_EX_TRANSPARENT) == 0);
+    const bool normalUnpinOk =
+        clickCapDip(ctx.captionWnd.chromeLayoutDip().alwaysOnTopBtnDip) &&
+        !ctx.captionWnd.isAlwaysOnTop() &&
+        !ctx.captionWnd.isTopmostApplied();
+
+    // Transparent Mode: always on top by default + Click-Through Lock padlock for cursor penetration!
+    ctx.captionWnd.setTransparentMode(true);
+    ctx.captionWnd.finishAnimationsNow();
+    const bool transLockSlotOk =
+        ctx.captionWnd.isTopmostApplied() &&
+        !ctx.captionWnd.chromeLayoutDip().lockBtnDip.empty() &&
+        ctx.captionWnd.chromeLayoutDip().alwaysOnTopBtnDip.empty();
+    const bool lockClickOk = transLockSlotOk &&
+                             clickCapDip(ctx.captionWnd.chromeLayoutDip().lockBtnDip) &&
                              ctx.captionWnd.isClickThroughLocked() &&
                              ctx.captionWnd.isTopmostApplied() &&
                              ((GetWindowLongPtrW(ctx.captionWnd.hwnd(), GWL_EXSTYLE) & WS_EX_TRANSPARENT) != 0);
     ctx.captionWnd.setClickThroughLocked(false);
     const bool unlockCleared = ((GetWindowLongPtrW(ctx.captionWnd.hwnd(), GWL_EXSTYLE) & WS_EX_TRANSPARENT) == 0) &&
-                               !ctx.captionWnd.isTopmostApplied();
+                               ctx.captionWnd.isTopmostApplied(); // Still topmost in Transparent mode!
+    // Leaving Transparent Mode while locked clears click-through lock and restores Normal Mode topmost state
+    ctx.captionWnd.setClickThroughLocked(true);
+    ctx.captionWnd.setTransparentMode(false);
+    ctx.captionWnd.finishAnimationsNow();
+    const bool exitTransClearsLockOk =
+        !ctx.captionWnd.isTransparentMode() &&
+        !ctx.captionWnd.isClickThroughLocked() &&
+        ((GetWindowLongPtrW(ctx.captionWnd.hwnd(), GWL_EXSTYLE) & WS_EX_TRANSPARENT) == 0) &&
+        !ctx.captionWnd.isTopmostApplied() &&
+        !ctx.captionWnd.chromeLayoutDip().alwaysOnTopBtnDip.empty() &&
+        ctx.captionWnd.chromeLayoutDip().lockBtnDip.empty();
+    const bool pinAndLockPolicyOk = normalPinOk && normalRefusesLockOk && normalUnpinOk &&
+                                    lockClickOk && unlockCleared && exitTransClearsLockOk;
 
     // Real Minimize button click -> pauses dictation; Restore / call to top -> resumes dictation
     // while preserving Normal (non-topmost) vs Transparent (always-on-top) Z-order policy!
@@ -320,10 +362,79 @@ void runLiveCaptionQa(QaAppContext& ctx, Reporter& rep, const std::wstring& outD
     const bool closeClickOk = clickCapDip(ctx.captionWnd.chromeLayoutDip().closeBtnDip) &&
                               !ctx.captionWnd.isVisible();
     ctx.caption.stopAsync();
+
+    // Clear (purge) toolbar button + Graceful 503 translation error banner (Dark / Light / Transparent / Narrow)
+    bool clearAndErrorBannerOk = false;
+    {
+        CaptionViewSnapshot errSnap = snap2;
+        errSnap.segments[1].translation.clear();
+        errSnap.segments[1].streaming = false;
+        errSnap.isErrorStatus = true;
+        errSnap.errorMessage = "HTTP 503: Model temporarily overloaded";
+        errSnap.errorKind = CaptionErrorKind::Overloaded;
+        errSnap.errorIsTranslation = true;
+
+        ctx.captionWnd.show(capDark, errSnap);
+        ctx.captionWnd.finishAnimationsNow();
+        const auto chErr = ctx.captionWnd.chromeLayoutDip();
+        const bool bannerVisible = ctx.captionWnd.hasActiveErrorBanner() &&
+                                   !chErr.errorRetryBtnDip.empty() &&
+                                   !chErr.errorSwitchModelBtnDip.empty() &&
+                                   !chErr.errorDismissBtnDip.empty();
+        // Verify word lookup does NOT hit inside the error banner
+        OcrHit bannerHit{};
+        const RectI errWr = ctx.captionWnd.windowScreenRect();
+        const float errSc = std::max(1.0f, ctx.captionWnd.dpiScale());
+        const bool noWordInsideBanner = !ctx.captionWnd.tryResolveWordAtScreenPoint(
+            errWr.left + static_cast<int>(std::lround((chErr.errorTextDip.left + 20.0f) * errSc)),
+            errWr.top  + static_cast<int>(std::lround(((chErr.errorBannerDip.top + chErr.errorBannerDip.bottom) * 0.5f) * errSc)),
+            {}, bannerHit);
+
+        const bool snapErrDark = ctx.captionWnd.saveSnapshotPng(outDir + L"\\qa_43j_live_caption_error_503_dark.png", 0x10141D);
+
+        AppConfig capErrLight = capDark;
+        capErrLight.theme = "light";
+        ctx.captionWnd.applyConfig(capErrLight);
+        ctx.captionWnd.finishAnimationsNow();
+        const bool snapErrLight = ctx.captionWnd.saveSnapshotPng(outDir + L"\\qa_43k_live_caption_error_503_light.png", 0xECEFF4);
+
+        AppConfig capErrTrans = capDark;
+        capErrTrans.captionTransparent = true;
+        ctx.captionWnd.applyConfig(capErrTrans);
+        SendMessageW(ctx.captionWnd.hwnd(), WM_MOUSELEAVE, 0, 0);
+        ctx.captionWnd.finishAnimationsNow();
+        const bool snapErrTrans = ctx.captionWnd.saveSnapshotPng(outDir + L"\\qa_43l_live_caption_error_503_transparent_white.png", 0xFFFFFF);
+
+        AppConfig capErrNarrow = capDark;
+        capErrNarrow.captionWidth = 360;
+        capErrNarrow.captionHeight = 156;
+        ctx.captionWnd.show(capErrNarrow, errSnap);
+        ctx.captionWnd.finishAnimationsNow();
+        const bool snapErrNarrow = ctx.captionWnd.saveSnapshotPng(outDir + L"\\qa_43m_live_caption_error_503_narrow.png", 0x10141D);
+
+        // Restore default width, verify Dismiss [x] clears banner, re-apply and verify Retry clears banner, then Clear purges content!
+        ctx.captionWnd.show(capDark, errSnap);
+        ctx.captionWnd.finishAnimationsNow();
+        const bool dismissClickOk = clickCapDip(ctx.captionWnd.chromeLayoutDip().errorDismissBtnDip) &&
+                                    !ctx.captionWnd.hasActiveErrorBanner();
+        ctx.captionWnd.applySnapshot(errSnap);
+        ctx.captionWnd.finishAnimationsNow();
+        const bool retryClickOk = ctx.captionWnd.hasActiveErrorBanner() &&
+                                  clickCapDip(ctx.captionWnd.chromeLayoutDip().errorRetryBtnDip) &&
+                                  !ctx.captionWnd.hasActiveErrorBanner();
+        const bool clearClickOk = (ctx.captionWnd.displayedSegmentCount() == 2u) &&
+                                  clickCapDip(ctx.captionWnd.chromeLayoutDip().clearBtnDip) &&
+                                  (ctx.captionWnd.displayedSegmentCount() == 0u);
+        ctx.captionWnd.hide();
+        clearAndErrorBannerOk = bannerVisible && noWordInsideBanner && snapErrDark && snapErrLight &&
+                                snapErrTrans && snapErrNarrow && dismissClickOk && retryClickOk && clearClickOk;
+    }
+
     const bool allToolbarClicksOk = pauseClickOk && srcClickOk && modeClickOk &&
                                     transOnOk && samePosInTransparent && snapTransWhiteOk &&
                                     snapTransDarkOk && transOffOk && transStressNoFreeze &&
-                                    lockClickOk && unlockCleared && minimizePauseResumeOk && closeClickOk;
+                                    pinAndLockPolicyOk && minimizePauseResumeOk &&
+                                    closeClickOk && clearAndErrorBannerOk;
 
     // Tall Multi-Row Transcript Feed mode (Light theme) + Bottom-Anchored Initial Generation check!
     AppConfig capLight = capDark;
@@ -514,7 +625,7 @@ void runLiveCaptionQa(QaAppContext& ctx, Reporter& rep, const std::wstring& outD
               " transEventDriven=" + std::to_string(transStreamEventDrivenOk ? 1 : 0) +
               " regionBox=" + std::to_string((regionDarkOk && regionLightOk && d2dOversizeDpiOk) ? 1 : 0));
     rep.check("Live Caption direct hover word pickup, freeze-on-lookup & click-through lock",
-              foundDirectWord && directHit.hasSentenceContext && stayedFrozenOnWord && lockClickOk && unlockCleared,
+              foundDirectWord && directHit.hasSentenceContext && stayedFrozenOnWord && pinAndLockPolicyOk,
               "word='" + directHit.word + "'");
 }
 

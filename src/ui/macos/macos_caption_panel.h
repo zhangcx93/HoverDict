@@ -16,9 +16,14 @@ public:
     struct Callbacks {
         std::function<void()> onCloseRequested;
         std::function<void(bool paused)> onTogglePause;
+        std::function<void()> onClearTranscript;
+        std::function<void()> onRetryError;
+        std::function<void()> onOpenAiSettings;
+        std::function<void()> onDismissError;
         std::function<void(AudioCaptureSource source)> onChangeSource;
         std::function<void(CaptionDisplayMode mode)> onChangeDisplayMode;
         std::function<void(bool transparent)> onToggleTransparent;
+        std::function<void(bool alwaysOnTop)> onToggleAlwaysOnTop;
         std::function<void(int fontSizePt)> onChangeFontSize;
         std::function<void(int xPts, int yPts, int widthPts, int heightPts)> onGeometryChanged;
         std::function<float()> queryLiveMeter;
@@ -45,6 +50,8 @@ public:
     void setHoverLookupFreeze(bool frozen);
     void setClickThroughLocked(bool locked);
     bool isClickThroughLocked() const;
+    void setAlwaysOnTop(bool alwaysOnTop);
+    bool isAlwaysOnTop() const;
     bool isVisible() const;
     bool isMinimized() const;
     uint32_t windowNumber() const;

@@ -99,6 +99,9 @@ bool endpointSupportsVision(const std::string& endpoint);
 // or a local/Ollama model whose capabilities or prior rejection confirmed no vision support).
 bool endpointModelSupportsVision(const std::string& endpoint, const std::string& model);
 
+// Returns true when Ollama /api/show explicitly reported "audio" capability for `endpoint` + `model`.
+bool endpointModelSupportsOllamaAudio(const std::string& endpoint, const std::string& model);
+
 // Queries Ollama /api/show once (cached per endpoint|model) to populate vision & thinking capabilities.
 // Safe no-op for non-Ollama endpoints.
 void probeOllamaModelCapabilities(const std::string& endpoint,
@@ -161,7 +164,7 @@ public:
                                                const std::atomic<bool>* cancelFlag = nullptr,
                                                const ScreenContext* screenCtx = nullptr,
                                                const DictEntry* initialDict = nullptr,
-                                               bool deferAlignments = false,
+                                               bool deferAlignments = true,
                                                const std::function<void(AiExplainResult)>& onPartialResult = nullptr);
 
     // Translates or explains free-form typed text (single word or full sentence) from the Main UI.

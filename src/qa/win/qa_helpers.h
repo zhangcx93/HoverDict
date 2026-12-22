@@ -1,5 +1,6 @@
 #pragma once
 
+#include "app/hover_lookup_pipeline.h"
 #include "qa/win/qa_runner.h"
 
 #include <windows.h>
@@ -77,15 +78,24 @@ void pumpMessages(DWORD ms);
 bool saveHwndToPng(HWND hwnd, const std::wstring& path);
 ResourceSnapshot captureProcessResources();
 
-void runCaptureOcrAi(QaAppContext& ctx,
-                     int screenX, int screenY,
-                     const std::vector<std::string>& srcLangs,
-                     const std::string& targetLang,
-                     bool runAi,
-                     CapturedImage& outImg,
-                     OcrHit& outHit,
-                     AiExplainResult& outAi,
-                     bool forceFallbackCrop = false);
+// Runs HoverDict's real capture -> OCR -> hover lookup pipeline (offline dict, Vision gating,
+// Smart Cloud Pipeline vs Unified AI, CJK glyph matcher, typo/word replacement, dict gap-fill,
+// and Phase-2 word alignments) at screen coordinates (screenX, screenY).
+HoverLookupOutcome runHoverLookupForQa(QaAppContext& ctx,
+                                       int screenX, int screenY,
+                                       const std::vector<std::string>& srcLangs,
+                                       const std::string& targetLang,
+                                       bool runAi,
+                                       CapturedImage& outImg);
+
+// Runs the exact same real hover lookup pipeline starting from a pre-captured image + OcrHit
+// (for deterministic OCR-edge scenarios such as poisoned look-alikes, noisy X posts, or typos).
+HoverLookupOutcome runHoverLookupOnHitForQa(QaAppContext& ctx,
+                                            const CapturedImage& img,
+                                            const OcrHit& hit,
+                                            const std::vector<std::string>& srcLangs,
+                                            const std::string& targetLang,
+                                            bool runAi);
 
 void snapshotPopup(QaAppContext& ctx,
                    uint64_t reqId,

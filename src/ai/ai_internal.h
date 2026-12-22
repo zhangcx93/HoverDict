@@ -71,6 +71,7 @@ struct EndpointCapFlags {
     bool fallbackToOpenAi = false;
     bool ollamaShowProbed = false;
     bool ollamaSupportsThinking = false;
+    bool ollamaSupportsAudio = false;
     uint64_t ollamaShowRetryAfterMs = 0;
 };
 
@@ -81,6 +82,7 @@ struct OllamaShowResult {
     bool hasCapabilities = false;
     bool hasVision = false;
     bool hasThinking = false;
+    bool hasAudio = false;
     bool hasProjector = false;
 };
 
@@ -273,5 +275,9 @@ bool inputLooksLikeSentence(const std::string& trimmed);
 std::string pickAlternateTargetForSameLangInput(const AppConfig& cfg, const std::string& targetLang);
 bool inputProbablyMatchesTargetLang(const std::string& text, const std::string& targetLang);
 bool textLeaksSourceScriptInsteadOfTarget(const std::string& text, const std::string& targetLang);
+bool isTranslationRawSourceEcho(const std::string& sourcePlain,
+                                const std::string& translationPlain,
+                                const std::string& targetLang);
+bool isConfidentInstalledScriptProse(const OcrHit& hit);
 
 } // namespace hoverdict::ai_detail

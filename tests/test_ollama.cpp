@@ -7,6 +7,8 @@
 #include "ai/model_manager.h"
 #include "audio/tts_cloud.h"
 #include "audio/tts_local.h"
+#include "caption/caption_client.h"
+#include "caption/local_speech_stream.h"
 #include "common/config.h"
 #include "common/fs_utils.h"
 #include "common/json_lite.h"
@@ -1611,6 +1613,286 @@ void testOllamaLocalEndToEnd() {
             EXPECT_EQ(liveRan, 3);
             rt.stopImmediate();
             std::filesystem::remove_all(fsPathFromUtf8(liveCache), ec);
+        }
+    }
+
+    // 7. External Local (Ollama / LM Studio / Custom) Equal TTS & ASR Support:
+    //    config persistence, keyless External TTS (pcm->wav auto-downgrade, streaming 0xFFFFFFFF stereo/22050Hz WAV,
+    //    /v1/audio/speech -> /tts auto-fallback), External ASR (/v1/audio/transcriptions, /inference, chat audio),
+    //    Ollama omni colon tags & /api/show audio capability, and Auto-Detect model role separation.
+    {
+        resetCloudTtsCapCacheForTests();
+        resetEndpointCapCacheForTests();
+
+        // 7a) Config round-trip & inheritance for External Local ASR + TTS
+        {
+            std::wstring cfgPath = tempTestDirW() + L"hoverdict_ext_asr_tts_cfg_test.json";
+            AppConfig c1;
+            c1.ai.enabled = true;
+            c1.ai.provider = "external_local";
+            c1.ai.externalEndpoint = "http://127.0.0.1:11434/v1/chat/completions";
+            c1.ai.externalModel = "qwen3.5:4b";
+            c1.ai.externalApiKey = "local-shared-key";
+            c1.ai.externalAsrMode = "external";
+            c1.ai.externalAsrEndpoint = "http://127.0.0.1:8000/v1/audio/transcriptions";
+            c1.ai.externalAsrModel = "Systran/faster-whisper-small";
+            c1.ai.externalTtsMode = "external";
+            c1.ai.externalTtsEndpoint = ""; // inherits externalEndpoint
+            c1.ai.externalTtsModel = "kokoro";
+            c1.ai.externalTtsVoice = "";
+            c1.ttsAccent = "uk";
+            EXPECT_TRUE(saveConfig(cfgPath, c1));
+
+            AppConfig c2;
+            EXPECT_TRUE(loadConfig(cfgPath, c2));
+            EXPECT_EQ(c2.ai.externalAsrMode, std::string("external"));
+            EXPECT_EQ(c2.ai.externalAsrEndpoint, std::string("http://127.0.0.1:8000/v1/audio/transcriptions"));
+            EXPECT_EQ(c2.ai.externalAsrModel, std::string("Systran/faster-whisper-small"));
+            EXPECT_EQ(c2.ai.effectiveExternalAsrApiKey(), std::string("local-shared-key"));
+            EXPECT_EQ(c2.ai.externalTtsMode, std::string("external"));
+            EXPECT_EQ(c2.ai.effectiveExternalTtsEndpoint(), std::string("http://127.0.0.1:11434/v1/chat/completions"));
+            EXPECT_EQ(c2.ai.externalTtsModel, std::string("kokoro"));
+
+            // Keyless External TTS config + UK Kokoro voice default
+            c2.ai.externalApiKey.clear();
+            TtsCloudConfig extTts = TtsCloudConfig::fromAppConfig(c2);
+            EXPECT_TRUE(extTts.isUsable() && extTts.allowEmptyApiKey && extTts.apiKey.empty());
+            EXPECT_EQ(extTts.voice, std::string("bf_emma"));
+
+            // External Local with externalTtsMode == "builtin" activates Local Neural GGUF TTS
+            std::wstring fakeGguf = tempTestDirW() + L"hoverdict_ext_fake_kokoro.gguf";
+            {
+                std::ofstream f(fsPathFromWide(fakeGguf), std::ios::binary | std::ios::trunc);
+                f << "GGUF";
+            }
+            InstalledModel kokoro;
+            kokoro.id = "kokoro-82m";
+            kokoro.displayName = "Kokoro 82M";
+            kokoro.role = ModelRole::TextToSpeech;
+            kokoro.modelPath = wideToUtf8(fakeGguf);
+            c2.ai.externalTtsMode = "builtin";
+            c2.ai.activeTtsModelId = "kokoro-82m";
+            EXPECT_TRUE(!TtsCloudConfig::fromAppConfig(c2).isUsable());
+            EXPECT_TRUE(TtsLocalConfig::fromAppConfig(c2, { kokoro }).isUsable());
+            removeFileIfExistsW(fakeGguf);
+            removeFileIfExistsW(cfgPath);
+        }
+
+        // 7b) Ollama omni colon tags, /v1/audio/transcriptions URL preservation, and /api/show audio capability
+        {
+            EXPECT_TRUE(isAudioCapableOmniModelName("gemma4:e2b"));
+            EXPECT_TRUE(isAudioCapableOmniModelName("gemma4:e4b"));
+            EXPECT_TRUE(isAudioCapableOmniModelName("gemma-4:12b"));
+            EXPECT_TRUE(isAudioCapableOmniModelName("gemma3n:e4b"));
+            EXPECT_TRUE(isAudioCapableOmniModelName("qwen2.5_omni:7b"));
+            EXPECT_TRUE(!isAudioCapableOmniModelName("gemma4:27b"));
+            EXPECT_TRUE(!isAudioCapableOmniModelName("qwen3.5:4b"));
+
+            EXPECT_EQ(buildAudioTranscriptionsUrl("http://127.0.0.1:8000/v1/audio/transcriptions"),
+                      std::string("http://127.0.0.1:8000/v1/audio/transcriptions"));
+            EXPECT_EQ(buildAudioTranscriptionsUrl("http://127.0.0.1:8080/inference"),
+                      std::string("http://127.0.0.1:8080/inference"));
+            EXPECT_EQ(buildAudioTranscriptionsUrl("http://127.0.0.1:11434/v1/chat/completions"),
+                      std::string("http://127.0.0.1:11434/v1/audio/transcriptions"));
+            EXPECT_EQ(buildOpenAiTtsUrl("http://127.0.0.1:8000/openai/v1/chat/completions"),
+                      std::string("http://127.0.0.1:8000/openai/v1/audio/speech"));
+            EXPECT_EQ(buildOpenAiTtsUrl("http://127.0.0.1:8085/tts"),
+                      std::string("http://127.0.0.1:8085/tts"));
+        }
+
+        // 7c) Live Mock External TTS Server: keyless pcm->wav 422 downgrade + 0xFFFFFFFF streaming 22050Hz stereo WAV
+        //     + /v1/audio/speech 404 -> /tts fallback
+        {
+            std::atomic<int> pcmHits{ 0 }, wavHits{ 0 }, llamaTtsHits{ 0 };
+            const size_t numFrames = 600;
+            std::string stereoWav(44 + numFrames * 4, '\0');
+            std::memcpy(stereoWav.data(), "RIFF", 4);
+            uint32_t unknownSize = 0xFFFFFFFFu;
+            std::memcpy(stereoWav.data() + 4, &unknownSize, 4);
+            std::memcpy(stereoWav.data() + 8, "WAVEfmt ", 8);
+            uint32_t fmtSz = 16, sr = 22050, byteRate = 22050 * 4;
+            uint16_t fmtTag = 1, ch = 2, align = 4, bps = 16;
+            std::memcpy(stereoWav.data() + 16, &fmtSz, 4);
+            std::memcpy(stereoWav.data() + 20, &fmtTag, 2);
+            std::memcpy(stereoWav.data() + 22, &ch, 2);
+            std::memcpy(stereoWav.data() + 24, &sr, 4);
+            std::memcpy(stereoWav.data() + 28, &byteRate, 4);
+            std::memcpy(stereoWav.data() + 32, &align, 2);
+            std::memcpy(stereoWav.data() + 34, &bps, 2);
+            std::memcpy(stereoWav.data() + 36, "data", 4);
+            std::memcpy(stereoWav.data() + 40, &unknownSize, 4);
+            for (size_t i = 0; i < numFrames; ++i) {
+                int16_t left = 2000, right = 4000;
+                std::memcpy(stereoWav.data() + 44 + i * 4, &left, 2);
+                std::memcpy(stereoWav.data() + 44 + i * 4 + 2, &right, 2);
+            }
+
+            LoopbackMockServer extTtsSrv;
+            bool startedExtTts = extTtsSrv.start([&](const MockHttpRequest& req) -> MockHttpResponse {
+                if (req.path == "/v1/audio/speech") {
+                    if (req.body.find("\"llama-only\"") != std::string::npos) {
+                        return { 404, "application/json", R"({"error":"not found"})" };
+                    }
+                    if (req.body.find("\"response_format\":\"pcm\"") != std::string::npos) {
+                        ++pcmHits;
+                        return { 422, "application/json", R"({"detail":"Input should be 'mp3', 'wav', or 'opus'"})" };
+                    }
+                    ++wavHits;
+                    MockHttpResponse r;
+                    r.status = 200;
+                    r.contentType = "audio/wav";
+                    r.streamChunks = { stereoWav.substr(0, 19), stereoWav.substr(19, 30), stereoWav.substr(49) };
+                    return r;
+                }
+                if (req.path == "/tts") {
+                    ++llamaTtsHits;
+                    std::string rawPcm(1600, '\x12');
+                    return { 200, "audio/pcm", rawPcm };
+                }
+                return { 404, "text/plain", "not found" };
+            });
+            EXPECT_TRUE(startedExtTts);
+
+            std::string cacheDir = pathToUtf8(fsPathFromWide(tempTestDirW()) / "hoverdict_ext_tts_cache_test");
+            std::error_code ec;
+            std::filesystem::remove_all(fsPathFromUtf8(cacheDir), ec);
+
+            AppConfig appCfg;
+            appCfg.ai.enabled = true;
+            appCfg.ai.provider = "external_local";
+            appCfg.ai.externalEndpoint = extTtsSrv.baseUrl() + "/v1/chat/completions";
+            appCfg.ai.externalTtsMode = "external";
+            appCfg.ai.externalTtsModel = "kokoro";
+            TtsCloudConfig tcfg = TtsCloudConfig::fromAppConfig(appCfg);
+            EXPECT_TRUE(tcfg.isUsable());
+
+            uint32_t gotSr = 0;
+            TtsStreamResult tr1 = synthesizeCloudTtsStream(
+                tcfg, "word_one",
+                [&](const uint8_t*, size_t, uint32_t s) { gotSr = s; return true; },
+                nullptr, cacheDir);
+            EXPECT_TRUE(tr1.ok && gotSr == 22050 && tr1.sampleRate == 22050);
+            EXPECT_EQ(tr1.fullPcm.size(), numFrames * 2);
+            int16_t firstSample = 0;
+            std::memcpy(&firstSample, tr1.fullPcm.data(), 2);
+            EXPECT_EQ(firstSample, static_cast<int16_t>(3000));
+            EXPECT_EQ(pcmHits.load(), 1);
+            EXPECT_EQ(wavHits.load(), 1);
+
+            // Second word skips "pcm" 422 directly via cached wav preference!
+            TtsStreamResult tr2 = synthesizeCloudTtsStream(tcfg, "word_two", nullptr, nullptr, cacheDir);
+            EXPECT_TRUE(tr2.ok);
+            EXPECT_EQ(pcmHits.load(), 1);
+            EXPECT_EQ(wavHits.load(), 2);
+
+            // Base URL pointing at llama-server (404 on /v1/audio/speech) falls back to /tts & caches!
+            appCfg.ai.externalTtsModel = "llama-only";
+            TtsCloudConfig llamaTcfg = TtsCloudConfig::fromAppConfig(appCfg);
+            TtsStreamResult tr3 = synthesizeCloudTtsStream(llamaTcfg, "hello", nullptr, nullptr, "-");
+            EXPECT_TRUE(tr3.ok);
+            EXPECT_EQ(llamaTtsHits.load(), 1);
+
+            std::filesystem::remove_all(fsPathFromUtf8(cacheDir), ec);
+            extTtsSrv.stop();
+            resetCloudTtsCapCacheForTests();
+        }
+
+        // 7d) Live Mock Ollama + External ASR Server: Auto-Detect role separation, /api/show audio capability,
+        //     resolveCaptionRoute, testExternalAsrConnection, and LocalSpeechStream direct Whisper multipart
+        {
+            std::atomic<int> transcribeHits{ 0 }, chatHits{ 0 };
+            LoopbackMockServer extAsrSrv;
+            bool startedExtAsr = extAsrSrv.start([&](const MockHttpRequest& req) -> MockHttpResponse {
+                if (req.path == "/api/tags") {
+                    return { 200, "application/json",
+                             R"({"models":[{"name":"whisper:large-v3"},{"name":"kokoro-tts:latest"},{"name":"custom-omni:4b"}]})" };
+                }
+                if (req.path == "/api/show") {
+                    return { 200, "application/json", R"({"capabilities":["completion","vision","audio"]})" };
+                }
+                if (req.path == "/v1/audio/transcriptions") {
+                    ++transcribeHits;
+                    return { 200, "application/json", R"({"text":"Hello from external Whisper"})" };
+                }
+                if (req.path == "/v1/chat/completions") {
+                    ++chatHits;
+                    return { 404, "application/json", R"({"error":"chat not supported on whisper server"})" };
+                }
+                return { 404, "text/plain", "not found" };
+            });
+            EXPECT_TRUE(startedExtAsr);
+
+            auto det = LocalRuntimeManager::probeEndpointModels(extAsrSrv.baseUrl());
+            EXPECT_TRUE(det.found && det.isOllama);
+            EXPECT_EQ(det.suggestedVlmModel, std::string("custom-omni:4b"));
+            EXPECT_EQ(det.suggestedAsrModel, std::string("whisper:large-v3"));
+            EXPECT_EQ(det.suggestedTtsModel, std::string("kokoro-tts:latest"));
+
+            std::wstring emptyModelsDir = tempTestDirW() + L"hoverdict_empty_models_ext_test";
+            std::error_code ec;
+            std::filesystem::remove_all(fsPathFromWide(emptyModelsDir), ec);
+            ModelManager emptyMm(emptyModelsDir);
+
+            AppConfig omniCfg;
+            omniCfg.ai.enabled = true;
+            omniCfg.ai.provider = "external_local";
+            omniCfg.ai.externalEndpoint = extAsrSrv.baseUrl() + "/v1/chat/completions";
+            omniCfg.ai.externalModel = "custom-omni:4b";
+            probeOllamaModelCapabilities(omniCfg.ai.externalEndpoint, omniCfg.ai.externalModel);
+            EXPECT_TRUE(endpointModelSupportsOllamaAudio(omniCfg.ai.externalEndpoint, omniCfg.ai.externalModel));
+            auto rOmni = resolveCaptionRoute(omniCfg, emptyMm);
+            EXPECT_TRUE(rOmni.kind == CaptionRouteKind::SinglePassLocalOmni);
+            EXPECT_EQ(rOmni.primaryModel, std::string("custom-omni:4b"));
+
+            AppConfig twoStageCfg = omniCfg;
+            twoStageCfg.ai.externalAsrMode = "external";
+            twoStageCfg.ai.externalAsrEndpoint = extAsrSrv.baseUrl() + "/v1/audio/transcriptions";
+            twoStageCfg.ai.externalAsrModel = "whisper-large-v3";
+            auto rExtAsr = resolveCaptionRoute(twoStageCfg, emptyMm);
+            EXPECT_TRUE(rExtAsr.kind == CaptionRouteKind::TwoStageLocalSpeech);
+            EXPECT_EQ(rExtAsr.externalSpeechEndpoint, twoStageCfg.ai.externalAsrEndpoint);
+            EXPECT_EQ(rExtAsr.externalSpeechModel, std::string("whisper-large-v3"));
+            EXPECT_EQ(rExtAsr.translateModel, std::string("custom-omni:4b"));
+
+            std::string probeErr;
+            EXPECT_TRUE(testExternalAsrConnection(twoStageCfg, probeErr));
+            EXPECT_TRUE(probeErr.empty());
+            EXPECT_EQ(transcribeHits.load(), 1);
+            EXPECT_EQ(chatHits.load(), 0);
+
+            LocalSpeechStream stream;
+            std::string gotFinal;
+            std::atomic<bool> doneFinal{ false };
+            LocalSpeechStream::Callbacks cbs;
+            cbs.onTurnUpdate = [&](uint64_t, const CaptionTurnUpdate& upd) {
+                if (upd.isFinal && !upd.fullText.empty()) {
+                    gotFinal = upd.fullText;
+                    doneFinal.store(true, std::memory_order_release);
+                }
+            };
+            stream.setCallbacks(std::move(cbs));
+            auto cancel = std::make_shared<std::atomic<bool>>(false);
+            stream.configureSession(1, twoStageCfg, InstalledModel{}, cancel, false,
+                                    rExtAsr.externalSpeechEndpoint, rExtAsr.externalSpeechModel, "");
+            std::vector<int16_t> voiced(7200, 0);
+            for (size_t i = 0; i < voiced.size(); ++i) {
+                voiced[i] = static_cast<int16_t>((i % 36 < 18) ? 7000 : -7000);
+            }
+            stream.pushPcm16(voiced.data(), voiced.size(), true);
+            stream.flushActiveSpeech();
+            const uint64_t waitDeadline = platform::monotonicMs() + 4000ULL;
+            while (!doneFinal.load(std::memory_order_acquire) && platform::monotonicMs() < waitDeadline) {
+                platform::sleepMs(20);
+            }
+            stream.shutdownBlocking();
+            stream.shutdownWorker();
+            EXPECT_TRUE(doneFinal.load());
+            EXPECT_EQ(gotFinal, std::string("Hello from external Whisper"));
+            EXPECT_TRUE(!stream.isSpeechRuntimeRunning());
+            EXPECT_EQ(chatHits.load(), 0);
+
+            std::filesystem::remove_all(fsPathFromWide(emptyModelsDir), ec);
+            extAsrSrv.stop();
         }
     }
 

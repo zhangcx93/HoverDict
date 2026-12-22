@@ -108,6 +108,8 @@ private:
         std::string text;
         std::string endpoint;
         std::string suggestedModel;
+        std::string suggestedAsrModel;
+        std::string suggestedTtsModel;
         HardwareAccelInventory hwInv;
         DownloadStateSnapshot dlSnap;
         DictDownloadSnapshot dictDlSnap;
@@ -125,8 +127,10 @@ private:
         RectF effectiveBanner{}, providerCard{}, provSecHdr{}, providerTiles[4]{};
         RectF configCard{}, cfgSecHdr{}, modelLibBox{}, modelLibBtn{}, autoRuntimeLine{}, offlineDesc{};
         RectF cloudServiceLbl{}, cloudOfficialCard{}, ttsEngineRow{}, ttsCloudHint{};
+        RectF extAsrEngineRow{}, extTtsEngineRow{};
         ui::LabeledField fVisionPicker{}, fTranslatePicker{}, fSpeechPicker{}, fTtsPicker{};
         ui::LabeledField fExtEndpoint{}, fExtModel{}, fExtTransEp{}, fExtTransModel{}, fExtApiKey{};
+        ui::LabeledField fExtAsrEp{}, fExtAsrModel{}, fExtTtsEp{}, fExtTtsModel{}, fExtTtsVoice{};
         ui::LabeledField fCloudEndpoint{}, fCloudModel{}, fCloudApiKey{}, fGeminiTransPicker{};
         ui::LabeledField fCloudTransModel{}, fCloudDecisionModel{};
         ui::LabeledField fTtsCloudModel{}, fTtsCloudVoice{};
@@ -303,6 +307,7 @@ private:
     int shortcutIdx_ = 0, paraDragIdx_ = 0, paraShortcutIdx_ = 0, captionShortcutIdx_ = 0;
     int themeIdx_ = 0, capTransFontIdx_ = 0, capTransBgIdx_ = 0;
     int uiLangIdx_ = 0, targetLangIdx_ = 0, ttsAccentIdx_ = 0, ttsProviderIdx_ = 0, geminiTransIdx_ = 0;
+    int extAsrModeIdx_ = 0, extTtsModeIdx_ = 0;
     platform::TouchpadCapabilities touchpadCaps_{};
     std::string trackpadLookupGesture_ = "quicklook";
     std::vector<std::string> sourceLanguages_;
@@ -333,6 +338,8 @@ private:
 
     HWND edHoldMs_ = nullptr, edExtEndpoint_ = nullptr, edExtModel_ = nullptr;
     HWND edExtTransEp_ = nullptr, edExtTransModel_ = nullptr, edExtApiKey_ = nullptr;
+    HWND edExtAsrEp_ = nullptr, edExtAsrModel_ = nullptr;
+    HWND edExtTtsEp_ = nullptr, edExtTtsModel_ = nullptr, edExtTtsVoice_ = nullptr;
     HWND edCloudEndpoint_ = nullptr, edCloudModel_ = nullptr, edCloudApiKey_ = nullptr;
     HWND edCloudTransModel_ = nullptr, edCloudDecisionModel_ = nullptr;
     HWND edTtsCloudModel_ = nullptr, edTtsCloudVoice_ = nullptr;

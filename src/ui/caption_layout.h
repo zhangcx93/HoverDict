@@ -45,17 +45,28 @@ struct CaptionToolbarLabels {
     std::string lockTip;
     std::string unlockTip;
     std::string jumpLive;
+    std::string errorRetry;
+    std::string errorSwitchModel;
 };
 
 struct CaptionToolbarMeasure {
-    float pausedTextW    = 44.0f;
-    float sourceSystemW  = 44.0f;
-    float sourceMicW     = 28.0f;
-    float modeOrigW      = 54.0f;
-    float modeTransW     = 44.0f;
-    float modeBilingualW = 62.0f;
-    float unlockTextW    = 52.0f;
-    float jumpLiveTextW  = 48.0f;
+    float pausedTextW       = 44.0f;
+    float sourceSystemW     = 44.0f;
+    float sourceMicW        = 28.0f;
+    float modeOrigW         = 54.0f;
+    float modeTransW        = 44.0f;
+    float modeBilingualW    = 62.0f;
+    float unlockTextW       = 52.0f;
+    float jumpLiveTextW     = 48.0f;
+    float errorRetryW       = 36.0f;
+    float errorSwitchModelW = 74.0f;
+};
+
+struct CaptionErrorBannerContent {
+    bool visible = false;
+    bool showRetry = false;
+    bool showSwitchModel = false;
+    std::string text;
 };
 
 struct CaptionChromeLayout {
@@ -63,6 +74,7 @@ struct CaptionChromeLayout {
     RectF headerBarDip{};
     RectF pauseBtnDip{};
     RectF meterSlotDip{};
+    RectF clearBtnDip{};         // Purge existing transcript content
     RectF sourceSystemDip{};
     RectF sourceMicDip{};
     bool compactSourceIcons = false;
@@ -71,29 +83,45 @@ struct CaptionChromeLayout {
     RectF modeTransDip{};
     RectF modeBilingualDip{};
     RectF transparentBtnDip{}; // Toggle fully transparent native-subtitle overlay mode
-    RectF lockBtnDip{};
+    RectF alwaysOnTopBtnDip{}; // Normal mode: Always-on-Top pin toggle (empty in Transparent mode)
+    RectF lockBtnDip{};        // Transparent mode: Click-Through Lock toggle (empty in Normal mode)
     RectF minimizeBtnDip{};
     RectF closeBtnDip{};
-    RectF unlockPillDip{};       // Compact top-right pill active when Click-Through Lock is ON
-    RectF unlockRevealZoneDip{}; // Generous top-right hover zone that reveals unlockPillDip
+    RectF unlockPillDip{};       // Compact top-left pill active when Click-Through Lock is ON
+    RectF unlockRevealZoneDip{}; // Generous top-left hover zone that reveals unlockPillDip
     RectF bodyViewportDip{};     // Constant regardless of hover state (zero hover text shift)
+    RectF feedViewportDip{};     // Transcript feed viewport (equals bodyViewportDip when no error banner)
+    RectF errorBannerDip{};      // Inline graceful error notice bar (empty when no active error)
+    RectF errorTextDip{};        // Message + recovery tip area inside errorBannerDip
+    RectF errorRetryBtnDip{};    // Inline [Retry] pill (empty when locked or !showRetry)
+    RectF errorSwitchModelBtnDip{}; // Inline [Switch Model] pill (empty when locked or !showSwitchModel)
+    RectF errorDismissBtnDip{};  // Inline [×] dismiss icon (empty when locked)
     RectF jumpLivePillDip{};
     bool tallFeedMode = false;
+
+    const RectF& primaryModeBtnDip() const {
+        return !lockBtnDip.empty() ? lockBtnDip : alwaysOnTopBtnDip;
+    }
 };
 
 enum class CaptionControlHit : uint8_t {
     None = 0,
     LivePauseToggle,
+    ClearTranscript,
     SourceSystemToggle,
     SourceMicToggle,
     ModeOrig,
     ModeTrans,
     ModeBilingual,
     TransparentToggle,
+    AlwaysOnTopToggle,
     LockToggle,
     MinimizeButton,
     CloseButton,
-    JumpLivePill
+    JumpLivePill,
+    ErrorRetry,
+    ErrorSwitchModel,
+    ErrorDismiss
 };
 
 enum class CaptionDragKind : uint8_t {
@@ -136,6 +164,8 @@ CaptionToolbarLabels buildCaptionToolbarLabels(UiLang lang,
 
 CaptionToolbarMeasure estimateCaptionToolbarMeasure(const CaptionToolbarLabels& labels);
 
+CaptionErrorBannerContent buildCaptionErrorBannerContent(UiLang lang, const CaptionViewSnapshot& snap);
+
 // Computes initial or restored screen-coordinate window placement clamped safely to monitor bounds.
 // When savedX/savedY <= -99999, places bottom-centered 72 DIP above `workArea.bottom`.
 RectI computeCaptionWindowPlacement(int savedX,
@@ -153,7 +183,11 @@ CaptionChromeLayout computeCaptionChromeLayout(float widthDip,
                                                int fontSizePt,
                                                bool locked,
                                                bool showJumpLivePill,
-                                               const CaptionToolbarMeasure& measure);
+                                               const CaptionToolbarMeasure& measure,
+                                               bool showErrorBanner = false,
+                                               bool showErrorRetry = false,
+                                               bool showErrorSwitchModel = false,
+                                               bool transparentMode = false);
 
 CaptionControlHit hitTestCaptionControls(const CaptionChromeLayout& chrome,
                                          float xDip,

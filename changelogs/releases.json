@@ -2,6 +2,90 @@
   "schema_version": 1,
   "releases": [
     {
+      "version": "1.6.0",
+      "date": "2026-12-22",
+      "highlights": {
+        "en": [
+          "Added External Local ASR & TTS configuration on Windows and macOS: choose Local Neural or External API servers (Whisper, Qwen3-ASR, Ollama audio) for Live Caption speech and System, Local Neural, or External API servers (Kokoro, /v1/audio/speech) for pronunciation, complete with automatic ASR/TTS model detection, end-to-end connection testing, and Model Library Speech status badges",
+          "Redesigned Live Caption window controls on Windows and macOS: Normal mode now features a persistent Always on Top pushpin toggle instead of click-through lock, while Transparent mode stays Always on Top by default with a dedicated Click-Through Lock button for cursor penetration (automatically unlocking when returning to Normal mode)",
+          "Added a Clear Transcript toolbar button and non-intrusive localized inline error banners (Retry, Switch Model, Dismiss) to Live Caption, backed by independent ASR and translation error tracking so live transcription stays uninterrupted during 503/429/timeout translation outages",
+          "Refined hover lookup and Live Caption audio pipelines: unified hover lookup orchestration with deferred Phase-2 word alignments for faster Stage-1 popups, cleaner single-sentence cursor grounding and highlight reconciliation, and adaptive speech gain leveling (AdaptiveSpeechLeveler16k) with BGM dip tracking and an 8-second cold-start/rollover PCM replay buffer"
+        ],
+        "zh-Hans": [
+          "在 Windows 与 macOS 的外部本地模式中新增独立的外部 ASR 与 TTS 配置：实时字幕语音支持在本地神经网络模型或外部 API（如 Whisper、Qwen3-ASR、Ollama 音频模型）间切换，发音引擎支持系统语音、本地神经网络或外部 TTS 服务（如 Kokoro、/v1/audio/speech），并配套自动识别 ASR/TTS 模型、端到端连通测试与模型库 Speech 使用状态标记",
+          "重构 Windows 与 macOS 实时字幕窗口交互：普通卡片模式移除无意义的鼠标穿透锁，改为可持久化的「窗口置顶」图钉开关；透明字幕模式默认保持置顶，并提供专用的「锁定鼠标穿透」按钮以便光标直接穿透操作底层应用（切回普通模式时自动解除锁定）",
+          "实时字幕工具栏新增「清空字幕」按钮与本地化内联错误提示条（支持「重试」「切换模型」「关闭」），并采用 ASR 与翻译独立错误状态追踪，确保翻译模型繁忙（503/429/超时）时语音转写持续正常运行、不覆盖既有字幕",
+          "优化悬停查词与实时字幕音频管线：抽取统一的悬停查词管线并默认延迟第二阶段词级对齐以加快首屏弹窗速度，强化单句光标锚定与高亮对齐校验，并为实时字幕加入自适应人声增益均衡（AdaptiveSpeechLeveler16k）、BGM 间隙跟踪与 8 秒冷启动/轮转 PCM 缓冲"
+        ],
+        "zh-Hant": [
+          "在 Windows 與 macOS 的外部本機模式中新增獨立的外部 ASR 與 TTS 設定：即時字幕語音支援在本機神經網路模型或外部 API（如 Whisper、Qwen3-ASR、Ollama 音訊模型）間切換，發音引擎支援系統語音、本機神經網路或外部 TTS 服務（如 Kokoro、/v1/audio/speech），並整合自動偵測 ASR/TTS 模型、端對端連線測試與模型庫 Speech 使用狀態標記",
+          "重新設計 Windows 與 macOS 即時字幕視窗互動：一般卡片模式移除滑鼠穿透鎖定，改為可持久化記憶的「永遠置頂」圖釘開關；透明字幕模式預設保持置頂，並提供專用的「鎖定滑鼠穿透」按鈕讓游標直接穿透操作底層視窗（切回一般模式時自動解鎖）",
+          "即時字幕工具列新增「清除字幕」按鈕與多語系內嵌錯誤提示條（支援「重試」「切換模型」「關閉」），搭配 ASR 與翻譯獨立錯誤狀態追蹤，確保翻譯模型忙碌（503/429/逾時）時語音轉寫不中斷且不覆蓋既有內容",
+          "最佳化懸停查詞與即時字幕音訊管線：整合統一的懸停查詞管線並預設延遲第二階段詞級對齊以加快首屏彈窗回應，強化單句游標錨定與反白對齊校驗，並為即時字幕加入自適應人聲增益均衡（AdaptiveSpeechLeveler16k）、BGM 間隙追蹤與 8 秒冷啟動／輪轉 PCM 緩衝"
+        ],
+        "tr": [
+          "Windows ve macOS'ta Harici Yerel ASR ve TTS yapılandırması eklendi: Canlı Altyazı konuşması için Yerel Sinir Ağı veya Harici API (Whisper, Qwen3-ASR, Ollama ses) ve telaffuz için Sistem, Yerel Sinir Ağı veya Harici API (Kokoro, /v1/audio/speech) sunucuları seçilebilir; otomatik ASR/TTS model algılama, uçtan uca bağlantı testi ve Model Kitaplığı Konuşma durumu rozetleriyle birlikte",
+          "Windows ve macOS'ta Canlı Altyazı pencere kontrolleri yeniden tasarlandı: Normal mod artık tıklama geçişi kilidi yerine kalıcı Her Zaman Üstte iğne düğmesi sunarken, Şeffaf mod varsayılan olarak her zaman üstte kalır ve imlecin alta geçmesi için özel Tıklama Geçişi Kilidi düğmesi sağlar (Normal moda dönüldüğünde kilit otomatik kalkar)",
+          "Canlı Altyazı araç çubuğuna Metni Temizle düğmesi ve yerel satır içi hata bildirim çubukları (Yeniden Dene, Model Değiştir, Kapat) eklendi; bağımsız ASR ve çeviri hata takibi sayesinde 503/429/zaman aşımı çeviri kesintilerinde konuşma tanıma kesintisiz sürer",
+          "Üzerine gelerek arama ve Canlı Altyazı ses hatları iyileştirildi: daha hızlı ilk aşama açılır pencere için ertelenmiş 2. aşama kelime hizalamalı birleşik arama hattı, daha temiz tek cümle imleç temellendirmesi ve vurgu uzlaştırması ile uyarlanabilir ses seviyeleyici (AdaptiveSpeechLeveler16k), BGM düşüş takibi ve 8 saniyelik soğuk başlatma/devir PCM arabelleği eklendi"
+        ],
+        "ja": [
+          "Windows / macOS の外部ローカルモードに専用の外部 ASR・TTS 設定を追加しました。ライブ字幕音声ではローカルニューラルまたは外部 API（Whisper、Qwen3-ASR、Ollama 音声モデル）、読み上げではシステム・ローカルニューラル・外部 API（Kokoro、/v1/audio/speech）を選択でき、ASR/TTS モデルの自動判別、一括接続テスト、モデルライブラリの Speech 使用中バッジにも対応しています",
+          "Windows / macOS のライブ字幕ウィンドウ操作を刷新しました。通常カードモードではクリック透過ロックを廃止して永続保存される「常に手前に表示」ピン留めボタンに変更し、透過モードでは既定で常に最前面を維持しつつ、カーソルを背面アプリへ透過させる専用のクリック透過ロックボタンを提供します（通常モードへ戻すと自動解除）",
+          "ライブ字幕ツールバーに「字幕クリア」ボタンと多言語対応のインラインエラーバナー（再試行・モデル切替・閉じる）を追加しました。ASR と翻訳のエラー状態を独立管理するため、翻訳モデル側で 503/429/タイムアウトが発生しても文字起こしや既存字幕を妨げず復旧できます",
+          "ホバー辞書引きとライブ字幕の音声パイプラインを洗練しました。統合ホバー検索パイプラインの導入と第 2 段階単語アライメントの遅延実行による高速化、単一文カーソル基準とハイライト照合の精度向上、さらに適応型音声レベラー（AdaptiveSpeechLeveler16k）・BGM 低下追従・8 秒間のコールドスタート／ローテーション PCM バッファを追加しました"
+        ],
+        "ko": [
+          "Windows 및 macOS의 외부 로컬 모드에 전용 외부 ASR 및 TTS 설정을 추가했습니다. 실시간 자막 음성에는 로컬 신경망 또는 외부 API(Whisper, Qwen3-ASR, Ollama 오디오 모델)를, 발음에는 시스템·로컬 신경망·외부 API(Kokoro, /v1/audio/speech)를 선택할 수 있으며 ASR/TTS 모델 자동 감지, 종단 간 연결 테스트, 모델 라이브러리 Speech 사용 배지를 지원합니다",
+          "Windows 및 macOS 실시간 자막 창 제어를 개편했습니다. 일반 카드 모드에서는 클릭 통과 잠금 대신 설정이 유지되는 '항상 위에 표시' 고정 핀 버튼을 제공하며, 투명 모드에서는 기본적으로 항상 위를 유지하면서 커서가 뒤쪽 앱을 클릭할 수 있는 전용 클릭 통과 잠금 버튼을 제공합니다(일반 모드로 전환 시 자동 해제)",
+          "실시간 자막 도구 모음에 '자막 지우기' 버튼과 현지화된 인라인 오류 배너(다시 시도, 모델 변경, 닫기)를 추가했습니다. ASR과 번역 오류 상태를 독립적으로 추적해 503/429/시간 초과 번역 장애 중에도 음성 인식이 중단되지 않습니다",
+          "호버 단어 검색 및 실시간 자막 오디오 파이프라인을 개선했습니다. 2단계 단어 정렬을 지연 실행하는 통합 호버 검색 파이프라인으로 1단계 팝업 속도를 높이고, 단일 문장 커서 기준 지정 및 하이라이트 정합을 다듬었으며, 적응형 음성 레벨러(AdaptiveSpeechLeveler16k)·BGM 공백 추적·8초 콜드 스타트/롤오버 PCM 버퍼를 도입했습니다"
+        ],
+        "es": [
+          "Se añadió configuración dedicada de ASR y TTS en modo Local Externo para Windows y macOS: elige Red Neuronal Local o API Externa (Whisper, Qwen3-ASR, audio de Ollama) para Subtítulos en vivo y Sistema, Red Neuronal Local o API Externa (Kokoro, /v1/audio/speech) para pronunciación, con autodetección de modelos ASR/TTS, prueba de conexión completa e insignias de estado Speech en la Biblioteca de modelos",
+          "Se rediseñaron los controles de ventana de Subtítulos en vivo en Windows y macOS: el modo Normal ofrece ahora un botón de chincheta persistente de Siempre visible en lugar del bloqueo clic-a-través, mientras que el modo Transparente permanece siempre visible por defecto con un botón dedicado de Bloqueo de penetración del cursor (que se desbloquea automáticamente al volver al modo Normal)",
+          "Se añadieron un botón de Borrar transcripción en la barra de herramientas y avisos de error integrados en varios idiomas (Reintentar, Cambiar modelo, Cerrar) con seguimiento independiente de errores de ASR y traducción para no interrumpir la transcripción durante cortes 503/429 o tiempos de espera",
+          "Se optimizaron las canalizaciones de consulta al pasar el cursor y audio de Subtítulos en vivo: flujo unificado con alineaciones de palabras de Fase 2 diferidas para ventanas emergentes más rápidas, anclaje más preciso de frase única y reconciliación de resaltado, además de nivelación adaptativa de voz (AdaptiveSpeechLeveler16k), seguimiento de caídas de BGM y búfer PCM de 8 segundos para arranque en frío y rotaciones"
+        ],
+        "fr": [
+          "Ajout de la configuration dédiée ASR et TTS en mode Local Externe sur Windows et macOS : choisissez Réseau neuronal local ou API externe (Whisper, Qwen3-ASR, audio Ollama) pour les Sous-titres en direct et Système, Réseau neuronal local ou API externe (Kokoro, /v1/audio/speech) pour la prononciation, avec détection automatique des modèles ASR/TTS, test de connexion complet et badges d'état Speech dans la Bibliothèque",
+          "Refonte des contrôles de fenêtre des Sous-titres en direct sur Windows et macOS : le mode Normal remplace le verrouillage clic-à-travers par une épingle persistante « Toujours au premier plan », tandis que le mode Transparent reste au premier plan par défaut avec un bouton dédié de verrouillage clic-à-travers pour laisser passer le curseur (déverrouillé automatiquement au retour en mode Normal)",
+          "Ajout d'un bouton Effacer la transcription dans la barre d'outils et de bannières d'erreur en ligne localisées (Réessayer, Changer de modèle, Fermer) avec suivi indépendant des erreurs ASR et de traduction afin de maintenir la transcription active lors d'indisponibilités 503/429/timeout",
+          "Affinage de la recherche au survol et du pipeline audio des Sous-titres en direct : orchestration unifiée avec alignements de mots Phase 2 différés pour un affichage plus rapide, ancrage précis de la phrase unique et réconciliation du surlignage, plus nivellement adaptatif de la voix (AdaptiveSpeechLeveler16k), suivi des creux BGM et tampon PCM de 8 secondes pour le démarrage à froid et les rotations"
+        ],
+        "de": [
+          "Dedizierte ASR- und TTS-Konfiguration im Modus Extern Lokal für Windows und macOS ergänzt: Wähle Lokales neuronales Modell oder Externe API (Whisper, Qwen3-ASR, Ollama-Audio) für Live-Untertitel sowie System, Lokal neuronal oder Externe API (Kokoro, /v1/audio/speech) für Aussprache – inklusive automatischer ASR/TTS-Modellerkennung, End-to-End-Verbindungstest und Speech-Statusabzeichen in der Modellbibliothek",
+          "Fenstersteuerung der Live-Untertitel unter Windows und macOS überarbeitet: Der Normalmodus bietet statt Durchklick-Sperre nun eine dauerhafte „Immer im Vordergrund“-Pin-Schaltfläche, während der Transparentmodus standardmäßig im Vordergrund bleibt und eine dedizierte Durchklick-Sperre für Maus-Penetration bereitstellt (wird beim Rückwechsel automatisch entsperrt)",
+          "Schaltfläche zum Löschen des Transkripts und dezente, lokalisierte Inline-Fehlerbanner (Erneut versuchen, Modell wechseln, Schließen) für Live-Untertitel hinzugefügt – mit getrennter ASR- und Übersetzungsfehlerverfolgung, damit die Transkription bei 503/429/Timeout-Ausfällen weiterläuft",
+          "Hover-Nachschlagen und Live-Untertitel-Audiopipeline verfeinert: vereinheitlichte Hover-Pipeline mit verzögertem Phase-2-Wort-Alignment für schnellere Stage-1-Popups, präzisere Einzelsatz-Cursorverankerung und Highlight-Abgleich sowie adaptive Sprachpegelanpassung (AdaptiveSpeechLeveler16k), BGM-Einbruchserkennung und 8-Sekunden-PCM-Puffer für Kaltstart und Rollover"
+        ],
+        "ru": [
+          "Добавлена отдельная настройка ASR и TTS в режиме «Внешний локальный» на Windows и macOS: выбор локальной нейросети или внешнего API (Whisper, Qwen3-ASR, аудиомодели Ollama) для Живых субтитров и системного голоса, локальной нейросети или внешнего API (Kokoro, /v1/audio/speech) для озвучки — с автоопределением ASR/TTS-моделей, сквозной проверкой подключения и меткой Speech в библиотеке моделей",
+          "Переработано управление окном Живых субтитров на Windows и macOS: в обычном режиме вместо блокировки сквозного клика появилась запоминаемая кнопка-булавка «Поверх всех окон», а прозрачный режим по умолчанию остаётся поверх всех окон и предлагает кнопку блокировки для пропуска кликов курсора насквозь (при возврате в обычный режим блокировка снимается автоматически)",
+          "В панель Живых субтитров добавлены кнопка очистки транскрипта и компактные локализованные встроенные баннеры ошибок («Повторить», «Сменить модель», закрыть) с раздельным отслеживанием ошибок ASR и перевода, чтобы распознавание речи не прерывалось при сбоях 503/429/таймаутах перевода",
+          "Улучшены конвейеры поиска при наведении и аудио Живых субтитров: единый конвейер с отложенным выравниванием слов 2-го этапа для более быстрого показа карточек, более точная привязка одного предложения к курсору и сверка подсветки, а также адаптивное выравнивание громкости речи (AdaptiveSpeechLeveler16k), отслеживание спадов BGM и 8-секундный PCM-буфер для холодного старта и ротации"
+        ],
+        "ar": [
+          "إضافة إعدادات مخصصة للنسخ الصوتي (ASR) والنطق (TTS) في الوضع المحلي الخارجي على Windows وmacOS: اختر النموذج العصبي المحلي أو واجهة API خارجية (Whisper وQwen3-ASR وصوت Ollama) للترجمة الفورية، وصوت النظام أو النموذج العصبي المحلي أو API خارجية (Kokoro و/v1/audio/speech) للنطق، مع اكتشاف تلقائي لنماذج ASR/TTS واختبار اتصال شامل وشارات حالة Speech في مكتبة النماذج",
+          "إعادة تصميم أزرار نافذة الترجمة الفورية على Windows وmacOS: يوفر الوضع العادي الآن زر دبوس دائم للتثبيت «دائماً في المقدمة» بدلاً من قفل النقر الشفاف، بينما يبقى الوضع الشفاف في المقدمة افتراضياً مع زر مخصص لقفل اختراق المؤشر للنقر على التطبيقات أسفل الترجمة (ويُفك القفل تلقائياً عند العودة للوضع العادي)",
+          "إضافة زر مسح النص في شريط أدوات الترجمة الفورية وشرائط تنبيه خطأ مدمجة متعددة اللغات (إعادة المحاولة، تبديل النموذج، إغلاق) مع تتبع مستقل لأخطاء ASR والترجمة بحيث يستمر النسخ الصوتي بسلاسة أثناء أعطال 503/429/انتهاء المهلة",
+          "تحسين مسارات البحث بالتمرير وصوت الترجمة الفورية: توحيد مسار البحث بالتمرير مع تأجيل محاذاة الكلمات في المرحلة الثانية لتسريع ظهور النافذة، وتدقيق ربط الجملة الواحدة بالمؤشر ومطابقة التمييز، وإضافة موازن مستوى الكلام التكيفي (AdaptiveSpeechLeveler16k) وتتبع انخفاض الموسيقى الخلفية وذاكرة PCM مؤقتة لمدة 8 ثوانٍ لبدء التشغيل والتدوير"
+        ],
+        "pt": [
+          "Adicionada configuração dedicada de ASR e TTS no modo Local Externo no Windows e macOS: escolha Rede Neural Local ou API Externa (Whisper, Qwen3-ASR, áudio do Ollama) para Legendas ao vivo e Sistema, Rede Neural Local ou API Externa (Kokoro, /v1/audio/speech) para pronúncia, com detecção automática de modelos ASR/TTS, teste de conexão ponta a ponta e selos Speech na Biblioteca de Modelos",
+          "Redesenho dos controles da janela de Legendas ao vivo no Windows e macOS: o modo Normal agora traz um botão de alfinete persistente «Sempre no topo» em vez de bloqueio de clique passante, enquanto o modo Transparente fica sempre no topo por padrão com um botão dedicado de Bloqueio para penetração do cursor (desbloqueando automaticamente ao retornar ao modo Normal)",
+          "Adicionados botão Limpar transcrição na barra de ferramentas e faixas de erro integradas em vários idiomas (Tentar novamente, Trocar modelo, Fechar) com rastreamento independente de erros de ASR e tradução para manter a transcrição ativa durante falhas 503/429 ou tempos esgotados",
+          "Refinados os pipelines de consulta ao passar o cursor e de áudio das Legendas ao vivo: orquestração unificada com alinhamento de palavras da Fase 2 adiado para pop-ups mais rápidos, ancoragem mais limpa de frase única e reconciliação de destaque, além de nivelamento adaptativo de fala (AdaptiveSpeechLeveler16k), rastreamento de quedas de BGM e buffer PCM de 8 segundos para partida a frio e rotação"
+        ],
+        "it": [
+          "Aggiunta la configurazione dedicata ASR e TTS in modalità Locale Esterno su Windows e macOS: scegli Rete neurale locale o API esterna (Whisper, Qwen3-ASR, audio Ollama) per i Sottotitoli live e Sistema, Rete neurale locale o API esterna (Kokoro, /v1/audio/speech) per la pronuncia, con rilevamento automatico dei modelli ASR/TTS, test di connessione completo e badge Speech nella Libreria modelli",
+          "Ridisegnati i controlli della finestra Sottotitoli live su Windows e macOS: la modalità Normale sostituisce il blocco click-through con una puntina persistente «Sempre in primo piano», mentre la modalità Trasparente resta in primo piano per impostazione predefinita con un pulsante dedicato di Blocco penetrazione cursore (sbloccato automaticamente al ritorno in modalità Normale)",
+          "Aggiunti il pulsante Cancella trascrizione nella barra degli strumenti e banner di errore inline localizzati (Riprova, Cambia modello, Chiudi) con tracciamento indipendente degli errori ASR e di traduzione per non interrompere la trascrizione durante errori 503/429 o timeout",
+          "Rifiniti i pipeline di ricerca al passaggio del cursore e audio dei Sottotitoli live: orchestrazione unificata con allineamento parole Fase 2 differito per popup più rapidi, ancoraggio più pulito della singola frase e riconciliazione dell'evidenziazione, più livellamento adattivo della voce (AdaptiveSpeechLeveler16k), tracciamento dei cali BGM e buffer PCM di 8 secondi per avvio a freddo e rollover"
+        ]
+      }
+    },
+    {
       "version": "1.5.2",
       "date": "2026-12-22",
       "highlights": {

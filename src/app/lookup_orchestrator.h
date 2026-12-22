@@ -108,11 +108,6 @@ private:
     void resetPrefetchState(bool armed);
     void releaseActiveAiGate();
     uint64_t submitJob(bool isParagraphRegion, int cursorX, int cursorY, const RectI& regionRect, bool deferCloudAi);
-    bool probeVisionCapability(const AppConfig& cfgSnap, bool aiEnabled, const std::atomic<bool>* cancelFlag);
-    void publishAiAndAlignments(uint64_t reqId, const AppConfig& cfgSnap, bool runPhase2Align,
-                                std::unique_ptr<AiPayload> aip, AiExplainResult&& aiRes,
-                                const std::function<DictEntry(const std::string&)>& dictLookupFn,
-                                const std::atomic<bool>* cancelFlag);
     void executeLookupJob(const LookupJob& job);
     void executeParagraphJob(const LookupJob& job);
     void presentOfflinePayload(const OfflinePayload& p);

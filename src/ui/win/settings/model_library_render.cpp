@@ -66,15 +66,30 @@ void ModelLibraryDialog::onComputeLayout() {
         const float contentW = std::max(300.0f, rBodyView_.width() - sbReserve);
         ui::VStack page(rBodyView_.left, rBodyView_.top + 4.0f - scY, contentW, settings_ui::kCardGap);
 
-        const bool savedBuiltin = (savedCfg_.ai.effectiveProvider() == AiProvider::BuiltinLocal);
+        const AiProvider savedProv = savedCfg_.ai.effectiveProvider();
+        const bool savedBuiltin = (savedProv == AiProvider::BuiltinLocal);
+        const bool savedUsesLocalSpeech = savedBuiltin ||
+            (savedProv == AiProvider::ExternalLocal &&
+             toLowerAscii(trimAscii(savedCfg_.ai.externalAsrMode)) != "external");
+        const bool savedUsesLocalTts = savedBuiltin ||
+            (savedProv == AiProvider::ExternalLocal &&
+             toLowerAscii(trimAscii(savedCfg_.ai.externalTtsMode)) == "builtin");
         const std::string savedVid = modelMgr_ ? modelMgr_->matchActiveVisionId(savedCfg_, installedModels_) : savedCfg_.ai.activeVisionModelId;
         const std::string savedTid = modelMgr_ ? modelMgr_->matchActiveTranslateId(savedCfg_, installedModels_) : savedCfg_.ai.activeTranslateModelId;
         const std::string savedTtsId = savedCfg_.ai.activeTtsModelId;
+        std::string savedSpeechId = savedCfg_.ai.activeSpeechModelId;
+        if (savedSpeechId.empty() && savedUsesLocalSpeech) {
+            const InstalledModel* bestSm = nullptr;
+            for (const auto& inst : installedModels_) {
+                if (inst.role == ModelRole::SpeechRecognition && (!bestSm || inst.totalBytes > bestSm->totalBytes)) bestSm = &inst;
+            }
+            if (bestSm) savedSpeechId = bestSm->id;
+        }
 
         if (subTab_ == 0) {
             ui::CardBuilder card(page, 18.0f, 16.0f, ui::kSpaceMD);
             rInstalledSecRow_ = card.addSectionHeader(18.0f);
-            rInstalledNote_ = savedBuiltin ? RectF{} : card.body().take(18.0f, ui::kSpaceSM);
+            rInstalledNote_ = (savedBuiltin || savedUsesLocalSpeech || savedUsesLocalTts) ? RectF{} : card.body().take(18.0f, ui::kSpaceSM);
             if (installedModels_.empty()) {
                 rInstalledEmpty_ = card.body().take(68.0f);
             } else {
@@ -91,7 +106,8 @@ void ModelLibraryDialog::onComputeLayout() {
                             i, rowR, delBtn,
                             savedBuiltin && savedVid == inst.id,
                             savedBuiltin && !savedTid.empty() && savedTid == inst.id,
-                            savedBuiltin && !savedTtsId.empty() && savedTtsId == inst.id
+                            savedUsesLocalSpeech && !savedSpeechId.empty() && savedSpeechId == inst.id,
+                            savedUsesLocalTts && !savedTtsId.empty() && savedTtsId == inst.id
                         });
                     }
                 }
@@ -134,7 +150,8 @@ void ModelLibraryDialog::onComputeLayout() {
                         inst != nullptr, dlSnap_.active && dlSnap_.modelId == spec.id,
                         savedBuiltin && savedVid == spec.id,
                         savedBuiltin && !savedTid.empty() && savedTid == spec.id,
-                        savedBuiltin && !savedTtsId.empty() && savedTtsId == spec.id,
+                        savedUsesLocalSpeech && !savedSpeechId.empty() && savedSpeechId == spec.id,
+                        savedUsesLocalTts && !savedTtsId.empty() && savedTtsId == spec.id,
                         inst ? inst->totalBytes : 0
                     };
 
@@ -283,7 +300,7 @@ void ModelLibraryDialog::onRender(const ui::UiPainter& p) {
             for (const auto& rl : installedRows_) {
                 if (rl.rowRect.bottom < rBodyView_.top || rl.rowRect.top > rBodyView_.bottom) continue;
                 const auto& inst = installedModels_[rl.installedIdx];
-                bool inUse = rl.isInUseVision || rl.isInUseTranslate || rl.isInUseTts;
+                bool inUse = rl.isInUseVision || rl.isInUseTranslate || rl.isInUseSpeech || rl.isInUseTts;
                 p.drawBox(rl.rowRect, ui::kRadiusInset,
                           inUse ? p.br.accentSoft.Get() : p.br.inset.Get(),
                           inUse ? p.br.accentBd.Get() : p.br.insetBorder.Get());
@@ -325,6 +342,10 @@ void ModelLibraryDialog::onRender(const ui::UiPainter& p) {
                     tryPill(trW(uiLang_, StrId::SetLibInUseTranslator),
                             p.br.successSoft.Get(), p.br.successBd.Get(), p.br.success.Get());
                 }
+                if (rl.isInUseSpeech) {
+                    tryPill(trW(uiLang_, StrId::SetLibInUseSpeech),
+                            p.br.successSoft.Get(), p.br.successBd.Get(), p.br.success.Get());
+                }
                 if (rl.isInUseTts) {
                     tryPill(trW(uiLang_, StrId::SetLibInUseTts),
                             p.br.successSoft.Get(), p.br.successBd.Get(), p.br.success.Get());
@@ -362,7 +383,7 @@ void ModelLibraryDialog::onRender(const ui::UiPainter& p) {
         for (const auto& cl : catalogCards_) {
             if (cl.cardRect.bottom < rBodyView_.top || cl.cardRect.top > rBodyView_.bottom) continue;
             const auto& spec = catalog[cl.catalogIdx];
-            bool inUse = cl.isInUseVision || cl.isInUseTranslate || cl.isInUseTts;
+            bool inUse = cl.isInUseVision || cl.isInUseTranslate || cl.isInUseSpeech || cl.isInUseTts;
             p.drawCard(cl.cardRect, inUse);
 
             RectF inner = ui::insetRect(cl.cardRect, 16.0f, 14.0f);
@@ -425,7 +446,9 @@ void ModelLibraryDialog::onRender(const ui::UiPainter& p) {
                     ? trW(uiLang_, savedTid.empty() ? StrId::SetLibInUseActive : StrId::SetLibInUseVision)
                     : (cl.isInUseTranslate
                         ? trW(uiLang_, StrId::SetLibInUseMt)
-                        : trW(uiLang_, cl.isInUseTts ? StrId::SetLibInUseTts : StrId::SetDictInstalledBadge));
+                        : (cl.isInUseSpeech
+                            ? trW(uiLang_, StrId::SetLibInUseSpeech)
+                            : trW(uiLang_, cl.isInUseTts ? StrId::SetLibInUseTts : StrId::SetDictInstalledBadge)));
                 float bw = p.measureBadgeW(statusBadge);
                 p.drawVCentered(trFmtW(uiLang_, StrId::SetLibOnDiskFmt, utf8ToWide(formatBytesHuman(cl.installedBytes))),
                                 ui::text::caption(), { footRow.left + 13.0f, footRow.top, footRow.right - bw - 10.0f, footRow.bottom }, p.br.muted.Get());

@@ -7118,6 +7118,267 @@ void testRealtimeStreamingCaptionPipeline() {
                         EXPECT_TRUE(captionVerifiedApiSameLanguage("zh", "Simplified Chinese", "\xE4\xBB\x8A\xE5\xA4\xA9\xE7\x94\xA8 AI \xE5\x92\x8C GPU \xE5\x8A\xA0\xE9\x80\x9F\xE3\x80\x82"));
                         EXPECT_TRUE(!captionVerifiedApiSameLanguage("zh", "Simplified Chinese", "\xE8\xBF\x99\xE4\xB8\xAA feature in Python is awesome"));
                         EXPECT_TRUE(!captionVerifiedApiSameLanguage("en", "English", "Okay \xE4\xBB\x8A\xE5\xA4\xA9\xE6\x88\x91\xE4\xBB\xAC\xE8\xAE\xB2 transformers"));
+
+                        // End-to-end Stage-2 zero-request guarantee on Gemini & LocalLines routes for same-language speech
+                        // + instant translation resumption when language changes + verbatim target-language echo folding!
+                        {
+                            LoopbackMockTranslateServer zeroSameSrv;
+                            EXPECT_TRUE(zeroSameSrv.start(/*perRequestDelayMs=*/5));
+                            zeroSameSrv.setCustomSseContentHandler([](const std::string& body) -> std::string {
+                                if (body.find("Neural architecture") != std::string::npos) {
+                                    return "{\"same_lang\":false,\"merge_prev\":false,"
+                                           "\"lines\":[{\"o\":\"Neural architecture.\",\"t\":\"Neural architecture.\"}]}";
+                                }
+                                return "\xE5\xB7\xB2\xE6\x81\xA2\xE5\xA4\x8D\xE7\xBF\xBB\xE8\xAF\x91\xE3\x80\x82";
+                            });
+
+                            std::mutex zMu;
+                            std::condition_variable zCv;
+                            CaptionReconciler zRec;
+                            CaptionSpeculativeGate zGate;
+                            CaptionTranslationPool zPool;
+                            CaptionContextAccumulator zCtx;
+                            int partialCnt = 0, finCnt = 0;
+
+                            AppConfig zCfg;
+                            zCfg.targetLanguage = "Simplified Chinese";
+                            ResolvedCaptionRoute zRoute;
+                            zRoute.kind = CaptionRouteKind::RealtimeGeminiLive;
+                            zRoute.translateEndpoint = "http://127.0.0.1:" + std::to_string(zeroSameSrv.port()) +
+                                                       "/v1/chat/completions";
+                            zRoute.translateModel = "gemini-helium";
+
+                            CaptionTranslateCallbacks zCbs;
+                            zCbs.onPartial = [&](uint64_t, uint64_t segId, const std::string& pt, bool isFin) {
+                                std::lock_guard<std::mutex> lk(zMu);
+                                ++partialCnt;
+                                zRec.updateSegmentTranslation(segId, pt, isFin, platform::monotonicMs(), false, true);
+                            };
+                            zCbs.onFinished = [&](uint64_t, uint64_t segId, bool ok, const std::string& tr, bool isFin, const std::string&) {
+                                std::lock_guard<std::mutex> lk(zMu);
+                                if (ok && !tr.empty()) zRec.updateSegmentTranslation(segId, tr, isFin, platform::monotonicMs(), true);
+                                else if (ok) zRec.clearSegmentTranslationAndFinish(segId);
+                                ++finCnt;
+                                zCv.notify_all();
+                            };
+                            zPool.configure(zCfg, std::move(zCbs));
+                            zPool.resetSession(1);
+
+                            // 1) Backfill / dispatch on pure Chinese row over Gemini Helium route sends ZERO HTTP requests!
+                            std::vector<RealtimeSegmentAction> zhActs;
+                            {
+                                std::lock_guard<std::mutex> lk(zMu);
+                                zRec.applyTurnUpdate(CaptionTurnUpdate{
+                                    1, "\xE4\xBB\x8A\xE5\xA4\xA9\xE5\xA4\xA9\xE6\xB0\x94\xE7\x9C\x9F\xE4\xB8\x8D\xE9\x94\x99\xE3\x80\x82",
+                                    "\xE4\xBB\x8A\xE5\xA4\xA9\xE5\xA4\xA9\xE6\xB0\x94\xE7\x9C\x9F\xE4\xB8\x8D\xE9\x94\x99\xE3\x80\x82",
+                                    true, false, "", true
+                                }, 1000, /*expectTranslation=*/true, zhActs);
+                            }
+                            EXPECT_TRUE(dispatchCaptionTranslationActions(
+                                1, zCfg, zRoute, CaptionDisplayMode::Bilingual, zhActs, zMu, zRec, zGate, zPool, zCtx));
+                            EXPECT_EQ(zeroSameSrv.totalServed(), 0); // ZERO HTTP calls!
+                            EXPECT_TRUE(zRec.segments()[0].sameLanguage && !zRec.segments()[0].streaming);
+
+                            // 2) Next turn switches to English -> immediately sends translation HTTP request & translates!
+                            std::vector<RealtimeSegmentAction> enActs;
+                            {
+                                std::lock_guard<std::mutex> lk(zMu);
+                                zRec.applyTurnUpdate(CaptionTurnUpdate{
+                                    2, "Let's check the pipeline.", "Let's check the pipeline.", true, false, "", true
+                                }, 1500, /*expectTranslation=*/true, enActs);
+                            }
+                            dispatchCaptionTranslationActions(
+                                1, zCfg, zRoute, CaptionDisplayMode::Bilingual, enActs, zMu, zRec, zGate, zPool, zCtx);
+                            {
+                                std::unique_lock<std::mutex> lk(zMu);
+                                zCv.wait_for(lk, std::chrono::seconds(3), [&]() { return finCnt >= 1; });
+                            }
+                            EXPECT_EQ(zeroSameSrv.totalServed(), 1);
+                            EXPECT_EQ(zRec.segments()[1].translation, std::string("\xE5\xB7\xB2\xE6\x81\xA2\xE5\xA4\x8D\xE7\xBF\xBB\xE8\xAF\x91\xE3\x80\x82"));
+                            EXPECT_TRUE(!zRec.segments()[1].sameLanguage);
+
+                            // 3) Ambiguous cold-start English noun phrase ("Neural architecture.") under English target where
+                            //    LLM echoes "T: Neural architecture." -> 0 SSE duplicate partial flash, folds cleanly to sameLanguage!
+                            zCfg.targetLanguage = "English";
+                            CaptionTranslateTarget enTgt;
+                            enTgt.endpoint = zRoute.translateEndpoint;
+                            enTgt.model = "qwen3.5-4b";
+                            enTgt.targetLanguage = "English";
+                            enTgt.useLocalLinesSchema = true;
+                            uint64_t ambigId = 0;
+                            {
+                                std::lock_guard<std::mutex> lk(zMu);
+                                partialCnt = 0;
+                                std::vector<RealtimeSegmentAction> aActs;
+                                zRec.applyTurnUpdate(CaptionTurnUpdate{
+                                    3, "Neural architecture.", "Neural architecture.", true, false, "", true
+                                }, 2000, true, aActs);
+                                ambigId = zRec.segments().back().id;
+                            }
+                            zPool.submit(CaptionTranslateJob{ ambigId, 1, "Neural architecture.", "", "", true, enTgt });
+                            {
+                                std::unique_lock<std::mutex> lk(zMu);
+                                zCv.wait_for(lk, std::chrono::seconds(3), [&]() { return finCnt >= 2; });
+                            }
+                            EXPECT_EQ(partialCnt, 0); // Zero duplicate second-line flash during SSE!
+                            EXPECT_TRUE(zRec.segments().back().sameLanguage);
+                            EXPECT_TRUE(zRec.segments().back().translation.empty());
+
+                            zPool.resetSession(2);
+                            zeroSameSrv.stop();
+                        }
+
+                        // BGM + soft 0 dB-SNR speech `[manual-vad]` resilience, opening-audio rescue across deaf
+                        // auto-VAD failover (even with empty `voiceActivity` flickers!), and non-truncating client
+                        // `activityEnd` -> `activityStart` RTT turn finalization!
+                        {
+                            auto makeToneMs = [](int ms, double amp, double hz = 440.0) {
+                                const size_t n = static_cast<size_t>((kCaptionSampleRate * ms) / 1000);
+                                std::vector<int16_t> out(n);
+                                for (size_t i = 0; i < n; ++i) {
+                                    out[i] = static_cast<int16_t>(amp * 32767.0 *
+                                        std::sin(2.0 * 3.14159265 * hz * static_cast<double>(i) / 16000.0));
+                                }
+                                return out;
+                            };
+
+                            std::atomic<int> bgmConnIdx{ 0 };
+                            std::atomic<int> manualAudioChunks{ 0 };
+                            std::atomic<int> manualActStarts{ 0 };
+                            std::atomic<int> manualActEnds{ 0 };
+                            std::mutex bMu;
+                            std::condition_variable bCv;
+                            std::vector<CaptionTurnUpdate> bgmFinals;
+
+                            LoopbackMockWsServer bgmSrv;
+                            EXPECT_TRUE(bgmSrv.start([&](const LoopbackMockWsServer::ClientConn& cc) {
+                                ++bgmConnIdx;
+                                uint8_t op = 0; std::string msg;
+                                if (!cc.recvMsg(op, msg)) return;
+                                JsonValue sj;
+                                const bool isManualConn = JsonValue::parse(msg, sj) &&
+                                    sj.get("setup").get("realtimeInputConfig").get("automaticActivityDetection").get("disabled").asBool(false);
+                                cc.sendText("{\"setupComplete\":{}}");
+                                bool flickered = false;
+                                bool sentPartialT1 = false;
+                                bool sentFinalT1 = false;
+                                bool sentFinalT2 = false;
+                                while (cc.recvMsg(op, msg)) {
+                                    if (op == 0x8) break;
+                                    JsonValue j;
+                                    if (!JsonValue::parse(msg, j)) continue;
+                                    const auto& rt = j.get("realtimeInput");
+                                    if (!isManualConn && rt.get("audio").isObject()) {
+                                        // Deaf auto-VAD that flickers empty voiceActivity without ever emitting text!
+                                        if (!flickered) {
+                                            flickered = true;
+                                            cc.sendText("{\"serverContent\":{},\"voiceActivity\":{\"type\":\"ACTIVITY_START\"}}");
+                                            cc.sendText("{\"serverContent\":{},\"voiceActivity\":{\"type\":\"ACTIVITY_END\"}}");
+                                        }
+                                    } else if (isManualConn) {
+                                        if (rt.has("activityStart")) {
+                                            const int sCnt = ++manualActStarts;
+                                            // Simulate network RTT: Turn 1's complete FINAL arrives AFTER Turn 2's
+                                            // client `activityStart` was already transmitted!
+                                            if (sCnt == 2 && !sentFinalT1) {
+                                                sentFinalT1 = true;
+                                                cc.sendText("{\"serverContent\":{\"inputTranscription\":{"
+                                                            "\"text\":\"\xE5\xA5\xB9\xE5\x8D\xB4\xE6\x98\xAF\xE6\x9C\x80\xE4\xB8\x8D\xE9\x9C\x80\xE8\xA6\x81\xE6\x95\x99\xE8\x82\xB2\xE7\x9A\x84\xE3\x80\x82\","
+                                                            "\"languageCode\":\"zh\"}}}");
+                                            }
+                                        }
+                                        if (rt.has("activityEnd")) {
+                                            const int eCnt = ++manualActEnds;
+                                            if (eCnt >= 2 && !sentFinalT2) {
+                                                sentFinalT2 = true;
+                                                cc.sendText("{\"serverContent\":{\"inputTranscription\":{"
+                                                            "\"text\":\"\xE5\xA6\x82\xE6\x9E\x9C\xE6\x9C\x89\xE5\x8F\xAF\xE8\x83\xBD\xE7\x9A\x84\xE8\xAF\x9D\xE3\x80\x82\","
+                                                            "\"languageCode\":\"zh\"}}}");
+                                            }
+                                        }
+                                        if (rt.get("audio").isObject()) {
+                                            const int aCnt = ++manualAudioChunks;
+                                            if (aCnt == 4 && !sentPartialT1) {
+                                                sentPartialT1 = true;
+                                                // Incomplete interim missing trailing "教育的。" before `activityEnd`
+                                                cc.sendText("{\"serverContent\":{\"interimInputTranscription\":{"
+                                                            "\"text\":\"\xE5\xA5\xB9\xE5\x8D\xB4\xE6\x98\xAF\xE6\x9C\x80\xE4\xB8\x8D\xE9\x9C\x80\xE8\xA6\x81\","
+                                                            "\"languageCode\":\"zh\"}}}");
+                                            }
+                                        }
+                                    }
+                                }
+                            }));
+
+                            RealtimeCaptionSession brt;
+                            RealtimeSessionConfig bcfg;
+                            bcfg.kind = RealtimeStreamKind::GeminiLiveTranscribe;
+                            bcfg.endpoint = "http://127.0.0.1:" + std::to_string(bgmSrv.port()) + "/v1beta";
+                            bcfg.apiKey = "test-key";
+                            bcfg.stallWatchdogMs = 450; // coldZeroText limit = 2 * 450 = 900ms
+
+                            CaptionReconciler brec;
+                            std::vector<RealtimeSegmentAction> bacts;
+                            RealtimeCaptionCallbacks bcbs;
+                            bcbs.onTurnUpdate = [&](const CaptionTurnUpdate& u) {
+                                std::lock_guard<std::mutex> lk(bMu);
+                                brec.applyTurnUpdate(u, platform::monotonicMs(), false, bacts, {}, true);
+                                if (u.isFinal) {
+                                    bgmFinals.push_back(u);
+                                    bCv.notify_all();
+                                }
+                            };
+
+                            brt.start(bcfg, std::move(bcbs));
+                            for (int i = 0; i < 80 && !brt.isConnected(); ++i) platform::sleepMs(15);
+                            EXPECT_TRUE(brt.isConnected());
+
+                            // 1) Push 1200ms audio (> 900ms) on deaf auto-VAD -> fails over & replays rescued opening audio!
+                            auto openBgmLead = makeToneMs(400, 0.013);
+                            auto openLoud = makeToneMs(1000, 0.045);
+                            brt.pushPcm16(openBgmLead.data(), openBgmLead.size());
+                            brt.pushPcm16(openLoud.data(), openLoud.size());
+                            for (int i = 0; i < 150 && manualAudioChunks.load() < 10; ++i) {
+                                platform::sleepMs(20);
+                            }
+                            EXPECT_TRUE(bgmConnIdx.load() >= 2);
+                            EXPECT_TRUE(manualAudioChunks.load() >= 10); // Rescued opening chunks replayed onto manual-VAD!
+
+                            // 2) Now active in `[manual-vad]`: stream loud speech (1.6s, amp 0.045 -> RMS ~0.032) +
+                            //    SOFT 0 dB-SNR trailing syllables over BGM (1.0s, amp 0.025 -> RMS ~0.018, < old 0.022 gate!)
+                            //    + 900ms BGM-only speaker pause valley (amp 0.013 -> RMS ~0.0092 -> triggers `bgmPauseCommit`!)
+                            //    + Turn 2 soft speech (600ms, amp 0.024 -> RMS ~0.017 -> opens Turn 2 `activityStart`!).
+                            const int chunksBefore = manualAudioChunks.load();
+                            auto t1Loud = makeToneMs(1600, 0.045);
+                            auto t1Soft = makeToneMs(1000, 0.025);
+                            auto bgmValley = makeToneMs(900, 0.013);
+                            auto t2Soft = makeToneMs(600, 0.024);
+                            brt.pushPcm16(t1Loud.data(), t1Loud.size());
+                            brt.pushPcm16(t1Soft.data(), t1Soft.size());
+                            brt.pushPcm16(bgmValley.data(), bgmValley.size());
+                            brt.pushPcm16(t2Soft.data(), t2Soft.size());
+                            brt.flushActiveSpeech();
+
+                            {
+                                std::unique_lock<std::mutex> lk(bMu);
+                                bCv.wait_for(lk, std::chrono::seconds(4), [&]() { return bgmFinals.size() >= 2; });
+                            }
+                            brt.stop();
+                            bgmSrv.stop();
+
+                            // Every 100ms chunk of loud + soft speech + BGM valley + Turn 2 soft speech (41 chunks) streamed!
+                            EXPECT_TRUE(manualAudioChunks.load() - chunksBefore >= 39);
+                            EXPECT_TRUE(manualActEnds.load() >= 2);
+                            // Turn 1 MUST finalize cleanly as ONE unchopped row ("她却是最不需要教育的。") without
+                            // prematurely sealing stale interim ("她却是最不需要") when Turn 2's `activityStart` fired!
+                            EXPECT_EQ(brec.segments().size(), static_cast<size_t>(2));
+                            if (brec.segments().size() == 2) {
+                                EXPECT_EQ(brec.segments()[0].original,
+                                          std::string("\xE5\xA5\xB9\xE5\x8D\xB4\xE6\x98\xAF\xE6\x9C\x80\xE4\xB8\x8D\xE9\x9C\x80\xE8\xA6\x81\xE6\x95\x99\xE8\x82\xB2\xE7\x9A\x84\xE3\x80\x82"));
+                                EXPECT_EQ(brec.segments()[1].original,
+                                          std::string("\xE5\xA6\x82\xE6\x9E\x9C\xE6\x9C\x89\xE5\x8F\xAF\xE8\x83\xBD\xE7\x9A\x84\xE8\xAF\x9D\xE3\x80\x82"));
+                            }
+                        }
                     }
                 }
             }

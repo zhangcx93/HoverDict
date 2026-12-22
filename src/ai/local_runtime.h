@@ -20,6 +20,8 @@ struct DetectedLocalRuntime {
     std::string runtimeName; // "Ollama", "LM Studio", "llama-server"
     std::string endpoint;    // OpenAI-compatible /v1/chat/completions URL
     std::string suggestedVlmModel;
+    std::string suggestedAsrModel;
+    std::string suggestedTtsModel;
     std::vector<std::string> models;
 };
 

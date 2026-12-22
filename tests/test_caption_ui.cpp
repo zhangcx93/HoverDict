@@ -397,6 +397,30 @@ void testCaptionUiPresentationAndAnimation() {
         for (int i = 0; i < 60; ++i) ps.stepIdleMeter(0.07f, 0.0f);
         EXPECT_TRUE(!ps.stepIdleMeter(0.07f, 0.0f));
 
+        // Normal mode Always on Top toggle + Transparent mode default Always on Top & lock auto-clear on exit
+        {
+            ui::CaptionPresentationState modeSt;
+            modeSt.resetForShow(baseSnap, /*initialTransparent=*/false, 1000, 0, /*initialAlwaysOnTop=*/false);
+            EXPECT_TRUE(!modeSt.shouldKeepTopmost());
+            EXPECT_TRUE(modeSt.setAlwaysOnTop(true));
+            EXPECT_TRUE(modeSt.shouldKeepTopmost());
+            EXPECT_TRUE(modeSt.setAlwaysOnTop(false));
+            EXPECT_TRUE(!modeSt.shouldKeepTopmost());
+
+            EXPECT_TRUE(modeSt.setTransparent(true));
+            EXPECT_TRUE(modeSt.shouldKeepTopmost()); // Transparent mode is always on top by default
+            modeSt.locked = true;
+            EXPECT_TRUE(modeSt.setTransparent(false));
+            EXPECT_TRUE(!modeSt.locked);             // Leaving Transparent mode clears click-through lock
+            EXPECT_TRUE(!modeSt.shouldKeepTopmost()); // Restores Normal mode's non-topmost state
+
+            modeSt.setAlwaysOnTop(true);
+            modeSt.setTransparent(true);
+            EXPECT_TRUE(modeSt.shouldKeepTopmost());
+            modeSt.setTransparent(false);
+            EXPECT_TRUE(modeSt.shouldKeepTopmost()); // Restores Normal mode's pinned Always on Top state
+        }
+
         // Restarting a stopped session must never reopen stuck click-through
         ps.locked = true;
         ps.resetForHide();
@@ -627,5 +651,146 @@ void testCaptionUiPresentationAndAnimation() {
             EXPECT_EQ(anc.primarySegId, static_cast<uint64_t>(12));
             EXPECT_EQ(anc.fallbackSegId, static_cast<uint64_t>(11));
         }
+    }
+
+    // 8) Clear button layout, CaptionErrorState resilience, localized error banner & hit-testing
+    {
+        // 8a) Error classification across HTTP codes and natural messages
+        EXPECT_TRUE(classifyCaptionError("HTTP 503: Model temporarily overloaded") == CaptionErrorKind::Overloaded);
+        EXPECT_TRUE(classifyCaptionError("This model is currently experiencing high demand") == CaptionErrorKind::Overloaded);
+        EXPECT_TRUE(classifyCaptionError("HTTP 504: Gateway timeout") == CaptionErrorKind::Overloaded);
+        EXPECT_TRUE(classifyCaptionError("HTTP 429: Rate limit exceeded") == CaptionErrorKind::RateLimited);
+        EXPECT_TRUE(classifyCaptionError("HTTP 401: Invalid API key") == CaptionErrorKind::AuthOrBilling);
+        EXPECT_TRUE(classifyCaptionError("HTTP 402: Insufficient credits") == CaptionErrorKind::AuthOrBilling);
+        EXPECT_TRUE(classifyCaptionError("HTTP 404: model_not_found") == CaptionErrorKind::ModelNotFound);
+        EXPECT_TRUE(classifyCaptionError("Receive timed out") == CaptionErrorKind::NetworkTimeout);
+        EXPECT_TRUE(classifyCaptionError("Anything", /*isUnconfigured=*/true) == CaptionErrorKind::Unconfigured);
+        EXPECT_TRUE(classifyCaptionError("Unexpected audio driver error") == CaptionErrorKind::General);
+
+        // 8b) CaptionErrorState: healthy ASR turns NEVER clobber a translation 503 error;
+        //     translation recovery clears it; dismiss suppresses repeated identical errors until recovery
+        CaptionErrorState es;
+        EXPECT_TRUE(es.recordTranslation("HTTP 503: Model temporarily overloaded"));
+        es.clearAsr(); // Simulates healthy ASR turn arriving while Stage-2 translation is overloaded
+        CaptionViewSnapshot s503;
+        s503.active = true;
+        s503.displayMode = CaptionDisplayMode::Bilingual;
+        es.applyToSnapshot(s503, "Listening...");
+        EXPECT_TRUE(s503.isErrorStatus);
+        EXPECT_TRUE(s503.errorIsTranslation);
+        EXPECT_TRUE(s503.errorKind == CaptionErrorKind::Overloaded);
+        EXPECT_EQ(s503.errorMessage, std::string("HTTP 503: Model temporarily overloaded"));
+
+        // Switching to OriginalOnly hides translation error cleanly
+        CaptionViewSnapshot sOrig;
+        sOrig.active = true;
+        sOrig.displayMode = CaptionDisplayMode::OriginalOnly;
+        es.applyToSnapshot(sOrig, "Listening...");
+        EXPECT_TRUE(sOrig.errorMessage.empty());
+        EXPECT_TRUE(!sOrig.isErrorStatus);
+
+        // Dismissing suppresses repeated 503s during the same outage
+        EXPECT_TRUE(es.dismissActive(CaptionDisplayMode::Bilingual));
+        EXPECT_TRUE(!es.recordTranslation("HTTP 503: Model temporarily overloaded"));
+        CaptionViewSnapshot sDismissed;
+        sDismissed.displayMode = CaptionDisplayMode::Bilingual;
+        es.applyToSnapshot(sDismissed, "Listening...");
+        EXPECT_TRUE(sDismissed.errorMessage.empty());
+
+        // A different error kind (429) surfaces even after 503 was dismissed
+        EXPECT_TRUE(es.recordTranslation("HTTP 429: Rate limit exceeded"));
+        CaptionViewSnapshot s429;
+        s429.displayMode = CaptionDisplayMode::Bilingual;
+        es.applyToSnapshot(s429, "Listening...");
+        EXPECT_TRUE(s429.errorKind == CaptionErrorKind::RateLimited);
+
+        // Recovery clears error & suppression so a later 503 surfaces again
+        EXPECT_TRUE(es.clearTranslation());
+        EXPECT_TRUE(es.recordTranslation("HTTP 503: Model temporarily overloaded"));
+        CaptionViewSnapshot sRe503;
+        sRe503.displayMode = CaptionDisplayMode::Bilingual;
+        es.applyToSnapshot(sRe503, "Listening...");
+        EXPECT_TRUE(sRe503.errorKind == CaptionErrorKind::Overloaded);
+
+        // Localized banner formatting (English & Chinese + Unconfigured hides Retry)
+        const auto bannerEn = ui::buildCaptionErrorBannerContent(UiLang::En, sRe503);
+        EXPECT_TRUE(bannerEn.visible && bannerEn.showRetry && bannerEn.showSwitchModel);
+        EXPECT_TRUE(bannerEn.text.find("503") != std::string::npos);
+
+        const auto bannerZh = ui::buildCaptionErrorBannerContent(UiLang::ZhHans, sRe503);
+        EXPECT_TRUE(bannerZh.visible && bannerZh.showRetry && bannerZh.showSwitchModel);
+        EXPECT_TRUE(bannerZh.text.find("503") != std::string::npos);
+
+        CaptionViewSnapshot sUncfg;
+        sUncfg.errorMessage = "Need model";
+        sUncfg.errorKind = CaptionErrorKind::Unconfigured;
+        const auto bannerUncfg = ui::buildCaptionErrorBannerContent(UiLang::En, sUncfg);
+        EXPECT_TRUE(bannerUncfg.visible && !bannerUncfg.showRetry && bannerUncfg.showSwitchModel);
+
+        // 8c) Layout geometry: Clear button + single-row / two-row / locked error banner + zero overlap
+        const auto lbls = ui::buildCaptionToolbarLabels(UiLang::En, false, AudioCaptureSource::System);
+        const auto meas = ui::estimateCaptionToolbarMeasure(lbls);
+        for (float wDip : { ui::kCaptionDefaultWidthDip, ui::kCaptionMinWidthDip }) {
+            const auto chClean = ui::computeCaptionChromeLayout(wDip, ui::kCaptionDefaultHeightDip, 17, false, false, meas);
+            EXPECT_TRUE(!chClean.clearBtnDip.empty());
+            EXPECT_TRUE(chClean.meterSlotDip.right < chClean.clearBtnDip.left);
+            EXPECT_TRUE(chClean.clearBtnDip.right < chClean.sourceSystemDip.left);
+            EXPECT_EQ(chClean.feedViewportDip.top, chClean.bodyViewportDip.top);
+            EXPECT_TRUE(chClean.errorBannerDip.empty());
+
+            const float clrCx = (chClean.clearBtnDip.left + chClean.clearBtnDip.right) * 0.5f;
+            const float clrCy = (chClean.clearBtnDip.top + chClean.clearBtnDip.bottom) * 0.5f;
+            EXPECT_TRUE(ui::hitTestCaptionControls(chClean, clrCx, clrCy, false, true) == ui::CaptionControlHit::ClearTranscript);
+            EXPECT_TRUE(ui::hitTestCaptionControls(chClean, clrCx, clrCy, false, false) == ui::CaptionControlHit::None);
+            EXPECT_TRUE(ui::hitTestCaptionControls(chClean, clrCx, clrCy, true, true) != ui::CaptionControlHit::ClearTranscript);
+
+            const auto chErr = ui::computeCaptionChromeLayout(
+                wDip, ui::kCaptionDefaultHeightDip, 17, false, false, meas,
+                /*showErrorBanner=*/true, /*showErrorRetry=*/true, /*showErrorSwitchModel=*/true);
+            EXPECT_EQ(chErr.bodyViewportDip.top, chClean.bodyViewportDip.top);
+            EXPECT_TRUE(!chErr.errorBannerDip.empty());
+            EXPECT_TRUE(chErr.feedViewportDip.top > chErr.errorBannerDip.bottom);
+            EXPECT_TRUE(!chErr.errorRetryBtnDip.empty() && !chErr.errorSwitchModelBtnDip.empty() && !chErr.errorDismissBtnDip.empty());
+            EXPECT_TRUE(chErr.errorRetryBtnDip.right < chErr.errorSwitchModelBtnDip.left);
+            EXPECT_TRUE(chErr.errorBannerDip.contains(chErr.errorRetryBtnDip.left + 1.0f, chErr.errorRetryBtnDip.top + 1.0f));
+            EXPECT_TRUE(chErr.errorBannerDip.contains(chErr.errorSwitchModelBtnDip.left + 1.0f, chErr.errorSwitchModelBtnDip.top + 1.0f));
+            EXPECT_TRUE(chErr.errorBannerDip.contains(chErr.errorDismissBtnDip.left + 1.0f, chErr.errorDismissBtnDip.top + 1.0f));
+
+            // Error action buttons remain clickable even when toolbarVisible == false (Transparent mode!)
+            const float rCx = (chErr.errorRetryBtnDip.left + chErr.errorRetryBtnDip.right) * 0.5f;
+            const float rCy = (chErr.errorRetryBtnDip.top + chErr.errorRetryBtnDip.bottom) * 0.5f;
+            const float sCx = (chErr.errorSwitchModelBtnDip.left + chErr.errorSwitchModelBtnDip.right) * 0.5f;
+            const float sCy = (chErr.errorSwitchModelBtnDip.top + chErr.errorSwitchModelBtnDip.bottom) * 0.5f;
+            const float dCx = (chErr.errorDismissBtnDip.left + chErr.errorDismissBtnDip.right) * 0.5f;
+            const float dCy = (chErr.errorDismissBtnDip.top + chErr.errorDismissBtnDip.bottom) * 0.5f;
+            EXPECT_TRUE(ui::hitTestCaptionControls(chErr, rCx, rCy, false, false) == ui::CaptionControlHit::ErrorRetry);
+            EXPECT_TRUE(ui::hitTestCaptionControls(chErr, sCx, sCy, false, false) == ui::CaptionControlHit::ErrorSwitchModel);
+            EXPECT_TRUE(ui::hitTestCaptionControls(chErr, dCx, dCy, false, false) == ui::CaptionControlHit::ErrorDismiss);
+
+            // Locked mode keeps error banner visible (read-only) while hiding unclickable buttons
+            const auto chErrLocked = ui::computeCaptionChromeLayout(
+                wDip, ui::kCaptionDefaultHeightDip, 17, true, false, meas, true, true, true);
+            EXPECT_TRUE(!chErrLocked.errorBannerDip.empty());
+            EXPECT_TRUE(chErrLocked.errorRetryBtnDip.empty() && chErrLocked.errorSwitchModelBtnDip.empty() && chErrLocked.errorDismissBtnDip.empty());
+        }
+
+        // 8d) Presentation state immediately flags visual change when error appears or clears (0 Hz on duplicate)
+        ui::CaptionPresentationState errPs;
+        CaptionViewSnapshot base;
+        base.active = true;
+        base.segments.push_back(CaptionSegment{ 1, "Live line.", "", false, false, 100 });
+        errPs.resetForShow(base, false, 1000, 0);
+
+        CaptionViewSnapshot withErr = base;
+        withErr.isErrorStatus = true;
+        withErr.errorMessage = "HTTP 503: Model temporarily overloaded";
+        withErr.errorKind = CaptionErrorKind::Overloaded;
+        withErr.errorIsTranslation = true;
+        bool immErr = false;
+        EXPECT_TRUE(errPs.receiveSnapshot(withErr, &immErr) && immErr);
+        bool immDup = true;
+        EXPECT_TRUE(!errPs.receiveSnapshot(withErr, &immDup) && !immDup);
+        bool immClr = false;
+        EXPECT_TRUE(errPs.receiveSnapshot(base, &immClr) && immClr);
     }
 }

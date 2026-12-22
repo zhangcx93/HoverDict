@@ -749,6 +749,9 @@ std::vector<RealtimeSegmentAction> CaptionReconciler::sealOpenRealtimeTurn(uint6
                 seg->streaming = false;
                 if (seg->translation.empty()) seg->sameLanguage = true;
                 seg->updatedAtMs = nowMs;
+            } else if (seg->sameLanguage && seg->translation.empty()) {
+                seg->streaming = false;
+                seg->updatedAtMs = nowMs;
             } else {
                 seg->streaming = expectTranslation;
                 seg->updatedAtMs = nowMs;

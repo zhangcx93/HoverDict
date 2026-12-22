@@ -196,6 +196,7 @@ set(HOVERDICT_CORE_SHARED_SOURCES
     src/ai/model_manager.cpp
     src/ai/model_downloader.cpp
     src/app/lookup_history.cpp
+    src/app/hover_lookup_pipeline.cpp
     src/app/lookup_orchestrator.cpp
     src/app/app_services.cpp
     src/ui/dict_view_model.cpp

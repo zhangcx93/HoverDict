@@ -9,10 +9,13 @@ namespace ui {
 void CaptionPresentationState::resetForShow(const CaptionViewSnapshot& initialSnap,
                                             bool initialTransparent,
                                             uint64_t nowMs,
-                                            uint64_t holdDurationMs) {
+                                            uint64_t holdDurationMs,
+                                            bool initialAlwaysOnTop) {
     liveSnapshot = displayedSnapshot = initialSnap;
     hoverFrozen = hasPendingFrozenSnapshot = false;
     transparentMode = initialTransparent;
+    alwaysOnTop = initialAlwaysOnTop;
+    if (!transparentMode) locked = false;
     backdropMix = transparentMode ? 0.0f : 1.0f;
     pinnedToLive = true;
     scrollY = targetScrollY = minScrollY = maxScrollY = totalFeedHeightDip = 0.0f;
@@ -50,6 +53,9 @@ bool CaptionPresentationState::receiveSnapshot(const CaptionViewSnapshot& snap,
         displayedSnapshot.displayMode != snap.displayMode ||
         displayedSnapshot.isErrorStatus != snap.isErrorStatus ||
         displayedSnapshot.statusText != snap.statusText ||
+        displayedSnapshot.errorMessage != snap.errorMessage ||
+        displayedSnapshot.errorKind != snap.errorKind ||
+        displayedSnapshot.errorIsTranslation != snap.errorIsTranslation ||
         displayedSnapshot.segments.size() != snap.segments.size()) {
         chromeOrStructDiff = true;
     } else {
@@ -89,7 +95,18 @@ bool CaptionPresentationState::setHoverFreeze(bool frozen, bool& outThawedSnapsh
 bool CaptionPresentationState::setTransparent(bool transparent) {
     if (transparentMode == transparent) return false;
     transparentMode = transparent;
+    if (!transparentMode) {
+        locked = false;
+        unlockZoneHovered = unlockPillHovered = false;
+        unlockReveal = 0.0f;
+    }
     if (transparentMode && !locked && mouseInside) glassMix = 1.0f;
+    return true;
+}
+
+bool CaptionPresentationState::setAlwaysOnTop(bool onTop) {
+    if (alwaysOnTop == onTop) return false;
+    alwaysOnTop = onTop;
     return true;
 }
 

@@ -1250,6 +1250,79 @@ void testBidirectionalWordAlignments() {
                 R"({"word":"お医者","lang":"ja","phonetic":"おいしゃ","lemma":"","dict_def":"","context_meaning":"兽医","in_sentence":true,"sentence":"お[[医者]]さんが入ってきて注射だと察した猫","translation":"察觉到[[兽医]]进来了要打针的猫","highlight_in_translation":"兽医"})",
                 chatJa, chatJaRes));
             EXPECT_TRUE(chatJaRes.ok && chatJaRes.hasSentence());
+
+            // Multi-line unpunctuated Japanese tweet with parenthetical Pinyin on earlier lines (`もしかして熊猫太郎？`):
+            // LLM isolating the hovered line must NOT be falsely rejected as drifted by off-line Pinyin/Kana anchors,
+            // while a truly drifted `もしかして` sentence from elsewhere is still rejected.
+            OcrHit multiJa;
+            multiJa.found = true;
+            multiJa.fromDirectText = true;
+            multiJa.word = "も";
+            multiJa.hasSentenceContext = true;
+            multiJa.sentence =
+                "女の中国人：熊猫妹(xióng māo mèi,パンダの女の子) 男の中国人←これ見たことないもしかして熊猫太郎？";
+            multiJa.wordOffsetInSentence = multiJa.sentence.rfind("も");
+            multiJa.wordLenInSentence = 3;
+            multiJa.spatialLinesContext =
+                "男の韓国人：泡菜欧巴(pào cài ǒu bà,キムチのオッパ、キムチのイケメン)\n"
+                "女の中国人：熊猫妹(xióng māo mèi,パンダの女の子)\n"
+                "男の中国人←これ見たことない\n"
+                "[[も]]しかして熊猫太郎？";
+            AiExplainResult moshiRes;
+            EXPECT_TRUE(parseAiExplainJson(
+                R"({"word":"もしかして","lang":"ja","phonetic":"もしかして /moshikashite/","lemma":"","dict_def":"adv. 莫非，或者，说不定","context_meaning":"莫非，难道（表示某种猜测）","in_sentence":true,"sentence":"[[もしかして]]熊猫太郎？","translation":"[[莫非]]是熊猫太郎？","highlight_in_translation":"莫非"})",
+                multiJa, moshiRes));
+            EXPECT_TRUE(moshiRes.ok && moshiRes.hasSentence());
+            EXPECT_EQ(moshiRes.word, std::string("もしかして"));
+            EXPECT_EQ(moshiRes.sentence.text, std::string("もしかして熊猫太郎？"));
+            EXPECT_EQ(extractFirstHl(moshiRes.sentence), std::string("もしかして"));
+            EXPECT_EQ(moshiRes.translation.text, std::string("莫非是熊猫太郎？"));
+            EXPECT_EQ(extractFirstHl(moshiRes.translation), std::string("莫非"));
+
+            // True drift to a different `もしかして` sentence not matching hovered line neighbors (`熊猫太郎`) is still caught,
+            // and fallback highlights the expanded target word (`もしかして`) in the local sentence.
+            AiExplainResult moshiDrift;
+            EXPECT_TRUE(parseAiExplainJson(
+                R"({"word":"もしかして","lang":"ja","phonetic":"moshikashite","lemma":"","dict_def":"adv. 莫非","context_meaning":"莫非","in_sentence":true,"sentence":"[[もしかして]]今日は雨が降るのかな？","translation":"[[莫非]]今天要下雨吗？","highlight_in_translation":"莫非"})",
+                multiJa, moshiDrift));
+            EXPECT_EQ(moshiDrift.sentence.text, multiJa.sentence);
+            EXPECT_EQ(extractFirstHl(moshiDrift.sentence), std::string("もしかして"));
+            EXPECT_TRUE(moshiDrift.translation.text.empty());
+
+            // Long single-line CJK/Japanese sentence with distant Latin parenthetical (>30 chars before cursor)
+            // must pass grounding even without spatialLinesContext.
+            OcrHit longMixed;
+            longMixed.found = true;
+            longMixed.word = "試して";
+            longMixed.hasSentenceContext = true;
+            longMixed.sentence = "Protenix (open source) に基づく新しいタンパク質構造予測モデルが公開されたので早速試してみた。";
+            longMixed.wordOffsetInSentence = longMixed.sentence.find("試して");
+            longMixed.wordLenInSentence = std::string("試して").size();
+            AiExplainResult longMixedRes;
+            EXPECT_TRUE(parseAiExplainJson(
+                R"({"word":"試して","lang":"ja","phonetic":"ためして","lemma":"試す","dict_def":"v. 尝试","context_meaning":"试用","in_sentence":true,"sentence":"Protenix (open source) に基づく新しいタンパク質構造予測モデルが公開されたので早速[[試して]]みた。","translation":"基于 Protenix (open source) 的新蛋白质结构预测模型公开了，所以立刻[[试用]]了一下。","highlight_in_translation":"试用"})",
+                longMixed, longMixedRes));
+            EXPECT_TRUE(longMixedRes.ok && !longMixedRes.translation.text.empty());
+
+            // 1-word chat utterance after stripping speaker handle (`Alice: [[なんで]]？` -> `[[なんで]]？`) passes
+            OcrHit shortChatLine;
+            shortChatLine.found = true;
+            shortChatLine.fromDirectText = true;
+            shortChatLine.word = "なんで";
+            shortChatLine.hasSentenceContext = true;
+            shortChatLine.paragraphContext = "Alice: なんで？";
+            shortChatLine.hoveredLine = "Alice: なんで？";
+            shortChatLine.sentence = "Alice: なんで？";
+            shortChatLine.wordOffsetInParagraph = shortChatLine.paragraphContext.find("なんで");
+            shortChatLine.wordLenInParagraph = std::string("なんで").size();
+            shortChatLine.wordOffsetInLine = shortChatLine.wordOffsetInParagraph;
+            shortChatLine.wordLenInLine = shortChatLine.wordLenInParagraph;
+            AiExplainResult shortChatParsed;
+            EXPECT_TRUE(parseAiExplainJson(
+                R"({"word":"なんで","lang":"ja","phonetic":"なんで","lemma":"","dict_def":"adv. 为什么","context_meaning":"为什么","in_sentence":true,"sentence":"[[なんで]]？","translation":"[[为什么]]？","highlight_in_translation":"为什么"})",
+                shortChatLine, shortChatParsed));
+            EXPECT_EQ(shortChatParsed.sentence.text, std::string("なんで？"));
+            EXPECT_EQ(shortChatParsed.translation.text, std::string("为什么？"));
         }
     }
 }

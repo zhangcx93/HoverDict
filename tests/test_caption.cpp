@@ -461,11 +461,13 @@ void testLiveCaptionPipelineAndLayout() {
 
         auto lbls = ui::buildCaptionToolbarLabels(UiLang::En, false, AudioCaptureSource::System);
         auto meas = ui::estimateCaptionToolbarMeasure(lbls);
-        auto cUnlocked = ui::computeCaptionChromeLayout(680.0f, 136.0f, 17, false, false, meas);
-        auto cLocked   = ui::computeCaptionChromeLayout(680.0f, 136.0f, 17, true, false, meas);
-        // Zero vertical glyph jump invariant across locked/hovered states
+        auto cUnlocked      = ui::computeCaptionChromeLayout(680.0f, 136.0f, 17, false, false, meas, false, false, false, false);
+        auto cTransUnlocked = ui::computeCaptionChromeLayout(680.0f, 136.0f, 17, false, false, meas, false, false, false, true);
+        auto cLocked        = ui::computeCaptionChromeLayout(680.0f, 136.0f, 17, true, false, meas, false, false, false, true);
+        // Zero vertical glyph jump invariant across locked/hovered/transparent states
         EXPECT_EQ(cUnlocked.bodyViewportDip.top, cLocked.bodyViewportDip.top);
         EXPECT_EQ(cUnlocked.bodyViewportDip.left, cLocked.bodyViewportDip.left);
+        EXPECT_EQ(cUnlocked.bodyViewportDip.top, cTransUnlocked.bodyViewportDip.top);
         EXPECT_TRUE(!cUnlocked.tallFeedMode);
 
         auto cTall = ui::computeCaptionChromeLayout(680.0f, 260.0f, 17, false, true, meas);
@@ -490,16 +492,28 @@ void testLiveCaptionPipelineAndLayout() {
                                                cUnlocked.transparentBtnDip.left + 6.0f,
                                                cUnlocked.transparentBtnDip.top + 6.0f,
                                                false, true) == ui::CaptionControlHit::TransparentToggle);
-        // Left cluster: [Lock] [Transparent] [Pause] [Meter]; Right cluster: [System] [Mic] [ModeTrack] [Close]
-        EXPECT_TRUE(cUnlocked.lockBtnDip.right < cUnlocked.transparentBtnDip.left);
+        // Normal mode left cluster: [Pin (Always on Top)] [Transparent] [Pause] [Meter] (no click-through Lock)
+        EXPECT_TRUE(!cUnlocked.alwaysOnTopBtnDip.empty() && cUnlocked.lockBtnDip.empty());
+        EXPECT_TRUE(ui::hitTestCaptionControls(cUnlocked,
+                                               cUnlocked.alwaysOnTopBtnDip.left + 6.0f,
+                                               cUnlocked.alwaysOnTopBtnDip.top + 6.0f,
+                                               false, true) == ui::CaptionControlHit::AlwaysOnTopToggle);
+        EXPECT_TRUE(cUnlocked.alwaysOnTopBtnDip.right < cUnlocked.transparentBtnDip.left);
         EXPECT_TRUE(cUnlocked.transparentBtnDip.right < cUnlocked.pauseBtnDip.left);
         EXPECT_TRUE(cUnlocked.pauseBtnDip.right < cUnlocked.meterSlotDip.left);
         EXPECT_TRUE(cUnlocked.meterSlotDip.right < cUnlocked.sourceSystemDip.left);
         EXPECT_TRUE(cUnlocked.sourceSystemDip.right < cUnlocked.sourceMicDip.left);
         EXPECT_TRUE(cUnlocked.sourceMicDip.right < cUnlocked.modeTrackDip.left);
         EXPECT_TRUE(cUnlocked.modeTrackDip.right < cUnlocked.closeBtnDip.left);
+        // Transparent mode left cluster: [Lock (Click-Through)] [Transparent] (always on top by default, no Pin)
+        EXPECT_TRUE(!cTransUnlocked.lockBtnDip.empty() && cTransUnlocked.alwaysOnTopBtnDip.empty());
+        EXPECT_TRUE(ui::hitTestCaptionControls(cTransUnlocked,
+                                               cTransUnlocked.lockBtnDip.left + 6.0f,
+                                               cTransUnlocked.lockBtnDip.top + 6.0f,
+                                               false, true) == ui::CaptionControlHit::LockToggle);
+        EXPECT_TRUE(cTransUnlocked.lockBtnDip.right < cTransUnlocked.transparentBtnDip.left);
         // Locked Unlock pill anchors directly at top-left right where Lock sits above the text start
-        EXPECT_EQ(cLocked.unlockPillDip.left, cUnlocked.lockBtnDip.left);
+        EXPECT_EQ(cLocked.unlockPillDip.left, cTransUnlocked.lockBtnDip.left);
         // Ultra-narrow 360 DIP collapses System/Mic cleanly to icons with zero overlap!
         auto cNarrow = ui::computeCaptionChromeLayout(360.0f, 120.0f, 17, false, false, meas);
         EXPECT_TRUE(cNarrow.compactSourceIcons);
@@ -596,6 +610,7 @@ void testLiveCaptionPipelineAndLayout() {
         c1.captionWidth = 820;
         c1.captionHeight = 180;
         c1.captionTransparent = true;
+        c1.captionAlwaysOnTop = true;
         c1.captionTransFontColor = "yellow";
         c1.captionTransBgStyle = "pill";
         c1.ai.activeSpeechModelId = "qwen3-asr-1.7b-q8_0";
@@ -612,6 +627,7 @@ void testLiveCaptionPipelineAndLayout() {
         EXPECT_EQ(c2.captionWidth, 820);
         EXPECT_EQ(c2.captionHeight, 180);
         EXPECT_EQ(c2.captionTransparent, true);
+        EXPECT_EQ(c2.captionAlwaysOnTop, true);
         EXPECT_EQ(c2.captionTransFontColor, std::string("yellow"));
         EXPECT_EQ(c2.captionTransBgStyle, std::string("pill"));
         EXPECT_EQ(c2.ai.activeSpeechModelId, std::string("qwen3-asr-1.7b-q8_0"));
@@ -1845,6 +1861,259 @@ void testLiveCaptionPipelineAndLayout() {
             std::vector<int16_t> sil40((kCaptionSampleRate * 40) / 1000, 0);
             mpWin.feedPcm16(sil40.data(), sil40.size());
             EXPECT_TRUE(!mpWin.hasPendingWork());
+        }
+
+        // I) Dual-language (`Bilingual`) same-language stability (zero thin/thick blinking, zero translation actions)
+        //    and 0ms instant resumption on language switch or mid-sentence code-switch across all target languages
+        {
+            // 1. Target-language script & lexical detection across Chinese (Hans/Hant), English, and Latin languages
+            EXPECT_TRUE(captionTextAlreadyPureTargetLang("Hello everyone, let's check how this works.", "English"));
+            EXPECT_TRUE(captionTextAlreadyPureTargetLang("Thank you!", "English"));
+            EXPECT_TRUE(!captionTextAlreadyPureTargetLang("Hola amigos, vamos a ver esto.", "English"));
+            EXPECT_TRUE(!captionTextAlreadyPureTargetLang("Bonjour tout le monde, comment allez-vous?", "English"));
+            EXPECT_TRUE(!captionTextAlreadyPureTargetLang("Hallo zusammen, wir schauen uns das heute an.", "English"));
+            EXPECT_TRUE(!captionTextAlreadyPureTargetLang("Hello amigos, vamos a ver this.", "English"));
+            EXPECT_TRUE(captionTextAlreadyPureTargetLang("\xC2\xBF""C\xC3\xB3mo est\xC3\xA1n todos hoy?", "Spanish"));
+            EXPECT_TRUE(captionTextAlreadyPureTargetLang("Bonjour \xC3\xA0 tous, c'est tr\xC3\xA8s bien.", "French"));
+            EXPECT_TRUE(captionTextAlreadyPureTargetLang("Wir m\xC3\xBCssen das heute f\xC3\xBCr alle pr\xC3\xBC" "fen.", "German"));
+            EXPECT_TRUE(captionTextAlreadyPureTargetLang("Merhaba arkada\xC5\x9Flar, bug\xC3\xBCn \xC3\xA7ok g\xC3\xBCzel.", "Turkish"));
+            // Traditional Chinese target skips Traditional text, but translates Simplified text ("这/们/个")
+            EXPECT_TRUE(captionTextAlreadyPureTargetLang("\xE4\xBB\x8A\xE5\xA4\xA9\xE5\xA4\xA9\xE6\xB0\xA3\xE7\x9C\x9F\xE4\xB8\x8D\xE9\x8C\xAF\xE3\x80\x82", "Traditional Chinese"));
+            EXPECT_TRUE(!captionTextAlreadyPureTargetLang("\xE4\xBB\x8A\xE5\xA4\xA9\xE6\x88\x91\xE4\xBB\xAC\xE7\x94\xA8\xE8\xBF\x99\xE4\xB8\xAA\xE6\xB5\x8B\xE8\xAF\x95\xE3\x80\x82", "Traditional Chinese"));
+
+            // 2. Bilingual same-language turn streaming (Chinese & English): `origIsPrimary` stays TRUE (thick font)
+            //    on EVERY interim, pause, and final frame with ZERO translation actions, then resumes INSTANTLY
+            //    when the speaker switches to a foreign language or code-switches mid-sentence!
+            {
+                CaptionReconciler biRec;
+                bool streamSame = false;
+                std::vector<RealtimeSegmentAction> acts;
+
+                auto stepFrame = [&](uint64_t turnId, const std::string& text, const std::string& langCode,
+                                     bool isFinal, bool paused, uint64_t tsMs, const std::string& targetLang) {
+                    const bool isSame = evaluateCaptionTurnSameLanguage(langCode, targetLang, text, isFinal, streamSame);
+                    CaptionTurnUpdate u;
+                    u.turnId = turnId;
+                    if (isFinal) u.stablePrefix = text;
+                    u.fullText = text;
+                    u.isFinal = isFinal;
+                    u.atomicTurnRow = true;
+                    u.detectedLanguageCode = langCode;
+                    u.speakerPaused = paused;
+                    biRec.applyTurnUpdate(u, tsMs, /*expectTranslation=*/!isSame, acts, {}, /*confirmedSameLanguage=*/isSame);
+                    return isSame;
+                };
+
+                // Turn 1: Chinese speech while target is Simplified Chinese (even with empty interim languageCode!)
+                EXPECT_TRUE(stepFrame(1, "\xE4\xBB\x8A\xE5\xA4\xA9", "", false, false, 1000, "Simplified Chinese"));
+                EXPECT_TRUE(acts.empty());
+                EXPECT_TRUE(biRec.segments().back().sameLanguage);
+                EXPECT_TRUE(ui::resolveCaptionSegmentDisplayLines(
+                    CaptionDisplayMode::Bilingual, biRec.segments().back(), biRec.segments().back().original, "").origIsPrimary);
+
+                EXPECT_TRUE(stepFrame(1, "\xE4\xBB\x8A\xE5\xA4\xA9\xE6\x88\x91\xE4\xBB\xAC\xE6\xB5\x8B\xE8\xAF\x95", "", false, true, 1300, "Simplified Chinese"));
+                EXPECT_TRUE(acts.empty());
+                EXPECT_TRUE(biRec.segments().back().sameLanguage);
+                EXPECT_TRUE(ui::resolveCaptionSegmentDisplayLines(
+                    CaptionDisplayMode::Bilingual, biRec.segments().back(), biRec.segments().back().original, "").origIsPrimary);
+
+                EXPECT_TRUE(stepFrame(1, "\xE4\xBB\x8A\xE5\xA4\xA9\xE6\x88\x91\xE4\xBB\xAC\xE6\xB5\x8B\xE8\xAF\x95\xE5\xAE\x9E\xE6\x97\xB6\xE5\xAD\x97\xE5\xB9\x95\xE3\x80\x82", "zh", true, false, 1600, "Simplified Chinese"));
+                EXPECT_TRUE(acts.empty());
+                EXPECT_TRUE(biRec.segments().back().sameLanguage && !biRec.segments().back().streaming);
+                EXPECT_TRUE(ui::resolveCaptionSegmentDisplayLines(
+                    CaptionDisplayMode::Bilingual, biRec.segments().back(), biRec.segments().back().original, "").origIsPrimary);
+
+                // Turn 2: Speaker switches to English -> MUST resume translation INSTANTLY on Frame 1!
+                EXPECT_TRUE(!stepFrame(2, "Now let's switch", "", false, false, 2000, "Simplified Chinese"));
+                EXPECT_EQ(acts.size(), static_cast<size_t>(1));
+                EXPECT_TRUE(!acts[0].cancelOnly && !biRec.segments().back().sameLanguage);
+                EXPECT_TRUE(!ui::resolveCaptionSegmentDisplayLines(
+                    CaptionDisplayMode::Bilingual, biRec.segments().back(), biRec.segments().back().original, "").origIsPrimary);
+                EXPECT_TRUE(!stepFrame(2, "Now let's switch to English.", "en", true, false, 2500, "Simplified Chinese"));
+                EXPECT_EQ(acts.size(), static_cast<size_t>(1));
+                EXPECT_TRUE(acts[0].isFinal && !acts[0].cancelOnly);
+
+                // Turn 3: Mid-sentence code-switch ("这个" -> "这个 feature in Python is awesome")
+                //         Frame 1 is same-language (0 actions); Frame 2 immediately clears sameLanguage & sets forceSpeculative!
+                EXPECT_TRUE(stepFrame(3, "\xE8\xBF\x99\xE4\xB8\xAA", "", false, false, 3000, "Simplified Chinese"));
+                EXPECT_TRUE(acts.empty() && biRec.segments().back().sameLanguage);
+                EXPECT_TRUE(!stepFrame(3, "\xE8\xBF\x99\xE4\xB8\xAA feature in Python is awesome", "", false, false, 3300, "Simplified Chinese"));
+                EXPECT_EQ(acts.size(), static_cast<size_t>(1));
+                EXPECT_TRUE(!acts[0].cancelOnly && acts[0].forceSpeculative && !biRec.segments().back().sameLanguage);
+
+                // English target continuity across a short 2-word noun turn ("Neural architecture.") + instant Spanish switch ("Hola")
+                bool enStreamSame = false;
+                EXPECT_TRUE(evaluateCaptionTurnSameLanguage("", "English", "Welcome back to the live session.", true, enStreamSame));
+                EXPECT_TRUE(enStreamSame);
+                EXPECT_TRUE(evaluateCaptionTurnSameLanguage("", "English", "Neural", false, enStreamSame));
+                EXPECT_TRUE(evaluateCaptionTurnSameLanguage("", "English", "Neural architecture.", true, enStreamSame));
+                EXPECT_TRUE(enStreamSame);
+                // Instant break on Spanish / Chinese / API-tagged Japanese!
+                EXPECT_TRUE(!evaluateCaptionTurnSameLanguage("", "English", "Hola", false, enStreamSame));
+                EXPECT_TRUE(!enStreamSame);
+                enStreamSame = true;
+                EXPECT_TRUE(!evaluateCaptionTurnSameLanguage("ja", "Simplified Chinese", "\xE5\x85\x88\xE7\x94\x9F", false, enStreamSame));
+                EXPECT_TRUE(!enStreamSame);
+
+                // 3. Same-language pause-split fragment continuation & multi-sentence splitting without Stage-2 LLM:
+                //    ("您将对我下达" -> "确保这一议题" -> "得到通过。我要黑幕，我要举报。可是我跟谁举报？")
+                CaptionReconciler pauseRec;
+                bool zhSame = false;
+                auto feedZhTurn = [&](uint64_t tid, const std::string& txt, bool fin, uint64_t ts, const std::string& lang = "zh") {
+                    const bool s = evaluateCaptionTurnSameLanguage(lang, "Simplified Chinese", txt, fin, zhSame);
+                    CaptionTurnUpdate u;
+                    u.turnId = tid;
+                    if (fin) u.stablePrefix = txt;
+                    u.fullText = txt;
+                    u.isFinal = fin;
+                    u.atomicTurnRow = true;
+                    u.detectedLanguageCode = lang;
+                    pauseRec.applyTurnUpdate(u, ts, !s, acts, {}, s);
+                    return s;
+                };
+
+                // Turn 1: Unpunctuated mid-sentence fragment
+                EXPECT_TRUE(feedZhTurn(10, "\xE6\x82\xA8\xE5\xB0\x86\xE5\xAF\xB9\xE6\x88\x91\xE4\xB8\x8B\xE8\xBE\xBE", true, 1000));
+                EXPECT_TRUE(acts.empty() && pauseRec.segments().size() == 1u);
+                const uint64_t mergedRowId = pauseRec.segments()[0].id;
+
+                // Exact reconnect replay within 2.5s must dedup (NOT double onto `mergedRowId`!)
+                EXPECT_TRUE(feedZhTurn(11, "\xE6\x82\xA8\xE5\xB0\x86\xE5\xAF\xB9\xE6\x88\x91\xE4\xB8\x8B\xE8\xBE\xBE", true, 1300));
+                EXPECT_EQ(pauseRec.segments().size(), static_cast<size_t>(1));
+                EXPECT_EQ(pauseRec.segments()[0].original, std::string("\xE6\x82\xA8\xE5\xB0\x86\xE5\xAF\xB9\xE6\x88\x91\xE4\xB8\x8B\xE8\xBE\xBE"));
+
+                // Turn 2: Second unpunctuated fragment 800ms later extends `mergedRowId` in-place!
+                EXPECT_TRUE(feedZhTurn(12, "\xE7\xA1\xAE\xE4\xBF\x9D\xE8\xBF\x99\xE4\xB8\x80\xE8\xAE\xAE\xE9\xA2\x98", false, 1800));
+                EXPECT_TRUE(acts.empty() && pauseRec.segments().size() == 1u);
+                EXPECT_EQ(pauseRec.segments()[0].id, mergedRowId);
+                // Empty retraction restores prior finalized prefix intact without losing `mergedRowId`
+                CaptionTurnUpdate emptyFin{ 12, "", "", true, false, "", true, "zh" };
+                pauseRec.applyTurnUpdate(emptyFin, 1900, false, acts, {}, true);
+                EXPECT_EQ(pauseRec.segments()[0].original, std::string("\xE6\x82\xA8\xE5\xB0\x86\xE5\xAF\xB9\xE6\x88\x91\xE4\xB8\x8B\xE8\xBE\xBE"));
+                EXPECT_TRUE(!pauseRec.segments()[0].streaming);
+
+                EXPECT_TRUE(feedZhTurn(13, "\xE7\xA1\xAE\xE4\xBF\x9D\xE8\xBF\x99\xE4\xB8\x80\xE8\xAE\xAE\xE9\xA2\x98", true, 2100));
+                EXPECT_EQ(pauseRec.segments().size(), static_cast<size_t>(1));
+                EXPECT_EQ(pauseRec.segments()[0].id, mergedRowId);
+                EXPECT_EQ(pauseRec.segments()[0].original,
+                          std::string("\xE6\x82\xA8\xE5\xB0\x86\xE5\xAF\xB9\xE6\x88\x91\xE4\xB8\x8B\xE8\xBE\xBE\xE7\xA1\xAE\xE4\xBF\x9D\xE8\xBF\x99\xE4\xB8\x80\xE8\xAE\xAE\xE9\xA2\x98"));
+
+                // Turn 3: Completing clause + two more complete sentences splits cleanly into 3 rows!
+                EXPECT_TRUE(feedZhTurn(14,
+                    "\xE5\xBE\x97\xE5\x88\xB0\xE9\x80\x9A\xE8\xBF\x87\xE3\x80\x82"
+                    "\xE6\x88\x91\xE8\xA6\x81\xE4\xB8\xBE\xE6\x8A\xA5\xE5\xA5\xB3\xE7\x9A\x87\xE9\x99\x9B\xE4\xB8\x8B\xE3\x80\x82"
+                    "\xE5\x8F\xAF\xE6\x98\xAF\xE6\x88\x91\xE8\xB7\x9F\xE8\xB0\x81\xE4\xB8\xBE\xE6\x8A\xA5\xEF\xBC\x9F",
+                    true, 2800));
+                EXPECT_TRUE(acts.empty());
+                EXPECT_EQ(pauseRec.segments().size(), static_cast<size_t>(3));
+                EXPECT_EQ(pauseRec.segments()[0].id, mergedRowId);
+                EXPECT_EQ(pauseRec.segments()[0].original,
+                          std::string("\xE6\x82\xA8\xE5\xB0\x86\xE5\xAF\xB9\xE6\x88\x91\xE4\xB8\x8B\xE8\xBE\xBE\xE7\xA1\xAE\xE4\xBF\x9D\xE8\xBF\x99\xE4\xB8\x80\xE8\xAE\xAE\xE9\xA2\x98\xE5\xBE\x97\xE5\x88\xB0\xE9\x80\x9A\xE8\xBF\x87\xE3\x80\x82"));
+                EXPECT_EQ(pauseRec.segments()[1].original,
+                          std::string("\xE6\x88\x91\xE8\xA6\x81\xE4\xB8\xBE\xE6\x8A\xA5\xE5\xA5\xB3\xE7\x9A\x87\xE9\x99\x9B\xE4\xB8\x8B\xE3\x80\x82"));
+                EXPECT_EQ(pauseRec.segments()[2].original,
+                          std::string("\xE5\x8F\xAF\xE6\x98\xAF\xE6\x88\x91\xE8\xB7\x9F\xE8\xB0\x81\xE4\xB8\xBE\xE6\x8A\xA5\xEF\xBC\x9F"));
+
+                // Turn 4: Unpunctuated Chinese row followed by English turn MUST NOT merge; English translates immediately!
+                EXPECT_TRUE(feedZhTurn(15, "\xE6\x8E\xA5\xE4\xB8\x8B\xE6\x9D\xA5\xE7\x9C\x8B", true, 3200));
+                EXPECT_EQ(pauseRec.segments().size(), static_cast<size_t>(4));
+                EXPECT_TRUE(!feedZhTurn(16, "Switching to English immediately.", true, 3600, "en"));
+                EXPECT_EQ(pauseRec.segments().size(), static_cast<size_t>(5));
+                EXPECT_EQ(acts.size(), static_cast<size_t>(1));
+                EXPECT_TRUE(acts[0].isFinal && !acts[0].cancelOnly);
+
+                // 4. Unaccented short conversational Español ("Vale", "Bueno") breaks English/Chinese streamSameLang at 0ms
+                bool mixSame = true;
+                EXPECT_TRUE(!evaluateCaptionTurnSameLanguage("", "Simplified Chinese", "Vale", false, mixSame));
+                EXPECT_TRUE(!mixSame);
+                mixSame = true;
+                EXPECT_TRUE(!evaluateCaptionTurnSameLanguage("", "English", "Vale", false, mixSame));
+                EXPECT_TRUE(!mixSame);
+                mixSame = true;
+                EXPECT_TRUE(!evaluateCaptionTurnSameLanguage("", "English", "Bueno", false, mixSame));
+                EXPECT_TRUE(!mixSame);
+            }
+
+            // 5. WebRTC AGC2-inspired `AdaptiveSpeechLeveler16k`:
+            //    - Tames loud -13 dBFS close-mic studio Chinese narrator without clipping,
+            //    - Re-locks within ~120ms onto a -45 dBFS distant Español speaker (30 dB quieter!) lifting > 7x,
+            //    - Ducks back in < 20ms with ZERO digital clipping when the loud narrator interrupts,
+            //    - Never pumps digital silence, faint hiss, or 50 Hz mains hum!
+            {
+                AdaptiveSpeechLeveler16k agc;
+
+                // a) Digital silence & 50 Hz mains hum MUST NOT pump gain above ~1.0x
+                std::vector<int16_t> sil500((kCaptionSampleRate * 500) / 1000, 0);
+                const auto stSil = agc.processInPlace(sil500.data(), sil500.size());
+                EXPECT_EQ(stSil.leveledPeak, 0);
+                EXPECT_EQ(stSil.voiceRatio, 0.0f);
+
+                std::vector<int16_t> hum500((kCaptionSampleRate * 500) / 1000);
+                for (size_t i = 0; i < hum500.size(); ++i) {
+                    const float t = static_cast<float>(i) / static_cast<float>(kCaptionSampleRate);
+                    hum500[i] = static_cast<int16_t>(std::sin(2.0f * 3.14159265f * 50.0f * t) * 700.0f);
+                }
+                const auto stHum = agc.processInPlace(hum500.data(), hum500.size());
+                EXPECT_EQ(stHum.voiceRatio, 0.0f);
+                EXPECT_TRUE(stHum.appliedGain <= 1.05f);
+
+                // b) Loud close-mic Chinese narrator (-14 dBFS, amp 0.50 -> 2-formant raw RMS ~0.195)
+                auto loudNarrator = makeSineSpeechPcm16(800, 0.50f);
+                const auto stLoud1 = agc.processInPlace(loudNarrator.data(), loudNarrator.size());
+                EXPECT_TRUE(stLoud1.voiceRatio >= 0.8f);
+                EXPECT_TRUE(stLoud1.leveledRms >= 0.10f && stLoud1.leveledRms <= 0.20f);
+                EXPECT_TRUE(stLoud1.leveledPeak < 30500);
+
+                // c) Hard cut / 40ms micro-gap into quiet -50 dBFS distant Español (amp 0.008 -> raw RMS ~0.0031, 36 dB quieter!)
+                std::vector<int16_t> microGap((kCaptionSampleRate * 40) / 1000, 12);
+                agc.processInPlace(microGap.data(), microGap.size());
+
+                auto quietEs1 = makeSineSpeechPcm16(180, 0.008f);
+                agc.processInPlace(quietEs1.data(), quietEs1.size()); // 180ms fast re-lock window
+                auto quietEs2 = makeSineSpeechPcm16(500, 0.008f);
+                const auto stEs = agc.processInPlace(quietEs2.data(), quietEs2.size());
+                EXPECT_TRUE(stEs.voiceRatio >= 0.8f);
+                // Lifted from ~0.0031 (-50 dBFS) up into >= 0.042 (-27..-20 dBFS) -> > 13x (+22 dB) gain!
+                EXPECT_TRUE(stEs.leveledRms > stEs.rawRms * 12.0f);
+                EXPECT_TRUE(stEs.leveledRms >= 0.042f && stEs.leveledRms <= 0.14f);
+
+                // d) Loud close-mic narrator suddenly bursts back in at amp 0.42 (-7.5 dBFS peak) while gain was ~11x:
+                //    lookahead peak ducking + soft-knee tanh limiter MUST prevent clipping on sample 0!
+                auto suddenLoud = makeSineSpeechPcm16(300, 0.42f);
+                const auto stBurst = agc.processInPlace(suddenLoud.data(), suddenLoud.size());
+                EXPECT_TRUE(stBurst.leveledPeak < 32700);
+                EXPECT_TRUE(stBurst.appliedGain < 1.1f);
+
+                // e) Post-pause readiness: after a 600ms silent pause following loud narration, gain MUST return
+                //    to >= 1.0x (never stay at 0.68x attenuating the first syllable of the next quiet speaker!),
+                //    and lookahead pre-onset lock MUST boost the very first 100ms chunk of a quiet speaker!
+                std::vector<int16_t> pause600((kCaptionSampleRate * 600) / 1000, 0);
+                const auto stPause = agc.processInPlace(pause600.data(), pause600.size());
+                EXPECT_TRUE(stPause.appliedGain >= 0.99f && stPause.appliedGain <= 1.05f);
+                auto firstQuietOnset = makeSineSpeechPcm16(100, 0.015f);
+                const auto stOnset = agc.processInPlace(firstQuietOnset.data(), firstQuietOnset.size());
+                EXPECT_TRUE(stOnset.leveledRms > stOnset.rawRms * 2.5f);
+
+                // f) Converged-interim FINAL stabilization:
+                //    - Restores collapsed interior CJK syllables ("西班牙" -> "西卖") across space variations,
+                //    - Blocks cross-script FINAL translation hallucinations ("在巴塞罗那..." -> "Venga, en Barcelona..."),
+                //    - Preserves legitimate equal-length & expanding FINAL idiom fixes ("而如蓦然间" -> "耳濡目染间").
+                EXPECT_EQ(stabilizeFinalAgainstConvergedInterim(
+                              "\xE6\x88\x91\xE6\x9D\xA5\xE8\xA5\xBF\xE7\x8F\xAD\xE7\x89\x99 26 \xE5\xB9\xB4\xE4\xBA\x86, \xE6\x88\x91\xE5\xB1\x9E\xE4\xB8\x80\xE7\x82\xB9\xE4\xBA\x94\xE4\xBB\xA3\xE5\x8D\x8E\xE4\xBE\xA8\xE3\x80\x82",
+                              "\xE6\x88\x91\xE6\x9D\xA5\xE8\xA5\xBF\xE5\x8D\x96" "26\xE5\xB9\xB4\xE4\xBA\x86, \xE6\x88\x91\xE7\xAE\x97\xE4\xB8\x80\xE7\x82\xB9\xE4\xBA\x94\xE4\xBB\xA3\xE5\x8D\x8E\xE4\xBE\xA8\xE3\x80\x82",
+                              18u),
+                          std::string("\xE6\x88\x91\xE6\x9D\xA5\xE8\xA5\xBF\xE7\x8F\xAD\xE7\x89\x99" "26\xE5\xB9\xB4\xE4\xBA\x86, \xE6\x88\x91\xE7\xAE\x97\xE4\xB8\x80\xE7\x82\xB9\xE4\xBA\x94\xE4\xBB\xA3\xE5\x8D\x8E\xE4\xBE\xA8\xE3\x80\x82"));
+                EXPECT_EQ(stabilizeFinalAgainstConvergedInterim(
+                              "\xE5\x9C\xA8\xE5\xB7\xB4\xE5\xA1\x9E\xE7\xBD\x97\xE9\x82\xA3\xE8\xA1\x97\xE5\xA4\xB4\xE7\x9A\x84\xE8\xBF\x99\xE9\x97\xB4\xE8\x8F\x9C\xE5\xB8\x82\xE5\x9C\xBA\xE9\x87\x8C\xE3\x80\x82",
+                              "Venga, en Barcelona calle de esta en el mercado.",
+                              10u),
+                          std::string("\xE5\x9C\xA8\xE5\xB7\xB4\xE5\xA1\x9E\xE7\xBD\x97\xE9\x82\xA3\xE8\xA1\x97\xE5\xA4\xB4\xE7\x9A\x84\xE8\xBF\x99\xE9\x97\xB4\xE8\x8F\x9C\xE5\xB8\x82\xE5\x9C\xBA\xE9\x87\x8C\xE3\x80\x82"));
+                EXPECT_EQ(stabilizeFinalAgainstConvergedInterim(
+                              "\xE8\x80\x8C\xE5\xA6\x82\xE8\x93\xA6\xE7\x84\xB6\xE9\x97\xB4, \xE8\x87\xAA\xE5\xB7\xB1\xE4\xB9\x9F\xE6\xB8\x90\xE6\xB8\x90\xE6\x8B\xBF\xE8\xB5\xB7\xE4\xBA\x86\xE9\x94\x85\xE9\x93\xB2\xE3\x80\x82",
+                              "\xE8\x80\xB3\xE6\xBF\xA1\xE7\x9B\xAE\xE6\x9F\x93\xE9\x97\xB4, \xE8\x87\xAA\xE5\xB7\xB1\xE4\xB9\x9F\xE6\xB8\x90\xE6\xB8\x90\xE6\x8B\xBF\xE8\xB5\xB7\xE4\xBA\x86\xE9\x94\x85\xE9\x93\xB2\xE3\x80\x82",
+                              12u),
+                          std::string("\xE8\x80\xB3\xE6\xBF\xA1\xE7\x9B\xAE\xE6\x9F\x93\xE9\x97\xB4, \xE8\x87\xAA\xE5\xB7\xB1\xE4\xB9\x9F\xE6\xB8\x90\xE6\xB8\x90\xE6\x8B\xBF\xE8\xB5\xB7\xE4\xBA\x86\xE9\x94\x85\xE9\x93\xB2\xE3\x80\x82"));
+            }
         }
     }
 }

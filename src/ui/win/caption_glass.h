@@ -14,6 +14,7 @@ void drawLockPadlockIcon(ID2D1RenderTarget* rt, float cx, float cy, bool locked,
 void drawThreeBarAudioMeter(ID2D1RenderTarget* rt, float leftX, float midY, float level,
                             bool paused, ID2D1Brush* activeBr, ID2D1Brush* dimBr);
 void drawTransparentToggleIcon(ID2D1RenderTarget* rt, float cx, float cy, bool transparentActive, ID2D1Brush* br);
+void drawClearTrashIcon(ID2D1RenderTarget* rt, float cx, float cy, ID2D1Brush* br);
 
 // Optical Liquid Frosted Glass material & cached vector-icon renderer for CaptionWindow.
 // Caches all gradient stop collections, linear gradient brushes, seamless frost micro-grain bitmap
@@ -30,6 +31,8 @@ public:
                          float cx, float cy, ID2D1Brush* br);
     void drawMicIcon(ID2D1RenderTarget* rt, ID2D1Factory* factory,
                      float cx, float cy, ID2D1Brush* br);
+    void drawPinIcon(ID2D1RenderTarget* rt, ID2D1Factory* factory,
+                     float cx, float cy, bool pinned, ID2D1Brush* br);
 
     void drawFrostedGlassPane(ID2D1RenderTarget* rt,
                               const D2D1_ROUNDED_RECT& cardRR,
@@ -62,6 +65,8 @@ private:
     Microsoft::WRL::ComPtr<ID2D1PathGeometry> speakerConeGeom_;
     Microsoft::WRL::ComPtr<ID2D1PathGeometry> speakerWavesGeom_;
     Microsoft::WRL::ComPtr<ID2D1PathGeometry> micArcGeom_;
+    Microsoft::WRL::ComPtr<ID2D1PathGeometry> pinBodyGeom_;
+    Microsoft::WRL::ComPtr<ID2D1StrokeStyle> roundStroke_;
 
     ID2D1RenderTarget* cachedRt_ = nullptr;
     Microsoft::WRL::ComPtr<ID2D1BitmapBrush> grainBrush_;

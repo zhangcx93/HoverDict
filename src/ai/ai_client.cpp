@@ -277,23 +277,8 @@ bool shouldAttachVisionForCloudLookup(const OcrHit& hit,
             return true;
         }
     }
-    if (hit.hasUninstalledRequestedScript) {
-        bool confidentInstalledProse = false;
-        if (sentSc.kana >= 2 || sentSc.hangul >= 2) {
-            confidentInstalledProse = true;
-        } else if (sentSc.cjk >= 10 && wordCps >= 2 &&
-                   hit.lineSubstantiveWords >= 4 &&
-                   hit.lineKnownWords * 5 >= hit.lineSubstantiveWords * 4) {
-            confidentInstalledProse = true;
-        } else if (sentSc.cjk == 0 && !hit.lineWords.empty()) {
-            int groundedLatinWords = 0;
-            for (const auto& lw : hit.lineWords) {
-                std::string cl = cleanLookupToken(lw.text);
-                if (countUtf8Codepoints(cl) >= 4 && !looksLikeMojibakeToken(lw.text)) ++groundedLatinWords;
-            }
-            confidentInstalledProse = (groundedLatinWords >= 3);
-        }
-        if (!confidentInstalledProse) return true;
+    if (hit.hasUninstalledRequestedScript && !isConfidentInstalledScriptProse(hit)) {
+        return true;
     }
     return false;
 }
@@ -819,12 +804,12 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
                     const bool hasMultiLine = (markedBlock.find('\n') != std::string::npos);
                     if (ocrHit.fromDirectText) {
                         userPrompt += hasMultiLine
-                            ? "\nExact multi-line text around cursor (join ALL wrapped continuation lines of the single sentence containing `[[...]]` through its grammatical end; strip headers, @handles, timestamps, UI/translation links, and leading chat speaker handles):\n"
+                            ? "\nExact multi-line text around cursor (join ALL wrapped `[above]`/`[below]` lines of the single complete sentence containing `[[...]]` from grammatical start to end; strip other sentences, headers, @handles, timestamps, UI/translation links, and leading chat speaker handles):\n"
                             : "\nExact selectable text excerpt (strip any attached headers, @handles, timestamps, UI chrome, or unrelated fragments to isolate ONLY the single true sentence):\n";
                     } else if (ocrHasSafeSentence) {
                         userPrompt += hasSpatialTags
-                            ? "\nSpatial OCR lines around cursor (`[CUR]` marks hovered line and `[[...]]` marks hovered word; join wrapped continuation lines of the `[CUR]` sentence and discard headings, @handles, timestamps, UI links/counts, and speaker handles):\n"
-                            : "\nMulti-line OCR excerpt (isolate ONLY the single grammatically complete sentence containing `[[...]]`, discarding headings, @handles, timestamps, UI links/counts, and unrelated fragments):\n";
+                            ? "\nSpatial OCR lines around cursor (`[CUR]` marks hovered line and `[[...]]` marks hovered word; join wrapped `[above]`/`[below]` lines of that single complete sentence from grammatical start to end, and discard other sentences, headings, @handles, timestamps, UI links/counts, and speaker handles):\n"
+                            : "\nMulti-line OCR excerpt (isolate ONLY the single grammatically complete sentence containing `[[...]]`, discarding other sentences, headings, @handles, timestamps, UI links/counts, and unrelated fragments):\n";
                     } else {
                         userPrompt += "\nSpatial OCR lines around cursor (short or unpunctuated capture — judge from `[CUR]`, layout tags, and Screen context whether this is a real sentence/utterance -> `in_sentence=true`, or a standalone UI control/heading -> `in_sentence=false`):\n";
                     }
@@ -910,11 +895,19 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
             res.hasLlmAlignments = false;
         } else if (!res.sentence.text.empty()) {
             // If a model echoed untranslated source text or leaked code-switched source script/grammar into `translation`,
-            // clear the polluted translation so the focused text-only MT pass below produces a pure translation.
+            // attempt a focused text-only MT recovery pass, while keeping any non-echo target-script translation as fail-safe backup.
+            HighlightedText backupTrans;
+            std::vector<WordAlignment> backupAligns;
+            bool backupHasLlmAlign = false;
             if (!res.translation.text.empty() &&
                 (translationHasUntranslatedSourceLeak(res.sentence.text, res.translation.text, targetLang) ||
                  looksLikeIncompleteSentenceTranslation(res.sentence.text, res.translation.text, !res.translation.highlights.empty()))) {
                 logInfo("Detected leaked or incomplete source translation; running clean MT recovery pass");
+                if (!isTranslationRawSourceEcho(res.sentence.text, res.translation.text, targetLang)) {
+                    backupTrans = std::move(res.translation);
+                    backupAligns = std::move(res.alignments);
+                    backupHasLlmAlign = res.hasLlmAlignments;
+                }
                 res.translation = HighlightedText{};
                 res.alignments.clear();
                 res.hasLlmAlignments = false;
@@ -968,6 +961,11 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
                         res.sentence.text;
                     (void)tryRecoverMt(plainPrompt);
                 }
+            }
+            if (res.translation.text.empty() && !backupTrans.text.empty()) {
+                res.translation = std::move(backupTrans);
+                res.alignments = std::move(backupAligns);
+                res.hasLlmAlignments = backupHasLlmAlign;
             }
         }
     }

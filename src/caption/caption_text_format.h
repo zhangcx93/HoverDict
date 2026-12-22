@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <string>
 
 namespace hoverdict {
@@ -14,5 +15,13 @@ std::string normalizeCaptionRichText(const std::string& raw, bool streamingParti
 // Applies boundary-safe glossary `(ASR:wrong)` homophone repairs (`canonical(ASR:wrong1/wrong2)=trans`)
 // to source transcripts so OriginalOnly, native-same-lang, and single-line translations show clean terms.
 std::string applyGlossaryAsrTrapRepairs(const std::string& text, const std::string& glossary);
+
+// Protects multi-frame-converged streaming ASR text against two known `gemini-transcribe-live-1` FINAL regressions:
+// 1) Cross-script unsolicited translation on FINAL (e.g. 12 frames of pure CJK overwritten by broken Spanish);
+// 2) Anchored interior CJK syllable collapse on FINAL (e.g. "我来西班牙 26 年了" -> "我来西卖26年了"),
+//    while preserving all equal-length or expanding FINAL refinements ("而如蓦然间" -> "耳濡目染间", "+儿").
+std::string stabilizeFinalAgainstConvergedInterim(const std::string& settledInterim,
+                                                  const std::string& finalText,
+                                                  uint32_t interimFrames);
 
 } // namespace hoverdict

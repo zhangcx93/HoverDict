@@ -25,4 +25,17 @@ bool captionVerifiedApiSameLanguage(const std::string& inLang,
                                     const std::string& targetLanguage,
                                     const std::string& text);
 
+// Returns true when `text` is script-plausible in `targetLanguage` with zero foreign-language veto markers.
+bool captionTextCanBeUnmarkedSameLanguage(const std::string& text,
+                                          const std::string& targetLanguage);
+
+// Evaluates whether an incoming ASR turn update is in `targetLanguage` (so Stage-2 translation is skipped
+// completely and `sameLanguage = true` stays steady with zero thin/thick font blinking), updating
+// `ioStreamSameLang` in-place and dropping to `false` the instant the transcribed language changes or code-switches.
+bool evaluateCaptionTurnSameLanguage(const std::string& detectedLanguageCode,
+                                     const std::string& targetLanguage,
+                                     const std::string& text,
+                                     bool isFinal,
+                                     bool& ioStreamSameLang);
+
 } // namespace hoverdict

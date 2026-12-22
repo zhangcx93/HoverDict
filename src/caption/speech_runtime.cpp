@@ -15,18 +15,26 @@ namespace hoverdict {
 bool isAudioCapableOmniModelName(const std::string& modelNameOrId) {
     const std::string low = toLowerAscii(trimAscii(modelNameOrId));
     if (low.empty()) return false;
-    // Gemma 4 E2B, E4B, and 12B include native Conformer audio encoders (26B/31B are vision+text only).
-    if (low.find("gemma-4-e2b") != std::string::npos || low.find("gemma4-e2b") != std::string::npos ||
-        low.find("gemma-4-e4b") != std::string::npos || low.find("gemma4-e4b") != std::string::npos ||
-        low.find("gemma-4-12b") != std::string::npos || low.find("gemma4-12b") != std::string::npos ||
-        low.find("gemma-3n") != std::string::npos || low.find("gemma3n") != std::string::npos) {
+    // Normalize ':' and '_' to '-' so Ollama tags like `gemma4:e2b`, `gemma4:e4b`, `gemma-4:12b`,
+    // `gemma3n:e4b`, and `qwen2.5_omni` match identically to GGUF / HuggingFace names.
+    std::string norm = low;
+    for (char& c : norm) {
+        if (c == ':' || c == '_') c = '-';
+    }
+    if (norm.find("gemma-4-e2b") != std::string::npos || norm.find("gemma4-e2b") != std::string::npos ||
+        norm.find("gemma-4-e4b") != std::string::npos || norm.find("gemma4-e4b") != std::string::npos ||
+        norm.find("gemma-4-12b") != std::string::npos || norm.find("gemma4-12b") != std::string::npos ||
+        norm.find("gemma-3n") != std::string::npos || norm.find("gemma3n") != std::string::npos) {
         return true;
     }
     static constexpr const char* kAudioOmniKeys[] = {
-        "voxtral", "qwen2.5-omni", "qwen3-omni", "qwen-omni", "ultravox", "-audio", "audio-preview"
+        "voxtral", "qwen2.5-omni", "qwen3-omni", "qwen-omni", "qwen2-audio",
+        "ultravox", "minicpm-o", "step-audio", "glm-4-voice", "glm4-voice",
+        "baichuan-omni", "phi-4-multimodal", "phi4-multimodal", "diva-llama",
+        "-audio", "audio-preview"
     };
     for (const char* k : kAudioOmniKeys) {
-        if (low.find(k) != std::string::npos) return true;
+        if (norm.find(k) != std::string::npos) return true;
     }
     return false;
 }

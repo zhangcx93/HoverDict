@@ -34,9 +34,14 @@ public:
     struct Callbacks {
         std::function<void()> onCloseRequested;
         std::function<void(bool paused)> onTogglePause;
+        std::function<void()> onClearTranscript;
+        std::function<void()> onRetryError;
+        std::function<void()> onOpenAiSettings;
+        std::function<void()> onDismissError;
         std::function<void(AudioCaptureSource source)> onChangeSource;
         std::function<void(CaptionDisplayMode mode)> onChangeDisplayMode;
         std::function<void(bool transparent)> onToggleTransparent;
+        std::function<void(bool alwaysOnTop)> onToggleAlwaysOnTop;
         std::function<void(int fontSizePt)> onChangeFontSize;
         std::function<void(int xPx, int yPx, int widthDip, int heightDip)> onGeometryChanged;
         std::function<float()> queryLiveMeter;
@@ -66,9 +71,13 @@ public:
 
     void setClickThroughLocked(bool locked);
     bool isClickThroughLocked() const { return state_.locked; }
+    void setAlwaysOnTop(bool alwaysOnTop);
+    bool isAlwaysOnTop() const { return state_.alwaysOnTop; }
     void setTransparentMode(bool transparent);
     bool isTransparentMode() const { return state_.transparentMode; }
     bool isPaused() const { return state_.displayedSnapshot.paused; }
+    bool hasActiveErrorBanner() const { return !chrome_.errorBannerDip.empty(); }
+    size_t displayedSegmentCount() const { return state_.displayedSnapshot.segments.size(); }
     AudioCaptureSource currentSource() const { return state_.displayedSnapshot.source; }
     CaptionDisplayMode currentDisplayMode() const { return state_.displayedSnapshot.displayMode; }
 
@@ -83,7 +92,7 @@ public:
 
     bool isVisible() const { return visible_; }
     bool isMinimized() const { return minimized_; }
-    bool shouldKeepTopmost() const { return state_.locked || state_.transparentMode; }
+    bool shouldKeepTopmost() const { return state_.shouldKeepTopmost(); }
     bool isTopmostApplied() const;
     bool isAnimTimerRunning() const { return animTimerRunning_; }
     HWND hwnd() const { return hwnd_; }
@@ -109,6 +118,8 @@ private:
         kTbModeBilingual,
         kTbUnlockTip,
         kTbJumpLive,
+        kTbErrorRetry,
+        kTbErrorSwitchModel,
         kTbSlotCount
     };
 
@@ -219,8 +230,10 @@ private:
     static void queryMonitorBounds(HMONITOR hMon, RectI& outWork, RectI& outMon, float& outScale);
     bool initFactories();
     void resetTextAndRenderCaches();
+    void clearDisplayedTranscriptState();
     void rebuildCaptionTextFormats();
     void ensureStatusTextLayout(float maxWidthDip);
+    void ensureErrorTextLayout(float maxWidthDip);
     void rebuildChromeAndTextLayouts(bool viewportOnly = false, bool snapScrollImmediate = false);
     void renderFrame(bool isRetry = false);
 
@@ -304,6 +317,8 @@ private:
     ui::CaptionToolbarMeasure toolbarMeasure_;
     std::array<CachedStaticTextLayout, kTbSlotCount> toolbarLabelLayouts_;
     CachedStaticTextLayout statusLayout_;
+    CachedStaticTextLayout errorTextLayout_;
+    ui::CaptionErrorBannerContent errorBannerContent_;
     UiLang measuredToolbarLang_ = UiLang::En;
     int measuredToolbarFontPt_ = 0;
     bool toolbarMeasureValid_ = false;

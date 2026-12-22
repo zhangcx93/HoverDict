@@ -173,8 +173,9 @@ void CaptionWindow::renderFrame(bool isRetry) {
     } else if (state_.toolbarReveal > 0.01f) {
         const float ta = state_.toolbarReveal;
         if (glassHover > 0.02f) {
-            glassSurface_.drawFrostedGlassCapsule(rt, std::max(4.0f, chrome_.lockBtnDip.left - 4.5f),
-                                                  chrome_.meterSlotDip.right + 4.5f, glassHover);
+            const RectF& leadBtn = chrome_.primaryModeBtnDip();
+            glassSurface_.drawFrostedGlassCapsule(rt, std::max(4.0f, leadBtn.left - 4.5f),
+                                                  chrome_.clearBtnDip.right + 4.5f, glassHover);
             glassSurface_.drawFrostedGlassCapsule(rt, chrome_.sourceSystemDip.left - 4.5f,
                                                   std::min(wDip - 4.0f, chrome_.closeBtnDip.right + 4.5f), glassHover);
         }
@@ -222,6 +223,13 @@ void CaptionWindow::renderFrame(bool isRetry) {
 
         ui::drawThreeBarAudioMeter(rt, chrome_.meterSlotDip.left + 2.0f, midY, state_.liveMeterSmoothed,
                                    paused, brushA(cMeterAct), brushB(cMeterDim));
+
+        const bool hasContent = !state_.displayedSnapshot.segments.empty();
+        drawBtnShell(chrome_.clearBtnDip, ui::CaptionControlHit::ClearTranscript);
+        const D2D1_COLOR_F clearFg = hasContent
+            ? ((hoveredControl_ == ui::CaptionControlHit::ClearTranscript) ? cPriFg : cSecFg)
+            : ui::withAlpha(cSecFg, 0.42f);
+        ui::drawClearTrashIcon(rt, (chrome_.clearBtnDip.left + chrome_.clearBtnDip.right) * 0.5f, midY, brushA(clearFg));
 
         const bool sysOn = (state_.displayedSnapshot.source == AudioCaptureSource::System ||
                             state_.displayedSnapshot.source == AudioCaptureSource::Both);
@@ -278,9 +286,20 @@ void CaptionWindow::renderFrame(bool isRetry) {
             brushA(state_.transparentMode ? cAccFg
                                           : ((hoveredControl_ == ui::CaptionControlHit::TransparentToggle) ? cPriFg : cSecFg)));
 
-        drawBtnShell(chrome_.lockBtnDip, ui::CaptionControlHit::LockToggle);
-        ui::drawLockPadlockIcon(rt, (chrome_.lockBtnDip.left + chrome_.lockBtnDip.right) * 0.5f, midY, false,
-                                brushA((hoveredControl_ == ui::CaptionControlHit::LockToggle) ? cPriFg : cSecFg));
+        if (!chrome_.lockBtnDip.empty()) {
+            drawBtnShell(chrome_.lockBtnDip, ui::CaptionControlHit::LockToggle);
+            ui::drawLockPadlockIcon(rt, (chrome_.lockBtnDip.left + chrome_.lockBtnDip.right) * 0.5f, midY, false,
+                                    brushA((hoveredControl_ == ui::CaptionControlHit::LockToggle) ? cPriFg : cSecFg));
+        } else if (!chrome_.alwaysOnTopBtnDip.empty()) {
+            drawBtnShell(chrome_.alwaysOnTopBtnDip, ui::CaptionControlHit::AlwaysOnTopToggle, state_.alwaysOnTop);
+            glassSurface_.drawPinIcon(
+                rt, surf_.factory(),
+                (chrome_.alwaysOnTopBtnDip.left + chrome_.alwaysOnTopBtnDip.right) * 0.5f, midY,
+                state_.alwaysOnTop,
+                brushA(state_.alwaysOnTop
+                           ? cAccFg
+                           : ((hoveredControl_ == ui::CaptionControlHit::AlwaysOnTopToggle) ? cPriFg : cSecFg)));
+        }
 
         const bool minHov = (hoveredControl_ == ui::CaptionControlHit::MinimizeButton);
         if (minHov) {
@@ -319,30 +338,32 @@ void CaptionWindow::renderFrame(bool isRetry) {
     }
 
     // 4. Unified Continuous Flowing Transcript Viewport
-    const RectF& vp = chrome_.bodyViewportDip;
+    const RectF& vp = chrome_.feedViewportDip;
     const float clipPadX = (transMix > 0.02f && transStyle_.lineStripAlpha > 0.01f) ? 8.0f : 3.0f;
     rt->PushAxisAlignedClip(D2D1::RectF(vp.left - clipPadX, vp.top, vp.right + clipPadX, vp.bottom + 2.0f),
                             D2D1_ANTIALIAS_MODE_ALIASED);
 
     if (visualBlocks_.empty()) {
-        ensureStatusTextLayout(vp.width());
-        if (statusLayout_.layout) {
-            const float sy = std::max(vp.top, vp.bottom - 4.0f - statusLayout_.heightDip);
-            if (transMix > 0.05f) {
-                ID2D1Brush* stSh = brushA(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.90f * transMix));
-                static constexpr float kOffsets[4][2] = { {-1.1f, 0.0f}, {1.1f, 0.0f}, {0.0f, -1.1f}, {0.0f, 1.5f} };
-                for (const auto& o : kOffsets) {
-                    rt->DrawTextLayout(D2D1::Point2F(vp.left + o[0], sy + o[1]), statusLayout_.layout.Get(), stSh);
+        if (!errorBannerContent_.visible) {
+            ensureStatusTextLayout(vp.width());
+            if (statusLayout_.layout) {
+                const float sy = std::max(vp.top, vp.bottom - 4.0f - statusLayout_.heightDip);
+                if (transMix > 0.05f) {
+                    ID2D1Brush* stSh = brushA(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.90f * transMix));
+                    static constexpr float kOffsets[4][2] = { {-1.1f, 0.0f}, {1.1f, 0.0f}, {0.0f, -1.1f}, {0.0f, 1.5f} };
+                    for (const auto& o : kOffsets) {
+                        rt->DrawTextLayout(D2D1::Point2F(vp.left + o[0], sy + o[1]), statusLayout_.layout.Get(), stSh);
+                    }
                 }
+                const D2D1_COLOR_F cardStCol = state_.displayedSnapshot.isErrorStatus
+                    ? cardPal.warning
+                    : ui::withAlpha(cardPal.textSecondary, 0.86f);
+                const D2D1_COLOR_F transStCol = state_.displayedSnapshot.isErrorStatus
+                    ? D2D1::ColorF(1.0f, 0.86f, 0.38f, 1.0f)
+                    : D2D1::ColorF(transStyle_.textColor.r, transStyle_.textColor.g, transStyle_.textColor.b, 1.0f);
+                rt->DrawTextLayout(D2D1::Point2F(vp.left, sy), statusLayout_.layout.Get(),
+                                   brushA(lerpColorF(cardStCol, transStCol, transMix)));
             }
-            const D2D1_COLOR_F cardStCol = state_.displayedSnapshot.isErrorStatus
-                ? cardPal.warning
-                : ui::withAlpha(cardPal.textSecondary, 0.86f);
-            const D2D1_COLOR_F transStCol = state_.displayedSnapshot.isErrorStatus
-                ? D2D1::ColorF(1.0f, 0.86f, 0.38f, 1.0f)
-                : D2D1::ColorF(transStyle_.textColor.r, transStyle_.textColor.g, transStyle_.textColor.b, 1.0f);
-            rt->DrawTextLayout(D2D1::Point2F(vp.left, sy), statusLayout_.layout.Get(),
-                               brushA(lerpColorF(cardStCol, transStCol, transMix)));
         }
     } else {
         const float effScrollY = state_.effectiveScrollY(dpiScale_);
@@ -737,6 +758,77 @@ void CaptionWindow::renderFrame(bool isRetry) {
     }
 
     rt->PopAxisAlignedClip();
+
+    // 4b. Graceful Inline Error Notice Banner (visible even alongside active transcript & in Transparent Mode)
+    if (!chrome_.errorBannerDip.empty() && errorBannerContent_.visible) {
+        const auto& er = chrome_.errorBannerDip;
+        const D2D1_ROUNDED_RECT errRR = D2D1::RoundedRect(
+            D2D1::RectF(er.left, er.top, er.right, er.bottom), ui::kRadiusControl, ui::kRadiusControl);
+        const D2D1_COLOR_F eBg = lerpColorF(
+            cardPal.warningSoft, D2D1::ColorF(0.07f, 0.09f, 0.13f, 0.90f), transMix);
+        const D2D1_COLOR_F eBd = lerpColorF(
+            cardPal.warningBorder, ui::withAlpha(darkPal.warning, 0.72f), transMix);
+        const D2D1_COLOR_F eDot = lerpColorF(
+            cardPal.warning, D2D1::ColorF(1.0f, 0.84f, 0.34f, 1.0f), transMix);
+        const D2D1_COLOR_F eFg = lerpColorF(
+            cardPal.textPrimary, D2D1::ColorF(0.99f, 0.96f, 0.90f, 0.98f), transMix);
+        const D2D1_COLOR_F eSec = lerpColorF(
+            cardPal.textSecondary, D2D1::ColorF(0.88f, 0.92f, 0.98f, 0.86f), transMix);
+        const D2D1_COLOR_F eBtnBg = lerpColorF(
+            ui::withAlpha(cardPal.controlBg, 0.92f), D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.11f), transMix);
+        const D2D1_COLOR_F eBtnHov = lerpColorF(
+            cardPal.controlHover, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.22f), transMix);
+        const D2D1_COLOR_F eBtnBd = lerpColorF(
+            cardPal.surfaceBorder, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.24f), transMix);
+        const D2D1_COLOR_F eRetryHovBd = lerpColorF(
+            cardPal.warningBorder, ui::withAlpha(darkPal.warning, 0.85f), transMix);
+        const D2D1_COLOR_F eSwitchHovBd = lerpColorF(
+            cardPal.accentBorder, D2D1::ColorF(0.49f, 0.84f, 1.0f, 0.78f), transMix);
+
+        rt->FillRoundedRectangle(errRR, brushA(eBg));
+        rt->DrawRoundedRectangle(errRR, brushA(eBd), 0.95f);
+
+        const float textMidY = (chrome_.errorTextDip.top + chrome_.errorTextDip.bottom) * 0.5f;
+        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(er.left + 10.5f, textMidY), 2.8f, 2.8f), brushA(eDot));
+
+        ensureErrorTextLayout(chrome_.errorTextDip.width());
+        if (errorTextLayout_.layout) {
+            const auto& tr = chrome_.errorTextDip;
+            const float ty = (tr.top - 0.5f) + ((tr.height() + 0.5f) - errorTextLayout_.heightDip) * 0.5f;
+            rt->PushAxisAlignedClip(D2D1::RectF(tr.left, tr.top, tr.right, tr.bottom), D2D1_ANTIALIAS_MODE_ALIASED);
+            rt->DrawTextLayout(D2D1::Point2F(tr.left, ty), errorTextLayout_.layout.Get(), brushA(eFg));
+            rt->PopAxisAlignedClip();
+        }
+
+        auto drawErrPill = [&](const RectF& r, ui::CaptionControlHit hitId, ToolbarLabelSlot slot,
+                               const D2D1_COLOR_F& hovBd) {
+            if (r.empty()) return;
+            const bool hov = (hoveredControl_ == hitId);
+            const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(
+                D2D1::RectF(r.left, r.top, r.right, r.bottom), ui::kRadiusSegThumb, ui::kRadiusSegThumb);
+            rt->FillRoundedRectangle(rr, brushA(hov ? eBtnHov : eBtnBg));
+            rt->DrawRoundedRectangle(rr, brushA(hov ? hovBd : eBtnBd), 0.85f);
+            drawPillLabel(r, slot, eFg);
+        };
+        drawErrPill(chrome_.errorRetryBtnDip, ui::CaptionControlHit::ErrorRetry, kTbErrorRetry, eRetryHovBd);
+        drawErrPill(chrome_.errorSwitchModelBtnDip, ui::CaptionControlHit::ErrorSwitchModel,
+                    kTbErrorSwitchModel, eSwitchHovBd);
+
+        if (!chrome_.errorDismissBtnDip.empty()) {
+            const auto& dr = chrome_.errorDismissBtnDip;
+            const bool dhov = (hoveredControl_ == ui::CaptionControlHit::ErrorDismiss);
+            if (dhov) {
+                rt->FillRoundedRectangle(
+                    D2D1::RoundedRect(D2D1::RectF(dr.left, dr.top, dr.right, dr.bottom),
+                                      ui::kRadiusSegThumb, ui::kRadiusSegThumb),
+                    brushA(eBtnHov));
+            }
+            ID2D1Brush* xBr = brushA(dhov ? eFg : eSec);
+            const float cx = (dr.left + dr.right) * 0.5f, cy = (dr.top + dr.bottom) * 0.5f;
+            rt->DrawLine(D2D1::Point2F(cx - 2.9f, cy - 2.9f), D2D1::Point2F(cx + 2.9f, cy + 2.9f), xBr, 1.2f);
+            rt->DrawLine(D2D1::Point2F(cx + 2.9f, cy - 2.9f), D2D1::Point2F(cx - 2.9f, cy + 2.9f), xBr, 1.2f);
+        }
+    }
 
     // 5. [Jump Live] Pill when scrolled up into history
     if (!chrome_.jumpLivePillDip.empty() && !state_.locked) {

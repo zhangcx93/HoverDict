@@ -147,6 +147,7 @@ struct CaptionPresentationState {
     CaptionTextAnimator textAnim;
 
     bool transparentMode = false;
+    bool alwaysOnTop = false;
     bool locked = false;
     bool mouseInside = false;
     bool unlockZoneHovered = false;
@@ -171,7 +172,8 @@ struct CaptionPresentationState {
     void resetForShow(const CaptionViewSnapshot& initialSnap,
                       bool initialTransparent,
                       uint64_t nowMs,
-                      uint64_t holdDurationMs);
+                      uint64_t holdDurationMs,
+                      bool initialAlwaysOnTop = false);
     void resetForHide();
 
     // Applies incoming snapshot unless held by `hoverFrozen` (returns true when `displayedSnapshot` updated).
@@ -183,7 +185,14 @@ struct CaptionPresentationState {
     bool setHoverFreeze(bool frozen, bool& outThawedSnapshot);
 
     // Toggles transparent mode while pre-arming frosted glass beneath a hovered card (zero transparent dip).
+    // Leaving transparent mode automatically clears click-through lock.
     bool setTransparent(bool transparent);
+
+    // Toggles Normal-mode Always on Top pin (Transparent mode stays always on top regardless).
+    bool setAlwaysOnTop(bool onTop);
+
+    // Transparent mode is always on top by default; Normal mode follows `alwaysOnTop`.
+    bool shouldKeepTopmost() const { return transparentMode || alwaysOnTop; }
 
     bool isMeterVisible() const {
         return !locked && !displayedSnapshot.paused &&

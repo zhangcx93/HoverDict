@@ -358,6 +358,8 @@ void SettingsWindow::positionNativeEdits() {
     };
 
     bool extVis = (activeTab_ == Tab::AiSetup && activeProvider_ == AiProvider::ExternalLocal);
+    bool extAsrApiVis = extVis && (extAsrModeIdx_ == 1);
+    bool extTtsApiVis = extVis && (extTtsModeIdx_ == 2);
     bool cloudVis = (activeTab_ == Tab::AiSetup && activeProvider_ == AiProvider::CloudApi);
     bool cloudCustomVis = cloudVis && (cloudApiMode_ == CloudApiMode::Custom);
     bool cloudFastVis = cloudCustomVis && cloudFastPipeline_;
@@ -371,6 +373,11 @@ void SettingsWindow::positionNativeEdits() {
     placeDoc(edExtTransEp_,         aiLay_.fExtTransEp.control,           extVis);
     placeDoc(edExtTransModel_,      aiLay_.fExtTransModel.control,        extVis);
     placeDoc(edExtApiKey_,          aiLay_.fExtApiKey.control,            extVis);
+    placeDoc(edExtAsrEp_,           aiLay_.fExtAsrEp.control,             extAsrApiVis);
+    placeDoc(edExtAsrModel_,        aiLay_.fExtAsrModel.control,          extAsrApiVis);
+    placeDoc(edExtTtsEp_,           aiLay_.fExtTtsEp.control,             extTtsApiVis);
+    placeDoc(edExtTtsModel_,        aiLay_.fExtTtsModel.control,          extTtsApiVis);
+    placeDoc(edExtTtsVoice_,        aiLay_.fExtTtsVoice.control,          extTtsApiVis);
     placeDoc(edCloudEndpoint_,      aiLay_.fCloudEndpoint.control,        cloudCustomVis);
     placeDoc(edCloudModel_,         aiLay_.fCloudModel.control,           cloudCustomVis);
     placeDoc(edCloudApiKey_,        aiLay_.fCloudApiKey.control,          cloudVis);

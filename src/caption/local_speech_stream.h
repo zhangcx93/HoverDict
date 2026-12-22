@@ -164,7 +164,10 @@ public:
                           const AppConfig& cfg,
                           const InstalledModel& speechModel,
                           const std::shared_ptr<std::atomic<bool>>& cancelFlag,
-                          bool requestWarmup);
+                          bool requestWarmup,
+                          const std::string& externalEndpoint = {},
+                          const std::string& externalModel = {},
+                          const std::string& externalApiKey = {});
 
     void setEndpointOverrideForTests(const std::string& endpoint,
                                      const std::string& modelAlias,
@@ -194,6 +197,8 @@ private:
     std::condition_variable cv_;
     std::condition_variable idleCv_;
     LocalSpeechAudioWindow window_;
+    AdaptiveSpeechLeveler16k speechLeveler_;
+    std::vector<int16_t> levelScratch_;
 
     uint64_t activeGen_ = 0;
     uint64_t warmupReqGen_ = 0;
@@ -203,6 +208,9 @@ private:
     std::shared_ptr<std::atomic<bool>> cancelFlag_;
     std::string testEndpointOverride_;
     std::string testModelOverride_;
+    std::string externalEndpoint_;
+    std::string externalModel_;
+    std::string externalApiKey_;
     bool sessionReady_ = false;
     bool paused_ = false;
     bool warmupPending_ = false;

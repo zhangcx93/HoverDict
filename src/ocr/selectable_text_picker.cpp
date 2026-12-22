@@ -394,11 +394,21 @@ OcrHit resolveSelectableTextHit(const std::vector<uint32_t>& cps,
     extractSentenceAroundSpan(fullUtf8, wordByteStart, word.size(),
                               sentence, wordOffsetInSentence, &sentTruncated);
 
-    // Build bounded multi-line paragraphContext and `[CUR]`-tagged spatialLinesContext
+    // Build bounded multi-line paragraphContext, structured hoveredLine offsets, and spatialLinesContext
     size_t pStart = 0, pEnd = fullUtf8.size();
     clampParagraphSpanByVisualUnits(fullUtf8, wordByteStart, word.size(), pStart, pEnd, 720, 300);
-    std::string paraCtx = trimAscii(fullUtf8.substr(pStart, pEnd - pStart));
+    auto isTrimWs = [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+    while (pStart < wordByteStart && isTrimWs(fullUtf8[pStart])) ++pStart;
+    while (pEnd > wordByteEnd && isTrimWs(fullUtf8[pEnd - 1])) --pEnd;
+    std::string paraCtx = (pEnd > pStart) ? fullUtf8.substr(pStart, pEnd - pStart) : std::string{};
+    const size_t wordOffsetInParagraph =
+        (wordByteStart >= pStart && wordByteEnd <= pEnd) ? (wordByteStart - pStart) : std::string::npos;
+    const size_t wordLenInParagraph =
+        (wordOffsetInParagraph != std::string::npos) ? (wordByteEnd - wordByteStart) : 0;
 
+    std::string hoveredLine;
+    size_t wordOffsetInLine = std::string::npos;
+    size_t wordLenInLine = 0;
     std::string spatial;
     {
         struct LineSpan { size_t b0, b1; bool blank; };
@@ -415,6 +425,16 @@ OcrHit resolveSelectableTextHit(const std::vector<uint32_t>& cps,
             }
         }
         if (curLineIdx >= 0) {
+            const auto& curLs = rawLines[static_cast<size_t>(curLineIdx)];
+            size_t lb0 = curLs.b0, lb1 = curLs.b1;
+            while (lb0 < wordByteStart && isTrimWs(fullUtf8[lb0])) ++lb0;
+            while (lb1 > wordByteEnd && isTrimWs(fullUtf8[lb1 - 1])) --lb1;
+            if (lb1 > lb0 && wordByteStart >= lb0 && wordByteEnd <= lb1) {
+                hoveredLine = fullUtf8.substr(lb0, lb1 - lb0);
+                wordOffsetInLine = wordByteStart - lb0;
+                wordLenInLine = wordByteEnd - wordByteStart;
+            }
+
             int w0 = curLineIdx;
             while (w0 > 0 && (curLineIdx - w0) < 4 && !rawLines[static_cast<size_t>(w0 - 1)].blank) {
                 --w0;
@@ -450,9 +470,14 @@ OcrHit resolveSelectableTextHit(const std::vector<uint32_t>& cps,
     hit.paragraphRect = paraRect;
     hit.sentence = std::move(sentence);
     hit.paragraphContext = std::move(paraCtx);
+    hit.hoveredLine = std::move(hoveredLine);
     hit.spatialLinesContext = std::move(spatial);
     hit.wordOffsetInSentence = wordOffsetInSentence;
     hit.wordLenInSentence = word.size();
+    hit.wordOffsetInParagraph = wordOffsetInParagraph;
+    hit.wordLenInParagraph = wordLenInParagraph;
+    hit.wordOffsetInLine = wordOffsetInLine;
+    hit.wordLenInLine = wordLenInLine;
     hit.isProvisionalCjkChar = provisionalCjk;
     hit.hasSentenceContext = textLooksLikeSentenceContext(
         !hit.paragraphContext.empty() ? hit.paragraphContext : hit.sentence,

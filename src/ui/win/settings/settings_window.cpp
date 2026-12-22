@@ -259,6 +259,11 @@ void SettingsWindow::createEditControls() {
         { &edExtTransEp_,    IDE_EXT_TRANS_EP,    0,           L"" },
         { &edExtTransModel_, IDE_EXT_TRANS_MODEL, 0,           L"" },
         { &edExtApiKey_,     IDE_EXT_KEY,         ES_PASSWORD, L"" },
+        { &edExtAsrEp_,      IDE_EXT_ASR_ENDPOINT, 0,          L"" },
+        { &edExtAsrModel_,   IDE_EXT_ASR_MODEL,   0,           L"" },
+        { &edExtTtsEp_,      IDE_EXT_TTS_ENDPOINT, 0,          L"" },
+        { &edExtTtsModel_,   IDE_EXT_TTS_MODEL,   0,           L"" },
+        { &edExtTtsVoice_,   IDE_EXT_TTS_VOICE,   0,           L"" },
         { &edCloudEndpoint_,      IDE_CLOUD_ENDPOINT,       0,           L"https://api.openai.com/v1/chat/completions" },
         { &edCloudModel_,         IDE_CLOUD_MODEL,          0,           L"gpt-4o-mini" },
         { &edCloudApiKey_,        IDE_CLOUD_KEY,            ES_PASSWORD, L"sk-..." },
@@ -275,6 +280,11 @@ void SettingsWindow::updateEditCueBanners() {
     editHost_.setCue(edExtTransEp_,         trW(uiLang_, StrId::CueExtTransEp));
     editHost_.setCue(edExtTransModel_,      trW(uiLang_, StrId::CueExtTransModel));
     editHost_.setCue(edExtApiKey_,          trW(uiLang_, StrId::CueOptional));
+    editHost_.setCue(edExtAsrEp_,           trW(uiLang_, StrId::CueExtAsrEp));
+    editHost_.setCue(edExtAsrModel_,        trW(uiLang_, StrId::CueExtAsrModel));
+    editHost_.setCue(edExtTtsEp_,           trW(uiLang_, StrId::CueExtTtsEp));
+    editHost_.setCue(edExtTtsModel_,        trW(uiLang_, StrId::CueExtTtsModel));
+    editHost_.setCue(edExtTtsVoice_,        trW(uiLang_, StrId::CueExtTtsVoice));
     editHost_.setCue(edCloudTransModel_,    trW(uiLang_, StrId::CueCloudTransModel));
     editHost_.setCue(edCloudDecisionModel_, trW(uiLang_, StrId::CueCloudDecisionModel));
     editHost_.setCue(edTtsCloudModel_,      trW(uiLang_, StrId::CueTtsCloudModel));
@@ -297,6 +307,7 @@ void SettingsWindow::updateCloudApiKeyCue() {
 void SettingsWindow::destroyEditControls() {
     editHost_.destroyEdits();
     edHoldMs_ = edExtEndpoint_ = edExtModel_ = edExtTransEp_ = edExtTransModel_ = edExtApiKey_ = nullptr;
+    edExtAsrEp_ = edExtAsrModel_ = edExtTtsEp_ = edExtTtsModel_ = edExtTtsVoice_ = nullptr;
     edCloudEndpoint_ = edCloudModel_ = edCloudApiKey_ = edCloudTransModel_ = edCloudDecisionModel_ = nullptr;
     edTtsCloudModel_ = edTtsCloudVoice_ = nullptr;
 }
@@ -670,6 +681,11 @@ LRESULT SettingsWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 { aiLay_.fExtTransEp.control, edExtTransEp_ },
                 { aiLay_.fExtTransModel.control, edExtTransModel_ },
                 { aiLay_.fExtApiKey.control, edExtApiKey_ },
+                { aiLay_.fExtAsrEp.control, edExtAsrEp_ },
+                { aiLay_.fExtAsrModel.control, edExtAsrModel_ },
+                { aiLay_.fExtTtsEp.control, edExtTtsEp_ },
+                { aiLay_.fExtTtsModel.control, edExtTtsModel_ },
+                { aiLay_.fExtTtsVoice.control, edExtTtsVoice_ },
                 { aiLay_.fCloudEndpoint.control, edCloudEndpoint_ },
                 { aiLay_.fCloudModel.control, edCloudModel_ },
                 { aiLay_.fCloudApiKey.control, edCloudApiKey_ },

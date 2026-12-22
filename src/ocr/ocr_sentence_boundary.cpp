@@ -672,8 +672,12 @@ bool clampParagraphSpanByVisualUnits(const std::string& paragraph,
         if (isUnicodeCombiningMarkCp(cp)) return 0;
         return isEastAsianWideCp(cp) ? 2u : 1u;
     };
-    size_t totalU = 0;
-    for (size_t p = ioStart; p < ioEnd; ) totalU += cpUnits(decodeUtf8Codepoint(paragraph, p));
+    auto measureUnits = [&](size_t b0, size_t b1) -> size_t {
+        size_t u = 0;
+        for (size_t p = b0; p < b1; ) u += cpUnits(decodeUtf8Codepoint(paragraph, p));
+        return u;
+    };
+    const size_t totalU = measureUnits(ioStart, ioEnd);
     if (totalU <= maxUnits) return false;
 
     size_t newStart = targetStart, accBack = 0;
@@ -685,8 +689,15 @@ bool clampParagraphSpanByVisualUnits(const std::string& paragraph,
         newStart = prev;
     }
     if (newStart > ioStart) {
-        size_t sp = paragraph.find(' ', newStart);
-        if (sp != std::string::npos && sp < targetStart && (sp - newStart) <= 24) newStart = sp + 1;
+        size_t nl = paragraph.find('\n', newStart);
+        const size_t maxLeadSnapU = std::min<size_t>(48, (accBack * 2) / 3);
+        if (nl != std::string::npos && nl < targetStart && measureUnits(newStart, nl) <= maxLeadSnapU) {
+            newStart = nl + 1;
+            while (newStart < targetStart && (paragraph[newStart] == '\r' || paragraph[newStart] == ' ')) ++newStart;
+        } else {
+            size_t sp = paragraph.find(' ', newStart);
+            if (sp != std::string::npos && sp < targetStart && measureUnits(newStart, sp) <= 24) newStart = sp + 1;
+        }
     }
     size_t newEnd = newStart, accFwd = 0;
     while (newEnd < ioEnd) {
@@ -697,8 +708,16 @@ bool clampParagraphSpanByVisualUnits(const std::string& paragraph,
         newEnd = nxt;
     }
     if (newEnd < ioEnd) {
-        size_t sp = paragraph.rfind(' ', newEnd);
-        if (sp != std::string::npos && sp > targetStart + targetLen && (newEnd - sp) <= 24) newEnd = sp;
+        const size_t targetEnd = targetStart + targetLen;
+        size_t nl = paragraph.rfind('\n', newEnd);
+        const size_t trailU = (newEnd > targetEnd) ? measureUnits(targetEnd, newEnd) : 0;
+        const size_t maxTrailSnapU = std::min<size_t>(48, (trailU * 2) / 3);
+        if (nl != std::string::npos && nl > targetEnd && measureUnits(nl + 1, newEnd) <= maxTrailSnapU) {
+            newEnd = (nl > 0 && paragraph[nl - 1] == '\r') ? (nl - 1) : nl;
+        } else {
+            size_t sp = paragraph.rfind(' ', newEnd);
+            if (sp != std::string::npos && sp > targetEnd && measureUnits(sp + 1, newEnd) <= 24) newEnd = sp;
+        }
     }
     ioStart = newStart;
     ioEnd = newEnd;

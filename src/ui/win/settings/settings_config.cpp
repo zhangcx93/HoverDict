@@ -105,7 +105,18 @@ bool externalProfileDiffers(const AiConfig& a, const AiConfig& b) {
            trimAscii(a.externalModel) != trimAscii(b.externalModel) ||
            trimAscii(a.externalTranslateEndpoint) != trimAscii(b.externalTranslateEndpoint) ||
            trimAscii(a.externalTranslateModel) != trimAscii(b.externalTranslateModel) ||
-           trimAscii(a.externalApiKey) != trimAscii(b.externalApiKey);
+           trimAscii(a.externalApiKey) != trimAscii(b.externalApiKey) ||
+           normOrDefault(toLowerAscii(a.externalAsrMode), "builtin") !=
+               normOrDefault(toLowerAscii(b.externalAsrMode), "builtin") ||
+           trimAscii(a.externalAsrEndpoint) != trimAscii(b.externalAsrEndpoint) ||
+           trimAscii(a.externalAsrModel) != trimAscii(b.externalAsrModel) ||
+           trimAscii(a.externalAsrApiKey) != trimAscii(b.externalAsrApiKey) ||
+           normOrDefault(toLowerAscii(a.externalTtsMode), "system") !=
+               normOrDefault(toLowerAscii(b.externalTtsMode), "system") ||
+           trimAscii(a.externalTtsEndpoint) != trimAscii(b.externalTtsEndpoint) ||
+           trimAscii(a.externalTtsModel) != trimAscii(b.externalTtsModel) ||
+           trimAscii(a.externalTtsVoice) != trimAscii(b.externalTtsVoice) ||
+           trimAscii(a.externalTtsApiKey) != trimAscii(b.externalTtsApiKey);
 }
 
 bool cloudProfileDiffers(const AiConfig& a, const AiConfig& b) {
@@ -228,6 +239,9 @@ void SettingsWindow::populateFromConfig(const AppConfig& cfg) {
         customCloudFast_ = false;
     }
     extVisionOn_ = cfg.ai.externalVisionEnabled;
+    extAsrModeIdx_ = (toLowerAscii(trimAscii(cfg.ai.externalAsrMode)) == "external") ? 1 : 0;
+    const std::string extTts = toLowerAscii(trimAscii(cfg.ai.externalTtsMode));
+    extTtsModeIdx_ = (extTts == "external") ? 2 : (extTts == "builtin" ? 1 : 0);
     cloudVisionOn_ = cfg.ai.cloudVisionEnabled;
     cloudFastPipeline_ = cfg.ai.cloudFastPipeline;
 
@@ -251,6 +265,11 @@ void SettingsWindow::syncExternalEditsFromConfig() {
     ui::setEditTextUtf8(edExtTransEp_, workingCfg_.ai.externalTranslateEndpoint);
     ui::setEditTextUtf8(edExtTransModel_, workingCfg_.ai.externalTranslateModel);
     ui::setEditTextUtf8(edExtApiKey_, workingCfg_.ai.externalApiKey);
+    ui::setEditTextUtf8(edExtAsrEp_, workingCfg_.ai.externalAsrEndpoint);
+    ui::setEditTextUtf8(edExtAsrModel_, workingCfg_.ai.externalAsrModel);
+    ui::setEditTextUtf8(edExtTtsEp_, workingCfg_.ai.externalTtsEndpoint);
+    ui::setEditTextUtf8(edExtTtsModel_, workingCfg_.ai.externalTtsModel);
+    ui::setEditTextUtf8(edExtTtsVoice_, workingCfg_.ai.externalTtsVoice);
     suppressEditChange_ = prev;
 }
 
@@ -260,6 +279,13 @@ void SettingsWindow::saveExternalEditsToConfig() {
     workingCfg_.ai.externalTranslateEndpoint = ui::getEditTextUtf8(edExtTransEp_);
     workingCfg_.ai.externalTranslateModel = ui::getEditTextUtf8(edExtTransModel_);
     workingCfg_.ai.externalApiKey = ui::getEditTextUtf8(edExtApiKey_);
+    workingCfg_.ai.externalAsrMode = (extAsrModeIdx_ == 1) ? "external" : "builtin";
+    workingCfg_.ai.externalAsrEndpoint = ui::getEditTextUtf8(edExtAsrEp_);
+    workingCfg_.ai.externalAsrModel = ui::getEditTextUtf8(edExtAsrModel_);
+    workingCfg_.ai.externalTtsMode = (extTtsModeIdx_ == 2) ? "external" : (extTtsModeIdx_ == 1 ? "builtin" : "system");
+    workingCfg_.ai.externalTtsEndpoint = ui::getEditTextUtf8(edExtTtsEp_);
+    workingCfg_.ai.externalTtsModel = ui::getEditTextUtf8(edExtTtsModel_);
+    workingCfg_.ai.externalTtsVoice = ui::getEditTextUtf8(edExtTtsVoice_);
 }
 
 void SettingsWindow::syncCloudEditsFromConfig() {
@@ -310,6 +336,13 @@ AppConfig SettingsWindow::buildDraftConfig() const {
     cfg.ai.externalTranslateEndpoint = readEditOr(edExtTransEp_,    cfg.ai.externalTranslateEndpoint);
     cfg.ai.externalTranslateModel    = readEditOr(edExtTransModel_, cfg.ai.externalTranslateModel);
     cfg.ai.externalApiKey            = readEditOr(edExtApiKey_,     cfg.ai.externalApiKey);
+    cfg.ai.externalAsrMode           = (extAsrModeIdx_ == 1) ? "external" : "builtin";
+    cfg.ai.externalAsrEndpoint       = readEditOr(edExtAsrEp_,      cfg.ai.externalAsrEndpoint);
+    cfg.ai.externalAsrModel          = readEditOr(edExtAsrModel_,   cfg.ai.externalAsrModel);
+    cfg.ai.externalTtsMode           = (extTtsModeIdx_ == 2) ? "external" : (extTtsModeIdx_ == 1 ? "builtin" : "system");
+    cfg.ai.externalTtsEndpoint       = readEditOr(edExtTtsEp_,      cfg.ai.externalTtsEndpoint);
+    cfg.ai.externalTtsModel          = readEditOr(edExtTtsModel_,   cfg.ai.externalTtsModel);
+    cfg.ai.externalTtsVoice          = readEditOr(edExtTtsVoice_,   cfg.ai.externalTtsVoice);
     cfg.ai.cloudApiKey = readEditOr(edCloudApiKey_, cfg.ai.cloudApiKey);
     if (cloudApiMode_ != CloudApiMode::Custom) {
         applyOfficialCloudApiMode(cfg.ai, cloudApiMode_);
@@ -408,11 +441,18 @@ std::wstring SettingsWindow::describeActiveTtsEngineW() const {
     if (activeProvider_ == AiProvider::CloudApi && ttsProviderIdx_ == 1) {
         return trW(uiLang_, StrId::SetTtsEngineCloud);
     }
-    if (activeProvider_ == AiProvider::BuiltinLocal && !selectedTtsId_.empty()) {
+    if ((activeProvider_ == AiProvider::BuiltinLocal ||
+         (activeProvider_ == AiProvider::ExternalLocal && extTtsModeIdx_ == 1)) &&
+        !selectedTtsId_.empty()) {
         if (const auto* tm = findInstalledById(selectedTtsId_)) {
             if (tm->role == ModelRole::TextToSpeech) return utf8ToWide(tm->displayName);
         }
         return utf8ToWide(selectedTtsId_);
+    }
+    if (activeProvider_ == AiProvider::ExternalLocal && extTtsModeIdx_ == 2) {
+        const std::string md = trimAscii(readEditOr(edExtTtsModel_, workingCfg_.ai.externalTtsModel));
+        if (!md.empty()) return trW(uiLang_, StrId::SetExtEngineApi) + L" \x00B7 " + utf8ToWide(md);
+        return trW(uiLang_, StrId::SetExtEngineApi);
     }
     return trW(uiLang_, StrId::SetTtsEngineSystem);
 }
@@ -512,8 +552,20 @@ bool SettingsWindow::computeHasPendingAiChanges(const AppConfig& draft) const {
                selectedSpeechId_ != savedSid || selectedTtsId_ != savedTtsId;
     }
     if (activeProvider_ == AiProvider::ExternalLocal) {
+        std::string savedSid = savedCfg_.ai.activeSpeechModelId;
+        if (!installedModels_.empty() && !savedSid.empty()) {
+            const auto* sm = findInstalledById(savedSid);
+            if (!sm || sm->role != ModelRole::SpeechRecognition) savedSid.clear();
+        }
+        std::string savedTtsId = savedCfg_.ai.activeTtsModelId;
+        if (!installedModels_.empty() && !savedTtsId.empty()) {
+            const auto* tm = findInstalledById(savedTtsId);
+            if (!tm || tm->role != ModelRole::TextToSpeech) savedTtsId.clear();
+        }
         return externalProfileDiffers(draft.ai, savedCfg_.ai) ||
-               extVisionOn_ != savedCfg_.ai.externalVisionEnabled;
+               extVisionOn_ != savedCfg_.ai.externalVisionEnabled ||
+               (extAsrModeIdx_ == 0 && selectedSpeechId_ != savedSid) ||
+               (extTtsModeIdx_ == 1 && selectedTtsId_ != savedTtsId);
     }
     if (activeProvider_ == AiProvider::CloudApi) {
         int savedTtsProvIdx = (toLowerAscii(savedCfg_.ttsProvider) == "cloud") ? 1 : 0;

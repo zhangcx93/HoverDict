@@ -11,10 +11,48 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <unordered_set>
 
 namespace hoverdict {
 
 namespace {
+
+bool isExplicitMultipartAsrEndpoint(const std::string& endpoint) {
+    const std::string lowPath = ai_detail::parseEndpointUrl(ai_detail::normalizeEndpointUrl(endpoint)).pathLower;
+    return lowPath.find("/audio/transcriptions") != std::string::npos ||
+           (lowPath.size() >= 10 && lowPath.compare(lowPath.size() - 10, 10, "/inference") == 0);
+}
+
+bool isMultipartAsrModelName(const std::string& model) {
+    const std::string low = toLowerAscii(trimAscii(model));
+    static constexpr const char* kKeys[] = {
+        "whisper", "sensevoice", "parakeet", "canary", "funasr", "moonshine", "transcribe"
+    };
+    for (const char* k : kKeys) {
+        if (low.find(k) != std::string::npos) return true;
+    }
+    return false;
+}
+
+class ExternalAsrMultipartCache {
+public:
+    static ExternalAsrMultipartCache& instance() {
+        static ExternalAsrMultipartCache s;
+        return s;
+    }
+    bool prefersMultipart(const std::string& key) {
+        std::lock_guard<std::mutex> lk(mu_);
+        return set_.find(key) != set_.end();
+    }
+    void rememberMultipart(const std::string& key) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (set_.size() >= 64) set_.clear();
+        set_.insert(key);
+    }
+private:
+    std::mutex mu_;
+    std::unordered_set<std::string> set_;
+};
 
 // Strips Qwen3-ASR's native wire header (`language <Name><asr_text>`) strictly in the local Qwen3-ASR
 // adapter — NEVER globally on Gemini/OpenAI where English speech like "Language Python is..." is valid!
@@ -169,21 +207,32 @@ void LocalSpeechStream::configureSession(uint64_t gen,
                                          const AppConfig& cfg,
                                          const InstalledModel& speechModel,
                                          const std::shared_ptr<std::atomic<bool>>& cancelFlag,
-                                         bool requestWarmup) {
+                                         bool requestWarmup,
+                                         const std::string& externalEndpoint,
+                                         const std::string& externalModel,
+                                         const std::string& externalApiKey) {
+    const bool useExternal = !trimAscii(externalEndpoint).empty();
+    if (useExternal && speechRuntime_.isRunning()) {
+        speechRuntime_.requestAbort();
+    }
     {
         std::lock_guard<std::mutex> lk(mu_);
         if (workerExit_) return;
         const bool newGen = (activeGen_ != gen);
-        const bool modelChanged = (speechModel_.modelPath != speechModel.modelPath ||
+        const bool modelChanged = !useExternal &&
+                                  (speechModel_.modelPath != speechModel.modelPath ||
                                    speechModel_.mmprojPath != speechModel.mmprojPath);
         activeGen_ = gen;
         cfgSnap_ = cfg;
         speechModel_ = speechModel;
+        externalEndpoint_ = trimAscii(externalEndpoint);
+        externalModel_ = trimAscii(externalModel);
+        externalApiKey_ = trimAscii(externalApiKey);
         cancelFlag_ = cancelFlag;
         sessionReady_ = true;
         unloadRequested_ = false;
-        if (newGen) { paused_ = false; window_.reset(); }
-        if ((requestWarmup || modelChanged) && testEndpointOverride_.empty()) {
+        if (newGen) { paused_ = false; window_.reset(); speechLeveler_.reset(); }
+        if (!useExternal && (requestWarmup || modelChanged) && testEndpointOverride_.empty()) {
             warmupPending_ = true;
             warmupReqGen_ = gen;
         }
@@ -193,11 +242,14 @@ void LocalSpeechStream::configureSession(uint64_t gen,
 }
 
 bool LocalSpeechStream::pushPcm16(const int16_t* samples, size_t count, bool acceptAudio) {
+    if (!samples || count == 0) return false;
     bool hearing = false, notify = false;
     {
         std::lock_guard<std::mutex> lk(mu_);
         if (!acceptAudio || paused_ || !sessionReady_ || workerExit_) return false;
-        window_.feedPcm16(samples, count);
+        levelScratch_.assign(samples, samples + count);
+        speechLeveler_.processInPlace(levelScratch_.data(), levelScratch_.size());
+        window_.feedPcm16(levelScratch_.data(), levelScratch_.size());
         hearing = window_.isHearingSpeech();
         notify = window_.hasPendingWork();
     }
@@ -210,6 +262,7 @@ void LocalSpeechStream::setPaused(bool paused) {
     if (paused_ == paused) return;
     paused_ = paused;
     window_.reset();
+    speechLeveler_.reset();
 }
 
 void LocalSpeechStream::flushActiveSpeech() {
@@ -225,6 +278,7 @@ void LocalSpeechStream::flushActiveSpeech() {
 void LocalSpeechStream::resetWindow() {
     std::lock_guard<std::mutex> lk(mu_);
     window_.reset();
+    speechLeveler_.reset();
 }
 
 void LocalSpeechStream::requestStopAndUnload(uint64_t newGen) {
@@ -297,7 +351,7 @@ void LocalSpeechStream::workerLoop() {
         AppConfig cfg;
         InstalledModel speechModel;
         std::shared_ptr<std::atomic<bool>> cancel;
-        std::string testEp, testMd;
+        std::string testEp, testMd, extEp, extMd, extKey;
         LocalAsrDecodeTask task;
 
         {
@@ -318,6 +372,7 @@ void LocalSpeechStream::workerLoop() {
             } else if (sessionReady_ && window_.tryPopNextTask(task)) {
                 gen = activeGen_; cfg = cfgSnap_; speechModel = speechModel_; cancel = cancelFlag_;
                 testEp = testEndpointOverride_; testMd = testModelOverride_;
+                extEp = externalEndpoint_; extMd = externalModel_; extKey = externalApiKey_;
                 hasTask = true;
             } else {
                 continue;
@@ -404,10 +459,15 @@ void LocalSpeechStream::workerLoop() {
         decoding_.store(true, std::memory_order_release);
         struct DecodeGuard { std::atomic<bool>* flag; ~DecodeGuard() { flag->store(false, std::memory_order_release); } } decodeGuard{ &decoding_ };
 
-        std::string speechEp, speechAlias, speechErr;
+        std::string speechEp, speechAlias, speechKey, speechErr;
         if (!testEp.empty()) {
             speechEp = testEp;
             speechAlias = testMd.empty() ? "qwen3-asr" : testMd;
+        } else if (!extEp.empty()) {
+            if (speechRuntime_.isRunning()) speechRuntime_.stopImmediate();
+            speechEp = extEp;
+            speechAlias = extMd.empty() ? "whisper-1" : extMd;
+            speechKey = extKey;
         } else {
             bool emittedWarmupStatus = false;
             if (!speechRuntime_.ensureReady(
@@ -484,7 +544,15 @@ void LocalSpeechStream::workerLoop() {
         ai_detail::ChatCallRequest asrReq;
         asrReq.endpoint = speechEp;
         asrReq.model = speechAlias;
-        if (!uttFrozenSysCtx.empty()) asrReq.systemPrompt = uttFrozenSysCtx;
+        asrReq.apiKey = speechKey;
+        if (isQwenAsrModel) {
+            if (!uttFrozenSysCtx.empty()) asrReq.systemPrompt = uttFrozenSysCtx;
+        } else {
+            asrReq.systemPrompt =
+                "Transcribe ONLY the spoken words in the attached audio verbatim in their original language "
+                "with natural punctuation. Output nothing if there is no intelligible human speech.";
+            if (!uttFrozenSysCtx.empty()) asrReq.systemPrompt += "\n" + uttFrozenSysCtx;
+        }
         asrReq.includeEmptySystemPrompt = isQwenAsrModel;
         if (isQwenAsrModel && !uttConfirmedLangHeader.empty() && !uttLockedPrefix.empty()) {
             asrReq.assistantPrefix = uttConfirmedLangHeader + "<asr_text>" + uttLockedPrefix;
@@ -500,40 +568,66 @@ void LocalSpeechStream::workerLoop() {
         asrReq.allowHedge = false;
 
         const uint64_t t0 = platform::monotonicMs();
+        const std::string asrCapKey = ai_detail::normalizeEndpointUrl(speechEp) + "|" + toLowerAscii(trimAscii(speechAlias));
+        const bool explicitMultipartUrl = isExplicitMultipartAsrEndpoint(speechEp);
+        const bool preferMultipart = explicitMultipartUrl ||
+                                     (!extEp.empty() && isMultipartAsrModelName(speechAlias)) ||
+                                     ExternalAsrMultipartCache::instance().prefersMultipart(asrCapKey);
+
         std::string acc;
         std::vector<std::string> streamedDeltas;
-        ai_detail::ChatCallResponse resp = ai_detail::executeChatCompletionStream(
-            asrReq, [&](const std::string& delta) {
-                acc += delta;
-                if (!delta.empty()) streamedDeltas.push_back(delta);
-            });
-
         std::string transcript, decodeErr;
         bool nativeSilence = false;
-        if (!resp.ok) {
-            // Clear failed stream deltas so partial tokens never corrupt BPE rollback state!
-            streamedDeltas.clear();
-            if (!executeAudioTranscriptionsMultipart(speechEp, speechAlias, "", wav, uttFrozenSysCtx, timeoutMs,
-                                                     cancel.get(), transcript, decodeErr, /*sendTemperatureZero=*/true)) {
-                if (decodeErr.empty()) decodeErr = resp.error;
-            } else {
+
+        if (preferMultipart) {
+            if (executeAudioTranscriptionsMultipart(speechEp, speechAlias, speechKey, wav, uttFrozenSysCtx, timeoutMs,
+                                                    cancel.get(), transcript, decodeErr, /*sendTemperatureZero=*/true)) {
                 transcript = sanitizeCaptionTranscript(stripQwenAsrWireHeader(std::move(transcript)), !task.isFinal);
-            }
-        } else {
-            const std::string rawBody = acc.empty() ? resp.assistantText : acc;
-            std::string parsedLang;
-            if (parseQwenAsrLanguageHeader(resp.reasoningText, rawBody, parsedLang, nativeSilence)) {
-                if (asrReq.assistantPrefix.empty() && !parsedLang.empty()) {
-                    if (parsedLang == uttLangHeader) ++uttLangStreak;
-                    else { uttLangHeader = parsedLang; uttLangStreak = 1u; }
-                    if (uttLangStreak >= 2u) uttConfirmedLangHeader = uttLangHeader;
+            } else if (!explicitMultipartUrl && !(cancel && cancel->load(std::memory_order_acquire))) {
+                ai_detail::ChatCallResponse fbResp = ai_detail::executeChatCompletionStream(
+                    asrReq, [&](const std::string& delta) {
+                        acc += delta;
+                        if (!delta.empty()) streamedDeltas.push_back(delta);
+                    });
+                if (fbResp.ok) {
+                    decodeErr.clear();
+                    const std::string rawBody = acc.empty() ? fbResp.assistantText : acc;
+                    transcript = sanitizeCaptionTranscript(stripQwenAsrWireHeader(rawBody), !task.isFinal);
                 }
             }
-            if (!(nativeSilence && uttLockedPrefix.empty())) {
-                const std::string combined = !asrReq.assistantPrefix.empty()
-                    ? combinePrefilledAsrOutput(uttLockedPrefix, rawBody)
-                    : stripQwenAsrWireHeader(rawBody);
-                transcript = sanitizeCaptionTranscript(combined, /*streamingPartial=*/!task.isFinal);
+        } else {
+            ai_detail::ChatCallResponse resp = ai_detail::executeChatCompletionStream(
+                asrReq, [&](const std::string& delta) {
+                    acc += delta;
+                    if (!delta.empty()) streamedDeltas.push_back(delta);
+                });
+
+            if (!resp.ok) {
+                // Clear failed stream deltas so partial tokens never corrupt BPE rollback state!
+                streamedDeltas.clear();
+                if (!executeAudioTranscriptionsMultipart(speechEp, speechAlias, speechKey, wav, uttFrozenSysCtx, timeoutMs,
+                                                         cancel.get(), transcript, decodeErr, /*sendTemperatureZero=*/true)) {
+                    if (decodeErr.empty()) decodeErr = resp.error;
+                } else {
+                    ExternalAsrMultipartCache::instance().rememberMultipart(asrCapKey);
+                    transcript = sanitizeCaptionTranscript(stripQwenAsrWireHeader(std::move(transcript)), !task.isFinal);
+                }
+            } else {
+                const std::string rawBody = acc.empty() ? resp.assistantText : acc;
+                std::string parsedLang;
+                if (parseQwenAsrLanguageHeader(resp.reasoningText, rawBody, parsedLang, nativeSilence)) {
+                    if (asrReq.assistantPrefix.empty() && !parsedLang.empty()) {
+                        if (parsedLang == uttLangHeader) ++uttLangStreak;
+                        else { uttLangHeader = parsedLang; uttLangStreak = 1u; }
+                        if (uttLangStreak >= 2u) uttConfirmedLangHeader = uttLangHeader;
+                    }
+                }
+                if (!(nativeSilence && uttLockedPrefix.empty())) {
+                    const std::string combined = !asrReq.assistantPrefix.empty()
+                        ? combinePrefilledAsrOutput(uttLockedPrefix, rawBody)
+                        : stripQwenAsrWireHeader(rawBody);
+                    transcript = sanitizeCaptionTranscript(combined, /*streamingPartial=*/!task.isFinal);
+                }
             }
         }
 

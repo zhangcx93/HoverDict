@@ -68,6 +68,56 @@ struct CaptionTurnUpdate {
     bool speakerPaused = false;    // Pure acoustic VAD breath/clause pause -> translate settled tail immediately without severing turn
 };
 
+enum class CaptionErrorKind : uint8_t {
+    None = 0,
+    Overloaded,     // HTTP 503/502/504 / model busy / high demand
+    RateLimited,    // HTTP 429 / rate limit / quota exceeded
+    AuthOrBilling,  // HTTP 401/402/403 / API key / billing / credits
+    ModelNotFound,  // HTTP 404 / model not found / unsupported
+    NetworkTimeout, // Timed out / connection failed / network unreachable
+    Unconfigured,   // No speech or AI model configured
+    General         // Other ASR / translation / audio errors
+};
+
+inline CaptionErrorKind classifyCaptionError(const std::string& rawError, bool isUnconfigured = false) {
+    if (isUnconfigured) return CaptionErrorKind::Unconfigured;
+    const std::string lo = toLowerAscii(trimAscii(rawError));
+    if (lo.empty()) return CaptionErrorKind::None;
+    if (lo.find("503") != std::string::npos || lo.find("502") != std::string::npos ||
+        lo.find("504") != std::string::npos || lo.find("overload") != std::string::npos ||
+        lo.find("high demand") != std::string::npos || lo.find("busy") != std::string::npos ||
+        lo.find("service unavailable") != std::string::npos ||
+        lo.find("temporarily unavailable") != std::string::npos ||
+        lo.find("capacity") != std::string::npos) {
+        return CaptionErrorKind::Overloaded;
+    }
+    if (lo.find("429") != std::string::npos || lo.find("rate limit") != std::string::npos ||
+        lo.find("too many requests") != std::string::npos || lo.find("quota") != std::string::npos ||
+        lo.find("resource_exhausted") != std::string::npos ||
+        lo.find("resource exhausted") != std::string::npos) {
+        return CaptionErrorKind::RateLimited;
+    }
+    if (lo.find("401") != std::string::npos || lo.find("402") != std::string::npos ||
+        lo.find("403") != std::string::npos || lo.find("api key") != std::string::npos ||
+        lo.find("unauthorized") != std::string::npos || lo.find("forbidden") != std::string::npos ||
+        lo.find("billing") != std::string::npos || lo.find("credit") != std::string::npos ||
+        lo.find("insufficient") != std::string::npos || lo.find("permission") != std::string::npos) {
+        return CaptionErrorKind::AuthOrBilling;
+    }
+    if (lo.find("404") != std::string::npos || lo.find("model_not_found") != std::string::npos ||
+        lo.find("not found") != std::string::npos || lo.find("does not exist") != std::string::npos ||
+        lo.find("unknown model") != std::string::npos || lo.find("invalid model") != std::string::npos) {
+        return CaptionErrorKind::ModelNotFound;
+    }
+    if (lo.find("timed out") != std::string::npos || lo.find("timeout") != std::string::npos ||
+        lo.find("connect") != std::string::npos || lo.find("network") != std::string::npos ||
+        lo.find("dns") != std::string::npos || lo.find("resolve") != std::string::npos ||
+        lo.find("unreachable") != std::string::npos || lo.find("socket") != std::string::npos) {
+        return CaptionErrorKind::NetworkTimeout;
+    }
+    return CaptionErrorKind::General;
+}
+
 struct CaptionViewSnapshot {
     bool active = false;
     bool paused = false;
@@ -79,9 +129,30 @@ struct CaptionViewSnapshot {
     float meterLevel = 0.0f;
     std::string statusText;     // Non-empty when warming up, paused, idle hint, or error
     bool isErrorStatus = false;
+    std::string errorMessage;   // Active error surfaced cleanly even when segments exist
+    CaptionErrorKind errorKind = CaptionErrorKind::None;
+    bool errorIsTranslation = false; // True when Stage-2 translation failed while ASR may stay live
     std::string providerBadge;
     uint64_t lastSpeechMs = 0;
     std::vector<CaptionSegment> segments;
+};
+
+// Tracks Stage-1 (ASR/capture/route) and Stage-2 (translation) errors independently so healthy
+// ASR turns never clobber a translation 503 error, recovery clears it automatically, and
+// dismissing an error suppresses repeated alerts of the same kind until recovery/retry/config change.
+struct CaptionErrorState {
+    std::string asrError;
+    bool asrUnconfigured = false;
+    std::string translationError;
+    std::string suppressedKey;
+
+    bool recordAsr(const std::string& err, bool isUnconfigured = false);
+    bool recordTranslation(const std::string& err);
+    bool clearAsr();
+    bool clearTranslation();
+    void clearAll();
+    bool dismissActive(CaptionDisplayMode mode);
+    void applyToSnapshot(CaptionViewSnapshot& snap, const std::string& defaultListeningStatus) const;
 };
 
 } // namespace hoverdict

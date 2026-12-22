@@ -176,6 +176,7 @@ private:
         std::vector<int16_t> pcm;
         std::string promptHint;
         bool isAudible = false;
+        bool hasVoice = false;
     };
 
     struct WsConnState {
@@ -220,7 +221,7 @@ private:
 
     static constexpr size_t kChunkSamples100Ms = (kCaptionSampleRate * 100) / 1000; // 1600 samples = 100 ms
     static constexpr size_t kPreRollChunks = 5;                                     // 500 ms pre-roll protects soft onsets
-    static constexpr size_t kMaxQueuedChunks = 50;                                  // 5.0 s buffer covers rollover drains
+    static constexpr size_t kMaxQueuedChunks = 80;                                  // 8.0 s buffer covers rollover & cold-start replay
 
     RealtimeSessionConfig cfg_;
     RealtimeCaptionCallbacks cbs_;
@@ -236,7 +237,11 @@ private:
     std::atomic<bool> manualVadActive_{ false };
     std::atomic<bool> oaiServerInSpeech_{ false };
     std::atomic<uint64_t> serverFinalSeq_{ 0 };
+    std::atomic<uint64_t> serverVadEndSeq_{ 0 };
+    std::atomic<uint64_t> serverTranscriptRxSeq_{ 0 };
     std::atomic<uint64_t> lastServerRxMs_{ 0 };
+    std::atomic<uint64_t> openTurnLastTextChangeMs_{ 0 };
+    std::atomic<uint8_t> openTurnPunctState_{ 0 };
     std::atomic<uint64_t> promptHintSeq_{ 0 };
     std::atomic<bool> sawServerVadEvent_{ false };
     std::atomic<bool> serverInActivity_{ false };
@@ -253,12 +258,16 @@ private:
     std::mutex audioMu_;
     std::vector<int16_t> chunkAccum_;
     std::deque<std::vector<int16_t>> preRoll_;
+    std::deque<std::vector<int16_t>> recentTurnTail_;
     bool streamAwake_ = false;
     uint32_t silentChunksSinceVoice_ = 0;
     uint32_t activeChunksSinceCommit_ = 0;
+    uint32_t bgmDipChunks_ = 0;
     float noiseFloorRms_ = 0.0015f;
+    float bgmFloorRms_ = 0.0015f;
     float prevAudibleRms_ = 0.0f;
     float smoothAudibleRms_ = 0.0f;
+    AdaptiveSpeechLeveler16k speechLeveler_;
 
     // Outbound send queue (protected by queueMu_)
     std::mutex queueMu_;
@@ -279,6 +288,7 @@ private:
     uint64_t geminiTurnId_ = 0;
     std::string lastEmittedInterim_;
     std::string lastInterimLangCode_;
+    uint32_t interimStableFrames_ = 0;
     bool hadInterimInOpenTurn_ = false;
     uint64_t activityEndPendingMs_ = 0; // Deferred ACTIVITY_END watchdog (zero premature fake-sealing!)
 

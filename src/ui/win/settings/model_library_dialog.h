@@ -81,13 +81,13 @@ private:
     struct InstalledRowLayout {
         int installedIdx = 0;
         RectF rowRect{}, deleteBtnRect{};
-        bool isInUseVision = false, isInUseTranslate = false, isInUseTts = false;
+        bool isInUseVision = false, isInUseTranslate = false, isInUseSpeech = false, isInUseTts = false;
     };
 
     struct CatalogCardLayout {
         int catalogIdx = 0;
         RectF cardRect{}, actionBtnRect{}, progressBarRect{};
-        bool isInstalled = false, isDownloading = false, isInUseVision = false, isInUseTranslate = false, isInUseTts = false;
+        bool isInstalled = false, isDownloading = false, isInUseVision = false, isInUseTranslate = false, isInUseSpeech = false, isInUseTts = false;
         uint64_t installedBytes = 0;
     };
 

@@ -40,7 +40,8 @@ void reconcileCompletedFallbackChunk(CaptionReconciler& reconciler,
                                      uint64_t nowMs,
                                      std::vector<RealtimeSegmentAction>& outAsyncTransActions,
                                      bool& outNotifyContext,
-                                     const std::string& glossary = {});
+                                     const std::string& glossary = {},
+                                     const std::string& targetLanguage = {});
 
 class CaptionSpeculativeGate;
 
@@ -186,6 +187,8 @@ private:
 
     mutable std::mutex vadMu_;
     VadClauseChunker vad_;
+    AdaptiveSpeechLeveler16k speechLeveler_;
+    std::vector<int16_t> levelScratch_;
 
     mutable std::mutex queueMu_;
     std::condition_variable queueCv_;

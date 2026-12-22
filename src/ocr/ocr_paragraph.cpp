@@ -597,35 +597,50 @@ void extractParagraphAndSentence(const std::vector<OcrLineBox>& lines,
         }
     }
 
-    auto sliceWithLineBreaks = [&](size_t rStart, size_t rEnd, bool& outHadBreak) -> std::string {
+    auto sliceWithLineBreaks = [&](size_t rStart, size_t rEnd, bool& outHadBreak, size_t* outTargetOff = nullptr) -> std::string {
         outHadBreak = false;
+        if (outTargetOff) {
+            *outTargetOff = (targetStart >= rStart && targetStart < rEnd) ? (targetStart - rStart) : std::string::npos;
+        }
         if (rEnd <= rStart) return {};
         if (lineBreakMarks.empty()) return paragraph.substr(rStart, rEnd - rStart);
         std::string withLines;
         withLines.reserve((rEnd - rStart) + lineBreakMarks.size());
         size_t cursor = rStart;
+        size_t extraBytesBeforeTarget = 0;
         for (const auto& m : lineBreakMarks) {
             if (m.pos <= rStart || m.pos >= rEnd) continue;
             if (m.replacesSpace && m.pos + 1 >= rEnd) continue;
             if (m.pos < cursor) continue;
             withLines.append(paragraph, cursor, m.pos - cursor);
             withLines.push_back('\n');
+            if (!m.replacesSpace && m.pos <= targetStart) ++extraBytesBeforeTarget;
             cursor = m.replacesSpace ? (m.pos + 1) : m.pos;
             outHadBreak = true;
         }
         if (!outHadBreak) return paragraph.substr(rStart, rEnd - rStart);
         if (cursor < rEnd) withLines.append(paragraph, cursor, rEnd - cursor);
+        if (outTargetOff && *outTargetOff != std::string::npos) {
+            *outTargetOff += extraBytesBeforeTarget;
+        }
         return withLines;
     };
 
     hit.sentenceTruncated = clampParagraphSpanByVisualUnits(paragraph, targetStart, targetLen, sentStart, sentEnd, 280, 115);
     hit.sentence = paragraph.substr(sentStart, sentEnd - sentStart);
     hit.paragraphContext.clear();
+    hit.wordOffsetInParagraph = std::string::npos;
+    hit.wordLenInParagraph = 0;
     if (paragraph.size() > hit.sentence.size() || !lineBreakMarks.empty()) {
         size_t pStart = 0, pEnd = paragraph.size();
         clampParagraphSpanByVisualUnits(paragraph, targetStart, targetLen, pStart, pEnd, 720, 300);
         bool dummyBrk = false;
-        hit.paragraphContext = sliceWithLineBreaks(pStart, pEnd, dummyBrk);
+        size_t paraOff = std::string::npos;
+        hit.paragraphContext = sliceWithLineBreaks(pStart, pEnd, dummyBrk, &paraOff);
+        if (paraOff != std::string::npos && paraOff + targetLen <= hit.paragraphContext.size()) {
+            hit.wordOffsetInParagraph = paraOff;
+            hit.wordLenInParagraph = targetLen;
+        }
     }
     hit.sentenceLines.clear();
     if (!lineBreakMarks.empty() && sentEnd > sentStart) {
@@ -637,6 +652,49 @@ void extractParagraphAndSentence(const std::vector<OcrLineBox>& lines,
     hit.wordLenInSentence = targetLen;
     hit.hasSentenceContext = textLooksLikeSentenceContext(
         !hit.paragraphContext.empty() ? hit.paragraphContext : hit.sentence, hit.word);
+
+    auto buildCleanLineAndSpan = [&](int li, size_t* outWordOff, size_t* outWordLen) -> std::string {
+        if (outWordOff) *outWordOff = std::string::npos;
+        if (outWordLen) *outWordLen = 0;
+        const auto& lb = lines[li];
+        const int lh = std::max(8, lb.screenRect.height());
+        std::string s;
+        size_t anchorByte = 0;
+        bool haveAnchor = false;
+        for (int wi = 0; wi < static_cast<int>(lb.words.size()); ++wi) {
+            if (wi > 0 && shouldInsertSpaceBetween(lb.words[wi - 1].text, lb.words[wi].text, true,
+                                                   &lb.words[wi - 1].screenRect, &lb.words[wi].screenRect, lh)) {
+                s.push_back(' ');
+            }
+            if (outWordOff && !haveAnchor && wi == (groupedCjk ? cjkSpanStart : bestWord)) {
+                anchorByte = s.size() + std::min(targetByteHintInStartBox, lb.words[wi].text.size());
+                haveAnchor = true;
+            }
+            s += lb.words[wi].text;
+        }
+        size_t lTrim = 0;
+        while (lTrim < s.size() && (s[lTrim] == ' ' || s[lTrim] == '\t' || s[lTrim] == '\r' || s[lTrim] == '\n')) ++lTrim;
+        size_t rTrim = s.size();
+        while (rTrim > lTrim && (s[rTrim - 1] == ' ' || s[rTrim - 1] == '\t' || s[rTrim - 1] == '\r' || s[rTrim - 1] == '\n')) --rTrim;
+        s = s.substr(lTrim, rTrim - lTrim);
+        anchorByte = (anchorByte > lTrim) ? (anchorByte - lTrim) : 0;
+        if (outWordOff && !hit.word.empty()) {
+            size_t bestPos = std::string::npos;
+            size_t bestDist = std::numeric_limits<size_t>::max();
+            size_t p = 0;
+            while ((p = s.find(hit.word, p)) != std::string::npos) {
+                const size_t d = (p >= anchorByte) ? (p - anchorByte) : (anchorByte - p);
+                if (d < bestDist) { bestDist = d; bestPos = p; }
+                ++p;
+            }
+            if (bestPos != std::string::npos) {
+                *outWordOff = bestPos;
+                if (outWordLen) *outWordLen = hit.word.size();
+            }
+        }
+        return s;
+    };
+    hit.hoveredLine = buildCleanLineAndSpan(bestLine, &hit.wordOffsetInLine, &hit.wordLenInLine);
 
     // Build uncensored spatial OCR evidence window around `bestLine` (independent of `cluster` thresholds)
     // so the LLM sees wrapped lines across unusual gaps/indents/heights, speaker headers, and UI neighbors,
@@ -699,37 +757,16 @@ void extractParagraphAndSentence(const std::vector<OcrLineBox>& lines,
             // local heuristics marked the single line as non-sentence (so the LLM still sees `[CUR]` to judge).
             if (winEnd > winStart || !hit.hasSentenceContext) {
             auto buildLineText = [&](int li, bool markTarget) -> std::string {
-                const auto& lb = lines[li];
-                const int lh = std::max(8, lb.screenRect.height());
-                std::string s;
-                size_t anchorByte = 0;
-                bool haveAnchor = false;
-                for (int wi = 0; wi < static_cast<int>(lb.words.size()); ++wi) {
-                    if (wi > 0 && shouldInsertSpaceBetween(lb.words[wi - 1].text, lb.words[wi].text, true,
-                                                           &lb.words[wi - 1].screenRect, &lb.words[wi].screenRect, lh)) {
-                        s.push_back(' ');
+                if (markTarget) {
+                    std::string s = hit.hoveredLine;
+                    if (hit.wordOffsetInLine != std::string::npos &&
+                        hit.wordOffsetInLine + hit.wordLenInLine <= s.size()) {
+                        s.insert(hit.wordOffsetInLine + hit.wordLenInLine, "]]");
+                        s.insert(hit.wordOffsetInLine, "[[");
                     }
-                    if (markTarget && !haveAnchor && wi == (groupedCjk ? cjkSpanStart : bestWord)) {
-                        anchorByte = s.size() + std::min(targetByteHintInStartBox, lb.words[wi].text.size());
-                        haveAnchor = true;
-                    }
-                    s += lb.words[wi].text;
+                    return s;
                 }
-                if (markTarget && !hit.word.empty()) {
-                    size_t bestPos = std::string::npos;
-                    size_t bestDist = std::numeric_limits<size_t>::max();
-                    size_t p = 0;
-                    while ((p = s.find(hit.word, p)) != std::string::npos) {
-                        const size_t d = (p >= anchorByte) ? (p - anchorByte) : (anchorByte - p);
-                        if (d < bestDist) { bestDist = d; bestPos = p; }
-                        ++p;
-                    }
-                    if (bestPos != std::string::npos) {
-                        s.insert(bestPos + hit.word.size(), "]]");
-                        s.insert(bestPos, "[[");
-                    }
-                }
-                return trimAscii(s);
+                return buildCleanLineAndSpan(li, nullptr, nullptr);
             };
 
             std::string spatial;

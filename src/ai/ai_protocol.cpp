@@ -160,6 +160,56 @@ int countTargetScriptChars(const ScriptCounts& sc, TargetScript ts) {
     return 0;
 }
 
+bool matchInlineEnclosureCloseCp(uint32_t openCp, uint32_t& outCloseCp) {
+    switch (openCp) {
+        case '(':    outCloseCp = ')';    return true;
+        case '[':    outCloseCp = ']';    return true;
+        case '`':    outCloseCp = '`';    return true;
+        case '"':    outCloseCp = '"';    return true;
+        case 0xFF08: outCloseCp = 0xFF09; return true; // （ ）
+        case 0x3010: outCloseCp = 0x3011; return true; // 【 】
+        case 0x201C: outCloseCp = 0x201D; return true; // “ ”
+        case 0x300C: outCloseCp = 0x300D; return true; // 「 」
+        case 0x300E: outCloseCp = 0x300F; return true; // 『 』
+        case 0x00AB: outCloseCp = 0x00BB; return true; // « »
+        default: return false;
+    }
+}
+
+// Strips interior parenthetical, quoted, or backticked verbatim spans (e.g. `(xióng māo mèi, ...)`,
+// `"la vie en rose"`, `` `npm install` ``) while keeping whole-sentence outer quotes intact.
+std::string stripInteriorVerbatimSpans(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (size_t pos = 0; pos < s.size(); ) {
+        const size_t b0 = pos;
+        const uint32_t cp = decodeUtf8Codepoint(s, pos);
+        uint32_t closeCp = 0;
+        if (matchInlineEnclosureCloseCp(cp, closeCp)) {
+            int depth = 1;
+            size_t scan = pos;
+            size_t closeEnd = std::string::npos;
+            while (scan < s.size()) {
+                const uint32_t c = decodeUtf8Codepoint(s, scan);
+                if (closeCp != cp && c == cp) {
+                    ++depth;
+                } else if (c == closeCp && --depth == 0) {
+                    closeEnd = scan;
+                    break;
+                }
+            }
+            const bool wrapsWholeSentence = (b0 == 0 && closeEnd != std::string::npos && closeEnd + 4 >= s.size());
+            if (closeEnd != std::string::npos && !wrapsWholeSentence) {
+                out.push_back(' ');
+                pos = closeEnd;
+                continue;
+            }
+        }
+        out.append(s, b0, pos - b0);
+    }
+    return out;
+}
+
 } // namespace
 
 bool sentenceMatchesTargetLanguage(const std::string& sentence,
@@ -233,6 +283,7 @@ bool translationHasUntranslatedSourceLeak(const std::string& sourcePlain,
     if (ts != TargetScript::Other && tgtChars == 0 && trSc.total() >= 3) return true;
 
     // 3) Code-switched Latin prose leaked into non-Latin or cross-language translations
+    //    (evaluated after stripping interior parenthetical/quoted/code spans that translations preserve verbatim)
     auto collectPureLowerSeq = [](const std::string& s) {
         std::vector<std::string> seq;
         for (size_t i = 0; i < s.size(); ) {
@@ -260,49 +311,69 @@ bool translationHasUntranslatedSourceLeak(const std::string& sourcePlain,
         return seq;
     };
 
-    if (ts != TargetScript::Other && ts != TargetScript::El && srcSc.latin >= 4 && trSc.latin >= 4) {
-        if (trSc.latin >= 8 && containsEnoughEnglishFunctionWords(tr) && trSc.latin > tgtChars * 2) return true;
+    const std::string srcUnq = stripInteriorVerbatimSpans(src);
+    const std::string trUnq = stripInteriorVerbatimSpans(tr);
+    const ScriptCounts srcUnqSc = countScriptsUtf8(srcUnq);
+    const ScriptCounts trUnqSc = countScriptsUtf8(trUnq);
 
-        const auto srcSeq = collectPureLowerSeq(src);
-        const auto trSeq = collectPureLowerSeq(tr);
+    if (ts != TargetScript::Other && ts != TargetScript::El && srcUnqSc.latin >= 4 && trUnqSc.latin >= 4) {
+        if (trUnqSc.latin >= 8 && containsEnoughEnglishFunctionWords(trUnq) && trUnqSc.latin > tgtChars * 2) {
+            return true;
+        }
+
+        // Script-neutral prose dominance across ALL writing systems (Cyrillic, Arabic, Thai, Indic, CJK, Kana, Hangul, etc.)
+        const bool srcIsLatinProse = (srcUnqSc.latin >= 6 && srcUnqSc.latin * 4 >= srcUnqSc.total() * 3);
+        const auto srcSeq = collectPureLowerSeq(srcUnq);
+        const auto trSeq = collectPureLowerSeq(trUnq);
         std::unordered_set<std::string> srcLower3;
         for (const auto& w : srcSeq) {
             if (countUtf8Codepoints(w) >= 3) srcLower3.insert(w);
         }
         size_t leakedLower = 0;
         for (const auto& w : trSeq) {
-            if (srcLower3.find(w) != srcLower3.end()) {
-                ++leakedLower;
-                if (hasNonAsciiLatinDiacritic(w)) return true;
-            }
+            if (srcLower3.find(w) != srcLower3.end()) ++leakedLower;
         }
-        if (leakedLower >= 3 && trSc.latin > tgtChars * 2) return true;
+        if (leakedLower >= 3 && trUnqSc.latin > tgtChars * 2) return true;
 
-        for (size_t ti = 0; ti + 1 < trSeq.size(); ++ti) {
-            if (countUtf8Codepoints(trSeq[ti]) < 3 && countUtf8Codepoints(trSeq[ti + 1]) < 3) continue;
-            for (size_t si = 0; si + 1 < srcSeq.size(); ++si) {
-                if (trSeq[ti] == srcSeq[si] && trSeq[ti + 1] == srcSeq[si + 1]) return true;
+        auto hasSharedTokenRun = [&](size_t runLen) -> bool {
+            if (trSeq.size() < runLen || srcSeq.size() < runLen) return false;
+            for (size_t ti = 0; ti + runLen <= trSeq.size(); ++ti) {
+                bool anySubstantive = false;
+                for (size_t k = 0; k < runLen; ++k) {
+                    if (countUtf8Codepoints(trSeq[ti + k]) >= 3) { anySubstantive = true; break; }
+                }
+                if (!anySubstantive) continue;
+                for (size_t si = 0; si + runLen <= srcSeq.size(); ++si) {
+                    bool match = true;
+                    for (size_t k = 0; k < runLen; ++k) {
+                        if (trSeq[ti + k] != srcSeq[si + k]) { match = false; break; }
+                    }
+                    if (match) return true;
+                }
             }
+            return false;
+        };
+        if (srcIsLatinProse) {
+            if (hasSharedTokenRun(3) || (trUnqSc.latin > tgtChars * 2 && hasSharedTokenRun(2))) return true;
+        } else if (trUnqSc.latin > tgtChars * 2 && hasSharedTokenRun(4)) {
+            return true;
         }
     }
 
     const bool tgtIsEn = (low.find("english") != std::string::npos || low == "en" || low.rfind("en-", 0) == 0);
-    if (tgtIsEn && srcSc.latin >= 6 && trSc.latin >= 6) {
-        const auto srcSeq = collectPureLowerSeq(src);
-        const auto trSeq = collectPureLowerSeq(tr);
+    if (tgtIsEn && srcUnqSc.latin >= 6 && trUnqSc.latin >= 6) {
+        const auto srcSeq = collectPureLowerSeq(srcUnq);
+        const auto trSeq = collectPureLowerSeq(trUnq);
         std::unordered_set<std::string> srcSet(srcSeq.begin(), srcSeq.end());
         size_t leakedDiacriticWords = 0;
         size_t leakedLongWords = 0;
         for (const auto& w : trSeq) {
             if (srcSet.find(w) == srcSet.end()) continue;
-            if (hasNonAsciiLatinDiacritic(w)) {
-                ++leakedDiacriticWords;
-                if (countUtf8Codepoints(w) >= 5) return true;
-            }
+            if (hasNonAsciiLatinDiacritic(w)) ++leakedDiacriticWords;
             if (countUtf8Codepoints(w) >= 4) ++leakedLongWords;
         }
-        if (leakedDiacriticWords >= 2) return true;
-        if (!containsEnoughEnglishFunctionWords(src) && trSeq.size() >= 4 &&
+        if (leakedDiacriticWords >= 2 || (leakedDiacriticWords >= 1 && leakedLongWords >= 2)) return true;
+        if (!containsEnoughEnglishFunctionWords(srcUnq) && trSeq.size() >= 4 &&
             leakedLongWords >= 3 && leakedLongWords * 100 >= trSeq.size() * 45) {
             return true;
         }
@@ -311,6 +382,18 @@ bool translationHasUntranslatedSourceLeak(const std::string& sourcePlain,
 }
 
 namespace ai_detail {
+
+bool isTranslationRawSourceEcho(const std::string& sourcePlain,
+                                const std::string& translationPlain,
+                                const std::string& targetLang) {
+    const std::string src = trimAscii(sourcePlain);
+    const std::string tr = trimAscii(translationPlain);
+    if (tr.empty()) return true;
+    if (!src.empty() && (tr == src || isSameScriptNearEcho(src, tr))) return true;
+    const TargetScript ts = resolveTargetScript(targetLang);
+    if (ts != TargetScript::Other && countTargetScriptChars(countScriptsUtf8(tr), ts) == 0) return true;
+    return false;
+}
 
 bool textLeaksSourceScriptInsteadOfTarget(const std::string& text, const std::string& targetLang) {
     const std::string trimmed = trimAscii(text);
@@ -867,7 +950,13 @@ LlmJsonParseStatus parseAiExplainJsonDetailed(const std::string& rawLlm,
                     (ocrHit.hasSentenceContext ? "reverting to local sentence" : "suppressing stray sentence"));
             if (ocrHit.hasSentenceContext && !ocrHit.sentence.empty() &&
                 (ocrHit.fromDirectText || !looksLikeGarbledOcrText(ocrHit.sentence))) {
-                out.sentence = highlightWordInSentence(ocrHit.sentence, ocrHit.word, computeOcrWordRelPos(ocrHit));
+                const double rawRel = computeOcrWordRelPos(ocrHit);
+                out.sentence = !sentenceTargetWord.empty()
+                    ? highlightWordInSentence(ocrHit.sentence, sentenceTargetWord, rawRel)
+                    : HighlightedText{};
+                if (out.sentence.highlights.empty()) {
+                    out.sentence = highlightWordInSentence(ocrHit.sentence, ocrHit.word, rawRel);
+                }
             } else {
                 out.sentence = HighlightedText{};
             }

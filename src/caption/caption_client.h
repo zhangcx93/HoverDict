@@ -25,6 +25,9 @@ enum class CaptionRouteKind : uint8_t {
 struct ResolvedCaptionRoute {
     CaptionRouteKind kind = CaptionRouteKind::Unconfigured;
     InstalledModel localSpeechModel;
+    std::string externalSpeechEndpoint; // Non-empty when TwoStageLocalSpeech targets an external ASR API
+    std::string externalSpeechModel;
+    std::string externalSpeechApiKey;
     std::string primaryEndpoint;
     std::string primaryModel;
     std::string primaryApiKey;
@@ -40,8 +43,12 @@ struct ResolvedCaptionRoute {
 ResolvedCaptionRoute resolveCaptionRoute(const AppConfig& cfg,
                                          const ModelManager& modelMgr);
 
+// Resolves an OpenAI-compatible `/v1/audio/transcriptions` (or whisper.cpp `/inference`) URL
+// while preserving explicit `/audio/transcriptions` and `/inference` paths verbatim.
+std::string buildAudioTranscriptionsUrl(const std::string& chatOrBaseEndpoint);
+
 // Shared OpenAI-compatible `/v1/audio/transcriptions` multipart uploader used by both
-// OpenAI REST fallback and local speech multipart fallback.
+// OpenAI REST fallback and local/external speech multipart transcription.
 bool executeAudioTranscriptionsMultipart(const std::string& chatOrBaseEndpoint,
                                          const std::string& transcribeModel,
                                          const std::string& apiKey,
@@ -52,6 +59,12 @@ bool executeAudioTranscriptionsMultipart(const std::string& chatOrBaseEndpoint,
                                          std::string& outTranscript,
                                          std::string& outError,
                                          bool sendTemperatureZero = false);
+
+// Lightweight live probe of an External ASR endpoint/model using a short silent 16kHz WAV clip.
+bool testExternalAsrConnection(const AppConfig& cfg,
+                               std::string& outError,
+                               const std::atomic<bool>* cancelFlag = nullptr,
+                               int timeoutMs = 15000);
 
 struct CaptionTurnCallbacks {
     std::function<void(const std::string& draftOriginal)> onOriginalDraft;

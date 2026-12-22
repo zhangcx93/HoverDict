@@ -1,5 +1,6 @@
 #include "caption/caption_orchestrator.h"
 #include "caption/caption_stream_align.h"
+#include "caption/caption_text_format.h"
 #include "common/i18n.h"
 #include "common/log.h"
 #include "common/utf8.h"
@@ -14,15 +15,12 @@ namespace {
 bool isRealtimeRouteKind(CaptionRouteKind k) {
     return k == CaptionRouteKind::RealtimeGeminiLive || k == CaptionRouteKind::RealtimeOpenAi;
 }
-
 bool routeSupportsTranslation(CaptionDisplayMode mode, bool routeResolved, const ResolvedCaptionRoute& route) {
-    if (mode == CaptionDisplayMode::OriginalOnly) return false;
-    return !routeResolved || (!route.translateEndpoint.empty() && !route.translateModel.empty());
+    return mode != CaptionDisplayMode::OriginalOnly &&
+           (!routeResolved || (!route.translateEndpoint.empty() && !route.translateModel.empty()));
 }
-
 std::string buildLiveTranslateContextInstruction(const CaptionSessionContext& ctx) {
-    std::string out;
-    if (!ctx.topic.empty()) out += "Context: " + ctx.topic + ".";
+    std::string out = ctx.topic.empty() ? std::string{} : ("Context: " + ctx.topic + ".");
     if (!ctx.glossary.empty()) {
         if (!out.empty()) out += " ";
         out += "Glossary (use these exact translations when heard): " + ctx.glossary;
@@ -59,9 +57,16 @@ void CaptionOrchestrator::applyStatusUpdate(uint64_t gen, bool warming, bool isE
     {
         std::lock_guard<std::mutex> lk(stateMu_);
         warmingUp_ = warming;
-        isErrorStatus_ = isErr;
-        if (resetListening) statusText_ = formatDefaultCaptionListeningStatus(cfgSnap_, src, isP);
-        else if (!st.empty()) statusText_ = st;
+        if (isErr && !st.empty()) {
+            errorState_.recordAsr(st, false);
+            isErrorStatus_ = true;
+            statusText_ = st;
+        } else {
+            errorState_.clearAsr();
+            isErrorStatus_ = false;
+            if (resetListening) statusText_ = formatDefaultCaptionListeningStatus(cfgSnap_, src, isP);
+            else if (!st.empty()) statusText_ = st;
+        }
     }
     notifyUpdated();
 }
@@ -119,11 +124,18 @@ void CaptionOrchestrator::wireFallbackCallbacks() {
             }
             warmingUp_ = false;
             reconcileCompletedFallbackChunk(reconciler_, segId, isCont, extendingExisting, dispMode, route, res,
-                                            platform::monotonicMs(), asyncTransActions, notifyContext, glossary);
+                                            platform::monotonicMs(), asyncTransActions, notifyContext,
+                                            glossary, cfg.targetLanguage);
             if (res.ok && res.errorMessage.empty()) {
+                errorState_.clearAsr();
+                if (route.kind == CaptionRouteKind::SinglePassCloudAudio ||
+                    route.kind == CaptionRouteKind::SinglePassLocalOmni) {
+                    errorState_.clearTranslation();
+                }
                 isErrorStatus_ = false;
                 statusText_ = formatDefaultCaptionListeningStatus(cfg, src, paused_.load(std::memory_order_acquire));
             } else if (!res.errorMessage.empty() && res.errorMessage != "Cancelled") {
+                errorState_.recordAsr(res.errorMessage, false);
                 isErrorStatus_ = true;
                 statusText_ = res.errorMessage;
             }
@@ -218,7 +230,10 @@ void CaptionOrchestrator::configureTranslationPoolLocked() {
             std::lock_guard<std::mutex> lk(stateMu_);
             if (cbEpoch != translationEpoch_) return;
             warmingUp_ = false;
-            changed = reconciler_.updateSegmentTranslation(segId, partialTrans, /*isFinalTranslation=*/isFinalJob,
+            streamSameLang_ = false;
+            const bool clearedErr = errorState_.clearTranslation();
+            changed = clearedErr ||
+                      reconciler_.updateSegmentTranslation(segId, partialTrans, /*isFinalTranslation=*/isFinalJob,
                                                            platform::monotonicMs(),
                                                            /*allowShorterReplacement=*/false,
                                                            /*isStreamingPartial=*/true, rev);
@@ -241,20 +256,26 @@ void CaptionOrchestrator::configureTranslationPoolLocked() {
             if (cbEpoch != translationEpoch_) return;
             warmingUp_ = false;
             if (ok && !finalTrans.empty()) {
-                changed = reconciler_.updateSegmentTranslation(segId, finalTrans, /*isFinalTranslation=*/isFinalJob,
+                streamSameLang_ = false;
+                const bool clearedErr = errorState_.clearTranslation();
+                changed = clearedErr ||
+                          reconciler_.updateSegmentTranslation(segId, finalTrans, /*isFinalTranslation=*/isFinalJob,
                                                                platform::monotonicMs(),
                                                                /*allowShorterReplacement=*/true,
                                                                /*isStreamingPartial=*/false, rev);
             } else if (ok && err == "suppressed_echo") {
+                streamSameLang_ = false;
+                errorState_.clearTranslation();
                 if (isFinalJob) reconciler_.markSegmentTranslationDone(segId);
                 changed = true;
             } else if (ok) {
+                streamSameLang_ = true;
+                errorState_.clearTranslation();
                 reconciler_.clearSegmentTranslationAndFinish(segId);
                 changed = true;
-            } else if (isFinalJob) {
-                reconciler_.markSegmentTranslationDone(segId);
-                changed = true;
-                if (!err.empty() && err != "Cancelled") { isErrorStatus_ = true; statusText_ = err; }
+            } else {
+                if (isFinalJob) { reconciler_.markSegmentTranslationDone(segId); changed = true; }
+                if (!err.empty() && err != "Cancelled" && errorState_.recordTranslation(err)) changed = true;
             }
         }
         if (isFinalJob) contextAccumulator_.notifyFinalizedSegment(sessGen);
@@ -283,6 +304,16 @@ void CaptionOrchestrator::configureTranslationPoolLocked() {
             liveTrans, liveSameLang, isFinalJob, targetLang, model, splitRev, cbEpoch, stateMu_, translationEpoch_,
             warmingUp_, cfgSnap_, cachedRoute_, reconciler_, specGate_, mergeRetrySegIds_, translationPool_,
             contextAccumulator_, cfgSnap, routeSnap, catchUpActions, shouldNotify);
+        {
+            std::lock_guard<std::mutex> lk(stateMu_);
+            if (cbEpoch == translationEpoch_) {
+                bool anyForeign = !liveSameLang && !liveTrans.empty();
+                for (const auto& c : completed) if (!c.trans.empty()) anyForeign = true;
+                if (anyForeign) streamSameLang_ = false;
+                else if (liveSameLang || !completed.empty()) streamSameLang_ = true;
+                if (errorState_.clearTranslation()) shouldNotify = true;
+            }
+        }
         if (shouldNotify) notifyUpdated();
         if (!catchUpActions.empty()) {
             const auto curMode = static_cast<CaptionDisplayMode>(displayMode_.load(std::memory_order_acquire));
@@ -313,10 +344,8 @@ void CaptionOrchestrator::notifyUpdated() {
     if (cb) cb();
 }
 
-void CaptionOrchestrator::submitTranslationActions(uint64_t gen,
-                                                   const AppConfig& cfg,
-                                                   const ResolvedCaptionRoute& route,
-                                                   CaptionDisplayMode mode,
+void CaptionOrchestrator::submitTranslationActions(uint64_t gen, const AppConfig& cfg,
+                                                   const ResolvedCaptionRoute& route, CaptionDisplayMode mode,
                                                    const std::vector<RealtimeSegmentAction>& actions) {
     if (dispatchCaptionTranslationActions(gen, cfg, route, mode, actions, stateMu_, reconciler_,
                                           specGate_, translationPool_, contextAccumulator_)) {
@@ -330,56 +359,59 @@ void CaptionOrchestrator::handleTurnUpdate(uint64_t gen, const CaptionTurnUpdate
     ResolvedCaptionRoute route;
     std::vector<RealtimeSegmentAction> actions;
     std::vector<uint64_t> sameLangCancelIds;
-    bool stateMutated = false;
-    bool apiNativeSameLang = false;
+    bool stateMutated = false, turnSameLang = false;
     const std::string glossary = contextAccumulator_.currentContext().glossary;
     {
         std::lock_guard<std::mutex> lk(stateMu_);
         if (gen != sessionGen_.load(std::memory_order_acquire) ||
-            !active_.load(std::memory_order_acquire) ||
-            paused_.load(std::memory_order_acquire)) return;
+            !active_.load(std::memory_order_acquire) || paused_.load(std::memory_order_acquire)) return;
         cfg = cfgSnap_;
         route = cachedRoute_;
         warmingUp_ = false;
+        const bool clearedErr = errorState_.clearAsr() ||
+                                (update.hasNativeTranslation && errorState_.clearTranslation());
         isErrorStatus_ = false;
         if (update.isFinal) {
-            const auto src = static_cast<AudioCaptureSource>(source_.load(std::memory_order_acquire));
-            statusText_ = formatDefaultCaptionListeningStatus(cfg, src, false);
+            statusText_ = formatDefaultCaptionListeningStatus(
+                cfg, static_cast<AudioCaptureSource>(source_.load(std::memory_order_acquire)), false);
         }
-        const bool stage2HandlesSameLang =
-            routeResolved_ && buildCaptionTranslateTarget(cfg, route).useLocalLinesSchema;
-        apiNativeSameLang = !update.hasNativeTranslation &&
-                            !stage2HandlesSameLang &&
-                            captionVerifiedApiSameLanguage(update.detectedLanguageCode, cfg.targetLanguage, update.fullText);
+        if (mode != CaptionDisplayMode::OriginalOnly) {
+            std::string probe = sanitizeCaptionTranscript(update.fullText, !update.isFinal, false, true);
+            if (!glossary.empty() && !probe.empty()) probe = applyGlossaryAsrTrapRepairs(probe, glossary);
+            if (!probe.empty()) {
+                turnSameLang = evaluateCaptionTurnSameLanguage(
+                    update.detectedLanguageCode, cfg.targetLanguage, probe, update.isFinal, streamSameLang_);
+            }
+            if (update.hasNativeTranslation && !trimAscii(update.nativeTranslation).empty()) {
+                turnSameLang = streamSameLang_ = false;
+            }
+        }
         const size_t prevSegs = reconciler_.segments().size();
         const bool prevTailStreaming = !reconciler_.segments().empty() && reconciler_.segments().back().streaming;
         const bool changed = reconciler_.applyTurnUpdate(
             update, platform::monotonicMs(),
-            !apiNativeSameLang && routeSupportsTranslation(mode, routeResolved_, route),
-            actions, glossary);
-        if (apiNativeSameLang) {
+            !turnSameLang && routeSupportsTranslation(mode, routeResolved_, route),
+            actions, glossary, /*confirmedSameLanguage=*/turnSameLang);
+        if (turnSameLang) {
             for (const auto& act : actions) {
-                if (act.segId != 0) {
-                    specGate_.erase(act.segId);
-                    reconciler_.clearSegmentTranslationAndFinish(act.segId);
-                    sameLangCancelIds.push_back(act.segId);
-                }
+                if (act.segId != 0) { specGate_.erase(act.segId); sameLangCancelIds.push_back(act.segId); }
             }
             actions.clear();
         }
         const bool curTailStreaming = !reconciler_.segments().empty() && reconciler_.segments().back().streaming;
-        stateMutated = changed || !actions.empty() || !sameLangCancelIds.empty() ||
-                       reconciler_.segments().size() != prevSegs ||
-                       prevTailStreaming != curTailStreaming;
+        stateMutated = clearedErr || changed || !actions.empty() || !sameLangCancelIds.empty() ||
+                       reconciler_.segments().size() != prevSegs || prevTailStreaming != curTailStreaming;
     }
     if (!stateMutated) return;
 
     for (uint64_t sid : sameLangCancelIds) translationPool_.cancelSegment(gen, sid, update.isFinal);
-    notifyUpdated();
-    if ((update.hasNativeTranslation || apiNativeSameLang) && update.isFinal) {
+    if ((update.hasNativeTranslation || turnSameLang) && update.isFinal) {
         contextAccumulator_.notifyFinalizedSegment(gen);
     }
-    if (!actions.empty()) submitTranslationActions(gen, cfg, route, mode, actions);
+    const bool notifiedByTrans = !actions.empty() &&
+        dispatchCaptionTranslationActions(gen, cfg, route, mode, actions, stateMu_, reconciler_,
+                                          specGate_, translationPool_, contextAccumulator_);
+    if (!notifiedByTrans) notifyUpdated();
 }
 
 void CaptionOrchestrator::handleRealtimeSessionBoundary(uint64_t gen) {
@@ -443,14 +475,12 @@ void CaptionOrchestrator::start(const AppConfig& cfg) {
         if (sessionCancel_) sessionCancel_->store(true, std::memory_order_release);
         sessionCancel_ = newCancel;
         cfgSnap_ = cfg;
-        routeResolved_ = false;
-        wsFallbackForced_ = false;
-        pendingBackfillOnRouteResolve_ = false;
+        routeResolved_ = wsFallbackForced_ = pendingBackfillOnRouteResolve_ = streamSameLang_ = false;
         reconciler_.sealSessionForStop(platform::monotonicMs());
         specGate_.clear();
         mergeRetrySegIds_.clear();
-        isErrorStatus_ = false;
-        warmingUp_ = false;
+        isErrorStatus_ = warmingUp_ = false;
+        errorState_.clearAll();
         statusText_ = formatDefaultCaptionListeningStatus(cfg, src, false);
         configureTranslationPoolLocked();
     }
@@ -480,11 +510,10 @@ void CaptionOrchestrator::stopAsync() {
     {
         std::lock_guard<std::mutex> lk(stateMu_);
         if (sessionCancel_) sessionCancel_->store(true, std::memory_order_release);
-        pendingBackfillOnRouteResolve_ = false;
+        pendingBackfillOnRouteResolve_ = streamSameLang_ = warmingUp_ = false;
         reconciler_.sealSessionForStop(platform::monotonicMs());
         specGate_.clear();
         mergeRetrySegIds_.clear();
-        warmingUp_ = false;
     }
     fallbackPipeline_.resetSession(newGen);
     localSpeechStream_.requestStopAndUnload(newGen);
@@ -533,9 +562,11 @@ void CaptionOrchestrator::setPaused(bool paused, const AppConfig& cfg) {
         std::lock_guard<std::mutex> lk(stateMu_);
         cfgSnap_ = cfg;
         if (!paused && routeResolved_ && cachedRoute_.kind == CaptionRouteKind::Unconfigured) {
-            isErrorStatus_ = true;
             statusText_ = std::string(trUtf8(resolveUiLanguage(cfg.uiLanguage), StrId::CapStatusNeedAiOrModel));
+            isErrorStatus_ = true;
+            errorState_.recordAsr(statusText_, true);
         } else {
+            if (!errorState_.asrUnconfigured) errorState_.clearAsr();
             isErrorStatus_ = false;
             statusText_ = formatDefaultCaptionListeningStatus(cfg, src, paused);
         }
@@ -572,7 +603,12 @@ void CaptionOrchestrator::setSource(AudioCaptureSource source, const AppConfig& 
         {
             std::lock_guard<std::mutex> lk(stateMu_);
             cfgSnap_ = cfg;
-            if (!warmingUp_) { isErrorStatus_ = false; statusText_ = formatDefaultCaptionListeningStatus(cfg, source, isP); }
+            streamSameLang_ = false;
+            if (!warmingUp_) {
+                if (!errorState_.asrUnconfigured) errorState_.clearAsr();
+                isErrorStatus_ = false;
+                statusText_ = formatDefaultCaptionListeningStatus(cfg, source, isP);
+            }
         }
         signalCtrlWorker();
         notifyUpdated();
@@ -600,6 +636,7 @@ void CaptionOrchestrator::setDisplayMode(CaptionDisplayMode mode, const AppConfi
             // future translations after toggling OriginalOnly -> Bilingual!). `translationPool_.resetSession(gen)`
             // cleanly cancels every pending & in-flight job atomically via `poolEpoch_`.
             pendingBackfillOnRouteResolve_ = false;
+            errorState_.clearTranslation();
             specGate_.clear();
             reconciler_.finishNonActiveStreamingSegments();
         } else if (prev == CaptionDisplayMode::OriginalOnly && isAct) {
@@ -649,6 +686,8 @@ void CaptionOrchestrator::updateConfig(const AppConfig& cfg) {
         liveTranslateChanged = (cfg.captionUseLiveTranslate != cfgSnap_.captionUseLiveTranslate);
         cfgSnap_ = cfg;
 
+        if (aiChanged || liveTranslateChanged) errorState_.clearAll();
+        if (aiChanged || targetLangChanged) streamSameLang_ = false;
         if (aiChanged) {
             routeResolved_ = false;
             wsFallbackForced_ = false;
@@ -697,13 +736,16 @@ void CaptionOrchestrator::updateConfig(const AppConfig& cfg) {
                    routeSnap.kind == CaptionRouteKind::RealtimeGeminiLive))) {
         signalCtrlWorker();
     }
-    if ((aiChanged || targetLangChanged || srcLangsChanged || uiLangChanged) && !srcChanged && !modeChanged) {
+    if ((aiChanged || liveTranslateChanged || targetLangChanged || srcLangsChanged || uiLangChanged) &&
+        !srcChanged && !modeChanged) {
         notifyUpdated();
     }
 }
 
 void CaptionOrchestrator::clearTranscript() {
     const uint64_t gen = sessionGen_.load(std::memory_order_acquire);
+    const auto src = static_cast<AudioCaptureSource>(source_.load(std::memory_order_acquire));
+    const bool isP = paused_.load(std::memory_order_acquire);
     realtimeSession_.discardOpenTurn();
     translationPool_.resetSession(gen);
     fallbackPipeline_.resetSession(gen);
@@ -711,15 +753,57 @@ void CaptionOrchestrator::clearTranscript() {
     {
         std::lock_guard<std::mutex> lk(stateMu_);
         pendingBackfillOnRouteResolve_ = false;
-        reconciler_.clear();
-        specGate_.clear();
-        mergeRetrySegIds_.clear();
+        streamSameLang_ = false;
+        reconciler_.clear(); specGate_.clear(); mergeRetrySegIds_.clear();
+        errorState_.clearTranslation(); errorState_.suppressedKey.clear();
+        if (!errorState_.asrUnconfigured) {
+            errorState_.clearAsr(); isErrorStatus_ = false;
+            statusText_ = formatDefaultCaptionListeningStatus(cfgSnap_, src, isP);
+        }
     }
     contextAccumulator_.clearContext();
     if (static_cast<ActiveAudioSink>(audioSink_.load(std::memory_order_acquire)) == ActiveAudioSink::RealtimeWs) {
         realtimeSession_.updateSessionContext({}, {});
     }
     notifyUpdated();
+}
+
+void CaptionOrchestrator::retryAfterError(const AppConfig& cfg) {
+    const uint64_t gen = sessionGen_.load(std::memory_order_acquire);
+    const bool isAct = active_.load(std::memory_order_acquire);
+    const auto src = static_cast<AudioCaptureSource>(source_.load(std::memory_order_acquire));
+    const auto mode = static_cast<CaptionDisplayMode>(displayMode_.load(std::memory_order_acquire));
+    std::vector<RealtimeSegmentAction> backfill;
+    AppConfig cfgSnap;
+    ResolvedCaptionRoute routeSnap;
+    bool needCtrl = false;
+    {
+        std::lock_guard<std::mutex> lk(stateMu_);
+        cfgSnap = cfgSnap_ = cfg;
+        const bool hadAsrErr = !errorState_.asrError.empty(), hadTransErr = !errorState_.translationError.empty();
+        errorState_.clearAll(); isErrorStatus_ = false;
+        statusText_ = formatDefaultCaptionListeningStatus(cfgSnap_, src, paused_.load(std::memory_order_acquire));
+        routeSnap = cachedRoute_;
+        if (isAct && !hadAsrErr && hadTransErr && routeResolved_ && routeSupportsTranslation(mode, true, routeSnap)) {
+            specGate_.clear();
+            backfill = reconciler_.collectUntranslatedRecent(6);
+            for (const auto& act : backfill) reconciler_.markSegmentStreaming(act.segId);
+        } else if (isAct && (hadAsrErr || !routeResolved_)) {
+            routeResolved_ = wsFallbackForced_ = false; specGate_.clear();
+            if (mode != CaptionDisplayMode::OriginalOnly) pendingBackfillOnRouteResolve_ = true;
+            needCtrl = true;
+        }
+    }
+    if (!backfill.empty()) submitTranslationActions(gen, cfgSnap, routeSnap, mode, backfill);
+    if (needCtrl) signalCtrlWorker();
+    notifyUpdated();
+}
+
+void CaptionOrchestrator::dismissError() {
+    const auto mode = static_cast<CaptionDisplayMode>(displayMode_.load(std::memory_order_acquire));
+    bool changed = false;
+    { std::lock_guard<std::mutex> lk(stateMu_); changed = errorState_.dismissActive(mode); }
+    if (changed) notifyUpdated();
 }
 
 CaptionViewSnapshot CaptionOrchestrator::snapshot() const {
@@ -738,6 +822,7 @@ CaptionViewSnapshot CaptionOrchestrator::snapshot() const {
     snap.warmingUp = warmingUp_;
     snap.statusText = statusText_;
     snap.isErrorStatus = isErrorStatus_;
+    errorState_.applyToSnapshot(snap, formatDefaultCaptionListeningStatus(cfgSnap_, snap.source, snap.paused));
     snap.providerBadge = providerBadge_;
     snap.lastSpeechMs = reconciler_.lastActivityMs();
     snap.segments.assign(reconciler_.segments().begin(), reconciler_.segments().end());
@@ -788,7 +873,7 @@ void CaptionOrchestrator::ctrlWorkerLoop() {
                 if (forcedFallback) applyForcedRestCaptionFallback(route);
                 if (gen == sessionGen_.load(std::memory_order_acquire) && active_.load(std::memory_order_acquire)) {
                     const bool wantLocalSpeech = (route.kind == CaptionRouteKind::TwoStageLocalSpeech);
-                    const bool needWarmup = wantLocalSpeech && !localSpeechStream_.isSpeechRuntimeRunning();
+                    const bool needWarmup = wantLocalSpeech && route.externalSpeechEndpoint.empty() && !localSpeechStream_.isSpeechRuntimeRunning();
                     const auto curDispMode = static_cast<CaptionDisplayMode>(displayMode_.load(std::memory_order_acquire));
                     std::vector<RealtimeSegmentAction> deferredBackfill;
                     {
@@ -797,15 +882,20 @@ void CaptionOrchestrator::ctrlWorkerLoop() {
                         routeResolved_ = true;
                         fallbackPipeline_.setLocalOnly(isLocalFallbackCaptionRoute(route.kind));
                         providerBadge_ = route.providerBadge;
-                        isErrorStatus_ = (route.kind == CaptionRouteKind::Unconfigured);
                         warmingUp_ = needWarmup;
-                        if (isErrorStatus_) {
+                        if (route.kind == CaptionRouteKind::Unconfigured) {
                             statusText_ = std::string(trUtf8(resolveUiLanguage(cfg.uiLanguage), StrId::CapStatusNeedAiOrModel));
-                        } else if (needWarmup) {
-                            statusText_ = trFmtUtf8(resolveUiLanguage(cfg.uiLanguage),
-                                                    StrId::CapStatusWarmingModelFmt, route.localSpeechModel.displayName);
+                            isErrorStatus_ = true;
+                            errorState_.recordAsr(statusText_, true);
                         } else {
-                            statusText_ = formatDefaultCaptionListeningStatus(cfg, wantSource, wantPaused);
+                            errorState_.clearAsr();
+                            isErrorStatus_ = false;
+                            if (needWarmup) {
+                                statusText_ = trFmtUtf8(resolveUiLanguage(cfg.uiLanguage),
+                                                        StrId::CapStatusWarmingModelFmt, route.localSpeechModel.displayName);
+                            } else {
+                                statusText_ = formatDefaultCaptionListeningStatus(cfg, wantSource, wantPaused);
+                            }
                         }
                         if (pendingBackfillOnRouteResolve_) {
                             pendingBackfillOnRouteResolve_ = false;
@@ -818,7 +908,7 @@ void CaptionOrchestrator::ctrlWorkerLoop() {
                         }
                     }
                     if (wantLocalSpeech) {
-                        localSpeechStream_.configureSession(gen, cfg, route.localSpeechModel, cancelSnap, needWarmup);
+                        localSpeechStream_.configureSession(gen, cfg, route.localSpeechModel, cancelSnap, needWarmup, route.externalSpeechEndpoint, route.externalSpeechModel, route.externalSpeechApiKey);
                         localSpeechStream_.setPaused(wantPaused);
                         audioSink_.store(static_cast<uint8_t>(ActiveAudioSink::LocalSpeech), std::memory_order_release);
                     } else if (static_cast<ActiveAudioSink>(audioSink_.load(std::memory_order_acquire)) == ActiveAudioSink::LocalSpeech) {
@@ -832,7 +922,7 @@ void CaptionOrchestrator::ctrlWorkerLoop() {
             } else if (route.kind == CaptionRouteKind::TwoStageLocalSpeech &&
                        active_.load(std::memory_order_acquire) &&
                        gen == sessionGen_.load(std::memory_order_acquire)) {
-                localSpeechStream_.configureSession(gen, cfg, route.localSpeechModel, cancelSnap, false);
+                localSpeechStream_.configureSession(gen, cfg, route.localSpeechModel, cancelSnap, false, route.externalSpeechEndpoint, route.externalSpeechModel, route.externalSpeechApiKey);
                 localSpeechStream_.setPaused(wantPaused);
                 audioSink_.store(static_cast<uint8_t>(ActiveAudioSink::LocalSpeech), std::memory_order_release);
             } else if (static_cast<ActiveAudioSink>(audioSink_.load(std::memory_order_acquire)) == ActiveAudioSink::LocalSpeech) {
@@ -932,7 +1022,7 @@ void CaptionOrchestrator::ctrlWorkerLoop() {
                             }
                         },
                         [this](const std::string& errMsg) {
-                            { std::lock_guard<std::mutex> lk(stateMu_); statusText_ = errMsg; isErrorStatus_ = true; }
+                            { std::lock_guard<std::mutex> lk(stateMu_); errorState_.recordAsr(errMsg, false); statusText_ = errMsg; isErrorStatus_ = true; }
                             notifyUpdated();
                         });
                     capSource = wantSource;

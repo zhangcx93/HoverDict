@@ -207,6 +207,30 @@ HighlightedText buildCleanedSentenceHighlight(const std::string& rawSentMarked,
 
 } // namespace
 
+namespace ai_detail {
+
+bool isConfidentInstalledScriptProse(const OcrHit& hit) {
+    const ScriptCounts sentSc = countScriptsUtf8(hit.sentence);
+    if (sentSc.kana >= 2 || sentSc.hangul >= 2) return true;
+    const size_t wordCps = countUtf8Codepoints(hit.word);
+    if (sentSc.cjk >= 10 && wordCps >= 2 &&
+        hit.lineSubstantiveWords >= 4 &&
+        hit.lineKnownWords * 5 >= hit.lineSubstantiveWords * 4) {
+        return true;
+    }
+    if (sentSc.cjk == 0 && !hit.lineWords.empty()) {
+        int groundedLatinWords = 0;
+        for (const auto& lw : hit.lineWords) {
+            std::string cl = cleanLookupToken(lw.text);
+            if (countUtf8Codepoints(cl) >= 4 && !looksLikeMojibakeToken(lw.text)) ++groundedLatinWords;
+        }
+        return groundedLatinWords >= 3;
+    }
+    return false;
+}
+
+} // namespace ai_detail
+
 bool shouldUseSmartCloudHoverPipeline(const AppConfig& cfg,
                                       const OcrHit& ocrHit,
                                       const DictEntry* initialDict,
@@ -217,7 +241,7 @@ bool shouldUseSmartCloudHoverPipeline(const AppConfig& cfg,
     if (!ocrHit.found || ocrHit.word.empty()) return false;
     if (ocrHit.isProvisionalCjkChar || ocrHit.ocrContradictedByGlyphMatch) return false;
     if (!ocrHit.fromDirectText) {
-        if (ocrHit.hasUninstalledRequestedScript) return false;
+        if (ocrHit.hasUninstalledRequestedScript && !isConfidentInstalledScriptProse(ocrHit)) return false;
         if (looksLikeMojibakeToken(ocrHit.word) || looksLikeMojibakeToken(ocrHit.rawToken) ||
             isDigitCorruptedOcrToken(ocrHit.rawToken, ocrHit.word)) return false;
         if (ocrHit.lineSubstantiveWords >= 3 && ocrHit.lineKnownWords * 5 < ocrHit.lineSubstantiveWords * 3) {

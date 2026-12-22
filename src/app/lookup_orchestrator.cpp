@@ -1,59 +1,18 @@
 #include "app/lookup_orchestrator.h"
+#include "app/hover_lookup_pipeline.h"
 #include "ai/ai_client.h"
-#include "ai/ai_pipeline.h"
 #include "common/i18n.h"
 #include "common/log.h"
 #include "common/utf8.h"
-#include "dict/phonetic_utils.h"
-#include "ocr/selectable_text_picker.h"
 #include "platform/display.h"
 #include "platform/platform.h"
 
 #include <algorithm>
-#include <cmath>
 #include <vector>
 
 namespace hoverdict {
 
 namespace {
-
-bool isUniformNearCursor(const CapturedImage& img) {
-    if (!img.valid()) return true;
-    const float pxScale = std::max(1.0f, img.pixelScale);
-    const float sc = std::max(1.0f, static_cast<float>(img.dpi) / 96.0f) * pxScale;
-    const int cx = static_cast<int>(std::lround((img.cursorX - img.screenX) * pxScale));
-    const int cy = static_cast<int>(std::lround((img.cursorY - img.screenY) * pxScale));
-    const int halfW = static_cast<int>(std::round(48.0f * sc));
-    const int halfH = static_cast<int>(std::round(28.0f * sc));
-    const int x0 = std::max(0, cx - halfW);
-    const int y0 = std::max(0, cy - halfH);
-    const int x1 = std::min(img.width - 1, cx + halfW);
-    const int y1 = std::min(img.height - 1, cy + halfH);
-    if (x0 > x1 || y0 > y1) return true;
-
-    const size_t idx0 = (static_cast<size_t>(y0) * img.width + x0) * 4;
-    const int b0 = img.bgra[idx0], g0 = img.bgra[idx0 + 1], r0 = img.bgra[idx0 + 2];
-    for (int y = y0; y <= y1; y += 2) {
-        for (int x = x0; x <= x1; x += 2) {
-            const size_t idx = (static_cast<size_t>(y) * img.width + x) * 4;
-            if (std::abs(static_cast<int>(img.bgra[idx]) - b0) > 6 ||
-                std::abs(static_cast<int>(img.bgra[idx + 1]) - g0) > 6 ||
-                std::abs(static_cast<int>(img.bgra[idx + 2]) - r0) > 6) {
-                return false;
-            }
-        }
-    }
-    return true;
-}
-
-DictEntry lookupOrPlaceholder(DictManager& mgr, const std::string& word) {
-    DictEntry e = mgr.lookup(word);
-    if (!e.found) {
-        e.headword = word;
-        e.queriedWord = word;
-    }
-    return e;
-}
 
 void populateAiWordHighlightUpdate(AiPayload& aip,
                                    const CapturedImage& img,
@@ -145,48 +104,6 @@ uint64_t LookupOrchestrator::submitJob(bool isParagraphRegion, int cursorX, int 
                               *deps_.cfg, std::move(cancelFlag), std::move(aiGate),
                               hasDirectHit, std::move(directHit) });
     return reqId;
-}
-
-bool LookupOrchestrator::probeVisionCapability(const AppConfig& cfgSnap, bool aiEnabled,
-                                               const std::atomic<bool>* cancelFlag) {
-    if (aiEnabled && cfgSnap.ai.effectiveProvider() == AiProvider::ExternalLocal &&
-        cfgSnap.ai.effectiveVisionEnabled()) {
-        probeOllamaModelCapabilities(cfgSnap.ai.effectivePrimaryEndpoint(),
-                                     cfgSnap.ai.effectivePrimaryModel(),
-                                     cfgSnap.ai.effectivePrimaryApiKey(),
-                                     cancelFlag);
-        if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) return false;
-    }
-    return aiEnabled && cfgSnap.ai.effectiveVisionEnabled() &&
-        endpointModelSupportsVision(cfgSnap.ai.effectivePrimaryEndpoint(), cfgSnap.ai.effectivePrimaryModel());
-}
-
-void LookupOrchestrator::publishAiAndAlignments(
-    uint64_t reqId, const AppConfig& cfgSnap, bool runPhase2Align,
-    std::unique_ptr<AiPayload> aip, AiExplainResult&& aiRes,
-    const std::function<DictEntry(const std::string&)>& /*dictLookupFn*/,
-    const std::atomic<bool>* cancelFlag) {
-    const bool hasTrans = !aiRes.sentence.text.empty() && !aiRes.translation.text.empty();
-    const bool shouldAlign = runPhase2Align && hasTrans;
-    HighlightedText sentSnap = shouldAlign ? aiRes.sentence : HighlightedText{};
-    HighlightedText transSnap = shouldAlign ? aiRes.translation : HighlightedText{};
-    aip->result = std::move(aiRes);
-    UiEvent ev;
-    ev.kind = UiEvent::Kind::AiResult;
-    ev.ai = std::move(aip);
-    deps_.postUiEvent(std::move(ev));
-
-    if (shouldAlign && !(cancelFlag && cancelFlag->load(std::memory_order_acquire))) {
-        std::vector<WordAlignment> refined;
-        if (AiClient::alignSentencePair(cfgSnap, sentSnap, transSnap, refined, cancelFlag) &&
-            !(cancelFlag && cancelFlag->load(std::memory_order_acquire)) && !refined.empty()) {
-            UiEvent aev;
-            aev.kind = UiEvent::Kind::AiAlignments;
-            aev.requestId = reqId;
-            aev.alignments = std::move(refined);
-            deps_.postUiEvent(std::move(aev));
-        }
-    }
 }
 
 void LookupOrchestrator::startParagraphTranslate(const RectI& regionRect) {
@@ -487,141 +404,8 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
     if (cancelFlag->load(std::memory_order_acquire)) return;
     const auto tOcrDone = std::chrono::steady_clock::now();
 
-    const AiProvider prov = cfgSnap.ai.effectiveProvider();
     const bool aiEnabled = isAiEffectivelyConfigured(cfgSnap);
-    const bool isCloudProvider = (prov == AiProvider::CloudApi);
-
-    if (!hit.found) {
-        bool uniform = isUniformNearCursor(img);
-        bool useVision = (aiEnabled && !uniform)
-            ? probeVisionCapability(cfgSnap, aiEnabled, cancelFlag.get())
-            : false;
-        if (cancelFlag->load(std::memory_order_acquire)) return;
-        logInfo("Local OCR found no word under cursor; trying Vision fallback=" +
-                std::string((aiEnabled && useVision && !uniform) ? "yes" : "no") +
-                (uniform ? " (uniform cursor patch)" : ""));
-        if (!aiEnabled || !useVision || uniform) {
-            postMissed(false);
-            return;
-        }
-
-        {
-            auto off = std::make_unique<OfflinePayload>();
-            off->requestId = reqId;
-            off->capInfo = img.cloneMetadata();
-            off->aiPending = true;
-            off->isVisionFallbackPending = true;
-            UiEvent ev;
-            ev.kind = UiEvent::Kind::OfflineReady;
-            ev.offline = std::move(off);
-            deps_.postUiEvent(std::move(ev));
-        }
-
-        const bool isCloud = (cfgSnap.ai.effectiveProvider() == AiProvider::CloudApi);
-        const int cropMaxW = 960;
-        const int cropMaxH = isCloud ? 600 : 580;
-        const int cropJpegQ = 85;
-
-        // Prepare CJK stroke hint and 3-panel JPEG locally BEFORE waiting on the 200ms hold gate
-        // (zero network cost if cancelled early; eliminates 40-80ms of post-hold encoding delay).
-        auto dictLookupFn = [this](const std::string& w) { return deps_.dictMgr->lookup(w); };
-        CjkGlyphMatch cjkMatch;
-        attachCjkPixelGlyphHint(deps_.cjkGlyphMatcher, dictLookupFn, cfgSnap, img, hit, cjkMatch);
-        if (cancelFlag->load(std::memory_order_acquire)) return;
-
-        std::vector<uint8_t> jpeg;
-        const int glyphH = cjkMatch.valid ? cjkMatch.glyphScreenRect.height() : 0;
-        bool encoded = IScreenCapture::encodeRoiWithCursorMarkerJpeg(
-            img, jpeg, cropMaxW, cropJpegQ, nullptr, VlmCropMode::VisionFallback, cropMaxH, glyphH);
-        if (!encoded || cancelFlag->load(std::memory_order_acquire)) {
-            postAiDone(false);
-            return;
-        }
-
-        if (job.aiGate && !job.aiGate->waitUntilReleasedOrCancelled(*cancelFlag)) {
-            return;
-        }
-
-        std::shared_ptr<void> localAiGuard;
-        std::string wakeErr;
-        if (deps_.prepareLocalAi &&
-            !deps_.prepareLocalAi(cfgSnap, cancelFlag.get(), localAiGuard, wakeErr)) {
-            if (!cancelFlag->load(std::memory_order_acquire)) {
-                postAiDone(false, wakeErr);
-            }
-            return;
-        }
-
-        // Defer inline alignments on Cloud hover into background Phase-2 alignSentencePair and stream
-        // early word+meaning fields progressively so the popup updates ~500ms before full translation completes.
-        auto onVisionPartial = [this, reqId, cfgSnap, dictLookupFn, &cjkMatch, cancelFlag](AiExplainResult partial) {
-            if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) return;
-            std::string cleanW = sanitizeAiWord(partial.word);
-            if (cleanW.empty()) return;
-            if (countScriptsUtf8(cleanW).cjk > 0 && cjkMatch.valid && cjkMatch.isStrong &&
-                cleanW.find(cjkMatch.topCharUtf8) == std::string::npos) return;
-            partial.word = cleanW;
-            auto aip = std::make_unique<AiPayload>();
-            aip->requestId = reqId;
-            aip->hasCorrectedDict = true;
-            aip->headwordReplaced = true;
-            aip->correctedDict = lookupOrPlaceholder(*deps_.dictMgr, cleanW);
-            stripMismatchedChineseDictForContext(aip->correctedDict, partial.sentence.text, partial.phonetic, partial.sourceLang);
-            applyAiDictionaryGaps(aip->correctedDict, partial, cfgSnap.targetLanguage, dictLookupFn);
-            aip->result = std::move(partial);
-            UiEvent ev;
-            ev.kind = UiEvent::Kind::AiResult;
-            ev.ai = std::move(aip);
-            deps_.postUiEvent(std::move(ev));
-        };
-        AiExplainResult aiRes = AiClient::explainAndTranslate(
-            cfgSnap, hit, jpeg, cancelFlag.get(), &img.context, nullptr, /*deferAlignments=*/isCloud,
-            isCloud ? onVisionPartial : std::function<void(AiExplainResult)>{});
-        if (cancelFlag->load(std::memory_order_acquire)) return;
-        refineVlmLookAlikeWithGlyphMatcher(deps_.cjkGlyphMatcher, dictLookupFn, cfgSnap, img, hit, cjkMatch,
-                                           cancelFlag.get(), aiRes);
-        if (cancelFlag->load(std::memory_order_acquire)) return;
-
-        std::string cleanWord = sanitizeAiWord(aiRes.word);
-        if (aiRes.ok && !cleanWord.empty()) {
-            aiRes.word = cleanWord;
-            auto aip = std::make_unique<AiPayload>();
-            aip->requestId = reqId;
-            aip->hasCorrectedDict = true;
-            aip->headwordReplaced = true;
-            TypoResolutionResult typoRes = resolveSpellingTypoCorrection(
-                "", nullptr, aiRes, cfgSnap.targetLanguage, dictLookupFn, false);
-            if (typoRes.applied) {
-                cleanWord = typoRes.correctedWord;
-                aip->correctedDict = std::move(typoRes.correctedDict);
-                logInfo("AI vision spelling typo fix '" + typoRes.originalTypo + "' -> '" + cleanWord + "'");
-            } else {
-                aip->correctedDict = lookupOrPlaceholder(*deps_.dictMgr, cleanWord);
-                stripMismatchedChineseDictForContext(aip->correctedDict, aiRes.sentence.text, aiRes.phonetic, aiRes.sourceLang);
-                applyAiDictionaryGaps(aip->correctedDict, aiRes, cfgSnap.targetLanguage, dictLookupFn);
-            }
-            const std::string& locateWord = !aiRes.typoOf.empty() ? aiRes.typoOf : cleanWord;
-            const bool locateWordHasCjk = countScriptsUtf8(locateWord).cjk > 0;
-            WordLocateHint locHint;
-            if (locateWordHasCjk && cjkMatch.valid && !cjkMatch.glyphScreenRect.empty()) {
-                locHint.knownCharRect = cjkMatch.glyphScreenRect;
-                if (cjkMatch.isStrong && locateWord.find(cjkMatch.topCharUtf8) != std::string::npos) {
-                    locHint.anchoredSubChar = cjkMatch.topCharUtf8;
-                    locHint.knownText = cjkMatch.topCharUtf8;
-                }
-            }
-            attachSentenceContextToLocateHint(aiRes.sentence, locateWord, locHint);
-            locHint.allowSyntheticFallback = true;
-            populateAiWordHighlightUpdate(*aip, img, locateWordRectAtCursor(img, locateWord, locHint));
-            publishAiAndAlignments(reqId, cfgSnap, /*runPhase2Align=*/true, std::move(aip), std::move(aiRes),
-                                   dictLookupFn, cancelFlag.get());
-        } else {
-            postAiDone(aiRes.ok, aiRes.ok ? "" : aiRes.errorMessage);
-        }
-        return;
-    }
-
-    {
+    if (hit.found) {
         std::string sn = (hit.hasSentenceContext && !hit.sentence.empty()) ? truncateUtf8Bytes(hit.sentence, 160) : std::string{};
         for (char& ch : sn) if (ch == '\r' || ch == '\n') ch = ' ';
         logInfo("OCR hit '" + hit.word + "' in " + std::to_string(static_cast<int>(hit.elapsedMs)) + "ms" +
@@ -632,271 +416,125 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
                 (!sn.empty() ? (" | sent=\"" + sn + "\"") : ""));
     }
 
-    DictEntry entry = lookupOrPlaceholder(*deps_.dictMgr, hit.word);
-    stripMismatchedChineseDictForContext(entry, !hit.paragraphContext.empty() ? hit.paragraphContext : hit.sentence);
-    DictEntry initialDict = entry;
-    const auto tDictDone = std::chrono::steady_clock::now();
-    logInfo("Offline ready '" + hit.word + "' [phases: cap=" +
-            std::to_string(static_cast<int>(std::chrono::duration<double, std::milli>(tCapDone - tJob0).count())) + "ms ocr=" +
-            std::to_string(static_cast<int>(std::chrono::duration<double, std::milli>(tOcrDone - tCapDone).count())) + "ms dict=" +
-            std::to_string(static_cast<int>(std::chrono::duration<double, std::milli>(tDictDone - tOcrDone).count())) + "ms]");
+    std::shared_ptr<void> localAiGuard;
+    bool stage1Published = false;
+    const bool hadOcrHit = hit.found;
 
-    if (!job.hasDirectHit && !hit.fromDirectText && !hit.wordRect.empty()) {
-        hit.wordRect = refineOcrWordRectToInk(img, hit);
-    }
-
-    {
+    HoverLookupEnv env{ deps_.dictMgr, deps_.cjkGlyphMatcher };
+    HoverLookupHooks hooks;
+    hooks.onOfflineReady = [&](const DictEntry& offlineEntry, const OcrHit& refinedHit, bool isVisionFallbackPending) {
+        if (cancelFlag->load(std::memory_order_acquire)) return;
         auto off = std::make_unique<OfflinePayload>();
         off->requestId = reqId;
-        off->entry = std::move(entry);
-        off->ocrHit = hit;
-        off->ocrHit.lineWords.clear();
-        off->ocrHit.spatialLinesContext.clear();
-        if (!hit.wordRect.empty()) {
-            if (job.hasDirectHit) {
-                const bool lightCard = !cfgSnap.captionTransparent &&
-                    (cfgSnap.theme == "light" || (cfgSnap.theme != "dark" && !platform::isSystemDarkMode()));
-                off->wordBackdrop.isDarkBackdrop = !lightCard;
-                off->wordBackdrop.luminance = lightCard ? 0.94f : (28.0f / 255.0f);
-                off->wordBackdrop.bgR = lightCard ? 242 : 24;
-                off->wordBackdrop.bgG = lightCard ? 244 : 28;
-                off->wordBackdrop.bgB = lightCard ? 248 : 38;
-                off->wordAnchor.enableContentWatch = false;
-            } else {
-                off->wordBackdrop = analyzeWordBackdrop(img, hit.wordRect);
-                off->wordSignature = extractWordContentSignature(img, hit.wordRect);
-                off->wordAnchor = platform::captureWordHighlightAnchor(img, hit.wordRect);
-            }
-        }
         off->capInfo = img.cloneMetadata();
         off->aiPending = aiEnabled;
+        off->isVisionFallbackPending = isVisionFallbackPending;
+        if (!isVisionFallbackPending) {
+            const auto tDictDone = std::chrono::steady_clock::now();
+            logInfo("Offline ready '" + refinedHit.word + "' [phases: cap=" +
+                    std::to_string(static_cast<int>(std::chrono::duration<double, std::milli>(tCapDone - tJob0).count())) + "ms ocr=" +
+                    std::to_string(static_cast<int>(std::chrono::duration<double, std::milli>(tOcrDone - tCapDone).count())) + "ms dict=" +
+                    std::to_string(static_cast<int>(std::chrono::duration<double, std::milli>(tDictDone - tOcrDone).count())) + "ms]");
+            off->entry = offlineEntry;
+            off->ocrHit = refinedHit;
+            off->ocrHit.lineWords.clear();
+            off->ocrHit.hoveredLine.clear();
+            off->ocrHit.spatialLinesContext.clear();
+            if (!refinedHit.wordRect.empty()) {
+                if (job.hasDirectHit) {
+                    const bool lightCard = !cfgSnap.captionTransparent &&
+                        (cfgSnap.theme == "light" || (cfgSnap.theme != "dark" && !platform::isSystemDarkMode()));
+                    off->wordBackdrop.isDarkBackdrop = !lightCard;
+                    off->wordBackdrop.luminance = lightCard ? 0.94f : (28.0f / 255.0f);
+                    off->wordBackdrop.bgR = lightCard ? 242 : 24;
+                    off->wordBackdrop.bgG = lightCard ? 244 : 28;
+                    off->wordBackdrop.bgB = lightCard ? 248 : 38;
+                    off->wordAnchor.enableContentWatch = false;
+                } else {
+                    off->wordBackdrop = analyzeWordBackdrop(img, refinedHit.wordRect);
+                    off->wordSignature = extractWordContentSignature(img, refinedHit.wordRect);
+                    off->wordAnchor = platform::captureWordHighlightAnchor(img, refinedHit.wordRect);
+                }
+            }
+        }
         UiEvent ev;
         ev.kind = UiEvent::Kind::OfflineReady;
         ev.offline = std::move(off);
         deps_.postUiEvent(std::move(ev));
-    }
-
-    if (!aiEnabled || cancelFlag->load(std::memory_order_acquire)) return;
-
-    const bool isCloud = isCloudProvider;
-    const bool needVisionCheck = !job.hasDirectHit &&
-        shouldAttachVisionForCloudLookup(hit, initialDict.found, img.context);
-    const bool attachVision = needVisionCheck &&
-        probeVisionCapability(cfgSnap, aiEnabled, cancelFlag.get());
-    if (cancelFlag->load(std::memory_order_acquire)) return;
-
-    // Prepare CJK stroke hint and 3-panel JPEG locally BEFORE waiting on the 200ms hold gate.
-    auto dictLookupFn = [this](const std::string& w) { return deps_.dictMgr->lookup(w); };
-    std::vector<uint8_t> jpeg;
-    CjkGlyphMatch cjkMatch;
-    bool usedVision = attachVision;
-    auto encodeHoverVisionJpeg = [&]() -> std::vector<uint8_t> {
-        if (!cjkMatch.valid) {
-            attachCjkPixelGlyphHint(deps_.cjkGlyphMatcher, dictLookupFn, cfgSnap, img, hit, cjkMatch);
-            if (cancelFlag->load(std::memory_order_acquire)) return {};
-        }
-        const VlmCropMode cropMode = hit.hasSentenceContext ? VlmCropMode::ProseParagraph : VlmCropMode::VisualScene;
-        const RectI* focusRect = (cropMode == VlmCropMode::ProseParagraph && !hit.paragraphRect.empty())
-            ? &hit.paragraphRect : nullptr;
-        const int cropMaxW = 960;
-        const int cropMaxH = isCloud ? 600 : 580;
-        const int cropJpegQ = 85;
-        const int glyphH = !hit.wordRect.empty() ? hit.wordRect.height()
-                                                 : (cjkMatch.valid ? cjkMatch.glyphScreenRect.height() : 0);
-        std::vector<uint8_t> outJpeg;
-        IScreenCapture::encodeRoiWithCursorMarkerJpeg(img, outJpeg, cropMaxW, cropJpegQ, focusRect, cropMode, cropMaxH, glyphH);
-        return outJpeg;
     };
-    if (attachVision) {
-        jpeg = encodeHoverVisionJpeg();
+    hooks.onBeforeAi = [&](std::string& outError) -> bool {
+        if (job.aiGate && !job.aiGate->waitUntilReleasedOrCancelled(*cancelFlag)) {
+            return false;
+        }
+        if (deps_.prepareLocalAi &&
+            !deps_.prepareLocalAi(cfgSnap, cancelFlag.get(), localAiGuard, outError)) {
+            return false;
+        }
+        return true;
+    };
+    hooks.onPartialAi = [&](AiExplainResult partial, const DictEntry* partialCorrectedDict, bool headwordReplaced) {
         if (cancelFlag->load(std::memory_order_acquire)) return;
-    }
-
-    if (job.aiGate && !job.aiGate->waitUntilReleasedOrCancelled(*cancelFlag)) {
-        return;
-    }
-
-    std::shared_ptr<void> localAiGuard;
-    std::string wakeErr;
-    if (deps_.prepareLocalAi &&
-        !deps_.prepareLocalAi(cfgSnap, cancelFlag.get(), localAiGuard, wakeErr)) {
-        if (!cancelFlag->load(std::memory_order_acquire)) {
-            postAiDone(false, wakeErr);
+        auto aip = std::make_unique<AiPayload>();
+        aip->requestId = reqId;
+        if (partialCorrectedDict) {
+            aip->hasCorrectedDict = true;
+            aip->headwordReplaced = headwordReplaced;
+            aip->correctedDict = *partialCorrectedDict;
         }
-        return;
-    }
-
-    AiExplainResult aiRes;
-    bool runPhase2Align = true;
-    if (isCloud && shouldUseSmartCloudHoverPipeline(cfgSnap, hit, &initialDict, !jpeg.empty())) {
-        auto onPartial = [this, reqId, cancelFlag](AiExplainResult partialRes) {
-            if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) return;
-            auto partPayload = std::make_unique<AiPayload>();
-            partPayload->requestId = reqId;
-            partPayload->result = std::move(partialRes);
-            UiEvent ev;
-            ev.kind = UiEvent::Kind::AiResult;
-            ev.ai = std::move(partPayload);
-            deps_.postUiEvent(std::move(ev));
-        };
-        SmartPipelineOps smartOps;
-        smartOps.encodeFallbackVisionJpeg = [&]() -> std::vector<uint8_t> {
-            if (job.hasDirectHit || cancelFlag->load(std::memory_order_acquire)) return {};
-            if (!probeVisionCapability(cfgSnap, aiEnabled, cancelFlag.get())) return {};
-            std::vector<uint8_t> fbJpeg = encodeHoverVisionJpeg();
-            if (!fbJpeg.empty()) usedVision = true;
-            return fbJpeg;
-        };
-        SmartHoverOutcome smart = runSmartCloudHoverPipeline(
-            cfgSnap, hit, jpeg, &img.context, &initialDict, cancelFlag.get(), onPartial, &smartOps);
-        aiRes = std::move(smart.result);
-        runPhase2Align = smart.needsPhase2Align;
-    } else {
-        auto onHoverPartial = [this, reqId, cfgSnap, initialDict, dictLookupFn, cancelFlag](AiExplainResult partialRes) {
-            if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) return;
-            auto partPayload = std::make_unique<AiPayload>();
-            partPayload->requestId = reqId;
-            if (!partialRes.phonetic.empty() || !partialRes.dictDef.empty()) {
-                DictEntry partialDict = initialDict;
-                const bool stripped = stripMismatchedChineseDictForContext(
-                    partialDict, partialRes.sentence.text, partialRes.phonetic, partialRes.sourceLang);
-                if (applyAiDictionaryGaps(partialDict, partialRes, cfgSnap.targetLanguage, dictLookupFn) || stripped) {
-                    partPayload->hasCorrectedDict = true;
-                    partPayload->correctedDict = std::move(partialDict);
-                }
-            }
-            partPayload->result = std::move(partialRes);
-            UiEvent ev;
-            ev.kind = UiEvent::Kind::AiResult;
-            ev.ai = std::move(partPayload);
-            deps_.postUiEvent(std::move(ev));
-        };
-        aiRes = AiClient::explainAndTranslate(
-            cfgSnap, hit, jpeg, cancelFlag.get(), &img.context, &initialDict, /*deferAlignments=*/isCloud,
-            isCloud ? onHoverPartial : std::function<void(AiExplainResult)>{});
-        // Run Phase-2 LLM alignment whenever Stage 1 deferred inline alignments (`!aiRes.hasLlmAlignments`).
-        runPhase2Align = !aiRes.hasLlmAlignments;
-    }
-    if (cancelFlag->load(std::memory_order_acquire)) return;
-    if (usedVision) {
-        refineVlmLookAlikeWithGlyphMatcher(deps_.cjkGlyphMatcher, dictLookupFn, cfgSnap, img, hit, cjkMatch,
-                                           cancelFlag.get(), aiRes);
+        aip->result = std::move(partial);
+        UiEvent ev;
+        ev.kind = UiEvent::Kind::AiResult;
+        ev.ai = std::move(aip);
+        deps_.postUiEvent(std::move(ev));
+    };
+    hooks.onStage1Ready = [&](const AiExplainResult& ai, const DictEntry* correctedDict,
+                              bool headwordReplaced, const RectI& refinedWordRect) {
         if (cancelFlag->load(std::memory_order_acquire)) return;
-    }
-
-    if (!aiRes.ok) {
-        postAiDone(false, aiRes.errorMessage);
-        return;
-    }
-
-    auto aip = std::make_unique<AiPayload>();
-    aip->requestId = reqId;
-
-    auto tryRefineHighlightRect = [&](const std::string& screenWord) {
-        if (screenWord.empty() ||
-            !shouldRefineHighlightRectForCorrection(hit.word, screenWord, hit.wordRect, hit.isProvisionalCjkChar)) {
-            return;
+        stage1Published = true;
+        auto aip = std::make_unique<AiPayload>();
+        aip->requestId = reqId;
+        aip->result = ai;
+        if (correctedDict) {
+            aip->hasCorrectedDict = true;
+            aip->headwordReplaced = headwordReplaced;
+            aip->correctedDict = *correctedDict;
         }
-        RectI refinedRect = hit.fromDirectText
-            ? resolveDirectTextWordRect(hit.lineWords, screenWord, img.cursorX)
-            : RectI{};
-        if (refinedRect.empty()) {
-            WordLocateHint locHint;
-            if (!hit.wordRect.empty()) {
-                locHint.knownCharRect = hit.wordRect;
-                locHint.knownText = (hit.ocrContradictedByGlyphMatch && cjkMatch.valid && cjkMatch.isStrong)
-                    ? cjkMatch.topCharUtf8 : hit.word;
-            } else if (cjkMatch.valid && !cjkMatch.glyphScreenRect.empty()) {
-                locHint.knownCharRect = cjkMatch.glyphScreenRect;
-                if (cjkMatch.isStrong) locHint.knownText = cjkMatch.topCharUtf8;
-            }
-            if (!locHint.knownText.empty() && countUtf8Codepoints(locHint.knownText) == 1) {
-                locHint.anchoredSubChar = locHint.knownText;
-            } else if (cjkMatch.valid && cjkMatch.isStrong) {
-                locHint.anchoredSubChar = cjkMatch.topCharUtf8;
-            }
-            locHint.lineWords = hit.lineWords;
-            attachSentenceContextToLocateHint(aiRes.sentence, screenWord, locHint);
-            locHint.allowSyntheticFallback = hit.wordRect.empty();
-            refinedRect = locateWordRectAtCursor(img, screenWord, locHint);
+        if (!refinedWordRect.empty()) {
+            populateAiWordHighlightUpdate(*aip, img, refinedWordRect);
         }
-        if (!refinedRect.empty() &&
-            (hit.wordRect.empty() || std::abs(refinedRect.left - hit.wordRect.left) >= 3 ||
-             std::abs(refinedRect.right - hit.wordRect.right) >= 3 ||
-             std::abs(refinedRect.top - hit.wordRect.top) >= 3 ||
-             std::abs(refinedRect.bottom - hit.wordRect.bottom) >= 3)) {
-            populateAiWordHighlightUpdate(*aip, img, refinedRect);
-        }
+        UiEvent ev;
+        ev.kind = UiEvent::Kind::AiResult;
+        ev.ai = std::move(aip);
+        deps_.postUiEvent(std::move(ev));
+    };
+    hooks.onAlignmentsReady = [&](const std::vector<WordAlignment>& alignments) {
+        if (cancelFlag->load(std::memory_order_acquire) || alignments.empty()) return;
+        UiEvent aev;
+        aev.kind = UiEvent::Kind::AiAlignments;
+        aev.requestId = reqId;
+        aev.alignments = alignments;
+        deps_.postUiEvent(std::move(aev));
     };
 
-    TypoResolutionResult typoRes = resolveSpellingTypoCorrection(
-        hit.word, &initialDict, aiRes, cfgSnap.targetLanguage, dictLookupFn, false);
-    if (typoRes.applied) {
-        logInfo("AI spelling typo fix '" + typoRes.originalTypo + "' -> '" + typoRes.correctedWord + "'" +
-                (typoRes.correctedDict.found ? " (dict hit)" : ""));
-        aip->hasCorrectedDict = true;
-        aip->headwordReplaced = true;
-        aip->correctedDict = std::move(typoRes.correctedDict);
-        tryRefineHighlightRect(typoRes.originalTypo);
-    } else if (!typoRes.rejectedForInput &&
-               shouldReplaceOcrWordWithAiWord(hit.word, initialDict, aiRes.word, aiRes.sentence.text, hit.fromDirectText)) {
-        std::string corrected = sanitizeAiWord(aiRes.word);
-        aiRes.word = corrected;
-        DictEntry correctedEntry = lookupOrPlaceholder(*deps_.dictMgr, corrected);
-        stripMismatchedChineseDictForContext(correctedEntry, aiRes.sentence.text, aiRes.phonetic, aiRes.sourceLang);
-        bool gapsFilled = applyAiDictionaryGaps(correctedEntry, aiRes, cfgSnap.targetLanguage, dictLookupFn);
-        logInfo("AI corrected word '" + hit.word + "' -> '" + corrected + "'" +
-                (correctedEntry.found ? " (dict hit" +
-                    (!correctedEntry.lemma.empty() ? (", lemma=" + correctedEntry.lemma) : "") + ")"
-                    : " (no dict entry)") +
-                (gapsFilled ? " + filled dict gaps" : ""));
-        aip->hasCorrectedDict = true;
-        aip->headwordReplaced = true;
-        aip->correctedDict = std::move(correctedEntry);
-        tryRefineHighlightRect(corrected);
-    } else {
-        const bool trMode = hasTurkishSpecificChars(hit.word) || hasTurkishSpecificChars(aiRes.word);
-        const std::string lowHit = toLowerUtf8(hit.word, trMode);
-        const std::string lowAi = toLowerUtf8(aiRes.word, trMode);
-        const bool aiWordMatchesHit = aiRes.word.empty() || (lowAi == lowHit);
-        if (!aiWordMatchesHit) {
-            // AI returned a different word (either a lemma or an unrelated neighbor hijack) that we rejected;
-            // keep the hovered OCR headword and discard any fields belonging to the rejected word.
-            const bool sameWordFamily =
-                (!initialDict.lemma.empty() && toLowerUtf8(initialDict.lemma, trMode) == lowAi) ||
-                lowAi.find(lowHit) != std::string::npos || lowHit.find(lowAi) != std::string::npos;
-            aiRes.word = hit.word;
-            aiRes.phonetic.clear();
-            aiRes.dictDef.clear();
-            if (!sameWordFamily) {
-                aiRes.contextMeaning.clear();
-                aiRes.translation.highlights.clear();
-                aiRes.alignments.clear();
-                aiRes.hasLlmAlignments = false;
-                runPhase2Align = true;
-            }
-            if (!aiRes.sentence.text.empty()) {
-                auto reHl = highlightWordInSentence(aiRes.sentence.text, hit.word);
-                if (!reHl.highlights.empty()) aiRes.sentence = std::move(reHl);
-            }
+    HoverLookupOutcome outcome = runHoverLookupPipeline(
+        env, cfgSnap, img, std::move(hit), job.hasDirectHit, aiEnabled, cancelFlag.get(), &hooks);
+
+    if (cancelFlag->load(std::memory_order_acquire)) return;
+    if (outcome.visionFallbackMissed) {
+        postMissed(false);
+        return;
+    }
+    if (outcome.aiAborted) {
+        if (!outcome.aiAbortError.empty()) postAiDone(false, outcome.aiAbortError);
+        return;
+    }
+    if (outcome.aiAttempted && !stage1Published) {
+        if (!hadOcrHit) {
+            postAiDone(outcome.ai.ok, outcome.ai.ok ? "" : outcome.ai.errorMessage);
         } else {
-            const bool strippedZhMismatch =
-                stripMismatchedChineseDictForContext(initialDict, aiRes.sentence.text, aiRes.phonetic, aiRes.sourceLang);
-            const bool filledGaps =
-                applyAiDictionaryGaps(initialDict, aiRes, cfgSnap.targetLanguage, dictLookupFn);
-            if (strippedZhMismatch || filledGaps) {
-                logInfo("AI filled dictionary gap(s) for '" + hit.word + "'" +
-                        (strippedZhMismatch ? " [replaced mismatched ZH dict]" : "") +
-                        (initialDict.aiFilledPhonetic ? (" phonetic='" + initialDict.phonetic + "'") : "") +
-                        (initialDict.aiFilledSenses ? " +senses" : ""));
-                aip->hasCorrectedDict = true;
-                aip->headwordReplaced = false;
-                aip->correctedDict = std::move(initialDict);
-            }
+            postAiDone(false, outcome.ai.errorMessage);
         }
     }
-    publishAiAndAlignments(reqId, cfgSnap, runPhase2Align, std::move(aip), std::move(aiRes),
-                           dictLookupFn, cancelFlag.get());
 }
 
 void LookupOrchestrator::executeParagraphJob(const LookupJob& job) {
@@ -965,7 +603,7 @@ void LookupOrchestrator::executeParagraphJob(const LookupJob& job) {
         return;
     }
 
-    const bool visionCapable = probeVisionCapability(cfgSnap, aiConfigured, cancelFlag.get());
+    const bool visionCapable = probeHoverVisionCapability(cfgSnap, aiConfigured, cancelFlag.get());
     if (cancelFlag->load(std::memory_order_acquire)) return;
 
     // Run fast local OCR only when Vision is unavailable or Split Mode can route to a fast text/MT model.

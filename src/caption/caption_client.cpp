@@ -1,6 +1,7 @@
 #include "caption/caption_client.h"
 #include "caption/caption_stream_align.h"
 #include "caption/caption_translator.h"
+#include "ai/ai_client.h"
 #include "ai/ai_chat_transport.h"
 #include "ai/http_client.h"
 #include "ai/local_runtime.h"
@@ -68,6 +69,18 @@ std::string formatAudioDurSec(double sec) {
 
 } // namespace
 
+std::string buildAudioTranscriptionsUrl(const std::string& chatOrBaseEndpoint) {
+    const std::string norm = normalizeEndpointUrl(chatOrBaseEndpoint);
+    if (norm.empty()) return {};
+    const std::string lowPath = parseEndpointUrl(norm).pathLower;
+    if (lowPath.find("/audio/transcriptions") != std::string::npos ||
+        (lowPath.size() >= 10 && lowPath.compare(lowPath.size() - 10, 10, "/inference") == 0)) {
+        return norm;
+    }
+    const std::string base = extractEndpointBaseForApi(norm);
+    return base.empty() ? std::string{} : (base + "/v1/audio/transcriptions");
+}
+
 bool executeAudioTranscriptionsMultipart(const std::string& chatOrBaseEndpoint,
                                          const std::string& transcribeModel,
                                          const std::string& apiKey,
@@ -80,12 +93,11 @@ bool executeAudioTranscriptionsMultipart(const std::string& chatOrBaseEndpoint,
                                          bool sendTemperatureZero) {
     outTranscript.clear();
     outError.clear();
-    const std::string base = extractEndpointBaseForApi(normalizeEndpointUrl(chatOrBaseEndpoint));
-    if (base.empty()) {
+    const std::string url = buildAudioTranscriptionsUrl(chatOrBaseEndpoint);
+    if (url.empty()) {
         outError = "Invalid transcription endpoint URL";
         return false;
     }
-    const std::string url = base + "/v1/audio/transcriptions";
     const std::string boundary = "----HoverDictLiveCaptionBoundary9f4e2a1b";
 
     std::string body;
@@ -132,6 +144,84 @@ bool executeAudioTranscriptionsMultipart(const std::string& chatOrBaseEndpoint,
     }
     outTranscript = sanitizeCaptionTranscript(trimmedBody);
     return true;
+}
+
+bool testExternalAsrConnection(const AppConfig& cfg,
+                               std::string& outError,
+                               const std::atomic<bool>* cancelFlag,
+                               int timeoutMs) {
+    outError.clear();
+    const std::string ep = trimAscii(cfg.ai.effectiveExternalAsrEndpoint());
+    std::string md = trimAscii(cfg.ai.externalAsrModel);
+    if (md.empty() && !trimAscii(cfg.ai.externalAsrEndpoint).empty()) md = "whisper-1";
+    if (ep.empty() || md.empty()) {
+        outError = "ASR endpoint or model is empty";
+        return false;
+    }
+    const std::string key = trimAscii(cfg.ai.effectiveExternalAsrApiKey());
+
+    std::vector<int16_t> silentPcm(4000, 0); // 0.25s @ 16kHz
+    EncodedAudioChunk wav;
+    encodePcm16MonoToWav(silentPcm.data(), silentPcm.size(), kCaptionSampleRate, wav.bytes);
+    wav.mimeType = "audio/wav";
+    wav.formatTag = "wav";
+    wav.fileExt = "wav";
+
+    const std::string lowPath = parseEndpointUrl(normalizeEndpointUrl(ep)).pathLower;
+    const bool explicitMultipart = lowPath.find("/audio/transcriptions") != std::string::npos ||
+                                   (lowPath.size() >= 10 && lowPath.compare(lowPath.size() - 10, 10, "/inference") == 0);
+    const std::string lowMd = toLowerAscii(md);
+    const bool preferMultipart = explicitMultipart ||
+                                 lowMd.find("whisper") != std::string::npos ||
+                                 lowMd.find("sensevoice") != std::string::npos ||
+                                 lowMd.find("transcribe") != std::string::npos;
+
+    auto tryChatAudio = [&](std::string& errOut) -> bool {
+        ChatCallRequest req;
+        req.endpoint = ep;
+        req.model = md;
+        req.apiKey = key;
+        req.systemPrompt = (lowMd.find("qwen3-asr") != std::string::npos)
+            ? std::string{}
+            : std::string("Transcribe spoken words only; output nothing on silence.");
+        req.includeEmptySystemPrompt = (lowMd.find("qwen3-asr") != std::string::npos);
+        req.audioBytes = &wav.bytes;
+        req.audioMimeType = "audio/wav";
+        req.audioFormatTag = "wav";
+        req.maxTokens = 32;
+        req.timeoutMs = std::max(2000, timeoutMs);
+        req.cancelFlag = cancelFlag;
+        req.schema = AiJsonSchemaKind::None;
+        req.allowHedge = false;
+        ChatCallResponse r = executeChatCompletion(req);
+        if (r.ok || r.error.find("Empty content") != std::string::npos) return true;
+        errOut = r.error;
+        return false;
+    };
+
+    std::string dummyTxt;
+    if (preferMultipart) {
+        if (executeAudioTranscriptionsMultipart(ep, md, key, wav, "", std::max(2000, timeoutMs),
+                                                cancelFlag, dummyTxt, outError, true)) {
+            return true;
+        }
+        if (!explicitMultipart && !(cancelFlag && cancelFlag->load(std::memory_order_acquire))) {
+            std::string chatErr;
+            if (tryChatAudio(chatErr)) { outError.clear(); return true; }
+        }
+        return false;
+    }
+
+    if (tryChatAudio(outError)) return true;
+    if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) return false;
+    std::string mpErr;
+    if (executeAudioTranscriptionsMultipart(ep, md, key, wav, "", std::max(2000, timeoutMs),
+                                            cancelFlag, dummyTxt, mpErr, true)) {
+        outError.clear();
+        return true;
+    }
+    if (outError.empty()) outError = mpErr;
+    return false;
 }
 
 ResolvedCaptionRoute resolveCaptionRoute(const AppConfig& cfg,
@@ -216,23 +306,47 @@ ResolvedCaptionRoute resolveCaptionRoute(const AppConfig& cfg,
         const bool builtinTransReady = (prov != AiProvider::BuiltinLocal) ||
                                        (isSplit ? !trimAscii(cfg.ai.managedLlama.translateModelPath).empty()
                                                 : builtinPrimaryReady);
+        auto assignLocalStage2Translator = [&]() {
+            if (!builtinTransReady) return;
+            r.translateEndpoint = isSplit ? trimAscii(cfg.ai.effectiveTranslateEndpoint()) : primEp;
+            r.translateModel = isSplit ? trimAscii(cfg.ai.effectiveTranslateModel()) : primMd;
+            r.translateApiKey = isSplit ? trimAscii(cfg.ai.effectiveTranslateApiKey()) : primKey;
+            r.translateIsDedicatedMt =
+                (prov == AiProvider::BuiltinLocal && !cfg.ai.translateModel.empty() && cfg.ai.translateIsDedicatedMt) ||
+                isDedicatedMtModelName(r.translateModel);
+        };
+
+        if (prov == AiProvider::ExternalLocal &&
+            toLowerAscii(trimAscii(cfg.ai.externalAsrMode)) == "external") {
+            const std::string asrEp = trimAscii(cfg.ai.effectiveExternalAsrEndpoint());
+            std::string asrMd = trimAscii(cfg.ai.externalAsrModel);
+            if (asrMd.empty() && !trimAscii(cfg.ai.externalAsrEndpoint).empty()) {
+                asrMd = "whisper-1";
+            }
+            if (!asrEp.empty() && !asrMd.empty()) {
+                r.kind = CaptionRouteKind::TwoStageLocalSpeech;
+                r.externalSpeechEndpoint = asrEp;
+                r.externalSpeechModel = asrMd;
+                r.externalSpeechApiKey = trimAscii(cfg.ai.effectiveExternalAsrApiKey());
+                assignLocalStage2Translator();
+                r.providerBadge = asrMd;
+                return r;
+            }
+            // Explicit External ASR mode with incomplete endpoint/model -> surface unconfigured hint
+            r.kind = CaptionRouteKind::Unconfigured;
+            return r;
+        }
 
         if (hasLocalSpeech) {
             r.kind = CaptionRouteKind::TwoStageLocalSpeech;
             r.localSpeechModel = std::move(speechModel);
-            if (builtinTransReady) {
-                r.translateEndpoint = isSplit ? trimAscii(cfg.ai.effectiveTranslateEndpoint()) : primEp;
-                r.translateModel = isSplit ? trimAscii(cfg.ai.effectiveTranslateModel()) : primMd;
-                r.translateApiKey = isSplit ? trimAscii(cfg.ai.effectiveTranslateApiKey()) : primKey;
-                r.translateIsDedicatedMt =
-                    (prov == AiProvider::ExternalLocal && !cfg.ai.translateModel.empty() && cfg.ai.translateIsDedicatedMt) ||
-                    isDedicatedMtModelName(r.translateModel);
-            }
+            assignLocalStage2Translator();
             r.providerBadge = r.localSpeechModel.displayName;
             return r;
         }
 
-        if (builtinPrimaryReady && !primEp.empty() && !primMd.empty() && isAudioCapableOmniModelName(primMd)) {
+        if (builtinPrimaryReady && !primEp.empty() && !primMd.empty() &&
+            (isAudioCapableOmniModelName(primMd) || endpointModelSupportsOllamaAudio(primEp, primMd))) {
             r.kind = CaptionRouteKind::SinglePassLocalOmni;
             r.primaryEndpoint = primEp;
             r.primaryModel = primMd;
@@ -340,7 +454,11 @@ CaptionTurnOutcome executeCaptionChunk(
         req.cancelFlag = cancelFlag;
         req.schema = AiJsonSchemaKind::None;
         req.allowLocalTransientRetry = (route.kind == CaptionRouteKind::SinglePassLocalOmni);
-        req.allowHedge = !isLocalEndpointUrl(req.endpoint);
+        const bool isLocalOrOllama = isLocalRoute ||
+                                     cfg.ai.effectiveProvider() == AiProvider::ExternalLocal ||
+                                     isLocalEndpointUrl(req.endpoint) ||
+                                     (detectCloudConnector(req.endpoint) == CloudConnectorKind::OllamaNative);
+        req.allowHedge = !isLocalOrOllama;
 
         const std::string& durationPriorPrefix = audioChunk.isFullUtteranceWindow ? std::string{} : activeSentenceDraft;
         auto reconcileWindowPartial = [&](ParsedCaptionTurn pt, bool isDone) -> ParsedCaptionTurn {

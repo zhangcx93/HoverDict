@@ -56,6 +56,18 @@ void drawTransparentToggleIcon(ID2D1RenderTarget* rt, float cx, float cy, bool t
     rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cx - 2.2f, cy + 1.6f, cx + 2.2f, cy + 2.9f), 0.65f, 0.65f), br);
 }
 
+void drawClearTrashIcon(ID2D1RenderTarget* rt, float cx, float cy, ID2D1Brush* br) {
+    if (!rt || !br) return;
+    // Minimal geometric trash-can matching Lock / Transparent / Mic stroke weight
+    rt->DrawLine(D2D1::Point2F(cx - 1.5f, cy - 4.7f), D2D1::Point2F(cx + 1.5f, cy - 4.7f), br, 1.2f);
+    rt->DrawLine(D2D1::Point2F(cx - 1.5f, cy - 4.7f), D2D1::Point2F(cx - 1.5f, cy - 3.3f), br, 1.15f);
+    rt->DrawLine(D2D1::Point2F(cx + 1.5f, cy - 4.7f), D2D1::Point2F(cx + 1.5f, cy - 3.3f), br, 1.15f);
+    rt->DrawLine(D2D1::Point2F(cx - 4.5f, cy - 3.2f), D2D1::Point2F(cx + 4.5f, cy - 3.2f), br, 1.2f);
+    rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cx - 3.3f, cy - 3.1f, cx + 3.3f, cy + 4.7f), 1.1f, 1.1f), br, 1.2f);
+    rt->DrawLine(D2D1::Point2F(cx - 1.2f, cy - 1.0f), D2D1::Point2F(cx - 1.2f, cy + 2.8f), br, 1.0f);
+    rt->DrawLine(D2D1::Point2F(cx + 1.2f, cy - 1.0f), D2D1::Point2F(cx + 1.2f, cy + 2.8f), br, 1.0f);
+}
+
 void CaptionGlassSurface::releaseBakedBitmaps() {
     bakedPaneBmp_.Reset();
     bakedPaneWPx_ = bakedPaneHPx_ = 0;
@@ -70,6 +82,8 @@ void CaptionGlassSurface::reset() {
     speakerConeGeom_.Reset();
     speakerWavesGeom_.Reset();
     micArcGeom_.Reset();
+    pinBodyGeom_.Reset();
+    roundStroke_.Reset();
     cachedFactory_ = nullptr;
 
     releaseBakedBitmaps();
@@ -89,7 +103,8 @@ void CaptionGlassSurface::reset() {
 
 bool CaptionGlassSurface::ensureIconGeometries(ID2D1Factory* factory) {
     if (!factory) return false;
-    if (cachedFactory_ == factory && playTriGeom_ && speakerConeGeom_ && speakerWavesGeom_ && micArcGeom_) {
+    if (cachedFactory_ == factory && playTriGeom_ && speakerConeGeom_ &&
+        speakerWavesGeom_ && micArcGeom_ && pinBodyGeom_ && roundStroke_) {
         return true;
     }
 
@@ -97,6 +112,8 @@ bool CaptionGlassSurface::ensureIconGeometries(ID2D1Factory* factory) {
     speakerConeGeom_.Reset();
     speakerWavesGeom_.Reset();
     micArcGeom_.Reset();
+    pinBodyGeom_.Reset();
+    roundStroke_.Reset();
 
     {
         ComPtr<ID2D1GeometrySink> sink;
@@ -154,6 +171,28 @@ bool CaptionGlassSurface::ensureIconGeometries(ID2D1Factory* factory) {
         sink->EndFigure(D2D1_FIGURE_END_OPEN);
         sink->Close();
     }
+    {
+        ComPtr<ID2D1GeometrySink> sink;
+        if (FAILED(factory->CreatePathGeometry(&pinBodyGeom_)) || !pinBodyGeom_ ||
+            FAILED(pinBodyGeom_->Open(&sink)) || !sink) {
+            return false;
+        }
+        sink->BeginFigure(D2D1::Point2F(-1.9f, -4.4f), D2D1_FIGURE_BEGIN_FILLED);
+        sink->AddLine(D2D1::Point2F(1.9f, -4.4f));
+        sink->AddLine(D2D1::Point2F(2.1f, -0.5f));
+        sink->AddLine(D2D1::Point2F(4.0f, 1.1f));
+        sink->AddLine(D2D1::Point2F(-4.0f, 1.1f));
+        sink->AddLine(D2D1::Point2F(-2.1f, -0.5f));
+        sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+        sink->Close();
+    }
+    {
+        D2D1_STROKE_STYLE_PROPERTIES ssp = D2D1::StrokeStyleProperties(
+            D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND);
+        if (FAILED(factory->CreateStrokeStyle(ssp, nullptr, 0, &roundStroke_)) || !roundStroke_) {
+            return false;
+        }
+    }
 
     cachedFactory_ = factory;
     return true;
@@ -199,6 +238,24 @@ void CaptionGlassSurface::drawMicIcon(ID2D1RenderTarget* rt, ID2D1Factory* facto
     }
     rt->DrawLine(D2D1::Point2F(cx, cy + 2.8f), D2D1::Point2F(cx, cy + 4.9f), br, 1.15f);
     rt->DrawLine(D2D1::Point2F(cx - 2.3f, cy + 4.9f), D2D1::Point2F(cx + 2.3f, cy + 4.9f), br, 1.15f);
+}
+
+void CaptionGlassSurface::drawPinIcon(ID2D1RenderTarget* rt, ID2D1Factory* factory,
+                                      float cx, float cy, bool pinned, ID2D1Brush* br) {
+    if (!rt || !br || !ensureIconGeometries(factory)) return;
+    D2D1_MATRIX_3X2_F prev{};
+    rt->GetTransform(&prev);
+    const D2D1_MATRIX_3X2_F rot = pinned ? D2D1::Matrix3x2F::Identity() : D2D1::Matrix3x2F::Rotation(38.0f);
+    rt->SetTransform(rot * D2D1::Matrix3x2F::Translation(cx, cy) * prev);
+    if (pinned) {
+        rt->FillGeometry(pinBodyGeom_.Get(), br);
+        rt->DrawGeometry(pinBodyGeom_.Get(), br, 0.75f, roundStroke_.Get());
+    } else {
+        rt->DrawGeometry(pinBodyGeom_.Get(), br, 1.2f, roundStroke_.Get());
+    }
+    rt->DrawLine(D2D1::Point2F(-2.9f, -4.4f), D2D1::Point2F(2.9f, -4.4f), br, pinned ? 1.55f : 1.3f, roundStroke_.Get());
+    rt->DrawLine(D2D1::Point2F(0.0f, 1.1f), D2D1::Point2F(0.0f, 5.1f), br, pinned ? 1.45f : 1.25f, roundStroke_.Get());
+    rt->SetTransform(prev);
 }
 
 bool CaptionGlassSurface::ensureGlassBrushes(ID2D1RenderTarget* rt) {

@@ -92,6 +92,53 @@ float SettingsWindow::layoutAiSetupTab(const LayoutMetrics& m, float y) {
 
             aiLay_.fExtApiKey = ui::makeLabeledField(body.take(extFieldH), extInH);
             addTarget(ACT_TOGGLE_EXT_VISION, body.take(28.0f, ui::kSpaceSM), false);
+
+            // Live Caption Speech (ASR): Local Neural (On-Demand) | External API
+            {
+                ui::HStack h(body.take(ui::kButtonLgH, ui::kSpaceSM), ui::kSpaceMD);
+                RectF segR = h.takeRight(248.0f, ui::kButtonLgH, ui::VAlign::Center);
+                aiLay_.extAsrEngineRow = h.takeRemaining();
+                auto seg = ui::layoutSegmented(segR, 2);
+                for (int i = 0; i < 2; ++i) addTarget(ACT_EXT_ASR_MODE_SEG, seg.items[i], false, i);
+            }
+            const float pickerFieldH = ui::labeledFieldHeight(ui::kPickerTallH);
+            if (extAsrModeIdx_ == 0) {
+                aiLay_.fSpeechPicker = ui::makeLabeledField(body.take(pickerFieldH, 6.0f), ui::kPickerTallH);
+                addTarget(ACT_OPEN_SPEECH_DROP, aiLay_.fSpeechPicker.control, false);
+            } else {
+                auto ra = ui::splitWeighted(body.take(extFieldH, 6.0f), { 0.62f, 0.38f }, 14.0f);
+                aiLay_.fExtAsrEp    = ui::makeLabeledField(ra[0], extInH);
+                aiLay_.fExtAsrModel = ui::makeLabeledField(ra[1], extInH);
+            }
+
+            // Pronunciation Voice (TTS): System | Local Neural | External API
+            {
+                ui::HStack h(body.take(ui::kButtonLgH, ui::kSpaceSM), ui::kSpaceMD);
+                RectF segR = h.takeRight(316.0f, ui::kButtonLgH, ui::VAlign::Center);
+                aiLay_.extTtsEngineRow = h.takeRemaining();
+                auto seg = ui::layoutSegmented(segR, 3);
+                for (int i = 0; i < 3; ++i) addTarget(ACT_EXT_TTS_MODE_SEG, seg.items[i], false, i);
+            }
+            if (extTtsModeIdx_ == 1) {
+                aiLay_.fTtsPicker = ui::makeLabeledField(body.take(pickerFieldH, 6.0f), ui::kPickerTallH);
+                addTarget(ACT_OPEN_TTS_DROP, aiLay_.fTtsPicker.control, false);
+            } else if (extTtsModeIdx_ == 2) {
+                aiLay_.fExtTtsEp = ui::makeLabeledField(body.take(extFieldH, 6.0f), extInH);
+                auto rt = ui::splitWeighted(body.take(extFieldH, 6.0f), { 0.56f, 0.44f }, 14.0f);
+                aiLay_.fExtTtsModel = ui::makeLabeledField(rt[0], extInH);
+                aiLay_.fExtTtsVoice = ui::makeLabeledField(rt[1], extInH);
+            }
+
+            // Model Library launcher whenever Local Neural ASR or Local Neural TTS is active
+            if (extAsrModeIdx_ == 0 || extTtsModeIdx_ == 1) {
+                aiLay_.modelLibBox = body.take(62.0f, ui::kSpaceSM);
+                ui::HStack libH(ui::insetRect(aiLay_.modelLibBox, 14.0f, 0.0f), 12.0f);
+                aiLay_.modelLibBtn = libH.takeRight(
+                    measureBtnW(StrId::SetBtnOpenModelLibrary, 142.0f, 18.0f),
+                    ui::kControlH, ui::VAlign::Center);
+                addTarget(ACT_OPEN_MODEL_LIBRARY, aiLay_.modelLibBtn, false);
+            }
+
             ui::HStack actRow(body.take(ui::kControlH, 10.0f), ui::kSpaceMD);
             addTarget(ACT_EXT_TEST, actRow.takeLeft(measureBtnW(StrId::SetBtnTestConn, 118.0f, 16.0f), ui::kControlH), false);
         } else if (activeProvider_ == AiProvider::CloudApi) {
@@ -215,6 +262,51 @@ void SettingsWindow::renderAiSetupTab(const ui::UiPainter& p, const LayoutMetric
     // 3) Card 2: Provider-specific configuration
     p.drawCard(aiLay_.configCard, false);
 
+    auto drawSpeechPickerField = [&]() {
+        const InstalledModel* sm = findInstalledById(selectedSpeechId_);
+        if (!sm) {
+            for (const auto& inst : installedModels_) {
+                if (inst.role == ModelRole::SpeechRecognition && (!sm || inst.totalBytes > sm->totalBytes)) sm = &inst;
+            }
+        }
+        std::wstring sTitle = sm
+            ? (selectedSpeechId_.empty() ? (trW(uiLang_, StrId::Auto) + L" (" + utf8ToWide(sm->displayName) + L")")
+                                         : utf8ToWide(sm->displayName))
+            : trW(uiLang_, activeProvider_ == AiProvider::ExternalLocal ? StrId::SetPickerAutoSpeech : StrId::SetPickerNoSpeech);
+        std::wstring sSub = sm
+            ? (utf8ToWide(formatBytesHuman(sm->totalBytes)) + L" \x00B7 " + trW(uiLang_, StrId::SetRoleSpeech))
+            : (trW(uiLang_, StrId::SetTabModelLibrary) + L" \x00B7 Qwen3-ASR 1.7B / 0.6B");
+        p.drawLabeledPicker(aiLay_.fSpeechPicker, trW(uiLang_, StrId::SetLblSpeechPicker), sTitle, sSub,
+                            isDropdownOpen(DropdownKind::SpeechModel), isTargetHovered(ACT_OPEN_SPEECH_DROP));
+    };
+
+    auto drawTtsPickerField = [&]() {
+        const InstalledModel* ttsm = findInstalledById(selectedTtsId_);
+        if (ttsm && ttsm->role != ModelRole::TextToSpeech) ttsm = nullptr;
+        std::wstring ttsTitle = ttsm ? utf8ToWide(ttsm->displayName) : trW(uiLang_, StrId::SetPickerSystemTts);
+        std::wstring ttsSub = ttsm
+            ? (utf8ToWide(formatBytesHuman(ttsm->totalBytes)) + L" \x00B7 " + trW(uiLang_, StrId::SetRoleTts))
+            : trW(uiLang_, StrId::SetPickerSystemTtsSub);
+        p.drawLabeledPicker(aiLay_.fTtsPicker, trW(uiLang_, StrId::SetLblTtsPicker), ttsTitle, ttsSub,
+                            isDropdownOpen(DropdownKind::TtsModel), isTargetHovered(ACT_OPEN_TTS_DROP));
+    };
+
+    auto drawModelLibLauncherRow = [&]() {
+        p.drawBox(aiLay_.modelLibBox, ui::kRadiusInset, p.br.inset.Get(), p.br.insetBorder.Get());
+        RectF libTextR{ aiLay_.modelLibBox.left + 14.0f, aiLay_.modelLibBox.top + 10.0f,
+                        aiLay_.modelLibBtn.left - 12.0f, aiLay_.modelLibBox.bottom - 10.0f };
+        ui::TwoLineSlot libLines = ui::layoutTwoLines(libTextR, 20.0f, 16.0f, 3.0f);
+        p.drawVCentered(trW(uiLang_, StrId::SetTabModelLibrary), ui::text::cardTitle(), libLines.line1, p.br.primary.Get());
+        std::wstring libSub = installedModels_.empty()
+            ? trW(uiLang_, StrId::SetModelLibRowSubEmpty)
+            : trFmtW(uiLang_, StrId::SetModelLibRowSubFmt,
+                     std::to_wstring(installedModels_.size()),
+                     utf8ToWide(formatBytesHuman(totalStorageBytes_)));
+        p.drawVCentered(libSub, ui::text::caption(), libLines.line2, p.br.muted.Get());
+        p.drawPrimaryBtn(aiLay_.modelLibBtn, trW(uiLang_, StrId::SetBtnOpenModelLibrary),
+                         isTargetHovered(ACT_OPEN_MODEL_LIBRARY));
+    };
+
     if (activeProvider_ == AiProvider::BuiltinLocal) {
         p.drawSectionLabel(aiLay_.cfgSecHdr, trW(uiLang_, StrId::SetSecBuiltinCfg));
         const InstalledModel* vm = findInstalledById(selectedVisionId_);
@@ -233,48 +325,9 @@ void SettingsWindow::renderAiSetupTab(const ui::UiPainter& p, const LayoutMetric
                             isDropdownOpen(DropdownKind::VisionModel), isTargetHovered(ACT_OPEN_VISION_DROP));
         p.drawLabeledPicker(aiLay_.fTranslatePicker, trW(uiLang_, StrId::SetLblTranslateModel), tTitle, tSub,
                             isDropdownOpen(DropdownKind::TranslateModel), isTargetHovered(ACT_OPEN_TRANS_DROP));
-
-        const InstalledModel* sm = findInstalledById(selectedSpeechId_);
-        if (!sm) {
-            for (const auto& m : installedModels_) {
-                if (m.role == ModelRole::SpeechRecognition && (!sm || m.totalBytes > sm->totalBytes)) sm = &m;
-            }
-        }
-        std::wstring sTitle = sm
-            ? (selectedSpeechId_.empty() ? (trW(uiLang_, StrId::Auto) + L" (" + utf8ToWide(sm->displayName) + L")")
-                                         : utf8ToWide(sm->displayName))
-            : trW(uiLang_, StrId::SetPickerNoSpeech);
-        std::wstring sSub = sm
-            ? (utf8ToWide(formatBytesHuman(sm->totalBytes)) + L" \x00B7 " + trW(uiLang_, StrId::SetRoleSpeech))
-            : (trW(uiLang_, StrId::SetTabModelLibrary) + L" \x00B7 Qwen3-ASR 1.7B / 0.6B");
-        p.drawLabeledPicker(aiLay_.fSpeechPicker, trW(uiLang_, StrId::SetLblSpeechPicker), sTitle, sSub,
-                            isDropdownOpen(DropdownKind::SpeechModel), isTargetHovered(ACT_OPEN_SPEECH_DROP));
-
-        const InstalledModel* ttsm = findInstalledById(selectedTtsId_);
-        if (ttsm && ttsm->role != ModelRole::TextToSpeech) ttsm = nullptr;
-        std::wstring ttsTitle = ttsm ? utf8ToWide(ttsm->displayName) : trW(uiLang_, StrId::SetPickerSystemTts);
-        std::wstring ttsSub = ttsm
-            ? (utf8ToWide(formatBytesHuman(ttsm->totalBytes)) + L" \x00B7 " + trW(uiLang_, StrId::SetRoleTts))
-            : trW(uiLang_, StrId::SetPickerSystemTtsSub);
-        p.drawLabeledPicker(aiLay_.fTtsPicker, trW(uiLang_, StrId::SetLblTtsPicker), ttsTitle, ttsSub,
-                            isDropdownOpen(DropdownKind::TtsModel), isTargetHovered(ACT_OPEN_TTS_DROP));
-
-        // Model Library popup launcher row
-        p.drawBox(aiLay_.modelLibBox, ui::kRadiusInset, p.br.inset.Get(), p.br.insetBorder.Get());
-        {
-            RectF libTextR{ aiLay_.modelLibBox.left + 14.0f, aiLay_.modelLibBox.top + 10.0f,
-                            aiLay_.modelLibBtn.left - 12.0f, aiLay_.modelLibBox.bottom - 10.0f };
-            ui::TwoLineSlot libLines = ui::layoutTwoLines(libTextR, 20.0f, 16.0f, 3.0f);
-            p.drawVCentered(trW(uiLang_, StrId::SetTabModelLibrary), ui::text::cardTitle(), libLines.line1, p.br.primary.Get());
-            std::wstring libSub = installedModels_.empty()
-                ? trW(uiLang_, StrId::SetModelLibRowSubEmpty)
-                : trFmtW(uiLang_, StrId::SetModelLibRowSubFmt,
-                         std::to_wstring(installedModels_.size()),
-                         utf8ToWide(formatBytesHuman(totalStorageBytes_)));
-            p.drawVCentered(libSub, ui::text::caption(), libLines.line2, p.br.muted.Get());
-            p.drawPrimaryBtn(aiLay_.modelLibBtn, trW(uiLang_, StrId::SetBtnOpenModelLibrary),
-                             isTargetHovered(ACT_OPEN_MODEL_LIBRARY));
-        }
+        drawSpeechPickerField();
+        drawTtsPickerField();
+        drawModelLibLauncherRow();
 
         // Automatic hardware & runtime summary
         p.drawVCentered(formatAutoHwSummaryLocalized(uiLang_, hwInv_), ui::text::caption(),
@@ -313,6 +366,33 @@ void SettingsWindow::renderAiSetupTab(const ui::UiPainter& p, const LayoutMetric
         p.drawLabeledInput(aiLay_.fExtTransEp, edExtTransEp_, trW(uiLang_, StrId::SetLblSplitTransEp));
         p.drawLabeledInput(aiLay_.fExtTransModel, edExtTransModel_, trW(uiLang_, StrId::SetLblSplitTransModel));
         p.drawLabeledInput(aiLay_.fExtApiKey, edExtApiKey_, trW(uiLang_, StrId::SetLblLocalApiKey));
+
+        p.drawVCentered(trW(uiLang_, StrId::SetLblExtAsrEngine), ui::text::body(), aiLay_.extAsrEngineRow, p.br.primary.Get());
+        p.drawSegmented(collectSegments(ACT_EXT_ASR_MODE_SEG, 2), extAsrModeIdx_,
+                        { trW(uiLang_, StrId::SetExtEngineBuiltin), trW(uiLang_, StrId::SetExtEngineApi) });
+        if (extAsrModeIdx_ == 0) {
+            drawSpeechPickerField();
+        } else {
+            p.drawLabeledInput(aiLay_.fExtAsrEp, edExtAsrEp_, trW(uiLang_, StrId::SetLblExtAsrEp));
+            p.drawLabeledInput(aiLay_.fExtAsrModel, edExtAsrModel_, trW(uiLang_, StrId::SetLblExtAsrModel));
+        }
+
+        p.drawVCentered(trW(uiLang_, StrId::SetLblTtsEngine), ui::text::body(), aiLay_.extTtsEngineRow, p.br.primary.Get());
+        p.drawSegmented(collectSegments(ACT_EXT_TTS_MODE_SEG, 3), extTtsModeIdx_,
+                        { trW(uiLang_, StrId::SetTtsEngineSystem),
+                          trW(uiLang_, StrId::SetExtEngineBuiltin),
+                          trW(uiLang_, StrId::SetExtEngineApi) });
+        if (extTtsModeIdx_ == 1) {
+            drawTtsPickerField();
+        } else if (extTtsModeIdx_ == 2) {
+            p.drawLabeledInput(aiLay_.fExtTtsEp, edExtTtsEp_, trW(uiLang_, StrId::SetLblExtTtsEp));
+            p.drawLabeledInput(aiLay_.fExtTtsModel, edExtTtsModel_, trW(uiLang_, StrId::SetLblTtsCloudModel));
+            p.drawLabeledInput(aiLay_.fExtTtsVoice, edExtTtsVoice_, trW(uiLang_, StrId::SetLblTtsCloudVoice));
+        }
+
+        if (extAsrModeIdx_ == 0 || extTtsModeIdx_ == 1) {
+            drawModelLibLauncherRow();
+        }
     } else if (activeProvider_ == AiProvider::CloudApi) {
         p.drawSectionLabel(aiLay_.cfgSecHdr, trW(uiLang_, StrId::SetSecCloudCfg));
         p.drawVCentered(trW(uiLang_, StrId::SetLblCloudService), ui::text::fieldLabel(), aiLay_.cloudServiceLbl, p.br.sec.Get());
@@ -419,6 +499,33 @@ bool SettingsWindow::handleAiSetupAction(const ClickTarget& ct) {
             if ((ct.index == 0 || ct.index == 1) && ct.index != ttsProviderIdx_) {
                 ttsProviderIdx_ = ct.index;
                 footerNotice_.clear();
+                invalidateDirtyCache();
+                relayoutAndRepaint();
+            }
+            return true;
+
+        case ACT_EXT_ASR_MODE_SEG:
+            if ((ct.index == 0 || ct.index == 1) && ct.index != extAsrModeIdx_) {
+                saveExternalEditsToConfig();
+                extAsrModeIdx_ = ct.index;
+                workingCfg_.ai.externalAsrMode = (extAsrModeIdx_ == 1) ? "external" : "builtin";
+                externalStatusText_.clear();
+                externalStatusKind_ = 0;
+                footerNotice_.clear();
+                invalidateDirtyCache();
+                relayoutAndRepaint();
+            }
+            return true;
+
+        case ACT_EXT_TTS_MODE_SEG:
+            if (ct.index >= 0 && ct.index <= 2 && ct.index != extTtsModeIdx_) {
+                saveExternalEditsToConfig();
+                extTtsModeIdx_ = ct.index;
+                workingCfg_.ai.externalTtsMode = (extTtsModeIdx_ == 2) ? "external" : (extTtsModeIdx_ == 1 ? "builtin" : "system");
+                externalStatusText_.clear();
+                externalStatusKind_ = 0;
+                footerNotice_.clear();
+                invalidateDirtyCache();
                 relayoutAndRepaint();
             }
             return true;

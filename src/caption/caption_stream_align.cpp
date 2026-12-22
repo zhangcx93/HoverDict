@@ -5,6 +5,7 @@
 #include "common/utf8.h"
 
 #include <algorithm>
+#include <cstring>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -112,6 +113,179 @@ bool isShortBrandOrProperToken(const std::string& s) {
     return alphaWords <= 1 && totalWords >= 1 && totalWords <= 2 && hasUpperOrDigit && s.size() <= 20u;
 }
 
+bool hasSimplifiedOnlyHanUtf8(const std::string& text) {
+    // High-frequency Simplified-only Han codepoints used strictly to avoid skipping Simplified -> Traditional conversion.
+    for (size_t i = 0; i < text.size(); ) {
+        switch (decodeUtf8Codepoint(text, i)) {
+            case 0x8FD9u: case 0x4EECu: case 0x4E2Au: case 0x6765u: case 0x8BF4u: case 0x65F6u:
+            case 0x4F1Au: case 0x5BF9u: case 0x6CA1u: case 0x8FD8u: case 0x8FC7u: case 0x8FDBu:
+            case 0x53D1u: case 0x73B0u: case 0x5B9Eu: case 0x7ECFu: case 0x4E1Cu: case 0x8F66u:
+            case 0x4E66u: case 0x957Fu: case 0x95E8u: case 0x95EEu: case 0x95F4u: case 0x542Cu:
+            case 0x89C1u: case 0x89C2u: case 0x6B22u: case 0x4E70u: case 0x5356u: case 0x8BFBu:
+            case 0x5199u: case 0x8BA4u: case 0x8BC6u: case 0x8BEDu: case 0x8BDDu: case 0x8BE5u:
+            case 0x8BF7u: case 0x8BA9u: case 0x7ED9u: case 0x7EDFu: case 0x7EE7u: case 0x7EEDu:
+            case 0x4ECEu: case 0x4E3Au: case 0x56FDu: case 0x5B66u: case 0x89C9u: case 0x7535u: return true;
+            default: break;
+        }
+    }
+    return false;
+}
+
+bool hasNonRussianCyrillicUtf8(const std::string& text) {
+    for (size_t i = 0; i < text.size(); ) {
+        const uint32_t cp = decodeUtf8Codepoint(text, i);
+        if (cp == 0x0404u || cp == 0x0406u || cp == 0x0407u || cp == 0x040Eu || cp == 0x0454u ||
+            cp == 0x0456u || cp == 0x0457u || cp == 0x045Eu || cp == 0x0490u || cp == 0x0491u) return true;
+    }
+    return false;
+}
+
+bool hasNonArabicPersianUrduUtf8(const std::string& text) {
+    for (size_t i = 0; i < text.size(); ) {
+        switch (decodeUtf8Codepoint(text, i)) {
+            case 0x0679u: case 0x067Eu: case 0x0686u: case 0x0688u: case 0x0691u: case 0x0698u:
+            case 0x06A9u: case 0x06AFu: case 0x06BAu: case 0x06C1u: case 0x06CCu: case 0x06D2u: return true;
+            default: break;
+        }
+    }
+    return false;
+}
+
+struct LatinLanguageSignals {
+    int wordCount = 0, enPoints = 0, enExclusiveHits = 0, nonEnVetoHits = 0;
+    int esPoints = 0, frPoints = 0, dePoints = 0, ptPoints = 0, itPoints = 0, trPoints = 0;
+    bool hasInvPunct = false, hasEnye = false, hasEszett = false;
+    bool hasTurkishGlyph = false, hasPortNasal = false, hasFrenchOe = false;
+};
+
+LatinLanguageSignals analyzeLatinLanguageSignals(const std::string& text) {
+    static const std::unordered_set<std::string> kEnExclusive = {
+        "the", "this", "that", "these", "those", "with", "from", "have", "having", "they", "them", "their", "theirs",
+        "there", "here", "where", "what", "when", "which", "who", "whom", "whose", "why", "how", "you", "your", "yours",
+        "our", "ours", "about", "because", "without", "between", "through", "before", "after", "during", "while", "until",
+        "since", "though", "although", "whether", "should", "would", "could", "might", "really", "actually", "probably",
+        "already", "always", "never", "something", "anything", "nothing", "everything", "someone", "anyone", "everyone",
+        "people", "think", "know", "going", "doing", "getting", "working", "looking", "talking", "trying", "saying",
+        "making", "using", "hello", "welcome", "thanks", "thank", "please", "sorry", "yeah", "okay", "today", "and",
+        "but", "not", "are", "were", "been", "does", "did", "into", "only", "just", "very", "also", "even", "both",
+        "each", "every", "other", "another", "such", "some", "many", "much", "most", "more", "than", "then"
+    };
+    static const std::unordered_set<std::string> kEsWords = {
+        "pero", "esto", "esta", "este", "estos", "estas", "eso", "esa", "muy", "cuando", "donde", "porque", "hola",
+        "gracias", "buenos", "buenas", "bueno", "vale", "claro", "mira", "bien", "nada", "ahora", "siempre", "nunca",
+        "entonces", "poco", "mucho", "mejor", "vamos", "estoy", "estan", "esta\xCC\x81", "est\xC3\xA1", "est\xC3\xA1n",
+        "tambi\xC3\xA9n", "nosotros", "ustedes", "tiene", "tienen", "hacer", "puede", "hasta", "desde", "para", "como",
+        "todo", "todos", "qu\xC3\xA9", "c\xC3\xB3mo", "d\xC3\xB3nde", "cu\xC3\xA1ndo", "m\xC3\xA1s"
+    };
+    static const std::unordered_set<std::string> kFrWords = {
+        "dans", "avec", "pour", "mais", "tout", "tous", "cette", "sont", "nous", "vous", "leur", "leurs", "aussi",
+        "faire", "bonjour", "merci", "beaucoup", "alors", "donc", "toujours", "tr\xC3\xA8s", "m\xC3\xAAme", "\xC3\xAAtre",
+        "avoir", "voil\xC3\xA0", "d\xC3\xA9j\xC3\xA0", "apr\xC3\xA8s", "avant", "comment", "pourquoi", "quand"
+    };
+    static const std::unordered_set<std::string> kDeWords = {
+        "und", "ich", "nicht", "ist", "sind", "wir", "sie", "mir", "mich", "dich", "dir", "ein", "eine", "einer",
+        "einem", "einen", "der", "das", "dem", "des", "auf", "von", "aus", "nach", "bei", "noch", "schon", "auch",
+        "aber", "oder", "wenn", "weil", "dass", "wird", "werden", "haben", "kann", "jetzt", "heute", "hier", "hallo",
+        "guten", "danke", "bitte", "f\xC3\xBCr", "\xC3\xBC" "ber", "k\xC3\xB6nnen", "m\xC3\xBCssen", "zum", "zur", "vom", "beim"
+    };
+    static const std::unordered_set<std::string> kPtWords = {
+        "n\xC3\xA3o", "nao", "voc\xC3\xAA", "voce", "voc\xC3\xAAs", "muito", "isso", "est\xC3\xA3o", "s\xC3\xA3o",
+        "fazer", "obrigado", "obrigada", "tamb\xC3\xA9m", "ent\xC3\xA3o", "agora", "ainda", "nosso", "nossa",
+        "uma", "umas", "seu", "sua", "seus", "suas"
+    };
+    static const std::unordered_set<std::string> kItWords = {
+        "della", "delle", "degli", "dello", "nella", "nelle", "negli", "questo", "questa", "questi", "queste",
+        "quello", "quella", "sono", "hanno", "molto", "anche", "perch\xC3\xA9", "allora", "ancora", "sempre",
+        "ciao", "grazie", "buongiorno", "abbiamo", "essere", "gli", "nel", "sul", "dal"
+    };
+    static const std::unordered_set<std::string> kTrWords = {
+        "bir", "i\xC3\xA7in", "de\xC4\x9Fil", "\xC3\xA7ok", "daha", "gibi", "kadar", "sonra", "\xC3\xB6nce",
+        "fakat", "\xC3\xA7\xC3\xBCnk\xC3\xBC", "onlar", "yok", "evet", "hay\xC4\xB1r", "merhaba",
+        "te\xC5\x9F" "ekk\xC3\xBCrler", "ile"
+    };
+    static const std::unordered_set<std::string> kOtherNonEn = {
+        "que", "che", "el", "los", "las", "una", "uno", "une", "les", "des", "aux", "je", "tu", "ils", "elles",
+        "niet", "het", "een", "voor", "naar", "maar", "tidak", "untuk", "dengan", "dari", "saya", "anda"
+    };
+    static const std::unordered_set<std::string> kShortCaseSensitiveNonEn = {
+        "de", "en", "es", "le", "ce", "se", "ne", "il", "por", "ve", "bu", "du"
+    };
+
+    LatinLanguageSignals sig;
+    std::string tok;
+    int tokLetters = 0;
+    bool tokAllUpper = true;
+    auto endsWith = [](const std::string& s, const char* suf) {
+        const size_t n = std::strlen(suf);
+        return s.size() > n && s.compare(s.size() - n, n, suf) == 0;
+    };
+    auto flushToken = [&]() {
+        while (!tok.empty() && tok.front() == '\'') tok.erase(tok.begin());
+        while (!tok.empty() && tok.back() == '\'') tok.pop_back();
+        if (tokLetters >= 1 && !tok.empty()) {
+            ++sig.wordCount;
+            const bool enContraction =
+                endsWith(tok, "n't") || endsWith(tok, "'re") || endsWith(tok, "'ve") || endsWith(tok, "'ll") ||
+                tok == "i'm" || tok == "it's" || tok == "that's" || tok == "there's" || tok == "here's" ||
+                tok == "what's" || tok == "who's" || tok == "how's" || tok == "let's" || tok == "he's" || tok == "she's";
+            const bool frProclitic =
+                tok.rfind("c'", 0) == 0 || tok.rfind("j'", 0) == 0 || tok.rfind("n'", 0) == 0 ||
+                tok.rfind("qu'", 0) == 0 || tok == "d'un" || tok == "d'une" || tok == "l'on" || tok == "s'il";
+            if (enContraction) { sig.enPoints += 2; ++sig.enExclusiveHits; }
+            else if (frProclitic) { sig.frPoints += 2; ++sig.nonEnVetoHits; }
+            else if (kEnExclusive.find(tok) != kEnExclusive.end()) { ++sig.enPoints; ++sig.enExclusiveHits; }
+            else {
+                bool anyForeign = false;
+                if (kEsWords.find(tok) != kEsWords.end()) { ++sig.esPoints; anyForeign = true; }
+                if (kFrWords.find(tok) != kFrWords.end()) { ++sig.frPoints; anyForeign = true; }
+                if (kDeWords.find(tok) != kDeWords.end()) { ++sig.dePoints; anyForeign = true; }
+                if (kPtWords.find(tok) != kPtWords.end()) { ++sig.ptPoints; anyForeign = true; }
+                if (kItWords.find(tok) != kItWords.end()) { ++sig.itPoints; anyForeign = true; }
+                if (kTrWords.find(tok) != kTrWords.end()) { ++sig.trPoints; anyForeign = true; }
+                if (kOtherNonEn.find(tok) != kOtherNonEn.end() && !(tokAllUpper && tok.size() <= 3u)) anyForeign = true;
+                if (!tokAllUpper && kShortCaseSensitiveNonEn.find(tok) != kShortCaseSensitiveNonEn.end()) anyForeign = true;
+                if (anyForeign) ++sig.nonEnVetoHits;
+            }
+        }
+        tok.clear(); tokLetters = 0; tokAllUpper = true;
+    };
+
+    for (size_t i = 0; i < text.size(); ) {
+        const uint32_t cp = decodeUtf8Codepoint(text, i);
+        if (cp == 0x00BFu || cp == 0x00A1u) sig.hasInvPunct = true;
+        else if (cp == 0x00F1u || cp == 0x00D1u) sig.hasEnye = true;
+        else if (cp == 0x00DFu || cp == 0x1E9Eu) sig.hasEszett = true;
+        else if (cp == 0x011Fu || cp == 0x011Eu || cp == 0x015Fu || cp == 0x015Eu || cp == 0x0131u || cp == 0x0130u) sig.hasTurkishGlyph = true;
+        else if (cp == 0x00E3u || cp == 0x00C3u || cp == 0x00F5u || cp == 0x00D5u) sig.hasPortNasal = true;
+        else if (cp == 0x0153u || cp == 0x0152u) sig.hasFrenchOe = true;
+
+        if (cp >= 'A' && cp <= 'Z') { tok.push_back(static_cast<char>(cp - 'A' + 'a')); ++tokLetters; }
+        else if (cp >= 'a' && cp <= 'z') { tok.push_back(static_cast<char>(cp)); ++tokLetters; tokAllUpper = false; }
+        else if (cp >= 0x00C0u && cp <= 0x024Fu && isUnicodeLetterCp(cp)) {
+            if (cp == 0x0130u) tok.push_back('i');
+            else { encodeUtf8Codepoint(toLowerCodepoint(cp), tok); tokAllUpper = false; }
+            ++tokLetters;
+        } else if ((cp == '\'' || cp == 0x2019u) && !tok.empty()) tok.push_back('\'');
+        else flushToken();
+    }
+    flushToken();
+    return sig;
+}
+
+bool hasIncompatibleLatinForeignSignal(const std::string& lowTarget, const LatinWordStats& lat, const LatinLanguageSignals& sig) {
+    if (lowTarget.find("english") != std::string::npos || lowTarget == "en" || lowTarget.rfind("en-", 0) == 0) {
+        return lat.diacriticWords > 0 || sig.hasInvPunct || sig.nonEnVetoHits > 0;
+    }
+    if (sig.enExclusiveHits > 0) return true;
+    if (lowTarget.find("turkish") != std::string::npos || lowTarget == "tr") return sig.hasInvPunct || sig.hasEszett || sig.hasEnye || sig.hasPortNasal || sig.hasFrenchOe;
+    if (lowTarget.find("german") != std::string::npos || lowTarget == "de") return sig.hasInvPunct || sig.hasEnye || sig.hasTurkishGlyph || sig.hasPortNasal || sig.hasFrenchOe;
+    if (lowTarget.find("spanish") != std::string::npos || lowTarget == "es") return sig.hasEszett || sig.hasTurkishGlyph || sig.hasPortNasal || sig.hasFrenchOe;
+    if (lowTarget.find("french") != std::string::npos || lowTarget == "fr") return sig.hasInvPunct || sig.hasEszett || sig.hasEnye || sig.hasTurkishGlyph || sig.hasPortNasal;
+    if (lowTarget.find("portuguese") != std::string::npos || lowTarget == "pt") return sig.hasInvPunct || sig.hasEszett || sig.hasEnye || sig.hasTurkishGlyph || sig.hasFrenchOe;
+    if (lowTarget.find("italian") != std::string::npos || lowTarget == "it") return sig.hasInvPunct || sig.hasEszett || sig.hasEnye || sig.hasTurkishGlyph || sig.hasPortNasal || sig.hasFrenchOe;
+    return false;
+}
+
 } // namespace
 
 std::string normalizeCaptionCompareKey(const std::string& s) {
@@ -216,7 +390,12 @@ bool captionTextAlreadyPureTargetLang(const std::string& text, const std::string
     const std::string low = toLowerAscii(targetLang.empty() ? "Simplified Chinese" : targetLang);
     const LatinWordStats lat = analyzeLatinWordsUtf8(trimmed);
 
-    const bool isZhTarget = (low.find("chinese") != std::string::npos ||
+    const bool isTradZhTarget = (low.find("traditional") != std::string::npos || low.find("taiwan") != std::string::npos ||
+                                 low.find("hong kong") != std::string::npos || low == "zh-hant" || low == "zh-tw" || low == "zh-hk" ||
+                                 targetLang.find("\xE7\xB9\x81\xE4\xBD\x93") != std::string::npos ||
+                                 targetLang.find("\xE7\xB9\x81\xE9\xAB\x94") != std::string::npos);
+    const bool isZhTarget = isTradZhTarget ||
+                            (low.find("chinese") != std::string::npos ||
                              low.find("zh") != std::string::npos ||
                              low.find("\xE4\xB8\xAD\xE6\x96\x87") != std::string::npos);
     if (isZhTarget) {
@@ -228,6 +407,7 @@ bool captionTextAlreadyPureTargetLang(const std::string& text, const std::string
         if (lat.nonAcronymWords >= 2) return false;
         if (lat.nonAcronymWords == 1 && sc.cjk < 3) return false;
         if (sc.latin >= 12 && sc.cjk < sc.latin) return false;
+        if (isTradZhTarget && hasSimplifiedOnlyHanUtf8(trimmed)) return false;
         return true;
     }
     if (low.find("japanese") != std::string::npos || low == "ja") {
@@ -241,14 +421,46 @@ bool captionTextAlreadyPureTargetLang(const std::string& text, const std::string
         return lat.diacriticWords == 0 && lat.nonAcronymWords <= 1 && (sc.hangul >= sc.latin);
     }
     if (low.find("russian") != std::string::npos || low == "ru") {
-        if (sc.cyrillic == 0) return false;
+        if (sc.cyrillic == 0 || hasNonRussianCyrillicUtf8(trimmed)) return false;
         if (sc.cjkAll() > 0 || sc.arabic > 0 || sc.greek > 0 || otherScripts > 0) return false;
         return lat.diacriticWords == 0 && lat.nonAcronymWords <= 1 && (sc.cyrillic >= sc.latin);
     }
     if (low.find("arabic") != std::string::npos || low == "ar") {
-        if (sc.arabic == 0) return false;
+        if (sc.arabic == 0 || hasNonArabicPersianUrduUtf8(trimmed)) return false;
         if (sc.cjkAll() > 0 || sc.cyrillic > 0 || sc.greek > 0 || otherScripts > 0) return false;
         return lat.diacriticWords == 0 && lat.nonAcronymWords <= 1 && (sc.arabic >= sc.latin);
+    }
+    if (low.find("greek") != std::string::npos || low == "el") {
+        if (sc.greek == 0) return false;
+        if (sc.cjkAll() > 0 || sc.cyrillic > 0 || sc.arabic > 0 || otherScripts > 0) return false;
+        return lat.diacriticWords == 0 && lat.nonAcronymWords <= 1 && (sc.greek >= sc.latin);
+    }
+    if (sc.latin > 0 && sc.cjkAll() == 0 && sc.cyrillic == 0 && sc.arabic == 0 && sc.greek == 0 && otherScripts == 0) {
+        const LatinLanguageSignals sig = analyzeLatinLanguageSignals(trimmed);
+        if (sig.wordCount == 0 || hasIncompatibleLatinForeignSignal(low, lat, sig)) return false;
+        if (low.find("english") != std::string::npos || low == "en" || low.rfind("en-", 0) == 0) {
+            return (sig.enPoints >= 2 && sig.enPoints * 5 >= sig.wordCount) ||
+                   (sig.enPoints >= 1 && sig.wordCount <= 4);
+        }
+        auto matchLatinScore = [&](int score) { return score >= 2 && score * 5 >= sig.wordCount; };
+        if (low.find("turkish") != std::string::npos || low == "tr") {
+            return matchLatinScore(sig.trPoints + (sig.hasTurkishGlyph ? 2 : 0));
+        }
+        if (low.find("german") != std::string::npos || low == "de") {
+            return matchLatinScore(sig.dePoints + (sig.hasEszett ? 2 : 0));
+        }
+        if (low.find("spanish") != std::string::npos || low == "es") {
+            return matchLatinScore(sig.esPoints + (sig.hasInvPunct ? 2 : 0) + (sig.hasEnye ? 2 : 0));
+        }
+        if (low.find("french") != std::string::npos || low == "fr") {
+            return matchLatinScore(sig.frPoints + (sig.hasFrenchOe ? 2 : 0));
+        }
+        if (low.find("portuguese") != std::string::npos || low == "pt") {
+            return matchLatinScore(sig.ptPoints + (sig.hasPortNasal ? 2 : 0));
+        }
+        if (low.find("italian") != std::string::npos || low == "it") {
+            return matchLatinScore(sig.itPoints);
+        }
     }
     return false;
 }
@@ -369,9 +581,75 @@ bool captionVerifiedApiSameLanguage(const std::string& inLang,
     }
     if (low.find("english") != std::string::npos || low == "en" || low.rfind("en-", 0) == 0) {
         if (lat.diacriticWords >= 2) return false;
-        if (trimmed.find("\xC2\xBF") != std::string::npos || trimmed.find("\xC2\xA1") != std::string::npos) return false;
+        const LatinLanguageSignals sig = analyzeLatinLanguageSignals(trimmed);
+        if (sig.hasInvPunct || sig.nonEnVetoHits >= 2) return false;
     }
     return true;
+}
+
+bool captionTextCanBeUnmarkedSameLanguage(const std::string& text, const std::string& targetLanguage) {
+    const std::string trimmed = trimAscii(text);
+    if (!captionTextCanPlausiblyBeTargetLang(trimmed, targetLanguage)) return false;
+    const std::string low = toLowerAscii(targetLanguage.empty() ? "Simplified Chinese" : targetLanguage);
+    if (isKnownLatinTargetLanguageName(low)) {
+        return !hasIncompatibleLatinForeignSignal(low, analyzeLatinWordsUtf8(trimmed), analyzeLatinLanguageSignals(trimmed));
+    }
+    return true;
+}
+
+bool evaluateCaptionTurnSameLanguage(const std::string& detectedLanguageCode,
+                                     const std::string& targetLanguage,
+                                     const std::string& text,
+                                     bool isFinal,
+                                     bool& ioStreamSameLang) {
+    const std::string trimmed = trimAscii(text);
+    if (trimmed.empty() || !hasCaptionSpokenToken(trimmed)) return ioStreamSameLang;
+
+    const std::string effTarget = targetLanguage.empty() ? "Simplified Chinese" : targetLanguage;
+    const std::string targetBcp = mapTargetLanguageToBcp47(effTarget);
+    const std::string matchCode = targetBcp.empty() ? effTarget : targetBcp;
+
+    // 1. Explicit ASR language mismatch breaks same-language mode immediately (0ms language-change resume).
+    if (!detectedLanguageCode.empty() && !bcp47MatchesTargetLanguage(detectedLanguageCode, matchCode)) {
+        ioStreamSameLang = false;
+        return false;
+    }
+    // 2. Non-target script presence breaks same-language mode immediately (0ms foreign/code-switch resume).
+    if (!captionTextCanPlausiblyBeTargetLang(trimmed, effTarget)) {
+        ioStreamSameLang = false;
+        return false;
+    }
+    // 3. Direct ASR + script verification OR intrinsic pure target-language verification.
+    if (captionVerifiedApiSameLanguage(detectedLanguageCode, effTarget, trimmed) ||
+        captionTextAlreadyPureTargetLang(trimmed, effTarget)) {
+        ioStreamSameLang = true;
+        return true;
+    }
+
+    // 4. Not directly confirmed on this frame: check whether an active same-language stream can safely
+    //    bridge a short ambiguous turn onset (e.g. 1-2 noun words before ASR emits `languageCode`),
+    //    or whether foreign/code-switched words demand immediate translation.
+    if (!ioStreamSameLang) return false;
+
+    const std::string low = toLowerAscii(effTarget);
+    const ScriptCounts sc = countScriptsUtf8(trimmed);
+    const LatinWordStats lat = analyzeLatinWordsUtf8(trimmed);
+    if (low.find("japanese") != std::string::npos || low == "ja") {
+        if (!isFinal && sc.cjk > 0 && sc.cjk <= 6 && lat.diacriticWords == 0 && lat.nonAcronymWords == 0) {
+            return true;
+        }
+        ioStreamSameLang = false;
+        return false;
+    }
+    if (isKnownLatinTargetLanguageName(low)) {
+        const LatinLanguageSignals sig = analyzeLatinLanguageSignals(trimmed);
+        if (!hasIncompatibleLatinForeignSignal(low, lat, sig) &&
+            sig.wordCount <= 3 && (!isFinal || sig.wordCount <= 2)) {
+            return true;
+        }
+    }
+    ioStreamSameLang = false;
+    return false;
 }
 
 namespace {

@@ -187,6 +187,70 @@ void drawMacLockPadlockIcon(CGContextRef ctx, float cx, float cy, bool locked,
     CGContextRestoreGState(ctx);
 }
 
+void drawMacPinIcon(CGContextRef ctx, float cx, float cy, bool pinned,
+                    const ui::RgbaColor& col, float alphaMul = 1.0f) {
+    const float a = std::clamp(col.a * alphaMul, 0.0f, 1.0f);
+    CGContextSaveGState(ctx);
+    CGContextTranslateCTM(ctx, cx, cy);
+    if (!pinned) CGContextRotateCTM(ctx, 38.0 * M_PI / 180.0);
+    CGContextSetRGBFillColor(ctx, col.r, col.g, col.b, a);
+    CGContextSetRGBStrokeColor(ctx, col.r, col.g, col.b, a);
+    CGContextSetLineCap(ctx, kCGLineCapRound);
+    CGContextSetLineJoin(ctx, kCGLineJoinRound);
+    CGContextBeginPath(ctx);
+    CGContextMoveToPoint(ctx, -1.9, -4.4);
+    CGContextAddLineToPoint(ctx, 1.9, -4.4);
+    CGContextAddLineToPoint(ctx, 2.1, -0.5);
+    CGContextAddLineToPoint(ctx, 4.0, 1.1);
+    CGContextAddLineToPoint(ctx, -4.0, 1.1);
+    CGContextAddLineToPoint(ctx, -2.1, -0.5);
+    CGContextClosePath(ctx);
+    if (pinned) {
+        CGContextSetLineWidth(ctx, 0.75);
+        CGContextDrawPath(ctx, kCGPathFillStroke);
+    } else {
+        CGContextSetLineWidth(ctx, 1.2);
+        CGContextStrokePath(ctx);
+    }
+    CGContextSetLineWidth(ctx, pinned ? 1.55 : 1.3);
+    CGContextBeginPath(ctx);
+    CGContextMoveToPoint(ctx, -2.9, -4.4);
+    CGContextAddLineToPoint(ctx, 2.9, -4.4);
+    CGContextStrokePath(ctx);
+    CGContextSetLineWidth(ctx, pinned ? 1.45 : 1.25);
+    CGContextBeginPath(ctx);
+    CGContextMoveToPoint(ctx, 0.0, 1.1);
+    CGContextAddLineToPoint(ctx, 0.0, 5.1);
+    CGContextStrokePath(ctx);
+    CGContextRestoreGState(ctx);
+}
+
+void drawMacClearTrashIcon(CGContextRef ctx, float cx, float cy,
+                           const ui::RgbaColor& col, float alphaMul = 1.0f) {
+    const float a = std::clamp(col.a * alphaMul, 0.0f, 1.0f);
+    macui::strokeRoundedRect(ctx, CGRectMake(cx - 3.3, cy - 3.1, 6.6, 7.8), 1.1, 1.2, col, alphaMul);
+    CGContextSaveGState(ctx);
+    CGContextSetRGBStrokeColor(ctx, col.r, col.g, col.b, a);
+    CGContextSetLineCap(ctx, kCGLineCapRound);
+    CGContextSetLineWidth(ctx, 1.2);
+    CGContextBeginPath(ctx);
+    CGContextMoveToPoint(ctx, cx - 1.5, cy - 3.3);
+    CGContextAddLineToPoint(ctx, cx - 1.5, cy - 4.7);
+    CGContextAddLineToPoint(ctx, cx + 1.5, cy - 4.7);
+    CGContextAddLineToPoint(ctx, cx + 1.5, cy - 3.3);
+    CGContextMoveToPoint(ctx, cx - 4.5, cy - 3.2);
+    CGContextAddLineToPoint(ctx, cx + 4.5, cy - 3.2);
+    CGContextStrokePath(ctx);
+    CGContextSetLineWidth(ctx, 1.0);
+    CGContextBeginPath(ctx);
+    CGContextMoveToPoint(ctx, cx - 1.2, cy - 1.0);
+    CGContextAddLineToPoint(ctx, cx - 1.2, cy + 2.8);
+    CGContextMoveToPoint(ctx, cx + 1.2, cy - 1.0);
+    CGContextAddLineToPoint(ctx, cx + 1.2, cy + 2.8);
+    CGContextStrokePath(ctx);
+    CGContextRestoreGState(ctx);
+}
+
 void drawMacMinimizeIcon(CGContextRef ctx, float cx, float cy,
                          const ui::RgbaColor& col, float alphaMul = 1.0f) {
     const float a = std::clamp(col.a * alphaMul, 0.0f, 1.0f);
@@ -322,7 +386,8 @@ enum class MacChromeLayerKind : uint8_t {
     UnhoveredBadge,
     UnlockPill,
     JumpLive,
-    ResizeGrip
+    ResizeGrip,
+    ErrorBanner
 };
 
 using MacDragKind = ui::CaptionDragKind;
@@ -403,6 +468,7 @@ struct MacCaptionPanel::Impl {
     HoverDictCaptionChromeLayer* unhoveredLayer = nil;
     HoverDictCaptionChromeLayer* unlockPillLayer = nil;
     HoverDictCaptionChromeLayer* toolbarLayer = nil;
+    HoverDictCaptionChromeLayer* errorBannerLayer = nil;
     HoverDictCaptionChromeLayer* jumpLiveLayer = nil;
     HoverDictCaptionChromeLayer* resizeGripLayer = nil;
     CALayer* toolbarMeterLayers[3] = { nil, nil, nil };
@@ -438,6 +504,7 @@ struct MacCaptionPanel::Impl {
 
     ui::CaptionToolbarLabels labels;
     ui::CaptionToolbarMeasure measure;
+    ui::CaptionErrorBannerContent errorBannerContent;
     UiLang measuredToolbarLang = UiLang::En;
     bool toolbarMeasureValid = false;
     ui::CaptionChromeLayout chrome;
@@ -472,13 +539,14 @@ struct MacCaptionPanel::Impl {
     uint64_t lastUnlockSig = 0;
     uint64_t lastJumpSig = 0;
     uint64_t lastGripSig = 0;
+    uint64_t lastErrorBannerSig = 0;
 
     bool isActivelyResizing() const {
         return activeDrag != MacDragKind::None && activeDrag != MacDragKind::MoveWindow;
     }
 
     bool shouldKeepTopmost() const {
-        return state.locked || state.transparentMode;
+        return state.shouldKeepTopmost();
     }
 
     CGFloat currentBackingScale() const {
@@ -661,12 +729,14 @@ struct MacCaptionPanel::Impl {
         unhoveredLayer = makeChromeLayer(MacChromeLayerKind::UnhoveredBadge, 8.0);
         unlockPillLayer = makeChromeLayer(MacChromeLayerKind::UnlockPill, 9.0);
         toolbarLayer = makeChromeLayer(MacChromeLayerKind::Toolbar, 9.0);
+        errorBannerLayer = makeChromeLayer(MacChromeLayerKind::ErrorBanner, 10.5);
         jumpLiveLayer = makeChromeLayer(MacChromeLayerKind::JumpLive, 11.0);
         resizeGripLayer = makeChromeLayer(MacChromeLayerKind::ResizeGrip, 10.0);
 
         [root addSublayer:unhoveredLayer];
         [root addSublayer:unlockPillLayer];
         [root addSublayer:toolbarLayer];
+        [root addSublayer:errorBannerLayer];
         [root addSublayer:jumpLiveLayer];
         [root addSublayer:resizeGripLayer];
 
@@ -729,7 +799,7 @@ struct MacCaptionPanel::Impl {
     }
 
     CGRect bodyClipCgRect() const {
-        const auto& vp = chrome.bodyViewportDip;
+        const auto& vp = chrome.feedViewportDip;
         const CGFloat x0 = std::max<CGFloat>(0.0, vp.left - 8.0);
         const CGFloat x1 = std::min<CGFloat>(static_cast<CGFloat>(winWPts), vp.right + 8.0);
         return CGRectMake(x0, vp.top, std::max<CGFloat>(0.0, x1 - x0), std::max<CGFloat>(0.0, vp.height() + 2.0));
@@ -824,8 +894,9 @@ struct MacCaptionPanel::Impl {
             setHiddenIfChanged(glassLeftCapLayer, !showCaps);
             setHiddenIfChanged(glassRightCapLayer, !showCaps);
             if (showCaps) {
-                const CGFloat lx0 = std::max<CGFloat>(4.0, chrome.lockBtnDip.left - 4.5);
-                const CGFloat lx1 = chrome.meterSlotDip.right + 4.5;
+                const auto& leadBtn = chrome.primaryModeBtnDip();
+                const CGFloat lx0 = std::max<CGFloat>(4.0, leadBtn.left - 4.5);
+                const CGFloat lx1 = chrome.clearBtnDip.right + 4.5;
                 setFrameIfChanged(glassLeftCapLayer, CGRectMake(lx0, 3.0, std::max<CGFloat>(16.0, lx1 - lx0), 28.0));
                 const CGFloat rx0 = chrome.sourceSystemDip.left - 4.5;
                 const CGFloat rx1 = std::min<CGFloat>(w - 4.0, chrome.closeBtnDip.right + 4.5);
@@ -877,7 +948,9 @@ struct MacCaptionPanel::Impl {
         setHiddenIfChanged(toolbarLayer, (state.locked || ta <= 0.02f) ? YES : NO);
         if (!state.locked && ta > 0.02f) {
             setOpacityIfChanged(toolbarLayer, ta);
-            const uint64_t sig = (static_cast<uint64_t>(winWPts & 0xFFFF) << 32u) |
+            const uint64_t sig = (static_cast<uint64_t>(state.alwaysOnTop ? 1ULL : 0ULL) << 49u) |
+                                 (static_cast<uint64_t>(!state.displayedSnapshot.segments.empty() ? 1ULL : 0ULL) << 48u) |
+                                 (static_cast<uint64_t>(winWPts & 0xFFFF) << 32u) |
                                  (static_cast<uint64_t>(scaleBucket & 0x3FF) << 22u) |
                                  (static_cast<uint64_t>(uiLang) << 16u) |
                                  (static_cast<uint64_t>(hoveredControl) << 10u) |
@@ -891,6 +964,29 @@ struct MacCaptionPanel::Impl {
                 lastToolbarSig = sig;
                 toolbarLayer.contentsScale = scale;
                 [toolbarLayer setNeedsDisplay];
+            }
+        }
+
+        // 5b) Graceful Inline Error Notice Banner
+        const bool showErr = !chrome.errorBannerDip.empty() && errorBannerContent.visible;
+        setHiddenIfChanged(errorBannerLayer, !showErr);
+        if (showErr) {
+            const auto& er = chrome.errorBannerDip;
+            setFrameIfChanged(errorBannerLayer, CGRectMake(er.left, er.top, er.width(), er.height()));
+            const uint64_t txtHash = static_cast<uint64_t>(std::hash<std::string>{}(errorBannerContent.text));
+            const uint64_t sig = (txtHash ^ (static_cast<uint64_t>(std::lround(er.width())) << 17u) ^
+                                  (static_cast<uint64_t>(std::lround(er.height())) << 29u) ^
+                                  (static_cast<uint64_t>(scaleBucket & 0x3FF) << 40u) ^
+                                  (static_cast<uint64_t>(hoveredControl) << 5u) ^
+                                  (state.locked ? 1ULL : 0ULL) ^
+                                  (dark ? 2ULL : 0ULL) ^
+                                  (state.transparentMode ? 4ULL : 0ULL) ^
+                                  (errorBannerContent.showRetry ? 8ULL : 0ULL) ^
+                                  (errorBannerContent.showSwitchModel ? 16ULL : 0ULL)) | 1ULL;
+            if (sig != lastErrorBannerSig) {
+                lastErrorBannerSig = sig;
+                errorBannerLayer.contentsScale = scale;
+                [errorBannerLayer setNeedsDisplay];
             }
         }
 
@@ -1008,7 +1104,7 @@ struct MacCaptionPanel::Impl {
 
     void syncBodyLayers() {
         if (!bodyClipLayer || !feedLayer) return;
-        const auto& vp = chrome.bodyViewportDip;
+        const auto& vp = chrome.feedViewportDip;
         const CGRect clipCg = bodyClipCgRect();
         const float effScrollY = state.effectiveScrollY(static_cast<float>(currentBackingScale()));
         const CGFloat scale = currentBackingScale();
@@ -1039,7 +1135,7 @@ struct MacCaptionPanel::Impl {
             if (!transCaretHaloLayer.hidden) transCaretHaloLayer.hidden = YES;
             transCaretCache.visible = transCaretCache.haloVisible = false;
 
-            const std::string& stTxt = state.displayedSnapshot.statusText;
+            const std::string& stTxt = errorBannerContent.visible ? std::string{} : state.displayedSnapshot.statusText;
             if (!stTxt.empty()) {
                 if (stTxt != lastStatusText || state.displayedSnapshot.isErrorStatus != lastStatusError) {
                     lastStatusText = stTxt;
@@ -1322,6 +1418,8 @@ struct MacCaptionPanel::Impl {
             measure.modeBilingualW = measW(labels.modeBilingual, 40.0f);
             measure.unlockTextW    = measW(labels.unlockTip, 36.0f);
             measure.jumpLiveTextW  = measW(labels.jumpLive, 36.0f);
+            measure.errorRetryW       = measW(labels.errorRetry, 28.0f);
+            measure.errorSwitchModelW = measW(labels.errorSwitchModel, 48.0f);
             measuredToolbarLang = uiLang;
             toolbarMeasureValid = true;
         }
@@ -1333,23 +1431,32 @@ struct MacCaptionPanel::Impl {
         }
         const ui::CaptionScrollAnchor scrollAnchor = state.captureScrollAnchor(prevMetrics);
 
+        errorBannerContent = ui::buildCaptionErrorBannerContent(uiLang, state.displayedSnapshot);
         const bool showJump = !state.pinnedToLive && state.scrollRangeDip() > 4.0f;
         chrome = ui::computeCaptionChromeLayout(
             static_cast<float>(winWPts), static_cast<float>(winHPts),
-            fontSizePt, state.locked, showJump, measure);
+            fontSizePt, state.locked, showJump, measure,
+            errorBannerContent.visible, errorBannerContent.showRetry, errorBannerContent.showSwitchModel,
+            state.transparentMode);
+        if (!errorBannerContent.visible &&
+            (hoveredControl == ui::CaptionControlHit::ErrorRetry ||
+             hoveredControl == ui::CaptionControlHit::ErrorSwitchModel ||
+             hoveredControl == ui::CaptionControlHit::ErrorDismiss)) {
+            hoveredControl = ui::CaptionControlHit::None;
+        }
 
         renderedLines.clear();
         visualBlocks.clear();
         const auto& segs = state.displayedSnapshot.segments;
         if (segs.empty()) {
-            state.reconcileFeedScroll({}, 0.0f, chrome.bodyViewportDip.height(), scrollAnchor, true);
+            state.reconcileFeedScroll({}, 0.0f, chrome.feedViewportDip.height(), scrollAnchor, true);
             syncAllLayers();
             return;
         }
 
         const CaptionDisplayMode mode = state.displayedSnapshot.displayMode;
-        const float textMaxW = std::max(120.0f, chrome.bodyViewportDip.width());
-        const float bodyH = std::max(32.0f, chrome.bodyViewportDip.height());
+        const float textMaxW = std::max(120.0f, chrome.feedViewportDip.width());
+        const float bodyH = std::max(32.0f, chrome.feedViewportDip.height());
         const int clampedFontPt = ui::clampCaptionFontSizePt(fontSizePt);
         const CGFloat transSz = static_cast<CGFloat>(clampedFontPt);
         const CGFloat origSz  = std::max<CGFloat>(12.0, std::round(transSz * 0.88 * 2.0) * 0.5);
@@ -1565,7 +1672,7 @@ struct MacCaptionPanel::Impl {
         }
         state.reconcileFeedScroll(newMetrics, totalFeedH, bodyH, scrollAnchor, snapScrollImmediate);
 
-        const float baseY = chrome.bodyViewportDip.top - state.effectiveScrollY(static_cast<float>(currentBackingScale()));
+        const float baseY = chrome.feedViewportDip.top - state.effectiveScrollY(static_cast<float>(currentBackingScale()));
         for (auto& blk : visualBlocks) {
             float feedCy = blk.feedTopDip;
             if (blk.origLineIdx >= 0) {
@@ -1591,7 +1698,9 @@ struct MacCaptionPanel::Impl {
         if (nowJump != showJump) {
             chrome = ui::computeCaptionChromeLayout(
                 static_cast<float>(winWPts), static_cast<float>(winHPts),
-                fontSizePt, state.locked, nowJump, measure);
+                fontSizePt, state.locked, nowJump, measure,
+                errorBannerContent.visible, errorBannerContent.showRetry, errorBannerContent.showSwitchModel,
+                state.transparentMode);
         }
     }
 
@@ -1615,12 +1724,23 @@ struct MacCaptionPanel::Impl {
             case ui::CaptionControlHit::TransparentToggle: {
                 state.toolbarHoldUntilMs = 0;
                 const bool nextTrans = !state.transparentMode;
+                if (!nextTrans && state.locked) setLocked(false);
                 state.setTransparent(nextTrans);
                 syncTopmostPolicy();
+                rebuildLayouts(false, state.pinnedToLive);
                 syncAllLayers();
                 ensureAnimTimer(/*fullRate=*/true);
                 syncMeterTimer();
                 if (cbs.onToggleTransparent) cbs.onToggleTransparent(nextTrans);
+                break;
+            }
+            case ui::CaptionControlHit::AlwaysOnTopToggle: {
+                state.toolbarHoldUntilMs = 0;
+                const bool nextTop = !state.alwaysOnTop;
+                state.setAlwaysOnTop(nextTop);
+                syncTopmostPolicy();
+                syncAllLayers();
+                if (cbs.onToggleAlwaysOnTop) cbs.onToggleAlwaysOnTop(nextTop);
                 break;
             }
             case ui::CaptionControlHit::LockToggle:
@@ -1644,6 +1764,43 @@ struct MacCaptionPanel::Impl {
                 if (cbs.onTogglePause) cbs.onTogglePause(nextP);
                 break;
             }
+            case ui::CaptionControlHit::ClearTranscript: {
+                state.displayedSnapshot.segments.clear();
+                state.liveSnapshot.segments.clear();
+                state.hasPendingFrozenSnapshot = false;
+                state.textAnim.clear();
+                state.pinnedToLive = true;
+                state.scrollY = state.targetScrollY = state.minScrollY = state.maxScrollY = state.totalFeedHeightDip = 0.0f;
+                if (state.displayedSnapshot.errorKind != CaptionErrorKind::Unconfigured) {
+                    state.displayedSnapshot.errorMessage.clear();
+                    state.displayedSnapshot.errorKind = CaptionErrorKind::None;
+                    state.displayedSnapshot.isErrorStatus = false;
+                    state.liveSnapshot.errorMessage.clear();
+                    state.liveSnapshot.errorKind = CaptionErrorKind::None;
+                    state.liveSnapshot.isErrorStatus = false;
+                }
+                lineLayoutCache.clear();
+                cancelCaretFadeTimer();
+                syncImmediate();
+                if (cbs.onClearTranscript) cbs.onClearTranscript();
+                break;
+            }
+            case ui::CaptionControlHit::ErrorRetry:
+            case ui::CaptionControlHit::ErrorDismiss: {
+                const bool isRetry = (ctrl == ui::CaptionControlHit::ErrorRetry);
+                auto clearErr = [](CaptionViewSnapshot& s) {
+                    s.errorMessage.clear(); s.errorKind = CaptionErrorKind::None; s.isErrorStatus = false;
+                };
+                clearErr(state.displayedSnapshot);
+                clearErr(state.liveSnapshot);
+                syncImmediate();
+                if (isRetry && cbs.onRetryError) cbs.onRetryError();
+                else if (!isRetry && cbs.onDismissError) cbs.onDismissError();
+                break;
+            }
+            case ui::CaptionControlHit::ErrorSwitchModel:
+                if (cbs.onOpenAiSettings) cbs.onOpenAiSettings();
+                break;
             case ui::CaptionControlHit::SourceSystemToggle:
             case ui::CaptionControlHit::SourceMicToggle: {
                 const bool toggleMic = (ctrl == ui::CaptionControlHit::SourceMicToggle);
@@ -1688,6 +1845,7 @@ struct MacCaptionPanel::Impl {
     }
 
     void setLocked(bool newLocked) {
+        if (newLocked && !state.transparentMode) newLocked = false;
         if (state.locked == newLocked) return;
         state.locked = newLocked;
         state.unlockZoneHovered = false;
@@ -1861,10 +2019,16 @@ struct MacCaptionPanel::Impl {
         }
 
         const bool prevJumpEmpty = chrome.jumpLivePillDip.empty();
+        const bool prevErrVis = errorBannerContent.visible;
+        const std::string prevErrText = errorBannerContent.text;
+        const bool prevHasSegs = !state.displayedSnapshot.segments.empty();
         if (layoutDirty) {
             rebuildLayouts(isActivelyResizing(), false);
             bodyDirty = true;
-            if (prevJumpEmpty != chrome.jumpLivePillDip.empty()) {
+            if (prevJumpEmpty != chrome.jumpLivePillDip.empty() ||
+                prevErrVis != errorBannerContent.visible ||
+                prevErrText != errorBannerContent.text ||
+                prevHasSegs != !state.displayedSnapshot.segments.empty()) {
                 chromeDirty = true;
             }
         }
@@ -1905,7 +2069,7 @@ struct MacCaptionPanel::Impl {
 
     void handleBackingPropertiesChanged() {
         if (!visible || minimized) return;
-        lastToolbarSig = lastUnhoveredSig = lastUnlockSig = lastJumpSig = lastGripSig = 0;
+        lastToolbarSig = lastUnhoveredSig = lastUnlockSig = lastJumpSig = lastGripSig = lastErrorBannerSig = 0;
         syncAllLayers();
     }
 
@@ -2054,6 +2218,14 @@ struct MacCaptionPanel::Impl {
                 drawMacPausePlayIcon(ctx, (chrome.pauseBtnDip.left + chrome.pauseBtnDip.right) * 0.5f,
                                      midY, paused, paused ? cWarnFg : cPriFg);
 
+                const bool hasContent = !state.displayedSnapshot.segments.empty();
+                drawBtnShell(chrome.clearBtnDip, ui::CaptionControlHit::ClearTranscript);
+                const auto clearFg = hasContent
+                    ? ((hoveredControl == ui::CaptionControlHit::ClearTranscript) ? cPriFg : cSecFg)
+                    : cSecFg.withAlpha(0.42f);
+                drawMacClearTrashIcon(ctx, (chrome.clearBtnDip.left + chrome.clearBtnDip.right) * 0.5f,
+                                      midY, clearFg);
+
                 const bool sysOn = (state.displayedSnapshot.source == AudioCaptureSource::System ||
                                     state.displayedSnapshot.source == AudioCaptureSource::Both);
                 const bool micOn = (state.displayedSnapshot.source == AudioCaptureSource::Microphone ||
@@ -2102,10 +2274,20 @@ struct MacCaptionPanel::Impl {
                     state.transparentMode ? cAccFg
                         : ((hoveredControl == ui::CaptionControlHit::TransparentToggle) ? cPriFg : cSecFg));
 
-                drawBtnShell(chrome.lockBtnDip, ui::CaptionControlHit::LockToggle);
-                drawMacLockPadlockIcon(
-                    ctx, (chrome.lockBtnDip.left + chrome.lockBtnDip.right) * 0.5f, midY, false,
-                    (hoveredControl == ui::CaptionControlHit::LockToggle) ? cPriFg : cSecFg);
+                if (!chrome.lockBtnDip.empty()) {
+                    drawBtnShell(chrome.lockBtnDip, ui::CaptionControlHit::LockToggle);
+                    drawMacLockPadlockIcon(
+                        ctx, (chrome.lockBtnDip.left + chrome.lockBtnDip.right) * 0.5f, midY, false,
+                        (hoveredControl == ui::CaptionControlHit::LockToggle) ? cPriFg : cSecFg);
+                } else if (!chrome.alwaysOnTopBtnDip.empty()) {
+                    drawBtnShell(chrome.alwaysOnTopBtnDip, ui::CaptionControlHit::AlwaysOnTopToggle, state.alwaysOnTop);
+                    drawMacPinIcon(
+                        ctx, (chrome.alwaysOnTopBtnDip.left + chrome.alwaysOnTopBtnDip.right) * 0.5f, midY,
+                        state.alwaysOnTop,
+                        state.alwaysOnTop
+                            ? cAccFg
+                            : ((hoveredControl == ui::CaptionControlHit::AlwaysOnTopToggle) ? cPriFg : cSecFg));
+                }
 
                 const bool minHov = (hoveredControl == ui::CaptionControlHit::MinimizeButton);
                 if (minHov) {
@@ -2122,6 +2304,78 @@ struct MacCaptionPanel::Impl {
                 drawMacCloseIcon(
                     ctx, (chrome.closeBtnDip.left + chrome.closeBtnDip.right) * 0.5f, midY,
                     closeHov ? pal.danger : cSecFg);
+                break;
+            }
+            case MacChromeLayerKind::ErrorBanner: {
+                const auto cardPal = ui::getThemePalette(dark);
+                const auto darkPal = ui::getThemePalette(true);
+                const float tm = transStyleActive ? 1.0f : 0.0f;
+                const auto eBg = lerpRgba(cardPal.warningSoft, { 0.07f, 0.09f, 0.13f, 0.90f }, tm);
+                const auto eBd = lerpRgba(cardPal.warningBorder, darkPal.warning.withAlpha(0.72f), tm);
+                const auto eDot = lerpRgba(cardPal.warning, { 1.0f, 0.84f, 0.34f, 1.0f }, tm);
+                const auto eFg = lerpRgba(cardPal.textPrimary, { 0.99f, 0.96f, 0.90f, 0.98f }, tm);
+                const auto eSec = lerpRgba(cardPal.textSecondary, { 0.88f, 0.92f, 0.98f, 0.86f }, tm);
+                const auto eBtnBg = lerpRgba(cardPal.controlBg.withAlpha(0.92f), { 1.0f, 1.0f, 1.0f, 0.11f }, tm);
+                const auto eBtnHov = lerpRgba(cardPal.controlHover, { 1.0f, 1.0f, 1.0f, 0.22f }, tm);
+                const auto eBtnBd = lerpRgba(cardPal.surfaceBorder, { 1.0f, 1.0f, 1.0f, 0.24f }, tm);
+                const auto eRetryHovBd = lerpRgba(cardPal.warningBorder, darkPal.warning.withAlpha(0.85f), tm);
+                const auto eSwitchHovBd = lerpRgba(cardPal.accentBorder, { 0.49f, 0.84f, 1.0f, 0.78f }, tm);
+
+                const auto& er = chrome.errorBannerDip;
+                auto toLocal = [&](const RectF& r) -> RectF {
+                    return { r.left - er.left, r.top - er.top, r.right - er.left, r.bottom - er.top };
+                };
+                const CGRect b = layer.bounds;
+                macui::fillRoundedRect(ctx, b, 6.0, eBg, 1.0f);
+                macui::strokeRoundedRect(ctx, b, 6.0, 0.95, eBd, 1.0f);
+
+                const RectF localTr = toLocal(chrome.errorTextDip);
+                const float textMidY = (localTr.top + localTr.bottom) * 0.5f;
+                macui::fillRoundedRect(ctx, CGRectMake(7.7, textMidY - 2.8, 5.6, 5.6), 2.8, eDot, 1.0f);
+
+                if (!errorBannerContent.text.empty() && localTr.width() > 8.0f) {
+                    NSString* ns = macui::nsFromUtf8(errorBannerContent.text);
+                    NSMutableParagraphStyle* ps = [[NSMutableParagraphStyle alloc] init];
+                    ps.lineBreakMode = NSLineBreakByTruncatingTail;
+                    NSDictionary* attrs = @{
+                        NSFontAttributeName : tbFont,
+                        NSForegroundColorAttributeName : macui::toNsColor(eFg, 1.0f),
+                        NSParagraphStyleAttributeName : ps
+                    };
+                    const CGFloat lineH = std::ceil(tbFont.ascender - tbFont.descender + tbFont.leading);
+                    const CGFloat drawY = localTr.top + (localTr.height() - lineH) * 0.5 - 0.5;
+                    [ns drawInRect:CGRectMake(localTr.left, drawY, localTr.width(), lineH + 2.0) withAttributes:attrs];
+                }
+
+                auto drawErrPill = [&](const RectF& r, ui::CaptionControlHit id, const std::string& lbl,
+                                       const ui::RgbaColor& hovBd) {
+                    if (r.empty()) return;
+                    const RectF lr = toLocal(r);
+                    const bool hov = (hoveredControl == id);
+                    macui::fillRoundedRect(ctx, toCg(lr), 4.5, hov ? eBtnHov : eBtnBg, 1.0f);
+                    macui::strokeRoundedRect(ctx, toCg(lr), 4.5, 0.85, hov ? hovBd : eBtnBd, 1.0f);
+                    drawMacPillText(ctx, lr, lbl, tbFont, macui::toNsColor(eFg, 1.0f));
+                };
+                drawErrPill(chrome.errorRetryBtnDip, ui::CaptionControlHit::ErrorRetry, labels.errorRetry, eRetryHovBd);
+                drawErrPill(chrome.errorSwitchModelBtnDip, ui::CaptionControlHit::ErrorSwitchModel,
+                            labels.errorSwitchModel, eSwitchHovBd);
+
+                if (!chrome.errorDismissBtnDip.empty()) {
+                    const RectF dr = toLocal(chrome.errorDismissBtnDip);
+                    const bool dhov = (hoveredControl == ui::CaptionControlHit::ErrorDismiss);
+                    if (dhov) macui::fillRoundedRect(ctx, toCg(dr), 4.5, eBtnHov, 1.0f);
+                    const auto xc = dhov ? eFg : eSec;
+                    const float cx = (dr.left + dr.right) * 0.5f, cy = (dr.top + dr.bottom) * 0.5f;
+                    CGContextSaveGState(ctx);
+                    CGContextSetRGBStrokeColor(ctx, xc.r, xc.g, xc.b, xc.a);
+                    CGContextSetLineWidth(ctx, 1.2);
+                    CGContextSetLineCap(ctx, kCGLineCapRound);
+                    CGContextBeginPath(ctx);
+                    CGContextMoveToPoint(ctx, cx - 2.9, cy - 2.9); CGContextAddLineToPoint(ctx, cx + 2.9, cy + 2.9);
+                    CGContextMoveToPoint(ctx, cx + 2.9, cy - 2.9); CGContextAddLineToPoint(ctx, cx - 2.9, cy + 2.9);
+                    CGContextStrokePath(ctx);
+                    CGContextRestoreGState(ctx);
+                }
                 break;
             }
             case MacChromeLayerKind::JumpLive: {
@@ -2484,6 +2738,7 @@ MacCaptionPanel::MacCaptionPanel() : impl_(std::make_unique<Impl>()) {}
 MacCaptionPanel::~MacCaptionPanel() {
     hide();
     if (impl_->toolbarLayer) impl_->toolbarLayer.owner = nullptr;
+    if (impl_->errorBannerLayer) impl_->errorBannerLayer.owner = nullptr;
     if (impl_->unhoveredLayer) impl_->unhoveredLayer.owner = nullptr;
     if (impl_->unlockPillLayer) impl_->unlockPillLayer.owner = nullptr;
     if (impl_->jumpLiveLayer) impl_->jumpLiveLayer.owner = nullptr;
@@ -2532,7 +2787,7 @@ void MacCaptionPanel::show(const AppConfig& cfg, const CaptionViewSnapshot& init
         impl_->winWPts    = placed.width();
         impl_->winHPts    = placed.height();
 
-        impl_->state.resetForShow(initialSnap, cfg.captionTransparent, platform::monotonicMs(), 2200ULL);
+        impl_->state.resetForShow(initialSnap, cfg.captionTransparent, platform::monotonicMs(), 2200ULL, cfg.captionAlwaysOnTop);
         impl_->state.fadeAlpha = 1.0f;
         impl_->minimized = false;
         impl_->hoveredControl = impl_->pressedControl = ui::CaptionControlHit::None;
@@ -2543,7 +2798,7 @@ void MacCaptionPanel::show(const AppConfig& cfg, const CaptionViewSnapshot& init
         impl_->origCaretCache = {};
         impl_->transCaretCache = {};
         impl_->lastToolbarSig = impl_->lastUnhoveredSig = impl_->lastUnlockSig = 0;
-        impl_->lastJumpSig = impl_->lastGripSig = 0;
+        impl_->lastJumpSig = impl_->lastGripSig = impl_->lastErrorBannerSig = 0;
         if (impl_->panel) {
             impl_->panel.ignoresMouseEvents = NO;
             if (impl_->panel.isMiniaturized) [impl_->panel deminiaturize:nil];
@@ -2598,7 +2853,7 @@ void MacCaptionPanel::hide() {
         impl_->transCaretCache = {};
         impl_->lastStatusText.clear();
         impl_->lastToolbarSig = impl_->lastUnhoveredSig = impl_->lastUnlockSig = 0;
-        impl_->lastJumpSig = impl_->lastGripSig = 0;
+        impl_->lastJumpSig = impl_->lastGripSig = impl_->lastErrorBannerSig = 0;
         impl_->syncMeterLayers();
         if (impl_->glassView) {
             if ([impl_->glassView isKindOfClass:[NSVisualEffectView class]]) {
@@ -2662,7 +2917,9 @@ void MacCaptionPanel::applyConfig(const AppConfig& cfg) {
         const UiLang newLang = resolveUiLanguage(cfg.uiLanguage);
         const int newFontPt = ui::clampCaptionFontSizePt(cfg.captionFontSize);
         const bool layoutChanged = (newLang != impl_->uiLang || newFontPt != impl_->fontSizePt);
+        if (!cfg.captionTransparent && impl_->state.locked) impl_->setLocked(false);
         const bool transChanged = impl_->state.setTransparent(cfg.captionTransparent);
+        const bool topChanged = impl_->state.setAlwaysOnTop(cfg.captionAlwaysOnTop);
 
         impl_->theme = cfg.theme;
         impl_->dark = newDark;
@@ -2674,14 +2931,14 @@ void MacCaptionPanel::applyConfig(const AppConfig& cfg) {
             impl_->lineLayoutCache.clear();
             impl_->updateWindowTitle();
         }
-        if (transChanged) impl_->syncTopmostPolicy();
+        if (transChanged || topChanged) impl_->syncTopmostPolicy();
         if (impl_->panel) macui::applyWindowAppearanceForTheme(impl_->panel, cfg.theme);
         if (impl_->visible && !impl_->minimized) {
-            if (layoutChanged) impl_->rebuildLayouts(false, impl_->state.pinnedToLive);
+            if (layoutChanged || transChanged) impl_->rebuildLayouts(false, impl_->state.pinnedToLive);
             impl_->syncAllLayers();
             if (transChanged || layoutChanged) impl_->ensureAnimTimer(/*fullRate=*/true);
             impl_->syncMeterTimer();
-        } else if (impl_->visible) {
+        } else if (impl_->visible && (layoutChanged || transChanged)) {
             impl_->layoutDirty = true;
         }
     }
@@ -2750,6 +3007,14 @@ void MacCaptionPanel::setClickThroughLocked(bool locked) {
 }
 
 bool MacCaptionPanel::isClickThroughLocked() const { return impl_->state.locked; }
+void MacCaptionPanel::setAlwaysOnTop(bool alwaysOnTop) {
+    @autoreleasepool {
+        if (!impl_->state.setAlwaysOnTop(alwaysOnTop)) return;
+        impl_->syncTopmostPolicy();
+        if (impl_->visible && !impl_->minimized) impl_->syncAllLayers();
+    }
+}
+bool MacCaptionPanel::isAlwaysOnTop() const { return impl_->state.alwaysOnTop; }
 bool MacCaptionPanel::isVisible() const { return impl_->visible; }
 bool MacCaptionPanel::isMinimized() const { return impl_->minimized; }
 
@@ -2815,12 +3080,13 @@ bool MacCaptionPanel::tryResolveWordAtScreenPoint(int screenX,
 
     @autoreleasepool {
         impl_->ensureLayoutsUpToDate();
-        if (!impl_->chrome.bodyViewportDip.contains(xDip, yDip)) return false;
+        if (!impl_->chrome.feedViewportDip.contains(xDip, yDip)) return false;
+        if (!impl_->chrome.errorBannerDip.empty() && impl_->chrome.errorBannerDip.contains(xDip, yDip)) return false;
         if (!impl_->chrome.jumpLivePillDip.empty() && impl_->chrome.jumpLivePillDip.contains(xDip, yDip)) return false;
         if (impl_->renderedLines.empty()) return false;
 
         const float effScrollY = impl_->state.effectiveScrollY(static_cast<float>(impl_->currentBackingScale()));
-        const float baseY = impl_->chrome.bodyViewportDip.top - effScrollY;
+        const float baseY = impl_->chrome.feedViewportDip.top - effScrollY;
 
         for (const auto& line : impl_->renderedLines) {
             if (!line.cached || line.cached->lines.empty() || line.cached->u16.empty()) continue;

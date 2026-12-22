@@ -55,6 +55,8 @@ public:
     void setDisplayMode(CaptionDisplayMode mode, const AppConfig& cfg);
     void updateConfig(const AppConfig& cfg);
     void clearTranscript();
+    void retryAfterError(const AppConfig& cfg);
+    void dismissError();
 
     bool isActive() const { return active_.load(std::memory_order_acquire); }
     bool isPaused() const { return paused_.load(std::memory_order_acquire); }
@@ -102,11 +104,13 @@ private:
     bool routeResolved_ = false;
     bool wsFallbackForced_ = false;
     bool pendingBackfillOnRouteResolve_ = false;
+    bool streamSameLang_ = false;
     CaptionReconciler reconciler_;
     CaptionSpeculativeGate specGate_;
     std::unordered_set<uint64_t> mergeRetrySegIds_;
     std::string statusText_;
     bool isErrorStatus_ = false;
+    CaptionErrorState errorState_;
     bool warmingUp_ = false;
     std::string providerBadge_;
 

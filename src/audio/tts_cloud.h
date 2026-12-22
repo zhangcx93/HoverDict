@@ -12,15 +12,16 @@
 namespace hoverdict {
 
 struct TtsCloudConfig {
-    bool enabled = false;       // True ONLY when cfg.ai.effectiveProvider() == CloudApi && cfg.ttsProvider == "cloud"
-    std::string endpoint;       // Resolved endpoint (ttsCloudEndpoint or fallback to ai.cloudEndpoint)
-    std::string model;          // Resolved model (e.g. "gemini-3.8-flash-lite-tts" or "gpt-4o-mini-tts")
-    std::string apiKey;         // Resolved API key (ttsCloudApiKey or fallback to ai.cloudApiKey)
-    std::string voice;          // Resolved voice name (e.g. "Kore" or "coral")
+    bool enabled = false;       // True when CloudApi (ttsProvider=="cloud") or ExternalLocal (externalTtsMode=="external")
+    bool allowEmptyApiKey = false; // True for ExternalLocal / self-hosted TTS servers without bearer auth
+    std::string endpoint;       // Resolved endpoint
+    std::string model;          // Resolved model (e.g. "gemini-3.8-flash-lite-tts", "gpt-4o-mini-tts", "kokoro", "tts-1")
+    std::string apiKey;         // Resolved API key
+    std::string voice;          // Resolved voice name (e.g. "Kore", "coral", "af_heart", "alloy")
     std::string accent = "us";  // "us" or "uk"
 
     bool isUsable() const {
-        return enabled && !endpoint.empty() && !model.empty() && !apiKey.empty();
+        return enabled && !endpoint.empty() && !model.empty() && (allowEmptyApiKey || !apiKey.empty());
     }
 
     static TtsCloudConfig fromAppConfig(const AppConfig& cfg);

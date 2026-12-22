@@ -2,6 +2,8 @@
 #include "ui/settings_presets.h"
 #include "ai/ai_client.h"
 #include "ai/ai_decision.h"
+#include "audio/tts_cloud.h"
+#include "caption/caption_client.h"
 #include "common/utf8.h"
 
 #include <algorithm>
@@ -153,6 +155,8 @@ void SettingsWindow::triggerExternalAutoDetect() {
         }
         m.endpoint = std::move(det.endpoint);
         m.suggestedModel = std::move(det.suggestedVlmModel);
+        m.suggestedAsrModel = std::move(det.suggestedAsrModel);
+        m.suggestedTtsModel = std::move(det.suggestedTtsModel);
         mb->post(std::move(m));
     });
 }
@@ -193,13 +197,15 @@ void SettingsWindow::triggerProviderTestConnection() {
     std::string trEp = testSplit ? preview.ai.effectiveTranslateEndpoint() : std::string{};
     std::string trMd = testSplit ? preview.ai.effectiveTranslateModel() : std::string{};
     std::string trKey = testSplit ? preview.ai.effectiveTranslateApiKey() : std::string{};
+    bool testExtAsr = (target == 1 && toLowerAscii(trimAscii(preview.ai.externalAsrMode)) == "external");
+    bool testExtTts = (target == 1 && toLowerAscii(trimAscii(preview.ai.externalTtsMode)) == "external");
     bool testCloudFast = (target == 2 && preview.ai.cloudFastPipeline);
     std::string cloudTrMd = testCloudFast ? trimAscii(preview.ai.cloudTranslateModel) : std::string{};
     std::string cloudDecMd = testCloudFast ? trimAscii(preview.ai.cloudDecisionModel) : std::string{};
     int testTimeoutMs = std::max(preview.ai.timeoutMs, target == 2 ? 15000 : 30000);
     const uint64_t reqGen = ++asyncReqGen_;
-    asyncTasks_.spawn([mb, target, reqGen, ep, md, key, testSplit, trEp, trMd, trKey,
-                       cloudTrMd, cloudDecMd, testTimeoutMs]() {
+    asyncTasks_.spawn([mb, target, reqGen, preview, ep, md, key, testSplit, trEp, trMd, trKey,
+                       testExtAsr, testExtTts, cloudTrMd, cloudDecMd, testTimeoutMs]() {
         std::string msgStr;
         bool ok = AiClient::testConnection(ep, md, key, msgStr, mb->cancelFlag(), testTimeoutMs);
         if (ok && testSplit && !mb->isCancelled()) {
@@ -210,6 +216,25 @@ void SettingsWindow::triggerProviderTestConnection() {
                 msgStr = "Primary OK, split translator " + trMsg;
             } else {
                 msgStr += " (split OK)";
+            }
+        }
+        if (ok && testExtAsr && !mb->isCancelled()) {
+            std::string asrErr;
+            if (!testExternalAsrConnection(preview, asrErr, mb->cancelFlag(), std::min(testTimeoutMs, 12000))) {
+                ok = false;
+                msgStr = "Primary OK, ASR failed (" + asrErr + ")";
+            } else {
+                msgStr += " \xC2\xB7 ASR OK";
+            }
+        }
+        if (ok && testExtTts && !mb->isCancelled()) {
+            TtsStreamResult ttsRes = synthesizeCloudTtsStream(
+                TtsCloudConfig::fromAppConfig(preview), "Hi", nullptr, mb->cancelFlag(), "-");
+            if (!ttsRes.ok) {
+                ok = false;
+                msgStr = "Primary OK, TTS failed (" + ttsRes.error + ")";
+            } else {
+                msgStr += " \xC2\xB7 TTS OK";
             }
         }
         if (ok && !cloudTrMd.empty() && cloudTrMd != md && !mb->isCancelled()) {
@@ -307,6 +332,12 @@ void SettingsWindow::drainAsyncMailbox() {
                     suppressEditChange_ = true;
                     ui::setEditTextUtf8(edExtEndpoint_, m.endpoint);
                     if (!m.suggestedModel.empty()) ui::setEditTextUtf8(edExtModel_, m.suggestedModel);
+                    if (!m.suggestedAsrModel.empty() && edExtAsrModel_ && trimAscii(ui::getEditTextUtf8(edExtAsrModel_)).empty()) {
+                        ui::setEditTextUtf8(edExtAsrModel_, m.suggestedAsrModel);
+                    }
+                    if (!m.suggestedTtsModel.empty() && edExtTtsModel_ && trimAscii(ui::getEditTextUtf8(edExtTtsModel_)).empty()) {
+                        ui::setEditTextUtf8(edExtTtsModel_, m.suggestedTtsModel);
+                    }
                     suppressEditChange_ = prev;
                     saveExternalEditsToConfig();
                     invalidateDirtyCache();

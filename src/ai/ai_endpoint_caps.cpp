@@ -69,6 +69,11 @@ bool endpointModelSupportsVision(const std::string& endpoint, const std::string&
     return !getEndpointCapFlags(makeEndpointCapKey(endpoint, model)).omitVision;
 }
 
+bool endpointModelSupportsOllamaAudio(const std::string& endpoint, const std::string& model) {
+    if (endpoint.empty() || model.empty()) return false;
+    return getEndpointCapFlags(makeEndpointCapKey(endpoint, model)).ollamaSupportsAudio;
+}
+
 void probeOllamaModelCapabilities(const std::string& endpoint,
                                   const std::string& model,
                                   const std::string& apiKey,
@@ -99,6 +104,7 @@ void probeOllamaModelCapabilities(const std::string& endpoint,
             f.ollamaShowRetryAfterMs = 0;
             if (show.hasCapabilities) {
                 f.ollamaSupportsThinking = show.hasThinking;
+                f.ollamaSupportsAudio = show.hasAudio;
                 if (!show.hasVision) f.omitVision = true;
             } else {
                 f.ollamaSupportsThinking = isLikelyThinkingModelName(cleanModel);
@@ -213,7 +219,8 @@ std::string extractEndpointBaseForApi(const std::string& endpoint) {
     while (!s.empty() && s.back() == '/') s.pop_back();
 
     static constexpr const char* kSuffixes[] = {
-        "/v1/chat/completions", "/v1/completions", "/v1/models", "/v1",
+        "/v1/chat/completions", "/v1/completions", "/v1/audio/transcriptions", "/v1/audio/speech",
+        "/v1/models", "/v1", "/audio/transcriptions", "/audio/speech", "/inference", "/tts",
         "/api/chat", "/api/generate", "/api/tags", "/api/show", "/api"
     };
     std::string low = toLowerAscii(s);
@@ -273,6 +280,7 @@ OllamaShowResult queryOllamaShow(const std::string& baseUrl,
             std::string cap = toLowerAscii(trimAscii(c.asString()));
             if (cap == "vision") res.hasVision = true;
             else if (cap == "thinking") res.hasThinking = true;
+            else if (cap == "audio") res.hasAudio = true;
         }
     } else {
         res.hasProjector = root.has("projector_info") && root.get("projector_info").isObject();

@@ -120,7 +120,8 @@ public:
                          uint64_t nowMs,
                          bool expectTranslation,
                          std::vector<RealtimeSegmentAction>& outActions,
-                         const std::string& glossary = {});
+                         const std::string& glossary = {},
+                         bool confirmedSameLanguage = false);
 
     // Convenience wrappers for single-turn callers & tests (delegate directly to `applyTurnUpdate`).
     bool applyRealtimeInterim(const std::string& rawInterim,
@@ -248,6 +249,7 @@ private:
     uint64_t syntheticTurnSeq_ = 0;
     bool openTurnAtomic_ = false;
     bool openTurnHasNativeTranslation_ = false;
+    bool openTurnHadNonExpectOrConfirmedSame_ = false;
     std::string openTurnGlossary_;
     std::string openTurnRawText_;
     std::string openTurnPrevRawText_;

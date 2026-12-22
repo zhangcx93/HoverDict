@@ -3,6 +3,8 @@
 #include "ai/ai_client.h"
 #include "ai/ai_decision.h"
 #include "ai/local_runtime.h"
+#include "audio/tts_cloud.h"
+#include "caption/caption_client.h"
 #include "capture/macos/screen_capture_mac.h"
 #include "common/config.h"
 #include "common/i18n.h"
@@ -64,6 +66,8 @@
 - (void)onTestConnection:(id)sender;
 - (void)onAutoDetectExternal:(id)sender;
 - (void)onExternalPreset:(id)sender;
+- (void)onExtAsrModeChanged:(id)sender;
+- (void)onExtTtsModeChanged:(id)sender;
 - (void)onCloudModeChanged:(id)sender;
 - (void)onGeminiTransModelChanged:(id)sender;
 - (void)onCloudPreset:(id)sender;
@@ -243,6 +247,11 @@ struct MacSettingsWindow::Impl {
     NSTextField* extTransModelTf = nil;
     NSSecureTextField* extKeyTf = nil;
     NSSwitch* extVisionSw = nil;
+    NSTextField* extAsrEndpointTf = nil;
+    NSTextField* extAsrModelTf = nil;
+    NSTextField* extTtsEndpointTf = nil;
+    NSTextField* extTtsModelTf = nil;
+    NSTextField* extTtsVoiceTf = nil;
 
     NSTextField* cloudEndpointTf = nil;
     NSTextField* cloudModelTf = nil;
@@ -370,6 +379,7 @@ struct MacSettingsWindow::Impl {
         aiTestStatusIcon = nil;
         aiTestStatusLeading = aiTestStatusTrailing = nil;
         extEndpointTf = extModelTf = extTransEpTf = extTransModelTf = nil;
+        extAsrEndpointTf = extAsrModelTf = extTtsEndpointTf = extTtsModelTf = extTtsVoiceTf = nil;
         extKeyTf = nil;
         extVisionSw = nil;
         cloudEndpointTf = cloudModelTf = cloudTransModelTf = cloudDecisionModelTf = nil;
@@ -449,6 +459,11 @@ struct MacSettingsWindow::Impl {
             if (extTransModelTf) draft.ai.externalTranslateModel = trimAscii(macui::utf8FromNs(extTransModelTf.stringValue));
             if (extKeyTf) draft.ai.externalApiKey = trimAscii(macui::utf8FromNs(extKeyTf.stringValue));
             if (extVisionSw) draft.ai.externalVisionEnabled = (extVisionSw.state == NSControlStateValueOn);
+            if (extAsrEndpointTf) draft.ai.externalAsrEndpoint = trimAscii(macui::utf8FromNs(extAsrEndpointTf.stringValue));
+            if (extAsrModelTf) draft.ai.externalAsrModel = trimAscii(macui::utf8FromNs(extAsrModelTf.stringValue));
+            if (extTtsEndpointTf) draft.ai.externalTtsEndpoint = trimAscii(macui::utf8FromNs(extTtsEndpointTf.stringValue));
+            if (extTtsModelTf) draft.ai.externalTtsModel = trimAscii(macui::utf8FromNs(extTtsModelTf.stringValue));
+            if (extTtsVoiceTf) draft.ai.externalTtsVoice = trimAscii(macui::utf8FromNs(extTtsVoiceTf.stringValue));
             if (draft.ai.effectiveProvider() == AiProvider::ExternalLocal) {
                 draft.ai.mode = draft.ai.effectiveIsSplit() ? "local_split" : "local_vlm";
             }
@@ -1315,13 +1330,20 @@ struct MacSettingsWindow::Impl {
 
         const AiProvider activeProv = draft.ai.effectiveProvider();
         std::string activeTtsLabel = trUtf8(lang, StrId::SetTtsEngineSystem);
-        if (activeProv == AiProvider::BuiltinLocal && !draft.ai.activeTtsModelId.empty()) {
+        if ((activeProv == AiProvider::BuiltinLocal ||
+             (activeProv == AiProvider::ExternalLocal && toLowerAscii(trimAscii(draft.ai.externalTtsMode)) == "builtin")) &&
+            !draft.ai.activeTtsModelId.empty()) {
             for (const auto& tm : ttsModels) {
                 if (tm.id == draft.ai.activeTtsModelId) {
                     activeTtsLabel = tm.displayName;
                     break;
                 }
             }
+        } else if (activeProv == AiProvider::ExternalLocal && toLowerAscii(trimAscii(draft.ai.externalTtsMode)) == "external") {
+            const std::string extTtsMd = trimAscii(draft.ai.externalTtsModel);
+            activeTtsLabel = extTtsMd.empty()
+                ? std::string(trUtf8(lang, StrId::SetExtEngineApi))
+                : (std::string(trUtf8(lang, StrId::SetExtEngineApi)) + " · " + extTtsMd);
         } else if (activeProv == AiProvider::CloudApi && toLowerAscii(draft.ttsProvider) == "cloud") {
             activeTtsLabel = trUtf8(lang, StrId::SetTtsEngineCloud);
         }
@@ -1548,6 +1570,88 @@ struct MacSettingsWindow::Impl {
             extTransModelTf = addFullWidthInputRow(cfgCard, trUtf8(lang, StrId::SetLblSplitTransModel), draft.ai.externalTranslateModel, trUtf8(lang, StrId::CueExtTransModel), false, true);
             extKeyTf        = (NSSecureTextField*)addFullWidthInputRow(cfgCard, trUtf8(lang, StrId::SetLblLocalApiKey), draft.ai.externalApiKey, trUtf8(lang, StrId::CueOptional), true, true);
             extVisionSw     = addSwitchRow(cfgCard, trUtf8(lang, StrId::DlgAdvToggleVision), "", draft.ai.externalVisionEnabled, true);
+
+            // Live Caption Speech (ASR): Local Neural | External API
+            const bool extAsrApi = (toLowerAscii(trimAscii(draft.ai.externalAsrMode)) == "external");
+            NSSegmentedControl* extAsrSeg = [NSSegmentedControl segmentedControlWithLabels:@[
+                macui::nsFromUtf8(trUtf8(lang, StrId::SetExtEngineBuiltin)),
+                macui::nsFromUtf8(trUtf8(lang, StrId::SetExtEngineApi))
+            ] trackingMode:NSSegmentSwitchTrackingSelectOne target:delegate action:@selector(onExtAsrModeChanged:)];
+            extAsrSeg.selectedSegment = extAsrApi ? 1 : 0;
+            addControlRow(cfgCard, trUtf8(lang, StrId::SetLblExtAsrEngine), "", extAsrSeg, true);
+
+            if (!extAsrApi) {
+                speechModelPop = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+                [speechModelPop.widthAnchor constraintEqualToConstant:280.0].active = YES;
+                [speechModelPop addItemWithTitle:macui::nsFromUtf8(trUtf8(lang, StrId::SetPickerAutoSpeech))];
+                int selSp = 0;
+                for (size_t i = 0; i < speechModels.size(); ++i) {
+                    std::string item = speechModels[i].displayName + " (" + formatBytesHuman(speechModels[i].totalBytes) + ")";
+                    [speechModelPop addItemWithTitle:macui::nsFromUtf8(item)];
+                    if (speechModels[i].id == draft.ai.activeSpeechModelId) selSp = static_cast<int>(i) + 1;
+                }
+                [speechModelPop selectItemAtIndex:selSp];
+                speechModelPop.target = delegate;
+                speechModelPop.action = @selector(onSpeechModelChanged:);
+                addControlRow(cfgCard, trUtf8(lang, StrId::SetLblSpeechPicker), "", speechModelPop, true);
+            } else {
+                extAsrEndpointTf = addFullWidthInputRow(cfgCard, trUtf8(lang, StrId::SetLblExtAsrEp),
+                                                        draft.ai.externalAsrEndpoint, trUtf8(lang, StrId::CueExtAsrEp), false, true);
+                extAsrModelTf    = addFullWidthInputRow(cfgCard, trUtf8(lang, StrId::SetLblExtAsrModel),
+                                                        draft.ai.externalAsrModel, trUtf8(lang, StrId::CueExtAsrModel), false, true);
+            }
+
+            // Pronunciation Voice (TTS): System | Local Neural | External API
+            const std::string extTtsMode = toLowerAscii(trimAscii(draft.ai.externalTtsMode));
+            const int extTtsIdx = (extTtsMode == "external") ? 2 : (extTtsMode == "builtin" ? 1 : 0);
+            NSSegmentedControl* extTtsSeg = [NSSegmentedControl segmentedControlWithLabels:@[
+                macui::nsFromUtf8(trUtf8(lang, StrId::SetTtsEngineSystem)),
+                macui::nsFromUtf8(trUtf8(lang, StrId::SetExtEngineBuiltin)),
+                macui::nsFromUtf8(trUtf8(lang, StrId::SetExtEngineApi))
+            ] trackingMode:NSSegmentSwitchTrackingSelectOne target:delegate action:@selector(onExtTtsModeChanged:)];
+            extTtsSeg.selectedSegment = extTtsIdx;
+            addControlRow(cfgCard, trUtf8(lang, StrId::SetLblTtsEngine), "", extTtsSeg, true);
+
+            if (extTtsIdx == 1) {
+                ttsModelPop = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+                [ttsModelPop.widthAnchor constraintEqualToConstant:280.0].active = YES;
+                [ttsModelPop addItemWithTitle:macui::nsFromUtf8(trUtf8(lang, StrId::SetPickerSystemTts))];
+                int selTts = 0;
+                for (size_t i = 0; i < ttsModels.size(); ++i) {
+                    std::string item = ttsModels[i].displayName + " (" + formatBytesHuman(ttsModels[i].totalBytes) + ")";
+                    [ttsModelPop addItemWithTitle:macui::nsFromUtf8(item)];
+                    if (ttsModels[i].id == draft.ai.activeTtsModelId) selTts = static_cast<int>(i) + 1;
+                }
+                [ttsModelPop selectItemAtIndex:selTts];
+                ttsModelPop.target = delegate;
+                ttsModelPop.action = @selector(onTtsModelChanged:);
+                addControlRow(cfgCard, trUtf8(lang, StrId::SetLblTtsPicker),
+                              trUtf8(lang, StrId::SetPickerSystemTtsSub), ttsModelPop, true);
+            } else if (extTtsIdx == 2) {
+                extTtsEndpointTf = addFullWidthInputRow(cfgCard, trUtf8(lang, StrId::SetLblExtTtsEp),
+                                                        draft.ai.externalTtsEndpoint, trUtf8(lang, StrId::CueExtTtsEp), false, true);
+                extTtsModelTf    = addFullWidthInputRow(cfgCard, trUtf8(lang, StrId::SetLblTtsCloudModel),
+                                                        draft.ai.externalTtsModel, trUtf8(lang, StrId::CueExtTtsModel), false, true);
+                extTtsVoiceTf    = addFullWidthInputRow(cfgCard, trUtf8(lang, StrId::SetLblTtsCloudVoice),
+                                                        draft.ai.externalTtsVoice, trUtf8(lang, StrId::CueExtTtsVoice), false, true);
+            }
+
+            if (!extAsrApi || extTtsIdx == 1) {
+                std::string libSub;
+                if (installedModels.empty()) {
+                    libSub = trUtf8(lang, StrId::SetModelLibRowSubEmpty);
+                } else {
+                    uint64_t totalBytes = modelMgr ? modelMgr->totalManagedStorageBytes(installedModels) : 0;
+                    const char* unit = trUtf8(lang, installedModels.size() == 1 ? StrId::SetModelSingular : StrId::SetModelPlural);
+                    libSub = trFmtUtf8(lang, StrId::SetModelLibRowSubFmt,
+                                       std::to_string(installedModels.size()) + " " + unit,
+                                       formatBytesHuman(totalBytes));
+                }
+                NSButton* libBtn = [NSButton buttonWithTitle:macui::nsFromUtf8(trUtf8(lang, StrId::SetBtnOpenModelLibrary))
+                                                      target:delegate action:@selector(onOpenModelLibrary:)];
+                macui::styleGlassButton(libBtn, true);
+                addControlRow(cfgCard, trUtf8(lang, StrId::SetTabModelLibrary), libSub, libBtn, true);
+            }
         } else if (prov == AiProvider::CloudApi) {
             NSStackView* cfgCard = beginSection(stack, trUtf8(lang, StrId::SetSecCloudCfg));
             const CloudApiMode cm = inferCloudApiMode(draft.ai);
@@ -2290,10 +2394,23 @@ struct MacSettingsWindow::Impl {
             }
         }
 
-        const bool isBuiltin = (draft.ai.effectiveProvider() == AiProvider::BuiltinLocal);
+        const AiProvider activeProv = draft.ai.effectiveProvider();
+        const bool isBuiltin = (activeProv == AiProvider::BuiltinLocal);
+        const bool usesLocalSpeech = isBuiltin ||
+            (activeProv == AiProvider::ExternalLocal && toLowerAscii(trimAscii(draft.ai.externalAsrMode)) != "external");
+        const bool usesLocalTts = isBuiltin ||
+            (activeProv == AiProvider::ExternalLocal && toLowerAscii(trimAscii(draft.ai.externalTtsMode)) == "builtin");
         const std::string activeVid = modelMgr ? modelMgr->matchActiveVisionId(draft, installedModels) : draft.ai.activeVisionModelId;
         const std::string activeTid = modelMgr ? modelMgr->matchActiveTranslateId(draft, installedModels) : draft.ai.activeTranslateModelId;
         const std::string activeTtsId = draft.ai.activeTtsModelId;
+        std::string activeSpeechId = draft.ai.activeSpeechModelId;
+        if (activeSpeechId.empty() && usesLocalSpeech && !speechModels.empty()) {
+            const InstalledModel* bestSm = nullptr;
+            for (const auto& sm : speechModels) {
+                if (!bestSm || sm.totalBytes > bestSm->totalBytes) bestSm = &sm;
+            }
+            if (bestSm) activeSpeechId = bestSm->id;
+        }
 
         if (libSubtab == 0) {
             NSStackView* card = beginSection(stack, trUtf8(lang, StrId::SetSecInstalledModels));
@@ -2322,7 +2439,9 @@ struct MacSettingsWindow::Impl {
                         sub += std::string(" · ") + trUtf8(lang, activeTid.empty() ? StrId::SetLibInUseActive : StrId::SetLibInUseVision);
                     } else if (isBuiltin && !activeTid.empty() && m.id == activeTid) {
                         sub += std::string(" · ") + trUtf8(lang, StrId::SetLibInUseTranslator);
-                    } else if (isBuiltin && !activeTtsId.empty() && m.id == activeTtsId) {
+                    } else if (usesLocalSpeech && !activeSpeechId.empty() && m.id == activeSpeechId) {
+                        sub += std::string(" · ") + trUtf8(lang, StrId::SetLibInUseSpeech);
+                    } else if (usesLocalTts && !activeTtsId.empty() && m.id == activeTtsId) {
                         sub += std::string(" · ") + trUtf8(lang, StrId::SetLibInUseTts);
                     }
                     NSButton* delBtn = [NSButton buttonWithTitle:macui::nsFromUtf8(trUtf8(lang, StrId::Delete))
@@ -2647,12 +2766,16 @@ struct MacSettingsWindow::Impl {
             hoverdict::trUtf8(lang, hoverdict::StrId::SetStatusNeedApiKey));
         return;
     }
+    const bool isExtProv = (cfg.ai.effectiveProvider() == hoverdict::AiProvider::ExternalLocal);
+    const bool testExtSplit = isExtProv && cfg.ai.effectiveIsSplit();
+    const bool testExtAsr = isExtProv && hoverdict::toLowerAscii(hoverdict::trimAscii(cfg.ai.externalAsrMode)) == "external";
+    const bool testExtTts = isExtProv && hoverdict::toLowerAscii(hoverdict::trimAscii(cfg.ai.externalTtsMode)) == "external";
     bool testCloudFast = (cfg.ai.effectiveProvider() == hoverdict::AiProvider::CloudApi && cfg.ai.cloudFastPipeline);
     std::string cloudTrMd = testCloudFast ? hoverdict::trimAscii(cfg.ai.cloudTranslateModel) : std::string{};
     std::string cloudDecMd = testCloudFast ? hoverdict::trimAscii(cfg.ai.cloudDecisionModel) : std::string{};
     self.owner->setAiTestStatus(
         hoverdict::MacSettingsWindow::Impl::AiTestState::Testing,
-        hoverdict::trUtf8(lang, hoverdict::StrId::SetStatusTestingCloud));
+        hoverdict::trUtf8(lang, isExtProv ? hoverdict::StrId::SetStatusTestingExt : hoverdict::StrId::SetStatusTestingCloud));
 
     const uint64_t reqGen = ++self.owner->aiTestGen;
     auto token = self.owner->aliveToken;
@@ -2660,6 +2783,36 @@ struct MacSettingsWindow::Impl {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         std::string msg;
         bool ok = hoverdict::AiClient::testConnection(ep, md, key, msg);
+        if (ok && testExtSplit && token->load(std::memory_order_acquire)) {
+            std::string trMsg;
+            if (!hoverdict::AiClient::testConnection(cfg.ai.effectiveTranslateEndpoint(),
+                                                     cfg.ai.effectiveTranslateModel(),
+                                                     cfg.ai.effectiveTranslateApiKey(), trMsg)) {
+                ok = false;
+                msg = "Primary OK, split translator " + trMsg;
+            } else {
+                msg += " (split OK)";
+            }
+        }
+        if (ok && testExtAsr && token->load(std::memory_order_acquire)) {
+            std::string asrErr;
+            if (!hoverdict::testExternalAsrConnection(cfg, asrErr)) {
+                ok = false;
+                msg = "Primary OK, ASR failed (" + asrErr + ")";
+            } else {
+                msg += " · ASR OK";
+            }
+        }
+        if (ok && testExtTts && token->load(std::memory_order_acquire)) {
+            hoverdict::TtsStreamResult ttsRes = hoverdict::synthesizeCloudTtsStream(
+                hoverdict::TtsCloudConfig::fromAppConfig(cfg), "Hi", nullptr, nullptr, "-");
+            if (!ttsRes.ok) {
+                ok = false;
+                msg = "Primary OK, TTS failed (" + ttsRes.error + ")";
+            } else {
+                msg += " · TTS OK";
+            }
+        }
         if (ok && !cloudTrMd.empty() && cloudTrMd != md && token->load(std::memory_order_acquire)) {
             std::string trMsg;
             if (!hoverdict::AiClient::testConnection(ep, cloudTrMd, key, trMsg)) {
@@ -2707,6 +2860,12 @@ struct MacSettingsWindow::Impl {
                 owner->draft.ai.externalEndpoint = det.endpoint;
                 if (!det.suggestedVlmModel.empty()) owner->draft.ai.externalModel = det.suggestedVlmModel;
                 else if (!det.models.empty()) owner->draft.ai.externalModel = det.models[0];
+                if (!det.suggestedAsrModel.empty() && hoverdict::trimAscii(owner->draft.ai.externalAsrModel).empty()) {
+                    owner->draft.ai.externalAsrModel = det.suggestedAsrModel;
+                }
+                if (!det.suggestedTtsModel.empty() && hoverdict::trimAscii(owner->draft.ai.externalTtsModel).empty()) {
+                    owner->draft.ai.externalTtsModel = det.suggestedTtsModel;
+                }
                 owner->applyDraftIfChanged();
                 owner->rebuildActiveTab(false);
                 owner->setAiTestStatus(
@@ -2733,6 +2892,28 @@ struct MacSettingsWindow::Impl {
         self.owner->applyDraftIfChanged();
         self.owner->rebuildActiveTab(false);
     }
+}
+
+- (void)onExtAsrModeChanged:(id)sender {
+    if (!self.owner || ![sender isKindOfClass:[NSSegmentedControl class]]) return;
+    NSInteger seg = [(NSSegmentedControl*)sender selectedSegment];
+    if (seg < 0 || seg > 1) return;
+    ++self.owner->aiTestGen;
+    self.owner->captureCurrentTabInputs();
+    self.owner->draft.ai.externalAsrMode = (seg == 1) ? "external" : "builtin";
+    self.owner->applyDraftIfChanged();
+    self.owner->rebuildActiveTab(false);
+}
+
+- (void)onExtTtsModeChanged:(id)sender {
+    if (!self.owner || ![sender isKindOfClass:[NSSegmentedControl class]]) return;
+    NSInteger seg = [(NSSegmentedControl*)sender selectedSegment];
+    if (seg < 0 || seg > 2) return;
+    ++self.owner->aiTestGen;
+    self.owner->captureCurrentTabInputs();
+    self.owner->draft.ai.externalTtsMode = (seg == 2) ? "external" : (seg == 1 ? "builtin" : "system");
+    self.owner->applyDraftIfChanged();
+    self.owner->rebuildActiveTab(false);
 }
 
 - (void)onCloudModeChanged:(id)sender {

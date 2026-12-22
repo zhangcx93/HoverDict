@@ -3,6 +3,13 @@
 All notable changes to HoverDict are documented here.
 This file is automatically synchronized from `changelogs/releases.json` (which powers the in-app 13-language What's New view).
 
+## v1.6.0 (2026-12-22)
+
+- Added External Local ASR & TTS configuration on Windows and macOS: choose Local Neural or External API servers (Whisper, Qwen3-ASR, Ollama audio) for Live Caption speech and System, Local Neural, or External API servers (Kokoro, /v1/audio/speech) for pronunciation, complete with automatic ASR/TTS model detection, end-to-end connection testing, and Model Library Speech status badges
+- Redesigned Live Caption window controls on Windows and macOS: Normal mode now features a persistent Always on Top pushpin toggle instead of click-through lock, while Transparent mode stays Always on Top by default with a dedicated Click-Through Lock button for cursor penetration (automatically unlocking when returning to Normal mode)
+- Added a Clear Transcript toolbar button and non-intrusive localized inline error banners (Retry, Switch Model, Dismiss) to Live Caption, backed by independent ASR and translation error tracking so live transcription stays uninterrupted during 503/429/timeout translation outages
+- Refined hover lookup and Live Caption audio pipelines: unified hover lookup orchestration with deferred Phase-2 word alignments for faster Stage-1 popups, cleaner single-sentence cursor grounding and highlight reconciliation, and adaptive speech gain leveling (AdaptiveSpeechLeveler16k) with BGM dip tracking and an 8-second cold-start/rollover PCM replay buffer
+
 ## v1.5.2 (2026-12-22)
 
 - Upgraded Gemini Live session rotation to usageMetadata KV-token budgets with LA-2 progressive sentence confirmation and 0ms pause release, adaptive BGM manual-VAD noise-floor tracking and rollover persistence, deferred ACTIVITY_END cross-turn protection, dual input/output pause boundaries and live hot-reload for Gemini 4 Live Translate, strict FIFO ordering and <100ms commit padding for OpenAI Realtime, and codepoint-safe BPE overlap rollback for local Qwen3-ASR

@@ -65,6 +65,7 @@ void CaptionWindow::resetTextAndRenderCaches() {
     lineBitmapCache_.clear();
     for (auto& slot : toolbarLabelLayouts_) slot = CachedStaticTextLayout{};
     statusLayout_ = CachedStaticTextLayout{};
+    errorTextLayout_ = CachedStaticTextLayout{};
     toolbarMeasureValid_ = false;
     scratchBrushA_.Reset();
     scratchBrushB_.Reset();
@@ -76,6 +77,29 @@ void CaptionWindow::resetTextAndRenderCaches() {
     scratchMaskScale_ = 0.0f;
     for (auto& slot : activeLineSurfs_) slot.reset();
     glassSurface_.reset();
+}
+
+void CaptionWindow::clearDisplayedTranscriptState() {
+    state_.displayedSnapshot.segments.clear();
+    state_.liveSnapshot.segments.clear();
+    state_.hasPendingFrozenSnapshot = false;
+    state_.textAnim.clear();
+    state_.pinnedToLive = true;
+    state_.scrollY = state_.targetScrollY = state_.minScrollY = state_.maxScrollY = state_.totalFeedHeightDip = 0.0f;
+    if (state_.displayedSnapshot.errorKind != CaptionErrorKind::Unconfigured) {
+        state_.displayedSnapshot.errorMessage.clear();
+        state_.displayedSnapshot.errorKind = CaptionErrorKind::None;
+        state_.displayedSnapshot.isErrorStatus = false;
+        state_.liveSnapshot.errorMessage.clear();
+        state_.liveSnapshot.errorKind = CaptionErrorKind::None;
+        state_.liveSnapshot.isErrorStatus = false;
+    }
+    renderedLines_.clear();
+    visualBlocks_.clear();
+    lineLayoutCache_.clear();
+    lineBitmapCache_.clear();
+    for (auto& slot : activeLineSurfs_) slot.reset();
+    cancelCaretFadeTimer();
 }
 
 bool CaptionWindow::tryResolveWordAtScreenPoint(int screenX,
@@ -116,7 +140,8 @@ bool CaptionWindow::tryResolveWordAtScreenPoint(int screenX,
     const float xDip = static_cast<float>(screenX - winLeftPx_) / sc;
     const float yDip = static_cast<float>(screenY - winTopPx_) / sc;
 
-    if (!chrome_.bodyViewportDip.contains(xDip, yDip)) return false;
+    if (!chrome_.feedViewportDip.contains(xDip, yDip)) return false;
+    if (!chrome_.errorBannerDip.empty() && chrome_.errorBannerDip.contains(xDip, yDip)) return false;
     if (!chrome_.jumpLivePillDip.empty() && chrome_.jumpLivePillDip.contains(xDip, yDip)) return false;
 
     for (const auto& line : renderedLines_) {
@@ -257,6 +282,45 @@ void CaptionWindow::ensureStatusTextLayout(float maxWidthDip) {
     }
 }
 
+void CaptionWindow::ensureErrorTextLayout(float maxWidthDip) {
+    const std::string& txt = errorBannerContent_.text;
+    if (!errorBannerContent_.visible || txt.empty()) {
+        errorTextLayout_ = CachedStaticTextLayout{};
+        return;
+    }
+    const float clampedW = std::max(24.0f, maxWidthDip);
+    if (errorTextLayout_.layout &&
+        errorTextLayout_.utf8 == txt &&
+        std::fabs(errorTextLayout_.maxWidthDip - clampedW) < 0.5f &&
+        errorTextLayout_.fontPt == builtFontSizePt_ &&
+        errorTextLayout_.uiLang == builtUiLang_) {
+        return;
+    }
+    errorTextLayout_.utf8 = txt;
+    errorTextLayout_.maxWidthDip = clampedW;
+    errorTextLayout_.fontPt = builtFontSizePt_;
+    errorTextLayout_.uiLang = builtUiLang_;
+    errorTextLayout_.layout.Reset();
+    errorTextLayout_.widthDip = 0.0f;
+    errorTextLayout_.heightDip = 0.0f;
+
+    IDWriteFactory* dw = surf_.dwrite();
+    if (!dw || !fmtToolbar_) return;
+    const std::wstring ws = utf8ToWide(txt);
+    if (ws.empty()) return;
+    if (SUCCEEDED(dw->CreateTextLayout(ws.c_str(), static_cast<UINT32>(ws.size()),
+                                       fmtToolbar_.Get(), clampedW, 24.0f, &errorTextLayout_.layout)) &&
+        errorTextLayout_.layout) {
+        errorTextLayout_.layout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        ui::applyEllipsisTrimming(dw, fmtToolbar_.Get(), errorTextLayout_.layout.Get());
+        DWRITE_TEXT_METRICS tm{};
+        if (SUCCEEDED(errorTextLayout_.layout->GetMetrics(&tm))) {
+            errorTextLayout_.widthDip = tm.widthIncludingTrailingWhitespace;
+            errorTextLayout_.heightDip = tm.height;
+        }
+    }
+}
+
 void CaptionWindow::rebuildChromeAndTextLayouts(bool viewportOnly, bool snapScrollImmediate) {
     IDWriteFactory* dw = surf_.dwrite();
     if (!dw) return;
@@ -288,6 +352,10 @@ void CaptionWindow::rebuildChromeAndTextLayouts(bool viewportOnly, bool snapScro
                                        toolbarMeasure_.unlockTextW, 36.0f, toolbarLabelLayouts_[kTbUnlockTip]);
             buildUnwrappedStaticLayout(dw, fmtToolbar_.Get(), labels_.jumpLive, 320.0f, builtFontSizePt_, uiLang_,
                                        toolbarMeasure_.jumpLiveTextW, 36.0f, toolbarLabelLayouts_[kTbJumpLive]);
+            buildUnwrappedStaticLayout(dw, fmtToolbar_.Get(), labels_.errorRetry, 320.0f, builtFontSizePt_, uiLang_,
+                                       toolbarMeasure_.errorRetryW, 28.0f, toolbarLabelLayouts_[kTbErrorRetry]);
+            buildUnwrappedStaticLayout(dw, fmtToolbar_.Get(), labels_.errorSwitchModel, 320.0f, builtFontSizePt_, uiLang_,
+                                       toolbarMeasure_.errorSwitchModelW, 48.0f, toolbarLabelLayouts_[kTbErrorSwitchModel]);
         }
         measuredToolbarLang_ = uiLang_;
         measuredToolbarFontPt_ = builtFontSizePt_;
@@ -301,21 +369,31 @@ void CaptionWindow::rebuildChromeAndTextLayouts(bool viewportOnly, bool snapScro
     }
     const ui::CaptionScrollAnchor scrollAnchor = state_.captureScrollAnchor(prevMetrics);
 
+    errorBannerContent_ = ui::buildCaptionErrorBannerContent(uiLang_, state_.displayedSnapshot);
     const bool showJumpPill = !state_.pinnedToLive && state_.scrollRangeDip() > 4.0f;
-    chrome_ = ui::computeCaptionChromeLayout(wDip, hDip, fontSizePt_, state_.locked, showJumpPill, toolbarMeasure_);
+    chrome_ = ui::computeCaptionChromeLayout(wDip, hDip, fontSizePt_, state_.locked, showJumpPill, toolbarMeasure_,
+                                             errorBannerContent_.visible, errorBannerContent_.showRetry,
+                                             errorBannerContent_.showSwitchModel, state_.transparentMode);
+    if (!errorBannerContent_.visible &&
+        (hoveredControl_ == ui::CaptionControlHit::ErrorRetry ||
+         hoveredControl_ == ui::CaptionControlHit::ErrorSwitchModel ||
+         hoveredControl_ == ui::CaptionControlHit::ErrorDismiss)) {
+        hoveredControl_ = ui::CaptionControlHit::None;
+    }
+    if (errorBannerContent_.visible) ensureErrorTextLayout(chrome_.errorTextDip.width());
 
     renderedLines_.clear();
     visualBlocks_.clear();
 
     const auto& segs = state_.displayedSnapshot.segments;
     if (segs.empty()) {
-        state_.reconcileFeedScroll({}, 0.0f, chrome_.bodyViewportDip.height(), scrollAnchor, true);
+        state_.reconcileFeedScroll({}, 0.0f, chrome_.feedViewportDip.height(), scrollAnchor, true);
         return;
     }
 
     const CaptionDisplayMode mode = state_.displayedSnapshot.displayMode;
-    const float textMaxW = std::max(120.0f, chrome_.bodyViewportDip.width() - 4.0f);
-    const float bodyH = std::max(32.0f, chrome_.bodyViewportDip.height());
+    const float textMaxW = std::max(120.0f, chrome_.feedViewportDip.width() - 4.0f);
+    const float bodyH = std::max(32.0f, chrome_.feedViewportDip.height());
     const uint64_t curGen = ++layoutBuildGen_;
 
     auto buildLineLayout = [&](uint64_t segId,
@@ -488,7 +566,7 @@ void CaptionWindow::rebuildChromeAndTextLayouts(bool viewportOnly, bool snapScro
     }
     state_.reconcileFeedScroll(newMetrics, totalFeedH, bodyH, scrollAnchor, snapScrollImmediate);
 
-    const float baseY = chrome_.bodyViewportDip.top - state_.effectiveScrollY(dpiScale_);
+    const float baseY = chrome_.feedViewportDip.top - state_.effectiveScrollY(dpiScale_);
     for (auto& blk : visualBlocks_) {
         float cy = baseY + blk.feedTopDip;
         if (blk.origLineIdx >= 0) {
@@ -510,7 +588,9 @@ void CaptionWindow::rebuildChromeAndTextLayouts(bool viewportOnly, bool snapScro
 
     const bool nowJump = !state_.pinnedToLive && state_.scrollRangeDip() > 4.0f;
     if (nowJump != showJumpPill) {
-        chrome_ = ui::computeCaptionChromeLayout(wDip, hDip, fontSizePt_, state_.locked, nowJump, toolbarMeasure_);
+        chrome_ = ui::computeCaptionChromeLayout(wDip, hDip, fontSizePt_, state_.locked, nowJump, toolbarMeasure_,
+                                                 errorBannerContent_.visible, errorBannerContent_.showRetry,
+                                                 errorBannerContent_.showSwitchModel, state_.transparentMode);
     }
 }
 
@@ -528,13 +608,21 @@ void CaptionWindow::queryMonitorBounds(HMONITOR hMon, RectI& outWork, RectI& out
     outScale = ui::dpiToScale(platform::win32::queryMonitorDpi(hMon));
 }
 
+void CaptionWindow::setAlwaysOnTop(bool alwaysOnTop) {
+    if (!state_.setAlwaysOnTop(alwaysOnTop)) return;
+    syncTopmostPolicy();
+    if (visible_ && !minimized_) requestVsyncRepaint();
+}
+
 void CaptionWindow::applyConfig(const AppConfig& cfg) {
     const bool newDark = ui::resolveDarkTheme(cfg.theme);
     const UiLang newLang = resolveUiLanguage(cfg.uiLanguage);
     const int newFontPt = ui::clampCaptionFontSizePt(cfg.captionFontSize);
     const ui::CaptionTransStyle newTransStyle =
         ui::resolveCaptionTransStyle(cfg.captionTransFontColor, cfg.captionTransBgStyle);
+    if (!cfg.captionTransparent && state_.locked) setClickThroughLocked(false);
     const bool transChanged = state_.setTransparent(cfg.captionTransparent);
+    const bool topChanged = state_.setAlwaysOnTop(cfg.captionAlwaysOnTop);
     const bool styleChanged =
         (newDark != dark_) ||
         (newTransStyle.textColor.r != transStyle_.textColor.r ||
@@ -549,8 +637,10 @@ void CaptionWindow::applyConfig(const AppConfig& cfg) {
     uiLang_ = newLang;
     fontSizePt_ = newFontPt;
     transStyle_ = newTransStyle;
-    if (transChanged) {
+    if (transChanged || topChanged) {
         syncTopmostPolicy();
+    }
+    if (transChanged) {
         syncMeterWakeTimer();
     }
 
@@ -560,6 +650,7 @@ void CaptionWindow::applyConfig(const AppConfig& cfg) {
         lineBitmapCache_.clear();
         for (auto& slot : activeLineSurfs_) slot.reset();
         statusLayout_ = CachedStaticTextLayout{};
+        errorTextLayout_ = CachedStaticTextLayout{};
         toolbarMeasureValid_ = false;
         rebuildCaptionTextFormats();
         if (visible_) {
@@ -569,7 +660,8 @@ void CaptionWindow::applyConfig(const AppConfig& cfg) {
                 requestVsyncRepaint();
             }
         }
-    } else if (visible_ && (transChanged || styleChanged)) {
+    } else if (visible_ && (transChanged || topChanged || styleChanged)) {
+        if (transChanged) layoutDirty_ = true;
         if (styleChanged) {
             lineBitmapCache_.clear();
             for (auto& slot : activeLineSurfs_) slot.reset();

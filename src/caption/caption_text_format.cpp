@@ -1,4 +1,5 @@
 #include "caption/caption_text_format.h"
+#include "caption/caption_reconciler.h"
 #include "caption/caption_translator.h"
 #include "common/utf8.h"
 
@@ -183,7 +184,9 @@ std::string applyGlossaryAsrTrapRepairs(const std::string& text, const std::stri
             if (!hasLet || cps.size() < (allAsc ? 3u : 2u)) continue;
             const std::string mLow = toLowerUtf8(mis);
             if (mLow == canonLow || (!rhsLow.empty() && mLow == rhsLow)) continue;
+            if (canonLow.find(mLow) != std::string::npos || (!rhsLow.empty() && rhsLow.find(mLow) != std::string::npos)) continue;
             const ScriptCounts mSc = countScriptsUtf8(mis);
+            if (cSc.cjk > 0 && cSc.cjk == cSc.total() && mSc.cjk > 0 && mSc.cjk == mSc.total() && mSc.cjk != cSc.cjk) continue;
             if (!rhs.empty() && ((rSc.cjk && !cSc.cjk && mSc.cjk) || (rSc.kana && !cSc.kana && mSc.kana) ||
                 (rSc.hangul && !cSc.hangul && mSc.hangul) || (rSc.cyrillic && !cSc.cyrillic && mSc.cyrillic) ||
                 (rSc.arabic && !cSc.arabic && mSc.arabic))) continue;
@@ -232,6 +235,74 @@ std::string applyGlossaryAsrTrapRepairs(const std::string& text, const std::stri
         if (hitAny) { reb.append(out, curB, out.size() - curB); out = std::move(reb); }
     }
     return out;
+}
+
+std::string stabilizeFinalAgainstConvergedInterim(const std::string& settledInterim,
+                                                  const std::string& finalText,
+                                                  uint32_t interimFrames) {
+    if (settledInterim.empty() || finalText.empty() || interimFrames < 4u) return finalText;
+
+    const ScriptCounts iSc = countScriptsUtf8(settledInterim);
+    const ScriptCounts fSc = countScriptsUtf8(finalText);
+
+    // 1) Guard against pure-CJK converged speech being hallucinatory-translated into Latin on FINAL.
+    if (iSc.cjk >= 6u && iSc.cjk * 3u >= iSc.total() * 2u && fSc.cjk == 0u && fSc.latin >= 10u) {
+        return sanitizeCaptionTranscript(settledInterim, /*streamingPartial=*/false);
+    }
+
+    // 2) Guard against anchored interior CJK syllable collapse on multi-sentence turns
+    //    (e.g. 18 frames of "我来西班牙 26 年了" collapsing to "我来西卖26年了", or "一把钥匙。它是一种" -> "一把药。它是一种").
+    if (interimFrames < 5u || iSc.cjk < 8u || fSc.cjk < 7u) return finalText;
+
+    struct NonSpaceCp { uint32_t cp; size_t b0, b1; };
+    auto extractNonSpace = [](const std::string& s) {
+        std::vector<NonSpaceCp> out;
+        for (size_t i = 0; i < s.size(); ) {
+            const size_t b0 = i;
+            const uint32_t cp = decodeUtf8Codepoint(s, i);
+            if (cp == ' ' || cp == '\t' || cp == '\r' || cp == '\n') continue;
+            out.push_back(NonSpaceCp{ cp, b0, i });
+        }
+        return out;
+    };
+    const auto iTok = extractNonSpace(settledInterim);
+    const auto fTok = extractNonSpace(finalText);
+    if (iTok.size() <= fTok.size() || fTok.size() < 7u) return finalText;
+
+    size_t pref = 0;
+    const size_t maxPref = std::min(iTok.size(), fTok.size());
+    while (pref < maxPref && iTok[pref].cp == fTok[pref].cp) ++pref;
+    if (pref < 2u || pref + 5u > fTok.size() || pref + 6u > iTok.size()) return finalText;
+
+    for (size_t fGap = 1u; fGap <= 2u && pref + fGap + 4u <= fTok.size(); ++fGap) {
+        bool fAllCjk = true;
+        for (size_t k = 0; k < fGap; ++k) {
+            if (!isCjkIdeographCp(fTok[pref + k].cp)) { fAllCjk = false; break; }
+        }
+        if (!fAllCjk) break;
+
+        for (size_t iGap = fGap + 1u; iGap <= 3u && pref + iGap + 4u <= iTok.size(); ++iGap) {
+            bool iAllCjk = true;
+            for (size_t k = 0; k < iGap; ++k) {
+                if (!isCjkIdeographCp(iTok[pref + k].cp)) { iAllCjk = false; break; }
+            }
+            if (!iAllCjk) continue;
+
+            bool rightAnchorOk = true;
+            for (size_t a = 0; a < 4u; ++a) {
+                if (iTok[pref + iGap + a].cp != fTok[pref + fGap + a].cp) { rightAnchorOk = false; break; }
+            }
+            if (rightAnchorOk) {
+                std::string patched;
+                patched.reserve(finalText.size() + 8u);
+                patched.append(finalText, 0, fTok[pref].b0);
+                patched.append(settledInterim, iTok[pref].b0, iTok[pref + iGap - 1u].b1 - iTok[pref].b0);
+                patched.append(finalText, fTok[pref + fGap - 1u].b1, finalText.size() - fTok[pref + fGap - 1u].b1);
+                return patched;
+            }
+        }
+    }
+    return finalText;
 }
 
 std::string buildLocalCaptionLinesSystemPrompt(const std::string& destLang, const std::string& sceneContextBlock) {

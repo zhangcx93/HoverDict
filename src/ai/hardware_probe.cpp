@@ -1,6 +1,7 @@
 #include "ai/runtime_internal.h"
 #include "ai/ai_internal.h"
 #include "ai/http_client.h"
+#include "ai/model_manager.h"
 #include "common/json_lite.h"
 #include "platform/net.h"
 #include "platform/platform.h"
@@ -52,29 +53,42 @@ bool ollamaShowModelHasVision(const std::string& baseUrl, const std::string& mod
     return r.hasCapabilities ? r.hasVision : r.hasProjector;
 }
 
-std::string pickBestSuggestedModel(const std::vector<std::string>& models,
-                                   bool isOllama,
-                                   const std::string& baseUrl,
-                                   const std::string& apiKey,
-                                   const std::atomic<bool>* cancelFlag) {
+void classifyDetectedModels(const std::vector<std::string>& models,
+                            bool isOllama,
+                            const std::string& baseUrl,
+                            const std::string& apiKey,
+                            const std::atomic<bool>* cancelFlag,
+                            DetectedLocalRuntime& out) {
+    out.suggestedVlmModel.clear();
+    out.suggestedAsrModel.clear();
+    out.suggestedTtsModel.clear();
     std::string firstChat;
     std::vector<std::string> chatCandidates;
     for (const auto& id : models) {
         if (id.empty() || isLikelyEmbeddingModelName(id)) continue;
-        if (isLikelyVisionModelName(id)) return id;
+        const bool isAsr = isSpeechModelName(id);
+        const bool isTts = isTtsModelName(id);
+        if (isAsr && out.suggestedAsrModel.empty()) out.suggestedAsrModel = id;
+        if (isTts && out.suggestedTtsModel.empty()) out.suggestedTtsModel = id;
+        if (isAsr || isTts) continue;
+        if (out.suggestedVlmModel.empty() && isLikelyVisionModelName(id)) {
+            out.suggestedVlmModel = id;
+        }
         if (firstChat.empty()) firstChat = id;
         chatCandidates.push_back(id);
     }
+    if (!out.suggestedVlmModel.empty()) return;
     if (isOllama && !chatCandidates.empty()) {
         const size_t limit = std::min<size_t>(chatCandidates.size(), 6);
         for (size_t i = 0; i < limit; ++i) {
             if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) break;
             if (ollamaShowModelHasVision(baseUrl, chatCandidates[i], apiKey, cancelFlag)) {
-                return chatCandidates[i];
+                out.suggestedVlmModel = chatCandidates[i];
+                return;
             }
         }
     }
-    return firstChat;
+    out.suggestedVlmModel = firstChat;
 }
 
 bool probeOllamaTags(const std::string& baseUrl, const std::string& apiKey,
@@ -106,7 +120,7 @@ bool probeOllamaTags(const std::string& baseUrl, const std::string& apiKey,
             if (!id.empty()) out.models.push_back(std::move(id));
         }
     }
-    out.suggestedVlmModel = pickBestSuggestedModel(out.models, true, baseUrl, apiKey, cancelFlag);
+    classifyDetectedModels(out.models, true, baseUrl, apiKey, cancelFlag, out);
     return true;
 }
 
@@ -139,7 +153,7 @@ bool probeOpenAiModels(const std::string& baseUrl, const std::string& runtimeNam
             if (!id.empty()) out.models.push_back(std::move(id));
         }
     }
-    out.suggestedVlmModel = pickBestSuggestedModel(out.models, out.isOllama, baseUrl, apiKey, cancelFlag);
+    classifyDetectedModels(out.models, out.isOllama, baseUrl, apiKey, cancelFlag, out);
     return true;
 }
 

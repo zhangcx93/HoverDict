@@ -998,6 +998,20 @@ void testSmartCloudPipelineAndTts() {
         EXPECT_TRUE(shouldAttachVisionForCloudLookup(brokenSentHit, true, normalWinCtx));
         EXPECT_TRUE(!shouldAttachVisionForCloudLookup(cleanHit, true, normalWinCtx));
 
+        // Confident installed-script English prose still uses Smart Cloud Pipeline even when another
+        // requested OCR pack (e.g. ja-JP) is not installed, matching shouldAttachVisionForCloudLookup.
+        OcrHit uninstGrounded = cleanHit;
+        uninstGrounded.hasUninstalledRequestedScript = true;
+        uninstGrounded.lineWords = { { "The", {} }, { "scroll", {} }, { "bar", {} }, { "jumps", {} }, { "unexpectedly.", {} } };
+        EXPECT_TRUE(!shouldAttachVisionForCloudLookup(uninstGrounded, true, normalWinCtx));
+        EXPECT_TRUE(shouldUseSmartCloudHoverPipeline(cfg, uninstGrounded, &scrDict, /*hasVisionImage=*/false));
+
+        OcrHit uninstUngrounded = cleanHit;
+        uninstUngrounded.hasUninstalledRequestedScript = true;
+        uninstUngrounded.lineWords.clear();
+        EXPECT_TRUE(shouldAttachVisionForCloudLookup(uninstUngrounded, true, normalWinCtx));
+        EXPECT_TRUE(!shouldUseSmartCloudHoverPipeline(cfg, uninstUngrounded, &scrDict, /*hasVisionImage=*/false));
+
         // (c) Universal discontinuous/split frame alignment resolution from LLM pairs (no language-specific tables)
         HighlightedText sent;
         sent.text = "Confucianism deeply shaped Japanese political institutions across major cities during the Edo period.";

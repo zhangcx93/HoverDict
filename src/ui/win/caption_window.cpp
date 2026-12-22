@@ -165,7 +165,7 @@ void CaptionWindow::show(const AppConfig& cfg, const CaptionViewSnapshot& initia
     winWPx_    = placed.width();
     winHPx_    = placed.height();
 
-    state_.resetForShow(initialSnap, cfg.captionTransparent, platform::monotonicMs(), 2400ULL);
+    state_.resetForShow(initialSnap, cfg.captionTransparent, platform::monotonicMs(), 2400ULL, cfg.captionAlwaysOnTop);
     lastResizeRenderCostMs_ = 0.0f;
     showTime_ = lastTick_ = std::chrono::steady_clock::now();
 
@@ -366,16 +366,21 @@ void CaptionWindow::setHoverLookupFreeze(bool frozen) {
 }
 
 void CaptionWindow::setTransparentMode(bool transparent) {
+    if (!transparent && state_.locked) setClickThroughLocked(false);
     if (!state_.setTransparent(transparent)) return;
     syncTopmostPolicy();
     syncMeterWakeTimer();
     if (visible_ && !minimized_) {
+        rebuildChromeAndTextLayouts(/*viewportOnly=*/false, /*snapScrollImmediate=*/state_.pinnedToLive);
         startAnimTimer();
         requestVsyncRepaint();
+    } else if (visible_) {
+        layoutDirty_ = true;
     }
 }
 
 void CaptionWindow::setClickThroughLocked(bool locked) {
+    if (locked && !state_.transparentMode) locked = false;
     if (state_.locked == locked) return;
     state_.locked = locked;
     state_.unlockZoneHovered = state_.unlockPillHovered = false;
@@ -535,6 +540,13 @@ void CaptionWindow::handleControlClick(ui::CaptionControlHit ctrl) {
             if (cbs_.onToggleTransparent) cbs_.onToggleTransparent(nextTrans);
             break;
         }
+        case ui::CaptionControlHit::AlwaysOnTopToggle: {
+            state_.toolbarHoldUntilMs = 0;
+            const bool nextTop = !state_.alwaysOnTop;
+            setAlwaysOnTop(nextTop);
+            if (cbs_.onToggleAlwaysOnTop) cbs_.onToggleAlwaysOnTop(nextTop);
+            break;
+        }
         case ui::CaptionControlHit::LockToggle:
             state_.toolbarHoldUntilMs = 0;
             setClickThroughLocked(!state_.locked);
@@ -551,6 +563,27 @@ void CaptionWindow::handleControlClick(ui::CaptionControlHit ctrl) {
             if (cbs_.onTogglePause) cbs_.onTogglePause(nextPaused);
             break;
         }
+        case ui::CaptionControlHit::ClearTranscript:
+            clearDisplayedTranscriptState();
+            repaintImmediate();
+            if (cbs_.onClearTranscript) cbs_.onClearTranscript();
+            break;
+        case ui::CaptionControlHit::ErrorRetry:
+        case ui::CaptionControlHit::ErrorDismiss: {
+            const bool isRetry = (ctrl == ui::CaptionControlHit::ErrorRetry);
+            auto clearSnapErr = [](CaptionViewSnapshot& s) {
+                s.errorMessage.clear(); s.errorKind = CaptionErrorKind::None; s.isErrorStatus = false;
+            };
+            clearSnapErr(state_.displayedSnapshot);
+            clearSnapErr(state_.liveSnapshot);
+            repaintImmediate();
+            if (isRetry && cbs_.onRetryError) cbs_.onRetryError();
+            else if (!isRetry && cbs_.onDismissError) cbs_.onDismissError();
+            break;
+        }
+        case ui::CaptionControlHit::ErrorSwitchModel:
+            if (cbs_.onOpenAiSettings) cbs_.onOpenAiSettings();
+            break;
         case ui::CaptionControlHit::SourceSystemToggle:
         case ui::CaptionControlHit::SourceMicToggle: {
             const auto nextSrc = ui::toggleCaptionAudioSource(
@@ -590,7 +623,7 @@ void CaptionWindow::handleWheel(int wheelDelta, bool ctrlDown) {
     }
     if (state_.scrollRangeDip() <= 1.0f) return;
     const float stepDip = platform::win32::querySystemWheelScrollDip(
-        wheelDelta, static_cast<float>(fontSizePt_) * 1.45f, chrome_.bodyViewportDip.height());
+        wheelDelta, static_cast<float>(fontSizePt_) * 1.45f, chrome_.feedViewportDip.height());
     if (state_.applyWheelDeltaDip(stepDip)) rebuildChromeAndTextLayouts();
     startAnimTimer();
 }

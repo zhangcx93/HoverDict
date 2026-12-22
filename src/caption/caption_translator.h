@@ -80,6 +80,7 @@ struct CaptionTranslateTarget {
     std::string apiKey;
     bool isDedicatedMt = false;
     bool isBuiltinLocal = false;
+    bool isLocalServer = false; // True on BuiltinLocal, ExternalLocal (including LAN Ollama), or loopback URLs
     std::string targetLanguage;
     std::vector<std::string> sourceLanguages;
     bool useLocalLinesSchema = false; // True on BuiltinLocal / ExternalLocal non-MT llama-server endpoints

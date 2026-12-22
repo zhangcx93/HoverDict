@@ -70,13 +70,13 @@ bool VoiceBandFrameDetector::classifyFrame(const int16_t* frame, size_t n, bool 
 
     if (!isVoice && !inSpeech) {
         if (bandRms < noiseFloorRms) {
-            noiseFloorRms = std::max(0.0012f, noiseFloorRms * 0.90f + bandRms * 0.10f);
+            noiseFloorRms = std::max(0.0012f, noiseFloorRms * 0.72f + bandRms * 0.28f);
         } else {
             noiseFloorRms = std::min(0.025f, noiseFloorRms * 0.996f + bandRms * 0.004f);
         }
     } else if (inSpeech && bandRms < 0.018f) {
-        // Gentle upward/downward tracking during steady BGM so music never freezes `noiseFloorRms` at 0.0014f.
-        const float rate = (bandRms < noiseFloorRms) ? 0.04f : 0.0015f;
+        // Fast downward recovery across sudden loud->quiet scene cuts; gentle upward tracking on steady BGM.
+        const float rate = (bandRms < noiseFloorRms) ? 0.16f : 0.0015f;
         noiseFloorRms = std::clamp(noiseFloorRms * (1.0f - rate) + std::min(bandRms, 0.016f) * rate, 0.0012f, 0.016f);
     }
     return isVoice;

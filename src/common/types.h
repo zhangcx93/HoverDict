@@ -137,9 +137,14 @@ struct OcrHit {
     std::string sentence;        // Extracted containing sentence (or local line text when not in a sentence)
     std::string sentenceLines;   // Optional \n-separated line-preserving draft when sentence spans >= 2 OCR lines
     std::string paragraphContext; // Full clustered paragraph around `sentence` when wider than `sentence` (for LLM boundary recovery)
+    std::string hoveredLine;     // Unformatted single hovered line around cursor (structured source for cursor grounding)
     std::string spatialLinesContext; // Nearby OCR lines in reading order with layout cues & [CUR] [[word]] marker for LLM semantic judgment
     size_t wordOffsetInSentence = std::string::npos;
     size_t wordLenInSentence = 0;
+    size_t wordOffsetInParagraph = std::string::npos;
+    size_t wordLenInParagraph = 0;
+    size_t wordOffsetInLine = std::string::npos;
+    size_t wordLenInLine = 0;
     bool isProvisionalCjkChar = false; // Single CJK char awaiting LLM/VLM compound expansion
     bool fromDirectText = false;       // True when picked directly from OS selectable text (UIA/AX/Edit), not pixel OCR
     bool hasSentenceContext = false;   // True when hovered word sits inside a real sentence/clause/statement
@@ -343,6 +348,24 @@ struct AiConfig {
     std::string externalTranslateApiKey;
     bool externalVisionEnabled = true;
 
+    // External Local Live Caption Speech (ASR):
+    // "builtin"  = On-demand local Speech model (Model Library) or audio-capable primary omni model
+    // "external" = External ASR server (/v1/audio/transcriptions, /inference, or /v1/chat/completions input_audio)
+    std::string externalAsrMode = "builtin";
+    std::string externalAsrEndpoint;      // Optional; blank inherits externalEndpoint
+    std::string externalAsrModel;         // e.g. "whisper-1", "qwen3-asr", "gemma4:e2b"
+    std::string externalAsrApiKey;        // Optional; blank inherits externalApiKey
+
+    // External Local Pronunciation Voice (TTS):
+    // "system"   = OS built-in voice (WinRT / AVSpeech)
+    // "builtin"  = On-demand local neural TTS model from Model Library (activeTtsModelId)
+    // "external" = External TTS server (/v1/audio/speech or llama-server /tts)
+    std::string externalTtsMode = "system";
+    std::string externalTtsEndpoint;      // Optional; blank inherits externalEndpoint
+    std::string externalTtsModel;         // e.g. "kokoro", "tts-1"
+    std::string externalTtsVoice;         // e.g. "af_heart", "alloy"
+    std::string externalTtsApiKey;        // Optional; blank inherits externalApiKey
+
     // Cloud / Custom OpenAI-compatible API profile (used when provider == "cloud_api")
     // Cloud API mode: "gemini" (official Gemini key-only), "openai" (official OpenAI key-only),
     // "custom" (manual endpoint & model names), or "" (auto-inferred from endpoint/models for legacy configs).
@@ -446,6 +469,22 @@ struct AiConfig {
         return (p == AiProvider::BuiltinLocal) ? translateApiKey : std::string{};
     }
 
+    std::string effectiveExternalAsrEndpoint() const {
+        return externalAsrEndpoint.empty() ? externalEndpoint : externalAsrEndpoint;
+    }
+
+    std::string effectiveExternalAsrApiKey() const {
+        return externalAsrApiKey.empty() ? externalApiKey : externalAsrApiKey;
+    }
+
+    std::string effectiveExternalTtsEndpoint() const {
+        return externalTtsEndpoint.empty() ? externalEndpoint : externalTtsEndpoint;
+    }
+
+    std::string effectiveExternalTtsApiKey() const {
+        return externalTtsApiKey.empty() ? externalApiKey : externalTtsApiKey;
+    }
+
     bool isExplicitOfficialCloudMode() const {
         return cloudApiMode == "gemini" || cloudApiMode == "openai";
     }
@@ -460,6 +499,9 @@ struct AiConfig {
                             c.externalEndpoint, c.externalModel, c.externalApiKey,
                             c.externalTranslateEndpoint, c.externalTranslateModel, c.externalTranslateApiKey,
                             c.externalVisionEnabled,
+                            c.externalAsrMode, c.externalAsrEndpoint, c.externalAsrModel, c.externalAsrApiKey,
+                            c.externalTtsMode, c.externalTtsEndpoint, c.externalTtsModel, c.externalTtsVoice,
+                            c.externalTtsApiKey,
                             c.cloudApiMode, c.cloudEndpoint, c.cloudModel, c.cloudApiKey, c.cloudVisionEnabled,
                             c.cloudFastPipeline, c.cloudTranslateModel, c.cloudDecisionModel,
                             c.hfMirrorUrl, c.hfToken, c.timeoutMs, c.managedLlama);
@@ -505,6 +547,7 @@ struct AppConfig {
     int captionWidth = 680;                     // Outer width in DIPs (360..1600)
     int captionHeight = 156;                    // Outer height in DIPs (84..680)
     bool captionTransparent = false;            // Fully transparent native-subtitle overlay mode
+    bool captionAlwaysOnTop = false;            // Normal-mode Always on Top pin (Transparent mode is always on top by default)
     std::string captionTransFontColor = "white"; // "white", "yellow", "cyan", "green"
     std::string captionTransBgStyle = "outline"; // "outline", "pill", "shadow"
     bool captionUseLiveTranslate = false;        // Gemini Live: false = 2-stage transcribe + translator (default); true = gemini-4-live-translate
@@ -578,7 +621,7 @@ struct AppConfig {
                             c.paragraphTranslateEnabled, c.paragraphDragVks, c.paragraphShortcutVks,
                             c.captionShortcutVks, c.captionSource, c.captionDisplayMode,
                             c.captionFontSize, c.captionPosX, c.captionPosY, c.captionWidth, c.captionHeight,
-                            c.captionTransparent, c.captionTransFontColor, c.captionTransBgStyle,
+                            c.captionTransparent, c.captionAlwaysOnTop, c.captionTransFontColor, c.captionTransBgStyle,
                             c.captionUseLiveTranslate,
                             c.theme, c.popupWidth, c.popupMinHeight, c.popupMaxHeight,
                             c.autoDismissOnLeave, c.highlightPickedWord,

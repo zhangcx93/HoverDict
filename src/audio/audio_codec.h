@@ -109,8 +109,54 @@ void mixPcm16MonoStreams(const int16_t* a, size_t aCount,
                          std::vector<int16_t>& outMixed);
 
 // Peak-safe speech gain normalizer: boosts quiet system/mic voice chunks (e.g. low YouTube volume slider)
-// cleanly toward -4.7 dBFS peak (capped at 7.5x max gain so quiet hiss is never over-amplified).
+// cleanly toward -4.7 dBFS peak (capped at 3.0x max gain so quiet hiss is never over-amplified).
 void normalizeSpeechPcm16Chunk(std::vector<int16_t>& pcm);
+
+struct AdaptiveSpeechFrameStats {
+    float rawRms = 0.0f;      // Physical pre-leveler linear RMS [0, 1]
+    float leveledRms = 0.0f;  // Post-leveler linear RMS [0, 1]
+    int32_t rawPeak = 0;      // Physical pre-leveler peak [0, 32767]
+    int32_t leveledPeak = 0;  // Post-leveler peak [0, 32767]
+    float voiceRatio = 0.0f;  // Fraction of 20ms subframes classified as speech-band voice [0, 1]
+    float localSnr = 1.0f;    // Speech-band SNR above current adaptive noise floor
+    float appliedGain = 1.0f; // Final linear gain at end of buffer
+};
+
+// WebRTC AGC2-inspired voice-band SNR-gated dual-envelope adaptive speech leveler + soft-knee limiter:
+// - Isolates human speech band (110-3800 Hz + ZCR) so 50/60 Hz hum, rumble, and broadband hiss never pump gain.
+// - Instant downward noise-floor adaptation (< 60ms) across loud->quiet environment cuts, speech-frozen upward floor.
+// - Dual-timescale speaker tracker re-locks onto -30 dB quieter secondary speakers (e.g. field Español after loud
+//   studio Chinese) within ~100ms while noise-ceiling bounding (`floor * G <= -34 dBFS`) prevents background pumping.
+// - Zero-latency lookahead peak ducking + 0.88 tanh soft-knee limiter guarantees zero digital clipping on loud bursts.
+struct AdaptiveSpeechLeveler16k {
+    static constexpr size_t kMinBuckets = 12; // 12 x 160ms = 1.92s minimum-statistics window
+
+    float hpPrevIn = 0.0f;
+    float hpPrevOut = 0.0f;
+    float lpPrevOut = 0.0f;
+    float minBuckets[kMinBuckets]{};
+    uint32_t curBucket = 0;
+    uint32_t bucketFrames = 0;
+    float noiseFloorBandRms = 0.0008f;
+    float speechRms = 0.0f;
+    float fastVoicedRms = 0.0f;
+    float currentGain = 1.0f;
+    uint32_t voiceHoldFrames = 0;
+
+    AdaptiveSpeechLeveler16k() { reset(); }
+
+    void reset() {
+        hpPrevIn = hpPrevOut = lpPrevOut = 0.0f;
+        for (size_t b = 0; b < kMinBuckets; ++b) minBuckets[b] = 0.0008f;
+        curBucket = bucketFrames = 0;
+        noiseFloorBandRms = 0.0008f;
+        speechRms = fastVoicedRms = 0.0f;
+        currentGain = 1.0f;
+        voiceHoldFrames = 0;
+    }
+
+    AdaptiveSpeechFrameStats processInPlace(int16_t* samples, size_t count);
+};
 
 // Lossless, zero-latency RIFF WAVE container wrapper for 16-bit mono PCM.
 void encodePcm16MonoToWav(const int16_t* samples,

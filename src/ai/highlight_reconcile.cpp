@@ -341,21 +341,6 @@ bool scriptsShareFamily(const std::string& a, const std::string& b) {
            (sa.unspacedBrahmic > 0 && sb.unspacedBrahmic > 0);
 }
 
-bool isSentenceBreakCp(uint32_t cp) {
-    return cp == '\n' || cp == '\r' || cp == '|' || cp == 0x00B7 || cp == 0x2022 ||
-           cp == 0x3002 || cp == 0xFF01 || cp == 0xFF1F || cp == 0x061F ||
-           cp == 0x06D4 || cp == 0x0964 || cp == 0x0965;
-}
-
-bool isTimestampLikeToken(const std::string& tok) {
-    if (tok.size() < 2 || tok.size() > 5) return false;
-    size_t d = 0;
-    while (d < tok.size() && tok[d] >= '0' && tok[d] <= '9') ++d;
-    if (d == 0 || d == tok.size()) return false;
-    const std::string suf = toLowerAscii(tok.substr(d));
-    return suf == "s" || suf == "m" || suf == "h" || suf == "d" || suf == "w" || suf == "mo" || suf == "yr";
-}
-
 uint32_t foldLatinDiacriticCp(uint32_t cp) {
     if (cp >= 'A' && cp <= 'Z') return cp + 32;
     if (cp < 0x80) return cp;
@@ -390,84 +375,173 @@ uint32_t foldLatinDiacriticCp(uint32_t cp) {
     return cp;
 }
 
-std::string foldAnchorToken(const std::string& tok, bool trMode) {
-    const std::string lo = toLowerUtf8(tok, trMode);
-    std::string out;
-    out.reserve(lo.size());
-    for (size_t pos = 0; pos < lo.size(); ) {
-        const uint32_t cp = decodeUtf8Codepoint(lo, pos);
-        if (cp >= 0x0300 && cp <= 0x036F) continue;
-        encodeUtf8Codepoint(foldLatinDiacriticCp(cp), out);
+// Normalizes UTF-8 text into a script-universal 1D sequence of folded letters & digits,
+// mapping byte span `[spanB0, spanB1)` onto codepoint index span `[outIdx0, outIdx1)`.
+void buildFoldedAlnumSeq(const std::string& text,
+                         size_t spanB0,
+                         size_t spanB1,
+                         bool trMode,
+                         std::vector<uint32_t>& outCps,
+                         size_t& outIdx0,
+                         size_t& outIdx1) {
+    outCps.clear();
+    outCps.reserve(text.size());
+    outIdx0 = std::string::npos;
+    outIdx1 = std::string::npos;
+    for (size_t pos = 0; pos < text.size(); ) {
+        const size_t b0 = pos;
+        const uint32_t rawCp = decodeUtf8Codepoint(text, pos);
+        if (isUnicodeCombiningMarkCp(rawCp)) continue;
+        if (!(isUnicodeLetterCp(rawCp) || (rawCp >= '0' && rawCp <= '9'))) continue;
+        const uint32_t folded = foldLatinDiacriticCp(toLowerCodepoint(rawCp, trMode));
+        const size_t idx = outCps.size();
+        outCps.push_back(folded);
+        if (b0 >= spanB0 && b0 < spanB1) {
+            if (outIdx0 == std::string::npos) outIdx0 = idx;
+            outIdx1 = idx + 1;
+        }
     }
-    return out;
 }
 
-// Extracts normalized spaced-word tokens (>= 2 letters/digits, skipping handles/timestamps)
-// and unspaced script codepoints from a text slice in reading order.
-void collectAnchorTokens(const std::string& slice,
-                         const std::string& excludeFoldA,
-                         const std::string& excludeFoldB,
-                         std::vector<std::string>& outSpaced,
-                         std::vector<uint32_t>& outUnspaced) {
-    const bool trMode = hasTurkishSpecificChars(slice);
-    size_t pos = 0;
-    while (pos < slice.size()) {
-        size_t b0 = pos;
-        uint32_t cp = decodeUtf8Codepoint(slice, pos);
-        if (cp <= 0x20) continue;
-        if (cp == '@') {
-            while (pos < slice.size() && static_cast<unsigned char>(slice[pos]) > 0x20) ++pos;
-            continue;
+void expandByteSpanToEnclosingToken(const std::string& text,
+                                    const std::string& expandedToken,
+                                    size_t& ioB0,
+                                    size_t& ioB1) {
+    if (expandedToken.empty() || ioB1 <= ioB0 || ioB1 > text.size() ||
+        expandedToken.size() <= (ioB1 - ioB0)) {
+        return;
+    }
+    const size_t minStart = (ioB0 > expandedToken.size()) ? (ioB0 - expandedToken.size()) : 0;
+    size_t pos = text.find(expandedToken, minStart);
+    while (pos != std::string::npos && pos <= ioB0) {
+        const size_t end = pos + expandedToken.size();
+        if (end >= ioB1) {
+            ioB0 = pos;
+            ioB1 = end;
+            return;
         }
-        if (isUnspacedScriptCp(cp)) {
-            if (!isUnicodeCombiningMarkCp(cp)) outUnspaced.push_back(cp);
-            continue;
+        pos = text.find(expandedToken, pos + 1);
+    }
+}
+
+constexpr size_t kMaxCandSideCps = 14;
+constexpr size_t kMaxRefSideCps  = 18;
+
+// Ordered contiguous-run LCS between bounded neighbor windows `a[0..m)` and `b[0..n)`.
+// Requiring contiguous runs of length >= 2 (when min(m, n) >= 2) eliminates single-letter
+// alphabetic coincidences while remaining 100% script-agnostic across spaced and unspaced scripts.
+size_t orderedRunLcsLen(const uint32_t* a, size_t m, const uint32_t* b, size_t n) {
+    if (m == 0 || n == 0) return 0;
+    if (std::min(m, n) == 1) {
+        const uint32_t needle = (m == 1) ? a[0] : b[0];
+        const uint32_t* hay = (m == 1) ? b : a;
+        const size_t hayLen = (m == 1) ? n : m;
+        for (size_t i = 0; i < hayLen; ++i) {
+            if (hay[i] == needle) return 1;
         }
-        if (isUnicodeLetterCp(cp) || (cp >= '0' && cp <= '9')) {
-            size_t end = pos;
-            while (end < slice.size()) {
-                size_t nxt = end;
-                uint32_t ncp = decodeUtf8Codepoint(slice, nxt);
-                if (isUnspacedScriptCp(ncp)) break;
-                if (isUnicodeLetterCp(ncp) || isUnicodeCombiningMarkCp(ncp) ||
-                    (ncp >= '0' && ncp <= '9') || ncp == '\'' || ncp == 0x2019 || ncp == '-') {
-                    end = nxt;
-                } else {
-                    break;
+        return 0;
+    }
+    m = std::min(m, kMaxCandSideCps);
+    n = std::min(n, kMaxRefSideCps);
+    size_t dp[kMaxCandSideCps + 1][kMaxRefSideCps + 1]{};
+    size_t runDp[kMaxCandSideCps + 1][kMaxRefSideCps + 1]{};
+    size_t cs[kMaxCandSideCps + 1][kMaxRefSideCps + 1]{};
+    for (size_t i = 1; i <= m; ++i) {
+        for (size_t j = 1; j <= n; ++j) {
+            dp[i][j] = std::max(dp[i - 1][j], dp[i][j - 1]);
+            if (a[i - 1] == b[j - 1]) {
+                cs[i][j] = cs[i - 1][j - 1] + 1;
+                if (cs[i][j] >= 2) {
+                    size_t bestRun = dp[i - 2][j - 2] + 2;
+                    if (cs[i][j] >= 3) {
+                        bestRun = std::max(bestRun, runDp[i - 1][j - 1] + 1);
+                    }
+                    runDp[i][j] = bestRun;
+                    dp[i][j] = std::max(dp[i][j], bestRun);
                 }
             }
-            pos = end;
-            std::string raw = slice.substr(b0, end - b0);
-            std::string cl = cleanLookupToken(raw);
-            if (cl.empty()) cl = raw;
-            if (isTimestampLikeToken(cl)) continue;
-            size_t alphaOrDig = 0;
-            for (size_t k = 0; k < cl.size(); ) {
-                uint32_t c = decodeUtf8Codepoint(cl, k);
-                if ((isUnicodeLetterCp(c) && !isUnicodeCombiningMarkCp(c)) || (c >= '0' && c <= '9')) ++alphaOrDig;
-            }
-            if (alphaOrDig < 2) continue;
-            std::string folded = foldAnchorToken(cl, trMode);
-            if ((!excludeFoldA.empty() && folded == excludeFoldA) ||
-                (!excludeFoldB.empty() && folded == excludeFoldB)) continue;
-            outSpaced.push_back(std::move(folded));
         }
     }
+    return dp[m][n];
 }
 
-bool spacedAnchorMatchesWindow(const std::string& anchor, const std::vector<std::string>& winWords) {
-    const size_t aCps = countUtf8Codepoints(anchor);
-    for (const auto& w : winWords) {
-        if (anchor == w) return true;
-        if (aCps >= 3 && countUtf8Codepoints(w) >= 3) {
-            if (isLemmaOfToken(anchor, w) || isLemmaOfToken(w, anchor)) return true;
-            if (aCps >= 4 && countUtf8Codepoints(w) >= 4 &&
-                (w.compare(0, anchor.size(), anchor) == 0 || anchor.compare(0, w.size(), w) == 0)) {
-                return true;
+void scoreContextAroundOccurrence(const std::vector<uint32_t>& qSeq,
+                                  size_t q0,
+                                  size_t q1,
+                                  const std::vector<uint32_t>& rSeq,
+                                  size_t r0,
+                                  size_t r1,
+                                  size_t& outMatched,
+                                  size_t& outCap) {
+    const size_t qL0 = (q0 > kMaxCandSideCps) ? (q0 - kMaxCandSideCps) : 0;
+    const size_t qLLen = q0 - qL0;
+    const size_t qRLen = std::min(kMaxCandSideCps, qSeq.size() - q1);
+
+    const size_t rL0 = (r0 > kMaxRefSideCps) ? (r0 - kMaxRefSideCps) : 0;
+    const size_t rLLen = r0 - rL0;
+    const size_t rRLen = std::min(kMaxRefSideCps, rSeq.size() - r1);
+
+    const size_t matchL = orderedRunLcsLen(qSeq.data() + qL0, qLLen, rSeq.data() + rL0, rLLen);
+    const size_t matchR = orderedRunLcsLen(qSeq.data() + q1, qRLen, rSeq.data() + r1, rRLen);
+    outMatched = matchL + matchR;
+    outCap = std::min(qLLen, rLLen) + std::min(qRLen, rRLen);
+}
+
+bool reconstructLineFromWordBoxes(const OcrHit& ocrHit,
+                                  std::string& outLine,
+                                  size_t& outB0,
+                                  size_t& outB1) {
+    outLine.clear();
+    outB0 = std::string::npos;
+    outB1 = std::string::npos;
+    if (ocrHit.lineWords.empty()) return false;
+
+    int bestFirst = -1, bestLast = -1;
+    if (!ocrHit.wordRect.empty()) {
+        for (int i = 0; i < static_cast<int>(ocrHit.lineWords.size()); ++i) {
+            const RectI& r = ocrHit.lineWords[static_cast<size_t>(i)].screenRect;
+            if (r.empty()) continue;
+            const int ovL = std::max(r.left, ocrHit.wordRect.left);
+            const int ovR = std::min(r.right, ocrHit.wordRect.right);
+            const int ovT = std::max(r.top, ocrHit.wordRect.top);
+            const int ovB = std::min(r.bottom, ocrHit.wordRect.bottom);
+            if (ovR > ovL && ovB > ovT && (ovR - ovL) * 2 >= std::min(r.width(), ocrHit.wordRect.width())) {
+                if (bestFirst < 0) bestFirst = i;
+                bestLast = i;
             }
         }
     }
-    return false;
+    for (int i = 0; i < static_cast<int>(ocrHit.lineWords.size()); ++i) {
+        const auto& wb = ocrHit.lineWords[static_cast<size_t>(i)];
+        if (wb.text.empty()) continue;
+        if (!outLine.empty()) {
+            const auto& prev = ocrHit.lineWords[static_cast<size_t>(i - 1)];
+            size_t pLast = outLine.size() - 1;
+            while (pLast > 0 && (static_cast<unsigned char>(outLine[pLast]) & 0xC0) == 0x80) --pLast;
+            size_t tmpP = pLast, tmpN = 0;
+            const uint32_t prevCp = decodeUtf8Codepoint(outLine, tmpP);
+            const uint32_t nextCp = decodeUtf8Codepoint(wb.text, tmpN);
+            const bool bothUnspaced = isUnspacedScriptCp(prevCp) && isUnspacedScriptCp(nextCp);
+            const bool bothHangul = isHangulCp(prevCp) && isHangulCp(nextCp);
+            const bool hasRects = !prev.screenRect.empty() && !wb.screenRect.empty();
+            const int gapX = hasRects ? (wb.screenRect.left - prev.screenRect.right) : 0;
+            const int spaceThresh = hasRects ? std::max(3, prev.screenRect.height() / 4) : 0;
+            const bool needSpace = (hasRects && gapX >= spaceThresh) || (!bothUnspaced && !bothHangul);
+            if (needSpace) outLine.push_back(' ');
+        }
+        const size_t bStart = outLine.size();
+        outLine += wb.text;
+        const size_t bEnd = outLine.size();
+        if (bestFirst >= 0 && i >= bestFirst && i <= bestLast) {
+            if (outB0 == std::string::npos) outB0 = bStart;
+            outB1 = bEnd;
+        }
+    }
+    if (outB0 == std::string::npos) {
+        size_t len = 0;
+        if (findWordSpanUnicode(outLine, ocrHit.word, false, outB0, len)) outB1 = outB0 + len;
+    }
+    return !outLine.empty() && outB0 != std::string::npos && outB1 > outB0;
 }
 
 } // namespace
@@ -487,224 +561,121 @@ bool isSentenceGroundedToHoveredLine(const OcrHit& ocrHit,
         return true;
     }
 
-    // Reconstruct the exact hovered line and locate the hovered token span `[hitB0, hitB1)` on that line.
-    std::string lineText;
-    size_t hitB0 = std::string::npos;
-    size_t hitB1 = std::string::npos;
+    // Select structured ground-truth reference text + exact cursor byte span `[refB0, refB1)`
+    // directly from `OcrHit` (zero prompt-tag string scraping).
+    std::string constructedLine;
+    const std::string* refPtr = nullptr;
+    size_t refB0 = std::string::npos;
+    size_t refB1 = std::string::npos;
 
-    if (!ocrHit.fromDirectText && !ocrHit.lineWords.empty()) {
-        int bestFirst = -1, bestLast = -1;
-        if (!ocrHit.wordRect.empty()) {
-            for (int i = 0; i < static_cast<int>(ocrHit.lineWords.size()); ++i) {
-                const RectI& r = ocrHit.lineWords[static_cast<size_t>(i)].screenRect;
-                if (r.empty()) continue;
-                const int ovL = std::max(r.left, ocrHit.wordRect.left);
-                const int ovR = std::min(r.right, ocrHit.wordRect.right);
-                const int ovT = std::max(r.top, ocrHit.wordRect.top);
-                const int ovB = std::min(r.bottom, ocrHit.wordRect.bottom);
-                if (ovR > ovL && ovB > ovT && (ovR - ovL) * 2 >= std::min(r.width(), ocrHit.wordRect.width())) {
-                    if (bestFirst < 0) bestFirst = i;
-                    bestLast = i;
-                }
-            }
-        }
-        for (int i = 0; i < static_cast<int>(ocrHit.lineWords.size()); ++i) {
-            const auto& wb = ocrHit.lineWords[static_cast<size_t>(i)];
-            if (wb.text.empty()) continue;
-            if (!lineText.empty()) {
-                const auto& prev = ocrHit.lineWords[static_cast<size_t>(i - 1)];
-                size_t pLast = lineText.size() - 1;
-                while (pLast > 0 && (static_cast<unsigned char>(lineText[pLast]) & 0xC0) == 0x80) --pLast;
-                size_t tmpP = pLast, tmpN = 0;
-                const uint32_t prevCp = decodeUtf8Codepoint(lineText, tmpP);
-                const uint32_t nextCp = decodeUtf8Codepoint(wb.text, tmpN);
-                const bool bothUnspaced = isUnspacedScriptCp(prevCp) && isUnspacedScriptCp(nextCp);
-                const bool bothHangul = isHangulCp(prevCp) && isHangulCp(nextCp);
-                const bool hasRects = !prev.screenRect.empty() && !wb.screenRect.empty();
-                const int gapX = hasRects ? (wb.screenRect.left - prev.screenRect.right) : 0;
-                const int spaceThresh = hasRects ? std::max(3, prev.screenRect.height() / 4) : 0;
-                const bool needSpace = (hasRects && gapX >= spaceThresh) || (!bothUnspaced && !bothHangul);
-                if (needSpace) lineText.push_back(' ');
-            }
-            const size_t bStart = lineText.size();
-            lineText += wb.text;
-            const size_t bEnd = lineText.size();
-            if (bestFirst >= 0 && i >= bestFirst && i <= bestLast) {
-                if (hitB0 == std::string::npos) hitB0 = bStart;
-                hitB1 = bEnd;
-            }
-        }
-        if (hitB0 == std::string::npos) {
-            size_t len = 0;
-            if (findWordSpanUnicode(lineText, ocrHit.word, false, hitB0, len)) hitB1 = hitB0 + len;
-        }
+    if (!ocrHit.paragraphContext.empty() &&
+        ocrHit.wordOffsetInParagraph != std::string::npos &&
+        ocrHit.wordOffsetInParagraph < ocrHit.paragraphContext.size() &&
+        ocrHit.wordLenInParagraph > 0) {
+        refPtr = &ocrHit.paragraphContext;
+        refB0 = ocrHit.wordOffsetInParagraph;
+        refB1 = std::min(ocrHit.paragraphContext.size(), refB0 + ocrHit.wordLenInParagraph);
+    } else if (!ocrHit.hoveredLine.empty() &&
+               ocrHit.wordOffsetInLine != std::string::npos &&
+               ocrHit.wordOffsetInLine < ocrHit.hoveredLine.size() &&
+               ocrHit.wordLenInLine > 0) {
+        refPtr = &ocrHit.hoveredLine;
+        refB0 = ocrHit.wordOffsetInLine;
+        refB1 = std::min(ocrHit.hoveredLine.size(), refB0 + ocrHit.wordLenInLine);
+    } else if (!ocrHit.fromDirectText && reconstructLineFromWordBoxes(ocrHit, constructedLine, refB0, refB1)) {
+        refPtr = &constructedLine;
     } else if (!ocrHit.sentence.empty()) {
-        lineText = ocrHit.sentence;
+        refPtr = &ocrHit.sentence;
         if (ocrHit.wordOffsetInSentence != std::string::npos &&
-            ocrHit.wordOffsetInSentence < lineText.size() && ocrHit.wordLenInSentence > 0) {
-            hitB0 = ocrHit.wordOffsetInSentence;
-            hitB1 = std::min(lineText.size(), hitB0 + ocrHit.wordLenInSentence);
+            ocrHit.wordOffsetInSentence < ocrHit.sentence.size() && ocrHit.wordLenInSentence > 0) {
+            refB0 = ocrHit.wordOffsetInSentence;
+            refB1 = std::min(ocrHit.sentence.size(), refB0 + ocrHit.wordLenInSentence);
         } else {
             size_t len = 0;
-            if (findWordSpanUnicode(lineText, ocrHit.word, false, hitB0, len)) hitB1 = hitB0 + len;
+            if (findWordSpanUnicode(ocrHit.sentence, ocrHit.word, false, refB0, len)) refB1 = refB0 + len;
         }
     }
-    if (lineText.empty() || hitB0 == std::string::npos || hitB1 <= hitB0) return true;
+    if (!refPtr || refPtr->empty() || refB0 == std::string::npos || refB1 <= refB0) return true;
+    const std::string& refText = *refPtr;
+
     if (!ocrHit.fromDirectText) {
-        if (looksLikeGarbledOcrText(lineText)) return true;
-        // If pixel OCR ran a Kana/Hangul-blind pack (e.g. zh-Hans OCR reading a Japanese line, corrupting
-        // surrounding Hiragana into bogus CJK characters), trust the VLM's recovered Kana/Hangul sentence.
-        const ScriptCounts lineSc = countScriptsUtf8(lineText);
+        const std::string& checkLine = !ocrHit.hoveredLine.empty() ? ocrHit.hoveredLine : refText;
+        if (looksLikeGarbledOcrText(checkLine)) return true;
+        // If pixel OCR ran a Kana/Hangul-blind pack (corrupting surrounding Kana/Hangul into CJK glyphs),
+        // trust the VLM's recovered Kana/Hangul sentence.
+        const ScriptCounts lineSc = countScriptsUtf8(checkLine);
         const ScriptCounts candSc = countScriptsUtf8(candidateSentence.text);
         if ((lineSc.kana == 0 && candSc.kana >= 2) || (lineSc.hangul == 0 && candSc.hangul >= 2)) {
             return true;
         }
     }
 
-    // Restrict `lineText` to the same-sentence/clause segment around `[hitB0, hitB1)`.
-    size_t segStart = 0;
-    for (size_t pos = 0; pos < hitB0; ) {
-        uint32_t cp = decodeUtf8Codepoint(lineText, pos);
-        if (isSentenceBreakCp(cp) ||
-            ((cp == '.' || cp == '!' || cp == '?') && pos < hitB0 && lineText[pos] == ' ')) {
-            segStart = pos;
-        }
-    }
-    size_t segEnd = lineText.size();
-    for (size_t pos = hitB1; pos < lineText.size(); ) {
-        size_t b0 = pos;
-        uint32_t cp = decodeUtf8Codepoint(lineText, pos);
-        if (isSentenceBreakCp(cp) ||
-            ((cp == '.' || cp == '!' || cp == '?') && (pos >= lineText.size() || lineText[pos] == ' '))) {
-            segEnd = b0;
-            break;
-        }
-    }
-
-    const bool trMode = hasTurkishSpecificChars(lineText) || hasTurkishSpecificChars(ocrHit.word);
-    const std::string exclOcr = foldAnchorToken(cleanLookupToken(ocrHit.word), trMode);
-    const std::string exclTgt = foldAnchorToken(cleanLookupToken(targetWord), trMode);
-
-    std::vector<std::string> leftSpaced, rightSpaced;
-    std::vector<uint32_t> leftUnspaced, rightUnspaced;
-    if (hitB0 > segStart) {
-        collectAnchorTokens(lineText.substr(segStart, hitB0 - segStart), exclOcr, exclTgt, leftSpaced, leftUnspaced);
-    }
-    if (segEnd > hitB1) {
-        collectAnchorTokens(lineText.substr(hitB1, segEnd - hitB1), exclOcr, exclTgt, rightSpaced, rightUnspaced);
-    }
-
-    // Keep up to 2 immediate spaced neighbors and 4 immediate unspaced codepoints on each side of the cursor.
-    std::vector<std::string> spacedAnchors;
-    if (leftSpaced.size() > 2) leftSpaced.erase(leftSpaced.begin(), leftSpaced.end() - 2);
-    if (rightSpaced.size() > 2) rightSpaced.resize(2);
-    spacedAnchors.insert(spacedAnchors.end(), leftSpaced.begin(), leftSpaced.end());
-    spacedAnchors.insert(spacedAnchors.end(), rightSpaced.begin(), rightSpaced.end());
-
-    std::vector<uint32_t> unspacedAnchors;
-    if (leftUnspaced.size() > 4) leftUnspaced.erase(leftUnspaced.begin(), leftUnspaced.end() - 4);
-    if (rightUnspaced.size() > 4) rightUnspaced.resize(4);
-    unspacedAnchors.insert(unspacedAnchors.end(), leftUnspaced.begin(), leftUnspaced.end());
-    unspacedAnchors.insert(unspacedAnchors.end(), rightUnspaced.begin(), rightUnspaced.end());
-
-    if (spacedAnchors.empty() && unspacedAnchors.size() < 2) return true;
-
-    // Extract a tight local window (±4 spaced words / ±12 unspaced script chars) around the highlighted
-    // occurrence inside `candidateSentence.text` so a distant duplicate word cannot falsely ground a drifted sentence.
+    // Locate highlighted target span `[hlB0, hlB1)` in `candidateSentence.text` and align the reference
+    // span boundary symmetrically when the model expanded a single character into a compound (`も` -> `もしかして`).
     const std::string& cand = candidateSentence.text;
-    size_t hlStart = 0, hlEnd = cand.size();
-    bool hasHl = false;
+    size_t hlB0 = std::string::npos, hlB1 = std::string::npos;
     if (!candidateSentence.highlights.empty()) {
         const auto& sp = candidateSentence.highlights[0];
         if (sp.start < cand.size() && sp.length > 0) {
-            hlStart = sp.start;
-            hlEnd = std::min(cand.size(), sp.start + sp.length);
-            hasHl = true;
+            hlB0 = sp.start;
+            hlB1 = std::min(cand.size(), sp.start + sp.length);
         }
     }
-    if (!hasHl) {
+    if (hlB0 == std::string::npos) {
         size_t s = 0, l = 0;
         if ((!targetWord.empty() && findWordSpanUnicode(cand, targetWord, false, s, l)) ||
             findWordSpanUnicode(cand, ocrHit.word, false, s, l)) {
-            hlStart = s;
-            hlEnd = s + l;
-            hasHl = true;
+            hlB0 = s;
+            hlB1 = s + l;
         }
     }
+    if (hlB0 == std::string::npos || hlB1 <= hlB0) return true;
 
-    size_t winStart = 0, winEnd = cand.size();
-    if (hasHl) {
-        std::vector<std::pair<size_t, uint32_t>> prefixCps;
-        for (size_t p = 0; p < hlStart; ) {
-            size_t b0 = p;
-            prefixCps.push_back({ b0, decodeUtf8Codepoint(cand, p) });
-        }
-        int wordsBack = 0, unspacedBack = 0;
-        bool inSpacedWord = false;
-        winStart = hlStart;
-        for (size_t i = prefixCps.size(); i > 0; --i) {
-            const uint32_t cp = prefixCps[i - 1].second;
-            if (isUnspacedScriptCp(cp)) {
-                if (inSpacedWord) { inSpacedWord = false; ++wordsBack; }
-                if (!isUnicodeCombiningMarkCp(cp)) ++unspacedBack;
-                if (unspacedBack > 12) break;
-            } else if (isUnicodeLetterCp(cp) || (cp >= '0' && cp <= '9')) {
-                if (!inSpacedWord) {
-                    if (wordsBack >= 4) break;
-                    inSpacedWord = true;
-                }
-            } else {
-                if (inSpacedWord) { inSpacedWord = false; ++wordsBack; }
+    const std::string candHlToken = cand.substr(hlB0, hlB1 - hlB0);
+    expandByteSpanToEnclosingToken(refText, candHlToken, refB0, refB1);
+
+    const bool trMode = hasTurkishSpecificChars(refText) || hasTurkishSpecificChars(cand);
+    std::vector<uint32_t> rSeq, qSeq;
+    size_t r0 = std::string::npos, r1 = std::string::npos;
+    size_t q0 = std::string::npos, q1 = std::string::npos;
+    buildFoldedAlnumSeq(refText, refB0, refB1, trMode, rSeq, r0, r1);
+    buildFoldedAlnumSeq(cand, hlB0, hlB1, trMode, qSeq, q0, q1);
+    if (r0 == std::string::npos || r1 <= r0 || q0 == std::string::npos || q1 <= q0) return true;
+
+    const bool rHasNeighbors = (r0 > 0 || r1 < rSeq.size());
+    const bool qHasNeighbors = (q0 > 0 || q1 < qSeq.size());
+    if (!rHasNeighbors || !qHasNeighbors) return true;
+
+    size_t cursorMatched = 0, cursorCap = 0;
+    scoreContextAroundOccurrence(qSeq, q0, q1, rSeq, r0, r1, cursorMatched, cursorCap);
+    if (cursorCap == 0) {
+        // Reference only had neighbors on one side (e.g. `Gemini [[Silicon]]`), while candidate discarded
+        // that side and invented text exclusively on the empty side (`[[Silicon]] hype started!`).
+        return !(ocrHit.fromDirectText || !ocrHit.hasSentenceContext);
+    }
+    if (cursorMatched * 2 < cursorCap) return false;
+
+    // Disambiguate repeated words inside the same captured block: reject if `candidateSentence` aligns
+    // decisively better to a different occurrence of the target word in `refText` than to `[r0, r1)`.
+    const size_t wLen = q1 - q0;
+    if (wLen > 0 && rSeq.size() >= wLen * 2) {
+        for (size_t alt0 = 0; alt0 + wLen <= rSeq.size(); ++alt0) {
+            const size_t alt1 = alt0 + wLen;
+            if (alt1 > r0 && alt0 < r1) continue;
+            bool sameWord = true;
+            for (size_t k = 0; k < wLen; ++k) {
+                if (rSeq[alt0 + k] != qSeq[q0 + k]) { sameWord = false; break; }
             }
-            winStart = prefixCps[i - 1].first;
-        }
-
-        int wordsFwd = 0, unspacedFwd = 0;
-        inSpacedWord = false;
-        winEnd = hlEnd;
-        for (size_t p = hlEnd; p < cand.size(); ) {
-            uint32_t cp = decodeUtf8Codepoint(cand, p);
-            if (isUnspacedScriptCp(cp)) {
-                if (inSpacedWord) { inSpacedWord = false; ++wordsFwd; }
-                if (!isUnicodeCombiningMarkCp(cp)) ++unspacedFwd;
-                if (unspacedFwd > 12) break;
-            } else if (isUnicodeLetterCp(cp) || (cp >= '0' && cp <= '9')) {
-                if (!inSpacedWord) {
-                    if (wordsFwd >= 4) break;
-                    inSpacedWord = true;
-                }
-            } else {
-                if (inSpacedWord) { inSpacedWord = false; ++wordsFwd; }
+            if (!sameWord) continue;
+            size_t altMatched = 0, altCap = 0;
+            scoreContextAroundOccurrence(qSeq, q0, q1, rSeq, alt0, alt1, altMatched, altCap);
+            if (altCap >= cursorCap && altMatched >= cursorMatched + 3 &&
+                altMatched * cursorCap > cursorMatched * altCap) {
+                return false;
             }
-            winEnd = p;
         }
     }
-
-    const std::string localWin = cand.substr(winStart, winEnd - winStart);
-    std::vector<std::string> winSpaced;
-    std::vector<uint32_t> winUnspaced;
-    collectAnchorTokens(localWin, "", "", winSpaced, winUnspaced);
-
-    size_t matchedUnspaced = 0;
-    for (uint32_t cp : unspacedAnchors) {
-        if (std::find(winUnspaced.begin(), winUnspaced.end(), cp) != winUnspaced.end()) {
-            ++matchedUnspaced;
-        }
-    }
-
-    if (!spacedAnchors.empty()) {
-        for (const auto& a : spacedAnchors) {
-            if (spacedAnchorMatchesWindow(a, winSpaced)) return true;
-        }
-        // Allow mixed-script chat lines where a leading Latin nickname was stripped while the CJK/Kana body matches.
-        if (unspacedAnchors.size() >= 3 && matchedUnspaced * 3 >= unspacedAnchors.size() * 2) {
-            return true;
-        }
-        return false;
-    }
-
-    const size_t minUnspacedMatches = (unspacedAnchors.size() >= 4) ? 2u : 1u;
-    return matchedUnspaced >= minUnspacedMatches;
+    return true;
 }
 
 } // namespace hoverdict::ai_detail

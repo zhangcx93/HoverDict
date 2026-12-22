@@ -98,6 +98,7 @@ void visitAppScalarFields(Cfg& c, const F& f) {
     f.field("caption_width", c.captionWidth, 360, 1600);
     f.field("caption_height", c.captionHeight, 84, 680);
     f.field("caption_transparent", c.captionTransparent);
+    f.field("caption_always_on_top", c.captionAlwaysOnTop);
     f.enumField("caption_trans_font_color", c.captionTransFontColor, { "white", "yellow", "cyan", "green" });
     f.enumField("caption_trans_bg_style", c.captionTransBgStyle, { "outline", "pill", "shadow" });
     f.field("caption_use_live_translate", c.captionUseLiveTranslate);
@@ -125,6 +126,15 @@ void visitAiScalarFields(Ai& a, const F& f) {
     f.field("external_translate_endpoint", a.externalTranslateEndpoint);
     f.field("external_translate_model", a.externalTranslateModel);
     f.field("external_translate_api_key", a.externalTranslateApiKey);
+    f.enumField("external_asr_mode", a.externalAsrMode, { "builtin", "external" });
+    f.field("external_asr_endpoint", a.externalAsrEndpoint);
+    f.field("external_asr_model", a.externalAsrModel);
+    f.field("external_asr_api_key", a.externalAsrApiKey);
+    f.enumField("external_tts_mode", a.externalTtsMode, { "system", "builtin", "external" });
+    f.field("external_tts_endpoint", a.externalTtsEndpoint);
+    f.field("external_tts_model", a.externalTtsModel);
+    f.field("external_tts_voice", a.externalTtsVoice);
+    f.field("external_tts_api_key", a.externalTtsApiKey);
     f.field("cloud_endpoint", a.cloudEndpoint);
     f.field("cloud_model", a.cloudModel);
     f.field("cloud_api_key", a.cloudApiKey);

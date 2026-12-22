@@ -57,6 +57,21 @@ bool isInternalWordJoiner(uint32_t cp) {
     return cp == '-' || cp == '\'' || cp == 0x2019 || cp == '_';
 }
 
+std::string extractHttpStatusCodeTag(const std::string& rawError) {
+    const std::string lo = toLowerAscii(rawError);
+    size_t pos = lo.find("http ");
+    if (pos != std::string::npos && pos + 8 <= lo.size()) {
+        const char a = lo[pos + 5], b = lo[pos + 6], c = lo[pos + 7];
+        if (a >= '4' && a <= '5' && b >= '0' && b <= '9' && c >= '0' && c <= '9') {
+            return " (" + rawError.substr(pos + 5, 3) + ")";
+        }
+    }
+    for (const char* code : { "503", "502", "504", "429", "404", "401", "402", "403" }) {
+        if (lo.find(code) != std::string::npos) return std::string(" (") + code + ")";
+    }
+    return {};
+}
+
 } // namespace
 
 int clampCaptionFontSizePt(int fontSizePt) {
@@ -96,6 +111,8 @@ CaptionToolbarLabels buildCaptionToolbarLabels(UiLang lang,
     out.lockTip      = trUtf8(lang, StrId::CapTipLock);
     out.unlockTip    = trUtf8(lang, StrId::CapTipUnlock);
     out.jumpLive     = trUtf8(lang, StrId::CapBtnJumpLive);
+    out.errorRetry   = trUtf8(lang, StrId::CapBtnRetry);
+    out.errorSwitchModel = trUtf8(lang, StrId::CapBtnSwitchModel);
     return out;
 }
 
@@ -109,7 +126,55 @@ CaptionToolbarMeasure estimateCaptionToolbarMeasure(const CaptionToolbarLabels& 
     m.modeBilingualW = std::max(42.0f, estimateUtf8TextWidthDip(labels.modeBilingual, 6.5f, 11.5f));
     m.unlockTextW    = std::max(38.0f, estimateUtf8TextWidthDip(labels.unlockTip, 6.5f, 11.5f));
     m.jumpLiveTextW  = std::max(38.0f, estimateUtf8TextWidthDip(labels.jumpLive, 6.8f, 11.5f));
+    m.errorRetryW       = std::max(26.0f, estimateUtf8TextWidthDip(labels.errorRetry, 6.4f, 11.5f));
+    m.errorSwitchModelW = std::max(46.0f, estimateUtf8TextWidthDip(labels.errorSwitchModel, 6.4f, 11.5f));
     return m;
+}
+
+CaptionErrorBannerContent buildCaptionErrorBannerContent(UiLang lang, const CaptionViewSnapshot& snap) {
+    CaptionErrorBannerContent out;
+    const std::string raw = trimAscii(snap.errorMessage);
+    if (raw.empty()) return out;
+
+    const CaptionErrorKind kind = (snap.errorKind != CaptionErrorKind::None)
+        ? snap.errorKind : classifyCaptionError(raw, false);
+    const std::string codeTag = extractHttpStatusCodeTag(raw);
+
+    out.visible = true;
+    out.showSwitchModel = true;
+    out.showRetry = (kind != CaptionErrorKind::Unconfigured);
+
+    switch (kind) {
+        case CaptionErrorKind::Overloaded:
+            out.text = trFmtUtf8(lang, snap.errorIsTranslation ? StrId::CapErrTransBusyFmt : StrId::CapErrModelBusyFmt, codeTag);
+            break;
+        case CaptionErrorKind::RateLimited:
+            out.text = trFmtUtf8(lang, StrId::CapErrRateLimitFmt, codeTag);
+            break;
+        case CaptionErrorKind::AuthOrBilling:
+            out.text = std::string(trUtf8(lang, StrId::CapErrAuthBilling));
+            break;
+        case CaptionErrorKind::ModelNotFound:
+            out.text = trFmtUtf8(lang, StrId::CapErrModelNotFoundFmt, codeTag);
+            break;
+        case CaptionErrorKind::NetworkTimeout:
+            out.text = std::string(trUtf8(lang, StrId::CapErrNetworkTimeout));
+            break;
+        case CaptionErrorKind::Unconfigured:
+            out.text = std::string(trUtf8(lang, StrId::CapStatusNeedAiOrModel));
+            break;
+        case CaptionErrorKind::General:
+        case CaptionErrorKind::None:
+        default: {
+            std::string concise = raw;
+            if (concise.size() > 56u) {
+                concise = trimAscii(truncateUtf8Bytes(concise, 53u)) + "...";
+            }
+            out.text = trFmtUtf8(lang, StrId::CapErrGeneralFmt, concise);
+            break;
+        }
+    }
+    return out;
 }
 
 RectI computeCaptionWindowPlacement(int savedX,
@@ -162,7 +227,11 @@ CaptionChromeLayout computeCaptionChromeLayout(float widthDip,
                                                int fontSizePt,
                                                bool locked,
                                                bool showJumpLivePill,
-                                               const CaptionToolbarMeasure& measure) {
+                                               const CaptionToolbarMeasure& measure,
+                                               bool showErrorBanner,
+                                               bool showErrorRetry,
+                                               bool showErrorSwitchModel,
+                                               bool transparentMode) {
     CaptionChromeLayout L{};
     widthDip = std::max(kCaptionMinWidthDip, widthDip);
     heightDip = std::max(kCaptionMinHeightDip, heightDip);
@@ -176,11 +245,18 @@ CaptionChromeLayout computeCaptionChromeLayout(float widthDip,
     const float pillBot = pillTop + pillH;
 
     // Left cluster (anchored right above the text content start):
-    // [Lock]  [Transparent]  [❚❚ / ▶ Pause]  [3-bar meter]
-    L.lockBtnDip        = { 12.0f, pillTop, 12.0f + 24.0f, pillBot };
-    L.transparentBtnDip = { L.lockBtnDip.right + 4.0f, pillTop, L.lockBtnDip.right + 4.0f + 24.0f, pillBot };
-    L.pauseBtnDip       = { L.transparentBtnDip.right + 6.0f, pillTop, L.transparentBtnDip.right + 6.0f + 26.0f, pillBot };
-    L.meterSlotDip      = { L.pauseBtnDip.right + 5.0f, pillTop, L.pauseBtnDip.right + 5.0f + 16.0f, pillBot };
+    // Normal mode:      [Pin (Always on Top)] [Transparent]  [❚❚ / ▶ Pause] [3-bar meter] [Clear]
+    // Transparent mode: [Lock (Click-Through)] [Transparent] [❚❚ / ▶ Pause] [3-bar meter] [Clear]
+    const RectF primarySlot{ 12.0f, pillTop, 12.0f + 22.0f, pillBot };
+    if (transparentMode || locked) {
+        L.lockBtnDip = primarySlot;
+    } else {
+        L.alwaysOnTopBtnDip = primarySlot;
+    }
+    L.transparentBtnDip = { primarySlot.right + 3.0f, pillTop, primarySlot.right + 3.0f + 22.0f, pillBot };
+    L.pauseBtnDip       = { L.transparentBtnDip.right + 5.0f, pillTop, L.transparentBtnDip.right + 5.0f + 24.0f, pillBot };
+    L.meterSlotDip      = { L.pauseBtnDip.right + 4.0f, pillTop, L.pauseBtnDip.right + 4.0f + 15.0f, pillBot };
+    L.clearBtnDip       = { L.meterSlotDip.right + 4.0f, pillTop, L.meterSlotDip.right + 4.0f + 22.0f, pillBot };
 
     // Right cluster (audio sources grouped with display mode + minimize + close):
     // [🔊 System]  [🎙 Mic]   [Subtitle | Trans | Bilingual]   [—] [×]
@@ -195,15 +271,17 @@ CaptionChromeLayout computeCaptionChromeLayout(float widthDip,
     const float fullTrackW = segW0 + segW1 + segW2 + 4.0f;
     const float trackRight = L.minimizeBtnDip.left - 6.0f;
 
-    const float leftClusterEnd = L.meterSlotDip.right + 8.0f;
+    const float leftClusterEnd = L.clearBtnDip.right + 6.0f;
     const float fullSysW = 24.0f + measure.sourceSystemW;
     const float fullMicW = 24.0f + measure.sourceMicW;
     const bool useCompactSrc = (leftClusterEnd + fullSysW + 4.0f + fullMicW + 6.0f + fullTrackW > trackRight);
     L.compactSourceIcons = useCompactSrc;
 
-    const float sysW = useCompactSrc ? 26.0f : fullSysW;
-    const float micW = useCompactSrc ? 26.0f : fullMicW;
-    const float srcPairW = sysW + 4.0f + micW + 6.0f;
+    const float sysW = useCompactSrc ? 22.0f : fullSysW;
+    const float micW = useCompactSrc ? 22.0f : fullMicW;
+    const float srcGap = useCompactSrc ? 3.0f : 4.0f;
+    const float srcToModeGap = useCompactSrc ? 5.0f : 6.0f;
+    const float srcPairW = sysW + srcGap + micW + srcToModeGap;
 
     const float trackLeft = trackRight - fullTrackW;
     if (trackLeft - srcPairW >= leftClusterEnd) {
@@ -212,17 +290,20 @@ CaptionChromeLayout computeCaptionChromeLayout(float widthDip,
         L.modeTransDip     = { L.modeOrigDip.right, pillTop + 1.5f, L.modeOrigDip.right + segW1, pillBot - 1.5f };
         L.modeBilingualDip = { L.modeTransDip.right, pillTop + 1.5f, L.modeTransDip.right + segW2, pillBot - 1.5f };
     } else {
-        // Ultra-narrow window fallback (~360 DIP): keep compact mode pills evenly fitted beside icon sources
+        // Ultra-narrow window fallback (~360 DIP): allocate mode widths proportionally to localized label lengths
         const float avail = std::max(96.0f, trackRight - (leftClusterEnd + srcPairW));
         const float tl = trackRight - avail;
-        const float third = (avail - 4.0f) / 3.0f;
+        const float inner = avail - 4.0f;
+        const float sumW = std::max(1.0f, segW0 + segW1 + segW2);
+        const float w0 = inner * (segW0 / sumW);
+        const float w1 = inner * (segW1 / sumW);
         L.modeTrackDip     = { tl, pillTop, trackRight, pillBot };
-        L.modeOrigDip      = { tl + 2.0f, pillTop + 1.5f, tl + 2.0f + third, pillBot - 1.5f };
-        L.modeTransDip     = { L.modeOrigDip.right, pillTop + 1.5f, L.modeOrigDip.right + third, pillBot - 1.5f };
-        L.modeBilingualDip = { L.modeTransDip.right, pillTop + 1.5f, L.modeTransDip.right + third, pillBot - 1.5f };
+        L.modeOrigDip      = { tl + 2.0f, pillTop + 1.5f, tl + 2.0f + w0, pillBot - 1.5f };
+        L.modeTransDip     = { L.modeOrigDip.right, pillTop + 1.5f, L.modeOrigDip.right + w1, pillBot - 1.5f };
+        L.modeBilingualDip = { L.modeTransDip.right, pillTop + 1.5f, trackRight - 2.0f, pillBot - 1.5f };
     }
-    L.sourceMicDip    = { L.modeTrackDip.left - 6.0f - micW, pillTop, L.modeTrackDip.left - 6.0f, pillBot };
-    L.sourceSystemDip = { L.sourceMicDip.left - 4.0f - sysW, pillTop, L.sourceMicDip.left - 4.0f, pillBot };
+    L.sourceMicDip    = { L.modeTrackDip.left - srcToModeGap - micW, pillTop, L.modeTrackDip.left - srcToModeGap, pillBot };
+    L.sourceSystemDip = { L.sourceMicDip.left - srcGap - sysW, pillTop, L.sourceMicDip.left - srcGap, pillBot };
 
     // Unlock pill when Click-Through Lock is ON: anchored TOP-LEFT right above text start (same spot as Lock!)
     const float unlockW = std::min(156.0f, 28.0f + measure.unlockTextW);
@@ -239,6 +320,60 @@ CaptionChromeLayout computeCaptionChromeLayout(float widthDip,
     const float bodyTop = (heightDip < 108.0f) ? 22.0f : (kCaptionHeaderLaneDip + 2.0f);
     const float bodyBot = std::max(bodyTop + 36.0f, heightDip - kCaptionPadBottomDip);
     L.bodyViewportDip = { kCaptionPadXDip, bodyTop, widthDip - kCaptionPadXDip, bodyBot };
+    L.feedViewportDip = L.bodyViewportDip;
+
+    if (showErrorBanner) {
+        const float bLeft = L.bodyViewportDip.left;
+        const float bRight = L.bodyViewportDip.right;
+        const float bTop = L.bodyViewportDip.top;
+        const float bW = std::max(80.0f, bRight - bLeft);
+        constexpr float kBtnH = 18.0f;
+        constexpr float kDismissW = 18.0f;
+        const float retryW = (!locked && showErrorRetry) ? std::max(38.0f, measure.errorRetryW + 12.0f) : 0.0f;
+        const float switchW = (!locked && showErrorSwitchModel) ? std::max(60.0f, measure.errorSwitchModelW + 12.0f) : 0.0f;
+        const float actionsW = locked ? 8.0f
+            : (kDismissW + (switchW > 0.0f ? switchW + 4.0f : 0.0f) + (retryW > 0.0f ? retryW + 4.0f : 0.0f) + 10.0f);
+        const float singleRowTextW = bW - 20.0f - actionsW;
+        const bool useTwoRow = !locked && (singleRowTextW < 185.0f) &&
+                               (L.bodyViewportDip.height() >= 82.0f) &&
+                               (retryW > 0.0f || switchW > 0.0f);
+        if (useTwoRow) {
+            constexpr float kBannerH = 46.0f;
+            L.errorBannerDip = { bLeft, bTop, bRight, bTop + kBannerH };
+            L.errorDismissBtnDip = { bRight - 4.0f - kDismissW, bTop + 3.0f, bRight - 4.0f, bTop + 3.0f + kBtnH };
+            L.errorTextDip = { bLeft + 19.0f, bTop + 2.0f, std::max(bLeft + 24.0f, L.errorDismissBtnDip.left - 4.0f), bTop + 22.0f };
+            const float rTop = bTop + 24.0f, rBot = rTop + kBtnH;
+            float rx = bRight - 5.0f;
+            if (switchW > 0.0f) {
+                L.errorSwitchModelBtnDip = { std::max(bLeft + 6.0f, rx - switchW), rTop, rx, rBot };
+                rx = L.errorSwitchModelBtnDip.left - 4.0f;
+            }
+            if (retryW > 0.0f) {
+                L.errorRetryBtnDip = { std::max(bLeft + 6.0f, rx - retryW), rTop, rx, rBot };
+            }
+        } else {
+            constexpr float kBannerH = 26.0f;
+            L.errorBannerDip = { bLeft, bTop, bRight, bTop + kBannerH };
+            if (!locked) {
+                const float rTop = bTop + 4.0f, rBot = rTop + kBtnH;
+                float rx = bRight - 4.0f;
+                L.errorDismissBtnDip = { rx - kDismissW, rTop, rx, rBot };
+                rx = L.errorDismissBtnDip.left - 4.0f;
+                if (switchW > 0.0f) {
+                    L.errorSwitchModelBtnDip = { std::max(bLeft + 24.0f, rx - switchW), rTop, rx, rBot };
+                    rx = L.errorSwitchModelBtnDip.left - 4.0f;
+                }
+                if (retryW > 0.0f) {
+                    L.errorRetryBtnDip = { std::max(bLeft + 24.0f, rx - retryW), rTop, rx, rBot };
+                    rx = L.errorRetryBtnDip.left - 6.0f;
+                }
+                L.errorTextDip = { bLeft + 19.0f, bTop, std::max(bLeft + 24.0f, rx), bTop + kBannerH };
+            } else {
+                L.errorTextDip = { bLeft + 19.0f, bTop, bRight - 8.0f, bTop + kBannerH };
+            }
+        }
+        L.feedViewportDip.top = std::min(L.bodyViewportDip.bottom - 16.0f, L.errorBannerDip.bottom + 4.0f);
+    }
 
     // Tall multi-row scrollable transcript activates once body height comfortably fits >= 3 rows.
     const float tallThreshold = std::max(152.0f, static_cast<float>(fontPt) * 9.2f);
@@ -270,6 +405,16 @@ CaptionControlHit hitTestCaptionControls(const CaptionChromeLayout& chrome,
         return CaptionControlHit::None;
     }
 
+    if (!chrome.errorDismissBtnDip.empty() && chrome.errorDismissBtnDip.contains(xDip, yDip)) {
+        return CaptionControlHit::ErrorDismiss;
+    }
+    if (!chrome.errorSwitchModelBtnDip.empty() && chrome.errorSwitchModelBtnDip.contains(xDip, yDip)) {
+        return CaptionControlHit::ErrorSwitchModel;
+    }
+    if (!chrome.errorRetryBtnDip.empty() && chrome.errorRetryBtnDip.contains(xDip, yDip)) {
+        return CaptionControlHit::ErrorRetry;
+    }
+
     if (!chrome.jumpLivePillDip.empty() && chrome.jumpLivePillDip.contains(xDip, yDip)) {
         return CaptionControlHit::JumpLivePill;
     }
@@ -278,13 +423,15 @@ CaptionControlHit hitTestCaptionControls(const CaptionChromeLayout& chrome,
 
     if (chrome.closeBtnDip.contains(xDip, yDip))         return CaptionControlHit::CloseButton;
     if (chrome.minimizeBtnDip.contains(xDip, yDip))      return CaptionControlHit::MinimizeButton;
-    if (chrome.lockBtnDip.contains(xDip, yDip))          return CaptionControlHit::LockToggle;
+    if (!chrome.lockBtnDip.empty() && chrome.lockBtnDip.contains(xDip, yDip))               return CaptionControlHit::LockToggle;
+    if (!chrome.alwaysOnTopBtnDip.empty() && chrome.alwaysOnTopBtnDip.contains(xDip, yDip)) return CaptionControlHit::AlwaysOnTopToggle;
     if (chrome.transparentBtnDip.contains(xDip, yDip))   return CaptionControlHit::TransparentToggle;
     if (chrome.modeOrigDip.contains(xDip, yDip))         return CaptionControlHit::ModeOrig;
     if (chrome.modeTransDip.contains(xDip, yDip))        return CaptionControlHit::ModeTrans;
     if (chrome.modeBilingualDip.contains(xDip, yDip))    return CaptionControlHit::ModeBilingual;
     if (chrome.sourceMicDip.contains(xDip, yDip))        return CaptionControlHit::SourceMicToggle;
     if (chrome.sourceSystemDip.contains(xDip, yDip))     return CaptionControlHit::SourceSystemToggle;
+    if (chrome.clearBtnDip.contains(xDip, yDip))         return CaptionControlHit::ClearTranscript;
     if (chrome.pauseBtnDip.contains(xDip, yDip))         return CaptionControlHit::LivePauseToggle;
     return CaptionControlHit::None;
 }
@@ -588,8 +735,13 @@ OcrHit buildCaptionDirectOcrHit(const CaptionWordHitSpan& span,
     hit.paragraphRect = paragraphScreenRect.empty() ? wordScreenRect : paragraphScreenRect;
     hit.sentence = sentenceUtf8;
     hit.paragraphContext = sentenceUtf8;
+    hit.hoveredLine = sentenceUtf8;
     hit.wordOffsetInSentence = span.utf8Offset;
     hit.wordLenInSentence = span.utf8Length;
+    hit.wordOffsetInParagraph = span.utf8Offset;
+    hit.wordLenInParagraph = span.utf8Length;
+    hit.wordOffsetInLine = span.utf8Offset;
+    hit.wordLenInLine = span.utf8Length;
     hit.isProvisionalCjkChar = span.isProvisionalCjkChar;
     hit.hasSentenceContext = !sentenceUtf8.empty();
     hit.sentenceTruncated = false;

@@ -166,8 +166,11 @@ TtsLocalConfig TtsLocalConfig::fromAppConfig(const AppConfig& cfg,
                                              const std::vector<InstalledModel>& installed) {
     TtsLocalConfig out;
     out.accent = (toLowerAscii(trimAscii(cfg.ttsAccent)) == "uk") ? "uk" : "us";
-    // Local neural TTS only runs when Built-in Local AI mode is active and the user explicitly selected a TTS model.
-    if (cfg.ai.effectiveProvider() != AiProvider::BuiltinLocal) return out;
+    const AiProvider prov = cfg.ai.effectiveProvider();
+    const bool allowLocal = (prov == AiProvider::BuiltinLocal) ||
+                            (prov == AiProvider::ExternalLocal &&
+                             toLowerAscii(trimAscii(cfg.ai.externalTtsMode)) == "builtin");
+    if (!allowLocal) return out;
     const std::string wantId = trimAscii(cfg.ai.activeTtsModelId);
     if (wantId.empty()) return out;
 
@@ -190,8 +193,11 @@ TtsLocalConfig TtsLocalConfig::fromAppConfig(const AppConfig& cfg,
 }
 
 TtsLocalConfig TtsLocalConfig::fromAppConfig(const AppConfig& cfg, const ModelManager& modelMgr) {
-    if (cfg.ai.effectiveProvider() != AiProvider::BuiltinLocal ||
-        trimAscii(cfg.ai.activeTtsModelId).empty()) {
+    const AiProvider prov = cfg.ai.effectiveProvider();
+    const bool allowLocal = (prov == AiProvider::BuiltinLocal) ||
+                            (prov == AiProvider::ExternalLocal &&
+                             toLowerAscii(trimAscii(cfg.ai.externalTtsMode)) == "builtin");
+    if (!allowLocal || trimAscii(cfg.ai.activeTtsModelId).empty()) {
         TtsLocalConfig empty;
         empty.accent = (toLowerAscii(trimAscii(cfg.ttsAccent)) == "uk") ? "uk" : "us";
         return empty;

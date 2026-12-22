@@ -161,6 +161,8 @@ bool sanitizeGlossaryLhs(const std::string& rawLhs,
         } else { normVars.push_back(variantsRaw[i++]); }
     }
 
+    const ScriptCounts cSc = countScriptsUtf8(outCanonical);
+    const bool canonPureCjk = (cSc.cjk > 0 && cSc.cjk == cSc.total());
     std::vector<std::string> cleanVariants;
     std::unordered_set<std::string> seenVars;
     for (size_t vp = 0; vp < normVars.size(); ) {
@@ -172,7 +174,11 @@ bool sanitizeGlossaryLhs(const std::string& rawLhs,
         const std::string vKey = normalizeCaptionCompareKey(v);
         if (vKey.empty() || vKey == outKey) continue;
         if (!rhsKey.empty() && vKey == rhsKey) continue;
+        // Reject substring variants (`巴塞罗那(ASR:巴塞)`), which would duplicate already-correct text!
+        if (outKey.find(vKey) != std::string::npos || (!rhsKey.empty() && rhsKey.find(vKey) != std::string::npos)) continue;
         if (!rhs.empty() && hasNonLatinTargetScriptConflict(outCanonical, rhs, v)) continue;
+        const ScriptCounts vSc = countScriptsUtf8(v);
+        if (canonPureCjk && vSc.cjk > 0 && vSc.cjk == vSc.total() && vSc.cjk != cSc.cjk) continue;
         if (seenVars.insert(vKey).second) cleanVariants.push_back(v);
     }
 

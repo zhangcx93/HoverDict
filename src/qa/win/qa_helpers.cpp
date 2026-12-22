@@ -213,55 +213,37 @@ std::pair<int, int> TextWindow::measureRtlWordCenter(const std::wstring& fullLin
 }
 
 // =============================================================================
-// Shared Capture -> OCR -> VLM & Popup Snapshot helpers
+// Shared Real-World Hover Lookup & Popup Snapshot helpers
 // =============================================================================
 
-void runCaptureOcrAi(QaAppContext& ctx,
-                     int screenX, int screenY,
-                     const std::vector<std::string>& srcLangs,
-                     const std::string& targetLang,
-                     bool runAi,
-                     CapturedImage& outImg,
-                     OcrHit& outHit,
-                     AiExplainResult& outAi,
-                     bool forceFallbackCrop) {
+HoverLookupOutcome runHoverLookupOnHitForQa(QaAppContext& ctx,
+                                            const CapturedImage& img,
+                                            const OcrHit& hit,
+                                            const std::vector<std::string>& srcLangs,
+                                            const std::string& targetLang,
+                                            bool runAi) {
+    AppConfig c = ctx.cfg;
+    if (!srcLangs.empty()) c.sourceLanguages = srcLangs;
+    if (!targetLang.empty()) c.targetLanguage = targetLang;
+    HoverLookupEnv env{ &ctx.dictMgr, &ctx.cjkGlyphMatcher };
+    return runHoverLookupPipeline(env, c, img, hit, /*fromDirectHit=*/false, runAi);
+}
+
+HoverLookupOutcome runHoverLookupForQa(QaAppContext& ctx,
+                                       int screenX, int screenY,
+                                       const std::vector<std::string>& srcLangs,
+                                       const std::string& targetLang,
+                                       bool runAi,
+                                       CapturedImage& outImg) {
     outImg = {};
-    outHit = {};
-    outAi = {};
-    if (!ctx.capture.captureAroundCursor(screenX, screenY, outImg)) return;
+    if (!ctx.capture.captureAroundCursor(screenX, screenY, outImg)) return {};
 
     OcrPickupOptions opts;
-    opts.sourceLanguages = srcLangs;
-    outHit = ctx.ocr.recognizeAtCursor(outImg, [&ctx](const std::string& w) {
-        return ctx.dictMgr.lookup(w).found;
+    opts.sourceLanguages = srcLangs.empty() ? ctx.cfg.sourceLanguages : srcLangs;
+    OcrHit hit = ctx.ocr.recognizeAtCursor(outImg, [&ctx](const std::string& w) {
+        return ctx.dictMgr.containsWord(w);
     }, opts);
-
-    if (!runAi) return;
-
-    AppConfig c = ctx.cfg;
-    c.sourceLanguages = srcLangs;
-    c.targetLanguage = targetLang;
-    auto dictLookupFn = [&ctx](const std::string& w) { return ctx.dictMgr.lookup(w); };
-
-    CjkGlyphMatch cjkMatch;
-    attachCjkPixelGlyphHint(&ctx.cjkGlyphMatcher, dictLookupFn, c, outImg, outHit, cjkMatch);
-
-    std::vector<uint8_t> jpg;
-    VlmCropMode cm = forceFallbackCrop
-        ? VlmCropMode::VisionFallback
-        : (outHit.found ? (outHit.hasSentenceContext ? VlmCropMode::ProseParagraph : VlmCropMode::VisualScene)
-                        : VlmCropMode::VisionFallback);
-    const RectI* focus = (cm == VlmCropMode::ProseParagraph && !outHit.paragraphRect.empty())
-        ? &outHit.paragraphRect : nullptr;
-    const int glyphH = !outHit.wordRect.empty() ? outHit.wordRect.height()
-                                                : (cjkMatch.valid ? cjkMatch.glyphScreenRect.height() : 0);
-    if (ScreenCapture::encodeRoiWithCursorMarkerJpeg(outImg, jpg, 1152, 85, focus, cm, 720, glyphH)) {
-        DictEntry initDict = outHit.found ? ctx.dictMgr.lookup(outHit.word) : DictEntry{};
-        outAi = AiClient::explainAndTranslate(c, outHit, jpg, nullptr, &outImg.context,
-                                              outHit.found ? &initDict : nullptr);
-        refineVlmLookAlikeWithGlyphMatcher(&ctx.cjkGlyphMatcher, dictLookupFn, c, outImg, outHit, cjkMatch,
-                                           nullptr, outAi);
-    }
+    return runHoverLookupOnHitForQa(ctx, outImg, hit, srcLangs, targetLang, runAi);
 }
 
 void snapshotPopup(QaAppContext& ctx,

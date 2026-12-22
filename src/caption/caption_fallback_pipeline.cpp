@@ -11,6 +11,88 @@
 
 namespace hoverdict {
 
+namespace {
+
+std::string makeCaptionErrorKey(bool isTranslation, CaptionErrorKind kind) {
+    return std::string(isTranslation ? "T:" : "A:") + std::to_string(static_cast<int>(kind));
+}
+
+} // namespace
+
+bool CaptionErrorState::recordAsr(const std::string& err, bool isUnconfigured) {
+    if (err.empty()) return false;
+    const std::string key = makeCaptionErrorKey(false, classifyCaptionError(err, isUnconfigured));
+    const bool changed = (asrError != err || asrUnconfigured != isUnconfigured);
+    asrError = err;
+    asrUnconfigured = isUnconfigured;
+    return changed && suppressedKey != key;
+}
+
+bool CaptionErrorState::recordTranslation(const std::string& err) {
+    if (err.empty()) return false;
+    const std::string key = makeCaptionErrorKey(true, classifyCaptionError(err, false));
+    const bool changed = (translationError != err);
+    translationError = err;
+    return changed && suppressedKey != key;
+}
+
+bool CaptionErrorState::clearAsr() {
+    const bool had = !asrError.empty();
+    asrError.clear();
+    asrUnconfigured = false;
+    if (suppressedKey.rfind("A:", 0) == 0) suppressedKey.clear();
+    return had;
+}
+
+bool CaptionErrorState::clearTranslation() {
+    const bool had = !translationError.empty();
+    translationError.clear();
+    if (suppressedKey.rfind("T:", 0) == 0) suppressedKey.clear();
+    return had;
+}
+
+void CaptionErrorState::clearAll() {
+    asrError.clear();
+    asrUnconfigured = false;
+    translationError.clear();
+    suppressedKey.clear();
+}
+
+bool CaptionErrorState::dismissActive(CaptionDisplayMode mode) {
+    std::string key;
+    if (!asrError.empty()) {
+        key = makeCaptionErrorKey(false, classifyCaptionError(asrError, asrUnconfigured));
+    } else if (!translationError.empty() && mode != CaptionDisplayMode::OriginalOnly) {
+        key = makeCaptionErrorKey(true, classifyCaptionError(translationError, false));
+    }
+    if (key.empty() || suppressedKey == key) return false;
+    suppressedKey = std::move(key);
+    return true;
+}
+
+void CaptionErrorState::applyToSnapshot(CaptionViewSnapshot& snap, const std::string& defaultListeningStatus) const {
+    if (!asrError.empty()) {
+        const auto kind = classifyCaptionError(asrError, asrUnconfigured);
+        if (suppressedKey != makeCaptionErrorKey(false, kind)) {
+            snap.errorMessage = asrError;
+            snap.errorKind = kind;
+            snap.errorIsTranslation = false;
+            snap.isErrorStatus = true;
+        } else {
+            snap.isErrorStatus = false;
+            snap.statusText = defaultListeningStatus;
+        }
+    } else if (!translationError.empty() && snap.displayMode != CaptionDisplayMode::OriginalOnly) {
+        const auto kind = classifyCaptionError(translationError, false);
+        if (suppressedKey != makeCaptionErrorKey(true, kind)) {
+            snap.errorMessage = translationError;
+            snap.errorKind = kind;
+            snap.errorIsTranslation = true;
+            snap.isErrorStatus = true;
+        }
+    }
+}
+
 bool isLocalFallbackCaptionRoute(CaptionRouteKind k) {
     return k == CaptionRouteKind::SinglePassLocalOmni || k == CaptionRouteKind::TwoStageLocalSpeech;
 }
@@ -35,6 +117,10 @@ CaptionTranslateTarget buildCaptionTranslateTarget(const AppConfig& cfg, const R
     const AiProvider prov = cfg.ai.effectiveProvider();
     t.isBuiltinLocal = (prov == AiProvider::BuiltinLocal);
     const bool isLocalProvider = (prov == AiProvider::BuiltinLocal || prov == AiProvider::ExternalLocal);
+    t.isLocalServer = isLocalProvider ||
+                      ai_detail::isLocalEndpointUrl(route.translateEndpoint) ||
+                      (ai_detail::detectCloudConnector(route.translateEndpoint) ==
+                       ai_detail::CloudConnectorKind::OllamaNative);
     t.useLocalLinesSchema = isLocalProvider && !route.translateIsDedicatedMt &&
                             ai_detail::isLocalEndpointUrl(route.translateEndpoint) &&
                             (ai_detail::detectCloudConnector(route.translateEndpoint) !=
@@ -65,7 +151,8 @@ void reconcileCompletedFallbackChunk(CaptionReconciler& reconciler,
                                      uint64_t nowMs,
                                      std::vector<RealtimeSegmentAction>& outAsyncTransActions,
                                      bool& outNotifyContext,
-                                     const std::string& glossary) {
+                                     const std::string& glossary,
+                                     const std::string& targetLanguage) {
     outAsyncTransActions.clear();
     outNotifyContext = false;
     if (!res.ok) {
@@ -80,7 +167,16 @@ void reconcileCompletedFallbackChunk(CaptionReconciler& reconciler,
 
     const bool isTwoStageDecoupled = (route.kind == CaptionRouteKind::TwoStageLocalSpeech ||
                                       route.kind == CaptionRouteKind::TwoStageOpenAiCloud);
+    const bool alreadyTarget = isTwoStageDecoupled &&
+                               dispMode != CaptionDisplayMode::OriginalOnly &&
+                               !finalTurn.explicitlyEmpty &&
+                               !finalTurn.original.empty() &&
+                               captionTextAlreadyPureTargetLang(finalTurn.original, targetLanguage);
+    if (alreadyTarget) {
+        finalTurn.explicitSameLanguage = true;
+    }
     const bool needAsyncTrans = isTwoStageDecoupled &&
+                                !alreadyTarget &&
                                 dispMode != CaptionDisplayMode::OriginalOnly &&
                                 !finalTurn.explicitlyEmpty &&
                                 !finalTurn.original.empty() &&
@@ -328,10 +424,9 @@ bool dispatchCaptionTranslationActions(uint64_t gen,
     }
 
     const CaptionTranslateTarget target = buildCaptionTranslateTarget(cfg, route);
-    const bool isLocalTransEndpoint = ai_detail::isLocalEndpointUrl(target.endpoint);
+    const bool isLocalTransEndpoint = target.isLocalServer;
     const bool isGeminiLiveDelta = (ai_detail::detectCloudConnector(target.endpoint) == ai_detail::CloudConnectorKind::GeminiNative) &&
                                    !target.isDedicatedMt;
-    const bool usesNativeSameLang = isGeminiLiveDelta || target.useLocalLinesSchema;
     const bool useNativeHistoryTurns = isLocalTransEndpoint &&
                                        (cfg.ai.effectiveProvider() == AiProvider::BuiltinLocal ||
                                         cfg.ai.effectiveProvider() == AiProvider::ExternalLocal);
@@ -350,7 +445,7 @@ bool dispatchCaptionTranslationActions(uint64_t gen,
             continue;
         }
         if (act.segId == 0 || trimAscii(act.original).empty()) continue;
-        if (!usesNativeSameLang && captionTextAlreadyPureTargetLang(act.original, effTargetLang)) {
+        if (captionTextAlreadyPureTargetLang(act.original, effTargetLang)) {
             translationPool.cancelSegment(gen, act.segId, act.isFinal);
             {
                 std::lock_guard<std::mutex> lk(stateMu);
@@ -490,7 +585,10 @@ bool CaptionFallbackPipeline::feedPcm16(const int16_t* pcm, size_t count, bool a
     bool inSpeech = false;
     {
         std::lock_guard<std::mutex> vlk(vadMu_);
-        vad_.feedPcm16(pcm, count, [&emitted](SpeechAudioChunk&& ch) { emitted.push_back(std::move(ch)); });
+        levelScratch_.assign(pcm, pcm + count);
+        speechLeveler_.processInPlace(levelScratch_.data(), levelScratch_.size());
+        vad_.feedPcm16(levelScratch_.data(), levelScratch_.size(),
+                       [&emitted](SpeechAudioChunk&& ch) { emitted.push_back(std::move(ch)); });
         inSpeech = vad_.isInSpeech();
     }
     if (acceptChunks) {
@@ -518,7 +616,7 @@ void CaptionFallbackPipeline::enqueueChunk(SpeechAudioChunk&& chunk) {
 }
 
 void CaptionFallbackPipeline::resetVad() {
-    { std::lock_guard<std::mutex> vlk(vadMu_); vad_.reset(); }
+    { std::lock_guard<std::mutex> vlk(vadMu_); vad_.reset(); speechLeveler_.reset(); }
     std::lock_guard<std::mutex> qlk(queueMu_);
     omniAccumSegId_ = 0;
     omniAccumPcm_.clear();

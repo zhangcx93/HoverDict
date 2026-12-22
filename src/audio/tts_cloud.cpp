@@ -2,6 +2,7 @@
 #include "audio/tts_lang.h"
 #include "ai/ai_chat_transport.h"
 #include "ai/http_client.h"
+#include "ai/model_manager.h"
 #include "common/fs_utils.h"
 #include "common/json_lite.h"
 #include "common/log.h"
@@ -153,29 +154,115 @@ public:
         return s;
     }
 
-    bool prefersGenerateContent(const std::string& key) {
-        std::lock_guard<std::mutex> lk(mu_);
-        return set_.find(key) != set_.end();
-    }
-
-    void rememberGenerateContent(const std::string& key) {
-        std::lock_guard<std::mutex> lk(mu_);
-        if (set_.size() >= 64) set_.clear();
-        set_.insert(key);
-    }
+    bool prefersGenerateContent(const std::string& k) { return has(set_, k); }
+    void rememberGenerateContent(const std::string& k) { add(set_, k); }
+    bool prefersWavFormat(const std::string& k) { return has(wavSet_, k); }
+    void rememberWavFormat(const std::string& k) { add(wavSet_, k); }
+    bool prefersLlamaTtsPath(const std::string& k) { return has(llamaTtsSet_, k); }
+    void rememberLlamaTtsPath(const std::string& k) { add(llamaTtsSet_, k); }
 
     void clear() {
         std::lock_guard<std::mutex> lk(mu_);
-        set_.clear();
+        set_.clear(); wavSet_.clear(); llamaTtsSet_.clear();
     }
 
 private:
+    bool has(const std::unordered_set<std::string>& s, const std::string& k) {
+        std::lock_guard<std::mutex> lk(mu_);
+        return s.find(k) != s.end();
+    }
+    void add(std::unordered_set<std::string>& s, const std::string& k) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (s.size() >= 64) s.clear();
+        s.insert(k);
+    }
     std::mutex mu_;
-    std::unordered_set<std::string> set_;
+    std::unordered_set<std::string> set_, wavSet_, llamaTtsSet_;
 };
 
 std::string makeGeminiTtsCapKey(const TtsCloudConfig& cfg) {
     return normalizeEndpointUrl(cfg.endpoint) + "|" + toLowerAscii(trimAscii(cfg.model));
+}
+
+bool isExplicitLlamaTtsUrl(const std::string& endpoint) {
+    const std::string lowPath = parseEndpointUrl(normalizeEndpointUrl(endpoint)).pathLower;
+    return lowPath.size() >= 4 && lowPath.compare(lowPath.size() - 4, 4, "/tts") == 0;
+}
+
+// Parses a streaming RIFF/WAVE header as soon as `fmt ` and the `data` chunk tag arrive
+// (supports HTTP chunked WAV streams with data size 0xFFFFFFFF/0, 8..96 kHz, mono/stereo, int16/int32/float32).
+// Returns >0 byte offset of PCM data start, 0 if more header bytes are needed, or -1 on invalid/unsupported WAV.
+int tryParseStreamingWavHeader(const std::vector<uint8_t>& buf,
+                               uint16_t& outFmt,
+                               uint16_t& outChannels,
+                               uint32_t& outSampleRate,
+                               uint16_t& outBitsPerSample) {
+    if (buf.size() < 12) return 0;
+    if (std::memcmp(buf.data(), "RIFF", 4) != 0 || std::memcmp(buf.data() + 8, "WAVE", 4) != 0) return -1;
+    bool foundFmt = false;
+    size_t pos = 12;
+    while (pos + 8 <= buf.size()) {
+        const uint32_t csz = readU32LE(buf.data() + pos + 4);
+        if (std::memcmp(buf.data() + pos, "fmt ", 4) == 0) {
+            if (csz < 16 || csz > 1024) return -1;
+            if (pos + 8 + csz > buf.size()) return (buf.size() <= 4096) ? 0 : -1;
+            const uint16_t fmt = readU16LE(buf.data() + pos + 8);
+            const uint16_t ch = readU16LE(buf.data() + pos + 10);
+            const uint32_t sr = readU32LE(buf.data() + pos + 12);
+            const uint16_t bps = readU16LE(buf.data() + pos + 22);
+            const bool validFmt = (fmt == 1 && (bps == 16 || bps == 32)) || (fmt == 3 && bps == 32);
+            if (!validFmt || ch < 1 || ch > 2 || sr < 8000 || sr > 96000) return -1;
+            outFmt = fmt;
+            outChannels = ch;
+            outSampleRate = sr;
+            outBitsPerSample = bps;
+            foundFmt = true;
+            pos += 8 + csz + (csz & 1u);
+        } else if (std::memcmp(buf.data() + pos, "data", 4) == 0) {
+            return foundFmt ? static_cast<int>(pos + 8) : -1;
+        } else {
+            if (csz > 65536) return -1;
+            if (pos + 8 + csz > buf.size()) return (buf.size() <= 8192) ? 0 : -1;
+            pos += 8 + csz + (csz & 1u);
+        }
+    }
+    return (buf.size() <= 8192) ? 0 : -1;
+}
+
+void convertWavFramesToMonoPcm16(const uint8_t* src,
+                                 size_t numFrames,
+                                 uint16_t audioFmt,
+                                 uint16_t channels,
+                                 uint16_t bitsPerSample,
+                                 std::vector<uint8_t>& outMono16) {
+    outMono16.resize(numFrames * 2);
+    const size_t sampleBytes = bitsPerSample / 8u;
+    const uint8_t* p = src;
+    for (size_t i = 0; i < numFrames; ++i) {
+        float acc = 0.0f;
+        for (uint16_t c = 0; c < channels; ++c, p += sampleBytes) {
+            float s = 0.0f;
+            if (audioFmt == 3 && bitsPerSample == 32) {
+                float fv = 0.0f;
+                std::memcpy(&fv, p, sizeof(float));
+                if (!(fv == fv)) fv = 0.0f;
+                fv = std::clamp(fv, -1.0f, 1.0f);
+                s = fv * 32767.0f;
+            } else if (audioFmt == 1 && bitsPerSample == 32) {
+                int32_t iv = 0;
+                std::memcpy(&iv, p, sizeof(int32_t));
+                s = static_cast<float>(iv >> 16);
+            } else {
+                const int16_t sv = static_cast<int16_t>(readU16LE(p));
+                s = static_cast<float>(sv);
+            }
+            acc += s;
+        }
+        const int32_t v = std::clamp(static_cast<int32_t>(acc / static_cast<float>(channels)), -32768, 32767);
+        const uint16_t u = static_cast<uint16_t>(static_cast<int16_t>(v));
+        outMono16[i * 2] = static_cast<uint8_t>(u & 0xFFu);
+        outMono16[i * 2 + 1] = static_cast<uint8_t>((u >> 8) & 0xFFu);
+    }
 }
 
 } // namespace
@@ -187,11 +274,54 @@ void resetCloudTtsCapCacheForTests() {
 TtsCloudConfig TtsCloudConfig::fromAppConfig(const AppConfig& cfg) {
     TtsCloudConfig out;
     out.accent = (toLowerAscii(trimAscii(cfg.ttsAccent)) == "uk") ? "uk" : "us";
+    const AiProvider prov = cfg.ai.effectiveProvider();
+
+    if (prov == AiProvider::ExternalLocal) {
+        if (toLowerAscii(trimAscii(cfg.ai.externalTtsMode)) != "external") {
+            return out;
+        }
+        out.endpoint = trimAscii(cfg.ai.effectiveExternalTtsEndpoint());
+        if (out.endpoint.empty()) {
+            out.endpoint = "http://127.0.0.1:11434/v1/chat/completions";
+        }
+        out.apiKey = trimAscii(cfg.ai.effectiveExternalTtsApiKey());
+        out.allowEmptyApiKey = true;
+        out.enabled = true;
+
+        const CloudConnectorKind kind = detectCloudConnector(out.endpoint);
+        out.model = trimAscii(cfg.ai.externalTtsModel);
+        if (out.model.empty()) {
+            const std::string extPrim = trimAscii(cfg.ai.externalModel);
+            if (!extPrim.empty() && isTtsModelName(extPrim)) {
+                out.model = extPrim;
+            } else if (kind == CloudConnectorKind::GeminiNative) {
+                out.model = "gemini-3.8-flash-lite-tts";
+            } else if (kind == CloudConnectorKind::OpenAiNative) {
+                out.model = "gpt-4o-mini-tts";
+            } else {
+                out.model = "tts-1";
+            }
+        }
+
+        out.voice = trimAscii(cfg.ai.externalTtsVoice);
+        if (out.voice.empty()) {
+            if (toLowerAscii(out.model).find("kokoro") != std::string::npos) {
+                out.voice = (out.accent == "uk") ? "bf_emma" : "af_heart";
+            } else if (kind == CloudConnectorKind::GeminiNative) {
+                out.voice = "Kore";
+            } else if (kind == CloudConnectorKind::OpenAiNative) {
+                out.voice = "coral";
+            } else {
+                out.voice = "alloy";
+            }
+        }
+        return out;
+    }
 
     // Strict provider isolation: Cloud Neural TTS is ONLY allowed when Cloud API is the active
-    // AI provider. When Built-in Local, External Local, or Offline Only is selected, never read
-    // cloud endpoints/keys or make any cloud API requests.
-    if (cfg.ai.effectiveProvider() != AiProvider::CloudApi) {
+    // AI provider. When Built-in Local, External Local (non-external TTS), or Offline Only is selected,
+    // never read cloud endpoints/keys or make any cloud API requests.
+    if (prov != AiProvider::CloudApi) {
         return out;
     }
 
@@ -493,11 +623,11 @@ std::string buildGeminiInteractionsTtsPayloadJson(const TtsCloudConfig& cfg,
 std::string buildOpenAiTtsUrl(const std::string& endpoint) {
     std::string ep = normalizeEndpointUrl(endpoint);
     if (ep.empty()) return {};
-    std::string low = toLowerAscii(ep);
-    if (low.find("/audio/speech") != std::string::npos) return ep;
-    std::string origin = parseEndpointUrl(ep).origin;
-    if (origin.empty()) return ep;
-    return origin + "/v1/audio/speech";
+    const std::string lowPath = parseEndpointUrl(ep).pathLower;
+    if (lowPath.find("/audio/speech") != std::string::npos || isExplicitLlamaTtsUrl(ep)) return ep;
+    std::string base = extractEndpointBaseForApi(ep);
+    if (base.empty()) base = parseEndpointUrl(ep).origin;
+    return base.empty() ? ep : (base + "/v1/audio/speech");
 }
 
 bool extractGeminiTtsAudioFromSseLine(const std::string& rawLine,
@@ -579,8 +709,10 @@ TtsStreamResult synthesizeCloudTtsStream(const TtsCloudConfig& cfg,
     }
 
     const uint64_t t0 = platform::monotonicMs();
-    const std::string cacheDir = cacheDirOverrideUtf8.empty() ? defaultTtsCacheDirUtf8() : cacheDirOverrideUtf8;
-    const std::string cacheKey = computeTtsCacheKey(cfg, text, langHint);
+    const bool skipCache = (cacheDirOverrideUtf8 == "-");
+    const std::string cacheDir = skipCache ? std::string{}
+        : (cacheDirOverrideUtf8.empty() ? defaultTtsCacheDirUtf8() : cacheDirOverrideUtf8);
+    const std::string cacheKey = skipCache ? std::string{} : computeTtsCacheKey(cfg, text, langHint);
 
     // 1. Instant 0ms disk cache hit!
     std::vector<uint8_t> cachedWav;
@@ -604,7 +736,8 @@ TtsStreamResult synthesizeCloudTtsStream(const TtsCloudConfig& cfg,
     }
 
     const CloudConnectorKind kind = detectCloudConnector(cfg.endpoint);
-    constexpr int kTtsBudgetMs = 8000;
+    const bool isLocalOrExternalEp = cfg.allowEmptyApiKey || isLocalEndpointUrl(cfg.endpoint);
+    const int kTtsBudgetMs = isLocalOrExternalEp ? 15000 : 8000;
     const uint64_t deadlineMs = t0 + static_cast<uint64_t>(kTtsBudgetMs);
     auto remainingBudgetMs = [&]() -> int {
         uint64_t now = platform::monotonicMs();
@@ -631,6 +764,7 @@ TtsStreamResult synthesizeCloudTtsStream(const TtsCloudConfig& cfg,
         return true;
     };
 
+    HttpResponse resp;
     if (kind == CloudConnectorKind::GeminiNative) {
         const std::string extraHdrs = "x-goog-api-key: " + cfg.apiKey + "\r\n";
 
@@ -680,7 +814,6 @@ TtsStreamResult synthesizeCloudTtsStream(const TtsCloudConfig& cfg,
         const std::string capKey = makeGeminiTtsCapKey(cfg);
         const bool skipInteractions = GeminiTtsFallbackCache::instance().prefersGenerateContent(capKey);
 
-        HttpResponse resp;
         if (skipInteractions) {
             resp = runGeminiSse(buildGeminiNativeStreamUrl(cfg.endpoint, cfg.model),
                                 buildGeminiGenerateContentTtsPayloadJson(cfg, text),
@@ -709,73 +842,188 @@ TtsStreamResult synthesizeCloudTtsStream(const TtsCloudConfig& cfg,
                 }
             }
         }
-
-        res.totalMs = static_cast<double>(platform::monotonicMs() - t0);
-        if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) {
-            res.cancelled = true;
-            res.error = "Cancelled";
-            return res;
-        }
-        if (callbackAborted) {
-            res.cancelled = true;
-            return res;
-        }
-        if (!resp.ok() && res.fullPcm.empty()) {
-            res.error = !resp.error.empty() ? resp.error : extractApiErrorMessage(resp.statusCode, resp.body);
-            return res;
-        }
     } else {
-        // OpenAI-compatible POST /v1/audio/speech (streaming raw 24kHz 16-bit mono PCM)
+        // OpenAI-compatible POST /v1/audio/speech or llama-server POST /tts
+        // Auto-detects raw 24kHz PCM16 vs RIFF/WAVE streams (any sample rate, mono/stereo, int16/float32),
+        // auto-downgrades pcm -> wav on HTTP 400/422, and falls back to /tts on local 404 when applicable.
         const TtsLanguageInfo resolved = resolveTtsLanguage(text, langHint, cfg.accent);
         const std::string lowMd = toLowerAscii(trimAscii(cfg.model));
-        JsonValue payload = JsonValue::object();
-        payload["model"] = cfg.model;
-        payload["input"] = text;
-        payload["voice"] = cfg.voice.empty() ? "coral" : cfg.voice;
-        payload["response_format"] = "pcm";
-        if (!normalizeLanguageHintTag(langHint).empty() &&
-            (lowMd.find("gpt-4o") != std::string::npos || lowMd.find("mini-tts") != std::string::npos)) {
-            payload["instructions"] = "Pronounce clearly and naturally in " + resolved.englishName +
-                                      " (" + resolved.bcp47 + ").";
-        }
+        const std::string capKey = makeGeminiTtsCapKey(cfg);
+        auto& capCache = GeminiTtsFallbackCache::instance();
 
-        std::vector<uint8_t> oddCarry;
-        HttpResponse resp = httpPostJsonStream(
-            buildOpenAiTtsUrl(cfg.endpoint), payload.dump(), cfg.apiKey, std::max(1000, remainingBudgetMs()),
-            [&](const char* data, size_t len) -> bool {
-                if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) return false;
-                if (!data || len == 0) return true;
-                std::vector<uint8_t> chunk;
-                chunk.reserve(oddCarry.size() + len);
-                if (!oddCarry.empty()) {
-                    chunk.insert(chunk.end(), oddCarry.begin(), oddCarry.end());
-                    oddCarry.clear();
-                }
-                chunk.insert(chunk.end(),
-                             reinterpret_cast<const uint8_t*>(data),
-                             reinterpret_cast<const uint8_t*>(data) + len);
-                if ((chunk.size() & 1u) != 0) {
-                    oddCarry.push_back(chunk.back());
-                    chunk.pop_back();
-                }
-                return chunk.empty() ? true : emitPcmBytes(chunk.data(), chunk.size(), 24000);
-            },
-            cancelFlag);
+        auto buildOaiBody = [&](const char* respFmt) {
+            JsonValue payload = JsonValue::object();
+            payload["model"] = cfg.model;
+            payload["input"] = text;
+            payload["voice"] = cfg.voice.empty() ? "coral" : cfg.voice;
+            payload["response_format"] = respFmt;
+            if (!normalizeLanguageHintTag(langHint).empty() &&
+                (lowMd.find("gpt-4o") != std::string::npos || lowMd.find("mini-tts") != std::string::npos)) {
+                payload["instructions"] = "Pronounce clearly and naturally in " + resolved.englishName +
+                                          " (" + resolved.bcp47 + ").";
+            }
+            return payload.dump();
+        };
 
-        res.totalMs = static_cast<double>(platform::monotonicMs() - t0);
-        if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) {
-            res.cancelled = true;
-            res.error = "Cancelled";
-            return res;
+        auto buildLlamaTtsBody = [&]() {
+            JsonValue payload = JsonValue::object();
+            payload["input"] = text;
+            if (!cfg.voice.empty()) payload["voice"] = cfg.voice;
+            payload["lang"] = (resolved.shortLang == "en")
+                ? ((toLowerAscii(cfg.accent) == "uk") ? "en-gb" : "en-us")
+                : (!resolved.lfmLang.empty() ? resolved.lfmLang : resolved.shortLang);
+            payload["response_format"] = "pcm16";
+            payload["stream"] = true;
+            return payload.dump();
+        };
+
+        auto runAudioPost = [&](const std::string& targetUrl, const std::string& reqBody, int budgetMs) -> HttpResponse {
+            bool checkedHeader = false;
+            bool isWavStream = false;
+            bool wavHeaderParsed = false;
+            uint16_t wavFmt = 1, wavCh = 1, wavBps = 16;
+            uint32_t wavSr = 24000;
+            std::vector<uint8_t> hdrBuf;
+            std::vector<uint8_t> frameCarry;
+            std::vector<uint8_t> monoScratch;
+
+            auto emitDecodedFrames = [&](const uint8_t* ptr, size_t len) -> bool {
+                if (!ptr || len == 0) return true;
+                const size_t frameBytes = isWavStream
+                    ? (static_cast<size_t>(wavCh) * static_cast<size_t>(wavBps / 8u))
+                    : 2u;
+                std::vector<uint8_t> combined;
+                const uint8_t* srcPtr = ptr;
+                size_t srcLen = len;
+                if (!frameCarry.empty() || (len % frameBytes) != 0) {
+                    combined.reserve(frameCarry.size() + len);
+                    if (!frameCarry.empty()) {
+                        combined.insert(combined.end(), frameCarry.begin(), frameCarry.end());
+                        frameCarry.clear();
+                    }
+                    combined.insert(combined.end(), ptr, ptr + len);
+                    const size_t rem = combined.size() % frameBytes;
+                    if (rem != 0) {
+                        frameCarry.assign(combined.end() - static_cast<std::ptrdiff_t>(rem), combined.end());
+                        combined.resize(combined.size() - rem);
+                    }
+                    srcPtr = combined.data();
+                    srcLen = combined.size();
+                }
+                if (srcLen == 0) return true;
+                if (!isWavStream) return emitPcmBytes(srcPtr, srcLen, 24000);
+                if (wavFmt == 1 && wavCh == 1 && wavBps == 16) {
+                    return emitPcmBytes(srcPtr, srcLen, wavSr);
+                }
+                convertWavFramesToMonoPcm16(srcPtr, srcLen / frameBytes, wavFmt, wavCh, wavBps, monoScratch);
+                return emitPcmBytes(monoScratch.data(), monoScratch.size(), wavSr);
+            };
+
+            HttpResponse r = httpPostJsonStream(
+                targetUrl, reqBody, cfg.apiKey, std::max(1000, budgetMs),
+                [&](const char* data, size_t len) -> bool {
+                    if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) return false;
+                    if (!data || len == 0) return true;
+                    const auto* bytes = reinterpret_cast<const uint8_t*>(data);
+
+                    if (!checkedHeader) {
+                        hdrBuf.insert(hdrBuf.end(), bytes, bytes + len);
+                        if (hdrBuf.size() < 12) return true;
+                        checkedHeader = true;
+                        if (std::memcmp(hdrBuf.data(), "RIFF", 4) == 0 &&
+                            std::memcmp(hdrBuf.data() + 8, "WAVE", 4) == 0) {
+                            isWavStream = true;
+                        } else {
+                            std::vector<uint8_t> first = std::move(hdrBuf);
+                            hdrBuf.clear();
+                            return emitDecodedFrames(first.data(), first.size());
+                        }
+                    } else if (isWavStream && !wavHeaderParsed) {
+                        hdrBuf.insert(hdrBuf.end(), bytes, bytes + len);
+                    }
+
+                    if (isWavStream && !wavHeaderParsed) {
+                        const int dataOff = tryParseStreamingWavHeader(hdrBuf, wavFmt, wavCh, wavSr, wavBps);
+                        if (dataOff == 0) return true;
+                        if (dataOff < 0) {
+                            isWavStream = false;
+                            std::vector<uint8_t> raw = std::move(hdrBuf);
+                            hdrBuf.clear();
+                            return emitDecodedFrames(raw.data(), raw.size());
+                        }
+                        wavHeaderParsed = true;
+                        std::vector<uint8_t> tail;
+                        if (static_cast<size_t>(dataOff) < hdrBuf.size()) {
+                            tail.assign(hdrBuf.begin() + dataOff, hdrBuf.end());
+                        }
+                        hdrBuf.clear();
+                        return tail.empty() ? true : emitDecodedFrames(tail.data(), tail.size());
+                    }
+
+                    return emitDecodedFrames(bytes, len);
+                },
+                cancelFlag);
+
+            if (r.ok() && !callbackAborted && !hdrBuf.empty() && !isWavStream) {
+                emitDecodedFrames(hdrBuf.data(), hdrBuf.size());
+            }
+            return r;
+        };
+
+        const bool explicitLlamaTts = isExplicitLlamaTtsUrl(cfg.endpoint);
+        const std::string primaryUrl = buildOpenAiTtsUrl(cfg.endpoint);
+        const std::string lowEpPath = parseEndpointUrl(normalizeEndpointUrl(cfg.endpoint)).pathLower;
+        const bool explicitAudioSpeech = (lowEpPath.find("/audio/speech") != std::string::npos);
+
+        if (explicitLlamaTts || (!explicitAudioSpeech && capCache.prefersLlamaTtsPath(capKey))) {
+            const std::string llamaUrl = explicitLlamaTts
+                ? primaryUrl
+                : (extractEndpointBaseForApi(cfg.endpoint) + "/tts");
+            resp = runAudioPost(llamaUrl, buildLlamaTtsBody(), remainingBudgetMs());
+        } else {
+            const bool useWav = capCache.prefersWavFormat(capKey);
+            resp = runAudioPost(primaryUrl, buildOaiBody(useWav ? "wav" : "pcm"), remainingBudgetMs());
+
+            if (!resp.ok() && res.fullPcm.empty() && !callbackAborted && !useWav &&
+                (resp.statusCode == 400 || resp.statusCode == 422) &&
+                !isNonCapability4xxErrorBody(toLowerAscii(resp.body)) &&
+                !(cancelFlag && cancelFlag->load(std::memory_order_acquire))) {
+                if (int rem = remainingBudgetMs(); rem >= 1200) {
+                    resp = runAudioPost(primaryUrl, buildOaiBody("wav"), rem);
+                    if (resp.ok() && !res.fullPcm.empty()) {
+                        capCache.rememberWavFormat(capKey);
+                    }
+                }
+            }
+
+            if (!resp.ok() && res.fullPcm.empty() && !callbackAborted && isLocalOrExternalEp &&
+                !explicitAudioSpeech && (resp.statusCode == 404 || resp.statusCode == 405) &&
+                !(cancelFlag && cancelFlag->load(std::memory_order_acquire))) {
+                const std::string base = extractEndpointBaseForApi(cfg.endpoint);
+                if (int rem = remainingBudgetMs(); !base.empty() && rem >= 1200) {
+                    HttpResponse fb = runAudioPost(base + "/tts", buildLlamaTtsBody(), rem);
+                    if (fb.ok() && !res.fullPcm.empty()) {
+                        resp = std::move(fb);
+                        capCache.rememberLlamaTtsPath(capKey);
+                    }
+                }
+            }
         }
-        if (callbackAborted) {
-            res.cancelled = true;
-            return res;
-        }
-        if (!resp.ok() && res.fullPcm.empty()) {
-            res.error = !resp.error.empty() ? resp.error : extractApiErrorMessage(resp.statusCode, resp.body);
-            return res;
-        }
+    }
+
+    res.totalMs = static_cast<double>(platform::monotonicMs() - t0);
+    if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) {
+        res.cancelled = true;
+        res.error = "Cancelled";
+        return res;
+    }
+    if (callbackAborted) {
+        res.cancelled = true;
+        return res;
+    }
+    if (!resp.ok() && res.fullPcm.empty()) {
+        res.error = !resp.error.empty() ? resp.error : extractApiErrorMessage(resp.statusCode, resp.body);
+        return res;
     }
 
     if (res.fullPcm.size() < 32) {

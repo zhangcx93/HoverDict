@@ -134,25 +134,24 @@ void runMultilingualChecks(QaAppContext& ctx, Reporter& rep, const std::wstring&
 
     auto runLine = [&](const std::wstring& line, const std::wstring& pre, const std::wstring& tok,
                        const std::vector<std::string>& srcs, const std::string& tgt,
-                       CapturedImage& img, OcrHit& hit, AiExplainResult& ai) {
+                       CapturedImage& img) {
         mlWnd.setText(line, 120);
         auto [tx, ty] = mlWnd.measureWordCenter(0, pre, tok);
-        runCaptureOcrAi(ctx, tx, ty, srcs, tgt, healthy, img, hit, ai);
+        return runHoverLookupForQa(ctx, tx, ty, srcs, tgt, healthy, img);
     };
 
     // (a) Chinese -> English
     {
-        CapturedImage img; OcrHit hit; AiExplainResult ai;
-        runLine(L"\x6DF1\x5EA6\x5B66\x4E60\x4E2D\x7684\x795E\x7ECF\x7F51\x7EDC\x5EFA\x6A21\x5927\x5E45\x63D0\x5347\x4E86\x7FFB\x8BD1\x8D28\x91CF\x3002",
-                L"\x6DF1\x5EA6\x5B66\x4E60\x4E2D\x7684", L"\x795E\x7ECF\x7F51\x7EDC", { "zh", "en" }, "English", img, hit, ai);
-        rep.check("Live ZH->EN OCR + Vision", hit.found && (!healthy || (ai.ok && !ai.translation.text.empty())),
-                  "ocr='" + hit.word + "' aiWord='" + ai.word + "' tr='" + ai.translation.text + "'");
-        if (healthy && ai.ok) {
+        CapturedImage img;
+        HoverLookupOutcome res = runLine(
+            L"\x6DF1\x5EA6\x5B66\x4E60\x4E2D\x7684\x795E\x7ECF\x7F51\x7EDC\x5EFA\x6A21\x5927\x5E45\x63D0\x5347\x4E86\x7FFB\x8BD1\x8D28\x91CF\x3002",
+            L"\x6DF1\x5EA6\x5B66\x4E60\x4E2D\x7684", L"\x795E\x7ECF\x7F51\x7EDC", { "zh", "en" }, "English", img);
+        rep.check("Live ZH->EN OCR + Vision", res.hit.found && (!healthy || (res.ai.ok && !res.ai.translation.text.empty())),
+                  "ocr='" + res.hit.word + "' aiWord='" + res.ai.word + "' tr='" + res.ai.translation.text + "'");
+        if (healthy && res.ai.ok) {
             AppConfig c = ctx.cfg; c.uiLanguage = "en"; c.targetLanguage = "English"; c.theme = "dark";
-            DictEntry de = ctx.dictMgr.lookup(ai.word.empty() ? hit.word : ai.word);
-            if (!de.found) de.headword = de.queriedWord = ai.word.empty() ? hit.word : ai.word;
-            ctx.popup.showOffline(31, de, hit, img, c, true);
-            ctx.popup.applyAiResult(31, ai, &de);
+            ctx.popup.showOffline(31, res.initialDict, res.hit, img, c, true);
+            ctx.popup.applyAiResult(31, res.ai, res.hasCorrectedDict ? &res.finalDict : nullptr);
             ctx.popup.finishAnimationsNow();
             std::string dispPh = ctx.popup.displayedPhonetic();
             bool hasNoToneDigits = dispPh.find_first_of("12345") == std::string::npos;
@@ -161,59 +160,65 @@ void runMultilingualChecks(QaAppContext& ctx, Reporter& rep, const std::wstring&
             ctx.popup.hide();
             rep.check("Chinese Pinyin gap-fill & proper tone-mark notation (no digits/slashes)",
                       !dispPh.empty() && hasNoToneDigits && hasNoSlashes,
-                      "word='" + (ai.word.empty() ? hit.word : ai.word) + "' pinyin='" + dispPh + "'");
+                      "word='" + (res.ai.word.empty() ? res.hit.word : res.ai.word) + "' pinyin='" + dispPh + "'");
         }
     }
     // (b) English -> Turkish
     {
-        CapturedImage img; OcrHit hit; AiExplainResult ai;
-        runLine(L"High-speed networks have become ubiquitous across major cities.",
-                L"High-speed networks have become ", L"ubiquitous", { "en", "tr" }, "Turkish", img, hit, ai);
+        CapturedImage img;
+        HoverLookupOutcome res = runLine(
+            L"High-speed networks have become ubiquitous across major cities.",
+            L"High-speed networks have become ", L"ubiquitous", { "en", "tr" }, "Turkish", img);
         rep.check("Live EN->TR OCR + Vision",
-                  hit.found && toLowerAscii(hit.word) == "ubiquitous" && (!healthy || (ai.ok && !ai.translation.text.empty())),
-                  "ocr='" + hit.word + "' tr='" + ai.translation.text + "'");
-        if (healthy && ai.ok) {
+                  res.hit.found && toLowerAscii(res.hit.word) == "ubiquitous" &&
+                  (!healthy || (res.ai.ok && !res.ai.translation.text.empty())),
+                  "ocr='" + res.hit.word + "' tr='" + res.ai.translation.text + "'");
+        if (healthy && res.ai.ok) {
             AppConfig c = ctx.cfg; c.uiLanguage = "tr"; c.targetLanguage = "Turkish"; c.theme = "dark";
-            snapshotPopup(ctx, 32, ctx.dictMgr.lookup("ubiquitous"), hit, img, ai, c, outDir + L"\\qa_24_ml_en_to_tr.png", 0x181C26);
+            snapshotPopup(ctx, 32, res.initialDict, res.hit, img, res.ai, c,
+                          outDir + L"\\qa_24_ml_en_to_tr.png", 0x181C26,
+                          res.hasCorrectedDict ? &res.finalDict : nullptr);
         }
     }
     // (c) Turkish -> English
     {
-        CapturedImage img; OcrHit hit; AiExplainResult ai;
-        runLine(L"Modern yapay zeka algoritmalar\x0131 karma\x015F\x0131k metinleri h\x0131zla \x00E7\x00F6z\x00FCmleyebilir.",
-                L"Modern yapay zeka ", L"algoritmalar\x0131", { "tr", "en" }, "English", img, hit, ai);
+        CapturedImage img;
+        HoverLookupOutcome res = runLine(
+            L"Modern yapay zeka algoritmalar\x0131 karma\x015F\x0131k metinleri h\x0131zla \x00E7\x00F6z\x00FCmleyebilir.",
+            L"Modern yapay zeka ", L"algoritmalar\x0131", { "tr", "en" }, "English", img);
         rep.check("Live TR->EN OCR + Vision",
-                  (!healthy && hit.found) || (healthy && ai.ok && !ai.word.empty() && !ai.translation.text.empty()),
-                  "ocr='" + hit.word + "' aiWord='" + ai.word + "' tr='" + ai.translation.text + "'");
-        if (healthy && ai.ok) {
+                  (!healthy && res.hit.found) || (healthy && res.ai.ok && !res.ai.word.empty() && !res.ai.translation.text.empty()),
+                  "ocr='" + res.hit.word + "' aiWord='" + res.ai.word + "' tr='" + res.ai.translation.text + "'");
+        if (healthy && res.ai.ok) {
             AppConfig c = ctx.cfg; c.uiLanguage = "tr"; c.targetLanguage = "English"; c.theme = "light";
-            DictEntry de; de.headword = de.queriedWord = ai.word;
-            ctx.popup.showOffline(33, de, hit, img, c, true);
-            ctx.popup.applyAiResult(33, ai, &de);
+            ctx.popup.showOffline(33, res.initialDict, res.hit, img, c, true);
+            ctx.popup.applyAiResult(33, res.ai, res.hasCorrectedDict ? &res.finalDict : nullptr);
             ctx.popup.finishAnimationsNow();
             std::string trPh = ctx.popup.displayedPhonetic();
             ctx.popup.saveCardSnapshotPng(outDir + L"\\qa_25_ml_tr_to_en.png", 0xF1F3F7);
             ctx.popup.hide();
             rep.check("Non-English (Turkish) LLM phonetic IPA gap-fill",
                       !trPh.empty() && trPh.front() == '/' && trPh.back() == '/',
-                      "word='" + ai.word + "' phonetic='" + trPh + "' lemma='" + ai.lemma + "'");
+                      "word='" + res.ai.word + "' phonetic='" + trPh + "' lemma='" + res.ai.lemma + "'");
         }
     }
     // (d) Math & Code
     {
-        CapturedImage img; OcrHit hit; AiExplainResult ai;
-        runLine(L"L(\x03B8) = \x2211_i \x03B1_i log p(y_i|x_i) defines the regularized objective.",
-                L"L(\x03B8) = \x2211_i \x03B1_i log p(y_i|x_i) defines the ", L"regularized",
-                { "en" }, "Simplified Chinese", img, hit, ai);
+        CapturedImage img;
+        HoverLookupOutcome mathRes = runLine(
+            L"L(\x03B8) = \x2211_i \x03B1_i log p(y_i|x_i) defines the regularized objective.",
+            L"L(\x03B8) = \x2211_i \x03B1_i log p(y_i|x_i) defines the ", L"regularized",
+            { "en" }, "Simplified Chinese", img);
         rep.check("Live Math-surrounded word OCR + Vision",
-                  hit.found && toLowerAscii(hit.word) == "regularized" && (!healthy || ai.ok),
-                  "ocr='" + hit.word + "' tr='" + ai.translation.text + "'");
+                  mathRes.hit.found && toLowerAscii(mathRes.hit.word) == "regularized" && (!healthy || mathRes.ai.ok),
+                  "ocr='" + mathRes.hit.word + "' tr='" + mathRes.ai.translation.text + "'");
 
-        runLine(L"result = dictMgr_.compute_gradient(loss_tensor);",
-                L"result = dictMgr_.compute_", L"gradient", { "en" }, "Simplified Chinese", img, hit, ai);
+        HoverLookupOutcome codeRes = runLine(
+            L"result = dictMgr_.compute_gradient(loss_tensor);",
+            L"result = dictMgr_.compute_", L"gradient", { "en" }, "Simplified Chinese", img);
         rep.check("Live Code-surrounded word OCR + Vision",
-                  hit.found && toLowerAscii(hit.word) == "gradient" && (!healthy || ai.ok),
-                  "ocr='" + hit.word + "' tr='" + ai.translation.text + "'");
+                  codeRes.hit.found && toLowerAscii(codeRes.hit.word) == "gradient" && (!healthy || codeRes.ai.ok),
+                  "ocr='" + codeRes.hit.word + "' tr='" + codeRes.ai.translation.text + "'");
     }
     // (e) Unselected Arabic Vision Fallback + Loading Popup UX
     {
@@ -221,8 +226,8 @@ void runMultilingualChecks(QaAppContext& ctx, Reporter& rep, const std::wstring&
         std::wstring arWord = L"\x0627\x0644\x0630\x0643\x0627\x0621";
         mlWnd.setText(arLine, 120);
         auto [arX, arY] = mlWnd.measureRtlWordCenter(arLine, arWord);
-        CapturedImage img; OcrHit hit; AiExplainResult ai;
-        runCaptureOcrAi(ctx, arX, arY, { "en", "zh", "tr" }, "English", healthy, img, hit, ai, true);
+        CapturedImage img;
+        HoverLookupOutcome res = runHoverLookupForQa(ctx, arX, arY, { "en", "zh", "tr" }, "English", healthy, img);
 
         AppConfig fbCfg = ctx.cfg; fbCfg.uiLanguage = "en"; fbCfg.targetLanguage = "English"; fbCfg.theme = "dark";
         ctx.popup.showVisionFallbackPending(34, img, fbCfg);
@@ -231,9 +236,8 @@ void runMultilingualChecks(QaAppContext& ctx, Reporter& rep, const std::wstring&
         ctx.popup.saveCardSnapshotPng(outDir + L"\\qa_26_fallback_loading.png", 0x181C26);
         bool hlUpdated = !healthy;
         RectI locatedArRect{};
-        if (healthy && ai.ok && !ai.word.empty()) {
-            DictEntry de; de.headword = de.queriedWord = ai.word;
-            locatedArRect = locateWordRectAtCursor(img, ai.word);
+        if (healthy && res.ai.ok && !res.ai.word.empty()) {
+            locatedArRect = !res.refinedWordRect.empty() ? res.refinedWordRect : locateWordRectAtCursor(img, res.ai.word);
             if (!locatedArRect.empty()) {
                 WordBackdropStyle bg = analyzeWordBackdrop(img, locatedArRect);
                 WordHighlightAnchor anc; anc.enableContentWatch = false;
@@ -245,55 +249,55 @@ void runMultilingualChecks(QaAppContext& ctx, Reporter& rep, const std::wstring&
                             locatedArRect.contains(arX, arY, 12, 12);
                 ctx.wordHighlight.saveCompositeOnImagePng(outDir + L"\\qa_27_fallback_arabic_highlight.png", img);
             }
-            ctx.popup.applyAiResult(34, ai, &de);
+            ctx.popup.applyAiResult(34, res.ai, res.hasCorrectedDict ? &res.finalDict : nullptr);
             ctx.popup.finishAnimationsNow();
             ctx.popup.saveCardSnapshotPng(outDir + L"\\qa_27_fallback_arabic_resolved.png", 0x181C26);
         }
-        bool resolvedOk = !healthy || (ai.ok && !ai.word.empty() && !ctx.popup.isVisionFallbackPending() && ctx.popup.displayedHeadword() == ai.word);
+        bool resolvedOk = !healthy || (res.ai.ok && !res.ai.word.empty() && !ctx.popup.isVisionFallbackPending() &&
+                                       ctx.popup.displayedHeadword() == res.ai.word);
         ctx.wordHighlight.hideImmediate();
         ctx.popup.hide();
-        rep.check("Unselected Arabic Vision Fallback + Loading Popup + Highlight UX", !hit.found && loadingShown && resolvedOk && hlUpdated,
-                  "ocrDeferred=" + std::to_string(!hit.found) + " ocrWord='" + hit.word + "'" +
+        rep.check("Unselected Arabic Vision Fallback + Loading Popup + Highlight UX", !res.hit.found && loadingShown && resolvedOk && hlUpdated,
+                  "ocrDeferred=" + std::to_string(!res.hit.found) + " ocrWord='" + res.hit.word + "'" +
                   " loadingShown=" + std::to_string(loadingShown) + " hlUpdated=" + std::to_string(hlUpdated) +
                   " rect=" + std::to_string(locatedArRect.width()) + "x" + std::to_string(locatedArRect.height()) +
-                  " aiWord='" + ai.word + "' tr='" + ai.translation.text + "'");
+                  " aiWord='" + res.ai.word + "' tr='" + res.ai.translation.text + "'");
     }
     // (f) Offline dict missing-phonetic gap-fill ('neuroplasticity' in ECDICT has no phonetic -> LLM fills IPA)
     //     + Chinese term missing from CC-CEDICT ('大模型' -> LLM fills tone-marked Pinyin & definition)
     if (healthy) {
-        CapturedImage img; OcrHit hit; AiExplainResult ai;
-        runLine(L"Adult brains retain remarkable neuroplasticity throughout life.",
-                L"Adult brains retain remarkable ", L"neuroplasticity", { "en" }, "Simplified Chinese", img, hit, ai);
-        DictEntry npDict = ctx.dictMgr.lookup("neuroplasticity");
-        bool offlineMissingPh = npDict.found && npDict.phonetic.empty();
+        CapturedImage img;
+        HoverLookupOutcome npRes = runLine(
+            L"Adult brains retain remarkable neuroplasticity throughout life.",
+            L"Adult brains retain remarkable ", L"neuroplasticity", { "en" }, "Simplified Chinese", img);
+        bool offlineMissingPh = npRes.initialDict.found && npRes.initialDict.phonetic.empty();
         AppConfig c = ctx.cfg; c.uiLanguage = "zh-Hans"; c.targetLanguage = "Simplified Chinese"; c.theme = "dark";
-        ctx.popup.showOffline(35, npDict, hit, img, c, true);
+        ctx.popup.showOffline(35, npRes.initialDict, npRes.hit, img, c, true);
         std::string beforePh = ctx.popup.displayedPhonetic();
-        ctx.popup.applyAiResult(35, ai);
+        ctx.popup.applyAiResult(35, npRes.ai, npRes.hasCorrectedDict ? &npRes.finalDict : nullptr);
         ctx.popup.finishAnimationsNow();
         std::string afterPh = ctx.popup.displayedPhonetic();
         ctx.popup.saveCardSnapshotPng(outDir + L"\\qa_45_gapfill_phonetic_dark.png", 0x181C26);
         ctx.popup.hide();
         rep.check("Offline ECDICT missing-phonetic gap-fill ('neuroplasticity')",
-                  ai.ok && (!offlineMissingPh || (beforePh.empty() && !afterPh.empty() && afterPh.front() == '/')),
+                  npRes.ai.ok && (!offlineMissingPh || (beforePh.empty() && !afterPh.empty() && afterPh.front() == '/')),
                   "before='" + beforePh + "' after='" + afterPh + "'");
 
-        CapturedImage zhImg; OcrHit zhHit; AiExplainResult zhAi;
-        runLine(L"\x8FD9\x4E2A\x5927\x6A21\x578B\x5728\x591A\x8BED\x8A00\x7406\x89E3\x4E0A\x8868\x73B0\x51FA\x8272\x3002",
-                L"\x8FD9\x4E2A", L"\x5927\x6A21\x578B", { "zh", "en" }, "English", zhImg, zhHit, zhAi);
-        DictEntry llmDict = ctx.dictMgr.lookup("\xE5\xA4\xA7\xE6\xA8\xA1\xE5\x9E\x8B");
-        if (!llmDict.found) llmDict.headword = llmDict.queriedWord = zhAi.word.empty() ? "\xE5\xA4\xA7\xE6\xA8\xA1\xE5\x9E\x8B" : zhAi.word;
+        CapturedImage zhImg;
+        HoverLookupOutcome zhRes = runLine(
+            L"\x8FD9\x4E2A\x5927\x6A21\x578B\x5728\x591A\x8BED\x8A00\x7406\x89E3\x4E0A\x8868\x73B0\x51FA\x8272\x3002",
+            L"\x8FD9\x4E2A", L"\x5927\x6A21\x578B", { "zh", "en" }, "English", zhImg);
         AppConfig cZh = ctx.cfg; cZh.uiLanguage = "en"; cZh.targetLanguage = "English"; cZh.theme = "light";
-        ctx.popup.showOffline(36, llmDict, zhHit, zhImg, cZh, true);
-        ctx.popup.applyAiResult(36, zhAi, &llmDict);
+        ctx.popup.showOffline(36, zhRes.initialDict, zhRes.hit, zhImg, cZh, true);
+        ctx.popup.applyAiResult(36, zhRes.ai, zhRes.hasCorrectedDict ? &zhRes.finalDict : nullptr);
         ctx.popup.finishAnimationsNow();
         std::string zhFillPh = ctx.popup.displayedPhonetic();
         ctx.popup.saveCardSnapshotPng(outDir + L"\\qa_46_gapfill_pinyin_light.png", 0xF1F3F7);
         ctx.popup.hide();
         rep.check("Missing-from-CEDICT Chinese word LLM Pinyin gap-fill ('\xE5\xA4\xA7\xE6\xA8\xA1\xE5\x9E\x8B')",
-                  zhAi.ok && !zhFillPh.empty() && zhFillPh.find_first_of("12345") == std::string::npos &&
+                  zhRes.ai.ok && !zhFillPh.empty() && zhFillPh.find_first_of("12345") == std::string::npos &&
                   zhFillPh.find('/') == std::string::npos,
-                  "word='" + zhAi.word + "' pinyin='" + zhFillPh + "'");
+                  "word='" + zhRes.ai.word + "' pinyin='" + zhFillPh + "'");
     }
 }
 
@@ -339,31 +343,32 @@ void runVisualContextAndPaperChecks(QaAppContext& ctx, Reporter& rep, const std:
         UpdateWindow(ctxWnd);
         pumpMessages(140);
 
-        CapturedImage img; OcrHit hit; AiExplainResult ai;
-        runCaptureOcrAi(ctx, 140 + sc.relX, 110 + sc.relY, { "en", "zh" }, "Simplified Chinese", healthy, img, hit, ai);
-        bool ocrOk = hit.found && toLowerAscii(hit.word) == sc.expectWord && !hit.hasSentenceContext;
-        bool aiNoSent = !healthy || (ai.ok && !ai.contextMeaning.empty() && !ai.hasSentence());
+        CapturedImage img;
+        HoverLookupOutcome res = runHoverLookupForQa(ctx, 140 + sc.relX, 110 + sc.relY,
+                                                     { "en", "zh" }, "Simplified Chinese", healthy, img);
+        bool ocrOk = res.hit.found && toLowerAscii(res.hit.word) == sc.expectWord && !res.hit.hasSentenceContext;
+        bool aiNoSent = !healthy || (res.ai.ok && !res.ai.contextMeaning.empty() && !res.ai.hasSentence());
         bool aiCtxOk = !healthy || sc.expectedMeaningSubstrs.empty();
         if (healthy && !sc.expectedMeaningSubstrs.empty()) {
             for (const char* sub : sc.expectedMeaningSubstrs) {
-                if (ai.contextMeaning.find(sub) != std::string::npos) { aiCtxOk = true; break; }
+                if (res.ai.contextMeaning.find(sub) != std::string::npos) { aiCtxOk = true; break; }
             }
         }
         bool popupNoSentBox = true;
-        if (healthy && ai.ok) {
+        if (healthy && res.ai.ok) {
             AppConfig c = ctx.cfg; c.uiLanguage = sc.uiLang; c.targetLanguage = "Simplified Chinese"; c.theme = sc.theme;
-            ctx.popup.showOffline(sc.reqId, ctx.dictMgr.lookup(hit.word), hit, img, c, true);
-            ctx.popup.applyAiResult(sc.reqId, ai);
+            ctx.popup.showOffline(sc.reqId, res.initialDict, res.hit, img, c, true);
+            ctx.popup.applyAiResult(sc.reqId, res.ai, res.hasCorrectedDict ? &res.finalDict : nullptr);
             ctx.popup.finishAnimationsNow();
             popupNoSentBox = !ctx.popup.hasSentenceBox() && ctx.popup.sentenceSpeakerRectDip().empty();
             ctx.popup.saveCardSnapshotPng(outDir + sc.pngName, sc.bgRgb);
             ctx.popup.hide();
         }
         rep.check(sc.checkName, ocrOk && aiNoSent && aiCtxOk && popupNoSentBox,
-                  "win='" + img.context.windowTitle + "' ocr='" + hit.word +
-                  "' hasSent=" + std::to_string(hit.hasSentenceContext) +
-                  " aiHasSent=" + std::to_string(ai.hasSentence()) +
-                  " noBox=" + std::to_string(popupNoSentBox) + " meaning='" + ai.contextMeaning + "'");
+                  "win='" + img.context.windowTitle + "' ocr='" + res.hit.word +
+                  "' hasSent=" + std::to_string(res.hit.hasSentenceContext) +
+                  " aiHasSent=" + std::to_string(res.ai.hasSentence()) +
+                  " noBox=" + std::to_string(popupNoSentBox) + " meaning='" + res.ai.contextMeaning + "'");
     }
 
     // (4) Word-order inversion highlight alignment regression
@@ -375,28 +380,28 @@ void runVisualContextAndPaperChecks(QaAppContext& ctx, Reporter& rep, const std:
             L"population of coactive synapses was discovered that was also associated with\r\n"
             L"tuft spikes and functionally selective for task-outcome.");
         auto [tx, ty] = paperWnd.measureWordCenter(2, L"tuft spikes and functionally selective for ", L"task-outcome");
-        CapturedImage pImg; OcrHit pHit; AiExplainResult pAi;
-        runCaptureOcrAi(ctx, tx, ty, { "en", "zh" }, "Simplified Chinese", true, pImg, pHit, pAi);
+        CapturedImage pImg;
+        HoverLookupOutcome pRes = runHoverLookupForQa(ctx, tx, ty, { "en", "zh" }, "Simplified Chinese", true, pImg);
 
         std::string hlStr;
-        if (!pAi.translation.highlights.empty()) {
-            const auto& sp = pAi.translation.highlights[0];
-            if (sp.start + sp.length <= pAi.translation.text.size()) hlStr = pAi.translation.text.substr(sp.start, sp.length);
+        if (!pRes.ai.translation.highlights.empty()) {
+            const auto& sp = pRes.ai.translation.highlights[0];
+            if (sp.start + sp.length <= pRes.ai.translation.text.size()) hlStr = pRes.ai.translation.text.substr(sp.start, sp.length);
         }
-        bool ocrTaskOk = pHit.found && toLowerAscii(pHit.word) == "task-outcome" && pHit.hasSentenceContext;
+        bool ocrTaskOk = pRes.hit.found && toLowerAscii(pRes.hit.word) == "task-outcome" && pRes.hit.hasSentenceContext;
         bool notWrongNeighbor = !hlStr.empty() && hlStr.find("\xE9\x80\x89\xE6\x8B\xA9") == std::string::npos;
         bool matchesTaskOutcome = hlStr.find("\xE4\xBB\xBB\xE5\x8A\xA1") != std::string::npos ||
                                   hlStr.find("\xE7\xBB\x93\xE6\x9E\x9C") != std::string::npos ||
                                   toLowerAscii(hlStr).find("task") != std::string::npos;
-        if (pAi.ok) {
+        if (pRes.ai.ok) {
             AppConfig c = ctx.cfg; c.uiLanguage = "zh-Hans"; c.targetLanguage = "Simplified Chinese"; c.theme = "light";
-            DictEntry de = ctx.dictMgr.lookup(pHit.word);
-            if (!de.found) de.headword = de.queriedWord = pHit.word;
-            snapshotPopup(ctx, 43, de, pHit, pImg, pAi, c, outDir + L"\\qa_43_highlight_task_outcome_light.png", 0xF1F3F7);
+            snapshotPopup(ctx, 43, pRes.initialDict, pRes.hit, pImg, pRes.ai, c,
+                          outDir + L"\\qa_43_highlight_task_outcome_light.png", 0xF1F3F7,
+                          pRes.hasCorrectedDict ? &pRes.finalDict : nullptr);
         }
         rep.check("Highlight alignment on word-order inversion ('selective for task-outcome')",
-                  ocrTaskOk && pAi.ok && notWrongNeighbor && matchesTaskOutcome,
-                  "ocr='" + pHit.word + "' hl='" + hlStr + "' tr='" + pAi.translation.text + "' meaning='" + pAi.contextMeaning + "'");
+                  ocrTaskOk && pRes.ai.ok && notWrongNeighbor && matchesTaskOutcome,
+                  "ocr='" + pRes.hit.word + "' hl='" + hlStr + "' tr='" + pRes.ai.translation.text + "' meaning='" + pRes.ai.contextMeaning + "'");
     }
 
     // (5) Scientific identifier OCR + full sentence translation regression
@@ -412,22 +417,20 @@ void runVisualContextAndPaperChecks(QaAppContext& ctx, Reporter& rep, const std:
         auto [gx, gy] = sciWnd.measureWordCenter(3, L"(n = 12 sessions) were only injected with ", L"iGluSnFR3");
         auto [ix, iy] = sciWnd.measureWordCenter(3, L"(n = 12 sessions) were only injected with iGluSnFR3 and were ", L"included");
 
-        CapturedImage sImg, incImg; OcrHit sHit, incHit; AiExplainResult sAi, dummyAi;
-        runCaptureOcrAi(ctx, ix, iy, { "en", "zh" }, "Simplified Chinese", false, incImg, incHit, dummyAi);
-        runCaptureOcrAi(ctx, gx, gy, { "en", "zh" }, "Simplified Chinese", healthy, sImg, sHit, sAi);
+        CapturedImage sImg, incImg;
+        HoverLookupOutcome incRes = runHoverLookupForQa(ctx, ix, iy, { "en", "zh" }, "Simplified Chinese", false, incImg);
+        HoverLookupOutcome sRes = runHoverLookupForQa(ctx, gx, gy, { "en", "zh" }, "Simplified Chinese", healthy, sImg);
 
-        bool ocrGluOk = sHit.found && sHit.word == "iGluSnFR3" && sHit.hasSentenceContext &&
-                        sHit.sentence.find("Two mice") != std::string::npos && sHit.sentence.find("analyses") != std::string::npos;
-        bool ocrIncOk = incHit.found && toLowerAscii(incHit.word) == "included" && incHit.hasSentenceContext &&
-                        incHit.sentence.find("iGluSnFR3") != std::string::npos;
-        bool aiFullSentOk = !healthy || (sAi.ok && sAi.hasSentence() && !sAi.sentence.text.empty() && !sAi.translation.text.empty());
+        bool ocrGluOk = sRes.hit.found && sRes.hit.word == "iGluSnFR3" && sRes.hit.hasSentenceContext &&
+                        sRes.hit.sentence.find("Two mice") != std::string::npos && sRes.hit.sentence.find("analyses") != std::string::npos;
+        bool ocrIncOk = incRes.hit.found && toLowerAscii(incRes.hit.word) == "included" && incRes.hit.hasSentenceContext &&
+                        incRes.hit.sentence.find("iGluSnFR3") != std::string::npos;
+        bool aiFullSentOk = !healthy || (sRes.ai.ok && sRes.ai.hasSentence() && !sRes.ai.sentence.text.empty() && !sRes.ai.translation.text.empty());
         bool popupHasBox = true;
-        if (healthy && sAi.ok) {
+        if (healthy && sRes.ai.ok) {
             AppConfig c = ctx.cfg; c.uiLanguage = "zh-Hans"; c.targetLanguage = "Simplified Chinese"; c.theme = "light";
-            DictEntry de = ctx.dictMgr.lookup(sHit.word);
-            if (!de.found) de.headword = de.queriedWord = sHit.word;
-            ctx.popup.showOffline(44, de, sHit, sImg, c, true);
-            ctx.popup.applyAiResult(44, sAi);
+            ctx.popup.showOffline(44, sRes.initialDict, sRes.hit, sImg, c, true);
+            ctx.popup.applyAiResult(44, sRes.ai, sRes.hasCorrectedDict ? &sRes.finalDict : nullptr);
             ctx.popup.finishAnimationsNow();
             popupHasBox = ctx.popup.hasSentenceBox();
             ctx.popup.saveCardSnapshotPng(outDir + L"\\qa_44_scientific_iglusnfr3_light.png", 0xF1F3F7);
@@ -435,13 +438,13 @@ void runVisualContextAndPaperChecks(QaAppContext& ctx, Reporter& rep, const std:
         }
         rep.check("Scientific identifier OCR + full sentence translation ('iGluSnFR3' & 'included')",
                   ocrGluOk && ocrIncOk && aiFullSentOk && popupHasBox,
-                  "ocrGlu='" + sHit.word + "' sentCtx=" + std::to_string(sHit.hasSentenceContext) +
-                  " ocrInc='" + incHit.word + "' incSentCtx=" + std::to_string(incHit.hasSentenceContext) +
-                  " aiWord='" + sAi.word + "' hasSent=" + std::to_string(sAi.hasSentence()) +
-                  " box=" + std::to_string(popupHasBox) + " tr='" + sAi.translation.text + "'");
+                  "ocrGlu='" + sRes.hit.word + "' sentCtx=" + std::to_string(sRes.hit.hasSentenceContext) +
+                  " ocrInc='" + incRes.hit.word + "' incSentCtx=" + std::to_string(incRes.hit.hasSentenceContext) +
+                  " aiWord='" + sRes.ai.word + "' hasSent=" + std::to_string(sRes.ai.hasSentence()) +
+                  " box=" + std::to_string(popupHasBox) + " tr='" + sRes.ai.translation.text + "'");
     }
 
-    // (6) Small 14px CJK chat bubble OCR + Vision look-alike recovery ('闻' vs '闫' in '不想闻汽车臭味')
+    // (6) Small 14px CJK chat bubble OCR + real-pipeline look-alike recovery ('闻' vs '闫' in '不想闻汽车臭味')
     {
         TextWindow chatWnd;
         TextWindowSpec cs{ 180, 160, 760, 220, 40, 44, 40, 36, RGB(243, 243, 243), RGB(25, 25, 25), 14, L"Microsoft YaHei UI", L"\x5FAE\x4FE1" };
@@ -450,17 +453,16 @@ void runVisualContextAndPaperChecks(QaAppContext& ctx, Reporter& rep, const std:
             L"\x5730\x94C1\x4E0A\x4E86");
         auto [wx, wy] = chatWnd.measureWordCenter(0, L"\x4E0D\x60F3", L"\x95FB");
 
-        CapturedImage cImg; OcrHit cHit; AiExplainResult cAi;
-        runCaptureOcrAi(ctx, wx, wy, { "en", "ja", "zh" }, "Simplified Chinese", false, cImg, cHit, cAi);
-        const bool ocrWenOk = cHit.found && cHit.word.find("\xE9\x97\xBB") != std::string::npos &&
-                              cHit.word.find("\xE9\x97\xAB") == std::string::npos && cHit.hasSentenceContext;
+        CapturedImage cImg;
+        HoverLookupOutcome cRes = runHoverLookupForQa(ctx, wx, wy, { "en", "ja", "zh" }, "Simplified Chinese", false, cImg);
+        const bool ocrWenOk = cRes.hit.found && cRes.hit.word.find("\xE9\x97\xBB") != std::string::npos &&
+                              cRes.hit.word.find("\xE9\x97\xAB") == std::string::npos && cRes.hit.hasSentenceContext;
 
-        // Also verify live Vision overcomes a deliberately poisoned look-alike OCR hint ('闫' -> '闻')
-        // even under VisualScene downscaling, using the magnified close-up strip!
+        // Verify the real hover pipeline recovers '闻' when OCR produces a poisoned look-alike hint ('闫')
         bool visionRecoveredOk = !healthy;
         std::string poisonedAiWord, poisonedMeaning;
         if (healthy && cImg.valid()) {
-            OcrHit poisoned = cHit;
+            OcrHit poisoned = cRes.hit;
             poisoned.found = true;
             poisoned.word = "\xE9\x97\xAB"; // '闫'
             poisoned.rawToken = "\xE9\x97\xAB";
@@ -469,30 +471,22 @@ void runVisualContextAndPaperChecks(QaAppContext& ctx, Reporter& rep, const std:
             poisoned.sentence = "\xE4\xB8\x8D\xE6\x83\xB3\xE9\x97\xAB\xE6\xB1\xBD\xE8\xBD\xA6\xE5\x91\xB3";
             poisoned.nearbyUiTexts = { poisoned.sentence, "\xE5\x9C\xB0\xE9\x93\x81\xE4\xB8\x8A\xE4\xBA\x86" };
 
-            std::vector<uint8_t> jpg;
-            bool encOk = ScreenCapture::encodeRoiWithCursorMarkerJpeg(
-                cImg, jpg, 800, 85, nullptr, VlmCropMode::VisualScene, 560);
-            if (encOk) {
-                AppConfig c = ctx.cfg;
-                c.sourceLanguages = { "en", "ja", "zh" };
-                c.targetLanguage = "Simplified Chinese";
-                DictEntry yanDict = ctx.dictMgr.lookup("\xE9\x97\xAB");
-                AiExplainResult fixAi = AiClient::explainAndTranslate(c, poisoned, jpg, nullptr, &cImg.context, &yanDict);
-                poisonedAiWord = fixAi.word;
-                poisonedMeaning = fixAi.contextMeaning;
-                visionRecoveredOk = fixAi.ok &&
-                    fixAi.word.find("\xE9\x97\xBB") != std::string::npos &&
-                    fixAi.word.find("\xE9\x97\xAB") == std::string::npos;
-            }
+            HoverLookupOutcome fixRes = runHoverLookupOnHitForQa(
+                ctx, cImg, poisoned, { "en", "ja", "zh" }, "Simplified Chinese", true);
+            poisonedAiWord = fixRes.ai.word;
+            poisonedMeaning = fixRes.ai.contextMeaning;
+            visionRecoveredOk = fixRes.ai.ok &&
+                fixRes.ai.word.find("\xE9\x97\xBB") != std::string::npos &&
+                fixRes.ai.word.find("\xE9\x97\xAB") == std::string::npos;
         }
         rep.check("Small 14px CJK chat OCR ('\xE9\x97\xBB') & Vision look-alike recovery ('\xE9\x97\xAB' -> '\xE9\x97\xBB')",
                   ocrWenOk && visionRecoveredOk,
-                  "ocr='" + cHit.word + "' sentCtx=" + std::to_string(cHit.hasSentenceContext) +
+                  "ocr='" + cRes.hit.word + "' sentCtx=" + std::to_string(cRes.hit.hasSentenceContext) +
                   " poisonedAiWord='" + poisonedAiWord + "' meaning='" + poisonedMeaning + "'");
     }
 
     // (7) Stylized outlined rare CJK video subtitles ('熥 艮 薅 皴 苶' / '《庄子·齐物论》 苶然疲役')
-    //     Verifies local pixel-stroke DEF/HOG matcher + 3-zone unoccluded VLM recovers '苶' (NOT '茶'/'荼') & '薅'!
+    //     Verifies real hover pipeline (local pixel-stroke matcher + 3-zone unoccluded VLM + verifier) recovers '苶' & '薅'!
     {
         for (int wait = 0; wait < 80 && !ctx.cjkGlyphMatcher.isReady(); ++wait) pumpMessages(100);
         SetWindowTextW(ctxWnd, L"\x201C\x4E1C\x5317\x5492\x8BED\x201D\x5230\x5E95\x662F\x5565\xFF1F_bilibili - Google Chrome");
@@ -501,32 +495,29 @@ void runVisualContextAndPaperChecks(QaAppContext& ctx, Reporter& rep, const std:
         InvalidateRect(ctxWnd, nullptr, TRUE); UpdateWindow(ctxWnd); pumpMessages(200);
 
         CapturedImage nieImg, haoImg;
-        OcrHit nieHit, haoHit;
-        AiExplainResult nieAi, haoAi;
-        runCaptureOcrAi(ctx, 140 + 404, 110 + 114, { "en", "ja", "zh" }, "Simplified Chinese", healthy, nieImg, nieHit, nieAi, true);
-        runCaptureOcrAi(ctx, 140 + 260, 110 + 114, { "en", "ja", "zh" }, "Simplified Chinese", false, haoImg, haoHit, haoAi, true);
+        HoverLookupOutcome nieRes = runHoverLookupForQa(ctx, 140 + 404, 110 + 114, { "en", "ja", "zh" }, "Simplified Chinese", healthy, nieImg);
+        (void)runHoverLookupForQa(ctx, 140 + 260, 110 + 114, { "en", "ja", "zh" }, "Simplified Chinese", false, haoImg);
 
         CjkGlyphMatch nieMatch = ctx.cjkGlyphMatcher.matchAtCursor(nieImg);
         CjkGlyphMatch haoMatch = ctx.cjkGlyphMatcher.matchAtCursor(haoImg);
         const bool matcherOk = ctx.cjkGlyphMatcher.isReady() &&
                                nieMatch.valid && nieMatch.isStrong && nieMatch.topCharUtf8 == "\xE8\x8B\xB6" &&
                                haoMatch.valid && haoMatch.isStrong && haoMatch.topCharUtf8 == "\xE8\x96\x85";
-        const bool visionNieOk = !healthy || (nieAi.ok &&
-                                              nieAi.word.find("\xE8\x8B\xB6") != std::string::npos &&
-                                              nieAi.word.find("\xE8\x8C\xB6") == std::string::npos &&
-                                              nieAi.word.find("\xE8\x8D\xBC") == std::string::npos);
-        if (healthy && nieAi.ok) {
+        const bool visionNieOk = !healthy || (nieRes.ai.ok &&
+                                              nieRes.ai.word.find("\xE8\x8B\xB6") != std::string::npos &&
+                                              nieRes.ai.word.find("\xE8\x8C\xB6") == std::string::npos &&
+                                              nieRes.ai.word.find("\xE8\x8D\xBC") == std::string::npos);
+        if (healthy && nieRes.ai.ok) {
             AppConfig c = ctx.cfg; c.uiLanguage = "zh-Hans"; c.targetLanguage = "Simplified Chinese"; c.theme = "light";
-            DictEntry de = ctx.dictMgr.lookup(nieAi.word);
-            if (!de.found) de.headword = de.queriedWord = nieAi.word;
-            snapshotPopup(ctx, 47, de, nieHit, nieImg, nieAi, c, outDir + L"\\qa_47_outlined_rare_cjk_nie_light.png", 0xCEC2AF);
+            snapshotPopup(ctx, 47, nieRes.hasCorrectedDict ? nieRes.finalDict : nieRes.initialDict,
+                          nieRes.hit, nieImg, nieRes.ai, c, outDir + L"\\qa_47_outlined_rare_cjk_nie_light.png", 0xCEC2AF);
         }
         rep.check("Stylized outlined rare CJK video subtitles ('\xE8\x8B\xB6' vs '\xE8\x8C\xB6'/'\xE8\x8D\xBC' & '\xE8\x96\x85')",
                   matcherOk && visionNieOk,
                   "ready=" + std::to_string(ctx.cjkGlyphMatcher.isReady()) +
                   " nieMatch='" + nieMatch.topCharUtf8 + "'(" + std::to_string(static_cast<int>(nieMatch.topScore * 100)) + "%)" +
                   " haoMatch='" + haoMatch.topCharUtf8 + "'(" + std::to_string(static_cast<int>(haoMatch.topScore * 100)) + "%)" +
-                  " aiWord='" + nieAi.word + "' meaning='" + nieAi.contextMeaning + "'");
+                  " aiWord='" + nieRes.ai.word + "' meaning='" + nieRes.ai.contextMeaning + "'");
     }
 
     // (8) Text-only noisy OCR sentence boundary cleanup + complete per-word correspondence (e.g. X/Twitter post)
@@ -550,26 +541,14 @@ void runVisualContextAndPaperChecks(QaAppContext& ctx, Reporter& rep, const std:
         noisyHit.wordOffsetInSentence = noisyHit.sentence.find("Confucianism");
         noisyHit.wordLenInSentence = std::string("Confucianism").size();
 
-        ScreenContext xCtx;
-        xCtx.surfaceKind = "window";
-        xCtx.windowTitle = "Home / X - Google Chrome";
-        xCtx.processName = "chrome.exe";
+        CapturedImage textOnlyImg;
+        textOnlyImg.context.surfaceKind = "window";
+        textOnlyImg.context.windowTitle = "Home / X - Google Chrome";
+        textOnlyImg.context.processName = "chrome.exe";
 
-        AppConfig c = ctx.cfg;
-        c.sourceLanguages = { "en", "ja", "zh" };
-        c.targetLanguage = "Simplified Chinese";
-        DictEntry confDict = ctx.dictMgr.lookup("Confucianism");
-
-        const std::vector<uint8_t> noImg;
-        AiExplainResult cleanAi = AiClient::explainAndTranslate(c, noisyHit, noImg, nullptr, &xCtx, &confDict);
-        if (cleanAi.ok && !cleanAi.hasLlmAlignments && !cleanAi.sentence.text.empty() && !cleanAi.translation.text.empty()) {
-            std::vector<WordAlignment> refinedAlign;
-            if (AiClient::alignSentencePair(c, cleanAi.sentence, cleanAi.translation, refinedAlign,
-                                            nullptr) && !refinedAlign.empty()) {
-                cleanAi.alignments = std::move(refinedAlign);
-                backfillTranslationHighlightFromAlignments(cleanAi.sentence, cleanAi.translation, cleanAi.alignments);
-            }
-        }
+        HoverLookupOutcome cleanRes = runHoverLookupOnHitForQa(
+            ctx, textOnlyImg, noisyHit, { "en", "ja", "zh" }, "Simplified Chinese", true);
+        const AiExplainResult& cleanAi = cleanRes.ai;
         const std::string& cs = cleanAi.sentence.text;
         const std::string& ct = cleanAi.translation.text;
         const bool trimmedNoise =
@@ -691,10 +670,15 @@ void runVisualContextAndPaperChecks(QaAppContext& ctx, Reporter& rep, const std:
         typoHit.wordOffsetInSentence = typoHit.sentence.find("Juestic");
         typoHit.wordLenInSentence = std::string("Juestic").size();
 
-        ScreenContext zhCtx;
-        zhCtx.surfaceKind = "window";
-        zhCtx.windowTitle = "Discussion - Google Chrome";
-        zhCtx.processName = "chrome.exe";
+        CapturedImage dummyImg;
+        dummyImg.dpi = 96;
+        dummyImg.cursorX = 320;
+        dummyImg.cursorY = 240;
+        dummyImg.monitorRect = { 0, 0, 1920, 1080 };
+        dummyImg.workRect = { 0, 0, 1920, 1040 };
+        dummyImg.context.surfaceKind = "window";
+        dummyImg.context.windowTitle = "Discussion - Google Chrome";
+        dummyImg.context.processName = "chrome.exe";
 
         AppConfig c = ctx.cfg;
         c.uiLanguage = "zh-Hans";
@@ -702,27 +686,12 @@ void runVisualContextAndPaperChecks(QaAppContext& ctx, Reporter& rep, const std:
         c.targetLanguage = "Simplified Chinese";
         c.theme = "dark";
 
-        DictEntry missDict = ctx.dictMgr.lookup("Juestic");
-        if (!missDict.found) {
-            missDict.headword = "Juestic";
-            missDict.queriedWord = "Juestic";
-        }
+        HoverLookupOutcome typoRes = runHoverLookupOnHitForQa(
+            ctx, dummyImg, typoHit, { "en", "zh" }, "Simplified Chinese", true);
+        const AiExplainResult& typoAi = typoRes.ai;
 
-        const std::vector<uint8_t> noImg;
-        AiExplainResult typoAi = AiClient::explainAndTranslate(c, typoHit, noImg, nullptr, &zhCtx, &missDict);
-        TypoResolutionResult typoRes = resolveSpellingTypoCorrection(
-            typoHit.word, &missDict, typoAi, c.targetLanguage,
-            [&](const std::string& w) { return ctx.dictMgr.lookup(w); }, false);
-        const bool typoValid = typoRes.applied;
-
-        CapturedImage dummyImg;
-        dummyImg.dpi = 96;
-        dummyImg.cursorX = 320;
-        dummyImg.cursorY = 240;
-        dummyImg.monitorRect = { 0, 0, 1920, 1080 };
-        dummyImg.workRect = { 0, 0, 1920, 1040 };
-        ctx.popup.showOffline(48, missDict, typoHit, dummyImg, c, true);
-        ctx.popup.applyAiResult(48, typoAi, typoValid ? &typoRes.correctedDict : nullptr);
+        ctx.popup.showOffline(48, typoRes.initialDict, typoHit, dummyImg, c, true);
+        ctx.popup.applyAiResult(48, typoAi, typoRes.hasCorrectedDict ? &typoRes.finalDict : nullptr);
         ctx.popup.finishAnimationsNow();
         const bool hasTypoChip = ctx.popup.hasVisibleTypoChip();
         const std::string shownHw = ctx.popup.displayedHeadword();
@@ -734,7 +703,7 @@ void runVisualContextAndPaperChecks(QaAppContext& ctx, Reporter& rep, const std:
                                      typoAi.translation.text.empty() &&
                                      typoAi.alignments.empty();
         rep.check("High-confidence spelling typo fix ('Juestic' -> 'justice') + same-language no-translation",
-                  !missDict.found && typoAi.ok && typoValid &&
+                  !typoRes.initialDict.found && typoAi.ok && typoRes.typoApplied &&
                   toLowerAscii(typoAi.word) == "justice" &&
                   hasTypoChip && toLowerAscii(shownHw) == "justice" && shownTypoOrig == "Juestic" &&
                   sameLangOmitted,
@@ -744,15 +713,16 @@ void runVisualContextAndPaperChecks(QaAppContext& ctx, Reporter& rep, const std:
                   " align=" + std::to_string(typoAi.alignments.size()));
     }
 
-    // (10) Korean VisionFallback with local VLM: valid Korean word + full sentence + translation, ZERO false typo!
+    // (10) Korean VisionFallback: valid Korean word + full sentence + translation, ZERO false typo!
     if (healthy) {
         TextWindow koWnd;
         TextWindowSpec ks{ 180, 160, 820, 200, 40, 48, 40, 40, RGB(248, 250, 252), RGB(22, 24, 28), 24, L"Malgun Gothic", L"Korean News - Chrome" };
         koWnd.create(ctx.hInst, ks,
             L"\xD2B8\xB7FC\xD504 \xB300\xD1B5\xB839\xC740 \xC624\xB298 \xAE30\xC790\xD68C\xACAC\xC5D0\xC11C \xC9C0\xAE08 \xC0C1\xD669\xC744 \xC124\xBA85\xD588\xB2E4.");
         auto [kx, ky] = koWnd.measureWordCenter(0, L"", L"\xD2B8\xB7FC\xD504");
-        CapturedImage koImg; OcrHit koHit; AiExplainResult koAi;
-        runCaptureOcrAi(ctx, kx, ky, { "en", "ja", "zh" }, "Simplified Chinese", true, koImg, koHit, koAi, true);
+        CapturedImage koImg;
+        HoverLookupOutcome koRes = runHoverLookupForQa(ctx, kx, ky, { "en", "ja", "zh" }, "Simplified Chinese", true, koImg);
+        const AiExplainResult& koAi = koRes.ai;
         const bool noFalseTypo = koAi.typoOf.empty() &&
             koAi.contextMeaning.find("\xE6\x8B\xBC\xE5\x86\x99\xE9\x94\x99\xE8\xAF\xAF") == std::string::npos &&
             toLowerAscii(koAi.contextMeaning).find("typo") == std::string::npos;
@@ -785,37 +755,23 @@ LiveSamples runOcrAndVisionQa(QaAppContext& ctx, Reporter& rep, const std::wstri
 
         auto [targetX, targetY] = sampleWnd.measureWordCenter(1, L"", L"ubiquitous");
         CapturedImage liveImg;
-        bool capOk = ctx.capture.captureAroundCursor(targetX, targetY, liveImg);
-        rep.check("Live ScreenCapture after invalidate()", capOk && liveImg.valid(),
-                  std::to_string(liveImg.width) + "x" + std::to_string(liveImg.height));
+        HoverLookupOutcome liveRes = runHoverLookupForQa(
+            ctx, targetX, targetY, ctx.cfg.sourceLanguages, ctx.cfg.targetLanguage, healthy, liveImg);
+        const OcrHit& liveOcr = liveRes.hit;
+        const DictEntry& liveDict = liveRes.initialDict;
 
-        OcrHit liveOcr = ctx.ocr.recognizeAtCursor(liveImg, [&ctx](const std::string& w) { return ctx.dictMgr.lookup(w).found; });
+        rep.check("Live ScreenCapture after invalidate()", liveImg.valid(),
+                  std::to_string(liveImg.width) + "x" + std::to_string(liveImg.height));
         rep.check("Live WinRT OCR word & sentence", liveOcr.found && toLowerAscii(liveOcr.word) == "ubiquitous",
                   "word='" + liveOcr.word + "' (" + std::to_string(static_cast<int>(liveOcr.elapsedMs)) + "ms)");
-
-        std::vector<uint8_t> roiJpeg;
-        const VlmCropMode liveCropMode = liveOcr.hasSentenceContext ? VlmCropMode::ProseParagraph : VlmCropMode::VisualScene;
-        bool jpgOk = ScreenCapture::encodeRoiWithCursorMarkerJpeg(
-            liveImg, roiJpeg, 1152, 85,
-            (liveCropMode == VlmCropMode::ProseParagraph && !liveOcr.paragraphRect.empty()) ? &liveOcr.paragraphRect : nullptr,
-            liveCropMode, 720);
-        DictEntry liveDict = ctx.dictMgr.lookup(liveOcr.word);
 
         samples.img = liveImg;
         samples.img.bgra.clear();
         samples.ocr = liveOcr;
         samples.dict = liveDict;
 
-        if (healthy && jpgOk) {
-            AiExplainResult liveAi = AiClient::explainAndTranslate(ctx.cfg, liveOcr, roiJpeg, nullptr, &liveImg.context);
-            if (liveAi.ok && !liveAi.hasLlmAlignments && !liveAi.sentence.text.empty() && !liveAi.translation.text.empty()) {
-                std::vector<WordAlignment> refinedAlign;
-                if (AiClient::alignSentencePair(ctx.cfg, liveAi.sentence, liveAi.translation, refinedAlign,
-                                                nullptr) && !refinedAlign.empty()) {
-                    liveAi.alignments = std::move(refinedAlign);
-                    backfillTranslationHighlightFromAlignments(liveAi.sentence, liveAi.translation, liveAi.alignments);
-                }
-            }
+        if (healthy && liveImg.valid()) {
+            const AiExplainResult& liveAi = liveRes.ai;
             samples.ai = liveAi;
             std::string alignPreview;
             for (size_t aiIdx = 0; aiIdx < liveAi.alignments.size(); ++aiIdx) {
@@ -825,15 +781,22 @@ LiveSamples runOcrAndVisionQa(QaAppContext& ctx, Reporter& rep, const std::wstri
                 alignPreview += liveAi.sentence.text.substr(a.sourceSpans[0].start, a.sourceSpans[0].length) +
                                 "->" + liveAi.translation.text.substr(a.translationSpans[0].start, a.translationSpans[0].length);
             }
-            rep.check("Live Qwen3-VL-4B Vision + Highlighted Translation",
-                      liveAi.ok && !liveAi.translation.text.empty() && !liveAi.translation.highlights.empty() &&
-                      liveAi.alignments.size() >= 5,
-                      std::to_string(static_cast<int>(liveAi.elapsedMs)) + "ms | hl=" +
+            const bool fullWrappedSent =
+                liveAi.sentence.text.find("In modern cloud computing") != std::string::npos &&
+                liveAi.sentence.text.find("ubiquitous") != std::string::npos &&
+                liveAi.sentence.text.find("cities") != std::string::npos &&
+                liveAi.sentence.text.find("Engineers") == std::string::npos;
+            rep.check("Live Hover Lookup + Highlighted Translation & Alignments",
+                      liveAi.ok && fullWrappedSent && !liveAi.translation.text.empty() &&
+                      !liveAi.translation.highlights.empty() && liveAi.alignments.size() >= 5,
+                      std::to_string(static_cast<int>(liveAi.elapsedMs)) + "ms | smart=" +
+                      std::to_string(liveRes.usedSmartPipeline) + " vis=" + std::to_string(liveRes.usedVision) +
+                      " | sent='" + liveAi.sentence.text + "' | hl=" +
                       std::to_string(liveAi.translation.highlights.size()) + " | align=" +
                       std::to_string(liveAi.alignments.size()) + " [" + alignPreview + "] | " + liveAi.translation.text);
             AppConfig darkCfg = ctx.cfg; darkCfg.theme = "dark";
             ctx.popup.showOffline(10, liveDict, liveOcr, liveImg, darkCfg, false);
-            ctx.popup.applyAiResult(10, liveAi);
+            ctx.popup.applyAiResult(10, liveAi, liveRes.hasCorrectedDict ? &liveRes.finalDict : nullptr);
             ctx.popup.finishAnimationsNow();
             ctx.popup.saveCardSnapshotPng(outDir + L"\\qa_7_live_e2e_popup.png", 0x181C26);
             ctx.popup.hide();

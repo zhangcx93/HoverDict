@@ -24,33 +24,22 @@ struct ScopedPoolCallbackEmit {
     std::unique_lock<std::mutex> lock;
     const CaptionTranslationPool* prevPool = nullptr;
     uint64_t prevRev = 0;
-
     ScopedPoolCallbackEmit(const CaptionTranslationPool* pool, std::mutex& mu, uint64_t rev)
         : prevPool(g_activeCbEmitPool), prevRev(g_activeCbEmitRev) {
-        if (g_activeCbEmitPool != pool) {
-            lock = std::unique_lock<std::mutex>(mu);
-        }
+        if (g_activeCbEmitPool != pool) lock = std::unique_lock<std::mutex>(mu);
         g_activeCbEmitPool = pool;
         g_activeCbEmitRev = rev;
     }
-    ~ScopedPoolCallbackEmit() {
-        g_activeCbEmitPool = prevPool;
-        g_activeCbEmitRev = prevRev;
-    }
+    ~ScopedPoolCallbackEmit() { g_activeCbEmitPool = prevPool; g_activeCbEmitRev = prevRev; }
 };
 
 bool isModelUnavailableError(const std::string& err) {
     const std::string lo = toLowerAscii(err);
-    if (lo.find("http 404") != std::string::npos ||
-        lo.find("model_not_found") != std::string::npos ||
-        lo.find("invalid model") != std::string::npos) {
-        return true;
-    }
+    if (lo.find("http 404") != std::string::npos || lo.find("model_not_found") != std::string::npos ||
+        lo.find("invalid model") != std::string::npos) return true;
     if (lo.find("model") == std::string::npos) return false;
-    return lo.find("not found") != std::string::npos ||
-           lo.find("not supported") != std::string::npos ||
-           lo.find("does not exist") != std::string::npos ||
-           lo.find("unknown model") != std::string::npos ||
+    return lo.find("not found") != std::string::npos || lo.find("not supported") != std::string::npos ||
+           lo.find("does not exist") != std::string::npos || lo.find("unknown model") != std::string::npos ||
            lo.find("unavailable") != std::string::npos;
 }
 
@@ -262,7 +251,7 @@ void CaptionTranslationPool::submit(CaptionTranslateJob job) {
             return;
         }
 
-        if (!job.isFinal && ai_detail::isLocalEndpointUrl(job.target.endpoint)) {
+        if (!job.isFinal && (job.target.isLocalServer || ai_detail::isLocalEndpointUrl(job.target.endpoint))) {
             size_t queuedFinals = 0;
             for (const auto& q : pending_) if (q.job.isFinal) ++queuedFinals;
             if (queuedFinals >= 2u) return;
@@ -381,7 +370,7 @@ bool CaptionTranslationPool::popNextJob(QueuedEntry& outEntry,
         for (size_t i = 0; i < pending_.size(); ++i) {
             const auto& cand = pending_[i];
             if (cand.job.sessionGen != activeSessionGen_ || cand.epoch != poolEpoch_) continue;
-            const bool isLocal = ai_detail::isLocalEndpointUrl(cand.job.target.endpoint);
+            const bool isLocal = cand.job.target.isLocalServer || ai_detail::isLocalEndpointUrl(cand.job.target.endpoint);
             if (isLocal && activeLocalCount_ >= 1) continue;
 
             // Ignore ALREADY-CANCELLED slots on cloud so a high-priority FINAL never stalls behind a slow dying speculative socket!
@@ -426,7 +415,7 @@ bool CaptionTranslationPool::popNextJob(QueuedEntry& outEntry,
                 outEntry.job.prevMergeSegId, normalizeCaptionCompareKey(outEntry.job.originalText),
                 effLang, slotModel, outCancel, outPromotedFinal
             });
-            if (ai_detail::isLocalEndpointUrl(outEntry.job.target.endpoint)) ++activeLocalCount_;
+            if (outEntry.job.target.isLocalServer || ai_detail::isLocalEndpointUrl(outEntry.job.target.endpoint)) ++activeLocalCount_;
             return true;
         }
 
@@ -445,7 +434,7 @@ void CaptionTranslationPool::workerMain() {
         std::shared_ptr<std::atomic<bool>> promotedFinal;
         if (!popNextJob(entry, cancel, promotedFinal)) break;
 
-        const bool isLocal = ai_detail::isLocalEndpointUrl(entry.job.target.endpoint);
+        const bool isLocal = entry.job.target.isLocalServer || ai_detail::isLocalEndpointUrl(entry.job.target.endpoint);
         const std::string targetLang = entry.job.target.targetLanguage.empty()
             ? "Simplified Chinese" : entry.job.target.targetLanguage;
         const std::string normKey = normalizeCaptionCompareKey(entry.job.originalText);
@@ -575,11 +564,9 @@ void CaptionTranslationPool::workerMain() {
             }
         }
 
-        if (!isGeminiDelta && !isLocalLines && captionTextAlreadyPureTargetLang(entry.job.originalText, targetLang)) {
+        if (entry.job.prevMergeSegId == 0 && captionTextAlreadyPureTargetLang(entry.job.originalText, targetLang)) {
             releaseAndEmit(false, {}, [&](bool effFinal) {
-                if (cbs.onFinished) {
-                    cbs.onFinished(entry.job.sessionGen, entry.job.segId, true, {}, effFinal, {});
-                }
+                if (cbs.onFinished) cbs.onFinished(entry.job.sessionGen, entry.job.segId, true, {}, effFinal, {});
             });
             continue;
         }
@@ -725,10 +712,16 @@ void CaptionTranslationPool::workerMain() {
             if (okCur) cbs.onPartial(entry.job.sessionGen, entry.job.segId, partialText, effFinal);
         };
 
-        auto isExactSourceEcho = [&](const std::string& src, const std::string& tr) {
-            if (src.empty() || tr.empty() || captionTextAlreadyPureTargetLang(src, destLang)) return false;
+        auto isVerbatimNormMatch = [](const std::string& src, const std::string& tr) {
+            if (src.empty() || tr.empty()) return false;
             const std::string ns = normalizeCaptionCompareKey(src);
-            return !ns.empty() && ns == normalizeCaptionCompareKey(tr);
+            return ns.size() >= 2u && ns == normalizeCaptionCompareKey(tr);
+        };
+        auto isStreamingVerbatimPrefix = [](const std::string& src, const std::string& partialTr) {
+            if (src.empty() || partialTr.empty()) return false;
+            const std::string ns = normalizeCaptionCompareKey(src);
+            const std::string np = normalizeCaptionCompareKey(partialTr);
+            return !np.empty() && ns.size() >= np.size() && ns.compare(0, np.size(), np) == 0;
         };
 
         auto runAttempt = [&]() -> ai_detail::ChatCallResponse {
@@ -749,7 +742,7 @@ void CaptionTranslationPool::workerMain() {
                         if (pOp == "append" && sentDraftInReq && !prevTransForDelta.empty()) {
                             lastEmitMs = now;
                             emitPartialChecked(prevTransForDelta + pTxt);
-                        } else if (pOp == "replace") {
+                        } else if (pOp == "replace" && !isStreamingVerbatimPrefix(entry.job.originalText, pTxt)) {
                             lastEmitMs = now;
                             emitPartialChecked(pTxt);
                         }
@@ -760,13 +753,13 @@ void CaptionTranslationPool::workerMain() {
                     if (acc.find('{') != std::string::npos) {
                         std::string pTxt;
                         if (tryExtractCaptionLocalLinesPartial(acc, entry.job.originalText, pTxt) &&
-                            !isExactSourceEcho(entry.job.originalText, pTxt)) {
+                            !isStreamingVerbatimPrefix(entry.job.originalText, pTxt)) {
                             lastEmitMs = now;
                             emitPartialChecked(pTxt);
                         }
                     } else if (!mightStillBeSameSentinelPrefix(acc) && !looksLikeUnparsedJsonOrProtocolLeak(acc)) {
                         const std::string clean = cleanTranslatedCaptionOutput(acc, /*streamingPartial=*/true);
-                        if (!clean.empty() && !isExactSourceEcho(entry.job.originalText, clean)) {
+                        if (!clean.empty() && !isStreamingVerbatimPrefix(entry.job.originalText, clean)) {
                             lastEmitMs = now;
                             emitPartialChecked(clean);
                         }
@@ -810,15 +803,31 @@ void CaptionTranslationPool::workerMain() {
         bool liveTailSameLang = false;
         bool didMergePrev = false;
 
+        auto foldVerbatimTargetEcho = [&](const std::string& src, std::string& tr, bool& outSame, bool& outSupp) {
+            if (tr.empty() || !isVerbatimNormMatch(src, tr)) return;
+            if (captionTextCanBeUnmarkedSameLanguage(src, destLang)) { tr.clear(); outSame = true; }
+            else if (isUntranslatedCaptionEcho(src, tr, destLang)) { tr.clear(); outSupp = true; }
+        };
+
         if (isGeminiDelta && resp.ok) {
             const bool reqIsFinal = entry.job.isFinal || promotedFinal->load(std::memory_order_acquire);
             CaptionLiveDeltaParsed delta;
             if (parseCaptionLiveDeltaJson(rawResult, delta, entry.job.originalText, entry.job.prevMergeOriginal, reqIsFinal)) {
+                for (auto& ln : delta.completed) {
+                    if (!ln.trans.empty() && isVerbatimNormMatch(ln.orig, ln.trans) &&
+                        captionTextCanBeUnmarkedSameLanguage(ln.orig, destLang)) {
+                        ln.trans.clear();
+                    }
+                }
                 if (!delta.completed.empty()) {
                     didMergePrev = delta.mergePrev && entry.job.prevMergeSegId != 0 && !entry.job.prevMergeOriginal.empty();
                     liveTailSameLang = (delta.liveOp == "already_target_lang");
                     finalTrans = (liveTailSameLang || delta.liveOp == "keep") ? std::string{} : trimAscii(delta.liveText);
-                    committedSplit = std::move(delta.completed);
+                    if (!didMergePrev && delta.completed.size() == 1u && delta.completed[0].trans.empty() && finalTrans.empty()) {
+                        isSameLang = true;
+                    } else {
+                        committedSplit = std::move(delta.completed);
+                    }
                 } else if (delta.mergePrev && delta.liveOp == "append" &&
                            entry.job.prevMergeSegId != 0 && !entry.job.prevMergeOriginal.empty() &&
                            !prevTransForDelta.empty()) {
@@ -843,11 +852,21 @@ void CaptionTranslationPool::workerMain() {
             } else if (!looksLikeUnparsedJsonOrProtocolLeak(rawResult)) {
                 finalTrans = cleanTranslatedCaptionOutput(rawResult, /*streamingPartial=*/false);
             }
+            if (committedSplit.empty()) foldVerbatimTargetEcho(entry.job.originalText, finalTrans, isSameLang, suppressedEcho);
         } else if (isLocalLines && resp.ok) {
             CaptionLocalLinesParsed loc;
             if (parseCaptionLocalLinesJson(rawResult, loc)) {
+                if (loc.lines.size() == 1u && !loc.mergePrev && !loc.lines[0].trans.empty() &&
+                    isVerbatimNormMatch(loc.lines[0].orig, loc.lines[0].trans) &&
+                    !captionTextCanBeUnmarkedSameLanguage(loc.lines[0].orig, destLang) &&
+                    isUntranslatedCaptionEcho(loc.lines[0].orig, loc.lines[0].trans, destLang)) {
+                    loc.lines.clear();
+                    suppressedEcho = true;
+                }
                 for (auto& ln : loc.lines) {
-                    if (!ln.trans.empty() && isExactSourceEcho(ln.orig, ln.trans)) {
+                    if (!ln.trans.empty() && isVerbatimNormMatch(ln.orig, ln.trans) &&
+                        (captionTextCanBeUnmarkedSameLanguage(ln.orig, destLang) ||
+                         isUntranslatedCaptionEcho(ln.orig, ln.trans, destLang))) {
                         ln.trans.clear();
                     }
                 }
@@ -878,7 +897,7 @@ void CaptionTranslationPool::workerMain() {
                         } else {
                             finalTrans = trimAscii(loc.lines.back().trans);
                             liveTailSameLang = finalTrans.empty() &&
-                                               captionTextAlreadyPureTargetLang(loc.lines.back().orig, destLang);
+                                               captionTextCanPlausiblyBeTargetLang(loc.lines.back().orig, destLang);
                             loc.lines.pop_back();
                             committedSplit = std::move(loc.lines);
                         }
@@ -888,13 +907,13 @@ void CaptionTranslationPool::workerMain() {
                         } else {
                             finalTrans = trimAscii(loc.lines.back().trans);
                             liveTailSameLang = finalTrans.empty() &&
-                                               captionTextAlreadyPureTargetLang(loc.lines.back().orig, destLang);
+                                               captionTextCanPlausiblyBeTargetLang(loc.lines.back().orig, destLang);
                             loc.lines.pop_back();
                             committedSplit = std::move(loc.lines);
                         }
                     } else {
                         finalTrans = trimAscii(loc.lines[0].trans);
-                        if (finalTrans.empty() && captionTextAlreadyPureTargetLang(loc.lines[0].orig, destLang)) {
+                        if (finalTrans.empty() && captionTextCanPlausiblyBeTargetLang(loc.lines[0].orig, destLang)) {
                             isSameLang = true;
                         }
                     }
@@ -903,6 +922,7 @@ void CaptionTranslationPool::workerMain() {
                 isSameLang = true;
             } else if (!looksLikeUnparsedJsonOrProtocolLeak(rawResult)) {
                 finalTrans = cleanTranslatedCaptionOutput(rawResult, /*streamingPartial=*/false);
+                foldVerbatimTargetEcho(entry.job.originalText, finalTrans, isSameLang, suppressedEcho);
             }
         } else {
             isSameLang = resp.ok && isSameLanguageCaptionSentinel(rawResult);
@@ -934,10 +954,16 @@ void CaptionTranslationPool::workerMain() {
                 rawResult = ai_detail::stripThinkBlocks(acc.empty() ? resp.assistantText : acc);
                 finalTrans = cleanTranslatedCaptionOutput(rawResult, /*streamingPartial=*/false);
                 if (!finalTrans.empty() && isUntranslatedCaptionEcho(entry.job.originalText, finalTrans, destLang)) {
-                    logWarn("LiveCaption [Translate] retry still echoed source language on seg=" +
-                            std::to_string(entry.job.segId) + " — suppressing untranslated echo");
-                    finalTrans.clear();
-                    suppressedEcho = true;
+                    if (isVerbatimNormMatch(entry.job.originalText, finalTrans) &&
+                        captionTextCanBeUnmarkedSameLanguage(entry.job.originalText, destLang)) {
+                        finalTrans.clear();
+                        isSameLang = true;
+                    } else {
+                        logWarn("LiveCaption [Translate] retry still echoed source language on seg=" +
+                                std::to_string(entry.job.segId) + " — suppressing untranslated echo");
+                        finalTrans.clear();
+                        suppressedEcho = true;
+                    }
                     resp.ok = true;
                     resp.error.clear();
                 }
