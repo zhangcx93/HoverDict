@@ -494,6 +494,7 @@ void CaptionContextAccumulator::workerLoop() {
             lastWindowProbeMs_ = nowDone;
             if (parsedOk) {
                 if (reason == RefreshReason::VisualWarmup || hasScreenshot) visualWarmupAttempted_ = true;
+                parsed.speechGrounded = !recentDialogue.empty();
                 CaptionSessionContext merged = mergeCaptionContextTurn(ctx_, parsed, hasScreenshot, hardWipePrior);
                 merged.revision = ctx_.revision + 1;
                 merged.updatedAtMs = nowDone;

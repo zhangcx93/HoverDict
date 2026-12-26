@@ -111,5 +111,11 @@ void snapshotPopup(QaAppContext& ctx,
 // OCR, capture, multilingual, VLM, word-highlight visual & content-loss QA suite (qa_ocr_vision.cpp).
 LiveSamples runOcrAndVisionQa(QaAppContext& ctx, Reporter& rep, const std::wstring& outDir, bool healthy);
 
+// Live 60-FPS focal-point continuity & real-world Gemini WebSocket + Stage-2 streaming QA (qa_caption_live.cpp).
+void runLiveCaptionStreamingAndFocusQa(QaAppContext& ctx,
+                                       Reporter& rep,
+                                       const std::wstring& outDir,
+                                       const AppConfig& baseDarkCfg);
+
 } // namespace qa
 } // namespace hoverdict

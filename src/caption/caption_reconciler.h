@@ -237,6 +237,8 @@ private:
     CaptionSegment* insertSegmentOrdered(CaptionSegment&& seg);
     bool isOpenTurnUnfinalizedSegment(uint64_t segId) const;
     bool isOpenTurnSegment(uint64_t segId) const;
+    std::string sliceOpenTurnUncommitted(const std::string& fullWithMerged) const;
+    void commitOpenTurnPrefixBytes(const std::string& fullWithMerged, size_t cutByte);
     bool rollbackOpenTurn(bool keepFirstSlot,
                           uint64_t nowMs,
                           bool emitCancelActions,
@@ -258,9 +260,11 @@ private:
     std::string openTurnRawText_;
     std::string openTurnPrevRawText_;
     uint64_t openTurnMergedPrevId_ = 0;
+    std::string openTurnMergedOrig_;
     std::string openTurnMergedPrefix_;
     std::string openTurnMergedPrevTrans_;
     bool openTurnMergedFromPrev_ = false;
+    std::string openTurnCommittedPrefix_;
     size_t openTurnCommittedNormCps_ = 0;
     std::string openTurnCommittedAnchor_;
     std::vector<uint64_t> openTurnCommittedSegIds_;
@@ -273,6 +277,9 @@ private:
 
 // Pure normalized alphanumeric cursor helpers for model-committed subtitle line advancement (zero punctuation heuristics).
 std::string buildCommittedTurnAnchor(const std::vector<CaptionCommittedLine>& newlyCommitted);
+size_t findUncommittedTurnTailByteOffset(const std::string& fullText,
+                                         size_t committedNormCps,
+                                         const std::string& committedAnchor = {});
 std::string sliceUncommittedTurnTail(const std::string& fullText,
                                      size_t committedNormCps,
                                      const std::string& committedAnchor = {});

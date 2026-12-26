@@ -257,6 +257,11 @@ size_t extractPeeledSplitStart(const std::string& prevShown, const std::string& 
 
 size_t consumePeeledForChild(std::string& peeled, const std::string& childText) {
     if (peeled.empty() || childText.empty()) return 0;
+    if (peeled.size() >= childText.size() &&
+        peeled.compare(peeled.size() - childText.size(), childText.size(), childText) == 0) {
+        peeled.clear();
+        return childText.size();
+    }
     const auto rev = matchNormalizedPrefix(childText, peeled);
     if (rev.matchedCps > 0 && rev.matchedCps == rev.totalCarriedCps) {
         const size_t nextStart = skipSplitSeparatorsUtf8(peeled, rev.candidateMatchedBytes);
@@ -300,10 +305,53 @@ void snapLineState(CaptionTextAnimator::LineState& line, const std::string& text
 
 void CaptionTextAnimator::clear() {
     anims_.clear();
+    transfers_.clear();
     latestTailSegId_ = latestOrigSegId_ = latestTransSegId_ = 0;
     latestTailStreaming_ = false;
     origCursor_ = FocusCursorState{};
     transCursor_ = FocusCursorState{};
+}
+
+void CaptionTextAnimator::recordTransfer(uint64_t fromSegId, uint64_t toSegId, bool isTranslation,
+                                         size_t fromSplitUtf8Byte, size_t carriedUtf8Bytes) {
+    if (fromSegId == 0 || toSegId == 0 || fromSegId == toSegId || carriedUtf8Bytes == 0) return;
+    SplitCarryTransfer fresh{};
+    fresh.fromSegId = fromSegId;
+    fresh.toSegId = toSegId;
+    fresh.isTranslation = isTranslation;
+    fresh.fromSplitUtf8Byte = fromSplitUtf8Byte;
+    fresh.carriedUtf8Bytes = carriedUtf8Bytes;
+    for (auto& tr : transfers_) {
+        if (tr.toSegId == toSegId && tr.isTranslation == isTranslation) { tr = fresh; return; }
+    }
+    if (transfers_.size() >= 8u) transfers_.erase(transfers_.begin());
+    transfers_.push_back(fresh);
+}
+
+const CaptionTextAnimator::SplitCarryTransfer* CaptionTextAnimator::findTransferForTarget(
+    uint64_t toSegId, bool isTranslation) const {
+    for (const auto& tr : transfers_) {
+        if (tr.toSegId == toSegId && tr.isTranslation == isTranslation &&
+            tr.originCaptured && tr.elapsedSec < tr.durationSec) return &tr;
+    }
+    return nullptr;
+}
+
+void CaptionTextAnimator::setCursorTarget(bool isTranslation, float xDip, float feedYDip, float heightDip,
+                                          bool snapImmediate, bool lockToActiveGlide) {
+    FocusCursorState& cur = isTranslation ? transCursor_ : origCursor_;
+    cur.targetX = xDip;
+    cur.targetFeedY = feedYDip;
+    cur.targetH = std::max(10.0f, heightDip);
+    cur.hasTargetPos = true;
+    const float dx = cur.targetX - cur.visualX, dy = cur.targetFeedY - cur.visualFeedY;
+    if (snapImmediate || !cur.hasVisualPos || cur.alpha <= 0.015f ||
+        (lockToActiveGlide && (dx * dx + dy * dy <= 135.0f * 135.0f))) {
+        cur.visualX = cur.targetX;
+        cur.visualFeedY = cur.targetFeedY;
+        cur.visualH = cur.targetH;
+        cur.hasVisualPos = true;
+    }
 }
 
 void CaptionTextAnimator::refreshCursorAnchors() {
@@ -321,7 +369,8 @@ void CaptionTextAnimator::refreshCursorAnchors() {
     transCursor_.activelyStreaming = (bestTransAnim != 0);
 }
 
-bool CaptionTextAnimator::advanceLine(LineState& st, float dtSec, bool isTranslation) {
+bool CaptionTextAnimator::advanceLine(LineState& st, float dtSec, bool isTranslation, bool* outRevisedInPlace) {
+    if (outRevisedInPlace) *outRevisedInPlace = false;
     if (st.target.empty()) {
         const bool hadShown = !st.shown.empty();
         st.shown.clear();
@@ -335,6 +384,7 @@ bool CaptionTextAnimator::advanceLine(LineState& st, float dtSec, bool isTransla
     // Calm single-frame in-place update whenever earlier text was revised or shortened:
     // never play mid-line backspace/pause sweeps that jitter horizontal layout and wrap lines.
     if (common < st.shown.size()) {
+        if (outRevisedInPlace && !st.shown.empty()) *outRevisedInPlace = true;
         const size_t shownClusters = countGraphemeClustersInRange(st.shown, 0, st.shown.size());
         const size_t targetClusters = countGraphemeClustersInRange(st.target, 0, st.target.size());
         if (targetClusters <= shownClusters + 2u) {
@@ -344,16 +394,9 @@ bool CaptionTextAnimator::advanceLine(LineState& st, float dtSec, bool isTransla
         }
         // Simultaneous early edit + new tail appended: replace the already-shown span cleanly
         // in one calm frame (snapped to a word boundary for spaced scripts), then reveal the new tail.
-        size_t snapEnd = std::max(common, advanceUtf8BytesByClusters(st.target, 0, shownClusters));
-        if (snapEnd < st.target.size() && !isUnspacedDominantUtf8(st.target)) {
-            while (snapEnd < st.target.size()) {
-                size_t probe = snapEnd;
-                const uint32_t cp = decodeUtf8Codepoint(st.target, probe);
-                if (isCaptionSpaceCp(cp) || isUnspacedScriptCp(cp)) break;
-                snapEnd = advanceOneGraphemeCluster(st.target, snapEnd);
-            }
-        }
-        st.shown.assign(st.target, 0, std::min(snapEnd, st.target.size()));
+        const size_t snapEnd = snapToSpacedWordEnd(
+            st.target, std::max(common, advanceUtf8BytesByClusters(st.target, 0, shownClusters)));
+        st.shown.assign(st.target, 0, snapEnd);
         st.budget = 0.0;
         return true;
     }
@@ -495,16 +538,18 @@ bool CaptionTextAnimator::syncFromSegments(const std::vector<CaptionSegment>& se
             if (!origShrank && !transShrank) continue;
 
             std::string peeledOrig;
+            size_t curSplitByteO = 0;
             if (origShrank) {
-                const size_t splitO = extractPeeledSplitStart(prevOrigShown, prevSeg.original);
-                if (splitO < prevOrigShown.size()) peeledOrig = trimAscii(prevOrigShown.substr(splitO));
+                curSplitByteO = extractPeeledSplitStart(prevOrigShown, prevSeg.original);
+                if (curSplitByteO < prevOrigShown.size()) peeledOrig = trimAscii(prevOrigShown.substr(curSplitByteO));
                 snapLineState(prevIt->second.orig, prevSeg.original);
                 immediateVisualChanged = true;
             }
             std::string peeledTrans;
+            size_t curSplitByteT = 0;
             if (transShrank) {
-                const size_t splitT = extractPeeledSplitStart(prevTransShown, prevSeg.translation);
-                if (splitT < prevTransShown.size()) peeledTrans = trimAscii(prevTransShown.substr(splitT));
+                curSplitByteT = extractPeeledSplitStart(prevTransShown, prevSeg.translation);
+                if (curSplitByteT < prevTransShown.size()) peeledTrans = trimAscii(prevTransShown.substr(curSplitByteT));
                 snapLineState(prevIt->second.trans, prevSeg.translation);
                 immediateVisualChanged = true;
             }
@@ -513,8 +558,18 @@ bool CaptionTextAnimator::syncFromSegments(const std::vector<CaptionSegment>& se
             for (size_t j = i + 1; j < segments.size() && (!peeledOrig.empty() || !peeledTrans.empty()); ++j) {
                 const CaptionSegment& childSeg = segments[j];
                 const bool childIsTail = (j + 1 == segments.size());
+                const size_t childSplitByteO = curSplitByteO;
+                const size_t childSplitByteT = curSplitByteT;
                 const size_t carriedOrigBytes = consumePeeledForChild(peeledOrig, childSeg.original);
                 const size_t carriedTransBytes = consumePeeledForChild(peeledTrans, childSeg.translation);
+                if (!peeledOrig.empty()) {
+                    const size_t nextO = prevOrigShown.find(peeledOrig, curSplitByteO);
+                    if (nextO != std::string::npos) curSplitByteO = nextO;
+                }
+                if (!peeledTrans.empty()) {
+                    const size_t nextT = prevTransShown.find(peeledTrans, curSplitByteT);
+                    if (nextT != std::string::npos) curSplitByteT = nextT;
+                }
                 if (carriedOrigBytes == 0 && carriedTransBytes == 0) continue;
 
                 const bool animOrig = (displayMode != CaptionDisplayMode::TranslationOnly) ||
@@ -541,6 +596,12 @@ bool CaptionTextAnimator::syncFromSegments(const std::vector<CaptionSegment>& se
                     };
                     extendReflow(existingChild->second.orig, childSeg.original, carriedOrigBytes, animOrig, anyOrigChanged);
                     extendReflow(existingChild->second.trans, childSeg.translation, carriedTransBytes, animTrans, anyTransChanged);
+                    if (animOrig && carriedOrigBytes > 0) {
+                        recordTransfer(prevSeg.id, childSeg.id, false, childSplitByteO, carriedOrigBytes);
+                    }
+                    if (animTrans && carriedTransBytes > 0) {
+                        recordTransfer(prevSeg.id, childSeg.id, true, childSplitByteT, carriedTransBytes);
+                    }
                     immediateVisualChanged = true;
                     continue;
                 }
@@ -562,6 +623,9 @@ bool CaptionTextAnimator::syncFromSegments(const std::vector<CaptionSegment>& se
                     advanceLine(childSa.orig, 0.0f, false);
                     anyOrigChanged = true;
                 }
+                if (animOrig && carriedOrigBytes > 0) {
+                    recordTransfer(prevSeg.id, childSeg.id, false, childSplitByteO, carriedOrigBytes);
+                }
 
                 if (!animTrans || (!childIsTail && !childSeg.streaming)) {
                     childSa.trans.shown = childSeg.translation;
@@ -571,6 +635,9 @@ bool CaptionTextAnimator::syncFromSegments(const std::vector<CaptionSegment>& se
                 } else if (!childSa.trans.target.empty()) {
                     advanceLine(childSa.trans, 0.0f, true);
                     anyTransChanged = true;
+                }
+                if (animTrans && carriedTransBytes > 0) {
+                    recordTransfer(prevSeg.id, childSeg.id, true, childSplitByteT, carriedTransBytes);
                 }
 
                 anims_.emplace(childSeg.id, std::move(childSa));
@@ -730,13 +797,24 @@ bool CaptionTextAnimator::syncFromSegments(const std::vector<CaptionSegment>& se
             ++it;
         }
     }
+    for (auto it = transfers_.begin(); it != transfers_.end(); ) {
+        if (snapImmediate || keepIds.find(it->toSegId) == keepIds.end()) {
+            it = transfers_.erase(it);
+        } else {
+            ++it;
+        }
+    }
 
     refreshCursorAnchors();
     if (snapImmediate) {
-        origCursor_.holdTimerSec = transCursor_.holdTimerSec = 0.0f;
-        origCursor_.alpha = origTrackLive() ? 1.0f : 0.0f;
-        transCursor_.alpha = transTrackLive() ? 1.0f : 0.0f;
-        origCursor_.lastDirtyAlpha = transCursor_.lastDirtyAlpha = -1.0f;
+        auto snapCur = [](FocusCursorState& c, bool live) {
+            c.holdTimerSec = c.correctPulse = 0.0f;
+            c.alpha = live ? 1.0f : 0.0f;
+            c.lastDirtyAlpha = -1.0f;
+            if (c.hasTargetPos) { c.visualX = c.targetX; c.visualFeedY = c.targetFeedY; c.visualH = c.targetH; c.hasVisualPos = true; }
+        };
+        snapCur(origCursor_, origTrackLive());
+        snapCur(transCursor_, transTrackLive());
         if (origCursor_.alpha != prevOrigCur.alpha || transCursor_.alpha != prevTransCur.alpha) {
             immediateVisualChanged = true;
         }
@@ -762,10 +840,15 @@ bool CaptionTextAnimator::syncFromSegments(const std::vector<CaptionSegment>& se
 bool CaptionTextAnimator::tick(float dtSec, bool sessionLiveUnpaused, bool* outVisualDirty, bool focusDimEnabled) {
     bool anyTextChanged = false;
     bool visualChanged = false;
+    bool origRevised = false;
+    bool transRevised = false;
     for (auto& kv : anims_) {
         auto& sa = kv.second;
-        if (advanceLine(sa.orig, dtSec, false)) anyTextChanged = true;
-        if (advanceLine(sa.trans, dtSec, true)) anyTextChanged = true;
+        bool lineOrigRev = false, lineTransRev = false;
+        if (advanceLine(sa.orig, dtSec, false, &lineOrigRev)) anyTextChanged = true;
+        if (advanceLine(sa.trans, dtSec, true, &lineTransRev)) anyTextChanged = true;
+        if (lineOrigRev && (sa.isTail || kv.first == latestOrigSegId_)) origRevised = true;
+        if (lineTransRev && (sa.isTail || kv.first == latestTransSegId_)) transRevised = true;
         const float targetFocus = sa.isTail ? 1.0f : 0.0f;
         if (!focusDimEnabled) {
             sa.focus = targetFocus;
@@ -781,6 +864,18 @@ bool CaptionTextAnimator::tick(float dtSec, bool sessionLiveUnpaused, bool* outV
         }
     }
     if (anyTextChanged) visualChanged = true;
+
+    if (!transfers_.empty()) {
+        visualChanged = true;
+        for (auto it = transfers_.begin(); it != transfers_.end(); ) {
+            it->elapsedSec += dtSec;
+            if (it->elapsedSec >= it->durationSec) it = transfers_.erase(it);
+            else ++it;
+        }
+    }
+
+    if (origRevised) origCursor_.correctPulse = 1.0f;
+    if (transRevised) transCursor_.correctPulse = 1.0f;
 
     const FocusCursorState prevOrigCur = origCursor_;
     const FocusCursorState prevTransCur = transCursor_;
@@ -799,6 +894,51 @@ bool CaptionTextAnimator::tick(float dtSec, bool sessionLiveUnpaused, bool* outV
             if (std::fabs(targetAlpha - cur.alpha) <= 0.008f) cur.alpha = targetAlpha;
         } else {
             cur.alpha = targetAlpha;
+        }
+
+        if (cur.correctPulse > 0.0f) {
+            const float prevPulse = cur.correctPulse;
+            cur.correctPulse = std::max(0.0f, cur.correctPulse - dtSec * 3.6f);
+            if (cur.correctPulse <= 0.01f) cur.correctPulse = 0.0f;
+            if (cur.alpha > 0.01f && (std::fabs(cur.correctPulse - prevPulse) >= 0.01f ||
+                                      (prevPulse > 0.0f && cur.correctPulse == 0.0f))) {
+                visualChanged = true;
+            }
+        }
+
+        if (cur.alpha <= 0.001f && targetAlpha <= 0.001f) {
+            cur.hasVisualPos = cur.hasTargetPos = false;
+            cur.correctPulse = 0.0f;
+        } else if (cur.hasTargetPos) {
+            if (!cur.hasVisualPos || cur.alpha <= 0.015f) {
+                cur.visualX = cur.targetX;
+                cur.visualFeedY = cur.targetFeedY;
+                cur.visualH = cur.targetH;
+                cur.hasVisualPos = true;
+            } else {
+                const float prevX = cur.visualX;
+                const float prevY = cur.visualFeedY;
+                const float effDt = std::min(dtSec, 0.024f);
+                const float k = 1.0f - std::exp(-20.0f * effDt);
+                float stepX = (cur.targetX - cur.visualX) * k;
+                float stepY = (cur.targetFeedY - cur.visualFeedY) * k;
+                const float stepLen = std::hypot(stepX, stepY);
+                const float maxStep = std::max(18.0f, 4200.0f * effDt);
+                if (stepLen > maxStep && stepLen > 1e-4f) {
+                    const float scale = maxStep / stepLen;
+                    stepX *= scale;
+                    stepY *= scale;
+                }
+                cur.visualX += stepX;
+                cur.visualFeedY += stepY;
+                cur.visualH += (cur.targetH - cur.visualH) * k;
+                if (std::fabs(cur.targetX - cur.visualX) <= 0.25f) cur.visualX = cur.targetX;
+                if (std::fabs(cur.targetFeedY - cur.visualFeedY) <= 0.25f) cur.visualFeedY = cur.targetFeedY;
+                if (std::fabs(cur.targetH - cur.visualH) <= 0.12f) cur.visualH = cur.targetH;
+                if (std::fabs(cur.visualX - prevX) >= 0.05f || std::fabs(cur.visualFeedY - prevY) >= 0.05f) {
+                    visualChanged = true;
+                }
+            }
         }
 
         if (cur.lastDirtyAlpha < 0.0f) cur.lastDirtyAlpha = prev.alpha;
@@ -820,6 +960,7 @@ bool CaptionTextAnimator::tick(float dtSec, bool sessionLiveUnpaused, bool* outV
 }
 
 bool CaptionTextAnimator::hasActiveVisualTransition(bool focusDimEnabled) const {
+    if (!transfers_.empty()) return true;
     if (!focusDimEnabled) return false;
     for (const auto& kv : anims_) {
         if (std::fabs((kv.second.isTail ? 1.0f : 0.0f) - kv.second.focus) > 0.01f) return true;
@@ -836,13 +977,22 @@ bool CaptionTextAnimator::hasActiveTyping() const {
 
 bool CaptionTextAnimator::needsContinuousVSync(bool sessionLiveUnpaused, bool focusDimEnabled) const {
     if (hasActiveVisualTransition(focusDimEnabled) || hasActiveTyping()) return true;
-    auto cursorFading = [&](const FocusCursorState& cur, bool trackLive) {
+    auto cursorActive = [&](const FocusCursorState& cur, bool trackLive) {
         const float targetAlpha = (sessionLiveUnpaused && cur.segId != 0 &&
                                    (cur.activelyStreaming || trackLive || cur.holdTimerSec > 0.0f)) ? 1.0f : 0.0f;
-        return std::fabs(targetAlpha - cur.alpha) > 0.008f;
+        if (std::fabs(targetAlpha - cur.alpha) > 0.008f) return true;
+        if (cur.alpha > 0.015f) {
+            if (cur.correctPulse > 0.01f) return true;
+            if (cur.hasVisualPos && cur.hasTargetPos &&
+                (std::fabs(cur.targetX - cur.visualX) > 0.25f ||
+                 std::fabs(cur.targetFeedY - cur.visualFeedY) > 0.25f)) {
+                return true;
+            }
+        }
+        return false;
     };
-    return cursorFading(origCursor_, origTrackLive()) ||
-           cursorFading(transCursor_, transTrackLive());
+    return cursorActive(origCursor_, origTrackLive()) ||
+           cursorActive(transCursor_, transTrackLive());
 }
 
 bool CaptionTextAnimator::hasPendingCursorHold(bool sessionLiveUnpaused) const {

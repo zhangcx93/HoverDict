@@ -248,12 +248,12 @@ void RealtimeCaptionSession::runLoop() {
             if (!targetManualVad && isGeminiRealtimeKind(cfg_.kind) && !sendQueue_.empty() &&
                 sendQueue_.front().kind == OutboundItem::Kind::AudioPcm16k && sendQueue_.front().isAudible) {
                 sendQueue_.push_front(OutboundItem{
-                    OutboundItem::Kind::AudioPcm16k, std::vector<int16_t>(kChunkSamples100Ms, 0), {}, false, 0.0f });
+                    OutboundItem::Kind::AudioPcm16k, std::vector<int16_t>(kChunkSamples100Ms, 0), {}, false, false });
             }
         }
         {
             std::lock_guard<std::mutex> alk(audioMu_);
-            if (targetManualVad) activeChunksSinceCommit_ = bgmDipChunks_ = 0;
+            if (targetManualVad) { activeChunksSinceCommit_ = bgmDipChunks_ = 0; recentTurnTail_.clear(); }
             if (!hasQueuedAudible && streamAwake_ && silentChunksSinceVoice_ >= 3u) {
                 streamAwake_ = false;
                 silentChunksSinceVoice_ = activeChunksSinceCommit_ = bgmDipChunks_ = 0;
@@ -596,22 +596,23 @@ void RealtimeCaptionSession::runLoop() {
             bool needReconnect = peerClosed, needIdleSleep = false, wantManualFailoverPrewarm = false;
 
             // Guarded continuous-BGM deaf-Auto-VAD failover & wedged-turn watchdog:
-            // - Any >= 600ms quiet gap (`rawRms < 0.0030f`, ~-50 dBFS) proves there is NO continuous masking BGM,
-            //   resetting deaf-Auto-VAD counters so intermittent non-speech sounds (sighs, breathing, SFX) never
-            //   poke `audioStreamEnd` or switch into `[manual-vad]`.
-            // - Sustained uninterrupted BGM + foreground audio (>= 10.5s cold / >= 16s post-VAD) where server
-            //   Auto-VAD stays completely silent fails over cleanly to `[manual-vad]` and replays opening audio.
+            // - >= 600ms of true non-audible quiet (`!item.isAudible`) resets deaf-Auto-VAD counters so intermittent
+            //   room clicks/sighs never poke `audioStreamEnd` or switch into `[manual-vad]`.
+            // - Continuous BGM + voiced commentary (>= 3.6s cold / >= 5.4s post-VAD) where server Auto-VAD stays
+            //   deaf fails over cleanly to `[manual-vad]` and replays 5.6s of opening audio so zero speech is lost.
             if (!needReconnect && isGeminiRealtimeKind(cfg_.kind)) {
                 const bool isAutoDed = !activeManualActivity && (wireMode == GeminiLiveWireMode::DedicatedTranscribe);
                 const bool coldZeroText = isAutoDed && (seenTranscriptSeq == 0);
                 const uint64_t effStallMs = activeManualActivity ? std::max<uint64_t>(stallWatchdogMs * 3ULL, 30000ULL)
-                    : ((!customStallCfg && isAutoDed && !coldZeroText) ? 16000ULL : stallWatchdogMs);
-                const uint64_t effPokeMs = (effStallMs * 2ULL) / 3ULL;
-                const uint64_t postVadStallMs = (!customStallCfg && isAutoDed) ? 16000ULL : (stallWatchdogMs * 2ULL);
+                    : ((!customStallCfg && isAutoDed) ? (coldZeroText ? 3600ULL : 5400ULL) : stallWatchdogMs);
+                const uint64_t effPokeMs = activeManualActivity ? ((effStallMs * 2ULL) / 3ULL)
+                    : ((!customStallCfg && isAutoDed) ? (coldZeroText ? 2000ULL : 3400ULL) : stallPokeMs);
+                const uint64_t postVadStallMs = (!customStallCfg && isAutoDed)
+                    ? (coldZeroText ? 3600ULL : 5400ULL) : (stallWatchdogMs * 2ULL);
                 const uint64_t postVadPokeMs = (postVadStallMs * 2ULL) / 3ULL;
                 const uint64_t textBlindLimitMs = coldZeroText
-                    ? (customStallCfg ? (stallWatchdogMs * 2ULL) : 10500ULL) : (postVadStallMs + 600ULL);
-                const uint64_t textBlindPokeMs = (textBlindLimitMs * 2ULL) / 3ULL;
+                    ? (customStallCfg ? (stallWatchdogMs * 2ULL) : 3600ULL) : (postVadStallMs + 600ULL);
+                const uint64_t textBlindPokeMs  = (!customStallCfg && coldZeroText) ? 2000ULL : postVadPokeMs;
                 const bool wantPoke = (activeAudioSinceServerRxMs >= effPokeMs) ||
                                       (!activeManualActivity && quietPostVadAudioMs >= postVadPokeMs) ||
                                       (isAutoDed && audibleSinceTranscriptMs >= textBlindPokeMs);
@@ -681,7 +682,8 @@ void RealtimeCaptionSession::runLoop() {
 
                 auto shouldRevertManualToAutoVad = [&]() -> bool {
                     if (!activeManualActivity) return false;
-                    if (manualEmptyTurnStreak_.load(std::memory_order_acquire) >= 2u) return true;
+                    if (manualEmptyTurnStreak_.load(std::memory_order_acquire) >= 2u &&
+                        !hearingSpeech_.load(std::memory_order_acquire)) return true;
                     std::lock_guard<std::mutex> alk(audioMu_);
                     return !streamAwake_ && silentChunksSinceVoice_ >= 15u && noiseFloorRms_ < 0.0025f;
                 };
@@ -936,7 +938,7 @@ void RealtimeCaptionSession::runLoop() {
                     isGeminiRealtimeKind(cfg_.kind)) {
                     const bool inOpenServerTurn = serverInActivity_.load(std::memory_order_acquire) ||
                                                   hasActiveUnfinalizedTurn(wireMode);
-                    if (!inOpenServerTurn && item.rawRms < 0.0030f) {
+                    if (!inOpenServerTurn && !item.isAudible) {
                         if (++autoVadQuietGapChunks >= 6u) {
                             activeAudioSinceServerRxMs = quietPostVadAudioMs = audibleSinceTranscriptMs = 0;
                             stallPokeSent = false;
@@ -947,13 +949,12 @@ void RealtimeCaptionSession::runLoop() {
                     }
                     if (!uncommittedReplayBuf.empty() || item.isAudible) {
                         uncommittedReplayBuf.push_back(OutboundItem{
-                            OutboundItem::Kind::AudioPcm16k, item.pcm, {}, item.isAudible, item.rawRms
+                            OutboundItem::Kind::AudioPcm16k, item.pcm, {}, item.isAudible, item.hasVoice
                         });
                         while (uncommittedReplayBuf.size() > kMaxAutoVadReplayChunks) uncommittedReplayBuf.pop_front();
                     }
                 }
-                const float fgMinRms = customStallCfg ? 0.0030f : 0.0045f;
-                if (item.isAudible && (activeManualActivity || item.rawRms >= fgMinRms)) {
+                if (item.isAudible && (activeManualActivity || item.hasVoice)) {
                     const bool serverQuietBetweenTurns = !activeManualActivity &&
                         (wireMode == GeminiLiveWireMode::DedicatedTranscribe) &&
                         sawServerVadEvent_.load(std::memory_order_acquire) &&

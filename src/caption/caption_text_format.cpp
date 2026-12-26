@@ -336,7 +336,7 @@ std::string buildGeminiHeliumDeltaSystemPrompt(const std::string& destLang, cons
     std::string prompt = "Live subtitle segmenter & translator to " + destLang + ". Output ONLY tagged lines (no markdown, no JSON, no extra text):\n"
         "Optional line 1: P (ONLY if <prev> was cut mid-clause AND Current speech directly completes that exact sentence; first O:/T: MUST cover ALL of <prev>+completing clause; omit P otherwise and NEVER repeat <prev>).\n"
         "On status=live:\n"
-        "- No split: output ONE line: A:<exact new suffix to append after Already-on-screen> (preferred when extending cleanly), R:<full live translation>, K (keep Already-on-screen), or S (already " + destLang + ").\n"
+        "- No split: output ONE line: A:<exact new suffix to append after Already-on-screen> (preferred when extending cleanly), R:<full live translation; if Already on screen is accurate at the start, keep its opening wording verbatim and revise only where grammar/meaning requires>, K (keep Already-on-screen), or S (already " + destLang + ").\n"
         "- Split (when a leading sentence/dialogue turn finished and more speech follows; never commit incomplete clauses/comma fragments): repeating O:<exact verbatim source> + T:<translation or S> pairs, then R:<remaining tail translation> (or S).\n"
         "On status=final:\n"
         "- Already " + destLang + ": S\n"

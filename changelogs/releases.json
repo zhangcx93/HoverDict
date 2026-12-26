@@ -2,6 +2,77 @@
   "schema_version": 1,
   "releases": [
     {
+      "version": "1.6.1",
+      "date": "2026-12-26",
+      "highlights": {
+        "en": [
+          "Restored smooth Live Caption animations and 2D eye-focal-point continuity on Windows and macOS: eliminated 1-frame upward scroll jumps on line wraps and row splits, restored and generalized 2D peeled-word split glides across both Original and Translation tracks, added velocity-bounded 2D focus-cursor tracking across wraps, splits, and merge_prev folds with a subtle warm-amber pulse on calm in-place revisions, and improved Gemini Helium live R: prefix stability",
+          "Decoupled Live Caption transcription from Stage-2 translation latency and hardened vocabulary grounding: anchored live splits onto concrete Stage-1 UTF-8 byte prefixes with mid-word boundary protection so live ASR streams uninterrupted during splits, retracted empty non-speech turns cleanly, and gated Stage-1 customVocabulary on dialogue-grounded context while keeping screenshot-only warmup in Stage-2 <scene>",
+          "Fixed Live Caption speech pickup on quiet streams and continuous background music/SFX: combined adaptive speech gain leveling (AdaptiveSpeechLeveler16k) with voiced-BGM audioStreamEnd nudges, prosody-aware manual-VAD failover with uncommitted PCM replay, and 20k-token session windows to prevent Auto-VAD deafness during gameplay and live broadcasts"
+        ],
+        "zh-Hans": [
+          "恢复并升级 Windows 与 macOS 实时字幕的平滑动画与二维视觉焦点连续性：消除自动换行与断句新增行时的单帧向上跳变滚动，恢复并扩展原文与译文双轨断句剥离二维平滑过渡动画，为原文/译文焦点光标加入带人眼追随速度上限的二维平滑轨迹（覆盖换行回车、断句下移与 merge_prev 折返合并）及原地修订时的柔和暖琥珀色脉冲提示，并提升 Gemini Helium 实时 R: 译文前缀稳定性",
+          "彻底解耦实时字幕转写与二阶段翻译延迟并收紧词汇锚定：将实时断句直接锚定至一阶段精确 UTF-8 字节前缀并加入词中边界保护，确保断句期间语音转写零阻塞持续流式输出；干净撤回空白非语音回合，并将一阶段 customVocabulary 严格限定于已有对话依据的上下文（纯截图预热仅保留在二阶段 <scene>）",
+          "修复低音量直播/游戏与持续背景音乐（BGM）/音效下的实时字幕拾音问题：结合自适应人声增益均衡（AdaptiveSpeechLeveler16k）、带人声 BGM 的 audioStreamEnd 唤醒、感知韵律停顿的手动 VAD 自动接管与未提交 PCM 音频回放，以及 20k Token 会话窗口，防止实况游戏与直播中出现 Auto-VAD 失聪漏字"
+        ],
+        "zh-Hant": [
+          "恢復並升級 Windows 與 macOS 即時字幕的平滑動畫與二維視覺焦點連續性：消除自動換行與斷句新增行時的單幀向上跳變捲動，恢復並擴展原文與譯文雙軌斷句剝離二維平滑過渡動畫，為原文／譯文焦點游標加入具人眼追隨速度上限的二維平滑軌跡（涵蓋換行回車、斷句下移與 merge_prev 折返合併）及原地修訂時的柔和暖琥珀色脈衝提示，並提升 Gemini Helium 即時 R: 譯文前綴穩定性",
+          "徹底解耦即時字幕轉寫與第二階段翻譯延遲並強化詞彙錨定：將即時斷句直接錨定至第一階段精確 UTF-8 位元組前綴並加入詞中邊界保護，確保斷句期間語音轉寫零阻塞持續串流輸出；乾淨撤回空白非語音回合，並將第一階段 customVocabulary 嚴格限定於具對話依據的上下文（純截圖預熱僅保留在第二階段 <scene>）",
+          "修復低音量直播／遊戲與持續背景音樂（BGM）／音效下的即時字幕拾音問題：結合自適應人聲增益均衡（AdaptiveSpeechLeveler16k）、具人聲 BGM 的 audioStreamEnd 喚醒、感知韻律停頓的手動 VAD 自動接管與未提交 PCM 音訊回放，以及 20k Token 工作階段視窗，防止實況遊戲與直播中發生 Auto-VAD 失聰漏字"
+        ],
+        "tr": [
+          "Windows ve macOS'ta akıcı Canlı Altyazı animasyonları ve 2B göz odak noktası sürekliliği geri getirildi ve geliştirildi: satır kaydırma ve bölmelerde tek karelik yukarı sıçramalar giderildi, hem Orijinal hem Çeviri satırları için 2B bölünen kelime kayma animasyonu geri getirildi, satır sonu dönüşleri, bölmeler ve merge_prev birleştirmeleri boyunca hız sınırlı 2B odak imleci takibi ile yerinde düzeltmelerde sıcak kehribar darbe efekti eklendi ve Gemini Helium canlı R: önek kararlılığı artırıldı",
+          "Canlı Altyazı konuşma tanıma akışı 2. aşama çeviri gecikmesinden ayrıştırıldı ve sözlük temellendirmesi güçlendirildi: canlı bölmeler kelime ortası sınır korumasıyla 1. aşama UTF-8 bayt öneklerine sabitlenerek ASR akışının kesintisiz sürmesi sağlandı, boş konuşma dışı turlar temizce geri çekildi ve 1. aşama customVocabulary yalnızca diyalog temelli bağlamla sınırlandırıldı",
+          "Düşük sesli yayınlarda ve kesintisiz arka plan müziği/ses efektlerinde (BGM/SFX) Canlı Altyazı ses yakalama düzeltildi: oyun ve canlı yayınlarda Auto-VAD sağırlığını önlemek için uyarlanabilir ses seviyeleyici (AdaptiveSpeechLeveler16k), konuşmalı BGM audioStreamEnd dürtmeleri, prozodi duyarlı manuel VAD devralma ve gönderilmemiş PCM yeniden oynatma ile 20 bin belirteçlik oturum penceresi birleştirildi"
+        ],
+        "ja": [
+          "Windows / macOS のライブ字幕における滑らかなアニメーションと 2D 視線フォーカス連続性を復元・強化しました。折り返しや行分割時の 1 フレーム上方向ジャンプを解消し、原文・翻訳の両トラックで分割テキストの 2D グライドアニメーションを復元。さらに改行・行分割・merge_prev 統合を滑らかに追従する速度制限付き 2D フォーカスカーソルとインプレース修正時の穏やかなアンバーパルスを追加し、Gemini Helium のライブ R: 先頭表現の安定性を向上させました",
+          "ライブ字幕の文字起こしを第 2 段階翻訳の遅延から完全分離し、語彙グラウンディングを厳格化しました。単語境界保護付きの第 1 段階 UTF-8 バイトプレフィックスでライブ分割を固定して分割中も ASR ストリームを無停止に保ち、空の非音声ターンをクリーンに撤回し、第 1 段階 customVocabulary を発話実績のある文脈のみに限定しました（スクリーンショットのみのウォームアップは第 2 段階 <scene> に保持）",
+          "小音量の配信・ゲームや連続 BGM / 効果音環境でのライブ字幕の音声認識を改善しました。適応型音声レベラー（AdaptiveSpeechLeveler16k）と音声重畳 BGM 時の audioStreamEnd ナッジ、韻律ポーズ検知による手動 VAD フェイルオーバーと未確定 PCM リプレイ、および 20k トークンセッションウィンドウを組み合わせ、ゲーム実況や配信での Auto-VAD 無反応を防ぎます"
+        ],
+        "ko": [
+          "Windows 및 macOS에서 실시간 자막의 부드러운 애니메이션과 2D 시선 초점 연속성을 복원 및 업그레이드했습니다. 줄 바꿈 및 문장 분할 시 발생하던 1프레임 상단 점프를 제거하고, 원문과 번역 양쪽 트랙 모두에서 분할된 단어의 2D 글라이드 애니메이션을 복원했으며, 줄 바꿈·분할·merge_prev 병합 전반에서 시선 추적 속도에 맞춘 2D 포커스 커서 이동과 제자리 교정 시 은은한 앰버 펄스 효과를 추가하고 Gemini Helium 라이브 R: 접두어 안정성을 높였습니다",
+          "실시간 자막 음성 인식을 2단계 번역 지연으로부터 완전히 분리하고 어휘 그라운딩을 강화했습니다. 단어 중간 잘림 방지와 함께 1단계 UTF-8 바이트 접두어에 실시간 분할을 고정하여 분할 중에도 ASR 스트림이 멈추지 않도록 했으며, 비어 있는 비음성 턴을 깔끔하게 철회하고 1단계 customVocabulary를 실제 대화가 확인된 문맥으로만 제한했습니다",
+          "낮은 볼륨의 방송/게임 및 연속 배경음악(BGM)·효과음 환경에서의 실시간 자막 음성 인식을 수정했습니다. 적응형 음성 레벨러(AdaptiveSpeechLeveler16k), 음성 혼합 BGM 시 audioStreamEnd 신호, 운율 휴지 기반 수동 VAD 자동 전환 및 미커밋 PCM 리플레이, 20k 토큰 세션 윈도우를 결합하여 게임 플레이 및 라이브 방송 중 Auto-VAD 먹통 현상을 방지합니다"
+        ],
+        "es": [
+          "Se restauraron y mejoraron las animaciones fluidas y la continuidad bidimensional del punto focal visual en Subtítulos en vivo para Windows y macOS: se eliminaron los saltos verticales de 1 fotograma al ajustar o dividir líneas, se restauró y generalizó el deslizamiento 2D de palabras separadas tanto en la pista Original como en la de Traducción, se añadió seguimiento 2D del cursor de enfoque con velocidad acotada en saltos de línea, divisiones y fusiones merge_prev junto con un sutil pulso ámbar en correcciones en el sitio, y se mejoró la estabilidad del prefijo inicial en actualizaciones R: en vivo de Gemini Helium",
+          "Se desacopló la transcripción en vivo de la latencia de traducción de Fase 2 y se reforzó el anclaje de vocabulario: las divisiones en vivo se anclan a prefijos exactos de bytes UTF-8 de Fase 1 con protección de límites de palabra para que el flujo ASR nunca se detenga, se retraen limpiamente los turnos vacíos sin voz y customVocabulary de Fase 1 se activa solo cuando existe diálogo confirmado",
+          "Se corrigió la captación de voz en transmisiones de bajo volumen y con música de fondo o efectos continuos (BGM/SFX): se combinó la nivelación adaptativa de voz (AdaptiveSpeechLeveler16k) con impulsos audioStreamEnd bajo BGM con voz, conmutación automática a VAD manual sensible a pausas prosódicas con reproducción PCM pendiente y ventanas de sesión de 20k tokens para evitar bloqueos de Auto-VAD en videojuegos y directos"
+        ],
+        "fr": [
+          "Restauration et amélioration des animations fluides et de la continuité 2D du point focal visuel des Sous-titres en direct sur Windows et macOS : suppression des sauts verticaux d'une image lors des retours à la ligne et découpages, restauration du glissement 2D des mots détachés sur les pistes Original et Traduction, suivi 2D à vitesse bornée du curseur de focus lors des retours chariot, coupures et fusions merge_prev avec une discrète pulsation ambrée lors des révisions sur place, et meilleure stabilité du préfixe R: en direct sur Gemini Helium",
+          "Découplage complet entre la transcription en direct et la latence de traduction de Phase 2, et ancrage strict du vocabulaire : ancrage des découpages en direct sur des préfixes d'octets UTF-8 précis de Phase 1 avec protection des limites de mots pour un flux ASR sans interruption, retrait propre des tours vides non vocaux et activation de customVocabulary en Phase 1 uniquement en présence de dialogue avéré",
+          "Correction de la captation vocale sur les flux à faible volume et avec musique de fond ou effets sonores continus (BGM/SFX) : combinaison du nivellement adaptatif de la voix (AdaptiveSpeechLeveler16k), de relances audioStreamEnd sur BGM voisé, d'un basculement VAD manuel sensible à la prosodie avec relecture PCM non validée et d'une fenêtre de session de 20k jetons pour éviter toute surdité de l'Auto-VAD en jeu et en direct"
+        ],
+        "de": [
+          "Flüssige Live-Untertitel-Animationen und 2D-Blickfokus-Kontinuität unter Windows und macOS wiederhergestellt und ausgebaut: 1-Frame-Aufwärtssprünge bei Zeilenumbrüchen und Splits beseitigt, 2D-Gleitanimation abgetrennter Wörter für Original- und Übersetzungsspur wiederhergestellt, geschwindigkeitsbegrenzte 2D-Fokuscursor-Nachführung über Zeilenumbrüche, Splits und merge_prev-Faltungen samt dezentem bernsteinfarbenem Impuls bei In-Place-Korrekturen ergänzt sowie die R:-Präfixstabilität von Gemini Helium im Live-Betrieb verbessert",
+          "Live-Transkription vollständig von der Stage-2-Übersetzungslatenz entkoppelt und Vokabular-Verankerung gehärtet: Live-Splits auf exakte Stage-1-UTF-8-Byte-Präfixe mit Wortgrenzenschutz verankert, leere Nicht-Sprach-Turns sauber zurückgezogen und Stage-1-customVocabulary strikt auf dialoggestützten Kontext begrenzt",
+          "Spracherfassung bei leisen Streams sowie durchgehender Hintergrundmusik und Soundeffekten (BGM/SFX) korrigiert: adaptive Sprachpegelanpassung (AdaptiveSpeechLeveler16k), audioStreamEnd-Impulse bei Stimm-BGM, prosodiebewusstes Manuell-VAD-Failover mit PCM-Replay und 20k-Token-Sitzungsfenster verhindern Auto-VAD-Taubheit in Spielen und Livestreams"
+        ],
+        "ru": [
+          "Восстановлены и улучшены плавные анимации и 2D-непрерывность зрительного фокуса в Живых субтитрах на Windows и macOS: устранены однокадровые скачки прокрутки вверх при переносе и разбиении строк, возвращено и расширено на обе дорожки (оригинал и перевод) 2D-скольжение отделяемых слов, добавлено ограниченное по скорости 2D-слежение фокус-курсора при переносах, разбиениях и слияниях merge_prev с мягким янтарным импульсом при правках на месте, а также повышена стабильность начала строки в живых обновлениях R: у Gemini Helium",
+          "Потоковая транскрипция полностью отвязана от задержек перевода 2-го этапа, а привязка словаря усилена: живые разбиения фиксируются по точным байтовым префиксам UTF-8 1-го этапа с защитой границ слов без пауз в ASR, пустые неречевые реплики чисто отзываются, а customVocabulary 1-го этапа включается только при наличии подтверждённых реплик диалога",
+          "Исправлено распознавание тихой речи на фоне непрерывной музыки и звуковых эффектов (BGM/SFX): сочетание адаптивного выравнивания громкости речи (AdaptiveSpeechLeveler16k), импульсов audioStreamEnd при голосе поверх BGM, просодического переключения на ручной VAD с повтором неподтверждённого PCM и окна сессии в 20 тыс. токенов предотвращает «глухоту» Auto-VAD в играх и стримах"
+        ],
+        "ar": [
+          "استعادة وترقية الحركات السلسة واستمرارية نقطة التركيز البصري ثنائية الأبعاد في الترجمة الفورية على Windows وmacOS: إزالة القفزات الفورية للأعلى عند التفاف الأسطر وتقسيمها، واستعادة انزلاق الكلمات المفصولة ثنائي الأبعاد لكلٍّ من مساري النص الأصلي والترجمة، وإضافة تتبع سلس محدد السرعة لمؤشر التركيز عبر التفاف الأسطر والتقسيم ودمج merge_prev مع نبضة كهرمانية دافئة عند التصحيحات الفورية، وتحسين ثبات بداية الجملة في تحديثات R: الحية لنموذج Gemini Helium",
+          "فصل النسخ الصوتي الفوري بالكامل عن زمن استجابة الترجمة في المرحلة الثانية وتشديد تأصيل المفردات: ربط التقسيمات الحية ببادئات بايت UTF-8 الدقيقة للمرحلة الأولى مع حماية حدود الكلمات لاستمرار تدفق ASR دون توقف، وسحب الأدوار الفارغة غير الكلامية بنظافة، وقصر customVocabulary في المرحلة الأولى على السياق المدعوم بحوار فعلي",
+          "إصلاح التقاط الكلام في البث منخفض الصوت ومع الموسيقى الخلفية والمؤثرات المستمرة (BGM/SFX): دمج موازن مستوى الكلام التكيفي (AdaptiveSpeechLeveler16k) مع تنبيهات audioStreamEnd عند وجود كلام فوق الموسيقى، والتحول التلقائي إلى VAD اليدوي الواعي بالتوقفات مع إعادة بث PCM غير المعتمد، ونافذة جلسة بسعة 20 ألف رمز لمنع صمم Auto-VAD أثناء الألعاب والبث المباشر"
+        ],
+        "pt": [
+          "Restauradas e aprimoradas as animações suaves e a continuidade 2D do ponto focal visual nas Legendas ao vivo no Windows e macOS: eliminados os saltos verticais de 1 quadro em quebras e divisões de linha, restaurado e expandido o deslizamento 2D de palavras destacadas para as faixas Original e Tradução, adicionado rastreamento 2D com velocidade limitada do cursor de foco em quebras de linha, divisões e fusões merge_prev com um sutil pulso âmbar em revisões locais, além de maior estabilidade do prefixo R: ao vivo no Gemini Helium",
+          "Transcrição ao vivo desacoplada da latência de tradução da Fase 2 e ancoragem de vocabulário reforçada: divisões ao vivo ancoradas em prefixos exatos de bytes UTF-8 da Fase 1 com proteção de limite de palavra para manter o fluxo ASR ininterrupto, retração limpa de turnos vazios sem fala e ativação de customVocabulary na Fase 1 restrita a contextos com diálogo confirmado",
+          "Corrigida a captação de fala em transmissões com volume baixo e música de fundo ou efeitos contínuos (BGM/SFX): combinação do nivelamento adaptativo de fala (AdaptiveSpeechLeveler16k), estímulos audioStreamEnd sob BGM com voz, failover automático para VAD manual sensível à prosódia com replay de PCM pendente e janela de sessão de 20 mil tokens para evitar surdez do Auto-VAD em jogos e lives"
+        ],
+        "it": [
+          "Ripristinate e potenziate le animazioni fluide e la continuità 2D del punto focale visivo nei Sottotitoli live su Windows e macOS: eliminati i salti verticali di 1 fotogramma negli a capo e nelle divisioni di riga, ripristinato ed esteso a entrambe le tracce (Originale e Traduzione) lo scorrimento 2D delle parole separate, aggiunto il tracciamento 2D a velocità limitata del cursore di fuoco tra a capo, divisioni e fusioni merge_prev con un delicato impulso ambra nelle revisioni sul posto e migliorata la stabilità del prefisso R: live in Gemini Helium",
+          "Trascrizione live disaccoppiata dalla latenza di traduzione di Fase 2 e ancoraggio del vocabolario irrigidito: divisioni live ancorate a prefissi esatti di byte UTF-8 di Fase 1 con protezione dei confini di parola per un flusso ASR senza interruzioni, ritiro pulito dei turni vuoti non vocali e attivazione di customVocabulary in Fase 1 solo in presenza di dialogo effettivo",
+          "Corretto il rilevamento vocale su flussi a basso volume e con musica di sottofondo o effetti sonori continui (BGM/SFX): combinazione del livellamento adattivo della voce (AdaptiveSpeechLeveler16k), impulsi audioStreamEnd su BGM parlato, passaggio automatico al VAD manuale sensibile alle pause prosodiche con replay PCM non confermato e finestra di sessione da 20k token per prevenire la sordità dell'Auto-VAD durante gameplay e dirette"
+        ]
+      }
+    },
+    {
       "version": "1.6.0",
       "date": "2026-12-22",
       "highlights": {

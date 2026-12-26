@@ -250,11 +250,13 @@ void CaptionPresentationState::reconcileFeedScroll(
     }
 
     if (pinnedToLive) {
-        // Clamp live growth lag so a newly wrapped bottom line & caret never spawn clipped
-        // off-screen below `vp.bottom`, while still preserving smooth upward/downward glides.
+        // Preserve zero-jump Frame-0 continuity for normal line wraps (~24 DIP) and single-row
+        // splits/insertions (~56-68 DIP) so existing rows and cursors glide upward smoothly,
+        // while bounding extreme multi-row bursts so the live tail never lags off-screen.
+        const float maxLiveLagDip = std::max(84.0f, bodyH * 0.72f);
         scrollY = std::clamp(scrollY, lo, hi);
-        if (!snapImmediate && scrollY < maxScrollY - 6.0f) {
-            scrollY = maxScrollY - 6.0f;
+        if (!snapImmediate && scrollY < maxScrollY - maxLiveLagDip) {
+            scrollY = maxScrollY - maxLiveLagDip;
         }
         targetScrollY = maxScrollY;
     } else {
@@ -265,7 +267,7 @@ void CaptionPresentationState::reconcileFeedScroll(
 
 bool CaptionPresentationState::stepScroll(float dtSec) {
     if (std::fabs(targetScrollY - scrollY) > kScrollSettleEpsDip) {
-        scrollY += (targetScrollY - scrollY) * (1.0f - std::exp(-14.5f * dtSec));
+        scrollY += (targetScrollY - scrollY) * (1.0f - std::exp(-15.5f * dtSec));
         if (std::fabs(targetScrollY - scrollY) <= kScrollSettleEpsDip) scrollY = targetScrollY;
         return true;
     }

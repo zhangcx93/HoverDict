@@ -507,6 +507,8 @@ void testCaptionContextWarmupAndVisualAccumulation() {
         }
         EXPECT_EQ(published.size(), static_cast<size_t>(1));
         EXPECT_EQ(acc.currentContext().revision, 1ULL);
+        EXPECT_TRUE(!acc.currentContext().speechGrounded); // Pre-speech VisualWarmup stays out of Stage-1 customVocabulary!
+        EXPECT_TRUE(!acc.currentContext().formatForTranslationSystemPrompt().empty()); // Stage-2 <scene> active immediately!
         auto reqs = mockSrv.recordedRequests();
         EXPECT_EQ(reqs.size(), static_cast<size_t>(1));
         EXPECT_TRUE(reqs[0].hasImageUrl); // Visual warmup attached screenshot!

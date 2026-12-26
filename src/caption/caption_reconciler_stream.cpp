@@ -69,6 +69,31 @@ std::string joinHeldTranslations(const std::vector<CaptionCommittedLine>& lines,
 
 } // namespace
 
+std::string CaptionReconciler::sliceOpenTurnUncommitted(const std::string& fullWithMerged) const {
+    if (openTurnCommittedNormCps_ == 0 && openTurnCommittedPrefix_.empty()) return fullWithMerged;
+    const size_t cut = openTurnCommittedPrefix_.size();
+    if (cut > 0 && fullWithMerged.size() >= cut &&
+        fullWithMerged.compare(0, cut, openTurnCommittedPrefix_) == 0) {
+        if (cut == fullWithMerged.size()) return {};
+        const unsigned char prevCh = static_cast<unsigned char>(openTurnCommittedPrefix_.back());
+        const bool prevBoundary = (prevCh <= 0x20u || prevCh == '.' || prevCh == ',' || prevCh == '?' ||
+                                   prevCh == '!' || prevCh == ';' || prevCh == ':' || prevCh == '"' || prevCh == ')');
+        size_t probe = cut;
+        const uint32_t nextCp = decodeUtf8Codepoint(fullWithMerged, probe);
+        if (prevBoundary || nextCp <= 0x20u || isUnspacedScriptCp(nextCp) || !isUnicodeLetterCp(nextCp)) {
+            return trimAscii(fullWithMerged.substr(cut));
+        }
+    }
+    return sliceUncommittedTurnTail(fullWithMerged, openTurnCommittedNormCps_, openTurnCommittedAnchor_);
+}
+
+void CaptionReconciler::commitOpenTurnPrefixBytes(const std::string& fullWithMerged, size_t cutByte) {
+    const size_t clamped = std::min(cutByte, fullWithMerged.size());
+    openTurnCommittedPrefix_ = fullWithMerged.substr(0, clamped);
+    openTurnCommittedNormCps_ = countUtf8Codepoints(normalizeCaptionCompareKey(openTurnCommittedPrefix_));
+    openTurnCommittedAnchor_ = buildCommittedTurnAnchor({ { openTurnCommittedPrefix_, {} } });
+}
+
 bool CaptionReconciler::applyTurnUpdate(const CaptionTurnUpdate& update,
                                         uint64_t nowMs,
                                         bool expectTranslation,
@@ -183,6 +208,7 @@ bool CaptionReconciler::applyTurnUpdate(const CaptionTurnUpdate& update,
                     if (!preview.empty() &&
                         countUtf8Codepoints(normalizeCaptionCompareKey(preview.front())) <= (cjk ? 38u : 115u)) {
                         openTurnMergedPrevId_ = prev.id;
+                        openTurnMergedOrig_ = prev.original;
                         openTurnMergedPrevTrans_ = prev.translation;
                         openTurnMergedPrefix_ = prev.original;
                         openTurnMergedFromPrev_ = true;
@@ -271,9 +297,7 @@ bool CaptionReconciler::applyTurnUpdate(const CaptionTurnUpdate& update,
 
         const std::string fullWithMerged = openTurnMergedPrefix_.empty()
             ? openTurnRawText_ : joinCaptionParts(openTurnMergedPrefix_, openTurnRawText_);
-        std::string tailText = (openTurnCommittedNormCps_ > 0)
-            ? sliceUncommittedTurnTail(fullWithMerged, openTurnCommittedNormCps_, openTurnCommittedAnchor_)
-            : fullWithMerged;
+        std::string tailText = sliceOpenTurnUncommitted(fullWithMerged);
         if (hasCaptionSpokenToken(tailText)) {
             if (confirmedSameLanguage || openTurnSegIds_.size() > 1u) wantRows = splitCaptionSentences(tailText);
             else wantRows.push_back(std::move(tailText));
@@ -564,6 +588,7 @@ bool CaptionReconciler::applyModelMergePrevAndLive(uint64_t segId,
     openTurnHeldLiveSameLang_ = false;
     if (!isFinalJob && isAtomicLiveOpenSlot && !openTurnMergedFromPrev_) {
         openTurnMergedPrevId_ = prevIt->id;
+        openTurnMergedOrig_ = prevIt->original;
         openTurnMergedPrevTrans_ = prevIt->translation;
     }
     auto eraseOpenSlotId = [&](uint64_t id) {
@@ -653,24 +678,9 @@ bool CaptionReconciler::applyModelMergePrevAndLive(uint64_t segId,
     prevIt->updatedAtMs = nowMs;
 
     const size_t totalConsumedCps = advanceCommittedTurnCursor(combinedRaw, 0, effCommitted);
-    const size_t consumedSpeechCps = (totalConsumedCps > prevNormCps) ? (totalConsumedCps - prevNormCps) : 0u;
-    const std::string remTail = sliceUncommittedTurnTail(
+    const size_t cutByte = findUncommittedTurnTailByteOffset(
         combinedRaw, totalConsumedCps, buildCommittedTurnAnchor(effCommitted));
-
-    // Compute anchor strictly inside `curSpeechRaw` (never reaching back into `<prev>` where `probeNorm` lacks it!).
-    std::string speechAnchor;
-    if (consumedSpeechCps > 0) {
-        const std::string speechNorm = normalizeCaptionCompareKey(curSpeechRaw);
-        std::vector<size_t> cpPos;
-        cpPos.reserve(speechNorm.size());
-        for (size_t bi = 0; bi < speechNorm.size(); ) { cpPos.push_back(bi); decodeUtf8Codepoint(speechNorm, bi); }
-        const size_t endCp = std::min(consumedSpeechCps, cpPos.size());
-        if (endCp > 0) {
-            const size_t startCp = (endCp > 16u) ? (endCp - 16u) : 0u;
-            const size_t endByte = (endCp < cpPos.size()) ? cpPos[endCp] : speechNorm.size();
-            speechAnchor = speechNorm.substr(cpPos[startCp], endByte - cpPos[startCp]);
-        }
-    }
+    const std::string remTail = (cutByte < combinedRaw.size()) ? trimAscii(combinedRaw.substr(cutByte)) : std::string{};
 
     if (effCommitted.size() == 1u) {
         if (hasCaptionSpokenToken(remTail)) {
@@ -688,9 +698,9 @@ bool CaptionReconciler::applyModelMergePrevAndLive(uint64_t segId,
                 if (isFinalJob) {
                     resetOpenTurnState();
                 } else {
-                    openTurnCommittedNormCps_ = consumedSpeechCps;
-                    openTurnCommittedAnchor_ = speechAnchor;
+                    openTurnMergedPrefix_ = smoothPrev;
                     openTurnMergedFromPrev_ = true;
+                    commitOpenTurnPrefixBytes(combinedRaw, cutByte);
                     outNewLiveSegId = segIt->id;
                     outNewLiveOrig = remTail;
                 }
@@ -750,10 +760,9 @@ bool CaptionReconciler::applyModelMergePrevAndLive(uint64_t segId,
                 }
                 resetOpenTurnState();
             } else {
-                openTurnCommittedNormCps_ = consumedSpeechCps;
-                openTurnCommittedAnchor_ = speechAnchor;
-                if (openTurnMergedPrefix_.empty()) openTurnMergedPrefix_ = smoothPrev;
+                openTurnMergedPrefix_ = smoothPrev;
                 openTurnMergedFromPrev_ = true;
+                commitOpenTurnPrefixBytes(combinedRaw, cutByte);
                 openTurnSegIds_.clear();
                 openTurnSegFinalized_.clear();
                 if (hasCaptionSpokenToken(remTail)) {
@@ -823,8 +832,8 @@ bool CaptionReconciler::applyModelCommittedSplitAndLive(uint64_t segId,
     const std::string fullWithMerged = isAtomicLiveOpenSlot
         ? (openTurnMergedPrefix_.empty() ? openTurnRawText_ : joinCaptionParts(openTurnMergedPrefix_, openTurnRawText_))
         : prevSegOrig;
-    const std::string uncommittedCheckSrc = (isAtomicLiveOpenSlot && openTurnCommittedNormCps_ > 0)
-        ? sliceUncommittedTurnTail(fullWithMerged, openTurnCommittedNormCps_, openTurnCommittedAnchor_)
+    const std::string uncommittedCheckSrc = isAtomicLiveOpenSlot
+        ? sliceOpenTurnUncommitted(fullWithMerged)
         : fullWithMerged;
     if (!areCommittedLinesGroundedInSource(uncommittedCheckSrc, completed)) return reject("ungrounded");
 
@@ -853,9 +862,7 @@ bool CaptionReconciler::applyModelCommittedSplitAndLive(uint64_t segId,
     if (!isFinalJob && isAtomicLiveOpenSlot) {
         const std::string prevFull = openTurnMergedPrefix_.empty()
             ? openTurnPrevRawText_ : joinCaptionParts(openTurnMergedPrefix_, openTurnPrevRawText_);
-        const std::string prevUncommitted = (openTurnCommittedNormCps_ > 0)
-            ? sliceUncommittedTurnTail(prevFull, openTurnCommittedNormCps_, openTurnCommittedAnchor_)
-            : prevFull;
+        const std::string prevUncommitted = sliceOpenTurnUncommitted(prevFull);
         const size_t fullAfterAllCps = advanceCommittedTurnCursor(
             fullWithMerged, openTurnCommittedNormCps_, effCompleted);
         const std::string fullTailAfterAll = sliceUncommittedTurnTail(
@@ -933,13 +940,14 @@ bool CaptionReconciler::applyModelCommittedSplitAndLive(uint64_t segId,
         insertPos = std::next(segments_.insert(insertPos, std::move(frozen)));
     }
 
-    // 3. Handle remaining tail after `effCompleted`
+    // 3. Handle remaining tail after `effCompleted` via concrete byte cut inside Stage-1's buffer
     if (isAtomicLiveOpenSlot) {
-        openTurnCommittedNormCps_ = advanceCommittedTurnCursor(
+        const size_t targetCps = advanceCommittedTurnCursor(
             fullWithMerged, openTurnCommittedNormCps_, effCompleted);
-        openTurnCommittedAnchor_ = commitAnchor;
-        const std::string remTail = sliceUncommittedTurnTail(
-            fullWithMerged, openTurnCommittedNormCps_, openTurnCommittedAnchor_);
+        const size_t cutByte = findUncommittedTurnTailByteOffset(
+            fullWithMerged, targetCps, commitAnchor);
+        const std::string remTail = (cutByte < fullWithMerged.size())
+            ? trimAscii(fullWithMerged.substr(cutByte)) : std::string{};
         if (isFinalJob) {
             if (hasCaptionSpokenToken(remTail)) {
                 CaptionSegment tailSeg;
@@ -954,6 +962,7 @@ bool CaptionReconciler::applyModelCommittedSplitAndLive(uint64_t segId,
             }
             resetOpenTurnState();
         } else {
+            commitOpenTurnPrefixBytes(fullWithMerged, cutByte);
             openTurnSegIds_.clear();
             openTurnSegFinalized_.clear();
             if (hasCaptionSpokenToken(remTail)) {

@@ -324,6 +324,7 @@ void CaptionWindow::handleMinimizedStateChanged(bool nowMinimized) {
 void CaptionWindow::applySnapshot(const CaptionViewSnapshot& snap) {
     bool immediateVisual = false;
     if (!state_.receiveSnapshot(snap, &immediateVisual)) return;
+    capturePendingTransferOrigins();
     if (!visible_ || minimized_) {
         if (immediateVisual) layoutDirty_ = true;
         return;
@@ -332,10 +333,11 @@ void CaptionWindow::applySnapshot(const CaptionViewSnapshot& snap) {
     cancelCaretFadeTimer();
     if (immediateVisual) layoutDirty_ = true;
     const bool liveUnpaused = state_.isSessionLiveUnpaused();
-    if (state_.textAnim.needsContinuousVSync(liveUnpaused, isFocusDimEnabled()) || state_.isScrollMoving()) {
+    if (state_.textAnim.needsContinuousVSync(liveUnpaused, isFocusDimEnabled()) ||
+        state_.isScrollMoving() || layoutDirty_) {
         startAnimTimer();
+        if (layoutDirty_ && !animTimerRunning_) requestVsyncRepaint();
     } else {
-        if (immediateVisual) requestVsyncRepaint();
         armCaretFadeTimerIfNeeded();
     }
     syncMeterWakeTimer();
@@ -344,6 +346,7 @@ void CaptionWindow::applySnapshot(const CaptionViewSnapshot& snap) {
 void CaptionWindow::setHoverLookupFreeze(bool frozen) {
     bool thawed = false;
     if (!state_.setHoverFreeze(frozen, thawed)) return;
+    if (thawed) capturePendingTransferOrigins();
     if (frozen) {
         cancelCaretFadeTimer();
         if (visible_ && !minimized_) requestVsyncRepaint();
@@ -352,8 +355,7 @@ void CaptionWindow::setHoverLookupFreeze(bool frozen) {
     if (visible_ && !minimized_) {
         cancelCaretFadeTimer();
         if (thawed) layoutDirty_ = true;
-        const bool liveUnpaused = state_.isSessionLiveUnpaused();
-        if (state_.textAnim.needsContinuousVSync(liveUnpaused, isFocusDimEnabled()) ||
+        if (state_.textAnim.needsContinuousVSync(state_.isSessionLiveUnpaused(), isFocusDimEnabled()) ||
             state_.isScrollMoving() || layoutDirty_) {
             startAnimTimer();
         } else {
@@ -678,9 +680,7 @@ void CaptionWindow::armCaretFadeTimerIfNeeded() {
 }
 
 void CaptionWindow::cancelCaretFadeTimer() {
-    if (caretFadeTimerArmed_ && hwnd_) {
-        KillTimer(hwnd_, kCaretFadeTimerId);
-    }
+    if (caretFadeTimerArmed_ && hwnd_) KillTimer(hwnd_, kCaretFadeTimerId);
     caretFadeTimerArmed_ = false;
 }
 
@@ -776,7 +776,6 @@ void CaptionWindow::tickAnimation() {
     const bool focusDim = !state_.transparentMode && !chrome_.tallFeedMode;
     if (!state_.hoverFrozen) {
         if (state_.textAnim.tick(dt, liveUnpaused, &visualDirty, focusDim)) layoutDirty_ = visualDirty = true;
-        if (state_.textAnim.needsContinuousVSync(liveUnpaused, focusDim)) keepRunning = true;
     }
 
     if (layoutDirty_ || pendingResizeLayout_) {
@@ -788,12 +787,12 @@ void CaptionWindow::tickAnimation() {
 
     if (!state_.hoverFrozen) {
         if (state_.stepScroll(dt)) visualDirty = true;
-        if (state_.isScrollMoving()) keepRunning = true;
+        if (state_.isScrollMoving() || state_.textAnim.needsContinuousVSync(liveUnpaused, focusDim)) {
+            keepRunning = true;
+        }
     }
 
-    if (visualDirty) {
-        renderFrame();
-    }
+    if (visualDirty) renderFrame();
     if (keepRunning) {
         cancelCaretFadeTimer();
     } else {

@@ -3,6 +3,12 @@
 All notable changes to HoverDict are documented here.
 This file is automatically synchronized from `changelogs/releases.json` (which powers the in-app 13-language What's New view).
 
+## v1.6.1 (2026-12-26)
+
+- Restored smooth Live Caption animations and 2D eye-focal-point continuity on Windows and macOS: eliminated 1-frame upward scroll jumps on line wraps and row splits, restored and generalized 2D peeled-word split glides across both Original and Translation tracks, added velocity-bounded 2D focus-cursor tracking across wraps, splits, and merge_prev folds with a subtle warm-amber pulse on calm in-place revisions, and improved Gemini Helium live R: prefix stability
+- Decoupled Live Caption transcription from Stage-2 translation latency and hardened vocabulary grounding: anchored live splits onto concrete Stage-1 UTF-8 byte prefixes with mid-word boundary protection so live ASR streams uninterrupted during splits, retracted empty non-speech turns cleanly, and gated Stage-1 customVocabulary on dialogue-grounded context while keeping screenshot-only warmup in Stage-2 <scene>
+- Fixed Live Caption speech pickup on quiet streams and continuous background music/SFX: combined adaptive speech gain leveling (AdaptiveSpeechLeveler16k) with voiced-BGM audioStreamEnd nudges, prosody-aware manual-VAD failover with uncommitted PCM replay, and 20k-token session windows to prevent Auto-VAD deafness during gameplay and live broadcasts
+
 ## v1.6.0 (2026-12-22)
 
 - Added External Local ASR & TTS configuration on Windows and macOS: choose Local Neural or External API servers (Whisper, Qwen3-ASR, Ollama audio) for Live Caption speech and System, Local Neural, or External API servers (Kokoro, /v1/audio/speech) for pronunciation, complete with automatic ASR/TTS model detection, end-to-end connection testing, and Model Library Speech status badges

@@ -564,6 +564,7 @@ CaptionSessionContext mergeCaptionContextTurn(const CaptionSessionContext& prevC
 
     CaptionSessionContext merged;
     merged.topic = !incoming.topic.empty() ? incoming.topic : prevCtx.topic;
+    merged.speechGrounded = incoming.speechGrounded || prevCtx.speechGrounded;
 
     auto curG = parseGlossaryEntries(incoming.glossary);
     const auto oldG = parseGlossaryEntries(prevCtx.glossary);

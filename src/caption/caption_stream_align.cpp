@@ -13,44 +13,27 @@ namespace hoverdict {
 
 namespace {
 
-struct LatinWordStats {
-    int totalWords = 0;
-    int nonAcronymWords = 0;
-    int diacriticWords = 0;
-};
+struct LatinWordStats { int totalWords = 0, nonAcronymWords = 0, diacriticWords = 0; };
 
 LatinWordStats analyzeLatinWordsUtf8(const std::string& text) {
     LatinWordStats st;
     size_t i = 0;
     int len = 0;
-    bool allUpper = true;
-    bool hasDiacritic = false;
+    bool allUpper = true, hasDiacritic = false;
     auto flush = [&]() {
         if (len >= 2) {
             ++st.totalWords;
             if (hasDiacritic) ++st.diacriticWords;
-            if (!allUpper || hasDiacritic || len >= 6) {
-                ++st.nonAcronymWords;
-            }
+            if (!allUpper || hasDiacritic || len >= 6) ++st.nonAcronymWords;
         }
-        len = 0;
-        allUpper = true;
-        hasDiacritic = false;
+        len = 0; allUpper = true; hasDiacritic = false;
     };
     while (i < text.size()) {
         const uint32_t cp = decodeUtf8Codepoint(text, i);
-        if (cp >= 'A' && cp <= 'Z') {
-            ++len;
-        } else if (cp >= 'a' && cp <= 'z') {
-            ++len;
-            allUpper = false;
-        } else if (cp >= 0x00C0u && cp <= 0x024Fu && isUnicodeLetterCp(cp)) {
-            ++len;
-            hasDiacritic = true;
-            allUpper = false;
-        } else {
-            flush();
-        }
+        if (cp >= 'A' && cp <= 'Z') { ++len; }
+        else if (cp >= 'a' && cp <= 'z') { ++len; allUpper = false; }
+        else if (cp >= 0x00C0u && cp <= 0x024Fu && isUnicodeLetterCp(cp)) { ++len; hasDiacritic = true; allUpper = false; }
+        else { flush(); }
     }
     flush();
     return st;
@@ -703,10 +686,14 @@ std::string buildCommittedTurnAnchor(const std::vector<CaptionCommittedLine>& ne
     return lastNorm.substr(cpBytes[cpBytes.size() - anchorCps]);
 }
 
-std::string sliceUncommittedTurnTail(const std::string& fullText,
-                                     size_t committedNormCps,
-                                     const std::string& committedAnchor) {
-    if (committedNormCps == 0) return trimAscii(fullText);
+size_t findUncommittedTurnTailByteOffset(const std::string& fullText,
+                                         size_t committedNormCps,
+                                         const std::string& committedAnchor) {
+    if (committedNormCps == 0) {
+        size_t s = 0;
+        while (s < fullText.size() && (fullText[s] == ' ' || fullText[s] == '\t' || fullText[s] == '\r' || fullText[s] == '\n')) ++s;
+        return s;
+    }
 
     size_t targetCps = committedNormCps;
     bool matchedAnchor = false;
@@ -763,7 +750,7 @@ std::string sliceUncommittedTurnTail(const std::string& fullText,
         }
         prevRawCp = cp;
     }
-    if (seen < targetCps || i >= fullText.size()) return {};
+    if (seen < targetCps || i >= fullText.size()) return fullText.size();
 
     // On raw-count fallback (unmatched anchor), never slice mid-word, mid-contraction, mid-hyphen, or mid-decimal.
     if (!matchedAnchor && lastWordCp != 0 && !isCjkIdeographCp(lastWordCp) && !isKanaCp(lastWordCp)) {
@@ -814,7 +801,14 @@ std::string sliceUncommittedTurnTail(const std::string& fullText,
         if (isTerminalSentencePunctCp(cp)) sawTerminalPunct = true;
         i = probe;
     }
-    return trimAscii(fullText.substr(i));
+    return i;
+}
+
+std::string sliceUncommittedTurnTail(const std::string& fullText,
+                                     size_t committedNormCps,
+                                     const std::string& committedAnchor) {
+    const size_t cut = findUncommittedTurnTailByteOffset(fullText, committedNormCps, committedAnchor);
+    return (cut < fullText.size()) ? trimAscii(fullText.substr(cut)) : std::string{};
 }
 
 size_t advanceCommittedTurnCursor(const std::string& fullText,
@@ -830,17 +824,17 @@ size_t advanceCommittedTurnCursor(const std::string& fullText,
     const std::string anchor = buildCommittedTurnAnchor(newlyCommitted);
     if (!anchor.empty() && !fullNorm.empty()) {
         const size_t maxDrift = std::max<size_t>(32u, added / 3u);
-        auto tryAnchor = [&](const std::string& anc) -> size_t {
+        auto tryAnchor = [&](const std::string& anc, size_t driftLim) -> size_t {
             const size_t ancCps = countUtf8Codepoints(anc);
             if (ancCps == 0) return 0;
-            const size_t minStartCp = (expectedEndCps > ancCps + maxDrift) ? (expectedEndCps - ancCps - maxDrift) : 0u;
+            const size_t minStartCp = (expectedEndCps > ancCps + driftLim) ? (expectedEndCps - ancCps - driftLim) : 0u;
             size_t searchByte = (minStartCp < fullCpBytes.size()) ? fullCpBytes[minStartCp] : fullNorm.size();
             size_t bestEndCps = 0, bestDist = static_cast<size_t>(-1);
             while (searchByte < fullNorm.size()) {
                 const size_t foundByte = fullNorm.find(anc, searchByte);
                 if (foundByte == std::string::npos) break;
                 const size_t endCps = byteToCpIndex(fullCpBytes, foundByte + anc.size());
-                if (endCps > expectedEndCps + maxDrift) break;
+                if (endCps > expectedEndCps + driftLim) break;
                 if (endCps > prevCommittedNormCps) {
                     const size_t dist = (endCps >= expectedEndCps) ? (endCps - expectedEndCps) : (expectedEndCps - endCps);
                     if (dist < bestDist) { bestDist = dist; bestEndCps = endCps; }
@@ -849,13 +843,14 @@ size_t advanceCommittedTurnCursor(const std::string& fullText,
                 decodeUtf8Codepoint(fullNorm, nextB);
                 searchByte = nextB;
             }
-            return (bestDist <= maxDrift && bestEndCps > prevCommittedNormCps) ? std::min(bestEndCps, fullTotalCps) : 0u;
+            return (bestDist <= driftLim && bestEndCps > prevCommittedNormCps) ? std::min(bestEndCps, fullTotalCps) : 0u;
         };
-        if (const size_t hit = tryAnchor(anchor); hit > 0) return hit;
+        if (const size_t hit = tryAnchor(anchor, maxDrift); hit > 0) return hit;
         const auto ancPos = buildCpByteOffsets(anchor);
-        for (size_t tc : { size_t{ 10u }, size_t{ 7u } }) {
+        for (size_t tc : { size_t{ 10u }, size_t{ 7u }, size_t{ 5u }, size_t{ 4u } }) {
             if (ancPos.size() > tc) {
-                if (const size_t hit = tryAnchor(anchor.substr(ancPos[ancPos.size() - tc])); hit > 0) return hit;
+                const size_t lim = (tc >= 7u) ? maxDrift : std::min<size_t>(maxDrift, 14u);
+                if (const size_t hit = tryAnchor(anchor.substr(ancPos[ancPos.size() - tc]), lim); hit > 0) return hit;
             }
         }
     }
@@ -1002,10 +997,11 @@ size_t countConfirmedLeadingLines(const std::string& prevUncommitted,
         }
         if (bodyHits * 100u < totalGrams * 55u) break;
 
-        // 3. Closing boundary check: blocks newly appended trailing words while tolerating end-of-line homophone fixes!
+        // 3. Closing boundary check: blocks newly appended trailing words while tolerating end-of-line homophone fixes & number/contraction expansions!
         bool tailConfirmed = false;
         size_t confirmedEndCp = headCp + lnCps.size();
-        const size_t minExpectedEnd = headCp + ((lnCps.size() > 4u) ? (lnCps.size() - 4u) : lnCps.size());
+        const size_t endSlack = std::max<size_t>(4u, lnCps.size() / 4u);
+        const size_t minExpectedEnd = headCp + ((lnCps.size() > endSlack) ? (lnCps.size() - endSlack) : lnCps.size());
         const size_t tailGramStart = (totalGrams > 3u) ? (totalGrams - 3u) : 0u;
         for (size_t i = totalGrams; i > tailGramStart; --i) {
             auto it = winLastEnd.find(packCpNgram(lnCps, i - 1u, gramN));

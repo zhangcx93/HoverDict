@@ -6409,8 +6409,9 @@ void testRealtimeStreamingCaptionPipeline() {
                 EXPECT_TRUE(!sawDisabledAutoVad.load());
                 EXPECT_TRUE(!sawManualActivityFrame.load());
                 EXPECT_TRUE(!sawUnsolicitedAudioEnd.load());
-                // Raw -45 dBFS peak (~230) preserved untouched (old 15x AGC pumped this to ~3,450!).
-                EXPECT_TRUE(maxRxSamplePeak.load() >= 225 && maxRxSamplePeak.load() <= 235);
+                // Voice-band -45 dBFS speech (~230 raw peak) is lifted cleanly by AdaptiveSpeechLeveler16k into
+                // optimal -20 dBFS ASR range so attenuated 10-20% player-volume videos are never deaf on server VAD!
+                EXPECT_TRUE(maxRxSamplePeak.load() >= 1500 && maxRxSamplePeak.load() <= 4600);
                 EXPECT_EQ(mvFinals.size(), static_cast<size_t>(2));
                 if (mvFinals.size() == 2) {
                     EXPECT_EQ(mvFinals[0], std::string("Quiet speech ok."));
@@ -6533,6 +6534,78 @@ void testRealtimeStreamingCaptionPipeline() {
                 if (bgmFinals.size() >= 2) {
                     EXPECT_EQ(bgmFinals[0], std::string("Rescued BGM narration."));
                     EXPECT_EQ(bgmFinals[1], std::string("Back on Auto-VAD."));
+                }
+
+                // C7b) Stage-1 Byte-Offset Split Decoupling:
+                //      1. LLM `O:` expansion ("26" -> "twenty-six") NEVER swallows or delays incoming Stage-1 transcribe words.
+                //      2. Multi-line `applyModelMergePrevAndLive` (`effCommitted.size() >= 2`) keeps `openTurnMergedPrefix_`
+                //         and Stage-1 byte cut 100% synchronized on subsequent ASR updates.
+                {
+                    CaptionReconciler expRec;
+                    std::vector<RealtimeSegmentAction> expActs;
+                    expRec.applyTurnUpdate(CaptionTurnUpdate{
+                        1, "", "We have lived in Spain for 26 years. Now", false, false, "", true
+                    }, 1000, true, expActs);
+                    expRec.applyTurnUpdate(CaptionTurnUpdate{
+                        1, "", "We have lived in Spain for 26 years. Now I", false, false, "", true
+                    }, 1200, true, expActs);
+                    const uint64_t s1Id = expRec.segments()[0].id;
+                    uint64_t liveTailId = 0; std::string liveTailOrig;
+                    // LLM expands "26" -> "twenty-six" (35 norm CPs > Stage-1's entire 32-CP turn!)
+                    EXPECT_TRUE(expRec.applyModelCommittedSplitAndLive(
+                        s1Id,
+                        { { "We have lived in Spain for twenty-six years.", "\xE6\x88\x91\xE4\xBB\xAC\xE5\x9C\xA8\xE8\xA5\xBF\xE7\x8F\xAD\xE7\x89\x99\xE4\xBD\x8F\xE4\xBA\x86""26\xE5\xB9\xB4\xE3\x80\x82" } },
+                        "\xE7\x8E\xB0\xE5\x9C\xA8\xE6\x88\x91", false, /*isFinalJob=*/false, 1300, liveTailId, liveTailOrig));
+                    EXPECT_EQ(expRec.segments().size(), static_cast<size_t>(2));
+                    if (expRec.segments().size() >= 2) {
+                        EXPECT_EQ(expRec.segments()[1].id, liveTailId);
+                        EXPECT_EQ(expRec.segments()[1].original, std::string("Now I"));
+                    }
+
+                    expRec.applyTurnUpdate(CaptionTurnUpdate{
+                        1, "", "We have lived in Spain for 26 years. Now I am back", false, false, "", true
+                    }, 1450, true, expActs);
+                    EXPECT_EQ(expRec.segments().size(), static_cast<size_t>(2));
+                    if (expRec.segments().size() >= 2) {
+                        EXPECT_EQ(expRec.segments()[1].id, liveTailId);
+                        EXPECT_EQ(expRec.segments()[1].original, std::string("Now I am back"));
+                    }
+
+                    CaptionReconciler m2Rec;
+                    std::vector<RealtimeSegmentAction> m2Acts;
+                    m2Rec.applyTurnUpdate(CaptionTurnUpdate{
+                        10, "Because the cache", "Because the cache", true, false, "", true
+                    }, 2000, true, m2Acts);
+                    const uint64_t prevId = m2Rec.segments()[0].id;
+                    m2Rec.applyTurnUpdate(CaptionTurnUpdate{
+                        11, "", "was cold, latency spiked. The second fix worked. Now", false, false, "", true
+                    }, 2200, true, m2Acts);
+                    m2Rec.applyTurnUpdate(CaptionTurnUpdate{
+                        11, "", "was cold, latency spiked. The second fix worked. Now testing", false, false, "", true
+                    }, 2400, true, m2Acts);
+                    const uint64_t curId = m2Rec.segments()[1].id;
+                    uint64_t m2TailId = 0; std::string m2TailOrig; bool m2Folded = false;
+                    EXPECT_TRUE(m2Rec.applyModelMergePrevAndLive(
+                        curId, prevId, "Because the cache",
+                        "was cold, latency spiked. The second fix worked. Now testing",
+                        { { "Because the cache was cold, latency spiked.", "\xE5\x9B\xA0\xE4\xB8\xBA\xE7\xBC\x93\xE5\xAD\x98\xE6\x98\xAF\xE5\x86\xB7\xE7\x9A\x84\xEF\xBC\x8C\xE5\xBB\xB6\xE8\xBF\x9F\xE9\xA3\x99\xE5\x8D\x87\xE3\x80\x82" },
+                          { "The second fix worked.", "\xE7\xAC\xAC\xE4\xBA\x8C\xE4\xB8\xAA\xE4\xBF\xAE\xE5\xA4\x8D\xE5\xA5\x8F\xE6\x95\x88\xE4\xBA\x86\xE3\x80\x82" } },
+                        "\xE7\x8E\xB0\xE5\x9C\xA8\xE6\xB5\x8B\xE8\xAF\x95", false, /*isFinalJob=*/false, 2500,
+                        m2TailId, m2TailOrig, m2Folded));
+                    EXPECT_EQ(m2Rec.segments().size(), static_cast<size_t>(3));
+                    if (m2Rec.segments().size() >= 3) {
+                        EXPECT_EQ(m2Rec.segments()[2].id, m2TailId);
+                        EXPECT_EQ(m2Rec.segments()[2].original, std::string("Now testing"));
+                    }
+
+                    m2Rec.applyTurnUpdate(CaptionTurnUpdate{
+                        11, "", "was cold, latency spiked. The second fix worked. Now testing live stream", false, false, "", true
+                    }, 2700, true, m2Acts);
+                    EXPECT_EQ(m2Rec.segments().size(), static_cast<size_t>(3));
+                    if (m2Rec.segments().size() >= 3) {
+                        EXPECT_EQ(m2Rec.segments()[2].id, m2TailId);
+                        EXPECT_EQ(m2Rec.segments()[2].original, std::string("Now testing live stream"));
+                    }
                 }
             }
 

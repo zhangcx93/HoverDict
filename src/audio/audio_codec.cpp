@@ -393,7 +393,7 @@ AdaptiveSpeechFrameStats AdaptiveSpeechLeveler16k::processInPlace(int16_t* sampl
         }
         sa.bandRatio = sa.bandRms / std::max(sa.rawRms, 1e-5f);
         sa.zcr = static_cast<float>(zc) / static_cast<float>(sa.n);
-        sa.bandShapeOk = (sa.rawPeak >= 38 && sa.bandRms >= 0.00075f) &&
+        sa.bandShapeOk = (sa.rawPeak >= 20 && sa.bandRms >= 0.00040f) &&
                          (sa.bandRatio >= 0.28f) && (sa.zcr >= 0.0092f && sa.zcr <= 0.55f);
     }
 

@@ -75,6 +75,18 @@ bool endsWithTerminalSentencePunct(const std::string& s) {
     return false;
 }
 
+bool endsWithClauseOrSentencePunct(const std::string& s) {
+    if (endsWithTerminalSentencePunct(s)) return true;
+    const std::string t = stripTrailingQuoteClosers(s);
+    if (t.empty()) return false;
+    if (t.back() == ',' || t.back() == ';' || t.back() == ':') return true;
+    for (const char* p : { "\xEF\xBC\x8C", "\xEF\xBC\x9B", "\xE3\x80\x81", "\xEF\xBC\x9A" }) {
+        const size_t n = std::strlen(p);
+        if (t.size() >= n && t.compare(t.size() - n, n, p) == 0) return true;
+    }
+    return false;
+}
+
 bool sharesConvergedInterimAnchor(const std::string& prevInterim, const std::string& nextInterim) {
     const std::string nPrev = normalizeCaptionCompareKey(prevInterim);
     const std::string nNext = normalizeCaptionCompareKey(nextInterim);
@@ -136,6 +148,8 @@ void RealtimeCaptionSession::resetPerConnectionParserState() {
     oaiServerInSpeech_.store(false, std::memory_order_release);
     serverTranscriptRxSeq_.store(0, std::memory_order_release);
     manualEmptyTurnStreak_.store(0, std::memory_order_release);
+    openTurnLastTextChangeMs_.store(0, std::memory_order_release);
+    openTurnPunctState_.store(0, std::memory_order_release);
     sessionPeakTokens_.store(0, std::memory_order_release);
     openInterimEstTokens_.store(0, std::memory_order_release);
     std::lock_guard<std::mutex> plk(parseMu_);
@@ -198,14 +212,12 @@ void RealtimeCaptionSession::start(const RealtimeSessionConfig& cfg, RealtimeCap
         chunkAccum_.clear();
         chunkAccum_.reserve(kChunkSamples100Ms * 2);
         preRoll_.clear();
+        recentTurnTail_.clear();
         streamAwake_ = false;
-        silentChunksSinceVoice_ = 0;
-        activeChunksSinceCommit_ = 0;
-        bgmDipChunks_ = 0;
-        noiseFloorRms_ = 0.0015f;
-        bgmFloorRms_ = 0.0015f;
-        prevAudibleRms_ = 0.0f;
-        smoothAudibleRms_ = 0.0f;
+        silentChunksSinceVoice_ = activeChunksSinceCommit_ = bgmDipChunks_ = 0;
+        noiseFloorRms_ = bgmFloorRms_ = 0.0015f;
+        prevAudibleRms_ = smoothAudibleRms_ = 0.0f;
+        speechLeveler_.reset();
     }
     {
         std::lock_guard<std::mutex> qlk(queueMu_);
@@ -273,25 +285,15 @@ void RealtimeCaptionSession::pushPcm16(const int16_t* samples, size_t count) {
                 chunkAccum_.begin() + static_cast<std::ptrdiff_t>(consumed + kChunkSamples100Ms));
             consumed += kChunkSamples100Ms;
 
-            // Preserve 100% raw 16-bit PCM waveform without client-side AGC gain pumping so
-            // `gemini-transcribe-live-1` receives natural SNR in both Automatic VAD and BGM Manual-VAD fallback.
-            double sumSq = 0.0;
-            int32_t peak = 0;
-            for (int16_t s : chunk) {
-                const int32_t a = (s == -32768) ? 32768 : std::abs(static_cast<int32_t>(s));
-                if (a > peak) peak = a;
-                const double norm = static_cast<double>(s) * (1.0 / 32768.0);
-                sumSq += norm * norm;
-            }
-            const float rms = static_cast<float>(std::sqrt(sumSq / static_cast<double>(chunk.size())));
-
-            // In Auto-VAD, keep a low -63 dBFS sleep gate so quiet -45 dBFS speech wakes immediately while
-            // server neural VAD filters room noise. In Manual-VAD fallback, require real speech-band energy
-            // (`minThresh = 0.0018f`, `minPeak = 90`) so faint -55 dBFS sighs/room hiss never open turns.
-            const float minThresh = manualFraming ? 0.0018f : 0.0007f;
-            const float maxThresh = oaiManual ? 0.022f : (gemManual ? 0.0080f : 0.0038f);
-            const float maxFloor  = oaiManual ? 0.013f : (gemManual ? 0.0045f : 0.0020f);
-            const int32_t minPeak = manualFraming ? 90 : 36;
+            const AdaptiveSpeechFrameStats agc = speechLeveler_.processInPlace(chunk.data(), chunk.size());
+            const float rawRms = agc.rawRms;
+            const float rms = agc.leveledRms;
+            const int32_t peak = agc.leveledPeak;
+            const bool chunkHasVoice = (agc.voiceRatio >= 0.35f);
+            const float minThresh = oaiManual ? 0.0018f : 0.0007f;
+            const float maxThresh = oaiManual ? 0.022f  : 0.0038f;
+            const float maxFloor  = oaiManual ? 0.013f  : 0.0020f;
+            const int32_t minPeak = oaiManual ? 90      : 36;
             const float thresh = std::clamp(noiseFloorRms_ * (streamAwake_ ? 1.65f : 2.0f), minThresh, maxThresh);
             const bool audible = (peak >= minPeak && rms >= thresh);
 
@@ -299,7 +301,7 @@ void RealtimeCaptionSession::pushPcm16(const int16_t* samples, size_t count) {
                 const float a = (rms < noiseFloorRms_) ? 0.14f : 0.06f;
                 noiseFloorRms_ = std::clamp(noiseFloorRms_ * (1.0f - a) + rms * a, 0.0004f, maxFloor);
             } else if (streamAwake_ && rms < maxFloor * 1.6f) {
-                const float a = (rms < noiseFloorRms_) ? 0.12f : (manualFraming ? 0.022f : 0.008f);
+                const float a = (rms < noiseFloorRms_) ? 0.12f : (oaiManual ? 0.022f : 0.008f);
                 noiseFloorRms_ = std::clamp(noiseFloorRms_ * (1.0f - a) + std::min(rms, maxFloor) * a, 0.0004f, maxFloor);
             }
 
@@ -308,64 +310,103 @@ void RealtimeCaptionSession::pushPcm16(const int16_t* samples, size_t count) {
                 if (!streamAwake_) {
                     streamAwake_ = true;
                     activeChunksSinceCommit_ = bgmDipChunks_ = 0;
-                    bgmFloorRms_ = std::clamp(std::min(bgmFloorRms_, rms), 0.0008f, 0.035f);
-                    smoothAudibleRms_ = rms;
+                    recentTurnTail_.clear();
+                    bgmFloorRms_ = std::clamp(std::min(bgmFloorRms_, rawRms), 0.0005f, 0.035f);
+                    smoothAudibleRms_ = rawRms;
                     for (auto& pr : preRoll_) {
-                        toPush.push_back(OutboundItem{ OutboundItem::Kind::AudioPcm16k, std::move(pr), {}, true, rms });
+                        recentTurnTail_.push_back(pr);
+                        while (recentTurnTail_.size() > 4u) recentTurnTail_.pop_front();
+                        toPush.push_back(OutboundItem{ OutboundItem::Kind::AudioPcm16k, std::move(pr), {}, true, chunkHasVoice });
                         ++activeChunksSinceCommit_;
                     }
                     preRoll_.clear();
                 }
-                toPush.push_back(OutboundItem{ OutboundItem::Kind::AudioPcm16k, std::move(chunk), {}, true, rms });
+                if (gemManual) {
+                    recentTurnTail_.push_back(chunk);
+                    while (recentTurnTail_.size() > 4u) recentTurnTail_.pop_front();
+                }
+                toPush.push_back(OutboundItem{ OutboundItem::Kind::AudioPcm16k, std::move(chunk), {}, true, chunkHasVoice });
                 ++activeChunksSinceCommit_;
 
-                const bool hadSpeechMod = smoothAudibleRms_ > std::max(0.0045f, bgmFloorRms_ * 1.38f);
-                if (rms < bgmFloorRms_) bgmFloorRms_ = std::max(0.0006f, bgmFloorRms_ * 0.76f + rms * 0.24f);
-                else bgmFloorRms_ = std::min(0.035f, bgmFloorRms_ * (hadSpeechMod ? 0.992f : 0.980f) +
-                                                     rms * (hadSpeechMod ? 0.008f : 0.020f));
-
-                const bool atBgmBed = gemManual && hadSpeechMod &&
-                                      (rms <= bgmFloorRms_ * 1.30f) && (rms <= smoothAudibleRms_ * 0.58f);
-                if (atBgmBed) {
-                    ++bgmDipChunks_;
-                    smoothAudibleRms_ = smoothAudibleRms_ * 0.97f + rms * 0.03f;
-                } else {
-                    bgmDipChunks_ = 0;
-                    const float aEnv = (smoothAudibleRms_ <= 0.0f) ? 1.0f : ((rms > smoothAudibleRms_) ? 0.28f : 0.06f);
-                    smoothAudibleRms_ = smoothAudibleRms_ * (1.0f - aEnv) + rms * aEnv;
+                const bool quietSpeakerSwitch = (smoothAudibleRms_ > 0.0f && rawRms < smoothAudibleRms_ * 0.30f &&
+                                                 agc.voiceRatio >= 0.55f && agc.localSnr >= 2.0f);
+                if (quietSpeakerSwitch) {
+                    smoothAudibleRms_ = rawRms;
+                    bgmFloorRms_ = std::min(bgmFloorRms_, rawRms * 0.65f);
                 }
 
-                const bool bgmPauseCommit = gemManual && (activeChunksSinceCommit_ >= 24u && bgmDipChunks_ >= 8u);
+                const bool hadSpeechMod = smoothAudibleRms_ > std::max(0.0012f, bgmFloorRms_ * 1.38f);
+                if (rawRms < bgmFloorRms_) bgmFloorRms_ = std::max(0.0003f, bgmFloorRms_ * 0.76f + rawRms * 0.24f);
+                else bgmFloorRms_ = std::min(0.035f, bgmFloorRms_ * (hadSpeechMod ? 0.992f : 0.980f) +
+                                                     rawRms * (hadSpeechMod ? 0.008f : 0.020f));
+
+                const bool atBgmBed = gemManual && !quietSpeakerSwitch && hadSpeechMod &&
+                                      (rawRms <= bgmFloorRms_ * 1.30f) && (rawRms <= smoothAudibleRms_ * 0.58f);
+                if (atBgmBed) {
+                    ++bgmDipChunks_;
+                    smoothAudibleRms_ = smoothAudibleRms_ * 0.97f + rawRms * 0.03f;
+                } else {
+                    bgmDipChunks_ = 0;
+                    const float aEnv = (smoothAudibleRms_ <= 0.0f) ? 1.0f : ((rawRms > smoothAudibleRms_) ? 0.28f : 0.06f);
+                    smoothAudibleRms_ = smoothAudibleRms_ * (1.0f - aEnv) + rawRms * aEnv;
+                }
+
+                const uint64_t lastChgMs = gemManual ? openTurnLastTextChangeMs_.load(std::memory_order_acquire) : 0ULL;
+                const uint8_t punctSt = gemManual ? openTurnPunctState_.load(std::memory_order_acquire) : 0u;
+                const bool hasInt = (lastChgMs != 0ULL);
+                const uint64_t nowMs = hasInt ? platform::monotonicMs() : 0ULL;
+                const uint64_t sinceChgMs = (hasInt && nowMs >= lastChgMs) ? (nowMs - lastChgMs) : 0ULL;
+
+                const bool pureBgmFlush = gemManual && !hasInt &&
+                    ((activeChunksSinceCommit_ >= 80u && bgmDipChunks_ >= 2u) || activeChunksSinceCommit_ >= 90u);
+                const bool bgmPauseCommit = gemManual &&
+                    ((activeChunksSinceCommit_ >= 24u && bgmDipChunks_ >= 8u) ||
+                     (hasInt && punctSt == 2u && activeChunksSinceCommit_ >= 48u &&
+                      ((sinceChgMs >= 650ULL && bgmDipChunks_ >= 2u) || sinceChgMs >= 980ULL)) ||
+                     (hasInt && activeChunksSinceCommit_ >= 20u &&
+                      ((punctSt == 2u && sinceChgMs >= 1350ULL) || sinceChgMs >= 1750ULL)) ||
+                     (hasInt && punctSt >= 1u && activeChunksSinceCommit_ >= 100u &&
+                      sinceChgMs >= 450ULL && bgmDipChunks_ >= 2u));
                 const uint32_t softValley = gemManual ? 135u : 240u;
                 const uint32_t hardValley = gemManual ? 165u : 280u;
                 const bool energyValleySafetyCut = manualFraming &&
-                    ((activeChunksSinceCommit_ >= softValley &&
-                      ((prevAudibleRms_ > 0.0f && rms < prevAudibleRms_ * 0.58f) ||
-                       (smoothAudibleRms_ > 0.0f && rms < smoothAudibleRms_ * 0.62f))) ||
+                    ((activeChunksSinceCommit_ >= softValley && (!gemManual || !hasInt || punctSt >= 1u || bgmDipChunks_ >= 2u) &&
+                      ((prevAudibleRms_ > 0.0f && rawRms < prevAudibleRms_ * 0.58f) ||
+                       (smoothAudibleRms_ > 0.0f && rawRms < smoothAudibleRms_ * 0.62f))) ||
                      activeChunksSinceCommit_ >= hardValley);
-                prevAudibleRms_ = rms;
-                if (bgmPauseCommit || energyValleySafetyCut) {
-                    toPush.push_back(OutboundItem{ OutboundItem::Kind::FlushEnd, {}, {}, false, 0.0f });
+                prevAudibleRms_ = rawRms;
+                if (pureBgmFlush || bgmPauseCommit || energyValleySafetyCut) {
+                    toPush.push_back(OutboundItem{ OutboundItem::Kind::FlushEnd, {}, {}, false, false });
+                    openTurnLastTextChangeMs_.store(0, std::memory_order_release);
+                    openTurnPunctState_.store(0, std::memory_order_release);
                     activeChunksSinceCommit_ = bgmDipChunks_ = 0;
-                    smoothAudibleRms_ = rms;
+                    smoothAudibleRms_ = rawRms;
+                    if (pureBgmFlush) {
+                        streamAwake_ = false;
+                        preRoll_ = std::move(recentTurnTail_);
+                    }
+                    recentTurnTail_.clear();
                 }
             } else if (streamAwake_) {
                 ++silentChunksSinceVoice_;
                 bgmDipChunks_ = 0;
                 prevAudibleRms_ = 0.0f;
                 smoothAudibleRms_ *= 0.85f;
-                bgmFloorRms_ = std::max(0.0006f, bgmFloorRms_ * 0.82f + rms * 0.18f);
+                bgmFloorRms_ = std::max(0.0003f, bgmFloorRms_ * 0.82f + rawRms * 0.18f);
                 if (gemManual) {
                     const uint32_t fullPauseChunks = (activeChunksSinceCommit_ >= 85u) ? 3u
                         : ((activeChunksSinceCommit_ >= 25u) ? 5u : 7u);
-                    toPush.push_back(OutboundItem{ OutboundItem::Kind::AudioPcm16k, std::move(chunk), {}, false, rms });
+                    toPush.push_back(OutboundItem{ OutboundItem::Kind::AudioPcm16k, std::move(chunk), {}, false, false });
                     if (silentChunksSinceVoice_ >= fullPauseChunks) {
                         if (activeChunksSinceCommit_ >= 1u) {
-                            toPush.push_back(OutboundItem{ OutboundItem::Kind::FlushEnd, {}, {}, false, 0.0f });
+                            toPush.push_back(OutboundItem{ OutboundItem::Kind::FlushEnd, {}, {}, false, false });
+                            openTurnLastTextChangeMs_.store(0, std::memory_order_release);
+                            openTurnPunctState_.store(0, std::memory_order_release);
                             activeChunksSinceCommit_ = 0;
                         }
                         streamAwake_ = false;
                         preRoll_.clear();
+                        recentTurnTail_.clear();
                     }
                 } else if (oaiManual) {
                     const uint32_t fullPauseChunks = (activeChunksSinceCommit_ <= 12u) ? 4u : 6u;
@@ -373,7 +414,6 @@ void RealtimeCaptionSession::pushPcm16(const int16_t* samples, size_t count) {
                     OutboundItem it;
                     it.kind = OutboundItem::Kind::AudioPcm16k;
                     it.pcm = saveForPreRoll ? chunk : std::move(chunk);
-                    it.rawRms = rms;
                     toPush.push_back(std::move(it));
                     const bool monologueBreathCommit =
                         (activeChunksSinceCommit_ >= 110u && silentChunksSinceVoice_ >= 3u) ||
@@ -381,23 +421,23 @@ void RealtimeCaptionSession::pushPcm16(const int16_t* samples, size_t count) {
                         (activeChunksSinceCommit_ >= 220u && silentChunksSinceVoice_ >= 1u);
                     if (saveForPreRoll) {
                         if (activeChunksSinceCommit_ >= 1) {
-                            toPush.push_back(OutboundItem{ OutboundItem::Kind::FlushEnd, {}, {}, false, 0.0f });
+                            toPush.push_back(OutboundItem{ OutboundItem::Kind::FlushEnd, {}, {}, false, false });
                             activeChunksSinceCommit_ = 0;
                         }
                         streamAwake_ = false;
                         preRoll_.clear();
                         preRoll_.push_back(std::move(chunk));
                     } else if (monologueBreathCommit) {
-                        toPush.push_back(OutboundItem{ OutboundItem::Kind::FlushEnd, {}, {}, false, 0.0f });
+                        toPush.push_back(OutboundItem{ OutboundItem::Kind::FlushEnd, {}, {}, false, false });
                         activeChunksSinceCommit_ = 0;
                     }
                 } else {
                     const uint32_t maxTrailSilent = (cfg_.kind == RealtimeStreamKind::GeminiLiveTranslate)
                         ? 22u : (isGemini ? 30u : 24u);
                     if (silentChunksSinceVoice_ <= maxTrailSilent) {
-                        toPush.push_back(OutboundItem{ OutboundItem::Kind::AudioPcm16k, std::move(chunk), {}, false, rms });
+                        toPush.push_back(OutboundItem{ OutboundItem::Kind::AudioPcm16k, std::move(chunk), {}, false, false });
                     } else {
-                        toPush.push_back(OutboundItem{ OutboundItem::Kind::FlushEnd, {}, {}, false, 0.0f });
+                        toPush.push_back(OutboundItem{ OutboundItem::Kind::FlushEnd, {}, {}, false, false });
                         streamAwake_ = false;
                         activeChunksSinceCommit_ = 0;
                         preRoll_.clear();
@@ -451,13 +491,12 @@ void RealtimeCaptionSession::setPaused(bool paused) {
             std::lock_guard<std::mutex> alk(audioMu_);
             chunkAccum_.clear();
             preRoll_.clear();
+            recentTurnTail_.clear();
             streamAwake_ = false;
-            silentChunksSinceVoice_ = 0;
-            activeChunksSinceCommit_ = 0;
-            bgmDipChunks_ = 0;
+            silentChunksSinceVoice_ = activeChunksSinceCommit_ = bgmDipChunks_ = 0;
             bgmFloorRms_ = 0.0015f;
-            prevAudibleRms_ = 0.0f;
-            smoothAudibleRms_ = 0.0f;
+            prevAudibleRms_ = smoothAudibleRms_ = 0.0f;
+            speechLeveler_.reset();
         }
         {
             std::lock_guard<std::mutex> qlk(queueMu_);
@@ -502,7 +541,10 @@ void RealtimeCaptionSession::flushActiveSpeech() {
         activeChunksSinceCommit_ = 0;
         bgmDipChunks_ = 0;
         preRoll_.clear();
+        recentTurnTail_.clear();
     }
+    openTurnLastTextChangeMs_.store(0, std::memory_order_release);
+    openTurnPunctState_.store(0, std::memory_order_release);
     hearingSpeech_.store(false, std::memory_order_release);
     silentAudioChunks_.store(99u, std::memory_order_release);
     if (!hadAwake) return;
@@ -586,20 +628,11 @@ void RealtimeCaptionSession::flushLiveTranslateAccumIfNeeded(bool force) {
         const std::string cleanOut = sanitizeCaptionTranscript(liveTransOutAccum_, /*streamingPartial=*/false, /*isTranslation=*/true);
         const std::string cleanLang = filterRealtimeDetectedLang(liveTransLastInLang_, cleanIn);
         const uint64_t tid = (liveTransTurnId_ != 0) ? liveTransTurnId_ : ++nextTurnId_;
-        liveTransTurnId_ = 0;
-        liveTransInAccum_.clear();
-        liveTransOutAccum_.clear();
-        liveTransLastUpdateMs_ = 0;
-        liveTransLastInMs_ = 0;
+        liveTransTurnId_ = liveTransLastUpdateMs_ = liveTransLastInMs_ = 0;
+        liveTransInAccum_.clear(); liveTransOutAccum_.clear();
         liveTransInputFinished_ = false;
         if (!cleanIn.empty()) {
-            flushUpd.turnId = tid;
-            flushUpd.stablePrefix = cleanIn;
-            flushUpd.fullText = cleanIn;
-            flushUpd.isFinal = true;
-            flushUpd.hasNativeTranslation = true;
-            flushUpd.nativeTranslation = cleanOut;
-            flushUpd.detectedLanguageCode = cleanLang;
+            flushUpd = CaptionTurnUpdate{ tid, cleanIn, cleanIn, /*isFinal=*/true, true, cleanOut, false, cleanLang };
             hasFlush = true;
         }
     }
@@ -623,12 +656,10 @@ void RealtimeCaptionSession::flushPendingActivityEndLocked(bool force) {
         const uint64_t tid = (geminiTurnId_ != 0) ? geminiTurnId_ : ++nextTurnId_;
         const std::string text = sanitizeCaptionTranscript(std::move(lastEmittedInterim_), /*streamingPartial=*/false);
         const std::string lang = filterRealtimeDetectedLang(std::move(lastInterimLangCode_), text);
-        geminiTurnId_ = 0;
-        interimStableFrames_ = 0;
-        lastEmittedInterim_.clear();
-        lastInterimLangCode_.clear();
-        hadInterimInOpenTurn_ = false;
+        geminiTurnId_ = interimStableFrames_ = 0;
         activityEndPendingMs_ = 0;
+        lastEmittedInterim_.clear(); lastInterimLangCode_.clear();
+        hadInterimInOpenTurn_ = false;
         if (!text.empty()) {
             sealUpd = CaptionTurnUpdate{ tid, text, text, /*isFinal=*/true, false, {}, /*atomicTurnRow=*/true, lang };
             hasSeal = true;
@@ -636,6 +667,8 @@ void RealtimeCaptionSession::flushPendingActivityEndLocked(bool force) {
     }
     if (hasSeal && !stopRequested_.load(std::memory_order_acquire)) {
         openInterimEstTokens_.store(0, std::memory_order_release);
+        openTurnLastTextChangeMs_.store(0, std::memory_order_release);
+        openTurnPunctState_.store(0, std::memory_order_release);
         serverFinalSeq_.fetch_add(1, std::memory_order_acq_rel);
         emitTurnUpdateLocked(sealUpd);
     }
@@ -871,7 +904,13 @@ void RealtimeCaptionSession::handleIncomingJson(const std::shared_ptr<WsConnStat
                     if (textChanged || newlyLearnedLang) {
                         if (geminiTurnId_ == 0) geminiTurnId_ = ++nextTurnId_;
                         curTurnId = geminiTurnId_;
-                        if (textChanged) lastEmittedInterim_ = clean;
+                        if (textChanged) {
+                            lastEmittedInterim_ = clean;
+                            openTurnLastTextChangeMs_.store(nowMs, std::memory_order_release);
+                            const uint8_t pSt = endsWithTerminalSentencePunct(clean) ? 2u
+                                : (endsWithClauseOrSentencePunct(clean) ? 1u : 0u);
+                            openTurnPunctState_.store(pSt, std::memory_order_release);
+                        }
                         hadInterimInOpenTurn_ = true;
                         emit = true;
                     }
@@ -926,6 +965,8 @@ void RealtimeCaptionSession::handleIncomingJson(const std::shared_ptr<WsConnStat
             }
             lang = filterRealtimeDetectedLang(lang, clean);
             openInterimEstTokens_.store(0, std::memory_order_release);
+            openTurnLastTextChangeMs_.store(0, std::memory_order_release);
+            openTurnPunctState_.store(0, std::memory_order_release);
             if (!clean.empty()) {
                 serverTranscriptRxSeq_.fetch_add(1, std::memory_order_acq_rel);
                 manualEmptyTurnStreak_.store(0, std::memory_order_release);

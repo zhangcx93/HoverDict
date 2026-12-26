@@ -215,8 +215,7 @@ void testCaptionUiPresentationAndAnimation() {
 
     // 5) Bottom-edge wrap lag clamp, smooth context-focus dimming, hover-freeze & dip-free glass morph
     {
-        // Bottom-edge wrap lag clamp: when pinnedToLive grows by +30 DIP, scrollY immediately advances
-        // within 14 DIP of maxScrollY so the new bottom line is visible on Frame 0 while still gliding smoothly!
+        // Zero Frame-0 jump on normal line wraps (+30 DIP) & splits (+58 DIP), with bounded burst ceiling:
         ui::CaptionPresentationState growSt;
         std::vector<ui::CaptionFeedBlockMetric> b1{ { 1, 2.0f, 180.0f } };
         growSt.reconcileFeedScroll(b1, 186.0f, 180.0f, growSt.captureScrollAnchor({}), true);
@@ -224,7 +223,24 @@ void testCaptionUiPresentationAndAnimation() {
         const auto ancBeforeWrap = growSt.captureScrollAnchor(b1);
         std::vector<ui::CaptionFeedBlockMetric> b2{ { 1, 2.0f, 210.0f } };
         growSt.reconcileFeedScroll(b2, 216.0f, 180.0f, ancBeforeWrap, false);
-        EXPECT_TRUE(growSt.targetScrollY - growSt.scrollY <= 14.01f);
+        // Frame 0 MUST hold 6.0f (0.0 DIP teleport!) and glide smoothly upward to targetScrollY = 36.0f!
+        EXPECT_TRUE(std::fabs(growSt.scrollY - 6.0f) < 0.01f);
+        EXPECT_TRUE(std::fabs(growSt.targetScrollY - 36.0f) < 0.01f);
+        EXPECT_TRUE(growSt.isScrollMoving());
+        float prevGrowY = growSt.scrollY;
+        for (int f = 0; f < 60 && growSt.isScrollMoving(); ++f) {
+            growSt.stepScroll(1.0f / 60.0f);
+            EXPECT_TRUE(growSt.scrollY >= prevGrowY - 0.001f);
+            prevGrowY = growSt.scrollY;
+        }
+        EXPECT_TRUE(!growSt.isScrollMoving());
+        EXPECT_TRUE(std::fabs(growSt.scrollY - 36.0f) < 0.01f);
+
+        // Massive multi-paragraph burst (+300 DIP) clamps lag to `max(84, bodyH * 0.72)` = 129.6 DIP
+        const auto ancBeforeBurst = growSt.captureScrollAnchor(b2);
+        std::vector<ui::CaptionFeedBlockMetric> bBurst{ { 1, 2.0f, 510.0f } };
+        growSt.reconcileFeedScroll(bBurst, 516.0f, 180.0f, ancBeforeBurst, false);
+        EXPECT_TRUE(growSt.targetScrollY - growSt.scrollY <= 130.0f);
         EXPECT_TRUE(growSt.isScrollMoving());
 
         // Smooth context-focus dimming when segment 2 pushes segment 1 out of the primary slot
@@ -792,5 +808,117 @@ void testCaptionUiPresentationAndAnimation() {
         EXPECT_TRUE(!errPs.receiveSnapshot(withErr, &immDup) && !immDup);
         bool immClr = false;
         EXPECT_TRUE(errPs.receiveSnapshot(base, &immClr) && immClr);
+    }
+
+    // 9) Dual-track `SplitCarryTransfer` 2D peeled-word glide + continuous 2D `FocusCursorState`
+    //    tracking (word reveal, carriage-return wrap, split glide lock, merge_prev fold, & amber correction pulse)
+    {
+        ui::CaptionTextAnimator anim;
+        std::vector<CaptionSegment> pre{
+            CaptionSegment{
+                1,
+                "First complete thought. Second clause gliding",
+                "\xE7\xAC\xAC\xE4\xB8\x80\xE4\xB8\xAA\xE5\xAE\x8C\xE6\x95\xB4\xE8\xA7\x82\xE7\x82\xB9\xE3\x80\x82\xE7\xAC\xAC\xE4\xBA\x8C\xE4\xB8\xAA\xE5\x88\x86\xE5\x8F\xA5\xE5\xB9\xB3\xE6\xBB\x91",
+                true, false, 100
+            }
+        };
+        anim.syncFromSegments(pre, /*snapImmediate=*/true);
+        anim.setCursorTarget(/*isTranslation=*/false, 540.0f, 6.0f, 14.0f, /*snapImmediate=*/true);
+        anim.setCursorTarget(/*isTranslation=*/true, 490.0f, 30.0f, 15.0f, /*snapImmediate=*/true);
+        EXPECT_TRUE(std::fabs(anim.sourceCursor().visualX - 540.0f) < 0.01f);
+        EXPECT_TRUE(std::fabs(anim.translationCursor().visualX - 490.0f) < 0.01f);
+
+        // 9a) Split 1 -> 2 peels already-shown trailing words onto child segment 2 on BOTH tracks!
+        std::vector<CaptionSegment> postSplit{
+            CaptionSegment{
+                1,
+                "First complete thought.",
+                "\xE7\xAC\xAC\xE4\xB8\x80\xE4\xB8\xAA\xE5\xAE\x8C\xE6\x95\xB4\xE8\xA7\x82\xE7\x82\xB9\xE3\x80\x82",
+                false, false, 200
+            },
+            CaptionSegment{
+                2,
+                "Second clause gliding",
+                "\xE7\xAC\xAC\xE4\xBA\x8C\xE4\xB8\xAA\xE5\x88\x86\xE5\x8F\xA5\xE5\xB9\xB3\xE6\xBB\x91",
+                true, false, 200
+            }
+        };
+        anim.syncFromSegments(postSplit, /*snapImmediate=*/false);
+        EXPECT_EQ(anim.activeTransfers().size(), static_cast<size_t>(2));
+        for (auto& tr : anim.activeTransfers()) {
+            EXPECT_EQ(tr.fromSegId, static_cast<uint64_t>(1));
+            EXPECT_EQ(tr.toSegId, static_cast<uint64_t>(2));
+            tr.fromX = tr.isTranslation ? 290.0f : 320.0f;
+            tr.fromFeedY = tr.isTranslation ? 30.0f : 6.0f;
+            tr.carriedWidthDip = tr.isTranslation ? 200.0f : 220.0f;
+            tr.originCaptured = true;
+        }
+
+        const auto* origTr = anim.findTransferForTarget(2, /*isTranslation=*/false);
+        const auto* transTr = anim.findTransferForTarget(2, /*isTranslation=*/true);
+        EXPECT_TRUE(origTr != nullptr && transTr != nullptr);
+
+        // Frame 0: peeled child lines start at their exact pre-split (X, Y) glyph origins (0.0 DIP jump!)
+        float gx = 18.0f, gy = 98.0f;
+        EXPECT_TRUE(origTr->resolveGlideOrigin(18.0f, 98.0f, 660.0f, 0.0f, 34.0f, gx, gy));
+        EXPECT_TRUE(std::fabs(gx - 320.0f) < 0.01f);
+        EXPECT_TRUE(std::fabs(gy - 40.0f) < 0.01f); // vp.top(34) + fromFeedY(6) - scroll(0)
+
+        // Step 60 FPS across 0.25s: child line & locked cursor glide monotonically to (18, 98) and retire cleanly
+        float prevGx = gx, prevGy = gy;
+        int glideFrames = 0;
+        for (int f = 0; f < 20; ++f) {
+            bool vd = false;
+            anim.tick(1.0f / 60.0f, true, &vd);
+            const auto* curTr = anim.findTransferForTarget(2, false);
+            if (curTr) {
+                float nx = 18.0f, ny = 98.0f;
+                EXPECT_TRUE(curTr->resolveGlideOrigin(18.0f, 98.0f, 660.0f, 0.0f, 34.0f, nx, ny));
+                EXPECT_TRUE(nx <= prevGx + 0.01f && ny >= prevGy - 0.01f);
+                anim.setCursorTarget(false, nx + 220.0f, (ny - 34.0f), 14.0f, false, /*lockToActiveGlide=*/true);
+                EXPECT_TRUE(std::fabs(anim.sourceCursor().visualX - (nx + 220.0f)) < 0.5f);
+                prevGx = nx;
+                prevGy = ny;
+                ++glideFrames;
+            }
+        }
+        EXPECT_TRUE(glideFrames >= 10);
+        EXPECT_TRUE(anim.activeTransfers().empty());
+
+        // 9b) Carriage-return line wrap (`(610, 64) -> (74, 87)`): zero 536-DIP single-frame teleport!
+        anim.setCursorTarget(false, 610.0f, 64.0f, 14.0f, /*snapImmediate=*/true);
+        anim.setCursorTarget(false, 74.0f, 87.0f, 14.0f, /*snapImmediate=*/false);
+        EXPECT_TRUE(anim.needsContinuousVSync(true, /*focusDimEnabled=*/false));
+        float prevWrapX = anim.sourceCursor().visualX;
+        float maxSingleFrameWrapStep = 0.0f;
+        int wrapIntermediateFrames = 0;
+        for (int f = 0; f < 30 && std::fabs(anim.sourceCursor().visualX - 74.0f) > 0.25f; ++f) {
+            bool vd = false;
+            anim.tick(1.0f / 60.0f, true, &vd, /*focusDimEnabled=*/false);
+            EXPECT_TRUE(vd);
+            const float step = std::hypot(anim.sourceCursor().visualX - prevWrapX,
+                                          anim.sourceCursor().visualFeedY - 64.0f);
+            maxSingleFrameWrapStep = std::max(maxSingleFrameWrapStep, std::fabs(anim.sourceCursor().visualX - prevWrapX));
+            prevWrapX = anim.sourceCursor().visualX;
+            ++wrapIntermediateFrames;
+        }
+        EXPECT_TRUE(wrapIntermediateFrames >= 6);
+        EXPECT_TRUE(maxSingleFrameWrapStep < 220.0f); // Smooth multi-frame sweep instead of 536-DIP 1-frame jump!
+        EXPECT_TRUE(std::fabs(anim.sourceCursor().visualX - 74.0f) <= 0.25f);
+        EXPECT_TRUE(std::fabs(anim.sourceCursor().visualFeedY - 87.0f) <= 0.25f);
+
+        // 9c) Calm in-place `R:` translation correction triggers warm-amber `correctPulse` & decays back to 0 Hz
+        postSplit[1].translation =
+            "\xE7\xAC\xAC\xE4\xBA\x8C\xE4\xB8\xAA\xE5\xAD\x90\xE5\x8F\xA5\xE4\xB8\x9D\xE6\xBB\x91\xE8\xBF\x87\xE6\xB8\xA1";
+        anim.syncFromSegments(postSplit, /*snapImmediate=*/false);
+        bool revDirty = false;
+        anim.tick(1.0f / 60.0f, true, &revDirty, /*focusDimEnabled=*/false);
+        EXPECT_TRUE(anim.translationCursor().correctPulse > 0.85f);
+        EXPECT_TRUE(anim.needsContinuousVSync(true, /*focusDimEnabled=*/false));
+        for (int f = 0; f < 40 && anim.translationCursor().correctPulse > 0.0f; ++f) {
+            anim.tick(1.0f / 60.0f, true, nullptr, /*focusDimEnabled=*/false);
+        }
+        EXPECT_EQ(anim.translationCursor().correctPulse, 0.0f);
+        EXPECT_TRUE(!anim.needsContinuousVSync(true, /*focusDimEnabled=*/false)); // Back to 0 Hz idle!
     }
 }

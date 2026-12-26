@@ -340,10 +340,14 @@ void CaptionWindow::renderFrame(bool isRetry) {
     // 4. Unified Continuous Flowing Transcript Viewport
     const RectF& vp = chrome_.feedViewportDip;
     const float clipPadX = (transMix > 0.02f && transStyle_.lineStripAlpha > 0.01f) ? 8.0f : 3.0f;
-    rt->PushAxisAlignedClip(D2D1::RectF(vp.left - clipPadX, vp.top, vp.right + clipPadX, vp.bottom + 2.0f),
+    const float clipBottom = std::min(hDip - 2.5f, vp.bottom + 6.0f);
+    rt->PushAxisAlignedClip(D2D1::RectF(vp.left - clipPadX, vp.top, vp.right + clipPadX, clipBottom),
                             D2D1_ANTIALIAS_MODE_ALIASED);
 
     if (visualBlocks_.empty()) {
+        telemetry_.hasSourceCaret = telemetry_.hasTransCaret = false;
+        telemetry_.sourceCaretAlpha = telemetry_.transCaretAlpha = 0.0f;
+        telemetry_.blocks.clear();
         if (!errorBannerContent_.visible) {
             ensureStatusTextLayout(vp.width());
             if (statusLayout_.layout) {
@@ -484,18 +488,25 @@ void CaptionWindow::renderFrame(bool isRetry) {
             return SUCCEEDED(compRt->EndDraw());
         };
 
-        auto drawLine = [&](int lineIdx, float fillAlpha, float primaryToneMix,
-                            float caretAlpha, const D2D1_COLOR_F& caretCol) {
-            if (lineIdx < 0) return;
+        auto drawLine = [&](int lineIdx, float fillAlpha, float primaryToneMix, bool hasActiveCaret,
+                            float& outActualX, float& outActualY, bool& outHasGlide) {
+            outHasGlide = false;
+            if (lineIdx < 0) return false;
             const auto& rl = renderedLines_[static_cast<size_t>(lineIdx)];
-            if (!rl.layout) return;
-            const float lx = rl.rectDip.left;
-            const float ly = rl.rectDip.top;
+            if (!rl.layout) return false;
+            float lx = rl.rectDip.left;
+            float ly = rl.rectDip.top;
+            const auto* tr = state_.textAnim.findTransferForTarget(rl.segmentId, rl.isTranslation);
+            const bool hasGlide = (tr != nullptr) &&
+                tr->resolveGlideOrigin(rl.rectDip.left, rl.rectDip.top, vp.right, effScrollY, vp.top, lx, ly);
+            outActualX = lx;
+            outActualY = ly;
+            outHasGlide = hasGlide;
             const float lh = rl.rectDip.height();
-            if (ly + lh <= vp.top + 1.5f || ly >= vp.bottom - 1.0f) return;
+            if (ly + lh <= vp.top + 1.0f || ly >= clipBottom - 0.5f) return true;
 
             if (transMix > 0.02f && transStyle_.lineStripAlpha > 0.01f) {
-                const float rightPad = (caretAlpha > 0.02f) ? 14.0f : 7.0f;
+                const float rightPad = hasActiveCaret ? 14.0f : 7.0f;
                 const float stripRight = std::min(vp.right + 6.0f, lx + rl.contentWidthDip + rightPad);
                 rt->FillRoundedRectangle(
                     D2D1::RoundedRect(D2D1::RectF(lx - 7.0f, ly - 1.5f, stripRight, ly + lh + 1.5f), 5.0f, 5.0f),
@@ -528,7 +539,7 @@ void CaptionWindow::renderFrame(bool isRetry) {
                 auto blitCachedBitmap = [&](ID2D1Bitmap* bmp, float wB, float hB, float padB, bool hasSubRect) {
                     const float drawX = lx - padB;
                     const float drawY = ly - padB;
-                    const bool pixelAligned = !scrollMoving &&
+                    const bool pixelAligned = !scrollMoving && !hasGlide &&
                         std::fabs(drawX * sc - std::round(drawX * sc)) < 0.06f &&
                         std::fabs(drawY * sc - std::round(drawY * sc)) < 0.06f;
                     const D2D1_RECT_F dstR = D2D1::RectF(drawX, drawY, drawX + wB, drawY + hB);
@@ -684,58 +695,129 @@ void CaptionWindow::renderFrame(bool isRetry) {
                 rt->DrawTextLayout(D2D1::Point2F(lx, ly), rl.layout.Get(),
                                    brushA(ui::withAlpha(lerpColorF(cardCol, transCol, transMix), fillAlpha)));
             }
+            return true;
+        };
 
-            if (caretAlpha > 0.02f && rl.text && !rl.text->u16.empty()) {
-                UINT32 hitIdx = static_cast<UINT32>(rl.text->u16.size() - 1);
-                if (hitIdx > 0 && rl.text->u16[hitIdx] >= 0xDC00u && rl.text->u16[hitIdx] <= 0xDFFFu) --hitIdx;
-                FLOAT hx = 0.0f, hy = 0.0f;
-                DWRITE_HIT_TEST_METRICS hm{};
-                if (SUCCEEDED(rl.layout->HitTestTextPosition(hitIdx, TRUE, &hx, &hy, &hm))) {
-                    const float cAlpha = std::clamp(caretAlpha, 0.0f, 1.0f);
-                    const float cx = std::clamp(lx + hx + 2.2f, vp.left, vp.right - 3.6f);
-                    const float caretH = std::max(13.0f, hm.height * 0.76f);
-                    const float cyTop = ly + hy + std::max(1.0f, (hm.height - caretH) * 0.5f);
-                    if (transMix > 0.05f) {
-                        rt->FillRoundedRectangle(
-                            D2D1::RoundedRect(D2D1::RectF(cx - 1.1f, cyTop - 1.0f, cx + 3.5f, cyTop + caretH + 1.0f), 2.1f, 2.1f),
-                            brushA(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.80f * transMix * cAlpha)));
-                    }
-                    rt->FillRoundedRectangle(
-                        D2D1::RoundedRect(D2D1::RectF(cx - 1.5f, cyTop - 1.2f, cx + 3.9f, cyTop + caretH + 1.2f), 2.4f, 2.4f),
-                        brushA(ui::withAlpha(caretCol, 0.24f * cAlpha)));
-                    rt->FillRoundedRectangle(
-                        D2D1::RoundedRect(D2D1::RectF(cx, cyTop, cx + 2.4f, cyTop + caretH), 1.2f, 1.2f),
-                        brushA(ui::withAlpha(caretCol, 0.96f * cAlpha)));
-                }
+        auto updateCaretAnchorFromLine = [&](int lineIdx, float lx, float ly, bool hasGlide, bool isTransCursor) {
+            if (lineIdx < 0) return;
+            const auto& rl = renderedLines_[static_cast<size_t>(lineIdx)];
+            if (!rl.layout || !rl.text || rl.text->u16.empty()) return;
+            UINT32 hitIdx = static_cast<UINT32>(rl.text->u16.size() - 1u);
+            if (hitIdx > 0 && rl.text->u16[hitIdx] >= 0xDC00u && rl.text->u16[hitIdx] <= 0xDFFFu) --hitIdx;
+            FLOAT hx = 0.0f, hy = 0.0f;
+            DWRITE_HIT_TEST_METRICS hm{};
+            if (SUCCEEDED(rl.layout->HitTestTextPosition(hitIdx, TRUE, &hx, &hy, &hm))) {
+                const float cx = std::clamp(lx + hx + 2.2f, vp.left, vp.right - 3.6f);
+                const float caretH = std::max(13.0f, hm.height * 0.76f);
+                const float feedY = (ly - vp.top + effScrollY) + hy + std::max(1.0f, (hm.height - caretH) * 0.5f);
+                state_.textAnim.setCursorTarget(isTransCursor, cx, feedY, caretH, /*snapImmediate=*/false, hasGlide);
             }
         };
 
-        const auto& srcCur = state_.textAnim.sourceCursor();
-        const auto& trCur = state_.textAnim.translationCursor();
-        const D2D1_COLOR_F srcCol = lerpColorF(
+        const D2D1_COLOR_F amberPulseCol = D2D1::ColorF(0.99f, 0.75f, 0.22f, 1.0f);
+        const D2D1_COLOR_F srcBaseCol = lerpColorF(
             dark_ ? D2D1::ColorF(0.22f, 0.74f, 0.97f, 1.0f) : D2D1::ColorF(0.01f, 0.52f, 0.78f, 1.0f),
             D2D1::ColorF(0.28f, 0.82f, 1.0f, 1.0f), transMix);
-        const D2D1_COLOR_F trCol = lerpColorF(
+        const D2D1_COLOR_F trBaseCol = lerpColorF(
             dark_ ? D2D1::ColorF(0.20f, 0.83f, 0.60f, 1.0f) : D2D1::ColorF(0.02f, 0.59f, 0.41f, 1.0f),
             D2D1::ColorF(0.24f, 0.90f, 0.66f, 1.0f), transMix);
 
+        telemetry_.blocks.clear();
+        telemetry_.blocks.reserve(visualBlocks_.size());
+        telemetry_.effectiveScrollYDip = effScrollY;
+        ++telemetry_.frameCount;
+
+        bool matchedSrcAnchor = false;
+        bool matchedTrAnchor = false;
         for (size_t bi = 0; bi < visualBlocks_.size(); ++bi) {
             const auto& blk = visualBlocks_[bi];
+            const auto& srcCurSnap = state_.textAnim.sourceCursor();
+            const auto& trCurSnap = state_.textAnim.translationCursor();
             const float focus = state_.textAnim.segmentFocusFactor(blk.segmentId, blk.isTail, chrome_.tallFeedMode);
             const float cardSlotAlpha = 0.72f + 0.28f * focus;
             const float fillAlpha = cardSlotAlpha + (1.0f - cardSlotAlpha) * transMix;
             const bool singleLineSeg = (blk.origLineIdx < 0 || blk.transLineIdx < 0);
-            const float origCaretA = (blk.origLineIdx >= 0 && blk.segmentId == srcCur.segId) ? srcCur.alpha : 0.0f;
-            float transCaretA = (blk.transLineIdx >= 0 && blk.segmentId == trCur.segId) ? trCur.alpha : 0.0f;
-            D2D1_COLOR_F effTrCol = trCol;
-            if (transCaretA <= 0.02f && blk.origLineIdx < 0 && blk.transLineIdx >= 0 &&
-                blk.segmentId == srcCur.segId && srcCur.alpha > 0.02f) {
-                transCaretA = srcCur.alpha;
-                effTrCol = srcCol;
+            const bool origHasCaret = (blk.origLineIdx >= 0 && blk.segmentId == srcCurSnap.segId && srcCurSnap.alpha > 0.02f);
+            const bool transUsesSrcCaret = (blk.origLineIdx < 0 && blk.transLineIdx >= 0 &&
+                                            blk.segmentId == srcCurSnap.segId && srcCurSnap.alpha > 0.02f &&
+                                            !(blk.segmentId == trCurSnap.segId && trCurSnap.alpha > 0.02f));
+            const bool transHasCaret = (blk.transLineIdx >= 0 &&
+                                        ((blk.segmentId == trCurSnap.segId && trCurSnap.alpha > 0.02f) || transUsesSrcCaret));
+
+            FocalPointTelemetry::BlockPos bp{};
+            bp.segmentId = blk.segmentId;
+            bp.viewportTopDip = blk.topDip;
+            bp.heightDip = blk.heightDip;
+
+            float ox = 0.0f, oy = 0.0f, tx = 0.0f, ty = 0.0f;
+            bool oGlide = false, tGlide = false;
+            bp.hasOrig = drawLine(blk.origLineIdx, fillAlpha, singleLineSeg ? focus : 0.0f, origHasCaret, ox, oy, oGlide);
+            bp.origX = ox;
+            bp.origY = oy;
+            bp.hasTrans = drawLine(blk.transLineIdx, fillAlpha, focus, transHasCaret, tx, ty, tGlide);
+            bp.transX = tx;
+            bp.transY = ty;
+            telemetry_.blocks.push_back(bp);
+
+            if (blk.origLineIdx >= 0 && blk.segmentId == srcCurSnap.segId) {
+                updateCaretAnchorFromLine(blk.origLineIdx, ox, oy, oGlide, /*isTransCursor=*/false);
+                matchedSrcAnchor = true;
             }
-            drawLine(blk.origLineIdx, fillAlpha, singleLineSeg ? focus : 0.0f, origCaretA, srcCol);
-            drawLine(blk.transLineIdx, fillAlpha, focus, transCaretA, effTrCol);
+            if (blk.transLineIdx >= 0) {
+                if (blk.segmentId == trCurSnap.segId) {
+                    updateCaretAnchorFromLine(blk.transLineIdx, tx, ty, tGlide, /*isTransCursor=*/true);
+                    matchedTrAnchor = true;
+                } else if (transUsesSrcCaret) {
+                    updateCaretAnchorFromLine(blk.transLineIdx, tx, ty, tGlide, /*isTransCursor=*/false);
+                    matchedSrcAnchor = true;
+                }
+            }
         }
+
+        auto drawFocusCursor = [&](const ui::CaptionTextAnimator::FocusCursorState& cur,
+                                   bool hasAnchorLine,
+                                   const D2D1_COLOR_F& baseCol,
+                                   bool& outHas, float& outX, float& outY, float& outAlpha,
+                                   float& outPulse, uint64_t& outSegId) {
+            outAlpha = cur.alpha;
+            outPulse = cur.correctPulse;
+            outSegId = cur.segId;
+            if (!hasAnchorLine || cur.alpha <= 0.02f || !cur.hasVisualPos) {
+                outHas = false;
+                return;
+            }
+            const float cAlpha = std::clamp(cur.alpha, 0.0f, 1.0f);
+            const float pulse = std::clamp(cur.correctPulse, 0.0f, 1.0f);
+            const D2D1_COLOR_F col = lerpColorF(baseCol, amberPulseCol, pulse * 0.85f);
+            const float cx = std::clamp(cur.visualX, vp.left, vp.right - 3.6f);
+            const float caretH = std::max(13.0f, cur.visualH);
+            const float cyTop = vp.top + cur.visualFeedY - effScrollY;
+            outHas = true;
+            outX = cx;
+            outY = cyTop;
+            if (cyTop + caretH <= vp.top + 0.5f || cyTop >= clipBottom) return;
+            if (transMix > 0.05f) {
+                rt->FillRoundedRectangle(
+                    D2D1::RoundedRect(D2D1::RectF(cx - 1.1f, cyTop - 1.0f, cx + 3.5f, cyTop + caretH + 1.0f), 2.1f, 2.1f),
+                    brushA(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.80f * transMix * cAlpha)));
+            }
+            const float haloPad = 1.5f + 0.9f * pulse;
+            rt->FillRoundedRectangle(
+                D2D1::RoundedRect(D2D1::RectF(cx - haloPad, cyTop - 1.2f, cx + 2.4f + haloPad, cyTop + caretH + 1.2f), 2.4f, 2.4f),
+                brushA(ui::withAlpha(col, (0.24f + 0.16f * pulse) * cAlpha)));
+            rt->FillRoundedRectangle(
+                D2D1::RoundedRect(D2D1::RectF(cx, cyTop, cx + 2.4f, cyTop + caretH), 1.2f, 1.2f),
+                brushA(ui::withAlpha(col, 0.96f * cAlpha)));
+        };
+
+        const auto& srcCur = state_.textAnim.sourceCursor();
+        const auto& trCur = state_.textAnim.translationCursor();
+        drawFocusCursor(srcCur, matchedSrcAnchor, srcBaseCol,
+                        telemetry_.hasSourceCaret, telemetry_.sourceCaretX, telemetry_.sourceCaretY,
+                        telemetry_.sourceCaretAlpha, telemetry_.sourceCorrectPulse, telemetry_.sourceSegId);
+        drawFocusCursor(trCur, matchedTrAnchor, trBaseCol,
+                        telemetry_.hasTransCaret, telemetry_.transCaretX, telemetry_.transCaretY,
+                        telemetry_.transCaretAlpha, telemetry_.transCorrectPulse, telemetry_.transSegId);
 
         if (lineBitmapCache_.size() > 24) {
             for (auto it = lineBitmapCache_.begin(); it != lineBitmapCache_.end(); ) {

@@ -861,6 +861,8 @@ void RealtimeCaptionSession::handleOpenAiIncomingJson(const std::shared_ptr<WsCo
 
 void RealtimeCaptionSession::discardOpenTurn() {
     openInterimEstTokens_.store(0, std::memory_order_release);
+    openTurnLastTextChangeMs_.store(0, std::memory_order_release);
+    openTurnPunctState_.store(0, std::memory_order_release);
     std::lock_guard<std::mutex> elk(emitMu_);
     std::lock_guard<std::mutex> plk(parseMu_);
     geminiTurnId_ = 0;
@@ -905,6 +907,8 @@ std::vector<int16_t> RealtimeCaptionSession::drainPendingPcm16() {
         }
         streamAwake_ = false;
         silentChunksSinceVoice_ = activeChunksSinceCommit_ = bgmDipChunks_ = 0;
+        recentTurnTail_.clear();
+        speechLeveler_.reset();
     }
     return out;
 }

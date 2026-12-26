@@ -826,7 +826,8 @@ void CaptionReconciler::resetOpenTurnState() {
     openTurnMergedFromPrev_ = openTurnHeldLiveSameLang_ = false;
     openTurnCommittedNormCps_ = 0;
     openTurnGlossary_.clear(); openTurnRawText_.clear(); openTurnPrevRawText_.clear();
-    openTurnMergedPrefix_.clear(); openTurnMergedPrevTrans_.clear(); openTurnCommittedAnchor_.clear();
+    openTurnMergedOrig_.clear(); openTurnMergedPrefix_.clear(); openTurnMergedPrevTrans_.clear();
+    openTurnCommittedPrefix_.clear(); openTurnCommittedAnchor_.clear();
     openTurnCommittedSegIds_.clear(); openTurnSegIds_.clear(); openTurnSegFinalized_.clear();
     openTurnHeldSplit_.clear(); openTurnHeldLiveTrans_.clear();
 }
@@ -849,7 +850,7 @@ bool CaptionReconciler::rollbackOpenTurn(bool keepFirstSlot,
     bool changed = false;
     if (openTurnMergedFromPrev_ && openTurnMergedPrevId_ != 0) {
         if (CaptionSegment* p = findById(openTurnMergedPrevId_)) {
-            p->original = openTurnMergedPrefix_;
+            p->original = !openTurnMergedOrig_.empty() ? openTurnMergedOrig_ : openTurnMergedPrefix_;
             p->translation = openTurnMergedPrevTrans_;
             p->streaming = false;
             p->updatedAtMs = nowMs;
@@ -882,10 +883,12 @@ bool CaptionReconciler::rollbackOpenTurn(bool keepFirstSlot,
         rSeg->streaming = true;
     }
     openTurnCommittedSegIds_.clear();
+    openTurnCommittedPrefix_.clear();
     openTurnCommittedNormCps_ = 0;
     openTurnCommittedAnchor_.clear();
     openTurnMergedFromPrev_ = false;
     openTurnMergedPrevId_ = 0;
+    openTurnMergedOrig_.clear();
     openTurnMergedPrefix_.clear();
     openTurnMergedPrevTrans_.clear();
     openTurnHeldSplit_.clear();

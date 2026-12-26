@@ -321,6 +321,7 @@ if(HOVERDICT_BUILD_APP)
             src/qa/win/qa_helpers.cpp
             src/qa/win/qa_ocr_vision.cpp
             src/qa/win/qa_caption.cpp
+            src/qa/win/qa_caption_live.cpp
             src/qa/win/qa_ui_runner.cpp
             src/capture/win/screen_context_win.cpp
             src/capture/win/screen_capture_win.cpp

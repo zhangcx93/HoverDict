@@ -802,7 +802,112 @@ struct MacCaptionPanel::Impl {
         const auto& vp = chrome.feedViewportDip;
         const CGFloat x0 = std::max<CGFloat>(0.0, vp.left - 8.0);
         const CGFloat x1 = std::min<CGFloat>(static_cast<CGFloat>(winWPts), vp.right + 8.0);
-        return CGRectMake(x0, vp.top, std::max<CGFloat>(0.0, x1 - x0), std::max<CGFloat>(0.0, vp.height() + 2.0));
+        const CGFloat y1 = std::min<CGFloat>(static_cast<CGFloat>(winHPts) - 2.5, vp.bottom + 6.0);
+        return CGRectMake(x0, vp.top, std::max<CGFloat>(0.0, x1 - x0), std::max<CGFloat>(0.0, y1 - vp.top));
+    }
+
+    static uint32_t utf8ByteToUtf16IdxMac(const std::vector<size_t>& u16ToU8, size_t u8Byte) {
+        if (u16ToU8.empty()) return 0;
+        const auto it = std::lower_bound(u16ToU8.begin(), u16ToU8.end(), u8Byte);
+        if (it == u16ToU8.end()) return static_cast<uint32_t>(u16ToU8.size() - 1u);
+        return static_cast<uint32_t>(it - u16ToU8.begin());
+    }
+
+    void capturePendingTransferOrigins() {
+        auto& transfers = state.textAnim.activeTransfers();
+        if (transfers.empty() || renderedLines.empty()) return;
+        for (auto& tr : transfers) {
+            if (tr.originCaptured) continue;
+            for (const auto& rl : renderedLines) {
+                if (rl.segmentId != tr.fromSegId || rl.isTranslation != tr.isTranslation) continue;
+                if (!rl.cached || rl.cached->lines.empty() || rl.cached->u16.empty()) break;
+                const auto& c = *rl.cached;
+                const size_t adjStart = (tr.fromSplitUtf8Byte > rl.leadingTrimBytes)
+                    ? (tr.fromSplitUtf8Byte - rl.leadingTrimBytes)
+                    : 0u;
+                const CFIndex startIdx = static_cast<CFIndex>(std::min<uint32_t>(
+                    static_cast<uint32_t>(c.u16.size() - 1u), utf8ByteToUtf16IdxMac(c.u16ToU8, adjStart)));
+                const MacCtLineMetric* hitLm = &c.lines.back();
+                for (const auto& lm : c.lines) {
+                    if (startIdx >= lm.strRange.location &&
+                        startIdx < lm.strRange.location + std::max<CFIndex>(1, lm.strRange.length)) {
+                        hitLm = &lm;
+                        break;
+                    }
+                }
+                if (hitLm && hitLm->line) {
+                    const CGFloat offX = CTLineGetOffsetForStringIndex(hitLm->line, startIdx, nullptr);
+                    const float hx = static_cast<float>(hitLm->originX + offX);
+                    const CFIndex endIdx = static_cast<CFIndex>(std::min<uint32_t>(
+                        static_cast<uint32_t>(c.u16.size()),
+                        utf8ByteToUtf16IdxMac(c.u16ToU8, adjStart + tr.carriedUtf8Bytes)));
+                    const MacCtLineMetric* endLm = hitLm;
+                    if (endIdx > startIdx) {
+                        const CFIndex probeIdx = endIdx - 1;
+                        for (const auto& lm : c.lines) {
+                            if (probeIdx >= lm.strRange.location &&
+                                probeIdx < lm.strRange.location + std::max<CFIndex>(1, lm.strRange.length)) {
+                                endLm = &lm;
+                                break;
+                            }
+                        }
+                    }
+                    if (endLm && endLm != hitLm && endLm->topDip > hitLm->topDip + 4.0f) {
+                        tr.fromX = rl.rectDip.left;
+                        tr.fromFeedY = rl.feedTopDip + endLm->topDip;
+                        tr.carriedWidthDip = std::max(16.0f, c.contentWidthDip);
+                    } else {
+                        tr.fromX = rl.rectDip.left + hx;
+                        tr.fromFeedY = rl.feedTopDip + hitLm->topDip;
+                        if (endIdx > startIdx && endIdx <= hitLm->strRange.location + hitLm->strRange.length) {
+                            const CGFloat endOffX = CTLineGetOffsetForStringIndex(hitLm->line, endIdx, nullptr);
+                            tr.carriedWidthDip = std::max(16.0f, static_cast<float>(endOffX - offX));
+                        } else {
+                            tr.carriedWidthDip = std::max(16.0f, c.contentWidthDip - hx);
+                        }
+                    }
+                    tr.originCaptured = true;
+                }
+                break;
+            }
+        }
+    }
+
+    void syncCursorTargetsFromLayouts(bool snapImmediate) {
+        if (visualBlocks.empty()) return;
+        const auto& vp = chrome.feedViewportDip;
+        const float effScrollY = state.effectiveScrollY(static_cast<float>(currentBackingScale()));
+        const auto& srcCur = state.textAnim.sourceCursor();
+        const auto& trCur = state.textAnim.translationCursor();
+
+        auto updateFromLine = [&](int lineIdx, bool isTranslationCursor) {
+            if (lineIdx < 0) return;
+            const auto& rl = renderedLines[static_cast<size_t>(lineIdx)];
+            if (!rl.cached || !rl.cached->hasCaretAnchor) return;
+            const auto& c = *rl.cached;
+            float winX = rl.rectDip.left;
+            float winY = vp.top + rl.feedTopDip - effScrollY;
+            const auto* tr = state.textAnim.findTransferForTarget(rl.segmentId, rl.isTranslation);
+            const bool hasGlide = (tr != nullptr) &&
+                tr->resolveGlideOrigin(rl.rectDip.left, winY, vp.right, effScrollY, vp.top, winX, winY);
+            const float cx = std::clamp(winX + c.caretX + 2.2f, vp.left, vp.right - 3.6f);
+            const float ch = std::max(13.0f, c.caretLineH * 0.76f);
+            const float feedY = (winY - vp.top + effScrollY) + c.caretTop + std::max(1.0f, (c.caretLineH - ch) * 0.5f);
+            state.textAnim.setCursorTarget(isTranslationCursor, cx, feedY, ch, snapImmediate, hasGlide);
+        };
+
+        for (const auto& blk : visualBlocks) {
+            if (blk.origLineIdx >= 0 && blk.segmentId == srcCur.segId) {
+                updateFromLine(blk.origLineIdx, false);
+            }
+            if (blk.transLineIdx >= 0) {
+                if (blk.segmentId == trCur.segId) {
+                    updateFromLine(blk.transLineIdx, true);
+                } else if (blk.origLineIdx < 0 && blk.segmentId == srcCur.segId) {
+                    updateFromLine(blk.transLineIdx, false);
+                }
+            }
+        }
     }
 
     void syncPanelBackdropProperties() {
@@ -1171,28 +1276,29 @@ struct MacCaptionPanel::Impl {
 
         if (!statusTextLayer.hidden) statusTextLayer.hidden = YES;
         const uint64_t syncGen = ++lineLayerSyncGen;
-        const auto& srcCur = state.textAnim.sourceCursor();
-        const auto& trCur = state.textAnim.translationCursor();
-        const ui::RgbaColor srcCol = (dark || transStyleActive)
+        const ui::RgbaColor amberPulseCol{ 0.99f, 0.75f, 0.22f, 1.0f };
+        const ui::RgbaColor srcBaseCol = (dark || transStyleActive)
             ? ui::RgbaColor{ 0.22f, 0.74f, 0.97f, 1.0f }
             : ui::RgbaColor{ 0.01f, 0.52f, 0.78f, 1.0f };
-        const ui::RgbaColor trCol = (dark || transStyleActive)
+        const ui::RgbaColor trBaseCol = (dark || transStyleActive)
             ? ui::RgbaColor{ 0.20f, 0.83f, 0.60f, 1.0f }
             : ui::RgbaColor{ 0.02f, 0.59f, 0.41f, 1.0f };
 
-        bool placedOrigCaret = false;
-        bool placedTransCaret = false;
+        bool matchedOrigCaret = false;
+        bool matchedTransCaret = false;
 
-        auto placeCaret = [&](CALayer* pill, CALayer* halo, CaretLayerCache& cache,
-                              float lineLocalX, float lineFeedY,
-                              const MacCachedLineLayout& c,
-                              float caretAlpha, const ui::RgbaColor& col) {
-            if (!pill || !halo || caretAlpha <= 0.02f || !c.hasCaretAnchor) return false;
-            const float ca = std::clamp(caretAlpha, 0.0f, 1.0f);
+        auto placeCaretFromState = [&](CALayer* pill, CALayer* halo, CaretLayerCache& cache,
+                                       const ui::CaptionTextAnimator::FocusCursorState& cur,
+                                       bool hasAnchor, const ui::RgbaColor& baseCol) {
+            if (!pill || !halo || !hasAnchor || cur.alpha <= 0.02f || !cur.hasVisualPos) return false;
+            const float ca = std::clamp(cur.alpha, 0.0f, 1.0f);
+            const float pulse = std::clamp(cur.correctPulse, 0.0f, 1.0f);
+            const ui::RgbaColor col = lerpRgba(baseCol, amberPulseCol, pulse * 0.85f);
+            const float minX = static_cast<float>(vp.left - clipCg.origin.x);
             const float maxX = static_cast<float>(vp.right - clipCg.origin.x) - 3.6f;
-            const float cx = std::clamp(lineLocalX + c.caretX + 2.2f, 0.0f, maxX);
-            const float ch = std::max(13.0f, c.caretLineH * 0.76f);
-            const float cyTop = lineFeedY + c.caretTop + std::max(1.0f, (c.caretLineH - ch) * 0.5f);
+            const float cx = std::clamp(cur.visualX - static_cast<float>(clipCg.origin.x), minX, maxX);
+            const float ch = std::max(13.0f, cur.visualH);
+            const float cyTop = cur.visualFeedY;
             const CGRect nextPillFrame = CGRectMake(cx, cyTop, 2.4, ch);
             const CGRect nextHaloFrame = CGRectMake(cx - 1.1, cyTop - 1.0, 4.6, ch + 2.0);
             const uint32_t colKey =
@@ -1245,22 +1351,26 @@ struct MacCaptionPanel::Impl {
         const bool useStrip = (transStyleActive && transStyle.lineStripAlpha > 0.01f);
 
         for (const auto& blk : visualBlocks) {
+            const auto& srcCurSnap = state.textAnim.sourceCursor();
+            const auto& trCurSnap = state.textAnim.translationCursor();
             const float focus = state.textAnim.segmentFocusFactor(
                 blk.segmentId, blk.isTail, chrome.tallFeedMode);
             const float cardSlotAlpha = 0.72f + 0.28f * focus;
             const float lineAlpha = transStyleActive ? 1.0f : cardSlotAlpha;
 
-            auto syncLineLayer = [&](int lineIdx, float caretAlpha, const ui::RgbaColor& caretCol,
-                                     bool isOrigCaretSlot) {
+            auto syncLineLayer = [&](int lineIdx, bool updateCursorSlot, bool isTransCursorSlot) {
                 if (lineIdx < 0) return;
                 const auto& rl = renderedLines[static_cast<size_t>(lineIdx)];
                 if (!rl.cached || rl.cached->lines.empty()) return;
                 const auto& c = *rl.cached;
 
-                const float winX = rl.rectDip.left;
-                const float winY = vp.top + rl.feedTopDip - effScrollY;
+                float winX = rl.rectDip.left;
+                float winY = vp.top + rl.feedTopDip - effScrollY;
+                const auto* tr = state.textAnim.findTransferForTarget(rl.segmentId, rl.isTranslation);
+                const bool hasGlide = (tr != nullptr) &&
+                    tr->resolveGlideOrigin(rl.rectDip.left, winY, vp.right, effScrollY, vp.top, winX, winY);
                 const float lh = rl.rectDip.height();
-                if (winY + lh <= vp.top - 4.0f || winY >= vp.bottom + 4.0f) return;
+                if (winY + lh <= vp.top - 4.0f || winY >= vp.bottom + 8.0f) return;
 
                 const uint64_t cacheKey = (rl.segmentId << 1u) | (rl.isTranslation ? 1u : 0u);
                 HoverDictCaptionLineLayer* lyr = nil;
@@ -1323,28 +1433,30 @@ struct MacCaptionPanel::Impl {
                 }
                 if (lyr.hidden) lyr.hidden = NO;
 
-                if (caretAlpha > 0.02f) {
-                    if (isOrigCaretSlot) {
-                        placedOrigCaret = placeCaret(origCaretLayer, origCaretHaloLayer, origCaretCache,
-                                                     localX, feedY, c, caretAlpha, caretCol);
-                    } else {
-                        placedTransCaret = placeCaret(transCaretLayer, transCaretHaloLayer, transCaretCache,
-                                                      localX, feedY, c, caretAlpha, caretCol);
-                    }
+                if (updateCursorSlot && c.hasCaretAnchor) {
+                    const float cx = std::clamp(winX + c.caretX + 2.2f, vp.left, vp.right - 3.6f);
+                    const float ch = std::max(13.0f, c.caretLineH * 0.76f);
+                    const float anchorFeedY = feedY + c.caretTop + std::max(1.0f, (c.caretLineH - ch) * 0.5f);
+                    state.textAnim.setCursorTarget(isTransCursorSlot, cx, anchorFeedY, ch, false, hasGlide);
+                    if (isTransCursorSlot) matchedTransCaret = true;
+                    else matchedOrigCaret = true;
                 }
             };
 
-            const float origA = (blk.origLineIdx >= 0 && blk.segmentId == srcCur.segId) ? srcCur.alpha : 0.0f;
-            float transA = (blk.transLineIdx >= 0 && blk.segmentId == trCur.segId) ? trCur.alpha : 0.0f;
-            ui::RgbaColor effTrCol = trCol;
-            if (transA <= 0.02f && blk.origLineIdx < 0 && blk.transLineIdx >= 0 &&
-                blk.segmentId == srcCur.segId && srcCur.alpha > 0.02f) {
-                transA = srcCur.alpha;
-                effTrCol = srcCol;
-            }
-            syncLineLayer(blk.origLineIdx, origA, srcCol, true);
-            syncLineLayer(blk.transLineIdx, transA, effTrCol, false);
+            const bool origMatchesSrc = (blk.origLineIdx >= 0 && blk.segmentId == srcCurSnap.segId);
+            const bool transMatchesTr = (blk.transLineIdx >= 0 && blk.segmentId == trCurSnap.segId);
+            const bool transFallbackSrc = (!transMatchesTr && blk.origLineIdx < 0 && blk.transLineIdx >= 0 &&
+                                           blk.segmentId == srcCurSnap.segId && srcCurSnap.alpha > 0.02f);
+            syncLineLayer(blk.origLineIdx, origMatchesSrc, false);
+            syncLineLayer(blk.transLineIdx, transMatchesTr || transFallbackSrc, transMatchesTr);
         }
+
+        const auto& srcCurNow = state.textAnim.sourceCursor();
+        const auto& trCurNow = state.textAnim.translationCursor();
+        const bool placedOrigCaret = placeCaretFromState(
+            origCaretLayer, origCaretHaloLayer, origCaretCache, srcCurNow, matchedOrigCaret, srcBaseCol);
+        const bool placedTransCaret = placeCaretFromState(
+            transCaretLayer, transCaretHaloLayer, transCaretCache, trCurNow, matchedTransCaret, trBaseCol);
 
         if (!placedOrigCaret) {
             if (!origCaretLayer.hidden) origCaretLayer.hidden = YES;
@@ -1702,6 +1814,7 @@ struct MacCaptionPanel::Impl {
                 errorBannerContent.visible, errorBannerContent.showRetry, errorBannerContent.showSwitchModel,
                 state.transparentMode);
         }
+        syncCursorTargetsFromLayouts(snapScrollImmediate);
     }
 
     MacDragKind hitTestResizeDip(float xDip, float yDip) const {
@@ -2013,9 +2126,6 @@ struct MacCaptionPanel::Impl {
             } else if (textVisualDirty) {
                 bodyDirty = true;
             }
-            if (state.textAnim.needsContinuousVSync(liveUnpaused, focusDim)) {
-                keep = true;
-            }
         }
 
         const bool prevJumpEmpty = chrome.jumpLivePillDip.empty();
@@ -2037,7 +2147,7 @@ struct MacCaptionPanel::Impl {
             if (state.stepScroll(dt)) {
                 bodyDirty = true;
             }
-            if (state.isScrollMoving()) {
+            if (state.isScrollMoving() || state.textAnim.needsContinuousVSync(liveUnpaused, focusDim)) {
                 keep = true;
             }
         }
@@ -2950,19 +3060,17 @@ void MacCaptionPanel::applySnapshot(const CaptionViewSnapshot& snap) {
         if (!impl_->state.receiveSnapshot(snap, &immediateVisual)) {
             return;
         }
+        impl_->capturePendingTransferOrigins();
         if (impl_->visible && !impl_->minimized) {
             impl_->cancelCaretFadeTimer();
             if (immediateVisual) impl_->layoutDirty = true;
             const bool liveUnpaused = impl_->state.isSessionLiveUnpaused();
             const bool focusDim = !impl_->state.transparentMode && !impl_->chrome.tallFeedMode;
-            const bool needMotion = impl_->state.textAnim.needsContinuousVSync(liveUnpaused, focusDim) || impl_->state.isScrollMoving();
+            const bool needMotion = impl_->state.textAnim.needsContinuousVSync(liveUnpaused, focusDim) ||
+                                    impl_->state.isScrollMoving() || impl_->layoutDirty;
             if (needMotion) {
                 impl_->ensureAnimTimer();
             } else {
-                if (immediateVisual) {
-                    impl_->rebuildLayouts(false, false);
-                    impl_->syncAllLayers();
-                }
                 impl_->armCaretFadeTimerIfNeeded();
             }
             impl_->syncMeterTimer();
@@ -2976,6 +3084,7 @@ void MacCaptionPanel::setHoverLookupFreeze(bool frozen) {
     @autoreleasepool {
         bool thawed = false;
         if (!impl_->state.setHoverFreeze(frozen, thawed)) return;
+        if (thawed) impl_->capturePendingTransferOrigins();
         if (frozen) {
             impl_->cancelCaretFadeTimer();
             return;

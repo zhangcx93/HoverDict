@@ -1,10 +1,20 @@
 #include "qa/win/qa_helpers.h"
+#include "audio/tts_cloud.h"
+#include "caption/caption_client.h"
+#include "caption/caption_fallback_pipeline.h"
+#include "caption/caption_stream_align.h"
+#include "caption/realtime_caption_session.h"
+#include "common/utf8.h"
 #include "platform/platform.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <mutex>
 #include <string>
+#include <unordered_set>
+#include <vector>
 
 namespace hoverdict {
 namespace qa {
@@ -627,6 +637,8 @@ void runLiveCaptionQa(QaAppContext& ctx, Reporter& rep, const std::wstring& outD
     rep.check("Live Caption direct hover word pickup, freeze-on-lookup & click-through lock",
               foundDirectWord && directHit.hasSentenceContext && stayedFrozenOnWord && pinAndLockPolicyOk,
               "word='" + directHit.word + "'");
+
+    runLiveCaptionStreamingAndFocusQa(ctx, rep, outDir, capDark);
 }
 
 } // namespace qa

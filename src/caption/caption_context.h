@@ -30,6 +30,7 @@ struct CaptionSessionContext {
     std::string asrHints; // Comma-separated canonical proper nouns/jargon in spoken language for ASR biasing
     uint64_t revision = 0;
     uint64_t updatedAtMs = 0;
+    bool speechGrounded = false; // True once context is grounded in spoken dialogue (not pre-speech VisualWarmup alone)
 
     bool empty() const { return topic.empty() && glossary.empty() && asrHints.empty(); }
 

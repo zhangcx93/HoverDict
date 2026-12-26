@@ -199,15 +199,18 @@ void CaptionOrchestrator::attach(ModelManager* modelMgr,
 
 void CaptionOrchestrator::pushRealtimeContext(const CaptionSessionContext& ctx) {
     if (static_cast<ActiveAudioSink>(audioSink_.load(std::memory_order_acquire)) != ActiveAudioSink::RealtimeWs) return;
-    bool isGemini = false;
+    bool isGemini = false, liveTrans = false;
     {
         std::lock_guard<std::mutex> lk(stateMu_);
         isGemini = (cachedRoute_.kind == CaptionRouteKind::RealtimeGeminiLive);
+        liveTrans = cfgSnap_.captionUseLiveTranslate;
     }
-    // Always keep `languageCodes: []` (auto 88-language detection & code-switching) on Gemini Live.
+    // Keep pre-speech VisualWarmup strictly in Stage-2 `<scene>`; bias Stage-1 ASR only once speech-grounded!
     if (isGemini) {
-        realtimeSession_.updateSessionContext(ctx.formatForCloudVocabulary(), {}, buildLiveTranslateContextInstruction(ctx));
-    } else {
+        realtimeSession_.updateSessionContext(
+            (ctx.speechGrounded || liveTrans) ? ctx.formatForCloudVocabulary() : std::string{},
+            {}, buildLiveTranslateContextInstruction(ctx));
+    } else if (ctx.speechGrounded) {
         realtimeSession_.updateSessionContext(ctx.formatForAsrPrompt(), {});
     }
 }
@@ -968,9 +971,9 @@ void CaptionOrchestrator::ctrlWorkerLoop() {
                         rcfg.initialPromptHint = initCtx.formatForCloudVocabulary();
                         rcfg.initialGlossaryHint = buildLiveTranslateContextInstruction(initCtx);
                     } else if (rcfg.kind == RealtimeStreamKind::GeminiLiveTranscribe) {
-                        rcfg.initialPromptHint = initCtx.formatForCloudVocabulary();
+                        rcfg.initialPromptHint = initCtx.speechGrounded ? initCtx.formatForCloudVocabulary() : std::string{};
                     } else {
-                        rcfg.initialPromptHint = initCtx.formatForAsrPrompt();
+                        rcfg.initialPromptHint = initCtx.speechGrounded ? initCtx.formatForAsrPrompt() : std::string{};
                     }
 
                     RealtimeCaptionCallbacks rcbs;

@@ -322,7 +322,9 @@ void processCommittedSplitCallback(uint64_t sessGen,
     if (changed) {
         const bool heldLiveInPlace = (!mergePrev && !isFinalJob && newLiveId == segId);
         if (newLiveId != segId && !isFinalJob) {
-            translationPool.cancelSegment(sessGen, segId, /*markFinal=*/true, splitRev);
+            // Unconditionally retire queued speculative revisions on `segId` (`maxRev = 0`, `markFinal = false`)
+            // so worker slots are freed immediately without blocking live jobs if `rollbackOpenTurn` re-opens `segId`.
+            translationPool.cancelSegment(sessGen, segId, /*markFinal=*/false, /*maxRev=*/0);
         } else if (mergePrev && prevMergeSegId != 0 && !foldedIntoPrev) {
             translationPool.cancelSegment(sessGen, segId, /*markFinal=*/false, splitRev);
         }

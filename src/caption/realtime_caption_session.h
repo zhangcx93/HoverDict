@@ -176,7 +176,7 @@ private:
         std::vector<int16_t> pcm;
         std::string promptHint;
         bool isAudible = false;
-        float rawRms = 0.0f;
+        bool hasVoice = false;
     };
 
     struct WsConnState {
@@ -241,6 +241,8 @@ private:
     std::atomic<uint64_t> serverTranscriptRxSeq_{ 0 };
     std::atomic<uint32_t> manualEmptyTurnStreak_{ 0 };
     std::atomic<uint64_t> lastServerRxMs_{ 0 };
+    std::atomic<uint64_t> openTurnLastTextChangeMs_{ 0 };
+    std::atomic<uint8_t> openTurnPunctState_{ 0 };
     std::atomic<uint64_t> promptHintSeq_{ 0 };
     std::atomic<bool> sawServerVadEvent_{ false };
     std::atomic<bool> serverInActivity_{ false };
@@ -253,10 +255,11 @@ private:
     std::string glossaryHint_;
     std::vector<std::string> languageCodes_;
 
-    // Audio ingress gate state (protected by audioMu_; raw 16-bit PCM preserved untouched without AGC pumping)
+    // Audio ingress gate & voice-band speech leveler state (protected by audioMu_)
     std::mutex audioMu_;
     std::vector<int16_t> chunkAccum_;
     std::deque<std::vector<int16_t>> preRoll_;
+    std::deque<std::vector<int16_t>> recentTurnTail_;
     bool streamAwake_ = false;
     uint32_t silentChunksSinceVoice_ = 0;
     uint32_t activeChunksSinceCommit_ = 0;
@@ -265,6 +268,7 @@ private:
     float bgmFloorRms_ = 0.0015f;
     float prevAudibleRms_ = 0.0f;
     float smoothAudibleRms_ = 0.0f;
+    AdaptiveSpeechLeveler16k speechLeveler_;
 
     // Outbound send queue (protected by queueMu_)
     std::mutex queueMu_;

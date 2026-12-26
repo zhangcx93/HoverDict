@@ -103,8 +103,40 @@ public:
     int fontSizePt() const { return fontSizePt_; }
     const ui::CaptionChromeLayout& chromeLayoutDip() const { return chrome_; }
 
+    struct FocalPointTelemetry {
+        struct BlockPos {
+            uint64_t segmentId = 0;
+            float viewportTopDip = 0.0f;
+            float heightDip = 0.0f;
+            float origX = 0.0f;
+            float origY = 0.0f;
+            float transX = 0.0f;
+            float transY = 0.0f;
+            bool hasOrig = false;
+            bool hasTrans = false;
+        };
+        bool hasSourceCaret = false;
+        float sourceCaretX = 0.0f;
+        float sourceCaretY = 0.0f;
+        float sourceCaretAlpha = 0.0f;
+        float sourceCorrectPulse = 0.0f;
+        uint64_t sourceSegId = 0;
+
+        bool hasTransCaret = false;
+        float transCaretX = 0.0f;
+        float transCaretY = 0.0f;
+        float transCaretAlpha = 0.0f;
+        float transCorrectPulse = 0.0f;
+        uint64_t transSegId = 0;
+
+        float effectiveScrollYDip = 0.0f;
+        uint64_t frameCount = 0;
+        std::vector<BlockPos> blocks;
+    };
+
     void finishAnimationsNow();
     bool saveSnapshotPng(const std::wstring& path, uint32_t backdropRgb = 0x141822) const;
+    const FocalPointTelemetry& focalPointTelemetry() const { return telemetry_; }
 
 private:
     using DragKind = ui::CaptionDragKind;
@@ -144,6 +176,7 @@ private:
         uint64_t layoutVersion = 0;
         bool isTranslation = false;
         size_t leadingTrimBytes = 0;
+        float feedTopDip = 0.0f;
         std::shared_ptr<const LineTextBlob> text;
         Microsoft::WRL::ComPtr<IDWriteTextLayout> layout;
         float contentWidthDip = 0.0f;
@@ -234,6 +267,8 @@ private:
     void rebuildCaptionTextFormats();
     void ensureStatusTextLayout(float maxWidthDip);
     void ensureErrorTextLayout(float maxWidthDip);
+    void capturePendingTransferOrigins();
+    void syncCursorTargetsFromLayouts(bool snapImmediate);
     void rebuildChromeAndTextLayouts(bool viewportOnly = false, bool snapScrollImmediate = false);
     void renderFrame(bool isRetry = false);
 
@@ -356,6 +391,7 @@ private:
     std::chrono::steady_clock::time_point lastTick_;
     HWINEVENTHOOK fgEventHook_ = nullptr;
     HWINEVENTHOOK moveSizeEventHook_ = nullptr;
+    FocalPointTelemetry telemetry_;
 };
 
 } // namespace hoverdict

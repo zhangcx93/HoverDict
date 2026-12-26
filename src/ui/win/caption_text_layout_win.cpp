@@ -17,6 +17,13 @@ size_t countLeadingAsciiTrimBytes(const std::string& s) {
     return i;
 }
 
+uint32_t utf8ByteToUtf16Index(const std::vector<size_t>& u16ToU8, size_t u8Byte) {
+    if (u16ToU8.empty()) return 0;
+    const auto it = std::lower_bound(u16ToU8.begin(), u16ToU8.end(), u8Byte);
+    if (it == u16ToU8.end()) return static_cast<uint32_t>(u16ToU8.size() - 1u);
+    return static_cast<uint32_t>(it - u16ToU8.begin());
+}
+
 template <typename SlotT>
 void buildUnwrappedStaticLayout(IDWriteFactory* dw,
                                 IDWriteTextFormat* tf,
@@ -99,7 +106,93 @@ void CaptionWindow::clearDisplayedTranscriptState() {
     lineLayoutCache_.clear();
     lineBitmapCache_.clear();
     for (auto& slot : activeLineSurfs_) slot.reset();
+    telemetry_ = FocalPointTelemetry{};
     cancelCaretFadeTimer();
+}
+
+void CaptionWindow::capturePendingTransferOrigins() {
+    auto& transfers = state_.textAnim.activeTransfers();
+    if (transfers.empty() || renderedLines_.empty()) return;
+    for (auto& tr : transfers) {
+        if (tr.originCaptured) continue;
+        for (const auto& rl : renderedLines_) {
+            if (rl.segmentId != tr.fromSegId || rl.isTranslation != tr.isTranslation) continue;
+            if (!rl.layout || !rl.text || rl.text->u16.empty()) break;
+            const size_t adjStart = (tr.fromSplitUtf8Byte > rl.leadingTrimBytes)
+                ? (tr.fromSplitUtf8Byte - rl.leadingTrimBytes)
+                : 0u;
+            const uint32_t maxIdx = static_cast<uint32_t>(rl.text->u16.size() - 1u);
+            const uint32_t startU16 = std::min(maxIdx, utf8ByteToUtf16Index(rl.text->u16ToU8, adjStart));
+            FLOAT hx = 0.0f, hy = 0.0f;
+            DWRITE_HIT_TEST_METRICS hm{};
+            if (SUCCEEDED(rl.layout->HitTestTextPosition(startU16, FALSE, &hx, &hy, &hm))) {
+                const uint32_t endU16 = std::min(
+                    static_cast<uint32_t>(rl.text->u16.size()),
+                    utf8ByteToUtf16Index(rl.text->u16ToU8, adjStart + tr.carriedUtf8Bytes));
+                FLOAT ex = hx, ey = hy;
+                DWRITE_HIT_TEST_METRICS ehm{};
+                const bool hasEnd = (endU16 > startU16) &&
+                    SUCCEEDED(rl.layout->HitTestTextPosition(endU16 - 1u, TRUE, &ex, &ey, &ehm));
+                if (hasEnd && ey > hy + 4.0f) {
+                    // Peeled clause already wrapped onto a lower visual line inside `fromSegId`:
+                    // glide vertically from that lower line without yanking words back to the right margin.
+                    tr.fromX = rl.rectDip.left;
+                    tr.fromFeedY = rl.feedTopDip + ey;
+                    tr.carriedWidthDip = std::max(16.0f, ex);
+                } else {
+                    tr.fromX = rl.rectDip.left + hx;
+                    tr.fromFeedY = rl.feedTopDip + hy;
+                    tr.carriedWidthDip = (hasEnd && ex > hx)
+                        ? std::max(16.0f, ex - hx)
+                        : std::max(16.0f, rl.contentWidthDip - hx);
+                }
+                tr.originCaptured = true;
+            }
+            break;
+        }
+    }
+}
+
+void CaptionWindow::syncCursorTargetsFromLayouts(bool snapImmediate) {
+    if (visualBlocks_.empty()) return;
+    const RectF& vp = chrome_.feedViewportDip;
+    const float effScrollY = state_.effectiveScrollY(dpiScale_);
+    const auto& srcCur = state_.textAnim.sourceCursor();
+    const auto& trCur = state_.textAnim.translationCursor();
+
+    auto updateFromLine = [&](int lineIdx, bool isTranslationCursor) {
+        if (lineIdx < 0) return;
+        const auto& rl = renderedLines_[static_cast<size_t>(lineIdx)];
+        if (!rl.layout || !rl.text || rl.text->u16.empty()) return;
+        float lx = rl.rectDip.left;
+        float ly = vp.top + rl.feedTopDip - effScrollY;
+        const auto* tr = state_.textAnim.findTransferForTarget(rl.segmentId, rl.isTranslation);
+        const bool hasGlide = (tr != nullptr) &&
+            tr->resolveGlideOrigin(rl.rectDip.left, ly, vp.right, effScrollY, vp.top, lx, ly);
+        UINT32 hitIdx = static_cast<UINT32>(rl.text->u16.size() - 1u);
+        if (hitIdx > 0 && rl.text->u16[hitIdx] >= 0xDC00u && rl.text->u16[hitIdx] <= 0xDFFFu) --hitIdx;
+        FLOAT hx = 0.0f, hy = 0.0f;
+        DWRITE_HIT_TEST_METRICS hm{};
+        if (SUCCEEDED(rl.layout->HitTestTextPosition(hitIdx, TRUE, &hx, &hy, &hm))) {
+            const float cx = std::clamp(lx + hx + 2.2f, vp.left, vp.right - 3.6f);
+            const float caretH = std::max(13.0f, hm.height * 0.76f);
+            const float feedY = (ly - vp.top + effScrollY) + hy + std::max(1.0f, (hm.height - caretH) * 0.5f);
+            state_.textAnim.setCursorTarget(isTranslationCursor, cx, feedY, caretH, snapImmediate, hasGlide);
+        }
+    };
+
+    for (const auto& blk : visualBlocks_) {
+        if (blk.origLineIdx >= 0 && blk.segmentId == srcCur.segId) {
+            updateFromLine(blk.origLineIdx, /*isTranslationCursor=*/false);
+        }
+        if (blk.transLineIdx >= 0) {
+            if (blk.segmentId == trCur.segId) {
+                updateFromLine(blk.transLineIdx, /*isTranslationCursor=*/true);
+            } else if (blk.origLineIdx < 0 && blk.segmentId == srcCur.segId) {
+                updateFromLine(blk.transLineIdx, /*isTranslationCursor=*/false);
+            }
+        }
+    }
 }
 
 bool CaptionWindow::tryResolveWordAtScreenPoint(int screenX,
@@ -568,20 +661,22 @@ void CaptionWindow::rebuildChromeAndTextLayouts(bool viewportOnly, bool snapScro
 
     const float baseY = chrome_.feedViewportDip.top - state_.effectiveScrollY(dpiScale_);
     for (auto& blk : visualBlocks_) {
-        float cy = baseY + blk.feedTopDip;
+        float feedCy = blk.feedTopDip;
         if (blk.origLineIdx >= 0) {
             auto& rl = renderedLines_[static_cast<size_t>(blk.origLineIdx)];
             const float h = rl.rectDip.height();
-            rl.rectDip.top = cy;
-            rl.rectDip.bottom = cy + h;
-            cy += h;
+            rl.feedTopDip = feedCy;
+            rl.rectDip.top = baseY + feedCy;
+            rl.rectDip.bottom = rl.rectDip.top + h;
+            feedCy += h;
         }
         if (blk.transLineIdx >= 0) {
-            if (blk.origLineIdx >= 0) cy += ui::kCaptionSegmentLineGapDip;
+            if (blk.origLineIdx >= 0) feedCy += ui::kCaptionSegmentLineGapDip;
             auto& rl = renderedLines_[static_cast<size_t>(blk.transLineIdx)];
             const float h = rl.rectDip.height();
-            rl.rectDip.top = cy;
-            rl.rectDip.bottom = cy + h;
+            rl.feedTopDip = feedCy;
+            rl.rectDip.top = baseY + feedCy;
+            rl.rectDip.bottom = rl.rectDip.top + h;
         }
         blk.topDip = baseY + blk.feedTopDip;
     }
@@ -592,6 +687,7 @@ void CaptionWindow::rebuildChromeAndTextLayouts(bool viewportOnly, bool snapScro
                                                  errorBannerContent_.visible, errorBannerContent_.showRetry,
                                                  errorBannerContent_.showSwitchModel, state_.transparentMode);
     }
+    syncCursorTargetsFromLayouts(snapScrollImmediate);
 }
 
 void CaptionWindow::queryMonitorBounds(HMONITOR hMon, RectI& outWork, RectI& outMon, float& outScale) {
