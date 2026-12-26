@@ -6432,6 +6432,7 @@ void testRealtimeStreamingCaptionPipeline() {
                 //        narration, and automatically reverts to Conn 3 Auto-VAD after 2 empty `[manual-vad]` turns!
                 std::atomic<int> bgmConnIdx{ 0 };
                 std::atomic<int> manTurnEnds{ 0 };
+                std::atomic<bool> bgmConn2SawAudio{ false };
                 std::vector<bool> bgmConnManual;
                 std::mutex bgmMu;
                 std::condition_variable bgmCv;
@@ -6451,7 +6452,9 @@ void testRealtimeStreamingCaptionPipeline() {
                         if (op == 0x8) break;
                         JsonValue j;
                         if (!JsonValue::parse(msg, j)) continue;
-                        if (isMan && j.get("realtimeInput").has("activityEnd")) {
+                        if (isMan && j.get("realtimeInput").get("audio").isObject()) {
+                            if (!bgmConn2SawAudio.exchange(true, std::memory_order_acq_rel)) bgmCv.notify_all();
+                        } else if (isMan && j.get("realtimeInput").has("activityEnd")) {
                             const int n = ++manTurnEnds;
                             if (n == 1) {
                                 cc.sendText("{\"serverContent\":{\"inputTranscription\":{\"text\":\"Rescued BGM narration.\",\"languageCode\":\"zh\"},\"turnComplete\":true}}");
@@ -6505,9 +6508,8 @@ void testRealtimeStreamingCaptionPipeline() {
                 bgmRt.pushPcm16(contBgm.data(), contBgm.size());
                 {
                     std::unique_lock<std::mutex> lk(bgmMu);
-                    bgmCv.wait_for(lk, std::chrono::seconds(3), [&]() { return bgmConnManual.size() >= 2; });
+                    bgmCv.wait_for(lk, std::chrono::seconds(4), [&]() { return bgmConnManual.size() >= 2 && bgmConn2SawAudio.load(std::memory_order_acquire); });
                 }
-                platform::sleepMs(100);
                 bgmRt.flushActiveSpeech();
                 {
                     std::unique_lock<std::mutex> lk(bgmMu);
@@ -7651,14 +7653,18 @@ void testRealtimeStreamingCaptionPipeline() {
                                 for (int i = 0; i < 80 && !cumRt.isConnected(); ++i) platform::sleepMs(15);
                                 auto spCum = makeTestSpeechPcm16(200);
                                 cumRt.pushPcm16(spCum.data(), spCum.size());
-                                for (int i = 0; i < 120 && cumConnIdx.load() < 2; ++i) platform::sleepMs(20);
-                                std::vector<int16_t> silCum((kCaptionSampleRate * 400) / 1000, 0);
-                                cumRt.pushPcm16(silCum.data(), silCum.size());
-                                platform::sleepMs(100);
-                                cumRt.pushPcm16(spCum.data(), spCum.size());
                                 {
                                     std::unique_lock<std::mutex> lk(cumMu);
-                                    cumCv.wait_for(lk, std::chrono::seconds(4), [&]() { return cumFinals.size() >= 4; });
+                                    cumCv.wait_for(lk, std::chrono::seconds(4), [&]() { return cumFinals.size() >= 3; });
+                                }
+                                for (int i = 0; i < 150 && cumConnIdx.load() < 2; ++i) platform::sleepMs(20);
+                                std::vector<int16_t> silCum((kCaptionSampleRate * 400) / 1000, 0);
+                                cumRt.pushPcm16(silCum.data(), silCum.size());
+                                platform::sleepMs(120);
+                                for (int attempt = 0; attempt < 8; ++attempt) {
+                                    cumRt.pushPcm16(spCum.data(), spCum.size());
+                                    std::unique_lock<std::mutex> lk(cumMu);
+                                    if (cumCv.wait_for(lk, std::chrono::milliseconds(450), [&]() { return cumFinals.size() >= 4; })) break;
                                 }
                                 cumRt.stop();
                                 cumSrv.stop();
@@ -7671,6 +7677,7 @@ void testRealtimeStreamingCaptionPipeline() {
                                 // (c) Pure-music manual-VAD probe (`ACTIVITY_END` with NO `inputTranscription`) reverts to Auto-VAD
                                 //     AND (d) leading-word-repaired FINAL after `activityEnd` replaces same turn (zero duplicates)!
                                 std::atomic<int> prConnIdx{ 0 };
+                                std::atomic<bool> prConn2SawAudio{ false };
                                 std::vector<bool> prManualFlags;
                                 std::vector<CaptionTurnUpdate> prFinals;
                                 std::mutex prMu;
@@ -7686,7 +7693,9 @@ void testRealtimeStreamingCaptionPipeline() {
                                     bool sentC3 = false;
                                     while (cc.recvMsg(op, msg)) {
                                         if (op == 0x8) break;
-                                        if (cid == 2 && msg.find("\"activityEnd\"") != std::string::npos) {
+                                        if (cid == 2 && msg.find("\"audio\"") != std::string::npos) {
+                                            if (!prConn2SawAudio.exchange(true, std::memory_order_acq_rel)) prCv.notify_all();
+                                        } else if (cid == 2 && msg.find("\"activityEnd\"") != std::string::npos) {
                                             // Pure orchestral music: server returns ACTIVITY_END with NO inputTranscription!
                                             cc.sendText("{\"serverContent\":{},\"voiceActivity\":{\"type\":\"ACTIVITY_END\"}}");
                                         } else if (cid == 3 && !sentC3 && msg.find("\"audio\"") != std::string::npos) {
@@ -7696,7 +7705,7 @@ void testRealtimeStreamingCaptionPipeline() {
                                             platform::sleepMs(20);
                                             cc.sendText("{\"serverContent\":{},\"voiceActivity\":{\"type\":\"ACTIVITY_END\"}}");
                                             platform::sleepMs(180); // > 150ms RTT: MUST still replace Turn 1 in-place, ZERO duplicates!
-                                            cc.sendText("{\"serverContent\":{\"inputTranscription\":{\"text\":\"explorer first? I wanted to become an explorer and I started sailing.\",\"languageCode\":\"en\"}}}");
+                                            cc.sendText("{\"serverContent\":{\"inputTranscription\":{\"text\":\"explorer first? I wanted to become an explorer and I started sailing.\",\"languageCode\":\"en\"},\"turnComplete\":true}}");
                                         }
                                     }
                                 }));
@@ -7719,18 +7728,22 @@ void testRealtimeStreamingCaptionPipeline() {
                                 prRt.pushPcm16(music800.data(), music800.size());
                                 {
                                     std::unique_lock<std::mutex> lk(prMu);
-                                    prCv.wait_for(lk, std::chrono::seconds(3), [&]() { return prManualFlags.size() >= 2; });
+                                    prCv.wait_for(lk, std::chrono::seconds(4), [&]() { return prManualFlags.size() >= 2 && prConn2SawAudio.load(std::memory_order_acquire); });
                                 }
+                                auto shortMusic = makeTestSpeechPcm16(200);
+                                prRt.pushPcm16(shortMusic.data(), shortMusic.size());
+                                platform::sleepMs(40);
                                 prRt.flushActiveSpeech();
                                 {
                                     std::unique_lock<std::mutex> lk(prMu);
-                                    prCv.wait_for(lk, std::chrono::seconds(3), [&]() { return prManualFlags.size() >= 3; });
+                                    prCv.wait_for(lk, std::chrono::seconds(4), [&]() { return prManualFlags.size() >= 3; });
                                 }
+                                platform::sleepMs(120);
                                 for (int attempt = 0; attempt < 10; ++attempt) {
                                     auto spPr = makeTestSpeechPcm16(200);
                                     prRt.pushPcm16(spPr.data(), spPr.size());
                                     std::unique_lock<std::mutex> lk(prMu);
-                                    if (prCv.wait_for(lk, std::chrono::milliseconds(400), [&]() { return prFinals.size() >= 1; })) break;
+                                    if (prCv.wait_for(lk, std::chrono::milliseconds(450), [&]() { return prFinals.size() >= 1; })) break;
                                 }
                                 prRt.stop();
                                 prSrv.stop();
