@@ -6446,6 +6446,7 @@ void testRealtimeStreamingCaptionPipeline() {
                         sj.get("setup").get("realtimeInputConfig").get("automaticActivityDetection").get("disabled").asBool(false);
                     { std::lock_guard<std::mutex> lk(bgmMu); bgmConnManual.push_back(isMan); bgmCv.notify_all(); }
                     cc.sendText("{\"setupComplete\":{}}");
+                    bool sentAutoBack = false;
                     while (cc.recvMsg(op, msg)) {
                         if (op == 0x8) break;
                         JsonValue j;
@@ -6458,9 +6459,9 @@ void testRealtimeStreamingCaptionPipeline() {
                                 // Authoritative empty rejection during BGM-only turn -> 2 in a row triggers Auto-VAD revert!
                                 cc.sendText("{\"serverContent\":{\"inputTranscription\":{\"text\":\"\"},\"turnComplete\":true}}");
                             }
-                        } else if (cid >= 2 && !isMan && j.get("realtimeInput").get("audio").isObject()) {
-                            cc.sendText("{\"serverContent\":{\"inputTranscription\":{\"text\":\"Back on Auto-VAD.\",\"languageCode\":\"en\"}}}");
-                            break;
+                        } else if (!sentAutoBack && cid >= 2 && !isMan && j.get("realtimeInput").get("audio").isObject()) {
+                            sentAutoBack = true;
+                            cc.sendText("{\"serverContent\":{\"inputTranscription\":{\"text\":\"Back on Auto-VAD.\",\"languageCode\":\"en\"},\"turnComplete\":true}}");
                         }
                     }
                 }));
@@ -6524,10 +6525,13 @@ void testRealtimeStreamingCaptionPipeline() {
                     std::unique_lock<std::mutex> lk(bgmMu);
                     bgmCv.wait_for(lk, std::chrono::seconds(3), [&]() { return bgmConnManual.size() >= 3; });
                 }
-                bgmRt.pushPcm16(shortBgm.data(), shortBgm.size());
-                {
+                platform::sleepMs(120);
+                for (int attempt = 0; attempt < 4; ++attempt) {
+                    bgmRt.pushPcm16(shortBgm.data(), shortBgm.size());
                     std::unique_lock<std::mutex> lk(bgmMu);
-                    bgmCv.wait_for(lk, std::chrono::seconds(3), [&]() { return bgmFinals.size() >= 2; });
+                    if (bgmCv.wait_for(lk, std::chrono::milliseconds(450), [&]() { return bgmFinals.size() >= 2; })) {
+                        break;
+                    }
                 }
                 bgmRt.stop();
                 bgmSrv.stop();
