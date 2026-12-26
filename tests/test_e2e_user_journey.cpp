@@ -604,17 +604,90 @@ struct RenderedImageCard {
     int fontPx = 26;
     std::wstring fontName = L"Segoe UI";
 
+    static std::wstring selectInstalledFontForLines(HDC dc,
+                                                    const wchar_t* preferredFace,
+                                                    int fPx,
+                                                    const std::vector<std::wstring>& lines) {
+        std::wstring sample;
+        for (const auto& ln : lines) {
+            for (wchar_t ch : ln) {
+                if (ch > 0x20u && sample.size() < 96u) sample.push_back(ch);
+            }
+        }
+        const wchar_t* candidates[] = {
+            preferredFace,
+            L"Yu Gothic UI",
+            L"Meiryo",
+            L"MS UI Gothic",
+            L"MS Gothic",
+            L"Microsoft YaHei UI",
+            L"Microsoft YaHei",
+            L"SimSun",
+            L"Malgun Gothic",
+            L"Arial Unicode MS",
+            L"Segoe UI"
+        };
+        std::wstring bestFace = (preferredFace && preferredFace[0]) ? preferredFace : L"Segoe UI";
+        size_t bestMissing = static_cast<size_t>(-1);
+        for (const wchar_t* cand : candidates) {
+            if (!cand || !cand[0]) continue;
+            HFONT hf = CreateFontW(-fPx, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                   DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                   CLEARTYPE_QUALITY, DEFAULT_PITCH, cand);
+            if (!hf) continue;
+            HGDIOBJ old = SelectObject(dc, hf);
+            size_t missing = 0;
+            if (!sample.empty()) {
+                std::vector<WORD> glyphs(sample.size(), 0);
+                if (GetGlyphIndicesW(dc, sample.c_str(), static_cast<int>(sample.size()),
+                                     glyphs.data(), GGI_MARK_NONEXISTING_GLYPHS) != GDI_ERROR) {
+                    for (WORD g : glyphs) {
+                        if (g == 0xFFFFu || g == 0u) ++missing;
+                    }
+                }
+            }
+            SelectObject(dc, old);
+            DeleteObject(hf);
+            if (missing < bestMissing) {
+                bestMissing = missing;
+                bestFace = cand;
+                if (missing == 0) break;
+            }
+        }
+        return bestFace;
+    }
+
     void render(const std::vector<std::string>& linesUtf8,
                 const wchar_t* face = L"Segoe UI",
                 int fPx = 26,
                 const std::string& winTitle = "Photo Viewer - tweet_screenshot.png",
                 const std::string& procName = "Photos.exe") {
-        fontName = face;
         fontPx = fPx;
         linesW.clear();
         for (const auto& s : linesUtf8) linesW.push_back(utf8ToWide(s));
 
-        const int w = 1040;
+        HDC memDc = CreateCompatibleDC(nullptr);
+        fontName = selectInstalledFontForLines(memDc, face, fontPx, linesW);
+        HFONT f = CreateFontW(-fontPx, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                              DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                              CLEARTYPE_QUALITY, DEFAULT_PITCH, fontName.c_str());
+        HGDIOBJ oldF = SelectObject(memDc, f);
+
+        TEXTMETRICW tm{};
+        GetTextMetricsW(memDc, &tm);
+        lineStepPx_ = std::max(fontPx + 10, static_cast<int>(tm.tmHeight) + 8);
+        lineHeightPx_ = std::max(14, static_cast<int>(tm.tmHeight));
+
+        int maxTextW = 0;
+        for (const auto& ln : linesW) {
+            if (ln.empty()) continue;
+            SIZE lnSz{};
+            if (GetTextExtentPoint32W(memDc, ln.c_str(), static_cast<int>(ln.size()), &lnSz)) {
+                maxTextW = std::max(maxTextW, static_cast<int>(lnSz.cx));
+            }
+        }
+
+        const int w = std::max(1040, padL * 2 + maxTextW + 72);
         const int h = std::max(240, padT * 2 + static_cast<int>(linesW.size()) * (fontPx + 14) + 30);
 
         BITMAPINFO bmi{};
@@ -625,10 +698,8 @@ struct RenderedImageCard {
         bmi.bmiHeader.biBitCount = 32;
         bmi.bmiHeader.biCompression = BI_RGB;
 
-        HDC screenDc = GetDC(nullptr);
-        HDC memDc = CreateCompatibleDC(screenDc);
         void* bits = nullptr;
-        HBITMAP dib = CreateDIBSection(screenDc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        HBITMAP dib = CreateDIBSection(memDc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
         HGDIOBJ oldBmp = SelectObject(memDc, dib);
 
         HBRUSH bg = CreateSolidBrush(RGB(250, 251, 253));
@@ -636,17 +707,8 @@ struct RenderedImageCard {
         FillRect(memDc, &rc, bg);
         DeleteObject(bg);
 
-        HFONT f = CreateFontW(-fontPx, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                              DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                              CLEARTYPE_QUALITY, DEFAULT_PITCH, fontName.c_str());
-        HGDIOBJ oldF = SelectObject(memDc, f);
         SetBkMode(memDc, TRANSPARENT);
         SetTextColor(memDc, RGB(20, 24, 31));
-
-        TEXTMETRICW tm{};
-        GetTextMetricsW(memDc, &tm);
-        lineStepPx_ = std::max(fontPx + 10, static_cast<int>(tm.tmHeight) + 8);
-        lineHeightPx_ = std::max(14, static_cast<int>(tm.tmHeight));
 
         for (size_t i = 0; i < linesW.size(); ++i) {
             TextOutW(memDc, padL, padT + static_cast<int>(i) * lineStepPx_,
@@ -660,8 +722,8 @@ struct RenderedImageCard {
         img.height = h;
         img.dpi = 96;
         img.pixelScale = 1.0f;
-        img.monitorRect = { 0, 0, 1920, 1080 };
-        img.workRect = { 0, 0, 1920, 1040 };
+        img.monitorRect = { 0, 0, std::max(1920, 240 + w), 1080 };
+        img.workRect = { 0, 0, std::max(1920, 240 + w), 1040 };
         img.targetRootHwnd = 0; // Pure image bitmap: ZERO selectable UIA text!
         img.context.surfaceKind = "window";
         img.context.windowTitle = winTitle;
@@ -678,7 +740,6 @@ struct RenderedImageCard {
         SelectObject(memDc, oldBmp);
         DeleteObject(dib);
         DeleteDC(memDc);
-        ReleaseDC(nullptr, screenDc);
     }
 
     RectI measureWordRect(size_t lineIdx, const std::string& subUtf8) const {
@@ -687,19 +748,19 @@ struct RenderedImageCard {
         const size_t idx = linesW[lineIdx].find(subW);
         if (idx == std::wstring::npos) return {};
 
-        HDC screenDc = GetDC(nullptr);
+        HDC memDc = CreateCompatibleDC(nullptr);
         HFONT f = CreateFontW(-fontPx, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                               DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                               CLEARTYPE_QUALITY, DEFAULT_PITCH, fontName.c_str());
-        HGDIOBJ oldF = SelectObject(screenDc, f);
+        HGDIOBJ oldF = SelectObject(memDc, f);
         SIZE preSz{}, subSz{};
         if (idx > 0) {
-            GetTextExtentPoint32W(screenDc, linesW[lineIdx].c_str(), static_cast<int>(idx), &preSz);
+            GetTextExtentPoint32W(memDc, linesW[lineIdx].c_str(), static_cast<int>(idx), &preSz);
         }
-        GetTextExtentPoint32W(screenDc, subW.c_str(), static_cast<int>(subW.size()), &subSz);
-        SelectObject(screenDc, oldF);
+        GetTextExtentPoint32W(memDc, subW.c_str(), static_cast<int>(subW.size()), &subSz);
+        SelectObject(memDc, oldF);
         DeleteObject(f);
-        ReleaseDC(nullptr, screenDc);
+        DeleteDC(memDc);
 
         const int l = img.screenX + padL + preSz.cx;
         const int t = img.screenY + padT + static_cast<int>(lineIdx) * lineStepPx_;

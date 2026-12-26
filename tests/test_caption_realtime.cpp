@@ -4039,7 +4039,7 @@ void testRealtimeStreamingCaptionPipeline() {
                 const int idx = ++pipe2Seq;
                 std::string reply;
                 if (idx == 1) {
-                    platform::sleepMs(420); // U1 stalled on Worker 0!
+                    platform::sleepMs(750); // U1 stalled on Worker 0!
                     reply = "O: Slow first utterance completed.\\nT: [SAME]";
                 } else if (idx == 2) {
                     platform::sleepMs(25);
@@ -4080,6 +4080,9 @@ void testRealtimeStreamingCaptionPipeline() {
             std::mutex pmu2;
             std::condition_variable pcv2;
             int done2 = 0;
+            int u1DoneOrder = 0;
+            int u2DoneOrder = 0;
+            uint64_t u1FinishedElapsedMs = 99999ULL;
             uint64_t u2FinishedElapsedMs = 99999ULL;
             const uint64_t tPipe0 = platform::monotonicMs();
             auto cancel2 = std::make_shared<std::atomic<bool>>(false);
@@ -4116,7 +4119,11 @@ void testRealtimeStreamingCaptionPipeline() {
                 reconcileCompletedFallbackChunk(pipeRec2, segId, isCont, ext, dm, rt, res,
                                                 platform::monotonicMs(), asyncActs, notifyCtx);
                 ++done2;
-                if (isCont && ext) {
+                if (segId == 1 && !isCont) {
+                    u1DoneOrder = done2;
+                    u1FinishedElapsedMs = platform::monotonicMs() - tPipe0;
+                } else if (isCont && ext) {
+                    u2DoneOrder = done2;
                     u2FinishedElapsedMs = platform::monotonicMs() - tPipe0;
                 }
                 pcv2.notify_all();
@@ -4156,7 +4163,8 @@ void testRealtimeStreamingCaptionPipeline() {
 
             EXPECT_EQ(done2, 3);
             EXPECT_TRUE(u2Slice2Extended.load(std::memory_order_acquire));
-            EXPECT_TRUE(u2FinishedElapsedMs < 380ULL); // Finished BEFORE U1's 420ms stall!
+            EXPECT_TRUE(u2DoneOrder > 0 && u1DoneOrder > 0 && u2DoneOrder < u1DoneOrder);
+            EXPECT_TRUE(u2FinishedElapsedMs <= u1FinishedElapsedMs); // Finished BEFORE U1's 750ms stall!
             EXPECT_EQ(pipeRec2.segments().size(), static_cast<size_t>(2));
             if (pipeRec2.segments().size() == 2) {
                 EXPECT_EQ(pipeRec2.segments()[0].original, std::string("Slow first utterance completed."));
