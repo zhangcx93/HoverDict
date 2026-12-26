@@ -45,8 +45,8 @@ struct RealtimeSessionConfig {
     std::string targetLanguageCode;
     std::string initialGlossaryHint;
     // Optional session-hygiene overrides (0 = production defaults; overridden in deterministic unit tests).
-    uint64_t freshRolloverSoftTokens = 0;  // Default 20,000 session tokens before pre-warming fresh socket (< 32,768 limit)
-    uint64_t freshRolloverHardTokens = 0;  // Default 26,000 session tokens hard cutover ceiling
+    uint64_t freshRolloverSoftTokens = 0;  // Default 2,300 cumulative session tokens (~85s) before pre-warming fresh socket
+    uint64_t freshRolloverHardTokens = 0;  // Default 3,100 cumulative session tokens (~115s; safely below ~4k/140s interim cliff)
     uint64_t stallWatchdogMs = 0;          // Default mid-turn server hang watchdog (0 = never interrupt quiet Auto-VAD)
     uint64_t vocabRefreshMinAgeMs = 0;     // Default 45,000 ms cooldown between Gemini customVocabulary pre-warm refreshes
 };
@@ -58,6 +58,7 @@ struct RealtimeCaptionCallbacks {
     std::function<void(const std::string& statusText, bool isError)> onStatus;
     std::function<void()> onSessionBoundary;
     std::function<void(const std::string& reason)> onFatalFallbackToRest;
+    std::function<void(const std::string& tag, const std::string& payload)> onWireTrace;
 };
 
 struct GeminiLiveServerEvent {
@@ -120,6 +121,8 @@ bool parseGeminiLiveServerMessage(const std::string& jsonText, GeminiLiveServerE
 
 inline constexpr uint64_t kGeminiLiveAudioMsPerToken = 40ULL;
 uint64_t estimateCaptionUtf8Tokens(const std::string& utf8);
+bool isRealtimeAuthOrBillingFatalError(const std::string& msg);
+bool isSignificantRealtimeVocabUpdate(const std::string& prev, const std::string& next);
 
 std::string buildOpenAiRealtimeSetupJson(const std::string& modelName,
                                          bool useServerVad,
@@ -246,7 +249,7 @@ private:
     std::atomic<uint64_t> promptHintSeq_{ 0 };
     std::atomic<bool> sawServerVadEvent_{ false };
     std::atomic<bool> serverInActivity_{ false };
-    std::atomic<uint64_t> sessionPeakTokens_{ 0 }; // Cumulative peak from server `usageMetadata` (never double-counted!)
+    std::atomic<uint64_t> sessionCumTokens_{ 0 }; // Cumulative per-turn tokens from server `usageMetadata`
     std::atomic<uint64_t> openInterimEstTokens_{ 0 };
 
     mutable std::mutex metaMu_;
@@ -291,6 +294,8 @@ private:
     std::string lastInterimLangCode_;
     uint32_t interimStableFrames_ = 0;
     bool hadInterimInOpenTurn_ = false;
+    bool manualTurnHadSpeech_ = false;
+    bool serverActivityEndPending_ = false;
     uint64_t activityEndPendingMs_ = 0; // Deferred ACTIVITY_END watchdog (zero premature fake-sealing!)
 
     std::unordered_map<std::string, std::string> openaiItemDeltas_;

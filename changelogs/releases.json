@@ -2,6 +2,77 @@
   "schema_version": 1,
   "releases": [
     {
+      "version": "1.6.2",
+      "date": "2026-12-27",
+      "highlights": {
+        "en": [
+          "Eliminated long-session Live Caption transcription hallucinations and earlier-turn replays on Gemini Live (gemini-transcribe-live-1): accumulated per-turn usageMetadata tokens accurately and pre-warmed seamless natural turn-boundary rollovers (2,300 soft / 3,100 hard tokens) well before the server's ~4,000-token (~140s) interim attention degradation cliff",
+          "Fixed duplicate-turn explosions and cascading caption reflows: upgraded post-activity utterance comparison with 3-gram overlap matching and tracked server vs. client activityEnd boundaries so authoritative inputTranscription finals with repaired leading words always replace their active turn in-place instead of sealing stale interims as duplicate rows",
+          "Prevented musical interludes from trapping Live Caption in manual-VAD mode while preserving low-volume BGM recovery: counted ACTIVITY_END-only empty turns to revert zero-speech failover probes back to neural Auto-VAD with cooldown, raised post-speech failover patience to 11.5s (keeping fast 3.6s cold-start BGM rescue), eliminated mid-word unpunctuated bgmPause chops, and waited cleanly for in-flight manual finals before starting the next turn"
+        ],
+        "zh-Hans": [
+          "根治 Gemini Live（gemini-transcribe-live-1）长时间实时字幕出现乱码幻觉与旧回合复读的问题：改为准确累加每回合 usageMetadata Token，并在触及服务端约 4,000 Token（约 140 秒）流式注意力退化临界点之前，通过预热连接在自然句尾无缝轮转会话（软阈值 2,300 / 硬阈值 3,100 Token）",
+          "修复反复重排与重复字幕行问题：为回合边界判定引入 3-gram 重叠度匹配并严格区分服务端与客户端 activityEnd，确保首词纠偏后的权威 inputTranscription 终稿始终原地替换当前回合，不再将过时草稿误封为重复行",
+          "防止纯音乐过场导致实时字幕长期锁死在手动 VAD 模式，同时完整保留低音量 BGM 拾音能力：将仅返回 ACTIVITY_END 的空白回合纳入空回合计数，使零语音探测回合自动回退至神经网络 Auto-VAD 并进入冷却；在 Auto-VAD 已正常出词后将切换等待放宽至 11.5 秒（保留 3.6 秒冷启动游戏 BGM 快速接管），同时移除无标点无衰减时的词中强行截断并妥善等待在途终稿"
+        ],
+        "zh-Hant": [
+          "根治 Gemini Live（gemini-transcribe-live-1）長時間即時字幕出現亂碼幻覺與舊回合重播的問題：改為準確累加每回合 usageMetadata Token，並在觸及伺服器約 4,000 Token（約 140 秒）串流注意力退化臨界點前，透過預熱連線於自然句尾無縫輪轉工作階段（軟閾值 2,300 / 硬閾值 3,100 Token）",
+          "修復反覆重排與重複字幕列問題：為回合邊界判斷導入 3-gram 重疊度比對並區分伺服器與用戶端 activityEnd，確保首詞修正後的權威 inputTranscription 終稿一律原地取代目前回合，不再將過時草稿誤封為重複列",
+          "防止純音樂過場使即時字幕長期鎖死於手動 VAD 模式，同時完整保留低音量 BGM 拾音能力：將僅回傳 ACTIVITY_END 的空白回合納入空回合統計，使零語音探測回合自動切回神經網路 Auto-VAD 並進入冷卻；Auto-VAD 已正常出詞後將接管等待放寬至 11.5 秒（維持 3.6 秒冷啟動遊戲 BGM 快速救援），同時移除無標點無衰減時的詞中截斷並妥善等待在途終稿"
+        ],
+        "tr": [
+          "Gemini Live (gemini-transcribe-live-1) uzun oturum Canlı Altyazı halüsinasyonları ve eski tur tekrarları kökünden giderildi: tur başına usageMetadata belirteçleri kümülatif olarak toplanarak sunucunun ~4.000 belirteç (~140 sn) ara dikkat bozulma eşiğinden çok önce doğal tur sınırlarında kesintisiz ön ısıtmalı oturum devri (2.300 yumuşak / 3.100 sert belirteç) sağlandı",
+          "Yinelenen satır bölünmeleri ve zincirleme altyazı kaymaları düzeltildi: etkinlik sonrası ifade karşılaştırması 3-gram örtüşme kontrolüyle güçlendirildi ve sunucu ile istemci activityEnd sınırları ayrıştırılarak ilk kelimesi düzeltilmiş kesin inputTranscription sonuçlarının her zaman etkin turu yerinde güncellemesi sağlandı",
+          "Düşük sesli BGM kurtarma özelliği korunurken enstrümantal müzik aralarının Canlı Altyazı'yı manuel VAD modunda kilitlemesi önlendi: yalnızca ACTIVITY_END dönen boş turlar sayılarak konuşmasız yoklamaların bekleme süresiyle yapay zekâ Auto-VAD'a dönmesi sağlandı, konuşma sonrası geçiş eşiği 11,5 sn'ye çıkarıldı (hızlı 3,6 sn soğuk başlatma BGM kurtarma korundu) ve noktasız kelime ortası bgmPause kesmeleri kaldırıldı"
+        ],
+        "ja": [
+          "Gemini Live（gemini-transcribe-live-1）の長時間ライブ字幕で発生するハルシネーションや過去発話の再出力を根本解消しました。ターン単位の usageMetadata トークンを正確に累積し、サーバーの約 4,000 トークン（約 140 秒）の中間推論劣化ラインに達する前に自然な発話区切りで事前ウォーム済みセッションへシームレスにローテーションします（ソフト 2,300／ハード 3,100 トークン）",
+          "重複行の増殖と連鎖的な字幕リフローを修正しました。発話終了後の別発話判定に 3-gram 重複率チェックを導入し、サーバー側とクライアント側の activityEnd を厳密に区別することで、先頭語が修正された確定 inputTranscription が常に現在のターンをインプレース更新するようにしました",
+          "低音量 BGM の音声救済機能を維持しつつ、インスト音楽の間奏で手動 VAD に固定される問題を防止しました。ACTIVITY_END のみの無発話ターンを空ターンとして計上して無音声プローブを自動で Auto-VAD へ復帰させ、発話実績後の切替待機を 11.5 秒へ引き上げるとともに（コールドスタート時の 3.6 秒 BGM 救済は維持）、句点なしの語中 bgmPause 切断を廃止しました"
+        ],
+        "ko": [
+          "Gemini Live(gemini-transcribe-live-1) 장시간 실시간 자막에서 발생하던 환각 및 이전 발화 반복 문제를 근본 해결했습니다. 턴별 usageMetadata 토큰을 정확히 누적하고 서버의 ~4,000토큰(~140초) 중간 디코딩 저하 임계점에 도달하기 전에 자연스러운 발화 경계에서 사전 연결된 새 세션으로 매끄럽게 전환합니다(소프트 2,300 / 하드 3,100 토큰)",
+          "중복 자막 행 폭증과 연쇄 리플로우를 수정했습니다. 발화 종료 후 별개 발화 판별에 3-gram 겹침 비교를 추가하고 서버와 클라이언트의 activityEnd 경계를 구분하여, 첫 단어가 교정된 최종 inputTranscription이 항상 현재 턴을 제자리에서 교체하도록 개선했습니다",
+          "저볼륨 BGM 음성 복구 기능은 유지하면서 연주곡 간주 구간에서 수동 VAD에 고착되는 현상을 방지했습니다. ACTIVITY_END만 반환된 빈 턴을 집계해 무음성 프로브가 쿨다운과 함께 자동으로 신경망 Auto-VAD로 복귀하도록 했으며, 정상 인식 이후 전환 대기 시간을 11.5초로 늘리고(초기 3.6초 콜드 스타트 BGM 구출 유지) 문장 부호 없는 단어 중간 bgmPause 절단을 제거했습니다"
+        ],
+        "es": [
+          "Se eliminaron las alucinaciones de transcripción y repeticiones de turnos anteriores en sesiones largas de Subtítulos en vivo con Gemini Live (gemini-transcribe-live-1): ahora se acumulan con precisión los tokens por turno de usageMetadata y se precalientan rotaciones fluidas en límites naturales de turno (2.300 suaves / 3.100 duros) mucho antes del umbral de degradación de ~4.000 tokens (~140 s)",
+          "Se corrigieron la duplicación de filas y los reajustes en cascada: se mejoró la comparación posterior a la actividad con coincidencia de 3-gramas y se distinguieron los límites activityEnd del servidor y del cliente para que los resultados definitivos inputTranscription con corrección de la primera palabra siempre reemplacen su turno activo en el sitio",
+          "Se evitó que los interludios musicales atrapen a Subtítulos en vivo en modo VAD manual conservando la recuperación de voz sobre BGM bajo: se contabilizan los turnos vacíos solo con ACTIVITY_END para revertir las pruebas sin voz a Auto-VAD neuronal con enfriamiento, se amplió la espera tras habla a 11,5 s (manteniendo el rescate rápido de 3,6 s en arranque frío) y se eliminaron los cortes de bgmPause a mitad de palabra sin puntuación"
+        ],
+        "fr": [
+          "Élimination à la racine des hallucinations et répétitions de tours précédents lors des longues sessions de Sous-titres en direct sur Gemini Live (gemini-transcribe-live-1) : cumul exact des jetons usageMetadata par tour et préchauffage de bascules transparentes aux frontières naturelles de tour (2 300 souple / 3 100 strict) bien avant le seuil de dégradation serveur de ~4 000 jetons (~140 s)",
+          "Correction des doublons de lignes et des reflows en cascade : amélioration de la détection de changement d'énoncé par recouvrement de 3-grammes et distinction des activityEnd serveur et client afin que les transcriptions définitives inputTranscription corrigeant le premier mot remplacent toujours leur tour actif sur place",
+          "Prévention du blocage en mode VAD manuel lors des interludes musicaux tout en préservant la captation sur BGM faible : prise en compte des tours vides ACTIVITY_END seuls pour revenir automatiquement à l'Auto-VAD neuronal avec délai de recharge, patience portée à 11,5 s après parole reconnue (secours rapide de 3,6 s maintenu au démarrage à froid) et suppression des coupures bgmPause en milieu de mot sans ponctuation"
+        ],
+        "de": [
+          "Halluzinationen und Wiederholungen früherer Turns in längeren Live-Untertitel-Sitzungen mit Gemini Live (gemini-transcribe-live-1) ursächlich behoben: Pro-Turn-Token aus usageMetadata werden exakt kumuliert und vorgewärmte nahtlose Sitzungswechsel an natürlichen Turn-Grenzen (2.300 weich / 3.100 hart) deutlich vor der ~4.000-Token-Grenze (~140 s) ausgelöst",
+          "Doppelte Zeilen und kaskadierende Reflows behoben: Die Turn-Trennprüfung nutzt nun 3-Gramm-Überlappung und unterscheidet zwischen Server- und Client-activityEnd, sodass finale inputTranscription-Ergebnisse mit korrigiertem Anfangswort stets den aktiven Turn direkt ersetzen",
+          "Verhindert, dass Musikpassagen Live-Untertitel dauerhaft im manuellen VAD-Modus festhalten, während die Erkennung bei leisem BGM erhalten bleibt: Reine ACTIVITY_END-Leerturns werden gezählt, um sprachfreie Probes mit Abklingzeit zurück auf neurales Auto-VAD zu schalten, die Geduld nach erkannter Sprache wurde auf 11,5 s erhöht (schnelle 3,6-s-Kaltstart-BGM-Rettung bleibt aktiv) und unpunktierte bgmPause-Schnitte mitten im Wort wurden entfernt"
+        ],
+        "ru": [
+          "Устранена первопричина галлюцинаций и повторов прошлых реплик в длительных сеансах Живых субтитров Gemini Live (gemini-transcribe-live-1): токены usageMetadata теперь точно суммируются по ходам, а предварительно прогретая бесшовная ротация сессии на естественных границах фраз (2 300 мягкий / 3 100 жёсткий порог) выполняется задолго до порога деградации ~4 000 токенов (~140 с)",
+          "Исправлено дублирование строк и каскадная перестройка субтитров: проверка разделения реплик дополнена совпадением по 3-граммам с различением серверного и клиентского activityEnd, чтобы финальный inputTranscription с исправленным первым словом всегда обновлял текущий ход на месте",
+          "Исключено залипание Живых субтитров в ручном VAD на музыкальных вставках при сохранении распознавания тихой речи поверх BGM: пустые ходы с одним ACTIVITY_END учитываются для автовозврата к нейронному Auto-VAD с паузой перед повторной пробой, порог переключения после успешной речи увеличен до 11,5 с (быстрое спасение 3,6 с при холодном старте сохранено), а обрывы bgmPause посреди слова без пунктуации удалены"
+        ],
+        "ar": [
+          "القضاء جذرياً على هلوسات النسخ الصوتي وتكرار الأدوار السابقة في الجلسات الطويلة للترجمة الفورية على Gemini Live (gemini-transcribe-live-1): جمع رموز usageMetadata التراكمية لكل دور بدقة وتجهيز تدوير سلس للجلسة عند الحدود الطبيعية للجمل (حد مرن 2,300 / حد أقصى 3,100 رمز) قبل عتبة التدهور عند ~4,000 رمز (~140 ثانية)",
+          "إصلاح تضاعف الأسطر وإعادة التدفق المتتالية للترجمة الفورية: ترقية مقارنة الجمل بعد انتهاء النشاط بمطابقة تداخل 3-gram والتمييز بين activityEnd من الخادم والعميل بحيث تحل نتائج inputTranscription النهائية ذات الكلمة الأولى المصحّحة محل الدور النشط في موضعه دائماً",
+          "منع الفواصل الموسيقية من حبس الترجمة الفورية في وضع VAD اليدوي مع الحفاظ على التقاط الكلام فوق الموسيقى الخلفية المنخفضة: احتساب الأدوار الفارغة ذات ACTIVITY_END فقط لإرجاع اختبارات الموسيقى تلقائياً إلى Auto-VAD العصبي مع فترة تهدئة، ورفع مهلة التحول بعد نجاح التعرف إلى 11.5 ثانية (مع إبقاء الإنقاذ السريع 3.6 ثوانٍ عند البدء البارد)، وإزالة القطع في منتصف الكلمات دون علامات ترقيم"
+        ],
+        "pt": [
+          "Eliminadas na origem as alucinações e repetições de turnos anteriores em sessões longas de Legendas ao vivo no Gemini Live (gemini-transcribe-live-1): os tokens de usageMetadata por turno agora são acumulados com precisão e rotações pré-aquecidas sem interrupção ocorrem em limites naturais de turno (2.300 suave / 3.100 rígido) bem antes do patamar de degradação de ~4.000 tokens (~140 s)",
+          "Corrigidas duplicações de linhas e reflows em cascata: a detecção de troca de enunciado ganhou comparação por sobreposição de 3-gramas e distinção entre activityEnd do servidor e do cliente, garantindo que transcrições finais inputTranscription com a primeira palavra corrigida sempre substituam o turno ativo no lugar",
+          "Impedido que interlúdios musicais prendam as Legendas ao vivo no modo VAD manual mantendo a recuperação de voz em BGM baixo: turnos vazios apenas com ACTIVITY_END agora contam para reverter sondagens sem fala ao Auto-VAD neural com tempo de espera, a tolerância após fala reconhecida subiu para 11,5 s (mantendo o resgate rápido de 3,6 s na partida a frio) e foram removidos cortes de bgmPause no meio de palavras sem pontuação"
+        ],
+        "it": [
+          "Eliminate alla radice le allucinazioni e le ripetizioni di turni precedenti nelle sessioni lunghe dei Sottotitoli live su Gemini Live (gemini-transcribe-live-1): i token per turno di usageMetadata vengono ora accumulati con precisione e il passaggio pre-riscaldato a una nuova sessione avviene ai confini naturali di turno (2.300 soft / 3.100 hard) ben prima della soglia di degrado di ~4.000 token (~140 s)",
+          "Risolte le duplicazioni di righe e i reflow a cascata: il confronto tra enunciati post-attività integra ora la sovrapposizione di 3-grammi e distingue activityEnd lato server e client, così i risultati definitivi inputTranscription con la prima parola corretta sostituiscono sempre il turno attivo sul posto",
+          "Impedito agli intermezzi musicali di bloccare i Sottotitoli live in modalità VAD manuale preservando il recupero vocale su BGM a basso volume: i turni vuoti con solo ACTIVITY_END vengono conteggiati per riportare le sonde senza parlato all'Auto-VAD neurale con cooldown, l'attesa dopo parlato riconosciuto sale a 11,5 s (mantenendo il recupero rapido a freddo in 3,6 s) e sono stati rimossi i tagli bgmPause a metà parola senza punteggiatura"
+        ]
+      }
+    },
+    {
       "version": "1.6.1",
       "date": "2026-12-26",
       "highlights": {

@@ -24,4 +24,8 @@ std::string stabilizeFinalAgainstConvergedInterim(const std::string& settledInte
                                                   const std::string& finalText,
                                                   uint32_t interimFrames);
 
+// Returns true when `nextText` arriving after `ACTIVITY_END` is genuinely a brand-new utterance
+// rather than a refinement/leading-word repair of `prevInterim` (checks substring, prefix, and 3-gram overlap).
+bool isDisjointPostActivityUtterance(const std::string& prevInterim, const std::string& nextText);
+
 } // namespace hoverdict

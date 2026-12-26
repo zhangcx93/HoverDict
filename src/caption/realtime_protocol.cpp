@@ -919,4 +919,35 @@ bool RealtimeCaptionSession::hasActiveUnfinalizedTurn(GeminiLiveWireMode wireMod
     return hadInterimInOpenTurn_;
 }
 
+bool isRealtimeAuthOrBillingFatalError(const std::string& msg) {
+    const std::string low = toLowerAscii(msg);
+    for (const char* k : { "http 401", "http 402", "api key", "invalid_api_key", "unauthorized", "billing" }) {
+        if (low.find(k) != std::string::npos) return true;
+    }
+    return false;
+}
+
+bool isSignificantRealtimeVocabUpdate(const std::string& prev, const std::string& next) {
+    if (prev.empty()) return !next.empty();
+    if (next.empty()) return false;
+    auto splitItems = [](const std::string& s) {
+        std::unordered_set<std::string> out;
+        for (size_t start = 0; start <= s.size(); ) {
+            size_t sep = s.find_first_of(",;\n", start);
+            if (sep == std::string::npos) sep = s.size();
+            const std::string tok = toLowerAscii(trimAscii(s.substr(start, sep - start)));
+            if (!tok.empty()) out.insert(tok);
+            if (sep == s.size()) break;
+            start = sep + 1;
+        }
+        return out;
+    };
+    const auto oldSet = splitItems(prev), newSet = splitItems(next);
+    size_t added = 0, removed = 0;
+    for (const auto& t : newSet) if (oldSet.find(t) == oldSet.end()) ++added;
+    for (const auto& t : oldSet) if (newSet.find(t) == newSet.end()) ++removed;
+    const size_t diff = added + removed;
+    return diff >= 4u || (diff * 5u >= std::max<size_t>(1u, oldSet.size()) * 2u);
+}
+
 } // namespace hoverdict

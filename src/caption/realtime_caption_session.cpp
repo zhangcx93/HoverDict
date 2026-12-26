@@ -30,11 +30,6 @@ std::string sanitizeSessionPromptHint(const std::string& raw, RealtimeStreamKind
     return clean;
 }
 
-void updateAtomicMax(std::atomic<uint64_t>& target, uint64_t val) {
-    uint64_t prev = target.load(std::memory_order_relaxed);
-    while (val > prev && !target.compare_exchange_weak(prev, val, std::memory_order_acq_rel)) {}
-}
-
 bool isExplicitAcousticTagOnly(const std::string& raw) {
     const std::string low = toLowerAscii(trimAscii(raw));
     if (low.empty()) return false;
@@ -116,21 +111,6 @@ std::string filterRealtimeDetectedLang(const std::string& rawCode, const std::st
     return rawCode;
 }
 
-bool isDisjointPostActivityUtterance(const std::string& prevInterim, const std::string& nextText) {
-    const std::string nPrev = normalizeCaptionCompareKey(prevInterim);
-    const std::string nNext = normalizeCaptionCompareKey(nextText);
-    if (nPrev.empty() || nNext.empty()) return false;
-    if (nNext.find(nPrev) != std::string::npos || nPrev.find(nNext) != std::string::npos) return false;
-    size_t iPrev = 0, iNext = 0, sharedHead = 0;
-    while (iPrev < nPrev.size() && iNext < nNext.size()) {
-        if (decodeUtf8Codepoint(nPrev, iPrev) != decodeUtf8Codepoint(nNext, iNext)) break;
-        ++sharedHead;
-    }
-    if (sharedHead < 3u) return true;
-    const size_t prevCps = countUtf8Codepoints(nPrev), nextCps = countUtf8Codepoints(nNext);
-    return prevCps >= 6u && nextCps + 3u < prevCps;
-}
-
 } // namespace
 
 RealtimeCaptionSession::RealtimeCaptionSession() = default;
@@ -150,7 +130,7 @@ void RealtimeCaptionSession::resetPerConnectionParserState() {
     manualEmptyTurnStreak_.store(0, std::memory_order_release);
     openTurnLastTextChangeMs_.store(0, std::memory_order_release);
     openTurnPunctState_.store(0, std::memory_order_release);
-    sessionPeakTokens_.store(0, std::memory_order_release);
+    sessionCumTokens_.store(0, std::memory_order_release);
     openInterimEstTokens_.store(0, std::memory_order_release);
     std::lock_guard<std::mutex> plk(parseMu_);
     geminiTurnId_ = 0;
@@ -158,6 +138,8 @@ void RealtimeCaptionSession::resetPerConnectionParserState() {
     lastEmittedInterim_.clear();
     lastInterimLangCode_.clear();
     hadInterimInOpenTurn_ = false;
+    manualTurnHadSpeech_ = false;
+    serverActivityEndPending_ = false;
     activityEndPendingMs_ = 0;
     openaiItemDeltas_.clear(); openaiItemTurnIds_.clear(); openaiCompleted_.clear(); openaiItemOrder_.clear();
     activeOpenAiItemId_.clear();
@@ -358,15 +340,15 @@ void RealtimeCaptionSession::pushPcm16(const int16_t* samples, size_t count) {
                 const uint64_t sinceChgMs = (hasInt && nowMs >= lastChgMs) ? (nowMs - lastChgMs) : 0ULL;
 
                 const bool pureBgmFlush = gemManual && !hasInt &&
-                    ((activeChunksSinceCommit_ >= 80u && bgmDipChunks_ >= 2u) || activeChunksSinceCommit_ >= 90u);
+                    ((serverTranscriptRxSeq_.load(std::memory_order_acquire) == 0 && activeChunksSinceCommit_ >= 65u) ||
+                     (activeChunksSinceCommit_ >= 80u && bgmDipChunks_ >= 2u) || activeChunksSinceCommit_ >= 90u);
                 const bool bgmPauseCommit = gemManual &&
                     ((activeChunksSinceCommit_ >= 24u && bgmDipChunks_ >= 8u) ||
-                     (hasInt && punctSt == 2u && activeChunksSinceCommit_ >= 48u &&
-                      ((sinceChgMs >= 650ULL && bgmDipChunks_ >= 2u) || sinceChgMs >= 980ULL)) ||
-                     (hasInt && activeChunksSinceCommit_ >= 20u &&
-                      ((punctSt == 2u && sinceChgMs >= 1350ULL) || sinceChgMs >= 1750ULL)) ||
-                     (hasInt && punctSt >= 1u && activeChunksSinceCommit_ >= 100u &&
-                      sinceChgMs >= 450ULL && bgmDipChunks_ >= 2u));
+                     (hasInt && punctSt == 2u && activeChunksSinceCommit_ >= 35u &&
+                      ((sinceChgMs >= 650ULL && bgmDipChunks_ >= 2u) || sinceChgMs >= 1150ULL)) ||
+                     (hasInt && activeChunksSinceCommit_ >= 40u && bgmDipChunks_ >= 5u && sinceChgMs >= 900ULL) ||
+                     (hasInt && punctSt >= 1u && activeChunksSinceCommit_ >= 95u &&
+                      sinceChgMs >= 550ULL && bgmDipChunks_ >= 2u));
                 const uint32_t softValley = gemManual ? 135u : 240u;
                 const uint32_t hardValley = gemManual ? 165u : 280u;
                 const bool energyValleySafetyCut = manualFraming &&
@@ -376,6 +358,7 @@ void RealtimeCaptionSession::pushPcm16(const int16_t* samples, size_t count) {
                      activeChunksSinceCommit_ >= hardValley);
                 prevAudibleRms_ = rawRms;
                 if (pureBgmFlush || bgmPauseCommit || energyValleySafetyCut) {
+                    if (cbs_.onWireTrace) cbs_.onWireTrace("PUSH_FLUSH", std::string(pureBgmFlush ? "pureBgm" : (bgmPauseCommit ? "bgmPause" : "energyValley")) + " act=" + std::to_string(activeChunksSinceCommit_) + " dip=" + std::to_string(bgmDipChunks_) + " rawRms=" + std::to_string(rawRms) + " gain=" + std::to_string(agc.appliedGain) + " punct=" + std::to_string(punctSt) + " sinceChg=" + std::to_string(sinceChgMs));
                     toPush.push_back(OutboundItem{ OutboundItem::Kind::FlushEnd, {}, {}, false, false });
                     openTurnLastTextChangeMs_.store(0, std::memory_order_release);
                     openTurnPunctState_.store(0, std::memory_order_release);
@@ -399,6 +382,7 @@ void RealtimeCaptionSession::pushPcm16(const int16_t* samples, size_t count) {
                     toPush.push_back(OutboundItem{ OutboundItem::Kind::AudioPcm16k, std::move(chunk), {}, false, false });
                     if (silentChunksSinceVoice_ >= fullPauseChunks) {
                         if (activeChunksSinceCommit_ >= 1u) {
+                            if (cbs_.onWireTrace) cbs_.onWireTrace("PUSH_FLUSH", "gemManualSilent act=" + std::to_string(activeChunksSinceCommit_) + " sil=" + std::to_string(silentChunksSinceVoice_) + " rawRms=" + std::to_string(rawRms));
                             toPush.push_back(OutboundItem{ OutboundItem::Kind::FlushEnd, {}, {}, false, false });
                             openTurnLastTextChangeMs_.store(0, std::memory_order_release);
                             openTurnPunctState_.store(0, std::memory_order_release);
@@ -437,6 +421,7 @@ void RealtimeCaptionSession::pushPcm16(const int16_t* samples, size_t count) {
                     if (silentChunksSinceVoice_ <= maxTrailSilent) {
                         toPush.push_back(OutboundItem{ OutboundItem::Kind::AudioPcm16k, std::move(chunk), {}, false, false });
                     } else {
+                        if (cbs_.onWireTrace) cbs_.onWireTrace("PUSH_FLUSH", "autoTrailSilent sil=" + std::to_string(silentChunksSinceVoice_) + " act=" + std::to_string(activeChunksSinceCommit_));
                         toPush.push_back(OutboundItem{ OutboundItem::Kind::FlushEnd, {}, {}, false, false });
                         streamAwake_ = false;
                         activeChunksSinceCommit_ = 0;
@@ -658,6 +643,7 @@ void RealtimeCaptionSession::flushPendingActivityEndLocked(bool force) {
         const std::string lang = filterRealtimeDetectedLang(std::move(lastInterimLangCode_), text);
         geminiTurnId_ = interimStableFrames_ = 0;
         activityEndPendingMs_ = 0;
+        serverActivityEndPending_ = false;
         lastEmittedInterim_.clear(); lastInterimLangCode_.clear();
         hadInterimInOpenTurn_ = false;
         if (!text.empty()) {
@@ -688,6 +674,8 @@ void RealtimeCaptionSession::noteClientActivityBoundary(bool isStart) {
         // Do NOT force-seal on client `activityStart`: Turn 1's authoritative `inputTranscription` FINAL
         // may still be in flight across network RTT after client `activityEnd`; only expire if 1200ms elapsed.
         flushPendingActivityEndLocked(/*force=*/false);
+        std::lock_guard<std::mutex> plk(parseMu_);
+        manualTurnHadSpeech_ = false;
         return;
     }
     bool emitPauseHint = false;
@@ -716,6 +704,7 @@ void RealtimeCaptionSession::handleIncomingJson(const std::shared_ptr<WsConnStat
     if (!connState || stopRequested_.load(std::memory_order_acquire) || paused_.load(std::memory_order_acquire)) return;
 
     if (isGeminiRealtimeKind(cfg_.kind)) {
+        if (cbs_.onWireTrace) cbs_.onWireTrace("RX_RAW", std::string(connState->routingActive.load(std::memory_order_acquire) ? "[active] " : "[inactive] ") + jsonText);
         GeminiLiveServerEvent ev;
         if (!parseGeminiLiveServerMessage(jsonText, ev)) return;
 
@@ -838,9 +827,9 @@ void RealtimeCaptionSession::handleIncomingJson(const std::shared_ptr<WsConnStat
         }
 
         // 2. Dedicated live transcription mode (`models/gemini-transcribe-live-1`):
-        //    Track cumulative peak `usageTotalTokens` cleanly (never double-counting quadratically!).
+        //    `usageTotalTokens` is reported per-turn; accumulate across turns on this socket!
         if (ev.usageTotalTokens > 0) {
-            updateAtomicMax(sessionPeakTokens_, static_cast<uint64_t>(ev.usageTotalTokens));
+            sessionCumTokens_.fetch_add(static_cast<uint64_t>(ev.usageTotalTokens), std::memory_order_acq_rel);
         }
         if (ev.voiceActivityStart || ev.voiceActivityEnd) {
             sawServerVadEvent_.store(true, std::memory_order_release);
@@ -856,6 +845,9 @@ void RealtimeCaptionSession::handleIncomingJson(const std::shared_ptr<WsConnStat
         // seal the old pending turn first so the new turn starts cleanly.
         if (ev.voiceActivityStart) {
             flushPendingActivityEndIfNeeded(/*force=*/true);
+            std::lock_guard<std::mutex> plk(parseMu_);
+            manualTurnHadSpeech_ = false;
+            serverActivityEndPending_ = false;
         }
 
         std::lock_guard<std::mutex> elk(emitMu_);
@@ -882,6 +874,7 @@ void RealtimeCaptionSession::handleIncomingJson(const std::shared_ptr<WsConnStat
                 std::lock_guard<std::mutex> plk(parseMu_);
                 if (serverInActivity_.load(std::memory_order_acquire)) {
                     activityEndPendingMs_ = 0;
+                    serverActivityEndPending_ = false;
                 } else if (activityEndPendingMs_ != 0 && !clean.empty()) {
                     // Trailing post-ACTIVITY_END refinement of Turn 1: refresh timer rather than disarming!
                     activityEndPendingMs_ = nowMs;
@@ -912,6 +905,7 @@ void RealtimeCaptionSession::handleIncomingJson(const std::shared_ptr<WsConnStat
                             openTurnPunctState_.store(pSt, std::memory_order_release);
                         }
                         hadInterimInOpenTurn_ = true;
+                        manualTurnHadSpeech_ = true;
                         emit = true;
                     }
                 }
@@ -935,8 +929,9 @@ void RealtimeCaptionSession::handleIncomingJson(const std::shared_ptr<WsConnStat
             bool needSealPrev = false;
             {
                 std::lock_guard<std::mutex> plk(parseMu_);
-                if (!clean.empty() && activityEndPendingMs_ != 0 && hadInterimInOpenTurn_ &&
-                    (manualVadActive_.load(std::memory_order_acquire) || nowMs >= activityEndPendingMs_ + 150ULL) &&
+                if (!clean.empty() && serverActivityEndPending_ && activityEndPendingMs_ != 0 &&
+                    hadInterimInOpenTurn_ && interimStableFrames_ >= 3u &&
+                    nowMs >= activityEndPendingMs_ + 500ULL &&
                     isDisjointPostActivityUtterance(lastEmittedInterim_, clean)) {
                     needSealPrev = true;
                 }
@@ -961,6 +956,8 @@ void RealtimeCaptionSession::handleIncomingJson(const std::shared_ptr<WsConnStat
                 lastInterimLangCode_.clear();
                 hadOpenInterim = hadInterimInOpenTurn_;
                 hadInterimInOpenTurn_ = false;
+                if (!clean.empty()) manualTurnHadSpeech_ = true;
+                serverActivityEndPending_ = false;
                 activityEndPendingMs_ = 0;
             }
             lang = filterRealtimeDetectedLang(lang, clean);
@@ -991,18 +988,28 @@ void RealtimeCaptionSession::handleIncomingJson(const std::shared_ptr<WsConnStat
             // arm the 1200ms deferred watchdog and emit `speakerPaused=true` (`isFinal=false`) so an
             // authoritative `inputTranscription` arriving right afterward can still replace or retract!
             lastServerRxMs_.store(platform::monotonicMs(), std::memory_order_release);
-            bool emitPauseHint = false;
+            bool emitPauseHint = false, emptyManualTurn = false;
             std::string pausedText, lang = ev.inputLanguageCode;
             uint64_t turnId = 0;
             {
                 std::lock_guard<std::mutex> plk(parseMu_);
-                if (hadInterimInOpenTurn_ && !lastEmittedInterim_.empty() && activityEndPendingMs_ == 0) {
-                    activityEndPendingMs_ = platform::monotonicMs();
-                    turnId = geminiTurnId_;
-                    pausedText = lastEmittedInterim_;
-                    if (lang.empty()) lang = lastInterimLangCode_;
-                    emitPauseHint = true;
+                if (hadInterimInOpenTurn_ && !lastEmittedInterim_.empty()) {
+                    serverActivityEndPending_ = true;
+                    if (activityEndPendingMs_ == 0) {
+                        activityEndPendingMs_ = platform::monotonicMs();
+                        turnId = geminiTurnId_;
+                        pausedText = lastEmittedInterim_;
+                        if (lang.empty()) lang = lastInterimLangCode_;
+                        emitPauseHint = true;
+                    }
+                } else if (ev.voiceActivityEnd && manualVadActive_.load(std::memory_order_acquire) &&
+                           !manualTurnHadSpeech_) {
+                    emptyManualTurn = true;
                 }
+            }
+            if (emptyManualTurn) {
+                manualEmptyTurnStreak_.fetch_add(1, std::memory_order_acq_rel);
+                queueCv_.notify_all();
             }
             lang = filterRealtimeDetectedLang(lang, pausedText);
             if (emitPauseHint) {
@@ -1018,21 +1025,6 @@ void RealtimeCaptionSession::handleIncomingJson(const std::shared_ptr<WsConnStat
     if (cfg_.kind == RealtimeStreamKind::OpenAiRealtimeTranscribe) {
         handleOpenAiIncomingJson(connState, jsonText);
     }
-}
-
-bool isDisjointPostActivityUtterance(const std::string& prevInterim, const std::string& nextText) {
-    const std::string nPrev = normalizeCaptionCompareKey(prevInterim);
-    const std::string nNext = normalizeCaptionCompareKey(nextText);
-    if (nPrev.empty() || nNext.empty()) return false;
-    if (nNext.find(nPrev) != std::string::npos || nPrev.find(nNext) != std::string::npos) return false;
-    size_t iPrev = 0, iNext = 0, sharedHead = 0;
-    while (iPrev < nPrev.size() && iNext < nNext.size()) {
-        if (decodeUtf8Codepoint(nPrev, iPrev) != decodeUtf8Codepoint(nNext, iNext)) break;
-        ++sharedHead;
-    }
-    if (sharedHead < 3u) return true;
-    const size_t prevCps = countUtf8Codepoints(nPrev), nextCps = countUtf8Codepoints(nNext);
-    return prevCps >= 6u && nextCps + 3u < prevCps;
 }
 
 } // namespace hoverdict

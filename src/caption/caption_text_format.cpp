@@ -1,9 +1,11 @@
 #include "caption/caption_text_format.h"
 #include "caption/caption_reconciler.h"
+#include "caption/caption_stream_align.h"
 #include "caption/caption_translator.h"
 #include "common/utf8.h"
 
 #include <algorithm>
+#include <unordered_set>
 #include <vector>
 
 namespace hoverdict {
@@ -363,6 +365,36 @@ std::string buildFastCaptionTranslateSystemPrompt(const std::string& destLang,
     }
     if (!sceneContextBlock.empty()) prompt += "\n" + sceneContextBlock;
     return prompt;
+}
+
+bool isDisjointPostActivityUtterance(const std::string& prevInterim, const std::string& nextText) {
+    const std::string nPrev = normalizeCaptionCompareKey(prevInterim);
+    const std::string nNext = normalizeCaptionCompareKey(nextText);
+    if (nPrev.empty() || nNext.empty()) return false;
+    if (nNext.find(nPrev) != std::string::npos || nPrev.find(nNext) != std::string::npos) return false;
+    std::vector<uint32_t> pCps, nCps;
+    for (size_t i = 0; i < nPrev.size(); ) pCps.push_back(decodeUtf8Codepoint(nPrev, i));
+    for (size_t i = 0; i < nNext.size(); ) nCps.push_back(decodeUtf8Codepoint(nNext, i));
+    size_t sharedHead = 0;
+    while (sharedHead < pCps.size() && sharedHead < nCps.size() && pCps[sharedHead] == nCps[sharedHead]) ++sharedHead;
+    if (sharedHead >= 3u) return pCps.size() >= 6u && nCps.size() + 3u < pCps.size();
+    const auto& shorter = (pCps.size() <= nCps.size()) ? pCps : nCps;
+    const auto& longer  = (pCps.size() <= nCps.size()) ? nCps : pCps;
+    if (shorter.size() >= 6u && longer.size() >= 6u) {
+        auto pack3 = [](const std::vector<uint32_t>& v, size_t i) -> uint64_t {
+            return (static_cast<uint64_t>(v[i] & 0x1FFFFFu) << 42) |
+                   (static_cast<uint64_t>(v[i + 1] & 0x1FFFFFu) << 21) |
+                   static_cast<uint64_t>(v[i + 2] & 0x1FFFFFu);
+        };
+        std::unordered_set<uint64_t> longGrams;
+        longGrams.reserve(longer.size());
+        for (size_t i = 0; i + 3u <= longer.size(); ++i) longGrams.insert(pack3(longer, i));
+        size_t hits = 0;
+        const size_t total = shorter.size() - 2u;
+        for (size_t i = 0; i < total; ++i) if (longGrams.find(pack3(shorter, i)) != longGrams.end()) ++hits;
+        if (hits * 100u >= total * 35u) return false;
+    }
+    return true;
 }
 
 } // namespace hoverdict

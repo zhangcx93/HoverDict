@@ -3,6 +3,12 @@
 All notable changes to HoverDict are documented here.
 This file is automatically synchronized from `changelogs/releases.json` (which powers the in-app 13-language What's New view).
 
+## v1.6.2 (2026-12-27)
+
+- Eliminated long-session Live Caption transcription hallucinations and earlier-turn replays on Gemini Live (gemini-transcribe-live-1): accumulated per-turn usageMetadata tokens accurately and pre-warmed seamless natural turn-boundary rollovers (2,300 soft / 3,100 hard tokens) well before the server's ~4,000-token (~140s) interim attention degradation cliff
+- Fixed duplicate-turn explosions and cascading caption reflows: upgraded post-activity utterance comparison with 3-gram overlap matching and tracked server vs. client activityEnd boundaries so authoritative inputTranscription finals with repaired leading words always replace their active turn in-place instead of sealing stale interims as duplicate rows
+- Prevented musical interludes from trapping Live Caption in manual-VAD mode while preserving low-volume BGM recovery: counted ACTIVITY_END-only empty turns to revert zero-speech failover probes back to neural Auto-VAD with cooldown, raised post-speech failover patience to 11.5s (keeping fast 3.6s cold-start BGM rescue), eliminated mid-word unpunctuated bgmPause chops, and waited cleanly for in-flight manual finals before starting the next turn
+
 ## v1.6.1 (2026-12-26)
 
 - Restored smooth Live Caption animations and 2D eye-focal-point continuity on Windows and macOS: eliminated 1-frame upward scroll jumps on line wraps and row splits, restored and generalized 2D peeled-word split glides across both Original and Translation tracks, added velocity-bounded 2D focus-cursor tracking across wraps, splits, and merge_prev folds with a subtle warm-amber pulse on calm in-place revisions, and improved Gemini Helium live R: prefix stability

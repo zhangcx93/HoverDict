@@ -7586,6 +7586,165 @@ void testRealtimeStreamingCaptionPipeline() {
                                 EXPECT_EQ(rbRec.segments().size(), static_cast<size_t>(1));
                                 EXPECT_EQ(rbRec.segments()[0].original, std::string("Actual spoken words."));
                             }
+
+                            // 4) Root-cause regressions for multi-minute Live ASR stability:
+                            //    (a) `isDisjointPostActivityUtterance` recognizes repaired/dropped leading words as SAME utterance;
+                            //    (b) Per-turn `usageMetadata` accumulates across turns to trigger pre-warmed fresh rollover
+                            //        well before the ~4,000-token / ~140s server interim collapse cliff;
+                            //    (c) Manual-VAD `ACTIVITY_END` without `inputTranscription` (pure music probe) reverts back to Auto-VAD;
+                            //    (d) Authoritative FINAL with repaired leading word after client `activityEnd` replaces open turn
+                            //        in-place with ZERO duplicate turn sealing!
+                            {
+                                EXPECT_TRUE(!isDisjointPostActivityUtterance(
+                                    "Flora. I wanted to become an explorer and I",
+                                    "explorer first? I wanted to to become an explorer and I started sailing and uh then you"));
+                                EXPECT_TRUE(!isDisjointPostActivityUtterance(
+                                    "Peter reading those kinds of stories",
+                                    "reading those kinds of stories."));
+                                EXPECT_TRUE(isDisjointPostActivityUtterance(
+                                    "Hello from turn one.",
+                                    "Brand new second utterance"));
+
+                                // (b) Cumulative per-turn usageMetadata (3 x 90 = 270 >= soft 200; max(90) < 200!)
+                                std::atomic<int> cumConnIdx{ 0 };
+                                std::mutex cumMu;
+                                std::condition_variable cumCv;
+                                std::vector<std::string> cumFinals;
+                                LoopbackMockWsServer cumSrv;
+                                EXPECT_TRUE(cumSrv.start([&](const LoopbackMockWsServer::ClientConn& cc) {
+                                    const int cid = ++cumConnIdx;
+                                    uint8_t op = 0; std::string msg;
+                                    if (!cc.recvMsg(op, msg)) return;
+                                    cc.sendText("{\"setupComplete\":{}}");
+                                    int audioCnt = 0;
+                                    while (cc.recvMsg(op, msg)) {
+                                        if (op == 0x8) break;
+                                        if (msg.find("\"audio\"") != std::string::npos) {
+                                            ++audioCnt;
+                                            if (cid == 1 && audioCnt == 1) {
+                                                for (int t = 1; t <= 3; ++t) {
+                                                    cc.sendText("{\"serverContent\":{\"inputTranscription\":{\"text\":\"Turn " +
+                                                                std::to_string(t) + ".\",\"languageCode\":\"en\"}},"
+                                                                "\"usageMetadata\":{\"promptTokenCount\":70,\"responseTokenCount\":20,\"totalTokenCount\":90}}");
+                                                    platform::sleepMs(20);
+                                                }
+                                            } else if (cid >= 2 && audioCnt == 1) {
+                                                cc.sendText("{\"serverContent\":{\"inputTranscription\":{\"text\":\"Rolled over cleanly.\",\"languageCode\":\"en\"}}}");
+                                            }
+                                        }
+                                    }
+                                }));
+                                RealtimeCaptionSession cumRt;
+                                RealtimeSessionConfig cumCfg;
+                                cumCfg.kind = RealtimeStreamKind::GeminiLiveTranscribe;
+                                cumCfg.endpoint = "http://127.0.0.1:" + std::to_string(cumSrv.port()) + "/v1beta";
+                                cumCfg.apiKey = "test-key";
+                                cumCfg.freshRolloverSoftTokens = 200; // Single turn = 90 (<200), 3 turns = 270 (>=200)!
+                                cumCfg.freshRolloverHardTokens = 300;
+                                RealtimeCaptionCallbacks cumCbs;
+                                cumCbs.onFinalTranscript = [&](const std::string& t) {
+                                    std::lock_guard<std::mutex> lk(cumMu);
+                                    cumFinals.push_back(t);
+                                    cumCv.notify_all();
+                                };
+                                cumRt.start(cumCfg, std::move(cumCbs));
+                                for (int i = 0; i < 80 && !cumRt.isConnected(); ++i) platform::sleepMs(15);
+                                auto spCum = makeTestSpeechPcm16(200);
+                                cumRt.pushPcm16(spCum.data(), spCum.size());
+                                for (int i = 0; i < 120 && cumConnIdx.load() < 2; ++i) platform::sleepMs(20);
+                                std::vector<int16_t> silCum((kCaptionSampleRate * 400) / 1000, 0);
+                                cumRt.pushPcm16(silCum.data(), silCum.size());
+                                platform::sleepMs(100);
+                                cumRt.pushPcm16(spCum.data(), spCum.size());
+                                {
+                                    std::unique_lock<std::mutex> lk(cumMu);
+                                    cumCv.wait_for(lk, std::chrono::seconds(4), [&]() { return cumFinals.size() >= 4; });
+                                }
+                                cumRt.stop();
+                                cumSrv.stop();
+                                EXPECT_TRUE(cumConnIdx.load() >= 2);
+                                EXPECT_EQ(cumFinals.size(), static_cast<size_t>(4));
+                                if (cumFinals.size() == 4) {
+                                    EXPECT_EQ(cumFinals[3], std::string("Rolled over cleanly."));
+                                }
+
+                                // (c) Pure-music manual-VAD probe (`ACTIVITY_END` with NO `inputTranscription`) reverts to Auto-VAD
+                                //     AND (d) leading-word-repaired FINAL after `activityEnd` replaces same turn (zero duplicates)!
+                                std::atomic<int> prConnIdx{ 0 };
+                                std::vector<bool> prManualFlags;
+                                std::vector<CaptionTurnUpdate> prFinals;
+                                std::mutex prMu;
+                                std::condition_variable prCv;
+                                LoopbackMockWsServer prSrv;
+                                EXPECT_TRUE(prSrv.start([&](const LoopbackMockWsServer::ClientConn& cc) {
+                                    const int cid = ++prConnIdx;
+                                    uint8_t op = 0; std::string msg;
+                                    if (!cc.recvMsg(op, msg)) return;
+                                    const bool isMan = (msg.find("\"disabled\":true") != std::string::npos);
+                                    { std::lock_guard<std::mutex> lk(prMu); prManualFlags.push_back(isMan); prCv.notify_all(); }
+                                    cc.sendText("{\"setupComplete\":{}}");
+                                    bool sentC3 = false;
+                                    while (cc.recvMsg(op, msg)) {
+                                        if (op == 0x8) break;
+                                        if (cid == 2 && msg.find("\"activityEnd\"") != std::string::npos) {
+                                            // Pure orchestral music: server returns ACTIVITY_END with NO inputTranscription!
+                                            cc.sendText("{\"serverContent\":{},\"voiceActivity\":{\"type\":\"ACTIVITY_END\"}}");
+                                        } else if (cid == 3 && !sentC3 && msg.find("\"audio\"") != std::string::npos) {
+                                            sentC3 = true;
+                                            cc.sendText("{\"serverContent\":{},\"voiceActivity\":{\"type\":\"ACTIVITY_START\"}}");
+                                            cc.sendText("{\"serverContent\":{\"interimInputTranscription\":{\"text\":\"Flora. I wanted to become an explorer and I\"}}}");
+                                            platform::sleepMs(20);
+                                            cc.sendText("{\"serverContent\":{},\"voiceActivity\":{\"type\":\"ACTIVITY_END\"}}");
+                                            platform::sleepMs(180); // > 150ms RTT: MUST still replace Turn 1 in-place, ZERO duplicates!
+                                            cc.sendText("{\"serverContent\":{\"inputTranscription\":{\"text\":\"explorer first? I wanted to become an explorer and I started sailing.\",\"languageCode\":\"en\"}}}");
+                                        }
+                                    }
+                                }));
+                                RealtimeCaptionSession prRt;
+                                RealtimeSessionConfig prCfg;
+                                prCfg.kind = RealtimeStreamKind::GeminiLiveTranscribe;
+                                prCfg.endpoint = "http://127.0.0.1:" + std::to_string(prSrv.port()) + "/v1beta";
+                                prCfg.apiKey = "test-key";
+                                prCfg.stallWatchdogMs = 600;
+                                RealtimeCaptionCallbacks prCbs;
+                                prCbs.onTurnUpdate = [&](const CaptionTurnUpdate& u) {
+                                    if (!u.isFinal) return;
+                                    std::lock_guard<std::mutex> lk(prMu);
+                                    prFinals.push_back(u);
+                                    prCv.notify_all();
+                                };
+                                prRt.start(prCfg, std::move(prCbs));
+                                for (int i = 0; i < 80 && !prRt.isConnected(); ++i) platform::sleepMs(15);
+                                auto music800 = makeTestSpeechPcm16(800);
+                                prRt.pushPcm16(music800.data(), music800.size());
+                                {
+                                    std::unique_lock<std::mutex> lk(prMu);
+                                    prCv.wait_for(lk, std::chrono::seconds(3), [&]() { return prManualFlags.size() >= 2; });
+                                }
+                                prRt.flushActiveSpeech();
+                                {
+                                    std::unique_lock<std::mutex> lk(prMu);
+                                    prCv.wait_for(lk, std::chrono::seconds(3), [&]() { return prManualFlags.size() >= 3; });
+                                }
+                                for (int attempt = 0; attempt < 10; ++attempt) {
+                                    auto spPr = makeTestSpeechPcm16(200);
+                                    prRt.pushPcm16(spPr.data(), spPr.size());
+                                    std::unique_lock<std::mutex> lk(prMu);
+                                    if (prCv.wait_for(lk, std::chrono::milliseconds(400), [&]() { return prFinals.size() >= 1; })) break;
+                                }
+                                prRt.stop();
+                                prSrv.stop();
+                                EXPECT_EQ(prManualFlags.size(), static_cast<size_t>(3));
+                                if (prManualFlags.size() >= 3) {
+                                    EXPECT_TRUE(!prManualFlags[0]); // Conn 1: Auto-VAD
+                                    EXPECT_TRUE(prManualFlags[1]);  // Conn 2: Manual-VAD probe
+                                    EXPECT_TRUE(!prManualFlags[2]); // Conn 3: Reverted back to Auto-VAD after empty music probe!
+                                }
+                                EXPECT_EQ(prFinals.size(), static_cast<size_t>(1)); // ZERO duplicate turn explosion!
+                                if (prFinals.size() == 1) {
+                                    EXPECT_EQ(prFinals[0].fullText, std::string("explorer first? I wanted to become an explorer and I started sailing."));
+                                }
+                            }
                         }
                     }
                 }
