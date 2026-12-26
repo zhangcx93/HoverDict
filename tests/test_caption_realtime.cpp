@@ -519,11 +519,10 @@ void testRealtimeStreamingCaptionPipeline() {
         EXPECT_TRUE(JsonValue::parse(buildGeminiLiveSetupJson("gemini-transcribe-live-1", true, false, "tok123", "Wolfram, Ruliad"), gSetup));
         EXPECT_EQ(gSetup.get("setup").get("model").asString(), std::string("models/gemini-transcribe-live-1"));
         EXPECT_EQ(gSetup.get("setup").get("generationConfig").get("responseModalities").asArray()[0].asString(), std::string("TEXT"));
+        EXPECT_TRUE(!gSetup.get("setup").get("inputAudioTranscription").has("mode"));
         EXPECT_TRUE(gSetup.get("setup").get("inputAudioTranscription").get("languageCodes").isArray());
         EXPECT_EQ(gSetup.get("setup").get("inputAudioTranscription").get("customVocabulary").asArray().size(), static_cast<size_t>(2));
-        EXPECT_EQ(gSetup.get("setup").get("realtimeInputConfig").get("automaticActivityDetection").get("silenceDurationMs").asInt(), 500);
-        EXPECT_EQ(gSetup.get("setup").get("realtimeInputConfig").get("automaticActivityDetection").get("prefixPaddingMs").asInt(), 120);
-        EXPECT_EQ(gSetup.get("setup").get("realtimeInputConfig").get("automaticActivityDetection").get("endOfSpeechSensitivity").asString(), std::string("END_SENSITIVITY_LOW"));
+        EXPECT_TRUE(!gSetup.get("setup").has("realtimeInputConfig"));
         EXPECT_TRUE(!gSetup.get("setup").has("sessionResumption"));
         EXPECT_TRUE(!gSetup.get("setup").has("contextWindowCompression"));
 
@@ -2079,9 +2078,8 @@ void testRealtimeStreamingCaptionPipeline() {
             EXPECT_EQ(vocab[1].asString(), std::string("Ruliad"));
             EXPECT_EQ(vocab[2].asString(), std::string("Cellular Automata"));
         }
-        EXPECT_EQ(sDed.get("realtimeInputConfig").get("automaticActivityDetection").get("silenceDurationMs").asInt(), 500);
-        EXPECT_EQ(sDed.get("realtimeInputConfig").get("automaticActivityDetection").get("prefixPaddingMs").asInt(), 120);
-        EXPECT_EQ(sDed.get("realtimeInputConfig").get("automaticActivityDetection").get("endOfSpeechSensitivity").asString(), std::string("END_SENSITIVITY_LOW"));
+        EXPECT_TRUE(!sDed.get("inputAudioTranscription").has("mode"));
+        EXPECT_TRUE(!sDed.has("realtimeInputConfig"));
         EXPECT_TRUE(!sDed.has("sessionResumption"));
         EXPECT_TRUE(!sDed.has("contextWindowCompression"));
         EXPECT_TRUE(!sDed.has("systemInstruction"));
@@ -3300,7 +3298,8 @@ void testRealtimeStreamingCaptionPipeline() {
             // Cancelled job 1 at ~40ms + 240ms for job 2 (~280-430ms total, vs >=480ms+ if serialized!)
             EXPECT_TRUE(elapsed < 1200ULL);
 
-            // Gemini Live `inputTranscription: "[Music]"` after an open interim turn seals the open turn cleanly!
+            // Official `gemini-transcribe-live-1` whole-turn `inputTranscription: "[Music]"` (or `""`) after a
+            // speculative `interimInputTranscription` MUST retract and discard the speculative open turn!
             LoopbackMockWsServer musicSealSrv;
             EXPECT_TRUE(musicSealSrv.start([](const LoopbackMockWsServer::ClientConn& cc) {
                 uint8_t op = 0;
@@ -3312,7 +3311,7 @@ void testRealtimeStreamingCaptionPipeline() {
                     if (op == 0x8) break;
                     if (!sent && msg.find("\"audio\"") != std::string::npos) {
                         sent = true;
-                        cc.sendText("{\"serverContent\":{\"interimInputTranscription\":{\"text\":\"Spoken line before music\"}}}");
+                        cc.sendText("{\"serverContent\":{\"interimInputTranscription\":{\"text\":\"Speculative hallucination during music\"}}}");
                         platform::sleepMs(25);
                         cc.sendText("{\"serverContent\":{\"inputTranscription\":{\"text\":\"[Music]\",\"finished\":true}}}");
                     }
@@ -3322,23 +3321,28 @@ void testRealtimeStreamingCaptionPipeline() {
             std::mutex mmu;
             std::condition_variable mcv;
             CaptionReconciler musicRec;
-            bool sealedTurn = false;
+            bool sawInterimRow = false;
+            bool retractedTurn = false;
+            int legacyEmptyFinalCalls = 0;
             RealtimeCaptionSession mrt;
             RealtimeSessionConfig mcfg;
             mcfg.kind = RealtimeStreamKind::GeminiLiveTranscribe;
             mcfg.endpoint = "http://127.0.0.1:" + std::to_string(musicSealSrv.port()) + "/v1beta";
             mcfg.apiKey = "test-key";
             RealtimeCaptionCallbacks mcbs;
-            mcbs.onInterimTranscript = [&](const std::string& t) {
+            mcbs.onTurnUpdate = [&](const CaptionTurnUpdate& u) {
                 std::lock_guard<std::mutex> lk(mmu);
                 std::vector<RealtimeSegmentAction> acts;
-                musicRec.applyRealtimeInterim(t, platform::monotonicMs(), false, acts);
+                musicRec.applyTurnUpdate(u, platform::monotonicMs(), true, acts);
+                if (!u.isFinal && !musicRec.segments().empty()) sawInterimRow = true;
+                if (u.isFinal && u.retractOpenTurn) {
+                    retractedTurn = true;
+                    mcv.notify_all();
+                }
             };
-            mcbs.onFinalTranscript = [&](const std::string& t) {
+            mcbs.onFinalTranscript = [&](const std::string&) {
                 std::lock_guard<std::mutex> lk(mmu);
-                musicRec.commitRealtimeFinal(t, platform::monotonicMs(), false);
-                sealedTurn = true;
-                mcv.notify_all();
+                ++legacyEmptyFinalCalls;
             };
             mrt.start(mcfg, std::move(mcbs));
             for (int i = 0; i < 80 && !mrt.isConnected(); ++i) platform::sleepMs(15);
@@ -3346,16 +3350,14 @@ void testRealtimeStreamingCaptionPipeline() {
             mrt.pushPcm16(msp.data(), msp.size());
             {
                 std::unique_lock<std::mutex> lk(mmu);
-                mcv.wait_for(lk, std::chrono::seconds(3), [&]() { return sealedTurn; });
+                mcv.wait_for(lk, std::chrono::seconds(3), [&]() { return retractedTurn; });
             }
             mrt.stop();
             musicSealSrv.stop();
-            EXPECT_TRUE(sealedTurn);
-            EXPECT_EQ(musicRec.segments().size(), static_cast<size_t>(1));
-            if (!musicRec.segments().empty()) {
-                EXPECT_EQ(musicRec.segments()[0].original, std::string("Spoken line before music"));
-                EXPECT_TRUE(!musicRec.segments()[0].streaming);
-            }
+            EXPECT_TRUE(sawInterimRow);
+            EXPECT_TRUE(retractedTurn);
+            EXPECT_EQ(legacyEmptyFinalCalls, 0);
+            EXPECT_TRUE(musicRec.segments().empty());
         }
     }
 
@@ -4720,9 +4722,8 @@ void testRealtimeStreamingCaptionPipeline() {
         const std::string trSetup = buildGeminiLiveSetupJson(
             "gemini-transcribe-live-1", /*isDedicatedTranscribe=*/true, /*minimalSetup=*/false,
             {}, "Sergniaz, Abyss", {});
-        EXPECT_TRUE(trSetup.find("automaticActivityDetection") != std::string::npos);
-        EXPECT_TRUE(trSetup.find("END_SENSITIVITY_LOW") != std::string::npos);
-        EXPECT_TRUE(trSetup.find("500") != std::string::npos);
+        EXPECT_TRUE(trSetup.find("\"mode\"") == std::string::npos);
+        EXPECT_TRUE(trSetup.find("realtimeInputConfig") == std::string::npos);
 
         const std::string ltSetup = buildGeminiLiveTranslateSetupJson(
             "gemini-4-live-translate", "zh-Hans", /*minimalSetup=*/false,
@@ -6281,11 +6282,12 @@ void testRealtimeStreamingCaptionPipeline() {
                 EXPECT_TRUE(hPrompt.find("MUST cover ALL of <prev>+completing clause") != std::string::npos);
             }
 
-            // C7) Noisy/BGM & quiet Chinese video resilience:
-            //     1. `buildGeminiLiveSetupJson(..., manualActivityDetection=true)` disables auto-VAD cleanly.
-            //     2. Post-`ACTIVITY_END` deaf auto-VAD (catches one short piece then ignores 2*stallWatchdogMs)
-            //        automatically fails over to manual-activity mode (`activityStart` / `activityEnd`).
-            //     3. Quiet low-volume speech (-45 dBFS) wakes `pushPcm16` cleanly on Gemini Live instead of being muted.
+            // C7) Official Automatic VAD noise suppression + 0 dB unmodified raw PCM preservation:
+            //     1. `buildGeminiLiveSetupJson(..., manualActivityDetection=true)` still formats explicit manual flag.
+            //     2. Quiet server Auto-VAD during continuous non-speech audio (BGM / sighs / SFX) NEVER pokes
+            //        `audioStreamEnd` and NEVER fails over to Push-to-Talk `[manual-vad]` (`disabled: true`).
+            //     3. Quiet low-volume speech (-45 dBFS, peak ~ 230) wakes `pushPcm16` cleanly AND arrives on the wire
+            //        at its natural unmodified amplitude (zero +23.5 dB client AGC noise pumping!).
             {
                 JsonValue manSetup;
                 EXPECT_TRUE(JsonValue::parse(
@@ -6295,44 +6297,73 @@ void testRealtimeStreamingCaptionPipeline() {
                 EXPECT_EQ(buildGeminiLiveActivityEndJson(), std::string("{\"realtimeInput\":{\"activityEnd\":{}}}"));
 
                 std::atomic<int> mvConnIdx{ 0 };
-                std::atomic<bool> conn2DisabledAutoVad{ false };
-                std::atomic<bool> conn2SawActivityStart{ false };
-                std::atomic<bool> conn2SawActivityEnd{ false };
+                std::atomic<bool> sawDisabledAutoVad{ false };
+                std::atomic<bool> sawManualActivityFrame{ false };
+                std::atomic<bool> sawUnsolicitedAudioEnd{ false };
+                std::atomic<int> rxAudioChunks{ 0 };
+                std::atomic<int32_t> maxRxSamplePeak{ 0 };
                 std::mutex mvMu;
                 std::condition_variable mvCv;
                 std::vector<std::string> mvFinals;
 
                 LoopbackMockWsServer mvSrv;
                 EXPECT_TRUE(mvSrv.start([&](const LoopbackMockWsServer::ClientConn& cc) {
-                    const int cid = ++mvConnIdx;
+                    ++mvConnIdx;
                     uint8_t op = 0; std::string msg;
                     if (!cc.recvMsg(op, msg)) return;
                     JsonValue sj;
-                    if (JsonValue::parse(msg, sj) && cid >= 2) {
-                        if (sj.get("setup").get("realtimeInputConfig").get("automaticActivityDetection").get("disabled").asBool(false)) {
-                            conn2DisabledAutoVad.store(true, std::memory_order_release);
-                        }
+                    if (JsonValue::parse(msg, sj) &&
+                        sj.get("setup").get("realtimeInputConfig").get("automaticActivityDetection").get("disabled").asBool(false)) {
+                        sawDisabledAutoVad.store(true, std::memory_order_release);
                     }
                     cc.sendText("{\"setupComplete\":{}}");
-                    bool emittedFirst = false;
-                    bool emittedSecond = false;
                     while (cc.recvMsg(op, msg)) {
                         if (op == 0x8) break;
                         JsonValue j;
                         if (!JsonValue::parse(msg, j)) continue;
                         const auto& rt = j.get("realtimeInput");
-                        if (cid == 1 && !emittedFirst && rt.get("audio").isObject()) {
-                            // Catch ONE tiny piece, end with ACTIVITY_END, then stay completely deaf!
-                            emittedFirst = true;
-                            cc.sendText("{\"serverContent\":{},\"voiceActivity\":{\"type\":\"ACTIVITY_START\"}}");
-                            cc.sendText("{\"serverContent\":{\"inputTranscription\":{\"text\":\"Small piece.\",\"languageCode\":\"zh\"}}}");
-                            cc.sendText("{\"serverContent\":{},\"voiceActivity\":{\"type\":\"ACTIVITY_END\"}}");
-                        } else if (cid >= 2) {
-                            if (rt.has("activityStart")) conn2SawActivityStart.store(true, std::memory_order_release);
-                            if (rt.has("activityEnd")) conn2SawActivityEnd.store(true, std::memory_order_release);
-                            if (!emittedSecond && rt.get("audio").isObject() && conn2SawActivityStart.load(std::memory_order_acquire)) {
-                                emittedSecond = true;
-                                cc.sendText("{\"serverContent\":{\"inputTranscription\":{\"text\":\"Recovered via manual VAD.\",\"languageCode\":\"zh\"}}}");
+                        if (rt.has("activityStart") || rt.has("activityEnd")) {
+                            sawManualActivityFrame.store(true, std::memory_order_release);
+                        }
+                        if (rt.get("audioStreamEnd").asBool(false)) {
+                            sawUnsolicitedAudioEnd.store(true, std::memory_order_release);
+                        }
+                        if (rt.get("audio").isObject()) {
+                            const std::string b64 = rt.get("audio").get("data").asString();
+                            std::vector<uint8_t> pcmBytes;
+                            pcmBytes.reserve((b64.size() * 3u) / 4u);
+                            uint32_t acc = 0; int bits = 0;
+                            for (unsigned char ch : b64) {
+                                int v = (ch >= 'A' && ch <= 'Z') ? (ch - 'A')
+                                      : (ch >= 'a' && ch <= 'z') ? (ch - 'a' + 26)
+                                      : (ch >= '0' && ch <= '9') ? (ch - '0' + 52)
+                                      : (ch == '+') ? 62 : (ch == '/') ? 63 : -1;
+                                if (v < 0) continue;
+                                acc = (acc << 6) | static_cast<uint32_t>(v);
+                                bits += 6;
+                                if (bits >= 8) {
+                                    bits -= 8;
+                                    pcmBytes.push_back(static_cast<uint8_t>((acc >> bits) & 0xFFu));
+                                }
+                            }
+                            int32_t chunkPeak = 0;
+                            for (size_t bi = 0; bi + 1u < pcmBytes.size(); bi += 2u) {
+                                const int16_t s = static_cast<int16_t>(
+                                    static_cast<uint16_t>(pcmBytes[bi]) |
+                                    (static_cast<uint16_t>(pcmBytes[bi + 1u]) << 8));
+                                const int32_t a = (s == -32768) ? 32768 : std::abs(static_cast<int32_t>(s));
+                                if (a > chunkPeak) chunkPeak = a;
+                            }
+                            int32_t prevP = maxRxSamplePeak.load(std::memory_order_relaxed);
+                            while (chunkPeak > prevP && !maxRxSamplePeak.compare_exchange_weak(prevP, chunkPeak)) {}
+                            const int n = ++rxAudioChunks;
+                            if (n == 2) {
+                                cc.sendText("{\"serverContent\":{},\"voiceActivity\":{\"type\":\"ACTIVITY_START\"}}");
+                                cc.sendText("{\"serverContent\":{\"inputTranscription\":{\"text\":\"Quiet speech ok.\",\"languageCode\":\"zh\"}}}");
+                                cc.sendText("{\"serverContent\":{},\"voiceActivity\":{\"type\":\"ACTIVITY_END\"}}");
+                            } else if (n == 16) {
+                                // After 1.4s of quiet Auto-VAD during BGM/non-speech, real speech resumes on the SAME socket!
+                                cc.sendText("{\"serverContent\":{\"inputTranscription\":{\"text\":\"Resumed after BGM.\",\"languageCode\":\"zh\"}}}");
                             }
                         }
                     }
@@ -6343,7 +6374,6 @@ void testRealtimeStreamingCaptionPipeline() {
                 mvCfg.kind = RealtimeStreamKind::GeminiLiveTranscribe;
                 mvCfg.endpoint = "http://127.0.0.1:" + std::to_string(mvSrv.port()) + "/v1beta";
                 mvCfg.apiKey = "test-key";
-                mvCfg.stallWatchdogMs = 500; // post-VAD quiet threshold = 2 * 500 = 1000ms
                 RealtimeCaptionCallbacks mvCbs;
                 mvCbs.onFinalTranscript = [&](const std::string& t) {
                     std::lock_guard<std::mutex> lk(mvMu);
@@ -6352,7 +6382,6 @@ void testRealtimeStreamingCaptionPipeline() {
                 };
                 mvRt.start(mvCfg, std::move(mvCbs));
                 for (int i = 0; i < 80 && !mvRt.isConnected(); ++i) platform::sleepMs(15);
-                // First feed quiet -45 dBFS sine tone (rms ~ 0.005, peak ~ 230) to also verify low-volume wake!
                 auto makeQuietSpeech = [](int ms) {
                     const size_t n = static_cast<size_t>((kCaptionSampleRate * ms) / 1000);
                     std::vector<int16_t> out(n);
@@ -6367,29 +6396,143 @@ void testRealtimeStreamingCaptionPipeline() {
                     std::unique_lock<std::mutex> lk(mvMu);
                     mvCv.wait_for(lk, std::chrono::seconds(3), [&]() { return mvFinals.size() >= 1; });
                 }
-                // Now keep streaming 1400ms continuous quiet audio (> 2*500ms post-ACTIVITY_END deaf threshold!)
-                auto q2 = makeQuietSpeech(1400);
+                auto q2 = makeQuietSpeech(1600);
                 mvRt.pushPcm16(q2.data(), q2.size());
-                for (int i = 0; i < 150 && (mvConnIdx.load() < 2 || !mvRt.isConnected()); ++i) platform::sleepMs(20);
-                auto q3 = makeQuietSpeech(300);
-                mvRt.pushPcm16(q3.data(), q3.size());
                 {
                     std::unique_lock<std::mutex> lk(mvMu);
-                    mvCv.wait_for(lk, std::chrono::seconds(4), [&]() { return mvFinals.size() >= 2; });
+                    mvCv.wait_for(lk, std::chrono::seconds(3), [&]() { return mvFinals.size() >= 2; });
                 }
-                mvRt.flushActiveSpeech();
-                for (int i = 0; i < 50 && !conn2SawActivityEnd.load(std::memory_order_acquire); ++i) platform::sleepMs(20);
                 mvRt.stop();
                 mvSrv.stop();
 
-                EXPECT_TRUE(mvConnIdx.load() >= 2);
-                EXPECT_TRUE(conn2DisabledAutoVad.load());
-                EXPECT_TRUE(conn2SawActivityStart.load());
-                EXPECT_TRUE(conn2SawActivityEnd.load());
+                EXPECT_EQ(mvConnIdx.load(), 1); // Stayed on Conn 1 in Automatic VAD!
+                EXPECT_TRUE(!sawDisabledAutoVad.load());
+                EXPECT_TRUE(!sawManualActivityFrame.load());
+                EXPECT_TRUE(!sawUnsolicitedAudioEnd.load());
+                // Raw -45 dBFS peak (~230) preserved untouched (old 15x AGC pumped this to ~3,450!).
+                EXPECT_TRUE(maxRxSamplePeak.load() >= 225 && maxRxSamplePeak.load() <= 235);
                 EXPECT_EQ(mvFinals.size(), static_cast<size_t>(2));
                 if (mvFinals.size() == 2) {
-                    EXPECT_EQ(mvFinals[0], std::string("Small piece."));
-                    EXPECT_EQ(mvFinals[1], std::string("Recovered via manual VAD."));
+                    EXPECT_EQ(mvFinals[0], std::string("Quiet speech ok."));
+                    EXPECT_EQ(mvFinals[1], std::string("Resumed after BGM."));
+                }
+
+                // C7b) Guarded continuous-BGM Manual-VAD failover + automatic recovery back to Auto-VAD:
+                //      - Intermittent sounds separated by >= 600ms quiet gaps (< 0.0030f RMS) NEVER switch to `[manual-vad]`.
+                //      - Uninterrupted BGM + deaf Auto-VAD fails over to Conn 2 `[manual-vad]`, replays rescued opening
+                //        narration, and automatically reverts to Conn 3 Auto-VAD after 2 empty `[manual-vad]` turns!
+                std::atomic<int> bgmConnIdx{ 0 };
+                std::atomic<int> manTurnEnds{ 0 };
+                std::vector<bool> bgmConnManual;
+                std::mutex bgmMu;
+                std::condition_variable bgmCv;
+                std::vector<std::string> bgmFinals;
+                LoopbackMockWsServer bgmSrv;
+                EXPECT_TRUE(bgmSrv.start([&](const LoopbackMockWsServer::ClientConn& cc) {
+                    const int cid = ++bgmConnIdx;
+                    uint8_t op = 0; std::string msg;
+                    if (!cc.recvMsg(op, msg)) return;
+                    JsonValue sj;
+                    const bool isMan = JsonValue::parse(msg, sj) &&
+                        sj.get("setup").get("realtimeInputConfig").get("automaticActivityDetection").get("disabled").asBool(false);
+                    { std::lock_guard<std::mutex> lk(bgmMu); bgmConnManual.push_back(isMan); bgmCv.notify_all(); }
+                    cc.sendText("{\"setupComplete\":{}}");
+                    while (cc.recvMsg(op, msg)) {
+                        if (op == 0x8) break;
+                        JsonValue j;
+                        if (!JsonValue::parse(msg, j)) continue;
+                        if (isMan && j.get("realtimeInput").has("activityEnd")) {
+                            const int n = ++manTurnEnds;
+                            if (n == 1) {
+                                cc.sendText("{\"serverContent\":{\"inputTranscription\":{\"text\":\"Rescued BGM narration.\",\"languageCode\":\"zh\"},\"turnComplete\":true}}");
+                            } else {
+                                // Authoritative empty rejection during BGM-only turn -> 2 in a row triggers Auto-VAD revert!
+                                cc.sendText("{\"serverContent\":{\"inputTranscription\":{\"text\":\"\"},\"turnComplete\":true}}");
+                            }
+                        } else if (cid >= 2 && !isMan && j.get("realtimeInput").get("audio").isObject()) {
+                            cc.sendText("{\"serverContent\":{\"inputTranscription\":{\"text\":\"Back on Auto-VAD.\",\"languageCode\":\"en\"}}}");
+                            break;
+                        }
+                    }
+                }));
+
+                RealtimeCaptionSession bgmRt;
+                RealtimeSessionConfig bgmCfg;
+                bgmCfg.kind = RealtimeStreamKind::GeminiLiveTranscribe;
+                bgmCfg.endpoint = "http://127.0.0.1:" + std::to_string(bgmSrv.port()) + "/v1beta";
+                bgmCfg.apiKey = "test-key";
+                bgmCfg.stallWatchdogMs = 600; // Poke = 400ms, stall failover = 600ms
+                RealtimeCaptionCallbacks bgmCbs;
+                bgmCbs.onFinalTranscript = [&](const std::string& t) {
+                    std::lock_guard<std::mutex> lk(bgmMu);
+                    bgmFinals.push_back(t);
+                    bgmCv.notify_all();
+                };
+                bgmRt.start(bgmCfg, std::move(bgmCbs));
+                for (int i = 0; i < 80 && !bgmRt.isConnected(); ++i) platform::sleepMs(15);
+
+                // 1) Three 250ms non-speech bursts separated by >= 600ms quiet gaps (total 750ms > 600ms stall limit):
+                //    each quiet gap resets deaf-Auto-VAD counters -> zero poke, zero standby, stays on Conn 1 Auto-VAD!
+                auto fgBurst = makeTestSpeechPcm16(250);
+                std::vector<int16_t> quietGap((kCaptionSampleRate * 650) / 1000, 0);
+                bgmRt.pushPcm16(fgBurst.data(), fgBurst.size());
+                platform::sleepMs(80);
+                bgmRt.pushPcm16(quietGap.data(), quietGap.size());
+                platform::sleepMs(80);
+                bgmRt.pushPcm16(fgBurst.data(), fgBurst.size());
+                platform::sleepMs(80);
+                bgmRt.pushPcm16(quietGap.data(), quietGap.size());
+                platform::sleepMs(80);
+                bgmRt.pushPcm16(fgBurst.data(), fgBurst.size());
+                platform::sleepMs(80);
+                EXPECT_EQ(bgmConnIdx.load(), 1);
+                bgmRt.pushPcm16(quietGap.data(), quietGap.size());
+                platform::sleepMs(80);
+
+                // 2) Uninterrupted continuous BGM + speech (800ms > 600ms with 0 quiet gaps) while Conn 1 stays deaf
+                //    -> fails over to Conn 2 `[manual-vad]` and replays rescued audio!
+                auto contBgm = makeTestSpeechPcm16(800);
+                bgmRt.pushPcm16(contBgm.data(), contBgm.size());
+                {
+                    std::unique_lock<std::mutex> lk(bgmMu);
+                    bgmCv.wait_for(lk, std::chrono::seconds(3), [&]() { return bgmConnManual.size() >= 2; });
+                }
+                platform::sleepMs(100);
+                bgmRt.flushActiveSpeech();
+                {
+                    std::unique_lock<std::mutex> lk(bgmMu);
+                    bgmCv.wait_for(lk, std::chrono::seconds(3), [&]() { return bgmFinals.size() >= 1; });
+                }
+                // 3) Two empty `[manual-vad]` turns trigger automatic seamless revert back to Conn 3 Auto-VAD!
+                auto shortBgm = makeTestSpeechPcm16(250);
+                for (int e = 0; e < 2; ++e) {
+                    bgmRt.pushPcm16(shortBgm.data(), shortBgm.size());
+                    platform::sleepMs(60);
+                    bgmRt.flushActiveSpeech();
+                    platform::sleepMs(180);
+                }
+                {
+                    std::unique_lock<std::mutex> lk(bgmMu);
+                    bgmCv.wait_for(lk, std::chrono::seconds(3), [&]() { return bgmConnManual.size() >= 3; });
+                }
+                bgmRt.pushPcm16(shortBgm.data(), shortBgm.size());
+                {
+                    std::unique_lock<std::mutex> lk(bgmMu);
+                    bgmCv.wait_for(lk, std::chrono::seconds(3), [&]() { return bgmFinals.size() >= 2; });
+                }
+                bgmRt.stop();
+                bgmSrv.stop();
+
+                EXPECT_EQ(bgmConnManual.size(), static_cast<size_t>(3));
+                if (bgmConnManual.size() >= 3) {
+                    EXPECT_TRUE(!bgmConnManual[0]); // Conn 1: Auto-VAD
+                    EXPECT_TRUE(bgmConnManual[1]);  // Conn 2: Manual-VAD failover across continuous BGM
+                    EXPECT_TRUE(!bgmConnManual[2]); // Conn 3: Auto-reverted back to neural Auto-VAD!
+                }
+                EXPECT_EQ(bgmFinals.size(), static_cast<size_t>(2));
+                if (bgmFinals.size() >= 2) {
+                    EXPECT_EQ(bgmFinals[0], std::string("Rescued BGM narration."));
+                    EXPECT_EQ(bgmFinals[1], std::string("Back on Auto-VAD."));
                 }
             }
 
@@ -7228,155 +7371,135 @@ void testRealtimeStreamingCaptionPipeline() {
                             zeroSameSrv.stop();
                         }
 
-                        // BGM + soft 0 dB-SNR speech `[manual-vad]` resilience, opening-audio rescue across deaf
-                        // auto-VAD failover (even with empty `voiceActivity` flickers!), and non-truncating client
-                        // `activityEnd` -> `activityStart` RTT turn finalization!
+                        // Protocol-level Live API finality, raw output preservation, & speculative rollback:
+                        // 1) Raw model transcripts are preserved verbatim (zero Markdown or content-based filters!)
+                        // 2) Out-of-order `turnComplete` before authoritative `inputTranscription` (empty retraction & real replacement)
+                        // 3) Same-turn rollback of multi-frame Stage-2 live-split speculative rows when authoritative FINAL disagrees or retracts!
                         {
-                            auto makeToneMs = [](int ms, double amp, double hz = 440.0) {
-                                const size_t n = static_cast<size_t>((kCaptionSampleRate * ms) / 1000);
-                                std::vector<int16_t> out(n);
-                                for (size_t i = 0; i < n; ++i) {
-                                    out[i] = static_cast<int16_t>(amp * 32767.0 *
-                                        std::sin(2.0 * 3.14159265 * hz * static_cast<double>(i) / 16000.0));
-                                }
-                                return out;
-                            };
+                            std::mutex hMu;
+                            std::condition_variable hCv;
+                            CaptionReconciler hRec;
+                            int nonRetractFinals = 0;
 
-                            std::atomic<int> bgmConnIdx{ 0 };
-                            std::atomic<int> manualAudioChunks{ 0 };
-                            std::atomic<int> manualActStarts{ 0 };
-                            std::atomic<int> manualActEnds{ 0 };
-                            std::mutex bMu;
-                            std::condition_variable bCv;
-                            std::vector<CaptionTurnUpdate> bgmFinals;
-
-                            LoopbackMockWsServer bgmSrv;
-                            EXPECT_TRUE(bgmSrv.start([&](const LoopbackMockWsServer::ClientConn& cc) {
-                                ++bgmConnIdx;
+                            LoopbackMockWsServer hallSrv;
+                            EXPECT_TRUE(hallSrv.start([](const LoopbackMockWsServer::ClientConn& cc) {
                                 uint8_t op = 0; std::string msg;
                                 if (!cc.recvMsg(op, msg)) return;
-                                JsonValue sj;
-                                const bool isManualConn = JsonValue::parse(msg, sj) &&
-                                    sj.get("setup").get("realtimeInputConfig").get("automaticActivityDetection").get("disabled").asBool(false);
                                 cc.sendText("{\"setupComplete\":{}}");
-                                bool flickered = false;
-                                bool sentPartialT1 = false;
-                                bool sentFinalT1 = false;
-                                bool sentFinalT2 = false;
+                                bool ran = false;
                                 while (cc.recvMsg(op, msg)) {
                                     if (op == 0x8) break;
                                     JsonValue j;
-                                    if (!JsonValue::parse(msg, j)) continue;
-                                    const auto& rt = j.get("realtimeInput");
-                                    if (!isManualConn && rt.get("audio").isObject()) {
-                                        // Deaf auto-VAD that flickers empty voiceActivity without ever emitting text!
-                                        if (!flickered) {
-                                            flickered = true;
-                                            cc.sendText("{\"serverContent\":{},\"voiceActivity\":{\"type\":\"ACTIVITY_START\"}}");
-                                            cc.sendText("{\"serverContent\":{},\"voiceActivity\":{\"type\":\"ACTIVITY_END\"}}");
-                                        }
-                                    } else if (isManualConn) {
-                                        if (rt.has("activityStart")) {
-                                            const int sCnt = ++manualActStarts;
-                                            // Simulate network RTT: Turn 1's complete FINAL arrives AFTER Turn 2's
-                                            // client `activityStart` was already transmitted!
-                                            if (sCnt == 2 && !sentFinalT1) {
-                                                sentFinalT1 = true;
-                                                cc.sendText("{\"serverContent\":{\"inputTranscription\":{"
-                                                            "\"text\":\"\xE5\xA5\xB9\xE5\x8D\xB4\xE6\x98\xAF\xE6\x9C\x80\xE4\xB8\x8D\xE9\x9C\x80\xE8\xA6\x81\xE6\x95\x99\xE8\x82\xB2\xE7\x9A\x84\xE3\x80\x82\","
-                                                            "\"languageCode\":\"zh\"}}}");
-                                            }
-                                        }
-                                        if (rt.has("activityEnd")) {
-                                            const int eCnt = ++manualActEnds;
-                                            if (eCnt >= 2 && !sentFinalT2) {
-                                                sentFinalT2 = true;
-                                                cc.sendText("{\"serverContent\":{\"inputTranscription\":{"
-                                                            "\"text\":\"\xE5\xA6\x82\xE6\x9E\x9C\xE6\x9C\x89\xE5\x8F\xAF\xE8\x83\xBD\xE7\x9A\x84\xE8\xAF\x9D\xE3\x80\x82\","
-                                                            "\"languageCode\":\"zh\"}}}");
-                                            }
-                                        }
-                                        if (rt.get("audio").isObject()) {
-                                            const int aCnt = ++manualAudioChunks;
-                                            if (aCnt == 4 && !sentPartialT1) {
-                                                sentPartialT1 = true;
-                                                // Incomplete interim missing trailing "教育的。" before `activityEnd`
-                                                cc.sendText("{\"serverContent\":{\"interimInputTranscription\":{"
-                                                            "\"text\":\"\xE5\xA5\xB9\xE5\x8D\xB4\xE6\x98\xAF\xE6\x9C\x80\xE4\xB8\x8D\xE9\x9C\x80\xE8\xA6\x81\","
-                                                            "\"languageCode\":\"zh\"}}}");
-                                            }
-                                        }
+                                    if (!ran && JsonValue::parse(msg, j) && j.get("realtimeInput").get("audio").isObject()) {
+                                        ran = true;
+                                        // Turn 1: speculative interim during non-speech, out-of-order turnComplete, then empty authoritative rejection -> retracted!
+                                        cc.sendText("{\"serverContent\":{\"interimInputTranscription\":{\"text\":\"Speculative sigh draft.\"}}}");
+                                        cc.sendText("{\"serverContent\":{\"turnComplete\":true}}");
+                                        platform::sleepMs(35);
+                                        cc.sendText("{\"serverContent\":{\"inputTranscription\":{\"text\":\"\"}}}");
+                                        platform::sleepMs(25);
+                                        // Turn 2: speculative interim -> out-of-order turnComplete -> authoritative corrected FINAL 35ms later!
+                                        cc.sendText("{\"serverContent\":{\"interimInputTranscription\":{\"text\":\"Real speech draft\"}}}");
+                                        cc.sendText("{\"serverContent\":{\"turnComplete\":true}}");
+                                        platform::sleepMs(35);
+                                        cc.sendText("{\"serverContent\":{\"inputTranscription\":{\"text\":\"Real speech finalized cleanly.\",\"languageCode\":\"en\"}}}");
+                                        platform::sleepMs(25);
+                                        // Turn 3: raw verbatim transcript with Markdown-like characters & repeated interjections -> respected 100% untouched!
+                                        cc.sendText("{\"serverContent\":{\"inputTranscription\":{\"text\":\"* Note: oh, oh, oh, 10^6 items!\",\"languageCode\":\"en\"},\"turnComplete\":true}}");
                                     }
                                 }
                             }));
 
-                            RealtimeCaptionSession brt;
-                            RealtimeSessionConfig bcfg;
-                            bcfg.kind = RealtimeStreamKind::GeminiLiveTranscribe;
-                            bcfg.endpoint = "http://127.0.0.1:" + std::to_string(bgmSrv.port()) + "/v1beta";
-                            bcfg.apiKey = "test-key";
-                            bcfg.stallWatchdogMs = 450; // coldZeroText limit = 2 * 450 = 900ms
-
-                            CaptionReconciler brec;
-                            std::vector<RealtimeSegmentAction> bacts;
-                            RealtimeCaptionCallbacks bcbs;
-                            bcbs.onTurnUpdate = [&](const CaptionTurnUpdate& u) {
-                                std::lock_guard<std::mutex> lk(bMu);
-                                brec.applyTurnUpdate(u, platform::monotonicMs(), false, bacts, {}, true);
-                                if (u.isFinal) {
-                                    bgmFinals.push_back(u);
-                                    bCv.notify_all();
+                            RealtimeCaptionSession hRt;
+                            RealtimeSessionConfig hCfg;
+                            hCfg.kind = RealtimeStreamKind::GeminiLiveTranscribe;
+                            hCfg.endpoint = "http://127.0.0.1:" + std::to_string(hallSrv.port()) + "/v1beta";
+                            hCfg.apiKey = "test-key";
+                            RealtimeCaptionCallbacks hCbs;
+                            hCbs.onTurnUpdate = [&](const CaptionTurnUpdate& u) {
+                                std::lock_guard<std::mutex> lk(hMu);
+                                std::vector<RealtimeSegmentAction> acts;
+                                hRec.applyTurnUpdate(u, platform::monotonicMs(), false, acts);
+                                if (u.isFinal && !u.retractOpenTurn) {
+                                    ++nonRetractFinals;
+                                    hCv.notify_all();
                                 }
                             };
-
-                            brt.start(bcfg, std::move(bcbs));
-                            for (int i = 0; i < 80 && !brt.isConnected(); ++i) platform::sleepMs(15);
-                            EXPECT_TRUE(brt.isConnected());
-
-                            // 1) Push 1200ms audio (> 900ms) on deaf auto-VAD -> fails over & replays rescued opening audio!
-                            auto openBgmLead = makeToneMs(400, 0.013);
-                            auto openLoud = makeToneMs(1000, 0.045);
-                            brt.pushPcm16(openBgmLead.data(), openBgmLead.size());
-                            brt.pushPcm16(openLoud.data(), openLoud.size());
-                            for (int i = 0; i < 300 && manualAudioChunks.load() < 10; ++i) {
-                                platform::sleepMs(20);
-                            }
-                            EXPECT_TRUE(bgmConnIdx.load() >= 2);
-                            EXPECT_TRUE(manualAudioChunks.load() >= 10); // Rescued opening chunks replayed onto manual-VAD!
-
-                            // 2) Now active in `[manual-vad]`: stream loud speech (1.6s, amp 0.045 -> RMS ~0.032) +
-                            //    SOFT 0 dB-SNR trailing syllables over BGM (1.0s, amp 0.025 -> RMS ~0.018, < old 0.022 gate!)
-                            //    + 900ms BGM-only speaker pause valley (amp 0.013 -> RMS ~0.0092 -> triggers `bgmPauseCommit`!)
-                            //    + Turn 2 soft speech (600ms, amp 0.024 -> RMS ~0.017 -> opens Turn 2 `activityStart`!).
-                            const int chunksBefore = manualAudioChunks.load();
-                            auto t1Loud = makeToneMs(1600, 0.045);
-                            auto t1Soft = makeToneMs(1000, 0.025);
-                            auto bgmValley = makeToneMs(900, 0.013);
-                            auto t2Soft = makeToneMs(600, 0.024);
-                            brt.pushPcm16(t1Loud.data(), t1Loud.size());
-                            brt.pushPcm16(t1Soft.data(), t1Soft.size());
-                            brt.pushPcm16(bgmValley.data(), bgmValley.size());
-                            brt.pushPcm16(t2Soft.data(), t2Soft.size());
-                            brt.flushActiveSpeech();
-
+                            hRt.start(hCfg, std::move(hCbs));
+                            for (int i = 0; i < 80 && !hRt.isConnected(); ++i) platform::sleepMs(15);
+                            auto hPcm = makeTestSpeechPcm16(300);
+                            hRt.pushPcm16(hPcm.data(), hPcm.size());
                             {
-                                std::unique_lock<std::mutex> lk(bMu);
-                                bCv.wait_for(lk, std::chrono::seconds(8), [&]() { return bgmFinals.size() >= 2; });
+                                std::unique_lock<std::mutex> lk(hMu);
+                                hCv.wait_for(lk, std::chrono::seconds(3), [&]() { return nonRetractFinals >= 2; });
                             }
-                            brt.stop();
-                            bgmSrv.stop();
+                            hRt.stop();
+                            hallSrv.stop();
 
-                            // Every 100ms chunk of loud + soft speech + BGM valley + Turn 2 soft speech (41 chunks) streamed!
-                            EXPECT_TRUE(manualAudioChunks.load() - chunksBefore >= 39);
-                            EXPECT_TRUE(manualActEnds.load() >= 2);
-                            // Turn 1 MUST finalize cleanly as ONE unchopped row ("她却是最不需要教育的。") without
-                            // prematurely sealing stale interim ("她却是最不需要") when Turn 2's `activityStart` fired!
-                            EXPECT_EQ(brec.segments().size(), static_cast<size_t>(2));
-                            if (brec.segments().size() == 2) {
-                                EXPECT_EQ(brec.segments()[0].original,
-                                          std::string("\xE5\xA5\xB9\xE5\x8D\xB4\xE6\x98\xAF\xE6\x9C\x80\xE4\xB8\x8D\xE9\x9C\x80\xE8\xA6\x81\xE6\x95\x99\xE8\x82\xB2\xE7\x9A\x84\xE3\x80\x82"));
-                                EXPECT_EQ(brec.segments()[1].original,
-                                          std::string("\xE5\xA6\x82\xE6\x9E\x9C\xE6\x9C\x89\xE5\x8F\xAF\xE8\x83\xBD\xE7\x9A\x84\xE8\xAF\x9D\xE3\x80\x82"));
+                            EXPECT_EQ(nonRetractFinals, 2);
+                            EXPECT_EQ(hRec.segments().size(), static_cast<size_t>(2));
+                            if (hRec.segments().size() == 2) {
+                                EXPECT_EQ(hRec.segments()[0].original, std::string("Real speech finalized cleanly."));
+                                EXPECT_EQ(hRec.segments()[1].original, std::string("* Note: oh, oh, oh, 10^6 items!"));
+                                EXPECT_TRUE(!hRec.segments()[0].streaming && !hRec.segments()[1].streaming);
+                            }
+
+                            // 3) Multi-frame Stage-2 live-split speculative hallucination rollback on same-turn authoritative FINAL:
+                            //    (a) Authoritative shorter disjoint real speech rolls back frozen split rows in-place;
+                            //    (b) Authoritative empty retraction (`retractOpenTurn`) discards ALL frozen + tail rows of that turn!
+                            {
+                                CaptionReconciler rbRec;
+                                std::vector<RealtimeSegmentAction> rbActs;
+                                rbRec.applyTurnUpdate(CaptionTurnUpdate{
+                                    91, "", "Hallucinated sentence one. Hallucinated sentence two", false, false, "", true
+                                }, 1000, true, rbActs);
+                                rbRec.applyTurnUpdate(CaptionTurnUpdate{
+                                    91, "", "Hallucinated sentence one. Hallucinated sentence two grows", false, false, "", true
+                                }, 1250, true, rbActs);
+                                EXPECT_EQ(rbRec.segments().size(), static_cast<size_t>(1));
+                                const uint64_t origSlotId = rbRec.segments()[0].id;
+                                uint64_t tailSlotId = 0;
+                                std::string tailOrig;
+                                EXPECT_TRUE(rbRec.applyModelCommittedSplitAndLive(
+                                    origSlotId, { { "Hallucinated sentence one.", "FAKE_ZH_1" } },
+                                    "FAKE_ZH_2", false, /*isFinalJob=*/false, 1300, tailSlotId, tailOrig));
+                                EXPECT_EQ(rbRec.segments().size(), static_cast<size_t>(2));
+                                EXPECT_TRUE(!rbRec.segments()[0].streaming); // Frozen speculative row 1!
+
+                                // Authoritative FINAL for turn 91 arrives with real speech -> rolls back frozen row 1 & cancels tail!
+                                rbRec.applyTurnUpdate(CaptionTurnUpdate{
+                                    91, "Actual spoken words.", "Actual spoken words.", true, false, "", true
+                                }, 1600, true, rbActs);
+                                EXPECT_EQ(rbRec.segments().size(), static_cast<size_t>(1));
+                                EXPECT_EQ(rbRec.segments()[0].id, origSlotId);
+                                EXPECT_EQ(rbRec.segments()[0].original, std::string("Actual spoken words."));
+                                bool cancelledTail = false;
+                                for (const auto& a : rbActs) {
+                                    if (a.cancelOnly && a.segId == tailSlotId) cancelledTail = true;
+                                }
+                                EXPECT_TRUE(cancelledTail);
+
+                                // Turn 92: live-split into 2 rows, then retracted completely by empty authoritative FINAL!
+                                rbRec.applyTurnUpdate(CaptionTurnUpdate{
+                                    92, "", "Noise line A. Noise line B", false, false, "", true
+                                }, 2000, true, rbActs);
+                                rbRec.applyTurnUpdate(CaptionTurnUpdate{
+                                    92, "", "Noise line A. Noise line B continues", false, false, "", true
+                                }, 2200, true, rbActs);
+                                const uint64_t t92Id = rbRec.segments().back().id;
+                                uint64_t t92Tail = 0; std::string t92Orig;
+                                EXPECT_TRUE(rbRec.applyModelCommittedSplitAndLive(
+                                    t92Id, { { "Noise line A.", "NOISE_1" } }, "NOISE_2", false, false, 2300, t92Tail, t92Orig));
+                                EXPECT_EQ(rbRec.segments().size(), static_cast<size_t>(3));
+
+                                CaptionTurnUpdate retract92;
+                                retract92.turnId = 92;
+                                retract92.isFinal = true;
+                                retract92.atomicTurnRow = true;
+                                retract92.retractOpenTurn = true;
+                                rbRec.applyTurnUpdate(retract92, 2500, true, rbActs);
+                                EXPECT_EQ(rbRec.segments().size(), static_cast<size_t>(1));
+                                EXPECT_EQ(rbRec.segments()[0].original, std::string("Actual spoken words."));
                             }
                         }
                     }

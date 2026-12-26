@@ -820,4 +820,108 @@ bool CaptionReconciler::queryMergePrevCandidate(uint64_t segId,
     return false;
 }
 
+void CaptionReconciler::resetOpenTurnState() {
+    openTurnId_ = openTurnMergedPrevId_ = 0;
+    openTurnAtomic_ = openTurnHasNativeTranslation_ = openTurnHadNonExpectOrConfirmedSame_ = false;
+    openTurnMergedFromPrev_ = openTurnHeldLiveSameLang_ = false;
+    openTurnCommittedNormCps_ = 0;
+    openTurnGlossary_.clear(); openTurnRawText_.clear(); openTurnPrevRawText_.clear();
+    openTurnMergedPrefix_.clear(); openTurnMergedPrevTrans_.clear(); openTurnCommittedAnchor_.clear();
+    openTurnCommittedSegIds_.clear(); openTurnSegIds_.clear(); openTurnSegFinalized_.clear();
+    openTurnHeldSplit_.clear(); openTurnHeldLiveTrans_.clear();
+}
+
+bool CaptionReconciler::isOpenTurnSegment(uint64_t segId) const {
+    return std::find(openTurnSegIds_.begin(), openTurnSegIds_.end(), segId) != openTurnSegIds_.end();
+}
+
+bool CaptionReconciler::isOpenTurnUnfinalizedSegment(uint64_t segId) const {
+    for (size_t i = 0; i < openTurnSegIds_.size(); ++i) {
+        if (openTurnSegIds_[i] == segId) return (i >= openTurnSegFinalized_.size()) || !openTurnSegFinalized_[i];
+    }
+    return false;
+}
+
+bool CaptionReconciler::rollbackOpenTurn(bool keepFirstSlot,
+                                         uint64_t nowMs,
+                                         bool emitCancelActions,
+                                         std::vector<RealtimeSegmentAction>& outActions) {
+    bool changed = false;
+    if (openTurnMergedFromPrev_ && openTurnMergedPrevId_ != 0) {
+        if (CaptionSegment* p = findById(openTurnMergedPrevId_)) {
+            p->original = openTurnMergedPrefix_;
+            p->translation = openTurnMergedPrevTrans_;
+            p->streaming = false;
+            p->updatedAtMs = nowMs;
+            changed = true;
+        }
+    }
+    const uint64_t keepPrevId = openTurnMergedFromPrev_ ? openTurnMergedPrevId_ : 0;
+    std::vector<uint64_t> turnSegs = openTurnCommittedSegIds_;
+    for (uint64_t id : openTurnSegIds_) {
+        if (std::find(turnSegs.begin(), turnSegs.end(), id) == turnSegs.end()) turnSegs.push_back(id);
+    }
+    uint64_t reuseId = 0;
+    for (uint64_t id : turnSegs) {
+        if (id == 0 || id == keepPrevId) continue;
+        if (keepFirstSlot && reuseId == 0 && findById(id)) { reuseId = id; continue; }
+        discardSegment(id);
+        if (emitCancelActions) {
+            outActions.push_back(RealtimeSegmentAction{ id, {}, {}, {}, true, /*cancelOnly=*/true });
+        }
+        changed = true;
+    }
+    if (!keepFirstSlot) {
+        resetOpenTurnState();
+        return changed;
+    }
+    if (CaptionSegment* rSeg = (reuseId != 0) ? findById(reuseId) : nullptr) {
+        rSeg->translation.clear();
+        rSeg->sameLanguage = false;
+        rSeg->splitTail = false;
+        rSeg->streaming = true;
+    }
+    openTurnCommittedSegIds_.clear();
+    openTurnCommittedNormCps_ = 0;
+    openTurnCommittedAnchor_.clear();
+    openTurnMergedFromPrev_ = false;
+    openTurnMergedPrevId_ = 0;
+    openTurnMergedPrefix_.clear();
+    openTurnMergedPrevTrans_.clear();
+    openTurnHeldSplit_.clear();
+    openTurnHeldLiveTrans_.clear();
+    openTurnHeldLiveSameLang_ = false;
+    openTurnSegIds_.clear();
+    openTurnSegFinalized_.clear();
+    if (reuseId != 0) {
+        openTurnSegIds_.push_back(reuseId);
+        openTurnSegFinalized_.push_back(false);
+    }
+    return changed;
+}
+
+bool CaptionReconciler::applyRealtimeInterim(const std::string& rawInterim,
+                                             uint64_t nowMs,
+                                             bool expectTranslation,
+                                             std::vector<RealtimeSegmentAction>& outActions) {
+    CaptionTurnUpdate ev;
+    ev.turnId = openTurnId_;
+    ev.fullText = rawInterim;
+    ev.isFinal = false;
+    return applyTurnUpdate(ev, nowMs, expectTranslation, outActions);
+}
+
+std::vector<RealtimeSegmentAction> CaptionReconciler::commitRealtimeFinal(const std::string& rawFinal,
+                                                                          uint64_t nowMs,
+                                                                          bool expectTranslation) {
+    CaptionTurnUpdate ev;
+    ev.turnId = openTurnId_;
+    ev.stablePrefix = rawFinal;
+    ev.fullText = rawFinal;
+    ev.isFinal = true;
+    std::vector<RealtimeSegmentAction> actions;
+    applyTurnUpdate(ev, nowMs, expectTranslation, actions);
+    return actions;
+}
+
 } // namespace hoverdict

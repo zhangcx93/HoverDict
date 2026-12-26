@@ -399,9 +399,8 @@ void testCaptionContextWarmupAndVisualAccumulation() {
                   static_cast<size_t>(2));
         EXPECT_EQ(gemDed.get("setup").get("inputAudioTranscription").get("customVocabulary").asArray()[0].asString(),
                   std::string("Overwatch"));
-        EXPECT_EQ(gemDed.get("setup").get("realtimeInputConfig").get("automaticActivityDetection").get("silenceDurationMs").asInt(), 500);
-        EXPECT_EQ(gemDed.get("setup").get("realtimeInputConfig").get("automaticActivityDetection").get("endOfSpeechSensitivity").asString(),
-                  std::string("END_SENSITIVITY_LOW"));
+        EXPECT_TRUE(!gemDed.get("setup").get("inputAudioTranscription").has("mode"));
+        EXPECT_TRUE(!gemDed.get("setup").has("realtimeInputConfig"));
     }
 
     // 4) CaptionReconciler multi-turn bilingual dialogue context & context-reasoner transcript

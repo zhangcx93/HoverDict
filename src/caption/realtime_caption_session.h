@@ -45,9 +45,9 @@ struct RealtimeSessionConfig {
     std::string targetLanguageCode;
     std::string initialGlossaryHint;
     // Optional session-hygiene overrides (0 = production defaults; overridden in deterministic unit tests).
-    uint64_t freshRolloverSoftTokens = 0;  // Default 2,200 session KV tokens before pre-warming fresh socket
-    uint64_t freshRolloverHardTokens = 0;  // Default 2,800 session KV tokens hard cutover ceiling (< ~4,096 cliff)
-    uint64_t stallWatchdogMs = 0;          // Default 10,000 ms continuous audible speech with zero server transcripts
+    uint64_t freshRolloverSoftTokens = 0;  // Default 20,000 session tokens before pre-warming fresh socket (< 32,768 limit)
+    uint64_t freshRolloverHardTokens = 0;  // Default 26,000 session tokens hard cutover ceiling
+    uint64_t stallWatchdogMs = 0;          // Default mid-turn server hang watchdog (0 = never interrupt quiet Auto-VAD)
     uint64_t vocabRefreshMinAgeMs = 0;     // Default 45,000 ms cooldown between Gemini customVocabulary pre-warm refreshes
 };
 
@@ -176,7 +176,7 @@ private:
         std::vector<int16_t> pcm;
         std::string promptHint;
         bool isAudible = false;
-        bool hasVoice = false;
+        float rawRms = 0.0f;
     };
 
     struct WsConnState {
@@ -239,9 +239,8 @@ private:
     std::atomic<uint64_t> serverFinalSeq_{ 0 };
     std::atomic<uint64_t> serverVadEndSeq_{ 0 };
     std::atomic<uint64_t> serverTranscriptRxSeq_{ 0 };
+    std::atomic<uint32_t> manualEmptyTurnStreak_{ 0 };
     std::atomic<uint64_t> lastServerRxMs_{ 0 };
-    std::atomic<uint64_t> openTurnLastTextChangeMs_{ 0 };
-    std::atomic<uint8_t> openTurnPunctState_{ 0 };
     std::atomic<uint64_t> promptHintSeq_{ 0 };
     std::atomic<bool> sawServerVadEvent_{ false };
     std::atomic<bool> serverInActivity_{ false };
@@ -254,11 +253,10 @@ private:
     std::string glossaryHint_;
     std::vector<std::string> languageCodes_;
 
-    // Audio ingress gate state (protected by audioMu_)
+    // Audio ingress gate state (protected by audioMu_; raw 16-bit PCM preserved untouched without AGC pumping)
     std::mutex audioMu_;
     std::vector<int16_t> chunkAccum_;
     std::deque<std::vector<int16_t>> preRoll_;
-    std::deque<std::vector<int16_t>> recentTurnTail_;
     bool streamAwake_ = false;
     uint32_t silentChunksSinceVoice_ = 0;
     uint32_t activeChunksSinceCommit_ = 0;
@@ -267,7 +265,6 @@ private:
     float bgmFloorRms_ = 0.0015f;
     float prevAudibleRms_ = 0.0f;
     float smoothAudibleRms_ = 0.0f;
-    AdaptiveSpeechLeveler16k speechLeveler_;
 
     // Outbound send queue (protected by queueMu_)
     std::mutex queueMu_;

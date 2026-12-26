@@ -643,9 +643,9 @@ void buildCaptionContextReasonerPrompts(const std::string& targetLang,
     const std::string dest = targetLang.empty() ? "Simplified Chinese" : targetLang;
     outSystemPrompt =
         "Maintain a compact live-caption context & glossary card for FUTURE ASR and translation into " + dest + ".\n"
-        "- Focus ONLY on the media/video/game/lecture being heard (title, names, slides, HUD/chat); ignore browser suffixes, HoverDict, and unrelated foreground apps when <recent_speech> continues <prior_context>. Replace cleanly if the video/topic switched.\n"
-        "- Glossary: proper nouns, character/speaker/brand names, acronyms, and true domain jargon in their spoken language mapped as `term=natural_" + dest + "` (or `term(ASR:wrong)=natural_" + dest + "` ONLY when <recent_speech> has a verified phonetic mishearing; NEVER put the " + dest + " translation inside `(ASR:...)`, never pad with everyday words or X=X).\n"
-        "- ASR: proper nouns, names, and domain terms in their exact spoken spelling/script.\n";
+        "- Focus ONLY on the active media/video/game/lecture being heard (title, speaker/character names, slides, HUD/chat); ignore browser chrome, social-feed/trending/recommended sidebars, ads, filenames, unspoken catalog/product codes (e.g. `ABC-123`), HoverDict, and unrelated foreground apps when <recent_speech> continues <prior_context>. Replace cleanly if the video/topic switched.\n"
+        "- Glossary: proper nouns, character/speaker/brand names, acronyms, and true domain jargon in their spoken language mapped as `term=natural_" + dest + "` (or `term(ASR:wrong)=natural_" + dest + "` ONLY when <recent_speech> has a verified phonetic mishearing; NEVER put the " + dest + " translation inside `(ASR:...)`, never pad with everyday words, unspoken codes, or X=X).\n"
+        "- ASR: ONLY proper nouns, names, and domain terms likely to be SPOKEN aloud in the media, in their exact spoken spelling/script (never unspoken IDs or sidebar UI labels).\n";
     if (jsonOutput) {
         outSystemPrompt +=
             "Output ONLY compact JSON: {\"topic\":\"<1 concise line with language(s), subject, speaker>\",\"glossary\":\"<up to 16 semicolon-separated mappings or empty>\",\"asr\":\"<up to 32 comma-separated spoken terms or empty>\"}";

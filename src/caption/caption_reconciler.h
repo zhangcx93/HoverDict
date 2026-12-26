@@ -237,6 +237,10 @@ private:
     CaptionSegment* insertSegmentOrdered(CaptionSegment&& seg);
     bool isOpenTurnUnfinalizedSegment(uint64_t segId) const;
     bool isOpenTurnSegment(uint64_t segId) const;
+    bool rollbackOpenTurn(bool keepFirstSlot,
+                          uint64_t nowMs,
+                          bool emitCancelActions,
+                          std::vector<RealtimeSegmentAction>& outActions);
     void resetOpenTurnState();
     void trimToLimit();
 
@@ -253,10 +257,13 @@ private:
     std::string openTurnGlossary_;
     std::string openTurnRawText_;
     std::string openTurnPrevRawText_;
+    uint64_t openTurnMergedPrevId_ = 0;
     std::string openTurnMergedPrefix_;
+    std::string openTurnMergedPrevTrans_;
     bool openTurnMergedFromPrev_ = false;
     size_t openTurnCommittedNormCps_ = 0;
     std::string openTurnCommittedAnchor_;
+    std::vector<uint64_t> openTurnCommittedSegIds_;
     std::vector<uint64_t> openTurnSegIds_;
     std::vector<bool> openTurnSegFinalized_;
     std::vector<CaptionCommittedLine> openTurnHeldSplit_;

@@ -236,11 +236,12 @@ std::string buildGeminiLiveSetupJson(const std::string& modelName,
     setup["generationConfig"] = std::move(genCfg);
 
     // Official `gemini-transcribe-live-1` WebSocket setup:
-    // - `inputAudioTranscription`: BCP-47 `languageCodes` (empty = auto 88-lang detection) + `customVocabulary`.
-    // - `realtimeInputConfig.automaticActivityDetection`: `silenceDurationMs: 500`, `prefixPaddingMs: 120`,
-    //   `START_SENSITIVITY_HIGH`, `END_SENSITIVITY_LOW` for snappy turn finals without chopping brief hesitations
-    //   (mid-sentence pause splits are auto-corrected semantically by Stage-2 `merge_prev`).
-    // - Manual activity mode (`disabled: true`) used only during temporary BGM auto-VAD failover.
+    // - `inputAudioTranscription`: BCP-47 `languageCodes` (empty = auto 88-lang detection) + `customVocabulary`
+    //   (omits `mode` so the server uses its default per-utterance `VERBATIM` transcription rather than cumulative
+    //   `SMART` voice-editing mode).
+    // - Leave `realtimeInputConfig.automaticActivityDetection` at Google's calibrated server defaults
+    //   (`START_SENSITIVITY_HIGH` + `END_SENSITIVITY_HIGH` + neural background noise filtering) unless
+    //   `manualActivityDetection` is active during continuous-BGM auto-VAD deafness failover.
     JsonValue iat = JsonValue::object();
     JsonValue langArr = JsonValue::array();
     if (!minimalSetup) {
@@ -255,16 +256,6 @@ std::string buildGeminiLiveSetupJson(const std::string& modelName,
     if (manualActivityDetection) {
         JsonValue aad = JsonValue::object();
         aad["disabled"] = true;
-        JsonValue rtCfg = JsonValue::object();
-        rtCfg["automaticActivityDetection"] = std::move(aad);
-        setup["realtimeInputConfig"] = std::move(rtCfg);
-    } else if (!minimalSetup) {
-        JsonValue aad = JsonValue::object();
-        aad["disabled"] = false;
-        aad["startOfSpeechSensitivity"] = "START_SENSITIVITY_HIGH";
-        aad["endOfSpeechSensitivity"] = "END_SENSITIVITY_LOW";
-        aad["prefixPaddingMs"] = 120;
-        aad["silenceDurationMs"] = 500;
         JsonValue rtCfg = JsonValue::object();
         rtCfg["automaticActivityDetection"] = std::move(aad);
         setup["realtimeInputConfig"] = std::move(rtCfg);
@@ -854,7 +845,9 @@ void RealtimeCaptionSession::handleOpenAiIncomingJson(const std::shared_ptr<WsCo
                 lastEmittedInterim_.clear();
                 hadInterimInOpenTurn_ = false;
                 if (!finalStr.empty() || sealOpenInterim) {
-                    toEmit.push_back(CaptionTurnUpdate{ doneTurnId, finalStr, finalStr, /*isFinal=*/true });
+                    CaptionTurnUpdate doneUpd{ doneTurnId, finalStr, finalStr, /*isFinal=*/true };
+                    doneUpd.retractOpenTurn = finalStr.empty();
+                    toEmit.push_back(std::move(doneUpd));
                     ++finalsCount;
                 }
                 drainReadyOpenAiLocked(toEmit, finalsCount);
@@ -868,8 +861,6 @@ void RealtimeCaptionSession::handleOpenAiIncomingJson(const std::shared_ptr<WsCo
 
 void RealtimeCaptionSession::discardOpenTurn() {
     openInterimEstTokens_.store(0, std::memory_order_release);
-    openTurnLastTextChangeMs_.store(0, std::memory_order_release);
-    openTurnPunctState_.store(0, std::memory_order_release);
     std::lock_guard<std::mutex> elk(emitMu_);
     std::lock_guard<std::mutex> plk(parseMu_);
     geminiTurnId_ = 0;
@@ -914,8 +905,6 @@ std::vector<int16_t> RealtimeCaptionSession::drainPendingPcm16() {
         }
         streamAwake_ = false;
         silentChunksSinceVoice_ = activeChunksSinceCommit_ = bgmDipChunks_ = 0;
-        recentTurnTail_.clear();
-        speechLeveler_.reset();
     }
     return out;
 }

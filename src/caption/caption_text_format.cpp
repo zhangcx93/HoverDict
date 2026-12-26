@@ -312,7 +312,7 @@ std::string buildLocalCaptionLinesSystemPrompt(const std::string& destLang, cons
         "Rules:\n"
         "1. If <speech> ITSELF is already completely in " + destLang + ": set \"same_lang\": true, \"merge_prev\": false, \"lines\": [].\n"
         "2. Set \"merge_prev\": true ONLY when <prev> ends mid-clause AND <speech> directly completes that exact sentence (put combined <prev>+clause in lines[0].\"o\" and full translation in lines[0].\"t\"; later sentences in lines[1..]). Otherwise \"merge_prev\": false and NEVER repeat <prev>.\n"
-        "3. Split long speech/dialogue into concise readable subtitle lines (1-2 sentences or 1 complete thought per line; never split mid-clause). Keep \"o\" in source language; write natural pure " + destLang + " in \"t\". Fix obvious ASR homophones using <scene>. Plain text only (no Markdown/LaTeX).\n"
+        "3. Split long speech/dialogue into concise readable subtitle lines (1-2 sentences or 1 complete thought per line; never split mid-clause). Keep \"o\" in source language; write natural pure " + destLang + " in \"t\". Fix obvious ASR homophones using <scene>, but never invent names/content from <scene> not spoken in <speech>. Plain text only (no Markdown/LaTeX).\n"
         "Examples:\n"
         "- <speech>First point. Let's check the data</speech> -> {\"same_lang\":false,\"merge_prev\":false,\"lines\":[{\"o\":\"First point.\",\"t\":\"<" + destLang + " 1>\"},{\"o\":\"Let's check the data\",\"t\":\"<" + destLang + " 2>\"}]}\n"
         "- <prev>Because the cache</prev> + <speech>was cold, latency spiked.</speech> -> {\"same_lang\":false,\"merge_prev\":true,\"lines\":[{\"o\":\"Because the cache was cold, latency spiked.\",\"t\":\"<merged " + destLang + ">\"}]}";
@@ -327,7 +327,7 @@ std::string buildGeminiLiveDeltaSystemPrompt(const std::string& destLang, const 
         "2) Break long speech & dialogue turns semantically (1-2 sentences or 1 complete thought/turn per line):\n"
         "   - status=\"live\": move finished leading sentences/turns into \"completed\" ONLY when more speech already follows (never commit comma fragments); set live_op/live_t for the remaining unfinished tail (\"append\"=ONLY new suffix after Already-on-screen when completed is empty & !merge_prev; \"keep\"=unchanged; \"replace\"=full tail translation; \"already_target_lang\"=tail already " + destLang + ").\n"
         "   - status=\"final\": put ALL remaining speech into \"completed\" and set live_op=\"keep\", live_t=\"\".\n"
-        "3) Natural pure " + destLang + " (t=\"\" ONLY if o itself is already " + destLang + "). If Already on screen is given and accurate, keep its opening wording. Fix obvious ASR homophones using <scene>; never echo <ctx>/<scene>. Plain text only.";
+        "3) Natural pure " + destLang + " (t=\"\" ONLY if o itself is already " + destLang + "). If Already on screen is given and accurate, keep its opening wording. Fix obvious ASR homophones using <scene>; never echo or invent names/content from <ctx>/<scene> not grounded in Current speech. Plain text only.";
     if (!sceneContextBlock.empty()) prompt += "\n" + sceneContextBlock;
     return prompt;
 }
@@ -342,7 +342,7 @@ std::string buildGeminiHeliumDeltaSystemPrompt(const std::string& destLang, cons
         "- Already " + destLang + ": S\n"
         "- Single subtitle line (100% of speech, or <prev>+Current if P): T:<translation> (if Already on screen is given and accurate, keep its opening wording)\n"
         "- Multiple natural subtitle lines (1-2 sentences or 1 complete thought/turn per line): repeating O:<exact verbatim source> + T:<translation or S> pairs (never mix bare T: with O:/T: pairs).\n"
-        "Keep O: verbatim (preserve stutters/wording); write pure natural " + destLang + " in T:/A:/R: fixing obvious ASR homophones using <scene>; never echo <ctx>/<scene>.";
+        "Keep O: verbatim (preserve stutters/wording); write pure natural " + destLang + " in T:/A:/R: fixing obvious ASR homophones using <scene>; never echo or invent names/content from <ctx>/<scene> not grounded in Current speech.";
     if (!sceneContextBlock.empty()) prompt += "\n" + sceneContextBlock;
     return prompt;
 }
