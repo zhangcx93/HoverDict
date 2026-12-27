@@ -397,4 +397,307 @@ bool isDisjointPostActivityUtterance(const std::string& prevInterim, const std::
     return true;
 }
 
+bool isUnrelatedTurnRewrite(const std::string& priorText, const std::string& candidateText) {
+    const std::string oldNorm = normalizeCaptionCompareKey(priorText);
+    const std::string newNorm = normalizeCaptionCompareKey(candidateText);
+    if (oldNorm.empty() || newNorm.empty()) return false;
+    if (newNorm.find(oldNorm) != std::string::npos) return false;
+
+    std::vector<uint32_t> oldCps, newCps;
+    for (size_t i = 0; i < oldNorm.size(); ) oldCps.push_back(decodeUtf8Codepoint(oldNorm, i));
+    for (size_t i = 0; i < newNorm.size(); ) newCps.push_back(decodeUtf8Codepoint(newNorm, i));
+    if (oldNorm.find(newNorm) != std::string::npos && newCps.size() * 2u >= oldCps.size()) return false;
+
+    const size_t minLen = std::min(oldCps.size(), newCps.size());
+    if (minLen < 4u) return oldCps.size() >= 8u && newCps.size() < 4u;
+    if (minLen < 6u) {
+        size_t head = 0;
+        while (head < minLen && oldCps[head] == newCps[head]) ++head;
+        return head * 2u < minLen;
+    }
+
+    const bool cjk = isUnspacedCjkUtf8(priorText) || isUnspacedCjkUtf8(candidateText);
+    const size_t gramN = cjk ? 3u : ((minLen >= 24u) ? 5u : 3u);
+    auto hashN = [&](const std::vector<uint32_t>& v, size_t start) -> uint64_t {
+        uint64_t h = 14695981039346656037ULL;
+        for (size_t k = 0; k < gramN; ++k) {
+            h ^= static_cast<uint64_t>(v[start + k]);
+            h *= 1099511628211ULL;
+        }
+        return h;
+    };
+    std::unordered_set<uint64_t> newGrams;
+    newGrams.reserve(newCps.size());
+    for (size_t i = 0; i + gramN <= newCps.size(); ++i) newGrams.insert(hashN(newCps, i));
+    const size_t oldTotal = oldCps.size() - gramN + 1u;
+    size_t oldHits = 0;
+    for (size_t i = 0; i < oldTotal; ++i) {
+        if (newGrams.find(hashN(oldCps, i)) != newGrams.end()) ++oldHits;
+    }
+    return oldHits * 100u < oldTotal * 35u;
+}
+
+namespace {
+
+std::vector<size_t> buildCpByteOffsets(const std::string& utf8) {
+    std::vector<size_t> pos;
+    pos.reserve(utf8.size());
+    for (size_t bi = 0; bi < utf8.size(); ) {
+        pos.push_back(bi);
+        decodeUtf8Codepoint(utf8, bi);
+    }
+    return pos;
+}
+
+size_t byteToCpIndex(const std::vector<size_t>& cpOffsets, size_t bytePos) {
+    return static_cast<size_t>(std::lower_bound(cpOffsets.begin(), cpOffsets.end(), bytePos) - cpOffsets.begin());
+}
+
+bool isWordCharCp(uint32_t cp) {
+    return (cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z') ||
+           (cp >= '0' && cp <= '9') || (cp >= 0x0080u && isUnicodeLetterCp(cp));
+}
+
+bool isTerminalSentencePunctCp(uint32_t cp) {
+    return cp == '.' || cp == '?' || cp == '!' ||
+           cp == 0x3002u || cp == 0xFF1Fu || cp == 0xFF01u ||
+           cp == 0x061Fu || cp == 0x06D4u || cp == 0x0964u;
+}
+
+} // namespace
+
+std::string buildCommittedTurnAnchor(const std::vector<CaptionCommittedLine>& newlyCommitted) {
+    if (newlyCommitted.empty()) return {};
+    const std::string lastNorm = normalizeCaptionCompareKey(newlyCommitted.back().orig);
+    if (lastNorm.empty()) return {};
+    const auto cpBytes = buildCpByteOffsets(lastNorm);
+    const size_t anchorCps = std::min<size_t>(16u, cpBytes.size());
+    return lastNorm.substr(cpBytes[cpBytes.size() - anchorCps]);
+}
+
+size_t findUncommittedTurnTailByteOffset(const std::string& fullText,
+                                         size_t committedNormCps,
+                                         const std::string& committedAnchor,
+                                         const std::string& uncommittedTailHint) {
+    if (committedNormCps == 0) {
+        size_t s = 0;
+        while (s < fullText.size() && (fullText[s] == ' ' || fullText[s] == '\t' || fullText[s] == '\r' || fullText[s] == '\n')) ++s;
+        return s;
+    }
+
+    size_t targetCps = committedNormCps;
+    bool matchedAnchor = false;
+    bool matchedAnchorHead = false;
+    if (!committedAnchor.empty() || !uncommittedTailHint.empty()) {
+        const std::string fullNorm = normalizeCaptionCompareKey(fullText);
+        if (!fullNorm.empty()) {
+            const auto fullCpBytes = buildCpByteOffsets(fullNorm);
+            auto findClosest = [&](const std::string& needle, bool useEnd, bool allowZero,
+                                   size_t refCps, size_t maxDist, size_t& outCps) -> bool {
+                if (needle.empty()) return false;
+                size_t sb = 0, bestCps = 0, bestDist = maxDist;
+                bool hit = false;
+                while (sb < fullNorm.size()) {
+                    const size_t f = fullNorm.find(needle, sb);
+                    if (f == std::string::npos) break;
+                    const size_t pc = byteToCpIndex(fullCpBytes, useEnd ? (f + needle.size()) : f);
+                    const size_t d = (pc >= refCps) ? (pc - refCps) : (refCps - pc);
+                    if ((allowZero || pc > 0) && d < bestDist) { bestDist = d; bestCps = pc; hit = true; }
+                    size_t nb = f;
+                    decodeUtf8Codepoint(fullNorm, nb);
+                    sb = nb;
+                }
+                if (hit) outCps = bestCps;
+                return hit;
+            };
+
+            const auto aPos = buildCpByteOffsets(committedAnchor);
+            if (!committedAnchor.empty()) {
+                if (findClosest(committedAnchor, true, false, committedNormCps, static_cast<size_t>(-1), targetCps)) {
+                    matchedAnchor = true;
+                } else {
+                    for (size_t tc : { size_t{ 10u }, size_t{ 7u }, size_t{ 4u }, size_t{ 3u } }) {
+                        if (matchedAnchor || aPos.size() <= tc) continue;
+                        const size_t lim = (tc >= 7u) ? 13u : ((tc >= 4u) ? 7u : 5u);
+                        matchedAnchor = findClosest(
+                            committedAnchor.substr(aPos[aPos.size() - tc]), true, false, committedNormCps, lim, targetCps);
+                    }
+                }
+            }
+
+            const size_t driftLim = std::max<size_t>(36u, committedNormCps / 4u);
+            if (!matchedAnchor && !uncommittedTailHint.empty()) {
+                const std::string tailNorm = normalizeCaptionCompareKey(uncommittedTailHint);
+                const auto tPos = buildCpByteOffsets(tailNorm);
+                if (tPos.size() >= 6u) {
+                    const size_t fullHead = std::min<size_t>(16u, tPos.size());
+                    for (size_t hc : { fullHead, size_t{ 10u }, size_t{ 7u } }) {
+                        if (matchedAnchor || hc < 6u || hc > tPos.size()) continue;
+                        const std::string head = (hc < tPos.size()) ? tailNorm.substr(0, tPos[hc]) : tailNorm;
+                        const size_t lim = (hc >= 12u) ? static_cast<size_t>(-1) : driftLim;
+                        matchedAnchor = findClosest(head, false, false, committedNormCps, lim, targetCps);
+                    }
+                }
+            }
+
+            if (!matchedAnchor && !committedAnchor.empty()) {
+                const size_t refStart = (committedNormCps > aPos.size()) ? (committedNormCps - aPos.size()) : 0u;
+                for (size_t hc : { size_t{ 10u }, size_t{ 7u } }) {
+                    if (matchedAnchorHead || aPos.size() <= hc) continue;
+                    size_t startCps = 0;
+                    const size_t lim = (hc >= 10u) ? std::max<size_t>(48u, driftLim) : driftLim;
+                    if (findClosest(committedAnchor.substr(0, aPos[hc]), false, true, refStart, lim, startCps)) {
+                        targetCps = std::min(fullCpBytes.size(), startCps + aPos.size());
+                        matchedAnchorHead = true;
+                    }
+                }
+            }
+        }
+    }
+
+    struct BoundarySnap { size_t i = 0; uint32_t prev = 0; bool dq = false, sq = false; };
+    BoundarySnap snapEnd, snapTerm;
+    size_t i = 0, seen = 0;
+    uint32_t lastWordCp = 0, prevRawCp = 0;
+    bool doubleQuoteOdd = false, singleQuoteOdd = false;
+    while (i < fullText.size() && seen < targetCps) {
+        const uint32_t cp = decodeUtf8Codepoint(fullText, i);
+        if (cp == '"') doubleQuoteOdd = !doubleQuoteOdd;
+        else if (cp == '\'' && !isWordCharCp(prevRawCp)) singleQuoteOdd = !singleQuoteOdd;
+        if (isWordCharCp(cp)) {
+            ++seen;
+            lastWordCp = cp;
+            if (matchedAnchorHead && seen + 2u >= targetCps && seen < targetCps && i < fullText.size()) {
+                size_t p = i;
+                const uint32_t ncp = decodeUtf8Codepoint(fullText, p);
+                if (!isWordCharCp(ncp)) {
+                    snapEnd = BoundarySnap{ i, cp, doubleQuoteOdd, singleQuoteOdd };
+                    if (isTerminalSentencePunctCp(ncp)) snapTerm = snapEnd;
+                }
+            }
+        }
+        prevRawCp = cp;
+    }
+    if (seen < targetCps || i >= fullText.size()) return fullText.size();
+
+    if (matchedAnchorHead) {
+        size_t p = i;
+        const uint32_t nextCp = decodeUtf8Codepoint(fullText, p);
+        if (snapTerm.i != 0 && !isTerminalSentencePunctCp(nextCp)) {
+            i = snapTerm.i; prevRawCp = snapTerm.prev;
+            doubleQuoteOdd = snapTerm.dq; singleQuoteOdd = snapTerm.sq;
+            matchedAnchor = true;
+        } else if (snapEnd.i != 0 && isWordCharCp(nextCp) && !isCjkIdeographCp(nextCp) && !isKanaCp(nextCp)) {
+            i = snapEnd.i; prevRawCp = snapEnd.prev;
+            doubleQuoteOdd = snapEnd.dq; singleQuoteOdd = snapEnd.sq;
+            matchedAnchor = true;
+        }
+    }
+
+    // On raw-count fallback (unmatched anchor), never slice mid-word, mid-contraction, mid-hyphen, or mid-decimal.
+    if (!matchedAnchor && lastWordCp != 0 && !isCjkIdeographCp(lastWordCp) && !isKanaCp(lastWordCp)) {
+        while (i < fullText.size()) {
+            size_t probe = i;
+            const uint32_t cp = decodeUtf8Codepoint(fullText, probe);
+            if (isWordCharCp(cp) && !isCjkIdeographCp(cp) && !isKanaCp(cp)) {
+                i = probe;
+                prevRawCp = cp;
+                continue;
+            }
+            if ((cp == '\'' || cp == 0x2019u || cp == '-' || cp == '.') && probe < fullText.size()) {
+                size_t p2 = probe;
+                const uint32_t ncp = decodeUtf8Codepoint(fullText, p2);
+                if (isWordCharCp(ncp) && !isCjkIdeographCp(ncp) && !isKanaCp(ncp)) {
+                    i = p2;
+                    prevRawCp = ncp;
+                    continue;
+                }
+            }
+            break;
+        }
+    }
+
+    // Advance past trailing punctuation/closing quotes glued to the committed line, then whitespace.
+    bool sawSpace = false, sawTerminalPunct = isTerminalSentencePunctCp(prevRawCp);
+    while (i < fullText.size()) {
+        size_t probe = i;
+        const uint32_t cp = decodeUtf8Codepoint(fullText, probe);
+        if (cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == 0x3000u) {
+            sawSpace = true;
+            i = probe;
+            continue;
+        }
+        if (sawSpace) break;
+        const bool isOpeningAsciiDoubleQuote = (cp == '"' && !doubleQuoteOdd && sawTerminalPunct);
+        const bool isOpeningAsciiSingleQuote = (cp == '\'' && !singleQuoteOdd && sawTerminalPunct);
+        const bool isWordOrOpen =
+            isWordCharCp(cp) || isOpeningAsciiDoubleQuote || isOpeningAsciiSingleQuote ||
+            cp == '(' || cp == '[' || cp == '$' || cp == '@' || cp == '#' ||
+            cp == 0x00A1u || cp == 0x00BFu || cp == 0x00ABu ||
+            cp == 0x201Cu || cp == 0x2018u || cp == 0x3008u || cp == 0x300Au ||
+            cp == 0x300Cu || cp == 0x300Eu || cp == 0x3010u || cp == 0x3014u ||
+            cp == 0xFF08u || cp == 0xFF3Bu;
+        if (isWordOrOpen) break;
+        if (cp == '"') doubleQuoteOdd = !doubleQuoteOdd;
+        else if (cp == '\'') singleQuoteOdd = !singleQuoteOdd;
+        if (isTerminalSentencePunctCp(cp)) sawTerminalPunct = true;
+        i = probe;
+    }
+    return i;
+}
+
+std::string sliceUncommittedTurnTail(const std::string& fullText,
+                                     size_t committedNormCps,
+                                     const std::string& committedAnchor,
+                                     const std::string& uncommittedTailHint) {
+    const size_t cut = findUncommittedTurnTailByteOffset(fullText, committedNormCps, committedAnchor, uncommittedTailHint);
+    return (cut < fullText.size()) ? trimAscii(fullText.substr(cut)) : std::string{};
+}
+
+size_t advanceCommittedTurnCursor(const std::string& fullText,
+                                  size_t prevCommittedNormCps,
+                                  const std::vector<CaptionCommittedLine>& newlyCommitted) {
+    if (newlyCommitted.empty()) return prevCommittedNormCps;
+    size_t added = 0;
+    for (const auto& line : newlyCommitted) added += countUtf8Codepoints(normalizeCaptionCompareKey(line.orig));
+    const size_t expectedEndCps = prevCommittedNormCps + added;
+    const std::string fullNorm = normalizeCaptionCompareKey(fullText);
+    const auto fullCpBytes = buildCpByteOffsets(fullNorm);
+    const size_t fullTotalCps = fullCpBytes.size();
+    const std::string anchor = buildCommittedTurnAnchor(newlyCommitted);
+    if (!anchor.empty() && !fullNorm.empty()) {
+        const size_t maxDrift = std::max<size_t>(32u, added / 3u);
+        auto tryAnchor = [&](const std::string& anc, size_t driftLim) -> size_t {
+            const size_t ancCps = countUtf8Codepoints(anc);
+            if (ancCps == 0) return 0;
+            const size_t minStartCp = (expectedEndCps > ancCps + driftLim) ? (expectedEndCps - ancCps - driftLim) : 0u;
+            size_t searchByte = (minStartCp < fullCpBytes.size()) ? fullCpBytes[minStartCp] : fullNorm.size();
+            size_t bestEndCps = 0, bestDist = static_cast<size_t>(-1);
+            while (searchByte < fullNorm.size()) {
+                const size_t foundByte = fullNorm.find(anc, searchByte);
+                if (foundByte == std::string::npos) break;
+                const size_t endCps = byteToCpIndex(fullCpBytes, foundByte + anc.size());
+                if (endCps > expectedEndCps + driftLim) break;
+                if (endCps > prevCommittedNormCps) {
+                    const size_t dist = (endCps >= expectedEndCps) ? (endCps - expectedEndCps) : (expectedEndCps - endCps);
+                    if (dist < bestDist) { bestDist = dist; bestEndCps = endCps; }
+                }
+                size_t nextB = foundByte;
+                decodeUtf8Codepoint(fullNorm, nextB);
+                searchByte = nextB;
+            }
+            return (bestDist <= driftLim && bestEndCps > prevCommittedNormCps) ? std::min(bestEndCps, fullTotalCps) : 0u;
+        };
+        if (const size_t hit = tryAnchor(anchor, maxDrift); hit > 0) return hit;
+        const auto ancPos = buildCpByteOffsets(anchor);
+        for (size_t tc : { size_t{ 10u }, size_t{ 7u }, size_t{ 5u }, size_t{ 4u } }) {
+            if (ancPos.size() > tc) {
+                const size_t lim = (tc >= 7u) ? maxDrift : std::min<size_t>(maxDrift, 14u);
+                if (const size_t hit = tryAnchor(anchor.substr(ancPos[ancPos.size() - tc]), lim); hit > 0) return hit;
+            }
+        }
+    }
+    return std::min(expectedEndCps, fullTotalCps);
+}
+
 } // namespace hoverdict

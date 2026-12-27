@@ -279,10 +279,12 @@ private:
 std::string buildCommittedTurnAnchor(const std::vector<CaptionCommittedLine>& newlyCommitted);
 size_t findUncommittedTurnTailByteOffset(const std::string& fullText,
                                          size_t committedNormCps,
-                                         const std::string& committedAnchor = {});
+                                         const std::string& committedAnchor = {},
+                                         const std::string& uncommittedTailHint = {});
 std::string sliceUncommittedTurnTail(const std::string& fullText,
                                      size_t committedNormCps,
-                                     const std::string& committedAnchor = {});
+                                     const std::string& committedAnchor = {},
+                                     const std::string& uncommittedTailHint = {});
 size_t advanceCommittedTurnCursor(const std::string& fullText,
                                   size_t prevCommittedNormCps,
                                   const std::vector<CaptionCommittedLine>& newlyCommitted);

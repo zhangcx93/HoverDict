@@ -7758,6 +7758,157 @@ void testRealtimeStreamingCaptionPipeline() {
                                     EXPECT_EQ(prFinals[0].fullText, std::string("explorer first? I wanted to become an explorer and I started sailing."));
                                 }
                             }
+
+                            // 5) Regression: pausing video at end of a long multi-split turn MUST NOT trigger false
+                            //    `rollbackOpenTurn` & collapse all committed rows when authoritative FINAL edits the
+                            //    opening word ("by default lazy" -> "default lazy"), last committed anchor word
+                            //    ("eSIM from Saily." -> "eSIM from Saley."), or normalizes numbers ("six" -> "6")!
+                            {
+                                EXPECT_TRUE(!isUnrelatedTurnRewrite(
+                                    "by default lazy. Most philosophy papers are already collections of useless words that no one reads. "
+                                    "I give the book a six out of ten on the bullshit meter. With the electronic SIM card or eSIM from Saily. What's it good for?",
+                                    "default lazy. Most philosophy papers are already collections of useless words that no one reads. "
+                                    "I give the book a 6 out of 10 on the bullshit meter. With the electronic SIM card or eSIM from Saley. What's it good for?"));
+                                EXPECT_TRUE(isUnrelatedTurnRewrite(
+                                    "Hallucinated sentence one. Hallucinated sentence two grows",
+                                    "Actual spoken words."));
+                                EXPECT_TRUE(isUnrelatedTurnRewrite(
+                                    "Most philosophy papers are already collections of useless words that no one reads.",
+                                    "Tomorrow morning we will deploy the distributed cache across three European regions."));
+
+                                // Anchor-head fallback & boundary snap across -1 / 0 / +1 char spelling edits on last committed word
+                                const std::string sailyAnc = buildCommittedTurnAnchor({
+                                    { "If you have a trip coming up, try the electronic SIM card or eSIM from Saily.", "ZH" }
+                                });
+                                const size_t sailyCps = countUtf8Codepoints(normalizeCaptionCompareKey(
+                                    "If you have a trip coming up, try the electronic SIM card or eSIM from Saily."));
+                                EXPECT_EQ(sliceUncommittedTurnTail(
+                                              "If you have a trip coming up, try the electronic SIM card or eSIM from Saley. What is it good for?",
+                                              sailyCps, sailyAnc),
+                                          std::string("What is it good for?"));
+                                EXPECT_EQ(sliceUncommittedTurnTail(
+                                              "If you have a trip coming up, try the electronic SIM card or eSIM from Saly. What is it good for?",
+                                              sailyCps, sailyAnc),
+                                          std::string("What is it good for?"));
+                                EXPECT_EQ(sliceUncommittedTurnTail(
+                                              "If you have a trip coming up, try the electronic SIM card or eSIM from Saly. I think so.",
+                                              sailyCps, sailyAnc),
+                                          std::string("I think so."));
+                                EXPECT_EQ(sliceUncommittedTurnTail(
+                                              "If you have a trip coming up, try the electronic SIM card or eSIM from Sailey. What is it good for?",
+                                              sailyCps, sailyAnc),
+                                          std::string("What is it good for?"));
+                                // With live tail hint, handles both leading drift AND last-word spelling edit cleanly
+                                EXPECT_EQ(sliceUncommittedTurnTail(
+                                              "Try the electronic SIM card or eSIM from Saley. What's it good for? Avoid roaming",
+                                              sailyCps + 8u, sailyAnc, "What's it good for? Avoid roaming"),
+                                          std::string("What's it good for? Avoid roaming"));
+
+                                // Full reconciler replay: merge_prev -> 4 live splits -> authoritative FINAL on video pause!
+                                CaptionReconciler pauseRec;
+                                std::vector<RealtimeSegmentAction> pActs;
+                                const std::string prevFrag =
+                                    "That said, I think both of these gentlemen miss the obvious point, which is that humans are";
+                                pauseRec.applyTurnUpdate(CaptionTurnUpdate{ 40, prevFrag, prevFrag, true, false, "", true }, 1000, true, pActs);
+                                const uint64_t prevId = pauseRec.segments().back().id;
+                                pauseRec.updateSegmentTranslation(prevId, "PREV_FR_ZH", true, 1100);
+
+                                // Turn 41 begins mid-phrase ("by default lazy.") and folds into `prevId` via merge_prev!
+                                pauseRec.applyTurnUpdate(CaptionTurnUpdate{ 41, "", "by default lazy.", false, false, "", true }, 2000, true, pActs);
+                                const uint64_t t41Seg = pauseRec.segments().back().id;
+                                uint64_t liveId = 0; std::string liveOrig; bool folded = false;
+                                EXPECT_TRUE(pauseRec.applyModelMergePrevAndLive(
+                                    t41Seg, prevId, prevFrag, "by default lazy.",
+                                    { { prevFrag + " by default lazy.", "MERGED_ZH_1" } }, "", false, false, 2200,
+                                    liveId, liveOrig, folded));
+                                EXPECT_TRUE(folded && liveId == prevId);
+
+                                // Progressive speech & live LLM splits across 4 sentences ending in "eSIM from Saily."
+                                const std::string s1 = "Most philosophy papers are already collections of useless words that no one reads.";
+                                const std::string s2 = "I give the book a six out of ten on the bullshit meter.";
+                                const std::string s3 = "Philosophers will spend the next fifty years debating whether that actually happened.";
+                                const std::string s4 = "If you have a trip coming up, make this convenient with the electronic SIM card or eSIM from Saily.";
+                                const std::string tail = "What's it good for? If you're traveling, you can avoid roaming";
+
+                                // Confirm + split merged line 1 -> opens seg for s1
+                                pauseRec.applyTurnUpdate(CaptionTurnUpdate{ 41, "", "by default lazy. " + s1, false, false, "", true }, 3000, true, pActs);
+                                pauseRec.applyTurnUpdate(CaptionTurnUpdate{ 41, "", "by default lazy. " + s1 + " " + s2, false, false, "", true }, 3500, true, pActs);
+                                EXPECT_TRUE(pauseRec.applyModelCommittedSplitAndLive(
+                                    liveId, { { prevFrag + " by default lazy.", "MERGED_ZH_1" }, { s1, "ZH_S1" } },
+                                    "ZH_S2_LIVE", false, false, 3600, liveId, liveOrig));
+
+                                // Split s2, s3, s4 -> leaves `tail` as the single active live row
+                                const std::string fullInterim = "by default lazy. " + s1 + " " + s2 + " " + s3 + " " + s4 + " " + tail;
+                                pauseRec.applyTurnUpdate(CaptionTurnUpdate{ 41, "", "by default lazy. " + s1 + " " + s2 + " " + s3 + " " + s4 + " What's it", false, false, "", true }, 6000, true, pActs);
+                                pauseRec.applyTurnUpdate(CaptionTurnUpdate{ 41, "", fullInterim, false, false, "", true }, 7000, true, pActs);
+                                EXPECT_TRUE(pauseRec.applyModelCommittedSplitAndLive(
+                                    liveId, { { s2, "ZH_S2" }, { s3, "ZH_S3" }, { s4, "ZH_S4" } },
+                                    "ZH_TAIL_LIVE", false, false, 7200, liveId, liveOrig));
+                                EXPECT_EQ(pauseRec.segments().size(), static_cast<size_t>(6)); // prev+merged, s1, s2, s3, s4, tail
+                                const uint64_t tailSegId = liveId;
+                                EXPECT_EQ(pauseRec.segments().back().original, tail);
+
+                                // Video pauses! Authoritative FINAL arrives on turn 41 with edited opening ("by" dropped),
+                                // normalized numbers ("six out of ten" -> "6 out of 10", "fifty" -> "50"), and "Saily" -> "Saley"!
+                                const std::string fullFinal =
+                                    "default lazy. " + s1 +
+                                    " I give the book a 6 out of 10 on the bullshit meter."
+                                    " Philosophers will spend the next 50 years debating whether that actually happened."
+                                    " If you have a trip coming up, make this convenient with the electronic SIM card or eSIM from Saley. " +
+                                    tail;
+                                pauseRec.applyTurnUpdate(CaptionTurnUpdate{ 41, fullFinal, fullFinal, true, false, "", true }, 8000, true, pActs);
+
+                                // MUST keep all 6 split rows intact (ZERO collapse, ZERO un-merging of prevId!)
+                                EXPECT_EQ(pauseRec.segments().size(), static_cast<size_t>(6));
+                                EXPECT_EQ(pauseRec.segments()[0].id, prevId);
+                                EXPECT_EQ(pauseRec.segments()[0].original, prevFrag + " by default lazy.");
+                                EXPECT_EQ(pauseRec.segments()[0].translation, std::string("MERGED_ZH_1"));
+                                EXPECT_EQ(pauseRec.segments()[5].id, tailSegId);
+                                EXPECT_EQ(pauseRec.segments()[5].original, tail);
+                                EXPECT_EQ(pActs.size(), static_cast<size_t>(1));
+                                if (pActs.size() == 1) {
+                                    EXPECT_TRUE(pActs[0].isFinal && !pActs[0].cancelOnly && pActs[0].segId == tailSegId);
+                                    EXPECT_EQ(pActs[0].original, tail);
+                                }
+
+                                // Genuine rollback after merge_prev MUST clear `prev.mergedFromPrev` so follow-up merge works!
+                                CaptionReconciler rbMergeRec;
+                                std::vector<RealtimeSegmentAction> rbmActs;
+                                rbMergeRec.applyTurnUpdate(CaptionTurnUpdate{ 50, "Because the cache", "Because the cache", true, false, "", true }, 1000, true, rbmActs);
+                                const uint64_t rbmPrevId = rbMergeRec.segments()[0].id;
+                                rbMergeRec.updateSegmentTranslation(rbmPrevId, "CACHE_ZH", true, 1100);
+                                rbMergeRec.applyTurnUpdate(CaptionTurnUpdate{ 51, "", "hallucinated noise one. hallucinated noise two", false, false, "", true }, 1500, true, rbmActs);
+                                rbMergeRec.applyTurnUpdate(CaptionTurnUpdate{ 51, "", "hallucinated noise one. hallucinated noise two more", false, false, "", true }, 1700, true, rbmActs);
+                                const uint64_t rbmCurId = rbMergeRec.segments()[1].id;
+                                uint64_t rbmLiveId = 0; std::string rbmLiveOrig; bool rbmFold = false;
+                                EXPECT_TRUE(rbMergeRec.applyModelMergePrevAndLive(
+                                    rbmCurId, rbmPrevId, "Because the cache", "hallucinated noise one. hallucinated noise two more",
+                                    { { "Because the cache hallucinated noise one.", "BAD_M" } },
+                                    "BAD_T", false, false, 1800, rbmLiveId, rbmLiveOrig, rbmFold));
+                                EXPECT_TRUE(rbMergeRec.segments()[0].mergedFromPrev);
+                                // Authoritative FINAL replaces turn 51 with completely disjoint real completion
+                                rbMergeRec.applyTurnUpdate(CaptionTurnUpdate{ 51, "was cold today.", "was cold today.", true, false, "", true }, 2200, true, rbmActs);
+                                EXPECT_EQ(rbMergeRec.segments().size(), static_cast<size_t>(2));
+                                EXPECT_TRUE(!rbMergeRec.segments()[0].mergedFromPrev);
+                                uint64_t candPrevId = 0; std::string candPrevOrig;
+                                EXPECT_TRUE(rbMergeRec.queryMergePrevCandidate(rbMergeRec.segments()[1].id, 2300, 6000, candPrevId, candPrevOrig));
+                                EXPECT_EQ(candPrevId, rbmPrevId);
+
+                                // Proportional length grounding on long multi-sentence finals (+16 CPs of number/contraction expansion passes)
+                                const std::string longSrc =
+                                    "I give the book a 6 out of 10 on the bullshit meter. "
+                                    "Why is it so low after all I've said? "
+                                    "It's because I think that the method that the author suggests to quantify how good different explanations are is worthwhile. "
+                                    "I just don't think it's going to make philosophy redundant. "
+                                    "And if AI really does make philosophy obsolete, philosophers will spend the next 50 years debating whether that actually happened.";
+                                EXPECT_TRUE(areCommittedLinesGroundedInSource(longSrc, {
+                                    { "I give the book a six out of ten on the bullshit meter.", "T1" },
+                                    { "Why is it so low after all I have said?", "T2" },
+                                    { "It is because I think that the method that the author suggests to quantify how good different explanations are is worthwhile.", "T3" },
+                                    { "I just do not think it is going to make philosophy redundant.", "T4" },
+                                    { "And if AI really does make philosophy obsolete, philosophers will spend the next fifty years debating whether that actually happened.", "T5" }
+                                }));
+                            }
                         }
                     }
                 }

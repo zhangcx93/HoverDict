@@ -28,4 +28,9 @@ std::string stabilizeFinalAgainstConvergedInterim(const std::string& settledInte
 // rather than a refinement/leading-word repair of `prevInterim` (checks substring, prefix, and 3-gram overlap).
 bool isDisjointPostActivityUtterance(const std::string& prevInterim, const std::string& nextText);
 
+// Returns true when `candidateText` is genuinely an unrelated/disjoint rewrite of `priorText`
+// (script-adaptive n-gram survival across the full turn, rather than a brittle leading-prefix check,
+// so opening-word repairs and boundary spelling edits on long multi-split turns never trigger false rollbacks).
+bool isUnrelatedTurnRewrite(const std::string& priorText, const std::string& candidateText);
+
 } // namespace hoverdict

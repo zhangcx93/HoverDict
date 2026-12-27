@@ -637,31 +637,6 @@ bool evaluateCaptionTurnSameLanguage(const std::string& detectedLanguageCode,
 
 namespace {
 
-std::vector<size_t> buildCpByteOffsets(const std::string& utf8) {
-    std::vector<size_t> pos;
-    pos.reserve(utf8.size());
-    for (size_t bi = 0; bi < utf8.size(); ) {
-        pos.push_back(bi);
-        decodeUtf8Codepoint(utf8, bi);
-    }
-    return pos;
-}
-
-size_t byteToCpIndex(const std::vector<size_t>& cpOffsets, size_t bytePos) {
-    return static_cast<size_t>(std::lower_bound(cpOffsets.begin(), cpOffsets.end(), bytePos) - cpOffsets.begin());
-}
-
-bool isWordCharCp(uint32_t cp) {
-    return (cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z') ||
-           (cp >= '0' && cp <= '9') || (cp >= 0x0080u && isUnicodeLetterCp(cp));
-}
-
-bool isTerminalSentencePunctCp(uint32_t cp) {
-    return cp == '.' || cp == '?' || cp == '!' ||
-           cp == 0x3002u || cp == 0xFF1Fu || cp == 0xFF01u ||
-           cp == 0x061Fu || cp == 0x06D4u || cp == 0x0964u;
-}
-
 std::vector<uint32_t> decodeNormCodepoints(const std::string& normUtf8) {
     std::vector<uint32_t> cps;
     cps.reserve(normUtf8.size());
@@ -676,186 +651,6 @@ uint64_t packCpNgram(const std::vector<uint32_t>& cps, size_t start, size_t n) {
 }
 
 } // namespace
-
-std::string buildCommittedTurnAnchor(const std::vector<CaptionCommittedLine>& newlyCommitted) {
-    if (newlyCommitted.empty()) return {};
-    const std::string lastNorm = normalizeCaptionCompareKey(newlyCommitted.back().orig);
-    if (lastNorm.empty()) return {};
-    const auto cpBytes = buildCpByteOffsets(lastNorm);
-    const size_t anchorCps = std::min<size_t>(16u, cpBytes.size());
-    return lastNorm.substr(cpBytes[cpBytes.size() - anchorCps]);
-}
-
-size_t findUncommittedTurnTailByteOffset(const std::string& fullText,
-                                         size_t committedNormCps,
-                                         const std::string& committedAnchor) {
-    if (committedNormCps == 0) {
-        size_t s = 0;
-        while (s < fullText.size() && (fullText[s] == ' ' || fullText[s] == '\t' || fullText[s] == '\r' || fullText[s] == '\n')) ++s;
-        return s;
-    }
-
-    size_t targetCps = committedNormCps;
-    bool matchedAnchor = false;
-    if (!committedAnchor.empty()) {
-        const std::string fullNorm = normalizeCaptionCompareKey(fullText);
-        if (!fullNorm.empty()) {
-            const auto fullCpBytes = buildCpByteOffsets(fullNorm);
-            size_t searchByte = 0, bestEndCps = 0, bestDist = static_cast<size_t>(-1);
-            while (searchByte < fullNorm.size()) {
-                const size_t found = fullNorm.find(committedAnchor, searchByte);
-                if (found == std::string::npos) break;
-                const size_t endCps = byteToCpIndex(fullCpBytes, found + committedAnchor.size());
-                const size_t dist = (endCps >= committedNormCps) ? (endCps - committedNormCps) : (committedNormCps - endCps);
-                if (dist < bestDist) { bestDist = dist; bestEndCps = endCps; }
-                size_t nextB = found;
-                decodeUtf8Codepoint(fullNorm, nextB);
-                searchByte = nextB;
-            }
-            if (bestEndCps > 0) {
-                targetCps = bestEndCps;
-                matchedAnchor = true;
-            } else {
-                const auto aPos = buildCpByteOffsets(committedAnchor);
-                for (size_t tc : { size_t{ 10u }, size_t{ 7u }, size_t{ 4u }, size_t{ 3u } }) {
-                    if (matchedAnchor || aPos.size() <= tc) continue;
-                    const std::string shortTail = committedAnchor.substr(aPos[aPos.size() - tc]);
-                    size_t sb = 0, bEnd = 0, bDist = (tc >= 7u) ? 13u : ((tc >= 4u) ? 7u : 5u);
-                    while (sb < fullNorm.size()) {
-                        const size_t f = fullNorm.find(shortTail, sb);
-                        if (f == std::string::npos) break;
-                        const size_t ec = byteToCpIndex(fullCpBytes, f + shortTail.size());
-                        const size_t d = (ec >= committedNormCps) ? (ec - committedNormCps) : (committedNormCps - ec);
-                        if (d < bDist) { bDist = d; bEnd = ec; }
-                        size_t nb = f;
-                        decodeUtf8Codepoint(fullNorm, nb);
-                        sb = nb;
-                    }
-                    if (bEnd > 0) { targetCps = bEnd; matchedAnchor = true; }
-                }
-            }
-        }
-    }
-
-    size_t i = 0, seen = 0;
-    uint32_t lastWordCp = 0, prevRawCp = 0;
-    bool doubleQuoteOdd = false, singleQuoteOdd = false;
-    while (i < fullText.size() && seen < targetCps) {
-        const uint32_t cp = decodeUtf8Codepoint(fullText, i);
-        if (cp == '"') doubleQuoteOdd = !doubleQuoteOdd;
-        else if (cp == '\'' && !isWordCharCp(prevRawCp)) singleQuoteOdd = !singleQuoteOdd;
-        if (isWordCharCp(cp)) {
-            ++seen;
-            lastWordCp = cp;
-        }
-        prevRawCp = cp;
-    }
-    if (seen < targetCps || i >= fullText.size()) return fullText.size();
-
-    // On raw-count fallback (unmatched anchor), never slice mid-word, mid-contraction, mid-hyphen, or mid-decimal.
-    if (!matchedAnchor && lastWordCp != 0 && !isCjkIdeographCp(lastWordCp) && !isKanaCp(lastWordCp)) {
-        while (i < fullText.size()) {
-            size_t probe = i;
-            const uint32_t cp = decodeUtf8Codepoint(fullText, probe);
-            if (isWordCharCp(cp) && !isCjkIdeographCp(cp) && !isKanaCp(cp)) {
-                i = probe;
-                prevRawCp = cp;
-                continue;
-            }
-            if ((cp == '\'' || cp == 0x2019u || cp == '-' || cp == '.') && probe < fullText.size()) {
-                size_t p2 = probe;
-                const uint32_t ncp = decodeUtf8Codepoint(fullText, p2);
-                if (isWordCharCp(ncp) && !isCjkIdeographCp(ncp) && !isKanaCp(ncp)) {
-                    i = p2;
-                    prevRawCp = ncp;
-                    continue;
-                }
-            }
-            break;
-        }
-    }
-
-    // Advance past trailing punctuation/closing quotes glued to the committed line, then whitespace.
-    bool sawSpace = false, sawTerminalPunct = isTerminalSentencePunctCp(prevRawCp);
-    while (i < fullText.size()) {
-        size_t probe = i;
-        const uint32_t cp = decodeUtf8Codepoint(fullText, probe);
-        if (cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == 0x3000u) {
-            sawSpace = true;
-            i = probe;
-            continue;
-        }
-        if (sawSpace) break;
-        const bool isOpeningAsciiDoubleQuote = (cp == '"' && !doubleQuoteOdd && sawTerminalPunct);
-        const bool isOpeningAsciiSingleQuote = (cp == '\'' && !singleQuoteOdd && sawTerminalPunct);
-        const bool isWordOrOpen =
-            isWordCharCp(cp) || isOpeningAsciiDoubleQuote || isOpeningAsciiSingleQuote ||
-            cp == '(' || cp == '[' || cp == '$' || cp == '@' || cp == '#' ||
-            cp == 0x00A1u || cp == 0x00BFu || cp == 0x00ABu ||
-            cp == 0x201Cu || cp == 0x2018u || cp == 0x3008u || cp == 0x300Au ||
-            cp == 0x300Cu || cp == 0x300Eu || cp == 0x3010u || cp == 0x3014u ||
-            cp == 0xFF08u || cp == 0xFF3Bu;
-        if (isWordOrOpen) break;
-        if (cp == '"') doubleQuoteOdd = !doubleQuoteOdd;
-        else if (cp == '\'') singleQuoteOdd = !singleQuoteOdd;
-        if (isTerminalSentencePunctCp(cp)) sawTerminalPunct = true;
-        i = probe;
-    }
-    return i;
-}
-
-std::string sliceUncommittedTurnTail(const std::string& fullText,
-                                     size_t committedNormCps,
-                                     const std::string& committedAnchor) {
-    const size_t cut = findUncommittedTurnTailByteOffset(fullText, committedNormCps, committedAnchor);
-    return (cut < fullText.size()) ? trimAscii(fullText.substr(cut)) : std::string{};
-}
-
-size_t advanceCommittedTurnCursor(const std::string& fullText,
-                                  size_t prevCommittedNormCps,
-                                  const std::vector<CaptionCommittedLine>& newlyCommitted) {
-    if (newlyCommitted.empty()) return prevCommittedNormCps;
-    size_t added = 0;
-    for (const auto& line : newlyCommitted) added += countUtf8Codepoints(normalizeCaptionCompareKey(line.orig));
-    const size_t expectedEndCps = prevCommittedNormCps + added;
-    const std::string fullNorm = normalizeCaptionCompareKey(fullText);
-    const auto fullCpBytes = buildCpByteOffsets(fullNorm);
-    const size_t fullTotalCps = fullCpBytes.size();
-    const std::string anchor = buildCommittedTurnAnchor(newlyCommitted);
-    if (!anchor.empty() && !fullNorm.empty()) {
-        const size_t maxDrift = std::max<size_t>(32u, added / 3u);
-        auto tryAnchor = [&](const std::string& anc, size_t driftLim) -> size_t {
-            const size_t ancCps = countUtf8Codepoints(anc);
-            if (ancCps == 0) return 0;
-            const size_t minStartCp = (expectedEndCps > ancCps + driftLim) ? (expectedEndCps - ancCps - driftLim) : 0u;
-            size_t searchByte = (minStartCp < fullCpBytes.size()) ? fullCpBytes[minStartCp] : fullNorm.size();
-            size_t bestEndCps = 0, bestDist = static_cast<size_t>(-1);
-            while (searchByte < fullNorm.size()) {
-                const size_t foundByte = fullNorm.find(anc, searchByte);
-                if (foundByte == std::string::npos) break;
-                const size_t endCps = byteToCpIndex(fullCpBytes, foundByte + anc.size());
-                if (endCps > expectedEndCps + driftLim) break;
-                if (endCps > prevCommittedNormCps) {
-                    const size_t dist = (endCps >= expectedEndCps) ? (endCps - expectedEndCps) : (expectedEndCps - endCps);
-                    if (dist < bestDist) { bestDist = dist; bestEndCps = endCps; }
-                }
-                size_t nextB = foundByte;
-                decodeUtf8Codepoint(fullNorm, nextB);
-                searchByte = nextB;
-            }
-            return (bestDist <= driftLim && bestEndCps > prevCommittedNormCps) ? std::min(bestEndCps, fullTotalCps) : 0u;
-        };
-        if (const size_t hit = tryAnchor(anchor, maxDrift); hit > 0) return hit;
-        const auto ancPos = buildCpByteOffsets(anchor);
-        for (size_t tc : { size_t{ 10u }, size_t{ 7u }, size_t{ 5u }, size_t{ 4u } }) {
-            if (ancPos.size() > tc) {
-                const size_t lim = (tc >= 7u) ? maxDrift : std::min<size_t>(maxDrift, 14u);
-                if (const size_t hit = tryAnchor(anchor.substr(ancPos[ancPos.size() - tc]), lim); hit > 0) return hit;
-            }
-        }
-    }
-    return std::min(expectedEndCps, fullTotalCps);
-}
 
 bool doesLineCoverPrevPrefix(const std::string& prevOrig, const std::string& candidateLine) {
     const std::string normPrev = normalizeCaptionCompareKey(prevOrig);
@@ -897,6 +692,7 @@ bool areCommittedLinesGroundedInSource(const std::string& sourceText,
         lastPos[g] = i;
     }
 
+    const size_t maxAllowedCps = srcCps.size() + std::max<size_t>(12u, srcCps.size() / 10u);
     size_t totalLineCps = 0;
     size_t minForwardCp = 0;
     bool checkedFirst = false;
@@ -905,7 +701,7 @@ bool areCommittedLinesGroundedInSource(const std::string& sourceText,
         if (ln.empty()) continue;
         const auto lnCps = decodeNormCodepoints(ln);
         totalLineCps += lnCps.size();
-        if (totalLineCps > srcCps.size() + 12u) return false;
+        if (totalLineCps > maxAllowedCps) return false;
 
         size_t firstAnchorPos = std::string::npos;
         if (lnCps.size() < gramN) {
@@ -938,7 +734,7 @@ bool areCommittedLinesGroundedInSource(const std::string& sourceText,
         }
         minForwardCp = std::min(srcCps.size(), minForwardCp + (lnCps.size() * 2u) / 3u);
     }
-    return totalLineCps > 0 && totalLineCps <= srcCps.size() + 12u;
+    return totalLineCps > 0 && totalLineCps <= maxAllowedCps;
 }
 
 size_t countConfirmedLeadingLines(const std::string& prevUncommitted,

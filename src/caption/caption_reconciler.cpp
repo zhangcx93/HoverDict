@@ -852,6 +852,7 @@ bool CaptionReconciler::rollbackOpenTurn(bool keepFirstSlot,
         if (CaptionSegment* p = findById(openTurnMergedPrevId_)) {
             p->original = !openTurnMergedOrig_.empty() ? openTurnMergedOrig_ : openTurnMergedPrefix_;
             p->translation = openTurnMergedPrevTrans_;
+            p->mergedFromPrev = false;
             p->streaming = false;
             p->updatedAtMs = nowMs;
             changed = true;

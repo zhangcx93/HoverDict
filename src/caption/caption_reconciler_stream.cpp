@@ -84,7 +84,9 @@ std::string CaptionReconciler::sliceOpenTurnUncommitted(const std::string& fullW
             return trimAscii(fullWithMerged.substr(cut));
         }
     }
-    return sliceUncommittedTurnTail(fullWithMerged, openTurnCommittedNormCps_, openTurnCommittedAnchor_);
+    std::string liveTailHint;
+    if (openTurnSegIds_.size() == 1u) liveTailHint = segmentOriginal(openTurnSegIds_[0]);
+    return sliceUncommittedTurnTail(fullWithMerged, openTurnCommittedNormCps_, openTurnCommittedAnchor_, liveTailHint);
 }
 
 void CaptionReconciler::commitOpenTurnPrefixBytes(const std::string& fullWithMerged, size_t cutByte) {
@@ -237,16 +239,9 @@ bool CaptionReconciler::applyTurnUpdate(const CaptionTurnUpdate& update,
             const bool anchorMissing = openTurnCommittedAnchor_.empty() ||
                                        (probeNorm.find(openTurnCommittedAnchor_) == std::string::npos);
             if (anchorMissing) {
-                const std::string oldRawNorm = normalizeCaptionCompareKey(openTurnRawText_);
-                const std::string newRawNorm = normalizeCaptionCompareKey(cleanFull);
-                size_t headBytes = 0, headCps = 0;
-                while (headBytes < oldRawNorm.size() && headCps < 8u) {
-                    decodeUtf8Codepoint(oldRawNorm, headBytes);
-                    ++headCps;
-                }
-                const bool unrelatedNewUtterance =
-                    (headBytes >= 4u && newRawNorm.find(oldRawNorm.substr(0, headBytes)) == std::string::npos);
-                const bool muchShorter = (countUtf8Codepoints(probeNorm) + 8u < openTurnCommittedNormCps_);
+                const bool unrelatedNewUtterance = isUnrelatedTurnRewrite(openTurnRawText_, cleanFull);
+                const size_t shortSlack = std::max<size_t>(12u, openTurnCommittedNormCps_ / 5u);
+                const bool muchShorter = (countUtf8Codepoints(probeNorm) + shortSlack < openTurnCommittedNormCps_);
                 if (unrelatedNewUtterance || muchShorter) {
                     if (update.isFinal && update.turnId != 0 && update.turnId == openTurnId_) {
                         if (rollbackOpenTurn(true, nowMs, true, outActions)) changed = true;

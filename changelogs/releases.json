@@ -2,6 +2,64 @@
   "schema_version": 1,
   "releases": [
     {
+      "version": "1.6.3",
+      "date": "2026-12-27",
+      "highlights": {
+        "en": [
+          "Fixed Live Caption collapsing previously split subtitle rows into one giant line when pausing a video or ending a long continuous turn: replaced the brittle leading-8-character check with full-turn script-adaptive n-gram survival and proportional truncation bounds so normal ASR final revisions never trigger false turn rollbacks",
+          "Hardened live-to-final split boundary slicing and rollback hygiene: added live-tail opening anchor lookup and committed-anchor head fallback with sentence/word boundary snapping so finalizing long multi-split turns preserves every committed row and slices cleanly even across boundary spelling edits, restored mergedFromPrev cleanly on genuine rollbacks, and allowed proportional length slack for multi-sentence grounding"
+        ],
+        "zh-Hans": [
+          "修复暂停视频或结束长段连续发言时，实时字幕将原本已断行拆分的多个句子突然合并坍缩为超长一整行的问题：用整回合自适应 n-gram 重叠检测与按比例缩短阈值取代脆弱的首 8 字符前缀检查，避免正常的 ASR 终稿修订（如首词调整、边界拼写更正或数字规范化）误触发整回合回滚",
+          "加固实时断句到终稿的边界切片与回滚状态维护：新增活跃尾行起始锚点匹配与已提交锚点头部回退（带句末/词边界对齐），确保长回合终稿在边界词拼写变化时依然完整保留所有已拆分行并精准切片；同时在真实回滚时干净重置 mergedFromPrev，并为长多句终稿校验引入按比例长度容差"
+        ],
+        "zh-Hant": [
+          "修復暫停影片或結束長段連續發言時，即時字幕將原本已斷行拆分的多個句子突然合併坍縮為超長一整列的問題：以整回合自適應 n-gram 重疊偵測與按比例縮短閾值取代脆弱的首 8 字元前綴檢查，避免正常的 ASR 終稿修訂（如首詞調整、邊界拼寫修正或數字規範化）誤觸發整回合回滾",
+          "強化即時斷句到終稿的邊界切片與回滾狀態維護：新增活躍尾列起始錨點比對與已提交錨點頭部回退（含句末／詞邊界對齊），確保長回合終稿在邊界詞拼寫變動時依然完整保留所有已拆分列並精準切片；同時在真實回滾時乾淨重置 mergedFromPrev，並為長多句終稿校驗導入按比例長度容差"
+        ],
+        "tr": [
+          "Video duraklatıldığında veya uzun kesintisiz bir konuşma turu bittiğinde Canlı Altyazı'nın önceden bölünmüş satırları tek bir dev satırda çökertmesi düzeltildi: kırılgan ilk 8 karakter kontrolü, tam tur betik uyarlamalı n-gram örtüşmesi ve orantılı kısalma eşikleriyle değiştirilerek normal ASR son revizyonlarının hatalı tur geri alımlarını tetiklemesi önlendi",
+          "Canlıdan finale bölünme sınır hizalaması ve geri alma hijyeni güçlendirildi: sınır yazım değişikliklerinde bile tüm kesinleşmiş satırları koruyup canlı kuyruğu tam yerinden bölmek için canlı kuyruk açılış çapası ve cümle/kelime sınırına oturan baş çapa yedeği eklendi, gerçek geri alımlarda mergedFromPrev sıfırlandı ve uzun çok cümleli finaller için orantılı uzunluk toleransı getirildi"
+        ],
+        "ja": [
+          "動画を一時停止した際や長い連続発話ターンの終了時に、すでに分割されていたライブ字幕の複数行が突然 1 つの長い行に潰れてしまう不具合を修正しました。壊れやすい先頭 8 文字チェックを、ターン全体の文字種適応型 n-gram 一致率と比例短縮しきい値に置き換え、通常の ASR 確定修正による誤ロールバックを防止します",
+          "ライブ分割から確定反映までの境界スライスとロールバック整合性を強化しました。境界語のスペル修正があっても確定済み行をすべて維持したまま末尾行を正確に切り出せるよう、アクティブ末尾の先頭アンカー照合と文・単語境界スナップ付きのアンカー先頭フォールバックを追加し、正規ロールバック時の mergedFromPrev リセットと長文複数行の比例長許容を実装しました"
+        ],
+        "ko": [
+          "영상을 일시정지하거나 긴 연속 발화 턴이 끝날 때 이미 줄바꿈 분할되어 있던 실시간 자막 행들이 한 줄의 긴 문장으로 갑자기 합쳐지던 버그를 수정했습니다. 취약한 앞 8자 접두어 검사를 전체 턴 기반 문자체계 적응형 n-gram 일치율과 비례 단축 임계값으로 대체하여 정상적인 ASR 최종 교정이 잘못된 턴 롤백을 유발하지 않도록 했습니다",
+          "라이브 분할에서 최종 확정으로 이어지는 경계 슬라이싱과 롤백 상태 관리를 강화했습니다. 경계 단어 철자 수정이 발생해도 확정된 행을 모두 보존하면서 활성 꼬리 행을 정확히 잘라내도록 활성 꼬리 시작 앵커 탐색과 문장/단어 경계 스냅 기반 앵커 선두 폴백을 추가했으며, 실제 롤백 시 mergedFromPrev를 깔끔히 초기화하고 긴 다중 문장 최종본의 비례 길이 여유를 적용했습니다"
+        ],
+        "es": [
+          "Se corrigió el problema por el cual Subtítulos en vivo colapsaba filas ya divididas en una sola línea enorme al pausar un vídeo o finalizar un turno largo continuo: se reemplazó la frágil comprobación de los primeros 8 caracteres por cobertura n-grama de turno completo adaptada al alfabeto y umbrales proporcionales, evitando reversiones falsas ante revisiones finales normales del ASR",
+          "Se reforzaron el recorte de límites al finalizar y la limpieza de reversiones: se añadió búsqueda por ancla inicial de la cola activa y respaldo por inicio del ancla confirmada con ajuste a límites de oración/palabra para preservar todas las filas ya divididas incluso ante cambios ortográficos en el límite, se restablece mergedFromPrev en reversiones reales y se aplicó holgura de longitud proporcional en finales de varias oraciones"
+        ],
+        "fr": [
+          "Correction d'un bug où les Sous-titres en direct fusionnaient brusquement des lignes déjà découpées en un seul long bloc lors de la mise en pause d'une vidéo ou à la fin d'un long tour continu : le contrôle fragile des 8 premiers caractères est remplacé par une couverture n-gramme adaptative sur l'ensemble du tour et des seuils proportionnels afin que les révisions finales ASR normales ne déclenchent plus de faux rollbacks",
+          "Renforcement du découpage de frontière live-vers-final et de la cohérence des rollbacks : ajout d'une recherche par ancre d'ouverture de la fin active et d'un repli sur le début de l'ancre validée avec alignement aux limites de phrase/mot pour préserver toutes les lignes déjà séparées même en cas de retouche orthographique à la frontière, réinitialisation propre de mergedFromPrev lors d'un vrai rollback et tolérance de longueur proportionnelle pour la validation multi-phrases"
+        ],
+        "de": [
+          "Behoben, dass Live-Untertitel beim Pausieren eines Videos oder am Ende eines langen durchgehenden Turns bereits aufgeteilte Zeilen plötzlich zu einer einzigen langen Zeile zusammenzogen: Die anfällige Prüfung der ersten 8 Zeichen wurde durch eine schriftangepasste Voll-Turn-n-Gramm-Überdeckung und proportionale Kürzungsgrenzen ersetzt, sodass normale ASR-Finalkorrekturen keine Fehl-Rollbacks mehr auslösen",
+          "Schnittgenauigkeit beim Finalisieren und Rollback-Hygiene verbessert: Live-Tail-Startanker und Commit-Anker-Anfangs-Fallback mit Satz-/Wortgrenzen-Einrastung erhalten alle bereits getrennten Zeilen selbst bei Rechtschreibänderungen an der Grenze; echte Rollbacks setzen mergedFromPrev sauber zurück und mehrzeilige Finals erhalten eine proportionale Längentoleranz bei der Erdungsprüfung"
+        ],
+        "ru": [
+          "Исправлена ошибка, при которой при постановке видео на паузу или завершении длинной непрерывной реплики уже разбитые строки Живых субтитров внезапно схлопывались в одну длинную строку: хрупкая проверка первых 8 символов заменена адаптивным n-gram покрытием всей реплики и пропорциональным порогом сокращения, чтобы обычные финальные правки ASR не вызывали ложный откат хода",
+          "Усилена точность разреза границы при финализации и корректность откатов: добавлен поиск по начальному якорю активного хвоста и резервный поиск по началу зафиксированного якоря с привязкой к границам слов и предложений, сохраняющий все разбитые строки даже при правке написания слова на границе; при реальном откате корректно сбрасывается mergedFromPrev, а проверка длинных многофразовых финалов получила пропорциональный запас длины"
+        ],
+        "ar": [
+          "إصلاح مشكلة انهيار أسطر الترجمة الفورية المقسّمة مسبقاً في سطر واحد طويل عند إيقاف الفيديو مؤقتاً أو إنهاء مقطع كلامي متصل طويل: استبدال الفحص الهش لأول 8 أحرف بمطابقة n-gram تكيفية على كامل المقطع وحدود تقليص نسبية بحيث لا تتسبب التنقيحات النهائية المعتادة للتعرف الصوتي في تراجع خاطئ للمقطع",
+          "تحسين دقة فصل الحدود عند الإنهاء وسلامة التراجع: إضافة مطابقة مرساة بداية الذيل النشط والاحتياطي لبداية المرساة المؤكدة مع محاذاة حدود الجمل والكلمات للحفاظ على جميع الأسطر المقسّمة حتى عند تغيّر إملاء كلمة الحدود، مع إعادة ضبط mergedFromPrev بشكل سليم عند التراجع الحقيقي وإتاحة هامش طول نسبي للتحقق من النهايات متعددة الجمل"
+        ],
+        "pt": [
+          "Corrigido o problema em que as Legendas ao vivo colapsavam linhas já divididas em uma única linha longa ao pausar um vídeo ou encerrar um turno contínuo extenso: a verificação frágil dos 8 primeiros caracteres foi substituída por sobreposição de n-gramas adaptativa ao alfabeto no turno completo e limites proporcionais, evitando reversões falsas em revisões finais normais do ASR",
+          "Aprimorados o corte de fronteira ao finalizar e a higiene de reversões: adicionada busca pela âncora inicial da cauda ativa e fallback pelo início da âncora confirmada com ajuste a limites de frase/palavra para preservar todas as linhas já divididas mesmo com edições ortográficas na fronteira, limpeza correta de mergedFromPrev em reversões reais e margem proporcional de comprimento na validação de finais com várias frases"
+        ],
+        "it": [
+          "Risolto il problema per cui i Sottotitoli live comprimevano improvvisamente in un'unica lunga riga le righe già suddivise quando si metteva in pausa un video o al termine di un lungo turno continuo: il fragile controllo sui primi 8 caratteri è stato sostituito da una verifica n-grammi adattiva sull'intero turno e da soglie proporzionali, evitando falsi rollback sulle normali revisioni finali ASR",
+          "Rafforzati il taglio al confine tra live e finale e la pulizia dei rollback: aggiunti il riconoscimento dell'ancora iniziale della coda attiva e il fallback sulla testa dell'ancora confermata con aggancio ai confini di frase/parola per mantenere intatte tutte le righe già divise anche con correzioni ortografiche al confine, ripristino corretto di mergedFromPrev sui rollback reali e tolleranza di lunghezza proporzionale nella verifica dei finali multi-frase"
+        ]
+      }
+    },
+    {
       "version": "1.6.2",
       "date": "2026-12-27",
       "highlights": {

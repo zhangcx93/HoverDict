@@ -3,6 +3,11 @@
 All notable changes to HoverDict are documented here.
 This file is automatically synchronized from `changelogs/releases.json` (which powers the in-app 13-language What's New view).
 
+## v1.6.3 (2026-12-27)
+
+- Fixed Live Caption collapsing previously split subtitle rows into one giant line when pausing a video or ending a long continuous turn: replaced the brittle leading-8-character check with full-turn script-adaptive n-gram survival and proportional truncation bounds so normal ASR final revisions never trigger false turn rollbacks
+- Hardened live-to-final split boundary slicing and rollback hygiene: added live-tail opening anchor lookup and committed-anchor head fallback with sentence/word boundary snapping so finalizing long multi-split turns preserves every committed row and slices cleanly even across boundary spelling edits, restored mergedFromPrev cleanly on genuine rollbacks, and allowed proportional length slack for multi-sentence grounding
+
 ## v1.6.2 (2026-12-27)
 
 - Eliminated long-session Live Caption transcription hallucinations and earlier-turn replays on Gemini Live (gemini-transcribe-live-1): accumulated per-turn usageMetadata tokens accurately and pre-warmed seamless natural turn-boundary rollovers (2,300 soft / 3,100 hard tokens) well before the server's ~4,000-token (~140s) interim attention degradation cliff
